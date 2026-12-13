@@ -3433,11 +3433,12 @@ __global__ void ResInitDictKeyAggTableKernel(ResDictKeyAggSlot *table, uint32_t 
     }
 }
 
-template <bool ComputeMin>
+template <bool ComputeMin, bool CustomCapture>
 __global__ void ResDictKeyAggKernel(
     const uint8_t *__restrict__ dict_bytes, const uint32_t *__restrict__ dict_off,
     const uint32_t *__restrict__ dict_len, const uint32_t *__restrict__ code_cnt,
     uint32_t num_unique, int32_t do_host_extract, int32_t byte_length,
+    ::TqexDelimitedCaptureSpec capture_spec,
     ResDictKeyAggSlot *__restrict__ table, uint32_t table_mask,
     uint32_t *__restrict__ retry) {
     __shared__ uint32_t s_slot[256];
@@ -3466,18 +3467,28 @@ __global__ void ResDictKeyAggKernel(
 
         uint32_t k0 = b0, k1 = b1;
         uint32_t rlen = len;
-        if (do_host_extract) {
-            if (byte_length) {
-                const uint64_t span = ExtractHostSpanSwar(dict_bytes, b0, b1);
-                k0 = static_cast<uint32_t>(span >> 32);
-                k1 = static_cast<uint32_t>(span & 0xFFFFFFFFULL);
-            } else {
-                const uint64_t span = ExtractHostAndUtf8LenSwar(dict_bytes, b0, b1, rlen);
-                k0 = static_cast<uint32_t>(span >> 32);
-                k1 = static_cast<uint32_t>(span & 0xFFFFFFFFULL);
+        if constexpr (CustomCapture) {
+            const uint64_t span = ExtractDelimitedCaptureSpan(dict_bytes, b0, b1, capture_spec);
+            k0 = static_cast<uint32_t>(span >> 32);
+            k1 = static_cast<uint32_t>(span & 0xFFFFFFFFULL);
+            if (!byte_length) {
+                rlen = CountUtf8CodepointsSwar(dict_bytes, b0, b1);
             }
-        } else if (!byte_length) {
-            rlen = CountUtf8CodepointsSwar(dict_bytes, b0, b1);
+        } else {
+            (void)capture_spec;
+            if (do_host_extract) {
+                if (byte_length) {
+                    const uint64_t span = ExtractHostSpanSwar(dict_bytes, b0, b1);
+                    k0 = static_cast<uint32_t>(span >> 32);
+                    k1 = static_cast<uint32_t>(span & 0xFFFFFFFFULL);
+                } else {
+                    const uint64_t span = ExtractHostAndUtf8LenSwar(dict_bytes, b0, b1, rlen);
+                    k0 = static_cast<uint32_t>(span >> 32);
+                    k1 = static_cast<uint32_t>(span & 0xFFFFFFFFULL);
+                }
+            } else if (!byte_length) {
+                rlen = CountUtf8CodepointsSwar(dict_bytes, b0, b1);
+            }
         }
 
         const uint32_t klen = k1 - k0;
@@ -3875,18 +3886,47 @@ __global__ void ResFsstDecodeChunkKernel(const uint32_t *__restrict__ blk_rend,
     }
 }
 
-static int ResStringKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
-                           int32_t do_host_extract, int32_t byte_length, int32_t compute_min,
-                           int32_t filter_nonempty, uint64_t min_count_excl, int32_t descending,
-                           unsigned window, StringKeyAggEmitFn emit, void *user_ctx) {
+__global__ void ResExtractDelimitedCaptureAndLenKernel(
+    const uint8_t *__restrict__ bytes, const uint32_t *__restrict__ ends,
+    uint32_t *__restrict__ out_kbeg, uint32_t *__restrict__ out_kend,
+    uint64_t *__restrict__ out_khash, uint32_t *__restrict__ out_rlen,
+    uint64_t *__restrict__ out_mpfx,
+    ::TqexDelimitedCaptureSpec capture_spec, int32_t byte_length, uint32_t n) {
+    const uint32_t i = blockIdx.x * 256u + threadIdx.x;
+    if (i >= n) return;
+    const uint32_t b0 = ends[i];
+    const uint32_t b1 = ends[i + 1u];
+    const uint64_t span = ExtractDelimitedCaptureSpan(bytes, b0, b1, capture_spec);
+    const uint32_t k0 = static_cast<uint32_t>(span >> 32);
+    const uint32_t k1 = static_cast<uint32_t>(span & 0xFFFFFFFFULL);
+    out_kbeg[i] = k0;
+    out_kend[i] = k1;
+    out_khash[i] = HashBytes64(bytes, k0, k1);
+    out_rlen[i] = byte_length ? (b1 - b0) : CountUtf8Codepoints(bytes, b0, b1);
+    out_mpfx[i] = LoadBigEndianPrefix64(bytes, b0, b1);
+}
+
+static int ResStringKeyAggV2(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
+                             const ::TqexDelimitedCaptureSpec *capture_spec, int32_t byte_length,
+                             int32_t compute_min, int32_t filter_nonempty, uint64_t min_count_excl,
+                             int32_t descending, unsigned window, StringKeyAggEmitFn emit,
+                             void *user_ctx) {
     if (!emit || !window || !row_count || !filter_nonempty) return 1;
+    const bool has_capture = (capture_spec != nullptr);
+    if (has_capture && !IsValidDelimitedCaptureSpec(*capture_spec)) return 1;
+    const ::TqexDelimitedCaptureSpec eff_spec =
+        has_capture ? *capture_spec : MakeDefaultUrlCaptureSpec();
+    const bool is_default_url = has_capture && IsDefaultUrlCaptureSpec(eff_spec);
+    const bool use_custom_capture = has_capture && !is_default_url;
+    const int32_t do_host_extract = has_capture ? 1 : 0;
+
     auto e = Store().Find({table_hash, row_count, col_idx, 0});
     if (!e) return 1;
 
     if (e->layout == COL_VARCHAR_NATIVE_COMP && e->vnative) {
-        return NativeVarcharKeyAgg(table_hash, row_count, col_idx, do_host_extract, byte_length,
-                                   compute_min, filter_nonempty, min_count_excl, descending, window,
-                                   emit, user_ctx);
+        return NativeVarcharKeyAggV2(table_hash, row_count, col_idx, capture_spec, byte_length,
+                                     compute_min, filter_nonempty, min_count_excl, descending,
+                                     window, emit, user_ctx);
     }
 
     if (e->layout == COL_VARCHAR_DICT && e->vdict) {
@@ -3894,7 +3934,7 @@ static int ResStringKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col
         if (c.num_unique == 0u || c.ne_rows == 0u) return 0;
         const uint32_t U = c.num_unique;
         uint32_t cap = (row_count >= 25000000ULL) ? (1u << 22) : (1u << 19);
-        if (!do_host_extract) {
+        if (!do_host_extract || use_custom_capture) {
             while (cap < uint64_t(U) * 2ULL && cap < (1u << 25)) cap <<= 1u;
         }
 
@@ -3935,14 +3975,24 @@ static int ResStringKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col
             // Pass 2: persistent zero-copy spin-free SMEM-combining aggregation over unique dict entries 1..U
             ResInitDictKeyAggTableKernel<<<(cap + 255u) / 256u, 256, 0, stream>>>(d_table, cap);
             const unsigned kblks = std::min<unsigned>(4096u, (U + 255u) / 256u);
-            if (compute_min) {
-                ResDictKeyAggKernel<true><<<kblks, 256, 0, stream>>>(
+            if (use_custom_capture) {
+                if (compute_min) {
+                    ResDictKeyAggKernel<true, true><<<kblks, 256, 0, stream>>>(
+                        c.d_dict_bytes, c.d_dict_off, c.d_dict_len, d_code_cnt, U,
+                        do_host_extract, byte_length, eff_spec, d_table, cap - 1u, d_retry);
+                } else {
+                    ResDictKeyAggKernel<false, true><<<kblks, 256, 0, stream>>>(
+                        c.d_dict_bytes, c.d_dict_off, c.d_dict_len, d_code_cnt, U,
+                        do_host_extract, byte_length, eff_spec, d_table, cap - 1u, d_retry);
+                }
+            } else if (compute_min) {
+                ResDictKeyAggKernel<true, false><<<kblks, 256, 0, stream>>>(
                     c.d_dict_bytes, c.d_dict_off, c.d_dict_len, d_code_cnt, U,
-                    do_host_extract, byte_length, d_table, cap - 1u, d_retry);
+                    do_host_extract, byte_length, eff_spec, d_table, cap - 1u, d_retry);
             } else {
-                ResDictKeyAggKernel<false><<<kblks, 256, 0, stream>>>(
+                ResDictKeyAggKernel<false, false><<<kblks, 256, 0, stream>>>(
                     c.d_dict_bytes, c.d_dict_off, c.d_dict_len, d_code_cnt, U,
-                    do_host_extract, byte_length, d_table, cap - 1u, d_retry);
+                    do_host_extract, byte_length, eff_spec, d_table, cap - 1u, d_retry);
             }
 
             ResDictCollectKeyAggKernel<<<1024, 256, 0, stream>>>(
@@ -4080,9 +4130,15 @@ static int ResStringKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col
         for (uint32_t off = 0; off < n_rows; off += kChunkRows) {
             const uint32_t m = std::min<uint32_t>(kChunkRows, n_rows - off);
             const unsigned blks = (m + 255u) / 256u;
-            tcr_fused_extract_host_and_len_kernel<<<blks, 256, 0, stream>>>(
-                bytes_ptr, ends_ptr + off, d_kbeg, d_kend, d_khash, d_rlen, d_mpfx,
-                byte_bound, byte_length ? 1 : 0, do_host_extract ? 1 : 0, static_cast<int>(m));
+            if (use_custom_capture) {
+                ResExtractDelimitedCaptureAndLenKernel<<<blks, 256, 0, stream>>>(
+                    bytes_ptr, ends_ptr + off, d_kbeg, d_kend, d_khash, d_rlen, d_mpfx,
+                    eff_spec, byte_length ? 1 : 0, m);
+            } else {
+                tcr_fused_extract_host_and_len_kernel<<<blks, 256, 0, stream>>>(
+                    bytes_ptr, ends_ptr + off, d_kbeg, d_kend, d_khash, d_rlen, d_mpfx,
+                    byte_bound, byte_length ? 1 : 0, do_host_extract ? 1 : 0, static_cast<int>(m));
+            }
             if (compute_min) {
                 ResKeyAggInsertKernel<true><<<blks, 256, 0, stream>>>(
                     bytes_ptr, ends_ptr + off, weights_ptr ? (weights_ptr + off) : nullptr,
@@ -4196,6 +4252,20 @@ static int ResStringKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col
             return -1;
     }
     return 0;
+}
+
+static int ResStringKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
+                           int32_t do_host_extract, int32_t byte_length, int32_t compute_min,
+                           int32_t filter_nonempty, uint64_t min_count_excl, int32_t descending,
+                           unsigned window, StringKeyAggEmitFn emit, void *user_ctx) {
+    if (do_host_extract) {
+        const ::TqexDelimitedCaptureSpec default_spec = MakeDefaultUrlCaptureSpec();
+        return ResStringKeyAggV2(table_hash, row_count, col_idx, &default_spec, byte_length,
+                                 compute_min, filter_nonempty, min_count_excl, descending, window,
+                                 emit, user_ctx);
+    }
+    return ResStringKeyAggV2(table_hash, row_count, col_idx, nullptr, byte_length, compute_min,
+                             filter_nonempty, min_count_excl, descending, window, emit, user_ctx);
 }
 
 // ============================================================================
@@ -4885,6 +4955,10 @@ extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1() {
         StoreEvictToFree,
         StoreSetTablePinned,
         StorePinnedBytes,
+        // Parameterized delimited capture string key agg & generalized string_case selective grouped v2
+        ResStringKeyAggV2,
+        tqex_gpu_store_internal::ResSelectiveGroupedTopNV2,
+        tqex_gpu_store_internal::ResSparseSelectiveGroupedV2,
     };
     return &api;
 }

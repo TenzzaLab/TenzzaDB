@@ -16,8 +16,10 @@
 
 namespace {
 
-constexpr int64_t MICROSECONDS_PER_MINUTE = 60LL * 1'000'000LL;
-constexpr int64_t MICROSECONDS_PER_DAY = 24LL * 60LL * MICROSECONDS_PER_MINUTE;
+constexpr int64_t MICROSECONDS_PER_SECOND = 1'000'000LL;
+constexpr int64_t MICROSECONDS_PER_MINUTE = 60LL * MICROSECONDS_PER_SECOND;
+constexpr int64_t MICROSECONDS_PER_HOUR = 60LL * MICROSECONDS_PER_MINUTE;
+constexpr int64_t MICROSECONDS_PER_DAY = 24LL * MICROSECONDS_PER_HOUR;
 constexpr int64_t UNIX_EPOCH_DAY_OFFSET = 719468LL;
 
 struct ScalarValue {
@@ -354,10 +356,31 @@ void ValidateExpressionSlice(const tqex_fused_expression_program_impl &program, 
         case TQEX_EXPRESSION_OPCODE_NOT:
         case TQEX_EXPRESSION_OPCODE_CAST:
         case TQEX_EXPRESSION_OPCODE_EXTRACT_YEAR:
-        case TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE:
             (void)pop("fused unary expression is missing its input");
             stack.push_back(instruction.result_type);
             break;
+        case TQEX_EXPRESSION_OPCODE_DATE_TRUNC_SECOND:
+        case TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE:
+        case TQEX_EXPRESSION_OPCODE_DATE_TRUNC_HOUR: {
+            const auto input = pop("fused DATE_TRUNC is missing its input");
+            if (input != TQEX_EXPRESSION_SCALAR_TIMESTAMP ||
+                instruction.result_type != TQEX_EXPRESSION_SCALAR_TIMESTAMP) {
+                throw std::invalid_argument(
+                    "fused DATE_TRUNC requires TIMESTAMP input and TIMESTAMP result");
+            }
+            stack.push_back(instruction.result_type);
+            break;
+        }
+        case TQEX_EXPRESSION_OPCODE_DATE_TRUNC_DAY: {
+            const auto input = pop("fused DATE_TRUNC_DAY is missing its input");
+            if (input != TQEX_EXPRESSION_SCALAR_TIMESTAMP ||
+                instruction.result_type != TQEX_EXPRESSION_SCALAR_DATE) {
+                throw std::invalid_argument(
+                    "fused DATE_TRUNC_DAY requires TIMESTAMP input and DATE result");
+            }
+            stack.push_back(instruction.result_type);
+            break;
+        }
         case TQEX_EXPRESSION_OPCODE_EXTRACT_MINUTE: {
             const auto input = pop("fused EXTRACT_MINUTE is missing its input");
             if (input != TQEX_EXPRESSION_SCALAR_TIMESTAMP ||
@@ -804,18 +827,42 @@ ScalarValue EvaluateExpressionInstruction(const tqex_expression_instruction &ins
         }
         return IntegerValue(instruction.result_type, ExtractYear(input.integer, input.type));
     }
-    case TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE: {
-        const auto input = pop("fused DATE_TRUNC_MINUTE is missing its input");
+    case TQEX_EXPRESSION_OPCODE_DATE_TRUNC_SECOND:
+    case TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE:
+    case TQEX_EXPRESSION_OPCODE_DATE_TRUNC_HOUR: {
+        const auto input = pop("fused DATE_TRUNC is missing its input");
         if (!input.valid) {
             return NullValue(TQEX_EXPRESSION_SCALAR_TIMESTAMP);
         }
         const auto infinity = std::numeric_limits<int64_t>::max();
-        if (input.integer == infinity || input.integer == -infinity) {
+        if (input.integer == infinity || input.integer <= -infinity) {
             return IntegerValue(TQEX_EXPRESSION_SCALAR_TIMESTAMP, input.integer);
         }
+        const int64_t step = (instruction.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_SECOND)
+                                 ? MICROSECONDS_PER_SECOND
+                                 : ((instruction.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE)
+                                        ? MICROSECONDS_PER_MINUTE
+                                        : MICROSECONDS_PER_HOUR);
         return IntegerValue(TQEX_EXPRESSION_SCALAR_TIMESTAMP,
-                            FloorDivide(input.integer, MICROSECONDS_PER_MINUTE) *
-                                MICROSECONDS_PER_MINUTE);
+                            FloorDivide(input.integer, step) * step);
+    }
+    case TQEX_EXPRESSION_OPCODE_DATE_TRUNC_DAY: {
+        const auto input = pop("fused DATE_TRUNC_DAY is missing its input");
+        if (!input.valid) {
+            return NullValue(TQEX_EXPRESSION_SCALAR_DATE);
+        }
+        const auto pos_inf = std::numeric_limits<int64_t>::max();
+        if (input.integer == pos_inf) {
+            return IntegerValue(TQEX_EXPRESSION_SCALAR_DATE, std::numeric_limits<int32_t>::max());
+        }
+        if (input.integer == -pos_inf) {
+            return IntegerValue(TQEX_EXPRESSION_SCALAR_DATE, -std::numeric_limits<int32_t>::max());
+        }
+        if (input.integer == std::numeric_limits<int64_t>::min()) {
+            return IntegerValue(TQEX_EXPRESSION_SCALAR_DATE, std::numeric_limits<int32_t>::min());
+        }
+        return IntegerValue(TQEX_EXPRESSION_SCALAR_DATE,
+                            FloorDivide(input.integer, MICROSECONDS_PER_DAY));
     }
     case TQEX_EXPRESSION_OPCODE_EXTRACT_MINUTE: {
         const auto input = pop("fused EXTRACT_MINUTE is missing its input");

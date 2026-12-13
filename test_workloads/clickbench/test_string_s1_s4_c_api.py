@@ -118,6 +118,33 @@ class TqexStringSliceDesc(ctypes.Structure):
     ]
 
 
+class TqexDelimitedCaptureSpec(ctypes.Structure):
+    _fields_ = [
+        ("num_prefixes", ctypes.c_uint8),
+        ("prefix_lens", ctypes.c_uint8 * 4),
+        ("prefixes", (ctypes.c_uint8 * 32) * 4),
+        ("opt_prefix_len", ctypes.c_uint8),
+        ("opt_prefix", ctypes.c_uint8 * 16),
+        ("stop_char", ctypes.c_uint8),
+        ("flags", ctypes.c_uint8),
+    ]
+
+
+def _make_capture_spec(prefixes: list[bytes], opt_prefix: bytes, stop_char: bytes) -> TqexDelimitedCaptureSpec:
+    spec = TqexDelimitedCaptureSpec()
+    spec.num_prefixes = len(prefixes)
+    for i, pref in enumerate(prefixes):
+        spec.prefix_lens[i] = len(pref)
+        for j, b in enumerate(pref):
+            spec.prefixes[i][j] = b
+    spec.opt_prefix_len = len(opt_prefix)
+    for j, b in enumerate(opt_prefix):
+        spec.opt_prefix[j] = b
+    spec.stop_char = stop_char[0]
+    spec.flags = 0
+    return spec
+
+
 class ColKey(ctypes.Structure):
     _fields_ = [
         ("table_hash", ctypes.c_uint64),
@@ -702,6 +729,30 @@ def str_lib():
         ctypes.c_int32,
     ]
     lib.tqex_string_lex_dict_eval_v1.restype = ctypes.c_int32
+
+    lib.tqex_string_eval_compressed_v2.argtypes = [
+        ctypes.POINTER(TqexTcrColumnView),
+        ctypes.c_int32,
+        ctypes.POINTER(TqexLikePatternDesc),
+        ctypes.POINTER(TqexStringSliceDesc),
+        ctypes.POINTER(TqexDelimitedCaptureSpec),
+        ctypes.POINTER(TqexTcrColumnView),
+        ctypes.c_int32,
+    ]
+    lib.tqex_string_eval_compressed_v2.restype = ctypes.c_int32
+
+    lib.tqex_string_lex_dict_eval_v2.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        ctypes.POINTER(TqexTcrColumnView),
+        ctypes.c_int32,
+        ctypes.POINTER(TqexLikePatternDesc),
+        ctypes.POINTER(TqexStringSliceDesc),
+        ctypes.POINTER(TqexDelimitedCaptureSpec),
+        ctypes.POINTER(TqexTcrColumnView),
+        ctypes.c_int32,
+    ]
+    lib.tqex_string_lex_dict_eval_v2.restype = ctypes.c_int32
 
     lib.tqex_gpu_column_store_v1.argtypes = []
     lib.tqex_gpu_column_store_v1.restype = ctypes.POINTER(GpuColumnStoreAPIPrefix)
@@ -1589,3 +1640,251 @@ def test_s1_native_comp_large_multitile(str_lib, gpu, store_api):
         else:
             assert raw[int(offs[row_i]) : int(offs[row_i + 1])].decode("utf-8") == exp_s
 
+
+
+def _v2_capture_corpus() -> list[str | None]:
+    return [
+        # Email patterns (^([^@]+)@.*$) including \n before/after delim, UTF-8, long capture
+        "alice@example.com",
+        "bob.smith@sub.org",
+        "a\nb@domain.com",
+        "alice@domain.com\ntrailing",
+        "@empty_local_part",
+        "caf\u00e9@host.net",
+        "\u6771\u4eac@jp.example",
+        "longuser_" + ("x" * 260) + "@bigdomain.example.org",
+        # Leading-slash path patterns (^/([^/]+)/.*$)
+        "/alpha/beta/gamma",
+        "/seg\n1/tail",
+        "/seg/tail\nline2",
+        "//double_slash",
+        "/\u6771\u4eac/\U0001f600/rest",
+        # Prefix backtracking patterns (^a?b?([^/]+)/.*$)
+        "a/x",
+        "b/x",
+        "ab/x",
+        "abc/x",
+        "ab/x\ny",
+        "a\nb/x",
+        "/leadslash",
+        "ab\nc/tail",
+        # FTP + opt_prefix backtrack (^ftp://(?:pub\.)?([^/]+)/.*$)
+        "ftp://pub.mirror.org/file",
+        "ftp://mirror.org/file",
+        "ftp://pub./only_opt_prefix",
+        "ftp://pub.a\nb/path",
+        "ftp://pub.mirror.org/a\nb",
+        "ftp://no_slash",
+        # User-prefix pattern (^user:([^-]+)-.*$)
+        "user:jdoe-admin",
+        "user:caf\u00e9-role",
+        "user:-empty",
+        "user:a-b\nc",
+        # Default URL patterns (also verifies NULL capture_spec -> default URL profile)
+        "https://www.example.com/path",
+        "http://www./opt_bt",
+        "http://example.com/a\nb",
+        # Non-matching, empty, NULL
+        "plain_token",
+        "",
+        None,
+    ]
+
+
+def _v2_capture_cases():
+    return [
+        ("default_url_null_spec", None, r"^https?://(?:www\.)?([^/]+)/.*$"),
+        ("email", _make_capture_spec([b""], b"", b"@"), r"^([^@]+)@.*$"),
+        ("leading_slash", _make_capture_spec([b"/"], b"", b"/"), r"^/([^/]+)/.*$"),
+        (
+            "prefix_backtrack_ab",
+            _make_capture_spec([b"ab", b"a", b"b", b""], b"", b"/"),
+            r"^a?b?([^/]+)/.*$",
+        ),
+        (
+            "ftp_opt_backtrack",
+            _make_capture_spec([b"ftp://"], b"pub.", b"/"),
+            r"^ftp://(?:pub\.)?([^/]+)/.*$",
+        ),
+        ("user_dash", _make_capture_spec([b"user:"], b"", b"-"), r"^user:([^-]+)-.*$"),
+    ]
+
+
+def _duckdb_regexp_replace_oracle(con, rows: list[str | None], pattern: str) -> list[str | None]:
+    out: list[str | None] = []
+    for s in rows:
+        if s is None:
+            out.append(None)
+        else:
+            out.append(con.execute(r"SELECT regexp_replace(?, ?, '\1')", [s, pattern]).fetchone()[0])
+    return out
+
+
+@pytest.mark.parametrize("storage_mode", ["flat", "native_comp"])
+def test_s1_delimited_capture_v2_vs_duckdb(str_lib, gpu, store_api, storage_mode):
+    upload_vnative_fn, _clear_fn = store_api
+    assert ctypes.sizeof(TqexDelimitedCaptureSpec) == 152
+
+    base = _v2_capture_corpus()
+    # Replicate across 260 rows so native_comp exercises LOCAL_DICT, FSST, UNCOMP_INBLOCK, FALLBACK_FLAT
+    rows: list[str | None] = [base[i % len(base)] for i in range(260)]
+    if storage_mode == "flat":
+        src_view = _build_flat_varchar(gpu, rows, with_lengths=True)
+        _keep = None
+    else:
+        src_view, _keep = _upload_mixed_native_column(upload_vnative_fn, 0xA11CE5201, 0, rows)
+
+    n = len(rows)
+    nwords = (n + 63) // 64
+    d_off = gpu.alloc((n + 1) * 4, fill_byte=0xFF)
+    d_len = gpu.alloc(n * 4, fill_byte=0xFF)
+    d_vb = gpu.alloc(nwords * 8, fill_byte=0x55)
+
+    con = duckdb.connect(":memory:", config={"threads": "4"})
+    for name, cspec, pattern in _v2_capture_cases():
+        spec_ptr = ctypes.byref(cspec) if cspec is not None else None
+        dst_probe = TqexTcrColumnView(
+            data=None, offsets=d_off, lengths=d_len, valid_bits=d_vb, dtype=TQEX_TCR_VARCHAR
+        )
+        rc_p = str_lib.tqex_string_eval_compressed_v2(
+            ctypes.byref(src_view),
+            TQEX_STR_OP_HOST_EXTRACT,
+            None,
+            None,
+            spec_ptr,
+            ctypes.byref(dst_probe),
+            0,
+        )
+        assert rc_p == TQEX_STRING_ERR_BUFFER_TOO_SMALL, f"mode={storage_mode} pat={name}: rc_p={rc_p}"
+        req_bytes = int(dst_probe.byte_count)
+        d_chars = gpu.alloc(max(1, req_bytes), fill_byte=0xCC)
+        dst_out = TqexTcrColumnView(
+            data=d_chars,
+            offsets=d_off,
+            lengths=d_len,
+            valid_bits=d_vb,
+            byte_count=req_bytes,
+            dtype=TQEX_TCR_VARCHAR,
+        )
+        rc = str_lib.tqex_string_eval_compressed_v2(
+            ctypes.byref(src_view),
+            TQEX_STR_OP_HOST_EXTRACT,
+            None,
+            None,
+            spec_ptr,
+            ctypes.byref(dst_out),
+            0,
+        )
+        assert rc == TQEX_STRING_OK, f"mode={storage_mode} pat={name}: rc={rc}"
+        got = _download_varchar_result(gpu, dst_out, d_chars, d_off, d_vb)
+        exp = _duckdb_regexp_replace_oracle(con, rows, pattern)
+        assert got == exp, f"S1 v2 mismatch mode={storage_mode} pat={name}"
+
+    # Invalid capture specs must fail closed with TQEX_STRING_ERR_INVALID_ARG
+    invalid_specs = [
+        _make_capture_spec([b""], b"", b"\n"),
+        _make_capture_spec([b""], b"", bytes([0x80])),
+        _make_capture_spec([b"ftp://"], b"a/b", b"/"),
+    ]
+    zero_pref = TqexDelimitedCaptureSpec()
+    zero_pref.num_prefixes = 0
+    zero_pref.stop_char = ord("/")
+    invalid_specs.append(zero_pref)
+    for bad in invalid_specs:
+        dst_bad = TqexTcrColumnView(
+            data=None, offsets=d_off, lengths=d_len, valid_bits=d_vb, dtype=TQEX_TCR_VARCHAR
+        )
+        rc_bad = str_lib.tqex_string_eval_compressed_v2(
+            ctypes.byref(src_view),
+            TQEX_STR_OP_HOST_EXTRACT,
+            None,
+            None,
+            ctypes.byref(bad),
+            ctypes.byref(dst_bad),
+            0,
+        )
+        assert rc_bad == TQEX_STRING_ERR_INVALID_ARG
+
+
+def test_s4_lex_dict_delimited_capture_v2_vs_duckdb(str_lib, gpu):
+    corpus = _v2_capture_corpus()
+    # S4 exact-lex dictionary layout: code 0 = NULL, code 1 = "", codes 2..U-1 = unique non-empty sorted
+    uniq_ne = sorted({s for s in corpus if s is not None and s != ""}, key=lambda x: x.encode("utf-8"))
+    dict_entries: list[str | None] = [None, ""] + uniq_ne
+    s_to_code = {s: idx for idx, s in enumerate(dict_entries) if s is not None}
+    codes_list = [0 if s is None else s_to_code[s] for s in corpus] * 8
+    codes = np.array(codes_list, dtype=np.uint32)
+    m = len(codes)
+
+    dict_view = _build_flat_varchar(gpu, dict_entries, with_lengths=True)
+    d_codes = gpu.upload(codes)
+    mwords = (m + 63) // 64
+    d_off = gpu.alloc((m + 1) * 4, fill_byte=0xFF)
+    d_len = gpu.alloc(m * 4, fill_byte=0xFF)
+    d_vb = gpu.alloc(mwords * 8, fill_byte=0x55)
+
+    con = duckdb.connect(":memory:", config={"threads": "4"})
+    expanded_rows = [dict_entries[int(c)] for c in codes]
+
+    for name, cspec, pattern in _v2_capture_cases():
+        spec_ptr = ctypes.byref(cspec) if cspec is not None else None
+        dst_p = TqexTcrColumnView(
+            data=None, offsets=d_off, lengths=d_len, valid_bits=d_vb, dtype=TQEX_TCR_VARCHAR
+        )
+        rc_p = str_lib.tqex_string_lex_dict_eval_v2(
+            ctypes.c_void_p(d_codes),
+            m,
+            ctypes.byref(dict_view),
+            TQEX_STR_OP_HOST_EXTRACT,
+            None,
+            None,
+            spec_ptr,
+            ctypes.byref(dst_p),
+            0,
+        )
+        assert rc_p == TQEX_STRING_ERR_BUFFER_TOO_SMALL, f"S4 v2 probe pat={name}: rc={rc_p}"
+        req_b = int(dst_p.byte_count)
+        d_chars = gpu.alloc(max(1, req_b), fill_byte=0xCC)
+        dst_out = TqexTcrColumnView(
+            data=d_chars,
+            offsets=d_off,
+            lengths=d_len,
+            valid_bits=d_vb,
+            byte_count=req_b,
+            dtype=TQEX_TCR_VARCHAR,
+        )
+        rc = str_lib.tqex_string_lex_dict_eval_v2(
+            ctypes.c_void_p(d_codes),
+            m,
+            ctypes.byref(dict_view),
+            TQEX_STR_OP_HOST_EXTRACT,
+            None,
+            None,
+            spec_ptr,
+            ctypes.byref(dst_out),
+            0,
+        )
+        assert rc == TQEX_STRING_OK, f"S4 v2 eval pat={name}: rc={rc}"
+        got = _download_varchar_result(gpu, dst_out, d_chars, d_off, d_vb)
+        exp = _duckdb_regexp_replace_oracle(con, expanded_rows, pattern)
+        assert got == exp, f"S4 v2 mismatch pat={name}"
+
+    # Invalid capture spec must fail closed
+    bad = _make_capture_spec([b""], b"", b"\n")
+    dst_bad = TqexTcrColumnView(
+        data=None, offsets=d_off, lengths=d_len, valid_bits=d_vb, dtype=TQEX_TCR_VARCHAR
+    )
+    assert (
+        str_lib.tqex_string_lex_dict_eval_v2(
+            ctypes.c_void_p(d_codes),
+            m,
+            ctypes.byref(dict_view),
+            TQEX_STR_OP_HOST_EXTRACT,
+            None,
+            None,
+            ctypes.byref(bad),
+            ctypes.byref(dst_bad),
+            0,
+        )
+        == TQEX_STRING_ERR_INVALID_ARG
+    )

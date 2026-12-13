@@ -9,6 +9,7 @@
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
+#include "src/tqex_tl_runtime.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -182,7 +183,9 @@ struct SliceParamsDev {
     int64_t start_pos = 1;
     int64_t slice_len = -1;
     uint8_t is_utf8 = 1u;
-    uint8_t _pad[7]{};
+    uint8_t is_default_url = 1u;
+    uint8_t _pad[6]{};
+    TqexDelimitedCaptureSpec capture{};
 };
 
 int32_t PreparePatternHost(int32_t op_kind, const TqexLikePatternDesc *pat,
@@ -437,36 +440,17 @@ __device__ __forceinline__ uint32_t CountUtf8Swar(const uint8_t *bytes, uint32_t
     return len - cont;
 }
 
-// Exact DuckDB 1.3.0 REGEXP_REPLACE(s, '^https?://(?:www\.)?([^/]+)/.*$', '\1') span extractor.
-__device__ __forceinline__ void ExtractHostSlice(const uint8_t *bytes, uint32_t byte_len,
-                                                 uint32_t &rel_off, uint32_t &out_len) {
-    uint32_t host = 0u;
-    uint32_t host_end = byte_len;
-    if (byte_len >= 7u && bytes[0] == 'h' && bytes[1] == 't' && bytes[2] == 't' &&
-        bytes[3] == 'p') {
-        uint32_t colon = 4u;
-        if (bytes[colon] == 's') ++colon;
-        if (byte_len - colon >= 3u && bytes[colon] == ':' && bytes[colon + 1u] == '/' &&
-            bytes[colon + 2u] == '/') {
-            const uint32_t first = colon + 3u;
-            uint32_t slash = first;
-            while (slash < byte_len && bytes[slash] != '/') ++slash;
-            if (slash > first && slash < byte_len) {
-                uint32_t path = slash + 1u;
-                while (path < byte_len && bytes[path] != '\n') ++path;
-                if (path == byte_len) {
-                    host = first;
-                    host_end = slash;
-                    if (slash - first > 4u && bytes[first] == 'w' && bytes[first + 1u] == 'w' &&
-                        bytes[first + 2u] == 'w' && bytes[first + 3u] == '.') {
-                        host += 4u;
-                    }
-                }
-            }
-        }
-    }
-    rel_off = host;
-    out_len = (host_end >= host) ? (host_end - host) : 0u;
+// Parameterized anchored delimited capture span extractor (exact RE2 semantics).
+__device__ __forceinline__ void ExtractDelimitedCaptureSlice(
+    const uint8_t *bytes, uint32_t byte_len, const TqexDelimitedCaptureSpec &spec,
+    uint8_t is_default_url, uint32_t &rel_off, uint32_t &out_len) {
+    const uint64_t span = is_default_url
+                              ? tqex_tl::ExtractHostSpan(bytes, 0u, byte_len)
+                              : tqex_tl::ExtractDelimitedCaptureSpan(bytes, 0u, byte_len, spec);
+    const uint32_t b = static_cast<uint32_t>(span >> 32u);
+    const uint32_t e = static_cast<uint32_t>(span & 0xFFFFFFFFULL);
+    rel_off = b;
+    out_len = (e >= b) ? (e - b) : 0u;
 }
 
 __device__ __forceinline__ void ComputeDuckDbSliceRange(uint32_t unit_count, int64_t start_pos,
@@ -976,7 +960,8 @@ __global__ void LexDictBuildSliceLutKernel(const uint8_t *__restrict__ dict_char
             uint32_t rel = 0u, out_l = 0u;
             if (len > 0u) {
                 if (op_kind == TQEX_STR_OP_HOST_EXTRACT) {
-                    ExtractHostSlice(dict_chars + off, len, rel, out_l);
+                    ExtractDelimitedCaptureSlice(dict_chars + off, len, sp.capture,
+                                                 sp.is_default_url, rel, out_l);
                 } else {
                     ExtractSubstrSlice(dict_chars + off, len, sp, rel, out_l);
                 }
@@ -1084,11 +1069,12 @@ int32_t HandleEmptyLexOutput(int32_t op_kind, TqexTcrColumnView *dst_out, int32_
 } // namespace
 } // namespace tqex_string_s4
 
-extern "C" int32_t tqex_string_lex_dict_eval_v1(const uint32_t *d_row_codes, uint64_t row_count,
+extern "C" int32_t tqex_string_lex_dict_eval_v2(const uint32_t *d_row_codes, uint64_t row_count,
                                                 const TqexTcrColumnView *dict_strings,
                                                 int32_t op_kind,
                                                 const TqexLikePatternDesc *pattern_or_null,
                                                 const TqexStringSliceDesc *slice_or_null,
+                                                const TqexDelimitedCaptureSpec *capture_spec,
                                                 TqexTcrColumnView *dst_out, int32_t device_id) {
     using namespace tqex_string_s4;
 
@@ -1128,6 +1114,17 @@ extern "C" int32_t tqex_string_lex_dict_eval_v1(const uint32_t *d_row_codes, uin
         sp_desc.start_pos = slice_or_null->start_pos;
         sp_desc.slice_len = slice_or_null->slice_len;
         sp_desc.is_utf8 = slice_or_null->is_utf8 ? 1u : 0u;
+    } else if (op_kind == TQEX_STR_OP_HOST_EXTRACT) {
+        if (capture_spec != nullptr) {
+            if (!tqex_tl::IsValidDelimitedCaptureSpec(*capture_spec)) {
+                return TQEX_STRING_ERR_INVALID_ARG;
+            }
+            sp_desc.capture = *capture_spec;
+            sp_desc.is_default_url = tqex_tl::IsDefaultUrlCaptureSpec(*capture_spec) ? 1u : 0u;
+        } else {
+            sp_desc.capture = tqex_tl::MakeDefaultUrlCaptureSpec();
+            sp_desc.is_default_url = 1u;
+        }
     }
 
     const int32_t drc = ValidateDevice(device_id);
@@ -1382,4 +1379,15 @@ extern "C" int32_t tqex_string_lex_dict_eval_v1(const uint32_t *d_row_codes, uin
     dst_out->byte_count = total_bytes;
     dst_out->has_nulls = (h_meta->any_null != 0u) ? 1u : 0u;
     return TQEX_STRING_OK;
+}
+
+extern "C" int32_t tqex_string_lex_dict_eval_v1(const uint32_t *d_row_codes, uint64_t row_count,
+                                                const TqexTcrColumnView *dict_strings,
+                                                int32_t op_kind,
+                                                const TqexLikePatternDesc *pattern_or_null,
+                                                const TqexStringSliceDesc *slice_or_null,
+                                                TqexTcrColumnView *dst_out, int32_t device_id) {
+    return tqex_string_lex_dict_eval_v2(d_row_codes, row_count, dict_strings, op_kind,
+                                        pattern_or_null, slice_or_null, nullptr, dst_out,
+                                        device_id);
 }

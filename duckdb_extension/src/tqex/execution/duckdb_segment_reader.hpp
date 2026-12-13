@@ -163,6 +163,25 @@ public:
         return true;
     }
 
+    static inline bool IsVerifyAllBlocksEnabledByEnv() {
+        const char *env = std::getenv("TQEX_DIRECT_VERIFY_ALL_BLOCKS");
+        if (!env || env[0] == '\0') {
+            return false;
+        }
+        char buf[8];
+        size_t n = 0u;
+        for (; env[n] != '\0' && n < sizeof(buf) - 1u; ++n) {
+            const char c = env[n];
+            buf[n] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+        }
+        buf[n] = '\0';
+        if (env[n] != '\0') {
+            return false;
+        }
+        return std::strcmp(buf, "1") == 0 || std::strcmp(buf, "true") == 0 ||
+               std::strcmp(buf, "yes") == 0 || std::strcmp(buf, "on") == 0;
+    }
+
     ~DirectReadOnlyFileView() {
 #if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
         if (mapped_base_ && mapped_size_ > 0u) {
@@ -198,6 +217,11 @@ public:
         const uint8_t *block_ptr = mapped_base_ + static_cast<size_t>(file_off);
         if (st == 0) {
             if (!VerifyFirstBlock(block_ptr)) {
+                return nullptr;
+            }
+        } else if (IsVerifyAllBlocksEnabledByEnv()) {
+            if (!VerifyBlockChecksumLockFree(block_ptr)) {
+                probe_state_.store(-1, std::memory_order_release);
                 return nullptr;
             }
         }
@@ -454,15 +478,10 @@ private:
 #endif
     }
 
-    bool VerifyFirstBlock(const uint8_t *block_ptr) const {
-        std::lock_guard<std::mutex> lk(probe_mu_);
-        const int cur = probe_state_.load(std::memory_order_relaxed);
-        if (cur != 0) {
-            return cur > 0;
-        }
-        if (block_header_size_ != sizeof(uint64_t) ||
-            block_alloc_size_ != block_header_size_ + block_size_) {
-            probe_state_.store(-1, std::memory_order_release);
+    inline bool VerifyBlockChecksumLockFree(const uint8_t *block_ptr) const {
+        if (!block_ptr || block_header_size_ != sizeof(uint64_t) || block_size_ == 0ULL ||
+            block_alloc_size_ <= block_header_size_ ||
+            block_alloc_size_ - block_header_size_ != block_size_) {
             return false;
         }
         uint64_t stored_checksum = 0;
@@ -470,11 +489,26 @@ private:
         const uint64_t computed_checksum = Checksum(
             const_cast<uint8_t *>(block_ptr + static_cast<size_t>(block_header_size_)),
             static_cast<size_t>(block_size_));
-        if (stored_checksum != computed_checksum) {
+        return stored_checksum == computed_checksum;
+    }
+
+    bool VerifyFirstBlock(const uint8_t *block_ptr) const {
+        {
+            std::lock_guard<std::mutex> lk(probe_mu_);
+            const int cur = probe_state_.load(std::memory_order_relaxed);
+            if (cur == 0) {
+                const bool ok = VerifyBlockChecksumLockFree(block_ptr);
+                probe_state_.store(ok ? 1 : -1, std::memory_order_release);
+                return ok;
+            }
+            if (cur < 0) {
+                return false;
+            }
+        }
+        if (IsVerifyAllBlocksEnabledByEnv() && !VerifyBlockChecksumLockFree(block_ptr)) {
             probe_state_.store(-1, std::memory_order_release);
             return false;
         }
-        probe_state_.store(1, std::memory_order_release);
         return true;
     }
 #endif

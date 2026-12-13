@@ -16,6 +16,7 @@
 #include "tqex_multi_key_count_once_c_api.h"
 #include "tqex/native_stage_graph.hpp"
 #include "tqex_sort_c_api.h"
+#include "tqex_string_engine_c_api.h"
 #include "tqex_string_transform_c_api.h"
 #include "tqex_support.hpp"
 #include <future>
@@ -154,6 +155,16 @@ struct NativeStringTransformSpec {
     int32_t kind = 0;
     int32_t output_scalar_type = 0;
     LogicalType output_type;
+    bool has_capture_spec = false;
+    TqexDelimitedCaptureSpec capture_spec {};
+    bool is_default_url_capture = false;
+};
+
+struct NativeStringCasePredSpec {
+    idx_t input_index = 0;
+    int32_t op = 0; // RP_EQ=0, RP_NE=1, RP_LT=2, RP_LE=3, RP_GT=4, RP_GE=5
+    int64_t cmp_val = 0;
+    LogicalType column_type;
 };
 
 struct NativeStringCaseSpec {
@@ -162,6 +173,9 @@ struct NativeStringCaseSpec {
     idx_t source_input_index = 0;
     idx_t condition_output_index = 0;
     idx_t output_index = 0;
+    vector<NativeStringCasePredSpec> predicates;
+    string else_literal;
+    bool is_legacy_zero_empty_pair = false;
 };
 
 struct NativeOrderedSortKeySpec {
@@ -447,7 +461,8 @@ bool TryGetNativeMultiKeyCountOnceShape(
     string &reason);
 bool TryGetNativeTemporalMinuteCountShape(
     const NativePlan &plan, NativeTemporalMinuteCountShape &shape,
-    string &reason, bool allow_large_filtered_scan = false);
+    string &reason, bool allow_large_filtered_scan = false,
+    bool allow_general_units = false);
 TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                                     const string &device,
                                     TqexFusionPolicy fusion_policy,

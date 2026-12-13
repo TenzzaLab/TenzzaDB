@@ -62,6 +62,70 @@ bool TryMapExpressionScalarType(const LogicalType &type, int32_t &expression_typ
     }
 }
 
+bool TryResolveDateTruncOpcode(const BoundFunctionExpression &function,
+                               const LogicalType &return_type,
+                               int32_t &opcode,
+                               int32_t &result_expr_type,
+                               string &error) {
+    if (!StringUtil::CIEquals(function.function.name, "date_trunc") &&
+        !StringUtil::CIEquals(function.function.name, "datetrunc")) {
+        return false;
+    }
+    if (function.children.size() != 2 ||
+        function.children[0]->GetExpressionClass() !=
+            ExpressionClass::BOUND_CONSTANT ||
+        function.children[1]->return_type.id() != LogicalTypeId::TIMESTAMP) {
+        error = "native date_trunc expression requires date_trunc(unit, TIMESTAMP)";
+        return false;
+    }
+    auto &unit = function.children[0]->Cast<BoundConstantExpression>();
+    if (unit.return_type.id() != LogicalTypeId::VARCHAR ||
+        unit.value.IsNull() ||
+        unit.value.type().id() != LogicalTypeId::VARCHAR) {
+        error = "native date_trunc expression requires a non-null VARCHAR unit constant";
+        return false;
+    }
+    const auto unit_lower = StringUtil::Lower(unit.value.GetValue<string>());
+    if (unit_lower == "second" || unit_lower == "seconds") {
+        if (return_type.id() != LogicalTypeId::TIMESTAMP) {
+            error = "native date_trunc('second', TIMESTAMP) requires TIMESTAMP return type";
+            return false;
+        }
+        opcode = TQEX_EXPRESSION_OPCODE_DATE_TRUNC_SECOND;
+        result_expr_type = TQEX_EXPRESSION_SCALAR_TIMESTAMP;
+        return true;
+    }
+    if (unit_lower == "minute" || unit_lower == "minutes") {
+        if (return_type.id() != LogicalTypeId::TIMESTAMP) {
+            error = "native date_trunc('minute', TIMESTAMP) requires TIMESTAMP return type";
+            return false;
+        }
+        opcode = TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE;
+        result_expr_type = TQEX_EXPRESSION_SCALAR_TIMESTAMP;
+        return true;
+    }
+    if (unit_lower == "hour" || unit_lower == "hours") {
+        if (return_type.id() != LogicalTypeId::TIMESTAMP) {
+            error = "native date_trunc('hour', TIMESTAMP) requires TIMESTAMP return type";
+            return false;
+        }
+        opcode = TQEX_EXPRESSION_OPCODE_DATE_TRUNC_HOUR;
+        result_expr_type = TQEX_EXPRESSION_SCALAR_TIMESTAMP;
+        return true;
+    }
+    if (unit_lower == "day" || unit_lower == "days") {
+        if (return_type.id() != LogicalTypeId::DATE) {
+            error = "native date_trunc('day', TIMESTAMP) requires DATE return type";
+            return false;
+        }
+        opcode = TQEX_EXPRESSION_OPCODE_DATE_TRUNC_DAY;
+        result_expr_type = TQEX_EXPRESSION_SCALAR_DATE;
+        return true;
+    }
+    error = "native date_trunc expression supports only second, minute, hour, and day units";
+    return false;
+}
+
 namespace {
 
 bool TryMapExactDecimalBinaryOpcode(const BoundFunctionExpression &function,
@@ -362,28 +426,20 @@ bool AppendExpressionInstructionsUncached(const Expression &expression,
     }
     case ExpressionClass::BOUND_FUNCTION: {
         auto &function = expression.Cast<BoundFunctionExpression>();
-        if (StringUtil::CIEquals(function.function.name, "date_trunc")) {
-            if (function.children.size() != 2 ||
-                function.children[0]->GetExpressionClass() !=
-                    ExpressionClass::BOUND_CONSTANT ||
-                function.children[1]->return_type.id() != LogicalTypeId::TIMESTAMP ||
-                expression.return_type.id() != LogicalTypeId::TIMESTAMP) {
-                error = "native date_trunc expression requires date_trunc('minute', TIMESTAMP)";
-                return false;
-            }
-            auto &unit = function.children[0]->Cast<BoundConstantExpression>();
-            if (unit.return_type.id() != LogicalTypeId::VARCHAR ||
-                unit.value.IsNull() ||
-                unit.value.type().id() != LogicalTypeId::VARCHAR ||
-                !StringUtil::CIEquals(unit.value.GetValue<string>(), "minute")) {
-                error = "native date_trunc expression supports only the minute unit";
+        if (StringUtil::CIEquals(function.function.name, "date_trunc") ||
+            StringUtil::CIEquals(function.function.name, "datetrunc")) {
+            int32_t dt_opcode = 0;
+            int32_t dt_result_type = 0;
+            if (!TryResolveDateTruncOpcode(function, expression.return_type,
+                                           dt_opcode, dt_result_type, error)) {
                 return false;
             }
             if (!AppendExpressionInstructions(*function.children[1], get, plan,
                                               error, input_source)) {
                 return false;
             }
-            instruction.opcode = TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE;
+            instruction.opcode = dt_opcode;
+            instruction.result_type = dt_result_type;
             plan.expression_instructions.push_back(instruction);
             return true;
         }

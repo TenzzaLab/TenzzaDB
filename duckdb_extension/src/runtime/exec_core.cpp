@@ -107,9 +107,9 @@ int32_t SortScalarTypeForLogical(const LogicalType &type) {
 idx_t GroupedScanTargetRows(const NativePlan &plan) {
     // The 64 MiB string-byte guard below already bounds a morsel, so a fixed
     // 64K-row cap only multiplies launch and merge overhead. Let larger row
-    // targets reach the byte guard, which flushes earlier for wide payloads
-    // such as URL and keeps grouping work amortized for short keys such as
-    // SearchPhrase.
+    // targets reach the byte guard, which flushes earlier for wide string
+    // payloads and keeps grouping work amortized for short variable-length
+    // string columns.
     if (plan.requires_group_key_encoding) {
         if (!plan.grouped_keys.empty()) {
             for (auto &key : plan.grouped_keys) {

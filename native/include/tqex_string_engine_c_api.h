@@ -83,6 +83,22 @@ typedef struct TqexStringSliceDesc {
     uint8_t _pad[6];
 } TqexStringSliceDesc;
 
+/* Parameterized anchored delimited capture specification for REGEXP_REPLACE:
+ *   ^ <prefix_seq> [ (?: <opt_prefix> )? ] ([^<stop_char>]+) <stop_char> .* $  ->  \1
+ *
+ * Prefix sequence alternatives are ordered in RE2 leftmost-greedy priority (1..4 exact prefixes).
+ * Empty prefix is represented as num_prefixes=1, prefix_lens[0]=0.
+ */
+typedef struct TqexDelimitedCaptureSpec {
+    uint8_t num_prefixes;      /* 1..4 (empty prefix: num_prefixes=1, prefix_lens[0]=0) */
+    uint8_t prefix_lens[4];    /* each 0..32 */
+    uint8_t prefixes[4][32];
+    uint8_t opt_prefix_len;    /* 0..16 (never contains stop_char or '\n') */
+    uint8_t opt_prefix[16];
+    uint8_t stop_char;         /* ASCII 0x01..0x7F, != '\n' */
+    uint8_t flags;             /* reserved (0) */
+} TqexDelimitedCaptureSpec;
+
 /* Output descriptor for Top-K Bloom / Hash grouped string queries (S5). */
 typedef struct TqexStringBloomTopKResult {
     uint32_t *h_winner_row_ids;      /* caller host buffer [capacity] */
@@ -144,6 +160,38 @@ int32_t tqex_string_bloom_topk_v1(const TqexTcrColumnView *str_col,
                                   uint8_t collation_is_non_binary,
                                   TqexStringBloomTopKResult *result_inout,
                                   int32_t device_id);
+
+/* S1 v2: Compressed LocalDict / FSST evaluation with optional parameterized delimited capture.
+ * When op_kind == TQEX_STR_OP_HOST_EXTRACT and capture_spec == NULL, uses default URL profile. */
+int32_t tqex_string_eval_compressed_v2(const TqexTcrColumnView *str_col,
+                                       int32_t op_kind,
+                                       const TqexLikePatternDesc *pattern_or_null,
+                                       const TqexStringSliceDesc *slice_or_null,
+                                       const TqexDelimitedCaptureSpec *capture_spec,
+                                       TqexTcrColumnView *dst_out,
+                                       int32_t device_id);
+
+/* S2 v2: TCR contiguous flat byte-stream ops with optional parameterized delimited capture.
+ * When op_kind == TQEX_STR_OP_HOST_EXTRACT and capture_spec == NULL, uses default URL profile. */
+int32_t tqex_string_tcr_flat_eval_v2(const TqexTcrColumnView *str_col,
+                                     int32_t op_kind,
+                                     const TqexLikePatternDesc *pattern_or_null,
+                                     const TqexStringSliceDesc *slice_or_null,
+                                     const TqexDelimitedCaptureSpec *capture_spec,
+                                     TqexTcrColumnView *dst_out,
+                                     int32_t device_id);
+
+/* S4 v2: Exact-lex dictionary codes + LUT eval with optional parameterized delimited capture.
+ * When op_kind == TQEX_STR_OP_HOST_EXTRACT and capture_spec == NULL, uses default URL profile. */
+int32_t tqex_string_lex_dict_eval_v2(const uint32_t *d_row_codes,
+                                     uint64_t row_count,
+                                     const TqexTcrColumnView *dict_strings,
+                                     int32_t op_kind,
+                                     const TqexLikePatternDesc *pattern_or_null,
+                                     const TqexStringSliceDesc *slice_or_null,
+                                     const TqexDelimitedCaptureSpec *capture_spec,
+                                     TqexTcrColumnView *dst_out,
+                                     int32_t device_id);
 
 #ifdef __cplusplus
 }

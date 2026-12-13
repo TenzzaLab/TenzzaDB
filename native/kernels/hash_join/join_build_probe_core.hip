@@ -566,7 +566,8 @@ __device__ inline void EvalMultiTableExpr(const TqexExprProgramDesc &prog,
             if constexpr (kHasStr) if (ins.result_type == TQEX_TCR_VARCHAR) { sr[d] = nul ? tqex_expr::ExprStrSlice{} : sr[s0]; sv(d, !nul); break; }
             vm.reg[d] = nul ? 0ULL : vm.reg[s0]; sv(d, !nul); break;
         }
-        case TQEX_EOP_EXTRACT_YEAR: case TQEX_EOP_DATE_TRUNC_MINUTE: case TQEX_EOP_EXTRACT_MINUTE:
+        case TQEX_EOP_EXTRACT_YEAR: case TQEX_EOP_DATE_TRUNC_SECOND: case TQEX_EOP_DATE_TRUNC_MINUTE:
+        case TQEX_EOP_DATE_TRUNC_HOUR: case TQEX_EOP_DATE_TRUNC_DAY: case TQEX_EOP_EXTRACT_MINUTE:
             if (!gv(s0)) { vm.reg[d] = 0ULL; sv(d, false); }
             else { uint64_t r = 0ULL; tqex_expr::EvalTemporal64(op, dt0, ins.result_type, vm.reg[s0], r); vm.reg[d] = r; sv(d, true); }
             break;

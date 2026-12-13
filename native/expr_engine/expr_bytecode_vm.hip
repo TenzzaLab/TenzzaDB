@@ -400,7 +400,10 @@ __device__ inline void EvalVmRow(const TqexExprProgramDesc &prog,
             break;
         }
         case TQEX_EOP_EXTRACT_YEAR:
+        case TQEX_EOP_DATE_TRUNC_SECOND:
         case TQEX_EOP_DATE_TRUNC_MINUTE:
+        case TQEX_EOP_DATE_TRUNC_HOUR:
+        case TQEX_EOP_DATE_TRUNC_DAY:
         case TQEX_EOP_EXTRACT_MINUTE: {
             if (!get_valid(s0)) {
                 vm.reg[dst] = 0ULL;

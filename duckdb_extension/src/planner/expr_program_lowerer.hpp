@@ -74,10 +74,13 @@ struct LoweredStringOp {
     bool has_like_desc;
     bool has_slice_desc;
     bool has_wildcard;
+    bool has_capture_spec;
+    bool is_default_url_capture;
     std::vector<uint8_t> pattern_storage;
     std::vector<uint8_t> wildcard_storage;
     TqexLikePatternDesc like_desc;
     TqexStringSliceDesc slice_desc;
+    TqexDelimitedCaptureSpec capture_spec;
 
     LoweredStringOp()
         : op_kind(TQEX_STR_OP_EQ),
@@ -85,9 +88,12 @@ struct LoweredStringOp {
           input_col_index(0),
           has_like_desc(false),
           has_slice_desc(false),
-          has_wildcard(false) {
+          has_wildcard(false),
+          has_capture_spec(false),
+          is_default_url_capture(false) {
         std::memset(&like_desc, 0, sizeof(like_desc));
         std::memset(&slice_desc, 0, sizeof(slice_desc));
+        std::memset(&capture_spec, 0, sizeof(capture_spec));
     }
 
     LoweredStringOp(const LoweredStringOp &other)
@@ -97,10 +103,13 @@ struct LoweredStringOp {
           has_like_desc(other.has_like_desc),
           has_slice_desc(other.has_slice_desc),
           has_wildcard(other.has_wildcard),
+          has_capture_spec(other.has_capture_spec),
+          is_default_url_capture(other.is_default_url_capture),
           pattern_storage(other.pattern_storage),
           wildcard_storage(other.wildcard_storage),
           like_desc(other.like_desc),
-          slice_desc(other.slice_desc) {
+          slice_desc(other.slice_desc),
+          capture_spec(other.capture_spec) {
         SyncPointers();
     }
 
@@ -114,10 +123,13 @@ struct LoweredStringOp {
         has_like_desc = other.has_like_desc;
         has_slice_desc = other.has_slice_desc;
         has_wildcard = other.has_wildcard;
+        has_capture_spec = other.has_capture_spec;
+        is_default_url_capture = other.is_default_url_capture;
         pattern_storage = other.pattern_storage;
         wildcard_storage = other.wildcard_storage;
         like_desc = other.like_desc;
         slice_desc = other.slice_desc;
+        capture_spec = other.capture_spec;
         SyncPointers();
         return *this;
     }
@@ -129,10 +141,13 @@ struct LoweredStringOp {
           has_like_desc(other.has_like_desc),
           has_slice_desc(other.has_slice_desc),
           has_wildcard(other.has_wildcard),
+          has_capture_spec(other.has_capture_spec),
+          is_default_url_capture(other.is_default_url_capture),
           pattern_storage(std::move(other.pattern_storage)),
           wildcard_storage(std::move(other.wildcard_storage)),
           like_desc(other.like_desc),
-          slice_desc(other.slice_desc) {
+          slice_desc(other.slice_desc),
+          capture_spec(other.capture_spec) {
         SyncPointers();
     }
 
@@ -146,10 +161,13 @@ struct LoweredStringOp {
         has_like_desc = other.has_like_desc;
         has_slice_desc = other.has_slice_desc;
         has_wildcard = other.has_wildcard;
+        has_capture_spec = other.has_capture_spec;
+        is_default_url_capture = other.is_default_url_capture;
         pattern_storage = std::move(other.pattern_storage);
         wildcard_storage = std::move(other.wildcard_storage);
         like_desc = other.like_desc;
         slice_desc = other.slice_desc;
+        capture_spec = other.capture_spec;
         SyncPointers();
         return *this;
     }
@@ -281,6 +299,15 @@ public:
         const LoweredStringOp &op, const ExprLoweringOptions &options);
 };
 
+// Parameterized anchored delimited-capture parser shared across native planner
+// and ExprProgramLowerer (strict C++11, zero external regex dependency).
+bool ParseAnchoredDelimitedCapture(const std::string &pattern,
+                                   const std::string &replacement,
+                                   TqexDelimitedCaptureSpec &out_spec);
+bool IsDefaultUrlCaptureSpec(const TqexDelimitedCaptureSpec &spec);
+bool DelimitedCaptureSpecEquals(const TqexDelimitedCaptureSpec &a,
+                                const TqexDelimitedCaptureSpec &b);
+
 const char *ExprVariantHintToRegistryId(TqexExprVariantHint hint);
 const char *StringVariantHintToRegistryId(TqexStringVariantHint hint);
 
@@ -320,6 +347,22 @@ typedef int32_t (*TqexStringLexDictEvalFn)(const uint32_t *, uint64_t,
 typedef int32_t (*TqexStringBloomTopKFn)(const TqexTcrColumnView *,
                                          const uint64_t *, uint8_t,
                                          TqexStringBloomTopKResult *, int32_t);
+typedef int32_t (*TqexStringEvalCompressedV2Fn)(const TqexTcrColumnView *, int32_t,
+                                                const TqexLikePatternDesc *,
+                                                const TqexStringSliceDesc *,
+                                                const TqexDelimitedCaptureSpec *,
+                                                TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexStringTcrFlatEvalV2Fn)(const TqexTcrColumnView *, int32_t,
+                                             const TqexLikePatternDesc *,
+                                             const TqexStringSliceDesc *,
+                                             const TqexDelimitedCaptureSpec *,
+                                             TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexStringLexDictEvalV2Fn)(const uint32_t *, uint64_t,
+                                             const TqexTcrColumnView *, int32_t,
+                                             const TqexLikePatternDesc *,
+                                             const TqexStringSliceDesc *,
+                                             const TqexDelimitedCaptureSpec *,
+                                             TqexTcrColumnView *, int32_t);
 
 typedef uint32_t (*TqexExprAbiVersionFn)(void);
 typedef int32_t (*TqexExprEvalLiftFn)(const TqexExprProgramDesc *,
@@ -351,6 +394,9 @@ struct StringExprEngineApiTable {
     TqexStringRadix257CompareFn string_radix257_compare;
     TqexStringLexDictEvalFn string_lex_dict_eval;
     TqexStringBloomTopKFn string_bloom_topk;
+    TqexStringEvalCompressedV2Fn string_eval_compressed_v2;
+    TqexStringTcrFlatEvalV2Fn string_tcr_flat_eval_v2;
+    TqexStringLexDictEvalV2Fn string_lex_dict_eval_v2;
 
     TqexExprAbiVersionFn expr_abi_version_fn;
     TqexExprEvalLiftFn expr_eval_lift;
@@ -369,6 +415,9 @@ struct StringExprEngineApiTable {
           string_radix257_compare(nullptr),
           string_lex_dict_eval(nullptr),
           string_bloom_topk(nullptr),
+          string_eval_compressed_v2(nullptr),
+          string_tcr_flat_eval_v2(nullptr),
+          string_lex_dict_eval_v2(nullptr),
           expr_abi_version_fn(nullptr),
           expr_eval_lift(nullptr),
           expr_eval_aot(nullptr),

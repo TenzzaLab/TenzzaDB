@@ -227,7 +227,7 @@ bool TryLowerGroupedExpressionKey(const Expression &expression,
     auto &function = expression.Cast<BoundFunctionExpression>();
     if (StringUtil::CIEquals(function.function.name, "regexp_replace")) {
         idx_t output_index = 0;
-        if (!TryLowerRefererDomainTransform(
+        if (!TryLowerDelimitedCaptureTransform(
                 function, scan_source, get, expression_plan, output_index,
                 error)) {
             return false;
@@ -240,6 +240,8 @@ bool TryLowerGroupedExpressionKey(const Expression &expression,
     const BoundConstantExpression *subtraction_constant = nullptr;
     bool subtraction = false;
     bool extract_minute = false;
+    int32_t date_trunc_opcode = 0;
+    int32_t date_trunc_result_type = 0;
 
     if (function.function.name == "-") {
         if (expression.return_type.id() != LogicalTypeId::INTEGER ||
@@ -264,24 +266,17 @@ bool TryLowerGroupedExpressionKey(const Expression &expression,
             &function.children[0]->Cast<BoundColumnRefExpression>();
         subtraction_constant = &constant_expression;
         subtraction = true;
-    } else if (StringUtil::CIEquals(function.function.name, "date_trunc")) {
-        if (expression.return_type.id() != LogicalTypeId::TIMESTAMP ||
-            function.children.size() != 2 ||
-            function.children[0]->GetExpressionClass() !=
-                ExpressionClass::BOUND_CONSTANT ||
+    } else if (StringUtil::CIEquals(function.function.name, "date_trunc") ||
+               StringUtil::CIEquals(function.function.name, "datetrunc")) {
+        if (function.children.size() != 2 ||
             function.children[1]->GetExpressionClass() !=
                 ExpressionClass::BOUND_COLUMN_REF) {
-            error = "native grouped date_trunc key requires date_trunc('minute', TIMESTAMP column)";
+            error = "native grouped date_trunc key requires date_trunc(unit, direct TIMESTAMP column)";
             return false;
         }
-        auto &unit_expression =
-            function.children[0]->Cast<BoundConstantExpression>();
-        if (unit_expression.return_type.id() != LogicalTypeId::VARCHAR ||
-            unit_expression.value.IsNull() ||
-            unit_expression.value.type().id() != LogicalTypeId::VARCHAR ||
-            !StringUtil::CIEquals(unit_expression.value.GetValue<string>(), "minute") ||
-            function.children[1]->return_type.id() != LogicalTypeId::TIMESTAMP) {
-            error = "native grouped date_trunc key supports only the minute unit over TIMESTAMP";
+        if (!TryResolveDateTruncOpcode(function, expression.return_type,
+                                       date_trunc_opcode,
+                                       date_trunc_result_type, error)) {
             return false;
         }
         source_column =
@@ -314,7 +309,7 @@ bool TryLowerGroupedExpressionKey(const Expression &expression,
         error = "native grouped subtraction input does not resolve to an INTEGER scan column";
         return false;
     }
-    if (StringUtil::CIEquals(function.function.name, "date_trunc") &&
+    if (date_trunc_opcode != 0 &&
         scan_type.id() != LogicalTypeId::TIMESTAMP) {
         error = "native grouped date_trunc input does not resolve to a TIMESTAMP scan column";
         return false;
@@ -354,8 +349,8 @@ bool TryLowerGroupedExpressionKey(const Expression &expression,
         result_instruction.opcode = TQEX_EXPRESSION_OPCODE_EXTRACT_MINUTE;
         result_instruction.result_type = TQEX_EXPRESSION_SCALAR_INT64;
     } else {
-        result_instruction.opcode = TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE;
-        result_instruction.result_type = TQEX_EXPRESSION_SCALAR_TIMESTAMP;
+        result_instruction.opcode = date_trunc_opcode;
+        result_instruction.result_type = date_trunc_result_type;
     }
     expression_plan.expression_instructions.push_back(result_instruction);
 

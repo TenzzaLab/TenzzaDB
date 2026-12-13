@@ -9,6 +9,7 @@
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
+#include "src/tqex_tl_runtime.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -443,37 +444,18 @@ __device__ __forceinline__ void ComputeSubstringSpanDev(const uint8_t *chars, ui
     }
 }
 
-// Exact scheme-prefixed host span extractor matching REGEXP_REPLACE(s, '^https?://(?:www\.)?([^/]+)/.*$', '\1').
-__device__ __forceinline__ void ExtractHostSpanDev(const uint8_t *bytes, uint32_t begin,
-                                                   uint32_t end, uint32_t &out_beg,
-                                                   uint32_t &out_len) {
-    uint32_t host = begin;
-    uint32_t host_end = end;
-    if (end - begin >= 7u && bytes[begin] == 'h' && bytes[begin + 1u] == 't' &&
-        bytes[begin + 2u] == 't' && bytes[begin + 3u] == 'p') {
-        uint32_t colon = begin + 4u;
-        if (bytes[colon] == 's') ++colon;
-        if (end - colon >= 3u && bytes[colon] == ':' && bytes[colon + 1u] == '/' &&
-            bytes[colon + 2u] == '/') {
-            const uint32_t first = colon + 3u;
-            uint32_t slash = first;
-            while (slash < end && bytes[slash] != '/') ++slash;
-            if (slash > first && slash < end) {
-                uint32_t path = slash + 1u;
-                while (path < end && bytes[path] != '\n') ++path;
-                if (path == end) {
-                    host = first;
-                    host_end = slash;
-                    if (slash - first > 4u && bytes[first] == 'w' && bytes[first + 1u] == 'w' &&
-                        bytes[first + 2u] == 'w' && bytes[first + 3u] == '.') {
-                        host += 4u;
-                    }
-                }
-            }
-        }
-    }
-    out_beg = host;
-    out_len = host_end - host;
+// Parameterized anchored delimited capture span extractor (exact RE2 semantics).
+__device__ __forceinline__ void ExtractDelimitedCaptureSpanDev(
+    const uint8_t *bytes, uint32_t begin, uint32_t end,
+    const TqexDelimitedCaptureSpec &spec, uint8_t is_default_url,
+    uint32_t &out_beg, uint32_t &out_len) {
+    const uint64_t span = is_default_url
+                              ? tqex_tl::ExtractHostSpan(bytes, begin, end)
+                              : tqex_tl::ExtractDelimitedCaptureSpan(bytes, begin, end, spec);
+    const uint32_t b = static_cast<uint32_t>(span >> 32u);
+    const uint32_t e = static_cast<uint32_t>(span & 0xFFFFFFFFULL);
+    out_beg = b;
+    out_len = (e >= b) ? (e - b) : 0u;
 }
 
 // Exact deterministic 64-bit byte-stream string hash (avalanche mixed, non-zero output).
@@ -862,7 +844,8 @@ __global__ void SubstringSpanPassKernel(const uint8_t *char_arr, const uint32_t 
 
 __global__ void HostExtractSpanPassKernel(const uint8_t *char_arr, const uint32_t *offsets,
                                           const uint32_t *lengths, const uint64_t *valid_bits,
-                                          uint64_t row_count, uint32_t *d_span_beg,
+                                          uint64_t row_count, TqexDelimitedCaptureSpec cap_spec,
+                                          uint8_t is_default_url, uint32_t *d_span_beg,
                                           uint32_t *d_span_len, uint32_t *dst_lengths,
                                           unsigned long long *d_total_bytes) {
     __shared__ uint64_t s_bytes[kBlockThreads];
@@ -878,7 +861,8 @@ __global__ void HostExtractSpanPassKernel(const uint8_t *char_arr, const uint32_
             uint32_t len = 0u;
             LoadRowSpan(offsets, lengths, r, beg, len);
             if (len > 0u) {
-                ExtractHostSpanDev(char_arr, beg, beg + len, out_beg, out_len);
+                ExtractDelimitedCaptureSpanDev(char_arr, beg, beg + len, cap_spec, is_default_url,
+                                               out_beg, out_len);
                 local_bytes += static_cast<uint64_t>(out_len);
             } else {
                 out_beg = beg;
@@ -1509,10 +1493,25 @@ int32_t DispatchLengthOp(const TqexTcrColumnView *str_col, bool is_utf8, TqexTcr
 
 int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_kind,
                                  const TqexStringSliceDesc *slice_or_null,
+                                 const TqexDelimitedCaptureSpec *capture_spec,
                                  TqexTcrColumnView *dst_out, int32_t device_id) {
     if (dst_out->dtype != TQEX_TCR_VARCHAR) return TQEX_STRING_ERR_INVALID_ARG;
     if (op_kind == TQEX_STR_OP_SUBSTRING_UTF8 && slice_or_null == nullptr) {
         return TQEX_STRING_ERR_INVALID_ARG;
+    }
+    TqexDelimitedCaptureSpec eff_spec{};
+    uint8_t is_default_url = 1u;
+    if (op_kind == TQEX_STR_OP_HOST_EXTRACT) {
+        if (capture_spec != nullptr) {
+            if (!tqex_tl::IsValidDelimitedCaptureSpec(*capture_spec)) {
+                return TQEX_STRING_ERR_INVALID_ARG;
+            }
+            eff_spec = *capture_spec;
+            is_default_url = tqex_tl::IsDefaultUrlCaptureSpec(*capture_spec) ? 1u : 0u;
+        } else {
+            eff_spec = tqex_tl::MakeDefaultUrlCaptureSpec();
+            is_default_url = 1u;
+        }
     }
     if (!dst_out->offsets) return TQEX_STRING_ERR_INVALID_ARG;
 
@@ -1591,7 +1590,8 @@ int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_ki
     } else {
         HostExtractSpanPassKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
             static_cast<const uint8_t *>(str_col->data), str_col->offsets, str_col->lengths,
-            str_col->valid_bits, rows, d_span_beg, d_span_len, dst_out->lengths, d_total_bytes);
+            str_col->valid_bits, rows, eff_spec, is_default_url, d_span_beg, d_span_len,
+            dst_out->lengths, d_total_bytes);
     }
     if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
 
@@ -1693,9 +1693,10 @@ int32_t DispatchHash64(const TqexTcrColumnView *str_col, TqexTcrColumnView *dst_
 } // namespace
 } // namespace tqex_string_s2
 
-extern "C" int32_t tqex_string_tcr_flat_eval_v1(const TqexTcrColumnView *str_col, int32_t op_kind,
+extern "C" int32_t tqex_string_tcr_flat_eval_v2(const TqexTcrColumnView *str_col, int32_t op_kind,
                                                 const TqexLikePatternDesc *pattern_or_null,
                                                 const TqexStringSliceDesc *slice_or_null,
+                                                const TqexDelimitedCaptureSpec *capture_spec,
                                                 TqexTcrColumnView *dst_out, int32_t device_id) {
     using namespace tqex_string_s2;
 
@@ -1753,7 +1754,8 @@ extern "C" int32_t tqex_string_tcr_flat_eval_v1(const TqexTcrColumnView *str_col
 
     case TQEX_STR_OP_SUBSTRING_UTF8:
     case TQEX_STR_OP_HOST_EXTRACT:
-        return DispatchVarcharTransform(str_col, op_kind, slice_or_null, dst_out, device_id);
+        return DispatchVarcharTransform(str_col, op_kind, slice_or_null, capture_spec, dst_out,
+                                        device_id);
 
     case TQEX_STR_OP_HASH64:
         return DispatchHash64(str_col, dst_out, device_id);
@@ -1764,4 +1766,12 @@ extern "C" int32_t tqex_string_tcr_flat_eval_v1(const TqexTcrColumnView *str_col
     default:
         return TQEX_STRING_ERR_UNSUPPORTED_OP;
     }
+}
+
+extern "C" int32_t tqex_string_tcr_flat_eval_v1(const TqexTcrColumnView *str_col, int32_t op_kind,
+                                                const TqexLikePatternDesc *pattern_or_null,
+                                                const TqexStringSliceDesc *slice_or_null,
+                                                TqexTcrColumnView *dst_out, int32_t device_id) {
+    return tqex_string_tcr_flat_eval_v2(str_col, op_kind, pattern_or_null, slice_or_null, nullptr,
+                                        dst_out, device_id);
 }

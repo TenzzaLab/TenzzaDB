@@ -159,7 +159,8 @@ struct HostPreparedPattern {
 
 struct SliceParamsDev {
     int64_t start_pos = 1, slice_len = -1;
-    uint8_t is_utf8 = 1u, _pad[7]{};
+    uint8_t is_utf8 = 1u, is_default_url = 1u, _pad[6]{};
+    TqexDelimitedCaptureSpec capture{};
 };
 
 struct NativeS1View {
@@ -450,7 +451,10 @@ __device__ __forceinline__ void FlatTransformSlice(int32_t op_kind, const uint8_
     rel_off = out_len = 0u;
     if (byte_len == 0u) return;
     if (op_kind == TQEX_STR_OP_HOST_EXTRACT) {
-        const uint64_t span = ExtractHostSpan(bytes, 0u, byte_len);
+        const uint64_t span =
+            sp.is_default_url
+                ? ExtractHostSpan(bytes, 0u, byte_len)
+                : tqex_tl::ExtractDelimitedCaptureSpan(bytes, 0u, byte_len, sp.capture);
         const uint32_t b = static_cast<uint32_t>(span >> 32u);
         const uint32_t e = static_cast<uint32_t>(span & 0xFFFFFFFFULL);
         rel_off = b;
@@ -1174,7 +1178,15 @@ __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles
                 uint32_t so = 0u, sl = 0u;
                 if (cl > 0u) {
                     if (op_kind == TQEX_STR_OP_HOST_EXTRACT) {
-                        FsstFindHostSlice(seg_bytes, co, cl, smem.sym, smem.slen, smem.has_nl, so, sl);
+                        if (sp_desc.is_default_url) {
+                            FsstFindHostSlice(seg_bytes, co, cl, smem.sym, smem.slen, smem.has_nl,
+                                              so, sl);
+                        } else {
+                            uint32_t dec_bytes_unused = 0u;
+                            (void)tqex_tl::FsstFindDelimitedCaptureSlice(
+                                seg_bytes, co, cl, smem.sym, smem.slen, smem.has_nl,
+                                sp_desc.capture, so, sl, dec_bytes_unused);
+                        }
                     } else {
                         FsstFindSubstrSlice(seg_bytes, co, cl, smem.sym, smem.slen, smem.utf8,
                                             sp_desc, so, sl);
@@ -1668,9 +1680,10 @@ extern "C" {
 
 uint32_t tqex_string_engine_abi_version_v1(void) { return TQEX_STRING_ENGINE_ABI_VERSION; }
 
-int32_t tqex_string_eval_compressed_v1(const TqexTcrColumnView *str_col, int32_t op_kind,
+int32_t tqex_string_eval_compressed_v2(const TqexTcrColumnView *str_col, int32_t op_kind,
                                        const TqexLikePatternDesc *pattern_or_null,
                                        const TqexStringSliceDesc *slice_or_null,
+                                       const TqexDelimitedCaptureSpec *capture_spec,
                                        TqexTcrColumnView *dst_out, int32_t device_id) {
     using namespace tqex_string_s1;
     if ((pattern_or_null && pattern_or_null->collation_is_non_binary != 0u) ||
@@ -1700,6 +1713,17 @@ int32_t tqex_string_eval_compressed_v1(const TqexTcrColumnView *str_col, int32_t
         sp_desc.start_pos = slice_or_null->start_pos;
         sp_desc.slice_len = slice_or_null->slice_len;
         sp_desc.is_utf8 = slice_or_null->is_utf8 ? 1u : 0u;
+    } else if (op_kind == TQEX_STR_OP_HOST_EXTRACT) {
+        if (capture_spec != nullptr) {
+            if (!tqex_tl::IsValidDelimitedCaptureSpec(*capture_spec)) {
+                return TQEX_STRING_ERR_INVALID_ARG;
+            }
+            sp_desc.capture = *capture_spec;
+            sp_desc.is_default_url = tqex_tl::IsDefaultUrlCaptureSpec(*capture_spec) ? 1u : 0u;
+        } else {
+            sp_desc.capture = tqex_tl::MakeDefaultUrlCaptureSpec();
+            sp_desc.is_default_url = 1u;
+        }
     }
     const int32_t drc = ValidateDevice(device_id);
     if (drc != TQEX_STRING_OK) return drc;
@@ -1721,6 +1745,14 @@ int32_t tqex_string_eval_compressed_v1(const TqexTcrColumnView *str_col, int32_t
         return EvalNativeCompCol(*entry->vnative, op_kind, hp, sp_desc, dst_out, device_id);
     }
     return TQEX_STRING_ERR_INVALID_ARG;
+}
+
+int32_t tqex_string_eval_compressed_v1(const TqexTcrColumnView *str_col, int32_t op_kind,
+                                       const TqexLikePatternDesc *pattern_or_null,
+                                       const TqexStringSliceDesc *slice_or_null,
+                                       TqexTcrColumnView *dst_out, int32_t device_id) {
+    return tqex_string_eval_compressed_v2(str_col, op_kind, pattern_or_null, slice_or_null,
+                                          nullptr, dst_out, device_id);
 }
 
 } // extern "C"

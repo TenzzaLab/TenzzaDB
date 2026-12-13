@@ -310,11 +310,26 @@ static bool TryGpuCompositeStrCount(ExecutionContext &ctx, const NativePlan &p,
                 ospec.result_type == TQEX_EXPRESSION_SCALAR_INT64) {
                 em.transform = tqex_gpu_store::RES_TR_EXTRACT_MINUTE_US;
                 em.out_type = LogicalType::BIGINT;
+            } else if (ins1.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_SECOND &&
+                       ins1.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP &&
+                       ospec.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP) {
+                em.transform = tqex_gpu_store::RES_TR_DATE_TRUNC_SECOND_US;
+                em.out_type = LogicalType::TIMESTAMP;
             } else if (ins1.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE &&
                        ins1.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP &&
                        ospec.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP) {
                 em.transform = tqex_gpu_store::RES_TR_DATE_TRUNC_MINUTE_US;
                 em.out_type = LogicalType::TIMESTAMP;
+            } else if (ins1.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_HOUR &&
+                       ins1.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP &&
+                       ospec.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP) {
+                em.transform = tqex_gpu_store::RES_TR_DATE_TRUNC_HOUR_US;
+                em.out_type = LogicalType::TIMESTAMP;
+            } else if (ins1.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_DAY &&
+                       ins1.result_type == TQEX_EXPRESSION_SCALAR_DATE &&
+                       ospec.result_type == TQEX_EXPRESSION_SCALAR_DATE) {
+                em.transform = tqex_gpu_store::RES_TR_DATE_TRUNC_DAY_DAYS;
+                em.out_type = LogicalType::DATE;
             } else {
                 return false;
             }

@@ -23,6 +23,7 @@
 #include "duckdb/execution/execution_context.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
@@ -76,13 +77,78 @@ bool ValidateSupportedTypesAndCollation(const vector<LogicalType> &types,
     return true;
 }
 
+bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_reason) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        const std::string lname = StringUtil::Lower(fn.function.name);
+        if (lname == "date_trunc" || lname == "datetrunc") {
+            bool supported = false;
+            if (fn.children.size() == 2 && fn.children[0] && fn.children[1] &&
+                fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+                fn.children[1]->return_type.id() == LogicalTypeId::TIMESTAMP) {
+                const auto &c = fn.children[0]->Cast<BoundConstantExpression>();
+                if (!c.value.IsNull() && c.value.type().id() == LogicalTypeId::VARCHAR) {
+                    const std::string lu = StringUtil::Lower(c.value.GetValue<string>());
+                    const LogicalTypeId rid = fn.return_type.id();
+                    if ((lu == "second" || lu == "seconds" || lu == "minute" ||
+                         lu == "minutes" || lu == "hour" || lu == "hours") &&
+                        rid == LogicalTypeId::TIMESTAMP) {
+                        supported = true;
+                    } else if ((lu == "day" || lu == "days") && rid == LogicalTypeId::DATE) {
+                        supported = true;
+                    }
+                }
+            }
+            if (!supported) {
+                fail_reason =
+                    "UNSUPPORTED_DATE_TRUNC: only DATE_TRUNC(second/minute/hour/day, TIMESTAMP) is supported natively";
+                return false;
+            }
+        } else if (lname == "regexp_replace") {
+            bool supported = false;
+            if (fn.children.size() == 3 && fn.children[0] && fn.children[1] && fn.children[2] &&
+                fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+                fn.return_type.id() == LogicalTypeId::VARCHAR &&
+                StringType::GetCollation(fn.children[0]->return_type).empty() &&
+                StringType::GetCollation(fn.return_type).empty() &&
+                fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                fn.children[2]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
+                fn.children[2]->return_type.id() == LogicalTypeId::VARCHAR) {
+                const auto &pc = fn.children[1]->Cast<BoundConstantExpression>();
+                const auto &rc = fn.children[2]->Cast<BoundConstantExpression>();
+                if (!pc.value.IsNull() && !rc.value.IsNull() &&
+                    pc.value.type().id() == LogicalTypeId::VARCHAR &&
+                    rc.value.type().id() == LogicalTypeId::VARCHAR) {
+                    TqexDelimitedCaptureSpec cap_spec;
+                    supported = ParseAnchoredDelimitedCapture(
+                        pc.value.GetValue<string>(), rc.value.GetValue<string>(), cap_spec);
+                }
+            }
+            if (!supported) {
+                fail_reason =
+                    "UNSUPPORTED_REGEXP_REPLACE: pattern or replacement is outside anchored delimited capture grammar";
+                return false;
+            }
+        }
+    }
+    bool ok = true;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (ok && !ValidateExprUnsupportedFunctions(child, fail_reason)) {
+            ok = false;
+        }
+    });
+    return ok;
+}
+
 bool ValidateExprCollation(const Expression &expr, std::string &fail_reason) {
     std::string coll;
     if (ExprProgramLowerer::HasNonBinaryVarcharCollation(expr, coll)) {
         fail_reason = "NON_BINARY_COLLATION: " + coll;
         return false;
     }
-    return true;
+    return ValidateExprUnsupportedFunctions(expr, fail_reason);
 }
 
 bool IsSupportedAggregateFunctionName(const std::string &raw_name, bool is_distinct,

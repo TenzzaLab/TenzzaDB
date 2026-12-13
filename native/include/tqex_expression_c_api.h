@@ -67,6 +67,12 @@ typedef enum tqex_expression_opcode {
     // is intentionally a reference, not a copy: the evaluator keeps the
     // underlying value and validity tensors shared in its invocation memo.
     TQEX_EXPRESSION_OPCODE_REFERENCE = 24,
+    // Generalized TIMESTAMP date_trunc units (strictly appended to preserve ABI).
+    // SECOND and HOUR return TIMESTAMP (int64 microseconds, preserving +/-infinity).
+    // DAY returns DATE (int32 days since 1970-01-01, mapping +/-infinity -> INT32_MIN/MAX).
+    TQEX_EXPRESSION_OPCODE_DATE_TRUNC_SECOND = 25,
+    TQEX_EXPRESSION_OPCODE_DATE_TRUNC_HOUR = 26,
+    TQEX_EXPRESSION_OPCODE_DATE_TRUNC_DAY = 27,
 } tqex_expression_opcode;
 
 typedef struct tqex_expression_instruction {

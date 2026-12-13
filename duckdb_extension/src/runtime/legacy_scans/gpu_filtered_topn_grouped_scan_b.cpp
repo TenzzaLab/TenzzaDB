@@ -20,6 +20,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
+#include <iterator>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -623,6 +626,318 @@ bool GpuFiltTopNExtractAllPredicates(const NativePlan &plan, bool allow_like,
     return true;
 }
 
+namespace {
+
+struct ResSelRow {
+    int64_t ik[3];
+    uint8_t ivmask;
+    string s0;
+    string s1;
+    bool s0_null;
+    bool s1_null;
+    uint64_t count;
+    ResSelRow() : ivmask(0u), s0_null(true), s1_null(true), count(0ULL) {
+        ik[0] = 0;
+        ik[1] = 0;
+        ik[2] = 0;
+    }
+};
+
+struct FallbackCaseGroupKey {
+    int64_t ik[3];
+    uint8_t ivmask;
+    bool s0_null;
+    bool s1_null;
+    string s0;
+    string s1;
+    FallbackCaseGroupKey() : ivmask(0u), s0_null(true), s1_null(true) {
+        ik[0] = 0;
+        ik[1] = 0;
+        ik[2] = 0;
+    }
+    bool operator==(const FallbackCaseGroupKey &o) const {
+        return ivmask == o.ivmask && s0_null == o.s0_null && s1_null == o.s1_null &&
+               ik[0] == o.ik[0] && ik[1] == o.ik[1] && ik[2] == o.ik[2] &&
+               s0 == o.s0 && s1 == o.s1;
+    }
+};
+
+struct FallbackCaseGroupKeyHash {
+    size_t operator()(const FallbackCaseGroupKey &k) const {
+        uint64_t h = 14695981039346656037ULL;
+        const uint64_t flags = static_cast<uint64_t>(k.ivmask) |
+                               (static_cast<uint64_t>(k.s0_null ? 1u : 0u) << 8) |
+                               (static_cast<uint64_t>(k.s1_null ? 1u : 0u) << 9);
+        h = (h ^ flags) * 1099511628211ULL;
+        h = (h ^ static_cast<uint64_t>(k.ik[0])) * 1099511628211ULL;
+        h = (h ^ static_cast<uint64_t>(k.ik[1])) * 1099511628211ULL;
+        h = (h ^ static_cast<uint64_t>(k.ik[2])) * 1099511628211ULL;
+        if (!k.s0_null) {
+            h = (h ^ static_cast<uint64_t>(std::hash<string>()(k.s0))) * 1099511628211ULL;
+        }
+        if (!k.s1_null) {
+            h = (h ^ static_cast<uint64_t>(std::hash<string>()(k.s1))) * 1099511628211ULL;
+        }
+        return static_cast<size_t>(h);
+    }
+};
+
+bool ReadFixedFromUvf(const UnifiedVectorFormat &uvf, const LogicalType &t,
+                      idx_t row, int64_t &out_val) {
+    const idx_t idx = uvf.sel->get_index(row);
+    if (!uvf.validity.RowIsValid(idx)) {
+        return false;
+    }
+    switch (t.id()) {
+    case LogicalTypeId::TINYINT:
+        out_val = static_cast<int64_t>(UnifiedVectorFormat::GetData<int8_t>(uvf)[idx]);
+        return true;
+    case LogicalTypeId::SMALLINT:
+        out_val = static_cast<int64_t>(UnifiedVectorFormat::GetData<int16_t>(uvf)[idx]);
+        return true;
+    case LogicalTypeId::INTEGER:
+        out_val = static_cast<int64_t>(UnifiedVectorFormat::GetData<int32_t>(uvf)[idx]);
+        return true;
+    case LogicalTypeId::BIGINT:
+        out_val = UnifiedVectorFormat::GetData<int64_t>(uvf)[idx];
+        return true;
+    case LogicalTypeId::DATE:
+        out_val = static_cast<int64_t>(UnifiedVectorFormat::GetData<date_t>(uvf)[idx].days);
+        return true;
+    case LogicalTypeId::TIMESTAMP:
+    case LogicalTypeId::TIMESTAMP_TZ:
+        out_val = UnifiedVectorFormat::GetData<timestamp_t>(uvf)[idx].value;
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool EvalFallbackPred(int64_t v, const tqex_gpu_store::ResFixedPred &p) {
+    switch (p.op) {
+    case tqex_gpu_store::RP_EQ: return v == p.vals[0];
+    case tqex_gpu_store::RP_NE: return v != p.vals[0];
+    case tqex_gpu_store::RP_LT: return v < p.vals[0];
+    case tqex_gpu_store::RP_LE: return v <= p.vals[0];
+    case tqex_gpu_store::RP_GT: return v > p.vals[0];
+    case tqex_gpu_store::RP_GE: return v >= p.vals[0];
+    case tqex_gpu_store::RP_IN:
+        for (int32_t k = 0; k < p.in_count; ++k) {
+            if (v == p.vals[k]) return true;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+bool ExecuteNonLegacyStringCaseOverflowFallback(
+    ClientContext &client, DuckTableEntry &dt, const NativeScanSpec &scan,
+    const GpuFiltTopNPredSet &pset, const tqex_gpu_store::ResSelectiveGroupSpecV2 &spec_v2,
+    const StorageIndex pred_si[8], StorageIndex ne_si,
+    const idx_t int_key_slots[3], const StorageIndex int_key_si[3], uint32_t num_int_keys,
+    const idx_t str_key_slots[2], const StorageIndex str_key_si[2], uint32_t num_str_keys,
+    const idx_t case_pred_slots[4], const StorageIndex case_pred_si[4], uint32_t num_case_preds,
+    const string &case_else_literal, int32_t order_by_key0_asc,
+    size_t offset, size_t limit, std::vector<ResSelRow> &rows_out) {
+    for (uint32_t k = 0u; k < num_int_keys; ++k) {
+        if (spec_v2.base.int_key_transform[k] != tqex_gpu_store::RES_TR_IDENTITY) {
+            return false;
+        }
+    }
+    vector<StorageIndex> scan_cols;
+    vector<LogicalType> scan_types;
+    std::unordered_map<uint32_t, idx_t> oid_to_idx;
+    auto add_col = [&](StorageIndex si, const LogicalType &lt) -> idx_t {
+        const uint32_t oid = static_cast<uint32_t>(si.GetPrimaryIndex());
+        auto it = oid_to_idx.find(oid);
+        if (it != oid_to_idx.end()) {
+            return it->second;
+        }
+        const idx_t pos = scan_cols.size();
+        oid_to_idx[oid] = pos;
+        scan_cols.push_back(si);
+        scan_types.push_back(lt);
+        return pos;
+    };
+
+    idx_t pred_cidx[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (size_t p = 0; p < pset.fixed_preds.size(); ++p) {
+        pred_cidx[p] = add_col(pred_si[p], scan.output_types[pset.fixed_preds[p].scan_slot]);
+    }
+    idx_t ne_cidx = 0;
+    if (pset.has_nonempty_str) {
+        ne_cidx = add_col(ne_si, LogicalType::VARCHAR);
+    }
+    idx_t int_key_cidx[3] = {0, 0, 0};
+    for (uint32_t k = 0u; k < num_int_keys; ++k) {
+        int_key_cidx[k] = add_col(int_key_si[k], scan.output_types[int_key_slots[k]]);
+    }
+    idx_t str_key_cidx[2] = {0, 0};
+    for (uint32_t k = 0u; k < num_str_keys; ++k) {
+        str_key_cidx[k] = add_col(str_key_si[k], LogicalType::VARCHAR);
+    }
+    idx_t case_pred_cidx[4] = {0, 0, 0, 0};
+    for (uint32_t i = 0u; i < num_case_preds; ++i) {
+        case_pred_cidx[i] = add_col(case_pred_si[i], scan.output_types[case_pred_slots[i]]);
+    }
+
+    auto &tx = DuckTransaction::Get(client, dt.catalog);
+    TableScanState scan_state;
+    dt.GetStorage().InitializeScan(client, tx, scan_state, scan_cols, nullptr);
+
+    DataChunk chunk;
+    chunk.Initialize(client, scan_types);
+    vector<UnifiedVectorFormat> fmts(scan_cols.size());
+    std::unordered_map<FallbackCaseGroupKey, uint64_t, FallbackCaseGroupKeyHash> groups;
+    FallbackCaseGroupKey probe_key;
+
+    for (;;) {
+        chunk.Reset();
+        dt.GetStorage().Scan(tx, chunk, scan_state);
+        const idx_t n = chunk.size();
+        if (n == 0) {
+            break;
+        }
+        for (idx_t c = 0; c < scan_cols.size(); ++c) {
+            chunk.data[c].ToUnifiedFormat(n, fmts[c]);
+        }
+        const string_t *ne_data =
+            pset.has_nonempty_str ? UnifiedVectorFormat::GetData<string_t>(fmts[ne_cidx]) : nullptr;
+        const string_t *s0_data =
+            num_str_keys >= 1u ? UnifiedVectorFormat::GetData<string_t>(fmts[str_key_cidx[0]]) : nullptr;
+        const string_t *s1_data =
+            num_str_keys >= 2u ? UnifiedVectorFormat::GetData<string_t>(fmts[str_key_cidx[1]]) : nullptr;
+
+        for (idx_t r = 0; r < n; ++r) {
+            bool pass = true;
+            for (size_t p = 0; p < pset.fixed_preds.size(); ++p) {
+                int64_t v = 0;
+                if (!ReadFixedFromUvf(fmts[pred_cidx[p]], scan_types[pred_cidx[p]], r, v) ||
+                    !EvalFallbackPred(v, spec_v2.base.preds[p])) {
+                    pass = false;
+                    break;
+                }
+            }
+            if (!pass) continue;
+            if (pset.has_nonempty_str) {
+                const idx_t nidx = fmts[ne_cidx].sel->get_index(r);
+                if (!fmts[ne_cidx].validity.RowIsValid(nidx) || ne_data[nidx].GetSize() == 0) {
+                    continue;
+                }
+            }
+
+            probe_key.ivmask = 0u;
+            probe_key.ik[0] = 0;
+            probe_key.ik[1] = 0;
+            probe_key.ik[2] = 0;
+            for (uint32_t k = 0u; k < num_int_keys; ++k) {
+                int64_t kv = 0;
+                if (ReadFixedFromUvf(fmts[int_key_cidx[k]], scan_types[int_key_cidx[k]], r, kv)) {
+                    probe_key.ivmask |= static_cast<uint8_t>(1u << k);
+                    probe_key.ik[k] = kv;
+                }
+            }
+
+            bool cond_true = true;
+            for (uint32_t i = 0u; i < num_case_preds; ++i) {
+                int64_t cv = 0;
+                if (!ReadFixedFromUvf(fmts[case_pred_cidx[i]], scan_types[case_pred_cidx[i]], r, cv) ||
+                    !EvalFallbackPred(cv, spec_v2.case_preds[i])) {
+                    cond_true = false;
+                    break;
+                }
+            }
+            if (cond_true) {
+                const idx_t sidx = fmts[str_key_cidx[0]].sel->get_index(r);
+                if (fmts[str_key_cidx[0]].validity.RowIsValid(sidx)) {
+                    probe_key.s0_null = false;
+                    probe_key.s0.assign(s0_data[sidx].GetData(), s0_data[sidx].GetSize());
+                } else {
+                    probe_key.s0_null = true;
+                    probe_key.s0.clear();
+                }
+            } else {
+                probe_key.s0_null = false;
+                probe_key.s0 = case_else_literal;
+            }
+
+            if (num_str_keys >= 2u) {
+                const idx_t sidx1 = fmts[str_key_cidx[1]].sel->get_index(r);
+                if (fmts[str_key_cidx[1]].validity.RowIsValid(sidx1)) {
+                    probe_key.s1_null = false;
+                    probe_key.s1.assign(s1_data[sidx1].GetData(), s1_data[sidx1].GetSize());
+                } else {
+                    probe_key.s1_null = true;
+                    probe_key.s1.clear();
+                }
+            } else {
+                probe_key.s1_null = true;
+                probe_key.s1.clear();
+            }
+
+            auto it = groups.find(probe_key);
+            if (it != groups.end()) {
+                ++it->second;
+            } else {
+                groups.emplace(probe_key, 1ULL);
+            }
+        }
+    }
+
+    rows_out.clear();
+    if (offset >= groups.size() || limit == 0u) {
+        return true;
+    }
+    std::vector<ResSelRow> all_rows;
+    all_rows.reserve(groups.size());
+    for (auto it = groups.begin(); it != groups.end(); ++it) {
+        ResSelRow row;
+        row.ik[0] = it->first.ik[0];
+        row.ik[1] = it->first.ik[1];
+        row.ik[2] = it->first.ik[2];
+        row.ivmask = it->first.ivmask;
+        row.s0_null = it->first.s0_null;
+        row.s0 = it->first.s0;
+        row.s1_null = it->first.s1_null;
+        row.s1 = it->first.s1;
+        row.count = it->second;
+        all_rows.push_back(std::move(row));
+    }
+
+    auto cmp = [&](const ResSelRow &a, const ResSelRow &b) -> bool {
+        if (order_by_key0_asc != 0) {
+            const bool a_null = ((a.ivmask & 1u) == 0u);
+            const bool b_null = ((b.ivmask & 1u) == 0u);
+            if (a_null != b_null) return !a_null;
+            if (!a_null && a.ik[0] != b.ik[0]) return a.ik[0] < b.ik[0];
+        } else {
+            if (a.count != b.count) return a.count > b.count;
+        }
+        for (uint32_t k = 0u; k < num_int_keys; ++k) {
+            const bool a_null = ((a.ivmask & (1u << k)) == 0u);
+            const bool b_null = ((b.ivmask & (1u << k)) == 0u);
+            if (a_null != b_null) return !a_null;
+            if (!a_null && a.ik[k] != b.ik[k]) return a.ik[k] < b.ik[k];
+        }
+        if (a.s0_null != b.s0_null) return !a.s0_null;
+        if (!a.s0_null && a.s0 != b.s0) return a.s0 < b.s0;
+        if (a.s1_null != b.s1_null) return !a.s1_null;
+        if (!a.s1_null && a.s1 != b.s1) return a.s1 < b.s1;
+        return a.count > b.count;
+    };
+
+    const size_t take_end = std::min(all_rows.size(), offset + limit);
+    std::partial_sort(all_rows.begin(), all_rows.begin() + static_cast<std::ptrdiff_t>(take_end),
+                      all_rows.end(), cmp);
+    rows_out.assign(
+        std::make_move_iterator(all_rows.begin() + static_cast<std::ptrdiff_t>(offset)),
+        std::make_move_iterator(all_rows.begin() + static_cast<std::ptrdiff_t>(take_end)));
+    return true;
+}
+
+} // namespace
+
 // ============================================================================
 // Entry Point 3: TryGpuSelectiveGrouped (Selective Multi-Predicate Grouped COUNT(*))
 // ============================================================================
@@ -654,7 +969,10 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
 
     const tqex_gpu_store::GpuColumnStoreAPI *store =
         plan.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-    if (!store || !store->res_selective_grouped_topn || !TqexGpuStoreEnabled()) return false;
+    if (!store || (!store->res_selective_grouped_topn_v2 && !store->res_selective_grouped_topn) ||
+        !TqexGpuStoreEnabled()) {
+        return false;
+    }
 
     const NativeScanSpec &scan = *plan.scan;
     auto &table_entry = scan.bind_data->Cast<TableScanBindData>().table;
@@ -665,22 +983,24 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
     const uint64_t total_rows = dt.GetStorage().GetTotalRows();
     if (!total_rows || total_rows > (1ULL << 30)) return false;
 
-    // Require >= 1 selective fixed predicate (and no LIKE predicates)
+    // Extract optional selective fixed predicates (no LIKE predicates)
     GpuFiltTopNPredSet pset;
     if (!GpuFiltTopNExtractAllPredicates(plan, false, 8u, pset)) return false;
-    if (pset.fixed_preds.empty() || pset.has_like) return false;
+    if (pset.has_like) return false;
 
     // Inspect optional expressions:
     //   E0: none
-    //   E1: string_case (CASE WHEN (col0 == val0 AND col1 == val1) THEN str_col ELSE '' END)
-    //   E2: single DATE_TRUNC('minute', ts) or EXTRACT(minute FROM ts)
+    //   E1: generalized string_case (CASE WHEN <1..4 preds> THEN str_col ELSE const_str END)
+    //   E2: single DATE_TRUNC(second/minute/hour/day, ts) or EXTRACT(minute FROM ts)
     bool has_case = false;
-    idx_t case_c0_slot = DConstants::INVALID_INDEX;
-    idx_t case_c1_slot = DConstants::INVALID_INDEX;
+    uint32_t num_case_preds = 0u;
+    idx_t case_pred_slots[4] = {DConstants::INVALID_INDEX, DConstants::INVALID_INDEX,
+                                DConstants::INVALID_INDEX, DConstants::INVALID_INDEX};
+    int32_t case_pred_ops[4] = {0, 0, 0, 0};
+    int64_t case_pred_vals[4] = {0, 0, 0, 0};
     idx_t case_ref_slot = DConstants::INVALID_INDEX;
     idx_t case_out_slot = DConstants::INVALID_INDEX;
-    int64_t case_val0 = 0;
-    int64_t case_val1 = 0;
+    string case_else_literal;
 
     bool has_ts_tr = false;
     idx_t ts_in_slot = DConstants::INVALID_INDEX;
@@ -688,50 +1008,46 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
     int32_t ts_transform = tqex_gpu_store::RES_TR_IDENTITY;
 
     if (plan.string_case) {
-        if (plan.expression_instructions.size() != 7u || plan.expression_outputs.size() != 1u ||
-            plan.expression_output_indices.size() != 1u ||
-            plan.expression_output_indices[0] != plan.string_case->condition_output_index ||
-            plan.expression_outputs[0].instruction_offset != 0 ||
-            plan.expression_outputs[0].instruction_count != 7 ||
-            plan.expression_outputs[0].result_type != TQEX_EXPRESSION_SCALAR_BOOL) {
+        const NativeStringCaseSpec &sc = *plan.string_case;
+        if (!store->res_selective_grouped_topn_v2) {
             return false;
         }
-        const tqex_expression_instruction &i0 = plan.expression_instructions[0];
-        const tqex_expression_instruction &i1 = plan.expression_instructions[1];
-        const tqex_expression_instruction &i2 = plan.expression_instructions[2];
-        const tqex_expression_instruction &i3 = plan.expression_instructions[3];
-        const tqex_expression_instruction &i4 = plan.expression_instructions[4];
-        const tqex_expression_instruction &i5 = plan.expression_instructions[5];
-        const tqex_expression_instruction &i6 = plan.expression_instructions[6];
-        if (i0.opcode != TQEX_EXPRESSION_OPCODE_COLUMN ||
-            i1.opcode != TQEX_EXPRESSION_OPCODE_CONSTANT || i1.is_null != 0 ||
-            i2.opcode != TQEX_EXPRESSION_OPCODE_EQUAL ||
-            i3.opcode != TQEX_EXPRESSION_OPCODE_COLUMN ||
-            i4.opcode != TQEX_EXPRESSION_OPCODE_CONSTANT || i4.is_null != 0 ||
-            i5.opcode != TQEX_EXPRESSION_OPCODE_EQUAL ||
-            i6.opcode != TQEX_EXPRESSION_OPCODE_AND ||
-            i0.input_index < 0 || static_cast<size_t>(i0.input_index) >= plan.expression_input_indices.size() ||
-            i3.input_index < 0 || static_cast<size_t>(i3.input_index) >= plan.expression_input_indices.size()) {
+        if (sc.predicates.empty() || sc.predicates.size() > 4u ||
+            sc.else_literal.size() > 256u) {
             return false;
         }
-        case_c0_slot = plan.expression_input_indices[static_cast<size_t>(i0.input_index)];
-        case_c1_slot = plan.expression_input_indices[static_cast<size_t>(i3.input_index)];
-        case_val0 = i1.int64_value;
-        case_val1 = i4.int64_value;
-        case_ref_slot = plan.string_case->source_input_index;
-        case_out_slot = plan.string_case->output_index;
-        if (case_c0_slot >= scan.output_types.size() || case_c0_slot >= scan.column_ids.size() ||
-            scan.column_ids[case_c0_slot].IsVirtualColumn() ||
-            !GpuFiltTopNIsFixedType(scan.output_types[case_c0_slot]) ||
-            case_c1_slot >= scan.output_types.size() || case_c1_slot >= scan.column_ids.size() ||
-            scan.column_ids[case_c1_slot].IsVirtualColumn() ||
-            !GpuFiltTopNIsFixedType(scan.output_types[case_c1_slot]) ||
-            case_ref_slot >= scan.output_types.size() || case_ref_slot >= scan.column_ids.size() ||
+        const bool expr_ok =
+            sc.is_legacy_zero_empty_pair
+                ? (plan.expression_outputs.size() == 1u &&
+                   plan.expression_output_indices.size() == 1u &&
+                   plan.expression_output_indices[0] == sc.condition_output_index)
+                : (plan.expression_outputs.empty() && plan.expression_instructions.empty());
+        if (!expr_ok) {
+            return false;
+        }
+        case_ref_slot = sc.source_input_index;
+        case_out_slot = sc.output_index;
+        if (case_ref_slot >= scan.output_types.size() || case_ref_slot >= scan.column_ids.size() ||
             scan.column_ids[case_ref_slot].IsVirtualColumn() ||
             scan.output_types[case_ref_slot].id() != LogicalTypeId::VARCHAR ||
             !StringType::GetCollation(scan.output_types[case_ref_slot]).empty()) {
             return false;
         }
+        num_case_preds = static_cast<uint32_t>(sc.predicates.size());
+        for (uint32_t i = 0u; i < num_case_preds; ++i) {
+            const NativeStringCasePredSpec &cp = sc.predicates[i];
+            if (cp.input_index >= scan.output_types.size() ||
+                cp.input_index >= scan.column_ids.size() ||
+                scan.column_ids[cp.input_index].IsVirtualColumn() ||
+                !GpuFiltTopNIsFixedType(scan.output_types[cp.input_index]) ||
+                cp.op < tqex_gpu_store::RP_EQ || cp.op > tqex_gpu_store::RP_GE) {
+                return false;
+            }
+            case_pred_slots[i] = cp.input_index;
+            case_pred_ops[i] = cp.op;
+            case_pred_vals[i] = cp.cmp_val;
+        }
+        case_else_literal = sc.else_literal;
         has_case = true;
     } else if (!plan.expression_instructions.empty() || !plan.expression_outputs.empty()) {
         if (plan.expression_instructions.size() != 2u || plan.expression_outputs.size() != 1u ||
@@ -743,16 +1059,31 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
         }
         const tqex_expression_instruction &c_ins = plan.expression_instructions[0];
         const tqex_expression_instruction &t_ins = plan.expression_instructions[1];
+        const tqex_expression_output_spec &out_spec = plan.expression_outputs[0];
         if (c_ins.opcode != TQEX_EXPRESSION_OPCODE_COLUMN ||
             c_ins.result_type != TQEX_EXPRESSION_SCALAR_TIMESTAMP ||
             c_ins.input_index != 0) {
             return false;
         }
-        if (t_ins.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE &&
-            t_ins.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP) {
+        if (t_ins.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_SECOND &&
+            t_ins.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP &&
+            out_spec.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP) {
+            ts_transform = tqex_gpu_store::RES_TR_DATE_TRUNC_SECOND_US;
+        } else if (t_ins.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE &&
+                   t_ins.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP &&
+                   out_spec.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP) {
             ts_transform = tqex_gpu_store::RES_TR_DATE_TRUNC_MINUTE_US;
+        } else if (t_ins.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_HOUR &&
+                   t_ins.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP &&
+                   out_spec.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP) {
+            ts_transform = tqex_gpu_store::RES_TR_DATE_TRUNC_HOUR_US;
+        } else if (t_ins.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_DAY &&
+                   t_ins.result_type == TQEX_EXPRESSION_SCALAR_DATE &&
+                   out_spec.result_type == TQEX_EXPRESSION_SCALAR_DATE) {
+            ts_transform = tqex_gpu_store::RES_TR_DATE_TRUNC_DAY_DAYS;
         } else if (t_ins.opcode == TQEX_EXPRESSION_OPCODE_EXTRACT_MINUTE &&
-                   t_ins.result_type == TQEX_EXPRESSION_SCALAR_INT64) {
+                   t_ins.result_type == TQEX_EXPRESSION_SCALAR_INT64 &&
+                   out_spec.result_type == TQEX_EXPRESSION_SCALAR_INT64) {
             ts_transform = tqex_gpu_store::RES_TR_EXTRACT_MINUTE_US;
         } else {
             return false;
@@ -760,13 +1091,25 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
         ts_in_slot = plan.expression_input_indices[0];
         ts_out_slot = plan.expression_output_indices[0];
         if (ts_in_slot >= scan.output_types.size() || ts_in_slot >= scan.column_ids.size() ||
-            scan.column_ids[ts_in_slot].IsVirtualColumn() ||
-            (scan.output_types[ts_in_slot].id() != LogicalTypeId::TIMESTAMP &&
-             scan.output_types[ts_in_slot].id() != LogicalTypeId::TIMESTAMP_TZ)) {
+            scan.column_ids[ts_in_slot].IsVirtualColumn()) {
+            return false;
+        }
+        const LogicalTypeId src_tid = scan.output_types[ts_in_slot].id();
+        if (ts_transform == tqex_gpu_store::RES_TR_EXTRACT_MINUTE_US) {
+            if (src_tid != LogicalTypeId::TIMESTAMP && src_tid != LogicalTypeId::TIMESTAMP_TZ) {
+                return false;
+            }
+        } else if (src_tid != LogicalTypeId::TIMESTAMP) {
             return false;
         }
         has_ts_tr = true;
     }
+
+    // Require >= 1 selective fixed predicate unless executing generalized string_case or temporal transform.
+    if (pset.fixed_preds.empty() && !has_case && !has_ts_tr) return false;
+    // Unfiltered scans exceeding the selective-grouped survivor buffer cap (8M rows) must not
+    // waste a full-table FlexSelFilterKernel pass before falling through to non-selective paths.
+    if (pset.fixed_preds.empty() && !pset.has_nonempty_str && total_rows > (8ULL << 20)) return false;
 
     // Map SQL group keys -> up to 3 int keys and up to 2 str keys
     const idx_t num_keys = GroupedKeyCount(plan);
@@ -815,8 +1158,14 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
 
         if (has_ts_tr && src == ts_out_slot) {
             if (saw_ts_key || num_int_keys >= 3u) return false;
-            if (ts_transform == tqex_gpu_store::RES_TR_DATE_TRUNC_MINUTE_US &&
+            if ((ts_transform == tqex_gpu_store::RES_TR_DATE_TRUNC_SECOND_US ||
+                 ts_transform == tqex_gpu_store::RES_TR_DATE_TRUNC_MINUTE_US ||
+                 ts_transform == tqex_gpu_store::RES_TR_DATE_TRUNC_HOUR_US) &&
                 kt.id() != LogicalTypeId::TIMESTAMP && kt.id() != LogicalTypeId::TIMESTAMP_TZ) {
+                return false;
+            }
+            if (ts_transform == tqex_gpu_store::RES_TR_DATE_TRUNC_DAY_DAYS &&
+                kt.id() != LogicalTypeId::DATE) {
                 return false;
             }
             if (ts_transform == tqex_gpu_store::RES_TR_EXTRACT_MINUTE_US &&
@@ -892,6 +1241,9 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
         if (src == agg_offset && plan.types[col] != LogicalType::BIGINT) return false;
     }
 
+    // Unfiltered composite (int/temporal, string) grouped counts belong to TryGpuCompositeStrCount.
+    if (pset.fixed_preds.empty() && !has_case && num_str_keys > 0u) return false;
+
     // Resolve all storage indices upfront and populate spec before any I/O.
     const uint64_t th = TqexGpuTableHash(dt);
     tqex_gpu_store::ResSelectiveGroupSpec spec;
@@ -911,8 +1263,7 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
     StorageIndex ne_si;
     StorageIndex int_key_si[3];
     StorageIndex str_key_si[2];
-    StorageIndex case_c0_si;
-    StorageIndex case_c1_si;
+    StorageIndex case_pred_si[4];
 
     for (size_t p = 0; p < pset.fixed_preds.size(); ++p) {
         const GpuFiltTopNPredItem &pr_item = pset.fixed_preds[p];
@@ -935,14 +1286,34 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
         str_key_si[k] = ResolveLateFetchStorageIndex(dt, scan.column_ids[str_key_slots[k]]);
         spec.str_key_col_idx[k] = static_cast<uint32_t>(str_key_si[k].GetPrimaryIndex());
     }
+
+    tqex_gpu_store::ResSelectiveGroupSpecV2 spec_v2;
+    std::memset(&spec_v2, 0, sizeof(spec_v2));
     if (has_case) {
-        case_c0_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[case_c0_slot]);
-        case_c1_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[case_c1_slot]);
-        spec.case_col0 = static_cast<uint32_t>(case_c0_si.GetPrimaryIndex());
-        spec.case_val0 = case_val0;
-        spec.case_col1 = static_cast<uint32_t>(case_c1_si.GetPrimaryIndex());
-        spec.case_val1 = case_val1;
+        spec_v2.num_case_preds = num_case_preds;
+        for (uint32_t i = 0u; i < num_case_preds; ++i) {
+            case_pred_si[i] = ResolveLateFetchStorageIndex(dt, scan.column_ids[case_pred_slots[i]]);
+            spec_v2.case_preds[i].col_idx = static_cast<uint32_t>(case_pred_si[i].GetPrimaryIndex());
+            spec_v2.case_preds[i].op = case_pred_ops[i];
+            spec_v2.case_preds[i].in_count = 1;
+            spec_v2.case_preds[i].vals[0] = case_pred_vals[i];
+        }
+        spec_v2.case_else_len = static_cast<uint32_t>(case_else_literal.size());
+        if (!case_else_literal.empty()) {
+            std::memcpy(spec_v2.case_else_bytes, case_else_literal.data(),
+                        case_else_literal.size());
+        }
+        spec.case_col0 = spec_v2.case_preds[0].col_idx;
+        spec.case_val0 = spec_v2.case_preds[0].vals[0];
+        if (num_case_preds >= 2u) {
+            spec.case_col1 = spec_v2.case_preds[1].col_idx;
+            spec.case_val1 = spec_v2.case_preds[1].vals[0];
+        } else {
+            spec.case_col1 = spec_v2.case_preds[0].col_idx;
+            spec.case_val1 = spec_v2.case_preds[0].vals[0];
+        }
     }
+    spec_v2.base = spec;
 
     // Zero-pin RowGroup ZoneMap pruning on fixed predicates (and optional <> '' string stats) first!
     std::vector<tqex::RgFilterPred> rg_preds;
@@ -996,26 +1367,18 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
             all_full_resident = false;
         }
     }
-    if (all_full_resident && has_case &&
-        (!GpuFiltTopNIsFullFixedResident(store, th, total_rows, spec.case_col0) ||
-         !GpuFiltTopNIsFullFixedResident(store, th, total_rows, spec.case_col1))) {
-        all_full_resident = false;
+    if (all_full_resident && has_case) {
+        for (uint32_t i = 0u; i < num_case_preds; ++i) {
+            if (!GpuFiltTopNIsFullFixedResident(store, th, total_rows,
+                                                spec_v2.case_preds[i].col_idx)) {
+                all_full_resident = false;
+                break;
+            }
+        }
     }
 
     plan.aggregate_backend.Wait();
 
-    struct ResSelRow {
-        int64_t ik[3];
-        uint8_t ivmask;
-        string s0;
-        string s1;
-        bool s0_null;
-        bool s1_null;
-        uint64_t count;
-        ResSelRow() : ivmask(0u), s0_null(true), s1_null(true), count(0ULL) {
-            ik[0] = 0; ik[1] = 0; ik[2] = 0;
-        }
-    };
     std::vector<ResSelRow> rows;
     auto emit_cb = [](void *u, const int64_t int_keys[3], uint8_t int_valid_mask,
                       const uint8_t *str0_bytes, uint32_t str0_len, int32_t str0_null,
@@ -1047,9 +1410,14 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
     // string column is not yet cached, evaluate the cheap fixed predicates on GPU first.
     // When 0 rows match -> return empty with ZERO string I/O; when < 1024 rows match -> restrict
     // `pr.surviving` to ONLY the exact matching RGs so payload strings on empty RGs are never pinned!
+    const bool has_sparse_grouped_api =
+        (store->res_sparse_selective_grouped_v2 != nullptr) ||
+        (!has_case && store->res_sparse_selective_grouped != nullptr);
+
     if (!all_full_resident && pruned_ok && pr.surviving.size() > 8u &&
-        (num_str_keys > 0u || pset.has_nonempty_str) && pset.fixed_preds.size() <= 4u &&
-        store->res_filtered_topn != nullptr && store->res_sparse_selective_grouped != nullptr) {
+        (num_str_keys > 0u || pset.has_nonempty_str) &&
+        !pset.fixed_preds.empty() && pset.fixed_preds.size() <= 4u &&
+        store->res_filtered_topn != nullptr && has_sparse_grouped_api) {
         auto str_col_missing_for_rgs = [&](uint32_t cidx) -> bool {
             if (GpuFiltTopNIsFullStrResident(store, th, total_rows, cidx)) return false;
             if (!store->has_sparse_rg) return true;
@@ -1189,7 +1557,7 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
     if (!all_full_resident && pruned_ok &&
         GpuFiltTopNShouldUseSparse(pr.pruned_rgs, pr.surviving.size(), pr.total_rgs,
                                    pr.surviving_rows, pr.total_rows) &&
-        store->res_sparse_selective_grouped != nullptr) {
+        has_sparse_grouped_api) {
         RowGroupCollection &coll = *rg_view.Collection();
         std::unordered_set<uint32_t> loaded_fixed;
         std::unordered_set<uint32_t> loaded_str;
@@ -1231,22 +1599,39 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
         for (uint32_t k = 0u; k < num_str_keys && sparse_load_ok; ++k) {
             sparse_load_ok = ensure_ss(str_key_si[k]);
         }
-        if (sparse_load_ok && has_case) {
-            sparse_load_ok = ensure_sf(case_c0_si, scan.output_types[case_c0_slot]) &&
-                             ensure_sf(case_c1_si, scan.output_types[case_c1_slot]);
+        for (uint32_t i = 0u; i < num_case_preds && sparse_load_ok; ++i) {
+            sparse_load_ok = ensure_sf(case_pred_si[i], scan.output_types[case_pred_slots[i]]);
         }
         if (sparse_load_ok && !uploaded_any_sparse) {
-            sparse_load_ok = EnsureGpuSparseRgFixed(
-                ctx.client, coll, th, total_rows, pred_si[0],
-                scan.output_types[pset.fixed_preds[0].scan_slot], pr.surviving, store);
+            if (!pset.fixed_preds.empty()) {
+                sparse_load_ok = EnsureGpuSparseRgFixed(
+                    ctx.client, coll, th, total_rows, pred_si[0],
+                    scan.output_types[pset.fixed_preds[0].scan_slot], pr.surviving, store);
+            } else if (has_case && num_case_preds > 0u) {
+                sparse_load_ok = EnsureGpuSparseRgFixed(
+                    ctx.client, coll, th, total_rows, case_pred_si[0],
+                    scan.output_types[case_pred_slots[0]], pr.surviving, store);
+            } else if (num_int_keys > 0u) {
+                sparse_load_ok = EnsureGpuSparseRgFixed(
+                    ctx.client, coll, th, total_rows, int_key_si[0],
+                    scan.output_types[int_key_slots[0]], pr.surviving, store);
+            } else {
+                sparse_load_ok = false;
+            }
         }
 
         if (sparse_load_ok) {
             std::vector<uint32_t> rg_ids;
             GpuFiltTopNExtractRgIds(pr.surviving, rg_ids);
             rows.clear();
-            const int sp_rc = store->res_sparse_selective_grouped(
-                &spec, rg_ids.data(), static_cast<uint32_t>(rg_ids.size()), emit_cb, &rows);
+            const int sp_rc =
+                store->res_sparse_selective_grouped_v2
+                    ? store->res_sparse_selective_grouped_v2(
+                          &spec_v2, rg_ids.data(), static_cast<uint32_t>(rg_ids.size()), emit_cb,
+                          &rows)
+                    : store->res_sparse_selective_grouped(
+                          &spec, rg_ids.data(), static_cast<uint32_t>(rg_ids.size()), emit_cb,
+                          &rows);
             if (GpuFiltTopNTraceEnabled()) {
                 std::fprintf(stderr,
                              "TQEX_RES_FILTERED_TOPN_TRACE op=selective_grouped_sparse rc=%d "
@@ -1265,42 +1650,73 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
     // EnsureGpuVarcharNativeCompColumn (zero forced cold COL_VARCHAR_DICT).
     if (!executed_sparse) {
         std::vector<GpuFixedCompColSpec> fixed_specs;
+        std::unordered_set<uint32_t> seen_fixed_cols;
+        auto add_fixed_col = [&](StorageIndex si, const LogicalType &lt) {
+            const uint32_t cid = static_cast<uint32_t>(si.GetPrimaryIndex());
+            if (seen_fixed_cols.insert(cid).second) {
+                fixed_specs.push_back(GpuFixedCompColSpec(si, lt));
+            }
+        };
         for (size_t p = 0; p < pset.fixed_preds.size(); ++p) {
-            fixed_specs.push_back(
-                GpuFixedCompColSpec(pred_si[p], scan.output_types[pset.fixed_preds[p].scan_slot]));
+            add_fixed_col(pred_si[p], scan.output_types[pset.fixed_preds[p].scan_slot]);
         }
         for (uint32_t k = 0u; k < num_int_keys; ++k) {
-            fixed_specs.push_back(
-                GpuFixedCompColSpec(int_key_si[k], scan.output_types[int_key_slots[k]]));
+            add_fixed_col(int_key_si[k], scan.output_types[int_key_slots[k]]);
         }
-        if (has_case) {
-            fixed_specs.push_back(GpuFixedCompColSpec(case_c0_si, scan.output_types[case_c0_slot]));
-            fixed_specs.push_back(GpuFixedCompColSpec(case_c1_si, scan.output_types[case_c1_slot]));
+        for (uint32_t i = 0u; i < num_case_preds; ++i) {
+            add_fixed_col(case_pred_si[i], scan.output_types[case_pred_slots[i]]);
         }
         std::vector<StorageIndex> str_cols;
+        std::unordered_set<uint32_t> seen_str_cols;
+        auto add_str_col = [&](StorageIndex si) {
+            const uint32_t cid = static_cast<uint32_t>(si.GetPrimaryIndex());
+            if (seen_str_cols.insert(cid).second) {
+                str_cols.push_back(si);
+            }
+        };
         if (pset.has_nonempty_str) {
-            str_cols.push_back(ne_si);
+            add_str_col(ne_si);
         }
         for (uint32_t k = 0u; k < num_str_keys; ++k) {
-            str_cols.push_back(str_key_si[k]);
+            add_str_col(str_key_si[k]);
         }
-        if (!EnsureGpuMixedCompColumns(ctx.client, dt, th, total_rows, fixed_specs, str_cols,
-                                       store)) {
-            return false;
+        const bool is_non_legacy_case =
+            has_case && plan.string_case && !plan.string_case->is_legacy_zero_empty_pair;
+        const bool uploaded_ok = EnsureGpuMixedCompColumns(
+            ctx.client, dt, th, total_rows, fixed_specs, str_cols, store);
+        int rc = -1;
+        if (uploaded_ok) {
+            rows.clear();
+            rc = store->res_selective_grouped_topn_v2
+                     ? store->res_selective_grouped_topn_v2(&spec_v2, emit_cb, &rows)
+                     : store->res_selective_grouped_topn(&spec, emit_cb, &rows);
+            if (GpuFiltTopNTraceEnabled()) {
+                std::fprintf(stderr,
+                             "TQEX_RES_FILTERED_TOPN_TRACE op=selective_grouped rc=%d rows=%llu "
+                             "npreds=%u nint=%u nstr=%u\n",
+                             rc, static_cast<unsigned long long>(rows.size()),
+                             static_cast<unsigned>(spec.num_preds),
+                             static_cast<unsigned>(spec.num_int_keys),
+                             static_cast<unsigned>(spec.num_str_keys));
+            }
         }
-
-        rows.clear();
-        const int rc = store->res_selective_grouped_topn(&spec, emit_cb, &rows);
-        if (GpuFiltTopNTraceEnabled()) {
-            std::fprintf(stderr,
-                         "TQEX_RES_FILTERED_TOPN_TRACE op=selective_grouped rc=%d rows=%llu "
-                         "npreds=%u nint=%u nstr=%u\n",
-                         rc, static_cast<unsigned long long>(rows.size()),
-                         static_cast<unsigned>(spec.num_preds),
-                         static_cast<unsigned>(spec.num_int_keys),
-                         static_cast<unsigned>(spec.num_str_keys));
+        if (rc != 0) {
+            if (is_non_legacy_case) {
+                rows.clear();
+                if (!ExecuteNonLegacyStringCaseOverflowFallback(
+                        ctx.client, dt, scan, pset, spec_v2, pred_si, ne_si,
+                        int_key_slots, int_key_si, num_int_keys,
+                        str_key_slots, str_key_si, num_str_keys,
+                        case_pred_slots, case_pred_si, num_case_preds,
+                        case_else_literal, order_by_key0_asc,
+                        static_cast<size_t>(plan.grouped_offset),
+                        static_cast<size_t>(plan.grouped_limit), rows)) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
         }
-        if (rc != 0) return false;
     }
 
     out.SetCardinality(rows.size());

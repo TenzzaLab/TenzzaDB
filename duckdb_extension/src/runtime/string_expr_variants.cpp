@@ -277,6 +277,12 @@ void LoadApiLocked(ApiLoaderState &state) {
         ResolveSym<TqexStringLexDictEvalFn>(loaded, "tqex_string_lex_dict_eval_v1");
     state.table.string_bloom_topk =
         ResolveSym<TqexStringBloomTopKFn>(loaded, "tqex_string_bloom_topk_v1");
+    state.table.string_eval_compressed_v2 =
+        ResolveSym<TqexStringEvalCompressedV2Fn>(loaded, "tqex_string_eval_compressed_v2");
+    state.table.string_tcr_flat_eval_v2 =
+        ResolveSym<TqexStringTcrFlatEvalV2Fn>(loaded, "tqex_string_tcr_flat_eval_v2");
+    state.table.string_lex_dict_eval_v2 =
+        ResolveSym<TqexStringLexDictEvalV2Fn>(loaded, "tqex_string_lex_dict_eval_v2");
 
     if (state.table.string_abi_version_fn != nullptr) {
         state.table.string_abi_version = state.table.string_abi_version_fn();

@@ -1220,12 +1220,6 @@ struct DevSelKeyParams {
 
     uint32_t num_str_keys = 0;
     const uint32_t *str_codes[2]{};
-
-    int32_t has_case_str0 = 0;
-    DevFixedColView case_c0{};
-    int64_t case_val0 = 0;
-    DevFixedColView case_c1{};
-    int64_t case_val1 = 0;
 };
 
 struct DevSelKey {
@@ -1247,16 +1241,7 @@ __device__ __forceinline__ DevSelKey ExtractSelKeyDev(const DevSelKeyParams &kp,
         }
     }
     if (kp.num_str_keys >= 1u) {
-        if (kp.has_case_str0) {
-            const bool v0 = (!kp.case_c0.d_valid || kp.case_c0.d_valid[r] != 0u);
-            const bool v1 = (!kp.case_c1.d_valid || kp.case_c1.d_valid[r] != 0u);
-            const bool cond = v0 && v1 &&
-                              (ReadFixedValDev(kp.case_c0.d_data, kp.case_c0.width, r) == kp.case_val0) &&
-                              (ReadFixedValDev(kp.case_c1.d_data, kp.case_c1.width, r) == kp.case_val1);
-            k.sc[0] = cond ? kp.str_codes[0][r] : 0u;
-        } else {
-            k.sc[0] = kp.str_codes[0][r];
-        }
+        k.sc[0] = kp.str_codes[0][r];
     }
     if (kp.num_str_keys >= 2u) {
         k.sc[1] = kp.str_codes[1][r];
@@ -1457,11 +1442,24 @@ struct FlexSelGroupSlot {
 struct FlexSelGroupOut {
     int64_t ik[3];
     uint64_t count;
+    uint64_t s0_pfx;
     uint32_t row_id;
     uint8_t ivmask;
     uint8_t case_active;
-    uint8_t _pad[2];
+    uint8_t s0_null;
+    uint8_t _pad;
 };
+static_assert(sizeof(FlexSelGroupOut) == 48u);
+
+struct DevCasePred {
+    const void *d_data = nullptr;
+    const uint8_t *d_valid = nullptr;
+    int64_t val = 0LL;
+    int32_t op = RP_EQ;
+    uint8_t width = 8u;
+    uint8_t _pad[3]{};
+};
+static_assert(sizeof(DevCasePred) == 32u);
 
 struct FlexSelKeyPack {
     uint32_t num_int_keys = 0u;
@@ -1469,12 +1467,66 @@ struct FlexSelKeyPack {
     int32_t int_tr[3]{};
     uint32_t num_str_keys = 0u;
     FlexStrColDev str_cols[2]{};
-    int32_t has_case_str0 = 0;
-    DevFixedColView case_c0{};
-    int64_t case_val0 = 0LL;
-    DevFixedColView case_c1{};
-    int64_t case_val1 = 0LL;
+    uint32_t num_case_preds = 0u;
+    uint32_t case_else_len = 0u;
+    DevCasePred case_preds[4]{};
+    const uint8_t *d_case_else = nullptr;
+    uint64_t case_else_hash = 0xBF58476D1CE4E5B9ULL;
+    uint64_t case_else_pfx = 0ULL;
 };
+static_assert(sizeof(FlexSelKeyPack) <= 1024u);
+
+static inline uint64_t ComputeCaseElseHash64Host(const uint8_t *bytes, uint32_t len) {
+    if (len == 0u) return 0xBF58476D1CE4E5B9ULL;
+    uint64_t h = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(len) * 0xBF58476D1CE4E5B9ULL);
+    uint32_t pos = 0u;
+    while (pos + 8u <= len) {
+        const uint64_t w = static_cast<uint64_t>(bytes[pos]) |
+                           (static_cast<uint64_t>(bytes[pos + 1]) << 8) |
+                           (static_cast<uint64_t>(bytes[pos + 2]) << 16) |
+                           (static_cast<uint64_t>(bytes[pos + 3]) << 24) |
+                           (static_cast<uint64_t>(bytes[pos + 4]) << 32) |
+                           (static_cast<uint64_t>(bytes[pos + 5]) << 40) |
+                           (static_cast<uint64_t>(bytes[pos + 6]) << 48) |
+                           (static_cast<uint64_t>(bytes[pos + 7]) << 56);
+        h ^= w;
+        h *= 0x9E3779B185EBCA87ULL;
+        h ^= h >> 31;
+        pos += 8u;
+    }
+    uint64_t tail = 0ULL;
+    for (uint32_t shift = 0u; pos < len; ++pos, shift += 8u) {
+        tail |= static_cast<uint64_t>(bytes[pos]) << shift;
+    }
+    h ^= tail;
+    h *= 0xFF51AFD7ED558CCDULL;
+    h ^= h >> 33;
+    h *= 0xC4CEB9FE1A85EC53ULL;
+    h ^= h >> 33;
+    return h ? h : 1ULL;
+}
+
+static inline uint64_t ComputeCaseElsePfxHost(const uint8_t *bytes, uint32_t len) {
+    if (len == 0u) return 0ULL;
+    uint64_t key = 0ULL;
+    for (uint32_t j = 0u; j < 7u; ++j) {
+        const uint64_t code = (j < len) ? (static_cast<uint64_t>(bytes[j]) + 1ULL) : 0ULL;
+        key = (key << 9u) | code;
+    }
+    return key;
+}
+
+__device__ __forceinline__ bool EvalCasePredValDev(int64_t v, int32_t op, int64_t rhs) {
+    switch (op) {
+    case RP_EQ: return v == rhs;
+    case RP_NE: return v != rhs;
+    case RP_LT: return v < rhs;
+    case RP_LE: return v <= rhs;
+    case RP_GT: return v > rhs;
+    case RP_GE: return v >= rhs;
+    default: return false;
+    }
+}
 
 __device__ __forceinline__ bool EvalFlexTopNRowFilter(const FlexTopNFilterPack &f, uint32_t rid,
                                                       const uint64_t *sm_like_mask) {
@@ -1906,12 +1958,14 @@ static int RunFilteredTopNFixedPrimaryFlex(
 }
 
 __device__ __forceinline__ bool EvalCaseStr0Active(const FlexSelKeyPack &kp, uint32_t rid) {
-    if (!kp.has_case_str0) return true;
-    if (kp.case_c0.d_valid && !kp.case_c0.d_valid[rid]) return false;
-    if (kp.case_c1.d_valid && !kp.case_c1.d_valid[rid]) return false;
-    const int64_t v0 = ReadFixedValDev(kp.case_c0.d_data, kp.case_c0.width, rid);
-    const int64_t v1 = ReadFixedValDev(kp.case_c1.d_data, kp.case_c1.width, rid);
-    return (v0 == kp.case_val0 && v1 == kp.case_val1);
+    if (kp.num_case_preds == 0u) return true;
+    for (uint32_t p = 0u; p < kp.num_case_preds; ++p) {
+        const DevCasePred &pr = kp.case_preds[p];
+        if (pr.d_valid && !pr.d_valid[rid]) return false;
+        const int64_t v = ReadFixedValDev(pr.d_data, pr.width, static_cast<uint64_t>(rid));
+        if (!EvalCasePredValDev(v, pr.op, pr.val)) return false;
+    }
+    return true;
 }
 
 __device__ __forceinline__ uint64_t HashFlexSelRow(const FlexSelKeyPack &kp, uint32_t rid,
@@ -1940,8 +1994,8 @@ __device__ __forceinline__ uint64_t HashFlexSelRow(const FlexSelKeyPack &kp, uin
     case_act_out = cact ? 1u : 0u;
     for (uint32_t k = 0u; k < kp.num_str_keys; ++k) {
         if (k == 0u && !cact) {
-            // ELSE '' => non-null empty string hash
-            h ^= 0xBF58476D1CE4E5B9ULL;
+            // ELSE literal => exact byte hash matching VNativeRowHash64Dev
+            h ^= kp.case_else_hash;
         } else {
             const uint64_t *sym = nullptr;
             const uint8_t *slen = nullptr;
@@ -1971,16 +2025,27 @@ __device__ __forceinline__ bool FlexSelRowsEqDev(const FlexSelKeyPack &kp, uint3
     (void)ivm_a;
     const uint8_t cact_a = EvalCaseStr0Active(kp, ra) ? 1u : 0u;
     for (uint32_t k = 0u; k < kp.num_str_keys; ++k) {
+        if (k == 0u && !cact_a && !cact_b) continue;
         VarcharNativeRowSpan spa{};
         const uint64_t *syma = nullptr;
         const uint8_t *slena = nullptr;
-        if (!(k == 0u && !cact_a)) {
+        if (k == 0u && !cact_a) {
+            spa.ptr = kp.d_case_else;
+            spa.len = kp.case_else_len;
+            spa.is_null = 0u;
+            spa.is_fsst = 0u;
+        } else {
             spa = ReadFlexStrRowDev(kp.str_cols[k], ra, syma, slena);
         }
         VarcharNativeRowSpan spb{};
         const uint64_t *symb = nullptr;
         const uint8_t *slenb = nullptr;
-        if (!(k == 0u && !cact_b)) {
+        if (k == 0u && !cact_b) {
+            spb.ptr = kp.d_case_else;
+            spb.len = kp.case_else_len;
+            spb.is_null = 0u;
+            spb.is_fsst = 0u;
+        } else {
             spb = ReadFlexStrRowDev(kp.str_cols[k], rb, symb, slenb);
         }
         if (!VNativeSpansEqualDev(spa, syma, slena, spb, symb, slenb)) return false;
@@ -2123,18 +2188,35 @@ __global__ void FlexSelCollectKernel(const FlexSelGroupSlot *__restrict__ table,
             }
             g.ivmask = ivm;
             g.case_active = EvalCaseStr0Active(kp, rid) ? 1u : 0u;
+            if (kp.num_str_keys >= 1u) {
+                if (g.case_active == 0u) {
+                    g.s0_null = 0u;
+                    g.s0_pfx = kp.case_else_pfx;
+                } else {
+                    const uint64_t *sym = nullptr;
+                    const uint8_t *slen = nullptr;
+                    const VarcharNativeRowSpan sp = ReadFlexStrRowDev(kp.str_cols[0], rid, sym, slen);
+                    g.s0_null = sp.is_null;
+                    g.s0_pfx = sp.is_null ? UINT64_MAX : VNativePackLex7x9Dev(sp, sym, slen, 0u);
+                }
+            }
             out[pos] = g;
         }
     }
 }
 
-static int RunSelectiveGroupedTopNFlex(const ResSelectiveGroupSpec *spec,
+static int RunSelectiveGroupedTopNFlex(const ResSelectiveGroupSpecV2 *spec_v2,
                                        const GpuFixedCol *const pred_cols[8],
                                        const GpuFixedCol *const int_cols[3],
-                                       const GpuFixedCol *case0_col, const GpuFixedCol *case1_col,
+                                       const GpuFixedCol *const case_cols[4],
                                        const GpuColEntry *e_ne,
                                        const std::shared_ptr<GpuColEntry> e_str[2],
                                        ResSelectiveGroupEmitFn emit, void *user_ctx) {
+    const ResSelectiveGroupSpec *spec = &spec_v2->base;
+    if (spec->num_preds == 0u && spec->nonempty_str_col_idx == kNoCol &&
+        spec->row_count > kMaxSelSurvRows) {
+        return 1;
+    }
     std::vector<uint32_t> active_blks;
     SelectActiveBlocks(spec->row_count, spec->num_preds, spec->preds, pred_cols, active_blks);
     if (active_blks.empty()) return 0;
@@ -2145,10 +2227,15 @@ static int RunSelectiveGroupedTopNFlex(const ResSelectiveGroupSpec *spec,
     uint32_t gcap = 4096u;
     while (gcap < max_surv * 2ULL && gcap < (1u << 23)) gcap <<= 1u;
 
+    const uint32_t case_else_len =
+        (spec_v2->num_case_preds > 0u) ? spec_v2->case_else_len : 0u;
+    const size_t case_else_alloc =
+        (case_else_len > 0u) ? Align256(static_cast<size_t>(case_else_len)) : 0u;
     const size_t need = Align256(active_blks.size() * sizeof(uint32_t)) +
                         Align256(size_t(max_surv) * sizeof(uint32_t)) +
                         Align256(size_t(gcap) * sizeof(FlexSelGroupSlot)) +
-                        Align256(size_t(kMaxDirectGroups) * sizeof(FlexSelGroupOut)) + 8192u;
+                        Align256(size_t(kMaxDirectGroups) * sizeof(FlexSelGroupOut)) +
+                        case_else_alloc + 8192u;
     const auto sel_lane = (need <= tqex_arena_pool::kFastSlotMaxResidentBytes)
                               ? tqex_arena_pool::ExecLane::FAST
                               : tqex_arena_pool::ExecLane::HEAVY;
@@ -2163,7 +2250,11 @@ static int RunSelectiveGroupedTopNFlex(const ResSelectiveGroupSpec *spec,
     FlexSelGroupOut *d_out = ba.Alloc<FlexSelGroupOut>(kMaxDirectGroups);
     uint32_t *d_hist = ba.Alloc<uint32_t>(64u);
     uint32_t *d_meta = ba.Alloc<uint32_t>(5u); // [0]=surv, [1]=ovf, [2]=occ, [3]=retry, [4]=out_cnt
-    if (!d_blks || !d_surv || !d_gt || !d_out || !d_hist || !d_meta) return 1;
+    uint8_t *d_case_else = (case_else_len > 0u) ? ba.Alloc<uint8_t>(case_else_len) : nullptr;
+    if (!d_blks || !d_surv || !d_gt || !d_out || !d_hist || !d_meta ||
+        (case_else_len > 0u && !d_case_else)) {
+        return 1;
+    }
 
     FlexTopNFilterPack filt{};
     filt.num_preds = spec->num_preds;
@@ -2205,7 +2296,10 @@ static int RunSelectiveGroupedTopNFlex(const ResSelectiveGroupSpec *spec,
     uint32_t eff_gcap = 4096u;
     while (eff_gcap < uint64_t(surv_cnt) * 2ULL && eff_gcap < gcap) eff_gcap <<= 1u;
     if (hipMemsetAsync(d_gt, 0, size_t(eff_gcap) * sizeof(FlexSelGroupSlot), stream) != hipSuccess ||
-        hipMemsetAsync(d_hist, 0, 64u * sizeof(uint32_t), stream) != hipSuccess) {
+        hipMemsetAsync(d_hist, 0, 64u * sizeof(uint32_t), stream) != hipSuccess ||
+        (case_else_len > 0u &&
+         hipMemcpyAsync(d_case_else, spec_v2->case_else_bytes, case_else_len,
+                        hipMemcpyHostToDevice, stream) != hipSuccess)) {
         return -1;
     }
 
@@ -2222,14 +2316,17 @@ static int RunSelectiveGroupedTopNFlex(const ResSelectiveGroupSpec *spec,
         kp.str_cols[k] = MakeFlexStrColDev(e_str[k].get());
         if (kp.str_cols[k].kind == 0) return 1;
     }
-    kp.has_case_str0 = spec->has_case_str0;
-    if (spec->has_case_str0) {
-        kp.case_c0 = {case0_col->d_data, case0_col->has_null ? case0_col->d_valid : nullptr,
-                      case0_col->width, {}};
-        kp.case_val0 = spec->case_val0;
-        kp.case_c1 = {case1_col->d_data, case1_col->has_null ? case1_col->d_valid : nullptr,
-                      case1_col->width, {}};
-        kp.case_val1 = spec->case_val1;
+    kp.num_case_preds = spec_v2->num_case_preds;
+    kp.case_else_len = case_else_len;
+    kp.d_case_else = d_case_else;
+    kp.case_else_hash = ComputeCaseElseHash64Host(spec_v2->case_else_bytes, case_else_len);
+    kp.case_else_pfx = ComputeCaseElsePfxHost(spec_v2->case_else_bytes, case_else_len);
+    for (uint32_t p = 0u; p < spec_v2->num_case_preds; ++p) {
+        kp.case_preds[p].d_data = case_cols[p]->d_data;
+        kp.case_preds[p].d_valid = case_cols[p]->has_null ? case_cols[p]->d_valid : nullptr;
+        kp.case_preds[p].val = spec_v2->case_preds[p].vals[0];
+        kp.case_preds[p].op = spec_v2->case_preds[p].op;
+        kp.case_preds[p].width = case_cols[p]->width;
     }
 
     const unsigned ggrid = std::min<unsigned>(4096u, (surv_cnt + 255u) / 256u);
@@ -2315,27 +2412,37 @@ static int RunSelectiveGroupedTopNFlex(const ResSelectiveGroupSpec *spec,
         return -1;
     }
 
-    // Pre-sort on primary key (count DESC or key0 ASC) so we only fetch strings for window + ties!
+    // Pre-sort on primary key (count DESC or key0 ASC) + s0 lex prefix tie-break.
     if (spec->order_by_key0_asc) {
-        std::sort(groups.begin(), groups.end(), [](const FlexSelGroupOut &a, const FlexSelGroupOut &b) {
-            const uint8_t va = a.ivmask & 1u, vb = b.ivmask & 1u;
-            if (va != vb) return va > vb;
-            if (va && a.ik[0] != b.ik[0]) return a.ik[0] < b.ik[0];
-            if (a.ivmask != b.ivmask) return a.ivmask > b.ivmask;
-            for (int i = 1; i < 3; ++i) {
-                if (a.ik[i] != b.ik[i]) return a.ik[i] < b.ik[i];
-            }
-            return a.row_id < b.row_id;
-        });
+        std::sort(groups.begin(), groups.end(),
+                  [spec](const FlexSelGroupOut &a, const FlexSelGroupOut &b) {
+                      const uint8_t va = a.ivmask & 1u, vb = b.ivmask & 1u;
+                      if (va != vb) return va > vb;
+                      if (va && a.ik[0] != b.ik[0]) return a.ik[0] < b.ik[0];
+                      if (a.ivmask != b.ivmask) return a.ivmask > b.ivmask;
+                      for (int i = 1; i < 3; ++i) {
+                          if (a.ik[i] != b.ik[i]) return a.ik[i] < b.ik[i];
+                      }
+                      if (spec->num_str_keys >= 1u) {
+                          if (a.s0_null != b.s0_null) return a.s0_null < b.s0_null;
+                          if (!a.s0_null && a.s0_pfx != b.s0_pfx) return a.s0_pfx < b.s0_pfx;
+                      }
+                      return a.row_id < b.row_id;
+                  });
     } else {
-        std::sort(groups.begin(), groups.end(), [](const FlexSelGroupOut &a, const FlexSelGroupOut &b) {
-            if (a.count != b.count) return a.count > b.count;
-            if (a.ivmask != b.ivmask) return a.ivmask > b.ivmask;
-            for (int i = 0; i < 3; ++i) {
-                if (a.ik[i] != b.ik[i]) return a.ik[i] < b.ik[i];
-            }
-            return a.row_id < b.row_id;
-        });
+        std::sort(groups.begin(), groups.end(),
+                  [spec](const FlexSelGroupOut &a, const FlexSelGroupOut &b) {
+                      if (a.count != b.count) return a.count > b.count;
+                      if (a.ivmask != b.ivmask) return a.ivmask > b.ivmask;
+                      for (int i = 0; i < 3; ++i) {
+                          if (a.ik[i] != b.ik[i]) return a.ik[i] < b.ik[i];
+                      }
+                      if (spec->num_str_keys >= 1u) {
+                          if (a.s0_null != b.s0_null) return a.s0_null < b.s0_null;
+                          if (!a.s0_null && a.s0_pfx != b.s0_pfx) return a.s0_pfx < b.s0_pfx;
+                      }
+                      return a.row_id < b.row_id;
+                  });
     }
 
     const size_t take_end = std::min<size_t>(static_cast<size_t>(need_win), groups.size());
@@ -2348,14 +2455,34 @@ static int RunSelectiveGroupedTopNFlex(const ResSelectiveGroupSpec *spec,
     std::vector<std::vector<uint8_t>> s0_bytes, s1_bytes;
     std::vector<uint8_t> s0_nulls, s1_nulls;
     if (spec->num_str_keys >= 1u) {
-        if (!FetchTopNFlexStrings(kp.str_cols[0], srids, stream, s0_bytes, s0_nulls)) return -1;
-        if (spec->has_case_str0) {
+        if (spec_v2->num_case_preds > 0u) {
+            std::vector<uint32_t> active_pos, active_rids;
+            active_pos.reserve(slice_n);
+            active_rids.reserve(slice_n);
+            s0_bytes.assign(slice_n,
+                            std::vector<uint8_t>(spec_v2->case_else_bytes,
+                                                 spec_v2->case_else_bytes + case_else_len));
+            s0_nulls.assign(slice_n, 0u);
             for (size_t i = 0u; i < slice_n; ++i) {
-                if (!groups[slice_begin + i].case_active) {
-                    s0_bytes[i].clear();
-                    s0_nulls[i] = 0u; // ELSE '' -> non-null empty string
+                if (groups[slice_begin + i].case_active != 0u) {
+                    active_pos.push_back(static_cast<uint32_t>(i));
+                    active_rids.push_back(srids[i]);
                 }
             }
+            if (!active_rids.empty()) {
+                std::vector<std::vector<uint8_t>> tmp_bytes;
+                std::vector<uint8_t> tmp_nulls;
+                if (!FetchTopNFlexStrings(kp.str_cols[0], active_rids, stream, tmp_bytes,
+                                          tmp_nulls)) {
+                    return -1;
+                }
+                for (size_t j = 0u; j < active_pos.size(); ++j) {
+                    s0_bytes[active_pos[j]] = std::move(tmp_bytes[j]);
+                    s0_nulls[active_pos[j]] = tmp_nulls[j];
+                }
+            }
+        } else {
+            if (!FetchTopNFlexStrings(kp.str_cols[0], srids, stream, s0_bytes, s0_nulls)) return -1;
         }
     }
     if (spec->num_str_keys >= 2u) {
@@ -5403,16 +5530,37 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
 }
 
 // ============================================================================
-// Public Entry Point 3: ResSelectiveGroupedTopN
+// Public Entry Point 3: ResSelectiveGroupedTopNV2 & Legacy V1 Wrapper
 // ============================================================================
-int ResSelectiveGroupedTopN(const ResSelectiveGroupSpec *spec,
-                            ResSelectiveGroupEmitFn emit, void *user_ctx) {
-    if (!spec || !emit || !spec->row_count || spec->row_count > (1ULL << 30)) return -1;
+int ResSelectiveGroupedTopNV2(const ResSelectiveGroupSpecV2 *spec_v2,
+                              ResSelectiveGroupEmitFn emit, void *user_ctx) {
+    if (!spec_v2 || !emit) return -1;
+    ResSelectiveGroupSpecV2 norm = *spec_v2;
+    if (norm.num_case_preds == 0u && norm.base.has_case_str0 != 0) {
+        norm.num_case_preds = 2u;
+        norm.case_preds[0] = ResFixedPred{};
+        norm.case_preds[0].col_idx = norm.base.case_col0;
+        norm.case_preds[0].op = RP_EQ;
+        norm.case_preds[0].in_count = 1;
+        norm.case_preds[0].vals[0] = norm.base.case_val0;
+        norm.case_preds[1] = ResFixedPred{};
+        norm.case_preds[1].col_idx = norm.base.case_col1;
+        norm.case_preds[1].op = RP_EQ;
+        norm.case_preds[1].in_count = 1;
+        norm.case_preds[1].vals[0] = norm.base.case_val1;
+        norm.case_else_len = 0u;
+    }
+    const ResSelectiveGroupSpec *spec = &norm.base;
+    if (!spec->row_count || spec->row_count > (1ULL << 30)) return -1;
     if (spec->num_preds > 8u || spec->num_int_keys > 3u || spec->num_str_keys > 2u ||
         (spec->num_int_keys + spec->num_str_keys) == 0u) {
         return 1;
     }
-    if (spec->has_case_str0 && spec->num_str_keys == 0u) return 1;
+    if (norm.num_case_preds > 4u || norm.case_else_len > 256u) return 1;
+    if (norm.num_case_preds > 0u && spec->num_str_keys == 0u) return 1;
+    for (uint32_t p = 0u; p < norm.num_case_preds; ++p) {
+        if (norm.case_preds[p].op < RP_EQ || norm.case_preds[p].op > RP_GE) return 1;
+    }
     if (spec->order_by_key0_asc && spec->num_int_keys == 0u) return 1;
     if (spec->limit == 0u) return 0;
 
@@ -5468,20 +5616,21 @@ int ResSelectiveGroupedTopN(const ResSelectiveGroupSpec *spec,
         else if (e_str[k]->layout != COL_VARCHAR_DICT || !e_str[k]->vdict) return 1;
     }
 
-    std::shared_ptr<GpuColEntry> e_case0, e_case1;
-    std::shared_ptr<GpuFixedCol> f_case0, f_case1;
-    if (spec->has_case_str0) {
-        const ColKey c0k{spec->table_hash, spec->row_count, spec->case_col0, 0};
-        const ColKey c1k{spec->table_hash, spec->row_count, spec->case_col1, 0};
-        e_case0 = Store().Find(c0k);
-        e_case1 = Store().Find(c1k);
-        f_case0 = ResolveFixedColView(c0k, e_case0, nullptr);
-        f_case1 = ResolveFixedColView(c1k, e_case1, nullptr);
-        if (!f_case0 || !f_case1) return 1;
+    std::shared_ptr<GpuColEntry> e_case[4];
+    std::shared_ptr<GpuFixedCol> f_case[4];
+    const GpuFixedCol *case_cols[4]{};
+    for (uint32_t p = 0u; p < norm.num_case_preds; ++p) {
+        const ColKey ck{spec->table_hash, spec->row_count, norm.case_preds[p].col_idx, 0};
+        e_case[p] = Store().Find(ck);
+        f_case[p] = ResolveFixedColView(ck, e_case[p], nullptr);
+        if (!f_case[p]) return 1;
+        case_cols[p] = f_case[p].get();
     }
 
-    if (any_native_str) {
-        return RunSelectiveGroupedTopNFlex(spec, pred_cols, int_cols, f_case0.get(), f_case1.get(),
+    // Route all VNative string queries AND all CASE str0 queries through Flex so both
+    // COL_VARCHAR_DICT and COL_VARCHAR_NATIVE_COMP perform exact byte-level hash/merge with ELSE.
+    if (any_native_str || norm.num_case_preds > 0u) {
+        return RunSelectiveGroupedTopNFlex(&norm, pred_cols, int_cols, case_cols,
                                            e_ne.get(), e_str, emit, user_ctx);
     }
 
@@ -5591,17 +5740,6 @@ int ResSelectiveGroupedTopN(const ResSelectiveGroupSpec *spec,
     kp.num_str_keys = spec->num_str_keys;
     for (uint32_t k = 0; k < spec->num_str_keys; ++k) {
         kp.str_codes[k] = e_str[k]->vdict->d_row_codes;
-    }
-    kp.has_case_str0 = spec->has_case_str0;
-    if (spec->has_case_str0) {
-        kp.case_c0.d_data = f_case0->d_data;
-        kp.case_c0.d_valid = f_case0->d_valid;
-        kp.case_c0.width = f_case0->width;
-        kp.case_val0 = spec->case_val0;
-        kp.case_c1.d_data = f_case1->d_data;
-        kp.case_c1.d_valid = f_case1->d_valid;
-        kp.case_c1.width = f_case1->width;
-        kp.case_val1 = spec->case_val1;
     }
 
     if (hipMemsetAsync(d_table, 0, size_t(gcap) * sizeof(ResSelGroupSlot), stream) != hipSuccess ||
@@ -5812,6 +5950,26 @@ int ResSelectiveGroupedTopN(const ResSelectiveGroupSpec *spec,
         if (emit(user_ctx, g.ik, g.ivmask, p0, l0, n0, p1, l1, n1, g.count) != 0) return -1;
     }
     return 0;
+}
+
+int ResSelectiveGroupedTopN(const ResSelectiveGroupSpec *spec,
+                            ResSelectiveGroupEmitFn emit, void *user_ctx) {
+    if (!spec) return -1;
+    ResSelectiveGroupSpecV2 v2{};
+    v2.base = *spec;
+    if (spec->has_case_str0 != 0) {
+        v2.num_case_preds = 2u;
+        v2.case_preds[0].col_idx = spec->case_col0;
+        v2.case_preds[0].op = RP_EQ;
+        v2.case_preds[0].in_count = 1;
+        v2.case_preds[0].vals[0] = spec->case_val0;
+        v2.case_preds[1].col_idx = spec->case_col1;
+        v2.case_preds[1].op = RP_EQ;
+        v2.case_preds[1].in_count = 1;
+        v2.case_preds[1].vals[0] = spec->case_val1;
+        v2.case_else_len = 0u;
+    }
+    return ResSelectiveGroupedTopNV2(&v2, emit, user_ctx);
 }
 
 } // namespace tqex_gpu_store_internal

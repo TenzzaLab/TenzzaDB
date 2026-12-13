@@ -228,6 +228,13 @@ Persistent writable `.duckdb` tables that have been checkpointed (`CHECKPOINT`) 
 - Broad DDL (`ALTER` / `DROP` / `COPY` / `VACUUM` / `DETACH`) invalidates the active database cache cleanly; `CHECKPOINT` restores clean resident caching on the next query.
 - Set `TQEX_GPU_VRAM_LIMIT_MB` to cap live GPU VRAM allocation cleanly for capacity testing, or `BENCH_TQEX_QUERY_TIMEOUT_MS` / `X-Query-Timeout-Ms` on `tenzza_http_server` for request-level cancellation (`HTTP 408`).
 
+### 5. Read-Only Direct Storage Block Checksum Policy (`DirectReadOnlyFileView`)
+
+On `--read-only` checkpointed DuckDB files, `DirectReadOnlyFileView` (`duckdb_extension/src/tqex/execution/duckdb_segment_reader.hpp`) reads compressed persistent blocks directly via read-only `mmap` with a transparent, configurable DuckDB checksum verification policy:
+
+- **Default (`TQEX_DIRECT_VERIFY_ALL_BLOCKS` unset or `0` / `false` / `no` / `off`)**: Verifies the 8-byte DuckDB checksum on the first accessed persistent block (`VerifyFirstBlock`) to confirm file layout and header integrity while maximizing read-only cold-disk NVMe throughput on subsequent blocks.
+- **Strict per-block opt-in (`TQEX_DIRECT_VERIFY_ALL_BLOCKS=1` / `true` / `yes` / `on`, case-insensitive, evaluated dynamically)**: Verifies the 8-byte DuckDB checksum lock-free on **every** accessed persistent block (no per-block mutex contention across parallel reader threads). On any mismatch, `DirectReadOnlyFileView` marks the view invalid and fails closed to DuckDB's `BufferManager::Pin`, which raises DuckDB's authoritative checksum error instead of silently returning corrupted data.
+
 ---
 
 ## Out-of-Box Full-Scale Capacity Defaults (`"tuned": "no"`) & Diagnostic Knobs
@@ -247,4 +254,4 @@ All native admission/reservation ceilings default to full-scale values so 100M-r
 - `TQEX_RESIDENT_CACHE_CAP_BYTES`: default `64 GiB` (max `64 GiB`)
 - `TQEX_RESIDENT_EXECUTION_HEADROOM_BYTES`: default `8 GiB` (max `16 GiB`)
 
-Diagnostic/testing knobs: `TQEX_GPU_COLUMN_STORE=0` (disable resident VRAM column store for A/B profiling), `TQEX_FORCE_PHYSICAL_VARIANT=<variant_id>` (test-only fail-closed variant forcing for Level-1 oracle verification; unset in normal execution), and `TQEX_GPU_SUBTREE_PUSHDOWN=0` / `TQEX_GPU_SUBTREE_MIN_ROWS` (default `100000`).
+Diagnostic/integrity knobs: `TQEX_DIRECT_VERIFY_ALL_BLOCKS=1` (strict lock-free per-block DuckDB checksum verification on read-only direct `mmap` reads; default unset/`0` verifies the first accessed block via `VerifyFirstBlock`), `TQEX_GPU_COLUMN_STORE=0` (disable resident VRAM column store for A/B profiling), `TQEX_FORCE_PHYSICAL_VARIANT=<variant_id>` (test-only fail-closed variant forcing for Level-1 oracle verification; unset in normal execution), and `TQEX_GPU_SUBTREE_PUSHDOWN=0` / `TQEX_GPU_SUBTREE_MIN_ROWS` (default `100000`).

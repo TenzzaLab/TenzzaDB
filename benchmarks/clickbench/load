@@ -1,10 +1,10 @@
 #!/bin/bash
-# Idempotent ClickBench load script for TQEX (BENCH_DURABLE=no).
+# Idempotent ClickBench load script for TQEX (BENCH_DURABLE=yes).
 # - If BENCH_TQEX_DB (default hits.db) does NOT exist yet: stops any running
 #   server, builds hits.db from BENCH_TQEX_PARQUET (default hits.parquet) via
 #   create.sql + load.sql using DuckDB with threads=8, restarts server + waits
 #   for ./check, then calls POST /load.
-# - If hits.db ALREADY exists (e.g. per-query BENCH_DURABLE=no restart cycle):
+# - If hits.db ALREADY exists (e.g. idempotent rerun under BENCH_DURABLE=yes):
 #   does NOT stop the server or rebuild hits.db — only calls POST /load.
 # - Never hardcodes any row-count check (works on bounded or randomized datasets).
 set -euo pipefail

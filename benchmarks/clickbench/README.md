@@ -5,10 +5,14 @@ Drop-in [`ClickHouse/ClickBench`](https://github.com/ClickHouse/ClickBench)-comp
 ## Design & Protocol Compliance
 
 - **Drop-in `benchmark-common.sh` contract**: Implements `benchmark.sh`, `install`, `create.sql`, `load.sql`, `load`, `start`, `stop`, `check`, `query`, `data-size`, `server.py`, `queries.sql`, and `template.json`.
-- **Zero tuning (`"tuned": "no"`)**: `server.py` uses Python stdlib `http.server.ThreadingHTTPServer` with zero third-party web frameworks and sets **zero** custom `TQEX_*` capacity tuning environment variables. DuckDB memory limit defaults automatically to ~75% of host physical RAM (integer `GB`, minimum `6GB`) with a local spill directory.
-- **`BENCH_DURABLE=no` lifecycle & Pre-Warmed Staging Pool**:
-  - `./start` and `./check` (`GET /health`) succeed immediately **before** `hits.db` or `hits.parquet` exists, matching `benchmark-common.sh`.
-  - `./load` is idempotent and row-count-agnostic: on the first call (when `hits.db` does not exist), it ingests `hits.parquet` into `hits.db` via `create.sql` + `load.sql` (explicitly casting `EventTime`, `ClientEventTime`, and `LocalEventTime` to `BIGINT` before multiplying by `1000` to avoid INT32 overflow), restarts the server, and invokes `POST /load`. On subsequent per-query restarts (when `hits.db` already exists), `./load` skips rebuilding `hits.db` and only initializes the fresh server session via `POST /load` — which loads `tqex_planner.duckdb_extension` and pre-warms the `4 × 32 MiB` `PinnedRingPool` and `GpuScratchArena` outside timed query runs (`r[0]`).
+- **Zero tuning (`"tuned": "no"`) & `template.json` tags**: Both the native C++ HTTP server (`tenzza_http_server`, selected by default when built via `BENCH_TQEX_SERVER=auto`) and the Python fallback (`server.py`, stdlib `http.server.ThreadingHTTPServer` with zero third-party web frameworks) set **zero** custom `TQEX_*` capacity tuning environment variables. DuckDB memory limit defaults automatically to ~75% of host physical RAM (integer `GB`, minimum `6GB`) with a local spill directory. `template.json` uses the durable disk-backed ClickBench tags `["C++", "column-oriented", "DuckDB derivative", "embedded"]` (without `"in-memory"`).
+- **`BENCH_DURABLE=yes` lifecycle & Two-State `/health` Readiness Contract**:
+  - `benchmark.sh` exports **`BENCH_DURABLE=yes`**, so upstream `benchmark-common.sh` loads `hits.db` once and performs per-query cold restarts (`./stop -> drop_caches -> ./start -> ./check -> ./query × 3`) **without** re-running `./load` between queries.
+  - **Two-state `GET /health` contract** (identical in both `tenzza_http_server` and `server.py`):
+    - **Pre-load / `:memory:`**: When `BENCH_TQEX_DB` is `:memory:` or does not exist yet on disk (or is a 0-byte file), `GET /health` immediately returns HTTP `200` (`{"status":"ok",...}`), preserving `benchmark-common.sh` `bench_start -> bench_check_loop` before initial `bench_load`.
+    - **Existing durable non-empty DB**: When `BENCH_TQEX_DB` exists as a non-empty regular file, `GET /health` eagerly opens the read-only DuckDB catalog, loads `tqex_planner.duckdb_extension`, configures session options, and executes `SELECT 1` with **zero table/column scan** (`tqex_storage_stats()` reports `resident_bytes == 0` and `rg_loaded == 0`) before returning HTTP `200`. If the DB file is corrupt/unopenable or extension loading fails, `GET /health` fails closed with HTTP `503 Service Unavailable` and JSON `{"error":"..."}`.
+  - `./check` probes `GET /health` with `curl -sf --max-time 30` (`--max-time 30`) so cold-disk catalog open + extension load + GPU initialization does not prematurely time out during `bench_startup_time` / `bench_check_loop`.
+  - `./load` is idempotent and row-count-agnostic: when `hits.db` does not exist yet, it ingests `hits.parquet` atomically (`hits.db.building` -> `hits.db`) via `create.sql` + `load.sql` (explicitly casting `EventTime`, `ClientEventTime`, and `LocalEventTime` to `BIGINT` before multiplying by `1000` to avoid INT32 overflow), restarts the server, waits for `./check`, and calls `POST /load`. If invoked again when `hits.db` already exists, `./load` skips rebuilding `hits.db` and only calls `POST /load`.
 - **Compressed GPU Execution (`P0 + P1 + P2`), Arbitrary SQL & Concurrent Workers (`ClickBench/random/`)**:
   - `POST /query` executes any arbitrary SQL sent on stdin with zero query-ID lookup and zero query-result caching, times full execution **including fetching and serializing all returned rows** (untruncated TSV on stdout, `%.6f` seconds on stderr), and uses a thread-safe reusable DuckDB cursor pool so `RANDOM_PARALLEL_QUERIES=4` concurrent `./query` workers execute safely in parallel over the single-instance `FastGpuColumnStoreAPI()` and `PinnedRingPool`.
   - Defaults to `mode="auto"`, `device="cuda:0"` (falling back cleanly to `cpu` when no CUDA GPU is available), `read_only=True`. Read-only checkpointed tables automatically activate `< 1 ms` `RowGroupPruner`, predicate-first late materialization, `GpuSparseRgCache`, `COL_FIXED_COMP`, and `COL_VARCHAR_NATIVE_COMP` on whole-query `PhysicalTqexExecution`, while complex arbitrary SQL shapes (e.g. CTEs, window functions, `UNION ALL`, `INTERSECT`, joins, `HAVING`) automatically offload eligible `>= 100K`-row read-only leaf aggregations and single-key `COUNT(*)` Top-N onto the shared `COL_FIXED_COMP` store via childless `LogicalTqexSubtree` / `PhysicalTqexSubtree` (`subtree_grouped_fixed_multi_agg`, fail-safe CPU fallback), with remaining operators running cleanly on DuckDB 1.3.0.
@@ -21,6 +25,9 @@ Drop-in [`ClickHouse/ClickBench`](https://github.com/ClickHouse/ClickBench)-comp
   - **WSL2 / unprivileged containers (`drop_caches=false`)**: `/proc/sys/vm/drop_caches` is not writable, so cold timings (`r[0]`) measure fresh process startup + cold GPU VRAM upload/execution with warm OS page cache.
   - **Native privileged Linux (`drop_caches=true`)**: `/proc/sys/vm/drop_caches` is flushed before `r[0]`, measuring full NVMe-to-host-to-VRAM cold-start latency.
   - All committed ClickBench artifacts record `drop_caches` status explicitly so cold-run comparisons stay transparent and reproducible.
+- **Read-Only Direct Storage Checksum Policy (`DirectReadOnlyFileView`)**:
+  - By default (`TQEX_DIRECT_VERIFY_ALL_BLOCKS` unset or `0`), `DirectReadOnlyFileView` verifies the 8-byte DuckDB checksum on the first accessed persistent block (`VerifyFirstBlock`) to confirm file layout while maximizing read-only cold-disk NVMe throughput.
+  - Setting `TQEX_DIRECT_VERIFY_ALL_BLOCKS=1` (also `true` / `yes` / `on`, case-insensitive, evaluated dynamically) enables strict lock-free per-block DuckDB checksum verification on **every** accessed persistent block, failing closed to DuckDB's `BufferManager::Pin` (raising DuckDB's authoritative checksum error) on any mismatch.
 
 ## Environment Variables
 
@@ -35,8 +42,10 @@ Drop-in [`ClickHouse/ClickBench`](https://github.com/ClickHouse/ClickBench)-comp
 | `BENCH_TQEX_PIDFILE` | `server.pid` | PID file managed by `./start` and `./stop` |
 | `BENCH_TQEX_LOGFILE` | `server.log` | Server log path |
 | `TQEX_PYTHON` | `.venv/bin/python` or `python3` | Python interpreter used by `./start` and `./load` |
+| `BENCH_TQEX_SERVER` | `auto` | HTTP server backend (`auto` prefers C++ `tenzza_http_server` when built, `cpp`, or `python` `server.py`) |
 | `TQEX_CLICKBENCH_REQUIRE_NATIVE` | `0` | Set `1` to disallow DuckDB fallback |
 | `TQEX_CLICKBENCH_TRACE_STATUS` | `0` | Set `1` to attach hook telemetry to `/query` JSON |
+| `TQEX_DIRECT_VERIFY_ALL_BLOCKS` | `0` | Set `1` (`true`/`yes`/`on`) for strict lock-free per-block DuckDB checksum verification on read-only direct `mmap` reads (default verifies first accessed block via `VerifyFirstBlock`) |
 
 ## Running Drop-In ClickBench
 

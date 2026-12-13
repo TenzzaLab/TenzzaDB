@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Pure-C ABI for Zero-LibTorch 4-Variant GPU Expr Engine (E1..E4).
- * Extends tqex_expression_c_api.h opcodes (1..24) with opcodes 25..38, compact <2 KB
+ * Extends tqex_expression_c_api.h opcodes (1..24) with opcodes 25..41, compact <2 KB
  * constant/shared-memory program descriptor, INT128/DECIMAL(38,s), VARCHAR slices,
  * and atomic overflow reporting (TQEX_EXPR_OVERFLOW_OUT_OF_RANGE -> DuckDB OutOfRangeException).
  */
@@ -42,7 +42,7 @@ typedef enum TqexExprVariantHint {
     TQEX_EXPR_VARIANT_E4_MICROTILE = 4,
 } TqexExprVariantHint;
 
-/* Opcodes 1..24 mirror tqex_expression_c_api.h; 25..38 add DuckDB 1.3.0 & string/INT128 ops. */
+/* Opcodes 1..24 mirror tqex_expression_c_api.h; 25..41 add DuckDB 1.3.0 & string/INT128/temporal ops. */
 typedef enum TqexExprOp {
     TQEX_EOP_COLUMN = 1,
     TQEX_EOP_CONSTANT = 2,
@@ -83,6 +83,10 @@ typedef enum TqexExprOp {
     TQEX_EOP_IS_NOT_NULL = 36,
     TQEX_EOP_NEG = 37,
     TQEX_EOP_ABS = 38,
+    /* Generalized TIMESTAMP date_trunc units (strictly appended to preserve ABI). */
+    TQEX_EOP_DATE_TRUNC_SECOND = 39,
+    TQEX_EOP_DATE_TRUNC_HOUR = 40,
+    TQEX_EOP_DATE_TRUNC_DAY = 41,
 } TqexExprOp;
 
 /* Compact 24-byte register-based instruction (64 * 24 = 1,536 bytes). */

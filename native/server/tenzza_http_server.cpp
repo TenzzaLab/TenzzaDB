@@ -246,6 +246,15 @@ uint64_t FileSizeOrZero(const std::string &path) {
     return ec ? 0ULL : static_cast<uint64_t>(sz);
 }
 
+bool IsNonEmptyRegularFile(const std::string &path) {
+    if (path.empty() || path == ":memory:") return false;
+    std::error_code ec;
+    const fs::path p(path);
+    if (!fs::is_regular_file(p, ec) || ec) return false;
+    const auto sz = fs::file_size(p, ec);
+    return !ec && sz > 0;
+}
+
 // ---------------------------------------------------------------------------
 // TSV / JSON cell formatting & minimal JSON {"sql": "..."} extractor
 // ---------------------------------------------------------------------------
@@ -492,6 +501,12 @@ public:
     DatabasePool(const DatabasePool &) = delete;
     DatabasePool &operator=(const DatabasePool &) = delete;
 
+    void EnsureReadyForHealth() {
+        if (db_open_.load(std::memory_order_acquire)) return;
+        if (!IsNonEmptyRegularFile(cfg_.db_path)) return;
+        EnsureOpen();
+    }
+
     double Load() {
         const auto t0 = std::chrono::steady_clock::now();
         auto conn = AcquireConnection();
@@ -716,12 +731,21 @@ private:
         auto primary = std::make_unique<duckdb::Connection>(*db);
         (void)primary->Query("SET tqex_execution_mode='duckdb'");
         db_is_view_catalog_.store(cfg_.db_path != ":memory:" ? DetectViewCatalog(*primary) : false, std::memory_order_release);
+        bool loaded_ext = false;
         if (!ext_path.empty()) {
             auto r = primary->Query("LOAD '" + SqlQuote(ext_path.string()) + "'");
             if (!r || r->HasError()) throw std::runtime_error("failed loading extension: " + (r ? r->GetError() : "null"));
             ConfigureSession(*primary, cfg_.mode, chosen_device, cfg_.require_native);
-            extension_loaded_ = true;
+            loaded_ext = true;
         } else if (cfg_.mode != "duckdb") throw std::runtime_error("tqex_planner.duckdb_extension not found");
+        {
+            auto ping = primary->Query("SELECT 1");
+            if (!ping || ping->HasError()) {
+                throw std::runtime_error("failed readiness check: " + (ping ? ping->GetError() : "null"));
+            }
+            while (auto ch = ping->Fetch()) { (void)ch; }
+        }
+        extension_loaded_ = loaded_ext;
         { std::lock_guard<std::mutex> mlk(meta_mu_); active_device_ = chosen_device; }
         db_ = std::move(db);
         { std::lock_guard<std::mutex> plk(pool_mu_); idle_conns_.push_back(std::move(primary)); }
@@ -1044,9 +1068,16 @@ private:
             const bool ka = req.keep_alive && !g_stop_requested.load(std::memory_order_acquire);
             if (req.method == "GET") {
                 if (req.path == "/health") {
-                    std::string b = "{\"status\":\"ok\",\"server\":\"cpp\",\"runtime_mode\":";
-                    AppendJsonString(b, DetectRuntimeMode()); b.push_back('}');
-                    SendHttp(fd, 200, "OK", "application/json; charset=utf-8", b, "", ka);
+                    try {
+                        pool_.EnsureReadyForHealth();
+                        std::string b = "{\"status\":\"ok\",\"server\":\"cpp\",\"runtime_mode\":";
+                        AppendJsonString(b, DetectRuntimeMode()); b.push_back('}');
+                        SendHttp(fd, 200, "OK", "application/json; charset=utf-8", b, "", ka);
+                    } catch (const std::exception &ex) {
+                        SendJsonErr(fd, 503, "Service Unavailable", std::string("health check failed: ") + ex.what(), ka);
+                    } catch (...) {
+                        SendJsonErr(fd, 503, "Service Unavailable", "health check failed: unknown error", ka);
+                    }
                 } else if (req.path == "/data-size") {
                     std::string b = "{\"bytes\":"; AppendInteger(b, pool_.DataSizeBytes()); b.push_back('}');
                     SendHttp(fd, 200, "OK", "application/json; charset=utf-8", b, "", ka);

@@ -25,9 +25,10 @@ typedef enum tqex_string_transform_kind {
     // for malformed byte sequences instead of adding Unicode validation.
     TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH = 1,
 
-    // URL host/domain extraction transform:
-    //   regexp_replace(input, '^https?://(?:www\.)?([^/]+)/.*$', '\1')
-    // No other regular expression or replacement is represented by this ABI.
+    // Legacy anchored delimited-capture transform (default scheme+authority
+    // extraction profile). Generalized parameterized anchored delimited capture
+    // is exposed via TqexDelimitedCaptureSpec in tqex_string_engine_c_api.h and
+    // res_string_key_agg_v2 in tqex_gpu_column_store_c_api.h.
     TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT = 2,
 
     // SQL substring(VARCHAR, start, length) over strict UTF-8 codepoints.

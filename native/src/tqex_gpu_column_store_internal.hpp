@@ -40,15 +40,35 @@ __device__ __forceinline__ int64_t ReadFixedValDev(const void *data, uint8_t wid
 __device__ __forceinline__ int64_t TransformIntDev(int64_t v, int32_t tr) {
     if (tr == RES_TR_IDENTITY) return v;
     // DuckDB TIMESTAMP is signed int64 microseconds since 1970-01-01 00:00:00.
+    constexpr int64_t kUsPerSec = 1000000LL;
     constexpr int64_t kUsPerMin = 60000000LL;
+    constexpr int64_t kUsPerHour = 3600000000LL;
+    constexpr int64_t kUsPerDay = 86400000000LL;
     if (tr == RES_TR_EXTRACT_MINUTE_US) {
-        int64_t mins = (v >= 0) ? (v / kUsPerMin) : -(((-v) + kUsPerMin - 1LL) / kUsPerMin);
-        int64_t m = mins % 60LL;
-        return (m < 0) ? (m + 60LL) : m;
+        int64_t rem = v % kUsPerHour;
+        if (rem < 0) rem += kUsPerHour;
+        return rem / kUsPerMin;
     }
-    if (tr == RES_TR_DATE_TRUNC_MINUTE_US) {
-        int64_t mins = (v >= 0) ? (v / kUsPerMin) : -(((-v) + kUsPerMin - 1LL) / kUsPerMin);
-        return mins * kUsPerMin;
+    // DuckDB 1.3.0 timestamp_t::infinity() = INT64_MAX, timestamp_t::ninfinity() = -INT64_MAX
+    // (date_t::infinity() = INT32_MAX, date_t::ninfinity() = -INT32_MAX); also guard INT64_MIN defensively.
+    constexpr int64_t kTsNInfinity = -INT64_MAX;
+    if (tr == RES_TR_DATE_TRUNC_SECOND_US || tr == RES_TR_DATE_TRUNC_MINUTE_US ||
+        tr == RES_TR_DATE_TRUNC_HOUR_US) {
+        if (v == INT64_MIN || v == kTsNInfinity || v == INT64_MAX) return v;
+        const int64_t step = (tr == RES_TR_DATE_TRUNC_SECOND_US)
+                                 ? kUsPerSec
+                                 : ((tr == RES_TR_DATE_TRUNC_MINUTE_US) ? kUsPerMin : kUsPerHour);
+        int64_t q = v / step;
+        if (v < 0 && (v % step) != 0) --q;
+        return q * step;
+    }
+    if (tr == RES_TR_DATE_TRUNC_DAY_DAYS) {
+        if (v == INT64_MIN) return -2147483648LL;
+        if (v == kTsNInfinity) return -2147483647LL;
+        if (v == INT64_MAX) return 2147483647LL;
+        int64_t q = v / kUsPerDay;
+        if (v < 0 && (v % kUsPerDay) != 0) --q;
+        return q;
     }
     return v;
 }
@@ -386,6 +406,7 @@ struct GpuVarcharHashIndex {
     uint64_t *d_host_hash = nullptr;
     uint16_t *d_row_len = nullptr;
     uint32_t flags = 0; // bit 0 = full_hash, bit 1 = host_hash, bit 2 = row_len
+    uint64_t host_spec_fingerprint = 0; // 64-bit fingerprint of TqexDelimitedCaptureSpec cached in d_host_hash/d_row_len
     size_t vram_bytes = 0;
 
     ~GpuVarcharHashIndex() {
@@ -1214,6 +1235,8 @@ int ResFilteredTopN(const ResFilteredTopNSpec *spec,
                     uint32_t emit_str_col_idx, ResTopNStrEmitFn str_emit, void *str_ctx);
 int ResSelectiveGroupedTopN(const ResSelectiveGroupSpec *spec,
                             ResSelectiveGroupEmitFn emit, void *user_ctx);
+int ResSelectiveGroupedTopNV2(const ResSelectiveGroupSpecV2 *spec,
+                              ResSelectiveGroupEmitFn emit, void *user_ctx);
 
 // General grouped fixed multi-agg implementation (native/src/tqex_gpu_grouped_multi_agg.hip)
 int ResGroupedFixedMultiAgg(
@@ -1297,6 +1320,11 @@ int NativeVarcharKeyAgg(uint64_t table_hash, uint64_t row_count, uint32_t col_id
                         int32_t do_host_extract, int32_t byte_length, int32_t compute_min,
                         int32_t filter_nonempty, uint64_t min_count_excl, int32_t descending,
                         unsigned window, StringKeyAggEmitFn emit, void *user_ctx);
+int NativeVarcharKeyAggV2(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
+                          const ::TqexDelimitedCaptureSpec *capture_spec, int32_t byte_length,
+                          int32_t compute_min, int32_t filter_nonempty, uint64_t min_count_excl,
+                          int32_t descending, unsigned window, StringKeyAggEmitFn emit,
+                          void *user_ctx);
 int NativeVarcharCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
                            int32_t filter_nonempty, unsigned window,
                            StringCountEmitFn emit, void *user_ctx);
@@ -1602,6 +1630,9 @@ int StoreUploadSparseRgVarchar(uint64_t table_hash, uint64_t row_count, uint32_t
 int ResSparseSelectiveGrouped(const ResSelectiveGroupSpec *spec,
                               const uint32_t *rg_ids, uint32_t num_rgs,
                               ResSelectiveGroupEmitFn emit, void *user_ctx);
+int ResSparseSelectiveGroupedV2(const ResSelectiveGroupSpecV2 *spec,
+                                const uint32_t *rg_ids, uint32_t num_rgs,
+                                ResSelectiveGroupEmitFn emit, void *user_ctx);
 int ResSparseContainsGrouped(const ResContainsGroupSpec *spec,
                              const uint32_t *rg_ids, uint32_t num_rgs,
                              ResContainsGroupEmitFn emit, void *user_ctx);

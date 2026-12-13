@@ -503,8 +503,14 @@ TQEX_SEM_HD inline void EvalTemporal64(uint8_t opcode, uint8_t src_dt, uint8_t d
         res = (src_dt == TQEX_TCR_I32)
                   ? tqex_semantics::ExtractYearFromDateDays(static_cast<int32_t>(static_cast<int64_t>(src_val)))
                   : tqex_semantics::ExtractYearFromTimestampMicros(static_cast<int64_t>(src_val));
+    } else if (opcode == TQEX_EOP_DATE_TRUNC_SECOND) {
+        res = tqex_semantics::DateTruncSecondMicros(static_cast<int64_t>(src_val));
     } else if (opcode == TQEX_EOP_DATE_TRUNC_MINUTE) {
         res = tqex_semantics::DateTruncMinuteMicros(static_cast<int64_t>(src_val));
+    } else if (opcode == TQEX_EOP_DATE_TRUNC_HOUR) {
+        res = tqex_semantics::DateTruncHourMicros(static_cast<int64_t>(src_val));
+    } else if (opcode == TQEX_EOP_DATE_TRUNC_DAY) {
+        res = static_cast<int64_t>(tqex_semantics::DateTruncDayDays(static_cast<int64_t>(src_val)));
     } else {
         res = tqex_semantics::ExtractMinuteFromTimestampMicros(static_cast<int64_t>(src_val));
     }
@@ -806,9 +812,18 @@ inline int32_t ValidateAndAnalyzeProgram(const TqexExprProgramDesc *prog,
             }
             meta.src0_dtype[pc] = reg_dtype[ins.src0_reg];
             break;
+        case TQEX_EOP_DATE_TRUNC_SECOND:
         case TQEX_EOP_DATE_TRUNC_MINUTE:
+        case TQEX_EOP_DATE_TRUNC_HOUR:
             if (!has_reg(ins.src0_reg) || reg_dtype[ins.src0_reg] != TQEX_TCR_I64 ||
                 ins.result_type != TQEX_TCR_I64) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.src0_dtype[pc] = TQEX_TCR_I64;
+            break;
+        case TQEX_EOP_DATE_TRUNC_DAY:
+            if (!has_reg(ins.src0_reg) || reg_dtype[ins.src0_reg] != TQEX_TCR_I64 ||
+                (ins.result_type != TQEX_TCR_I32 && ins.result_type != TQEX_TCR_I64)) {
                 return TQEX_EXPR_ERR_INVALID_ARG;
             }
             meta.src0_dtype[pc] = TQEX_TCR_I64;

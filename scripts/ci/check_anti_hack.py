@@ -76,16 +76,77 @@ CONTENT_RULES: tuple[AntiHackRule, ...] = (
     AntiHackRule("Q0_9", re.compile(r"\bQ0?[0-9]\b")),
     AntiHackRule("Q10_49", re.compile(r"\bQ[1-4][0-9]\b")),
     AntiHackRule("Q6_SCAN", re.compile(r"\bQ6_SCAN\b")),
-    # Hardcoded benchmark table/column/literal names
+    # Hardcoded benchmark table/column/literal names (including compound
+    # camelCase and snake_case identifiers, while avoiding benign lookalikes
+    # such as reference_count, referrer_url, user_ctx, counter_idx, EventTimer).
     AntiHackRule("quoted_lineitem", re.compile(r"""["']lineitem["']""", re.IGNORECASE)),
     AntiHackRule("quoted_part", re.compile(r"""["']part["']""", re.IGNORECASE)),
-    AntiHackRule("SearchEngineID", re.compile(r"\bSearchEngineID\b")),
-    AntiHackRule("AdvEngineID", re.compile(r"\bAdvEngineID\b")),
-    AntiHackRule("Referer", re.compile(r"\bReferer\b")),
-    AntiHackRule("UserID", re.compile(r"\bUserID\b")),
-    AntiHackRule("CounterID", re.compile(r"\bCounterID\b")),
-    AntiHackRule("EventDate", re.compile(r"\bEventDate\b")),
-    AntiHackRule("EventTime", re.compile(r"\bEventTime\b")),
+    AntiHackRule(
+        "SearchEngineID",
+        re.compile(
+            r"(?:SearchEngineID|SearchEngineId(?![a-z])|(?<![a-zA-Z])(?i:search_?engine_?id)(?![a-zA-Z]))"
+        ),
+    ),
+    AntiHackRule(
+        "AdvEngineID",
+        re.compile(
+            r"(?:AdvEngineID|AdvEngineId(?![a-z])|(?<![a-zA-Z])(?i:adv_?engine_?id)(?![a-zA-Z]))"
+        ),
+    ),
+    AntiHackRule("Referer", re.compile(r"referer", re.IGNORECASE)),
+    AntiHackRule(
+        "UserID",
+        re.compile(
+            r"(?:UserID|UserId(?![a-z])|(?<![a-zA-Z])(?i:user_?id)(?![a-zA-Z]))"
+        ),
+    ),
+    AntiHackRule(
+        "CounterID",
+        re.compile(
+            r"(?:CounterID|CounterId(?![a-z])|(?<![a-zA-Z])(?i:counter_?id)(?![a-zA-Z]))"
+        ),
+    ),
+    AntiHackRule(
+        "EventDate",
+        re.compile(
+            r"(?:EventDate(?![a-z])|(?<![a-zA-Z])(?i:event_?date)(?![a-zA-Z]))"
+        ),
+    ),
+    AntiHackRule(
+        "EventTime",
+        re.compile(
+            r"(?:EventTime(?![a-z])|(?<![a-zA-Z])(?i:event_?time)(?![a-zA-Z]))"
+        ),
+    ),
+    AntiHackRule("SearchPhrase", re.compile(r"search_?phrase", re.IGNORECASE)),
+    AntiHackRule(
+        "WatchID",
+        re.compile(
+            r"(?:WatchID|WatchId(?![a-z])|(?<![a-zA-Z])(?i:watch_?id)(?![a-zA-Z]))"
+        ),
+    ),
+    AntiHackRule(
+        "ClientIP",
+        re.compile(
+            r"(?:ClientIP|ClientIp(?![a-z])|(?<![a-zA-Z])(?i:client_?ip)(?![a-zA-Z]))"
+        ),
+    ),
+    AntiHackRule("ResolutionWidth", re.compile(r"resolution_?width", re.IGNORECASE)),
+    AntiHackRule(
+        "TraficSourceID",
+        re.compile(
+            r"(?:TraficSourceID|TraficSourceId(?![a-z])|(?<![a-zA-Z])(?i:trafic_?source_?id)(?![a-zA-Z]))"
+        ),
+    ),
+    AntiHackRule(
+        "MobilePhoneModel", re.compile(r"mobile_?phone_?model", re.IGNORECASE)
+    ),
+    AntiHackRule(
+        "URLHash",
+        re.compile(
+            r"(?:URLHash|UrlHash|(?<![a-zA-Z])(?i:url_?hash)(?![a-zA-Z]))"
+        ),
+    ),
     AntiHackRule("Brand#12", re.compile(r"Brand#12")),
     AntiHackRule("SM CASE", re.compile(r"SM CASE")),
     AntiHackRule("DELIVER IN PERSON", re.compile(r"DELIVER IN PERSON")),

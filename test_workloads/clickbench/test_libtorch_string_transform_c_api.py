@@ -2312,7 +2312,8 @@ class StringTransformCApiTests(unittest.TestCase):
         )
         self.assertIn("TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT = 2", header)
         self.assertIn("TQEX_STRING_TRANSFORM_UTF8_SUBSTRING = 3", header)
-        self.assertIn("^https?://(?:www\\.)?([^/]+)/.*$", header)
+        self.assertIn("TqexDelimitedCaptureSpec", header)
+        self.assertNotIn("^https?://(?:www\\.)?([^/]+)/.*$", header)
         compact_start = source.index(
             "std::pair<at::Tensor, at::Tensor> CompactSlices"
         )

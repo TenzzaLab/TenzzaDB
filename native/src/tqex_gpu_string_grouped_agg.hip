@@ -95,7 +95,7 @@ __device__ __forceinline__ T SgaAtomicLoadRelaxed(const T *ptr) {
 }
 #endif
 
-// Per-thread 1-minute interval cache for timestamp minute transforms (skips redundant 64-bit divisions).
+// Per-thread interval cache for timestamp transforms (skips redundant 64-bit divisions).
 struct SgaMinuteTransformCacheDev {
     bool valid = false;
     int64_t min_lo = 0LL;
@@ -103,26 +103,66 @@ struct SgaMinuteTransformCacheDev {
 
     __device__ __forceinline__ int64_t Eval(int64_t raw, int32_t tr) {
         if (tr == RES_TR_IDENTITY) return raw;
+        constexpr int64_t kUsPerSec = 1000000LL;
         constexpr int64_t kUsPerMin = 60000000LL;
-        if (tr == RES_TR_EXTRACT_MINUTE_US || tr == RES_TR_DATE_TRUNC_MINUTE_US) {
+        constexpr int64_t kUsPerHour = 3600000000LL;
+        constexpr int64_t kUsPerDay = 86400000000LL;
+        if (tr == RES_TR_DATE_TRUNC_SECOND_US || tr == RES_TR_DATE_TRUNC_MINUTE_US ||
+            tr == RES_TR_DATE_TRUNC_HOUR_US) {
+            if (raw == INT64_MAX || raw <= -INT64_MAX) return raw;
+            const int64_t step = (tr == RES_TR_DATE_TRUNC_SECOND_US)
+                                     ? kUsPerSec
+                                     : ((tr == RES_TR_DATE_TRUNC_MINUTE_US) ? kUsPerMin : kUsPerHour);
+            if (valid && raw >= min_lo &&
+                min_lo <= (INT64_MAX - step) && raw < min_lo + step) {
+                return tr_val;
+            }
+            int64_t q = raw / step;
+            if (raw < 0 && (raw % step) != 0) --q;
+            const int64_t trunc_v = q * step;
+            if (q > (INT64_MIN / step) && q < (INT64_MAX / step)) {
+                min_lo = trunc_v;
+                tr_val = trunc_v;
+                valid = true;
+            } else {
+                valid = false;
+            }
+            return trunc_v;
+        }
+        if (tr == RES_TR_DATE_TRUNC_DAY_DAYS) {
+            if (raw == INT64_MAX) return 2147483647LL;
+            if (raw == -INT64_MAX) return -2147483647LL;
+            if (raw == INT64_MIN) return -2147483648LL;
+            if (valid && raw >= min_lo &&
+                min_lo <= (INT64_MAX - kUsPerDay) && raw < min_lo + kUsPerDay) {
+                return tr_val;
+            }
+            int64_t q = raw / kUsPerDay;
+            if (raw < 0 && (raw % kUsPerDay) != 0) --q;
+            if (q > (INT64_MIN / kUsPerDay) && q < (INT64_MAX / kUsPerDay)) {
+                min_lo = q * kUsPerDay;
+                tr_val = q;
+                valid = true;
+            } else {
+                valid = false;
+            }
+            return q;
+        }
+        if (tr == RES_TR_EXTRACT_MINUTE_US) {
             if (valid && raw >= min_lo &&
                 min_lo <= (INT64_MAX - kUsPerMin) && raw < min_lo + kUsPerMin) {
                 return tr_val;
             }
-            const int64_t mins = (raw >= 0) ? (raw / kUsPerMin)
-                                            : -(((-raw) + kUsPerMin - 1LL) / kUsPerMin);
+            int64_t mins = raw / kUsPerMin;
+            if (raw < 0 && (raw % kUsPerMin) != 0) --mins;
             if (mins > (INT64_MIN / kUsPerMin) && mins < (INT64_MAX / kUsPerMin)) {
                 min_lo = mins * kUsPerMin;
                 valid = true;
             } else {
                 valid = false;
             }
-            if (tr == RES_TR_EXTRACT_MINUTE_US) {
-                const int64_t m = mins % 60LL;
-                tr_val = (m < 0) ? (m + 60LL) : m;
-            } else {
-                tr_val = mins * kUsPerMin;
-            }
+            const int64_t m = mins % 60LL;
+            tr_val = (m < 0) ? (m + 60LL) : m;
             return tr_val;
         }
         return TransformIntDev(raw, tr);
@@ -2854,14 +2894,38 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
                     (void)hipMemcpy(&raw, static_cast<const int64_t *>(dc.data) + rid, 8u, hipMemcpyDeviceToHost);
                 }
                 if (dc.transform == RES_TR_IDENTITY) return raw;
+                constexpr int64_t kUsPerSec = 1000000LL;
                 constexpr int64_t kUsPerMin = 60000000LL;
-                const int64_t mins =
-                    (raw >= 0) ? (raw / kUsPerMin) : -(((-raw) + kUsPerMin - 1LL) / kUsPerMin);
+                constexpr int64_t kUsPerHour = 3600000000LL;
+                constexpr int64_t kUsPerDay = 86400000000LL;
                 if (dc.transform == RES_TR_EXTRACT_MINUTE_US) {
+                    int64_t mins = raw / kUsPerMin;
+                    if (raw < 0 && (raw % kUsPerMin) != 0) --mins;
                     int64_t m = mins % 60LL;
                     return (m < 0) ? (m + 60LL) : m;
                 }
-                return mins * kUsPerMin;
+                if (dc.transform == RES_TR_DATE_TRUNC_SECOND_US ||
+                    dc.transform == RES_TR_DATE_TRUNC_MINUTE_US ||
+                    dc.transform == RES_TR_DATE_TRUNC_HOUR_US) {
+                    if (raw == INT64_MAX || raw <= -INT64_MAX) return raw;
+                    const int64_t step = (dc.transform == RES_TR_DATE_TRUNC_SECOND_US)
+                                             ? kUsPerSec
+                                             : ((dc.transform == RES_TR_DATE_TRUNC_MINUTE_US)
+                                                    ? kUsPerMin
+                                                    : kUsPerHour);
+                    int64_t q = raw / step;
+                    if (raw < 0 && (raw % step) != 0) --q;
+                    return q * step;
+                }
+                if (dc.transform == RES_TR_DATE_TRUNC_DAY_DAYS) {
+                    if (raw == INT64_MAX) return 2147483647LL;
+                    if (raw == -INT64_MAX) return -2147483647LL;
+                    if (raw == INT64_MIN) return -2147483648LL;
+                    int64_t q = raw / kUsPerDay;
+                    if (raw < 0 && (raw % kUsPerDay) != 0) --q;
+                    return q;
+                }
+                return raw;
             };
             for (unsigned i = 0u; i < window; ++i) {
                 uint8_t ivm = 0u;
@@ -7486,8 +7550,14 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
                                    static_cast<uint64_t>(ff[k]->min_val);
             if (int_transform[k] == RES_TR_EXTRACT_MINUTE_US) {
                 eff_span[k] = 60ULL;
+            } else if (int_transform[k] == RES_TR_DATE_TRUNC_SECOND_US) {
+                eff_span[k] = (udiff / 1000000ULL) + 1ULL;
             } else if (int_transform[k] == RES_TR_DATE_TRUNC_MINUTE_US) {
                 eff_span[k] = (udiff / 60000000ULL) + 1ULL;
+            } else if (int_transform[k] == RES_TR_DATE_TRUNC_HOUR_US) {
+                eff_span[k] = (udiff / 3600000000ULL) + 1ULL;
+            } else if (int_transform[k] == RES_TR_DATE_TRUNC_DAY_DAYS) {
+                eff_span[k] = (udiff / 86400000000ULL) + 1ULL;
             } else {
                 eff_span[k] = (udiff == UINT64_MAX) ? UINT64_MAX : (udiff + 1ULL);
             }
@@ -7609,7 +7679,15 @@ int ResCompositeStrCountTopN(uint64_t table_hash, uint64_t row_count,
             } else if (ef[k]->fixed->max_val >= ef[k]->fixed->min_val) {
                 uint64_t span = static_cast<uint64_t>(ef[k]->fixed->max_val) -
                                 static_cast<uint64_t>(ef[k]->fixed->min_val);
-                if (int_transform[k] == RES_TR_DATE_TRUNC_MINUTE_US) span /= 60000000ULL;
+                if (int_transform[k] == RES_TR_DATE_TRUNC_SECOND_US) {
+                    span = (span / 1000000ULL) + 1ULL;
+                } else if (int_transform[k] == RES_TR_DATE_TRUNC_MINUTE_US) {
+                    span = (span / 60000000ULL) + 1ULL;
+                } else if (int_transform[k] == RES_TR_DATE_TRUNC_HOUR_US) {
+                    span = (span / 3600000000ULL) + 1ULL;
+                } else if (int_transform[k] == RES_TR_DATE_TRUNC_DAY_DAYS) {
+                    span = (span / 86400000000ULL) + 1ULL;
+                }
                 eff_span[k] = span;
             } else {
                 eff_span[k] = UINT64_MAX;

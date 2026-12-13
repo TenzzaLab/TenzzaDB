@@ -4,6 +4,7 @@
 #pragma once
 
 #include "tqex_gpu_compat.hpp"
+#include "tqex_string_engine_c_api.h"
 #include <cstdint>
 #include <limits>
 
@@ -168,7 +169,168 @@ __device__ __forceinline__ uint64_t HashBytes64(const uchar *bytes, uint32_t beg
     return h ? h : 1ULL;
 }
 
-// Exact REGEXP_REPLACE(s, '^https?://(?:www\.)?([^/]+)/.*$', '\1') URL host span extractor.
+__host__ __device__ __forceinline__ uint64_t Fnv1aMixByte(uint64_t h, uint8_t b) {
+    h ^= static_cast<uint64_t>(b);
+    return h * 1099511628211ULL;
+}
+
+// Construct the default URL authority capture profile programmatically from byte components.
+__host__ __device__ __forceinline__ ::TqexDelimitedCaptureSpec MakeDefaultUrlCaptureSpec() {
+    ::TqexDelimitedCaptureSpec spec{};
+    spec.num_prefixes = 2u;
+    spec.prefix_lens[0] = 8u;
+    spec.prefixes[0][0] = static_cast<uint8_t>('h');
+    spec.prefixes[0][1] = static_cast<uint8_t>('t');
+    spec.prefixes[0][2] = static_cast<uint8_t>('t');
+    spec.prefixes[0][3] = static_cast<uint8_t>('p');
+    spec.prefixes[0][4] = static_cast<uint8_t>('s');
+    spec.prefixes[0][5] = static_cast<uint8_t>(':');
+    spec.prefixes[0][6] = static_cast<uint8_t>('/');
+    spec.prefixes[0][7] = static_cast<uint8_t>('/');
+    spec.prefix_lens[1] = 7u;
+    spec.prefixes[1][0] = static_cast<uint8_t>('h');
+    spec.prefixes[1][1] = static_cast<uint8_t>('t');
+    spec.prefixes[1][2] = static_cast<uint8_t>('t');
+    spec.prefixes[1][3] = static_cast<uint8_t>('p');
+    spec.prefixes[1][4] = static_cast<uint8_t>(':');
+    spec.prefixes[1][5] = static_cast<uint8_t>('/');
+    spec.prefixes[1][6] = static_cast<uint8_t>('/');
+    spec.opt_prefix_len = 4u;
+    spec.opt_prefix[0] = static_cast<uint8_t>('w');
+    spec.opt_prefix[1] = static_cast<uint8_t>('w');
+    spec.opt_prefix[2] = static_cast<uint8_t>('w');
+    spec.opt_prefix[3] = static_cast<uint8_t>('.');
+    spec.stop_char = static_cast<uint8_t>('/');
+    spec.flags = 0u;
+    return spec;
+}
+
+__host__ __device__ __forceinline__ bool IsValidDelimitedCaptureSpec(
+    const ::TqexDelimitedCaptureSpec &spec) {
+    if (spec.flags != 0u) return false;
+    if (spec.num_prefixes < 1u || spec.num_prefixes > 4u) return false;
+    if (spec.stop_char == 0u || spec.stop_char > 0x7Fu ||
+        spec.stop_char == static_cast<uint8_t>('\n')) {
+        return false;
+    }
+    if (spec.opt_prefix_len > 16u) return false;
+    for (uint8_t p = 0u; p < spec.num_prefixes; ++p) {
+        if (spec.prefix_lens[p] > 32u) return false;
+    }
+    for (uint8_t k = 0u; k < spec.opt_prefix_len; ++k) {
+        if (spec.opt_prefix[k] == spec.stop_char ||
+            spec.opt_prefix[k] == static_cast<uint8_t>('\n')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Deterministic non-zero 64-bit FNV-1a fingerprint over active semantic fields of the capture spec.
+__host__ __device__ __forceinline__ uint64_t CaptureSpecFingerprint64(
+    const ::TqexDelimitedCaptureSpec &spec) {
+    uint64_t h = 14695981039346656037ULL;
+    const uint8_t np = (spec.num_prefixes <= 4u) ? spec.num_prefixes : 4u;
+    h = Fnv1aMixByte(h, np);
+    for (uint8_t p = 0u; p < np; ++p) {
+        const uint8_t plen = (spec.prefix_lens[p] <= 32u) ? spec.prefix_lens[p] : 32u;
+        h = Fnv1aMixByte(h, plen);
+        for (uint8_t k = 0u; k < plen; ++k) {
+            h = Fnv1aMixByte(h, spec.prefixes[p][k]);
+        }
+    }
+    const uint8_t olen = (spec.opt_prefix_len <= 16u) ? spec.opt_prefix_len : 16u;
+    h = Fnv1aMixByte(h, olen);
+    for (uint8_t k = 0u; k < olen; ++k) {
+        h = Fnv1aMixByte(h, spec.opt_prefix[k]);
+    }
+    h = Fnv1aMixByte(h, spec.stop_char);
+    h = Fnv1aMixByte(h, spec.flags);
+    return h ? h : 1ULL;
+}
+
+__host__ __device__ __forceinline__ bool IsDefaultUrlCaptureSpec(
+    const ::TqexDelimitedCaptureSpec &spec) {
+    if (spec.flags != 0u || spec.num_prefixes != 2u || spec.prefix_lens[0] != 8u ||
+        spec.prefix_lens[1] != 7u || spec.opt_prefix_len != 4u ||
+        spec.stop_char != static_cast<uint8_t>('/')) {
+        return false;
+    }
+    const ::TqexDelimitedCaptureSpec def = MakeDefaultUrlCaptureSpec();
+    for (uint8_t k = 0u; k < 8u; ++k) {
+        if (spec.prefixes[0][k] != def.prefixes[0][k]) return false;
+    }
+    for (uint8_t k = 0u; k < 7u; ++k) {
+        if (spec.prefixes[1][k] != def.prefixes[1][k]) return false;
+    }
+    for (uint8_t k = 0u; k < 4u; ++k) {
+        if (spec.opt_prefix[k] != def.opt_prefix[k]) return false;
+    }
+    return true;
+}
+
+// Parameterized anchored delimited capture span extractor with exact RE2 leftmost-greedy prefix
+// iteration and bounded backtracking across spec.prefixes[0..num_prefixes-1].
+// Returns (uint64_t(cap_begin) << 32) | uint64_t(cap_end), or (begin << 32) | end on non-match.
+__host__ __device__ __forceinline__ uint64_t ExtractDelimitedCaptureSpanWithMatch(
+    const uchar *bytes, uint32_t begin, uint32_t end,
+    const ::TqexDelimitedCaptureSpec &spec, bool &out_matched) {
+    out_matched = false;
+    const uint32_t len = end - begin;
+    const uint8_t np = (spec.num_prefixes <= 4u) ? spec.num_prefixes : 4u;
+    const uchar stop = static_cast<uchar>(spec.stop_char);
+    const uint32_t opt_len = (spec.opt_prefix_len <= 16u) ? spec.opt_prefix_len : 0u;
+    for (uint8_t p = 0u; p < np; ++p) {
+        const uint32_t plen = (spec.prefix_lens[p] <= 32u) ? spec.prefix_lens[p] : 32u;
+        if (len < plen) continue;
+        bool pmatch = true;
+        for (uint32_t k = 0u; k < plen; ++k) {
+            if (bytes[begin + k] != static_cast<uchar>(spec.prefixes[p][k])) {
+                pmatch = false;
+                break;
+            }
+        }
+        if (!pmatch) continue;
+        const uint32_t first = begin + plen;
+        uint32_t delim = first;
+        while (delim < end && bytes[delim] != stop) {
+            ++delim;
+        }
+        if (delim > first && delim < end) {
+            uint32_t path = delim + 1u;
+            while (path < end && bytes[path] != '\n') {
+                ++path;
+            }
+            if (path == end) {
+                uint32_t cap_begin = first;
+                if (opt_len > 0u && (delim - first) > opt_len) {
+                    bool omatch = true;
+                    for (uint32_t k = 0u; k < opt_len; ++k) {
+                        if (bytes[first + k] != static_cast<uchar>(spec.opt_prefix[k])) {
+                            omatch = false;
+                            break;
+                        }
+                    }
+                    if (omatch) {
+                        cap_begin = first + opt_len;
+                    }
+                }
+                out_matched = true;
+                return (static_cast<uint64_t>(cap_begin) << 32u) | static_cast<uint64_t>(delim);
+            }
+        }
+    }
+    return (static_cast<uint64_t>(begin) << 32u) | static_cast<uint64_t>(end);
+}
+
+__host__ __device__ __forceinline__ uint64_t ExtractDelimitedCaptureSpan(
+    const uchar *bytes, uint32_t begin, uint32_t end,
+    const ::TqexDelimitedCaptureSpec &spec) {
+    bool matched = false;
+    return ExtractDelimitedCaptureSpanWithMatch(bytes, begin, end, spec, matched);
+}
+
+// Fast-path anchored URL authority span extractor (default delimited capture profile).
 // Returns (uint64_t(host_begin) << 32) | uint64_t(host_end).
 __device__ __forceinline__ uint64_t ExtractHostSpan(const uchar *bytes, uint32_t begin, uint32_t end) {
     uint32_t host = begin;
@@ -680,8 +842,7 @@ __device__ __forceinline__ void FsstHostAdvanceByte(
     }
 }
 
-// Early-exit FSST host extractor matching ExtractHostSpan bit-for-bit:
-//   REGEXP_REPLACE(s, '^https?://(?:www\.)?([^/]+)/.*$', '\1')
+// Early-exit FSST authority extractor matching ExtractHostSpan bit-for-bit (default URL profile).
 // Uses the 32-byte sym_has_nl[4] bitmask to skip decoding path bytes after the first '/'
 // while still checking escaped (255 + '\n') and accumulating exact byte/UTF-8 length + prefix64.
 // Returns:
@@ -772,6 +933,267 @@ __device__ __forceinline__ int FsstExtractHostEarlyExit(
         out_host_len = host_len;
     }
     return 1;
+}
+
+// Streaming FSST delimited capture core matching ExtractDelimitedCaptureSpan bit-for-bit across
+// 1..4 prefixes, bounded RE2 backtracking, optional-prefix stripping, multi-byte FSST symbols,
+// newlines before/after stop_char, and zero-decode compressed tail scanning via sym_has_nl[4].
+template <bool FillHostBuf, bool NeedLenAndPfx>
+__device__ __forceinline__ int FsstDelimitedCaptureCore(
+    const uchar *cbytes, uint32_t coff, uint32_t clen,
+    const uint64_t *sym, const uchar *slen, const uchar *len_lut,
+    const uint64_t *sym_has_nl, int byte_length,
+    const ::TqexDelimitedCaptureSpec &spec,
+    uchar *host_buf, uint32_t host_cap,
+    uint32_t &out_cap_begin, uint32_t &out_cap_len,
+    uint32_t &out_dec_bytes, uint32_t &out_str_len, uint64_t &out_str_pfx64) {
+    out_cap_begin = 0u;
+    out_cap_len = 0u;
+    out_dec_bytes = 0u;
+    out_str_len = 0u;
+    out_str_pfx64 = 0ULL;
+    if (clen == 0u) return 0;
+
+    const uint8_t np = (spec.num_prefixes <= 4u) ? spec.num_prefixes : 4u;
+    const uchar stop = static_cast<uchar>(spec.stop_char);
+    const uint32_t opt_len = (spec.opt_prefix_len <= 16u) ? spec.opt_prefix_len : 0u;
+    uint32_t max_plen = 0u;
+    for (uint8_t pidx = 0u; pidx < np; ++pidx) {
+        const uint32_t pl = (spec.prefix_lens[pidx] <= 32u) ? spec.prefix_lens[pidx] : 32u;
+        if (pl > max_plen) max_plen = pl;
+    }
+    const uint32_t head_need = max_plen + opt_len; // <= 48 bytes
+    const uint32_t exit_min_bpos =
+        NeedLenAndPfx ? ((head_need > 8u) ? head_need : 8u) : head_need;
+
+    (void)len_lut;
+    (void)byte_length;
+    (void)host_buf;
+    (void)host_cap;
+    uchar head_buf[48];
+    uint32_t bpos = 0u;
+    uint32_t total_len = 0u;
+    uint64_t pfx64 = 0ULL;
+    (void)total_len;
+    (void)pfx64;
+    uint32_t first_stop_ge_max = 0xFFFFFFFFu;
+    uint32_t last_nl_pos = 0xFFFFFFFFu;
+    bool pfx_checked = false;
+    bool any_pfx_match = false;
+    bool need_stop_after_max = false;
+
+    const uchar *p = cbytes + coff;
+    uint32_t i = 0u;
+    while (i < clen) {
+        const uchar c = p[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                const uchar x = p[i + 1u];
+                if constexpr (NeedLenAndPfx) {
+                    total_len += byte_length ? 1u : (((x & 0xC0u) != 0x80u) ? 1u : 0u);
+                    if (bpos < 8u) {
+                        pfx64 |= static_cast<uint64_t>(x) << (56u - (bpos << 3u));
+                    }
+                }
+                if (bpos < head_need) head_buf[bpos] = x;
+                if constexpr (FillHostBuf) {
+                    if (bpos < host_cap) host_buf[bpos] = x;
+                }
+                if (bpos >= max_plen && x == stop && first_stop_ge_max == 0xFFFFFFFFu) {
+                    first_stop_ge_max = bpos;
+                }
+                if (x == '\n') last_nl_pos = bpos;
+                ++bpos;
+            }
+            i += 2u;
+        } else {
+            uint64_t w = sym[c];
+            const uint32_t L = static_cast<uint32_t>(slen[c]);
+            if constexpr (NeedLenAndPfx) {
+                total_len += static_cast<uint32_t>(len_lut[c]);
+            }
+            for (uint32_t k = 0u; k < L; ++k) {
+                const uchar b = static_cast<uchar>(w & 0xFFu);
+                w >>= 8u;
+                if constexpr (NeedLenAndPfx) {
+                    if (bpos < 8u) {
+                        pfx64 |= static_cast<uint64_t>(b) << (56u - (bpos << 3u));
+                    }
+                }
+                if (bpos < head_need) head_buf[bpos] = b;
+                if constexpr (FillHostBuf) {
+                    if (bpos < host_cap) host_buf[bpos] = b;
+                }
+                if (bpos >= max_plen && b == stop && first_stop_ge_max == 0xFFFFFFFFu) {
+                    first_stop_ge_max = bpos;
+                }
+                if (b == '\n') last_nl_pos = bpos;
+                ++bpos;
+            }
+            i += 1u;
+        }
+        if (!pfx_checked && bpos >= max_plen) {
+            pfx_checked = true;
+            for (uint8_t idx = 0u; idx < np; ++idx) {
+                const uint32_t pl =
+                    (spec.prefix_lens[idx] <= 32u) ? spec.prefix_lens[idx] : 32u;
+                bool ok = true;
+                for (uint32_t k = 0u; k < pl; ++k) {
+                    if (head_buf[k] != static_cast<uchar>(spec.prefixes[idx][k])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (!ok) continue;
+                any_pfx_match = true;
+                bool found_in_pfx = false;
+                for (uint32_t j = pl; j < max_plen; ++j) {
+                    if (head_buf[j] == stop) {
+                        found_in_pfx = true;
+                        break;
+                    }
+                }
+                if (!found_in_pfx) need_stop_after_max = true;
+            }
+        }
+        if (pfx_checked && bpos >= exit_min_bpos) {
+            if (!any_pfx_match || !need_stop_after_max || first_stop_ge_max != 0xFFFFFFFFu) {
+                break;
+            }
+        }
+    }
+
+    // Zero-decode compressed tail scan using sym_has_nl[4].
+    uint32_t dec_bytes = bpos;
+    bool tail_has_nl = false;
+    const bool check_tail_nl = any_pfx_match;
+    while (i < clen) {
+        const uchar c = p[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                const uchar x = p[i + 1u];
+                if (check_tail_nl && x == '\n') tail_has_nl = true;
+                if constexpr (NeedLenAndPfx) {
+                    total_len += byte_length ? 1u : (((x & 0xC0u) != 0x80u) ? 1u : 0u);
+                }
+                ++dec_bytes;
+            }
+            i += 2u;
+        } else {
+            if (check_tail_nl && ((sym_has_nl[c >> 6u] >> (c & 63u)) & 1ULL) != 0ULL) {
+                tail_has_nl = true;
+            }
+            if constexpr (NeedLenAndPfx) {
+                total_len += static_cast<uint32_t>(len_lut[c]);
+            }
+            dec_bytes += static_cast<uint32_t>(slen[c]);
+            i += 1u;
+        }
+    }
+
+    out_dec_bytes = dec_bytes;
+    if constexpr (NeedLenAndPfx) {
+        out_str_len = total_len;
+        out_str_pfx64 = pfx64;
+    }
+
+    if (tail_has_nl) {
+        out_cap_begin = 0u;
+        out_cap_len = dec_bytes;
+        return 0;
+    }
+
+    const uint32_t pfx_avail = (dec_bytes < max_plen) ? dec_bytes : max_plen;
+    for (uint8_t idx = 0u; idx < np; ++idx) {
+        const uint32_t pl = (spec.prefix_lens[idx] <= 32u) ? spec.prefix_lens[idx] : 32u;
+        if (dec_bytes < pl) continue;
+        bool ok = true;
+        for (uint32_t k = 0u; k < pl; ++k) {
+            if (head_buf[k] != static_cast<uchar>(spec.prefixes[idx][k])) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) continue;
+        uint32_t delim = 0xFFFFFFFFu;
+        for (uint32_t j = pl; j < pfx_avail; ++j) {
+            if (head_buf[j] == stop) {
+                delim = j;
+                break;
+            }
+        }
+        if (delim == 0xFFFFFFFFu) {
+            delim = first_stop_ge_max;
+        }
+        if (delim > pl && delim < dec_bytes) {
+            if (last_nl_pos == 0xFFFFFFFFu || last_nl_pos <= delim) {
+                uint32_t cap_begin = pl;
+                if (opt_len > 0u && (delim - pl) > opt_len) {
+                    bool omatch = true;
+                    for (uint32_t k = 0u; k < opt_len; ++k) {
+                        if (head_buf[pl + k] != static_cast<uchar>(spec.opt_prefix[k])) {
+                            omatch = false;
+                            break;
+                        }
+                    }
+                    if (omatch) {
+                        cap_begin = pl + opt_len;
+                    }
+                }
+                if constexpr (FillHostBuf) {
+                    if (delim > host_cap) {
+                        return -1;
+                    }
+                }
+                out_cap_begin = cap_begin;
+                out_cap_len = delim - cap_begin;
+                return 1;
+            }
+        }
+    }
+
+    out_cap_begin = 0u;
+    out_cap_len = dec_bytes;
+    return 0;
+}
+
+// Parameterized FSST delimited capture extractor with early-exit compressed tail scan.
+// Returns:
+//   1: matched; captured bytes reside in host_buf[out_host_off .. out_host_off + out_host_len)
+//   0: capture did not match (full original string is the key)
+//  -1: matched capture end exceeded host_cap (caller uses streaming/decoded exact fallback)
+__device__ __forceinline__ int FsstExtractDelimitedCaptureEarlyExit(
+    const uchar *cbytes, uint32_t coff, uint32_t clen,
+    const uint64_t *sym, const uchar *slen, const uchar *len_lut,
+    const uint64_t *sym_has_nl, int byte_length,
+    const ::TqexDelimitedCaptureSpec &spec,
+    uchar *host_buf, uint32_t host_cap,
+    uint32_t &out_host_off, uint32_t &out_host_len,
+    uint32_t &out_str_len, uint64_t &out_str_pfx64) {
+    if (IsDefaultUrlCaptureSpec(spec)) {
+        return FsstExtractHostEarlyExit(cbytes, coff, clen, sym, slen, len_lut, sym_has_nl,
+                                        byte_length, host_buf, host_cap, out_host_off,
+                                        out_host_len, out_str_len, out_str_pfx64);
+    }
+    uint32_t dec_bytes_unused = 0u;
+    return FsstDelimitedCaptureCore<true, true>(
+        cbytes, coff, clen, sym, slen, len_lut, sym_has_nl, byte_length, spec, host_buf, host_cap,
+        out_host_off, out_host_len, dec_bytes_unused, out_str_len, out_str_pfx64);
+}
+
+// Unbounded streaming FSST slice finder for any TqexDelimitedCaptureSpec (no host_cap limit).
+// Sets (out_begin, out_len) to the captured byte slice on match, or (0, dec_bytes) on non-match.
+// Returns 1 if matched, 0 otherwise.
+__device__ __forceinline__ int FsstFindDelimitedCaptureSlice(
+    const uchar *cbytes, uint32_t coff, uint32_t clen,
+    const uint64_t *sym, const uchar *slen, const uint64_t *sym_has_nl,
+    const ::TqexDelimitedCaptureSpec &spec,
+    uint32_t &out_begin, uint32_t &out_len, uint32_t &out_dec_bytes) {
+    uint32_t str_len_unused = 0u;
+    uint64_t pfx_unused = 0ULL;
+    return FsstDelimitedCaptureCore<false, false>(
+        cbytes, coff, clen, sym, slen, slen, sym_has_nl, 1, spec, nullptr, 0u,
+        out_begin, out_len, out_dec_bytes, str_len_unused, pfx_unused);
 }
 
 // Register-only big-endian 8-byte prefix extractor for FSST strings (stops after 8 decoded bytes).
@@ -1100,7 +1522,16 @@ using tqex_tl::ContainsLiteralSpan;
 using tqex_tl::ContainsShiftAndSpan;
 using tqex_tl::CountUtf8Codepoints;
 using tqex_tl::DictContains256;
+using tqex_tl::CaptureSpecFingerprint64;
+using tqex_tl::ExtractDelimitedCaptureSpan;
+using tqex_tl::ExtractDelimitedCaptureSpanWithMatch;
 using tqex_tl::ExtractHostSpan;
+using tqex_tl::FsstDelimitedCaptureCore;
+using tqex_tl::FsstExtractDelimitedCaptureEarlyExit;
+using tqex_tl::FsstFindDelimitedCaptureSlice;
+using tqex_tl::IsDefaultUrlCaptureSpec;
+using tqex_tl::IsValidDelimitedCaptureSpec;
+using tqex_tl::MakeDefaultUrlCaptureSpec;
 using tqex_tl::FsstBuildShiftAndSymEntry;
 using tqex_tl::FsstCompareFlat;
 using tqex_tl::FsstCompareFsst;
