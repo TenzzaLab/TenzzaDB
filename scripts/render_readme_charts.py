@@ -281,54 +281,25 @@ def render_random_speedup_svg(random_json_path: Path, theme_name: str) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate TenzzaDB README light/dark SVG charts from ClickBench JSONs.")
-    parser.add_argument("--mi300x-json", type=Path, required=True)
+    parser.add_argument("--mi300x-json", type=Path, default=None)
     parser.add_argument("--mi325x-json", type=Path, default=None)
     parser.add_argument("--h100-json", type=Path, default=None)
-    parser.add_argument("--h20-json", type=Path, required=True)
-    parser.add_argument("--rtx4090-json", type=Path, required=True)
+    parser.add_argument("--h20-json", type=Path, default=None)
+    parser.add_argument("--rtx4090-json", type=Path, default=None)
     parser.add_argument("--random-json", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, required=True)
     args = parser.parse_args()
 
-    mi = compute_metrics(args.mi300x_json)
-    mi325 = compute_metrics(args.mi325x_json) if args.mi325x_json is not None and args.mi325x_json.exists() else None
-    h100 = compute_metrics(args.h100_json) if args.h100_json is not None and args.h100_json.exists() else None
-    h20 = compute_metrics(args.h20_json)
-    rtx = compute_metrics(args.rtx4090_json)
+    def maybe_load(path: Path | None) -> dict[str, Any] | None:
+        return compute_metrics(path) if path is not None and path.exists() else None
 
-    tenzza_entries = [
-        {
-            "label": "TenzzaDB",
-            "sublabel": "1× AMD Instinct MI300X 192 GB",
-            "value": mi["hot_total"],
-            "value_text": f"{mi['hot_total']:.3f} s",
-            "highlight": True,
-        },
-        {
-            "label": "TenzzaDB",
-            "sublabel": "1× NVIDIA RTX 4090 24 GB",
-            "value": rtx["hot_total"],
-            "value_text": f"{rtx['hot_total']:.3f} s",
-            "highlight": True,
-        },
-        {
-            "label": "TenzzaDB",
-            "sublabel": "1× NVIDIA H20 96 GB",
-            "value": h20["hot_total"],
-            "value_text": f"{h20['hot_total']:.3f} s",
-            "highlight": True,
-        },
-    ]
-    if h100 is not None:
-        tenzza_entries.append(
-            {
-                "label": "TenzzaDB",
-                "sublabel": f"1× NVIDIA H100 SXM5 80 GB ({h100['cold_total']:.2f} s cold)",
-                "value": h100["hot_total"],
-                "value_text": f"{h100['hot_total']:.3f} s",
-                "highlight": True,
-            }
-        )
+    mi = maybe_load(args.mi300x_json)
+    mi325 = maybe_load(args.mi325x_json)
+    h100 = maybe_load(args.h100_json)
+    h20 = maybe_load(args.h20_json)
+    rtx = maybe_load(args.rtx4090_json)
+
+    tenzza_entries: list[dict[str, Any]] = []
     if mi325 is not None:
         tenzza_entries.append(
             {
@@ -339,6 +310,48 @@ def main() -> None:
                 "highlight": True,
             }
         )
+    if mi is not None:
+        tenzza_entries.append(
+            {
+                "label": "TenzzaDB",
+                "sublabel": "1× AMD Instinct MI300X 192 GB",
+                "value": mi["hot_total"],
+                "value_text": f"{mi['hot_total']:.3f} s",
+                "highlight": True,
+            }
+        )
+    if rtx is not None:
+        tenzza_entries.append(
+            {
+                "label": "TenzzaDB",
+                "sublabel": "1× NVIDIA RTX 4090 24 GB",
+                "value": rtx["hot_total"],
+                "value_text": f"{rtx['hot_total']:.3f} s",
+                "highlight": True,
+            }
+        )
+    if h20 is not None:
+        tenzza_entries.append(
+            {
+                "label": "TenzzaDB",
+                "sublabel": "1× NVIDIA H20 96 GB",
+                "value": h20["hot_total"],
+                "value_text": f"{h20['hot_total']:.3f} s",
+                "highlight": True,
+            }
+        )
+    if h100 is not None:
+        tenzza_entries.append(
+            {
+                "label": "TenzzaDB",
+                "sublabel": f"1× NVIDIA H100 SXM5 80 GB ({h100['cold_total']:.2f} s cold)",
+                "value": h100["hot_total"],
+                "value_text": f"{h100['hot_total']:.3f} s",
+                "highlight": True,
+            }
+        )
+    if not tenzza_entries:
+        raise SystemExit("At least one TenzzaDB ClickBench JSON must be provided.")
     tenzza_entries.sort(key=lambda e: e["value"])
 
     hot_entries = tenzza_entries + [
@@ -380,9 +393,15 @@ def main() -> None:
     ]
 
     title = "ClickBench 100M rows · hot run · lower is better"
-    dates = [d for d in (mi["date"], mi325["date"] if mi325 else "", h100["date"] if h100 else "") if d]
-    latest_date = max(dates) if dates else mi["date"]
-    footer = f"Source: ClickBench official 99,997,497-row hits dataset (43 queries, linear scale) · TenzzaDB measured {mi['date']}–{latest_date}." if latest_date != mi["date"] else f"Source: ClickBench official 99,997,497-row hits dataset (43 queries, linear scale) · TenzzaDB measured {mi['date']}."
+    loaded = [m for m in (mi325, mi, rtx, h20, h100) if m is not None]
+    dates = sorted({m["date"] for m in loaded if m.get("date")})
+    if len(dates) >= 2:
+        date_span = f"{dates[0]}–{dates[-1]}"
+    elif dates:
+        date_span = dates[0]
+    else:
+        date_span = "2026-12-13"
+    footer = f"Source: ClickBench official 99,997,497-row hits dataset (43 queries, linear scale) · TenzzaDB measured {date_span}."
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     for theme in ("light", "dark"):
@@ -403,16 +422,11 @@ def main() -> None:
             if theme == "light":
                 (args.out_dir / "random-speedup.svg").write_text(r_svg, encoding="utf-8")
 
-    extras = []
-    if h100 is not None:
-        extras.append(f"H100={h100['hot_total']:.4f}s (cold={h100['cold_total']:.2f}s)")
-    if mi325 is not None:
-        extras.append(f"MI325X={mi325['hot_total']:.4f}s (cold={mi325['cold_total']:.2f}s)")
-    extra = (", " + ", ".join(extras)) if extras else ""
-    print(
-        f"Wrote light/dark charts to {args.out_dir} "
-        f"(MI300X={mi['hot_total']:.4f}s, H20={h20['hot_total']:.4f}s, RTX4090={rtx['hot_total']:.4f}s{extra})"
-    )
+    summary = []
+    for name, m in (("MI325X", mi325), ("MI300X", mi), ("RTX4090", rtx), ("H20", h20), ("H100", h100)):
+        if m is not None:
+            summary.append(f"{name}={m['hot_total']:.4f}s (cold={m['cold_total']:.2f}s)")
+    print(f"Wrote light/dark charts to {args.out_dir} ({', '.join(summary)})")
 
 
 if __name__ == "__main__":

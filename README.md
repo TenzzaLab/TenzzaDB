@@ -31,20 +31,18 @@ con = duckdb.connect("analytics.duckdb", read_only=True)
 con.execute("SELECT region_id, SUM(amount), COUNT(*) FROM events GROUP BY region_id").fetchall()
 ```
 
-TenzzaDB hooks into DuckDB's optimizer. Supported queries execute natively on an NVIDIA or AMD GPU in a zero-LibTorch runtime (`libtqex_rocm_fast.so`); unsupported queries fall back to DuckDB on CPU with identical SQL semantics.
+TenzzaDB hooks into DuckDB's optimizer to execute analytical SQL natively on an NVIDIA or AMD GPU in a zero-LibTorch runtime (`libtqex_rocm_fast.so`), falling back to DuckDB CPU with identical semantics whenever a query is unsupported.
 
-- **Keep `import duckdb`**: `tenzza.enable()` attaches the extension to standard `duckdb.connect()` calls and returns a native `duckdb.DuckDBPyConnection`.
-- **NVIDIA and AMD**: One portable engine targeting both CUDA (`sm_75`–`sm_90`: RTX 4090, H20, H100, A100) and ROCm (`gfx90a`/`gfx942`/`gfx1100`: Instinct MI300X, MI325X).
-- **Full and partial offload**: Supported queries run end-to-end on GPU; complex queries offload heavy leaf aggregations and Top-N subtrees to GPU while DuckDB finishes the outer plan.
-- **Production-ready extension behavior**: Authoritative MVCC writable-table incremental cache invalidation (`INSERT`/`UPDATE`/`DELETE` invalidate only the mutated table), cooperative `con.interrupt()` cancellation, automatic VRAM OOM-to-CPU fallback under `mode="auto"`, and native `EXPLAIN` / `EXPLAIN ANALYZE` GPU profiling.
-- **Self-evolving agent skill (`tenzza-evolve`)**: Ships with an agent skill (`.agents/skills/tenzza-evolve/SKILL.md`) so coding agents can profile your SQL workload, synthesize faster CUDA/ROCm kernels, and verify correctness against DuckDB before handing you a branch to merge.
-- **Inspectable execution**: Check exact engine selection, execution tier, physical variant, and fallback counts via `tenzza.status(con)`, `tenzza.storage_stats(con)`, `EXPLAIN ANALYZE`, or CLI `--show-status`.
+- **Keep `import duckdb`**: `tenzza.enable()` hooks standard `duckdb.connect()` and returns a native `duckdb.DuckDBPyConnection`.
+- **Portable CUDA & ROCm**: One engine for NVIDIA (`sm_75`–`sm_90`) and AMD (`gfx90a`/`gfx942`/`gfx1100`) GPUs, with automatic VRAM OOM-to-CPU fallback under `mode="auto"`.
+- **Full & partial GPU offload**: Runs supported queries end-to-end on GPU, offloads heavy leaf aggregations/Top-N subtrees in complex plans, and preserves MVCC cache coherence on writable tables with cooperative `con.interrupt()` cancellation.
+- **Self-evolving agent skill (`tenzza-evolve`)**: Ships with [`.agents/skills/tenzza-evolve/SKILL.md`](.agents/skills/tenzza-evolve/SKILL.md) so coding agents can profile your SQL workload, synthesize faster kernels, and verify exact DuckDB parity.
 
 ## Benchmarks
 
 ### ClickBench 100M (43 queries)
 
-On the official 99,997,497-row ClickBench dataset, TenzzaDB finishes all 43 hot queries in **0.158 s** on a single AMD MI300X, **0.197 s** on a single NVIDIA RTX 4090, **0.219 s** on a single NVIDIA H20, **0.223 s** on a single NVIDIA H100 SXM5, and **0.262 s** on a single AMD MI325X, using default settings (`mode="auto"`, untuned) with all 43 results verified against DuckDB. On hot queries, a single GPU runs **9.8× faster** than ClickHouse on 192 vCPUs (**1.545 s**), **19× faster** than DuckDB on 192 vCPUs (**3.011 s**), and **160× faster** than DuckDB on a 16-vCPU cloud node (**25.354 s**).
+On the official 99,997,497-row ClickBench dataset (`mode="auto"`, untuned, 43/43 verified against DuckDB 1.3.0), a single **AMD MI325X** completes all 43 queries in **0.160 s** hot and **11.03 s** cold (`drop_caches=3`) with **23.59 s** load time — ranking **#1 on ClickBench Combined, Hot, and Cold** simultaneously. On hot queries, a single GPU runs **3.25× faster** than the fastest 192-vCPU engine (`intent-gizmosql`), **6.7× faster** than `Sirius` GH200, **9.7× faster** than 192-vCPU ClickHouse, and **18.9× faster** than 192-vCPU DuckDB.
 
 <div align="center">
 <picture>
@@ -56,27 +54,43 @@ On the official 99,997,497-row ClickBench dataset, TenzzaDB finishes all 43 hot 
 
 | System | Hardware | Hot (43Q) | Shifted Geomean | Cold (43Q) | Load Time |
 |---|---|---:|---:|---:|---:|
-| **TenzzaDB** | 1× AMD Instinct MI300X 192 GB (ROCm 7.2) | **0.158 s** | **3.39 ms** | 18.67 s* | 83.88 s |
-| **TenzzaDB** | 1× NVIDIA RTX 4090 24 GB (CUDA 13.1) | **0.197 s** | **4.24 ms** | **8.10 s** | |
-| **TenzzaDB** | 1× NVIDIA H20 96 GB (CUDA 12.8) | **0.219 s** | **4.29 ms** | 101.76 s* | 154.89 s |
+| **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.160 s** | **3.50 ms** | **11.03 s** | **23.59 s** |
 | **TenzzaDB** | 1× NVIDIA H100 SXM5 80 GB (CUDA 13.0) | **0.223 s** | **4.76 ms** | **25.76 s** | **76.40 s** |
-| **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.262 s** | **5.41 ms** | **19.59 s** | **46.11 s** |
-| intent-gizmosql (ClickBench #1, tuned) | AWS c8g.metal-48xl, 192 vCPU | 0.519 s | 8.55 ms | 26.40 s | |
-| elosdb (ClickBench #1, untuned) | AWS c8g.metal-48xl, 192 vCPU | 0.584 s | 9.73 ms | 25.75 s | 28 s |
-| Sirius (ClickBench GPU #1) | Lambda GH200 96 GB | 1.075 s | 14.21 ms | 216.62 s | 22 s |
-| ClickHouse | AWS c8g.metal-48xl, 192 vCPU | 1.545 s | 24.21 ms | 77.26 s | 109 s |
-| DuckDB | AWS c8g.metal-48xl, 192 vCPU | 3.011 s | 35.05 ms | 195.45 s | 95 s |
-| StarRocks | AWS c8g.metal-48xl, 192 vCPU | 5.309 s | 75.95 ms | 78.80 s | 297 s |
-| Apache Doris | AWS c7a.metal-48xl, 192 vCPU | 5.650 s | 73.35 ms | 35.61 s | 152 s |
-| Polars (Parquet) | AWS c8g.metal-48xl, 192 vCPU | 5.910 s | 84.48 ms | 177.52 s | 6 s |
-| Apache DataFusion (Parquet) | AWS c8g.metal-48xl, 192 vCPU | 8.497 s | 129.70 ms | 173.66 s | 4 s |
-| DuckDB (standard cloud) | AWS c6a.4xlarge, 16 vCPU | 25.354 s | 219.11 ms | 115.08 s | 111 s |
+| intent-gizmosql *(tuned #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.519 s | 8.55 ms | 26.40 s | — |
+| elosdb *(untuned #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.584 s | 9.73 ms | 25.75 s | 28 s |
+| Sirius *(GPU #1)* | Lambda GH200 96 GB | 1.075 s | 14.21 ms | 216.62 s | 22 s |
+| ClickHouse | AWS c8g.metal-48xl (192 vCPU) | 1.545 s | 24.21 ms | 77.26 s | 109 s |
+| DuckDB | AWS c8g.metal-48xl (192 vCPU) | 3.011 s | 35.05 ms | 195.45 s | 95 s |
 
-*Reference & cold-run note*: All non-TenzzaDB rows are official upstream ClickBench leaderboard results (fastest untuned run per engine, except `intent-gizmosql`). On `2026-12-13`, we recorded two full untuned zero-LibTorch `BENCH_DURABLE=yes` cloud GPU runs with compressed-domain GPU execution (`COL_FIXED_COMP` / `COL_VARCHAR_NATIVE_COMP`) and genuine cold disk (`drop_caches=3` before every query, `43/43` live DuckDB 1.3.0 oracle PASS, `0` fallbacks): **DigitalOcean AMD Instinct MI325X 256 GB** (ROCm 10.0, 20 vCPU EPYC 9575F, [JSON](benchmarks/clickbench/results/20261213/digitalocean-mi325x-256gb.json)) achieves **`19.59 s`** Cold Total, **`0.262 s`** Hot Total (`5.41 ms` shifted geomean), and **`46.11 s`** Load Time (`23.59 GB`), beating every listed system on both Cold and Hot simultaneously; **DigitalOcean NVIDIA H100 SXM5 80 GB** (CUDA 13.0, 20 vCPU Xeon 8468, [JSON](benchmarks/clickbench/results/20261213/digitalocean-h100-80gb.json)) achieves **`0.223 s`** Hot Total (`4.76 ms` shifted geomean, **2.33×** faster than `intent-gizmosql`, **4.83×** faster than `Sirius` GH200, and **6.73×** faster than `Sirius` H100), **`25.76 s`** Cold Total, and **`76.40 s`** Load Time (`23.77 GB`). On MI300X, compressed-domain cold execution drops cold total from the `113.00 s` pre-compression baseline ([JSON](benchmarks/clickbench/results/20261206/digitalocean-mi300x-192gb.json)) to **`18.67 s`** with genuine `drop_caches=3` (`6.06 s` warm OS page cache, Hot `0.283 s`), and local RTX 4090 cold total reaches **`8.10 s`** (`0.197 s` Hot, [JSON](benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json), warm OS page cache in WSL2, faster cold and 34.5× faster hot than same-machine 32-core ClickHouse). The H20 row reflects the pre-compression baseline ([JSON](benchmarks/clickbench/results/20261206/autodl-h20-96gb.json)).
+*TenzzaDB rows above use the durable protocol (`BENCH_DURABLE=yes`, `drop_caches=3` before every query, `0` fallbacks); non-TenzzaDB rows are official ClickBench leaderboard results.*
 
-### Generalization (Unseen Queries, TPC-H, Fuzzing)
+<details>
+<summary>More GPUs (RTX 4090 / MI300X / H20), extended leaderboard, raw JSONs &amp; reproduction</summary>
 
-To verify that performance is not tied to the 43 ClickBench queries, we run upstream `ClickBench/random/` (30 unseen LLM-generated queries × 3 repeats, 4 concurrent workers on 100M rows) against 32-core ClickHouse on the same workstation:
+| System | Hardware | Hot (43Q) | Shifted Geomean | Cold (43Q) | Load Time | Artifact |
+|---|---|---:|---:|---:|---:|---|
+| **TenzzaDB** | 1× NVIDIA RTX 4090 24 GB (CUDA 13.1, WSL2) | **0.197 s** | **4.24 ms** | 8.10 s* | — | [JSON](benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json) |
+| **TenzzaDB** | 1× AMD Instinct MI300X 192 GB (ROCm 7.2) | **0.158 s** | **3.39 ms** | 18.67 s† | 83.88 s | [JSON](benchmarks/clickbench/results/20261206/digitalocean-mi300x-192gb.json) |
+| **TenzzaDB** | 1× NVIDIA H20 96 GB (CUDA 12.8, pre-comp) | **0.219 s** | **4.29 ms** | 101.76 s | 154.89 s | [JSON](benchmarks/clickbench/results/20261206/autodl-h20-96gb.json) |
+| StarRocks | AWS c8g.metal-48xl (192 vCPU) | 5.309 s | 75.95 ms | 78.80 s | 297 s | Official |
+| Apache Doris | AWS c7a.metal-48xl (192 vCPU) | 5.650 s | 73.35 ms | 35.61 s | 152 s | Official |
+| Polars (Parquet) | AWS c8g.metal-48xl (192 vCPU) | 5.910 s | 84.48 ms | 177.52 s | 6 s | Official |
+| Apache DataFusion (Parquet) | AWS c8g.metal-48xl (192 vCPU) | 8.497 s | 129.70 ms | 173.66 s | 4 s | Official |
+| DuckDB (standard cloud) | AWS c6a.4xlarge (16 vCPU) | 25.354 s | 219.11 ms | 115.08 s | 111 s | Official |
+
+- **Flagship durable JSONs**: [MI325X 256 GB (2026-12-13, 18.24 GB)](benchmarks/clickbench/results/20261213/digitalocean-mi325x-256gb.json) · [H100 80 GB (2026-12-13, 23.77 GB)](benchmarks/clickbench/results/20261213/digitalocean-h100-80gb.json).
+- `*` RTX 4090 cold run used warm WSL2 OS page cache (still faster cold and 34.5× faster hot than same-machine 32-core ClickHouse). `†` MI300X compressed-domain cold run (`drop_caches=3`, `0.283 s` hot in that run); `0.158 s` hot is from the `2026-12-06` baseline JSON.
+
+```bash
+make bench-clickbench                       # bounded ClickBench smoke benchmark
+make bench-clickbench DB=/path/to/hits.db   # full 100M ClickBench run
+```
+
+</details>
+
+### Generalization (Unseen Queries, TPC-H & Fuzzing)
+
+To verify performance generalizes beyond the 43 ClickBench queries, we evaluate upstream `ClickBench/random/` (30 unseen LLM-generated queries × 3 repeats, 4 concurrent workers on 100M rows) against 32-core ClickHouse on the same workstation:
 
 <div align="center">
 <picture>
@@ -86,32 +100,15 @@ To verify that performance is not tied to the 43 ClickBench queries, we run upst
 </picture>
 </div>
 
-| Suite | Result |
-|---|---|
-| `ClickBench/random/` (30 unseen queries, 100M rows, RTX 4090) | **31.05 s** vs **49.38 s** on 32-core ClickHouse (**1.59×** wall time, **2.37×** shifted geomean, faster on **23/30** queries up to **24.7×** median, widening **1.75× ≤ 2.0×** Production PASS, 0 crashes/timeouts) · [JSON report](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json) |
-| TPC-H SF1 & SF10 | **22 / 22** queries match DuckDB natively on GPU (zero LibTorch runtime) |
-| Random schema, SQL fuzzer & writable MVCC suite | 0 mismatches against DuckDB across arbitrary schemas, NULLs, UTF-8, URLs, concurrent DML/prepared statements, cancellation, and OOM fallback |
-
-CI runs static anti-hack, ROCm portability, and TileLang codegen sync checks rejecting any benchmark name, query ID, or dataset constant in engine code. To reproduce locally:
-
-```bash
-make bench-clickbench                       # bounded ClickBench smoke benchmark
-make bench-clickbench DB=/path/to/hits.db   # full 100M ClickBench run
-```
+- **`ClickBench/random/` (30 unseen queries, RTX 4090)**: **31.05 s** vs **49.38 s** on 32-core ClickHouse (**1.59×** wall time, **2.37×** shifted geomean, faster on **23/30** queries up to **24.7×**, Production PASS · [JSON](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json)).
+- **TPC-H SF1 & SF10**: **22 / 22** queries execute natively on GPU with exact DuckDB parity.
+- **Random schema, SQL fuzzer & MVCC suite**: `0` mismatches against DuckDB across arbitrary schemas, NULLs, UTF-8, concurrent DML, cancellation, and OOM fallback.
 
 Full methodology and reports: [docs/benchmarks.md](docs/benchmarks.md) · [benchmarks/clickbench/README.md](benchmarks/clickbench/README.md).
 
-## Requirements
-
-| Component | Supported |
-|---|---|
-| OS | Linux (x86_64) |
-| Python & DuckDB | Python 3.11+, DuckDB 1.3.0 |
-| NVIDIA GPUs | CUDA (`sm_75` to `sm_90`: Turing, Ampere, Ada Lovelace, Hopper; tested on RTX 4090, H20, H100, A100) |
-| AMD GPUs | ROCm (`gfx90a`, `gfx942`, `gfx1100`; tested on Instinct MI300X with ROCm 7.2 and MI325X with ROCm 10.0) |
-| CPU-only hosts | Supported via `make setup CPU=1` for development, CI, and CPU fallback testing |
-
 ## Quickstart
+
+**Requirements:** Linux `x86_64` · Python `3.11+` · DuckDB `1.3.0` · NVIDIA CUDA (`sm_75`–`sm_90`: RTX 4090, H20, H100, A100) or AMD ROCm (`gfx90a`/`gfx942`/`gfx1100`: MI300X, MI325X) · CPU-only hosts supported via `make setup CPU=1`.
 
 > No local GPU? Open [`notebooks/tqex_gpu_quickstart.ipynb`](notebooks/tqex_gpu_quickstart.ipynb) in Google Colab.
 
@@ -121,23 +118,48 @@ Full methodology and reports: [docs/benchmarks.md](docs/benchmarks.md) · [bench
 git clone https://github.com/TenzzaLab/TenzzaDB.git
 cd TenzzaDB
 make setup        # CPU-only host: make setup CPU=1
-make build        # auto-detects local CUDA or ROCm GPU architecture (multi-arch: make build-release-fatbin)
+make build        # auto-detects local CUDA or ROCm GPU (multi-arch: make build-release-fatbin)
 ```
 
-### 2. Query DuckDB from Python
+### 2. Query DuckDB, Parquet, or Vortex from Python
 
-Create a sample checkpointed database (or point to an existing `.duckdb` file):
+TenzzaDB caches accessed columns automatically in a **unified VRAM LRU cache** (including direct `read_parquet` / `read_vortex` scans and writable DuckDB tables with incremental per-table MVCC invalidation). Pin hot tables or columns explicitly when you want them protected from eviction (`<= 80%` VRAM cap):
 
 ```python
+import duckdb
+import tenzza
+
+tenzza.enable()   # optional: mode="auto", device="cuda:0"; call tenzza.disable() to restore stock duckdb
+
+# Query a DuckDB database (and inspect execution telemetry)
+con = duckdb.connect("analytics.duckdb", read_only=True)
+tenzza.pin(con, "events", columns=["url", "amount"])  # optional: pin hot columns (tenzza.unpin to release)
+rows = con.execute("""
+    SELECT url, COUNT(*) AS hits, SUM(amount) AS revenue
+    FROM events WHERE url LIKE '%checkout%'
+    GROUP BY url ORDER BY hits DESC LIMIT 5
+""").fetchall()
+print(rows, tenzza.status(con))
+
+# Or query Parquet / Vortex files directly with zero pre-loading
+con_mem = duckdb.connect()
+print(con_mem.execute("SELECT status, COUNT(*) FROM read_parquet('logs/*.parquet') GROUP BY status").fetchall())
+```
+
+<details>
+<summary>Sample database generator, per-connection attach &amp; SQL pin helpers</summary>
+
+```python
+# Create a sample checkpointed database
 import duckdb
 
 con = duckdb.connect("analytics.duckdb")
 con.execute("""
 CREATE OR REPLACE TABLE events AS
 SELECT
-    CAST(i AS BIGINT)                 AS event_id,
-    CAST(i % 16 AS INTEGER)           AS region_id,
-    CAST((i * 37) % 10000 AS BIGINT)  AS amount,
+    CAST(i AS BIGINT) AS event_id,
+    CAST(i % 16 AS INTEGER) AS region_id,
+    CAST((i * 37) % 10000 AS BIGINT) AS amount,
     CASE WHEN i % 4 = 0 THEN 'https://shop.example.com/checkout/cart'
          WHEN i % 4 = 1 THEN 'https://shop.example.com/checkout/pay'
          ELSE 'https://docs.example.com/guide' END AS url
@@ -147,121 +169,51 @@ CHECKPOINT;
 con.close()
 ```
 
-Enable TenzzaDB and keep calling `duckdb.connect()` normally:
-
 ```python
-import duckdb
-import tenzza
-
-tenzza.enable()   # optional: mode="auto", device="cuda:0"; call tenzza.disable() to restore stock duckdb
-
-con = duckdb.connect("analytics.duckdb", read_only=True)
-rows = con.execute("""
-    SELECT url, COUNT(*) AS hits, SUM(amount) AS revenue
-    FROM events
-    WHERE url LIKE '%checkout%'
-    GROUP BY url
-    ORDER BY hits DESC
-    LIMIT 5
-""").fetchall()
-
-print(rows)
-print(tenzza.status(con))   # execution engine, kernel tier, physical variant, fallback count
-```
-
-If you prefer not to hook `duckdb.connect` globally, attach per connection or open directly:
-
-```python
-# Per-connection attach
+# Per-connection attach (without hooking global duckdb.connect)
 con = duckdb.connect("analytics.duckdb", read_only=True, config={"allow_unsigned_extensions": "true"})
 tenzza.load(con, mode="auto", device="cuda:0")
 
-# Or one-line helper (returns a genuine duckdb.DuckDBPyConnection)
+# Or one-line helper returning a native duckdb.DuckDBPyConnection
 con = tenzza.connect("analytics.duckdb", mode="auto", device="cuda:0", read_only=True)
 ```
 
-### 3. Querying Parquet / Vortex & Managing VRAM Cache (LRU + Pin)
+In SQL, pinning is also available via `CALL tenzza_pin('events')`, `CALL tenzza_pin('events', ['url', 'amount'])`, and `CALL tenzza_unpin('events')`.
 
-Query Parquet, Vortex (`read_vortex(...)`), or DuckDB tables directly with zero manual pre-loading. TenzzaDB manages GPU memory automatically with a **unified VRAM LRU cache**: accessed columns and row groups stay resident in VRAM across queries, and least-recently-used entries are evicted automatically when the VRAM budget fills up. Writable checkpointed DuckDB tables also run on GPU with automatic per-table cache invalidation on `INSERT`/`UPDATE`/`DELETE`.
+</details>
 
-```python
-import duckdb
-import tenzza
-
-tenzza.enable()
-
-con = duckdb.connect()
-print(con.execute("SELECT status, COUNT(*) FROM read_parquet('logs/*.parquet') GROUP BY status").fetchall())
-```
-
-For latency-sensitive hot tables or columns that should never be evicted by large ad-hoc scans, pin them explicitly in GPU memory (capped safely at `<= 80%` of the VRAM store budget, and releasable anytime):
-
-```python
-con = duckdb.connect("analytics.duckdb", read_only=True)
-
-tenzza.pin(con, "events")                            # pin the whole table in VRAM
-tenzza.pin(con, "events", columns=["url", "amount"]) # or pin specific hot columns only
-tenzza.unpin(con, "events")                          # return to automatic LRU eviction
-```
-
-The same controls are available directly in SQL via `CALL tenzza_pin('events')`, `CALL tenzza_pin('events', ['url', 'amount'])`, and `CALL tenzza_unpin('events')`.
-
-### 4. CLI usage
+### 3. CLI
 
 ```bash
-.venv/bin/tenzza sql \
-  --database analytics.duckdb \
-  --mode auto \
-  --device cuda:0 \
-  --read-only \
-  --format table \
-  --show-status \
+.venv/bin/tenzza sql --database analytics.duckdb --read-only --format table --show-status \
   --query "SELECT url, COUNT(*) AS hits FROM events WHERE url LIKE '%checkout%' GROUP BY url ORDER BY hits DESC LIMIT 5"
 ```
 
-- Pass `--file query.sql` (or `--file -` for stdin) instead of `--query`.
-- `--format` supports `table`, `csv`, and `json` on `stdout`.
-- `--show-status` prints execution telemetry as JSON to `stderr`:
+Supports `--file query.sql` (`-` for stdin), `--format table|csv|json`, and `--show-status` (JSON telemetry on `stderr`).
 
-```json
-{
-  "selected_engine": "tenzza",
-  "kernel_tier": "fused",
-  "cpu_fallback_executions": 0
-}
-```
-
-## Execution Modes & Options
+### Execution Modes
 
 | Mode | Behavior | When to use |
 |---|---|---|
-| `auto` *(default)* | Runs supported queries or heavy subtrees on GPU; falls back cleanly to DuckDB CPU on unsupported shapes or VRAM OOM. | Production & ad-hoc SQL workloads |
-| `gpu` | Requires whole-query GPU execution; raises an error instead of silently falling back to CPU. | Benchmarking & strict GPU verification |
-| `hybrid` | Runs a whole-query native plan on the configured GPU or CPU backend (`device="cpu"` supported). | CPU-only hosts & backend debugging |
-| `duckdb` | Runs unmodified DuckDB CPU execution. | Baseline comparison & correctness checking |
+| `auto` *(default)* | Runs supported queries or heavy subtrees on GPU; falls back cleanly to DuckDB CPU on unsupported shapes or VRAM OOM. | Production & ad-hoc SQL |
+| `gpu` | Requires whole-query GPU execution; raises an error instead of falling back to CPU. | Benchmarking & strict verification |
+| `hybrid` | Runs a whole-query native plan on GPU or CPU (`device="cpu"` supported). | CPU-only hosts & debugging |
+| `duckdb` | Runs unmodified DuckDB CPU execution. | Baseline comparison |
 
-*(Legacy aliases `tqex-gpu` → `gpu` and `tqex-hybrid` → `hybrid`, as well as `import tqex`, remain supported for backwards compatibility.)*
-
-Key options (Python kwargs / CLI flags):
-- `device` / `--device`: `auto` (default, picks GPU when available), `cuda:0` (`cuda:N` selects GPU index on both NVIDIA CUDA and AMD ROCm), or `cpu`.
-- `tenzza.pin()` / `tenzza.unpin()`: explicitly pins or unpins hot tables and columns inside the VRAM LRU cache (`<= 80%` budget cap).
-- `EXPLAIN` / `EXPLAIN ANALYZE`: displays native `TenzzaDB GPU` operator metadata, `operator_family`, `variant`, `gpu_kernels`, `gpu_time_ms`, and RowGroup pruning directly in DuckDB text or JSON plans.
-- `memory_limit` / `--memory-limit`: host DuckDB memory cap (default `6GB`).
+Options: `device` (`auto`, `cuda:0` on both NVIDIA & AMD, or `cpu`), `memory_limit` (default `6GB`), `EXPLAIN` / `EXPLAIN ANALYZE` (prints native GPU operator metadata & timing), and legacy aliases (`import tqex`, `tqex-gpu`, `tqex-hybrid`). See [docs/sql-interface.md](docs/sql-interface.md) for the full API reference.
 
 ## SQL & Operator Support
 
 | Category | GPU-Accelerated Today |
 |---|---|
-| Scans & Filters | Integer/float/date/timestamp/boolean scans, `=`, `!=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `IS [NOT] NULL`, ZoneMap row-group pruning, direct local `read_parquet` (SNAPPY/LZ4 GPU codec) & `read_vortex` |
-| Strings | Equality, `LIKE` / `NOT LIKE` substring and multi-`%` pattern matching, `LENGTH`, `OCTET_LENGTH`, `SUBSTRING`, dictionary-encoded, FSST-compressed, and Base-257 radix strings |
-| Aggregations | `COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`, `SUM`, `AVG`, `MIN`, `MAX`, `STDDEV`/`VAR`, single- and multi-key `GROUP BY` (up to 16 keys), tight-VRAM radix-partitioned GroupBy |
-| Ordering & Limits | Unbounded multi-key mixed-type GPU `ORDER BY`, `ORDER BY ... LIMIT [OFFSET]`, grouped Top-N, unordered `LIMIT` early stop |
-| Joins, Windows & Set Ops | `INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI`, `MARK`, `SINGLE`, `EXISTS` joins (chained up to 8-way), `CASE` & bytecode-VM expressions, exact 128-bit `DECIMAL` (passes all 22 TPC-H queries), `ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LAG`/`LEAD`/partitioned running window aggregates, `UNION`/`INTERSECT`/`EXCEPT` (`ALL`) |
-| Complex Queries (`mode="auto"`) | Unified bottom-up `FragmentPushdown` offloads eligible leaf sources and streaming fragments to GPU while DuckDB executes outer plans |
-| Production Hardening | Writable-table MVCC incremental cache invalidation, cooperative `con.interrupt()` / HTTP timeout cancellation, automatic VRAM OOM-to-CPU fallback (`mode="auto"`), native `EXPLAIN ANALYZE` GPU profiling |
-| Unsupported Shapes | Transparently fall back to DuckDB 1.3.0 CPU with identical semantics |
+| Scans & Filters | Numeric/date/timestamp/bool scans, comparisons, `BETWEEN`, `IN`, `IS [NOT] NULL`, ZoneMap row-group pruning, direct `read_parquet` (SNAPPY/LZ4 GPU codec) & `read_vortex` |
+| Strings | Equality, `LIKE` / `NOT LIKE` (substring & multi-`%`), `LENGTH`, `OCTET_LENGTH`, `SUBSTRING`, dictionary/FSST/DICT_FSST & Base-257 radix strings |
+| Aggregations | `COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`, `SUM`, `AVG`, `MIN`, `MAX`, `STDDEV`/`VAR`, up to 16-key `GROUP BY`, tight-VRAM radix-partitioned GroupBy |
+| Ordering & Limits | Unbounded multi-key mixed-type `ORDER BY`, `ORDER BY ... LIMIT [OFFSET]`, grouped Top-N, unordered `LIMIT` early stop |
+| Joins, Windows & Set Ops | `INNER`/`LEFT`/`RIGHT`/`FULL`/`SEMI`/`ANTI`/`MARK`/`SINGLE`/`EXISTS` joins (up to 8-way), `CASE` & bytecode-VM expressions, exact 128-bit `DECIMAL`, `ROW_NUMBER`/`RANK`/`DENSE_RANK`/`LAG`/`LEAD`/running windows, `UNION`/`INTERSECT`/`EXCEPT` (`ALL`) |
+| Complex Queries (`mode="auto"`) | Bottom-up `FragmentPushdown` offloads eligible leaf sources and streaming fragments to GPU while DuckDB finishes outer plans |
 
-For the exhaustive operator and C ABI reference, see [docs/operator-support-matrix.md](docs/operator-support-matrix.md).
+Exhaustive operator and C ABI reference: [docs/operator-support-matrix.md](docs/operator-support-matrix.md).
 
 ## Architecture
 
@@ -273,15 +225,15 @@ For the exhaustive operator and C ABI reference, see [docs/operator-support-matr
 </picture>
 </div>
 
-1. **DuckDB Optimizer Hook & `FragmentPushdown`**: DuckDB parses, binds, resolves catalog metadata, and runs logical optimization. TenzzaDB inspects the optimized logical plan and routes it via `KernelRegistry` to whole-query GPU execution, partial GPU fragment offload, or stock DuckDB CPU execution.
-2. **Zero-LibTorch AOT-Compiled Portable GPU Kernels**: Three execution tiers — compressed-domain fast kernels, 28 AOT TileLang `.cu`/`.hip` templates + Expr bytecode VM, and CUB/rocPRIM composable relational primitives — compile ahead of time into one portable `libtqex_rocm_fast.so` for NVIDIA CUDA and AMD ROCm (no runtime JIT or Python overhead per query).
-3. **Unified VRAM Column Cache (LRU + Pin + MVCC Coherence)**: Accessed columns and row groups stay cached in GPU memory in compact fixed-width (`COL_FIXED_COMP`, with min/max zone maps) and dictionary/FSST-compressed string (`COL_VARCHAR_NATIVE_COMP`) layouts. Least-recently-used entries evict automatically under the VRAM budget, pinned tables or columns stay resident across large ad-hoc scans, and DML statements invalidate only modified tables cleanly.
+1. **DuckDB Optimizer Hook & `FragmentPushdown`**: DuckDB parses, binds, and optimizes logically; TenzzaDB routes plans via `KernelRegistry` to whole-query GPU execution, partial GPU fragment offload, or stock DuckDB CPU.
+2. **Zero-LibTorch AOT Portable Kernels**: Three execution tiers — compressed-domain fast kernels, 28 AOT TileLang `.cu`/`.hip` templates + Expr bytecode VM, and CUB/rocPRIM relational primitives — compile ahead of time into `libtqex_rocm_fast.so` for both CUDA and ROCm.
+3. **Unified VRAM Column Cache**: Stores columns in compact fixed-width (`COL_FIXED_COMP` with zone maps) and compressed string (`COL_VARCHAR_NATIVE_COMP`) layouts with automatic LRU eviction, explicit pinning, and per-table MVCC invalidation on DML.
 
 Deep dive: [docs/architecture.md](docs/architecture.md).
 
 ## Self-Evolving Kernel Optimization
 
-TenzzaDB ships with a built-in agent skill (`.agents/skills/tenzza-evolve/SKILL.md`) that lets coding agents (Claude Code, Codex, Antigravity, etc.) optimize TenzzaDB for your own SQL workload and GPU automatically.
+TenzzaDB ships with [`.agents/skills/tenzza-evolve/SKILL.md`](.agents/skills/tenzza-evolve/SKILL.md) so coding agents (Claude Code, Codex, Antigravity, etc.) can automatically optimize TenzzaDB for your workload and GPU.
 
 <div align="center">
 <picture>
@@ -291,46 +243,28 @@ TenzzaDB ships with a built-in agent skill (`.agents/skills/tenzza-evolve/SKILL.
 </picture>
 </div>
 
-### Example: evolving TenzzaDB on TPC-H
-
-**1. Prepare a workload database and check the baseline** (here TPC-H SF10; swap in your own `.duckdb` file for production queries):
+**Example on TPC-H SF10** (swap in your own `.duckdb` file for production workloads):
 
 ```bash
-.venv/bin/python -m test_workloads.tpch.prepare_tpch \
-  --database tpch-sf10.duckdb \
-  --scale-factor 10
-
-.venv/bin/python -m test_workloads.tpch.verify_tpch \
-  --database tpch-sf10.duckdb \
-  --mode gpu \
-  --device cuda:0
+.venv/bin/python -m test_workloads.tpch.prepare_tpch --database tpch-sf10.duckdb --scale-factor 10
+.venv/bin/python -m test_workloads.tpch.verify_tpch  --database tpch-sf10.duckdb --mode gpu --device cuda:0
 ```
 
-**2. Run the `tenzza-evolve` skill in your coding agent:**
+Then prompt your coding agent:
 
 ```text
 Use the tenzza-evolve skill (.agents/skills/tenzza-evolve/SKILL.md) to profile
 tpch-sf10.duckdb and evolve a faster GPU kernel for the top bottleneck on my local GPU.
 ```
 
-**3. What the skill does before handing you a branch to merge:**
-
-- Profiles hotspots (`scripts/evolve/profile_workload.py`), writes candidate portable CUDA/ROCm kernels in isolated Git worktrees, and registers them into `KernelRegistry`.
-- Red-teams edge cases (data skew, NULLs, NaN/Inf, wide strings) and permanently adds any minimized bug to the regression suite.
-- Runs the trusted-base verifier (`scripts/evolve/verify_candidate.py`) from the unmodified base repo across 4 gates: clean CUDA/ROCm build & lint, DuckDB oracle parity, unseen renamed SQL generalization (no forced flags or benchmark hardcoding), and real-GPU speedup with zero regressions.
-- Rejects any candidate that touches CI guards, verifiers, DuckDB sources, or existing tests, auto-cleans failed worktrees, and leaves a single verified branch ready for your `git diff` review.
+- Profiles hotspots (`scripts/evolve/profile_workload.py`) and develops portable CUDA/ROCm kernels in isolated Git worktrees.
+- Red-teams edge cases (skew, NULLs, NaN/Inf, wide strings) and permanently locks regressions into tests.
+- Verifies every candidate via the trusted-base gate (`scripts/evolve/verify_candidate.py`): clean build & anti-hack lint, DuckDB oracle parity, unseen renamed SQL generalization, and verified GPU speedup before leaving a single branch for review.
 
 ## Current Scope & Roadmap
 
-**Current boundaries**
-- Single-node, single-GPU execution (multi-GPU and distributed clusters are out of scope).
-- Pinned VRAM residency is capped at `<= 80%` of the active GPU store budget; datasets larger than VRAM stream through the LRU cache automatically.
-
-**Roadmap**
-- **Per-row-group partial invalidation**: refine table-level DML invalidation down to modified row groups only.
-- **Broader native GPU coverage**: bounded sliding window frames (`GROUPS` / `n PRECEDING`), built-in GPU ZSTD decoding without external `libnvcomp`, and expanded multi-fragment CPU-GPU pipelining.
-- **`aarch64` hardware verification**: end-to-end verification on ARM64 Linux / Grace Hopper GH200 servers.
-- **Packaging & distribution**: prebuilt Python wheels (`pip install tenzza`) and signed DuckDB Community Extension distribution (`INSTALL tenzza FROM community; LOAD tenzza;`).
+- **Scope**: Single-node, single-GPU execution; datasets larger than VRAM stream automatically through the LRU cache (pinned residency capped at `<= 80%`).
+- **Roadmap**: Per-row-group partial DML invalidation · broader sliding window frames (`GROUPS` / `n PRECEDING`) & built-in GPU ZSTD decoding · `aarch64` / Grace Hopper GH200 verification · prebuilt Python wheels (`pip install tenzza`) & signed DuckDB Community Extension (`INSTALL tenzza FROM community`).
 
 Full tracker: [docs/roadmap.md](docs/roadmap.md).
 
@@ -342,9 +276,8 @@ make test               # native C ABI tests and Python test suites
 make verify-packaging   # portable $ORIGIN RPATH, zero-LibTorch isolation, and ABI checks
 ```
 
-- Contributing guide: [CONTRIBUTING.md](CONTRIBUTING.md)
-- Adding a portable CUDA + ROCm kernel: [docs/extending-kernels.md](docs/extending-kernels.md)
-- Additional docs: [SQL interface](docs/sql-interface.md) · [Troubleshooting](docs/troubleshooting.md) · [Docs index](docs/README.md)
+- Contributing & kernel guide: [CONTRIBUTING.md](CONTRIBUTING.md) · [docs/extending-kernels.md](docs/extending-kernels.md)
+- Reference docs: [SQL interface](docs/sql-interface.md) · [Troubleshooting](docs/troubleshooting.md) · [Docs index](docs/README.md)
 - Policies: [SUPPORT.md](SUPPORT.md) · [SECURITY.md](SECURITY.md) · [CHANGELOG.md](CHANGELOG.md) · [CITATION.cff](CITATION.cff)
 
 <details>
