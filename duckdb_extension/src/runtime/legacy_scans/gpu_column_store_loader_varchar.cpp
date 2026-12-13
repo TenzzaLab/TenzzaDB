@@ -1018,7 +1018,7 @@ bool EnsureGpuVarcharNativeCompColumn(ClientContext &ctx, DuckTableEntry &dt,
     tqex::ScopedGpuUploadStripes stripe_lock(table_hash, cidx);
     const unsigned fb_workers = TqexGpuStoreWorkers(ctx, total_rows);
     return EnsureGpuVarcharNativeCompColumnUnlocked(ctx, dt, table_hash, total_rows, col_idx, store,
-                                                    allow_fallback, fb_workers, 12u);
+                                                    allow_fallback, fb_workers, 20u);
 }
 
 bool EnsureGpuVarcharNativeCompColumn(ClientContext &ctx, DuckTableEntry &dt,
@@ -1112,13 +1112,13 @@ bool EnsureGpuVarcharNativeCompColumns(ClientContext &ctx, DuckTableEntry &dt,
     const unsigned fb_workers = std::max<unsigned>(
         1u, TqexGpuStoreWorkers(ctx, total_rows) / static_cast<unsigned>(num_workers));
     const size_t read_threads =
-        (num_workers <= 1u) ? 12u : std::max<size_t>(4u, (16u + num_workers - 1u) / num_workers);
+        (num_workers <= 1u) ? 20u : std::max<size_t>(5u, (20u + num_workers - 1u) / num_workers);
 
     if (num_workers <= 1u) {
         for (size_t i = 0; i < missing.size(); ++i) {
             if (!EnsureGpuVarcharNativeCompColumnUnlocked(ctx, dt, table_hash, total_rows,
                                                           missing[i], store, allow_fallback,
-                                                          fb_workers, 12u)) {
+                                                          fb_workers, 20u)) {
                 return false;
             }
         }
@@ -1240,7 +1240,7 @@ bool EnsureGpuSparseRgVarchar(ClientContext &ctx, RowGroupCollection &coll,
         return true;
     }
 
-    if (missing_rgs.size() < 8u) {
+    if (missing_rgs.size() < 2u) {
         tqex::VarcharNativeSegmentBatch batch;
         for (size_t i = 0; i < missing_rgs.size(); ++i) {
             const tqex::RowGroupInfo &rg = missing_rgs[i];
@@ -1271,7 +1271,7 @@ bool EnsureGpuSparseRgVarchar(ClientContext &ctx, RowGroupCollection &coll,
         return true;
     }
 
-    const size_t num_workers = std::min<size_t>(4u, missing_rgs.size());
+    const size_t num_workers = std::min<size_t>(12u, missing_rgs.size());
     std::atomic<size_t> next_idx(0u);
     std::atomic<bool> failed(false);
     tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();

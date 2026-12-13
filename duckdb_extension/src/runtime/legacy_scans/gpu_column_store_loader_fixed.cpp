@@ -306,7 +306,7 @@ bool EnsureGpuFixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, uint64_t 
     tqex::ScopedGpuUploadStripes stripe_lock(table_hash, missing_cidxs);
     const size_t num_workers = std::min<size_t>(4u, missing.size());
     const size_t read_threads =
-        (num_workers <= 1u) ? 12u : std::max<size_t>(3u, (12u + num_workers - 1u) / num_workers);
+        (num_workers <= 1u) ? 20u : std::max<size_t>(4u, (20u + num_workers - 1u) / num_workers);
     const unsigned fb_workers = std::max<unsigned>(
         1u, TqexGpuStoreWorkers(ctx, total_rows) / static_cast<unsigned>(num_workers));
 
@@ -487,7 +487,7 @@ bool EnsureGpuMixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, uint64_t 
     const unsigned fb_workers = std::max<unsigned>(
         1u, TqexGpuStoreWorkers(ctx, total_rows) / static_cast<unsigned>(num_workers));
     const size_t read_threads =
-        (num_workers <= 1u) ? 12u : std::max<size_t>(4u, (16u + num_workers - 1u) / num_workers);
+        (num_workers <= 1u) ? 20u : std::max<size_t>(5u, (20u + num_workers - 1u) / num_workers);
 
     std::mutex str_serial_mu;
     std::atomic<size_t> next_idx(0u);
@@ -615,7 +615,7 @@ bool EnsureGpuSparseRgFixed(ClientContext &ctx, RowGroupCollection &coll,
         return true;
     }
 
-    if (missing_rgs.size() < 8u) {
+    if (missing_rgs.size() < 2u) {
         tqex::FixedCompSegmentBatch batch;
         for (size_t i = 0; i < missing_rgs.size(); ++i) {
             const tqex::RowGroupInfo &rg = missing_rgs[i];
@@ -639,7 +639,7 @@ bool EnsureGpuSparseRgFixed(ClientContext &ctx, RowGroupCollection &coll,
         return true;
     }
 
-    const size_t num_workers = std::min<size_t>(4u, missing_rgs.size());
+    const size_t num_workers = std::min<size_t>(12u, missing_rgs.size());
     std::atomic<size_t> next_idx(0u);
     std::atomic<bool> failed(false);
     tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();

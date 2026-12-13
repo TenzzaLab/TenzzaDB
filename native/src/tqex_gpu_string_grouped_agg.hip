@@ -3068,6 +3068,16 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
         return 0;
     };
 
+    // Lazy repeat-access hash index for Path 2A/2B/2C (0 extra cost on cold r[0]).
+    const uint32_t prev_hits = BumpSgaVNativeAccessCount(vn);
+    if (!d_precomp_full_h && prev_hits >= 1u && vn.total_rows >= 1000000ULL) {
+        auto built = EnsureVarcharHashIndex(skey, es, kVarcharHashFlagFull, sc.stream());
+        if (built && (built->flags & kVarcharHashFlagFull) && built->d_full_hash) {
+            hidx = std::move(built);
+            d_precomp_full_h = hidx->d_full_hash;
+        }
+    }
+
     // ------------------------------------------------------------------------
     // Path 2A: High-Cardinality Int-Key Prefix Upper-Bound Sketch Pruning
     // Scans ONLY the high-cardinality int key column in Pass 1 (ZERO string reads!).
@@ -3222,17 +3232,6 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
                     }
                 }
             }
-        }
-    }
-
-    // Lazy repeat-access hash index for Path 2B/2C (0 extra cost on cold r[0]).
-    const uint32_t prev_hits = BumpSgaVNativeAccessCount(vn);
-    if (!d_precomp_full_h && prev_hits >= 1u &&
-        (vn.total_fsst_rows + flat_rows) >= 1000000ULL) {
-        auto built = EnsureVarcharHashIndex(skey, es, kVarcharHashFlagFull, sc.stream());
-        if (built && (built->flags & kVarcharHashFlagFull) && built->d_full_hash) {
-            hidx = std::move(built);
-            d_precomp_full_h = hidx->d_full_hash;
         }
     }
 
@@ -5393,8 +5392,7 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
 
     // Lazy repeat-access hash index (0 extra cost on cold r[0]).
     const uint32_t prev_hits = BumpSgaVNativeAccessCount(vn);
-    if (!d_precomp_full_h && prev_hits >= 1u &&
-        (vn.total_fsst_rows + flat_rows) >= 1000000ULL) {
+    if (!d_precomp_full_h && prev_hits >= 1u && vn.total_rows >= 1000000ULL) {
         auto built = EnsureVarcharHashIndex(skey, es, kVarcharHashFlagFull, sc.stream());
         if (built && (built->flags & kVarcharHashFlagFull) && built->d_full_hash) {
             hidx = std::move(built);

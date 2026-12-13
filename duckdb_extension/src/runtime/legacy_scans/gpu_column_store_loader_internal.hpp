@@ -62,7 +62,7 @@ bool EnsureGpuFixedCompColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt,
                                       StorageIndex col_idx, const LogicalType &col_type,
                                       const tqex_gpu_store::GpuColumnStoreAPI *store,
                                       bool allow_fallback, unsigned fallback_workers,
-                                      size_t read_threads = 12u);
+                                      size_t read_threads = 20u);
 bool EnsureGpuVarcharColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt, uint64_t th,
                                     uint64_t total_rows, StorageIndex col_idx,
                                     unsigned workers,
@@ -72,7 +72,7 @@ bool EnsureGpuVarcharNativeCompColumnUnlocked(ClientContext &ctx, DuckTableEntry
                                               StorageIndex col_idx,
                                               const tqex_gpu_store::GpuColumnStoreAPI *store,
                                               bool allow_fallback, unsigned fallback_workers,
-                                              size_t read_threads = 12u);
+                                              size_t read_threads = 20u);
 size_t GpuVarcharConcurrentMemCap(ClientContext &ctx, DuckTableEntry &dt,
                                  uint64_t total_rows, size_t max_cols);
 

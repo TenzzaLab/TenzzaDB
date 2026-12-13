@@ -1576,12 +1576,18 @@ __global__ void FlexTopNWaveCollectKernel(const uint32_t *__restrict__ active_bl
         const uint64_t b1 = (b0 + 65536ULL < row_count) ? (b0 + 65536ULL) : row_count;
         for (uint64_t r = b0 + threadIdx.x; r < b1; r += 256ULL) {
             const uint32_t rid = static_cast<uint32_t>(r);
-            if (!EvalFlexTopNRowFilter(filt, rid, sm_like)) continue;
-            const uint8_t v0 = (!ord0.d_valid || ord0.d_valid[rid] != 0u) ? 1u : 0u;
-            const int64_t k0 = v0 ? ReadFixedValDev(ord0.d_data, ord0.width, r) : 0LL;
+            uint8_t v0 = 0u;
+            int64_t k0 = 0LL;
             if (has_cut) {
+                v0 = (!ord0.d_valid || ord0.d_valid[rid] != 0u) ? 1u : 0u;
                 if (!v0) continue; // cut_u only set when >= window non-null candidates exist
+                k0 = ReadFixedValDev(ord0.d_data, ord0.width, r);
                 if (OrdKeyToU64(k0, desc0) > cut_u) continue;
+            }
+            if (!EvalFlexTopNRowFilter(filt, rid, sm_like)) continue;
+            if (!has_cut) {
+                v0 = (!ord0.d_valid || ord0.d_valid[rid] != 0u) ? 1u : 0u;
+                k0 = v0 ? ReadFixedValDev(ord0.d_data, ord0.width, r) : 0LL;
             }
             uint8_t v1 = 0u;
             int64_t k1 = 0LL;

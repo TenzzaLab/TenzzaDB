@@ -31,9 +31,11 @@
 #include "duckdb/transaction/local_storage.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -656,8 +658,8 @@ struct RowGroupPruner {
                                       RowGroupPruneResult &out) {
         out.Clear();
         const uint64_t expected_total = static_cast<uint64_t>(coll.GetTotalRows());
-        std::unordered_map<idx_t, unique_ptr<BaseStatistics> > rg_stats_cache;
-
+        std::vector<RowGroup *> rgs;
+        std::vector<idx_t> rg_counts;
         for (int64_t idx = 0;; ++idx) {
             RowGroup *rg = coll.GetRowGroup(idx);
             if (!rg) {
@@ -670,53 +672,123 @@ struct RowGroupPruner {
                 out.Clear();
                 return false;
             }
-
+            rgs.push_back(rg);
+            rg_counts.push_back(rg_count);
             out.total_rgs += 1u;
             out.total_rows += static_cast<uint64_t>(rg_count);
-            if (rg_count == 0) {
-                out.pruned_rgs += 1u;
-                continue;
-            }
-
-            bool keep = true;
-            if (!preds.empty()) {
-                rg_stats_cache.clear();
-                for (size_t p = 0; p < preds.size(); ++p) {
-                    const RgFilterPred &pred = preds[p];
-                    if (pred.op == RG_PRED_UNKNOWN_KEEP) {
-                        continue;
-                    }
-                    auto it = rg_stats_cache.find(pred.col_primary_idx);
-                    const BaseStatistics *st_ptr = nullptr;
-                    if (it == rg_stats_cache.end()) {
-                        unique_ptr<BaseStatistics> st = rg->GetStatistics(pred.col_primary_idx);
-                        st_ptr = st.get();
-                        rg_stats_cache.emplace(pred.col_primary_idx, std::move(st));
-                    } else {
-                        st_ptr = it->second.get();
-                    }
-                    if (!EvalPredOnStats(pred, st_ptr)) {
-                        keep = false;
-                        break;
-                    }
-                }
-            }
-
-            if (keep) {
-                RowGroupInfo info;
-                info.rg_idx = static_cast<uint32_t>(idx);
-                info.row_start = static_cast<uint64_t>(rg->start);
-                info.row_count = static_cast<uint32_t>(rg_count);
-                out.surviving.push_back(info);
-                out.surviving_rows += static_cast<uint64_t>(rg_count);
-            } else {
-                out.pruned_rgs += 1u;
-            }
         }
-
         if (out.total_rows != expected_total) {
             out.Clear();
             return false;
+        }
+
+        const size_t num_rgs = rgs.size();
+        bool has_active_pred = false;
+        for (size_t p = 0; p < preds.size(); ++p) {
+            if (preds[p].op != RG_PRED_UNKNOWN_KEEP) {
+                has_active_pred = true;
+                break;
+            }
+        }
+
+        std::vector<uint8_t> keep_flags(num_rgs, 1u);
+        for (size_t i = 0; i < num_rgs; ++i) {
+            if (rg_counts[i] == 0) {
+                keep_flags[i] = 0u;
+            }
+        }
+
+        if (has_active_pred && num_rgs > 0u) {
+            const size_t hw = static_cast<size_t>(std::thread::hardware_concurrency());
+            const size_t max_t = std::min<size_t>(16u, std::max<size_t>(4u, hw));
+            const size_t num_threads =
+                (num_rgs >= 32u) ? std::min<size_t>(max_t, std::max<size_t>(1u, num_rgs / 8u)) : 1u;
+
+            auto eval_range = [&](size_t beg, size_t end) {
+                std::unordered_map<idx_t, unique_ptr<BaseStatistics> > rg_stats_cache;
+                for (size_t i = beg; i < end; ++i) {
+                    if (keep_flags[i] == 0u) {
+                        continue;
+                    }
+                    RowGroup *rg = rgs[i];
+                    rg_stats_cache.clear();
+                    for (size_t p = 0; p < preds.size(); ++p) {
+                        const RgFilterPred &pred = preds[p];
+                        if (pred.op == RG_PRED_UNKNOWN_KEEP) {
+                            continue;
+                        }
+                        auto it = rg_stats_cache.find(pred.col_primary_idx);
+                        const BaseStatistics *st_ptr = nullptr;
+                        if (it == rg_stats_cache.end()) {
+                            unique_ptr<BaseStatistics> st = rg->GetStatistics(pred.col_primary_idx);
+                            st_ptr = st.get();
+                            rg_stats_cache.emplace(pred.col_primary_idx, std::move(st));
+                        } else {
+                            st_ptr = it->second.get();
+                        }
+                        if (!EvalPredOnStats(pred, st_ptr)) {
+                            keep_flags[i] = 0u;
+                            break;
+                        }
+                    }
+                }
+            };
+
+            if (num_threads <= 1u) {
+                eval_range(0u, num_rgs);
+            } else {
+                std::atomic<bool> failed(false);
+                auto worker = [&](size_t t) {
+                    try {
+                        const size_t beg = (num_rgs * t) / num_threads;
+                        const size_t end = (num_rgs * (t + 1u)) / num_threads;
+                        if (beg < end) {
+                            eval_range(beg, end);
+                        }
+                    } catch (...) {
+                        failed.store(true, std::memory_order_release);
+                    }
+                };
+                std::vector<std::thread> threads;
+                threads.reserve(num_threads - 1u);
+                try {
+                    for (size_t t = 1u; t < num_threads; ++t) {
+                        threads.push_back(std::thread(worker, t));
+                    }
+                } catch (...) {
+                    failed.store(true, std::memory_order_release);
+                    for (size_t i = 0; i < threads.size(); ++i) {
+                        if (threads[i].joinable()) {
+                            threads[i].join();
+                        }
+                    }
+                    out.Clear();
+                    return false;
+                }
+                worker(0u);
+                for (size_t i = 0; i < threads.size(); ++i) {
+                    if (threads[i].joinable()) {
+                        threads[i].join();
+                    }
+                }
+                if (failed.load(std::memory_order_acquire)) {
+                    out.Clear();
+                    return false;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < num_rgs; ++i) {
+            if (keep_flags[i] != 0u) {
+                RowGroupInfo info;
+                info.rg_idx = static_cast<uint32_t>(i);
+                info.row_start = static_cast<uint64_t>(rgs[i]->start);
+                info.row_count = static_cast<uint32_t>(rg_counts[i]);
+                out.surviving.push_back(info);
+                out.surviving_rows += static_cast<uint64_t>(rg_counts[i]);
+            } else {
+                out.pruned_rgs += 1u;
+            }
         }
         return true;
     }
@@ -774,7 +846,8 @@ struct RowGroupPruner {
             }
         }
 
-        std::unordered_map<idx_t, unique_ptr<BaseStatistics> > rg_stats_cache;
+        std::vector<RowGroup *> rgs;
+        std::vector<idx_t> rg_counts;
         for (int64_t idx = 0;; ++idx) {
             RowGroup *rg = coll.GetRowGroup(idx);
             if (!rg) {
@@ -787,50 +860,112 @@ struct RowGroupPruner {
                 out.Clear();
                 return false;
             }
-
+            rgs.push_back(rg);
+            rg_counts.push_back(rg_count);
             out.total_rgs += 1u;
             out.total_rows += static_cast<uint64_t>(rg_count);
-            if (rg_count == 0) {
-                out.pruned_rgs += 1u;
-                continue;
-            }
-
-            bool keep = true;
-            if (!bound_filters.empty()) {
-                rg_stats_cache.clear();
-                for (size_t f = 0; f < bound_filters.size(); ++f) {
-                    const BoundColFilter &bf = bound_filters[f];
-                    auto it = rg_stats_cache.find(bf.col_primary_idx);
-                    const BaseStatistics *st_ptr = nullptr;
-                    if (it == rg_stats_cache.end()) {
-                        unique_ptr<BaseStatistics> st = rg->GetStatistics(bf.col_primary_idx);
-                        st_ptr = st.get();
-                        rg_stats_cache.emplace(bf.col_primary_idx, std::move(st));
-                    } else {
-                        st_ptr = it->second.get();
-                    }
-                    if (!EvalTableFilterOnStats(*bf.filter, st_ptr, bf.col_type)) {
-                        keep = false;
-                        break;
-                    }
-                }
-            }
-
-            if (keep) {
-                RowGroupInfo info;
-                info.rg_idx = static_cast<uint32_t>(idx);
-                info.row_start = static_cast<uint64_t>(rg->start);
-                info.row_count = static_cast<uint32_t>(rg_count);
-                out.surviving.push_back(info);
-                out.surviving_rows += static_cast<uint64_t>(rg_count);
-            } else {
-                out.pruned_rgs += 1u;
-            }
         }
-
         if (out.total_rows != expected_total) {
             out.Clear();
             return false;
+        }
+
+        const size_t num_rgs = rgs.size();
+        std::vector<uint8_t> keep_flags(num_rgs, 1u);
+        for (size_t i = 0; i < num_rgs; ++i) {
+            if (rg_counts[i] == 0) {
+                keep_flags[i] = 0u;
+            }
+        }
+
+        if (!bound_filters.empty() && num_rgs > 0u) {
+            const size_t hw = static_cast<size_t>(std::thread::hardware_concurrency());
+            const size_t max_t = std::min<size_t>(16u, std::max<size_t>(4u, hw));
+            const size_t num_threads =
+                (num_rgs >= 32u) ? std::min<size_t>(max_t, std::max<size_t>(1u, num_rgs / 8u)) : 1u;
+
+            auto eval_range = [&](size_t beg, size_t end) {
+                std::unordered_map<idx_t, unique_ptr<BaseStatistics> > rg_stats_cache;
+                for (size_t i = beg; i < end; ++i) {
+                    if (keep_flags[i] == 0u) {
+                        continue;
+                    }
+                    RowGroup *rg = rgs[i];
+                    rg_stats_cache.clear();
+                    for (size_t f = 0; f < bound_filters.size(); ++f) {
+                        const BoundColFilter &bf = bound_filters[f];
+                        auto it = rg_stats_cache.find(bf.col_primary_idx);
+                        const BaseStatistics *st_ptr = nullptr;
+                        if (it == rg_stats_cache.end()) {
+                            unique_ptr<BaseStatistics> st = rg->GetStatistics(bf.col_primary_idx);
+                            st_ptr = st.get();
+                            rg_stats_cache.emplace(bf.col_primary_idx, std::move(st));
+                        } else {
+                            st_ptr = it->second.get();
+                        }
+                        if (!EvalTableFilterOnStats(*bf.filter, st_ptr, bf.col_type)) {
+                            keep_flags[i] = 0u;
+                            break;
+                        }
+                    }
+                }
+            };
+
+            if (num_threads <= 1u) {
+                eval_range(0u, num_rgs);
+            } else {
+                std::atomic<bool> failed(false);
+                auto worker = [&](size_t t) {
+                    try {
+                        const size_t beg = (num_rgs * t) / num_threads;
+                        const size_t end = (num_rgs * (t + 1u)) / num_threads;
+                        if (beg < end) {
+                            eval_range(beg, end);
+                        }
+                    } catch (...) {
+                        failed.store(true, std::memory_order_release);
+                    }
+                };
+                std::vector<std::thread> threads;
+                threads.reserve(num_threads - 1u);
+                try {
+                    for (size_t t = 1u; t < num_threads; ++t) {
+                        threads.push_back(std::thread(worker, t));
+                    }
+                } catch (...) {
+                    failed.store(true, std::memory_order_release);
+                    for (size_t i = 0; i < threads.size(); ++i) {
+                        if (threads[i].joinable()) {
+                            threads[i].join();
+                        }
+                    }
+                    out.Clear();
+                    return false;
+                }
+                worker(0u);
+                for (size_t i = 0; i < threads.size(); ++i) {
+                    if (threads[i].joinable()) {
+                        threads[i].join();
+                    }
+                }
+                if (failed.load(std::memory_order_acquire)) {
+                    out.Clear();
+                    return false;
+                }
+            }
+        }
+
+        for (size_t i = 0; i < num_rgs; ++i) {
+            if (keep_flags[i] != 0u) {
+                RowGroupInfo info;
+                info.rg_idx = static_cast<uint32_t>(i);
+                info.row_start = static_cast<uint64_t>(rgs[i]->start);
+                info.row_count = static_cast<uint32_t>(rg_counts[i]);
+                out.surviving.push_back(info);
+                out.surviving_rows += static_cast<uint64_t>(rg_counts[i]);
+            } else {
+                out.pruned_rgs += 1u;
+            }
         }
         return true;
     }

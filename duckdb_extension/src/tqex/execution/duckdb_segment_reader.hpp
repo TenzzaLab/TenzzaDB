@@ -25,6 +25,7 @@
 #include "duckdb/storage/storage_index.hpp"
 #include "duckdb/storage/storage_info.hpp"
 #include "duckdb/storage/storage_manager.hpp"
+#include "duckdb/storage/compression/dict_fsst/common.hpp"
 #include "duckdb/storage/string_uncompressed.hpp"
 #include "duckdb/storage/table/column_segment.hpp"
 #include "duckdb/storage/table/column_segment_tree.hpp"
@@ -189,6 +190,55 @@ public:
             mapped_base_ = nullptr;
             mapped_size_ = 0u;
         }
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+#endif
+    }
+
+    // Issues asynchronous kernel page-cache prefetch for a single persistent segment range.
+    inline void PrefetchBlockRange(block_id_t block_id, idx_t seg_off, idx_t seg_len) const {
+#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+#ifdef POSIX_FADV_WILLNEED
+        if (fd_ < 0 || !mapped_base_ || probe_state_.load(std::memory_order_acquire) < 0) {
+            return;
+        }
+        if (block_id < 0 || block_id >= MAXIMUM_BLOCK || block_alloc_size_ == 0ULL) {
+            return;
+        }
+        static const uint64_t kBlockStart = static_cast<uint64_t>(Storage::FILE_HEADER_SIZE) * 3ULL;
+        const uint64_t u_bid = static_cast<uint64_t>(block_id);
+        if (u_bid > (std::numeric_limits<uint64_t>::max() - kBlockStart) / block_alloc_size_) {
+            return;
+        }
+        const uint64_t block_file_off = kBlockStart + u_bid * block_alloc_size_;
+        if (block_file_off >= file_size_ || block_alloc_size_ > file_size_ - block_file_off) {
+            return;
+        }
+        const uint64_t off_in_block = block_header_size_ + static_cast<uint64_t>(seg_off);
+        if (off_in_block >= block_alloc_size_) {
+            return;
+        }
+        const uint64_t max_len = block_alloc_size_ - off_in_block;
+        const uint64_t req_len =
+            (seg_len > 0 && static_cast<uint64_t>(seg_len) < max_len)
+                ? static_cast<uint64_t>(seg_len)
+                : max_len;
+        if (req_len == 0ULL) {
+            return;
+        }
+        (void)::posix_fadvise(fd_, static_cast<off_t>(block_file_off + off_in_block),
+                              static_cast<off_t>(req_len), POSIX_FADV_WILLNEED);
+#else
+        (void)block_id;
+        (void)seg_off;
+        (void)seg_len;
+#endif
+#else
+        (void)block_id;
+        (void)seg_off;
+        (void)seg_len;
 #endif
     }
 
@@ -351,10 +401,16 @@ public:
 
         const size_t map_len = static_cast<size_t>(file_size);
         void *mapped = ::mmap(nullptr, map_len, PROT_READ, MAP_SHARED, fd, 0);
-        ::close(fd);
         if (mapped == MAP_FAILED || !mapped) {
+            ::close(fd);
             return std::shared_ptr<DirectReadOnlyFileView>();
         }
+#ifdef POSIX_FADV_RANDOM
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+#endif
+#ifdef MADV_RANDOM
+        (void)::madvise(mapped, map_len, MADV_RANDOM);
+#endif
 
         const uint8_t *base = static_cast<const uint8_t *>(mapped);
         // Header magic and unencrypted guard: DuckDB main header has "DUCK" at offset 8,
@@ -363,6 +419,7 @@ public:
         const size_t magic_off = static_cast<size_t>(MainHeader::MAGIC_BYTE_OFFSET);
         if (map_len < magic_off + 20u || std::memcmp(base + magic_off, kMagic, 4u) != 0) {
             ::munmap(mapped, map_len);
+            ::close(fd);
             MarkIneligible(cache, key);
             return std::shared_ptr<DirectReadOnlyFileView>();
         }
@@ -370,12 +427,13 @@ public:
         std::memcpy(&flag0, base + magic_off + 12u, sizeof(uint64_t));
         if (flag0 == MainHeader::ENCRYPTED_DATABASE_FLAG) {
             ::munmap(mapped, map_len);
+            ::close(fd);
             MarkIneligible(cache, key);
             return std::shared_ptr<DirectReadOnlyFileView>();
         }
 
         std::shared_ptr<DirectReadOnlyFileView> created(new DirectReadOnlyFileView(
-            base, map_len, file_size, alloc_size, hdr_size, blk_size));
+            base, map_len, file_size, alloc_size, hdr_size, blk_size, fd));
 
         std::lock_guard<std::mutex> lk(cache.mu);
         for (size_t i = 0; i < cache.entries.size(); ++i) {
@@ -514,13 +572,15 @@ private:
 #endif
 
     DirectReadOnlyFileView(const uint8_t *base, size_t map_len, uint64_t file_size,
-                           uint64_t alloc_size, uint64_t hdr_size, uint64_t blk_size)
+                           uint64_t alloc_size, uint64_t hdr_size, uint64_t blk_size,
+                           int fd = -1)
         : mapped_base_(base),
           mapped_size_(map_len),
           file_size_(file_size),
           block_alloc_size_(alloc_size),
           block_header_size_(hdr_size),
           block_size_(blk_size),
+          fd_(fd),
           probe_state_(0) {}
 
     DirectReadOnlyFileView(const DirectReadOnlyFileView &) = delete;
@@ -532,9 +592,28 @@ private:
     uint64_t block_alloc_size_;
     uint64_t block_header_size_;
     uint64_t block_size_;
+    int fd_;
     mutable std::atomic<int> probe_state_;
     mutable std::mutex probe_mu_;
 };
+
+namespace detail {
+inline void PrefetchColumnScanSegments(const ColumnScanState &col_scan,
+                                       const DirectReadOnlyFileView *direct_view,
+                                       const BlockManager *direct_bm) {
+    if (!direct_view || !direct_bm || !col_scan.current) {
+        return;
+    }
+    for (ColumnSegment *seg = col_scan.current; seg;
+         seg = col_scan.segment_tree ? col_scan.segment_tree->GetNextSegment(seg) : nullptr) {
+        if (seg->segment_type == ColumnSegmentType::PERSISTENT && seg->block &&
+            &seg->GetBlockManager() == direct_bm) {
+            direct_view->PrefetchBlockRange(seg->GetBlockId(), seg->GetBlockOffset(),
+                                            seg->SegmentSize());
+        }
+    }
+}
+} // namespace detail
 
 // ============================================================================
 // Buffer Pin & Owned Auxiliary Buffer Holder (Pointer-Stable Across Appends)
@@ -544,12 +623,16 @@ struct SegmentPinOwner {
     std::shared_ptr<DirectReadOnlyFileView> direct_view;
     BlockManager *direct_block_manager;
     bool direct_view_resolved;
+    bool rg_already_prefetched;
     std::deque<BufferHandle> pins;
     std::deque<std::vector<uint64_t> > owned_valid_words;
     std::deque<std::vector<uint32_t> > owned_u32_bufs;
 
     SegmentPinOwner()
-        : direct_view(), direct_block_manager(nullptr), direct_view_resolved(false) {}
+        : direct_view(),
+          direct_block_manager(nullptr),
+          direct_view_resolved(false),
+          rg_already_prefetched(false) {}
 
     void Clear() {
         owned_u32_bufs.clear();
@@ -560,6 +643,7 @@ struct SegmentPinOwner {
         direct_view.reset();
         direct_block_manager = nullptr;
         direct_view_resolved = false;
+        rg_already_prefetched = false;
     }
 
     // Transfers ownership of all pins and owned buffers while preserving raw data pointers.
@@ -941,7 +1025,8 @@ inline bool ResolveFixedLogicalType(const LogicalType &type, uint8_t &src_width_
 //   * COMPRESSION_ROARING or transient validity -> fail closed (returns false).
 inline bool ReadValiditySegmentView(ColumnSegment *data_seg, const BaseStatistics *rg_stats,
                                     ColumnScanState &col_scan, SegmentPinOwner &owner,
-                                    ValiditySegmentView &out) {
+                                    ValiditySegmentView &out,
+                                    bool allow_empty_validity = false) {
     out = ValiditySegmentView();
     if (!data_seg) {
         return false;
@@ -999,7 +1084,8 @@ inline bool ReadValiditySegmentView(ColumnSegment *data_seg, const BaseStatistic
         }
         const CompressionType vct = vseg->GetCompressionFunction().type;
         if (vct != CompressionType::COMPRESSION_CONSTANT &&
-            vct != CompressionType::COMPRESSION_UNCOMPRESSED) {
+            vct != CompressionType::COMPRESSION_UNCOMPRESSED &&
+            !(allow_empty_validity && vct == CompressionType::COMPRESSION_EMPTY)) {
             // Fail closed on COMPRESSION_ROARING or any other validity encoding.
             return false;
         }
@@ -1028,13 +1114,19 @@ inline bool ReadValiditySegmentView(ColumnSegment *data_seg, const BaseStatistic
         return false;
     }
 
-    // Check uniform constant validity across all overlapping segments.
-    bool all_const = true;
+    // Check uniform constant / inline-encoded (COMPRESSION_EMPTY) validity across all segments.
+    bool all_const_or_empty = true;
     bool any_const_valid = false;
     bool any_const_null = false;
+    bool any_empty = false;
     for (size_t i = 0; i < overlap.size(); ++i) {
-        if (overlap[i]->GetCompressionFunction().type != CompressionType::COMPRESSION_CONSTANT) {
-            all_const = false;
+        const CompressionType oct = overlap[i]->GetCompressionFunction().type;
+        if (oct == CompressionType::COMPRESSION_EMPTY && allow_empty_validity) {
+            any_empty = true;
+            continue;
+        }
+        if (oct != CompressionType::COMPRESSION_CONSTANT) {
+            all_const_or_empty = false;
             break;
         }
         if (overlap[i]->stats.statistics.CanHaveNull()) {
@@ -1043,7 +1135,15 @@ inline bool ReadValiditySegmentView(ColumnSegment *data_seg, const BaseStatistic
             any_const_valid = true;
         }
     }
-    if (all_const) {
+    if (all_const_or_empty) {
+        if (any_empty && !any_const_null) {
+            // Nulls are encoded inline by the data segment (e.g. DICT_FSST code 0 = NULL).
+            out.valid_kind = static_cast<uint8_t>(tqex_gpu_store::TQEX_VALID_ALL_VALID);
+            out.valid_bytes = 0u;
+            out.valid_bits_ptr = nullptr;
+            out.has_null = data_seg->stats.statistics.CanHaveNull();
+            return true;
+        }
         if (!any_const_null) {
             out.valid_kind = static_cast<uint8_t>(tqex_gpu_store::TQEX_VALID_ALL_VALID);
             out.valid_bytes = 0u;
@@ -1051,13 +1151,17 @@ inline bool ReadValiditySegmentView(ColumnSegment *data_seg, const BaseStatistic
             out.has_null = false;
             return true;
         }
-        if (!any_const_valid) {
+        if (!any_const_valid && !any_empty) {
             out.valid_kind = static_cast<uint8_t>(tqex_gpu_store::TQEX_VALID_ALL_NULL);
             out.valid_bytes = 0u;
             out.valid_bits_ptr = nullptr;
             out.has_null = true;
             return true;
         }
+    }
+    if (any_empty) {
+        // Mixed COMPRESSION_EMPTY with non-constant/all-null segments: fail closed cleanly.
+        return false;
     }
 
     const idx_t out_words = (seg_count + 63u) / 64u;
@@ -1573,6 +1677,10 @@ inline bool ReadPersistentFixedRowGroupSegments(RowGroup *rg, idx_t col_primary_
     if (!out.owner.direct_view_resolved) {
         AttachDirectReadOnlyFileView(rg->GetCollection().GetAttached(), out.owner);
     }
+    if (!out.owner.rg_already_prefetched && out.owner.direct_view && out.owner.direct_block_manager) {
+        detail::PrefetchColumnScanSegments(col_scan, out.owner.direct_view.get(),
+                                           out.owner.direct_block_manager);
+    }
 
     unique_ptr<BaseStatistics> rg_stats = rg->GetStatistics(col_primary_idx);
     const idx_t rg_start = rg->start;
@@ -1706,12 +1814,14 @@ inline bool ReadPersistentFixedColumnSegmentsParallel(ClientContext &ctx, DuckTa
         DirectReadOnlyFileView::AcquireForAttached(dt.ParentCatalog().GetAttached(), &direct_bm);
 
     const size_t num_rgs = rgs.size();
-    const size_t thread_upper_cap = (direct_view && num_rgs >= 32u) ? 12u : 8u;
+    const size_t hw_threads = static_cast<size_t>(std::thread::hardware_concurrency());
+    const size_t direct_cap = std::min<size_t>(20u, std::max<size_t>(12u, hw_threads));
+    const size_t thread_upper_cap = (direct_view && num_rgs >= 4u) ? direct_cap : 8u;
     const size_t capped_threads =
         std::max<size_t>(1u, std::min<size_t>(thread_upper_cap, max_threads));
     const size_t num_threads =
-        (num_rgs >= 16u && capped_threads > 1u)
-            ? std::min<size_t>(capped_threads, std::max<size_t>(1u, num_rgs / 8u))
+        (num_rgs >= 4u && capped_threads > 1u)
+            ? std::min<size_t>(capped_threads, std::max<size_t>(1u, (num_rgs + 1u) / 2u))
             : 1u;
 
     if (num_threads <= 1u) {
@@ -1769,9 +1879,39 @@ inline bool ReadPersistentFixedColumnSegmentsParallel(ClientContext &ctx, DuckTa
             TableScanState local_st;
             local_st.Initialize(std::move(local_col_ids), ctx, nullptr);
 
+            const bool use_prefetch = (direct_view && direct_bm != nullptr);
+            static const size_t kPrefetchAhead = 16u;
+            size_t prefetched_until = rg_begin;
+            if (use_prefetch) {
+                const size_t init_end = std::min<size_t>(rg_end, rg_begin + kPrefetchAhead);
+                for (; prefetched_until < init_end; ++prefetched_until) {
+                    if (failed.load(std::memory_order_relaxed)) {
+                        return;
+                    }
+                    RowGroup *prg = rgs[prefetched_until];
+                    const idx_t pcnt = prg->count.load();
+                    if (RowGroupCollection::InitializeScanInRowGroup(local_st.table_state, coll,
+                                                                     *prg, 0, prg->start + pcnt)) {
+                        detail::PrefetchColumnScanSegments(local_st.table_state.column_scans[0],
+                                                           direct_view.get(), direct_bm);
+                    }
+                }
+            }
+
             for (size_t i = rg_begin; i < rg_end; ++i) {
                 if (failed.load(std::memory_order_relaxed)) {
                     return;
+                }
+                if (use_prefetch && prefetched_until < rg_end &&
+                    prefetched_until < i + kPrefetchAhead) {
+                    RowGroup *prg = rgs[prefetched_until];
+                    const idx_t pcnt = prg->count.load();
+                    if (RowGroupCollection::InitializeScanInRowGroup(local_st.table_state, coll,
+                                                                     *prg, 0, prg->start + pcnt)) {
+                        detail::PrefetchColumnScanSegments(local_st.table_state.column_scans[0],
+                                                           direct_view.get(), direct_bm);
+                    }
+                    ++prefetched_until;
                 }
                 RowGroup *rg = rgs[i];
                 const idx_t rg_count = rg->count.load();
@@ -1780,6 +1920,7 @@ inline bool ReadPersistentFixedColumnSegmentsParallel(ClientContext &ctx, DuckTa
                     failed.store(true, std::memory_order_release);
                     return;
                 }
+                wbatch.owner.rg_already_prefetched = use_prefetch;
                 if (!ReadPersistentFixedRowGroupSegments<T>(
                         rg, col_primary, local_st.table_state.column_scans[0],
                         static_cast<uint64_t>(rg->start), wbatch)) {
@@ -1839,7 +1980,7 @@ template <class T>
 inline bool ReadPersistentFixedColumnSegments(ClientContext &ctx, DuckTableEntry &dt,
                                               StorageIndex col_idx,
                                               FixedCompSegmentBatch &out) {
-    return ReadPersistentFixedColumnSegmentsParallel<T>(ctx, dt, col_idx, out, 12u);
+    return ReadPersistentFixedColumnSegmentsParallel<T>(ctx, dt, col_idx, out, 20u);
 }
 
 inline bool ReadPersistentFixedColumnSegmentsParallel(ClientContext &ctx, DuckTableEntry &dt,
@@ -1888,7 +2029,7 @@ inline bool ReadPersistentFixedColumnSegmentsParallel(ClientContext &ctx, DuckTa
 inline bool ReadPersistentFixedColumnSegments(ClientContext &ctx, DuckTableEntry &dt,
                                               StorageIndex col_idx, const LogicalType &col_type,
                                               FixedCompSegmentBatch &out) {
-    return ReadPersistentFixedColumnSegmentsParallel(ctx, dt, col_idx, col_type, out, 12u);
+    return ReadPersistentFixedColumnSegmentsParallel(ctx, dt, col_idx, col_type, out, 20u);
 }
 
 // Convenience helper for sparse-RG loading: initializes a scan in a specific RowGroup of `coll`
@@ -2049,10 +2190,12 @@ struct VarcharNativeSegmentBatch {
 //   - COMPRESSION_FSST: handles header->dict_size == 0 uncompacted blocks, has_symtable == false,
 //     raw bitpacked compressed lengths (ZERO CPU UnPackBuffer), sym_table[256], sym_len[256],
 //     sym_utf8_len[256], sym_has_nl[4], validity.
+//   - COMPRESSION_DICT_FSST: handles all 3 modes (DICTIONARY=0, DICT_FSST=1, FSST_ONLY=2)
+//     for storage_compatibility_version='latest' via TQEX_VNATIVE_SEG_DICT_FSST (GPU-promoted).
 //   - COMPRESSION_UNCOMPRESSED: null-checks seg->GetSegmentState(), checks on_disk_blocks.empty(),
 //     scans offsets[0..seg->count-1] for negative overflow markers (< 0) -> fails closed per-segment,
 //     confirms backwards layout (base + dict_end - offsets[i]) for TQEX_VNATIVE_SEG_UNCOMPRESSED_INBLOCK.
-// Fails closed cleanly (returns false) on DICT_FSST, ZSTD, transient, or overflow segments.
+// Fails closed cleanly (returns false) on ZSTD, transient, or overflow segments.
 inline bool ReadPersistentVarcharSegment(
     ColumnSegment *seg, uint64_t row_start_out, const BaseStatistics *rg_stats,
     ColumnScanState &col_scan, SegmentPinOwner &owner, FsstSymTablePool &fsst_syms,
@@ -2292,6 +2435,173 @@ inline bool ReadPersistentVarcharSegment(
         return true;
     }
 
+    if (ct == CompressionType::COMPRESSION_DICT_FSST) {
+        detail::ResolvedSegmentBlock blk;
+        if (!detail::ResolveSegmentBlockData(seg, owner, blk)) {
+            return false;
+        }
+        const idx_t offset = seg->GetBlockOffset();
+        const idx_t block_size = seg->GetBlockManager().GetBlockSize();
+        if (offset >= block_size) {
+            return false;
+        }
+        const idx_t seg_size = std::min<idx_t>(seg->SegmentSize(), block_size - offset);
+        static const size_t kHdrSize = sizeof(dict_fsst::dict_fsst_compression_header_t);
+        if (seg_size < static_cast<idx_t>(kHdrSize) ||
+            seg_size > static_cast<idx_t>(std::numeric_limits<uint32_t>::max())) {
+            return false;
+        }
+        const uint8_t *base = blk.block_data + offset;
+        dict_fsst::dict_fsst_compression_header_t hdr;
+        std::memcpy(&hdr, base, kHdrSize);
+
+        const uint8_t mode_u8 = static_cast<uint8_t>(hdr.mode);
+        if (mode_u8 >= static_cast<uint8_t>(dict_fsst::DictFSSTMode::COUNT) ||
+            hdr.dict_count == 0u || hdr.string_lengths_width > 32u ||
+            hdr.dictionary_indices_width > 32u) {
+            return false;
+        }
+        if (hdr.mode == dict_fsst::DictFSSTMode::FSST_ONLY) {
+            if (static_cast<uint64_t>(hdr.dict_count) != static_cast<uint64_t>(seg_count) + 1ULL ||
+                hdr.dictionary_indices_width != 0u) {
+                return false;
+            }
+        }
+
+        const bitpacking_width_t len_width = static_cast<bitpacking_width_t>(hdr.string_lengths_width);
+        const bitpacking_width_t idx_width =
+            static_cast<bitpacking_width_t>(hdr.dictionary_indices_width);
+        const uint64_t len_space =
+            static_cast<uint64_t>(BitpackingPrimitives::GetRequiredSize(hdr.dict_count, len_width));
+        const uint64_t idx_space =
+            static_cast<uint64_t>(BitpackingPrimitives::GetRequiredSize(seg_count, idx_width));
+
+        const uint64_t seg_size_u64 = static_cast<uint64_t>(seg_size);
+        const uint64_t dict_dest = static_cast<uint64_t>(
+            AlignValue<idx_t>(dict_fsst::DictFSSTCompression::DICTIONARY_HEADER_SIZE));
+        if (dict_dest > seg_size_u64 || hdr.dict_size > seg_size_u64 - dict_dest) {
+            return false;
+        }
+        const uint64_t sym_dest =
+            static_cast<uint64_t>(AlignValue<idx_t>(static_cast<idx_t>(dict_dest + hdr.dict_size)));
+        if (sym_dest > seg_size_u64 || hdr.symbol_table_size > seg_size_u64 - sym_dest) {
+            return false;
+        }
+        const uint64_t len_dest = static_cast<uint64_t>(
+            AlignValue<idx_t>(static_cast<idx_t>(sym_dest + hdr.symbol_table_size)));
+        if (len_dest > seg_size_u64 || len_space > seg_size_u64 - len_dest) {
+            return false;
+        }
+        const uint64_t idx_dest =
+            static_cast<uint64_t>(AlignValue<idx_t>(static_cast<idx_t>(len_dest + len_space)));
+        if (idx_dest > seg_size_u64 || idx_space > seg_size_u64 - idx_dest) {
+            return false;
+        }
+        const uint64_t total_space = idx_dest + idx_space;
+
+        const size_t unpack_elems = static_cast<size_t>(
+            AlignValue<uint32_t, BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE>(
+                hdr.dict_count));
+        owner.owned_u32_bufs.push_back(std::vector<uint32_t>(unpack_elems, 0u));
+        uint32_t *ends_ptr = owner.owned_u32_bufs.back().data();
+        BitpackingPrimitives::UnPackBuffer<uint32_t>(
+            reinterpret_cast<data_ptr_t>(ends_ptr), const_cast<data_ptr_t>(base + len_dest),
+            hdr.dict_count, len_width);
+        if (ends_ptr[0] != 0u) {
+            owner.owned_u32_bufs.pop_back();
+            return false;
+        }
+
+        uint32_t empty_code = 0xFFFFFFFFu;
+        bool dup_empty = false;
+        uint32_t running = 0u;
+        for (uint32_t i = 1u; i < hdr.dict_count; ++i) {
+            const uint32_t slen = ends_ptr[i];
+            if (slen > hdr.dict_size - running) {
+                owner.owned_u32_bufs.pop_back();
+                return false;
+            }
+            if (slen == 0u && hdr.mode != dict_fsst::DictFSSTMode::FSST_ONLY) {
+                if (empty_code == 0xFFFFFFFFu && !dup_empty) {
+                    empty_code = i;
+                } else {
+                    empty_code = 0xFFFFFFFFu;
+                    dup_empty = true;
+                }
+            }
+            running += slen;
+            ends_ptr[i] = running;
+        }
+        if (running != hdr.dict_size) {
+            owner.owned_u32_bufs.pop_back();
+            return false;
+        }
+
+        FsstSegmentSymTables *syms = nullptr;
+        const bool is_fsst_mode = (hdr.mode == dict_fsst::DictFSSTMode::DICT_FSST ||
+                                   hdr.mode == dict_fsst::DictFSSTMode::FSST_ONLY);
+        if (is_fsst_mode) {
+            if (hdr.symbol_table_size > 0u) {
+                syms = fsst_syms.Alloc();
+                const size_t sym_bytes = ImportFsstDecoder(
+                    base + sym_dest, static_cast<size_t>(hdr.symbol_table_size), syms->sym_table,
+                    syms->sym_len, syms->sym_utf8_len, syms->sym_has_nl);
+                if (sym_bytes == 0u) {
+                    fsst_syms.PopLast();
+                    owner.owned_u32_bufs.pop_back();
+                    return false;
+                }
+            } else if (hdr.dict_size > 0u) {
+                owner.owned_u32_bufs.pop_back();
+                return false;
+            }
+        }
+
+        ValiditySegmentView vview;
+        const bool allow_empty_val = (hdr.mode != dict_fsst::DictFSSTMode::FSST_ONLY);
+        if (!ReadValiditySegmentView(seg, rg_stats, col_scan, owner, vview, allow_empty_val)) {
+            if (syms) {
+                fsst_syms.PopLast();
+            }
+            owner.owned_u32_bufs.pop_back();
+            return false;
+        }
+
+        blk.CommitTo(owner);
+        if (blk.used_direct) {
+            DirectReadOnlyFileView::PrefaultRange(base, static_cast<size_t>(total_space));
+        }
+        out.encoding = tqex_gpu_store::TQEX_VNATIVE_SEG_DICT_FSST;
+        out.bit_width = (hdr.mode == dict_fsst::DictFSSTMode::FSST_ONLY)
+                            ? 0u
+                            : hdr.dictionary_indices_width;
+        out.has_symtable = mode_u8;
+        out.seg_has_null =
+            (seg->stats.statistics.CanHaveNull() ||
+             vview.valid_kind != static_cast<uint8_t>(tqex_gpu_store::TQEX_VALID_ALL_VALID))
+                ? 1u
+                : 0u;
+        out.valid_kind = vview.valid_kind;
+        out.valid_bytes = vview.valid_bytes;
+        out.valid_bits_ptr = vview.valid_bits_ptr;
+        out.num_entries = hdr.dict_count;
+        out.empty_code = empty_code;
+        out.packed_bytes =
+            (hdr.mode == dict_fsst::DictFSSTMode::FSST_ONLY) ? 0u : static_cast<uint32_t>(idx_space);
+        out.packed_ptr = (out.packed_bytes > 0u) ? (base + idx_dest) : nullptr;
+        out.idx_count = hdr.dict_count;
+        out.idx_ptr = ends_ptr;
+        out.bytes_len = hdr.dict_size;
+        out.bytes_ptr = (hdr.dict_size > 0u) ? (base + dict_dest) : nullptr;
+        if (syms) {
+            out.fsst_sym_table = syms->sym_table;
+            out.fsst_sym_len = syms->sym_len;
+            out.fsst_sym_utf8_len = syms->sym_utf8_len;
+            out.fsst_sym_has_nl = syms->sym_has_nl;
+        }
+        return true;
+    }
+
     if (ct == CompressionType::COMPRESSION_UNCOMPRESSED) {
         // Mandatory null-check on seg->GetSegmentState() before Cast<UncompressedStringSegmentState>().
         optional_ptr<CompressedSegmentState> seg_state = seg->GetSegmentState();
@@ -2396,7 +2706,7 @@ inline bool ReadPersistentVarcharSegment(
         return true;
     }
 
-    // Fail closed on COMPRESSION_DICT_FSST, COMPRESSION_ZSTD, or any other encoding.
+    // Fail closed on COMPRESSION_ZSTD or any other unsupported encoding.
     return false;
 }
 
@@ -2611,6 +2921,10 @@ inline bool ReadPersistentVarcharRowGroupSegments(RowGroup *rg, idx_t col_primar
     if (!out.owner.direct_view_resolved) {
         AttachDirectReadOnlyFileView(rg->GetCollection().GetAttached(), out.owner);
     }
+    if (!out.owner.rg_already_prefetched && out.owner.direct_view && out.owner.direct_block_manager) {
+        detail::PrefetchColumnScanSegments(col_scan, out.owner.direct_view.get(),
+                                           out.owner.direct_block_manager);
+    }
 
     unique_ptr<BaseStatistics> rg_stats = rg->GetStatistics(col_primary_idx);
     const idx_t rg_start = rg->start;
@@ -2703,12 +3017,14 @@ inline bool ReadPersistentVarcharColumnSegmentsParallel(ClientContext &ctx, Duck
         DirectReadOnlyFileView::AcquireForAttached(dt.ParentCatalog().GetAttached(), &direct_bm);
 
     const size_t num_rgs = rgs.size();
-    const size_t thread_upper_cap = (direct_view && num_rgs >= 32u) ? 12u : 8u;
+    const size_t hw_threads = static_cast<size_t>(std::thread::hardware_concurrency());
+    const size_t direct_cap = std::min<size_t>(20u, std::max<size_t>(12u, hw_threads));
+    const size_t thread_upper_cap = (direct_view && num_rgs >= 4u) ? direct_cap : 8u;
     const size_t capped_threads =
         std::max<size_t>(1u, std::min<size_t>(thread_upper_cap, max_threads));
     const size_t num_threads =
-        (num_rgs >= 16u && capped_threads > 1u)
-            ? std::min<size_t>(capped_threads, std::max<size_t>(1u, num_rgs / 8u))
+        (num_rgs >= 4u && capped_threads > 1u)
+            ? std::min<size_t>(capped_threads, std::max<size_t>(1u, (num_rgs + 1u) / 2u))
             : 1u;
 
     if (num_threads <= 1u) {
@@ -2766,9 +3082,39 @@ inline bool ReadPersistentVarcharColumnSegmentsParallel(ClientContext &ctx, Duck
             TableScanState local_st;
             local_st.Initialize(std::move(local_col_ids), ctx, nullptr);
 
+            const bool use_prefetch = (direct_view && direct_bm != nullptr);
+            static const size_t kPrefetchAhead = 16u;
+            size_t prefetched_until = rg_begin;
+            if (use_prefetch) {
+                const size_t init_end = std::min<size_t>(rg_end, rg_begin + kPrefetchAhead);
+                for (; prefetched_until < init_end; ++prefetched_until) {
+                    if (failed.load(std::memory_order_relaxed)) {
+                        return;
+                    }
+                    RowGroup *prg = rgs[prefetched_until];
+                    const idx_t pcnt = prg->count.load();
+                    if (RowGroupCollection::InitializeScanInRowGroup(local_st.table_state, coll,
+                                                                     *prg, 0, prg->start + pcnt)) {
+                        detail::PrefetchColumnScanSegments(local_st.table_state.column_scans[0],
+                                                           direct_view.get(), direct_bm);
+                    }
+                }
+            }
+
             for (size_t i = rg_begin; i < rg_end; ++i) {
                 if (failed.load(std::memory_order_relaxed)) {
                     return;
+                }
+                if (use_prefetch && prefetched_until < rg_end &&
+                    prefetched_until < i + kPrefetchAhead) {
+                    RowGroup *prg = rgs[prefetched_until];
+                    const idx_t pcnt = prg->count.load();
+                    if (RowGroupCollection::InitializeScanInRowGroup(local_st.table_state, coll,
+                                                                     *prg, 0, prg->start + pcnt)) {
+                        detail::PrefetchColumnScanSegments(local_st.table_state.column_scans[0],
+                                                           direct_view.get(), direct_bm);
+                    }
+                    ++prefetched_until;
                 }
                 RowGroup *rg = rgs[i];
                 const idx_t rg_count = rg->count.load();
@@ -2777,6 +3123,7 @@ inline bool ReadPersistentVarcharColumnSegmentsParallel(ClientContext &ctx, Duck
                     failed.store(true, std::memory_order_release);
                     return;
                 }
+                wbatch.owner.rg_already_prefetched = use_prefetch;
                 if (!ReadPersistentVarcharRowGroupSegments(
                         rg, col_primary, local_st.table_state.column_scans[0],
                         static_cast<uint64_t>(rg->start), wbatch, allow_overflow_seg_fallback)) {
@@ -2837,7 +3184,7 @@ inline bool ReadPersistentVarcharColumnSegments(ClientContext &ctx, DuckTableEnt
                                                 VarcharNativeSegmentBatch &out,
                                                 bool allow_overflow_seg_fallback = true) {
     return ReadPersistentVarcharColumnSegmentsParallel(ctx, dt, col_idx, out,
-                                                       allow_overflow_seg_fallback, 12u);
+                                                       allow_overflow_seg_fallback, 20u);
 }
 
 inline bool ReadPersistentVarcharRowGroupByIdx(ClientContext &ctx, RowGroupCollection &coll,

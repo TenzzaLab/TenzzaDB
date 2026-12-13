@@ -402,9 +402,13 @@ struct VarcharNativeSegDesc {
 
 struct GpuVarcharHashIndex {
     uint64_t total_rows = 0;
+    uint64_t total_local_entries = 0;
     uint64_t *d_full_hash = nullptr;
     uint64_t *d_host_hash = nullptr;
     uint16_t *d_row_len = nullptr;
+    uint64_t *d_dict_full_hash = nullptr;
+    uint64_t *d_dict_host_hash = nullptr;
+    uint16_t *d_dict_entry_len = nullptr;
     uint32_t flags = 0; // bit 0 = full_hash, bit 1 = host_hash, bit 2 = row_len
     uint64_t host_spec_fingerprint = 0; // 64-bit fingerprint of TqexDelimitedCaptureSpec cached in d_host_hash/d_row_len
     size_t vram_bytes = 0;
@@ -413,6 +417,9 @@ struct GpuVarcharHashIndex {
         if (d_full_hash) (void)hipFree(d_full_hash);
         if (d_host_hash) (void)hipFree(d_host_hash);
         if (d_row_len) (void)hipFree(d_row_len);
+        if (d_dict_full_hash) (void)hipFree(d_dict_full_hash);
+        if (d_dict_host_hash) (void)hipFree(d_dict_host_hash);
+        if (d_dict_entry_len) (void)hipFree(d_dict_entry_len);
     }
 };
 

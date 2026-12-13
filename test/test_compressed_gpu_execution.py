@@ -1816,3 +1816,160 @@ print(json.dumps({
     assert "selective_grouped_topn" in families
     assert "subtree_grouped_fixed_multi_agg" in families
     assert "grouped_pair_heavy_agg" in families
+
+
+def test_item7_dict_fsst_storage_latest_gpu_execution(tmp_path: Path):
+    """Verify DuckDB 1.3.0 storage_compatibility_version='latest' (COMPRESSION_DICT_FSST)
+    across all 3 modes (DICTIONARY, DICT_FSST, FSST_ONLY), NULLs, empty strings, UTF-8,
+    per-dict-entry lazy hash index, and parallel RowGroupPruner with 0 CPU/segment fallbacks.
+    """
+
+    db_path = tmp_path / "synth_dict_fsst_latest.duckdb"
+    con = duckdb.connect(
+        str(db_path),
+        config={
+            "threads": str(DUCKDB_BUILD_THREADS),
+            "storage_compatibility_version": "latest",
+        },
+    )
+    try:
+        con.execute(
+            """
+            CREATE TABLE synth_df (
+                rg_key INTEGER NOT NULL,
+                grp_id INTEGER NOT NULL,
+                user_id BIGINT NOT NULL,
+                s_dict VARCHAR,
+                s_dict_fsst VARCHAR,
+                s_fsst_only VARCHAR NOT NULL
+            )
+            """
+        )
+        # 300,000 rows (~3 RowGroups):
+        # - s_dict: low-cardinality strings + NULL + '' -> DICT_FSST mode 0 (DICTIONARY)
+        # - s_dict_fsst: medium-cardinality repeated URLs + UTF-8 + NULL + '' -> mode 1 (DICT_FSST)
+        # - s_fsst_only: all-unique non-NULL long URLs -> mode 2 (FSST_ONLY)
+        con.execute(
+            """
+            INSERT INTO synth_df
+            SELECT
+                i AS rg_key,
+                CAST(i % 97 AS INTEGER) AS grp_id,
+                CAST((i * 2654435761) % 50000 AS BIGINT) AS user_id,
+                CASE
+                    WHEN i % 41 = 0 THEN NULL
+                    WHEN i % 29 = 0 THEN ''
+                    ELSE 'cat-' || CAST(i % 17 AS VARCHAR)
+                END AS s_dict,
+                CASE
+                    WHEN i % 53 = 0 THEN NULL
+                    WHEN i % 37 = 0 THEN ''
+                    WHEN i % 19 = 0 THEN 'https://www.example-' || CAST(i % 400 AS VARCHAR)
+                                         || '.org/路径/测试/item/' || CAST(i % 1200 AS VARCHAR)
+                    ELSE 'https://host-' || CAST(i % 250 AS VARCHAR)
+                         || '.service.internal/api/v2/resource/' || CAST(i % 1500 AS VARCHAR)
+                         || '?q=alpha_beta_gamma&tok=' || CAST(i % 900 AS VARCHAR)
+                END AS s_dict_fsst,
+                'https://unique-' || CAST(i % 500 AS VARCHAR)
+                    || '.cdn.example.net/static/assets/bundles/chunk-'
+                    || printf('%08d', i) || '/payload_segment_data.json' AS s_fsst_only
+            FROM range(300000) t(i)
+            """
+        )
+        con.execute("CHECKPOINT")
+        storage_rows = con.execute(
+            """
+            SELECT column_name, compression, COUNT(*)
+            FROM pragma_storage_info('synth_df')
+            WHERE segment_type = 'VARCHAR'
+            GROUP BY column_name, compression
+            """
+        ).fetchall()
+    finally:
+        con.close()
+
+    compressions_by_col: dict[str, set[str]] = {}
+    for col_name, comp, _cnt in storage_rows:
+        compressions_by_col.setdefault(str(col_name), set()).add(str(comp))
+    assert "DICT_FSST" in compressions_by_col.get("s_dict", set()) or "Dictionary" in compressions_by_col.get("s_dict", set()), storage_rows
+    assert "DICT_FSST" in compressions_by_col.get("s_dict_fsst", set()), storage_rows
+    assert "DICT_FSST" in compressions_by_col.get("s_fsst_only", set()), storage_rows
+
+    test_queries = [
+        ("df_like_mode0", "SELECT COUNT(*) FROM synth_df WHERE s_dict LIKE '%cat-1%'"),
+        ("df_like_mode1", "SELECT COUNT(*) FROM synth_df WHERE s_dict_fsst LIKE '%host-4%'"),
+        ("df_not_like_mode1", "SELECT COUNT(*) FROM synth_df WHERE s_dict_fsst NOT LIKE '%example%'"),
+        ("df_like_mode2", "SELECT COUNT(*) FROM synth_df WHERE s_fsst_only LIKE '%chunk-001%'"),
+        ("df_distinct_mode1", "SELECT COUNT(DISTINCT s_dict_fsst) FROM synth_df"),
+        ("df_distinct_mode2", "SELECT COUNT(DISTINCT s_fsst_only) FROM synth_df"),
+        (
+            "df_count_topn_mode1",
+            "SELECT s_dict_fsst, COUNT(*) AS c FROM synth_df "
+            "WHERE s_dict_fsst <> '' GROUP BY s_dict_fsst ORDER BY c DESC, s_dict_fsst ASC LIMIT 10",
+        ),
+        (
+            "df_key_agg_host_mode1",
+            "SELECT REGEXP_REPLACE(s_dict_fsst, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, "
+            "AVG(STRLEN(s_dict_fsst)) AS l, COUNT(*) AS c, MIN(s_dict_fsst) "
+            "FROM synth_df WHERE s_dict_fsst <> '' "
+            "GROUP BY k HAVING COUNT(*) > 500 ORDER BY l DESC, k ASC LIMIT 15",
+        ),
+        (
+            "df_utf8_len_mode1",
+            "SELECT grp_id, AVG(LENGTH(s_dict_fsst)) AS l, COUNT(*) AS c "
+            "FROM synth_df WHERE s_dict_fsst <> '' "
+            "GROUP BY grp_id ORDER BY c DESC, grp_id ASC LIMIT 10",
+        ),
+        (
+            "df_str_dist_mode1",
+            "SELECT s_dict_fsst, COUNT(DISTINCT user_id) AS u "
+            "FROM synth_df WHERE s_dict_fsst <> '' "
+            "GROUP BY s_dict_fsst ORDER BY u DESC, s_dict_fsst ASC LIMIT 10",
+        ),
+        (
+            "df_sparse_rg_pruned",
+            "SELECT s_dict_fsst, COUNT(*) AS c FROM synth_df "
+            "WHERE rg_key >= 250000 AND rg_key < 260000 AND s_dict_fsst <> '' "
+            "GROUP BY s_dict_fsst ORDER BY c DESC, s_dict_fsst ASC LIMIT 10",
+        ),
+    ]
+
+    cpu = tqex.connect(str(db_path), mode="duckdb", read_only=True)
+    expected: dict[str, list[tuple[Any, ...]]] = {}
+    try:
+        for name, sql in test_queries:
+            expected[name] = cpu.execute(sql).fetchall()
+    finally:
+        cpu.close()
+
+    with tqex.connect(str(db_path), mode="tqex-gpu", device=_GPU_DEVICE, read_only=True) as gpu:
+        gpu.execute("SET tqex_execution_cache=false")
+        total_comp_segs = 0
+        for run_idx in range(3):
+            for name, sql in test_queries:
+                actual = gpu.execute(sql).fetchall()
+                st = gpu.status()
+                srow = gpu.execute("SELECT * FROM tqex_storage_stats()").fetchone()
+                sstats = dict(zip((d[0] for d in gpu.description), srow))
+                total_comp_segs += int(sstats["compressed_segs_loaded"])
+                assert st["cpu_fallback_executions"] == 0, (
+                    f"CPU fallback on {name} (run {run_idx}): {st}"
+                )
+                assert sstats["rg_scan_fallback_count"] == 0, (
+                    f"Segment fallback on {name} (run {run_idx}): {sstats}"
+                )
+                assert sstats["compressed_segs_loaded"] > 0 or run_idx > 0 or name in ("df_sparse_rg_pruned", "df_not_like_mode1", "df_distinct_mode1", "df_distinct_mode2", "df_count_topn_mode1", "df_key_agg_host_mode1", "df_utf8_len_mode1", "df_str_dist_mode1"), (
+                    f"Expected compressed segments loaded on {name}: {sstats}"
+                )
+                if not _rows_equal(actual, expected[name]):
+                    ok, reason = compare_query_results(actual, expected[name], sql, db_path=db_path)
+                    assert ok, (
+                        f"Mismatch on {name} (run {run_idx}): {reason}\n"
+                        f"act={actual[:3]}\nexp={expected[name][:3]}"
+                    )
+        final_srow = gpu.execute("SELECT * FROM tqex_storage_stats()").fetchone()
+        final_sstats = dict(zip((d[0] for d in gpu.description), final_srow))
+        assert total_comp_segs > 0, f"Expected compressed segments loaded, got {total_comp_segs}"
+        assert final_sstats["rg_scan_fallback_count"] == 0, final_sstats
+        assert final_sstats["resident_bytes"] > 0, final_sstats
+

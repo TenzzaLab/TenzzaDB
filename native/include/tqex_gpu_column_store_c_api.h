@@ -56,6 +56,7 @@ enum TqexVarcharNativeEncoding : int32_t {
     TQEX_VNATIVE_SEG_FSST = 1,                 // raw bitpacked clens + backwards cbytes + 256-entry symbol tables + validity
     TQEX_VNATIVE_SEG_UNCOMPRESSED_INBLOCK = 2, // int32_t offsets[row_count] + backwards bytes (bytes_ptr + bytes_len - offsets[i]) + validity
     TQEX_VNATIVE_SEG_FALLBACK_FLAT = 3,        // forward uint32_t ends[row_count+1] + forward bytes + validity
+    TQEX_VNATIVE_SEG_DICT_FSST = 4,            // DuckDB 1.3.0 COMPRESSION_DICT_FSST: has_symtable = DictFSSTMode (0=DICTIONARY, 1=DICT_FSST, 2=FSST_ONLY); GPU-promoted to LOCAL_DICT (0/1) or FSST (2)
 };
 
 struct TqexFixedCompSegInput {
