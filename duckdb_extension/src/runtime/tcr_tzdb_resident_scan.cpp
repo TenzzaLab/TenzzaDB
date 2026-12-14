@@ -37,12 +37,14 @@
 #include "duckdb/planner/filter/optional_filter.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <set>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -321,6 +323,68 @@ bool EnsureTzdbColInGpuStore(const TzdbTableHandle &tz, uint64_t table_hash, uin
     return EnsureGpuTzdbFixedCompColumn(tz, table_hash, cidx, store);
 }
 
+bool EnsureTzdbColumnsInGpuStoreParallel(const TzdbTableHandle &tz, uint64_t table_hash,
+                                         const std::vector<uint32_t> &raw_cols,
+                                         const tqex_gpu_store::GpuColumnStoreAPI *store) {
+    if (!store || raw_cols.empty()) return true;
+    const uint64_t total_rows = tz.total_rows();
+    if (total_rows == 0ULL || total_rows > (1ULL << 30)) return false;
+
+    std::vector<uint32_t> uniq;
+    uniq.reserve(raw_cols.size());
+    std::vector<uint32_t> missing;
+    missing.reserve(raw_cols.size());
+    for (size_t i = 0; i < raw_cols.size(); ++i) {
+        const uint32_t cidx = raw_cols[i];
+        if (cidx >= tz.num_cols()) return false;
+        if (std::find(uniq.begin(), uniq.end(), cidx) != uniq.end()) continue;
+        uniq.push_back(cidx);
+        const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0u};
+        const int32_t cur = store->has_col(key);
+        const bool is_var = (tz.col_schema(cidx).logical_type == TZDB_TYPE_VARCHAR);
+        const bool present =
+            is_var ? (cur == tqex_gpu_store::COL_VARCHAR_NATIVE_COMP ||
+                      cur == tqex_gpu_store::COL_VARCHAR_DICT ||
+                      cur == tqex_gpu_store::COL_VARCHAR_FLAT ||
+                      cur == tqex_gpu_store::COL_VARCHAR_COMP)
+                   : (cur == tqex_gpu_store::COL_FIXED_COMP || cur == tqex_gpu_store::COL_FIXED);
+        if (!present) {
+            missing.push_back(cidx);
+        }
+    }
+
+    if (missing.size() == 1u) {
+        if (!EnsureTzdbColInGpuStore(tz, table_hash, missing[0], store)) return false;
+    } else if (missing.size() > 1u) {
+        const size_t nw = std::min<size_t>(missing.size(), 6u);
+        std::atomic<size_t> next_idx(0u);
+        std::atomic<bool> ok(true);
+        std::vector<std::thread> threads;
+        threads.reserve(nw);
+        for (size_t w = 0; w < nw; ++w) {
+            threads.emplace_back([&]() {
+                for (;;) {
+                    const size_t i = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                    if (i >= missing.size()) break;
+                    if (!EnsureTzdbColInGpuStore(tz, table_hash, missing[i], store)) {
+                        ok.store(false, std::memory_order_release);
+                    }
+                }
+            });
+        }
+        for (size_t w = 0; w < threads.size(); ++w) {
+            threads[w].join();
+        }
+        if (!ok.load(std::memory_order_acquire)) return false;
+    }
+
+    // Refresh thread-local storage telemetry on the calling thread via fast-path hits.
+    for (size_t i = 0; i < uniq.size(); ++i) {
+        if (!EnsureTzdbColInGpuStore(tz, table_hash, uniq[i], store)) return false;
+    }
+    return true;
+}
+
 // Evaluates DuckDB's own `date_part('timezone', TIMESTAMPTZ)` at a list of microsecond probe
 // timestamps. Returns true iff all probes succeed with an identical UTC offset in seconds.
 bool ProbeConstantTimezoneOffsetUs(ClientContext &ctx, int64_t min_ts, int64_t max_ts,
@@ -530,15 +594,14 @@ bool TryExecuteTzdbGpuResidentScan(TcrExecRuntimeState &state, const TcrExecNode
     uint64_t active_rows = total_rows;
 
     if (!flat_filters.empty()) {
-        // Upload ONLY filter columns first (skipping payload columns if 0 rows match!).
-        std::unordered_set<uint32_t> filter_cols;
+        // Upload ONLY filter columns first (in parallel; skipping payload columns if 0 rows match!).
+        std::vector<uint32_t> filter_cols;
+        filter_cols.reserve(flat_filters.size());
         for (size_t i = 0u; i < flat_filters.size(); ++i) {
-            filter_cols.insert(flat_filters[i].phys_col_idx);
+            filter_cols.push_back(flat_filters[i].phys_col_idx);
         }
-        for (auto it = filter_cols.begin(); it != filter_cols.end(); ++it) {
-            if (!EnsureTzdbColInGpuStore(*tz, table_hash, *it, store)) {
-                return false;
-            }
+        if (!EnsureTzdbColumnsInGpuStoreParallel(*tz, table_hash, filter_cols, store)) {
+            return false;
         }
 
         TcrDeviceBuffer d_mask(total_rows, state.device_id);
@@ -583,10 +646,13 @@ bool TryExecuteTzdbGpuResidentScan(TcrExecRuntimeState &state, const TcrExecNode
     }
 
     // Phase 2: Load ONLY projected output columns into GPU Resident Column Store & materialize.
+    std::vector<uint32_t> payload_cols;
+    payload_cols.reserve(out_cols.size());
     for (size_t i = 0u; i < out_cols.size(); ++i) {
-        if (!EnsureTzdbColInGpuStore(*tz, table_hash, out_cols[i].phys_col_idx, store)) {
-            return false;
-        }
+        payload_cols.push_back(out_cols[i].phys_col_idx);
+    }
+    if (!EnsureTzdbColumnsInGpuStoreParallel(*tz, table_hash, payload_cols, store)) {
+        return false;
     }
 
     const uint32_t *sel_ptr = has_selection ? d_row_ids.As<uint32_t>() : nullptr;
@@ -1195,10 +1261,12 @@ bool TryExecuteGpuFilteredResidentGroupedAgg(TcrExecRuntimeState &state, const T
     }
 
     std::vector<tqex_gpu_store::ResDictFilterCond> dict_conds;
+    std::vector<uint32_t> filter_cols;
     dict_conds.reserve(flat_filters.size());
+    filter_cols.reserve(flat_filters.size());
     for (size_t i = 0; i < flat_filters.size(); ++i) {
         const FlattenedColFilter &ff = flat_filters[i];
-        if (!EnsureGpuTzdbVarcharColumn(*tz, table_hash, ff.phys_col_idx, store)) return false;
+        filter_cols.push_back(ff.phys_col_idx);
         tqex_gpu_store::ResDictFilterCond dc;
         dc.col_key = tqex_gpu_store::ColKey{table_hash, total_rows, ff.phys_col_idx, 0u};
         dc.op = ff.op;
@@ -1267,8 +1335,11 @@ bool TryExecuteGpuFilteredResidentGroupedAgg(TcrExecRuntimeState &state, const T
                                 static_cast<int64_t>(std::llrint(hi_d)), offset_us);
                         }
                     }
-                    if (tz_ok && EnsureGpuTzdbVarcharColumn(*tz, table_hash, key_cidx, store) &&
-                        EnsureGpuTzdbFixedCompColumn(*tz, table_hash, ts_cidx, store)) {
+                    std::vector<uint32_t> need_cols = filter_cols;
+                    need_cols.push_back(key_cidx);
+                    need_cols.push_back(ts_cidx);
+                    if (tz_ok &&
+                        EnsureTzdbColumnsInGpuStoreParallel(*tz, table_hash, need_cols, store)) {
                         struct HrEmitRow {
                             std::string key;
                             bool key_null;
@@ -1407,8 +1478,10 @@ bool TryExecuteGpuFilteredResidentGroupedAgg(TcrExecRuntimeState &state, const T
         }
         if (cd_match && (cstar_pos >= 0 || dist_pos >= 0)) {
             const bool has_dist = (dist_pos >= 0);
-            if (EnsureGpuTzdbVarcharColumn(*tz, table_hash, key_cidx, store) &&
-                (!has_dist || EnsureGpuTzdbVarcharColumn(*tz, table_hash, dist_cidx, store))) {
+            std::vector<uint32_t> need_cols = filter_cols;
+            need_cols.push_back(key_cidx);
+            if (has_dist) need_cols.push_back(dist_cidx);
+            if (EnsureTzdbColumnsInGpuStoreParallel(*tz, table_hash, need_cols, store)) {
                 struct CdEmitRow {
                     std::string key;
                     bool key_null;
@@ -1549,9 +1622,11 @@ bool TryExecuteGpuFilteredResidentGroupedAgg(TcrExecRuntimeState &state, const T
             }
         }
 
+        std::vector<uint32_t> need_cols = filter_cols;
+        need_cols.push_back(key_cidx);
+        if (has_val_col) need_cols.push_back(val_cidx);
         if (hc_ok && agg_mask != 0u &&
-            EnsureGpuTzdbVarcharColumn(*tz, table_hash, key_cidx, store) &&
-            (!has_val_col || EnsureGpuTzdbFixedCompColumn(*tz, table_hash, val_cidx, store))) {
+            EnsureTzdbColumnsInGpuStoreParallel(*tz, table_hash, need_cols, store)) {
             tqex_gpu_store::ResHighCardDictAggOut res_out;
             std::memset(&res_out, 0, sizeof(res_out));
             const tqex_gpu_store::ColKey kkey{table_hash, total_rows, key_cidx, 0u};

@@ -155,6 +155,27 @@ __device__ __forceinline__ void ReadLocalDictEntrySpanDev(
     out_len = len;
 }
 
+__device__ __forceinline__ uint64_t ReadOrComputeDictHash64Dev(
+    const VarcharNativeSegDesc &seg, const uint32_t *d_idx, const uint8_t *d_bytes,
+    const uint64_t *d_dict_hash, uint32_t code) {
+    if (code == seg.empty_code) return kEmptyDistinctHash64;
+    if (d_dict_hash) {
+        const uint64_t h = d_dict_hash[seg.weights_off + code];
+        return (h != 0ULL) ? h : kEmptyDistinctHash64;
+    }
+    const uint8_t *p = nullptr;
+    uint32_t len = 0u;
+    ReadLocalDictEntrySpanDev(seg, d_idx, d_bytes, code, p, len);
+    if (!p || len == 0u) return kEmptyDistinctHash64;
+    uint64_t h = 14695981039346656037ULL;
+    for (uint32_t i = 0u; i < len; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ULL;
+    }
+    h = MixHash64Dev(h ^ static_cast<uint64_t>(len));
+    return (h != 0ULL) ? h : kEmptyDistinctHash64;
+}
+
 __device__ __forceinline__ bool VNativeDictEntryEqualsDev(
     const VarcharNativeSegDesc *segs, const uint32_t *d_idx, const uint8_t *d_bytes,
     uint32_t seg_a, uint32_t code_a, uint32_t seg_b, uint32_t code_b) {
@@ -348,10 +369,8 @@ __global__ void FusedFilterDictCountDistinctKernel(
             if (has_distinct) {
                 const uint32_t vcode = ReadLocalCodeDev(vseg, val_packed, val_valid_bits, r);
                 if (vcode == 0u || vcode >= vseg.num_entries) continue; // SQL NULL ignored
-                uint64_t h64 = (vcode == vseg.empty_code)
-                                   ? kEmptyDistinctHash64
-                                   : val_dict_hash[vseg.weights_off + vcode];
-                if (h64 == 0ULL) h64 = kEmptyDistinctHash64;
+                const uint64_t h64 =
+                    ReadOrComputeDictHash64Dev(vseg, val_idx, val_bytes, val_dict_hash, vcode);
 
                 const unsigned long long my_ref =
                     (static_cast<unsigned long long>(gid) << 44u) |
@@ -382,10 +401,8 @@ __global__ void FusedFilterDictCountDistinctKernel(
                         const uint32_t p_seg = static_cast<uint32_t>((cur >> 24u) & 0xFFFFFu);
                         const uint32_t p_code = static_cast<uint32_t>(cur & 0xFFFFFFu);
                         const VarcharNativeSegDesc &pseg = val_segs[p_seg];
-                        uint64_t p_h64 = (p_code == pseg.empty_code)
-                                             ? kEmptyDistinctHash64
-                                             : val_dict_hash[pseg.weights_off + p_code];
-                        if (p_h64 == 0ULL) p_h64 = kEmptyDistinctHash64;
+                        const uint64_t p_h64 = ReadOrComputeDictHash64Dev(
+                            pseg, val_idx, val_bytes, val_dict_hash, p_code);
                         if (p_h64 == h64 &&
                             VNativeDictEntryEqualsDev(val_segs, val_idx, val_bytes, p_seg, p_code,
                                                       seg_idx, vcode)) {
@@ -486,8 +503,32 @@ __global__ void FusedFilterDictHourCountKernel(
 }
 
 // ============================================================================
-// Kernel 3: Fused Filter Compact + High-Card LOCAL_DICT GROUP BY MIN/MAX/COUNT
+// Kernel 3: Fused Filter Count/Compact + High-Card LOCAL_DICT GROUP BY MIN/MAX/COUNT
 // ============================================================================
+
+__global__ void FilterCountSegPosKernel(FusedDictFilterDev flt,
+                                        const RgRowTile *__restrict__ tiles, uint32_t num_tiles,
+                                        uint32_t *__restrict__ d_out_count) {
+    __shared__ uint32_t s_sum[256];
+    uint32_t local = 0u;
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const RgRowTile tile = tiles[t];
+        const uint32_t seg_idx = tile.seg_idx;
+        const uint32_t r_end = tile.row_off + tile.row_cnt;
+        for (uint32_t r = tile.row_off + threadIdx.x; r < r_end; r += blockDim.x) {
+            if (RowPassesFusedFiltersDev(flt, seg_idx, r)) ++local;
+        }
+    }
+    s_sum[threadIdx.x] = local;
+    __syncthreads();
+    for (uint32_t stride = 128u; stride > 0u; stride >>= 1u) {
+        if (threadIdx.x < stride) s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u && s_sum[0] > 0u) {
+        atomicAdd(d_out_count, s_sum[0]);
+    }
+}
 
 __global__ void FilterCompactSegPosKernel(FusedDictFilterDev flt,
                                           const RgRowTile *__restrict__ tiles, uint32_t num_tiles,
@@ -604,9 +645,8 @@ __global__ void HighCardDictMinMaxInsertKernel(
             continue;
         }
 
-        uint64_t h64 = (kcode == kseg.empty_code) ? kEmptyDistinctHash64
-                                                  : key_dict_hash[kseg.weights_off + kcode];
-        if (h64 == 0ULL) h64 = kEmptyDistinctHash64;
+        const uint64_t h64 =
+            ReadOrComputeDictHash64Dev(kseg, key_idx, key_bytes, key_dict_hash, kcode);
         // seg_idx + 1 guarantees my_ref is strictly non-zero even when seg_idx == 0.
         const unsigned long long my_ref =
             (static_cast<unsigned long long>(seg_idx + 1u) << 24u) |
@@ -630,9 +670,8 @@ __global__ void HighCardDictMinMaxInsertKernel(
             const uint32_t p_seg = static_cast<uint32_t>(cur >> 24u) - 1u;
             const uint32_t p_code = static_cast<uint32_t>(cur & 0xFFFFFFu);
             const VarcharNativeSegDesc &pseg = key_segs[p_seg];
-            uint64_t p_h64 = (p_code == pseg.empty_code) ? kEmptyDistinctHash64
-                                                         : key_dict_hash[pseg.weights_off + p_code];
-            if (p_h64 == 0ULL) p_h64 = kEmptyDistinctHash64;
+            const uint64_t p_h64 =
+                ReadOrComputeDictHash64Dev(pseg, key_idx, key_bytes, key_dict_hash, p_code);
             if (p_h64 == h64 &&
                 VNativeDictEntryEqualsDev(key_segs, key_idx, key_bytes, p_seg, p_code, seg_idx,
                                           kcode)) {
@@ -987,7 +1026,7 @@ bool BuildLowCardGroupMap(const GpuVarcharNativeCompCol &kvn, const ColKey &key_
                           uint32_t max_groups, LowCardGroupMap &out, int32_t device_id,
                           hipStream_t stream) {
     if (kvn.num_segs == 0u || kvn.total_local_entries == 0ULL ||
-        kvn.total_local_entries > 65536ULL || kvn.bytes_len > (16ULL << 20u)) {
+        kvn.total_local_entries > (1ULL << 20u) || kvn.bytes_len > (64ULL << 20u)) {
         return false;
     }
     std::vector<uint32_t> h_idx(kvn.idx_count, 0u);
@@ -1128,13 +1167,13 @@ int TcrColStoreResFilteredDictGroupedCountDistinct(
         if (!ve || ve->layout != COL_VARCHAR_NATIVE_COMP || !ve->vnative) return 1;
         vvn = ve->vnative.get();
         vhash_pin = Store().GetLazyHashIndex(ve);
-        if (!AllSegsLocalDictAligned(*vvn, kvn) || !vhash_pin || !vhash_pin->d_dict_full_hash) {
+        if (!AllSegsLocalDictAligned(*vvn, kvn)) {
             return 1;
         }
         for (uint32_t s = 0u; s < vvn->num_segs; ++s) {
             if (vvn->h_segs[s].num_entries > 0xFFFFFFu) return 1;
         }
-        d_vhash = vhash_pin->d_dict_full_hash;
+        d_vhash = (vhash_pin && vhash_pin->d_dict_full_hash) ? vhash_pin->d_dict_full_hash : nullptr;
     }
 
     hipStream_t stream = nullptr;
@@ -1227,7 +1266,7 @@ int TcrColStoreResFilteredDictGroupedCountDistinct(
             return -1;
         }
         if (h_ovf != 0u) {
-            if (!has_distinct_col || ht_cap >= (1ULL << 26u)) return 1;
+            if (!has_distinct_col || ht_cap >= (1ULL << 27u)) return 1;
             ht_cap <<= 1u;
             continue;
         }
@@ -1353,10 +1392,11 @@ int TcrColStoreResFilteredHighCardDictMinMax(ColKey key_col, ColKey val_i64_col,
     if (!ke || ke->layout != COL_VARCHAR_NATIVE_COMP || !ke->vnative) return 1;
     const GpuVarcharNativeCompCol &kvn = *ke->vnative;
     std::shared_ptr<GpuVarcharHashIndex> khash_pin = Store().GetLazyHashIndex(ke);
-    if (kvn.total_rows == 0ULL || kvn.num_segs == 0u || !khash_pin ||
-        !khash_pin->d_dict_full_hash) {
+    if (kvn.total_rows == 0ULL || kvn.num_segs == 0u) {
         return 1;
     }
+    const uint64_t *d_khash =
+        (khash_pin && khash_pin->d_dict_full_hash) ? khash_pin->d_dict_full_hash : nullptr;
     for (uint32_t s = 0u; s < kvn.num_segs; ++s) {
         if (kvn.h_segs[s].encoding != TQEX_VNATIVE_SEG_LOCAL_DICT ||
             kvn.h_segs[s].num_entries > 0xFFFFFFu) {
@@ -1387,17 +1427,17 @@ int TcrColStoreResFilteredHighCardDictMinMax(ColKey key_col, ColKey val_i64_col,
     if (!BuildRgTiles(kvn, h_tiles, d_tiles, device_id, stream)) return -1;
     if (h_tiles.empty()) return 0;
 
-    // Step 1: Compact surviving (seg_idx, local_row) positions directly from compressed filters.
+    // Step 1: Two-pass exact-size compaction of surviving (seg_idx, local_row) positions directly
+    // from compressed filters so high-selectivity filters never allocate total_rows * 8B at 100M/1B.
     PooledGpuBuf d_surv_pos, d_surv_cnt;
-    if (!d_surv_pos.Alloc(static_cast<size_t>(kvn.total_rows) * sizeof(uint64_t), device_id) ||
-        !d_surv_cnt.Alloc(sizeof(uint32_t), device_id) ||
+    if (!d_surv_cnt.Alloc(sizeof(uint32_t), device_id) ||
         hipMemsetAsync(d_surv_cnt.ptr, 0, sizeof(uint32_t), stream) != hipSuccess) {
         return 1;
     }
     const unsigned fgrid = static_cast<unsigned>(std::min<size_t>(h_tiles.size(), 1024u));
-    FilterCompactSegPosKernel<<<fgrid, 256, 0, stream>>>(
+    FilterCountSegPosKernel<<<fgrid, 256, 0, stream>>>(
         pflt.dev, d_tiles.As<RgRowTile>(), static_cast<uint32_t>(h_tiles.size()),
-        d_surv_pos.As<uint64_t>(), d_surv_cnt.As<uint32_t>());
+        d_surv_cnt.As<uint32_t>());
     uint32_t surv_count = 0u;
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(&surv_count, d_surv_cnt.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
@@ -1406,6 +1446,22 @@ int TcrColStoreResFilteredHighCardDictMinMax(ColKey key_col, ColKey val_i64_col,
         return -1;
     }
     if (surv_count == 0u) return 0;
+
+    if (!d_surv_pos.Alloc(static_cast<size_t>(surv_count) * sizeof(uint64_t), device_id) ||
+        hipMemsetAsync(d_surv_cnt.ptr, 0, sizeof(uint32_t), stream) != hipSuccess) {
+        return 1;
+    }
+    FilterCompactSegPosKernel<<<fgrid, 256, 0, stream>>>(
+        pflt.dev, d_tiles.As<RgRowTile>(), static_cast<uint32_t>(h_tiles.size()),
+        d_surv_pos.As<uint64_t>(), d_surv_cnt.As<uint32_t>());
+    uint32_t written_count = 0u;
+    if (hipGetLastError() != hipSuccess ||
+        hipMemcpyAsync(&written_count, d_surv_cnt.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                       stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        return -1;
+    }
+    if (written_count != surv_count) return -1;
 
     // Step 2: Hash-insert surviving rows directly via resident d_dict_full_hash + exact bytes.
     uint64_t ht_cap = NextPow2U64(
@@ -1461,7 +1517,7 @@ int TcrColStoreResFilteredHighCardDictMinMax(ColKey key_col, ColKey val_i64_col,
             std::min<uint64_t>(4096ULL, (static_cast<uint64_t>(surv_count) + 255ULL) / 256ULL));
         HighCardDictMinMaxInsertKernel<<<sgrid, 256, 0, stream>>>(
             d_surv_pos.As<uint64_t>(), surv_count, kvn.d_segs, kvn.d_packed, kvn.d_valid_bits,
-            kvn.d_idx, kvn.d_bytes, khash_pin->d_dict_full_hash,
+            kvn.d_idx, kvn.d_bytes, d_khash,
             has_val_col ? reinterpret_cast<const int64_t *>(vflat->d_data) : nullptr,
             (has_val_col && vflat->has_null) ? vflat->d_valid : nullptr, has_val_col, agg_mask,
             d_ht_ref.As<unsigned long long>(), d_ht_min.As<int64_t>(), d_ht_max.As<int64_t>(),
@@ -1480,7 +1536,7 @@ int TcrColStoreResFilteredHighCardDictMinMax(ColKey key_col, ColKey val_i64_col,
             inserted_ok = true;
             break;
         }
-        if (ht_cap >= (1ULL << 25u)) return 1;
+        if (ht_cap >= (1ULL << 26u)) return 1;
         ht_cap <<= 1u;
     }
     if (!inserted_ok) return 1;

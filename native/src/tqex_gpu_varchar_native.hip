@@ -8401,7 +8401,7 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompCol(
     const size_t base_vram = b_segs + b_packed + b_idx + b_bytes + b_weights;
 
     std::shared_ptr<GpuVarcharHashIndex> pre_idx;
-    if (attach_hash_idx && cap_entries > 0ULL && cap_entries <= 40000000ULL) {
+    if (attach_hash_idx && cap_entries > 0ULL && cap_entries <= 500000000ULL) {
         const size_t b_dfull = Align256(static_cast<size_t>(cap_entries) * sizeof(uint64_t));
         const size_t b_dlen = Align256(static_cast<size_t>(cap_entries) * sizeof(uint16_t));
         const size_t pre_bytes = b_dfull + b_dlen;
@@ -8883,7 +8883,7 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
     const size_t base_vram = b_segs + b_packed + b_idx + b_bytes + b_weights;
 
     std::shared_ptr<GpuVarcharHashIndex> pre_idx;
-    if (attach_hash_idx && cap_entries > 0ULL && cap_entries <= 40000000ULL) {
+    if (attach_hash_idx && cap_entries > 0ULL && cap_entries <= 500000000ULL) {
         const size_t b_dfull = Align256(static_cast<size_t>(cap_entries) * sizeof(uint64_t));
         const size_t b_dlen = Align256(static_cast<size_t>(cap_entries) * sizeof(uint16_t));
         const size_t pre_bytes = b_dfull + b_dlen;

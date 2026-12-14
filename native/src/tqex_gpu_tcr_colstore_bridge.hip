@@ -1166,7 +1166,7 @@ int TcrColStoreLocalDictGroupedCount(ColKey key, tqex_tcr_fused::StringCountEmit
     if (vn.num_segs == 0u || !vn.d_local_weights || !vn.d_idx || !vn.d_bytes) {
         return 1;
     }
-    if (vn.total_local_entries > 262144ULL || vn.bytes_len > (32ULL << 20)) {
+    if (vn.total_local_entries > (1ULL << 20u) || vn.bytes_len > (64ULL << 20)) {
         return 1; // High-cardinality dict: let general GPU hash aggregation handle it.
     }
     for (uint32_t s = 0u; s < vn.num_segs; ++s) {

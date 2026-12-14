@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -967,7 +968,13 @@ bool WriteNdjsonFilesToTzdb(ClientContext &ctx, const std::string &tzdb_path,
     }
 
     const unsigned hw = std::thread::hardware_concurrency();
-    const size_t max_workers = std::max<size_t>(1u, std::min<size_t>(hw ? hw : 4u, 16u));
+    size_t max_workers = std::max<size_t>(1u, std::min<size_t>(hw ? hw : 4u, 32u));
+    if (const char *env_thr = std::getenv("TQEX_TZDB_LOAD_THREADS")) {
+        const long parsed = std::strtol(env_thr, nullptr, 10);
+        if (parsed >= 1L && parsed <= 64L) {
+            max_workers = static_cast<size_t>(parsed);
+        }
+    }
 
     struct NdjsonWorkSlice {
         size_t file_idx;

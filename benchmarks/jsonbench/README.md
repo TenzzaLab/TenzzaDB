@@ -27,6 +27,8 @@ Useful flags:
 - `--verify-oracle`: build and run DuckDB CPU Oracle for exact row-by-row parity verification.
 - `--verify-lossless-sample N`: reconstruct `N` documents via `SELECT j` and verify valid JSON (default `200`).
 - `--runs N`: number of runs per query (default `3`, matching ClickBench cold + 2 hot runs).
+- `--drop-caches`: run `sync && echo 3 | sudo tee /proc/sys/vm/drop_caches` before each query for official cold OS-cache runs.
+- `--machine STR` / `--dataset-size N`: populate official ClickBench JSON submission metadata.
 
 ## Reference Results (10M Real Bluesky NDJSON on 1x NVIDIA V100 32GB)
 
@@ -36,11 +38,47 @@ Dataset: 9,999,997 real Bluesky NDJSON documents (4.86 GB raw JSON). All timings
 |---|---:|---:|---:|
 | Load Time | 10.44 s | **5.82 s** | **1.79x faster load** |
 | On-Disk Size | 5.020 GB | **1.055 GB** | **4.76x smaller** |
-| Q1 (`GROUP BY $.commit.collection`) | 641.0 ms | **2.48 ms** (cold 22.2 ms) | **258x** |
-| Q2 (`COUNT(DISTINCT $.did)` filtered) | 2,821.0 ms | **12.03 ms** (cold 84.2 ms) | **235x** |
-| Q3 (`hour(TO_TIMESTAMP($.time_us/1e6))`) | 2,494.1 ms | **5.38 ms** (cold 26.4 ms) | **463x** |
-| Q4 (`MIN($.time_us)` top-3 users) | 1,752.7 ms | **5.18 ms** (cold 9.6 ms) | **338x** |
-| Q5 (`date_diff('milliseconds', MIN, MAX)` top-3) | 1,753.2 ms | **6.30 ms** (cold 8.3 ms) | **278x** |
-| **5-Query Hot Total (Best of Hot Runs)** | **9,462.0 ms** | **31.37 ms** (cold 150.7 ms) | **302x** |
+| Q1 (`GROUP BY $.commit.collection`) | 688.4 ms | **1.74 ms** (cold 38.7 ms) | **396x** |
+| Q2 (`COUNT(DISTINCT $.did)` filtered) | 2,706.6 ms | **12.41 ms** (cold 125.0 ms) | **218x** |
+| Q3 (`hour(TO_TIMESTAMP($.time_us/1e6))`) | 2,344.4 ms | **4.19 ms** (cold 30.7 ms) | **560x** |
+| Q4 (`MIN($.time_us)` top-3 users) | 1,789.8 ms | **5.21 ms** (cold 14.9 ms) | **344x** |
+| Q5 (`date_diff('milliseconds', MIN, MAX)` top-3) | 1,898.8 ms | **6.00 ms** (cold 6.6 ms) | **316x** |
+| **5-Query Hot Total (Best of Hot Runs)** | **9,428.0 ms** | **29.54 ms** (cold 215.9 ms) | **319x** |
+
+## 100M Scale Verification (99,999,970 Rows, 832 Row Groups, 1x NVIDIA V100 32GB)
+
+| Metric / Query | TenzzaDB GPU (`mode=auto`) | TenzzaDB GPU (`mode=tqex-gpu` strict) |
+|---|---:|---:|
+| Load Time (32 threads) | **37.28 s** | **37.28 s** |
+| On-Disk Size (`.tzdb` + `.duckdb`) | **10.621 GB** | **10.621 GB** |
+| Q1 | **2.02 ms** | **4.35 ms** |
+| Q2 | **118.37 ms** | **108.75 ms** |
+| Q3 | **17.35 ms** | **14.18 ms** |
+| Q4 | **50.91 ms** | **42.38 ms** |
+| Q5 | **48.62 ms** | **50.41 ms** |
+| **5-Query Hot Total (Best of Hot Runs)** | **237.28 ms** | **220.07 ms** |
+
+## Official Cloud GPU Submission Runbook (10M / 100M / 1B)
+
+On an AWS `us-east-1` GPU instance (e.g., `g5.8xlarge` / `g6.8xlarge` for 10M+100M, or `A100-80GB` / `H100-80GB` with >= 1 TB NVMe for 1B), download official shards directly from S3 at GB/s and run with `--drop-caches`:
+
+```bash
+# 100M official shards (files 0001..0100; ~13.5 GB compressed)
+mkdir -p ~/data/bluesky_100m
+seq -f "https://clickhouse-public-datasets.s3.amazonaws.com/bluesky/file_%04g.json.gz" 1 100 | \
+  xargs -P 16 -I {} curl -sS -O --output-dir ~/data/bluesky_100m {}
+
+# Run full official JSONBench ingest + 3x query benchmark with OS drop_caches
+./benchmarks/jsonbench/benchmark.sh \
+  --input ~/data/bluesky_100m \
+  --work-dir /nvme/tenzzadb_100m \
+  --mode auto \
+  --device cuda:0 \
+  --runs 3 \
+  --drop-caches \
+  --dataset-size 100000000 \
+  --machine "g5.8xlarge, 1000gib gp3" \
+  --output-json /nvme/tenzzadb_100m/results_100m.json
+```
 
 All 5 queries match DuckDB 1.3.0 Oracle row-for-row with 0 CPU fallbacks and 100% lossless JSON document reconstruction.

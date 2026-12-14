@@ -13,10 +13,13 @@ Follows ClickHouse/ClickBench/json benchmark rules strictly:
 from __future__ import annotations
 
 import argparse
+from datetime import date
 import glob
 import json
 import os
 from pathlib import Path
+import platform
+import subprocess
 import sys
 import time
 from typing import Any
@@ -114,6 +117,22 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional path to write ClickBench JSONBench results JSON.",
     )
+    parser.add_argument(
+        "--machine",
+        default=None,
+        help="Machine label for ClickBench JSON report (e.g. 'g5.8xlarge, 1000gib gp3').",
+    )
+    parser.add_argument(
+        "--dataset-size",
+        type=int,
+        default=None,
+        help="Nominal JSONBench dataset scale (1000000, 10000000, 100000000, or 1000000000).",
+    )
+    parser.add_argument(
+        "--drop-caches",
+        action="store_true",
+        help="Run 'sync && echo 3 | sudo tee /proc/sys/vm/drop_caches' before each query (Linux root/sudo).",
+    )
     args = parser.parse_args(argv)
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
@@ -186,14 +205,17 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[ORACLE] Q{qi}: runs_s={q_runs} rows={len(rows)}", flush=True)
         oc.close()
 
-    if args.verify_lossless_sample > 0:
-        with tqex.connect(
-            db_path,
-            mode="auto",
-            device=args.device,
-            read_only=True,
-            extension_path=args.extension,
-        ) as vcon:
+    num_loaded_docs = 0
+    with tqex.connect(
+        db_path,
+        mode="auto",
+        device=args.device,
+        read_only=True,
+        extension_path=args.extension,
+    ) as vcon:
+        row_cnt = vcon.execute("SELECT COUNT(*) FROM bluesky").fetchone()
+        num_loaded_docs = int(row_cnt[0]) if row_cnt else 0
+        if args.verify_lossless_sample > 0:
             sample_rows = vcon.execute(
                 f"SELECT j FROM bluesky LIMIT {int(args.verify_lossless_sample)}"
             ).fetchall()
@@ -202,7 +224,8 @@ def main(argv: list[str] | None = None) -> int:
                     continue
                 json.loads(doc_str)
             print(
-                f"[LOSSLESS] Verified {len(sample_rows)} reconstructed JSON documents via SELECT j",
+                f"[LOSSLESS] Verified {len(sample_rows)} reconstructed JSON documents via SELECT j "
+                f"(num_loaded_documents={num_loaded_docs})",
                 flush=True,
             )
 
@@ -217,6 +240,11 @@ def main(argv: list[str] | None = None) -> int:
         con.execute("SET tqex_execution_cache=false")
 
         for qi, sql in enumerate(queries, start=1):
+            if args.drop_caches:
+                subprocess.run(
+                    ["bash", "-c", "sync && echo 3 | sudo tee /proc/sys/vm/drop_caches >/dev/null"],
+                    check=True,
+                )
             q_runs = []
             rows = []
             for _ in range(args.runs):
@@ -238,7 +266,14 @@ def main(argv: list[str] | None = None) -> int:
             )
 
     template = json.loads((BENCH_DIR / "template.json").read_text(encoding="utf-8"))
+    template["date"] = date.today().isoformat()
+    template["os"] = f"{platform.system()} {platform.release()}"
+    if args.machine:
+        template["machine"] = args.machine
+    template["dataset_size"] = int(args.dataset_size) if args.dataset_size else num_loaded_docs
+    template["num_loaded_documents"] = int(num_loaded_docs)
     template["load_time"] = round(load_time_s, 3)
+    template["total_size"] = int(data_size)
     template["data_size"] = int(data_size)
     template["result"] = results_matrix
     if args.verify_oracle:

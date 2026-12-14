@@ -1,5 +1,7 @@
 {
   "system": "TenzzaDB",
+  "version": "0.1.0",
+  "os": "Ubuntu 24.04",
   "date": "2026-12-14",
   "machine": "GPU",
   "cluster_size": 1,
@@ -13,7 +15,10 @@
   ],
   "retains_structure": "yes",
   "tuned": "no",
+  "dataset_size": 10000000,
+  "num_loaded_documents": 0,
   "load_time": 0.0,
+  "total_size": 0,
   "data_size": 0,
   "result": []
 }
