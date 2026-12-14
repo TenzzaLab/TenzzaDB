@@ -6400,15 +6400,19 @@ bool DecompressTzdbOuterCpu(uint8_t outer_codec, const uint8_t *src, uint32_t sr
         return true;
     }
 
-    const TqexTzdbCodecAPI *api = NativeAggregateBackend::TzdbCodecAPI();
-    if (outer_codec != TQEX_CODEC_ZSTD && api && api->cpu_decompress_outer) {
-        const int32_t rc =
-            api->cpu_decompress_outer(outer_codec, src, src_bytes, dst, expected_uncompressed_bytes);
-        if (rc != TQEX_CODEC_OK) {
-            err = "tqex_cpu_tzdb_decompress_outer_v1 failed with status " + std::to_string(rc);
-            return false;
+    if (outer_codec != TQEX_CODEC_ZSTD && outer_codec != TQEX_CODEC_LZ4_RAW) {
+        const TqexTzdbCodecAPI *api = NativeAggregateBackend::IsFastScanReadyNow()
+                                          ? NativeAggregateBackend::TzdbCodecAPI()
+                                          : nullptr;
+        if (api && api->cpu_decompress_outer) {
+            const int32_t rc = api->cpu_decompress_outer(outer_codec, src, src_bytes, dst,
+                                                         expected_uncompressed_bytes);
+            if (rc != TQEX_CODEC_OK) {
+                err = "tqex_cpu_tzdb_decompress_outer_v1 failed with status " + std::to_string(rc);
+                return false;
+            }
+            return true;
         }
-        return true;
     }
 
     // Self-contained fallback when shared library is absent.
@@ -6533,7 +6537,9 @@ bool DecodeTzdbFixedChunkCpu(const TzdbChunkDesc &chunk, const TzdbColSchema &sc
         eff_src = zstd_inner.data();
     }
 
-    const TqexTzdbCodecAPI *api = NativeAggregateBackend::TzdbCodecAPI();
+    const TqexTzdbCodecAPI *api = NativeAggregateBackend::IsFastScanReadyNow()
+                                      ? NativeAggregateBackend::TzdbCodecAPI()
+                                      : nullptr;
     int32_t rc = TQEX_CODEC_OK;
     if (api && api->cpu_decode_fixed_chunk) {
         rc = api->cpu_decode_fixed_chunk(&d, eff_src, dst_values, dst_valid_bits);
@@ -6589,7 +6595,9 @@ bool DecodeTzdbVarcharChunkCpu(const TzdbChunkDesc &chunk, const uint8_t *src_by
         eff_src = zstd_inner.data();
     }
 
-    const TqexTzdbCodecAPI *api = NativeAggregateBackend::TzdbCodecAPI();
+    const TqexTzdbCodecAPI *api = NativeAggregateBackend::IsFastScanReadyNow()
+                                      ? NativeAggregateBackend::TzdbCodecAPI()
+                                      : nullptr;
     auto call_decode = [&](size_t &total_out) -> int32_t {
         if (api && api->cpu_decode_varchar_chunk) {
             return api->cpu_decode_varchar_chunk(

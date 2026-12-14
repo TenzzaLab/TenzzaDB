@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Top-level ReadNativeData dispatcher, ungrouped/linear/join paths.
 #include "runtime/exec_internal.hpp"
+#include "storage/tzdb_cpu_exec.hpp"
 #ifdef TQEX_PACKED_VARCHAR_130
 #include "runtime/legacy_scans/gpu_column_store_loader_internal.hpp"
 #include "duckdb/common/bitpacking.hpp"
@@ -1282,6 +1283,13 @@ SourceResultType ExecuteNativeReadData(ExecutionContext &context, DataChunk &chu
                                        const shared_ptr<TqexClientContextState> &hook_state) {
     auto &state = input.global_state.Cast<TqexExecutionSourceState>();
     try {
+        if (native_plan->cpu_small_tzdb_eligible) {
+            SourceResultType cpu_res = SourceResultType::FINISHED;
+            if (!TryExecuteSmallTzdbOnCpu(context, *native_plan, chunk, state, cpu_res)) {
+                throw InternalException("compressed-domain CPU .tzdb execution failed");
+            }
+            return cpu_res;
+        }
         if (native_plan->kind == NativePlanKind::STAGE_GRAPH &&
             native_plan->stage_graph &&
             native_plan->stage_graph->Budget().max_final_rows >

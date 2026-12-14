@@ -58,9 +58,14 @@ bool TryResIntDistinctScan(ExecutionContext &ctx, const NativePlan &p,
         }
     }
 
+    if (!TqexGpuStoreEnabled()) {
+        return false;
+    }
     const tqex_gpu_store::GpuColumnStoreAPI *store =
-        p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-    if (!store || !store->res_fixed_grouped_distinct_i64 || !TqexGpuStoreEnabled()) {
+        NativeAggregateBackend::IsFastScanReadyNow()
+            ? p.aggregate_backend.Metadata()->GpuColumnStoreAPI()
+            : nullptr;
+    if (store && !store->res_fixed_grouped_distinct_i64) {
         return false;
     }
 
@@ -107,7 +112,6 @@ bool TryResIntDistinctScan(ExecutionContext &ctx, const NativePlan &p,
     }
 
     const uint64_t th = TqexGpuTableHash(dt);
-    p.aggregate_backend.Wait();
 
     std::vector<GpuFixedCompColSpec> fixed_cols;
     fixed_cols.reserve(4u);
@@ -121,6 +125,13 @@ bool TryResIntDistinctScan(ExecutionContext &ctx, const NativePlan &p,
     }
     if (!EnsureGpuFixedCompColumns(ctx.client, dt, th, total_rows, fixed_cols, store)) {
         return false;
+    }
+    p.aggregate_backend.Wait();
+    if (!store) {
+        store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
+        if (!store || !store->res_fixed_grouped_distinct_i64) {
+            return false;
+        }
     }
 
     const uint32_t key_col = static_cast<uint32_t>(key_si.GetPrimaryIndex());
@@ -201,9 +212,14 @@ bool TryResPairHeavyScan(ExecutionContext &ctx, const NativePlan &p,
         }
     }
 
+    if (!TqexGpuStoreEnabled()) {
+        return false;
+    }
     const tqex_gpu_store::GpuColumnStoreAPI *store =
-        p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-    if (!store || !store->res_pair_heavy_agg || !TqexGpuStoreEnabled()) {
+        NativeAggregateBackend::IsFastScanReadyNow()
+            ? p.aggregate_backend.Metadata()->GpuColumnStoreAPI()
+            : nullptr;
+    if (store && !store->res_pair_heavy_agg) {
         return false;
     }
 
@@ -257,7 +273,6 @@ bool TryResPairHeavyScan(ExecutionContext &ctx, const NativePlan &p,
     }
 
     const uint64_t th = TqexGpuTableHash(dt);
-    p.aggregate_backend.Wait();
 
     std::vector<GpuFixedCompColSpec> fixed_cols;
     fixed_cols.reserve(4u);
@@ -277,6 +292,13 @@ bool TryResPairHeavyScan(ExecutionContext &ctx, const NativePlan &p,
         }
     } else {
         if (!EnsureGpuFixedCompColumns(ctx.client, dt, th, total_rows, fixed_cols, store)) {
+            return false;
+        }
+    }
+    p.aggregate_backend.Wait();
+    if (!store) {
+        store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
+        if (!store || !store->res_pair_heavy_agg) {
             return false;
         }
     }

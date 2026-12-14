@@ -506,6 +506,11 @@ bool IsUnfilteredStorageMinMaxShape(const NativePlan &plan,
     for (size_t i = 0; i < plan.aggregates.size(); ++i) {
         const auto &agg = plan.aggregates[i];
         const auto k = agg.backend_spec.kind;
+        if (k == TQEX_AGGREGATE_KIND_COUNT_STAR &&
+            agg.result_type == LogicalType::BIGINT &&
+            !agg.string_distinct && !agg.decimal_product_sum) {
+            continue;
+        }
         const auto tid = agg.input_type.id();
         if ((k != TQEX_AGGREGATE_KIND_MIN && k != TQEX_AGGREGATE_KIND_MAX) ||
             agg.string_distinct || agg.decimal_product_sum ||
@@ -1284,6 +1289,14 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
         plan.kind != NativePlanKind::STAGE_GRAPH) {
         return TqexSupportDecision(true, TqexSupportCode::SUPPORTED,
                                    "native plan has no external runtime dependency");
+    }
+    if (plan.storage_metadata_only) {
+        return TqexSupportDecision(true, TqexSupportCode::SUPPORTED,
+                                   "storage metadata COUNT(*)/MIN/MAX requires no GPU runtime");
+    }
+    if (plan.cpu_small_tzdb_eligible) {
+        return TqexSupportDecision(true, TqexSupportCode::SUPPORTED,
+                                   "small/pruned .tzdb query executes via compressed-domain parallel CPU path");
     }
     vector<int32_t> device_candidates;
     if (device == "auto") {
@@ -2208,6 +2221,31 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                   selected_device
             : "LibTorch native batch runtime prepared on " + selected_device,
         "PROJECTION/AGGREGATE/GET");
+}
+
+namespace exec_detail {
+bool TryGetUngroupedMinMaxStorageValues(ClientContext &context, const NativePlan &plan,
+                                        vector<Value> &values);
+}
+
+bool IsCleanStorageMetadataOnlyPlan(ClientContext &context, const NativePlan &plan) {
+    if (plan.kind == NativePlanKind::CONSTANT_ROW ||
+        plan.kind == NativePlanKind::EMPTY_RESULT) {
+        return true;
+    }
+    if (!plan.scan || !plan.scan->bind_data || plan.scan->function.name != "seq_scan") {
+        return false;
+    }
+    auto &tbl = plan.scan->bind_data->Cast<TableScanBindData>().table;
+    if (!tbl.IsDuckTable() ||
+        !IsTableCleanForGpuResidentCache(context, tbl.Cast<DuckTableEntry>())) {
+        return false;
+    }
+    if (!IsUnfilteredStorageMinMaxShape(plan, false)) {
+        return false;
+    }
+    vector<Value> probe_values;
+    return exec_detail::TryGetUngroupedMinMaxStorageValues(context, plan, probe_values);
 }
 
 bool CanPrepareNativePlanFastOnlyOnGpu(ClientContext &context, const NativePlan &plan,

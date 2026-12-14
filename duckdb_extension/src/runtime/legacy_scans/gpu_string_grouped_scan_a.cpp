@@ -1588,8 +1588,7 @@ bool TryGpuStringGroupedScan(ExecutionContext &ctx, const NativePlan &p,
         return false;
     }
 
-    const tqex_gpu_store::GpuColumnStoreAPI *store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-    if (!store || !TqexGpuStoreEnabled()) return false;
+    if (!TqexGpuStoreEnabled()) return false;
 
     auto &entry = p.scan->bind_data->Cast<TableScanBindData>().table;
     if (!entry.IsDuckTable()) return false;
@@ -1598,6 +1597,66 @@ bool TryGpuStringGroupedScan(ExecutionContext &ctx, const NativePlan &p,
 
     const uint64_t total_rows = TqexGetTableTotalRows(ctx.client, dt);
     if (total_rows == 0ULL || total_rows > 0xFFFFFFFEULL) return false;
+
+    // Cold in-query overlap: when GPU init has not completed yet and this table has a `.tzdb`
+    // companion file, pre-read primary key/filter columns from NVMe + decompress Zstd on CPU
+    // in parallel with background ROCm/CUDA driver init before waiting on GpuColumnStoreAPI().
+    if (!NativeAggregateBackend::IsFastScanReadyNow() &&
+        NativeAggregateBackend::HasFastGpuDeviceNode() &&
+        FindTzdbForDuckTable(ctx.client, dt)) {
+        const NativeScanSpec &scan = *p.scan;
+        std::vector<GpuFixedCompColSpec> pref_fixed;
+        std::vector<StorageIndex> pref_str;
+        std::unordered_set<uint32_t> seen_cidx;
+        auto add_slot = [&](idx_t slot) {
+            if (slot >= scan.column_ids.size() || slot >= scan.output_types.size() ||
+                scan.column_ids[slot].IsVirtualColumn()) {
+                return;
+            }
+            const StorageIndex si = ResolveLateFetchStorageIndex(dt, scan.column_ids[slot]);
+            const uint32_t ci = static_cast<uint32_t>(si.GetPrimaryIndex());
+            if (!seen_cidx.insert(ci).second) return;
+            const LogicalType &lt = scan.output_types[slot];
+            if (lt.id() == LogicalTypeId::VARCHAR) {
+                pref_str.push_back(si);
+            } else if (lt.id() == LogicalTypeId::TINYINT || lt.id() == LogicalTypeId::SMALLINT ||
+                       lt.id() == LogicalTypeId::INTEGER || lt.id() == LogicalTypeId::BIGINT ||
+                       lt.id() == LogicalTypeId::DATE || lt.id() == LogicalTypeId::TIMESTAMP ||
+                       lt.id() == LogicalTypeId::TIMESTAMP_TZ) {
+                pref_fixed.push_back(GpuFixedCompColSpec(si, lt));
+            }
+        };
+        if (p.grouped_keys.empty()) {
+            add_slot(p.grouped_group_key_input_index);
+        } else {
+            for (size_t k = 0u; k < p.grouped_keys.size(); ++k) {
+                add_slot(p.grouped_keys[k].runtime_source_index);
+            }
+        }
+        for (size_t a = 0u; a < p.grouped_aggregates.size(); ++a) {
+            if (p.grouped_aggregates[a].backend_spec.kind ==
+                    TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT &&
+                p.grouped_aggregates[a].backend_spec.input_index >= 0) {
+                add_slot(static_cast<idx_t>(p.grouped_aggregates[a].backend_spec.input_index));
+            }
+        }
+        for (size_t f = 0u; f < p.string_filters.size(); ++f) {
+            const auto &sf = p.string_filters[f];
+            if ((sf.kind == TQEX_STRING_PREDICATE_NE && sf.negate == 0 && sf.literal.empty()) ||
+                (sf.kind == TQEX_STRING_PREDICATE_LIKE && sf.negate == 0)) {
+                add_slot(sf.input_index);
+            }
+        }
+        if (pref_fixed.size() + pref_str.size() > 0u &&
+            pref_fixed.size() + pref_str.size() <= 4u) {
+            const uint64_t th = TqexGpuTableHash(dt);
+            (void)EnsureGpuMixedCompColumns(ctx.client, dt, th, total_rows, pref_fixed, pref_str,
+                                            nullptr);
+        }
+    }
+
+    const tqex_gpu_store::GpuColumnStoreAPI *store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
+    if (!store) return false;
 
     // 1. LIKE/NOT LIKE filtered string-key grouped aggregation
     if (TryGpuContainsGrouped(ctx, p, state, out, dt, total_rows, store)) {

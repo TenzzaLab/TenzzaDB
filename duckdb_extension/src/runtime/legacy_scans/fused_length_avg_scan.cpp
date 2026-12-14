@@ -103,12 +103,14 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p,
         }
         if (filters_ok) {
             auto &dt = bind.table.Cast<DuckTableEntry>();
-            const auto *store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
             const uint64_t total_rows = TqexGetTableTotalRows(ctx.client, dt);
             const unsigned win = static_cast<unsigned>(p.grouped_limit + p.grouped_offset);
+            const auto *store = NativeAggregateBackend::IsFastScanReadyNow()
+                                    ? p.aggregate_backend.Metadata()->GpuColumnStoreAPI()
+                                    : nullptr;
             const bool has_len_avg_op =
-                store && (store->res_fixed_len_avg_topn_v2 != nullptr ||
-                          (byte_length && store->res_fixed_len_avg_topn != nullptr));
+                (store == nullptr) || (store->res_fixed_len_avg_topn_v2 != nullptr ||
+                                       (byte_length && store->res_fixed_len_avg_topn != nullptr));
             if (has_len_avg_op && win > 0u && total_rows > 0 && TqexGpuStoreEnabled() &&
                 TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
                 const StorageIndex key_si =
@@ -118,7 +120,6 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p,
                 const uint32_t key_cidx = static_cast<uint32_t>(key_si.GetPrimaryIndex());
                 const uint32_t str_cidx = static_cast<uint32_t>(str_si.GetPrimaryIndex());
                 const uint64_t th = TqexGpuTableHash(dt);
-                p.aggregate_backend.Wait();
 
                 auto emit_len_avg_rows = [&](const std::vector<tqex_gpu_store::FixedLenAvgRow> &res_rows,
                                              unsigned res_n, const char *trace_tag) {
@@ -156,7 +157,8 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p,
                 // disk!), and for any non-ASCII RG when UTF-8 char length is requested, read
                 // dict_bytes ONLY for that RG and count UTF-8 codepoints once per unique dict entry.
                 const bool full_str_resident =
-                    (store->has_col({th, total_rows, str_cidx, 0u}) != tqex_gpu_store::COL_ABSENT);
+                    (store != nullptr &&
+                     store->has_col({th, total_rows, str_cidx, 0u}) != tqex_gpu_store::COL_ABSENT);
                 if (!full_str_resident) {
                     if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx.client, dt)) {
                         if (str_cidx < tz->num_cols() && key_cidx < tz->num_cols()) {
@@ -166,7 +168,8 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p,
                                 (byte_length ? 0x40000000u : 0x60000000u) | str_cidx;
 
                             // Hot hit 1: compact u16 length buffer already in GpuColumnStore.
-                            if (store->has_col({th, total_rows, len_u16_cidx, 0u}) ==
+                            if (store != nullptr &&
+                                store->has_col({th, total_rows, len_u16_cidx, 0u}) ==
                                     tqex_gpu_store::COL_VARCHAR_FLAT &&
                                 EnsureGpuFixedCompColumn(ctx.client, dt, th, total_rows, key_si,
                                                          key_type, store)) {
@@ -264,7 +267,8 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p,
                             };
 
                             // Hot hit 2: compact i32 length buffer already in GpuColumnStore.
-                            if (store->has_col({th, total_rows, len_i32_cidx, 0u}) ==
+                            if (store != nullptr &&
+                                store->has_col({th, total_rows, len_i32_cidx, 0u}) ==
                                     tqex_gpu_store::COL_FIXED &&
                                 EnsureGpuFixedCompColumn(ctx.client, dt, th, total_rows, key_si,
                                                          key_type, store) &&
@@ -298,13 +302,18 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p,
                                     524288ULL;
 
                             const bool can_u16 =
-                                key_is_dense && (store->upload_varchar_flat != nullptr);
+                                key_is_dense &&
+                                (store == nullptr || store->upload_varchar_flat != nullptr);
                             const bool can_i32 =
-                                !can_u16 && (store->upload_fixed != nullptr) &&
-                                (store->res_grouped_fixed_multi_agg != nullptr);
+                                !can_u16 &&
+                                (store == nullptr || (store->upload_fixed != nullptr &&
+                                                      store->res_grouped_fixed_multi_agg != nullptr));
 
                             if (can_u16 || can_i32) {
-                                // Overlap substream length read with key column GPU upload!
+                                // Overlap substream length read + key column pre-read with async GPU init!
+                                if (!store) {
+                                    NativeAggregateBackend::KickoffAsyncWarmFastScan(0);
+                                }
                                 std::vector<TzdbVarcharRgLenCodes> rg_lencodes;
                                 bool used_substream = false;
                                 std::string lerr;
@@ -322,8 +331,17 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p,
                                     str_cidx, nullptr, 0u, rg_lencodes, used_substream, lerr,
                                     nullptr, /*utf8_char_lengths=*/!byte_length);
                                 key_thr.join();
+                                p.aggregate_backend.Wait();
+                                if (!store) store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
+                                const bool store_ready_sub =
+                                    store != nullptr &&
+                                    ((can_u16 && store->upload_varchar_flat != nullptr &&
+                                      (store->res_fixed_len_avg_topn_v2 != nullptr ||
+                                       (byte_length && store->res_fixed_len_avg_topn != nullptr))) ||
+                                     (can_i32 && store->upload_fixed != nullptr &&
+                                      store->res_grouped_fixed_multi_agg != nullptr));
 
-                                if (len_read_ok && used_substream && key_ok &&
+                                if (store_ready_sub && len_read_ok && used_substream && key_ok &&
                                     rg_lencodes.size() == static_cast<size_t>(n_rgs)) {
                                     const size_t hw = static_cast<size_t>(std::max<idx_t>(
                                         1, TaskScheduler::GetScheduler(ctx.client)
@@ -500,6 +518,10 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p,
                 str_cols.push_back(str_si);
                 if (EnsureGpuMixedCompColumns(ctx.client, dt, th, total_rows, fixed_cols, str_cols,
                                               store)) {
+                    p.aggregate_backend.Wait();
+                    if (!store) store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
+                    if (store && (store->res_fixed_len_avg_topn_v2 != nullptr ||
+                                  (byte_length && store->res_fixed_len_avg_topn != nullptr))) {
                     std::vector<tqex_gpu_store::FixedLenAvgRow> res_rows(win);
                     unsigned res_n = 0;
                     const int res_rc =
@@ -515,6 +537,7 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p,
                     if (res_rc == 0) {
                         emit_len_avg_rows(res_rows, res_n, "full_varchar");
                         return true;
+                    }
                     }
                 }
             }

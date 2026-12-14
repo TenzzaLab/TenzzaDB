@@ -370,6 +370,8 @@ struct NativePlan {
     bool numeric_pair_count_window_capable = false;
     bool multi_key_count_once_capable = false;
     bool temporal_minute_count_capable = false;
+    bool storage_metadata_only = false;
+    bool cpu_small_tzdb_eligible = false;
     vector<idx_t> ordered_output_sources;
     vector<NativeOrderedSortKeySpec> ordered_sort_keys;
     bool ordered_persistent_topn_eligible = false;
@@ -471,6 +473,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
 // Returns true iff `plan` can be prepared and executed on GPU using ONLY
 // libtqex_rocm_fast.so (or zero external backend for CONSTANT_ROW / EMPTY_RESULT),
 // without ever loading libtqex_libtorch.so.
+bool IsCleanStorageMetadataOnlyPlan(ClientContext &context, const NativePlan &plan);
 bool CanPrepareNativePlanFastOnlyOnGpu(ClientContext &context, const NativePlan &plan,
                                        TqexExecutionMode mode, const string &device,
                                        TqexFusionPolicy fusion_policy);

@@ -17,6 +17,8 @@ import sys
 import time
 import urllib.error
 import urllib.request
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 from typing import Any
 
 import duckdb
@@ -805,7 +807,7 @@ def _http_request(
     url = f"http://127.0.0.1:{port}{path}"
     req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             return int(resp.status), hdrs, resp.read()
     except urllib.error.HTTPError as exc:
@@ -1028,3 +1030,130 @@ def test_two_state_health_readiness_lifecycle(tmp_path: pathlib.Path, server_bac
         assert chk.returncode != 0, "./check must fail closed on HTTP 503"
     finally:
         _run_script("stop", corrupt_dir, corrupt_env, check=False)
+
+
+def test_cpp_server_lazy_gpu_startup_and_metadata_bypass(tmp_path: pathlib.Path):
+    """Verify honest lazy GPU initialization on tenzza_http_server:
+    /health opens DB and executes SELECT 1 without loading GPU runtime,
+    storage metadata-only queries (COUNT(*), MIN/MAX) on .tzdb stay GPU-free,
+    and the first GPU query lazily initializes libtqex_rocm_fast.so with zero LibTorch.
+    """
+    cpp_bin = PROJECT_ROOT / "native" / "server" / "build" / "tenzza_http_server"
+    if not cpp_bin.is_file():
+        pytest.skip(f"tenzza_http_server not built at {cpp_bin}")
+
+    import tqex
+
+    workdir = tmp_path / "lazy_tzdb"
+    workdir.mkdir(parents=True, exist_ok=True)
+    ref_db = workdir / "ref.db"
+    shell_db = workdir / "hits.db"
+    tzdb_path = workdir / "events.tzdb"
+
+    ref_con = tqex.connect(str(ref_db), mode="duckdb", cpu_threads=TEST_DUCKDB_THREADS)
+    try:
+        ref_con.execute(
+            "CREATE TABLE events AS SELECT CAST(i AS BIGINT) AS id, CAST(i % 16 AS INTEGER) AS grp "
+            "FROM range(50000) t(i)"
+        )
+        ref_con.execute(
+            "SELECT * FROM tqex_write_tzdb(?, 'events', 'SELECT * FROM events', 'auto')",
+            [str(tzdb_path)],
+        ).fetchall()
+    finally:
+        ref_con.close()
+
+    shell_con = duckdb.connect(str(shell_db), config={"threads": str(TEST_DUCKDB_THREADS)})
+    try:
+        shell_con.execute("CREATE TABLE events (id BIGINT, grp INTEGER); CHECKPOINT;")
+    finally:
+        shell_con.close()
+
+    port = _pick_free_port()
+    env = os.environ.copy()
+    env["BENCH_TQEX_HOST"] = "127.0.0.1"
+    env["BENCH_TQEX_PORT"] = str(port)
+    env["BENCH_TQEX_DB"] = str(shell_db)
+    env["BENCH_TQEX_PIDFILE"] = str(workdir / "server.pid")
+    env["BENCH_TQEX_LOGFILE"] = str(workdir / "server.log")
+    env["BENCH_TQEX_SERVER"] = "cpp"
+    env["TQEX_PYTHON"] = sys.executable
+    env["TQEX_PROJECT_ROOT"] = str(PROJECT_ROOT)
+    env["TENZZA_PROJECT_ROOT"] = str(PROJECT_ROOT)
+    env["TQEX_CLICKBENCH_TRACE_STATUS"] = "0"
+    env["TENZZA_TRACE_STATUS"] = "0"
+    env["BENCH_TQEX_TRACE_STATUS"] = "0"
+    env.pop("BENCH_TQEX_EAGER_WARMUP", None)
+    env.pop("TENZZA_EAGER_GPU_WARMUP", None)
+    env.pop("TQEX_QUERY_DUMP_JSON", None)
+
+    def _run_script(name: str, *, stdin_sql: str | None = None, check: bool = True):
+        return subprocess.run(
+            [str(CLICKBENCH_DIR / name)],
+            input=stdin_sql,
+            cwd=str(workdir),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=check,
+            timeout=60,
+        )
+
+    def _read_maps(pid: int) -> str:
+        return pathlib.Path(f"/proc/{pid}/maps").read_text(encoding="utf-8", errors="replace")
+
+    try:
+        _run_script("start")
+        _wait_check(env, workdir)
+        pid = int((workdir / "server.pid").read_text(encoding="utf-8").strip())
+
+        code, _, body = _http_request(port, "GET", "/status")
+        assert code == 200
+        st = json.loads(body.decode("utf-8"))
+        assert st["db_open"] is True
+        assert st.get("server") == "cpp"
+
+        maps_after_health = _read_maps(pid)
+        assert "libtqex_rocm_fast.so" not in maps_after_health, (
+            "GPU runtime must stay lazily unloaded during /health startup"
+        )
+        assert "libtorch" not in maps_after_health.lower()
+
+        # Metadata-only queries on .tzdb should execute cleanly without loading GPU runtime.
+        q_cnt = _run_script("query", stdin_sql="SELECT COUNT(*) FROM events;\n")
+        assert q_cnt.stdout.strip() == "50000"
+        q_mm = _run_script("query", stdin_sql="SELECT MIN(id), MAX(id) FROM events;\n")
+        assert q_mm.stdout.strip() == "0\t49999"
+
+        maps_after_meta = _read_maps(pid)
+        assert "libtqex_rocm_fast.so" not in maps_after_meta, (
+            "Metadata-only COUNT(*)/MIN/MAX on .tzdb must not load GPU runtime"
+        )
+
+        # Small .tzdb ungrouped aggregate is cost-routed to the compressed-domain CPU executor
+        # without loading GPU runtime (zero dlopen / HSA / CUDA init cost).
+        q_sum = _run_script("query", stdin_sql="SELECT SUM(id) FROM events;\n")
+        assert q_sum.stdout.strip() == str(50000 * 49999 // 2)
+
+        maps_after_cpu_small = _read_maps(pid)
+        assert "libtqex_rocm_fast.so" not in maps_after_cpu_small, (
+            "Small .tzdb CPU-routed SUM(id) must not load GPU runtime"
+        )
+        assert "libtorch" not in maps_after_cpu_small.lower()
+
+        # First GPU-routed query (COUNT(DISTINCT)) initializes GPU lazily on demand with exact
+        # results and zero LibTorch.
+        q_dist = _run_script("query", stdin_sql="SELECT COUNT(DISTINCT id) FROM events;\n")
+        assert q_dist.stdout.strip() == "50000"
+
+        maps_after_gpu = _read_maps(pid)
+        assert "libtorch" not in maps_after_gpu.lower()
+        if any(
+            os.access(p, os.F_OK)
+            for p in ("/dev/kfd", "/dev/nvidiactl", "/dev/nvidia0", "/dev/dxg")
+        ):
+            assert "libtqex_rocm_fast.so" in maps_after_gpu, (
+                "First GPU-routed query must lazily load libtqex_rocm_fast.so on GPU hosts"
+            )
+    finally:
+        _run_script("stop", check=False)

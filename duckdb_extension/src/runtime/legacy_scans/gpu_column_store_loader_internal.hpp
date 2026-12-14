@@ -7,11 +7,88 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <cstdlib>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace duckdb {
 namespace tqex {
 
 #ifdef TQEX_PACKED_VARCHAR_130
+
+struct PreReadTzdbWaveSlab {
+    uint32_t rg_begin = 0u;
+    uint32_t rg_end = 0u;
+    uint8_t *buf = nullptr;
+    size_t cap = 0u;
+    size_t written = 0u;
+    std::vector<uint64_t> offs;
+    std::vector<uint8_t> codecs;
+    std::vector<uint32_t> cbytes;
+
+    PreReadTzdbWaveSlab() = default;
+    PreReadTzdbWaveSlab(const PreReadTzdbWaveSlab &) = delete;
+    PreReadTzdbWaveSlab &operator=(const PreReadTzdbWaveSlab &) = delete;
+    PreReadTzdbWaveSlab(PreReadTzdbWaveSlab &&o) noexcept
+        : rg_begin(o.rg_begin), rg_end(o.rg_end), buf(o.buf), cap(o.cap), written(o.written),
+          offs(std::move(o.offs)), codecs(std::move(o.codecs)), cbytes(std::move(o.cbytes)) {
+        o.buf = nullptr;
+        o.cap = 0u;
+        o.written = 0u;
+    }
+    PreReadTzdbWaveSlab &operator=(PreReadTzdbWaveSlab &&o) noexcept {
+        if (this != &o) {
+            if (buf) std::free(buf);
+            rg_begin = o.rg_begin;
+            rg_end = o.rg_end;
+            buf = o.buf;
+            cap = o.cap;
+            written = o.written;
+            offs = std::move(o.offs);
+            codecs = std::move(o.codecs);
+            cbytes = std::move(o.cbytes);
+            o.buf = nullptr;
+            o.cap = 0u;
+            o.written = 0u;
+        }
+        return *this;
+    }
+    ~PreReadTzdbWaveSlab() {
+        if (buf) std::free(buf);
+    }
+};
+
+struct PreReadTzdbWaveCache {
+    uint32_t cidx = 0u;
+    uint32_t pre_end_rg = 0u;
+    size_t total_bytes = 0u;
+    std::vector<PreReadTzdbWaveSlab> slabs;
+    std::vector<std::pair<uint32_t, uint32_t>> rg_loc; // [rg] -> (slab_idx, local_k)
+
+    void Clear() {
+        slabs.clear();
+        rg_loc.clear();
+        pre_end_rg = 0u;
+        total_bytes = 0u;
+    }
+};
+
+bool PreReadTzdbColumnWavesWhileGpuInit(const TzdbTableHandle &tz, uint32_t cidx,
+                                        uint64_t expected_rows, size_t max_bytes,
+                                        PreReadTzdbWaveCache &out);
+bool ServeTzdbWaveFromPreReadOrDisk(const TzdbTableHandle &tz, uint32_t cidx,
+                                    PreReadTzdbWaveCache *pre, uint32_t rg_begin, uint32_t rg_end,
+                                    uint8_t *dst_pinned_4k, size_t dst_cap,
+                                    std::vector<uint64_t> &out_offs,
+                                    std::vector<uint8_t> &out_codecs,
+                                    std::vector<uint32_t> &out_cbytes,
+                                    size_t &out_written, std::string &err);
+bool UploadTzdbVarcharColumnWithPreReadUnlocked(const TzdbTableHandle &tz,
+                                                const tqex_gpu_store::ColKey &key, uint32_t cidx,
+                                                uint64_t total_rows, PreReadTzdbWaveCache *pre,
+                                                const tqex_gpu_store::GpuColumnStoreAPI *store,
+                                                bool allow_fallback);
 
 inline uint32_t TqexHostFsstMeasureLen(const uint8_t *p, uint32_t clen, const uint8_t sym_len[256]) {
     uint32_t out = 0;
@@ -65,6 +142,19 @@ bool EnsureGpuFixedCompColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt,
                                       size_t read_threads = 20u);
 bool EnsureGpuTzdbFixedCompColumn(const TzdbTableHandle &tz, uint64_t table_hash, uint32_t cidx,
                                   const tqex_gpu_store::GpuColumnStoreAPI *store);
+bool EnsureGpuTzdbFixedCompColumnLazyStore(const TzdbTableHandle &tz, uint64_t table_hash,
+                                           uint32_t cidx);
+bool PrefetchTzdbFixedColumnAndWaitGpu(const TzdbTableHandle &tz, uint64_t table_hash,
+                                       uint32_t cidx,
+                                       const tqex_gpu_store::GpuColumnStoreAPI **out_store);
+bool EnsureGpuTzdbVarcharNativeCompColumn(const TzdbTableHandle &tz, uint64_t table_hash,
+                                          uint32_t cidx,
+                                          const tqex_gpu_store::GpuColumnStoreAPI *store);
+bool EnsureGpuTzdbVarcharNativeCompColumnLazyStore(const TzdbTableHandle &tz, uint64_t table_hash,
+                                                   uint32_t cidx);
+bool PrefetchTzdbVarcharColumnAndWaitGpu(const TzdbTableHandle &tz, uint64_t table_hash,
+                                         uint32_t cidx,
+                                         const tqex_gpu_store::GpuColumnStoreAPI **out_store);
 bool EnsureGpuVarcharColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt, uint64_t th,
                                     uint64_t total_rows, StorageIndex col_idx,
                                     unsigned workers,

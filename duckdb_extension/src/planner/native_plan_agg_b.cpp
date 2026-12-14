@@ -1282,56 +1282,81 @@ NativePlanCandidate LowerGroupedAggregateScan(const LogicalOperator &root) {
                                      "AGGREGATE/groups[0]");
     }
     (void)scan_last_projection;
-    if (!scan_first_projection ||
-        group_projection_index >= scan_first_projection->expressions.size()) {
-        return UnsupportedExpression(
-            aggregate_op,
-            "native grouped aggregate requires a bounded integral compression domain",
-            "AGGREGATE/groups[0]");
-    }
-    auto &compressed_group =
-        *scan_first_projection->expressions[group_projection_index];
-    if (compressed_group.return_type.id() != LogicalTypeId::UTINYINT ||
-        compressed_group.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
-        return UnsupportedExpression(
-            aggregate_op,
-            "native grouped aggregate currently requires a zero-based UTINYINT group domain",
-            "AGGREGATE/groups[0]");
-    }
-    auto &compression = compressed_group.Cast<BoundFunctionExpression>();
-    if (!IsStrictInternalIntegralWrapper(compression)) {
-        return UnsupportedExpression(
-            aggregate_op,
-            "native grouped aggregate compression wrapper is not a recognized DuckDB internal function",
-            "AGGREGATE/groups[0]");
-    }
-    auto &compression_base =
-        compression.children[1]->Cast<BoundConstantExpression>();
-    if (compression_base.value !=
-        Value::Numeric(compression_base.return_type, int64_t(0))) {
-        return UnsupportedExpression(
-            aggregate_op,
-            "native grouped aggregate compression domain must have zero base",
-            "AGGREGATE/groups[0]");
-    }
-    // The compression projection's output position is not the base scan's
-    // output position: DuckDB orders column_ids by predicate/projection use,
-    // while the materialization projection keeps the table order. Resolve the
-    // projection expression back to the scan binding so a predicate on a
-    // different column cannot shift the grouped key onto the filter column.
     idx_t group_column_index = 0;
-    if (!TryResolveGroupedScanBinding(*aggregate_op.children[0], group_ref, get,
-                                      group_column_index,
-                                      result.decision.message)) {
-        return UnsupportedExpression(aggregate_op, result.decision.message,
-                                     "AGGREGATE/groups[0]");
+    bool direct_bounded_small_int = false;
+    if (!scan_first_projection) {
+        if (group_projection_index >= NativeScanColumnCount(get)) {
+            return GroupedNotWired("native grouped aggregate group key is outside the scan output");
+        }
+        const auto direct_type = NativeScanColumnType(get, group_projection_index);
+        if (direct_type.id() != LogicalTypeId::TINYINT &&
+            direct_type.id() != LogicalTypeId::UTINYINT &&
+            direct_type.id() != LogicalTypeId::SMALLINT &&
+            direct_type.id() != LogicalTypeId::USMALLINT) {
+            return UnsupportedExpression(
+                aggregate_op,
+                "native grouped aggregate requires a bounded integral compression domain",
+                "AGGREGATE/groups[0]");
+        }
+        group_column_index = group_projection_index;
+        direct_bounded_small_int = true;
+    } else {
+        if (group_projection_index >= scan_first_projection->expressions.size()) {
+            return UnsupportedExpression(
+                aggregate_op,
+                "native grouped aggregate requires a bounded integral compression domain",
+                "AGGREGATE/groups[0]");
+        }
+        auto &compressed_group =
+            *scan_first_projection->expressions[group_projection_index];
+        if (compressed_group.return_type.id() != LogicalTypeId::UTINYINT ||
+            compressed_group.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+            return UnsupportedExpression(
+                aggregate_op,
+                "native grouped aggregate currently requires a zero-based UTINYINT group domain",
+                "AGGREGATE/groups[0]");
+        }
+        auto &compression = compressed_group.Cast<BoundFunctionExpression>();
+        if (!IsStrictInternalIntegralWrapper(compression)) {
+            return UnsupportedExpression(
+                aggregate_op,
+                "native grouped aggregate compression wrapper is not a recognized DuckDB internal function",
+                "AGGREGATE/groups[0]");
+        }
+        auto &compression_base =
+            compression.children[1]->Cast<BoundConstantExpression>();
+        if (compression_base.value !=
+            Value::Numeric(compression_base.return_type, int64_t(0))) {
+            return UnsupportedExpression(
+                aggregate_op,
+                "native grouped aggregate compression domain must have zero base",
+                "AGGREGATE/groups[0]");
+        }
+        // The compression projection's output position is not the base scan's
+        // output position: DuckDB orders column_ids by predicate/projection use,
+        // while the materialization projection keeps the table order. Resolve the
+        // projection expression back to the scan binding so a predicate on a
+        // different column cannot shift the grouped key onto the filter column.
+        if (!TryResolveGroupedScanBinding(*aggregate_op.children[0], group_ref, get,
+                                          group_column_index,
+                                          result.decision.message)) {
+            return UnsupportedExpression(aggregate_op, result.decision.message,
+                                         "AGGREGATE/groups[0]");
+        }
     }
     if (group_column_index >= NativeScanColumnCount(get)) {
         return GroupedNotWired("native grouped aggregate group key is outside the scan output");
     }
     const auto group_type = NativeScanColumnType(get, group_column_index);
     int32_t group_scalar_type = 0;
-    if (!TryMapGroupedKeyScalarType(group_type, group_scalar_type)) {
+    int32_t group_encoder_scalar_type = 0;
+    if (direct_bounded_small_int) {
+        if (!TryMapEncodedGroupKeyScalarType(group_type, group_encoder_scalar_type)) {
+            return GroupedNotWired("native grouped aggregate group key type is not implemented: " +
+                                   group_type.ToString());
+        }
+        group_scalar_type = TQEX_GROUPED_AGGREGATE_SCALAR_INT64;
+    } else if (!TryMapGroupedKeyScalarType(group_type, group_scalar_type)) {
         return GroupedNotWired("native grouped aggregate group key type is not implemented: " +
                                group_type.ToString());
     }
@@ -1419,7 +1444,13 @@ NativePlanCandidate LowerGroupedAggregateScan(const LogicalOperator &root) {
     native_plan->grouped_group_key_input_index = group_column_index;
     native_plan->grouped_group_key_type = group_type;
     native_plan->grouped_group_key_scalar_type = group_scalar_type;
-    native_plan->grouped_group_count = 1LL << 8;
+    if (direct_bounded_small_int) {
+        native_plan->grouped_group_key_encoder_scalar_type = group_encoder_scalar_type;
+        native_plan->requires_group_key_encoding = true;
+        native_plan->grouped_group_count = 1LL << 16;
+    } else {
+        native_plan->grouped_group_count = 1LL << 8;
+    }
     native_plan->grouped_output_sources = {0, 1};
     native_plan->grouped_order_sources = {1};
     native_plan->grouped_order_descending = {order_spec.type == OrderType::DESCENDING ? 1 : 0};

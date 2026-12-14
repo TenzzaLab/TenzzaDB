@@ -639,8 +639,10 @@ public:
     TqexExecutionLocalSourceState(ExecutionContext &context,
                                   TqexExecutionSourceState &global_state,
                                   const NativePlan &plan) {
-        // These operators try a separate snapshot cursor before consuming the primary one.
-        deferred = (plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
+        // These operators try a separate snapshot cursor before consuming the primary one,
+        // or execute directly via the compressed-domain CPU .tzdb executor without a primary scan.
+        deferred = plan.cpu_small_tzdb_eligible ||
+                   (plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN &&
                     (global_state.generic_grouped_deferred || plan.string_filters.size() == 2)) ||
                    (plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
                     global_state.ungrouped_aggregate_deferred);
@@ -656,11 +658,12 @@ public:
 private:
     bool deferred = false;
     void Initialize(ExecutionContext &context, TqexExecutionSourceState &global_state, const NativePlan &plan) {
-        if (!global_state.filtered_scan_pruned_empty &&
+        if (!plan.cpu_small_tzdb_eligible &&
+            !global_state.filtered_scan_pruned_empty &&
             !global_state.fast_min_max_from_storage &&
             NeedsPrimaryScanInitialization(plan.kind, global_state.resident_cache_hit)) {
             const auto &scan = global_state.EffectivePrimaryScan(*plan.scan);
-            if (scan.function.init_local) {
+            if (scan.function.init_local && global_state.scan_global_state) {
                 TableFunctionInitInput input(scan.bind_data.get(), scan.column_ids,
                                              scan.projection_ids, global_state.window_scan_filters ? global_state.window_scan_filters.get() : scan.table_filters.get());
                 scan_local_state = scan.function.init_local(context, input,

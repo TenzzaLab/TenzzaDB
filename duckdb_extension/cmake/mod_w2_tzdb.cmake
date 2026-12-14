@@ -5,5 +5,6 @@ if(NOT _TQEX_MOD_W2_TZDB_INCLUDED)
   set(_TQEX_MOD_W2_TZDB_INCLUDED ON)
   list(APPEND EXTENSION_SOURCES
       src/storage/tzdb_store.cpp
+      src/storage/tzdb_cpu_exec.cpp
       src/storage/tzdb_table_function.cpp)
 endif()

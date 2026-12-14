@@ -22,6 +22,7 @@ struct GlobalPool {
     // 32 MiB / 16 MiB on smaller GPUs; allocated on first claim).
     std::mutex ring_init_mu[kPinnedRingSlots];
     std::atomic<bool> ring_ready[kPinnedRingSlots]{};
+    std::atomic<size_t> ring_alloc_bytes[kPinnedRingSlots]{};
     std::atomic<size_t> ring_slot_bytes{0u};
     uint8_t *ring_pinned[kPinnedRingSlots]{};
     uint8_t *ring_device[kPinnedRingSlots]{};
@@ -76,44 +77,77 @@ struct GlobalPool {
         return true;
     }
 
-    bool EnsureRingSlot(unsigned slot, int dev) {
+    static size_t RoundSlotBytes(size_t min_bytes, size_t max_bytes) {
+        constexpr size_t kMinSlotBytes = 8ULL << 20;
+        if (min_bytes == 0u || min_bytes >= max_bytes) return max_bytes;
+        size_t sz = kMinSlotBytes;
+        while (sz < min_bytes && sz < max_bytes) {
+            sz <<= 1u;
+        }
+        return std::min<size_t>(sz, max_bytes);
+    }
+
+    bool EnsureRingSlot(unsigned slot, int dev, size_t min_bytes = 0u) {
         if (slot >= kPinnedRingSlots) return false;
-        if (ring_ready[slot].load(std::memory_order_acquire)) return true;
+        const size_t max_pbytes = ResolveRingSlotBytes(dev);
+        const size_t want_pbytes = RoundSlotBytes(min_bytes, max_pbytes);
+        if (ring_ready[slot].load(std::memory_order_acquire) &&
+            ring_alloc_bytes[slot].load(std::memory_order_acquire) >= want_pbytes) {
+            return true;
+        }
         std::lock_guard<std::mutex> lock(ring_init_mu[slot]);
-        if (ring_ready[slot].load(std::memory_order_relaxed)) return true;
+        if (ring_ready[slot].load(std::memory_order_relaxed) &&
+            ring_alloc_bytes[slot].load(std::memory_order_relaxed) >= want_pbytes) {
+            return true;
+        }
         if (!EnsureDevice(dev)) return false;
+
+        hipStream_t st = ring_streams[slot];
+        hipEvent_t ev = ring_events[slot];
+        bool created_st = false;
+        bool created_ev = false;
+        if (!st) {
+            if (hipStreamCreateWithFlags(&st, hipStreamNonBlocking) != hipSuccess) {
+                (void)hipGetLastError();
+                return false;
+            }
+            created_st = true;
+        }
+        if (!ev) {
+            if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess) {
+                (void)hipGetLastError();
+                if (created_st) (void)hipStreamDestroy(st);
+                return false;
+            }
+            created_ev = true;
+        }
 
         uint8_t *h = nullptr;
         uint8_t *d = nullptr;
-        hipStream_t st = nullptr;
-        hipEvent_t ev = nullptr;
-        const size_t pbytes = ResolveRingSlotBytes(dev);
-        const size_t dbytes = pbytes >> 1u;
-        if (hipHostMalloc(&h, pbytes, hipHostMallocNonCoherent) != hipSuccess) {
+        const size_t dbytes = want_pbytes >> 1u;
+        if (hipHostMalloc(&h, want_pbytes, hipHostMallocNonCoherent) != hipSuccess) {
             (void)hipGetLastError();
+            if (created_ev) (void)hipEventDestroy(ev);
+            if (created_st) (void)hipStreamDestroy(st);
             return false;
         }
         if (hipMalloc(&d, dbytes) != hipSuccess) {
             (void)hipGetLastError();
             d = nullptr;
         }
-        if (hipStreamCreateWithFlags(&st, hipStreamNonBlocking) != hipSuccess) {
-            (void)hipGetLastError();
-            if (d) (void)hipFree(d);
-            (void)hipHostFree(h);
-            return false;
+
+        // Caller holds exclusive lease on `slot` via pinned_slot_mask.
+        if (ring_device[slot] || ring_pinned[slot]) {
+            (void)hipStreamSynchronize(st);
         }
-        if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess) {
-            (void)hipGetLastError();
-            (void)hipStreamDestroy(st);
-            if (d) (void)hipFree(d);
-            (void)hipHostFree(h);
-            return false;
-        }
+        if (ring_device[slot]) (void)hipFree(ring_device[slot]);
+        if (ring_pinned[slot]) (void)hipHostFree(ring_pinned[slot]);
+
         ring_pinned[slot] = h;
         ring_device[slot] = d;
         ring_streams[slot] = st;
         ring_events[slot] = ev;
+        ring_alloc_bytes[slot].store(want_pbytes, std::memory_order_release);
         ring_ready[slot].store(true, std::memory_order_release);
         return true;
     }
@@ -327,7 +361,24 @@ void Lease::Release() {
     valid = false;
 }
 
-bool WarmPool(int device) { return Pool().EnsureRingSlot(0u, device); }
+bool WarmPool(int device) {
+    auto &pool = Pool();
+    const size_t full_bytes = pool.ResolveRingSlotBytes(device);
+    {
+        std::lock_guard<std::mutex> lk(pool.slot_mu);
+        if ((pool.pinned_slot_mask & 1u) != 0u) {
+            return true;  // Slot 0 already actively leased; never race active lease holder.
+        }
+        pool.pinned_slot_mask |= 1u;
+    }
+    const bool ok = pool.EnsureRingSlot(0u, device, full_bytes);
+    {
+        std::lock_guard<std::mutex> lk(pool.slot_mu);
+        pool.pinned_slot_mask &= static_cast<uint8_t>(~1u);
+    }
+    pool.slot_cv.notify_one();
+    return ok;
+}
 
 size_t DefaultPinnedSlotBytes() { return Pool().ResolveRingSlotBytes(0); }
 
@@ -347,8 +398,16 @@ PinnedSlotLease AcquirePinnedSlot(size_t min_bytes, bool block_if_busy) {
         int free_slot = -1;
         {
             std::unique_lock<std::mutex> lk(pool.slot_mu);
+            const size_t want_pbytes = GlobalPool::RoundSlotBytes(min_bytes, slot_bytes);
             auto find_free_slot = [&]() -> int {
-                // Prefer an already-allocated free slot to avoid unnecessary hipHostMalloc latency.
+                // Prefer an already-allocated free slot large enough for min_bytes.
+                for (unsigned s = 0; s < kPinnedRingSlots; ++s) {
+                    if ((pool.pinned_slot_mask & (1u << s)) == 0u &&
+                        pool.ring_ready[s].load(std::memory_order_relaxed) &&
+                        pool.ring_alloc_bytes[s].load(std::memory_order_relaxed) >= want_pbytes) {
+                        return static_cast<int>(s);
+                    }
+                }
                 for (unsigned s = 0; s < kPinnedRingSlots; ++s) {
                     if ((pool.pinned_slot_mask & (1u << s)) == 0u &&
                         pool.ring_ready[s].load(std::memory_order_relaxed)) {
@@ -375,11 +434,14 @@ PinnedSlotLease AcquirePinnedSlot(size_t min_bytes, bool block_if_busy) {
         }
 
         if (free_slot >= 0) {
-            if (pool.EnsureRingSlot(static_cast<unsigned>(free_slot), 0)) {
+            if (pool.EnsureRingSlot(static_cast<unsigned>(free_slot), 0, min_bytes)) {
+                const size_t actual_bytes =
+                    pool.ring_alloc_bytes[free_slot].load(std::memory_order_acquire);
                 lease.pinned = pool.ring_pinned[free_slot];
-                lease.bytes = slot_bytes;
+                lease.bytes = actual_bytes;
                 lease.device_staging = pool.ring_device[free_slot];
-                lease.device_staging_bytes = pool.ring_device[free_slot] ? (slot_bytes >> 1u) : 0u;
+                lease.device_staging_bytes =
+                    pool.ring_device[free_slot] ? (actual_bytes >> 1u) : 0u;
                 lease.stream = pool.ring_streams[free_slot];
                 lease.event = pool.ring_events[free_slot];
                 lease.slot_idx = free_slot;

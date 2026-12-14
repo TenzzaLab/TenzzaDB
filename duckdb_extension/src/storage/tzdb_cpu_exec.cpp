@@ -1,0 +1,6921 @@
+// SPDX-License-Identifier: Apache-2.0
+// Cost-based compressed-domain parallel CPU executor for small/pruned `.tzdb` queries.
+// Strict -std=c++11; zero GPU library loads; zero patches to third_party/duckdb.
+
+#include "storage/tzdb_cpu_exec.hpp"
+
+#include "runtime/exec_internal.hpp"
+#include "runtime/kernel_registry.hpp"
+#include "runtime/legacy_scans/gpu_filtered_topn_grouped_scan_internal.hpp"
+#include "runtime/table_cache_invalidation.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
+#include "storage/tzdb_store.hpp"
+#include "tqex/execution/row_group_pruner.hpp"
+#include "tqex_sort_c_api.h"
+
+#include "duckdb/common/types/date.hpp"
+#include "duckdb/common/types/hugeint.hpp"
+#include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/common/types/value.hpp"
+#include "duckdb/planner/filter/conjunction_filter.hpp"
+#include "duckdb/planner/filter/constant_filter.hpp"
+#include "duckdb/planner/filter/optional_filter.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+#include <unistd.h>
+#endif
+
+namespace duckdb {
+namespace tqex {
+
+#ifdef TQEX_PACKED_VARCHAR_130
+
+namespace {
+
+// ============================================================================
+// Configuration & Hardware Cost Thresholds
+// ============================================================================
+
+static bool CpuFastPathEnabled() {
+    const char *env = std::getenv("TQEX_TZDB_CPU_FAST_PATH");
+    if (env && env[0] == '0' && env[1] == '\0') {
+        return false;
+    }
+    return true;
+}
+
+static bool CpuFastPathTraceEnabled() {
+    const char *env = std::getenv("TQEX_TZDB_CPU_TRACE");
+    return env && env[0] == '1' && env[1] == '\0';
+}
+
+static constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+static constexpr uint64_t kSmallUngroupedCompCap = 48ULL * kMiB;
+static constexpr uint64_t kRleUngroupedCompCap = 200ULL * kMiB;
+static constexpr uint64_t kSmallGroupedCompCap = 16ULL * kMiB;
+static constexpr uint64_t kPrunedGroupedCompCap = 64ULL * kMiB;
+static constexpr uint64_t kPrunedMaxRows = 4000000ULL;
+static constexpr int32_t kCpuPredIsNull = 100;
+static constexpr int32_t kCpuPredIsNotNull = 101;
+
+// ============================================================================
+// Persistent Bounded CPU Thread Pool (Zero Per-Query pthread_create Overhead)
+// ============================================================================
+
+class TzdbCpuPool {
+public:
+    static TzdbCpuPool &Instance() {
+        static TzdbCpuPool pool;
+        return pool;
+    }
+
+    size_t NumWorkers() const { return workers_.size(); }
+
+    void ParallelFor(size_t n, const std::function<void(size_t)> &fn) {
+        if (n == 0u) return;
+        if (n == 1u || workers_.empty()) {
+            for (size_t i = 0u; i < n; ++i) fn(i);
+            return;
+        }
+        // Under high concurrent QPS, avoid oversubscribing or blocking on the pool mutex:
+        // if another query already owns the pool, run inline on the caller's HTTP thread.
+        if (active_calls_.exchange(1, std::memory_order_acq_rel) != 0) {
+            for (size_t i = 0u; i < n; ++i) fn(i);
+            return;
+        }
+        struct ActiveGuard {
+            std::atomic<int> &flag;
+            explicit ActiveGuard(std::atomic<int> &f) : flag(f) {}
+            ~ActiveGuard() { flag.store(0, std::memory_order_release); }
+        } active_guard(active_calls_);
+
+        std::atomic<size_t> next_idx(0u);
+        std::atomic<size_t> done_workers(0u);
+        const size_t use_workers = std::min<size_t>(workers_.size(), n - 1u);
+        const size_t grain =
+            (n >= (use_workers + 1u) * 8u)
+                ? std::min<size_t>(16u, std::max<size_t>(1u, n / ((use_workers + 1u) * 4u)))
+                : 1u;
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur_fn_ = &fn;
+            cur_n_ = n;
+            cur_grain_ = grain;
+            cur_next_ = &next_idx;
+            cur_done_ = &done_workers;
+            cur_target_workers_ = use_workers;
+            ++gen_;
+        }
+        cv_work_.notify_all();
+
+        for (;;) {
+            const size_t start = next_idx.fetch_add(grain, std::memory_order_relaxed);
+            if (start >= n) break;
+            const size_t end = std::min<size_t>(n, start + grain);
+            for (size_t i = start; i < end; ++i) fn(i);
+        }
+
+        if (done_workers.load(std::memory_order_acquire) < use_workers) {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_done_.wait(lk, [&]() {
+                return done_workers.load(std::memory_order_acquire) >= use_workers;
+            });
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur_fn_ = nullptr;
+            cur_n_ = 0u;
+            cur_grain_ = 1u;
+            cur_next_ = nullptr;
+            cur_done_ = nullptr;
+            cur_target_workers_ = 0u;
+        }
+    }
+
+private:
+    TzdbCpuPool()
+        : stop_(false),
+          gen_(0ULL),
+          cur_fn_(nullptr),
+          cur_n_(0u),
+          cur_grain_(1u),
+          cur_next_(nullptr),
+          cur_done_(nullptr),
+          cur_target_workers_(0u),
+          active_calls_(0) {
+        size_t hw = static_cast<size_t>(std::thread::hardware_concurrency());
+        if (hw < 2u) hw = 2u;
+        const size_t nw = std::min<size_t>(19u, hw - 1u);
+        workers_.reserve(nw);
+        for (size_t w = 0u; w < nw; ++w) {
+            workers_.emplace_back([this, w]() { WorkerLoop(w); });
+        }
+    }
+
+    ~TzdbCpuPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++gen_;
+        }
+        cv_work_.notify_all();
+        for (size_t i = 0u; i < workers_.size(); ++i) {
+            if (workers_[i].joinable()) workers_[i].join();
+        }
+    }
+
+    void WorkerLoop(size_t worker_id) {
+        uint64_t seen_gen = 0ULL;
+        for (;;) {
+            const std::function<void(size_t)> *fn = nullptr;
+            size_t n = 0u;
+            size_t grain = 1u;
+            std::atomic<size_t> *next_idx = nullptr;
+            std::atomic<size_t> *done_workers = nullptr;
+            size_t target_workers = 0u;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_work_.wait(lk, [&]() { return stop_ || gen_ != seen_gen; });
+                if (stop_) return;
+                seen_gen = gen_;
+                if (worker_id >= cur_target_workers_ || !cur_fn_) {
+                    continue;
+                }
+                fn = cur_fn_;
+                n = cur_n_;
+                grain = cur_grain_;
+                next_idx = cur_next_;
+                done_workers = cur_done_;
+                target_workers = cur_target_workers_;
+            }
+            for (;;) {
+                const size_t start = next_idx->fetch_add(grain, std::memory_order_relaxed);
+                if (start >= n) break;
+                const size_t end = std::min<size_t>(n, start + grain);
+                for (size_t i = start; i < end; ++i) (*fn)(i);
+            }
+            if (done_workers->fetch_add(1u, std::memory_order_acq_rel) + 1u >= target_workers) {
+                std::lock_guard<std::mutex> lk(mu_);
+                cv_done_.notify_one();
+            }
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    bool stop_;
+    uint64_t gen_;
+    const std::function<void(size_t)> *cur_fn_;
+    size_t cur_n_;
+    size_t cur_grain_;
+    std::atomic<size_t> *cur_next_;
+    std::atomic<size_t> *cur_done_;
+    size_t cur_target_workers_;
+    std::atomic<int> active_calls_;
+    std::vector<std::thread> workers_;
+};
+
+// ============================================================================
+// Column-Indexed Flat Bounded Process-Wide CPU Inner-Chunk Cache (<= 512 MiB)
+// ============================================================================
+
+static size_t ComputeCpuChunkCacheBudget() {
+    uint64_t host_ram = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+#if defined(__linux__) && defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+    const long pages = ::sysconf(_SC_PHYS_PAGES);
+    const long page_sz = ::sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_sz > 0) {
+        host_ram = static_cast<uint64_t>(pages) * static_cast<uint64_t>(page_sz);
+    }
+#endif
+    const uint64_t frac = host_ram / 32ULL;
+    const uint64_t cap = 512ULL * kMiB;
+    const uint64_t floor_cap = 128ULL * kMiB;
+    return static_cast<size_t>(std::max<uint64_t>(floor_cap, std::min<uint64_t>(cap, frac)));
+}
+
+struct ColCacheKey {
+    uint64_t table_hash;
+    uint32_t col_idx;
+
+    bool operator==(const ColCacheKey &o) const {
+        return table_hash == o.table_hash && col_idx == o.col_idx;
+    }
+};
+
+struct ColCacheKeyHash {
+    size_t operator()(const ColCacheKey &k) const {
+        uint64_t h = k.table_hash ^ (static_cast<uint64_t>(k.col_idx) * 0x9E3779B97F4A7C15ULL);
+        return static_cast<size_t>(tzdb_mix64(h));
+    }
+};
+
+class TzdbCpuChunkCache {
+public:
+    static TzdbCpuChunkCache &Instance() {
+        static TzdbCpuChunkCache cache;
+        return cache;
+    }
+
+    void GetBatch(uint64_t th, uint32_t col_idx, uint32_t total_rgs,
+                  const std::vector<uint32_t> &rg_ids, const TzdbTableHandle &tz,
+                  std::vector<std::shared_ptr<const std::vector<uint8_t>>> &out,
+                  std::vector<uint32_t> &miss_rgs, std::vector<size_t> &miss_pos) {
+        const size_t n = rg_ids.size();
+        const ColCacheKey k{th, col_idx};
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = cols_.find(k);
+        const std::vector<std::shared_ptr<const std::vector<uint8_t>>> *rgs_vec = nullptr;
+        if (it != cols_.end()) {
+            it->second.last_tick = ++tick_;
+            rgs_vec = &it->second.rgs;
+        }
+        const size_t cached_rgs = rgs_vec ? rgs_vec->size() : 0u;
+        for (size_t i = 0u; i < n; ++i) {
+            const uint32_t rg = rg_ids[i];
+            const TzdbChunkDesc &cd = tz.chunk(col_idx, rg);
+            if (cd.validity_mode == TZDB_VAL_ALL_NULL || cd.uncompressed_bytes == 0u ||
+                cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA ||
+                cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
+                continue;
+            }
+            if (rg < total_rgs && rg < cached_rgs && (*rgs_vec)[rg]) {
+                out[i] = (*rgs_vec)[rg];
+            } else {
+                miss_rgs.push_back(rg);
+                miss_pos.push_back(i);
+            }
+        }
+    }
+
+    void PutBatch(uint64_t th, uint32_t col_idx, uint32_t total_rgs,
+                  const std::vector<uint32_t> &rgs,
+                  const std::vector<std::shared_ptr<const std::vector<uint8_t>>> &ptrs) {
+        if (rgs.empty() || rgs.size() != ptrs.size()) return;
+        const ColCacheKey k{th, col_idx};
+        std::vector<ColEntry> evicted;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ColEntry &entry = cols_[k];
+            if (entry.rgs.size() < total_rgs) {
+                entry.rgs.resize(total_rgs);
+            }
+            entry.last_tick = ++tick_;
+            for (size_t i = 0u; i < rgs.size(); ++i) {
+                const uint32_t rg = rgs[i];
+                const std::shared_ptr<const std::vector<uint8_t>> &p = ptrs[i];
+                if (!p || rg >= total_rgs) continue;
+                const size_t new_sz = p->size();
+                if (new_sz > budget_) continue;
+                const size_t old_sz = entry.rgs[rg] ? entry.rgs[rg]->size() : 0u;
+                if (entry.bytes - old_sz + new_sz > budget_) continue;
+                entry.rgs[rg] = p;
+                entry.bytes = entry.bytes - old_sz + new_sz;
+                total_bytes_ = total_bytes_ - old_sz + new_sz;
+            }
+            if (entry.bytes == 0u) {
+                cols_.erase(k);
+                return;
+            }
+            while (total_bytes_ > budget_) {
+                auto victim = cols_.end();
+                for (auto it = cols_.begin(); it != cols_.end(); ++it) {
+                    if (it->first == k) continue;
+                    if (victim == cols_.end() || it->second.last_tick < victim->second.last_tick) {
+                        victim = it;
+                    }
+                }
+                if (victim == cols_.end()) break;
+                total_bytes_ -= victim->second.bytes;
+                evicted.push_back(std::move(victim->second));
+                cols_.erase(victim);
+            }
+        }
+    }
+
+private:
+    struct ColEntry {
+        std::vector<std::shared_ptr<const std::vector<uint8_t>>> rgs;
+        size_t bytes;
+        uint64_t last_tick;
+
+        ColEntry() : bytes(0u), last_tick(0ULL) {}
+    };
+
+    TzdbCpuChunkCache() : budget_(ComputeCpuChunkCacheBudget()), total_bytes_(0u), tick_(0ULL) {}
+
+    std::mutex mu_;
+    size_t budget_;
+    size_t total_bytes_;
+    uint64_t tick_;
+    std::unordered_map<ColCacheKey, ColEntry, ColCacheKeyHash> cols_;
+};
+
+// Bounded 64 MiB sharded cache for sorted VARCHAR dictionary top-M prefixes (Shape 5).
+struct DictPrefixEntry {
+    uint32_t code;
+    std::string str;
+};
+
+struct DictPrefixCacheKey {
+    uint64_t table_hash;
+    uint32_t col_idx;
+    uint32_t rg_idx;
+    uint8_t desc;
+    uint8_t skip_empty;
+
+    bool operator==(const DictPrefixCacheKey &o) const {
+        return table_hash == o.table_hash && col_idx == o.col_idx && rg_idx == o.rg_idx &&
+               desc == o.desc && skip_empty == o.skip_empty;
+    }
+};
+
+struct DictPrefixCacheKeyHash {
+    size_t operator()(const DictPrefixCacheKey &k) const {
+        uint64_t h = k.table_hash ^ (static_cast<uint64_t>(k.col_idx) * 0x9E3779B97F4A7C15ULL) ^
+                     (static_cast<uint64_t>(k.rg_idx) * 0xBF58476D1CE4E5B9ULL) ^
+                     (static_cast<uint64_t>(k.desc) << 1u) ^ static_cast<uint64_t>(k.skip_empty);
+        return static_cast<size_t>(tzdb_mix64(h));
+    }
+};
+
+struct CachedDictPrefix {
+    uint32_t requested_m = 0u;
+    bool complete_rg = false;
+    std::vector<DictPrefixEntry> entries;
+    size_t approx_bytes = 64u;
+};
+
+class TzdbDictPrefixCache {
+public:
+    static TzdbDictPrefixCache &Instance() {
+        static TzdbDictPrefixCache c;
+        return c;
+    }
+
+    std::shared_ptr<const CachedDictPrefix> Get(const DictPrefixCacheKey &k, uint32_t min_m) {
+        Shard &s = shards_[DictPrefixCacheKeyHash()(k) & (kNumShards - 1u)];
+        std::lock_guard<std::mutex> lk(s.mu);
+        auto it = s.map.find(k);
+        if (it == s.map.end()) return std::shared_ptr<const CachedDictPrefix>();
+        if (!it->second->data->complete_rg && it->second->data->requested_m < min_m) {
+            return std::shared_ptr<const CachedDictPrefix>();
+        }
+        s.lru.splice(s.lru.begin(), s.lru, it->second);
+        return it->second->data;
+    }
+
+    void Put(const DictPrefixCacheKey &k, const std::shared_ptr<const CachedDictPrefix> &val) {
+        if (!val || val->approx_bytes > kShardCap) return;
+        Shard &s = shards_[DictPrefixCacheKeyHash()(k) & (kNumShards - 1u)];
+        std::lock_guard<std::mutex> lk(s.mu);
+        auto it = s.map.find(k);
+        if (it != s.map.end()) {
+            s.bytes -= it->second->data->approx_bytes;
+            it->second->data = val;
+            s.bytes += val->approx_bytes;
+            s.lru.splice(s.lru.begin(), s.lru, it->second);
+        } else {
+            s.lru.push_front(Item{k, val});
+            s.map[k] = s.lru.begin();
+            s.bytes += val->approx_bytes;
+        }
+        while (s.bytes > kShardCap && !s.lru.empty()) {
+            const Item &b = s.lru.back();
+            s.bytes -= b.data->approx_bytes;
+            s.map.erase(b.key);
+            s.lru.pop_back();
+        }
+    }
+
+private:
+    static constexpr size_t kNumShards = 64u;
+    static constexpr size_t kShardCap = (64ULL * kMiB) / kNumShards;
+    struct Item {
+        DictPrefixCacheKey key;
+        std::shared_ptr<const CachedDictPrefix> data;
+    };
+    struct Shard {
+        std::mutex mu;
+        std::list<Item> lru;
+        std::unordered_map<DictPrefixCacheKey, std::list<Item>::iterator, DictPrefixCacheKeyHash>
+            map;
+        size_t bytes = 0u;
+    };
+    Shard shards_[kNumShards];
+};
+
+// ============================================================================
+// Batch Coalesced Inner-Chunk Loader (Zero GPU Library Touch)
+// ============================================================================
+
+static bool LoadInnerChunksBatch(const TzdbTableHandle &tz, uint32_t col_idx,
+                                 const std::vector<uint32_t> &rg_ids,
+                                 std::vector<std::shared_ptr<const std::vector<uint8_t>>> &out,
+                                 std::string &err) {
+    const size_t n = rg_ids.size();
+    out.assign(n, std::shared_ptr<const std::vector<uint8_t>>());
+    if (n == 0u) return true;
+
+    const uint64_t th = tz.table_hash();
+    const uint32_t total_rgs = tz.rg_count();
+    std::vector<uint32_t> miss_rgs;
+    std::vector<size_t> miss_pos;
+    miss_rgs.reserve(n);
+    miss_pos.reserve(n);
+
+    TzdbCpuChunkCache &cache = TzdbCpuChunkCache::Instance();
+    cache.GetBatch(th, col_idx, total_rgs, rg_ids, tz, out, miss_rgs, miss_pos);
+
+    if (miss_rgs.empty()) return true;
+
+    std::vector<uint8_t> raw_buf;
+    std::vector<uint64_t> raw_offs;
+    if (!tz.ReadColumnChunks(col_idx, miss_rgs.data(), static_cast<uint32_t>(miss_rgs.size()),
+                             raw_buf, raw_offs, err)) {
+        return false;
+    }
+
+    std::vector<std::shared_ptr<const std::vector<uint8_t>>> miss_ptrs(miss_rgs.size());
+    std::atomic<bool> failed(false);
+    std::mutex err_mu;
+    std::string first_err;
+    TzdbCpuPool::Instance().ParallelFor(miss_rgs.size(), [&](size_t m) {
+        if (failed.load(std::memory_order_acquire)) return;
+        const uint32_t rg = miss_rgs[m];
+        const TzdbChunkDesc &cd = tz.chunk(col_idx, rg);
+        std::shared_ptr<std::vector<uint8_t>> inner(new std::vector<uint8_t>(cd.uncompressed_bytes));
+        const uint8_t *src = raw_buf.data() + raw_offs[m];
+        std::string lerr;
+        if (!DecompressTzdbOuterCpu(cd.outer_codec, src, cd.compressed_bytes, inner->data(),
+                                    cd.uncompressed_bytes, lerr)) {
+            if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                std::lock_guard<std::mutex> lk(err_mu);
+                first_err = lerr;
+            }
+            return;
+        }
+        std::shared_ptr<const std::vector<uint8_t>> cptr = inner;
+        miss_ptrs[m] = cptr;
+        out[miss_pos[m]] = std::move(cptr);
+    });
+
+    if (failed.load(std::memory_order_acquire)) {
+        err = first_err;
+        return false;
+    }
+    cache.PutBatch(th, col_idx, total_rgs, miss_rgs, miss_ptrs);
+    return true;
+}
+
+// ============================================================================
+// Type, Predicate & Compressed-Domain Decode Helpers
+// ============================================================================
+
+static bool IsCpuSupportedFixedType(const LogicalType &t) {
+    switch (t.id()) {
+    case LogicalTypeId::BOOLEAN:
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::DATE:
+    case LogicalTypeId::TIMESTAMP:
+    case LogicalTypeId::TIMESTAMP_TZ:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static Value MakeTypedFixedValue(const LogicalType &t, int64_t v) {
+    switch (t.id()) {
+    case LogicalTypeId::BOOLEAN:
+        return Value::BOOLEAN(v != 0LL);
+    case LogicalTypeId::TINYINT:
+        return Value::TINYINT(static_cast<int8_t>(v));
+    case LogicalTypeId::SMALLINT:
+        return Value::SMALLINT(static_cast<int16_t>(v));
+    case LogicalTypeId::INTEGER:
+        return Value::INTEGER(static_cast<int32_t>(v));
+    case LogicalTypeId::BIGINT:
+        return Value::BIGINT(v);
+    case LogicalTypeId::UTINYINT:
+        return Value::UTINYINT(static_cast<uint8_t>(v));
+    case LogicalTypeId::USMALLINT:
+        return Value::USMALLINT(static_cast<uint16_t>(v));
+    case LogicalTypeId::UINTEGER:
+        return Value::UINTEGER(static_cast<uint32_t>(v));
+    case LogicalTypeId::DATE:
+        return Value::DATE(date_t(static_cast<int32_t>(v)));
+    case LogicalTypeId::TIMESTAMP:
+        return Value::TIMESTAMP(timestamp_t(v));
+    case LogicalTypeId::TIMESTAMP_TZ:
+        return Value::TIMESTAMPTZ(timestamp_tz_t(v));
+    default:
+        return Value::BIGINT(v);
+    }
+}
+
+static inline int64_t ReadFixedElemAsI64(const uint8_t *p, uint8_t logical_type) {
+    switch (logical_type) {
+    case TZDB_TYPE_BOOL:
+    case TZDB_TYPE_UINT8:
+        return static_cast<int64_t>(*p);
+    case TZDB_TYPE_INT8:
+        return static_cast<int64_t>(*reinterpret_cast<const int8_t *>(p));
+    case TZDB_TYPE_INT16: {
+        int16_t v = 0;
+        std::memcpy(&v, p, sizeof(v));
+        return static_cast<int64_t>(v);
+    }
+    case TZDB_TYPE_UINT16: {
+        uint16_t v = 0;
+        std::memcpy(&v, p, sizeof(v));
+        return static_cast<int64_t>(v);
+    }
+    case TZDB_TYPE_INT32:
+    case TZDB_TYPE_DATE: {
+        int32_t v = 0;
+        std::memcpy(&v, p, sizeof(v));
+        return static_cast<int64_t>(v);
+    }
+    case TZDB_TYPE_UINT32: {
+        uint32_t v = 0;
+        std::memcpy(&v, p, sizeof(v));
+        return static_cast<int64_t>(v);
+    }
+    case TZDB_TYPE_INT64:
+    case TZDB_TYPE_TIMESTAMP:
+    case TZDB_TYPE_TIMESTAMP_S:
+    case TZDB_TYPE_TIMESTAMP_MS:
+    case TZDB_TYPE_TIMESTAMP_NS: {
+        int64_t v = 0;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    }
+    default:
+        return 0LL;
+    }
+}
+
+static inline bool BitValid(const uint64_t *vbits, uint32_t row) {
+    return ((vbits[row >> 6u] >> (row & 63u)) & 1ULL) != 0ULL;
+}
+
+static inline bool EvalFixedPred(int32_t op, int32_t in_count, const int64_t vals[8], bool is_valid,
+                                 int64_t v) {
+    if (op == kCpuPredIsNull) return !is_valid;
+    if (op == kCpuPredIsNotNull) return is_valid;
+    if (!is_valid) return false;
+    switch (op) {
+    case tqex_gpu_store::RP_EQ: return v == vals[0];
+    case tqex_gpu_store::RP_NE: return v != vals[0];
+    case tqex_gpu_store::RP_LT: return v < vals[0];
+    case tqex_gpu_store::RP_LE: return v <= vals[0];
+    case tqex_gpu_store::RP_GT: return v > vals[0];
+    case tqex_gpu_store::RP_GE: return v >= vals[0];
+    case tqex_gpu_store::RP_IN:
+        for (int32_t k = 0; k < in_count; ++k) {
+            if (v == vals[k]) return true;
+        }
+        return false;
+    default:
+        return false;
+    }
+}
+
+static inline bool IsFixedPredAlwaysTrueForRg(const TzdbChunkDesc &cd,
+                                              const GpuFiltTopNPredItem &pi) {
+    if (pi.op == kCpuPredIsNotNull) {
+        return cd.validity_mode == TZDB_VAL_ALL_VALID;
+    }
+    if (pi.op == kCpuPredIsNull) {
+        return cd.validity_mode == TZDB_VAL_ALL_NULL;
+    }
+    if (cd.validity_mode != TZDB_VAL_ALL_VALID || cd.zone_map.has_min_max == 0u ||
+        cd.zone_map.is_floating || cd.zone_map.is_unsigned) {
+        return false;
+    }
+    const int64_t mn = cd.zone_map.min_i64;
+    const int64_t mx = cd.zone_map.max_i64;
+    if (mn > mx) return false;
+    switch (pi.op) {
+    case tqex_gpu_store::RP_EQ:
+        return mn == mx && mn == pi.vals[0];
+    case tqex_gpu_store::RP_NE:
+        return mx < pi.vals[0] || mn > pi.vals[0];
+    case tqex_gpu_store::RP_LT:
+        return mx < pi.vals[0];
+    case tqex_gpu_store::RP_LE:
+        return mx <= pi.vals[0];
+    case tqex_gpu_store::RP_GT:
+        return mn > pi.vals[0];
+    case tqex_gpu_store::RP_GE:
+        return mn >= pi.vals[0];
+    case tqex_gpu_store::RP_IN: {
+        if (mn != mx) return false;
+        const int32_t cnt = (pi.in_count < 8) ? pi.in_count : 8;
+        for (int32_t k = 0; k < cnt; ++k) {
+            if (mn == pi.vals[k]) return true;
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+static inline bool EvalCasePredOp(int32_t op, bool is_valid, int64_t v, int64_t cmp_val) {
+    if (!is_valid) return false;
+    switch (op) {
+    case tqex_gpu_store::RP_EQ: return v == cmp_val;
+    case tqex_gpu_store::RP_NE: return v != cmp_val;
+    case tqex_gpu_store::RP_LT: return v < cmp_val;
+    case tqex_gpu_store::RP_LE: return v <= cmp_val;
+    case tqex_gpu_store::RP_GT: return v > cmp_val;
+    case tqex_gpu_store::RP_GE: return v >= cmp_val;
+    default: return false;
+    }
+}
+
+static inline bool ByteSubstrContains(const uint8_t *hay, uint32_t hlen, const uint8_t *needle,
+                                      uint32_t nlen) {
+    if (nlen == 0u) return true;
+    if (nlen > hlen) return false;
+    const uint8_t first = needle[0];
+    const uint32_t limit = hlen - nlen;
+    uint32_t pos = 0u;
+    while (pos <= limit) {
+        const void *found = std::memchr(hay + pos, first, static_cast<size_t>(limit - pos + 1u));
+        if (!found) return false;
+        const uint32_t idx = static_cast<uint32_t>(static_cast<const uint8_t *>(found) - hay);
+        if (nlen == 1u || std::memcmp(hay + idx + 1u, needle + 1u, nlen - 1u) == 0) {
+            return true;
+        }
+        pos = idx + 1u;
+    }
+    return false;
+}
+
+static inline int CompareBytesLex(const uint8_t *a, uint32_t alen, const uint8_t *b,
+                                  uint32_t blen) {
+    const uint32_t m = std::min<uint32_t>(alen, blen);
+    if (m > 0u) {
+        const int cmp = std::memcmp(a, b, m);
+        if (cmp != 0) return cmp;
+    }
+    return (alen < blen) ? -1 : ((alen > blen) ? 1 : 0);
+}
+
+static inline int64_t FloorDivI64(int64_t a, int64_t b) {
+    int64_t q = a / b;
+    int64_t r = a % b;
+    if (r < 0LL) q -= 1LL;
+    return q;
+}
+
+static inline int64_t EvalTemporalExpr(int32_t opcode, int64_t ts_us) {
+    switch (opcode) {
+    case TQEX_EXPRESSION_OPCODE_DATE_TRUNC_SECOND:
+        return FloorDivI64(ts_us, 1000000LL) * 1000000LL;
+    case TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE:
+        return FloorDivI64(ts_us, 60000000LL) * 60000000LL;
+    case TQEX_EXPRESSION_OPCODE_DATE_TRUNC_HOUR:
+        return FloorDivI64(ts_us, 3600000000LL) * 3600000000LL;
+    case TQEX_EXPRESSION_OPCODE_DATE_TRUNC_DAY:
+        return FloorDivI64(ts_us, 86400000000LL);
+    case TQEX_EXPRESSION_OPCODE_EXTRACT_MINUTE: {
+        const int64_t total_sec = FloorDivI64(ts_us, 1000000LL);
+        int64_t rem = total_sec % 3600LL;
+        if (rem < 0LL) rem += 3600LL;
+        return rem / 60LL;
+    }
+    default:
+        return ts_us;
+    }
+}
+
+static bool DecodeFixedRgInnerToI64(const TzdbTableHandle &tz, uint32_t col_idx, uint32_t rg_idx,
+                                    const std::shared_ptr<const std::vector<uint8_t>> &inner_ptr,
+                                    std::vector<int64_t> &vals, std::vector<uint64_t> &vbits,
+                                    bool &all_valid, bool &all_null, std::string &err) {
+    const TzdbChunkDesc &cd = tz.chunk(col_idx, rg_idx);
+    const TzdbColSchema &sc = tz.col_schema(col_idx);
+    const uint32_t n = cd.row_count;
+    all_valid = (cd.validity_mode == TZDB_VAL_ALL_VALID);
+    all_null = (cd.validity_mode == TZDB_VAL_ALL_NULL);
+    vals.resize(n);
+    if (all_null || n == 0u) {
+        vbits.clear();
+        return true;
+    }
+    const uint32_t vwords = all_valid ? 0u : ((n + 63u) / 64u);
+    vbits.resize(vwords);
+    uint64_t *vp = vwords ? vbits.data() : nullptr;
+
+    const uint8_t eb = sc.type_width;
+    std::vector<uint8_t> raw(static_cast<size_t>(n) * eb);
+    if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA) {
+        if (!tz.DecodeFixedRgCpu(col_idx, rg_idx, raw.data(), vp, err)) return false;
+    } else {
+        if (!inner_ptr) {
+            err = "missing inner fixed chunk buffer";
+            return false;
+        }
+        TzdbChunkDesc cd_none = cd;
+        cd_none.outer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
+        cd_none.compressed_bytes = static_cast<uint32_t>(inner_ptr->size());
+        if (!DecodeTzdbFixedChunkCpu(cd_none, sc, inner_ptr->data(), raw.data(), vp, err)) {
+            return false;
+        }
+    }
+
+    int64_t *dst = vals.data();
+    switch (sc.logical_type) {
+    case TZDB_TYPE_BOOL:
+    case TZDB_TYPE_UINT8: {
+        const uint8_t *s = raw.data();
+        for (uint32_t i = 0u; i < n; ++i) dst[i] = static_cast<int64_t>(s[i]);
+        break;
+    }
+    case TZDB_TYPE_INT8: {
+        const int8_t *s = reinterpret_cast<const int8_t *>(raw.data());
+        for (uint32_t i = 0u; i < n; ++i) dst[i] = static_cast<int64_t>(s[i]);
+        break;
+    }
+    case TZDB_TYPE_INT16: {
+        const int16_t *s = reinterpret_cast<const int16_t *>(raw.data());
+        for (uint32_t i = 0u; i < n; ++i) dst[i] = static_cast<int64_t>(s[i]);
+        break;
+    }
+    case TZDB_TYPE_UINT16: {
+        const uint16_t *s = reinterpret_cast<const uint16_t *>(raw.data());
+        for (uint32_t i = 0u; i < n; ++i) dst[i] = static_cast<int64_t>(s[i]);
+        break;
+    }
+    case TZDB_TYPE_INT32:
+    case TZDB_TYPE_DATE: {
+        const int32_t *s = reinterpret_cast<const int32_t *>(raw.data());
+        for (uint32_t i = 0u; i < n; ++i) dst[i] = static_cast<int64_t>(s[i]);
+        break;
+    }
+    case TZDB_TYPE_UINT32: {
+        const uint32_t *s = reinterpret_cast<const uint32_t *>(raw.data());
+        for (uint32_t i = 0u; i < n; ++i) dst[i] = static_cast<int64_t>(s[i]);
+        break;
+    }
+    case TZDB_TYPE_INT64:
+    case TZDB_TYPE_TIMESTAMP:
+    case TZDB_TYPE_TIMESTAMP_S:
+    case TZDB_TYPE_TIMESTAMP_MS:
+    case TZDB_TYPE_TIMESTAMP_NS:
+        std::memcpy(dst, raw.data(), static_cast<size_t>(n) * sizeof(int64_t));
+        break;
+    default:
+        err = "unsupported fixed logical type in tzdb CPU executor";
+        return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// Parsed View over TZDB_INNER_VARCHAR_DICT_SUBSTREAM (Zero String Copies!)
+// ============================================================================
+
+struct DictSubstreamView {
+    bool ok = false;
+    uint32_t num_rows = 0u;
+    uint32_t dict_entries = 0u;
+    uint32_t total_dict_bytes = 0u;
+    uint32_t empty_code = TZDB_NO_EMPTY_CODE;
+    uint32_t code_bytes = 1u;
+    uint8_t bytes_backwards = 0u;
+    uint8_t ends_mode = 0u;
+    const uint8_t *dict_ptr = nullptr;
+    const uint8_t *codes_ptr = nullptr;
+    // dict_starts[c], dict_lens[c] give exact slice inside dict_ptr for code c in [0..dict_entries)
+    // (or inside fc_decoded_buf when ends_mode == 2).
+    std::vector<uint32_t> dict_starts;
+    std::vector<uint32_t> dict_lens;
+    std::vector<uint8_t> fc_decoded_buf;
+
+    inline uint32_t RowCode(uint32_t r) const {
+        if (code_bytes == 1u) return codes_ptr[r];
+        if (code_bytes == 2u) {
+            return static_cast<uint32_t>(codes_ptr[r]) |
+                   (static_cast<uint32_t>(codes_ptr[static_cast<size_t>(num_rows) + r]) << 8u);
+        }
+        return static_cast<uint32_t>(codes_ptr[r]) |
+               (static_cast<uint32_t>(codes_ptr[static_cast<size_t>(num_rows) + r]) << 8u) |
+               (static_cast<uint32_t>(codes_ptr[static_cast<size_t>(num_rows) * 2u + r]) << 16u);
+    }
+
+    inline const uint8_t *DictData(uint32_t code, uint32_t &len_out) const {
+        len_out = dict_lens[code];
+        const uint8_t *base = (ends_mode == 2u) ? fc_decoded_buf.data() : dict_ptr;
+        return base + dict_starts[code];
+    }
+};
+
+static bool ParseVarcharDictSubstream(const uint8_t *in, uint32_t in_len, uint32_t expected_rows,
+                                      bool need_dict_offsets, DictSubstreamView &out) {
+    out = DictSubstreamView();
+    if (!in || in_len < sizeof(TzdbInnerVarcharDictSubstreamHeader)) return false;
+    TzdbInnerVarcharDictSubstreamHeader sh;
+    std::memcpy(&sh, in, sizeof(sh));
+    if (sh.num_rows != expected_rows || sh.dict_entries == 0u ||
+        (sh.code_bytes != 1u && sh.code_bytes != 2u && sh.code_bytes != 3u)) {
+        return false;
+    }
+    const uint32_t ends_padded = tzdb_align_up_u32(sh.ends_bytes, 8u);
+    const uint32_t dict_payload_len = (sh.ends_mode == 2u) ? sh.fc_stream_bytes : sh.total_dict_bytes;
+    const uint32_t dict_payload_padded = tzdb_align_up_u32(dict_payload_len, 8u);
+    const uint64_t codes_bytes = static_cast<uint64_t>(sh.code_bytes) * expected_rows;
+    const uint64_t off_ends = sizeof(sh);
+    const uint64_t off_dict = off_ends + ends_padded;
+    const uint64_t off_codes = off_dict + dict_payload_padded;
+    if (off_codes + codes_bytes > in_len) return false;
+
+    out.num_rows = expected_rows;
+    out.dict_entries = sh.dict_entries;
+    out.total_dict_bytes = sh.total_dict_bytes;
+    out.empty_code = sh.empty_code;
+    out.code_bytes = sh.code_bytes;
+    out.bytes_backwards = sh.bytes_backwards;
+    out.ends_mode = sh.ends_mode;
+    out.dict_ptr = in + off_dict;
+    out.codes_ptr = in + off_codes;
+
+    if (!need_dict_offsets) {
+        out.ok = true;
+        return true;
+    }
+
+    const uint8_t *ends_ptr = in + off_ends;
+    out.dict_starts.assign(sh.dict_entries, 0u);
+    out.dict_lens.assign(sh.dict_entries, 0u);
+
+    if (sh.ends_mode == 1u) {
+        if (sh.ends_bytes < sh.dict_entries * 2u) return false;
+        uint32_t cum = 0u;
+        for (uint32_t c = 0u; c < sh.dict_entries; ++c) {
+            uint16_t len16 = 0u;
+            std::memcpy(&len16, ends_ptr + static_cast<size_t>(c) * 2u, 2u);
+            const uint32_t l = static_cast<uint32_t>(len16);
+            if (cum + l > sh.total_dict_bytes) return false;
+            out.dict_lens[c] = l;
+            if (sh.bytes_backwards == 1u) {
+                cum += l;
+                out.dict_starts[c] = sh.total_dict_bytes - cum;
+            } else {
+                out.dict_starts[c] = cum;
+                cum += l;
+            }
+        }
+    } else if (sh.ends_mode == 0u) {
+        if (sh.ends_bytes < sh.dict_entries * 4u) return false;
+        uint32_t prev = 0u;
+        for (uint32_t c = 0u; c < sh.dict_entries; ++c) {
+            const uint32_t end_c = tzdb_read_u32_le(ends_ptr + static_cast<size_t>(c) * 4u);
+            if (end_c < prev || end_c > sh.total_dict_bytes) return false;
+            const uint32_t l = end_c - prev;
+            out.dict_lens[c] = l;
+            out.dict_starts[c] = (sh.bytes_backwards == 1u) ? (sh.total_dict_bytes - end_c) : prev;
+            prev = end_c;
+        }
+    } else if (sh.ends_mode == 2u && sh.bytes_backwards == 2u) {
+        // 16-entry Front-Coded sorted dictionary
+        const uint32_t ng = (sh.dict_entries + TZDB_FC_RESTART_INTERVAL - 1u) / TZDB_FC_RESTART_INTERVAL;
+        if (sh.ends_bytes < ng * 8u) return false;
+        out.fc_decoded_buf.resize(sh.total_dict_bytes);
+        const uint8_t *fc = in + off_dict;
+        uint32_t out_pos = 0u;
+        for (uint32_t g = 0u; g < ng; ++g) {
+            uint32_t fpos = tzdb_read_u32_le(ends_ptr + static_cast<size_t>(g) * 4u);
+            const uint32_t e_begin = g * TZDB_FC_RESTART_INTERVAL;
+            const uint32_t e_end = std::min<uint32_t>(sh.dict_entries, e_begin + TZDB_FC_RESTART_INTERVAL);
+            uint32_t prev_start = 0u;
+            uint32_t prev_len = 0u;
+            for (uint32_t e = e_begin; e < e_end; ++e) {
+                if (fpos + 2u > sh.fc_stream_bytes) return false;
+                const uint32_t lcp = fc[fpos++];
+                uint32_t slen = fc[fpos++];
+                if (slen == 255u) {
+                    if (fpos + 4u > sh.fc_stream_bytes) return false;
+                    slen = tzdb_read_u32_le(fc + fpos);
+                    fpos += 4u;
+                }
+                if (lcp > prev_len || fpos + slen > sh.fc_stream_bytes ||
+                    out_pos + lcp + slen > sh.total_dict_bytes) {
+                    return false;
+                }
+                if (lcp > 0u) {
+                    std::memcpy(out.fc_decoded_buf.data() + out_pos,
+                                out.fc_decoded_buf.data() + prev_start, lcp);
+                }
+                if (slen > 0u) {
+                    std::memcpy(out.fc_decoded_buf.data() + out_pos + lcp, fc + fpos, slen);
+                    fpos += slen;
+                }
+                out.dict_starts[e] = out_pos;
+                out.dict_lens[e] = lcp + slen;
+                prev_start = out_pos;
+                prev_len = lcp + slen;
+                out_pos += prev_len;
+            }
+        }
+    } else {
+        return false;
+    }
+
+    out.ok = true;
+    return true;
+}
+
+// Selectively decodes ONLY the 16-entry Front-Coded restart groups that have at least one
+// active dictionary code (`code_counts[e] > 0`). Populates `dsv.dict_starts`, `dsv.dict_lens`,
+// and `dsv.fc_decoded_buf` for all active codes.
+static bool DecodeSelectedFcDictGroups(const uint8_t *in, uint32_t in_len,
+                                       const std::vector<uint32_t> &code_counts,
+                                       DictSubstreamView &dsv) {
+    if (!in || in_len < sizeof(TzdbInnerVarcharDictSubstreamHeader)) return false;
+    TzdbInnerVarcharDictSubstreamHeader sh;
+    std::memcpy(&sh, in, sizeof(sh));
+    if (sh.ends_mode != 2u || sh.bytes_backwards != 2u || sh.dict_entries != dsv.dict_entries ||
+        code_counts.size() != sh.dict_entries) {
+        return false;
+    }
+    const uint32_t ng =
+        (sh.dict_entries + TZDB_FC_RESTART_INTERVAL - 1u) / TZDB_FC_RESTART_INTERVAL;
+    const uint32_t ends_padded = tzdb_align_up_u32(sh.ends_bytes, 8u);
+    const uint64_t off_ends = sizeof(sh);
+    const uint64_t off_fc = off_ends + ends_padded;
+    if (sh.ends_bytes < ng * 8u || off_fc + sh.fc_stream_bytes > in_len) return false;
+
+    const uint8_t *ends_ptr = in + off_ends;
+    const uint8_t *fc = in + off_fc;
+
+    std::vector<uint32_t> active_groups;
+    std::vector<uint32_t> group_last_e;
+    active_groups.reserve(ng);
+    group_last_e.reserve(ng);
+    size_t est_bytes = 0u;
+    for (uint32_t g = 0u; g < ng; ++g) {
+        const uint32_t e_begin = g * TZDB_FC_RESTART_INTERVAL;
+        const uint32_t e_end =
+            std::min<uint32_t>(sh.dict_entries, e_begin + TZDB_FC_RESTART_INTERVAL);
+        bool grp_active = false;
+        uint32_t last_e = e_begin;
+        for (uint32_t e = e_begin; e < e_end; ++e) {
+            if (e > 0u && code_counts[e] > 0u) {
+                grp_active = true;
+                last_e = e;
+            }
+        }
+        if (!grp_active) continue;
+        active_groups.push_back(g);
+        group_last_e.push_back(last_e);
+        const uint32_t roo0 = tzdb_read_u32_le(ends_ptr + static_cast<size_t>(ng + g) * 4u);
+        const uint32_t roo1 =
+            (g + 1u < ng) ? tzdb_read_u32_le(ends_ptr + static_cast<size_t>(ng + g + 1u) * 4u)
+                          : sh.total_dict_bytes;
+        if (roo1 >= roo0 && roo1 <= sh.total_dict_bytes) {
+            est_bytes += static_cast<size_t>(roo1 - roo0);
+        }
+    }
+
+    dsv.dict_starts.assign(sh.dict_entries, 0u);
+    dsv.dict_lens.assign(sh.dict_entries, 0u);
+    const size_t init_sz = (est_bytes > 0u) ? est_bytes : 1u;
+    dsv.fc_decoded_buf.resize(init_sz);
+
+    uint32_t out_pos = 0u;
+    for (size_t gi = 0u; gi < active_groups.size(); ++gi) {
+        const uint32_t g = active_groups[gi];
+        const uint32_t e_begin = g * TZDB_FC_RESTART_INTERVAL;
+        const uint32_t last_e = group_last_e[gi];
+        uint32_t fpos = tzdb_read_u32_le(ends_ptr + static_cast<size_t>(g) * 4u);
+        if (fpos > sh.fc_stream_bytes) return false;
+        uint32_t prev_start = 0u;
+        uint32_t prev_len = 0u;
+        for (uint32_t e = e_begin; e <= last_e; ++e) {
+            if (fpos + 2u > sh.fc_stream_bytes) return false;
+            const uint32_t lcp = fc[fpos++];
+            uint32_t slen = fc[fpos++];
+            if (slen == 255u) {
+                if (fpos + 4u > sh.fc_stream_bytes) return false;
+                slen = tzdb_read_u32_le(fc + fpos);
+                fpos += 4u;
+            }
+            if (lcp > prev_len || static_cast<uint64_t>(fpos) + slen > sh.fc_stream_bytes ||
+                static_cast<uint64_t>(out_pos) + lcp + slen > sh.total_dict_bytes) {
+                return false;
+            }
+            const uint32_t full_len = lcp + slen;
+            if (full_len > 0u) {
+                const size_t need_sz = static_cast<size_t>(out_pos) + full_len;
+                if (need_sz > dsv.fc_decoded_buf.size()) {
+                    dsv.fc_decoded_buf.resize(
+                        std::max<size_t>(dsv.fc_decoded_buf.size() * 2u, need_sz));
+                }
+                uint8_t *dst_base = dsv.fc_decoded_buf.data();
+                if (lcp > 0u) {
+                    std::memcpy(dst_base + out_pos, dst_base + prev_start, lcp);
+                }
+                if (slen > 0u) {
+                    std::memcpy(dst_base + out_pos + lcp, fc + fpos, slen);
+                    fpos += slen;
+                }
+            }
+            dsv.dict_starts[e] = out_pos;
+            dsv.dict_lens[e] = full_len;
+            prev_start = out_pos;
+            prev_len = full_len;
+            out_pos += full_len;
+        }
+    }
+    dsv.fc_decoded_buf.resize(out_pos > 0u ? static_cast<size_t>(out_pos) : 1u);
+    return true;
+}
+
+// Decodes a single dictionary entry `code` from its 16-entry Front-Coded restart group
+// without decompressing the rest of the RG dictionary.
+static bool DecodeSingleFcDictEntry(const uint8_t *in, uint32_t in_len, uint32_t code,
+                                    std::string &out_str) {
+    out_str.clear();
+    if (!in || in_len < sizeof(TzdbInnerVarcharDictSubstreamHeader)) return false;
+    TzdbInnerVarcharDictSubstreamHeader sh;
+    std::memcpy(&sh, in, sizeof(sh));
+    if (sh.ends_mode != 2u || sh.bytes_backwards != 2u || code >= sh.dict_entries) {
+        return false;
+    }
+    if (code == 0u) return true;
+    const uint32_t ng =
+        (sh.dict_entries + TZDB_FC_RESTART_INTERVAL - 1u) / TZDB_FC_RESTART_INTERVAL;
+    const uint32_t ends_padded = tzdb_align_up_u32(sh.ends_bytes, 8u);
+    const uint64_t off_ends = sizeof(sh);
+    const uint64_t off_fc = off_ends + ends_padded;
+    if (sh.ends_bytes < ng * 8u || off_fc + sh.fc_stream_bytes > in_len) return false;
+
+    const uint32_t g = code / TZDB_FC_RESTART_INTERVAL;
+    const uint32_t e_begin = g * TZDB_FC_RESTART_INTERVAL;
+    const uint8_t *ends_ptr = in + off_ends;
+    const uint8_t *fc = in + off_fc;
+    uint32_t fpos = tzdb_read_u32_le(ends_ptr + static_cast<size_t>(g) * 4u);
+    if (fpos > sh.fc_stream_bytes) return false;
+
+    std::string cur;
+    for (uint32_t e = e_begin; e <= code; ++e) {
+        if (fpos + 2u > sh.fc_stream_bytes) return false;
+        const uint32_t lcp = fc[fpos++];
+        uint32_t slen = fc[fpos++];
+        if (slen == 255u) {
+            if (fpos + 4u > sh.fc_stream_bytes) return false;
+            slen = tzdb_read_u32_le(fc + fpos);
+            fpos += 4u;
+        }
+        if (lcp > cur.size() || static_cast<uint64_t>(fpos) + slen > sh.fc_stream_bytes) {
+            return false;
+        }
+        cur.resize(lcp);
+        if (slen > 0u) {
+            cur.append(reinterpret_cast<const char *>(fc + fpos), slen);
+            fpos += slen;
+        }
+    }
+    out_str.swap(cur);
+    return true;
+}
+
+// Generic decoded VARCHAR RG fallback for non-DICT_SUBSTREAM chunks.
+struct DecodedVarcharRg {
+    bool use_dict_sub = false;
+    bool all_null = false;
+    DictSubstreamView dsv;
+    std::vector<uint32_t> offsets;
+    std::vector<uint8_t> bytes;
+    std::vector<uint64_t> vbits;
+
+    inline bool RowStr(uint32_t r, const uint8_t *&ptr, uint32_t &len) const {
+        if (all_null) return false;
+        if (use_dict_sub) {
+            const uint32_t c = dsv.RowCode(r);
+            if (c == 0u) return false;
+            ptr = dsv.DictData(c, len);
+            return true;
+        }
+        if (!vbits.empty() && !BitValid(vbits.data(), r)) return false;
+        const uint32_t o0 = offsets[r];
+        const uint32_t o1 = offsets[r + 1u];
+        ptr = bytes.data() + o0;
+        len = o1 - o0;
+        return true;
+    }
+};
+
+static bool OpenVarcharRgInner(const TzdbTableHandle &tz, uint32_t col_idx, uint32_t rg_idx,
+                               const std::shared_ptr<const std::vector<uint8_t>> &inner_ptr,
+                               bool need_dict_offsets, DecodedVarcharRg &out, std::string &err) {
+    out = DecodedVarcharRg();
+    const TzdbChunkDesc &cd = tz.chunk(col_idx, rg_idx);
+    if (cd.validity_mode == TZDB_VAL_ALL_NULL || cd.row_count == 0u) {
+        out.all_null = true;
+        return true;
+    }
+    if (cd.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM && inner_ptr &&
+        ParseVarcharDictSubstream(inner_ptr->data(), static_cast<uint32_t>(inner_ptr->size()),
+                                  cd.row_count, need_dict_offsets, out.dsv)) {
+        out.use_dict_sub = true;
+        return true;
+    }
+    if (cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
+        return tz.DecodeVarcharRgCpu(col_idx, rg_idx, out.offsets, out.bytes, out.vbits, err);
+    }
+    if (!inner_ptr) {
+        err = "missing inner varchar chunk buffer";
+        return false;
+    }
+    TzdbChunkDesc cd_none = cd;
+    cd_none.outer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
+    cd_none.compressed_bytes = static_cast<uint32_t>(inner_ptr->size());
+    return DecodeTzdbVarcharChunkCpu(cd_none, inner_ptr->data(), out.offsets, out.bytes, out.vbits,
+                                     err);
+}
+
+// ============================================================================
+// Common Plan & Pruning Helpers
+// ============================================================================
+
+static bool ResolveTzdbTable(ClientContext &ctx, const NativePlan &plan, DuckTableEntry *&dt_out,
+                             std::shared_ptr<TzdbTableHandle> &tz_out) {
+    dt_out = nullptr;
+    tz_out.reset();
+    if (!plan.scan || !plan.scan->bind_data || plan.scan->function.name != "seq_scan") {
+        return false;
+    }
+    auto &tbl = plan.scan->bind_data->Cast<TableScanBindData>().table;
+    if (!tbl.IsDuckTable()) return false;
+    auto &dt = tbl.Cast<DuckTableEntry>();
+    if (!IsTableCleanForGpuResidentCache(ctx, dt)) return false;
+    std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt);
+    if (!tz || tz->total_rows() == 0ULL || tz->total_rows() > (1ULL << 30) || tz->rg_count() == 0u) {
+        return false;
+    }
+    dt_out = &dt;
+    tz_out = std::move(tz);
+    return true;
+}
+
+static bool ExtractLinearPreds(const NativePlan &plan, DuckTableEntry &dt,
+                               std::vector<GpuFiltTopNPredItem> &out_preds,
+                               std::vector<uint32_t> &out_col_ids) {
+    out_preds.clear();
+    out_col_ids.clear();
+    if (!plan.scan) return false;
+    const NativeScanSpec &scan = *plan.scan;
+    auto extract_tf = [&](const TableFilter &tf, idx_t slot, const LogicalType &ct,
+                          uint32_t cidx) -> bool {
+        // Recursive lambda helper via std::function (strict C++11)
+        std::function<bool(const TableFilter &, int)> rec = [&](const TableFilter &f,
+                                                                int depth) -> bool {
+            if (depth > 8) return false;
+            if (f.filter_type == TableFilterType::OPTIONAL_FILTER) {
+                const auto &opt = f.Cast<OptionalFilter>();
+                return !opt.child_filter || rec(*opt.child_filter, depth + 1);
+            }
+            if (f.filter_type == TableFilterType::CONJUNCTION_AND) {
+                const auto &conj = f.Cast<ConjunctionAndFilter>();
+                for (size_t i = 0u; i < conj.child_filters.size(); ++i) {
+                    if (conj.child_filters[i] && !rec(*conj.child_filters[i], depth + 1)) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (!IsCpuSupportedFixedType(ct)) return false;
+            GpuFiltTopNPredItem item;
+            std::memset(&item, 0, sizeof(item));
+            item.scan_slot = slot;
+            item.in_count = 1;
+            if (f.filter_type == TableFilterType::IS_NULL) {
+                item.op = kCpuPredIsNull;
+                out_preds.push_back(item);
+                out_col_ids.push_back(cidx);
+                return true;
+            }
+            if (f.filter_type == TableFilterType::IS_NOT_NULL) {
+                item.op = kCpuPredIsNotNull;
+                out_preds.push_back(item);
+                out_col_ids.push_back(cidx);
+                return true;
+            }
+            if (f.filter_type == TableFilterType::CONSTANT_COMPARISON) {
+                const auto &cf = f.Cast<ConstantFilter>();
+                if (cf.constant.IsNull()) return false;
+                int64_t cv = 0LL;
+                switch (cf.constant.type().id()) {
+                case LogicalTypeId::BOOLEAN: cv = cf.constant.GetValue<bool>() ? 1LL : 0LL; break;
+                case LogicalTypeId::TINYINT: cv = cf.constant.GetValue<int8_t>(); break;
+                case LogicalTypeId::SMALLINT: cv = cf.constant.GetValue<int16_t>(); break;
+                case LogicalTypeId::INTEGER: cv = cf.constant.GetValue<int32_t>(); break;
+                case LogicalTypeId::BIGINT: cv = cf.constant.GetValue<int64_t>(); break;
+                case LogicalTypeId::UTINYINT: cv = cf.constant.GetValue<uint8_t>(); break;
+                case LogicalTypeId::USMALLINT: cv = cf.constant.GetValue<uint16_t>(); break;
+                case LogicalTypeId::UINTEGER: cv = cf.constant.GetValue<uint32_t>(); break;
+                case LogicalTypeId::DATE: cv = cf.constant.GetValue<date_t>().days; break;
+                case LogicalTypeId::TIMESTAMP: cv = cf.constant.GetValue<timestamp_t>().value; break;
+                case LogicalTypeId::TIMESTAMP_TZ:
+                    cv = cf.constant.GetValue<timestamp_tz_t>().value;
+                    break;
+                default: return false;
+                }
+                switch (cf.comparison_type) {
+                case ExpressionType::COMPARE_EQUAL: item.op = tqex_gpu_store::RP_EQ; break;
+                case ExpressionType::COMPARE_NOTEQUAL: item.op = tqex_gpu_store::RP_NE; break;
+                case ExpressionType::COMPARE_LESSTHAN: item.op = tqex_gpu_store::RP_LT; break;
+                case ExpressionType::COMPARE_LESSTHANOREQUALTO: item.op = tqex_gpu_store::RP_LE; break;
+                case ExpressionType::COMPARE_GREATERTHAN: item.op = tqex_gpu_store::RP_GT; break;
+                case ExpressionType::COMPARE_GREATERTHANOREQUALTO: item.op = tqex_gpu_store::RP_GE; break;
+                default: return false;
+                }
+                item.vals[0] = cv;
+                out_preds.push_back(item);
+                out_col_ids.push_back(cidx);
+                return true;
+            }
+            return false;
+        };
+        return rec(tf, 0);
+    };
+
+    if (scan.table_filters && !scan.table_filters->filters.empty()) {
+        for (auto it = scan.table_filters->filters.begin();
+             it != scan.table_filters->filters.end(); ++it) {
+            if (!it->second) continue;
+            const idx_t tf_slot = it->first;
+            if (tf_slot >= scan.column_ids.size() || scan.column_ids[tf_slot].IsVirtualColumn()) {
+                return false;
+            }
+            const StorageIndex fsi = ResolveLateFetchStorageIndex(dt, scan.column_ids[tf_slot]);
+            const LogicalType ftype = dt.GetColumn(scan.column_ids[tf_slot].ToLogical()).GetType();
+            if (!extract_tf(*it->second, tf_slot, ftype, static_cast<uint32_t>(fsi.GetPrimaryIndex()))) {
+                return false;
+            }
+        }
+    }
+    if (plan.linear_filter_fusion_selected) {
+        const idx_t col_id_slot =
+            scan.projection_ids.empty()
+                ? plan.linear_input_index
+                : (plan.linear_input_index < scan.projection_ids.size()
+                       ? static_cast<idx_t>(scan.projection_ids[plan.linear_input_index])
+                       : scan.column_ids.size());
+        if (col_id_slot >= scan.column_ids.size() || scan.column_ids[col_id_slot].IsVirtualColumn()) {
+            return false;
+        }
+        const StorageIndex si = ResolveLateFetchStorageIndex(dt, scan.column_ids[col_id_slot]);
+        GpuFiltTopNPredItem item;
+        std::memset(&item, 0, sizeof(item));
+        item.scan_slot = plan.linear_input_index;
+        item.in_count = 1;
+        item.vals[0] = plan.linear_filter_int64_value;
+        switch (plan.linear_filter_compare_kind) {
+        case TQEX_FILTER_COMPARE_EQ: item.op = tqex_gpu_store::RP_EQ; break;
+        case TQEX_FILTER_COMPARE_NE: item.op = tqex_gpu_store::RP_NE; break;
+        case TQEX_FILTER_COMPARE_LT: item.op = tqex_gpu_store::RP_LT; break;
+        case TQEX_FILTER_COMPARE_LE: item.op = tqex_gpu_store::RP_LE; break;
+        case TQEX_FILTER_COMPARE_GT: item.op = tqex_gpu_store::RP_GT; break;
+        case TQEX_FILTER_COMPARE_GE: item.op = tqex_gpu_store::RP_GE; break;
+        default: return false;
+        }
+        out_preds.push_back(item);
+        out_col_ids.push_back(static_cast<uint32_t>(si.GetPrimaryIndex()));
+    }
+    return true;
+}
+
+static bool PruneTzdbRgs(ClientContext &ctx, DuckTableEntry &dt, const NativeScanSpec &scan,
+                         const GpuFiltTopNPredSet &pset, RowGroupCollectionView &rg_view,
+                         RowGroupPruneResult &pr) {
+    std::vector<RgFilterPred> rg_preds;
+    rg_preds.reserve(pset.fixed_preds.size());
+    for (size_t i = 0u; i < pset.fixed_preds.size(); ++i) {
+        const GpuFiltTopNPredItem &pi = pset.fixed_preds[i];
+        const StorageIndex si = ResolveLateFetchStorageIndex(dt, scan.column_ids[pi.scan_slot]);
+        tqex_gpu_store::ResFixedPred rp;
+        std::memset(&rp, 0, sizeof(rp));
+        rp.col_idx = static_cast<uint32_t>(si.GetPrimaryIndex());
+        rp.op = pi.op;
+        rp.in_count = pi.in_count;
+        for (int k = 0; k < 8; ++k) rp.vals[k] = pi.vals[k];
+        RgFilterPred rgp;
+        if (RowGroupPruner::FromResFixedPred(rp, scan.output_types[pi.scan_slot], rgp)) {
+            rg_preds.push_back(rgp);
+        }
+    }
+    if (!RowGroupPruner::PruneRowGroups(ctx, dt, rg_preds, rg_view, pr)) {
+        return false;
+    }
+    uint32_t extra_pruned = 0u;
+    if (pset.has_nonempty_str && !pr.surviving.empty()) {
+        const StorageIndex ne_si =
+            ResolveLateFetchStorageIndex(dt, scan.column_ids[pset.nonempty_str_slot]);
+        uint32_t p = 0u;
+        GpuFiltTopNPruneByStringStats(rg_view, ne_si.GetPrimaryIndex(), true, 0u, false,
+                                      pr.surviving, pr.surviving_rows, p);
+        extra_pruned += p;
+    }
+    if (pset.has_like && !pr.surviving.empty()) {
+        const StorageIndex lk_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[pset.like_slot]);
+        const uint32_t min_len =
+            (pset.like_negate == 0) ? static_cast<uint32_t>(pset.like_lit.size()) : 0u;
+        uint32_t p = 0u;
+        GpuFiltTopNPruneByStringStats(rg_view, lk_si.GetPrimaryIndex(), false, min_len,
+                                      pset.like_negate != 0, pr.surviving, pr.surviving_rows, p);
+        extra_pruned += p;
+    }
+    pr.pruned_rgs += extra_pruned;
+    return true;
+}
+
+static void ComputeSurvivingColWork(const TzdbTableHandle &tz, const std::vector<uint32_t> &cols,
+                                    const std::vector<RowGroupInfo> &surviving,
+                                    uint64_t &total_comp_bytes_out, uint64_t &rle_const_chunks_out,
+                                    uint64_t &total_chunks_out) {
+    total_comp_bytes_out = 0ULL;
+    rle_const_chunks_out = 0ULL;
+    total_chunks_out = 0ULL;
+    std::vector<uint32_t> uniq = cols;
+    std::sort(uniq.begin(), uniq.end());
+    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+    for (size_t ci = 0u; ci < uniq.size(); ++ci) {
+        const uint32_t cidx = uniq[ci];
+        for (size_t ri = 0u; ri < surviving.size(); ++ri) {
+            const TzdbChunkDesc &cd = tz.chunk(cidx, surviving[ri].rg_idx);
+            total_comp_bytes_out += cd.compressed_bytes;
+            ++total_chunks_out;
+            if (cd.inner_codec == TZDB_INNER_CONSTANT || cd.inner_codec == TZDB_INNER_RLE ||
+                cd.validity_mode == TZDB_VAL_ALL_NULL) {
+                ++rle_const_chunks_out;
+            }
+        }
+    }
+}
+
+static bool ExtractTemporalKeyExpr(const NativePlan &plan, idx_t &out_expr_slot,
+                                   idx_t &out_ts_scan_slot, int32_t &out_opcode,
+                                   LogicalTypeId &out_key_type_id) {
+    if (!plan.scan || plan.expression_instructions.size() != 2u ||
+        plan.expression_outputs.size() != 1u || plan.expression_input_indices.size() != 1u ||
+        plan.expression_output_indices.size() != 1u) {
+        return false;
+    }
+    const auto &c_ins = plan.expression_instructions[0];
+    const auto &t_ins = plan.expression_instructions[1];
+    const auto &out = plan.expression_outputs[0];
+    if (c_ins.opcode != TQEX_EXPRESSION_OPCODE_COLUMN ||
+        c_ins.result_type != TQEX_EXPRESSION_SCALAR_TIMESTAMP || c_ins.input_index != 0 ||
+        out.instruction_offset != 0 || out.instruction_count != 2) {
+        return false;
+    }
+    const idx_t ts_slot = plan.expression_input_indices[0];
+    if (ts_slot >= plan.scan->output_types.size() || ts_slot >= plan.scan->column_ids.size() ||
+        plan.scan->column_ids[ts_slot].IsVirtualColumn() ||
+        plan.scan->output_types[ts_slot].id() != LogicalTypeId::TIMESTAMP) {
+        return false;
+    }
+    if ((t_ins.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_SECOND ||
+         t_ins.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_MINUTE ||
+         t_ins.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_HOUR) &&
+        t_ins.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP &&
+        out.result_type == TQEX_EXPRESSION_SCALAR_TIMESTAMP) {
+        out_expr_slot = plan.expression_output_indices[0];
+        out_ts_scan_slot = ts_slot;
+        out_opcode = t_ins.opcode;
+        out_key_type_id = LogicalTypeId::TIMESTAMP;
+        return true;
+    }
+    if (t_ins.opcode == TQEX_EXPRESSION_OPCODE_DATE_TRUNC_DAY &&
+        t_ins.result_type == TQEX_EXPRESSION_SCALAR_DATE &&
+        out.result_type == TQEX_EXPRESSION_SCALAR_DATE) {
+        out_expr_slot = plan.expression_output_indices[0];
+        out_ts_scan_slot = ts_slot;
+        out_opcode = t_ins.opcode;
+        out_key_type_id = LogicalTypeId::DATE;
+        return true;
+    }
+    if (t_ins.opcode == TQEX_EXPRESSION_OPCODE_EXTRACT_MINUTE &&
+        t_ins.result_type == TQEX_EXPRESSION_SCALAR_INT64 &&
+        out.result_type == TQEX_EXPRESSION_SCALAR_INT64) {
+        out_expr_slot = plan.expression_output_indices[0];
+        out_ts_scan_slot = ts_slot;
+        out_opcode = t_ins.opcode;
+        out_key_type_id = LogicalTypeId::BIGINT;
+        return true;
+    }
+    return false;
+}
+
+// ============================================================================
+// Shape 1: Ungrouped Fixed Aggregate & Linear Aggregate (with RLE/CONST Fast Path)
+// ============================================================================
+
+struct UngroupedAggAccum {
+    uint64_t count = 0ULL;
+    __int128 sum = 0;
+    int64_t min_v = std::numeric_limits<int64_t>::max();
+    int64_t max_v = std::numeric_limits<int64_t>::min();
+};
+
+static bool IsShape1UngroupedEligible(ClientContext &ctx, DuckTableEntry &dt,
+                                      const TzdbTableHandle &tz, const NativePlan &plan,
+                                      uint64_t &out_work_bytes) {
+    out_work_bytes = 0ULL;
+    const NativeScanSpec &scan = *plan.scan;
+    if (plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN) {
+        if (plan.linear_aggregate_specs.empty() ||
+            plan.linear_aggregate_specs.size() != plan.types.size() ||
+            !plan.string_filters.empty() || !plan.string_transforms.empty() || plan.string_case ||
+            !plan.expression_instructions.empty()) {
+            return false;
+        }
+        if (!plan.linear_filter_fusion_selected &&
+            (!plan.filter_clauses.empty() || plan.filter_root_index >= 0)) {
+            return false;
+        }
+        for (size_t i = 0u; i < plan.types.size(); ++i) {
+            if (plan.types[i].id() != LogicalTypeId::HUGEINT) return false;
+        }
+        if (plan.linear_input_index >= scan.output_types.size()) return false;
+        const idx_t col_slot =
+            scan.projection_ids.empty()
+                ? plan.linear_input_index
+                : (plan.linear_input_index < scan.projection_ids.size()
+                       ? static_cast<idx_t>(scan.projection_ids[plan.linear_input_index])
+                       : scan.column_ids.size());
+        if (col_slot >= scan.column_ids.size() || scan.column_ids[col_slot].IsVirtualColumn()) {
+            return false;
+        }
+        if (!IsCpuSupportedFixedType(scan.output_types[plan.linear_input_index])) return false;
+
+        std::vector<GpuFiltTopNPredItem> lin_preds;
+        std::vector<uint32_t> pred_cids;
+        if (!ExtractLinearPreds(plan, dt, lin_preds, pred_cids)) return false;
+
+        const StorageIndex si = ResolveLateFetchStorageIndex(dt, scan.column_ids[col_slot]);
+        std::vector<uint32_t> cols = pred_cids;
+        cols.push_back(static_cast<uint32_t>(si.GetPrimaryIndex()));
+
+        std::vector<RgFilterPred> rg_preds;
+        for (size_t i = 0u; i < lin_preds.size(); ++i) {
+            tqex_gpu_store::ResFixedPred rp;
+            std::memset(&rp, 0, sizeof(rp));
+            rp.col_idx = pred_cids[i];
+            rp.op = lin_preds[i].op;
+            rp.in_count = lin_preds[i].in_count;
+            rp.vals[0] = lin_preds[i].vals[0];
+            RgFilterPred rgp;
+            const LogicalType pt = (lin_preds[i].scan_slot < scan.output_types.size())
+                                       ? scan.output_types[lin_preds[i].scan_slot]
+                                       : dt.GetColumn(scan.column_ids[lin_preds[i].scan_slot].ToLogical()).GetType();
+            if (RowGroupPruner::FromResFixedPred(rp, pt, rgp)) rg_preds.push_back(rgp);
+        }
+        RowGroupCollectionView rg_view;
+        RowGroupPruneResult pr;
+        if (!RowGroupPruner::PruneRowGroups(ctx, dt, rg_preds, rg_view, pr)) return false;
+
+        uint64_t comp_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+        ComputeSurvivingColWork(tz, cols, pr.surviving, comp_bytes, rle_cnt, tot_chunks);
+        out_work_bytes = comp_bytes;
+        const bool rle_dom = (tot_chunks > 0ULL && rle_cnt * 2ULL >= tot_chunks);
+        return (comp_bytes <= kSmallUngroupedCompCap) ||
+               (rle_dom && comp_bytes <= kRleUngroupedCompCap) ||
+               (pr.pruned_rgs > 0u && pr.surviving_rows <= kPrunedMaxRows &&
+                comp_bytes <= kPrunedGroupedCompCap);
+    }
+
+    if (plan.kind != NativePlanKind::UNGROUPED_AGGREGATE_SCAN) return false;
+    if (!scan.projection_ids.empty() || plan.aggregates.empty() ||
+        plan.aggregate_output_indices.size() != plan.types.size() ||
+        !plan.expression_instructions.empty() ||
+        !plan.string_filters.empty() || !plan.string_transforms.empty() || plan.string_case ||
+        !plan.varchar_dictionary_requests.empty()) {
+        return false;
+    }
+    if (!plan.ungrouped_affine_outputs.empty()) {
+        if (plan.ungrouped_affine_outputs.size() != plan.types.size()) return false;
+        for (size_t i = 0u; i < plan.ungrouped_affine_outputs.size(); ++i) {
+            const auto &aff = plan.ungrouped_affine_outputs[i];
+            if (aff.base_sum_aggregate_index == DConstants::INVALID_INDEX) continue;
+            if (plan.types[i] != LogicalType::HUGEINT ||
+                aff.base_sum_aggregate_index >= plan.aggregates.size() ||
+                aff.count_aggregate_index >= plan.aggregates.size() ||
+                plan.aggregates[aff.base_sum_aggregate_index].backend_spec.kind !=
+                    TQEX_AGGREGATE_KIND_SUM ||
+                plan.aggregates[aff.count_aggregate_index].backend_spec.kind !=
+                    TQEX_AGGREGATE_KIND_COUNT_VALUE) {
+                return false;
+            }
+        }
+    }
+
+    GpuFiltTopNPredSet pset;
+    if (!GpuFiltTopNExtractAllPredicates(plan, false, 8u, pset)) return false;
+    if (pset.has_like || pset.has_nonempty_str) return false;
+
+    std::vector<uint32_t> cols;
+    for (size_t i = 0u; i < pset.fixed_preds.size(); ++i) {
+        const StorageIndex si =
+            ResolveLateFetchStorageIndex(dt, scan.column_ids[pset.fixed_preds[i].scan_slot]);
+        cols.push_back(static_cast<uint32_t>(si.GetPrimaryIndex()));
+    }
+    for (size_t i = 0u; i < plan.aggregates.size(); ++i) {
+        const NativeAggregateSpec &agg = plan.aggregates[i];
+        if (agg.string_distinct || agg.decimal_product_sum) return false;
+        const int32_t k = agg.backend_spec.kind;
+        if (k == TQEX_AGGREGATE_KIND_COUNT_STAR) {
+            if (agg.result_type != LogicalType::BIGINT) return false;
+            continue;
+        }
+        if (k != TQEX_AGGREGATE_KIND_COUNT_VALUE && k != TQEX_AGGREGATE_KIND_SUM &&
+            k != TQEX_AGGREGATE_KIND_AVG && k != TQEX_AGGREGATE_KIND_MIN &&
+            k != TQEX_AGGREGATE_KIND_MAX) {
+            return false;
+        }
+        if (agg.backend_spec.input_index < 0 ||
+            static_cast<idx_t>(agg.backend_spec.input_index) >= scan.output_types.size() ||
+            static_cast<idx_t>(agg.backend_spec.input_index) >= scan.column_ids.size() ||
+            scan.column_ids[agg.backend_spec.input_index].IsVirtualColumn()) {
+            return false;
+        }
+        if (!IsCpuSupportedFixedType(scan.output_types[agg.backend_spec.input_index])) {
+            return false;
+        }
+        if (k == TQEX_AGGREGATE_KIND_SUM && agg.result_type.id() != LogicalTypeId::HUGEINT &&
+            agg.result_type.id() != LogicalTypeId::BIGINT) {
+            return false;
+        }
+        if (k == TQEX_AGGREGATE_KIND_AVG && agg.result_type.id() != LogicalTypeId::DOUBLE) {
+            return false;
+        }
+        const StorageIndex si =
+            ResolveLateFetchStorageIndex(dt, scan.column_ids[agg.backend_spec.input_index]);
+        cols.push_back(static_cast<uint32_t>(si.GetPrimaryIndex()));
+    }
+
+    RowGroupCollectionView rg_view;
+    RowGroupPruneResult pr;
+    if (!PruneTzdbRgs(ctx, dt, scan, pset, rg_view, pr)) return false;
+
+    uint64_t comp_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+    ComputeSurvivingColWork(tz, cols, pr.surviving, comp_bytes, rle_cnt, tot_chunks);
+    out_work_bytes = comp_bytes;
+    const bool rle_dom = (tot_chunks > 0ULL && rle_cnt * 2ULL >= tot_chunks);
+    return (comp_bytes <= kSmallUngroupedCompCap) ||
+           (rle_dom && comp_bytes <= kRleUngroupedCompCap) ||
+           (pr.pruned_rgs > 0u && pr.surviving_rows <= kPrunedMaxRows &&
+            comp_bytes <= kPrunedGroupedCompCap);
+}
+
+// Typed hoisted inner loops for TZDB_INNER_RLE reduction (strict-aliasing-clean memcpy loads).
+template <typename T>
+static inline void ReduceRleAllValidNoMinMax(const uint8_t *rvals, const uint8_t *rlens_ptr,
+                                             uint32_t num_runs, uint32_t row_count,
+                                             uint64_t &cnt_out, __int128 &sum_out) {
+    uint64_t lcnt = 0ULL;
+    if (sizeof(T) <= 4u && row_count <= (1u << 28)) {
+        int64_t lsum64 = 0LL;
+        for (uint32_t r = 0u; r < num_runs; ++r) {
+            T v = 0;
+            uint32_t rlen = 0u;
+            std::memcpy(&v, rvals + static_cast<size_t>(r) * sizeof(T), sizeof(T));
+            std::memcpy(&rlen, rlens_ptr + static_cast<size_t>(r) * 4u, 4u);
+            lcnt += rlen;
+            lsum64 += static_cast<int64_t>(v) * static_cast<int64_t>(rlen);
+        }
+        cnt_out = lcnt;
+        sum_out = static_cast<__int128>(lsum64);
+    } else {
+        __int128 lsum = 0;
+        for (uint32_t r = 0u; r < num_runs; ++r) {
+            T v = 0;
+            uint32_t rlen = 0u;
+            std::memcpy(&v, rvals + static_cast<size_t>(r) * sizeof(T), sizeof(T));
+            std::memcpy(&rlen, rlens_ptr + static_cast<size_t>(r) * 4u, 4u);
+            lcnt += rlen;
+            lsum += static_cast<__int128>(static_cast<int64_t>(v)) * static_cast<__int128>(rlen);
+        }
+        cnt_out = lcnt;
+        sum_out = lsum;
+    }
+}
+
+template <typename T>
+static inline void ReduceRleEqNeNoMinMax(const uint8_t *rvals, const uint8_t *rlens_ptr,
+                                         uint32_t num_runs, uint32_t row_count, bool is_eq,
+                                         int64_t target_i64, uint64_t &cnt_out,
+                                         __int128 &sum_out) {
+    if (target_i64 < static_cast<int64_t>(std::numeric_limits<T>::min()) ||
+        target_i64 > static_cast<int64_t>(std::numeric_limits<T>::max())) {
+        if (is_eq) {
+            cnt_out = 0ULL;
+            sum_out = 0;
+        } else {
+            ReduceRleAllValidNoMinMax<T>(rvals, rlens_ptr, num_runs, row_count, cnt_out, sum_out);
+        }
+        return;
+    }
+    const T target = static_cast<T>(target_i64);
+    uint64_t lcnt = 0ULL;
+    if (is_eq) {
+        for (uint32_t r = 0u; r < num_runs; ++r) {
+            T v = 0;
+            std::memcpy(&v, rvals + static_cast<size_t>(r) * sizeof(T), sizeof(T));
+            if (v == target) {
+                uint32_t rlen = 0u;
+                std::memcpy(&rlen, rlens_ptr + static_cast<size_t>(r) * 4u, 4u);
+                lcnt += rlen;
+            }
+        }
+        cnt_out = lcnt;
+        sum_out = static_cast<__int128>(target_i64) * static_cast<__int128>(lcnt);
+    } else if (sizeof(T) <= 4u && row_count <= (1u << 28)) {
+        int64_t lsum64 = 0LL;
+        for (uint32_t r = 0u; r < num_runs; ++r) {
+            T v = 0;
+            std::memcpy(&v, rvals + static_cast<size_t>(r) * sizeof(T), sizeof(T));
+            if (v != target) {
+                uint32_t rlen = 0u;
+                std::memcpy(&rlen, rlens_ptr + static_cast<size_t>(r) * 4u, 4u);
+                lcnt += rlen;
+                lsum64 += static_cast<int64_t>(v) * static_cast<int64_t>(rlen);
+            }
+        }
+        cnt_out = lcnt;
+        sum_out = static_cast<__int128>(lsum64);
+    } else {
+        __int128 lsum = 0;
+        for (uint32_t r = 0u; r < num_runs; ++r) {
+            T v = 0;
+            std::memcpy(&v, rvals + static_cast<size_t>(r) * sizeof(T), sizeof(T));
+            if (v != target) {
+                uint32_t rlen = 0u;
+                std::memcpy(&rlen, rlens_ptr + static_cast<size_t>(r) * 4u, 4u);
+                lcnt += rlen;
+                lsum +=
+                    static_cast<__int128>(static_cast<int64_t>(v)) * static_cast<__int128>(rlen);
+            }
+        }
+        cnt_out = lcnt;
+        sum_out = lsum;
+    }
+}
+
+// Compressed-domain RLE/CONSTANT/BYTE_SPLIT/DICT_BYTE_SPLIT fast single-column reduction
+// (zero row expansion, zero heap allocations!).
+static bool TryReduceSingleColCompressed(const TzdbChunkDesc &cd, const TzdbColSchema &sc,
+                                         const uint8_t *inner, uint32_t inner_len,
+                                         const GpuFiltTopNPredItem *opt_pred, bool need_minmax,
+                                         UngroupedAggAccum &acc) {
+    if (cd.validity_mode == TZDB_VAL_ALL_NULL || cd.row_count == 0u) {
+        if (opt_pred && opt_pred->op == kCpuPredIsNull) {
+            acc.count += cd.row_count;
+        }
+        return true;
+    }
+    if (cd.validity_mode != TZDB_VAL_ALL_VALID) return false;
+    if (cd.inner_codec == TZDB_INNER_CONSTANT) {
+        const uint32_t need = (sc.type_width == 16u) ? 16u : 8u;
+        if (!inner || inner_len < need) return false;
+        const int64_t v = ReadFixedElemAsI64(inner, sc.logical_type);
+        if (!opt_pred || EvalFixedPred(opt_pred->op, opt_pred->in_count, opt_pred->vals, true, v)) {
+            acc.count += cd.row_count;
+            acc.sum += static_cast<__int128>(v) * static_cast<__int128>(cd.row_count);
+            if (v < acc.min_v) acc.min_v = v;
+            if (v > acc.max_v) acc.max_v = v;
+        }
+        return true;
+    }
+    if (cd.inner_codec == TZDB_INNER_RLE) {
+        if (!inner || inner_len < sizeof(TzdbInnerRleHeader)) return false;
+        TzdbInnerRleHeader hdr;
+        std::memcpy(&hdr, inner, sizeof(hdr));
+        const uint32_t vals_padded = tzdb_align_up_u32(hdr.num_runs * hdr.elem_bytes, 4u);
+        const uint64_t need = static_cast<uint64_t>(sizeof(hdr)) + vals_padded +
+                              static_cast<uint64_t>(hdr.num_runs) * 4ULL;
+        if (hdr.elem_bytes != sc.type_width || need > inner_len) return false;
+        const uint8_t *rvals = inner + sizeof(hdr);
+        const uint8_t *rlens_ptr = rvals + vals_padded;
+        uint64_t lcnt = 0ULL;
+        __int128 lsum = 0;
+        if (!need_minmax &&
+            (!opt_pred || opt_pred->op == tqex_gpu_store::RP_EQ ||
+             opt_pred->op == tqex_gpu_store::RP_NE)) {
+            bool dispatched = true;
+            if (!opt_pred) {
+                switch (sc.logical_type) {
+                case TZDB_TYPE_BOOL:
+                case TZDB_TYPE_UINT8:
+                    ReduceRleAllValidNoMinMax<uint8_t>(rvals, rlens_ptr, hdr.num_runs,
+                                                       cd.row_count, lcnt, lsum);
+                    break;
+                case TZDB_TYPE_INT8:
+                    ReduceRleAllValidNoMinMax<int8_t>(rvals, rlens_ptr, hdr.num_runs, cd.row_count,
+                                                      lcnt, lsum);
+                    break;
+                case TZDB_TYPE_INT16:
+                    ReduceRleAllValidNoMinMax<int16_t>(rvals, rlens_ptr, hdr.num_runs,
+                                                       cd.row_count, lcnt, lsum);
+                    break;
+                case TZDB_TYPE_UINT16:
+                    ReduceRleAllValidNoMinMax<uint16_t>(rvals, rlens_ptr, hdr.num_runs,
+                                                        cd.row_count, lcnt, lsum);
+                    break;
+                case TZDB_TYPE_INT32:
+                case TZDB_TYPE_DATE:
+                    ReduceRleAllValidNoMinMax<int32_t>(rvals, rlens_ptr, hdr.num_runs,
+                                                       cd.row_count, lcnt, lsum);
+                    break;
+                case TZDB_TYPE_UINT32:
+                    ReduceRleAllValidNoMinMax<uint32_t>(rvals, rlens_ptr, hdr.num_runs,
+                                                        cd.row_count, lcnt, lsum);
+                    break;
+                case TZDB_TYPE_INT64:
+                case TZDB_TYPE_TIMESTAMP:
+                case TZDB_TYPE_TIMESTAMP_S:
+                case TZDB_TYPE_TIMESTAMP_MS:
+                case TZDB_TYPE_TIMESTAMP_NS:
+                    ReduceRleAllValidNoMinMax<int64_t>(rvals, rlens_ptr, hdr.num_runs,
+                                                       cd.row_count, lcnt, lsum);
+                    break;
+                default:
+                    dispatched = false;
+                    break;
+                }
+            } else {
+                const bool is_eq = (opt_pred->op == tqex_gpu_store::RP_EQ);
+                const int64_t target = opt_pred->vals[0];
+                switch (sc.logical_type) {
+                case TZDB_TYPE_BOOL:
+                case TZDB_TYPE_UINT8:
+                    ReduceRleEqNeNoMinMax<uint8_t>(rvals, rlens_ptr, hdr.num_runs, cd.row_count,
+                                                   is_eq, target, lcnt, lsum);
+                    break;
+                case TZDB_TYPE_INT8:
+                    ReduceRleEqNeNoMinMax<int8_t>(rvals, rlens_ptr, hdr.num_runs, cd.row_count,
+                                                  is_eq, target, lcnt, lsum);
+                    break;
+                case TZDB_TYPE_INT16:
+                    ReduceRleEqNeNoMinMax<int16_t>(rvals, rlens_ptr, hdr.num_runs, cd.row_count,
+                                                   is_eq, target, lcnt, lsum);
+                    break;
+                case TZDB_TYPE_UINT16:
+                    ReduceRleEqNeNoMinMax<uint16_t>(rvals, rlens_ptr, hdr.num_runs, cd.row_count,
+                                                    is_eq, target, lcnt, lsum);
+                    break;
+                case TZDB_TYPE_INT32:
+                case TZDB_TYPE_DATE:
+                    ReduceRleEqNeNoMinMax<int32_t>(rvals, rlens_ptr, hdr.num_runs, cd.row_count,
+                                                   is_eq, target, lcnt, lsum);
+                    break;
+                case TZDB_TYPE_UINT32:
+                    ReduceRleEqNeNoMinMax<uint32_t>(rvals, rlens_ptr, hdr.num_runs, cd.row_count,
+                                                    is_eq, target, lcnt, lsum);
+                    break;
+                case TZDB_TYPE_INT64:
+                case TZDB_TYPE_TIMESTAMP:
+                case TZDB_TYPE_TIMESTAMP_S:
+                case TZDB_TYPE_TIMESTAMP_MS:
+                case TZDB_TYPE_TIMESTAMP_NS:
+                    ReduceRleEqNeNoMinMax<int64_t>(rvals, rlens_ptr, hdr.num_runs, cd.row_count,
+                                                   is_eq, target, lcnt, lsum);
+                    break;
+                default:
+                    dispatched = false;
+                    break;
+                }
+            }
+            if (dispatched) {
+                acc.count += lcnt;
+                acc.sum += lsum;
+                return true;
+            }
+        }
+        int64_t lmin = acc.min_v;
+        int64_t lmax = acc.max_v;
+        for (uint32_t r = 0u; r < hdr.num_runs; ++r) {
+            const int64_t v = ReadFixedElemAsI64(rvals + static_cast<size_t>(r) * hdr.elem_bytes,
+                                                 sc.logical_type);
+            if (opt_pred &&
+                !EvalFixedPred(opt_pred->op, opt_pred->in_count, opt_pred->vals, true, v)) {
+                continue;
+            }
+            const uint32_t rlen = tzdb_read_u32_le(rlens_ptr + static_cast<size_t>(r) * 4u);
+            if (rlen == 0u) continue;
+            lcnt += rlen;
+            lsum += static_cast<__int128>(v) * static_cast<__int128>(rlen);
+            if (v < lmin) lmin = v;
+            if (v > lmax) lmax = v;
+        }
+        acc.count += lcnt;
+        acc.sum += lsum;
+        acc.min_v = lmin;
+        acc.max_v = lmax;
+        return true;
+    }
+    if (!opt_pred && !need_minmax && cd.inner_codec == TZDB_INNER_BYTE_SPLIT && inner &&
+        inner_len >= sizeof(TzdbInnerByteSplitHeader)) {
+        TzdbInnerByteSplitHeader hdr;
+        std::memcpy(&hdr, inner, sizeof(hdr));
+        const uint32_t n = cd.row_count;
+        const uint64_t pbytes = static_cast<uint64_t>(hdr.active_bytes) * n;
+        if (hdr.num_rows != n || hdr.elem_bytes != sc.type_width || hdr.elem_bytes > 8u ||
+            hdr.active_bytes == 0u || hdr.active_bytes > hdr.elem_bytes ||
+            sizeof(hdr) + pbytes > inner_len) {
+            return false;
+        }
+        const uint8_t *planes = inner + sizeof(hdr);
+        const uint64_t scale_factor =
+            ((hdr.flags & TZDB_BS_FLAG_SCALED) != 0u && hdr.scale_factor > 1ULL) ? hdr.scale_factor
+                                                                                : 1ULL;
+        if ((hdr.flags & TZDB_BS_FLAG_ZIGZAG_DELTA) == 0u) {
+            // Exact byte-plane summation: sum_r (base + scale * sum_b 2^(8b) * plane[b][r])
+            // Zero heap allocation, zero transposition, auto-vectorizes across each byte plane!
+            uint8_t base_raw[8];
+            std::memcpy(base_raw, &hdr.base_val, 8u);
+            const int64_t base_v = ReadFixedElemAsI64(base_raw, sc.logical_type);
+            __int128 delta_sum = 0;
+            for (uint32_t b = 0u; b < hdr.active_bytes; ++b) {
+                const uint8_t *pb = planes + static_cast<size_t>(b) * n;
+                uint64_t psum = 0ULL;
+                for (uint32_t r = 0u; r < n; ++r) psum += pb[r];
+                delta_sum += static_cast<__int128>(psum) *
+                             static_cast<__int128>(1ULL << (b * 8u));
+            }
+            acc.count += n;
+            acc.sum += static_cast<__int128>(base_v) * static_cast<__int128>(n) +
+                       delta_sum * static_cast<__int128>(scale_factor);
+            return true;
+        } else {
+            // Single-pass zero-allocation zigzag-delta reduction in registers.
+            uint64_t cur = hdr.base_val;
+            uint8_t raw[8];
+            std::memcpy(raw, &cur, 8u);
+            __int128 lsum = ReadFixedElemAsI64(raw, sc.logical_type);
+            for (uint32_t r = 1u; r < n; ++r) {
+                uint64_t zz = 0ULL;
+                for (uint32_t b = 0u; b < hdr.active_bytes; ++b) {
+                    zz |= static_cast<uint64_t>(planes[static_cast<size_t>(b) * n + r])
+                          << (b * 8u);
+                }
+                const uint64_t sdelta = (zz >> 1u) ^ (0ULL - (zz & 1ULL));
+                cur += sdelta * scale_factor;
+                std::memcpy(raw, &cur, 8u);
+                lsum += ReadFixedElemAsI64(raw, sc.logical_type);
+            }
+            acc.count += n;
+            acc.sum += lsum;
+            return true;
+        }
+    }
+    if (!opt_pred && cd.inner_codec == TZDB_INNER_DICT_BYTE_SPLIT && inner &&
+        inner_len >= sizeof(TzdbInnerDictBsHeader)) {
+        TzdbInnerDictBsHeader hdr;
+        std::memcpy(&hdr, inner, sizeof(hdr));
+        const uint32_t n = cd.row_count;
+        const uint32_t dpadded = tzdb_align_up_u32(hdr.num_dict * hdr.elem_bytes, 8u);
+        const uint64_t cbytes = static_cast<uint64_t>(hdr.code_bytes) * n;
+        if (hdr.num_dict == 0u || hdr.num_dict > 65536u || hdr.num_rows != n ||
+            hdr.elem_bytes != sc.type_width || (hdr.code_bytes != 1u && hdr.code_bytes != 2u) ||
+            sizeof(hdr) + dpadded + cbytes > inner_len) {
+            return false;
+        }
+        const uint8_t *dvals = inner + sizeof(hdr);
+        const uint8_t *cp = dvals + dpadded;
+        __int128 lsum = 0;
+        int64_t lmin = acc.min_v;
+        int64_t lmax = acc.max_v;
+        if (hdr.code_bytes == 1u) {
+            uint32_t hist[256];
+            std::memset(hist, 0, sizeof(hist));
+            for (uint32_t r = 0u; r < n; ++r) hist[cp[r]] += 1u;
+            for (uint32_t d = 0u; d < hdr.num_dict; ++d) {
+                if (hist[d] == 0u) continue;
+                const int64_t v =
+                    ReadFixedElemAsI64(dvals + static_cast<size_t>(d) * hdr.elem_bytes,
+                                       sc.logical_type);
+                lsum += static_cast<__int128>(v) * static_cast<__int128>(hist[d]);
+                if (v < lmin) lmin = v;
+                if (v > lmax) lmax = v;
+            }
+        } else {
+            std::vector<uint32_t> hist(hdr.num_dict, 0u);
+            const uint8_t *cp1 = cp + n;
+            for (uint32_t r = 0u; r < n; ++r) {
+                const uint32_t code =
+                    static_cast<uint32_t>(cp[r]) | (static_cast<uint32_t>(cp1[r]) << 8u);
+                if (code < hdr.num_dict) hist[code] += 1u;
+            }
+            for (uint32_t d = 0u; d < hdr.num_dict; ++d) {
+                if (hist[d] == 0u) continue;
+                const int64_t v =
+                    ReadFixedElemAsI64(dvals + static_cast<size_t>(d) * hdr.elem_bytes,
+                                       sc.logical_type);
+                lsum += static_cast<__int128>(v) * static_cast<__int128>(hist[d]);
+                if (v < lmin) lmin = v;
+                if (v > lmax) lmax = v;
+            }
+        }
+        acc.count += n;
+        acc.sum += lsum;
+        acc.min_v = lmin;
+        acc.max_v = lmax;
+        return true;
+    }
+    return false;
+}
+
+static bool ExecuteShape1Ungrouped(ExecutionContext &context, DuckTableEntry &dt,
+                                   const TzdbTableHandle &tz, const NativePlan &plan,
+                                   DataChunk &chunk, exec_detail::TqexExecutionSourceState &state) {
+    const NativeScanSpec &scan = *plan.scan;
+    if (plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN) {
+        const idx_t col_slot = scan.projection_ids.empty()
+                                   ? plan.linear_input_index
+                                   : static_cast<idx_t>(scan.projection_ids[plan.linear_input_index]);
+        const uint32_t val_cidx =
+            static_cast<uint32_t>(ResolveLateFetchStorageIndex(dt, scan.column_ids[col_slot]).GetPrimaryIndex());
+        std::vector<GpuFiltTopNPredItem> lin_preds;
+        std::vector<uint32_t> pred_cids;
+        if (!ExtractLinearPreds(plan, dt, lin_preds, pred_cids)) return false;
+
+        std::vector<RgFilterPred> rg_preds;
+        for (size_t i = 0u; i < lin_preds.size(); ++i) {
+            tqex_gpu_store::ResFixedPred rp;
+            std::memset(&rp, 0, sizeof(rp));
+            rp.col_idx = pred_cids[i];
+            rp.op = lin_preds[i].op;
+            rp.in_count = lin_preds[i].in_count;
+            rp.vals[0] = lin_preds[i].vals[0];
+            RgFilterPred rgp;
+            const LogicalType pt = (lin_preds[i].scan_slot < scan.output_types.size())
+                                       ? scan.output_types[lin_preds[i].scan_slot]
+                                       : dt.GetColumn(scan.column_ids[lin_preds[i].scan_slot].ToLogical()).GetType();
+            if (RowGroupPruner::FromResFixedPred(rp, pt, rgp)) rg_preds.push_back(rgp);
+        }
+        RowGroupCollectionView rg_view;
+        RowGroupPruneResult pr;
+        if (!RowGroupPruner::PruneRowGroups(context.client, dt, rg_preds, rg_view, pr)) {
+            return false;
+        }
+        if (pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(pr.pruned_rgs));
+
+        std::vector<uint32_t> rg_ids;
+        rg_ids.reserve(pr.surviving.size());
+        for (size_t i = 0u; i < pr.surviving.size(); ++i) rg_ids.push_back(pr.surviving[i].rg_idx);
+
+        std::vector<uint32_t> uniq_cols = pred_cids;
+        uniq_cols.push_back(val_cidx);
+        std::sort(uniq_cols.begin(), uniq_cols.end());
+        uniq_cols.erase(std::unique(uniq_cols.begin(), uniq_cols.end()), uniq_cols.end());
+
+        std::unordered_map<uint32_t, std::vector<std::shared_ptr<const std::vector<uint8_t>>>>
+            col_inners;
+        std::string err;
+        for (size_t i = 0u; i < uniq_cols.size(); ++i) {
+            if (!LoadInnerChunksBatch(tz, uniq_cols[i], rg_ids, col_inners[uniq_cols[i]], err)) {
+                return false;
+            }
+        }
+
+        const size_t nrg = rg_ids.size();
+        std::vector<UngroupedAggAccum> rg_acc(nrg);
+        std::atomic<bool> failed(false);
+        const bool single_col_same =
+            (uniq_cols.size() == 1u && lin_preds.size() <= 1u);
+
+        TzdbCpuPool::Instance().ParallelFor(nrg, [&](size_t ri) {
+            if (failed.load(std::memory_order_acquire)) return;
+            const uint32_t rg = rg_ids[ri];
+            UngroupedAggAccum acc;
+            if (single_col_same) {
+                const TzdbChunkDesc &cd = tz.chunk(val_cidx, rg);
+                const TzdbColSchema &sc = tz.col_schema(val_cidx);
+                const auto &inptr = col_inners[val_cidx][ri];
+                const GpuFiltTopNPredItem *pptr = lin_preds.empty() ? nullptr : &lin_preds[0];
+                if (TryReduceSingleColCompressed(cd, sc, inptr ? inptr->data() : nullptr,
+                                                 inptr ? static_cast<uint32_t>(inptr->size()) : 0u,
+                                                 pptr, false, acc)) {
+                    rg_acc[ri] = acc;
+                    return;
+                }
+            }
+            std::vector<int64_t> vdata;
+            std::vector<uint64_t> vvbits;
+            bool v_all_valid = false, v_all_null = false;
+            std::string lerr;
+            if (!DecodeFixedRgInnerToI64(tz, val_cidx, rg, col_inners[val_cidx][ri], vdata, vvbits,
+                                         v_all_valid, v_all_null, lerr)) {
+                failed.store(true, std::memory_order_release);
+                return;
+            }
+            const uint32_t nrows = tz.row_count(rg);
+            if (v_all_null || nrows == 0u) return;
+
+            std::vector<uint8_t> mask;
+            if (!lin_preds.empty()) {
+                mask.assign(nrows, 1u);
+                for (size_t p = 0u; p < lin_preds.size(); ++p) {
+                    const uint32_t pc = pred_cids[p];
+                    std::vector<int64_t> pvals;
+                    std::vector<uint64_t> pvbits;
+                    bool pall_valid = false, pall_null = false;
+                    if (pc == val_cidx) {
+                        for (uint32_t r = 0u; r < nrows; ++r) {
+                            if (!mask[r]) continue;
+                            const bool ok = v_all_valid || BitValid(vvbits.data(), r);
+                            if (!EvalFixedPred(lin_preds[p].op, lin_preds[p].in_count,
+                                               lin_preds[p].vals, ok, vdata[r])) {
+                                mask[r] = 0u;
+                            }
+                        }
+                    } else {
+                        if (!DecodeFixedRgInnerToI64(tz, pc, rg, col_inners[pc][ri], pvals, pvbits,
+                                                     pall_valid, pall_null, lerr)) {
+                            failed.store(true, std::memory_order_release);
+                            return;
+                        }
+                        for (uint32_t r = 0u; r < nrows; ++r) {
+                            if (!mask[r]) continue;
+                            const bool ok = !pall_null && (pall_valid || BitValid(pvbits.data(), r));
+                            if (!EvalFixedPred(lin_preds[p].op, lin_preds[p].in_count,
+                                               lin_preds[p].vals, ok, ok ? pvals[r] : 0LL)) {
+                                mask[r] = 0u;
+                            }
+                        }
+                    }
+                }
+            }
+            if (mask.empty() && v_all_valid) {
+                __int128 s = 0;
+                for (uint32_t r = 0u; r < nrows; ++r) s += vdata[r];
+                acc.count = nrows;
+                acc.sum = s;
+            } else {
+                for (uint32_t r = 0u; r < nrows; ++r) {
+                    if (!mask.empty() && !mask[r]) continue;
+                    if (!v_all_valid && !BitValid(vvbits.data(), r)) continue;
+                    acc.count += 1ULL;
+                    acc.sum += vdata[r];
+                }
+            }
+            rg_acc[ri] = acc;
+        });
+        if (failed.load(std::memory_order_acquire)) return false;
+
+        __int128 total_sum = 0;
+        uint64_t total_cnt = 0ULL;
+        for (size_t ri = 0u; ri < nrg; ++ri) {
+            total_sum += rg_acc[ri].sum;
+            total_cnt += rg_acc[ri].count;
+        }
+        hugeint_t base_sum;
+        base_sum.lower = static_cast<uint64_t>(total_sum);
+        base_sum.upper = static_cast<int64_t>(total_sum >> 64);
+
+        vector<Value> out_values;
+        out_values.reserve(plan.linear_aggregate_specs.size());
+        for (size_t i = 0u; i < plan.linear_aggregate_specs.size(); ++i) {
+            if (total_cnt == 0ULL) {
+                out_values.push_back(Value(plan.types[i]));
+                continue;
+            }
+            const auto &spec = plan.linear_aggregate_specs[i];
+            hugeint_t scaled_sum;
+            hugeint_t offset_term;
+            if (!Hugeint::TryMultiply(Hugeint::Convert(spec.scale), base_sum, scaled_sum) ||
+                !Hugeint::TryMultiply(Hugeint::Convert(spec.offset),
+                                      Hugeint::Convert(static_cast<int64_t>(total_cnt)),
+                                      offset_term) ||
+                !Hugeint::TryAddInPlace(scaled_sum, offset_term)) {
+                return false;
+            }
+            out_values.push_back(Value::HUGEINT(scaled_sum));
+        }
+
+        chunk.SetCardinality(1);
+        for (idx_t c = 0u; c < out_values.size(); ++c) {
+            chunk.SetValue(c, 0, out_values[c]);
+        }
+        SetStorageBackend("tzdb");
+        SetStorageIoTransport(IoTransportKindToName(tz.transport_kind()));
+        if (state.hook_state_ref) {
+            state.hook_state_ref->RecordExecutionPath("fused", "tzdb_cpu_linear_agg");
+        }
+        return true;
+    }
+
+    // UNGROUPED_AGGREGATE_SCAN
+    GpuFiltTopNPredSet pset;
+    if (!GpuFiltTopNExtractAllPredicates(plan, false, 8u, pset)) return false;
+    RowGroupCollectionView rg_view;
+    RowGroupPruneResult pr;
+    if (!PruneTzdbRgs(context.client, dt, scan, pset, rg_view, pr)) return false;
+    if (pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(pr.pruned_rgs));
+
+    std::vector<uint32_t> rg_ids;
+    rg_ids.reserve(pr.surviving.size());
+    for (size_t i = 0u; i < pr.surviving.size(); ++i) rg_ids.push_back(pr.surviving[i].rg_idx);
+
+    std::vector<uint32_t> pred_cids(pset.fixed_preds.size(), 0u);
+    std::vector<uint32_t> uniq_cols;
+    for (size_t i = 0u; i < pset.fixed_preds.size(); ++i) {
+        pred_cids[i] = static_cast<uint32_t>(
+            ResolveLateFetchStorageIndex(dt, scan.column_ids[pset.fixed_preds[i].scan_slot])
+                .GetPrimaryIndex());
+        uniq_cols.push_back(pred_cids[i]);
+    }
+    const size_t num_aggs = plan.aggregates.size();
+    std::vector<int32_t> agg_cids(num_aggs, -1);
+    for (size_t a = 0u; a < num_aggs; ++a) {
+        if (plan.aggregates[a].backend_spec.kind != TQEX_AGGREGATE_KIND_COUNT_STAR) {
+            const uint32_t cidx = static_cast<uint32_t>(
+                ResolveLateFetchStorageIndex(dt, scan.column_ids[plan.aggregates[a].backend_spec.input_index])
+                    .GetPrimaryIndex());
+            agg_cids[a] = static_cast<int32_t>(cidx);
+            uniq_cols.push_back(cidx);
+        }
+    }
+    std::sort(uniq_cols.begin(), uniq_cols.end());
+    uniq_cols.erase(std::unique(uniq_cols.begin(), uniq_cols.end()), uniq_cols.end());
+
+    std::unordered_map<uint32_t, std::vector<std::shared_ptr<const std::vector<uint8_t>>>> col_inners;
+    std::string err;
+    for (size_t i = 0u; i < uniq_cols.size(); ++i) {
+        if (!LoadInnerChunksBatch(tz, uniq_cols[i], rg_ids, col_inners[uniq_cols[i]], err)) {
+            return false;
+        }
+    }
+
+    const size_t nrg = rg_ids.size();
+    std::vector<std::vector<UngroupedAggAccum>> rg_aggs(nrg,
+                                                        std::vector<UngroupedAggAccum>(num_aggs));
+    std::atomic<bool> failed(false);
+
+    // Check fast path: no cross-column filter (either unfiltered, or 1 predicate column shared by all aggs).
+    const bool no_filters = pset.fixed_preds.empty();
+    const bool single_pred_col = (pset.fixed_preds.size() == 1u);
+    bool any_minmax_agg = false;
+    for (size_t a = 0u; a < num_aggs; ++a) {
+        const int32_t k = plan.aggregates[a].backend_spec.kind;
+        if (k == TQEX_AGGREGATE_KIND_MIN || k == TQEX_AGGREGATE_KIND_MAX) {
+            any_minmax_agg = true;
+            break;
+        }
+    }
+
+    TzdbCpuPool::Instance().ParallelFor(nrg, [&](size_t ri) {
+        if (failed.load(std::memory_order_acquire)) return;
+        const uint32_t rg = rg_ids[ri];
+        const uint32_t nrows = tz.row_count(rg);
+        if (nrows == 0u) return;
+
+        // Per-column compressed fast path when unfiltered (SUM/AVG/COUNT/MIN/MAX across fixed cols)
+        if (no_filters) {
+            std::unordered_map<uint32_t, UngroupedAggAccum> col_reduced;
+            for (size_t a = 0u; a < num_aggs; ++a) {
+                const int32_t kind = plan.aggregates[a].backend_spec.kind;
+                if (kind == TQEX_AGGREGATE_KIND_COUNT_STAR) {
+                    rg_aggs[ri][a].count = nrows;
+                    continue;
+                }
+                const uint32_t cidx = static_cast<uint32_t>(agg_cids[a]);
+                auto it = col_reduced.find(cidx);
+                if (it != col_reduced.end()) {
+                    rg_aggs[ri][a] = it->second;
+                    continue;
+                }
+                UngroupedAggAccum acc;
+                const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
+                const TzdbColSchema &sc = tz.col_schema(cidx);
+                const auto &inptr = col_inners[cidx][ri];
+                if (!TryReduceSingleColCompressed(cd, sc, inptr ? inptr->data() : nullptr,
+                                                  inptr ? static_cast<uint32_t>(inptr->size()) : 0u,
+                                                  nullptr, any_minmax_agg, acc)) {
+                    std::vector<int64_t> vals;
+                    std::vector<uint64_t> vbits;
+                    bool all_valid = false, all_null = false;
+                    std::string lerr;
+                    if (!DecodeFixedRgInnerToI64(tz, cidx, rg, inptr, vals, vbits, all_valid,
+                                                 all_null, lerr)) {
+                        failed.store(true, std::memory_order_release);
+                        return;
+                    }
+                    if (!all_null) {
+                        if (all_valid) {
+                            __int128 s = 0;
+                            int64_t mn = std::numeric_limits<int64_t>::max();
+                            int64_t mx = std::numeric_limits<int64_t>::min();
+                            for (uint32_t r = 0u; r < nrows; ++r) {
+                                const int64_t v = vals[r];
+                                s += v;
+                                if (v < mn) mn = v;
+                                if (v > mx) mx = v;
+                            }
+                            acc.count = nrows;
+                            acc.sum = s;
+                            acc.min_v = mn;
+                            acc.max_v = mx;
+                        } else {
+                            for (uint32_t r = 0u; r < nrows; ++r) {
+                                if (!BitValid(vbits.data(), r)) continue;
+                                const int64_t v = vals[r];
+                                acc.count += 1ULL;
+                                acc.sum += v;
+                                if (v < acc.min_v) acc.min_v = v;
+                                if (v > acc.max_v) acc.max_v = v;
+                            }
+                        }
+                    }
+                }
+                col_reduced[cidx] = acc;
+                rg_aggs[ri][a] = acc;
+            }
+            return;
+        }
+
+        // Fast compressed path when single predicate column and all aggregates are COUNT(*) or on same column
+        if (single_pred_col) {
+            bool all_same_or_star = true;
+            for (size_t a = 0u; a < num_aggs; ++a) {
+                if (agg_cids[a] >= 0 && static_cast<uint32_t>(agg_cids[a]) != pred_cids[0]) {
+                    all_same_or_star = false;
+                    break;
+                }
+            }
+            if (all_same_or_star) {
+                const uint32_t pc = pred_cids[0];
+                const TzdbChunkDesc &cd = tz.chunk(pc, rg);
+                const TzdbColSchema &sc = tz.col_schema(pc);
+                const auto &inptr = col_inners[pc][ri];
+                UngroupedAggAccum acc;
+                if (TryReduceSingleColCompressed(cd, sc, inptr ? inptr->data() : nullptr,
+                                                 inptr ? static_cast<uint32_t>(inptr->size()) : 0u,
+                                                 &pset.fixed_preds[0], any_minmax_agg, acc)) {
+                    for (size_t a = 0u; a < num_aggs; ++a) rg_aggs[ri][a] = acc;
+                    return;
+                }
+            }
+        }
+
+        // General filtered RG evaluation
+        std::vector<uint8_t> mask(nrows, 1u);
+        uint32_t surv_rows = nrows;
+        std::unordered_map<uint32_t, std::pair<std::vector<int64_t>, std::vector<uint64_t>>> decoded;
+        std::unordered_map<uint32_t, uint8_t> val_flags; // bit 0 = all_valid, bit 1 = all_null
+
+        for (size_t p = 0u; p < pset.fixed_preds.size() && surv_rows > 0u; ++p) {
+            const uint32_t pc = pred_cids[p];
+            if (decoded.find(pc) == decoded.end()) {
+                std::vector<int64_t> pv;
+                std::vector<uint64_t> pvb;
+                bool av = false, an = false;
+                std::string lerr;
+                if (!DecodeFixedRgInnerToI64(tz, pc, rg, col_inners[pc][ri], pv, pvb, av, an,
+                                             lerr)) {
+                    failed.store(true, std::memory_order_release);
+                    return;
+                }
+                val_flags[pc] = (av ? 1u : 0u) | (an ? 2u : 0u);
+                decoded[pc] = std::make_pair(std::move(pv), std::move(pvb));
+            }
+            const auto &dp = decoded[pc];
+            const bool av = (val_flags[pc] & 1u) != 0u;
+            const bool an = (val_flags[pc] & 2u) != 0u;
+            uint32_t next_surv = 0u;
+            for (uint32_t r = 0u; r < nrows; ++r) {
+                if (!mask[r]) continue;
+                const bool ok = !an && (av || BitValid(dp.second.data(), r));
+                if (!EvalFixedPred(pset.fixed_preds[p].op, pset.fixed_preds[p].in_count,
+                                   pset.fixed_preds[p].vals, ok, ok ? dp.first[r] : 0LL)) {
+                    mask[r] = 0u;
+                } else {
+                    ++next_surv;
+                }
+            }
+            surv_rows = next_surv;
+        }
+        if (surv_rows == 0u) return;
+
+        for (size_t a = 0u; a < num_aggs; ++a) {
+            const int32_t kind = plan.aggregates[a].backend_spec.kind;
+            if (kind == TQEX_AGGREGATE_KIND_COUNT_STAR) {
+                rg_aggs[ri][a].count = surv_rows;
+                continue;
+            }
+            const uint32_t ac = static_cast<uint32_t>(agg_cids[a]);
+            if (decoded.find(ac) == decoded.end()) {
+                std::vector<int64_t> av_vec;
+                std::vector<uint64_t> avb;
+                bool av = false, an = false;
+                std::string lerr;
+                if (!DecodeFixedRgInnerToI64(tz, ac, rg, col_inners[ac][ri], av_vec, avb, av, an,
+                                             lerr)) {
+                    failed.store(true, std::memory_order_release);
+                    return;
+                }
+                val_flags[ac] = (av ? 1u : 0u) | (an ? 2u : 0u);
+                decoded[ac] = std::make_pair(std::move(av_vec), std::move(avb));
+            }
+            const auto &da = decoded[ac];
+            const bool av = (val_flags[ac] & 1u) != 0u;
+            const bool an = (val_flags[ac] & 2u) != 0u;
+            if (an) continue;
+            UngroupedAggAccum &acc = rg_aggs[ri][a];
+            for (uint32_t r = 0u; r < nrows; ++r) {
+                if (!mask[r]) continue;
+                if (!av && !BitValid(da.second.data(), r)) continue;
+                const int64_t v = da.first[r];
+                acc.count += 1ULL;
+                acc.sum += v;
+                if (v < acc.min_v) acc.min_v = v;
+                if (v > acc.max_v) acc.max_v = v;
+            }
+        }
+    });
+    if (failed.load(std::memory_order_acquire)) return false;
+
+    std::vector<UngroupedAggAccum> total(num_aggs);
+    for (size_t ri = 0u; ri < nrg; ++ri) {
+        for (size_t a = 0u; a < num_aggs; ++a) {
+            const UngroupedAggAccum &src = rg_aggs[ri][a];
+            if (src.count == 0ULL) continue;
+            total[a].count += src.count;
+            total[a].sum += src.sum;
+            if (src.min_v < total[a].min_v) total[a].min_v = src.min_v;
+            if (src.max_v > total[a].max_v) total[a].max_v = src.max_v;
+        }
+    }
+
+    chunk.SetCardinality(1);
+    for (idx_t c = 0u; c < plan.aggregate_output_indices.size(); ++c) {
+        if (!plan.ungrouped_affine_outputs.empty() &&
+            plan.ungrouped_affine_outputs[c].base_sum_aggregate_index != DConstants::INVALID_INDEX) {
+            const auto &aff = plan.ungrouped_affine_outputs[c];
+            const UngroupedAggAccum &base_acc = total[aff.base_sum_aggregate_index];
+            const UngroupedAggAccum &cnt_acc = total[aff.count_aggregate_index];
+            if (base_acc.count == 0ULL) {
+                chunk.SetValue(c, 0, Value(plan.types[c]));
+            } else {
+                hugeint_t base_sum;
+                base_sum.lower = static_cast<uint64_t>(base_acc.sum);
+                base_sum.upper = static_cast<int64_t>(base_acc.sum >> 64);
+                hugeint_t delta;
+                if (!Hugeint::TryMultiply(Hugeint::Convert(aff.constant),
+                                          Hugeint::Convert(static_cast<int64_t>(cnt_acc.count)),
+                                          delta) ||
+                    !Hugeint::TryAddInPlace(base_sum, delta)) {
+                    return false;
+                }
+                chunk.SetValue(c, 0, Value::HUGEINT(base_sum));
+            }
+            continue;
+        }
+        const idx_t a = plan.aggregate_output_indices[c];
+        const NativeAggregateSpec &spec = plan.aggregates[a];
+        const UngroupedAggAccum &acc = total[a];
+        const int32_t k = spec.backend_spec.kind;
+        if (k == TQEX_AGGREGATE_KIND_COUNT_STAR || k == TQEX_AGGREGATE_KIND_COUNT_VALUE) {
+            chunk.SetValue(c, 0, Value::BIGINT(static_cast<int64_t>(acc.count)));
+        } else if (acc.count == 0ULL) {
+            chunk.SetValue(c, 0, Value(spec.result_type));
+        } else if (k == TQEX_AGGREGATE_KIND_SUM) {
+            if (spec.result_type.id() == LogicalTypeId::BIGINT) {
+                chunk.SetValue(c, 0, Value::BIGINT(static_cast<int64_t>(acc.sum)));
+            } else {
+                hugeint_t h;
+                h.lower = static_cast<uint64_t>(acc.sum);
+                h.upper = static_cast<int64_t>(acc.sum >> 64);
+                chunk.SetValue(c, 0, Value::HUGEINT(h));
+            }
+        } else if (k == TQEX_AGGREGATE_KIND_AVG) {
+            chunk.SetValue(c, 0,
+                           Value::DOUBLE(static_cast<double>(acc.sum) /
+                                         static_cast<double>(acc.count)));
+        } else if (k == TQEX_AGGREGATE_KIND_MIN) {
+            chunk.SetValue(c, 0, MakeTypedFixedValue(spec.result_type, acc.min_v));
+        } else if (k == TQEX_AGGREGATE_KIND_MAX) {
+            chunk.SetValue(c, 0, MakeTypedFixedValue(spec.result_type, acc.max_v));
+        } else {
+            return false;
+        }
+    }
+    SetStorageBackend("tzdb");
+    SetStorageIoTransport(IoTransportKindToName(tz.transport_kind()));
+    if (state.hook_state_ref) {
+        state.hook_state_ref->RecordExecutionPath(
+            "fused", plan.ungrouped_affine_outputs.empty() ? "tzdb_cpu_ungrouped_agg"
+                                                           : "tzdb_cpu_linear_agg");
+    }
+    return true;
+}
+
+// ============================================================================
+// Shape 2: Small / Pruned Grouped Aggregate (1..5 Keys, Fixed/VARCHAR/Temporal/CASE)
+// ============================================================================
+
+struct CpuGroupedKeyDesc {
+    enum Kind { FIXED = 0, VARCHAR = 1, TEMPORAL = 2, STRING_CASE = 3 };
+    Kind kind = FIXED;
+    uint32_t col_idx = 0u;
+    LogicalType type;
+    int32_t temporal_opcode = 0;
+};
+
+struct CpuGroupedPlanInfo {
+    std::vector<CpuGroupedKeyDesc> keys;
+    std::vector<int32_t> agg_kinds; // TQEX_GROUPED_AGGREGATE_KIND_*
+    std::vector<int32_t> agg_cids;  // -1 for COUNT_STAR
+    std::vector<LogicalType> agg_result_types;
+    std::vector<uint32_t> case_pred_cids;
+    std::vector<int32_t> case_pred_ops;
+    std::vector<int64_t> case_pred_vals;
+    std::string case_else_lit;
+    uint32_t case_src_cidx = 0u;
+    bool has_case = false;
+    GpuFiltTopNPredSet pset;
+    std::vector<uint32_t> all_cols;
+};
+
+static bool AnalyzeShape2Grouped(ClientContext &ctx, DuckTableEntry &dt, const TzdbTableHandle &tz,
+                                 const NativePlan &plan, CpuGroupedPlanInfo &info,
+                                 RowGroupPruneResult &pr_out) {
+    if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
+        !plan.scan->projection_ids.empty() || plan.grouped_unordered_limit ||
+        plan.grouped_filtered_topn || plan.grouped_having_count_greater_than >= 0 ||
+        !plan.grouped_affine_outputs.empty() || !plan.grouped_literal_outputs.empty() ||
+        !plan.string_transforms.empty() || plan.grouped_aggregates.empty() ||
+        plan.grouped_aggregates.size() > 4u ||
+        plan.grouped_output_sources.size() != plan.types.size()) {
+        return false;
+    }
+
+    const NativeScanSpec &scan = *plan.scan;
+    if (!GpuFiltTopNExtractAllPredicates(plan, true, 8u, info.pset)) return false;
+
+    for (size_t i = 0u; i < info.pset.fixed_preds.size(); ++i) {
+        info.all_cols.push_back(static_cast<uint32_t>(
+            ResolveLateFetchStorageIndex(dt, scan.column_ids[info.pset.fixed_preds[i].scan_slot])
+                .GetPrimaryIndex()));
+    }
+    if (info.pset.has_nonempty_str) {
+        info.all_cols.push_back(static_cast<uint32_t>(
+            ResolveLateFetchStorageIndex(dt, scan.column_ids[info.pset.nonempty_str_slot])
+                .GetPrimaryIndex()));
+    }
+    if (info.pset.has_like) {
+        info.all_cols.push_back(static_cast<uint32_t>(
+            ResolveLateFetchStorageIndex(dt, scan.column_ids[info.pset.like_slot])
+                .GetPrimaryIndex()));
+    }
+
+    idx_t temp_expr_slot = DConstants::INVALID_INDEX;
+    idx_t temp_ts_slot = DConstants::INVALID_INDEX;
+    int32_t temp_opcode = 0;
+    LogicalTypeId temp_type_id = LogicalTypeId::INVALID;
+    bool has_temp_expr = false;
+
+    if (plan.string_case) {
+        const NativeStringCaseSpec &sc = *plan.string_case;
+        const bool expr_ok =
+            sc.is_legacy_zero_empty_pair
+                ? (plan.expression_outputs.size() == 1u &&
+                   plan.expression_output_indices.size() == 1u &&
+                   plan.expression_output_indices[0] == sc.condition_output_index)
+                : (plan.expression_outputs.empty() && plan.expression_instructions.empty());
+        if (!expr_ok || sc.predicates.empty() || sc.predicates.size() > 4u ||
+            sc.source_input_index >= scan.output_types.size() ||
+            sc.source_input_index >= scan.column_ids.size() ||
+            scan.column_ids[sc.source_input_index].IsVirtualColumn() ||
+            scan.output_types[sc.source_input_index].id() != LogicalTypeId::VARCHAR ||
+            !StringType::GetCollation(scan.output_types[sc.source_input_index]).empty()) {
+            return false;
+        }
+        info.has_case = true;
+        info.case_else_lit = sc.else_literal;
+        info.case_src_cidx = static_cast<uint32_t>(
+            ResolveLateFetchStorageIndex(dt, scan.column_ids[sc.source_input_index])
+                .GetPrimaryIndex());
+        info.all_cols.push_back(info.case_src_cidx);
+        for (size_t i = 0u; i < sc.predicates.size(); ++i) {
+            const idx_t slot = sc.predicates[i].input_index;
+            if (slot >= scan.output_types.size() || slot >= scan.column_ids.size() ||
+                scan.column_ids[slot].IsVirtualColumn() ||
+                !IsCpuSupportedFixedType(scan.output_types[slot])) {
+                return false;
+            }
+            const uint32_t pc = static_cast<uint32_t>(
+                ResolveLateFetchStorageIndex(dt, scan.column_ids[slot]).GetPrimaryIndex());
+            info.case_pred_cids.push_back(pc);
+            info.case_pred_ops.push_back(sc.predicates[i].op);
+            info.case_pred_vals.push_back(sc.predicates[i].cmp_val);
+            info.all_cols.push_back(pc);
+        }
+    } else if (!plan.expression_instructions.empty() || !plan.expression_outputs.empty()) {
+        has_temp_expr = true;
+        if (!ExtractTemporalKeyExpr(plan, temp_expr_slot, temp_ts_slot, temp_opcode, temp_type_id)) {
+            return false;
+        }
+    }
+
+    const idx_t num_keys = plan.grouped_keys.empty() ? 1u : plan.grouped_keys.size();
+    if (num_keys == 0u || num_keys > 5u) return false;
+    bool used_temp_expr = false;
+    bool used_case_key = false;
+    for (idx_t g = 0u; g < num_keys; ++g) {
+        const idx_t src = plan.grouped_keys.empty() ? plan.grouped_group_key_input_index
+                                                    : plan.grouped_keys[g].runtime_source_index;
+        const LogicalType &kt = plan.grouped_keys.empty() ? plan.grouped_group_key_type
+                                                          : plan.grouped_keys[g].logical_type;
+        CpuGroupedKeyDesc kd;
+        kd.type = kt;
+        if (has_temp_expr && src == temp_expr_slot) {
+            if (used_temp_expr || kt.id() != temp_type_id) return false;
+            kd.kind = CpuGroupedKeyDesc::TEMPORAL;
+            kd.col_idx = static_cast<uint32_t>(
+                ResolveLateFetchStorageIndex(dt, scan.column_ids[temp_ts_slot]).GetPrimaryIndex());
+            kd.temporal_opcode = temp_opcode;
+            used_temp_expr = true;
+            info.all_cols.push_back(kd.col_idx);
+        } else if (info.has_case && src == plan.string_case->output_index) {
+            if (used_case_key || kt.id() != LogicalTypeId::VARCHAR) return false;
+            kd.kind = CpuGroupedKeyDesc::STRING_CASE;
+            kd.col_idx = info.case_src_cidx;
+            used_case_key = true;
+        } else {
+            if (src >= scan.output_types.size() || src >= scan.column_ids.size() ||
+                scan.column_ids[src].IsVirtualColumn() || scan.output_types[src] != kt) {
+                return false;
+            }
+            kd.col_idx = static_cast<uint32_t>(
+                ResolveLateFetchStorageIndex(dt, scan.column_ids[src]).GetPrimaryIndex());
+            if (IsCpuSupportedFixedType(kt)) {
+                kd.kind = CpuGroupedKeyDesc::FIXED;
+            } else if (kt.id() == LogicalTypeId::VARCHAR && StringType::GetCollation(kt).empty()) {
+                kd.kind = CpuGroupedKeyDesc::VARCHAR;
+            } else {
+                return false;
+            }
+            info.all_cols.push_back(kd.col_idx);
+        }
+        info.keys.push_back(kd);
+    }
+    if (has_temp_expr && !used_temp_expr) return false;
+    if (info.has_case && !used_case_key) return false;
+
+    for (size_t a = 0u; a < plan.grouped_aggregates.size(); ++a) {
+        const NativeGroupedAggregateSpec &ga = plan.grouped_aggregates[a];
+        if (ga.string_min) return false;
+        const int32_t k = ga.backend_spec.kind;
+        if (k != TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
+            k != TQEX_GROUPED_AGGREGATE_KIND_COUNT_VALUE &&
+            k != TQEX_GROUPED_AGGREGATE_KIND_SUM && k != TQEX_GROUPED_AGGREGATE_KIND_AVG &&
+            k != TQEX_GROUPED_AGGREGATE_KIND_MIN && k != TQEX_GROUPED_AGGREGATE_KIND_MAX) {
+            return false;
+        }
+        int32_t cidx = -1;
+        if (k != TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR) {
+            if (ga.backend_spec.input_index < 0 ||
+                static_cast<idx_t>(ga.backend_spec.input_index) >= scan.output_types.size() ||
+                static_cast<idx_t>(ga.backend_spec.input_index) >= scan.column_ids.size() ||
+                scan.column_ids[ga.backend_spec.input_index].IsVirtualColumn() ||
+                !IsCpuSupportedFixedType(scan.output_types[ga.backend_spec.input_index])) {
+                return false;
+            }
+            cidx = static_cast<int32_t>(
+                ResolveLateFetchStorageIndex(dt, scan.column_ids[ga.backend_spec.input_index])
+                    .GetPrimaryIndex());
+            info.all_cols.push_back(static_cast<uint32_t>(cidx));
+        }
+        info.agg_kinds.push_back(k);
+        info.agg_cids.push_back(cidx);
+        info.agg_result_types.push_back(ga.result_type);
+    }
+
+    const idx_t agg_off = GroupedAggregateSourceOffset(plan);
+    for (size_t c = 0u; c < plan.grouped_output_sources.size(); ++c) {
+        const idx_t s = plan.grouped_output_sources[c];
+        if (s >= num_keys && (s < agg_off || s >= agg_off + plan.grouped_aggregates.size())) {
+            return false;
+        }
+    }
+    if (plan.grouped_order_sources.size() != plan.grouped_order_descending.size()) return false;
+    for (size_t o = 0u; o < plan.grouped_order_sources.size(); ++o) {
+        const idx_t s = plan.grouped_order_sources[o];
+        if (s >= num_keys && (s < agg_off || s >= agg_off + plan.grouped_aggregates.size())) {
+            return false;
+        }
+    }
+
+    RowGroupCollectionView rg_view;
+    if (!PruneTzdbRgs(ctx, dt, scan, info.pset, rg_view, pr_out)) return false;
+
+    uint64_t comp_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+    ComputeSurvivingColWork(tz, info.all_cols, pr_out.surviving, comp_bytes, rle_cnt, tot_chunks);
+
+    // High-cardinality multi-VARCHAR grouping is memory-bandwidth / hash-table bound on CPU
+    // and runs much faster on GPU; keep multi-string heavy groups on the GPU path.
+    size_t num_str_keys = 0u;
+    for (size_t k = 0u; k < info.keys.size(); ++k) {
+        if (info.keys[k].kind == CpuGroupedKeyDesc::VARCHAR ||
+            info.keys[k].kind == CpuGroupedKeyDesc::STRING_CASE) {
+            ++num_str_keys;
+        }
+    }
+    if (num_str_keys >= 2u && pr_out.surviving_rows > 200000ULL &&
+        comp_bytes > (4ULL * kMiB)) {
+        return false;
+    }
+
+    const bool small_full = (comp_bytes <= kSmallGroupedCompCap);
+    const bool pruned_small =
+        (pr_out.pruned_rgs > 0u && pr_out.surviving_rows <= kPrunedMaxRows &&
+         comp_bytes <= kPrunedGroupedCompCap);
+    return small_full || pruned_small;
+}
+
+// Local RG integer-coded group key (up to 5 keys; VARCHAR keys stored as uint32_t RG dict code
+// or 0xFFFFFFFFu for CASE else_literal -> ZERO per-row string hashing/copying!).
+struct RgGroupKey {
+    int64_t vals[5];
+    uint8_t valid_mask;
+    uint8_t nkeys;
+
+    RgGroupKey() : valid_mask(0u), nkeys(0u) {
+        for (int i = 0; i < 5; ++i) vals[i] = 0LL;
+    }
+
+    bool operator==(const RgGroupKey &o) const {
+        if (valid_mask != o.valid_mask) return false;
+        for (uint8_t i = 0u; i < nkeys; ++i) {
+            if (vals[i] != o.vals[i]) return false;
+        }
+        return true;
+    }
+};
+
+struct RgGroupKeyHash {
+    size_t operator()(const RgGroupKey &k) const {
+        uint64_t h = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(k.valid_mask);
+        for (uint8_t i = 0u; i < k.nkeys; ++i) {
+            h ^= tzdb_mix64(static_cast<uint64_t>(k.vals[i]) + 0x9E3779B97F4A7C15ULL * (i + 1u));
+            h *= 0xBF58476D1CE4E5B9ULL;
+        }
+        return static_cast<size_t>(h);
+    }
+};
+
+struct GlobalGroupKey {
+    int64_t ivals[5];
+    std::string svals[5];
+    uint8_t valid_mask;
+    uint8_t str_mask;
+    uint8_t nkeys;
+
+    GlobalGroupKey() : valid_mask(0u), str_mask(0u), nkeys(0u) {
+        for (int i = 0; i < 5; ++i) ivals[i] = 0LL;
+    }
+
+    bool operator==(const GlobalGroupKey &o) const {
+        if (valid_mask != o.valid_mask) return false;
+        for (uint8_t i = 0u; i < nkeys; ++i) {
+            if (((valid_mask >> i) & 1u) == 0u) continue;
+            if (((str_mask >> i) & 1u) != 0u) {
+                if (svals[i] != o.svals[i]) return false;
+            } else {
+                if (ivals[i] != o.ivals[i]) return false;
+            }
+        }
+        return true;
+    }
+};
+
+struct GlobalGroupKeyHash {
+    size_t operator()(const GlobalGroupKey &k) const {
+        uint64_t h = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(k.valid_mask);
+        for (uint8_t i = 0u; i < k.nkeys; ++i) {
+            if (((k.valid_mask >> i) & 1u) == 0u) continue;
+            if (((k.str_mask >> i) & 1u) != 0u) {
+                h ^= tzdb_hash_bytes64(reinterpret_cast<const uint8_t *>(k.svals[i].data()),
+                                       static_cast<uint32_t>(k.svals[i].size()));
+            } else {
+                h ^= tzdb_mix64(static_cast<uint64_t>(k.ivals[i]));
+            }
+            h *= 0xBF58476D1CE4E5B9ULL;
+        }
+        return static_cast<size_t>(h);
+    }
+};
+
+struct GroupAggPayload {
+    UngroupedAggAccum aggs[4];
+};
+
+static inline void MergeGroupPayload(GroupAggPayload &dst, const GroupAggPayload &src,
+                                     size_t num_aggs) {
+    for (size_t a = 0u; a < num_aggs; ++a) {
+        if (src.aggs[a].count == 0ULL) continue;
+        dst.aggs[a].count += src.aggs[a].count;
+        dst.aggs[a].sum += src.aggs[a].sum;
+        if (src.aggs[a].min_v < dst.aggs[a].min_v) dst.aggs[a].min_v = src.aggs[a].min_v;
+        if (src.aggs[a].max_v > dst.aggs[a].max_v) dst.aggs[a].max_v = src.aggs[a].max_v;
+    }
+}
+
+static inline size_t NextPow2AtLeast(size_t n, size_t min_cap) {
+    size_t cap = min_cap;
+    while (cap < n) cap <<= 1u;
+    return cap;
+}
+
+static inline uint64_t HashIntTuple4(const int64_t kv[4], uint8_t nkeys, uint8_t vmask) {
+    if (nkeys == 1u) {
+        const uint64_t h =
+            tzdb_mix64(static_cast<uint64_t>(kv[0]) ^
+                       (static_cast<uint64_t>(vmask) * 0xBF58476D1CE4E5B9ULL));
+        return h ? h : 1ULL;
+    }
+    uint64_t h = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(vmask);
+    for (uint8_t i = 0u; i < nkeys; ++i) {
+        h ^= tzdb_mix64(static_cast<uint64_t>(kv[i]) + 0x9E3779B97F4A7C15ULL * (i + 1u));
+        h *= 0xBF58476D1CE4E5B9ULL;
+    }
+    h ^= h >> 33u;
+    return h ? h : 1ULL;
+}
+
+// Cache-line-friendly flat open-addressing hash map for 1..4 integer/temporal keys + COUNT(*).
+struct FlatIntCountSlot {
+    int64_t k[4];
+    uint64_t cnt;
+    uint64_t hash;
+    uint8_t vmask;
+    uint8_t used;
+
+    FlatIntCountSlot() : cnt(0ULL), hash(0ULL), vmask(0u), used(0u) {
+        k[0] = 0LL;
+        k[1] = 0LL;
+        k[2] = 0LL;
+        k[3] = 0LL;
+    }
+};
+
+struct FlatIntCountMap {
+    std::vector<FlatIntCountSlot> slots;
+    size_t count = 0u;
+    uint8_t nkeys = 1u;
+
+    void Init(uint8_t nk, size_t initial_cap) {
+        nkeys = nk;
+        count = 0u;
+        slots.assign(NextPow2AtLeast(initial_cap, 16u), FlatIntCountSlot());
+    }
+
+    void Grow() {
+        const size_t old_cap = slots.size();
+        const size_t new_cap = (old_cap == 0u) ? 64u : (old_cap << 1u);
+        std::vector<FlatIntCountSlot> ns(new_cap, FlatIntCountSlot());
+        const size_t mask = new_cap - 1u;
+        for (size_t i = 0u; i < old_cap; ++i) {
+            if (!slots[i].used) continue;
+            size_t pos = static_cast<size_t>(slots[i].hash) & mask;
+            while (ns[pos].used) pos = (pos + 1u) & mask;
+            ns[pos] = slots[i];
+        }
+        slots.swap(ns);
+    }
+
+    inline void AddWithHash(const int64_t kv[4], uint8_t vmask, uint64_t h, uint64_t delta) {
+        if (slots.empty()) Init(nkeys, 64u);
+        if ((count + 1u) * 10u >= slots.size() * 7u) Grow();
+        const size_t mask = slots.size() - 1u;
+        size_t pos = static_cast<size_t>(h) & mask;
+        for (;;) {
+            FlatIntCountSlot &s = slots[pos];
+            if (!s.used) {
+                s.k[0] = kv[0];
+                s.k[1] = kv[1];
+                s.k[2] = kv[2];
+                s.k[3] = kv[3];
+                s.cnt = delta;
+                s.hash = h;
+                s.vmask = vmask;
+                s.used = 1u;
+                ++count;
+                return;
+            }
+            if (s.hash == h && s.vmask == vmask && s.k[0] == kv[0] && s.k[1] == kv[1] &&
+                s.k[2] == kv[2] && s.k[3] == kv[3]) {
+                s.cnt += delta;
+                return;
+            }
+            pos = (pos + 1u) & mask;
+        }
+    }
+
+    inline void Add(const int64_t kv[4], uint8_t vmask, uint64_t delta) {
+        AddWithHash(kv, vmask, HashIntTuple4(kv, nkeys, vmask), delta);
+    }
+};
+
+// Zero-copy 24-byte flat slot for single-VARCHAR dictionary COUNT(*) partitioned merge.
+struct FlatStr1Slot {
+    uint64_t hash;
+    uint64_t cnt;
+    uint32_t ri;
+    uint32_t code; // 0 == empty slot (valid dictionary codes are >= 1)
+
+    FlatStr1Slot() : hash(0ULL), cnt(0ULL), ri(0u), code(0u) {}
+    FlatStr1Slot(uint64_t h, uint64_t c, uint32_t r, uint32_t d)
+        : hash(h), cnt(c), ri(r), code(d) {}
+};
+
+// Zero-copy flat slot for 1-VARCHAR/CASE + 0..3 fixed/temporal keys COUNT(*) partitioned merge.
+struct FlatStrMultiSlot {
+    uint64_t hash;
+    int64_t k[4];
+    uint64_t cnt;
+    uint32_t ri;
+    uint8_t vmask;
+    uint8_t used;
+
+    FlatStrMultiSlot() : hash(0ULL), cnt(0ULL), ri(0u), vmask(0u), used(0u) {
+        k[0] = 0LL;
+        k[1] = 0LL;
+        k[2] = 0LL;
+        k[3] = 0LL;
+    }
+};
+
+struct Shape2ResultRow {
+    GlobalGroupKey key;
+    GroupAggPayload pay;
+};
+
+static bool TryFilterSingleColCompressedLocal(const TzdbChunkDesc &cd, const TzdbColSchema &sc,
+                                              const uint8_t *inner, uint32_t inner_len,
+                                              const GpuFiltTopNPredItem &pred,
+                                              std::vector<uint32_t> &rids_out);
+
+static bool ExecuteShape2Grouped(ExecutionContext &context, DuckTableEntry &dt,
+                                 const TzdbTableHandle &tz, const NativePlan &plan,
+                                 DataChunk &chunk, exec_detail::TqexExecutionSourceState &state,
+                                 SourceResultType &out_res) {
+    // Handle multi-chunk pagination if already materialized.
+    if (state.stage_materialized) {
+        const size_t total =
+            state.stage_output_columns.empty() ? 0u : state.stage_output_columns[0].size();
+        if (state.stage_output_offset >= total) {
+            chunk.SetCardinality(0);
+            out_res = SourceResultType::FINISHED;
+            return true;
+        }
+        const idx_t cnt =
+            std::min<idx_t>(STANDARD_VECTOR_SIZE, total - state.stage_output_offset);
+        chunk.SetCardinality(cnt);
+        for (idx_t c = 0u; c < chunk.ColumnCount(); ++c) {
+            for (idx_t r = 0u; r < cnt; ++r) {
+                chunk.SetValue(c, r,
+                               state.stage_output_columns[c][state.stage_output_offset + r]);
+            }
+        }
+        state.stage_output_offset += cnt;
+        out_res = (state.stage_output_offset >= total) ? SourceResultType::FINISHED
+                                                       : SourceResultType::HAVE_MORE_OUTPUT;
+        return true;
+    }
+
+    CpuGroupedPlanInfo info;
+    RowGroupPruneResult pr;
+    if (!AnalyzeShape2Grouped(context.client, dt, tz, plan, info, pr)) return false;
+    if (pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(pr.pruned_rgs));
+
+    if (pr.surviving.empty()) {
+        chunk.SetCardinality(0);
+        SetStorageBackend("tzdb");
+        SetStorageIoTransport(IoTransportKindToName(tz.transport_kind()));
+        if (state.hook_state_ref) {
+            state.hook_state_ref->RecordExecutionPath("fused", "tzdb_cpu_grouped_agg");
+        }
+        out_res = SourceResultType::FINISHED;
+        return true;
+    }
+
+    std::vector<uint32_t> rg_ids;
+    rg_ids.reserve(pr.surviving.size());
+    for (size_t i = 0u; i < pr.surviving.size(); ++i) rg_ids.push_back(pr.surviving[i].rg_idx);
+
+    const NativeScanSpec &scan = *plan.scan;
+    std::vector<uint32_t> pred_cids(info.pset.fixed_preds.size(), 0u);
+    for (size_t i = 0u; i < info.pset.fixed_preds.size(); ++i) {
+        pred_cids[i] = static_cast<uint32_t>(
+            ResolveLateFetchStorageIndex(dt, scan.column_ids[info.pset.fixed_preds[i].scan_slot])
+                .GetPrimaryIndex());
+    }
+    const uint32_t ne_cidx = info.pset.has_nonempty_str
+                                 ? static_cast<uint32_t>(
+                                       ResolveLateFetchStorageIndex(
+                                           dt, scan.column_ids[info.pset.nonempty_str_slot])
+                                           .GetPrimaryIndex())
+                                 : tqex_gpu_store::kNoCol;
+    const uint32_t like_cidx = info.pset.has_like
+                                   ? static_cast<uint32_t>(
+                                         ResolveLateFetchStorageIndex(
+                                             dt, scan.column_ids[info.pset.like_slot])
+                                             .GetPrimaryIndex())
+                                   : tqex_gpu_store::kNoCol;
+
+    // Columns referenced by keys, aggs, CASE predicates, or string filters must be loaded for
+    // every surviving RG; columns ONLY referenced by fixed predicates skip tautology RGs!
+    std::unordered_set<uint32_t> full_load_cols;
+    for (size_t k = 0u; k < info.keys.size(); ++k) full_load_cols.insert(info.keys[k].col_idx);
+    for (size_t a = 0u; a < info.agg_cids.size(); ++a) {
+        if (info.agg_cids[a] >= 0) full_load_cols.insert(static_cast<uint32_t>(info.agg_cids[a]));
+    }
+    if (info.has_case) {
+        full_load_cols.insert(info.case_src_cidx);
+        for (size_t cp = 0u; cp < info.case_pred_cids.size(); ++cp) {
+            full_load_cols.insert(info.case_pred_cids[cp]);
+        }
+    }
+    if (ne_cidx != tqex_gpu_store::kNoCol) full_load_cols.insert(ne_cidx);
+    if (like_cidx != tqex_gpu_store::kNoCol) full_load_cols.insert(like_cidx);
+
+    std::vector<uint32_t> uniq_cols = info.all_cols;
+    std::sort(uniq_cols.begin(), uniq_cols.end());
+    uniq_cols.erase(std::unique(uniq_cols.begin(), uniq_cols.end()), uniq_cols.end());
+
+    std::unordered_map<uint32_t, std::vector<std::shared_ptr<const std::vector<uint8_t>>>> col_inners;
+    std::string err;
+    for (size_t i = 0u; i < uniq_cols.size(); ++i) {
+        const uint32_t cidx = uniq_cols[i];
+        if (full_load_cols.find(cidx) != full_load_cols.end()) {
+            if (!LoadInnerChunksBatch(tz, cidx, rg_ids, col_inners[cidx], err)) {
+                return false;
+            }
+        } else {
+            auto &vec = col_inners[cidx];
+            vec.assign(rg_ids.size(), std::shared_ptr<const std::vector<uint8_t>>());
+            std::vector<uint32_t> need_rgs;
+            std::vector<size_t> need_pos;
+            need_rgs.reserve(rg_ids.size());
+            need_pos.reserve(rg_ids.size());
+            for (size_t ri = 0u; ri < rg_ids.size(); ++ri) {
+                const uint32_t rg = rg_ids[ri];
+                const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
+                bool need = false;
+                for (size_t p = 0u; p < info.pset.fixed_preds.size(); ++p) {
+                    if (pred_cids[p] != cidx) continue;
+                    if (!IsFixedPredAlwaysTrueForRg(cd, info.pset.fixed_preds[p])) {
+                        need = true;
+                        break;
+                    }
+                }
+                if (need) {
+                    need_rgs.push_back(rg);
+                    need_pos.push_back(ri);
+                }
+            }
+            if (!need_rgs.empty()) {
+                std::vector<std::shared_ptr<const std::vector<uint8_t>>> sub_inners;
+                if (!LoadInnerChunksBatch(tz, cidx, need_rgs, sub_inners, err)) {
+                    return false;
+                }
+                for (size_t j = 0u; j < need_pos.size(); ++j) {
+                    vec[need_pos[j]] = std::move(sub_inners[j]);
+                }
+            }
+        }
+    }
+
+    const size_t nrg = rg_ids.size();
+    const size_t nkeys = info.keys.size();
+    const size_t naggs = info.agg_kinds.size();
+    uint8_t str_mask = 0u;
+    size_t num_str_keys = 0u;
+    size_t single_str_key_idx = 0u;
+    for (size_t k = 0u; k < nkeys; ++k) {
+        if (info.keys[k].kind == CpuGroupedKeyDesc::VARCHAR ||
+            info.keys[k].kind == CpuGroupedKeyDesc::STRING_CASE) {
+            str_mask |= static_cast<uint8_t>(1u << k);
+            single_str_key_idx = k;
+            ++num_str_keys;
+        }
+    }
+
+    const bool fast_single_fixed_count_star =
+        (nkeys == 1u && info.keys[0].kind == CpuGroupedKeyDesc::FIXED && naggs == 1u &&
+         info.agg_kinds[0] == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR && !info.pset.has_like &&
+         !info.pset.has_nonempty_str &&
+         (info.pset.fixed_preds.empty() ||
+          (info.pset.fixed_preds.size() == 1u && pred_cids[0] == info.keys[0].col_idx)));
+
+    const idx_t agg_off = GroupedAggregateSourceOffset(plan);
+    const size_t offset = (plan.grouped_offset > 0) ? static_cast<size_t>(plan.grouped_offset) : 0u;
+    const bool has_limit = (plan.grouped_limit >= 0);
+    const size_t keep_k = has_limit ? (offset + static_cast<size_t>(plan.grouped_limit)) : 0u;
+    const bool can_prune = (has_limit && !plan.grouped_order_sources.empty());
+    static constexpr int64_t kCaseElseSentinel = -1LL;
+    static constexpr size_t kParts = 32u;
+
+    struct DecFixed {
+        std::vector<int64_t> vals;
+        std::vector<uint64_t> vbits;
+        bool all_valid = false;
+        bool all_null = false;
+    };
+
+    auto eval_rg_filters = [&](size_t ri, uint32_t rg, uint32_t nrows,
+                               std::unordered_map<uint32_t, DecFixed> &fixed_cols,
+                               std::unordered_map<uint32_t, DecodedVarcharRg> &str_cols,
+                               bool defer_ne_col, uint32_t defer_str_cidx,
+                               std::vector<uint32_t> &active_rows, bool &use_all_rows,
+                               std::atomic<bool> &failed_flag) -> bool {
+        auto get_fixed = [&](uint32_t cidx) -> const DecFixed * {
+            auto it = fixed_cols.find(cidx);
+            if (it != fixed_cols.end()) return &it->second;
+            DecFixed df;
+            std::string lerr;
+            if (!DecodeFixedRgInnerToI64(tz, cidx, rg, col_inners[cidx][ri], df.vals, df.vbits,
+                                         df.all_valid, df.all_null, lerr)) {
+                failed_flag.store(true, std::memory_order_release);
+                return nullptr;
+            }
+            auto ins = fixed_cols.emplace(cidx, std::move(df));
+            return &ins.first->second;
+        };
+        auto get_str = [&](uint32_t cidx, bool need_offsets) -> const DecodedVarcharRg * {
+            auto it = str_cols.find(cidx);
+            if (it != str_cols.end()) {
+                if (!need_offsets || !it->second.use_dict_sub ||
+                    !it->second.dsv.dict_starts.empty()) {
+                    return &it->second;
+                }
+            }
+            DecodedVarcharRg dv;
+            std::string lerr;
+            if (!OpenVarcharRgInner(tz, cidx, rg, col_inners[cidx][ri], need_offsets, dv, lerr)) {
+                failed_flag.store(true, std::memory_order_release);
+                return nullptr;
+            }
+            str_cols[cidx] = std::move(dv);
+            return &str_cols[cidx];
+        };
+
+        const bool eval_ne = info.pset.has_nonempty_str && !(defer_ne_col && ne_cidx == defer_str_cidx);
+        const bool eval_like = info.pset.has_like && !(defer_ne_col && like_cidx == defer_str_cidx);
+
+        struct ActivePred {
+            size_t idx;
+            int priority;
+            uint64_t zm_span;
+        };
+        ActivePred stack_preds[16];
+        std::vector<ActivePred> heap_preds;
+        ActivePred *act_preds = stack_preds;
+        if (info.pset.fixed_preds.size() > 16u) {
+            heap_preds.resize(info.pset.fixed_preds.size());
+            act_preds = heap_preds.data();
+        }
+        size_t n_act = 0u;
+        for (size_t p = 0u; p < info.pset.fixed_preds.size(); ++p) {
+            const TzdbChunkDesc &cd = tz.chunk(pred_cids[p], rg);
+            const GpuFiltTopNPredItem &pi = info.pset.fixed_preds[p];
+            if (IsFixedPredAlwaysTrueForRg(cd, pi)) continue;
+            int prio = 4;
+            if (pi.op == tqex_gpu_store::RP_EQ) {
+                prio = 0;
+            } else if (pi.op == tqex_gpu_store::RP_IN) {
+                prio = 1;
+            } else if (pi.op == tqex_gpu_store::RP_NE) {
+                prio = 2;
+            } else if (pi.op == tqex_gpu_store::RP_LT || pi.op == tqex_gpu_store::RP_LE ||
+                       pi.op == tqex_gpu_store::RP_GT || pi.op == tqex_gpu_store::RP_GE) {
+                prio = 3;
+            }
+            uint64_t span = 0ULL;
+            if (cd.zone_map.has_min_max != 0u && !cd.zone_map.is_floating &&
+                !cd.zone_map.is_unsigned && cd.zone_map.max_i64 >= cd.zone_map.min_i64) {
+                span = static_cast<uint64_t>(cd.zone_map.max_i64) -
+                       static_cast<uint64_t>(cd.zone_map.min_i64);
+            }
+            act_preds[n_act++] = ActivePred{p, prio, span};
+        }
+
+        if (n_act == 0u && !eval_ne && !eval_like) {
+            use_all_rows = true;
+            return true;
+        }
+        use_all_rows = false;
+        active_rows.clear();
+
+        if (n_act == 0u) {
+            active_rows.resize(nrows);
+            for (uint32_t r = 0u; r < nrows; ++r) active_rows[r] = r;
+        } else {
+            if (n_act > 1u) {
+                std::sort(act_preds, act_preds + n_act,
+                          [](const ActivePred &a, const ActivePred &b) {
+                              if (a.priority != b.priority) return a.priority < b.priority;
+                              if (a.zm_span != b.zm_span) return a.zm_span > b.zm_span;
+                              return a.idx < b.idx;
+                          });
+            }
+            for (size_t ap = 0u; ap < n_act; ++ap) {
+                const size_t p = act_preds[ap].idx;
+                const uint32_t pc = pred_cids[p];
+                const GpuFiltTopNPredItem &pi = info.pset.fixed_preds[p];
+                if (ap == 0u) {
+                    bool handled_compressed = false;
+                    if (pi.op == tqex_gpu_store::RP_EQ &&
+                        fixed_cols.find(pc) == fixed_cols.end()) {
+                        const TzdbChunkDesc &cd = tz.chunk(pc, rg);
+                        const TzdbColSchema &sc = tz.col_schema(pc);
+                        const auto &inptr = col_inners[pc][ri];
+                        handled_compressed = TryFilterSingleColCompressedLocal(
+                            cd, sc, inptr ? inptr->data() : nullptr,
+                            inptr ? static_cast<uint32_t>(inptr->size()) : 0u, pi, active_rows);
+                    }
+                    if (!handled_compressed) {
+                        active_rows.clear();
+                        const DecFixed *df = get_fixed(pc);
+                        if (!df) return false;
+                        active_rows.reserve(nrows);
+                        if (df->all_null) {
+                            if (pi.op == kCpuPredIsNull) {
+                                active_rows.resize(nrows);
+                                for (uint32_t r = 0u; r < nrows; ++r) active_rows[r] = r;
+                            }
+                        } else if (df->all_valid) {
+                            const int64_t *vp = df->vals.data();
+                            for (uint32_t r = 0u; r < nrows; ++r) {
+                                if (EvalFixedPred(pi.op, pi.in_count, pi.vals, true, vp[r])) {
+                                    active_rows.push_back(r);
+                                }
+                            }
+                        } else {
+                            const int64_t *vp = df->vals.data();
+                            const uint64_t *vb = df->vbits.data();
+                            for (uint32_t r = 0u; r < nrows; ++r) {
+                                const bool ok = BitValid(vb, r);
+                                if (EvalFixedPred(pi.op, pi.in_count, pi.vals, ok,
+                                                  ok ? vp[r] : 0LL)) {
+                                    active_rows.push_back(r);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    const DecFixed *df = get_fixed(pc);
+                    if (!df) return false;
+                    size_t w = 0u;
+                    const int64_t *vp = df->vals.data();
+                    const uint64_t *vb = df->vbits.empty() ? nullptr : df->vbits.data();
+                    for (size_t j = 0u; j < active_rows.size(); ++j) {
+                        const uint32_t r = active_rows[j];
+                        const bool ok = !df->all_null && (df->all_valid || BitValid(vb, r));
+                        if (EvalFixedPred(pi.op, pi.in_count, pi.vals, ok, ok ? vp[r] : 0LL)) {
+                            active_rows[w++] = r;
+                        }
+                    }
+                    active_rows.resize(w);
+                }
+                if (active_rows.empty()) return false;
+            }
+        }
+
+        if (eval_ne) {
+            const DecodedVarcharRg *dv = get_str(ne_cidx, false);
+            if (!dv || dv->all_null) return false;
+            size_t w = 0u;
+            if (dv->use_dict_sub) {
+                const uint32_t ec = dv->dsv.empty_code;
+                for (size_t j = 0u; j < active_rows.size(); ++j) {
+                    const uint32_t r = active_rows[j];
+                    const uint32_t c = dv->dsv.RowCode(r);
+                    if (c != 0u && c != ec) active_rows[w++] = r;
+                }
+            } else {
+                for (size_t j = 0u; j < active_rows.size(); ++j) {
+                    const uint32_t r = active_rows[j];
+                    const uint8_t *p = nullptr;
+                    uint32_t len = 0u;
+                    if (dv->RowStr(r, p, len) && len > 0u) active_rows[w++] = r;
+                }
+            }
+            active_rows.resize(w);
+            if (active_rows.empty()) return false;
+        }
+        if (eval_like) {
+            const DecodedVarcharRg *dv = get_str(like_cidx, true);
+            if (!dv || dv->all_null) return false;
+            const uint8_t *lit = info.pset.like_lit.empty() ? nullptr : info.pset.like_lit.data();
+            const uint32_t llen = static_cast<uint32_t>(info.pset.like_lit.size());
+            const bool neg = (info.pset.like_negate != 0);
+            size_t w = 0u;
+            if (dv->use_dict_sub) {
+                const uint32_t de = dv->dsv.dict_entries;
+                std::vector<uint8_t> dmatch(de, 0u);
+                for (uint32_t c = 1u; c < de; ++c) {
+                    uint32_t sl = 0u;
+                    const uint8_t *sp = dv->dsv.DictData(c, sl);
+                    dmatch[c] = (ByteSubstrContains(sp, sl, lit, llen) != neg) ? 1u : 0u;
+                }
+                for (size_t j = 0u; j < active_rows.size(); ++j) {
+                    const uint32_t r = active_rows[j];
+                    if (dmatch[dv->dsv.RowCode(r)]) active_rows[w++] = r;
+                }
+            } else {
+                for (size_t j = 0u; j < active_rows.size(); ++j) {
+                    const uint32_t r = active_rows[j];
+                    const uint8_t *sp = nullptr;
+                    uint32_t sl = 0u;
+                    if (dv->RowStr(r, sp, sl)) {
+                        if (ByteSubstrContains(sp, sl, lit, llen) != neg) active_rows[w++] = r;
+                    }
+                }
+            }
+            active_rows.resize(w);
+            if (active_rows.empty()) return false;
+        }
+        return true;
+    };
+
+    const bool use_fast_2a =
+        (str_mask == 0u && nkeys <= 4u && naggs == 1u &&
+         info.agg_kinds[0] == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR);
+
+    bool all_single_str_dict_sub = false;
+    if (!use_fast_2a && num_str_keys == 1u && nkeys <= 4u && naggs == 1u &&
+        info.agg_kinds[0] == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR) {
+        all_single_str_dict_sub = true;
+        const uint32_t sc_col = info.keys[single_str_key_idx].col_idx;
+        for (size_t ri = 0u; ri < nrg; ++ri) {
+            const TzdbChunkDesc &cd = tz.chunk(sc_col, rg_ids[ri]);
+            if (cd.validity_mode != TZDB_VAL_ALL_NULL && cd.row_count > 0u &&
+                cd.inner_codec != TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
+                all_single_str_dict_sub = false;
+                break;
+            }
+        }
+    }
+    const bool use_fast_2b1 =
+        (all_single_str_dict_sub && nkeys == 1u && info.keys[0].kind == CpuGroupedKeyDesc::VARCHAR);
+    const bool use_fast_2b2 = (all_single_str_dict_sub && !use_fast_2b1);
+
+    std::vector<Shape2ResultRow> rows;
+    std::atomic<bool> failed(false);
+
+    if (use_fast_2a) {
+        // ====================================================================
+        // Fast Path 2A: Zero-Alloc Flat Open-Addressing Fixed/Temporal COUNT(*)
+        // ====================================================================
+        std::vector<FlatIntCountMap> rg_flat(nrg);
+        TzdbCpuPool::Instance().ParallelFor(nrg, [&](size_t ri) {
+            if (failed.load(std::memory_order_acquire)) return;
+            const uint32_t rg = rg_ids[ri];
+            const uint32_t nrows = tz.row_count(rg);
+            if (nrows == 0u) return;
+
+            FlatIntCountMap &fm = rg_flat[ri];
+            fm.nkeys = static_cast<uint8_t>(nkeys);
+
+            // Compressed-domain RLE/CONSTANT single-key grouped COUNT(*) directly into flat table.
+            if (fast_single_fixed_count_star) {
+                const uint32_t kc = info.keys[0].col_idx;
+                const TzdbChunkDesc &cd = tz.chunk(kc, rg);
+                const TzdbColSchema &sc = tz.col_schema(kc);
+                const auto &inptr = col_inners[kc][ri];
+                const GpuFiltTopNPredItem *pptr =
+                    info.pset.fixed_preds.empty() ? nullptr : &info.pset.fixed_preds[0];
+                if (pptr && IsFixedPredAlwaysTrueForRg(cd, *pptr)) {
+                    pptr = nullptr;
+                }
+                if (cd.validity_mode == TZDB_VAL_ALL_VALID && inptr &&
+                    (cd.inner_codec == TZDB_INNER_CONSTANT || cd.inner_codec == TZDB_INNER_RLE)) {
+                    if (cd.inner_codec == TZDB_INNER_CONSTANT) {
+                        const int64_t v = ReadFixedElemAsI64(inptr->data(), sc.logical_type);
+                        if (!pptr || EvalFixedPred(pptr->op, pptr->in_count, pptr->vals, true, v)) {
+                            fm.Init(1u, 16u);
+                            int64_t kv[4] = {v, 0LL, 0LL, 0LL};
+                            fm.Add(kv, 1u, nrows);
+                        }
+                        return;
+                    }
+                    TzdbInnerRleHeader hdr;
+                    std::memcpy(&hdr, inptr->data(), sizeof(hdr));
+                    const uint32_t vp = tzdb_align_up_u32(hdr.num_runs * hdr.elem_bytes, 4u);
+                    const uint8_t *rv = inptr->data() + sizeof(hdr);
+                    const uint8_t *rl = rv + vp;
+                    fm.Init(1u, std::min<size_t>(256u, std::max<size_t>(16u, hdr.num_runs * 2u)));
+                    for (uint32_t r = 0u; r < hdr.num_runs; ++r) {
+                        const int64_t v = ReadFixedElemAsI64(
+                            rv + static_cast<size_t>(r) * hdr.elem_bytes, sc.logical_type);
+                        if (pptr && !EvalFixedPred(pptr->op, pptr->in_count, pptr->vals, true, v)) {
+                            continue;
+                        }
+                        const uint32_t rlen = tzdb_read_u32_le(rl + static_cast<size_t>(r) * 4u);
+                        if (rlen == 0u) continue;
+                        int64_t kv[4] = {v, 0LL, 0LL, 0LL};
+                        fm.Add(kv, 1u, rlen);
+                    }
+                    return;
+                }
+            }
+
+            std::unordered_map<uint32_t, DecFixed> fixed_cols;
+            std::unordered_map<uint32_t, DecodedVarcharRg> str_cols;
+            std::vector<uint32_t> active_rows;
+            bool use_all_rows = false;
+            if (!eval_rg_filters(ri, rg, nrows, fixed_cols, str_cols, false, tqex_gpu_store::kNoCol,
+                                 active_rows, use_all_rows, failed)) {
+                return;
+            }
+            const size_t na = use_all_rows ? static_cast<size_t>(nrows) : active_rows.size();
+            if (na == 0u) return;
+
+            const DecFixed *kf[4] = {nullptr, nullptr, nullptr, nullptr};
+            bool all_keys_valid = true;
+            bool any_temporal = false;
+            for (size_t k = 0u; k < nkeys; ++k) {
+                const uint32_t kc = info.keys[k].col_idx;
+                auto it = fixed_cols.find(kc);
+                if (it == fixed_cols.end()) {
+                    DecFixed df;
+                    std::string lerr;
+                    if (!DecodeFixedRgInnerToI64(tz, kc, rg, col_inners[kc][ri], df.vals, df.vbits,
+                                                 df.all_valid, df.all_null, lerr)) {
+                        failed.store(true, std::memory_order_release);
+                        return;
+                    }
+                    it = fixed_cols.emplace(kc, std::move(df)).first;
+                }
+                kf[k] = &it->second;
+                if (!kf[k]->all_valid) all_keys_valid = false;
+                if (info.keys[k].kind == CpuGroupedKeyDesc::TEMPORAL) any_temporal = true;
+            }
+
+            fm.Init(static_cast<uint8_t>(nkeys),
+                    std::min<size_t>(4096u, std::max<size_t>(64u, na / 4u)));
+            const uint8_t full_vmask = static_cast<uint8_t>((1u << nkeys) - 1u);
+
+            if (all_keys_valid && !any_temporal) {
+                if (nkeys == 1u) {
+                    const int64_t *p0 = kf[0]->vals.data();
+                    if (use_all_rows) {
+                        for (uint32_t r = 0u; r < nrows; ++r) {
+                            int64_t kv[4] = {p0[r], 0LL, 0LL, 0LL};
+                            fm.Add(kv, 1u, 1ULL);
+                        }
+                    } else {
+                        for (size_t j = 0u; j < na; ++j) {
+                            int64_t kv[4] = {p0[active_rows[j]], 0LL, 0LL, 0LL};
+                            fm.Add(kv, 1u, 1ULL);
+                        }
+                    }
+                } else if (nkeys == 2u) {
+                    const int64_t *p0 = kf[0]->vals.data();
+                    const int64_t *p1 = kf[1]->vals.data();
+                    if (use_all_rows) {
+                        for (uint32_t r = 0u; r < nrows; ++r) {
+                            int64_t kv[4] = {p0[r], p1[r], 0LL, 0LL};
+                            fm.Add(kv, full_vmask, 1ULL);
+                        }
+                    } else {
+                        for (size_t j = 0u; j < na; ++j) {
+                            const uint32_t r = active_rows[j];
+                            int64_t kv[4] = {p0[r], p1[r], 0LL, 0LL};
+                            fm.Add(kv, full_vmask, 1ULL);
+                        }
+                    }
+                } else {
+                    const int64_t *p0 = kf[0]->vals.data();
+                    const int64_t *p1 = kf[1]->vals.data();
+                    const int64_t *p2 = kf[2]->vals.data();
+                    const int64_t *p3 = (nkeys == 4u) ? kf[3]->vals.data() : nullptr;
+                    for (size_t j = 0u; j < na; ++j) {
+                        const uint32_t r = use_all_rows ? static_cast<uint32_t>(j) : active_rows[j];
+                        int64_t kv[4] = {p0[r], p1[r], p2[r], p3 ? p3[r] : 0LL};
+                        fm.Add(kv, full_vmask, 1ULL);
+                    }
+                }
+            } else {
+                for (size_t j = 0u; j < na; ++j) {
+                    const uint32_t r = use_all_rows ? static_cast<uint32_t>(j) : active_rows[j];
+                    int64_t kv[4] = {0LL, 0LL, 0LL, 0LL};
+                    uint8_t vm = 0u;
+                    for (size_t k = 0u; k < nkeys; ++k) {
+                        const bool ok =
+                            !kf[k]->all_null && (kf[k]->all_valid || BitValid(kf[k]->vbits.data(), r));
+                        if (ok) {
+                            vm |= static_cast<uint8_t>(1u << k);
+                            kv[k] = (info.keys[k].kind == CpuGroupedKeyDesc::TEMPORAL)
+                                        ? EvalTemporalExpr(info.keys[k].temporal_opcode,
+                                                           kf[k]->vals[r])
+                                        : kf[k]->vals[r];
+                        }
+                    }
+                    fm.Add(kv, vm, 1ULL);
+                }
+            }
+        });
+        if (failed.load(std::memory_order_acquire)) return false;
+
+        size_t total_entries = 0u;
+        size_t best_idx = 0u;
+        for (size_t ri = 0u; ri < nrg; ++ri) {
+            total_entries += rg_flat[ri].count;
+            if (rg_flat[ri].count > rg_flat[best_idx].count) best_idx = ri;
+        }
+
+        auto slot_to_row = [&](const FlatIntCountSlot &s) -> Shape2ResultRow {
+            Shape2ResultRow rr;
+            rr.key.nkeys = static_cast<uint8_t>(nkeys);
+            rr.key.valid_mask = s.vmask;
+            rr.key.str_mask = 0u;
+            for (size_t k = 0u; k < nkeys; ++k) rr.key.ivals[k] = s.k[k];
+            rr.pay.aggs[0].count = s.cnt;
+            return rr;
+        };
+
+        if (total_entries == 0u) {
+            // Empty result
+        } else if (total_entries <= 16384u) {
+            FlatIntCountMap merged;
+            merged.slots.swap(rg_flat[best_idx].slots);
+            merged.count = rg_flat[best_idx].count;
+            merged.nkeys = static_cast<uint8_t>(nkeys);
+            for (size_t ri = 0u; ri < nrg; ++ri) {
+                if (ri == best_idx || rg_flat[ri].count == 0u) continue;
+                const auto &sl = rg_flat[ri].slots;
+                for (size_t i = 0u; i < sl.size(); ++i) {
+                    if (sl[i].used) merged.AddWithHash(sl[i].k, sl[i].vmask, sl[i].hash, sl[i].cnt);
+                }
+                rg_flat[ri].slots.clear();
+            }
+            rows.reserve(merged.count);
+            for (size_t i = 0u; i < merged.slots.size(); ++i) {
+                if (merged.slots[i].used) rows.push_back(slot_to_row(merged.slots[i]));
+            }
+        } else {
+            // 32-partition parallel merge with per-partition Top-K pruning!
+            std::vector<std::vector<FlatIntCountSlot>> rg_parts(nrg * kParts);
+            TzdbCpuPool::Instance().ParallelFor(nrg, [&](size_t ri) {
+                const auto &sl = rg_flat[ri].slots;
+                for (size_t i = 0u; i < sl.size(); ++i) {
+                    if (!sl[i].used) continue;
+                    const size_t part = static_cast<size_t>((sl[i].hash >> 58u) & (kParts - 1u));
+                    rg_parts[ri * kParts + part].push_back(sl[i]);
+                }
+                rg_flat[ri].slots.clear();
+            });
+
+            auto cmp_flat_slot = [&](const FlatIntCountSlot &a, const FlatIntCountSlot &b) -> bool {
+                for (size_t o = 0u; o < plan.grouped_order_sources.size(); ++o) {
+                    const idx_t src = plan.grouped_order_sources[o];
+                    const bool desc = (plan.grouped_order_descending[o] != 0);
+                    const bool nulls_first = (o < plan.grouped_order_nulls_first.size() &&
+                                              plan.grouped_order_nulls_first[o] != 0);
+                    int cmp = 0;
+                    if (src < nkeys) {
+                        const bool an = (((a.vmask >> src) & 1u) == 0u);
+                        const bool bn = (((b.vmask >> src) & 1u) == 0u);
+                        if (an != bn) return nulls_first ? an : !an;
+                        if (!an) {
+                            cmp = (a.k[src] < b.k[src]) ? -1 : ((a.k[src] > b.k[src]) ? 1 : 0);
+                        }
+                    } else {
+                        cmp = (a.cnt < b.cnt) ? -1 : ((a.cnt > b.cnt) ? 1 : 0);
+                    }
+                    if (cmp != 0) return desc ? (cmp > 0) : (cmp < 0);
+                }
+                for (size_t k = 0u; k < nkeys; ++k) {
+                    const bool an = (((a.vmask >> k) & 1u) == 0u);
+                    const bool bn = (((b.vmask >> k) & 1u) == 0u);
+                    if (an != bn) return !an;
+                    if (!an && a.k[k] != b.k[k]) return a.k[k] < b.k[k];
+                }
+                return false;
+            };
+
+            std::vector<std::vector<FlatIntCountSlot>> part_out(kParts);
+            TzdbCpuPool::Instance().ParallelFor(kParts, [&](size_t part) {
+                size_t sum_items = 0u;
+                size_t max_single = 0u;
+                for (size_t ri = 0u; ri < nrg; ++ri) {
+                    const size_t sz = rg_parts[ri * kParts + part].size();
+                    sum_items += sz;
+                    if (sz > max_single) max_single = sz;
+                }
+                if (sum_items == 0u) return;
+                FlatIntCountMap pm;
+                pm.Init(static_cast<uint8_t>(nkeys), std::max<size_t>(64u, max_single * 2u));
+                for (size_t ri = 0u; ri < nrg; ++ri) {
+                    const auto &vec = rg_parts[ri * kParts + part];
+                    for (size_t j = 0u; j < vec.size(); ++j) {
+                        pm.AddWithHash(vec[j].k, vec[j].vmask, vec[j].hash, vec[j].cnt);
+                    }
+                }
+                std::vector<FlatIntCountSlot> items;
+                items.reserve(pm.count);
+                for (size_t i = 0u; i < pm.slots.size(); ++i) {
+                    if (pm.slots[i].used) items.push_back(pm.slots[i]);
+                }
+                if (can_prune) {
+                    if (keep_k == 0u) {
+                        items.clear();
+                    } else if (keep_k < items.size()) {
+                        std::partial_sort(items.begin(), items.begin() + keep_k, items.end(),
+                                          cmp_flat_slot);
+                        items.resize(keep_k);
+                    }
+                }
+                part_out[part].swap(items);
+            });
+
+            size_t final_n = 0u;
+            for (size_t p = 0u; p < kParts; ++p) final_n += part_out[p].size();
+            rows.reserve(final_n);
+            for (size_t p = 0u; p < kParts; ++p) {
+                for (size_t j = 0u; j < part_out[p].size(); ++j) {
+                    rows.push_back(slot_to_row(part_out[p][j]));
+                }
+            }
+        }
+    } else if (use_fast_2b1) {
+        // ====================================================================
+        // Fast Path 2B-1: Single-VARCHAR Dense Per-RG Code Counts + 32-Part
+        // Zero-Copy Flat Open-Addressing Merge (Zero std::string Allocations!)
+        // ====================================================================
+        const uint32_t str_col = info.keys[0].col_idx;
+        std::vector<DecodedVarcharRg> rg_dvs(nrg);
+        std::vector<std::vector<FlatStr1Slot>> rg_parts(nrg * kParts);
+        std::vector<uint64_t> rg_null_cnt(nrg, 0ULL);
+
+        TzdbCpuPool::Instance().ParallelFor(nrg, [&](size_t ri) {
+            if (failed.load(std::memory_order_acquire)) return;
+            const uint32_t rg = rg_ids[ri];
+            const uint32_t nrows = tz.row_count(rg);
+            if (nrows == 0u) return;
+
+            std::unordered_map<uint32_t, DecFixed> fixed_cols;
+            std::unordered_map<uint32_t, DecodedVarcharRg> str_cols;
+            std::vector<uint32_t> active_rows;
+            bool use_all_rows = false;
+            if (!eval_rg_filters(ri, rg, nrows, fixed_cols, str_cols, true, str_col, active_rows,
+                                 use_all_rows, failed)) {
+                return;
+            }
+            const size_t na = use_all_rows ? static_cast<size_t>(nrows) : active_rows.size();
+            if (na == 0u) return;
+
+            std::string lerr;
+            const auto &str_inptr = col_inners[str_col][ri];
+            if (!OpenVarcharRgInner(tz, str_col, rg, str_inptr, false, rg_dvs[ri], lerr)) {
+                failed.store(true, std::memory_order_release);
+                return;
+            }
+            const bool defer_ne = (info.pset.has_nonempty_str && ne_cidx == str_col);
+            const bool defer_like = (info.pset.has_like && like_cidx == str_col);
+            if (rg_dvs[ri].all_null) {
+                if (!defer_ne && !defer_like) rg_null_cnt[ri] = static_cast<uint64_t>(na);
+                return;
+            }
+            if (!rg_dvs[ri].use_dict_sub) {
+                failed.store(true, std::memory_order_release);
+                return;
+            }
+
+            DictSubstreamView &dsv = rg_dvs[ri].dsv;
+            const uint32_t de = dsv.dict_entries;
+            std::vector<uint32_t> code_counts(de, 0u);
+            uint64_t null_cnt = 0ULL;
+
+            if (dsv.code_bytes == 1u) {
+                const uint8_t *p0 = dsv.codes_ptr;
+                if (use_all_rows) {
+                    for (uint32_t r = 0u; r < nrows; ++r) {
+                        const uint32_t c = p0[r];
+                        if (c == 0u) ++null_cnt;
+                        else ++code_counts[c];
+                    }
+                } else {
+                    for (size_t j = 0u; j < na; ++j) {
+                        const uint32_t c = p0[active_rows[j]];
+                        if (c == 0u) ++null_cnt;
+                        else ++code_counts[c];
+                    }
+                }
+            } else if (dsv.code_bytes == 2u) {
+                const uint8_t *p0 = dsv.codes_ptr;
+                const uint8_t *p1 = p0 + dsv.num_rows;
+                if (use_all_rows) {
+                    for (uint32_t r = 0u; r < nrows; ++r) {
+                        const uint32_t c =
+                            static_cast<uint32_t>(p0[r]) | (static_cast<uint32_t>(p1[r]) << 8u);
+                        if (c == 0u) ++null_cnt;
+                        else ++code_counts[c];
+                    }
+                } else {
+                    for (size_t j = 0u; j < na; ++j) {
+                        const uint32_t r = active_rows[j];
+                        const uint32_t c =
+                            static_cast<uint32_t>(p0[r]) | (static_cast<uint32_t>(p1[r]) << 8u);
+                        if (c == 0u) ++null_cnt;
+                        else ++code_counts[c];
+                    }
+                }
+            } else {
+                const uint8_t *p0 = dsv.codes_ptr;
+                const uint8_t *p1 = p0 + dsv.num_rows;
+                const uint8_t *p2 = p1 + dsv.num_rows;
+                if (use_all_rows) {
+                    for (uint32_t r = 0u; r < nrows; ++r) {
+                        const uint32_t c = static_cast<uint32_t>(p0[r]) |
+                                           (static_cast<uint32_t>(p1[r]) << 8u) |
+                                           (static_cast<uint32_t>(p2[r]) << 16u);
+                        if (c == 0u) ++null_cnt;
+                        else ++code_counts[c];
+                    }
+                } else {
+                    for (size_t j = 0u; j < na; ++j) {
+                        const uint32_t r = active_rows[j];
+                        const uint32_t c = static_cast<uint32_t>(p0[r]) |
+                                           (static_cast<uint32_t>(p1[r]) << 8u) |
+                                           (static_cast<uint32_t>(p2[r]) << 16u);
+                        if (c == 0u) ++null_cnt;
+                        else ++code_counts[c];
+                    }
+                }
+            }
+
+            if (defer_ne) {
+                null_cnt = 0ULL;
+                if (dsv.empty_code > 0u && dsv.empty_code < de) {
+                    code_counts[dsv.empty_code] = 0u;
+                }
+            }
+
+            bool any_nonzero = false;
+            for (uint32_t c = 1u; c < de; ++c) {
+                if (code_counts[c] > 0u) {
+                    any_nonzero = true;
+                    break;
+                }
+            }
+            if (!any_nonzero) {
+                if (defer_like) null_cnt = 0ULL;
+                rg_null_cnt[ri] = null_cnt;
+                return;
+            }
+
+            if (!str_inptr) {
+                failed.store(true, std::memory_order_release);
+                return;
+            }
+            if (dsv.ends_mode == 2u) {
+                if (!DecodeSelectedFcDictGroups(str_inptr->data(),
+                                                static_cast<uint32_t>(str_inptr->size()),
+                                                code_counts, dsv)) {
+                    failed.store(true, std::memory_order_release);
+                    return;
+                }
+            } else {
+                if (!ParseVarcharDictSubstream(str_inptr->data(),
+                                               static_cast<uint32_t>(str_inptr->size()), nrows,
+                                               true, dsv)) {
+                    failed.store(true, std::memory_order_release);
+                    return;
+                }
+            }
+
+            if (defer_like) {
+                null_cnt = 0ULL;
+                const uint8_t *lit =
+                    info.pset.like_lit.empty() ? nullptr : info.pset.like_lit.data();
+                const uint32_t llen = static_cast<uint32_t>(info.pset.like_lit.size());
+                const bool neg = (info.pset.like_negate != 0);
+                for (uint32_t c = 1u; c < de; ++c) {
+                    if (code_counts[c] == 0u) continue;
+                    uint32_t sl = 0u;
+                    const uint8_t *sp = dsv.DictData(c, sl);
+                    if (ByteSubstrContains(sp, sl, lit, llen) == neg) {
+                        code_counts[c] = 0u;
+                    }
+                }
+            }
+            rg_null_cnt[ri] = null_cnt;
+
+            const size_t base_p = ri * kParts;
+            for (uint32_t c = 1u; c < de; ++c) {
+                const uint32_t cnt = code_counts[c];
+                if (cnt == 0u) continue;
+                uint32_t sl = 0u;
+                const uint8_t *sp = dsv.DictData(c, sl);
+                const uint64_t h = tzdb_hash_bytes64(sp, sl);
+                const size_t part = static_cast<size_t>((h >> 58u) & (kParts - 1u));
+                rg_parts[base_p + part].push_back(
+                    FlatStr1Slot(h, static_cast<uint64_t>(cnt), static_cast<uint32_t>(ri), c));
+            }
+        });
+        if (failed.load(std::memory_order_acquire)) return false;
+
+        auto cmp_str1 = [&](const FlatStr1Slot &a, const FlatStr1Slot &b) -> bool {
+            for (size_t o = 0u; o < plan.grouped_order_sources.size(); ++o) {
+                const idx_t src = plan.grouped_order_sources[o];
+                const bool desc = (plan.grouped_order_descending[o] != 0);
+                int cmp = 0;
+                if (src == 0u) {
+                    uint32_t la = 0u, lb = 0u;
+                    const uint8_t *pa = rg_dvs[a.ri].dsv.DictData(a.code, la);
+                    const uint8_t *pb = rg_dvs[b.ri].dsv.DictData(b.code, lb);
+                    cmp = CompareBytesLex(pa, la, pb, lb);
+                } else {
+                    cmp = (a.cnt < b.cnt) ? -1 : ((a.cnt > b.cnt) ? 1 : 0);
+                }
+                if (cmp != 0) return desc ? (cmp > 0) : (cmp < 0);
+            }
+            uint32_t la = 0u, lb = 0u;
+            const uint8_t *pa = rg_dvs[a.ri].dsv.DictData(a.code, la);
+            const uint8_t *pb = rg_dvs[b.ri].dsv.DictData(b.code, lb);
+            return CompareBytesLex(pa, la, pb, lb) < 0;
+        };
+
+        std::vector<std::vector<Shape2ResultRow>> part_rows(kParts);
+        TzdbCpuPool::Instance().ParallelFor(kParts, [&](size_t part) {
+            size_t sum_items = 0u;
+            size_t max_single = 0u;
+            for (size_t ri = 0u; ri < nrg; ++ri) {
+                const size_t sz = rg_parts[ri * kParts + part].size();
+                sum_items += sz;
+                if (sz > max_single) max_single = sz;
+            }
+            if (sum_items == 0u) return;
+
+            size_t cap = NextPow2AtLeast(std::max<size_t>(64u, max_single * 2u), 64u);
+            std::vector<FlatStr1Slot> ht(cap);
+            size_t used = 0u;
+
+            auto grow_ht = [&]() {
+                const size_t ncap = cap << 1u;
+                std::vector<FlatStr1Slot> nht(ncap);
+                const size_t nmask = ncap - 1u;
+                for (size_t i = 0u; i < cap; ++i) {
+                    if (ht[i].code == 0u) continue;
+                    size_t pos = static_cast<size_t>(ht[i].hash) & nmask;
+                    while (nht[pos].code != 0u) pos = (pos + 1u) & nmask;
+                    nht[pos] = ht[i];
+                }
+                ht.swap(nht);
+                cap = ncap;
+            };
+
+            for (size_t ri = 0u; ri < nrg; ++ri) {
+                const auto &vec = rg_parts[ri * kParts + part];
+                if (vec.empty()) continue;
+                const DictSubstreamView &dsv_it = rg_dvs[ri].dsv;
+                for (size_t j = 0u; j < vec.size(); ++j) {
+                    const FlatStr1Slot &it = vec[j];
+                    if ((used + 1u) * 10u >= cap * 7u) grow_ht();
+                    const size_t mask = cap - 1u;
+                    size_t pos = static_cast<size_t>(it.hash) & mask;
+                    const uint32_t ilen = dsv_it.dict_lens[it.code];
+                    const uint8_t *iptr = nullptr;
+                    for (;;) {
+                        FlatStr1Slot &s = ht[pos];
+                        if (s.code == 0u) {
+                            s = it;
+                            ++used;
+                            break;
+                        }
+                        if (s.hash == it.hash) {
+                            const DictSubstreamView &dsv_s = rg_dvs[s.ri].dsv;
+                            if (dsv_s.dict_lens[s.code] == ilen) {
+                                if (!iptr) {
+                                    uint32_t dummy = 0u;
+                                    iptr = dsv_it.DictData(it.code, dummy);
+                                }
+                                uint32_t dummy_s = 0u;
+                                const uint8_t *sptr = dsv_s.DictData(s.code, dummy_s);
+                                if (ilen == 0u || std::memcmp(sptr, iptr, ilen) == 0) {
+                                    s.cnt += it.cnt;
+                                    break;
+                                }
+                            }
+                        }
+                        pos = (pos + 1u) & mask;
+                    }
+                }
+            }
+
+            std::vector<FlatStr1Slot> winners;
+            winners.reserve(used);
+            for (size_t i = 0u; i < cap; ++i) {
+                if (ht[i].code != 0u) winners.push_back(ht[i]);
+            }
+            if (can_prune) {
+                if (keep_k == 0u) {
+                    winners.clear();
+                } else if (keep_k < winners.size()) {
+                    std::partial_sort(winners.begin(), winners.begin() + keep_k, winners.end(),
+                                      cmp_str1);
+                    winners.resize(keep_k);
+                }
+            }
+            auto &out = part_rows[part];
+            out.reserve(winners.size());
+            for (size_t j = 0u; j < winners.size(); ++j) {
+                uint32_t sl = 0u;
+                const uint8_t *sp = rg_dvs[winners[j].ri].dsv.DictData(winners[j].code, sl);
+                Shape2ResultRow rr;
+                rr.key.nkeys = 1u;
+                rr.key.valid_mask = 1u;
+                rr.key.str_mask = 1u;
+                rr.key.svals[0].assign(reinterpret_cast<const char *>(sp), sl);
+                rr.pay.aggs[0].count = winners[j].cnt;
+                out.push_back(std::move(rr));
+            }
+        });
+
+        size_t total_rows = 0u;
+        for (size_t p = 0u; p < kParts; ++p) total_rows += part_rows[p].size();
+        uint64_t total_null_cnt = 0ULL;
+        for (size_t ri = 0u; ri < nrg; ++ri) total_null_cnt += rg_null_cnt[ri];
+        rows.reserve(total_rows + (total_null_cnt > 0ULL ? 1u : 0u));
+        for (size_t p = 0u; p < kParts; ++p) {
+            for (size_t j = 0u; j < part_rows[p].size(); ++j) {
+                rows.push_back(std::move(part_rows[p][j]));
+            }
+        }
+        if (total_null_cnt > 0ULL) {
+            Shape2ResultRow nr;
+            nr.key.nkeys = 1u;
+            nr.key.valid_mask = 0u;
+            nr.key.str_mask = 1u;
+            nr.pay.aggs[0].count = total_null_cnt;
+            rows.push_back(std::move(nr));
+        }
+    } else if (use_fast_2b2) {
+        // ====================================================================
+        // Fast Path 2B-2: 1 VARCHAR/STRING_CASE + 0..3 Fixed/Temporal COUNT(*)
+        // Per-RG FlatIntCountMap -> 32-Part Zero-Copy Flat Merge!
+        // ====================================================================
+        const size_t sk = single_str_key_idx;
+        const uint32_t str_col = info.keys[sk].col_idx;
+        const bool is_case_key = (info.keys[sk].kind == CpuGroupedKeyDesc::STRING_CASE);
+        std::vector<DecodedVarcharRg> rg_dvs(nrg);
+        std::vector<std::vector<FlatStrMultiSlot>> rg_parts(nrg * kParts);
+
+        auto get_str_slice = [&](uint32_t ri, int64_t code_val, uint32_t &len_out) -> const uint8_t * {
+            if (code_val == kCaseElseSentinel) {
+                len_out = static_cast<uint32_t>(info.case_else_lit.size());
+                return reinterpret_cast<const uint8_t *>(info.case_else_lit.data());
+            }
+            return rg_dvs[ri].dsv.DictData(static_cast<uint32_t>(code_val), len_out);
+        };
+
+        TzdbCpuPool::Instance().ParallelFor(nrg, [&](size_t ri) {
+            if (failed.load(std::memory_order_acquire)) return;
+            const uint32_t rg = rg_ids[ri];
+            const uint32_t nrows = tz.row_count(rg);
+            if (nrows == 0u) return;
+
+            std::unordered_map<uint32_t, DecFixed> fixed_cols;
+            std::unordered_map<uint32_t, DecodedVarcharRg> str_cols;
+            std::vector<uint32_t> active_rows;
+            bool use_all_rows = false;
+            if (!eval_rg_filters(ri, rg, nrows, fixed_cols, str_cols, false, tqex_gpu_store::kNoCol,
+                                 active_rows, use_all_rows, failed)) {
+                return;
+            }
+            const size_t na = use_all_rows ? static_cast<size_t>(nrows) : active_rows.size();
+            if (na == 0u) return;
+
+            auto get_fixed = [&](uint32_t cidx) -> const DecFixed * {
+                auto it = fixed_cols.find(cidx);
+                if (it != fixed_cols.end()) return &it->second;
+                DecFixed df;
+                std::string lerr;
+                if (!DecodeFixedRgInnerToI64(tz, cidx, rg, col_inners[cidx][ri], df.vals, df.vbits,
+                                             df.all_valid, df.all_null, lerr)) {
+                    failed.store(true, std::memory_order_release);
+                    return nullptr;
+                }
+                auto ins = fixed_cols.emplace(cidx, std::move(df));
+                return &ins.first->second;
+            };
+
+            auto sit = str_cols.find(str_col);
+            if (sit != str_cols.end() &&
+                (sit->second.all_null ||
+                 (sit->second.use_dict_sub && !sit->second.dsv.dict_starts.empty()))) {
+                rg_dvs[ri] = std::move(sit->second);
+            } else {
+                std::string lerr;
+                if (!OpenVarcharRgInner(tz, str_col, rg, col_inners[str_col][ri], true, rg_dvs[ri],
+                                        lerr)) {
+                    failed.store(true, std::memory_order_release);
+                    return;
+                }
+            }
+            if (!rg_dvs[ri].all_null && !rg_dvs[ri].use_dict_sub) {
+                failed.store(true, std::memory_order_release);
+                return;
+            }
+
+            const DecFixed *kf[4] = {nullptr, nullptr, nullptr, nullptr};
+            for (size_t k = 0u; k < nkeys; ++k) {
+                if (k == sk) continue;
+                kf[k] = get_fixed(info.keys[k].col_idx);
+                if (!kf[k]) return;
+            }
+            const DecFixed *case_preds[4] = {nullptr, nullptr, nullptr, nullptr};
+            if (is_case_key) {
+                for (size_t cp = 0u; cp < info.case_pred_cids.size(); ++cp) {
+                    case_preds[cp] = get_fixed(info.case_pred_cids[cp]);
+                    if (!case_preds[cp]) return;
+                }
+            }
+
+            auto eval_case_cond = [&](uint32_t r) -> bool {
+                for (size_t cp = 0u; cp < info.case_pred_cids.size(); ++cp) {
+                    const DecFixed *cf = case_preds[cp];
+                    const bool ok =
+                        !cf->all_null && (cf->all_valid || BitValid(cf->vbits.data(), r));
+                    if (!EvalCasePredOp(info.case_pred_ops[cp], ok, ok ? cf->vals[r] : 0LL,
+                                        info.case_pred_vals[cp])) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            FlatIntCountMap local_fm;
+            local_fm.Init(static_cast<uint8_t>(nkeys),
+                          std::min<size_t>(4096u, std::max<size_t>(64u, na / 4u)));
+            const DecodedVarcharRg &dv = rg_dvs[ri];
+            for (size_t j = 0u; j < na; ++j) {
+                const uint32_t r = use_all_rows ? static_cast<uint32_t>(j) : active_rows[j];
+                int64_t kv[4] = {0LL, 0LL, 0LL, 0LL};
+                uint8_t vm = 0u;
+                for (size_t k = 0u; k < nkeys; ++k) {
+                    if (k == sk) {
+                        if (is_case_key) {
+                            if (eval_case_cond(r)) {
+                                if (!dv.all_null) {
+                                    const uint32_t code = dv.dsv.RowCode(r);
+                                    if (code != 0u) {
+                                        vm |= static_cast<uint8_t>(1u << k);
+                                        kv[k] = static_cast<int64_t>(code);
+                                    }
+                                }
+                            } else {
+                                vm |= static_cast<uint8_t>(1u << k);
+                                kv[k] = kCaseElseSentinel;
+                            }
+                        } else if (!dv.all_null) {
+                            const uint32_t code = dv.dsv.RowCode(r);
+                            if (code != 0u) {
+                                vm |= static_cast<uint8_t>(1u << k);
+                                kv[k] = static_cast<int64_t>(code);
+                            }
+                        }
+                    } else {
+                        const DecFixed *df = kf[k];
+                        const bool ok =
+                            !df->all_null && (df->all_valid || BitValid(df->vbits.data(), r));
+                        if (ok) {
+                            vm |= static_cast<uint8_t>(1u << k);
+                            kv[k] = (info.keys[k].kind == CpuGroupedKeyDesc::TEMPORAL)
+                                        ? EvalTemporalExpr(info.keys[k].temporal_opcode, df->vals[r])
+                                        : df->vals[r];
+                        }
+                    }
+                }
+                local_fm.Add(kv, vm, 1ULL);
+            }
+
+            const size_t base_p = ri * kParts;
+            for (size_t i = 0u; i < local_fm.slots.size(); ++i) {
+                const FlatIntCountSlot &ls = local_fm.slots[i];
+                if (!ls.used) continue;
+                uint64_t gh = 0x9E3779B97F4A7C15ULL ^ static_cast<uint64_t>(ls.vmask);
+                for (size_t k = 0u; k < nkeys; ++k) {
+                    if (((ls.vmask >> k) & 1u) == 0u) continue;
+                    if (k == sk) {
+                        uint32_t sl = 0u;
+                        const uint8_t *sp = get_str_slice(static_cast<uint32_t>(ri), ls.k[k], sl);
+                        gh ^= tzdb_hash_bytes64(sp, sl);
+                    } else {
+                        gh ^= tzdb_mix64(static_cast<uint64_t>(ls.k[k]));
+                    }
+                    gh *= 0xBF58476D1CE4E5B9ULL;
+                }
+                gh ^= gh >> 33u;
+                if (gh == 0ULL) gh = 1ULL;
+                FlatStrMultiSlot item;
+                item.hash = gh;
+                item.k[0] = ls.k[0];
+                item.k[1] = ls.k[1];
+                item.k[2] = ls.k[2];
+                item.k[3] = ls.k[3];
+                item.cnt = ls.cnt;
+                item.ri = static_cast<uint32_t>(ri);
+                item.vmask = ls.vmask;
+                item.used = 1u;
+                const size_t part = static_cast<size_t>((gh >> 58u) & (kParts - 1u));
+                rg_parts[base_p + part].push_back(item);
+            }
+        });
+        if (failed.load(std::memory_order_acquire)) return false;
+
+        auto cmp_str_multi = [&](const FlatStrMultiSlot &a, const FlatStrMultiSlot &b) -> bool {
+            for (size_t o = 0u; o < plan.grouped_order_sources.size(); ++o) {
+                const idx_t src = plan.grouped_order_sources[o];
+                const bool desc = (plan.grouped_order_descending[o] != 0);
+                const bool nulls_first = (o < plan.grouped_order_nulls_first.size() &&
+                                          plan.grouped_order_nulls_first[o] != 0);
+                int cmp = 0;
+                if (src < nkeys) {
+                    const bool an = (((a.vmask >> src) & 1u) == 0u);
+                    const bool bn = (((b.vmask >> src) & 1u) == 0u);
+                    if (an != bn) return nulls_first ? an : !an;
+                    if (!an) {
+                        if (src == sk) {
+                            uint32_t la = 0u, lb = 0u;
+                            const uint8_t *pa = get_str_slice(a.ri, a.k[sk], la);
+                            const uint8_t *pb = get_str_slice(b.ri, b.k[sk], lb);
+                            cmp = CompareBytesLex(pa, la, pb, lb);
+                        } else {
+                            cmp = (a.k[src] < b.k[src]) ? -1 : ((a.k[src] > b.k[src]) ? 1 : 0);
+                        }
+                    }
+                } else {
+                    cmp = (a.cnt < b.cnt) ? -1 : ((a.cnt > b.cnt) ? 1 : 0);
+                }
+                if (cmp != 0) return desc ? (cmp > 0) : (cmp < 0);
+            }
+            for (size_t k = 0u; k < nkeys; ++k) {
+                const bool an = (((a.vmask >> k) & 1u) == 0u);
+                const bool bn = (((b.vmask >> k) & 1u) == 0u);
+                if (an != bn) return !an;
+                if (!an) {
+                    if (k == sk) {
+                        uint32_t la = 0u, lb = 0u;
+                        const uint8_t *pa = get_str_slice(a.ri, a.k[sk], la);
+                        const uint8_t *pb = get_str_slice(b.ri, b.k[sk], lb);
+                        const int c = CompareBytesLex(pa, la, pb, lb);
+                        if (c != 0) return c < 0;
+                    } else if (a.k[k] != b.k[k]) {
+                        return a.k[k] < b.k[k];
+                    }
+                }
+            }
+            return false;
+        };
+
+        std::vector<std::vector<Shape2ResultRow>> part_rows(kParts);
+        TzdbCpuPool::Instance().ParallelFor(kParts, [&](size_t part) {
+            size_t sum_items = 0u;
+            size_t max_single = 0u;
+            for (size_t ri = 0u; ri < nrg; ++ri) {
+                const size_t sz = rg_parts[ri * kParts + part].size();
+                sum_items += sz;
+                if (sz > max_single) max_single = sz;
+            }
+            if (sum_items == 0u) return;
+
+            size_t cap = NextPow2AtLeast(std::max<size_t>(64u, max_single * 2u), 64u);
+            std::vector<FlatStrMultiSlot> ht(cap);
+            size_t used = 0u;
+
+            auto grow_ht = [&]() {
+                const size_t ncap = cap << 1u;
+                std::vector<FlatStrMultiSlot> nht(ncap);
+                const size_t nmask = ncap - 1u;
+                for (size_t i = 0u; i < cap; ++i) {
+                    if (!ht[i].used) continue;
+                    size_t pos = static_cast<size_t>(ht[i].hash) & nmask;
+                    while (nht[pos].used) pos = (pos + 1u) & nmask;
+                    nht[pos] = ht[i];
+                }
+                ht.swap(nht);
+                cap = ncap;
+            };
+
+            for (size_t ri = 0u; ri < nrg; ++ri) {
+                const auto &vec = rg_parts[ri * kParts + part];
+                for (size_t j = 0u; j < vec.size(); ++j) {
+                    const FlatStrMultiSlot &it = vec[j];
+                    if ((used + 1u) * 10u >= cap * 7u) grow_ht();
+                    const size_t mask = cap - 1u;
+                    size_t pos = static_cast<size_t>(it.hash) & mask;
+                    const bool it_has_str = (((it.vmask >> sk) & 1u) != 0u);
+                    const uint8_t *iptr = nullptr;
+                    uint32_t ilen = 0u;
+                    for (;;) {
+                        FlatStrMultiSlot &s = ht[pos];
+                        if (!s.used) {
+                            s = it;
+                            ++used;
+                            break;
+                        }
+                        if (s.hash == it.hash && s.vmask == it.vmask) {
+                            bool eq = true;
+                            for (size_t k = 0u; k < nkeys; ++k) {
+                                if (k == sk) continue;
+                                if (s.k[k] != it.k[k]) {
+                                    eq = false;
+                                    break;
+                                }
+                            }
+                            if (eq && it_has_str) {
+                                if (!iptr) iptr = get_str_slice(it.ri, it.k[sk], ilen);
+                                uint32_t slen = 0u;
+                                const uint8_t *sptr = get_str_slice(s.ri, s.k[sk], slen);
+                                eq = (slen == ilen) &&
+                                     (ilen == 0u || std::memcmp(sptr, iptr, ilen) == 0);
+                            }
+                            if (eq) {
+                                s.cnt += it.cnt;
+                                break;
+                            }
+                        }
+                        pos = (pos + 1u) & mask;
+                    }
+                }
+            }
+
+            std::vector<FlatStrMultiSlot> winners;
+            winners.reserve(used);
+            for (size_t i = 0u; i < cap; ++i) {
+                if (ht[i].used) winners.push_back(ht[i]);
+            }
+            if (can_prune) {
+                if (keep_k == 0u) {
+                    winners.clear();
+                } else if (keep_k < winners.size()) {
+                    std::partial_sort(winners.begin(), winners.begin() + keep_k, winners.end(),
+                                      cmp_str_multi);
+                    winners.resize(keep_k);
+                }
+            }
+            auto &out = part_rows[part];
+            out.reserve(winners.size());
+            for (size_t j = 0u; j < winners.size(); ++j) {
+                const FlatStrMultiSlot &w = winners[j];
+                Shape2ResultRow rr;
+                rr.key.nkeys = static_cast<uint8_t>(nkeys);
+                rr.key.valid_mask = w.vmask;
+                rr.key.str_mask = str_mask;
+                for (size_t k = 0u; k < nkeys; ++k) {
+                    if (((w.vmask >> k) & 1u) == 0u) continue;
+                    if (k == sk) {
+                        uint32_t sl = 0u;
+                        const uint8_t *sp = get_str_slice(w.ri, w.k[sk], sl);
+                        rr.key.svals[k].assign(reinterpret_cast<const char *>(sp), sl);
+                    } else {
+                        rr.key.ivals[k] = w.k[k];
+                    }
+                }
+                rr.pay.aggs[0].count = w.cnt;
+                out.push_back(std::move(rr));
+            }
+        });
+
+        size_t total_rows = 0u;
+        for (size_t p = 0u; p < kParts; ++p) total_rows += part_rows[p].size();
+        rows.reserve(total_rows);
+        for (size_t p = 0u; p < kParts; ++p) {
+            for (size_t j = 0u; j < part_rows[p].size(); ++j) {
+                rows.push_back(std::move(part_rows[p][j]));
+            }
+        }
+    } else {
+        // ====================================================================
+        // General Grouped Path (multi-agg, SUM/AVG/MIN/MAX, non-dict VARCHAR)
+        // ====================================================================
+        typedef std::unordered_map<GlobalGroupKey, GroupAggPayload, GlobalGroupKeyHash> GlobalMap;
+        std::vector<GlobalMap> rg_maps(nrg);
+
+        TzdbCpuPool::Instance().ParallelFor(nrg, [&](size_t ri) {
+            if (failed.load(std::memory_order_acquire)) return;
+            const uint32_t rg = rg_ids[ri];
+            const uint32_t nrows = tz.row_count(rg);
+            if (nrows == 0u) return;
+
+            std::unordered_map<uint32_t, DecFixed> fixed_cols;
+            std::unordered_map<uint32_t, DecodedVarcharRg> str_cols;
+            std::vector<uint32_t> active_rows;
+            bool use_all_rows = false;
+            if (!eval_rg_filters(ri, rg, nrows, fixed_cols, str_cols, false, tqex_gpu_store::kNoCol,
+                                 active_rows, use_all_rows, failed)) {
+                return;
+            }
+            const size_t na = use_all_rows ? static_cast<size_t>(nrows) : active_rows.size();
+            if (na == 0u) return;
+
+            auto get_fixed = [&](uint32_t cidx) -> const DecFixed * {
+                auto it = fixed_cols.find(cidx);
+                if (it != fixed_cols.end()) return &it->second;
+                DecFixed df;
+                std::string lerr;
+                if (!DecodeFixedRgInnerToI64(tz, cidx, rg, col_inners[cidx][ri], df.vals, df.vbits,
+                                             df.all_valid, df.all_null, lerr)) {
+                    failed.store(true, std::memory_order_release);
+                    return nullptr;
+                }
+                auto ins = fixed_cols.emplace(cidx, std::move(df));
+                return &ins.first->second;
+            };
+            auto get_str = [&](uint32_t cidx, bool need_offsets) -> const DecodedVarcharRg * {
+                auto it = str_cols.find(cidx);
+                if (it != str_cols.end()) {
+                    if (!need_offsets || !it->second.use_dict_sub ||
+                        !it->second.dsv.dict_starts.empty()) {
+                        return &it->second;
+                    }
+                }
+                DecodedVarcharRg dv;
+                std::string lerr;
+                if (!OpenVarcharRgInner(tz, cidx, rg, col_inners[cidx][ri], need_offsets, dv,
+                                        lerr)) {
+                    failed.store(true, std::memory_order_release);
+                    return nullptr;
+                }
+                str_cols[cidx] = std::move(dv);
+                return &str_cols[cidx];
+            };
+
+            const DecFixed *key_fixed[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+            const DecodedVarcharRg *key_str[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+            bool all_str_keys_dict = true;
+            for (size_t k = 0u; k < nkeys; ++k) {
+                if (info.keys[k].kind == CpuGroupedKeyDesc::FIXED ||
+                    info.keys[k].kind == CpuGroupedKeyDesc::TEMPORAL) {
+                    key_fixed[k] = get_fixed(info.keys[k].col_idx);
+                    if (!key_fixed[k]) return;
+                } else {
+                    key_str[k] = get_str(info.keys[k].col_idx, true);
+                    if (!key_str[k]) return;
+                    if (!key_str[k]->use_dict_sub && !key_str[k]->all_null) {
+                        all_str_keys_dict = false;
+                    }
+                }
+            }
+            const DecFixed *case_preds[4] = {nullptr, nullptr, nullptr, nullptr};
+            if (info.has_case) {
+                for (size_t cp = 0u; cp < info.case_pred_cids.size(); ++cp) {
+                    case_preds[cp] = get_fixed(info.case_pred_cids[cp]);
+                    if (!case_preds[cp]) return;
+                }
+            }
+            const DecFixed *agg_fixed[4] = {nullptr, nullptr, nullptr, nullptr};
+            for (size_t a = 0u; a < naggs; ++a) {
+                if (info.agg_cids[a] >= 0) {
+                    agg_fixed[a] = get_fixed(static_cast<uint32_t>(info.agg_cids[a]));
+                    if (!agg_fixed[a]) return;
+                }
+            }
+
+            auto update_aggs = [&](GroupAggPayload &pay, uint32_t r) {
+                for (size_t a = 0u; a < naggs; ++a) {
+                    if (info.agg_kinds[a] == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR) {
+                        pay.aggs[a].count += 1ULL;
+                        continue;
+                    }
+                    const DecFixed *af = agg_fixed[a];
+                    if (af->all_null) continue;
+                    if (!af->all_valid && !BitValid(af->vbits.data(), r)) continue;
+                    const int64_t v = af->vals[r];
+                    pay.aggs[a].count += 1ULL;
+                    pay.aggs[a].sum += v;
+                    if (v < pay.aggs[a].min_v) pay.aggs[a].min_v = v;
+                    if (v > pay.aggs[a].max_v) pay.aggs[a].max_v = v;
+                }
+            };
+
+            auto eval_case_cond = [&](uint32_t r) -> bool {
+                for (size_t cp = 0u; cp < info.case_pred_cids.size(); ++cp) {
+                    const DecFixed *cf = case_preds[cp];
+                    const bool ok =
+                        !cf->all_null && (cf->all_valid || BitValid(cf->vbits.data(), r));
+                    if (!EvalCasePredOp(info.case_pred_ops[cp], ok, ok ? cf->vals[r] : 0LL,
+                                        info.case_pred_vals[cp])) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            if (all_str_keys_dict) {
+                std::unordered_map<RgGroupKey, GroupAggPayload, RgGroupKeyHash> local_ht;
+                local_ht.reserve(std::min<size_t>(na, 65536u));
+                for (size_t j = 0u; j < na; ++j) {
+                    const uint32_t r = use_all_rows ? static_cast<uint32_t>(j) : active_rows[j];
+                    RgGroupKey lk;
+                    lk.nkeys = static_cast<uint8_t>(nkeys);
+                    lk.valid_mask = 0u;
+                    for (size_t k = 0u; k < nkeys; ++k) {
+                        const CpuGroupedKeyDesc &kd = info.keys[k];
+                        if (kd.kind == CpuGroupedKeyDesc::FIXED ||
+                            kd.kind == CpuGroupedKeyDesc::TEMPORAL) {
+                            const DecFixed *kf = key_fixed[k];
+                            const bool ok =
+                                !kf->all_null && (kf->all_valid || BitValid(kf->vbits.data(), r));
+                            if (ok) {
+                                lk.valid_mask |= static_cast<uint8_t>(1u << k);
+                                lk.vals[k] = (kd.kind == CpuGroupedKeyDesc::TEMPORAL)
+                                                 ? EvalTemporalExpr(kd.temporal_opcode, kf->vals[r])
+                                                 : kf->vals[r];
+                            }
+                        } else if (kd.kind == CpuGroupedKeyDesc::VARCHAR) {
+                            const DecodedVarcharRg *ks = key_str[k];
+                            if (!ks->all_null) {
+                                const uint32_t code = ks->dsv.RowCode(r);
+                                if (code != 0u) {
+                                    lk.valid_mask |= static_cast<uint8_t>(1u << k);
+                                    lk.vals[k] = static_cast<int64_t>(code);
+                                }
+                            }
+                        } else {
+                            if (eval_case_cond(r)) {
+                                const DecodedVarcharRg *ks = key_str[k];
+                                if (!ks->all_null) {
+                                    const uint32_t code = ks->dsv.RowCode(r);
+                                    if (code != 0u) {
+                                        lk.valid_mask |= static_cast<uint8_t>(1u << k);
+                                        lk.vals[k] = static_cast<int64_t>(code);
+                                    }
+                                }
+                            } else {
+                                lk.valid_mask |= static_cast<uint8_t>(1u << k);
+                                lk.vals[k] = kCaseElseSentinel;
+                            }
+                        }
+                    }
+                    update_aggs(local_ht[lk], r);
+                }
+                GlobalMap &gm = rg_maps[ri];
+                gm.reserve(local_ht.size());
+                for (auto it = local_ht.begin(); it != local_ht.end(); ++it) {
+                    GlobalGroupKey gk;
+                    gk.nkeys = static_cast<uint8_t>(nkeys);
+                    gk.valid_mask = it->first.valid_mask;
+                    gk.str_mask = str_mask;
+                    for (size_t k = 0u; k < nkeys; ++k) {
+                        if (((gk.valid_mask >> k) & 1u) == 0u) continue;
+                        if (((str_mask >> k) & 1u) != 0u) {
+                            if (it->first.vals[k] == kCaseElseSentinel) {
+                                gk.svals[k] = info.case_else_lit;
+                            } else {
+                                uint32_t sl = 0u;
+                                const uint8_t *sp = key_str[k]->dsv.DictData(
+                                    static_cast<uint32_t>(it->first.vals[k]), sl);
+                                gk.svals[k].assign(reinterpret_cast<const char *>(sp), sl);
+                            }
+                        } else {
+                            gk.ivals[k] = it->first.vals[k];
+                        }
+                    }
+                    MergeGroupPayload(gm[gk], it->second, naggs);
+                }
+            } else {
+                GlobalMap &gm = rg_maps[ri];
+                gm.reserve(std::min<size_t>(na, 65536u));
+                for (size_t j = 0u; j < na; ++j) {
+                    const uint32_t r = use_all_rows ? static_cast<uint32_t>(j) : active_rows[j];
+                    GlobalGroupKey gk;
+                    gk.nkeys = static_cast<uint8_t>(nkeys);
+                    gk.valid_mask = 0u;
+                    gk.str_mask = str_mask;
+                    for (size_t k = 0u; k < nkeys; ++k) {
+                        const CpuGroupedKeyDesc &kd = info.keys[k];
+                        if (kd.kind == CpuGroupedKeyDesc::FIXED ||
+                            kd.kind == CpuGroupedKeyDesc::TEMPORAL) {
+                            const DecFixed *kf = key_fixed[k];
+                            const bool ok =
+                                !kf->all_null && (kf->all_valid || BitValid(kf->vbits.data(), r));
+                            if (ok) {
+                                gk.valid_mask |= static_cast<uint8_t>(1u << k);
+                                gk.ivals[k] = (kd.kind == CpuGroupedKeyDesc::TEMPORAL)
+                                                  ? EvalTemporalExpr(kd.temporal_opcode, kf->vals[r])
+                                                  : kf->vals[r];
+                            }
+                        } else if (kd.kind == CpuGroupedKeyDesc::VARCHAR) {
+                            const uint8_t *sp = nullptr;
+                            uint32_t sl = 0u;
+                            if (key_str[k]->RowStr(r, sp, sl)) {
+                                gk.valid_mask |= static_cast<uint8_t>(1u << k);
+                                gk.svals[k].assign(reinterpret_cast<const char *>(sp), sl);
+                            }
+                        } else {
+                            if (eval_case_cond(r)) {
+                                const uint8_t *sp = nullptr;
+                                uint32_t sl = 0u;
+                                if (key_str[k]->RowStr(r, sp, sl)) {
+                                    gk.valid_mask |= static_cast<uint8_t>(1u << k);
+                                    gk.svals[k].assign(reinterpret_cast<const char *>(sp), sl);
+                                }
+                            } else {
+                                gk.valid_mask |= static_cast<uint8_t>(1u << k);
+                                gk.svals[k] = info.case_else_lit;
+                            }
+                        }
+                    }
+                    update_aggs(gm[gk], r);
+                }
+            }
+        });
+        if (failed.load(std::memory_order_acquire)) return false;
+
+        GlobalMap merged;
+        size_t best_idx = 0u;
+        for (size_t ri = 0u; ri < nrg; ++ri) {
+            if (rg_maps[ri].size() > rg_maps[best_idx].size()) best_idx = ri;
+        }
+        if (nrg > 0u) merged.swap(rg_maps[best_idx]);
+        for (size_t ri = 0u; ri < nrg; ++ri) {
+            if (ri == best_idx || rg_maps[ri].empty()) continue;
+            for (auto it = rg_maps[ri].begin(); it != rg_maps[ri].end(); ++it) {
+                MergeGroupPayload(merged[it->first], it->second, naggs);
+            }
+            rg_maps[ri].clear();
+        }
+        rows.reserve(merged.size());
+        for (auto it = merged.begin(); it != merged.end(); ++it) {
+            Shape2ResultRow rr;
+            rr.key = it->first;
+            rr.pay = it->second;
+            rows.push_back(std::move(rr));
+        }
+    }
+
+    auto cmp_rows = [&](const Shape2ResultRow &a, const Shape2ResultRow &b) -> bool {
+        for (size_t o = 0u; o < plan.grouped_order_sources.size(); ++o) {
+            const idx_t src = plan.grouped_order_sources[o];
+            const bool desc = (plan.grouped_order_descending[o] != 0);
+            const bool nulls_first =
+                (o < plan.grouped_order_nulls_first.size() && plan.grouped_order_nulls_first[o] != 0);
+            int cmp = 0;
+            if (src < nkeys) {
+                const bool a_null = (((a.key.valid_mask >> src) & 1u) == 0u);
+                const bool b_null = (((b.key.valid_mask >> src) & 1u) == 0u);
+                if (a_null != b_null) {
+                    return nulls_first ? a_null : !a_null;
+                }
+                if (!a_null) {
+                    if (((str_mask >> src) & 1u) != 0u) {
+                        cmp = CompareBytesLex(
+                            reinterpret_cast<const uint8_t *>(a.key.svals[src].data()),
+                            static_cast<uint32_t>(a.key.svals[src].size()),
+                            reinterpret_cast<const uint8_t *>(b.key.svals[src].data()),
+                            static_cast<uint32_t>(b.key.svals[src].size()));
+                    } else {
+                        cmp = (a.key.ivals[src] < b.key.ivals[src])
+                                  ? -1
+                                  : ((a.key.ivals[src] > b.key.ivals[src]) ? 1 : 0);
+                    }
+                }
+            } else {
+                const idx_t ai = src - agg_off;
+                const int32_t k = info.agg_kinds[ai];
+                const UngroupedAggAccum &aa = a.pay.aggs[ai];
+                const UngroupedAggAccum &ba = b.pay.aggs[ai];
+                const bool is_cnt = (k == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
+                                     k == TQEX_GROUPED_AGGREGATE_KIND_COUNT_VALUE);
+                const bool a_null = !is_cnt && (aa.count == 0ULL);
+                const bool b_null = !is_cnt && (ba.count == 0ULL);
+                if (a_null != b_null) {
+                    return nulls_first ? a_null : !a_null;
+                }
+                if (!a_null) {
+                    if (is_cnt) {
+                        cmp = (aa.count < ba.count) ? -1 : ((aa.count > ba.count) ? 1 : 0);
+                    } else if (k == TQEX_GROUPED_AGGREGATE_KIND_SUM) {
+                        cmp = (aa.sum < ba.sum) ? -1 : ((aa.sum > ba.sum) ? 1 : 0);
+                    } else if (k == TQEX_GROUPED_AGGREGATE_KIND_AVG) {
+                        const double da = static_cast<double>(aa.sum) / static_cast<double>(aa.count);
+                        const double db = static_cast<double>(ba.sum) / static_cast<double>(ba.count);
+                        cmp = (da < db) ? -1 : ((da > db) ? 1 : 0);
+                    } else if (k == TQEX_GROUPED_AGGREGATE_KIND_MIN) {
+                        cmp = (aa.min_v < ba.min_v) ? -1 : ((aa.min_v > ba.min_v) ? 1 : 0);
+                    } else if (k == TQEX_GROUPED_AGGREGATE_KIND_MAX) {
+                        cmp = (aa.max_v < ba.max_v) ? -1 : ((aa.max_v > ba.max_v) ? 1 : 0);
+                    }
+                }
+            }
+            if (cmp != 0) return desc ? (cmp > 0) : (cmp < 0);
+        }
+        // Deterministic tie-breaker across all keys
+        for (size_t k = 0u; k < nkeys; ++k) {
+            const bool an = (((a.key.valid_mask >> k) & 1u) == 0u);
+            const bool bn = (((b.key.valid_mask >> k) & 1u) == 0u);
+            if (an != bn) return !an;
+            if (!an) {
+                if (((str_mask >> k) & 1u) != 0u) {
+                    const int c = CompareBytesLex(
+                        reinterpret_cast<const uint8_t *>(a.key.svals[k].data()),
+                        static_cast<uint32_t>(a.key.svals[k].size()),
+                        reinterpret_cast<const uint8_t *>(b.key.svals[k].data()),
+                        static_cast<uint32_t>(b.key.svals[k].size()));
+                    if (c != 0) return c < 0;
+                } else if (a.key.ivals[k] != b.key.ivals[k]) {
+                    return a.key.ivals[k] < b.key.ivals[k];
+                }
+            }
+        }
+        return false;
+    };
+
+    const size_t limit = has_limit ? static_cast<size_t>(plan.grouped_limit) : rows.size();
+    const size_t window_end = std::min<size_t>(rows.size(), offset + limit);
+    if (!plan.grouped_order_sources.empty() && !rows.empty()) {
+        if (window_end > 0u && window_end < rows.size()) {
+            std::partial_sort(rows.begin(), rows.begin() + window_end, rows.end(), cmp_rows);
+        } else if (window_end == rows.size()) {
+            std::sort(rows.begin(), rows.end(), cmp_rows);
+        }
+    }
+
+    const size_t emit_begin = std::min<size_t>(offset, rows.size());
+    const size_t emit_count = (window_end > emit_begin) ? (window_end - emit_begin) : 0u;
+
+    auto make_cell = [&](const Shape2ResultRow &rr, idx_t out_col) -> Value {
+        const idx_t src = plan.grouped_output_sources[out_col];
+        if (src < nkeys) {
+            if (((rr.key.valid_mask >> src) & 1u) == 0u) {
+                return Value(plan.types[out_col]);
+            }
+            if (((str_mask >> src) & 1u) != 0u) {
+                return Value(rr.key.svals[src]);
+            }
+            return MakeTypedFixedValue(plan.types[out_col], rr.key.ivals[src]);
+        }
+        const idx_t ai = src - agg_off;
+        const int32_t k = info.agg_kinds[ai];
+        const UngroupedAggAccum &acc = rr.pay.aggs[ai];
+        if (k == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR ||
+            k == TQEX_GROUPED_AGGREGATE_KIND_COUNT_VALUE) {
+            return Value::BIGINT(static_cast<int64_t>(acc.count));
+        }
+        if (acc.count == 0ULL) return Value(info.agg_result_types[ai]);
+        if (k == TQEX_GROUPED_AGGREGATE_KIND_SUM) {
+            if (info.agg_result_types[ai].id() == LogicalTypeId::BIGINT) {
+                return Value::BIGINT(static_cast<int64_t>(acc.sum));
+            }
+            hugeint_t h;
+            h.lower = static_cast<uint64_t>(acc.sum);
+            h.upper = static_cast<int64_t>(acc.sum >> 64);
+            return Value::HUGEINT(h);
+        }
+        if (k == TQEX_GROUPED_AGGREGATE_KIND_AVG) {
+            return Value::DOUBLE(static_cast<double>(acc.sum) / static_cast<double>(acc.count));
+        }
+        if (k == TQEX_GROUPED_AGGREGATE_KIND_MIN) {
+            return MakeTypedFixedValue(info.agg_result_types[ai], acc.min_v);
+        }
+        return MakeTypedFixedValue(info.agg_result_types[ai], acc.max_v);
+    };
+
+    SetStorageBackend("tzdb");
+    SetStorageIoTransport(IoTransportKindToName(tz.transport_kind()));
+    if (state.hook_state_ref) {
+        state.hook_state_ref->RecordExecutionPath("fused", "tzdb_cpu_grouped_agg");
+    }
+
+    if (emit_count <= static_cast<size_t>(STANDARD_VECTOR_SIZE)) {
+        chunk.SetCardinality(emit_count);
+        for (size_t r = 0u; r < emit_count; ++r) {
+            const Shape2ResultRow &rr = rows[emit_begin + r];
+            for (idx_t c = 0u; c < chunk.ColumnCount(); ++c) {
+                chunk.SetValue(c, r, make_cell(rr, c));
+            }
+        }
+        out_res = SourceResultType::FINISHED;
+        return true;
+    }
+
+    state.stage_output_columns.assign(chunk.ColumnCount(), vector<Value>());
+    for (idx_t c = 0u; c < chunk.ColumnCount(); ++c) {
+        state.stage_output_columns[c].reserve(emit_count);
+        for (size_t r = 0u; r < emit_count; ++r) {
+            state.stage_output_columns[c].push_back(make_cell(rows[emit_begin + r], c));
+        }
+    }
+    state.stage_materialized = true;
+    state.stage_output_offset = 0u;
+    const idx_t cnt = std::min<idx_t>(STANDARD_VECTOR_SIZE, emit_count);
+    chunk.SetCardinality(cnt);
+    for (idx_t c = 0u; c < chunk.ColumnCount(); ++c) {
+        for (idx_t r = 0u; r < cnt; ++r) {
+            chunk.SetValue(c, r, state.stage_output_columns[c][r]);
+        }
+    }
+    state.stage_output_offset = cnt;
+    out_res = (state.stage_output_offset >= emit_count) ? SourceResultType::FINISHED
+                                                        : SourceResultType::HAVE_MORE_OUTPUT;
+    return true;
+}
+
+// ============================================================================
+// Shape 3: Selective / Point-Equality FILTERED_SCAN (with RLE/CONST/DICT Fast Path)
+// ============================================================================
+
+static bool IsShape3FilteredEligible(ClientContext &ctx, DuckTableEntry &dt,
+                                     const TzdbTableHandle &tz, const NativePlan &plan) {
+    if (plan.kind != NativePlanKind::FILTERED_SCAN || !plan.scan ||
+        !plan.scan->projection_ids.empty() || !plan.string_filters.empty() ||
+        !plan.string_transforms.empty() || plan.string_case ||
+        !plan.expression_instructions.empty() || plan.filtered_output_sources.empty() ||
+        plan.filtered_output_sources.size() != plan.types.size()) {
+        return false;
+    }
+    const NativeScanSpec &scan = *plan.scan;
+    for (size_t c = 0u; c < plan.filtered_output_sources.size(); ++c) {
+        const idx_t src = plan.filtered_output_sources[c];
+        if (src >= scan.column_ids.size() || src >= scan.output_types.size() ||
+            scan.column_ids[src].IsVirtualColumn() || scan.output_types[src] != plan.types[c]) {
+            return false;
+        }
+    }
+    GpuFiltTopNPredSet pset;
+    if (!GpuFiltTopNExtractAllPredicates(plan, false, 8u, pset)) return false;
+    if (pset.fixed_preds.empty()) return false;
+
+    // Require at least one equality/IN predicate (point lookup / selective filter)
+    bool has_eq_or_in = false;
+    std::vector<uint32_t> cols;
+    for (size_t i = 0u; i < pset.fixed_preds.size(); ++i) {
+        if (pset.fixed_preds[i].op == tqex_gpu_store::RP_EQ ||
+            pset.fixed_preds[i].op == tqex_gpu_store::RP_IN) {
+            has_eq_or_in = true;
+        }
+        cols.push_back(static_cast<uint32_t>(
+            ResolveLateFetchStorageIndex(dt, scan.column_ids[pset.fixed_preds[i].scan_slot])
+                .GetPrimaryIndex()));
+    }
+    if (!has_eq_or_in) return false;
+
+    RowGroupCollectionView rg_view;
+    RowGroupPruneResult pr;
+    if (!PruneTzdbRgs(ctx, dt, scan, pset, rg_view, pr)) return false;
+
+    uint64_t comp_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+    ComputeSurvivingColWork(tz, cols, pr.surviving, comp_bytes, rle_cnt, tot_chunks);
+    const bool rle_dom = (tot_chunks > 0ULL && rle_cnt * 2ULL >= tot_chunks);
+    return (comp_bytes <= kSmallUngroupedCompCap) ||
+           (rle_dom && comp_bytes <= kRleUngroupedCompCap) ||
+           (pr.pruned_rgs > 0u && pr.surviving_rows <= kPrunedMaxRows &&
+            comp_bytes <= kPrunedGroupedCompCap);
+}
+
+// Value-first blocked SIMD scan for TZDB_INNER_RLE equality predicates: scans ONLY `rv`
+// across 256-run blocks and lazily sums `rl` only when a matching run is actually found.
+template <typename T, typename RowIdT>
+static inline void FilterRleEqValueFirst(const uint8_t *rv, const uint8_t *rl, uint32_t num_runs,
+                                         int64_t target_i64, RowIdT base_row,
+                                         std::vector<RowIdT> &rids_out) {
+    if (target_i64 < static_cast<int64_t>(std::numeric_limits<T>::min()) ||
+        target_i64 > static_cast<int64_t>(std::numeric_limits<T>::max())) {
+        return;
+    }
+    const T target = static_cast<T>(target_i64);
+    uint32_t rl_pos = 0u;
+    uint32_t row_off = 0u;
+    static constexpr uint32_t kBlk = 256u;
+    for (uint32_t blk = 0u; blk < num_runs; blk += kBlk) {
+        const uint32_t end = (blk + kBlk < num_runs) ? (blk + kBlk) : num_runs;
+        uint32_t any_hit = 0u;
+        for (uint32_t r = blk; r < end; ++r) {
+            T v = 0;
+            std::memcpy(&v, rv + static_cast<size_t>(r) * sizeof(T), sizeof(T));
+            any_hit |= static_cast<uint32_t>(v == target);
+        }
+        if (any_hit == 0u) continue;
+        for (uint32_t r = blk; r < end; ++r) {
+            T v = 0;
+            std::memcpy(&v, rv + static_cast<size_t>(r) * sizeof(T), sizeof(T));
+            if (v != target) continue;
+            while (rl_pos < r) {
+                uint32_t skip_len = 0u;
+                std::memcpy(&skip_len, rl + static_cast<size_t>(rl_pos) * 4u, 4u);
+                row_off += skip_len;
+                ++rl_pos;
+            }
+            uint32_t rlen = 0u;
+            std::memcpy(&rlen, rl + static_cast<size_t>(r) * 4u, 4u);
+            rl_pos = r + 1u;
+            if (rlen > 0u) {
+                const size_t old_sz = rids_out.size();
+                const size_t new_sz = old_sz + rlen;
+                if (new_sz > rids_out.capacity()) {
+                    rids_out.reserve(std::max<size_t>(
+                        rids_out.capacity() * 2u, std::max<size_t>(1024u, new_sz)));
+                }
+                rids_out.resize(new_sz);
+                RowIdT *dst = rids_out.data() + old_sz;
+                const RowIdT start_id = base_row + static_cast<RowIdT>(row_off);
+                for (uint32_t k = 0u; k < rlen; ++k) {
+                    dst[k] = start_id + static_cast<RowIdT>(k);
+                }
+                row_off += rlen;
+            }
+        }
+    }
+}
+
+template <typename RowIdT>
+static bool TryFilterSingleColCompressedImpl(const TzdbChunkDesc &cd, const TzdbColSchema &sc,
+                                             const uint8_t *inner, uint32_t inner_len,
+                                             const GpuFiltTopNPredItem &pred, RowIdT base_row,
+                                             std::vector<RowIdT> &rids_out) {
+    if (cd.validity_mode == TZDB_VAL_ALL_NULL || cd.row_count == 0u) {
+        if (pred.op == kCpuPredIsNull) {
+            rids_out.reserve(rids_out.size() + cd.row_count);
+            for (uint32_t r = 0u; r < cd.row_count; ++r) {
+                rids_out.push_back(base_row + static_cast<RowIdT>(r));
+            }
+        }
+        return true;
+    }
+    if (cd.validity_mode != TZDB_VAL_ALL_VALID) return false;
+    if (cd.inner_codec == TZDB_INNER_CONSTANT) {
+        const uint32_t need = (sc.type_width == 16u) ? 16u : 8u;
+        if (!inner || inner_len < need) return false;
+        const int64_t v = ReadFixedElemAsI64(inner, sc.logical_type);
+        if (EvalFixedPred(pred.op, pred.in_count, pred.vals, true, v)) {
+            rids_out.reserve(rids_out.size() + cd.row_count);
+            for (uint32_t r = 0u; r < cd.row_count; ++r) {
+                rids_out.push_back(base_row + static_cast<RowIdT>(r));
+            }
+        }
+        return true;
+    }
+    if (cd.inner_codec == TZDB_INNER_RLE) {
+        if (!inner || inner_len < sizeof(TzdbInnerRleHeader)) return false;
+        TzdbInnerRleHeader hdr;
+        std::memcpy(&hdr, inner, sizeof(hdr));
+        const uint32_t vp = tzdb_align_up_u32(hdr.num_runs * hdr.elem_bytes, 4u);
+        const uint64_t need = static_cast<uint64_t>(sizeof(hdr)) + vp +
+                              static_cast<uint64_t>(hdr.num_runs) * 4ULL;
+        if (hdr.elem_bytes != sc.type_width || need > inner_len) return false;
+        const uint8_t *rv = inner + sizeof(hdr);
+        const uint8_t *rl = rv + vp;
+        if (pred.op == tqex_gpu_store::RP_EQ) {
+            const int64_t target = pred.vals[0];
+            bool dispatched = true;
+            switch (sc.logical_type) {
+            case TZDB_TYPE_BOOL:
+            case TZDB_TYPE_UINT8:
+                FilterRleEqValueFirst<uint8_t, RowIdT>(rv, rl, hdr.num_runs, target, base_row,
+                                                       rids_out);
+                break;
+            case TZDB_TYPE_INT8:
+                FilterRleEqValueFirst<int8_t, RowIdT>(rv, rl, hdr.num_runs, target, base_row,
+                                                      rids_out);
+                break;
+            case TZDB_TYPE_INT16:
+                FilterRleEqValueFirst<int16_t, RowIdT>(rv, rl, hdr.num_runs, target, base_row,
+                                                       rids_out);
+                break;
+            case TZDB_TYPE_UINT16:
+                FilterRleEqValueFirst<uint16_t, RowIdT>(rv, rl, hdr.num_runs, target, base_row,
+                                                        rids_out);
+                break;
+            case TZDB_TYPE_INT32:
+            case TZDB_TYPE_DATE:
+                FilterRleEqValueFirst<int32_t, RowIdT>(rv, rl, hdr.num_runs, target, base_row,
+                                                       rids_out);
+                break;
+            case TZDB_TYPE_UINT32:
+                FilterRleEqValueFirst<uint32_t, RowIdT>(rv, rl, hdr.num_runs, target, base_row,
+                                                        rids_out);
+                break;
+            case TZDB_TYPE_INT64:
+            case TZDB_TYPE_TIMESTAMP:
+            case TZDB_TYPE_TIMESTAMP_S:
+            case TZDB_TYPE_TIMESTAMP_MS:
+            case TZDB_TYPE_TIMESTAMP_NS:
+                FilterRleEqValueFirst<int64_t, RowIdT>(rv, rl, hdr.num_runs, target, base_row,
+                                                       rids_out);
+                break;
+            default:
+                dispatched = false;
+                break;
+            }
+            if (dispatched) return true;
+        }
+        uint32_t row_off = 0u;
+        for (uint32_t r = 0u; r < hdr.num_runs; ++r) {
+            const uint32_t rlen = tzdb_read_u32_le(rl + static_cast<size_t>(r) * 4u);
+            const int64_t v = ReadFixedElemAsI64(rv + static_cast<size_t>(r) * hdr.elem_bytes,
+                                                 sc.logical_type);
+            if (EvalFixedPred(pred.op, pred.in_count, pred.vals, true, v)) {
+                for (uint32_t k = 0u; k < rlen; ++k) {
+                    rids_out.push_back(base_row + static_cast<RowIdT>(row_off + k));
+                }
+            }
+            row_off += rlen;
+        }
+        return true;
+    }
+    if (cd.inner_codec == TZDB_INNER_RAW_FIXED && pred.op == tqex_gpu_store::RP_EQ && inner &&
+        inner_len >= sizeof(TzdbInnerRawFixedHeader)) {
+        TzdbInnerRawFixedHeader hdr;
+        std::memcpy(&hdr, inner, sizeof(hdr));
+        const uint32_t n = cd.row_count;
+        const uint64_t need =
+            static_cast<uint64_t>(sizeof(hdr)) + static_cast<uint64_t>(n) * hdr.elem_bytes;
+        if (hdr.num_rows == n && hdr.elem_bytes == sc.type_width && need <= inner_len) {
+            const uint8_t *raw = inner + sizeof(hdr);
+            const int64_t target = pred.vals[0];
+            auto scan_raw = [&](uint32_t eb) -> bool {
+                if (eb == 8u && (sc.logical_type == TZDB_TYPE_INT64 ||
+                                 sc.logical_type == TZDB_TYPE_TIMESTAMP ||
+                                 sc.logical_type == TZDB_TYPE_TIMESTAMP_S ||
+                                 sc.logical_type == TZDB_TYPE_TIMESTAMP_MS ||
+                                 sc.logical_type == TZDB_TYPE_TIMESTAMP_NS)) {
+                    for (uint32_t r = 0u; r < n; ++r) {
+                        int64_t v = 0LL;
+                        std::memcpy(&v, raw + static_cast<size_t>(r) * 8u, 8u);
+                        if (v == target) rids_out.push_back(base_row + static_cast<RowIdT>(r));
+                    }
+                    return true;
+                }
+                if (eb == 4u && (sc.logical_type == TZDB_TYPE_INT32 ||
+                                 sc.logical_type == TZDB_TYPE_DATE)) {
+                    if (target < std::numeric_limits<int32_t>::min() ||
+                        target > std::numeric_limits<int32_t>::max()) {
+                        return true;
+                    }
+                    const int32_t tv = static_cast<int32_t>(target);
+                    for (uint32_t r = 0u; r < n; ++r) {
+                        int32_t v = 0;
+                        std::memcpy(&v, raw + static_cast<size_t>(r) * 4u, 4u);
+                        if (v == tv) rids_out.push_back(base_row + static_cast<RowIdT>(r));
+                    }
+                    return true;
+                }
+                if (eb == 2u && sc.logical_type == TZDB_TYPE_INT16) {
+                    if (target < std::numeric_limits<int16_t>::min() ||
+                        target > std::numeric_limits<int16_t>::max()) {
+                        return true;
+                    }
+                    const int16_t tv = static_cast<int16_t>(target);
+                    for (uint32_t r = 0u; r < n; ++r) {
+                        int16_t v = 0;
+                        std::memcpy(&v, raw + static_cast<size_t>(r) * 2u, 2u);
+                        if (v == tv) rids_out.push_back(base_row + static_cast<RowIdT>(r));
+                    }
+                    return true;
+                }
+                if (eb == 1u && (sc.logical_type == TZDB_TYPE_UINT8 ||
+                                 sc.logical_type == TZDB_TYPE_BOOL)) {
+                    if (target < 0LL || target > 255LL) return true;
+                    const uint8_t tv = static_cast<uint8_t>(target);
+                    for (uint32_t r = 0u; r < n; ++r) {
+                        if (raw[r] == tv) rids_out.push_back(base_row + static_cast<RowIdT>(r));
+                    }
+                    return true;
+                }
+                return false;
+            };
+            if (scan_raw(hdr.elem_bytes)) return true;
+        }
+    }
+    if (cd.inner_codec == TZDB_INNER_BYTE_SPLIT && pred.op == tqex_gpu_store::RP_EQ && inner &&
+        inner_len >= sizeof(TzdbInnerByteSplitHeader)) {
+        TzdbInnerByteSplitHeader hdr;
+        std::memcpy(&hdr, inner, sizeof(hdr));
+        const uint32_t n = cd.row_count;
+        const uint64_t pbytes = static_cast<uint64_t>(hdr.active_bytes) * n;
+        if ((hdr.flags & TZDB_BS_FLAG_ZIGZAG_DELTA) == 0u && hdr.num_rows == n &&
+            hdr.elem_bytes == sc.type_width && hdr.elem_bytes <= 8u && hdr.active_bytes > 0u &&
+            hdr.active_bytes <= hdr.elem_bytes && sizeof(hdr) + pbytes <= inner_len) {
+            const uint64_t scale_factor =
+                ((hdr.flags & TZDB_BS_FLAG_SCALED) != 0u && hdr.scale_factor > 1ULL)
+                    ? hdr.scale_factor
+                    : 1ULL;
+            uint8_t base_raw[8];
+            std::memcpy(base_raw, &hdr.base_val, 8u);
+            const int64_t base_v = ReadFixedElemAsI64(base_raw, sc.logical_type);
+            if (pred.vals[0] < base_v) {
+                return true; // Guaranteed 0 matches since unsigned delta >= 0.
+            }
+            const uint64_t diff_u =
+                static_cast<uint64_t>(pred.vals[0]) - static_cast<uint64_t>(base_v);
+            if (scale_factor > 1ULL && (diff_u % scale_factor) != 0ULL) {
+                return true;
+            }
+            const uint64_t want_delta = (scale_factor > 1ULL) ? (diff_u / scale_factor) : diff_u;
+            if (hdr.active_bytes < 8u && (want_delta >> (hdr.active_bytes * 8u)) != 0ULL) {
+                return true;
+            }
+            uint8_t tb[8];
+            for (uint32_t b = 0u; b < hdr.active_bytes; ++b) {
+                tb[b] = static_cast<uint8_t>((want_delta >> (b * 8u)) & 0xFFu);
+            }
+            const uint8_t *planes = inner + sizeof(hdr);
+            const uint8_t *p0 = planes;
+            const uint8_t t0 = tb[0];
+            for (uint32_t r = 0u; r < n; ++r) {
+                if (p0[r] != t0) continue;
+                bool match = true;
+                for (uint32_t b = 1u; b < hdr.active_bytes; ++b) {
+                    if (planes[static_cast<size_t>(b) * n + r] != tb[b]) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) rids_out.push_back(base_row + static_cast<RowIdT>(r));
+            }
+            return true;
+        }
+    }
+    if (cd.inner_codec == TZDB_INNER_DICT_BYTE_SPLIT && inner &&
+        inner_len >= sizeof(TzdbInnerDictBsHeader)) {
+        TzdbInnerDictBsHeader hdr;
+        std::memcpy(&hdr, inner, sizeof(hdr));
+        const uint32_t dbytes = tzdb_align_up_u32(hdr.num_dict * hdr.elem_bytes, 8u);
+        if (hdr.elem_bytes != sc.type_width ||
+            sizeof(hdr) + dbytes + static_cast<uint64_t>(hdr.code_bytes) * hdr.num_rows > inner_len) {
+            return false;
+        }
+        const uint8_t *dvals = inner + sizeof(hdr);
+        uint32_t match_cnt = 0u;
+        uint32_t match_code = 0u;
+        for (uint32_t d = 0u; d < hdr.num_dict; ++d) {
+            const int64_t v = ReadFixedElemAsI64(dvals + static_cast<size_t>(d) * hdr.elem_bytes,
+                                                 sc.logical_type);
+            if (EvalFixedPred(pred.op, pred.in_count, pred.vals, true, v)) {
+                match_code = d;
+                ++match_cnt;
+                if (match_cnt > 1u) break;
+            }
+        }
+        if (match_cnt == 0u) return true; // Entire RG skipped in O(num_dict)!
+        if (match_cnt == 1u && hdr.num_rows == cd.row_count) {
+            const uint32_t n = cd.row_count;
+            const uint8_t *cp = dvals + dbytes;
+            if (hdr.code_bytes == 1u && match_code < 256u) {
+                const uint8_t mc = static_cast<uint8_t>(match_code);
+                for (uint32_t r = 0u; r < n; ++r) {
+                    if (cp[r] == mc) rids_out.push_back(base_row + static_cast<RowIdT>(r));
+                }
+                return true;
+            }
+            if (hdr.code_bytes == 2u && match_code < 65536u) {
+                const uint8_t lo = static_cast<uint8_t>(match_code & 0xFFu);
+                const uint8_t hi = static_cast<uint8_t>((match_code >> 8u) & 0xFFu);
+                const uint8_t *cp1 = cp + n;
+                for (uint32_t r = 0u; r < n; ++r) {
+                    if (cp[r] == lo && cp1[r] == hi) {
+                        rids_out.push_back(base_row + static_cast<RowIdT>(r));
+                    }
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool TryFilterSingleColCompressed(const TzdbChunkDesc &cd, const TzdbColSchema &sc,
+                                         const uint8_t *inner, uint32_t inner_len,
+                                         const GpuFiltTopNPredItem &pred,
+                                         std::vector<uint64_t> &rids_out) {
+    return TryFilterSingleColCompressedImpl<uint64_t>(cd, sc, inner, inner_len, pred, cd.row_start,
+                                                      rids_out);
+}
+
+static bool TryFilterSingleColCompressedLocal(const TzdbChunkDesc &cd, const TzdbColSchema &sc,
+                                              const uint8_t *inner, uint32_t inner_len,
+                                              const GpuFiltTopNPredItem &pred,
+                                              std::vector<uint32_t> &rids_out) {
+    return TryFilterSingleColCompressedImpl<uint32_t>(cd, sc, inner, inner_len, pred, 0u, rids_out);
+}
+
+static bool ExecuteShape3Filtered(ExecutionContext &context, DuckTableEntry &dt,
+                                  const TzdbTableHandle &tz, const NativePlan &plan,
+                                  DataChunk &chunk, exec_detail::TqexExecutionSourceState &state,
+                                  SourceResultType &out_res) {
+    if (state.stage_materialized) {
+        const size_t total =
+            state.stage_output_columns.empty() ? 0u : state.stage_output_columns[0].size();
+        if (state.stage_output_offset >= total) {
+            chunk.SetCardinality(0);
+            out_res = SourceResultType::FINISHED;
+            return true;
+        }
+        const idx_t cnt =
+            std::min<idx_t>(STANDARD_VECTOR_SIZE, total - state.stage_output_offset);
+        chunk.SetCardinality(cnt);
+        for (idx_t c = 0u; c < chunk.ColumnCount(); ++c) {
+            for (idx_t r = 0u; r < cnt; ++r) {
+                chunk.SetValue(c, r,
+                               state.stage_output_columns[c][state.stage_output_offset + r]);
+            }
+        }
+        state.stage_output_offset += cnt;
+        out_res = (state.stage_output_offset >= total) ? SourceResultType::FINISHED
+                                                       : SourceResultType::HAVE_MORE_OUTPUT;
+        return true;
+    }
+
+    const NativeScanSpec &scan = *plan.scan;
+    GpuFiltTopNPredSet pset;
+    if (!GpuFiltTopNExtractAllPredicates(plan, false, 8u, pset) || pset.fixed_preds.empty()) {
+        return false;
+    }
+    RowGroupCollectionView rg_view;
+    RowGroupPruneResult pr;
+    if (!PruneTzdbRgs(context.client, dt, scan, pset, rg_view, pr)) return false;
+    if (pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(pr.pruned_rgs));
+
+    if (pr.surviving.empty()) {
+        chunk.SetCardinality(0);
+        SetStorageBackend("tzdb");
+        SetStorageIoTransport(IoTransportKindToName(tz.transport_kind()));
+        if (state.hook_state_ref) {
+            state.hook_state_ref->RecordExecutionPath("fused", "tzdb_cpu_point_select");
+        }
+        out_res = SourceResultType::FINISHED;
+        return true;
+    }
+
+    std::vector<uint32_t> rg_ids;
+    rg_ids.reserve(pr.surviving.size());
+    for (size_t i = 0u; i < pr.surviving.size(); ++i) rg_ids.push_back(pr.surviving[i].rg_idx);
+
+    std::vector<uint32_t> pred_cids(pset.fixed_preds.size(), 0u);
+    std::vector<uint32_t> uniq_cols;
+    for (size_t i = 0u; i < pset.fixed_preds.size(); ++i) {
+        pred_cids[i] = static_cast<uint32_t>(
+            ResolveLateFetchStorageIndex(dt, scan.column_ids[pset.fixed_preds[i].scan_slot])
+                .GetPrimaryIndex());
+        uniq_cols.push_back(pred_cids[i]);
+    }
+    std::sort(uniq_cols.begin(), uniq_cols.end());
+    uniq_cols.erase(std::unique(uniq_cols.begin(), uniq_cols.end()), uniq_cols.end());
+
+    std::unordered_map<uint32_t, std::vector<std::shared_ptr<const std::vector<uint8_t>>>> col_inners;
+    std::string err;
+    for (size_t i = 0u; i < uniq_cols.size(); ++i) {
+        if (!LoadInnerChunksBatch(tz, uniq_cols[i], rg_ids, col_inners[uniq_cols[i]], err)) {
+            return false;
+        }
+    }
+
+    const size_t nrg = rg_ids.size();
+    std::vector<std::vector<uint64_t>> rg_rids(nrg);
+    std::atomic<bool> failed(false);
+
+    TzdbCpuPool::Instance().ParallelFor(nrg, [&](size_t ri) {
+        if (failed.load(std::memory_order_acquire)) return;
+        const uint32_t rg = rg_ids[ri];
+        const uint32_t nrows = tz.row_count(rg);
+        if (nrows == 0u) return;
+
+        if (pset.fixed_preds.size() == 1u) {
+            const uint32_t pc = pred_cids[0];
+            const TzdbChunkDesc &cd = tz.chunk(pc, rg);
+            const TzdbColSchema &sc = tz.col_schema(pc);
+            const auto &inptr = col_inners[pc][ri];
+            if (TryFilterSingleColCompressed(cd, sc, inptr ? inptr->data() : nullptr,
+                                             inptr ? static_cast<uint32_t>(inptr->size()) : 0u,
+                                             pset.fixed_preds[0], rg_rids[ri])) {
+                return;
+            }
+        }
+
+        std::vector<uint32_t> active;
+        for (size_t p = 0u; p < pset.fixed_preds.size(); ++p) {
+            const uint32_t pc = pred_cids[p];
+            std::vector<int64_t> pv;
+            std::vector<uint64_t> pvb;
+            bool av = false, an = false;
+            std::string lerr;
+            if (!DecodeFixedRgInnerToI64(tz, pc, rg, col_inners[pc][ri], pv, pvb, av, an, lerr)) {
+                failed.store(true, std::memory_order_release);
+                return;
+            }
+            const GpuFiltTopNPredItem &pi = pset.fixed_preds[p];
+            if (p == 0u) {
+                for (uint32_t r = 0u; r < nrows; ++r) {
+                    const bool ok = !an && (av || BitValid(pvb.data(), r));
+                    if (EvalFixedPred(pi.op, pi.in_count, pi.vals, ok, ok ? pv[r] : 0LL)) {
+                        active.push_back(r);
+                    }
+                }
+            } else {
+                size_t w = 0u;
+                for (size_t j = 0u; j < active.size(); ++j) {
+                    const uint32_t r = active[j];
+                    const bool ok = !an && (av || BitValid(pvb.data(), r));
+                    if (EvalFixedPred(pi.op, pi.in_count, pi.vals, ok, ok ? pv[r] : 0LL)) {
+                        active[w++] = r;
+                    }
+                }
+                active.resize(w);
+            }
+            if (active.empty()) return;
+        }
+        const uint64_t base = tz.row_start(rg);
+        rg_rids[ri].reserve(active.size());
+        for (size_t j = 0u; j < active.size(); ++j) rg_rids[ri].push_back(base + active[j]);
+    });
+    if (failed.load(std::memory_order_acquire)) return false;
+
+    std::vector<uint64_t> all_rids;
+    for (size_t ri = 0u; ri < nrg; ++ri) {
+        all_rids.insert(all_rids.end(), rg_rids[ri].begin(), rg_rids[ri].end());
+    }
+
+    SetStorageBackend("tzdb");
+    SetStorageIoTransport(IoTransportKindToName(tz.transport_kind()));
+    if (state.hook_state_ref) {
+        state.hook_state_ref->RecordExecutionPath("fused", "tzdb_cpu_point_select");
+    }
+
+    if (all_rids.empty()) {
+        chunk.SetCardinality(0);
+        out_res = SourceResultType::FINISHED;
+        return true;
+    }
+
+    // Fast direct emission when all outputs equal a single RP_EQ predicate column
+    bool all_eq_const = (pset.fixed_preds.size() == 1u &&
+                         pset.fixed_preds[0].op == tqex_gpu_store::RP_EQ);
+    if (all_eq_const) {
+        for (size_t c = 0u; c < plan.filtered_output_sources.size(); ++c) {
+            if (plan.filtered_output_sources[c] != pset.fixed_preds[0].scan_slot) {
+                all_eq_const = false;
+                break;
+            }
+        }
+    }
+    if (all_eq_const && all_rids.size() <= static_cast<size_t>(STANDARD_VECTOR_SIZE)) {
+        chunk.SetCardinality(all_rids.size());
+        for (idx_t c = 0u; c < chunk.ColumnCount(); ++c) {
+            const Value v = MakeTypedFixedValue(plan.types[c], pset.fixed_preds[0].vals[0]);
+            for (idx_t r = 0u; r < all_rids.size(); ++r) chunk.SetValue(c, r, v);
+        }
+        out_res = SourceResultType::FINISHED;
+        return true;
+    }
+
+    std::vector<uint32_t> out_cids;
+    out_cids.reserve(plan.filtered_output_sources.size());
+    for (size_t c = 0u; c < plan.filtered_output_sources.size(); ++c) {
+        out_cids.push_back(static_cast<uint32_t>(
+            ResolveLateFetchStorageIndex(dt, scan.column_ids[plan.filtered_output_sources[c]])
+                .GetPrimaryIndex()));
+    }
+
+    if (all_rids.size() <= static_cast<size_t>(STANDARD_VECTOR_SIZE)) {
+        if (!TqexFetchTzdbRowsFast(context.client, tz, all_rids, out_cids, plan.types, chunk, err)) {
+            return false;
+        }
+        out_res = SourceResultType::FINISHED;
+        return true;
+    }
+
+    // Paginate > STANDARD_VECTOR_SIZE rows cleanly
+    state.stage_output_columns.assign(chunk.ColumnCount(), vector<Value>());
+    for (idx_t c = 0u; c < chunk.ColumnCount(); ++c) {
+        state.stage_output_columns[c].reserve(all_rids.size());
+    }
+    for (size_t pos = 0u; pos < all_rids.size(); pos += STANDARD_VECTOR_SIZE) {
+        const size_t n = std::min<size_t>(STANDARD_VECTOR_SIZE, all_rids.size() - pos);
+        std::vector<uint64_t> slice(all_rids.begin() + pos, all_rids.begin() + pos + n);
+        DataChunk tmp;
+        tmp.Initialize(context.client, plan.types);
+        if (!TqexFetchTzdbRowsFast(context.client, tz, slice, out_cids, plan.types, tmp, err)) {
+            return false;
+        }
+        for (idx_t c = 0u; c < chunk.ColumnCount(); ++c) {
+            for (idx_t r = 0u; r < tmp.size(); ++r) {
+                state.stage_output_columns[c].push_back(tmp.GetValue(c, r));
+            }
+        }
+    }
+    state.stage_materialized = true;
+    state.stage_output_offset = 0u;
+    const idx_t cnt = std::min<idx_t>(STANDARD_VECTOR_SIZE, all_rids.size());
+    chunk.SetCardinality(cnt);
+    for (idx_t c = 0u; c < chunk.ColumnCount(); ++c) {
+        for (idx_t r = 0u; r < cnt; ++r) {
+            chunk.SetValue(c, r, state.stage_output_columns[c][r]);
+        }
+    }
+    state.stage_output_offset = cnt;
+    out_res = (state.stage_output_offset >= all_rids.size()) ? SourceResultType::FINISHED
+                                                             : SourceResultType::HAVE_MORE_OUTPUT;
+    return true;
+}
+
+// ============================================================================
+// Shape 4 & 5: ZoneMap Fixed-Key Top-K & Sorted-Dictionary VARCHAR Top-K
+// ============================================================================
+
+static bool ValidateOrderedOutputCols(DuckTableEntry &dt, const NativePlan &plan,
+                                      std::vector<uint32_t> &out_cids) {
+    out_cids.clear();
+    if (plan.ordered_late_materialized) {
+        if (!plan.ordered_fetch_scan || !plan.ordered_fetch_scan->bind_data ||
+            plan.ordered_fetch_output_sources.size() != plan.types.size()) {
+            return false;
+        }
+        auto &ftbl = plan.ordered_fetch_scan->bind_data->Cast<TableScanBindData>().table;
+        if (!ftbl.IsDuckTable() || &ftbl.Cast<DuckTableEntry>().GetStorage() != &dt.GetStorage()) {
+            return false;
+        }
+        out_cids.reserve(plan.ordered_fetch_output_sources.size());
+        for (size_t c = 0u; c < plan.ordered_fetch_output_sources.size(); ++c) {
+            const idx_t src = plan.ordered_fetch_output_sources[c];
+            if (src >= plan.ordered_fetch_scan->column_ids.size() ||
+                src >= plan.ordered_fetch_scan->output_types.size() ||
+                plan.ordered_fetch_scan->column_ids[src].IsVirtualColumn() ||
+                plan.ordered_fetch_scan->output_types[src] != plan.types[c]) {
+                return false;
+            }
+            out_cids.push_back(static_cast<uint32_t>(
+                ResolveLateFetchStorageIndex(dt, plan.ordered_fetch_scan->column_ids[src])
+                    .GetPrimaryIndex()));
+        }
+        return true;
+    }
+    const NativeScanSpec &scan = *plan.scan;
+    if (plan.ordered_output_sources.size() != plan.types.size()) return false;
+    out_cids.reserve(plan.ordered_output_sources.size());
+    for (size_t c = 0u; c < plan.ordered_output_sources.size(); ++c) {
+        const idx_t src = plan.ordered_output_sources[c];
+        if (src >= scan.column_ids.size() || src >= scan.output_types.size() ||
+            scan.column_ids[src].IsVirtualColumn() || scan.output_types[src] != plan.types[c]) {
+            return false;
+        }
+        out_cids.push_back(static_cast<uint32_t>(
+            ResolveLateFetchStorageIndex(dt, scan.column_ids[src]).GetPrimaryIndex()));
+    }
+    return true;
+}
+
+static bool IsShape4FixedTopKEligible(ClientContext &ctx, DuckTableEntry &dt,
+                                      const TzdbTableHandle &tz, const NativePlan &plan) {
+    if (plan.kind != NativePlanKind::ORDERED_FILTERED_SCAN || !plan.scan ||
+        !plan.scan->projection_ids.empty() || plan.ordered_limit <= 0 ||
+        plan.ordered_offset < 0 || plan.ordered_limit + plan.ordered_offset > 1024 ||
+        plan.ordered_sort_keys.empty() || plan.ordered_sort_keys.size() > 2u ||
+        !plan.string_transforms.empty() || plan.string_case ||
+        !plan.expression_instructions.empty()) {
+        return false;
+    }
+    const NativeScanSpec &scan = *plan.scan;
+    for (size_t k = 0u; k < plan.ordered_sort_keys.size(); ++k) {
+        const NativeOrderedSortKeySpec &ks = plan.ordered_sort_keys[k];
+        if ((ks.order_type != 0 && ks.order_type != 1) ||
+            (ks.null_order != 0 && ks.null_order != 1) ||
+            ks.source_index >= scan.output_types.size() ||
+            ks.source_index >= scan.column_ids.size() ||
+            scan.column_ids[ks.source_index].IsVirtualColumn() ||
+            scan.output_types[ks.source_index] != ks.type) {
+            return false;
+        }
+        const bool is_str = (ks.type.id() == LogicalTypeId::VARCHAR &&
+                             StringType::GetCollation(ks.type).empty());
+        if (k == 0u) {
+            if (!IsCpuSupportedFixedType(ks.type)) return false;
+        } else {
+            if (!is_str && !IsCpuSupportedFixedType(ks.type)) return false;
+        }
+    }
+    std::vector<uint32_t> out_cids;
+    if (!ValidateOrderedOutputCols(dt, plan, out_cids)) return false;
+
+    GpuFiltTopNPredSet pset;
+    if (!GpuFiltTopNExtractAllPredicates(plan, true, 4u, pset)) return false;
+
+    RowGroupCollectionView rg_view;
+    RowGroupPruneResult pr;
+    if (!PruneTzdbRgs(ctx, dt, scan, pset, rg_view, pr)) return false;
+    if (pr.surviving.empty() || pr.surviving_rows <= kPrunedMaxRows) return true;
+    // Unpruned full-table VARCHAR LIKE combined with wide multi-column late materialization
+    // is memory-bandwidth bound on CPU and runs much faster on GPU.
+    if (pr.surviving_rows > kPrunedMaxRows && pset.has_like && out_cids.size() > 16u) {
+        return false;
+    }
+
+    // General ZoneMap clustering / early-termination selectivity check on primary sort key:
+    const uint32_t k0_cidx = static_cast<uint32_t>(
+        ResolveLateFetchStorageIndex(dt, scan.column_ids[plan.ordered_sort_keys[0].source_index])
+            .GetPrimaryIndex());
+    const bool desc0 = (plan.ordered_sort_keys[0].order_type != 0);
+
+    struct RgBound {
+        int64_t mn;
+        int64_t mx;
+        bool has_mm;
+    };
+    std::vector<RgBound> bounds;
+    bounds.reserve(pr.surviving.size());
+    for (size_t i = 0u; i < pr.surviving.size(); ++i) {
+        const TzdbChunkDesc &cd = tz.chunk(k0_cidx, pr.surviving[i].rg_idx);
+        bounds.push_back(RgBound{cd.zone_map.min_i64, cd.zone_map.max_i64,
+                                 cd.zone_map.has_min_max != 0u && !cd.zone_map.is_floating &&
+                                     !cd.zone_map.is_unsigned});
+    }
+    std::sort(bounds.begin(), bounds.end(), [&](const RgBound &a, const RgBound &b) {
+        if (a.has_mm != b.has_mm) return !a.has_mm;
+        return desc0 ? (a.mx > b.mx) : (a.mn < b.mn);
+    });
+    size_t valid_mm = 0u;
+    int64_t global_min = std::numeric_limits<int64_t>::max();
+    int64_t global_max = std::numeric_limits<int64_t>::min();
+    for (size_t i = 0u; i < bounds.size(); ++i) {
+        if (!bounds[i].has_mm) continue;
+        ++valid_mm;
+        if (bounds[i].mn < global_min) global_min = bounds[i].mn;
+        if (bounds[i].mx > global_max) global_max = bounds[i].mx;
+    }
+    if (valid_mm * 10u < bounds.size() * 9u || global_max <= global_min) return false;
+    const __int128 span = static_cast<__int128>(global_max) - static_cast<__int128>(global_min);
+    const size_t mid = bounds.size() / 2u;
+    if (!bounds[mid].has_mm) return false;
+    // Span-relative median clustering test: admits clustered/semi-sorted key distributions where
+    // early ZoneMap waves prune the vast majority of RGs, while rejecting uniform random keys.
+    if (desc0) {
+        const __int128 shift =
+            static_cast<__int128>(global_max) - static_cast<__int128>(bounds[mid].mx);
+        return shift * 10 >= span;
+    }
+    const __int128 shift =
+        static_cast<__int128>(bounds[mid].mn) - static_cast<__int128>(global_min);
+    return shift * 10 >= span;
+}
+
+static bool ExecuteShape4FixedTopK(ExecutionContext &context, DuckTableEntry &dt,
+                                   const TzdbTableHandle &tz, const NativePlan &plan,
+                                   DataChunk &chunk, exec_detail::TqexExecutionSourceState &state) {
+    const NativeScanSpec &scan = *plan.scan;
+    std::vector<uint32_t> out_cids;
+    if (!ValidateOrderedOutputCols(dt, plan, out_cids)) return false;
+
+    GpuFiltTopNPredSet pset;
+    if (!GpuFiltTopNExtractAllPredicates(plan, true, 4u, pset)) return false;
+
+    RowGroupCollectionView rg_view;
+    RowGroupPruneResult pr;
+    if (!PruneTzdbRgs(context.client, dt, scan, pset, rg_view, pr)) return false;
+    if (pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(pr.pruned_rgs));
+
+    SetStorageBackend("tzdb");
+    SetStorageIoTransport(IoTransportKindToName(tz.transport_kind()));
+    if (state.hook_state_ref) {
+        state.hook_state_ref->RecordExecutionPath("fused", "tzdb_cpu_zonemap_topk");
+    }
+
+    if (pr.surviving.empty()) {
+        chunk.SetCardinality(0);
+        return true;
+    }
+
+    const size_t K = static_cast<size_t>(plan.ordered_limit + plan.ordered_offset);
+    const uint32_t k0_cidx = static_cast<uint32_t>(
+        ResolveLateFetchStorageIndex(dt, scan.column_ids[plan.ordered_sort_keys[0].source_index])
+            .GetPrimaryIndex());
+    const bool desc0 = (plan.ordered_sort_keys[0].order_type != 0);
+    const bool nf0 = (plan.ordered_sort_keys[0].null_order != 0);
+
+    const bool has_k1 = (plan.ordered_sort_keys.size() == 2u);
+    uint32_t k1_cidx = tqex_gpu_store::kNoCol;
+    bool k1_is_str = false;
+    bool desc1 = false;
+    bool nf1 = false;
+    if (has_k1) {
+        k1_cidx = static_cast<uint32_t>(
+            ResolveLateFetchStorageIndex(dt, scan.column_ids[plan.ordered_sort_keys[1].source_index])
+                .GetPrimaryIndex());
+        k1_is_str = (plan.ordered_sort_keys[1].type.id() == LogicalTypeId::VARCHAR);
+        desc1 = (plan.ordered_sort_keys[1].order_type != 0);
+        nf1 = (plan.ordered_sort_keys[1].null_order != 0);
+    }
+
+    std::vector<uint32_t> pred_cids(pset.fixed_preds.size(), 0u);
+    for (size_t i = 0u; i < pset.fixed_preds.size(); ++i) {
+        pred_cids[i] = static_cast<uint32_t>(
+            ResolveLateFetchStorageIndex(dt, scan.column_ids[pset.fixed_preds[i].scan_slot])
+                .GetPrimaryIndex());
+    }
+    const uint32_t ne_cidx = pset.has_nonempty_str
+                                 ? static_cast<uint32_t>(
+                                       ResolveLateFetchStorageIndex(
+                                           dt, scan.column_ids[pset.nonempty_str_slot])
+                                           .GetPrimaryIndex())
+                                 : tqex_gpu_store::kNoCol;
+    const uint32_t like_cidx = pset.has_like
+                                   ? static_cast<uint32_t>(
+                                         ResolveLateFetchStorageIndex(
+                                             dt, scan.column_ids[pset.like_slot])
+                                             .GetPrimaryIndex())
+                                   : tqex_gpu_store::kNoCol;
+
+    struct RgPlan {
+        uint32_t rg_idx;
+        int64_t mn;
+        int64_t mx;
+        uint64_t null_cnt;
+        bool has_mm;
+    };
+    std::vector<RgPlan> rgs;
+    rgs.reserve(pr.surviving.size());
+    for (size_t i = 0u; i < pr.surviving.size(); ++i) {
+        const uint32_t rg = pr.surviving[i].rg_idx;
+        const TzdbChunkDesc &cd = tz.chunk(k0_cidx, rg);
+        rgs.push_back(RgPlan{rg, cd.zone_map.min_i64, cd.zone_map.max_i64, cd.zone_map.null_count,
+                             cd.zone_map.has_min_max != 0u && !cd.zone_map.is_floating &&
+                                 !cd.zone_map.is_unsigned});
+    }
+    std::sort(rgs.begin(), rgs.end(), [&](const RgPlan &a, const RgPlan &b) {
+        if (nf0 && (a.null_cnt > 0ULL) != (b.null_cnt > 0ULL)) {
+            return a.null_cnt > 0ULL;
+        }
+        if (a.has_mm != b.has_mm) return !a.has_mm;
+        if (desc0 ? (a.mx != b.mx) : (a.mn != b.mn)) {
+            return desc0 ? (a.mx > b.mx) : (a.mn < b.mn);
+        }
+        return a.rg_idx < b.rg_idx;
+    });
+
+    struct TopKRow {
+        bool k0_null = false;
+        int64_t k0_val = 0LL;
+        bool k1_null = false;
+        int64_t k1_ival = 0LL;
+        std::string k1_sval;
+        uint64_t rid = 0ULL;
+    };
+
+    auto better = [&](const TopKRow &a, const TopKRow &b) -> bool {
+        if (a.k0_null != b.k0_null) return nf0 ? a.k0_null : !a.k0_null;
+        if (!a.k0_null && a.k0_val != b.k0_val) {
+            return desc0 ? (a.k0_val > b.k0_val) : (a.k0_val < b.k0_val);
+        }
+        if (has_k1) {
+            if (a.k1_null != b.k1_null) return nf1 ? a.k1_null : !a.k1_null;
+            if (!a.k1_null) {
+                if (k1_is_str) {
+                    const int c = CompareBytesLex(
+                        reinterpret_cast<const uint8_t *>(a.k1_sval.data()),
+                        static_cast<uint32_t>(a.k1_sval.size()),
+                        reinterpret_cast<const uint8_t *>(b.k1_sval.data()),
+                        static_cast<uint32_t>(b.k1_sval.size()));
+                    if (c != 0) return desc1 ? (c > 0) : (c < 0);
+                } else if (a.k1_ival != b.k1_ival) {
+                    return desc1 ? (a.k1_ival > b.k1_ival) : (a.k1_ival < b.k1_ival);
+                }
+            }
+        }
+        return a.rid < b.rid;
+    };
+
+    // Columns loaded only for RGs surviving the k0 cutoff pass (excluding k0_cidx itself).
+    std::unordered_set<uint32_t> always_other_cols;
+    if (has_k1 && k1_cidx != k0_cidx) always_other_cols.insert(k1_cidx);
+    if (ne_cidx != tqex_gpu_store::kNoCol && ne_cidx != k0_cidx) always_other_cols.insert(ne_cidx);
+    if (like_cidx != tqex_gpu_store::kNoCol && like_cidx != k0_cidx) {
+        always_other_cols.insert(like_cidx);
+    }
+    std::vector<uint32_t> other_cols;
+    for (auto it = always_other_cols.begin(); it != always_other_cols.end(); ++it) {
+        other_cols.push_back(*it);
+    }
+    for (size_t i = 0u; i < pred_cids.size(); ++i) {
+        if (pred_cids[i] != k0_cidx) other_cols.push_back(pred_cids[i]);
+    }
+    std::sort(other_cols.begin(), other_cols.end());
+    other_cols.erase(std::unique(other_cols.begin(), other_cols.end()), other_cols.end());
+
+    struct RgK0State {
+        std::vector<int64_t> vals;
+        std::vector<uint64_t> vb;
+        std::vector<uint32_t> cand;
+        bool av;
+        bool an;
+
+        RgK0State() : av(false), an(false) {}
+    };
+
+    struct DecFixedLocal {
+        std::vector<int64_t> vals;
+        std::vector<uint64_t> vbits;
+        bool all_valid;
+        bool all_null;
+
+        DecFixedLocal() : all_valid(false), all_null(false) {}
+    };
+
+    std::vector<TopKRow> global_top;
+    global_top.reserve(K * 2u);
+
+    size_t pos = 0u;
+    size_t wave_sz = 16u;
+    while (pos < rgs.size()) {
+        // Sound ZoneMap early-termination check!
+        bool has_cutoff = false;
+        int64_t cutoff_k0 = 0LL;
+        bool cutoff_is_null = false;
+        if (global_top.size() >= K) {
+            const TopKRow &worst = global_top[K - 1u];
+            cutoff_is_null = worst.k0_null;
+            cutoff_k0 = worst.k0_val;
+            has_cutoff = !cutoff_is_null || nf0;
+            if (has_cutoff && !cutoff_is_null) {
+                const RgPlan &nxt = rgs[pos];
+                const bool nxt_no_better_null = (!nf0 || nxt.null_cnt == 0ULL);
+                if (nxt.has_mm && nxt_no_better_null &&
+                    (desc0 ? (nxt.mx < cutoff_k0) : (nxt.mn > cutoff_k0))) {
+                    AddStorageRgPruned(static_cast<int64_t>(rgs.size() - pos));
+                    break;
+                }
+            } else if (cutoff_is_null && nf0) {
+                if (rgs[pos].null_cnt == 0ULL) {
+                    AddStorageRgPruned(static_cast<int64_t>(rgs.size() - pos));
+                    break;
+                }
+            }
+        }
+
+        const size_t wend = std::min<size_t>(rgs.size(), pos + wave_sz);
+        std::vector<uint32_t> batch_rgs;
+        batch_rgs.reserve(wend - pos);
+        for (size_t i = pos; i < wend; ++i) {
+            // Also skip any individual RG inside the batch provably pruned by cutoff!
+            if (has_cutoff && !cutoff_is_null && rgs[i].has_mm &&
+                (!nf0 || rgs[i].null_cnt == 0ULL) &&
+                (desc0 ? (rgs[i].mx < cutoff_k0) : (rgs[i].mn > cutoff_k0))) {
+                AddStorageRgPruned(1LL);
+                continue;
+            }
+            batch_rgs.push_back(rgs[i].rg_idx);
+        }
+        pos = wend;
+        wave_sz = std::min<size_t>(64u, wave_sz * 2u);
+        if (batch_rgs.empty()) continue;
+
+        // Pass A (hot primary key): load ONLY k0_cidx and filter rows passing cutoff_k0.
+        std::vector<std::shared_ptr<const std::vector<uint8_t>>> k0_inners;
+        std::string err;
+        if (!LoadInnerChunksBatch(tz, k0_cidx, batch_rgs, k0_inners, err)) {
+            return false;
+        }
+
+        std::vector<RgK0State> k0_states(batch_rgs.size());
+        std::atomic<bool> failed(false);
+
+        TzdbCpuPool::Instance().ParallelFor(batch_rgs.size(), [&](size_t bi) {
+            if (failed.load(std::memory_order_acquire)) return;
+            const uint32_t rg = batch_rgs[bi];
+            const uint32_t nrows = tz.row_count(rg);
+            if (nrows == 0u) return;
+
+            RgK0State &st = k0_states[bi];
+            std::string lerr;
+            if (!DecodeFixedRgInnerToI64(tz, k0_cidx, rg, k0_inners[bi], st.vals, st.vb, st.av,
+                                         st.an, lerr)) {
+                failed.store(true, std::memory_order_release);
+                return;
+            }
+
+            if (has_cutoff && !cutoff_is_null) {
+                for (uint32_t r = 0u; r < nrows; ++r) {
+                    const bool ok = !st.an && (st.av || BitValid(st.vb.data(), r));
+                    if (!ok) {
+                        if (nf0) st.cand.push_back(r);
+                    } else {
+                        const int64_t v = st.vals[r];
+                        if (desc0 ? (v >= cutoff_k0) : (v <= cutoff_k0)) {
+                            st.cand.push_back(r);
+                        }
+                    }
+                }
+            } else if (cutoff_is_null && nf0) {
+                if (!st.av) {
+                    for (uint32_t r = 0u; r < nrows; ++r) {
+                        if (st.an || !BitValid(st.vb.data(), r)) st.cand.push_back(r);
+                    }
+                }
+            } else {
+                st.cand.resize(nrows);
+                for (uint32_t r = 0u; r < nrows; ++r) st.cand[r] = r;
+            }
+
+            // Apply any non-tautology fixed predicates on k0_cidx immediately.
+            for (size_t p = 0u; p < pset.fixed_preds.size() && !st.cand.empty(); ++p) {
+                if (pred_cids[p] != k0_cidx) continue;
+                const GpuFiltTopNPredItem &pi = pset.fixed_preds[p];
+                if (IsFixedPredAlwaysTrueForRg(tz.chunk(k0_cidx, rg), pi)) continue;
+                const int64_t *vp = st.vals.data();
+                const uint64_t *vb = st.vb.empty() ? nullptr : st.vb.data();
+                size_t w = 0u;
+                for (size_t j = 0u; j < st.cand.size(); ++j) {
+                    const uint32_t r = st.cand[j];
+                    const bool ok = !st.an && (st.av || BitValid(vb, r));
+                    if (EvalFixedPred(pi.op, pi.in_count, pi.vals, ok, ok ? vp[r] : 0LL)) {
+                        st.cand[w++] = r;
+                    }
+                }
+                st.cand.resize(w);
+            }
+            if (st.cand.empty()) {
+                st.vals.clear();
+                st.vb.clear();
+            }
+        });
+        if (failed.load(std::memory_order_acquire)) return false;
+
+        std::vector<size_t> active_bis;
+        std::vector<uint32_t> active_rgs;
+        active_bis.reserve(batch_rgs.size());
+        active_rgs.reserve(batch_rgs.size());
+        for (size_t bi = 0u; bi < batch_rgs.size(); ++bi) {
+            if (!k0_states[bi].cand.empty()) {
+                active_bis.push_back(bi);
+                active_rgs.push_back(batch_rgs[bi]);
+            }
+        }
+        if (active_bis.empty()) continue;
+
+        // Pass B (cold secondary/filter columns): load ONLY for active_rgs, and skip
+        // tautology-only chunks for predicate-only columns!
+        std::unordered_map<uint32_t, std::vector<std::shared_ptr<const std::vector<uint8_t>>>>
+            col_inners;
+        for (size_t i = 0u; i < other_cols.size(); ++i) {
+            const uint32_t cidx = other_cols[i];
+            if (always_other_cols.find(cidx) != always_other_cols.end()) {
+                if (!LoadInnerChunksBatch(tz, cidx, active_rgs, col_inners[cidx], err)) {
+                    return false;
+                }
+            } else {
+                auto &vec = col_inners[cidx];
+                vec.assign(active_rgs.size(), std::shared_ptr<const std::vector<uint8_t>>());
+                std::vector<uint32_t> need_rgs;
+                std::vector<size_t> need_ai;
+                need_rgs.reserve(active_rgs.size());
+                need_ai.reserve(active_rgs.size());
+                for (size_t ai = 0u; ai < active_rgs.size(); ++ai) {
+                    const uint32_t rg = active_rgs[ai];
+                    const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
+                    bool need = false;
+                    for (size_t p = 0u; p < pset.fixed_preds.size(); ++p) {
+                        if (pred_cids[p] != cidx) continue;
+                        if (!IsFixedPredAlwaysTrueForRg(cd, pset.fixed_preds[p])) {
+                            need = true;
+                            break;
+                        }
+                    }
+                    if (need) {
+                        need_rgs.push_back(rg);
+                        need_ai.push_back(ai);
+                    }
+                }
+                if (!need_rgs.empty()) {
+                    std::vector<std::shared_ptr<const std::vector<uint8_t>>> sub_inners;
+                    if (!LoadInnerChunksBatch(tz, cidx, need_rgs, sub_inners, err)) {
+                        return false;
+                    }
+                    for (size_t j = 0u; j < need_ai.size(); ++j) {
+                        vec[need_ai[j]] = std::move(sub_inners[j]);
+                    }
+                }
+            }
+        }
+
+        std::vector<std::vector<TopKRow>> rg_tops(active_bis.size());
+
+        TzdbCpuPool::Instance().ParallelFor(active_bis.size(), [&](size_t ai) {
+            if (failed.load(std::memory_order_acquire)) return;
+            const size_t bi = active_bis[ai];
+            const uint32_t rg = active_rgs[ai];
+            RgK0State &st = k0_states[bi];
+            std::vector<uint32_t> &cand = st.cand;
+            std::string lerr;
+
+            // 2. Apply remaining non-tautology fixed predicates
+            std::unordered_map<uint32_t, DecFixedLocal> fixed_cache;
+            auto get_fixed = [&](uint32_t cidx) -> const DecFixedLocal * {
+                auto it = fixed_cache.find(cidx);
+                if (it != fixed_cache.end()) return &it->second;
+                DecFixedLocal df;
+                if (!DecodeFixedRgInnerToI64(tz, cidx, rg, col_inners[cidx][ai], df.vals, df.vbits,
+                                             df.all_valid, df.all_null, lerr)) {
+                    failed.store(true, std::memory_order_release);
+                    return nullptr;
+                }
+                auto ins = fixed_cache.emplace(cidx, std::move(df));
+                return &ins.first->second;
+            };
+
+            for (size_t p = 0u; p < pset.fixed_preds.size() && !cand.empty(); ++p) {
+                const uint32_t pc = pred_cids[p];
+                if (pc == k0_cidx) continue;
+                const GpuFiltTopNPredItem &pi = pset.fixed_preds[p];
+                if (IsFixedPredAlwaysTrueForRg(tz.chunk(pc, rg), pi)) continue;
+                const DecFixedLocal *df = get_fixed(pc);
+                if (!df) return;
+                const int64_t *vp = df->vals.data();
+                const uint64_t *vb = df->vbits.empty() ? nullptr : df->vbits.data();
+                size_t w = 0u;
+                for (size_t j = 0u; j < cand.size(); ++j) {
+                    const uint32_t r = cand[j];
+                    const bool ok = !df->all_null && (df->all_valid || BitValid(vb, r));
+                    if (EvalFixedPred(pi.op, pi.in_count, pi.vals, ok, ok ? vp[r] : 0LL)) {
+                        cand[w++] = r;
+                    }
+                }
+                cand.resize(w);
+            }
+            if (cand.empty()) return;
+
+            // 3. Apply string predicates (dict-level LIKE / empty_code O(1) lookup!)
+            std::unordered_map<uint32_t, DecodedVarcharRg> str_cache;
+            auto get_str = [&](uint32_t cidx, bool need_offs) -> const DecodedVarcharRg * {
+                auto it = str_cache.find(cidx);
+                if (it != str_cache.end() &&
+                    (!need_offs || !it->second.use_dict_sub || !it->second.dsv.dict_starts.empty())) {
+                    return &it->second;
+                }
+                DecodedVarcharRg dv;
+                if (!OpenVarcharRgInner(tz, cidx, rg, col_inners[cidx][ai], need_offs, dv, lerr)) {
+                    failed.store(true, std::memory_order_release);
+                    return nullptr;
+                }
+                str_cache[cidx] = std::move(dv);
+                return &str_cache[cidx];
+            };
+
+            if (ne_cidx != tqex_gpu_store::kNoCol) {
+                // Never decode front-coded dictionary strings just to test code != empty_code.
+                const DecodedVarcharRg *dv = get_str(ne_cidx, false);
+                if (!dv || dv->all_null) return;
+                size_t w = 0u;
+                if (dv->use_dict_sub) {
+                    const uint32_t ec = dv->dsv.empty_code;
+                    for (size_t j = 0u; j < cand.size(); ++j) {
+                        const uint32_t r = cand[j];
+                        const uint32_t c = dv->dsv.RowCode(r);
+                        if (c != 0u && c != ec) cand[w++] = r;
+                    }
+                } else {
+                    for (size_t j = 0u; j < cand.size(); ++j) {
+                        const uint32_t r = cand[j];
+                        const uint8_t *sp = nullptr;
+                        uint32_t sl = 0u;
+                        if (dv->RowStr(r, sp, sl) && sl > 0u) cand[w++] = r;
+                    }
+                }
+                cand.resize(w);
+                if (cand.empty()) return;
+            }
+
+            if (like_cidx != tqex_gpu_store::kNoCol) {
+                const DecodedVarcharRg *dv = get_str(like_cidx, true);
+                if (!dv || dv->all_null) return;
+                const uint8_t *lit = pset.like_lit.empty() ? nullptr : pset.like_lit.data();
+                const uint32_t llen = static_cast<uint32_t>(pset.like_lit.size());
+                const bool neg = (pset.like_negate != 0);
+                size_t w = 0u;
+                if (dv->use_dict_sub) {
+                    const uint32_t de = dv->dsv.dict_entries;
+                    if (cand.size() * 4u < de) {
+                        std::unordered_map<uint32_t, uint8_t> tested;
+                        tested.reserve(cand.size());
+                        for (size_t j = 0u; j < cand.size(); ++j) {
+                            const uint32_t r = cand[j];
+                            const uint32_t c = dv->dsv.RowCode(r);
+                            if (c == 0u) continue;
+                            auto it = tested.find(c);
+                            uint8_t ok_m = 0u;
+                            if (it != tested.end()) {
+                                ok_m = it->second;
+                            } else {
+                                uint32_t sl = 0u;
+                                const uint8_t *sp = dv->dsv.DictData(c, sl);
+                                const bool m = ByteSubstrContains(sp, sl, lit, llen);
+                                ok_m = (m != neg) ? 1u : 0u;
+                                tested.emplace(c, ok_m);
+                            }
+                            if (ok_m) cand[w++] = r;
+                        }
+                    } else {
+                        std::vector<uint8_t> dmatch(de, 0u);
+                        for (uint32_t c = 1u; c < de; ++c) {
+                            uint32_t sl = 0u;
+                            const uint8_t *sp = dv->dsv.DictData(c, sl);
+                            const bool m = ByteSubstrContains(sp, sl, lit, llen);
+                            dmatch[c] = (m != neg) ? 1u : 0u;
+                        }
+                        for (size_t j = 0u; j < cand.size(); ++j) {
+                            const uint32_t r = cand[j];
+                            if (dmatch[dv->dsv.RowCode(r)]) cand[w++] = r;
+                        }
+                    }
+                } else {
+                    for (size_t j = 0u; j < cand.size(); ++j) {
+                        const uint32_t r = cand[j];
+                        const uint8_t *sp = nullptr;
+                        uint32_t sl = 0u;
+                        if (dv->RowStr(r, sp, sl)) {
+                            const bool m = ByteSubstrContains(sp, sl, lit, llen);
+                            if (m != neg) cand[w++] = r;
+                        }
+                    }
+                }
+                cand.resize(w);
+                if (cand.empty()) return;
+            }
+
+            // 4. Maintain per-RG Top-K (open k1_is_str with need_offs=false and decode ONLY
+            // individual 16-entry FC groups for rows reaching the Top-K heap!)
+            const int64_t *k1_vals_ptr = nullptr;
+            const uint64_t *k1_vb_ptr = nullptr;
+            bool k1_av = false, k1_an = false;
+            const DecodedVarcharRg *k1_dv = nullptr;
+            if (has_k1) {
+                if (k1_is_str) {
+                    k1_dv = get_str(k1_cidx, false);
+                    if (!k1_dv) return;
+                } else if (k1_cidx == k0_cidx) {
+                    k1_vals_ptr = st.vals.data();
+                    k1_vb_ptr = st.vb.empty() ? nullptr : st.vb.data();
+                    k1_av = st.av;
+                    k1_an = st.an;
+                } else {
+                    const DecFixedLocal *df = get_fixed(k1_cidx);
+                    if (!df) return;
+                    k1_vals_ptr = df->vals.data();
+                    k1_vb_ptr = df->vbits.empty() ? nullptr : df->vbits.data();
+                    k1_av = df->all_valid;
+                    k1_an = df->all_null;
+                }
+            }
+
+            // Use a max-heap (worst element at front) of size <= K!
+            std::vector<TopKRow> heap;
+            heap.reserve(K + 1u);
+            std::unordered_map<uint32_t, std::string> k1_fc_cache;
+            const uint64_t rbase = tz.row_start(rg);
+            for (size_t j = 0u; j < cand.size(); ++j) {
+                const uint32_t r = cand[j];
+                const bool r0_null = st.an || (!st.av && !BitValid(st.vb.data(), r));
+                const int64_t r0_val = r0_null ? 0LL : st.vals[r];
+                if (heap.size() == K) {
+                    const TopKRow &w = heap.front();
+                    if (r0_null != w.k0_null) {
+                        if (!(nf0 ? r0_null : !r0_null)) continue;
+                    } else if (!r0_null && r0_val != w.k0_val) {
+                        if (!(desc0 ? (r0_val > w.k0_val) : (r0_val < w.k0_val))) continue;
+                    }
+                }
+                TopKRow row;
+                row.k0_null = r0_null;
+                row.k0_val = r0_val;
+                row.rid = rbase + r;
+                if (has_k1) {
+                    if (k1_is_str) {
+                        if (k1_dv->all_null) {
+                            row.k1_null = true;
+                        } else if (k1_dv->use_dict_sub) {
+                            const uint32_t code = k1_dv->dsv.RowCode(r);
+                            if (code == 0u) {
+                                row.k1_null = true;
+                            } else if (!k1_dv->dsv.dict_starts.empty()) {
+                                uint32_t sl = 0u;
+                                const uint8_t *sp = k1_dv->dsv.DictData(code, sl);
+                                row.k1_null = false;
+                                if (sl > 0u) {
+                                    row.k1_sval.assign(reinterpret_cast<const char *>(sp), sl);
+                                }
+                            } else if (k1_dv->dsv.ends_mode == 2u) {
+                                auto cit = k1_fc_cache.find(code);
+                                if (cit != k1_fc_cache.end()) {
+                                    row.k1_null = false;
+                                    row.k1_sval = cit->second;
+                                } else if (k1_fc_cache.size() >= 256u &&
+                                           k1_fc_cache.size() * 8u >= k1_dv->dsv.dict_entries) {
+                                    // Many distinct codes tie on k0: materialize full dict once.
+                                    k1_fc_cache.clear();
+                                    k1_dv = get_str(k1_cidx, true);
+                                    if (!k1_dv || !k1_dv->use_dict_sub ||
+                                        k1_dv->dsv.dict_starts.empty()) {
+                                        failed.store(true, std::memory_order_release);
+                                        return;
+                                    }
+                                    uint32_t sl = 0u;
+                                    const uint8_t *sp = k1_dv->dsv.DictData(code, sl);
+                                    row.k1_null = false;
+                                    if (sl > 0u) {
+                                        row.k1_sval.assign(reinterpret_cast<const char *>(sp), sl);
+                                    }
+                                } else {
+                                    const auto &k1_inptr = col_inners[k1_cidx][ai];
+                                    std::string decoded_s;
+                                    if (!k1_inptr ||
+                                        !DecodeSingleFcDictEntry(
+                                            k1_inptr->data(),
+                                            static_cast<uint32_t>(k1_inptr->size()), code,
+                                            decoded_s)) {
+                                        failed.store(true, std::memory_order_release);
+                                        return;
+                                    }
+                                    row.k1_null = false;
+                                    row.k1_sval = decoded_s;
+                                    k1_fc_cache.emplace(code, std::move(decoded_s));
+                                }
+                            } else {
+                                // ends_mode == 0 or 1: lazily populate dict offsets once.
+                                k1_dv = get_str(k1_cidx, true);
+                                if (!k1_dv || !k1_dv->use_dict_sub ||
+                                    k1_dv->dsv.dict_starts.empty()) {
+                                    failed.store(true, std::memory_order_release);
+                                    return;
+                                }
+                                uint32_t sl = 0u;
+                                const uint8_t *sp = k1_dv->dsv.DictData(code, sl);
+                                row.k1_null = false;
+                                if (sl > 0u) {
+                                    row.k1_sval.assign(reinterpret_cast<const char *>(sp), sl);
+                                }
+                            }
+                        } else {
+                            const uint8_t *sp = nullptr;
+                            uint32_t sl = 0u;
+                            if (k1_dv->RowStr(r, sp, sl)) {
+                                row.k1_null = false;
+                                row.k1_sval.assign(reinterpret_cast<const char *>(sp), sl);
+                            } else {
+                                row.k1_null = true;
+                            }
+                        }
+                    } else {
+                        row.k1_null = k1_an || (!k1_av && !BitValid(k1_vb_ptr, r));
+                        row.k1_ival = row.k1_null ? 0LL : k1_vals_ptr[r];
+                    }
+                }
+                if (heap.size() < K) {
+                    heap.push_back(std::move(row));
+                    std::push_heap(heap.begin(), heap.end(), better);
+                } else if (better(row, heap.front())) {
+                    std::pop_heap(heap.begin(), heap.end(), better);
+                    heap.back() = std::move(row);
+                    std::push_heap(heap.begin(), heap.end(), better);
+                }
+            }
+            rg_tops[ai] = std::move(heap);
+        });
+        if (failed.load(std::memory_order_acquire)) return false;
+
+        for (size_t ai = 0u; ai < rg_tops.size(); ++ai) {
+            for (size_t j = 0u; j < rg_tops[ai].size(); ++j) {
+                global_top.push_back(std::move(rg_tops[ai][j]));
+            }
+        }
+        if (global_top.size() > K) {
+            std::partial_sort(global_top.begin(), global_top.begin() + K, global_top.end(), better);
+            global_top.resize(K);
+        } else {
+            std::sort(global_top.begin(), global_top.end(), better);
+        }
+    }
+
+    const size_t off = static_cast<size_t>(plan.ordered_offset);
+    if (global_top.size() <= off) {
+        chunk.SetCardinality(0);
+        return true;
+    }
+    const size_t emit_n = std::min<size_t>(static_cast<size_t>(plan.ordered_limit),
+                                           global_top.size() - off);
+    std::vector<uint64_t> win_rids;
+    win_rids.reserve(emit_n);
+    for (size_t i = 0u; i < emit_n; ++i) {
+        win_rids.push_back(global_top[off + i].rid);
+    }
+
+    std::string err;
+    return TqexFetchTzdbRowsFast(context.client, tz, win_rids, out_cids, plan.types, chunk, err);
+}
+
+// ============================================================================
+// Shape 5: Sorted-Dictionary VARCHAR Top-K (Substream-Prefix Pruned, Zero Codes Read!)
+// ============================================================================
+
+static bool IsShape5VarcharTopKEligible(ClientContext &ctx, DuckTableEntry &dt,
+                                        const TzdbTableHandle &tz, const NativePlan &plan) {
+    if (plan.kind != NativePlanKind::ORDERED_FILTERED_SCAN || !plan.scan ||
+        !plan.scan->projection_ids.empty() || plan.ordered_limit <= 0 ||
+        plan.ordered_offset < 0 || plan.ordered_limit + plan.ordered_offset > 1024 ||
+        plan.ordered_sort_keys.size() != 1u || !plan.string_transforms.empty() ||
+        plan.string_case || !plan.expression_instructions.empty()) {
+        return false;
+    }
+    const NativeScanSpec &scan = *plan.scan;
+    const NativeOrderedSortKeySpec &ks = plan.ordered_sort_keys[0];
+    if ((ks.order_type != 0 && ks.order_type != 1) ||
+        (ks.null_order != 0 && ks.null_order != 1) ||
+        ks.source_index >= scan.output_types.size() || ks.source_index >= scan.column_ids.size() ||
+        scan.column_ids[ks.source_index].IsVirtualColumn() ||
+        scan.output_types[ks.source_index] != ks.type ||
+        ks.type.id() != LogicalTypeId::VARCHAR || !StringType::GetCollation(ks.type).empty()) {
+        return false;
+    }
+    std::vector<uint32_t> out_cids;
+    if (!ValidateOrderedOutputCols(dt, plan, out_cids)) return false;
+
+    GpuFiltTopNPredSet pset;
+    if (!GpuFiltTopNExtractAllPredicates(plan, false, 0u, pset)) return false;
+    if (pset.has_like || !pset.fixed_preds.empty()) return false;
+    if (pset.has_nonempty_str && pset.nonempty_str_slot != ks.source_index) return false;
+
+    const uint32_t cidx = static_cast<uint32_t>(
+        ResolveLateFetchStorageIndex(dt, scan.column_ids[ks.source_index]).GetPrimaryIndex());
+    // Require all RGs to be sorted-dict substream or constant (O(num_rgs) footer check, 0 I/O).
+    for (uint32_t rg = 0u; rg < tz.rg_count(); ++rg) {
+        const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
+        if (cd.validity_mode == TZDB_VAL_ALL_NULL) continue;
+        if (cd.inner_codec != TZDB_INNER_VARCHAR_DICT_SUBSTREAM &&
+            cd.inner_codec != TZDB_INNER_VARCHAR_CONSTANT) {
+            return false;
+        }
+    }
+    (void)ctx;
+    return true;
+}
+
+static bool PreadExact(int fd, void *buf, size_t n, uint64_t off) {
+    uint8_t *dst = static_cast<uint8_t *>(buf);
+    size_t done = 0u;
+    while (done < n) {
+        const ssize_t r = ::pread(fd, dst + done, n - done, static_cast<off_t>(off + done));
+        if (r <= 0) return false;
+        done += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+// Reads ONLY Substream 0 (header + ends) and the 1-2 micro-blocks of Substream 1 holding
+// the top-M smallest (ASC) or largest (DESC) sorted dictionary strings of RG `rg`,
+// skipping 100% of `codes` AND middle dict micro-blocks!
+static bool ReadRgVarcharDictPrefix(const TzdbTableHandle &tz, uint32_t col_idx, uint32_t rg_idx,
+                                    bool desc, bool skip_empty, uint32_t m_want,
+                                    std::shared_ptr<const CachedDictPrefix> &out_prefix,
+                                    std::string &err) {
+    const DictPrefixCacheKey ck{tz.table_hash(), col_idx, rg_idx, static_cast<uint8_t>(desc ? 1 : 0),
+                                static_cast<uint8_t>(skip_empty ? 1 : 0)};
+    if (auto hit = TzdbDictPrefixCache::Instance().Get(ck, m_want)) {
+        out_prefix = std::move(hit);
+        return true;
+    }
+
+    const TzdbChunkDesc &cd = tz.chunk(col_idx, rg_idx);
+    std::shared_ptr<CachedDictPrefix> res(new CachedDictPrefix());
+    res->requested_m = m_want;
+
+    if (cd.validity_mode == TZDB_VAL_ALL_NULL || cd.row_count == 0u) {
+        res->complete_rg = true;
+        TzdbDictPrefixCache::Instance().Put(ck, res);
+        out_prefix = res;
+        return true;
+    }
+
+    auto finish_from_full_inner = [&](const std::shared_ptr<const std::vector<uint8_t>> &inptr) -> bool {
+        if (cd.inner_codec == TZDB_INNER_VARCHAR_CONSTANT) {
+            if (!inptr || inptr->size() < sizeof(TzdbInnerVarcharConstHeader)) return false;
+            TzdbInnerVarcharConstHeader ch;
+            std::memcpy(&ch, inptr->data(), sizeof(ch));
+            if (sizeof(ch) + ch.str_len > inptr->size()) return false;
+            if (!skip_empty || ch.str_len > 0u) {
+                res->entries.push_back(DictPrefixEntry{
+                    1u, std::string(reinterpret_cast<const char *>(inptr->data() + sizeof(ch)),
+                                    ch.str_len)});
+            }
+            res->complete_rg = true;
+            return true;
+        }
+        DictSubstreamView dsv;
+        if (!inptr || !ParseVarcharDictSubstream(inptr->data(), static_cast<uint32_t>(inptr->size()),
+                                                 cd.row_count, true, dsv)) {
+            return false;
+        }
+        if (desc) {
+            for (uint32_t c = dsv.dict_entries - 1u; c >= 1u && res->entries.size() < m_want; --c) {
+                if (skip_empty && c == dsv.empty_code) continue;
+                uint32_t sl = 0u;
+                const uint8_t *sp = dsv.DictData(c, sl);
+                res->entries.push_back(
+                    DictPrefixEntry{c, std::string(reinterpret_cast<const char *>(sp), sl)});
+                if (c == 1u) break;
+            }
+        } else {
+            for (uint32_t c = 1u; c < dsv.dict_entries && res->entries.size() < m_want; ++c) {
+                if (skip_empty && c == dsv.empty_code) continue;
+                uint32_t sl = 0u;
+                const uint8_t *sp = dsv.DictData(c, sl);
+                res->entries.push_back(
+                    DictPrefixEntry{c, std::string(reinterpret_cast<const char *>(sp), sl)});
+            }
+        }
+        res->complete_rg = (res->entries.size() < m_want);
+        return true;
+    };
+
+    const int fd = tz.fd_buffered();
+    bool partial_ok = false;
+
+    if (fd >= 0 && cd.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM &&
+        cd.outer_codec != TQEX_CODEC_NONE && cd.compressed_bytes >= sizeof(TzdbOuterFrameHeader)) {
+        // Read outer frame header + block table (usually fits in 1 x 4 KiB read!)
+        const uint32_t probe_len = std::min<uint32_t>(cd.compressed_bytes, 4096u);
+        std::vector<uint8_t> head_buf(probe_len);
+        if (PreadExact(fd, head_buf.data(), probe_len, cd.file_offset)) {
+            TzdbOuterFrameHeader fhdr;
+            std::memcpy(&fhdr, head_buf.data(), sizeof(fhdr));
+            const uint64_t table_bytes =
+                sizeof(TzdbOuterFrameHeader) +
+                static_cast<uint64_t>(fhdr.num_blocks) * sizeof(TzdbOuterBlockDesc);
+            if (fhdr.magic == TZDB_OUTER_FRAME_MAGIC && fhdr.num_blocks > 0u &&
+                fhdr.uncompressed_bytes == cd.uncompressed_bytes &&
+                table_bytes <= cd.compressed_bytes) {
+                if (table_bytes > probe_len) {
+                    head_buf.resize(static_cast<size_t>(table_bytes));
+                    if (!PreadExact(fd, head_buf.data() + probe_len,
+                                    static_cast<size_t>(table_bytes - probe_len),
+                                    cd.file_offset + probe_len)) {
+                        head_buf.clear();
+                    }
+                }
+                if (!head_buf.empty()) {
+                    std::vector<TzdbOuterBlockDesc> bds(fhdr.num_blocks);
+                    std::vector<uint32_t> blk_uoff(fhdr.num_blocks + 1u, 0u);
+                    for (uint32_t b = 0u; b < fhdr.num_blocks; ++b) {
+                        std::memcpy(&bds[b],
+                                    head_buf.data() + sizeof(fhdr) +
+                                        static_cast<size_t>(b) * sizeof(TzdbOuterBlockDesc),
+                                    sizeof(TzdbOuterBlockDesc));
+                        blk_uoff[b + 1u] = blk_uoff[b] + bds[b].uncompressed_bytes;
+                    }
+                    auto read_and_decomp_blk = [&](uint32_t b, std::vector<uint8_t> &dst) -> bool {
+                        dst.resize(bds[b].uncompressed_bytes);
+                        if (bds[b].uncompressed_bytes == 0u) return true;
+                        const uint64_t foff = cd.file_offset + table_bytes + bds[b].payload_offset;
+                        std::vector<uint8_t> comp(bds[b].compressed_bytes);
+                        if (!PreadExact(fd, comp.data(), comp.size(), foff)) return false;
+                        // Wrap single micro-block via DecompressTzdbOuterCpu / raw
+                        if (bds[b].codec == TQEX_CODEC_NONE) {
+                            if (comp.size() != dst.size()) return false;
+                            std::memcpy(dst.data(), comp.data(), dst.size());
+                            return true;
+                        }
+                        std::vector<uint8_t> frame(sizeof(TzdbOuterFrameHeader) +
+                                                   sizeof(TzdbOuterBlockDesc) + comp.size());
+                        TzdbOuterFrameHeader sf;
+                        sf.magic = TZDB_OUTER_FRAME_MAGIC;
+                        sf.num_blocks = 1u;
+                        sf.block_size = bds[b].uncompressed_bytes;
+                        sf.uncompressed_bytes = bds[b].uncompressed_bytes;
+                        TzdbOuterBlockDesc sb = bds[b];
+                        sb.payload_offset = 0u;
+                        std::memcpy(frame.data(), &sf, sizeof(sf));
+                        std::memcpy(frame.data() + sizeof(sf), &sb, sizeof(sb));
+                        std::memcpy(frame.data() + sizeof(sf) + sizeof(sb), comp.data(),
+                                    comp.size());
+                        std::string derr;
+                        return DecompressTzdbOuterCpu(bds[b].codec, frame.data(),
+                                                      static_cast<uint32_t>(frame.size()),
+                                                      dst.data(), bds[b].uncompressed_bytes, derr);
+                    };
+
+                    // Decompress block 0 (header + ends start)
+                    std::vector<uint8_t> b0;
+                    if (read_and_decomp_blk(0u, b0) &&
+                        b0.size() >= sizeof(TzdbInnerVarcharDictSubstreamHeader)) {
+                        TzdbInnerVarcharDictSubstreamHeader sh;
+                        std::memcpy(&sh, b0.data(), sizeof(sh));
+                        if (sh.bytes_backwards == 1u &&
+                            (sh.ends_mode == 0u || sh.ends_mode == 1u) &&
+                            sh.num_rows == cd.row_count && sh.dict_entries >= 1u) {
+                            const uint32_t ends_padded = tzdb_align_up_u32(sh.ends_bytes, 8u);
+                            const uint32_t off_dict =
+                                static_cast<uint32_t>(sizeof(sh)) + ends_padded;
+                            // Gather full Substream 0 (header + ends[])
+                            std::vector<uint8_t> sub0 = std::move(b0);
+                            uint32_t b_idx = 1u;
+                            bool sub0_ok = true;
+                            while (sub0.size() < off_dict && b_idx < fhdr.num_blocks) {
+                                std::vector<uint8_t> bn;
+                                if (!read_and_decomp_blk(b_idx++, bn)) {
+                                    sub0_ok = false;
+                                    break;
+                                }
+                                sub0.insert(sub0.end(), bn.begin(), bn.end());
+                            }
+                            if (sub0_ok && sub0.size() >= off_dict) {
+                                const uint8_t *ends_ptr = sub0.data() + sizeof(sh);
+                                // Compute cumulative starts/lens for ALL dict entries in O(dict_entries)
+                                std::vector<uint32_t> dstarts(sh.dict_entries, 0u);
+                                std::vector<uint32_t> dlens(sh.dict_entries, 0u);
+                                bool ends_ok = true;
+                                if (sh.ends_mode == 1u && sh.ends_bytes >= sh.dict_entries * 2u) {
+                                    uint32_t cum = 0u;
+                                    for (uint32_t c = 0u; c < sh.dict_entries; ++c) {
+                                        uint16_t l16 = 0u;
+                                        std::memcpy(&l16, ends_ptr + static_cast<size_t>(c) * 2u, 2u);
+                                        const uint32_t l = l16;
+                                        if (cum + l > sh.total_dict_bytes) {
+                                            ends_ok = false;
+                                            break;
+                                        }
+                                        cum += l;
+                                        dlens[c] = l;
+                                        dstarts[c] = sh.total_dict_bytes - cum;
+                                    }
+                                } else if (sh.ends_mode == 0u &&
+                                           sh.ends_bytes >= sh.dict_entries * 4u) {
+                                    uint32_t prev = 0u;
+                                    for (uint32_t c = 0u; c < sh.dict_entries; ++c) {
+                                        const uint32_t ec =
+                                            tzdb_read_u32_le(ends_ptr + static_cast<size_t>(c) * 4u);
+                                        if (ec < prev || ec > sh.total_dict_bytes) {
+                                            ends_ok = false;
+                                            break;
+                                        }
+                                        dlens[c] = ec - prev;
+                                        dstarts[c] = sh.total_dict_bytes - ec;
+                                        prev = ec;
+                                    }
+                                } else {
+                                    ends_ok = false;
+                                }
+
+                                if (ends_ok) {
+                                    std::vector<uint32_t> target_codes;
+                                    target_codes.reserve(m_want);
+                                    if (desc) {
+                                        for (uint32_t c = sh.dict_entries - 1u;
+                                             c >= 1u && target_codes.size() < m_want; --c) {
+                                            if (skip_empty && c == sh.empty_code) continue;
+                                            target_codes.push_back(c);
+                                            if (c == 1u) break;
+                                        }
+                                    } else {
+                                        for (uint32_t c = 1u;
+                                             c < sh.dict_entries && target_codes.size() < m_want;
+                                             ++c) {
+                                            if (skip_empty && c == sh.empty_code) continue;
+                                            target_codes.push_back(c);
+                                        }
+                                    }
+
+                                    if (target_codes.empty()) {
+                                        res->complete_rg = true;
+                                        partial_ok = true;
+                                    } else {
+                                        // Find exact uncompressed byte span inside inner[] for target_codes!
+                                        uint32_t lo = std::numeric_limits<uint32_t>::max();
+                                        uint32_t hi = 0u;
+                                        for (size_t ti = 0u; ti < target_codes.size(); ++ti) {
+                                            const uint32_t c = target_codes[ti];
+                                            if (dlens[c] == 0u) continue;
+                                            const uint32_t s = off_dict + dstarts[c];
+                                            const uint32_t e = s + dlens[c];
+                                            if (s < lo) lo = s;
+                                            if (e > hi) hi = e;
+                                        }
+                                        if (lo >= hi) {
+                                            for (size_t ti = 0u; ti < target_codes.size(); ++ti) {
+                                                res->entries.push_back(
+                                                    DictPrefixEntry{target_codes[ti], std::string()});
+                                            }
+                                            res->complete_rg = (target_codes.size() < m_want);
+                                            partial_ok = true;
+                                        } else {
+                                            // Decompress ONLY overlapping micro-blocks (usually JUST 1!)
+                                            std::vector<uint8_t> span_buf;
+                                            uint32_t span_uoff = std::numeric_limits<uint32_t>::max();
+                                            bool span_ok = true;
+                                            for (uint32_t b = 0u; b < fhdr.num_blocks; ++b) {
+                                                const uint32_t bs = blk_uoff[b];
+                                                const uint32_t be = blk_uoff[b + 1u];
+                                                if (be <= lo || bs >= hi) continue;
+                                                std::vector<uint8_t> bn;
+                                                if (bs < sub0.size() && be <= sub0.size()) {
+                                                    bn.assign(sub0.begin() + bs, sub0.begin() + be);
+                                                } else if (!read_and_decomp_blk(b, bn)) {
+                                                    span_ok = false;
+                                                    break;
+                                                }
+                                                if (span_uoff == std::numeric_limits<uint32_t>::max()) {
+                                                    span_uoff = bs;
+                                                }
+                                                span_buf.insert(span_buf.end(), bn.begin(), bn.end());
+                                            }
+                                            if (span_ok &&
+                                                span_uoff <= lo &&
+                                                static_cast<uint64_t>(hi - span_uoff) <=
+                                                    span_buf.size()) {
+                                                res->entries.reserve(target_codes.size());
+                                                for (size_t ti = 0u; ti < target_codes.size(); ++ti) {
+                                                    const uint32_t c = target_codes[ti];
+                                                    if (dlens[c] == 0u) {
+                                                        res->entries.push_back(
+                                                            DictPrefixEntry{c, std::string()});
+                                                    } else {
+                                                        const size_t rel =
+                                                            static_cast<size_t>((off_dict + dstarts[c]) -
+                                                                                span_uoff);
+                                                        res->entries.push_back(DictPrefixEntry{
+                                                            c, std::string(
+                                                                   reinterpret_cast<const char *>(
+                                                                       span_buf.data() + rel),
+                                                                   dlens[c])});
+                                                    }
+                                                }
+                                                res->complete_rg = (target_codes.size() < m_want);
+                                                partial_ok = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!partial_ok) {
+        std::vector<uint32_t> one(1u, rg_idx);
+        std::vector<std::shared_ptr<const std::vector<uint8_t>>> inners;
+        if (!LoadInnerChunksBatch(tz, col_idx, one, inners, err)) return false;
+        if (!finish_from_full_inner(inners[0])) {
+            err = "failed to decode varchar dict prefix";
+            return false;
+        }
+    }
+
+    size_t ab = 64u;
+    for (size_t i = 0u; i < res->entries.size(); ++i) ab += 32u + res->entries[i].str.size();
+    res->approx_bytes = ab;
+    TzdbDictPrefixCache::Instance().Put(ck, res);
+    out_prefix = res;
+    return true;
+}
+
+static bool ExecuteShape5VarcharTopK(ExecutionContext &context, DuckTableEntry &dt,
+                                     const TzdbTableHandle &tz, const NativePlan &plan,
+                                     DataChunk &chunk,
+                                     exec_detail::TqexExecutionSourceState &state) {
+    const NativeScanSpec &scan = *plan.scan;
+    std::vector<uint32_t> out_cids;
+    if (!ValidateOrderedOutputCols(dt, plan, out_cids)) return false;
+
+    const NativeOrderedSortKeySpec &ks = plan.ordered_sort_keys[0];
+    const uint32_t col_idx = static_cast<uint32_t>(
+        ResolveLateFetchStorageIndex(dt, scan.column_ids[ks.source_index]).GetPrimaryIndex());
+    const bool desc = (ks.order_type != 0);
+    const bool nulls_first = (ks.null_order != 0);
+
+    GpuFiltTopNPredSet pset;
+    if (!GpuFiltTopNExtractAllPredicates(plan, false, 0u, pset)) return false;
+    const bool skip_empty = pset.has_nonempty_str;
+    const bool only_sort_col_out = (out_cids.size() == 1u && out_cids[0] == col_idx);
+
+    const size_t K = static_cast<size_t>(plan.ordered_limit + plan.ordered_offset);
+    const size_t off = static_cast<size_t>(plan.ordered_offset);
+    const size_t lim = static_cast<size_t>(plan.ordered_limit);
+
+    SetStorageBackend("tzdb");
+    SetStorageIoTransport(IoTransportKindToName(tz.transport_kind()));
+    if (state.hook_state_ref) {
+        state.hook_state_ref->RecordExecutionPath("fused", "tzdb_cpu_sorted_dict_topk");
+    }
+
+    // Handle NULLS FIRST (when !skip_empty, since `s <> ''` rejects NULLs!)
+    uint64_t total_nulls = 0ULL;
+    if (!skip_empty) {
+        for (uint32_t rg = 0u; rg < tz.rg_count(); ++rg) {
+            total_nulls += tz.chunk(col_idx, rg).zone_map.null_count;
+        }
+    }
+    if (nulls_first && total_nulls >= K && only_sort_col_out) {
+        chunk.SetCardinality(lim);
+        for (idx_t r = 0u; r < lim; ++r) chunk.SetValue(0, r, Value(plan.types[0]));
+        return true;
+    }
+
+    const size_t non_null_need = (nulls_first && total_nulls < K) ? (K - total_nulls) : K;
+    const uint32_t m_want = static_cast<uint32_t>(std::max<size_t>(non_null_need, 16u));
+
+    // Pass 1: Parallel Substream-Prefix read across all RGs (ZERO codes read!)
+    const uint32_t nrg = tz.rg_count();
+    std::vector<std::shared_ptr<const CachedDictPrefix>> prefixes(nrg);
+    std::atomic<bool> failed(false);
+    TzdbCpuPool::Instance().ParallelFor(nrg, [&](size_t rg) {
+        if (failed.load(std::memory_order_acquire)) return;
+        std::string lerr;
+        if (!ReadRgVarcharDictPrefix(tz, col_idx, static_cast<uint32_t>(rg), desc, skip_empty,
+                                     m_want, prefixes[rg], lerr)) {
+            failed.store(true, std::memory_order_release);
+        }
+    });
+    if (failed.load(std::memory_order_acquire)) return false;
+
+    auto str_better = [&](const std::string &a, const std::string &b) -> bool {
+        const int c = CompareBytesLex(reinterpret_cast<const uint8_t *>(a.data()),
+                                      static_cast<uint32_t>(a.size()),
+                                      reinterpret_cast<const uint8_t *>(b.data()),
+                                      static_cast<uint32_t>(b.size()));
+        return desc ? (c > 0) : (c < 0);
+    };
+
+    // Collect top `non_null_need` distinct (rg, entry) candidates to establish sound global bound B.
+    std::vector<std::string> global_bounds;
+    global_bounds.reserve(non_null_need + 1u);
+    for (uint32_t rg = 0u; rg < nrg; ++rg) {
+        const auto &pf = prefixes[rg];
+        if (!pf || pf->entries.empty()) continue;
+        for (size_t i = 0u; i < pf->entries.size(); ++i) {
+            const std::string &s = pf->entries[i].str;
+            if (global_bounds.size() < non_null_need) {
+                global_bounds.push_back(s);
+                std::push_heap(global_bounds.begin(), global_bounds.end(), str_better);
+            } else if (str_better(s, global_bounds.front())) {
+                std::pop_heap(global_bounds.begin(), global_bounds.end(), str_better);
+                global_bounds.back() = s;
+                std::push_heap(global_bounds.begin(), global_bounds.end(), str_better);
+            } else {
+                // Sorted prefix: subsequent entries in this RG cannot beat global_bounds.front()
+                break;
+            }
+        }
+    }
+
+    const bool has_bound = (global_bounds.size() >= non_null_need);
+    const std::string bound_str = has_bound ? global_bounds.front() : std::string();
+
+    // Select ONLY surviving RGs whose best entry <= bound_str (ASC) or >= bound_str (DESC)!
+    std::vector<uint32_t> surv_rgs;
+    for (uint32_t rg = 0u; rg < nrg; ++rg) {
+        const auto &pf = prefixes[rg];
+        bool keep = false;
+        if (!skip_empty && tz.chunk(col_idx, rg).zone_map.null_count > 0ULL &&
+            (nulls_first || !has_bound)) {
+            keep = true;
+        }
+        if (!keep && pf && !pf->entries.empty()) {
+            if (!has_bound) {
+                keep = true;
+            } else {
+                const std::string &best_s = pf->entries[0].str;
+                // Keep if best_s <= bound_str (ASC) or best_s >= bound_str (DESC)
+                keep = !str_better(bound_str, best_s);
+            }
+        }
+        if (keep) surv_rgs.push_back(rg);
+    }
+    if (nrg > surv_rgs.size()) {
+        AddStorageRgPruned(static_cast<int64_t>(nrg - surv_rgs.size()));
+    }
+
+    // Pass 2: Load ONLY the surviving RGs' full chunks to count exact multiplicities / RowIDs!
+    std::vector<std::shared_ptr<const std::vector<uint8_t>>> surv_inners;
+    std::string err;
+    if (!LoadInnerChunksBatch(tz, col_idx, surv_rgs, surv_inners, err)) return false;
+
+    if (only_sort_col_out) {
+        // Ultra-fast exact multiplicity counting (zero FetchRowsByIds64 needed!)
+        struct StrMult {
+            std::string s;
+            uint64_t cnt;
+        };
+        std::vector<std::vector<StrMult>> rg_mults(surv_rgs.size());
+        TzdbCpuPool::Instance().ParallelFor(surv_rgs.size(), [&](size_t si) {
+            if (failed.load(std::memory_order_acquire)) return;
+            const uint32_t rg = surv_rgs[si];
+            const TzdbChunkDesc &cd = tz.chunk(col_idx, rg);
+            DecodedVarcharRg dv;
+            std::string lerr;
+            if (!OpenVarcharRgInner(tz, col_idx, rg, surv_inners[si], true, dv, lerr)) {
+                failed.store(true, std::memory_order_release);
+                return;
+            }
+            if (dv.all_null) return;
+            if (dv.use_dict_sub) {
+                // Find the small code range within bound_str
+                std::vector<uint32_t> keep_codes;
+                if (desc) {
+                    for (uint32_t c = dv.dsv.dict_entries - 1u; c >= 1u; --c) {
+                        if (skip_empty && c == dv.dsv.empty_code) continue;
+                        uint32_t sl = 0u;
+                        const uint8_t *sp = dv.dsv.DictData(c, sl);
+                        if (has_bound &&
+                            CompareBytesLex(sp, sl,
+                                            reinterpret_cast<const uint8_t *>(bound_str.data()),
+                                            static_cast<uint32_t>(bound_str.size())) < 0) {
+                            break;
+                        }
+                        keep_codes.push_back(c);
+                        if (c == 1u) break;
+                    }
+                } else {
+                    for (uint32_t c = 1u; c < dv.dsv.dict_entries; ++c) {
+                        if (skip_empty && c == dv.dsv.empty_code) continue;
+                        uint32_t sl = 0u;
+                        const uint8_t *sp = dv.dsv.DictData(c, sl);
+                        if (has_bound &&
+                            CompareBytesLex(sp, sl,
+                                            reinterpret_cast<const uint8_t *>(bound_str.data()),
+                                            static_cast<uint32_t>(bound_str.size())) > 0) {
+                            break;
+                        }
+                        keep_codes.push_back(c);
+                    }
+                }
+                if (keep_codes.empty()) return;
+                uint32_t cmin = keep_codes[0], cmax = keep_codes[0];
+                for (size_t i = 1u; i < keep_codes.size(); ++i) {
+                    if (keep_codes[i] < cmin) cmin = keep_codes[i];
+                    if (keep_codes[i] > cmax) cmax = keep_codes[i];
+                }
+                std::vector<uint64_t> counts(static_cast<size_t>(cmax - cmin + 1u), 0ULL);
+                for (uint32_t r = 0u; r < cd.row_count; ++r) {
+                    const uint32_t c = dv.dsv.RowCode(r);
+                    if (c >= cmin && c <= cmax) counts[c - cmin] += 1ULL;
+                }
+                for (size_t i = 0u; i < keep_codes.size(); ++i) {
+                    const uint32_t c = keep_codes[i];
+                    const uint64_t cnt = counts[c - cmin];
+                    if (cnt == 0ULL) continue;
+                    uint32_t sl = 0u;
+                    const uint8_t *sp = dv.dsv.DictData(c, sl);
+                    rg_mults[si].push_back(
+                        StrMult{std::string(reinterpret_cast<const char *>(sp), sl), cnt});
+                }
+            } else {
+                std::unordered_map<std::string, uint64_t> lmap;
+                for (uint32_t r = 0u; r < cd.row_count; ++r) {
+                    const uint8_t *sp = nullptr;
+                    uint32_t sl = 0u;
+                    if (!dv.RowStr(r, sp, sl)) continue;
+                    if (skip_empty && sl == 0u) continue;
+                    if (has_bound) {
+                        const int cmp = CompareBytesLex(
+                            sp, sl, reinterpret_cast<const uint8_t *>(bound_str.data()),
+                            static_cast<uint32_t>(bound_str.size()));
+                        if (desc ? (cmp < 0) : (cmp > 0)) continue;
+                    }
+                    lmap[std::string(reinterpret_cast<const char *>(sp), sl)] += 1ULL;
+                }
+                for (auto it = lmap.begin(); it != lmap.end(); ++it) {
+                    rg_mults[si].push_back(StrMult{it->first, it->second});
+                }
+            }
+        });
+        if (failed.load(std::memory_order_acquire)) return false;
+
+        std::unordered_map<std::string, uint64_t> merged_mult;
+        for (size_t si = 0u; si < rg_mults.size(); ++si) {
+            for (size_t i = 0u; i < rg_mults[si].size(); ++i) {
+                merged_mult[rg_mults[si][i].s] += rg_mults[si][i].cnt;
+            }
+        }
+        std::vector<StrMult> sorted;
+        sorted.reserve(merged_mult.size());
+        for (auto it = merged_mult.begin(); it != merged_mult.end(); ++it) {
+            sorted.push_back(StrMult{it->first, it->second});
+        }
+        std::sort(sorted.begin(), sorted.end(),
+                  [&](const StrMult &a, const StrMult &b) { return str_better(a.s, b.s); });
+
+        // Expand exact [off .. off + lim) including NULLs in exact position
+        std::vector<Value> out_vals;
+        out_vals.reserve(lim);
+        uint64_t seen = 0ULL;
+        auto push_nulls = [&]() {
+            if (skip_empty || total_nulls == 0ULL) return;
+            if (seen + total_nulls <= off) {
+                seen += total_nulls;
+                return;
+            }
+            const uint64_t start_k = (off > seen) ? (off - seen) : 0ULL;
+            const uint64_t avail = total_nulls - start_k;
+            const uint64_t take = std::min<uint64_t>(avail, lim - out_vals.size());
+            for (uint64_t t = 0ULL; t < take; ++t) out_vals.push_back(Value(plan.types[0]));
+            seen += total_nulls;
+        };
+        if (nulls_first) push_nulls();
+        for (size_t i = 0u; i < sorted.size() && out_vals.size() < lim; ++i) {
+            const uint64_t cnt = sorted[i].cnt;
+            if (seen + cnt <= off) {
+                seen += cnt;
+                continue;
+            }
+            const uint64_t start_k = (off > seen) ? (off - seen) : 0ULL;
+            const uint64_t avail = cnt - start_k;
+            const uint64_t take = std::min<uint64_t>(avail, lim - out_vals.size());
+            const Value v(sorted[i].s);
+            for (uint64_t t = 0ULL; t < take; ++t) out_vals.push_back(v);
+            seen += cnt;
+        }
+        if (!nulls_first && out_vals.size() < lim) push_nulls();
+
+        chunk.SetCardinality(out_vals.size());
+        for (idx_t r = 0u; r < out_vals.size(); ++r) chunk.SetValue(0, r, out_vals[r]);
+        return true;
+    }
+
+    // General multi-column projection: collect exact winning (is_null, str, rid) and late-fetch
+    struct StrRow {
+        bool is_null = false;
+        std::string s;
+        uint64_t rid = 0ULL;
+    };
+    auto row_better = [&](const StrRow &a, const StrRow &b) -> bool {
+        if (a.is_null != b.is_null) return nulls_first ? a.is_null : !a.is_null;
+        if (!a.is_null) {
+            const int c = CompareBytesLex(reinterpret_cast<const uint8_t *>(a.s.data()),
+                                          static_cast<uint32_t>(a.s.size()),
+                                          reinterpret_cast<const uint8_t *>(b.s.data()),
+                                          static_cast<uint32_t>(b.s.size()));
+            if (c != 0) return desc ? (c > 0) : (c < 0);
+        }
+        return a.rid < b.rid;
+    };
+
+    std::vector<std::vector<StrRow>> rg_rows(surv_rgs.size());
+    TzdbCpuPool::Instance().ParallelFor(surv_rgs.size(), [&](size_t si) {
+        if (failed.load(std::memory_order_acquire)) return;
+        const uint32_t rg = surv_rgs[si];
+        const TzdbChunkDesc &cd = tz.chunk(col_idx, rg);
+        DecodedVarcharRg dv;
+        std::string lerr;
+        if (!OpenVarcharRgInner(tz, col_idx, rg, surv_inners[si], true, dv, lerr)) {
+            failed.store(true, std::memory_order_release);
+            return;
+        }
+        std::vector<StrRow> heap;
+        heap.reserve(K + 1u);
+        const uint64_t rbase = tz.row_start(rg);
+        for (uint32_t r = 0u; r < cd.row_count; ++r) {
+            const uint8_t *sp = nullptr;
+            uint32_t sl = 0u;
+            const bool valid = dv.RowStr(r, sp, sl);
+            if (!valid) {
+                if (skip_empty) continue;
+            } else {
+                if (skip_empty && sl == 0u) continue;
+                if (has_bound) {
+                    const int cmp = CompareBytesLex(
+                        sp, sl, reinterpret_cast<const uint8_t *>(bound_str.data()),
+                        static_cast<uint32_t>(bound_str.size()));
+                    if (desc ? (cmp < 0) : (cmp > 0)) continue;
+                }
+            }
+            StrRow sr;
+            sr.is_null = !valid;
+            if (valid) sr.s.assign(reinterpret_cast<const char *>(sp), sl);
+            sr.rid = rbase + r;
+            if (heap.size() < K) {
+                heap.push_back(std::move(sr));
+                std::push_heap(heap.begin(), heap.end(), row_better);
+            } else if (row_better(sr, heap.front())) {
+                std::pop_heap(heap.begin(), heap.end(), row_better);
+                heap.back() = std::move(sr);
+                std::push_heap(heap.begin(), heap.end(), row_better);
+            }
+        }
+        rg_rows[si] = std::move(heap);
+    });
+    if (failed.load(std::memory_order_acquire)) return false;
+
+    std::vector<StrRow> merged;
+    for (size_t si = 0u; si < rg_rows.size(); ++si) {
+        for (size_t i = 0u; i < rg_rows[si].size(); ++i) merged.push_back(std::move(rg_rows[si][i]));
+    }
+    if (merged.size() > K) {
+        std::partial_sort(merged.begin(), merged.begin() + K, merged.end(), row_better);
+        merged.resize(K);
+    } else {
+        std::sort(merged.begin(), merged.end(), row_better);
+    }
+    if (merged.size() <= off) {
+        chunk.SetCardinality(0);
+        return true;
+    }
+    const size_t emit_n = std::min<size_t>(lim, merged.size() - off);
+    std::vector<uint64_t> win_rids;
+    win_rids.reserve(emit_n);
+    for (size_t i = 0u; i < emit_n; ++i) win_rids.push_back(merged[off + i].rid);
+    return TqexFetchTzdbRowsFast(context.client, tz, win_rids, out_cids, plan.types, chunk, err);
+}
+
+} // namespace
+
+// ============================================================================
+// Public Entry Points
+// ============================================================================
+
+bool IsSmallTzdbCpuPlanEligible(ClientContext &context, const NativePlan &plan,
+                                TqexExecutionMode mode) {
+    if (!CpuFastPathEnabled()) return false;
+    // Only route in AUTO mode (explicit TQEX_GPU / TQEX_HYBRID / forced-variant / CPU-LibTorch
+    // tests keep their exact existing execution paths).
+    if (mode != TqexExecutionMode::AUTO) return false;
+    if (!KernelSelector::ActiveForcedVariantEnv().empty()) return false;
+    if (NormalizeTqexDevice(GetTqexDevice(context)) == "cpu") return false;
+    if (GetTqexFusionPolicy(context) == TqexFusionPolicy::REQUIRED ||
+        plan.cuda_graph_policy == TqexFusionPolicy::REQUIRED ||
+        plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED) {
+        return false;
+    }
+
+    DuckTableEntry *dt = nullptr;
+    std::shared_ptr<TzdbTableHandle> tz;
+    if (!ResolveTzdbTable(context, plan, dt, tz)) return false;
+
+    uint64_t work_bytes = 0ULL;
+    if (IsShape1UngroupedEligible(context, *dt, *tz, plan, work_bytes)) {
+        if (CpuFastPathTraceEnabled()) {
+            std::fprintf(stderr, "TQEX_TZDB_CPU_TRACE eligible=1 shape=1_ungrouped work_bytes=%llu\n",
+                         static_cast<unsigned long long>(work_bytes));
+        }
+        return true;
+    }
+    if (plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN) {
+        CpuGroupedPlanInfo ginfo;
+        RowGroupPruneResult gpr;
+        if (AnalyzeShape2Grouped(context, *dt, *tz, plan, ginfo, gpr)) {
+            if (CpuFastPathTraceEnabled()) {
+                std::fprintf(stderr,
+                             "TQEX_TZDB_CPU_TRACE eligible=1 shape=2_grouped surv_rgs=%zu surv_rows=%llu\n",
+                             gpr.surviving.size(),
+                             static_cast<unsigned long long>(gpr.surviving_rows));
+            }
+            return true;
+        }
+    }
+    if (IsShape3FilteredEligible(context, *dt, *tz, plan)) {
+        if (CpuFastPathTraceEnabled()) {
+            std::fprintf(stderr, "TQEX_TZDB_CPU_TRACE eligible=1 shape=3_filtered\n");
+        }
+        return true;
+    }
+    if (IsShape4FixedTopKEligible(context, *dt, *tz, plan)) {
+        if (CpuFastPathTraceEnabled()) {
+            std::fprintf(stderr, "TQEX_TZDB_CPU_TRACE eligible=1 shape=4_fixed_topk\n");
+        }
+        return true;
+    }
+    if (IsShape5VarcharTopKEligible(context, *dt, *tz, plan)) {
+        if (CpuFastPathTraceEnabled()) {
+            std::fprintf(stderr, "TQEX_TZDB_CPU_TRACE eligible=1 shape=5_varchar_topk\n");
+        }
+        return true;
+    }
+    return false;
+}
+
+bool TryExecuteSmallTzdbOnCpu(ExecutionContext &context, const NativePlan &plan,
+                              DataChunk &chunk, exec_detail::TqexExecutionSourceState &state,
+                              SourceResultType &out_result) {
+    out_result = SourceResultType::FINISHED;
+    if (!plan.cpu_small_tzdb_eligible) return false;
+
+    DuckTableEntry *dt = nullptr;
+    std::shared_ptr<TzdbTableHandle> tz;
+    if (!ResolveTzdbTable(context.client, plan, dt, tz)) return false;
+
+    if (plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN ||
+        plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN) {
+        if (state.emitted) {
+            chunk.SetCardinality(0);
+            out_result = SourceResultType::FINISHED;
+            return true;
+        }
+        state.emitted = true;
+        out_result = SourceResultType::FINISHED;
+        return ExecuteShape1Ungrouped(context, *dt, *tz, plan, chunk, state);
+    }
+    if (plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN) {
+        return ExecuteShape2Grouped(context, *dt, *tz, plan, chunk, state, out_result);
+    }
+    if (plan.kind == NativePlanKind::FILTERED_SCAN) {
+        return ExecuteShape3Filtered(context, *dt, *tz, plan, chunk, state, out_result);
+    }
+    if (plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN) {
+        if (state.emitted) {
+            chunk.SetCardinality(0);
+            out_result = SourceResultType::FINISHED;
+            return true;
+        }
+        state.emitted = true;
+        out_result = SourceResultType::FINISHED;
+        if (!plan.ordered_sort_keys.empty() &&
+            plan.ordered_sort_keys[0].type.id() == LogicalTypeId::VARCHAR) {
+            return ExecuteShape5VarcharTopK(context, *dt, *tz, plan, chunk, state);
+        }
+        return ExecuteShape4FixedTopK(context, *dt, *tz, plan, chunk, state);
+    }
+    return false;
+}
+
+#else // !TQEX_PACKED_VARCHAR_130
+
+bool IsSmallTzdbCpuPlanEligible(ClientContext &, const NativePlan &, TqexExecutionMode) {
+    return false;
+}
+
+bool TryExecuteSmallTzdbOnCpu(ExecutionContext &, const NativePlan &, DataChunk &,
+                              exec_detail::TqexExecutionSourceState &, SourceResultType &) {
+    return false;
+}
+
+#endif // TQEX_PACKED_VARCHAR_130
+
+} // namespace tqex
+} // namespace duckdb

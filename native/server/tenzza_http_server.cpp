@@ -142,6 +142,14 @@ std::string DetectRuntimeMode() {
     return "FAST_ONLY";
 }
 
+bool HasGpuDeviceNode() {
+    // Fast zero-driver device-node check (~0.003 ms, avoids dlopen + CUDA/ROCm HSA init on startup).
+    for (const char *dev : {"/dev/kfd", "/dev/nvidiactl", "/dev/nvidia0", "/dev/dxg"}) {
+        if (::access(dev, F_OK) == 0) return true;
+    }
+    return false;
+}
+
 bool DetectGpuAvailable() {
     for (const char *name : {"libcuda.so.1", "libcuda.so"}) {
         if (void *h = ::dlopen(name, RTLD_LAZY | RTLD_LOCAL)) {
@@ -203,12 +211,17 @@ fs::path FindFastGpuLibrary() {
     return {};
 }
 
-void *WarmFastGpuRuntime(const std::string &device) {
+void ConfigureFastGpuEnvOnly() {
     const fs::path lib = FindFastGpuLibrary();
     if (!lib.empty()) {
         const std::string libtorch_sibling = (lib.parent_path() / "libtqex_libtorch.so").string();
         ::setenv("TQEX_LIBTORCH_LIBRARY", libtorch_sibling.c_str(), 0);
     }
+}
+
+void *WarmFastGpuRuntime(const std::string &device) {
+    ConfigureFastGpuEnvOnly();
+    const fs::path lib = FindFastGpuLibrary();
     int dev_idx = (device.rfind("cuda:", 0) == 0) ? ParseIntBounded(device.substr(5), -1, 0, 128)
                 : (device == "auto" && DetectGpuAvailable() ? 0 : -1);
     if (dev_idx < 0 || lib.empty()) return nullptr;
@@ -498,7 +511,15 @@ struct QueryResult {
 class DatabasePool {
 public:
     explicit DatabasePool(ServerConfig cfg) : cfg_(std::move(cfg)) {
-        if (cfg_.mode != "duckdb" && cfg_.device != "cpu") fast_gpu_handle_ = WarmFastGpuRuntime(cfg_.device);
+        if (cfg_.mode != "duckdb" && cfg_.device != "cpu") {
+            if (ParseBoolFlag(GetEnvFirst({"BENCH_TQEX_EAGER_WARMUP", "TENZZA_EAGER_GPU_WARMUP"}), false)) {
+                fast_gpu_handle_ = WarmFastGpuRuntime(cfg_.device);
+            } else {
+                // Keep startup fast and strictly on-demand: only locate sibling library env path;
+                // GPU runtime initializes lazily on the first query that actually uses the GPU.
+                ConfigureFastGpuEnvOnly();
+            }
+        }
     }
     ~DatabasePool() { Close(); }
     DatabasePool(const DatabasePool &) = delete;
@@ -703,21 +724,21 @@ public:
         closed_.store(true, std::memory_order_release);
         { std::lock_guard<std::mutex> plk(pool_mu_); idle_conns_.clear(); }
         db_.reset();
+        db_is_view_catalog_checked_.store(false, std::memory_order_release);
         db_open_.store(false, std::memory_order_release);
     }
 
 private:
     static void ConfigureSession(duckdb::Connection &conn, const std::string &mode,
                                  const std::string &device, bool req_native) {
-        const std::string stmts[4] = {
-            "SET tqex_execution_mode='" + SqlQuote(mode) + "'",
-            "SET tqex_device='" + SqlQuote(device) + "'",
-            std::string("SET tqex_required=") + (req_native ? "true" : "false"),
-            "SET tqex_expression_fusion='auto'",
-        };
-        for (const auto &s : stmts) {
-            auto r = conn.Query(s);
-            if (!r || r->HasError()) throw std::runtime_error("failed session option: " + (r ? r->GetError() : "null"));
+        const std::string batch =
+            "SET tqex_execution_mode='" + SqlQuote(mode) + "'; "
+            "SET tqex_device='" + SqlQuote(device) + "'; "
+            "SET tqex_required=" + std::string(req_native ? "true" : "false") + "; "
+            "SET tqex_expression_fusion='auto';";
+        auto r = conn.Query(batch);
+        if (!r || r->HasError()) {
+            throw std::runtime_error("failed session options: " + (r ? r->GetError() : "null"));
         }
     }
 
@@ -749,8 +770,26 @@ private:
     }
 
     bool IsViewCatalog() {
-        if (!db_open_.load(std::memory_order_acquire)) { try { EnsureOpen(); } catch (...) { return false; } }
-        return db_is_view_catalog_.load(std::memory_order_acquire);
+        if (db_is_view_catalog_checked_.load(std::memory_order_acquire)) {
+            return db_is_view_catalog_.load(std::memory_order_acquire);
+        }
+        if (cfg_.db_path == ":memory:") {
+            db_is_view_catalog_.store(false, std::memory_order_release);
+            db_is_view_catalog_checked_.store(true, std::memory_order_release);
+            return false;
+        }
+        try {
+            auto conn = AcquireConnection();
+            bool is_view = false;
+            try { is_view = DetectViewCatalog(*conn); }
+            catch (...) { ReleaseConnection(std::move(conn), false); return false; }
+            ReleaseConnection(std::move(conn), true);
+            db_is_view_catalog_.store(is_view, std::memory_order_release);
+            db_is_view_catalog_checked_.store(true, std::memory_order_release);
+            return is_view;
+        } catch (...) {
+            return false;
+        }
     }
 
     void OpenWithDevice(const std::string &chosen_device, const fs::path &ext_path) {
@@ -768,15 +807,21 @@ private:
         const char *open_path = (cfg_.db_path == ":memory:") ? nullptr : cfg_.db_path.c_str();
         auto db = std::make_unique<duckdb::DuckDB>(open_path, &db_cfg);
         auto primary = std::make_unique<duckdb::Connection>(*db);
-        (void)primary->Query("SET tqex_execution_mode='duckdb'");
-        db_is_view_catalog_.store(cfg_.db_path != ":memory:" ? DetectViewCatalog(*primary) : false, std::memory_order_release);
         bool loaded_ext = false;
-        if (!ext_path.empty()) {
-            auto r = primary->Query("LOAD '" + SqlQuote(ext_path.string()) + "'");
-            if (!r || r->HasError()) throw std::runtime_error("failed loading extension: " + (r ? r->GetError() : "null"));
+        // Fast path: libduckdb.so statically links tqex_planner; configure directly without redundant LOAD.
+        try {
             ConfigureSession(*primary, cfg_.mode, chosen_device, cfg_.require_native);
             loaded_ext = true;
-        } else if (cfg_.mode != "duckdb") throw std::runtime_error("tqex_planner.duckdb_extension not found");
+        } catch (...) {
+            if (!ext_path.empty()) {
+                auto r = primary->Query("LOAD '" + SqlQuote(ext_path.string()) + "'");
+                if (!r || r->HasError()) throw std::runtime_error("failed loading extension: " + (r ? r->GetError() : "null"));
+                ConfigureSession(*primary, cfg_.mode, chosen_device, cfg_.require_native);
+                loaded_ext = true;
+            } else if (cfg_.mode != "duckdb") {
+                throw std::runtime_error("tqex_planner.duckdb_extension not found");
+            }
+        }
         {
             auto ping = primary->Query("SELECT 1");
             if (!ping || ping->HasError()) {
@@ -784,20 +829,22 @@ private:
             }
             while (auto ch = ping->Fetch()) { (void)ch; }
         }
-        if (loaded_ext && cfg_.mode != "duckdb" && chosen_device != "cpu") {
+        if (loaded_ext && cfg_.mode != "duckdb" && chosen_device != "cpu" &&
+            ParseBoolFlag(GetEnvFirst({"BENCH_TQEX_EAGER_WARMUP", "TENZZA_EAGER_GPU_WARMUP"}), false)) {
             try {
                 auto warm = primary->Query("SELECT tqex_warmup_runtime()");
                 if (warm && !warm->HasError()) {
                     while (auto ch = warm->Fetch()) { (void)ch; }
                 }
             } catch (...) {
-                // Best-effort GPU runtime pre-warm; never fail /health on CPU-only or older builds.
+                // Best-effort GPU runtime pre-warm when explicitly requested via env.
             }
         }
         extension_loaded_ = loaded_ext;
         { std::lock_guard<std::mutex> mlk(meta_mu_); active_device_ = chosen_device; }
         db_ = std::move(db);
         { std::lock_guard<std::mutex> plk(pool_mu_); idle_conns_.push_back(std::move(primary)); }
+        db_is_view_catalog_checked_.store(false, std::memory_order_release);
         db_open_.store(true, std::memory_order_release);
     }
 
@@ -852,7 +899,7 @@ private:
     mutable std::mutex meta_mu_;
     std::string active_device_;
     bool extension_loaded_ = false;
-    std::atomic<bool> db_open_{false}, db_is_view_catalog_{false}, closed_{false};
+    std::atomic<bool> db_open_{false}, db_is_view_catalog_{false}, db_is_view_catalog_checked_{false}, closed_{false};
     std::atomic<int> active_conns_{0};
     std::mutex init_mu_, conn_create_mu_, pool_mu_;
     std::unique_ptr<duckdb::DuckDB> db_;
@@ -1238,7 +1285,7 @@ ServerConfig LoadServerConfig() {
     cfg.mode = ToLowerAscii(Trim(GetEnvFirst({"BENCH_TQEX_MODE", "TENZZA_SERVER_MODE"}, "auto")));
     if (const std::string dev = Trim(GetEnvFirst({"BENCH_TQEX_DEVICE", "TENZZA_SERVER_DEVICE"})); !dev.empty()) {
         cfg.explicit_device = true; cfg.device = ToLowerAscii(dev);
-    } else cfg.device = DetectGpuAvailable() ? "cuda:0" : "cpu";
+    } else cfg.device = HasGpuDeviceNode() ? "cuda:0" : "cpu";
     cfg.require_native = ParseBoolFlag(GetEnvFirst({"TENZZA_REQUIRE_NATIVE", "BENCH_TQEX_REQUIRE_NATIVE"}), false);
     cfg.read_only = ParseBoolFlag(GetEnvFirst({"BENCH_TQEX_READ_ONLY", "TENZZA_SERVER_READ_ONLY"}, "1"), true);
     cfg.threads = ParseIntBounded(GetEnvFirst({"BENCH_TQEX_THREADS", "TENZZA_SERVER_THREADS"}, "8"), 8, kMinCpuThreads, kMaxCpuThreads);
@@ -1261,6 +1308,7 @@ ServerConfig LoadServerConfig() {
 int main() {
     using namespace tenzza_server;
     ::signal(SIGPIPE, SIG_IGN);
+    ::signal(SIGHUP, SIG_IGN);
     if (::pipe(g_wakeup_pipe) == 0) {
         for (int fd : g_wakeup_pipe) {
             if (const int fl = ::fcntl(fd, F_GETFL, 0); fl >= 0) (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);

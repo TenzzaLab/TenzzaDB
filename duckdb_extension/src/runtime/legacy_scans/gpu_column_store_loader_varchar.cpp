@@ -33,6 +33,7 @@ namespace {
 struct TzdbVarcharStreamWaveCtx {
     const TzdbTableHandle *tz;
     uint32_t cidx;
+    PreReadTzdbWaveCache *pre;
 };
 
 static int TzdbVarcharWaveReadCallback(void *ctx, uint32_t rg_begin, uint32_t rg_end,
@@ -45,8 +46,9 @@ static int TzdbVarcharWaveReadCallback(void *ctx, uint32_t rg_begin, uint32_t rg
     std::vector<uint32_t> cbytes;
     std::string err;
     size_t written = 0u;
-    if (!wctx->tz->ReadColumnWaveIntoPinned(wctx->cidx, rg_begin, rg_end, dst_pinned_4k, dst_cap,
-                                            offs, codecs, cbytes, written, err)) {
+    if (!ServeTzdbWaveFromPreReadOrDisk(*wctx->tz, wctx->cidx, wctx->pre, rg_begin, rg_end,
+                                        dst_pinned_4k, dst_cap, offs, codecs, cbytes, written,
+                                        err)) {
         return -1;
     }
     const uint32_t wn = rg_end - rg_begin;
@@ -63,9 +65,37 @@ static bool UploadTzdbVarcharColumnUnlocked(const TzdbTableHandle &tz,
                                             const tqex_gpu_store::ColKey &key, uint32_t cidx,
                                             uint64_t total_rows,
                                             const tqex_gpu_store::GpuColumnStoreAPI *store) {
+    return UploadTzdbVarcharColumnWithPreReadUnlocked(tz, key, cidx, total_rows, nullptr, store,
+                                                      false);
+}
+
+static const size_t kColdTzdbVarcharPreReadMemBudgetBytes = 192ULL << 20;
+
+} // namespace
+
+bool UploadTzdbVarcharColumnWithPreReadUnlocked(const TzdbTableHandle &tz,
+                                                const tqex_gpu_store::ColKey &key, uint32_t cidx,
+                                                uint64_t total_rows, PreReadTzdbWaveCache *pre,
+                                                const tqex_gpu_store::GpuColumnStoreAPI *store,
+                                                bool allow_fallback) {
     if (!store || (!store->upload_tzdb_varchar_stream && !store->upload_tzdb_varchar_col) ||
         cidx >= tz.num_cols()) {
         return false;
+    }
+    const int32_t recheck = store->has_col(key);
+    if (recheck == tqex_gpu_store::COL_VARCHAR_NATIVE_COMP) {
+        if (pre) pre->Clear();
+        tqex::SetStorageBackend("tzdb");
+        tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz.transport_kind()));
+        tqex::SetStorageColLayout(recheck);
+        return true;
+    }
+    if (allow_fallback && (recheck == tqex_gpu_store::COL_VARCHAR_DICT ||
+                           recheck == tqex_gpu_store::COL_VARCHAR_FLAT ||
+                           recheck == tqex_gpu_store::COL_VARCHAR_COMP)) {
+        if (pre) pre->Clear();
+        tqex::SetStorageColLayout(recheck);
+        return true;
     }
     const uint32_t num_rgs = tz.rg_count();
     if (num_rgs == 0u || tz.total_rows() != total_rows) {
@@ -85,7 +115,7 @@ static bool UploadTzdbVarcharColumnUnlocked(const TzdbTableHandle &tz,
     }
     int rc = -1;
     if (store->upload_tzdb_varchar_stream) {
-        TzdbVarcharStreamWaveCtx wctx{&tz, cidx};
+        TzdbVarcharStreamWaveCtx wctx{&tz, cidx, pre};
         rc = store->upload_tzdb_varchar_stream(key, descs.data(), num_rgs, total_rows,
                                                any_null ? 1 : 0, TzdbVarcharWaveReadCallback,
                                                &wctx);
@@ -109,6 +139,7 @@ static bool UploadTzdbVarcharColumnUnlocked(const TzdbTableHandle &tz,
             key, descs.data(), num_rgs, raw_buf.empty() ? nullptr : raw_buf.data(), raw_buf.size(),
             total_rows, any_null ? 1 : 0);
     }
+    if (pre) pre->Clear();
     if (rc != 0) {
         return false;
     }
@@ -119,7 +150,94 @@ static bool UploadTzdbVarcharColumnUnlocked(const TzdbTableHandle &tz,
     return true;
 }
 
-} // namespace
+bool EnsureGpuTzdbVarcharNativeCompColumn(const TzdbTableHandle &tz, uint64_t table_hash,
+                                          uint32_t cidx,
+                                          const tqex_gpu_store::GpuColumnStoreAPI *store);
+
+bool EnsureGpuTzdbVarcharNativeCompColumnLazyStore(const TzdbTableHandle &tz, uint64_t table_hash,
+                                                   uint32_t cidx) {
+    const uint64_t total_rows = tz.total_rows();
+    if (!TqexGpuStoreEnabled() || total_rows == 0ULL || total_rows > (1ULL << 30) ||
+        cidx >= tz.num_cols()) {
+        return false;
+    }
+    if (NativeAggregateBackend::IsFastScanReadyNow()) {
+        const auto *store = NativeAggregateBackend::FastGpuColumnStoreAPI();
+        return EnsureGpuTzdbVarcharNativeCompColumn(tz, table_hash, cidx, store);
+    }
+    if (!NativeAggregateBackend::HasFastGpuDeviceNode()) {
+        return false;
+    }
+    if (tz.rg_count() == 0u || tz.col_schema(cidx).logical_type != TZDB_TYPE_VARCHAR) {
+        return false;
+    }
+
+    // Strictly in-query bounded streaming overlap: pre-read prefix waves while GPU initializes,
+    // stopping the instant GPU init completes, then feed into upload_tzdb_varchar_stream!
+    NativeAggregateBackend::KickoffAsyncWarmFastScan(0);
+    PreReadTzdbWaveCache pre;
+    PreReadTzdbColumnWavesWhileGpuInit(tz, cidx, total_rows,
+                                       kColdTzdbVarcharPreReadMemBudgetBytes, pre);
+
+    const auto *store = NativeAggregateBackend::FastGpuColumnStoreAPI();
+    if (!store) {
+        return false;
+    }
+    const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0u};
+    const int32_t cur = store->has_col(key);
+    if (cur == tqex_gpu_store::COL_VARCHAR_NATIVE_COMP) {
+        tqex::SetStorageBackend("tzdb");
+        tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz.transport_kind()));
+        tqex::SetStorageColLayout(cur);
+        return true;
+    }
+    tqex::ScopedGpuUploadStripes stripe_lock(table_hash, cidx);
+    return UploadTzdbVarcharColumnWithPreReadUnlocked(tz, key, cidx, total_rows, &pre, store,
+                                                      false);
+}
+
+bool PrefetchTzdbVarcharColumnAndWaitGpu(const TzdbTableHandle &tz, uint64_t table_hash,
+                                         uint32_t cidx,
+                                         const tqex_gpu_store::GpuColumnStoreAPI **out_store) {
+    if (out_store) {
+        *out_store = nullptr;
+    }
+    const bool ok = EnsureGpuTzdbVarcharNativeCompColumnLazyStore(tz, table_hash, cidx);
+    if (ok && out_store) {
+        *out_store = NativeAggregateBackend::FastGpuColumnStoreAPI();
+    }
+    return ok;
+}
+
+bool EnsureGpuTzdbVarcharNativeCompColumn(const TzdbTableHandle &tz, uint64_t table_hash,
+                                          uint32_t cidx,
+                                          const tqex_gpu_store::GpuColumnStoreAPI *store) {
+    if (!store) {
+        return EnsureGpuTzdbVarcharNativeCompColumnLazyStore(tz, table_hash, cidx);
+    }
+    const uint64_t total_rows = tz.total_rows();
+    if (!TqexGpuStoreEnabled() || total_rows == 0ULL || total_rows > (1ULL << 30) ||
+        cidx >= tz.num_cols()) {
+        return false;
+    }
+    const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0u};
+    const int32_t cur = store->has_col(key);
+    if (cur == tqex_gpu_store::COL_VARCHAR_NATIVE_COMP) {
+        tqex::SetStorageBackend("tzdb");
+        tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz.transport_kind()));
+        tqex::SetStorageColLayout(cur);
+        return true;
+    }
+    tqex::ScopedGpuUploadStripes stripe_lock(table_hash, cidx);
+    const int32_t recheck = store->has_col(key);
+    if (recheck == tqex_gpu_store::COL_VARCHAR_NATIVE_COMP) {
+        tqex::SetStorageBackend("tzdb");
+        tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz.transport_kind()));
+        tqex::SetStorageColLayout(recheck);
+        return true;
+    }
+    return UploadTzdbVarcharColumnUnlocked(tz, key, cidx, total_rows, store);
+}
 
 bool EnsureGpuVarcharColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt, uint64_t th,
                                            uint64_t total_rows, StorageIndex col_idx,
@@ -1097,13 +1215,30 @@ bool EnsureGpuVarcharNativeCompColumn(ClientContext &ctx, DuckTableEntry &dt,
                                              StorageIndex col_idx,
                                              const tqex_gpu_store::GpuColumnStoreAPI *store,
                                              bool allow_fallback) {
-    if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
+    if (!TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
         return false;
     }
     if (total_rows == 0 || total_rows > (1ULL << 30)) {
         return false;
     }
     const uint32_t cidx = static_cast<uint32_t>(col_idx.GetPrimaryIndex());
+    if (!store) {
+        if (!NativeAggregateBackend::IsFastScanReadyNow()) {
+            if (!NativeAggregateBackend::HasFastGpuDeviceNode()) {
+                return false;
+            }
+            if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt)) {
+                if (tz->total_rows() == total_rows) {
+                    return EnsureGpuTzdbVarcharNativeCompColumnLazyStore(*tz, table_hash, cidx);
+                }
+            }
+            NativeAggregateBackend::KickoffAsyncWarmFastScan(0);
+        }
+        store = NativeAggregateBackend::FastGpuColumnStoreAPI();
+        if (!store) {
+            return false;
+        }
+    }
     const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0};
     const int32_t cur = store->has_col(key);
     if (cur == tqex_gpu_store::COL_VARCHAR_NATIVE_COMP) {
@@ -1127,7 +1262,7 @@ bool EnsureGpuVarcharNativeCompColumn(ClientContext &ctx, DuckTableEntry &dt,
                                              StorageIndex col_idx,
                                              const tqex_gpu_store::GpuColumnStoreAPI *store,
                                              bool allow_fallback) {
-    if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
+    if (!TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
         return false;
     }
     const uint64_t total_rows = TqexGetTableTotalRows(ctx, dt);
@@ -1167,11 +1302,122 @@ bool EnsureGpuVarcharNativeCompColumns(ClientContext &ctx, DuckTableEntry &dt,
     if (cols.empty()) {
         return true;
     }
-    if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
+    if (!TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
         return false;
     }
     if (total_rows == 0 || total_rows > (1ULL << 30)) {
         return false;
+    }
+
+    if (!store) {
+        if (!NativeAggregateBackend::IsFastScanReadyNow()) {
+            if (!NativeAggregateBackend::HasFastGpuDeviceNode()) {
+                return false;
+            }
+            if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt)) {
+                if (tz->total_rows() == total_rows) {
+                    std::vector<StorageIndex> uniq_cols;
+                    std::vector<uint32_t> uniq_cidxs;
+                    std::unordered_set<uint32_t> seen_u;
+                    uniq_cols.reserve(cols.size());
+                    uniq_cidxs.reserve(cols.size());
+                    for (size_t i = 0; i < cols.size(); ++i) {
+                        const uint32_t cidx = static_cast<uint32_t>(cols[i].GetPrimaryIndex());
+                        if (seen_u.insert(cidx).second) {
+                            uniq_cols.push_back(cols[i]);
+                            uniq_cidxs.push_back(cidx);
+                        }
+                    }
+                    if (uniq_cols.size() == 1u) {
+                        return EnsureGpuTzdbVarcharNativeCompColumnLazyStore(*tz, table_hash,
+                                                                             uniq_cidxs[0]);
+                    }
+                    NativeAggregateBackend::KickoffAsyncWarmFastScan(0);
+                    std::vector<PreReadTzdbWaveCache> pre_cols(uniq_cols.size());
+                    uint64_t total_comp_bytes = 0ULL;
+                    for (size_t i = 0; i < uniq_cidxs.size(); ++i) {
+                        total_comp_bytes += tz->ColumnCompressedBytes(uniq_cidxs[i]);
+                    }
+                    // When loading multiple multi-hundred-MiB VARCHAR columns concurrently,
+                    // parallel upload_tzdb_varchar_stream already saturates NVMe/PCIe/Zstd;
+                    // skip unpinned pre-read slab copies to avoid extra host copy overhead.
+                    if (total_comp_bytes <= (1536ULL << 20)) {
+                        size_t pre_bytes = 0u;
+                        for (size_t i = 0; i < uniq_cols.size(); ++i) {
+                            if (NativeAggregateBackend::IsFastScanReadyNow() ||
+                                pre_bytes >= kColdTzdbVarcharPreReadMemBudgetBytes) {
+                                break;
+                            }
+                            PreReadTzdbColumnWavesWhileGpuInit(
+                                *tz, uniq_cidxs[i], total_rows,
+                                kColdTzdbVarcharPreReadMemBudgetBytes - pre_bytes, pre_cols[i]);
+                            pre_bytes += pre_cols[i].total_bytes;
+                        }
+                    }
+                    store = NativeAggregateBackend::FastGpuColumnStoreAPI();
+                    if (!store) {
+                        return false;
+                    }
+                    tqex::ScopedGpuUploadStripes stripe_lock(table_hash, uniq_cidxs);
+                    const size_t num_workers = std::min<size_t>(4u, uniq_cols.size());
+                    std::atomic<size_t> next_idx(0u);
+                    std::atomic<bool> failed(false);
+                    tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
+                    auto cold_worker = [&]() {
+                        tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
+                        try {
+                            for (;;) {
+                                if (failed.load(std::memory_order_relaxed)) {
+                                    return;
+                                }
+                                const size_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
+                                if (idx >= uniq_cols.size()) {
+                                    return;
+                                }
+                                const uint32_t cidx = uniq_cidxs[idx];
+                                const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0u};
+                                const bool ok = UploadTzdbVarcharColumnWithPreReadUnlocked(
+                                    *tz, key, cidx, total_rows,
+                                    pre_cols[idx].pre_end_rg > 0u ? &pre_cols[idx] : nullptr,
+                                    store, allow_fallback);
+                                if (!ok) {
+                                    failed.store(true, std::memory_order_release);
+                                    return;
+                                }
+                            }
+                        } catch (...) {
+                            failed.store(true, std::memory_order_release);
+                        }
+                    };
+                    vector<std::thread> threads;
+                    try {
+                        for (size_t w = 1u; w < num_workers; ++w) {
+                            threads.emplace_back(cold_worker);
+                        }
+                    } catch (...) {
+                        failed.store(true, std::memory_order_release);
+                        for (size_t w = 0u; w < threads.size(); ++w) {
+                            if (threads[w].joinable()) {
+                                threads[w].join();
+                            }
+                        }
+                        return false;
+                    }
+                    cold_worker();
+                    for (size_t w = 0u; w < threads.size(); ++w) {
+                        if (threads[w].joinable()) {
+                            threads[w].join();
+                        }
+                    }
+                    return !failed.load(std::memory_order_acquire);
+                }
+            }
+            NativeAggregateBackend::KickoffAsyncWarmFastScan(0);
+        }
+        store = NativeAggregateBackend::FastGpuColumnStoreAPI();
+        if (!store) {
+            return false;
+        }
     }
 
     std::vector<StorageIndex> missing;
@@ -1283,7 +1529,7 @@ bool EnsureGpuVarcharNativeCompColumns(ClientContext &ctx, DuckTableEntry &dt,
     if (cols.empty()) {
         return true;
     }
-    if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
+    if (!TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
         return false;
     }
     const uint64_t total_rows = TqexGetTableTotalRows(ctx, dt);
@@ -1459,16 +1705,100 @@ bool EnsureGpuSparseRgVarchar(ClientContext &ctx, const tqex::RowGroupCollection
         if (!rg_view.Collection()) {
             return false;
         }
+        if (!store) {
+            if (!NativeAggregateBackend::IsFastScanReadyNow() &&
+                !NativeAggregateBackend::HasFastGpuDeviceNode()) {
+                return false;
+            }
+            store = NativeAggregateBackend::FastGpuColumnStoreAPI();
+        }
         return EnsureGpuSparseRgVarchar(ctx, *rg_view.Collection(), table_hash, total_rows, col_idx,
                                         surviving, store);
     }
     const TzdbTableHandle &tz = *rg_view.Tzdb();
-    if (!store || !TqexGpuStoreEnabled() || !store->has_sparse_rg ||
-        !store->upload_tzdb_varchar_sparse_rg || total_rows == 0 || total_rows > (1ULL << 30)) {
+    if (!TqexGpuStoreEnabled() || total_rows == 0 || total_rows > (1ULL << 30)) {
         return false;
     }
     const uint32_t cidx = static_cast<uint32_t>(col_idx.GetPrimaryIndex());
     if (cidx >= tz.num_cols() || tz.col_schema(cidx).logical_type != TZDB_TYPE_VARCHAR) {
+        return false;
+    }
+
+    if (!store) {
+        if (!NativeAggregateBackend::IsFastScanReadyNow()) {
+            if (!NativeAggregateBackend::HasFastGpuDeviceNode()) {
+                return false;
+            }
+            std::vector<tqex::RowGroupInfo> cand_rgs;
+            std::vector<uint32_t> cand_rg_ids;
+            std::unordered_set<uint32_t> seen_rgs;
+            cand_rgs.reserve(surviving.size());
+            cand_rg_ids.reserve(surviving.size());
+            for (size_t i = 0; i < surviving.size(); ++i) {
+                const tqex::RowGroupInfo &rg = surviving[i];
+                if (rg.row_count == 0u || !seen_rgs.insert(rg.rg_idx).second) {
+                    continue;
+                }
+                if (rg.rg_idx >= tz.rg_count()) {
+                    return false;
+                }
+                cand_rgs.push_back(rg);
+                cand_rg_ids.push_back(rg.rg_idx);
+            }
+            if (cand_rgs.empty()) {
+                tqex::SetStorageBackend("tzdb");
+                tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz.transport_kind()));
+                tqex::SetStorageColLayout(tqex_gpu_store::COL_VARCHAR_NATIVE_COMP);
+                return true;
+            }
+            NativeAggregateBackend::KickoffAsyncWarmFastScan(0);
+            std::vector<uint8_t> raw_buf;
+            std::vector<uint64_t> chunk_offs;
+            std::vector<uint8_t> chunk_codecs;
+            std::vector<uint32_t> chunk_cbytes;
+            std::string err;
+            if (!tz.ReadColumnChunksForGpu(cidx, cand_rg_ids.data(),
+                                           static_cast<uint32_t>(cand_rg_ids.size()), raw_buf,
+                                           chunk_offs, chunk_codecs, chunk_cbytes, err) ||
+                chunk_offs.size() != cand_rgs.size()) {
+                return false;
+            }
+            store = NativeAggregateBackend::FastGpuColumnStoreAPI();
+            if (!store || !store->has_sparse_rg || !store->upload_tzdb_varchar_sparse_rg) {
+                return false;
+            }
+            tqex::ScopedGpuUploadStripes stripe_lock(table_hash, cidx);
+            const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0u};
+            for (size_t i = 0; i < cand_rgs.size(); ++i) {
+                const tqex::RowGroupInfo &rg = cand_rgs[i];
+                if (store->has_sparse_rg(table_hash, total_rows, cidx, rg.rg_idx) ==
+                    tqex_gpu_store::COL_VARCHAR_NATIVE_COMP) {
+                    continue;
+                }
+                TzdbVarcharDecodeChunkDesc desc;
+                tz.FillGpuVarcharChunkDesc(cidx, rg.rg_idx, desc);
+                desc.compressed_bytes = chunk_cbytes[i];
+                desc.outer_codec = chunk_codecs[i];
+                const uint8_t *rg_src =
+                    (chunk_cbytes[i] > 0u) ? (raw_buf.data() + chunk_offs[i]) : nullptr;
+                const int rc = store->upload_tzdb_varchar_sparse_rg(
+                    key, rg.rg_idx, rg.row_start, rg.row_count, &desc, rg_src,
+                    static_cast<size_t>(chunk_cbytes[i]),
+                    (desc.validity_mode != TZDB_VAL_ALL_VALID) ? 1 : 0);
+                if (rc != 0) {
+                    return false;
+                }
+                tqex::AddStorageRgLoaded(1);
+                tqex::AddStorageCompressedSegsLoaded(1);
+            }
+            tqex::SetStorageBackend("tzdb");
+            tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz.transport_kind()));
+            tqex::SetStorageColLayout(tqex_gpu_store::COL_VARCHAR_NATIVE_COMP);
+            return true;
+        }
+        store = NativeAggregateBackend::FastGpuColumnStoreAPI();
+    }
+    if (!store || !store->has_sparse_rg || !store->upload_tzdb_varchar_sparse_rg) {
         return false;
     }
 
@@ -1557,6 +1887,20 @@ bool EnsureGpuSparseRgVarchar(ClientContext &ctx, const tqex::RowGroupCollection
 
 #else
 
+bool EnsureGpuTzdbVarcharNativeCompColumnLazyStore(const TzdbTableHandle &, uint64_t, uint32_t) {
+    return false;
+}
+bool PrefetchTzdbVarcharColumnAndWaitGpu(const TzdbTableHandle &, uint64_t, uint32_t,
+                                         const tqex_gpu_store::GpuColumnStoreAPI **out_store) {
+    if (out_store) {
+        *out_store = nullptr;
+    }
+    return false;
+}
+bool EnsureGpuTzdbVarcharNativeCompColumn(const TzdbTableHandle &, uint64_t, uint32_t,
+                                          const tqex_gpu_store::GpuColumnStoreAPI *) {
+    return false;
+}
 bool EnsureGpuVarcharColumn(ClientContext &, DuckTableEntry &, StorageIndex, unsigned,
                             const tqex_gpu_store::GpuColumnStoreAPI *) {
     return false;

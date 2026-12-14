@@ -1128,19 +1128,20 @@ bool TryTlDistinctI64Scan(ExecutionContext &ctx, const NativePlan &plan,
     if (total_rows > 0 && !ScanFiltersPushed(plan) && !scan.column_ids.empty() &&
         !scan.column_ids[0].IsVirtualColumn()) {
         auto &table_entry = scan.bind_data->Cast<TableScanBindData>().table;
-        const auto *store = plan.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-        if (store && store->res_distinct_i64 && TqexGpuStoreEnabled() &&
+        const auto *store = NativeAggregateBackend::IsFastScanReadyNow()
+                                ? plan.aggregate_backend.Metadata()->GpuColumnStoreAPI()
+                                : nullptr;
+        if ((!store || store->res_distinct_i64) && TqexGpuStoreEnabled() &&
             table_entry.IsDuckTable()) {
             auto &dt = table_entry.Cast<DuckTableEntry>();
             if (TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
                 const StorageIndex col_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[0]);
                 const uint32_t cidx = static_cast<uint32_t>(col_si.GetPrimaryIndex());
                 const uint64_t th = TqexGpuTableHash(dt);
-                plan.aggregate_backend.Wait();
 
                 const tqex_gpu_store::ColKey full_key{th, total_rows, cidx, 0u};
                 const bool full_resident =
-                    (store->has_col(full_key) != tqex_gpu_store::COL_ABSENT);
+                    (store != nullptr && store->has_col(full_key) != tqex_gpu_store::COL_ABSENT);
 
                 // RLE/Dict/Constant-aware compact distinct path for `.tzdb` fixed columns not yet
                 // resident in VRAM: extracts unexpanded run/dictionary values, uploads compact
@@ -1149,7 +1150,8 @@ bool TryTlDistinctI64Scan(ExecutionContext &ctx, const NativePlan &plan,
                 if (!full_resident) {
                     if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx.client, dt)) {
                         const uint64_t cached_rle_rows = LookupTzdbRleCompactRows(th, cidx);
-                        if (cached_rle_rows > 0ULL && cached_rle_rows != total_rows &&
+                        if (store != nullptr && cached_rle_rows > 0ULL &&
+                            cached_rle_rows != total_rows &&
                             store->has_col({th, cached_rle_rows, cidx, 0u}) ==
                                 tqex_gpu_store::COL_FIXED) {
                             uint64_t distinct_count = 0ULL;
@@ -1181,6 +1183,9 @@ bool TryTlDistinctI64Scan(ExecutionContext &ctx, const NativePlan &plan,
                                 }
                             }
                             if (compact_eligible_rows * 2ULL >= total_rows) {
+                                if (!store) {
+                                    NativeAggregateBackend::KickoffAsyncWarmFastScan(0);
+                                }
                                 std::vector<int64_t> rle_vals;
                                 bool all_rle = false;
                                 std::string rerr;
@@ -1193,9 +1198,15 @@ bool TryTlDistinctI64Scan(ExecutionContext &ctx, const NativePlan &plan,
                                         distinct_count = 0ULL;
                                         computed = true;
                                     } else {
+                                        plan.aggregate_backend.Wait();
+                                        if (!store) {
+                                            store = plan.aggregate_backend.Metadata()
+                                                        ->GpuColumnStoreAPI();
+                                        }
                                         const uint64_t compact_n =
                                             static_cast<uint64_t>(rle_vals.size());
-                                        if (store->upload_fixed != nullptr &&
+                                        if (store && store->upload_fixed != nullptr &&
+                                            store->res_distinct_i64 != nullptr &&
                                             compact_n != total_rows &&
                                             compact_n <= (1ULL << 25)) {
                                             const tqex_gpu_store::ColKey ckey{th, compact_n, cidx,
@@ -1234,8 +1245,11 @@ bool TryTlDistinctI64Scan(ExecutionContext &ctx, const NativePlan &plan,
 
                 if (EnsureGpuFixedCompColumn(ctx.client, dt, th, total_rows, col_si,
                                              scan.output_types[0], store)) {
+                    plan.aggregate_backend.Wait();
+                    if (!store) store = plan.aggregate_backend.Metadata()->GpuColumnStoreAPI();
                     uint64_t distinct_count = 0;
-                    if (store->res_distinct_i64(th, total_rows, cidx, &distinct_count) == 0) {
+                    if (store && store->res_distinct_i64 &&
+                        store->res_distinct_i64(th, total_rows, cidx, &distinct_count) == 0) {
                         results.assign(1, {});
                         results[0].value_kind = TQEX_AGGREGATE_VALUE_KIND_INT64;
                         results[0].int64_value = static_cast<int64_t>(distinct_count);
@@ -1692,20 +1706,24 @@ bool TryTlStringKeyAggScan(ExecutionContext &ctx, const NativePlan &p,
     }
     const bool has_capture_spec = (host_tr != nullptr && host_tr->has_capture_spec);
     const bool non_default_capture = (has_capture_spec && !host_tr->is_default_url_capture);
-    const auto *api = p.aggregate_backend.Metadata()->StringKeyAggTLAPI();
 #ifdef TQEX_PACKED_VARCHAR_130
     if (!scan.column_ids[src_col].IsVirtualColumn()) {
         auto &dt = table.Cast<DuckTableEntry>();
-        const auto *store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-        const bool can_use_v2 = (store != nullptr && store->res_string_key_agg_v2 != nullptr);
-        const bool can_use_v1 = (store != nullptr && store->res_string_key_agg != nullptr &&
-                                 !non_default_capture);
-        if (store && (can_use_v2 || can_use_v1) && TqexGpuStoreEnabled() &&
+        const auto *store = NativeAggregateBackend::IsFastScanReadyNow()
+                                ? p.aggregate_backend.Metadata()->GpuColumnStoreAPI()
+                                : nullptr;
+        const bool store_ok_now =
+            (store == nullptr) || (store->res_string_key_agg_v2 != nullptr) ||
+            (store->res_string_key_agg != nullptr && !non_default_capture);
+        if (store_ok_now && TqexGpuStoreEnabled() &&
             TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
             const StorageIndex col_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[src_col]);
             const uint64_t th = TqexGpuTableHash(dt);
-            p.aggregate_backend.Wait();
             if (EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, col_si, store)) {
+                p.aggregate_backend.Wait();
+                if (!store) store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
+                if (store && (store->res_string_key_agg_v2 != nullptr ||
+                              (store->res_string_key_agg != nullptr && !non_default_capture))) {
                 struct ResEmitRow {
                     string key;
                     uint64_t count = 0;
@@ -1771,10 +1789,12 @@ bool TryTlStringKeyAggScan(ExecutionContext &ctx, const NativePlan &p,
                     }
                     return true;
                 }
+                }
             }
         }
     }
 #endif
+    const auto *api = p.aggregate_backend.Metadata()->StringKeyAggTLAPI();
     if (non_default_capture || !api || state.resident_cache_build || !ScanFiltersPushed(p)) {
         return false;
     }
