@@ -10,6 +10,7 @@
 #include "runtime/tcr_expr_eval.hpp"
 #include "runtime/tcr_fragment_executor.hpp"
 #include "runtime/tcr_primitives_api.hpp"
+#include "runtime/tcr_tzdb_resident_scan.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
@@ -419,6 +420,12 @@ TcrDeviceTable ExecuteScanNode(TcrExecRuntimeState &state, const TcrExecNode &no
     }
 
     case TcrExecNodeKind::SEQ_SCAN: {
+        {
+            TcrDeviceTable tzdb_gpu_tbl;
+            if (TryExecuteTzdbGpuResidentScan(state, node, tzdb_gpu_tbl)) {
+                return tzdb_gpu_tbl;
+            }
+        }
         if (!node.table_function.function) {
             throw NotImplementedException("TableFunction without scan function is unsupported");
         }
@@ -1525,6 +1532,9 @@ TcrDeviceTable ExecuteAggregateNode(TcrExecRuntimeState &state, const TcrExecNod
         }
 #ifdef TQEX_PACKED_VARCHAR_130
         if (TryResidentAlgebraicCseUngroupedAgg(state, node, meta_out)) {
+            return meta_out;
+        }
+        if (TryExecuteGpuLocalDictGroupedCount(state, node, meta_out)) {
             return meta_out;
         }
 #endif

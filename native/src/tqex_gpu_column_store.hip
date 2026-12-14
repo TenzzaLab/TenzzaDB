@@ -5090,6 +5090,36 @@ int StoreUploadTzdbVarcharStream(
                         size_t dst_cap, ::TzdbVarcharDecodeChunkDesc *wave_descs,
                         size_t *out_bytes_written),
     void *wave_ctx);
+int TcrColStoreEvalVarcharFilterMask(ColKey key, int32_t op, const uint8_t *lit_bytes,
+                                     const uint32_t *lit_offs, uint32_t num_lits,
+                                     uint8_t *d_mask_inout, int32_t device_id);
+int TcrColStoreEvalFixedFilterMask(ColKey key, int32_t op, const int64_t *vals,
+                                   const double *dvals, uint32_t num_vals, uint8_t is_float,
+                                   uint8_t *d_mask_inout, int32_t device_id);
+int TcrColStoreMaterializeFixed(ColKey key, const uint32_t *d_row_ids, uint64_t out_rows,
+                                uint8_t dst_width_bytes, uint8_t dst_is_signed,
+                                uint8_t dst_is_float, void *d_out_vals,
+                                uint64_t *d_out_valid_bits, uint8_t *out_has_nulls,
+                                int32_t device_id);
+int TcrColStoreMeasureVarchar(ColKey key, const uint32_t *d_row_ids, uint64_t out_rows,
+                              uint32_t *d_out_lengths, uint32_t *d_out_offsets,
+                              uint64_t *d_out_valid_bits, uint64_t *out_total_bytes,
+                              uint8_t *out_has_nulls, int32_t device_id);
+int TcrColStoreGatherVarchar(ColKey key, const uint32_t *d_row_ids, uint64_t out_rows,
+                             const uint32_t *d_out_offsets, const uint32_t *d_out_lengths,
+                             uint8_t *d_out_bytes, int32_t device_id);
+int TcrColStoreLocalDictGroupedCount(ColKey key,
+                                     tqex_tcr_fused::StringCountEmitFn emit,
+                                     void *user_ctx);
+int TcrColStoreEvalToTimestampSec(const double *d_sec, const uint64_t *d_valid_bits,
+                                  uint64_t row_count, int64_t *d_out_us,
+                                  int32_t device_id);
+int TcrColStoreEvalExtractHourOffset(const int64_t *d_ts_us, const uint64_t *d_valid_bits,
+                                     uint64_t row_count, int64_t offset_us,
+                                     int64_t *d_out_hour, int32_t device_id);
+int TcrColStoreEvalI64MinMax(const int64_t *d_vals, const uint64_t *d_valid_bits,
+                             uint64_t row_count, int64_t *out_min, int64_t *out_max,
+                             uint8_t *out_has_valid, int32_t device_id);
 } // namespace tqex_gpu_store_internal
 
 extern "C" int tqex_gpu_store_warmup_runtime_v1() { return WarmupRuntimeImpl(); }
@@ -5173,6 +5203,16 @@ extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1() {
         tqex_gpu_store_internal::StoreUploadTzdbVarcharSparseRg,
         tqex_gpu_store_internal::StoreUploadTzdbFixedStream,
         tqex_gpu_store_internal::StoreUploadTzdbVarcharStream,
+        // General GPU Resident Column Store <-> TCR Device Column Bridge & Temporal Ops
+        tqex_gpu_store_internal::TcrColStoreEvalVarcharFilterMask,
+        tqex_gpu_store_internal::TcrColStoreEvalFixedFilterMask,
+        tqex_gpu_store_internal::TcrColStoreMaterializeFixed,
+        tqex_gpu_store_internal::TcrColStoreMeasureVarchar,
+        tqex_gpu_store_internal::TcrColStoreGatherVarchar,
+        tqex_gpu_store_internal::TcrColStoreLocalDictGroupedCount,
+        tqex_gpu_store_internal::TcrColStoreEvalToTimestampSec,
+        tqex_gpu_store_internal::TcrColStoreEvalExtractHourOffset,
+        tqex_gpu_store_internal::TcrColStoreEvalI64MinMax,
     };
     return &api;
 }

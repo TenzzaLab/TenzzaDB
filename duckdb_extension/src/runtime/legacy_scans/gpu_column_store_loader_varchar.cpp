@@ -121,6 +121,36 @@ static bool UploadTzdbVarcharColumnUnlocked(const TzdbTableHandle &tz,
 
 } // namespace
 
+bool EnsureGpuTzdbVarcharColumn(const TzdbTableHandle &tz, uint64_t table_hash, uint32_t cidx,
+                                const tqex_gpu_store::GpuColumnStoreAPI *store) {
+    const uint64_t total_rows = tz.total_rows();
+    if (!store || !TqexGpuStoreEnabled() || total_rows == 0ULL || total_rows > (1ULL << 30) ||
+        cidx >= tz.num_cols()) {
+        return false;
+    }
+    const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0u};
+    const int32_t cur = store->has_col(key);
+    if (cur == tqex_gpu_store::COL_VARCHAR_NATIVE_COMP || cur == tqex_gpu_store::COL_VARCHAR_DICT ||
+        cur == tqex_gpu_store::COL_VARCHAR_FLAT || cur == tqex_gpu_store::COL_VARCHAR_COMP) {
+        tqex::SetStorageBackend("tzdb");
+        tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz.transport_kind()));
+        tqex::SetStorageColLayout(cur);
+        return true;
+    }
+    tqex::ScopedGpuUploadStripes stripe_lock(table_hash, cidx);
+    const int32_t recheck = store->has_col(key);
+    if (recheck == tqex_gpu_store::COL_VARCHAR_NATIVE_COMP ||
+        recheck == tqex_gpu_store::COL_VARCHAR_DICT ||
+        recheck == tqex_gpu_store::COL_VARCHAR_FLAT ||
+        recheck == tqex_gpu_store::COL_VARCHAR_COMP) {
+        tqex::SetStorageBackend("tzdb");
+        tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz.transport_kind()));
+        tqex::SetStorageColLayout(recheck);
+        return true;
+    }
+    return UploadTzdbVarcharColumnUnlocked(tz, key, cidx, total_rows, store);
+}
+
 bool EnsureGpuVarcharColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt, uint64_t th,
                                            uint64_t total_rows, StorageIndex col_idx,
                                            unsigned workers,

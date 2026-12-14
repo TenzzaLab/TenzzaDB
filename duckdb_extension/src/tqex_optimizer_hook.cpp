@@ -1468,6 +1468,28 @@ bool HasLargeReadOnlyDuckTable(const LogicalOperator &op, uint64_t threshold_row
     return false;
 }
 
+bool HasLargeTzdbTable(const LogicalOperator &op, uint64_t threshold_rows) {
+    if (op.type == LogicalOperatorType::LOGICAL_GET) {
+        const auto &get = op.Cast<LogicalGet>();
+        if (get.function.name == "seq_scan" && get.bind_data) {
+            auto &tbl = get.bind_data->Cast<TableScanBindData>().table;
+            if (tbl.IsDuckTable()) {
+                if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForTable(tbl)) {
+                    if (tz->total_rows() >= threshold_rows) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < op.children.size(); ++i) {
+        if (op.children[i] && HasLargeTzdbTable(*op.children[i], threshold_rows)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void RewriteRemainingTzdbScans(ClientContext &ctx, unique_ptr<LogicalOperator> &op) {
     if (!op) {
         return;
@@ -1689,6 +1711,10 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
             return;
         }
         frag_res = FragmentPushdown::RewriteMixedMode(input.context, active_plan, frag_opts, state);
+        if (!frag_res.pushed_down &&
+            HasLargeTzdbTable(*active_plan, FragmentPushdown::LeafMinRowsFromEnv())) {
+            frag_res = FragmentPushdown::Run(input.context, active_plan, frag_opts, state);
+        }
     } else {
         frag_res = FragmentPushdown::Run(input.context, active_plan, frag_opts, state);
     }

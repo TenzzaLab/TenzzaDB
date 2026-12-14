@@ -635,6 +635,41 @@ struct GpuColumnStoreAPI {
                             size_t dst_cap, ::TzdbVarcharDecodeChunkDesc *wave_descs,
                             size_t *out_bytes_written),
         void *wave_ctx);
+
+    // General GPU Resident Column Store <-> TCR Device Column Bridge & Temporal Ops
+    // (strictly appended after upload_tzdb_varchar_stream to preserve existing ABI offsets).
+    // Filter ops: 0=EQ, 1=NE, 2=LT, 3=LE, 4=GT, 5=GE, 6=IN, 7=IS_NULL, 8=IS_NOT_NULL.
+    int (*eval_varchar_filter_mask)(ColKey key, int32_t op, const uint8_t *lit_bytes,
+                                    const uint32_t *lit_offs, uint32_t num_lits,
+                                    uint8_t *d_mask_inout, int32_t device_id);
+    int (*eval_fixed_filter_mask)(ColKey key, int32_t op, const int64_t *vals,
+                                  const double *dvals, uint32_t num_vals, uint8_t is_float,
+                                  uint8_t *d_mask_inout, int32_t device_id);
+    int (*materialize_fixed_to_tcr)(ColKey key, const uint32_t *d_row_ids, uint64_t out_rows,
+                                    uint8_t dst_width_bytes, uint8_t dst_is_signed,
+                                    uint8_t dst_is_float, void *d_out_vals,
+                                    uint64_t *d_out_valid_bits, uint8_t *out_has_nulls,
+                                    int32_t device_id);
+    int (*measure_varchar_for_tcr)(ColKey key, const uint32_t *d_row_ids, uint64_t out_rows,
+                                   uint32_t *d_out_lengths, uint32_t *d_out_offsets,
+                                   uint64_t *d_out_valid_bits, uint64_t *out_total_bytes,
+                                   uint8_t *out_has_nulls, int32_t device_id);
+    int (*gather_varchar_for_tcr)(ColKey key, const uint32_t *d_row_ids, uint64_t out_rows,
+                                  const uint32_t *d_out_offsets, const uint32_t *d_out_lengths,
+                                  uint8_t *d_out_bytes, int32_t device_id);
+    int (*res_local_dict_grouped_count)(ColKey key,
+                                        tqex_tcr_fused::StringCountEmitFn emit,
+                                        void *user_ctx);
+    // Exact GPU temporal scalar evaluators (returns 0 on success, 1 on overflow/special fail-closed).
+    int (*eval_to_timestamp_sec)(const double *d_sec, const uint64_t *d_valid_bits,
+                                 uint64_t row_count, int64_t *d_out_us,
+                                 int32_t device_id);
+    int (*eval_extract_hour_offset)(const int64_t *d_ts_us, const uint64_t *d_valid_bits,
+                                    uint64_t row_count, int64_t offset_us,
+                                    int64_t *d_out_hour, int32_t device_id);
+    int (*eval_i64_minmax)(const int64_t *d_vals, const uint64_t *d_valid_bits,
+                           uint64_t row_count, int64_t *out_min, int64_t *out_max,
+                           uint8_t *out_has_valid, int32_t device_id);
 };
 
 } // namespace tqex_gpu_store

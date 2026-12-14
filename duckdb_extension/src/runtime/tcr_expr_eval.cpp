@@ -6,6 +6,7 @@
 // Strict -std=c++11.
 
 #include "runtime/tcr_expr_eval.hpp"
+#include "runtime/tcr_tzdb_resident_scan.hpp"
 
 #include "planner/fragment_tpch_ops.hpp"
 
@@ -910,7 +911,36 @@ TcrDeviceColumn EvaluateFunctionRecursiveOnGpu(TcrExecRuntimeState &state,
         }
     }
 
-    // 2. Temporal EXTRACT YEAR / MINUTE / generalized DATE_TRUNC (SECOND/MINUTE/HOUR/DAY) on GPU.
+    // 2. Temporal EXTRACT YEAR / HOUR / MINUTE, to_timestamp(DOUBLE), and DATE_TRUNC on GPU.
+    if (lname == "to_timestamp" && fn.children.size() == 1 &&
+        fn.children[0]->return_type.id() == LogicalTypeId::DOUBLE &&
+        fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ) {
+        TcrDeviceColumn child = EvaluateExprOnGpu(state, input, *fn.children[0], site);
+        TcrDeviceColumn ts_out;
+        if (TryEvaluateGpuToTimestampSec(state, child, fn.return_type, ts_out)) {
+            return ts_out;
+        }
+        std::vector<const TcrDeviceColumn *> ptrs;
+        ptrs.push_back(&child);
+        std::vector<LogicalType> types;
+        types.push_back(fn.children[0]->return_type);
+        return EvaluateLeafNodeViaDuckDB(state, fn, ptrs, types);
+    }
+    if (lname == "hour" && fn.children.size() == 1) {
+        const LogicalTypeId cid = fn.children[0]->return_type.id();
+        if (cid == LogicalTypeId::TIMESTAMP || cid == LogicalTypeId::TIMESTAMP_TZ) {
+            TcrDeviceColumn child = EvaluateExprOnGpu(state, input, *fn.children[0], site);
+            TcrDeviceColumn hr_out;
+            if (TryEvaluateGpuExtractHour(state, child, fn.return_type, hr_out)) {
+                return hr_out;
+            }
+            std::vector<const TcrDeviceColumn *> ptrs;
+            ptrs.push_back(&child);
+            std::vector<LogicalType> types;
+            types.push_back(fn.children[0]->return_type);
+            return EvaluateLeafNodeViaDuckDB(state, fn, ptrs, types);
+        }
+    }
     if (lname == "year" && fn.children.size() == 1) {
         const LogicalTypeId cid = fn.children[0]->return_type.id();
         if (cid == LogicalTypeId::DATE || cid == LogicalTypeId::TIMESTAMP ||
@@ -939,6 +969,14 @@ TcrDeviceColumn EvaluateFunctionRecursiveOnGpu(TcrExecRuntimeState &state,
                 TryMapLogicalTypeToBridgeDType(fn.return_type, out_dt);
                 return EvalUnaryVmOp(state, TQEX_EOP_EXTRACT_YEAR, child, fn.return_type, out_dt,
                                      0u, static_cast<uint8_t>(child.dtype));
+            }
+            if (!is_trunc && (lu == "hour" || lu == "hours") &&
+                (cid == LogicalTypeId::TIMESTAMP || cid == LogicalTypeId::TIMESTAMP_TZ)) {
+                TcrDeviceColumn child = EvaluateExprOnGpu(state, input, *fn.children[1], site);
+                TcrDeviceColumn hr_out;
+                if (TryEvaluateGpuExtractHour(state, child, fn.return_type, hr_out)) {
+                    return hr_out;
+                }
             }
             if (!is_trunc && (lu == "minute" || lu == "minutes") &&
                 (cid == LogicalTypeId::TIMESTAMP || cid == LogicalTypeId::TIMESTAMP_TZ)) {
