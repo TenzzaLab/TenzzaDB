@@ -35,7 +35,7 @@ bool IsEligibleDirectBaseVarcharDictionarySource(const LogicalGet &get,
     }
     auto table = get.GetTable();
     return table && table->IsDuckTable() &&
-           !table->GetColumn(column.ToLogical()).Generated();
+           !TqexTableColumnIsGenerated(*table, column);
 }
 
 namespace {

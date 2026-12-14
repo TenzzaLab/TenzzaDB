@@ -8,6 +8,7 @@
 // Strict -std=c++11; zero patches to third_party/duckdb.
 
 #include "storage/tzdb_table_function.hpp"
+#include "storage/tzdb_json_codec.hpp"
 #include "storage/tzdb_store.hpp"
 #include "tqex/execution/duckdb_storage_stats.hpp"
 #include "tqex_optimizer_hook.hpp"
@@ -454,18 +455,21 @@ struct ScanTzdbBindData : public TableFunctionData {
     std::string path;
     std::shared_ptr<TzdbTableHandle> handle;
     bool is_companion_fallback = false;
+    bool logical_json_mode = false;
 
     unique_ptr<FunctionData> Copy() const override {
         auto copy = make_uniq<ScanTzdbBindData>();
         copy->path = path;
         copy->handle = handle;
         copy->is_companion_fallback = is_companion_fallback;
+        copy->logical_json_mode = logical_json_mode;
         return unique_ptr<FunctionData>(copy.release());
     }
 
     bool Equals(const FunctionData &other_p) const override {
         const auto &other = other_p.Cast<ScanTzdbBindData>();
-        return path == other.path && handle == other.handle;
+        return path == other.path && handle == other.handle &&
+               logical_json_mode == other.logical_json_mode;
     }
 };
 
@@ -494,6 +498,19 @@ struct DecodedRgColBuf {
     DecodedRgColBuf() : is_varchar(false) {}
 };
 
+// Decoded physical columns needed to reconstruct one logical JSON column for the current RG.
+struct DecodedJsonLogicalBuf {
+    bool active;
+    uint32_t logical_col_idx;
+    DecodedRgColBuf remainder_buf;
+    std::vector<uint32_t> subcol_indices;
+    std::vector<std::vector<std::string>> subcol_segments;
+    std::vector<uint8_t> subcol_types;
+    std::vector<DecodedRgColBuf> subcol_bufs;
+
+    DecodedJsonLogicalBuf() : active(false), logical_col_idx(0u) {}
+};
+
 struct ScanTzdbLocalState : public LocalTableFunctionState {
     bool has_rg;
     uint32_t current_rg;
@@ -502,6 +519,8 @@ struct ScanTzdbLocalState : public LocalTableFunctionState {
     uint32_t row_in_rg;
     // Decoded columns aligned 1:1 with gstate.column_ids (only populated for needed real cols).
     std::vector<DecodedRgColBuf> decoded_cols;
+    // Populated only when bind_data.logical_json_mode && handle.has_json_catalog().
+    std::vector<DecodedJsonLogicalBuf> decoded_json_cols;
 
     DataChunk filter_chunk;
     bool has_filter_chunk;
@@ -519,6 +538,132 @@ struct ScanTzdbLocalState : public LocalTableFunctionState {
           sel(STANDARD_VECTOR_SIZE) {}
 };
 
+void DecodeSinglePhysicalColRg(const TzdbTableHandle &handle, uint32_t col_idx, uint32_t rg,
+                               DecodedRgColBuf &dbuf) {
+    const TzdbColSchema &sc = handle.col_schema(col_idx);
+    const TzdbChunkDesc &cd = handle.chunk(col_idx, rg);
+    dbuf.is_varchar = (sc.logical_type == TZDB_TYPE_VARCHAR);
+    std::string err;
+
+    if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA) {
+        dbuf.fixed_vals.resize(static_cast<size_t>(cd.row_count) * sc.type_width);
+        dbuf.valid_bits.resize((cd.row_count + 63u) / 64u, 0ULL);
+        if (!handle.DecodeFixedRgCpu(col_idx, rg, dbuf.fixed_vals.data(),
+                                     dbuf.valid_bits.empty() ? nullptr : dbuf.valid_bits.data(),
+                                     err)) {
+            throw InvalidInputException("tqex_scan_tzdb ref decode failed: %s", err.c_str());
+        }
+    } else if (cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
+        if (!handle.DecodeVarcharRgCpu(col_idx, rg, dbuf.str_offs, dbuf.str_bytes, dbuf.valid_bits,
+                                       err)) {
+            throw InvalidInputException("tqex_scan_tzdb ref decode failed: %s", err.c_str());
+        }
+    } else {
+        std::vector<uint8_t> comp_buf;
+        std::vector<uint64_t> comp_offs;
+        if (!handle.ReadColumnChunks(col_idx, &rg, 1u, comp_buf, comp_offs, err)) {
+            throw IOException("tqex_scan_tzdb read failed: %s", err.c_str());
+        }
+        const uint8_t *src =
+            (cd.compressed_bytes > 0u) ? (comp_buf.data() + comp_offs[0]) : nullptr;
+        if (!dbuf.is_varchar) {
+            dbuf.fixed_vals.resize(static_cast<size_t>(cd.row_count) * sc.type_width);
+            dbuf.valid_bits.resize((cd.row_count + 63u) / 64u, 0ULL);
+            if (!DecodeTzdbFixedChunkCpu(cd, sc, src, dbuf.fixed_vals.data(),
+                                         dbuf.valid_bits.empty() ? nullptr : dbuf.valid_bits.data(),
+                                         err)) {
+                throw InvalidInputException("tqex_scan_tzdb decode failed: %s", err.c_str());
+            }
+        } else {
+            if (!DecodeTzdbVarcharChunkCpu(cd, src, dbuf.str_offs, dbuf.str_bytes, dbuf.valid_bits,
+                                           err)) {
+                throw InvalidInputException("tqex_scan_tzdb decode failed: %s", err.c_str());
+            }
+        }
+    }
+}
+
+inline bool IsRowBitValid(const std::vector<uint64_t> &valid_bits, uint32_t row_idx) {
+    if (valid_bits.empty()) {
+        return true;
+    }
+    const size_t w = row_idx >> 6u;
+    if (w >= valid_bits.size()) {
+        return false;
+    }
+    return ((valid_bits[w] >> (row_idx & 63u)) & 1ULL) != 0ULL;
+}
+
+void EmitReconstructedJsonSliceToVector(const DecodedJsonLogicalBuf &jbuf, uint32_t row_in_rg,
+                                        idx_t emit_count, Vector &dst_vec) {
+    std::vector<JsonRowSubcolValue> row_vals(jbuf.subcol_indices.size());
+    std::string out_json;
+    std::string err;
+    for (idx_t r = 0; r < emit_count; ++r) {
+        const uint32_t idx = row_in_rg + static_cast<uint32_t>(r);
+        const bool rem_valid = IsRowBitValid(jbuf.remainder_buf.valid_bits, idx);
+        const char *rem_ptr = nullptr;
+        size_t rem_len = 0u;
+        if (rem_valid && idx + 1u < jbuf.remainder_buf.str_offs.size()) {
+            const uint32_t s = jbuf.remainder_buf.str_offs[idx];
+            const uint32_t e = jbuf.remainder_buf.str_offs[idx + 1u];
+            rem_len = (e >= s) ? static_cast<size_t>(e - s) : 0u;
+            if (rem_len > 0u && e <= jbuf.remainder_buf.str_bytes.size()) {
+                rem_ptr = reinterpret_cast<const char *>(jbuf.remainder_buf.str_bytes.data() + s);
+            }
+        }
+        bool any_sub_valid = false;
+        for (size_t k = 0; k < jbuf.subcol_indices.size(); ++k) {
+            JsonRowSubcolValue &sv = row_vals[k];
+            sv.path_segments = &jbuf.subcol_segments[k];
+            sv.logical_type = jbuf.subcol_types[k];
+            const DecodedRgColBuf &sb = jbuf.subcol_bufs[k];
+            const bool valid = IsRowBitValid(sb.valid_bits, idx);
+            sv.is_null = !valid;
+            if (!valid) {
+                continue;
+            }
+            any_sub_valid = true;
+            switch (sv.logical_type) {
+            case TZDB_TYPE_BOOL:
+                sv.bool_val = (idx < sb.fixed_vals.size() && sb.fixed_vals[idx] != 0u);
+                break;
+            case TZDB_TYPE_INT64: {
+                int64_t v = 0LL;
+                std::memcpy(&v, sb.fixed_vals.data() + static_cast<size_t>(idx) * 8u, 8u);
+                sv.int64_val = v;
+                break;
+            }
+            case TZDB_TYPE_DOUBLE: {
+                double d = 0.0;
+                std::memcpy(&d, sb.fixed_vals.data() + static_cast<size_t>(idx) * 8u, 8u);
+                sv.double_val = d;
+                break;
+            }
+            default: {
+                const uint32_t s = sb.str_offs[idx];
+                const uint32_t e = sb.str_offs[idx + 1u];
+                sv.str_len = (e >= s) ? static_cast<size_t>(e - s) : 0u;
+                sv.str_ptr = (sv.str_len > 0u)
+                                 ? reinterpret_cast<const char *>(sb.str_bytes.data() + s)
+                                 : "";
+                break;
+            }
+            }
+        }
+        if (!rem_valid && !any_sub_valid) {
+            FlatVector::SetNull(dst_vec, r, true);
+            continue;
+        }
+        if (!ReconstructJsonDocumentRow(rem_ptr, rem_len, !rem_valid, row_vals, out_json, err)) {
+            throw InvalidInputException("tqex_scan_tzdb JSON reconstruct failed: %s", err.c_str());
+        }
+        FlatVector::SetNull(dst_vec, r, false);
+        FlatVector::GetData<string_t>(dst_vec)[r] =
+            StringVector::AddString(dst_vec, out_json.data(), out_json.size());
+    }
+}
+
 unique_ptr<FunctionData> ScanTzdbBind(ClientContext &context, TableFunctionBindInput &input,
                                       vector<LogicalType> &return_types, vector<string> &names) {
     if (input.inputs.empty() || input.inputs[0].IsNull()) {
@@ -532,11 +677,20 @@ unique_ptr<FunctionData> ScanTzdbBind(ClientContext &context, TableFunctionBindI
                                     err.c_str());
     }
 
-    const std::vector<std::string> &col_names = handle->col_names();
-    const std::vector<LogicalType> &col_types = handle->duckdb_types();
-    for (size_t i = 0; i < col_names.size(); ++i) {
-        names.emplace_back(col_names[i]);
-        return_types.emplace_back(col_types[i]);
+    const bool use_logical_json = handle->has_json_catalog();
+    if (use_logical_json) {
+        const auto &lcols = handle->json_logical_cols();
+        for (size_t i = 0; i < lcols.size(); ++i) {
+            names.emplace_back(lcols[i].name);
+            return_types.emplace_back(lcols[i].duckdb_type);
+        }
+    } else {
+        const std::vector<std::string> &col_names = handle->col_names();
+        const std::vector<LogicalType> &col_types = handle->duckdb_types();
+        for (size_t i = 0; i < col_names.size(); ++i) {
+            names.emplace_back(col_names[i]);
+            return_types.emplace_back(col_types[i]);
+        }
     }
 
     auto hook_state = GetOrCreateTqexState(context);
@@ -550,6 +704,7 @@ unique_ptr<FunctionData> ScanTzdbBind(ClientContext &context, TableFunctionBindI
     auto bind_data = make_uniq<ScanTzdbBindData>();
     bind_data->path = path;
     bind_data->handle = handle;
+    bind_data->logical_json_mode = use_logical_json;
     return unique_ptr<FunctionData>(bind_data.release());
 }
 
@@ -566,6 +721,7 @@ unique_ptr<GlobalTableFunctionState> ScanTzdbInitGlobal(ClientContext &context,
     const auto &bind_data = input.bind_data->Cast<ScanTzdbBindData>();
     const TzdbTableHandle &handle = *bind_data.handle;
 
+    const bool json_mode = bind_data.logical_json_mode && handle.has_json_catalog();
     auto gstate = make_uniq<ScanTzdbGlobalState>();
     gstate->column_ids = input.column_ids;
     gstate->projection_ids = input.projection_ids;
@@ -574,7 +730,15 @@ unique_ptr<GlobalTableFunctionState> ScanTzdbInitGlobal(ClientContext &context,
         const column_t cid = input.column_ids[i];
         if (cid == COLUMN_IDENTIFIER_ROW_ID) {
             gstate->output_types.push_back(LogicalType::BIGINT);
-        } else if (cid == COLUMN_IDENTIFIER_EMPTY || cid >= handle.num_cols()) {
+        } else if (cid == COLUMN_IDENTIFIER_EMPTY) {
+            gstate->output_types.push_back(LogicalType::BOOLEAN);
+        } else if (json_mode) {
+            if (cid >= handle.json_logical_cols().size()) {
+                gstate->output_types.push_back(LogicalType::BOOLEAN);
+            } else {
+                gstate->output_types.push_back(handle.json_logical_cols()[cid].duckdb_type);
+            }
+        } else if (cid >= handle.num_cols()) {
             gstate->output_types.push_back(LogicalType::BOOLEAN);
         } else {
             gstate->output_types.push_back(handle.duckdb_types()[cid]);
@@ -619,11 +783,20 @@ unique_ptr<GlobalTableFunctionState> ScanTzdbInitGlobal(ClientContext &context,
                 }
                 const column_t table_col_idx = gstate->column_ids[scan_col_idx];
                 if (table_col_idx == COLUMN_IDENTIFIER_ROW_ID ||
-                    table_col_idx == COLUMN_IDENTIFIER_EMPTY ||
-                    table_col_idx >= handle.num_cols()) {
+                    table_col_idx == COLUMN_IDENTIFIER_EMPTY) {
                     continue;
                 }
-                const uint32_t tc = static_cast<uint32_t>(table_col_idx);
+                uint32_t tc = static_cast<uint32_t>(table_col_idx);
+                if (json_mode) {
+                    if (table_col_idx >= handle.json_logical_cols().size() ||
+                        handle.json_logical_cols()[table_col_idx].is_json) {
+                        continue;
+                    }
+                    tc = handle.json_logical_cols()[table_col_idx].direct_phys_col_idx;
+                }
+                if (tc >= handle.num_cols()) {
+                    continue;
+                }
                 if (!ZoneMapCanMatchFilter(handle.col_schema(tc), handle.chunk(tc, rg),
                                            *it->second)) {
                     keep = false;
@@ -659,10 +832,42 @@ unique_ptr<GlobalTableFunctionState> ScanTzdbInitGlobal(ClientContext &context,
 unique_ptr<LocalTableFunctionState> ScanTzdbInitLocal(ExecutionContext &context,
                                                       TableFunctionInitInput &input,
                                                       GlobalTableFunctionState *global_state) {
-    (void)input;
+    const auto &bind_data = input.bind_data->Cast<ScanTzdbBindData>();
+    const TzdbTableHandle &handle = *bind_data.handle;
+    const bool json_mode = bind_data.logical_json_mode && handle.has_json_catalog();
     const auto &gstate = global_state->Cast<ScanTzdbGlobalState>();
     auto lstate = make_uniq<ScanTzdbLocalState>();
     lstate->decoded_cols.resize(gstate.column_ids.size());
+    if (json_mode) {
+        lstate->decoded_json_cols.resize(gstate.column_ids.size());
+        for (size_t i = 0; i < gstate.column_ids.size(); ++i) {
+            const column_t cid = gstate.column_ids[i];
+            if (cid == COLUMN_IDENTIFIER_ROW_ID || cid == COLUMN_IDENTIFIER_EMPTY ||
+                cid >= handle.json_logical_cols().size()) {
+                continue;
+            }
+            const auto &lc = handle.json_logical_cols()[cid];
+            if (!lc.is_json) {
+                continue;
+            }
+            DecodedJsonLogicalBuf &jb = lstate->decoded_json_cols[i];
+            jb.active = true;
+            jb.logical_col_idx = static_cast<uint32_t>(cid);
+            const auto &subs = handle.json_subcols();
+            for (uint32_t s = lc.subcol_begin; s < lc.subcol_end && s < subs.size(); ++s) {
+                std::string norm;
+                std::vector<std::string> segs;
+                if (!NormalizeSimpleJsonPath(subs[s].path, norm, segs)) {
+                    continue;
+                }
+                jb.subcol_indices.push_back(subs[s].primary_phys_col_idx);
+                jb.subcol_segments.push_back(std::move(segs));
+                jb.subcol_types.push_back(
+                    handle.col_schema(subs[s].primary_phys_col_idx).logical_type);
+            }
+            jb.subcol_bufs.resize(jb.subcol_indices.size());
+        }
+    }
 
     if (gstate.filters_copy && !gstate.filters_copy->filters.empty()) {
         vector<unique_ptr<Expression>> filter_exprs;
@@ -755,64 +960,43 @@ void ScanTzdbFunction(ClientContext &context, TableFunctionInput &input, DataChu
             lstate.row_in_rg = 0u;
             lstate.has_rg = true;
 
+            const bool json_mode = bind_data.logical_json_mode && handle.has_json_catalog();
             int64_t segs_loaded = 0;
             for (size_t i = 0; i < gstate.column_ids.size(); ++i) {
                 if (i < gstate.col_needed.size() && gstate.col_needed[i] == 0u) {
                     continue;
                 }
                 const column_t cid = gstate.column_ids[i];
-                if (cid == COLUMN_IDENTIFIER_ROW_ID || cid == COLUMN_IDENTIFIER_EMPTY ||
-                    cid >= handle.num_cols()) {
+                if (cid == COLUMN_IDENTIFIER_ROW_ID || cid == COLUMN_IDENTIFIER_EMPTY) {
                     continue;
                 }
-                const uint32_t col_idx = static_cast<uint32_t>(cid);
-                const TzdbColSchema &sc = handle.col_schema(col_idx);
-                const TzdbChunkDesc &cd = handle.chunk(col_idx, rg);
-
-                DecodedRgColBuf &dbuf = lstate.decoded_cols[i];
-                dbuf.is_varchar = (sc.logical_type == TZDB_TYPE_VARCHAR);
-                std::string err;
-
-                if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA) {
-                    dbuf.fixed_vals.resize(static_cast<size_t>(cd.row_count) * sc.type_width);
-                    dbuf.valid_bits.resize((cd.row_count + 63u) / 64u, 0ULL);
-                    if (!handle.DecodeFixedRgCpu(
-                            col_idx, rg, dbuf.fixed_vals.data(),
-                            dbuf.valid_bits.empty() ? nullptr : dbuf.valid_bits.data(), err)) {
-                        throw InvalidInputException("tqex_scan_tzdb ref decode failed: %s",
-                                                    err.c_str());
+                if (json_mode) {
+                    if (cid >= handle.json_logical_cols().size()) {
+                        continue;
                     }
-                } else if (cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
-                    if (!handle.DecodeVarcharRgCpu(col_idx, rg, dbuf.str_offs, dbuf.str_bytes,
-                                                   dbuf.valid_bits, err)) {
-                        throw InvalidInputException("tqex_scan_tzdb ref decode failed: %s",
-                                                    err.c_str());
-                    }
-                } else {
-                    std::vector<uint8_t> comp_buf;
-                    std::vector<uint64_t> comp_offs;
-                    if (!handle.ReadColumnChunks(col_idx, &rg, 1u, comp_buf, comp_offs, err)) {
-                        throw IOException("tqex_scan_tzdb read failed: %s", err.c_str());
-                    }
-                    const uint8_t *src =
-                        (cd.compressed_bytes > 0u) ? (comp_buf.data() + comp_offs[0]) : nullptr;
-                    if (!dbuf.is_varchar) {
-                        dbuf.fixed_vals.resize(static_cast<size_t>(cd.row_count) * sc.type_width);
-                        dbuf.valid_bits.resize((cd.row_count + 63u) / 64u, 0ULL);
-                        if (!DecodeTzdbFixedChunkCpu(
-                                cd, sc, src, dbuf.fixed_vals.data(),
-                                dbuf.valid_bits.empty() ? nullptr : dbuf.valid_bits.data(), err)) {
-                            throw InvalidInputException("tqex_scan_tzdb decode failed: %s",
-                                                        err.c_str());
+                    const auto &lc = handle.json_logical_cols()[cid];
+                    if (lc.is_json) {
+                        DecodedJsonLogicalBuf &jb = lstate.decoded_json_cols[i];
+                        DecodeSinglePhysicalColRg(handle, lc.direct_phys_col_idx, rg,
+                                                  jb.remainder_buf);
+                        ++segs_loaded;
+                        for (size_t k = 0; k < jb.subcol_indices.size(); ++k) {
+                            DecodeSinglePhysicalColRg(handle, jb.subcol_indices[k], rg,
+                                                      jb.subcol_bufs[k]);
+                            ++segs_loaded;
                         }
                     } else {
-                        if (!DecodeTzdbVarcharChunkCpu(cd, src, dbuf.str_offs, dbuf.str_bytes,
-                                                       dbuf.valid_bits, err)) {
-                            throw InvalidInputException("tqex_scan_tzdb decode failed: %s",
-                                                        err.c_str());
-                        }
+                        DecodeSinglePhysicalColRg(handle, lc.direct_phys_col_idx, rg,
+                                                  lstate.decoded_cols[i]);
+                        ++segs_loaded;
                     }
+                    continue;
                 }
+                if (cid >= handle.num_cols()) {
+                    continue;
+                }
+                DecodeSinglePhysicalColRg(handle, static_cast<uint32_t>(cid), rg,
+                                          lstate.decoded_cols[i]);
                 ++segs_loaded;
             }
             AddStorageRgLoaded(1);
@@ -832,12 +1016,30 @@ void ScanTzdbFunction(ClientContext &context, TableFunctionInput &input, DataChu
         const uint32_t cur_row_in_rg = lstate.row_in_rg;
         lstate.row_in_rg += static_cast<uint32_t>(emit_count);
 
+        const bool json_mode = bind_data.logical_json_mode && handle.has_json_catalog();
+        auto emit_col = [&](size_t col_slot, Vector &dst_vec) {
+            const column_t cid = gstate.column_ids[col_slot];
+            if (json_mode && cid != COLUMN_IDENTIFIER_ROW_ID && cid != COLUMN_IDENTIFIER_EMPTY &&
+                cid < handle.json_logical_cols().size()) {
+                const auto &lc = handle.json_logical_cols()[cid];
+                if (lc.is_json) {
+                    EmitReconstructedJsonSliceToVector(lstate.decoded_json_cols[col_slot],
+                                                       cur_row_in_rg, emit_count, dst_vec);
+                } else {
+                    EmitDecodedColToVector(handle, lc.direct_phys_col_idx,
+                                           lstate.decoded_cols[col_slot], lstate.rg_row_start,
+                                           cur_row_in_rg, emit_count, dst_vec);
+                }
+                return;
+            }
+            EmitDecodedColToVector(handle, cid, lstate.decoded_cols[col_slot], lstate.rg_row_start,
+                                   cur_row_in_rg, emit_count, dst_vec);
+        };
+
         if (gstate.projection_ids.empty()) {
             output.Reset();
             for (size_t i = 0; i < gstate.column_ids.size(); ++i) {
-                EmitDecodedColToVector(handle, gstate.column_ids[i], lstate.decoded_cols[i],
-                                       lstate.rg_row_start, cur_row_in_rg, emit_count,
-                                       output.data[i]);
+                emit_col(i, output.data[i]);
             }
             output.SetCardinality(emit_count);
 
@@ -861,9 +1063,7 @@ void ScanTzdbFunction(ClientContext &context, TableFunctionInput &input, DataChu
                         Value(lstate.filter_chunk.data[i].GetType()));
                     continue;
                 }
-                EmitDecodedColToVector(handle, gstate.column_ids[i], lstate.decoded_cols[i],
-                                       lstate.rg_row_start, cur_row_in_rg, emit_count,
-                                       lstate.filter_chunk.data[i]);
+                emit_col(i, lstate.filter_chunk.data[i]);
             }
             lstate.filter_chunk.SetCardinality(emit_count);
             const idx_t sel_cnt =
@@ -889,9 +1089,7 @@ void ScanTzdbFunction(ClientContext &context, TableFunctionInput &input, DataChu
         output.Reset();
         for (size_t out_i = 0; out_i < gstate.projection_ids.size(); ++out_i) {
             const idx_t in_i = gstate.projection_ids[out_i];
-            EmitDecodedColToVector(handle, gstate.column_ids[in_i], lstate.decoded_cols[in_i],
-                                   lstate.rg_row_start, cur_row_in_rg, emit_count,
-                                   output.data[out_i]);
+            emit_col(in_i, output.data[out_i]);
         }
         output.SetCardinality(emit_count);
         return;
@@ -981,13 +1179,119 @@ void WriteTzdbExecute(ClientContext &context, TableFunctionInput &input, DataChu
     }
     gstate.finished = true;
 
-    uint64_t rows = 0ULL;
-    uint64_t bytes = 0ULL;
     TzdbWriteStats stats;
     std::string err;
-    if (!WriteQueryToTzdb(context, bind_data.tzdb_path, bind_data.table_name, bind_data.source_sql,
-                          bind_data.outer_codec_pref, rows, bytes, err, &stats)) {
+    if (!WriteJsonQueryToTzdb(context, bind_data.tzdb_path, bind_data.table_name,
+                              bind_data.source_sql, bind_data.outer_codec_pref, 0u, stats, err)) {
         throw IOException("tqex_write_tzdb failed: %s", err.c_str());
+    }
+
+    output.SetCardinality(1);
+    output.SetValue(0, 0, Value::BIGINT(static_cast<int64_t>(stats.rows_written)));
+    output.SetValue(1, 0, Value::BIGINT(static_cast<int64_t>(stats.file_bytes)));
+    output.SetValue(2, 0, Value::BIGINT(static_cast<int64_t>(stats.num_stripes)));
+    output.SetValue(3, 0, Value::BIGINT(static_cast<int64_t>(stats.num_rgs)));
+    output.SetValue(4, 0, Value::DOUBLE(stats.elapsed_sec));
+}
+
+// ============================================================================
+// 2b. tqex_write_tzdb_ndjson(tzdb_path, table_name, file_glob [, outer_codec [, max_dynamic_paths]])
+// ============================================================================
+
+struct WriteTzdbNdjsonBindData : public TableFunctionData {
+    std::string tzdb_path;
+    std::string table_name;
+    std::string file_glob;
+    uint32_t outer_codec_pref;
+    uint32_t max_dynamic_paths;
+
+    WriteTzdbNdjsonBindData()
+        : outer_codec_pref(TQEX_TZDB_OUTER_PREF_AUTO), max_dynamic_paths(0u) {}
+
+    unique_ptr<FunctionData> Copy() const override {
+        auto copy = make_uniq<WriteTzdbNdjsonBindData>();
+        copy->tzdb_path = tzdb_path;
+        copy->table_name = table_name;
+        copy->file_glob = file_glob;
+        copy->outer_codec_pref = outer_codec_pref;
+        copy->max_dynamic_paths = max_dynamic_paths;
+        return unique_ptr<FunctionData>(copy.release());
+    }
+
+    bool Equals(const FunctionData &other_p) const override {
+        const auto &other = other_p.Cast<WriteTzdbNdjsonBindData>();
+        return tzdb_path == other.tzdb_path && table_name == other.table_name &&
+               file_glob == other.file_glob && outer_codec_pref == other.outer_codec_pref &&
+               max_dynamic_paths == other.max_dynamic_paths;
+    }
+};
+
+unique_ptr<FunctionData> WriteTzdbNdjsonBind(ClientContext &context, TableFunctionBindInput &input,
+                                             vector<LogicalType> &return_types,
+                                             vector<string> &names) {
+    (void)context;
+    if (input.inputs.size() < 3u || input.inputs[0].IsNull() || input.inputs[2].IsNull()) {
+        throw BinderException(
+            "tqex_write_tzdb_ndjson(tzdb_path, table_name, file_glob [, outer_codec [, "
+            "max_dynamic_paths]]) requires non-NULL tzdb_path and file_glob");
+    }
+    auto bind_data = make_uniq<WriteTzdbNdjsonBindData>();
+    bind_data->tzdb_path = input.inputs[0].ToString();
+    bind_data->table_name = input.inputs[1].IsNull() ? std::string() : input.inputs[1].ToString();
+    bind_data->file_glob = input.inputs[2].ToString();
+    if (input.inputs.size() >= 4u && !input.inputs[3].IsNull()) {
+        std::string perr;
+        if (!ParseTzdbOuterCodecPref(input.inputs[3].ToString(), bind_data->outer_codec_pref,
+                                     perr)) {
+            throw InvalidInputException("%s", perr.c_str());
+        }
+    }
+    if (input.inputs.size() >= 5u && !input.inputs[4].IsNull()) {
+        const int64_t v = input.inputs[4].GetValue<int64_t>();
+        if (v < 0 || v > 512) {
+            throw InvalidInputException("max_dynamic_paths must be in [0, 512]");
+        }
+        bind_data->max_dynamic_paths = static_cast<uint32_t>(v);
+    }
+
+    names.emplace_back("rows_written");
+    return_types.emplace_back(LogicalType::BIGINT);
+    names.emplace_back("file_bytes");
+    return_types.emplace_back(LogicalType::BIGINT);
+    names.emplace_back("num_stripes");
+    return_types.emplace_back(LogicalType::BIGINT);
+    names.emplace_back("num_rgs");
+    return_types.emplace_back(LogicalType::BIGINT);
+    names.emplace_back("elapsed_sec");
+    return_types.emplace_back(LogicalType::DOUBLE);
+    return unique_ptr<FunctionData>(bind_data.release());
+}
+
+void WriteTzdbNdjsonExecute(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
+    const auto &bind_data = input.bind_data->Cast<WriteTzdbNdjsonBindData>();
+    auto &gstate = input.global_state->Cast<SingleShotGlobalState>();
+    if (gstate.finished) {
+        output.SetCardinality(0);
+        return;
+    }
+    gstate.finished = true;
+
+    FileSystem &fs = FileSystem::GetFileSystem(context);
+    vector<OpenFileInfo> matched =
+        fs.GlobFiles(bind_data.file_glob, context, FileGlobOptions::DISALLOW_EMPTY);
+    std::vector<std::string> files;
+    files.reserve(matched.size());
+    for (size_t i = 0; i < matched.size(); ++i) {
+        files.push_back(matched[i].path);
+    }
+    std::sort(files.begin(), files.end());
+
+    TzdbWriteStats stats;
+    std::string err;
+    if (!WriteNdjsonFilesToTzdb(context, bind_data.tzdb_path, bind_data.table_name, files,
+                                bind_data.outer_codec_pref, bind_data.max_dynamic_paths,
+                                /*ignore_errors=*/true, stats, err)) {
+        throw IOException("tqex_write_tzdb_ndjson failed: %s", err.c_str());
     }
 
     output.SetCardinality(1);
@@ -1882,13 +2186,15 @@ TableFunction MakeTzdbScanTableFunction(bool filter_prune) {
     return scan_fn;
 }
 
-unique_ptr<FunctionData> MakeTzdbScanBindData(std::shared_ptr<TzdbTableHandle> handle) {
+unique_ptr<FunctionData> MakeTzdbScanBindData(std::shared_ptr<TzdbTableHandle> handle,
+                                              bool logical_json_mode) {
     auto bind_data = make_uniq<ScanTzdbBindData>();
     if (handle) {
         bind_data->path = handle->path();
     }
     bind_data->handle = std::move(handle);
     bind_data->is_companion_fallback = true;
+    bind_data->logical_json_mode = logical_json_mode;
     return unique_ptr<FunctionData>(bind_data.release());
 }
 
@@ -1922,6 +2228,22 @@ void RegisterTzdbTableFunctions(const Connection &connection) {
                                         WriteTzdbExecute, WriteTzdbBind, SingleShotInit));
     CreateTableFunctionInfo write_info(write_set);
     catalog.CreateTableFunction(*connection.context, write_info);
+
+    // 2b. tqex_write_tzdb_ndjson(tzdb_path, table_name, file_glob [, outer_codec [, max_dynamic_paths]])
+    TableFunctionSet write_ndjson_set("tqex_write_tzdb_ndjson");
+    write_ndjson_set.AddFunction(
+        TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+                      WriteTzdbNdjsonExecute, WriteTzdbNdjsonBind, SingleShotInit));
+    write_ndjson_set.AddFunction(
+        TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+                       LogicalType::VARCHAR},
+                      WriteTzdbNdjsonExecute, WriteTzdbNdjsonBind, SingleShotInit));
+    write_ndjson_set.AddFunction(
+        TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+                       LogicalType::VARCHAR, LogicalType::BIGINT},
+                      WriteTzdbNdjsonExecute, WriteTzdbNdjsonBind, SingleShotInit));
+    CreateTableFunctionInfo write_ndjson_info(write_ndjson_set);
+    catalog.CreateTableFunction(*connection.context, write_ndjson_info);
 
     // 3. tqex_append_tzdb(tzdb_path, source_sql [, outer_codec])
     TableFunctionSet append_set("tqex_append_tzdb");

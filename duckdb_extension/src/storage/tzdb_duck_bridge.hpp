@@ -88,5 +88,32 @@ inline uint64_t TqexGetTableRowGroupSize(DuckTableEntry &dt) {
     return static_cast<uint64_t>(dt.GetStorage().GetRowGroupSize());
 }
 
+inline bool TqexTableColumnIsGenerated(TableCatalogEntry &tbl, const ColumnIndex &col_id) {
+    if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForTable(tbl)) {
+        if (tz->has_json_catalog() && col_id.GetPrimaryIndex() < tz->num_cols()) {
+            return false;
+        }
+    }
+    return tbl.GetColumn(col_id.ToLogical()).Generated();
+}
+
+inline idx_t TqexResolveTableStorageOid(TableCatalogEntry &tbl, const ColumnIndex &col_id) {
+    if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForTable(tbl)) {
+        if (tz->has_json_catalog() && col_id.GetPrimaryIndex() < tz->num_cols()) {
+            return col_id.GetPrimaryIndex();
+        }
+    }
+    return tbl.GetColumn(col_id.ToLogical()).StorageOid();
+}
+
+inline LogicalType TqexTableColumnLogicalType(TableCatalogEntry &tbl, const ColumnIndex &col_id) {
+    if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForTable(tbl)) {
+        if (tz->has_json_catalog() && col_id.GetPrimaryIndex() < tz->num_cols()) {
+            return tz->duckdb_types()[col_id.GetPrimaryIndex()];
+        }
+    }
+    return tbl.GetColumn(col_id.ToLogical()).GetType();
+}
+
 } // namespace tqex
 } // namespace duckdb

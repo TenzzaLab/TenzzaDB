@@ -1466,7 +1466,7 @@ NativePlanCandidate LowerLateMaterializedOrderedScan(const LogicalOperator &root
         }
         const auto &column_id = left_get.GetColumnIds()[source_index];
         if (column_id.IsVirtualColumn() ||
-            left_table->GetColumn(column_id.ToLogical()).Generated() ||
+            TqexTableColumnIsGenerated(*left_table, column_id) ||
             output_types[output_index] != NativeScanColumnType(left_get, source_index)) {
             return UnsupportedExpression(
                 root, "late-materialized output does not match its stored base column",

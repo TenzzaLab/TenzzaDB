@@ -144,6 +144,47 @@ public:
         return agg_stats_by_col_rg_[static_cast<size_t>(col_idx) * static_cast<size_t>(total_rgs_) +
                                     static_cast<size_t>(rg_idx)];
     }
+
+    // Lossless JSON subcolumn catalog metadata (populated when TZDB_FOOTER_FLAG_JSON_CATALOG).
+    struct JsonLogicalColInfo {
+        std::string name;
+        LogicalType duckdb_type;
+        bool is_json;
+        uint32_t direct_phys_col_idx;
+        uint32_t subcol_begin;
+        uint32_t subcol_end;
+
+        JsonLogicalColInfo()
+            : is_json(false), direct_phys_col_idx(0u), subcol_begin(0u), subcol_end(0u) {}
+    };
+
+    struct JsonSubcolInfo {
+        uint32_t logical_col_idx;
+        std::string path;
+        uint32_t primary_phys_col_idx;
+        uint32_t tag_phys_col_idx;
+        uint32_t overflow_phys_col_idx;
+        uint32_t global_type_mask;
+        uint32_t flags;
+        std::vector<uint8_t> per_rg_type_masks;
+
+        JsonSubcolInfo()
+            : logical_col_idx(0u),
+              primary_phys_col_idx(TZDB_JSON_NO_PHYS_COL),
+              tag_phys_col_idx(TZDB_JSON_NO_PHYS_COL),
+              overflow_phys_col_idx(TZDB_JSON_NO_PHYS_COL),
+              global_type_mask(0u),
+              flags(0u) {}
+    };
+
+    bool has_json_catalog() const { return !json_logical_cols_.empty(); }
+    const std::vector<JsonLogicalColInfo> &json_logical_cols() const { return json_logical_cols_; }
+    const std::vector<JsonSubcolInfo> &json_subcols() const { return json_subcols_; }
+    uint32_t json_max_dynamic_paths() const { return json_max_dynamic_paths_; }
+    bool FindJsonSubcol(uint32_t logical_col_idx, const std::string &canonical_path,
+                        uint32_t &out_subcol_idx) const;
+    bool IsJsonSubcolMonomorphic(uint32_t subcol_idx, uint32_t allowed_mask) const;
+
     bool ColumnHasRefChunks(uint32_t col_idx) const {
         return col_idx < col_has_ref_chunks_.size() && col_has_ref_chunks_[col_idx] != 0u;
     }
@@ -315,6 +356,11 @@ private:
     std::vector<uint32_t> rg_row_counts_;
     std::vector<uint32_t> rg_stripe_idx_;
 
+    uint32_t json_max_dynamic_paths_ = 0u;
+    std::vector<JsonLogicalColInfo> json_logical_cols_;
+    std::vector<JsonSubcolInfo> json_subcols_;
+    std::unordered_map<std::string, uint32_t> json_path_lookup_;
+
     mutable std::mutex transport_mu_;
     mutable std::shared_ptr<AsyncIoTransport> transport_;
 
@@ -454,8 +500,11 @@ public:
     bool Open(const TzdbParallelWriteOptions &opts, std::string &err);
     const std::vector<TzdbColSchema> &col_schemas() const;
     uint32_t rg_target_rows() const;
+    uint32_t num_rgs_written() const;
+    void SetJsonCatalogBlob(std::vector<uint8_t> &&blob);
 
-    bool FlushLocalRg(TzdbLocalRgBuffer &local, std::string &err);
+    bool FlushLocalRg(TzdbLocalRgBuffer &local, std::string &err,
+                      uint32_t *out_assigned_rg_idx = nullptr);
     bool Finalize(TzdbWriteStats &out_stats, uint64_t *out_footer_bytes, std::string &err);
 
 private:

@@ -80,12 +80,12 @@ struct SubtreeChainResolver {
         if (primary_col >= get.returned_types.size()) {
             return false;
         }
-        const auto &col_def = table.GetColumn(LogicalIndex(primary_col));
-        const auto &col_type = col_def.GetType();
+        const ColumnIndex ci(primary_col);
+        const LogicalType col_type = TqexTableColumnLogicalType(table, ci);
         if (!IsSupportedFixedColumnType(col_type.id())) {
             return false;
         }
-        out.storage_oid = static_cast<uint32_t>(col_def.StorageOid());
+        out.storage_oid = static_cast<uint32_t>(TqexResolveTableStorageOid(table, ci));
         out.logical_type = col_type;
         return true;
     }
@@ -1619,8 +1619,22 @@ bool TryMatchTopNCountSubtree(ClientContext &ctx, LogicalOperator &op, uint64_t 
                     if (cid.IsVirtualColumn() || cid.IsRowIdColumn() || cid.IsEmptyColumn()) {
                         continue;
                     }
-                    const auto &cdef = table_ptr->GetColumn(cid.ToLogical());
-                    if (static_cast<uint32_t>(cdef.StorageOid()) == spec->keys[0].gpu_key.col_id) {
+                    const uint32_t soid =
+                        static_cast<uint32_t>(TqexResolveTableStorageOid(*table_ptr, cid));
+                    if (soid == spec->keys[0].gpu_key.col_id) {
+                        if (auto tz = FindTzdbForDuckTable(ctx, *table_ptr)) {
+                            if (tz->has_json_catalog() && soid < tz->num_cols()) {
+                                bool any_null = false;
+                                for (uint32_t rg = 0u; rg < tz->rg_count(); ++rg) {
+                                    if (tz->chunk(soid, rg).zone_map.null_count > 0ULL) {
+                                        any_null = true;
+                                        break;
+                                    }
+                                }
+                                proven_no_null = !any_null;
+                                break;
+                            }
+                        }
                         auto stats = table_ptr->GetStatistics(
                             ctx, NumericCast<column_t>(cid.GetPrimaryIndex()));
                         if (stats && !stats->CanHaveNull()) {

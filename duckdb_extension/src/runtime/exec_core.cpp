@@ -1429,7 +1429,7 @@ StorageIndex ResolveLateFetchStorageIndex(TableCatalogEntry &table,
             "late-materialized output must resolve to a stored table column");
     }
     auto result = exec_detail::TransformLateFetchStorageIndex(column_id);
-    result.SetIndex(table.GetColumn(column_id.ToLogical()).StorageOid());
+    result.SetIndex(TqexResolveTableStorageOid(table, column_id));
     return result;
 }
 

@@ -26,7 +26,8 @@ void RegisterTzdbTableFunctions(DatabaseInstance &db);
 
 // Helpers for in-place LogicalGet CPU fallback rewriting (`seq_scan` -> `tqex_scan_tzdb`).
 TableFunction MakeTzdbScanTableFunction(bool filter_prune = false);
-unique_ptr<FunctionData> MakeTzdbScanBindData(std::shared_ptr<TzdbTableHandle> handle);
+unique_ptr<FunctionData> MakeTzdbScanBindData(std::shared_ptr<TzdbTableHandle> handle,
+                                              bool logical_json_mode = false);
 bool IsCompanionFallbackTzdbBindData(const FunctionData *bind_data);
 std::shared_ptr<TzdbTableHandle> GetTzdbHandleFromBindData(const FunctionData *bind_data);
 CopyFunction MakeTzdbCopyFunction();

@@ -512,7 +512,7 @@ bool TryTlFixedScanReduce(ExecutionContext &ctx, const NativePlan &plan,
                             !scan.column_ids[tf_entry.first].IsVirtualColumn() &&
                             TqexExtractSingleIntFilter(*tf_entry.second, res_pred, res_cmp)) {
                             const auto &cid = scan.column_ids[tf_entry.first];
-                            t0 = dt.GetColumn(cid.ToLogical()).GetType();
+                            t0 = TqexTableColumnLogicalType(dt, cid);
                             if (TlIsIntegralType(t0) || t0 == LogicalType::DATE ||
                                 t0 == LogicalType::TIMESTAMP || t0 == LogicalType::TIMESTAMP_TZ) {
                                 si0 = ResolveLateFetchStorageIndex(dt, cid);
@@ -526,7 +526,7 @@ bool TryTlFixedScanReduce(ExecutionContext &ctx, const NativePlan &plan,
                             fcol < scan.column_ids.size() &&
                             !scan.column_ids[fcol].IsVirtualColumn()) {
                             const auto &cid = scan.column_ids[fcol];
-                            t0 = dt.GetColumn(cid.ToLogical()).GetType();
+                            t0 = TqexTableColumnLogicalType(dt, cid);
                             if (TlIsIntegralType(t0) || t0 == LogicalType::DATE ||
                                 t0 == LogicalType::TIMESTAMP || t0 == LogicalType::TIMESTAMP_TZ) {
                                 si0 = ResolveLateFetchStorageIndex(dt, cid);

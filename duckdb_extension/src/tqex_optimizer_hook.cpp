@@ -8,6 +8,7 @@
 #include "runtime/physical_gpu_fragment.hpp"
 #include "runtime/table_cache_invalidation.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
+#include "storage/tzdb_json_rewrite.hpp"
 #include "storage/tzdb_table_function.hpp"
 #include "tqex_execution_mode.hpp"
 #include "tqex/physical_tqex_execution.hpp"
@@ -1482,8 +1483,10 @@ void RewriteRemainingTzdbScans(ClientContext &ctx, unique_ptr<LogicalOperator> &
             if (tbl.IsDuckTable()) {
                 auto &dt = tbl.Cast<DuckTableEntry>();
                 if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt)) {
+                    const bool logical_json =
+                        tz->has_json_catalog() && !IsLogicalGetProjectedTzdbJson(get);
                     get.function = MakeTzdbScanTableFunction(!get.projection_ids.empty());
-                    get.bind_data = MakeTzdbScanBindData(tz);
+                    get.bind_data = MakeTzdbScanBindData(tz, logical_json);
                     get.estimated_cardinality = static_cast<idx_t>(tz->total_rows());
                     get.has_estimated_cardinality = true;
                 }
@@ -1554,6 +1557,10 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
             }
         }
     } tzdb_rewrite_guard{input.context, active_plan};
+
+    if (active_plan) {
+        RewriteTzdbJsonPathScans(input.context, active_plan);
+    }
 
     if (!TqexHookEnabledForConnection(input.context)) {
         return;

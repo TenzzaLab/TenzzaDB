@@ -176,7 +176,7 @@ bool TryGpuLinearAggregateScan(ExecutionContext &context, DataChunk &chunk,
                 return false;
             }
             const StorageIndex fsi = ResolveLateFetchStorageIndex(dt, scan.column_ids[tf_slot]);
-            const LogicalType ftype = dt.GetColumn(scan.column_ids[tf_slot].ToLogical()).GetType();
+            const LogicalType ftype = TqexTableColumnLogicalType(dt, scan.column_ids[tf_slot]);
             if (!ExtractLinearTableFilterToMultiAgg(
                     *it->second, static_cast<uint32_t>(fsi.GetPrimaryIndex()), ftype, ma_filters,
                     0)) {

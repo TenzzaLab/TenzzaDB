@@ -29,7 +29,24 @@ extern "C" {
 
 #define TZDB_OUTER_FRAME_MAGIC     0x424D5A54u /* "TZMB" */
 #define TZDB_FOOTER_MAGIC          0x54465A54u /* "TZFT" */
-#define TZDB_FOOTER_FLAG_RG_AGG_STATS 1u       /* Footer appends TzdbRgAggStats[num_chunks] */
+#define TZDB_FOOTER_FLAG_RG_AGG_STATS  1u      /* Footer appends TzdbRgAggStats[num_chunks] */
+#define TZDB_FOOTER_FLAG_JSON_CATALOG  2u      /* Footer appends TzdbJsonCatalog trailer */
+
+#define TZDB_JSON_CATALOG_MAGIC    0x4A5A5443u /* "CTZJ" */
+#define TZDB_JSON_CATALOG_VERSION  1u
+#define TZDB_JSON_NO_PHYS_COL      0xFFFFFFFFu
+
+/* Observed JSON value type bitmask for promoted subcolumns (non-missing rows). */
+#define TZDB_JSON_TMASK_NULL       1u
+#define TZDB_JSON_TMASK_BOOL       2u
+#define TZDB_JSON_TMASK_INT64      4u
+#define TZDB_JSON_TMASK_DOUBLE     8u
+#define TZDB_JSON_TMASK_STRING     16u
+#define TZDB_JSON_TMASK_OBJECT     32u
+#define TZDB_JSON_TMASK_ARRAY      64u
+
+/* TzdbJsonSubcolDesc::flags bitmask */
+#define TZDB_JSON_SUBCOL_HAS_MISSING  1u       /* At least one row omitted this path */
 
 /* 32-lane interleaved order-0 rANS wire constants (M = 4096, L = 2^16) */
 #define TZDB_RANS32_LOG_M          12u
@@ -217,6 +234,55 @@ typedef struct TzdbRgAggStats {
     uint32_t flags;                       /* TZDB_RG_AGG_FLAG_* bitmask */
     uint32_t reserved;                    /* Must be 0 */
 } TzdbRgAggStats;
+
+/* Optional lossless JSON subcolumn catalog appended to the footer when
+ * TZDB_FOOTER_FLAG_JSON_CATALOG is set:
+ *   TzdbJsonCatalogHeader                              (32 bytes)
+ *   TzdbJsonLogicalColDesc[num_logical_cols]           (num_logical_cols * 152 bytes)
+ *   TzdbJsonSubcolDesc[num_subcols]                    (num_subcols * 32 bytes)
+ *   uint8_t per_rg_type_masks[AlignUp8(num_subcols * num_rgs)]
+ *   char path_pool[AlignUp8(path_bytes)]               (concatenated UTF-8 canonical paths)
+ *
+ * Every promoted subcolumn is stored as a standard physical `.tzdb` column, while any
+ * unpromoted keys, nested arrays, JSON nulls, or non-dominant type exceptions are stored
+ * losslessly in the logical JSON column's remainder column (`direct_phys_col_idx`), enabling
+ * exact original JSON document reconstruction (`retains_structure = yes`). */
+typedef struct TzdbJsonCatalogHeader {
+    uint32_t magic;                       /* TZDB_JSON_CATALOG_MAGIC ("CTZJ") */
+    uint32_t version;                     /* TZDB_JSON_CATALOG_VERSION (1) */
+    uint32_t num_logical_cols;            /* Logical DuckDB table column count */
+    uint32_t num_subcols;                 /* Promoted JSON subcolumn count */
+    uint32_t path_bytes;                  /* Exact byte length of UTF-8 path pool */
+    uint32_t max_dynamic_paths;           /* Dynamic path promotion budget used at write time */
+    uint32_t num_rgs;                     /* Total RGs covered by per_rg_type_masks */
+    uint32_t flags;                       /* Reserved; must be 0 */
+} TzdbJsonCatalogHeader;
+
+typedef struct TzdbJsonLogicalColDesc {
+    char name[TZDB_COL_NAME_MAX];         /* Logical DuckDB column name (NUL-terminated UTF-8) */
+    uint8_t logical_type;                 /* TzdbLogicalType */
+    uint8_t is_json;                      /* 1 if DuckDB JSON column, 0 if ordinary column */
+    uint8_t type_width;                   /* Physical byte width (0 for VARCHAR/JSON) */
+    uint8_t type_scale;                   /* Decimal scale */
+    uint8_t nullable;                     /* 1 if nullable */
+    uint8_t type_precision;               /* Decimal precision */
+    uint8_t reserved0[2];                 /* Must be 0 */
+    uint32_t direct_phys_col_idx;         /* Physical col_idx (or remainder col_idx if is_json) */
+    uint32_t subcol_begin;                /* Start index in TzdbJsonSubcolDesc[] */
+    uint32_t subcol_end;                  /* Exclusive end index in TzdbJsonSubcolDesc[] */
+    uint32_t flags;                       /* Reserved; must be 0 */
+} TzdbJsonLogicalColDesc;
+
+typedef struct TzdbJsonSubcolDesc {
+    uint32_t logical_col_idx;             /* Parent logical JSON column index */
+    uint32_t path_offset;                 /* Byte offset into path_pool (canonical "$.a.b") */
+    uint32_t path_len;                    /* Byte length (excluding NUL) */
+    uint32_t primary_phys_col_idx;        /* Physical .tzdb column holding primary typed values */
+    uint32_t tag_phys_col_idx;            /* Optional Variant type-tag col or TZDB_JSON_NO_PHYS_COL */
+    uint32_t overflow_phys_col_idx;       /* Optional Variant overflow col or TZDB_JSON_NO_PHYS_COL */
+    uint32_t global_type_mask;            /* Bitwise OR of TZDB_JSON_TMASK_* across all rows */
+    uint32_t flags;                       /* TZDB_JSON_SUBCOL_* bitmask */
+} TzdbJsonSubcolDesc;
 
 /* ============================================================================
  * Outer Micro-Block Frame Format (64 KiB Parallel GPU Compression Units)
@@ -486,6 +552,9 @@ static_assert(sizeof(TzdbRgZoneMap) == 80u, "TzdbRgZoneMap must be 80 bytes");
 static_assert(sizeof(TzdbChunkDesc) == 136u, "TzdbChunkDesc must be 136 bytes");
 static_assert(sizeof(TzdbFooterHeader) == 32u, "TzdbFooterHeader must be 32 bytes");
 static_assert(sizeof(TzdbRgAggStats) == 40u, "TzdbRgAggStats must be 40 bytes");
+static_assert(sizeof(TzdbJsonCatalogHeader) == 32u, "TzdbJsonCatalogHeader must be 32 bytes");
+static_assert(sizeof(TzdbJsonLogicalColDesc) == 152u, "TzdbJsonLogicalColDesc must be 152 bytes");
+static_assert(sizeof(TzdbJsonSubcolDesc) == 32u, "TzdbJsonSubcolDesc must be 32 bytes");
 static_assert(sizeof(TzdbOuterFrameHeader) == 16u, "TzdbOuterFrameHeader must be 16 bytes");
 static_assert(sizeof(TzdbOuterBlockDesc) == 16u, "TzdbOuterBlockDesc must be 16 bytes");
 static_assert(sizeof(TzdbInnerVarcharFcDictHeader) == 32u, "TzdbInnerVarcharFcDictHeader must be 32 bytes");

@@ -10,6 +10,7 @@
 #include "runtime/tcr_expr_eval.hpp"
 #include "runtime/tcr_fragment_executor.hpp"
 #include "runtime/tcr_primitives_api.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
 #include "tqex/execution/duckdb_storage_stats.hpp"
@@ -869,7 +870,7 @@ bool TryResidentAlgebraicCseUngroupedAgg(TcrExecRuntimeState &state, const TcrEx
         }
         out_si = ResolveLateFetchStorageIndex(*dt_ptr, ci);
         out_cidx = static_cast<uint32_t>(out_si.GetPrimaryIndex());
-        out_type = dt_ptr->GetColumn(ci.ToLogical()).GetType();
+        out_type = TqexTableColumnLogicalType(*dt_ptr, ci);
         return true;
     };
 

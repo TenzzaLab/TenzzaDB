@@ -5948,8 +5948,10 @@ bool SerializeAndWriteFooter(int fd, uint64_t footer_offset,
                              const std::vector<TzdbRgAggStats> &agg_stats, uint64_t total_rows,
                              uint32_t outer_codec_pref, uint8_t &out_footer_codec,
                              uint64_t &out_footer_comp_bytes, uint64_t &out_footer_uncomp_bytes,
-                             std::string &err) {
+                             std::string &err,
+                             const std::vector<uint8_t> *json_catalog_blob = nullptr) {
     const bool has_agg = (!chunks.empty() && agg_stats.size() == chunks.size());
+    const bool has_json_cat = (json_catalog_blob != nullptr && !json_catalog_blob->empty());
     TzdbFooterHeader fh;
     std::memset(&fh, 0, sizeof(fh));
     fh.magic = TZDB_FOOTER_MAGIC;
@@ -5957,15 +5959,17 @@ bool SerializeAndWriteFooter(int fd, uint64_t footer_offset,
     fh.num_cols = static_cast<uint32_t>(col_schemas.size());
     fh.num_stripes = static_cast<uint32_t>(stripes.size());
     fh.num_chunks = static_cast<uint32_t>(chunks.size());
-    fh.flags = has_agg ? TZDB_FOOTER_FLAG_RG_AGG_STATS : 0u;
+    fh.flags = (has_agg ? TZDB_FOOTER_FLAG_RG_AGG_STATS : 0u) |
+               (has_json_cat ? TZDB_FOOTER_FLAG_JSON_CATALOG : 0u);
     fh.total_rows = total_rows;
 
     const size_t cols_bytes = col_schemas.size() * sizeof(TzdbColSchema);
     const size_t stripes_bytes = stripes.size() * sizeof(TzdbStripeDesc);
     const size_t chunks_bytes = chunks.size() * sizeof(TzdbChunkDesc);
     const size_t agg_bytes = has_agg ? (agg_stats.size() * sizeof(TzdbRgAggStats)) : 0u;
-    const size_t raw_size =
-        sizeof(TzdbFooterHeader) + cols_bytes + stripes_bytes + chunks_bytes + agg_bytes;
+    const size_t json_cat_bytes = has_json_cat ? json_catalog_blob->size() : 0u;
+    const size_t raw_size = sizeof(TzdbFooterHeader) + cols_bytes + stripes_bytes + chunks_bytes +
+                            agg_bytes + json_cat_bytes;
 
     std::vector<uint8_t> raw_footer(raw_size);
     size_t pos = 0u;
@@ -5986,6 +5990,10 @@ bool SerializeAndWriteFooter(int fd, uint64_t footer_offset,
     if (agg_bytes > 0u) {
         std::memcpy(raw_footer.data() + pos, agg_stats.data(), agg_bytes);
         pos += agg_bytes;
+    }
+    if (json_cat_bytes > 0u) {
+        std::memcpy(raw_footer.data() + pos, json_catalog_blob->data(), json_cat_bytes);
+        pos += json_cat_bytes;
     }
 
     out_footer_uncomp_bytes = static_cast<uint64_t>(raw_size);
@@ -6839,13 +6847,16 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
     }
 
     const bool has_agg_stats = ((fh.flags & TZDB_FOOTER_FLAG_RG_AGG_STATS) != 0u);
-    const uint64_t need_bytes =
+    const bool has_json_cat = ((fh.flags & TZDB_FOOTER_FLAG_JSON_CATALOG) != 0u);
+    const uint64_t base_need_bytes =
         sizeof(TzdbFooterHeader) +
         static_cast<uint64_t>(fh.num_cols) * sizeof(TzdbColSchema) +
         static_cast<uint64_t>(fh.num_stripes) * sizeof(TzdbStripeDesc) +
         static_cast<uint64_t>(fh.num_chunks) * sizeof(TzdbChunkDesc) +
         (has_agg_stats ? (static_cast<uint64_t>(fh.num_chunks) * sizeof(TzdbRgAggStats)) : 0ULL);
-    if (need_bytes != h->sb_.footer_uncompressed_bytes) {
+    if ((!has_json_cat && base_need_bytes != h->sb_.footer_uncompressed_bytes) ||
+        (has_json_cat &&
+         base_need_bytes + sizeof(TzdbJsonCatalogHeader) > h->sb_.footer_uncompressed_bytes)) {
         err = "tzdb footer byte length mismatch";
         return std::shared_ptr<TzdbTableHandle>();
     }
@@ -6889,6 +6900,105 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
         raw_agg_stats.resize(fh.num_chunks);
         std::memcpy(raw_agg_stats.data(), fp + pos,
                     static_cast<size_t>(fh.num_chunks) * sizeof(TzdbRgAggStats));
+        pos += static_cast<size_t>(fh.num_chunks) * sizeof(TzdbRgAggStats);
+    }
+
+    if (has_json_cat) {
+        TzdbJsonCatalogHeader jh;
+        std::memcpy(&jh, fp + pos, sizeof(jh));
+        pos += sizeof(jh);
+        if (jh.magic != TZDB_JSON_CATALOG_MAGIC || jh.version != TZDB_JSON_CATALOG_VERSION) {
+            err = "tzdb json catalog header magic/version mismatch";
+            return std::shared_ptr<TzdbTableHandle>();
+        }
+        const uint64_t lcol_bytes =
+            static_cast<uint64_t>(jh.num_logical_cols) * sizeof(TzdbJsonLogicalColDesc);
+        const uint64_t scol_bytes =
+            static_cast<uint64_t>(jh.num_subcols) * sizeof(TzdbJsonSubcolDesc);
+        const uint64_t mask_raw =
+            static_cast<uint64_t>(jh.num_subcols) * static_cast<uint64_t>(jh.num_rgs);
+        const uint64_t mask_bytes = tzdb_align_up_u64(mask_raw, 8ULL);
+        const uint64_t pool_bytes = tzdb_align_up_u64(static_cast<uint64_t>(jh.path_bytes), 8ULL);
+        if (static_cast<uint64_t>(pos) + lcol_bytes + scol_bytes + mask_bytes + pool_bytes !=
+            h->sb_.footer_uncompressed_bytes) {
+            err = "tzdb json catalog byte length mismatch";
+            return std::shared_ptr<TzdbTableHandle>();
+        }
+
+        std::vector<TzdbJsonLogicalColDesc> ldescs(jh.num_logical_cols);
+        if (lcol_bytes > 0ULL) {
+            std::memcpy(ldescs.data(), fp + pos, static_cast<size_t>(lcol_bytes));
+            pos += static_cast<size_t>(lcol_bytes);
+        }
+        std::vector<TzdbJsonSubcolDesc> sdescs(jh.num_subcols);
+        if (scol_bytes > 0ULL) {
+            std::memcpy(sdescs.data(), fp + pos, static_cast<size_t>(scol_bytes));
+            pos += static_cast<size_t>(scol_bytes);
+        }
+        const uint8_t *masks_ptr = fp + pos;
+        pos += static_cast<size_t>(mask_bytes);
+        const char *pool_ptr = reinterpret_cast<const char *>(fp + pos);
+        pos += static_cast<size_t>(pool_bytes);
+
+        h->json_max_dynamic_paths_ = jh.max_dynamic_paths;
+        h->json_logical_cols_.reserve(jh.num_logical_cols);
+        for (uint32_t lc = 0u; lc < jh.num_logical_cols; ++lc) {
+            TzdbJsonLogicalColDesc ld = ldescs[lc];
+            ld.name[TZDB_COL_NAME_MAX - 1u] = '\0';
+            if (ld.direct_phys_col_idx >= fh.num_cols || ld.subcol_begin > ld.subcol_end ||
+                ld.subcol_end > jh.num_subcols) {
+                err = "tzdb json logical column descriptor out of bounds";
+                return std::shared_ptr<TzdbTableHandle>();
+            }
+            TzdbTableHandle::JsonLogicalColInfo info;
+            info.name = std::string(ld.name);
+            if (ld.is_json != 0u) {
+                info.is_json = true;
+                info.duckdb_type = LogicalType::JSON();
+            } else {
+                TzdbColSchema tmp_sc;
+                std::memset(&tmp_sc, 0, sizeof(tmp_sc));
+                tmp_sc.logical_type = ld.logical_type;
+                tmp_sc.type_width = ld.type_width;
+                tmp_sc.type_scale = ld.type_scale;
+                tmp_sc.nullable = ld.nullable;
+                tmp_sc.type_precision = ld.type_precision;
+                info.is_json = false;
+                info.duckdb_type = TzdbSchemaToLogicalType(tmp_sc);
+            }
+            info.direct_phys_col_idx = ld.direct_phys_col_idx;
+            info.subcol_begin = ld.subcol_begin;
+            info.subcol_end = ld.subcol_end;
+            h->json_logical_cols_.push_back(std::move(info));
+        }
+
+        h->json_subcols_.reserve(jh.num_subcols);
+        for (uint32_t sc = 0u; sc < jh.num_subcols; ++sc) {
+            const TzdbJsonSubcolDesc &sd = sdescs[sc];
+            if (sd.logical_col_idx >= jh.num_logical_cols ||
+                sd.primary_phys_col_idx >= fh.num_cols ||
+                static_cast<uint64_t>(sd.path_offset) + static_cast<uint64_t>(sd.path_len) >
+                    static_cast<uint64_t>(jh.path_bytes)) {
+                err = "tzdb json subcolumn descriptor out of bounds";
+                return std::shared_ptr<TzdbTableHandle>();
+            }
+            TzdbTableHandle::JsonSubcolInfo sinfo;
+            sinfo.logical_col_idx = sd.logical_col_idx;
+            sinfo.path.assign(pool_ptr + sd.path_offset, sd.path_len);
+            sinfo.primary_phys_col_idx = sd.primary_phys_col_idx;
+            sinfo.tag_phys_col_idx = sd.tag_phys_col_idx;
+            sinfo.overflow_phys_col_idx = sd.overflow_phys_col_idx;
+            sinfo.global_type_mask = sd.global_type_mask;
+            sinfo.flags = sd.flags;
+            if (jh.num_rgs > 0u) {
+                const uint8_t *row_ptr =
+                    masks_ptr + static_cast<size_t>(sc) * static_cast<size_t>(jh.num_rgs);
+                sinfo.per_rg_type_masks.assign(row_ptr, row_ptr + jh.num_rgs);
+            }
+            std::string lookup_key = std::to_string(sd.logical_col_idx) + ":" + sinfo.path;
+            h->json_path_lookup_[lookup_key] = sc;
+            h->json_subcols_.push_back(std::move(sinfo));
+        }
     }
 
     uint64_t total_rgs_64 = 0ULL;
@@ -8314,7 +8424,55 @@ bool TzdbTableHandle::FindColumnIndex(const std::string &name, uint32_t &out_col
     return false;
 }
 
+bool TzdbTableHandle::FindJsonSubcol(uint32_t logical_col_idx, const std::string &canonical_path,
+                                     uint32_t &out_subcol_idx) const {
+    if (json_path_lookup_.empty()) {
+        return false;
+    }
+    const std::string key = std::to_string(logical_col_idx) + ":" + canonical_path;
+    const auto it = json_path_lookup_.find(key);
+    if (it == json_path_lookup_.end()) {
+        return false;
+    }
+    out_subcol_idx = it->second;
+    return true;
+}
+
+bool TzdbTableHandle::IsJsonSubcolMonomorphic(uint32_t subcol_idx, uint32_t allowed_mask) const {
+    if (subcol_idx >= json_subcols_.size()) {
+        return false;
+    }
+    const uint32_t observed = json_subcols_[subcol_idx].global_type_mask;
+    return (observed & ~allowed_mask) == 0u;
+}
+
 bool TzdbTableHandle::MatchesDuckSchema(const ColumnList &cols) const {
+    if (has_json_catalog()) {
+        if (cols.LogicalColumnCount() != json_logical_cols_.size()) {
+            return false;
+        }
+        uint32_t c = 0u;
+        for (auto &col : cols.Logical()) {
+            if (c >= json_logical_cols_.size()) {
+                return false;
+            }
+            const JsonLogicalColInfo &lc = json_logical_cols_[c];
+            if (ToLowerAscii(col.Name()) != ToLowerAscii(lc.name)) {
+                return false;
+            }
+            if (lc.is_json) {
+                if (!col.Type().IsJSONType()) {
+                    return false;
+                }
+            } else {
+                if (col.Type() != lc.duckdb_type) {
+                    return false;
+                }
+            }
+            ++c;
+        }
+        return c == json_logical_cols_.size();
+    }
     if (cols.LogicalColumnCount() != num_cols()) {
         return false;
     }
@@ -10463,6 +10621,7 @@ struct TzdbParallelWriter::Impl {
     std::vector<TzdbStripeDesc> all_stripes;
     std::vector<TzdbChunkDesc> all_chunks;
     std::vector<TzdbRgAggStats> all_agg_stats;
+    std::vector<uint8_t> json_catalog_blob;
     std::chrono::steady_clock::time_point t0;
 
     // Bounded depth-1 background stripe flusher: moves 2 GB stripe NVMe writes OUT of impl_->mu
@@ -10588,6 +10747,16 @@ const std::vector<TzdbColSchema> &TzdbParallelWriter::col_schemas() const {
 
 uint32_t TzdbParallelWriter::rg_target_rows() const {
     return impl_->rg_target_rows;
+}
+
+uint32_t TzdbParallelWriter::num_rgs_written() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->next_rg_idx;
+}
+
+void TzdbParallelWriter::SetJsonCatalogBlob(std::vector<uint8_t> &&blob) {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    impl_->json_catalog_blob = std::move(blob);
 }
 
 bool TzdbParallelWriter::Open(const TzdbParallelWriteOptions &opts, std::string &err) {
@@ -10751,7 +10920,8 @@ bool TzdbParallelWriter::Open(const TzdbParallelWriteOptions &opts, std::string 
 #endif
 }
 
-bool TzdbParallelWriter::FlushLocalRg(TzdbLocalRgBuffer &local, std::string &err) {
+bool TzdbParallelWriter::FlushLocalRg(TzdbLocalRgBuffer &local, std::string &err,
+                                      uint32_t *out_assigned_rg_idx) {
     const uint32_t rg_rows = local.buffered_rows_;
     if (rg_rows == 0u) {
         return true;
@@ -11072,6 +11242,9 @@ bool TzdbParallelWriter::FlushLocalRg(TzdbLocalRgBuffer &local, std::string &err
         const uint64_t rg_row_start = impl_->next_row_start;
         impl_->next_row_start += rg_rows;
         const uint32_t rg_idx = impl_->next_rg_idx++;
+        if (out_assigned_rg_idx) {
+            *out_assigned_rg_idx = rg_idx;
+        }
 
         if (impl_->active_stripe.num_rgs == 0u) {
             impl_->active_stripe.Reset(impl_->next_stripe_idx, rg_row_start, rg_idx, num_cols);
@@ -11165,7 +11338,9 @@ bool TzdbParallelWriter::Finalize(TzdbWriteStats &out_stats, uint64_t *out_foote
     if (!SerializeAndWriteFooter(impl_->fd, footer_offset, impl_->col_schemas, impl_->all_stripes,
                                  impl_->all_chunks, impl_->all_agg_stats, final_total_rows,
                                  impl_->outer_codec_pref, footer_codec, footer_comp_bytes,
-                                 footer_uncomp_bytes, err)) {
+                                 footer_uncomp_bytes, err,
+                                 impl_->json_catalog_blob.empty() ? nullptr
+                                                                  : &impl_->json_catalog_blob)) {
         return false;
     }
 

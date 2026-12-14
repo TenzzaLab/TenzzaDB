@@ -249,7 +249,7 @@ bool TryResPairHeavyScan(ExecutionContext &ctx, const NativePlan &p,
         if (fidx >= scan.column_ids.size() || scan.column_ids[fidx].IsVirtualColumn()) {
             return false;
         }
-        if (dt.GetColumn(scan.column_ids[fidx].ToLogical()).GetType() != LogicalType::VARCHAR) {
+        if (TqexTableColumnLogicalType(dt, scan.column_ids[fidx]) != LogicalType::VARCHAR) {
             return false;
         }
         filter_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[fidx]);

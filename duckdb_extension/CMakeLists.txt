@@ -34,7 +34,8 @@ include_directories(
     ${_tqex_duckdb_root}/third_party/thrift
     ${_tqex_duckdb_root}/third_party/snappy
     ${_tqex_duckdb_root}/third_party/lz4
-    ${_tqex_duckdb_root}/third_party/zstd/include)
+    ${_tqex_duckdb_root}/third_party/zstd/include
+    ${_tqex_duckdb_root}/third_party/yyjson/include)
 
 set(EXTENSION_SOURCES
     src/tqex_extension.cpp
