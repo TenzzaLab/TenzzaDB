@@ -7,10 +7,12 @@
 #include "runtime/kernel_registry.hpp"
 #include "runtime/physical_gpu_fragment.hpp"
 #include "runtime/table_cache_invalidation.hpp"
+#include "storage/tzdb_cpu_exec.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/tzdb_json_rewrite.hpp"
 #include "storage/tzdb_table_function.hpp"
 #include "tqex_execution_mode.hpp"
+#include "tqex/native_aggregate_backend.hpp"
 #include "tqex/physical_tqex_execution.hpp"
 #include "tqex/resident_column_page_cache.hpp"
 #include "tqex/resident_varchar_dictionary_cache.hpp"
@@ -1593,6 +1595,10 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
     }
     const auto exec_mode = GetTqexExecutionMode(input.context);
     if (exec_mode == TqexExecutionMode::DUCKDB ||
+        active_plan->type == LogicalOperatorType::LOGICAL_SET ||
+        active_plan->type == LogicalOperatorType::LOGICAL_RESET ||
+        active_plan->type == LogicalOperatorType::LOGICAL_PRAGMA ||
+        active_plan->type == LogicalOperatorType::LOGICAL_TRANSACTION ||
         PlanContainsStatusFunction(*active_plan)) {
         state->InvalidateOptimizerPlanning();
         return;
@@ -1611,8 +1617,30 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
 
     const string norm_device = NormalizeTqexDevice(GetTqexDevice(input.context));
     int32_t gpu_dev_id = 0;
-    const bool valid_gpu_device = TryParseValidGpuDeviceId(norm_device, gpu_dev_id);
-    const bool fast_gpu_ready = valid_gpu_device && IsFastOnlyGpuRuntimeReady();
+    bool fast_gpu_checked = false;
+    bool fast_gpu_cached = false;
+    auto get_fast_gpu_ready = [&]() -> bool {
+        if (!fast_gpu_checked) {
+            fast_gpu_checked = true;
+            fast_gpu_cached =
+                TryParseValidGpuDeviceId(norm_device, gpu_dev_id) && IsFastOnlyGpuRuntimeReady();
+        }
+        return fast_gpu_cached;
+    };
+    auto plan_needs_no_gpu_probe = [&](NativePlan &plan) -> bool {
+        if (IsCleanStorageMetadataOnlyPlan(input.context, plan)) {
+            if (plan.kind != NativePlanKind::CONSTANT_ROW &&
+                plan.kind != NativePlanKind::EMPTY_RESULT) {
+                plan.storage_metadata_only = true;
+            }
+            return true;
+        }
+        if (IsSmallTzdbCpuPlanEligible(input.context, plan, exec_mode)) {
+            plan.cpu_small_tzdb_eligible = true;
+            return true;
+        }
+        return false;
+    };
     const bool require_native = IsTqexRequired(input.context);
     const auto fusion_policy = GetTqexFusionPolicy(input.context);
     const std::string forced_variant = KernelSelector::ActiveForcedVariantEnv();
@@ -1623,7 +1651,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
         PhysicalKernelDescriptor forced_desc;
         if (!registry.FindById(forced_variant, forced_desc)) {
             forced_unknown = true;
-        } else if (fast_gpu_ready && IsNativeTcrGpuVariantId(forced_variant)) {
+        } else if (IsNativeTcrGpuVariantId(forced_variant) && get_fast_gpu_ready()) {
             force_tcr_gpu_variant = true;
         }
     }
@@ -1649,7 +1677,16 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                 auto candidate = LowerTqexPlan(*active_plan);
                 bool can_use_native_plan =
                     static_cast<bool>(candidate.plan) && candidate.decision.supported;
-                if (can_use_native_plan && fast_gpu_ready) {
+                const bool allow_deferred_fast_probe =
+                    !NativeAggregateBackend::IsFastScanReadyNow() &&
+                    NativeAggregateBackend::HasFastGpuDeviceNode() &&
+                    exec_mode == TqexExecutionMode::AUTO &&
+                    (norm_device == "auto" || norm_device == "cuda:0") &&
+                    forced_variant.empty() &&
+                    (!std::getenv("TQEX_LIBTORCH_LIBRARY") ||
+                     !std::getenv("TQEX_LIBTORCH_LIBRARY")[0]);
+                if (can_use_native_plan && !plan_needs_no_gpu_probe(*candidate.plan) &&
+                    (allow_deferred_fast_probe || get_fast_gpu_ready())) {
                     candidate.plan->grouped_update_many_policy =
                         GetTqexGroupedUpdatePolicy(input.context);
                     candidate.plan->cuda_graph_policy =
@@ -1681,7 +1718,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
 
     state->CapturePlan(*active_plan);
 
-    if (whole_query_claimed || provenance_rejected || forced_unknown || !fast_gpu_ready) {
+    if (whole_query_claimed || provenance_rejected || forced_unknown || !get_fast_gpu_ready()) {
         return;
     }
 
@@ -1970,8 +2007,20 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
         candidate.plan->grouped_update_many_policy = grouped_update_policy;
         candidate.plan->cuda_graph_policy = cuda_graph_policy;
         const string dev_str = GetTqexDevice(context);
+        const bool no_gpu_needed =
+            candidate.plan->kind == NativePlanKind::CONSTANT_ROW ||
+            candidate.plan->kind == NativePlanKind::EMPTY_RESULT ||
+            candidate.plan->storage_metadata_only ||
+            candidate.plan->cpu_small_tzdb_eligible;
+        const bool fast_gpu_expected =
+            NativeAggregateBackend::IsFastScanReadyNow()
+                ? IsFastOnlyGpuRuntimeReady()
+                : (NativeAggregateBackend::HasFastGpuDeviceNode() &&
+                   KernelSelector::ActiveForcedVariantEnv().empty() &&
+                   (!std::getenv("TQEX_LIBTORCH_LIBRARY") ||
+                    !std::getenv("TQEX_LIBTORCH_LIBRARY")[0]));
         const bool forbid_lt =
-            NormalizeTqexDevice(dev_str) != "cpu" && IsFastOnlyGpuRuntimeReady();
+            !no_gpu_needed && NormalizeTqexDevice(dev_str) != "cpu" && fast_gpu_expected;
         auto prepared = PrepareTqexPlan(*candidate.plan, execution_mode, dev_str,
                                         fusion_policy, forbid_lt);
         if (!prepared.supported) {

@@ -16,6 +16,8 @@ import time
 import urllib.error
 import urllib.request
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
 import duckdb
 import pytest
 
@@ -74,7 +76,7 @@ def _http_request(
         headers=headers or {},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             return resp.status, hdrs, resp.read()
     except urllib.error.HTTPError as exc:

@@ -42,7 +42,7 @@ TenzzaDB hooks into DuckDB's optimizer to execute analytical SQL natively on an 
 
 ### ClickBench 100M (43 queries)
 
-On the official 99,997,497-row ClickBench dataset (`mode="auto"`, untuned, standard ZoneMaps only with `emit_agg_stats=false` by default, 43/43 verified against DuckDB 1.3.0), a single **AMD MI325X** with default `.tzdb` v2 columnar compression (`7.84 GB` on disk) completes all 43 queries in **0.162 s** hot and **6.16 s** cold (`drop_caches=3`) with **14.09 s** load time, **0.476 s** cold startup, and **464.3 QPS** (10-connection sustained, `0.000` errors) — ranking **#1 on ClickBench Combined (`1.249×` vs #2 `1.824×`), Hot, Cold, and Concurrent QPS** simultaneously. On hot queries, a single GPU runs **3.21× faster** than the fastest 192-vCPU engine (`intent-gizmosql`), **6.66× faster** than `Sirius` GH200, **9.57× faster** than 192-vCPU ClickHouse, and **18.6× faster** than 192-vCPU DuckDB.
+On the official 99,997,497-row ClickBench dataset (`mode="auto"`, untuned, standard ZoneMaps only with `emit_agg_stats=false` by default, 43/43 verified against DuckDB 1.3.0), a single **AMD MI325X** with default `.tzdb` v2 columnar compression (`7.84 GB` on disk), cost-based compressed-domain CPU execution for small/pruned queries, and bounded streaming overlap with lazy on-demand GPU initialization completes all 43 queries in **0.191 s** hot and **11.93 s** cold (`13.65 s` incl. `43×` startup, genuine `drop_caches=3`) with **13.70 s** load time, **0.040 s** cold startup, and **374.7 QPS** (10-connection sustained, `0.000` errors) — ranking **#1 on ClickBench Combined (`1.373×` vs #2 `1.734×`), Hot (`1.126×`), and Concurrent QPS** simultaneously (and **#4 on default-machine Cold**, fastest local-disk durable Cold total in ClickBench). On hot queries, a single GPU runs **2.72× faster** than the fastest 192-vCPU engine (`intent-gizmosql`), **5.62× faster** than `Sirius` GH200, **8.08× faster** than 192-vCPU ClickHouse, and **15.8× faster** than 192-vCPU DuckDB.
 
 <div align="center">
 <picture>
@@ -54,7 +54,7 @@ On the official 99,997,497-row ClickBench dataset (`mode="auto"`, untuned, stand
 
 | System | Hardware | Hot (43Q) | Shifted Geomean | Cold (43Q) | Load Time |
 |---|---|---:|---:|---:|---:|
-| **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.162 s** | **3.54 ms** | **6.16 s** | **14.09 s** |
+| **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.191 s** | **4.28 ms** | **11.93 s** | **13.70 s** |
 | **TenzzaDB** | 1× NVIDIA H100 SXM5 80 GB (CUDA 13.0) | **0.223 s** | **4.76 ms** | **25.76 s** | **76.40 s** |
 | intent-gizmosql *(tuned #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.519 s | 8.55 ms | 26.40 s | — |
 | elosdb *(untuned #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.584 s | 9.73 ms | 25.75 s | 28 s |

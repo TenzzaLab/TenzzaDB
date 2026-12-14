@@ -299,6 +299,11 @@ TqexExecutionSourceState::TqexExecutionSourceState(ClientContext &context, const
     NativePhaseScope phase_scope("init");
     hook_state_ref = hook_state;
     ValidateGroupedAffineOutputRanges(context, plan);
+    if (plan.cpu_small_tzdb_eligible) {
+        ResetStorageStats();
+        hook_state->RecordNativeQueryExecution(plan.kind);
+        return;
+    }
     grouped_topn_pipeline_qualification =
         QualifyGroupedTopNPipeline(context, plan);
     numeric_pair_count_window_qualification =

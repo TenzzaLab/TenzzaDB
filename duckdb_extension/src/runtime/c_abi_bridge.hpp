@@ -4,6 +4,9 @@
 #include "c_abi_bridge_types.hpp"
 #include "tqex_gpu_tzdb_c_api.h"
 
+#include <atomic>
+#include <mutex>
+
 namespace duckdb {
 namespace tqex {
 
@@ -98,9 +101,26 @@ public:
         const NativeAggregateBackendRequirements &requirements, FastScanKind kind,
         std::shared_future<void> &ready, std::shared_future<shared_ptr<NativeAggregateBackend>> &full);
 
-    // Run the ROCm fast-library device probe once so that HIP context and
-    // kernel-module setup happen during extension load rather than inside
-    // the first query. Returns false when no fast backend is installed.
+    // Fast (<0.01 ms) driver-free check: returns true iff a Linux GPU device node
+    // (/dev/kfd, /dev/nvidiactl, /dev/nvidia0, /dev/dxg) AND a readable fast library
+    // path exist on disk. NEVER calls dlopen or touches ROCm/CUDA drivers.
+    static bool HasFastGpuDeviceNode();
+
+    // Lock-free atomic read returning true iff WarmFastScan has already completed
+    // successfully. NEVER calls dlopen or touches ROCm/CUDA drivers.
+    static bool IsFastScanReadyNow();
+
+    // Idempotently launches ONE background std::async warmup calling WarmFastScan
+    // (dlopen + device probe) if not already ready or in flight. Strictly in-query
+    // opt-in: never invoked during server startup or /health.
+    static void KickoffAsyncWarmFastScan(int32_t device_index);
+
+    // Waits for any in-flight async warmup future (outside singleton mutex) and
+    // falls back to synchronous warmup if none was started.
+    static bool WaitAsyncWarmFastScan(int32_t device_index, string &error);
+
+    // Run the ROCm fast-library device probe once (joining any in-flight async warmup).
+    // Returns false when no fast backend is installed.
     static bool WarmFastScan(int32_t device_index, string &error);
 
     // Process-wide single-instance GPU column store API backed by libtqex_rocm_fast.so
@@ -757,8 +777,12 @@ private:
                            StringDictionaryDestroyFunction string_dictionary_destroy_p,
                            int32_t device_index_p, string path_p);
 
+    void EnsureFastApiBound() const;
+
     void *handle = nullptr;
     bool owns_handle = true;
+    mutable std::atomic<bool> fast_api_bound {true};
+    mutable std::mutex fast_api_bind_mu;
     BatchRowCountFunction batch_row_count = nullptr;
     BatchDeviceIndexFunction batch_device_index = nullptr;
     FilterDestroyFunction filter_destroy = nullptr;

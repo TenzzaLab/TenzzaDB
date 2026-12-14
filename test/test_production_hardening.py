@@ -20,6 +20,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 from pathlib import Path
 
 import duckdb
@@ -513,7 +515,7 @@ def test_http_server_query_timeout_returns_408(tmp_path: Path):
         ready = False
         while time.time() < deadline:
             try:
-                with urllib.request.urlopen(f"{base_url}/health", timeout=1.0) as resp:
+                with _NO_PROXY_OPENER.open(f"{base_url}/health", timeout=1.0) as resp:
                     if resp.status == 200:
                         ready = True
                         break
@@ -523,7 +525,7 @@ def test_http_server_query_timeout_returns_408(tmp_path: Path):
 
         # Warm DB handle via /load first so timeout measures query execution, not DB open.
         req_load = urllib.request.Request(f"{base_url}/load", data=b"", method="POST")
-        with urllib.request.urlopen(req_load, timeout=15.0) as resp:
+        with _NO_PROXY_OPENER.open(req_load, timeout=15.0) as resp:
             assert resp.status == 200
 
         # Send a heavy Cartesian/self-join query with a tight 30ms timeout -> must return HTTP 408!
@@ -541,7 +543,7 @@ def test_http_server_query_timeout_returns_408(tmp_path: Path):
         )
         got_408 = False
         try:
-            with urllib.request.urlopen(req_timeout, timeout=15.0) as resp:
+            with _NO_PROXY_OPENER.open(req_timeout, timeout=15.0) as resp:
                 pytest.fail(f"Expected HTTP 408 timeout, got {resp.status}")
         except urllib.error.HTTPError as err:
             assert err.code == 408, f"Expected HTTP 408, got {err.code}: {err.read().decode()}"
@@ -557,7 +559,7 @@ def test_http_server_query_timeout_returns_408(tmp_path: Path):
             headers={"Content-Type": "text/plain"},
             method="POST",
         )
-        with urllib.request.urlopen(req_ok, timeout=15.0) as resp:
+        with _NO_PROXY_OPENER.open(req_ok, timeout=15.0) as resp:
             assert resp.status == 200
             payload = json.loads(resp.read().decode("utf-8"))
             assert payload["rows"] == [[50, sum(range(50))]]
@@ -665,30 +667,49 @@ def test_zstd_parquet_strict_error_surfaces_outer_block_codec(tmp_path: Path):
     if gpu is None:
         pytest.skip("GPU device unavailable")
 
-    pq_path = tmp_path / "zstd_events.parquet"
-    pq_sql = str(pq_path).replace("'", "''")
+    zstd_path = tmp_path / "zstd_events.parquet"
+    gzip_path = tmp_path / "gzip_events.parquet"
+    zstd_sql = str(zstd_path).replace("'", "''")
+    gzip_sql = str(gzip_path).replace("'", "''")
     builder = duckdb.connect(":memory:", config={"threads": "4"})
     try:
         builder.execute(
             f"COPY (SELECT CAST(i AS BIGINT) AS k, CAST(i * 2 AS BIGINT) AS v FROM range(4096) t(i)) "
-            f"TO '{pq_sql}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+            f"TO '{zstd_sql}' (FORMAT PARQUET, COMPRESSION ZSTD)"
+        )
+        builder.execute(
+            f"COPY (SELECT CAST(i AS BIGINT) AS k, CAST(i * 2 AS BIGINT) AS v FROM range(4096) t(i)) "
+            f"TO '{gzip_sql}' (FORMAT PARQUET, COMPRESSION GZIP)"
         )
     finally:
         builder.close()
 
-    # Strict mode must fail closed with the exact outer block codec diagnostic (Audit #2 Obs-2).
+    # Portable RFC 8878 GPU Zstd executes ZSTD Parquet natively on GPU even in strict tqex-gpu mode.
     strict_con = tqex.connect(":memory:", mode="tqex-gpu", device=gpu, cpu_threads=4)
     try:
+        explain_text = "\n".join(
+            str(r[-1])
+            for r in strict_con.execute(
+                f"EXPLAIN SELECT COUNT(*), SUM(v) FROM read_parquet('{zstd_sql}')"
+            ).fetchall()
+        )
+        assert "TQEX_GPU_FRAGMENT_ROOT" in explain_text
+        assert strict_con.execute(
+            f"SELECT COUNT(*), SUM(v) FROM read_parquet('{zstd_sql}')"
+        ).fetchall() == [(4096, 4096 * 4095)]
+
+        # Unsupported outer block codecs (GZIP without optional nvCOMP gzip) must fail closed
+        # with the exact outer block codec diagnostic (Audit #2 Obs-2).
         with pytest.raises(duckdb.NotImplementedException) as exc_info:
-            strict_con.execute(f"SELECT COUNT(*), SUM(v) FROM read_parquet('{pq_sql}')").fetchall()
+            strict_con.execute(f"SELECT COUNT(*), SUM(v) FROM read_parquet('{gzip_sql}')").fetchall()
         assert "outer block codec" in str(exc_info.value).lower()
     finally:
         strict_con.close()
 
-    # Auto mode must transparently fall back to DuckDB CPU with exact results.
+    # Auto mode must transparently fall back to DuckDB CPU for unsupported codecs with exact results.
     auto_con = tqex.connect(":memory:", mode="auto", device=gpu, cpu_threads=4)
     try:
-        rows = auto_con.execute(f"SELECT COUNT(*), SUM(v) FROM read_parquet('{pq_sql}')").fetchall()
+        rows = auto_con.execute(f"SELECT COUNT(*), SUM(v) FROM read_parquet('{gzip_sql}')").fetchall()
         assert rows == [(4096, 4096 * 4095)]
     finally:
         auto_con.close()

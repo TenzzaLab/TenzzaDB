@@ -136,14 +136,18 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
         }
         if (filters_ok) {
             auto &dt = bind.table.Cast<DuckTableEntry>();
-            const auto *store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-            if (store && store->res_fixed_count_topn && TqexGpuStoreEnabled() &&
+            const auto *store = NativeAggregateBackend::IsFastScanReadyNow()
+                                    ? p.aggregate_backend.Metadata()->GpuColumnStoreAPI()
+                                    : nullptr;
+            if ((!store || store->res_fixed_count_topn) && TqexGpuStoreEnabled() &&
                 TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
                 const StorageIndex col_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[0]);
                 const uint64_t th = TqexGpuTableHash(dt);
-                p.aggregate_backend.Wait();
                 if (EnsureGpuFixedCompColumn(ctx.client, dt, th, bound, col_si,
                                              scan.output_types[0], store)) {
+                    p.aggregate_backend.Wait();
+                    if (!store) store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
+                    if (store && store->res_fixed_count_topn) {
                     const unsigned req_win = full ? (full_window + 1u)
                                                   : static_cast<unsigned>(p.grouped_limit + p.grouped_offset);
                     std::vector<tqex_gpu_store::FixedCountRow> res_rows(req_win);
@@ -180,6 +184,7 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
                             state.hook_state_ref->RecordExecutionPath("fused", "grouped_fixed_count_topn");
                         }
                         return true;
+                    }
                     }
                 }
             }

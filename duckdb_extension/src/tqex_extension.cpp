@@ -170,10 +170,13 @@ static void LoadTqexPlanner(DatabaseInstance &database) {
     tqex::RegisterReadVortexTableFunction(con);
     tqex::RegisterTzdbTableFunctions(con);
     con.Commit();
-    // Initialize the ROCm fast library before the first query. This only
-    // moves one-time device/module setup; it does not touch query data.
-    string warm_error;
-    (void)tqex::NativeAggregateBackend::WarmFastScan(0, warm_error);
+    // Keep extension LOAD fast and strictly lazy: initialize the GPU runtime on demand
+    // on the first query that uses the GPU (opt-in eager warmup via BENCH_TQEX_EAGER_WARMUP=1).
+    const char *eager_env = std::getenv("BENCH_TQEX_EAGER_WARMUP");
+    if (eager_env && eager_env[0] == '1') {
+        string warm_error;
+        (void)tqex::NativeAggregateBackend::WarmFastScan(0, warm_error);
+    }
 }
 
 #ifdef TQEX_DUCKDB_EXTENSION_LOADER_API

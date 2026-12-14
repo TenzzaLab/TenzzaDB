@@ -258,24 +258,22 @@ bool TryTlStringDistinctScan(ExecutionContext &ctx, const NativePlan &plan,
     if (total_rows == 0 || total_rows > (1ull << 27)) {
         return false;
     }
-    const auto *api = plan.aggregate_backend.Metadata()->StringDistinctTLAPI();
-    if (!api) {
-        return false;
-    }
     const idx_t src_col_pre = NumericCast<idx_t>(agg.backend_spec.input_index);
 #ifdef TQEX_PACKED_VARCHAR_130
     if (!scan.column_ids[src_col_pre].IsVirtualColumn() && !ScanFiltersPushed(plan)) {
         auto &dt = table.Cast<DuckTableEntry>();
-        const auto *store = plan.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-        if (store && store->res_string_distinct && TqexGpuStoreEnabled() &&
+        const auto *store = NativeAggregateBackend::IsFastScanReadyNow()
+                                ? plan.aggregate_backend.Metadata()->GpuColumnStoreAPI()
+                                : nullptr;
+        if ((!store || store->res_string_distinct) && TqexGpuStoreEnabled() &&
             TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
             const StorageIndex col_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[src_col_pre]);
             const uint32_t cidx = static_cast<uint32_t>(col_si.GetPrimaryIndex());
             const uint64_t th = TqexGpuTableHash(dt);
-            plan.aggregate_backend.Wait();
 
             const tqex_gpu_store::ColKey full_key{th, total_rows, cidx, 0u};
-            const bool full_resident = (store->has_col(full_key) != tqex_gpu_store::COL_ABSENT);
+            const bool full_resident =
+                (store != nullptr && store->has_col(full_key) != tqex_gpu_store::COL_ABSENT);
 
             // Dict-only substream fast path for `.tzdb` VARCHAR columns not yet resident in VRAM:
             // skips 100% of row `codes`, reads ONLY per-RG unique dictionary strings, caches them
@@ -284,7 +282,8 @@ bool TryTlStringDistinctScan(ExecutionContext &ctx, const NativePlan &plan,
             if (!full_resident) {
                 if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx.client, dt)) {
                     const uint64_t cached_compact_rows = LookupTzdbDictCompactRows(th, cidx);
-                    if (cached_compact_rows > 0ULL && cached_compact_rows != total_rows &&
+                    if (store != nullptr && cached_compact_rows > 0ULL &&
+                        cached_compact_rows != total_rows &&
                         store->has_col({th, cached_compact_rows, cidx, 0u}) ==
                             tqex_gpu_store::COL_VARCHAR_FLAT) {
                         uint64_t distinct_count = 0ULL;
@@ -310,6 +309,9 @@ bool TryTlStringDistinctScan(ExecutionContext &ctx, const NativePlan &plan,
                     uint64_t non_null_rows = 0ULL;
                     bool used_dict_only = false;
                     std::string derr;
+                    if (tz->ColumnCompressedBytes(cidx) <= (32ULL << 20) && !store) {
+                        NativeAggregateBackend::KickoffAsyncWarmFastScan(0);
+                    }
                     if (tz->ColumnCompressedBytes(cidx) <= (32ULL << 20) &&
                         tz->ReadVarcharDictEntriesCpu(cidx, nullptr, 0u, dict_offs, dict_bytes,
                                                       non_null_rows, used_dict_only, derr) &&
@@ -340,9 +342,12 @@ bool TryTlStringDistinctScan(ExecutionContext &ctx, const NativePlan &plan,
                             distinct_count = 1ULL;
                             computed = true;
                         } else {
+                            plan.aggregate_backend.Wait();
+                            if (!store) store = plan.aggregate_backend.Metadata()->GpuColumnStoreAPI();
                             const uint64_t compact_rows =
                                 static_cast<uint64_t>(ne_rows) + (has_empty ? 1ULL : 0ULL);
-                            if (store->upload_varchar_flat != nullptr &&
+                            if (store && store->upload_varchar_flat != nullptr &&
+                                store->res_string_distinct != nullptr &&
                                 compact_rows != total_rows &&
                                 static_cast<uint64_t>(ne_rows) * 2ULL < total_rows &&
                                 ne_rows <= (1u << 23) &&
@@ -379,8 +384,11 @@ bool TryTlStringDistinctScan(ExecutionContext &ctx, const NativePlan &plan,
             }
 
             if (EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, col_si, store)) {
+                plan.aggregate_backend.Wait();
+                if (!store) store = plan.aggregate_backend.Metadata()->GpuColumnStoreAPI();
                 uint64_t distinct_count = 0;
-                if (store->res_string_distinct(th, total_rows, cidx, &distinct_count) == 0) {
+                if (store && store->res_string_distinct &&
+                    store->res_string_distinct(th, total_rows, cidx, &distinct_count) == 0) {
                     results.assign(1, {});
                     results[0].value_kind = TQEX_AGGREGATE_VALUE_KIND_INT64;
                     results[0].int64_value = static_cast<int64_t>(distinct_count);
@@ -391,6 +399,10 @@ bool TryTlStringDistinctScan(ExecutionContext &ctx, const NativePlan &plan,
         }
     }
 #endif
+    const auto *api = plan.aggregate_backend.Metadata()->StringDistinctTLAPI();
+    if (!api) {
+        return false;
+    }
     if (state.resident_cache_build && total_rows <= TQEX_PREPARED_UNGROUPED_AGGREGATE_MAX_ROWS) {
         return false;
     }
@@ -659,23 +671,22 @@ bool TryTlStringContainsCountScan(ExecutionContext &ctx, const NativePlan &plan,
     if (total_rows == 0 || total_rows > (1ull << 27)) {
         return false;
     }
-    const auto *api = plan.aggregate_backend.Metadata()->StringContainsTLAPI();
-    if (!api) {
-        if (tr) std::fprintf(stderr, "tl_contains_count reject=no_api\n");
-        return false;
-    }
 #ifdef TQEX_PACKED_VARCHAR_130
     if (!scan.column_ids[sf.input_index].IsVirtualColumn()) {
         auto &dt = table.Cast<DuckTableEntry>();
-        const auto *store = plan.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-        if (store && store->res_string_contains_count && TqexGpuStoreEnabled() &&
+        const auto *store = NativeAggregateBackend::IsFastScanReadyNow()
+                                ? plan.aggregate_backend.Metadata()->GpuColumnStoreAPI()
+                                : nullptr;
+        if ((!store || store->res_string_contains_count) && TqexGpuStoreEnabled() &&
             TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
             const StorageIndex col_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[sf.input_index]);
             const uint64_t th = TqexGpuTableHash(dt);
-            plan.aggregate_backend.Wait();
             if (EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, col_si, store)) {
+                plan.aggregate_backend.Wait();
+                if (!store) store = plan.aggregate_backend.Metadata()->GpuColumnStoreAPI();
                 uint64_t matched = 0;
-                if (store->res_string_contains_count(
+                if (store && store->res_string_contains_count &&
+                    store->res_string_contains_count(
                         th, total_rows, static_cast<uint32_t>(col_si.GetPrimaryIndex()),
                         reinterpret_cast<const uint8_t *>(sf.literal.data()),
                         static_cast<uint32_t>(sf.literal.size()),
@@ -690,6 +701,11 @@ bool TryTlStringContainsCountScan(ExecutionContext &ctx, const NativePlan &plan,
         }
     }
 #endif
+    const auto *api = plan.aggregate_backend.Metadata()->StringContainsTLAPI();
+    if (!api) {
+        if (tr) std::fprintf(stderr, "tl_contains_count reject=no_api\n");
+        return false;
+    }
     if (state.resident_cache_build && total_rows <= TQEX_PREPARED_UNGROUPED_AGGREGATE_MAX_ROWS) {
         if (tr) std::fprintf(stderr, "tl_contains_count reject=cache_build rows=%llu\n",
                              (unsigned long long)total_rows);
@@ -1794,16 +1810,17 @@ bool TryTlStringCountTopNScan(ExecutionContext &ctx, const NativePlan &p,
     const auto total_rows = TqexGetTableTotalRows(ctx.client, dt);
     if (total_rows == 0 || total_rows > (1ull << 27)) return false;
 
-    const auto *api = p.aggregate_backend.Metadata()->StringCountTopNTLAPI();
-    if (!api) return false;
-
     {
-        const auto *store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-        if (store && store->res_string_count_topn && TqexGpuStoreEnabled()) {
+        const auto *store = NativeAggregateBackend::IsFastScanReadyNow()
+                                ? p.aggregate_backend.Metadata()->GpuColumnStoreAPI()
+                                : nullptr;
+        if ((!store || store->res_string_count_topn) && TqexGpuStoreEnabled()) {
             const StorageIndex col_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[key_col]);
             const uint64_t th = TqexGpuTableHash(dt);
-            p.aggregate_backend.Wait();
             if (EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, col_si, store)) {
+                p.aggregate_backend.Wait();
+                if (!store) store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
+                if (store && store->res_string_count_topn) {
                 struct ResEmitRow {
                     string key;
                     bool is_null = false;
@@ -1845,9 +1862,12 @@ bool TryTlStringCountTopNScan(ExecutionContext &ctx, const NativePlan &p,
                     }
                     return true;
                 }
+                }
             }
         }
     }
+    const auto *api = p.aggregate_backend.Metadata()->StringCountTopNTLAPI();
+    if (!api) return false;
 
     if (state.resident_cache_build) {
         return false;

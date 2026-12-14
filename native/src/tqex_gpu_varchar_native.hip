@@ -8932,16 +8932,25 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
         }
     }
 
-    tqex_fast_pool::PinnedSlotLease lease =
-        tqex_fast_pool::AcquirePinnedSlot(tqex_fast_pool::DefaultPinnedSlotBytes(), true);
+    size_t est_uncomp_total = 0u;
+    for (uint32_t i = 0u; i < num_segs; ++i) {
+        if (chunks[i].validity_mode != TZDB_VAL_ALL_NULL) {
+            est_uncomp_total += static_cast<size_t>(tzdb_align_up_u64(std::max<uint64_t>(chunks[i].uncompressed_bytes, chunks[i].compressed_bytes), 4096u));
+        }
+    }
+    const size_t want_slot = std::min<size_t>(
+        tqex_fast_pool::DefaultPinnedSlotBytes(),
+        std::max<size_t>(8ULL << 20, est_uncomp_total * 2u + (2ULL << 20)));
+    tqex_fast_pool::PinnedSlotLease lease = tqex_fast_pool::AcquirePinnedSlot(want_slot, true);
     if (!lease.valid) return nullptr;
 
-    // Partition chunks into waves matching half of the pre-warmed PinnedSlotLease
-    // (60 MiB waves on >= 64 GiB GPUs with 128 MiB slots, 30 MiB on 64 MiB, 15 MiB on 32 MiB).
+    // Partition chunks into waves matching half of the acquired PinnedSlotLease.
     const size_t kMaxWaveBytes =
         (lease.bytes >= (128ULL << 20)) ? (60ULL << 20)
-                                        : ((lease.bytes >= (64ULL << 20)) ? (30ULL << 20)
-                                                                          : (15ULL << 20));
+        : (lease.bytes >= (64ULL << 20)) ? (30ULL << 20)
+        : (lease.bytes >= (32ULL << 20)) ? (15ULL << 20)
+        : (lease.bytes >= (16ULL << 20)) ? (7ULL << 20)
+                                         : (3ULL << 20);
     struct WaveRange {
         uint32_t c0;
         uint32_t c1;

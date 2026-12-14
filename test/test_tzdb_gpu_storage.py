@@ -122,24 +122,37 @@ def _create_empty_shell_db(shell_db: Path, ref_db: Path) -> None:
 
 
 def test_warmup_runtime_zero_resident_bytes(tmp_path: Path) -> None:
+    import json
+    import subprocess
+    import sys
+
     device = _detect_gpu_device()
     if device is None:
         pytest.skip("GPU required")
     db_path = tmp_path / "empty.db"
-    con = tqex.connect(str(db_path), mode="auto", device=device)
-    try:
-        warmed = con.execute("SELECT tqex_warmup_runtime()").fetchone()[0]
-        assert warmed is True
-        stats = dict(
-            zip(
-                [d[0] for d in con.execute("SELECT * FROM tqex_storage_stats()").description],
-                con.execute("SELECT * FROM tqex_storage_stats()").fetchone(),
-            )
-        )
-        assert stats["resident_bytes"] == 0
-        assert stats["rg_loaded"] == 0
-    finally:
-        con.close()
+    probe = """
+import json, sys, tqex
+db_path, device = sys.argv[1], sys.argv[2]
+con = tqex.connect(db_path, mode="auto", device=device)
+try:
+    warmed = con.execute("SELECT tqex_warmup_runtime()").fetchone()[0]
+    cur = con.execute("SELECT * FROM tqex_storage_stats()")
+    stats = dict(zip([d[0] for d in cur.description], cur.fetchone()))
+    print(json.dumps({"warmed": warmed, "resident_bytes": stats["resident_bytes"], "rg_loaded": stats["rg_loaded"]}))
+finally:
+    con.close()
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", probe, str(db_path), device],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    res = json.loads(proc.stdout.strip())
+    assert res["warmed"] is True
+    assert res["resident_bytes"] == 0
+    assert res["rg_loaded"] == 0
 
 
 @pytest.mark.parametrize("outer_codec", ["auto", "zstd", "lz4_rans", "lz4", "rans", "none"])
@@ -1063,3 +1076,199 @@ def test_tzdb_varchar_substreams_rle_unique_and_wide_for_bp(
     finally:
         gpu_con.close()
         cpu_con.close()
+
+
+def test_wave44_tzdb_cpu_fast_path_all_shapes_and_zero_gpu_load(tmp_path: Path) -> None:
+    """Verify all 5 Wave 4.4 cost-based compressed-domain CPU .tzdb execution shapes:
+    1) ungrouped & linear aggregates (incl. RLE/CONSTANT & NULLs),
+    2) small/pruned grouped aggregates (fixed, VARCHAR, DATE_TRUNC, EXTRACT_MINUTE, CASE),
+    3) selective point-equality FILTERED_SCAN,
+    4) ZoneMap-guided fixed-key Top-K ORDERED_FILTERED_SCAN,
+    5) sorted-dictionary VARCHAR Top-K ORDERED_FILTERED_SCAN.
+    Verifies exact DuckDB oracle parity, exact `tzdb_cpu_*` operator families, zero GPU `.so`
+    load in a fresh subprocess, and clean forced `--mode tqex-gpu` parity."""
+    import subprocess
+    import sys
+
+    ref_db = tmp_path / "w44_ref.db"
+    shell_db = tmp_path / "w44_shell.db"
+    tzdb_path = tmp_path / "w44_t.tzdb"
+    n_rows = 260_000
+
+    con = duckdb.connect(str(ref_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        con.execute(
+            """
+            CREATE TABLE w44_t (
+                cid INTEGER NOT NULL,
+                adv SMALLINT NOT NULL,
+                width SMALLINT NOT NULL,
+                uid BIGINT NOT NULL,
+                ts TIMESTAMP NOT NULL,
+                flag1 SMALLINT NOT NULL,
+                flag2 SMALLINT NOT NULL,
+                phrase VARCHAR NOT NULL,
+                url VARCHAR NOT NULL
+            )
+            """
+        )
+        con.execute(
+            f"""
+            INSERT INTO w44_t
+            SELECT
+                CAST(CASE WHEN i < 6000 THEN 62 ELSE (i / 10000) + 100 END AS INTEGER) AS cid,
+                CAST(CASE WHEN i % 11 = 0 THEN (i % 7) + 1 ELSE 0 END AS SMALLINT) AS adv,
+                CAST(800 + (i % 64) * 16 AS SMALLINT) AS width,
+                CAST(100000000 + i * 17 AS BIGINT) AS uid,
+                TIMESTAMP '2024-07-01 00:00:00' + INTERVAL (i) SECOND AS ts,
+                CAST(CASE WHEN i % 5 = 0 THEN 0 ELSE 1 END AS SMALLINT) AS flag1,
+                CAST(CASE WHEN i % 3 = 0 THEN 0 ELSE 1 END AS SMALLINT) AS flag2,
+                CASE
+                    WHEN i % 4 = 0 THEN ''
+                    ELSE 'term_' || lpad(CAST((i * 31) % 500 AS VARCHAR), 4, '0')
+                END AS phrase,
+                CASE
+                    WHEN i % 13 = 0 THEN 'https://example.org/needle/' || CAST(i % 200 AS VARCHAR)
+                    ELSE 'https://example.org/item/' || CAST(i % 500 AS VARCHAR)
+                END AS url
+            FROM range({n_rows}) t(i)
+            """
+        )
+        con.execute("CHECKPOINT")
+        cols = con.execute("DESCRIBE w44_t").fetchall()
+    finally:
+        con.close()
+
+    col_defs = ", ".join(f'"{c[0]}" {c[1]}' + (" NOT NULL" if c[2] == "NO" else "") for c in cols)
+    sh = duckdb.connect(str(shell_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        sh.execute(f"CREATE TABLE w44_t ({col_defs})")
+        sh.execute("CHECKPOINT")
+    finally:
+        sh.close()
+
+    writer = tqex.connect(str(ref_db), mode="auto", device="cpu")
+    try:
+        wrow = writer.execute(
+            "SELECT * FROM tqex_write_tzdb(?, 'w44_t', 'SELECT * FROM w44_t', 'zstd')",
+            [str(tzdb_path)],
+        ).fetchone()
+        assert wrow[0] == n_rows
+    finally:
+        writer.close()
+
+    shape_queries = [
+        ("tzdb_cpu_ungrouped_agg", "SELECT COUNT(*) FROM w44_t WHERE adv <> 0"),
+        ("tzdb_cpu_ungrouped_agg", "SELECT SUM(adv), COUNT(*), AVG(width) FROM w44_t"),
+        ("tzdb_cpu_ungrouped_agg", "SELECT AVG(uid) FROM w44_t"),
+        (
+            "tzdb_cpu_linear_agg",
+            "SELECT SUM(width), SUM(width + 1), SUM(width + 2), SUM(width + 3) FROM w44_t",
+        ),
+        (
+            "tzdb_cpu_grouped_agg",
+            "SELECT adv, COUNT(*) FROM w44_t WHERE adv <> 0 GROUP BY adv ORDER BY COUNT(*) DESC",
+        ),
+        (
+            "tzdb_cpu_grouped_agg",
+            "SELECT url, COUNT(*) AS c FROM w44_t WHERE cid = 62 AND ts >= TIMESTAMP '2024-07-01 00:10:00' AND ts <= TIMESTAMP '2024-07-01 01:30:00' GROUP BY url ORDER BY c DESC LIMIT 10",
+        ),
+        (
+            "tzdb_cpu_grouped_agg",
+            "SELECT DATE_TRUNC('minute', ts) AS m, COUNT(*) AS c FROM w44_t WHERE cid = 62 GROUP BY m ORDER BY m ASC LIMIT 15",
+        ),
+        (
+            "tzdb_cpu_grouped_agg",
+            "SELECT CASE WHEN flag1 = 0 AND flag2 = 0 THEN phrase ELSE '' END AS p, COUNT(*) AS c FROM w44_t WHERE cid = 62 GROUP BY p ORDER BY c DESC LIMIT 10",
+        ),
+        (
+            "tzdb_cpu_point_select",
+            "SELECT uid, cid, adv, phrase FROM w44_t WHERE uid = 100001700",
+        ),
+        (
+            "tzdb_cpu_zonemap_topk",
+            "SELECT ts, uid, url FROM w44_t WHERE url LIKE '%needle%' ORDER BY ts ASC LIMIT 10",
+        ),
+        (
+            "tzdb_cpu_zonemap_topk",
+            "SELECT ts, phrase FROM w44_t WHERE phrase <> '' ORDER BY ts DESC LIMIT 10 OFFSET 2",
+        ),
+        (
+            "tzdb_cpu_sorted_dict_topk",
+            "SELECT phrase FROM w44_t WHERE phrase <> '' ORDER BY phrase ASC LIMIT 10 OFFSET 5",
+        ),
+        (
+            "tzdb_cpu_sorted_dict_topk",
+            "SELECT phrase FROM w44_t WHERE phrase <> '' ORDER BY phrase DESC LIMIT 10",
+        ),
+    ]
+
+    ref_con = duckdb.connect(str(ref_db), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        expected = {sql: ref_con.execute(sql).fetchall() for _, sql in shape_queries}
+    finally:
+        ref_con.close()
+
+    # Subprocess check: ALL 5 shapes execute in mode='auto' with exact `tzdb_cpu_*` families
+    # and ZERO load of `libtqex_rocm_fast.so` or `libtorch`.
+    probe_code = """
+import json, pathlib, sys
+import tqex
+shell_db, queries_json = sys.argv[1], sys.argv[2]
+queries = json.loads(queries_json)
+con = tqex.connect(shell_db, mode="auto", read_only=True)
+out = []
+try:
+    for exp_fam, sql in queries:
+        rows = con.execute(sql).fetchall()
+        st = con.status()
+        out.append({"sql": sql, "exp_fam": exp_fam, "fam": st.get("operator_family"), "tier": st.get("kernel_tier"), "n": len(rows)})
+    maps = pathlib.Path("/proc/self/maps").read_text(encoding="utf-8", errors="replace")
+    print(json.dumps({
+        "results": out,
+        "has_fast_so": "libtqex_rocm_fast.so" in maps,
+        "has_libtorch": "libtorch" in maps.lower(),
+    }))
+finally:
+    con.close()
+"""
+    import json
+
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_code, str(shell_db), json.dumps(shape_queries)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    payload = json.loads(proc.stdout.strip())
+    assert payload["has_fast_so"] is False, (
+        "All 5 CPU-routed .tzdb shapes must execute with zero libtqex_rocm_fast.so load"
+    )
+    assert payload["has_libtorch"] is False
+    for rec in payload["results"]:
+        assert rec["tier"] == "fused", f"Expected fused tier on `{rec['sql']}`, got {rec}"
+        assert rec["fam"] == rec["exp_fam"], (
+            f"Expected {rec['exp_fam']} on `{rec['sql']}`, got {rec['fam']}"
+        )
+
+    # Full value-level oracle parity in BOTH mode='auto' (CPU .tzdb) and forced mode='tqex-gpu'.
+    auto_con = tqex.connect(str(shell_db), mode="auto", read_only=True)
+    try:
+        for _, sql in shape_queries:
+            got = auto_con.execute(sql).fetchall()
+            ok, reason = compare_query_results(got, expected[sql], sql, db_path=str(ref_db))
+            assert ok, f"Wave 4.4 CPU .tzdb parity mismatch on `{sql}`: {reason}"
+    finally:
+        auto_con.close()
+
+    device = _detect_gpu_device()
+    if device:
+        gpu_con = tqex.connect(str(shell_db), mode="tqex-gpu", device=device, read_only=True)
+        try:
+            for _, sql in shape_queries:
+                got = gpu_con.execute(sql).fetchall()
+                ok, reason = compare_query_results(got, expected[sql], sql, db_path=str(ref_db))
+                assert ok, f"Forced GPU parity mismatch on `{sql}`: {reason}"
+        finally:
+            gpu_con.close()
