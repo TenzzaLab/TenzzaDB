@@ -5,6 +5,8 @@
 
 #include "storage/tzdb_json_codec.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/file_open_flags.hpp"
 #include "duckdb/common/file_system.hpp"
 #include "duckdb/common/types/string_type.hpp"
@@ -537,6 +539,128 @@ bool StreamLinesFromFile(FileSystem &fs, const std::string &path, LineCallback o
     }
 }
 
+bool IsLikelyCompressedNdjsonPath(const std::string &path) {
+    const std::string lower = StringUtil::Lower(path);
+    return StringUtil::EndsWith(lower, ".gz") || StringUtil::EndsWith(lower, ".gzip") ||
+           StringUtil::EndsWith(lower, ".zst") || StringUtil::EndsWith(lower, ".zstd") ||
+           StringUtil::EndsWith(lower, ".bz2") || StringUtil::EndsWith(lower, ".xz") ||
+           StringUtil::EndsWith(lower, ".lz4");
+}
+
+// Streams complete lines whose starting byte offset lies in [range_start, range_end) from an
+// uncompressed seekable NDJSON file. Seeking to (range_start - 1) and skipping through the first
+// '\n' guarantees an exact partition with zero duplicate or dropped lines across adjacent slices.
+template <typename LineCallback>
+bool StreamLinesFromFileRange(FileSystem &fs, const std::string &path, uint64_t range_start,
+                              uint64_t range_end, LineCallback on_line, std::string &err) {
+    if (range_start >= range_end) {
+        return true;
+    }
+    try {
+        unique_ptr<FileHandle> fh = fs.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+        if (!fh || !fh->CanSeek()) {
+            err = "failed to open seekable NDJSON file: " + path;
+            return false;
+        }
+        uint64_t file_pos = (range_start > 0ULL) ? (range_start - 1ULL) : 0ULL;
+        fh->Seek(static_cast<idx_t>(file_pos));
+
+        std::vector<char> buf(kNdjsonReadBufBytes);
+        std::string carry;
+        carry.reserve(4096u);
+        bool skipping_first = (range_start > 0ULL);
+        uint64_t line_start_pos = file_pos;
+
+        for (;;) {
+            const int64_t n = fh->Read(buf.data(), static_cast<idx_t>(buf.size()));
+            if (n <= 0) {
+                break;
+            }
+            const char *base = buf.data();
+            const char *p = base;
+            const char *end = base + n;
+            const uint64_t buf_start_pos = file_pos;
+            file_pos += static_cast<uint64_t>(n);
+
+            if (skipping_first) {
+                const char *nl = static_cast<const char *>(std::memchr(p, '\n', end - p));
+                if (nl == nullptr) {
+                    if (file_pos >= range_end) {
+                        return true;
+                    }
+                    continue;
+                }
+                p = nl + 1;
+                skipping_first = false;
+                line_start_pos = buf_start_pos + static_cast<uint64_t>(p - base);
+                if (line_start_pos >= range_end) {
+                    return true;
+                }
+            }
+
+            while (p < end) {
+                if (carry.empty()) {
+                    line_start_pos = buf_start_pos + static_cast<uint64_t>(p - base);
+                    if (line_start_pos >= range_end) {
+                        return true;
+                    }
+                }
+                const char *nl = static_cast<const char *>(std::memchr(p, '\n', end - p));
+                if (nl == nullptr) {
+                    if (carry.size() + static_cast<size_t>(end - p) <= kMaxSingleJsonLineBytes) {
+                        carry.append(p, static_cast<size_t>(end - p));
+                    } else {
+                        carry.clear();
+                        carry.push_back('\x01');
+                    }
+                    break;
+                }
+                const char *line_ptr = nullptr;
+                size_t line_len = 0u;
+                if (!carry.empty()) {
+                    if (carry[0] != '\x01' &&
+                        carry.size() + static_cast<size_t>(nl - p) <= kMaxSingleJsonLineBytes) {
+                        carry.append(p, static_cast<size_t>(nl - p));
+                        line_ptr = carry.data();
+                        line_len = carry.size();
+                    }
+                } else {
+                    line_ptr = p;
+                    line_len = static_cast<size_t>(nl - p);
+                }
+                while (line_len > 0u && line_ptr[line_len - 1u] == '\r') {
+                    --line_len;
+                }
+                if (line_ptr != nullptr && line_len > 0u) {
+                    if (!on_line(line_ptr, line_len)) {
+                        return true;
+                    }
+                }
+                carry.clear();
+                p = nl + 1;
+                const uint64_t next_pos = buf_start_pos + static_cast<uint64_t>(p - base);
+                if (next_pos >= range_end) {
+                    return true;
+                }
+            }
+        }
+
+        if (!skipping_first && !carry.empty() && carry[0] != '\x01' && line_start_pos < range_end) {
+            size_t len = carry.size();
+            while (len > 0u && carry[len - 1u] == '\r') {
+                --len;
+            }
+            if (len > 0u) {
+                (void)on_line(carry.data(), len);
+            }
+        }
+        return true;
+    } catch (const std::exception &ex) {
+        err = std::string("error reading NDJSON byte range from '") + path + "': " + ex.what();
+        return false;
+    }
+}
+
 void CopyNameTruncated(char dst[TZDB_COL_NAME_MAX], const std::string &src) {
     std::memset(dst, 0, TZDB_COL_NAME_MAX);
     const size_t n = std::min<size_t>(src.size(), TZDB_COL_NAME_MAX - 1u);
@@ -844,9 +968,55 @@ bool WriteNdjsonFilesToTzdb(ClientContext &ctx, const std::string &tzdb_path,
 
     const unsigned hw = std::thread::hardware_concurrency();
     const size_t max_workers = std::max<size_t>(1u, std::min<size_t>(hw ? hw : 4u, 16u));
-    const size_t num_workers = std::min<size_t>(max_workers, file_paths.size());
 
-    std::atomic<size_t> next_file(0u);
+    struct NdjsonWorkSlice {
+        size_t file_idx;
+        uint64_t byte_start;
+        uint64_t byte_end;
+        bool is_byte_range;
+    };
+    std::vector<NdjsonWorkSlice> work_slices;
+    const uint64_t kParallelSplitThresholdBytes = 16ULL * 1024ULL * 1024ULL;
+    for (size_t fi = 0; fi < file_paths.size(); ++fi) {
+        bool split_done = false;
+        if (max_workers > 1u && !IsLikelyCompressedNdjsonPath(file_paths[fi])) {
+            try {
+                unique_ptr<FileHandle> fh = fs.OpenFile(file_paths[fi], FileFlags::FILE_FLAGS_READ);
+                if (fh && fh->CanSeek()) {
+                    const int64_t fsz = fh->GetFileSize();
+                    if (fsz >= static_cast<int64_t>(kParallelSplitThresholdBytes)) {
+                        const uint64_t total_sz = static_cast<uint64_t>(fsz);
+                        const uint64_t target_slices = static_cast<uint64_t>(max_workers) * 4ULL;
+                        uint64_t slice_sz = (total_sz + target_slices - 1ULL) / target_slices;
+                        slice_sz = std::max<uint64_t>(8ULL * 1024ULL * 1024ULL,
+                                                      std::min<uint64_t>(slice_sz, 64ULL * 1024ULL * 1024ULL));
+                        for (uint64_t off = 0ULL; off < total_sz; off += slice_sz) {
+                            NdjsonWorkSlice sl;
+                            sl.file_idx = fi;
+                            sl.byte_start = off;
+                            sl.byte_end = std::min<uint64_t>(off + slice_sz, total_sz);
+                            sl.is_byte_range = true;
+                            work_slices.push_back(sl);
+                        }
+                        split_done = true;
+                    }
+                }
+            } catch (...) {
+                split_done = false;
+            }
+        }
+        if (!split_done) {
+            NdjsonWorkSlice sl;
+            sl.file_idx = fi;
+            sl.byte_start = 0ULL;
+            sl.byte_end = 0ULL;
+            sl.is_byte_range = false;
+            work_slices.push_back(sl);
+        }
+    }
+
+    const size_t num_workers = std::min<size_t>(max_workers, work_slices.size());
+    std::atomic<size_t> next_slice(0u);
     std::atomic<bool> failed(false);
     std::mutex err_mu;
     std::string shared_err;
@@ -911,10 +1081,12 @@ bool WriteNdjsonFilesToTzdb(ClientContext &ctx, const std::string &tzdb_path,
             if (failed.load(std::memory_order_acquire)) {
                 return;
             }
-            const size_t fi = next_file.fetch_add(1u, std::memory_order_relaxed);
-            if (fi >= file_paths.size()) {
+            const size_t si = next_slice.fetch_add(1u, std::memory_order_relaxed);
+            if (si >= work_slices.size()) {
                 break;
             }
+            const NdjsonWorkSlice &slice = work_slices[si];
+            const size_t fi = slice.file_idx;
             std::string lerr;
             auto on_line = [&](const char *line, size_t len) -> bool {
                 if (failed.load(std::memory_order_acquire)) {
@@ -940,7 +1112,12 @@ bool WriteNdjsonFilesToTzdb(ClientContext &ctx, const std::string &tzdb_path,
                 }
                 return true;
             };
-            if (!StreamLinesFromFile(fs, file_paths[fi], on_line, lerr)) {
+            const bool ok =
+                slice.is_byte_range
+                    ? StreamLinesFromFileRange(fs, file_paths[fi], slice.byte_start,
+                                               slice.byte_end, on_line, lerr)
+                    : StreamLinesFromFile(fs, file_paths[fi], on_line, lerr);
+            if (!ok) {
                 set_error(lerr);
                 return;
             }
@@ -1010,9 +1187,25 @@ bool WriteNdjsonFilesToTzdb(ClientContext &ctx, const std::string &tzdb_path,
         }
     }
 
+    std::string logical_col_name = "j";
+    if (!table_name.empty()) {
+        try {
+            auto entry = Catalog::GetEntry<TableCatalogEntry>(
+                ctx, INVALID_CATALOG, DEFAULT_SCHEMA, table_name, OnEntryNotFound::RETURN_NULL);
+            if (entry && entry->GetColumns().LogicalColumnCount() == 1u) {
+                const auto &col = entry->GetColumns().GetColumn(LogicalIndex(0u));
+                if (!col.Name().empty()) {
+                    logical_col_name = col.Name();
+                }
+            }
+        } catch (...) {
+            // Best-effort catalog lookup; keep default "j" if target table is not yet created.
+        }
+    }
+
     std::vector<TzdbJsonLogicalColDesc> lcols(1u);
     std::memset(&lcols[0], 0, sizeof(TzdbJsonLogicalColDesc));
-    CopyNameTruncated(lcols[0].name, "j");
+    CopyNameTruncated(lcols[0].name, logical_col_name);
     lcols[0].logical_type = TZDB_TYPE_VARCHAR;
     lcols[0].is_json = 1u;
     lcols[0].nullable = 1u;

@@ -911,7 +911,34 @@ TcrDeviceColumn EvaluateFunctionRecursiveOnGpu(TcrExecRuntimeState &state,
         }
     }
 
-    // 2. Temporal EXTRACT YEAR / HOUR / MINUTE, to_timestamp(DOUBLE), and DATE_TRUNC on GPU.
+    // 2. Temporal EXTRACT YEAR / HOUR / MINUTE, to_timestamp(DOUBLE), date_diff, and DATE_TRUNC on GPU.
+    if ((lname == "date_diff" || lname == "datediff") && fn.children.size() == 3 &&
+        fn.return_type.id() == LogicalTypeId::BIGINT) {
+        bool u_null = false;
+        std::string unit;
+        const LogicalTypeId t1 = fn.children[1]->return_type.id();
+        const LogicalTypeId t2 = fn.children[2]->return_type.id();
+        if (TryExtractConstString(*fn.children[0], u_null, unit) && !u_null && t1 == t2 &&
+            (t1 == LogicalTypeId::TIMESTAMP || t1 == LogicalTypeId::TIMESTAMP_TZ)) {
+            TcrDeviceColumn s_col = EvaluateExprOnGpu(state, input, *fn.children[1], site);
+            TcrDeviceColumn e_col = EvaluateExprOnGpu(state, input, *fn.children[2], site);
+            TcrDeviceColumn diff_out;
+            if (TryEvaluateGpuDateDiff(state, unit, s_col, e_col, fn.return_type, diff_out)) {
+                return diff_out;
+            }
+            // Fail closed via DuckDB leaf evaluation without re-evaluating children.
+            TcrDeviceColumn u_col = EvaluateExprOnGpu(state, input, *fn.children[0], site);
+            std::vector<const TcrDeviceColumn *> ptrs;
+            ptrs.push_back(&u_col);
+            ptrs.push_back(&s_col);
+            ptrs.push_back(&e_col);
+            std::vector<LogicalType> types;
+            types.push_back(fn.children[0]->return_type);
+            types.push_back(fn.children[1]->return_type);
+            types.push_back(fn.children[2]->return_type);
+            return EvaluateLeafNodeViaDuckDB(state, fn, ptrs, types);
+        }
+    }
     if (lname == "to_timestamp" && fn.children.size() == 1 &&
         fn.children[0]->return_type.id() == LogicalTypeId::DOUBLE &&
         fn.return_type.id() == LogicalTypeId::TIMESTAMP_TZ) {

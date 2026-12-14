@@ -35,5 +35,11 @@ bool TryEvaluateGpuToTimestampSec(TcrExecRuntimeState &state, const TcrDeviceCol
 bool TryEvaluateGpuExtractHour(TcrExecRuntimeState &state, const TcrDeviceColumn &ts_col,
                                const LogicalType &return_type, TcrDeviceColumn &out_col);
 
+// Evaluates `date_diff(unit, start_ts, end_ts)` for TIMESTAMP / TIMESTAMP_TZ on GPU with exact
+// DuckDB boundary-truncation semantics, non-finite -> NULL handling, and DST fail-closed guard.
+bool TryEvaluateGpuDateDiff(TcrExecRuntimeState &state, const std::string &unit,
+                            const TcrDeviceColumn &start_col, const TcrDeviceColumn &end_col,
+                            const LogicalType &return_type, TcrDeviceColumn &out_col);
+
 } // namespace tqex
 } // namespace duckdb

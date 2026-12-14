@@ -1,0 +1,19 @@
+{
+  "system": "TenzzaDB",
+  "date": "2026-12-14",
+  "machine": "GPU",
+  "cluster_size": 1,
+  "comment": "Native lossless .tzdb JSON columnar storage + GPU resident execution (tuned=no, cache=false)",
+  "tags": [
+    "C++",
+    "column-oriented",
+    "DuckDB derivative",
+    "embedded",
+    "gpu"
+  ],
+  "retains_structure": "yes",
+  "tuned": "no",
+  "load_time": 0.0,
+  "data_size": 0,
+  "result": []
+}

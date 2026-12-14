@@ -435,8 +435,42 @@ __global__ void PackByteValidToBitmaskKernel(const uint8_t *__restrict__ d_valid
 // 3. VARCHAR Measure + Arbitrary-Size 3-Level Exclusive Scan + Gather Kernels
 // ============================================================================
 
+__device__ __forceinline__ VarcharNativeRowSpan ReadFlexStrRowFastDev(
+    const FlexStrColDev &col, uint64_t abs_row, uint32_t uniform_rg_stride,
+    const uint64_t *&sym_out, const uint8_t *&slen_out) {
+    if (col.kind == 1 && uniform_rg_stride > 0u) {
+        const uint32_t seg_idx = static_cast<uint32_t>(abs_row / uniform_rg_stride);
+        if (seg_idx < col.vn.num_segs) {
+            const uint32_t r_in_seg =
+                static_cast<uint32_t>(abs_row - static_cast<uint64_t>(seg_idx) * uniform_rg_stride);
+            return ReadVNativeSegRowDev(col.vn, seg_idx, r_in_seg, sym_out, slen_out);
+        }
+    }
+    return ReadFlexStrRowDev(col, abs_row, sym_out, slen_out);
+}
+
+__device__ __forceinline__ void CopyBytesFastDev(uint8_t *dst, const uint8_t *src, uint32_t len) {
+    uint32_t b = 0u;
+    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 3u) == 0u) {
+        for (; b + 4u <= len; b += 4u) {
+            *reinterpret_cast<uint32_t *>(dst + b) = *reinterpret_cast<const uint32_t *>(src + b);
+        }
+    } else {
+        for (; b + 4u <= len; b += 4u) {
+            dst[b] = src[b];
+            dst[b + 1u] = src[b + 1u];
+            dst[b + 2u] = src[b + 2u];
+            dst[b + 3u] = src[b + 3u];
+        }
+    }
+    for (; b < len; ++b) {
+        dst[b] = src[b];
+    }
+}
+
 __global__ void MeasureFlexVarcharKernel(FlexStrColDev col, const uint32_t *__restrict__ d_row_ids,
-                                         uint64_t out_rows, uint32_t *__restrict__ d_out_lengths,
+                                         uint64_t out_rows, uint32_t uniform_rg_stride,
+                                         uint32_t *__restrict__ d_out_lengths,
                                          uint8_t *__restrict__ d_out_valid_bytes) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < out_rows;
@@ -444,7 +478,7 @@ __global__ void MeasureFlexVarcharKernel(FlexStrColDev col, const uint32_t *__re
         const uint64_t r = d_row_ids ? static_cast<uint64_t>(d_row_ids[i]) : i;
         const uint64_t *sym = nullptr;
         const uint8_t *slen = nullptr;
-        const VarcharNativeRowSpan sp = ReadFlexStrRowDev(col, r, sym, slen);
+        const VarcharNativeRowSpan sp = ReadFlexStrRowFastDev(col, r, uniform_rg_stride, sym, slen);
         if (sp.is_null) {
             d_out_lengths[i] = 0u;
             if (d_out_valid_bytes) d_out_valid_bytes[i] = 0u;
@@ -458,7 +492,7 @@ __global__ void MeasureFlexVarcharKernel(FlexStrColDev col, const uint32_t *__re
 }
 
 __global__ void GatherFlexVarcharKernel(FlexStrColDev col, const uint32_t *__restrict__ d_row_ids,
-                                        uint64_t out_rows,
+                                        uint64_t out_rows, uint32_t uniform_rg_stride,
                                         const uint32_t *__restrict__ d_out_offsets,
                                         const uint32_t *__restrict__ d_out_lengths,
                                         uint8_t *__restrict__ d_out_bytes) {
@@ -470,15 +504,34 @@ __global__ void GatherFlexVarcharKernel(FlexStrColDev col, const uint32_t *__res
         const uint64_t r = d_row_ids ? static_cast<uint64_t>(d_row_ids[i]) : i;
         const uint64_t *sym = nullptr;
         const uint8_t *slen = nullptr;
-        const VarcharNativeRowSpan sp = ReadFlexStrRowDev(col, r, sym, slen);
+        const VarcharNativeRowSpan sp = ReadFlexStrRowFastDev(col, r, uniform_rg_stride, sym, slen);
         if (sp.is_null || sp.len == 0u) continue;
         uint8_t *dst = d_out_bytes + d_out_offsets[i];
         if (!sp.is_fsst) {
-            for (uint32_t b = 0u; b < len; ++b) dst[b] = sp.ptr[b];
+            CopyBytesFastDev(dst, sp.ptr, len);
         } else {
             FsstDecodeWriteDev(sp.ptr, sp.len, sym, slen, dst);
         }
     }
+}
+
+static uint32_t ComputeUniformVNativeRgStride(const GpuColEntry *entry) {
+    if (!entry || entry->layout != COL_VARCHAR_NATIVE_COMP || !entry->vnative) return 0u;
+    const auto &segs = entry->vnative->h_segs;
+    if (segs.empty() || segs[0].row_count == 0u || segs[0].row_start != 0ULL) return 0u;
+    const uint32_t stride = segs[0].row_count;
+    for (size_t s = 0u; s < segs.size(); ++s) {
+        if (segs[s].row_start != static_cast<uint64_t>(s) * static_cast<uint64_t>(stride)) {
+            return 0u;
+        }
+        if (s + 1u < segs.size() && segs[s].row_count != stride) {
+            return 0u;
+        }
+        if (s + 1u == segs.size() && segs[s].row_count > stride) {
+            return 0u;
+        }
+    }
+    return stride;
 }
 
 // Arbitrary-size exclusive scan (u32 -> u64 block sums -> exact u32 offsets + u64 total)
@@ -663,6 +716,11 @@ __global__ void EvalToTimestampSecKernel(const double *__restrict__ d_sec,
     }
 }
 
+__device__ __forceinline__ bool IsTimestampFiniteDev(int64_t ts) {
+    // DuckDB Timestamp::infinity() == INT64_MAX, Timestamp::ninfinity() == -INT64_MAX (INT64_MIN + 1).
+    return ts > -INT64_MAX && ts < INT64_MAX;
+}
+
 __global__ void EvalExtractHourOffsetKernel(const int64_t *__restrict__ d_ts_us,
                                             const uint64_t *__restrict__ d_valid_bits,
                                             uint64_t row_count, int64_t offset_us,
@@ -677,7 +735,7 @@ __global__ void EvalExtractHourOffsetKernel(const int64_t *__restrict__ d_ts_us,
             continue;
         }
         const int64_t ts = d_ts_us[i];
-        if (ts == INT64_MIN || ts == INT64_MAX) {
+        if (!IsTimestampFiniteDev(ts)) {
             atomicExch(d_special, 1u);
             d_out_hour[i] = 0LL;
             continue;
@@ -1000,10 +1058,11 @@ int TcrColStoreMeasureVarchar(ColKey key, const uint32_t *d_row_ids, uint64_t ou
     ScopedGpuBuf d_vbytes;
     if (col_may_have_null && !d_vbytes.Alloc(static_cast<size_t>(out_rows))) return -1;
 
+    const uint32_t uniform_stride = ComputeUniformVNativeRgStride(entry.get());
     const unsigned grid = static_cast<unsigned>(
         std::min<uint64_t>(4096ULL, (out_rows + 255ULL) / 256ULL));
     MeasureFlexVarcharKernel<<<grid, 256, 0, stream>>>(
-        flex, d_row_ids, out_rows, d_out_lengths,
+        flex, d_row_ids, out_rows, uniform_stride, d_out_lengths,
         col_may_have_null ? d_vbytes.As<uint8_t>() : nullptr);
 
     const uint64_t num_words = (out_rows + 63ULL) >> 6u;
@@ -1052,10 +1111,11 @@ int TcrColStoreGatherVarchar(ColKey key, const uint32_t *d_row_ids, uint64_t out
     if (flex.kind == 0) return -2;
 
     hipStream_t stream = nullptr;
+    const uint32_t uniform_stride = ComputeUniformVNativeRgStride(entry.get());
     const unsigned grid = static_cast<unsigned>(
         std::min<uint64_t>(4096ULL, (out_rows + 255ULL) / 256ULL));
-    GatherFlexVarcharKernel<<<grid, 256, 0, stream>>>(flex, d_row_ids, out_rows, d_out_offsets,
-                                                      d_out_lengths, d_out_bytes);
+    GatherFlexVarcharKernel<<<grid, 256, 0, stream>>>(flex, d_row_ids, out_rows, uniform_stride,
+                                                      d_out_offsets, d_out_lengths, d_out_bytes);
     if (hipGetLastError() != hipSuccess || hipStreamSynchronize(stream) != hipSuccess) {
         return -1;
     }
@@ -1259,6 +1319,109 @@ int TcrColStoreEvalI64MinMax(const int64_t *d_vals, const uint64_t *d_valid_bits
     *out_min = gmin;
     *out_max = gmax;
     *out_has_valid = gok;
+    return 0;
+}
+
+__device__ __forceinline__ int64_t DateDiffTruncateDownDev(int64_t val, int64_t units) {
+    // Exact mirror of DuckDB DateDiff::Truncate: floor-truncate down to `units` boundaries.
+    const int64_t is_neg = (val < 0LL) ? 1LL : 0LL;
+    return (val + is_neg) / units - is_neg;
+}
+
+__global__ void EvalDateDiffUnitsKernel(const int64_t *__restrict__ d_start_us,
+                                        const uint64_t *__restrict__ d_start_valid,
+                                        const int64_t *__restrict__ d_end_us,
+                                        const uint64_t *__restrict__ d_end_valid,
+                                        uint64_t row_count, int64_t unit_us, int64_t offset_us,
+                                        int64_t *__restrict__ d_out_diff,
+                                        uint64_t *__restrict__ d_out_valid_bits,
+                                        uint32_t *__restrict__ d_any_null,
+                                        uint32_t *__restrict__ d_overflow) {
+    const uint64_t num_words = (row_count + 63ULL) >> 6u;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t w = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; w < num_words;
+         w += stride) {
+        const uint64_t base = w << 6u;
+        const uint32_t lim =
+            (base + 64ULL <= row_count) ? 64u : static_cast<uint32_t>(row_count - base);
+        uint64_t mask = 0ULL;
+        bool had_null = false;
+        for (uint32_t b = 0u; b < lim; ++b) {
+            const uint64_t idx = base + static_cast<uint64_t>(b);
+            if (!RowValidBitDev(d_start_valid, idx) || !RowValidBitDev(d_end_valid, idx)) {
+                d_out_diff[idx] = 0LL;
+                had_null = true;
+                continue;
+            }
+            const int64_t s = d_start_us[idx];
+            const int64_t e = d_end_us[idx];
+            if (!IsTimestampFiniteDev(s) || !IsTimestampFiniteDev(e)) {
+                // DuckDB DateDiff returns NULL for non-finite timestamps (+/-infinity).
+                d_out_diff[idx] = 0LL;
+                had_null = true;
+                continue;
+            }
+            if (offset_us != 0LL) {
+                if ((offset_us > 0LL && (s > INT64_MAX - offset_us || e > INT64_MAX - offset_us)) ||
+                    (offset_us < 0LL && (s < INT64_MIN - offset_us || e < INT64_MIN - offset_us))) {
+                    atomicExch(d_overflow, 1u);
+                    d_out_diff[idx] = 0LL;
+                    continue;
+                }
+            }
+            const int64_t ts_s = s + offset_us;
+            const int64_t ts_e = e + offset_us;
+            int64_t d = 0LL;
+            if (unit_us == 1LL) {
+                const __int128 wide_d =
+                    static_cast<__int128>(ts_e) - static_cast<__int128>(ts_s);
+                if (wide_d < static_cast<__int128>(INT64_MIN) ||
+                    wide_d > static_cast<__int128>(INT64_MAX)) {
+                    atomicExch(d_overflow, 1u);
+                    d_out_diff[idx] = 0LL;
+                    continue;
+                }
+                d = static_cast<int64_t>(wide_d);
+            } else {
+                d = DateDiffTruncateDownDev(ts_e, unit_us) -
+                    DateDiffTruncateDownDev(ts_s, unit_us);
+            }
+            d_out_diff[idx] = d;
+            mask |= (1ULL << b);
+        }
+        d_out_valid_bits[w] = mask;
+        if (had_null) atomicExch(d_any_null, 1u);
+    }
+}
+
+int TcrColStoreEvalDateDiffUnits(const int64_t *d_start_us, const uint64_t *d_start_valid,
+                                 const int64_t *d_end_us, const uint64_t *d_end_valid,
+                                 uint64_t row_count, int64_t unit_us, int64_t offset_us,
+                                 int64_t *d_out_diff, uint64_t *d_out_valid_bits,
+                                 uint8_t *out_has_nulls, int32_t device_id) {
+    if (device_id >= 0) (void)hipSetDevice(device_id);
+    if (out_has_nulls) *out_has_nulls = 0u;
+    if (row_count == 0ULL) return 0;
+    if (!d_start_us || !d_end_us || !d_out_diff || !d_out_valid_bits || unit_us <= 0LL) return -1;
+    hipStream_t stream = nullptr;
+    ScopedGpuBuf d_flags;
+    if (!d_flags.Alloc(sizeof(uint32_t) * 2u)) return -1;
+    if (hipMemsetAsync(d_flags.ptr, 0, sizeof(uint32_t) * 2u, stream) != hipSuccess) return -1;
+    const uint64_t num_words = (row_count + 63ULL) >> 6u;
+    const unsigned grid = static_cast<unsigned>(
+        std::min<uint64_t>(4096ULL, (num_words + 255ULL) / 256ULL));
+    EvalDateDiffUnitsKernel<<<grid, 256, 0, stream>>>(
+        d_start_us, d_start_valid, d_end_us, d_end_valid, row_count, unit_us, offset_us, d_out_diff,
+        d_out_valid_bits, d_flags.As<uint32_t>(), d_flags.As<uint32_t>() + 1u);
+    uint32_t h_f[2] = {0u, 0u};
+    if (hipGetLastError() != hipSuccess ||
+        hipMemcpyAsync(h_f, d_flags.ptr, sizeof(h_f), hipMemcpyDeviceToHost, stream) !=
+            hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        return -1;
+    }
+    if (h_f[1] != 0u) return 1; // Overflow -> fail closed.
+    if (out_has_nulls) *out_has_nulls = (h_f[0] != 0u) ? 1u : 0u;
     return 0;
 }
 

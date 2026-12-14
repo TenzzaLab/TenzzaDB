@@ -902,5 +902,96 @@ bool TryEvaluateGpuExtractHour(TcrExecRuntimeState &state, const TcrDeviceColumn
     return true;
 }
 
+bool TryEvaluateGpuDateDiff(TcrExecRuntimeState &state, const std::string &unit,
+                            const TcrDeviceColumn &start_col, const TcrDeviceColumn &end_col,
+                            const LogicalType &return_type, TcrDeviceColumn &out_col) {
+    const LogicalTypeId sid = start_col.logical_type.id();
+    const LogicalTypeId eid = end_col.logical_type.id();
+    if (sid != eid ||
+        (sid != LogicalTypeId::TIMESTAMP && sid != LogicalTypeId::TIMESTAMP_TZ) ||
+        start_col.dtype != TQEX_TCR_I64 || end_col.dtype != TQEX_TCR_I64 ||
+        start_col.row_count != end_col.row_count ||
+        return_type.id() != LogicalTypeId::BIGINT) {
+        return false;
+    }
+
+    const std::string lu = StringUtil::Lower(unit);
+    int64_t unit_us = 0LL;
+    bool tz_dependent = false;
+    if (lu == "microsecond" || lu == "microseconds" || lu == "us" || lu == "usec" ||
+        lu == "usecs" || lu == "usecond" || lu == "useconds") {
+        unit_us = 1LL;
+        tz_dependent = false;
+    } else if (lu == "millisecond" || lu == "milliseconds" || lu == "ms" || lu == "msec" ||
+               lu == "msecs" || lu == "msecond" || lu == "mseconds") {
+        unit_us = 1000LL;
+        tz_dependent = false;
+    } else if (lu == "second" || lu == "seconds" || lu == "s" || lu == "sec" || lu == "secs") {
+        unit_us = 1000000LL;
+        tz_dependent = false;
+    } else if (lu == "minute" || lu == "minutes" || lu == "min" || lu == "mins") {
+        unit_us = 60000000LL;
+        tz_dependent = true;
+    } else if (lu == "hour" || lu == "hours" || lu == "h" || lu == "hr" || lu == "hrs") {
+        unit_us = 3600000000LL;
+        tz_dependent = true;
+    } else if (lu == "day" || lu == "days" || lu == "d") {
+        unit_us = 86400000000LL;
+        tz_dependent = true;
+    } else {
+        return false;
+    }
+
+    const tqex_gpu_store::GpuColumnStoreAPI *store = NativeAggregateBackend::FastGpuColumnStoreAPI();
+    if (!store || !store->eval_date_diff_units) return false;
+
+    int64_t offset_us = 0LL;
+    if (sid == LogicalTypeId::TIMESTAMP_TZ && tz_dependent && start_col.row_count > 0ULL) {
+        if (!store->eval_i64_minmax) return false;
+        int64_t s_min = 0LL, s_max = 0LL, e_min = 0LL, e_max = 0LL;
+        uint8_t s_ok = 0u, e_ok = 0u;
+        if (store->eval_i64_minmax(
+                start_col.data.As<int64_t>(),
+                start_col.has_nulls ? start_col.valid_bits.As<uint64_t>() : nullptr,
+                start_col.row_count, &s_min, &s_max, &s_ok, state.device_id) != 0 ||
+            store->eval_i64_minmax(
+                end_col.data.As<int64_t>(),
+                end_col.has_nulls ? end_col.valid_bits.As<uint64_t>() : nullptr,
+                end_col.row_count, &e_min, &e_max, &e_ok, state.device_id) != 0) {
+            return false;
+        }
+        if (s_ok != 0u || e_ok != 0u) {
+            const int64_t lo =
+                (s_ok != 0u && e_ok != 0u) ? std::min(s_min, e_min) : (s_ok ? s_min : e_min);
+            const int64_t hi =
+                (s_ok != 0u && e_ok != 0u) ? std::max(s_max, e_max) : (s_ok ? s_max : e_max);
+            if (!ProbeConstantTimezoneOffsetUs(state.exec_ctx.client, lo, hi, offset_us)) {
+                return false; // DST transition or >10yr span -> fail closed to DuckDB ICU.
+            }
+        }
+    }
+
+    TcrDeviceColumn res = AllocateDeviceColumn(return_type, TQEX_TCR_I64, start_col.row_count,
+                                               0ULL, true, state.device_id);
+    uint8_t has_nulls = 0u;
+    const int rc = store->eval_date_diff_units(
+        start_col.data.As<int64_t>(),
+        (start_col.has_nulls && !start_col.valid_bits.Empty())
+            ? start_col.valid_bits.As<uint64_t>()
+            : nullptr,
+        end_col.data.As<int64_t>(),
+        (end_col.has_nulls && !end_col.valid_bits.Empty()) ? end_col.valid_bits.As<uint64_t>()
+                                                           : nullptr,
+        start_col.row_count, unit_us, offset_us, res.data.As<int64_t>(),
+        res.valid_bits.As<uint64_t>(), &has_nulls, state.device_id);
+    if (rc != 0) {
+        return false; // Overflow -> fail closed to DuckDB exact error/handling.
+    }
+    res.has_nulls = (has_nulls != 0u);
+    state.RecordKernelLaunch(1ULL);
+    out_col = std::move(res);
+    return true;
+}
+
 } // namespace tqex
 } // namespace duckdb

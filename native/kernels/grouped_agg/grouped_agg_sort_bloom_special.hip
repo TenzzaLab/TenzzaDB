@@ -1003,22 +1003,37 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
     std::memcpy(&vcnt, h_meta, sizeof(uint32_t));
     if (vcnt == 0u) return TQEX_GAGG_OK;
 
+    const bool is_varchar_or_i128 = IsRowIdMinMaxDType(agg.val_col.dtype);
     const bool use_sort =
         (hint == TQEX_GAGG_DISTINCT_SORT_DEDUP) ||
-        (hint == TQEX_GAGG_DISTINCT_AUTO && static_cast<uint64_t>(vcnt) > 2000000ULL);
+        (hint == TQEX_GAGG_DISTINCT_AUTO && !is_varchar_or_i128 &&
+         static_cast<uint64_t>(vcnt) > 2000000ULL) ||
+        (hint == TQEX_GAGG_DISTINCT_AUTO && is_varchar_or_i128 &&
+         static_cast<uint64_t>(vcnt) > 64000000ULL);
 
     // Tier 2: Per-Group Lock-Free Composite Hash (GROUP_HASH)
     if (!use_sort) {
-        uint64_t ht_cap = NextPow2(std::max<uint64_t>(64ULL, static_cast<uint64_t>(vcnt) * 2ULL));
+        // For high-row VARCHAR/I128 streams, start with a compact L2-friendly hash table and grow
+        // only when needed, falling back cleanly to Tier 3 if scratch VRAM headroom is tight.
+        uint64_t init_target = static_cast<uint64_t>(vcnt) * 2ULL;
+        if (is_varchar_or_i128 && static_cast<uint64_t>(vcnt) > 2000000ULL) {
+            init_target = std::max<uint64_t>(262144ULL, static_cast<uint64_t>(vcnt) / 2ULL);
+        }
+        uint64_t ht_cap = NextPow2(std::max<uint64_t>(64ULL, init_target));
         DeviceBuf d_entries;
         DeviceBuf d_grow;
         if (!d_grow.Alloc(sizeof(uint32_t), &tracker)) return TQEX_GAGG_ERR_DEVICE_ALLOC;
+        bool fell_back_to_sort = false;
         for (;;) {
-            if (!d_entries.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker)) {
+            const size_t need_bytes = static_cast<size_t>(ht_cap) * sizeof(uint64_t);
+            if (!tracker.CanReserve(need_bytes) || !d_entries.Alloc(need_bytes, &tracker)) {
+                if (hint == TQEX_GAGG_DISTINCT_AUTO) {
+                    fell_back_to_sort = true;
+                    break;
+                }
                 return TQEX_GAGG_ERR_DEVICE_ALLOC;
             }
-            if (HipFail(hipMemsetAsync(d_entries.ptr, 0xFF,
-                                       static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
+            if (HipFail(hipMemsetAsync(d_entries.ptr, 0xFF, need_bytes, stream)) ||
                 HipFail(hipMemsetAsync(d_grow.ptr, 0, sizeof(uint32_t), stream)) ||
                 HipFail(hipMemsetAsync(d_distinct_counts_out, 0,
                                        static_cast<size_t>(num_groups) * sizeof(uint64_t),
@@ -1042,6 +1057,17 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
             if (grow == 0u) return TQEX_GAGG_OK;
             d_entries.Reset();
             ht_cap <<= 1u;
+            if (ht_cap > (1ULL << 27)) {
+                fell_back_to_sort = true;
+                break;
+            }
+        }
+        if (fell_back_to_sort) {
+            if (HipFail(hipMemsetAsync(d_distinct_counts_out, 0,
+                                       static_cast<size_t>(num_groups) * sizeof(uint64_t),
+                                       stream))) {
+                return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            }
         }
     }
 

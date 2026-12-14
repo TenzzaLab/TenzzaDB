@@ -1468,11 +1468,22 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
                  plan.scan->bind_data->Cast<TableScanBindData>().table)));
         const bool all_storage_minmax = allow_fast_streaming &&
             IsUnfilteredStorageMinMaxShape(plan, scan_total_rows == 0);
+        bool tl_has_sum_or_avg = false;
+        bool tl_has_min_or_max = false;
+        for (const auto &a : plan.aggregates) {
+            const auto k = a.backend_spec.kind;
+            if (k == TQEX_AGGREGATE_KIND_SUM || k == TQEX_AGGREGATE_KIND_AVG) {
+                tl_has_sum_or_avg = true;
+            } else if (k == TQEX_AGGREGATE_KIND_MIN || k == TQEX_AGGREGATE_KIND_MAX) {
+                tl_has_min_or_max = true;
+            }
+        }
         const bool tl_fixed_reduce = allow_fast_streaming &&
             plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
             !plan.aggregates.empty() && plan.string_filters.empty() &&
             plan.string_transforms.empty() && !plan.string_case &&
             plan.expression_instructions.empty() && plan.varchar_dictionary_requests.empty() &&
+            !(tl_has_sum_or_avg && tl_has_min_or_max) &&
             (scan_has_filters || non_empty_ro_table) &&
             std::none_of(plan.aggregates.begin(), plan.aggregates.end(),
                          [](const NativeAggregateSpec &a) {

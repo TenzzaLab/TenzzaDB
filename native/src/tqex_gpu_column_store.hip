@@ -5120,6 +5120,11 @@ int TcrColStoreEvalExtractHourOffset(const int64_t *d_ts_us, const uint64_t *d_v
 int TcrColStoreEvalI64MinMax(const int64_t *d_vals, const uint64_t *d_valid_bits,
                              uint64_t row_count, int64_t *out_min, int64_t *out_max,
                              uint8_t *out_has_valid, int32_t device_id);
+int TcrColStoreEvalDateDiffUnits(const int64_t *d_start_us, const uint64_t *d_start_valid,
+                                 const int64_t *d_end_us, const uint64_t *d_end_valid,
+                                 uint64_t row_count, int64_t unit_us, int64_t offset_us,
+                                 int64_t *d_out_diff, uint64_t *d_out_valid_bits,
+                                 uint8_t *out_has_nulls, int32_t device_id);
 } // namespace tqex_gpu_store_internal
 
 extern "C" int tqex_gpu_store_warmup_runtime_v1() { return WarmupRuntimeImpl(); }
@@ -5213,6 +5218,7 @@ extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1() {
         tqex_gpu_store_internal::TcrColStoreEvalToTimestampSec,
         tqex_gpu_store_internal::TcrColStoreEvalExtractHourOffset,
         tqex_gpu_store_internal::TcrColStoreEvalI64MinMax,
+        tqex_gpu_store_internal::TcrColStoreEvalDateDiffUnits,
     };
     return &api;
 }

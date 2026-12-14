@@ -670,6 +670,11 @@ struct GpuColumnStoreAPI {
     int (*eval_i64_minmax)(const int64_t *d_vals, const uint64_t *d_valid_bits,
                            uint64_t row_count, int64_t *out_min, int64_t *out_max,
                            uint8_t *out_has_valid, int32_t device_id);
+    int (*eval_date_diff_units)(const int64_t *d_start_us, const uint64_t *d_start_valid,
+                                const int64_t *d_end_us, const uint64_t *d_end_valid,
+                                uint64_t row_count, int64_t unit_us, int64_t offset_us,
+                                int64_t *d_out_diff, uint64_t *d_out_valid_bits,
+                                uint8_t *out_has_nulls, int32_t device_id);
 };
 
 } // namespace tqex_gpu_store
