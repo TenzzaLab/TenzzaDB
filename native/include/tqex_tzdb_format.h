@@ -18,16 +18,18 @@ extern "C" {
 
 #define TZDB_MAGIC_STR             "TZDB0001"
 #define TZDB_MAGIC_BYTES           8u
-#define TZDB_FORMAT_VERSION        1u
+#define TZDB_FORMAT_VERSION_V1     1u
+#define TZDB_FORMAT_VERSION        2u
 #define TZDB_BLOCK_ALIGN           4096u   /* 4 KiB alignment for O_DIRECT */
 #define TZDB_SUPERBLOCK_BYTES      4096u   /* Superblock padded to 4 KiB */
-#define TZDB_MICROBLOCK_BYTES      65536u  /* 64 KiB outer compression micro-block */
+#define TZDB_MICROBLOCK_BYTES      131072u /* 128 KiB outer compression micro-block (RFC 8878 Zstd max) */
 #define TZDB_FC_RESTART_INTERVAL   16u     /* 16-entry restart Front-Coding interval */
 #define TZDB_COL_NAME_MAX          128u    /* Fixed NUL-terminated column name buffer */
 #define TZDB_NO_EMPTY_CODE         0xFFFFFFFFu
 
 #define TZDB_OUTER_FRAME_MAGIC     0x424D5A54u /* "TZMB" */
 #define TZDB_FOOTER_MAGIC          0x54465A54u /* "TZFT" */
+#define TZDB_FOOTER_FLAG_RG_AGG_STATS 1u       /* Footer appends TzdbRgAggStats[num_chunks] */
 
 /* 32-lane interleaved order-0 rANS wire constants (M = 4096, L = 2^16) */
 #define TZDB_RANS32_LOG_M          12u
@@ -74,15 +76,24 @@ typedef enum TzdbInnerCodec {
     TZDB_INNER_RAW_FIXED = 5,
     TZDB_INNER_BYTE_SPLIT = 6,
     TZDB_INNER_DICT_BYTE_SPLIT = 7,
+    TZDB_INNER_FIXED_REF_DELTA = 8,
 
     /* Variable-width (VARCHAR) inner codecs */
     TZDB_INNER_VARCHAR_CONSTANT = 10,
     TZDB_INNER_VARCHAR_SORTED_FC_DICT = 11,
     TZDB_INNER_VARCHAR_RAW = 12,
-    TZDB_INNER_VARCHAR_DICT_SUBSTREAM = 13
+    TZDB_INNER_VARCHAR_DICT_SUBSTREAM = 13,
+    TZDB_INNER_VARCHAR_REF_MASK = 14
 } TzdbInnerCodec;
 
 #define TZDB_BS_FLAG_ZIGZAG_DELTA  1u
+#define TZDB_BS_FLAG_SCALED        2u
+
+/* TzdbRgAggStats::flags bitmask */
+#define TZDB_RG_AGG_FLAG_HAS_SUM      1u /* sum_lo/sum_hi (int128/uint128) or bit-cast double valid */
+#define TZDB_RG_AGG_FLAG_SUM_F64      2u /* sum_lo holds bit-cast double sum (floating column) */
+#define TZDB_RG_AGG_FLAG_HAS_EXT_CNT  4u /* min_count / max_count / empty_str_count valid */
+#define TZDB_RG_AGG_FLAG_HAS_REF_COL  8u /* chunk uses depth-1 cross-column ref_col_idx */
 
 typedef enum TzdbValidityMode {
     TZDB_VAL_ALL_VALID = 0,
@@ -182,13 +193,27 @@ typedef struct TzdbChunkDesc {
 
 typedef struct TzdbFooterHeader {
     uint32_t magic;                       /* TZDB_FOOTER_MAGIC ("TZFT") */
-    uint32_t version;                     /* TZDB_FORMAT_VERSION (1) */
+    uint32_t version;                     /* TZDB_FORMAT_VERSION (1 or 2) */
     uint32_t num_cols;                    /* Must match superblock.num_cols */
     uint32_t num_stripes;                 /* Must match superblock.num_stripes */
     uint32_t num_chunks;                  /* Must match superblock.num_chunks */
-    uint32_t flags;                       /* Reserved; must be 0 */
+    uint32_t flags;                       /* TZDB_FOOTER_FLAG_* bitmask */
     uint64_t total_rows;                  /* Must match superblock.total_rows */
 } TzdbFooterHeader;
+
+/* General per-RG aggregate summary appended in v2 footers when TZDB_FOOTER_FLAG_RG_AGG_STATS
+ * is set (ordered identically to TzdbChunkDesc[num_chunks]). Enables O(num_rgs) metadata
+ * execution of SUM/AVG/COUNT and boundary-value COUNT filters without loading column data. */
+typedef struct TzdbRgAggStats {
+    uint64_t sum_lo;                      /* Low 64 bits of exact 128-bit sum, or bit-cast double */
+    int64_t  sum_hi;                      /* High 64 bits of exact 128-bit sum (0 for float) */
+    uint32_t min_count;                   /* Exact non-null row count == RG min */
+    uint32_t max_count;                   /* Exact non-null row count == RG max */
+    uint32_t empty_str_count;             /* Exact non-null row count == "" (VARCHAR) */
+    uint32_t ref_col_idx;                 /* Base column index when TZDB_RG_AGG_FLAG_HAS_REF_COL */
+    uint32_t flags;                       /* TZDB_RG_AGG_FLAG_* bitmask */
+    uint32_t reserved;                    /* Must be 0 */
+} TzdbRgAggStats;
 
 /* ============================================================================
  * Outer Micro-Block Frame Format (64 KiB Parallel GPU Compression Units)
@@ -370,14 +395,16 @@ typedef struct TzdbInnerVarcharRawHeader {
 } TzdbInnerVarcharRawHeader;
 
 /* 10) TZDB_INNER_BYTE_SPLIT (6): 32B header + active_bytes planes of num_rows bytes
- *     (+ optional 8B-aligned validity bitmask). */
+ *     (+ optional 8B-aligned validity bitmask).
+ *     When TZDB_BS_FLAG_SCALED is set and scale_factor > 1, stored deltas are divided by
+ *     scale_factor and reconstructed via `base_val + delta * scale_factor`. */
 typedef struct TzdbInnerByteSplitHeader {
     uint64_t base_val;      /* FOR base (or first_val when TZDB_BS_FLAG_ZIGZAG_DELTA set) */
     uint32_t num_rows;
     uint32_t elem_bytes;    /* Physical width: 2, 4, 8, or 16 */
     uint32_t active_bytes;  /* Number of transposed byte planes stored (1..elem_bytes) */
-    uint32_t flags;         /* bit 0 = TZDB_BS_FLAG_ZIGZAG_DELTA */
-    uint64_t reserved;      /* Must be 0 */
+    uint32_t flags;         /* bit 0 = TZDB_BS_FLAG_ZIGZAG_DELTA, bit 1 = TZDB_BS_FLAG_SCALED */
+    uint64_t scale_factor;  /* Exact divisor (>1) when TZDB_BS_FLAG_SCALED set; 0 otherwise */
 } TzdbInnerByteSplitHeader;
 
 /* 11) TZDB_INNER_DICT_BYTE_SPLIT (7): 32B header + AlignUp8(num_dict * elem_bytes) dict_vals
@@ -391,22 +418,58 @@ typedef struct TzdbInnerDictBsHeader {
     uint32_t reserved[3];
 } TzdbInnerDictBsHeader;
 
-/* 12) TZDB_INNER_VARCHAR_DICT_SUBSTREAM (13): 32B header + AlignUp8(ends_bytes)
- *     + AlignUp8(total_dict_bytes) + code_bytes planes of num_rows bytes.
+/* 12) TZDB_INNER_VARCHAR_DICT_SUBSTREAM (13):
+ *     - ends_mode == 0 or 1 (raw dict bytes):
+ *         32B header + AlignUp8(ends_bytes) + AlignUp8(total_dict_bytes) + code_bytes planes.
+ *     - ends_mode == 2 && bytes_backwards == 2 (16-entry Front-Coded sorted dict):
+ *         32B header + AlignUp8(num_groups * 8) [restart_offsets, restart_out_offsets]
+ *         + AlignUp8(fc_stream_bytes) [fc_stream] + code_bytes planes.
  *     Code 0 is ALWAYS reserved as the NULL sentinel (no trailing validity bitmask). */
 typedef struct TzdbInnerVarcharDictSubstreamHeader {
     uint32_t num_rows;
     uint32_t dict_entries;      /* Includes entry 0 (NULL sentinel) */
-    uint32_t total_dict_bytes;  /* Exact sum of string lengths */
+    uint32_t total_dict_bytes;  /* Exact sum of uncompressed string lengths */
     uint32_t empty_code;        /* Code of "" or TZDB_NO_EMPTY_CODE */
     uint32_t code_bytes;        /* 1, 2, or 3 byte-split code planes */
-    uint32_t ends_bytes;        /* Unpadded byte length of ends/lens array */
+    uint32_t ends_bytes;        /* ends/lens byte length (or num_groups * 8 for ends_mode == 2) */
     uint8_t  has_null;          /* 1 if any row references code 0 (NULL) */
-    uint8_t  bytes_backwards;   /* 1 => dict_bytes already in exact backwards LOCAL_DICT order */
-    uint8_t  ends_mode;         /* 0 => uint32_t dict_ends[]; 1 => uint16_t lens[] */
+    uint8_t  bytes_backwards;   /* 0=fwd, 1=backwards LOCAL_DICT, 2=16-entry Front-Coded stream */
+    uint8_t  ends_mode;         /* 0=uint32 ends[], 1=uint16 lens[], 2=FC restart offset tables */
     uint8_t  reserved0;
-    uint32_t reserved1;
+    uint32_t fc_stream_bytes;   /* Unpadded FC stream bytes when ends_mode == 2; 0 otherwise */
 } TzdbInnerVarcharDictSubstreamHeader;
+
+/* 13) TZDB_INNER_FIXED_REF_DELTA (8): Depth-1 same-width cross-column residual coding.
+ *     Reconstructed per valid row r as: val[r] = ref_col[r] + residual[r] (mod 2^(8*elem_bytes)),
+ *     where residual[] is encoded as any standard fixed inner payload (without trailing validity;
+ *     this chunk's own validity bitmask is appended at the tail when TZDB_VAL_BITMASK). */
+typedef struct TzdbInnerFixedRefDeltaHeader {
+    uint32_t num_rows;
+    uint32_t elem_bytes;
+    uint32_t ref_col_idx;       /* Strictly < col_idx; base column is never itself a ref */
+    uint32_t residual_bytes;    /* Unpadded byte size of nested fixed inner residual payload */
+    uint8_t  residual_codec;    /* Standard TzdbInnerCodec (CONSTANT / RLE / FOR_BP / BYTE_SPLIT / DICT_BS) */
+    uint8_t  residual_val_mode; /* Always TZDB_VAL_ALL_VALID */
+    uint16_t flags;             /* Must be 0 */
+    uint32_t reserved;          /* Must be 0 */
+} TzdbInnerFixedRefDeltaHeader;
+
+/* 14) TZDB_INNER_VARCHAR_REF_MASK (14): Depth-1 cross-column VARCHAR equality/empty mask + exceptions.
+ *     2-bit selector per row (packed LSB-first, 4 rows/byte, ceil(num_rows/4) bytes, 8B-aligned):
+ *       0 = NULL
+ *       1 = equal to ref_col[r] (including validity)
+ *       2 = valid empty string ""
+ *       3 = next entry from nested exception VARCHAR inner payload (length == num_exceptions) */
+typedef struct TzdbInnerVarcharRefMaskHeader {
+    uint32_t num_rows;
+    uint32_t ref_col_idx;       /* Strictly < col_idx; base column is never itself a ref */
+    uint32_t num_exceptions;    /* Row count of nested exception VARCHAR inner payload */
+    uint32_t exc_inner_bytes;   /* Byte length of nested exception VARCHAR inner payload */
+    uint32_t total_raw_bytes;   /* Exact total uncompressed UTF-8 bytes of this RG */
+    uint8_t  exc_inner_codec;   /* Standard VARCHAR TzdbInnerCodec for exceptions */
+    uint8_t  exc_val_mode;      /* Validity mode of nested exception payload */
+    uint16_t flags;             /* Must be 0 */
+} TzdbInnerVarcharRefMaskHeader;
 
 /* ============================================================================
  * Compile-Time Layout Verification (Strict C++11 / C11 Compatible)
@@ -419,9 +482,14 @@ static_assert(sizeof(TzdbStripeDesc) == 40u, "TzdbStripeDesc must be 40 bytes");
 static_assert(sizeof(TzdbRgZoneMap) == 80u, "TzdbRgZoneMap must be 80 bytes");
 static_assert(sizeof(TzdbChunkDesc) == 136u, "TzdbChunkDesc must be 136 bytes");
 static_assert(sizeof(TzdbFooterHeader) == 32u, "TzdbFooterHeader must be 32 bytes");
+static_assert(sizeof(TzdbRgAggStats) == 40u, "TzdbRgAggStats must be 40 bytes");
 static_assert(sizeof(TzdbOuterFrameHeader) == 16u, "TzdbOuterFrameHeader must be 16 bytes");
 static_assert(sizeof(TzdbOuterBlockDesc) == 16u, "TzdbOuterBlockDesc must be 16 bytes");
 static_assert(sizeof(TzdbInnerVarcharFcDictHeader) == 32u, "TzdbInnerVarcharFcDictHeader must be 32 bytes");
+static_assert(sizeof(TzdbInnerByteSplitHeader) == 32u, "TzdbInnerByteSplitHeader must be 32 bytes");
+static_assert(sizeof(TzdbInnerVarcharDictSubstreamHeader) == 32u, "TzdbInnerVarcharDictSubstreamHeader must be 32 bytes");
+static_assert(sizeof(TzdbInnerFixedRefDeltaHeader) == 24u, "TzdbInnerFixedRefDeltaHeader must be 24 bytes");
+static_assert(sizeof(TzdbInnerVarcharRefMaskHeader) == 24u, "TzdbInnerVarcharRefMaskHeader must be 24 bytes");
 #endif
 
 /* ============================================================================

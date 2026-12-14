@@ -18,13 +18,34 @@ struct GlobalPool {
     std::condition_variable slot_cv;
     uint8_t pinned_slot_mask = 0; // bits 0..(kPinnedRingSlots-1): 1 = leased
 
-    // Lazy per-slot 32 MiB pinned ring storage + 16 MiB device staging (allocated on first claim).
+    // Lazy per-slot pinned ring storage + device staging (64 MiB / 32 MiB on >= 64 GiB GPUs,
+    // 32 MiB / 16 MiB on smaller GPUs; allocated on first claim).
     std::mutex ring_init_mu[kPinnedRingSlots];
     std::atomic<bool> ring_ready[kPinnedRingSlots]{};
+    std::atomic<size_t> ring_slot_bytes{0u};
     uint8_t *ring_pinned[kPinnedRingSlots]{};
     uint8_t *ring_device[kPinnedRingSlots]{};
     hipStream_t ring_streams[kPinnedRingSlots]{};
     hipEvent_t ring_events[kPinnedRingSlots]{};
+
+    size_t ResolveRingSlotBytes(int dev) {
+        size_t cached = ring_slot_bytes.load(std::memory_order_acquire);
+        if (cached != 0u) return cached;
+        size_t chosen = kPinnedSlotBytes;
+        if (EnsureDevice(dev)) {
+            size_t free_b = 0u, total_b = 0u;
+            if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b >= (64ULL << 30)) {
+                chosen = 64ULL << 20;
+            } else {
+                (void)hipGetLastError();
+            }
+        }
+        size_t expected = 0u;
+        if (!ring_slot_bytes.compare_exchange_strong(expected, chosen, std::memory_order_acq_rel)) {
+            return expected;
+        }
+        return chosen;
+    }
 
     // Lazy legacy Acquire() slabs, streams & events (allocated only if Acquire() is called).
     std::mutex legacy_init_mu;
@@ -66,11 +87,13 @@ struct GlobalPool {
         uint8_t *d = nullptr;
         hipStream_t st = nullptr;
         hipEvent_t ev = nullptr;
-        if (hipHostMalloc(&h, kPinnedSlotBytes, hipHostMallocNonCoherent) != hipSuccess) {
+        const size_t pbytes = ResolveRingSlotBytes(dev);
+        const size_t dbytes = pbytes >> 1u;
+        if (hipHostMalloc(&h, pbytes, hipHostMallocNonCoherent) != hipSuccess) {
             (void)hipGetLastError();
             return false;
         }
-        if (hipMalloc(&d, kPinnedSlotDeviceBytes) != hipSuccess) {
+        if (hipMalloc(&d, dbytes) != hipSuccess) {
             (void)hipGetLastError();
             d = nullptr;
         }
@@ -306,6 +329,8 @@ void Lease::Release() {
 
 bool WarmPool(int device) { return Pool().EnsureRingSlot(0u, device); }
 
+size_t DefaultPinnedSlotBytes() { return Pool().ResolveRingSlotBytes(0); }
+
 PinnedSlotLease AcquirePinnedSlot(size_t min_bytes, bool block_if_busy) {
     tqex_lock_order::AssertCanAcquire(tqex_lock_order::kPinnedRingSlot);
 
@@ -316,8 +341,9 @@ PinnedSlotLease AcquirePinnedSlot(size_t min_bytes, bool block_if_busy) {
     }
 
     auto &pool = Pool();
-    // Never block on slot_cv if min_bytes exceeds a single 32 MiB ring slot.
-    if (min_bytes <= kPinnedSlotBytes) {
+    const size_t slot_bytes = pool.ResolveRingSlotBytes(0);
+    // Never block on slot_cv if min_bytes exceeds a single ring slot.
+    if (min_bytes <= slot_bytes) {
         int free_slot = -1;
         {
             std::unique_lock<std::mutex> lk(pool.slot_mu);
@@ -351,9 +377,9 @@ PinnedSlotLease AcquirePinnedSlot(size_t min_bytes, bool block_if_busy) {
         if (free_slot >= 0) {
             if (pool.EnsureRingSlot(static_cast<unsigned>(free_slot), 0)) {
                 lease.pinned = pool.ring_pinned[free_slot];
-                lease.bytes = kPinnedSlotBytes;
+                lease.bytes = slot_bytes;
                 lease.device_staging = pool.ring_device[free_slot];
-                lease.device_staging_bytes = pool.ring_device[free_slot] ? kPinnedSlotDeviceBytes : 0u;
+                lease.device_staging_bytes = pool.ring_device[free_slot] ? (slot_bytes >> 1u) : 0u;
                 lease.stream = pool.ring_streams[free_slot];
                 lease.event = pool.ring_events[free_slot];
                 lease.slot_idx = free_slot;

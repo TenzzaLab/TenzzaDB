@@ -78,20 +78,8 @@ static bool UploadTzdbVarcharColumnUnlocked(const TzdbTableHandle &tz,
     std::vector<TzdbVarcharDecodeChunkDesc> descs(num_rgs);
     bool any_null = false;
     for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
-        const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
-        TzdbVarcharDecodeChunkDesc &d = descs[rg];
-        std::memset(&d, 0, sizeof(d));
-        d.src_offset = 0ULL;
-        d.row_start = cd.row_start;
-        d.row_count = cd.row_count;
-        d.compressed_bytes = cd.compressed_bytes;
-        d.uncompressed_bytes = cd.uncompressed_bytes;
-        d.dict_entries = cd.extra_u32_0;
-        d.total_dict_bytes = cd.extra_u32_1;
-        d.inner_codec = cd.inner_codec;
-        d.outer_codec = cd.outer_codec;
-        d.validity_mode = cd.validity_mode;
-        if (cd.validity_mode != TZDB_VAL_ALL_VALID) {
+        tz.FillGpuVarcharChunkDesc(cidx, rg, descs[rg]);
+        if (descs[rg].validity_mode != TZDB_VAL_ALL_VALID) {
             any_null = true;
         }
     }
@@ -1545,25 +1533,16 @@ bool EnsureGpuSparseRgVarchar(ClientContext &ctx, const tqex::RowGroupCollection
     const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0u};
     for (size_t i = 0; i < missing_rgs.size(); ++i) {
         const tqex::RowGroupInfo &rg = missing_rgs[i];
-        const TzdbChunkDesc &cd = tz.chunk(cidx, rg.rg_idx);
         TzdbVarcharDecodeChunkDesc desc;
-        std::memset(&desc, 0, sizeof(desc));
-        desc.src_offset = 0ULL;
-        desc.row_start = cd.row_start;
-        desc.row_count = cd.row_count;
+        tz.FillGpuVarcharChunkDesc(cidx, rg.rg_idx, desc);
         desc.compressed_bytes = chunk_cbytes[i];
-        desc.uncompressed_bytes = cd.uncompressed_bytes;
-        desc.dict_entries = cd.extra_u32_0;
-        desc.total_dict_bytes = cd.extra_u32_1;
-        desc.inner_codec = cd.inner_codec;
         desc.outer_codec = chunk_codecs[i];
-        desc.validity_mode = cd.validity_mode;
         const uint8_t *rg_src =
             (chunk_cbytes[i] > 0u) ? (raw_buf.data() + chunk_offs[i]) : nullptr;
         const int rc = store->upload_tzdb_varchar_sparse_rg(
             key, rg.rg_idx, rg.row_start, rg.row_count, &desc, rg_src,
             static_cast<size_t>(chunk_cbytes[i]),
-            (cd.validity_mode != TZDB_VAL_ALL_VALID) ? 1 : 0);
+            (desc.validity_mode != TZDB_VAL_ALL_VALID) ? 1 : 0);
         if (rc != 0) {
             return false;
         }

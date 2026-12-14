@@ -86,6 +86,55 @@ bool TryGpuLinearAggregateScan(ExecutionContext &context, DataChunk &chunk,
     }
 
     const StorageIndex si = ResolveLateFetchStorageIndex(dt, cid);
+
+    // O(num_rgs) metadata fast-path for SUM(scale * x + offset) when `.tzdb` v2 per-RG exact
+    // 128-bit sums are available (zero column data load!).
+    {
+        tqex::RowGroupCollectionView rg_view;
+        std::vector<StorageIndex> empty_cols;
+        tqex::RowGroupPruner::TableAggSummary summary;
+        if (rg_view.Init(context.client, dt, empty_cols) &&
+            tqex::RowGroupPruner::ComputeTableAggSummaryView(rg_view, si.GetPrimaryIndex(),
+                                                             col_type, summary) &&
+            summary.valid && summary.has_sum) {
+            hugeint_t base_sum;
+            base_sum.lower = summary.sum_lo;
+            base_sum.upper = summary.sum_hi;
+            vector<Value> out_values;
+            out_values.reserve(plan.linear_aggregate_specs.size());
+            bool ovf = false;
+            for (idx_t i = 0; i < plan.linear_aggregate_specs.size(); ++i) {
+                if (summary.valid_count == 0ULL) {
+                    out_values.push_back(Value(plan.types[i]));
+                    continue;
+                }
+                const auto &spec = plan.linear_aggregate_specs[i];
+                hugeint_t scaled_sum;
+                hugeint_t offset_term;
+                if (!Hugeint::TryMultiply(Hugeint::Convert(spec.scale), base_sum, scaled_sum) ||
+                    !Hugeint::TryMultiply(Hugeint::Convert(spec.offset),
+                                          Hugeint::Convert(static_cast<int64_t>(summary.valid_count)),
+                                          offset_term) ||
+                    !Hugeint::TryAddInPlace(scaled_sum, offset_term)) {
+                    ovf = true;
+                    break;
+                }
+                out_values.push_back(Value::HUGEINT(scaled_sum));
+            }
+            if (!ovf) {
+                tqex::AddStorageRgPruned(static_cast<int64_t>(summary.total_rgs));
+                chunk.SetCardinality(1);
+                for (idx_t i = 0; i < out_values.size(); ++i) {
+                    chunk.SetValue(i, 0, out_values[i]);
+                }
+                if (hook_state != nullptr) {
+                    hook_state->RecordExecutionPath("fused", "ungrouped_fixed_aggregate");
+                }
+                return true;
+            }
+        }
+    }
+
     const uint64_t th = TqexGpuTableHash(dt);
     plan.aggregate_backend.Wait();
     if (!EnsureGpuFixedCompColumn(context.client, dt, th, total_rows, si, col_type, store)) {

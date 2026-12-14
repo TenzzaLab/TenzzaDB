@@ -106,6 +106,26 @@ public:
                                  static_cast<size_t>(rg_idx)];
     }
 
+    bool has_agg_stats() const { return !agg_stats_by_col_rg_.empty(); }
+    const TzdbRgAggStats &agg_stats(uint32_t col_idx, uint32_t rg_idx) const {
+        return agg_stats_by_col_rg_[static_cast<size_t>(col_idx) * static_cast<size_t>(total_rgs_) +
+                                    static_cast<size_t>(rg_idx)];
+    }
+    bool ColumnHasRefChunks(uint32_t col_idx) const {
+        return col_idx < col_has_ref_chunks_.size() && col_has_ref_chunks_[col_idx] != 0u;
+    }
+
+    void FillGpuFixedChunkDesc(uint32_t col_idx, uint32_t rg_idx,
+                               TzdbFixedDecodeChunkDesc &out_desc, bool sparse_local = false) const;
+    void FillGpuVarcharChunkDesc(uint32_t col_idx, uint32_t rg_idx,
+                                 TzdbVarcharDecodeChunkDesc &out_desc) const;
+
+    bool DecodeFixedRgCpu(uint32_t col_idx, uint32_t rg_idx, void *dst_values,
+                          uint64_t *dst_valid_bits, std::string &err) const;
+    bool DecodeVarcharRgCpu(uint32_t col_idx, uint32_t rg_idx,
+                            std::vector<uint32_t> &dst_offsets, std::vector<uint8_t> &dst_bytes,
+                            std::vector<uint64_t> &dst_valid_bits, std::string &err) const;
+
     uint64_t row_start(uint32_t rg_idx) const { return rg_row_starts_[rg_idx]; }
     uint32_t row_count(uint32_t rg_idx) const { return rg_row_counts_[rg_idx]; }
     uint32_t stripe_of_rg(uint32_t rg_idx) const { return rg_stripe_idx_[rg_idx]; }
@@ -201,6 +221,8 @@ private:
     std::vector<std::string> col_names_;
     std::vector<TzdbStripeDesc> stripes_;
     std::vector<TzdbChunkDesc> chunks_by_col_rg_;
+    std::vector<TzdbRgAggStats> agg_stats_by_col_rg_;
+    std::vector<uint8_t> col_has_ref_chunks_;
     std::vector<uint64_t> rg_row_starts_;
     std::vector<uint32_t> rg_row_counts_;
     std::vector<uint32_t> rg_stripe_idx_;
@@ -360,6 +382,10 @@ bool AppendQueryToTzdb(ClientContext &ctx, const std::string &tzdb_path,
                        const std::string &source_sql, uint32_t outer_codec_pref,
                        uint64_t &out_rows_appended, uint64_t &out_total_bytes, std::string &err,
                        TzdbWriteStats *out_stats = nullptr);
+
+// Opens `.tzdb` superblock + footer metadata for companion tables in the current catalog.
+// Strictly metadata-only: reads 0 data rows, loads 0 row groups, and allocates 0 GPU VRAM.
+uint32_t PreopenCompanionTzdbMetadata(ClientContext &ctx);
 
 } // namespace tqex
 } // namespace duckdb

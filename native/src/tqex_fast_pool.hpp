@@ -71,7 +71,10 @@ struct Lease {
 // Pre-warms device 0 staging pool (safe to call repeatedly; no-op after first success).
 bool WarmPool(int device = 0);
 
-// Acquires one pinned ring slot (<= 32 MiB) paired with a dedicated non-blocking stream/event.
+// Returns the pool's ring-slot byte size for device 0 (64 MiB on >= 64 GiB GPUs, 32 MiB otherwise).
+size_t DefaultPinnedSlotBytes();
+
+// Acquires one pinned ring slot (<= DefaultPinnedSlotBytes()) paired with a dedicated non-blocking stream/event.
 // If min_bytes > kPinnedSlotBytes, NEVER blocks on slot_cv and falls back cleanly to a private
 // pinned allocation + private stream/event freed on Release().
 PinnedSlotLease AcquirePinnedSlot(size_t min_bytes = kPinnedSlotBytes, bool block_if_busy = true);

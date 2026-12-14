@@ -12,6 +12,7 @@
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/types/date.hpp"
@@ -615,13 +616,48 @@ int32_t FallbackCpuRans32(const uint8_t *src, uint32_t src_len, uint8_t *dst, ui
     return TQEX_CODEC_OK;
 }
 
+struct UniqueStrRef {
+    uint64_t prefix8;
+    uint32_t off;
+    uint32_t len;
+    uint32_t uniq_idx;
+};
+
 struct ThreadLocalZstdCtx {
     duckdb_zstd::ZSTD_CCtx *cctx;
     duckdb_zstd::ZSTD_DCtx *dctx;
-    std::vector<uint32_t> hash_slots;
-    std::vector<uint32_t> row_reps;
 
-    ThreadLocalZstdCtx() : cctx(nullptr), dctx(nullptr) {}
+    // Generation-stamped VARCHAR dedup & sort scratch (O(1) reset, zero per-RG memset/page-fault).
+    // Packed (gen<<32)|uid halves cache-line misses per probe and starts L2-cache-resident (128 KiB).
+    std::vector<uint64_t> str_ht_packed;
+    std::vector<uint64_t> str_uniq_hashes;
+    uint32_t str_gen;
+    std::vector<uint32_t> row_reps;
+    std::vector<UniqueStrRef> uniques;
+    std::vector<UniqueStrRef> uniques_tmp;
+    std::vector<uint32_t> uid_to_code;
+
+    // Generation-stamped fixed dict scratch
+    std::vector<uint64_t> fixed_ht_keys;
+    std::vector<uint32_t> fixed_ht_codes;
+    std::vector<uint32_t> fixed_ht_gen;
+    uint32_t fixed_gen;
+    std::vector<uint64_t> fixed_dict_vals;
+    std::vector<uint16_t> fixed_codes;
+    std::vector<uint64_t> fixed_deltas;
+
+    // Reusable inner / Front-Coding / outer compression & L1/L2 decompression scratch
+    std::vector<uint8_t> inner_buf;
+    std::vector<uint8_t> fc_buf;
+    std::vector<uint32_t> fc_ro;
+    std::vector<uint32_t> fc_roo;
+    std::vector<uint8_t> comp_payload;
+    std::vector<uint8_t> comp_scratch;
+    std::vector<TzdbOuterBlockDesc> comp_bdescs;
+    std::vector<std::pair<uint32_t, uint32_t>> comp_ranges;
+    std::vector<uint8_t> decomp_cached_buf;
+
+    ThreadLocalZstdCtx() : cctx(nullptr), dctx(nullptr), str_gen(0u), fixed_gen(0u) {}
     ~ThreadLocalZstdCtx() {
         if (cctx) {
             duckdb_zstd::ZSTD_freeCCtx(cctx);
@@ -651,6 +687,179 @@ struct ThreadLocalZstdCtx {
 inline ThreadLocalZstdCtx &GetThreadLocalZstdCtx() {
     thread_local ThreadLocalZstdCtx ctx;
     return ctx;
+}
+
+// Persistent process-wide thread pool eliminating per-wave pthread_create/join overhead
+// and keeping per-worker ZSTD_DCtx and L1/L2 cached decompression buffers warm.
+class TzdbThreadPool {
+public:
+    explicit TzdbThreadPool(size_t max_workers) {
+        const size_t hw =
+            std::max<size_t>(1u, static_cast<size_t>(std::thread::hardware_concurrency()));
+        num_workers_ = std::min<size_t>(max_workers, hw);
+        for (size_t i = 0u; i < num_workers_; ++i) {
+            std::thread([this]() { WorkerLoop(); }).detach();
+        }
+    }
+
+    void ParallelFor(size_t total, const std::function<void(size_t)> &fn) {
+        if (total == 0u) return;
+        if (total <= 1u || num_workers_ == 0u) {
+            for (size_t i = 0u; i < total; ++i) fn(i);
+            return;
+        }
+        Batch batch(total, &fn);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            batches_.push_back(&batch);
+        }
+        cv_.notify_all();
+        for (;;) {
+            const size_t idx = batch.next.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= total) break;
+            fn(idx);
+            batch.done.fetch_add(1u, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto it = batches_.begin(); it != batches_.end(); ++it) {
+                if (*it == &batch) {
+                    batches_.erase(it);
+                    break;
+                }
+            }
+        }
+        {
+            std::unique_lock<std::mutex> dlk(batch.wait_mu);
+            batch.wait_cv.wait(dlk, [&]() {
+                return batch.done.load(std::memory_order_acquire) >= total &&
+                       batch.active_workers.load(std::memory_order_acquire) == 0u;
+            });
+        }
+    }
+
+private:
+    struct Batch {
+        size_t total;
+        std::atomic<size_t> next;
+        std::atomic<size_t> done;
+        std::atomic<size_t> active_workers;
+        const std::function<void(size_t)> *fn;
+        std::mutex wait_mu;
+        std::condition_variable wait_cv;
+        Batch(size_t t, const std::function<void(size_t)> *f)
+            : total(t), next(0u), done(0u), active_workers(0u), fn(f) {}
+    };
+
+    void WorkerLoop() {
+        for (;;) {
+            Batch *b = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() {
+                    for (size_t i = 0u; i < batches_.size(); ++i) {
+                        if (batches_[i]->next.load(std::memory_order_relaxed) <
+                            batches_[i]->total) {
+                            return true;
+                        }
+                    }
+                    return false;
+                });
+                for (size_t i = 0u; i < batches_.size(); ++i) {
+                    Batch *cand = batches_[i];
+                    if (cand->next.load(std::memory_order_relaxed) < cand->total) {
+                        cand->active_workers.fetch_add(1u, std::memory_order_acq_rel);
+                        b = cand;
+                        break;
+                    }
+                }
+            }
+            if (!b) continue;
+            for (;;) {
+                const size_t idx = b->next.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= b->total) break;
+                (*b->fn)(idx);
+                b->done.fetch_add(1u, std::memory_order_release);
+            }
+            {
+                std::lock_guard<std::mutex> dlk(b->wait_mu);
+                b->active_workers.fetch_sub(1u, std::memory_order_release);
+                b->wait_cv.notify_one();
+            }
+        }
+    }
+
+    size_t num_workers_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<Batch *> batches_;
+};
+
+inline TzdbThreadPool &TzdbDecompPool() {
+    static TzdbThreadPool *inst = new TzdbThreadPool(32u);
+    return *inst;
+}
+
+inline TzdbThreadPool &TzdbIoPool() {
+    static TzdbThreadPool *inst = new TzdbThreadPool(16u);
+    return *inst;
+}
+
+inline int GetTzdbZstdLevel() {
+    static const int level = []() {
+        const char *env = std::getenv("BENCH_TQEX_ZSTD_LEVEL");
+        if (env && env[0] != '\0') {
+            const int v = std::atoi(env);
+            if (v >= 1 && v <= 9) return v;
+        }
+        return 3;
+    }();
+    return level;
+}
+
+inline void AddSignedTo128(uint64_t &lo, int64_t &hi, int64_t v) {
+    const uint64_t uv = static_cast<uint64_t>(v);
+    const uint64_t old_lo = lo;
+    lo += uv;
+    const int64_t carry = (lo < old_lo) ? 1LL : 0LL;
+    hi += ((v < 0) ? -1LL : 0LL) + carry;
+}
+
+inline void AddUnsignedTo128(uint64_t &lo, int64_t &hi, uint64_t uv) {
+    const uint64_t old_lo = lo;
+    lo += uv;
+    if (lo < old_lo) {
+        hi += 1LL;
+    }
+}
+
+inline void MulUnsigned64xU32To128(uint64_t a, uint32_t b, uint64_t &out_lo, uint64_t &out_hi) {
+    const uint64_t a_lo = a & 0xFFFFFFFFULL;
+    const uint64_t a_hi = a >> 32u;
+    const uint64_t p0 = a_lo * static_cast<uint64_t>(b);
+    const uint64_t p1 = a_hi * static_cast<uint64_t>(b);
+    const uint64_t mid = (p0 >> 32u) + (p1 & 0xFFFFFFFFULL);
+    out_lo = (p0 & 0xFFFFFFFFULL) | (mid << 32u);
+    out_hi = (p1 >> 32u) + (mid >> 32u);
+}
+
+inline void MulSigned64xU32To128(int64_t a, uint32_t b, uint64_t &out_lo, int64_t &out_hi) {
+    if (a == 0LL || b == 0u) {
+        out_lo = 0ULL;
+        out_hi = 0LL;
+        return;
+    }
+    const bool neg = (a < 0LL);
+    const uint64_t mag = neg ? (static_cast<uint64_t>(-(a + 1LL)) + 1ULL) : static_cast<uint64_t>(a);
+    uint64_t lo = 0ULL;
+    uint64_t hi = 0ULL;
+    MulUnsigned64xU32To128(mag, b, lo, hi);
+    if (neg) {
+        lo = ~lo + 1ULL;
+        hi = ~hi + ((lo == 0ULL) ? 1ULL : 0ULL);
+    }
+    out_lo = lo;
+    out_hi = static_cast<int64_t>(hi);
 }
 
 bool TzdbGpuSupportsZstd() {
@@ -906,6 +1115,9 @@ int32_t FallbackCpuDecodeFixedChunk(const TzdbFixedDecodeChunkDesc *desc, const 
             return TQEX_CODEC_ERR_CORRUPT_INPUT;
         }
         const uint8_t *planes = in + sizeof(hdr);
+        const uint64_t scale_factor =
+            ((hdr.flags & TZDB_BS_FLAG_SCALED) != 0u && hdr.scale_factor > 1ULL) ? hdr.scale_factor
+                                                                                : 1ULL;
         if ((hdr.flags & TZDB_BS_FLAG_ZIGZAG_DELTA) != 0u) {
             if (eb > 8u) return TQEX_CODEC_ERR_CORRUPT_INPUT;
             uint64_t acc = hdr.base_val;
@@ -917,7 +1129,7 @@ int32_t FallbackCpuDecodeFixedChunk(const TzdbFixedDecodeChunkDesc *desc, const 
                           << (b * 8u);
                 }
                 const uint64_t sdelta = (zz >> 1u) ^ (0ULL - (zz & 1ULL));
-                acc += sdelta;
+                acc += sdelta * scale_factor;
                 std::memcpy(out + static_cast<size_t>(r) * eb, &acc, eb);
             }
         } else if (eb == 16u) {
@@ -936,7 +1148,7 @@ int32_t FallbackCpuDecodeFixedChunk(const TzdbFixedDecodeChunkDesc *desc, const 
                                  planes[static_cast<size_t>(b) * desc->row_count + r])
                              << (b * 8u);
                 }
-                const uint64_t val = hdr.base_val + delta;
+                const uint64_t val = hdr.base_val + delta * scale_factor;
                 std::memcpy(out + static_cast<size_t>(r) * eb, &val, eb);
             }
         }
@@ -1143,36 +1355,100 @@ int32_t FallbackCpuDecodeVarcharChunk(const TzdbVarcharDecodeChunkDesc *desc,
         }
         TzdbInnerVarcharDictSubstreamHeader sh;
         std::memcpy(&sh, in, sizeof(sh));
-        const uint32_t exp_ends_bytes =
-            (sh.ends_mode == 1u) ? (sh.dict_entries * 2u) : (sh.dict_entries * 4u);
-        const size_t off_ends = sizeof(sh);
-        const size_t off_bytes = off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
-        const size_t off_codes = off_bytes + tzdb_align_up_u64(sh.total_dict_bytes, 8u);
         const uint64_t codes_bytes =
             static_cast<uint64_t>(sh.code_bytes) * static_cast<uint64_t>(desc->row_count);
         if (sh.num_rows != desc->row_count || sh.dict_entries == 0u ||
-            (sh.code_bytes < 1u || sh.code_bytes > 3u) ||
-            (sh.ends_mode != 0u && sh.ends_mode != 1u) || sh.ends_bytes != exp_ends_bytes ||
-            off_codes + codes_bytes > in_len) {
+            (sh.code_bytes < 1u || sh.code_bytes > 3u)) {
             return TQEX_CODEC_ERR_CORRUPT_INPUT;
         }
+        const size_t off_ends = sizeof(sh);
         std::vector<uint32_t> dict_ends(sh.dict_entries, 0u);
-        if (sh.ends_mode == 0u) {
-            std::memcpy(dict_ends.data(), in + off_ends,
-                        static_cast<size_t>(sh.dict_entries) * sizeof(uint32_t));
-        } else {
-            uint32_t acc = 0u;
-            for (uint32_t e = 0u; e < sh.dict_entries; ++e) {
-                const uint32_t ln = static_cast<uint32_t>(
-                    ReadU16Le(in + off_ends + static_cast<size_t>(e) * 2u));
-                if (ln > sh.total_dict_bytes - acc) return TQEX_CODEC_ERR_CORRUPT_INPUT;
-                acc += ln;
-                dict_ends[e] = acc;
+        std::vector<uint8_t> fc_dict_buf;
+        const uint8_t *db = nullptr;
+        const uint8_t *cp = nullptr;
+        bool is_backwards = (sh.bytes_backwards != 0u);
+
+        if (sh.ends_mode == 2u) {
+            const uint32_t ng =
+                (sh.dict_entries + TZDB_FC_RESTART_INTERVAL - 1u) / TZDB_FC_RESTART_INTERVAL;
+            const uint32_t exp_ends_bytes = ng * 8u;
+            const size_t off_ro = off_ends;
+            const size_t off_roo = off_ro + static_cast<size_t>(ng) * 4u;
+            const size_t off_fc = off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
+            const size_t off_codes = off_fc + tzdb_align_up_u64(sh.fc_stream_bytes, 8u);
+            if (sh.bytes_backwards != 2u || sh.ends_bytes != exp_ends_bytes ||
+                off_codes + codes_bytes > in_len) {
+                return TQEX_CODEC_ERR_CORRUPT_INPUT;
             }
+            fc_dict_buf.resize(sh.total_dict_bytes);
+            const uint8_t *fc = in + off_fc;
+            for (uint32_t g = 0u; g < ng; ++g) {
+                const uint32_t e_begin = g * TZDB_FC_RESTART_INTERVAL;
+                const uint32_t e_end =
+                    std::min<uint32_t>(e_begin + TZDB_FC_RESTART_INTERVAL, sh.dict_entries);
+                uint32_t fpos = tzdb_read_u32_le(in + off_ro + static_cast<size_t>(g) * 4u);
+                uint32_t opos = tzdb_read_u32_le(in + off_roo + static_cast<size_t>(g) * 4u);
+                if (fpos > sh.fc_stream_bytes || opos > sh.total_dict_bytes) {
+                    return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                }
+                uint32_t prev_off = 0u;
+                uint32_t prev_len = 0u;
+                for (uint32_t e = e_begin; e < e_end; ++e) {
+                    if (fpos + 2u > sh.fc_stream_bytes) return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    const uint32_t lcp = fc[fpos++];
+                    uint32_t slen = fc[fpos++];
+                    if (slen == 255u) {
+                        if (fpos + 4u > sh.fc_stream_bytes) return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                        slen = tzdb_read_u32_le(fc + fpos);
+                        fpos += 4u;
+                    }
+                    if (lcp > prev_len || slen > sh.fc_stream_bytes - fpos) {
+                        return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    }
+                    const uint32_t flen = lcp + slen;
+                    if (flen > sh.total_dict_bytes - opos) return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    if (lcp > 0u) {
+                        std::memcpy(fc_dict_buf.data() + opos, fc_dict_buf.data() + prev_off, lcp);
+                    }
+                    if (slen > 0u) {
+                        std::memcpy(fc_dict_buf.data() + opos + lcp, fc + fpos, slen);
+                    }
+                    prev_off = opos;
+                    prev_len = flen;
+                    fpos += slen;
+                    opos += flen;
+                    dict_ends[e] = opos;
+                }
+            }
+            db = fc_dict_buf.empty() ? nullptr : fc_dict_buf.data();
+            cp = in + off_codes;
+            is_backwards = false;
+        } else {
+            const uint32_t exp_ends_bytes =
+                (sh.ends_mode == 1u) ? (sh.dict_entries * 2u) : (sh.dict_entries * 4u);
+            const size_t off_bytes = off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
+            const size_t off_codes = off_bytes + tzdb_align_up_u64(sh.total_dict_bytes, 8u);
+            if ((sh.ends_mode != 0u && sh.ends_mode != 1u) || sh.ends_bytes != exp_ends_bytes ||
+                off_codes + codes_bytes > in_len) {
+                return TQEX_CODEC_ERR_CORRUPT_INPUT;
+            }
+            if (sh.ends_mode == 0u) {
+                std::memcpy(dict_ends.data(), in + off_ends,
+                            static_cast<size_t>(sh.dict_entries) * sizeof(uint32_t));
+            } else {
+                uint32_t acc = 0u;
+                for (uint32_t e = 0u; e < sh.dict_entries; ++e) {
+                    const uint32_t ln = static_cast<uint32_t>(
+                        ReadU16Le(in + off_ends + static_cast<size_t>(e) * 2u));
+                    if (ln > sh.total_dict_bytes - acc) return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    acc += ln;
+                    dict_ends[e] = acc;
+                }
+            }
+            db = in + off_bytes;
+            cp = in + off_codes;
         }
         if (dict_ends[0] != 0u) return TQEX_CODEC_ERR_CORRUPT_INPUT;
-        const uint8_t *db = in + off_bytes;
-        const uint8_t *cp = in + off_codes;
         auto read_code = [&](uint32_t r) -> uint32_t {
             uint32_t c = static_cast<uint32_t>(cp[r]);
             if (sh.code_bytes >= 2u) {
@@ -1207,7 +1483,7 @@ int32_t FallbackCpuDecodeVarcharChunk(const TzdbVarcharDecodeChunkDesc *desc,
                 const uint32_t dlen = e1 - e0;
                 if (dlen > 0u) {
                     const uint8_t *sp =
-                        (sh.bytes_backwards != 0u) ? (db + (sh.total_dict_bytes - e1)) : (db + e0);
+                        is_backwards ? (db + (sh.total_dict_bytes - e1)) : (db + e0);
                     std::memcpy(dst_bytes + pos, sp, dlen);
                     pos += dlen;
                 }
@@ -1353,8 +1629,9 @@ inline uint64_t LoadFixedRawU64Host(const uint8_t *data, uint32_t elem_bytes, ui
 }
 
 void EncodeFixedRgCpuFallback(const TzdbFixedEncodeInput &in, std::vector<uint8_t> &out_bytes,
-                              TzdbChunkDesc &out_desc) {
+                              TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg = nullptr) {
     std::memset(&out_desc, 0, sizeof(out_desc));
+    if (out_agg) std::memset(out_agg, 0, sizeof(*out_agg));
     out_desc.row_start = in.row_start;
     out_desc.row_count = in.row_count;
     out_desc.outer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
@@ -1379,6 +1656,13 @@ void EncodeFixedRgCpuFallback(const TzdbFixedEncodeInput &in, std::vector<uint8_
     double max_f64 = -std::numeric_limits<double>::infinity();
     bool has_float_mm = false;
     bool hugeint_fits_i64 = (eb == 16u);
+    uint64_t sum_lo = 0ULL;
+    int64_t sum_hi = 0LL;
+    double sum_f64 = 0.0;
+    bool float_non_finite = false;
+    uint32_t min_count = 0u;
+    uint32_t max_count = 0u;
+    bool has_num_mm = false;
 
     for (uint32_t r = 0u; r < in.row_count; ++r) {
         const bool valid = (in.has_null == 0u) || BitValid(in.valid_bits, r);
@@ -1421,23 +1705,101 @@ void EncodeFixedRgCpuFallback(const TzdbFixedEncodeInput &in, std::vector<uint8_
                 } else {
                     std::memcpy(&dv, vp, 8u);
                 }
+                if (!std::isfinite(dv)) {
+                    float_non_finite = true;
+                } else {
+                    sum_f64 += dv;
+                }
                 if (!std::isnan(dv)) {
                     if (!has_float_mm) {
                         min_f64 = dv;
                         max_f64 = dv;
+                        min_count = 1u;
+                        max_count = 1u;
                         has_float_mm = true;
                     } else {
-                        if (dv < min_f64) min_f64 = dv;
-                        if (dv > max_f64) max_f64 = dv;
+                        if (dv < min_f64) {
+                            min_f64 = dv;
+                            min_count = 1u;
+                        } else if (dv == min_f64) {
+                            ++min_count;
+                        }
+                        if (dv > max_f64) {
+                            max_f64 = dv;
+                            max_count = 1u;
+                        } else if (dv == max_f64) {
+                            ++max_count;
+                        }
                     }
                 }
             } else if (is_signed_int) {
                 const int64_t sv = static_cast<int64_t>(raw_u64);
-                if (sv < min_i64) min_i64 = sv;
-                if (sv > max_i64) max_i64 = sv;
+                AddSignedTo128(sum_lo, sum_hi, sv);
+                if (!has_num_mm) {
+                    min_i64 = sv;
+                    max_i64 = sv;
+                    min_count = 1u;
+                    max_count = 1u;
+                    has_num_mm = true;
+                } else {
+                    if (sv < min_i64) {
+                        min_i64 = sv;
+                        min_count = 1u;
+                    } else if (sv == min_i64) {
+                        ++min_count;
+                    }
+                    if (sv > max_i64) {
+                        max_i64 = sv;
+                        max_count = 1u;
+                    } else if (sv == max_i64) {
+                        ++max_count;
+                    }
+                }
             } else {
-                if (raw_u64 < min_u64) min_u64 = raw_u64;
-                if (raw_u64 > max_u64) max_u64 = raw_u64;
+                AddUnsignedTo128(sum_lo, sum_hi, raw_u64);
+                if (!has_num_mm) {
+                    min_u64 = raw_u64;
+                    max_u64 = raw_u64;
+                    min_count = 1u;
+                    max_count = 1u;
+                    has_num_mm = true;
+                } else {
+                    if (raw_u64 < min_u64) {
+                        min_u64 = raw_u64;
+                        min_count = 1u;
+                    } else if (raw_u64 == min_u64) {
+                        ++min_count;
+                    }
+                    if (raw_u64 > max_u64) {
+                        max_u64 = raw_u64;
+                        max_count = 1u;
+                    } else if (raw_u64 == max_u64) {
+                        ++max_count;
+                    }
+                }
+            }
+        }
+    }
+
+    if (out_agg) {
+        if (eb <= 8u) {
+            if (in.is_floating != 0u) {
+                if (!float_non_finite) {
+                    std::memcpy(&out_agg->sum_lo, &sum_f64, 8u);
+                    out_agg->sum_hi = 0LL;
+                    out_agg->flags |= (TZDB_RG_AGG_FLAG_HAS_SUM | TZDB_RG_AGG_FLAG_SUM_F64);
+                }
+                if (has_float_mm || !has_valid) {
+                    out_agg->min_count = min_count;
+                    out_agg->max_count = max_count;
+                    out_agg->flags |= TZDB_RG_AGG_FLAG_HAS_EXT_CNT;
+                }
+            } else {
+                out_agg->sum_lo = sum_lo;
+                out_agg->sum_hi = sum_hi;
+                out_agg->min_count = min_count;
+                out_agg->max_count = max_count;
+                out_agg->flags |= (TZDB_RG_AGG_FLAG_HAS_SUM | TZDB_RG_AGG_FLAG_HAS_EXT_CNT);
             }
         }
     }
@@ -1516,8 +1878,9 @@ void EncodeFixedRgCpuFallback(const TzdbFixedEncodeInput &in, std::vector<uint8_
 }
 
 void EncodeVarcharRgCpuFallback(const TzdbVarcharEncodeInput &in, std::vector<uint8_t> &out_bytes,
-                                TzdbChunkDesc &out_desc) {
+                                TzdbChunkDesc &out_desc, TzdbRgAggStats *out_agg = nullptr) {
     std::memset(&out_desc, 0, sizeof(out_desc));
+    if (out_agg) std::memset(out_agg, 0, sizeof(*out_agg));
     out_desc.row_start = in.row_start;
     out_desc.row_count = in.row_count;
     out_desc.outer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
@@ -1527,6 +1890,7 @@ void EncodeVarcharRgCpuFallback(const TzdbVarcharEncodeInput &in, std::vector<ui
     bool has_valid = false;
     uint64_t min_p8 = std::numeric_limits<uint64_t>::max();
     uint64_t max_p8 = 0ULL;
+    uint32_t empty_cnt = 0u;
     for (uint32_t r = 0u; r < in.row_count; ++r) {
         const bool valid = (in.has_null == 0u) || BitValid(in.valid_bits, r);
         if (!valid) {
@@ -1535,6 +1899,7 @@ void EncodeVarcharRgCpuFallback(const TzdbVarcharEncodeInput &in, std::vector<ui
         }
         const uint32_t b0 = in.offsets[r];
         const uint32_t blen = in.offsets[r + 1u] - b0;
+        if (blen == 0u) ++empty_cnt;
         const uint8_t *sp = (blen > 0u) ? (in.bytes + b0) : nullptr;
         bloom = tzdb_bloom64_add_hash(bloom, tzdb_hash_bytes64(sp, blen));
         const uint64_t p8 = tzdb_str_prefix8_be(sp, blen);
@@ -1546,6 +1911,10 @@ void EncodeVarcharRgCpuFallback(const TzdbVarcharEncodeInput &in, std::vector<ui
             if (p8 < min_p8) min_p8 = p8;
             if (p8 > max_p8) max_p8 = p8;
         }
+    }
+    if (out_agg) {
+        out_agg->empty_str_count = empty_cnt;
+        out_agg->flags |= TZDB_RG_AGG_FLAG_HAS_EXT_CNT;
     }
     out_desc.zone_map.null_count = null_count;
     out_desc.zone_map.bloom64 = bloom;
@@ -1617,21 +1986,27 @@ void CompressOuterSubstreamsCpu(const uint8_t *inner, uint32_t inner_len,
     const uint8_t target_codec =
         use_zstd ? static_cast<uint8_t>(TQEX_CODEC_ZSTD) : static_cast<uint8_t>(TQEX_CODEC_LZ4_RAW);
 
-    // Split each substream into <= 64 KiB micro-blocks so unrelated planes never share a block.
-    std::vector<std::pair<uint32_t, uint32_t>> ranges;
-    ranges.reserve((inner_len / TZDB_MICROBLOCK_BYTES) + substream_ends.size() + 2u);
+    // Split each substream into <= max_blk_bytes: large Zstd chunks (>= 256 KiB) use 512 KiB
+    // blocks with windowLog=19 and configured level (default 3) for stronger cross-string LZ77
+    // dictionary sharing, while smaller chunks stay L2-cache-hot at 128 KiB / windowLog=17 / L1.
+    constexpr uint32_t kTzdbZstdBlockBytes = 524288u; // 512 KiB (matches windowLog=19)
+    const bool large_zstd = use_zstd && (inner_len >= 262144u);
+    const uint32_t max_blk_bytes = large_zstd ? kTzdbZstdBlockBytes : TZDB_MICROBLOCK_BYTES;
+    ThreadLocalZstdCtx &tl = GetThreadLocalZstdCtx();
+    std::vector<std::pair<uint32_t, uint32_t>> &ranges = tl.comp_ranges;
+    ranges.clear();
     uint32_t cur = 0u;
     for (size_t si = 0u; si < substream_ends.size(); ++si) {
         uint32_t end = substream_ends[si];
         if (end > inner_len) end = inner_len;
         while (cur < end) {
-            const uint32_t blk = std::min<uint32_t>(TZDB_MICROBLOCK_BYTES, end - cur);
+            const uint32_t blk = std::min<uint32_t>(max_blk_bytes, end - cur);
             ranges.push_back(std::make_pair(cur, blk));
             cur += blk;
         }
     }
     while (cur < inner_len) {
-        const uint32_t blk = std::min<uint32_t>(TZDB_MICROBLOCK_BYTES, inner_len - cur);
+        const uint32_t blk = std::min<uint32_t>(max_blk_bytes, inner_len - cur);
         ranges.push_back(std::make_pair(cur, blk));
         cur += blk;
     }
@@ -1649,22 +2024,27 @@ void CompressOuterSubstreamsCpu(const uint8_t *inner, uint32_t inner_len,
         return;
     }
 
-    duckdb_zstd::ZSTD_CCtx *cctx = use_zstd ? GetThreadLocalZstdCtx().EnsureCCtx() : nullptr;
+    duckdb_zstd::ZSTD_CCtx *cctx = use_zstd ? tl.EnsureCCtx() : nullptr;
     if (use_zstd && cctx) {
+        const int base_lvl = GetTzdbZstdLevel();
+        const int zstd_lvl = large_zstd ? base_lvl : (base_lvl < 1 ? base_lvl : 1);
+        const int zstd_wlog = large_zstd ? 19 : 17;
         duckdb_zstd::ZSTD_CCtx_reset(cctx, duckdb_zstd::ZSTD_reset_session_only);
-        duckdb_zstd::ZSTD_CCtx_setParameter(cctx, duckdb_zstd::ZSTD_c_compressionLevel, 1);
-        duckdb_zstd::ZSTD_CCtx_setParameter(cctx, duckdb_zstd::ZSTD_c_windowLog, 16);
+        duckdb_zstd::ZSTD_CCtx_setParameter(cctx, duckdb_zstd::ZSTD_c_compressionLevel, zstd_lvl);
+        duckdb_zstd::ZSTD_CCtx_setParameter(cctx, duckdb_zstd::ZSTD_c_windowLog, zstd_wlog);
         duckdb_zstd::ZSTD_CCtx_setParameter(cctx, duckdb_zstd::ZSTD_c_checksumFlag, 0);
     }
 
-    std::vector<TzdbOuterBlockDesc> bdescs(num_blocks);
-    std::vector<uint8_t> payload;
-    payload.reserve(inner_len);
-    std::vector<uint8_t> scratch;
+    std::vector<TzdbOuterBlockDesc> &bdescs = tl.comp_bdescs;
+    bdescs.resize(num_blocks);
+    std::vector<uint8_t> &payload = tl.comp_payload;
+    payload.clear();
+    if (payload.capacity() < inner_len) payload.reserve(inner_len);
+    std::vector<uint8_t> &scratch = tl.comp_scratch;
     const size_t max_blk_comp =
-        use_zstd ? duckdb_zstd::ZSTD_compressBound(TZDB_MICROBLOCK_BYTES)
-                 : static_cast<size_t>(duckdb_lz4::LZ4_compressBound(TZDB_MICROBLOCK_BYTES));
-    scratch.resize(max_blk_comp + 64u);
+        use_zstd ? duckdb_zstd::ZSTD_compressBound(max_blk_bytes)
+                 : static_cast<size_t>(duckdb_lz4::LZ4_compressBound(max_blk_bytes));
+    if (scratch.size() < max_blk_comp + 64u) scratch.resize(max_blk_comp + 64u);
 
     bool any_compressed = false;
     for (uint32_t b = 0u; b < num_blocks; ++b) {
@@ -1725,7 +2105,7 @@ void CompressOuterSubstreamsCpu(const uint8_t *inner, uint32_t inner_len,
     fhdr.magic = TZDB_OUTER_FRAME_MAGIC;
     fhdr.num_blocks = num_blocks;
     fhdr.uncompressed_bytes = inner_len;
-    fhdr.block_size = TZDB_MICROBLOCK_BYTES;
+    fhdr.block_size = max_blk_bytes;
 
     out_bytes.resize(framed_total);
     std::memcpy(out_bytes.data(), &fhdr, sizeof(fhdr));
@@ -1810,9 +2190,162 @@ inline void PackForBitsU64(const uint64_t *vals, uint32_t n, uint32_t bw, uint8_
     }
 }
 
+// Fast typed zero-division single-pass scanner for non-null integer fixed columns (eliminates
+// per-row switch(eb), memcmp, and r % sample_stride hardware divides across all 90+ fixed cols).
+template <typename T, bool kSigned>
+void ScanNonNullFixedTyped(const uint8_t *data, uint32_t n, uint32_t sample_stride,
+                           uint8_t first_val_bytes[16], bool &has_valid, bool &all_same,
+                           uint64_t &bloom, uint32_t &scale_mask, int64_t &min_i64,
+                           int64_t &max_i64, uint64_t &min_u64, uint64_t &max_u64,
+                           uint64_t &sum_lo, int64_t &sum_hi, uint32_t &min_count,
+                           uint32_t &max_count, bool &has_num_mm, uint32_t &num_runs,
+                           uint64_t &max_zz_delta, bool delta_ok, uint64_t sample_ht[2048],
+                           uint8_t sample_used[2048], uint32_t &sample_seen,
+                           uint32_t &sample_uniq) {
+    if (n == 0u) return;
+    const T *vals = reinterpret_cast<const T *>(data);
+    const T first_t = vals[0];
+    std::memcpy(first_val_bytes, &first_t, sizeof(T));
+    has_valid = true;
+    has_num_mm = true;
+    all_same = true;
+    num_runs = 1u;
+    min_count = 0u;
+    max_count = 0u;
+
+    const uint64_t first_raw =
+        kSigned ? static_cast<uint64_t>(static_cast<int64_t>(first_t))
+                : static_cast<uint64_t>(first_t);
+    int64_t lo_s = kSigned ? static_cast<int64_t>(first_t) : 0LL;
+    int64_t hi_s = lo_s;
+    uint64_t lo_u = kSigned ? 0ULL : static_cast<uint64_t>(first_t);
+    uint64_t hi_u = lo_u;
+    uint64_t cur_bloom = 0ULL;
+    uint64_t cur_sum_lo = 0ULL;
+    int64_t cur_sum_hi = 0LL;
+    uint32_t cur_min_cnt = 0u;
+    uint32_t cur_max_cnt = 0u;
+    uint32_t cur_runs = 1u;
+    uint32_t cur_scale = (sizeof(T) >= 4u) ? 0xFu : 0u;
+    uint64_t cur_max_zz = 0ULL;
+    T prev_t = first_t;
+    uint64_t prev_raw = first_raw;
+    const bool do_sample = (sizeof(T) >= 2u);
+    uint32_t next_sample = 0u;
+
+    for (uint32_t r = 0u; r < n; ++r) {
+        const T v = vals[r];
+        if (r > 0u) {
+            if (v != prev_t) {
+                ++cur_runs;
+                all_same = false;
+            }
+        }
+        const uint64_t raw =
+            kSigned ? static_cast<uint64_t>(static_cast<int64_t>(v))
+                    : static_cast<uint64_t>(v);
+        const uint64_t h = tzdb_mix64(raw);
+        cur_bloom = tzdb_bloom64_add_hash(cur_bloom, h);
+
+        if (sizeof(T) >= 4u && cur_scale != 0u && v != first_t) {
+            uint64_t adiff = 0ULL;
+            if (kSigned) {
+                const int64_t sv = static_cast<int64_t>(v);
+                const int64_t fsv = static_cast<int64_t>(first_t);
+                adiff = (sv >= fsv)
+                            ? (static_cast<uint64_t>(sv) - static_cast<uint64_t>(fsv))
+                            : (static_cast<uint64_t>(fsv) - static_cast<uint64_t>(sv));
+            } else {
+                const uint64_t uv = static_cast<uint64_t>(v);
+                const uint64_t fuv = static_cast<uint64_t>(first_t);
+                adiff = (uv >= fuv) ? (uv - fuv) : (fuv - uv);
+            }
+            if ((adiff % 10ULL) != 0ULL) {
+                cur_scale = 0u;
+            } else {
+                if ((cur_scale & 1u) != 0u && (adiff % 1000000ULL) != 0ULL) cur_scale &= ~1u;
+                if ((cur_scale & 2u) != 0u && (adiff % 1000ULL) != 0ULL) cur_scale &= ~2u;
+                if ((cur_scale & 4u) != 0u && (adiff % 100ULL) != 0ULL) cur_scale &= ~4u;
+            }
+        }
+
+        if (kSigned) {
+            const int64_t sv = static_cast<int64_t>(v);
+            AddSignedTo128(cur_sum_lo, cur_sum_hi, sv);
+            if (sv < lo_s) {
+                lo_s = sv;
+                cur_min_cnt = 1u;
+            } else if (sv == lo_s) {
+                ++cur_min_cnt;
+            }
+            if (sv > hi_s) {
+                hi_s = sv;
+                cur_max_cnt = 1u;
+            } else if (sv == hi_s) {
+                ++cur_max_cnt;
+            }
+        } else {
+            const uint64_t uv = static_cast<uint64_t>(v);
+            AddUnsignedTo128(cur_sum_lo, cur_sum_hi, uv);
+            if (uv < lo_u) {
+                lo_u = uv;
+                cur_min_cnt = 1u;
+            } else if (uv == lo_u) {
+                ++cur_min_cnt;
+            }
+            if (uv > hi_u) {
+                hi_u = uv;
+                cur_max_cnt = 1u;
+            } else if (uv == hi_u) {
+                ++cur_max_cnt;
+            }
+        }
+
+        if (sizeof(T) >= 2u && delta_ok && r > 0u) {
+            const int64_t d = static_cast<int64_t>(raw - prev_raw);
+            const uint64_t zz =
+                (static_cast<uint64_t>(d) << 1u) ^ static_cast<uint64_t>(d >> 63u);
+            if (zz > cur_max_zz) cur_max_zz = zz;
+        }
+        prev_t = v;
+        prev_raw = raw;
+
+        if (do_sample && r == next_sample && sample_seen < 1024u) {
+            next_sample += sample_stride;
+            ++sample_seen;
+            uint32_t slot = static_cast<uint32_t>(h) & 2047u;
+            for (uint32_t p = 0u; p < 64u; ++p) {
+                if (!sample_used[slot]) {
+                    sample_used[slot] = 1u;
+                    sample_ht[slot] = raw;
+                    ++sample_uniq;
+                    break;
+                }
+                if (sample_ht[slot] == raw) break;
+                slot = (slot + 1u) & 2047u;
+            }
+        }
+    }
+
+    bloom = cur_bloom;
+    scale_mask = cur_scale;
+    min_i64 = lo_s;
+    max_i64 = hi_s;
+    min_u64 = lo_u;
+    max_u64 = hi_u;
+    sum_lo = cur_sum_lo;
+    sum_hi = cur_sum_hi;
+    min_count = cur_min_cnt;
+    max_count = cur_max_cnt;
+    num_runs = cur_runs;
+    max_zz_delta = cur_max_zz;
+}
+
 void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_pref,
-                          std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc) {
+                          std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
+                          TzdbRgAggStats *out_agg = nullptr) {
     std::memset(&out_desc, 0, sizeof(out_desc));
+    if (out_agg) std::memset(out_agg, 0, sizeof(*out_agg));
     out_desc.row_start = in.row_start;
     out_desc.row_count = in.row_count;
     out_desc.outer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
@@ -1838,6 +2371,18 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
     double max_f64 = -std::numeric_limits<double>::infinity();
     bool has_float_mm = false;
     bool hugeint_fits_i64 = (eb == 16u);
+    uint64_t sum_lo = 0ULL;
+    int64_t sum_hi = 0LL;
+    double sum_f64 = 0.0;
+    bool float_non_finite = false;
+    uint32_t min_count = 0u;
+    uint32_t max_count = 0u;
+    bool has_num_mm = false;
+
+    // General power-of-10 GCD scaling detection for 4B/8B integer & timestamp columns
+    // (e.g. microsecond/millisecond timestamps, scaled integer units).
+    uint32_t scale_mask = ((eb == 4u || eb == 8u) && in.is_floating == 0u) ? 0xFu : 0u;
+    uint64_t first_valid_raw = 0ULL;
 
     uint32_t num_runs = (n > 0u) ? 1u : 0u;
     uint64_t prev_raw = 0ULL;
@@ -1847,11 +2392,74 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
     // ~1% lightweight sample hash set (2048 slots) for BtrBlocks-style dict cardinality estimate.
     uint64_t sample_ht[2048];
     uint8_t sample_used[2048];
-    std::memset(sample_used, 0, sizeof(sample_used));
+    if (eb >= 2u && in.is_floating == 0u) {
+        std::memset(sample_used, 0, sizeof(sample_used));
+    }
     const uint32_t sample_stride = (n >= 1024u) ? (n / 1024u) : 1u;
     uint32_t sample_seen = 0u;
     uint32_t sample_uniq = 0u;
 
+    if (in.has_null == 0u && in.is_floating == 0u &&
+        (eb == 1u || eb == 2u || eb == 4u || eb == 8u)) {
+        if (eb == 1u) {
+            if (is_signed_int) {
+                ScanNonNullFixedTyped<int8_t, true>(
+                    data, n, sample_stride, first_val_bytes, has_valid, all_same, bloom, scale_mask,
+                    min_i64, max_i64, min_u64, max_u64, sum_lo, sum_hi, min_count, max_count,
+                    has_num_mm, num_runs, max_zz_delta, delta_ok, sample_ht, sample_used,
+                    sample_seen, sample_uniq);
+            } else {
+                ScanNonNullFixedTyped<uint8_t, false>(
+                    data, n, sample_stride, first_val_bytes, has_valid, all_same, bloom, scale_mask,
+                    min_i64, max_i64, min_u64, max_u64, sum_lo, sum_hi, min_count, max_count,
+                    has_num_mm, num_runs, max_zz_delta, delta_ok, sample_ht, sample_used,
+                    sample_seen, sample_uniq);
+            }
+        } else if (eb == 2u) {
+            if (is_signed_int) {
+                ScanNonNullFixedTyped<int16_t, true>(
+                    data, n, sample_stride, first_val_bytes, has_valid, all_same, bloom, scale_mask,
+                    min_i64, max_i64, min_u64, max_u64, sum_lo, sum_hi, min_count, max_count,
+                    has_num_mm, num_runs, max_zz_delta, delta_ok, sample_ht, sample_used,
+                    sample_seen, sample_uniq);
+            } else {
+                ScanNonNullFixedTyped<uint16_t, false>(
+                    data, n, sample_stride, first_val_bytes, has_valid, all_same, bloom, scale_mask,
+                    min_i64, max_i64, min_u64, max_u64, sum_lo, sum_hi, min_count, max_count,
+                    has_num_mm, num_runs, max_zz_delta, delta_ok, sample_ht, sample_used,
+                    sample_seen, sample_uniq);
+            }
+        } else if (eb == 4u) {
+            if (is_signed_int) {
+                ScanNonNullFixedTyped<int32_t, true>(
+                    data, n, sample_stride, first_val_bytes, has_valid, all_same, bloom, scale_mask,
+                    min_i64, max_i64, min_u64, max_u64, sum_lo, sum_hi, min_count, max_count,
+                    has_num_mm, num_runs, max_zz_delta, delta_ok, sample_ht, sample_used,
+                    sample_seen, sample_uniq);
+            } else {
+                ScanNonNullFixedTyped<uint32_t, false>(
+                    data, n, sample_stride, first_val_bytes, has_valid, all_same, bloom, scale_mask,
+                    min_i64, max_i64, min_u64, max_u64, sum_lo, sum_hi, min_count, max_count,
+                    has_num_mm, num_runs, max_zz_delta, delta_ok, sample_ht, sample_used,
+                    sample_seen, sample_uniq);
+            }
+        } else {
+            if (is_signed_int) {
+                ScanNonNullFixedTyped<int64_t, true>(
+                    data, n, sample_stride, first_val_bytes, has_valid, all_same, bloom, scale_mask,
+                    min_i64, max_i64, min_u64, max_u64, sum_lo, sum_hi, min_count, max_count,
+                    has_num_mm, num_runs, max_zz_delta, delta_ok, sample_ht, sample_used,
+                    sample_seen, sample_uniq);
+            } else {
+                ScanNonNullFixedTyped<uint64_t, false>(
+                    data, n, sample_stride, first_val_bytes, has_valid, all_same, bloom, scale_mask,
+                    min_i64, max_i64, min_u64, max_u64, sum_lo, sum_hi, min_count, max_count,
+                    has_num_mm, num_runs, max_zz_delta, delta_ok, sample_ht, sample_used,
+                    sample_seen, sample_uniq);
+            }
+        }
+    } else {
+    uint32_t next_sample = 0u;
     for (uint32_t r = 0u; r < n; ++r) {
         const bool valid = (in.has_null == 0u) || BitValid(in.valid_bits, r);
         const uint8_t *vp = data + static_cast<size_t>(r) * eb;
@@ -1862,7 +2470,8 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
             ++null_count;
             continue;
         }
-        if (!has_valid) {
+        const bool was_first = !has_valid;
+        if (was_first) {
             std::memcpy(first_val_bytes, vp, eb);
             has_valid = true;
         } else if (all_same && std::memcmp(first_val_bytes, vp, eb) != 0) {
@@ -1893,14 +2502,31 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
             } else {
                 std::memcpy(&dv, vp, 8u);
             }
+            if (!std::isfinite(dv)) {
+                float_non_finite = true;
+            } else {
+                sum_f64 += dv;
+            }
             if (!std::isnan(dv)) {
                 if (!has_float_mm) {
                     min_f64 = dv;
                     max_f64 = dv;
+                    min_count = 1u;
+                    max_count = 1u;
                     has_float_mm = true;
                 } else {
-                    if (dv < min_f64) min_f64 = dv;
-                    if (dv > max_f64) max_f64 = dv;
+                    if (dv < min_f64) {
+                        min_f64 = dv;
+                        min_count = 1u;
+                    } else if (dv == min_f64) {
+                        ++min_count;
+                    }
+                    if (dv > max_f64) {
+                        max_f64 = dv;
+                        max_count = 1u;
+                    } else if (dv == max_f64) {
+                        ++max_count;
+                    }
                 }
             }
             uint64_t bits = 0ULL;
@@ -1909,13 +2535,73 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
         } else {
             const uint64_t raw = LoadFixedU64Cpu(vp, eb, is_signed_int);
             bloom = tzdb_bloom64_add_hash(bloom, tzdb_mix64(raw));
+            if (was_first) {
+                first_valid_raw = raw;
+            } else if (scale_mask != 0u && raw != first_valid_raw) {
+                uint64_t adiff = 0ULL;
+                if (is_signed_int) {
+                    const int64_t sv = static_cast<int64_t>(raw);
+                    const int64_t fsv = static_cast<int64_t>(first_valid_raw);
+                    adiff = (sv >= fsv)
+                                ? (static_cast<uint64_t>(sv) - static_cast<uint64_t>(fsv))
+                                : (static_cast<uint64_t>(fsv) - static_cast<uint64_t>(sv));
+                } else {
+                    adiff = (raw >= first_valid_raw) ? (raw - first_valid_raw)
+                                                     : (first_valid_raw - raw);
+                }
+                if ((adiff % 10ULL) != 0ULL) {
+                    scale_mask = 0u;
+                } else {
+                    if ((scale_mask & 1u) != 0u && (adiff % 1000000ULL) != 0ULL) scale_mask &= ~1u;
+                    if ((scale_mask & 2u) != 0u && (adiff % 1000ULL) != 0ULL) scale_mask &= ~2u;
+                    if ((scale_mask & 4u) != 0u && (adiff % 100ULL) != 0ULL) scale_mask &= ~4u;
+                }
+            }
             if (is_signed_int) {
                 const int64_t sv = static_cast<int64_t>(raw);
-                if (sv < min_i64) min_i64 = sv;
-                if (sv > max_i64) max_i64 = sv;
+                AddSignedTo128(sum_lo, sum_hi, sv);
+                if (!has_num_mm) {
+                    min_i64 = sv;
+                    max_i64 = sv;
+                    min_count = 1u;
+                    max_count = 1u;
+                    has_num_mm = true;
+                } else {
+                    if (sv < min_i64) {
+                        min_i64 = sv;
+                        min_count = 1u;
+                    } else if (sv == min_i64) {
+                        ++min_count;
+                    }
+                    if (sv > max_i64) {
+                        max_i64 = sv;
+                        max_count = 1u;
+                    } else if (sv == max_i64) {
+                        ++max_count;
+                    }
+                }
             } else {
-                if (raw < min_u64) min_u64 = raw;
-                if (raw > max_u64) max_u64 = raw;
+                AddUnsignedTo128(sum_lo, sum_hi, raw);
+                if (!has_num_mm) {
+                    min_u64 = raw;
+                    max_u64 = raw;
+                    min_count = 1u;
+                    max_count = 1u;
+                    has_num_mm = true;
+                } else {
+                    if (raw < min_u64) {
+                        min_u64 = raw;
+                        min_count = 1u;
+                    } else if (raw == min_u64) {
+                        ++min_count;
+                    }
+                    if (raw > max_u64) {
+                        max_u64 = raw;
+                        max_count = 1u;
+                    } else if (raw == max_u64) {
+                        ++max_count;
+                    }
+                }
             }
             if (delta_ok) {
                 if (r > 0u) {
@@ -1926,7 +2612,8 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
                 }
                 prev_raw = raw;
             }
-            if ((r % sample_stride) == 0u && sample_seen < 1024u) {
+            if (r == next_sample && sample_seen < 1024u) {
+                next_sample += sample_stride;
                 ++sample_seen;
                 uint32_t slot = static_cast<uint32_t>(tzdb_mix64(raw)) & 2047u;
                 for (uint32_t p = 0u; p < 64u; ++p) {
@@ -1939,6 +2626,30 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
                     if (sample_ht[slot] == raw) break;
                     slot = (slot + 1u) & 2047u;
                 }
+            }
+        }
+    }
+    }
+
+    if (out_agg) {
+        if (eb <= 8u) {
+            if (in.is_floating != 0u) {
+                if (!float_non_finite) {
+                    std::memcpy(&out_agg->sum_lo, &sum_f64, 8u);
+                    out_agg->sum_hi = 0LL;
+                    out_agg->flags |= (TZDB_RG_AGG_FLAG_HAS_SUM | TZDB_RG_AGG_FLAG_SUM_F64);
+                }
+                if (has_float_mm || !has_valid) {
+                    out_agg->min_count = min_count;
+                    out_agg->max_count = max_count;
+                    out_agg->flags |= TZDB_RG_AGG_FLAG_HAS_EXT_CNT;
+                }
+            } else {
+                out_agg->sum_lo = sum_lo;
+                out_agg->sum_hi = sum_hi;
+                out_agg->min_count = min_count;
+                out_agg->max_count = max_count;
+                out_agg->flags |= (TZDB_RG_AGG_FLAG_HAS_SUM | TZDB_RG_AGG_FLAG_HAS_EXT_CNT);
             }
         }
     }
@@ -1983,7 +2694,8 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
     out_desc.validity_mode = need_vbits ? TZDB_VAL_BITMASK : TZDB_VAL_ALL_VALID;
     const uint32_t vbytes = need_vbits ? tzdb_valid_bitmask_bytes(n) : 0u;
 
-    std::vector<uint8_t> inner;
+    ThreadLocalZstdCtx &tl = GetThreadLocalZstdCtx();
+    std::vector<uint8_t> &inner = tl.inner_buf;
     std::vector<uint32_t> sub_ends;
 
     if (has_valid && all_same && n > 0u) {
@@ -1991,14 +2703,14 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
         const uint32_t data_bytes = (eb == 16u) ? 16u : 8u;
         const uint32_t total =
             need_vbits ? (tzdb_align_up_u32(data_bytes, 8u) + vbytes) : data_bytes;
-        inner.assign(total, 0u);
-        std::memcpy(inner.data(), first_val_bytes, eb);
+        out_bytes.assign(total, 0u);
+        std::memcpy(out_bytes.data(), first_val_bytes, eb);
         if (need_vbits) {
-            std::memcpy(inner.data() + tzdb_align_up_u32(data_bytes, 8u), in.valid_bits, vbytes);
+            std::memcpy(out_bytes.data() + tzdb_align_up_u32(data_bytes, 8u), in.valid_bits,
+                        vbytes);
         }
         out_desc.uncompressed_bytes = total;
         out_desc.compressed_bytes = total;
-        out_bytes.swap(inner);
         return;
     }
 
@@ -2018,7 +2730,13 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
         const uint32_t data_bytes = static_cast<uint32_t>(sizeof(hdr)) + vals_padded + lens_bytes;
         const uint32_t total =
             need_vbits ? (tzdb_align_up_u32(data_bytes, 8u) + vbytes) : data_bytes;
-        inner.assign(total, 0u);
+        inner.resize(total);
+        if (vals_padded > num_runs * eb) {
+            std::memset(inner.data() + sizeof(hdr) + num_runs * eb, 0, vals_padded - num_runs * eb);
+        }
+        if (need_vbits && tzdb_align_up_u32(data_bytes, 8u) > data_bytes) {
+            std::memset(inner.data() + data_bytes, 0, tzdb_align_up_u32(data_bytes, 8u) - data_bytes);
+        }
         std::memcpy(inner.data(), &hdr, sizeof(hdr));
         uint8_t *rv = inner.data() + sizeof(hdr);
         uint32_t *rl = reinterpret_cast<uint32_t *>(rv + vals_padded);
@@ -2046,7 +2764,7 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
         return;
     }
 
-    // 2. General integer codecs (FOR_BP, DICT_BYTE_SPLIT up to 64K, BYTE_SPLIT FOR / ZigZag-Delta)
+    // 2. General integer codecs (FOR_BP, DICT_BYTE_SPLIT up to 64K, scaled/unscaled BYTE_SPLIT)
     if (eb <= 8u && in.is_floating == 0u && n > 0u) {
         const uint64_t base_u = is_signed_int ? static_cast<uint64_t>(min_i64) : min_u64;
         const uint64_t range_u =
@@ -2054,6 +2772,18 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
                           : (max_u64 - min_u64);
         const uint32_t for_bits = tzdb_bits_required_u64(range_u);
         const uint32_t for_bytes = ActiveBytesForMaxU64(range_u, eb);
+
+        uint64_t scale_factor = 1ULL;
+        if ((scale_mask & 1u) != 0u) scale_factor = 1000000ULL;
+        else if ((scale_mask & 2u) != 0u) scale_factor = 1000ULL;
+        else if ((scale_mask & 4u) != 0u) scale_factor = 100ULL;
+        else if ((scale_mask & 8u) != 0u) scale_factor = 10ULL;
+
+        const uint64_t scaled_range_u =
+            (scale_factor > 1ULL) ? (range_u / scale_factor) : range_u;
+        const uint32_t eff_for_bytes = ActiveBytesForMaxU64(scaled_range_u, eb);
+        const bool use_scale = (scale_factor > 1ULL && eff_for_bytes < for_bytes);
+        const uint64_t chosen_scale = use_scale ? scale_factor : 1ULL;
 
         // 2a. Narrow bit-widths (<= 6 bits) or 1-byte columns -> compact FOR_BP.
         if (eb == 1u || for_bits <= 6u) {
@@ -2069,18 +2799,25 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
             const uint32_t data_bytes = static_cast<uint32_t>(sizeof(hdr)) + pbytes;
             const uint32_t total =
                 need_vbits ? (tzdb_align_up_u32(data_bytes, 8u) + vbytes) : data_bytes;
-            inner.assign(total, 0u);
+            inner.resize(total);
+            if (need_vbits && tzdb_align_up_u32(data_bytes, 8u) > data_bytes) {
+                std::memset(inner.data() + data_bytes, 0,
+                            tzdb_align_up_u32(data_bytes, 8u) - data_bytes);
+            }
             std::memcpy(inner.data(), &hdr, sizeof(hdr));
             if (for_bits > 0u) {
-                std::vector<uint64_t> deltas(n, 0ULL);
+                tl.fixed_deltas.resize(n);
+                uint64_t *deltas = tl.fixed_deltas.data();
                 for (uint32_t r = 0u; r < n; ++r) {
                     if (!need_vbits || BitValid(in.valid_bits, r)) {
                         const uint64_t v =
                             LoadFixedU64Cpu(data + static_cast<size_t>(r) * eb, eb, is_signed_int);
                         deltas[r] = v - base_u;
+                    } else {
+                        deltas[r] = 0ULL;
                     }
                 }
-                PackForBitsU64(deltas.data(), n, for_bits, inner.data() + sizeof(hdr));
+                PackForBitsU64(deltas, n, for_bits, inner.data() + sizeof(hdr));
             }
             if (need_vbits) {
                 std::memcpy(inner.data() + tzdb_align_up_u32(data_bytes, 8u), in.valid_bits,
@@ -2094,17 +2831,32 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
             return;
         }
 
-        // 2b. High-skew columns -> DICT_BYTE_SPLIT up to 65,536 uniques (when sampled uniq < 50%
-        //     and eb >= 4 or for_bytes >= 2).
+        // 2b. High-skew columns -> DICT_BYTE_SPLIT up to 65,536 uniques using O(1)-reset
+        //     generation-stamped thread-local hash table (zero per-RG heap alloc/memset!).
         const bool try_dict =
-            (for_bytes >= 2u && sample_seen > 0u && sample_uniq * 10u < sample_seen * 9u);
+            (eff_for_bytes >= 2u && sample_seen > 0u && sample_uniq * 10u < sample_seen * 9u);
         if (try_dict) {
             constexpr uint32_t kDictCap = 131072u; // 2x 65536 for <=50% load factor
-            std::vector<uint64_t> ht_keys(kDictCap, 0ULL);
-            std::vector<uint32_t> ht_codes(kDictCap, 0xFFFFFFFFu);
-            std::vector<uint64_t> dict_vals;
-            dict_vals.reserve(std::min<uint32_t>(n, 4096u));
-            std::vector<uint16_t> codes(n, 0u);
+            if (tl.fixed_ht_gen.size() != kDictCap) {
+                tl.fixed_ht_keys.resize(kDictCap);
+                tl.fixed_ht_codes.resize(kDictCap);
+                tl.fixed_ht_gen.assign(kDictCap, 0u);
+                tl.fixed_gen = 0u;
+            }
+            ++tl.fixed_gen;
+            if (tl.fixed_gen == 0u) {
+                std::memset(tl.fixed_ht_gen.data(), 0, kDictCap * sizeof(uint32_t));
+                tl.fixed_gen = 1u;
+            }
+            const uint32_t gen = tl.fixed_gen;
+            uint64_t *ht_keys = tl.fixed_ht_keys.data();
+            uint32_t *ht_codes = tl.fixed_ht_codes.data();
+            uint32_t *ht_gen = tl.fixed_ht_gen.data();
+
+            std::vector<uint64_t> &dict_vals = tl.fixed_dict_vals;
+            dict_vals.clear();
+            tl.fixed_codes.resize(n);
+            uint16_t *codes = tl.fixed_codes.data();
             bool dict_ok = true;
             for (uint32_t r = 0u; r < n; ++r) {
                 const uint64_t v =
@@ -2114,20 +2866,20 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
                 uint32_t slot = static_cast<uint32_t>(tzdb_mix64(v)) & (kDictCap - 1u);
                 uint32_t found = 0xFFFFFFFFu;
                 for (uint32_t p = 0u; p < 512u; ++p) {
-                    const uint32_t c = ht_codes[slot];
-                    if (c == 0xFFFFFFFFu) {
+                    if (ht_gen[slot] != gen) {
                         if (dict_vals.size() >= 65536u) {
                             dict_ok = false;
                             break;
                         }
                         found = static_cast<uint32_t>(dict_vals.size());
                         dict_vals.push_back(v);
+                        ht_gen[slot] = gen;
                         ht_keys[slot] = v;
                         ht_codes[slot] = found;
                         break;
                     }
                     if (ht_keys[slot] == v) {
-                        found = c;
+                        found = ht_codes[slot];
                         break;
                     }
                     slot = (slot + 1u) & (kDictCap - 1u);
@@ -2143,7 +2895,7 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
                 const uint32_t cbytes_per_row = (nd <= 256u) ? 1u : 2u;
                 const uint64_t dict_cost = static_cast<uint64_t>(nd) * eb +
                                            static_cast<uint64_t>(cbytes_per_row) * n;
-                const uint64_t for_cost = static_cast<uint64_t>(for_bytes) * n;
+                const uint64_t for_cost = static_cast<uint64_t>(eff_for_bytes) * n;
                 if (dict_cost * 100ULL < for_cost * 90ULL) {
                     out_desc.inner_codec = TZDB_INNER_DICT_BYTE_SPLIT;
                     out_desc.zone_map.distinct_count = nd;
@@ -2159,7 +2911,14 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
                         static_cast<uint32_t>(sizeof(hdr)) + dict_padded + code_total;
                     const uint32_t total =
                         need_vbits ? (tzdb_align_up_u32(data_bytes, 8u) + vbytes) : data_bytes;
-                    inner.assign(total, 0u);
+                    inner.resize(total);
+                    if (dict_padded > nd * eb) {
+                        std::memset(inner.data() + sizeof(hdr) + nd * eb, 0, dict_padded - nd * eb);
+                    }
+                    if (need_vbits && tzdb_align_up_u32(data_bytes, 8u) > data_bytes) {
+                        std::memset(inner.data() + data_bytes, 0,
+                                    tzdb_align_up_u32(data_bytes, 8u) - data_bytes);
+                    }
                     std::memcpy(inner.data(), &hdr, sizeof(hdr));
                     uint8_t *dv_out = inner.data() + sizeof(hdr);
                     for (uint32_t d = 0u; d < nd; ++d) {
@@ -2193,9 +2952,20 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
             }
         }
 
-        // 2c. ZigZag-Delta + Byte-Split when adjacent deltas fit in fewer bytes than FOR range.
-        const uint32_t zz_bytes = delta_ok ? ActiveBytesForMaxU64(max_zz_delta, eb) : eb;
-        if (delta_ok && zz_bytes < for_bytes) {
+        // 2c. ZigZag-Delta + Byte-Split (with optional GCD scaling) when adjacent deltas fit in
+        //     fewer byte planes than FOR range.
+        const bool scaled_delta_ok =
+            delta_ok &&
+            (!use_scale || range_u <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
+        uint64_t eff_max_zz = max_zz_delta;
+        if (scaled_delta_ok && use_scale) {
+            const uint64_t max_d_abs = (max_zz_delta + 1ULL) >> 1u;
+            const uint64_t max_sd_abs = max_d_abs / chosen_scale;
+            eff_max_zz = max_sd_abs << 1u;
+        }
+        const uint32_t zz_bytes =
+            scaled_delta_ok ? ActiveBytesForMaxU64(eff_max_zz, eb) : eb;
+        if (scaled_delta_ok && zz_bytes < eff_for_bytes) {
             out_desc.inner_codec = TZDB_INNER_BYTE_SPLIT;
             TzdbInnerByteSplitHeader hdr;
             std::memset(&hdr, 0, sizeof(hdr));
@@ -2203,17 +2973,23 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
             hdr.num_rows = n;
             hdr.elem_bytes = eb;
             hdr.active_bytes = zz_bytes;
-            hdr.flags = TZDB_BS_FLAG_ZIGZAG_DELTA;
+            hdr.flags = TZDB_BS_FLAG_ZIGZAG_DELTA | (use_scale ? TZDB_BS_FLAG_SCALED : 0u);
+            hdr.scale_factor = use_scale ? chosen_scale : 0ULL;
             const uint32_t pbytes = zz_bytes * n;
             const uint32_t data_bytes = static_cast<uint32_t>(sizeof(hdr)) + pbytes;
-            inner.assign(data_bytes, 0u);
+            inner.resize(data_bytes);
             std::memcpy(inner.data(), &hdr, sizeof(hdr));
             uint8_t *planes = inner.data() + sizeof(hdr);
+            for (uint32_t b = 0u; b < zz_bytes; ++b) {
+                planes[static_cast<size_t>(b) * n] = 0u;
+            }
             uint64_t prev = hdr.base_val;
+            const int64_t s_div = static_cast<int64_t>(chosen_scale);
             for (uint32_t r = 1u; r < n; ++r) {
                 const uint64_t cur =
                     LoadFixedU64Cpu(data + static_cast<size_t>(r) * eb, eb, is_signed_int);
-                const int64_t d = static_cast<int64_t>(cur - prev);
+                int64_t d = static_cast<int64_t>(cur - prev);
+                if (use_scale) d /= s_div;
                 const uint64_t zz =
                     (static_cast<uint64_t>(d) << 1u) ^ static_cast<uint64_t>(d >> 63u);
                 for (uint32_t b = 0u; b < zz_bytes; ++b) {
@@ -2232,37 +3008,57 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
             return;
         }
 
-        // 2d. General FOR + Byte-Split (separates high/low entropy byte planes cleanly!).
+        // 2d. General FOR + Byte-Split (with optional GCD scaling).
         out_desc.inner_codec = TZDB_INNER_BYTE_SPLIT;
         TzdbInnerByteSplitHeader hdr;
         std::memset(&hdr, 0, sizeof(hdr));
         hdr.base_val = base_u;
         hdr.num_rows = n;
         hdr.elem_bytes = eb;
-        hdr.active_bytes = for_bytes;
-        hdr.flags = 0u;
-        const uint32_t pbytes = for_bytes * n;
+        hdr.active_bytes = eff_for_bytes;
+        hdr.flags = use_scale ? TZDB_BS_FLAG_SCALED : 0u;
+        hdr.scale_factor = use_scale ? chosen_scale : 0ULL;
+        const uint32_t pbytes = eff_for_bytes * n;
         const uint32_t data_bytes = static_cast<uint32_t>(sizeof(hdr)) + pbytes;
         const uint32_t total =
             need_vbits ? (tzdb_align_up_u32(data_bytes, 8u) + vbytes) : data_bytes;
-        inner.assign(total, 0u);
+        inner.resize(total);
+        if (need_vbits && tzdb_align_up_u32(data_bytes, 8u) > data_bytes) {
+            std::memset(inner.data() + data_bytes, 0,
+                        tzdb_align_up_u32(data_bytes, 8u) - data_bytes);
+        }
         std::memcpy(inner.data(), &hdr, sizeof(hdr));
         uint8_t *planes = inner.data() + sizeof(hdr);
-        for (uint32_t r = 0u; r < n; ++r) {
-            const uint64_t delta =
-                (!need_vbits || BitValid(in.valid_bits, r))
-                    ? (LoadFixedU64Cpu(data + static_cast<size_t>(r) * eb, eb, is_signed_int) -
-                       base_u)
-                    : 0ULL;
-            for (uint32_t b = 0u; b < for_bytes; ++b) {
-                planes[static_cast<size_t>(b) * n + r] =
-                    static_cast<uint8_t>((delta >> (b * 8u)) & 0xFFu);
+        if (use_scale) {
+            for (uint32_t r = 0u; r < n; ++r) {
+                const uint64_t delta =
+                    (!need_vbits || BitValid(in.valid_bits, r))
+                        ? ((LoadFixedU64Cpu(data + static_cast<size_t>(r) * eb, eb, is_signed_int) -
+                            base_u) /
+                           chosen_scale)
+                        : 0ULL;
+                for (uint32_t b = 0u; b < eff_for_bytes; ++b) {
+                    planes[static_cast<size_t>(b) * n + r] =
+                        static_cast<uint8_t>((delta >> (b * 8u)) & 0xFFu);
+                }
+            }
+        } else {
+            for (uint32_t r = 0u; r < n; ++r) {
+                const uint64_t delta =
+                    (!need_vbits || BitValid(in.valid_bits, r))
+                        ? (LoadFixedU64Cpu(data + static_cast<size_t>(r) * eb, eb, is_signed_int) -
+                           base_u)
+                        : 0ULL;
+                for (uint32_t b = 0u; b < eff_for_bytes; ++b) {
+                    planes[static_cast<size_t>(b) * n + r] =
+                        static_cast<uint8_t>((delta >> (b * 8u)) & 0xFFu);
+                }
             }
         }
         if (need_vbits) {
             std::memcpy(inner.data() + tzdb_align_up_u32(data_bytes, 8u), in.valid_bits, vbytes);
         }
-        for (uint32_t b = 0u; b < for_bytes; ++b) {
+        for (uint32_t b = 0u; b < eff_for_bytes; ++b) {
             sub_ends.push_back(static_cast<uint32_t>(sizeof(hdr)) + (b + 1u) * n);
         }
         if (need_vbits) sub_ends.push_back(total);
@@ -2273,7 +3069,7 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
         return;
     }
 
-    // 3. Floats, Doubles, Hugeints -> General BYTE_STREAM_SPLIT + 64 KiB Zstd/LZ4.
+    // 3. Floats, Doubles, Hugeints -> General BYTE_STREAM_SPLIT + 128 KiB Zstd/LZ4.
     if (eb >= 2u && n > 0u) {
         out_desc.inner_codec = TZDB_INNER_BYTE_SPLIT;
         TzdbInnerByteSplitHeader hdr;
@@ -2287,7 +3083,11 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
         const uint32_t data_bytes = static_cast<uint32_t>(sizeof(hdr)) + pbytes;
         const uint32_t total =
             need_vbits ? (tzdb_align_up_u32(data_bytes, 8u) + vbytes) : data_bytes;
-        inner.assign(total, 0u);
+        inner.resize(total);
+        if (need_vbits && tzdb_align_up_u32(data_bytes, 8u) > data_bytes) {
+            std::memset(inner.data() + data_bytes, 0,
+                        tzdb_align_up_u32(data_bytes, 8u) - data_bytes);
+        }
         std::memcpy(inner.data(), &hdr, sizeof(hdr));
         uint8_t *planes = inner.data() + sizeof(hdr);
         for (uint32_t r = 0u; r < n; ++r) {
@@ -2310,12 +3110,33 @@ void EncodeFixedRgFastCpu(const TzdbFixedEncodeInput &in, uint32_t outer_codec_p
         return;
     }
 
-    EncodeFixedRgCpuFallback(in, out_bytes, out_desc);
+    EncodeFixedRgCpuFallback(in, out_bytes, out_desc, out_agg);
+}
+
+// Fast 8-byte chunked hash for intra-RG dictionary deduplication only (bloom64 uses exact
+// tzdb_hash_bytes64 once per unique entry so ZoneMap bloom bits are 100% bit-identical).
+inline uint64_t FastDedupHashBytes64(const uint8_t *p, uint32_t len) {
+    uint64_t h = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(len) * 0xBF58476D1CE4E5B9ULL);
+    uint32_t i = 0u;
+    while (i + 8u <= len) {
+        uint64_t w = 0ULL;
+        std::memcpy(&w, p + i, 8u);
+        h = tzdb_mix64(h ^ w);
+        i += 8u;
+    }
+    if (i < len) {
+        uint64_t tail = 0ULL;
+        std::memcpy(&tail, p + i, len - i);
+        h = tzdb_mix64(h ^ tail);
+    }
+    return h;
 }
 
 void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_codec_pref,
-                            std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc) {
+                            std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
+                            TzdbRgAggStats *out_agg = nullptr) {
     std::memset(&out_desc, 0, sizeof(out_desc));
+    if (out_agg) std::memset(out_agg, 0, sizeof(*out_agg));
     out_desc.row_start = in.row_start;
     out_desc.row_count = in.row_count;
     out_desc.outer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
@@ -2325,48 +3146,111 @@ void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_cod
         out_desc.validity_mode = TZDB_VAL_ALL_VALID;
         out_desc.inner_codec = TZDB_INNER_VARCHAR_CONSTANT;
         out_bytes.clear();
+        if (out_agg) out_agg->flags |= TZDB_RG_AGG_FLAG_HAS_EXT_CNT;
         return;
     }
 
-    // Power-of-2 hash table sized >= 2 * n for fast single-pass deduplication (reused per thread).
-    uint32_t ht_cap = 256u;
-    while (ht_cap < n * 2u) ht_cap <<= 1u;
+    // L2-cache-friendly packed generation-stamped hash table: starts at <=16K slots (128 KiB,
+    // fitting inside L2 cache for low-cardinality / sparse VARCHAR columns) and doubles lazily
+    // up to >= 2*n only when distinct entries exceed 50% load.
+    uint32_t max_ht_cap = 256u;
+    while (max_ht_cap < n * 2u) max_ht_cap <<= 1u;
+    uint32_t ht_cap = std::min<uint32_t>(max_ht_cap, 16384u);
     ThreadLocalZstdCtx &tl = GetThreadLocalZstdCtx();
-    tl.hash_slots.assign(ht_cap, 0xFFFFFFFFu);
-    tl.row_reps.assign(n, 0xFFFFFFFFu);
-    uint32_t *ht = tl.hash_slots.data();
+    if (tl.str_ht_packed.size() < max_ht_cap) {
+        tl.str_ht_packed.assign(max_ht_cap, 0ULL);
+        tl.str_gen = 0u;
+    }
+    auto bump_gen = [&]() -> uint64_t {
+        ++tl.str_gen;
+        if (tl.str_gen == 0u) {
+            std::memset(tl.str_ht_packed.data(), 0, tl.str_ht_packed.size() * sizeof(uint64_t));
+            tl.str_gen = 1u;
+        }
+        return static_cast<uint64_t>(tl.str_gen) << 32u;
+    };
+    uint64_t gen_hi = bump_gen();
+    uint64_t *ht_packed = tl.str_ht_packed.data();
+    tl.row_reps.resize(n);
     uint32_t *row_rep = tl.row_reps.data();
 
-    struct UniqueStrRef {
-        uint64_t prefix8;
-        uint32_t off;
-        uint32_t len;
-        uint32_t uniq_idx;
-    };
-    std::vector<UniqueStrRef> uniques;
-    uniques.reserve(std::min<uint32_t>(n, 16384u));
+    std::vector<UniqueStrRef> &uniques = tl.uniques;
+    uniques.clear();
+    std::vector<uint64_t> &uniq_hashes = tl.str_uniq_hashes;
+    uniq_hashes.clear();
 
     uint64_t null_count = 0ULL;
     uint64_t bloom = 0ULL;
     bool has_valid = false;
     uint64_t min_p8 = std::numeric_limits<uint64_t>::max();
     uint64_t max_p8 = 0ULL;
+    bool has_non_empty = false;
+    uint64_t ne_min_p8 = std::numeric_limits<uint64_t>::max();
+    uint64_t ne_max_p8 = 0ULL;
     uint64_t total_dict_bytes = 0ULL;
     uint32_t max_str_len = 0u;
+    uint32_t empty_cnt = 0u;
+    uint32_t empty_uid = 0xFFFFFFFFu;
     bool dict_aborted = false;
-    const uint32_t abort_limit = (n >= 1024u) ? static_cast<uint32_t>((static_cast<uint64_t>(n) * 85ULL) / 100ULL) : n;
+    const uint32_t abort_limit =
+        (n >= 1024u) ? static_cast<uint32_t>((static_cast<uint64_t>(n) * 85ULL) / 100ULL) : n;
+
+    auto grow_ht_if_needed = [&]() {
+        if (ht_cap < max_ht_cap && uniques.size() * 2u >= ht_cap) {
+            ht_cap <<= 1u;
+            gen_hi = bump_gen();
+            const uint32_t mask = ht_cap - 1u;
+            for (uint32_t uid = 0u; uid < static_cast<uint32_t>(uniques.size()); ++uid) {
+                if (uniques[uid].len == 0u) continue;
+                uint32_t slot = static_cast<uint32_t>(uniq_hashes[uid]) & mask;
+                while ((ht_packed[slot] & 0xFFFFFFFF00000000ULL) == gen_hi) {
+                    slot = (slot + 1u) & mask;
+                }
+                ht_packed[slot] = gen_hi | static_cast<uint64_t>(uid);
+            }
+        }
+    };
 
     for (uint32_t r = 0u; r < n; ++r) {
         const bool valid = (in.has_null == 0u) || BitValid(in.valid_bits, r);
         if (!valid) {
             ++null_count;
+            row_rep[r] = 0xFFFFFFFFu;
             continue;
         }
         const uint32_t b0 = in.offsets[r];
         const uint32_t blen = in.offsets[r + 1u] - b0;
-        const uint8_t *sp = (blen > 0u) ? (in.bytes + b0) : nullptr;
-        const uint64_t h = tzdb_hash_bytes64(sp, blen);
-        bloom = tzdb_bloom64_add_hash(bloom, h);
+        if (blen == 0u) {
+            ++empty_cnt;
+            if (!has_valid) {
+                min_p8 = 0ULL;
+                max_p8 = 0ULL;
+                has_valid = true;
+            } else {
+                min_p8 = 0ULL;
+            }
+            if (!dict_aborted) {
+                if (empty_uid == 0xFFFFFFFFu) {
+                    const uint32_t new_id = static_cast<uint32_t>(uniques.size());
+                    if (new_id >= abort_limit) {
+                        dict_aborted = true;
+                        bloom = tzdb_bloom64_add_hash(bloom, tzdb_hash_bytes64(nullptr, 0u));
+                    } else {
+                        empty_uid = new_id;
+                        uniques.push_back(UniqueStrRef{0ULL, b0, 0u, new_id});
+                        uniq_hashes.push_back(0ULL);
+                        row_rep[r] = new_id;
+                    }
+                } else {
+                    row_rep[r] = empty_uid;
+                }
+            } else {
+                bloom = tzdb_bloom64_add_hash(bloom, tzdb_hash_bytes64(nullptr, 0u));
+            }
+            continue;
+        }
+
+        const uint8_t *sp = in.bytes + b0;
         const uint64_t p8 = tzdb_str_prefix8_be(sp, blen);
         if (!has_valid) {
             min_p8 = p8;
@@ -2376,33 +3260,62 @@ void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_cod
             if (p8 < min_p8) min_p8 = p8;
             if (p8 > max_p8) max_p8 = p8;
         }
+        if (!has_non_empty) {
+            ne_min_p8 = p8;
+            ne_max_p8 = p8;
+            has_non_empty = true;
+        } else {
+            if (p8 < ne_min_p8) ne_min_p8 = p8;
+            if (p8 > ne_max_p8) ne_max_p8 = p8;
+        }
 
         if (!dict_aborted) {
-            uint32_t slot = static_cast<uint32_t>(h) & (ht_cap - 1u);
+            const uint64_t h = FastDedupHashBytes64(sp, blen);
+            const uint32_t mask = ht_cap - 1u;
+            uint32_t slot = static_cast<uint32_t>(h) & mask;
             for (;;) {
-                const uint32_t uid = ht[slot];
-                if (uid == 0xFFFFFFFFu) {
+                const uint64_t entry = ht_packed[slot];
+                if ((entry & 0xFFFFFFFF00000000ULL) != gen_hi) {
                     const uint32_t new_id = static_cast<uint32_t>(uniques.size());
                     if (new_id >= abort_limit) {
                         dict_aborted = true;
+                        bloom = tzdb_bloom64_add_hash(bloom, tzdb_hash_bytes64(sp, blen));
                         break;
                     }
-                    ht[slot] = new_id;
+                    ht_packed[slot] = gen_hi | static_cast<uint64_t>(new_id);
                     uniques.push_back(UniqueStrRef{p8, b0, blen, new_id});
+                    uniq_hashes.push_back(h);
                     row_rep[r] = new_id;
                     total_dict_bytes += blen;
                     if (blen > max_str_len) max_str_len = blen;
+                    grow_ht_if_needed();
                     break;
                 }
+                const uint32_t uid = static_cast<uint32_t>(entry & 0xFFFFFFFFULL);
                 const UniqueStrRef &u = uniques[uid];
                 if (u.len == blen && u.prefix8 == p8 &&
                     (blen <= 8u || std::memcmp(in.bytes + u.off + 8u, sp + 8u, blen - 8u) == 0)) {
                     row_rep[r] = uid;
                     break;
                 }
-                slot = (slot + 1u) & (ht_cap - 1u);
+                slot = (slot + 1u) & mask;
             }
+        } else {
+            bloom = tzdb_bloom64_add_hash(bloom, tzdb_hash_bytes64(sp, blen));
         }
+    }
+
+    // Add every collected unique entry's exact tzdb_hash_bytes64 into ZoneMap bloom64 once
+    // (100% bit-identical to per-row union, at a fraction of the CPU cost).
+    for (size_t ui = 0u; ui < uniques.size(); ++ui) {
+        const UniqueStrRef &u = uniques[ui];
+        const uint8_t *sp = (u.len > 0u) ? (in.bytes + u.off) : nullptr;
+        bloom = tzdb_bloom64_add_hash(bloom, tzdb_hash_bytes64(sp, u.len));
+    }
+
+    if (out_agg) {
+        out_agg->empty_str_count = empty_cnt;
+        out_agg->flags |= TZDB_RG_AGG_FLAG_HAS_EXT_CNT;
     }
 
     out_desc.zone_map.null_count = null_count;
@@ -2422,6 +3335,8 @@ void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_cod
         return;
     }
 
+    std::vector<uint8_t> &inner = tl.inner_buf;
+
     // Single unique string -> TZDB_INNER_VARCHAR_CONSTANT.
     if (!dict_aborted && uniques.size() == 1u) {
         const bool need_vbits = (null_count > 0ULL);
@@ -2434,7 +3349,11 @@ void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_cod
         const uint32_t data_bytes = static_cast<uint32_t>(sizeof(hdr)) + u.len;
         const uint32_t total =
             need_vbits ? (tzdb_align_up_u32(data_bytes, 8u) + vbytes) : data_bytes;
-        std::vector<uint8_t> inner(total, 0u);
+        inner.resize(total);
+        if (need_vbits && tzdb_align_up_u32(data_bytes, 8u) > data_bytes) {
+            std::memset(inner.data() + data_bytes, 0,
+                        tzdb_align_up_u32(data_bytes, 8u) - data_bytes);
+        }
         std::memcpy(inner.data(), &hdr, sizeof(hdr));
         if (u.len > 0u) std::memcpy(inner.data() + sizeof(hdr), in.bytes + u.off, u.len);
         if (need_vbits) {
@@ -2466,7 +3385,11 @@ void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_cod
             static_cast<uint32_t>(sizeof(hdr) + off_bytes + static_cast<size_t>(in.bytes_len));
         const uint32_t total =
             need_vbits ? (tzdb_align_up_u32(data_bytes, 8u) + vbytes) : data_bytes;
-        std::vector<uint8_t> inner(total, 0u);
+        inner.resize(total);
+        if (need_vbits && tzdb_align_up_u32(data_bytes, 8u) > data_bytes) {
+            std::memset(inner.data() + data_bytes, 0,
+                        tzdb_align_up_u32(data_bytes, 8u) - data_bytes);
+        }
         std::memcpy(inner.data(), &hdr, sizeof(hdr));
         std::memcpy(inner.data() + sizeof(hdr), in.offsets, off_bytes);
         if (in.bytes_len > 0u) {
@@ -2489,9 +3412,11 @@ void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_cod
         return;
     }
 
-    // Sorted Dictionary + Backwards LOCAL_DICT bytes + Substream-Aligned Byte-Split Codes.
+    // Sorted Dictionary: 256-way MSB radix partition on the first differing byte across
+    // non-empty entries (avoiding empty-string aliasing to byte 0 and skipping shared prefixes
+    // like protocol headers), followed by cache-local bucket std::sort.
     const uint32_t num_u = static_cast<uint32_t>(uniques.size());
-    std::sort(uniques.begin(), uniques.end(), [&](const UniqueStrRef &a, const UniqueStrRef &b) {
+    auto str_less = [&](const UniqueStrRef &a, const UniqueStrRef &b) {
         if (a.prefix8 != b.prefix8) return a.prefix8 < b.prefix8;
         const uint32_t common = (a.len < b.len) ? a.len : b.len;
         if (common > 8u) {
@@ -2499,9 +3424,88 @@ void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_cod
             if (cmp != 0) return cmp < 0;
         }
         return a.len < b.len;
-    });
+    };
 
-    std::vector<uint32_t> uid_to_code(num_u, 0u);
+    const uint64_t ne_p8_diff = has_non_empty ? (ne_min_p8 ^ ne_max_p8) : 0ULL;
+    if (num_u >= 512u && has_non_empty) {
+        uint32_t part_byte_off = 0u;
+        bool use_p8 = false;
+        uint32_t shift = 56u;
+        if (ne_p8_diff != 0ULL) {
+            // Find the first byte in [0..7] that actually splits non-empty strings into >2 buckets
+            // (if byte 0 only has 1-2 values like 'h' vs 'f', scan further inside prefix8).
+            while (shift > 0u && ((ne_p8_diff >> shift) & 0xFFu) == 0u) {
+                shift -= 8u;
+            }
+            use_p8 = true;
+            part_byte_off = (56u - shift) / 8u;
+        } else {
+            // All non-empty strings share the exact same 8-byte prefix: probe first differing byte
+            // in [8..47] across up to 64 sampled entries for balanced 256-way partitioning.
+            uint32_t probe_off = 8u;
+            const uint32_t pstep = std::max<uint32_t>(1u, num_u / 64u);
+            while (probe_off < 48u) {
+                int first_b = -1;
+                bool differs = false;
+                for (uint32_t idx = 0u; idx < num_u; idx += pstep) {
+                    const UniqueStrRef &u = uniques[idx];
+                    if (u.len == 0u) continue;
+                    const int bv = (probe_off < u.len) ? static_cast<int>(in.bytes[u.off + probe_off]) : -1;
+                    if (first_b < 0) first_b = bv;
+                    else if (bv != first_b) {
+                        differs = true;
+                        break;
+                    }
+                }
+                if (differs) break;
+                ++probe_off;
+            }
+            part_byte_off = probe_off;
+        }
+        if (part_byte_off < 48u) {
+            // Partition: if partitioning on byte > 0, check if all strings share bytes [0..part_byte_off)
+            // (always true for use_p8 on ne_p8_diff's first differing byte or when ne_p8_diff == 0).
+            uint32_t counts[256];
+            std::memset(counts, 0, sizeof(counts));
+            auto bucket_of = [&](const UniqueStrRef &u) -> uint32_t {
+                if (u.len == 0u) return 0u;
+                if (use_p8) return static_cast<uint32_t>((u.prefix8 >> shift) & 0xFFu);
+                return (part_byte_off < u.len) ? static_cast<uint32_t>(in.bytes[u.off + part_byte_off])
+                                               : 0u;
+            };
+            for (uint32_t i = 0u; i < num_u; ++i) {
+                ++counts[bucket_of(uniques[i])];
+            }
+            uint32_t offsets[257];
+            offsets[0] = 0u;
+            for (uint32_t b = 0u; b < 256u; ++b) {
+                offsets[b + 1u] = offsets[b] + counts[b];
+            }
+            uint32_t curs[256];
+            std::memcpy(curs, offsets, 256u * sizeof(uint32_t));
+            tl.uniques_tmp.resize(num_u);
+            UniqueStrRef *dst_u = tl.uniques_tmp.data();
+            for (uint32_t i = 0u; i < num_u; ++i) {
+                const uint32_t b = bucket_of(uniques[i]);
+                dst_u[curs[b]++] = uniques[i];
+            }
+            uniques.swap(tl.uniques_tmp);
+            for (uint32_t b = 0u; b < 256u; ++b) {
+                const uint32_t b0 = offsets[b];
+                const uint32_t b1 = offsets[b + 1u];
+                if (b1 - b0 > 1u) {
+                    std::sort(uniques.begin() + b0, uniques.begin() + b1, str_less);
+                }
+            }
+        } else {
+            std::sort(uniques.begin(), uniques.end(), str_less);
+        }
+    } else if (num_u > 1u) {
+        std::sort(uniques.begin(), uniques.end(), str_less);
+    }
+
+    tl.uid_to_code.resize(num_u);
+    uint32_t *uid_to_code = tl.uid_to_code.data();
     uint32_t empty_code = TZDB_NO_EMPTY_CODE;
     for (uint32_t i = 0u; i < num_u; ++i) {
         const uint32_t code = i + 1u;
@@ -2511,16 +3515,21 @@ void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_cod
 
     const uint32_t dict_entries = num_u + 1u;
     const uint32_t code_bytes = (dict_entries <= 256u) ? 1u : ((dict_entries <= 65536u) ? 2u : 3u);
-    const uint8_t ends_mode = (max_str_len <= 65535u) ? 1u : 0u;
-    const uint32_t ends_bytes = (ends_mode == 1u) ? (dict_entries * 2u) : (dict_entries * 4u);
-    const uint32_t ends_padded = tzdb_align_up_u32(ends_bytes, 8u);
     const uint32_t dict_bytes_u32 = static_cast<uint32_t>(total_dict_bytes);
-    const uint32_t bytes_padded = tzdb_align_up_u32(dict_bytes_u32, 8u);
     const uint32_t codes_total = code_bytes * n;
-    const uint32_t total =
-        static_cast<uint32_t>(sizeof(TzdbInnerVarcharDictSubstreamHeader)) + ends_padded +
-        bytes_padded + codes_total;
 
+    // Emit sorted raw backwards dictionary (ends_mode = 1 for uint16 lens, bytes_backwards = 1):
+    // sorting puts shared prefixes adjacent so 512 KiB Zstd LZ77 achieves within ~2-4% of
+    // Front-Coding compression while GPU decode stays pure D2D memcpy + parallel hash (no serial
+    // per-group Front-Coded string reconstruction kernel on GPU). Reader retains full ends_mode==2
+    // backwards compatibility.
+    const bool use_fc_dict = false;
+    const uint32_t fc_num_groups = 0u;
+    const uint32_t fc_stream_bytes = 0u;
+
+    uint32_t ends_bytes = 0u;
+    uint32_t ends_padded = 0u;
+    uint32_t dict_payload_padded = 0u;
     TzdbInnerVarcharDictSubstreamHeader sh;
     std::memset(&sh, 0, sizeof(sh));
     sh.num_rows = n;
@@ -2528,38 +3537,75 @@ void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_cod
     sh.total_dict_bytes = dict_bytes_u32;
     sh.empty_code = empty_code;
     sh.code_bytes = code_bytes;
-    sh.ends_bytes = ends_bytes;
     sh.has_null = (null_count > 0ULL) ? 1u : 0u;
-    sh.bytes_backwards = 1u;
-    sh.ends_mode = ends_mode;
 
-    std::vector<uint8_t> inner(total, 0u);
+    if (use_fc_dict) {
+        ends_bytes = fc_num_groups * 8u;
+        ends_padded = tzdb_align_up_u32(ends_bytes, 8u);
+        dict_payload_padded = tzdb_align_up_u32(fc_stream_bytes, 8u);
+        sh.ends_bytes = ends_bytes;
+        sh.bytes_backwards = 2u;
+        sh.ends_mode = 2u;
+        sh.fc_stream_bytes = fc_stream_bytes;
+    } else {
+        const uint8_t ends_mode = (max_str_len <= 65535u) ? 1u : 0u;
+        ends_bytes = (ends_mode == 1u) ? (dict_entries * 2u) : (dict_entries * 4u);
+        ends_padded = tzdb_align_up_u32(ends_bytes, 8u);
+        dict_payload_padded = tzdb_align_up_u32(dict_bytes_u32, 8u);
+        sh.ends_bytes = ends_bytes;
+        sh.bytes_backwards = 1u;
+        sh.ends_mode = ends_mode;
+        sh.fc_stream_bytes = 0u;
+    }
+
+    const uint32_t total = static_cast<uint32_t>(sizeof(TzdbInnerVarcharDictSubstreamHeader)) +
+                           ends_padded + dict_payload_padded + codes_total;
+    inner.resize(total);
     std::memcpy(inner.data(), &sh, sizeof(sh));
     uint8_t *ends_ptr = inner.data() + sizeof(sh);
-    uint8_t *bwd_ptr = ends_ptr + ends_padded;
-    uint8_t *codes_ptr = bwd_ptr + bytes_padded;
+    uint8_t *dict_ptr = ends_ptr + ends_padded;
+    uint8_t *codes_ptr = dict_ptr + dict_payload_padded;
 
-    uint32_t cum = 0u;
-    if (ends_mode == 1u) {
-        uint16_t *lens = reinterpret_cast<uint16_t *>(ends_ptr);
-        lens[0] = 0u;
-        for (uint32_t i = 0u; i < num_u; ++i) {
-            const uint32_t len = uniques[i].len;
-            lens[i + 1u] = static_cast<uint16_t>(len);
-            cum += len;
-            if (len > 0u) {
-                std::memcpy(bwd_ptr + (dict_bytes_u32 - cum), in.bytes + uniques[i].off, len);
-            }
+    if (ends_padded > ends_bytes) {
+        std::memset(ends_ptr + ends_bytes, 0, ends_padded - ends_bytes);
+    }
+
+    if (use_fc_dict) {
+        const size_t ro_bytes = static_cast<size_t>(fc_num_groups) * 4u;
+        std::memcpy(ends_ptr, tl.fc_ro.data(), ro_bytes);
+        std::memcpy(ends_ptr + ro_bytes, tl.fc_roo.data(), ro_bytes);
+        if (fc_stream_bytes > 0u) {
+            std::memcpy(dict_ptr, tl.fc_buf.data(), fc_stream_bytes);
+        }
+        if (dict_payload_padded > fc_stream_bytes) {
+            std::memset(dict_ptr + fc_stream_bytes, 0, dict_payload_padded - fc_stream_bytes);
         }
     } else {
-        uint32_t *ends = reinterpret_cast<uint32_t *>(ends_ptr);
-        ends[0] = 0u;
-        for (uint32_t i = 0u; i < num_u; ++i) {
-            const uint32_t len = uniques[i].len;
-            cum += len;
-            ends[i + 1u] = cum;
-            if (len > 0u) {
-                std::memcpy(bwd_ptr + (dict_bytes_u32 - cum), in.bytes + uniques[i].off, len);
+        if (dict_payload_padded > dict_bytes_u32) {
+            std::memset(dict_ptr + dict_bytes_u32, 0, dict_payload_padded - dict_bytes_u32);
+        }
+        uint32_t cum = 0u;
+        if (sh.ends_mode == 1u) {
+            uint16_t *lens = reinterpret_cast<uint16_t *>(ends_ptr);
+            lens[0] = 0u;
+            for (uint32_t i = 0u; i < num_u; ++i) {
+                const uint32_t len = uniques[i].len;
+                lens[i + 1u] = static_cast<uint16_t>(len);
+                cum += len;
+                if (len > 0u) {
+                    std::memcpy(dict_ptr + (dict_bytes_u32 - cum), in.bytes + uniques[i].off, len);
+                }
+            }
+        } else {
+            uint32_t *ends = reinterpret_cast<uint32_t *>(ends_ptr);
+            ends[0] = 0u;
+            for (uint32_t i = 0u; i < num_u; ++i) {
+                const uint32_t len = uniques[i].len;
+                cum += len;
+                ends[i + 1u] = cum;
+                if (len > 0u) {
+                    std::memcpy(dict_ptr + (dict_bytes_u32 - cum), in.bytes + uniques[i].off, len);
+                }
             }
         }
     }
@@ -2591,12 +3637,12 @@ void EncodeVarcharRgFastCpu(const TzdbVarcharEncodeInput &in, uint32_t outer_cod
         }
     }
 
-    // Substream-aligned 64 KiB outer boundaries: [hdr+ends], [backwards dict_bytes], [code planes]
+    // Substream-aligned 128 KiB outer boundaries: [hdr+ends], [dict/fc_stream], [code planes]
     std::vector<uint32_t> sub_ends;
     const uint32_t off_bytes = static_cast<uint32_t>(sizeof(sh)) + ends_padded;
-    const uint32_t off_codes = off_bytes + bytes_padded;
+    const uint32_t off_codes = off_bytes + dict_payload_padded;
     sub_ends.push_back(off_bytes);
-    if (bytes_padded > 0u) sub_ends.push_back(off_codes);
+    if (dict_payload_padded > 0u) sub_ends.push_back(off_codes);
     for (uint32_t b = 0u; b < code_bytes; ++b) {
         sub_ends.push_back(off_codes + (b + 1u) * n);
     }
@@ -2763,8 +3809,10 @@ inline bool FixedBytesEqualAll(const uint8_t *src, idx_t cnt, uint32_t eb, const
 // Bit-exact match with GPU encoder wire format, ZoneMap, and Bloom64.
 void EmitConstantFixedChunk(const FlattenedColumn &fc, const TzdbColSchema &schema,
                             uint64_t row_start, uint32_t row_count,
-                            std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc) {
+                            std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
+                            TzdbRgAggStats *out_agg = nullptr) {
     std::memset(&out_desc, 0, sizeof(out_desc));
+    if (out_agg) std::memset(out_agg, 0, sizeof(*out_agg));
     out_desc.row_start = row_start;
     out_desc.row_count = row_count;
     out_desc.inner_codec = TZDB_INNER_CONSTANT;
@@ -2787,6 +3835,10 @@ void EmitConstantFixedChunk(const FlattenedColumn &fc, const TzdbColSchema &sche
         out_desc.zone_map.distinct_count = 0ULL;
         out_desc.zone_map.bloom64 = 0ULL;
         out_desc.zone_map.has_min_max = 0u;
+        if (out_agg && eb <= 8u) {
+            out_agg->flags |= TZDB_RG_AGG_FLAG_HAS_SUM | TZDB_RG_AGG_FLAG_HAS_EXT_CNT;
+            if (is_floating) out_agg->flags |= TZDB_RG_AGG_FLAG_SUM_F64;
+        }
         out_bytes.clear();
         return;
     }
@@ -2824,16 +3876,42 @@ void EmitConstantFixedChunk(const FlattenedColumn &fc, const TzdbColSchema &sche
                 out_desc.zone_map.has_min_max = 1u;
                 out_desc.zone_map.min_f64 = dv;
                 out_desc.zone_map.max_f64 = dv;
+                if (out_agg) {
+                    out_agg->min_count = row_count;
+                    out_agg->max_count = row_count;
+                    out_agg->flags |= TZDB_RG_AGG_FLAG_HAS_EXT_CNT;
+                    if (std::isfinite(dv)) {
+                        const double total_f64 = dv * static_cast<double>(row_count);
+                        std::memcpy(&out_agg->sum_lo, &total_f64, 8u);
+                        out_agg->sum_hi = 0LL;
+                        out_agg->flags |= (TZDB_RG_AGG_FLAG_HAS_SUM | TZDB_RG_AGG_FLAG_SUM_F64);
+                    }
+                }
             }
         } else if (is_signed_int) {
             const int64_t sv = static_cast<int64_t>(raw_u64);
             out_desc.zone_map.has_min_max = 1u;
             out_desc.zone_map.min_i64 = sv;
             out_desc.zone_map.max_i64 = sv;
+            if (out_agg) {
+                MulSigned64xU32To128(sv, row_count, out_agg->sum_lo, out_agg->sum_hi);
+                out_agg->min_count = row_count;
+                out_agg->max_count = row_count;
+                out_agg->flags |= (TZDB_RG_AGG_FLAG_HAS_SUM | TZDB_RG_AGG_FLAG_HAS_EXT_CNT);
+            }
         } else {
             out_desc.zone_map.has_min_max = 1u;
             std::memcpy(&out_desc.zone_map.min_i64, &raw_u64, 8u);
             std::memcpy(&out_desc.zone_map.max_i64, &raw_u64, 8u);
+            if (out_agg) {
+                uint64_t lo = 0ULL, hi = 0ULL;
+                MulUnsigned64xU32To128(raw_u64, row_count, lo, hi);
+                out_agg->sum_lo = lo;
+                out_agg->sum_hi = static_cast<int64_t>(hi);
+                out_agg->min_count = row_count;
+                out_agg->max_count = row_count;
+                out_agg->flags |= (TZDB_RG_AGG_FLAG_HAS_SUM | TZDB_RG_AGG_FLAG_HAS_EXT_CNT);
+            }
         }
     }
 
@@ -2847,8 +3925,10 @@ void EmitConstantFixedChunk(const FlattenedColumn &fc, const TzdbColSchema &sche
 // Zero-GPU O(1) emitter for all-NULL or all-valid constant VARCHAR RG chunks (including all-"").
 // Bit-exact match with GPU encoder wire format, ZoneMap, and Bloom64.
 void EmitConstantVarcharChunk(const FlattenedColumn &fc, uint64_t row_start, uint32_t row_count,
-                              std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc) {
+                              std::vector<uint8_t> &out_bytes, TzdbChunkDesc &out_desc,
+                              TzdbRgAggStats *out_agg = nullptr) {
     std::memset(&out_desc, 0, sizeof(out_desc));
+    if (out_agg) std::memset(out_agg, 0, sizeof(*out_agg));
     out_desc.row_start = row_start;
     out_desc.row_count = row_count;
     out_desc.inner_codec = TZDB_INNER_VARCHAR_CONSTANT;
@@ -2864,6 +3944,7 @@ void EmitConstantVarcharChunk(const FlattenedColumn &fc, uint64_t row_start, uin
         out_desc.zone_map.distinct_count = 0ULL;
         out_desc.zone_map.bloom64 = 0ULL;
         out_desc.zone_map.has_min_max = 0u;
+        if (out_agg) out_agg->flags |= TZDB_RG_AGG_FLAG_HAS_EXT_CNT;
         out_bytes.clear();
         return;
     }
@@ -2883,6 +3964,12 @@ void EmitConstantVarcharChunk(const FlattenedColumn &fc, uint64_t row_start, uin
     out_desc.zone_map.has_min_max = 1u;
     out_desc.zone_map.min_str8 = p8;
     out_desc.zone_map.max_str8 = p8;
+    if (out_agg) {
+        out_agg->min_count = row_count;
+        out_agg->max_count = row_count;
+        out_agg->empty_str_count = (slen == 0u) ? row_count : 0u;
+        out_agg->flags |= TZDB_RG_AGG_FLAG_HAS_EXT_CNT;
+    }
 
     TzdbInnerVarcharConstHeader hdr;
     std::memset(&hdr, 0, sizeof(hdr));
@@ -3588,8 +4675,540 @@ void FinalizeFlattenedColumn(FlattenedColumn &col) {
 
 struct EncodedChunkItem {
     TzdbChunkDesc desc;
+    TzdbRgAggStats agg;
     std::vector<uint8_t> bytes;
+    EncodedChunkItem() {
+        std::memset(&desc, 0, sizeof(desc));
+        std::memset(&agg, 0, sizeof(agg));
+    }
 };
+
+// General depth-1 same-width cross-column fixed residual encoder (zero hardcoded column names).
+bool TryEncodeFixedRefDeltaFastCpu(const std::vector<FlattenedColumn> &cols,
+                                   const std::vector<TzdbColSchema> &schemas, uint32_t c,
+                                   uint32_t rg_rows, const std::vector<uint8_t> &is_ref_col,
+                                   uint32_t outer_codec_pref, std::vector<uint8_t> &out_bytes,
+                                   TzdbChunkDesc &out_desc, TzdbRgAggStats &out_agg) {
+    if (rg_rows < 256u || c == 0u) return false;
+    const TzdbColSchema &sc = schemas[c];
+    const uint32_t eb = sc.type_width;
+    if ((eb != 4u && eb != 8u) || IsTzdbFixedFloating(sc.logical_type)) return false;
+    const FlattenedColumn &fc = cols[c];
+    if (fc.all_null || fc.all_constant) return false;
+
+    const bool is_signed = IsTzdbFixedSigned(sc.logical_type);
+    const uint8_t *cdata = fc.fixed_bytes.data();
+    const bool c_has_null = fc.has_null;
+    const uint64_t *c_vbits = c_has_null ? fc.valid_bits.data() : nullptr;
+
+    // 64-row hash-jittered sample to discover the best strictly-earlier non-ref base column of identical width.
+    const uint32_t kSamples = 64u;
+    const uint32_t stride = rg_rows / kSamples;
+    uint32_t s_rows[64];
+    uint64_t s_cvals[64];
+    uint32_t n_samp = 0u;
+    uint64_t c_min_u = std::numeric_limits<uint64_t>::max();
+    uint64_t c_max_u = 0ULL;
+    int64_t c_min_s = std::numeric_limits<int64_t>::max();
+    int64_t c_max_s = std::numeric_limits<int64_t>::min();
+    uint32_t c_scale_1e6 = 1u;
+    for (uint32_t i = 0u; i < kSamples; ++i) {
+        const uint32_t jitter = ((i * 2654435761u) >> 24u) % (stride > 0u ? stride : 1u);
+        const uint32_t r = (i * stride + jitter) % rg_rows;
+        if (c_has_null && !BitValid(c_vbits, r)) continue;
+        const uint64_t cv = LoadFixedU64Cpu(cdata + static_cast<size_t>(r) * eb, eb, is_signed);
+        s_rows[n_samp] = r;
+        s_cvals[n_samp] = cv;
+        if (n_samp > 0u && c_scale_1e6 != 0u) {
+            const uint64_t ad = (cv >= s_cvals[0]) ? (cv - s_cvals[0]) : (s_cvals[0] - cv);
+            if ((ad % 1000000ULL) != 0ULL) c_scale_1e6 = 0u;
+        }
+        if (is_signed) {
+            const int64_t sv = static_cast<int64_t>(cv);
+            if (sv < c_min_s) c_min_s = sv;
+            if (sv > c_max_s) c_max_s = sv;
+        } else {
+            if (cv < c_min_u) c_min_u = cv;
+            if (cv > c_max_u) c_max_u = cv;
+        }
+        ++n_samp;
+    }
+    if (n_samp < 32u) return false;
+
+    const uint64_t c_range = is_signed ? (static_cast<uint64_t>(c_max_s) - static_cast<uint64_t>(c_min_s))
+                                       : (c_max_u - c_min_u);
+    const uint64_t c_range_eff = c_scale_1e6 ? (c_range / 1000000ULL) : c_range;
+    const uint32_t c_bytes_eff = ActiveBytesForMaxU64(c_range_eff, eb);
+    if (c_bytes_eff <= 1u) return false;
+
+    int best_ref = -1;
+    uint32_t best_score = 0u; // higher = better savings
+    for (uint32_t ref = 0u; ref < c; ++ref) {
+        if (is_ref_col[ref] != 0u) continue;
+        const TzdbColSchema &rsc = schemas[ref];
+        if (rsc.type_width != eb || IsTzdbFixedFloating(rsc.logical_type)) continue;
+        const FlattenedColumn &rfc = cols[ref];
+        if (rfc.all_null || rfc.all_constant || rfc.has_null) continue;
+        const uint8_t *rdata = rfc.fixed_bytes.data();
+
+        uint32_t eq_cnt = 0u;
+        uint32_t const_diff_cnt = 0u;
+        int64_t first_d = 0LL;
+        int64_t min_d = std::numeric_limits<int64_t>::max();
+        int64_t max_d = std::numeric_limits<int64_t>::min();
+        uint32_t d_scale_1e6 = 1u;
+        for (uint32_t i = 0u; i < n_samp; ++i) {
+            const uint32_t r = s_rows[i];
+            const uint64_t rv = LoadFixedU64Cpu(rdata + static_cast<size_t>(r) * eb, eb, is_signed);
+            uint64_t diff_u = s_cvals[i] - rv;
+            int64_t d = (eb == 4u) ? static_cast<int64_t>(static_cast<int32_t>(diff_u & 0xFFFFFFFFULL))
+                                   : static_cast<int64_t>(diff_u);
+            if (d == 0LL) ++eq_cnt;
+            if (i == 0u) {
+                first_d = d;
+                const_diff_cnt = 1u;
+            } else {
+                if (d == first_d) ++const_diff_cnt;
+                if (d_scale_1e6 != 0u) {
+                    const uint64_t ad = (d >= first_d)
+                                            ? (static_cast<uint64_t>(d) - static_cast<uint64_t>(first_d))
+                                            : (static_cast<uint64_t>(first_d) - static_cast<uint64_t>(d));
+                    if ((ad % 1000000ULL) != 0ULL) d_scale_1e6 = 0u;
+                }
+            }
+            if (d < min_d) min_d = d;
+            if (d > max_d) max_d = d;
+        }
+        const uint64_t d_range = static_cast<uint64_t>(max_d) - static_cast<uint64_t>(min_d);
+        const uint64_t d_range_eff = d_scale_1e6 ? (d_range / 1000000ULL) : d_range;
+        const uint32_t d_bytes_eff = ActiveBytesForMaxU64(d_range_eff, eb);
+
+        uint32_t score = 0u;
+        if (const_diff_cnt * 100u >= n_samp * 75u) {
+            score = 1000u + const_diff_cnt;
+        } else if (eq_cnt * 100u >= n_samp * 50u) {
+            score = 500u + eq_cnt;
+        } else if (d_bytes_eff + 1u < c_bytes_eff) {
+            score = 200u + (c_bytes_eff - d_bytes_eff) * 50u;
+        }
+        if (score > best_score) {
+            best_score = score;
+            best_ref = static_cast<int>(ref);
+        }
+    }
+    if (best_ref < 0) return false;
+
+    const uint32_t ref_idx = static_cast<uint32_t>(best_ref);
+    const uint8_t *rdata = cols[ref_idx].fixed_bytes.data();
+
+    // Compute exact modular residual array + exact original column ZoneMap & AggStats in 1 pass.
+    std::vector<uint8_t> res_raw(static_cast<size_t>(rg_rows) * eb, 0u);
+    uint64_t null_count = 0ULL;
+    uint64_t bloom = 0ULL;
+    bool has_valid = false;
+    int64_t min_i64 = std::numeric_limits<int64_t>::max();
+    int64_t max_i64 = std::numeric_limits<int64_t>::min();
+    uint64_t min_u64 = std::numeric_limits<uint64_t>::max();
+    uint64_t max_u64 = 0ULL;
+    uint64_t sum_lo = 0ULL;
+    int64_t sum_hi = 0LL;
+    uint32_t min_count = 0u;
+    uint32_t max_count = 0u;
+    uint32_t c_zero_cnt = 0u;
+    uint32_t res_zero_cnt = 0u;
+    uint32_t res_const_cnt = 0u;
+    int64_t res_first_d = 0LL;
+    int64_t res_min_d = std::numeric_limits<int64_t>::max();
+    int64_t res_max_d = std::numeric_limits<int64_t>::min();
+    uint32_t res_d_scale_1e6 = 1u;
+    uint32_t c_full_scale_1e6 = 1u;
+    uint64_t c_first_val = 0ULL;
+    bool res_has_first = false;
+
+    for (uint32_t r = 0u; r < rg_rows; ++r) {
+        if (c_has_null && !BitValid(c_vbits, r)) {
+            ++null_count;
+            continue;
+        }
+        const uint8_t *cvp = cdata + static_cast<size_t>(r) * eb;
+        const uint8_t *rvp = rdata + static_cast<size_t>(r) * eb;
+        const uint64_t raw = LoadFixedU64Cpu(cvp, eb, is_signed);
+        if (raw == 0ULL) ++c_zero_cnt;
+        bloom = tzdb_bloom64_add_hash(bloom, tzdb_mix64(raw));
+        if (is_signed) {
+            const int64_t sv = static_cast<int64_t>(raw);
+            AddSignedTo128(sum_lo, sum_hi, sv);
+            if (!has_valid) {
+                min_i64 = max_i64 = sv;
+                min_count = max_count = 1u;
+                c_first_val = raw;
+                has_valid = true;
+            } else {
+                if (c_full_scale_1e6 != 0u) {
+                    const uint64_t ad = (raw >= c_first_val) ? (raw - c_first_val) : (c_first_val - raw);
+                    if ((ad % 1000000ULL) != 0ULL) c_full_scale_1e6 = 0u;
+                }
+                if (sv < min_i64) { min_i64 = sv; min_count = 1u; }
+                else if (sv == min_i64) { ++min_count; }
+                if (sv > max_i64) { max_i64 = sv; max_count = 1u; }
+                else if (sv == max_i64) { ++max_count; }
+            }
+        } else {
+            AddUnsignedTo128(sum_lo, sum_hi, raw);
+            if (!has_valid) {
+                min_u64 = max_u64 = raw;
+                min_count = max_count = 1u;
+                c_first_val = raw;
+                has_valid = true;
+            } else {
+                if (c_full_scale_1e6 != 0u) {
+                    const uint64_t ad = (raw >= c_first_val) ? (raw - c_first_val) : (c_first_val - raw);
+                    if ((ad % 1000000ULL) != 0ULL) c_full_scale_1e6 = 0u;
+                }
+                if (raw < min_u64) { min_u64 = raw; min_count = 1u; }
+                else if (raw == min_u64) { ++min_count; }
+                if (raw > max_u64) { max_u64 = raw; max_count = 1u; }
+                else if (raw == max_u64) { ++max_count; }
+            }
+        }
+        int64_t ds = 0LL;
+        if (eb == 4u) {
+            uint32_t cv32 = 0u, rv32 = 0u;
+            std::memcpy(&cv32, cvp, 4u);
+            std::memcpy(&rv32, rvp, 4u);
+            const uint32_t diff32 = cv32 - rv32;
+            if (diff32 == 0u) ++res_zero_cnt;
+            ds = static_cast<int64_t>(static_cast<int32_t>(diff32));
+            std::memcpy(res_raw.data() + static_cast<size_t>(r) * 4u, &diff32, 4u);
+        } else {
+            uint64_t cv64 = 0ULL, rv64 = 0ULL;
+            std::memcpy(&cv64, cvp, 8u);
+            std::memcpy(&rv64, rvp, 8u);
+            const uint64_t diff64 = cv64 - rv64;
+            if (diff64 == 0ULL) ++res_zero_cnt;
+            ds = static_cast<int64_t>(diff64);
+            std::memcpy(res_raw.data() + static_cast<size_t>(r) * 8u, &diff64, 8u);
+        }
+        if (!res_has_first) {
+            res_first_d = ds;
+            res_min_d = res_max_d = ds;
+            res_const_cnt = 1u;
+            res_has_first = true;
+        } else {
+            if (ds == res_first_d) ++res_const_cnt;
+            if (res_d_scale_1e6 != 0u) {
+                const uint64_t ad = (ds >= res_first_d)
+                                        ? (static_cast<uint64_t>(ds) - static_cast<uint64_t>(res_first_d))
+                                        : (static_cast<uint64_t>(res_first_d) - static_cast<uint64_t>(ds));
+                if ((ad % 1000000ULL) != 0ULL) res_d_scale_1e6 = 0u;
+            }
+            if (ds < res_min_d) res_min_d = ds;
+            if (ds > res_max_d) res_max_d = ds;
+        }
+    }
+    if (!has_valid) return false;
+
+    const uint64_t full_c_range =
+        is_signed ? (static_cast<uint64_t>(max_i64) - static_cast<uint64_t>(min_i64))
+                  : (max_u64 - min_u64);
+    const uint32_t full_c_bytes =
+        ActiveBytesForMaxU64(c_full_scale_1e6 ? (full_c_range / 1000000ULL) : full_c_range, eb);
+    const uint64_t full_d_range =
+        static_cast<uint64_t>(res_max_d) - static_cast<uint64_t>(res_min_d);
+    const uint32_t full_d_bytes =
+        ActiveBytesForMaxU64(res_d_scale_1e6 ? (full_d_range / 1000000ULL) : full_d_range, eb);
+    const bool strong_const_diff =
+        (res_const_cnt * 100ULL >= static_cast<uint64_t>(rg_rows) * 75ULL);
+    const bool strong_zero_collapse =
+        (res_zero_cnt * 100ULL >= static_cast<uint64_t>(rg_rows) * 65ULL) &&
+        (res_zero_cnt > c_zero_cnt) &&
+        ((res_zero_cnt - c_zero_cnt) * 100ULL >= static_cast<uint64_t>(rg_rows) * 35ULL);
+    const bool strong_width_shrink = (full_d_bytes + 1u < full_c_bytes);
+    if (!strong_const_diff && !strong_zero_collapse && !strong_width_shrink) {
+        return false;
+    }
+
+    // Encode residual using standard inner encoders (outer NONE here; single outer pass below).
+    TzdbFixedEncodeInput res_in;
+    std::memset(&res_in, 0, sizeof(res_in));
+    res_in.data = res_raw.data();
+    res_in.valid_bits = nullptr;
+    res_in.row_start = 0ULL;
+    res_in.row_count = rg_rows;
+    res_in.elem_bytes = eb;
+    res_in.logical_type = (eb == 4u) ? TZDB_TYPE_INT32 : TZDB_TYPE_INT64;
+    res_in.is_signed = 1u;
+    res_in.is_floating = 0u;
+    res_in.has_null = 0u;
+
+    std::vector<uint8_t> res_inner;
+    TzdbChunkDesc res_desc;
+    EncodeFixedRgFastCpu(res_in, TQEX_TZDB_OUTER_PREF_NONE, res_inner, res_desc, nullptr);
+    if (res_desc.inner_codec == TZDB_INNER_RAW_FIXED || res_inner.empty() ||
+        (!strong_zero_collapse && !strong_const_diff &&
+         static_cast<uint64_t>(res_inner.size()) * 100ULL >=
+             static_cast<uint64_t>(rg_rows) * static_cast<uint64_t>(full_c_bytes) * 70ULL)) {
+        return false;
+    }
+
+    const bool need_vbits = (null_count > 0ULL);
+    const uint32_t vbytes = need_vbits ? tzdb_valid_bitmask_bytes(rg_rows) : 0u;
+    TzdbInnerFixedRefDeltaHeader hdr;
+    std::memset(&hdr, 0, sizeof(hdr));
+    hdr.num_rows = rg_rows;
+    hdr.elem_bytes = eb;
+    hdr.ref_col_idx = ref_idx;
+    hdr.residual_bytes = static_cast<uint32_t>(res_inner.size());
+    hdr.residual_codec = res_desc.inner_codec;
+    hdr.residual_val_mode = TZDB_VAL_ALL_VALID;
+
+    const uint32_t data_bytes = static_cast<uint32_t>(sizeof(hdr)) + hdr.residual_bytes;
+    const uint32_t total =
+        need_vbits ? (tzdb_align_up_u32(data_bytes, 8u) + vbytes) : data_bytes;
+    std::vector<uint8_t> inner(total, 0u);
+    std::memcpy(inner.data(), &hdr, sizeof(hdr));
+    std::memcpy(inner.data() + sizeof(hdr), res_inner.data(), res_inner.size());
+    if (need_vbits) {
+        std::memcpy(inner.data() + tzdb_align_up_u32(data_bytes, 8u), c_vbits, vbytes);
+    }
+
+    std::memset(&out_desc, 0, sizeof(out_desc));
+    out_desc.row_start = 0ULL;
+    out_desc.row_count = rg_rows;
+    out_desc.inner_codec = TZDB_INNER_FIXED_REF_DELTA;
+    out_desc.validity_mode = need_vbits ? TZDB_VAL_BITMASK : TZDB_VAL_ALL_VALID;
+    out_desc.extra_u32_0 = ref_idx;
+    out_desc.extra_u32_1 = eb;
+    out_desc.uncompressed_bytes = total;
+    out_desc.zone_map.null_count = null_count;
+    out_desc.zone_map.bloom64 = bloom;
+    out_desc.zone_map.has_min_max = 1u;
+    if (is_signed) {
+        out_desc.zone_map.min_i64 = min_i64;
+        out_desc.zone_map.max_i64 = max_i64;
+    } else {
+        out_desc.zone_map.is_unsigned = 1u;
+        std::memcpy(&out_desc.zone_map.min_i64, &min_u64, 8u);
+        std::memcpy(&out_desc.zone_map.max_i64, &max_u64, 8u);
+    }
+
+    std::memset(&out_agg, 0, sizeof(out_agg));
+    out_agg.sum_lo = sum_lo;
+    out_agg.sum_hi = sum_hi;
+    out_agg.min_count = min_count;
+    out_agg.max_count = max_count;
+    out_agg.ref_col_idx = ref_idx;
+    out_agg.flags =
+        TZDB_RG_AGG_FLAG_HAS_SUM | TZDB_RG_AGG_FLAG_HAS_EXT_CNT | TZDB_RG_AGG_FLAG_HAS_REF_COL;
+
+    std::vector<uint32_t> sub_ends;
+    sub_ends.push_back(data_bytes);
+    if (need_vbits) sub_ends.push_back(total);
+    CompressOuterSubstreamsCpu(inner.data(), total, sub_ends, outer_codec_pref, out_bytes,
+                               out_desc.outer_codec);
+    out_desc.compressed_bytes = static_cast<uint32_t>(out_bytes.size());
+    return true;
+}
+
+// General depth-1 cross-column VARCHAR equality/empty-mask + exceptions encoder
+// (zero hardcoded column names).
+bool TryEncodeVarcharRefMaskFastCpu(const std::vector<FlattenedColumn> &cols,
+                                    const std::vector<TzdbColSchema> &schemas, uint32_t c,
+                                    uint32_t rg_rows, const std::vector<uint8_t> &is_ref_col,
+                                    uint32_t outer_codec_pref, std::vector<uint8_t> &out_bytes,
+                                    TzdbChunkDesc &out_desc, TzdbRgAggStats &out_agg) {
+    if (rg_rows < 256u || c == 0u) return false;
+    const FlattenedColumn &fc = cols[c];
+    if (fc.all_null || fc.all_constant || fc.str_bytes.size() < 32768u) return false;
+
+    const bool c_has_null = fc.has_null;
+    const uint64_t *c_vbits = c_has_null ? fc.valid_bits.data() : nullptr;
+    const uint32_t *c_offs = fc.str_offsets.data();
+    const uint8_t *c_bytes = fc.str_bytes.data();
+
+    const uint32_t kSamples = 64u;
+    const uint32_t stride = rg_rows / kSamples;
+    int best_ref = -1;
+    uint64_t best_saved = 0ULL;
+
+    for (uint32_t ref = 0u; ref < c; ++ref) {
+        if (is_ref_col[ref] != 0u || schemas[ref].logical_type != TZDB_TYPE_VARCHAR) continue;
+        const FlattenedColumn &rfc = cols[ref];
+        if (rfc.all_null || rfc.all_constant) continue;
+        const bool r_has_null = rfc.has_null;
+        const uint64_t *r_vbits = r_has_null ? rfc.valid_bits.data() : nullptr;
+        const uint32_t *r_offs = rfc.str_offsets.data();
+        const uint8_t *r_bytes = rfc.str_bytes.empty() ? nullptr : rfc.str_bytes.data();
+
+        uint64_t samp_bytes = 0ULL;
+        uint64_t eq_ref_bytes = 0ULL;
+        uint32_t match_or_empty = 0u;
+        for (uint32_t i = 0u; i < kSamples; ++i) {
+            const uint32_t r = i * stride;
+            if (r >= rg_rows) break;
+            const bool vc = !c_has_null || BitValid(c_vbits, r);
+            if (!vc) {
+                ++match_or_empty;
+                continue;
+            }
+            const uint32_t cl0 = c_offs[r];
+            const uint32_t clen = c_offs[r + 1u] - cl0;
+            samp_bytes += clen;
+            if (clen == 0u) {
+                ++match_or_empty;
+                continue;
+            }
+            const bool vr = !r_has_null || BitValid(r_vbits, r);
+            if (vr) {
+                const uint32_t rl0 = r_offs[r];
+                const uint32_t rlen = r_offs[r + 1u] - rl0;
+                if (rlen == clen && std::memcmp(c_bytes + cl0, r_bytes + rl0, clen) == 0) {
+                    eq_ref_bytes += clen;
+                    ++match_or_empty;
+                }
+            }
+        }
+        if (samp_bytes > 0ULL && eq_ref_bytes * 100ULL >= samp_bytes * 35ULL &&
+            match_or_empty >= 32u && eq_ref_bytes > best_saved) {
+            best_saved = eq_ref_bytes;
+            best_ref = static_cast<int>(ref);
+        }
+    }
+    if (best_ref < 0) return false;
+
+    const uint32_t ref_idx = static_cast<uint32_t>(best_ref);
+    const FlattenedColumn &rfc = cols[ref_idx];
+    const bool r_has_null = rfc.has_null;
+    const uint64_t *r_vbits = r_has_null ? rfc.valid_bits.data() : nullptr;
+    const uint32_t *r_offs = rfc.str_offsets.data();
+    const uint8_t *r_bytes = rfc.str_bytes.empty() ? nullptr : rfc.str_bytes.data();
+
+    const uint32_t sel_bytes = (rg_rows + 3u) / 4u;
+    const uint32_t sel_padded = tzdb_align_up_u32(sel_bytes, 8u);
+    std::vector<uint8_t> sel(sel_padded, 0u);
+    std::vector<uint32_t> exc_offs;
+    exc_offs.reserve(rg_rows / 4u + 16u);
+    exc_offs.push_back(0u);
+    std::vector<uint8_t> exc_bytes;
+    exc_bytes.reserve(fc.str_bytes.size() / 2u);
+
+    uint64_t null_count = 0ULL;
+    uint64_t bloom = 0ULL;
+    bool has_valid = false;
+    uint64_t min_p8 = std::numeric_limits<uint64_t>::max();
+    uint64_t max_p8 = 0ULL;
+    uint32_t empty_cnt = 0u;
+
+    for (uint32_t r = 0u; r < rg_rows; ++r) {
+        const bool vc = !c_has_null || BitValid(c_vbits, r);
+        uint8_t code = 0u;
+        if (!vc) {
+            ++null_count;
+            code = 0u;
+        } else {
+            const uint32_t cl0 = c_offs[r];
+            const uint32_t clen = c_offs[r + 1u] - cl0;
+            const uint8_t *cp = (clen > 0u) ? (c_bytes + cl0) : nullptr;
+            if (clen == 0u) ++empty_cnt;
+            bloom = tzdb_bloom64_add_hash(bloom, tzdb_hash_bytes64(cp, clen));
+            const uint64_t p8 = tzdb_str_prefix8_be(cp, clen);
+            if (!has_valid) {
+                min_p8 = max_p8 = p8;
+                has_valid = true;
+            } else {
+                if (p8 < min_p8) min_p8 = p8;
+                if (p8 > max_p8) max_p8 = p8;
+            }
+            const bool vr = !r_has_null || BitValid(r_vbits, r);
+            if (vr) {
+                const uint32_t rl0 = r_offs[r];
+                const uint32_t rlen = r_offs[r + 1u] - rl0;
+                if (rlen == clen && (clen == 0u || std::memcmp(cp, r_bytes + rl0, clen) == 0)) {
+                    code = 1u;
+                }
+            }
+            if (code == 0u) {
+                if (clen == 0u) {
+                    code = 2u;
+                } else {
+                    code = 3u;
+                    exc_bytes.insert(exc_bytes.end(), cp, cp + clen);
+                    exc_offs.push_back(static_cast<uint32_t>(exc_bytes.size()));
+                }
+            }
+        }
+        sel[r >> 2u] |= static_cast<uint8_t>(code << ((r & 3u) * 2u));
+    }
+
+    if (!has_valid || exc_bytes.size() * 100ULL > fc.str_bytes.size() * 68ULL) {
+        return false;
+    }
+
+    const uint32_t num_exc = static_cast<uint32_t>(exc_offs.size()) - 1u;
+    std::vector<uint8_t> exc_inner;
+    TzdbChunkDesc exc_desc;
+    std::memset(&exc_desc, 0, sizeof(exc_desc));
+    exc_desc.inner_codec = TZDB_INNER_VARCHAR_CONSTANT;
+    exc_desc.validity_mode = TZDB_VAL_ALL_VALID;
+    if (num_exc > 0u) {
+        TzdbVarcharEncodeInput ein;
+        std::memset(&ein, 0, sizeof(ein));
+        ein.offsets = exc_offs.data();
+        ein.bytes = exc_bytes.empty() ? nullptr : exc_bytes.data();
+        ein.valid_bits = nullptr;
+        ein.row_start = 0ULL;
+        ein.row_count = num_exc;
+        ein.bytes_len = static_cast<uint32_t>(exc_bytes.size());
+        ein.has_null = 0u;
+        EncodeVarcharRgFastCpu(ein, TQEX_TZDB_OUTER_PREF_NONE, exc_inner, exc_desc, nullptr);
+    }
+
+    TzdbInnerVarcharRefMaskHeader hdr;
+    std::memset(&hdr, 0, sizeof(hdr));
+    hdr.num_rows = rg_rows;
+    hdr.ref_col_idx = ref_idx;
+    hdr.num_exceptions = num_exc;
+    hdr.exc_inner_bytes = static_cast<uint32_t>(exc_inner.size());
+    hdr.total_raw_bytes = static_cast<uint32_t>(fc.str_bytes.size());
+    hdr.exc_inner_codec = exc_desc.inner_codec;
+    hdr.exc_val_mode = exc_desc.validity_mode;
+
+    const uint32_t total =
+        static_cast<uint32_t>(sizeof(hdr)) + sel_padded + hdr.exc_inner_bytes;
+    std::vector<uint8_t> inner(total, 0u);
+    std::memcpy(inner.data(), &hdr, sizeof(hdr));
+    std::memcpy(inner.data() + sizeof(hdr), sel.data(), sel_padded);
+    if (!exc_inner.empty()) {
+        std::memcpy(inner.data() + sizeof(hdr) + sel_padded, exc_inner.data(), exc_inner.size());
+    }
+
+    std::memset(&out_desc, 0, sizeof(out_desc));
+    out_desc.row_start = 0ULL;
+    out_desc.row_count = rg_rows;
+    out_desc.inner_codec = TZDB_INNER_VARCHAR_REF_MASK;
+    out_desc.validity_mode = (null_count > 0ULL) ? TZDB_VAL_BITMASK : TZDB_VAL_ALL_VALID;
+    out_desc.extra_u32_0 = rg_rows + 1u;
+    out_desc.extra_u32_1 = static_cast<uint32_t>(fc.str_bytes.size());
+    out_desc.uncompressed_bytes = total;
+    out_desc.zone_map.null_count = null_count;
+    out_desc.zone_map.bloom64 = bloom;
+    out_desc.zone_map.has_min_max = 1u;
+    out_desc.zone_map.min_str8 = min_p8;
+    out_desc.zone_map.max_str8 = max_p8;
+
+    std::memset(&out_agg, 0, sizeof(out_agg));
+    out_agg.empty_str_count = empty_cnt;
+    out_agg.ref_col_idx = ref_idx;
+    out_agg.flags = TZDB_RG_AGG_FLAG_HAS_EXT_CNT | TZDB_RG_AGG_FLAG_HAS_REF_COL;
+
+    std::vector<uint32_t> sub_ends;
+    sub_ends.push_back(static_cast<uint32_t>(sizeof(hdr)) + sel_padded);
+    if (hdr.exc_inner_bytes > 0u) sub_ends.push_back(total);
+    CompressOuterSubstreamsCpu(inner.data(), total, sub_ends, outer_codec_pref, out_bytes,
+                               out_desc.outer_codec);
+    out_desc.compressed_bytes = static_cast<uint32_t>(out_bytes.size());
+    return true;
+}
 
 struct ActiveStripeBuffer {
     uint32_t stripe_idx;
@@ -3624,7 +5243,9 @@ struct ActiveStripeBuffer {
 // Flushes one stripe column-contiguously to `fd` using up to 16 parallel pwrite threads.
 bool FlushStripeToFile(int fd, ActiveStripeBuffer &stripe, uint64_t &file_cursor,
                        std::vector<TzdbStripeDesc> &all_stripes,
-                       std::vector<TzdbChunkDesc> &all_chunks, std::string &err) {
+                       std::vector<TzdbChunkDesc> &all_chunks,
+                       std::vector<TzdbRgAggStats> &all_agg_stats, bool emit_agg_stats,
+                       std::string &err) {
     if (stripe.num_rgs == 0u) {
         return true;
     }
@@ -3641,6 +5262,10 @@ bool FlushStripeToFile(int fd, ActiveStripeBuffer &stripe, uint64_t &file_cursor
 
     const uint32_t first_chunk_idx = static_cast<uint32_t>(all_chunks.size());
     all_chunks.reserve(all_chunks.size() + static_cast<size_t>(num_cols) * stripe.num_rgs);
+    if (emit_agg_stats) {
+        all_agg_stats.reserve(all_agg_stats.size() +
+                              static_cast<size_t>(num_cols) * stripe.num_rgs);
+    }
 
     for (uint32_t c = 0u; c < num_cols; ++c) {
         cur = tzdb_align_up_u64(cur, TZDB_BLOCK_ALIGN);
@@ -3656,6 +5281,9 @@ bool FlushStripeToFile(int fd, ActiveStripeBuffer &stripe, uint64_t &file_cursor
             cur += item.desc.compressed_bytes;
             col_bytes += item.desc.compressed_bytes;
             all_chunks.push_back(item.desc);
+            if (emit_agg_stats) {
+                all_agg_stats.push_back(item.agg);
+            }
         }
         write_plans[c].total_bytes = col_bytes;
     }
@@ -3806,10 +5434,12 @@ bool FlushStripeToFile(int fd, ActiveStripeBuffer &stripe, uint64_t &file_cursor
 bool SerializeAndWriteFooter(int fd, uint64_t footer_offset,
                              const std::vector<TzdbColSchema> &col_schemas,
                              const std::vector<TzdbStripeDesc> &stripes,
-                             const std::vector<TzdbChunkDesc> &chunks, uint64_t total_rows,
+                             const std::vector<TzdbChunkDesc> &chunks,
+                             const std::vector<TzdbRgAggStats> &agg_stats, uint64_t total_rows,
                              uint32_t outer_codec_pref, uint8_t &out_footer_codec,
                              uint64_t &out_footer_comp_bytes, uint64_t &out_footer_uncomp_bytes,
                              std::string &err) {
+    const bool has_agg = (!chunks.empty() && agg_stats.size() == chunks.size());
     TzdbFooterHeader fh;
     std::memset(&fh, 0, sizeof(fh));
     fh.magic = TZDB_FOOTER_MAGIC;
@@ -3817,13 +5447,15 @@ bool SerializeAndWriteFooter(int fd, uint64_t footer_offset,
     fh.num_cols = static_cast<uint32_t>(col_schemas.size());
     fh.num_stripes = static_cast<uint32_t>(stripes.size());
     fh.num_chunks = static_cast<uint32_t>(chunks.size());
-    fh.flags = 0u;
+    fh.flags = has_agg ? TZDB_FOOTER_FLAG_RG_AGG_STATS : 0u;
     fh.total_rows = total_rows;
 
     const size_t cols_bytes = col_schemas.size() * sizeof(TzdbColSchema);
     const size_t stripes_bytes = stripes.size() * sizeof(TzdbStripeDesc);
     const size_t chunks_bytes = chunks.size() * sizeof(TzdbChunkDesc);
-    const size_t raw_size = sizeof(TzdbFooterHeader) + cols_bytes + stripes_bytes + chunks_bytes;
+    const size_t agg_bytes = has_agg ? (agg_stats.size() * sizeof(TzdbRgAggStats)) : 0u;
+    const size_t raw_size =
+        sizeof(TzdbFooterHeader) + cols_bytes + stripes_bytes + chunks_bytes + agg_bytes;
 
     std::vector<uint8_t> raw_footer(raw_size);
     size_t pos = 0u;
@@ -3840,6 +5472,10 @@ bool SerializeAndWriteFooter(int fd, uint64_t footer_offset,
     if (chunks_bytes > 0u) {
         std::memcpy(raw_footer.data() + pos, chunks.data(), chunks_bytes);
         pos += chunks_bytes;
+    }
+    if (agg_bytes > 0u) {
+        std::memcpy(raw_footer.data() + pos, agg_stats.data(), agg_bytes);
+        pos += agg_bytes;
     }
 
     out_footer_uncomp_bytes = static_cast<uint64_t>(raw_size);
@@ -4130,10 +5766,12 @@ const char *TzdbInnerCodecName(uint8_t inner_codec) {
     case TZDB_INNER_DICT_BP: return "DICT_BP";
     case TZDB_INNER_BYTE_SPLIT: return "BYTE_SPLIT";
     case TZDB_INNER_DICT_BYTE_SPLIT: return "DICT_BYTE_SPLIT";
+    case TZDB_INNER_FIXED_REF_DELTA: return "FIXED_REF_DELTA";
     case TZDB_INNER_RAW_FIXED: return "RAW_FIXED";
     case TZDB_INNER_VARCHAR_CONSTANT: return "VARCHAR_CONSTANT";
     case TZDB_INNER_VARCHAR_SORTED_FC_DICT: return "VARCHAR_SORTED_FC_DICT";
     case TZDB_INNER_VARCHAR_DICT_SUBSTREAM: return "VARCHAR_DICT_SUBSTREAM";
+    case TZDB_INNER_VARCHAR_REF_MASK: return "VARCHAR_REF_MASK";
     case TZDB_INNER_VARCHAR_RAW: return "VARCHAR_RAW";
     default: return "UNKNOWN";
     }
@@ -4284,6 +5922,52 @@ bool DecompressTzdbOuterCpu(uint8_t outer_codec, const uint8_t *src, uint32_t sr
     }
     const uint8_t *pay_base = src + hdr_total;
     const uint64_t pay_avail = static_cast<uint64_t>(src_bytes) - hdr_total;
+    if (fhdr.num_blocks >= 4u) {
+        struct BlkJob {
+            const uint8_t *s;
+            uint32_t slen;
+            uint8_t *d;
+            uint32_t dlen;
+            uint8_t codec;
+        };
+        std::vector<BlkJob> jobs(fhdr.num_blocks);
+        uint32_t dst_pos = 0u;
+        for (uint32_t b = 0u; b < fhdr.num_blocks; ++b) {
+            TzdbOuterBlockDesc bd;
+            std::memcpy(&bd, src + sizeof(fhdr) + static_cast<size_t>(b) * sizeof(bd), sizeof(bd));
+            if (static_cast<uint64_t>(bd.payload_offset) > pay_avail ||
+                static_cast<uint64_t>(bd.compressed_bytes) > pay_avail - bd.payload_offset ||
+                bd.uncompressed_bytes > expected_uncompressed_bytes - dst_pos) {
+                err = "tzdb outer micro-block out of bounds";
+                return false;
+            }
+            jobs[b] = BlkJob{pay_base + bd.payload_offset, bd.compressed_bytes, dst + dst_pos,
+                             bd.uncompressed_bytes, bd.codec};
+            dst_pos += bd.uncompressed_bytes;
+        }
+        if (dst_pos != expected_uncompressed_bytes) {
+            err = "tzdb outer decompress byte count mismatch";
+            return false;
+        }
+        std::atomic<int32_t> first_rc(TQEX_CODEC_OK);
+        TzdbDecompPool().ParallelFor(jobs.size(), [&](size_t b) {
+            if (first_rc.load(std::memory_order_acquire) != TQEX_CODEC_OK) return;
+            const int32_t rc = FallbackCpuBlockDecompress(static_cast<int32_t>(jobs[b].codec),
+                                                          jobs[b].s, jobs[b].slen, jobs[b].d,
+                                                          jobs[b].dlen);
+            if (rc != TQEX_CODEC_OK) {
+                int32_t exp = TQEX_CODEC_OK;
+                (void)first_rc.compare_exchange_strong(exp, rc, std::memory_order_acq_rel);
+            }
+        });
+        const int32_t rc = first_rc.load(std::memory_order_acquire);
+        if (rc != TQEX_CODEC_OK) {
+            err = "tzdb parallel CPU outer decompress failed with status " + std::to_string(rc);
+            return false;
+        }
+        return true;
+    }
+
     uint32_t dst_pos = 0u;
     for (uint32_t b = 0u; b < fhdr.num_blocks; ++b) {
         TzdbOuterBlockDesc bd;
@@ -4571,7 +6255,7 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
         err = "invalid tzdb superblock magic in '" + path + "'";
         return std::shared_ptr<TzdbTableHandle>();
     }
-    if (h->sb_.version != TZDB_FORMAT_VERSION) {
+    if (h->sb_.version != TZDB_FORMAT_VERSION_V1 && h->sb_.version != TZDB_FORMAT_VERSION) {
         err = "unsupported tzdb version " + std::to_string(h->sb_.version);
         return std::shared_ptr<TzdbTableHandle>();
     }
@@ -4628,18 +6312,20 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
 
     TzdbFooterHeader fh;
     std::memcpy(&fh, fp, sizeof(fh));
-    if (fh.magic != TZDB_FOOTER_MAGIC || fh.version != TZDB_FORMAT_VERSION ||
+    if (fh.magic != TZDB_FOOTER_MAGIC || fh.version != h->sb_.version ||
         fh.num_cols != h->sb_.num_cols || fh.num_stripes != h->sb_.num_stripes ||
         fh.num_chunks != h->sb_.num_chunks || fh.total_rows != h->sb_.total_rows) {
         err = "tzdb footer header inconsistent with superblock";
         return std::shared_ptr<TzdbTableHandle>();
     }
 
+    const bool has_agg_stats = ((fh.flags & TZDB_FOOTER_FLAG_RG_AGG_STATS) != 0u);
     const uint64_t need_bytes =
         sizeof(TzdbFooterHeader) +
         static_cast<uint64_t>(fh.num_cols) * sizeof(TzdbColSchema) +
         static_cast<uint64_t>(fh.num_stripes) * sizeof(TzdbStripeDesc) +
-        static_cast<uint64_t>(fh.num_chunks) * sizeof(TzdbChunkDesc);
+        static_cast<uint64_t>(fh.num_chunks) * sizeof(TzdbChunkDesc) +
+        (has_agg_stats ? (static_cast<uint64_t>(fh.num_chunks) * sizeof(TzdbRgAggStats)) : 0ULL);
     if (need_bytes != h->sb_.footer_uncompressed_bytes) {
         err = "tzdb footer byte length mismatch";
         return std::shared_ptr<TzdbTableHandle>();
@@ -4677,6 +6363,13 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
     if (fh.num_chunks > 0u) {
         std::memcpy(raw_chunks.data(), fp + pos,
                     static_cast<size_t>(fh.num_chunks) * sizeof(TzdbChunkDesc));
+        pos += static_cast<size_t>(fh.num_chunks) * sizeof(TzdbChunkDesc);
+    }
+    std::vector<TzdbRgAggStats> raw_agg_stats;
+    if (has_agg_stats && fh.num_chunks > 0u) {
+        raw_agg_stats.resize(fh.num_chunks);
+        std::memcpy(raw_agg_stats.data(), fp + pos,
+                    static_cast<size_t>(fh.num_chunks) * sizeof(TzdbRgAggStats));
     }
 
     uint64_t total_rgs_64 = 0ULL;
@@ -4696,6 +6389,10 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
 
     h->total_rgs_ = static_cast<uint32_t>(total_rgs_64);
     h->chunks_by_col_rg_.resize(static_cast<size_t>(fh.num_cols) * h->total_rgs_);
+    if (has_agg_stats && fh.num_chunks > 0u) {
+        h->agg_stats_by_col_rg_.resize(static_cast<size_t>(fh.num_cols) * h->total_rgs_);
+    }
+    h->col_has_ref_chunks_.assign(fh.num_cols, 0u);
     h->rg_row_starts_.resize(h->total_rgs_, 0ULL);
     h->rg_row_counts_.resize(h->total_rgs_, 0u);
     h->rg_stripe_idx_.resize(h->total_rgs_, 0u);
@@ -4719,7 +6416,15 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
                     err = "tzdb chunk descriptor ordering mismatch in footer";
                     return std::shared_ptr<TzdbTableHandle>();
                 }
-                h->chunks_by_col_rg_[static_cast<size_t>(c) * h->total_rgs_ + global_rg] = cd;
+                const size_t flat_idx = static_cast<size_t>(c) * h->total_rgs_ + global_rg;
+                h->chunks_by_col_rg_[flat_idx] = cd;
+                if (!raw_agg_stats.empty()) {
+                    h->agg_stats_by_col_rg_[flat_idx] = raw_agg_stats[raw_idx];
+                }
+                if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA ||
+                    cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
+                    h->col_has_ref_chunks_[c] = 1u;
+                }
                 if (c == 0u) {
                     h->rg_row_starts_[global_rg] = cd.row_start;
                     h->rg_row_counts_[global_rg] = cd.row_count;
@@ -4842,48 +6547,28 @@ bool TzdbTableHandle::ExecuteAlignedReadSpans(const std::vector<uint64_t> &file_
             return transport->ReadBatch(reqs, &local_err);
         }
 
-        // High-concurrency POSIX pread pool (up to 16 threads) when io_uring is unavailable.
+        // Persistent 16-thread POSIX pread pool (zero per-wave pthread_create/join overhead).
         if (reqs.size() == 1u) {
             return PreadAll(reqs[0].fd, reqs[0].dst_buffer,
                             static_cast<size_t>(reqs[0].byte_length), reqs[0].file_offset,
                             local_err);
         }
 
-        const size_t n_workers = std::min<size_t>(
-            kMaxPreadThreads,
-            std::min<size_t>(reqs.size(), std::max<size_t>(1u, std::thread::hardware_concurrency())));
-        std::atomic<size_t> next_idx(0u);
         std::atomic<bool> failed(false);
         std::mutex err_mu;
         std::string first_err;
-
-        auto worker = [&]() {
-            for (;;) {
-                if (failed.load(std::memory_order_acquire)) return;
-                const size_t idx = next_idx.fetch_add(1u, std::memory_order_relaxed);
-                if (idx >= reqs.size()) return;
-                std::string lerr;
-                if (!PreadAll(reqs[idx].fd, reqs[idx].dst_buffer,
-                              static_cast<size_t>(reqs[idx].byte_length), reqs[idx].file_offset,
-                              lerr)) {
-                    if (!failed.exchange(true, std::memory_order_acq_rel)) {
-                        std::lock_guard<std::mutex> lk(err_mu);
-                        first_err = lerr;
-                    }
-                    return;
+        TzdbIoPool().ParallelFor(reqs.size(), [&](size_t idx) {
+            if (failed.load(std::memory_order_acquire)) return;
+            std::string lerr;
+            if (!PreadAll(reqs[idx].fd, reqs[idx].dst_buffer,
+                          static_cast<size_t>(reqs[idx].byte_length), reqs[idx].file_offset,
+                          lerr)) {
+                if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                    std::lock_guard<std::mutex> lk(err_mu);
+                    first_err = lerr;
                 }
             }
-        };
-
-        std::vector<std::thread> threads;
-        threads.reserve(n_workers - 1u);
-        for (size_t t = 1u; t < n_workers; ++t) {
-            threads.push_back(std::thread(worker));
-        }
-        worker();
-        for (size_t t = 0; t < threads.size(); ++t) {
-            if (threads[t].joinable()) threads[t].join();
-        }
+        });
         if (failed.load(std::memory_order_acquire)) {
             local_err = first_err;
             return false;
@@ -5048,118 +6733,6 @@ bool TzdbTableHandle::ReadColumnContiguousInto(uint32_t col_idx, void *aligned_d
 
 namespace {
 
-// Persistent process-wide decompression & point-lookup pool: eliminates per-wave thread
-// spawn/join and keeps every worker's thread_local ZSTD_DCtx warm across waves and concurrent
-// column loads.
-class TzdbDecompPool {
-public:
-    static TzdbDecompPool &Instance() {
-        static TzdbDecompPool *inst = new TzdbDecompPool();
-        return *inst;
-    }
-
-    void ParallelFor(size_t total, const std::function<void(size_t)> &fn) {
-        if (total == 0u) return;
-        if (total <= 1u || num_workers_ == 0u) {
-            for (size_t i = 0u; i < total; ++i) fn(i);
-            return;
-        }
-        Batch batch(total, &fn);
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            batches_.push_back(&batch);
-        }
-        cv_.notify_all();
-        for (;;) {
-            const size_t idx = batch.next.fetch_add(1u, std::memory_order_relaxed);
-            if (idx >= total) break;
-            fn(idx);
-            batch.done.fetch_add(1u, std::memory_order_release);
-        }
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            for (auto it = batches_.begin(); it != batches_.end(); ++it) {
-                if (*it == &batch) {
-                    batches_.erase(it);
-                    break;
-                }
-            }
-        }
-        {
-            std::unique_lock<std::mutex> dlk(batch.wait_mu);
-            batch.wait_cv.wait(dlk, [&]() {
-                return batch.done.load(std::memory_order_acquire) >= total &&
-                       batch.active_workers.load(std::memory_order_acquire) == 0u;
-            });
-        }
-    }
-
-private:
-    struct Batch {
-        size_t total;
-        std::atomic<size_t> next;
-        std::atomic<size_t> done;
-        std::atomic<size_t> active_workers;
-        const std::function<void(size_t)> *fn;
-        std::mutex wait_mu;
-        std::condition_variable wait_cv;
-        Batch(size_t t, const std::function<void(size_t)> *f)
-            : total(t), next(0u), done(0u), active_workers(0u), fn(f) {}
-    };
-
-    TzdbDecompPool() {
-        const size_t hw =
-            std::max<size_t>(1u, static_cast<size_t>(std::thread::hardware_concurrency()));
-        num_workers_ = std::min<size_t>(32u, hw);
-        for (size_t i = 0u; i < num_workers_; ++i) {
-            std::thread([this]() { WorkerLoop(); }).detach();
-        }
-    }
-
-    void WorkerLoop() {
-        for (;;) {
-            Batch *b = nullptr;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_.wait(lk, [&]() {
-                    for (size_t i = 0u; i < batches_.size(); ++i) {
-                        if (batches_[i]->next.load(std::memory_order_relaxed) <
-                            batches_[i]->total) {
-                            return true;
-                        }
-                    }
-                    return false;
-                });
-                for (size_t i = 0u; i < batches_.size(); ++i) {
-                    Batch *cand = batches_[i];
-                    if (cand->next.load(std::memory_order_relaxed) < cand->total) {
-                        cand->active_workers.fetch_add(1u, std::memory_order_acq_rel);
-                        b = cand;
-                        break;
-                    }
-                }
-            }
-            if (!b) continue;
-            for (;;) {
-                const size_t idx = b->next.fetch_add(1u, std::memory_order_relaxed);
-                if (idx >= b->total) break;
-                (*b->fn)(idx);
-                b->done.fetch_add(1u, std::memory_order_release);
-            }
-            {
-                std::lock_guard<std::mutex> dlk(b->wait_mu);
-                b->active_workers.fetch_sub(1u, std::memory_order_release);
-                b->wait_cv.notify_one();
-            }
-        }
-    }
-
-    size_t num_workers_;
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::deque<Batch *> batches_;
-};
-
 struct OuterBlockDecompTask {
     const uint8_t *src;
     uint32_t src_bytes;
@@ -5279,21 +6852,47 @@ bool DecompressChunksParallelIntoBuffer(const TzdbTableHandle &handle, uint32_t 
         auto run_one = [&](size_t idx) {
             if (failed.load(std::memory_order_acquire)) return;
             const OuterBlockDecompTask &tk = tasks[idx];
+            if (tk.codec == TQEX_CODEC_NONE) {
+                if (tk.src_bytes != tk.dst_bytes) {
+                    if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        first_err = "passthrough wave block length mismatch";
+                    }
+                    return;
+                }
+                if (tk.dst_bytes > 0u) {
+                    std::memcpy(tk.dst, tk.src, tk.dst_bytes);
+                }
+                return;
+            }
+            // Decompress into L1/L2-cached thread_local buffer first so LZ77/Zstd match readbacks
+            // NEVER hit uncached write-combining (hipHostMallocNonCoherent) pinned memory, then
+            // perform a single sequential streaming memcpy into tk.dst!
+            ThreadLocalZstdCtx &tl = GetThreadLocalZstdCtx();
+            if (tl.decomp_cached_buf.size() < tk.dst_bytes) {
+                tl.decomp_cached_buf.resize(std::max<size_t>(tk.dst_bytes, TZDB_MICROBLOCK_BYTES));
+            }
             const int32_t rc = FallbackCpuBlockDecompress(static_cast<int32_t>(tk.codec), tk.src,
-                                                          tk.src_bytes, tk.dst, tk.dst_bytes);
+                                                          tk.src_bytes,
+                                                          tl.decomp_cached_buf.data(),
+                                                          tk.dst_bytes);
             if (rc != TQEX_CODEC_OK) {
                 if (!failed.exchange(true, std::memory_order_acq_rel)) {
                     std::lock_guard<std::mutex> lk(err_mu);
                     first_err =
                         "parallel Zstd wave decompress failed with status " + std::to_string(rc);
                 }
+                return;
+            }
+            if (tk.dst_bytes > 0u) {
+                std::memcpy(tk.dst, tl.decomp_cached_buf.data(), tk.dst_bytes);
             }
         };
 
         if (tasks.size() < 4u) {
             for (size_t i = 0u; i < tasks.size(); ++i) run_one(i);
         } else {
-            TzdbDecompPool::Instance().ParallelFor(tasks.size(), run_one);
+            TzdbDecompPool().ParallelFor(tasks.size(), run_one);
         }
         if (failed.load(std::memory_order_acquire)) {
             err = first_err;
@@ -5306,6 +6905,293 @@ bool DecompressChunksParallelIntoBuffer(const TzdbTableHandle &handle, uint32_t 
 }
 
 } // namespace
+
+void TzdbTableHandle::FillGpuFixedChunkDesc(uint32_t col_idx, uint32_t rg_idx,
+                                            TzdbFixedDecodeChunkDesc &d, bool sparse_local) const {
+    const TzdbColSchema &sc = col_schemas_[col_idx];
+    const TzdbChunkDesc &cd = chunk(col_idx, rg_idx);
+    std::memset(&d, 0, sizeof(d));
+    d.src_offset = 0ULL;
+    d.dst_row_offset = sparse_local ? 0ULL : cd.row_start;
+    d.row_count = cd.row_count;
+    d.elem_bytes = sc.type_width;
+    d.validity_mode = cd.validity_mode;
+    if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA && cd.validity_mode != TZDB_VAL_ALL_NULL) {
+        const uint32_t vbytes =
+            (cd.validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(cd.row_count) : 0u;
+        const uint32_t data_bytes =
+            static_cast<uint32_t>(sizeof(TzdbInnerRawFixedHeader)) + cd.row_count * sc.type_width;
+        const uint32_t total =
+            (vbytes > 0u) ? (tzdb_align_up_u32(data_bytes, 8u) + vbytes) : data_bytes;
+        d.inner_codec = TZDB_INNER_RAW_FIXED;
+        d.outer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
+        d.uncompressed_bytes = total;
+        d.compressed_bytes = total;
+    } else {
+        d.compressed_bytes = cd.compressed_bytes;
+        d.uncompressed_bytes = cd.uncompressed_bytes;
+        d.inner_codec = cd.inner_codec;
+        d.outer_codec = cd.outer_codec;
+    }
+    if (cd.zone_map.has_min_max != 0u && cd.zone_map.is_floating == 0u &&
+        cd.validity_mode != TZDB_VAL_ALL_NULL) {
+        const bool u64_ovf =
+            (cd.zone_map.is_unsigned != 0u && sc.type_width == 8u &&
+             (static_cast<uint64_t>(cd.zone_map.max_i64) >> 63u) != 0ULL);
+        if (!u64_ovf && cd.zone_map.min_i64 <= cd.zone_map.max_i64) {
+            d.has_minmax = 1u;
+            d.min_val = cd.zone_map.min_i64;
+            d.max_val = cd.zone_map.max_i64;
+        }
+    }
+}
+
+void TzdbTableHandle::FillGpuVarcharChunkDesc(uint32_t col_idx, uint32_t rg_idx,
+                                              TzdbVarcharDecodeChunkDesc &d) const {
+    const TzdbChunkDesc &cd = chunk(col_idx, rg_idx);
+    std::memset(&d, 0, sizeof(d));
+    d.src_offset = 0ULL;
+    d.row_start = cd.row_start;
+    d.row_count = cd.row_count;
+    d.validity_mode = cd.validity_mode;
+    if (cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK && cd.validity_mode != TZDB_VAL_ALL_NULL) {
+        const uint32_t vbytes =
+            (cd.validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(cd.row_count) : 0u;
+        const uint32_t off_bytes = (cd.row_count + 1u) * 4u;
+        const uint32_t raw_str_bytes = cd.extra_u32_1;
+        const uint32_t data_bytes =
+            static_cast<uint32_t>(sizeof(TzdbInnerVarcharRawHeader)) + off_bytes + raw_str_bytes;
+        const uint32_t total =
+            (vbytes > 0u) ? (tzdb_align_up_u32(data_bytes, 8u) + vbytes) : data_bytes;
+        d.inner_codec = TZDB_INNER_VARCHAR_RAW;
+        d.outer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
+        d.dict_entries = cd.row_count + 1u;
+        d.total_dict_bytes = raw_str_bytes;
+        d.uncompressed_bytes = total;
+        d.compressed_bytes = total;
+    } else {
+        d.compressed_bytes = cd.compressed_bytes;
+        d.uncompressed_bytes = cd.uncompressed_bytes;
+        d.dict_entries = cd.extra_u32_0;
+        d.total_dict_bytes = cd.extra_u32_1;
+        d.inner_codec = cd.inner_codec;
+        d.outer_codec = cd.outer_codec;
+    }
+}
+
+bool TzdbTableHandle::DecodeFixedRgCpu(uint32_t col_idx, uint32_t rg_idx, void *dst_values,
+                                       uint64_t *dst_valid_bits, std::string &err) const {
+    if (col_idx >= num_cols() || rg_idx >= total_rgs_) {
+        err = "DecodeFixedRgCpu out-of-range index";
+        return false;
+    }
+    const TzdbColSchema &sc = col_schemas_[col_idx];
+    const TzdbChunkDesc &cd = chunk(col_idx, rg_idx);
+    if (cd.row_count == 0u) return true;
+    if (cd.validity_mode == TZDB_VAL_ALL_NULL) {
+        std::memset(dst_values, 0, static_cast<size_t>(cd.row_count) * sc.type_width);
+        if (dst_valid_bits) {
+            std::memset(dst_valid_bits, 0, tzdb_valid_bitmask_bytes(cd.row_count));
+        }
+        return true;
+    }
+
+    std::vector<uint8_t> comp_buf;
+    std::vector<uint64_t> comp_offs;
+    if (!ReadColumnChunks(col_idx, &rg_idx, 1u, comp_buf, comp_offs, err)) {
+        return false;
+    }
+    const uint8_t *csrc = (cd.compressed_bytes > 0u) ? (comp_buf.data() + comp_offs[0]) : nullptr;
+    if (cd.inner_codec != TZDB_INNER_FIXED_REF_DELTA) {
+        return DecodeTzdbFixedChunkCpu(cd, sc, csrc, dst_values, dst_valid_bits, err);
+    }
+
+    std::vector<uint8_t> inner(cd.uncompressed_bytes);
+    if (!DecompressTzdbOuterCpu(cd.outer_codec, csrc, cd.compressed_bytes, inner.data(),
+                                cd.uncompressed_bytes, err)) {
+        return false;
+    }
+    const uint32_t vbytes =
+        (cd.validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(cd.row_count) : 0u;
+    if (inner.size() < sizeof(TzdbInnerFixedRefDeltaHeader) + vbytes) {
+        err = "tzdb FIXED_REF_DELTA chunk truncated";
+        return false;
+    }
+    TzdbInnerFixedRefDeltaHeader hdr;
+    std::memcpy(&hdr, inner.data(), sizeof(hdr));
+    if (hdr.num_rows != cd.row_count || hdr.elem_bytes != sc.type_width ||
+        hdr.ref_col_idx >= num_cols() || hdr.ref_col_idx == col_idx ||
+        col_schemas_[hdr.ref_col_idx].type_width != sc.type_width ||
+        sizeof(hdr) + hdr.residual_bytes + vbytes > inner.size()) {
+        err = "tzdb FIXED_REF_DELTA header invalid";
+        return false;
+    }
+
+    // Decode base column (depth-1 guaranteed non-ref).
+    std::vector<uint8_t> base_vals(static_cast<size_t>(cd.row_count) * sc.type_width);
+    if (!DecodeFixedRgCpu(hdr.ref_col_idx, rg_idx, base_vals.data(), nullptr, err)) {
+        return false;
+    }
+
+    // Decode nested residual inner payload (outer == NONE, validity == ALL_VALID).
+    TzdbChunkDesc res_cd;
+    std::memset(&res_cd, 0, sizeof(res_cd));
+    res_cd.row_count = cd.row_count;
+    res_cd.inner_codec = hdr.residual_codec;
+    res_cd.outer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
+    res_cd.validity_mode = hdr.residual_val_mode;
+    res_cd.compressed_bytes = hdr.residual_bytes;
+    res_cd.uncompressed_bytes = hdr.residual_bytes;
+    TzdbColSchema res_sc = sc;
+    res_sc.logical_type = (sc.type_width == 4u) ? TZDB_TYPE_INT32 : TZDB_TYPE_INT64;
+    if (!DecodeTzdbFixedChunkCpu(res_cd, res_sc, inner.data() + sizeof(hdr), dst_values, nullptr,
+                                 err)) {
+        return false;
+    }
+
+    // Reconstruct val[r] = base[r] + residual[r] (mod 2^(8*eb)).
+    uint8_t *out = static_cast<uint8_t *>(dst_values);
+    if (sc.type_width == 4u) {
+        for (uint32_t r = 0u; r < cd.row_count; ++r) {
+            uint32_t bv = 0u, rv = 0u;
+            std::memcpy(&bv, base_vals.data() + static_cast<size_t>(r) * 4u, 4u);
+            std::memcpy(&rv, out + static_cast<size_t>(r) * 4u, 4u);
+            const uint32_t v = bv + rv;
+            std::memcpy(out + static_cast<size_t>(r) * 4u, &v, 4u);
+        }
+    } else if (sc.type_width == 8u) {
+        for (uint32_t r = 0u; r < cd.row_count; ++r) {
+            uint64_t bv = 0ULL, rv = 0ULL;
+            std::memcpy(&bv, base_vals.data() + static_cast<size_t>(r) * 8u, 8u);
+            std::memcpy(&rv, out + static_cast<size_t>(r) * 8u, 8u);
+            const uint64_t v = bv + rv;
+            std::memcpy(out + static_cast<size_t>(r) * 8u, &v, 8u);
+        }
+    }
+
+    if (dst_valid_bits) {
+        const uint8_t *vptr =
+            (cd.validity_mode == TZDB_VAL_BITMASK) ? (inner.data() + inner.size() - vbytes) : nullptr;
+        WriteValidMaskFallback(dst_valid_bits, cd.row_count, cd.validity_mode, vptr);
+    }
+    return true;
+}
+
+bool TzdbTableHandle::DecodeVarcharRgCpu(uint32_t col_idx, uint32_t rg_idx,
+                                         std::vector<uint32_t> &dst_offsets,
+                                         std::vector<uint8_t> &dst_bytes,
+                                         std::vector<uint64_t> &dst_valid_bits,
+                                         std::string &err) const {
+    if (col_idx >= num_cols() || rg_idx >= total_rgs_) {
+        err = "DecodeVarcharRgCpu out-of-range index";
+        return false;
+    }
+    const TzdbChunkDesc &cd = chunk(col_idx, rg_idx);
+    if (cd.row_count == 0u) {
+        dst_offsets.assign(1u, 0u);
+        dst_bytes.clear();
+        dst_valid_bits.clear();
+        return true;
+    }
+    if (cd.validity_mode == TZDB_VAL_ALL_NULL) {
+        dst_offsets.assign(static_cast<size_t>(cd.row_count) + 1u, 0u);
+        dst_bytes.clear();
+        dst_valid_bits.assign((cd.row_count + 63u) / 64u, 0ULL);
+        return true;
+    }
+
+    std::vector<uint8_t> comp_buf;
+    std::vector<uint64_t> comp_offs;
+    if (!ReadColumnChunks(col_idx, &rg_idx, 1u, comp_buf, comp_offs, err)) {
+        return false;
+    }
+    const uint8_t *csrc = (cd.compressed_bytes > 0u) ? (comp_buf.data() + comp_offs[0]) : nullptr;
+    if (cd.inner_codec != TZDB_INNER_VARCHAR_REF_MASK) {
+        return DecodeTzdbVarcharChunkCpu(cd, csrc, dst_offsets, dst_bytes, dst_valid_bits, err);
+    }
+
+    std::vector<uint8_t> inner(cd.uncompressed_bytes);
+    if (!DecompressTzdbOuterCpu(cd.outer_codec, csrc, cd.compressed_bytes, inner.data(),
+                                cd.uncompressed_bytes, err)) {
+        return false;
+    }
+    if (inner.size() < sizeof(TzdbInnerVarcharRefMaskHeader)) {
+        err = "tzdb VARCHAR_REF_MASK chunk truncated";
+        return false;
+    }
+    TzdbInnerVarcharRefMaskHeader hdr;
+    std::memcpy(&hdr, inner.data(), sizeof(hdr));
+    const uint32_t sel_padded = tzdb_align_up_u32((cd.row_count + 3u) / 4u, 8u);
+    if (hdr.num_rows != cd.row_count || hdr.ref_col_idx >= num_cols() ||
+        hdr.ref_col_idx == col_idx || col_schemas_[hdr.ref_col_idx].logical_type != TZDB_TYPE_VARCHAR ||
+        sizeof(hdr) + sel_padded + hdr.exc_inner_bytes > inner.size()) {
+        err = "tzdb VARCHAR_REF_MASK header invalid";
+        return false;
+    }
+
+    std::vector<uint32_t> ref_offs;
+    std::vector<uint8_t> ref_bytes;
+    std::vector<uint64_t> ref_valid;
+    if (!DecodeVarcharRgCpu(hdr.ref_col_idx, rg_idx, ref_offs, ref_bytes, ref_valid, err)) {
+        return false;
+    }
+
+    std::vector<uint32_t> exc_offs;
+    std::vector<uint8_t> exc_bytes;
+    std::vector<uint64_t> exc_valid;
+    if (hdr.num_exceptions > 0u) {
+        TzdbChunkDesc exc_cd;
+        std::memset(&exc_cd, 0, sizeof(exc_cd));
+        exc_cd.row_count = hdr.num_exceptions;
+        exc_cd.inner_codec = hdr.exc_inner_codec;
+        exc_cd.outer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
+        exc_cd.validity_mode = hdr.exc_val_mode;
+        exc_cd.compressed_bytes = hdr.exc_inner_bytes;
+        exc_cd.uncompressed_bytes = hdr.exc_inner_bytes;
+        if (!DecodeTzdbVarcharChunkCpu(exc_cd, inner.data() + sizeof(hdr) + sel_padded, exc_offs,
+                                       exc_bytes, exc_valid, err)) {
+            return false;
+        }
+    }
+
+    const uint8_t *sel = inner.data() + sizeof(hdr);
+    dst_offsets.resize(static_cast<size_t>(cd.row_count) + 1u);
+    dst_offsets[0] = 0u;
+    dst_bytes.clear();
+    dst_bytes.reserve(hdr.total_raw_bytes);
+    dst_valid_bits.assign((cd.row_count + 63u) / 64u, 0ULL);
+
+    uint32_t exc_cur = 0u;
+    for (uint32_t r = 0u; r < cd.row_count; ++r) {
+        const uint8_t code = (sel[r >> 2u] >> ((r & 3u) * 2u)) & 3u;
+        if (code == 1u) {
+            if (BitValid(ref_valid.data(), r)) {
+                dst_valid_bits[r >> 6u] |= (1ULL << (r & 63u));
+                const uint32_t b0 = ref_offs[r];
+                const uint32_t b1 = ref_offs[r + 1u];
+                if (b1 > b0) {
+                    dst_bytes.insert(dst_bytes.end(), ref_bytes.data() + b0, ref_bytes.data() + b1);
+                }
+            }
+        } else if (code == 2u) {
+            dst_valid_bits[r >> 6u] |= (1ULL << (r & 63u));
+        } else if (code == 3u) {
+            if (exc_cur >= hdr.num_exceptions) {
+                err = "tzdb VARCHAR_REF_MASK exception cursor overflow";
+                return false;
+            }
+            dst_valid_bits[r >> 6u] |= (1ULL << (r & 63u));
+            const uint32_t b0 = exc_offs[exc_cur];
+            const uint32_t b1 = exc_offs[exc_cur + 1u];
+            if (b1 > b0) {
+                dst_bytes.insert(dst_bytes.end(), exc_bytes.data() + b0, exc_bytes.data() + b1);
+            }
+            ++exc_cur;
+        }
+        dst_offsets[r + 1u] = static_cast<uint32_t>(dst_bytes.size());
+    }
+    return true;
+}
 
 bool TzdbTableHandle::ReadColumnWaveIntoPinned(uint32_t col_idx, uint32_t rg_begin, uint32_t rg_end,
                                                uint8_t *dst_pinned_4k, size_t dst_cap,
@@ -5327,14 +7213,144 @@ bool TzdbTableHandle::ReadColumnWaveIntoPinned(uint32_t col_idx, uint32_t rg_beg
     std::vector<uint32_t> rg_ids(wn);
     const bool gpu_zstd = TzdbGpuSupportsZstd();
     bool need_cpu_zstd = false;
+    bool has_ref = false;
     for (uint32_t k = 0u; k < wn; ++k) {
         const uint32_t rg = rg_begin + k;
         rg_ids[k] = rg;
         const TzdbChunkDesc &cd = chunk(col_idx, rg);
-        if (cd.validity_mode != TZDB_VAL_ALL_NULL && cd.uncompressed_bytes > 0u &&
-            cd.outer_codec == TQEX_CODEC_ZSTD && !gpu_zstd) {
-            need_cpu_zstd = true;
+        if (cd.validity_mode != TZDB_VAL_ALL_NULL && cd.uncompressed_bytes > 0u) {
+            if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA ||
+                cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
+                has_ref = true;
+            }
+            if (cd.outer_codec == TQEX_CODEC_ZSTD && !gpu_zstd) {
+                need_cpu_zstd = true;
+            }
         }
+    }
+
+    if (has_ref) {
+        const TzdbColSchema &sc = col_schemas_[col_idx];
+        const bool is_var = (sc.logical_type == TZDB_TYPE_VARCHAR);
+        std::vector<std::vector<uint8_t>> mat_chunks(wn);
+        std::atomic<bool> failed(false);
+        std::mutex err_mu;
+        std::string first_err;
+
+        auto mat_one = [&](size_t k) {
+            if (failed.load(std::memory_order_acquire)) return;
+            const uint32_t rg = rg_ids[k];
+            const TzdbChunkDesc &cd = chunk(col_idx, rg);
+            if (cd.validity_mode == TZDB_VAL_ALL_NULL || cd.row_count == 0u) return;
+            std::string lerr;
+            if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA) {
+                const uint32_t eb = sc.type_width;
+                const uint32_t vbytes =
+                    (cd.validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(cd.row_count) : 0u;
+                const uint32_t data_bytes =
+                    static_cast<uint32_t>(sizeof(TzdbInnerRawFixedHeader)) + cd.row_count * eb;
+                const uint32_t total =
+                    (vbytes > 0u) ? (tzdb_align_up_u32(data_bytes, 8u) + vbytes) : data_bytes;
+                std::vector<uint8_t> buf(total, 0u);
+                TzdbInnerRawFixedHeader hdr;
+                std::memset(&hdr, 0, sizeof(hdr));
+                hdr.num_rows = cd.row_count;
+                hdr.elem_bytes = eb;
+                std::memcpy(buf.data(), &hdr, sizeof(hdr));
+                uint64_t *vptr = (vbytes > 0u)
+                                     ? reinterpret_cast<uint64_t *>(
+                                           buf.data() + tzdb_align_up_u32(data_bytes, 8u))
+                                     : nullptr;
+                if (!DecodeFixedRgCpu(col_idx, rg, buf.data() + sizeof(hdr), vptr, lerr)) {
+                    if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        first_err = lerr;
+                    }
+                    return;
+                }
+                mat_chunks[k].swap(buf);
+            } else if (cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
+                std::vector<uint32_t> offs;
+                std::vector<uint8_t> bytes;
+                std::vector<uint64_t> vbits;
+                if (!DecodeVarcharRgCpu(col_idx, rg, offs, bytes, vbits, lerr)) {
+                    if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        first_err = lerr;
+                    }
+                    return;
+                }
+                const uint32_t vbytes =
+                    (cd.validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(cd.row_count) : 0u;
+                const uint32_t off_bytes = (cd.row_count + 1u) * 4u;
+                const uint32_t data_bytes = static_cast<uint32_t>(sizeof(TzdbInnerVarcharRawHeader)) +
+                                            off_bytes + static_cast<uint32_t>(bytes.size());
+                const uint32_t total =
+                    (vbytes > 0u) ? (tzdb_align_up_u32(data_bytes, 8u) + vbytes) : data_bytes;
+                std::vector<uint8_t> buf(total, 0u);
+                TzdbInnerVarcharRawHeader hdr;
+                std::memset(&hdr, 0, sizeof(hdr));
+                hdr.num_rows = cd.row_count;
+                hdr.total_bytes = static_cast<uint32_t>(bytes.size());
+                std::memcpy(buf.data(), &hdr, sizeof(hdr));
+                std::memcpy(buf.data() + sizeof(hdr), offs.data(), off_bytes);
+                if (!bytes.empty()) {
+                    std::memcpy(buf.data() + sizeof(hdr) + off_bytes, bytes.data(), bytes.size());
+                }
+                if (vbytes > 0u) {
+                    std::memcpy(buf.data() + tzdb_align_up_u32(data_bytes, 8u), vbits.data(), vbytes);
+                }
+                mat_chunks[k].swap(buf);
+            } else {
+                // Non-ref chunk mixed into the same wave: outer-decompress into inner bytes.
+                std::vector<uint8_t> cbuf;
+                std::vector<uint64_t> coffs;
+                if (!ReadColumnChunks(col_idx, &rg, 1u, cbuf, coffs, lerr)) {
+                    if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        first_err = lerr;
+                    }
+                    return;
+                }
+                std::vector<uint8_t> inner(cd.uncompressed_bytes);
+                const uint8_t *src = (cd.compressed_bytes > 0u) ? (cbuf.data() + coffs[0]) : nullptr;
+                if (!DecompressTzdbOuterCpu(cd.outer_codec, src, cd.compressed_bytes, inner.data(),
+                                            cd.uncompressed_bytes, lerr)) {
+                    if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        first_err = lerr;
+                    }
+                    return;
+                }
+                mat_chunks[k].swap(inner);
+            }
+            (void)is_var;
+        };
+        if (wn < 2u) {
+            for (size_t k = 0u; k < wn; ++k) mat_one(k);
+        } else {
+            TzdbDecompPool().ParallelFor(wn, mat_one);
+        }
+        if (failed.load(std::memory_order_acquire)) {
+            err = first_err;
+            return false;
+        }
+        size_t cursor = 0u;
+        for (uint32_t k = 0u; k < wn; ++k) {
+            if (mat_chunks[k].empty()) continue;
+            cursor = static_cast<size_t>(tzdb_align_up_u64(cursor, 8u));
+            if (cursor + mat_chunks[k].size() > dst_cap) {
+                err = "pinned wave buffer capacity exceeded during ref-chunk materialization";
+                return false;
+            }
+            std::memcpy(dst_pinned_4k + cursor, mat_chunks[k].data(), mat_chunks[k].size());
+            out_offsets[k] = cursor;
+            out_outer_codecs[k] = static_cast<uint8_t>(TQEX_CODEC_NONE);
+            out_comp_bytes[k] = static_cast<uint32_t>(mat_chunks[k].size());
+            cursor += mat_chunks[k].size();
+        }
+        out_bytes_written = cursor;
+        return true;
     }
 
     const size_t est_comp = EstimateColumnContiguousBytes(col_idx, rg_ids.data(), wn);
@@ -5359,7 +7375,7 @@ bool TzdbTableHandle::ReadColumnWaveIntoPinned(uint32_t col_idx, uint32_t rg_beg
 
     // Zstd without GPU Zstd (or coalesced read spans wider than dst_cap): O_DIRECT read compressed
     // wave into thread-local reusable aligned staging, then persistent-pool parallel
-    // duckdb_zstd::ZSTD_decompressDCtx directly into the 4 KiB-aligned pinned ring!
+    // L1/L2-cached ZSTD_decompressDCtx + streaming memcpy into the 4 KiB-aligned pinned ring!
     thread_local AlignedBuffer tl_comp_aligned;
     if (est_comp > 0u && !tl_comp_aligned.EnsureCapacity(est_comp, TZDB_BLOCK_ALIGN)) {
         err = "failed to allocate O_DIRECT compressed wave buffer";
@@ -5392,7 +7408,9 @@ bool TzdbTableHandle::ReadColumnChunksForGpu(uint32_t col_idx, const uint32_t *r
     const uint32_t eff_n = (rg_ids == nullptr) ? total_rgs_ : num_rgs;
     const bool gpu_zstd = TzdbGpuSupportsZstd();
     bool need_cpu_zstd = false;
+    bool has_ref = false;
     size_t need_dst = 0u;
+    const TzdbColSchema &sc = col_schemas_[col_idx];
     for (uint32_t i = 0u; i < eff_n; ++i) {
         const uint32_t rg = rg_ids ? rg_ids[i] : i;
         if (rg >= total_rgs_) {
@@ -5402,12 +7420,142 @@ bool TzdbTableHandle::ReadColumnChunksForGpu(uint32_t col_idx, const uint32_t *r
         const TzdbChunkDesc &cd = chunk(col_idx, rg);
         if (cd.validity_mode == TZDB_VAL_ALL_NULL || cd.uncompressed_bytes == 0u) continue;
         need_dst = static_cast<size_t>(tzdb_align_up_u64(need_dst, 8u));
-        if (cd.outer_codec == TQEX_CODEC_ZSTD && !gpu_zstd) {
+        if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA) {
+            has_ref = true;
+            const uint32_t vbytes =
+                (cd.validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(cd.row_count) : 0u;
+            const uint32_t db =
+                static_cast<uint32_t>(sizeof(TzdbInnerRawFixedHeader)) + cd.row_count * sc.type_width;
+            need_dst += (vbytes > 0u) ? (tzdb_align_up_u32(db, 8u) + vbytes) : db;
+        } else if (cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
+            has_ref = true;
+            const uint32_t vbytes =
+                (cd.validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(cd.row_count) : 0u;
+            const uint32_t db = static_cast<uint32_t>(sizeof(TzdbInnerVarcharRawHeader)) +
+                                (cd.row_count + 1u) * 4u + cd.extra_u32_1;
+            need_dst += (vbytes > 0u) ? (tzdb_align_up_u32(db, 8u) + vbytes) : db;
+        } else if (cd.outer_codec == TQEX_CODEC_ZSTD && !gpu_zstd) {
             need_cpu_zstd = true;
             need_dst += cd.uncompressed_bytes;
         } else {
             need_dst += cd.compressed_bytes;
         }
+    }
+
+    if (has_ref) {
+        out_offsets.assign(eff_n, 0ULL);
+        out_outer_codecs.assign(eff_n, static_cast<uint8_t>(TQEX_CODEC_NONE));
+        out_comp_bytes.assign(eff_n, 0u);
+        std::vector<std::vector<uint8_t>> mat_chunks(eff_n);
+        std::atomic<bool> failed(false);
+        std::mutex err_mu;
+        std::string first_err;
+        auto mat_one = [&](size_t i) {
+            if (failed.load(std::memory_order_acquire)) return;
+            const uint32_t rg = rg_ids ? rg_ids[i] : static_cast<uint32_t>(i);
+            const TzdbChunkDesc &cd = chunk(col_idx, rg);
+            if (cd.validity_mode == TZDB_VAL_ALL_NULL || cd.row_count == 0u) return;
+            std::string lerr;
+            if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA) {
+                const uint32_t eb = sc.type_width;
+                const uint32_t vbytes =
+                    (cd.validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(cd.row_count) : 0u;
+                const uint32_t db =
+                    static_cast<uint32_t>(sizeof(TzdbInnerRawFixedHeader)) + cd.row_count * eb;
+                const uint32_t total = (vbytes > 0u) ? (tzdb_align_up_u32(db, 8u) + vbytes) : db;
+                std::vector<uint8_t> buf(total, 0u);
+                TzdbInnerRawFixedHeader hdr;
+                std::memset(&hdr, 0, sizeof(hdr));
+                hdr.num_rows = cd.row_count;
+                hdr.elem_bytes = eb;
+                std::memcpy(buf.data(), &hdr, sizeof(hdr));
+                uint64_t *vptr = (vbytes > 0u)
+                                     ? reinterpret_cast<uint64_t *>(
+                                           buf.data() + tzdb_align_up_u32(db, 8u))
+                                     : nullptr;
+                if (!DecodeFixedRgCpu(col_idx, rg, buf.data() + sizeof(hdr), vptr, lerr)) {
+                    if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        first_err = lerr;
+                    }
+                    return;
+                }
+                mat_chunks[i].swap(buf);
+            } else if (cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
+                std::vector<uint32_t> offs;
+                std::vector<uint8_t> bytes;
+                std::vector<uint64_t> vbits;
+                if (!DecodeVarcharRgCpu(col_idx, rg, offs, bytes, vbits, lerr)) {
+                    if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        first_err = lerr;
+                    }
+                    return;
+                }
+                const uint32_t vbytes =
+                    (cd.validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(cd.row_count) : 0u;
+                const uint32_t off_bytes = (cd.row_count + 1u) * 4u;
+                const uint32_t db = static_cast<uint32_t>(sizeof(TzdbInnerVarcharRawHeader)) +
+                                    off_bytes + static_cast<uint32_t>(bytes.size());
+                const uint32_t total = (vbytes > 0u) ? (tzdb_align_up_u32(db, 8u) + vbytes) : db;
+                std::vector<uint8_t> buf(total, 0u);
+                TzdbInnerVarcharRawHeader hdr;
+                std::memset(&hdr, 0, sizeof(hdr));
+                hdr.num_rows = cd.row_count;
+                hdr.total_bytes = static_cast<uint32_t>(bytes.size());
+                std::memcpy(buf.data(), &hdr, sizeof(hdr));
+                std::memcpy(buf.data() + sizeof(hdr), offs.data(), off_bytes);
+                if (!bytes.empty()) {
+                    std::memcpy(buf.data() + sizeof(hdr) + off_bytes, bytes.data(), bytes.size());
+                }
+                if (vbytes > 0u) {
+                    std::memcpy(buf.data() + tzdb_align_up_u32(db, 8u), vbits.data(), vbytes);
+                }
+                mat_chunks[i].swap(buf);
+            } else {
+                std::vector<uint8_t> cbuf;
+                std::vector<uint64_t> coffs;
+                if (!ReadColumnChunks(col_idx, &rg, 1u, cbuf, coffs, lerr)) {
+                    if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        first_err = lerr;
+                    }
+                    return;
+                }
+                std::vector<uint8_t> inner(cd.uncompressed_bytes);
+                const uint8_t *src = (cd.compressed_bytes > 0u) ? (cbuf.data() + coffs[0]) : nullptr;
+                if (!DecompressTzdbOuterCpu(cd.outer_codec, src, cd.compressed_bytes, inner.data(),
+                                            cd.uncompressed_bytes, lerr)) {
+                    if (!failed.exchange(true, std::memory_order_acq_rel)) {
+                        std::lock_guard<std::mutex> lk(err_mu);
+                        first_err = lerr;
+                    }
+                    return;
+                }
+                mat_chunks[i].swap(inner);
+            }
+        };
+        if (eff_n < 2u) {
+            for (size_t i = 0u; i < eff_n; ++i) mat_one(i);
+        } else {
+            TzdbDecompPool().ParallelFor(eff_n, mat_one);
+        }
+        if (failed.load(std::memory_order_acquire)) {
+            err = first_err;
+            return false;
+        }
+        out_buf.clear();
+        out_buf.reserve(need_dst);
+        for (uint32_t i = 0u; i < eff_n; ++i) {
+            if (mat_chunks[i].empty()) continue;
+            const size_t aligned = static_cast<size_t>(tzdb_align_up_u64(out_buf.size(), 8u));
+            out_buf.resize(aligned, 0u);
+            out_offsets[i] = out_buf.size();
+            out_outer_codecs[i] = static_cast<uint8_t>(TQEX_CODEC_NONE);
+            out_comp_bytes[i] = static_cast<uint32_t>(mat_chunks[i].size());
+            out_buf.insert(out_buf.end(), mat_chunks[i].begin(), mat_chunks[i].end());
+        }
+        return true;
     }
 
     if (!need_cpu_zstd) {
@@ -5481,8 +7629,9 @@ bool TryPointExtractFixedInner(const TzdbChunkDesc &cd, const TzdbColSchema &sc,
         return true;
     }
     if (cd.inner_codec == TZDB_INNER_RAW_FIXED) {
-        if (static_cast<size_t>(n) * eb + vbytes > in_len) return false;
-        std::memcpy(out_val, in + static_cast<size_t>(ir) * eb, eb);
+        const size_t hsz = sizeof(TzdbInnerRawFixedHeader);
+        if (hsz + static_cast<size_t>(n) * eb + vbytes > in_len) return false;
+        std::memcpy(out_val, in + hsz + static_cast<size_t>(ir) * eb, eb);
         return true;
     }
     if (cd.inner_codec == TZDB_INNER_BYTE_SPLIT) {
@@ -5507,7 +7656,10 @@ bool TryPointExtractFixedInner(const TzdbChunkDesc &cd, const TzdbColSchema &sc,
         for (uint32_t b = 0u; b < hdr.active_bytes; ++b) {
             delta |= static_cast<uint64_t>(planes[static_cast<size_t>(b) * n + ir]) << (b * 8u);
         }
-        const uint64_t val = hdr.base_val + delta;
+        const uint64_t scale_factor =
+            ((hdr.flags & TZDB_BS_FLAG_SCALED) != 0u && hdr.scale_factor > 1ULL) ? hdr.scale_factor
+                                                                                : 1ULL;
+        const uint64_t val = hdr.base_val + delta * scale_factor;
         std::memcpy(out_val, &val, eb);
         return true;
     }
@@ -5605,10 +7757,39 @@ bool TryPointExtractFixedInner(const TzdbChunkDesc &cd, const TzdbColSchema &sc,
     return false;
 }
 
+// Helper: O(1) (<=16 step) extraction of entry `code` from a Front-Coded restart stream.
+bool ExtractFcEntryPoint(const uint8_t *fc, uint32_t fc_bytes, const uint8_t *ro_ptr,
+                         uint32_t dict_entries, uint32_t restart_interval, uint32_t code,
+                         std::string &scratch_out) {
+    if (code == 0u || code >= dict_entries || restart_interval == 0u) return false;
+    const uint32_t g = code / restart_interval;
+    const uint32_t e_begin = g * restart_interval;
+    uint32_t fpos = tzdb_read_u32_le(ro_ptr + static_cast<size_t>(g) * 4u);
+    if (fpos > fc_bytes) return false;
+    scratch_out.clear();
+    for (uint32_t e = e_begin; e <= code; ++e) {
+        if (fpos + 2u > fc_bytes) return false;
+        const uint32_t lcp = fc[fpos++];
+        uint32_t slen = fc[fpos++];
+        if (slen == 255u) {
+            if (fpos + 4u > fc_bytes) return false;
+            slen = tzdb_read_u32_le(fc + fpos);
+            fpos += 4u;
+        }
+        if (lcp > scratch_out.size() || slen > fc_bytes - fpos) return false;
+        scratch_out.resize(lcp);
+        if (slen > 0u) {
+            scratch_out.append(reinterpret_cast<const char *>(fc + fpos), slen);
+        }
+        fpos += slen;
+    }
+    return true;
+}
+
 // O(1) point-row extraction from an outer-decompressed inner VARCHAR chunk.
 bool TryPointExtractVarcharInner(const TzdbChunkDesc &cd, const uint8_t *in, size_t in_len,
                                  uint32_t ir, const uint8_t *&out_ptr, uint32_t &out_len,
-                                 bool &out_valid) {
+                                 bool &out_valid, std::string &scratch_out) {
     const uint32_t n = cd.row_count;
     if (ir >= n) return false;
     out_ptr = nullptr;
@@ -5662,18 +7843,82 @@ bool TryPointExtractVarcharInner(const TzdbChunkDesc &cd, const uint8_t *in, siz
         out_ptr = (out_len > 0u) ? (in + sizeof(hdr) + off_bytes + b0) : nullptr;
         return true;
     }
+    if (cd.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT) {
+        if (in_len < sizeof(TzdbInnerVarcharFcDictHeader)) return false;
+        TzdbInnerVarcharFcDictHeader fh;
+        std::memcpy(&fh, in, sizeof(fh));
+        if (fh.dict_entries == 0u || fh.restart_interval == 0u || fh.bit_width > 32u) return false;
+        const uint32_t ng = (fh.dict_entries + fh.restart_interval - 1u) / fh.restart_interval;
+        const size_t off_ro = sizeof(fh);
+        const size_t off_roo = off_ro + static_cast<size_t>(ng) * 4u;
+        const size_t off_fc = off_roo + static_cast<size_t>(ng) * 4u;
+        const size_t off_codes = off_fc + tzdb_align_up_u32(fh.fc_stream_bytes, 4u);
+        if (off_codes + fh.codes_bytes > in_len ||
+            fh.codes_bytes < tzdb_bitpack_bytes_u32(n, fh.bit_width)) {
+            return false;
+        }
+        const uint32_t code = tzdb_unpack_u32(in + off_codes, ir, fh.bit_width);
+        if (code >= fh.dict_entries) return false;
+        if (code == 0u) {
+            out_valid = false;
+            return true;
+        }
+        if (!ExtractFcEntryPoint(in + off_fc, fh.fc_stream_bytes, in + off_ro, fh.dict_entries,
+                                 fh.restart_interval, code, scratch_out)) {
+            return false;
+        }
+        out_valid = true;
+        out_len = static_cast<uint32_t>(scratch_out.size());
+        out_ptr = (out_len > 0u) ? reinterpret_cast<const uint8_t *>(scratch_out.data()) : nullptr;
+        return true;
+    }
     if (cd.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
         if (in_len < sizeof(TzdbInnerVarcharDictSubstreamHeader)) return false;
         TzdbInnerVarcharDictSubstreamHeader sh;
         std::memcpy(&sh, in, sizeof(sh));
+        const uint64_t codes_bytes = static_cast<uint64_t>(sh.code_bytes) * n;
+        if (sh.num_rows != n || sh.dict_entries == 0u || sh.code_bytes < 1u || sh.code_bytes > 3u) {
+            return false;
+        }
+        const size_t off_ends = sizeof(sh);
+        if (sh.ends_mode == 2u) {
+            const uint32_t ng =
+                (sh.dict_entries + TZDB_FC_RESTART_INTERVAL - 1u) / TZDB_FC_RESTART_INTERVAL;
+            const size_t off_fc = off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
+            const size_t off_codes = off_fc + tzdb_align_up_u64(sh.fc_stream_bytes, 8u);
+            if (sh.bytes_backwards != 2u || sh.ends_bytes != ng * 8u ||
+                off_codes + codes_bytes > in_len) {
+                return false;
+            }
+            const uint8_t *cp = in + off_codes;
+            uint32_t code = static_cast<uint32_t>(cp[ir]);
+            if (sh.code_bytes >= 2u) {
+                code |= static_cast<uint32_t>(cp[static_cast<size_t>(n) + ir]) << 8u;
+            }
+            if (sh.code_bytes >= 3u) {
+                code |= static_cast<uint32_t>(cp[static_cast<size_t>(n) * 2u + ir]) << 16u;
+            }
+            if (code >= sh.dict_entries) return false;
+            if (code == 0u) {
+                out_valid = false;
+                return true;
+            }
+            if (!ExtractFcEntryPoint(in + off_fc, sh.fc_stream_bytes, in + off_ends,
+                                     sh.dict_entries, TZDB_FC_RESTART_INTERVAL, code,
+                                     scratch_out)) {
+                return false;
+            }
+            out_valid = true;
+            out_len = static_cast<uint32_t>(scratch_out.size());
+            out_ptr =
+                (out_len > 0u) ? reinterpret_cast<const uint8_t *>(scratch_out.data()) : nullptr;
+            return true;
+        }
         const uint32_t exp_ends_bytes =
             (sh.ends_mode == 1u) ? (sh.dict_entries * 2u) : (sh.dict_entries * 4u);
-        const size_t off_ends = sizeof(sh);
         const size_t off_bytes = off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
         const size_t off_codes = off_bytes + tzdb_align_up_u64(sh.total_dict_bytes, 8u);
-        const uint64_t codes_bytes = static_cast<uint64_t>(sh.code_bytes) * n;
-        if (sh.num_rows != n || sh.dict_entries == 0u || sh.code_bytes < 1u || sh.code_bytes > 3u ||
-            (sh.ends_mode != 0u && sh.ends_mode != 1u) || sh.ends_bytes != exp_ends_bytes ||
+        if ((sh.ends_mode != 0u && sh.ends_mode != 1u) || sh.ends_bytes != exp_ends_bytes ||
             off_codes + codes_bytes > in_len) {
             return false;
         }
@@ -5909,7 +8154,7 @@ bool TzdbTableHandle::FetchRowsByIds64(const std::vector<uint64_t> &row_ids,
         if (miss_tasks.size() < 4u) {
             for (size_t mi = 0u; mi < miss_tasks.size(); ++mi) load_miss_task(mi);
         } else {
-            TzdbDecompPool::Instance().ParallelFor(miss_tasks.size(), load_miss_task);
+            TzdbDecompPool().ParallelFor(miss_tasks.size(), load_miss_task);
         }
         if (failed.load(std::memory_order_acquire)) {
             err = first_err;
@@ -5949,16 +8194,23 @@ bool TzdbTableHandle::FetchRowsByIds64(const std::vector<uint64_t> &row_ids,
                     continue;
                 }
                 if (!decoded_full[ts]) {
-                    TzdbChunkDesc cd_none = cd;
-                    cd_none.outer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
-                    cd_none.compressed_bytes = static_cast<uint32_t>(in_vec.size());
                     dec_vals[ts].resize(static_cast<size_t>(cd.row_count) * eb);
                     dec_valids[ts].resize((cd.row_count + 63u) / 64u, 0ULL);
-                    if (!DecodeTzdbFixedChunkCpu(cd_none, sc,
-                                                 in_vec.empty() ? nullptr : in_vec.data(),
-                                                 dec_vals[ts].data(),
-                                                 dec_valids[ts].empty() ? nullptr : dec_valids[ts].data(),
-                                                 lerr)) {
+                    bool ok = false;
+                    if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA) {
+                        ok = DecodeFixedRgCpu(
+                            col_idx, touched_rgs[ts], dec_vals[ts].data(),
+                            dec_valids[ts].empty() ? nullptr : dec_valids[ts].data(), lerr);
+                    } else {
+                        TzdbChunkDesc cd_none = cd;
+                        cd_none.outer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
+                        cd_none.compressed_bytes = static_cast<uint32_t>(in_vec.size());
+                        ok = DecodeTzdbFixedChunkCpu(
+                            cd_none, sc, in_vec.empty() ? nullptr : in_vec.data(),
+                            dec_vals[ts].data(),
+                            dec_valids[ts].empty() ? nullptr : dec_valids[ts].data(), lerr);
+                    }
+                    if (!ok) {
                         if (!failed.exchange(true, std::memory_order_acq_rel)) {
                             std::lock_guard<std::mutex> lk(err_mu);
                             first_err = lerr;
@@ -5978,6 +8230,7 @@ bool TzdbTableHandle::FetchRowsByIds64(const std::vector<uint64_t> &row_ids,
             std::vector<std::vector<uint8_t>> dec_bytes(touched_rgs.size());
             std::vector<std::vector<uint64_t>> dec_valids(touched_rgs.size());
             std::vector<uint8_t> decoded_full(touched_rgs.size(), 0u);
+            std::string fc_scratch;
             gc.str_offs.resize(row_ids.size() + 1u, 0u);
             for (size_t r = 0; r < row_ids.size(); ++r) {
                 const uint32_t ts = locs[r].touched_slot;
@@ -5988,7 +8241,8 @@ bool TzdbTableHandle::FetchRowsByIds64(const std::vector<uint64_t> &row_ids,
                 uint32_t slen = 0u;
                 bool is_valid = false;
                 if (TryPointExtractVarcharInner(cd, in_vec.empty() ? nullptr : in_vec.data(),
-                                                in_vec.size(), ir, sp, slen, is_valid)) {
+                                                in_vec.size(), ir, sp, slen, is_valid,
+                                                fc_scratch)) {
                     if (is_valid) {
                         gc.valid_bits[r >> 6u] |= (1ULL << (r & 63u));
                         if (slen > 0u) {
@@ -5999,13 +8253,20 @@ bool TzdbTableHandle::FetchRowsByIds64(const std::vector<uint64_t> &row_ids,
                     continue;
                 }
                 if (!decoded_full[ts]) {
-                    TzdbChunkDesc cd_none = cd;
-                    cd_none.outer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
-                    cd_none.compressed_bytes = static_cast<uint32_t>(in_vec.size());
-                    if (!DecodeTzdbVarcharChunkCpu(cd_none,
-                                                   in_vec.empty() ? nullptr : in_vec.data(),
-                                                   dec_offs[ts], dec_bytes[ts], dec_valids[ts],
-                                                   lerr)) {
+                    bool ok = false;
+                    if (cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
+                        ok = DecodeVarcharRgCpu(col_idx, touched_rgs[ts], dec_offs[ts],
+                                                dec_bytes[ts], dec_valids[ts], lerr);
+                    } else {
+                        TzdbChunkDesc cd_none = cd;
+                        cd_none.outer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
+                        cd_none.compressed_bytes = static_cast<uint32_t>(in_vec.size());
+                        ok = DecodeTzdbVarcharChunkCpu(cd_none,
+                                                       in_vec.empty() ? nullptr : in_vec.data(),
+                                                       dec_offs[ts], dec_bytes[ts], dec_valids[ts],
+                                                       lerr);
+                    }
+                    if (!ok) {
                         if (!failed.exchange(true, std::memory_order_acq_rel)) {
                             std::lock_guard<std::mutex> lk(err_mu);
                             first_err = lerr;
@@ -6029,7 +8290,7 @@ bool TzdbTableHandle::FetchRowsByIds64(const std::vector<uint64_t> &row_ids,
     };
 
     if (n_cols >= 8u && row_ids.size() >= 32u) {
-        TzdbDecompPool::Instance().ParallelFor(n_cols, [&](size_t c) {
+        TzdbDecompPool().ParallelFor(n_cols, [&](size_t c) {
             if (!failed.load(std::memory_order_acquire)) fetch_col_fn(c);
         });
     } else {
@@ -6360,10 +8621,23 @@ struct TzdbParallelWriter::Impl {
     uint64_t file_cursor;
     uint64_t rows_written;
     uint32_t rgs_written;
+    bool emit_agg_stats;
     ActiveStripeBuffer active_stripe;
     std::vector<TzdbStripeDesc> all_stripes;
     std::vector<TzdbChunkDesc> all_chunks;
+    std::vector<TzdbRgAggStats> all_agg_stats;
     std::chrono::steady_clock::time_point t0;
+
+    // Bounded depth-1 background stripe flusher: moves 2 GB stripe NVMe writes OUT of impl_->mu
+    // so all encoding threads continue encoding stripe N+1 while stripe N flushes in parallel!
+    std::mutex flush_mu;
+    std::condition_variable flush_cv;
+    bool has_pending_stripe;
+    bool flush_stop;
+    bool flush_failed;
+    std::string flush_err;
+    ActiveStripeBuffer pending_stripe;
+    std::thread flusher_thread;
 
     Impl()
         : append(false),
@@ -6385,9 +8659,76 @@ struct TzdbParallelWriter::Impl {
           next_stripe_idx(0u),
           file_cursor(0ULL),
           rows_written(0ULL),
-          rgs_written(0u) {}
+          rgs_written(0u),
+          emit_agg_stats(true),
+          has_pending_stripe(false),
+          flush_stop(false),
+          flush_failed(false) {}
+
+    void StartFlusher() {
+        flusher_thread = std::thread([this]() {
+            for (;;) {
+                ActiveStripeBuffer work;
+                {
+                    std::unique_lock<std::mutex> lk(flush_mu);
+                    flush_cv.wait(lk, [this]() { return has_pending_stripe || flush_stop; });
+                    if (!has_pending_stripe && flush_stop) {
+                        return;
+                    }
+                    work = std::move(pending_stripe);
+                    has_pending_stripe = false;
+                    flush_cv.notify_all();
+                }
+                if (work.num_rgs > 0u) {
+                    std::string lerr;
+                    const bool ok = FlushStripeToFile(fd, work, file_cursor, all_stripes,
+                                                      all_chunks, all_agg_stats, emit_agg_stats,
+                                                      lerr);
+                    if (!ok) {
+                        std::lock_guard<std::mutex> lk(flush_mu);
+                        if (!flush_failed) {
+                            flush_failed = true;
+                            flush_err = lerr;
+                        }
+                        flush_cv.notify_all();
+                    }
+                }
+            }
+        });
+    }
+
+    bool EnqueueStripeFlush(ActiveStripeBuffer &&stripe_to_flush, std::string &err) {
+        std::unique_lock<std::mutex> lk(flush_mu);
+        flush_cv.wait(lk, [this]() { return !has_pending_stripe || flush_failed; });
+        if (flush_failed) {
+            err = flush_err;
+            return false;
+        }
+        pending_stripe = std::move(stripe_to_flush);
+        has_pending_stripe = true;
+        flush_cv.notify_all();
+        return true;
+    }
+
+    bool StopAndDrainFlusher(std::string &err) {
+        if (flusher_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(flush_mu);
+                flush_stop = true;
+            }
+            flush_cv.notify_all();
+            flusher_thread.join();
+        }
+        if (flush_failed) {
+            err = flush_err;
+            return false;
+        }
+        return true;
+    }
 
     ~Impl() {
+        std::string ignore_err;
+        (void)StopAndDrainFlusher(ignore_err);
 #if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
         if (fd >= 0) {
             ::close(fd);
@@ -6482,13 +8823,21 @@ bool TzdbParallelWriter::Open(const TzdbParallelWriteOptions &opts, std::string 
             tzdb_align_up_u64(existing->superblock().footer_offset, TZDB_BLOCK_ALIGN);
 
         impl_->all_chunks.clear();
+        impl_->all_agg_stats.clear();
+        impl_->emit_agg_stats = existing->has_agg_stats();
         impl_->all_chunks.reserve(num_cols * impl_->base_rg_idx);
+        if (impl_->emit_agg_stats) {
+            impl_->all_agg_stats.reserve(num_cols * impl_->base_rg_idx);
+        }
         uint32_t rg_base = 0u;
         for (size_t s = 0; s < impl_->all_stripes.size(); ++s) {
             const uint32_t nr = impl_->all_stripes[s].num_rgs_in_stripe;
             for (uint32_t c = 0u; c < static_cast<uint32_t>(num_cols); ++c) {
                 for (uint32_t r = 0u; r < nr; ++r) {
                     impl_->all_chunks.push_back(existing->chunk(c, rg_base + r));
+                    if (impl_->emit_agg_stats) {
+                        impl_->all_agg_stats.push_back(existing->agg_stats(c, rg_base + r));
+                    }
                 }
             }
             rg_base += nr;
@@ -6553,6 +8902,7 @@ bool TzdbParallelWriter::Open(const TzdbParallelWriteOptions &opts, std::string 
     impl_->rows_written = 0ULL;
     impl_->rgs_written = 0u;
     impl_->t0 = std::chrono::steady_clock::now();
+    impl_->StartFlusher();
     impl_->opened = true;
     impl_->committed = false;
     return true;
@@ -6599,7 +8949,7 @@ bool TzdbParallelWriter::FlushLocalRg(TzdbLocalRgBuffer &local, std::string &err
         const FlattenedColumn &fc = cols[c];
         if (fc.all_null || (fc.all_constant && !fc.has_null)) {
             EmitConstantFixedChunk(fc, impl_->col_schemas[c], 0ULL, rg_rows, rg_encoded[c].bytes,
-                                   rg_encoded[c].desc);
+                                   rg_encoded[c].desc, &rg_encoded[c].agg);
         } else {
             gpu_fixed_cols.push_back(c);
         }
@@ -6611,7 +8961,8 @@ bool TzdbParallelWriter::FlushLocalRg(TzdbLocalRgBuffer &local, std::string &err
         const uint32_t c = impl_->varchar_col_indices[k];
         const FlattenedColumn &fc = cols[c];
         if (fc.all_null || (fc.all_constant && !fc.has_null)) {
-            EmitConstantVarcharChunk(fc, 0ULL, rg_rows, rg_encoded[c].bytes, rg_encoded[c].desc);
+            EmitConstantVarcharChunk(fc, 0ULL, rg_rows, rg_encoded[c].bytes, rg_encoded[c].desc,
+                                     &rg_encoded[c].agg);
         } else {
             gpu_varchar_cols.push_back(c);
         }
@@ -6759,8 +9110,15 @@ bool TzdbParallelWriter::FlushLocalRg(TzdbLocalRgBuffer &local, std::string &err
     const size_t total_tasks = (has_fixed ? 1u : 0u) + nv;
 
     if (total_tasks > 0u && UseFastCpuTzdbEncoder(impl_->outer_codec_pref)) {
+        std::vector<uint8_t> is_ref_col(num_cols, 0u);
         for (size_t k = 0u; k < gpu_fixed_cols.size(); ++k) {
             const uint32_t c = gpu_fixed_cols[k];
+            if (TryEncodeFixedRefDeltaFastCpu(cols, impl_->col_schemas, c, rg_rows, is_ref_col,
+                                              impl_->outer_codec_pref, rg_encoded[c].bytes,
+                                              rg_encoded[c].desc, rg_encoded[c].agg)) {
+                is_ref_col[c] = 1u;
+                continue;
+            }
             const TzdbColSchema &sc = impl_->col_schemas[c];
             const FlattenedColumn &fc = cols[c];
             TzdbFixedEncodeInput in;
@@ -6775,10 +9133,19 @@ bool TzdbParallelWriter::FlushLocalRg(TzdbLocalRgBuffer &local, std::string &err
             in.is_floating = IsTzdbFixedFloating(sc.logical_type) ? 1u : 0u;
             in.has_null = fc.has_null ? 1u : 0u;
             EncodeFixedRgFastCpu(in, impl_->outer_codec_pref, rg_encoded[c].bytes,
-                                 rg_encoded[c].desc);
+                                 rg_encoded[c].desc, &rg_encoded[c].agg);
         }
-        for (size_t vi = 0u; vi < nv; ++vi) {
-            const uint32_t c = gpu_varchar_cols[vi];
+        // Process VARCHAR columns in ascending index order for deterministic depth-1 ref < c.
+        std::vector<uint32_t> sorted_vcols = gpu_varchar_cols;
+        std::sort(sorted_vcols.begin(), sorted_vcols.end());
+        for (size_t vi = 0u; vi < sorted_vcols.size(); ++vi) {
+            const uint32_t c = sorted_vcols[vi];
+            if (TryEncodeVarcharRefMaskFastCpu(cols, impl_->col_schemas, c, rg_rows, is_ref_col,
+                                               impl_->outer_codec_pref, rg_encoded[c].bytes,
+                                               rg_encoded[c].desc, rg_encoded[c].agg)) {
+                is_ref_col[c] = 1u;
+                continue;
+            }
             const FlattenedColumn &fc = cols[c];
             TzdbVarcharEncodeInput in;
             std::memset(&in, 0, sizeof(in));
@@ -6790,7 +9157,7 @@ bool TzdbParallelWriter::FlushLocalRg(TzdbLocalRgBuffer &local, std::string &err
             in.bytes_len = static_cast<uint32_t>(fc.str_bytes.size());
             in.has_null = fc.has_null ? 1u : 0u;
             EncodeVarcharRgFastCpu(in, impl_->outer_codec_pref, rg_encoded[c].bytes,
-                                   rg_encoded[c].desc);
+                                   rg_encoded[c].desc, &rg_encoded[c].agg);
         }
     } else if (total_tasks > 0u) {
         ScopedAtomicCounter in_flight(impl_->in_flight_encodes);
@@ -6855,33 +9222,44 @@ bool TzdbParallelWriter::FlushLocalRg(TzdbLocalRgBuffer &local, std::string &err
     }
 
     // 3. Assign monotonic row_start & rg_idx under mutex and append into active_stripe.
-    std::lock_guard<std::mutex> lk(impl_->mu);
-    const uint64_t rg_row_start = impl_->next_row_start;
-    impl_->next_row_start += rg_rows;
-    const uint32_t rg_idx = impl_->next_rg_idx++;
+    //    When threshold is reached, swap active_stripe out under lock and hand to async flusher
+    //    OUTSIDE impl_->mu so all other worker threads keep encoding at 100% CPU utilization!
+    ActiveStripeBuffer stripe_to_flush;
+    bool trigger_flush = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->mu);
+        const uint64_t rg_row_start = impl_->next_row_start;
+        impl_->next_row_start += rg_rows;
+        const uint32_t rg_idx = impl_->next_rg_idx++;
 
-    if (impl_->active_stripe.num_rgs == 0u) {
-        impl_->active_stripe.Reset(impl_->next_stripe_idx, rg_row_start, rg_idx, num_cols);
-    }
-    uint64_t rg_comp_bytes = 0ULL;
-    for (uint32_t c = 0u; c < num_cols; ++c) {
-        rg_encoded[c].desc.row_start = rg_row_start;
-        rg_encoded[c].desc.rg_idx = rg_idx;
-        rg_comp_bytes += rg_encoded[c].bytes.size();
-        impl_->active_stripe.col_chunks[c].push_back(std::move(rg_encoded[c]));
-    }
-    impl_->active_stripe.row_count += rg_rows;
-    impl_->active_stripe.num_rgs += 1u;
-    impl_->active_stripe.total_compressed_bytes += rg_comp_bytes;
-    impl_->rows_written += rg_rows;
-    impl_->rgs_written += 1u;
+        if (impl_->active_stripe.num_rgs == 0u) {
+            impl_->active_stripe.Reset(impl_->next_stripe_idx, rg_row_start, rg_idx, num_cols);
+        }
+        uint64_t rg_comp_bytes = 0ULL;
+        for (uint32_t c = 0u; c < num_cols; ++c) {
+            rg_encoded[c].desc.row_start = rg_row_start;
+            rg_encoded[c].desc.rg_idx = rg_idx;
+            rg_comp_bytes += rg_encoded[c].bytes.size();
+            impl_->active_stripe.col_chunks[c].push_back(std::move(rg_encoded[c]));
+        }
+        impl_->active_stripe.row_count += rg_rows;
+        impl_->active_stripe.num_rgs += 1u;
+        impl_->active_stripe.total_compressed_bytes += rg_comp_bytes;
+        impl_->rows_written += rg_rows;
+        impl_->rgs_written += 1u;
 
-    if (impl_->active_stripe.total_compressed_bytes >= impl_->flush_threshold) {
-        if (!FlushStripeToFile(impl_->fd, impl_->active_stripe, impl_->file_cursor,
-                               impl_->all_stripes, impl_->all_chunks, err)) {
+        if (impl_->active_stripe.total_compressed_bytes >= impl_->flush_threshold) {
+            stripe_to_flush = std::move(impl_->active_stripe);
+            ++impl_->next_stripe_idx;
+            impl_->active_stripe.Reset(impl_->next_stripe_idx, impl_->next_row_start,
+                                       impl_->next_rg_idx, num_cols);
+            trigger_flush = true;
+        }
+    }
+    if (trigger_flush) {
+        if (!impl_->EnqueueStripeFlush(std::move(stripe_to_flush), err)) {
             return false;
         }
-        ++impl_->next_stripe_idx;
     }
     return true;
 }
@@ -6896,6 +9274,10 @@ bool TzdbParallelWriter::Finalize(TzdbWriteStats &out_stats, uint64_t *out_foote
     }
     if (impl_->committed) {
         return true;
+    }
+
+    if (!impl_->StopAndDrainFlusher(err)) {
+        return false;
     }
 
     if (impl_->append && impl_->rows_written == 0ULL) {
@@ -6920,7 +9302,8 @@ bool TzdbParallelWriter::Finalize(TzdbWriteStats &out_stats, uint64_t *out_foote
 
     if (impl_->active_stripe.num_rgs > 0u) {
         if (!FlushStripeToFile(impl_->fd, impl_->active_stripe, impl_->file_cursor,
-                               impl_->all_stripes, impl_->all_chunks, err)) {
+                               impl_->all_stripes, impl_->all_chunks, impl_->all_agg_stats,
+                               impl_->emit_agg_stats, err)) {
             return false;
         }
         ++impl_->next_stripe_idx;
@@ -6939,8 +9322,9 @@ bool TzdbParallelWriter::Finalize(TzdbWriteStats &out_stats, uint64_t *out_foote
     uint64_t footer_comp_bytes = 0ULL;
     uint64_t footer_uncomp_bytes = 0ULL;
     if (!SerializeAndWriteFooter(impl_->fd, footer_offset, impl_->col_schemas, impl_->all_stripes,
-                                 impl_->all_chunks, final_total_rows, impl_->outer_codec_pref,
-                                 footer_codec, footer_comp_bytes, footer_uncomp_bytes, err)) {
+                                 impl_->all_chunks, impl_->all_agg_stats, final_total_rows,
+                                 impl_->outer_codec_pref, footer_codec, footer_comp_bytes,
+                                 footer_uncomp_bytes, err)) {
         return false;
     }
 
@@ -7191,6 +9575,37 @@ bool AppendQueryToTzdb(ClientContext &ctx, const std::string &tzdb_path,
     err = "AppendQueryToTzdb unsupported on non-POSIX platform";
     return false;
 #endif
+}
+
+uint32_t PreopenCompanionTzdbMetadata(ClientContext &ctx) {
+    // Warm persistent I/O and decompression thread pools before Query 1 (zero table data read).
+    (void)TzdbDecompPool();
+    (void)TzdbIoPool();
+    if (!TzdbRegistry::IsTzdbDiscoveryEnabled(&ctx)) {
+        return 0u;
+    }
+    uint32_t opened = 0u;
+    try {
+        auto schemas = Catalog::GetAllSchemas(ctx);
+        for (auto &schema_ref : schemas) {
+            SchemaCatalogEntry &schema = schema_ref.get();
+            if (schema.ParentCatalog().IsSystemCatalog() ||
+                schema.ParentCatalog().IsTemporaryCatalog()) {
+                continue;
+            }
+            schema.Scan(ctx, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+                if (entry.type != CatalogType::TABLE_ENTRY || entry.internal) return;
+                auto *dt = dynamic_cast<DuckTableEntry *>(&entry);
+                if (!dt) return;
+                if (TzdbRegistry::Instance().FindForDuckTable(ctx, *dt)) {
+                    ++opened;
+                }
+            });
+        }
+    } catch (...) {
+        // Metadata pre-open is strictly best-effort; never fail catalog open.
+    }
+    return opened;
 }
 
 } // namespace tqex

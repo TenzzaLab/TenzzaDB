@@ -813,6 +813,10 @@ void ApplyPreparedScalarPrograms(const NativePlan &plan,
     // Re-running them would only repeat work and, when the raw column was
     // dropped above, would reference a slot that no longer exists.
     const auto apply_string_filters = !ScanFiltersPushed(plan);
+    if (apply_string_filters &&
+        plan.string_filter_programs.size() < plan.string_filters.size()) {
+        state.EnsureDeferredProgramsPrepared(plan);
+    }
     for (idx_t filter = 0;
          apply_string_filters && filter < plan.string_filter_programs.size();
          ++filter) {

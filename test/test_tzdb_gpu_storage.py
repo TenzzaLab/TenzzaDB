@@ -567,3 +567,200 @@ def test_tzdb_concurrent_pair_heavy_and_filtered_topn(tmp_path: Path) -> None:
         assert sum(counts) == 96
     finally:
         warm_con.close()
+
+
+def test_tzdb_v2_rg_agg_stats_pushdown_and_preopen(tmp_path: Path) -> None:
+    """Verify .tzdb v2 metadata pre-open and O(num_rgs) RG aggregate stats pushdown."""
+    device = _detect_gpu_device()
+    if not device:
+        pytest.skip("GPU device required")
+
+    ref_db = tmp_path / "agg_ref.db"
+    shell_db = tmp_path / "agg.db"
+    tzdb_path = tmp_path / "agg.tzdb"
+    n_rows = 260_000
+
+    con = duckdb.connect(str(ref_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        con.execute(
+            """
+            CREATE TABLE agg_t (
+                adv SMALLINT NOT NULL,
+                width SMALLINT NOT NULL,
+                uid BIGINT NOT NULL,
+                signed_v INTEGER NOT NULL
+            )
+            """
+        )
+        con.execute(
+            f"""
+            INSERT INTO agg_t
+            SELECT
+                CAST(CASE WHEN i % 7 = 0 THEN (i % 50) + 1 ELSE 0 END AS SMALLINT) AS adv,
+                CAST(800 + (i % 1200) AS SMALLINT) AS width,
+                CAST(1000000000000000 + (i * 1234567) % 900000000000 AS BIGINT) AS uid,
+                CAST((i % 2001) - 1000 AS INTEGER) AS signed_v
+            FROM range({n_rows}) t(i)
+            """
+        )
+        con.execute("CHECKPOINT")
+        cols = con.execute("DESCRIBE agg_t").fetchall()
+    finally:
+        con.close()
+
+    col_defs = ", ".join(f'"{c[0]}" {c[1]}' + (" NOT NULL" if c[2] == "NO" else "") for c in cols)
+    sh = duckdb.connect(str(shell_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        sh.execute(f"CREATE TABLE agg_t ({col_defs})")
+        sh.execute("CHECKPOINT")
+    finally:
+        sh.close()
+
+    writer = tqex.connect(str(ref_db), mode="auto", device=device)
+    try:
+        wrow = writer.execute(
+            "SELECT * FROM tqex_write_tzdb(?, 'agg_t', 'SELECT * FROM agg_t', 'zstd')",
+            [str(tzdb_path)],
+        ).fetchone()
+        assert wrow[0] == n_rows
+    finally:
+        writer.close()
+
+    queries = [
+        "SELECT COUNT(*) FROM agg_t WHERE adv <> 0",
+        "SELECT COUNT(*) FROM agg_t WHERE adv = 0",
+        "SELECT SUM(adv), COUNT(*), AVG(width) FROM agg_t",
+        "SELECT AVG(uid) FROM agg_t",
+        "SELECT SUM(signed_v), AVG(signed_v), COUNT(signed_v) FROM agg_t",
+        "SELECT SUM(width), SUM(width + 1), SUM(width + 2), SUM(width + 10) FROM agg_t",
+    ]
+    ref_con = duckdb.connect(str(ref_db), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        expected = {sql: ref_con.execute(sql).fetchall() for sql in queries}
+    finally:
+        ref_con.close()
+
+    gpu_con = tqex.connect(str(shell_db), mode="tqex-gpu", device=device, read_only=True)
+    try:
+        # Pre-open companion metadata during warmup must allocate 0 VRAM and load 0 RGs.
+        gpu_con.execute("SELECT tqex_warmup_runtime()").fetchall()
+        scols = [d[0] for d in gpu_con.execute("SELECT * FROM tqex_storage_stats()").description]
+        s0 = dict(zip(scols, gpu_con.execute("SELECT * FROM tqex_storage_stats()").fetchone()))
+        assert s0["rg_loaded"] == 0, f"Pre-open should load 0 RGs, got {s0}"
+
+        for sql in queries:
+            got = gpu_con.execute(sql).fetchall()
+            ok, reason = compare_query_results(got, expected[sql], sql, db_path=str(ref_db))
+            assert ok, f"RG agg stats pushdown mismatch on `{sql}`: {reason}"
+            srow = dict(zip(scols, gpu_con.execute("SELECT * FROM tqex_storage_stats()").fetchone()))
+            assert srow["rg_loaded"] == 0, f"Expected metadata-only 0 RG loaded on `{sql}`, got {srow}"
+            assert srow["rg_pruned"] >= 2, f"Expected all RGs pruned via metadata on `{sql}`, got {srow}"
+    finally:
+        gpu_con.close()
+
+
+def test_tzdb_v2_gcd_scaled_fc_dict_and_ref_delta_codecs(tmp_path: Path) -> None:
+    """Verify GCD-scaled BYTE_SPLIT, Front-Coded VARCHAR dicts, and depth-1 cross-column ref codecs."""
+    device = _detect_gpu_device()
+    if not device:
+        pytest.skip("GPU device required")
+
+    ref_db = tmp_path / "v2_ref.db"
+    shell_db = tmp_path / "v2.db"
+    tzdb_path = tmp_path / "v2.tzdb"
+    n_rows = 260_000
+
+    con = duckdb.connect(str(ref_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        con.execute(
+            """
+            CREATE TABLE v2_t (
+                ts_base TIMESTAMP NOT NULL,
+                ts_local TIMESTAMP NOT NULL,
+                ts_client TIMESTAMP NOT NULL,
+                ip_base INTEGER NOT NULL,
+                ip_remote INTEGER NOT NULL,
+                url_base VARCHAR NOT NULL,
+                url_orig VARCHAR NOT NULL
+            )
+            """
+        )
+        con.execute(
+            f"""
+            INSERT INTO v2_t
+            SELECT
+                TIMESTAMP '2026-01-01 00:00:00' + to_seconds(CAST((i * 7) % 1000000 AS BIGINT)) AS ts_base,
+                TIMESTAMP '2026-01-01 04:00:00' + to_seconds(CAST((i * 7) % 1000000 AS BIGINT)) AS ts_local,
+                TIMESTAMP '2026-01-01 00:00:00' + to_seconds(CAST(((i * 7) % 1000000) + ((i % 11) - 5) AS BIGINT)) AS ts_client,
+                CAST(10000000 + (i * 31) % 500000 AS INTEGER) AS ip_base,
+                CASE WHEN i % 10 < 8 THEN CAST(10000000 + (i * 31) % 500000 AS INTEGER)
+                     ELSE CAST(20000000 + (i % 5000) AS INTEGER) END AS ip_remote,
+                'https://analytics.example.org/v2/catalog/item/page/' || CAST((i * 13) % 6000 AS VARCHAR) || '/detail' AS url_base,
+                CASE
+                    WHEN i % 10 < 6 THEN 'https://analytics.example.org/v2/catalog/item/page/' || CAST((i * 13) % 6000 AS VARCHAR) || '/detail'
+                    WHEN i % 10 < 9 THEN ''
+                    ELSE 'https://redirect.example.net/alt/' || CAST(i % 400 AS VARCHAR)
+                END AS url_orig
+            FROM range({n_rows}) t(i)
+            """
+        )
+        con.execute("CHECKPOINT")
+        cols = con.execute("DESCRIBE v2_t").fetchall()
+    finally:
+        con.close()
+
+    col_defs = ", ".join(f'"{c[0]}" {c[1]}' + (" NOT NULL" if c[2] == "NO" else "") for c in cols)
+    sh = duckdb.connect(str(shell_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        sh.execute(f"CREATE TABLE v2_t ({col_defs})")
+        sh.execute("CHECKPOINT")
+    finally:
+        sh.close()
+
+    writer = tqex.connect(str(ref_db), mode="auto", device=device)
+    try:
+        wrow = writer.execute(
+            "SELECT * FROM tqex_write_tzdb(?, 'v2_t', 'SELECT * FROM v2_t', 'zstd')",
+            [str(tzdb_path)],
+        ).fetchone()
+        assert wrow[0] == n_rows
+        info_rows = writer.execute(
+            "SELECT column_name, inner_codecs FROM tqex_tzdb_info(?)",
+            [str(tzdb_path)],
+        ).fetchall()
+        codecs_by_col = {cname: str(icodecs) for cname, icodecs in info_rows}
+        assert "FIXED_REF_DELTA" in codecs_by_col.get("ts_local", ""), f"Expected FIXED_REF_DELTA on ts_local: {codecs_by_col}"
+        assert "FIXED_REF_DELTA" in codecs_by_col.get("ip_remote", ""), f"Expected FIXED_REF_DELTA on ip_remote: {codecs_by_col}"
+        assert "VARCHAR_REF_MASK" in codecs_by_col.get("url_orig", ""), f"Expected VARCHAR_REF_MASK on url_orig: {codecs_by_col}"
+    finally:
+        writer.close()
+
+    queries = [
+        "SELECT MIN(ts_base), MAX(ts_base), MIN(ts_local), MAX(ts_local) FROM v2_t",
+        "SELECT COUNT(*), SUM(ip_remote), AVG(ip_remote) FROM v2_t",
+        "SELECT COUNT(DISTINCT ts_client), COUNT(DISTINCT ip_remote) FROM v2_t",
+        "SELECT COUNT(*) FROM v2_t WHERE url_orig LIKE '%redirect.example.net%'",
+        "SELECT url_orig, COUNT(*) AS c FROM v2_t WHERE url_orig <> '' GROUP BY url_orig ORDER BY c DESC, url_orig LIMIT 10",
+        "SELECT ts_base, ts_local, ts_client, ip_remote, url_base, url_orig FROM v2_t WHERE ip_remote = 20000042 ORDER BY ts_base LIMIT 15",
+        "SELECT ts_local, url_orig FROM v2_t WHERE url_base LIKE '%/42/detail' ORDER BY ts_local LIMIT 15",
+    ]
+    ref_con = duckdb.connect(str(ref_db), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        expected = {sql: ref_con.execute(sql).fetchall() for sql in queries}
+    finally:
+        ref_con.close()
+
+    gpu_con = tqex.connect(str(shell_db), mode="tqex-gpu", device=device, read_only=True)
+    cpu_con = tqex.connect(str(shell_db), mode="auto", device="cpu", read_only=True)
+    try:
+        for sql in queries:
+            exp = expected[sql]
+            got_gpu = gpu_con.execute(sql).fetchall()
+            ok, reason = compare_query_results(got_gpu, exp, sql, db_path=str(ref_db))
+            assert ok, f"GPU v2 codec mismatch on `{sql}`: {reason}"
+            got_cpu = cpu_con.execute(sql).fetchall()
+            ok_c, reason_c = compare_query_results(got_cpu, exp, sql, db_path=str(ref_db))
+            assert ok_c, f"CPU v2 codec mismatch on `{sql}`: {reason_c}"
+    finally:
+        gpu_con.close()
+        cpu_con.close()

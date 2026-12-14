@@ -8932,9 +8932,14 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
         }
     }
 
-    // Partition chunks into <= 15 MiB waves so two 16 MiB ring slots fit inside the pre-warmed
-    // 32 MiB PinnedSlotLease with zero per-column hipHostMalloc/hipHostFree overhead!
-    constexpr size_t kMaxWaveBytes = 15ULL << 20;
+    tqex_fast_pool::PinnedSlotLease lease =
+        tqex_fast_pool::AcquirePinnedSlot(tqex_fast_pool::DefaultPinnedSlotBytes(), true);
+    if (!lease.valid) return nullptr;
+
+    // Partition chunks into waves matching half of the pre-warmed PinnedSlotLease
+    // (30 MiB waves on >= 64 GiB GPUs with 64 MiB slots, 15 MiB waves on 32 MiB slots).
+    const size_t kMaxWaveBytes =
+        (lease.bytes >= (64ULL << 20)) ? (30ULL << 20) : (15ULL << 20);
     struct WaveRange {
         uint32_t c0;
         uint32_t c1;
@@ -8963,10 +8968,6 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
         if (need > max_slot_bytes) max_slot_bytes = need;
         c0 = c1;
     }
-
-    tqex_fast_pool::PinnedSlotLease lease =
-        tqex_fast_pool::AcquirePinnedSlot(tqex_fast_pool::kPinnedSlotBytes, true);
-    if (!lease.valid) return nullptr;
 
     struct PinnedRing2 {
         uint8_t *buf[2] = {nullptr, nullptr};

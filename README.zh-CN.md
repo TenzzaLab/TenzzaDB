@@ -44,7 +44,7 @@ TenzzaDB 通过扩展钩子接入 DuckDB 优化器，在零 LibTorch 生产运�
 
 ### ClickBench 1 亿行（43 条查询）
 
-在官方 99,997,497 行 ClickBench 数据集上（`mode="auto"`，未做专项调优，全部 43 条结果与 DuckDB 1.3.0 逐条比对一致），单卡 **AMD MI325X** 在默认 `.tzdb` 列式压缩存储（磁盘仅 **9.31 GB**）下完成全部 43 条查询仅需 **0.155 s**（热查询）与 **7.05 s**（真冷盘 `drop_caches=3`），导入耗时 **14.64 s**，冷启动 **0.328 s**，10 并发持续吞吐 **524.3 QPS**（`0.000` 错误率），同时位列 **ClickBench 综合榜、热查询、冷查询与并发 QPS 四项第一**。热查询单卡速度比 192 核最快引擎（`intent-gizmosql`）**快 3.35×**，比 `Sirius` GH200 **快 6.94×**，比 192 核 ClickHouse **快 10.0×**，比 192 核 DuckDB **快 19.4×**。
+在官方 99,997,497 行 ClickBench 数据集上（`mode="auto"`，未做专项调优，全部 43 条结果与 DuckDB 1.3.0 逐条比对一致），单卡 **AMD MI325X** 在默认 `.tzdb` v2 列式压缩存储（磁盘仅 **7.86 GB**）下完成全部 43 条查询仅需 **0.161 s**（热查询）与 **6.20 s**（真冷盘 `drop_caches=3`），导入耗时 **14.32 s**，冷启动 **0.368 s**，10 并发持续吞吐 **522.8 QPS**（`0.000` 错误率），同时位列 **ClickBench 综合榜（`1.224×` vs 第二名 `1.841×`）、热查询、冷查询与并发 QPS 四项第一**。热查询单卡速度比 192 核最快引擎（`intent-gizmosql`）**快 3.23×**，比 `Sirius` GH200 **快 6.69×**，比 192 核 ClickHouse **快 9.61×**，比 192 核 DuckDB **快 18.7×**。
 
 <div align="center">
 <picture>
@@ -56,7 +56,7 @@ TenzzaDB 通过扩展钩子接入 DuckDB 优化器，在零 LibTorch 生产运�
 
 | 系统 | 硬件配置 | 热查询 (43 条) | 平移几何均值 | 冷查询 (43 条) | 导入耗时 |
 |---|---|---:|---:|---:|---:|
-| **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.155 s** | **3.40 ms** | **7.05 s** | **14.64 s** |
+| **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.161 s** | **3.51 ms** | **6.20 s** | **14.32 s** |
 | **TenzzaDB** | 1× NVIDIA H100 SXM5 80 GB (CUDA 13.0) | **0.223 s** | **4.76 ms** | **25.76 s** | **76.40 s** |
 | intent-gizmosql *(调优榜 #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.519 s | 8.55 ms | 26.40 s | — |
 | elosdb *(未调优榜 #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.584 s | 9.73 ms | 25.75 s | 28 s |
@@ -80,7 +80,7 @@ TenzzaDB 通过扩展钩子接入 DuckDB 优化器，在零 LibTorch 生产运�
 | Apache DataFusion (Parquet) | AWS c8g.metal-48xl (192 vCPU) | 8.497 s | 129.70 ms | 173.66 s | 4 s | 官方榜 |
 | DuckDB (标准云主机) | AWS c6a.4xlarge (16 vCPU) | 25.354 s | 219.11 ms | 115.08 s | 111 s | 官方榜 |
 
-- **旗舰真冷盘原始 JSON**：[MI325X 256 GB (2026-12-14, 9.31 GB `.tzdb`)](benchmarks/clickbench/results/20261214/digitalocean-mi325x-256gb.json) · [H100 80 GB (2026-12-13, 23.77 GB)](benchmarks/clickbench/results/20261213/digitalocean-h100-80gb.json)。
+- **旗舰真冷盘原始 JSON**：[MI325X 256 GB (2026-12-14, 7.86 GB `.tzdb` v2)](benchmarks/clickbench/results/20261214/digitalocean-mi325x-256gb.json) · [H100 80 GB (2026-12-13, 23.77 GB)](benchmarks/clickbench/results/20261213/digitalocean-h100-80gb.json)。
 - `*` RTX 4090 冷查询在 WSL2 温 OS 页缓存下测得（冷/热查询均快于同机 32 核 ClickHouse，热查询快 34.5×）。`†` MI300X 压缩域真冷盘（`drop_caches=3`，同次热查询 `0.283 s`）；`0.158 s` 热查询来自 `2026-12-06` 基线 JSON。
 
 ```bash

@@ -595,6 +595,82 @@ bool TryTlFixedScanReduce(ExecutionContext &ctx, const NativePlan &plan,
                             TraceFixedScanReduce("tl_res_minmax_zonemap", summary.total_rows);
                             return true;
                         }
+                    } else if (res_op == tqex_gpu_store::RES_OP_FILTER_COUNT &&
+                               filtered_count_star_only) {
+                        tqex::RgPredOp rg_op = tqex::RG_PRED_UNKNOWN_KEEP;
+                        if (res_pred == PRED_NE) rg_op = tqex::RG_PRED_NE;
+                        else if (res_pred == PRED_EQ) rg_op = tqex::RG_PRED_EQ;
+                        else if (res_pred == PRED_GT) rg_op = tqex::RG_PRED_GT;
+                        else if (res_pred == PRED_LT) rg_op = tqex::RG_PRED_LT;
+                        tqex::RowGroupCollectionView rg_view;
+                        std::vector<StorageIndex> empty_cols;
+                        uint64_t matched = 0ULL;
+                        uint32_t pruned_rgs = 0u;
+                        if (rg_op != tqex::RG_PRED_UNKNOWN_KEEP &&
+                            rg_view.Init(ctx.client, dt, empty_cols) &&
+                            tqex::RowGroupPruner::ComputeFilteredCountView(
+                                rg_view, si0.GetPrimaryIndex(), t0, rg_op, res_cmp, matched,
+                                pruned_rgs)) {
+                            tqex::AddStorageRgPruned(static_cast<int64_t>(pruned_rgs));
+                            results.assign(plan.aggregates.size(), {});
+                            for (idx_t i = 0; i < plan.aggregates.size(); ++i) {
+                                results[i].value_kind = TQEX_AGGREGATE_VALUE_KIND_INT64;
+                                results[i].int64_value = static_cast<int64_t>(matched);
+                                results[i].is_null = false;
+                            }
+                            TraceFixedScanReduce("tl_res_filter_count_rgstats", total_table_rows);
+                            return true;
+                        }
+                    } else if (res_op == tqex_gpu_store::RES_OP_REDUCE_1COL ||
+                               res_op == tqex_gpu_store::RES_OP_REDUCE_2COL) {
+                        tqex::RowGroupCollectionView rg_view;
+                        std::vector<StorageIndex> empty_cols;
+                        tqex::RowGroupPruner::TableAggSummary s0;
+                        tqex::RowGroupPruner::TableAggSummary s1;
+                        const bool is_2col = (res_op == tqex_gpu_store::RES_OP_REDUCE_2COL);
+                        if (rg_view.Init(ctx.client, dt, empty_cols) &&
+                            tqex::RowGroupPruner::ComputeTableAggSummaryView(
+                                rg_view, si0.GetPrimaryIndex(), t0, s0) &&
+                            s0.valid && s0.has_sum &&
+                            (!is_2col ||
+                             (tqex::RowGroupPruner::ComputeTableAggSummaryView(
+                                  rg_view, si1.GetPrimaryIndex(), t1, s1) &&
+                              s1.valid && s1.has_sum))) {
+                            tqex::AddStorageRgPruned(static_cast<int64_t>(s0.total_rgs));
+                            results.assign(plan.aggregates.size(), {});
+                            for (idx_t i = 0; i < plan.aggregates.size(); ++i) {
+                                const auto &agg = plan.aggregates[i];
+                                auto &out_res = results[i];
+                                const auto k = agg.backend_spec.kind;
+                                if (k == TQEX_AGGREGATE_KIND_COUNT_STAR) {
+                                    out_res.value_kind = TQEX_AGGREGATE_VALUE_KIND_INT64;
+                                    out_res.int64_value = static_cast<int64_t>(s0.total_rows);
+                                    continue;
+                                }
+                                const auto &sm = (agg.backend_spec.input_index == 0) ? s0 : s1;
+                                const int64_t c = static_cast<int64_t>(sm.valid_count);
+                                const __int128 sum128 =
+                                    (static_cast<__int128>(sm.sum_hi) << 64) |
+                                    static_cast<__int128>(sm.sum_lo);
+                                if (k == TQEX_AGGREGATE_KIND_COUNT_VALUE) {
+                                    out_res.value_kind = TQEX_AGGREGATE_VALUE_KIND_INT64;
+                                    out_res.int64_value = c;
+                                } else if (k == TQEX_AGGREGATE_KIND_SUM) {
+                                    out_res.value_kind = TQEX_AGGREGATE_VALUE_KIND_INT128;
+                                    out_res.int128_lower = sm.sum_lo;
+                                    out_res.int128_upper = sm.sum_hi;
+                                    out_res.is_null = (c == 0);
+                                } else if (k == TQEX_AGGREGATE_KIND_AVG) {
+                                    out_res.value_kind = TQEX_AGGREGATE_VALUE_KIND_FLOAT64;
+                                    out_res.double_value =
+                                        c ? (static_cast<double>(sum128) / static_cast<double>(c))
+                                          : 0.0;
+                                    out_res.is_null = (c == 0);
+                                }
+                            }
+                            TraceFixedScanReduce("tl_res_reduce_rgstats", s0.total_rows);
+                            return true;
+                        }
                     }
 
                     const uint64_t th = TqexGpuTableHash(dt);

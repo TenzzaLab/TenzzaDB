@@ -27,6 +27,7 @@ void RegisterTzdbTableFunctions(DatabaseInstance &db);
 TableFunction MakeTzdbScanTableFunction(bool filter_prune = false);
 unique_ptr<FunctionData> MakeTzdbScanBindData(std::shared_ptr<TzdbTableHandle> handle);
 bool IsCompanionFallbackTzdbBindData(const FunctionData *bind_data);
+std::shared_ptr<TzdbTableHandle> GetTzdbHandleFromBindData(const FunctionData *bind_data);
 CopyFunction MakeTzdbCopyFunction();
 
 } // namespace tqex

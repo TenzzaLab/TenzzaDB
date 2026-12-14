@@ -99,30 +99,8 @@ static bool UploadTzdbFixedColumnUnlocked(const TzdbTableHandle &tz,
     std::vector<TzdbFixedDecodeChunkDesc> descs(num_rgs);
     bool any_null = false;
     for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
-        const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
-        TzdbFixedDecodeChunkDesc &d = descs[rg];
-        std::memset(&d, 0, sizeof(d));
-        d.src_offset = 0ULL;
-        d.dst_row_offset = cd.row_start;
-        d.row_count = cd.row_count;
-        d.compressed_bytes = cd.compressed_bytes;
-        d.uncompressed_bytes = cd.uncompressed_bytes;
-        d.elem_bytes = sc.type_width;
-        d.inner_codec = cd.inner_codec;
-        d.outer_codec = cd.outer_codec;
-        d.validity_mode = cd.validity_mode;
-        if (cd.zone_map.has_min_max != 0u && cd.zone_map.is_floating == 0u &&
-            cd.validity_mode != TZDB_VAL_ALL_NULL) {
-            const bool u64_ovf =
-                (cd.zone_map.is_unsigned != 0u && sc.type_width == 8u &&
-                 (static_cast<uint64_t>(cd.zone_map.max_i64) >> 63u) != 0ULL);
-            if (!u64_ovf && cd.zone_map.min_i64 <= cd.zone_map.max_i64) {
-                d.has_minmax = 1u;
-                d.min_val = cd.zone_map.min_i64;
-                d.max_val = cd.zone_map.max_i64;
-            }
-        }
-        if (cd.validity_mode != TZDB_VAL_ALL_VALID) {
+        tz.FillGpuFixedChunkDesc(cidx, rg, descs[rg], false);
+        if (descs[rg].validity_mode != TZDB_VAL_ALL_VALID) {
             any_null = true;
         }
     }
@@ -917,24 +895,16 @@ bool EnsureGpuSparseRgFixed(ClientContext &ctx, const tqex::RowGroupCollectionVi
     const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0u};
     for (size_t i = 0; i < missing_rgs.size(); ++i) {
         const tqex::RowGroupInfo &rg = missing_rgs[i];
-        const TzdbChunkDesc &cd = tz.chunk(cidx, rg.rg_idx);
         TzdbFixedDecodeChunkDesc desc;
-        std::memset(&desc, 0, sizeof(desc));
-        desc.src_offset = 0ULL;
-        desc.dst_row_offset = 0ULL;
-        desc.row_count = cd.row_count;
+        tz.FillGpuFixedChunkDesc(cidx, rg.rg_idx, desc, true);
         desc.compressed_bytes = chunk_cbytes[i];
-        desc.uncompressed_bytes = cd.uncompressed_bytes;
-        desc.elem_bytes = sc.type_width;
-        desc.inner_codec = cd.inner_codec;
         desc.outer_codec = chunk_codecs[i];
-        desc.validity_mode = cd.validity_mode;
         const uint8_t *rg_src =
             (chunk_cbytes[i] > 0u) ? (raw_buf.data() + chunk_offs[i]) : nullptr;
         const int rc = store->upload_tzdb_fixed_sparse_rg(
             key, rg.rg_idx, rg.row_start, rg.row_count, &desc, rg_src,
             static_cast<size_t>(chunk_cbytes[i]),
-            (cd.validity_mode != TZDB_VAL_ALL_VALID) ? 1 : 0,
+            (desc.validity_mode != TZDB_VAL_ALL_VALID) ? 1 : 0,
             static_cast<int32_t>(sc.logical_type));
         if (rc != 0) {
             return false;

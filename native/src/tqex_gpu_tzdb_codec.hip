@@ -2294,8 +2294,8 @@ __global__ void DecodeFixedDictBpKernel(const uint8_t *dict_vals, uint32_t num_d
 
 __global__ void DecodeFixedByteSplitKernel(const uint8_t *planes, uint32_t row_count,
                                            uint32_t elem_bytes, uint32_t active_bytes,
-                                           uint64_t base_val, uint8_t *dst_vals,
-                                           uint64_t dst_row_offset) {
+                                           uint64_t base_val, uint64_t scale_factor,
+                                           uint8_t *dst_vals, uint64_t dst_row_offset) {
     const uint32_t r =
         static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
     if (r >= row_count) return;
@@ -2313,7 +2313,7 @@ __global__ void DecodeFixedByteSplitKernel(const uint8_t *planes, uint32_t row_c
     for (uint32_t b = 0u; b < active_bytes; ++b) {
         delta |= static_cast<uint64_t>(planes[static_cast<size_t>(b) * row_count + r]) << (b * 8u);
     }
-    const uint64_t val = base_val + delta;
+    const uint64_t val = base_val + delta * scale_factor;
     __builtin_memcpy(dst, &val, elem_bytes);
 }
 
@@ -2336,11 +2336,12 @@ __global__ void UnpackZigZagDeltaByteSplitKernel(const uint8_t *planes, uint32_t
 
 __global__ void FinalizeZigZagDeltaKernel(const uint64_t *prefix_deltas, uint32_t row_count,
                                           uint32_t elem_bytes, uint64_t first_val,
-                                          uint8_t *dst_vals, uint64_t dst_row_offset) {
+                                          uint64_t scale_factor, uint8_t *dst_vals,
+                                          uint64_t dst_row_offset) {
     const uint32_t r =
         static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
     if (r >= row_count) return;
-    const uint64_t val = first_val + prefix_deltas[r];
+    const uint64_t val = first_val + prefix_deltas[r] * scale_factor;
     uint8_t *dst = dst_vals + (dst_row_offset + static_cast<uint64_t>(r)) * elem_bytes;
     __builtin_memcpy(dst, &val, elem_bytes);
 }
@@ -4946,6 +4947,10 @@ extern "C" int32_t tqex_gpu_tzdb_decode_fixed_batch_v1(const TzdbFixedDecodeChun
                 sizeof(hdr) + planes_bytes + vbytes > in_len) {
                 return TQEX_CODEC_ERR_CORRUPT_INPUT;
             }
+            const uint64_t scale_factor =
+                ((hdr.flags & TZDB_BS_FLAG_SCALED) != 0u && hdr.scale_factor > 1ULL)
+                    ? hdr.scale_factor
+                    : 1ULL;
             if ((hdr.flags & TZDB_BS_FLAG_ZIGZAG_DELTA) != 0u) {
                 if (c.elem_bytes > 8u) return TQEX_CODEC_ERR_CORRUPT_INPUT;
                 if (!ws.d_tmp_u64_a.Ensure(c.row_count) || !ws.d_tmp_u64_b.Ensure(c.row_count)) {
@@ -4960,12 +4965,12 @@ extern "C" int32_t tqex_gpu_tzdb_decode_fixed_batch_v1(const TzdbFixedDecodeChun
                     return TQEX_CODEC_ERR_DEVICE;
                 }
                 FinalizeZigZagDeltaKernel<<<blocks, kBlockThreads, 0, stream>>>(
-                    ws.d_tmp_u64_b.ptr, c.row_count, c.elem_bytes, hdr.base_val, d_dst_vals,
-                    c.dst_row_offset);
+                    ws.d_tmp_u64_b.ptr, c.row_count, c.elem_bytes, hdr.base_val, scale_factor,
+                    d_dst_vals, c.dst_row_offset);
             } else {
                 DecodeFixedByteSplitKernel<<<blocks, kBlockThreads, 0, stream>>>(
                     d_in + sizeof(hdr), c.row_count, c.elem_bytes, hdr.active_bytes, hdr.base_val,
-                    d_dst_vals, c.dst_row_offset);
+                    scale_factor, d_dst_vals, c.dst_row_offset);
             }
         } else if (c.inner_codec == TZDB_INNER_DICT_BYTE_SPLIT) {
             TzdbInnerDictBsHeader hdr{};
@@ -5191,18 +5196,33 @@ extern "C" int32_t tqex_gpu_tzdb_decode_varchar_batch_v1(const TzdbVarcharDecode
             }
             std::memcpy(&vplans[i].sub_hdr, h_hdr, sizeof(TzdbInnerVarcharDictSubstreamHeader));
             const auto &sh = vplans[i].sub_hdr;
-            const uint32_t exp_ends_bytes =
-                (sh.ends_mode == 1u) ? (sh.dict_entries * 2u) : (sh.dict_entries * 4u);
-            const uint64_t ends_padded = tzdb_align_up_u64(sh.ends_bytes, 8u);
-            const uint64_t bytes_padded = tzdb_align_up_u64(sh.total_dict_bytes, 8u);
             const uint64_t codes_bytes =
                 static_cast<uint64_t>(sh.code_bytes) * static_cast<uint64_t>(c.row_count);
             if (sh.num_rows != c.row_count || sh.dict_entries == 0u ||
-                (sh.code_bytes < 1u || sh.code_bytes > 3u) ||
-                (sh.ends_mode != 0u && sh.ends_mode != 1u) ||
-                sh.ends_bytes != exp_ends_bytes ||
-                sizeof(sh) + ends_padded + bytes_padded + codes_bytes > in_len) {
+                (sh.code_bytes < 1u || sh.code_bytes > 3u)) {
                 return TQEX_CODEC_ERR_CORRUPT_INPUT;
+            }
+            if (sh.ends_mode == 2u) {
+                const uint32_t ng =
+                    (sh.dict_entries + TZDB_FC_RESTART_INTERVAL - 1u) / TZDB_FC_RESTART_INTERVAL;
+                const uint32_t exp_ends_bytes = ng * 8u;
+                const uint64_t ends_padded = tzdb_align_up_u64(sh.ends_bytes, 8u);
+                const uint64_t fc_padded = tzdb_align_up_u64(sh.fc_stream_bytes, 8u);
+                if (sh.bytes_backwards != 2u || sh.ends_bytes != exp_ends_bytes ||
+                    sizeof(sh) + ends_padded + fc_padded + codes_bytes > in_len) {
+                    return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                }
+                vplans[i].num_groups = ng;
+            } else {
+                const uint32_t exp_ends_bytes =
+                    (sh.ends_mode == 1u) ? (sh.dict_entries * 2u) : (sh.dict_entries * 4u);
+                const uint64_t ends_padded = tzdb_align_up_u64(sh.ends_bytes, 8u);
+                const uint64_t bytes_padded = tzdb_align_up_u64(sh.total_dict_bytes, 8u);
+                if ((sh.ends_mode != 0u && sh.ends_mode != 1u) ||
+                    sh.ends_bytes != exp_ends_bytes ||
+                    sizeof(sh) + ends_padded + bytes_padded + codes_bytes > in_len) {
+                    return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                }
             }
             meta.dict_entries = sh.dict_entries;
             meta.empty_code = sh.empty_code;
@@ -5360,57 +5380,82 @@ extern "C" int32_t tqex_gpu_tzdb_decode_varchar_batch_v1(const TzdbVarcharDecode
         } else if (c.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
             const auto &sh = vplans[i].sub_hdr;
             const size_t off_ends = sizeof(sh);
-            const size_t off_bytes = off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
-            const size_t off_codes = off_bytes + tzdb_align_up_u64(sh.total_dict_bytes, 8u);
+            if (sh.ends_mode == 2u) {
+                const uint32_t ng = vplans[i].num_groups;
+                const size_t off_ro = off_ends;
+                const size_t off_roo = off_ro + static_cast<size_t>(ng) * 4u;
+                const size_t off_fc = off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
+                const size_t off_codes = off_fc + tzdb_align_up_u64(sh.fc_stream_bytes, 8u);
 
-            if (sh.ends_mode == 0u) {
-                if (hipMemcpyAsync(rg_ends, d_in + off_ends,
-                                   static_cast<size_t>(sh.dict_entries) * sizeof(uint32_t),
-                                   hipMemcpyDeviceToDevice, stream) != hipSuccess) {
-                    (void)hipGetLastError();
-                    return TQEX_CODEC_ERR_DEVICE;
+                const uint32_t gblocks = (ng + kBlockThreads - 1u) / kBlockThreads;
+                DecodeVarcharFcDictGroupsKernel<<<gblocks, kBlockThreads, 0, stream>>>(
+                    d_in + off_fc, sh.fc_stream_bytes,
+                    reinterpret_cast<const uint32_t *>(d_in + off_ro),
+                    reinterpret_cast<const uint32_t *>(d_in + off_roo), sh.dict_entries,
+                    sh.total_dict_bytes, ng, TZDB_FC_RESTART_INTERVAL, rg_bytes, rg_ends, rg_hash,
+                    rg_len, ws.d_err.ptr);
+
+                if (c.row_count > 0u) {
+                    const uint32_t rblocks = (c.row_count + kBlockThreads - 1u) / kBlockThreads;
+                    DecodeVarcharByteSplitCodesKernel<<<rblocks, kBlockThreads, 0, stream>>>(
+                        d_in + off_codes, c.row_count, sh.code_bytes, sh.dict_entries, rg_codes,
+                        rg_weights, ws.d_err.ptr);
                 }
             } else {
-                if (!ws.d_tmp_u32_a.Ensure(sh.dict_entries)) return TQEX_CODEC_ERR_DEVICE;
-                const uint32_t eblocks = (sh.dict_entries + kBlockThreads - 1u) / kBlockThreads;
-                ExpandU16LensToU32Kernel<<<eblocks, kBlockThreads, 0, stream>>>(
-                    reinterpret_cast<const uint16_t *>(d_in + off_ends), sh.dict_entries,
-                    ws.d_tmp_u32_a.ptr);
-                if (hipGetLastError() != hipSuccess ||
-                    !RunGpuInclusiveScanAsync<uint32_t>(ws.d_tmp_u32_a.ptr, rg_ends,
-                                                        sh.dict_entries, ws.d_scan_u32, stream)) {
-                    (void)hipGetLastError();
-                    return TQEX_CODEC_ERR_DEVICE;
-                }
-            }
+                const size_t off_bytes = off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
+                const size_t off_codes = off_bytes + tzdb_align_up_u64(sh.total_dict_bytes, 8u);
 
-            if (sh.total_dict_bytes > 0u) {
-                if (sh.bytes_backwards != 0u) {
-                    if (hipMemcpyAsync(rg_bytes, d_in + off_bytes, sh.total_dict_bytes,
+                if (sh.ends_mode == 0u) {
+                    if (hipMemcpyAsync(rg_ends, d_in + off_ends,
+                                       static_cast<size_t>(sh.dict_entries) * sizeof(uint32_t),
                                        hipMemcpyDeviceToDevice, stream) != hipSuccess) {
                         (void)hipGetLastError();
                         return TQEX_CODEC_ERR_DEVICE;
                     }
                 } else {
+                    if (!ws.d_tmp_u32_a.Ensure(sh.dict_entries)) return TQEX_CODEC_ERR_DEVICE;
                     const uint32_t eblocks = (sh.dict_entries + kBlockThreads - 1u) / kBlockThreads;
-                    ReverseForwardDictBytesKernel<<<eblocks, kBlockThreads, 0, stream>>>(
-                        d_in + off_bytes, rg_ends, sh.dict_entries, sh.total_dict_bytes, rg_bytes,
+                    ExpandU16LensToU32Kernel<<<eblocks, kBlockThreads, 0, stream>>>(
+                        reinterpret_cast<const uint16_t *>(d_in + off_ends), sh.dict_entries,
+                        ws.d_tmp_u32_a.ptr);
+                    if (hipGetLastError() != hipSuccess ||
+                        !RunGpuInclusiveScanAsync<uint32_t>(ws.d_tmp_u32_a.ptr, rg_ends,
+                                                            sh.dict_entries, ws.d_scan_u32,
+                                                            stream)) {
+                        (void)hipGetLastError();
+                        return TQEX_CODEC_ERR_DEVICE;
+                    }
+                }
+
+                if (sh.total_dict_bytes > 0u) {
+                    if (sh.bytes_backwards != 0u) {
+                        if (hipMemcpyAsync(rg_bytes, d_in + off_bytes, sh.total_dict_bytes,
+                                           hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+                            (void)hipGetLastError();
+                            return TQEX_CODEC_ERR_DEVICE;
+                        }
+                    } else {
+                        const uint32_t eblocks =
+                            (sh.dict_entries + kBlockThreads - 1u) / kBlockThreads;
+                        ReverseForwardDictBytesKernel<<<eblocks, kBlockThreads, 0, stream>>>(
+                            d_in + off_bytes, rg_ends, sh.dict_entries, sh.total_dict_bytes,
+                            rg_bytes, ws.d_err.ptr);
+                    }
+                }
+
+                if (rg_hash || rg_len) {
+                    const uint32_t eblocks = (sh.dict_entries + kBlockThreads - 1u) / kBlockThreads;
+                    HashLocalDictEntriesKernel<<<eblocks, kBlockThreads, 0, stream>>>(
+                        rg_bytes, rg_ends, sh.dict_entries, sh.total_dict_bytes, rg_hash, rg_len,
                         ws.d_err.ptr);
                 }
-            }
 
-            if (rg_hash || rg_len) {
-                const uint32_t eblocks = (sh.dict_entries + kBlockThreads - 1u) / kBlockThreads;
-                HashLocalDictEntriesKernel<<<eblocks, kBlockThreads, 0, stream>>>(
-                    rg_bytes, rg_ends, sh.dict_entries, sh.total_dict_bytes, rg_hash, rg_len,
-                    ws.d_err.ptr);
-            }
-
-            if (c.row_count > 0u) {
-                const uint32_t rblocks = (c.row_count + kBlockThreads - 1u) / kBlockThreads;
-                DecodeVarcharByteSplitCodesKernel<<<rblocks, kBlockThreads, 0, stream>>>(
-                    d_in + off_codes, c.row_count, sh.code_bytes, sh.dict_entries, rg_codes,
-                    rg_weights, ws.d_err.ptr);
+                if (c.row_count > 0u) {
+                    const uint32_t rblocks = (c.row_count + kBlockThreads - 1u) / kBlockThreads;
+                    DecodeVarcharByteSplitCodesKernel<<<rblocks, kBlockThreads, 0, stream>>>(
+                        d_in + off_codes, c.row_count, sh.code_bytes, sh.dict_entries, rg_codes,
+                        rg_weights, ws.d_err.ptr);
+                }
             }
         }
     }
@@ -5731,6 +5776,9 @@ extern "C" int32_t tqex_cpu_tzdb_decode_fixed_chunk_v1(const TzdbFixedDecodeChun
             return TQEX_CODEC_ERR_CORRUPT_INPUT;
         }
         const uint8_t *planes = in + sizeof(hdr);
+        const uint64_t scale_factor =
+            ((hdr.flags & TZDB_BS_FLAG_SCALED) != 0u && hdr.scale_factor > 1ULL) ? hdr.scale_factor
+                                                                                : 1ULL;
         if ((hdr.flags & TZDB_BS_FLAG_ZIGZAG_DELTA) != 0u) {
             if (eb > 8u) return TQEX_CODEC_ERR_CORRUPT_INPUT;
             uint64_t acc = hdr.base_val;
@@ -5742,7 +5790,7 @@ extern "C" int32_t tqex_cpu_tzdb_decode_fixed_chunk_v1(const TzdbFixedDecodeChun
                           << (b * 8u);
                 }
                 const uint64_t sdelta = (zz >> 1u) ^ (0ULL - (zz & 1ULL));
-                acc += sdelta;
+                acc += sdelta * scale_factor;
                 std::memcpy(out + static_cast<size_t>(r) * eb, &acc, eb);
             }
         } else if (eb == 16u) {
@@ -5761,7 +5809,7 @@ extern "C" int32_t tqex_cpu_tzdb_decode_fixed_chunk_v1(const TzdbFixedDecodeChun
                                  planes[static_cast<size_t>(b) * desc->row_count + r])
                              << (b * 8u);
                 }
-                const uint64_t val = hdr.base_val + delta;
+                const uint64_t val = hdr.base_val + delta * scale_factor;
                 std::memcpy(out + static_cast<size_t>(r) * eb, &val, eb);
             }
         }
@@ -5985,33 +6033,99 @@ extern "C" int32_t tqex_cpu_tzdb_decode_varchar_chunk_v1(const TzdbVarcharDecode
         }
         TzdbInnerVarcharDictSubstreamHeader sh{};
         std::memcpy(&sh, in, sizeof(sh));
-        const uint32_t exp_ends_bytes =
-            (sh.ends_mode == 1u) ? (sh.dict_entries * 2u) : (sh.dict_entries * 4u);
-        const size_t off_ends = sizeof(sh);
-        const size_t off_bytes = off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
-        const size_t off_codes = off_bytes + tzdb_align_up_u64(sh.total_dict_bytes, 8u);
         const uint64_t codes_bytes =
             static_cast<uint64_t>(sh.code_bytes) * static_cast<uint64_t>(desc->row_count);
         if (sh.num_rows != desc->row_count || sh.dict_entries == 0u ||
-            (sh.code_bytes < 1u || sh.code_bytes > 3u) ||
-            (sh.ends_mode != 0u && sh.ends_mode != 1u) || sh.ends_bytes != exp_ends_bytes ||
-            off_codes + codes_bytes > in_len) {
+            (sh.code_bytes < 1u || sh.code_bytes > 3u)) {
             return TQEX_CODEC_ERR_CORRUPT_INPUT;
         }
 
+        const size_t off_ends = sizeof(sh);
         std::vector<uint32_t> dict_ends(sh.dict_entries, 0u);
-        if (sh.ends_mode == 0u) {
-            std::memcpy(dict_ends.data(), in + off_ends,
-                        static_cast<size_t>(sh.dict_entries) * sizeof(uint32_t));
-        } else {
-            uint32_t acc = 0u;
-            for (uint32_t e = 0u; e < sh.dict_entries; ++e) {
-                const uint32_t ln = static_cast<uint32_t>(
-                    CpuReadU16Le(in + off_ends + static_cast<size_t>(e) * 2u));
-                if (ln > sh.total_dict_bytes - acc) return TQEX_CODEC_ERR_CORRUPT_INPUT;
-                acc += ln;
-                dict_ends[e] = acc;
+        std::vector<uint8_t> fc_dict_buf;
+        const uint8_t *db = nullptr;
+        const uint8_t *cp = nullptr;
+        bool is_backwards = (sh.bytes_backwards != 0u);
+
+        if (sh.ends_mode == 2u) {
+            const uint32_t ng =
+                (sh.dict_entries + TZDB_FC_RESTART_INTERVAL - 1u) / TZDB_FC_RESTART_INTERVAL;
+            const uint32_t exp_ends_bytes = ng * 8u;
+            const size_t off_ro = off_ends;
+            const size_t off_roo = off_ro + static_cast<size_t>(ng) * 4u;
+            const size_t off_fc = off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
+            const size_t off_codes = off_fc + tzdb_align_up_u64(sh.fc_stream_bytes, 8u);
+            if (sh.bytes_backwards != 2u || sh.ends_bytes != exp_ends_bytes ||
+                off_codes + codes_bytes > in_len) {
+                return TQEX_CODEC_ERR_CORRUPT_INPUT;
             }
+            fc_dict_buf.resize(sh.total_dict_bytes);
+            const uint8_t *fc = in + off_fc;
+            for (uint32_t g = 0u; g < ng; ++g) {
+                const uint32_t e_begin = g * TZDB_FC_RESTART_INTERVAL;
+                const uint32_t e_end =
+                    std::min<uint32_t>(e_begin + TZDB_FC_RESTART_INTERVAL, sh.dict_entries);
+                uint32_t fpos = tzdb_read_u32_le(in + off_ro + static_cast<size_t>(g) * 4u);
+                uint32_t opos = tzdb_read_u32_le(in + off_roo + static_cast<size_t>(g) * 4u);
+                if (fpos > sh.fc_stream_bytes || opos > sh.total_dict_bytes) {
+                    return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                }
+                uint32_t prev_off = 0u;
+                uint32_t prev_len = 0u;
+                for (uint32_t e = e_begin; e < e_end; ++e) {
+                    if (fpos + 2u > sh.fc_stream_bytes) return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    const uint32_t lcp = fc[fpos++];
+                    uint32_t slen = fc[fpos++];
+                    if (slen == 255u) {
+                        if (fpos + 4u > sh.fc_stream_bytes) return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                        slen = tzdb_read_u32_le(fc + fpos);
+                        fpos += 4u;
+                    }
+                    if (lcp > prev_len || slen > sh.fc_stream_bytes - fpos) {
+                        return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    }
+                    const uint32_t flen = lcp + slen;
+                    if (flen > sh.total_dict_bytes - opos) return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    if (lcp > 0u) {
+                        std::memcpy(fc_dict_buf.data() + opos, fc_dict_buf.data() + prev_off, lcp);
+                    }
+                    if (slen > 0u) {
+                        std::memcpy(fc_dict_buf.data() + opos + lcp, fc + fpos, slen);
+                    }
+                    prev_off = opos;
+                    prev_len = flen;
+                    fpos += slen;
+                    opos += flen;
+                    dict_ends[e] = opos;
+                }
+            }
+            db = fc_dict_buf.empty() ? nullptr : fc_dict_buf.data();
+            cp = in + off_codes;
+            is_backwards = false;
+        } else {
+            const uint32_t exp_ends_bytes =
+                (sh.ends_mode == 1u) ? (sh.dict_entries * 2u) : (sh.dict_entries * 4u);
+            const size_t off_bytes = off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
+            const size_t off_codes = off_bytes + tzdb_align_up_u64(sh.total_dict_bytes, 8u);
+            if ((sh.ends_mode != 0u && sh.ends_mode != 1u) || sh.ends_bytes != exp_ends_bytes ||
+                off_codes + codes_bytes > in_len) {
+                return TQEX_CODEC_ERR_CORRUPT_INPUT;
+            }
+            if (sh.ends_mode == 0u) {
+                std::memcpy(dict_ends.data(), in + off_ends,
+                            static_cast<size_t>(sh.dict_entries) * sizeof(uint32_t));
+            } else {
+                uint32_t acc = 0u;
+                for (uint32_t e = 0u; e < sh.dict_entries; ++e) {
+                    const uint32_t ln = static_cast<uint32_t>(
+                        CpuReadU16Le(in + off_ends + static_cast<size_t>(e) * 2u));
+                    if (ln > sh.total_dict_bytes - acc) return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    acc += ln;
+                    dict_ends[e] = acc;
+                }
+            }
+            db = in + off_bytes;
+            cp = in + off_codes;
         }
         if (dict_ends[0] != 0u) return TQEX_CODEC_ERR_CORRUPT_INPUT;
         for (uint32_t e = 1u; e < sh.dict_entries; ++e) {
@@ -6020,8 +6134,6 @@ extern "C" int32_t tqex_cpu_tzdb_decode_varchar_chunk_v1(const TzdbVarcharDecode
             }
         }
 
-        const uint8_t *db = in + off_bytes;
-        const uint8_t *cp = in + off_codes;
         auto read_code = [&](uint32_t r) -> uint32_t {
             uint32_t c = static_cast<uint32_t>(cp[r]);
             if (sh.code_bytes >= 2u) {
@@ -6059,7 +6171,7 @@ extern "C" int32_t tqex_cpu_tzdb_decode_varchar_chunk_v1(const TzdbVarcharDecode
                 const uint32_t dlen = e1 - e0;
                 if (dlen > 0u) {
                     const uint8_t *sp =
-                        (sh.bytes_backwards != 0u) ? (db + (sh.total_dict_bytes - e1)) : (db + e0);
+                        is_backwards ? (db + (sh.total_dict_bytes - e1)) : (db + e0);
                     std::memcpy(dst_bytes + pos, sp, dlen);
                     pos += dlen;
                 }

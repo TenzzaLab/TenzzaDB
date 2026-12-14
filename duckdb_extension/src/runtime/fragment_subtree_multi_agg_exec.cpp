@@ -261,30 +261,8 @@ bool EnsureSubtreeColumnsLoaded(ClientContext &ctx, DuckTableEntry &dt,
                     std::vector<TzdbFixedDecodeChunkDesc> descs(num_rgs);
                     bool any_null = false;
                     for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
-                        const TzdbChunkDesc &cd = tz->chunk(cidx, rg);
-                        TzdbFixedDecodeChunkDesc &d = descs[rg];
-                        std::memset(&d, 0, sizeof(d));
-                        d.src_offset = 0ULL;
-                        d.dst_row_offset = cd.row_start;
-                        d.row_count = cd.row_count;
-                        d.compressed_bytes = cd.compressed_bytes;
-                        d.uncompressed_bytes = cd.uncompressed_bytes;
-                        d.elem_bytes = sc.type_width;
-                        d.inner_codec = cd.inner_codec;
-                        d.outer_codec = cd.outer_codec;
-                        d.validity_mode = cd.validity_mode;
-                        if (cd.zone_map.has_min_max != 0u && cd.zone_map.is_floating == 0u &&
-                            cd.validity_mode != TZDB_VAL_ALL_NULL) {
-                            const bool u64_ovf =
-                                (cd.zone_map.is_unsigned != 0u && sc.type_width == 8u &&
-                                 (static_cast<uint64_t>(cd.zone_map.max_i64) >> 63u) != 0ULL);
-                            if (!u64_ovf && cd.zone_map.min_i64 <= cd.zone_map.max_i64) {
-                                d.has_minmax = 1u;
-                                d.min_val = cd.zone_map.min_i64;
-                                d.max_val = cd.zone_map.max_i64;
-                            }
-                        }
-                        if (cd.validity_mode != TZDB_VAL_ALL_VALID) any_null = true;
+                        tz->FillGpuFixedChunkDesc(cidx, rg, descs[rg], false);
+                        if (descs[rg].validity_mode != TZDB_VAL_ALL_VALID) any_null = true;
                     }
                     const ColKey key = {th, total_rows, cidx, 0u};
                     int up_rc = -1;

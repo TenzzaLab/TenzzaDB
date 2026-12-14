@@ -5205,7 +5205,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
     }
 
     tqex_fast_pool::PinnedSlotLease slot =
-        tqex_fast_pool::AcquirePinnedSlot(tqex_fast_pool::kPinnedSlotBytes, true);
+        tqex_fast_pool::AcquirePinnedSlot(tqex_fast_pool::DefaultPinnedSlotBytes(), true);
     if (!slot.valid) return nullptr;
 
     bool any_wave_work = !dec_items.empty() || (total_rle_reserved > 0u);
@@ -5226,9 +5226,10 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             }
         }
 
-        // Partition chunks into <= 15 MiB waves so two 16 MiB ring slots fit inside the pre-warmed
-        // 32 MiB PinnedSlotLease with zero per-column hipHostMalloc/hipHostFree overhead!
-        constexpr size_t kMaxWaveBytes = 15ULL << 20;
+        // Partition chunks into waves matching half of the pre-warmed PinnedSlotLease
+        // (30 MiB waves on >= 64 GiB GPUs with 64 MiB slots, 15 MiB waves on 32 MiB slots).
+        const size_t kMaxWaveBytes =
+            (slot.bytes >= (64ULL << 20)) ? (30ULL << 20) : (15ULL << 20);
         struct WaveRange {
             uint32_t c0;
             uint32_t c1;

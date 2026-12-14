@@ -767,32 +767,48 @@ void ScanTzdbFunction(ClientContext &context, TableFunctionInput &input, DataChu
                 const TzdbColSchema &sc = handle.col_schema(col_idx);
                 const TzdbChunkDesc &cd = handle.chunk(col_idx, rg);
 
-                std::vector<uint8_t> comp_buf;
-                std::vector<uint64_t> comp_offs;
-                std::string err;
-                if (!handle.ReadColumnChunks(col_idx, &rg, 1u, comp_buf, comp_offs, err)) {
-                    throw IOException("tqex_scan_tzdb read failed: %s", err.c_str());
-                }
-
                 DecodedRgColBuf &dbuf = lstate.decoded_cols[i];
                 dbuf.is_varchar = (sc.logical_type == TZDB_TYPE_VARCHAR);
-                const uint8_t *src =
-                    (cd.compressed_bytes > 0u) ? (comp_buf.data() + comp_offs[0]) : nullptr;
+                std::string err;
 
-                if (!dbuf.is_varchar) {
+                if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA) {
                     dbuf.fixed_vals.resize(static_cast<size_t>(cd.row_count) * sc.type_width);
                     dbuf.valid_bits.resize((cd.row_count + 63u) / 64u, 0ULL);
-                    if (!DecodeTzdbFixedChunkCpu(
-                            cd, sc, src, dbuf.fixed_vals.data(),
+                    if (!handle.DecodeFixedRgCpu(
+                            col_idx, rg, dbuf.fixed_vals.data(),
                             dbuf.valid_bits.empty() ? nullptr : dbuf.valid_bits.data(), err)) {
-                        throw InvalidInputException("tqex_scan_tzdb decode failed: %s",
+                        throw InvalidInputException("tqex_scan_tzdb ref decode failed: %s",
+                                                    err.c_str());
+                    }
+                } else if (cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
+                    if (!handle.DecodeVarcharRgCpu(col_idx, rg, dbuf.str_offs, dbuf.str_bytes,
+                                                   dbuf.valid_bits, err)) {
+                        throw InvalidInputException("tqex_scan_tzdb ref decode failed: %s",
                                                     err.c_str());
                     }
                 } else {
-                    if (!DecodeTzdbVarcharChunkCpu(cd, src, dbuf.str_offs, dbuf.str_bytes,
-                                                   dbuf.valid_bits, err)) {
-                        throw InvalidInputException("tqex_scan_tzdb decode failed: %s",
-                                                    err.c_str());
+                    std::vector<uint8_t> comp_buf;
+                    std::vector<uint64_t> comp_offs;
+                    if (!handle.ReadColumnChunks(col_idx, &rg, 1u, comp_buf, comp_offs, err)) {
+                        throw IOException("tqex_scan_tzdb read failed: %s", err.c_str());
+                    }
+                    const uint8_t *src =
+                        (cd.compressed_bytes > 0u) ? (comp_buf.data() + comp_offs[0]) : nullptr;
+                    if (!dbuf.is_varchar) {
+                        dbuf.fixed_vals.resize(static_cast<size_t>(cd.row_count) * sc.type_width);
+                        dbuf.valid_bits.resize((cd.row_count + 63u) / 64u, 0ULL);
+                        if (!DecodeTzdbFixedChunkCpu(
+                                cd, sc, src, dbuf.fixed_vals.data(),
+                                dbuf.valid_bits.empty() ? nullptr : dbuf.valid_bits.data(), err)) {
+                            throw InvalidInputException("tqex_scan_tzdb decode failed: %s",
+                                                        err.c_str());
+                        }
+                    } else {
+                        if (!DecodeTzdbVarcharChunkCpu(cd, src, dbuf.str_offs, dbuf.str_bytes,
+                                                       dbuf.valid_bits, err)) {
+                            throw InvalidInputException("tqex_scan_tzdb decode failed: %s",
+                                                        err.c_str());
+                        }
                     }
                 }
                 ++segs_loaded;
@@ -1627,6 +1643,12 @@ bool IsCompanionFallbackTzdbBindData(const FunctionData *bind_data) {
     if (!bind_data) return false;
     const auto *sb = dynamic_cast<const ScanTzdbBindData *>(bind_data);
     return sb != nullptr && sb->is_companion_fallback;
+}
+
+std::shared_ptr<TzdbTableHandle> GetTzdbHandleFromBindData(const FunctionData *bind_data) {
+    if (!bind_data) return std::shared_ptr<TzdbTableHandle>();
+    const auto *sb = dynamic_cast<const ScanTzdbBindData *>(bind_data);
+    return sb ? sb->handle : std::shared_ptr<TzdbTableHandle>();
 }
 
 void RegisterTzdbTableFunctions(const Connection &connection) {

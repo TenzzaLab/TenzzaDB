@@ -5,10 +5,19 @@
 // Strict -std=c++11.
 
 #include "runtime/exec_agg_join_sort_tcr.hpp"
+#include "runtime/legacy_scans/gpu_column_store_loader_internal.hpp"
 #include "runtime/tcr_column_bridge.hpp"
 #include "runtime/tcr_expr_eval.hpp"
 #include "runtime/tcr_fragment_executor.hpp"
 #include "runtime/tcr_primitives_api.hpp"
+#include "storage/tzdb_store.hpp"
+#include "storage/tzdb_table_function.hpp"
+#include "tqex/execution/duckdb_storage_stats.hpp"
+#include "tqex/execution/row_group_pruner.hpp"
+#include "tqex_tcr_fused_c_api.h"
+
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/function/table/table_scan.hpp"
 
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/exception.hpp"
@@ -583,7 +592,101 @@ TcrDeviceTable ExecuteProjectionNode(TcrExecRuntimeState &state, const TcrExecNo
 // Grouped / Ungrouped Aggregation (A0..A8) & GPU Deduplication
 // ============================================================================
 
+bool TryTzdbMetadataCountStar(TcrExecRuntimeState &state, const TcrExecNode &node,
+                              TcrDeviceTable &out_table) {
+    if (!node.groups.empty() || node.expressions.size() != 1u || node.children.size() != 1u ||
+        !node.children[0]) {
+        return false;
+    }
+    if (node.expressions[0]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+        return false;
+    }
+    const BoundAggregateExpression &agg = node.expressions[0]->Cast<BoundAggregateExpression>();
+    const std::string lname = StringUtil::Lower(agg.function.name);
+    if (agg.IsDistinct() || agg.filter || (agg.order_bys && !agg.order_bys->orders.empty()) ||
+        !(lname == "count_star" || (lname == "count" && agg.children.empty())) ||
+        agg.return_type.id() != LogicalTypeId::BIGINT) {
+        return false;
+    }
+
+    const TcrExecNode &scan_node = *node.children[0];
+    if (scan_node.kind != TcrExecNodeKind::SEQ_SCAN || !scan_node.bind_data ||
+        !scan_node.expressions.empty()) {
+        return false;
+    }
+
+    std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(scan_node.bind_data.get());
+    if (!tz && scan_node.table_function.name == "seq_scan") {
+        auto &bind = scan_node.bind_data->Cast<TableScanBindData>();
+        if (bind.table.IsDuckTable()) {
+            auto &dt = bind.table.Cast<DuckTableEntry>();
+            if (TqexIsReadOnlyCheckpointedTable(state.exec_ctx.client, dt)) {
+                tz = TzdbRegistry::Instance().FindForDuckTable(state.exec_ctx.client, dt);
+            }
+        }
+    }
+    if (!tz) {
+        return false;
+    }
+
+    uint64_t matched = 0ULL;
+    uint32_t pruned_rgs = tz->rg_count();
+    if (!scan_node.table_filters || scan_node.table_filters->filters.empty()) {
+        matched = tz->total_rows();
+    } else if (scan_node.table_filters->filters.size() == 1u) {
+        const auto &tf_entry = *scan_node.table_filters->filters.begin();
+        if (tf_entry.first >= scan_node.column_ids.size() ||
+            scan_node.column_ids[tf_entry.first].IsVirtualColumn()) {
+            return false;
+        }
+        int32_t pred_op = 0;
+        int64_t cmp_val = 0LL;
+        if (!TqexExtractSingleIntFilter(*tf_entry.second, pred_op, cmp_val)) {
+            return false;
+        }
+        RgPredOp rg_op = RG_PRED_UNKNOWN_KEEP;
+        if (pred_op == tqex_tcr_fused::PRED_NE) rg_op = RG_PRED_NE;
+        else if (pred_op == tqex_tcr_fused::PRED_EQ) rg_op = RG_PRED_EQ;
+        else if (pred_op == tqex_tcr_fused::PRED_GT) rg_op = RG_PRED_GT;
+        else if (pred_op == tqex_tcr_fused::PRED_LT) rg_op = RG_PRED_LT;
+        if (rg_op == RG_PRED_UNKNOWN_KEEP) {
+            return false;
+        }
+        const idx_t col_idx = scan_node.column_ids[tf_entry.first].GetPrimaryIndex();
+        if (col_idx >= tz->num_cols()) {
+            return false;
+        }
+        if (!RowGroupPruner::ComputeFilteredCountTzdb(*tz, col_idx, tz->duckdb_types()[col_idx],
+                                                      rg_op, cmp_val, matched, pruned_rgs)) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    AddStorageRgPruned(static_cast<int64_t>(pruned_rgs));
+    SetStorageBackend("tzdb");
+    SetStorageIoTransport(IoTransportKindToName(tz->transport_kind()));
+    state.RecordVariant("agg.a0_tree_rle", "ungrouped_fixed_aggregate");
+
+    vector<LogicalType> out_types(1u, LogicalType::BIGINT);
+    ColumnDataCollection one_row(state.exec_ctx.client, out_types);
+    DataChunk ch;
+    ch.Initialize(Allocator::Get(state.exec_ctx.client), out_types);
+    ch.SetCardinality(1u);
+    ch.SetValue(0u, 0u, Value::BIGINT(static_cast<int64_t>(matched)));
+    one_row.Append(ch);
+    out_table = UploadCollectionToTcrTable(one_row, node.output_bindings, state.device_id);
+    return true;
+}
+
 TcrDeviceTable ExecuteAggregateNode(TcrExecRuntimeState &state, const TcrExecNode &node) {
+    {
+        TcrDeviceTable meta_out;
+        if (TryTzdbMetadataCountStar(state, node, meta_out)) {
+            return meta_out;
+        }
+    }
     TcrDeviceTable input = ExecuteTcrExecNode(state, *node.children[0]);
 
     const size_t num_keys = node.groups.size();

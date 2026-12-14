@@ -1688,6 +1688,15 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.string_filters.empty() &&
             plan.string_transforms.empty() && !plan.string_case &&
             plan.expression_instructions.empty() && !plan.filtered_output_sources.empty();
+        const bool topn_string_filters_supported =
+            std::all_of(plan.string_filters.begin(), plan.string_filters.end(),
+                        [](const NativeStringFilterSpec &sf) {
+                            return (sf.kind == TQEX_STRING_PREDICATE_NE && sf.negate == 0 &&
+                                    sf.literal.empty()) ||
+                                   (sf.kind == TQEX_STRING_PREDICATE_LIKE &&
+                                    sf.like_kind == TQEX_STRING_LIKE_CONTAINS &&
+                                    sf.literal.size() <= 64u);
+                        });
         const bool fast_filtered_topn_ordered =
             (allow_fast_streaming ||
              (allow_fast_streaming_base && !plan.filter_clauses.empty() &&
@@ -1697,7 +1706,8 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.ordered_offset <= 1024 && plan.ordered_limit <= 1024 - plan.ordered_offset &&
             !plan.ordered_sort_keys.empty() && plan.ordered_sort_keys.size() <= 2 &&
             plan.string_transforms.empty() && !plan.string_case &&
-            plan.expression_instructions.empty() && string_filters_ok;
+            plan.expression_instructions.empty() && string_filters_ok &&
+            topn_string_filters_supported;
 
         if (((overlap || text_min || host_window || binary_timestamp_ties ||
               single_binary_nonempty_window || text_count || sparse_count) &&

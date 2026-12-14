@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "duckdb_storage_stats.hpp"
 
+#include "storage/tzdb_store.hpp"
 #include "tqex/native_aggregate_backend.hpp"
 #include "tqex_gpu_column_store_c_api.h"
 #include "tqex_optimizer_hook.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
@@ -88,13 +90,16 @@ void TqexStorageStatsFunction(ClientContext &context, TableFunctionInput &input,
     state.finished = true;
 }
 
-void TqexWarmupRuntimeFunction(DataChunk & /*args*/, ExpressionState & /*state*/, Vector &result) {
+void TqexWarmupRuntimeFunction(DataChunk & /*args*/, ExpressionState &state, Vector &result) {
     bool warmed = false;
     if (const auto *api = NativeAggregateBackend::FastGpuColumnStoreAPI()) {
         if (api->warmup_runtime && api->warmup_runtime() == 0) {
             warmed = true;
         }
     }
+    // Pre-open companion `.tzdb` superblock + footer metadata & warm persistent I/O/decomp pools
+    // during catalog open (strictly metadata-only: 0 rows read, 0 RGs loaded, 0 VRAM allocated).
+    (void)PreopenCompanionTzdbMetadata(state.GetContext());
     result.Reference(Value::BOOLEAN(warmed));
 }
 
