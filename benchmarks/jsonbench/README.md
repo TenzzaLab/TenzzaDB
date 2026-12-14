@@ -45,18 +45,20 @@ Dataset: 9,999,997 real Bluesky NDJSON documents (4.86 GB raw JSON). All timings
 | Q5 (`date_diff('milliseconds', MIN, MAX)` top-3) | 1,898.8 ms | **6.00 ms** (cold 6.6 ms) | **316x** |
 | **5-Query Hot Total (Best of Hot Runs)** | **9,428.0 ms** | **29.54 ms** (cold 215.9 ms) | **319x** |
 
-## 100M Scale Verification (99,999,970 Rows, 832 Row Groups, 1x NVIDIA V100 32GB)
+## Reference Results (Real 100M Official Bluesky NDJSON on 1x NVIDIA V100 32GB)
 
-| Metric / Query | TenzzaDB GPU (`mode=auto`) | TenzzaDB GPU (`mode=tqex-gpu` strict) |
-|---|---:|---:|
-| Load Time (32 threads) | **37.28 s** | **37.28 s** |
-| On-Disk Size (`.tzdb` + `.duckdb`) | **10.621 GB** | **10.621 GB** |
-| Q1 | **2.02 ms** | **4.35 ms** |
-| Q2 | **118.37 ms** | **108.75 ms** |
-| Q3 | **17.35 ms** | **14.18 ms** |
-| Q4 | **50.91 ms** | **42.38 ms** |
-| Q5 | **48.62 ms** | **50.41 ms** |
-| **5-Query Hot Total (Best of Hot Runs)** | **237.28 ms** | **220.07 ms** |
+Dataset: Official `file_0001.json.gz` .. `file_0100.json.gz` (`99,999,968` valid JSON documents, matching official ClickHouse 100M document count; ~48 GB raw JSON / 13 GB gzipped). All 5 queries verified **bit-for-bit identical** against DuckDB CPU Oracle over all `99,999,968` valid documents, plus 200 lossless `SELECT j` reconstructions.
+
+| Metric / Query | Official DuckDB 100M (`m6i.8xlarge`) | Official ClickHouse 25.11 (`m6i.8xlarge`) | TenzzaDB GPU (`mode=auto`, V100) | TenzzaDB GPU (`mode=tqex-gpu` strict, V100) |
+|---|---:|---:|---:|---:|
+| Load Time (`.json.gz` -> `.tzdb`, 32 threads) | — | 530.3 s | **42.29 s** | **42.29 s** |
+| On-Disk Size | 47.184 GB | 9.662 GB | **10.074 GB** | **10.074 GB** |
+| Q1 (`GROUP BY $.commit.collection`) | 5,485.0 ms | 27.0 ms | **3.32 ms** | **2.82 ms** |
+| Q2 (`COUNT(DISTINCT $.did)` filtered) | 15,209.0 ms | 402.0 ms | **135.09 ms** | **142.44 ms** |
+| Q3 (`hour(TO_TIMESTAMP($.time_us/1e6))`) | 13,357.0 ms | 214.0 ms | **10.94 ms** | **10.67 ms** |
+| Q4 (`MIN($.time_us)` top-3 users) | 7,544.0 ms | 79.0 ms | **38.79 ms** | **38.59 ms** |
+| Q5 (`date_diff('milliseconds', MIN, MAX)` top-3) | 8,120.0 ms | 88.0 ms | **61.57 ms** | **50.50 ms** |
+| **5-Query Hot Total (Best of Hot Runs)** | **49,715.0 ms** | **810.0 ms** (latest CH: 561.0 ms) | **249.71 ms** | **245.02 ms** |
 
 ## Official Cloud GPU Submission Runbook (10M / 100M / 1B)
 
