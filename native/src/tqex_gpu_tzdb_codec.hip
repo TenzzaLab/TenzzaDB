@@ -1439,22 +1439,36 @@ bool GatherBatch32BHeaders(const std::vector<ChunkOuterMeta> &chunks,
 int32_t DecompressOuterChunksToDevice(const std::vector<ChunkOuterMeta> &chunks,
                                       const uint8_t *src_buf, size_t src_total_bytes,
                                       bool src_is_device, hipStream_t stream,
+                                      TzdbEncodeWorkspaceSlot &ws,
                                       ReusableDevBuf<uint8_t> &d_inner_out,
                                       std::vector<uint64_t> &out_inner_offsets) {
     const uint32_t n = static_cast<uint32_t>(chunks.size());
     out_inner_offsets.assign(n, 0u);
 
     uint64_t total_inner = 0u;
+    std::vector<uint32_t> comp_indices;
+    comp_indices.reserve(n);
     for (uint32_t i = 0u; i < n; ++i) {
         out_inner_offsets[i] = total_inner;
-        if (chunks[i].validity_mode == TZDB_VAL_ALL_NULL || chunks[i].uncompressed_bytes == 0u) {
+        const auto &ch = chunks[i];
+        if (ch.validity_mode == TZDB_VAL_ALL_NULL || ch.uncompressed_bytes == 0u) {
             continue;
         }
-        if (chunks[i].src_offset > src_total_bytes ||
-            chunks[i].compressed_bytes > src_total_bytes - chunks[i].src_offset) {
+        if (ch.src_offset > src_total_bytes ||
+            ch.compressed_bytes > src_total_bytes - ch.src_offset) {
             return TQEX_CODEC_ERR_INVALID_ARG;
         }
-        total_inner += AlignUp64(chunks[i].uncompressed_bytes);
+        if (ch.outer_codec == TQEX_CODEC_NONE) {
+            if (ch.compressed_bytes != ch.uncompressed_bytes) {
+                return TQEX_CODEC_ERR_CORRUPT_INPUT;
+            }
+        } else {
+            if (ch.compressed_bytes < sizeof(TzdbOuterFrameHeader)) {
+                return TQEX_CODEC_ERR_CORRUPT_INPUT;
+            }
+            comp_indices.push_back(i);
+        }
+        total_inner += AlignUp64(ch.uncompressed_bytes);
     }
 
     if (total_inner == 0u) return TQEX_CODEC_OK;
@@ -1462,19 +1476,124 @@ int32_t DecompressOuterChunksToDevice(const std::vector<ChunkOuterMeta> &chunks,
         return TQEX_CODEC_ERR_DEVICE;
     }
 
+    // Batched outer-frame header & block-table gather when src is device-resident:
+    // eliminates 2*N per-chunk synchronous D2H stalls (1 single D2H sync for <= 31 blocks/chunk,
+    // plus at most 1 batched overflow gather for rare > 2 MiB chunks).
+    constexpr uint32_t kInlineHdrBytes = 512u; // 16B header + up to 31 x 16B TzdbOuterBlockDesc
+    std::vector<uint8_t> h_inline_hdrs;
+    std::vector<int32_t> chunk_to_comp(n, -1);
+    std::vector<TzdbOuterFrameHeader> comp_fhdrs(comp_indices.size());
+    std::vector<uint8_t> h_ovf_tables;
+    std::vector<uint64_t> comp_ovf_off(comp_indices.size(), UINT64_MAX);
+
+    if (src_is_device && !comp_indices.empty()) {
+        const uint32_t num_comp = static_cast<uint32_t>(comp_indices.size());
+        std::vector<CopyRegionDesc> regs;
+        regs.reserve(num_comp);
+        for (uint32_t c = 0u; c < num_comp; ++c) {
+            const uint32_t idx = comp_indices[c];
+            chunk_to_comp[idx] = static_cast<int32_t>(c);
+            const auto &ch = chunks[idx];
+            const uint32_t take =
+                (ch.compressed_bytes < kInlineHdrBytes) ? ch.compressed_bytes : kInlineHdrBytes;
+            regs.push_back(CopyRegionDesc{
+                ch.src_offset, static_cast<uint64_t>(c) * static_cast<uint64_t>(kInlineHdrBytes),
+                take, 0u});
+        }
+        const size_t inline_total =
+            static_cast<size_t>(num_comp) * static_cast<size_t>(kInlineHdrBytes);
+        const size_t regs_bytes = regs.size() * sizeof(CopyRegionDesc);
+        if (!ws.d_copy_regs.Ensure(regs.size()) || !ws.d_hdr_stage.Ensure(inline_total) ||
+            !ws.h_pinned.Ensure(std::max<size_t>(regs_bytes, inline_total))) {
+            return TQEX_CODEC_ERR_DEVICE;
+        }
+        std::memcpy(ws.h_pinned.ptr, regs.data(), regs_bytes);
+        if (hipMemcpyAsync(ws.d_copy_regs.ptr, ws.h_pinned.ptr, regs_bytes, hipMemcpyHostToDevice,
+                           stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return TQEX_CODEC_ERR_DEVICE;
+        }
+        const uint32_t gblocks = std::min<uint32_t>(num_comp, kMaxGridBlocks);
+        ScatterCopyRegionsKernel<<<gblocks, kBlockThreads, 0, stream>>>(
+            ws.d_copy_regs.ptr, num_comp, src_buf, ws.d_hdr_stage.ptr);
+        if (hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(ws.h_pinned.ptr, ws.d_hdr_stage.ptr, inline_total,
+                           hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return TQEX_CODEC_ERR_DEVICE;
+        }
+        h_inline_hdrs.resize(inline_total);
+        std::memcpy(h_inline_hdrs.data(), ws.h_pinned.ptr, inline_total);
+
+        std::vector<CopyRegionDesc> ovf_regs;
+        uint64_t ovf_total = 0ULL;
+        for (uint32_t c = 0u; c < num_comp; ++c) {
+            const uint32_t idx = comp_indices[c];
+            const auto &ch = chunks[idx];
+            TzdbOuterFrameHeader fhdr{};
+            std::memcpy(&fhdr,
+                        h_inline_hdrs.data() +
+                            static_cast<size_t>(c) * static_cast<size_t>(kInlineHdrBytes),
+                        sizeof(fhdr));
+            if (fhdr.magic != TZDB_OUTER_FRAME_MAGIC || fhdr.num_blocks == 0u ||
+                fhdr.uncompressed_bytes != ch.uncompressed_bytes) {
+                return TQEX_CODEC_ERR_CORRUPT_INPUT;
+            }
+            const uint64_t table_bytes =
+                static_cast<uint64_t>(fhdr.num_blocks) * sizeof(TzdbOuterBlockDesc);
+            const uint64_t hdr_total = sizeof(TzdbOuterFrameHeader) + table_bytes;
+            if (hdr_total > static_cast<uint64_t>(ch.compressed_bytes)) {
+                return TQEX_CODEC_ERR_CORRUPT_INPUT;
+            }
+            comp_fhdrs[c] = fhdr;
+            if (hdr_total > static_cast<uint64_t>(kInlineHdrBytes)) {
+                comp_ovf_off[c] = ovf_total;
+                ovf_regs.push_back(CopyRegionDesc{
+                    ch.src_offset + sizeof(TzdbOuterFrameHeader), ovf_total,
+                    static_cast<uint32_t>(table_bytes), 0u});
+                ovf_total += table_bytes;
+            }
+        }
+
+        if (!ovf_regs.empty()) {
+            const size_t ovf_regs_bytes = ovf_regs.size() * sizeof(CopyRegionDesc);
+            const size_t ovf_total_sz = static_cast<size_t>(ovf_total);
+            if (!ws.d_copy_regs.Ensure(ovf_regs.size()) || !ws.d_hdr_stage.Ensure(ovf_total_sz) ||
+                !ws.h_pinned.Ensure(std::max<size_t>(ovf_regs_bytes, ovf_total_sz))) {
+                return TQEX_CODEC_ERR_DEVICE;
+            }
+            std::memcpy(ws.h_pinned.ptr, ovf_regs.data(), ovf_regs_bytes);
+            if (hipMemcpyAsync(ws.d_copy_regs.ptr, ws.h_pinned.ptr, ovf_regs_bytes,
+                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+                (void)hipGetLastError();
+                return TQEX_CODEC_ERR_DEVICE;
+            }
+            const uint32_t ovf_n = static_cast<uint32_t>(ovf_regs.size());
+            const uint32_t ovf_grid = std::min<uint32_t>(ovf_n, kMaxGridBlocks);
+            ScatterCopyRegionsKernel<<<ovf_grid, kBlockThreads, 0, stream>>>(
+                ws.d_copy_regs.ptr, ovf_n, src_buf, ws.d_hdr_stage.ptr);
+            if (hipGetLastError() != hipSuccess ||
+                hipMemcpyAsync(ws.h_pinned.ptr, ws.d_hdr_stage.ptr, ovf_total_sz,
+                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess) {
+                (void)hipGetLastError();
+                return TQEX_CODEC_ERR_DEVICE;
+            }
+            h_ovf_tables.resize(ovf_total_sz);
+            std::memcpy(h_ovf_tables.data(), ws.h_pinned.ptr, ovf_total_sz);
+        }
+    }
+
     std::vector<TqexGpuCodecPageDesc> pages;
     pages.reserve(n * 4u);
 
-    std::vector<uint8_t> hdr_tmp;
     for (uint32_t i = 0u; i < n; ++i) {
         const auto &ch = chunks[i];
         if (ch.validity_mode == TZDB_VAL_ALL_NULL || ch.uncompressed_bytes == 0u) {
             continue;
         }
         if (ch.outer_codec == TQEX_CODEC_NONE) {
-            if (ch.compressed_bytes != ch.uncompressed_bytes) {
-                return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            }
             TqexGpuCodecPageDesc pd{};
             pd.src_offset = ch.src_offset;
             pd.dst_offset = out_inner_offsets[i];
@@ -1486,55 +1605,48 @@ int32_t DecompressOuterChunksToDevice(const std::vector<ChunkOuterMeta> &chunks,
             continue;
         }
 
-        if (ch.compressed_bytes < sizeof(TzdbOuterFrameHeader)) {
-            return TQEX_CODEC_ERR_CORRUPT_INPUT;
-        }
         TzdbOuterFrameHeader fhdr{};
+        const uint8_t *blocks_bytes = nullptr;
         if (src_is_device) {
-            if (hipMemcpyAsync(&fhdr, src_buf + ch.src_offset, sizeof(fhdr),
-                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                hipStreamSynchronize(stream) != hipSuccess) {
-                (void)hipGetLastError();
-                return TQEX_CODEC_ERR_DEVICE;
+            const uint32_t c = static_cast<uint32_t>(chunk_to_comp[i]);
+            fhdr = comp_fhdrs[c];
+            if (comp_ovf_off[c] != UINT64_MAX) {
+                blocks_bytes = h_ovf_tables.data() + comp_ovf_off[c];
+            } else {
+                blocks_bytes = h_inline_hdrs.data() +
+                               static_cast<size_t>(c) * static_cast<size_t>(kInlineHdrBytes) +
+                               sizeof(TzdbOuterFrameHeader);
             }
         } else {
             std::memcpy(&fhdr, src_buf + ch.src_offset, sizeof(fhdr));
+            if (fhdr.magic != TZDB_OUTER_FRAME_MAGIC || fhdr.num_blocks == 0u ||
+                fhdr.uncompressed_bytes != ch.uncompressed_bytes) {
+                return TQEX_CODEC_ERR_CORRUPT_INPUT;
+            }
+            const uint64_t table_bytes =
+                static_cast<uint64_t>(fhdr.num_blocks) * sizeof(TzdbOuterBlockDesc);
+            if (sizeof(TzdbOuterFrameHeader) + table_bytes >
+                static_cast<uint64_t>(ch.compressed_bytes)) {
+                return TQEX_CODEC_ERR_CORRUPT_INPUT;
+            }
+            blocks_bytes = src_buf + ch.src_offset + sizeof(TzdbOuterFrameHeader);
         }
 
-        if (fhdr.magic != TZDB_OUTER_FRAME_MAGIC || fhdr.num_blocks == 0u ||
-            fhdr.uncompressed_bytes != ch.uncompressed_bytes) {
-            return TQEX_CODEC_ERR_CORRUPT_INPUT;
-        }
         const uint64_t table_bytes =
             static_cast<uint64_t>(fhdr.num_blocks) * sizeof(TzdbOuterBlockDesc);
         const uint64_t hdr_total = sizeof(TzdbOuterFrameHeader) + table_bytes;
-        if (hdr_total > static_cast<uint64_t>(ch.compressed_bytes)) {
-            return TQEX_CODEC_ERR_CORRUPT_INPUT;
-        }
-
-        hdr_tmp.resize(static_cast<size_t>(table_bytes));
-        if (src_is_device) {
-            if (hipMemcpyAsync(hdr_tmp.data(), src_buf + ch.src_offset + sizeof(TzdbOuterFrameHeader),
-                               static_cast<size_t>(table_bytes), hipMemcpyDeviceToHost,
-                               stream) != hipSuccess ||
-                hipStreamSynchronize(stream) != hipSuccess) {
-                (void)hipGetLastError();
-                return TQEX_CODEC_ERR_DEVICE;
-            }
-        } else {
-            std::memcpy(hdr_tmp.data(), src_buf + ch.src_offset + sizeof(TzdbOuterFrameHeader),
-                        static_cast<size_t>(table_bytes));
-        }
-
-        const auto *blocks = reinterpret_cast<const TzdbOuterBlockDesc *>(hdr_tmp.data());
         const uint64_t pay_base = ch.src_offset + hdr_total;
         const uint64_t pay_avail = static_cast<uint64_t>(ch.compressed_bytes) - hdr_total;
         uint64_t dst_cursor = out_inner_offsets[i];
         uint64_t sum_uncomp = 0u;
         for (uint32_t b = 0u; b < fhdr.num_blocks; ++b) {
-            const TzdbOuterBlockDesc &bd = blocks[b];
+            TzdbOuterBlockDesc bd{};
+            std::memcpy(&bd, blocks_bytes + static_cast<size_t>(b) * sizeof(TzdbOuterBlockDesc),
+                        sizeof(bd));
             if (static_cast<uint64_t>(bd.payload_offset) > pay_avail ||
-                static_cast<uint64_t>(bd.compressed_bytes) > pay_avail - bd.payload_offset) {
+                static_cast<uint64_t>(bd.compressed_bytes) > pay_avail - bd.payload_offset ||
+                static_cast<uint64_t>(bd.uncompressed_bytes) >
+                    static_cast<uint64_t>(ch.uncompressed_bytes) - sum_uncomp) {
                 return TQEX_CODEC_ERR_CORRUPT_INPUT;
             }
             TqexGpuCodecPageDesc pd{};
@@ -4749,7 +4861,7 @@ extern "C" int32_t tqex_gpu_tzdb_decode_fixed_batch_v1(const TzdbFixedDecodeChun
         inner_dev_base = src_buf;
     } else {
         const int32_t outer_rc = DecompressOuterChunksToDevice(
-            outer_meta, src_buf, src_total_bytes, src_is_device, stream, ws.d_inner, inner_offsets);
+            outer_meta, src_buf, src_total_bytes, src_is_device, stream, ws, ws.d_inner, inner_offsets);
         if (outer_rc != TQEX_CODEC_OK) return outer_rc;
         inner_dev_base = ws.d_inner.ptr;
     }
@@ -5086,7 +5198,7 @@ extern "C" int32_t tqex_gpu_tzdb_decode_varchar_batch_v1(const TzdbVarcharDecode
         inner_dev_base = src_buf;
     } else {
         const int32_t outer_rc = DecompressOuterChunksToDevice(
-            outer_meta, src_buf, src_total_bytes, src_is_device, stream, ws.d_inner, inner_offsets);
+            outer_meta, src_buf, src_total_bytes, src_is_device, stream, ws, ws.d_inner, inner_offsets);
         if (outer_rc != TQEX_CODEC_OK) return outer_rc;
         inner_dev_base = ws.d_inner.ptr;
     }
@@ -6183,3 +6295,13 @@ extern "C" int32_t tqex_cpu_tzdb_decode_varchar_chunk_v1(const TzdbVarcharDecode
 
     return TQEX_CODEC_ERR_UNSUPPORTED;
 }
+
+namespace tqex_gpu_store_internal {
+namespace {
+__global__ void WarmupTzdbCodecNoopKernel() {}
+} // namespace
+void WarmupTzdbCodecModule(hipStream_t stream) {
+    WarmupTzdbCodecNoopKernel<<<1, 1, 0, stream>>>();
+    (void)hipGetLastError();
+}
+} // namespace tqex_gpu_store_internal

@@ -4,7 +4,8 @@
 //   - tqex_write_tzdb(tzdb_path VARCHAR, table_name VARCHAR, source_sql VARCHAR [, outer_codec VARCHAR])
 //   - tqex_append_tzdb(tzdb_path VARCHAR, source_sql VARCHAR [, outer_codec VARCHAR])
 //   - tqex_tzdb_info(tzdb_path VARCHAR)
-//   - COPY (...) TO '...' (FORMAT TENZZA [, CODEC, APPEND, TABLE_NAME, RG_SIZE])
+//   - tqex_tzdb_substream_stats(tzdb_path VARCHAR, col_name VARCHAR)
+//   - COPY (...) TO '...' (FORMAT TENZZA [, CODEC, APPEND, TABLE_NAME, RG_SIZE, AGG_STATS])
 // Strict -std=c++11; zero patches to third_party/duckdb.
 #pragma once
 

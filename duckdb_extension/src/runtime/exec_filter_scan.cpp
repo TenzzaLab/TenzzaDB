@@ -168,11 +168,25 @@ bool NativeFilterClauseCannotMatch(ClientContext &context,
 
 bool FilteredScanCanPruneToEmpty(ClientContext &context,
                                  const NativePlan &plan) {
-    return plan.kind == NativePlanKind::FILTERED_SCAN && plan.scan &&
-           plan.filter_root_index >= 0 &&
-           plan.string_filters.empty() &&
-           NativeFilterClauseCannotMatch(context, plan,
-                                         plan.filter_root_index);
+    const bool pruned = plan.kind == NativePlanKind::FILTERED_SCAN && plan.scan &&
+                        plan.filter_root_index >= 0 &&
+                        plan.string_filters.empty() &&
+                        NativeFilterClauseCannotMatch(context, plan,
+                                                      plan.filter_root_index);
+    if (pruned && plan.scan->bind_data && plan.scan->function.name == "seq_scan") {
+        auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
+        if (bind.table.IsDuckTable() && !bind.table.deleted) {
+            auto &duck_table = bind.table.Cast<DuckTableEntry>();
+            if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(context, duck_table)) {
+                SetStorageBackend("tzdb");
+                SetStorageIoTransport(IoTransportKindToName(tz->transport_kind()));
+                if (tz->rg_count() > 0u) {
+                    AddStorageRgPruned(static_cast<int64_t>(tz->rg_count()));
+                }
+            }
+        }
+    }
+    return pruned;
 }
 
 bool TryGetExactTableRowCount(ClientContext &context, const NativePlan &plan,
@@ -1488,6 +1502,229 @@ bool NativeScanMorsel::RequiresRawStrings() const {
     return false;
 }
 
+namespace {
+
+// Evaluates plan.filter_clauses directly on host column buffers when zero-LibTorch planning
+// deferred filter_program creation for a fast path that declined (e.g. >2048 matches in
+// TryGpuPointSelect). Uses exact 3-valued SQL logic (0=FALSE, 1=TRUE, 2=UNKNOWN).
+struct HostDeferredClause {
+    int32_t kind = 0;
+    idx_t scan_col = 0;
+    int32_t compare_kind = 0;
+    int32_t scalar_type = 0;
+    int64_t i64_val = 0;
+    double f64_val = 0.0;
+    bool val_is_null = false;
+    vector<int64_t> i64_in;
+    vector<double> f64_in;
+    bool in_has_null = false;
+    int32_t left_index = -1;
+    int32_t right_index = -1;
+};
+
+bool ExtractHostClauseScalar(const Value &v, int32_t scalar_type, int64_t &out_i64,
+                             double &out_f64, bool &out_null) {
+    if (v.IsNull()) {
+        out_null = true;
+        return true;
+    }
+    out_null = false;
+    switch (scalar_type) {
+    case TQEX_FILTER_SCALAR_INT32:
+        out_i64 = v.GetValue<int32_t>();
+        return true;
+    case TQEX_FILTER_SCALAR_DATE:
+        out_i64 = v.GetValue<date_t>().days;
+        return true;
+    case TQEX_FILTER_SCALAR_INT64:
+        out_i64 = v.GetValue<int64_t>();
+        return true;
+    case TQEX_FILTER_SCALAR_TIMESTAMP:
+        out_i64 = v.GetValue<timestamp_t>().value;
+        return true;
+    case TQEX_FILTER_SCALAR_FLOAT32:
+        out_f64 = static_cast<double>(v.GetValue<float>());
+        return true;
+    case TQEX_FILTER_SCALAR_FLOAT64:
+        out_f64 = v.GetValue<double>();
+        return true;
+    default:
+        return false;
+    }
+}
+
+uint8_t EvalHostDeferredClauseRow(const vector<HostDeferredClause> &clauses, int32_t idx,
+                                  const vector<NativeHostColumnBuffer> &columns, idx_t row) {
+    if (idx < 0 || NumericCast<idx_t>(idx) >= clauses.size()) {
+        return 0u;
+    }
+    const auto &c = clauses[NumericCast<idx_t>(idx)];
+    if (c.kind == TQEX_FILTER_CLAUSE_AND) {
+        const uint8_t l = EvalHostDeferredClauseRow(clauses, c.left_index, columns, row);
+        if (l == 0u) {
+            return 0u;
+        }
+        const uint8_t r = EvalHostDeferredClauseRow(clauses, c.right_index, columns, row);
+        if (r == 0u) {
+            return 0u;
+        }
+        return (l == 1u && r == 1u) ? 1u : 2u;
+    }
+    if (c.kind == TQEX_FILTER_CLAUSE_OR) {
+        const uint8_t l = EvalHostDeferredClauseRow(clauses, c.left_index, columns, row);
+        if (l == 1u) {
+            return 1u;
+        }
+        const uint8_t r = EvalHostDeferredClauseRow(clauses, c.right_index, columns, row);
+        if (r == 1u) {
+            return 1u;
+        }
+        return (l == 0u && r == 0u) ? 0u : 2u;
+    }
+    const auto &col = columns[c.scan_col];
+    const uint8_t *valid = col.Validity();
+    const bool is_null = (valid != nullptr && valid[row] == 0u);
+    if (c.kind == TQEX_FILTER_CLAUSE_IS_NULL) {
+        return is_null ? 1u : 0u;
+    }
+    if (c.kind == TQEX_FILTER_CLAUSE_IS_NOT_NULL) {
+        return is_null ? 0u : 1u;
+    }
+    if (is_null) {
+        return 2u;
+    }
+    const bool is_float = (c.scalar_type == TQEX_FILTER_SCALAR_FLOAT32 ||
+                           c.scalar_type == TQEX_FILTER_SCALAR_FLOAT64);
+    int64_t iv = 0;
+    double fv = 0.0;
+    if (col.ScalarType() == TQEX_BATCH_SCALAR_INT32) {
+        iv = static_cast<const int32_t *>(col.Data())[row];
+        if (is_float) {
+            fv = static_cast<double>(iv);
+        }
+    } else if (col.ScalarType() == TQEX_BATCH_SCALAR_INT64) {
+        iv = static_cast<const int64_t *>(col.Data())[row];
+        if (is_float) {
+            fv = static_cast<double>(iv);
+        }
+    } else if (col.ScalarType() == TQEX_BATCH_SCALAR_FLOAT32) {
+        fv = static_cast<double>(static_cast<const float *>(col.Data())[row]);
+    } else if (col.ScalarType() == TQEX_BATCH_SCALAR_FLOAT64) {
+        fv = static_cast<const double *>(col.Data())[row];
+    } else {
+        return 0u;
+    }
+
+    if (c.kind == TQEX_FILTER_CLAUSE_COMPARE) {
+        if (c.val_is_null) {
+            return 2u;
+        }
+        bool matched = false;
+        if (!is_float) {
+            switch (c.compare_kind) {
+            case TQEX_FILTER_COMPARE_EQ: matched = (iv == c.i64_val); break;
+            case TQEX_FILTER_COMPARE_NE: matched = (iv != c.i64_val); break;
+            case TQEX_FILTER_COMPARE_LT: matched = (iv < c.i64_val); break;
+            case TQEX_FILTER_COMPARE_LE: matched = (iv <= c.i64_val); break;
+            case TQEX_FILTER_COMPARE_GT: matched = (iv > c.i64_val); break;
+            case TQEX_FILTER_COMPARE_GE: matched = (iv >= c.i64_val); break;
+            default: return 0u;
+            }
+        } else {
+            switch (c.compare_kind) {
+            case TQEX_FILTER_COMPARE_EQ: matched = (fv == c.f64_val); break;
+            case TQEX_FILTER_COMPARE_NE: matched = (fv != c.f64_val); break;
+            case TQEX_FILTER_COMPARE_LT: matched = (fv < c.f64_val); break;
+            case TQEX_FILTER_COMPARE_LE: matched = (fv <= c.f64_val); break;
+            case TQEX_FILTER_COMPARE_GT: matched = (fv > c.f64_val); break;
+            case TQEX_FILTER_COMPARE_GE: matched = (fv >= c.f64_val); break;
+            default: return 0u;
+            }
+        }
+        return matched ? 1u : 0u;
+    }
+    if (c.kind == TQEX_FILTER_CLAUSE_IN) {
+        if (!is_float) {
+            for (size_t i = 0; i < c.i64_in.size(); ++i) {
+                if (iv == c.i64_in[i]) {
+                    return 1u;
+                }
+            }
+        } else {
+            for (size_t i = 0; i < c.f64_in.size(); ++i) {
+                if (fv == c.f64_in[i]) {
+                    return 1u;
+                }
+            }
+        }
+        return c.in_has_null ? 2u : 0u;
+    }
+    return 0u;
+}
+
+void FilterDeferredClausesOnHost(const NativePlan &plan,
+                                 const vector<NativeHostColumnBuffer> &columns,
+                                 vector<int64_t> &selected_rows) {
+    if (plan.filter_clauses.empty() || plan.filter_program || plan.fused_expression_program ||
+        plan.filter_root_index < 0 || selected_rows.empty()) {
+        return;
+    }
+    vector<HostDeferredClause> prepared(plan.filter_clauses.size());
+    for (size_t i = 0; i < plan.filter_clauses.size(); ++i) {
+        const auto &src = plan.filter_clauses[i];
+        auto &dst = prepared[i];
+        dst.kind = src.kind;
+        dst.compare_kind = src.compare_kind;
+        dst.scalar_type = src.scalar_type;
+        dst.left_index = src.left_index;
+        dst.right_index = src.right_index;
+        if (src.kind != TQEX_FILTER_CLAUSE_AND && src.kind != TQEX_FILTER_CLAUSE_OR) {
+            if (src.column_index < 0 ||
+                NumericCast<idx_t>(src.column_index) >= plan.filter_input_indices.size()) {
+                throw InternalException("deferred host filter clause column index out of range");
+            }
+            dst.scan_col = plan.filter_input_indices[NumericCast<idx_t>(src.column_index)];
+            if (dst.scan_col >= columns.size()) {
+                throw InternalException("deferred host filter scan column out of range");
+            }
+        }
+        if (src.kind == TQEX_FILTER_CLAUSE_COMPARE) {
+            if (!ExtractHostClauseScalar(src.scalar_value, src.scalar_type, dst.i64_val,
+                                         dst.f64_val, dst.val_is_null)) {
+                throw InternalException("unsupported scalar type in deferred host filter clause");
+            }
+        } else if (src.kind == TQEX_FILTER_CLAUSE_IN) {
+            for (size_t k = 0; k < src.in_values.size(); ++k) {
+                int64_t iv = 0;
+                double fv = 0.0;
+                bool is_n = false;
+                if (!ExtractHostClauseScalar(src.in_values[k], src.scalar_type, iv, fv, is_n)) {
+                    throw InternalException("unsupported IN scalar type in deferred host filter");
+                }
+                if (is_n) {
+                    dst.in_has_null = true;
+                } else if (src.scalar_type == TQEX_FILTER_SCALAR_FLOAT32 ||
+                           src.scalar_type == TQEX_FILTER_SCALAR_FLOAT64) {
+                    dst.f64_in.push_back(fv);
+                } else {
+                    dst.i64_in.push_back(iv);
+                }
+            }
+        }
+    }
+    vector<int64_t> filtered;
+    filtered.reserve(selected_rows.size());
+    for (size_t i = 0; i < selected_rows.size(); ++i) {
+        const idx_t row = NumericCast<idx_t>(selected_rows[i]);
+        if (EvalHostDeferredClauseRow(prepared, plan.filter_root_index, columns, row) == 1u) {
+            filtered.push_back(selected_rows[i]);
+        }
+    }
+    selected_rows.swap(filtered);
+}
+
+} // namespace
+
 void NativeScanMorsel::Flush(TqexExecutionSourceState &state) {
     if (Empty()) {
         return;
@@ -1550,6 +1787,7 @@ void NativeScanMorsel::Flush(TqexExecutionSourceState &state) {
     if (plan.kind == NativePlanKind::FILTERED_SCAN) {
         auto selected_rows =
             plan.aggregate_backend->ExportBatchSelection(resident_batch.Get());
+        FilterDeferredClausesOnHost(plan, columns, selected_rows);
         D_ASSERT(state.filtered_output_columns.size() ==
                  plan.filtered_output_sources.size());
         for (auto row_index : selected_rows) {
@@ -1836,8 +2074,9 @@ SourceResultType ExecuteFilteredScanPath(ExecutionContext &context, DataChunk &c
             native_plan->aggregate_backend->ResetBatchSelection(cached.batch);
             ApplyPreparedScalarPrograms(*native_plan, state, cached.batch,
                                         cached.resident_slots, &cached);
-            const auto selected =
+            auto selected =
                 native_plan->aggregate_backend->ExportBatchSelection(cached.batch);
+            FilterDeferredClausesOnHost(*native_plan, *cached.ordered_host_columns, selected);
             for (auto row : selected) {
                 for (idx_t output = 0;
                      output < native_plan->filtered_output_sources.size(); ++output) {

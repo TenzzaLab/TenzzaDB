@@ -10141,3 +10141,13 @@ int ResContainsGroupedAgg(const ResContainsGroupSpec *spec,
 }
 
 } // namespace tqex_gpu_store_internal
+
+namespace tqex_gpu_store_internal {
+namespace {
+__global__ void WarmupStringGroupedAggNoopKernel() {}
+} // namespace
+void WarmupStringGroupedAggModule(hipStream_t stream) {
+    WarmupStringGroupedAggNoopKernel<<<1, 1, 0, stream>>>();
+    (void)hipGetLastError();
+}
+} // namespace tqex_gpu_store_internal

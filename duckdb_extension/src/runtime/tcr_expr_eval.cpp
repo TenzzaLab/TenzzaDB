@@ -285,6 +285,9 @@ bool RequiresRecursiveGpuEval(const Expression &expr) {
         if (fn.return_type.id() == LogicalTypeId::DECIMAL && lname == "/") {
             return true;
         }
+        if (fn.return_type.id() == LogicalTypeId::HUGEINT) {
+            return true;
+        }
         for (size_t i = 0; i < fn.children.size(); ++i) {
             if (fn.children[i] && RequiresRecursiveGpuEval(*fn.children[i])) {
                 return true;
@@ -719,6 +722,10 @@ bool TryEvalViaExprProgramLowerer(TcrExecRuntimeState &state, const TcrDeviceTab
             out_col.logical_type = expr.return_type;
             return true;
         }
+    }
+
+    if (input_ptrs.empty()) {
+        return false;
     }
 
     out_col = RunCompiledProgramOnGpu(state, prog, input_ptrs, expr.return_type,

@@ -4,6 +4,7 @@
 // Zero LibTorch, DuckDB, or vendor-specific headers.
 // Wave32/wave64 safe, zero spin-locks, strict fail-closed bounds checks on every tag.
 
+#include "gpu_zstd.hpp"
 #include "tqex_gpu_codec_c_api.h"
 #include "tqex_gpu_compat.hpp"
 #include "tqex_tzdb_format.h"
@@ -48,17 +49,7 @@ constexpr uint32_t kRansHeaderBytes = TZDB_RANS32_HEADER_BYTES;
 constexpr uint32_t kLz4HashBits = 12u;
 constexpr uint32_t kLz4HashEntries = 1u << kLz4HashBits;
 
-struct alignas(8) DevicePageDesc {
-    uint64_t src_offset;
-    uint64_t dst_offset;
-    uint64_t scratch_offset;
-    uint32_t compressed_bytes;
-    uint32_t expected_uncompressed_bytes;
-    uint32_t scratch_cap;
-    int32_t codec;
-    uint32_t flags;
-    uint32_t _pad;
-};
+using DevicePageDesc = tqex_gpu_zstd::ZstdDevicePageDesc;
 
 static_assert(sizeof(DevicePageDesc) == 48u, "DevicePageDesc must be 48 bytes");
 
@@ -2021,15 +2012,15 @@ extern "C" uint32_t tqex_gpu_codec_probe_v1(void) {
     if (!EnsureActiveDevice(&dev)) {
         return static_cast<uint32_t>(TQEX_CODEC_CAP_NONE);
     }
+    // In-tree portable GPU kernels cover SNAPPY, LZ4_RAW, ZSTD, RANS_32, LZ4_RANS
+    // across both NVIDIA CUDA and AMD ROCm HIP with zero external dependencies.
     uint32_t caps = static_cast<uint32_t>(TQEX_CODEC_CAP_SNAPPY) |
                     static_cast<uint32_t>(TQEX_CODEC_CAP_LZ4_RAW) |
+                    static_cast<uint32_t>(TQEX_CODEC_CAP_ZSTD) |
                     static_cast<uint32_t>(TQEX_CODEC_CAP_RANS_32) |
                     static_cast<uint32_t>(TQEX_CODEC_CAP_LZ4_RANS) |
                     static_cast<uint32_t>(TQEX_CODEC_CAP_COMPRESS);
     const auto &nvcomp = NvcompDispatch::Instance();
-    if (nvcomp.has_zstd) {
-        caps |= static_cast<uint32_t>(TQEX_CODEC_CAP_ZSTD);
-    }
     if (nvcomp.has_gzip) {
         caps |= static_cast<uint32_t>(TQEX_CODEC_CAP_GZIP);
     }
@@ -2070,6 +2061,8 @@ extern "C" int32_t tqex_gpu_decompress_batch_v1(const TqexGpuCodecPageDesc *page
 
     uint32_t portable_work_pages = 0u;
     uint32_t unsupported_pages = 0u;
+    uint32_t max_portable_zstd_exp = 0u;
+    std::vector<uint32_t> portable_zstd_indices;
     std::vector<uint32_t> zstd_indices;
     std::vector<uint32_t> gzip_indices;
 
@@ -2114,8 +2107,15 @@ extern "C" int32_t tqex_gpu_decompress_batch_v1(const TqexGpuCodecPageDesc *page
             p.codec == TQEX_CODEC_LZ4_RAW || p.codec == TQEX_CODEC_RANS_32 ||
             p.codec == TQEX_CODEC_LZ4_RANS) {
             ++portable_work_pages;
-        } else if (p.codec == TQEX_CODEC_ZSTD && nvcomp.has_zstd) {
-            zstd_indices.push_back(i);
+        } else if (p.codec == TQEX_CODEC_ZSTD) {
+            if (nvcomp.has_zstd) {
+                zstd_indices.push_back(i);
+            } else {
+                portable_zstd_indices.push_back(i);
+                if (p.expected_uncompressed_bytes > max_portable_zstd_exp) {
+                    max_portable_zstd_exp = p.expected_uncompressed_bytes;
+                }
+            }
         } else if (p.codec == TQEX_CODEC_GZIP && nvcomp.has_gzip) {
             gzip_indices.push_back(i);
         } else {
@@ -2124,7 +2124,8 @@ extern "C" int32_t tqex_gpu_decompress_batch_v1(const TqexGpuCodecPageDesc *page
     }
 
     // Fast fail-closed path when every page in the batch requests an unsupported codec.
-    if (portable_work_pages == 0u && zstd_indices.empty() && gzip_indices.empty()) {
+    if (portable_work_pages == 0u && portable_zstd_indices.empty() && zstd_indices.empty() &&
+        gzip_indices.empty()) {
         for (uint32_t i = 0u; i < num_pages; ++i) {
             if (out_actual_bytes) {
                 out_actual_bytes[i] = 0u;
@@ -2155,10 +2156,24 @@ extern "C" int32_t tqex_gpu_decompress_batch_v1(const TqexGpuCodecPageDesc *page
     }
     hipStream_t stream = lease.stream();
 
+    // Acquire reusable persistent-block literal scratch when portable Zstd pages are present.
+    tqex_gpu_zstd::ZstdScratchLease zstd_lease;
+    if (!portable_zstd_indices.empty()) {
+        if (!zstd_lease.Acquire(dev, static_cast<uint32_t>(portable_zstd_indices.size()),
+                                max_portable_zstd_exp, stream)) {
+            return TQEX_CODEC_ERR_DEVICE;
+        }
+    }
+
     // 3. Plan packed metadata buffer layout:
-    //    [DevicePageDesc[num_pages] | global_err | actual[num_pages] | status[num_pages]]
+    //    [DevicePageDesc[num_pages] | (optional zstd_indices) | global_err | actual | status]
+    const bool need_zstd_idx_table =
+        (!portable_zstd_indices.empty() && portable_zstd_indices.size() < num_pages);
     const size_t desc_bytes = static_cast<size_t>(num_pages) * sizeof(DevicePageDesc);
-    const size_t off_err = AlignUp64(desc_bytes);
+    const size_t off_zstd_idx = AlignUp64(desc_bytes);
+    const size_t zstd_idx_bytes =
+        need_zstd_idx_table ? (portable_zstd_indices.size() * sizeof(uint32_t)) : 0u;
+    const size_t off_err = AlignUp64(off_zstd_idx + zstd_idx_bytes);
     const size_t off_actual = AlignUp64(off_err + sizeof(int32_t));
     const size_t off_status =
         AlignUp64(off_actual + static_cast<size_t>(num_pages) * sizeof(uint32_t));
@@ -2172,6 +2187,9 @@ extern "C" int32_t tqex_gpu_decompress_batch_v1(const TqexGpuCodecPageDesc *page
     }
 
     auto *h_dev_pages = reinterpret_cast<DevicePageDesc *>(h_meta);
+    if (need_zstd_idx_table) {
+        std::memcpy(h_meta + off_zstd_idx, portable_zstd_indices.data(), zstd_idx_bytes);
+    }
     auto *h_global_err = reinterpret_cast<int32_t *>(h_meta + off_err);
     auto *h_actual = reinterpret_cast<uint32_t *>(h_meta + off_actual);
     auto *h_status = reinterpret_cast<int32_t *>(h_meta + off_status);
@@ -2255,8 +2273,7 @@ extern "C" int32_t tqex_gpu_decompress_batch_v1(const TqexGpuCodecPageDesc *page
             dp.scratch_cap = static_cast<uint32_t>(need);
             scratch_cursor += need;
         }
-        if ((p.codec == TQEX_CODEC_ZSTD && nvcomp.has_zstd) ||
-            (p.codec == TQEX_CODEC_GZIP && nvcomp.has_gzip)) {
+        if (p.codec == TQEX_CODEC_ZSTD || (p.codec == TQEX_CODEC_GZIP && nvcomp.has_gzip)) {
             dp.flags |= kDevPageSkipPortable;
         }
 
@@ -2310,24 +2327,45 @@ extern "C" int32_t tqex_gpu_decompress_batch_v1(const TqexGpuCodecPageDesc *page
     }
     lease.MarkStreamDirty();
 
-    // 7. Launch portable batched GPU decompression kernel for NONE / SNAPPY / LZ4_RAW
-    //    (and unsupported codec markers when mixed with valid pages).
+    // 7. Launch portable batched GPU decompression kernels for NONE / SNAPPY / LZ4_RAW /
+    //    RANS_32 / LZ4_RANS and in-tree portable RFC 8878 ZSTD back-to-back on `stream`,
+    //    followed by ONE single D2H status readback + sync.
     const bool run_portable_kernel = (portable_work_pages > 0u || unsupported_pages > 0u);
+    const bool run_portable_zstd = !portable_zstd_indices.empty();
     auto *d_dev_pages = reinterpret_cast<const DevicePageDesc *>(d_meta);
+    const uint32_t *d_zstd_idx =
+        need_zstd_idx_table ? reinterpret_cast<const uint32_t *>(d_meta + off_zstd_idx) : nullptr;
     auto *d_global_err = reinterpret_cast<int32_t *>(d_meta + off_err);
     auto *d_actual = reinterpret_cast<uint32_t *>(d_meta + off_actual);
     auto *d_status = reinterpret_cast<int32_t *>(d_meta + off_status);
 
-    if (run_portable_kernel) {
-        const uint32_t grid_blocks = std::min<uint32_t>(num_pages, kMaxGridBlocks);
-        DecompressBatchPortableKernel<<<grid_blocks, kCodecBlockThreads, 0, stream>>>(
-            d_dev_pages, num_pages, d_src_base, d_dst_base, d_scratch_base, d_actual, d_status,
-            d_global_err);
-        if (hipGetLastError() != hipSuccess) {
-            (void)hipStreamSynchronize(stream);
-            (void)hipGetLastError();
-            lease.ClearStreamDirty();
-            return TQEX_CODEC_ERR_DEVICE;
+    if (run_portable_kernel || run_portable_zstd) {
+        if (run_portable_kernel) {
+            const uint32_t grid_blocks = std::min<uint32_t>(num_pages, kMaxGridBlocks);
+            DecompressBatchPortableKernel<<<grid_blocks, kCodecBlockThreads, 0, stream>>>(
+                d_dev_pages, num_pages, d_src_base, d_dst_base, d_scratch_base, d_actual, d_status,
+                d_global_err);
+            if (hipGetLastError() != hipSuccess) {
+                (void)hipStreamSynchronize(stream);
+                (void)hipGetLastError();
+                lease.ClearStreamDirty();
+                return TQEX_CODEC_ERR_DEVICE;
+            }
+        }
+        if (run_portable_zstd) {
+            const uint32_t zstd_items =
+                need_zstd_idx_table ? static_cast<uint32_t>(portable_zstd_indices.size())
+                                    : num_pages;
+            zstd_lease.MarkStreamDirty();
+            if (tqex_gpu_zstd::LaunchPortableZstdDecompressBatch(
+                    d_dev_pages, d_zstd_idx, zstd_items, d_src_base, d_dst_base, zstd_lease,
+                    d_actual, d_status, d_global_err, stream) != hipSuccess) {
+                (void)hipStreamSynchronize(stream);
+                (void)hipGetLastError();
+                lease.ClearStreamDirty();
+                zstd_lease.ClearStreamDirty();
+                return TQEX_CODEC_ERR_DEVICE;
+            }
         }
         if (hipMemcpyAsync(h_meta + off_err, d_meta + off_err, meta_total - off_err,
                            hipMemcpyDeviceToHost, stream) != hipSuccess) {
@@ -2337,9 +2375,11 @@ extern "C" int32_t tqex_gpu_decompress_batch_v1(const TqexGpuCodecPageDesc *page
         if (hipStreamSynchronize(stream) != hipSuccess) {
             (void)hipGetLastError();
             lease.ClearStreamDirty();
+            zstd_lease.ClearStreamDirty();
             return TQEX_CODEC_ERR_DEVICE;
         }
         lease.ClearStreamDirty();
+        zstd_lease.ClearStreamDirty();
     } else {
         for (uint32_t i = 0u; i < num_pages; ++i) {
             h_actual[i] = 0u;

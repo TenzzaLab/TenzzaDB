@@ -923,3 +923,13 @@ extern "C" const tqex_tcr_fused::PairHeavyAPI *tqex_tl_pair_heavy_v1() {
         PairHeavyCreate, PairHeavyAcquireSlot, PairHeavySubmitSlot, PairHeavyFinish, PairHeavyDestroy};
     return &api;
 }
+
+namespace tqex_gpu_store_internal {
+namespace {
+__global__ void WarmupTcrFusedApiNoopKernel() {}
+} // namespace
+void WarmupTcrFusedApiModule(hipStream_t stream) {
+    WarmupTcrFusedApiNoopKernel<<<1, 1, 0, stream>>>();
+    (void)hipGetLastError();
+}
+} // namespace tqex_gpu_store_internal

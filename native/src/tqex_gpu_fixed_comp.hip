@@ -5227,9 +5227,11 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
         }
 
         // Partition chunks into waves matching half of the pre-warmed PinnedSlotLease
-        // (30 MiB waves on >= 64 GiB GPUs with 64 MiB slots, 15 MiB waves on 32 MiB slots).
+        // (60 MiB waves on >= 64 GiB GPUs with 128 MiB slots, 30 MiB on 64 MiB, 15 MiB on 32 MiB).
         const size_t kMaxWaveBytes =
-            (slot.bytes >= (64ULL << 20)) ? (30ULL << 20) : (15ULL << 20);
+            (slot.bytes >= (128ULL << 20)) ? (60ULL << 20)
+                                           : ((slot.bytes >= (64ULL << 20)) ? (30ULL << 20)
+                                                                            : (15ULL << 20));
         struct WaveRange {
             uint32_t c0;
             uint32_t c1;
@@ -8086,4 +8088,14 @@ int FixedCompGroupedDistinctRLE(const std::shared_ptr<GpuColEntry> &ek,
     return EmitWinners(win_slots, win_dists);
 }
 
+} // namespace tqex_gpu_store_internal
+
+namespace tqex_gpu_store_internal {
+namespace {
+__global__ void WarmupFixedCompNoopKernel() {}
+} // namespace
+void WarmupFixedCompModule(hipStream_t stream) {
+    WarmupFixedCompNoopKernel<<<1, 1, 0, stream>>>();
+    (void)hipGetLastError();
+}
 } // namespace tqex_gpu_store_internal

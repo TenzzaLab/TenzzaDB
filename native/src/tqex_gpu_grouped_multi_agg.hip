@@ -3330,3 +3330,13 @@ int ResGroupedFixedMultiAgg(
 }
 
 } // namespace tqex_gpu_store_internal
+
+namespace tqex_gpu_store_internal {
+namespace {
+__global__ void WarmupGroupedMultiAggNoopKernel() {}
+} // namespace
+void WarmupGroupedMultiAggModule(hipStream_t stream) {
+    WarmupGroupedMultiAggNoopKernel<<<1, 1, 0, stream>>>();
+    (void)hipGetLastError();
+}
+} // namespace tqex_gpu_store_internal

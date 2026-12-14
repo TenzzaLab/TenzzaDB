@@ -143,6 +143,32 @@ static bool UploadTzdbFixedColumnUnlocked(const TzdbTableHandle &tz,
 
 } // namespace
 
+bool EnsureGpuTzdbFixedCompColumn(const TzdbTableHandle &tz, uint64_t table_hash, uint32_t cidx,
+                                  const tqex_gpu_store::GpuColumnStoreAPI *store) {
+    const uint64_t total_rows = tz.total_rows();
+    if (!store || !TqexGpuStoreEnabled() || total_rows == 0ULL || total_rows > (1ULL << 30) ||
+        cidx >= tz.num_cols()) {
+        return false;
+    }
+    const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0u};
+    const int32_t cur = store->has_col(key);
+    if (cur == tqex_gpu_store::COL_FIXED_COMP || cur == tqex_gpu_store::COL_FIXED) {
+        tqex::SetStorageBackend("tzdb");
+        tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz.transport_kind()));
+        tqex::SetStorageColLayout(cur);
+        return true;
+    }
+    tqex::ScopedGpuUploadStripes stripe_lock(table_hash, cidx);
+    const int32_t recheck = store->has_col(key);
+    if (recheck == tqex_gpu_store::COL_FIXED_COMP || recheck == tqex_gpu_store::COL_FIXED) {
+        tqex::SetStorageBackend("tzdb");
+        tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz.transport_kind()));
+        tqex::SetStorageColLayout(recheck);
+        return true;
+    }
+    return UploadTzdbFixedColumnUnlocked(tz, key, cidx, total_rows, store);
+}
+
 bool TqexGpuStoreEnabled() {
     const char *env = std::getenv("TQEX_GPU_COLUMN_STORE");
     if (env && env[0] == '0' && env[1] == '\0') return false;

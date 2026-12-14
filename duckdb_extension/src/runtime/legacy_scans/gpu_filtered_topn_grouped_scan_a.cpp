@@ -11,10 +11,12 @@
 #include "duckdb/transaction/duck_transaction.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -108,14 +110,21 @@ bool TryGpuPointSelect(ExecutionContext &ctx, const NativePlan &plan,
     uint32_t match_cnt = 0u;
     bool sparse_done = false;
 
-    // Sparse-RG path when ZoneMap pruned RowGroups and full column is not yet resident.
-    if (!full_resident && pruned_ok &&
-        GpuFiltTopNShouldUseSparse(pr.pruned_rgs, pr.surviving.size(), pr.total_rgs,
-                                   pr.surviving_rows, pr.total_rows) &&
-        store->res_sparse_filtered_topn != nullptr) {
+    // Sparse-RG path when ZoneMap/Bloom64 pruned RowGroups and full column is not yet resident.
+    // Above ~128 surviving RGs (or > 50% surviving rows), full-column double-buffered compressed
+    // streaming beats O(num_rgs) per-RG sparse uploads and warms the full column in VRAM.
+    const bool use_sparse_point =
+        !full_resident && pruned_ok && pr.pruned_rgs > 0u && !pr.surviving.empty() &&
+        ((pr.surviving_rows * 2ULL <= pr.total_rows && pr.surviving.size() <= 128u) ||
+         pr.surviving.size() <= 16u) &&
+        store->res_sparse_filtered_topn != nullptr;
+
+    if (use_sparse_point) {
         if (EnsureGpuSparseRgFixed(ctx.client, rg_view, th, total_rows, filter_si,
                                    scan.output_types[pred.scan_slot], pr.surviving, store)) {
+            static const uint32_t kFastPass1Window = 64u;
             static const uint32_t kSparsePointWindow = 1024u;
+            static const size_t kSparseChunkRgs = 64u;
             tqex_gpu_store::ResFilteredTopNSpec sp_spec;
             std::memset(&sp_spec, 0, sizeof(sp_spec));
             sp_spec.table_hash = th;
@@ -128,7 +137,7 @@ bool TryGpuPointSelect(ExecutionContext &ctx, const NativePlan &plan,
             sp_spec.order_col_idx[0] = filter_cidx;
             sp_spec.order_is_str[0] = 0;
             sp_spec.order_desc[0] = 0;
-            sp_spec.window = kSparsePointWindow;
+            sp_spec.window = kFastPass1Window;
 
             std::vector<uint32_t> rg_ids;
             GpuFiltTopNExtractRgIds(pr.surviving, rg_ids);
@@ -138,15 +147,171 @@ bool TryGpuPointSelect(ExecutionContext &ctx, const NativePlan &plan,
                 &sp_cnt, tqex_gpu_store::kNoCol, nullptr, nullptr);
             if (GpuFiltTopNTraceEnabled()) {
                 std::fprintf(stderr,
-                             "TQEX_RES_FILTERED_TOPN_TRACE op=point_select_sparse rc=%d "
+                             "TQEX_RES_FILTERED_TOPN_TRACE op=point_select_sparse_p1 rc=%d "
                              "matches=%u surv_rgs=%llu pruned_rgs=%u\n",
                              sp_rc, static_cast<unsigned>(sp_cnt),
                              static_cast<unsigned long long>(pr.surviving.size()),
                              static_cast<unsigned>(pr.pruned_rgs));
             }
-            if (sp_rc == 0 && sp_cnt < kSparsePointWindow) {
+            if (sp_rc == 0 && sp_cnt < kFastPass1Window) {
                 match_cnt = sp_cnt;
                 sparse_done = true;
+            } else {
+                // Tier 2: exact chunked sparse scan across surviving RGs (avoids both 100+ MiB
+                // scratch OOM on wide surviving sets and loading pruned RGs on 64..2048 matches).
+                std::vector<uint32_t> accum_rids;
+                accum_rids.reserve(static_cast<size_t>(STANDARD_VECTOR_SIZE));
+                std::vector<uint32_t> chunk_buf(static_cast<size_t>(kSparsePointWindow), 0u);
+                bool chunk_ok = true;
+                bool exceeded_vector_cap = false;
+
+                auto scan_single_rg_tzdb_eq = [&](uint32_t rg_idx) -> bool {
+                    if (!rg_view.IsTzdb()) {
+                        return false;
+                    }
+                    const TzdbTableHandle &tz = *rg_view.Tzdb();
+                    if (filter_cidx >= tz.num_cols() || rg_idx >= tz.rg_count()) {
+                        return false;
+                    }
+                    const TzdbColSchema &sc = tz.col_schema(filter_cidx);
+                    const uint32_t eb = sc.type_width;
+                    const uint32_t rcnt = tz.row_count(rg_idx);
+                    const uint64_t rstart = tz.row_start(rg_idx);
+                    if (eb != 1u && eb != 2u && eb != 4u && eb != 8u) {
+                        return false;
+                    }
+                    std::vector<uint8_t> vals(static_cast<size_t>(rcnt) * eb, 0u);
+                    std::vector<uint64_t> vbits((rcnt + 63u) / 64u, 0ULL);
+                    std::string derr;
+                    if (!tz.DecodeFixedRgCpu(filter_cidx, rg_idx, vals.data(),
+                                             vbits.empty() ? nullptr : vbits.data(), derr)) {
+                        return false;
+                    }
+                    const bool is_signed = IsTzdbFixedSigned(sc.logical_type);
+                    const int64_t target = pred.vals[0];
+                    for (uint32_t r = 0u; r < rcnt; ++r) {
+                        if (!vbits.empty() && ((vbits[r >> 6u] >> (r & 63u)) & 1ULL) == 0ULL) {
+                            continue;
+                        }
+                        bool eq = false;
+                        const uint8_t *p = vals.data() + static_cast<size_t>(r) * eb;
+                        if (eb == 1u) {
+                            if (is_signed) {
+                                int8_t v = 0;
+                                std::memcpy(&v, p, 1u);
+                                eq = (static_cast<int64_t>(v) == target);
+                            } else {
+                                eq = (static_cast<int64_t>(p[0]) == target);
+                            }
+                        } else if (eb == 2u) {
+                            if (is_signed) {
+                                int16_t v = 0;
+                                std::memcpy(&v, p, 2u);
+                                eq = (static_cast<int64_t>(v) == target);
+                            } else {
+                                uint16_t v = 0;
+                                std::memcpy(&v, p, 2u);
+                                eq = (static_cast<int64_t>(v) == target);
+                            }
+                        } else if (eb == 4u) {
+                            if (is_signed) {
+                                int32_t v = 0;
+                                std::memcpy(&v, p, 4u);
+                                eq = (static_cast<int64_t>(v) == target);
+                            } else {
+                                uint32_t v = 0;
+                                std::memcpy(&v, p, 4u);
+                                eq = (static_cast<int64_t>(v) == target);
+                            }
+                        } else {
+                            if (is_signed) {
+                                int64_t v = 0;
+                                std::memcpy(&v, p, 8u);
+                                eq = (v == target);
+                            } else if (target >= 0LL) {
+                                uint64_t v = 0;
+                                std::memcpy(&v, p, 8u);
+                                eq = (v == static_cast<uint64_t>(target));
+                            }
+                        }
+                        if (eq) {
+                            if (accum_rids.size() >= static_cast<size_t>(STANDARD_VECTOR_SIZE)) {
+                                exceeded_vector_cap = true;
+                                return true;
+                            }
+                            accum_rids.push_back(static_cast<uint32_t>(rstart + r));
+                        }
+                    }
+                    return true;
+                };
+
+                // Worklist stack of [begin, end) ranges in rg_ids processed left-to-right.
+                std::vector<std::pair<size_t, size_t>> work;
+                for (size_t off = rg_ids.size(); off > 0u;) {
+                    const size_t lo = (off > kSparseChunkRgs) ? (off - kSparseChunkRgs) : 0u;
+                    work.push_back(std::make_pair(lo, off));
+                    off = lo;
+                }
+                sp_spec.window = kSparsePointWindow;
+                while (!work.empty() && chunk_ok && !exceeded_vector_cap) {
+                    const std::pair<size_t, size_t> rng = work.back();
+                    work.pop_back();
+                    const size_t cnt_rgs = rng.second - rng.first;
+                    uint32_t bcnt = 0u;
+                    const int brc = store->res_sparse_filtered_topn(
+                        &sp_spec, rg_ids.data() + rng.first, static_cast<uint32_t>(cnt_rgs),
+                        chunk_buf.data(), &bcnt, tqex_gpu_store::kNoCol, nullptr, nullptr);
+                    if (brc != 0) {
+                        if (cnt_rgs > 1u) {
+                            const size_t mid = rng.first + cnt_rgs / 2u;
+                            work.push_back(std::make_pair(mid, rng.second));
+                            work.push_back(std::make_pair(rng.first, mid));
+                        } else if (!scan_single_rg_tzdb_eq(rg_ids[rng.first])) {
+                            chunk_ok = false;
+                        }
+                        continue;
+                    }
+                    if (bcnt >= kSparsePointWindow) {
+                        if (cnt_rgs > 1u) {
+                            const size_t mid = rng.first + cnt_rgs / 2u;
+                            work.push_back(std::make_pair(mid, rng.second));
+                            work.push_back(std::make_pair(rng.first, mid));
+                        } else if (!scan_single_rg_tzdb_eq(rg_ids[rng.first])) {
+                            chunk_ok = false;
+                        }
+                        continue;
+                    }
+                    if (accum_rids.size() + static_cast<size_t>(bcnt) >
+                        static_cast<size_t>(STANDARD_VECTOR_SIZE)) {
+                        exceeded_vector_cap = true;
+                        break;
+                    }
+                    accum_rids.insert(accum_rids.end(), chunk_buf.begin(),
+                                      chunk_buf.begin() + static_cast<std::ptrdiff_t>(bcnt));
+                }
+
+                if (exceeded_vector_cap) {
+                    // > STANDARD_VECTOR_SIZE matches: TryGpuPointSelect only emits one vector, so
+                    // return false immediately without wastefully loading all pruned RGs into VRAM!
+                    return false;
+                }
+                if (chunk_ok) {
+                    std::sort(accum_rids.begin(), accum_rids.end());
+                    match_cnt = static_cast<uint32_t>(accum_rids.size());
+                    if (match_cnt > 0u) {
+                        std::memcpy(row_ids.data(), accum_rids.data(),
+                                    static_cast<size_t>(match_cnt) * sizeof(uint32_t));
+                    }
+                    sparse_done = true;
+                    if (GpuFiltTopNTraceEnabled()) {
+                        std::fprintf(stderr,
+                                     "TQEX_RES_FILTERED_TOPN_TRACE op=point_select_sparse_t2 "
+                                     "matches=%u surv_rgs=%llu pruned_rgs=%u\n",
+                                     static_cast<unsigned>(match_cnt),
+                                     static_cast<unsigned long long>(pr.surviving.size()),
+                                     static_cast<unsigned>(pr.pruned_rgs));
+                    }
+                }
             }
         }
     }
@@ -188,19 +353,25 @@ bool TryGpuPointSelect(ExecutionContext &ctx, const NativePlan &plan,
         storage_cols.push_back(
             ResolveLateFetchStorageIndex(dt, scan.column_ids[plan.filtered_output_sources[c]]));
     }
-    DataChunk fetched;
-    fetched.Initialize(ctx.client, plan.types);
     if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx.client, dt)) {
-        std::vector<uint32_t> match_rids(row_ids.begin(), row_ids.begin() + match_cnt);
+        std::vector<uint64_t> match_rids(static_cast<size_t>(match_cnt));
+        for (uint32_t i = 0u; i < match_cnt; ++i) {
+            match_rids[i] = static_cast<uint64_t>(row_ids[i]);
+        }
         std::vector<uint32_t> col_ids(storage_cols.size());
         for (size_t c = 0; c < storage_cols.size(); ++c) {
             col_ids[c] = static_cast<uint32_t>(storage_cols[c].GetPrimaryIndex());
         }
         std::string err;
-        if (!tz->FetchRowsByIds(match_rids, col_ids, fetched, err) || fetched.size() != match_cnt) {
+        if (!TqexFetchTzdbRowsFast(ctx.client, *tz, match_rids, col_ids, plan.types, out, err) ||
+            out.size() != match_cnt) {
             throw InternalException("resident GPU point select tzdb fetch failed: %s", err.c_str());
         }
-    } else {
+        return true;
+    }
+    DataChunk fetched;
+    fetched.Initialize(ctx.client, plan.types);
+    {
         Vector rowid_vec(LogicalType::ROW_TYPE, match_cnt);
         row_t *rdata = FlatVector::GetData<row_t>(rowid_vec);
         for (uint32_t i = 0u; i < match_cnt; ++i) rdata[i] = static_cast<row_t>(row_ids[i]);
@@ -466,71 +637,96 @@ bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
     bool use_direct_emitted_strs = false;
 
     // Helper: load non-full-resident columns for a specific RG slice into GpuSparseRgCache.
-    // Ensures at least one anchor column is present in sparse_rgs so ResolveRgBounds succeeds.
+    // Loads multiple distinct non-resident columns concurrently on multi-RG batches and ensures
+    // at least one anchor column is present in sparse_rgs so ResolveRgBounds succeeds.
     auto load_sparse_topn_slice = [&](const std::vector<tqex::RowGroupInfo> &rg_slice,
                                       bool load_emit_str) -> bool {
-        std::unordered_set<uint32_t> loaded_fixed;
-        std::unordered_set<uint32_t> loaded_str;
-        bool uploaded_any_sparse = false;
-
-        auto ensure_f = [&](StorageIndex si, const LogicalType &lt, bool force_sparse) -> bool {
-            const uint32_t cidx = static_cast<uint32_t>(si.GetPrimaryIndex());
-            if (!loaded_fixed.insert(cidx).second) {
-                return true;
-            }
-            if (!force_sparse && GpuFiltTopNIsFullFixedResident(store, th, total_rows, cidx)) {
-                return true;
-            }
-            if (!EnsureGpuSparseRgFixed(ctx.client, rg_view, th, total_rows, si, lt, rg_slice,
-                                        store)) {
-                return false;
-            }
-            uploaded_any_sparse = true;
-            return true;
+        struct SparseLoadTask {
+            bool is_str;
+            StorageIndex si;
+            LogicalType lt;
         };
-        auto ensure_s = [&](StorageIndex si, bool force_sparse) -> bool {
+        std::vector<SparseLoadTask> tasks;
+        std::unordered_set<uint32_t> seen_fixed;
+        std::unordered_set<uint32_t> seen_str;
+
+        auto enqueue_f = [&](StorageIndex si, const LogicalType &lt) {
             const uint32_t cidx = static_cast<uint32_t>(si.GetPrimaryIndex());
-            if (!loaded_str.insert(cidx).second) {
-                return true;
-            }
-            if (!force_sparse && GpuFiltTopNIsFullStrResident(store, th, total_rows, cidx)) {
-                return true;
-            }
-            if (!EnsureGpuSparseRgVarchar(ctx.client, rg_view, th, total_rows, si, rg_slice,
-                                          store)) {
-                return false;
-            }
-            uploaded_any_sparse = true;
-            return true;
+            if (!seen_fixed.insert(cidx).second) return;
+            if (GpuFiltTopNIsFullFixedResident(store, th, total_rows, cidx)) return;
+            SparseLoadTask t;
+            t.is_str = false;
+            t.si = si;
+            t.lt = lt;
+            tasks.push_back(t);
+        };
+        auto enqueue_s = [&](StorageIndex si) {
+            const uint32_t cidx = static_cast<uint32_t>(si.GetPrimaryIndex());
+            if (!seen_str.insert(cidx).second) return;
+            if (GpuFiltTopNIsFullStrResident(store, th, total_rows, cidx)) return;
+            SparseLoadTask t;
+            t.is_str = true;
+            t.si = si;
+            t.lt = LogicalType::VARCHAR;
+            tasks.push_back(t);
         };
 
         for (size_t p = 0; p < pset.fixed_preds.size(); ++p) {
-            if (!ensure_f(pred_si[p], scan.output_types[pset.fixed_preds[p].scan_slot], false)) {
-                return false;
-            }
+            enqueue_f(pred_si[p], scan.output_types[pset.fixed_preds[p].scan_slot]);
         }
         for (size_t k = 0; k < plan.ordered_sort_keys.size(); ++k) {
             if (spec.order_is_str[k]) {
-                if (!ensure_s(ord_si[k], false)) return false;
+                enqueue_s(ord_si[k]);
             } else {
-                if (!ensure_f(ord_si[k], plan.ordered_sort_keys[k].type, false)) return false;
+                enqueue_f(ord_si[k], plan.ordered_sort_keys[k].type);
             }
         }
-        if (pset.has_nonempty_str && !ensure_s(ne_si, false)) return false;
-        if (pset.has_like && !ensure_s(like_si, false)) return false;
-        if (load_emit_str && direct_single_str && !ensure_s(emit_str_si, false)) return false;
+        if (pset.has_nonempty_str) enqueue_s(ne_si);
+        if (pset.has_like) enqueue_s(like_si);
+        if (load_emit_str && direct_single_str) enqueue_s(emit_str_si);
 
-        if (!uploaded_any_sparse) {
-            if (spec.order_is_str[0]) {
-                if (!EnsureGpuSparseRgVarchar(ctx.client, rg_view, th, total_rows, ord_si[0],
-                                              rg_slice, store)) {
-                    return false;
-                }
-            } else {
-                if (!EnsureGpuSparseRgFixed(ctx.client, rg_view, th, total_rows, ord_si[0],
-                                            plan.ordered_sort_keys[0].type, rg_slice, store)) {
-                    return false;
-                }
+        if (tasks.empty()) {
+            SparseLoadTask anchor;
+            anchor.is_str = (spec.order_is_str[0] != 0);
+            anchor.si = ord_si[0];
+            anchor.lt = anchor.is_str ? LogicalType::VARCHAR : plan.ordered_sort_keys[0].type;
+            tasks.push_back(anchor);
+        }
+
+        auto run_task = [&](const SparseLoadTask &t) -> bool {
+            if (t.is_str) {
+                return EnsureGpuSparseRgVarchar(ctx.client, rg_view, th, total_rows, t.si,
+                                                rg_slice, store);
+            }
+            return EnsureGpuSparseRgFixed(ctx.client, rg_view, th, total_rows, t.si, t.lt,
+                                          rg_slice, store);
+        };
+
+        if (tasks.size() >= 2u && rg_slice.size() >= 4u) {
+            std::atomic<bool> failed(false);
+            tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
+            std::vector<std::thread> threads;
+            threads.reserve(tasks.size() - 1u);
+            for (size_t i = 1u; i < tasks.size(); ++i) {
+                threads.emplace_back([&, i]() {
+                    tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
+                    if (!run_task(tasks[i])) {
+                        failed.store(true, std::memory_order_release);
+                    }
+                });
+            }
+            if (!run_task(tasks[0])) {
+                failed.store(true, std::memory_order_release);
+            }
+            for (size_t i = 0u; i < threads.size(); ++i) {
+                threads[i].join();
+            }
+            return !failed.load(std::memory_order_acquire);
+        }
+
+        for (size_t i = 0u; i < tasks.size(); ++i) {
+            if (!run_task(tasks[i])) {
+                return false;
             }
         }
         return true;
@@ -615,11 +811,38 @@ bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
             }
 
             bool first_cached_batch = (cached_prefix_len > 0u);
-            size_t batch_sz = first_cached_batch ? cached_prefix_len : 1u;
+            size_t init_cold_batch = 1u;
+            if (!first_cached_batch && upper_bound_end >= 16u) {
+                // On large multi-RG tables, count leading RGs whose sort-key ZoneMaps overlap RG 0
+                // (up to 8): disjoint/sorted tables stay at batch_sz = 1, while overlapping
+                // partitions skip tiny 1/2-RG cold rounds without hurting small-table RG pruning.
+                const tqex::RowGroupInfo &rg0 = pr.surviving[0];
+                const size_t probe_lim = std::min<size_t>(upper_bound_end, 8u);
+                size_t overlap_cnt = 1u;
+                for (size_t i = 1u; i < probe_lim; ++i) {
+                    const tqex::RowGroupInfo &rgi = pr.surviving[i];
+                    const bool overlaps =
+                        !rg0.has_order_minmax || !rgi.has_order_minmax ||
+                        (ord0_desc ? (rgi.order_max >= rg0.order_min)
+                                   : (rgi.order_min <= rg0.order_max));
+                    if (!overlaps) {
+                        break;
+                    }
+                    ++overlap_cnt;
+                }
+                init_cold_batch = overlap_cnt;
+            }
+            size_t batch_sz = first_cached_batch ? cached_prefix_len : init_cold_batch;
             bool prog_ok = true;
 
             while (loaded_end < upper_bound_end) {
-                const size_t next_end = std::min<size_t>(upper_bound_end, loaded_end + batch_sz);
+                const size_t remaining = upper_bound_end - loaded_end;
+                const size_t eff_batch =
+                    (!first_cached_batch && loaded_end > 0u && batch_sz >= 8u &&
+                     remaining <= 96u && remaining <= batch_sz + (batch_sz >> 1u))
+                        ? remaining
+                        : batch_sz;
+                const size_t next_end = std::min<size_t>(upper_bound_end, loaded_end + eff_batch);
                 std::vector<tqex::RowGroupInfo> batch_slice(
                     pr.surviving.begin() + static_cast<std::ptrdiff_t>(loaded_end),
                     pr.surviving.begin() + static_cast<std::ptrdiff_t>(next_end));
@@ -716,9 +939,9 @@ bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
                 }
                 if (first_cached_batch) {
                     first_cached_batch = false;
-                    batch_sz = 1u;
+                    batch_sz = 4u;
                 } else {
-                    batch_sz = std::min<size_t>(batch_sz * 2u, 64u);
+                    batch_sz = std::min<size_t>(batch_sz * 4u, 64u);
                 }
             }
             if (GpuFiltTopNTraceEnabled() && executed_sparse) {
@@ -863,22 +1086,28 @@ bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
         storage_cols.push_back(
             ResolveLateFetchStorageIndex(dt, scan.column_ids[plan.ordered_output_sources[c]]));
     }
-    DataChunk fetched;
-    fetched.Initialize(ctx.client, plan.types);
     if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx.client, dt)) {
-        std::vector<uint32_t> slice_rids(static_cast<size_t>(out_n));
+        std::vector<uint64_t> slice_rids(static_cast<size_t>(out_n));
         for (idx_t i = 0; i < out_n; ++i) {
-            slice_rids[static_cast<size_t>(i)] = row_ids[static_cast<size_t>(begin + i)];
+            slice_rids[static_cast<size_t>(i)] =
+                static_cast<uint64_t>(row_ids[static_cast<size_t>(begin + i)]);
         }
         std::vector<uint32_t> col_ids(storage_cols.size());
         for (size_t c = 0; c < storage_cols.size(); ++c) {
             col_ids[c] = static_cast<uint32_t>(storage_cols[c].GetPrimaryIndex());
         }
         std::string err;
-        if (!tz->FetchRowsByIds(slice_rids, col_ids, fetched, err) || fetched.size() != out_n) {
+        if (!TqexFetchTzdbRowsFast(ctx.client, *tz, slice_rids, col_ids, plan.types, out, err) ||
+            out.size() != out_n) {
             throw InternalException("resident GPU Top-N tzdb fetch failed: %s", err.c_str());
         }
-    } else {
+        tqex::SetStorageBackend("tzdb");
+        tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz->transport_kind()));
+        return true;
+    }
+    DataChunk fetched;
+    fetched.Initialize(ctx.client, plan.types);
+    {
         Vector rowid_vec(LogicalType::ROW_TYPE, out_n);
         row_t *rdata = FlatVector::GetData<row_t>(rowid_vec);
         for (idx_t i = 0; i < out_n; ++i) {

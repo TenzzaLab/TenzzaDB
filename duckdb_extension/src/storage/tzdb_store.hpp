@@ -71,6 +71,39 @@ void WriteTzdbVarcharSliceToVector(const uint32_t *offsets, const uint8_t *bytes
                                    const uint64_t *valid_bits, uint32_t src_offset, idx_t count,
                                    Vector &vec);
 
+// Per-RG compact VARCHAR length + dictionary code representation returned by
+// ReadVarcharDictLensAndCodesForRgs (reads substream 0 + substream 2, skipping dict_bytes).
+struct TzdbVarcharRgLenCodes {
+    uint32_t rg_idx;
+    uint32_t row_count;
+    uint32_t dict_entries; // Includes entry 0 (NULL sentinel, length 0)
+    uint32_t empty_code;   // Dictionary code of "" or TZDB_NO_EMPTY_CODE
+    uint8_t has_null;      // 1 if any row may hold code 0 (NULL)
+    uint8_t code_bytes;    // 1, 2, or 3
+    uint8_t all_ascii;     // 1 if RG metadata guarantees all non-null bytes < 0x80
+    uint8_t reserved;
+    // dict_lens[code] is the exact UTF-8 byte length of dictionary entry `code` (dict_lens[0] == 0).
+    std::vector<uint32_t> dict_lens;
+    // Row dictionary codes in [0..dict_entries-1]; code 0 == NULL.
+    std::vector<uint32_t> codes;
+    // Optional LSB-first validity bitmask (empty when all rows are valid).
+    std::vector<uint64_t> valid_bits;
+
+    TzdbVarcharRgLenCodes()
+        : rg_idx(0u),
+          row_count(0u),
+          dict_entries(0u),
+          empty_code(TZDB_NO_EMPTY_CODE),
+          has_null(0u),
+          code_bytes(1u),
+          all_ascii(0u),
+          reserved(0u) {}
+};
+
+// Returns true when optional per-RG aggregate stats are opted in via environment
+// (`TQEX_TZDB_EMIT_AGG_STATS=1`); always false by default.
+bool TzdbDefaultEmitAggStats();
+
 // ============================================================================
 // TzdbTableHandle: Immutable Thread-Safe Handle to an Opened `.tzdb` File
 // ============================================================================
@@ -114,6 +147,20 @@ public:
     bool ColumnHasRefChunks(uint32_t col_idx) const {
         return col_idx < col_has_ref_chunks_.size() && col_has_ref_chunks_[col_idx] != 0u;
     }
+
+    // Total on-disk compressed bytes of column `col_idx` across all RGs (O(1)).
+    uint64_t ColumnCompressedBytes(uint32_t col_idx) const {
+        return col_idx < col_compressed_bytes_.size() ? col_compressed_bytes_[col_idx] : 0ULL;
+    }
+
+    // Returns true if RG metadata proves all non-null VARCHAR bytes in (col_idx, rg_idx) are
+    // 7-bit ASCII (so UTF-8 character count == byte length).
+    bool IsVarcharRgAllAscii(uint32_t col_idx, uint32_t rg_idx) const {
+        return (chunk(col_idx, rg_idx).zone_map.reserved[0] & TZDB_ZM_FLAG_ALL_ASCII) != 0u;
+    }
+
+    // Returns true if every RG in VARCHAR column `col_idx` is proven 7-bit ASCII.
+    bool IsVarcharColumnAllAscii(uint32_t col_idx) const;
 
     void FillGpuFixedChunkDesc(uint32_t col_idx, uint32_t rg_idx,
                                TzdbFixedDecodeChunkDesc &out_desc, bool sparse_local = false) const;
@@ -193,6 +240,46 @@ public:
                           const std::vector<uint32_t> &col_ids, DataChunk &out_chunk,
                           std::string &err) const;
 
+    // Substream-only VARCHAR dictionary reader for ungrouped COUNT(DISTINCT varchar_col):
+    // reads ONLY substream 0 + substream 1 (dict_ends + dict_bytes), skipping `codes` completely,
+    // and returns all per-RG referenced non-null unique dictionary strings in forward order.
+    // Sets `out_used_dict_only = false` cleanly (returning true) if any requested RG uses a
+    // non-dictionary codec or exceeds 32-bit offset limits so the caller can fall back.
+    bool ReadVarcharDictEntriesCpu(uint32_t col_idx, const uint32_t *rg_ids, uint32_t num_rgs,
+                                   std::vector<uint32_t> &out_offsets,
+                                   std::vector<uint8_t> &out_bytes,
+                                   uint64_t &out_non_null_rows, bool &out_used_dict_only,
+                                   std::string &err,
+                                   uint64_t *out_disk_bytes_read = nullptr) const;
+
+    // Substream-only VARCHAR length + dictionary code reader: reads ONLY substream 0 (dict_ends)
+    // and substream 2 (codes), skipping 100% of substream 1 (dict_bytes, ~80% of compressed bytes).
+    // Returns per-RG (dict_lens[], codes[], valid_bits[]) with exact UTF-8 byte lengths.
+    // Sets `out_used_substream_only = false` cleanly (returning true) if any RG cannot be served
+    // via substreams alone.
+    bool ReadVarcharDictLensAndCodesForRgs(uint32_t col_idx, const uint32_t *rg_ids,
+                                           uint32_t num_rgs,
+                                           std::vector<TzdbVarcharRgLenCodes> &out_rgs,
+                                           bool &out_used_substream_only, std::string &err,
+                                           uint64_t *out_disk_bytes_read = nullptr,
+                                           bool utf8_char_lengths = false) const;
+
+    // Flat per-row UTF-8 byte-length reader built on ReadVarcharDictLensAndCodesForRgs (skips
+    // dict_bytes completely). `out_valid_bits` is empty when all returned rows are valid.
+    bool ReadVarcharLengthsOnlyCpu(uint32_t col_idx, const uint32_t *rg_ids, uint32_t num_rgs,
+                                   std::vector<uint32_t> &out_lengths,
+                                   std::vector<uint64_t> &out_valid_bits,
+                                   bool &out_used_len_only, std::string &err,
+                                   uint64_t *out_disk_bytes_read = nullptr) const;
+
+    // Extracts a complete superset of non-null integer values across requested RGs. For RLE RGs
+    // (TZDB_INNER_RLE), reads only run values without expanding runs; for CONSTANT/ALL_NULL RGs,
+    // resolves from metadata with zero I/O; for non-RLE RGs in mixed columns, seamlessly extracts
+    // dict/raw values so `out_vals` always covers all distinct non-null values.
+    bool ReadFixedRleUniqueValuesCpu(uint32_t col_idx, const uint32_t *rg_ids, uint32_t num_rgs,
+                                     std::vector<int64_t> &out_vals, bool &out_all_rle,
+                                     std::string &err) const;
+
 private:
     TzdbTableHandle();
 
@@ -223,6 +310,7 @@ private:
     std::vector<TzdbChunkDesc> chunks_by_col_rg_;
     std::vector<TzdbRgAggStats> agg_stats_by_col_rg_;
     std::vector<uint8_t> col_has_ref_chunks_;
+    std::vector<uint64_t> col_compressed_bytes_;
     std::vector<uint64_t> rg_row_starts_;
     std::vector<uint32_t> rg_row_counts_;
     std::vector<uint32_t> rg_stripe_idx_;
@@ -321,11 +409,13 @@ struct TzdbParallelWriteOptions {
     uint32_t outer_codec_pref;
     uint32_t rg_target_rows;
     bool append;
+    bool emit_agg_stats;
 
     TzdbParallelWriteOptions()
         : outer_codec_pref(TQEX_TZDB_OUTER_PREF_AUTO),
           rg_target_rows(122880u),
-          append(false) {}
+          append(false),
+          emit_agg_stats(false) {}
 };
 
 // Per-worker-thread incremental RG accumulator (zero DataChunk cloning; O(1) constant / all-NULL

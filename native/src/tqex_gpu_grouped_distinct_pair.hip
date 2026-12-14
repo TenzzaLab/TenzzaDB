@@ -3723,3 +3723,13 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
 }
 
 } // namespace tqex_gpu_store_internal
+
+namespace tqex_gpu_store_internal {
+namespace {
+__global__ void WarmupGroupedDistinctPairNoopKernel() {}
+} // namespace
+void WarmupGroupedDistinctPairModule(hipStream_t stream) {
+    WarmupGroupedDistinctPairNoopKernel<<<1, 1, 0, stream>>>();
+    (void)hipGetLastError();
+}
+} // namespace tqex_gpu_store_internal

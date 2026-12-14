@@ -5,6 +5,7 @@
 #include "runtime/legacy_scans/packed_varchar_reader.hpp"
 
 #include "duckdb/common/bitpacking.hpp"
+#include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/function/compression_function.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
@@ -25,6 +26,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <limits>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -113,8 +115,385 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p,
                     ResolveLateFetchStorageIndex(dt, scan.column_ids[shape.spec.key_slot]);
                 const StorageIndex str_si =
                     ResolveLateFetchStorageIndex(dt, scan.column_ids[shape.spec.value_slot]);
+                const uint32_t key_cidx = static_cast<uint32_t>(key_si.GetPrimaryIndex());
+                const uint32_t str_cidx = static_cast<uint32_t>(str_si.GetPrimaryIndex());
                 const uint64_t th = TqexGpuTableHash(dt);
                 p.aggregate_backend.Wait();
+
+                auto emit_len_avg_rows = [&](const std::vector<tqex_gpu_store::FixedLenAvgRow> &res_rows,
+                                             unsigned res_n, const char *trace_tag) {
+                    const unsigned begin =
+                        std::min<unsigned>(static_cast<unsigned>(p.grouped_offset), res_n);
+                    const unsigned end = std::min<unsigned>(
+                        begin + static_cast<unsigned>(p.grouped_limit), res_n);
+                    out.SetCardinality(end - begin);
+                    for (unsigned i = begin; i < end; ++i) {
+                        const auto &r = res_rows[i];
+                        for (idx_t c = 0; c < p.types.size(); ++c) {
+                            const auto src = p.grouped_output_sources[c];
+                            out.SetValue(
+                                c, i - begin,
+                                src == 0 ? (r.is_null ? Value(key_type)
+                                                      : GroupedKeyValue(key_type, r.key))
+                                : src == 1 + shape.avg_aggregate_index
+                                    ? Value::DOUBLE(double(r.len_sum) / double(r.count))
+                                    : Value::BIGINT(static_cast<int64_t>(r.count)));
+                        }
+                    }
+                    if (std::getenv("TQEX_LENGTH_AVG_TRACE")) {
+                        std::fprintf(stderr, "TQEX_RES_FIXED_LEN_AVG rows=%u mode=%s path=%s\n",
+                                     end - begin, byte_length ? "bytes" : "utf8", trace_tag);
+                    }
+                    if (state.hook_state_ref) {
+                        state.hook_state_ref->RecordExecutionPath(
+                            "fused", "grouped_fixed_length_avg_topn");
+                    }
+                };
+
+                // Substream LENGTH/OCTET_LENGTH-only fast path for `.tzdb`:
+                // When the full VARCHAR column is NOT yet resident in VRAM, read ONLY dict_ends +
+                // codes for every 7-bit ASCII RG (skipping 100% of dict_bytes, ~80% of bytes on
+                // disk!), and for any non-ASCII RG when UTF-8 char length is requested, read
+                // dict_bytes ONLY for that RG and count UTF-8 codepoints once per unique dict entry.
+                const bool full_str_resident =
+                    (store->has_col({th, total_rows, str_cidx, 0u}) != tqex_gpu_store::COL_ABSENT);
+                if (!full_str_resident) {
+                    if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx.client, dt)) {
+                        if (str_cidx < tz->num_cols() && key_cidx < tz->num_cols()) {
+                            const uint32_t len_u16_cidx =
+                                (byte_length ? 0x80000000u : 0xA0000000u) | str_cidx;
+                            const uint32_t len_i32_cidx =
+                                (byte_length ? 0x40000000u : 0x60000000u) | str_cidx;
+
+                            // Hot hit 1: compact u16 length buffer already in GpuColumnStore.
+                            if (store->has_col({th, total_rows, len_u16_cidx, 0u}) ==
+                                    tqex_gpu_store::COL_VARCHAR_FLAT &&
+                                EnsureGpuFixedCompColumn(ctx.client, dt, th, total_rows, key_si,
+                                                         key_type, store)) {
+                                std::vector<tqex_gpu_store::FixedLenAvgRow> res_rows(win);
+                                unsigned res_n = 0u;
+                                const int res_rc =
+                                    store->res_fixed_len_avg_topn_v2
+                                        ? store->res_fixed_len_avg_topn_v2(
+                                              th, total_rows, key_cidx, len_u16_cidx,
+                                              /*byte_length=*/1, /*filter_nonempty=*/1,
+                                              shape.spec.min_activity_count,
+                                              shape.spec.descending ? 1 : 0, win, res_rows.data(),
+                                              &res_n)
+                                        : store->res_fixed_len_avg_topn(
+                                              th, total_rows, key_cidx, len_u16_cidx,
+                                              /*filter_nonempty=*/1, shape.spec.min_activity_count,
+                                              shape.spec.descending ? 1 : 0, win, res_rows.data(),
+                                              &res_n);
+                                if (res_rc == 0) {
+                                    tqex::SetStorageBackend("tzdb");
+                                    tqex::SetStorageIoTransport(
+                                        tqex::IoTransportKindToName(tz->transport_kind()));
+                                    tqex::SetStorageColLayout(tqex_gpu_store::COL_VARCHAR_FLAT);
+                                    emit_len_avg_rows(res_rows, res_n, "tzdb_len_u16_hot");
+                                    return true;
+                                }
+                            }
+
+                            // Helper: run GPU grouped multi-agg over (key_cidx, len_i32_cidx > 0)
+                            // for wide sparse integer keys (key_span > 524288).
+                            auto run_sparse_key_len_i32 = [&]() -> bool {
+                                if (!store->res_grouped_fixed_multi_agg) return false;
+                                tqex_gpu_store::TqexGpuMultiAggFilter flt;
+                                flt.col_id = len_i32_cidx;
+                                flt.pred_op = tqex_gpu_store::MA_PRED_GT;
+                                flt.val = 0LL;
+                                tqex_gpu_store::TqexGpuMultiAggKey gkey;
+                                gkey.col_id = key_cidx;
+                                gkey.transform = tqex_gpu_store::MA_KEY_IDENTITY;
+                                gkey.cmp_val = 0LL;
+                                tqex_gpu_store::TqexGpuMultiAggSpec aspec;
+                                std::memset(&aspec, 0, sizeof(aspec));
+                                aspec.kind = tqex_gpu_store::MA_AGG_SUM_I64;
+                                aspec.col_id = len_i32_cidx;
+                                static const int kMaxGroups = 262144;
+                                std::vector<int64_t> out_k(kMaxGroups);
+                                std::vector<uint8_t> out_kn(kMaxGroups);
+                                std::vector<uint64_t> out_lo(kMaxGroups);
+                                std::vector<int64_t> out_hi(kMaxGroups);
+                                std::vector<int64_t> out_cnt(kMaxGroups);
+                                int ng = 0;
+                                const int rc = store->res_grouped_fixed_multi_agg(
+                                    th, total_rows, &flt, 1, &gkey, 1, &aspec, 1, out_k.data(),
+                                    out_kn.data(), out_lo.data(), out_hi.data(), out_cnt.data(),
+                                    kMaxGroups, &ng);
+                                if (rc != 0) return false;
+                                std::vector<tqex_gpu_store::FixedLenAvgRow> rows;
+                                rows.reserve(static_cast<size_t>(ng));
+                                for (int g = 0; g < ng; ++g) {
+                                    if (static_cast<uint64_t>(out_cnt[g]) <=
+                                        shape.spec.min_activity_count) {
+                                        continue;
+                                    }
+                                    if (out_hi[g] != 0LL) return false;
+                                    tqex_gpu_store::FixedLenAvgRow r;
+                                    r.key = out_k[g];
+                                    r.count = static_cast<uint64_t>(out_cnt[g]);
+                                    r.len_sum = out_lo[g];
+                                    r.is_null = out_kn[g];
+                                    r._pad = 0u;
+                                    rows.push_back(r);
+                                }
+                                std::sort(rows.begin(), rows.end(),
+                                          [&](const tqex_gpu_store::FixedLenAvgRow &a,
+                                              const tqex_gpu_store::FixedLenAvgRow &b) {
+                                              const double aa =
+                                                  double(a.len_sum) / double(a.count);
+                                              const double bb =
+                                                  double(b.len_sum) / double(b.count);
+                                              if (aa != bb) {
+                                                  return shape.spec.descending ? (aa > bb)
+                                                                               : (aa < bb);
+                                              }
+                                              if (a.is_null != b.is_null) return !a.is_null;
+                                              return a.key < b.key;
+                                          });
+                                const unsigned take =
+                                    std::min<unsigned>(win, static_cast<unsigned>(rows.size()));
+                                tqex::SetStorageBackend("tzdb");
+                                tqex::SetStorageIoTransport(
+                                    tqex::IoTransportKindToName(tz->transport_kind()));
+                                tqex::SetStorageColLayout(tqex_gpu_store::COL_FIXED);
+                                emit_len_avg_rows(rows, take, "tzdb_len_i32");
+                                return true;
+                            };
+
+                            // Hot hit 2: compact i32 length buffer already in GpuColumnStore.
+                            if (store->has_col({th, total_rows, len_i32_cidx, 0u}) ==
+                                    tqex_gpu_store::COL_FIXED &&
+                                EnsureGpuFixedCompColumn(ctx.client, dt, th, total_rows, key_si,
+                                                         key_type, store) &&
+                                run_sparse_key_len_i32()) {
+                                return true;
+                            }
+
+                            // Cold substream length-only load: O(num_rgs) metadata check first.
+                            bool key_has_mm = true;
+                            int64_t key_min = std::numeric_limits<int64_t>::max();
+                            int64_t key_max = std::numeric_limits<int64_t>::min();
+                            const uint32_t n_rgs = tz->rg_count();
+                            for (uint32_t rg = 0u; rg < n_rgs; ++rg) {
+                                const TzdbChunkDesc &kcd = tz->chunk(key_cidx, rg);
+                                if (kcd.row_count > 0u && kcd.validity_mode != TZDB_VAL_ALL_NULL) {
+                                    if (!kcd.zone_map.has_min_max) {
+                                        key_has_mm = false;
+                                    } else {
+                                        if (kcd.zone_map.min_i64 < key_min) {
+                                            key_min = kcd.zone_map.min_i64;
+                                        }
+                                        if (kcd.zone_map.max_i64 > key_max) {
+                                            key_max = kcd.zone_map.max_i64;
+                                        }
+                                    }
+                                }
+                            }
+                            const bool key_is_dense =
+                                key_has_mm && key_max >= key_min &&
+                                (static_cast<uint64_t>(key_max) - static_cast<uint64_t>(key_min)) <
+                                    524288ULL;
+
+                            const bool can_u16 =
+                                key_is_dense && (store->upload_varchar_flat != nullptr);
+                            const bool can_i32 =
+                                !can_u16 && (store->upload_fixed != nullptr) &&
+                                (store->res_grouped_fixed_multi_agg != nullptr);
+
+                            if (can_u16 || can_i32) {
+                                // Overlap substream length read with key column GPU upload!
+                                std::vector<TzdbVarcharRgLenCodes> rg_lencodes;
+                                bool used_substream = false;
+                                std::string lerr;
+                                bool len_read_ok = false;
+                                bool key_ok = false;
+                                tqex::TqexStorageStatsState *parent_stats =
+                                    tqex::CurrentStorageStatsState();
+                                std::thread key_thr([&]() {
+                                    tqex::ScopedStorageStatsContext guard(parent_stats);
+                                    key_ok = EnsureGpuFixedCompColumn(ctx.client, dt, th,
+                                                                      total_rows, key_si, key_type,
+                                                                      store);
+                                });
+                                len_read_ok = tz->ReadVarcharDictLensAndCodesForRgs(
+                                    str_cidx, nullptr, 0u, rg_lencodes, used_substream, lerr,
+                                    nullptr, /*utf8_char_lengths=*/!byte_length);
+                                key_thr.join();
+
+                                if (len_read_ok && used_substream && key_ok &&
+                                    rg_lencodes.size() == static_cast<size_t>(n_rgs)) {
+                                    const size_t hw = static_cast<size_t>(std::max<idx_t>(
+                                        1, TaskScheduler::GetScheduler(ctx.client)
+                                               .NumberOfThreads()));
+                                    const size_t nw = std::min<size_t>(
+                                        {hw, static_cast<size_t>(16u), rg_lencodes.size()});
+                                    if (can_u16) {
+                                        std::vector<uint16_t> row_len(
+                                            static_cast<size_t>(total_rows), 0xFFFFu);
+                                        std::atomic<bool> u16_ovf(false);
+                                        std::atomic<uint64_t> empty_cnt(0ULL);
+                                        std::atomic<uint64_t> null_cnt(0ULL);
+                                        std::atomic<size_t> next_rg(0u);
+                                        auto fill_u16 = [&]() {
+                                            uint64_t le = 0ULL, ln = 0ULL;
+                                            for (;;) {
+                                                const size_t i = next_rg.fetch_add(
+                                                    1u, std::memory_order_relaxed);
+                                                if (i >= rg_lencodes.size()) break;
+                                                const TzdbVarcharRgLenCodes &rg = rg_lencodes[i];
+                                                const uint64_t rstart = tz->row_start(rg.rg_idx);
+                                                const uint32_t rc = rg.row_count;
+                                                uint16_t *dst = row_len.data() + rstart;
+                                                const uint32_t *dl = rg.dict_lens.data();
+                                                const uint32_t *cd = rg.codes.data();
+                                                if (rg.has_null) {
+                                                    for (uint32_t r = 0u; r < rc; ++r) {
+                                                        const uint32_t c = cd[r];
+                                                        if (c == 0u) {
+                                                            dst[r] = 0xFFFFu;
+                                                            ++ln;
+                                                        } else {
+                                                            const uint32_t len = dl[c];
+                                                            if (len >= 0xFFFFu) {
+                                                                u16_ovf.store(
+                                                                    true,
+                                                                    std::memory_order_relaxed);
+                                                                return;
+                                                            }
+                                                            if (len == 0u) ++le;
+                                                            dst[r] = static_cast<uint16_t>(len);
+                                                        }
+                                                    }
+                                                } else {
+                                                    for (uint32_t r = 0u; r < rc; ++r) {
+                                                        const uint32_t len = dl[cd[r]];
+                                                        if (len >= 0xFFFFu) {
+                                                            u16_ovf.store(
+                                                                true, std::memory_order_relaxed);
+                                                            return;
+                                                        }
+                                                        if (len == 0u) ++le;
+                                                        dst[r] = static_cast<uint16_t>(len);
+                                                    }
+                                                }
+                                            }
+                                            empty_cnt.fetch_add(le, std::memory_order_relaxed);
+                                            null_cnt.fetch_add(ln, std::memory_order_relaxed);
+                                        };
+                                        if (nw <= 1u) {
+                                            fill_u16();
+                                        } else {
+                                            std::vector<std::thread> ths;
+                                            ths.reserve(nw - 1u);
+                                            for (size_t w = 1u; w < nw; ++w) {
+                                                ths.emplace_back(fill_u16);
+                                            }
+                                            fill_u16();
+                                            for (size_t i = 0u; i < ths.size(); ++i) ths[i].join();
+                                        }
+                                        if (!u16_ovf.load(std::memory_order_acquire)) {
+                                            const uint32_t zero_end = 0u;
+                                            const tqex_gpu_store::ColKey lkey{th, total_rows,
+                                                                              len_u16_cidx, 0u};
+                                            if (store->upload_varchar_flat(
+                                                    lkey, nullptr, 0ULL, &zero_end, nullptr, 0u,
+                                                    row_len.data(), total_rows,
+                                                    empty_cnt.load(std::memory_order_relaxed),
+                                                    null_cnt.load(std::memory_order_relaxed)) ==
+                                                0) {
+                                                std::vector<tqex_gpu_store::FixedLenAvgRow>
+                                                    res_rows(win);
+                                                unsigned res_n = 0u;
+                                                const int res_rc =
+                                                    store->res_fixed_len_avg_topn_v2
+                                                        ? store->res_fixed_len_avg_topn_v2(
+                                                              th, total_rows, key_cidx,
+                                                              len_u16_cidx, /*byte_length=*/1,
+                                                              /*filter_nonempty=*/1,
+                                                              shape.spec.min_activity_count,
+                                                              shape.spec.descending ? 1 : 0, win,
+                                                              res_rows.data(), &res_n)
+                                                        : store->res_fixed_len_avg_topn(
+                                                              th, total_rows, key_cidx,
+                                                              len_u16_cidx, /*filter_nonempty=*/1,
+                                                              shape.spec.min_activity_count,
+                                                              shape.spec.descending ? 1 : 0, win,
+                                                              res_rows.data(), &res_n);
+                                                if (res_rc == 0) {
+                                                    tqex::SetStorageBackend("tzdb");
+                                                    tqex::SetStorageIoTransport(
+                                                        tqex::IoTransportKindToName(
+                                                            tz->transport_kind()));
+                                                    tqex::SetStorageColLayout(
+                                                        tqex_gpu_store::COL_VARCHAR_FLAT);
+                                                    emit_len_avg_rows(res_rows, res_n,
+                                                                      "tzdb_len_u16_cold");
+                                                    return true;
+                                                }
+                                            }
+                                        }
+                                    } else if (can_i32) {
+                                        std::vector<int32_t> row_len32(
+                                            static_cast<size_t>(total_rows), 0);
+                                        std::atomic<bool> i32_ovf(false);
+                                        std::atomic<size_t> next_rg(0u);
+                                        auto fill_i32 = [&]() {
+                                            for (;;) {
+                                                const size_t i = next_rg.fetch_add(
+                                                    1u, std::memory_order_relaxed);
+                                                if (i >= rg_lencodes.size()) break;
+                                                const TzdbVarcharRgLenCodes &rg = rg_lencodes[i];
+                                                const uint64_t rstart = tz->row_start(rg.rg_idx);
+                                                const uint32_t rc = rg.row_count;
+                                                int32_t *dst = row_len32.data() + rstart;
+                                                const uint32_t *dl = rg.dict_lens.data();
+                                                const uint32_t *cd = rg.codes.data();
+                                                for (uint32_t r = 0u; r < rc; ++r) {
+                                                    const uint32_t c = cd[r];
+                                                    if (rg.has_null && c == 0u) {
+                                                        dst[r] = 0;
+                                                    } else {
+                                                        const uint32_t len = dl[c];
+                                                        if (len > 0x7FFFFFFFu) {
+                                                            i32_ovf.store(
+                                                                true, std::memory_order_relaxed);
+                                                            return;
+                                                        }
+                                                        dst[r] = static_cast<int32_t>(len);
+                                                    }
+                                                }
+                                            }
+                                        };
+                                        if (nw <= 1u) {
+                                            fill_i32();
+                                        } else {
+                                            std::vector<std::thread> ths;
+                                            ths.reserve(nw - 1u);
+                                            for (size_t w = 1u; w < nw; ++w) {
+                                                ths.emplace_back(fill_i32);
+                                            }
+                                            fill_i32();
+                                            for (size_t i = 0u; i < ths.size(); ++i) ths[i].join();
+                                        }
+                                        if (!i32_ovf.load(std::memory_order_acquire)) {
+                                            const tqex_gpu_store::ColKey lkey{th, total_rows,
+                                                                              len_i32_cidx, 0u};
+                                            if (store->upload_fixed(lkey, row_len32.data(), 4,
+                                                                    nullptr, total_rows, 0) == 0 &&
+                                                run_sparse_key_len_i32()) {
+                                                return true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 std::vector<GpuFixedCompColSpec> fixed_cols;
                 fixed_cols.push_back(GpuFixedCompColSpec(key_si, key_type));
                 std::vector<StorageIndex> str_cols;
@@ -126,45 +505,15 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p,
                     const int res_rc =
                         store->res_fixed_len_avg_topn_v2
                             ? store->res_fixed_len_avg_topn_v2(
-                                  th, total_rows,
-                                  static_cast<uint32_t>(key_si.GetPrimaryIndex()),
-                                  static_cast<uint32_t>(str_si.GetPrimaryIndex()),
-                                  byte_length ? 1 : 0, /*filter_nonempty=*/1,
-                                  shape.spec.min_activity_count,
+                                  th, total_rows, key_cidx, str_cidx, byte_length ? 1 : 0,
+                                  /*filter_nonempty=*/1, shape.spec.min_activity_count,
                                   shape.spec.descending ? 1 : 0, win, res_rows.data(), &res_n)
                             : store->res_fixed_len_avg_topn(
-                                  th, total_rows,
-                                  static_cast<uint32_t>(key_si.GetPrimaryIndex()),
-                                  static_cast<uint32_t>(str_si.GetPrimaryIndex()),
+                                  th, total_rows, key_cidx, str_cidx,
                                   /*filter_nonempty=*/1, shape.spec.min_activity_count,
                                   shape.spec.descending ? 1 : 0, win, res_rows.data(), &res_n);
                     if (res_rc == 0) {
-                        const unsigned begin =
-                            std::min<unsigned>(static_cast<unsigned>(p.grouped_offset), res_n);
-                        const unsigned end = std::min<unsigned>(
-                            begin + static_cast<unsigned>(p.grouped_limit), res_n);
-                        out.SetCardinality(end - begin);
-                        for (unsigned i = begin; i < end; ++i) {
-                            const auto &r = res_rows[i];
-                            for (idx_t c = 0; c < p.types.size(); ++c) {
-                                const auto src = p.grouped_output_sources[c];
-                                out.SetValue(
-                                    c, i - begin,
-                                    src == 0 ? (r.is_null ? Value(key_type)
-                                                          : GroupedKeyValue(key_type, r.key))
-                                    : src == 1 + shape.avg_aggregate_index
-                                        ? Value::DOUBLE(double(r.len_sum) / double(r.count))
-                                        : Value::BIGINT(static_cast<int64_t>(r.count)));
-                            }
-                        }
-                        if (std::getenv("TQEX_LENGTH_AVG_TRACE")) {
-                            std::fprintf(stderr, "TQEX_RES_FIXED_LEN_AVG rows=%u mode=%s\n",
-                                         end - begin, byte_length ? "bytes" : "utf8");
-                        }
-                        if (state.hook_state_ref) {
-                            state.hook_state_ref->RecordExecutionPath(
-                                "fused", "grouped_fixed_length_avg_topn");
-                        }
+                        emit_len_avg_rows(res_rows, res_n, "full_varchar");
                         return true;
                     }
                 }

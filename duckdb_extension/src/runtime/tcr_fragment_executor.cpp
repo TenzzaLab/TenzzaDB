@@ -496,7 +496,7 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
             fail_reason = "GROUP BY exceeds 16 key limit";
             return nullptr;
         }
-        if (agg.expressions.size() > TQEX_GROUPED_AGG_MAX_AGGS) {
+        if (!agg.groups.empty() && agg.expressions.size() > TQEX_GROUPED_AGG_MAX_AGGS) {
             fail_reason = "Aggregate exceeds 16 aggregate expressions limit";
             return nullptr;
         }

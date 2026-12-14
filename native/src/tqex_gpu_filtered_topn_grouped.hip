@@ -6158,3 +6158,13 @@ int ResSelectiveGroupedTopN(const ResSelectiveGroupSpec *spec,
 }
 
 } // namespace tqex_gpu_store_internal
+
+namespace tqex_gpu_store_internal {
+namespace {
+__global__ void WarmupFilteredTopnGroupedNoopKernel() {}
+} // namespace
+void WarmupFilteredTopnGroupedModule(hipStream_t stream) {
+    WarmupFilteredTopnGroupedNoopKernel<<<1, 1, 0, stream>>>();
+    (void)hipGetLastError();
+}
+} // namespace tqex_gpu_store_internal

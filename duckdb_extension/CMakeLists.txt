@@ -3,6 +3,16 @@ cmake_minimum_required(VERSION 3.5...3.29)
 set(TARGET_NAME tqex_planner)
 set(EXTENSION_NAME ${TARGET_NAME}_extension)
 
+if(NOT CMAKE_CXX_COMPILER_LAUNCHER)
+  find_program(_tqex_compiler_launcher NAMES sccache ccache)
+  if(_tqex_compiler_launcher)
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${_tqex_compiler_launcher}")
+    if(NOT CMAKE_C_COMPILER_LAUNCHER)
+      set(CMAKE_C_COMPILER_LAUNCHER "${_tqex_compiler_launcher}")
+    endif()
+  endif()
+endif()
+
 project(${TARGET_NAME})
 
 set(_tqex_is_duckdb_130 OFF)

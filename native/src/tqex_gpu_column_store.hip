@@ -8,6 +8,23 @@
 
 #include <thread>
 
+namespace tqex_gpu_zstd {
+void WarmupGpuZstdModule(hipStream_t stream);
+} // namespace tqex_gpu_zstd
+
+namespace tqex_gpu_store_internal {
+void WarmupTzdbCodecModule(hipStream_t stream);
+void WarmupFixedCompModule(hipStream_t stream);
+void WarmupVarcharNativeModule(hipStream_t stream);
+void WarmupSparseRgModule(hipStream_t stream);
+void WarmupFilteredTopnGroupedModule(hipStream_t stream);
+void WarmupGroupedDistinctPairModule(hipStream_t stream);
+void WarmupGroupedMultiAggModule(hipStream_t stream);
+void WarmupStringGroupedAggModule(hipStream_t stream);
+void WarmupTcrFusedApiModule(hipStream_t stream);
+void WarmupTcrStringFusedApiModule(hipStream_t stream);
+} // namespace tqex_gpu_store_internal
+
 namespace {
 
 // ============================================================================
@@ -475,6 +492,7 @@ static int StoreSetTablePinned(uint64_t table_hash, const uint32_t *col_ids, uin
 
 static uint64_t StorePinnedBytes() { return Store().PinnedBytes(); }
 
+
 static int WarmupRuntimeOnce() {
     int dev_count = 0;
     if (hipGetDeviceCount(&dev_count) != hipSuccess || dev_count <= 0) {
@@ -506,7 +524,11 @@ static int WarmupRuntimeOnce() {
     // global lock-order invariants, and all leases are released cleanly before return.
     (void)tqex_fast_pool::WarmPool(0);
     {
-        constexpr unsigned kRingSlots = tqex_fast_pool::kPinnedRingSlots;
+        const size_t full_slot_bytes = tqex_fast_pool::DefaultPinnedSlotBytes();
+        const unsigned kRingSlots =
+            (full_slot_bytes >= (128ULL << 20))
+                ? std::min<unsigned>(tqex_fast_pool::kPinnedRingSlots, 4u)
+                : tqex_fast_pool::kPinnedRingSlots;
         std::mutex b_mu;
         std::condition_variable b_cv;
         unsigned expected = 1u;
@@ -516,10 +538,21 @@ static int WarmupRuntimeOnce() {
         helpers.reserve(kRingSlots > 0u ? (kRingSlots - 1u) : 0u);
 
         auto warm_one_slot = [&]() {
-            auto lease = tqex_fast_pool::AcquirePinnedSlot(4096u, /*block_if_busy=*/false);
-            if (lease.valid && lease.event && lease.stream) {
-                (void)hipEventRecord(lease.event, lease.stream);
-                (void)hipGetLastError();
+            auto lease = tqex_fast_pool::AcquirePinnedSlot(full_slot_bytes, /*block_if_busy=*/false);
+            if (lease.valid) {
+                // Fault/touch every 4 KiB OS page in the pinned buffer during warmup so the
+                // first cold query never pays hipHostMalloc or lazy page-table fault latency.
+                if (lease.pinned != nullptr && lease.bytes > 0u) {
+                    volatile uint8_t *vp = lease.pinned;
+                    for (size_t off = 0u; off < lease.bytes; off += 4096u) {
+                        vp[off] = 0u;
+                    }
+                    vp[lease.bytes - 1u] = 0u;
+                }
+                if (lease.event && lease.stream) {
+                    (void)hipEventRecord(lease.event, lease.stream);
+                    (void)hipGetLastError();
+                }
             }
             {
                 std::unique_lock<std::mutex> lk(b_mu);
@@ -563,11 +596,24 @@ static int WarmupRuntimeOnce() {
     {
         auto sc_heavy =
             tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, 0u, 0);
-        if (sc_heavy && sc_heavy.stream()) {
-            TqexWarmupNoopKernel<<<1, 1, 0, sc_heavy.stream()>>>();
-            (void)hipGetLastError();
-            (void)hipStreamSynchronize(sc_heavy.stream());
-        }
+        hipStream_t wstream = (sc_heavy && sc_heavy.stream()) ? sc_heavy.stream() : nullptr;
+        // Eagerly load GPU code objects across all hot .hip translation units asynchronously
+        // on one warmup stream (zero table/column data touched), then sync once.
+        TqexWarmupNoopKernel<<<1, 1, 0, wstream>>>();
+        (void)hipGetLastError();
+        ::tqex_gpu_zstd::WarmupGpuZstdModule(wstream);
+        ::tqex_gpu_store_internal::WarmupTzdbCodecModule(wstream);
+        ::tqex_gpu_store_internal::WarmupFixedCompModule(wstream);
+        ::tqex_gpu_store_internal::WarmupVarcharNativeModule(wstream);
+        ::tqex_gpu_store_internal::WarmupSparseRgModule(wstream);
+        ::tqex_gpu_store_internal::WarmupFilteredTopnGroupedModule(wstream);
+        ::tqex_gpu_store_internal::WarmupGroupedDistinctPairModule(wstream);
+        ::tqex_gpu_store_internal::WarmupGroupedMultiAggModule(wstream);
+        ::tqex_gpu_store_internal::WarmupStringGroupedAggModule(wstream);
+        ::tqex_gpu_store_internal::WarmupTcrFusedApiModule(wstream);
+        ::tqex_gpu_store_internal::WarmupTcrStringFusedApiModule(wstream);
+        (void)hipStreamSynchronize(wstream);
+        (void)hipGetLastError();
     }
 
     // Eagerly touch outer codec kernel module (1-byte NONE noop) so code objects load on /health.

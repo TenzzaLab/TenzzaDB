@@ -12,6 +12,7 @@
 #include "duckdb/transaction/duck_transaction.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -253,9 +255,33 @@ bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
 
     const uint64_t th = TqexGpuTableHash(dt);
     const StorageIndex key_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[key_col]);
-    const StorageIndex l1_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[sf_like1->input_index]);
+    StorageIndex l1_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[sf_like1->input_index]);
     StorageIndex l2_si, m0_si, m1_si, dist_si;
     if (sf_like2) l2_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[sf_like2->input_index]);
+
+    // General cost-based filter ordering: when two LIKE predicates have the same polarity,
+    // evaluate already-resident or smaller on-disk compressed column first (via ColumnCompressedBytes)
+    // so heavier filter columns are skipped on pruned RGs or late-materialized only on survivors.
+    if (sf_like2 && sf_like1->negate == sf_like2->negate) {
+        const uint32_t c1 = static_cast<uint32_t>(l1_si.GetPrimaryIndex());
+        const uint32_t c2 = static_cast<uint32_t>(l2_si.GetPrimaryIndex());
+        const bool r1 = GpuStrGroupIsFullStrResident(store, th, total_rows, c1);
+        const bool r2 = GpuStrGroupIsFullStrResident(store, th, total_rows, c2);
+        bool swap_likes = (!r1 && r2);
+        if (!swap_likes && r1 == r2 && c1 != c2) {
+            if (std::shared_ptr<TzdbTableHandle> tz_cost = FindTzdbForDuckTable(ctx.client, dt)) {
+                const uint64_t b1 = tz_cost->ColumnCompressedBytes(c1);
+                const uint64_t b2 = tz_cost->ColumnCompressedBytes(c2);
+                if (b2 > 0ULL && b2 < b1) {
+                    swap_likes = true;
+                }
+            }
+        }
+        if (swap_likes) {
+            std::swap(sf_like1, sf_like2);
+            std::swap(l1_si, l2_si);
+        }
+    }
     if (num_min >= 1) m0_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[min_col[0]]);
     if (num_min >= 2) m1_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[min_col[1]]);
     if (dist_idx != DConstants::INVALID_INDEX) {
@@ -379,40 +405,81 @@ bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
     bool executed = false;
 
     auto run_sparse_contains = [&](const std::vector<tqex::RowGroupInfo> &target_rgs) -> bool {
-        if (!pruned_ok || target_rgs.empty() || !store->res_sparse_contains_grouped) {
+        if (!rg_view_ok || target_rgs.empty() || !store->res_sparse_contains_grouped) {
             return false;
         }
-        std::unordered_set<uint32_t> loaded_str;
-        bool uploaded_any_sparse = false;
-
-        auto ensure_ss = [&](StorageIndex si, uint32_t cidx) -> bool {
-            if (!loaded_str.insert(cidx).second) return true;
-            if (GpuStrGroupIsFullStrResident(store, th, total_rows, cidx)) return true;
-            if (!EnsureGpuSparseRgVarchar(ctx.client, rg_view, th, total_rows, si, target_rgs,
-                                          store)) {
-                return false;
-            }
-            uploaded_any_sparse = true;
-            return true;
+        struct SparseColLoad {
+            bool is_fixed;
+            StorageIndex si;
+            LogicalType lt;
         };
-
-        if (!ensure_ss(key_si, key_cidx)) return false;
-        if (!ensure_ss(l1_si, l1_cidx)) return false;
-        if (sf_like2 && !ensure_ss(l2_si, l2_cidx)) return false;
-        if (num_min >= 1 && !ensure_ss(m0_si, m0_cidx)) return false;
-        if (num_min >= 2 && !ensure_ss(m1_si, m1_cidx)) return false;
+        std::vector<SparseColLoad> tasks;
+        std::unordered_set<uint32_t> seen_str;
+        auto enqueue_ss = [&](StorageIndex si, uint32_t cidx) {
+            if (!seen_str.insert(cidx).second) return;
+            if (GpuStrGroupIsFullStrResident(store, th, total_rows, cidx)) return;
+            SparseColLoad t;
+            t.is_fixed = false;
+            t.si = si;
+            t.lt = LogicalType::VARCHAR;
+            tasks.push_back(t);
+        };
+        enqueue_ss(key_si, key_cidx);
+        enqueue_ss(l1_si, l1_cidx);
+        if (sf_like2) enqueue_ss(l2_si, l2_cidx);
+        if (num_min >= 1) enqueue_ss(m0_si, m0_cidx);
+        if (num_min >= 2) enqueue_ss(m1_si, m1_cidx);
         if (dist_idx != DConstants::INVALID_INDEX &&
             !GpuStrGroupIsFullFixedResident(store, th, total_rows, dist_cidx)) {
-            if (!EnsureGpuSparseRgFixed(ctx.client, rg_view, th, total_rows, dist_si, dist_type,
-                                        target_rgs, store)) {
+            SparseColLoad t;
+            t.is_fixed = true;
+            t.si = dist_si;
+            t.lt = dist_type;
+            tasks.push_back(t);
+        }
+        if (tasks.empty()) {
+            SparseColLoad anchor;
+            anchor.is_fixed = false;
+            anchor.si = key_si;
+            anchor.lt = LogicalType::VARCHAR;
+            tasks.push_back(anchor);
+        }
+
+        auto run_one = [&](const SparseColLoad &t) -> bool {
+            if (t.is_fixed) {
+                return EnsureGpuSparseRgFixed(ctx.client, rg_view, th, total_rows, t.si, t.lt,
+                                              target_rgs, store);
+            }
+            return EnsureGpuSparseRgVarchar(ctx.client, rg_view, th, total_rows, t.si, target_rgs,
+                                            store);
+        };
+        if (tasks.size() >= 2u && target_rgs.size() >= 4u) {
+            std::atomic<bool> failed(false);
+            tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
+            std::vector<std::thread> threads;
+            threads.reserve(tasks.size() - 1u);
+            for (size_t i = 1u; i < tasks.size(); ++i) {
+                threads.emplace_back([&, i]() {
+                    tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
+                    if (!run_one(tasks[i])) {
+                        failed.store(true, std::memory_order_release);
+                    }
+                });
+            }
+            if (!run_one(tasks[0])) {
+                failed.store(true, std::memory_order_release);
+            }
+            for (size_t i = 0u; i < threads.size(); ++i) {
+                threads[i].join();
+            }
+            if (failed.load(std::memory_order_acquire)) {
                 return false;
             }
-            uploaded_any_sparse = true;
-        }
-        if (!uploaded_any_sparse) {
-            if (!EnsureGpuSparseRgVarchar(ctx.client, rg_view, th, total_rows, key_si, target_rgs,
-                                          store)) {
-                return false;
+        } else {
+            for (size_t i = 0u; i < tasks.size(); ++i) {
+                if (!run_one(tasks[i])) {
+                    return false;
+                }
             }
         }
 
@@ -427,9 +494,26 @@ bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
                    GpuStrGroupContainsEmitCb, &emitted) == 0;
     };
 
-    // Stage 2: If Stage 1 already pruned RowGroups meaningfully, execute sparse-RG directly.
-    if (!all_full_resident && pruned_ok && pr.pruned_rgs > 0u &&
-        (pr.surviving_rows * 2ULL <= pr.total_rows || pr.surviving.size() <= 16u)) {
+    const bool has_unloaded_extra_s2 =
+        (sf_like2 && l2_cidx != key_cidx && l2_cidx != l1_cidx &&
+         !GpuStrGroupIsFullStrResident(store, th, total_rows, l2_cidx)) ||
+        (num_min >= 1 && m0_cidx != key_cidx && m0_cidx != l1_cidx &&
+         !GpuStrGroupIsFullStrResident(store, th, total_rows, m0_cidx)) ||
+        (num_min >= 2 && m1_cidx != key_cidx && m1_cidx != l1_cidx &&
+         !GpuStrGroupIsFullStrResident(store, th, total_rows, m1_cidx)) ||
+        (dist_idx != DConstants::INVALID_INDEX &&
+         !GpuStrGroupIsFullFixedResident(store, th, total_rows, dist_cidx));
+
+    // Stage 2: Run sparse-RG directly only when surviving RGs are genuinely sparse so we never
+    // eagerly load heavy extra columns via O(num_rgs) sparse uploads when Stage 3 late-mat or
+    // full-column double-buffered compressed streaming is cheaper.
+    const bool stage2_sparse_worthwhile =
+        (pr.surviving.size() <= 16u) ||
+        (!has_unloaded_extra_s2 && pr.surviving_rows * 2ULL <= pr.total_rows &&
+         pr.surviving.size() <= 96u) ||
+        (has_unloaded_extra_s2 && pr.surviving_rows * 4ULL <= pr.total_rows &&
+         pr.surviving.size() <= 64u);
+    if (!all_full_resident && pruned_ok && pr.pruned_rgs > 0u && stage2_sparse_worthwhile) {
         executed = run_sparse_contains(pr.surviving);
     }
 
@@ -477,7 +561,7 @@ bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
             (dist_idx != DConstants::INVALID_INDEX &&
              !GpuStrGroupIsFullFixedResident(store, th, total_rows, dist_cidx));
 
-        static const uint32_t kProbeWindow = 65536u;
+        static const uint32_t kProbeWindow = 131072u;
         const bool skip_probe_negated_only =
             (sf_like1->negate != 0 && !sf_key && total_rows > static_cast<uint64_t>(kProbeWindow));
 
@@ -904,104 +988,513 @@ bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
                     }
 
                     if (!late_ok) {
-                        // Clean generic fallback via dt.GetStorage().Fetch when RG metadata unavailable.
-                        typedef std::unordered_map<GpuStrGroupLateMatKey, GpuStrGroupLateMatAcc,
-                                                   GpuStrGroupLateMatKeyHash>
-                            LateGroupMap;
-                        LateGroupMap merged_groups;
-                        vector<StorageIndex> fetch_col_ids;
-                        vector<LogicalType> fetch_types;
-                        std::unordered_map<uint32_t, idx_t> cidx_to_slot;
-                        auto add_fetch_col = [&](const StorageIndex &si,
-                                                 const LogicalType &lt) -> idx_t {
-                            const uint32_t cidx = static_cast<uint32_t>(si.GetPrimaryIndex());
-                            std::unordered_map<uint32_t, idx_t>::const_iterator it =
-                                cidx_to_slot.find(cidx);
-                            if (it != cidx_to_slot.end()) {
-                                return it->second;
-                            }
-                            const idx_t slot = static_cast<idx_t>(fetch_col_ids.size());
-                            fetch_col_ids.push_back(si);
-                            fetch_types.push_back(lt);
-                            cidx_to_slot[cidx] = slot;
-                            return slot;
-                        };
-                        const idx_t key_slot = add_fetch_col(key_si, LogicalType::VARCHAR);
-                        const idx_t l2_slot =
-                            sf_like2 ? add_fetch_col(l2_si, LogicalType::VARCHAR)
-                                     : DConstants::INVALID_INDEX;
-                        const idx_t m0_slot =
-                            (num_min >= 1) ? add_fetch_col(m0_si, LogicalType::VARCHAR)
-                                           : DConstants::INVALID_INDEX;
-                        const idx_t m1_slot =
-                            (num_min >= 2) ? add_fetch_col(m1_si, LogicalType::VARCHAR)
-                                           : DConstants::INVALID_INDEX;
-                        const idx_t dist_slot =
-                            (dist_idx != DConstants::INVALID_INDEX)
-                                ? add_fetch_col(dist_si, dist_type)
-                                : DConstants::INVALID_INDEX;
-
-                        ColumnFetchState fetch_state;
-                        DataChunk fetch_chunk;
-                        fetch_chunk.Initialize(ctx.client, fetch_types);
-                        std::vector<UnifiedVectorFormat> ufs(fetch_col_ids.size());
-                        std::vector<uint8_t> all_valids(fetch_col_ids.size(), 0u);
-                        bool fetch_ok = true;
-
                         std::shared_ptr<TzdbTableHandle> tz_late =
                             rg_view.IsTzdb() ? rg_view.Tzdb() : FindTzdbForDuckTable(ctx.client, dt);
-                        std::vector<uint32_t> tz_fetch_cids;
+
                         if (tz_late) {
-                            // Cost-based cutoff for outer-compressed columnar storage:
-                            // if matched row IDs span too many distinct RGs (> 32), CPU outer
-                            // decompression would thrash the point-lookup cache on repeated runs;
-                            // let execution fall through to the full-GPU resident path instead.
+                            // Compute exact sorted list of surviving RGs touched by probe_rids.
                             const auto &rstarts = tz_late->rg_row_starts();
-                            size_t touched_rgs_cnt = 0u;
-                            uint32_t last_rg = UINT32_MAX;
-                            for (uint32_t i = 0u; i < probe_got && touched_rgs_cnt <= 32u; ++i) {
+                            const auto &rcounts = tz_late->rg_row_counts();
+                            const uint32_t tz_num_rgs = tz_late->rg_count();
+                            std::vector<uint8_t> rg_hit(tz_num_rgs, 0u);
+                            bool rg_map_ok = !rstarts.empty();
+                            for (uint32_t i = 0u; i < probe_got && rg_map_ok; ++i) {
                                 const uint64_t rid = static_cast<uint64_t>(probe_rids[i]);
                                 auto it = std::upper_bound(rstarts.begin(), rstarts.end(), rid);
                                 if (it == rstarts.begin()) {
-                                    touched_rgs_cnt = 33u;
+                                    rg_map_ok = false;
                                     break;
                                 }
                                 const uint32_t rg =
                                     static_cast<uint32_t>((it - rstarts.begin()) - 1);
-                                if (rg != last_rg) {
-                                    last_rg = rg;
-                                    ++touched_rgs_cnt;
-                                }
-                            }
-                            if (touched_rgs_cnt > 32u) {
-                                fetch_ok = false;
-                            } else {
-                                tz_fetch_cids.resize(fetch_col_ids.size());
-                                for (size_t s = 0; s < fetch_col_ids.size(); ++s) {
-                                    tz_fetch_cids[s] =
-                                        static_cast<uint32_t>(fetch_col_ids[s].GetPrimaryIndex());
-                                }
-                            }
-                        }
-
-                        for (uint32_t pos = 0u; fetch_ok && pos < probe_got;) {
-                            const idx_t bn = static_cast<idx_t>(std::min<uint32_t>(
-                                static_cast<uint32_t>(STANDARD_VECTOR_SIZE), probe_got - pos));
-                            fetch_chunk.Reset();
-                            if (tz_late) {
-                                std::vector<uint32_t> batch_rids(static_cast<size_t>(bn));
-                                for (idx_t j = 0; j < bn; ++j) {
-                                    batch_rids[static_cast<size_t>(j)] =
-                                        probe_rids[pos + static_cast<uint32_t>(j)];
-                                }
-                                std::string ferr;
-                                if (!tz_late->FetchRowsByIds(batch_rids, tz_fetch_cids,
-                                                             fetch_chunk, ferr) ||
-                                    fetch_chunk.size() != bn) {
-                                    fetch_ok = false;
+                                if (rg >= tz_num_rgs) {
+                                    rg_map_ok = false;
                                     break;
                                 }
-                            } else {
+                                rg_hit[rg] = 1u;
+                            }
+                            std::vector<tqex::RowGroupInfo> probe_surv_rgs;
+                            uint64_t l2_uncomp_bytes = 0ULL;
+                            if (rg_map_ok) {
+                                probe_surv_rgs.reserve(tz_num_rgs);
+                                for (uint32_t rg = 0u; rg < tz_num_rgs; ++rg) {
+                                    if (!rg_hit[rg]) continue;
+                                    tqex::RowGroupInfo info;
+                                    info.rg_idx = rg;
+                                    info.row_start = rstarts[rg];
+                                    info.row_count = rcounts[rg];
+                                    probe_surv_rgs.push_back(info);
+                                    if (sf_like2 && l2_cidx != key_cidx &&
+                                        l2_cidx < tz_late->num_cols()) {
+                                        l2_uncomp_bytes += static_cast<uint64_t>(
+                                            tz_late->chunk(l2_cidx, rg).uncompressed_bytes);
+                                    }
+                                }
+                                if (tz_num_rgs > probe_surv_rgs.size()) {
+                                    tqex::AddStorageRgPruned(static_cast<int64_t>(
+                                        tz_num_rgs - probe_surv_rgs.size()));
+                                }
+                            }
+
+                            // Path 3A: 3-phase `.tzdb` late materialization when secondary filter
+                            // fits comfortably within the point-chunk cache budget (<= 192 MiB and
+                            // <= 128 RGs, or no extra secondary LIKE column and <= 32768 rows).
+                            // Reuses GPU-emitted key strings directly and fetches MIN/COUNT(DISTINCT)
+                            // strictly for the Top-(offset+limit) winning groups' rows!
+                            const bool use_key_pool_tz =
+                                (key_pool.Size() == static_cast<size_t>(probe_got));
+                            const bool tz_3phase_eligible =
+                                rg_map_ok && !probe_surv_rgs.empty() && use_key_pool_tz &&
+                                ((!sf_like2 && probe_got <= 32768u) ||
+                                 (probe_surv_rgs.size() <= 128u &&
+                                  l2_uncomp_bytes <= (192ULL << 20)));
+
+                            if (tz_3phase_eligible) {
+                                bool p3_ok = true;
+                                std::vector<uint32_t> surv_indices;
+                                std::vector<std::string> cached_l2_strs;
+                                std::vector<uint8_t> cached_l2_nulls;
+                                const bool l2_aliased_m0 =
+                                    (sf_like2 && num_min >= 1 && m0_cidx == l2_cidx);
+                                const bool l2_aliased_m1 =
+                                    (sf_like2 && num_min >= 2 && m1_cidx == l2_cidx);
+                                const bool keep_l2_vals = (l2_aliased_m0 || l2_aliased_m1);
+
+                                if (sf_like2) {
+                                    if (l2_cidx == key_cidx) {
+                                        surv_indices.reserve(static_cast<size_t>(probe_got));
+                                        for (uint32_t i = 0u; i < probe_got; ++i) {
+                                            if (key_pool.nulls[i]) continue;
+                                            const char *kp =
+                                                (key_pool.lens[i] > 0u)
+                                                    ? (key_pool.bytes.data() + key_pool.offs[i])
+                                                    : nullptr;
+                                            const bool hit = GpuStrGroupContainsBytes(
+                                                kp, key_pool.lens[i], l2_pat, l2_plen);
+                                            if (l2_neg ? hit : !hit) continue;
+                                            surv_indices.push_back(i);
+                                        }
+                                    } else {
+                                        std::vector<uint32_t> l2_cids(1u, l2_cidx);
+                                        vector<LogicalType> l2_types(1u, LogicalType::VARCHAR);
+                                        DataChunk l2_chunk;
+                                        l2_chunk.Initialize(ctx.client, l2_types);
+                                        UnifiedVectorFormat l2_uf;
+                                        surv_indices.reserve(static_cast<size_t>(probe_got));
+                                        if (keep_l2_vals) {
+                                            cached_l2_strs.resize(static_cast<size_t>(probe_got));
+                                            cached_l2_nulls.assign(static_cast<size_t>(probe_got),
+                                                                   1u);
+                                        }
+                                        for (uint32_t pos = 0u; p3_ok && pos < probe_got;) {
+                                            const idx_t bn = static_cast<idx_t>(std::min<uint32_t>(
+                                                static_cast<uint32_t>(STANDARD_VECTOR_SIZE),
+                                                probe_got - pos));
+                                            std::vector<uint32_t> batch_rids(
+                                                static_cast<size_t>(bn));
+                                            for (idx_t j = 0; j < bn; ++j) {
+                                                batch_rids[static_cast<size_t>(j)] =
+                                                    probe_rids[pos + static_cast<uint32_t>(j)];
+                                            }
+                                            l2_chunk.Reset();
+                                            std::string ferr;
+                                            if (!tz_late->FetchRowsByIds(batch_rids, l2_cids,
+                                                                         l2_chunk, ferr) ||
+                                                l2_chunk.size() != bn) {
+                                                p3_ok = false;
+                                                break;
+                                            }
+                                            l2_chunk.data[0].ToUnifiedFormat(bn, l2_uf);
+                                            const bool all_v = l2_uf.validity.AllValid();
+                                            const string_t *sptr =
+                                                UnifiedVectorFormat::GetData<string_t>(l2_uf);
+                                            for (idx_t j = 0; j < bn; ++j) {
+                                                const idx_t sj = l2_uf.sel->get_index(j);
+                                                if (!all_v && !l2_uf.validity.RowIsValid(sj)) {
+                                                    continue;
+                                                }
+                                                const string_t &sv = sptr[sj];
+                                                const size_t slen =
+                                                    static_cast<size_t>(sv.GetSize());
+                                                const bool hit = GpuStrGroupContainsBytes(
+                                                    sv.GetData(), slen, l2_pat, l2_plen);
+                                                if (l2_neg ? hit : !hit) continue;
+                                                const uint32_t pidx =
+                                                    pos + static_cast<uint32_t>(j);
+                                                surv_indices.push_back(pidx);
+                                                if (keep_l2_vals) {
+                                                    cached_l2_nulls[pidx] = 0u;
+                                                    if (slen > 0u) {
+                                                        cached_l2_strs[pidx].assign(sv.GetData(),
+                                                                                    slen);
+                                                    }
+                                                }
+                                            }
+                                            pos += static_cast<uint32_t>(bn);
+                                        }
+                                    }
+                                } else {
+                                    surv_indices.resize(static_cast<size_t>(probe_got));
+                                    for (uint32_t i = 0u; i < probe_got; ++i) surv_indices[i] = i;
+                                }
+
+                                if (p3_ok) {
+                                    // Group survivors by GPU-emitted key_pool strings with intrusive
+                                    // row lists, then pick ONLY Top-[offset..offset+limit) groups.
+                                    struct TzGrpRec {
+                                        uint32_t rep;
+                                        uint64_t count;
+                                        int32_t head;
+                                    };
+                                    std::unordered_map<GpuStrGroupLateMatKey, size_t,
+                                                       GpuStrGroupLateMatKeyHash>
+                                        gmap;
+                                    gmap.reserve(std::min<size_t>(surv_indices.size(), 16384u) +
+                                                 16u);
+                                    std::vector<TzGrpRec> glist;
+                                    glist.reserve(std::min<size_t>(surv_indices.size(), 16384u) +
+                                                  16u);
+                                    std::vector<int32_t> row_next(static_cast<size_t>(probe_got),
+                                                                  -1);
+                                    for (size_t si = 0u; si < surv_indices.size(); ++si) {
+                                        const uint32_t pidx = surv_indices[si];
+                                        GpuStrGroupLateMatKey gk;
+                                        gk.is_null = (key_pool.nulls[pidx] != 0u);
+                                        if (!gk.is_null && key_pool.lens[pidx] > 0u) {
+                                            gk.val.assign(key_pool.bytes.data() +
+                                                              key_pool.offs[pidx],
+                                                          key_pool.lens[pidx]);
+                                        }
+                                        auto it = gmap.find(gk);
+                                        if (it == gmap.end()) {
+                                            const size_t gid = glist.size();
+                                            gmap.emplace(std::move(gk), gid);
+                                            TzGrpRec rec;
+                                            rec.rep = pidx;
+                                            rec.count = 1ULL;
+                                            rec.head = static_cast<int32_t>(pidx);
+                                            glist.push_back(rec);
+                                        } else {
+                                            TzGrpRec &rec = glist[it->second];
+                                            rec.count += 1ULL;
+                                            row_next[pidx] = rec.head;
+                                            rec.head = static_cast<int32_t>(pidx);
+                                        }
+                                    }
+
+                                    auto gcmp = [&](const TzGrpRec &a, const TzGrpRec &b) -> bool {
+                                        if (a.count != b.count) return a.count > b.count;
+                                        const bool an = (key_pool.nulls[a.rep] != 0u);
+                                        const bool bn = (key_pool.nulls[b.rep] != 0u);
+                                        if (an != bn) return !an;
+                                        if (an) return false;
+                                        const char *ap =
+                                            (key_pool.lens[a.rep] > 0u)
+                                                ? (key_pool.bytes.data() + key_pool.offs[a.rep])
+                                                : nullptr;
+                                        const char *bp =
+                                            (key_pool.lens[b.rep] > 0u)
+                                                ? (key_pool.bytes.data() + key_pool.offs[b.rep])
+                                                : nullptr;
+                                        return GpuStrGroupBytesLess(ap, key_pool.lens[a.rep], bp,
+                                                                    key_pool.lens[b.rep]);
+                                    };
+                                    const size_t w_end = std::min<size_t>(
+                                        static_cast<size_t>(spec.window), glist.size());
+                                    if (w_end < glist.size()) {
+                                        std::partial_sort(
+                                            glist.begin(),
+                                            glist.begin() + static_cast<std::ptrdiff_t>(w_end),
+                                            glist.end(), gcmp);
+                                    } else {
+                                        std::sort(glist.begin(), glist.end(), gcmp);
+                                    }
+
+                                    const size_t w_begin = std::min<size_t>(
+                                        static_cast<size_t>(p.grouped_offset), w_end);
+                                    const size_t w_cnt = (w_end > w_begin) ? (w_end - w_begin) : 0u;
+                                    emitted.clear();
+                                    emitted.resize(w_cnt);
+                                    for (size_t w = 0u; w < w_cnt; ++w) {
+                                        const TzGrpRec &rec = glist[w_begin + w];
+                                        emitted[w].key_null = (key_pool.nulls[rec.rep] != 0u);
+                                        if (!emitted[w].key_null && key_pool.lens[rec.rep] > 0u) {
+                                            emitted[w].key.assign(key_pool.bytes.data() +
+                                                                      key_pool.offs[rec.rep],
+                                                                  key_pool.lens[rec.rep]);
+                                        }
+                                        emitted[w].count = rec.count;
+                                        emitted[w].min0_null = true;
+                                        emitted[w].min1_null = true;
+                                        emitted[w].distinct_cnt = 0ULL;
+                                    }
+
+                                    const bool need_m0_fetch =
+                                        (num_min >= 1) && !l2_aliased_m0 && (m0_cidx != key_cidx);
+                                    const bool need_m1_fetch =
+                                        (num_min >= 2) && !l2_aliased_m1 && (m1_cidx != key_cidx) &&
+                                        (!need_m0_fetch || m1_cidx != m0_cidx);
+                                    const bool need_dist_fetch =
+                                        (dist_idx != DConstants::INVALID_INDEX);
+
+                                    // Fill MINs aliased to key_pool or cached l2 without extra I/O!
+                                    for (size_t w = 0u; w < w_cnt; ++w) {
+                                        const TzGrpRec &rec = glist[w_begin + w];
+                                        if (num_min >= 1 && m0_cidx == key_cidx) {
+                                            emitted[w].min0_null = emitted[w].key_null;
+                                            emitted[w].min0 = emitted[w].key;
+                                        }
+                                        if (num_min >= 2 && m1_cidx == key_cidx) {
+                                            emitted[w].min1_null = emitted[w].key_null;
+                                            emitted[w].min1 = emitted[w].key;
+                                        }
+                                        if (l2_aliased_m0 || l2_aliased_m1) {
+                                            for (int32_t cur = rec.head; cur >= 0;
+                                                 cur = row_next[static_cast<size_t>(cur)]) {
+                                                if (cached_l2_nulls[static_cast<size_t>(cur)]) {
+                                                    continue;
+                                                }
+                                                const std::string &sv =
+                                                    cached_l2_strs[static_cast<size_t>(cur)];
+                                                if (l2_aliased_m0 &&
+                                                    (emitted[w].min0_null ||
+                                                     GpuStrGroupBytesLess(
+                                                         sv.data(), sv.size(),
+                                                         emitted[w].min0.data(),
+                                                         emitted[w].min0.size()))) {
+                                                    emitted[w].min0_null = false;
+                                                    emitted[w].min0 = sv;
+                                                }
+                                                if (l2_aliased_m1 &&
+                                                    (emitted[w].min1_null ||
+                                                     GpuStrGroupBytesLess(
+                                                         sv.data(), sv.size(),
+                                                         emitted[w].min1.data(),
+                                                         emitted[w].min1.size()))) {
+                                                    emitted[w].min1_null = false;
+                                                    emitted[w].min1 = sv;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Phase 4: fetch unloaded payload columns ONLY for winning rows!
+                                    if (w_cnt > 0u &&
+                                        (need_m0_fetch || need_m1_fetch || need_dist_fetch)) {
+                                        std::vector<GpuStrGroupWinRowRef> win_refs;
+                                        for (size_t w = 0u; w < w_cnt; ++w) {
+                                            for (int32_t cur = glist[w_begin + w].head; cur >= 0;
+                                                 cur = row_next[static_cast<size_t>(cur)]) {
+                                                GpuStrGroupWinRowRef wr;
+                                                wr.row_id = probe_rids[static_cast<size_t>(cur)];
+                                                wr.win_grp = static_cast<uint32_t>(w);
+                                                win_refs.push_back(wr);
+                                            }
+                                        }
+                                        std::sort(win_refs.begin(), win_refs.end());
+                                        std::vector<uint32_t> p4_cids;
+                                        vector<LogicalType> p4_types;
+                                        idx_t p4_m0 = DConstants::INVALID_INDEX;
+                                        idx_t p4_m1 = DConstants::INVALID_INDEX;
+                                        idx_t p4_dist = DConstants::INVALID_INDEX;
+                                        if (need_m0_fetch) {
+                                            p4_m0 = static_cast<idx_t>(p4_cids.size());
+                                            p4_cids.push_back(m0_cidx);
+                                            p4_types.push_back(LogicalType::VARCHAR);
+                                        }
+                                        if (need_m1_fetch) {
+                                            p4_m1 = static_cast<idx_t>(p4_cids.size());
+                                            p4_cids.push_back(m1_cidx);
+                                            p4_types.push_back(LogicalType::VARCHAR);
+                                        }
+                                        if (need_dist_fetch) {
+                                            p4_dist = static_cast<idx_t>(p4_cids.size());
+                                            p4_cids.push_back(dist_cidx);
+                                            p4_types.push_back(dist_type);
+                                        }
+                                        DataChunk p4_chunk;
+                                        p4_chunk.Initialize(ctx.client, p4_types);
+                                        std::vector<UnifiedVectorFormat> p4_ufs(p4_cids.size());
+                                        std::vector<std::vector<int64_t>> gvals(
+                                            need_dist_fetch ? w_cnt : 0u);
+                                        const uint32_t n_win =
+                                            static_cast<uint32_t>(win_refs.size());
+                                        for (uint32_t pos = 0u; p3_ok && pos < n_win;) {
+                                            const idx_t bn = static_cast<idx_t>(std::min<uint32_t>(
+                                                static_cast<uint32_t>(STANDARD_VECTOR_SIZE),
+                                                n_win - pos));
+                                            std::vector<uint32_t> batch_rids(
+                                                static_cast<size_t>(bn));
+                                            for (idx_t j = 0; j < bn; ++j) {
+                                                batch_rids[static_cast<size_t>(j)] =
+                                                    win_refs[pos + static_cast<uint32_t>(j)].row_id;
+                                            }
+                                            p4_chunk.Reset();
+                                            std::string ferr;
+                                            if (!tz_late->FetchRowsByIds(batch_rids, p4_cids,
+                                                                         p4_chunk, ferr) ||
+                                                p4_chunk.size() != bn) {
+                                                p3_ok = false;
+                                                break;
+                                            }
+                                            for (size_t s = 0u; s < p4_cids.size(); ++s) {
+                                                p4_chunk.data[s].ToUnifiedFormat(bn, p4_ufs[s]);
+                                            }
+                                            const string_t *m0s =
+                                                need_m0_fetch
+                                                    ? UnifiedVectorFormat::GetData<string_t>(
+                                                          p4_ufs[p4_m0])
+                                                    : nullptr;
+                                            const string_t *m1s =
+                                                need_m1_fetch
+                                                    ? UnifiedVectorFormat::GetData<string_t>(
+                                                          p4_ufs[p4_m1])
+                                                    : nullptr;
+                                            for (idx_t j = 0; j < bn; ++j) {
+                                                const size_t w = static_cast<size_t>(
+                                                    win_refs[pos + static_cast<uint32_t>(j)]
+                                                        .win_grp);
+                                                if (need_m0_fetch) {
+                                                    const idx_t sj =
+                                                        p4_ufs[p4_m0].sel->get_index(j);
+                                                    if (p4_ufs[p4_m0].validity.AllValid() ||
+                                                        p4_ufs[p4_m0].validity.RowIsValid(sj)) {
+                                                        const string_t &sv = m0s[sj];
+                                                        const size_t slen =
+                                                            static_cast<size_t>(sv.GetSize());
+                                                        if (emitted[w].min0_null ||
+                                                            GpuStrGroupBytesLess(
+                                                                sv.GetData(), slen,
+                                                                emitted[w].min0.data(),
+                                                                emitted[w].min0.size())) {
+                                                            emitted[w].min0_null = false;
+                                                            emitted[w].min0.assign(sv.GetData(),
+                                                                                   slen);
+                                                        }
+                                                    }
+                                                }
+                                                if (need_m1_fetch) {
+                                                    const idx_t sj =
+                                                        p4_ufs[p4_m1].sel->get_index(j);
+                                                    if (p4_ufs[p4_m1].validity.AllValid() ||
+                                                        p4_ufs[p4_m1].validity.RowIsValid(sj)) {
+                                                        const string_t &sv = m1s[sj];
+                                                        const size_t slen =
+                                                            static_cast<size_t>(sv.GetSize());
+                                                        if (emitted[w].min1_null ||
+                                                            GpuStrGroupBytesLess(
+                                                                sv.GetData(), slen,
+                                                                emitted[w].min1.data(),
+                                                                emitted[w].min1.size())) {
+                                                            emitted[w].min1_null = false;
+                                                            emitted[w].min1.assign(sv.GetData(),
+                                                                                   slen);
+                                                        }
+                                                    }
+                                                }
+                                                if (need_dist_fetch) {
+                                                    const idx_t dj =
+                                                        p4_ufs[p4_dist].sel->get_index(j);
+                                                    if (p4_ufs[p4_dist].validity.AllValid() ||
+                                                        p4_ufs[p4_dist].validity.RowIsValid(dj)) {
+                                                        gvals[w].push_back(
+                                                            GpuStrGroupReadFixedUnified(
+                                                                p4_ufs[p4_dist], dj, dist_type));
+                                                    }
+                                                }
+                                            }
+                                            pos += static_cast<uint32_t>(bn);
+                                        }
+                                        if (p3_ok && need_m0_fetch && num_min >= 2 &&
+                                            m1_cidx == m0_cidx) {
+                                            for (size_t w = 0u; w < w_cnt; ++w) {
+                                                emitted[w].min1_null = emitted[w].min0_null;
+                                                emitted[w].min1 = emitted[w].min0;
+                                            }
+                                        }
+                                        if (p3_ok && need_dist_fetch) {
+                                            for (size_t w = 0u; w < w_cnt; ++w) {
+                                                std::sort(gvals[w].begin(), gvals[w].end());
+                                                emitted[w].distinct_cnt = static_cast<uint64_t>(
+                                                    std::unique(gvals[w].begin(), gvals[w].end()) -
+                                                    gvals[w].begin());
+                                            }
+                                        }
+                                    }
+
+                                    if (p3_ok) {
+                                        executed = true;
+                                        emitted_already_sliced = true;
+                                        late_mat_used = true;
+                                        late_mat_probe_got = probe_got;
+                                        late_ok = true;
+                                    }
+                                }
+                            }
+
+                            // Path 3B: Predicate-first GPU sparse-RG execution only when surviving
+                            // RGs are genuinely sparse (<= 64 RGs and <= 25% of table); wider RG
+                            // spreads stream directly via full-column double-buffered compression.
+                            if (!executed && rg_map_ok && !probe_surv_rgs.empty() &&
+                                probe_surv_rgs.size() <= 64u &&
+                                probe_surv_rgs.size() * 4ULL <=
+                                    static_cast<uint64_t>(tz_num_rgs)) {
+                                if (run_sparse_contains(probe_surv_rgs)) {
+                                    executed = true;
+                                    late_mat_used = true;
+                                    late_mat_probe_got = probe_got;
+                                    late_ok = true;
+                                }
+                            }
+                        } else {
+                            // Clean generic fallback via dt.GetStorage().Fetch for non-tzdb tables.
+                            typedef std::unordered_map<GpuStrGroupLateMatKey, GpuStrGroupLateMatAcc,
+                                                       GpuStrGroupLateMatKeyHash>
+                                LateGroupMap;
+                            LateGroupMap merged_groups;
+                            vector<StorageIndex> fetch_col_ids;
+                            vector<LogicalType> fetch_types;
+                            std::unordered_map<uint32_t, idx_t> cidx_to_slot;
+                            auto add_fetch_col = [&](const StorageIndex &si,
+                                                     const LogicalType &lt) -> idx_t {
+                                const uint32_t cidx = static_cast<uint32_t>(si.GetPrimaryIndex());
+                                std::unordered_map<uint32_t, idx_t>::const_iterator it =
+                                    cidx_to_slot.find(cidx);
+                                if (it != cidx_to_slot.end()) {
+                                    return it->second;
+                                }
+                                const idx_t slot = static_cast<idx_t>(fetch_col_ids.size());
+                                fetch_col_ids.push_back(si);
+                                fetch_types.push_back(lt);
+                                cidx_to_slot[cidx] = slot;
+                                return slot;
+                            };
+                            const idx_t key_slot = add_fetch_col(key_si, LogicalType::VARCHAR);
+                            const idx_t l2_slot =
+                                sf_like2 ? add_fetch_col(l2_si, LogicalType::VARCHAR)
+                                         : DConstants::INVALID_INDEX;
+                            const idx_t m0_slot =
+                                (num_min >= 1) ? add_fetch_col(m0_si, LogicalType::VARCHAR)
+                                               : DConstants::INVALID_INDEX;
+                            const idx_t m1_slot =
+                                (num_min >= 2) ? add_fetch_col(m1_si, LogicalType::VARCHAR)
+                                               : DConstants::INVALID_INDEX;
+                            const idx_t dist_slot =
+                                (dist_idx != DConstants::INVALID_INDEX)
+                                    ? add_fetch_col(dist_si, dist_type)
+                                    : DConstants::INVALID_INDEX;
+
+                            ColumnFetchState fetch_state;
+                            DataChunk fetch_chunk;
+                            fetch_chunk.Initialize(ctx.client, fetch_types);
+                            std::vector<UnifiedVectorFormat> ufs(fetch_col_ids.size());
+                            std::vector<uint8_t> all_valids(fetch_col_ids.size(), 0u);
+                            bool fetch_ok = true;
+
+                            for (uint32_t pos = 0u; fetch_ok && pos < probe_got;) {
+                                const idx_t bn = static_cast<idx_t>(std::min<uint32_t>(
+                                    static_cast<uint32_t>(STANDARD_VECTOR_SIZE), probe_got - pos));
+                                fetch_chunk.Reset();
                                 Vector rowid_vec(LogicalType::ROW_TYPE, bn);
                                 row_t *rdata = FlatVector::GetData<row_t>(rowid_vec);
                                 for (idx_t j = 0; j < bn; ++j) {
@@ -1014,108 +1507,114 @@ bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
                                     fetch_ok = false;
                                     break;
                                 }
-                            }
-                            for (size_t s = 0; s < fetch_col_ids.size(); ++s) {
-                                fetch_chunk.data[s].ToUnifiedFormat(bn, ufs[s]);
-                                all_valids[s] = ufs[s].validity.AllValid() ? 1u : 0u;
-                            }
-                            const string_t *key_strs =
-                                UnifiedVectorFormat::GetData<string_t>(ufs[key_slot]);
-                            const string_t *l2_strs =
-                                sf_like2 ? UnifiedVectorFormat::GetData<string_t>(ufs[l2_slot])
-                                         : nullptr;
-                            const string_t *m0_strs =
-                                (num_min >= 1) ? UnifiedVectorFormat::GetData<string_t>(ufs[m0_slot])
-                                               : nullptr;
-                            const string_t *m1_strs =
-                                (num_min >= 2) ? UnifiedVectorFormat::GetData<string_t>(ufs[m1_slot])
-                                               : nullptr;
+                                for (size_t s = 0; s < fetch_col_ids.size(); ++s) {
+                                    fetch_chunk.data[s].ToUnifiedFormat(bn, ufs[s]);
+                                    all_valids[s] = ufs[s].validity.AllValid() ? 1u : 0u;
+                                }
+                                const string_t *key_strs =
+                                    UnifiedVectorFormat::GetData<string_t>(ufs[key_slot]);
+                                const string_t *l2_strs =
+                                    sf_like2 ? UnifiedVectorFormat::GetData<string_t>(ufs[l2_slot])
+                                             : nullptr;
+                                const string_t *m0_strs =
+                                    (num_min >= 1)
+                                        ? UnifiedVectorFormat::GetData<string_t>(ufs[m0_slot])
+                                        : nullptr;
+                                const string_t *m1_strs =
+                                    (num_min >= 2)
+                                        ? UnifiedVectorFormat::GetData<string_t>(ufs[m1_slot])
+                                        : nullptr;
 
-                            for (idx_t j = 0; j < bn; ++j) {
-                                if (sf_like2) {
-                                    const idx_t l2j = ufs[l2_slot].sel->get_index(j);
-                                    if (!all_valids[l2_slot] &&
-                                        !ufs[l2_slot].validity.RowIsValid(l2j)) {
-                                        continue;
+                                for (idx_t j = 0; j < bn; ++j) {
+                                    if (sf_like2) {
+                                        const idx_t l2j = ufs[l2_slot].sel->get_index(j);
+                                        if (!all_valids[l2_slot] &&
+                                            !ufs[l2_slot].validity.RowIsValid(l2j)) {
+                                            continue;
+                                        }
+                                        const string_t &l2sv = l2_strs[l2j];
+                                        const bool hit = GpuStrGroupContainsBytes(
+                                            l2sv.GetData(), static_cast<size_t>(l2sv.GetSize()),
+                                            l2_pat, l2_plen);
+                                        if (l2_neg ? hit : !hit) continue;
                                     }
-                                    const string_t &l2sv = l2_strs[l2j];
-                                    const bool hit = GpuStrGroupContainsBytes(
-                                        l2sv.GetData(), static_cast<size_t>(l2sv.GetSize()), l2_pat,
-                                        l2_plen);
-                                    if (l2_neg ? hit : !hit) continue;
-                                }
-                                GpuStrGroupLateMatKey gkey;
-                                const idx_t kj = ufs[key_slot].sel->get_index(j);
-                                if (!all_valids[key_slot] && !ufs[key_slot].validity.RowIsValid(kj)) {
-                                    gkey.is_null = true;
-                                } else {
-                                    gkey.is_null = false;
-                                    const string_t &ksv = key_strs[kj];
-                                    const size_t klen = static_cast<size_t>(ksv.GetSize());
-                                    if (klen > 0u) gkey.val.assign(ksv.GetData(), klen);
-                                }
-                                GpuStrGroupLateMatAcc &acc = merged_groups[gkey];
-                                acc.count += 1ULL;
-                                if (num_min >= 1) {
-                                    const idx_t m0j = ufs[m0_slot].sel->get_index(j);
-                                    if (all_valids[m0_slot] ||
-                                        ufs[m0_slot].validity.RowIsValid(m0j)) {
-                                        const string_t &sv = m0_strs[m0j];
-                                        const size_t slen = static_cast<size_t>(sv.GetSize());
-                                        if (!acc.min0_valid ||
-                                            GpuStrGroupBytesLess(sv.GetData(), slen, acc.min0.data(),
-                                                                 acc.min0.size())) {
-                                            acc.min0_valid = true;
-                                            acc.min0.assign(sv.GetData(), slen);
+                                    GpuStrGroupLateMatKey gkey;
+                                    const idx_t kj = ufs[key_slot].sel->get_index(j);
+                                    if (!all_valids[key_slot] &&
+                                        !ufs[key_slot].validity.RowIsValid(kj)) {
+                                        gkey.is_null = true;
+                                    } else {
+                                        gkey.is_null = false;
+                                        const string_t &ksv = key_strs[kj];
+                                        const size_t klen = static_cast<size_t>(ksv.GetSize());
+                                        if (klen > 0u) gkey.val.assign(ksv.GetData(), klen);
+                                    }
+                                    GpuStrGroupLateMatAcc &acc = merged_groups[gkey];
+                                    acc.count += 1ULL;
+                                    if (num_min >= 1) {
+                                        const idx_t m0j = ufs[m0_slot].sel->get_index(j);
+                                        if (all_valids[m0_slot] ||
+                                            ufs[m0_slot].validity.RowIsValid(m0j)) {
+                                            const string_t &sv = m0_strs[m0j];
+                                            const size_t slen = static_cast<size_t>(sv.GetSize());
+                                            if (!acc.min0_valid ||
+                                                GpuStrGroupBytesLess(sv.GetData(), slen,
+                                                                     acc.min0.data(),
+                                                                     acc.min0.size())) {
+                                                acc.min0_valid = true;
+                                                acc.min0.assign(sv.GetData(), slen);
+                                            }
+                                        }
+                                    }
+                                    if (num_min >= 2) {
+                                        const idx_t m1j = ufs[m1_slot].sel->get_index(j);
+                                        if (all_valids[m1_slot] ||
+                                            ufs[m1_slot].validity.RowIsValid(m1j)) {
+                                            const string_t &sv = m1_strs[m1j];
+                                            const size_t slen = static_cast<size_t>(sv.GetSize());
+                                            if (!acc.min1_valid ||
+                                                GpuStrGroupBytesLess(sv.GetData(), slen,
+                                                                     acc.min1.data(),
+                                                                     acc.min1.size())) {
+                                                acc.min1_valid = true;
+                                                acc.min1.assign(sv.GetData(), slen);
+                                            }
+                                        }
+                                    }
+                                    if (dist_idx != DConstants::INVALID_INDEX) {
+                                        const idx_t dj = ufs[dist_slot].sel->get_index(j);
+                                        if (all_valids[dist_slot] ||
+                                            ufs[dist_slot].validity.RowIsValid(dj)) {
+                                            acc.dist_set.insert(GpuStrGroupReadFixedUnified(
+                                                ufs[dist_slot], dj, dist_type));
                                         }
                                     }
                                 }
-                                if (num_min >= 2) {
-                                    const idx_t m1j = ufs[m1_slot].sel->get_index(j);
-                                    if (all_valids[m1_slot] ||
-                                        ufs[m1_slot].validity.RowIsValid(m1j)) {
-                                        const string_t &sv = m1_strs[m1j];
-                                        const size_t slen = static_cast<size_t>(sv.GetSize());
-                                        if (!acc.min1_valid ||
-                                            GpuStrGroupBytesLess(sv.GetData(), slen, acc.min1.data(),
-                                                                 acc.min1.size())) {
-                                            acc.min1_valid = true;
-                                            acc.min1.assign(sv.GetData(), slen);
-                                        }
-                                    }
-                                }
-                                if (dist_idx != DConstants::INVALID_INDEX) {
-                                    const idx_t dj = ufs[dist_slot].sel->get_index(j);
-                                    if (all_valids[dist_slot] ||
-                                        ufs[dist_slot].validity.RowIsValid(dj)) {
-                                        acc.dist_set.insert(GpuStrGroupReadFixedUnified(
-                                            ufs[dist_slot], dj, dist_type));
-                                    }
-                                }
+                                pos += static_cast<uint32_t>(bn);
                             }
-                            pos += static_cast<uint32_t>(bn);
-                        }
-                        if (fetch_ok) {
-                            emitted.clear();
-                            emitted.reserve(merged_groups.size());
-                            for (LateGroupMap::iterator it = merged_groups.begin();
-                                 it != merged_groups.end(); ++it) {
-                                GpuStrGroupContainsRow row;
-                                row.key_null = it->first.is_null;
-                                if (!row.key_null) row.key = it->first.val;
-                                row.min0_null = !it->second.min0_valid;
-                                if (!row.min0_null) row.min0 = std::move(it->second.min0);
-                                row.min1_null = !it->second.min1_valid;
-                                if (!row.min1_null) row.min1 = std::move(it->second.min1);
-                                row.count = it->second.count;
-                                row.distinct_cnt =
-                                    static_cast<uint64_t>(it->second.dist_set.size());
-                                emitted.push_back(std::move(row));
+                            if (fetch_ok) {
+                                emitted.clear();
+                                emitted.reserve(merged_groups.size());
+                                for (LateGroupMap::iterator it = merged_groups.begin();
+                                     it != merged_groups.end(); ++it) {
+                                    GpuStrGroupContainsRow row;
+                                    row.key_null = it->first.is_null;
+                                    if (!row.key_null) row.key = it->first.val;
+                                    row.min0_null = !it->second.min0_valid;
+                                    if (!row.min0_null) row.min0 = std::move(it->second.min0);
+                                    row.min1_null = !it->second.min1_valid;
+                                    if (!row.min1_null) row.min1 = std::move(it->second.min1);
+                                    row.count = it->second.count;
+                                    row.distinct_cnt =
+                                        static_cast<uint64_t>(it->second.dist_set.size());
+                                    emitted.push_back(std::move(row));
+                                }
+                                std::sort(emitted.begin(), emitted.end(),
+                                          GpuStrGroupContainsRowLess());
+                                executed = true;
+                                late_mat_used = true;
+                                late_mat_probe_got = probe_got;
                             }
-                            std::sort(emitted.begin(), emitted.end(), GpuStrGroupContainsRowLess());
-                            executed = true;
-                            late_mat_used = true;
-                            late_mat_probe_got = probe_got;
                         }
                     }
                 }

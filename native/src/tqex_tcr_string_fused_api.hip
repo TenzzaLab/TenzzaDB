@@ -2092,3 +2092,13 @@ extern "C" const tqex_tcr_fused::StringCountTopNAPI *tqex_tl_string_count_topn_v
         StrCountTopNAddNullCount, StrCountTopNFinish, StrCountTopNDestroy};
     return &api;
 }
+
+namespace tqex_gpu_store_internal {
+namespace {
+__global__ void WarmupTcrStringFusedApiNoopKernel() {}
+} // namespace
+void WarmupTcrStringFusedApiModule(hipStream_t stream) {
+    WarmupTcrStringFusedApiNoopKernel<<<1, 1, 0, stream>>>();
+    (void)hipGetLastError();
+}
+} // namespace tqex_gpu_store_internal

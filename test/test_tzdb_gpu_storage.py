@@ -149,7 +149,7 @@ def test_tzdb_codecs_write_scan_and_append(tmp_path: Path, outer_codec: str) -> 
         pytest.skip("GPU required")
 
     ref_db = tmp_path / "ref.db"
-    _build_synthetic_source_db(ref_db, n_rows=140_000)
+    _build_synthetic_source_db(ref_db, n_rows=280_000)
     tzdb_path = tmp_path / f"events_{outer_codec}.tzdb"
 
     con = tqex.connect(str(ref_db), mode="tqex-gpu", device=device)
@@ -160,7 +160,7 @@ def test_tzdb_codecs_write_scan_and_append(tmp_path: Path, outer_codec: str) -> 
         ).fetchone()
         assert row is not None
         rows_written, file_bytes, num_stripes, num_rgs, _elapsed = row
-        assert rows_written == 140_000
+        assert rows_written == 280_000
         assert file_bytes > 4096
         assert num_stripes >= 1
         assert num_rgs >= 2
@@ -201,9 +201,9 @@ def test_tzdb_codecs_write_scan_and_append(tmp_path: Path, outer_codec: str) -> 
             [str(tzdb_path), outer_codec],
         ).fetchone()
         assert app_row[0] == 5000
-        assert app_row[1] == 145_000
+        assert app_row[1] == 285_000
         cnt_after = con.execute("SELECT COUNT(*) FROM tqex_scan_tzdb(?)", [str(tzdb_path)]).fetchone()[0]
-        assert cnt_after == 145_000
+        assert cnt_after == 285_000
     finally:
         con.close()
 
@@ -299,8 +299,6 @@ def test_tzdb_companion_gpu_execution_and_cpu_fallback_oracle(tmp_path: Path) ->
     finally:
         gpu_con.close()
         cpu_con.close()
-
-
 @pytest.mark.parametrize("outer_codec", ["zstd", "lz4"])
 def test_tzdb_wave2_general_codecs_and_streaming_parity(tmp_path: Path, outer_codec: str) -> None:
     """Verify Wave 2 general codecs (BYTE_SPLIT FOR/ZigZag-Delta, DICT_BYTE_SPLIT 1B/2B,
@@ -441,8 +439,6 @@ def test_tzdb_wave2_general_codecs_and_streaming_parity(tmp_path: Path, outer_co
     finally:
         gpu_con.close()
         cpu_con.close()
-
-
 def test_tzdb_concurrent_pair_heavy_and_filtered_topn(tmp_path: Path) -> None:
     """Regression test: 8-way concurrent sparse-nonempty PairHeavyAgg + FilteredTopN on .tzdb."""
     from concurrent.futures import ThreadPoolExecutor
@@ -569,16 +565,20 @@ def test_tzdb_concurrent_pair_heavy_and_filtered_topn(tmp_path: Path) -> None:
         warm_con.close()
 
 
-def test_tzdb_v2_rg_agg_stats_pushdown_and_preopen(tmp_path: Path) -> None:
-    """Verify .tzdb v2 metadata pre-open and O(num_rgs) RG aggregate stats pushdown."""
+def test_tzdb_v2_rg_agg_stats_pushdown_and_preopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify .tzdb v2 metadata pre-open, default OFF TzdbRgAggStats compliance (block sums &
+    per-value counts disabled by default; SUM/AVG genuinely scans column data while standard
+    ZoneMap COUNT(*)/MIN/MAX remains enabled), and explicit AGG_STATS true / env opt-in."""
     device = _detect_gpu_device()
     if not device:
         pytest.skip("GPU device required")
 
+    monkeypatch.delenv("TQEX_TZDB_EMIT_AGG_STATS", raising=False)
+
     ref_db = tmp_path / "agg_ref.db"
-    shell_db = tmp_path / "agg.db"
-    tzdb_path = tmp_path / "agg.tzdb"
-    n_rows = 260_000
+    n_rows = 280_000
 
     con = duckdb.connect(str(ref_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
     try:
@@ -609,22 +609,21 @@ def test_tzdb_v2_rg_agg_stats_pushdown_and_preopen(tmp_path: Path) -> None:
         con.close()
 
     col_defs = ", ".join(f'"{c[0]}" {c[1]}' + (" NOT NULL" if c[2] == "NO" else "") for c in cols)
-    sh = duckdb.connect(str(shell_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
-    try:
-        sh.execute(f"CREATE TABLE agg_t ({col_defs})")
-        sh.execute("CHECKPOINT")
-    finally:
-        sh.close()
 
-    writer = tqex.connect(str(ref_db), mode="auto", device=device)
-    try:
-        wrow = writer.execute(
-            "SELECT * FROM tqex_write_tzdb(?, 'agg_t', 'SELECT * FROM agg_t', 'zstd')",
-            [str(tzdb_path)],
-        ).fetchone()
-        assert wrow[0] == n_rows
-    finally:
-        writer.close()
+    def _make_shell(stem: str) -> tuple[Path, Path]:
+        sdb = tmp_path / f"{stem}.db"
+        tpath = tmp_path / f"{stem}.tzdb"
+        sh = duckdb.connect(str(sdb), config={"threads": str(DUCKDB_BUILD_THREADS)})
+        try:
+            sh.execute(f"CREATE TABLE agg_t ({col_defs})")
+            sh.execute("CHECKPOINT")
+        finally:
+            sh.close()
+        return sdb, tpath
+
+    def _substream_row(conn: duckdb.DuckDBPyConnection, path: Path, col: str) -> dict:
+        cur = conn.execute("SELECT * FROM tqex_tzdb_substream_stats(?, ?)", [str(path), col])
+        return dict(zip([d[0] for d in cur.description], cur.fetchone()))
 
     queries = [
         "SELECT COUNT(*) FROM agg_t WHERE adv <> 0",
@@ -634,29 +633,112 @@ def test_tzdb_v2_rg_agg_stats_pushdown_and_preopen(tmp_path: Path) -> None:
         "SELECT SUM(signed_v), AVG(signed_v), COUNT(signed_v) FROM agg_t",
         "SELECT SUM(width), SUM(width + 1), SUM(width + 2), SUM(width + 10) FROM agg_t",
     ]
+    zonemap_queries = [
+        "SELECT COUNT(*) FROM agg_t",
+        "SELECT MIN(width), MAX(width) FROM agg_t",
+    ]
     ref_con = duckdb.connect(str(ref_db), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
     try:
-        expected = {sql: ref_con.execute(sql).fetchall() for sql in queries}
+        expected = {sql: ref_con.execute(sql).fetchall() for sql in queries + zonemap_queries}
     finally:
         ref_con.close()
 
-    gpu_con = tqex.connect(str(shell_db), mode="tqex-gpu", device=device, read_only=True)
+    # (a) Default .tzdb write MUST have has_agg_stats == False (PR #4148 compliance).
+    default_shell, default_tzdb = _make_shell("agg_default")
+    optin_shell, optin_tzdb = _make_shell("agg_optin")
+    env_tzdb = tmp_path / "agg_env.tzdb"
+    env_override_off_tzdb = tmp_path / "agg_env_off.tzdb"
+
+    writer = tqex.connect(str(ref_db), mode="auto", device=device)
     try:
-        # Pre-open companion metadata during warmup must allocate 0 VRAM and load 0 RGs.
-        gpu_con.execute("SELECT tqex_warmup_runtime()").fetchall()
-        scols = [d[0] for d in gpu_con.execute("SELECT * FROM tqex_storage_stats()").description]
-        s0 = dict(zip(scols, gpu_con.execute("SELECT * FROM tqex_storage_stats()").fetchone()))
+        wrow = writer.execute(
+            "SELECT * FROM tqex_write_tzdb(?, 'agg_t', 'SELECT * FROM agg_t', 'zstd')",
+            [str(default_tzdb)],
+        ).fetchone()
+        assert wrow[0] == n_rows
+        st_default = _substream_row(writer, default_tzdb, "adv")
+        assert st_default["has_agg_stats"] is False, f"Default write must disable agg_stats: {st_default}"
+
+        # (b) Explicit COPY ... (FORMAT TENZZA, AGG_STATS true, RG_SIZE 65536) opt-in.
+        writer.execute(
+            f"COPY (SELECT * FROM agg_t) TO '{optin_tzdb}' "
+            "(FORMAT TENZZA, CODEC 'zstd', RG_SIZE 65536, AGG_STATS true)"
+        )
+        st_optin = _substream_row(writer, optin_tzdb, "adv")
+        assert st_optin["has_agg_stats"] is True, f"AGG_STATS true must emit agg_stats: {st_optin}"
+
+        # (c) Env TQEX_TZDB_EMIT_AGG_STATS=1 opt-in + explicit AGG_STATS false override.
+        monkeypatch.setenv("TQEX_TZDB_EMIT_AGG_STATS", "1")
+        writer.execute(
+            "SELECT * FROM tqex_write_tzdb(?, 'agg_t', 'SELECT * FROM agg_t', 'zstd')",
+            [str(env_tzdb)],
+        )
+        assert _substream_row(writer, env_tzdb, "adv")["has_agg_stats"] is True
+        writer.execute(
+            f"COPY (SELECT * FROM agg_t) TO '{env_override_off_tzdb}' "
+            "(FORMAT TENZZA, CODEC 'zstd', AGG_STATS false)"
+        )
+        assert _substream_row(writer, env_override_off_tzdb, "adv")["has_agg_stats"] is False
+        monkeypatch.delenv("TQEX_TZDB_EMIT_AGG_STATS", raising=False)
+    finally:
+        writer.close()
+
+    # Verify (a): default file scans column data genuinely for SUM/AVG/boundary-COUNT,
+    # while standard ZoneMap COUNT(*) / MIN / MAX stays metadata-only (0 RGs loaded).
+    gpu_def = tqex.connect(str(default_shell), mode="tqex-gpu", device=device, read_only=True)
+    try:
+        gpu_def.execute("SELECT tqex_warmup_runtime()").fetchall()
+        scols = [d[0] for d in gpu_def.execute("SELECT * FROM tqex_storage_stats()").description]
+        s0 = dict(zip(scols, gpu_def.execute("SELECT * FROM tqex_storage_stats()").fetchone()))
+        assert s0["rg_loaded"] == 0, f"Pre-open should load 0 RGs, got {s0}"
+
+        for sql in zonemap_queries:
+            got = gpu_def.execute(sql).fetchall()
+            ok, reason = compare_query_results(got, expected[sql], sql, db_path=str(ref_db))
+            assert ok, f"Standard ZoneMap mismatch on `{sql}`: {reason}"
+            srow = dict(zip(scols, gpu_def.execute("SELECT * FROM tqex_storage_stats()").fetchone()))
+            assert srow["rg_loaded"] == 0, f"Expected ZoneMap 0 RG loaded on `{sql}`, got {srow}"
+
+        # First query touching each column must genuinely scan column data (rg_loaded > 0).
+        first_scan_queries = [
+            "SELECT COUNT(*) FROM agg_t WHERE adv <> 0",
+            "SELECT AVG(uid) FROM agg_t",
+            "SELECT SUM(signed_v), AVG(signed_v), COUNT(signed_v) FROM agg_t",
+            "SELECT SUM(width), SUM(width + 1), SUM(width + 2), SUM(width + 10) FROM agg_t",
+        ]
+        for sql in first_scan_queries:
+            got = gpu_def.execute(sql).fetchall()
+            ok, reason = compare_query_results(got, expected[sql], sql, db_path=str(ref_db))
+            assert ok, f"Default .tzdb scan mismatch on `{sql}`: {reason}"
+            srow = dict(zip(scols, gpu_def.execute("SELECT * FROM tqex_storage_stats()").fetchone()))
+            assert (
+                srow["rg_loaded"] > 0 or srow["compressed_segs_loaded"] > 0
+            ), f"Default .tzdb (agg_stats=off) must genuinely scan data on `{sql}`, got {srow}"
+
+        for sql in queries:
+            got = gpu_def.execute(sql).fetchall()
+            ok, reason = compare_query_results(got, expected[sql], sql, db_path=str(ref_db))
+            assert ok, f"Default .tzdb mismatch on `{sql}`: {reason}"
+    finally:
+        gpu_def.close()
+
+    # Verify (b): explicit AGG_STATS true opt-in emits and uses TzdbRgAggStats cleanly (0 RGs loaded).
+    gpu_opt = tqex.connect(str(optin_shell), mode="tqex-gpu", device=device, read_only=True)
+    try:
+        gpu_opt.execute("SELECT tqex_warmup_runtime()").fetchall()
+        scols = [d[0] for d in gpu_opt.execute("SELECT * FROM tqex_storage_stats()").description]
+        s0 = dict(zip(scols, gpu_opt.execute("SELECT * FROM tqex_storage_stats()").fetchone()))
         assert s0["rg_loaded"] == 0, f"Pre-open should load 0 RGs, got {s0}"
 
         for sql in queries:
-            got = gpu_con.execute(sql).fetchall()
+            got = gpu_opt.execute(sql).fetchall()
             ok, reason = compare_query_results(got, expected[sql], sql, db_path=str(ref_db))
-            assert ok, f"RG agg stats pushdown mismatch on `{sql}`: {reason}"
-            srow = dict(zip(scols, gpu_con.execute("SELECT * FROM tqex_storage_stats()").fetchone()))
+            assert ok, f"Opt-in RG agg stats pushdown mismatch on `{sql}`: {reason}"
+            srow = dict(zip(scols, gpu_opt.execute("SELECT * FROM tqex_storage_stats()").fetchone()))
             assert srow["rg_loaded"] == 0, f"Expected metadata-only 0 RG loaded on `{sql}`, got {srow}"
             assert srow["rg_pruned"] >= 2, f"Expected all RGs pruned via metadata on `{sql}`, got {srow}"
     finally:
-        gpu_con.close()
+        gpu_opt.close()
 
 
 def test_tzdb_v2_gcd_scaled_fc_dict_and_ref_delta_codecs(tmp_path: Path) -> None:
@@ -761,6 +843,223 @@ def test_tzdb_v2_gcd_scaled_fc_dict_and_ref_delta_codecs(tmp_path: Path) -> None
             got_cpu = cpu_con.execute(sql).fetchall()
             ok_c, reason_c = compare_query_results(got_cpu, exp, sql, db_path=str(ref_db))
             assert ok_c, f"CPU v2 codec mismatch on `{sql}`: {reason_c}"
+    finally:
+        gpu_con.close()
+        cpu_con.close()
+
+
+@pytest.mark.parametrize("outer_codec", ["zstd", "lz4", "none"])
+def test_tzdb_varchar_substreams_rle_unique_and_wide_for_bp(
+    tmp_path: Path, outer_codec: str
+) -> None:
+    """Verify VARCHAR substream-only dictionary & length readers (skipping dict_bytes / codes),
+    all-ASCII ZoneMap flag, RLE unique-values extractor (incl. >65535-row RLE runs), and
+    exact-width 60-bit FOR_BP on incompressible 64-bit integers."""
+    device = _detect_gpu_device()
+    if not device:
+        pytest.skip("GPU device required")
+
+    ref_db = tmp_path / f"sub_ref_{outer_codec}.db"
+    shell_db = tmp_path / f"sub_shell_{outer_codec}.db"
+    tzdb_path = tmp_path / f"sub_shell_{outer_codec}.tzdb"
+    n_rows = 300_000
+
+    con = duckdb.connect(str(ref_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        con.execute(
+            """
+            CREATE TABLE sub_t (
+                rle_long_runs INTEGER NOT NULL,
+                rle_small INTEGER NOT NULL,
+                wide_rand_60b BIGINT NOT NULL,
+                nullable_int INTEGER,
+                url_wide VARCHAR NOT NULL,
+                note_utf8 VARCHAR,
+                const_ascii VARCHAR NOT NULL,
+                all_null_str VARCHAR,
+                raw_unique_str VARCHAR NOT NULL
+            )
+            """
+        )
+        # url_wide uses ~2000 long (~220B) distinct ASCII URLs so dict_bytes >> codes on disk.
+        # wide_rand_60b uses hash-mixed 60-bit values (incompressible -> 60-bit FOR_BP).
+        # rle_long_runs has runs of 90,000 rows (> 65535) to verify 262K-RG GPU RLE splitting.
+        con.execute(
+            f"""
+            INSERT INTO sub_t
+            SELECT
+                CAST(i // 90000 AS INTEGER) AS rle_long_runs,
+                CAST((i // 400) % 250 AS INTEGER) AS rle_small,
+                CAST(
+                    (hash(i * 1315423911 + 17) & 1152921504606846975::UBIGINT)
+                    AS BIGINT
+                ) AS wide_rand_60b,
+                CASE WHEN i % 13 = 0 THEN NULL ELSE CAST((i * 7919) % 40000 AS INTEGER) END AS nullable_int,
+                CASE
+                    WHEN i % 19 = 0 THEN ''
+                    ELSE 'https://cdn-' || CAST((i * 17) % 120 AS VARCHAR)
+                         || '.storage.example.org/assets/'
+                         || md5('a-' || CAST((i * 31) % 4000 AS VARCHAR))
+                         || md5('b-' || CAST((i * 31) % 4000 AS VARCHAR))
+                         || md5('c-' || CAST((i * 31) % 4000 AS VARCHAR))
+                         || md5('d-' || CAST((i * 31) % 4000 AS VARCHAR))
+                END AS url_wide,
+                CASE
+                    WHEN i % 11 = 0 THEN NULL
+                    WHEN i % 7 = 0 THEN ''
+                    ELSE 'utf8-测试-' || CAST(i % 150 AS VARCHAR)
+                END AS note_utf8,
+                'constant-ascii-value' AS const_ascii,
+                CAST(NULL AS VARCHAR) AS all_null_str,
+                'unique-row-' || CAST(i AS VARCHAR) || '-payload-' || CAST(i * 7 AS VARCHAR) AS raw_unique_str
+            FROM range({n_rows}) t(i)
+            """
+        )
+        con.execute("CHECKPOINT")
+        cols = con.execute("DESCRIBE sub_t").fetchall()
+        oracle = {}
+        for col in ("url_wide", "note_utf8", "const_ascii", "all_null_str"):
+            oracle[col] = con.execute(
+                f"""
+                SELECT COUNT(DISTINCT {col}),
+                       COUNT({col}),
+                       COALESCE(SUM(OCTET_LENGTH(ENCODE({col}))), 0),
+                       SUM(CASE WHEN {col} IS NOT NULL AND {col} <> '' THEN 1 ELSE 0 END)
+                FROM sub_t
+                """
+            ).fetchone()
+        for col in ("rle_long_runs", "rle_small", "wide_rand_60b", "nullable_int"):
+            oracle[col] = con.execute(f"SELECT COUNT(DISTINCT {col}) FROM sub_t").fetchone()[0]
+    finally:
+        con.close()
+
+    col_defs = ", ".join(f'"{c[0]}" {c[1]}' + (" NOT NULL" if c[2] == "NO" else "") for c in cols)
+    sh = duckdb.connect(str(shell_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        sh.execute(f"CREATE TABLE sub_t ({col_defs})")
+        sh.execute("CHECKPOINT")
+    finally:
+        sh.close()
+
+    writer = tqex.connect(str(ref_db), mode="auto", device=device)
+    try:
+        # Use single-RG + multi-RG (RG_SIZE 262144 default -> 2 RGs for 300K rows).
+        wrow = writer.execute(
+            "SELECT * FROM tqex_write_tzdb(?, 'sub_t', 'SELECT * FROM sub_t', ?)",
+            [str(tzdb_path), outer_codec],
+        ).fetchone()
+        assert wrow[0] == n_rows
+
+        info_rows = writer.execute("SELECT * FROM tqex_tzdb_info(?)", [str(tzdb_path)]).fetchall()
+        info_by_col = {r[0]: r for r in info_rows}
+        assert "RLE" in info_by_col["rle_long_runs"][5]
+        assert "RLE" in info_by_col["rle_small"][5]
+        assert "FOR_BP" in info_by_col["wide_rand_60b"][5], (
+            f"[{outer_codec}] Expected 60-bit FOR_BP on wide_rand_60b, got {info_by_col['wide_rand_60b']}"
+        )
+        assert "VARCHAR_DICT_SUBSTREAM" in info_by_col["url_wide"][5]
+        assert "VARCHAR_DICT_SUBSTREAM" in info_by_col["note_utf8"][5]
+        assert "VARCHAR_RAW" in info_by_col["raw_unique_str"][5]
+
+        def _probe(col: str) -> dict:
+            cur = writer.execute("SELECT * FROM tqex_tzdb_substream_stats(?, ?)", [str(tzdb_path), col])
+            return dict(zip([d[0] for d in cur.description], cur.fetchone()))
+
+        # 1. Wide ASCII VARCHAR dict substream tests
+        st_url = _probe("url_wide")
+        assert st_url["has_agg_stats"] is False
+        assert st_url["compressed_bytes"] == info_by_col["url_wide"][3]
+        assert st_url["all_ascii"] is True
+        assert st_url["used_dict_only"] is True
+        assert st_url["dict_distinct_count"] == oracle["url_wide"][0]
+        assert st_url["dict_non_null_rows"] == oracle["url_wide"][1]
+        assert st_url["used_len_only"] is True
+        assert st_url["len_valid_rows"] == oracle["url_wide"][1]
+        assert st_url["len_sum"] == oracle["url_wide"][2]
+        assert st_url["len_nonempty_rows"] == oracle["url_wide"][3]
+        # Verify length-only substream read skipped dict_bytes across ALL codecs (zstd/lz4/none)!
+        assert st_url["len_bytes_read"] < st_url["compressed_bytes"] * 0.65, (
+            f"[{outer_codec}] Expected length-only read to skip dict_bytes, got {st_url}"
+        )
+        assert st_url["dict_bytes_read"] < st_url["compressed_bytes"], (
+            f"[{outer_codec}] Expected dict-only read to skip codes, got {st_url}"
+        )
+
+        # 2. Nullable UTF-8 non-ASCII VARCHAR dict substream tests
+        st_note = _probe("note_utf8")
+        assert st_note["all_ascii"] is False
+        assert st_note["used_dict_only"] is True
+        assert st_note["dict_distinct_count"] == oracle["note_utf8"][0]
+        assert st_note["dict_non_null_rows"] == oracle["note_utf8"][1]
+        assert st_note["used_len_only"] is True
+        assert st_note["len_valid_rows"] == oracle["note_utf8"][1]
+        assert st_note["len_sum"] == oracle["note_utf8"][2]
+        assert st_note["len_nonempty_rows"] == oracle["note_utf8"][3]
+
+        # 3. Constant ASCII & all-NULL VARCHAR columns
+        st_const = _probe("const_ascii")
+        assert st_const["all_ascii"] is True
+        assert st_const["used_dict_only"] is True
+        assert st_const["dict_distinct_count"] == oracle["const_ascii"][0]
+        assert st_const["used_len_only"] is True
+        assert st_const["len_sum"] == oracle["const_ascii"][2]
+
+        st_null = _probe("all_null_str")
+        assert st_null["used_dict_only"] is True
+        assert st_null["dict_distinct_count"] == 0
+        assert st_null["used_len_only"] is True
+        assert st_null["len_valid_rows"] == 0
+        assert st_null["len_sum"] == 0
+
+        # 4. High-cardinality VARCHAR_RAW cleanly declines substream-only paths
+        st_raw = _probe("raw_unique_str")
+        assert st_raw["used_dict_only"] is False
+        assert st_raw["used_len_only"] is False
+
+        # 5. Fixed RLE unique values & mixed non-RLE fallback
+        st_rle_long = _probe("rle_long_runs")
+        assert st_rle_long["rle_all_rle"] is True
+        assert st_rle_long["rle_val_count"] < 100
+        assert st_rle_long["rle_distinct_count"] == oracle["rle_long_runs"]
+
+        st_rle_sm = _probe("rle_small")
+        assert st_rle_sm["rle_all_rle"] is True
+        assert st_rle_sm["rle_val_count"] < 2000
+        assert st_rle_sm["rle_distinct_count"] == oracle["rle_small"]
+
+        st_for60 = _probe("wide_rand_60b")
+        assert st_for60["rle_all_rle"] is False
+        assert st_for60["rle_distinct_count"] == oracle["wide_rand_60b"]
+
+        st_null_i = _probe("nullable_int")
+        assert st_null_i["rle_all_rle"] is False
+        assert st_null_i["rle_distinct_count"] == oracle["nullable_int"]
+    finally:
+        writer.close()
+
+    # 6. End-to-end GPU & CPU query parity on 60-bit FOR_BP, >65535 RLE runs, and substream cols.
+    queries = [
+        "SELECT rle_long_runs, COUNT(*), SUM(wide_rand_60b), MIN(wide_rand_60b), MAX(wide_rand_60b) FROM sub_t GROUP BY rle_long_runs ORDER BY rle_long_runs",
+        "SELECT COUNT(DISTINCT rle_small), COUNT(DISTINCT wide_rand_60b), COUNT(DISTINCT nullable_int) FROM sub_t",
+        "SELECT COUNT(DISTINCT url_wide), AVG(STRLEN(url_wide)), COUNT(DISTINCT note_utf8), AVG(STRLEN(note_utf8)) FROM sub_t",
+        "SELECT rle_long_runs, wide_rand_60b, url_wide, note_utf8 FROM sub_t WHERE rle_small = 42 ORDER BY wide_rand_60b LIMIT 15",
+    ]
+    ref_con = duckdb.connect(str(ref_db), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        expected = {sql: ref_con.execute(sql).fetchall() for sql in queries}
+    finally:
+        ref_con.close()
+
+    gpu_con = tqex.connect(str(shell_db), mode="tqex-gpu", device=device, read_only=True)
+    cpu_con = tqex.connect(str(shell_db), mode="auto", device="cpu", read_only=True)
+    try:
+        for sql in queries:
+            got_gpu = gpu_con.execute(sql).fetchall()
+            ok, reason = compare_query_results(got_gpu, expected[sql], sql, db_path=str(ref_db))
+            assert ok, f"[{outer_codec}] GPU parity mismatch on `{sql}`: {reason}"
+            got_cpu = cpu_con.execute(sql).fetchall()
+            ok_c, reason_c = compare_query_results(got_cpu, expected[sql], sql, db_path=str(ref_db))
+            assert ok_c, f"[{outer_codec}] CPU parity mismatch on `{sql}`: {reason_c}"
     finally:
         gpu_con.close()
         cpu_con.close()

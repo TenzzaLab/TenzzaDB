@@ -95,6 +95,9 @@ typedef enum TzdbInnerCodec {
 #define TZDB_RG_AGG_FLAG_HAS_EXT_CNT  4u /* min_count / max_count / empty_str_count valid */
 #define TZDB_RG_AGG_FLAG_HAS_REF_COL  8u /* chunk uses depth-1 cross-column ref_col_idx */
 
+/* TzdbRgZoneMap::reserved[0] additive bitmask (0 in legacy files -> conservative fallback) */
+#define TZDB_ZM_FLAG_ALL_ASCII        1u /* all non-null VARCHAR bytes in RG are 7-bit ASCII (< 0x80) */
+
 typedef enum TzdbValidityMode {
     TZDB_VAL_ALL_VALID = 0,
     TZDB_VAL_ALL_NULL = 1,

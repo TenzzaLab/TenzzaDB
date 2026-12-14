@@ -50,9 +50,11 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1199,6 +1201,242 @@ void TzdbInfoExecute(ClientContext &context, TableFunctionInput &input, DataChun
 }
 
 // ============================================================================
+// 4b. tqex_tzdb_substream_stats(tzdb_path, col_name)
+// ============================================================================
+
+struct TzdbSubstreamStatsBindData : public TableFunctionData {
+    std::string tzdb_path;
+    std::string col_name;
+    std::shared_ptr<TzdbTableHandle> handle;
+    uint32_t col_idx;
+
+    TzdbSubstreamStatsBindData() : col_idx(0u) {}
+
+    unique_ptr<FunctionData> Copy() const override {
+        auto copy = make_uniq<TzdbSubstreamStatsBindData>();
+        copy->tzdb_path = tzdb_path;
+        copy->col_name = col_name;
+        copy->handle = handle;
+        copy->col_idx = col_idx;
+        return unique_ptr<FunctionData>(copy.release());
+    }
+
+    bool Equals(const FunctionData &other_p) const override {
+        const auto &other = other_p.Cast<TzdbSubstreamStatsBindData>();
+        return tzdb_path == other.tzdb_path && col_name == other.col_name &&
+               handle == other.handle && col_idx == other.col_idx;
+    }
+};
+
+unique_ptr<FunctionData> TzdbSubstreamStatsBind(ClientContext &context,
+                                                TableFunctionBindInput &input,
+                                                vector<LogicalType> &return_types,
+                                                vector<string> &names) {
+    (void)context;
+    if (input.inputs.size() < 2u || input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
+        throw BinderException(
+            "tqex_tzdb_substream_stats(tzdb_path, col_name) requires non-NULL arguments");
+    }
+    const std::string path = input.inputs[0].ToString();
+    const std::string cname = input.inputs[1].ToString();
+    std::string err;
+    std::shared_ptr<TzdbTableHandle> handle = TzdbRegistry::Instance().OpenOrGet(path, err);
+    if (!handle) {
+        throw InvalidInputException("tqex_tzdb_substream_stats failed to open '%s': %s",
+                                    path.c_str(), err.c_str());
+    }
+    uint32_t cidx = 0u;
+    if (!handle->FindColumnIndex(cname, cidx)) {
+        throw InvalidInputException("tqex_tzdb_substream_stats: column '%s' not found in '%s'",
+                                    cname.c_str(), path.c_str());
+    }
+
+    names.emplace_back("has_agg_stats");
+    return_types.emplace_back(LogicalType::BOOLEAN);
+    names.emplace_back("compressed_bytes");
+    return_types.emplace_back(LogicalType::BIGINT);
+    names.emplace_back("all_ascii");
+    return_types.emplace_back(LogicalType::BOOLEAN);
+    names.emplace_back("used_dict_only");
+    return_types.emplace_back(LogicalType::BOOLEAN);
+    names.emplace_back("dict_entry_count");
+    return_types.emplace_back(LogicalType::BIGINT);
+    names.emplace_back("dict_distinct_count");
+    return_types.emplace_back(LogicalType::BIGINT);
+    names.emplace_back("dict_non_null_rows");
+    return_types.emplace_back(LogicalType::BIGINT);
+    names.emplace_back("dict_bytes_read");
+    return_types.emplace_back(LogicalType::BIGINT);
+    names.emplace_back("used_len_only");
+    return_types.emplace_back(LogicalType::BOOLEAN);
+    names.emplace_back("len_valid_rows");
+    return_types.emplace_back(LogicalType::BIGINT);
+    names.emplace_back("len_sum");
+    return_types.emplace_back(LogicalType::BIGINT);
+    names.emplace_back("len_nonempty_rows");
+    return_types.emplace_back(LogicalType::BIGINT);
+    names.emplace_back("len_bytes_read");
+    return_types.emplace_back(LogicalType::BIGINT);
+    names.emplace_back("rle_all_rle");
+    return_types.emplace_back(LogicalType::BOOLEAN);
+    names.emplace_back("rle_val_count");
+    return_types.emplace_back(LogicalType::BIGINT);
+    names.emplace_back("rle_distinct_count");
+    return_types.emplace_back(LogicalType::BIGINT);
+
+    auto bind_data = make_uniq<TzdbSubstreamStatsBindData>();
+    bind_data->tzdb_path = path;
+    bind_data->col_name = cname;
+    bind_data->handle = handle;
+    bind_data->col_idx = cidx;
+    return unique_ptr<FunctionData>(bind_data.release());
+}
+
+void TzdbSubstreamStatsExecute(ClientContext &context, TableFunctionInput &input,
+                               DataChunk &output) {
+    (void)context;
+    const auto &bind_data = input.bind_data->Cast<TzdbSubstreamStatsBindData>();
+    auto &gstate = input.global_state->Cast<SingleShotGlobalState>();
+    if (gstate.finished) {
+        output.SetCardinality(0);
+        return;
+    }
+    gstate.finished = true;
+
+    const TzdbTableHandle &handle = *bind_data.handle;
+    const uint32_t cidx = bind_data.col_idx;
+    const TzdbColSchema &sc = handle.col_schema(cidx);
+
+    const bool has_agg = handle.has_agg_stats();
+    const uint64_t comp_bytes = handle.ColumnCompressedBytes(cidx);
+    const bool all_ascii =
+        (sc.logical_type == TZDB_TYPE_VARCHAR) ? handle.IsVarcharColumnAllAscii(cidx) : false;
+
+    bool used_dict_only = false;
+    int64_t dict_entry_count = 0;
+    int64_t dict_distinct_count = 0;
+    int64_t dict_non_null_rows = 0;
+    uint64_t dict_bytes_read = 0ULL;
+
+    bool used_len_only = false;
+    int64_t len_valid_rows = 0;
+    int64_t len_sum = 0;
+    int64_t len_nonempty_rows = 0;
+    uint64_t len_bytes_read = 0ULL;
+
+    bool rle_all_rle = false;
+    int64_t rle_val_count = 0;
+    int64_t rle_distinct_count = 0;
+
+    std::string err;
+    if (sc.logical_type == TZDB_TYPE_VARCHAR) {
+        std::vector<uint32_t> dict_offs;
+        std::vector<uint8_t> dict_bytes;
+        uint64_t non_null_rows = 0ULL;
+        if (!handle.ReadVarcharDictEntriesCpu(cidx, nullptr, 0u, dict_offs, dict_bytes,
+                                              non_null_rows, used_dict_only, err,
+                                              &dict_bytes_read)) {
+            throw IOException("ReadVarcharDictEntriesCpu failed: %s", err.c_str());
+        }
+        if (used_dict_only && !dict_offs.empty()) {
+            const size_t n_ent = dict_offs.size() - 1u;
+            dict_entry_count = static_cast<int64_t>(n_ent);
+            dict_non_null_rows = static_cast<int64_t>(non_null_rows);
+            std::unordered_set<std::string> uniq;
+            uniq.reserve(n_ent);
+            for (size_t i = 0u; i < n_ent; ++i) {
+                const uint32_t b0 = dict_offs[i];
+                const uint32_t b1 = dict_offs[i + 1u];
+                uniq.emplace(reinterpret_cast<const char *>(dict_bytes.data() + b0), b1 - b0);
+            }
+            dict_distinct_count = static_cast<int64_t>(uniq.size());
+        }
+
+        std::vector<TzdbVarcharRgLenCodes> rg_lens;
+        bool used_rg_sub = false;
+        uint64_t sub_bytes_read = 0ULL;
+        if (!handle.ReadVarcharDictLensAndCodesForRgs(cidx, nullptr, 0u, rg_lens, used_rg_sub, err,
+                                                      &sub_bytes_read)) {
+            throw IOException("ReadVarcharDictLensAndCodesForRgs failed: %s", err.c_str());
+        }
+        std::vector<uint32_t> flat_lens;
+        std::vector<uint64_t> flat_valid;
+        if (!handle.ReadVarcharLengthsOnlyCpu(cidx, nullptr, 0u, flat_lens, flat_valid,
+                                              used_len_only, err, &len_bytes_read)) {
+            throw IOException("ReadVarcharLengthsOnlyCpu failed: %s", err.c_str());
+        }
+        if (used_rg_sub != used_len_only) {
+            throw InternalException("ReadVarcharDictLensAndCodesForRgs vs ReadVarcharLengthsOnlyCpu mismatch");
+        }
+        if (used_len_only) {
+            int64_t sub_valid = 0;
+            int64_t sub_sum = 0;
+            int64_t sub_nonempty = 0;
+            for (size_t ri = 0u; ri < rg_lens.size(); ++ri) {
+                const TzdbVarcharRgLenCodes &rg = rg_lens[ri];
+                for (uint32_t r = 0u; r < rg.row_count; ++r) {
+                    const uint32_t code = rg.codes[r];
+                    if (code != 0u) {
+                        ++sub_valid;
+                        const uint32_t ln = rg.dict_lens[code];
+                        sub_sum += static_cast<int64_t>(ln);
+                        if (ln > 0u) ++sub_nonempty;
+                    }
+                }
+            }
+            int64_t fl_valid = 0;
+            int64_t fl_sum = 0;
+            int64_t fl_nonempty = 0;
+            const bool has_vbits = !flat_valid.empty();
+            for (size_t r = 0u; r < flat_lens.size(); ++r) {
+                const bool ok =
+                    !has_vbits || (((flat_valid[r >> 6u] >> (r & 63u)) & 1ULL) != 0ULL);
+                if (ok) {
+                    ++fl_valid;
+                    fl_sum += static_cast<int64_t>(flat_lens[r]);
+                    if (flat_lens[r] > 0u) ++fl_nonempty;
+                }
+            }
+            if (sub_valid != fl_valid || sub_sum != fl_sum || sub_nonempty != fl_nonempty) {
+                throw InternalException(
+                    "Substream length totals mismatch between per-RG and flat helpers");
+            }
+            len_valid_rows = fl_valid;
+            len_sum = fl_sum;
+            len_nonempty_rows = fl_nonempty;
+            len_bytes_read = sub_bytes_read;
+        }
+    } else if (sc.type_width >= 1u && sc.type_width <= 8u &&
+               !IsTzdbFixedFloating(sc.logical_type)) {
+        std::vector<int64_t> vals;
+        if (!handle.ReadFixedRleUniqueValuesCpu(cidx, nullptr, 0u, vals, rle_all_rle, err)) {
+            throw IOException("ReadFixedRleUniqueValuesCpu failed: %s", err.c_str());
+        }
+        rle_val_count = static_cast<int64_t>(vals.size());
+        std::unordered_set<int64_t> uniq(vals.begin(), vals.end());
+        rle_distinct_count = static_cast<int64_t>(uniq.size());
+    }
+
+    output.SetCardinality(1);
+    output.SetValue(0, 0, Value::BOOLEAN(has_agg));
+    output.SetValue(1, 0, Value::BIGINT(static_cast<int64_t>(comp_bytes)));
+    output.SetValue(2, 0, Value::BOOLEAN(all_ascii));
+    output.SetValue(3, 0, Value::BOOLEAN(used_dict_only));
+    output.SetValue(4, 0, Value::BIGINT(dict_entry_count));
+    output.SetValue(5, 0, Value::BIGINT(dict_distinct_count));
+    output.SetValue(6, 0, Value::BIGINT(dict_non_null_rows));
+    output.SetValue(7, 0, Value::BIGINT(static_cast<int64_t>(dict_bytes_read)));
+    output.SetValue(8, 0, Value::BOOLEAN(used_len_only));
+    output.SetValue(9, 0, Value::BIGINT(len_valid_rows));
+    output.SetValue(10, 0, Value::BIGINT(len_sum));
+    output.SetValue(11, 0, Value::BIGINT(len_nonempty_rows));
+    output.SetValue(12, 0, Value::BIGINT(static_cast<int64_t>(len_bytes_read)));
+    output.SetValue(13, 0, Value::BOOLEAN(rle_all_rle));
+    output.SetValue(14, 0, Value::BIGINT(rle_val_count));
+    output.SetValue(15, 0, Value::BIGINT(rle_distinct_count));
+}
+
+// ============================================================================
 // 5. Parallel CopyFunction("tenzza") — COPY (...) TO '...' (FORMAT TENZZA, ...)
 // ============================================================================
 
@@ -1209,10 +1447,16 @@ struct TzdbCopyBindData : public TableFunctionData {
     uint32_t outer_codec_pref;
     uint32_t rg_size;
     bool append;
+    bool emit_agg_stats;
+    bool emit_agg_stats_explicit;
     std::string table_name;
 
     TzdbCopyBindData()
-        : outer_codec_pref(TQEX_TZDB_OUTER_PREF_AUTO), rg_size(122880u), append(false) {}
+        : outer_codec_pref(TQEX_TZDB_OUTER_PREF_AUTO),
+          rg_size(122880u),
+          append(false),
+          emit_agg_stats(false),
+          emit_agg_stats_explicit(false) {}
 
     unique_ptr<FunctionData> Copy() const override {
         auto copy = make_uniq<TzdbCopyBindData>();
@@ -1222,6 +1466,8 @@ struct TzdbCopyBindData : public TableFunctionData {
         copy->outer_codec_pref = outer_codec_pref;
         copy->rg_size = rg_size;
         copy->append = append;
+        copy->emit_agg_stats = emit_agg_stats;
+        copy->emit_agg_stats_explicit = emit_agg_stats_explicit;
         copy->table_name = table_name;
         return unique_ptr<FunctionData>(copy.release());
     }
@@ -1230,7 +1476,9 @@ struct TzdbCopyBindData : public TableFunctionData {
         const auto &other = other_p.Cast<TzdbCopyBindData>();
         return names == other.names && sql_types == other.sql_types &&
                outer_codec_pref == other.outer_codec_pref && rg_size == other.rg_size &&
-               append == other.append && table_name == other.table_name;
+               append == other.append && emit_agg_stats == other.emit_agg_stats &&
+               emit_agg_stats_explicit == other.emit_agg_stats_explicit &&
+               table_name == other.table_name;
     }
 };
 
@@ -1295,6 +1543,9 @@ unique_ptr<FunctionData> TzdbCopyBind(ClientContext &context, CopyFunctionBindIn
             }
         } else if (lopt == "append") {
             bind_data->append = ParseCopyBoolOption(context, it->second);
+        } else if (lopt == "agg_stats") {
+            bind_data->emit_agg_stats = ParseCopyBoolOption(context, it->second);
+            bind_data->emit_agg_stats_explicit = true;
         } else if (lopt == "table_name") {
             if (it->second.size() != 1u) {
                 throw BinderException("TABLE_NAME requires a single string argument");
@@ -1342,6 +1593,8 @@ unique_ptr<GlobalFunctionData> TzdbCopyInitGlobal(ClientContext &context, Functi
     opts.outer_codec_pref = bind_data.outer_codec_pref;
     opts.rg_target_rows = bind_data.rg_size;
     opts.append = bind_data.append;
+    opts.emit_agg_stats =
+        bind_data.emit_agg_stats_explicit ? bind_data.emit_agg_stats : TzdbDefaultEmitAggStats();
 
     std::string err;
     if (!gstate->writer.Open(opts, err)) {
@@ -1685,6 +1938,13 @@ void RegisterTzdbTableFunctions(const Connection &connection) {
                           TzdbInfoInit);
     CreateTableFunctionInfo info_reg(info_fn);
     catalog.CreateTableFunction(*connection.context, info_reg);
+
+    // 4b. tqex_tzdb_substream_stats(tzdb_path, col_name)
+    TableFunction sub_stats_fn("tqex_tzdb_substream_stats",
+                               {LogicalType::VARCHAR, LogicalType::VARCHAR},
+                               TzdbSubstreamStatsExecute, TzdbSubstreamStatsBind, SingleShotInit);
+    CreateTableFunctionInfo sub_stats_reg(sub_stats_fn);
+    catalog.CreateTableFunction(*connection.context, sub_stats_reg);
 
     // 5. Parallel CopyFunction("tenzza") (+ auto-detected `.tzdb` extension alias)
     CopyFunction tenzza_copy = MakeTzdbCopyFunction();

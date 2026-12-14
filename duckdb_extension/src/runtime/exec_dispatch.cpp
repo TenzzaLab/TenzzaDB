@@ -2,7 +2,11 @@
 // Top-level ReadNativeData dispatcher, ungrouped/linear/join paths.
 #include "runtime/exec_internal.hpp"
 #ifdef TQEX_PACKED_VARCHAR_130
+#include "runtime/legacy_scans/gpu_column_store_loader_internal.hpp"
 #include "duckdb/common/bitpacking.hpp"
+#include "duckdb/planner/filter/conjunction_filter.hpp"
+#include "duckdb/planner/filter/constant_filter.hpp"
+#include "duckdb/planner/filter/optional_filter.hpp"
 #include "duckdb/storage/block_manager.hpp"
 #include "duckdb/storage/table/column_data.hpp"
 #endif
@@ -12,6 +16,77 @@ namespace tqex {
 namespace exec_detail {
 
 namespace {
+
+#ifdef TQEX_PACKED_VARCHAR_130
+bool IsLinearMultiAggFixedType(const LogicalType &lt) {
+    const LogicalTypeId id = lt.id();
+    return id == LogicalTypeId::TINYINT || id == LogicalTypeId::SMALLINT ||
+           id == LogicalTypeId::INTEGER || id == LogicalTypeId::BIGINT ||
+           id == LogicalTypeId::DATE || id == LogicalTypeId::TIMESTAMP ||
+           id == LogicalTypeId::TIMESTAMP_TZ;
+}
+
+bool ExtractLinearTableFilterToMultiAgg(
+    const TableFilter &tf, uint32_t col_id, const LogicalType &col_type,
+    std::vector<tqex_gpu_store::TqexGpuMultiAggFilter> &out, int depth) {
+    if (depth > 8) return false;
+    if (tf.filter_type == TableFilterType::OPTIONAL_FILTER) {
+        const auto &opt = tf.Cast<OptionalFilter>();
+        return !opt.child_filter ||
+               ExtractLinearTableFilterToMultiAgg(*opt.child_filter, col_id, col_type, out,
+                                                  depth + 1);
+    }
+    if (tf.filter_type == TableFilterType::CONJUNCTION_AND) {
+        const auto &conj = tf.Cast<ConjunctionAndFilter>();
+        for (size_t i = 0u; i < conj.child_filters.size(); ++i) {
+            if (!conj.child_filters[i]) continue;
+            if (!ExtractLinearTableFilterToMultiAgg(*conj.child_filters[i], col_id, col_type, out,
+                                                    depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (!IsLinearMultiAggFixedType(col_type)) {
+        return false;
+    }
+    if (tf.filter_type == TableFilterType::IS_NULL ||
+        tf.filter_type == TableFilterType::IS_NOT_NULL) {
+        tqex_gpu_store::TqexGpuMultiAggFilter f;
+        f.col_id = col_id;
+        f.pred_op = (tf.filter_type == TableFilterType::IS_NULL)
+                        ? tqex_gpu_store::MA_PRED_IS_NULL
+                        : tqex_gpu_store::MA_PRED_IS_NOT_NULL;
+        f.val = 0LL;
+        out.push_back(f);
+        return true;
+    }
+    if (tf.filter_type == TableFilterType::CONSTANT_COMPARISON) {
+        const auto &cf = tf.Cast<ConstantFilter>();
+        int64_t cv = 0LL;
+        if (!TqexExtractIntConstant(cf.constant, cv)) {
+            return false;
+        }
+        int32_t op = -1;
+        switch (cf.comparison_type) {
+        case ExpressionType::COMPARE_EQUAL: op = tqex_gpu_store::MA_PRED_EQ; break;
+        case ExpressionType::COMPARE_NOTEQUAL: op = tqex_gpu_store::MA_PRED_NE; break;
+        case ExpressionType::COMPARE_LESSTHAN: op = tqex_gpu_store::MA_PRED_LT; break;
+        case ExpressionType::COMPARE_LESSTHANOREQUALTO: op = tqex_gpu_store::MA_PRED_LE; break;
+        case ExpressionType::COMPARE_GREATERTHAN: op = tqex_gpu_store::MA_PRED_GT; break;
+        case ExpressionType::COMPARE_GREATERTHANOREQUALTO: op = tqex_gpu_store::MA_PRED_GE; break;
+        default: return false;
+        }
+        tqex_gpu_store::TqexGpuMultiAggFilter f;
+        f.col_id = col_id;
+        f.pred_op = op;
+        f.val = cv;
+        out.push_back(f);
+        return true;
+    }
+    return false;
+}
+#endif
 
 bool TryGpuLinearAggregateScan(ExecutionContext &context, DataChunk &chunk,
                                const NativePlan &plan,
@@ -28,10 +103,11 @@ bool TryGpuLinearAggregateScan(ExecutionContext &context, DataChunk &chunk,
         plan.types.size() != chunk.ColumnCount()) {
         return false;
     }
-    if (ScanFiltersPushed(plan) || !plan.filter_clauses.empty() || plan.filter_root_index >= 0 ||
-        !plan.string_filters.empty() || plan.linear_filter_fusion_selected ||
-        plan.filter_program ||
-        (plan.scan->table_filters && !plan.scan->table_filters->filters.empty())) {
+    if (!plan.string_filters.empty() || plan.filter_program) {
+        return false;
+    }
+    if (!plan.linear_filter_fusion_selected &&
+        (!plan.filter_clauses.empty() || plan.filter_root_index >= 0)) {
         return false;
     }
     if (plan.linear_input_scalar_type != TQEX_LINEAR_AGGREGATE_SCALAR_INT32 &&
@@ -87,9 +163,55 @@ bool TryGpuLinearAggregateScan(ExecutionContext &context, DataChunk &chunk,
 
     const StorageIndex si = ResolveLateFetchStorageIndex(dt, cid);
 
-    // O(num_rgs) metadata fast-path for SUM(scale * x + offset) when `.tzdb` v2 per-RG exact
-    // 128-bit sums are available (zero column data load!).
-    {
+    // Extract optional pushed table filters / fused linear filter predicate into MultiAgg filters.
+    std::vector<tqex_gpu_store::TqexGpuMultiAggFilter> ma_filters;
+    std::vector<GpuFixedCompColSpec> req_cols;
+    req_cols.push_back(GpuFixedCompColSpec(si, col_type));
+    if (scan.table_filters && !scan.table_filters->filters.empty()) {
+        for (auto it = scan.table_filters->filters.begin();
+             it != scan.table_filters->filters.end(); ++it) {
+            if (!it->second) continue;
+            const idx_t tf_slot = it->first;
+            if (tf_slot >= scan.column_ids.size() || scan.column_ids[tf_slot].IsVirtualColumn()) {
+                return false;
+            }
+            const StorageIndex fsi = ResolveLateFetchStorageIndex(dt, scan.column_ids[tf_slot]);
+            const LogicalType ftype = dt.GetColumn(scan.column_ids[tf_slot].ToLogical()).GetType();
+            if (!ExtractLinearTableFilterToMultiAgg(
+                    *it->second, static_cast<uint32_t>(fsi.GetPrimaryIndex()), ftype, ma_filters,
+                    0)) {
+                return false;
+            }
+            req_cols.push_back(GpuFixedCompColSpec(fsi, ftype));
+        }
+    }
+    if (plan.linear_filter_fusion_selected) {
+        int32_t op = -1;
+        switch (plan.linear_filter_compare_kind) {
+        case TQEX_FILTER_COMPARE_EQ: op = tqex_gpu_store::MA_PRED_EQ; break;
+        case TQEX_FILTER_COMPARE_NE: op = tqex_gpu_store::MA_PRED_NE; break;
+        case TQEX_FILTER_COMPARE_LT: op = tqex_gpu_store::MA_PRED_LT; break;
+        case TQEX_FILTER_COMPARE_LE: op = tqex_gpu_store::MA_PRED_LE; break;
+        case TQEX_FILTER_COMPARE_GT: op = tqex_gpu_store::MA_PRED_GT; break;
+        case TQEX_FILTER_COMPARE_GE: op = tqex_gpu_store::MA_PRED_GE; break;
+        default: return false;
+        }
+        tqex_gpu_store::TqexGpuMultiAggFilter f;
+        f.col_id = static_cast<uint32_t>(si.GetPrimaryIndex());
+        f.pred_op = op;
+        f.val = plan.linear_filter_int64_value;
+        ma_filters.push_back(f);
+    }
+    if (static_cast<int32_t>(ma_filters.size()) > tqex_gpu_store::TQEX_GPU_MULTI_AGG_MAX_FILTERS) {
+        return false;
+    }
+    if (!ma_filters.empty() && !store->res_grouped_fixed_multi_agg) {
+        return false;
+    }
+
+    // O(num_rgs) metadata fast-path for unfiltered SUM(scale * x + offset) when optional `.tzdb`
+    // per-RG exact 128-bit sums are opted in (zero column data load).
+    if (ma_filters.empty()) {
         tqex::RowGroupCollectionView rg_view;
         std::vector<StorageIndex> empty_cols;
         tqex::RowGroupPruner::TableAggSummary summary;
@@ -137,32 +259,63 @@ bool TryGpuLinearAggregateScan(ExecutionContext &context, DataChunk &chunk,
 
     const uint64_t th = TqexGpuTableHash(dt);
     plan.aggregate_backend.Wait();
-    if (!EnsureGpuFixedCompColumn(context.client, dt, th, total_rows, si, col_type, store)) {
-        return false;
+    if (req_cols.size() == 1u) {
+        if (!EnsureGpuFixedCompColumn(context.client, dt, th, total_rows, si, col_type, store)) {
+            return false;
+        }
+    } else {
+        if (!EnsureGpuFixedCompColumns(context.client, dt, th, total_rows, req_cols, store)) {
+            return false;
+        }
     }
 
-    tqex_tcr_fused::FixedReduceResult reduced{};
-    const int rc = store->res_fixed_reduce(
-        th, total_rows, static_cast<uint32_t>(si.GetPrimaryIndex()), 0u,
-        tqex_gpu_store::RES_OP_REDUCE_1COL, tqex_tcr_fused::PRED_NE, 0, &reduced);
-    if (rc != 0) {
-        return false;
+    // Execute ONE genuine GPU scan computing exact 128-bit SUM(x) and non-null COUNT(x).
+    hugeint_t base_sum;
+    base_sum.lower = 0ULL;
+    base_sum.upper = 0LL;
+    int64_t base_count = 0LL;
+    if (ma_filters.empty()) {
+        tqex_tcr_fused::FixedReduceResult reduced{};
+        const int rc = store->res_fixed_reduce(
+            th, total_rows, static_cast<uint32_t>(si.GetPrimaryIndex()), 0u,
+            tqex_gpu_store::RES_OP_REDUCE_1COL, tqex_tcr_fused::PRED_NE, 0, &reduced);
+        if (rc != 0) {
+            return false;
+        }
+        const hugeint_t shift32 = Hugeint::Convert(static_cast<int64_t>(1LL << 32));
+        base_sum = Hugeint::Convert(reduced.sum0_lo);
+        hugeint_t hi_shifted;
+        if (!Hugeint::TryMultiply(Hugeint::Convert(reduced.sum0_hi), shift32, hi_shifted) ||
+            !Hugeint::TryAddInPlace(base_sum, hi_shifted)) {
+            return false;
+        }
+        base_count = reduced.count0;
+    } else {
+        tqex_gpu_store::TqexGpuMultiAggSpec agg_spec;
+        std::memset(&agg_spec, 0, sizeof(agg_spec));
+        agg_spec.kind = tqex_gpu_store::MA_AGG_SUM_I64;
+        agg_spec.col_id = static_cast<uint32_t>(si.GetPrimaryIndex());
+        uint64_t out_lo = 0ULL;
+        int64_t out_hi = 0LL;
+        int64_t out_cnt = 0LL;
+        int out_groups = 0;
+        const int rc = store->res_grouped_fixed_multi_agg(
+            th, total_rows, ma_filters.data(), static_cast<int>(ma_filters.size()), nullptr, 0,
+            &agg_spec, 1, nullptr, nullptr, &out_lo, &out_hi, &out_cnt, 1, &out_groups);
+        if (rc != 0 || out_groups != 1) {
+            return false;
+        }
+        base_sum.lower = out_lo;
+        base_sum.upper = out_hi;
+        base_count = out_cnt;
     }
 
-    // Reconstruct exact 128-bit SUM(x) = (sum0_hi << 32) + sum0_lo and compute
-    // SUM(scale * x + offset) = scale * SUM(x) + offset * COUNT(x) with overflow checking.
-    const hugeint_t shift32 = Hugeint::Convert(static_cast<int64_t>(1LL << 32));
-    hugeint_t base_sum = Hugeint::Convert(reduced.sum0_lo);
-    hugeint_t hi_shifted;
-    if (!Hugeint::TryMultiply(Hugeint::Convert(reduced.sum0_hi), shift32, hi_shifted) ||
-        !Hugeint::TryAddInPlace(base_sum, hi_shifted)) {
-        return false;
-    }
-
+    // Algebraic CSE: derive every SUM(scale * x + offset) = scale * SUM(x) + offset * COUNT(x)
+    // in exact 128-bit arithmetic with overflow and NULL checking.
     vector<Value> out_values;
     out_values.reserve(plan.linear_aggregate_specs.size());
     for (idx_t i = 0; i < plan.linear_aggregate_specs.size(); ++i) {
-        if (reduced.count0 == 0) {
+        if (base_count == 0LL) {
             out_values.push_back(Value(plan.types[i]));
             continue;
         }
@@ -170,7 +323,7 @@ bool TryGpuLinearAggregateScan(ExecutionContext &context, DataChunk &chunk,
         hugeint_t scaled_sum;
         hugeint_t offset_term;
         if (!Hugeint::TryMultiply(Hugeint::Convert(spec.scale), base_sum, scaled_sum) ||
-            !Hugeint::TryMultiply(Hugeint::Convert(spec.offset), Hugeint::Convert(reduced.count0),
+            !Hugeint::TryMultiply(Hugeint::Convert(spec.offset), Hugeint::Convert(base_count),
                                   offset_term) ||
             !Hugeint::TryAddInPlace(scaled_sum, offset_term)) {
             return false;

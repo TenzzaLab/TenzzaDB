@@ -2,6 +2,14 @@ cmake_minimum_required(VERSION 3.18 FATAL_ERROR)
 
 project(tqex_libtorch LANGUAGES CXX)
 
+if(NOT DEFINED CMAKE_CXX_COMPILER_LAUNCHER OR "${CMAKE_CXX_COMPILER_LAUNCHER}" STREQUAL "")
+    find_program(_tqex_compiler_cache NAMES ccache sccache)
+    if(_tqex_compiler_cache)
+        message(STATUS "TQEX compiler cache enabled: ${_tqex_compiler_cache}")
+        set(CMAKE_CXX_COMPILER_LAUNCHER "${_tqex_compiler_cache}")
+    endif()
+endif()
+
 set(TQEX_CXX_STANDARD "20" CACHE STRING "C++ standard for the LibTorch backend (20 or 23)")
 set_property(CACHE TQEX_CXX_STANDARD PROPERTY STRINGS 20 23)
 if(NOT TQEX_CXX_STANDARD STREQUAL "20" AND
@@ -98,6 +106,7 @@ if(TQEX_ROCM_STRING_KERNELS)
         list(APPEND _tqex_shared_legacy_gpu_sources ${_tqex_mod_shared_gpu_sources})
     endif()
     list(APPEND _tqex_shared_legacy_gpu_sources
+        runtime/gpu_zstd.hip
         runtime/gpu_codec.hip
         src/tqex_gpu_tzdb_codec.hip)
 

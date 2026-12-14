@@ -63,6 +63,8 @@ bool EnsureGpuFixedCompColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt,
                                       const tqex_gpu_store::GpuColumnStoreAPI *store,
                                       bool allow_fallback, unsigned fallback_workers,
                                       size_t read_threads = 20u);
+bool EnsureGpuTzdbFixedCompColumn(const TzdbTableHandle &tz, uint64_t table_hash, uint32_t cidx,
+                                  const tqex_gpu_store::GpuColumnStoreAPI *store);
 bool EnsureGpuVarcharColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt, uint64_t th,
                                     uint64_t total_rows, StorageIndex col_idx,
                                     unsigned workers,

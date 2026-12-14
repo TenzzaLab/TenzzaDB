@@ -21,18 +21,33 @@
 
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/operator/add.hpp"
+#include "duckdb/common/operator/multiply.hpp"
+#include "duckdb/common/operator/subtract.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/filter/conjunction_filter.hpp"
+#include "duckdb/planner/filter/constant_filter.hpp"
+#include "duckdb/planner/filter/optional_filter.hpp"
 
 #include <algorithm>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace duckdb {
@@ -680,18 +695,845 @@ bool TryTzdbMetadataCountStar(TcrExecRuntimeState &state, const TcrExecNode &nod
     return true;
 }
 
+#ifdef TQEX_PACKED_VARCHAR_130
+bool CseIsSignedFixedInt(const LogicalType &lt) {
+    const LogicalTypeId id = lt.id();
+    return id == LogicalTypeId::TINYINT || id == LogicalTypeId::SMALLINT ||
+           id == LogicalTypeId::INTEGER || id == LogicalTypeId::BIGINT;
+}
+
+bool CseIsFilterFixedType(const LogicalType &lt) {
+    const LogicalTypeId id = lt.id();
+    return CseIsSignedFixedInt(lt) || id == LogicalTypeId::DATE ||
+           id == LogicalTypeId::TIMESTAMP || id == LogicalTypeId::TIMESTAMP_TZ;
+}
+
+int CseSignedIntWidthRank(LogicalTypeId id) {
+    switch (id) {
+    case LogicalTypeId::TINYINT: return 1;
+    case LogicalTypeId::SMALLINT: return 2;
+    case LogicalTypeId::INTEGER: return 4;
+    case LogicalTypeId::BIGINT: return 8;
+    case LogicalTypeId::HUGEINT: return 16;
+    default: return 0;
+    }
+}
+
+bool CseValueFitsSignedType(const hugeint_t &v, LogicalTypeId id) {
+    switch (id) {
+    case LogicalTypeId::TINYINT:
+        return v >= Hugeint::Convert(static_cast<int64_t>(std::numeric_limits<int8_t>::min())) &&
+               v <= Hugeint::Convert(static_cast<int64_t>(std::numeric_limits<int8_t>::max()));
+    case LogicalTypeId::SMALLINT:
+        return v >= Hugeint::Convert(static_cast<int64_t>(std::numeric_limits<int16_t>::min())) &&
+               v <= Hugeint::Convert(static_cast<int64_t>(std::numeric_limits<int16_t>::max()));
+    case LogicalTypeId::INTEGER:
+        return v >= Hugeint::Convert(static_cast<int64_t>(std::numeric_limits<int32_t>::min())) &&
+               v <= Hugeint::Convert(static_cast<int64_t>(std::numeric_limits<int32_t>::max()));
+    case LogicalTypeId::BIGINT:
+        return v >= Hugeint::Convert(std::numeric_limits<int64_t>::min()) &&
+               v <= Hugeint::Convert(std::numeric_limits<int64_t>::max());
+    case LogicalTypeId::HUGEINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool CseExtractTableFilter(const TableFilter &tf, uint32_t col_id, const LogicalType &col_type,
+                           std::vector<tqex_gpu_store::TqexGpuMultiAggFilter> &out, int depth) {
+    if (depth > 8) return false;
+    if (tf.filter_type == TableFilterType::OPTIONAL_FILTER) {
+        const auto &opt = tf.Cast<OptionalFilter>();
+        return !opt.child_filter ||
+               CseExtractTableFilter(*opt.child_filter, col_id, col_type, out, depth + 1);
+    }
+    if (tf.filter_type == TableFilterType::CONJUNCTION_AND) {
+        const auto &conj = tf.Cast<ConjunctionAndFilter>();
+        for (size_t i = 0u; i < conj.child_filters.size(); ++i) {
+            if (!conj.child_filters[i]) continue;
+            if (!CseExtractTableFilter(*conj.child_filters[i], col_id, col_type, out, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (!CseIsFilterFixedType(col_type)) return false;
+    if (tf.filter_type == TableFilterType::IS_NULL ||
+        tf.filter_type == TableFilterType::IS_NOT_NULL) {
+        tqex_gpu_store::TqexGpuMultiAggFilter f;
+        f.col_id = col_id;
+        f.pred_op = (tf.filter_type == TableFilterType::IS_NULL)
+                        ? tqex_gpu_store::MA_PRED_IS_NULL
+                        : tqex_gpu_store::MA_PRED_IS_NOT_NULL;
+        f.val = 0LL;
+        out.push_back(f);
+        return true;
+    }
+    if (tf.filter_type == TableFilterType::CONSTANT_COMPARISON) {
+        const auto &cf = tf.Cast<ConstantFilter>();
+        int64_t cv = 0LL;
+        if (!TqexExtractIntConstant(cf.constant, cv)) return false;
+        int32_t op = -1;
+        switch (cf.comparison_type) {
+        case ExpressionType::COMPARE_EQUAL: op = tqex_gpu_store::MA_PRED_EQ; break;
+        case ExpressionType::COMPARE_NOTEQUAL: op = tqex_gpu_store::MA_PRED_NE; break;
+        case ExpressionType::COMPARE_LESSTHAN: op = tqex_gpu_store::MA_PRED_LT; break;
+        case ExpressionType::COMPARE_LESSTHANOREQUALTO: op = tqex_gpu_store::MA_PRED_LE; break;
+        case ExpressionType::COMPARE_GREATERTHAN: op = tqex_gpu_store::MA_PRED_GT; break;
+        case ExpressionType::COMPARE_GREATERTHANOREQUALTO: op = tqex_gpu_store::MA_PRED_GE; break;
+        default: return false;
+        }
+        tqex_gpu_store::TqexGpuMultiAggFilter f;
+        f.col_id = col_id;
+        f.pred_op = op;
+        f.val = cv;
+        out.push_back(f);
+        return true;
+    }
+    return false;
+}
+
+// General algebraic CSE fast path for ungrouped fixed-column aggregates over resident GPU storage.
+// Collapses arbitrary numbers of SUM(scale*col + c) / AVG(scale*col + c) / COUNT(col + c) /
+// MIN(col + c) / MAX(col + c) / COUNT(*) referencing the same base integer column(s) into ONE
+// genuine GPU scan per base column (strictly zero pre-aggregated metadata or result caching).
+bool TryResidentAlgebraicCseUngroupedAgg(TcrExecRuntimeState &state, const TcrExecNode &node,
+                                         TcrDeviceTable &out_table) {
+    if (!node.groups.empty() || node.expressions.empty() || node.children.size() != 1u ||
+        !node.children[0]) {
+        return false;
+    }
+    const auto *store = NativeAggregateBackend::FastGpuColumnStoreAPI();
+    if (!store || !store->res_grouped_fixed_multi_agg || !TqexGpuStoreEnabled()) {
+        return false;
+    }
+
+    // Walk down optional PROJECTION / FILTER chain to a SEQ_SCAN over a read-only DuckTableEntry.
+    std::vector<const TcrExecNode *> proj_chain;
+    std::vector<const TcrExecNode *> filter_nodes;
+    const TcrExecNode *cur = node.children[0].get();
+    while (cur != nullptr) {
+        if (cur->kind == TcrExecNodeKind::PROJECTION) {
+            if (cur->children.size() != 1u || !cur->children[0]) return false;
+            proj_chain.push_back(cur);
+            cur = cur->children[0].get();
+        } else if (cur->kind == TcrExecNodeKind::FILTER) {
+            if (cur->children.size() != 1u || !cur->children[0]) return false;
+            filter_nodes.push_back(cur);
+            cur = cur->children[0].get();
+        } else {
+            break;
+        }
+    }
+    if (!cur || cur->kind != TcrExecNodeKind::SEQ_SCAN || !cur->bind_data) {
+        return false;
+    }
+    const TcrExecNode &scan_node = *cur;
+    std::shared_ptr<TzdbTableHandle> tz_direct =
+        GetTzdbHandleFromBindData(scan_node.bind_data.get());
+    DuckTableEntry *dt_ptr = nullptr;
+    uint64_t total_rows = 0ULL;
+    uint64_t th = 0ULL;
+    if (tz_direct) {
+        total_rows = tz_direct->total_rows();
+        th = tz_direct->table_hash();
+    } else if (scan_node.table_function.name == "seq_scan") {
+        auto &bind = scan_node.bind_data->Cast<TableScanBindData>();
+        if (!bind.table.IsDuckTable()) {
+            return false;
+        }
+        dt_ptr = &bind.table.Cast<DuckTableEntry>();
+        if (!TqexIsReadOnlyCheckpointedTable(state.exec_ctx.client, *dt_ptr)) {
+            return false;
+        }
+        total_rows = TqexGetTableTotalRows(state.exec_ctx.client, *dt_ptr);
+        th = TqexGpuTableHash(*dt_ptr);
+    } else {
+        return false;
+    }
+    if (total_rows == 0ULL || total_rows > (1ULL << 30)) {
+        return false;
+    }
+
+    auto resolve_scan_col = [&](const ColumnIndex &ci, StorageIndex &out_si, uint32_t &out_cidx,
+                                LogicalType &out_type) -> bool {
+        if (ci.IsVirtualColumn() || ci.IsRowIdColumn()) return false;
+        if (tz_direct) {
+            const uint32_t cidx = static_cast<uint32_t>(ci.GetPrimaryIndex());
+            if (cidx >= tz_direct->num_cols()) return false;
+            out_si = StorageIndex(cidx);
+            out_cidx = cidx;
+            out_type = tz_direct->duckdb_types()[cidx];
+            return true;
+        }
+        out_si = ResolveLateFetchStorageIndex(*dt_ptr, ci);
+        out_cidx = static_cast<uint32_t>(out_si.GetPrimaryIndex());
+        out_type = dt_ptr->GetColumn(ci.ToLogical()).GetType();
+        return true;
+    };
+
+    // Build binding resolver from SEQ_SCAN up through each PROJECTION layer.
+    struct ScanColTarget {
+        StorageIndex si;
+        uint32_t cidx;
+        LogicalType col_type;
+    };
+    std::unordered_map<uint64_t, ScanColTarget> scan_bindings;
+    auto bind_key = [](const ColumnBinding &b) -> uint64_t {
+        return (static_cast<uint64_t>(b.table_index) << 32u) |
+               static_cast<uint64_t>(b.column_index);
+    };
+    const bool use_proj_ids = !scan_node.projection_ids.empty();
+    for (size_t i = 0u; i < scan_node.output_bindings.size(); ++i) {
+        const idx_t cid_slot =
+            use_proj_ids
+                ? ((i < scan_node.projection_ids.size()) ? scan_node.projection_ids[i]
+                                                         : scan_node.column_ids.size())
+                : static_cast<idx_t>(i);
+        if (cid_slot >= scan_node.column_ids.size()) continue;
+        ScanColTarget tgt;
+        if (!resolve_scan_col(scan_node.column_ids[cid_slot], tgt.si, tgt.cidx, tgt.col_type)) {
+            continue;
+        }
+        scan_bindings[bind_key(scan_node.output_bindings[i])] = tgt;
+    }
+
+    std::unordered_map<uint64_t, const Expression *> proj_expr_map;
+    for (size_t p = proj_chain.size(); p > 0u; --p) {
+        const TcrExecNode *pn = proj_chain[p - 1u];
+        if (pn->output_bindings.size() != pn->expressions.size()) return false;
+        for (size_t i = 0u; i < pn->output_bindings.size(); ++i) {
+            proj_expr_map[bind_key(pn->output_bindings[i])] = pn->expressions[i].get();
+        }
+    }
+
+    // Recursive affine expression parser: resolves `expr` to `scale * base_col + offset`.
+    struct AffineRef {
+        bool has_col;
+        ScanColTarget col;
+        int64_t scale;
+        int64_t offset;
+        LogicalTypeId narrowest_arith_type;
+        bool has_arith;
+        AffineRef()
+            : has_col(false),
+              scale(0LL),
+              offset(0LL),
+              narrowest_arith_type(LogicalTypeId::HUGEINT),
+              has_arith(false) {}
+    };
+
+    auto update_narrowest = [](LogicalTypeId cur_t, LogicalTypeId cand_t) -> LogicalTypeId {
+        const int r_cur = CseSignedIntWidthRank(cur_t);
+        const int r_cand = CseSignedIntWidthRank(cand_t);
+        if (r_cand > 0 && (r_cur == 0 || r_cand < r_cur)) {
+            return cand_t;
+        }
+        return cur_t;
+    };
+
+    std::function<bool(const Expression &, AffineRef &, int)> parse_affine =
+        [&](const Expression &e, AffineRef &out, int depth) -> bool {
+        if (depth > 16) return false;
+        const ExpressionClass cls = e.GetExpressionClass();
+        if (cls == ExpressionClass::BOUND_CONSTANT) {
+            const auto &ce = e.Cast<BoundConstantExpression>();
+            int64_t cv = 0LL;
+            if (!TqexExtractIntConstant(ce.value, cv)) return false;
+            out.has_col = false;
+            out.scale = 0LL;
+            out.offset = cv;
+            return true;
+        }
+        if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+            const auto &cr = e.Cast<BoundColumnRefExpression>();
+            if (cr.depth != 0) return false;
+            const uint64_t bk = bind_key(cr.binding);
+            auto pit = proj_expr_map.find(bk);
+            if (pit != proj_expr_map.end() && pit->second != nullptr) {
+                return parse_affine(*pit->second, out, depth + 1);
+            }
+            auto sit = scan_bindings.find(bk);
+            if (sit == scan_bindings.end()) return false;
+            if (!CseIsFilterFixedType(sit->second.col_type)) return false;
+            out.has_col = true;
+            out.col = sit->second;
+            out.scale = 1LL;
+            out.offset = 0LL;
+            return true;
+        }
+        if (cls == ExpressionClass::BOUND_CAST) {
+            const auto &ca = e.Cast<BoundCastExpression>();
+            if (ca.try_cast || !ca.child) return false;
+            const int src_r = CseSignedIntWidthRank(ca.child->return_type.id());
+            const int dst_r = CseSignedIntWidthRank(ca.return_type.id());
+            if (src_r == 0 || dst_r < src_r) return false;
+            return parse_affine(*ca.child, out, depth + 1);
+        }
+        if (cls == ExpressionClass::BOUND_FUNCTION) {
+            const auto &fn = e.Cast<BoundFunctionExpression>();
+            const std::string lname = StringUtil::Lower(fn.function.name);
+            if (fn.children.size() != 2u || !fn.children[0] || !fn.children[1]) return false;
+            if (CseSignedIntWidthRank(fn.return_type.id()) == 0) return false;
+            AffineRef lhs, rhs;
+            if (!parse_affine(*fn.children[0], lhs, depth + 1) ||
+                !parse_affine(*fn.children[1], rhs, depth + 1)) {
+                return false;
+            }
+            const bool is_add = (lname == "+" || lname == "add");
+            const bool is_sub = (lname == "-" || lname == "subtract");
+            const bool is_mul = (lname == "*" || lname == "multiply");
+            if (!is_add && !is_sub && !is_mul) return false;
+
+            if (is_add || is_sub) {
+                if (lhs.has_col && rhs.has_col) return false;
+                if (!lhs.has_col && !rhs.has_col) return false;
+                if (lhs.has_col) {
+                    if (!CseIsSignedFixedInt(lhs.col.col_type)) return false;
+                    int64_t new_off = 0LL;
+                    if (is_add) {
+                        if (!TryAddOperator::Operation(lhs.offset, rhs.offset, new_off)) return false;
+                    } else {
+                        if (!TrySubtractOperator::Operation(lhs.offset, rhs.offset, new_off))
+                            return false;
+                    }
+                    out = lhs;
+                    out.offset = new_off;
+                    out.has_arith = true;
+                    out.narrowest_arith_type =
+                        update_narrowest(lhs.narrowest_arith_type, fn.return_type.id());
+                    return true;
+                } else {
+                    if (!CseIsSignedFixedInt(rhs.col.col_type)) return false;
+                    int64_t new_scale = rhs.scale;
+                    int64_t new_off = 0LL;
+                    if (is_add) {
+                        if (!TryAddOperator::Operation(lhs.offset, rhs.offset, new_off)) return false;
+                    } else {
+                        if (!TryMultiplyOperator::Operation(rhs.scale, static_cast<int64_t>(-1),
+                                                            new_scale) ||
+                            !TrySubtractOperator::Operation(lhs.offset, rhs.offset, new_off)) {
+                            return false;
+                        }
+                    }
+                    out = rhs;
+                    out.scale = new_scale;
+                    out.offset = new_off;
+                    out.has_arith = true;
+                    out.narrowest_arith_type =
+                        update_narrowest(rhs.narrowest_arith_type, fn.return_type.id());
+                    return true;
+                }
+            } else {
+                // Multiplication: exactly one side is constant, the other is affine over a column.
+                if (lhs.has_col == rhs.has_col) return false;
+                const AffineRef &col_side = lhs.has_col ? lhs : rhs;
+                const int64_t mul_c = lhs.has_col ? rhs.offset : lhs.offset;
+                if (!CseIsSignedFixedInt(col_side.col.col_type)) return false;
+                int64_t new_scale = 0LL;
+                int64_t new_off = 0LL;
+                if (!TryMultiplyOperator::Operation(col_side.scale, mul_c, new_scale) ||
+                    !TryMultiplyOperator::Operation(col_side.offset, mul_c, new_off)) {
+                    return false;
+                }
+                out = col_side;
+                out.scale = new_scale;
+                out.offset = new_off;
+                out.has_arith = true;
+                out.narrowest_arith_type =
+                    update_narrowest(col_side.narrowest_arith_type, fn.return_type.id());
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Parse filters from SEQ_SCAN table_filters and any stacked FILTER nodes.
+    std::vector<tqex_gpu_store::TqexGpuMultiAggFilter> ma_filters;
+    std::vector<GpuFixedCompColSpec> req_cols;
+    std::unordered_map<uint32_t, bool> req_seen;
+    auto add_req_col = [&](const StorageIndex &si, const LogicalType &lt) {
+        const uint32_t cidx = static_cast<uint32_t>(si.GetPrimaryIndex());
+        if (req_seen.find(cidx) == req_seen.end()) {
+            req_seen[cidx] = true;
+            req_cols.push_back(GpuFixedCompColSpec(si, lt));
+        }
+    };
+
+    if (scan_node.table_filters && !scan_node.table_filters->filters.empty()) {
+        for (auto it = scan_node.table_filters->filters.begin();
+             it != scan_node.table_filters->filters.end(); ++it) {
+            if (!it->second) continue;
+            const idx_t tf_slot = it->first;
+            if (tf_slot >= scan_node.column_ids.size() ||
+                scan_node.column_ids[tf_slot].IsVirtualColumn()) {
+                return false;
+            }
+            StorageIndex fsi;
+            uint32_t fcidx = 0u;
+            LogicalType ftype;
+            if (!resolve_scan_col(scan_node.column_ids[tf_slot], fsi, fcidx, ftype)) {
+                return false;
+            }
+            if (!CseExtractTableFilter(*it->second, fcidx, ftype, ma_filters, 0)) {
+                return false;
+            }
+            add_req_col(fsi, ftype);
+        }
+    }
+
+    std::function<bool(const Expression &, int)> parse_filter_expr =
+        [&](const Expression &e, int depth) -> bool {
+        if (depth > 8) return false;
+        const ExpressionClass cls = e.GetExpressionClass();
+        if (cls == ExpressionClass::BOUND_CONJUNCTION) {
+            const auto &conj = e.Cast<BoundConjunctionExpression>();
+            if (conj.type != ExpressionType::CONJUNCTION_AND) return false;
+            for (size_t i = 0u; i < conj.children.size(); ++i) {
+                if (!conj.children[i] || !parse_filter_expr(*conj.children[i], depth + 1)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (cls == ExpressionClass::BOUND_OPERATOR) {
+            const auto &op = e.Cast<BoundOperatorExpression>();
+            if ((op.type == ExpressionType::OPERATOR_IS_NULL ||
+                 op.type == ExpressionType::OPERATOR_IS_NOT_NULL) &&
+                op.children.size() == 1u && op.children[0]) {
+                AffineRef ar;
+                if (!parse_affine(*op.children[0], ar, 0) || !ar.has_col || ar.has_arith) {
+                    return false;
+                }
+                tqex_gpu_store::TqexGpuMultiAggFilter f;
+                f.col_id = ar.col.cidx;
+                f.pred_op = (op.type == ExpressionType::OPERATOR_IS_NULL)
+                                ? tqex_gpu_store::MA_PRED_IS_NULL
+                                : tqex_gpu_store::MA_PRED_IS_NOT_NULL;
+                f.val = 0LL;
+                ma_filters.push_back(f);
+                add_req_col(ar.col.si, ar.col.col_type);
+                return true;
+            }
+            return false;
+        }
+        if (cls == ExpressionClass::BOUND_COMPARISON) {
+            const auto &cmp = e.Cast<BoundComparisonExpression>();
+            if (!cmp.left || !cmp.right) return false;
+            AffineRef lr, rr;
+            if (!parse_affine(*cmp.left, lr, 0) || !parse_affine(*cmp.right, rr, 0)) {
+                return false;
+            }
+            if (lr.has_col == rr.has_col) return false;
+            const bool col_on_left = lr.has_col;
+            const AffineRef &col_r = col_on_left ? lr : rr;
+            const int64_t cv = col_on_left ? rr.offset : lr.offset;
+            if (col_r.has_arith || col_r.scale != 1LL || col_r.offset != 0LL) return false;
+            ExpressionType et = cmp.type;
+            if (!col_on_left) {
+                switch (et) {
+                case ExpressionType::COMPARE_LESSTHAN: et = ExpressionType::COMPARE_GREATERTHAN; break;
+                case ExpressionType::COMPARE_LESSTHANOREQUALTO: et = ExpressionType::COMPARE_GREATERTHANOREQUALTO; break;
+                case ExpressionType::COMPARE_GREATERTHAN: et = ExpressionType::COMPARE_LESSTHAN; break;
+                case ExpressionType::COMPARE_GREATERTHANOREQUALTO: et = ExpressionType::COMPARE_LESSTHANOREQUALTO; break;
+                default: break;
+                }
+            }
+            int32_t op = -1;
+            switch (et) {
+            case ExpressionType::COMPARE_EQUAL: op = tqex_gpu_store::MA_PRED_EQ; break;
+            case ExpressionType::COMPARE_NOTEQUAL: op = tqex_gpu_store::MA_PRED_NE; break;
+            case ExpressionType::COMPARE_LESSTHAN: op = tqex_gpu_store::MA_PRED_LT; break;
+            case ExpressionType::COMPARE_LESSTHANOREQUALTO: op = tqex_gpu_store::MA_PRED_LE; break;
+            case ExpressionType::COMPARE_GREATERTHAN: op = tqex_gpu_store::MA_PRED_GT; break;
+            case ExpressionType::COMPARE_GREATERTHANOREQUALTO: op = tqex_gpu_store::MA_PRED_GE; break;
+            default: return false;
+            }
+            tqex_gpu_store::TqexGpuMultiAggFilter f;
+            f.col_id = col_r.col.cidx;
+            f.pred_op = op;
+            f.val = cv;
+            ma_filters.push_back(f);
+            add_req_col(col_r.col.si, col_r.col.col_type);
+            return true;
+        }
+        return false;
+    };
+
+    for (size_t fi = 0u; fi < filter_nodes.size(); ++fi) {
+        const TcrExecNode *fn = filter_nodes[fi];
+        for (size_t ei = 0u; ei < fn->expressions.size(); ++ei) {
+            if (!fn->expressions[ei] || !parse_filter_expr(*fn->expressions[ei], 0)) {
+                return false;
+            }
+        }
+    }
+    if (static_cast<int32_t>(ma_filters.size()) > tqex_gpu_store::TQEX_GPU_MULTI_AGG_MAX_FILTERS) {
+        return false;
+    }
+
+    // Parse all N ungrouped aggregates and deduplicate by distinct base column.
+    enum CseAggKind { CSE_COUNT_STAR, CSE_COUNT_VAL, CSE_SUM, CSE_AVG, CSE_MIN, CSE_MAX };
+    struct CseOutAgg {
+        CseAggKind kind;
+        size_t base_col_slot;
+        int64_t scale;
+        int64_t offset;
+        LogicalType return_type;
+        LogicalTypeId narrowest_arith_type;
+        bool check_arith_overflow;
+        CseOutAgg()
+            : kind(CSE_COUNT_STAR),
+              base_col_slot(0u),
+              scale(1LL),
+              offset(0LL),
+              narrowest_arith_type(LogicalTypeId::HUGEINT),
+              check_arith_overflow(false) {}
+    };
+    struct CseBaseColState {
+        ScanColTarget col;
+        bool need_sum_cnt;
+        bool need_min;
+        bool need_max;
+        hugeint_t sum128;
+        int64_t count;
+        int64_t min_val;
+        int64_t max_val;
+        CseBaseColState()
+            : need_sum_cnt(false),
+              need_min(false),
+              need_max(false),
+              sum128(0),
+              count(0LL),
+              min_val(0LL),
+              max_val(0LL) {}
+    };
+
+    std::vector<CseOutAgg> out_aggs;
+    out_aggs.reserve(node.expressions.size());
+    std::vector<CseBaseColState> base_cols;
+    std::unordered_map<uint32_t, size_t> cidx_to_base;
+    bool need_count_star = false;
+
+    auto get_base_slot = [&](const ScanColTarget &t) -> size_t {
+        auto it = cidx_to_base.find(t.cidx);
+        if (it != cidx_to_base.end()) return it->second;
+        const size_t slot = base_cols.size();
+        CseBaseColState bs;
+        bs.col = t;
+        base_cols.push_back(bs);
+        cidx_to_base[t.cidx] = slot;
+        add_req_col(t.si, t.col_type);
+        return slot;
+    };
+
+    for (size_t a = 0u; a < node.expressions.size(); ++a) {
+        if (!node.expressions[a] ||
+            node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+            return false;
+        }
+        const BoundAggregateExpression &agg = node.expressions[a]->Cast<BoundAggregateExpression>();
+        if (agg.IsDistinct() || agg.filter || (agg.order_bys && !agg.order_bys->orders.empty())) {
+            return false;
+        }
+        const std::string lname = StringUtil::Lower(agg.function.name);
+        CseOutAgg oa;
+        oa.return_type = agg.return_type;
+        if (lname == "count_star" || (lname == "count" && agg.children.empty())) {
+            if (agg.return_type.id() != LogicalTypeId::BIGINT) return false;
+            oa.kind = CSE_COUNT_STAR;
+            need_count_star = true;
+            out_aggs.push_back(oa);
+            continue;
+        }
+        if (agg.children.size() != 1u || !agg.children[0]) return false;
+        AffineRef ar;
+        if (!parse_affine(*agg.children[0], ar, 0) || !ar.has_col) return false;
+
+        const size_t bslot = get_base_slot(ar.col);
+        oa.base_col_slot = bslot;
+        oa.scale = ar.scale;
+        oa.offset = ar.offset;
+        oa.narrowest_arith_type = ar.narrowest_arith_type;
+        oa.check_arith_overflow = ar.has_arith;
+
+        if (lname == "count") {
+            if (agg.return_type.id() != LogicalTypeId::BIGINT) return false;
+            oa.kind = CSE_COUNT_VAL;
+            base_cols[bslot].need_sum_cnt = true;
+        } else if (lname == "sum" || lname == "sum_no_overflow") {
+            if (!CseIsSignedFixedInt(ar.col.col_type) ||
+                agg.return_type.id() != LogicalTypeId::HUGEINT) {
+                return false;
+            }
+            oa.kind = CSE_SUM;
+            base_cols[bslot].need_sum_cnt = true;
+        } else if (lname == "avg") {
+            if (!CseIsSignedFixedInt(ar.col.col_type) ||
+                agg.return_type.id() != LogicalTypeId::DOUBLE) {
+                return false;
+            }
+            oa.kind = CSE_AVG;
+            base_cols[bslot].need_sum_cnt = true;
+        } else if (lname == "min" || lname == "max") {
+            if (ar.scale != 1LL) return false;
+            if (ar.offset != 0LL && !CseIsSignedFixedInt(ar.col.col_type)) return false;
+            if (!CseIsFilterFixedType(agg.return_type)) return false;
+            oa.kind = (lname == "min") ? CSE_MIN : CSE_MAX;
+            if (oa.kind == CSE_MIN) base_cols[bslot].need_min = true;
+            else base_cols[bslot].need_max = true;
+        } else {
+            return false;
+        }
+        if (oa.check_arith_overflow) {
+            base_cols[bslot].need_min = true;
+            base_cols[bslot].need_max = true;
+        }
+        out_aggs.push_back(oa);
+    }
+
+    if (base_cols.empty() && !need_count_star) {
+        return false;
+    }
+    // Only dispatch here when at least one base column or filter is resident/loadable; avoid
+    // interfering with pure COUNT(*) (handled by TryTzdbMetadataCountStar or standard scan).
+    if (req_cols.empty()) {
+        return false;
+    }
+
+    if (tz_direct) {
+        for (size_t i = 0u; i < req_cols.size(); ++i) {
+            if (!EnsureGpuTzdbFixedCompColumn(
+                    *tz_direct, th, static_cast<uint32_t>(req_cols[i].col_idx.GetPrimaryIndex()),
+                    store)) {
+                return false;
+            }
+        }
+    } else if (req_cols.size() == 1u) {
+        if (!EnsureGpuFixedCompColumn(state.exec_ctx.client, *dt_ptr, th, total_rows,
+                                      req_cols[0].col_idx, req_cols[0].col_type, store)) {
+            return false;
+        }
+    } else {
+        if (!EnsureGpuFixedCompColumns(state.exec_ctx.client, *dt_ptr, th, total_rows, req_cols,
+                                       store)) {
+            return false;
+        }
+    }
+
+    // Build deduplicated GPU aggregate specs (at most 3 slots per distinct base column instead of N).
+    struct GpuAggJob {
+        tqex_gpu_store::TqexGpuMultiAggSpec spec;
+        int kind_tag; // 0=count_star, 1=sum_cnt, 2=min, 3=max
+        size_t base_slot;
+    };
+    std::vector<GpuAggJob> gpu_jobs;
+    if (need_count_star) {
+        GpuAggJob j;
+        std::memset(&j.spec, 0, sizeof(j.spec));
+        j.spec.kind = tqex_gpu_store::MA_AGG_COUNT_STAR;
+        j.spec.col_id = tqex_gpu_store::kNoCol;
+        j.kind_tag = 0;
+        j.base_slot = 0u;
+        gpu_jobs.push_back(j);
+    }
+    for (size_t b = 0u; b < base_cols.size(); ++b) {
+        if (base_cols[b].need_sum_cnt) {
+            GpuAggJob j;
+            std::memset(&j.spec, 0, sizeof(j.spec));
+            j.spec.kind = CseIsSignedFixedInt(base_cols[b].col.col_type)
+                              ? tqex_gpu_store::MA_AGG_SUM_I64
+                              : tqex_gpu_store::MA_AGG_COUNT_NONNULL;
+            j.spec.col_id = base_cols[b].col.cidx;
+            j.kind_tag = 1;
+            j.base_slot = b;
+            gpu_jobs.push_back(j);
+        }
+        if (base_cols[b].need_min) {
+            GpuAggJob j;
+            std::memset(&j.spec, 0, sizeof(j.spec));
+            j.spec.kind = tqex_gpu_store::MA_AGG_MIN_I64;
+            j.spec.col_id = base_cols[b].col.cidx;
+            j.spec.aux_op = tqex_gpu_store::MA_KEY_IDENTITY;
+            j.kind_tag = 2;
+            j.base_slot = b;
+            gpu_jobs.push_back(j);
+        }
+        if (base_cols[b].need_max) {
+            GpuAggJob j;
+            std::memset(&j.spec, 0, sizeof(j.spec));
+            j.spec.kind = tqex_gpu_store::MA_AGG_MAX_I64;
+            j.spec.col_id = base_cols[b].col.cidx;
+            j.spec.aux_op = tqex_gpu_store::MA_KEY_IDENTITY;
+            j.kind_tag = 3;
+            j.base_slot = b;
+            gpu_jobs.push_back(j);
+        }
+    }
+
+    int64_t matched_rows = 0LL;
+    static const size_t kMaxBatchAggs =
+        static_cast<size_t>(tqex_gpu_store::TQEX_GPU_MULTI_AGG_MAX_AGGS);
+    for (size_t off = 0u; off < gpu_jobs.size(); off += kMaxBatchAggs) {
+        const size_t bn = std::min<size_t>(kMaxBatchAggs, gpu_jobs.size() - off);
+        tqex_gpu_store::TqexGpuMultiAggSpec batch_specs[tqex_gpu_store::TQEX_GPU_MULTI_AGG_MAX_AGGS];
+        uint64_t out_lo[tqex_gpu_store::TQEX_GPU_MULTI_AGG_MAX_AGGS] = {0};
+        int64_t out_hi[tqex_gpu_store::TQEX_GPU_MULTI_AGG_MAX_AGGS] = {0};
+        int64_t out_cnt[tqex_gpu_store::TQEX_GPU_MULTI_AGG_MAX_AGGS] = {0};
+        for (size_t i = 0u; i < bn; ++i) {
+            batch_specs[i] = gpu_jobs[off + i].spec;
+        }
+        int out_groups = 0;
+        const int rc = store->res_grouped_fixed_multi_agg(
+            th, total_rows, ma_filters.empty() ? nullptr : ma_filters.data(),
+            static_cast<int>(ma_filters.size()), nullptr, 0, batch_specs, static_cast<int>(bn),
+            nullptr, nullptr, out_lo, out_hi, out_cnt, 1, &out_groups);
+        if (rc != 0 || out_groups != 1) {
+            return false;
+        }
+        state.RecordKernelLaunch(1ULL);
+        for (size_t i = 0u; i < bn; ++i) {
+            const GpuAggJob &j = gpu_jobs[off + i];
+            if (j.kind_tag == 0) {
+                matched_rows = out_cnt[i];
+            } else if (j.kind_tag == 1) {
+                base_cols[j.base_slot].sum128.lower = out_lo[i];
+                base_cols[j.base_slot].sum128.upper = out_hi[i];
+                base_cols[j.base_slot].count = out_cnt[i];
+            } else if (j.kind_tag == 2) {
+                int64_t mv = 0LL;
+                std::memcpy(&mv, &out_lo[i], sizeof(int64_t));
+                base_cols[j.base_slot].min_val = mv;
+                if (!base_cols[j.base_slot].need_sum_cnt) {
+                    base_cols[j.base_slot].count = out_cnt[i];
+                }
+            } else if (j.kind_tag == 3) {
+                int64_t xv = 0LL;
+                std::memcpy(&xv, &out_lo[i], sizeof(int64_t));
+                base_cols[j.base_slot].max_val = xv;
+                if (!base_cols[j.base_slot].need_sum_cnt) {
+                    base_cols[j.base_slot].count = out_cnt[i];
+                }
+            }
+        }
+    }
+
+    // Derive all N SQL aggregate outputs in exact 128-bit arithmetic with strict overflow & NULL
+    // verification.
+    vector<Value> final_vals;
+    final_vals.reserve(out_aggs.size());
+    for (size_t a = 0u; a < out_aggs.size(); ++a) {
+        const CseOutAgg &oa = out_aggs[a];
+        if (oa.kind == CSE_COUNT_STAR) {
+            final_vals.push_back(Value::BIGINT(matched_rows));
+            continue;
+        }
+        const CseBaseColState &bs = base_cols[oa.base_col_slot];
+        if (bs.count > 0LL && oa.check_arith_overflow) {
+            hugeint_t lo_v, hi_v;
+            if (!Hugeint::TryMultiply(Hugeint::Convert(oa.scale), Hugeint::Convert(bs.min_val),
+                                      lo_v) ||
+                !Hugeint::TryAddInPlace(lo_v, Hugeint::Convert(oa.offset)) ||
+                !Hugeint::TryMultiply(Hugeint::Convert(oa.scale), Hugeint::Convert(bs.max_val),
+                                      hi_v) ||
+                !Hugeint::TryAddInPlace(hi_v, Hugeint::Convert(oa.offset)) ||
+                !CseValueFitsSignedType(lo_v, oa.narrowest_arith_type) ||
+                !CseValueFitsSignedType(hi_v, oa.narrowest_arith_type)) {
+                return false;
+            }
+        }
+
+        if (oa.kind == CSE_COUNT_VAL) {
+            final_vals.push_back(Value::BIGINT(bs.count));
+            continue;
+        }
+        if (bs.count == 0LL) {
+            final_vals.push_back(Value(oa.return_type));
+            continue;
+        }
+        if (oa.kind == CSE_SUM || oa.kind == CSE_AVG) {
+            hugeint_t scaled_sum;
+            hugeint_t off_term;
+            if (!Hugeint::TryMultiply(Hugeint::Convert(oa.scale), bs.sum128, scaled_sum) ||
+                !Hugeint::TryMultiply(Hugeint::Convert(oa.offset), Hugeint::Convert(bs.count),
+                                      off_term) ||
+                !Hugeint::TryAddInPlace(scaled_sum, off_term)) {
+                return false;
+            }
+            if (oa.kind == CSE_SUM) {
+                final_vals.push_back(Value::HUGEINT(scaled_sum));
+            } else {
+                const double avg_v =
+                    Hugeint::Cast<double>(scaled_sum) / static_cast<double>(bs.count);
+                final_vals.push_back(Value::DOUBLE(avg_v));
+            }
+        } else {
+            const int64_t raw_ext = (oa.kind == CSE_MIN) ? bs.min_val : bs.max_val;
+            int64_t shifted = raw_ext;
+            if (oa.offset != 0LL && !TryAddOperator::Operation(raw_ext, oa.offset, shifted)) {
+                return false;
+            }
+            switch (oa.return_type.id()) {
+            case LogicalTypeId::TINYINT:
+                final_vals.push_back(Value::TINYINT(NumericCast<int8_t>(shifted)));
+                break;
+            case LogicalTypeId::SMALLINT:
+                final_vals.push_back(Value::SMALLINT(NumericCast<int16_t>(shifted)));
+                break;
+            case LogicalTypeId::INTEGER:
+                final_vals.push_back(Value::INTEGER(NumericCast<int32_t>(shifted)));
+                break;
+            case LogicalTypeId::BIGINT:
+                final_vals.push_back(Value::BIGINT(shifted));
+                break;
+            case LogicalTypeId::DATE:
+                final_vals.push_back(Value::DATE(date_t(NumericCast<int32_t>(shifted))));
+                break;
+            case LogicalTypeId::TIMESTAMP:
+                final_vals.push_back(Value::TIMESTAMP(timestamp_t(shifted)));
+                break;
+            case LogicalTypeId::TIMESTAMP_TZ:
+                final_vals.push_back(Value::TIMESTAMPTZ(timestamp_tz_t(shifted)));
+                break;
+            default:
+                return false;
+            }
+        }
+    }
+
+    state.RecordVariant("agg.a0_tree_rle", "ungrouped_fixed_aggregate");
+    ColumnDataCollection one_row(state.exec_ctx.client, node.output_types);
+    DataChunk ch;
+    ch.Initialize(Allocator::Get(state.exec_ctx.client), node.output_types);
+    ch.SetCardinality(1u);
+    for (size_t a = 0u; a < final_vals.size(); ++a) {
+        ch.SetValue(a, 0u, final_vals[a]);
+    }
+    one_row.Append(ch);
+    out_table = UploadCollectionToTcrTable(one_row, node.output_bindings, state.device_id);
+    return true;
+}
+#endif
+
 TcrDeviceTable ExecuteAggregateNode(TcrExecRuntimeState &state, const TcrExecNode &node) {
     {
         TcrDeviceTable meta_out;
         if (TryTzdbMetadataCountStar(state, node, meta_out)) {
             return meta_out;
         }
+#ifdef TQEX_PACKED_VARCHAR_130
+        if (TryResidentAlgebraicCseUngroupedAgg(state, node, meta_out)) {
+            return meta_out;
+        }
+#endif
     }
     TcrDeviceTable input = ExecuteTcrExecNode(state, *node.children[0]);
 
     const size_t num_keys = node.groups.size();
     const size_t num_aggs = node.expressions.size();
-    if (num_keys > TQEX_GROUPED_AGG_MAX_KEYS || num_aggs > TQEX_GROUPED_AGG_MAX_AGGS) {
+    if (num_keys > TQEX_GROUPED_AGG_MAX_KEYS ||
+        (num_keys > 0 && num_aggs > TQEX_GROUPED_AGG_MAX_AGGS)) {
         throw NotImplementedException("Aggregate exceeds GPU key/aggregate slot limit (16)");
     }
 
@@ -894,9 +1736,37 @@ TcrDeviceTable ExecuteAggregateNode(TcrExecRuntimeState &state, const TcrExecNod
     std::vector<TcrDeviceColumn> out_key_cols;
     std::vector<TcrDeviceColumn> out_agg_cols;
     TqexGroupAggResultDesc res_desc;
-    RunGroupedAggWithRetry(state, work_table, key_specs, agg_specs, out_agg_types, out_agg_dtypes,
-                           out_agg_vcaps, variant_hint, true, d_rep_row_ids, out_key_cols,
-                           out_agg_cols, res_desc);
+    std::memset(&res_desc, 0, sizeof(res_desc));
+    if (num_keys == 0u && agg_specs.size() > TQEX_GROUPED_AGG_MAX_AGGS) {
+        out_agg_cols.reserve(agg_specs.size());
+        for (size_t off = 0u; off < agg_specs.size(); off += TQEX_GROUPED_AGG_MAX_AGGS) {
+            const size_t end = std::min(off + static_cast<size_t>(TQEX_GROUPED_AGG_MAX_AGGS),
+                                        agg_specs.size());
+            std::vector<TqexGroupAggSpec> sub_specs(agg_specs.begin() + off,
+                                                    agg_specs.begin() + end);
+            std::vector<LogicalType> sub_types(out_agg_types.begin() + off,
+                                               out_agg_types.begin() + end);
+            std::vector<TqexTcrDType> sub_dtypes(out_agg_dtypes.begin() + off,
+                                                 out_agg_dtypes.begin() + end);
+            std::vector<uint64_t> sub_vcaps(out_agg_vcaps.begin() + off,
+                                            out_agg_vcaps.begin() + end);
+            TcrDeviceBuffer sub_rep;
+            std::vector<TcrDeviceColumn> sub_key_cols;
+            std::vector<TcrDeviceColumn> sub_agg_cols;
+            TqexGroupAggResultDesc sub_desc;
+            RunGroupedAggWithRetry(state, work_table, key_specs, sub_specs, sub_types, sub_dtypes,
+                                   sub_vcaps, variant_hint, true, sub_rep, sub_key_cols,
+                                   sub_agg_cols, sub_desc);
+            res_desc = sub_desc;
+            for (size_t i = 0u; i < sub_agg_cols.size(); ++i) {
+                out_agg_cols.push_back(std::move(sub_agg_cols[i]));
+            }
+        }
+    } else {
+        RunGroupedAggWithRetry(state, work_table, key_specs, agg_specs, out_agg_types,
+                               out_agg_dtypes, out_agg_vcaps, variant_hint, true, d_rep_row_ids,
+                               out_key_cols, out_agg_cols, res_desc);
+    }
 
     TcrDeviceTable out;
     out.row_count = res_desc.out_num_groups;

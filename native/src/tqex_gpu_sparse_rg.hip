@@ -5205,3 +5205,13 @@ int ResSparseFilteredTopN(const ResFilteredTopNSpec *spec,
 }
 
 } // namespace tqex_gpu_store_internal
+
+namespace tqex_gpu_store_internal {
+namespace {
+__global__ void WarmupSparseRgNoopKernel() {}
+} // namespace
+void WarmupSparseRgModule(hipStream_t stream) {
+    WarmupSparseRgNoopKernel<<<1, 1, 0, stream>>>();
+    (void)hipGetLastError();
+}
+} // namespace tqex_gpu_store_internal

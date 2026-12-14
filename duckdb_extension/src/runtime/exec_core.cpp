@@ -1433,6 +1433,233 @@ StorageIndex ResolveLateFetchStorageIndex(TableCatalogEntry &table,
     return result;
 }
 
+namespace {
+
+// Lightweight persistent worker pool for wide-row point materialization (avoids per-query
+// pthread_create latency on repeated hot Top-N / point-lookup queries).
+class WideFetchThreadPool {
+public:
+    explicit WideFetchThreadPool(size_t num_workers) : num_workers_(num_workers) {
+        for (size_t i = 0u; i < num_workers_; ++i) {
+            std::thread([this]() { WorkerLoop(); }).detach();
+        }
+    }
+
+    size_t Size() const { return num_workers_; }
+
+    void ParallelFor(size_t total, const std::function<void(size_t)> &fn) {
+        if (total == 0u) return;
+        if (total == 1u || num_workers_ == 0u) {
+            for (size_t i = 0u; i < total; ++i) fn(i);
+            return;
+        }
+        Batch batch(total, &fn);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            batches_.push_back(&batch);
+        }
+        cv_.notify_all();
+        for (;;) {
+            const size_t idx = batch.next.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= total) break;
+            fn(idx);
+            batch.done.fetch_add(1u, std::memory_order_release);
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (auto it = batches_.begin(); it != batches_.end(); ++it) {
+                if (*it == &batch) {
+                    batches_.erase(it);
+                    break;
+                }
+            }
+        }
+        {
+            std::unique_lock<std::mutex> dlk(batch.wait_mu);
+            batch.wait_cv.wait(dlk, [&]() {
+                return batch.done.load(std::memory_order_acquire) >= total &&
+                       batch.active_workers.load(std::memory_order_acquire) == 0u;
+            });
+        }
+    }
+
+private:
+    struct Batch {
+        size_t total;
+        std::atomic<size_t> next;
+        std::atomic<size_t> done;
+        std::atomic<size_t> active_workers;
+        const std::function<void(size_t)> *fn;
+        std::mutex wait_mu;
+        std::condition_variable wait_cv;
+        Batch(size_t t, const std::function<void(size_t)> *f)
+            : total(t), next(0u), done(0u), active_workers(0u), fn(f) {}
+    };
+
+    void WorkerLoop() {
+        for (;;) {
+            Batch *b = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() {
+                    for (size_t i = 0u; i < batches_.size(); ++i) {
+                        if (batches_[i]->next.load(std::memory_order_relaxed) <
+                            batches_[i]->total) {
+                            return true;
+                        }
+                    }
+                    return false;
+                });
+                for (size_t i = 0u; i < batches_.size(); ++i) {
+                    Batch *cand = batches_[i];
+                    if (cand->next.load(std::memory_order_relaxed) < cand->total) {
+                        cand->active_workers.fetch_add(1u, std::memory_order_acq_rel);
+                        b = cand;
+                        break;
+                    }
+                }
+            }
+            if (!b) continue;
+            for (;;) {
+                const size_t idx = b->next.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= b->total) break;
+                (*b->fn)(idx);
+                b->done.fetch_add(1u, std::memory_order_release);
+            }
+            {
+                std::lock_guard<std::mutex> dlk(b->wait_mu);
+                b->active_workers.fetch_sub(1u, std::memory_order_release);
+                b->wait_cv.notify_one();
+            }
+        }
+    }
+
+    size_t num_workers_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<Batch *> batches_;
+};
+
+WideFetchThreadPool &GetWideFetchPool() {
+    static WideFetchThreadPool *inst = new WideFetchThreadPool(8u);
+    return *inst;
+}
+
+} // namespace
+
+bool TqexFetchTzdbRowsFast(ClientContext &ctx, const TzdbTableHandle &tz,
+                           const std::vector<uint64_t> &rids,
+                           const std::vector<uint32_t> &col_ids,
+                           const vector<LogicalType> &out_types, DataChunk &out,
+                           std::string &err) {
+    const idx_t out_n = static_cast<idx_t>(rids.size());
+    if (out_n == 0) {
+        out.SetCardinality(0);
+        return true;
+    }
+    const size_t n_cols = col_ids.size();
+    if (n_cols != out_types.size() || out.ColumnCount() != n_cols) {
+        err = "TqexFetchTzdbRowsFast output arity mismatch";
+        return false;
+    }
+
+    const auto &tz_types = tz.duckdb_types();
+    bool exact_types_match = (out_n <= STANDARD_VECTOR_SIZE);
+    for (size_t c = 0u; c < n_cols; ++c) {
+        if (col_ids[c] >= tz.num_cols()) {
+            err = "TqexFetchTzdbRowsFast column index out of range";
+            return false;
+        }
+        if (exact_types_match &&
+            (out.data[c].GetType() != tz_types[col_ids[c]] ||
+             out_types[c] != tz_types[col_ids[c]])) {
+            exact_types_match = false;
+        }
+    }
+
+    // For narrow projections or large row batches (where FetchRowsByIds64 already parallelizes
+    // across columns internally), fetch directly into `out` when types match (zero extra copy).
+    const size_t hw = static_cast<size_t>(
+        std::max<idx_t>(1, TaskScheduler::GetScheduler(ctx).NumberOfThreads()));
+    const size_t workers = std::min<size_t>(
+        {GetWideFetchPool().Size() + 1u, hw, n_cols / 8u});
+    if (n_cols < 16u || rids.size() >= 32u || workers <= 1u) {
+        if (exact_types_match) {
+            if (!tz.FetchRowsByIds64(rids, col_ids, out, err) || out.size() != out_n) {
+                return false;
+            }
+            return true;
+        }
+        DataChunk fetched;
+        fetched.Initialize(ctx, out_types);
+        if (!tz.FetchRowsByIds64(rids, col_ids, fetched, err) || fetched.size() != out_n) {
+            return false;
+        }
+        for (idx_t col = 0; col < fetched.ColumnCount(); ++col) {
+            VectorOperations::Copy(fetched.data[col], out.data[col], out_n, 0, 0);
+        }
+        out.SetCardinality(out_n);
+        return true;
+    }
+
+    // Wide-row small-K materialization (e.g. SELECT * ... LIMIT 10): partition columns into
+    // disjoint slices and fetch/decode concurrently on the persistent worker pool, so columns
+    // requiring full-RG inner decode (e.g. delta-encoded fixed columns) run in parallel.
+    struct ColSlice {
+        size_t begin_col;
+        size_t end_col;
+        std::vector<uint32_t> slice_cids;
+        DataChunk slice_chunk;
+        std::string slice_err;
+        bool ok;
+        ColSlice() : begin_col(0u), end_col(0u), ok(false) {}
+    };
+    std::vector<ColSlice> slices(workers);
+    for (size_t w = 0u; w < workers; ++w) {
+        const size_t b = (w * n_cols) / workers;
+        const size_t e = ((w + 1u) * n_cols) / workers;
+        slices[w].begin_col = b;
+        slices[w].end_col = e;
+        slices[w].slice_cids.assign(col_ids.begin() + static_cast<std::ptrdiff_t>(b),
+                                    col_ids.begin() + static_cast<std::ptrdiff_t>(e));
+    }
+
+    std::atomic<bool> any_failed(false);
+    GetWideFetchPool().ParallelFor(workers, [&](size_t w) {
+        if (any_failed.load(std::memory_order_acquire)) return;
+        ColSlice &sl = slices[w];
+        if (sl.slice_cids.empty()) {
+            sl.ok = true;
+            return;
+        }
+        if (!tz.FetchRowsByIds64(rids, sl.slice_cids, sl.slice_chunk, sl.slice_err) ||
+            sl.slice_chunk.size() != out_n) {
+            sl.ok = false;
+            any_failed.store(true, std::memory_order_release);
+            return;
+        }
+        sl.ok = true;
+    });
+
+    for (size_t w = 0u; w < workers; ++w) {
+        if (!slices[w].ok) {
+            err = slices[w].slice_err.empty() ? "parallel tzdb wide-row fetch failed"
+                                              : slices[w].slice_err;
+            return false;
+        }
+    }
+
+    for (size_t w = 0u; w < workers; ++w) {
+        ColSlice &sl = slices[w];
+        const size_t cnt = sl.end_col - sl.begin_col;
+        for (size_t j = 0u; j < cnt; ++j) {
+            VectorOperations::Copy(sl.slice_chunk.data[j], out.data[sl.begin_col + j], out_n, 0, 0);
+        }
+    }
+    out.SetCardinality(out_n);
+    return true;
+}
+
 void FetchLateMaterializedRows(ExecutionContext &context, DataChunk &output,
                                const NativePlan &plan,
                                const vector<int64_t> &ordered_rowids) {
@@ -1487,19 +1714,13 @@ void FetchLateMaterializedRows(ExecutionContext &context, DataChunk &output,
         for (size_t c = 0; c < storage_columns.size(); ++c) {
             col_ids[c] = static_cast<uint32_t>(storage_columns[c].GetPrimaryIndex());
         }
-        DataChunk fetched;
-        fetched.Initialize(context.client, plan.types);
         std::string err;
-        if (!tz->FetchRowsByIds64(rids64, col_ids, fetched, err) ||
-            fetched.size() != ordered_rowids.size()) {
+        if (!TqexFetchTzdbRowsFast(context.client, *tz, rids64, col_ids, plan.types, output, err) ||
+            output.size() != ordered_rowids.size()) {
             throw InternalException("late-materialized tzdb rowid fetch failed: %s", err.c_str());
-        }
-        for (idx_t col = 0; col < fetched.ColumnCount(); ++col) {
-            VectorOperations::Copy(fetched.data[col], output.data[col], ordered_rowids.size(), 0, 0);
         }
         tqex::SetStorageBackend("tzdb");
         tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz->transport_kind()));
-        output.SetCardinality(ordered_rowids.size());
         return;
     }
 

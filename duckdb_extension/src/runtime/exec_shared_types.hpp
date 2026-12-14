@@ -119,6 +119,8 @@ inline int64_t CheckedGroupedAffineInteger(const NativeGroupedAffineOutputSpec &
     }
 }
 
+class TzdbTableHandle;
+
 // Shared helpers exported from physical execution core (exec_core / exec_filter_scan / exec_grouped_agg).
 bool ScanFiltersPushed(const NativePlan &plan);
 NativeScanRuntimeState CreateNativeScanRuntimeState(ExecutionContext &context,
@@ -128,6 +130,11 @@ NativeScanRuntimeState CreateNativeScanRuntimeState(ExecutionContext &context,
 idx_t NativeScanParallelThreads(const NativePlan &plan, GlobalTableFunctionState *global_state,
                                 bool dictionary_coded_string_keys, bool raw_distinct = false);
 StorageIndex ResolveLateFetchStorageIndex(TableCatalogEntry &table, const ColumnIndex &column_id);
+bool TqexFetchTzdbRowsFast(ClientContext &ctx, const TzdbTableHandle &tz,
+                           const std::vector<uint64_t> &rids,
+                           const std::vector<uint32_t> &col_ids,
+                           const vector<LogicalType> &out_types, DataChunk &out,
+                           std::string &err);
 void FetchLateMaterializedRows(ExecutionContext &context, DataChunk &output, const NativePlan &plan,
                                const vector<int64_t> &ordered_rowids);
 idx_t GroupedKeyCount(const NativePlan &plan);

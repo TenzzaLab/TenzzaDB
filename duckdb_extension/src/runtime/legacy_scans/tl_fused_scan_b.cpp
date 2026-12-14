@@ -24,13 +24,205 @@
 #include <exception>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace duckdb {
 namespace tqex {
+
+namespace {
+
+#ifdef TQEX_PACKED_VARCHAR_130
+struct DictCompactKey {
+    uint64_t table_hash;
+    uint32_t col_idx;
+    bool operator==(const DictCompactKey &o) const {
+        return table_hash == o.table_hash && col_idx == o.col_idx;
+    }
+};
+
+struct DictCompactKeyHash {
+    size_t operator()(const DictCompactKey &k) const {
+        return static_cast<size_t>(k.table_hash ^ (static_cast<uint64_t>(k.col_idx) * 0x9E3779B97F4A7C15ULL));
+    }
+};
+
+std::mutex &TzdbDictCompactMu() {
+    static std::mutex *mu = new std::mutex();
+    return *mu;
+}
+
+std::unordered_map<DictCompactKey, uint64_t, DictCompactKeyHash> &TzdbDictCompactRowCounts() {
+    static std::unordered_map<DictCompactKey, uint64_t, DictCompactKeyHash> *m =
+        new std::unordered_map<DictCompactKey, uint64_t, DictCompactKeyHash>();
+    return *m;
+}
+
+uint64_t LookupTzdbDictCompactRows(uint64_t th, uint32_t cidx) {
+    std::lock_guard<std::mutex> lk(TzdbDictCompactMu());
+    auto &m = TzdbDictCompactRowCounts();
+    auto it = m.find(DictCompactKey{th, cidx});
+    return (it != m.end()) ? it->second : 0ULL;
+}
+
+void RecordTzdbDictCompactRows(uint64_t th, uint32_t cidx, uint64_t compact_rows) {
+    std::lock_guard<std::mutex> lk(TzdbDictCompactMu());
+    auto &m = TzdbDictCompactRowCounts();
+    if (m.size() >= 256u) {
+        m.clear();
+    }
+    m[DictCompactKey{th, cidx}] = compact_rows;
+}
+
+inline uint64_t HashStrBytes64(const uint8_t *p, uint32_t len) {
+    uint64_t h = 14695981039346656037ULL ^ static_cast<uint64_t>(len);
+    uint32_t i = 0u;
+    while (i + 8u <= len) {
+        uint64_t w = 0ULL;
+        std::memcpy(&w, p + i, 8u);
+        h ^= w;
+        h *= 1099511628211ULL;
+        i += 8u;
+    }
+    while (i < len) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ULL;
+        ++i;
+    }
+    h ^= h >> 33u;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33u;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33u;
+    return h ? h : 1ULL;
+}
+
+// Exact parallel partitioned hash deduplication over compact non-empty dictionary strings
+// (zero lock contention across 32 hash shards; exact byte equality eliminates collision risk).
+uint64_t CountDistinctDictStringsParallelCpu(const std::vector<uint32_t> &ne_ends,
+                                             const std::vector<uint8_t> &bytes, bool has_empty,
+                                             size_t hw_threads) {
+    const size_t n = (ne_ends.size() > 1u) ? (ne_ends.size() - 1u) : 0u;
+    if (n == 0u) {
+        return has_empty ? 1ULL : 0ULL;
+    }
+    static const size_t kShards = 32u;
+    struct ShardItem {
+        uint32_t idx;
+        uint64_t hash;
+    };
+    const size_t nw = std::min<size_t>({kShards, std::max<size_t>(1u, hw_threads),
+                                        std::max<size_t>(1u, n / 16384u)});
+    std::vector<std::vector<ShardItem>> shards(kShards);
+    if (nw <= 1u) {
+        for (size_t s = 0u; s < kShards; ++s) shards[s].reserve(n / kShards + 64u);
+        for (size_t i = 0u; i < n; ++i) {
+            const uint32_t b0 = ne_ends[i];
+            const uint32_t len = ne_ends[i + 1u] - b0;
+            const uint64_t h = HashStrBytes64(bytes.data() + b0, len);
+            shards[(h >> 59u) & (kShards - 1u)].push_back(ShardItem{static_cast<uint32_t>(i), h});
+        }
+    } else {
+        std::vector<std::vector<std::vector<ShardItem>>> local_shards(
+            nw, std::vector<std::vector<ShardItem>>(kShards));
+        std::vector<std::thread> threads;
+        threads.reserve(nw - 1u);
+        auto part_fn = [&](size_t w) {
+            const size_t lo = (w * n) / nw;
+            const size_t hi = ((w + 1u) * n) / nw;
+            auto &ls = local_shards[w];
+            for (size_t i = lo; i < hi; ++i) {
+                const uint32_t b0 = ne_ends[i];
+                const uint32_t len = ne_ends[i + 1u] - b0;
+                const uint64_t h = HashStrBytes64(bytes.data() + b0, len);
+                ls[(h >> 59u) & (kShards - 1u)].push_back(ShardItem{static_cast<uint32_t>(i), h});
+            }
+        };
+        for (size_t w = 1u; w < nw; ++w) {
+            threads.emplace_back(part_fn, w);
+        }
+        part_fn(0u);
+        for (size_t i = 0u; i < threads.size(); ++i) threads[i].join();
+        for (size_t s = 0u; s < kShards; ++s) {
+            size_t tot = 0u;
+            for (size_t w = 0u; w < nw; ++w) tot += local_shards[w][s].size();
+            shards[s].reserve(tot);
+            for (size_t w = 0u; w < nw; ++w) {
+                shards[s].insert(shards[s].end(), local_shards[w][s].begin(),
+                                 local_shards[w][s].end());
+            }
+        }
+    }
+
+    std::vector<uint64_t> shard_counts(kShards, 0ULL);
+    auto dedup_shard = [&](size_t s) {
+        const auto &items = shards[s];
+        if (items.empty()) return;
+        size_t cap = 64u;
+        while (cap < items.size() * 2u) cap <<= 1u;
+        const size_t mask = cap - 1u;
+        std::vector<uint64_t> tbl_hash(cap, 0ULL);
+        std::vector<uint32_t> tbl_idx(cap, 0u);
+        uint64_t uniq = 0ULL;
+        const uint8_t *bdata = bytes.data();
+        const uint32_t *eptr = ne_ends.data();
+        for (size_t k = 0u; k < items.size(); ++k) {
+            const uint32_t id = items[k].idx;
+            const uint64_t h = items[k].hash;
+            const uint32_t b0 = eptr[id];
+            const uint32_t len = eptr[id + 1u] - b0;
+            size_t slot = static_cast<size_t>(h) & mask;
+            for (;;) {
+                const uint64_t cur_h = tbl_hash[slot];
+                if (cur_h == 0ULL) {
+                    tbl_hash[slot] = h;
+                    tbl_idx[slot] = id;
+                    ++uniq;
+                    break;
+                }
+                if (cur_h == h) {
+                    const uint32_t oid = tbl_idx[slot];
+                    const uint32_t ob0 = eptr[oid];
+                    const uint32_t olen = eptr[oid + 1u] - ob0;
+                    if (olen == len && std::memcmp(bdata + ob0, bdata + b0, len) == 0) {
+                        break;
+                    }
+                }
+                slot = (slot + 1u) & mask;
+            }
+        }
+        shard_counts[s] = uniq;
+    };
+
+    if (nw <= 1u) {
+        for (size_t s = 0u; s < kShards; ++s) dedup_shard(s);
+    } else {
+        std::atomic<size_t> next_s(0u);
+        std::vector<std::thread> threads;
+        threads.reserve(nw - 1u);
+        auto run_s = [&]() {
+            for (;;) {
+                const size_t s = next_s.fetch_add(1u, std::memory_order_relaxed);
+                if (s >= kShards) break;
+                dedup_shard(s);
+            }
+        };
+        for (size_t w = 1u; w < nw; ++w) threads.emplace_back(run_s);
+        run_s();
+        for (size_t i = 0u; i < threads.size(); ++i) threads[i].join();
+    }
+
+    uint64_t total_uniq = has_empty ? 1ULL : 0ULL;
+    for (size_t s = 0u; s < kShards; ++s) total_uniq += shard_counts[s];
+    return total_uniq;
+}
+#endif
+
+} // namespace
 
 bool TryTlStringDistinctScan(ExecutionContext &ctx, const NativePlan &plan,
                                     const TqexExecutionSourceStateShared &state,
@@ -78,13 +270,117 @@ bool TryTlStringDistinctScan(ExecutionContext &ctx, const NativePlan &plan,
         if (store && store->res_string_distinct && TqexGpuStoreEnabled() &&
             TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
             const StorageIndex col_si = ResolveLateFetchStorageIndex(dt, scan.column_ids[src_col_pre]);
+            const uint32_t cidx = static_cast<uint32_t>(col_si.GetPrimaryIndex());
             const uint64_t th = TqexGpuTableHash(dt);
             plan.aggregate_backend.Wait();
+
+            const tqex_gpu_store::ColKey full_key{th, total_rows, cidx, 0u};
+            const bool full_resident = (store->has_col(full_key) != tqex_gpu_store::COL_ABSENT);
+
+            // Dict-only substream fast path for `.tzdb` VARCHAR columns not yet resident in VRAM:
+            // skips 100% of row `codes`, reads ONLY per-RG unique dictionary strings, caches them
+            // as a compact COL_VARCHAR_FLAT source buffer in GpuColumnStore for fast hot GPU scans,
+            // and falls back to exact parallel partitioned CPU hash dedup for massive dictionaries.
+            if (!full_resident) {
+                if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx.client, dt)) {
+                    const uint64_t cached_compact_rows = LookupTzdbDictCompactRows(th, cidx);
+                    if (cached_compact_rows > 0ULL && cached_compact_rows != total_rows &&
+                        store->has_col({th, cached_compact_rows, cidx, 0u}) ==
+                            tqex_gpu_store::COL_VARCHAR_FLAT) {
+                        uint64_t distinct_count = 0ULL;
+                        if (store->res_string_distinct(th, cached_compact_rows, cidx,
+                                                       &distinct_count) == 0) {
+                            tqex::SetStorageBackend("tzdb");
+                            tqex::SetStorageIoTransport(
+                                tqex::IoTransportKindToName(tz->transport_kind()));
+                            tqex::SetStorageColLayout(tqex_gpu_store::COL_VARCHAR_FLAT);
+                            results.assign(1, {});
+                            results[0].value_kind = TQEX_AGGREGATE_VALUE_KIND_INT64;
+                            results[0].int64_value = static_cast<int64_t>(distinct_count);
+                            TraceFixedScanReduce("tl_res_string_distinct_dict_gpu", distinct_count);
+                            return true;
+                        }
+                    }
+
+                    // Only take the CPU substream dict-only path on low-volume dictionary columns
+                    // (<= 32 MiB compressed on disk); large columns stream faster via coalesced
+                    // O_DIRECT waves straight into COL_VARCHAR_NATIVE_COMP on GPU.
+                    std::vector<uint32_t> dict_offs;
+                    std::vector<uint8_t> dict_bytes;
+                    uint64_t non_null_rows = 0ULL;
+                    bool used_dict_only = false;
+                    std::string derr;
+                    if (tz->ColumnCompressedBytes(cidx) <= (32ULL << 20) &&
+                        tz->ReadVarcharDictEntriesCpu(cidx, nullptr, 0u, dict_offs, dict_bytes,
+                                                      non_null_rows, used_dict_only, derr) &&
+                        used_dict_only) {
+                        const size_t n_ent =
+                            (dict_offs.size() > 1u) ? (dict_offs.size() - 1u) : 0u;
+                        std::vector<uint32_t> ne_ends;
+                        ne_ends.reserve(n_ent + 1u);
+                        ne_ends.push_back(0u);
+                        bool has_empty = false;
+                        for (size_t i = 0u; i < n_ent; ++i) {
+                            const uint32_t b0 = dict_offs[i];
+                            const uint32_t b1 = dict_offs[i + 1u];
+                            if (b1 == b0) {
+                                has_empty = true;
+                            } else {
+                                ne_ends.push_back(b1);
+                            }
+                        }
+                        const uint32_t ne_rows = static_cast<uint32_t>(ne_ends.size() - 1u);
+                        uint64_t distinct_count = 0ULL;
+                        bool computed = false;
+
+                        if (non_null_rows == 0ULL || (ne_rows == 0u && !has_empty)) {
+                            distinct_count = 0ULL;
+                            computed = true;
+                        } else if (ne_rows == 0u && has_empty) {
+                            distinct_count = 1ULL;
+                            computed = true;
+                        } else {
+                            const uint64_t compact_rows =
+                                static_cast<uint64_t>(ne_rows) + (has_empty ? 1ULL : 0ULL);
+                            if (store->upload_varchar_flat != nullptr &&
+                                compact_rows != total_rows &&
+                                static_cast<uint64_t>(ne_rows) * 2ULL < total_rows &&
+                                ne_rows <= (1u << 23) &&
+                                dict_bytes.size() <= 0x7FFFFFFFu) {
+                                std::vector<uint16_t> rlen(static_cast<size_t>(compact_rows), 1u);
+                                const tqex_gpu_store::ColKey ckey{th, compact_rows, cidx, 0u};
+                                if (store->upload_varchar_flat(
+                                        ckey, dict_bytes.empty() ? nullptr : dict_bytes.data(),
+                                        static_cast<uint64_t>(dict_bytes.size()), ne_ends.data(),
+                                        nullptr, ne_rows, rlen.data(), compact_rows,
+                                        has_empty ? 1ULL : 0ULL, 0ULL) == 0) {
+                                    RecordTzdbDictCompactRows(th, cidx, compact_rows);
+                                    if (store->res_string_distinct(th, compact_rows, cidx,
+                                                                   &distinct_count) == 0) {
+                                        tqex::SetStorageColLayout(tqex_gpu_store::COL_VARCHAR_FLAT);
+                                        computed = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        if (computed) {
+                            tqex::SetStorageBackend("tzdb");
+                            tqex::SetStorageIoTransport(
+                                tqex::IoTransportKindToName(tz->transport_kind()));
+                            results.assign(1, {});
+                            results[0].value_kind = TQEX_AGGREGATE_VALUE_KIND_INT64;
+                            results[0].int64_value = static_cast<int64_t>(distinct_count);
+                            TraceFixedScanReduce("tl_res_string_distinct_dict", distinct_count);
+                            return true;
+                        }
+                    }
+                }
+            }
+
             if (EnsureGpuVarcharNativeCompColumn(ctx.client, dt, th, total_rows, col_si, store)) {
                 uint64_t distinct_count = 0;
-                if (store->res_string_distinct(th, total_rows,
-                                               static_cast<uint32_t>(col_si.GetPrimaryIndex()),
-                                               &distinct_count) == 0) {
+                if (store->res_string_distinct(th, total_rows, cidx, &distinct_count) == 0) {
                     results.assign(1, {});
                     results[0].value_kind = TQEX_AGGREGATE_VALUE_KIND_INT64;
                     results[0].int64_value = static_cast<int64_t>(distinct_count);

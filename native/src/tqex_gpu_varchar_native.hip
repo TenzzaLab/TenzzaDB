@@ -8937,9 +8937,11 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
     if (!lease.valid) return nullptr;
 
     // Partition chunks into waves matching half of the pre-warmed PinnedSlotLease
-    // (30 MiB waves on >= 64 GiB GPUs with 64 MiB slots, 15 MiB waves on 32 MiB slots).
+    // (60 MiB waves on >= 64 GiB GPUs with 128 MiB slots, 30 MiB on 64 MiB, 15 MiB on 32 MiB).
     const size_t kMaxWaveBytes =
-        (lease.bytes >= (64ULL << 20)) ? (30ULL << 20) : (15ULL << 20);
+        (lease.bytes >= (128ULL << 20)) ? (60ULL << 20)
+                                        : ((lease.bytes >= (64ULL << 20)) ? (30ULL << 20)
+                                                                          : (15ULL << 20));
     struct WaveRange {
         uint32_t c0;
         uint32_t c1;
@@ -12586,4 +12588,14 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
     return finish_gathered_rows(grows, stream);
 }
 
+} // namespace tqex_gpu_store_internal
+
+namespace tqex_gpu_store_internal {
+namespace {
+__global__ void WarmupVarcharNativeNoopKernel() {}
+} // namespace
+void WarmupVarcharNativeModule(hipStream_t stream) {
+    WarmupVarcharNativeNoopKernel<<<1, 1, 0, stream>>>();
+    (void)hipGetLastError();
+}
 } // namespace tqex_gpu_store_internal

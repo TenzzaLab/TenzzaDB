@@ -35,7 +35,7 @@ struct GlobalPool {
         if (EnsureDevice(dev)) {
             size_t free_b = 0u, total_b = 0u;
             if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b >= (64ULL << 30)) {
-                chosen = 64ULL << 20;
+                chosen = 128ULL << 20;
             } else {
                 (void)hipGetLastError();
             }
