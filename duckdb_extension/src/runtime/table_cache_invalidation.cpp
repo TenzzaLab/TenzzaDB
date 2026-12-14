@@ -6,6 +6,7 @@
 #include "runtime/table_cache_invalidation.hpp"
 
 #include "runtime/tcr_primitives_api.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 #include "tqex_gpu_column_store_c_api.h"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -344,6 +345,10 @@ bool PlanContainsDml(const LogicalOperator &plan) {
 }
 
 uint64_t ComputeVersionedGpuTableHash(DuckTableEntry &dt) {
+    std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(dt);
+    if (tz) {
+        return tz->table_hash();
+    }
     const std::string db_path = dt.ParentCatalog().GetAttached().GetStorageManager().GetDBPath();
     const TableKey k{db_path, dt.schema.name, dt.name};
     const std::string canonical = k.Canonical();
@@ -359,6 +364,9 @@ uint64_t ComputeVersionedGpuTableHash(DuckTableEntry &dt) {
 }
 
 bool IsTableEligibleForFastGpuStorePlan(DuckTableEntry &dt) {
+    if (!dt.deleted && FindTzdbForDuckTable(dt)) {
+        return true;
+    }
     auto &attached = dt.ParentCatalog().GetAttached();
     if (attached.IsReadOnly()) {
         return true;
@@ -389,6 +397,12 @@ bool IsTableEligibleForFastGpuStorePlan(DuckTableEntry &dt) {
 }
 
 bool IsTableCleanForGpuResidentCache(ClientContext &ctx, DuckTableEntry &dt) {
+    if (!dt.deleted && FindTzdbForDuckTable(ctx, dt)) {
+        if (LocalStorage::Get(DuckTransaction::Get(ctx, dt.catalog)).Find(dt.GetStorage())) {
+            return false;
+        }
+        return true;
+    }
     auto &attached = dt.ParentCatalog().GetAttached();
     auto &manager = attached.GetStorageManager();
     if (!dynamic_cast<SingleFileStorageManager *>(&manager) || !manager.IsLoaded() ||

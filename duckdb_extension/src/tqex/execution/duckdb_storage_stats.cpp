@@ -6,7 +6,9 @@
 #include "tqex_optimizer_hook.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
 
 #include <atomic>
@@ -84,6 +86,16 @@ void TqexStorageStatsFunction(ClientContext &context, TableFunctionInput &input,
     output.SetValue(7, 0, Value(snap.storage_backend));
     output.SetValue(8, 0, Value(snap.io_transport));
     state.finished = true;
+}
+
+void TqexWarmupRuntimeFunction(DataChunk & /*args*/, ExpressionState & /*state*/, Vector &result) {
+    bool warmed = false;
+    if (const auto *api = NativeAggregateBackend::FastGpuColumnStoreAPI()) {
+        if (api->warmup_runtime && api->warmup_runtime() == 0) {
+            warmed = true;
+        }
+    }
+    result.Reference(Value::BOOLEAN(warmed));
 }
 
 } // namespace
@@ -220,12 +232,22 @@ StorageStatsSnapshot GetStorageStatsSnapshot() {
     return GetStorageStatsSnapshotForState(CurrentStorageStatsState());
 }
 
+void RegisterTqexWarmupRuntimeFunction(const Connection &connection) {
+    auto &catalog = Catalog::GetSystemCatalog(*connection.context);
+    ScalarFunction warmup_fn("tqex_warmup_runtime", {}, LogicalType::BOOLEAN,
+                             TqexWarmupRuntimeFunction);
+    warmup_fn.stability = FunctionStability::VOLATILE;
+    CreateScalarFunctionInfo info(warmup_fn);
+    catalog.CreateFunction(*connection.context, info);
+}
+
 void RegisterTqexStorageStatsFunction(const Connection &connection) {
     auto &catalog = Catalog::GetSystemCatalog(*connection.context);
     TableFunction function("tqex_storage_stats", {}, TqexStorageStatsFunction,
                            TqexStorageStatsBind, TqexStorageStatsInit);
     CreateTableFunctionInfo info(function);
     catalog.CreateTableFunction(*connection.context, info);
+    RegisterTqexWarmupRuntimeFunction(connection);
 }
 
 } // namespace tqex

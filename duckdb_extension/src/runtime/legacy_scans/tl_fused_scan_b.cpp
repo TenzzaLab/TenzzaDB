@@ -62,7 +62,7 @@ bool TryTlStringDistinctScan(ExecutionContext &ctx, const NativePlan &plan,
         !IsTableEligibleForFastGpuStorePlan(table.Cast<DuckTableEntry>())) {
         return false;
     }
-    const auto total_rows = table.GetStorage().GetTotalRows();
+    const auto total_rows = TqexGetTableTotalRows(ctx.client, table);
     if (total_rows == 0 || total_rows > (1ull << 27)) {
         return false;
     }
@@ -359,7 +359,7 @@ bool TryTlStringContainsCountScan(ExecutionContext &ctx, const NativePlan &plan,
         !IsTableEligibleForFastGpuStorePlan(table.Cast<DuckTableEntry>())) {
         return false;
     }
-    const auto total_rows = table.GetStorage().GetTotalRows();
+    const auto total_rows = TqexGetTableTotalRows(ctx.client, table);
     if (total_rows == 0 || total_rows > (1ull << 27)) {
         return false;
     }
@@ -897,7 +897,7 @@ bool TryTlStreamedTextGroupedScan(ExecutionContext &ctx, const NativePlan &p,
 
     const unsigned workers = std::min<idx_t>(
         {kMaxWorkers, idx_t(TaskScheduler::GetScheduler(ctx.client).NumberOfThreads()),
-         std::max<idx_t>(1, dt.GetStorage().GetTotalRows() / 131072 + 1)});
+         std::max<idx_t>(1, TqexGetTableTotalRows(ctx.client, dt) / 131072 + 1)});
     if (!workers) return false;
 
     p.aggregate_backend.Wait();
@@ -1131,6 +1131,15 @@ bool TryTlStreamedTextGroupedScan(ExecutionContext &ctx, const NativePlan &p,
         dist_valid.reserve(hits.size());
     }
 
+    std::shared_ptr<TzdbTableHandle> tz_fetch = FindTzdbForDuckTable(ctx.client, dt);
+    std::vector<uint32_t> tz_fetch_cols;
+    if (tz_fetch) {
+        tz_fetch_cols.resize(fetch_storage_cols.size());
+        for (size_t c = 0; c < fetch_storage_cols.size(); ++c) {
+            tz_fetch_cols[c] = static_cast<uint32_t>(fetch_storage_cols[c].GetPrimaryIndex());
+        }
+    }
+
     auto &tx = DuckTransaction::Get(ctx.client, dt.catalog);
     const unsigned fetch_threads =
         (hits.size() >= 128 && workers > 1)
@@ -1144,11 +1153,18 @@ bool TryTlStreamedTextGroupedScan(ExecutionContext &ctx, const NativePlan &p,
         ColumnFetchState fetch_pins;
         for (idx_t base = 0; base < hits.size(); base += STANDARD_VECTOR_SIZE) {
             const idx_t n = std::min<idx_t>(STANDARD_VECTOR_SIZE, hits.size() - base);
-            auto *id_ptr = FlatVector::GetData<row_t>(id_vec);
-            for (idx_t i = 0; i < n; ++i) id_ptr[i] = hits[base + i].rowid;
             fetched.Reset();
-            dt.GetStorage().Fetch(tx, fetched, fetch_storage_cols, id_vec, n, fetch_pins);
-            if (fetched.size() != n) return false;
+            if (tz_fetch) {
+                std::vector<uint64_t> rids(static_cast<size_t>(n));
+                for (idx_t i = 0; i < n; ++i) rids[static_cast<size_t>(i)] = static_cast<uint64_t>(hits[base + i].rowid);
+                std::string ferr;
+                if (!tz_fetch->FetchRowsByIds64(rids, tz_fetch_cols, fetched, ferr) || fetched.size() != n) return false;
+            } else {
+                auto *id_ptr = FlatVector::GetData<row_t>(id_vec);
+                for (idx_t i = 0; i < n; ++i) id_ptr[i] = hits[base + i].rowid;
+                dt.GetStorage().Fetch(tx, fetched, fetch_storage_cols, id_vec, n, fetch_pins);
+                if (fetched.size() != n) return false;
+            }
 
             for (idx_t fi = 0; fi < fetch_scan_cols.size(); ++fi) {
                 UnifiedVectorFormat vf;
@@ -1208,13 +1224,23 @@ bool TryTlStreamedTextGroupedScan(ExecutionContext &ctx, const NativePlan &p,
                 ColumnFetchState fetch_pins;
                 for (idx_t base = lo; base < hi; base += STANDARD_VECTOR_SIZE) {
                     const idx_t n = std::min<idx_t>(STANDARD_VECTOR_SIZE, hi - base);
-                    auto *id_ptr = FlatVector::GetData<row_t>(id_vec);
-                    for (idx_t i = 0; i < n; ++i) id_ptr[i] = hits[base + i].rowid;
                     fetched.Reset();
-                    dt.GetStorage().Fetch(tx, fetched, fetch_storage_cols, id_vec, n, fetch_pins);
-                    if (fetched.size() != n) {
-                        ffail = true;
-                        return;
+                    if (tz_fetch) {
+                        std::vector<uint64_t> rids(static_cast<size_t>(n));
+                        for (idx_t i = 0; i < n; ++i) rids[static_cast<size_t>(i)] = static_cast<uint64_t>(hits[base + i].rowid);
+                        std::string ferr;
+                        if (!tz_fetch->FetchRowsByIds64(rids, tz_fetch_cols, fetched, ferr) || fetched.size() != n) {
+                            ffail = true;
+                            return;
+                        }
+                    } else {
+                        auto *id_ptr = FlatVector::GetData<row_t>(id_vec);
+                        for (idx_t i = 0; i < n; ++i) id_ptr[i] = hits[base + i].rowid;
+                        dt.GetStorage().Fetch(tx, fetched, fetch_storage_cols, id_vec, n, fetch_pins);
+                        if (fetched.size() != n) {
+                            ffail = true;
+                            return;
+                        }
                     }
                     for (idx_t fi = 0; fi < fetch_scan_cols.size(); ++fi) {
                         UnifiedVectorFormat vf;
@@ -1469,7 +1495,7 @@ bool TryTlStringCountTopNScan(ExecutionContext &ctx, const NativePlan &p,
     if (!entry.IsDuckTable()) return false;
     auto &dt = entry.Cast<DuckTableEntry>();
     if (!TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) return false;
-    const auto total_rows = dt.GetStorage().GetTotalRows();
+    const auto total_rows = TqexGetTableTotalRows(ctx.client, dt);
     if (total_rows == 0 || total_rows > (1ull << 27)) return false;
 
     const auto *api = p.aggregate_backend.Metadata()->StringCountTopNTLAPI();

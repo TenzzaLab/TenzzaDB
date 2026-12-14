@@ -308,7 +308,7 @@ void TenzzaPinExecute(ClientContext &context, TableFunctionInput &input, DataChu
         throw InvalidInputException(
             "tenzza_pin requires a checkpointed persistent DuckDB table (run CHECKPOINT first)");
     }
-    const uint64_t total_rows = static_cast<uint64_t>(dt.GetStorage().GetTotalRows());
+    const uint64_t total_rows = TqexGetTableTotalRows(context, dt);
     if (total_rows == 0ULL) {
         output.SetCardinality(1);
         output.SetValue(0, 0, Value(dt.name));

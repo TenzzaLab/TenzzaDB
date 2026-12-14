@@ -8,6 +8,7 @@
 #include "tqex/execution/duckdb_storage_stats.hpp"
 #include "runtime/tenzza_pin_functions.hpp"
 #include "storage/vortex_table_function.hpp"
+#include "storage/tzdb_table_function.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/execution/column_binding_resolver.hpp"
@@ -167,6 +168,7 @@ static void LoadTqexPlanner(DatabaseInstance &database) {
     tqex::RegisterTqexStorageStatsFunction(con);
     tqex::RegisterTenzzaPinFunctions(con);
     tqex::RegisterReadVortexTableFunction(con);
+    tqex::RegisterTzdbTableFunctions(con);
     con.Commit();
     // Initialize the ROCm fast library before the first query. This only
     // moves one-time device/module setup; it does not touch query data.

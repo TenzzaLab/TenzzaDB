@@ -110,7 +110,7 @@ bool TryNumericStream(ExecutionContext &ctx, const NativePlan &p, TqexExecutionS
     auto &bind = scan.bind_data->Cast<TableScanBindData>();
     if (!bind.table.IsDuckTable())
         return false;
-    auto bound = bind.table.GetStorage().GetTotalRows();
+    auto bound = TqexGetTableTotalRows(ctx.client, bind.table);
     if (bound > MaxRows)
         return false;
     const bool has_plan_filter =

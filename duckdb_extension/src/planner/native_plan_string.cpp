@@ -301,7 +301,7 @@ bool CanUseGroupedDictionaryCountOncePlan(const NativePlan &plan) {
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     return bind.table.IsDuckTable() &&
-           bind.table.GetStorage().GetTotalRows() <=
+           TqexGetTableTotalRows(bind.table) <=
                TQEX_DICTIONARY_COUNT_ONCE_MAX_INPUT_ROWS;
 }
 
@@ -366,7 +366,7 @@ bool CanUseGroupedDictionaryDistinctOncePlan(const NativePlan &plan) {
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     return bind.table.IsDuckTable() &&
-           bind.table.GetStorage().GetTotalRows() <=
+           TqexGetTableTotalRows(bind.table) <=
                TQEX_DICTIONARY_COUNT_ONCE_MAX_INPUT_ROWS;
 }
 

@@ -824,6 +824,10 @@ static bool TryGpuUnorderedGroupedLimit(ExecutionContext &ctx, const NativePlan 
             return false;
         }
     }
+    if (rg_view.IsTzdb() || !rg_view.Collection()) {
+        // Hand off directly to TryGpuCompositeStrCount on compressed GPU `.tzdb` columns.
+        return false;
+    }
     RowGroupCollection &coll = *rg_view.Collection();
     if (filter_nonempty && !pr_all.surviving.empty()) {
         uint32_t ne_pruned = 0u;
@@ -1592,7 +1596,7 @@ bool TryGpuStringGroupedScan(ExecutionContext &ctx, const NativePlan &p,
     DuckTableEntry &dt = entry.Cast<DuckTableEntry>();
     if (!TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) return false;
 
-    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    const uint64_t total_rows = TqexGetTableTotalRows(ctx.client, dt);
     if (total_rows == 0ULL || total_rows > 0xFFFFFFFEULL) return false;
 
     // 1. LIKE/NOT LIKE filtered string-key grouped aggregation

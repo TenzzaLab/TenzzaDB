@@ -3,6 +3,7 @@
 #include "tqex/execution/resident_batch.hpp"
 #include "tqex/native_aggregate_backend.hpp"
 #include "tqex/native_plan.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/storage/data_table.hpp"
@@ -78,7 +79,7 @@ bool Qualify(const NativePlan &plan, const CachedResidentBatch &batch, Shape &sh
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     if (!bind.table.IsDuckTable() ||
-        batch.row_count != NumericCast<int64_t>(bind.table.GetStorage().GetTotalRows())) {
+        batch.row_count != NumericCast<int64_t>(TqexGetTableTotalRows(bind.table))) {
         return reject("RESIDENT_ROWS_NOT_TABLE_ROWS");
     }
     const auto keys = plan.grouped_keys.empty() ? idx_t(1) : plan.grouped_keys.size();

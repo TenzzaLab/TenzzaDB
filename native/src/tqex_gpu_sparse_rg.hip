@@ -109,6 +109,7 @@ __device__ __forceinline__ unsigned SparseBlockExclusiveScanBool256(bool pred, u
         }
     }
     if (out_total) *out_total = total;
+    __syncthreads();
     return wave_base + in_wave;
 }
 
@@ -3060,6 +3061,79 @@ int StoreUploadSparseRgVarchar(uint64_t table_hash, uint64_t row_count, uint32_t
     uint64_t comp_segs = 0ULL;
     auto col = BuildVarcharNativeCompCol(use_segs, num_segs, static_cast<uint64_t>(rg_count),
                                          has_null, comp_segs);
+    if (!col) return -1;
+
+    auto slice = std::make_shared<GpuSparseRgSlice>();
+    slice->layout = COL_VARCHAR_NATIVE_COMP;
+    slice->rg_start = rg_start;
+    slice->rg_count = rg_count;
+    slice->vram_bytes = col->vram_bytes;
+    slice->vnative = std::move(col);
+    Store().InsertSparseRg(rkey, std::move(slice), comp_segs);
+    flight.MarkSuccess();
+    return 0;
+}
+
+std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompCol(
+    const ::TzdbFixedDecodeChunkDesc *chunks, uint32_t num_chunks, const uint8_t *src_buf,
+    size_t src_total_bytes, uint64_t total_rows, int32_t has_null, int32_t col_type,
+    uint64_t allowed_base_row);
+
+std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompCol(
+    const ::TzdbVarcharDecodeChunkDesc *chunks, uint32_t num_chunks, const uint8_t *src_buf,
+    size_t src_total_bytes, uint64_t total_rows, int32_t has_null, bool attach_hash_idx,
+    uint64_t &compressed_segs_out, uint64_t allowed_base_row);
+
+int StoreUploadTzdbFixedSparseRg(ColKey key, uint32_t rg_idx, uint64_t rg_start, uint32_t rg_count,
+                                 const ::TzdbFixedDecodeChunkDesc *chunk, const uint8_t *src_buf,
+                                 size_t src_total_bytes, int32_t has_null, int32_t col_type) {
+    if (!chunk || rg_count == 0u || chunk->row_count != rg_count) return -1;
+    SparseRgKey rkey{key.table_hash, key.row_count, key.col_idx, rg_idx};
+    SparseRgUploadFlightGuard flight(rkey);
+    if (flight.Begin() == UploadClaim::kCoalescedHit) return 0;
+
+    ::TzdbFixedDecodeChunkDesc norm_chunk = *chunk;
+    if (norm_chunk.dst_row_offset != 0ULL && norm_chunk.dst_row_offset != rg_start) {
+        return -1;
+    }
+    norm_chunk.dst_row_offset = 0ULL;
+
+    auto col = BuildTzdbFixedCompCol(&norm_chunk, 1u, src_buf, src_total_bytes,
+                                     static_cast<uint64_t>(rg_count), has_null, col_type,
+                                     rg_start);
+    if (!col) return -1;
+
+    const uint64_t segs_delta = static_cast<uint64_t>(col->num_segs);
+    auto slice = std::make_shared<GpuSparseRgSlice>();
+    slice->layout = COL_FIXED_COMP;
+    slice->rg_start = rg_start;
+    slice->rg_count = rg_count;
+    slice->vram_bytes = col->vram_bytes;
+    slice->fixed_comp = std::move(col);
+    Store().InsertSparseRg(rkey, std::move(slice), segs_delta);
+    flight.MarkSuccess();
+    return 0;
+}
+
+int StoreUploadTzdbVarcharSparseRg(ColKey key, uint32_t rg_idx, uint64_t rg_start,
+                                   uint32_t rg_count, const ::TzdbVarcharDecodeChunkDesc *chunk,
+                                   const uint8_t *src_buf, size_t src_total_bytes,
+                                   int32_t has_null) {
+    if (!chunk || rg_count == 0u || chunk->row_count != rg_count) return -1;
+    SparseRgKey rkey{key.table_hash, key.row_count, key.col_idx, rg_idx};
+    SparseRgUploadFlightGuard flight(rkey);
+    if (flight.Begin() == UploadClaim::kCoalescedHit) return 0;
+
+    ::TzdbVarcharDecodeChunkDesc norm_chunk = *chunk;
+    if (norm_chunk.row_start != 0ULL && norm_chunk.row_start != rg_start) {
+        return -1;
+    }
+    norm_chunk.row_start = 0ULL;
+
+    uint64_t comp_segs = 0ULL;
+    auto col = BuildTzdbVarcharNativeCompCol(&norm_chunk, 1u, src_buf, src_total_bytes,
+                                             static_cast<uint64_t>(rg_count), has_null,
+                                             /*attach_hash_idx=*/false, comp_segs, rg_start);
     if (!col) return -1;
 
     auto slice = std::make_shared<GpuSparseRgSlice>();

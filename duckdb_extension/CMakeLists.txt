@@ -23,7 +23,8 @@ include_directories(
     ${_tqex_duckdb_root}/third_party/parquet
     ${_tqex_duckdb_root}/third_party/thrift
     ${_tqex_duckdb_root}/third_party/snappy
-    ${_tqex_duckdb_root}/third_party/lz4)
+    ${_tqex_duckdb_root}/third_party/lz4
+    ${_tqex_duckdb_root}/third_party/zstd/include)
 
 set(EXTENSION_SOURCES
     src/tqex_extension.cpp
@@ -71,6 +72,7 @@ list(SORT _tqex_ext_mod_cmakes)
 foreach(_tqex_ext_mod_cmake ${_tqex_ext_mod_cmakes})
   include("${_tqex_ext_mod_cmake}")
 endforeach()
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/mod_w2_tzdb.cmake")
 
 add_library(${EXTENSION_NAME} STATIC ${EXTENSION_SOURCES})
 

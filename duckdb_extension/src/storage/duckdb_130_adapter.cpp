@@ -5,6 +5,7 @@
 // Strict -std=c++11; zero patches to third_party/duckdb.
 
 #include "storage/duckdb_130_adapter.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 
 #ifdef TQEX_PACKED_VARCHAR_130
 #include "tqex/execution/duckdb_segment_reader.hpp"
@@ -351,7 +352,7 @@ std::shared_ptr<DuckDBSegmentAdapter> DuckDBSegmentAdapter::Create(
     adapter->impl_->ctx = &ctx;
     adapter->impl_->table = &dt;
     adapter->col_count_ = static_cast<uint32_t>(phys_cols);
-    adapter->total_row_count_ = static_cast<uint64_t>(dt.GetStorage().GetTotalRows());
+    adapter->total_row_count_ = TqexGetTableTotalRows(ctx, dt);
 
     adapter->impl_->col_types.reserve(static_cast<size_t>(phys_cols));
     adapter->impl_->col_storage_indices.reserve(static_cast<size_t>(phys_cols));

@@ -14,11 +14,25 @@ namespace {
 
 constexpr uint32_t kMultiAggMaxProbes = 512u;
 constexpr uint32_t kDirectMaxSlots = 65536u;
-constexpr uint32_t kDirectSmemMaxSlots = 64u;
+constexpr uint32_t kDirectSmemMaxSlots = 512u;
+constexpr size_t kDirectSmemMaxBytes = 32768u;
 constexpr uint32_t kInlineDistMaxGroups = 256u;
 constexpr uint64_t kInlineDistMaxTotalSlots = 1ULL << 25;   // 256 MiB
 constexpr uint64_t kInlineDistMaxPerGroup = 1ULL << 23;     // 64 MiB
 constexpr size_t kSinglePassMemBudgetBytes = 768ULL << 20;  // 768 MiB
+
+#if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+template <class T>
+__device__ __forceinline__ T MaAtomicLoadRelaxedAgent(const T *ptr) {
+    return __hip_atomic_load(ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+#else
+template <class T>
+__device__ __forceinline__ T MaAtomicLoadRelaxedAgent(const T *ptr) {
+    cuda::atomic_ref<const T, cuda::thread_scope_device> ref(*ptr);
+    return ref.load(cuda::memory_order_relaxed);
+}
+#endif
 
 // ============================================================================
 // 0. Portable RAII Temporary Device Buffer (Zero VRAM Leaks)
@@ -795,7 +809,7 @@ __global__ void UngroupedDistinctI64Kernel(DevBlockDomain dom, DevFilterPack fp,
 // 5. Path 2: Direct-Indexed Grouped Kernels (S <= 65536)
 // ============================================================================
 
-// Shared-memory block combiner when S <= 64 (zero per-row global atomics!).
+// Shared-memory block combiner when S <= 512 and dynamic LDS <= 32 KiB (zero per-row global atomics!).
 __global__ void DirectSmemMultiAggKernel(DevBlockDomain dom, DevFilterPack fp,
                                          DevKeyPack kp, DevDirectKeyDesc dk, DevAggPack ap,
                                          uint64_t *__restrict__ d_rows,
@@ -1051,7 +1065,7 @@ __global__ void HashSinglePassMultiAggKernel(
 
     for (uint64_t r = r_start + threadIdx.x; r < r_end; r += 256ULL) {
         if (fp.num_filters > 0u && !EvalMultiFiltersDev(fp, r)) continue;
-        if (__hip_atomic_load(d_overflow, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) {
+        if (MaAtomicLoadRelaxedAgent(d_overflow) != 0u) {
             return;
         }
         int64_t k0 = 0LL, k1 = 0LL;
@@ -1131,7 +1145,7 @@ __global__ void HashDiscoverKeysKernel(
 
     for (uint64_t r = r_start + threadIdx.x; r < r_end; r += 256ULL) {
         if (fp.num_filters > 0u && !EvalMultiFiltersDev(fp, r)) continue;
-        if (__hip_atomic_load(d_overflow, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) {
+        if (MaAtomicLoadRelaxedAgent(d_overflow) != 0u) {
             return;
         }
         int64_t k0 = 0LL, k1 = 0LL;
@@ -1238,6 +1252,7 @@ __global__ void GroupedInlineDistinctKernel(
     __shared__ uint32_t sh_cap[kInlineDistMaxGroups];
     __shared__ uint32_t sh_dist[kInlineDistMaxGroups];
     __shared__ uint32_t sh_zero[kInlineDistMaxGroups];
+    __shared__ uint64_t s_seen[8u * 64u]; // 4 KiB race-free LDS dedup cache for top 8 groups
 
     const uint32_t tx = threadIdx.x;
     if (tx < G) {
@@ -1246,18 +1261,20 @@ __global__ void GroupedInlineDistinctKernel(
         sh_dist[tx] = 0u;
         sh_zero[tx] = 0u;
     }
+    s_seen[tx] = 0ULL;
+    s_seen[tx + 256u] = 0ULL;
     __syncthreads();
 
     uint64_t r_start = 0ULL, r_end = 0ULL;
     BlockRowRange(dom, r_start, r_end);
 
-    uint32_t last_gid = 0xFFFFFFFFu;
-    uint64_t last_uv = 0ULL;
+    uint32_t last_gid0 = 0xFFFFFFFFu, last_gid1 = 0xFFFFFFFFu;
+    uint64_t last_uv0 = 0ULL, last_uv1 = 0ULL;
 
     for (uint64_t r = r_start + tx; r < r_end; r += 256ULL) {
         if (fp.num_filters > 0u && !EvalMultiFiltersDev(fp, r)) continue;
         if (dist_valid && dist_valid[r] == 0u) continue;
-        if (__hip_atomic_load(d_retry, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) return;
+        if (MaAtomicLoadRelaxedAgent(d_retry) != 0u) break;
 
         uint32_t gid = 0xFFFFFFFFu;
         if constexpr (IsDirect) {
@@ -1273,19 +1290,29 @@ __global__ void GroupedInlineDistinctKernel(
         if (gid >= G) continue;
 
         const uint64_t uv = static_cast<uint64_t>(ReadFixedValDev(dist_data, dist_w, r));
-        if (gid == last_gid && uv == last_uv) continue;
-        last_gid = gid;
-        last_uv = uv;
+        if ((gid == last_gid0 && uv == last_uv0) || (gid == last_gid1 && uv == last_uv1)) continue;
+        last_gid1 = last_gid0;
+        last_uv1 = last_uv0;
+        last_gid0 = gid;
+        last_uv0 = uv;
 
         if (uv == 0ULL) {
             if (sh_zero[gid] == 0u) atomicOr(sh_zero + gid, 1u);
             continue;
         }
 
+        const uint32_t h = MixU64To32(uv);
+        if (gid < 8u) {
+            const uint64_t prev_s = static_cast<uint64_t>(
+                atomicExch(reinterpret_cast<U64 *>(&s_seen[(gid << 6u) | (h & 63u)]),
+                           static_cast<U64>(uv)));
+            if (prev_s == uv) continue;
+        }
+
         const uint32_t cap = sh_cap[gid];
         uint64_t *__restrict__ set_ptr = d_val_sets + static_cast<size_t>(sh_off[gid]);
         uint32_t pos = static_cast<uint32_t>(
-            (static_cast<uint64_t>(MixU64To32(uv)) * static_cast<uint64_t>(cap)) >> 32);
+            (static_cast<uint64_t>(h) * static_cast<uint64_t>(cap)) >> 32);
         const uint32_t max_p = (cap < 1024u) ? cap : 1024u;
 
         bool done = false;
@@ -1345,7 +1372,7 @@ __global__ void GroupedTaggedDistinctKernel(
     for (uint64_t r = r_start + threadIdx.x; r < r_end; r += 256ULL) {
         if (fp.num_filters > 0u && !EvalMultiFiltersDev(fp, r)) continue;
         if (dist_valid && dist_valid[r] == 0u) continue;
-        if (__hip_atomic_load(d_retry, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) != 0u) return;
+        if (MaAtomicLoadRelaxedAgent(d_retry) != 0u) return;
 
         int64_t k0 = 0LL, k1 = 0LL;
         uint32_t nm = 0u;
@@ -2229,10 +2256,10 @@ int ResGroupedFixedMultiAgg(
                     const uint32_t nblks = (trows + 65535u) / 65536u;
                     const DevBlockDomain tdom = MakeMultiBlockDomain(d_tile_blks, nblks, trows);
                     const uint32_t grid = BlockDomainGrid(tdom);
-                    if (S <= kDirectSmemMaxSlots) {
-                        const size_t smem_bytes =
-                            (1u + tap.num_lo + tap.num_hi + tap.num_cnt) * size_t(S) *
-                            sizeof(uint64_t);
+                    const size_t smem_bytes =
+                        (1u + tap.num_lo + tap.num_hi + tap.num_cnt) * size_t(S) *
+                        sizeof(uint64_t);
+                    if (S <= kDirectSmemMaxSlots && smem_bytes <= kDirectSmemMaxBytes) {
                         DirectSmemMultiAggKernel<<<grid, 256, smem_bytes, stream>>>(
                             tdom, tfp, tkp, tdk, tap, d_rows, d_lo_all, d_hi_all, d_cnt_all);
                     } else {
@@ -2753,9 +2780,9 @@ int ResGroupedFixedMultiAgg(
         const DevBlockDomain dom = MakeMultiBlockDomain(d_active_blks, num_active_blks, row_count);
         const uint32_t grid = BlockDomainGrid(dom);
 
-        if (S <= kDirectSmemMaxSlots) {
-            const size_t smem_bytes =
-                (1u + ap.num_lo + ap.num_hi + ap.num_cnt) * size_t(S) * sizeof(uint64_t);
+        const size_t smem_bytes =
+            (1u + ap.num_lo + ap.num_hi + ap.num_cnt) * size_t(S) * sizeof(uint64_t);
+        if (S <= kDirectSmemMaxSlots && smem_bytes <= kDirectSmemMaxBytes) {
             DirectSmemMultiAggKernel<<<grid, 256, smem_bytes, stream>>>(
                 dom, fp, kp, dk, ap, d_rows, d_lo_all, d_hi_all, d_cnt_all);
         } else {

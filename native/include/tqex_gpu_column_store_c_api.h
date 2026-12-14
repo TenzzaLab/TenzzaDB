@@ -4,6 +4,7 @@
 #pragma once
 
 #include "tqex_gpu_codec_c_api.h"
+#include "tqex_gpu_tzdb_c_api.h"
 #include "tqex_string_engine_c_api.h"
 #include "tqex_tcr_fused_c_api.h"
 #include <cstddef>
@@ -591,8 +592,52 @@ struct GpuColumnStoreAPI {
     int (*res_sparse_selective_grouped_v2)(const ResSelectiveGroupSpecV2 *spec,
                                            const uint32_t *rg_ids, uint32_t num_rgs,
                                            ResSelectiveGroupEmitFn emit, void *user_ctx);
+
+    // Server startup / zero-data GPU runtime, kernel module, PinnedRingPool & ScratchArena pre-warm
+    // (strictly appended after res_sparse_selective_grouped_v2 to preserve existing ABI offsets).
+    // Returns 0 on success, -1 if no GPU device is available or runtime warmup failed.
+    int (*warmup_runtime)();
+
+    // Direct .tzdb GPU-compressed columnar uploaders (strictly appended after warmup_runtime).
+    int (*upload_tzdb_fixed_col)(ColKey key, const ::TzdbFixedDecodeChunkDesc *chunks,
+                                 uint32_t num_chunks, const uint8_t *src_buf,
+                                 size_t src_total_bytes, uint64_t total_rows,
+                                 int32_t has_null, int32_t col_type);
+    int (*upload_tzdb_varchar_col)(ColKey key, const ::TzdbVarcharDecodeChunkDesc *chunks,
+                                   uint32_t num_chunks, const uint8_t *src_buf,
+                                   size_t src_total_bytes, uint64_t total_rows,
+                                   int32_t has_null);
+    int (*upload_tzdb_fixed_sparse_rg)(ColKey key, uint32_t rg_idx, uint64_t rg_start,
+                                       uint32_t rg_count, const ::TzdbFixedDecodeChunkDesc *chunk,
+                                       const uint8_t *src_buf, size_t src_total_bytes,
+                                       int32_t has_null, int32_t col_type);
+    int (*upload_tzdb_varchar_sparse_rg)(ColKey key, uint32_t rg_idx, uint64_t rg_start,
+                                         uint32_t rg_count,
+                                         const ::TzdbVarcharDecodeChunkDesc *chunk,
+                                         const uint8_t *src_buf, size_t src_total_bytes,
+                                         int32_t has_null);
+
+    // Double-buffered pinned-ring streaming `.tzdb` uploaders (Disk Read || H2D + GPU Decode).
+    // The wave callback fills a 4 KiB-aligned `hipHostMalloc` pinned buffer for RG range
+    // `[rg_begin, rg_end)` and updates each chunk's relative `src_offset`, `compressed_bytes`,
+    // and `outer_codec`, returning 0 on success.
+    int (*upload_tzdb_fixed_stream)(
+        ColKey key, const ::TzdbFixedDecodeChunkDesc *chunks, uint32_t num_chunks,
+        uint64_t total_rows, int32_t has_null, int32_t col_type,
+        int (*wave_read_fn)(void *ctx, uint32_t rg_begin, uint32_t rg_end, uint8_t *dst_pinned_4k,
+                            size_t dst_cap, ::TzdbFixedDecodeChunkDesc *wave_descs,
+                            size_t *out_bytes_written),
+        void *wave_ctx);
+    int (*upload_tzdb_varchar_stream)(
+        ColKey key, const ::TzdbVarcharDecodeChunkDesc *chunks, uint32_t num_chunks,
+        uint64_t total_rows, int32_t has_null,
+        int (*wave_read_fn)(void *ctx, uint32_t rg_begin, uint32_t rg_end, uint8_t *dst_pinned_4k,
+                            size_t dst_cap, ::TzdbVarcharDecodeChunkDesc *wave_descs,
+                            size_t *out_bytes_written),
+        void *wave_ctx);
 };
 
 } // namespace tqex_gpu_store
 
 extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1();
+extern "C" int tqex_gpu_store_warmup_runtime_v1();

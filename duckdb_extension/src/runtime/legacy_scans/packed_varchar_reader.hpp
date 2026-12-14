@@ -4,6 +4,7 @@
 #pragma once
 
 #include "runtime/table_cache_invalidation.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 #include "tqex/execution/duckdb_segment_reader.hpp"
 #include "tqex/execution/row_group_pruner.hpp"
 #include "tqex_tcr_fused_c_api.h"

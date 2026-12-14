@@ -74,7 +74,11 @@ uintptr_t TqexSegmentReaderPrunerCompileCheck() {
         static_cast<bool (*)(ClientContext &, DuckTableEntry &, const std::vector<RgFilterPred> &,
                              RowGroupCollectionView &, RowGroupPruneResult &)>(
             &RowGroupPruner::PruneRowGroups));
-    acc ^= reinterpret_cast<uintptr_t>(&RowGroupPruner::PruneRowGroupsFromTableFilters);
+    acc ^= reinterpret_cast<uintptr_t>(
+        static_cast<bool (*)(RowGroupCollection &, const TableFilterSet *,
+                             const vector<StorageIndex> &, const vector<LogicalType> &,
+                             RowGroupPruneResult &)>(
+            &RowGroupPruner::PruneRowGroupsFromTableFilters));
     acc ^= reinterpret_cast<uintptr_t>(&RowGroupPruner::OrderRowGroupsForTopK);
     acc ^= reinterpret_cast<uintptr_t>(&RowGroupPruner::CanTerminateTopKBeforeRowGroup);
     acc ^= reinterpret_cast<uintptr_t>(&RowGroupPruner::ComputeTableZoneMapSummary);
@@ -120,7 +124,7 @@ bool CompactCaseAdmitted(const NativePlan &p, const TqexExecutionSourceStateShar
         return false;
     const auto &scan = *p.scan;
     auto &bind = scan.bind_data->Cast<TableScanBindData>();
-    if (!bind.table.IsDuckTable() || bind.table.GetStorage().GetTotalRows() > (1u << 27))
+    if (!bind.table.IsDuckTable() || TqexGetTableTotalRows(bind.table) > (1u << 27))
         return false;
     if (s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::OFF &&
         (s.varchar_dictionary_policy != ResidentVarcharDictionaryPolicy::AUTO ||
@@ -405,7 +409,7 @@ bool GetCompactCountLayout(const NativePlan &p, CompactKeyLayout &layout) {
     for (auto source_id : p.grouped_output_sources)
         if (source_id > offset)
             return false;
-    return bind.table.IsDuckTable() && bind.table.GetStorage().GetTotalRows() <= (1U << 27) &&
+    return bind.table.IsDuckTable() && TqexGetTableTotalRows(bind.table) <= (1U << 27) &&
            req.scan_kind == NativeVarcharDictionaryScanKind::PRIMARY_SCAN &&
            req.bound_collation.empty() && req.rowid_source < p.scan->output_types.size() &&
            req.output_source < p.scan->output_types.size() &&
@@ -533,7 +537,7 @@ idx_t AppendCompactDistinctRows(const NativePlan &plan, const CompactKeyLayout &
 bool TryRunCompactCount(ExecutionContext &ctx, const NativePlan &p, DataChunk &output,
                         const CompactKeyLayout &layout, bool *bounded_attempt) {
     const auto &scan = *p.scan;
-    const auto bound = scan.bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows();
+    const auto bound = TqexGetTableTotalRows(ctx.client, scan.bind_data->Cast<TableScanBindData>().table);
     if (bound > (1u << 27))
         return false;
     const bool minute = layout.minute != DConstants::INVALID_INDEX;
@@ -1243,7 +1247,7 @@ bool CanPreferOwnedTextCount(const NativePlan &plan) {
         return false;
 
     auto &table = plan.scan->bind_data->Cast<TableScanBindData>().table;
-    const auto rows = table.GetStorage().GetTotalRows();
+    const auto rows = TqexGetTableTotalRows(table);
     const auto budget = std::min(TqexResidentExecutionHeadroomBytes(), TqexResidentTotalLiveBytes());
     // The owned-key counter can stream large scans without building a full
     // row-to-dictionary mapping. Leave smaller tables on the resident path.
@@ -1274,7 +1278,7 @@ bool CompactCountAdmitted(const NativePlan &plan, const TqexExecutionSourceState
     const bool single_raw_filter =
         ScanFiltersPushed(plan) && plan.scan->table_filters->filters.size() == 1 &&
         table.ParentCatalog().GetAttached().IsReadOnly() &&
-        (state.CanReadRawVarchar(plan) || table.GetStorage().GetTotalRows() > (1U << 24));
+        (state.CanReadRawVarchar(plan) || TqexGetTableTotalRows(table) > (1U << 24));
     return layout.filtered_text || state.prefer_owned_text_count || single_raw_filter;
 }
 

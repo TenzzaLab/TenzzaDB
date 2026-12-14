@@ -1,8 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Filter pruning, parallel scan workers, scan morsels, and filtered scan path.
 #include "runtime/exec_internal.hpp"
+#include "tqex/execution/row_group_pruner.hpp"
+#include "duckdb/transaction/duck_transaction.hpp"
+#include "duckdb/transaction/local_storage.hpp"
 
 #include <cmath>
+#include <cstring>
+#include <limits>
 #include <utility>
 
 namespace duckdb {
@@ -57,13 +62,30 @@ bool TryGetExactFilterColumnRange(ClientContext &context, const NativePlan &plan
         return false;
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
-    if (!bind.table.IsDuckTable() || bind.table.deleted ||
-        !bind.table.ParentCatalog().GetAttached().IsReadOnly() ||
-        !bind.table.Cast<DuckTableEntry>().GetStorage().IsRoot() ||
-        !bind.table.ParentCatalog().GetCatalogVersion(context).IsValid()) {
+    if (!bind.table.IsDuckTable() || bind.table.deleted) {
         return false;
     }
     auto &table = bind.table.Cast<DuckTableEntry>();
+    if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(context, table)) {
+        if (LocalStorage::Get(DuckTransaction::Get(context, table.catalog))
+                .Find(table.GetStorage())) {
+            return false;
+        }
+        TableZoneMapSummary summary;
+        if (!RowGroupPruner::ComputeTableZoneMapSummaryTzdb(
+                *tz, column_id.GetPrimaryIndex(), plan.scan->output_types[source], summary) ||
+            !summary.valid || !summary.has_minmax || !summary.can_have_no_null) {
+            return false;
+        }
+        minimum = summary.min_val;
+        maximum = summary.max_val;
+        return minimum <= maximum;
+    }
+    if (!bind.table.ParentCatalog().GetAttached().IsReadOnly() ||
+        !table.GetStorage().IsRoot() ||
+        !bind.table.ParentCatalog().GetCatalogVersion(context).IsValid()) {
+        return false;
+    }
     auto stats = table.GetStatistics(
         context, NumericCast<column_t>(column_id.GetPrimaryIndex()));
     if (!stats || !NumericStats::HasMinMax(*stats) ||
@@ -159,13 +181,29 @@ bool TryGetExactTableRowCount(ClientContext &context, const NativePlan &plan,
         return false;
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
-    if (!bind.table.IsDuckTable() || bind.table.deleted ||
-        !bind.table.ParentCatalog().GetAttached().IsReadOnly() ||
-        !bind.table.Cast<DuckTableEntry>().GetStorage().IsRoot() ||
+    if (!bind.table.IsDuckTable() || bind.table.deleted) {
+        return false;
+    }
+    auto &duck_table = bind.table.Cast<DuckTableEntry>();
+    if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(context, duck_table)) {
+        if (LocalStorage::Get(DuckTransaction::Get(context, duck_table.catalog))
+                .Find(duck_table.GetStorage())) {
+            return false;
+        }
+        SetStorageBackend("tzdb");
+        SetStorageIoTransport(IoTransportKindToName(tz->transport_kind()));
+        if (tz->rg_count() > 0u) {
+            AddStorageRgPruned(static_cast<int64_t>(tz->rg_count()));
+        }
+        row_count = static_cast<idx_t>(tz->total_rows());
+        return true;
+    }
+    if (!bind.table.ParentCatalog().GetAttached().IsReadOnly() ||
+        !duck_table.GetStorage().IsRoot() ||
         !bind.table.ParentCatalog().GetCatalogVersion(context).IsValid()) {
         return false;
     }
-    auto &storage = bind.table.Cast<DuckTableEntry>().GetStorage();
+    auto &storage = duck_table.GetStorage();
     idx_t exact_rows = 0;
     for (const auto &partition : storage.GetPartitionStats(context)) {
         if (partition.count_type != CountType::COUNT_EXACT) {
@@ -203,6 +241,11 @@ bool TryGetUngroupedMinMaxStorageValues(ClientContext &context,
     for (idx_t aggregate_index = 0; aggregate_index < plan.aggregates.size();
          ++aggregate_index) {
         const auto &aggregate = plan.aggregates[aggregate_index];
+        if (aggregate.backend_spec.kind == TQEX_AGGREGATE_KIND_COUNT_STAR &&
+            aggregate.result_type == LogicalType::BIGINT &&
+            !aggregate.string_distinct && !aggregate.decimal_product_sum) {
+            continue;
+        }
         if ((aggregate.backend_spec.kind != TQEX_AGGREGATE_KIND_MIN &&
              aggregate.backend_spec.kind != TQEX_AGGREGATE_KIND_MAX) ||
             aggregate.backend_spec.input_index < 0 ||
@@ -239,16 +282,252 @@ bool TryGetUngroupedMinMaxStorageValues(ClientContext &context,
     values.resize(plan.types.size());
     if (row_count == 0) {
         for (idx_t output = 0; output < values.size(); ++output) {
-            values[output] = Value(plan.types[output]);
+            const auto &agg = plan.aggregates[plan.aggregate_output_indices[output]];
+            if (agg.backend_spec.kind == TQEX_AGGREGATE_KIND_COUNT_STAR) {
+                values[output] = Value::BIGINT(0);
+            } else {
+                values[output] = Value(plan.types[output]);
+            }
         }
         return true;
     }
 
     auto &table = bind.table.Cast<DuckTableEntry>();
+    if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(context, table)) {
+        auto make_tzdb_minmax_value = [](const LogicalType &lt, int64_t iv, uint64_t uv,
+                                         double dv, bool is_float, bool is_unsigned,
+                                         Value &out_v) -> bool {
+            if (is_float) {
+                if (!std::isfinite(dv)) return false;
+                if (lt.id() == LogicalTypeId::FLOAT) {
+                    out_v = Value::FLOAT(static_cast<float>(dv));
+                    return true;
+                }
+                if (lt.id() == LogicalTypeId::DOUBLE) {
+                    out_v = Value::DOUBLE(dv);
+                    return true;
+                }
+                return false;
+            }
+            if (is_unsigned) {
+                switch (lt.id()) {
+                case LogicalTypeId::BOOLEAN:
+                    out_v = Value::BOOLEAN(uv != 0ULL);
+                    return true;
+                case LogicalTypeId::UTINYINT:
+                    out_v = Value::UTINYINT(static_cast<uint8_t>(uv));
+                    return true;
+                case LogicalTypeId::USMALLINT:
+                    out_v = Value::USMALLINT(static_cast<uint16_t>(uv));
+                    return true;
+                case LogicalTypeId::UINTEGER:
+                    out_v = Value::UINTEGER(static_cast<uint32_t>(uv));
+                    return true;
+                case LogicalTypeId::UBIGINT:
+                    out_v = Value::UBIGINT(uv);
+                    return true;
+                default:
+                    return false;
+                }
+            }
+            switch (lt.id()) {
+            case LogicalTypeId::TINYINT:
+                out_v = Value::TINYINT(static_cast<int8_t>(iv));
+                return true;
+            case LogicalTypeId::SMALLINT:
+                out_v = Value::SMALLINT(static_cast<int16_t>(iv));
+                return true;
+            case LogicalTypeId::INTEGER:
+                out_v = Value::INTEGER(static_cast<int32_t>(iv));
+                return true;
+            case LogicalTypeId::BIGINT:
+                out_v = Value::BIGINT(iv);
+                return true;
+            case LogicalTypeId::DATE: {
+                const date_t d(static_cast<int32_t>(iv));
+                if (!Date::IsFinite(d)) return false;
+                out_v = Value::DATE(d);
+                return true;
+            }
+            case LogicalTypeId::TIMESTAMP: {
+                const timestamp_t ts(iv);
+                if (!Timestamp::IsFinite(ts)) return false;
+                out_v = Value::TIMESTAMP(ts);
+                return true;
+            }
+            case LogicalTypeId::TIMESTAMP_TZ: {
+                const timestamp_tz_t ts(iv);
+                if (!Timestamp::IsFinite(ts)) return false;
+                out_v = Value::TIMESTAMPTZ(ts);
+                return true;
+            }
+            case LogicalTypeId::TIMESTAMP_SEC: {
+                const timestamp_sec_t ts(iv);
+                out_v = Value::TIMESTAMPSEC(ts);
+                return true;
+            }
+            case LogicalTypeId::TIMESTAMP_MS: {
+                const timestamp_ms_t ts(iv);
+                out_v = Value::TIMESTAMPMS(ts);
+                return true;
+            }
+            case LogicalTypeId::TIMESTAMP_NS: {
+                const timestamp_ns_t ts(iv);
+                out_v = Value::TIMESTAMPNS(ts);
+                return true;
+            }
+            case LogicalTypeId::DECIMAL: {
+                const uint8_t w = DecimalType::GetWidth(lt);
+                const uint8_t s = DecimalType::GetScale(lt);
+                if (lt.InternalType() == PhysicalType::INT16) {
+                    out_v = Value::DECIMAL(static_cast<int16_t>(iv), w, s);
+                    return true;
+                }
+                if (lt.InternalType() == PhysicalType::INT32) {
+                    out_v = Value::DECIMAL(static_cast<int32_t>(iv), w, s);
+                    return true;
+                }
+                if (lt.InternalType() == PhysicalType::INT64) {
+                    out_v = Value::DECIMAL(iv, w, s);
+                    return true;
+                }
+                return false;
+            }
+            default:
+                return false;
+            }
+        };
+
+        std::unordered_map<idx_t, std::pair<Value, Value> > tz_minmax_cache;
+        const uint32_t num_rgs = tz->rg_count();
+        for (idx_t output = 0; output < values.size(); ++output) {
+            const auto aggregate_index = plan.aggregate_output_indices[output];
+            const auto &aggregate = plan.aggregates[aggregate_index];
+            if (aggregate.backend_spec.kind == TQEX_AGGREGATE_KIND_COUNT_STAR) {
+                values[output] = Value::BIGINT(NumericCast<int64_t>(row_count));
+                continue;
+            }
+            const auto col_src = NumericCast<idx_t>(aggregate.backend_spec.input_index);
+            auto cache_it = tz_minmax_cache.find(col_src);
+            if (cache_it == tz_minmax_cache.end()) {
+                const idx_t raw_cidx = plan.scan->column_ids[col_src].GetPrimaryIndex();
+                if (raw_cidx >= tz->num_cols()) {
+                    values.clear();
+                    return false;
+                }
+                const uint32_t cidx = static_cast<uint32_t>(raw_cidx);
+                const TzdbColSchema &sc = tz->col_schema(cidx);
+                if (sc.logical_type == TZDB_TYPE_VARCHAR || sc.logical_type == TZDB_TYPE_HUGEINT) {
+                    values.clear();
+                    return false;
+                }
+                const bool is_float = IsTzdbFixedFloating(sc.logical_type);
+                const bool is_unsigned = !is_float && !IsTzdbFixedSigned(sc.logical_type);
+                bool have_nonnull = false;
+                int64_t mn_i = 0LL, mx_i = 0LL;
+                uint64_t mn_u = 0ULL, mx_u = 0ULL;
+                double mn_f = 0.0, mx_f = 0.0;
+
+                for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
+                    const TzdbChunkDesc &cd = tz->chunk(cidx, rg);
+                    const TzdbRgZoneMap &zm = cd.zone_map;
+                    if (cd.row_count == 0u || cd.validity_mode == TZDB_VAL_ALL_NULL ||
+                        zm.null_count >= cd.row_count) {
+                        continue;
+                    }
+                    if (!zm.has_min_max) {
+                        values.clear();
+                        return false;
+                    }
+                    if (is_float) {
+                        if (!zm.is_floating || !std::isfinite(zm.min_f64) ||
+                            !std::isfinite(zm.max_f64) || zm.min_f64 > zm.max_f64) {
+                            values.clear();
+                            return false;
+                        }
+                        if (!have_nonnull) {
+                            mn_f = zm.min_f64;
+                            mx_f = zm.max_f64;
+                            have_nonnull = true;
+                        } else {
+                            if (zm.min_f64 < mn_f) mn_f = zm.min_f64;
+                            if (zm.max_f64 > mx_f) mx_f = zm.max_f64;
+                        }
+                    } else if (is_unsigned) {
+                        if (zm.is_floating || !zm.is_unsigned) {
+                            values.clear();
+                            return false;
+                        }
+                        uint64_t rmn = 0ULL, rmx = 0ULL;
+                        std::memcpy(&rmn, &zm.min_i64, 8u);
+                        std::memcpy(&rmx, &zm.max_i64, 8u);
+                        if (rmn > rmx) {
+                            values.clear();
+                            return false;
+                        }
+                        if (!have_nonnull) {
+                            mn_u = rmn;
+                            mx_u = rmx;
+                            have_nonnull = true;
+                        } else {
+                            if (rmn < mn_u) mn_u = rmn;
+                            if (rmx > mx_u) mx_u = rmx;
+                        }
+                    } else {
+                        if (zm.is_floating || zm.is_unsigned || zm.min_i64 > zm.max_i64) {
+                            values.clear();
+                            return false;
+                        }
+                        if (!have_nonnull) {
+                            mn_i = zm.min_i64;
+                            mx_i = zm.max_i64;
+                            have_nonnull = true;
+                        } else {
+                            if (zm.min_i64 < mn_i) mn_i = zm.min_i64;
+                            if (zm.max_i64 > mx_i) mx_i = zm.max_i64;
+                        }
+                    }
+                }
+
+                Value min_val(plan.scan->output_types[col_src]);
+                Value max_val(plan.scan->output_types[col_src]);
+                if (have_nonnull) {
+                    if (!make_tzdb_minmax_value(plan.scan->output_types[col_src], mn_i, mn_u, mn_f,
+                                                is_float, is_unsigned, min_val) ||
+                        !make_tzdb_minmax_value(plan.scan->output_types[col_src], mx_i, mx_u, mx_f,
+                                                is_float, is_unsigned, max_val)) {
+                        values.clear();
+                        return false;
+                    }
+                }
+                cache_it = tz_minmax_cache
+                               .emplace(col_src,
+                                        std::make_pair(std::move(min_val), std::move(max_val)))
+                               .first;
+            }
+            const Value &stat_value = (aggregate.backend_spec.kind == TQEX_AGGREGATE_KIND_MIN)
+                                          ? cache_it->second.first
+                                          : cache_it->second.second;
+            try {
+                values[output] = stat_value.IsNull()
+                                     ? Value(plan.types[output])
+                                     : stat_value.DefaultCastAs(plan.types[output]);
+            } catch (...) {
+                values.clear();
+                return false;
+            }
+        }
+        return true;
+    }
+
     std::unordered_map<idx_t, std::pair<Value, Value>> col_minmax_cache;
     for (idx_t output = 0; output < values.size(); ++output) {
         const auto aggregate_index = plan.aggregate_output_indices[output];
         const auto &aggregate = plan.aggregates[aggregate_index];
+        if (aggregate.backend_spec.kind == TQEX_AGGREGATE_KIND_COUNT_STAR) {
+            values[output] = Value::BIGINT(NumericCast<int64_t>(row_count));
+            continue;
+        }
         const auto col_src =
             NumericCast<idx_t>(aggregate.backend_spec.input_index);
         auto cache_it = col_minmax_cache.find(col_src);
@@ -371,6 +650,20 @@ bool ExactIntegralColumnDomain(
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     auto &table = bind.table.Cast<DuckTableEntry>();
+    if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(context, table)) {
+        TableZoneMapSummary summary;
+        if (!RowGroupPruner::ComputeTableZoneMapSummaryTzdb(
+                *tz, column_id.GetPrimaryIndex(), type, summary) ||
+            !summary.valid || !summary.has_minmax || !summary.can_have_no_null ||
+            summary.min_val > summary.max_val) {
+            reason = "STATS_NOT_EXACT_NUMERIC_DOMAIN";
+            return false;
+        }
+        nullable = summary.can_have_null ? 1 : 0;
+        minimum = summary.min_val;
+        maximum = summary.max_val;
+        return true;
+    }
     auto stats = table.GetStatistics(
         context, NumericCast<column_t>(column_id.GetPrimaryIndex()));
     if (!stats || !NumericStats::HasMinMax(*stats) ||
@@ -1564,7 +1857,7 @@ SourceResultType ExecuteFilteredScanPath(ExecutionContext &context, DataChunk &c
         state.filtered_output_offset = 0;
 
         auto &local_state = input.local_state.Cast<TqexExecutionLocalSourceState>();
-        auto &scan = *native_plan->scan;
+        const auto &scan = state.EffectivePrimaryScan(*native_plan->scan);
         DataChunk scan_chunk;
         scan_chunk.Initialize(context.client, scan.output_types);
         NativeScanMorsel morsel(*native_plan, state);

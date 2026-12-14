@@ -18,6 +18,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -38,6 +39,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -216,6 +218,7 @@ void *WarmFastGpuRuntime(const std::string &device) {
         char err[256] = {}; (void)probe(dev_idx, err, sizeof(err));
     }
     if (auto store = reinterpret_cast<const void *(*)()>(::dlsym(h, "tqex_gpu_column_store_v1"))) (void)store();
+    if (auto warmup = reinterpret_cast<int (*)()>(::dlsym(h, "tqex_gpu_store_warmup_runtime_v1"))) (void)warmup();
     return h;
 }
 
@@ -633,8 +636,44 @@ public:
         return out;
     }
 
+    static uint64_t CompanionTzdbSizeBytes(const std::string &db_path) {
+        if (db_path.empty() || db_path == ":memory:") return 0;
+        std::error_code ec;
+        const fs::path dbp(db_path);
+        const fs::path parent = dbp.has_parent_path() ? dbp.parent_path() : fs::path(".");
+        if (!fs::is_directory(parent, ec)) return 0;
+        const std::string stem = dbp.stem().string();
+        std::vector<fs::path> candidates;
+        candidates.push_back(parent / (stem + ".tzdb"));
+        candidates.push_back(fs::path(db_path + ".tzdb"));
+        const std::string prefix = stem + ".";
+        for (fs::directory_iterator it(parent, ec); !ec && it != fs::directory_iterator();
+             it.increment(ec)) {
+            const std::string fname = it->path().filename().string();
+            if (fname.size() > prefix.size() + 5 &&
+                fname.compare(0, prefix.size(), prefix) == 0 &&
+                fname.compare(fname.size() - 5, 5, ".tzdb") == 0) {
+                candidates.push_back(it->path());
+            }
+        }
+        std::set<std::pair<uint64_t, uint64_t>> seen;
+        uint64_t total = 0;
+        for (const fs::path &cand : candidates) {
+            struct stat st {};
+            if (::stat(cand.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            const std::pair<uint64_t, uint64_t> key(static_cast<uint64_t>(st.st_dev),
+                                                    static_cast<uint64_t>(st.st_ino));
+            if (seen.insert(key).second) {
+                total += static_cast<uint64_t>(st.st_size);
+            }
+        }
+        return total;
+    }
+
     uint64_t DataSizeBytes() {
         const uint64_t db_b = FileSizeOrZero(cfg_.db_path), pq_b = FileSizeOrZero(cfg_.parquet_path);
+        const uint64_t tzdb_b = CompanionTzdbSizeBytes(cfg_.db_path);
+        if (tzdb_b > 0) return db_b + tzdb_b;
         if (((ToLowerAscii(cfg_.storage_mode) == "parquet") || cfg_.zero_ingest_parquet) && pq_b > 0) return db_b + pq_b;
         if (pq_b > 0 && db_b > 0 && db_b < kViewCatalogSizeThreshold && IsViewCatalog()) return db_b + pq_b;
         return db_b;
@@ -745,6 +784,16 @@ private:
             }
             while (auto ch = ping->Fetch()) { (void)ch; }
         }
+        if (loaded_ext && cfg_.mode != "duckdb" && chosen_device != "cpu") {
+            try {
+                auto warm = primary->Query("SELECT tqex_warmup_runtime()");
+                if (warm && !warm->HasError()) {
+                    while (auto ch = warm->Fetch()) { (void)ch; }
+                }
+            } catch (...) {
+                // Best-effort GPU runtime pre-warm; never fail /health on CPU-only or older builds.
+            }
+        }
         extension_loaded_ = loaded_ext;
         { std::lock_guard<std::mutex> mlk(meta_mu_); active_device_ = chosen_device; }
         db_ = std::move(db);
@@ -832,12 +881,20 @@ bool SendAll(int fd, const char *data, size_t len) {
 
 void SendHttp(int fd, int code, const char *status, const char *ct, std::string_view body,
               std::string_view extra = "", bool keep_alive = false) {
-    std::string hdr = "HTTP/1.1 ";
+    constexpr size_t kInlineBodyLimit = 16384;
+    std::string hdr;
+    hdr.reserve(160 + extra.size() + (body.size() <= kInlineBodyLimit ? body.size() : 0));
+    hdr.append("HTTP/1.1 ");
     AppendInteger(hdr, code);
     hdr.append(" ").append(status).append("\r\nContent-Type: ").append(ct).append("\r\nContent-Length: ");
     AppendInteger(hdr, body.size());
     if (!extra.empty()) hdr.append(extra);
     hdr.append(keep_alive ? "\r\nConnection: keep-alive\r\n\r\n" : "\r\nConnection: close\r\n\r\n");
+    if (body.size() <= kInlineBodyLimit) {
+        if (!body.empty()) hdr.append(body);
+        (void)SendAll(fd, hdr.data(), hdr.size());
+        return;
+    }
     if (SendAll(fd, hdr.data(), hdr.size()) && !body.empty()) (void)SendAll(fd, body.data(), body.size());
 }
 
@@ -1107,8 +1164,10 @@ private:
             it != req.headers.end() && ToLowerAscii(it->second).find("application/json") != std::string::npos) {
             std::string perr;
             if (!ExtractSqlFromJson(req.body, sql, perr)) { SendJsonErr(fd, 400, "Bad Request", perr, keep_alive); return; }
-        } else sql = req.body;
-        sql = Trim(sql);
+            sql = Trim(sql);
+        } else {
+            sql = Trim(req.body);
+        }
         if (sql.empty()) { SendJsonErr(fd, 400, "Bad Request", "empty SQL query", keep_alive); return; }
 
         const std::string fmt = ToLowerAscii(QueryParam(req.query_string, "format"));
@@ -1123,7 +1182,7 @@ private:
         if (auto tit = req.headers.find("x-query-timeout-ms"); tit != req.headers.end()) {
             req_timeout_ms = ParseIntBounded(tit->second, 0, 0, 3600000);
         }
-        const QueryResult res = pool_.ExecuteQuery(sql, !want_tsv, trace, req_timeout_ms);
+        QueryResult res = pool_.ExecuteQuery(sql, !want_tsv, trace, req_timeout_ms);
         if (!res.ok) {
             const char *status_text = (res.http_status == 400) ? "Bad Request"
                                     : (res.http_status == 408) ? "Request Timeout"
@@ -1140,9 +1199,8 @@ private:
             std::fflush(stderr);
         }
         if (want_tsv) {
-            std::string b = res.tsv_output;
-            if (!b.empty() && b.back() != '\n') b.push_back('\n');
-            SendHttp(fd, 200, "OK", "text/tab-separated-values; charset=utf-8", b, extra, keep_alive);
+            if (!res.tsv_output.empty() && res.tsv_output.back() != '\n') res.tsv_output.push_back('\n');
+            SendHttp(fd, 200, "OK", "text/tab-separated-values; charset=utf-8", res.tsv_output, extra, keep_alive);
             return;
         }
         std::string jb;

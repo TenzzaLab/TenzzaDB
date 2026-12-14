@@ -53,6 +53,10 @@ struct FastScanSingletonState {
     string warm_error;
     std::atomic<const tqex_gpu_store::GpuColumnStoreAPI *> cached_store_api {nullptr};
     bool store_api_resolved = false;
+    void *tzdb_fallback_handle = nullptr;
+    TqexTzdbCodecAPI tzdb_api;
+    std::atomic<const TqexTzdbCodecAPI *> cached_tzdb_api {nullptr};
+    std::atomic<bool> tzdb_api_resolved {false};
 };
 
 FastScanSingletonState &GetFastScanSingleton() {
@@ -331,6 +335,83 @@ const tqex_gpu_store::GpuColumnStoreAPI *NativeAggregateBackend::FastGpuColumnSt
         ws.store_api_resolved = true;
     }
     return ws.cached_store_api.load(std::memory_order_acquire);
+#else
+    return nullptr;
+#endif
+}
+
+const TqexTzdbCodecAPI *NativeAggregateBackend::TzdbCodecAPI() {
+#if defined(__linux__)
+    auto &ws = GetFastScanSingleton();
+    if (ws.tzdb_api_resolved.load(std::memory_order_acquire)) {
+        return ws.cached_tzdb_api.load(std::memory_order_relaxed);
+    }
+    {
+        string warm_err;
+        (void)WarmFastScan(0, warm_err);
+    }
+    std::lock_guard<std::mutex> guard(ws.lock);
+    if (ws.tzdb_api_resolved.load(std::memory_order_relaxed)) {
+        return ws.cached_tzdb_api.load(std::memory_order_relaxed);
+    }
+    void *h = ws.handle;
+    if (!h) {
+        const char *explicit_fast = std::getenv("TQEX_ROCM_FAST_LIBRARY");
+        if (explicit_fast && explicit_fast[0]) {
+            h = dlopen(explicit_fast, RTLD_LAZY | RTLD_LOCAL);
+            if (h) {
+                ws.tzdb_fallback_handle = h;
+            }
+        }
+        if (!h) {
+            const vector<string> candidates = BackendCandidates();
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                string fast_path;
+                if (!DeriveFastLibraryPath(candidates[i], fast_path)) {
+                    continue;
+                }
+                void *loaded = dlopen(fast_path.c_str(), RTLD_LAZY | RTLD_LOCAL);
+                if (loaded) {
+                    ws.tzdb_fallback_handle = loaded;
+                    h = loaded;
+                    break;
+                }
+            }
+        }
+    }
+
+    ws.tzdb_api = TqexTzdbCodecAPI();
+    if (h) {
+        ws.tzdb_api.encode_fixed_batch =
+            LoadSymbol<TqexTzdbCodecAPI::EncodeFixedBatchFn>(h, "tqex_gpu_tzdb_encode_fixed_batch_v1");
+        ws.tzdb_api.encode_varchar_rg =
+            LoadSymbol<TqexTzdbCodecAPI::EncodeVarcharRgFn>(h, "tqex_gpu_tzdb_encode_varchar_rg_v1");
+        ws.tzdb_api.decode_fixed_batch =
+            LoadSymbol<TqexTzdbCodecAPI::DecodeFixedBatchFn>(h, "tqex_gpu_tzdb_decode_fixed_batch_v1");
+        ws.tzdb_api.decode_varchar_batch =
+            LoadSymbol<TqexTzdbCodecAPI::DecodeVarcharBatchFn>(h, "tqex_gpu_tzdb_decode_varchar_batch_v1");
+        ws.tzdb_api.compress_outer_blob =
+            LoadSymbol<TqexTzdbCodecAPI::CompressOuterBlobFn>(h, "tqex_gpu_tzdb_compress_outer_blob_v1");
+        ws.tzdb_api.cpu_block_decompress =
+            LoadSymbol<TqexTzdbCodecAPI::CpuBlockDecompressFn>(h, "tqex_cpu_block_decompress_v1");
+        ws.tzdb_api.cpu_decompress_outer =
+            LoadSymbol<TqexTzdbCodecAPI::CpuDecompressOuterFn>(h, "tqex_cpu_tzdb_decompress_outer_v1");
+        ws.tzdb_api.cpu_decode_fixed_chunk =
+            LoadSymbol<TqexTzdbCodecAPI::CpuDecodeFixedChunkFn>(h, "tqex_cpu_tzdb_decode_fixed_chunk_v1");
+        ws.tzdb_api.cpu_decode_varchar_chunk =
+            LoadSymbol<TqexTzdbCodecAPI::CpuDecodeVarcharChunkFn>(h, "tqex_cpu_tzdb_decode_varchar_chunk_v1");
+    }
+
+    const bool any_resolved =
+        ws.tzdb_api.encode_fixed_batch != nullptr || ws.tzdb_api.encode_varchar_rg != nullptr ||
+        ws.tzdb_api.decode_fixed_batch != nullptr || ws.tzdb_api.decode_varchar_batch != nullptr ||
+        ws.tzdb_api.compress_outer_blob != nullptr || ws.tzdb_api.cpu_block_decompress != nullptr ||
+        ws.tzdb_api.cpu_decompress_outer != nullptr || ws.tzdb_api.cpu_decode_fixed_chunk != nullptr ||
+        ws.tzdb_api.cpu_decode_varchar_chunk != nullptr;
+
+    ws.cached_tzdb_api.store(any_resolved ? &ws.tzdb_api : nullptr, std::memory_order_relaxed);
+    ws.tzdb_api_resolved.store(true, std::memory_order_release);
+    return ws.cached_tzdb_api.load(std::memory_order_relaxed);
 #else
     return nullptr;
 #endif

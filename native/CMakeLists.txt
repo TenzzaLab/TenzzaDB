@@ -97,6 +97,9 @@ if(TQEX_ROCM_STRING_KERNELS)
     if(_tqex_mod_shared_gpu_sources)
         list(APPEND _tqex_shared_legacy_gpu_sources ${_tqex_mod_shared_gpu_sources})
     endif()
+    list(APPEND _tqex_shared_legacy_gpu_sources
+        runtime/gpu_codec.hip
+        src/tqex_gpu_tzdb_codec.hip)
 
     if(_tqex_gpu_is_rocm)
         set(_tqex_tl_generated_src src/tqex_tl_tcr_generated_hip.hip)

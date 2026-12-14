@@ -2,6 +2,7 @@
 #include "tqex/execution/prepared_multi_distinct_window_sql.hpp"
 #include "tqex/native_aggregate_backend.hpp"
 #include "tqex/native_plan.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/storage/data_table.hpp"
@@ -117,7 +118,7 @@ bool TryPreparePreparedMultiDistinctWindow(const NativePlan &plan, const NativeP
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     if (!bind.table.IsDuckTable() || bind.table.deleted ||
         !bind.table.ParentCatalog().GetAttached().IsReadOnly() || !bind.table.GetStorage().IsRoot() ||
-        rows != NumericCast<int64_t>(bind.table.GetStorage().GetTotalRows())) {
+        rows != NumericCast<int64_t>(TqexGetTableTotalRows(bind.table))) {
         error = "PREPARED_MULTI_DISTINCT_INCOMPLETE_INPUT"; return false;
     }
     auto spec = shape.spec; spec.max_input_rows = rows;

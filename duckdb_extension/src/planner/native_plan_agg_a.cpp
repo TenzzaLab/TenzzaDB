@@ -1311,7 +1311,7 @@ NativePlanCandidate LowerGroupedTopNScan(const LogicalOperator &root) {
     }
     auto &scan_bind_data = get.bind_data->Cast<TableScanBindData>();
     const auto total_rows = NumericCast<int64_t>(
-        scan_bind_data.table.GetStorage().GetTotalRows());
+        TqexGetTableTotalRows(scan_bind_data.table));
     const auto grouped_max_groups = NativeGroupedMaxGroups();
     if (total_rows > grouped_max_groups) {
         return UnsupportedExpression(

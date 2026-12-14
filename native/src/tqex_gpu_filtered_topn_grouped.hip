@@ -1528,8 +1528,54 @@ __device__ __forceinline__ bool EvalCasePredValDev(int64_t v, int32_t op, int64_
     }
 }
 
+__device__ __forceinline__ VarcharNativeRowSpan ReadFlexStrRowWithHintDev(
+    const FlexStrColDev &col, uint64_t row_id, uint32_t &seg_hint,
+    const uint64_t *&sym_out, const uint8_t *&slen_out) {
+    sym_out = nullptr;
+    slen_out = nullptr;
+    if (col.kind == 1) {
+        const VNativeColView &v = col.vn;
+        uint32_t si = seg_hint;
+        if (si < v.num_segs) {
+            const uint64_t rs = v.d_segs[si].row_start;
+            const uint64_t re = rs + static_cast<uint64_t>(v.d_segs[si].row_count);
+            if (row_id >= rs && row_id < re) {
+                return ReadVNativeSegRowDev(v, si, static_cast<uint32_t>(row_id - rs), sym_out,
+                                            slen_out);
+            }
+            if (row_id >= re) {
+                while (si + 1u < v.num_segs) {
+                    ++si;
+                    const uint64_t nrs = v.d_segs[si].row_start;
+                    const uint64_t nre = nrs + static_cast<uint64_t>(v.d_segs[si].row_count);
+                    if (row_id < nre) {
+                        seg_hint = si;
+                        if (row_id >= nrs) {
+                            return ReadVNativeSegRowDev(v, si, static_cast<uint32_t>(row_id - nrs),
+                                                        sym_out, slen_out);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        uint32_t r_in_seg = 0u;
+        const uint32_t found = FindVNativeSegDev(v, row_id, r_in_seg);
+        if (found == 0xFFFFFFFFu) {
+            VarcharNativeRowSpan nul{};
+            nul.is_null = 1u;
+            return nul;
+        }
+        seg_hint = found;
+        return ReadVNativeSegRowDev(v, found, r_in_seg, sym_out, slen_out);
+    }
+    return ReadFlexStrRowDev(col, row_id, sym_out, slen_out);
+}
+
 __device__ __forceinline__ bool EvalFlexTopNRowFilter(const FlexTopNFilterPack &f, uint32_t rid,
-                                                      const uint64_t *sm_like_mask) {
+                                                      const uint64_t *sm_like_mask,
+                                                      uint32_t &ne_seg_hint,
+                                                      uint32_t &like_seg_hint) {
     for (uint32_t p = 0u; p < f.num_preds; ++p) {
         const DevFixedPredParam &pr = f.preds[p];
         if (pr.d_valid && !pr.d_valid[rid]) return false;
@@ -1539,18 +1585,27 @@ __device__ __forceinline__ bool EvalFlexTopNRowFilter(const FlexTopNFilterPack &
     if (f.ne_col.kind != 0) {
         const uint64_t *sym = nullptr;
         const uint8_t *slen = nullptr;
-        const VarcharNativeRowSpan sp = ReadFlexStrRowDev(f.ne_col, rid, sym, slen);
+        const VarcharNativeRowSpan sp =
+            ReadFlexStrRowWithHintDev(f.ne_col, rid, ne_seg_hint, sym, slen);
         if (sp.is_null || sp.len == 0u) return false;
     }
     if (f.like_col.kind != 0) {
         const uint64_t *sym = nullptr;
         const uint8_t *slen = nullptr;
-        const VarcharNativeRowSpan sp = ReadFlexStrRowDev(f.like_col, rid, sym, slen);
+        const VarcharNativeRowSpan sp =
+            ReadFlexStrRowWithHintDev(f.like_col, rid, like_seg_hint, sym, slen);
         if (!VNativeSpanContainsDev(sp, sym, slen, sm_like_mask, f.like_len, f.like_negate)) {
             return false;
         }
     }
     return true;
+}
+
+__device__ __forceinline__ bool EvalFlexTopNRowFilter(const FlexTopNFilterPack &f, uint32_t rid,
+                                                      const uint64_t *sm_like_mask) {
+    uint32_t ne_hint = 0xFFFFFFFFu;
+    uint32_t like_hint = 0xFFFFFFFFu;
+    return EvalFlexTopNRowFilter(f, rid, sm_like_mask, ne_hint, like_hint);
 }
 
 __device__ __forceinline__ uint64_t OrdKeyToU64(int64_t v, int32_t desc) {
@@ -1559,22 +1614,47 @@ __device__ __forceinline__ uint64_t OrdKeyToU64(int64_t v, int32_t desc) {
 }
 
 __global__ void FlexTopNWaveCollectKernel(const uint32_t *__restrict__ active_blks,
-                                          uint32_t num_blks, uint64_t row_count,
+                                          uint32_t num_blks, uint32_t sub_shift,
+                                          uint64_t row_count,
                                           FlexTopNFilterPack filt, DevFixedColView ord0,
                                           int32_t desc0, int32_t has_ord1_fixed,
                                           DevFixedColView ord1, int32_t has_cut, uint64_t cut_u,
                                           FlexTopNRowCand *__restrict__ out_cands,
                                           uint32_t max_cands, uint32_t *__restrict__ out_cnt) {
     __shared__ uint64_t sm_like[256];
+    __shared__ uint32_t s_ne_seg0;
+    __shared__ uint32_t s_like_seg0;
     if (filt.like_col.kind != 0 && filt.like_mask) {
         sm_like[threadIdx.x] = filt.like_mask[threadIdx.x];
     }
     __syncthreads();
 
-    for (uint32_t bi = blockIdx.x; bi < num_blks; bi += gridDim.x) {
-        const uint64_t b0 = static_cast<uint64_t>(active_blks[bi]) * 65536ULL;
-        const uint64_t b1 = (b0 + 65536ULL < row_count) ? (b0 + 65536ULL) : row_count;
-        for (uint64_t r = b0 + threadIdx.x; r < b1; r += 256ULL) {
+    const uint32_t sub_per_blk = 1u << sub_shift;
+    const uint32_t sub_mask = sub_per_blk - 1u;
+    const uint64_t sub_rows = 65536ULL >> sub_shift;
+    const uint32_t total_subs = num_blks << sub_shift;
+
+    for (uint32_t sub_id = blockIdx.x; sub_id < total_subs; sub_id += gridDim.x) {
+        const uint32_t bi = sub_id >> sub_shift;
+        const uint32_t si = sub_id & sub_mask;
+        const uint64_t s0 =
+            static_cast<uint64_t>(active_blks[bi]) * 65536ULL + static_cast<uint64_t>(si) * sub_rows;
+        if (s0 >= row_count) continue;
+        const uint64_t s1 = (s0 + sub_rows < row_count) ? (s0 + sub_rows) : row_count;
+
+        if (threadIdx.x == 0u) {
+            uint32_t dummy = 0u;
+            s_ne_seg0 = (filt.ne_col.kind == 1) ? FindVNativeSegDev(filt.ne_col.vn, s0, dummy)
+                                                : 0xFFFFFFFFu;
+            s_like_seg0 = (filt.like_col.kind == 1)
+                              ? FindVNativeSegDev(filt.like_col.vn, s0, dummy)
+                              : 0xFFFFFFFFu;
+        }
+        __syncthreads();
+
+        uint32_t ne_seg_hint = s_ne_seg0;
+        uint32_t like_seg_hint = s_like_seg0;
+        for (uint64_t r = s0 + threadIdx.x; r < s1; r += 256ULL) {
             const uint32_t rid = static_cast<uint32_t>(r);
             uint8_t v0 = 0u;
             int64_t k0 = 0LL;
@@ -1584,7 +1664,7 @@ __global__ void FlexTopNWaveCollectKernel(const uint32_t *__restrict__ active_bl
                 k0 = ReadFixedValDev(ord0.d_data, ord0.width, r);
                 if (OrdKeyToU64(k0, desc0) > cut_u) continue;
             }
-            if (!EvalFlexTopNRowFilter(filt, rid, sm_like)) continue;
+            if (!EvalFlexTopNRowFilter(filt, rid, sm_like, ne_seg_hint, like_seg_hint)) continue;
             if (!has_cut) {
                 v0 = (!ord0.d_valid || ord0.d_valid[rid] != 0u) ? 1u : 0u;
                 k0 = v0 ? ReadFixedValDev(ord0.d_data, ord0.width, r) : 0LL;
@@ -1600,6 +1680,7 @@ __global__ void FlexTopNWaveCollectKernel(const uint32_t *__restrict__ active_bl
                 out_cands[pos] = {k0, k1, rid, v0, v1, {0, 0}};
             }
         }
+        __syncthreads();
     }
 }
 
@@ -1630,7 +1711,9 @@ __global__ void FlexTopNCopyBytesKernel(FlexStrColDev col, const uint32_t *__res
 
 static bool FetchTopNFlexStrings(const FlexStrColDev &col, const std::vector<uint32_t> &rids,
                                  hipStream_t stream, std::vector<std::vector<uint8_t>> &out_strs,
-                                 std::vector<uint8_t> &out_nulls) {
+                                 std::vector<uint8_t> &out_nulls,
+                                 uint8_t *scratch_dev = nullptr, size_t scratch_cap = 0u,
+                                 uint8_t *h_meta = nullptr, size_t h_meta_cap = 0u) {
     const uint32_t n = static_cast<uint32_t>(rids.size());
     out_strs.assign(n, {});
     out_nulls.assign(n, 0u);
@@ -1642,31 +1725,63 @@ static bool FetchTopNFlexStrings(const FlexStrColDev &col, const std::vector<uin
         }
     };
     const size_t meta_sz =
-        Align256(size_t(n) * sizeof(uint32_t)) * 3u + Align256(size_t(n));
+        Align256(size_t(n) * sizeof(uint32_t)) * 3u + Align256(size_t(n)) + 256u;
     LocalDev mbuf;
-    if (hipMalloc(&mbuf.ptr, meta_sz) != hipSuccess) {
-        (void)hipGetLastError();
-        return false;
+    uint8_t *mbase = nullptr;
+    size_t mavail = 0u;
+    if (scratch_dev != nullptr && scratch_cap >= meta_sz) {
+        mbase = scratch_dev;
+        mavail = scratch_cap;
+    } else {
+        if (hipMalloc(&mbuf.ptr, meta_sz) != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
+        }
+        mbase = static_cast<uint8_t *>(mbuf.ptr);
+        mavail = meta_sz;
     }
-    BumpAlloc ba(static_cast<uint8_t *>(mbuf.ptr), meta_sz);
+    BumpAlloc ba(mbase, mavail);
     uint32_t *d_rids = ba.Alloc<uint32_t>(n);
     uint32_t *d_lens = ba.Alloc<uint32_t>(n);
     uint32_t *d_offs = ba.Alloc<uint32_t>(n);
     uint8_t *d_nulls = ba.Alloc<uint8_t>(n);
     if (!d_rids || !d_lens || !d_offs || !d_nulls) return false;
-    if (hipMemcpyAsync(d_rids, rids.data(), size_t(n) * sizeof(uint32_t), hipMemcpyHostToDevice,
-                       stream) != hipSuccess) {
+
+    const size_t rids_bytes = size_t(n) * sizeof(uint32_t);
+    const size_t nulls_bytes = size_t(n);
+    const bool use_pinned_meta =
+        (h_meta != nullptr && h_meta_cap >= Align256(rids_bytes) + Align256(nulls_bytes));
+    if (use_pinned_meta) {
+        std::memcpy(h_meta, rids.data(), rids_bytes);
+        if (hipMemcpyAsync(d_rids, h_meta, rids_bytes, hipMemcpyHostToDevice, stream) !=
+            hipSuccess) {
+            return false;
+        }
+    } else if (hipMemcpyAsync(d_rids, rids.data(), rids_bytes, hipMemcpyHostToDevice, stream) !=
+               hipSuccess) {
         return false;
     }
     const unsigned blks = (n + 255u) / 256u;
     FlexTopNMeasureLensKernel<<<blks, 256, 0, stream>>>(col, d_rids, n, d_lens, d_nulls);
     std::vector<uint32_t> h_lens(n, 0u);
-    if (hipGetLastError() != hipSuccess ||
-        hipMemcpyAsync(h_lens.data(), d_lens, size_t(n) * sizeof(uint32_t), hipMemcpyDeviceToHost,
-                       stream) != hipSuccess ||
-        hipMemcpyAsync(out_nulls.data(), d_nulls, size_t(n), hipMemcpyDeviceToHost, stream) !=
-            hipSuccess ||
-        hipStreamSynchronize(stream) != hipSuccess) {
+    if (use_pinned_meta) {
+        uint8_t *h_nulls_p = h_meta + Align256(rids_bytes);
+        if (hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(h_meta, d_lens, rids_bytes, hipMemcpyDeviceToHost, stream) !=
+                hipSuccess ||
+            hipMemcpyAsync(h_nulls_p, d_nulls, nulls_bytes, hipMemcpyDeviceToHost, stream) !=
+                hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess) {
+            return false;
+        }
+        std::memcpy(h_lens.data(), h_meta, rids_bytes);
+        std::memcpy(out_nulls.data(), h_nulls_p, nulls_bytes);
+    } else if (hipGetLastError() != hipSuccess ||
+               hipMemcpyAsync(h_lens.data(), d_lens, rids_bytes, hipMemcpyDeviceToHost, stream) !=
+                   hipSuccess ||
+               hipMemcpyAsync(out_nulls.data(), d_nulls, nulls_bytes, hipMemcpyDeviceToHost,
+                              stream) != hipSuccess ||
+               hipStreamSynchronize(stream) != hipSuccess) {
         return false;
     }
     std::vector<uint32_t> h_offs(n, 0u);
@@ -1678,26 +1793,49 @@ static bool FetchTopNFlexStrings(const FlexStrColDev &col, const std::vector<uin
     if (tot > (1ULL << 30)) return false;
     if (tot == 0ULL) return true;
     LocalDev pbuf;
-    if (hipMalloc(&pbuf.ptr, static_cast<size_t>(tot)) != hipSuccess) {
-        (void)hipGetLastError();
+    uint8_t *d_pay = ba.Alloc<uint8_t>(static_cast<size_t>(tot));
+    if (!d_pay) {
+        if (hipMalloc(&pbuf.ptr, static_cast<size_t>(tot)) != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
+        }
+        d_pay = static_cast<uint8_t *>(pbuf.ptr);
+    }
+    if (use_pinned_meta) {
+        std::memcpy(h_meta, h_offs.data(), rids_bytes);
+        if (hipMemcpyAsync(d_offs, h_meta, rids_bytes, hipMemcpyHostToDevice, stream) !=
+            hipSuccess) {
+            return false;
+        }
+    } else if (hipMemcpyAsync(d_offs, h_offs.data(), rids_bytes, hipMemcpyHostToDevice, stream) !=
+               hipSuccess) {
         return false;
     }
-    if (hipMemcpyAsync(d_offs, h_offs.data(), size_t(n) * sizeof(uint32_t), hipMemcpyHostToDevice,
-                       stream) != hipSuccess) {
-        return false;
-    }
-    FlexTopNCopyBytesKernel<<<blks, 256, 0, stream>>>(
-        col, d_rids, d_offs, n, static_cast<uint8_t *>(pbuf.ptr));
-    std::vector<uint8_t> h_flat(static_cast<size_t>(tot));
-    if (hipGetLastError() != hipSuccess ||
-        hipMemcpyAsync(h_flat.data(), pbuf.ptr, static_cast<size_t>(tot), hipMemcpyDeviceToHost,
-                       stream) != hipSuccess ||
-        hipStreamSynchronize(stream) != hipSuccess) {
-        return false;
+    FlexTopNCopyBytesKernel<<<blks, 256, 0, stream>>>(col, d_rids, d_offs, n, d_pay);
+    const bool use_pinned_pay = (h_meta != nullptr && static_cast<size_t>(tot) <= h_meta_cap);
+    std::vector<uint8_t> h_flat;
+    const uint8_t *src_flat = nullptr;
+    if (use_pinned_pay) {
+        if (hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(h_meta, d_pay, static_cast<size_t>(tot), hipMemcpyDeviceToHost,
+                           stream) != hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess) {
+            return false;
+        }
+        src_flat = h_meta;
+    } else {
+        h_flat.resize(static_cast<size_t>(tot));
+        if (hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(h_flat.data(), d_pay, static_cast<size_t>(tot), hipMemcpyDeviceToHost,
+                           stream) != hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess) {
+            return false;
+        }
+        src_flat = h_flat.data();
     }
     for (uint32_t i = 0u; i < n; ++i) {
         if (!out_nulls[i] && h_lens[i] > 0u) {
-            out_strs[i].assign(h_flat.begin() + h_offs[i], h_flat.begin() + h_offs[i] + h_lens[i]);
+            out_strs[i].assign(src_flat + h_offs[i], src_flat + h_offs[i] + h_lens[i]);
         }
     }
     return true;
@@ -1818,41 +1956,69 @@ static int RunFilteredTopNFixedPrimaryFlex(
     uint64_t cut_u = UINT64_MAX;
     const uint32_t nblks = static_cast<uint32_t>(sorted_blks.size());
     uint32_t pos_b = 0u;
-    uint32_t wave_sz = 16u;
+    uint32_t wave_sz = 256u;
+    uint32_t no_cut_take_b = 1u;
 
     while (pos_b < nblks) {
         if (has_cut && have_zm && ordered[pos_b].has_mm && ordered[pos_b].best_u > cut_u) {
             // Strict '>' guarantees 100% tie-safety across secondary ORDER BY keys.
             break;
         }
-        // Before cut_u is established, scan 1 block (<= 65,536 rows <= kMaxFlexTopNCands)
-        // so wave 0 can never overflow d_cands even on high-selectivity filters.
-        const uint32_t take_b = has_cut ? std::min<uint32_t>(wave_sz, nblks - pos_b) : 1u;
+        uint32_t take_b = 1u;
+        if (has_cut) {
+            uint32_t limit_b = nblks;
+            if (have_zm) {
+                limit_b = pos_b;
+                while (limit_b < nblks &&
+                       (!ordered[limit_b].has_mm || ordered[limit_b].best_u <= cut_u)) {
+                    ++limit_b;
+                }
+            }
+            const uint32_t rem = limit_b - pos_b;
+            take_b = std::min<uint32_t>(rem, wave_sz);
+            if (take_b == 0u) break;
+        } else {
+            take_b = std::min<uint32_t>(no_cut_take_b, nblks - pos_b);
+        }
+        // Split each 64K block into fine sub-tiles (64..8 per block) so even take_b=1 saturates
+        // modern multi-CU GPUs and keeps each sub-tile within 1-2 VARCHAR segments.
+        const uint32_t sub_shift =
+            (take_b <= 8u) ? 6u : ((take_b <= 32u) ? 5u : ((take_b <= 128u) ? 4u : 3u));
         if (hipMemsetAsync(d_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
-        const unsigned grid = std::min<unsigned>(take_b * 4u, 4096u);
+        const unsigned grid = std::min<unsigned>(take_b << sub_shift, 4096u);
         FlexTopNWaveCollectKernel<<<grid, 256, 0, stream>>>(
-            d_blks + pos_b, take_b, spec->row_count, filt, ord0_v, desc0, has_ord1_fixed, ord1_v,
-            has_cut ? 1 : 0, cut_u, d_cands, kMaxFlexTopNCands, d_cnt);
-        uint32_t got = 0u;
+            d_blks + pos_b, take_b, sub_shift, spec->row_count, filt, ord0_v, desc0,
+            has_ord1_fixed, ord1_v, has_cut ? 1 : 0, cut_u, d_cands, kMaxFlexTopNCands, d_cnt);
+        uint32_t *h_got = reinterpret_cast<uint32_t *>(sc.h_meta());
         if (hipGetLastError() != hipSuccess ||
-            hipMemcpyAsync(&got, d_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
+            hipMemcpyAsync(h_got, d_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
                 hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess) {
             return -1;
         }
+        const uint32_t got = *h_got;
         if (got > kMaxFlexTopNCands) {
             if (take_b > 1u) {
                 wave_sz = 1u;
+                no_cut_take_b = 1u;
                 continue;
             }
             return 1;
         }
         if (got > 0u) {
             const size_t prev = accum.size();
+            const size_t copy_bytes = size_t(got) * sizeof(FlexTopNRowCand);
             accum.resize(prev + got);
-            if (hipMemcpyAsync(accum.data() + prev, d_cands, size_t(got) * sizeof(FlexTopNRowCand),
-                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                hipStreamSynchronize(stream) != hipSuccess) {
+            if (sc.h_meta() && copy_bytes <= sc.h_meta_cap()) {
+                if (hipMemcpyAsync(sc.h_meta(), d_cands, copy_bytes, hipMemcpyDeviceToHost,
+                                   stream) != hipSuccess ||
+                    hipStreamSynchronize(stream) != hipSuccess) {
+                    return -1;
+                }
+                std::memcpy(accum.data() + prev, sc.h_meta(), copy_bytes);
+            } else if (hipMemcpyAsync(accum.data() + prev, d_cands, copy_bytes,
+                                      hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                       hipStreamSynchronize(stream) != hipSuccess) {
                 return -1;
             }
             for (uint32_t i = 0u; i < got; ++i) {
@@ -1880,7 +2046,11 @@ static int RunFilteredTopNFixedPrimaryFlex(
             }
         }
         pos_b += take_b;
-        if (wave_sz < 512u) wave_sz <<= 1u;
+        if (!has_cut) {
+            if (got < 4096u && no_cut_take_b < 16u) no_cut_take_b <<= 1u;
+        } else if (wave_sz < 512u) {
+            wave_sz <<= 1u;
+        }
     }
 
     if (accum.empty()) {
@@ -1896,7 +2066,10 @@ static int RunFilteredTopNFixedPrimaryFlex(
         for (size_t i = 0u; i < accum.size(); ++i) rids[i] = accum[i].row_id;
         std::vector<std::vector<uint8_t>> s1_strs;
         std::vector<uint8_t> s1_nulls;
-        if (!FetchTopNFlexStrings(s1_dev, rids, stream, s1_strs, s1_nulls)) return -1;
+        if (!FetchTopNFlexStrings(s1_dev, rids, stream, s1_strs, s1_nulls, sc.d_base(),
+                                  sc.d_cap(), sc.h_meta(), sc.h_meta_cap())) {
+            return -1;
+        }
         std::vector<uint32_t> idx(accum.size());
         for (size_t i = 0u; i < accum.size(); ++i) idx[i] = static_cast<uint32_t>(i);
         std::sort(idx.begin(), idx.end(), [&](uint32_t ia, uint32_t ib) {
@@ -1922,7 +2095,10 @@ static int RunFilteredTopNFixedPrimaryFlex(
             if (em_dev.kind == 0) return 1;
             std::vector<std::vector<uint8_t>> estrs;
             std::vector<uint8_t> enulls;
-            if (!FetchTopNFlexStrings(em_dev, win_rids, stream, estrs, enulls)) return -1;
+            if (!FetchTopNFlexStrings(em_dev, win_rids, stream, estrs, enulls, sc.d_base(),
+                                      sc.d_cap(), sc.h_meta(), sc.h_meta_cap())) {
+                return -1;
+            }
             for (uint32_t i = 0u; i < take; ++i) {
                 const uint8_t *p = (!enulls[i] && !estrs[i].empty()) ? estrs[i].data() : nullptr;
                 const uint32_t l = enulls[i] ? 0u : static_cast<uint32_t>(estrs[i].size());
@@ -1953,7 +2129,10 @@ static int RunFilteredTopNFixedPrimaryFlex(
         if (em_dev.kind == 0) return 1;
         std::vector<std::vector<uint8_t>> estrs;
         std::vector<uint8_t> enulls;
-        if (!FetchTopNFlexStrings(em_dev, win_rids, stream, estrs, enulls)) return -1;
+        if (!FetchTopNFlexStrings(em_dev, win_rids, stream, estrs, enulls, sc.d_base(),
+                                  sc.d_cap(), sc.h_meta(), sc.h_meta_cap())) {
+            return -1;
+        }
         for (uint32_t i = 0u; i < take; ++i) {
             const uint8_t *p = (!enulls[i] && !estrs[i].empty()) ? estrs[i].data() : nullptr;
             const uint32_t l = enulls[i] ? 0u : static_cast<uint32_t>(estrs[i].size());

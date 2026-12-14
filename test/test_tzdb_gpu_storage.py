@@ -1,0 +1,569 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Wave 2 end-to-end verification for Tenzza Native .tzdb GPU columnar storage,
+GPU cascaded compression (LZ4_RAW / RANS_32 / LZ4_RANS / Sorted Front-Coding Dict),
+runtime pre-warm, durable append, companion discovery, and CPU fallback rewrite.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from pathlib import Path
+
+import duckdb
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from benchmarks.clickbench.verify_oracle import compare_query_results  # noqa: E402
+import tqex  # noqa: E402
+
+
+def _detect_gpu_device() -> str | None:
+    raw = os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "").strip().lower()
+    if raw == "cpu":
+        return None
+    if raw:
+        m = re.fullmatch(r"(?:cuda|rocm|hip):(\d+)", raw)
+        if m:
+            return f"cuda:{m.group(1)}"
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            return "cuda:0"
+    except Exception:
+        pass
+    for dev in ("/dev/kfd", "/dev/nvidiactl"):
+        if os.path.exists(dev):
+            return "cuda:0"
+    return None
+
+
+DUCKDB_BUILD_THREADS = 4
+
+
+def _build_synthetic_source_db(db_path: Path, n_rows: int = 260_000) -> None:
+    """Create a diverse non-benchmark synthetic DuckDB reference table."""
+    con = duckdb.connect(str(db_path), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        con.execute(
+            """
+            CREATE TABLE events (
+                id BIGINT NOT NULL,
+                tenant_id INTEGER NOT NULL,
+                device_kind SMALLINT NOT NULL,
+                flag TINYINT NOT NULL,
+                ev_date DATE NOT NULL,
+                ev_ts TIMESTAMP NOT NULL,
+                metric DOUBLE NOT NULL,
+                nullable_val INTEGER,
+                const_str VARCHAR NOT NULL,
+                category VARCHAR NOT NULL,
+                endpoint VARCHAR NOT NULL,
+                referrer VARCHAR NOT NULL,
+                note VARCHAR
+            )
+            """
+        )
+        con.execute(
+            f"""
+            INSERT INTO events
+            SELECT
+                i AS id,
+                CAST((i // 1000) % 64 AS INTEGER) AS tenant_id,
+                CAST(i % 12 AS SMALLINT) AS device_kind,
+                CAST(CASE WHEN i % 17 = 0 THEN 1 ELSE 0 END AS TINYINT) AS flag,
+                DATE '2024-01-01' + CAST((i // 8000) % 45 AS INTEGER) AS ev_date,
+                TIMESTAMP '2024-01-01 00:00:00' + INTERVAL (i * 3) SECOND AS ev_ts,
+                CAST((i % 997) * 0.25 AS DOUBLE) AS metric,
+                CASE WHEN i % 11 = 0 THEN NULL ELSE CAST(i % 5000 AS INTEGER) END AS nullable_val,
+                'constant-label' AS const_str,
+                CASE WHEN i % 5 = 0 THEN '' ELSE 'cat-' || CAST(i % 40 AS VARCHAR) END AS category,
+                'https://svc' || CAST(i % 25 AS VARCHAR) || '.example.org/api/v' || CAST(i % 4 AS VARCHAR)
+                    || '/item/' || CAST(i % 3000 AS VARCHAR)
+                    || CASE WHEN i % 19 = 0 THEN '?q=needle&tag=alpha' ELSE '?q=other' END AS endpoint,
+                CASE
+                    WHEN i % 7 = 0 THEN ''
+                    ELSE 'https://www.ref' || CAST(i % 18 AS VARCHAR) || '.net/path/' || CAST(i % 400 AS VARCHAR)
+                END AS referrer,
+                CASE
+                    WHEN i % 13 = 0 THEN NULL
+                    WHEN i % 9 = 0 THEN ''
+                    ELSE 'utf8-测试-' || CAST(i % 200 AS VARCHAR)
+                END AS note
+            FROM range({n_rows}) t(i)
+            """
+        )
+        con.execute("CHECKPOINT")
+    finally:
+        con.close()
+
+
+def _create_empty_shell_db(shell_db: Path, ref_db: Path) -> None:
+    """Create a 0-row DuckDB catalog shell matching the reference table schema."""
+    ref = duckdb.connect(
+        str(ref_db), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)}
+    )
+    try:
+        cols = ref.execute("DESCRIBE events").fetchall()
+    finally:
+        ref.close()
+    col_defs = ", ".join(f'"{c[0]}" {c[1]}' + (" NOT NULL" if c[2] == "NO" else "") for c in cols)
+    shell = duckdb.connect(str(shell_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        shell.execute(f"CREATE TABLE events ({col_defs})")
+        shell.execute("CHECKPOINT")
+    finally:
+        shell.close()
+
+
+def test_warmup_runtime_zero_resident_bytes(tmp_path: Path) -> None:
+    device = _detect_gpu_device()
+    if device is None:
+        pytest.skip("GPU required")
+    db_path = tmp_path / "empty.db"
+    con = tqex.connect(str(db_path), mode="auto", device=device)
+    try:
+        warmed = con.execute("SELECT tqex_warmup_runtime()").fetchone()[0]
+        assert warmed is True
+        stats = dict(
+            zip(
+                [d[0] for d in con.execute("SELECT * FROM tqex_storage_stats()").description],
+                con.execute("SELECT * FROM tqex_storage_stats()").fetchone(),
+            )
+        )
+        assert stats["resident_bytes"] == 0
+        assert stats["rg_loaded"] == 0
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("outer_codec", ["auto", "zstd", "lz4_rans", "lz4", "rans", "none"])
+def test_tzdb_codecs_write_scan_and_append(tmp_path: Path, outer_codec: str) -> None:
+    device = _detect_gpu_device()
+    if device is None:
+        pytest.skip("GPU required")
+
+    ref_db = tmp_path / "ref.db"
+    _build_synthetic_source_db(ref_db, n_rows=140_000)
+    tzdb_path = tmp_path / f"events_{outer_codec}.tzdb"
+
+    con = tqex.connect(str(ref_db), mode="tqex-gpu", device=device)
+    try:
+        row = con.execute(
+            "SELECT * FROM tqex_write_tzdb(?, 'events', 'SELECT * FROM events', ?)",
+            [str(tzdb_path), outer_codec],
+        ).fetchone()
+        assert row is not None
+        rows_written, file_bytes, num_stripes, num_rgs, _elapsed = row
+        assert rows_written == 140_000
+        assert file_bytes > 4096
+        assert num_stripes >= 1
+        assert num_rgs >= 2
+
+        info_rows = con.execute("SELECT * FROM tqex_tzdb_info(?)", [str(tzdb_path)]).fetchall()
+        assert len(info_rows) == 13
+        if outer_codec in ("auto", "zstd", "lz4_rans", "lz4"):
+            # Compressed .tzdb should be substantially smaller than raw uncompressed bytes.
+            tot_comp = sum(r[3] for r in info_rows)
+            tot_uncomp = sum(r[4] for r in info_rows)
+            assert tot_comp < tot_uncomp
+
+        # Direct CPU scan via tqex_scan_tzdb matches reference table bit-exactly
+        scan_agg = con.execute(
+            """
+            SELECT COUNT(*), SUM(id), SUM(tenant_id), COUNT(nullable_val),
+                   MIN(ev_date), MAX(ev_date), COUNT(DISTINCT category),
+                   SUM(CASE WHEN endpoint LIKE '%needle%' THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN note IS NULL THEN 1 ELSE 0 END)
+            FROM tqex_scan_tzdb(?)
+            """,
+            [str(tzdb_path)],
+        ).fetchone()
+        ref_agg = con.execute(
+            """
+            SELECT COUNT(*), SUM(id), SUM(tenant_id), COUNT(nullable_val),
+                   MIN(ev_date), MAX(ev_date), COUNT(DISTINCT category),
+                   SUM(CASE WHEN endpoint LIKE '%needle%' THEN 1 ELSE 0 END),
+                   SUM(CASE WHEN note IS NULL THEN 1 ELSE 0 END)
+            FROM events
+            """
+        ).fetchone()
+        assert scan_agg == ref_agg
+
+        # Durable atomic append into non-empty .tzdb
+        app_row = con.execute(
+            "SELECT * FROM tqex_append_tzdb(?, 'SELECT * FROM events LIMIT 5000', ?)",
+            [str(tzdb_path), outer_codec],
+        ).fetchone()
+        assert app_row[0] == 5000
+        assert app_row[1] == 145_000
+        cnt_after = con.execute("SELECT COUNT(*) FROM tqex_scan_tzdb(?)", [str(tzdb_path)]).fetchone()[0]
+        assert cnt_after == 145_000
+    finally:
+        con.close()
+
+
+def test_tzdb_companion_gpu_execution_and_cpu_fallback_oracle(tmp_path: Path) -> None:
+    device = _detect_gpu_device()
+    if device is None:
+        pytest.skip("GPU required")
+
+    ref_db = tmp_path / "ref.db"
+    _build_synthetic_source_db(ref_db, n_rows=260_000)
+
+    shell_db = tmp_path / "events.db"
+    tzdb_path = tmp_path / "events.tzdb"
+    _create_empty_shell_db(shell_db, ref_db)
+
+    # Populate events.tzdb from ref.db
+    writer = tqex.connect(str(ref_db), mode="auto", device=device)
+    try:
+        res = writer.execute(
+            "SELECT * FROM tqex_write_tzdb(?, 'events', 'SELECT * FROM events', 'auto')",
+            [str(tzdb_path)],
+        ).fetchone()
+        assert res[0] == 260_000
+    finally:
+        writer.close()
+
+    # Verify shell_db stays tiny (< 512 KB) while events.tzdb holds the compressed data
+    assert shell_db.stat().st_size < 512 * 1024
+    assert tzdb_path.stat().st_size < ref_db.stat().st_size
+
+    queries = [
+        # Metadata-only COUNT(*) & MIN/MAX
+        "SELECT COUNT(*) FROM events",
+        "SELECT MIN(ev_date), MAX(ev_date) FROM events",
+        # Fixed aggs & distinct
+        "SELECT SUM(flag), COUNT(*), AVG(tenant_id) FROM events",
+        "SELECT COUNT(DISTINCT id) FROM events",
+        "SELECT tenant_id, COUNT(DISTINCT id) AS u FROM events GROUP BY tenant_id ORDER BY u DESC LIMIT 10",
+        # String LIKE / contains
+        "SELECT COUNT(*) FROM events WHERE endpoint LIKE '%needle%'",
+        "SELECT category, MIN(endpoint), COUNT(*) AS c FROM events WHERE endpoint LIKE '%needle%' AND category <> '' GROUP BY category ORDER BY c DESC LIMIT 10",
+        # Multi-key (int + string) COUNT(DISTINCT) — Q11 shape
+        "SELECT device_kind, category, COUNT(DISTINCT id) AS u FROM events WHERE category <> '' GROUP BY device_kind, category ORDER BY u DESC LIMIT 10",
+        # String COUNT(*) Top-N — Q33 shape
+        "SELECT endpoint, COUNT(*) AS c FROM events GROUP BY endpoint ORDER BY c DESC LIMIT 10",
+        # Composite int + string COUNT(*) — Q14 shape
+        "SELECT device_kind, category, COUNT(*) AS c FROM events WHERE category <> '' GROUP BY device_kind, category ORDER BY c DESC LIMIT 10",
+        # AVG(STRLEN) — Q27 shape
+        "SELECT tenant_id, AVG(STRLEN(endpoint)) AS l, COUNT(*) AS c FROM events WHERE endpoint <> '' GROUP BY tenant_id ORDER BY c DESC LIMIT 10",
+        # Host capture — Q28 shape
+        "SELECT REGEXP_REPLACE(referrer, '^https?://(?:www\\.)?([^/]+)/.*$', '\\1') AS k, AVG(STRLEN(referrer)), COUNT(*) AS c, MIN(referrer) FROM events WHERE referrer <> '' GROUP BY k HAVING COUNT(*) > 100 ORDER BY c DESC LIMIT 10",
+        # Affine grouped determinant ZoneMap validation — Q35 shape
+        "SELECT tenant_id, tenant_id - 1, tenant_id - 2, COUNT(*) AS c FROM events GROUP BY tenant_id, tenant_id - 1, tenant_id - 2 ORDER BY c DESC LIMIT 10",
+        # Sparse RG ZoneMap pruning — Q36..Q42 shape
+        "SELECT endpoint, COUNT(*) AS pv FROM events WHERE tenant_id = 7 AND ev_date >= DATE '2024-01-10' AND ev_date <= DATE '2024-01-25' GROUP BY endpoint ORDER BY pv DESC LIMIT 10",
+        # Late-materialized SELECT * Top-N — Q23 shape
+        "SELECT * FROM events WHERE endpoint LIKE '%needle%' ORDER BY ev_ts LIMIT 10",
+        # Nullable UTF-8 string check
+        "SELECT COUNT(*), COUNT(note), COUNT(DISTINCT note) FROM events WHERE note IS NOT NULL",
+        # Window function forcing CPU fallback rewrite to tqex_scan_tzdb
+        "SELECT id, tenant_id, ROW_NUMBER() OVER (PARTITION BY tenant_id ORDER BY id DESC) AS rn FROM events WHERE tenant_id = 3 ORDER BY rn LIMIT 15",
+    ]
+
+    ref_con = duckdb.connect(
+        str(ref_db), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)}
+    )
+    try:
+        expected_map = {sql: ref_con.execute(sql).fetchall() for sql in queries}
+    finally:
+        ref_con.close()
+
+    gpu_con = tqex.connect(str(shell_db), mode="tqex-gpu", device=device, read_only=True)
+    cpu_con = tqex.connect(str(shell_db), mode="auto", device="cpu", read_only=True)
+    try:
+        for sql in queries:
+            expected = expected_map[sql]
+            # 1) GPU / hybrid execution over companion .tzdb
+            actual_gpu = gpu_con.execute(sql).fetchall()
+            ok, reason = compare_query_results(actual_gpu, expected, sql, db_path=str(ref_db))
+            assert ok, f"GPU .tzdb oracle mismatch on `{sql}`: {reason}"
+            # 2) Forced CPU fallback mode over companion .tzdb (exercises RewriteRemainingTzdbScans)
+            actual_cpu = cpu_con.execute(sql).fetchall()
+            ok_cpu, reason_cpu = compare_query_results(actual_cpu, expected, sql, db_path=str(ref_db))
+            assert ok_cpu, f"CPU fallback .tzdb oracle mismatch on `{sql}`: {reason_cpu}"
+        # Prove companion .tzdb queries genuinely executed on GPU (not silent CPU fallback)
+        hcols = [d[0] for d in gpu_con.execute("SELECT * FROM tqex_hook_status()").description]
+        hrow = dict(zip(hcols, gpu_con.execute("SELECT * FROM tqex_hook_status()").fetchone()))
+        scols = [d[0] for d in gpu_con.execute("SELECT * FROM tqex_storage_stats()").description]
+        srow = dict(zip(scols, gpu_con.execute("SELECT * FROM tqex_storage_stats()").fetchone()))
+        assert hrow["physical_handoffs"] >= 10, f"Expected GPU handoffs on companion .tzdb, got {hrow['physical_handoffs']}"
+        assert srow["resident_bytes"] > 0, f"Expected resident GPU VRAM bytes on companion .tzdb, got {srow}"
+    finally:
+        gpu_con.close()
+        cpu_con.close()
+
+
+@pytest.mark.parametrize("outer_codec", ["zstd", "lz4"])
+def test_tzdb_wave2_general_codecs_and_streaming_parity(tmp_path: Path, outer_codec: str) -> None:
+    """Verify Wave 2 general codecs (BYTE_SPLIT FOR/ZigZag-Delta, DICT_BYTE_SPLIT 1B/2B,
+    VARCHAR_DICT_SUBSTREAM 1B/2B, 64 KiB Zstd/LZ4) + double-buffered streaming pinned-ring upload
+    and sparse RG reads match live DuckDB bit-exactly on GPU and CPU."""
+    device = _detect_gpu_device()
+    if device is None:
+        pytest.skip("GPU required")
+
+    ref_db = tmp_path / f"wave2_ref_{outer_codec}.db"
+    shell_db = tmp_path / f"wave2_shell_{outer_codec}.db"
+    tzdb_path = tmp_path / f"wave2_shell_{outer_codec}.tzdb"
+
+    n_rows = 260_000
+    con = duckdb.connect(str(ref_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        con.execute(
+            """
+            CREATE TABLE w2 (
+                ts_delta BIGINT NOT NULL,
+                wide_for BIGINT NOT NULL,
+                dict_1b BIGINT NOT NULL,
+                dict_2b BIGINT NOT NULL,
+                small_rle INTEGER NOT NULL,
+                const_i64 BIGINT NOT NULL,
+                all_null_i32 INTEGER,
+                nullable_bs BIGINT,
+                dbl_val DOUBLE NOT NULL,
+                str_dict_1b VARCHAR,
+                str_dict_2b VARCHAR,
+                str_all_null VARCHAR,
+                str_high_card VARCHAR NOT NULL
+            )
+            """
+        )
+        con.execute(
+            f"""
+            INSERT INTO w2
+            SELECT
+                1700000000000 + i * 100 + CAST((i % 7) - 3 AS BIGINT) AS ts_delta,
+                1000000000 + CAST((i * 2654435761) % 500000 AS BIGINT) AS wide_for,
+                100000000000 + CAST((i * 37) % 120 AS BIGINT) * 1000003 AS dict_1b,
+                200000000000 + CAST((i * 97) % 2500 AS BIGINT) * 1000033 AS dict_2b,
+                CAST(i // 500 AS INTEGER) AS small_rle,
+                424242424242::BIGINT AS const_i64,
+                CAST(NULL AS INTEGER) AS all_null_i32,
+                CASE WHEN i % 11 = 0 THEN NULL ELSE 50000000 + CAST((i * 7919) % 200000 AS BIGINT) END AS nullable_bs,
+                CAST((i % 997) * 0.125 - 10.5 AS DOUBLE) AS dbl_val,
+                CASE
+                    WHEN i % 17 = 0 THEN NULL
+                    WHEN i % 13 = 0 THEN ''
+                    ELSE 'alpha-β-' || CAST(i % 50 AS VARCHAR)
+                END AS str_dict_1b,
+                CASE
+                    WHEN i % 23 = 0 THEN NULL
+                    WHEN i % 19 = 0 THEN ''
+                    ELSE 'https://cdn' || CAST(i % 30 AS VARCHAR) || '.example.org/p/' || CAST(i % 3500 AS VARCHAR)
+                         || CASE WHEN i % 29 = 0 THEN '?hit=yes' ELSE '' END
+                END AS str_dict_2b,
+                CAST(NULL AS VARCHAR) AS str_all_null,
+                'uniq-' || CAST(i AS VARCHAR) || '-tail' AS str_high_card
+            FROM range({n_rows}) t(i)
+            """
+        )
+        con.execute("CHECKPOINT")
+        cols = con.execute("DESCRIBE w2").fetchall()
+    finally:
+        con.close()
+
+    col_defs = ", ".join(f'"{c[0]}" {c[1]}' + (" NOT NULL" if c[2] == "NO" else "") for c in cols)
+    sh = duckdb.connect(str(shell_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        sh.execute(f"CREATE TABLE w2 ({col_defs})")
+        sh.execute("CHECKPOINT")
+    finally:
+        sh.close()
+
+    writer = tqex.connect(str(ref_db), mode="auto", device=device)
+    try:
+        wrow = writer.execute(
+            "SELECT * FROM tqex_write_tzdb(?, 'w2', 'SELECT * FROM w2', ?)",
+            [str(tzdb_path), outer_codec],
+        ).fetchone()
+        assert wrow[0] == n_rows
+        info = {r[0]: (r[5], r[6]) for r in writer.execute("SELECT * FROM tqex_tzdb_info(?)", [str(tzdb_path)]).fetchall()}
+        assert "BYTE_SPLIT" in info["ts_delta"][0]
+        assert "BYTE_SPLIT" in info["wide_for"][0]
+        assert "DICT_BYTE_SPLIT" in info["dict_1b"][0]
+        assert "DICT_BYTE_SPLIT" in info["dict_2b"][0]
+        assert "RLE" in info["small_rle"][0]
+        assert "CONSTANT" in info["const_i64"][0]
+        assert "BYTE_SPLIT" in info["dbl_val"][0]
+        assert "VARCHAR_DICT_SUBSTREAM" in info["str_dict_1b"][0]
+        assert "VARCHAR_DICT_SUBSTREAM" in info["str_dict_2b"][0]
+        assert "VARCHAR_RAW" in info["str_high_card"][0]
+        expected_outer = "ZSTD" if outer_codec == "zstd" else "LZ4_RAW"
+        assert expected_outer in info["str_dict_2b"][1]
+    finally:
+        writer.close()
+
+    queries = [
+        "SELECT COUNT(*), SUM(ts_delta), MIN(ts_delta), MAX(ts_delta), SUM(wide_for), SUM(const_i64) FROM w2",
+        "SELECT COUNT(all_null_i32), COUNT(nullable_bs), SUM(nullable_bs), AVG(dbl_val) FROM w2",
+        "SELECT dict_1b, COUNT(*) AS c, SUM(wide_for) FROM w2 GROUP BY dict_1b ORDER BY c DESC, dict_1b LIMIT 10",
+        "SELECT dict_2b, COUNT(DISTINCT ts_delta) AS u FROM w2 GROUP BY dict_2b ORDER BY u DESC, dict_2b LIMIT 10",
+        "SELECT str_dict_1b, COUNT(*) AS c FROM w2 GROUP BY str_dict_1b ORDER BY c DESC, str_dict_1b LIMIT 15",
+        "SELECT str_dict_2b, COUNT(*) AS c FROM w2 WHERE str_dict_2b LIKE '%hit=yes%' GROUP BY str_dict_2b ORDER BY c DESC, str_dict_2b LIMIT 10",
+        "SELECT COUNT(*), COUNT(str_dict_1b), COUNT(str_all_null), SUM(CASE WHEN str_dict_1b = '' THEN 1 ELSE 0 END) FROM w2",
+        r"SELECT REGEXP_REPLACE(str_dict_2b, '^https?://(?:www\.)?([^/]+)/.*$', '\1') AS h, COUNT(*) AS c, AVG(STRLEN(str_dict_2b)) FROM w2 WHERE str_dict_2b IS NOT NULL AND str_dict_2b <> '' GROUP BY h ORDER BY c DESC LIMIT 10",
+        "SELECT COUNT(DISTINCT str_high_card), MIN(str_high_card), MAX(str_high_card) FROM w2 WHERE small_rle = 120",
+        "SELECT small_rle, str_dict_1b, COUNT(*) AS c FROM w2 WHERE small_rle BETWEEN 100 AND 105 GROUP BY small_rle, str_dict_1b ORDER BY c DESC LIMIT 10",
+        "SELECT ts_delta, dict_1b, str_dict_1b, str_high_card FROM w2 WHERE str_dict_2b LIKE '%hit=yes%' ORDER BY ts_delta LIMIT 10",
+    ]
+
+    ref_con = duckdb.connect(str(ref_db), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        expected_map = {sql: ref_con.execute(sql).fetchall() for sql in queries}
+    finally:
+        ref_con.close()
+
+    gpu_con = tqex.connect(str(shell_db), mode="tqex-gpu", device=device, read_only=True)
+    cpu_con = tqex.connect(str(shell_db), mode="auto", device="cpu", read_only=True)
+    try:
+        for sql in queries:
+            exp = expected_map[sql]
+            got_gpu = gpu_con.execute(sql).fetchall()
+            ok, reason = compare_query_results(got_gpu, exp, sql, db_path=str(ref_db))
+            assert ok, f"[{outer_codec}] GPU .tzdb mismatch on `{sql}`: {reason}"
+            got_cpu = cpu_con.execute(sql).fetchall()
+            ok_c, reason_c = compare_query_results(got_cpu, exp, sql, db_path=str(ref_db))
+            assert ok_c, f"[{outer_codec}] CPU .tzdb mismatch on `{sql}`: {reason_c}"
+        hcols = [d[0] for d in gpu_con.execute("SELECT * FROM tqex_hook_status()").description]
+        hrow = dict(zip(hcols, gpu_con.execute("SELECT * FROM tqex_hook_status()").fetchone()))
+        scols = [d[0] for d in gpu_con.execute("SELECT * FROM tqex_storage_stats()").description]
+        srow = dict(zip(scols, gpu_con.execute("SELECT * FROM tqex_storage_stats()").fetchone()))
+        assert hrow["physical_handoffs"] >= 8, f"[{outer_codec}] Expected GPU handoffs, got {hrow['physical_handoffs']}"
+        assert srow["resident_bytes"] > 0, f"[{outer_codec}] Expected GPU VRAM bytes, got {srow}"
+    finally:
+        gpu_con.close()
+        cpu_con.close()
+
+
+def test_tzdb_concurrent_pair_heavy_and_filtered_topn(tmp_path: Path) -> None:
+    """Regression test: 8-way concurrent sparse-nonempty PairHeavyAgg + FilteredTopN on .tzdb."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    device = _detect_gpu_device()
+    if not device:
+        pytest.skip("GPU device required")
+
+    ref_db = tmp_path / "conc_ref.db"
+    shell_db = tmp_path / "conc.db"
+    tzdb_path = tmp_path / "conc.tzdb"
+    n_rows = 250_000
+
+    con = duckdb.connect(str(ref_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        con.execute(
+            """
+            CREATE TABLE c_hits (
+                ts BIGINT NOT NULL,
+                k0 INTEGER NOT NULL,
+                k1 INTEGER NOT NULL,
+                m_sum SMALLINT NOT NULL,
+                m_avg INTEGER NOT NULL,
+                phrase VARCHAR NOT NULL,
+                url VARCHAR NOT NULL
+            )
+            """
+        )
+        # Sparse non-empty phrase (~5% non-empty with empty 256-row blocks) stresses tile_tot==0
+        # wave barrier synchronization in PairVNativeCompactNonEmptyKernel and FlexTopN sub-tiles.
+        con.execute(
+            f"""
+            INSERT INTO c_hits
+            SELECT
+                1700000000 + CAST(((i * 997) % 50000) AS BIGINT) AS ts,
+                CAST(i % 23 AS INTEGER) AS k0,
+                CAST((i * 17) % 1000 AS INTEGER) AS k1,
+                CAST(i % 3 AS SMALLINT) AS m_sum,
+                CAST(800 + (i % 600) AS INTEGER) AS m_avg,
+                CASE WHEN (i % 1024) < 48 THEN 'term-' || CAST(i % 64 AS VARCHAR) ELSE '' END AS phrase,
+                CASE
+                    WHEN i % 41 = 0 THEN 'https://search.example.org/q?x=needle&id=' || CAST(i % 2000 AS VARCHAR)
+                    ELSE 'https://cdn.example.org/p/' || CAST(i % 4000 AS VARCHAR)
+                END AS url
+            FROM range({n_rows}) t(i)
+            """
+        )
+        con.execute("CHECKPOINT")
+        cols = con.execute("DESCRIBE c_hits").fetchall()
+    finally:
+        con.close()
+
+    col_defs = ", ".join(f'"{c[0]}" {c[1]}' + (" NOT NULL" if c[2] == "NO" else "") for c in cols)
+    sh = duckdb.connect(str(shell_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        sh.execute(f"CREATE TABLE c_hits ({col_defs})")
+        sh.execute("CHECKPOINT")
+    finally:
+        sh.close()
+
+    writer = tqex.connect(str(ref_db), mode="auto", device=device)
+    try:
+        wrow = writer.execute(
+            "SELECT * FROM tqex_write_tzdb(?, 'c_hits', 'SELECT * FROM c_hits', 'zstd')",
+            [str(tzdb_path)],
+        ).fetchone()
+        assert wrow[0] == n_rows
+    finally:
+        writer.close()
+
+    queries = [
+        "SELECT k0, k1, COUNT(*) AS c, SUM(m_sum), AVG(m_avg) FROM c_hits WHERE phrase <> '' GROUP BY k0, k1 ORDER BY c DESC LIMIT 10",
+        "SELECT ts, k0, k1, url FROM c_hits WHERE url LIKE '%needle%' ORDER BY ts LIMIT 10",
+        "SELECT phrase FROM c_hits WHERE phrase <> '' ORDER BY ts, phrase LIMIT 10",
+    ]
+    ref_con = duckdb.connect(str(ref_db), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        expected = {sql: ref_con.execute(sql).fetchall() for sql in queries}
+    finally:
+        ref_con.close()
+
+    # Warm all columns as full-resident first so concurrent queries hit both PairHeavyAgg and
+    # RunFilteredTopNFixedPrimaryFlex concurrently across multiple streams.
+    warm_con = tqex.connect(str(shell_db), mode="tqex-gpu", device=device, read_only=True)
+    try:
+        warm_con.execute(
+            "SELECT COUNT(*), COUNT(DISTINCT url), COUNT(DISTINCT phrase), SUM(ts) FROM c_hits"
+        ).fetchall()
+        for sql in queries:
+            got = warm_con.execute(sql).fetchall()
+            ok, reason = compare_query_results(got, expected[sql], sql, db_path=str(ref_db))
+            assert ok, f"Warmup mismatch on `{sql}`: {reason}"
+
+        # Also verify an unconfigured child cursor (CPU fallback via tqex_scan_tzdb) does not
+        # inherit 0-row shell statistics into DuckDB's CompressedMaterialization optimizer.
+        cpu_cursor = warm_con.cursor()
+        try:
+            for sql in queries:
+                got = cpu_cursor.execute(sql).fetchall()
+                ok, reason = compare_query_results(got, expected[sql], sql, db_path=str(ref_db))
+                assert ok, f"CPU-fallback cursor mismatch on `{sql}`: {reason}"
+        finally:
+            cpu_cursor.close()
+
+        def _worker(tid: int) -> int:
+            local_con = warm_con.cursor()
+            try:
+                local_con.execute("SET tqex_execution_mode='tqex-gpu'")
+                local_con.execute(f"SET tqex_device='{device}'")
+                local_con.execute("SET tqex_required=true")
+                for it in range(12):
+                    sql = queries[(tid + it) % len(queries)]
+                    got = local_con.execute(sql).fetchall()
+                    ok, reason = compare_query_results(got, expected[sql], sql, db_path=str(ref_db))
+                    assert ok, f"Concurrent worker {tid} iter {it} mismatch on `{sql}`: {reason}"
+                return 12
+            finally:
+                local_con.close()
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            counts = list(pool.map(_worker, range(8)))
+        assert sum(counts) == 96
+    finally:
+        warm_con.close()

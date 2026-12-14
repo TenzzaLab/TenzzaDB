@@ -332,8 +332,8 @@ bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
                     scan_storage_cols.push_back(ResolveLateFetchStorageIndex(dt, scan.column_ids[ci]));
                 }
             }
-            pruned_ok = tqex::RowGroupPruner::PruneRowGroupsFromTableFilters(
-                *rg_view.Collection(), scan.table_filters.get(), scan_storage_cols,
+            pruned_ok = tqex::RowGroupPruner::PruneRowGroupsFromTableFiltersView(
+                rg_view, scan.table_filters.get(), scan_storage_cols,
                 scan.output_types, pr);
         }
     }
@@ -341,7 +341,7 @@ bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
         uint32_t total_pruned = pr.pruned_rgs;
         if (sf_key && !pr.surviving.empty()) {
             uint32_t ep = 0u;
-            GpuStrGroupPruneByStringStats(*rg_view.Collection(), key_si.GetPrimaryIndex(),
+            GpuStrGroupPruneByStringStats(rg_view, key_si.GetPrimaryIndex(),
                                           true, 0u, false, pr.surviving, pr.surviving_rows, ep);
             total_pruned += ep;
         }
@@ -349,7 +349,7 @@ bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
             uint32_t ep = 0u;
             const uint32_t l1_min =
                 (sf_like1->negate == 0) ? static_cast<uint32_t>(sf_like1->literal.size()) : 0u;
-            GpuStrGroupPruneByStringStats(*rg_view.Collection(), l1_si.GetPrimaryIndex(),
+            GpuStrGroupPruneByStringStats(rg_view, l1_si.GetPrimaryIndex(),
                                           false, l1_min, sf_like1->negate != 0, pr.surviving,
                                           pr.surviving_rows, ep);
             total_pruned += ep;
@@ -358,7 +358,7 @@ bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
             uint32_t ep = 0u;
             const uint32_t l2_min =
                 (sf_like2->negate == 0) ? static_cast<uint32_t>(sf_like2->literal.size()) : 0u;
-            GpuStrGroupPruneByStringStats(*rg_view.Collection(), l2_si.GetPrimaryIndex(),
+            GpuStrGroupPruneByStringStats(rg_view, l2_si.GetPrimaryIndex(),
                                           false, l2_min, sf_like2->negate != 0, pr.surviving,
                                           pr.surviving_rows, ep);
             total_pruned += ep;
@@ -382,14 +382,14 @@ bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
         if (!pruned_ok || target_rgs.empty() || !store->res_sparse_contains_grouped) {
             return false;
         }
-        RowGroupCollection &coll = *rg_view.Collection();
         std::unordered_set<uint32_t> loaded_str;
         bool uploaded_any_sparse = false;
 
         auto ensure_ss = [&](StorageIndex si, uint32_t cidx) -> bool {
             if (!loaded_str.insert(cidx).second) return true;
             if (GpuStrGroupIsFullStrResident(store, th, total_rows, cidx)) return true;
-            if (!EnsureGpuSparseRgVarchar(ctx.client, coll, th, total_rows, si, target_rgs, store)) {
+            if (!EnsureGpuSparseRgVarchar(ctx.client, rg_view, th, total_rows, si, target_rgs,
+                                          store)) {
                 return false;
             }
             uploaded_any_sparse = true;
@@ -403,14 +403,14 @@ bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
         if (num_min >= 2 && !ensure_ss(m1_si, m1_cidx)) return false;
         if (dist_idx != DConstants::INVALID_INDEX &&
             !GpuStrGroupIsFullFixedResident(store, th, total_rows, dist_cidx)) {
-            if (!EnsureGpuSparseRgFixed(ctx.client, coll, th, total_rows, dist_si, dist_type,
+            if (!EnsureGpuSparseRgFixed(ctx.client, rg_view, th, total_rows, dist_si, dist_type,
                                         target_rgs, store)) {
                 return false;
             }
             uploaded_any_sparse = true;
         }
         if (!uploaded_any_sparse) {
-            if (!EnsureGpuSparseRgVarchar(ctx.client, coll, th, total_rows, key_si, target_rgs,
+            if (!EnsureGpuSparseRgVarchar(ctx.client, rg_view, th, total_rows, key_si, target_rgs,
                                           store)) {
                 return false;
             }
@@ -516,7 +516,7 @@ bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
                 const size_t hw = static_cast<size_t>(
                     std::max<idx_t>(1, TaskScheduler::GetScheduler(ctx.client).NumberOfThreads()));
                 const size_t pool_nw =
-                    (total_rows >= static_cast<uint64_t>(dt.GetStorage().GetRowGroupSize()) * 8ULL &&
+                    (total_rows >= TqexGetTableRowGroupSize(ctx.client, dt) * 8ULL &&
                      hw > 1u)
                         ? std::min<size_t>(hw, 16u)
                         : 1u;
@@ -538,6 +538,11 @@ bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
                 if (prc == 0 && probe_got == 0u) {
                     if (pruned_ok) {
                         tqex::AddStorageRgPruned(static_cast<int64_t>(pr.surviving.size()));
+                    } else if (rg_view_ok && rg_view.IsTzdb()) {
+                        if (rg_view.Tzdb()->rg_count() > 0u) {
+                            tqex::AddStorageRgPruned(
+                                static_cast<int64_t>(rg_view.Tzdb()->rg_count()));
+                        }
                     } else if (rg_view_ok && rg_view.Collection()) {
                         int64_t nrg = 0;
                         RowGroupCollection &coll = *rg_view.Collection();
@@ -943,21 +948,72 @@ bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
                         std::vector<uint8_t> all_valids(fetch_col_ids.size(), 0u);
                         bool fetch_ok = true;
 
-                        for (uint32_t pos = 0u; pos < probe_got;) {
+                        std::shared_ptr<TzdbTableHandle> tz_late =
+                            rg_view.IsTzdb() ? rg_view.Tzdb() : FindTzdbForDuckTable(ctx.client, dt);
+                        std::vector<uint32_t> tz_fetch_cids;
+                        if (tz_late) {
+                            // Cost-based cutoff for outer-compressed columnar storage:
+                            // if matched row IDs span too many distinct RGs (> 32), CPU outer
+                            // decompression would thrash the point-lookup cache on repeated runs;
+                            // let execution fall through to the full-GPU resident path instead.
+                            const auto &rstarts = tz_late->rg_row_starts();
+                            size_t touched_rgs_cnt = 0u;
+                            uint32_t last_rg = UINT32_MAX;
+                            for (uint32_t i = 0u; i < probe_got && touched_rgs_cnt <= 32u; ++i) {
+                                const uint64_t rid = static_cast<uint64_t>(probe_rids[i]);
+                                auto it = std::upper_bound(rstarts.begin(), rstarts.end(), rid);
+                                if (it == rstarts.begin()) {
+                                    touched_rgs_cnt = 33u;
+                                    break;
+                                }
+                                const uint32_t rg =
+                                    static_cast<uint32_t>((it - rstarts.begin()) - 1);
+                                if (rg != last_rg) {
+                                    last_rg = rg;
+                                    ++touched_rgs_cnt;
+                                }
+                            }
+                            if (touched_rgs_cnt > 32u) {
+                                fetch_ok = false;
+                            } else {
+                                tz_fetch_cids.resize(fetch_col_ids.size());
+                                for (size_t s = 0; s < fetch_col_ids.size(); ++s) {
+                                    tz_fetch_cids[s] =
+                                        static_cast<uint32_t>(fetch_col_ids[s].GetPrimaryIndex());
+                                }
+                            }
+                        }
+
+                        for (uint32_t pos = 0u; fetch_ok && pos < probe_got;) {
                             const idx_t bn = static_cast<idx_t>(std::min<uint32_t>(
                                 static_cast<uint32_t>(STANDARD_VECTOR_SIZE), probe_got - pos));
-                            Vector rowid_vec(LogicalType::ROW_TYPE, bn);
-                            row_t *rdata = FlatVector::GetData<row_t>(rowid_vec);
-                            for (idx_t j = 0; j < bn; ++j) {
-                                rdata[j] =
-                                    static_cast<row_t>(probe_rids[pos + static_cast<uint32_t>(j)]);
-                            }
                             fetch_chunk.Reset();
-                            dt.GetStorage().Fetch(tx, fetch_chunk, fetch_col_ids, rowid_vec, bn,
-                                                  fetch_state);
-                            if (fetch_chunk.size() != bn) {
-                                fetch_ok = false;
-                                break;
+                            if (tz_late) {
+                                std::vector<uint32_t> batch_rids(static_cast<size_t>(bn));
+                                for (idx_t j = 0; j < bn; ++j) {
+                                    batch_rids[static_cast<size_t>(j)] =
+                                        probe_rids[pos + static_cast<uint32_t>(j)];
+                                }
+                                std::string ferr;
+                                if (!tz_late->FetchRowsByIds(batch_rids, tz_fetch_cids,
+                                                             fetch_chunk, ferr) ||
+                                    fetch_chunk.size() != bn) {
+                                    fetch_ok = false;
+                                    break;
+                                }
+                            } else {
+                                Vector rowid_vec(LogicalType::ROW_TYPE, bn);
+                                row_t *rdata = FlatVector::GetData<row_t>(rowid_vec);
+                                for (idx_t j = 0; j < bn; ++j) {
+                                    rdata[j] = static_cast<row_t>(
+                                        probe_rids[pos + static_cast<uint32_t>(j)]);
+                                }
+                                dt.GetStorage().Fetch(tx, fetch_chunk, fetch_col_ids, rowid_vec, bn,
+                                                      fetch_state);
+                                if (fetch_chunk.size() != bn) {
+                                    fetch_ok = false;
+                                    break;
+                                }
                             }
                             for (size_t s = 0; s < fetch_col_ids.size(); ++s) {
                                 fetch_chunk.data[s].ToUnifiedFormat(bn, ufs[s]);

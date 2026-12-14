@@ -44,6 +44,7 @@ StorageStatsSnapshot GetStorageStatsSnapshot();
 StorageStatsSnapshot GetStorageStatsSnapshotForState(const TqexStorageStatsState *state);
 
 void RegisterTqexStorageStatsFunction(const Connection &connection);
+void RegisterTqexWarmupRuntimeFunction(const Connection &connection);
 
 } // namespace tqex
 } // namespace duckdb

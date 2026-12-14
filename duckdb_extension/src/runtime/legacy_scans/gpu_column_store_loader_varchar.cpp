@@ -28,6 +28,111 @@ namespace tqex {
 
 #ifdef TQEX_PACKED_VARCHAR_130
 
+namespace {
+
+struct TzdbVarcharStreamWaveCtx {
+    const TzdbTableHandle *tz;
+    uint32_t cidx;
+};
+
+static int TzdbVarcharWaveReadCallback(void *ctx, uint32_t rg_begin, uint32_t rg_end,
+                                       uint8_t *dst_pinned_4k, size_t dst_cap,
+                                       TzdbVarcharDecodeChunkDesc *wave_descs,
+                                       size_t *out_bytes_written) {
+    auto *wctx = static_cast<TzdbVarcharStreamWaveCtx *>(ctx);
+    std::vector<uint64_t> offs;
+    std::vector<uint8_t> codecs;
+    std::vector<uint32_t> cbytes;
+    std::string err;
+    size_t written = 0u;
+    if (!wctx->tz->ReadColumnWaveIntoPinned(wctx->cidx, rg_begin, rg_end, dst_pinned_4k, dst_cap,
+                                            offs, codecs, cbytes, written, err)) {
+        return -1;
+    }
+    const uint32_t wn = rg_end - rg_begin;
+    for (uint32_t k = 0u; k < wn; ++k) {
+        wave_descs[k].src_offset = offs[k];
+        wave_descs[k].outer_codec = codecs[k];
+        wave_descs[k].compressed_bytes = cbytes[k];
+    }
+    if (out_bytes_written) *out_bytes_written = written;
+    return 0;
+}
+
+static bool UploadTzdbVarcharColumnUnlocked(const TzdbTableHandle &tz,
+                                            const tqex_gpu_store::ColKey &key, uint32_t cidx,
+                                            uint64_t total_rows,
+                                            const tqex_gpu_store::GpuColumnStoreAPI *store) {
+    if (!store || (!store->upload_tzdb_varchar_stream && !store->upload_tzdb_varchar_col) ||
+        cidx >= tz.num_cols()) {
+        return false;
+    }
+    const uint32_t num_rgs = tz.rg_count();
+    if (num_rgs == 0u || tz.total_rows() != total_rows) {
+        return false;
+    }
+    const TzdbColSchema &sc = tz.col_schema(cidx);
+    if (sc.logical_type != TZDB_TYPE_VARCHAR) {
+        return false;
+    }
+    std::vector<TzdbVarcharDecodeChunkDesc> descs(num_rgs);
+    bool any_null = false;
+    for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
+        const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
+        TzdbVarcharDecodeChunkDesc &d = descs[rg];
+        std::memset(&d, 0, sizeof(d));
+        d.src_offset = 0ULL;
+        d.row_start = cd.row_start;
+        d.row_count = cd.row_count;
+        d.compressed_bytes = cd.compressed_bytes;
+        d.uncompressed_bytes = cd.uncompressed_bytes;
+        d.dict_entries = cd.extra_u32_0;
+        d.total_dict_bytes = cd.extra_u32_1;
+        d.inner_codec = cd.inner_codec;
+        d.outer_codec = cd.outer_codec;
+        d.validity_mode = cd.validity_mode;
+        if (cd.validity_mode != TZDB_VAL_ALL_VALID) {
+            any_null = true;
+        }
+    }
+    int rc = -1;
+    if (store->upload_tzdb_varchar_stream) {
+        TzdbVarcharStreamWaveCtx wctx{&tz, cidx};
+        rc = store->upload_tzdb_varchar_stream(key, descs.data(), num_rgs, total_rows,
+                                               any_null ? 1 : 0, TzdbVarcharWaveReadCallback,
+                                               &wctx);
+    } else {
+        std::vector<uint8_t> raw_buf;
+        std::vector<uint64_t> chunk_offs;
+        std::vector<uint8_t> chunk_codecs;
+        std::vector<uint32_t> chunk_cbytes;
+        std::string err;
+        if (!tz.ReadColumnChunksForGpu(cidx, nullptr, 0u, raw_buf, chunk_offs, chunk_codecs,
+                                       chunk_cbytes, err) ||
+            chunk_offs.size() != static_cast<size_t>(num_rgs)) {
+            return false;
+        }
+        for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
+            descs[rg].src_offset = chunk_offs[rg];
+            descs[rg].outer_codec = chunk_codecs[rg];
+            descs[rg].compressed_bytes = chunk_cbytes[rg];
+        }
+        rc = store->upload_tzdb_varchar_col(
+            key, descs.data(), num_rgs, raw_buf.empty() ? nullptr : raw_buf.data(), raw_buf.size(),
+            total_rows, any_null ? 1 : 0);
+    }
+    if (rc != 0) {
+        return false;
+    }
+    tqex::SetStorageBackend("tzdb");
+    tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz.transport_kind()));
+    tqex::SetStorageColLayout(tqex_gpu_store::COL_VARCHAR_NATIVE_COMP);
+    tqex::AddStorageCompressedSegsLoaded(static_cast<int64_t>(num_rgs));
+    return true;
+}
+
+} // namespace
+
 bool EnsureGpuVarcharColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt, uint64_t th,
                                            uint64_t total_rows, StorageIndex col_idx,
                                            unsigned workers,
@@ -35,11 +140,16 @@ bool EnsureGpuVarcharColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt, uint
     const uint32_t cidx = static_cast<uint32_t>(col_idx.GetPrimaryIndex());
     const tqex_gpu_store::ColKey key{th, total_rows, cidx, 0};
     const int32_t cur_layout = store->has_col(key);
-    if (cur_layout == tqex_gpu_store::COL_VARCHAR_DICT ||
+    if (cur_layout == tqex_gpu_store::COL_VARCHAR_NATIVE_COMP ||
+        cur_layout == tqex_gpu_store::COL_VARCHAR_DICT ||
         cur_layout == tqex_gpu_store::COL_VARCHAR_FLAT ||
         cur_layout == tqex_gpu_store::COL_VARCHAR_COMP) {
         tqex::SetStorageColLayout(cur_layout);
         return true;
+    }
+
+    if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt)) {
+        return UploadTzdbVarcharColumnUnlocked(*tz, key, cidx, total_rows, store);
     }
 
     const unsigned nw = std::max(1u, std::min(workers, 8u));
@@ -922,7 +1032,7 @@ bool EnsureGpuVarcharColumn(ClientContext &ctx, DuckTableEntry &dt, StorageIndex
                                    unsigned workers,
                                    const tqex_gpu_store::GpuColumnStoreAPI *store) {
     if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) return false;
-    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    const uint64_t total_rows = TqexGetTableTotalRows(ctx, dt);
     if (!total_rows || total_rows > (1ULL << 30)) return false;
 
     const uint64_t th = TqexGpuTableHash(dt);
@@ -957,6 +1067,10 @@ bool EnsureGpuVarcharNativeCompColumnUnlocked(ClientContext &ctx, DuckTableEntry
                            cur_locked == tqex_gpu_store::COL_VARCHAR_COMP)) {
         tqex::SetStorageColLayout(cur_locked);
         return true;
+    }
+
+    if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt)) {
+        return UploadTzdbVarcharColumnUnlocked(*tz, key, cidx, total_rows, store);
     }
 
     if (store->upload_varchar_native_comp) {
@@ -1028,7 +1142,7 @@ bool EnsureGpuVarcharNativeCompColumn(ClientContext &ctx, DuckTableEntry &dt,
     if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
         return false;
     }
-    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    const uint64_t total_rows = TqexGetTableTotalRows(ctx, dt);
     if (total_rows == 0 || total_rows > (1ULL << 30)) {
         return false;
     }
@@ -1039,7 +1153,7 @@ bool EnsureGpuVarcharNativeCompColumn(ClientContext &ctx, DuckTableEntry &dt,
 size_t GpuVarcharConcurrentMemCap(ClientContext &ctx, DuckTableEntry &dt,
                                          uint64_t total_rows, size_t max_cols) {
     size_t cap = std::min<size_t>(4u, max_cols);
-    if (tqex::CanUseDirectReadOnlyFileView(dt)) {
+    if (tqex::CanUseDirectReadOnlyFileView(dt) || tqex::FindTzdbForDuckTable(ctx, dt)) {
         // DirectReadOnlyFileView maps persistent blocks read-only via POSIX mmap with 0 bytes
         // pinned in DuckDB BufferManager, so up to 4 concurrent column loaders are safe.
         return cap;
@@ -1184,7 +1298,7 @@ bool EnsureGpuVarcharNativeCompColumns(ClientContext &ctx, DuckTableEntry &dt,
     if (!store || !TqexGpuStoreEnabled() || !TqexIsReadOnlyCheckpointedTable(ctx, dt)) {
         return false;
     }
-    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    const uint64_t total_rows = TqexGetTableTotalRows(ctx, dt);
     if (total_rows == 0 || total_rows > (1ULL << 30)) {
         return false;
     }
@@ -1346,6 +1460,122 @@ bool EnsureGpuSparseRgVarchar(ClientContext &ctx, RowGroupCollection &coll,
     return true;
 }
 
+bool EnsureGpuSparseRgVarchar(ClientContext &ctx, const tqex::RowGroupCollectionView &rg_view,
+                              uint64_t table_hash, uint64_t total_rows, StorageIndex col_idx,
+                              const std::vector<tqex::RowGroupInfo> &surviving,
+                              const tqex_gpu_store::GpuColumnStoreAPI *store) {
+    if (surviving.empty()) {
+        return true;
+    }
+    if (!rg_view.IsTzdb()) {
+        if (!rg_view.Collection()) {
+            return false;
+        }
+        return EnsureGpuSparseRgVarchar(ctx, *rg_view.Collection(), table_hash, total_rows, col_idx,
+                                        surviving, store);
+    }
+    const TzdbTableHandle &tz = *rg_view.Tzdb();
+    if (!store || !TqexGpuStoreEnabled() || !store->has_sparse_rg ||
+        !store->upload_tzdb_varchar_sparse_rg || total_rows == 0 || total_rows > (1ULL << 30)) {
+        return false;
+    }
+    const uint32_t cidx = static_cast<uint32_t>(col_idx.GetPrimaryIndex());
+    if (cidx >= tz.num_cols() || tz.col_schema(cidx).logical_type != TZDB_TYPE_VARCHAR) {
+        return false;
+    }
+
+    bool any_missing = false;
+    for (size_t i = 0; i < surviving.size(); ++i) {
+        if (surviving[i].row_count == 0u) {
+            continue;
+        }
+        if (store->has_sparse_rg(table_hash, total_rows, cidx, surviving[i].rg_idx) !=
+            tqex_gpu_store::COL_VARCHAR_NATIVE_COMP) {
+            any_missing = true;
+            break;
+        }
+    }
+    if (!any_missing) {
+        tqex::SetStorageBackend("tzdb");
+        tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz.transport_kind()));
+        tqex::SetStorageColLayout(tqex_gpu_store::COL_VARCHAR_NATIVE_COMP);
+        return true;
+    }
+
+    tqex::ScopedGpuUploadStripes stripe_lock(table_hash, cidx);
+    std::vector<tqex::RowGroupInfo> missing_rgs;
+    std::vector<uint32_t> missing_rg_ids;
+    std::unordered_set<uint32_t> seen_rgs;
+    missing_rgs.reserve(surviving.size());
+    missing_rg_ids.reserve(surviving.size());
+    for (size_t i = 0; i < surviving.size(); ++i) {
+        const tqex::RowGroupInfo &rg = surviving[i];
+        if (rg.row_count == 0u || !seen_rgs.insert(rg.rg_idx).second) {
+            continue;
+        }
+        if (store->has_sparse_rg(table_hash, total_rows, cidx, rg.rg_idx) ==
+            tqex_gpu_store::COL_VARCHAR_NATIVE_COMP) {
+            continue;
+        }
+        if (rg.rg_idx >= tz.rg_count()) {
+            return false;
+        }
+        missing_rgs.push_back(rg);
+        missing_rg_ids.push_back(rg.rg_idx);
+    }
+    if (missing_rgs.empty()) {
+        tqex::SetStorageBackend("tzdb");
+        tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz.transport_kind()));
+        tqex::SetStorageColLayout(tqex_gpu_store::COL_VARCHAR_NATIVE_COMP);
+        return true;
+    }
+
+    std::vector<uint8_t> raw_buf;
+    std::vector<uint64_t> chunk_offs;
+    std::vector<uint8_t> chunk_codecs;
+    std::vector<uint32_t> chunk_cbytes;
+    std::string err;
+    if (!tz.ReadColumnChunksForGpu(cidx, missing_rg_ids.data(),
+                                   static_cast<uint32_t>(missing_rg_ids.size()), raw_buf,
+                                   chunk_offs, chunk_codecs, chunk_cbytes, err) ||
+        chunk_offs.size() != missing_rgs.size()) {
+        return false;
+    }
+
+    const tqex_gpu_store::ColKey key{table_hash, total_rows, cidx, 0u};
+    for (size_t i = 0; i < missing_rgs.size(); ++i) {
+        const tqex::RowGroupInfo &rg = missing_rgs[i];
+        const TzdbChunkDesc &cd = tz.chunk(cidx, rg.rg_idx);
+        TzdbVarcharDecodeChunkDesc desc;
+        std::memset(&desc, 0, sizeof(desc));
+        desc.src_offset = 0ULL;
+        desc.row_start = cd.row_start;
+        desc.row_count = cd.row_count;
+        desc.compressed_bytes = chunk_cbytes[i];
+        desc.uncompressed_bytes = cd.uncompressed_bytes;
+        desc.dict_entries = cd.extra_u32_0;
+        desc.total_dict_bytes = cd.extra_u32_1;
+        desc.inner_codec = cd.inner_codec;
+        desc.outer_codec = chunk_codecs[i];
+        desc.validity_mode = cd.validity_mode;
+        const uint8_t *rg_src =
+            (chunk_cbytes[i] > 0u) ? (raw_buf.data() + chunk_offs[i]) : nullptr;
+        const int rc = store->upload_tzdb_varchar_sparse_rg(
+            key, rg.rg_idx, rg.row_start, rg.row_count, &desc, rg_src,
+            static_cast<size_t>(chunk_cbytes[i]),
+            (cd.validity_mode != TZDB_VAL_ALL_VALID) ? 1 : 0);
+        if (rc != 0) {
+            return false;
+        }
+        tqex::AddStorageRgLoaded(1);
+        tqex::AddStorageCompressedSegsLoaded(1);
+    }
+    tqex::SetStorageBackend("tzdb");
+    tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz.transport_kind()));
+    tqex::SetStorageColLayout(tqex_gpu_store::COL_VARCHAR_NATIVE_COMP);
+    return true;
+}
+
 #else
 
 bool EnsureGpuVarcharColumn(ClientContext &, DuckTableEntry &, StorageIndex, unsigned,
@@ -1373,6 +1603,11 @@ bool EnsureGpuVarcharNativeCompColumns(ClientContext &, DuckTableEntry &,
 }
 bool EnsureGpuSparseRgVarchar(ClientContext &, RowGroupCollection &, uint64_t, uint64_t,
                               StorageIndex, const std::vector<tqex::RowGroupInfo> &,
+                              const tqex_gpu_store::GpuColumnStoreAPI *) {
+    return false;
+}
+bool EnsureGpuSparseRgVarchar(ClientContext &, const tqex::RowGroupCollectionView &, uint64_t,
+                              uint64_t, StorageIndex, const std::vector<tqex::RowGroupInfo> &,
                               const tqex_gpu_store::GpuColumnStoreAPI *) {
     return false;
 }

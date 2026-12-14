@@ -289,8 +289,8 @@ bool TryGetNativeGroupedTopNPipelineShape(
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     if (!bind.table.IsDuckTable() ||
-        bind.table.GetStorage().GetTotalRows() == 0 ||
-        bind.table.GetStorage().GetTotalRows() >
+        TqexGetTableTotalRows(bind.table) == 0 ||
+        TqexGetTableTotalRows(bind.table) >
             TQEX_GROUPED_TOPN_PIPELINE_MAX_ROWS) {
         return reject("ROW_COUNT_OUT_OF_RANGE");
     }
@@ -427,8 +427,8 @@ bool TryGetNativeNumericPairCountWindowShape(
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     if (!bind.table.IsDuckTable() ||
-        bind.table.GetStorage().GetTotalRows() == 0 ||
-        bind.table.GetStorage().GetTotalRows() >
+        TqexGetTableTotalRows(bind.table) == 0 ||
+        TqexGetTableTotalRows(bind.table) >
             TQEX_NUMERIC_PAIR_COUNT_WINDOW_MAX_ROWS) {
         return reject("ROW_COUNT_OUT_OF_RANGE");
     }
@@ -1056,8 +1056,8 @@ bool TryGetNativeTemporalMinuteCountShape(
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     if (!bind.table.IsDuckTable() ||
-        bind.table.GetStorage().GetTotalRows() == 0 ||
-        (!allow_large_filtered_scan && bind.table.GetStorage().GetTotalRows() >
+        TqexGetTableTotalRows(bind.table) == 0 ||
+        (!allow_large_filtered_scan && TqexGetTableTotalRows(bind.table) >
             TQEX_TEMPORAL_COUNT_ONCE_MAX_INPUT_ROWS)) {
         return reject("ROW_COUNT_OUT_OF_RANGE");
     }
@@ -1367,7 +1367,8 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN && !plan.ordered_late_materialized &&
             plan.ordered_persistent_topn_eligible && plan.scan && plan.scan->bind_data &&
             plan.scan->function.name == "seq_scan" && plan.scan->table_filters &&
-            plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() &&
+            (plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() ||
+             static_cast<bool>(FindTzdbForTable(plan.scan->bind_data->Cast<TableScanBindData>().table))) &&
             plan.ordered_limit > 0 && plan.ordered_limit <= 32 &&
             plan.ordered_offset >= 0 && plan.ordered_offset <= 32 - plan.ordered_limit &&
             plan.ordered_sort_keys.size() == 2 && !plan.ordered_sort_keys[0].null_order &&
@@ -1382,7 +1383,8 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN && !plan.ordered_late_materialized &&
             plan.ordered_persistent_topn_eligible && plan.scan && plan.scan->bind_data &&
             plan.scan->function.name == "seq_scan" && plan.scan->table_filters &&
-            plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() &&
+            (plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() ||
+             static_cast<bool>(FindTzdbForTable(plan.scan->bind_data->Cast<TableScanBindData>().table))) &&
             plan.ordered_limit > 0 && plan.ordered_limit <= 32 &&
             plan.ordered_offset >= 0 && plan.ordered_offset <= 32 - plan.ordered_limit &&
             plan.ordered_sort_keys.size() == 1 && !plan.ordered_sort_keys[0].null_order &&
@@ -1400,7 +1402,8 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.scan && plan.scan->bind_data && plan.scan->function.name == "seq_scan" &&
             plan.scan->projection_ids.empty() && plan.scan->table_filters &&
             plan.scan->table_filters->filters.size() >= 3 &&
-            plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() &&
+            (plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() ||
+             static_cast<bool>(FindTzdbForTable(plan.scan->bind_data->Cast<TableScanBindData>().table))) &&
             (plan.string_filters.empty() ||
              (plan.string_filters.size() == 1 && !plan.string_filters[0].negate &&
               plan.string_filters[0].kind == TQEX_STRING_PREDICATE_NE && plan.string_filters[0].literal.empty())) &&
@@ -1412,7 +1415,8 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.scan && plan.scan->bind_data && plan.scan->function.name == "seq_scan" &&
             plan.scan->projection_ids.empty() && plan.scan->table_filters &&
             plan.scan->table_filters->filters.size() >= 3 && plan.string_filters.empty() &&
-            plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() &&
+            (plan.scan->bind_data->Cast<TableScanBindData>().table.ParentCatalog().GetAttached().IsReadOnly() ||
+             static_cast<bool>(FindTzdbForTable(plan.scan->bind_data->Cast<TableScanBindData>().table))) &&
             std::all_of(plan.grouped_keys.begin(), plan.grouped_keys.end(), [](const NativeGroupedKeySpec &key) {
                 return key.logical_type.IsIntegral() || key.logical_type == LogicalType::DATE;
             });
@@ -1442,7 +1446,8 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             plan.joined_expression_instructions.empty();
         const bool allow_fast_streaming = allow_fast_streaming_base && plan.filter_clauses.empty();
         const idx_t scan_total_rows = allow_fast_streaming_base
-            ? plan.scan->bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows()
+            ? static_cast<idx_t>(TqexGetTableTotalRows(
+                  plan.scan->bind_data->Cast<TableScanBindData>().table))
             : 0;
         // Route read-only tables onto GPU compressed fast paths instead of
         // diverting them into the legacy resident batch replay cache.
@@ -1455,10 +1460,12 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
             (non_empty_ro_table && !scan_has_filters);
 
         const bool ro_attached_table = allow_fast_streaming_base &&
-            plan.scan->bind_data->Cast<TableScanBindData>()
-                .table.ParentCatalog()
-                .GetAttached()
-                .IsReadOnly();
+            (plan.scan->bind_data->Cast<TableScanBindData>()
+                 .table.ParentCatalog()
+                 .GetAttached()
+                 .IsReadOnly() ||
+             static_cast<bool>(FindTzdbForTable(
+                 plan.scan->bind_data->Cast<TableScanBindData>().table)));
         const bool all_storage_minmax = allow_fast_streaming &&
             IsUnfilteredStorageMinMaxShape(plan, scan_total_rows == 0);
         const bool tl_fixed_reduce = allow_fast_streaming &&
@@ -1805,7 +1812,7 @@ TqexSupportDecision PrepareTqexPlan(NativePlan &plan, TqexExecutionMode mode,
           plan.filter_clauses[0].compare_kind == TQEX_FILTER_COMPARE_EQ) ||
          (plan.scan && plan.scan->bind_data && plan.scan->function.name == "seq_scan" &&
           plan.scan->bind_data->Cast<TableScanBindData>().table.IsDuckTable() &&
-          plan.scan->bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows() >=
+          TqexGetTableTotalRows(plan.scan->bind_data->Cast<TableScanBindData>().table) >=
               100000));
     if (!plan.filter_clauses.empty() && !fast_gpu_filter_clauses_handled) {
         if (forbid_libtorch_on_gpu && plan.aggregate_backend.full.valid()) {
@@ -2227,7 +2234,7 @@ bool CanPrepareNativePlanFastOnlyOnGpu(ClientContext &context, const NativePlan 
         return false;
     }
     // Check storage-only MIN/MAX fast path (never needs LibTorch).
-    if (IsUnfilteredStorageMinMaxShape(plan, tbl.GetStorage().GetTotalRows() == 0)) {
+    if (IsUnfilteredStorageMinMaxShape(plan, TqexGetTableTotalRows(context, tbl) == 0)) {
         return true;
     }
     // Probe with forbid_libtorch_on_gpu=true on a scratch mode check: for GPU/AUTO,

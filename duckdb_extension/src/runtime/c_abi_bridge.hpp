@@ -2,9 +2,69 @@
 #pragma once
 
 #include "c_abi_bridge_types.hpp"
+#include "tqex_gpu_tzdb_c_api.h"
 
 namespace duckdb {
 namespace tqex {
+
+struct TqexTzdbCodecAPI {
+    typedef int32_t (*EncodeFixedBatchFn)(const TzdbFixedEncodeInput *, uint32_t, uint32_t,
+                                          uint32_t, void *, uint8_t *, size_t, TzdbChunkDesc *,
+                                          size_t *);
+    typedef int32_t (*EncodeVarcharRgFn)(const TzdbVarcharEncodeInput *, uint32_t, uint32_t,
+                                         void *, uint8_t *, size_t, TzdbChunkDesc *);
+    typedef int32_t (*DecodeFixedBatchFn)(const TzdbFixedDecodeChunkDesc *, uint32_t,
+                                          const uint8_t *, size_t, void *, size_t, uint64_t *,
+                                          size_t, uint32_t, void *);
+    typedef int32_t (*DecodeVarcharBatchFn)(const TzdbVarcharDecodeChunkDesc *, uint32_t,
+                                            const uint8_t *, size_t, TzdbVarcharDecodedBatchOut *,
+                                            uint32_t, void *);
+    typedef int32_t (*CompressOuterBlobFn)(const uint8_t *, uint32_t, uint32_t, void *, uint8_t *,
+                                           size_t, uint8_t *, uint32_t *);
+    typedef int32_t (*CpuBlockDecompressFn)(int32_t, const uint8_t *, uint32_t, uint8_t *,
+                                            uint32_t, uint32_t *);
+    typedef int32_t (*CpuDecompressOuterFn)(uint8_t, const uint8_t *, uint32_t, uint8_t *,
+                                            uint32_t);
+    typedef int32_t (*CpuDecodeFixedChunkFn)(const TzdbFixedDecodeChunkDesc *, const uint8_t *,
+                                             void *, uint64_t *);
+    typedef int32_t (*CpuDecodeVarcharChunkFn)(const TzdbVarcharDecodeChunkDesc *, const uint8_t *,
+                                               uint32_t *, uint8_t *, size_t, uint64_t *,
+                                               size_t *);
+
+    EncodeFixedBatchFn encode_fixed_batch;
+    EncodeVarcharRgFn encode_varchar_rg;
+    DecodeFixedBatchFn decode_fixed_batch;
+    DecodeVarcharBatchFn decode_varchar_batch;
+    CompressOuterBlobFn compress_outer_blob;
+    CpuBlockDecompressFn cpu_block_decompress;
+    CpuDecompressOuterFn cpu_decompress_outer;
+    CpuDecodeFixedChunkFn cpu_decode_fixed_chunk;
+    CpuDecodeVarcharChunkFn cpu_decode_varchar_chunk;
+
+    TqexTzdbCodecAPI()
+        : encode_fixed_batch(nullptr),
+          encode_varchar_rg(nullptr),
+          decode_fixed_batch(nullptr),
+          decode_varchar_batch(nullptr),
+          compress_outer_blob(nullptr),
+          cpu_block_decompress(nullptr),
+          cpu_decompress_outer(nullptr),
+          cpu_decode_fixed_chunk(nullptr),
+          cpu_decode_varchar_chunk(nullptr) {}
+
+    bool HasGpuEncode() const {
+        return encode_fixed_batch != nullptr && encode_varchar_rg != nullptr;
+    }
+
+    bool HasGpuDecode() const {
+        return decode_fixed_batch != nullptr && decode_varchar_batch != nullptr;
+    }
+
+    bool HasCpuDecode() const {
+        return cpu_decompress_outer != nullptr && cpu_decode_fixed_chunk != nullptr &&
+               cpu_decode_varchar_chunk != nullptr;
+    }
+};
 
 class NativeAggregateBackend
     : public enable_shared_from_this<NativeAggregateBackend> {
@@ -46,6 +106,10 @@ public:
     // Process-wide single-instance GPU column store API backed by libtqex_rocm_fast.so
     // (reuses WarmFastScan's persistent handle to avoid RTLD_LOCAL split-brain).
     static const tqex_gpu_store::GpuColumnStoreAPI *FastGpuColumnStoreAPI();
+
+    // Process-wide single-instance `.tzdb` codec API backed by libtqex_rocm_fast.so
+    // (reuses WarmFastScan's persistent handle; zero LibTorch).
+    static const TqexTzdbCodecAPI *TzdbCodecAPI();
 
     tqex_aggregate_state *Create(const vector<tqex_aggregate_spec> &specs) const;
     void Update(tqex_aggregate_state *state, int32_t input_index, const void *data,

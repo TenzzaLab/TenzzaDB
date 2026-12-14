@@ -53,6 +53,26 @@ void GpuFiltTopNPruneByStringStats(RowGroupCollection &coll, idx_t str_cidx,
                                    std::vector<tqex::RowGroupInfo> &surviving_inout,
                                    uint64_t &surviving_rows_inout,
                                    uint32_t &extra_pruned_out);
+inline void GpuFiltTopNPruneByStringStats(const tqex::RowGroupCollectionView &rg_view,
+                                          idx_t str_cidx, bool require_nonempty,
+                                          uint32_t positive_like_min_len, bool is_not_like,
+                                          std::vector<tqex::RowGroupInfo> &surviving_inout,
+                                          uint64_t &surviving_rows_inout,
+                                          uint32_t &extra_pruned_out) {
+    if (rg_view.IsTzdb()) {
+        tqex::RowGroupPruner::PruneSurvivingByTzdbStringStats(
+            *rg_view.Tzdb(), str_cidx, require_nonempty, positive_like_min_len, is_not_like,
+            surviving_inout, surviving_rows_inout, extra_pruned_out);
+        return;
+    }
+    if (!rg_view.Collection()) {
+        extra_pruned_out = 0u;
+        return;
+    }
+    GpuFiltTopNPruneByStringStats(*rg_view.Collection(), str_cidx, require_nonempty,
+                                  positive_like_min_len, is_not_like, surviving_inout,
+                                  surviving_rows_inout, extra_pruned_out);
+}
 bool GpuFiltTopNFetchSingleFixedValue(ClientContext &ctx, DuckTableEntry &dt,
                                       StorageIndex col_si, const LogicalType &col_type,
                                       uint32_t row_id, bool &is_null_out,

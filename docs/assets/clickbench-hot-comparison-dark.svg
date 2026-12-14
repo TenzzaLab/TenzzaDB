@@ -8,9 +8,9 @@
   <text x="12" y="30" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="700">ClickBench 100M rows · hot run · lower is better</text>
   <line x1="12" y1="46" x2="948" y2="46" stroke="#1E293B" stroke-width="1"/>
   <text x="12" y="82" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700">TenzzaDB</text>
-  <text x="12" y="100" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">1× AMD Instinct MI325X 256 GB (10.00 s cold)</text>
-  <rect x="328" y="76" width="27.5" height="22" rx="5" fill="url(#brandBar_dark)"/>
-  <text x="367.5" y="92" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">0.162 s</text>
+  <text x="12" y="100" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">1× AMD Instinct MI325X 256 GB (7.05 s cold)</text>
+  <rect x="328" y="76" width="26.2" height="22" rx="5" fill="url(#brandBar_dark)"/>
+  <text x="366.2" y="92" fill="#38BDF8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">0.155 s</text>
   <text x="12" y="138" fill="#F8FAFC" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700">TenzzaDB</text>
   <text x="12" y="156" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="12">1× NVIDIA RTX 4090 24 GB</text>
   <rect x="328" y="132" width="33.3" height="22" rx="5" fill="url(#brandBar_dark)"/>
@@ -40,5 +40,5 @@
   <rect x="328" y="468" width="510.0" height="22" rx="5" fill="#475569"/>
   <text x="850.0" y="484" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="500">3.011 s</text>
   <line x1="12" y1="522" x2="948" y2="522" stroke="#1E293B" stroke-width="1"/>
-  <text x="12" y="542" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Source: ClickBench official 99,997,497-row hits dataset (43 queries, linear scale) · TenzzaDB measured 2026-12-06–2026-12-13.</text>
+  <text x="12" y="542" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5">Source: ClickBench official 99,997,497-row hits dataset (43 queries, linear scale) · TenzzaDB measured 2026-12-06–2026-12-14.</text>
 </svg>

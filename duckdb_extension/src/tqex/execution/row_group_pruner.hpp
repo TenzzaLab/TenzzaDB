@@ -4,17 +4,22 @@
 #pragma once
 
 #include "runtime/table_cache_invalidation.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 #include "tqex_gpu_column_store_c_api.h"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/constants.hpp"
 #include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/common/types/date.hpp"
+#include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/filter/in_filter.hpp"
 #include "duckdb/planner/filter/null_filter.hpp"
 #include "duckdb/planner/filter/optional_filter.hpp"
@@ -32,9 +37,13 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
+#include <memory>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -138,6 +147,7 @@ struct RowGroupCollectionView {
     RowGroupCollection *collection;
     RowGroup *rg0;
     uint64_t total_rows;
+    std::shared_ptr<TzdbTableHandle> tzdb;
 
     RowGroupCollectionView() : collection(nullptr), rg0(nullptr), total_rows(0ULL) {}
     RowGroupCollectionView(const RowGroupCollectionView &) = delete;
@@ -148,15 +158,26 @@ struct RowGroupCollectionView {
     }
 
     // Initializes minimal RG-0 TableScanState using ONLY `filter_col_ids` (or virtual ROW_ID if
-    // empty), pinning zero data blocks and obtaining `rg0->GetCollection()`.
+    // empty), pinning zero data blocks and obtaining `rg0->GetCollection()`, or binds a companion
+    // `.tzdb` handle directly with zero DuckDB page pins.
     inline bool Init(ClientContext &ctx, DuckTableEntry &dt,
                      const std::vector<StorageIndex> &filter_col_ids,
                      bool require_read_only_checkpointed = true) {
         collection = nullptr;
         rg0 = nullptr;
         total_rows = 0ULL;
+        tzdb.reset();
         if (require_read_only_checkpointed && !IsReadOnlyCheckpointed(ctx, dt)) {
             return false;
+        }
+        std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt);
+        if (tz) {
+            if (tz->total_rows() == 0ULL) {
+                return false;
+            }
+            tzdb = tz;
+            total_rows = tz->total_rows();
+            return true;
         }
         const uint64_t rows = dt.GetStorage().GetTotalRows();
         if (rows == 0ULL) {
@@ -195,6 +216,8 @@ struct RowGroupCollectionView {
     inline RowGroupCollection *Collection() const { return collection; }
     inline RowGroup *FirstRowGroup() const { return rg0; }
     inline uint64_t TotalRows() const { return total_rows; }
+    inline bool IsTzdb() const { return static_cast<bool>(tzdb); }
+    inline const std::shared_ptr<TzdbTableHandle> &Tzdb() const { return tzdb; }
 };
 
 struct RowGroupPruner {
@@ -794,7 +817,8 @@ struct RowGroupPruner {
     }
 
     // Convenience overload: opens a minimal RG-0 TableScanState on ONLY the filter columns
-    // referenced by `preds`, then prunes all RowGroups with zero data block pins.
+    // referenced by `preds` (or binds companion `.tzdb` metadata directly), then prunes all
+    // RowGroups with zero data block pins.
     static inline bool PruneRowGroups(ClientContext &ctx, DuckTableEntry &dt,
                                       const std::vector<RgFilterPred> &preds,
                                       RowGroupCollectionView &view_out,
@@ -810,7 +834,689 @@ struct RowGroupPruner {
         if (!view_out.Init(ctx, dt, filter_cols)) {
             return false;
         }
+        if (view_out.IsTzdb()) {
+            return PruneRowGroupsTzdb(*view_out.Tzdb(), preds, out);
+        }
         return PruneRowGroups(*view_out.Collection(), preds, out);
+    }
+
+    static inline bool PruneRowGroupsView(const RowGroupCollectionView &view,
+                                          const std::vector<RgFilterPred> &preds,
+                                          RowGroupPruneResult &out) {
+        if (view.IsTzdb()) {
+            return PruneRowGroupsTzdb(*view.Tzdb(), preds, out);
+        }
+        if (!view.Collection()) {
+            out.Clear();
+            return false;
+        }
+        return PruneRowGroups(*view.Collection(), preds, out);
+    }
+
+    // ========================================================================
+    // Companion `.tzdb` Zero-I/O ZoneMap + Bloom64 Row-Group Pruning & Metadata
+    // ========================================================================
+
+    static inline bool EvalSignedOrUnsignedTzdbI64(const TzdbRgZoneMap &zm, RgPredOp op,
+                                                   int64_t cv) {
+        if (zm.is_floating) {
+            return true;
+        }
+        if (zm.is_unsigned) {
+            if (cv < 0LL) {
+                if (op == RG_PRED_EQ || op == RG_PRED_LT || op == RG_PRED_LE) {
+                    return false;
+                }
+                return true;
+            }
+            const uint64_t uv = static_cast<uint64_t>(cv);
+            if (zm.has_min_max) {
+                uint64_t mn_u = 0ULL;
+                uint64_t mx_u = 0ULL;
+                std::memcpy(&mn_u, &zm.min_i64, 8u);
+                std::memcpy(&mx_u, &zm.max_i64, 8u);
+                if (op == RG_PRED_EQ && (uv < mn_u || uv > mx_u)) return false;
+                if (op == RG_PRED_NE && mn_u == uv && mx_u == uv) return false;
+                if (op == RG_PRED_LT && mn_u >= uv) return false;
+                if (op == RG_PRED_LE && mn_u > uv) return false;
+                if (op == RG_PRED_GT && mx_u <= uv) return false;
+                if (op == RG_PRED_GE && mx_u < uv) return false;
+            }
+            if (op == RG_PRED_EQ &&
+                !tzdb_bloom64_may_contain_hash(zm.bloom64, tzdb_mix64(uv))) {
+                return false;
+            }
+            return true;
+        }
+        if (zm.has_min_max) {
+            if (op == RG_PRED_EQ && (cv < zm.min_i64 || cv > zm.max_i64)) return false;
+            if (op == RG_PRED_NE && zm.min_i64 == cv && zm.max_i64 == cv) return false;
+            if (op == RG_PRED_LT && zm.min_i64 >= cv) return false;
+            if (op == RG_PRED_LE && zm.min_i64 > cv) return false;
+            if (op == RG_PRED_GT && zm.max_i64 <= cv) return false;
+            if (op == RG_PRED_GE && zm.max_i64 < cv) return false;
+        }
+        if (op == RG_PRED_EQ &&
+            !tzdb_bloom64_may_contain_hash(zm.bloom64, tzdb_mix64(static_cast<uint64_t>(cv)))) {
+            return false;
+        }
+        return true;
+    }
+
+    static inline bool EvalPredOnTzdbChunk(const RgFilterPred &pred, const TzdbColSchema &schema,
+                                           const TzdbChunkDesc &chunk) {
+        if (pred.op == RG_PRED_UNKNOWN_KEEP) {
+            return true;
+        }
+        const TzdbRgZoneMap &zm = chunk.zone_map;
+        const bool all_null =
+            (chunk.row_count == 0u || chunk.validity_mode == TZDB_VAL_ALL_NULL ||
+             zm.null_count >= chunk.row_count);
+        if (pred.op == RG_PRED_IS_NULL) {
+            return zm.null_count > 0ULL;
+        }
+        if (pred.op == RG_PRED_IS_NOT_NULL) {
+            return !all_null;
+        }
+        if (schema.logical_type == TZDB_TYPE_VARCHAR || schema.logical_type == TZDB_TYPE_HUGEINT ||
+            IsTzdbFixedFloating(schema.logical_type)) {
+            if (pred.op == RG_PRED_IN) {
+                if (pred.seed_has_null && zm.null_count > 0ULL) return true;
+                if (pred.in_vals.empty() || all_null) return false;
+            } else if (all_null) {
+                return false;
+            }
+            return true;
+        }
+        if (pred.op == RG_PRED_IN) {
+            if (pred.seed_has_null && zm.null_count > 0ULL) {
+                return true;
+            }
+            if (pred.in_vals.empty() || all_null) {
+                return false;
+            }
+            for (size_t i = 0; i < pred.in_vals.size(); ++i) {
+                if (EvalSignedOrUnsignedTzdbI64(zm, RG_PRED_EQ, pred.in_vals[i])) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (all_null) {
+            return false;
+        }
+        return EvalSignedOrUnsignedTzdbI64(zm, pred.op, pred.val);
+    }
+
+    static inline bool MapExprCmpToRgPredOp(ExpressionType cmp_type, RgPredOp &out) {
+        switch (cmp_type) {
+        case ExpressionType::COMPARE_EQUAL:
+            out = RG_PRED_EQ;
+            return true;
+        case ExpressionType::COMPARE_NOTEQUAL:
+            out = RG_PRED_NE;
+            return true;
+        case ExpressionType::COMPARE_LESSTHAN:
+            out = RG_PRED_LT;
+            return true;
+        case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+            out = RG_PRED_LE;
+            return true;
+        case ExpressionType::COMPARE_GREATERTHAN:
+            out = RG_PRED_GT;
+            return true;
+        case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+            out = RG_PRED_GE;
+            return true;
+        default:
+            return false;
+        }
+    }
+
+    static inline bool EvalTzdbComparisonValue(const TzdbColSchema &schema,
+                                               const TzdbChunkDesc &chunk, ExpressionType cmp_type,
+                                               const Value &val, const LogicalType &col_type) {
+        const TzdbRgZoneMap &zm = chunk.zone_map;
+        if (cmp_type != ExpressionType::COMPARE_EQUAL &&
+            cmp_type != ExpressionType::COMPARE_NOTEQUAL &&
+            cmp_type != ExpressionType::COMPARE_LESSTHAN &&
+            cmp_type != ExpressionType::COMPARE_LESSTHANOREQUALTO &&
+            cmp_type != ExpressionType::COMPARE_GREATERTHAN &&
+            cmp_type != ExpressionType::COMPARE_GREATERTHANOREQUALTO) {
+            return true;
+        }
+        if (val.IsNull()) {
+            return false;
+        }
+        if (chunk.row_count == 0u || chunk.validity_mode == TZDB_VAL_ALL_NULL ||
+            zm.null_count >= chunk.row_count) {
+            return false;
+        }
+
+        if (schema.logical_type == TZDB_TYPE_VARCHAR) {
+            if (val.type().id() != LogicalTypeId::VARCHAR) {
+                return true;
+            }
+            const std::string &sv = StringValue::Get(val);
+            const uint8_t *sp =
+                sv.empty() ? nullptr : reinterpret_cast<const uint8_t *>(sv.data());
+            const uint32_t slen = static_cast<uint32_t>(sv.size());
+            if (cmp_type == ExpressionType::COMPARE_NOTEQUAL && slen == 0u) {
+                // extra_u32_1 holds total_dict_bytes / bytes_len / str_len across all VARCHAR codecs.
+                if (chunk.extra_u32_1 == 0u) {
+                    return false;
+                }
+            }
+            if (cmp_type == ExpressionType::COMPARE_EQUAL && slen > chunk.extra_u32_1) {
+                return false;
+            }
+            const uint64_t p8 = tzdb_str_prefix8_be(sp, slen);
+            if (zm.has_min_max) {
+                if (cmp_type == ExpressionType::COMPARE_EQUAL) {
+                    if (p8 < zm.min_str8 || p8 > zm.max_str8) return false;
+                } else if (cmp_type == ExpressionType::COMPARE_LESSTHAN) {
+                    if (sv.empty() || p8 < zm.min_str8) return false;
+                } else if (cmp_type == ExpressionType::COMPARE_LESSTHANOREQUALTO) {
+                    if (p8 < zm.min_str8) return false;
+                } else if (cmp_type == ExpressionType::COMPARE_GREATERTHAN ||
+                           cmp_type == ExpressionType::COMPARE_GREATERTHANOREQUALTO) {
+                    if (p8 > zm.max_str8) return false;
+                }
+            }
+            if (cmp_type == ExpressionType::COMPARE_EQUAL) {
+                const uint64_t h = tzdb_hash_bytes64(sp, slen);
+                if (!tzdb_bloom64_may_contain_hash(zm.bloom64, h)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        if (schema.logical_type == TZDB_TYPE_HUGEINT) {
+            Value cv;
+            try {
+                cv = (val.type() == col_type) ? val : val.DefaultCastAs(col_type);
+            } catch (...) {
+                return true;
+            }
+            if (cv.IsNull() || cv.type().InternalType() != PhysicalType::INT128) {
+                return true;
+            }
+            const hugeint_t hv = cv.GetValueUnsafe<hugeint_t>();
+            if (cmp_type == ExpressionType::COMPARE_EQUAL) {
+                const uint64_t h = tzdb_hash_bytes64(reinterpret_cast<const uint8_t *>(&hv), 16u);
+                if (!tzdb_bloom64_may_contain_hash(zm.bloom64, h)) {
+                    return false;
+                }
+            }
+            const int64_t expected_hi = (static_cast<int64_t>(hv.lower) < 0) ? -1LL : 0LL;
+            if (zm.has_min_max && !zm.is_floating && !zm.is_unsigned && hv.upper == expected_hi) {
+                const int64_t c = static_cast<int64_t>(hv.lower);
+                if (cmp_type == ExpressionType::COMPARE_EQUAL &&
+                    (c < zm.min_i64 || c > zm.max_i64)) {
+                    return false;
+                }
+                if (cmp_type == ExpressionType::COMPARE_NOTEQUAL && zm.min_i64 == c &&
+                    zm.max_i64 == c) {
+                    return false;
+                }
+                if (cmp_type == ExpressionType::COMPARE_LESSTHAN && zm.min_i64 >= c) return false;
+                if (cmp_type == ExpressionType::COMPARE_LESSTHANOREQUALTO && zm.min_i64 > c) {
+                    return false;
+                }
+                if (cmp_type == ExpressionType::COMPARE_GREATERTHAN && zm.max_i64 <= c) {
+                    return false;
+                }
+                if (cmp_type == ExpressionType::COMPARE_GREATERTHANOREQUALTO && zm.max_i64 < c) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        if (IsTzdbFixedFloating(schema.logical_type)) {
+            Value cv;
+            try {
+                cv = (val.type() == col_type) ? val : val.DefaultCastAs(col_type);
+            } catch (...) {
+                return true;
+            }
+            if (cv.IsNull()) {
+                return false;
+            }
+            double dv = 0.0;
+            uint64_t raw_u64 = 0ULL;
+            if (schema.logical_type == TZDB_TYPE_FLOAT && cv.type().id() == LogicalTypeId::FLOAT) {
+                const float fv = cv.GetValueUnsafe<float>();
+                dv = static_cast<double>(fv);
+                uint32_t bits = 0u;
+                std::memcpy(&bits, &fv, 4u);
+                raw_u64 = static_cast<uint64_t>(bits);
+            } else if (schema.logical_type == TZDB_TYPE_DOUBLE &&
+                       cv.type().id() == LogicalTypeId::DOUBLE) {
+                dv = cv.GetValueUnsafe<double>();
+                std::memcpy(&raw_u64, &dv, 8u);
+            } else {
+                return true;
+            }
+            if (std::isnan(dv)) {
+                return true;
+            }
+            if (zm.has_min_max && zm.is_floating && !std::isnan(zm.min_f64) &&
+                !std::isnan(zm.max_f64)) {
+                if (cmp_type == ExpressionType::COMPARE_EQUAL &&
+                    (dv < zm.min_f64 || dv > zm.max_f64)) {
+                    return false;
+                }
+                if (cmp_type == ExpressionType::COMPARE_LESSTHAN && zm.min_f64 >= dv) return false;
+                if (cmp_type == ExpressionType::COMPARE_LESSTHANOREQUALTO && zm.min_f64 > dv) {
+                    return false;
+                }
+                if (cmp_type == ExpressionType::COMPARE_GREATERTHAN && zm.max_f64 <= dv) {
+                    return false;
+                }
+                if (cmp_type == ExpressionType::COMPARE_GREATERTHANOREQUALTO && zm.max_f64 < dv) {
+                    return false;
+                }
+            }
+            if (cmp_type == ExpressionType::COMPARE_EQUAL && dv != 0.0) {
+                if (!tzdb_bloom64_may_contain_hash(zm.bloom64, tzdb_mix64(raw_u64))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Signed / unsigned fixed-width integral, temporal, bool, and decimal16/32/64.
+        Value cv;
+        try {
+            cv = (val.type() == col_type) ? val : val.DefaultCastAs(col_type);
+        } catch (...) {
+            return true;
+        }
+        if (cv.IsNull()) {
+            return false;
+        }
+
+        if (!zm.is_unsigned) {
+            int64_t sv = 0LL;
+            switch (cv.type().InternalType()) {
+            case PhysicalType::INT8:
+                sv = static_cast<int64_t>(cv.GetValueUnsafe<int8_t>());
+                break;
+            case PhysicalType::INT16:
+                sv = static_cast<int64_t>(cv.GetValueUnsafe<int16_t>());
+                break;
+            case PhysicalType::INT32:
+                sv = static_cast<int64_t>(cv.GetValueUnsafe<int32_t>());
+                break;
+            case PhysicalType::INT64:
+                sv = cv.GetValueUnsafe<int64_t>();
+                break;
+            default:
+                return true;
+            }
+            RgPredOp op = RG_PRED_UNKNOWN_KEEP;
+            if (!MapExprCmpToRgPredOp(cmp_type, op)) return true;
+            return EvalSignedOrUnsignedTzdbI64(zm, op, sv);
+        }
+
+        uint64_t uv = 0ULL;
+        switch (cv.type().InternalType()) {
+        case PhysicalType::BOOL:
+            uv = cv.GetValueUnsafe<bool>() ? 1ULL : 0ULL;
+            break;
+        case PhysicalType::UINT8:
+            uv = static_cast<uint64_t>(cv.GetValueUnsafe<uint8_t>());
+            break;
+        case PhysicalType::UINT16:
+            uv = static_cast<uint64_t>(cv.GetValueUnsafe<uint16_t>());
+            break;
+        case PhysicalType::UINT32:
+            uv = static_cast<uint64_t>(cv.GetValueUnsafe<uint32_t>());
+            break;
+        case PhysicalType::UINT64:
+            uv = cv.GetValueUnsafe<uint64_t>();
+            break;
+        default:
+            return true;
+        }
+        if (zm.has_min_max) {
+            uint64_t mn_u = 0ULL;
+            uint64_t mx_u = 0ULL;
+            std::memcpy(&mn_u, &zm.min_i64, 8u);
+            std::memcpy(&mx_u, &zm.max_i64, 8u);
+            if (cmp_type == ExpressionType::COMPARE_EQUAL && (uv < mn_u || uv > mx_u)) return false;
+            if (cmp_type == ExpressionType::COMPARE_NOTEQUAL && mn_u == uv && mx_u == uv) {
+                return false;
+            }
+            if (cmp_type == ExpressionType::COMPARE_LESSTHAN && mn_u >= uv) return false;
+            if (cmp_type == ExpressionType::COMPARE_LESSTHANOREQUALTO && mn_u > uv) return false;
+            if (cmp_type == ExpressionType::COMPARE_GREATERTHAN && mx_u <= uv) return false;
+            if (cmp_type == ExpressionType::COMPARE_GREATERTHANOREQUALTO && mx_u < uv) return false;
+        }
+        if (cmp_type == ExpressionType::COMPARE_EQUAL &&
+            !tzdb_bloom64_may_contain_hash(zm.bloom64, tzdb_mix64(uv))) {
+            return false;
+        }
+        return true;
+    }
+
+    static inline bool EvalTableFilterOnTzdbChunk(const TableFilter &filter,
+                                                  const TzdbColSchema &schema,
+                                                  const TzdbChunkDesc &chunk,
+                                                  const LogicalType &col_type) {
+        const TzdbRgZoneMap &zm = chunk.zone_map;
+        switch (filter.filter_type) {
+        case TableFilterType::IS_NULL:
+            return zm.null_count > 0ULL;
+        case TableFilterType::IS_NOT_NULL:
+            return chunk.row_count > 0u && chunk.validity_mode != TZDB_VAL_ALL_NULL &&
+                   zm.null_count < chunk.row_count;
+        case TableFilterType::OPTIONAL_FILTER: {
+            const auto &opt = filter.Cast<OptionalFilter>();
+            if (!opt.child_filter) {
+                return true;
+            }
+            return EvalTableFilterOnTzdbChunk(*opt.child_filter, schema, chunk, col_type);
+        }
+        case TableFilterType::CONJUNCTION_AND: {
+            const auto &conj = filter.Cast<ConjunctionAndFilter>();
+            for (size_t i = 0; i < conj.child_filters.size(); ++i) {
+                if (conj.child_filters[i] &&
+                    !EvalTableFilterOnTzdbChunk(*conj.child_filters[i], schema, chunk, col_type)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case TableFilterType::CONJUNCTION_OR: {
+            const auto &conj = filter.Cast<ConjunctionOrFilter>();
+            if (conj.child_filters.empty()) {
+                return true;
+            }
+            for (size_t i = 0; i < conj.child_filters.size(); ++i) {
+                if (!conj.child_filters[i] ||
+                    EvalTableFilterOnTzdbChunk(*conj.child_filters[i], schema, chunk, col_type)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case TableFilterType::CONSTANT_COMPARISON: {
+            const auto &cf = filter.Cast<ConstantFilter>();
+            return EvalTzdbComparisonValue(schema, chunk, cf.comparison_type, cf.constant,
+                                           col_type);
+        }
+        case TableFilterType::IN_FILTER: {
+            const auto &inf = filter.Cast<InFilter>();
+            if (inf.values.empty()) {
+                return false;
+            }
+            for (size_t i = 0; i < inf.values.size(); ++i) {
+                if (EvalTzdbComparisonValue(schema, chunk, ExpressionType::COMPARE_EQUAL,
+                                            inf.values[i], col_type)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        case TableFilterType::EXPRESSION_FILTER: {
+            // Conservative VARCHAR LIKE / prefix / suffix / contains pruning via exact
+            // chunk length upper-bound (`extra_u32_1`) and 8-byte prefix bounds.
+            if (schema.logical_type != TZDB_TYPE_VARCHAR) {
+                return true;
+            }
+            const auto &ef = filter.Cast<ExpressionFilter>();
+            if (!ef.expr || ef.expr->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+                return true;
+            }
+            const auto &fn = ef.expr->Cast<BoundFunctionExpression>();
+            if (fn.children.size() != 2u || !fn.children[1] ||
+                fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+                return true;
+            }
+            const Value &pat_val = fn.children[1]->Cast<BoundConstantExpression>().value;
+            if (pat_val.IsNull() || pat_val.type().id() != LogicalTypeId::VARCHAR) {
+                return true;
+            }
+            if (chunk.row_count == 0u || chunk.validity_mode == TZDB_VAL_ALL_NULL ||
+                zm.null_count >= chunk.row_count) {
+                return false;
+            }
+            const std::string &pat = StringValue::Get(pat_val);
+            if (fn.function.name == "contains" || fn.function.name == "suffix") {
+                if (pat.size() > static_cast<size_t>(chunk.extra_u32_1)) {
+                    return false;
+                }
+                return true;
+            }
+            if (fn.function.name == "prefix") {
+                if (pat.size() > static_cast<size_t>(chunk.extra_u32_1)) {
+                    return false;
+                }
+                if (zm.has_min_max && !pat.empty()) {
+                    const uint32_t plen = static_cast<uint32_t>(pat.size());
+                    const uint64_t p8_lo = tzdb_str_prefix8_be(
+                        reinterpret_cast<const uint8_t *>(pat.data()), plen);
+                    const uint64_t p8_hi =
+                        (plen >= 8u) ? p8_lo : (p8_lo | ((1ULL << ((8u - plen) * 8u)) - 1ULL));
+                    if (zm.max_str8 < p8_lo || zm.min_str8 > p8_hi) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if (fn.function.name == "~~") {
+                size_t min_bytes = 0u;
+                size_t fixed_prefix = 0u;
+                bool in_prefix = true;
+                for (size_t i = 0; i < pat.size(); ++i) {
+                    const char ch = pat[i];
+                    if (ch == '%') {
+                        in_prefix = false;
+                        continue;
+                    }
+                    ++min_bytes;
+                    if (ch == '_') {
+                        in_prefix = false;
+                    } else if (in_prefix) {
+                        ++fixed_prefix;
+                    }
+                }
+                if (min_bytes > static_cast<size_t>(chunk.extra_u32_1)) {
+                    return false;
+                }
+                if (zm.has_min_max && fixed_prefix > 0u) {
+                    const uint32_t plen = static_cast<uint32_t>(fixed_prefix);
+                    const uint64_t p8_lo = tzdb_str_prefix8_be(
+                        reinterpret_cast<const uint8_t *>(pat.data()), plen);
+                    const uint64_t p8_hi =
+                        (plen >= 8u) ? p8_lo : (p8_lo | ((1ULL << ((8u - plen) * 8u)) - 1ULL));
+                    if (zm.max_str8 < p8_lo || zm.min_str8 > p8_hi) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            return true;
+        }
+        default:
+            return true;
+        }
+    }
+
+    static inline bool PruneRowGroupsTzdb(const TzdbTableHandle &tz,
+                                          const std::vector<RgFilterPred> &preds,
+                                          RowGroupPruneResult &out) {
+        out.Clear();
+        const uint32_t num_rgs = tz.rg_count();
+        out.total_rgs = num_rgs;
+        out.total_rows = tz.total_rows();
+        out.surviving.reserve(num_rgs);
+
+        for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
+            const uint32_t rc = tz.row_count(rg);
+            if (rc == 0u) {
+                out.pruned_rgs += 1u;
+                continue;
+            }
+            bool keep = true;
+            for (size_t p = 0; p < preds.size(); ++p) {
+                const RgFilterPred &pred = preds[p];
+                if (pred.op == RG_PRED_UNKNOWN_KEEP || pred.col_primary_idx >= tz.num_cols()) {
+                    continue;
+                }
+                const uint32_t cidx = static_cast<uint32_t>(pred.col_primary_idx);
+                if (!EvalPredOnTzdbChunk(pred, tz.col_schema(cidx), tz.chunk(cidx, rg))) {
+                    keep = false;
+                    break;
+                }
+            }
+            if (keep) {
+                RowGroupInfo info;
+                info.rg_idx = rg;
+                info.row_start = tz.row_start(rg);
+                info.row_count = rc;
+                out.surviving.push_back(info);
+                out.surviving_rows += static_cast<uint64_t>(rc);
+            } else {
+                out.pruned_rgs += 1u;
+            }
+        }
+        return true;
+    }
+
+    static inline bool PruneRowGroupsFromTableFiltersTzdb(
+        const TzdbTableHandle &tz, const TableFilterSet *table_filters,
+        const vector<StorageIndex> &scan_column_ids, const vector<LogicalType> &scan_output_types,
+        RowGroupPruneResult &out) {
+        out.Clear();
+        const uint32_t num_rgs = tz.rg_count();
+        out.total_rgs = num_rgs;
+        out.total_rows = tz.total_rows();
+
+        struct BoundColFilter {
+            uint32_t col_idx;
+            LogicalType col_type;
+            const TableFilter *filter;
+        };
+        std::vector<BoundColFilter> bound_filters;
+        if (table_filters) {
+            bound_filters.reserve(table_filters->filters.size());
+            for (auto it = table_filters->filters.begin(); it != table_filters->filters.end();
+                 ++it) {
+                const idx_t scan_col = it->first;
+                if (!it->second || scan_col >= scan_column_ids.size() ||
+                    scan_col >= scan_output_types.size() ||
+                    scan_column_ids[scan_col].IsRowIdColumn() ||
+                    scan_column_ids[scan_col].GetPrimaryIndex() >= tz.num_cols()) {
+                    continue;
+                }
+                BoundColFilter bf;
+                bf.col_idx = static_cast<uint32_t>(scan_column_ids[scan_col].GetPrimaryIndex());
+                bf.col_type = scan_output_types[scan_col];
+                bf.filter = it->second.get();
+                bound_filters.push_back(bf);
+            }
+        }
+
+        out.surviving.reserve(num_rgs);
+        for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
+            const uint32_t rc = tz.row_count(rg);
+            if (rc == 0u) {
+                out.pruned_rgs += 1u;
+                continue;
+            }
+            bool keep = true;
+            for (size_t f = 0; f < bound_filters.size(); ++f) {
+                const BoundColFilter &bf = bound_filters[f];
+                if (!EvalTableFilterOnTzdbChunk(*bf.filter, tz.col_schema(bf.col_idx),
+                                                tz.chunk(bf.col_idx, rg), bf.col_type)) {
+                    keep = false;
+                    break;
+                }
+            }
+            if (keep) {
+                RowGroupInfo info;
+                info.rg_idx = rg;
+                info.row_start = tz.row_start(rg);
+                info.row_count = rc;
+                out.surviving.push_back(info);
+                out.surviving_rows += static_cast<uint64_t>(rc);
+            } else {
+                out.pruned_rgs += 1u;
+            }
+        }
+        return true;
+    }
+
+    static inline bool PruneRowGroupsFromTableFiltersView(
+        const RowGroupCollectionView &view, const TableFilterSet *table_filters,
+        const vector<StorageIndex> &scan_column_ids, const vector<LogicalType> &scan_output_types,
+        RowGroupPruneResult &out) {
+        if (view.IsTzdb()) {
+            return PruneRowGroupsFromTableFiltersTzdb(*view.Tzdb(), table_filters, scan_column_ids,
+                                                      scan_output_types, out);
+        }
+        if (!view.Collection()) {
+            out.Clear();
+            return false;
+        }
+        return PruneRowGroupsFromTableFilters(*view.Collection(), table_filters, scan_column_ids,
+                                              scan_output_types, out);
+    }
+
+    static inline bool PruneSurvivingByTzdbStringStats(const TzdbTableHandle &tz,
+                                                       idx_t col_primary_idx,
+                                                       bool require_nonempty, uint32_t min_len,
+                                                       bool negate_like,
+                                                       std::vector<RowGroupInfo> &surviving_inout,
+                                                       uint64_t &surviving_rows_inout,
+                                                       uint32_t &extra_pruned_out) {
+        extra_pruned_out = 0u;
+        if (surviving_inout.empty() || col_primary_idx >= tz.num_cols()) {
+            return true;
+        }
+        const uint32_t cidx = static_cast<uint32_t>(col_primary_idx);
+        if (tz.col_schema(cidx).logical_type != TZDB_TYPE_VARCHAR) {
+            return true;
+        }
+        std::vector<RowGroupInfo> kept;
+        kept.reserve(surviving_inout.size());
+        uint64_t kept_rows = 0ULL;
+        for (size_t i = 0; i < surviving_inout.size(); ++i) {
+            const RowGroupInfo &info = surviving_inout[i];
+            if (info.rg_idx >= tz.rg_count()) {
+                kept.push_back(info);
+                kept_rows += static_cast<uint64_t>(info.row_count);
+                continue;
+            }
+            const TzdbChunkDesc &cd = tz.chunk(cidx, info.rg_idx);
+            const bool all_null =
+                (cd.row_count == 0u || cd.validity_mode == TZDB_VAL_ALL_NULL ||
+                 cd.zone_map.null_count >= cd.row_count);
+            bool keep = true;
+            if (all_null) {
+                // Both `col <> ''` and `col [NOT] LIKE ...` evaluate to NULL on all-NULL RGs.
+                keep = false;
+            } else if (require_nonempty && cd.extra_u32_1 == 0u) {
+                keep = false;
+            } else if (!negate_like && min_len > 0u && cd.extra_u32_1 < min_len) {
+                keep = false;
+            }
+            if (keep) {
+                kept.push_back(info);
+                kept_rows += static_cast<uint64_t>(info.row_count);
+            } else {
+                extra_pruned_out += 1u;
+            }
+        }
+        if (extra_pruned_out > 0u) {
+            surviving_inout.swap(kept);
+            surviving_rows_inout = kept_rows;
+        }
+        return true;
     }
 
     // Prunes RowGroups directly using a DuckDB TableFilterSet mapped via scan column_ids/types.
@@ -1131,6 +1837,176 @@ struct RowGroupPruner {
         out.has_minmax = have_any_nonnull_rg;
         out.valid = true;
         return true;
+    }
+
+    static inline bool PruneRowGroupsFromTableFilters(
+        ClientContext &ctx, DuckTableEntry &dt, const TableFilterSet *table_filters,
+        const vector<StorageIndex> &scan_column_ids, const vector<LogicalType> &scan_output_types,
+        RowGroupCollectionView &view_out, RowGroupPruneResult &out) {
+        out.Clear();
+        std::vector<StorageIndex> empty_cols;
+        if (!view_out.Init(ctx, dt, empty_cols)) {
+            return false;
+        }
+        return PruneRowGroupsFromTableFiltersView(view_out, table_filters, scan_column_ids,
+                                                  scan_output_types, out);
+    }
+
+    static inline bool OrderRowGroupsForTopKTzdb(const TzdbTableHandle &tz,
+                                                 idx_t order_col_primary_idx,
+                                                 const LogicalType &order_col_type, bool descending,
+                                                 bool nulls_first,
+                                                 std::vector<RowGroupInfo> &surviving_inout) {
+        (void)order_col_type;
+        if (order_col_primary_idx >= tz.num_cols()) {
+            return false;
+        }
+        const uint32_t cidx = static_cast<uint32_t>(order_col_primary_idx);
+        const TzdbColSchema &sc = tz.col_schema(cidx);
+        for (size_t i = 0; i < surviving_inout.size(); ++i) {
+            RowGroupInfo &info = surviving_inout[i];
+            if (info.rg_idx >= tz.rg_count()) {
+                return false;
+            }
+            const TzdbChunkDesc &cd = tz.chunk(cidx, info.rg_idx);
+            const TzdbRgZoneMap &zm = cd.zone_map;
+            info.has_order_minmax = false;
+            info.order_can_have_null = (zm.null_count > 0ULL);
+            info.order_min = 0LL;
+            info.order_max = 0LL;
+            const bool all_null =
+                (cd.row_count == 0u || cd.validity_mode == TZDB_VAL_ALL_NULL ||
+                 zm.null_count >= cd.row_count);
+            if (!all_null && zm.has_min_max && !zm.is_floating &&
+                sc.logical_type != TZDB_TYPE_VARCHAR && sc.logical_type != TZDB_TYPE_HUGEINT) {
+                if (zm.is_unsigned) {
+                    uint64_t mn_u = 0ULL;
+                    uint64_t mx_u = 0ULL;
+                    std::memcpy(&mn_u, &zm.min_i64, 8u);
+                    std::memcpy(&mx_u, &zm.max_i64, 8u);
+                    const uint64_t lim =
+                        static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+                    if (mn_u <= lim && mx_u <= lim && mn_u <= mx_u) {
+                        info.has_order_minmax = true;
+                        info.order_min = static_cast<int64_t>(mn_u);
+                        info.order_max = static_cast<int64_t>(mx_u);
+                    }
+                } else if (zm.min_i64 <= zm.max_i64) {
+                    info.has_order_minmax = true;
+                    info.order_min = zm.min_i64;
+                    info.order_max = zm.max_i64;
+                }
+            }
+        }
+        std::sort(surviving_inout.begin(), surviving_inout.end(),
+                  TopKRowGroupOrderCmp(descending, nulls_first));
+        return true;
+    }
+
+    static inline bool OrderRowGroupsForTopKView(const RowGroupCollectionView &view,
+                                                 idx_t order_col_primary_idx,
+                                                 const LogicalType &order_col_type, bool descending,
+                                                 bool nulls_first,
+                                                 std::vector<RowGroupInfo> &surviving_inout) {
+        if (view.IsTzdb()) {
+            return OrderRowGroupsForTopKTzdb(*view.Tzdb(), order_col_primary_idx, order_col_type,
+                                             descending, nulls_first, surviving_inout);
+        }
+        if (!view.Collection()) {
+            return false;
+        }
+        return OrderRowGroupsForTopK(*view.Collection(), order_col_primary_idx, order_col_type,
+                                     descending, nulls_first, surviving_inout);
+    }
+
+    static inline bool ComputeTableZoneMapSummaryTzdb(const TzdbTableHandle &tz,
+                                                      idx_t col_primary_idx,
+                                                      const LogicalType &col_type,
+                                                      TableZoneMapSummary &out) {
+        (void)col_type;
+        out = TableZoneMapSummary();
+        if (col_primary_idx >= tz.num_cols()) {
+            return false;
+        }
+        const uint32_t cidx = static_cast<uint32_t>(col_primary_idx);
+        const TzdbColSchema &sc = tz.col_schema(cidx);
+        if (sc.logical_type == TZDB_TYPE_VARCHAR || sc.logical_type == TZDB_TYPE_HUGEINT ||
+            IsTzdbFixedFloating(sc.logical_type)) {
+            return false;
+        }
+        const uint32_t num_rgs = tz.rg_count();
+        bool have_any_nonnull_rg = false;
+        for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
+            const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
+            const TzdbRgZoneMap &zm = cd.zone_map;
+            out.total_rgs += 1u;
+            out.total_rows += static_cast<uint64_t>(cd.row_count);
+            if (cd.row_count == 0u) {
+                continue;
+            }
+            if (zm.null_count > 0ULL) {
+                out.can_have_null = true;
+            }
+            if (cd.validity_mode == TZDB_VAL_ALL_NULL || zm.null_count >= cd.row_count) {
+                continue;
+            }
+            out.can_have_no_null = true;
+            if (!zm.has_min_max || zm.is_floating) {
+                out = TableZoneMapSummary();
+                return false;
+            }
+            int64_t mn = 0LL;
+            int64_t mx = 0LL;
+            if (zm.is_unsigned) {
+                uint64_t mn_u = 0ULL;
+                uint64_t mx_u = 0ULL;
+                std::memcpy(&mn_u, &zm.min_i64, 8u);
+                std::memcpy(&mx_u, &zm.max_i64, 8u);
+                const uint64_t lim = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+                if (mn_u > lim || mx_u > lim || mn_u > mx_u) {
+                    out = TableZoneMapSummary();
+                    return false;
+                }
+                mn = static_cast<int64_t>(mn_u);
+                mx = static_cast<int64_t>(mx_u);
+            } else {
+                if (zm.min_i64 > zm.max_i64) {
+                    out = TableZoneMapSummary();
+                    return false;
+                }
+                mn = zm.min_i64;
+                mx = zm.max_i64;
+            }
+            if (!have_any_nonnull_rg) {
+                out.min_val = mn;
+                out.max_val = mx;
+                have_any_nonnull_rg = true;
+            } else {
+                if (mn < out.min_val) out.min_val = mn;
+                if (mx > out.max_val) out.max_val = mx;
+            }
+        }
+        if (out.total_rows != tz.total_rows()) {
+            out = TableZoneMapSummary();
+            return false;
+        }
+        out.has_minmax = have_any_nonnull_rg;
+        out.valid = true;
+        return true;
+    }
+
+    static inline bool ComputeTableZoneMapSummaryView(const RowGroupCollectionView &view,
+                                                      idx_t col_primary_idx,
+                                                      const LogicalType &col_type,
+                                                      TableZoneMapSummary &out) {
+        if (view.IsTzdb()) {
+            return ComputeTableZoneMapSummaryTzdb(*view.Tzdb(), col_primary_idx, col_type, out);
+        }
+        if (!view.Collection()) {
+            out = TableZoneMapSummary();
+            return false;
+        }
+        return ComputeTableZoneMapSummary(*view.Collection(), col_primary_idx, col_type, out);
     }
 };
 

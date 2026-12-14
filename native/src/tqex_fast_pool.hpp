@@ -13,6 +13,7 @@ constexpr unsigned kMaxPoolWorkers = 8;
 constexpr unsigned kPoolSlotsPerWorker = 2;
 constexpr unsigned kPinnedRingSlots = 4;
 constexpr size_t kPinnedSlotBytes = 32ULL << 20;                    // 32 MiB per ring slot
+constexpr size_t kPinnedSlotDeviceBytes = 16ULL << 20;              // 16 MiB persistent device staging per slot
 constexpr size_t kDefaultPinnedBytes = kPinnedRingSlots * kPinnedSlotBytes; // 128 MiB reusable pinned host slab
 constexpr size_t kDefaultDeviceBytes = 256ULL << 20;                // 256 MiB reusable device staging slab
 
@@ -25,6 +26,8 @@ constexpr size_t kDefaultDeviceBytes = 256ULL << 20;                // 256 MiB r
 struct PinnedSlotLease {
     uint8_t *pinned = nullptr;
     size_t bytes = 0;
+    uint8_t *device_staging = nullptr;
+    size_t device_staging_bytes = 0;
     hipStream_t stream = nullptr;
     hipEvent_t event = nullptr;
     int slot_idx = -1;

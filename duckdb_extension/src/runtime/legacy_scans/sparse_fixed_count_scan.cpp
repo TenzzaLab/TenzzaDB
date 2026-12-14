@@ -77,7 +77,8 @@ bool TrySparseFixedKeyCount(ExecutionContext &context, const NativePlan &plan,
 
     const auto &scan = *plan.scan;
     auto &table = scan.bind_data->Cast<TableScanBindData>().table;
-    if (!table.IsDuckTable() || !table.GetStorage().GetTotalRows() || !table.ParentCatalog().GetAttached().IsReadOnly()) {
+    if (!table.IsDuckTable() || !TqexGetTableTotalRows(context.client, table) ||
+        !table.ParentCatalog().GetAttached().IsReadOnly()) {
         return false;
     }
     LogicalType types[2] = {plan.grouped_keys[0].logical_type, plan.grouped_keys[1].logical_type};

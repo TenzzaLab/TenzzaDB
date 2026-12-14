@@ -144,7 +144,7 @@ unique_ptr<TableFilterSet> CopyNativeScanFilters(const LogicalGet &get, bool acc
     }
     auto &bind = get.bind_data->Cast<TableScanBindData>();
     if (!bind.table.IsDuckTable() || bind.table.deleted ||
-        bind.table.GetStorage().GetTotalRows() <
+        TqexGetTableTotalRows(bind.table) <
             NATIVE_FILTER_PUSHDOWN_MIN_ROWS) {
         return filters;
     }

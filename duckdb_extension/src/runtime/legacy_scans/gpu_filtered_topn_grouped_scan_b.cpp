@@ -156,19 +156,28 @@ bool GpuFiltTopNFetchSingleFixedValue(ClientContext &ctx, DuckTableEntry &dt,
     is_null_out = false;
     val_out = 0LL;
     try {
-        vector<StorageIndex> cols;
-        cols.push_back(col_si);
         vector<LogicalType> types;
         types.push_back(col_type);
-        Vector rowid_vec(LogicalType::ROW_TYPE, 1u);
-        FlatVector::GetData<row_t>(rowid_vec)[0] = static_cast<row_t>(row_id);
-        auto &tx = DuckTransaction::Get(ctx, dt.catalog);
-        ColumnFetchState fetch_state;
         DataChunk fetched;
         fetched.Initialize(ctx, types);
-        dt.GetStorage().Fetch(tx, fetched, cols, rowid_vec, 1u, fetch_state);
-        if (fetched.size() != 1u) {
-            return false;
+        if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt)) {
+            std::vector<uint32_t> rids(1u, row_id);
+            std::vector<uint32_t> cids(1u, static_cast<uint32_t>(col_si.GetPrimaryIndex()));
+            std::string err;
+            if (!tz->FetchRowsByIds(rids, cids, fetched, err) || fetched.size() != 1u) {
+                return false;
+            }
+        } else {
+            vector<StorageIndex> cols;
+            cols.push_back(col_si);
+            Vector rowid_vec(LogicalType::ROW_TYPE, 1u);
+            FlatVector::GetData<row_t>(rowid_vec)[0] = static_cast<row_t>(row_id);
+            auto &tx = DuckTransaction::Get(ctx, dt.catalog);
+            ColumnFetchState fetch_state;
+            dt.GetStorage().Fetch(tx, fetched, cols, rowid_vec, 1u, fetch_state);
+            if (fetched.size() != 1u) {
+                return false;
+            }
         }
         const Value v = fetched.GetValue(0, 0);
         if (v.IsNull()) {
@@ -980,7 +989,7 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
     auto &dt = table_entry.Cast<DuckTableEntry>();
     if (!TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) return false;
 
-    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    const uint64_t total_rows = TqexGetTableTotalRows(ctx.client, dt);
     if (!total_rows || total_rows > (1ULL << 30)) return false;
 
     // Extract optional selective fixed predicates (no LIKE predicates)
@@ -1332,7 +1341,7 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
         uint32_t total_pruned = pr.pruned_rgs;
         if (pset.has_nonempty_str && !pr.surviving.empty()) {
             uint32_t ne_pruned = 0u;
-            GpuFiltTopNPruneByStringStats(*rg_view.Collection(), ne_si.GetPrimaryIndex(),
+            GpuFiltTopNPruneByStringStats(rg_view, ne_si.GetPrimaryIndex(),
                                           true, 0u, false, pr.surviving, pr.surviving_rows,
                                           ne_pruned);
             total_pruned += ne_pruned;
@@ -1446,7 +1455,6 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
             bool probe_loaded = false;
             std::vector<uint32_t> probe_rg_ids;
             if (probe_sparse) {
-                RowGroupCollection &coll = *rg_view.Collection();
                 std::unordered_set<uint32_t> pseen;
                 bool any_sp = false;
                 probe_loaded = true;
@@ -1454,7 +1462,7 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
                     const uint32_t cid = spec.preds[p].col_idx;
                     if (!pseen.insert(cid).second) continue;
                     if (GpuFiltTopNIsFullFixedResident(store, th, total_rows, cid)) continue;
-                    if (!EnsureGpuSparseRgFixed(ctx.client, coll, th, total_rows, pred_si[p],
+                    if (!EnsureGpuSparseRgFixed(ctx.client, rg_view, th, total_rows, pred_si[p],
                                                 scan.output_types[pset.fixed_preds[p].scan_slot],
                                                 pr.surviving, store)) {
                         probe_loaded = false;
@@ -1464,7 +1472,7 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
                 }
                 if (probe_loaded && !any_sp) {
                     probe_loaded = EnsureGpuSparseRgFixed(
-                        ctx.client, coll, th, total_rows, pred_si[0],
+                        ctx.client, rg_view, th, total_rows, pred_si[0],
                         scan.output_types[pset.fixed_preds[0].scan_slot], pr.surviving, store);
                 }
                 if (probe_loaded) {
@@ -1558,7 +1566,6 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
         GpuFiltTopNShouldUseSparse(pr.pruned_rgs, pr.surviving.size(), pr.total_rgs,
                                    pr.surviving_rows, pr.total_rows) &&
         has_sparse_grouped_api) {
-        RowGroupCollection &coll = *rg_view.Collection();
         std::unordered_set<uint32_t> loaded_fixed;
         std::unordered_set<uint32_t> loaded_str;
         bool sparse_load_ok = true;
@@ -1568,7 +1575,7 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
             const uint32_t cidx = static_cast<uint32_t>(si.GetPrimaryIndex());
             if (!loaded_fixed.insert(cidx).second) return true;
             if (GpuFiltTopNIsFullFixedResident(store, th, total_rows, cidx)) return true;
-            if (!EnsureGpuSparseRgFixed(ctx.client, coll, th, total_rows, si, lt, pr.surviving,
+            if (!EnsureGpuSparseRgFixed(ctx.client, rg_view, th, total_rows, si, lt, pr.surviving,
                                         store)) {
                 return false;
             }
@@ -1579,7 +1586,7 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
             const uint32_t cidx = static_cast<uint32_t>(si.GetPrimaryIndex());
             if (!loaded_str.insert(cidx).second) return true;
             if (GpuFiltTopNIsFullStrResident(store, th, total_rows, cidx)) return true;
-            if (!EnsureGpuSparseRgVarchar(ctx.client, coll, th, total_rows, si, pr.surviving,
+            if (!EnsureGpuSparseRgVarchar(ctx.client, rg_view, th, total_rows, si, pr.surviving,
                                           store)) {
                 return false;
             }
@@ -1605,15 +1612,15 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
         if (sparse_load_ok && !uploaded_any_sparse) {
             if (!pset.fixed_preds.empty()) {
                 sparse_load_ok = EnsureGpuSparseRgFixed(
-                    ctx.client, coll, th, total_rows, pred_si[0],
+                    ctx.client, rg_view, th, total_rows, pred_si[0],
                     scan.output_types[pset.fixed_preds[0].scan_slot], pr.surviving, store);
             } else if (has_case && num_case_preds > 0u) {
                 sparse_load_ok = EnsureGpuSparseRgFixed(
-                    ctx.client, coll, th, total_rows, case_pred_si[0],
+                    ctx.client, rg_view, th, total_rows, case_pred_si[0],
                     scan.output_types[case_pred_slots[0]], pr.surviving, store);
             } else if (num_int_keys > 0u) {
                 sparse_load_ok = EnsureGpuSparseRgFixed(
-                    ctx.client, coll, th, total_rows, int_key_si[0],
+                    ctx.client, rg_view, th, total_rows, int_key_si[0],
                     scan.output_types[int_key_slots[0]], pr.surviving, store);
             } else {
                 sparse_load_ok = false;

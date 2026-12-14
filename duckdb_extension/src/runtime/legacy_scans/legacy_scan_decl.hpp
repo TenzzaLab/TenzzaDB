@@ -65,8 +65,17 @@ bool EnsureGpuSparseRgFixed(ClientContext &ctx, RowGroupCollection &coll, uint64
                             uint64_t total_rows, StorageIndex col_idx, const LogicalType &col_type,
                             const std::vector<tqex::RowGroupInfo> &surviving,
                             const tqex_gpu_store::GpuColumnStoreAPI *store);
+bool EnsureGpuSparseRgFixed(ClientContext &ctx, const tqex::RowGroupCollectionView &rg_view,
+                            uint64_t table_hash, uint64_t total_rows, StorageIndex col_idx,
+                            const LogicalType &col_type,
+                            const std::vector<tqex::RowGroupInfo> &surviving,
+                            const tqex_gpu_store::GpuColumnStoreAPI *store);
 bool EnsureGpuSparseRgVarchar(ClientContext &ctx, RowGroupCollection &coll, uint64_t table_hash,
                               uint64_t total_rows, StorageIndex col_idx,
+                              const std::vector<tqex::RowGroupInfo> &surviving,
+                              const tqex_gpu_store::GpuColumnStoreAPI *store);
+bool EnsureGpuSparseRgVarchar(ClientContext &ctx, const tqex::RowGroupCollectionView &rg_view,
+                              uint64_t table_hash, uint64_t total_rows, StorageIndex col_idx,
                               const std::vector<tqex::RowGroupInfo> &surviving,
                               const tqex_gpu_store::GpuColumnStoreAPI *store);
 

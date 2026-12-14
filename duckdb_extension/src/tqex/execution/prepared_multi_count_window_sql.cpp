@@ -2,6 +2,7 @@
 #include "tqex/execution/prepared_multi_count_window_sql.hpp"
 #include "tqex/native_aggregate_backend.hpp"
 #include "tqex/native_plan.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 #include "tqex/execution/string_case_category_cache.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -277,7 +278,7 @@ bool TryPreparePreparedMultiCountWindow(const NativePlan &plan, const NativePrep
     // deliberately differs from the table row count.
     if (!bind.table.IsDuckTable() ||
         (!complete_filtered_input &&
-         rows != NumericCast<int64_t>(bind.table.GetStorage().GetTotalRows()))) {
+         rows != NumericCast<int64_t>(TqexGetTableTotalRows(bind.table)))) {
         error = "PREPARED_MULTI_COUNT_INCOMPLETE_INPUT"; return false;
     }
     auto spec = shape.spec; spec.max_input_rows = rows;

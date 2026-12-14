@@ -647,21 +647,24 @@ def test_live_clickbench_lifecycle_and_4way_concurrency(tmp_path):
         _wait_check(env, tmp_path)
         assert not db_path.exists()
 
-        # Step 2: Initial ./load builds hits.db from hits.parquet (testing INT32->BIGINT timestamp cast!).
+        # Step 2: Initial ./load builds durable hits.db + companion hits.tzdb from hits.parquet.
+        tzdb_path = db_path.with_suffix(".tzdb")
         load_res = run_script("load")
         assert "Load (server-reported):" in load_res.stdout
         assert db_path.is_file()
+        assert tzdb_path.is_file()
         _wait_check(env, tmp_path)
 
-        # Step 3: ./data-size prints integer > 0 matching file size.
+        # Step 3: ./data-size prints integer > 0 matching total durable on-disk size (hits.db + hits.tzdb).
         ds_res = run_script("data-size")
         size_bytes = int(ds_res.stdout.strip())
         assert size_bytes > 0
-        assert size_bytes == db_path.stat().st_size
+        assert size_bytes == db_path.stat().st_size + tzdb_path.stat().st_size
 
-        # Step 4: Per-query restart (./stop -> ./start -> ./check -> ./load with existing hits.db)
-        # MUST NOT rebuild hits.db!
+        # Step 4: Per-query restart (./stop -> ./start -> ./check -> ./load with existing hits.db + hits.tzdb)
+        # MUST NOT rebuild durable files!
         stat_before = db_path.stat()
+        tzdb_stat_before = tzdb_path.stat()
         run_script("stop")
         assert not pid_path.exists()
         assert run_script("check", check=False).returncode != 0
@@ -670,8 +673,11 @@ def test_live_clickbench_lifecycle_and_4way_concurrency(tmp_path):
         _wait_check(env, tmp_path)
         run_script("load")
         stat_after = db_path.stat()
+        tzdb_stat_after = tzdb_path.stat()
         assert stat_after.st_ino == stat_before.st_ino
         assert stat_after.st_mtime_ns == stat_before.st_mtime_ns
+        assert tzdb_stat_after.st_ino == tzdb_stat_before.st_ino
+        assert tzdb_stat_after.st_mtime_ns == tzdb_stat_before.st_mtime_ns
 
         # Step 5: ./query executes both ClickBench SQL and arbitrary non-ClickBench SQL!
         q1 = run_script("query", stdin_sql="SELECT COUNT(*) FROM hits;\n")
@@ -704,9 +710,16 @@ def test_live_clickbench_lifecycle_and_4way_concurrency(tmp_path):
             "SELECT SearchPhrase, COUNT(*) AS c FROM hits WHERE SearchPhrase <> '' GROUP BY SearchPhrase ORDER BY c DESC, SearchPhrase ASC LIMIT 5;",
         ]
 
-        # Compute DuckDB ground truth for all 4 concurrent queries.
-        ref_con = duckdb.connect(str(db_path), read_only=True, config={"threads": str(TEST_DUCKDB_THREADS)})
+        # Compute vanilla DuckDB ground truth from hits.parquet for all 4 concurrent queries.
+        ref_db_path = tmp_path / "ref_hits.db"
+        ref_con = duckdb.connect(str(ref_db_path), config={"threads": str(TEST_DUCKDB_THREADS)})
         try:
+            ref_con.execute((CLICKBENCH_DIR / "create.sql").read_text(encoding="utf-8"))
+            ref_load_sql = (CLICKBENCH_DIR / "load.sql").read_text(encoding="utf-8").replace(
+                "'hits.parquet'", f"'{parquet_path}'"
+            )
+            ref_con.execute(ref_load_sql)
+            ref_con.execute("CHECKPOINT")
             ref_results = [ref_con.execute(sql).fetchall() for sql in concurrent_queries]
         finally:
             ref_con.close()
@@ -736,7 +749,7 @@ def test_live_clickbench_lifecycle_and_4way_concurrency(tmp_path):
                 ]
                 for line in lines
             ]
-            ok, reason = verify_oracle.compare_query_results(parsed_cand, ref_rows, sql, db_path=db_path)
+            ok, reason = verify_oracle.compare_query_results(parsed_cand, ref_rows, sql, db_path=ref_db_path)
             assert ok, f"concurrent query {idx} oracle mismatch ({reason}): cand={parsed_cand} ref={ref_rows}"
 
         # Step 7: ./stop cleanly terminates server.

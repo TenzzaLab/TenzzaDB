@@ -2,6 +2,7 @@
 #include "tqex/execution/prepared_count_window_sql.hpp"
 #include "tqex/native_aggregate_backend.hpp"
 #include "tqex/native_plan.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -188,7 +189,7 @@ bool TryPreparePreparedCountWindow(const NativePlan &plan, const NativePreparedC
     // count deliberately differs from the table row count.
     if (!bind.table.IsDuckTable() ||
         (!complete_filtered_input &&
-         row_count != NumericCast<int64_t>(bind.table.GetStorage().GetTotalRows())))
+         row_count != NumericCast<int64_t>(TqexGetTableTotalRows(bind.table))))
         return reject_early("INCOMPLETE_INPUT_ROWS");
     if (shape.bounded_full_output && (bind.table.deleted ||
         !bind.table.ParentCatalog().GetAttached().IsReadOnly() || !bind.table.GetStorage().IsRoot()))

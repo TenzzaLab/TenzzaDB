@@ -379,6 +379,18 @@ bool ScratchArenaPool::EnsureSlotCapacity(ExecContextSlot *slot, size_t need_byt
                             : (512ULL << 20);
         const size_t budget_cap = EffectiveVramBudgetBytes() / 4u;
         resident_cap = std::max<size_t>(kHeavySlotDefaultBytes, std::min<size_t>(hw_cap, budget_cap));
+    } else if (std::getenv("TQEX_GPU_STORE_BUDGET_BYTES") == nullptr) {
+        // On high-VRAM GPUs (>= 64 GiB), retain bounded reusable scratch on secondary Heavy
+        // slots too so concurrent heavy queries avoid per-query hipMalloc/hipFree TLB shootdowns.
+        size_t free_b = 0u, total_b = 0u;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b >= (64ULL << 30) &&
+            free_b >= total_b / 4u) {
+            const size_t per_slot_budget =
+                EffectiveVramBudgetBytes() / std::max<size_t>(1u, size_t(heavy_slots_) * 4u);
+            resident_cap = std::max<size_t>(
+                kHeavySlotDefaultBytes,
+                std::min<size_t>(1024ULL << 20, per_slot_budget));
+        }
     }
     if (resident_cap > 0u && need_bytes <= resident_cap) {
         size_t target =

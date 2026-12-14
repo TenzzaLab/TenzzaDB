@@ -15,9 +15,13 @@
 #include "runtime/tcr_column_bridge.hpp"
 #include "runtime/tcr_expr_eval.hpp"
 #include "runtime/tcr_primitives_api.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
+#include "storage/tzdb_table_function.hpp"
 
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/execution/execution_context.hpp"
@@ -281,18 +285,32 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
 
         node->kind = TcrExecNodeKind::SEQ_SCAN;
         node->table_index = get.table_index;
-        node->table_function = get.function;
-        if (get.bind_data) {
-            try {
-                node->bind_data = get.bind_data->Copy();
-            } catch (const std::exception &ex) {
-                fail_reason =
-                    std::string("TableFunctionData::Copy unsupported for ") + get.function.name +
-                    ": " + ex.what();
-                return nullptr;
+        bool bound_tzdb = false;
+        if (get.function.name == "seq_scan" && get.bind_data) {
+            auto &tbl = get.bind_data->Cast<TableScanBindData>().table;
+            if (tbl.IsDuckTable()) {
+                if (std::shared_ptr<TzdbTableHandle> tz =
+                        FindTzdbForDuckTable(context, tbl.Cast<DuckTableEntry>())) {
+                    node->table_function = MakeTzdbScanTableFunction(!get.projection_ids.empty());
+                    node->bind_data = MakeTzdbScanBindData(tz);
+                    bound_tzdb = true;
+                }
             }
-        } else {
-            node->bind_data = nullptr;
+        }
+        if (!bound_tzdb) {
+            node->table_function = get.function;
+            if (get.bind_data) {
+                try {
+                    node->bind_data = get.bind_data->Copy();
+                } catch (const std::exception &ex) {
+                    fail_reason =
+                        std::string("TableFunctionData::Copy unsupported for ") +
+                        get.function.name + ": " + ex.what();
+                    return nullptr;
+                }
+            } else {
+                node->bind_data = nullptr;
+            }
         }
         node->column_ids = get.GetColumnIds();
         node->projection_ids = get.projection_ids;

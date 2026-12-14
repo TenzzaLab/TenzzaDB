@@ -7348,6 +7348,52 @@ __global__ void ResolveRowIdsToVNativeRefsKernel(VNativeDevView v,
     }
 }
 
+__global__ void SumTzdbVarcharNullEmptyKernel(const VarcharNativeSegDesc *__restrict__ d_segs,
+                                              const uint8_t *__restrict__ d_is_raw,
+                                              uint32_t num_segs,
+                                              const uint32_t *__restrict__ d_idx,
+                                              const uint32_t *__restrict__ d_local_weights,
+                                              uint64_t *__restrict__ d_stats) {
+    const uint32_t tx = threadIdx.x;
+    uint64_t loc_empty = 0ULL;
+    uint64_t loc_null = 0ULL;
+
+    for (uint32_t s = blockIdx.x; s < num_segs; s += gridDim.x) {
+        const VarcharNativeSegDesc seg = d_segs[s];
+        if (seg.num_entries == 0u) continue;
+        const uint32_t *w = d_local_weights + seg.weights_off;
+        if (d_is_raw[s] != 0u) {
+            const uint32_t *idx_buf = d_idx + seg.idx_off;
+            if (tx == 0u) {
+                loc_null += static_cast<uint64_t>(w[0]);
+            }
+            for (uint32_t e = 1u + tx; e < seg.num_entries; e += 256u) {
+                if (idx_buf[e] == idx_buf[e - 1u]) {
+                    loc_empty += static_cast<uint64_t>(w[e]);
+                }
+            }
+        } else if (tx == 0u) {
+            loc_null += static_cast<uint64_t>(w[0]);
+            if (seg.empty_code != 0xFFFFFFFFu && seg.empty_code > 0u &&
+                seg.empty_code < seg.num_entries) {
+                loc_empty += static_cast<uint64_t>(w[seg.empty_code]);
+            }
+        }
+    }
+
+    const uint64_t b_empty = VNativeBlockReduceSum256U64(loc_empty);
+    __syncthreads();
+    const uint64_t b_null = VNativeBlockReduceSum256U64(loc_null);
+    if (tx == 0u) {
+        if (b_empty != 0ULL) {
+            atomicAdd(reinterpret_cast<U64 *>(&d_stats[0]), static_cast<U64>(b_empty));
+        }
+        if (b_null != 0ULL) {
+            atomicAdd(reinterpret_cast<U64 *>(&d_stats[1]), static_cast<U64>(b_null));
+        }
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -7915,10 +7961,12 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildVarcharNativeCompCol(
 
     // 7a. DuckDB 1.3.0 COMPRESSION_DICT_FSST GPU promotion (zero overhead when absent)
     TempGpuBuf df_raw_bytes_buf, df_raw_ends_buf, df_tmp_syms_buf, df_tmp_slens_buf;
+    TempGpuBuf pre_hash_tiles_buf;
     df_raw_bytes_buf.sync_stream = lease.stream;
     df_raw_ends_buf.sync_stream = lease.stream;
     df_tmp_syms_buf.sync_stream = lease.stream;
     df_tmp_slens_buf.sync_stream = lease.stream;
+    pre_hash_tiles_buf.sync_stream = lease.stream;
 
     if (has_dict_fsst) {
         if (b_df_raw_bytes > 0u) {
@@ -8089,6 +8137,56 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildVarcharNativeCompCol(
                 col->d_segs, d_tiles, static_cast<uint32_t>(dict_upload_tiles.size()),
                 col->d_packed, col->d_idx, col->d_valid_bits, col->d_local_weights, d_stats, d_err);
         }
+
+        // Precompute compact per-dict-entry full hash + byte length on pure-LOCAL_DICT columns
+        // while dictionary bytes are hot in L2/HBM (eliminates first-hot-run r2 build spike!).
+        if (total_local_entries <= 40000000ULL && total_fsst_rows == 0ULL &&
+            uncomp_flat_tiles.empty() && total_rows >= 500000ULL) {
+            const size_t b_dfull = Align256(size_t(total_local_entries) * sizeof(uint64_t));
+            const size_t b_dlen = Align256(size_t(total_local_entries) * sizeof(uint16_t));
+            const size_t pre_bytes = b_dfull + b_dlen;
+            bool pre_budget_ok = false;
+            {
+                tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+                std::lock_guard<std::mutex> lk(Store().mu);
+                const size_t limit = Store().Budget();
+                pre_budget_ok =
+                    (pre_bytes > 0u && pre_bytes <= limit / 6u && col->vram_bytes + pre_bytes <= limit / 2u);
+            }
+            if (pre_budget_ok) {
+                std::vector<VNativeSegTile> pre_tiles;
+                for (uint32_t s = 0u; s < num_segs; ++s) {
+                    const auto &sg = col->h_segs[s];
+                    if (sg.encoding == TQEX_VNATIVE_SEG_LOCAL_DICT && sg.num_entries > 0u) {
+                        for (uint32_t off = 0u; off < sg.num_entries; off += kVNativeScanTileRows) {
+                            const uint32_t cnt = std::min(kVNativeScanTileRows, sg.num_entries - off);
+                            pre_tiles.push_back({s, off, cnt, 0u});
+                        }
+                    }
+                }
+                if (!pre_tiles.empty() && pre_hash_tiles_buf.Alloc<VNativeSegTile>(pre_tiles.size())) {
+                    auto pre_idx = std::make_shared<GpuVarcharHashIndex>();
+                    pre_idx->total_rows = total_rows;
+                    pre_idx->total_local_entries = total_local_entries;
+                    pre_idx->flags = kVarcharHashFlagFull | kVarcharHashFlagLen;
+                    pre_idx->host_spec_fingerprint = 0ULL;
+                    pre_idx->vram_bytes = pre_bytes;
+                    if (StoreAllocWithEvict(&pre_idx->d_dict_full_hash, b_dfull) &&
+                        StoreAllocWithEvict(&pre_idx->d_dict_entry_len, b_dlen) &&
+                        up.BeginTarget(pre_hash_tiles_buf.As<VNativeSegTile>()) &&
+                        up.Append(pre_tiles.data(), pre_tiles.size() * sizeof(VNativeSegTile), 0u) &&
+                        up.Flush()) {
+                        const VNativeDevView pre_view = MakeVNativeDevView(*col);
+                        BuildLocalDictHashEntryKernel<<<static_cast<unsigned>(pre_tiles.size()),
+                                                        256, 0, lease.stream>>>(
+                            pre_view, pre_hash_tiles_buf.As<VNativeSegTile>(), pre_idx->flags,
+                            pre_idx->d_dict_full_hash, nullptr, pre_idx->d_dict_entry_len, nullptr);
+                        col->vram_bytes += pre_bytes;
+                        col->lazy_hash_idx = std::move(pre_idx);
+                    }
+                }
+            }
+        }
     }
 
     if (!small_fsst_segs.empty()) {
@@ -8163,6 +8261,7 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildVarcharNativeCompCol(
     df_raw_ends_buf.sync_stream = nullptr;
     df_tmp_syms_buf.sync_stream = nullptr;
     df_tmp_slens_buf.sync_stream = nullptr;
+    pre_hash_tiles_buf.sync_stream = nullptr;
     up.MarkStreamSynced();
     lease.Release();
     if (err_val != 0u) return nullptr;
@@ -8190,6 +8289,1011 @@ int StoreUploadVarcharNativeComp(ColKey key, const TqexVarcharNativeSegInput *se
     return 0;
 }
 
+std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompCol(
+    const ::TzdbVarcharDecodeChunkDesc *chunks, uint32_t num_chunks, const uint8_t *src_buf,
+    size_t src_total_bytes, uint64_t total_rows, int32_t has_null, bool attach_hash_idx,
+    uint64_t &compressed_segs_out, uint64_t allowed_base_row) {
+    (void)has_null;
+    compressed_segs_out = 0ULL;
+    if (!chunks || num_chunks == 0u || total_rows == 0ULL || total_rows > (1ULL << 30)) {
+        return nullptr;
+    }
+
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess || dev != 0) {
+        if (hipSetDevice(0) != hipSuccess) return nullptr;
+    }
+
+    std::vector<::TzdbVarcharDecodeChunkDesc> work_chunks;
+    work_chunks.reserve(num_chunks);
+    bool all_zero_row_start = true;
+    for (uint32_t i = 0u; i < num_chunks; ++i) {
+        if (chunks[i].row_count > 0u && chunks[i].row_start != 0ULL) {
+            all_zero_row_start = false;
+            break;
+        }
+    }
+
+    uint64_t base_row = 0ULL;
+    bool base_row_set = false;
+    uint64_t accum_rows = 0ULL;
+    uint64_t cap_bytes = 0ULL;
+    uint64_t cap_entries = 0ULL;
+    bool all_sizes_exact = true;
+
+    for (uint32_t i = 0u; i < num_chunks; ++i) {
+        const ::TzdbVarcharDecodeChunkDesc &c = chunks[i];
+        if (c.row_count == 0u) continue;
+        if (c.row_count >= kVNativeMaxLocalId) return nullptr;
+        if (c.validity_mode > TZDB_VAL_BITMASK) return nullptr;
+        if (!all_zero_row_start) {
+            if (!base_row_set) {
+                base_row = c.row_start;
+                if (base_row != 0ULL && base_row != allowed_base_row) return nullptr;
+                base_row_set = true;
+            }
+            if (c.row_start != base_row + accum_rows) return nullptr;
+        }
+
+        if (c.validity_mode == TZDB_VAL_ALL_NULL) {
+            cap_entries += 1ULL;
+        } else {
+            if (c.src_offset > src_total_bytes ||
+                static_cast<size_t>(c.compressed_bytes) > src_total_bytes - c.src_offset) {
+                return nullptr;
+            }
+            if (c.compressed_bytes > 0u && !src_buf) return nullptr;
+
+            if (c.inner_codec == TZDB_INNER_VARCHAR_CONSTANT) {
+                cap_entries += 2ULL;
+                if (c.dict_entries >= 2u) {
+                    cap_bytes += static_cast<uint64_t>(c.total_dict_bytes);
+                } else {
+                    cap_bytes += static_cast<uint64_t>(c.uncompressed_bytes);
+                    all_sizes_exact = false;
+                }
+            } else if (c.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT ||
+                       c.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
+                if (c.dict_entries > 0u) {
+                    if (c.dict_entries >= kVNativeMaxLocalId) return nullptr;
+                    cap_entries += static_cast<uint64_t>(c.dict_entries);
+                    cap_bytes += static_cast<uint64_t>(c.total_dict_bytes);
+                } else {
+                    cap_entries += static_cast<uint64_t>(c.row_count) + 1ULL;
+                    cap_bytes += static_cast<uint64_t>(c.uncompressed_bytes);
+                    all_sizes_exact = false;
+                }
+            } else if (c.inner_codec == TZDB_INNER_VARCHAR_RAW) {
+                if (static_cast<uint64_t>(c.row_count) + 1ULL >= kVNativeMaxLocalId) return nullptr;
+                cap_entries += static_cast<uint64_t>(c.row_count) + 1ULL;
+                if (c.dict_entries > 0u) {
+                    cap_bytes += static_cast<uint64_t>(c.total_dict_bytes);
+                } else {
+                    cap_bytes += static_cast<uint64_t>(c.uncompressed_bytes);
+                    all_sizes_exact = false;
+                }
+            } else {
+                return nullptr;
+            }
+        }
+        work_chunks.push_back(c);
+        accum_rows += static_cast<uint64_t>(c.row_count);
+    }
+
+    if (work_chunks.empty() || accum_rows != total_rows || work_chunks.size() >= kVNativeMaxSegs) {
+        return nullptr;
+    }
+
+    const uint32_t num_segs = static_cast<uint32_t>(work_chunks.size());
+    cap_bytes += static_cast<uint64_t>(num_segs) * 16ULL;
+    auto col = std::make_shared<GpuVarcharNativeCompCol>();
+    col->total_rows = total_rows;
+    col->num_segs = num_segs;
+    col->num_fsst_segs = 0u;
+    col->total_fsst_rows = 0ULL;
+    col->h_segs.resize(num_segs);
+
+    size_t b_segs = Align256(static_cast<size_t>(num_segs) * sizeof(VarcharNativeSegDesc));
+    size_t b_packed = std::max<size_t>(16u, Align256(static_cast<size_t>(total_rows) * sizeof(uint32_t)));
+    size_t b_idx = std::max<size_t>(16u, Align256(static_cast<size_t>(cap_entries) * sizeof(uint32_t)));
+    size_t b_bytes = std::max<size_t>(16u, Align256(static_cast<size_t>(cap_bytes)));
+    size_t b_weights = std::max<size_t>(16u, Align256(static_cast<size_t>(cap_entries) * sizeof(uint32_t)));
+    const size_t base_vram = b_segs + b_packed + b_idx + b_bytes + b_weights;
+
+    std::shared_ptr<GpuVarcharHashIndex> pre_idx;
+    if (attach_hash_idx && cap_entries > 0ULL && cap_entries <= 40000000ULL) {
+        const size_t b_dfull = Align256(static_cast<size_t>(cap_entries) * sizeof(uint64_t));
+        const size_t b_dlen = Align256(static_cast<size_t>(cap_entries) * sizeof(uint16_t));
+        const size_t pre_bytes = b_dfull + b_dlen;
+        bool pre_budget_ok = false;
+        {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+            std::lock_guard<std::mutex> lk(Store().mu);
+            const size_t limit = Store().Budget();
+            pre_budget_ok =
+                (pre_bytes > 0u && pre_bytes <= limit / 3u && base_vram + pre_bytes <= limit);
+        }
+        if (pre_budget_ok) {
+            pre_idx = std::make_shared<GpuVarcharHashIndex>();
+            pre_idx->total_rows = total_rows;
+            pre_idx->total_local_entries = cap_entries;
+            pre_idx->flags = kVarcharHashFlagFull | kVarcharHashFlagLen;
+            pre_idx->host_spec_fingerprint = 0ULL;
+            pre_idx->vram_bytes = pre_bytes;
+        }
+    }
+
+    const size_t initial_vram = base_vram + (pre_idx ? pre_idx->vram_bytes : 0u);
+    {
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+            std::lock_guard<std::mutex> lk(Store().mu);
+            Store().EvictForLocked(initial_vram, garbage);
+        }
+        garbage.clear();
+    }
+
+    if (!StoreAllocWithEvict(&col->d_segs, b_segs) ||
+        !StoreAllocWithEvict(&col->d_packed, b_packed) ||
+        !StoreAllocWithEvict(&col->d_idx, b_idx) ||
+        !StoreAllocWithEvict(&col->d_bytes, b_bytes) ||
+        !StoreAllocWithEvict(&col->d_local_weights, b_weights)) {
+        return nullptr;
+    }
+
+    if (pre_idx) {
+        const size_t b_dfull = Align256(static_cast<size_t>(cap_entries) * sizeof(uint64_t));
+        const size_t b_dlen = Align256(static_cast<size_t>(cap_entries) * sizeof(uint16_t));
+        if (!StoreAllocWithEvict(&pre_idx->d_dict_full_hash, b_dfull) ||
+            !StoreAllocWithEvict(&pre_idx->d_dict_entry_len, b_dlen)) {
+            pre_idx.reset();
+        }
+    }
+
+    size_t est_h2d = b_segs;
+    for (const auto &c : work_chunks) {
+        if (c.validity_mode != TZDB_VAL_ALL_NULL) {
+            est_h2d += static_cast<size_t>(c.compressed_bytes);
+        }
+    }
+    const size_t req_slot =
+        (est_h2d >= (1ULL << 20))
+            ? tqex_fast_pool::kPinnedSlotBytes
+            : std::min<size_t>(std::max<size_t>(est_h2d * 2u, 65536u),
+                               tqex_fast_pool::kPinnedSlotBytes);
+    tqex_fast_pool::PinnedSlotLease lease = tqex_fast_pool::AcquirePinnedSlot(req_slot, true);
+    if (!lease.valid) return nullptr;
+    PinnedStreamUploader up(lease);
+
+    std::vector<::TzdbVarcharDecodedRgMeta> h_rg_meta(num_segs);
+    uint64_t batch_bytes_off = 0ULL;
+    uint64_t batch_entries_off = 0ULL;
+    uint64_t batch_rows_off = 0ULL;
+
+    {
+        TempGpuBuf d_src_buf;
+        d_src_buf.sync_stream = lease.stream;
+        size_t d_src_cap = 0u;
+
+        constexpr uint64_t kMaxBatchUncompBytes = 128ULL << 20;
+        std::vector<::TzdbVarcharDecodeChunkDesc> batch_descs;
+        std::vector<UploadSpan> batch_spans;
+
+        uint32_t c0 = 0u;
+        while (c0 < num_segs) {
+            batch_descs.clear();
+            batch_spans.clear();
+            uint64_t batch_uncomp = 0ULL;
+            uint64_t batch_compacted = 0ULL;
+
+            uint32_t c1 = c0;
+            while (c1 < num_segs) {
+                const auto &c = work_chunks[c1];
+                const uint64_t add_u = (c.validity_mode == TZDB_VAL_ALL_NULL)
+                                           ? 0ULL
+                                           : static_cast<uint64_t>(c.uncompressed_bytes);
+                if (!batch_descs.empty() && batch_uncomp + add_u > kMaxBatchUncompBytes) {
+                    break;
+                }
+                ::TzdbVarcharDecodeChunkDesc bd = c;
+                if (c.validity_mode == TZDB_VAL_ALL_NULL) {
+                    bd.src_offset = 0ULL;
+                    bd.compressed_bytes = 0u;
+                } else {
+                    batch_compacted = tzdb_align_up_u64(batch_compacted, 8u);
+                    bd.src_offset = batch_compacted;
+                    if (c.compressed_bytes > 0u) {
+                        batch_spans.push_back(
+                            {src_buf + c.src_offset, static_cast<size_t>(c.compressed_bytes),
+                             static_cast<size_t>(batch_compacted)});
+                        batch_compacted += static_cast<uint64_t>(c.compressed_bytes);
+                    }
+                }
+                batch_descs.push_back(bd);
+                batch_uncomp += add_u;
+                ++c1;
+            }
+
+            const size_t need_src =
+                std::max<size_t>(256u, Align256(static_cast<size_t>(batch_compacted)));
+            if (need_src > d_src_cap) {
+                if (d_src_buf.ptr) {
+                    (void)hipStreamSynchronize(lease.stream);
+                    (void)hipFree(d_src_buf.ptr);
+                    d_src_buf.ptr = nullptr;
+                    d_src_buf.bytes = 0u;
+                    d_src_cap = 0u;
+                }
+                if (!d_src_buf.Alloc<uint8_t>(need_src)) return nullptr;
+                d_src_cap = d_src_buf.bytes;
+            }
+            if (!batch_spans.empty() &&
+                !up.UploadSpans(d_src_buf.As<uint8_t>(), batch_spans.data(), batch_spans.size(),
+                                static_cast<size_t>(batch_compacted))) {
+                return nullptr;
+            }
+
+            const uint32_t batch_n = c1 - c0;
+            int32_t dec_rc = TQEX_CODEC_ERR_DEVICE;
+            for (int attempt = 0; attempt < 64; ++attempt) {
+                ::TzdbVarcharDecodedBatchOut bout{};
+                bout.d_bytes = col->d_bytes + batch_bytes_off;
+                bout.d_dict_ends = col->d_idx + batch_entries_off;
+                bout.d_codes = reinterpret_cast<uint32_t *>(col->d_packed) + batch_rows_off;
+                bout.d_dict_weights = col->d_local_weights + batch_entries_off;
+                bout.d_dict_full_hash =
+                    pre_idx ? (pre_idx->d_dict_full_hash + batch_entries_off) : nullptr;
+                bout.d_dict_entry_len =
+                    pre_idx ? (pre_idx->d_dict_entry_len + batch_entries_off) : nullptr;
+                bout.out_rg_meta = h_rg_meta.data() + c0;
+                bout.bytes_cap = static_cast<size_t>(cap_bytes - batch_bytes_off);
+                bout.dict_ends_cap = static_cast<size_t>(cap_entries - batch_entries_off);
+                bout.codes_cap = static_cast<size_t>(total_rows - batch_rows_off);
+
+                dec_rc = tqex_gpu_tzdb_decode_varchar_batch_v1(
+                    batch_descs.data(), batch_n, d_src_buf.As<uint8_t>(),
+                    static_cast<size_t>(batch_compacted), &bout,
+                    TQEX_CODEC_FLAG_SRC_DEVICE | TQEX_CODEC_FLAG_DST_DEVICE,
+                    static_cast<void *>(lease.stream));
+                if (dec_rc == TQEX_CODEC_OK) break;
+
+                if (dec_rc == TQEX_CODEC_ERR_OUTPUT_OVERFLOW && !all_sizes_exact) {
+                    // Synthetic caller omitted dict_entries / total_dict_bytes; grow buffers using
+                    // exact per-RG metadata populated by tqex_gpu_tzdb_decode_varchar_batch_v1.
+                    uint64_t wave_need_bytes = 0ULL;
+                    uint64_t wave_need_entries = 0ULL;
+                    for (uint32_t k = 0u; k < batch_n; ++k) {
+                        wave_need_bytes +=
+                            tzdb_align_up_u64(static_cast<uint64_t>(h_rg_meta[c0 + k].bytes_len), 16u);
+                        wave_need_entries += static_cast<uint64_t>(h_rg_meta[c0 + k].dict_entries);
+                    }
+                    const uint64_t min_bytes = batch_bytes_off + wave_need_bytes;
+                    const uint64_t min_entries = batch_entries_off + wave_need_entries;
+                    if (min_bytes > cap_bytes) {
+                        const uint64_t new_cap =
+                            std::max<uint64_t>(min_bytes, cap_bytes + (cap_bytes >> 1u) + 4096ULL);
+                        const size_t new_b = std::max<size_t>(16u, Align256(static_cast<size_t>(new_cap)));
+                        uint8_t *new_ptr = nullptr;
+                        if (!StoreAllocWithEvict(&new_ptr, new_b)) return nullptr;
+                        if (batch_bytes_off > 0ULL &&
+                            (hipMemcpyAsync(new_ptr, col->d_bytes, static_cast<size_t>(batch_bytes_off),
+                                            hipMemcpyDeviceToDevice, lease.stream) != hipSuccess ||
+                             hipStreamSynchronize(lease.stream) != hipSuccess)) {
+                            (void)hipFree(new_ptr);
+                            return nullptr;
+                        }
+                        (void)hipFree(col->d_bytes);
+                        col->d_bytes = new_ptr;
+                        b_bytes = new_b;
+                        cap_bytes = new_cap;
+                    }
+                    if (min_entries > cap_entries) {
+                        const uint64_t new_cap =
+                            std::max<uint64_t>(min_entries, cap_entries + (cap_entries >> 1u) + 256ULL);
+                        const size_t new_bi =
+                            std::max<size_t>(16u, Align256(static_cast<size_t>(new_cap) * sizeof(uint32_t)));
+                        uint32_t *new_idx = nullptr;
+                        uint32_t *new_wt = nullptr;
+                        if (!StoreAllocWithEvict(&new_idx, new_bi) ||
+                            !StoreAllocWithEvict(&new_wt, new_bi)) {
+                            if (new_idx) (void)hipFree(new_idx);
+                            if (new_wt) (void)hipFree(new_wt);
+                            return nullptr;
+                        }
+                        if (batch_entries_off > 0ULL &&
+                            (hipMemcpyAsync(new_idx, col->d_idx,
+                                            static_cast<size_t>(batch_entries_off) * sizeof(uint32_t),
+                                            hipMemcpyDeviceToDevice, lease.stream) != hipSuccess ||
+                             hipMemcpyAsync(new_wt, col->d_local_weights,
+                                            static_cast<size_t>(batch_entries_off) * sizeof(uint32_t),
+                                            hipMemcpyDeviceToDevice, lease.stream) != hipSuccess ||
+                             hipStreamSynchronize(lease.stream) != hipSuccess)) {
+                            (void)hipFree(new_idx);
+                            (void)hipFree(new_wt);
+                            return nullptr;
+                        }
+                        (void)hipFree(col->d_idx);
+                        (void)hipFree(col->d_local_weights);
+                        col->d_idx = new_idx;
+                        col->d_local_weights = new_wt;
+                        b_idx = new_bi;
+                        b_weights = new_bi;
+                        if (pre_idx) {
+                            const size_t new_bf =
+                                Align256(static_cast<size_t>(new_cap) * sizeof(uint64_t));
+                            const size_t new_bl =
+                                Align256(static_cast<size_t>(new_cap) * sizeof(uint16_t));
+                            uint64_t *new_fh = nullptr;
+                            uint16_t *new_el = nullptr;
+                            if (new_cap <= 40000000ULL &&
+                                StoreAllocWithEvict(&new_fh, new_bf) &&
+                                StoreAllocWithEvict(&new_el, new_bl) &&
+                                (batch_entries_off == 0ULL ||
+                                 (hipMemcpyAsync(new_fh, pre_idx->d_dict_full_hash,
+                                                 static_cast<size_t>(batch_entries_off) * sizeof(uint64_t),
+                                                 hipMemcpyDeviceToDevice, lease.stream) == hipSuccess &&
+                                  hipMemcpyAsync(new_el, pre_idx->d_dict_entry_len,
+                                                 static_cast<size_t>(batch_entries_off) * sizeof(uint16_t),
+                                                 hipMemcpyDeviceToDevice, lease.stream) == hipSuccess &&
+                                  hipStreamSynchronize(lease.stream) == hipSuccess))) {
+                                (void)hipFree(pre_idx->d_dict_full_hash);
+                                (void)hipFree(pre_idx->d_dict_entry_len);
+                                pre_idx->d_dict_full_hash = new_fh;
+                                pre_idx->d_dict_entry_len = new_el;
+                                pre_idx->vram_bytes = new_bf + new_bl;
+                            } else {
+                                if (new_fh) (void)hipFree(new_fh);
+                                if (new_el) (void)hipFree(new_el);
+                                pre_idx.reset();
+                            }
+                        }
+                        cap_entries = new_cap;
+                    }
+                    up.MarkStreamSynced();
+                    continue;
+                }
+
+                if (dec_rc == TQEX_CODEC_ERR_DEVICE) {
+                    std::vector<std::shared_ptr<void>> garbage;
+                    bool evicted = false;
+                    {
+                        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+                        std::lock_guard<std::mutex> lk(Store().mu);
+                        evicted = Store().EvictOneOldestLocked(garbage);
+                    }
+                    garbage.clear();
+                    if (evicted) continue;
+                }
+                break;
+            }
+            if (dec_rc != TQEX_CODEC_OK) return nullptr;
+
+            // tqex_gpu_tzdb_decode_varchar_batch_v1 synchronizes lease.stream before returning.
+            up.MarkStreamSynced();
+
+            uint64_t wave_bytes_end = 0ULL;
+            uint64_t add_entries = 0ULL;
+            uint64_t add_rows = 0ULL;
+            for (uint32_t k = 0u; k < batch_n; ++k) {
+                auto &m = h_rg_meta[c0 + k];
+                const uint64_t local_end =
+                    tzdb_align_up_u64(m.bytes_off + static_cast<uint64_t>(m.bytes_len), 16u);
+                if (local_end > wave_bytes_end) wave_bytes_end = local_end;
+                m.bytes_off += batch_bytes_off;
+                m.dict_ends_off += batch_entries_off;
+                m.codes_off += batch_rows_off;
+                add_entries += static_cast<uint64_t>(m.dict_entries);
+                add_rows += static_cast<uint64_t>(m.row_count);
+            }
+            batch_bytes_off = tzdb_align_up_u64(batch_bytes_off + wave_bytes_end, 16u);
+            batch_entries_off += add_entries;
+            batch_rows_off += add_rows;
+            c0 = c1;
+        }
+        d_src_buf.sync_stream = nullptr;
+    }
+
+    if (batch_rows_off != total_rows) return nullptr;
+
+    std::vector<uint8_t> h_is_raw(num_segs, 0u);
+    uint64_t seg_row_cursor = 0ULL;
+    for (uint32_t s = 0u; s < num_segs; ++s) {
+        const auto &c = work_chunks[s];
+        const auto &m = h_rg_meta[s];
+        if (m.dict_entries == 0u || m.dict_entries >= kVNativeMaxLocalId) return nullptr;
+
+        VarcharNativeSegDesc &d = col->h_segs[s];
+        d = VarcharNativeSegDesc{};
+        d.row_start = seg_row_cursor; // normalized 0-based within this GpuVarcharNativeCompCol
+        d.row_count = m.row_count;
+        d.encoding = TQEX_VNATIVE_SEG_LOCAL_DICT;
+        d.bit_width = 32u;
+        d.has_symtable = 0u;
+        d.seg_has_null = (m.has_null != 0u || c.validity_mode == TZDB_VAL_ALL_NULL) ? 1u : 0u;
+        d.valid_kind = (c.validity_mode == TZDB_VAL_ALL_NULL)
+                           ? static_cast<uint8_t>(TQEX_VALID_ALL_NULL)
+                           : static_cast<uint8_t>(TQEX_VALID_ALL_VALID);
+        d.num_entries = m.dict_entries;
+        d.empty_code = m.empty_code;
+        d.fsst_seg_id = 0xFFFFFFFFu;
+        d.packed_off = m.codes_off * sizeof(uint32_t);
+        d.packed_bytes =
+            static_cast<uint32_t>(static_cast<uint64_t>(m.row_count) * sizeof(uint32_t));
+        d.idx_off = m.dict_ends_off;
+        d.idx_count = m.dict_entries;
+        d.bytes_off = m.bytes_off;
+        d.bytes_len = m.bytes_len;
+        d.weights_off = m.dict_ends_off;
+        d.fsst_row_off = 0ULL;
+        d.valid_off = 0ULL;
+        d.valid_bytes = 0u;
+
+        if (c.validity_mode != TZDB_VAL_ALL_NULL && c.inner_codec == TZDB_INNER_VARCHAR_RAW) {
+            h_is_raw[s] = 1u;
+        }
+        seg_row_cursor += static_cast<uint64_t>(m.row_count);
+    }
+
+    if (!up.BeginTarget(col->d_segs) ||
+        !up.Append(col->h_segs.data(), static_cast<size_t>(num_segs) * sizeof(VarcharNativeSegDesc),
+                   0u) ||
+        !up.Flush()) {
+        return nullptr;
+    }
+
+    TempGpuBuf aux;
+    aux.sync_stream = lease.stream;
+    const size_t aux_bytes = 512u + Align256(static_cast<size_t>(num_segs));
+    if (!aux.Alloc<uint8_t>(aux_bytes)) return nullptr;
+    BumpAlloc aba(aux.As<uint8_t>(), aux.bytes);
+    uint64_t *d_stats = aba.Alloc<uint64_t>(2u);
+    uint8_t *d_is_raw = aba.Alloc<uint8_t>(num_segs);
+    if (!d_stats || !d_is_raw) return nullptr;
+
+    if (hipMemsetAsync(d_stats, 0, 2u * sizeof(uint64_t), lease.stream) != hipSuccess ||
+        !up.BeginTarget(d_is_raw) || !up.Append(h_is_raw.data(), num_segs, 0u) || !up.Flush()) {
+        return nullptr;
+    }
+
+    const uint32_t grid = std::min<uint32_t>(num_segs, 4096u);
+    SumTzdbVarcharNullEmptyKernel<<<grid, 256, 0, lease.stream>>>(
+        col->d_segs, d_is_raw, num_segs, col->d_idx, col->d_local_weights, d_stats);
+
+    uint64_t *h_stats = reinterpret_cast<uint64_t *>(lease.pinned);
+    if (hipGetLastError() != hipSuccess ||
+        hipMemcpyAsync(h_stats, d_stats, 2u * sizeof(uint64_t), hipMemcpyDeviceToHost,
+                       lease.stream) != hipSuccess ||
+        hipStreamSynchronize(lease.stream) != hipSuccess) {
+        return nullptr;
+    }
+
+    col->empty_rows = h_stats[0];
+    col->null_rows = h_stats[1];
+    col->has_null = (col->null_rows > 0ULL);
+    col->total_local_entries = batch_entries_off;
+    col->packed_bytes = static_cast<size_t>(total_rows) * sizeof(uint32_t);
+    col->idx_count = static_cast<size_t>(batch_entries_off);
+    col->bytes_len = static_cast<size_t>(batch_bytes_off);
+    col->valid_bytes = 0u;
+    col->vram_bytes = b_segs + b_packed + b_idx + b_bytes + b_weights;
+
+    if (pre_idx) {
+        pre_idx->total_local_entries = col->total_local_entries;
+        col->vram_bytes += pre_idx->vram_bytes;
+        col->lazy_hash_idx = std::move(pre_idx);
+    }
+
+    aux.sync_stream = nullptr;
+    up.MarkStreamSynced();
+    lease.Release();
+    compressed_segs_out = static_cast<uint64_t>(num_segs);
+    return col;
+}
+
+int StoreUploadTzdbVarcharCol(ColKey key, const ::TzdbVarcharDecodeChunkDesc *chunks,
+                              uint32_t num_chunks, const uint8_t *src_buf, size_t src_total_bytes,
+                              uint64_t total_rows, int32_t has_null) {
+    if (!chunks || num_chunks == 0u || total_rows == 0ULL) return -1;
+    ColUploadFlightGuard flight(key);
+    if (flight.Begin() == UploadClaim::kCoalescedHit) return 0;
+
+    uint64_t comp_segs = 0ULL;
+    auto col = BuildTzdbVarcharNativeCompCol(chunks, num_chunks, src_buf, src_total_bytes,
+                                             total_rows, has_null, /*attach_hash_idx=*/true,
+                                             comp_segs, 0ULL);
+    if (!col) return -1;
+
+    auto entry = std::make_shared<GpuColEntry>();
+    entry->layout = COL_VARCHAR_NATIVE_COMP;
+    entry->vram_bytes = col->vram_bytes;
+    entry->vnative = std::move(col);
+    Store().Insert(key, std::move(entry), comp_segs);
+    flight.MarkSuccess();
+    return 0;
+}
+
+using TzdbVarcharWaveReadFn = int (*)(void *ctx, uint32_t rg_begin, uint32_t rg_end,
+                                      uint8_t *dst_pinned_4k, size_t dst_cap,
+                                      ::TzdbVarcharDecodeChunkDesc *wave_descs,
+                                      size_t *out_bytes_written);
+
+static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStream(
+    const ::TzdbVarcharDecodeChunkDesc *chunks, uint32_t num_chunks, uint64_t total_rows,
+    int32_t has_null, bool attach_hash_idx, TzdbVarcharWaveReadFn wave_read_fn, void *wave_ctx,
+    uint64_t &compressed_segs_out) {
+    (void)has_null;
+    compressed_segs_out = 0ULL;
+    if (!chunks || num_chunks == 0u || total_rows == 0ULL || total_rows > (1ULL << 30) ||
+        !wave_read_fn) {
+        return nullptr;
+    }
+
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess || dev != 0) {
+        if (hipSetDevice(0) != hipSuccess) return nullptr;
+    }
+
+    uint64_t accum_rows = 0ULL;
+    uint64_t cap_bytes = 0ULL;
+    uint64_t cap_entries = 0ULL;
+    for (uint32_t i = 0u; i < num_chunks; ++i) {
+        const auto &c = chunks[i];
+        if (c.row_count == 0u || c.row_count >= kVNativeMaxLocalId ||
+            c.validity_mode > TZDB_VAL_BITMASK) {
+            return nullptr;
+        }
+        if (c.validity_mode == TZDB_VAL_ALL_NULL) {
+            cap_entries += 1ULL;
+        } else if (c.inner_codec == TZDB_INNER_VARCHAR_CONSTANT) {
+            cap_entries += 2ULL;
+            cap_bytes += (c.dict_entries >= 2u) ? static_cast<uint64_t>(c.total_dict_bytes)
+                                                : static_cast<uint64_t>(c.uncompressed_bytes);
+        } else if (c.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT ||
+                   c.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
+            if (c.dict_entries == 0u || c.dict_entries >= kVNativeMaxLocalId) return nullptr;
+            cap_entries += static_cast<uint64_t>(c.dict_entries);
+            cap_bytes += static_cast<uint64_t>(c.total_dict_bytes);
+        } else if (c.inner_codec == TZDB_INNER_VARCHAR_RAW) {
+            if (static_cast<uint64_t>(c.row_count) + 1ULL >= kVNativeMaxLocalId) return nullptr;
+            cap_entries += static_cast<uint64_t>(c.row_count) + 1ULL;
+            cap_bytes += (c.dict_entries > 0u) ? static_cast<uint64_t>(c.total_dict_bytes)
+                                               : static_cast<uint64_t>(c.uncompressed_bytes);
+        } else {
+            return nullptr;
+        }
+        accum_rows += static_cast<uint64_t>(c.row_count);
+    }
+    if (accum_rows != total_rows || num_chunks >= kVNativeMaxSegs) return nullptr;
+
+    const uint32_t num_segs = num_chunks;
+    cap_bytes += static_cast<uint64_t>(num_segs) * 16ULL;
+    auto col = std::make_shared<GpuVarcharNativeCompCol>();
+    col->total_rows = total_rows;
+    col->num_segs = num_segs;
+    col->num_fsst_segs = 0u;
+    col->total_fsst_rows = 0ULL;
+    col->h_segs.resize(num_segs);
+
+    size_t b_segs = Align256(static_cast<size_t>(num_segs) * sizeof(VarcharNativeSegDesc));
+    size_t b_packed = std::max<size_t>(16u, Align256(static_cast<size_t>(total_rows) * sizeof(uint32_t)));
+    size_t b_idx = std::max<size_t>(16u, Align256(static_cast<size_t>(cap_entries) * sizeof(uint32_t)));
+    size_t b_bytes = std::max<size_t>(16u, Align256(static_cast<size_t>(cap_bytes)));
+    size_t b_weights = std::max<size_t>(16u, Align256(static_cast<size_t>(cap_entries) * sizeof(uint32_t)));
+    const size_t base_vram = b_segs + b_packed + b_idx + b_bytes + b_weights;
+
+    std::shared_ptr<GpuVarcharHashIndex> pre_idx;
+    if (attach_hash_idx && cap_entries > 0ULL && cap_entries <= 40000000ULL) {
+        const size_t b_dfull = Align256(static_cast<size_t>(cap_entries) * sizeof(uint64_t));
+        const size_t b_dlen = Align256(static_cast<size_t>(cap_entries) * sizeof(uint16_t));
+        const size_t pre_bytes = b_dfull + b_dlen;
+        bool pre_budget_ok = false;
+        {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+            std::lock_guard<std::mutex> lk(Store().mu);
+            const size_t limit = Store().Budget();
+            pre_budget_ok =
+                (pre_bytes > 0u && pre_bytes <= limit / 3u && base_vram + pre_bytes <= limit);
+        }
+        if (pre_budget_ok) {
+            pre_idx = std::make_shared<GpuVarcharHashIndex>();
+            pre_idx->total_rows = total_rows;
+            pre_idx->total_local_entries = cap_entries;
+            pre_idx->flags = kVarcharHashFlagFull | kVarcharHashFlagLen;
+            pre_idx->host_spec_fingerprint = 0ULL;
+            pre_idx->vram_bytes = pre_bytes;
+        }
+    }
+
+    const size_t initial_vram = base_vram + (pre_idx ? pre_idx->vram_bytes : 0u);
+    {
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+            std::lock_guard<std::mutex> lk(Store().mu);
+            Store().EvictForLocked(initial_vram, garbage);
+        }
+        garbage.clear();
+    }
+
+    if (!StoreAllocWithEvict(&col->d_segs, b_segs) ||
+        !StoreAllocWithEvict(&col->d_packed, b_packed) ||
+        !StoreAllocWithEvict(&col->d_idx, b_idx) ||
+        !StoreAllocWithEvict(&col->d_bytes, b_bytes) ||
+        !StoreAllocWithEvict(&col->d_local_weights, b_weights)) {
+        return nullptr;
+    }
+    if (pre_idx) {
+        const size_t b_dfull = Align256(static_cast<size_t>(cap_entries) * sizeof(uint64_t));
+        const size_t b_dlen = Align256(static_cast<size_t>(cap_entries) * sizeof(uint16_t));
+        if (!StoreAllocWithEvict(&pre_idx->d_dict_full_hash, b_dfull) ||
+            !StoreAllocWithEvict(&pre_idx->d_dict_entry_len, b_dlen)) {
+            pre_idx.reset();
+        }
+    }
+
+    // Partition chunks into <= 15 MiB waves so two 16 MiB ring slots fit inside the pre-warmed
+    // 32 MiB PinnedSlotLease with zero per-column hipHostMalloc/hipHostFree overhead!
+    constexpr size_t kMaxWaveBytes = 15ULL << 20;
+    struct WaveRange {
+        uint32_t c0;
+        uint32_t c1;
+        size_t need_buf;
+    };
+    std::vector<WaveRange> waves;
+    size_t max_slot_bytes = 0u;
+    for (uint32_t c0 = 0u; c0 < num_segs;) {
+        uint32_t c1 = c0;
+        size_t w_bytes = 0u;
+        while (c1 < num_segs) {
+            const auto &c = chunks[c1];
+            const size_t u = (c.validity_mode == TZDB_VAL_ALL_NULL)
+                                 ? 0u
+                                 : static_cast<size_t>(tzdb_align_up_u64(c.uncompressed_bytes, 4096u));
+            const size_t k = (c.validity_mode == TZDB_VAL_ALL_NULL)
+                                 ? 0u
+                                 : static_cast<size_t>(tzdb_align_up_u64(c.compressed_bytes, 4096u));
+            const size_t add = std::max<size_t>(u, k) + 8192u;
+            if (c1 > c0 && w_bytes + add > kMaxWaveBytes) break;
+            w_bytes += add;
+            ++c1;
+        }
+        const size_t need = tzdb_align_up_u64(std::max<size_t>(4096u, w_bytes + 65536u), 4096u);
+        waves.push_back(WaveRange{c0, c1, need});
+        if (need > max_slot_bytes) max_slot_bytes = need;
+        c0 = c1;
+    }
+
+    tqex_fast_pool::PinnedSlotLease lease =
+        tqex_fast_pool::AcquirePinnedSlot(tqex_fast_pool::kPinnedSlotBytes, true);
+    if (!lease.valid) return nullptr;
+
+    struct PinnedRing2 {
+        uint8_t *buf[2] = {nullptr, nullptr};
+        size_t cap = 0u;
+        bool owned = false;
+        bool Init(size_t bytes, uint8_t *pool_pinned, size_t pool_bytes) {
+            const size_t half_pool = (pool_bytes >> 1u) & ~static_cast<size_t>(4095u);
+            if (pool_pinned != nullptr && bytes <= half_pool) {
+                buf[0] = pool_pinned;
+                buf[1] = pool_pinned + half_pool;
+                cap = half_pool;
+                owned = false;
+                return true;
+            }
+            cap = bytes;
+            owned = true;
+            for (int s = 0; s < 2; ++s) {
+                if (hipHostMalloc(&buf[s], bytes, hipHostMallocNonCoherent) != hipSuccess) {
+                    (void)hipGetLastError();
+                    Free();
+                    return false;
+                }
+            }
+            return true;
+        }
+        void Free() {
+            if (owned) {
+                for (int s = 0; s < 2; ++s) {
+                    if (buf[s]) {
+                        (void)hipHostFree(buf[s]);
+                        buf[s] = nullptr;
+                    }
+                }
+            } else {
+                buf[0] = nullptr;
+                buf[1] = nullptr;
+            }
+            cap = 0u;
+            owned = false;
+        }
+        ~PinnedRing2() { Free(); }
+    } ring;
+    if (!ring.Init(max_slot_bytes, lease.pinned, lease.bytes)) return nullptr;
+
+    struct RingState {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool ready[2] = {false, false};
+        bool failed = false;
+        bool abort = false;
+        size_t wave_bytes[2] = {0u, 0u};
+        std::vector<::TzdbVarcharDecodeChunkDesc> wave_descs[2];
+    } rs;
+
+    std::thread reader_thr([&]() {
+        for (size_t wi = 0u; wi < waves.size(); ++wi) {
+            const int s = static_cast<int>(wi & 1u);
+            {
+                std::unique_lock<std::mutex> lk(rs.mu);
+                rs.cv.wait(lk, [&]() { return !rs.ready[s] || rs.abort; });
+                if (rs.abort) return;
+            }
+            const WaveRange &wr = waves[wi];
+            const uint32_t wn = wr.c1 - wr.c0;
+            std::vector<::TzdbVarcharDecodeChunkDesc> descs(wn);
+            for (uint32_t k = 0u; k < wn; ++k) {
+                descs[k] = chunks[wr.c0 + k];
+            }
+            size_t got_bytes = 0u;
+            const int rrc = wave_read_fn(wave_ctx, wr.c0, wr.c1, ring.buf[s], ring.cap,
+                                         descs.data(), &got_bytes);
+            {
+                std::lock_guard<std::mutex> lk(rs.mu);
+                if (rrc != 0 || got_bytes > ring.cap) {
+                    rs.failed = true;
+                    rs.ready[s] = true;
+                    rs.cv.notify_all();
+                    return;
+                }
+                rs.wave_descs[s] = std::move(descs);
+                rs.wave_bytes[s] = got_bytes;
+                rs.ready[s] = true;
+                rs.cv.notify_all();
+            }
+        }
+    });
+
+    struct ThreadJoinGuard {
+        std::thread &t;
+        RingState &rs;
+        ~ThreadJoinGuard() {
+            {
+                std::lock_guard<std::mutex> lk(rs.mu);
+                rs.abort = true;
+                rs.cv.notify_all();
+            }
+            if (t.joinable()) t.join();
+        }
+    } join_guard{reader_thr, rs};
+
+    std::vector<::TzdbVarcharDecodedRgMeta> h_rg_meta(num_segs);
+    uint64_t batch_bytes_off = 0ULL;
+    uint64_t batch_entries_off = 0ULL;
+    uint64_t batch_rows_off = 0ULL;
+
+    {
+        TempGpuBuf d_src_buf;
+        d_src_buf.sync_stream = lease.stream;
+        size_t d_src_cap = 0u;
+
+        for (size_t wi = 0u; wi < waves.size(); ++wi) {
+            const int s = static_cast<int>(wi & 1u);
+            size_t got_bytes = 0u;
+            std::vector<::TzdbVarcharDecodeChunkDesc> batch_descs;
+            {
+                std::unique_lock<std::mutex> lk(rs.mu);
+                rs.cv.wait(lk, [&]() { return rs.ready[s]; });
+                if (rs.failed) return nullptr;
+                got_bytes = rs.wave_bytes[s];
+                batch_descs = std::move(rs.wave_descs[s]);
+            }
+
+            const WaveRange &wr = waves[wi];
+            const uint32_t batch_n = wr.c1 - wr.c0;
+            const size_t need_src = std::max<size_t>(256u, Align256(got_bytes));
+            uint8_t *d_src_use = nullptr;
+            if (lease.device_staging != nullptr && need_src <= lease.device_staging_bytes) {
+                d_src_use = lease.device_staging;
+            } else {
+                if (need_src > d_src_cap) {
+                    if (d_src_buf.ptr) {
+                        (void)hipStreamSynchronize(lease.stream);
+                        (void)hipFree(d_src_buf.ptr);
+                        d_src_buf.ptr = nullptr;
+                        d_src_buf.bytes = 0u;
+                        d_src_cap = 0u;
+                    }
+                    if (!d_src_buf.Alloc<uint8_t>(need_src)) return nullptr;
+                    d_src_cap = d_src_buf.bytes;
+                }
+                d_src_use = d_src_buf.As<uint8_t>();
+            }
+            if (got_bytes > 0u) {
+                if (hipMemcpyAsync(d_src_use, ring.buf[s], got_bytes,
+                                   hipMemcpyHostToDevice, lease.stream) != hipSuccess) {
+                    (void)hipGetLastError();
+                    return nullptr;
+                }
+            }
+
+            int32_t dec_rc = TQEX_CODEC_ERR_DEVICE;
+            for (int attempt = 0; attempt < 32; ++attempt) {
+                ::TzdbVarcharDecodedBatchOut bout{};
+                bout.d_bytes = col->d_bytes + batch_bytes_off;
+                bout.d_dict_ends = col->d_idx + batch_entries_off;
+                bout.d_codes = reinterpret_cast<uint32_t *>(col->d_packed) + batch_rows_off;
+                bout.d_dict_weights = col->d_local_weights + batch_entries_off;
+                bout.d_dict_full_hash =
+                    pre_idx ? (pre_idx->d_dict_full_hash + batch_entries_off) : nullptr;
+                bout.d_dict_entry_len =
+                    pre_idx ? (pre_idx->d_dict_entry_len + batch_entries_off) : nullptr;
+                bout.out_rg_meta = h_rg_meta.data() + wr.c0;
+                bout.bytes_cap = static_cast<size_t>(cap_bytes - batch_bytes_off);
+                bout.dict_ends_cap = static_cast<size_t>(cap_entries - batch_entries_off);
+                bout.codes_cap = static_cast<size_t>(total_rows - batch_rows_off);
+
+                dec_rc = tqex_gpu_tzdb_decode_varchar_batch_v1(
+                    batch_descs.data(), batch_n, d_src_use, got_bytes, &bout,
+                    TQEX_CODEC_FLAG_SRC_DEVICE | TQEX_CODEC_FLAG_DST_DEVICE,
+                    static_cast<void *>(lease.stream));
+                if (dec_rc != TQEX_CODEC_ERR_DEVICE) break;
+                std::vector<std::shared_ptr<void>> garbage;
+                bool evicted = false;
+                {
+                    tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+                    std::lock_guard<std::mutex> lk(Store().mu);
+                    evicted = Store().EvictOneOldestLocked(garbage);
+                }
+                garbage.clear();
+                if (!evicted) break;
+            }
+            if (dec_rc != TQEX_CODEC_OK) return nullptr;
+
+            // Release pinned slot back to producer (stream already synced by decode_varchar_batch_v1).
+            {
+                std::lock_guard<std::mutex> lk(rs.mu);
+                rs.ready[s] = false;
+                rs.cv.notify_all();
+            }
+
+            uint64_t wave_bytes_end = 0ULL;
+            uint64_t add_entries = 0ULL;
+            uint64_t add_rows = 0ULL;
+            for (uint32_t k = 0u; k < batch_n; ++k) {
+                auto &m = h_rg_meta[wr.c0 + k];
+                const uint64_t local_end =
+                    tzdb_align_up_u64(m.bytes_off + static_cast<uint64_t>(m.bytes_len), 16u);
+                if (local_end > wave_bytes_end) wave_bytes_end = local_end;
+                m.bytes_off += batch_bytes_off;
+                m.dict_ends_off += batch_entries_off;
+                m.codes_off += batch_rows_off;
+                add_entries += static_cast<uint64_t>(m.dict_entries);
+                add_rows += static_cast<uint64_t>(m.row_count);
+            }
+            batch_bytes_off = tzdb_align_up_u64(batch_bytes_off + wave_bytes_end, 16u);
+            batch_entries_off += add_entries;
+            batch_rows_off += add_rows;
+        }
+        d_src_buf.sync_stream = nullptr;
+    }
+
+    if (batch_rows_off != total_rows) return nullptr;
+
+    std::vector<uint8_t> h_is_raw(num_segs, 0u);
+    uint64_t seg_row_cursor = 0ULL;
+    for (uint32_t s = 0u; s < num_segs; ++s) {
+        const auto &c = chunks[s];
+        const auto &m = h_rg_meta[s];
+        if (m.dict_entries == 0u || m.dict_entries >= kVNativeMaxLocalId) return nullptr;
+
+        VarcharNativeSegDesc &d = col->h_segs[s];
+        d = VarcharNativeSegDesc{};
+        d.row_start = seg_row_cursor;
+        d.row_count = m.row_count;
+        d.encoding = TQEX_VNATIVE_SEG_LOCAL_DICT;
+        d.bit_width = 32u;
+        d.has_symtable = 0u;
+        d.seg_has_null = (m.has_null != 0u || c.validity_mode == TZDB_VAL_ALL_NULL) ? 1u : 0u;
+        d.valid_kind = (c.validity_mode == TZDB_VAL_ALL_NULL)
+                           ? static_cast<uint8_t>(TQEX_VALID_ALL_NULL)
+                           : static_cast<uint8_t>(TQEX_VALID_ALL_VALID);
+        d.num_entries = m.dict_entries;
+        d.empty_code = m.empty_code;
+        d.fsst_seg_id = 0xFFFFFFFFu;
+        d.packed_off = m.codes_off * sizeof(uint32_t);
+        d.packed_bytes =
+            static_cast<uint32_t>(static_cast<uint64_t>(m.row_count) * sizeof(uint32_t));
+        d.idx_off = m.dict_ends_off;
+        d.idx_count = m.dict_entries;
+        d.bytes_off = m.bytes_off;
+        d.bytes_len = m.bytes_len;
+        d.weights_off = m.dict_ends_off;
+        d.fsst_row_off = 0ULL;
+        d.valid_off = 0ULL;
+        d.valid_bytes = 0u;
+        if (c.validity_mode != TZDB_VAL_ALL_NULL && c.inner_codec == TZDB_INNER_VARCHAR_RAW) {
+            h_is_raw[s] = 1u;
+        }
+        seg_row_cursor += static_cast<uint64_t>(m.row_count);
+    }
+
+    TempGpuBuf aux;
+    aux.sync_stream = lease.stream;
+    const size_t aux_bytes = 512u + Align256(static_cast<size_t>(num_segs));
+    if (!aux.Alloc<uint8_t>(aux_bytes)) return nullptr;
+    BumpAlloc aba(aux.As<uint8_t>(), aux.bytes);
+    uint64_t *d_stats = aba.Alloc<uint64_t>(2u);
+    uint8_t *d_is_raw = aba.Alloc<uint8_t>(num_segs);
+    if (!d_stats || !d_is_raw) return nullptr;
+
+    if (hipMemcpyAsync(col->d_segs, col->h_segs.data(),
+                       static_cast<size_t>(num_segs) * sizeof(VarcharNativeSegDesc),
+                       hipMemcpyHostToDevice, lease.stream) != hipSuccess ||
+        hipMemsetAsync(d_stats, 0, 2u * sizeof(uint64_t), lease.stream) != hipSuccess ||
+        hipMemcpyAsync(d_is_raw, h_is_raw.data(), num_segs, hipMemcpyHostToDevice, lease.stream) !=
+            hipSuccess) {
+        (void)hipGetLastError();
+        return nullptr;
+    }
+
+    const uint32_t grid = std::min<uint32_t>(num_segs, 4096u);
+    SumTzdbVarcharNullEmptyKernel<<<grid, 256, 0, lease.stream>>>(
+        col->d_segs, d_is_raw, num_segs, col->d_idx, col->d_local_weights, d_stats);
+
+    uint64_t *h_stats = reinterpret_cast<uint64_t *>(lease.pinned);
+    if (hipGetLastError() != hipSuccess ||
+        hipMemcpyAsync(h_stats, d_stats, 2u * sizeof(uint64_t), hipMemcpyDeviceToHost,
+                       lease.stream) != hipSuccess ||
+        hipStreamSynchronize(lease.stream) != hipSuccess) {
+        (void)hipGetLastError();
+        return nullptr;
+    }
+
+    col->empty_rows = h_stats[0];
+    col->null_rows = h_stats[1];
+    col->has_null = (col->null_rows > 0ULL);
+    col->total_local_entries = batch_entries_off;
+    col->packed_bytes = static_cast<size_t>(total_rows) * sizeof(uint32_t);
+    col->idx_count = static_cast<size_t>(batch_entries_off);
+    col->bytes_len = static_cast<size_t>(batch_bytes_off);
+    col->valid_bytes = 0u;
+    col->vram_bytes = b_segs + b_packed + b_idx + b_bytes + b_weights;
+
+    if (pre_idx) {
+        pre_idx->total_local_entries = col->total_local_entries;
+        col->vram_bytes += pre_idx->vram_bytes;
+        col->lazy_hash_idx = std::move(pre_idx);
+    }
+
+    aux.sync_stream = nullptr;
+    lease.Release();
+    compressed_segs_out = static_cast<uint64_t>(num_segs);
+    return col;
+}
+
+int StoreUploadTzdbVarcharStream(ColKey key, const ::TzdbVarcharDecodeChunkDesc *chunks,
+                                 uint32_t num_chunks, uint64_t total_rows, int32_t has_null,
+                                 TzdbVarcharWaveReadFn wave_read_fn, void *wave_ctx) {
+    if (!chunks || num_chunks == 0u || total_rows == 0ULL || !wave_read_fn) return -1;
+    ColUploadFlightGuard flight(key);
+    if (flight.Begin() == UploadClaim::kCoalescedHit) return 0;
+
+    uint64_t comp_segs = 0ULL;
+    auto col = BuildTzdbVarcharNativeCompColStream(chunks, num_chunks, total_rows, has_null,
+                                                   /*attach_hash_idx=*/true, wave_read_fn,
+                                                   wave_ctx, comp_segs);
+    if (!col) return -1;
+
+    auto entry = std::make_shared<GpuColEntry>();
+    entry->layout = COL_VARCHAR_NATIVE_COMP;
+    entry->vram_bytes = col->vram_bytes;
+    entry->vnative = std::move(col);
+    Store().Insert(key, std::move(entry), comp_segs);
+    flight.MarkSuccess();
+    return 0;
+}
+
 // ============================================================================
 // Public Internal API 2: EnsureVarcharHashIndex (Orphan-Free Lazy Side-Index)
 // ============================================================================
@@ -8203,29 +9307,49 @@ std::shared_ptr<GpuVarcharHashIndex> EnsureVarcharHashIndex(
     const uint64_t default_url_fp =
         CaptureSpecFingerprint64(MakeDefaultUrlCaptureSpec());
     auto existing = Store().GetLazyHashIndex(entry);
+    uint32_t build_flags = required_flags;
     if (existing) {
         const bool flags_ok = (existing->flags & required_flags) == required_flags;
         const bool fp_ok = ((required_flags & kVarcharHashFlagHost) == 0u) ||
                            (existing->host_spec_fingerprint == default_url_fp);
-        return (flags_ok && fp_ok) ? existing : nullptr;
+        if (flags_ok && fp_ok) return existing;
+        // Upgrade existing lazy side-index to the union of existing and requested flags
+        // (e.g., upload-time Full|Len upgraded on-demand to Full|Host|Len without breaking readers).
+        if ((existing->flags & kVarcharHashFlagHost) != 0u &&
+            existing->host_spec_fingerprint != default_url_fp &&
+            (required_flags & kVarcharHashFlagHost) == 0u) {
+            build_flags = required_flags;
+        } else {
+            build_flags = existing->flags | required_flags;
+        }
     }
 
     const GpuVarcharNativeCompCol &col = *entry->vnative;
     if (col.total_rows == 0ULL || col.total_rows > (1ULL << 30)) return nullptr;
 
-    const bool want_full = (required_flags & kVarcharHashFlagFull) != 0u;
-    const bool want_host = (required_flags & kVarcharHashFlagHost) != 0u;
-    const bool want_len = (required_flags & kVarcharHashFlagLen) != 0u;
+    const bool want_full = (build_flags & kVarcharHashFlagFull) != 0u;
+    const bool want_host = (build_flags & kVarcharHashFlagHost) != 0u;
+    const bool want_len = (build_flags & kVarcharHashFlagLen) != 0u;
 
     std::vector<VNativeSegTile> dict_entry_tiles, dict_row_tiles, fsst_tiles, flat_tiles;
     BuildSegmentWorkTiles(col, kVNativeScanTileRows, dict_entry_tiles, fsst_tiles, flat_tiles);
+    dict_entry_tiles.clear();
+    for (uint32_t s = 0u; s < col.num_segs; ++s) {
+        const auto &sg = col.h_segs[s];
+        if (sg.encoding == TQEX_VNATIVE_SEG_LOCAL_DICT && sg.num_entries > 0u) {
+            for (uint32_t off = 0u; off < sg.num_entries; off += kVNativeScanTileRows) {
+                const uint32_t cnt = std::min(kVNativeScanTileRows, sg.num_entries - off);
+                dict_entry_tiles.push_back({s, off, cnt, 0u});
+            }
+        }
+    }
     const bool has_dict = (col.total_local_entries > 0ULL && !dict_entry_tiles.empty());
     const bool has_row_segs = (!fsst_tiles.empty() || !flat_tiles.empty());
 
-    // Keep compact per-dict-entry arrays permanently when LOCAL_DICT segments exist;
-    // allocate per-row d_full_hash always for want_full (composite row-level kernels need it),
-    // and allocate per-row d_host_hash/d_row_len only when non-dict row segments exist.
-    const bool alloc_row_full = want_full;
+    // Keep compact per-dict-entry arrays for LOCAL_DICT segments; allocate per-row arrays
+    // (d_full_hash/d_host_hash/d_row_len) ONLY when non-dict row segments (FSST/FLAT) exist,
+    // saving 800 MB VRAM and 100M-row scatter on pure-LOCAL_DICT columns.
+    const bool alloc_row_full = want_full && has_row_segs;
     const bool alloc_row_host = want_host && has_row_segs;
     const bool alloc_row_len = want_len && has_row_segs;
     const bool alloc_dict_full = want_full && has_dict;
@@ -8248,7 +9372,10 @@ std::shared_ptr<GpuVarcharHashIndex> EnsureVarcharHashIndex(
         tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
         std::lock_guard<std::mutex> lk(Store().mu);
         const size_t limit = Store().Budget();
-        if (sub_bytes > limit / 3u || entry->vram_bytes + sub_bytes > limit) {
+        const size_t old_b = existing ? existing->vram_bytes : 0u;
+        const size_t base_vram =
+            (entry->vram_bytes >= old_b) ? (entry->vram_bytes - old_b) : 0u;
+        if (sub_bytes > limit / 3u || base_vram + sub_bytes > limit) {
             return nullptr;
         }
     }
@@ -8256,7 +9383,7 @@ std::shared_ptr<GpuVarcharHashIndex> EnsureVarcharHashIndex(
     auto idx = std::make_shared<GpuVarcharHashIndex>();
     idx->total_rows = col.total_rows;
     idx->total_local_entries = col.total_local_entries;
-    idx->flags = required_flags;
+    idx->flags = build_flags;
     idx->host_spec_fingerprint = want_host ? default_url_fp : 0ULL;
     idx->vram_bytes = sub_bytes;
 
@@ -8331,7 +9458,7 @@ std::shared_ptr<GpuVarcharHashIndex> EnsureVarcharHashIndex(
         }
         BuildLocalDictHashEntryKernel<<<static_cast<unsigned>(dict_entry_tiles.size()), 256, 0,
                                         stream>>>(
-            view, d_tiles, required_flags, d_efull, d_ehost, d_erlen, d_seg_nl);
+            view, d_tiles, build_flags, d_efull, d_ehost, d_erlen, d_seg_nl);
     }
     if (!dict_row_tiles.empty()) {
         if (hipMemcpyAsync(d_tiles, dict_row_tiles.data(),
@@ -8351,7 +9478,7 @@ std::shared_ptr<GpuVarcharHashIndex> EnsureVarcharHashIndex(
             return nullptr;
         }
         BuildFsstHashIndexKernel<<<static_cast<unsigned>(fsst_tiles.size()), 256, 0, stream>>>(
-            view, d_tiles, required_flags, idx->d_full_hash, idx->d_host_hash, idx->d_row_len,
+            view, d_tiles, build_flags, idx->d_full_hash, idx->d_host_hash, idx->d_row_len,
             d_ovf);
     }
     if (!flat_tiles.empty()) {
@@ -8361,7 +9488,7 @@ std::shared_ptr<GpuVarcharHashIndex> EnsureVarcharHashIndex(
             return nullptr;
         }
         BuildFlatHashIndexKernel<<<static_cast<unsigned>(flat_tiles.size()), 256, 0, stream>>>(
-            view, d_tiles, required_flags, idx->d_full_hash, idx->d_host_hash, idx->d_row_len,
+            view, d_tiles, build_flags, idx->d_full_hash, idx->d_host_hash, idx->d_row_len,
             d_seg_nl);
     }
 
@@ -8378,7 +9505,64 @@ std::shared_ptr<GpuVarcharHashIndex> EnsureVarcharHashIndex(
     if (seg_nl_ent) {
         VNativeSegNlCache::Instance().Put(entry->vnative, std::move(seg_nl_ent));
     }
-    return Store().AttachLazyHashIndex(key, entry, std::move(idx));
+    if (!existing) {
+        return Store().AttachLazyHashIndex(key, entry, std::move(idx));
+    }
+    // Atomic orphan-free upgrade of existing lazy_hash_idx (zero hipFree under Store().mu).
+    const size_t new_bytes = idx->vram_bytes;
+    std::vector<std::shared_ptr<void>> garbage;
+    std::shared_ptr<GpuVarcharHashIndex> result;
+    {
+        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+        std::lock_guard<std::mutex> lk(Store().mu);
+        auto it = Store().cols.find(key);
+        if (it == Store().cols.end() || it->second != entry) {
+            return idx;
+        }
+        auto cur = entry->vnative->lazy_hash_idx;
+        if (cur) {
+            const bool cur_ok =
+                ((cur->flags & required_flags) == required_flags) &&
+                (((required_flags & kVarcharHashFlagHost) == 0u) ||
+                 (cur->host_spec_fingerprint == default_url_fp));
+            if (cur_ok) {
+                result = cur;
+                entry->last_use = ++Store().tick;
+                garbage.push_back(std::move(idx));
+            }
+        }
+        if (!result) {
+            const size_t old_bytes = cur ? cur->vram_bytes : 0u;
+            const size_t base_vram =
+                (entry->vram_bytes >= old_bytes) ? (entry->vram_bytes - old_bytes) : 0u;
+            const size_t delta = (new_bytes > old_bytes) ? (new_bytes - old_bytes) : 0u;
+            const size_t limit = Store().Budget();
+            if (new_bytes > limit / 3u || base_vram + new_bytes > limit) {
+                return idx;
+            }
+            if (entry->pinned &&
+                Store().PinnedBytesLocked() + static_cast<uint64_t>(delta) >
+                    static_cast<uint64_t>(Store().PinBudgetLocked())) {
+                return idx;
+            }
+            if (delta > 0u) {
+                Store().EvictForLocked(delta, garbage, /*protect=*/entry.get());
+                if (delta > limit || Store().used_bytes > limit - delta) {
+                    return idx;
+                }
+            }
+            Store().used_bytes = (Store().used_bytes >= old_bytes)
+                                     ? (Store().used_bytes - old_bytes + new_bytes)
+                                     : new_bytes;
+            entry->vram_bytes = base_vram + new_bytes;
+            entry->last_use = ++Store().tick;
+            if (cur) garbage.push_back(std::move(entry->vnative->lazy_hash_idx));
+            entry->vnative->lazy_hash_idx = std::move(idx);
+            result = entry->vnative->lazy_hash_idx;
+        }
+    }
+    garbage.clear();
+    return result;
 }
 
 // ============================================================================

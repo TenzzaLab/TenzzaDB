@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tqex/native_plan.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/function/table/table_scan.hpp"
@@ -70,7 +71,7 @@ bool TryGetNativeMultiKeyCountOnceShape(const NativePlan &plan, NativeMultiKeyCo
     if (!bind.table.IsDuckTable()) {
         return reject("ROW_COUNT_OUT_OF_RANGE");
     }
-    const auto rows = bind.table.GetStorage().GetTotalRows();
+    const auto rows = TqexGetTableTotalRows(bind.table);
     if (rows == 0 || rows > TQEX_MULTI_KEY_COUNT_ONCE_MAX_ROWS) {
         return reject("ROW_COUNT_OUT_OF_RANGE");
     }

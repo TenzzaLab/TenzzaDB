@@ -2,6 +2,7 @@
 #include "tqex/execution/prepared_ungrouped_aggregate_sql.hpp"
 #include "tqex/native_aggregate_backend.hpp"
 #include "tqex/native_plan.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/function/table/table_scan.hpp"
@@ -205,7 +206,7 @@ bool TryPreparePreparedUngroupedAggregate(ClientContext &context, const NativePl
         !bind.table.ParentCatalog().GetAttached().IsReadOnly() ||
         !bind.table.Cast<DuckTableEntry>().GetStorage().IsRoot() ||
         !bind.table.ParentCatalog().GetCatalogVersion(context).IsValid() ||
-        rows != NumericCast<int64_t>(bind.table.GetStorage().GetTotalRows())) {
+        rows != NumericCast<int64_t>(TqexGetTableTotalRows(context, bind.table))) {
         error = "PREPARED_UNGROUPED_SNAPSHOT_NOT_IMMUTABLE_COMPLETE_ROOT"; return false;
     }
     auto specs = shape.specs;

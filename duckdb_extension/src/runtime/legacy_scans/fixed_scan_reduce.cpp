@@ -132,7 +132,7 @@ bool TryFixedIntegerSum(ExecutionContext &ctx, const NativePlan &plan,
     if (!api)
         return false;
     const auto &scan = *plan.scan;
-    const auto rows = scan.bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows();
+    const auto rows = TqexGetTableTotalRows(ctx.client, scan.bind_data->Cast<TableScanBindData>().table);
     // Allow a small input to seed its existing single-batch prepared replay.
     if (state.resident_cache_build && rows <= TQEX_PREPARED_UNGROUPED_AGGREGATE_MAX_ROWS)
         return false;

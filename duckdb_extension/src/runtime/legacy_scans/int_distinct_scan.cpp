@@ -145,7 +145,7 @@ bool TryIntDistinctStream(ExecutionContext &ctx, const NativePlan &p,
                               order_kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR, out))
         return true;
 #endif
-    auto bound = bind.table.GetStorage().GetTotalRows();
+    auto bound = TqexGetTableTotalRows(ctx.client, bind.table);
     if (bound > (1u << 27))
         return false;
     auto api = p.aggregate_backend.Metadata()->IntDistinctAPI();

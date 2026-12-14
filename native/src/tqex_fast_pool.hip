@@ -18,10 +18,11 @@ struct GlobalPool {
     std::condition_variable slot_cv;
     uint8_t pinned_slot_mask = 0; // bits 0..(kPinnedRingSlots-1): 1 = leased
 
-    // Lazy per-slot 32 MiB pinned ring storage (allocated on first claim of each slot).
+    // Lazy per-slot 32 MiB pinned ring storage + 16 MiB device staging (allocated on first claim).
     std::mutex ring_init_mu[kPinnedRingSlots];
     std::atomic<bool> ring_ready[kPinnedRingSlots]{};
     uint8_t *ring_pinned[kPinnedRingSlots]{};
+    uint8_t *ring_device[kPinnedRingSlots]{};
     hipStream_t ring_streams[kPinnedRingSlots]{};
     hipEvent_t ring_events[kPinnedRingSlots]{};
 
@@ -62,24 +63,32 @@ struct GlobalPool {
         if (!EnsureDevice(dev)) return false;
 
         uint8_t *h = nullptr;
+        uint8_t *d = nullptr;
         hipStream_t st = nullptr;
         hipEvent_t ev = nullptr;
-        if (hipHostMalloc(&h, kPinnedSlotBytes) != hipSuccess) {
+        if (hipHostMalloc(&h, kPinnedSlotBytes, hipHostMallocNonCoherent) != hipSuccess) {
             (void)hipGetLastError();
             return false;
         }
+        if (hipMalloc(&d, kPinnedSlotDeviceBytes) != hipSuccess) {
+            (void)hipGetLastError();
+            d = nullptr;
+        }
         if (hipStreamCreateWithFlags(&st, hipStreamNonBlocking) != hipSuccess) {
             (void)hipGetLastError();
+            if (d) (void)hipFree(d);
             (void)hipHostFree(h);
             return false;
         }
         if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess) {
             (void)hipGetLastError();
             (void)hipStreamDestroy(st);
+            if (d) (void)hipFree(d);
             (void)hipHostFree(h);
             return false;
         }
         ring_pinned[slot] = h;
+        ring_device[slot] = d;
         ring_streams[slot] = st;
         ring_events[slot] = ev;
         ring_ready[slot].store(true, std::memory_order_release);
@@ -126,7 +135,7 @@ struct GlobalPool {
 
         if (need_pinned && !legacy_pinned_ready.load(std::memory_order_relaxed)) {
             uint8_t *h = nullptr;
-            if (hipHostMalloc(&h, kDefaultPinnedBytes) != hipSuccess) {
+            if (hipHostMalloc(&h, kDefaultPinnedBytes, hipHostMallocNonCoherent) != hipSuccess) {
                 (void)hipGetLastError();
                 return false;
             }
@@ -165,6 +174,8 @@ PinnedSlotLease &PinnedSlotLease::operator=(PinnedSlotLease &&other) noexcept {
     Release();
     pinned = other.pinned;
     bytes = other.bytes;
+    device_staging = other.device_staging;
+    device_staging_bytes = other.device_staging_bytes;
     stream = other.stream;
     event = other.event;
     slot_idx = other.slot_idx;
@@ -173,6 +184,8 @@ PinnedSlotLease &PinnedSlotLease::operator=(PinnedSlotLease &&other) noexcept {
     track_lock_order = other.track_lock_order;
     other.pinned = nullptr;
     other.bytes = 0;
+    other.device_staging = nullptr;
+    other.device_staging_bytes = 0;
     other.stream = nullptr;
     other.event = nullptr;
     other.slot_idx = -1;
@@ -207,6 +220,8 @@ void PinnedSlotLease::Release() {
     }
     pinned = nullptr;
     bytes = 0;
+    device_staging = nullptr;
+    device_staging_bytes = 0;
     stream = nullptr;
     event = nullptr;
     slot_idx = -1;
@@ -337,6 +352,8 @@ PinnedSlotLease AcquirePinnedSlot(size_t min_bytes, bool block_if_busy) {
             if (pool.EnsureRingSlot(static_cast<unsigned>(free_slot), 0)) {
                 lease.pinned = pool.ring_pinned[free_slot];
                 lease.bytes = kPinnedSlotBytes;
+                lease.device_staging = pool.ring_device[free_slot];
+                lease.device_staging_bytes = pool.ring_device[free_slot] ? kPinnedSlotDeviceBytes : 0u;
                 lease.stream = pool.ring_streams[free_slot];
                 lease.event = pool.ring_events[free_slot];
                 lease.slot_idx = free_slot;
@@ -358,7 +375,7 @@ PinnedSlotLease AcquirePinnedSlot(size_t min_bytes, bool block_if_busy) {
     const size_t alloc_bytes = std::max<size_t>(min_bytes, 4096u);
     lease.from_pool = false;
     lease.slot_idx = -1;
-    if (hipHostMalloc(&lease.pinned, alloc_bytes) != hipSuccess) {
+    if (hipHostMalloc(&lease.pinned, alloc_bytes, hipHostMallocNonCoherent) != hipSuccess) {
         (void)hipGetLastError();
         return lease;
     }

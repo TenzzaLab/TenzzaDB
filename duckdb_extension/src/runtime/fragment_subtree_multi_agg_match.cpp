@@ -3,6 +3,7 @@
 // Inspects standard DuckDB post-optimizer logical operators and fixed-width column types;
 // schema-agnostic, strict -std=c++11, zero LibTorch dependency.
 #include "runtime/fragment_subtree_multi_agg_internal.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 
 #include "tqex_execution_mode.hpp"
 
@@ -1270,7 +1271,7 @@ bool BuildSubtreeBaseSpec(ClientContext &ctx, LogicalAggregate &agg, uint64_t mi
     if (!IsReadOnlyCheckpointedTableForSubtree(ctx, dt)) {
         return false;
     }
-    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    const uint64_t total_rows = TqexGetTableTotalRows(dt);
     if (total_rows < min_rows || total_rows == 0ULL || total_rows >= 0xFFFFFFFEULL ||
         total_rows > (1ULL << 30)) {
         return false;

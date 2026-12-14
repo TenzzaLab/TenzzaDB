@@ -3,6 +3,10 @@
 // Streaming GPU Global Dictionary Builder + Core Resident TileLang TCR GPU Operators.
 // Zero LibTorch dependency; compiles identically for NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 #include "tqex_gpu_column_store_internal.hpp"
+#include "tqex_fast_pool.hpp"
+#include "tqex_gpu_codec_c_api.h"
+
+#include <thread>
 
 namespace {
 
@@ -50,6 +54,8 @@ __global__ void AddMidOffKernel(uint32_t *__restrict__ mid_offs,
         mid_offs[i] += top_offs[blockIdx.x];
     }
 }
+
+__global__ void TqexWarmupNoopKernel() {}
 
 } // namespace
 
@@ -468,6 +474,127 @@ static int StoreSetTablePinned(uint64_t table_hash, const uint32_t *col_ids, uin
 }
 
 static uint64_t StorePinnedBytes() { return Store().PinnedBytes(); }
+
+static int WarmupRuntimeOnce() {
+    int dev_count = 0;
+    if (hipGetDeviceCount(&dev_count) != hipSuccess || dev_count <= 0) {
+        (void)hipGetLastError();
+        return -1;
+    }
+    if (hipSetDevice(0) != hipSuccess) {
+        (void)hipGetLastError();
+        return -1;
+    }
+    // Ensure CUDA/ROCm primary context is initialized before the first query.
+    if (hipFree(nullptr) != hipSuccess) {
+        (void)hipGetLastError();
+        return -1;
+    }
+    // Launch and synchronize a trivial 1x1 noop kernel so HSA/CUDA fatbin ISA modules
+    // are loaded eagerly before the first query executes.
+    TqexWarmupNoopKernel<<<1, 1>>>();
+    if (hipGetLastError() != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
+        (void)hipGetLastError();
+        return -1;
+    }
+
+    // Initialize resident column store singleton (zero table or column data loaded).
+    (void)Store();
+
+    // Pre-warm all PinnedRingPool staging slots (pinned host buffers, streams, events).
+    // Each thread acquires at most ONE PinnedSlotLease concurrently to preserve strict
+    // global lock-order invariants, and all leases are released cleanly before return.
+    (void)tqex_fast_pool::WarmPool(0);
+    {
+        constexpr unsigned kRingSlots = tqex_fast_pool::kPinnedRingSlots;
+        std::mutex b_mu;
+        std::condition_variable b_cv;
+        unsigned expected = 1u;
+        unsigned arrived = 0u;
+        bool spawning_done = false;
+        std::vector<std::thread> helpers;
+        helpers.reserve(kRingSlots > 0u ? (kRingSlots - 1u) : 0u);
+
+        auto warm_one_slot = [&]() {
+            auto lease = tqex_fast_pool::AcquirePinnedSlot(4096u, /*block_if_busy=*/false);
+            if (lease.valid && lease.event && lease.stream) {
+                (void)hipEventRecord(lease.event, lease.stream);
+                (void)hipGetLastError();
+            }
+            {
+                std::unique_lock<std::mutex> lk(b_mu);
+                ++arrived;
+                if (spawning_done && arrived >= expected) {
+                    b_cv.notify_all();
+                } else {
+                    b_cv.wait(lk, [&]() { return spawning_done && arrived >= expected; });
+                }
+            }
+            lease.Release();
+        };
+
+        for (unsigned i = 1u; i < kRingSlots; ++i) {
+            try {
+                helpers.emplace_back(warm_one_slot);
+                std::lock_guard<std::mutex> lk(b_mu);
+                ++expected;
+            } catch (...) {
+                break;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(b_mu);
+            spawning_done = true;
+            if (arrived >= expected) {
+                b_cv.notify_all();
+            }
+        }
+        warm_one_slot();
+        for (auto &t : helpers) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+    }
+
+    // Pre-warm default FAST and primary HEAVY ScratchArenaPool execution slots
+    // (dedicated non-blocking streams, pinned host metadata, and base device scratch).
+    (void)WarmScratchArena(0);
+    {
+        auto sc_heavy =
+            tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, 0u, 0);
+        if (sc_heavy && sc_heavy.stream()) {
+            TqexWarmupNoopKernel<<<1, 1, 0, sc_heavy.stream()>>>();
+            (void)hipGetLastError();
+            (void)hipStreamSynchronize(sc_heavy.stream());
+        }
+    }
+
+    // Eagerly touch outer codec kernel module (1-byte NONE noop) so code objects load on /health.
+    (void)tqex_gpu_codec_probe_v1();
+    {
+        uint8_t dummy_src = 0u;
+        uint8_t dummy_dst = 0u;
+        TqexGpuCodecPageDesc pdesc{};
+        pdesc.src_offset = 0ULL;
+        pdesc.dst_offset = 0ULL;
+        pdesc.compressed_bytes = 1u;
+        pdesc.expected_uncompressed_bytes = 1u;
+        pdesc.codec = TQEX_CODEC_NONE;
+        pdesc.flags = 0u;
+        (void)tqex_gpu_decompress_batch_v1(&pdesc, 1u, &dummy_src, 1u, &dummy_dst, 1u,
+                                           TQEX_CODEC_FLAG_HOST_IO, nullptr, nullptr, nullptr);
+    }
+
+    return 0;
+}
+
+static int WarmupRuntimeImpl() {
+    static std::once_flag once_flag;
+    static int cached_rc = -1;
+    std::call_once(once_flag, []() { cached_rc = WarmupRuntimeOnce(); });
+    return cached_rc;
+}
 
 // ============================================================================
 // 3b. Streaming Lock-Free Spin-Free GPU Global Dictionary Builder (COL_VARCHAR_DICT)
@@ -4889,6 +5016,38 @@ static int ResStringCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t 
 extern "C" int tqex_gpu_arena_pool_stats_v1(tqex_gpu_store::TqexArenaPoolStats *out);
 #endif
 
+namespace tqex_gpu_store_internal {
+int StoreUploadTzdbFixedCol(ColKey key, const ::TzdbFixedDecodeChunkDesc *chunks,
+                            uint32_t num_chunks, const uint8_t *src_buf, size_t src_total_bytes,
+                            uint64_t total_rows, int32_t has_null, int32_t col_type);
+int StoreUploadTzdbVarcharCol(ColKey key, const ::TzdbVarcharDecodeChunkDesc *chunks,
+                              uint32_t num_chunks, const uint8_t *src_buf, size_t src_total_bytes,
+                              uint64_t total_rows, int32_t has_null);
+int StoreUploadTzdbFixedSparseRg(ColKey key, uint32_t rg_idx, uint64_t rg_start, uint32_t rg_count,
+                                 const ::TzdbFixedDecodeChunkDesc *chunk, const uint8_t *src_buf,
+                                 size_t src_total_bytes, int32_t has_null, int32_t col_type);
+int StoreUploadTzdbVarcharSparseRg(ColKey key, uint32_t rg_idx, uint64_t rg_start,
+                                   uint32_t rg_count, const ::TzdbVarcharDecodeChunkDesc *chunk,
+                                   const uint8_t *src_buf, size_t src_total_bytes,
+                                   int32_t has_null);
+int StoreUploadTzdbFixedStream(
+    ColKey key, const ::TzdbFixedDecodeChunkDesc *chunks, uint32_t num_chunks,
+    uint64_t total_rows, int32_t has_null, int32_t col_type,
+    int (*wave_read_fn)(void *ctx, uint32_t rg_begin, uint32_t rg_end, uint8_t *dst_pinned_4k,
+                        size_t dst_cap, ::TzdbFixedDecodeChunkDesc *wave_descs,
+                        size_t *out_bytes_written),
+    void *wave_ctx);
+int StoreUploadTzdbVarcharStream(
+    ColKey key, const ::TzdbVarcharDecodeChunkDesc *chunks, uint32_t num_chunks,
+    uint64_t total_rows, int32_t has_null,
+    int (*wave_read_fn)(void *ctx, uint32_t rg_begin, uint32_t rg_end, uint8_t *dst_pinned_4k,
+                        size_t dst_cap, ::TzdbVarcharDecodeChunkDesc *wave_descs,
+                        size_t *out_bytes_written),
+    void *wave_ctx);
+} // namespace tqex_gpu_store_internal
+
+extern "C" int tqex_gpu_store_warmup_runtime_v1() { return WarmupRuntimeImpl(); }
+
 extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1() {
     (void)tqex_gpu_store_internal::Store();
     static const tqex_gpu_store::GpuColumnStoreAPI api{
@@ -4959,6 +5118,15 @@ extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1() {
         ResStringKeyAggV2,
         tqex_gpu_store_internal::ResSelectiveGroupedTopNV2,
         tqex_gpu_store_internal::ResSparseSelectiveGroupedV2,
+        // Server startup / zero-data GPU runtime, kernel module, PinnedRingPool & ScratchArena pre-warm
+        WarmupRuntimeImpl,
+        // Direct .tzdb GPU-compressed columnar uploaders
+        tqex_gpu_store_internal::StoreUploadTzdbFixedCol,
+        tqex_gpu_store_internal::StoreUploadTzdbVarcharCol,
+        tqex_gpu_store_internal::StoreUploadTzdbFixedSparseRg,
+        tqex_gpu_store_internal::StoreUploadTzdbVarcharSparseRg,
+        tqex_gpu_store_internal::StoreUploadTzdbFixedStream,
+        tqex_gpu_store_internal::StoreUploadTzdbVarcharStream,
     };
     return &api;
 }

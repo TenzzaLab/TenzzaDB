@@ -88,7 +88,7 @@ void ValidateGroupedAffineOutputRanges(ClientContext &context,
             "native grouped affine determinant range cannot be proven for a non-DuckDB table");
     }
     auto &table = bind.table.Cast<DuckTableEntry>();
-    const auto total_rows = table.GetStorage().GetTotalRows();
+    const auto total_rows = TqexGetTableTotalRows(table);
     if (total_rows == 0) {
         return;
     }
@@ -119,39 +119,58 @@ void ValidateGroupedAffineOutputRanges(ClientContext &context,
             throw InvalidInputException(
                 "native grouped affine determinant range cannot be proven for a synthetic column");
         }
-        auto stats = table.GetStatistics(
-            context, NumericCast<column_t>(column_id.GetPrimaryIndex()));
-        if (!stats || !NumericStats::HasMinMax(*stats)) {
-            if (stats && !stats->CanHaveNoNull()) {
-                continue;
-            }
-            throw InvalidInputException(
-                "native grouped affine determinant range is unavailable; refusing unchecked key elimination");
-        }
-        const auto minimum = NumericStats::Min(*stats);
-        const auto maximum = NumericStats::Max(*stats);
         int64_t minimum_value = 0;
         int64_t maximum_value = 0;
-        switch (spec.result_type.id()) {
-        case LogicalTypeId::TINYINT:
-            minimum_value = minimum.GetValue<int8_t>();
-            maximum_value = maximum.GetValue<int8_t>();
-            break;
-        case LogicalTypeId::SMALLINT:
-            minimum_value = minimum.GetValue<int16_t>();
-            maximum_value = maximum.GetValue<int16_t>();
-            break;
-        case LogicalTypeId::INTEGER:
-            minimum_value = minimum.GetValue<int32_t>();
-            maximum_value = maximum.GetValue<int32_t>();
-            break;
-        case LogicalTypeId::BIGINT:
-            minimum_value = minimum.GetValue<int64_t>();
-            maximum_value = maximum.GetValue<int64_t>();
-            break;
-        default:
-            throw InternalException(
-                "native grouped affine determinant type is unsupported");
+        if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(context, table)) {
+            TableZoneMapSummary summary;
+            if (!RowGroupPruner::ComputeTableZoneMapSummaryTzdb(
+                    *tz, column_id.GetPrimaryIndex(), spec.result_type, summary) ||
+                !summary.valid) {
+                throw InvalidInputException(
+                    "native grouped affine determinant range is unavailable from .tzdb; refusing unchecked key elimination");
+            }
+            if (!summary.can_have_no_null) {
+                continue;
+            }
+            if (!summary.has_minmax) {
+                throw InvalidInputException(
+                    "native grouped affine determinant min/max is unavailable from .tzdb; refusing unchecked key elimination");
+            }
+            minimum_value = summary.min_val;
+            maximum_value = summary.max_val;
+        } else {
+            auto stats = table.GetStatistics(
+                context, NumericCast<column_t>(column_id.GetPrimaryIndex()));
+            if (!stats || !NumericStats::HasMinMax(*stats)) {
+                if (stats && !stats->CanHaveNoNull()) {
+                    continue;
+                }
+                throw InvalidInputException(
+                    "native grouped affine determinant range is unavailable; refusing unchecked key elimination");
+            }
+            const auto minimum = NumericStats::Min(*stats);
+            const auto maximum = NumericStats::Max(*stats);
+            switch (spec.result_type.id()) {
+            case LogicalTypeId::TINYINT:
+                minimum_value = minimum.GetValue<int8_t>();
+                maximum_value = maximum.GetValue<int8_t>();
+                break;
+            case LogicalTypeId::SMALLINT:
+                minimum_value = minimum.GetValue<int16_t>();
+                maximum_value = maximum.GetValue<int16_t>();
+                break;
+            case LogicalTypeId::INTEGER:
+                minimum_value = minimum.GetValue<int32_t>();
+                maximum_value = maximum.GetValue<int32_t>();
+                break;
+            case LogicalTypeId::BIGINT:
+                minimum_value = minimum.GetValue<int64_t>();
+                maximum_value = maximum.GetValue<int64_t>();
+                break;
+            default:
+                throw InternalException(
+                    "native grouped affine determinant type is unsupported");
+            }
         }
         bool selected_range_empty = false;
         if (plan.filter_clauses.size() == 1 &&
@@ -260,7 +279,7 @@ bool CanUseGroupedUniqueCount(const NativePlan &plan) {
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     return bind.table.IsDuckTable() &&
-           bind.table.GetStorage().GetTotalRows() <=
+           TqexGetTableTotalRows(bind.table) <=
                NATIVE_SCAN_MORSEL_ROWS;
 }
 
@@ -304,7 +323,7 @@ bool CanUseGroupedDistinctOnce(const NativePlan &plan) {
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     return bind.table.IsDuckTable() &&
-           bind.table.GetStorage().GetTotalRows() <=
+           TqexGetTableTotalRows(bind.table) <=
                NATIVE_SCAN_MORSEL_ROWS;
 }
 
@@ -1612,7 +1631,7 @@ SourceResultType ExecuteGroupedAggregateScanPath(ExecutionContext &context, Data
             }
             }
         } else {
-        auto &scan = *native_plan->scan;
+        const auto &scan = state.EffectivePrimaryScan(*native_plan->scan);
         const auto parallel_threads = NativeScanParallelThreads(
             *native_plan, state.scan_global_state.get(),
             state.DictionaryCodedGroupKeysAvailable(*native_plan));
@@ -1715,7 +1734,7 @@ SourceResultType ExecuteGroupedAggregateScanPath(ExecutionContext &context, Data
             if (!state.grouped_dictionary_count_once_consumed) {
                 auto &bind = native_plan->scan->bind_data
                                  ->Cast<TableScanBindData>();
-                if (bind.table.GetStorage().GetTotalRows() != 0) {
+                if (TqexGetTableTotalRows(bind.table) != 0) {
                     throw InternalException(
                         "native grouped dictionary count-once result is unavailable");
                 }
@@ -1775,7 +1794,7 @@ SourceResultType ExecuteGroupedAggregateScanPath(ExecutionContext &context, Data
             } else {
                 auto &bind = native_plan->scan->bind_data
                                  ->Cast<TableScanBindData>();
-                if (bind.table.GetStorage().GetTotalRows() != 0) {
+                if (TqexGetTableTotalRows(bind.table) != 0) {
                     throw InternalException(
                         "native grouped dictionary distinct-once result is unavailable");
                 }
@@ -1862,7 +1881,7 @@ SourceResultType ExecuteGroupedAggregateScanPath(ExecutionContext &context, Data
             } else {
                 auto &bind = native_plan->scan->bind_data
                                  ->Cast<TableScanBindData>();
-                if (bind.table.GetStorage().GetTotalRows() != 0) {
+                if (TqexGetTableTotalRows(bind.table) != 0) {
                     throw InternalException(
                         "native grouped unique-count result is unavailable");
                 }

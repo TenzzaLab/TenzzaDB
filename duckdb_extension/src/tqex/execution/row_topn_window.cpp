@@ -3,6 +3,7 @@
 #include "tqex/execution/numeric_order_rank_cache.hpp"
 #include "tqex/execution/resident_batch.hpp"
 #include "tqex/native_plan.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/storage/data_table.hpp"
@@ -58,7 +59,7 @@ bool Qualify(const NativePlan &plan, const CachedResidentBatch &batch, Shape &sh
         plan.ordered_offset > TQEX_ROW_TOPN_PIPELINE_MAX_WINDOW - plan.ordered_limit) return false;
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     if (!bind.table.IsDuckTable() ||
-        batch.row_count != NumericCast<int64_t>(bind.table.GetStorage().GetTotalRows())) return false;
+        batch.row_count != NumericCast<int64_t>(TqexGetTableTotalRows(bind.table))) return false;
     shape.signature = "row-topn-window:v1";
     auto add = [&](int64_t value) { shape.signature += ":" + std::to_string(value); };
     auto slot = [&](idx_t source, int32_t type) {

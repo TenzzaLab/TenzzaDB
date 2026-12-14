@@ -314,7 +314,7 @@ bool TryTlFixedScanReduce(ExecutionContext &ctx, const NativePlan &plan,
     }
     const auto &scan = *plan.scan;
     const auto total_table_rows =
-        scan.bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows();
+        TqexGetTableTotalRows(ctx.client, scan.bind_data->Cast<TableScanBindData>().table);
     if (total_table_rows > (1ull << 28)) {
         return false;
     }
@@ -570,8 +570,8 @@ bool TryTlFixedScanReduce(ExecutionContext &ctx, const NativePlan &plan,
                         std::vector<StorageIndex> empty_cols;
                         tqex::TableZoneMapSummary summary;
                         if (rg_view.Init(ctx.client, dt, empty_cols) &&
-                            tqex::RowGroupPruner::ComputeTableZoneMapSummary(
-                                *rg_view.Collection(), si0.GetPrimaryIndex(), t0, summary) &&
+                            tqex::RowGroupPruner::ComputeTableZoneMapSummaryView(
+                                rg_view, si0.GetPrimaryIndex(), t0, summary) &&
                             summary.valid && summary.has_minmax &&
                             (!need_nonnull_count || !summary.can_have_null)) {
                             tqex::AddStorageRgPruned(static_cast<int64_t>(summary.total_rgs));
@@ -897,7 +897,7 @@ bool TryTlDistinctI64Scan(ExecutionContext &ctx, const NativePlan &plan,
         return false;
     }
     const auto total_rows =
-        scan.bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows();
+        TqexGetTableTotalRows(ctx.client, scan.bind_data->Cast<TableScanBindData>().table);
     if (total_rows > (1ull << 27)) {
         return false;
     }
@@ -1026,7 +1026,7 @@ bool TryTlPairHeavyScan(ExecutionContext &ctx, const NativePlan &p,
     }
     const auto &scan = *p.scan;
     const auto total_rows =
-        scan.bind_data->Cast<TableScanBindData>().table.GetStorage().GetTotalRows();
+        TqexGetTableTotalRows(ctx.client, scan.bind_data->Cast<TableScanBindData>().table);
     if (total_rows == 0 || total_rows > (1ull << 27)) {
         return false;
     }
@@ -1369,7 +1369,7 @@ bool TryTlStringKeyAggScan(ExecutionContext &ctx, const NativePlan &p,
         !IsTableEligibleForFastGpuStorePlan(table.Cast<DuckTableEntry>())) {
         return false;
     }
-    const auto total_rows = table.GetStorage().GetTotalRows();
+    const auto total_rows = TqexGetTableTotalRows(ctx.client, table);
     if (total_rows == 0 || total_rows > (1ull << 27)) {
         return false;
     }

@@ -620,7 +620,7 @@ void TqexExecutionSourceState::InitializeVarcharDictionaryRequests(ClientContext
 
 void TqexExecutionSourceState::InitializeVarcharDictionaryBuilders(const NativePlan &plan) {
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
-    const auto physical_rows = bind.table.GetStorage().GetTotalRows();
+    const auto physical_rows = TqexGetTableTotalRows(bind.table);
     if (physical_rows >
         NumericCast<idx_t>(NativeVarcharDictionaryMaxRows())) {
         varchar_dictionary_registry->RecordAdmissionUnavailable(

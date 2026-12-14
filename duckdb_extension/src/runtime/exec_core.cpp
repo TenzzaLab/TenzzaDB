@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Core execution runtime state, lifecycle, and frozen shared helpers.
 #include "runtime/exec_internal.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
+#include "storage/tzdb_table_function.hpp"
 
 namespace duckdb {
 namespace tqex {
@@ -370,9 +372,8 @@ TqexExecutionSourceState::TqexExecutionSourceState(ClientContext &context, const
             static_cast<unsigned long long>(
                 plan.scan && plan.scan->bind_data &&
                         plan.scan->function.name == "seq_scan"
-                    ? plan.scan->bind_data->Cast<TableScanBindData>()
-                          .table.GetStorage()
-                          .GetTotalRows()
+                    ? TqexGetTableTotalRows(
+                          plan.scan->bind_data->Cast<TableScanBindData>().table)
                     : 0),
             static_cast<unsigned long long>(
                 plan.stage_scan_runtime_specs.size()),
@@ -798,7 +799,24 @@ TqexExecutionSourceState::TqexExecutionSourceState(ClientContext &context, const
     }
     if (!filtered_scan_pruned_empty && !fast_min_max_from_storage &&
         NeedsPrimaryScanInitialization(plan.kind, resident_cache_hit)) {
-        auto &scan = *plan.scan;
+        if (plan.scan->function.name == "seq_scan" && plan.scan->bind_data) {
+            auto &tbl = plan.scan->bind_data->Cast<TableScanBindData>().table;
+            if (tbl.IsDuckTable()) {
+                if (auto tz = FindTzdbForDuckTable(context, tbl.Cast<DuckTableEntry>())) {
+                    auto eff = make_uniq<NativeScanSpec>();
+                    eff->function = MakeTzdbScanTableFunction(!plan.scan->projection_ids.empty());
+                    eff->bind_data = MakeTzdbScanBindData(std::move(tz));
+                    eff->output_types = plan.scan->output_types;
+                    eff->column_ids = plan.scan->column_ids;
+                    eff->projection_ids = plan.scan->projection_ids;
+                    if (plan.scan->table_filters) {
+                        eff->table_filters = plan.scan->table_filters->Copy();
+                    }
+                    tzdb_effective_primary_scan = std::move(eff);
+                }
+            }
+        }
+        const auto &scan = EffectivePrimaryScan(*plan.scan);
         if (scan.function.init_global) {
             if (plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN &&
                 (CanUseOrderedPersistentTopN(plan) || CanUseLateFetchWindow(plan)) && ScanFiltersPushed(plan) &&
@@ -1385,7 +1403,7 @@ idx_t NativeScanParallelThreads(const NativePlan &plan,
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     if (!bind.table.IsDuckTable() ||
-        bind.table.GetStorage().GetTotalRows() < 4ULL * 1024ULL * 1024ULL) {
+        TqexGetTableTotalRows(bind.table) < 4ULL * 1024ULL * 1024ULL) {
         return 1;
     }
     idx_t max_threads = global_state->MaxThreads();
@@ -1451,6 +1469,38 @@ void FetchLateMaterializedRows(ExecutionContext &context, DataChunk &output,
         }
         storage_columns.push_back(
             ResolveLateFetchStorageIndex(bind_data.table, scan.column_ids[source_index]));
+    }
+
+    if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(context.client, duck_table)) {
+        if (ordered_rowids.empty()) {
+            output.SetCardinality(0);
+            return;
+        }
+        std::vector<uint64_t> rids64(ordered_rowids.size());
+        for (idx_t row = 0; row < ordered_rowids.size(); ++row) {
+            if (ordered_rowids[row] < 0) {
+                throw InternalException("late-materialized fetch received a negative rowid");
+            }
+            rids64[row] = static_cast<uint64_t>(ordered_rowids[row]);
+        }
+        std::vector<uint32_t> col_ids(storage_columns.size());
+        for (size_t c = 0; c < storage_columns.size(); ++c) {
+            col_ids[c] = static_cast<uint32_t>(storage_columns[c].GetPrimaryIndex());
+        }
+        DataChunk fetched;
+        fetched.Initialize(context.client, plan.types);
+        std::string err;
+        if (!tz->FetchRowsByIds64(rids64, col_ids, fetched, err) ||
+            fetched.size() != ordered_rowids.size()) {
+            throw InternalException("late-materialized tzdb rowid fetch failed: %s", err.c_str());
+        }
+        for (idx_t col = 0; col < fetched.ColumnCount(); ++col) {
+            VectorOperations::Copy(fetched.data[col], output.data[col], ordered_rowids.size(), 0, 0);
+        }
+        tqex::SetStorageBackend("tzdb");
+        tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz->transport_kind()));
+        output.SetCardinality(ordered_rowids.size());
+        return;
     }
 
     auto &transaction = DuckTransaction::Get(context.client, duck_table.catalog);

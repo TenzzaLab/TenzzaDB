@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure-C / strict C++11 binary wire format specification for `.tzdb` v1 columnar storage.
+// Shared between `native/` GPU kernels and `duckdb_extension/` reader/writer.
+// Zero external dependencies; little-endian wire layout; 4 KiB O_DIRECT alignment.
+#ifndef TQEX_TZDB_FORMAT_H
+#define TQEX_TZDB_FORMAT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ============================================================================
+ * File-Level Constants & Framing Magic
+ * ============================================================================ */
+
+#define TZDB_MAGIC_STR             "TZDB0001"
+#define TZDB_MAGIC_BYTES           8u
+#define TZDB_FORMAT_VERSION        1u
+#define TZDB_BLOCK_ALIGN           4096u   /* 4 KiB alignment for O_DIRECT */
+#define TZDB_SUPERBLOCK_BYTES      4096u   /* Superblock padded to 4 KiB */
+#define TZDB_MICROBLOCK_BYTES      65536u  /* 64 KiB outer compression micro-block */
+#define TZDB_FC_RESTART_INTERVAL   16u     /* 16-entry restart Front-Coding interval */
+#define TZDB_COL_NAME_MAX          128u    /* Fixed NUL-terminated column name buffer */
+#define TZDB_NO_EMPTY_CODE         0xFFFFFFFFu
+
+#define TZDB_OUTER_FRAME_MAGIC     0x424D5A54u /* "TZMB" */
+#define TZDB_FOOTER_MAGIC          0x54465A54u /* "TZFT" */
+
+/* 32-lane interleaved order-0 rANS wire constants (M = 4096, L = 2^16) */
+#define TZDB_RANS32_LOG_M          12u
+#define TZDB_RANS32_M              4096u
+#define TZDB_RANS32_L              65536u
+#define TZDB_RANS32_LANES          32u
+#define TZDB_RANS32_HEADER_BYTES   772u    /* 4B raw_size + 512B freq[256] + 128B states + 128B counts */
+
+/* ============================================================================
+ * Enumerations (Logical Types, Inner Codecs, Validity Modes)
+ * ============================================================================ */
+
+typedef enum TzdbLogicalType {
+    TZDB_TYPE_BOOL = 0,
+    TZDB_TYPE_INT8 = 1,
+    TZDB_TYPE_INT16 = 2,
+    TZDB_TYPE_INT32 = 3,
+    TZDB_TYPE_INT64 = 4,
+    TZDB_TYPE_UINT8 = 5,
+    TZDB_TYPE_UINT16 = 6,
+    TZDB_TYPE_UINT32 = 7,
+    TZDB_TYPE_UINT64 = 8,
+    TZDB_TYPE_FLOAT = 9,
+    TZDB_TYPE_DOUBLE = 10,
+    TZDB_TYPE_DATE = 11,
+    TZDB_TYPE_TIMESTAMP = 12,
+    TZDB_TYPE_TIMESTAMP_S = 13,
+    TZDB_TYPE_TIMESTAMP_MS = 14,
+    TZDB_TYPE_TIMESTAMP_NS = 15,
+    TZDB_TYPE_VARCHAR = 16,
+    TZDB_TYPE_HUGEINT = 17,
+    TZDB_TYPE_DECIMAL_16 = 18,
+    TZDB_TYPE_DECIMAL_32 = 19,
+    TZDB_TYPE_DECIMAL_64 = 20
+} TzdbLogicalType;
+
+typedef enum TzdbInnerCodec {
+    /* Fixed-width inner codecs */
+    TZDB_INNER_CONSTANT = 0,
+    TZDB_INNER_RLE = 1,
+    TZDB_INNER_FOR_BP = 2,
+    TZDB_INNER_DELTA_FOR_BP = 3,
+    TZDB_INNER_DICT_BP = 4,
+    TZDB_INNER_RAW_FIXED = 5,
+    TZDB_INNER_BYTE_SPLIT = 6,
+    TZDB_INNER_DICT_BYTE_SPLIT = 7,
+
+    /* Variable-width (VARCHAR) inner codecs */
+    TZDB_INNER_VARCHAR_CONSTANT = 10,
+    TZDB_INNER_VARCHAR_SORTED_FC_DICT = 11,
+    TZDB_INNER_VARCHAR_RAW = 12,
+    TZDB_INNER_VARCHAR_DICT_SUBSTREAM = 13
+} TzdbInnerCodec;
+
+#define TZDB_BS_FLAG_ZIGZAG_DELTA  1u
+
+typedef enum TzdbValidityMode {
+    TZDB_VAL_ALL_VALID = 0,
+    TZDB_VAL_ALL_NULL = 1,
+    TZDB_VAL_BITMASK = 2
+} TzdbValidityMode;
+
+/* ============================================================================
+ * File Layout Structs (Natural Alignment, Zero Hidden Padding)
+ * ============================================================================
+ *
+ * File layout:
+ *   [0 .. 4095]                     TzdbSuperblock (4096 bytes)
+ *   [4096 .. footer_offset - 1]     Stripe data regions. Within each stripe,
+ *                                   column c's first RG chunk is 4096-byte
+ *                                   aligned and all RGs of column c in that
+ *                                   stripe are physically contiguous.
+ *   [footer_offset .. EOF]          Footer payload (raw if footer_outer_codec == NONE,
+ *                                   else wrapped in TzdbOuterFrameHeader).
+ *
+ * Uncompressed footer layout:
+ *   TzdbFooterHeader                (32 bytes)
+ *   TzdbColSchema[num_cols]         (num_cols * 136 bytes)
+ *   TzdbStripeDesc[num_stripes]     (num_stripes * 40 bytes)
+ *   TzdbChunkDesc[num_chunks]       (num_chunks * 136 bytes, ordered by stripe, col, rg)
+ */
+
+typedef struct TzdbSuperblock {
+    uint8_t magic[TZDB_MAGIC_BYTES];      /* "TZDB0001" */
+    uint32_t version;                     /* TZDB_FORMAT_VERSION (1) */
+    uint32_t flags;                       /* Reserved; must be 0 */
+    uint32_t num_cols;                    /* Number of table columns */
+    uint32_t num_stripes;                 /* Number of horizontal stripes */
+    uint64_t total_rows;                  /* Total rows across all stripes */
+    uint64_t footer_offset;               /* 4096-byte aligned byte offset of footer */
+    uint64_t footer_compressed_bytes;     /* On-disk byte size of footer */
+    uint64_t footer_uncompressed_bytes;   /* Uncompressed byte size of footer */
+    uint32_t footer_outer_codec;          /* TqexBlockCodecKind */
+    uint32_t num_chunks;                  /* Total TzdbChunkDesc entries in footer */
+    uint64_t superblock_crc64;            /* CRC64-ECMA over bytes [0..64) */
+    uint8_t reserved[TZDB_SUPERBLOCK_BYTES - 72u]; /* Zero-padded to exact 4096 bytes */
+} TzdbSuperblock;
+
+typedef struct TzdbColSchema {
+    char name[TZDB_COL_NAME_MAX];         /* NUL-terminated UTF-8 column name */
+    uint8_t logical_type;                 /* TzdbLogicalType */
+    uint8_t type_width;                   /* Physical byte width (1,2,4,8,16; 0 for VARCHAR) */
+    uint8_t type_scale;                   /* Decimal scale (0 for non-decimal) */
+    uint8_t nullable;                     /* 1 if nullable, 0 if guaranteed NOT NULL */
+    uint8_t type_precision;               /* Decimal precision (0 for non-decimal) */
+    uint8_t reserved[3];                  /* Must be 0 */
+} TzdbColSchema;
+
+typedef struct TzdbStripeDesc {
+    uint64_t row_start;                   /* First global row in stripe */
+    uint64_t stripe_file_offset;          /* 4096-byte aligned file offset of stripe */
+    uint64_t stripe_bytes;                /* Total byte span of stripe in file */
+    uint32_t row_count;                   /* Total rows in stripe */
+    uint32_t first_chunk_idx;             /* First TzdbChunkDesc index in stripe */
+    uint32_t num_rgs_in_stripe;           /* Number of row groups per column in stripe */
+    uint32_t reserved;                    /* Must be 0 */
+} TzdbStripeDesc;
+
+typedef struct TzdbRgZoneMap {
+    int64_t min_i64;                      /* Min signed int64 (or bit-cast uint64 if is_unsigned) */
+    int64_t max_i64;                      /* Max signed int64 (or bit-cast uint64 if is_unsigned) */
+    double min_f64;                       /* Min double (when is_floating != 0) */
+    double max_f64;                       /* Max double (when is_floating != 0) */
+    uint64_t null_count;                  /* Exact number of NULL rows in RG */
+    uint64_t distinct_count;              /* Exact or upper-bound distinct non-null count (0 if unknown) */
+    uint64_t min_str8;                    /* Big-endian first 8 bytes of min string (zero-padded) */
+    uint64_t max_str8;                    /* Big-endian first 8 bytes of max string (zero-padded) */
+    uint64_t bloom64;                     /* 64-bit bloom signature of non-null values in RG */
+    uint8_t has_min_max;                  /* 1 if min/max bounds are valid */
+    uint8_t is_floating;                  /* 1 if min_f64/max_f64 are authoritative */
+    uint8_t is_unsigned;                  /* 1 if min_i64/max_i64 hold bit-cast uint64 bounds */
+    uint8_t reserved[5];                  /* Must be 0 */
+} TzdbRgZoneMap;
+
+typedef struct TzdbChunkDesc {
+    uint64_t row_start;                   /* Global starting row of this RG chunk */
+    uint64_t file_offset;                 /* Exact byte offset in .tzdb (first RG of col in stripe is 4 KiB aligned) */
+    uint32_t row_count;                   /* Number of rows in this RG chunk */
+    uint32_t compressed_bytes;            /* Byte size on disk at file_offset */
+    uint32_t uncompressed_bytes;          /* Inner payload byte size after outer decode */
+    uint32_t stripe_idx;                  /* Stripe index [0..num_stripes) */
+    uint32_t col_idx;                     /* Column index [0..num_cols) */
+    uint32_t rg_idx;                      /* Global row-group index */
+    uint32_t extra_u32_0;                 /* Codec-specific (dict_entries / num_runs / bit_width) */
+    uint32_t extra_u32_1;                 /* Codec-specific (total_dict_bytes / codes_bytes / elem_bytes) */
+    uint8_t inner_codec;                  /* TzdbInnerCodec */
+    uint8_t outer_codec;                  /* TqexBlockCodecKind */
+    uint8_t validity_mode;                /* TzdbValidityMode */
+    uint8_t reserved[5];                  /* Must be 0 */
+    TzdbRgZoneMap zone_map;               /* Per-RG zone map & 64-bit bloom signature */
+} TzdbChunkDesc;
+
+typedef struct TzdbFooterHeader {
+    uint32_t magic;                       /* TZDB_FOOTER_MAGIC ("TZFT") */
+    uint32_t version;                     /* TZDB_FORMAT_VERSION (1) */
+    uint32_t num_cols;                    /* Must match superblock.num_cols */
+    uint32_t num_stripes;                 /* Must match superblock.num_stripes */
+    uint32_t num_chunks;                  /* Must match superblock.num_chunks */
+    uint32_t flags;                       /* Reserved; must be 0 */
+    uint64_t total_rows;                  /* Must match superblock.total_rows */
+} TzdbFooterHeader;
+
+/* ============================================================================
+ * Outer Micro-Block Frame Format (64 KiB Parallel GPU Compression Units)
+ * ============================================================================
+ *
+ * When outer_codec == TQEX_CODEC_NONE (0):
+ *   On-disk chunk payload is the raw inner payload directly (zero framing overhead).
+ *
+ * When outer_codec != TQEX_CODEC_NONE:
+ *   [TzdbOuterFrameHeader (16B)]
+ *   [TzdbOuterBlockDesc[num_blocks] (num_blocks * 16B)]
+ *   [Compressed micro-block payloads packed contiguously starting immediately after blocks[]]
+ *
+ * Each micro-block carries its own `codec` (NONE, LZ4_RAW, RANS_32, or LZ4_RANS) so
+ * incompressible micro-blocks can fall back to NONE independently while all micro-blocks
+ * across a column batch decompress in parallel in a single GPU batch call.
+ */
+
+typedef struct TzdbOuterFrameHeader {
+    uint32_t magic;                       /* TZDB_OUTER_FRAME_MAGIC ("TZMB") */
+    uint32_t num_blocks;                  /* Number of micro-blocks */
+    uint32_t block_size;                  /* Nominal micro-block size (65536) */
+    uint32_t uncompressed_bytes;          /* Exact total uncompressed inner payload bytes */
+} TzdbOuterFrameHeader;
+
+typedef struct TzdbOuterBlockDesc {
+    uint32_t payload_offset;              /* Byte offset from end of TzdbOuterBlockDesc[] */
+    uint32_t compressed_bytes;            /* Compressed bytes of this micro-block */
+    uint32_t uncompressed_bytes;          /* Uncompressed bytes of this micro-block */
+    uint8_t codec;                        /* TqexBlockCodecKind (NONE, LZ4_RAW, RANS_32, LZ4_RANS) */
+    uint8_t reserved[3];                  /* Must be 0 */
+} TzdbOuterBlockDesc;
+
+/* ============================================================================
+ * Inner Codec Payload Wire Layouts
+ * ============================================================================
+ *
+ * Validity bitmask rule (for all fixed inner codecs, VARCHAR_CONSTANT, and VARCHAR_RAW):
+ *   - TZDB_VAL_ALL_VALID: 0 validity bytes.
+ *   - TZDB_VAL_ALL_NULL:  entire inner payload is 0 bytes (chunk uncompressed_bytes == 0).
+ *   - TZDB_VAL_BITMASK:   `valid_bytes = ((row_count + 63u) / 64u) * 8u` bytes of LSB-first
+ *                         uint64_t words (bit r == 1 => valid, 0 => NULL) are appended at
+ *                         `AlignUp8(inner_data_bytes)` (exact tail of inner payload).
+ *
+ * Validity rule for TZDB_INNER_VARCHAR_SORTED_FC_DICT:
+ *   - Dictionary entry code 0 is ALWAYS reserved as the NULL sentinel (`idx_buf[0] == 0`).
+ *   - No trailing validity bitmask is stored; `has_null` in the header and `validity_mode`
+ *     indicate whether code 0 is referenced by any row.
+ *
+ * Bit-packing rule (FOR_BP, DELTA_FOR_BP, DICT_BP, VARCHAR_SORTED_FC_DICT):
+ *   - For bit_width == 0: 0 bytes stored; every element unpacks to 0.
+ *   - For 1 <= bit_width <= 32: LSB-first stream of little-endian uint32_t words
+ *     (`((count * bit_width + 31) / 32) * 4` bytes), bit-exact with `UnpackBitpackedU32`.
+ *   - For 33 <= bit_width <= 64: LSB-first stream of little-endian uint64_t words
+ *     (`((count * bit_width + 63) / 64) * 8` bytes).
+ *
+ * 1) TZDB_INNER_CONSTANT (0):
+ *    - elem_bytes <= 8: [int64_t value (8B)] [+ optional aligned validity bitmask]
+ *    - elem_bytes == 16: [uint64_t lo (8B)][int64_t hi (8B)] [+ optional aligned validity bitmask]
+ *
+ * 2) TZDB_INNER_RLE (1):
+ *    - [TzdbInnerRleHeader (16B)]
+ *    - [uint8_t run_vals[AlignUp4(num_runs * elem_bytes)]]
+ *    - [uint32_t run_lens[num_runs]]
+ *    - [+ optional 8B-aligned validity bitmask]
+ *
+ * 3) TZDB_INNER_FOR_BP (2):
+ *    - [TzdbInnerForBpHeader (24B)]
+ *    - [packed offsets (val[i] - base_val) for num_rows rows]
+ *    - [+ optional 8B-aligned validity bitmask]
+ *
+ * 4) TZDB_INNER_DELTA_FOR_BP (3):
+ *    - [TzdbInnerDeltaForBpHeader (32B)]
+ *    - [packed delta diffs ((val[i] - val[i-1]) - min_delta) for (num_rows > 1 ? num_rows - 1 : 0) deltas]
+ *    - Reconstruction (modular uint64):
+ *        val[0] = first_val
+ *        val[i] = first_val + i * min_delta + sum_{k=0..i-1} packed_diff[k]
+ *    - [+ optional 8B-aligned validity bitmask]
+ *
+ * 5) TZDB_INNER_DICT_BP (4):
+ *    - [TzdbInnerDictBpHeader (24B)]
+ *    - [uint8_t dict_vals[AlignUp4(num_dict * elem_bytes)]]
+ *    - [packed u32 codes for num_rows rows]
+ *    - [+ optional 8B-aligned validity bitmask]
+ *
+ * 6) TZDB_INNER_RAW_FIXED (5):
+ *    - [TzdbInnerRawFixedHeader (16B)]
+ *    - [uint8_t raw_vals[num_rows * elem_bytes]]
+ *    - [+ optional 8B-aligned validity bitmask]
+ *
+ * 7) TZDB_INNER_VARCHAR_CONSTANT (10):
+ *    - [TzdbInnerVarcharConstHeader (16B)]
+ *    - [uint8_t str_bytes[str_len]]
+ *    - [+ optional 8B-aligned validity bitmask]
+ *
+ * 8) TZDB_INNER_VARCHAR_SORTED_FC_DICT (11):
+ *    - [TzdbInnerVarcharFcDictHeader (32B)]
+ *    - [uint32_t restart_offsets[num_groups]]      (byte offset in fc_stream per 16-entry group)
+ *    - [uint32_t restart_out_offsets[num_groups]]  (byte offset in flat dict_bytes per 16-entry group)
+ *    - [uint8_t fc_stream[AlignUp4(fc_stream_bytes)]]
+ *        Per entry e in restart group g = e / 16:
+ *          - uint8_t lcp (0 when e % 16 == 0; else min(255, LCP(str[e-1], str[e])))
+ *          - suffix_len: uint8_t(len) if len < 255, else [0xFFu][uint32_t LE len]
+ *          - uint8_t suffix[suffix_len]
+ *        Entry 0 is always the 0-byte NULL sentinel (lcp=0, suffix_len=0).
+ *        Entries 1..dict_entries-1 are strictly sorted in ascending lexicographical byte order.
+ *    - [uint8_t packed_codes[codes_bytes]] (LSB-first uint32 packed codes; code 0 == NULL)
+ *
+ * 9) TZDB_INNER_VARCHAR_RAW (12):
+ *    - [TzdbInnerVarcharRawHeader (16B)]
+ *    - [uint32_t offsets[num_rows + 1]] (cumulative forward byte offsets; offsets[0] == 0)
+ *    - [uint8_t bytes[total_bytes]]
+ *    - [+ optional 8B-aligned validity bitmask]
+ */
+
+typedef struct TzdbInnerRleHeader {
+    uint32_t num_runs;
+    uint32_t elem_bytes;
+    uint32_t num_rows;
+    uint32_t reserved;
+} TzdbInnerRleHeader;
+
+typedef struct TzdbInnerForBpHeader {
+    int64_t base_val;
+    uint32_t bit_width;
+    uint32_t num_rows;
+    uint32_t elem_bytes;
+    uint32_t flags;       /* bit 0 = is_unsigned */
+} TzdbInnerForBpHeader;
+
+typedef struct TzdbInnerDeltaForBpHeader {
+    int64_t first_val;
+    int64_t min_delta;
+    uint32_t bit_width;
+    uint32_t num_rows;
+    uint32_t elem_bytes;
+    uint32_t flags;       /* bit 0 = is_unsigned */
+} TzdbInnerDeltaForBpHeader;
+
+typedef struct TzdbInnerDictBpHeader {
+    uint32_t num_dict;
+    uint32_t elem_bytes;
+    uint32_t bit_width;
+    uint32_t num_rows;
+    uint32_t flags;
+    uint32_t reserved;
+} TzdbInnerDictBpHeader;
+
+typedef struct TzdbInnerRawFixedHeader {
+    uint32_t num_rows;
+    uint32_t elem_bytes;
+    uint32_t flags;
+    uint32_t reserved;
+} TzdbInnerRawFixedHeader;
+
+typedef struct TzdbInnerVarcharConstHeader {
+    uint32_t num_rows;
+    uint32_t str_len;
+    uint32_t flags;
+    uint32_t reserved;
+} TzdbInnerVarcharConstHeader;
+
+typedef struct TzdbInnerVarcharFcDictHeader {
+    uint32_t dict_entries;     /* Total entries including entry 0 (NULL sentinel) */
+    uint32_t has_null;         /* 1 if any row references code 0 (NULL), 0 otherwise */
+    uint32_t empty_code;       /* Dictionary code of "" (typically 1) or TZDB_NO_EMPTY_CODE */
+    uint32_t total_dict_bytes; /* Exact sum of uncompressed lengths of all dict entries */
+    uint32_t fc_stream_bytes;  /* Unpadded byte length of front-coded stream */
+    uint32_t bit_width;        /* Bit-packing width of row codes (0..32) */
+    uint32_t codes_bytes;      /* Byte length of LSB-first packed uint32 codes */
+    uint32_t restart_interval; /* Must be TZDB_FC_RESTART_INTERVAL (16) */
+} TzdbInnerVarcharFcDictHeader;
+
+typedef struct TzdbInnerVarcharRawHeader {
+    uint32_t num_rows;
+    uint32_t total_bytes;
+    uint32_t flags;
+    uint32_t reserved;
+} TzdbInnerVarcharRawHeader;
+
+/* 10) TZDB_INNER_BYTE_SPLIT (6): 32B header + active_bytes planes of num_rows bytes
+ *     (+ optional 8B-aligned validity bitmask). */
+typedef struct TzdbInnerByteSplitHeader {
+    uint64_t base_val;      /* FOR base (or first_val when TZDB_BS_FLAG_ZIGZAG_DELTA set) */
+    uint32_t num_rows;
+    uint32_t elem_bytes;    /* Physical width: 2, 4, 8, or 16 */
+    uint32_t active_bytes;  /* Number of transposed byte planes stored (1..elem_bytes) */
+    uint32_t flags;         /* bit 0 = TZDB_BS_FLAG_ZIGZAG_DELTA */
+    uint64_t reserved;      /* Must be 0 */
+} TzdbInnerByteSplitHeader;
+
+/* 11) TZDB_INNER_DICT_BYTE_SPLIT (7): 32B header + AlignUp8(num_dict * elem_bytes) dict_vals
+ *     + code_bytes planes of num_rows bytes (+ optional 8B-aligned validity bitmask). */
+typedef struct TzdbInnerDictBsHeader {
+    uint32_t num_dict;      /* 1..65536 */
+    uint32_t elem_bytes;    /* 1, 2, 4, 8, or 16 */
+    uint32_t code_bytes;    /* 1 (num_dict <= 256) or 2 (num_dict <= 65536) */
+    uint32_t num_rows;
+    uint32_t flags;
+    uint32_t reserved[3];
+} TzdbInnerDictBsHeader;
+
+/* 12) TZDB_INNER_VARCHAR_DICT_SUBSTREAM (13): 32B header + AlignUp8(ends_bytes)
+ *     + AlignUp8(total_dict_bytes) + code_bytes planes of num_rows bytes.
+ *     Code 0 is ALWAYS reserved as the NULL sentinel (no trailing validity bitmask). */
+typedef struct TzdbInnerVarcharDictSubstreamHeader {
+    uint32_t num_rows;
+    uint32_t dict_entries;      /* Includes entry 0 (NULL sentinel) */
+    uint32_t total_dict_bytes;  /* Exact sum of string lengths */
+    uint32_t empty_code;        /* Code of "" or TZDB_NO_EMPTY_CODE */
+    uint32_t code_bytes;        /* 1, 2, or 3 byte-split code planes */
+    uint32_t ends_bytes;        /* Unpadded byte length of ends/lens array */
+    uint8_t  has_null;          /* 1 if any row references code 0 (NULL) */
+    uint8_t  bytes_backwards;   /* 1 => dict_bytes already in exact backwards LOCAL_DICT order */
+    uint8_t  ends_mode;         /* 0 => uint32_t dict_ends[]; 1 => uint16_t lens[] */
+    uint8_t  reserved0;
+    uint32_t reserved1;
+} TzdbInnerVarcharDictSubstreamHeader;
+
+/* ============================================================================
+ * Compile-Time Layout Verification (Strict C++11 / C11 Compatible)
+ * ============================================================================ */
+
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+static_assert(sizeof(TzdbSuperblock) == TZDB_SUPERBLOCK_BYTES, "TzdbSuperblock must be 4096 bytes");
+static_assert(sizeof(TzdbColSchema) == 136u, "TzdbColSchema must be 136 bytes");
+static_assert(sizeof(TzdbStripeDesc) == 40u, "TzdbStripeDesc must be 40 bytes");
+static_assert(sizeof(TzdbRgZoneMap) == 80u, "TzdbRgZoneMap must be 80 bytes");
+static_assert(sizeof(TzdbChunkDesc) == 136u, "TzdbChunkDesc must be 136 bytes");
+static_assert(sizeof(TzdbFooterHeader) == 32u, "TzdbFooterHeader must be 32 bytes");
+static_assert(sizeof(TzdbOuterFrameHeader) == 16u, "TzdbOuterFrameHeader must be 16 bytes");
+static_assert(sizeof(TzdbOuterBlockDesc) == 16u, "TzdbOuterBlockDesc must be 16 bytes");
+static_assert(sizeof(TzdbInnerVarcharFcDictHeader) == 32u, "TzdbInnerVarcharFcDictHeader must be 32 bytes");
+#endif
+
+/* ============================================================================
+ * Pure-C / C++11 Inline Utility Helpers (Alignment, CRC64, Hash64, Bloom64, Unpack)
+ * ============================================================================ */
+
+static inline uint64_t tzdb_align_up_u64(uint64_t val, uint64_t align) {
+    return (val + (align - 1ULL)) & ~(align - 1ULL);
+}
+
+static inline uint32_t tzdb_align_up_u32(uint32_t val, uint32_t align) {
+    return (val + (align - 1u)) & ~(align - 1u);
+}
+
+static inline uint32_t tzdb_valid_bitmask_bytes(uint32_t row_count) {
+    return ((row_count + 63u) / 64u) * 8u;
+}
+
+static inline uint32_t tzdb_bitpack_bytes_u32(uint32_t count, uint32_t bit_width) {
+    if (count == 0u || bit_width == 0u) return 0u;
+    return (uint32_t)((((uint64_t)count * (uint64_t)bit_width + 31ULL) / 32ULL) * 4ULL);
+}
+
+static inline uint32_t tzdb_bitpack_bytes_u64(uint32_t count, uint32_t bit_width) {
+    if (count == 0u || bit_width == 0u) return 0u;
+    if (bit_width <= 32u) return tzdb_bitpack_bytes_u32(count, bit_width);
+    return (uint32_t)((((uint64_t)count * (uint64_t)bit_width + 63ULL) / 64ULL) * 8ULL);
+}
+
+static inline uint32_t tzdb_bits_required_u64(uint64_t max_val) {
+    uint32_t bits = 0u;
+    while (max_val != 0ULL) {
+        max_val >>= 1u;
+        ++bits;
+    }
+    return bits;
+}
+
+static inline uint64_t tzdb_mix64(uint64_t x) {
+    x ^= x >> 30u;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27u;
+    x *= 0x94D049BB133111EBULL;
+    return x ^ (x >> 31u);
+}
+
+/* Bit-exact match with device tqex_tl::HashBytes64(bytes, 0, len). */
+static inline uint64_t tzdb_hash_bytes64(const uint8_t *bytes, uint32_t len) {
+    uint64_t h = 0x9E3779B97F4A7C15ULL ^ ((uint64_t)len * 0xBF58476D1CE4E5B9ULL);
+    uint32_t pos = 0u;
+    uint64_t tail = 0ULL;
+    uint32_t shift = 0u;
+    while (pos + 8u <= len) {
+        uint64_t w = ((uint64_t)bytes[pos]) |
+                     ((uint64_t)bytes[pos + 1u] << 8u) |
+                     ((uint64_t)bytes[pos + 2u] << 16u) |
+                     ((uint64_t)bytes[pos + 3u] << 24u) |
+                     ((uint64_t)bytes[pos + 4u] << 32u) |
+                     ((uint64_t)bytes[pos + 5u] << 40u) |
+                     ((uint64_t)bytes[pos + 6u] << 48u) |
+                     ((uint64_t)bytes[pos + 7u] << 56u);
+        h ^= w;
+        h *= 0x9E3779B185EBCA87ULL;
+        h ^= h >> 31u;
+        pos += 8u;
+    }
+    for (shift = 0u; pos < len; ++pos, shift += 8u) {
+        tail |= ((uint64_t)bytes[pos]) << shift;
+    }
+    h ^= tail;
+    h *= 0xFF51AFD7ED558CCDULL;
+    h ^= h >> 33u;
+    h *= 0xC4CEB9FE1A85EC53ULL;
+    h ^= h >> 33u;
+    return h ? h : 1ULL;
+}
+
+static inline uint64_t tzdb_bloom64_mask(uint64_t h) {
+    return (1ULL << (h & 63u)) |
+           (1ULL << ((h >> 16u) & 63u)) |
+           (1ULL << ((h >> 32u) & 63u));
+}
+
+static inline uint64_t tzdb_bloom64_add_hash(uint64_t bloom, uint64_t h) {
+    return bloom | tzdb_bloom64_mask(h);
+}
+
+static inline int tzdb_bloom64_may_contain_hash(uint64_t bloom, uint64_t h) {
+    uint64_t m = tzdb_bloom64_mask(h);
+    return (bloom & m) == m;
+}
+
+static inline uint64_t tzdb_str_prefix8_be(const uint8_t *bytes, uint32_t len) {
+    uint64_t out = 0ULL;
+    uint32_t n = (len < 8u) ? len : 8u;
+    uint32_t i = 0u;
+    for (i = 0u; i < n; ++i) {
+        out |= ((uint64_t)bytes[i]) << (56u - (i * 8u));
+    }
+    return out;
+}
+
+/* Reflected CRC64-ECMA-182 (polynomial 0xC96C5795D7870F42ULL). */
+static inline uint64_t tzdb_crc64(const void *data, size_t len) {
+    const uint8_t *p = (const uint8_t *)data;
+    uint64_t crc = 0xFFFFFFFFFFFFFFFFULL;
+    size_t i = 0u;
+    for (i = 0u; i < len; ++i) {
+        uint32_t b = 0u;
+        crc ^= (uint64_t)p[i];
+        for (b = 0u; b < 8u; ++b) {
+            if (crc & 1ULL) {
+                crc = (crc >> 1u) ^ 0xC96C5795D7870F42ULL;
+            } else {
+                crc >>= 1u;
+            }
+        }
+    }
+    return crc ^ 0xFFFFFFFFFFFFFFFFULL;
+}
+
+static inline uint32_t tzdb_read_u32_le(const uint8_t *p) {
+    return ((uint32_t)p[0]) |
+           ((uint32_t)p[1] << 8u) |
+           ((uint32_t)p[2] << 16u) |
+           ((uint32_t)p[3] << 24u);
+}
+
+static inline uint64_t tzdb_read_u64_le(const uint8_t *p) {
+    return ((uint64_t)tzdb_read_u32_le(p)) |
+           (((uint64_t)tzdb_read_u32_le(p + 4u)) << 32u);
+}
+
+static inline uint32_t tzdb_unpack_u32(const uint8_t *packed, uint32_t idx, uint32_t bit_width) {
+    uint64_t bit_pos = 0ULL;
+    uint64_t word_idx = 0ULL;
+    uint32_t bit_in_word = 0u;
+    uint32_t w0 = 0u;
+    uint32_t mask = 0u;
+    if (bit_width == 0u) return 0u;
+    if (bit_width >= 32u) return tzdb_read_u32_le(packed + (uint64_t)idx * 4ULL);
+    bit_pos = (uint64_t)idx * (uint64_t)bit_width;
+    word_idx = bit_pos >> 5u;
+    bit_in_word = (uint32_t)(bit_pos & 31ULL);
+    w0 = tzdb_read_u32_le(packed + (word_idx << 2u));
+    mask = (1u << bit_width) - 1u;
+    if (bit_in_word + bit_width <= 32u) {
+        return (w0 >> bit_in_word) & mask;
+    }
+    {
+        uint32_t w1 = tzdb_read_u32_le(packed + ((word_idx + 1ULL) << 2u));
+        return ((w0 >> bit_in_word) | (w1 << (32u - bit_in_word))) & mask;
+    }
+}
+
+static inline uint64_t tzdb_unpack_u64(const uint8_t *packed, uint32_t idx, uint32_t bit_width) {
+    uint64_t bit_pos = 0ULL;
+    uint64_t word_idx = 0ULL;
+    uint32_t bit_in_word = 0u;
+    uint64_t w0 = 0ULL;
+    uint64_t mask = 0ULL;
+    if (bit_width == 0u) return 0ULL;
+    if (bit_width <= 32u) return (uint64_t)tzdb_unpack_u32(packed, idx, bit_width);
+    if (bit_width >= 64u) return tzdb_read_u64_le(packed + (uint64_t)idx * 8ULL);
+    bit_pos = (uint64_t)idx * (uint64_t)bit_width;
+    word_idx = bit_pos >> 6u;
+    bit_in_word = (uint32_t)(bit_pos & 63ULL);
+    w0 = tzdb_read_u64_le(packed + (word_idx << 3u));
+    mask = (1ULL << bit_width) - 1ULL;
+    if (bit_in_word + bit_width <= 64u) {
+        return (w0 >> bit_in_word) & mask;
+    }
+    {
+        uint64_t w1 = tzdb_read_u64_le(packed + ((word_idx + 1ULL) << 3u));
+        return ((w0 >> bit_in_word) | (w1 << (64u - bit_in_word))) & mask;
+    }
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TQEX_TZDB_FORMAT_H */

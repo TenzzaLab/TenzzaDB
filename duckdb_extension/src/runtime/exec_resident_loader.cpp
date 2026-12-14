@@ -483,7 +483,7 @@ bool CanUseOrderedPersistentResidentCache(const NativePlan &plan) {
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     return bind.table.IsDuckTable() &&
-           bind.table.GetStorage().GetTotalRows() <=
+           TqexGetTableTotalRows(bind.table) <=
                NATIVE_ORDERED_STRING_MORSEL_ROWS;
 }
 
@@ -507,7 +507,7 @@ bool CanUseFilteredResidentCache(const NativePlan &plan) {
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     return bind.table.IsDuckTable() &&
-           bind.table.GetStorage().GetTotalRows() <= NATIVE_SCAN_MORSEL_ROWS;
+           TqexGetTableTotalRows(bind.table) <= NATIVE_SCAN_MORSEL_ROWS;
 }
 
 bool CanUseOrderedResidentCache(const NativePlan &plan) {
@@ -532,7 +532,7 @@ bool CanUseOrderedResidentCache(const NativePlan &plan) {
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     return bind.table.IsDuckTable() &&
-        bind.table.GetStorage().GetTotalRows() <= NATIVE_SCAN_MORSEL_ROWS;
+        TqexGetTableTotalRows(bind.table) <= NATIVE_SCAN_MORSEL_ROWS;
 }
 
 bool CanReplayGroupedStringMin(const NativePlan &plan) {
@@ -555,7 +555,7 @@ bool CanReplayGroupedStringMin(const NativePlan &plan) {
     }
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     return string_min && bind.table.IsDuckTable() &&
-        bind.table.GetStorage().GetTotalRows() <= NATIVE_SCAN_MORSEL_ROWS;
+        TqexGetTableTotalRows(bind.table) <= NATIVE_SCAN_MORSEL_ROWS;
 }
 
 bool CanUseGroupedResidentCache(const NativePlan &plan, string *reason) {
@@ -617,7 +617,7 @@ bool CanUseGroupedResidentCache(const NativePlan &plan, string *reason) {
         }
         auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
         return bind.table.IsDuckTable() &&
-               bind.table.GetStorage().GetTotalRows() <=
+               TqexGetTableTotalRows(bind.table) <=
                    NATIVE_SCAN_MORSEL_ROWS;
     }
     for (const auto &key : plan.grouped_keys) {
@@ -681,7 +681,7 @@ bool CanUseGroupedResidentCache(const NativePlan &plan, string *reason) {
             ? NATIVE_GROUPED_RESIDENT_MAX_ROWS
             : NATIVE_SCAN_MORSEL_ROWS;
     if (!bind.table.IsDuckTable() ||
-        bind.table.GetStorage().GetTotalRows() > resident_row_cap) {
+        TqexGetTableTotalRows(bind.table) > resident_row_cap) {
         return reject("BASE_TABLE_OR_ROW_CAP");
     }
     return true;

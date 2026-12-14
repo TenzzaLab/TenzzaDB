@@ -63,7 +63,7 @@ bool TrySparseParallelScan(ExecutionContext &ctx, const NativePlan &plan,
     if (!table.IsDuckTable() || !table.ParentCatalog().GetAttached().IsReadOnly())
         return false;
     auto stats = table.GetStatistics(ctx.client, scan.column_ids[entry.first].GetPrimaryIndex());
-    const auto rows = table.GetStorage().GetTotalRows();
+    const auto rows = TqexGetTableTotalRows(ctx.client, table);
     if (!stats || !stats->GetDistinctCount() || rows / stats->GetDistinctCount() > 256)
         return false;
     idx_t workers = std::min<idx_t>({8, state.scan_global_state->MaxThreads(),

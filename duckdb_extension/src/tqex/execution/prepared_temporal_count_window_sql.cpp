@@ -2,6 +2,7 @@
 #include "tqex/execution/prepared_temporal_count_window_sql.hpp"
 #include "tqex/native_aggregate_backend.hpp"
 #include "tqex/native_plan.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -45,7 +46,7 @@ bool TryExecutePreparedTemporalCountWindowSQL(
     if (!bind.table.IsDuckTable() || bind.table.deleted ||
         !bind.table.ParentCatalog().GetAttached().IsReadOnly() ||
         !bind.table.Cast<DuckTableEntry>().GetStorage().IsRoot() ||
-        row_count != NumericCast<int64_t>(bind.table.GetStorage().GetTotalRows())) {
+        row_count != NumericCast<int64_t>(TqexGetTableTotalRows(bind.table))) {
         reason = "PREPARED_TEMPORAL_SNAPSHOT_UNAVAILABLE";
         return false;
     }

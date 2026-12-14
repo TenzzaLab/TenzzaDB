@@ -42,6 +42,7 @@ namespace tqex {
 // needed by standalone scan TUs while keeping TqexExecutionSourceState internals private.
 struct TqexExecutionSourceStateShared {
     unique_ptr<GlobalTableFunctionState> scan_global_state;
+    unique_ptr<NativeScanSpec> tzdb_effective_primary_scan;
     shared_ptr<TqexClientContextState> hook_state_ref;
     bool prefer_owned_text_count = false;
     bool resident_cache_hit = false;
@@ -52,6 +53,9 @@ struct TqexExecutionSourceStateShared {
 
     virtual ~TqexExecutionSourceStateShared() {}
     virtual bool CanReadRawVarchar(const NativePlan &plan) const = 0;
+    const NativeScanSpec &EffectivePrimaryScan(const NativeScanSpec &plan_scan) const {
+        return tzdb_effective_primary_scan ? *tzdb_effective_primary_scan : plan_scan;
+    }
 };
 
 struct NativeScanRuntimeState {

@@ -71,9 +71,12 @@ inline hipError_t hipMalloc(T **ptr, size_t size) {
 inline hipError_t hipFree(void *ptr) { return cudaFree(ptr); }
 inline hipError_t hipMemGetInfo(size_t *free, size_t *total) { return cudaMemGetInfo(free, total); }
 
+constexpr unsigned int hipHostMallocDefault = cudaHostAllocDefault;
+constexpr unsigned int hipHostMallocNonCoherent = cudaHostAllocDefault;
+
 template <class T>
-inline hipError_t hipHostMalloc(T **ptr, size_t size) {
-    return cudaHostAlloc(reinterpret_cast<void **>(ptr), size, cudaHostAllocDefault);
+inline hipError_t hipHostMalloc(T **ptr, size_t size, unsigned int flags = hipHostMallocDefault) {
+    return cudaHostAlloc(reinterpret_cast<void **>(ptr), size, flags);
 }
 inline hipError_t hipHostFree(void *ptr) { return cudaFreeHost(ptr); }
 

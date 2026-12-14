@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// Portable batched GPU outer block decompression (NONE, SNAPPY, LZ4_RAW, and optional
-// runtime-bound nvCOMP ZSTD / GZIP). Zero LibTorch, DuckDB, or vendor-specific headers.
+// Portable batched GPU outer block decompression & compression (NONE, SNAPPY, LZ4_RAW,
+// RANS_32, LZ4_RANS, and optional runtime-bound nvCOMP ZSTD / GZIP).
+// Zero LibTorch, DuckDB, or vendor-specific headers.
 // Wave32/wave64 safe, zero spin-locks, strict fail-closed bounds checks on every tag.
 
 #include "tqex_gpu_codec_c_api.h"
 #include "tqex_gpu_compat.hpp"
+#include "tqex_tzdb_format.h"
 
 #include <dlfcn.h>
 
@@ -21,8 +23,9 @@ namespace {
 constexpr uint32_t kCodecBlockThreads = 64u;
 constexpr uint32_t kMaxGridBlocks = 65535u;
 constexpr uint32_t kCoopCopyThreshold = 256u;
-constexpr uint32_t kPoolSlots = 4u;
-constexpr size_t kPoolMaxResidentStageBytes = 64ULL << 20; // 64 MiB resident cap per slot
+constexpr uint32_t kPoolSlots = 6u;
+constexpr uint32_t kFastSmemPageBytes = 16384u;
+constexpr size_t kPoolMaxResidentStageBytes = 16ULL << 20; // 16 MiB resident cap per slot
 constexpr size_t kPoolMaxResidentMetaBytes = 4ULL << 20;   // 4 MiB resident metadata cap per slot
 constexpr size_t kSparseSrcGapThreshold = 1ULL << 20;      // 1 MiB max tolerated host H2D gap
 
@@ -37,16 +40,41 @@ constexpr uint32_t kCmdCopyLit = 1u;
 constexpr uint32_t kCmdCopyNonOverlap = 2u;
 constexpr uint32_t kCmdFillByte = 3u;
 
+constexpr uint32_t kRansLogM = TZDB_RANS32_LOG_M;
+constexpr uint32_t kRansM = TZDB_RANS32_M;
+constexpr uint32_t kRansL = TZDB_RANS32_L;
+constexpr uint32_t kRansLanes = TZDB_RANS32_LANES;
+constexpr uint32_t kRansHeaderBytes = TZDB_RANS32_HEADER_BYTES;
+constexpr uint32_t kLz4HashBits = 12u;
+constexpr uint32_t kLz4HashEntries = 1u << kLz4HashBits;
+
 struct alignas(8) DevicePageDesc {
     uint64_t src_offset;
     uint64_t dst_offset;
+    uint64_t scratch_offset;
     uint32_t compressed_bytes;
     uint32_t expected_uncompressed_bytes;
+    uint32_t scratch_cap;
     int32_t codec;
     uint32_t flags;
+    uint32_t _pad;
 };
 
-static_assert(sizeof(DevicePageDesc) == 32u, "DevicePageDesc must be 32 bytes");
+static_assert(sizeof(DevicePageDesc) == 48u, "DevicePageDesc must be 48 bytes");
+
+struct alignas(8) DeviceCompressPageDesc {
+    uint64_t src_offset;
+    uint64_t dst_offset;
+    uint64_t scratch_offset;
+    uint32_t uncompressed_bytes;
+    uint32_t max_compressed_bytes;
+    uint32_t scratch_cap;
+    int32_t codec;
+    uint32_t flags;
+    uint32_t _pad;
+};
+
+static_assert(sizeof(DeviceCompressPageDesc) == 48u, "DeviceCompressPageDesc must be 48 bytes");
 
 inline size_t AlignUp64(size_t n) { return (n + 63u) & ~static_cast<size_t>(63u); }
 
@@ -139,6 +167,36 @@ struct NvcompDispatch {
             }
             (void)dlclose(h);
         }
+#else
+        // Optional ROCm hipCOMP-core dynamic binding (ZSTD) when installed on host.
+        static const char *const kHipCompNames[] = {
+            "libhipcomp.so",
+            "libhipcomp.so.4",
+            "libhipcomp.so.3",
+            "libhipcomp_core.so",
+        };
+        for (const char *name : kHipCompNames) {
+            void *h = dlopen(name, RTLD_LAZY | RTLD_LOCAL);
+            if (!h) {
+                continue;
+            }
+            if (dlsym(h, "hipcompBatchedZstdDecompressGetTempSizeAsync") != nullptr) {
+                (void)dlclose(h);
+                continue;
+            }
+            auto z_tmp = reinterpret_cast<NvcompGetTempSizeFn>(
+                dlsym(h, "hipcompBatchedZstdDecompressGetTempSize"));
+            auto z_dec = reinterpret_cast<NvcompDecompressAsyncFn>(
+                dlsym(h, "hipcompBatchedZstdDecompressAsync"));
+            if (z_tmp != nullptr && z_dec != nullptr) {
+                handle = h;
+                zstd_get_temp = z_tmp;
+                zstd_decompress = z_dec;
+                has_zstd = true;
+                break;
+            }
+            (void)dlclose(h);
+        }
 #endif
     }
 
@@ -166,6 +224,8 @@ struct CodecPoolSlot {
     size_t d_src_cap = 0u;
     uint8_t *d_dst = nullptr;
     size_t d_dst_cap = 0u;
+    uint8_t *d_scratch = nullptr;
+    size_t d_scratch_cap = 0u;
 };
 
 struct CodecWorkspacePool {
@@ -318,11 +378,15 @@ public:
     }
 
     bool EnsureSrcStage(size_t need_bytes, uint8_t **out_d_src) {
-        return EnsureStageBuffer(need_bytes, true, out_d_src);
+        return EnsureStageBuffer(need_bytes, 0, out_d_src);
     }
 
     bool EnsureDstStage(size_t need_bytes, uint8_t **out_d_dst) {
-        return EnsureStageBuffer(need_bytes, false, out_d_dst);
+        return EnsureStageBuffer(need_bytes, 1, out_d_dst);
+    }
+
+    bool EnsureScratchStage(size_t need_bytes, uint8_t **out_d_scratch) {
+        return EnsureStageBuffer(need_bytes, 2, out_d_scratch);
     }
 
     void Release() {
@@ -338,6 +402,10 @@ public:
         if (temp_d_dst_) {
             (void)hipFree(temp_d_dst_);
             temp_d_dst_ = nullptr;
+        }
+        if (temp_d_scratch_) {
+            (void)hipFree(temp_d_scratch_);
+            temp_d_scratch_ = nullptr;
         }
         if (temp_d_meta_) {
             (void)hipFree(temp_d_meta_);
@@ -362,21 +430,23 @@ public:
     }
 
 private:
-    bool EnsureStageBuffer(size_t need_bytes, bool is_src, uint8_t **out_ptr) {
+    bool EnsureStageBuffer(size_t need_bytes, int which, uint8_t **out_ptr) {
         if (need_bytes == 0u) {
             *out_ptr = nullptr;
             return true;
         }
         if (slot_ && need_bytes <= kPoolMaxResidentStageBytes) {
-            uint8_t *&buf = is_src ? slot_->d_src : slot_->d_dst;
-            size_t &cap = is_src ? slot_->d_src_cap : slot_->d_dst_cap;
+            uint8_t *&buf = (which == 0) ? slot_->d_src : ((which == 1) ? slot_->d_dst : slot_->d_scratch);
+            size_t &cap =
+                (which == 0) ? slot_->d_src_cap : ((which == 1) ? slot_->d_dst_cap : slot_->d_scratch_cap);
             if (!GrowDeviceBuffer(buf, cap, need_bytes, 1ULL << 20, kPoolMaxResidentStageBytes)) {
                 return false;
             }
             *out_ptr = buf;
             return true;
         }
-        uint8_t *&temp_buf = is_src ? temp_d_src_ : temp_d_dst_;
+        uint8_t *&temp_buf =
+            (which == 0) ? temp_d_src_ : ((which == 1) ? temp_d_dst_ : temp_d_scratch_);
         if (hipMalloc(&temp_buf, need_bytes) != hipSuccess) {
             (void)hipGetLastError();
             return false;
@@ -395,6 +465,7 @@ private:
     uint8_t *temp_h_meta_ = nullptr;
     uint8_t *temp_d_src_ = nullptr;
     uint8_t *temp_d_dst_ = nullptr;
+    uint8_t *temp_d_scratch_ = nullptr;
 };
 
 // ============================================================================
@@ -621,11 +692,43 @@ __device__ void DecodeSnappyPage(uint32_t page_idx, uint32_t tid, uint32_t block
     }
 }
 
-__device__ void DecodeLz4RawPage(uint32_t page_idx, uint32_t tid, uint32_t block_threads,
-                                 const uint8_t *src, uint32_t src_end, uint8_t *dst,
-                                 uint32_t dst_end, uint32_t *out_actual, int32_t *out_status,
-                                 int32_t *d_global_err, uint32_t &s_cmd, uint32_t &s_src_off,
-                                 uint32_t &s_dst_off, uint32_t &s_len, uint8_t &s_fill) {
+__device__ __forceinline__ uint16_t DevReadU16Le(const uint8_t *p) {
+    return static_cast<uint16_t>(static_cast<uint32_t>(p[0]) |
+                                 (static_cast<uint32_t>(p[1]) << 8u));
+}
+
+__device__ __forceinline__ void DevWriteU16Le(uint8_t *p, uint16_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+}
+
+__device__ __forceinline__ uint32_t DevReadU32Le(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u) |
+           (static_cast<uint32_t>(p[2]) << 16u) | (static_cast<uint32_t>(p[3]) << 24u);
+}
+
+__device__ __forceinline__ void DevWriteU32Le(uint8_t *p, uint32_t v) {
+    p[0] = static_cast<uint8_t>(v & 0xFFu);
+    p[1] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    p[2] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    p[3] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+}
+
+struct RansDecodeSmem {
+    uint16_t freq[256];
+    uint16_t cdf[257];
+    uint8_t sym_lut[kRansM];
+    uint32_t lane_off[kRansLanes + 1u];
+    uint32_t final_state[kRansLanes];
+    int32_t status;
+    uint32_t aux_u32;
+};
+
+__device__ int32_t DecodeLz4RawCore(uint32_t tid, uint32_t block_threads, const uint8_t *src,
+                                    uint32_t src_end, uint8_t *dst, uint32_t dst_end,
+                                    uint32_t &s_cmd, uint32_t &s_src_off, uint32_t &s_dst_off,
+                                    uint32_t &s_len, uint8_t &s_fill, int32_t &s_status,
+                                    uint32_t &s_actual) {
     uint32_t src_pos = 0u;
     uint32_t dst_pos = 0u;
     bool pending_match = false;
@@ -762,7 +865,8 @@ __device__ void DecodeLz4RawPage(uint32_t page_idx, uint32_t tid, uint32_t block
                 if (status == TQEX_CODEC_OK && (src_pos != src_end || dst_pos != dst_end)) {
                     status = TQEX_CODEC_ERR_CORRUPT_INPUT;
                 }
-                RecordPageResult(page_idx, status, dst_pos, out_actual, out_status, d_global_err);
+                s_status = status;
+                s_actual = (status == TQEX_CODEC_OK) ? dst_pos : 0u;
                 s_cmd = kCmdDone;
             }
         }
@@ -775,17 +879,250 @@ __device__ void DecodeLz4RawPage(uint32_t page_idx, uint32_t tid, uint32_t block
         ExecuteCoopCmd(cmd, tid, block_threads, src, dst, s_src_off, s_dst_off, s_len, s_fill);
         __syncthreads();
     }
+    return s_status;
+}
+
+__device__ void DecodeLz4RawPage(uint32_t page_idx, uint32_t tid, uint32_t block_threads,
+                                 const uint8_t *src, uint32_t src_end, uint8_t *dst,
+                                 uint32_t dst_end, uint32_t *out_actual, int32_t *out_status,
+                                 int32_t *d_global_err, uint32_t &s_cmd, uint32_t &s_src_off,
+                                 uint32_t &s_dst_off, uint32_t &s_len, uint8_t &s_fill,
+                                 int32_t &s_status, uint32_t &s_actual) {
+    const int32_t st = DecodeLz4RawCore(tid, block_threads, src, src_end, dst, dst_end, s_cmd,
+                                        s_src_off, s_dst_off, s_len, s_fill, s_status, s_actual);
+    if (tid == 0u) {
+        RecordPageResult(page_idx, st, s_actual, out_actual, out_status, d_global_err);
+    }
+}
+
+__device__ int32_t DecodeRans32Core(uint32_t tid, uint32_t block_threads, const uint8_t *src,
+                                    uint32_t src_end, uint8_t *dst, uint32_t dst_end,
+                                    RansDecodeSmem &sm) {
+    if (dst_end == 0u) {
+        if (tid == 0u) {
+            sm.status = (src_end == 0u) ? TQEX_CODEC_OK : TQEX_CODEC_ERR_CORRUPT_INPUT;
+        }
+        __syncthreads();
+        return sm.status;
+    }
+
+    if (tid == 0u) {
+        if (src_end < kRansHeaderBytes) {
+            sm.status = TQEX_CODEC_ERR_CORRUPT_INPUT;
+        } else {
+            const uint32_t raw_size = DevReadU32Le(src);
+            if (raw_size > dst_end) {
+                sm.status = TQEX_CODEC_ERR_OUTPUT_OVERFLOW;
+            } else if (raw_size < dst_end) {
+                sm.status = TQEX_CODEC_ERR_CORRUPT_INPUT;
+            } else {
+                sm.status = TQEX_CODEC_OK;
+            }
+        }
+    }
+    __syncthreads();
+    if (sm.status != TQEX_CODEC_OK) {
+        return sm.status;
+    }
+
+    for (uint32_t s = tid; s < 256u; s += block_threads) {
+        sm.freq[s] = DevReadU16Le(src + 4u + (s << 1u));
+    }
+    if (tid < kRansLanes) {
+        sm.final_state[tid] = DevReadU32Le(src + 516u + (tid << 2u));
+        sm.lane_off[tid] = DevReadU32Le(src + 644u + (tid << 2u));
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint32_t acc = 0u;
+        for (uint32_t s = 0u; s < 256u; ++s) {
+            sm.cdf[s] = static_cast<uint16_t>(acc);
+            acc += static_cast<uint32_t>(sm.freq[s]);
+        }
+        sm.cdf[256] = static_cast<uint16_t>(acc);
+        if (acc != kRansM) {
+            sm.status = TQEX_CODEC_ERR_CORRUPT_INPUT;
+        } else {
+            uint64_t total_words = 0ULL;
+            for (uint32_t k = 0u; k < kRansLanes; ++k) {
+                if (sm.final_state[k] < kRansL) {
+                    sm.status = TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    break;
+                }
+                const uint32_t cnt = sm.lane_off[k];
+                if (total_words > 0xFFFFFFFFULL - static_cast<uint64_t>(cnt)) {
+                    sm.status = TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    break;
+                }
+                sm.lane_off[k] = static_cast<uint32_t>(total_words);
+                total_words += static_cast<uint64_t>(cnt);
+            }
+            sm.lane_off[kRansLanes] = static_cast<uint32_t>(total_words);
+            if (sm.status == TQEX_CODEC_OK) {
+                const uint64_t expected_src =
+                    static_cast<uint64_t>(kRansHeaderBytes) + (total_words << 1u);
+                if (expected_src != static_cast<uint64_t>(src_end)) {
+                    sm.status = TQEX_CODEC_ERR_CORRUPT_INPUT;
+                }
+            }
+        }
+    }
+    __syncthreads();
+    if (sm.status != TQEX_CODEC_OK) {
+        return sm.status;
+    }
+
+    // Load-balanced parallel sym_lut[0..4095] construction (exact for any distribution).
+    for (uint32_t slot = tid; slot < kRansM; slot += block_threads) {
+        uint32_t lo = 0u;
+        uint32_t hi = 256u;
+        while (lo + 1u < hi) {
+            const uint32_t mid = (lo + hi) >> 1u;
+            if (static_cast<uint32_t>(sm.cdf[mid]) <= slot) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        sm.sym_lut[slot] = static_cast<uint8_t>(lo);
+    }
+    __syncthreads();
+
+    // 32-lane interleaved parallel decode (100% identical on CUDA wave32 & ROCm wave64).
+    if (tid < kRansLanes) {
+        const uint32_t lane = tid;
+        uint32_t state = sm.final_state[lane];
+        uint32_t wpos = sm.lane_off[lane];
+        const uint32_t wend = sm.lane_off[lane + 1u];
+        const uint8_t *words_base = src + kRansHeaderBytes;
+        bool lane_ok = true;
+
+        for (uint32_t pos = lane; pos < dst_end; pos += kRansLanes) {
+            const uint32_t slot = state & (kRansM - 1u);
+            const uint8_t sym = sm.sym_lut[slot];
+            dst[pos] = sym;
+            const uint32_t f = static_cast<uint32_t>(sm.freq[sym]);
+            const uint32_t c = static_cast<uint32_t>(sm.cdf[sym]);
+            state = f * (state >> kRansLogM) + (slot - c);
+            if (state < kRansL) {
+                if (wpos >= wend) {
+                    lane_ok = false;
+                    break;
+                }
+                const uint32_t w = static_cast<uint32_t>(DevReadU16Le(words_base + (wpos << 1u)));
+                ++wpos;
+                state = (state << 16u) | w;
+            }
+        }
+        if (!lane_ok || state != kRansL || wpos != wend) {
+            (void)atomicExch(&sm.status, TQEX_CODEC_ERR_CORRUPT_INPUT);
+        }
+    }
+    __syncthreads();
+    return sm.status;
+}
+
+__device__ void DecodeRans32Page(uint32_t page_idx, uint32_t tid, uint32_t block_threads,
+                                 const uint8_t *src, uint32_t src_end, uint8_t *dst,
+                                 uint32_t dst_end, uint32_t *out_actual, int32_t *out_status,
+                                 int32_t *d_global_err, RansDecodeSmem &sm) {
+    const int32_t st = DecodeRans32Core(tid, block_threads, src, src_end, dst, dst_end, sm);
+    if (tid == 0u) {
+        RecordPageResult(page_idx, st, (st == TQEX_CODEC_OK) ? dst_end : 0u, out_actual, out_status,
+                         d_global_err);
+    }
+}
+
+__device__ void DecodeLz4RansPage(uint32_t page_idx, uint32_t tid, uint32_t block_threads,
+                                  const uint8_t *src, uint32_t src_end, uint8_t *dst,
+                                  uint32_t dst_end, uint8_t *scratch, uint32_t scratch_cap,
+                                  uint32_t *out_actual, int32_t *out_status, int32_t *d_global_err,
+                                  RansDecodeSmem &sm, uint32_t &s_cmd, uint32_t &s_src_off,
+                                  uint32_t &s_dst_off, uint32_t &s_len, uint8_t &s_fill,
+                                  int32_t &s_status, uint32_t &s_actual) {
+    if (dst_end == 0u) {
+        if (tid == 0u) {
+            const int32_t st = (src_end == 0u) ? TQEX_CODEC_OK : TQEX_CODEC_ERR_CORRUPT_INPUT;
+            RecordPageResult(page_idx, st, 0u, out_actual, out_status, d_global_err);
+        }
+        return;
+    }
+
+    if (tid == 0u) {
+        if (src_end < kRansHeaderBytes || scratch == nullptr) {
+            sm.status = TQEX_CODEC_ERR_CORRUPT_INPUT;
+            sm.aux_u32 = 0u;
+        } else {
+            const uint32_t rans_raw = DevReadU32Le(src);
+            if (rans_raw < 4u) {
+                sm.status = TQEX_CODEC_ERR_CORRUPT_INPUT;
+                sm.aux_u32 = 0u;
+            } else if (rans_raw > scratch_cap) {
+                sm.status = TQEX_CODEC_ERR_OUTPUT_OVERFLOW;
+                sm.aux_u32 = 0u;
+            } else {
+                sm.status = TQEX_CODEC_OK;
+                sm.aux_u32 = rans_raw;
+            }
+        }
+    }
+    __syncthreads();
+    if (sm.status != TQEX_CODEC_OK) {
+        if (tid == 0u) {
+            RecordPageResult(page_idx, sm.status, 0u, out_actual, out_status, d_global_err);
+        }
+        return;
+    }
+
+    const uint32_t rans_raw = sm.aux_u32;
+    const int32_t st1 = DecodeRans32Core(tid, block_threads, src, src_end, scratch, rans_raw, sm);
+    if (st1 != TQEX_CODEC_OK) {
+        if (tid == 0u) {
+            RecordPageResult(page_idx, st1, 0u, out_actual, out_status, d_global_err);
+        }
+        return;
+    }
+
+    if (tid == 0u) {
+        const uint32_t lz4_len = DevReadU32Le(scratch);
+        if (lz4_len != rans_raw - 4u) {
+            sm.status = TQEX_CODEC_ERR_CORRUPT_INPUT;
+            sm.aux_u32 = 0u;
+        } else {
+            sm.status = TQEX_CODEC_OK;
+            sm.aux_u32 = lz4_len;
+        }
+    }
+    __syncthreads();
+    if (sm.status != TQEX_CODEC_OK) {
+        if (tid == 0u) {
+            RecordPageResult(page_idx, sm.status, 0u, out_actual, out_status, d_global_err);
+        }
+        return;
+    }
+
+    const uint32_t lz4_len = sm.aux_u32;
+    const int32_t st2 = DecodeLz4RawCore(tid, block_threads, scratch + 4u, lz4_len, dst, dst_end,
+                                         s_cmd, s_src_off, s_dst_off, s_len, s_fill, s_status,
+                                         s_actual);
+    if (tid == 0u) {
+        RecordPageResult(page_idx, st2, s_actual, out_actual, out_status, d_global_err);
+    }
 }
 
 __global__ void DecompressBatchPortableKernel(const DevicePageDesc *pages, uint32_t num_pages,
                                               const uint8_t *src_base, uint8_t *dst_base,
-                                              uint32_t *out_actual, int32_t *out_status,
-                                              int32_t *d_global_err) {
+                                              uint8_t *scratch_base, uint32_t *out_actual,
+                                              int32_t *out_status, int32_t *d_global_err) {
     __shared__ uint32_t s_cmd;
     __shared__ uint32_t s_src_off;
     __shared__ uint32_t s_dst_off;
     __shared__ uint32_t s_len;
     __shared__ uint8_t s_fill;
+    __shared__ int32_t s_status;
+    __shared__ uint32_t s_actual;
+    __shared__ RansDecodeSmem s_rans;
 
     const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
     const uint32_t block_threads = static_cast<uint32_t>(blockDim.x);
@@ -799,6 +1136,8 @@ __global__ void DecompressBatchPortableKernel(const DevicePageDesc *pages, uint3
         }
         const uint8_t *src = src_base ? (src_base + desc.src_offset) : nullptr;
         uint8_t *dst = dst_base ? (dst_base + desc.dst_offset) : nullptr;
+        uint8_t *scratch =
+            (scratch_base && desc.scratch_cap > 0u) ? (scratch_base + desc.scratch_offset) : nullptr;
 
         if (desc.codec == TQEX_CODEC_NONE) {
             DecodeNonePage(page_idx, tid, block_threads, src, desc.compressed_bytes, dst,
@@ -810,11 +1149,717 @@ __global__ void DecompressBatchPortableKernel(const DevicePageDesc *pages, uint3
         } else if (desc.codec == TQEX_CODEC_LZ4_RAW) {
             DecodeLz4RawPage(page_idx, tid, block_threads, src, desc.compressed_bytes, dst,
                              desc.expected_uncompressed_bytes, out_actual, out_status, d_global_err,
-                             s_cmd, s_src_off, s_dst_off, s_len, s_fill);
+                             s_cmd, s_src_off, s_dst_off, s_len, s_fill, s_status, s_actual);
+        } else if (desc.codec == TQEX_CODEC_RANS_32) {
+            DecodeRans32Page(page_idx, tid, block_threads, src, desc.compressed_bytes, dst,
+                             desc.expected_uncompressed_bytes, out_actual, out_status, d_global_err,
+                             s_rans);
+        } else if (desc.codec == TQEX_CODEC_LZ4_RANS) {
+            DecodeLz4RansPage(page_idx, tid, block_threads, src, desc.compressed_bytes, dst,
+                              desc.expected_uncompressed_bytes, scratch, desc.scratch_cap,
+                              out_actual, out_status, d_global_err, s_rans, s_cmd, s_src_off,
+                              s_dst_off, s_len, s_fill, s_status, s_actual);
         } else {
             if (tid == 0u) {
                 RecordPageResult(page_idx, TQEX_CODEC_ERR_UNSUPPORTED, 0u, out_actual, out_status,
                                  d_global_err);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// ============================================================================
+// Portable Batched GPU Block Compression Kernel (NONE, LZ4_RAW, RANS_32, LZ4_RANS)
+// ============================================================================
+
+struct RansEncodeSmem {
+    uint32_t hist[256];
+    uint16_t freq[256];
+    uint16_t cdf[257];
+    uint32_t final_state[kRansLanes];
+    uint32_t lane_words[kRansLanes];
+    uint32_t lane_off[kRansLanes + 1u];
+    uint32_t src_buf_u32[(kFastSmemPageBytes + 4u) / 4u];
+};
+
+struct Lz4Fast16kSmem {
+    uint16_t ht16[kLz4HashEntries];
+    uint32_t src_buf_u32[(kFastSmemPageBytes + 4u) / 4u];
+};
+
+union CompressScratchSmem {
+    uint32_t lz4_ht[kLz4HashEntries];
+    Lz4Fast16kSmem lz4_16k;
+    RansEncodeSmem rans;
+};
+
+__device__ __forceinline__ uint32_t ReadU32LeAligned4Buf(const uint32_t *buf32, uint32_t pos) {
+    const uint32_t wi = pos >> 2u;
+    const uint32_t sh = (pos & 3u) << 3u;
+    const uint32_t w0 = buf32[wi];
+    if (sh == 0u) return w0;
+    const uint32_t w1 = buf32[wi + 1u];
+    return (w0 >> sh) | (w1 << (32u - sh));
+}
+
+__device__ __forceinline__ void CopySmemLitToGlobal(uint8_t *dst, const uint8_t *s_src,
+                                                    const uint32_t *s32, uint32_t anchor,
+                                                    uint32_t lit_len) {
+    if (lit_len >= 12u) {
+        uint32_t k = 0u;
+        const uint32_t head =
+            static_cast<uint32_t>((4u - (reinterpret_cast<uintptr_t>(dst) & 3u)) & 3u);
+        for (; k < head; ++k) {
+            dst[k] = s_src[anchor + k];
+        }
+        uint32_t *dst32 = reinterpret_cast<uint32_t *>(dst + k);
+        uint32_t wi = 0u;
+        for (; k + 4u <= lit_len; k += 4u, ++wi) {
+            dst32[wi] = ReadU32LeAligned4Buf(s32, anchor + k);
+        }
+        for (; k < lit_len; ++k) {
+            dst[k] = s_src[anchor + k];
+        }
+    } else {
+        for (uint32_t k = 0u; k < lit_len; ++k) {
+            dst[k] = s_src[anchor + k];
+        }
+    }
+}
+
+__device__ __forceinline__ uint32_t Lz4Hash4(uint32_t v) {
+    return (v * 2654435761u) >> (32u - kLz4HashBits);
+}
+
+__device__ __forceinline__ uint32_t Lz4ExtraLenBytes(uint32_t len_minus_15) {
+    return (len_minus_15 / 255u) + 1u;
+}
+
+__device__ int32_t EncodeLz4RawCore(uint32_t tid, uint32_t block_threads, const uint8_t *src,
+                                    uint32_t src_len, uint8_t *dst, uint32_t max_out,
+                                    CompressScratchSmem &s_buf, int32_t &s_status,
+                                    uint32_t &s_out_len) {
+    if (src_len == 0u) {
+        if (tid == 0u) {
+            s_status = TQEX_CODEC_OK;
+            s_out_len = 0u;
+        }
+        __syncthreads();
+        return s_status;
+    }
+
+    if (src_len <= kFastSmemPageBytes) {
+        Lz4Fast16kSmem &sm16 = s_buf.lz4_16k;
+        uint8_t *s_src = reinterpret_cast<uint8_t *>(sm16.src_buf_u32);
+        if ((reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
+            const uint32_t full_words = src_len >> 2u;
+            const uint32_t *src32 = reinterpret_cast<const uint32_t *>(src);
+            for (uint32_t w = tid; w < full_words; w += block_threads) {
+                sm16.src_buf_u32[w] = src32[w];
+            }
+            const uint32_t tail_start = full_words << 2u;
+            for (uint32_t k = tail_start + tid; k < src_len; k += block_threads) {
+                s_src[k] = src[k];
+            }
+        } else {
+            for (uint32_t k = tid; k < src_len; k += block_threads) {
+                s_src[k] = src[k];
+            }
+        }
+        if (tid < 4u) {
+            s_src[src_len + tid] = 0u;
+        }
+        uint32_t *ht32 = reinterpret_cast<uint32_t *>(sm16.ht16);
+        for (uint32_t i = tid; i < (kLz4HashEntries >> 1u); i += block_threads) {
+            ht32[i] = 0xFFFFFFFFu;
+        }
+        __syncthreads();
+
+        if (tid == 0u) {
+            constexpr uint32_t kMinMatch = 4u;
+            constexpr uint32_t kLastLiterals = 5u;
+            constexpr uint32_t kMfLimit = 12u;
+
+            const uint32_t *s32 = sm16.src_buf_u32;
+            uint32_t op = 0u;
+            uint32_t anchor = 0u;
+            int32_t status = TQEX_CODEC_OK;
+
+            if (src_len >= kMfLimit) {
+                const uint32_t mflimit = src_len - kMfLimit;
+                const uint32_t matchlimit = src_len - kLastLiterals;
+                sm16.ht16[Lz4Hash4(ReadU32LeAligned4Buf(s32, 0u))] = 0u;
+                uint32_t ip = 1u;
+
+                while (ip <= mflimit) {
+                    uint32_t search_match_nb = 1u << 6u;
+                    uint32_t match_pos = 0xFFFFFFFFu;
+
+                    while (ip <= mflimit) {
+                        const uint32_t v = ReadU32LeAligned4Buf(s32, ip);
+                        const uint32_t h = Lz4Hash4(v);
+                        const uint32_t cand = static_cast<uint32_t>(sm16.ht16[h]);
+                        sm16.ht16[h] = static_cast<uint16_t>(ip);
+                        if (cand < ip && ReadU32LeAligned4Buf(s32, cand) == v) {
+                            match_pos = cand;
+                            break;
+                        }
+                        const uint32_t step = search_match_nb >> 6u;
+                        ++search_match_nb;
+                        if (step > mflimit - ip) {
+                            ip = mflimit + 1u;
+                            break;
+                        }
+                        ip += step;
+                    }
+
+                    if (match_pos == 0xFFFFFFFFu) {
+                        break;
+                    }
+
+                    while (ip > anchor && match_pos > 0u &&
+                           s_src[ip - 1u] == s_src[match_pos - 1u]) {
+                        --ip;
+                        --match_pos;
+                    }
+
+                    uint32_t match_len = kMinMatch;
+                    while (ip + match_len + 4u <= matchlimit &&
+                           ReadU32LeAligned4Buf(s32, ip + match_len) ==
+                               ReadU32LeAligned4Buf(s32, match_pos + match_len)) {
+                        match_len += 4u;
+                    }
+                    while (ip + match_len < matchlimit &&
+                           s_src[ip + match_len] == s_src[match_pos + match_len]) {
+                        ++match_len;
+                    }
+
+                    const uint32_t lit_len = ip - anchor;
+                    const uint32_t offset = ip - match_pos;
+                    const uint32_t ml_code = match_len - kMinMatch;
+
+                    const uint32_t lit_extra =
+                        (lit_len >= 15u) ? Lz4ExtraLenBytes(lit_len - 15u) : 0u;
+                    const uint32_t ml_extra =
+                        (ml_code >= 15u) ? Lz4ExtraLenBytes(ml_code - 15u) : 0u;
+                    const uint64_t need = 1ULL + lit_extra + lit_len + 2ULL + ml_extra;
+                    if (need > static_cast<uint64_t>(max_out - op)) {
+                        status = TQEX_CODEC_ERR_OUTPUT_OVERFLOW;
+                        break;
+                    }
+
+                    const uint32_t lit_nib = (lit_len < 15u) ? lit_len : 15u;
+                    const uint32_t ml_nib = (ml_code < 15u) ? ml_code : 15u;
+                    dst[op++] = static_cast<uint8_t>((lit_nib << 4u) | ml_nib);
+
+                    if (lit_len >= 15u) {
+                        uint32_t rem = lit_len - 15u;
+                        while (rem >= 255u) {
+                            dst[op++] = 255u;
+                            rem -= 255u;
+                        }
+                        dst[op++] = static_cast<uint8_t>(rem);
+                    }
+                    CopySmemLitToGlobal(dst + op, s_src, s32, anchor, lit_len);
+                    op += lit_len;
+
+                    dst[op++] = static_cast<uint8_t>(offset & 0xFFu);
+                    dst[op++] = static_cast<uint8_t>((offset >> 8u) & 0xFFu);
+
+                    if (ml_code >= 15u) {
+                        uint32_t rem = ml_code - 15u;
+                        while (rem >= 255u) {
+                            dst[op++] = 255u;
+                            rem -= 255u;
+                        }
+                        dst[op++] = static_cast<uint8_t>(rem);
+                    }
+
+                    ip += match_len;
+                    anchor = ip;
+                    if (ip <= mflimit) {
+                        const uint32_t prev_p = ip - 2u;
+                        sm16.ht16[Lz4Hash4(ReadU32LeAligned4Buf(s32, prev_p))] =
+                            static_cast<uint16_t>(prev_p);
+                    }
+                }
+            }
+
+            if (status == TQEX_CODEC_OK) {
+                const uint32_t last_lit = src_len - anchor;
+                const uint32_t lit_extra =
+                    (last_lit >= 15u) ? Lz4ExtraLenBytes(last_lit - 15u) : 0u;
+                const uint64_t need = 1ULL + lit_extra + last_lit;
+                if (need > static_cast<uint64_t>(max_out - op)) {
+                    status = TQEX_CODEC_ERR_OUTPUT_OVERFLOW;
+                } else {
+                    const uint32_t lit_nib = (last_lit < 15u) ? last_lit : 15u;
+                    dst[op++] = static_cast<uint8_t>(lit_nib << 4u);
+                    if (last_lit >= 15u) {
+                        uint32_t rem = last_lit - 15u;
+                        while (rem >= 255u) {
+                            dst[op++] = 255u;
+                            rem -= 255u;
+                        }
+                        dst[op++] = static_cast<uint8_t>(rem);
+                    }
+                    CopySmemLitToGlobal(dst + op, s_src, s32, anchor, last_lit);
+                    op += last_lit;
+                }
+            }
+
+            s_status = status;
+            s_out_len = (status == TQEX_CODEC_OK) ? op : 0u;
+        }
+        __syncthreads();
+        return s_status;
+    }
+
+    uint32_t *s_ht = s_buf.lz4_ht;
+    for (uint32_t i = tid; i < kLz4HashEntries; i += block_threads) {
+        s_ht[i] = 0xFFFFFFFFu;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        constexpr uint32_t kMinMatch = 4u;
+        constexpr uint32_t kLastLiterals = 5u;
+        constexpr uint32_t kMfLimit = 12u;
+
+        uint32_t op = 0u;
+        uint32_t anchor = 0u;
+        int32_t status = TQEX_CODEC_OK;
+
+        if (src_len >= kMfLimit) {
+            const uint32_t mflimit = src_len - kMfLimit;
+            const uint32_t matchlimit = src_len - kLastLiterals;
+            s_ht[Lz4Hash4(DevReadU32Le(src))] = 0u;
+            uint32_t ip = 1u;
+
+            while (ip <= mflimit) {
+                uint32_t search_match_nb = 1u << 6u;
+                uint32_t match_pos = 0xFFFFFFFFu;
+
+                while (ip <= mflimit) {
+                    const uint32_t v = DevReadU32Le(src + ip);
+                    const uint32_t h = Lz4Hash4(v);
+                    const uint32_t cand = s_ht[h];
+                    s_ht[h] = ip;
+                    if (cand != 0xFFFFFFFFu && ip > cand && (ip - cand) <= 65535u &&
+                        DevReadU32Le(src + cand) == v) {
+                        match_pos = cand;
+                        break;
+                    }
+                    const uint32_t step = search_match_nb >> 6u;
+                    ++search_match_nb;
+                    if (step > mflimit - ip) {
+                        ip = mflimit + 1u;
+                        break;
+                    }
+                    ip += step;
+                }
+
+                if (match_pos == 0xFFFFFFFFu) {
+                    break;
+                }
+
+                // Extend match backwards into preceding literals when possible.
+                while (ip > anchor && match_pos > 0u && src[ip - 1u] == src[match_pos - 1u]) {
+                    --ip;
+                    --match_pos;
+                }
+
+                // Extend match forwards strictly below matchlimit (preserving last 5 literals).
+                uint32_t match_len = kMinMatch;
+                while (ip + match_len + 4u <= matchlimit &&
+                       DevReadU32Le(src + ip + match_len) ==
+                           DevReadU32Le(src + match_pos + match_len)) {
+                    match_len += 4u;
+                }
+                while (ip + match_len < matchlimit &&
+                       src[ip + match_len] == src[match_pos + match_len]) {
+                    ++match_len;
+                }
+
+                const uint32_t lit_len = ip - anchor;
+                const uint32_t offset = ip - match_pos;
+                const uint32_t ml_code = match_len - kMinMatch;
+
+                const uint32_t lit_extra = (lit_len >= 15u) ? Lz4ExtraLenBytes(lit_len - 15u) : 0u;
+                const uint32_t ml_extra = (ml_code >= 15u) ? Lz4ExtraLenBytes(ml_code - 15u) : 0u;
+                const uint64_t need = 1ULL + lit_extra + lit_len + 2ULL + ml_extra;
+                if (need > static_cast<uint64_t>(max_out - op)) {
+                    status = TQEX_CODEC_ERR_OUTPUT_OVERFLOW;
+                    break;
+                }
+
+                const uint32_t lit_nib = (lit_len < 15u) ? lit_len : 15u;
+                const uint32_t ml_nib = (ml_code < 15u) ? ml_code : 15u;
+                dst[op++] = static_cast<uint8_t>((lit_nib << 4u) | ml_nib);
+
+                if (lit_len >= 15u) {
+                    uint32_t rem = lit_len - 15u;
+                    while (rem >= 255u) {
+                        dst[op++] = 255u;
+                        rem -= 255u;
+                    }
+                    dst[op++] = static_cast<uint8_t>(rem);
+                }
+                for (uint32_t k = 0u; k < lit_len; ++k) {
+                    dst[op + k] = src[anchor + k];
+                }
+                op += lit_len;
+
+                dst[op++] = static_cast<uint8_t>(offset & 0xFFu);
+                dst[op++] = static_cast<uint8_t>((offset >> 8u) & 0xFFu);
+
+                if (ml_code >= 15u) {
+                    uint32_t rem = ml_code - 15u;
+                    while (rem >= 255u) {
+                        dst[op++] = 255u;
+                        rem -= 255u;
+                    }
+                    dst[op++] = static_cast<uint8_t>(rem);
+                }
+
+                ip += match_len;
+                anchor = ip;
+                if (ip <= mflimit) {
+                    const uint32_t prev_p = ip - 2u;
+                    s_ht[Lz4Hash4(DevReadU32Le(src + prev_p))] = prev_p;
+                }
+            }
+        }
+
+        if (status == TQEX_CODEC_OK) {
+            const uint32_t last_lit = src_len - anchor;
+            const uint32_t lit_extra = (last_lit >= 15u) ? Lz4ExtraLenBytes(last_lit - 15u) : 0u;
+            const uint64_t need = 1ULL + lit_extra + last_lit;
+            if (need > static_cast<uint64_t>(max_out - op)) {
+                status = TQEX_CODEC_ERR_OUTPUT_OVERFLOW;
+            } else {
+                const uint32_t lit_nib = (last_lit < 15u) ? last_lit : 15u;
+                dst[op++] = static_cast<uint8_t>(lit_nib << 4u);
+                if (last_lit >= 15u) {
+                    uint32_t rem = last_lit - 15u;
+                    while (rem >= 255u) {
+                        dst[op++] = 255u;
+                        rem -= 255u;
+                    }
+                    dst[op++] = static_cast<uint8_t>(rem);
+                }
+                for (uint32_t k = 0u; k < last_lit; ++k) {
+                    dst[op + k] = src[anchor + k];
+                }
+                op += last_lit;
+            }
+        }
+
+        s_status = status;
+        s_out_len = (status == TQEX_CODEC_OK) ? op : 0u;
+    }
+    __syncthreads();
+    return s_status;
+}
+
+__device__ int32_t EncodeRans32Core(uint32_t tid, uint32_t block_threads, const uint8_t *src,
+                                    uint32_t src_len, uint8_t *dst, uint32_t max_out,
+                                    RansEncodeSmem &sm, int32_t &s_status, uint32_t &s_out_len) {
+    if (src_len == 0u) {
+        if (tid == 0u) {
+            s_status = TQEX_CODEC_OK;
+            s_out_len = 0u;
+        }
+        __syncthreads();
+        return s_status;
+    }
+    if (max_out < kRansHeaderBytes) {
+        if (tid == 0u) {
+            s_status = TQEX_CODEC_ERR_OUTPUT_OVERFLOW;
+            s_out_len = 0u;
+        }
+        __syncthreads();
+        return s_status;
+    }
+
+    for (uint32_t s = tid; s < 256u; s += block_threads) {
+        sm.hist[s] = 0u;
+    }
+    const uint8_t *in_src = src;
+    if (src_len <= kFastSmemPageBytes) {
+        uint8_t *s_src = reinterpret_cast<uint8_t *>(sm.src_buf_u32);
+        if ((reinterpret_cast<uintptr_t>(src) & 3u) == 0u) {
+            const uint32_t full_words = src_len >> 2u;
+            const uint32_t *src32 = reinterpret_cast<const uint32_t *>(src);
+            for (uint32_t w = tid; w < full_words; w += block_threads) {
+                sm.src_buf_u32[w] = src32[w];
+            }
+            const uint32_t tail_start = full_words << 2u;
+            for (uint32_t k = tail_start + tid; k < src_len; k += block_threads) {
+                s_src[k] = src[k];
+            }
+        } else {
+            for (uint32_t k = tid; k < src_len; k += block_threads) {
+                s_src[k] = src[k];
+            }
+        }
+        in_src = s_src;
+    }
+    __syncthreads();
+
+    for (uint32_t i = tid; i < src_len; i += block_threads) {
+        (void)atomicAdd(&sm.hist[in_src[i]], 1u);
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint32_t sum_f = 0u;
+        for (uint32_t s = 0u; s < 256u; ++s) {
+            const uint32_t h = sm.hist[s];
+            if (h == 0u) {
+                sm.freq[s] = 0u;
+            } else {
+                uint32_t f = static_cast<uint32_t>(
+                    (static_cast<uint64_t>(h) * static_cast<uint64_t>(kRansM) +
+                     static_cast<uint64_t>(src_len >> 1u)) /
+                    static_cast<uint64_t>(src_len));
+                if (f == 0u) f = 1u;
+                if (f > kRansM) f = kRansM;
+                sm.freq[s] = static_cast<uint16_t>(f);
+                sum_f += f;
+            }
+        }
+        if (sum_f > kRansM) {
+            uint32_t excess = sum_f - kRansM;
+            while (excess > 0u) {
+                uint32_t best_s = 0u;
+                uint32_t best_f = 0u;
+                for (uint32_t s = 0u; s < 256u; ++s) {
+                    if (sm.freq[s] > best_f) {
+                        best_f = sm.freq[s];
+                        best_s = s;
+                    }
+                }
+                --sm.freq[best_s];
+                --excess;
+            }
+        } else if (sum_f < kRansM) {
+            const uint32_t deficit = kRansM - sum_f;
+            uint32_t best_s = 0u;
+            uint32_t best_h = 0u;
+            for (uint32_t s = 0u; s < 256u; ++s) {
+                if (sm.hist[s] > best_h) {
+                    best_h = sm.hist[s];
+                    best_s = s;
+                }
+            }
+            sm.freq[best_s] = static_cast<uint16_t>(static_cast<uint32_t>(sm.freq[best_s]) + deficit);
+        }
+
+        uint32_t acc = 0u;
+        for (uint32_t s = 0u; s < 256u; ++s) {
+            sm.cdf[s] = static_cast<uint16_t>(acc);
+            acc += static_cast<uint32_t>(sm.freq[s]);
+        }
+        sm.cdf[256] = static_cast<uint16_t>(acc);
+    }
+    __syncthreads();
+
+    // Pass 1 (dry run): compute exact word counts & final states per lane in registers.
+    if (tid < kRansLanes) {
+        const uint32_t lane = tid;
+        uint32_t state = kRansL;
+        uint32_t words = 0u;
+        if (lane < src_len) {
+            const uint32_t count = ((src_len - 1u - lane) / kRansLanes) + 1u;
+            uint32_t pos = lane + (count - 1u) * kRansLanes;
+            for (uint32_t step = 0u; step < count; ++step) {
+                const uint8_t sym = in_src[pos];
+                const uint32_t f = static_cast<uint32_t>(sm.freq[sym]);
+                const uint32_t c = static_cast<uint32_t>(sm.cdf[sym]);
+                if ((state >> 20u) >= f) {
+                    state >>= 16u;
+                    ++words;
+                }
+                const uint32_t q = state / f;
+                state = (q << kRansLogM) + (state - q * f) + c;
+                pos -= kRansLanes;
+            }
+        }
+        sm.final_state[lane] = state;
+        sm.lane_words[lane] = words;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint64_t total_words = 0ULL;
+        for (uint32_t k = 0u; k < kRansLanes; ++k) {
+            sm.lane_off[k] = static_cast<uint32_t>(total_words);
+            total_words += static_cast<uint64_t>(sm.lane_words[k]);
+        }
+        sm.lane_off[kRansLanes] = static_cast<uint32_t>(total_words);
+        const uint64_t total_bytes =
+            static_cast<uint64_t>(kRansHeaderBytes) + (total_words << 1u);
+        if (total_bytes > static_cast<uint64_t>(max_out)) {
+            s_status = TQEX_CODEC_ERR_OUTPUT_OVERFLOW;
+            s_out_len = 0u;
+        } else {
+            s_status = TQEX_CODEC_OK;
+            s_out_len = static_cast<uint32_t>(total_bytes);
+        }
+    }
+    __syncthreads();
+    if (s_status != TQEX_CODEC_OK) {
+        return s_status;
+    }
+
+    // Write 772-byte wire header cooperatively.
+    if (tid == 0u) {
+        DevWriteU32Le(dst, src_len);
+    }
+    for (uint32_t s = tid; s < 256u; s += block_threads) {
+        DevWriteU16Le(dst + 4u + (s << 1u), sm.freq[s]);
+    }
+    if (tid < kRansLanes) {
+        DevWriteU32Le(dst + 516u + (tid << 2u), sm.final_state[tid]);
+        DevWriteU32Le(dst + 644u + (tid << 2u), sm.lane_words[tid]);
+    }
+
+    // Pass 2: emit uint16 renormalization words backwards into each lane's slice so decode reads forward.
+    if (tid < kRansLanes) {
+        const uint32_t lane = tid;
+        uint32_t state = kRansL;
+        uint32_t write_idx = sm.lane_off[lane + 1u];
+        uint8_t *words_base = dst + kRansHeaderBytes;
+        if (lane < src_len) {
+            const uint32_t count = ((src_len - 1u - lane) / kRansLanes) + 1u;
+            uint32_t pos = lane + (count - 1u) * kRansLanes;
+            for (uint32_t step = 0u; step < count; ++step) {
+                const uint8_t sym = in_src[pos];
+                const uint32_t f = static_cast<uint32_t>(sm.freq[sym]);
+                const uint32_t c = static_cast<uint32_t>(sm.cdf[sym]);
+                if ((state >> 20u) >= f) {
+                    --write_idx;
+                    DevWriteU16Le(words_base + (write_idx << 1u),
+                                  static_cast<uint16_t>(state & 0xFFFFu));
+                    state >>= 16u;
+                }
+                const uint32_t q = state / f;
+                state = (q << kRansLogM) + (state - q * f) + c;
+                pos -= kRansLanes;
+            }
+        }
+    }
+    __syncthreads();
+    return TQEX_CODEC_OK;
+}
+
+__global__ void CompressBatchPortableKernel(const DeviceCompressPageDesc *pages, uint32_t num_pages,
+                                            const uint8_t *src_base, uint8_t *dst_base,
+                                            uint8_t *scratch_base, uint32_t *out_comp_bytes,
+                                            int32_t *out_status, int32_t *d_global_err) {
+    __shared__ CompressScratchSmem s_buf;
+    __shared__ int32_t s_status;
+    __shared__ uint32_t s_out_len;
+
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t block_threads = static_cast<uint32_t>(blockDim.x);
+
+    for (uint32_t page_idx = static_cast<uint32_t>(blockIdx.x); page_idx < num_pages;
+         page_idx += static_cast<uint32_t>(gridDim.x)) {
+        const DeviceCompressPageDesc desc = pages[page_idx];
+        const uint8_t *src = src_base ? (src_base + desc.src_offset) : nullptr;
+        uint8_t *dst = dst_base ? (dst_base + desc.dst_offset) : nullptr;
+        uint8_t *scratch =
+            (scratch_base && desc.scratch_cap > 0u) ? (scratch_base + desc.scratch_offset) : nullptr;
+
+        if (desc.codec == TQEX_CODEC_NONE) {
+            if (desc.uncompressed_bytes > desc.max_compressed_bytes) {
+                if (tid == 0u) {
+                    RecordPageResult(page_idx, TQEX_CODEC_ERR_OUTPUT_OVERFLOW, 0u, out_comp_bytes,
+                                     out_status, d_global_err);
+                }
+            } else {
+                for (uint32_t k = tid; k < desc.uncompressed_bytes; k += block_threads) {
+                    dst[k] = src[k];
+                }
+                if (tid == 0u) {
+                    RecordPageResult(page_idx, TQEX_CODEC_OK, desc.uncompressed_bytes,
+                                     out_comp_bytes, out_status, d_global_err);
+                }
+            }
+        } else if (desc.codec == TQEX_CODEC_LZ4_RAW) {
+            const uint32_t cap =
+                (desc.uncompressed_bytes == 0u)
+                    ? 0u
+                    : ((desc.max_compressed_bytes < desc.uncompressed_bytes - 1u)
+                           ? desc.max_compressed_bytes
+                           : (desc.uncompressed_bytes - 1u));
+            const int32_t st = EncodeLz4RawCore(tid, block_threads, src, desc.uncompressed_bytes,
+                                                dst, cap, s_buf, s_status, s_out_len);
+            if (tid == 0u) {
+                RecordPageResult(page_idx, st, s_out_len, out_comp_bytes, out_status, d_global_err);
+            }
+        } else if (desc.codec == TQEX_CODEC_RANS_32) {
+            const uint32_t cap =
+                (desc.uncompressed_bytes == 0u)
+                    ? 0u
+                    : ((desc.max_compressed_bytes < desc.uncompressed_bytes - 1u)
+                           ? desc.max_compressed_bytes
+                           : (desc.uncompressed_bytes - 1u));
+            const int32_t st = EncodeRans32Core(tid, block_threads, src, desc.uncompressed_bytes,
+                                                dst, cap, s_buf.rans, s_status, s_out_len);
+            if (tid == 0u) {
+                RecordPageResult(page_idx, st, s_out_len, out_comp_bytes, out_status, d_global_err);
+            }
+        } else if (desc.codec == TQEX_CODEC_LZ4_RANS) {
+            if (desc.uncompressed_bytes == 0u) {
+                if (tid == 0u) {
+                    RecordPageResult(page_idx, TQEX_CODEC_OK, 0u, out_comp_bytes, out_status,
+                                     d_global_err);
+                }
+            } else if (scratch == nullptr || desc.scratch_cap < 4u) {
+                if (tid == 0u) {
+                    RecordPageResult(page_idx, TQEX_CODEC_ERR_OUTPUT_OVERFLOW, 0u, out_comp_bytes,
+                                     out_status, d_global_err);
+                }
+            } else {
+                const uint32_t lz4_cap =
+                    (desc.scratch_cap - 4u < desc.uncompressed_bytes)
+                        ? (desc.scratch_cap - 4u)
+                        : desc.uncompressed_bytes;
+                const int32_t st1 = EncodeLz4RawCore(tid, block_threads, src,
+                                                     desc.uncompressed_bytes, scratch + 4u, lz4_cap,
+                                                     s_buf, s_status, s_out_len);
+                if (st1 != TQEX_CODEC_OK) {
+                    if (tid == 0u) {
+                        RecordPageResult(page_idx, st1, 0u, out_comp_bytes, out_status,
+                                         d_global_err);
+                    }
+                } else {
+                    const uint32_t lz4_len = s_out_len;
+                    if (tid == 0u) {
+                        DevWriteU32Le(scratch, lz4_len);
+                    }
+                    __syncthreads();
+                    const uint32_t rans_cap =
+                        (desc.max_compressed_bytes < desc.uncompressed_bytes - 1u)
+                            ? desc.max_compressed_bytes
+                            : (desc.uncompressed_bytes - 1u);
+                    const int32_t st2 = EncodeRans32Core(tid, block_threads, scratch, 4u + lz4_len,
+                                                         dst, rans_cap, s_buf.rans, s_status,
+                                                         s_out_len);
+                    if (tid == 0u) {
+                        RecordPageResult(page_idx, st2, s_out_len, out_comp_bytes, out_status,
+                                         d_global_err);
+                    }
+                }
+            }
+        } else {
+            if (tid == 0u) {
+                RecordPageResult(page_idx, TQEX_CODEC_ERR_UNSUPPORTED, 0u, out_comp_bytes,
+                                 out_status, d_global_err);
             }
         }
         __syncthreads();
@@ -977,7 +2022,10 @@ extern "C" uint32_t tqex_gpu_codec_probe_v1(void) {
         return static_cast<uint32_t>(TQEX_CODEC_CAP_NONE);
     }
     uint32_t caps = static_cast<uint32_t>(TQEX_CODEC_CAP_SNAPPY) |
-                    static_cast<uint32_t>(TQEX_CODEC_CAP_LZ4_RAW);
+                    static_cast<uint32_t>(TQEX_CODEC_CAP_LZ4_RAW) |
+                    static_cast<uint32_t>(TQEX_CODEC_CAP_RANS_32) |
+                    static_cast<uint32_t>(TQEX_CODEC_CAP_LZ4_RANS) |
+                    static_cast<uint32_t>(TQEX_CODEC_CAP_COMPRESS);
     const auto &nvcomp = NvcompDispatch::Instance();
     if (nvcomp.has_zstd) {
         caps |= static_cast<uint32_t>(TQEX_CODEC_CAP_ZSTD);
@@ -1063,7 +2111,8 @@ extern "C" int32_t tqex_gpu_decompress_batch_v1(const TqexGpuCodecPageDesc *page
         sum_exp_bytes += exp_len;
 
         if (p.codec == TQEX_CODEC_NONE || p.codec == TQEX_CODEC_SNAPPY ||
-            p.codec == TQEX_CODEC_LZ4_RAW) {
+            p.codec == TQEX_CODEC_LZ4_RAW || p.codec == TQEX_CODEC_RANS_32 ||
+            p.codec == TQEX_CODEC_LZ4_RANS) {
             ++portable_work_pages;
         } else if (p.codec == TQEX_CODEC_ZSTD && nvcomp.has_zstd) {
             zstd_indices.push_back(i);
@@ -1168,8 +2217,28 @@ extern "C" int32_t tqex_gpu_decompress_batch_v1(const TqexGpuCodecPageDesc *page
         d_dst_base = d_dst_stage;
     }
 
+    uint64_t total_scratch_bytes = 0u;
+    for (uint32_t i = 0u; i < num_pages; ++i) {
+        if (pages[i].codec == TQEX_CODEC_LZ4_RANS && pages[i].expected_uncompressed_bytes > 0u) {
+            const uint64_t exp = static_cast<uint64_t>(pages[i].expected_uncompressed_bytes);
+            const uint64_t need = AlignUp64(static_cast<size_t>(exp + (exp / 255u) + 32u));
+            if (need > UINT64_MAX - total_scratch_bytes) {
+                return TQEX_CODEC_ERR_INVALID_ARG;
+            }
+            total_scratch_bytes += need;
+        }
+    }
+
+    uint8_t *d_scratch_base = nullptr;
+    if (total_scratch_bytes > 0u) {
+        if (!lease.EnsureScratchStage(static_cast<size_t>(total_scratch_bytes), &d_scratch_base)) {
+            return TQEX_CODEC_ERR_DEVICE;
+        }
+    }
+
     uint64_t compact_src_cursor = 0u;
     uint64_t compact_dst_cursor = 0u;
+    uint64_t scratch_cursor = 0u;
     for (uint32_t i = 0u; i < num_pages; ++i) {
         const TqexGpuCodecPageDesc &p = pages[i];
         DevicePageDesc dp{};
@@ -1177,6 +2246,15 @@ extern "C" int32_t tqex_gpu_decompress_batch_v1(const TqexGpuCodecPageDesc *page
         dp.expected_uncompressed_bytes = p.expected_uncompressed_bytes;
         dp.codec = p.codec;
         dp.flags = 0u;
+        dp.scratch_offset = 0u;
+        dp.scratch_cap = 0u;
+        if (p.codec == TQEX_CODEC_LZ4_RANS && p.expected_uncompressed_bytes > 0u) {
+            const uint64_t exp = static_cast<uint64_t>(p.expected_uncompressed_bytes);
+            const uint64_t need = AlignUp64(static_cast<size_t>(exp + (exp / 255u) + 32u));
+            dp.scratch_offset = scratch_cursor;
+            dp.scratch_cap = static_cast<uint32_t>(need);
+            scratch_cursor += need;
+        }
         if ((p.codec == TQEX_CODEC_ZSTD && nvcomp.has_zstd) ||
             (p.codec == TQEX_CODEC_GZIP && nvcomp.has_gzip)) {
             dp.flags |= kDevPageSkipPortable;
@@ -1243,7 +2321,8 @@ extern "C" int32_t tqex_gpu_decompress_batch_v1(const TqexGpuCodecPageDesc *page
     if (run_portable_kernel) {
         const uint32_t grid_blocks = std::min<uint32_t>(num_pages, kMaxGridBlocks);
         DecompressBatchPortableKernel<<<grid_blocks, kCodecBlockThreads, 0, stream>>>(
-            d_dev_pages, num_pages, d_src_base, d_dst_base, d_actual, d_status, d_global_err);
+            d_dev_pages, num_pages, d_src_base, d_dst_base, d_scratch_base, d_actual, d_status,
+            d_global_err);
         if (hipGetLastError() != hipSuccess) {
             (void)hipStreamSynchronize(stream);
             (void)hipGetLastError();
@@ -1344,6 +2423,300 @@ extern "C" int32_t tqex_gpu_decompress_batch_v1(const TqexGpuCodecPageDesc *page
                         std::memcpy(dst_buf + pages[i].dst_offset,
                                     h_dst_tmp.data() + h_dev_pages[i].dst_offset, h_actual[i]);
                     }
+                }
+            }
+        }
+    }
+
+    return overall_status;
+}
+
+extern "C" int32_t tqex_gpu_compress_batch_v1(const TqexGpuCodecCompressPageDesc *pages,
+                                              uint32_t num_pages, const uint8_t *src_buf,
+                                              size_t src_total_bytes, uint8_t *dst_buf,
+                                              size_t dst_total_bytes, uint32_t io_flags,
+                                              void *stream_opaque, uint32_t *out_compressed_bytes,
+                                              int32_t *out_page_status) {
+    using namespace tqex_gpu_codec_internal;
+
+    if ((io_flags & ~kValidIoFlags) != 0u) {
+        return TQEX_CODEC_ERR_INVALID_ARG;
+    }
+    if (num_pages == 0u) {
+        return TQEX_CODEC_OK;
+    }
+    if (pages == nullptr) {
+        return TQEX_CODEC_ERR_INVALID_ARG;
+    }
+    if ((src_total_bytes > 0u && src_buf == nullptr) ||
+        (dst_total_bytes > 0u && dst_buf == nullptr)) {
+        return TQEX_CODEC_ERR_INVALID_ARG;
+    }
+
+    const uint64_t src_tot = static_cast<uint64_t>(src_total_bytes);
+    const uint64_t dst_tot = static_cast<uint64_t>(dst_total_bytes);
+
+    uint64_t min_src_off = UINT64_MAX;
+    uint64_t max_src_end = 0u;
+    uint64_t sum_src_bytes = 0u;
+    uint64_t sum_dst_cap_bytes = 0u;
+    uint64_t total_scratch_bytes = 0u;
+    uint32_t supported_pages = 0u;
+
+    for (uint32_t i = 0u; i < num_pages; ++i) {
+        const TqexGpuCodecCompressPageDesc &p = pages[i];
+        if (p.flags != 0u) {
+            return TQEX_CODEC_ERR_INVALID_ARG;
+        }
+        const uint64_t src_off = p.src_offset;
+        const uint64_t raw_len = static_cast<uint64_t>(p.uncompressed_bytes);
+        const uint64_t dst_off = p.dst_offset;
+        const uint64_t dst_cap = static_cast<uint64_t>(p.max_compressed_bytes);
+
+        if (src_off > src_tot || raw_len > src_tot - src_off) {
+            return TQEX_CODEC_ERR_INVALID_ARG;
+        }
+        if (dst_off > dst_tot || dst_cap > dst_tot - dst_off) {
+            return TQEX_CODEC_ERR_INVALID_ARG;
+        }
+        if (raw_len > 0u && src_buf == nullptr) {
+            return TQEX_CODEC_ERR_INVALID_ARG;
+        }
+        if (dst_cap > 0u && dst_buf == nullptr) {
+            return TQEX_CODEC_ERR_INVALID_ARG;
+        }
+        if (raw_len > 0u) {
+            if (src_off < min_src_off) min_src_off = src_off;
+            if (src_off + raw_len > max_src_end) max_src_end = src_off + raw_len;
+        }
+        if (raw_len > UINT64_MAX - sum_src_bytes || dst_cap > UINT64_MAX - sum_dst_cap_bytes) {
+            return TQEX_CODEC_ERR_INVALID_ARG;
+        }
+        sum_src_bytes += raw_len;
+        sum_dst_cap_bytes += dst_cap;
+
+        if (p.codec == TQEX_CODEC_NONE || p.codec == TQEX_CODEC_LZ4_RAW ||
+            p.codec == TQEX_CODEC_RANS_32 || p.codec == TQEX_CODEC_LZ4_RANS) {
+            ++supported_pages;
+            if (p.codec == TQEX_CODEC_LZ4_RANS && raw_len > 0u) {
+                const uint64_t need = AlignUp64(static_cast<size_t>(raw_len + 16u));
+                if (need > UINT64_MAX - total_scratch_bytes) {
+                    return TQEX_CODEC_ERR_INVALID_ARG;
+                }
+                total_scratch_bytes += need;
+            }
+        }
+    }
+
+    if (supported_pages == 0u) {
+        for (uint32_t i = 0u; i < num_pages; ++i) {
+            if (out_compressed_bytes) out_compressed_bytes[i] = 0u;
+            if (out_page_status) out_page_status[i] = TQEX_CODEC_ERR_UNSUPPORTED;
+        }
+        return TQEX_CODEC_ERR_UNSUPPORTED;
+    }
+
+    int dev = 0;
+    if (!EnsureActiveDevice(&dev)) {
+        return TQEX_CODEC_ERR_DEVICE;
+    }
+
+    const bool src_is_device = (io_flags & TQEX_CODEC_FLAG_SRC_DEVICE) != 0u;
+    const bool dst_is_device = (io_flags & TQEX_CODEC_FLAG_DST_DEVICE) != 0u;
+
+    std::vector<uint8_t> h_src_compact;
+
+    CodecWorkspaceLease lease;
+    if (!lease.Acquire(dev, reinterpret_cast<hipStream_t>(stream_opaque))) {
+        return TQEX_CODEC_ERR_DEVICE;
+    }
+    hipStream_t stream = lease.stream();
+
+    const size_t desc_bytes = static_cast<size_t>(num_pages) * sizeof(DeviceCompressPageDesc);
+    const size_t off_err = AlignUp64(desc_bytes);
+    const size_t off_actual = AlignUp64(off_err + sizeof(int32_t));
+    const size_t off_status =
+        AlignUp64(off_actual + static_cast<size_t>(num_pages) * sizeof(uint32_t));
+    const size_t meta_total =
+        AlignUp64(off_status + static_cast<size_t>(num_pages) * sizeof(int32_t));
+
+    uint8_t *d_meta = nullptr;
+    uint8_t *h_meta = nullptr;
+    if (!lease.EnsureMeta(meta_total, &d_meta, &h_meta)) {
+        return TQEX_CODEC_ERR_DEVICE;
+    }
+
+    auto *h_dev_pages = reinterpret_cast<DeviceCompressPageDesc *>(h_meta);
+    auto *h_global_err = reinterpret_cast<int32_t *>(h_meta + off_err);
+    auto *h_actual = reinterpret_cast<uint32_t *>(h_meta + off_actual);
+    auto *h_status = reinterpret_cast<int32_t *>(h_meta + off_status);
+    *h_global_err = 0;
+
+    const uint8_t *d_src_base = nullptr;
+    bool use_span_h2d = false;
+    size_t src_stage_bytes = 0u;
+    if (src_is_device) {
+        d_src_base = src_buf;
+    } else if (sum_src_bytes > 0u) {
+        const uint64_t src_span = max_src_end - min_src_off;
+        if (src_span <= sum_src_bytes + kSparseSrcGapThreshold) {
+            use_span_h2d = true;
+            src_stage_bytes = static_cast<size_t>(src_span);
+        } else {
+            src_stage_bytes = static_cast<size_t>(sum_src_bytes);
+            h_src_compact.resize(src_stage_bytes);
+        }
+        uint8_t *d_src_stage = nullptr;
+        if (!lease.EnsureSrcStage(src_stage_bytes, &d_src_stage)) {
+            return TQEX_CODEC_ERR_DEVICE;
+        }
+        d_src_base = d_src_stage;
+    }
+
+    uint8_t *d_dst_base = nullptr;
+    if (dst_is_device) {
+        d_dst_base = dst_buf;
+    } else if (sum_dst_cap_bytes > 0u) {
+        uint8_t *d_dst_stage = nullptr;
+        if (!lease.EnsureDstStage(static_cast<size_t>(sum_dst_cap_bytes), &d_dst_stage)) {
+            return TQEX_CODEC_ERR_DEVICE;
+        }
+        d_dst_base = d_dst_stage;
+    }
+
+    uint8_t *d_scratch_base = nullptr;
+    if (total_scratch_bytes > 0u) {
+        if (!lease.EnsureScratchStage(static_cast<size_t>(total_scratch_bytes), &d_scratch_base)) {
+            return TQEX_CODEC_ERR_DEVICE;
+        }
+    }
+
+    uint64_t compact_src_cursor = 0u;
+    uint64_t compact_dst_cursor = 0u;
+    uint64_t scratch_cursor = 0u;
+    for (uint32_t i = 0u; i < num_pages; ++i) {
+        const TqexGpuCodecCompressPageDesc &p = pages[i];
+        DeviceCompressPageDesc dp{};
+        dp.uncompressed_bytes = p.uncompressed_bytes;
+        dp.max_compressed_bytes = p.max_compressed_bytes;
+        dp.codec = p.codec;
+        dp.flags = 0u;
+        dp.scratch_offset = 0u;
+        dp.scratch_cap = 0u;
+        if (p.codec == TQEX_CODEC_LZ4_RANS && p.uncompressed_bytes > 0u) {
+            const uint64_t need =
+                AlignUp64(static_cast<size_t>(static_cast<uint64_t>(p.uncompressed_bytes) + 16u));
+            dp.scratch_offset = scratch_cursor;
+            dp.scratch_cap = static_cast<uint32_t>(need);
+            scratch_cursor += need;
+        }
+
+        if (src_is_device || p.uncompressed_bytes == 0u) {
+            dp.src_offset = src_is_device ? p.src_offset : 0u;
+        } else if (use_span_h2d) {
+            dp.src_offset = p.src_offset - min_src_off;
+        } else {
+            dp.src_offset = compact_src_cursor;
+            std::memcpy(h_src_compact.data() + compact_src_cursor, src_buf + p.src_offset,
+                        p.uncompressed_bytes);
+            compact_src_cursor += static_cast<uint64_t>(p.uncompressed_bytes);
+        }
+
+        if (dst_is_device) {
+            dp.dst_offset = p.dst_offset;
+        } else {
+            dp.dst_offset = compact_dst_cursor;
+            compact_dst_cursor += static_cast<uint64_t>(p.max_compressed_bytes);
+        }
+
+        h_dev_pages[i] = dp;
+    }
+
+    if (!src_is_device && src_stage_bytes > 0u) {
+        const uint8_t *h_src_ptr =
+            use_span_h2d ? (src_buf + min_src_off) : h_src_compact.data();
+        if (hipMemcpyAsync(const_cast<uint8_t *>(d_src_base), h_src_ptr, src_stage_bytes,
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return TQEX_CODEC_ERR_DEVICE;
+        }
+        lease.MarkStreamDirty();
+    }
+
+    const size_t h2d_meta_bytes = off_err + sizeof(int32_t);
+    if (hipMemcpyAsync(d_meta, h_meta, h2d_meta_bytes, hipMemcpyHostToDevice, stream) !=
+        hipSuccess) {
+        (void)hipGetLastError();
+        return TQEX_CODEC_ERR_DEVICE;
+    }
+    lease.MarkStreamDirty();
+
+    auto *d_dev_pages = reinterpret_cast<const DeviceCompressPageDesc *>(d_meta);
+    auto *d_global_err = reinterpret_cast<int32_t *>(d_meta + off_err);
+    auto *d_actual = reinterpret_cast<uint32_t *>(d_meta + off_actual);
+    auto *d_status = reinterpret_cast<int32_t *>(d_meta + off_status);
+
+    const uint32_t grid_blocks = std::min<uint32_t>(num_pages, kMaxGridBlocks);
+    CompressBatchPortableKernel<<<grid_blocks, kCodecBlockThreads, 0, stream>>>(
+        d_dev_pages, num_pages, d_src_base, d_dst_base, d_scratch_base, d_actual, d_status,
+        d_global_err);
+    if (hipGetLastError() != hipSuccess) {
+        (void)hipStreamSynchronize(stream);
+        (void)hipGetLastError();
+        lease.ClearStreamDirty();
+        return TQEX_CODEC_ERR_DEVICE;
+    }
+    if (hipMemcpyAsync(h_meta + off_err, d_meta + off_err, meta_total - off_err,
+                       hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        (void)hipGetLastError();
+        lease.ClearStreamDirty();
+        return TQEX_CODEC_ERR_DEVICE;
+    }
+    lease.ClearStreamDirty();
+
+    int32_t overall_status = TQEX_CODEC_OK;
+    bool any_ok_nonempty = false;
+    for (uint32_t i = 0u; i < num_pages; ++i) {
+        if (h_status[i] != TQEX_CODEC_OK) {
+            if (overall_status == TQEX_CODEC_OK) {
+                overall_status = h_status[i];
+            }
+        } else if (h_actual[i] > 0u) {
+            any_ok_nonempty = true;
+        }
+        if (out_compressed_bytes) {
+            out_compressed_bytes[i] = h_actual[i];
+        }
+        if (out_page_status) {
+            out_page_status[i] = h_status[i];
+        }
+    }
+    if (overall_status == TQEX_CODEC_OK && *h_global_err != 0) {
+        overall_status = *h_global_err;
+    }
+
+    if (!dst_is_device && any_ok_nonempty && sum_dst_cap_bytes > 0u) {
+        if (num_pages == 1u && h_status[0] == TQEX_CODEC_OK) {
+            if (hipMemcpyAsync(dst_buf + pages[0].dst_offset, d_dst_base,
+                               static_cast<size_t>(h_actual[0]), hipMemcpyDeviceToHost,
+                               stream) != hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess) {
+                (void)hipGetLastError();
+                return TQEX_CODEC_ERR_DEVICE;
+            }
+        } else {
+            std::vector<uint8_t> h_dst_tmp(static_cast<size_t>(sum_dst_cap_bytes));
+            if (hipMemcpyAsync(h_dst_tmp.data(), d_dst_base, static_cast<size_t>(sum_dst_cap_bytes),
+                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess) {
+                (void)hipGetLastError();
+                return TQEX_CODEC_ERR_DEVICE;
+            }
+            for (uint32_t i = 0u; i < num_pages; ++i) {
+                if (h_status[i] == TQEX_CODEC_OK && h_actual[i] > 0u) {
+                    std::memcpy(dst_buf + pages[i].dst_offset,
+                                h_dst_tmp.data() + h_dev_pages[i].dst_offset, h_actual[i]);
                 }
             }
         }

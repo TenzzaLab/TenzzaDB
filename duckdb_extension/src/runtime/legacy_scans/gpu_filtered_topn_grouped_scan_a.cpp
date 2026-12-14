@@ -50,7 +50,7 @@ bool TryGpuPointSelect(ExecutionContext &ctx, const NativePlan &plan,
     auto &dt = table_entry.Cast<DuckTableEntry>();
     if (!TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) return false;
 
-    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    const uint64_t total_rows = TqexGetTableTotalRows(ctx.client, dt);
     if (!total_rows || total_rows > (1ULL << 30)) return false;
 
     GpuFiltTopNPredSet pset;
@@ -113,7 +113,7 @@ bool TryGpuPointSelect(ExecutionContext &ctx, const NativePlan &plan,
         GpuFiltTopNShouldUseSparse(pr.pruned_rgs, pr.surviving.size(), pr.total_rgs,
                                    pr.surviving_rows, pr.total_rows) &&
         store->res_sparse_filtered_topn != nullptr) {
-        if (EnsureGpuSparseRgFixed(ctx.client, *rg_view.Collection(), th, total_rows, filter_si,
+        if (EnsureGpuSparseRgFixed(ctx.client, rg_view, th, total_rows, filter_si,
                                    scan.output_types[pred.scan_slot], pr.surviving, store)) {
             static const uint32_t kSparsePointWindow = 1024u;
             tqex_gpu_store::ResFilteredTopNSpec sp_spec;
@@ -188,16 +188,28 @@ bool TryGpuPointSelect(ExecutionContext &ctx, const NativePlan &plan,
         storage_cols.push_back(
             ResolveLateFetchStorageIndex(dt, scan.column_ids[plan.filtered_output_sources[c]]));
     }
-    Vector rowid_vec(LogicalType::ROW_TYPE, match_cnt);
-    row_t *rdata = FlatVector::GetData<row_t>(rowid_vec);
-    for (uint32_t i = 0u; i < match_cnt; ++i) rdata[i] = static_cast<row_t>(row_ids[i]);
-    auto &tx = DuckTransaction::Get(ctx.client, dt.catalog);
-    ColumnFetchState fetch_state;
     DataChunk fetched;
     fetched.Initialize(ctx.client, plan.types);
-    dt.GetStorage().Fetch(tx, fetched, storage_cols, rowid_vec, match_cnt, fetch_state);
-    if (fetched.size() != match_cnt) {
-        throw InternalException("resident GPU point select rowid was not visible in query transaction");
+    if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx.client, dt)) {
+        std::vector<uint32_t> match_rids(row_ids.begin(), row_ids.begin() + match_cnt);
+        std::vector<uint32_t> col_ids(storage_cols.size());
+        for (size_t c = 0; c < storage_cols.size(); ++c) {
+            col_ids[c] = static_cast<uint32_t>(storage_cols[c].GetPrimaryIndex());
+        }
+        std::string err;
+        if (!tz->FetchRowsByIds(match_rids, col_ids, fetched, err) || fetched.size() != match_cnt) {
+            throw InternalException("resident GPU point select tzdb fetch failed: %s", err.c_str());
+        }
+    } else {
+        Vector rowid_vec(LogicalType::ROW_TYPE, match_cnt);
+        row_t *rdata = FlatVector::GetData<row_t>(rowid_vec);
+        for (uint32_t i = 0u; i < match_cnt; ++i) rdata[i] = static_cast<row_t>(row_ids[i]);
+        auto &tx = DuckTransaction::Get(ctx.client, dt.catalog);
+        ColumnFetchState fetch_state;
+        dt.GetStorage().Fetch(tx, fetched, storage_cols, rowid_vec, match_cnt, fetch_state);
+        if (fetched.size() != match_cnt) {
+            throw InternalException("resident GPU point select rowid was not visible in query transaction");
+        }
     }
     for (idx_t col = 0; col < fetched.ColumnCount(); ++col) {
         VectorOperations::Copy(fetched.data[col], out.data[col], match_cnt, 0, 0);
@@ -243,7 +255,7 @@ bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
     auto &dt = table_entry.Cast<DuckTableEntry>();
     if (!TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) return false;
 
-    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    const uint64_t total_rows = TqexGetTableTotalRows(ctx.client, dt);
     if (!total_rows || total_rows > (1ULL << 30)) return false;
 
     // Validate ORDER BY keys (1..2 keys, NULLS LAST, fixed or binary VARCHAR)
@@ -374,7 +386,7 @@ bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
         uint32_t total_pruned = pr.pruned_rgs;
         if (pset.has_nonempty_str && !pr.surviving.empty()) {
             uint32_t ne_pruned = 0u;
-            GpuFiltTopNPruneByStringStats(*rg_view.Collection(), ne_si.GetPrimaryIndex(),
+            GpuFiltTopNPruneByStringStats(rg_view, ne_si.GetPrimaryIndex(),
                                           true, 0u, false, pr.surviving, pr.surviving_rows,
                                           ne_pruned);
             total_pruned += ne_pruned;
@@ -383,7 +395,7 @@ bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
             uint32_t lk_pruned = 0u;
             const uint32_t min_len =
                 (pset.like_negate == 0) ? static_cast<uint32_t>(pset.like_lit.size()) : 0u;
-            GpuFiltTopNPruneByStringStats(*rg_view.Collection(), like_si.GetPrimaryIndex(),
+            GpuFiltTopNPruneByStringStats(rg_view, like_si.GetPrimaryIndex(),
                                           false, min_len, pset.like_negate != 0, pr.surviving,
                                           pr.surviving_rows, lk_pruned);
             total_pruned += lk_pruned;
@@ -457,7 +469,6 @@ bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
     // Ensures at least one anchor column is present in sparse_rgs so ResolveRgBounds succeeds.
     auto load_sparse_topn_slice = [&](const std::vector<tqex::RowGroupInfo> &rg_slice,
                                       bool load_emit_str) -> bool {
-        RowGroupCollection &coll = *rg_view.Collection();
         std::unordered_set<uint32_t> loaded_fixed;
         std::unordered_set<uint32_t> loaded_str;
         bool uploaded_any_sparse = false;
@@ -470,7 +481,8 @@ bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
             if (!force_sparse && GpuFiltTopNIsFullFixedResident(store, th, total_rows, cidx)) {
                 return true;
             }
-            if (!EnsureGpuSparseRgFixed(ctx.client, coll, th, total_rows, si, lt, rg_slice, store)) {
+            if (!EnsureGpuSparseRgFixed(ctx.client, rg_view, th, total_rows, si, lt, rg_slice,
+                                        store)) {
                 return false;
             }
             uploaded_any_sparse = true;
@@ -484,7 +496,8 @@ bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
             if (!force_sparse && GpuFiltTopNIsFullStrResident(store, th, total_rows, cidx)) {
                 return true;
             }
-            if (!EnsureGpuSparseRgVarchar(ctx.client, coll, th, total_rows, si, rg_slice, store)) {
+            if (!EnsureGpuSparseRgVarchar(ctx.client, rg_view, th, total_rows, si, rg_slice,
+                                          store)) {
                 return false;
             }
             uploaded_any_sparse = true;
@@ -509,12 +522,12 @@ bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
 
         if (!uploaded_any_sparse) {
             if (spec.order_is_str[0]) {
-                if (!EnsureGpuSparseRgVarchar(ctx.client, coll, th, total_rows, ord_si[0],
+                if (!EnsureGpuSparseRgVarchar(ctx.client, rg_view, th, total_rows, ord_si[0],
                                               rg_slice, store)) {
                     return false;
                 }
             } else {
-                if (!EnsureGpuSparseRgFixed(ctx.client, coll, th, total_rows, ord_si[0],
+                if (!EnsureGpuSparseRgFixed(ctx.client, rg_view, th, total_rows, ord_si[0],
                                             plan.ordered_sort_keys[0].type, rg_slice, store)) {
                     return false;
                 }
@@ -528,8 +541,8 @@ bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
         store->res_sparse_filtered_topn != nullptr) {
         const bool ord0_desc = (plan.ordered_sort_keys[0].order_type != 0);
         const bool ord0_nulls_first = (plan.ordered_sort_keys[0].null_order != 0);
-        if (tqex::RowGroupPruner::OrderRowGroupsForTopK(
-                *rg_view.Collection(), ord_si[0].GetPrimaryIndex(),
+        if (tqex::RowGroupPruner::OrderRowGroupsForTopKView(
+                rg_view, ord_si[0].GetPrimaryIndex(),
                 plan.ordered_sort_keys[0].type, ord0_desc, ord0_nulls_first, pr.surviving)) {
             std::vector<tqex::RowGroupInfo> carry_rgs;
             std::vector<tqex::RowGroupInfo> active_rgs;
@@ -850,18 +863,33 @@ bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
         storage_cols.push_back(
             ResolveLateFetchStorageIndex(dt, scan.column_ids[plan.ordered_output_sources[c]]));
     }
-    Vector rowid_vec(LogicalType::ROW_TYPE, out_n);
-    row_t *rdata = FlatVector::GetData<row_t>(rowid_vec);
-    for (idx_t i = 0; i < out_n; ++i) {
-        rdata[i] = static_cast<row_t>(row_ids[static_cast<size_t>(begin + i)]);
-    }
-    auto &tx = DuckTransaction::Get(ctx.client, dt.catalog);
-    ColumnFetchState fetch_state;
     DataChunk fetched;
     fetched.Initialize(ctx.client, plan.types);
-    dt.GetStorage().Fetch(tx, fetched, storage_cols, rowid_vec, out_n, fetch_state);
-    if (fetched.size() != out_n) {
-        throw InternalException("resident GPU Top-N rowid was not visible in query transaction");
+    if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx.client, dt)) {
+        std::vector<uint32_t> slice_rids(static_cast<size_t>(out_n));
+        for (idx_t i = 0; i < out_n; ++i) {
+            slice_rids[static_cast<size_t>(i)] = row_ids[static_cast<size_t>(begin + i)];
+        }
+        std::vector<uint32_t> col_ids(storage_cols.size());
+        for (size_t c = 0; c < storage_cols.size(); ++c) {
+            col_ids[c] = static_cast<uint32_t>(storage_cols[c].GetPrimaryIndex());
+        }
+        std::string err;
+        if (!tz->FetchRowsByIds(slice_rids, col_ids, fetched, err) || fetched.size() != out_n) {
+            throw InternalException("resident GPU Top-N tzdb fetch failed: %s", err.c_str());
+        }
+    } else {
+        Vector rowid_vec(LogicalType::ROW_TYPE, out_n);
+        row_t *rdata = FlatVector::GetData<row_t>(rowid_vec);
+        for (idx_t i = 0; i < out_n; ++i) {
+            rdata[i] = static_cast<row_t>(row_ids[static_cast<size_t>(begin + i)]);
+        }
+        auto &tx = DuckTransaction::Get(ctx.client, dt.catalog);
+        ColumnFetchState fetch_state;
+        dt.GetStorage().Fetch(tx, fetched, storage_cols, rowid_vec, out_n, fetch_state);
+        if (fetched.size() != out_n) {
+            throw InternalException("resident GPU Top-N rowid was not visible in query transaction");
+        }
     }
     for (idx_t col = 0; col < fetched.ColumnCount(); ++col) {
         VectorOperations::Copy(fetched.data[col], out.data[col], out_n, 0, 0);

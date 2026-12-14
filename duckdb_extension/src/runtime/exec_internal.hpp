@@ -5,6 +5,7 @@
 #include "tqex/physical_tqex_execution.hpp"
 #include "runtime/exec_shared_types.hpp"
 #include "runtime/legacy_scans/legacy_scan_decl.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 #include "tqex_compact_case_key.hpp"
 
 #include "tqex/native_aggregate_backend.hpp"
@@ -658,7 +659,7 @@ private:
         if (!global_state.filtered_scan_pruned_empty &&
             !global_state.fast_min_max_from_storage &&
             NeedsPrimaryScanInitialization(plan.kind, global_state.resident_cache_hit)) {
-            auto &scan = *plan.scan;
+            const auto &scan = global_state.EffectivePrimaryScan(*plan.scan);
             if (scan.function.init_local) {
                 TableFunctionInitInput input(scan.bind_data.get(), scan.column_ids,
                                              scan.projection_ids, global_state.window_scan_filters ? global_state.window_scan_filters.get() : scan.table_filters.get());

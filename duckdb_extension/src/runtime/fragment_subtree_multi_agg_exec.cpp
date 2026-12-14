@@ -4,6 +4,7 @@
 // Schema-agnostic, strict -std=c++11, zero LibTorch dependency.
 #include "runtime/fragment_subtree_multi_agg_internal.hpp"
 #include "runtime/table_cache_invalidation.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 
 #include "tqex_execution_mode.hpp"
 #include "tqex_optimizer_hook.hpp"
@@ -170,7 +171,7 @@ bool EnsureSubtreeColumnsLoaded(ClientContext &ctx, DuckTableEntry &dt,
     if (!store || !IsReadOnlyCheckpointedTableForSubtree(ctx, dt)) {
         return false;
     }
-    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    const uint64_t total_rows = TqexGetTableTotalRows(ctx, dt);
     if (!total_rows || total_rows > (1ULL << 30)) {
         return false;
     }
@@ -224,6 +225,150 @@ bool EnsureSubtreeColumnsLoaded(ClientContext &ctx, DuckTableEntry &dt,
     }
 
     vector<SubtreeMultiAggColRef> fallback_cols;
+    std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt);
+    if (tz) {
+        if (!store->upload_tzdb_fixed_col || tz->total_rows() != total_rows) {
+            return false;
+        }
+        const uint32_t num_rgs = tz->rg_count();
+        if (num_rgs == 0u) {
+            return false;
+        }
+        const size_t nload = to_load.size();
+        std::atomic<size_t> next_col(0u);
+        std::atomic<bool> failed(false);
+        const size_t comp_workers = std::min<size_t>(4u, nload);
+        tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
+        auto tz_worker_fn = [&]() {
+            tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
+            for (;;) {
+                if (failed.load(std::memory_order_relaxed)) return;
+                const size_t idx = next_col.fetch_add(1u, std::memory_order_relaxed);
+                if (idx >= nload) return;
+                try {
+                    const SubtreeMultiAggColRef &col = to_load[idx];
+                    const uint32_t cidx = col.storage_oid;
+                    if (cidx >= tz->num_cols()) {
+                        failed.store(true, std::memory_order_release);
+                        return;
+                    }
+                    const TzdbColSchema &sc = tz->col_schema(cidx);
+                    if (sc.logical_type == TZDB_TYPE_VARCHAR || sc.type_width == 0u ||
+                        sc.type_width > 8u) {
+                        failed.store(true, std::memory_order_release);
+                        return;
+                    }
+                    std::vector<TzdbFixedDecodeChunkDesc> descs(num_rgs);
+                    bool any_null = false;
+                    for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
+                        const TzdbChunkDesc &cd = tz->chunk(cidx, rg);
+                        TzdbFixedDecodeChunkDesc &d = descs[rg];
+                        std::memset(&d, 0, sizeof(d));
+                        d.src_offset = 0ULL;
+                        d.dst_row_offset = cd.row_start;
+                        d.row_count = cd.row_count;
+                        d.compressed_bytes = cd.compressed_bytes;
+                        d.uncompressed_bytes = cd.uncompressed_bytes;
+                        d.elem_bytes = sc.type_width;
+                        d.inner_codec = cd.inner_codec;
+                        d.outer_codec = cd.outer_codec;
+                        d.validity_mode = cd.validity_mode;
+                        if (cd.zone_map.has_min_max != 0u && cd.zone_map.is_floating == 0u &&
+                            cd.validity_mode != TZDB_VAL_ALL_NULL) {
+                            const bool u64_ovf =
+                                (cd.zone_map.is_unsigned != 0u && sc.type_width == 8u &&
+                                 (static_cast<uint64_t>(cd.zone_map.max_i64) >> 63u) != 0ULL);
+                            if (!u64_ovf && cd.zone_map.min_i64 <= cd.zone_map.max_i64) {
+                                d.has_minmax = 1u;
+                                d.min_val = cd.zone_map.min_i64;
+                                d.max_val = cd.zone_map.max_i64;
+                            }
+                        }
+                        if (cd.validity_mode != TZDB_VAL_ALL_VALID) any_null = true;
+                    }
+                    const ColKey key = {th, total_rows, cidx, 0u};
+                    int up_rc = -1;
+                    if (store->upload_tzdb_fixed_stream) {
+                        struct SubWaveCtx {
+                            const TzdbTableHandle *tz;
+                            uint32_t cidx;
+                        } wctx{tz.get(), cidx};
+                        auto cb = [](void *pctx, uint32_t rb, uint32_t re, uint8_t *dst_p,
+                                     size_t cap, TzdbFixedDecodeChunkDesc *wdescs,
+                                     size_t *out_written) -> int {
+                            auto *wc = static_cast<SubWaveCtx *>(pctx);
+                            std::vector<uint64_t> offs;
+                            std::vector<uint8_t> codecs;
+                            std::vector<uint32_t> cbytes;
+                            std::string lerr;
+                            size_t wr = 0u;
+                            if (!wc->tz->ReadColumnWaveIntoPinned(wc->cidx, rb, re, dst_p, cap,
+                                                                  offs, codecs, cbytes, wr, lerr)) {
+                                return -1;
+                            }
+                            const uint32_t wn = re - rb;
+                            for (uint32_t k = 0u; k < wn; ++k) {
+                                wdescs[k].src_offset = offs[k];
+                                wdescs[k].outer_codec = codecs[k];
+                                wdescs[k].compressed_bytes = cbytes[k];
+                            }
+                            if (out_written) *out_written = wr;
+                            return 0;
+                        };
+                        up_rc = store->upload_tzdb_fixed_stream(
+                            key, descs.data(), num_rgs, total_rows, any_null ? 1 : 0,
+                            static_cast<int32_t>(sc.logical_type), cb, &wctx);
+                    } else {
+                        std::vector<uint8_t> raw_buf;
+                        std::vector<uint64_t> chunk_offs;
+                        std::vector<uint8_t> chunk_codecs;
+                        std::vector<uint32_t> chunk_cbytes;
+                        std::string err;
+                        if (!tz->ReadColumnChunksForGpu(cidx, nullptr, 0u, raw_buf, chunk_offs,
+                                                        chunk_codecs, chunk_cbytes, err) ||
+                            chunk_offs.size() != static_cast<size_t>(num_rgs)) {
+                            failed.store(true, std::memory_order_release);
+                            return;
+                        }
+                        for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
+                            descs[rg].src_offset = chunk_offs[rg];
+                            descs[rg].outer_codec = chunk_codecs[rg];
+                            descs[rg].compressed_bytes = chunk_cbytes[rg];
+                        }
+                        up_rc = store->upload_tzdb_fixed_col(
+                            key, descs.data(), num_rgs,
+                            raw_buf.empty() ? nullptr : raw_buf.data(), raw_buf.size(), total_rows,
+                            any_null ? 1 : 0, static_cast<int32_t>(sc.logical_type));
+                    }
+                    if (up_rc != 0) {
+                        failed.store(true, std::memory_order_release);
+                        return;
+                    }
+                    tqex::SetStorageBackend("tzdb");
+                    tqex::SetStorageIoTransport(tqex::IoTransportKindToName(tz->transport_kind()));
+                    tqex::SetStorageColLayout(COL_FIXED_COMP);
+                    tqex::AddStorageCompressedSegsLoaded(static_cast<int64_t>(num_rgs));
+                } catch (...) {
+                    failed.store(true, std::memory_order_release);
+                    return;
+                }
+            }
+        };
+        if (comp_workers <= 1u) {
+            tz_worker_fn();
+        } else {
+            vector<std::thread> comp_threads;
+            comp_threads.reserve(comp_workers - 1u);
+            for (size_t w = 1u; w < comp_workers; ++w) {
+                comp_threads.emplace_back(tz_worker_fn);
+            }
+            tz_worker_fn();
+            for (size_t w = 0u; w < comp_threads.size(); ++w) {
+                comp_threads[w].join();
+            }
+        }
+        return !failed.load(std::memory_order_acquire);
+    }
 #ifdef TQEX_PACKED_VARCHAR_130
     if (store->upload_fixed_comp && tqex::IsReadOnlyCheckpointedTableForSegments(ctx, dt)) {
         const size_t nload = to_load.size();
@@ -742,9 +887,20 @@ void ExecuteCpuFallbackScan(ClientContext &ctx, DuckTableEntry &dt,
         scan_types.push_back(c0.GetType());
     }
 
-    auto &tx = DuckTransaction::Get(ctx, dt.catalog);
+    std::shared_ptr<TzdbTableHandle> tz_cpu = FindTzdbForDuckTable(ctx, dt);
     TableScanState scan_state;
-    dt.GetStorage().InitializeScan(ctx, tx, scan_state, scan_cols, nullptr);
+    auto &tx = DuckTransaction::Get(ctx, dt.catalog);
+    if (!tz_cpu) {
+        dt.GetStorage().InitializeScan(ctx, tx, scan_state, scan_cols, nullptr);
+    }
+    uint32_t tz_rg_cur = 0u;
+    uint32_t tz_row_in_rg = 0u;
+    uint32_t tz_rg_rows = 0u;
+    struct TzCpuColBuf {
+        std::vector<uint8_t> vals;
+        std::vector<uint64_t> valid_bits;
+    };
+    std::vector<TzCpuColBuf> tz_col_bufs(tz_cpu ? scan_cols.size() : 0u);
 
     DataChunk chunk;
     chunk.Initialize(ctx, scan_types);
@@ -782,7 +938,59 @@ void ExecuteCpuFallbackScan(ClientContext &ctx, DuckTableEntry &dt,
     vector<UnifiedVectorFormat> fmts(scan_cols.size());
     for (;;) {
         chunk.Reset();
-        dt.GetStorage().Scan(tx, chunk, scan_state);
+        if (tz_cpu) {
+            while (tz_row_in_rg >= tz_rg_rows) {
+                if (tz_rg_cur >= tz_cpu->rg_count()) {
+                    break;
+                }
+                const uint32_t rg = tz_rg_cur++;
+                tz_rg_rows = tz_cpu->row_count(rg);
+                tz_row_in_rg = 0u;
+                if (tz_rg_rows == 0u) {
+                    continue;
+                }
+                for (idx_t c = 0; c < scan_cols.size(); ++c) {
+                    const uint32_t cidx = static_cast<uint32_t>(scan_cols[c].GetPrimaryIndex());
+                    const TzdbColSchema &sc = tz_cpu->col_schema(cidx);
+                    const TzdbChunkDesc &cd = tz_cpu->chunk(cidx, rg);
+                    std::vector<uint8_t> comp_buf;
+                    std::vector<uint64_t> comp_offs;
+                    std::string err;
+                    if (!tz_cpu->ReadColumnChunks(cidx, &rg, 1u, comp_buf, comp_offs, err)) {
+                        throw IOException("subtree cpu fallback tzdb read failed: %s", err.c_str());
+                    }
+                    tz_col_bufs[c].vals.resize(static_cast<size_t>(cd.row_count) * sc.type_width);
+                    tz_col_bufs[c].valid_bits.assign((cd.row_count + 63u) / 64u, 0ULL);
+                    const uint8_t *src =
+                        (cd.compressed_bytes > 0u) ? (comp_buf.data() + comp_offs[0]) : nullptr;
+                    if (!DecodeTzdbFixedChunkCpu(
+                            cd, sc, src, tz_col_bufs[c].vals.data(),
+                            tz_col_bufs[c].valid_bits.empty() ? nullptr
+                                                              : tz_col_bufs[c].valid_bits.data(),
+                            err)) {
+                        throw InvalidInputException("subtree cpu fallback tzdb decode failed: %s",
+                                                    err.c_str());
+                    }
+                }
+            }
+            if (tz_row_in_rg >= tz_rg_rows) {
+                break;
+            }
+            const idx_t emit_n = static_cast<idx_t>(
+                std::min<uint32_t>(tz_rg_rows - tz_row_in_rg,
+                                   static_cast<uint32_t>(STANDARD_VECTOR_SIZE)));
+            for (idx_t c = 0; c < scan_cols.size(); ++c) {
+                const uint32_t cidx = static_cast<uint32_t>(scan_cols[c].GetPrimaryIndex());
+                WriteTzdbFixedSliceToVector(
+                    tz_cpu->col_schema(cidx), tz_col_bufs[c].vals.data(),
+                    tz_col_bufs[c].valid_bits.empty() ? nullptr : tz_col_bufs[c].valid_bits.data(),
+                    tz_row_in_rg, emit_n, chunk.data[c]);
+            }
+            tz_row_in_rg += static_cast<uint32_t>(emit_n);
+            chunk.SetCardinality(emit_n);
+        } else {
+            dt.GetStorage().Scan(tx, chunk, scan_state);
+        }
         const idx_t n = chunk.size();
         if (n == 0) {
             break;
@@ -1136,7 +1344,7 @@ bool ExecuteGpuSubtree(ClientContext &ctx, DuckTableEntry &dt,
     if (!store) {
         return false;
     }
-    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    const uint64_t total_rows = TqexGetTableTotalRows(ctx, dt);
     if (total_rows == 0ULL || total_rows != spec.expected_row_count) {
         return false;
     }

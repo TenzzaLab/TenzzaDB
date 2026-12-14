@@ -3,6 +3,7 @@
 // WHOLE_QUERY_ROOT / LEAF_SOURCE / STREAMING_OPERATOR lowering, and NativePlan bridge.
 // Strict -std=c++11.
 #include "planner/fragment_pushdown.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 
 #include "planner/fragment_tpch_ops.hpp"
 #include "runtime/exec_agg_join_sort_tcr.hpp"
@@ -216,7 +217,7 @@ bool IsPureLeafScanSubtree(const LogicalOperator &op) {
 uint64_t EstimateLeafBaseRows(ClientContext &context, LogicalGet &get) {
     auto table = get.GetTable();
     if (table && table->IsDuckTable()) {
-        return static_cast<uint64_t>(table->Cast<DuckTableEntry>().GetStorage().GetTotalRows());
+        return TqexGetTableTotalRows(context, table->Cast<DuckTableEntry>());
     }
     if (get.has_estimated_cardinality) {
         return static_cast<uint64_t>(get.estimated_cardinality);

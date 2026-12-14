@@ -86,7 +86,7 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p,
         return false;
     auto &scan = *p.scan;
     auto &bind = scan.bind_data->Cast<TableScanBindData>();
-    if (!bind.table.IsDuckTable() || bind.table.GetStorage().GetTotalRows() > (1ULL << 27))
+    if (!bind.table.IsDuckTable() || TqexGetTableTotalRows(ctx.client, bind.table) > (1ULL << 27))
         return false;
     const bool byte_length = p.string_transforms[0].kind == TQEX_STRING_TRANSFORM_BYTE_LENGTH;
 #ifdef TQEX_PACKED_VARCHAR_130
@@ -102,7 +102,7 @@ bool TryFusedLengths(ExecutionContext &ctx, const NativePlan &p,
         if (filters_ok) {
             auto &dt = bind.table.Cast<DuckTableEntry>();
             const auto *store = p.aggregate_backend.Metadata()->GpuColumnStoreAPI();
-            const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+            const uint64_t total_rows = TqexGetTableTotalRows(ctx.client, dt);
             const unsigned win = static_cast<unsigned>(p.grouped_limit + p.grouped_offset);
             const bool has_len_avg_op =
                 store && (store->res_fixed_len_avg_topn_v2 != nullptr ||

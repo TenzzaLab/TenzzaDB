@@ -3,6 +3,7 @@
 #pragma once
 
 #include "tqex/native_plan.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "tqex/native_aggregate_backend.hpp"
 

@@ -7,6 +7,8 @@
 #include "runtime/kernel_registry.hpp"
 #include "runtime/physical_gpu_fragment.hpp"
 #include "runtime/table_cache_invalidation.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
+#include "storage/tzdb_table_function.hpp"
 #include "tqex_execution_mode.hpp"
 #include "tqex/physical_tqex_execution.hpp"
 #include "tqex/resident_column_page_cache.hpp"
@@ -25,6 +27,7 @@
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/execution/operator/projection/physical_projection.hpp"
 #include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/execution/operator/helper/physical_execute.hpp"
 #include "duckdb/execution/operator/helper/physical_prepare.hpp"
@@ -62,8 +65,13 @@ namespace {
 constexpr const char *TQEX_STATE_KEY = "tqex_optimizer_hook";
 constexpr const char *TQEX_STATUS_FUNCTION = "tqex_hook_status";
 constexpr const char *TQEX_STORAGE_STATS_FUNCTION = "tqex_storage_stats";
+constexpr const char *TQEX_WARMUP_RUNTIME_FUNCTION = "tqex_warmup_runtime";
 constexpr const char *TENZZA_PIN_FUNCTION = "tenzza_pin";
 constexpr const char *TENZZA_UNPIN_FUNCTION = "tenzza_unpin";
+constexpr const char *TQEX_WRITE_TZDB_FUNCTION = "tqex_write_tzdb";
+constexpr const char *TQEX_APPEND_TZDB_FUNCTION = "tqex_append_tzdb";
+constexpr const char *TQEX_TZDB_INFO_FUNCTION = "tqex_tzdb_info";
+constexpr const char *TQEX_SCAN_TZDB_FUNCTION = "tqex_scan_tzdb";
 
 string NativePlanKindDefaultOperatorFamily(NativePlanKind kind) {
     switch (kind) {
@@ -1265,6 +1273,22 @@ void MarkOptimizerDerivedJoinRangeFilters(LogicalOperator &plan,
     visit(plan);
 }
 
+bool ExpressionContainsStatusFunction(const Expression &expr) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+        const auto &fn = expr.Cast<BoundFunctionExpression>();
+        if (fn.function.name == TQEX_WARMUP_RUNTIME_FUNCTION) {
+            return true;
+        }
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!found && ExpressionContainsStatusFunction(child)) {
+            found = true;
+        }
+    });
+    return found;
+}
+
 bool PlanContainsStatusFunction(const LogicalOperator &op) {
     if (op.type == LogicalOperatorType::LOGICAL_EXECUTE) {
         auto &execute = op.Cast<LogicalExecute>();
@@ -1278,7 +1302,16 @@ bool PlanContainsStatusFunction(const LogicalOperator &op) {
         if (get.function.name == TQEX_STATUS_FUNCTION ||
             get.function.name == TQEX_STORAGE_STATS_FUNCTION ||
             get.function.name == TENZZA_PIN_FUNCTION ||
-            get.function.name == TENZZA_UNPIN_FUNCTION) {
+            get.function.name == TENZZA_UNPIN_FUNCTION ||
+            get.function.name == TQEX_WRITE_TZDB_FUNCTION ||
+            get.function.name == TQEX_APPEND_TZDB_FUNCTION ||
+            get.function.name == TQEX_TZDB_INFO_FUNCTION ||
+            get.function.name == TQEX_SCAN_TZDB_FUNCTION) {
+            return true;
+        }
+    }
+    for (size_t i = 0; i < op.expressions.size(); ++i) {
+        if (op.expressions[i] && ExpressionContainsStatusFunction(*op.expressions[i])) {
             return true;
         }
     }
@@ -1309,8 +1342,21 @@ bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op) {
         if (scan.function.name == TQEX_STATUS_FUNCTION ||
             scan.function.name == TQEX_STORAGE_STATS_FUNCTION ||
             scan.function.name == TENZZA_PIN_FUNCTION ||
-            scan.function.name == TENZZA_UNPIN_FUNCTION) {
+            scan.function.name == TENZZA_UNPIN_FUNCTION ||
+            scan.function.name == TQEX_WRITE_TZDB_FUNCTION ||
+            scan.function.name == TQEX_APPEND_TZDB_FUNCTION ||
+            scan.function.name == TQEX_TZDB_INFO_FUNCTION ||
+            (scan.function.name == TQEX_SCAN_TZDB_FUNCTION &&
+             !IsCompanionFallbackTzdbBindData(scan.bind_data.get()))) {
             return true;
+        }
+    }
+    if (op.type == PhysicalOperatorType::PROJECTION) {
+        const auto &proj = op.Cast<PhysicalProjection>();
+        for (size_t i = 0; i < proj.select_list.size(); ++i) {
+            if (proj.select_list[i] && ExpressionContainsStatusFunction(*proj.select_list[i])) {
+                return true;
+            }
         }
     }
     for (auto &child : op.GetChildren()) {
@@ -1321,9 +1367,65 @@ bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op) {
     return false;
 }
 
+unique_ptr<NodeStatistics> TzdbShellScanCardinality(ClientContext &context,
+                                                    const FunctionData *bind_data_p) {
+    if (bind_data_p) {
+        auto &tbl = bind_data_p->Cast<TableScanBindData>().table;
+        if (tbl.IsDuckTable()) {
+            auto &dt = tbl.Cast<DuckTableEntry>();
+            if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(context, dt)) {
+                const idx_t rows = static_cast<idx_t>(tz->total_rows());
+                return make_uniq<NodeStatistics>(rows, rows);
+            }
+        }
+    }
+    return make_uniq<NodeStatistics>();
+}
+
+void SanitizeTzdbShellScanStatistics(ClientContext &ctx, LogicalOperator &op) {
+    if (op.type == LogicalOperatorType::LOGICAL_GET) {
+        auto &get = op.Cast<LogicalGet>();
+        if (get.function.name == "seq_scan" && get.bind_data) {
+            auto &tbl = get.bind_data->Cast<TableScanBindData>().table;
+            if (tbl.IsDuckTable()) {
+                auto &dt = tbl.Cast<DuckTableEntry>();
+                if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt)) {
+                    // Prevent DuckDB StatisticsPropagator / CompressedMaterialization from
+                    // pruning or truncating columns based on the 0-row DuckDB catalog shell.
+                    get.function.statistics = nullptr;
+                    get.function.cardinality = TzdbShellScanCardinality;
+                    get.estimated_cardinality = static_cast<idx_t>(tz->total_rows());
+                    get.has_estimated_cardinality = true;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < op.children.size(); ++i) {
+        if (op.children[i]) {
+            SanitizeTzdbShellScanStatistics(ctx, *op.children[i]);
+        }
+    }
+}
+
 void CapturePreOptimizedSemanticFilters(OptimizerExtensionInput &input,
                                         unique_ptr<LogicalOperator> &plan) {
     tqex::NativePhaseScope phase_scope("hook_pre_optimize");
+    if (!plan) {
+        return;
+    }
+    LogicalOperator &target =
+        (plan->type == LogicalOperatorType::LOGICAL_EXPLAIN &&
+         plan->children.size() == 1 && plan->children[0])
+            ? *plan->children[0]
+            : *plan;
+    if (target.type != LogicalOperatorType::LOGICAL_DELETE &&
+        target.type != LogicalOperatorType::LOGICAL_UPDATE) {
+        // Always sanitize 0-row DuckDB shell stats before StatisticsPropagator /
+        // CompressedMaterialization whenever a companion .tzdb file is bound, matching
+        // RewriteRemainingTzdbScans in CaptureOptimizedPlan even when tqex_enabled=false
+        // (e.g., child DuckDB cursors or CPU-only fallback connections).
+        SanitizeTzdbShellScanStatistics(input.context, target);
+    }
     if (!TqexHookEnabledForConnection(input.context)) {
         return;
     }
@@ -1331,11 +1433,6 @@ void CapturePreOptimizedSemanticFilters(OptimizerExtensionInput &input,
     if (state->IsInternalPlanningActive()) {
         return;
     }
-    LogicalOperator &target =
-        (plan && plan->type == LogicalOperatorType::LOGICAL_EXPLAIN &&
-         plan->children.size() == 1 && plan->children[0])
-            ? *plan->children[0]
-            : *plan;
     const auto epoch = state->BeginOptimizerPlanning();
     if (GetTqexExecutionMode(input.context) == TqexExecutionMode::DUCKDB ||
         PlanContainsStatusFunction(target)) {
@@ -1353,8 +1450,10 @@ bool HasLargeReadOnlyDuckTable(const LogicalOperator &op, uint64_t threshold_row
         const auto &get = op.Cast<LogicalGet>();
         if (get.function.name == "seq_scan" && get.bind_data) {
             auto &tbl = get.bind_data->Cast<TableScanBindData>().table;
-            if (tbl.IsDuckTable() && tbl.ParentCatalog().GetAttached().IsReadOnly()) {
-                if (tbl.GetStorage().GetTotalRows() >= threshold_rows) {
+            if (tbl.IsDuckTable() &&
+                (tbl.ParentCatalog().GetAttached().IsReadOnly() ||
+                 static_cast<bool>(FindTzdbForTable(tbl)))) {
+                if (TqexGetTableTotalRows(tbl) >= threshold_rows) {
                     return true;
                 }
             }
@@ -1366,6 +1465,34 @@ bool HasLargeReadOnlyDuckTable(const LogicalOperator &op, uint64_t threshold_row
         }
     }
     return false;
+}
+
+void RewriteRemainingTzdbScans(ClientContext &ctx, unique_ptr<LogicalOperator> &op) {
+    if (!op) {
+        return;
+    }
+    if (op->type == LogicalOperatorType::LOGICAL_DELETE ||
+        op->type == LogicalOperatorType::LOGICAL_UPDATE) {
+        return;
+    }
+    if (op->type == LogicalOperatorType::LOGICAL_GET) {
+        auto &get = op->Cast<LogicalGet>();
+        if (get.function.name == "seq_scan" && get.bind_data) {
+            auto &tbl = get.bind_data->Cast<TableScanBindData>().table;
+            if (tbl.IsDuckTable()) {
+                auto &dt = tbl.Cast<DuckTableEntry>();
+                if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt)) {
+                    get.function = MakeTzdbScanTableFunction(!get.projection_ids.empty());
+                    get.bind_data = MakeTzdbScanBindData(tz);
+                    get.estimated_cardinality = static_cast<idx_t>(tz->total_rows());
+                    get.has_estimated_cardinality = true;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < op->children.size(); ++i) {
+        RewriteRemainingTzdbScans(ctx, op->children[i]);
+    }
 }
 
 bool IsNativeTcrGpuVariantId(const std::string &vid) {
@@ -1415,6 +1542,19 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
     if (plan && PlanContainsDml(*plan)) {
         HandleDmlOrDdlCacheBarrier(input.context, plan.get(), StatementType::INSERT_STATEMENT);
     }
+    const bool is_explain = plan && plan->type == LogicalOperatorType::LOGICAL_EXPLAIN &&
+                            plan->children.size() == 1 && plan->children[0];
+    unique_ptr<LogicalOperator> &active_plan = is_explain ? plan->children[0] : plan;
+    struct TzdbFallbackRewriteGuard {
+        ClientContext &ctx;
+        unique_ptr<LogicalOperator> &root;
+        ~TzdbFallbackRewriteGuard() {
+            if (root) {
+                RewriteRemainingTzdbScans(ctx, root);
+            }
+        }
+    } tzdb_rewrite_guard{input.context, active_plan};
+
     if (!TqexHookEnabledForConnection(input.context)) {
         return;
     }
@@ -1422,9 +1562,6 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
     if (state->IsInternalPlanningActive()) {
         return;
     }
-    const bool is_explain = plan && plan->type == LogicalOperatorType::LOGICAL_EXPLAIN &&
-                            plan->children.size() == 1 && plan->children[0];
-    unique_ptr<LogicalOperator> &active_plan = is_explain ? plan->children[0] : plan;
     const auto exec_mode = GetTqexExecutionMode(input.context);
     if (exec_mode == TqexExecutionMode::DUCKDB ||
         PlanContainsStatusFunction(*active_plan)) {

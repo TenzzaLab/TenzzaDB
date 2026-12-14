@@ -3,6 +3,7 @@
 #include "tqex/execution/prepared_avg_window.hpp"
 #include "tqex/native_aggregate_backend.hpp"
 #include "tqex/native_plan.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/main/attached_database.hpp"
@@ -140,7 +141,7 @@ bool TryPreparePreparedAvgWindow(
     auto &bind = plan.scan->bind_data->Cast<TableScanBindData>();
     if (!bind.table.IsDuckTable() || bind.table.deleted || !bind.table.ParentCatalog().GetAttached().IsReadOnly() ||
         !bind.table.Cast<DuckTableEntry>().GetStorage().IsRoot() ||
-        row_count != NumericCast<int64_t>(bind.table.GetStorage().GetTotalRows())) return false;
+        row_count != NumericCast<int64_t>(TqexGetTableTotalRows(bind.table))) return false;
     if (!source_dictionary.Valid() || source_dictionary.DeviceIndex() != plan.aggregate_backend->DeviceIndex() ||
         source_dictionary.Backend()->ModuleIdentity() != plan.aggregate_backend->ModuleIdentity() ||
         source_dictionary.Semantics() != TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||

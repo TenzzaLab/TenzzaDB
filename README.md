@@ -42,7 +42,7 @@ TenzzaDB hooks into DuckDB's optimizer to execute analytical SQL natively on an 
 
 ### ClickBench 100M (43 queries)
 
-On the official 99,997,497-row ClickBench dataset (`mode="auto"`, untuned, 43/43 verified against DuckDB 1.3.0), a single **AMD MI325X** completes all 43 queries in **0.162 s** hot and **10.00 s** cold (`drop_caches=3`) with **24.28 s** load time, **0.301 s** cold startup, and **362.4 QPS** (10-connection sustained, `0.000` errors) — ranking **#1 on ClickBench Combined, Hot, Cold, and Concurrent QPS** simultaneously. On hot queries, a single GPU runs **3.20× faster** than the fastest 192-vCPU engine (`intent-gizmosql`), **6.6× faster** than `Sirius` GH200, **9.5× faster** than 192-vCPU ClickHouse, and **18.6× faster** than 192-vCPU DuckDB.
+On the official 99,997,497-row ClickBench dataset (`mode="auto"`, untuned, 43/43 verified against DuckDB 1.3.0), a single **AMD MI325X** with default `.tzdb` columnar compression (`9.31 GB` on disk) completes all 43 queries in **0.155 s** hot and **7.05 s** cold (`drop_caches=3`) with **14.64 s** load time, **0.328 s** cold startup, and **524.3 QPS** (10-connection sustained, `0.000` errors) — ranking **#1 on ClickBench Combined, Hot, Cold, and Concurrent QPS** simultaneously. On hot queries, a single GPU runs **3.35× faster** than the fastest 192-vCPU engine (`intent-gizmosql`), **6.94× faster** than `Sirius` GH200, **10.0× faster** than 192-vCPU ClickHouse, and **19.4× faster** than 192-vCPU DuckDB.
 
 <div align="center">
 <picture>
@@ -54,7 +54,7 @@ On the official 99,997,497-row ClickBench dataset (`mode="auto"`, untuned, 43/43
 
 | System | Hardware | Hot (43Q) | Shifted Geomean | Cold (43Q) | Load Time |
 |---|---|---:|---:|---:|---:|
-| **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.162 s** | **3.55 ms** | **10.00 s** | **24.28 s** |
+| **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.155 s** | **3.40 ms** | **7.05 s** | **14.64 s** |
 | **TenzzaDB** | 1× NVIDIA H100 SXM5 80 GB (CUDA 13.0) | **0.223 s** | **4.76 ms** | **25.76 s** | **76.40 s** |
 | intent-gizmosql *(tuned #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.519 s | 8.55 ms | 26.40 s | — |
 | elosdb *(untuned #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.584 s | 9.73 ms | 25.75 s | 28 s |
@@ -78,7 +78,7 @@ On the official 99,997,497-row ClickBench dataset (`mode="auto"`, untuned, 43/43
 | Apache DataFusion (Parquet) | AWS c8g.metal-48xl (192 vCPU) | 8.497 s | 129.70 ms | 173.66 s | 4 s | Official |
 | DuckDB (standard cloud) | AWS c6a.4xlarge (16 vCPU) | 25.354 s | 219.11 ms | 115.08 s | 111 s | Official |
 
-- **Flagship durable JSONs**: [MI325X 256 GB (2026-12-13, 18.24 GB)](benchmarks/clickbench/results/20261213/digitalocean-mi325x-256gb.json) · [H100 80 GB (2026-12-13, 23.77 GB)](benchmarks/clickbench/results/20261213/digitalocean-h100-80gb.json).
+- **Flagship durable JSONs**: [MI325X 256 GB (2026-12-14, 9.31 GB `.tzdb`)](benchmarks/clickbench/results/20261214/digitalocean-mi325x-256gb.json) · [H100 80 GB (2026-12-13, 23.77 GB)](benchmarks/clickbench/results/20261213/digitalocean-h100-80gb.json).
 - `*` RTX 4090 cold run used warm WSL2 OS page cache (still faster cold and 34.5× faster hot than same-machine 32-core ClickHouse). `†` MI300X compressed-domain cold run (`drop_caches=3`, `0.283 s` hot in that run); `0.158 s` hot is from the `2026-12-06` baseline JSON.
 
 ```bash

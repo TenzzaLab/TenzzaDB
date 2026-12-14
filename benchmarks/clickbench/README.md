@@ -35,7 +35,8 @@ Drop-in [`ClickHouse/ClickBench`](https://github.com/ClickHouse/ClickBench)-comp
 |---|---|---|
 | `BENCH_TQEX_HOST` | `127.0.0.1` | Server bind / client target host |
 | `BENCH_TQEX_PORT` | `8000` | Server bind / client target port |
-| `BENCH_TQEX_DB` | `hits.db` | Path to DuckDB database file |
+| `BENCH_TQEX_DB` | `hits.db` | Path to DuckDB database file (paired with companion `hits.tzdb` in default `tenzza` mode) |
+| `BENCH_TQEX_STORAGE_MODE` | `tenzza` | Durable storage backend (`tenzza` `.tzdb` v1 columnar file + DuckDB schema shell, `duckdb`, or `parquet`) |
 | `BENCH_TQEX_PARQUET` | `hits.parquet` | Source Parquet file for initial `./load` |
 | `BENCH_TQEX_DEVICE` | auto (`cuda:0` or `cpu`) | Execution device override |
 | `BENCH_TQEX_MODE` | `auto` | TenzzaDB execution mode (`auto`, `tqex-gpu`, `tqex-hybrid`, `duckdb`) |
@@ -109,11 +110,17 @@ python3 benchmarks/clickbench/run_random_vs_clickhouse.py \
   --validate-report benchmarks/clickbench/results/<YYYYMMDD>/random-vs-clickhouse-local-rtx4090.json
 ```
 
-## Measured Results (`2026-12-06`)
+## Measured Results (`2026-12-06` – `2026-12-14`)
 
 All official-protocol measurements below were executed with default `mode="auto"`, **zero** custom `TQEX_*` tuning environment variables (`"tuned": "no"`), and full HTTP/TSV row serialization:
 
 ### 1. ClickBench 100M Official Protocol (43 / 43 Queries, 99,997,497 Rows)
+
+- **Cloud AMD Instinct MI325X 256 GB HBM3E (`gfx942`, ROCm 10.0, Official `lib/benchmark-common.sh`, `BENCH_DURABLE=yes`, Genuine Cold Disk / `43/43` `drop_caches=3`)** ([`results/20261214/digitalocean-mi325x-256gb.json`](results/20261214/digitalocean-mi325x-256gb.json), validated via `verify_oracle.py --validate-43q` / upstream `ClickBench/validate-results.py`):
+  - **Storage & Load**: Default `.tzdb` v1 durable columnar compression (`9.31 GB` / `9,307,590,055 B`, `-49.0%` vs Wave 1 `18.24 GB`), **`load_time = 14.644 s`** (incl. `sync`, `-39.7%` vs Wave 1 `24.283 s`), **`startup_time = 0.328 s`** (median of 3 cold restarts with `drop_caches=3`).
+  - **Cold Total**: **`7.0538 s`** (`118.05 ms` shifted geomean, `-29.5%` vs Wave 1 `10.0040 s`, **3.65× faster** than `elosdb 25.75 s`).
+  - **Hot Total**: **`0.1549 s`** (`3.40 ms` shifted geomean — **3.35× faster** than `intent-gizmosql 0.519 s`, **3.77× faster** than `elosdb 0.584 s`, **6.94× faster** than `Sirius` GH200 `1.075 s`, **9.98× faster** than 192-vCPU ClickHouse `1.545 s`, **19.44× faster** than 192-vCPU DuckDB `3.011 s`).
+  - **Concurrent QPS (10 connections × 600 s)**: **`524.270 QPS`** (`0.000` error ratio, `+44.7%` vs Wave 1 `362.383 QPS`, **4.51× faster** than `intent-gizmosql 116.193 QPS`), **43/43 double-pass live DuckDB 1.3.0 3-stage Oracle PASS (`86/86` checks)**, zero-LibTorch `libtqex_rocm_fast.so`.
 
 - **Local NVIDIA RTX 4090 24 GB (`sm_89`, CUDA 13.1, Warm OS Page Cache / `drop_caches=false` on unprivileged WSL2)** ([`results/20261206/local-rtx4090-24gb.json`](results/20261206/local-rtx4090-24gb.json), validated via `verify_oracle.py --validate-43q` / upstream `ClickBench/validate-results.py`):
   - **Cold Total**: **`8.1018 s`** (`125.88 ms` shifted geomean — **12.08× faster** than Run 1 `97.884 s`, beating same-machine 32-core ClickHouse Cold `9.073 s` / Run 1 `9.323 s` and our `<= 9.00 s` target).

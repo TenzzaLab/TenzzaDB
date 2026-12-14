@@ -75,7 +75,7 @@ bool TryGpuLinearAggregateScan(ExecutionContext &context, DataChunk &chunk,
     if (!TqexIsReadOnlyCheckpointedTable(context.client, dt)) {
         return false;
     }
-    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    const uint64_t total_rows = TqexGetTableTotalRows(context.client, dt);
     if (total_rows == 0 || total_rows > (1ULL << 30)) {
         return false;
     }
@@ -300,7 +300,7 @@ SourceResultType ExecuteUngroupedAggregateScanPath(
                 std::chrono::steady_clock::now() - phase_start)
                 .count());
     } else {
-        auto &scan = *native_plan->scan;
+        const auto &scan = state.EffectivePrimaryScan(*native_plan->scan);
         const auto fold_slot = FoldableStringDistinctSlot(*native_plan, state);
         auto parallel_threads = NativeScanParallelThreads(
             *native_plan, state.scan_global_state.get(),
@@ -457,7 +457,7 @@ SourceResultType ExecuteLinearAggregateScanPath(
                     native_plan->linear_input_scalar_type);
         }
     }
-    auto &scan = *native_plan->scan;
+    const auto &scan = state.EffectivePrimaryScan(*native_plan->scan);
     const auto parallel_threads = NativeScanParallelThreads(
         *native_plan, state.scan_global_state.get(),
         state.DictionaryCodedGroupKeysAvailable(*native_plan));

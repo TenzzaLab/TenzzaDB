@@ -76,7 +76,7 @@ bool TryResIntDistinctScan(ExecutionContext &ctx, const NativePlan &p,
     if (!TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
         return false;
     }
-    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    const uint64_t total_rows = TqexGetTableTotalRows(ctx.client, dt);
     if (total_rows == 0 || total_rows > (1ULL << 30)) {
         return false;
     }
@@ -216,7 +216,7 @@ bool TryResPairHeavyScan(ExecutionContext &ctx, const NativePlan &p,
     if (!TqexIsReadOnlyCheckpointedTable(ctx.client, dt)) {
         return false;
     }
-    const uint64_t total_rows = dt.GetStorage().GetTotalRows();
+    const uint64_t total_rows = TqexGetTableTotalRows(ctx.client, dt);
     if (total_rows == 0 || total_rows > (1ULL << 30)) {
         return false;
     }

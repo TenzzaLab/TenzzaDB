@@ -80,7 +80,7 @@ GroupedTopNPipelineQualification QualifyGroupedTopNPipeline(
         return result;
     }
     spec.max_input_rows = NumericCast<int64_t>(
-        bind.table.GetStorage().GetTotalRows());
+        TqexGetTableTotalRows(bind.table));
     spec.limit = plan.grouped_limit;
     spec.offset = plan.grouped_offset;
     spec.order_descending = 1;
@@ -145,7 +145,7 @@ NumericPairCountWindowQualification QualifyNumericPairCountWindow(
         result.reason = "SNAPSHOT_NOT_IMMUTABLE_ROOT";
         return result;
     }
-    const auto row_count = bind.table.GetStorage().GetTotalRows();
+    const auto row_count = TqexGetTableTotalRows(bind.table);
     if (row_count <= 0 ||
         row_count > TQEX_NUMERIC_PAIR_COUNT_WINDOW_MAX_ROWS) {
         result.reason = "ROW_COUNT_OUT_OF_RANGE";
@@ -236,7 +236,7 @@ TemporalMinuteCountQualification QualifyTemporalMinuteCount(
         result.reason = "SNAPSHOT_NOT_IMMUTABLE_ROOT";
         return result;
     }
-    const auto row_count = bind.table.GetStorage().GetTotalRows();
+    const auto row_count = TqexGetTableTotalRows(bind.table);
     if (row_count <= 0 ||
         row_count > TQEX_TEMPORAL_COUNT_ONCE_MAX_INPUT_ROWS) {
         result.reason = "ROW_COUNT_OUT_OF_RANGE";
@@ -502,7 +502,8 @@ bool TryOrderedRangeWindow(ExecutionContext &ctx, const NativePlan &plan,
     if (column.IsRowIdColumn() || column.IsEmptyColumn() || !bind.table.IsDuckTable() ||
         !bind.table.ParentCatalog().GetAttached().IsReadOnly()) return false;
     auto &table = bind.table.Cast<DuckTableEntry>();
-    const auto rows = table.GetStorage().GetTotalRows();
+    if (FindTzdbForDuckTable(ctx.client, table)) return false;
+    const auto rows = TqexGetTableTotalRows(ctx.client, table);
     if (rows < 1000000) return false;
     auto stats = table.GetStatistics(ctx.client, NumericCast<column_t>(column.GetPrimaryIndex()));
     if (!stats || !NumericStats::HasMinMax(*stats)) return false;
@@ -511,7 +512,7 @@ bool TryOrderedRangeWindow(ExecutionContext &ctx, const NativePlan &plan,
     const auto lo = minimum.GetValue<timestamp_t>().value, hi = maximum.GetValue<timestamp_t>().value;
     if (lo >= hi) return false;
     const auto window = OrderedWindowLimit(plan);
-    const auto group_rows = table.GetStorage().GetRowGroupSize();
+    const auto group_rows = TqexGetTableRowGroupSize(ctx.client, table);
     if (!group_rows) return false;
     const auto divisor = std::max<uint64_t>(2, rows / group_rows / workers);
     const auto step = int64_t((uint64_t(hi) - uint64_t(lo)) / divisor);
@@ -713,7 +714,7 @@ SourceResultType ExecuteOrderedFilteredScanPath(ExecutionContext &context, DataC
                 ++state.ordered_candidate_runs;
             }
         } else {
-        auto &scan = *native_plan->scan;
+        const auto &scan = state.EffectivePrimaryScan(*native_plan->scan);
         const auto parallel_threads = NativeScanParallelThreads(
             *native_plan, state.scan_global_state.get(),
             state.DictionaryCodedGroupKeysAvailable(*native_plan));

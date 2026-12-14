@@ -643,7 +643,7 @@ NativePlanCandidate LowerGroupedUnorderedLimitScan(const LogicalOperator &root) 
     }
 
     const auto total_rows = NumericCast<int64_t>(
-        scan_bind_data.table.GetStorage().GetTotalRows());
+        TqexGetTableTotalRows(scan_bind_data.table));
     const auto grouped_max_groups = NativeGroupedMaxGroups();
     if (total_rows > grouped_max_groups) {
         return UnsupportedExpression(

@@ -16,7 +16,9 @@ typedef enum TqexBlockCodecKind {
     TQEX_CODEC_SNAPPY = 1,
     TQEX_CODEC_LZ4_RAW = 2,
     TQEX_CODEC_ZSTD = 3,
-    TQEX_CODEC_GZIP = 4
+    TQEX_CODEC_GZIP = 4,
+    TQEX_CODEC_RANS_32 = 5,
+    TQEX_CODEC_LZ4_RANS = 6
 } TqexBlockCodecKind;
 
 typedef enum TqexGpuCodecStatus {
@@ -33,7 +35,10 @@ typedef enum TqexGpuCodecCaps {
     TQEX_CODEC_CAP_SNAPPY = 1u << 0,
     TQEX_CODEC_CAP_LZ4_RAW = 1u << 1,
     TQEX_CODEC_CAP_ZSTD = 1u << 2,
-    TQEX_CODEC_CAP_GZIP = 1u << 3
+    TQEX_CODEC_CAP_GZIP = 1u << 3,
+    TQEX_CODEC_CAP_RANS_32 = 1u << 4,
+    TQEX_CODEC_CAP_LZ4_RANS = 1u << 5,
+    TQEX_CODEC_CAP_COMPRESS = 1u << 6
 } TqexGpuCodecCaps;
 
 // Describes one compressed page inside a contiguous batch buffer.
@@ -48,6 +53,20 @@ typedef struct TqexGpuCodecPageDesc {
     int32_t codec; // TqexBlockCodecKind
     uint32_t flags; // Reserved; must be 0
 } TqexGpuCodecPageDesc;
+
+// Describes one uncompressed page to compress inside a contiguous batch buffer.
+// `src_offset` indexes into `src_buf`; `dst_offset` indexes into `dst_buf`.
+// For compressing codecs (LZ4_RAW, RANS_32, LZ4_RANS), if the compressed output
+// would exceed `max_compressed_bytes` or is >= `uncompressed_bytes` (when > 0),
+// the page cleanly reports TQEX_CODEC_ERR_OUTPUT_OVERFLOW so the caller can store NONE.
+typedef struct TqexGpuCodecCompressPageDesc {
+    uint64_t src_offset;
+    uint64_t dst_offset;
+    uint32_t uncompressed_bytes;
+    uint32_t max_compressed_bytes;
+    int32_t codec; // TqexBlockCodecKind (NONE, LZ4_RAW, RANS_32, LZ4_RANS)
+    uint32_t flags; // Reserved; must be 0
+} TqexGpuCodecCompressPageDesc;
 
 // Execution I/O pointer placement flags for `tqex_gpu_decompress_batch_v1`.
 typedef enum TqexGpuCodecBatchFlags {
@@ -78,6 +97,24 @@ int32_t tqex_gpu_decompress_batch_v1(const TqexGpuCodecPageDesc *pages,
                                      void *stream_opaque,
                                      uint32_t *out_actual_bytes,
                                      int32_t *out_page_status);
+
+// Compresses `num_pages` pages from `src_buf` (`src_total_bytes`) into `dst_buf`
+// (`dst_total_bytes`). Supports NONE, LZ4_RAW, RANS_32, and LZ4_RANS in-tree on both
+// NVIDIA CUDA and AMD ROCm HIP with zero external libraries.
+// `io_flags` is a bitmask of TqexGpuCodecBatchFlags.
+// When non-NULL, `out_compressed_bytes[i]` and `out_page_status[i]` receive per-page
+// compressed sizes and TqexGpuCodecStatus codes. Pages that succeed have their output
+// written even if sibling pages report TQEX_CODEC_ERR_OUTPUT_OVERFLOW.
+int32_t tqex_gpu_compress_batch_v1(const TqexGpuCodecCompressPageDesc *pages,
+                                   uint32_t num_pages,
+                                   const uint8_t *src_buf,
+                                   size_t src_total_bytes,
+                                   uint8_t *dst_buf,
+                                   size_t dst_total_bytes,
+                                   uint32_t io_flags,
+                                   void *stream_opaque,
+                                   uint32_t *out_compressed_bytes,
+                                   int32_t *out_page_status);
 
 #ifdef __cplusplus
 }
