@@ -15,6 +15,7 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/allocator.hpp"
+#include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/types/string_type.hpp"
@@ -65,6 +66,12 @@ namespace {
 
 static_assert(offsetof(TzdbSuperblock, superblock_crc64) == 64u,
               "TzdbSuperblock::superblock_crc64 must be at byte offset 64");
+static_assert(offsetof(TzdbColFooterEntry, col_compressed_bytes) == 16u,
+              "TzdbColFooterEntry::col_compressed_bytes must be at byte offset 16");
+static_assert(offsetof(TzdbColFooterEntry, agg_file_offset) == 24u,
+              "TzdbColFooterEntry::agg_file_offset must be at byte offset 24");
+static_assert(offsetof(TzdbColFooterEntry, num_rgs) == 40u,
+              "TzdbColFooterEntry::num_rgs must be at byte offset 40");
 static_assert(sizeof(hugeint_t) == 16u, "DuckDB hugeint_t must be 16 bytes");
 
 static const uint64_t kMaxSubReadBytes = 8ULL * 1024ULL * 1024ULL;
@@ -1058,6 +1065,74 @@ int32_t FallbackCpuBlockDecompress(int32_t codec, const uint8_t *src, uint32_t s
         return FallbackCpuLz4Raw(tmp.data() + 4u, lz4_len, dst, expected_dst_bytes);
     }
     return TQEX_CODEC_ERR_UNSUPPORTED;
+}
+
+bool DecompressTzdbOuterCpuSerial(uint8_t outer_codec, const uint8_t *src, uint32_t src_bytes,
+                                  uint8_t *dst, uint32_t expected_uncompressed_bytes,
+                                  std::string &err) {
+    if (expected_uncompressed_bytes == 0u) {
+        if (src_bytes != 0u) {
+            err = "tzdb outer blob expected 0 bytes but received non-empty payload";
+            return false;
+        }
+        return true;
+    }
+    if (!src || !dst) {
+        err = "tzdb outer decompress received null buffer";
+        return false;
+    }
+    if (outer_codec == TQEX_CODEC_NONE) {
+        if (src_bytes != expected_uncompressed_bytes) {
+            err = "tzdb raw outer payload size mismatch";
+            return false;
+        }
+        std::memcpy(dst, src, src_bytes);
+        return true;
+    }
+    if (src_bytes < sizeof(TzdbOuterFrameHeader)) {
+        err = "tzdb outer frame truncated";
+        return false;
+    }
+    TzdbOuterFrameHeader fhdr;
+    std::memcpy(&fhdr, src, sizeof(fhdr));
+    if (fhdr.magic != TZDB_OUTER_FRAME_MAGIC || fhdr.num_blocks == 0u ||
+        fhdr.uncompressed_bytes != expected_uncompressed_bytes) {
+        err = "tzdb outer frame header invalid";
+        return false;
+    }
+    const uint64_t hdr_total =
+        sizeof(TzdbOuterFrameHeader) +
+        static_cast<uint64_t>(fhdr.num_blocks) * sizeof(TzdbOuterBlockDesc);
+    if (hdr_total > src_bytes) {
+        err = "tzdb outer frame block table truncated";
+        return false;
+    }
+    const uint8_t *pay_base = src + hdr_total;
+    const uint64_t pay_avail = static_cast<uint64_t>(src_bytes) - hdr_total;
+    uint32_t dst_pos = 0u;
+    for (uint32_t b = 0u; b < fhdr.num_blocks; ++b) {
+        TzdbOuterBlockDesc bd;
+        std::memcpy(&bd, src + sizeof(fhdr) + static_cast<size_t>(b) * sizeof(bd), sizeof(bd));
+        if (static_cast<uint64_t>(bd.payload_offset) > pay_avail ||
+            static_cast<uint64_t>(bd.compressed_bytes) > pay_avail - bd.payload_offset ||
+            bd.uncompressed_bytes > expected_uncompressed_bytes - dst_pos) {
+            err = "tzdb outer micro-block out of bounds";
+            return false;
+        }
+        const int32_t rc = FallbackCpuBlockDecompress(
+            static_cast<int32_t>(bd.codec), pay_base + bd.payload_offset, bd.compressed_bytes,
+            dst + dst_pos, bd.uncompressed_bytes);
+        if (rc != TQEX_CODEC_OK) {
+            err = "tzdb CPU outer decompress failed with status " + std::to_string(rc);
+            return false;
+        }
+        dst_pos += bd.uncompressed_bytes;
+    }
+    if (dst_pos != expected_uncompressed_bytes) {
+        err = "tzdb outer decompress byte count mismatch";
+        return false;
+    }
+    return true;
 }
 
 void WriteValidMaskFallback(uint64_t *dst_valid_bits, uint32_t row_count, uint8_t validity_mode,
@@ -5941,31 +6016,204 @@ bool FlushStripeToFile(int fd, ActiveStripeBuffer &stripe, uint64_t &file_cursor
     return true;
 }
 
-bool SerializeAndWriteFooter(int fd, uint64_t footer_offset,
+bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                              const std::vector<TzdbColSchema> &col_schemas,
                              const std::vector<TzdbStripeDesc> &stripes,
                              const std::vector<TzdbChunkDesc> &chunks,
                              const std::vector<TzdbRgAggStats> &agg_stats, uint64_t total_rows,
-                             uint32_t outer_codec_pref, uint8_t &out_footer_codec,
-                             uint64_t &out_footer_comp_bytes, uint64_t &out_footer_uncomp_bytes,
-                             std::string &err) {
+                             uint32_t outer_codec_pref, uint64_t &out_footer_offset,
+                             uint8_t &out_footer_codec, uint64_t &out_footer_comp_bytes,
+                             uint64_t &out_footer_uncomp_bytes, std::string &err) {
+    const uint32_t num_cols = static_cast<uint32_t>(col_schemas.size());
+    const uint32_t num_stripes = static_cast<uint32_t>(stripes.size());
+    uint64_t total_rgs_64 = 0ULL;
+    for (size_t s = 0u; s < stripes.size(); ++s) {
+        total_rgs_64 += stripes[s].num_rgs_in_stripe;
+    }
+    if (total_rgs_64 > 0xFFFFFFFFULL ||
+        static_cast<uint64_t>(num_cols) * total_rgs_64 != static_cast<uint64_t>(chunks.size())) {
+        err = "SerializeAndWriteFooter: chunk count does not equal num_cols * total_rgs";
+        return false;
+    }
+    const uint32_t total_rgs = static_cast<uint32_t>(total_rgs_64);
     const bool has_agg = (!chunks.empty() && agg_stats.size() == chunks.size());
+
+    const uint64_t col_chunks_raw_bytes =
+        static_cast<uint64_t>(total_rgs) * sizeof(TzdbChunkDesc);
+    const uint64_t col_agg_raw_bytes =
+        has_agg ? (static_cast<uint64_t>(total_rgs) * sizeof(TzdbRgAggStats)) : 0ULL;
+    if (col_chunks_raw_bytes > 0xFFFFFFFFULL || col_agg_raw_bytes > 0xFFFFFFFFULL) {
+        err = "SerializeAndWriteFooter: per-column metadata blob exceeds 32-bit size limit";
+        return false;
+    }
+
+    // Transpose chunk descriptors (and optional RG agg stats) once at write time into
+    // column-major RG order so cold readers load only queried columns with zero transpose.
+    std::vector<std::vector<TzdbChunkDesc>> col_chunks(num_cols);
+    std::vector<std::vector<TzdbRgAggStats>> col_aggs;
+    if (has_agg) {
+        col_aggs.resize(num_cols);
+    }
+    for (uint32_t c = 0u; c < num_cols; ++c) {
+        col_chunks[c].resize(total_rgs);
+        if (has_agg) {
+            col_aggs[c].resize(total_rgs);
+        }
+    }
+    std::vector<uint64_t> col_comp_bytes(num_cols, 0ULL);
+    std::vector<uint8_t> col_has_ref(num_cols, 0u);
+    std::vector<uint32_t> rg_row_counts(total_rgs, 0u);
+
+    uint32_t rg_base = 0u;
+    for (size_t s = 0u; s < stripes.size(); ++s) {
+        const TzdbStripeDesc &sd = stripes[s];
+        const uint64_t expected_end =
+            static_cast<uint64_t>(sd.first_chunk_idx) +
+            static_cast<uint64_t>(num_cols) * static_cast<uint64_t>(sd.num_rgs_in_stripe);
+        if (expected_end > chunks.size()) {
+            err = "SerializeAndWriteFooter: stripe chunk index range out of bounds";
+            return false;
+        }
+        for (uint32_t c = 0u; c < num_cols; ++c) {
+            for (uint32_t r = 0u; r < sd.num_rgs_in_stripe; ++r) {
+                const uint32_t raw_idx = sd.first_chunk_idx + c * sd.num_rgs_in_stripe + r;
+                const uint32_t global_rg = rg_base + r;
+                const TzdbChunkDesc &cd = chunks[raw_idx];
+                col_chunks[c][global_rg] = cd;
+                col_comp_bytes[c] += static_cast<uint64_t>(cd.compressed_bytes);
+                if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA ||
+                    cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
+                    col_has_ref[c] = 1u;
+                }
+                if (c == 0u) {
+                    rg_row_counts[global_rg] = cd.row_count;
+                }
+                if (has_agg) {
+                    col_aggs[c][global_rg] = agg_stats[raw_idx];
+                }
+            }
+        }
+        rg_base += sd.num_rgs_in_stripe;
+    }
+
+    // Compress each column's metadata blob independently with fast LZ4_RAW (or raw NONE when
+    // uncompressed output is explicitly requested) so lazy per-column loads decompress in ~25 us
+    // with zero Zstd context init and zero GPU library dependency.
+    const uint32_t meta_codec_pref =
+        (outer_codec_pref == TQEX_TZDB_OUTER_PREF_NONE) ? TQEX_TZDB_OUTER_PREF_NONE
+                                                        : TQEX_TZDB_OUTER_PREF_LZ4_RAW;
+    std::vector<std::vector<uint8_t>> chunk_blobs(num_cols);
+    std::vector<uint8_t> chunk_blob_codecs(num_cols, static_cast<uint8_t>(TQEX_CODEC_NONE));
+    std::vector<std::vector<uint8_t>> agg_blobs;
+    std::vector<uint8_t> agg_blob_codecs;
+    if (has_agg) {
+        agg_blobs.resize(num_cols);
+        agg_blob_codecs.assign(num_cols, static_cast<uint8_t>(TQEX_CODEC_NONE));
+    }
+
+    if (total_rgs > 0u && num_cols > 0u) {
+        auto compress_col_meta = [&](size_t c) {
+            const uint32_t raw_c_len = static_cast<uint32_t>(col_chunks_raw_bytes);
+            const uint8_t *raw_c_ptr = reinterpret_cast<const uint8_t *>(col_chunks[c].data());
+            std::vector<uint32_t> sub_ends(1u, raw_c_len);
+            CompressOuterSubstreamsCpu(raw_c_ptr, raw_c_len, sub_ends, meta_codec_pref,
+                                       chunk_blobs[c], chunk_blob_codecs[c]);
+            if (has_agg) {
+                const uint32_t raw_a_len = static_cast<uint32_t>(col_agg_raw_bytes);
+                const uint8_t *raw_a_ptr = reinterpret_cast<const uint8_t *>(col_aggs[c].data());
+                std::vector<uint32_t> agg_ends(1u, raw_a_len);
+                CompressOuterSubstreamsCpu(raw_a_ptr, raw_a_len, agg_ends, meta_codec_pref,
+                                           agg_blobs[c], agg_blob_codecs[c]);
+            }
+        };
+        if (num_cols >= 8u && total_rgs >= 16u) {
+            TzdbDecompPool().ParallelFor(num_cols, compress_col_meta);
+        } else {
+            for (size_t c = 0u; c < num_cols; ++c) {
+                compress_col_meta(c);
+            }
+        }
+    }
+
+    // Write per-column metadata blobs contiguously starting at meta_start_offset, zero-padded to
+    // the 4 KiB-aligned Base Footer offset.
+    std::vector<TzdbColFooterEntry> col_entries(num_cols);
+    uint64_t cur = meta_start_offset;
+    for (uint32_t c = 0u; c < num_cols; ++c) {
+        TzdbColFooterEntry &ce = col_entries[c];
+        std::memset(&ce, 0, sizeof(ce));
+        ce.col_compressed_bytes = col_comp_bytes[c];
+        ce.num_rgs = total_rgs;
+        ce.col_has_ref_chunks = col_has_ref[c];
+        ce.chunks_outer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
+        ce.agg_outer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
+
+        if (total_rgs > 0u) {
+            cur = tzdb_align_up_u64(cur, 8u);
+            if (chunk_blobs[c].size() > 0xFFFFFFFFULL) {
+                err = "SerializeAndWriteFooter: compressed column chunk blob exceeds 32-bit size";
+                return false;
+            }
+            ce.chunks_file_offset = cur;
+            ce.chunks_compressed_bytes = static_cast<uint32_t>(chunk_blobs[c].size());
+            ce.chunks_uncompressed_bytes = static_cast<uint32_t>(col_chunks_raw_bytes);
+            ce.chunks_outer_codec = chunk_blob_codecs[c];
+            cur += chunk_blobs[c].size();
+
+            if (has_agg) {
+                cur = tzdb_align_up_u64(cur, 8u);
+                if (agg_blobs[c].size() > 0xFFFFFFFFULL) {
+                    err = "SerializeAndWriteFooter: compressed column agg blob exceeds 32-bit size";
+                    return false;
+                }
+                ce.agg_file_offset = cur;
+                ce.agg_compressed_bytes = static_cast<uint32_t>(agg_blobs[c].size());
+                ce.agg_uncompressed_bytes = static_cast<uint32_t>(col_agg_raw_bytes);
+                ce.agg_outer_codec = agg_blob_codecs[c];
+                cur += agg_blobs[c].size();
+            }
+        }
+    }
+
+    const uint64_t footer_offset = tzdb_align_up_u64(cur, TZDB_BLOCK_ALIGN);
+    if (footer_offset > meta_start_offset) {
+        const size_t meta_total_bytes = static_cast<size_t>(footer_offset - meta_start_offset);
+        std::vector<uint8_t> meta_buf(meta_total_bytes, 0u);
+        for (uint32_t c = 0u; c < num_cols; ++c) {
+            const TzdbColFooterEntry &ce = col_entries[c];
+            if (ce.chunks_compressed_bytes > 0u) {
+                std::memcpy(
+                    meta_buf.data() + static_cast<size_t>(ce.chunks_file_offset - meta_start_offset),
+                    chunk_blobs[c].data(), ce.chunks_compressed_bytes);
+            }
+            if (ce.agg_compressed_bytes > 0u) {
+                std::memcpy(
+                    meta_buf.data() + static_cast<size_t>(ce.agg_file_offset - meta_start_offset),
+                    agg_blobs[c].data(), ce.agg_compressed_bytes);
+            }
+        }
+        if (!PwriteAll(fd, meta_buf.data(), meta_buf.size(), meta_start_offset, err)) {
+            return false;
+        }
+    }
+
+    // Build compact column-indexed Base Footer at footer_offset.
     TzdbFooterHeader fh;
     std::memset(&fh, 0, sizeof(fh));
     fh.magic = TZDB_FOOTER_MAGIC;
     fh.version = TZDB_FORMAT_VERSION;
-    fh.num_cols = static_cast<uint32_t>(col_schemas.size());
-    fh.num_stripes = static_cast<uint32_t>(stripes.size());
+    fh.num_cols = num_cols;
+    fh.num_stripes = num_stripes;
     fh.num_chunks = static_cast<uint32_t>(chunks.size());
-    fh.flags = has_agg ? TZDB_FOOTER_FLAG_RG_AGG_STATS : 0u;
+    fh.flags = TZDB_FOOTER_FLAG_COL_INDEXED | (has_agg ? TZDB_FOOTER_FLAG_RG_AGG_STATS : 0u);
     fh.total_rows = total_rows;
 
     const size_t cols_bytes = col_schemas.size() * sizeof(TzdbColSchema);
     const size_t stripes_bytes = stripes.size() * sizeof(TzdbStripeDesc);
-    const size_t chunks_bytes = chunks.size() * sizeof(TzdbChunkDesc);
-    const size_t agg_bytes = has_agg ? (agg_stats.size() * sizeof(TzdbRgAggStats)) : 0u;
-    const size_t raw_size =
-        sizeof(TzdbFooterHeader) + cols_bytes + stripes_bytes + chunks_bytes + agg_bytes;
+    const size_t col_entries_bytes = col_entries.size() * sizeof(TzdbColFooterEntry);
+    const size_t rg_counts_bytes = rg_row_counts.size() * sizeof(uint32_t);
+    const size_t raw_size = sizeof(TzdbFooterHeader) + cols_bytes + stripes_bytes +
+                            col_entries_bytes + rg_counts_bytes;
 
     std::vector<uint8_t> raw_footer(raw_size);
     size_t pos = 0u;
@@ -5979,15 +6227,16 @@ bool SerializeAndWriteFooter(int fd, uint64_t footer_offset,
         std::memcpy(raw_footer.data() + pos, stripes.data(), stripes_bytes);
         pos += stripes_bytes;
     }
-    if (chunks_bytes > 0u) {
-        std::memcpy(raw_footer.data() + pos, chunks.data(), chunks_bytes);
-        pos += chunks_bytes;
+    if (col_entries_bytes > 0u) {
+        std::memcpy(raw_footer.data() + pos, col_entries.data(), col_entries_bytes);
+        pos += col_entries_bytes;
     }
-    if (agg_bytes > 0u) {
-        std::memcpy(raw_footer.data() + pos, agg_stats.data(), agg_bytes);
-        pos += agg_bytes;
+    if (rg_counts_bytes > 0u) {
+        std::memcpy(raw_footer.data() + pos, rg_row_counts.data(), rg_counts_bytes);
+        pos += rg_counts_bytes;
     }
 
+    out_footer_offset = footer_offset;
     out_footer_uncomp_bytes = static_cast<uint64_t>(raw_size);
     out_footer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
     out_footer_comp_bytes = static_cast<uint64_t>(raw_size);
@@ -5996,38 +6245,20 @@ bool SerializeAndWriteFooter(int fd, uint64_t footer_offset,
     size_t write_len = raw_size;
     std::vector<uint8_t> comp_buf;
 
-    const TqexTzdbCodecAPI *api = NativeAggregateBackend::TzdbCodecAPI();
-    if (outer_codec_pref != TQEX_TZDB_OUTER_PREF_NONE && raw_size <= 0xFFFFFFFFu &&
-        UseFastCpuTzdbEncoder(outer_codec_pref)) {
+    // Keep compact Base Footers (<= 64 KiB) uncompressed so cold Open() performs a single small
+    // pread with zero decompression and zero secondary allocation; compress larger Base Footers
+    // with fast LZ4_RAW.
+    if (meta_codec_pref != TQEX_TZDB_OUTER_PREF_NONE && raw_size > 65536u &&
+        raw_size <= 0xFFFFFFFFu) {
         uint8_t codec_used = static_cast<uint8_t>(TQEX_CODEC_NONE);
         std::vector<uint32_t> sub_ends(1u, static_cast<uint32_t>(raw_size));
         CompressOuterSubstreamsCpu(raw_footer.data(), static_cast<uint32_t>(raw_size), sub_ends,
-                                   outer_codec_pref, comp_buf, codec_used);
+                                   meta_codec_pref, comp_buf, codec_used);
         if (codec_used != TQEX_CODEC_NONE && !comp_buf.empty() && comp_buf.size() < raw_size) {
             out_footer_codec = codec_used;
             out_footer_comp_bytes = static_cast<uint64_t>(comp_buf.size());
             write_ptr = comp_buf.data();
             write_len = comp_buf.size();
-        }
-    } else if (outer_codec_pref != TQEX_TZDB_OUTER_PREF_NONE && api != nullptr &&
-               api->compress_outer_blob != nullptr && raw_size <= 0xFFFFFFFFu) {
-        comp_buf.resize(raw_size + 65536u);
-        uint8_t codec_used = static_cast<uint8_t>(TQEX_CODEC_NONE);
-        uint32_t comp_len = 0u;
-        int32_t rc = api->compress_outer_blob(
-            raw_footer.data(), static_cast<uint32_t>(raw_size), outer_codec_pref, nullptr,
-            comp_buf.data(), comp_buf.size(), &codec_used, &comp_len);
-        if (rc == TQEX_CODEC_ERR_OUTPUT_OVERFLOW && comp_len > 0u) {
-            comp_buf.resize(comp_len);
-            rc = api->compress_outer_blob(
-                raw_footer.data(), static_cast<uint32_t>(raw_size), outer_codec_pref, nullptr,
-                comp_buf.data(), comp_buf.size(), &codec_used, &comp_len);
-        }
-        if (rc == TQEX_CODEC_OK && comp_len > 0u && comp_len < raw_size) {
-            out_footer_codec = codec_used;
-            out_footer_comp_bytes = static_cast<uint64_t>(comp_len);
-            write_ptr = comp_buf.data();
-            write_len = comp_len;
         }
     }
 
@@ -6703,7 +6934,9 @@ TzdbTableHandle::TzdbTableHandle()
       stat_mtime_sec_(0LL),
       stat_mtime_nsec_(0LL),
       table_hash_(0ULL),
-      total_rgs_(0u) {
+      total_rgs_(0u),
+      has_agg_stats_(false),
+      is_col_indexed_(false) {
     std::memset(&sb_, 0, sizeof(sb_));
 }
 
@@ -6846,122 +7079,350 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
         return std::shared_ptr<TzdbTableHandle>();
     }
 
+    const uint32_t known_footer_flags =
+        TZDB_FOOTER_FLAG_RG_AGG_STATS | TZDB_FOOTER_FLAG_COL_INDEXED;
+    if ((fh.flags & ~known_footer_flags) != 0u) {
+        err = "unsupported tzdb footer flags " + std::to_string(fh.flags);
+        return std::shared_ptr<TzdbTableHandle>();
+    }
+
     const bool has_agg_stats = ((fh.flags & TZDB_FOOTER_FLAG_RG_AGG_STATS) != 0u);
-    const uint64_t need_bytes =
-        sizeof(TzdbFooterHeader) +
-        static_cast<uint64_t>(fh.num_cols) * sizeof(TzdbColSchema) +
-        static_cast<uint64_t>(fh.num_stripes) * sizeof(TzdbStripeDesc) +
-        static_cast<uint64_t>(fh.num_chunks) * sizeof(TzdbChunkDesc) +
-        (has_agg_stats ? (static_cast<uint64_t>(fh.num_chunks) * sizeof(TzdbRgAggStats)) : 0ULL);
-    if (need_bytes != h->sb_.footer_uncompressed_bytes) {
-        err = "tzdb footer byte length mismatch";
-        return std::shared_ptr<TzdbTableHandle>();
-    }
+    const bool is_col_indexed = ((fh.flags & TZDB_FOOTER_FLAG_COL_INDEXED) != 0u);
 
-    size_t pos = sizeof(TzdbFooterHeader);
-    h->col_schemas_.resize(fh.num_cols);
-    if (fh.num_cols > 0u) {
-        std::memcpy(h->col_schemas_.data(), fp + pos,
-                    static_cast<size_t>(fh.num_cols) * sizeof(TzdbColSchema));
-        pos += static_cast<size_t>(fh.num_cols) * sizeof(TzdbColSchema);
-    }
-
-    h->duckdb_types_.reserve(fh.num_cols);
-    h->col_names_.reserve(fh.num_cols);
-    for (uint32_t c = 0u; c < fh.num_cols; ++c) {
-        h->col_schemas_[c].name[TZDB_COL_NAME_MAX - 1u] = '\0';
-        const LogicalType lt = TzdbSchemaToLogicalType(h->col_schemas_[c]);
-        if (lt.id() == LogicalTypeId::INVALID) {
-            err = "tzdb unsupported column logical_type in footer";
+    if (is_col_indexed) {
+        // Fast column-indexed lazy footer: parse only the compact Base Footer (~20 KiB) with
+        // zero per-column chunk descriptor allocation or decompression during Open().
+        const uint64_t min_base_bytes =
+            sizeof(TzdbFooterHeader) +
+            static_cast<uint64_t>(fh.num_cols) * sizeof(TzdbColSchema) +
+            static_cast<uint64_t>(fh.num_stripes) * sizeof(TzdbStripeDesc) +
+            static_cast<uint64_t>(fh.num_cols) * sizeof(TzdbColFooterEntry);
+        if (h->sb_.footer_uncompressed_bytes < min_base_bytes) {
+            err = "tzdb column-indexed footer truncated";
             return std::shared_ptr<TzdbTableHandle>();
         }
-        h->duckdb_types_.push_back(lt);
-        h->col_names_.push_back(std::string(h->col_schemas_[c].name));
-    }
 
-    h->stripes_.resize(fh.num_stripes);
-    if (fh.num_stripes > 0u) {
-        std::memcpy(h->stripes_.data(), fp + pos,
-                    static_cast<size_t>(fh.num_stripes) * sizeof(TzdbStripeDesc));
-        pos += static_cast<size_t>(fh.num_stripes) * sizeof(TzdbStripeDesc);
-    }
-
-    std::vector<TzdbChunkDesc> raw_chunks(fh.num_chunks);
-    if (fh.num_chunks > 0u) {
-        std::memcpy(raw_chunks.data(), fp + pos,
-                    static_cast<size_t>(fh.num_chunks) * sizeof(TzdbChunkDesc));
-        pos += static_cast<size_t>(fh.num_chunks) * sizeof(TzdbChunkDesc);
-    }
-    std::vector<TzdbRgAggStats> raw_agg_stats;
-    if (has_agg_stats && fh.num_chunks > 0u) {
-        raw_agg_stats.resize(fh.num_chunks);
-        std::memcpy(raw_agg_stats.data(), fp + pos,
-                    static_cast<size_t>(fh.num_chunks) * sizeof(TzdbRgAggStats));
-    }
-
-    uint64_t total_rgs_64 = 0ULL;
-    uint64_t stripe_rows_sum = 0ULL;
-    for (uint32_t s = 0u; s < fh.num_stripes; ++s) {
-        total_rgs_64 += h->stripes_[s].num_rgs_in_stripe;
-        stripe_rows_sum += h->stripes_[s].row_count;
-    }
-    if (total_rgs_64 > 0xFFFFFFFFULL || stripe_rows_sum != fh.total_rows) {
-        err = "tzdb stripe row/RG totals inconsistent with superblock";
-        return std::shared_ptr<TzdbTableHandle>();
-    }
-    if (static_cast<uint64_t>(fh.num_cols) * total_rgs_64 != static_cast<uint64_t>(fh.num_chunks)) {
-        err = "tzdb chunk count does not equal num_cols * total_rgs";
-        return std::shared_ptr<TzdbTableHandle>();
-    }
-
-    h->total_rgs_ = static_cast<uint32_t>(total_rgs_64);
-    h->chunks_by_col_rg_.resize(static_cast<size_t>(fh.num_cols) * h->total_rgs_);
-    if (has_agg_stats && fh.num_chunks > 0u) {
-        h->agg_stats_by_col_rg_.resize(static_cast<size_t>(fh.num_cols) * h->total_rgs_);
-    }
-    h->col_has_ref_chunks_.assign(fh.num_cols, 0u);
-    h->col_compressed_bytes_.assign(fh.num_cols, 0ULL);
-    h->rg_row_starts_.resize(h->total_rgs_, 0ULL);
-    h->rg_row_counts_.resize(h->total_rgs_, 0u);
-    h->rg_stripe_idx_.resize(h->total_rgs_, 0u);
-
-    uint32_t rg_base = 0u;
-    for (uint32_t s = 0u; s < fh.num_stripes; ++s) {
-        const TzdbStripeDesc &sd = h->stripes_[s];
-        const uint64_t expected_chunk_end =
-            static_cast<uint64_t>(sd.first_chunk_idx) +
-            static_cast<uint64_t>(fh.num_cols) * static_cast<uint64_t>(sd.num_rgs_in_stripe);
-        if (expected_chunk_end > fh.num_chunks) {
-            err = "tzdb stripe chunk index range out of bounds";
-            return std::shared_ptr<TzdbTableHandle>();
+        size_t pos = sizeof(TzdbFooterHeader);
+        h->col_schemas_.resize(fh.num_cols);
+        if (fh.num_cols > 0u) {
+            std::memcpy(h->col_schemas_.data(), fp + pos,
+                        static_cast<size_t>(fh.num_cols) * sizeof(TzdbColSchema));
+            pos += static_cast<size_t>(fh.num_cols) * sizeof(TzdbColSchema);
         }
+
+        h->duckdb_types_.reserve(fh.num_cols);
+        h->col_names_.reserve(fh.num_cols);
         for (uint32_t c = 0u; c < fh.num_cols; ++c) {
+            h->col_schemas_[c].name[TZDB_COL_NAME_MAX - 1u] = '\0';
+            const LogicalType lt = TzdbSchemaToLogicalType(h->col_schemas_[c]);
+            if (lt.id() == LogicalTypeId::INVALID) {
+                err = "tzdb unsupported column logical_type in footer";
+                return std::shared_ptr<TzdbTableHandle>();
+            }
+            h->duckdb_types_.push_back(lt);
+            h->col_names_.push_back(std::string(h->col_schemas_[c].name));
+        }
+
+        h->stripes_.resize(fh.num_stripes);
+        if (fh.num_stripes > 0u) {
+            std::memcpy(h->stripes_.data(), fp + pos,
+                        static_cast<size_t>(fh.num_stripes) * sizeof(TzdbStripeDesc));
+            pos += static_cast<size_t>(fh.num_stripes) * sizeof(TzdbStripeDesc);
+        }
+
+        uint64_t total_rgs_64 = 0ULL;
+        uint64_t stripe_rows_sum = 0ULL;
+        for (uint32_t s = 0u; s < fh.num_stripes; ++s) {
+            total_rgs_64 += h->stripes_[s].num_rgs_in_stripe;
+            stripe_rows_sum += h->stripes_[s].row_count;
+        }
+        if (total_rgs_64 > 0xFFFFFFFFULL || stripe_rows_sum != fh.total_rows) {
+            err = "tzdb stripe row/RG totals inconsistent with superblock";
+            return std::shared_ptr<TzdbTableHandle>();
+        }
+        if (static_cast<uint64_t>(fh.num_cols) * total_rgs_64 !=
+            static_cast<uint64_t>(fh.num_chunks)) {
+            err = "tzdb chunk count does not equal num_cols * total_rgs";
+            return std::shared_ptr<TzdbTableHandle>();
+        }
+
+        h->total_rgs_ = static_cast<uint32_t>(total_rgs_64);
+        const uint64_t need_bytes =
+            min_base_bytes + static_cast<uint64_t>(h->total_rgs_) * sizeof(uint32_t);
+        if (need_bytes != h->sb_.footer_uncompressed_bytes) {
+            err = "tzdb column-indexed footer byte length mismatch";
+            return std::shared_ptr<TzdbTableHandle>();
+        }
+
+        h->col_footer_entries_.resize(fh.num_cols);
+        if (fh.num_cols > 0u) {
+            std::memcpy(h->col_footer_entries_.data(), fp + pos,
+                        static_cast<size_t>(fh.num_cols) * sizeof(TzdbColFooterEntry));
+            pos += static_cast<size_t>(fh.num_cols) * sizeof(TzdbColFooterEntry);
+        }
+
+        h->rg_row_counts_.resize(h->total_rgs_, 0u);
+        if (h->total_rgs_ > 0u) {
+            std::memcpy(h->rg_row_counts_.data(), fp + pos,
+                        static_cast<size_t>(h->total_rgs_) * sizeof(uint32_t));
+            pos += static_cast<size_t>(h->total_rgs_) * sizeof(uint32_t);
+        }
+
+        h->rg_row_starts_.resize(h->total_rgs_, 0ULL);
+        h->rg_stripe_idx_.resize(h->total_rgs_, 0u);
+        uint64_t cur_row = 0ULL;
+        uint32_t rg_base = 0u;
+        for (uint32_t s = 0u; s < fh.num_stripes; ++s) {
+            const TzdbStripeDesc &sd = h->stripes_[s];
+            const uint64_t expected_chunk_end =
+                static_cast<uint64_t>(sd.first_chunk_idx) +
+                static_cast<uint64_t>(fh.num_cols) * static_cast<uint64_t>(sd.num_rgs_in_stripe);
+            if (expected_chunk_end > fh.num_chunks || sd.row_start != cur_row) {
+                err = "tzdb stripe metadata inconsistent in column-indexed footer";
+                return std::shared_ptr<TzdbTableHandle>();
+            }
+            uint64_t stripe_sum = 0ULL;
             for (uint32_t r = 0u; r < sd.num_rgs_in_stripe; ++r) {
-                const uint32_t raw_idx = sd.first_chunk_idx + c * sd.num_rgs_in_stripe + r;
-                const TzdbChunkDesc &cd = raw_chunks[raw_idx];
                 const uint32_t global_rg = rg_base + r;
-                if (cd.col_idx != c || cd.rg_idx != global_rg) {
-                    err = "tzdb chunk descriptor ordering mismatch in footer";
-                    return std::shared_ptr<TzdbTableHandle>();
-                }
-                const size_t flat_idx = static_cast<size_t>(c) * h->total_rgs_ + global_rg;
-                h->chunks_by_col_rg_[flat_idx] = cd;
-                h->col_compressed_bytes_[c] += static_cast<uint64_t>(cd.compressed_bytes);
-                if (!raw_agg_stats.empty()) {
-                    h->agg_stats_by_col_rg_[flat_idx] = raw_agg_stats[raw_idx];
-                }
-                if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA ||
-                    cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
-                    h->col_has_ref_chunks_[c] = 1u;
-                }
-                if (c == 0u) {
-                    h->rg_row_starts_[global_rg] = cd.row_start;
-                    h->rg_row_counts_[global_rg] = cd.row_count;
-                    h->rg_stripe_idx_[global_rg] = s;
-                }
+                h->rg_row_starts_[global_rg] = cur_row;
+                h->rg_stripe_idx_[global_rg] = s;
+                const uint64_t rc = static_cast<uint64_t>(h->rg_row_counts_[global_rg]);
+                cur_row += rc;
+                stripe_sum += rc;
+            }
+            if (stripe_sum != static_cast<uint64_t>(sd.row_count)) {
+                err = "tzdb stripe row_count mismatch with rg_row_counts";
+                return std::shared_ptr<TzdbTableHandle>();
+            }
+            rg_base += sd.num_rgs_in_stripe;
+        }
+        if (cur_row != fh.total_rows) {
+            err = "tzdb total_rows mismatch with rg_row_counts sum";
+            return std::shared_ptr<TzdbTableHandle>();
+        }
+
+        h->is_col_indexed_ = true;
+        h->has_agg_stats_ = (has_agg_stats && fh.num_chunks > 0u);
+        h->col_has_ref_chunks_.assign(fh.num_cols, 0u);
+        h->col_compressed_bytes_.assign(fh.num_cols, 0ULL);
+        h->col_chunks_.resize(fh.num_cols);
+        if (fh.num_cols > 0u) {
+            h->col_chunks_loaded_.reset(new std::atomic<uint8_t>[fh.num_cols]);
+        }
+        if (h->has_agg_stats_) {
+            h->col_agg_stats_.resize(fh.num_cols);
+            if (fh.num_cols > 0u) {
+                h->col_agg_loaded_.reset(new std::atomic<uint8_t>[fh.num_cols]);
             }
         }
-        rg_base += sd.num_rgs_in_stripe;
+
+        const uint64_t exp_chunks_uncomp =
+            static_cast<uint64_t>(h->total_rgs_) * sizeof(TzdbChunkDesc);
+        const uint64_t exp_agg_uncomp =
+            h->has_agg_stats_ ? (static_cast<uint64_t>(h->total_rgs_) * sizeof(TzdbRgAggStats))
+                              : 0ULL;
+        if (exp_chunks_uncomp > 0xFFFFFFFFULL || exp_agg_uncomp > 0xFFFFFFFFULL) {
+            err = "tzdb per-column metadata size exceeds 32-bit limit";
+            return std::shared_ptr<TzdbTableHandle>();
+        }
+
+        for (uint32_t c = 0u; c < fh.num_cols; ++c) {
+            const TzdbColFooterEntry &ce = h->col_footer_entries_[c];
+            if (ce.num_rgs != h->total_rgs_ ||
+                ce.chunks_uncompressed_bytes != static_cast<uint32_t>(exp_chunks_uncomp) ||
+                ce.col_has_ref_chunks > 1u || ce.reserved != 0u) {
+                err = "tzdb invalid column footer directory entry for col " + std::to_string(c);
+                return std::shared_ptr<TzdbTableHandle>();
+            }
+            if (h->total_rgs_ == 0u) {
+                if (ce.chunks_compressed_bytes != 0u || ce.chunks_file_offset != 0ULL) {
+                    err = "tzdb non-empty chunks blob in 0-RG column footer entry";
+                    return std::shared_ptr<TzdbTableHandle>();
+                }
+            } else {
+                if (ce.chunks_compressed_bytes == 0u ||
+                    ce.chunks_file_offset < TZDB_SUPERBLOCK_BYTES ||
+                    ce.chunks_file_offset > h->sb_.footer_offset ||
+                    static_cast<uint64_t>(ce.chunks_compressed_bytes) >
+                        h->sb_.footer_offset - ce.chunks_file_offset) {
+                    err = "tzdb column chunk metadata range out of bounds for col " +
+                          std::to_string(c);
+                    return std::shared_ptr<TzdbTableHandle>();
+                }
+                if (ce.chunks_outer_codec == TQEX_CODEC_NONE &&
+                    ce.chunks_compressed_bytes != ce.chunks_uncompressed_bytes) {
+                    err = "tzdb uncompressed column chunk metadata size mismatch";
+                    return std::shared_ptr<TzdbTableHandle>();
+                }
+            }
+            if (h->has_agg_stats_) {
+                if (ce.agg_uncompressed_bytes != static_cast<uint32_t>(exp_agg_uncomp) ||
+                    ce.agg_compressed_bytes == 0u ||
+                    ce.agg_file_offset < TZDB_SUPERBLOCK_BYTES ||
+                    ce.agg_file_offset > h->sb_.footer_offset ||
+                    static_cast<uint64_t>(ce.agg_compressed_bytes) >
+                        h->sb_.footer_offset - ce.agg_file_offset) {
+                    err = "tzdb column agg stats metadata range out of bounds for col " +
+                          std::to_string(c);
+                    return std::shared_ptr<TzdbTableHandle>();
+                }
+                if (ce.agg_outer_codec == TQEX_CODEC_NONE &&
+                    ce.agg_compressed_bytes != ce.agg_uncompressed_bytes) {
+                    err = "tzdb uncompressed column agg stats metadata size mismatch";
+                    return std::shared_ptr<TzdbTableHandle>();
+                }
+                h->col_agg_loaded_[c].store(0u, std::memory_order_release);
+            } else {
+                if (ce.agg_compressed_bytes != 0u || ce.agg_uncompressed_bytes != 0u ||
+                    ce.agg_file_offset != 0ULL) {
+                    err = "tzdb unexpected agg stats metadata without RG_AGG_STATS flag";
+                    return std::shared_ptr<TzdbTableHandle>();
+                }
+            }
+            h->col_compressed_bytes_[c] = ce.col_compressed_bytes;
+            h->col_has_ref_chunks_[c] = ce.col_has_ref_chunks;
+            h->col_chunks_loaded_[c].store((h->total_rgs_ == 0u) ? 1u : 0u,
+                                           std::memory_order_release);
+        }
+    } else {
+        // Legacy v1/v2 flat footer (100% backward compatible): load all chunk descriptors eagerly.
+        const uint64_t need_bytes =
+            sizeof(TzdbFooterHeader) +
+            static_cast<uint64_t>(fh.num_cols) * sizeof(TzdbColSchema) +
+            static_cast<uint64_t>(fh.num_stripes) * sizeof(TzdbStripeDesc) +
+            static_cast<uint64_t>(fh.num_chunks) * sizeof(TzdbChunkDesc) +
+            (has_agg_stats ? (static_cast<uint64_t>(fh.num_chunks) * sizeof(TzdbRgAggStats))
+                           : 0ULL);
+        if (need_bytes != h->sb_.footer_uncompressed_bytes) {
+            err = "tzdb footer byte length mismatch";
+            return std::shared_ptr<TzdbTableHandle>();
+        }
+
+        size_t pos = sizeof(TzdbFooterHeader);
+        h->col_schemas_.resize(fh.num_cols);
+        if (fh.num_cols > 0u) {
+            std::memcpy(h->col_schemas_.data(), fp + pos,
+                        static_cast<size_t>(fh.num_cols) * sizeof(TzdbColSchema));
+            pos += static_cast<size_t>(fh.num_cols) * sizeof(TzdbColSchema);
+        }
+
+        h->duckdb_types_.reserve(fh.num_cols);
+        h->col_names_.reserve(fh.num_cols);
+        for (uint32_t c = 0u; c < fh.num_cols; ++c) {
+            h->col_schemas_[c].name[TZDB_COL_NAME_MAX - 1u] = '\0';
+            const LogicalType lt = TzdbSchemaToLogicalType(h->col_schemas_[c]);
+            if (lt.id() == LogicalTypeId::INVALID) {
+                err = "tzdb unsupported column logical_type in footer";
+                return std::shared_ptr<TzdbTableHandle>();
+            }
+            h->duckdb_types_.push_back(lt);
+            h->col_names_.push_back(std::string(h->col_schemas_[c].name));
+        }
+
+        h->stripes_.resize(fh.num_stripes);
+        if (fh.num_stripes > 0u) {
+            std::memcpy(h->stripes_.data(), fp + pos,
+                        static_cast<size_t>(fh.num_stripes) * sizeof(TzdbStripeDesc));
+            pos += static_cast<size_t>(fh.num_stripes) * sizeof(TzdbStripeDesc);
+        }
+
+        std::vector<TzdbChunkDesc> raw_chunks(fh.num_chunks);
+        if (fh.num_chunks > 0u) {
+            std::memcpy(raw_chunks.data(), fp + pos,
+                        static_cast<size_t>(fh.num_chunks) * sizeof(TzdbChunkDesc));
+            pos += static_cast<size_t>(fh.num_chunks) * sizeof(TzdbChunkDesc);
+        }
+        std::vector<TzdbRgAggStats> raw_agg_stats;
+        if (has_agg_stats && fh.num_chunks > 0u) {
+            raw_agg_stats.resize(fh.num_chunks);
+            std::memcpy(raw_agg_stats.data(), fp + pos,
+                        static_cast<size_t>(fh.num_chunks) * sizeof(TzdbRgAggStats));
+        }
+
+        uint64_t total_rgs_64 = 0ULL;
+        uint64_t stripe_rows_sum = 0ULL;
+        for (uint32_t s = 0u; s < fh.num_stripes; ++s) {
+            total_rgs_64 += h->stripes_[s].num_rgs_in_stripe;
+            stripe_rows_sum += h->stripes_[s].row_count;
+        }
+        if (total_rgs_64 > 0xFFFFFFFFULL || stripe_rows_sum != fh.total_rows) {
+            err = "tzdb stripe row/RG totals inconsistent with superblock";
+            return std::shared_ptr<TzdbTableHandle>();
+        }
+        if (static_cast<uint64_t>(fh.num_cols) * total_rgs_64 !=
+            static_cast<uint64_t>(fh.num_chunks)) {
+            err = "tzdb chunk count does not equal num_cols * total_rgs";
+            return std::shared_ptr<TzdbTableHandle>();
+        }
+
+        h->total_rgs_ = static_cast<uint32_t>(total_rgs_64);
+        h->is_col_indexed_ = false;
+        h->has_agg_stats_ = (has_agg_stats && fh.num_chunks > 0u);
+        h->col_chunks_.resize(fh.num_cols);
+        if (fh.num_cols > 0u) {
+            h->col_chunks_loaded_.reset(new std::atomic<uint8_t>[fh.num_cols]);
+        }
+        if (h->has_agg_stats_) {
+            h->col_agg_stats_.resize(fh.num_cols);
+            if (fh.num_cols > 0u) {
+                h->col_agg_loaded_.reset(new std::atomic<uint8_t>[fh.num_cols]);
+            }
+        }
+        for (uint32_t c = 0u; c < fh.num_cols; ++c) {
+            h->col_chunks_[c].resize(h->total_rgs_);
+            if (h->has_agg_stats_) {
+                h->col_agg_stats_[c].resize(h->total_rgs_);
+            }
+        }
+        h->col_has_ref_chunks_.assign(fh.num_cols, 0u);
+        h->col_compressed_bytes_.assign(fh.num_cols, 0ULL);
+        h->rg_row_starts_.resize(h->total_rgs_, 0ULL);
+        h->rg_row_counts_.resize(h->total_rgs_, 0u);
+        h->rg_stripe_idx_.resize(h->total_rgs_, 0u);
+
+        uint32_t rg_base = 0u;
+        for (uint32_t s = 0u; s < fh.num_stripes; ++s) {
+            const TzdbStripeDesc &sd = h->stripes_[s];
+            const uint64_t expected_chunk_end =
+                static_cast<uint64_t>(sd.first_chunk_idx) +
+                static_cast<uint64_t>(fh.num_cols) * static_cast<uint64_t>(sd.num_rgs_in_stripe);
+            if (expected_chunk_end > fh.num_chunks) {
+                err = "tzdb stripe chunk index range out of bounds";
+                return std::shared_ptr<TzdbTableHandle>();
+            }
+            for (uint32_t c = 0u; c < fh.num_cols; ++c) {
+                for (uint32_t r = 0u; r < sd.num_rgs_in_stripe; ++r) {
+                    const uint32_t raw_idx = sd.first_chunk_idx + c * sd.num_rgs_in_stripe + r;
+                    const TzdbChunkDesc &cd = raw_chunks[raw_idx];
+                    const uint32_t global_rg = rg_base + r;
+                    if (cd.col_idx != c || cd.rg_idx != global_rg) {
+                        err = "tzdb chunk descriptor ordering mismatch in footer";
+                        return std::shared_ptr<TzdbTableHandle>();
+                    }
+                    h->col_chunks_[c][global_rg] = cd;
+                    h->col_compressed_bytes_[c] += static_cast<uint64_t>(cd.compressed_bytes);
+                    if (h->has_agg_stats_) {
+                        h->col_agg_stats_[c][global_rg] = raw_agg_stats[raw_idx];
+                    }
+                    if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA ||
+                        cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
+                        h->col_has_ref_chunks_[c] = 1u;
+                    }
+                    if (c == 0u) {
+                        h->rg_row_starts_[global_rg] = cd.row_start;
+                        h->rg_row_counts_[global_rg] = cd.row_count;
+                        h->rg_stripe_idx_[global_rg] = s;
+                    }
+                }
+            }
+            rg_base += sd.num_rgs_in_stripe;
+        }
+        for (uint32_t c = 0u; c < fh.num_cols; ++c) {
+            h->col_chunks_loaded_[c].store(1u, std::memory_order_release);
+            if (h->has_agg_stats_) {
+                h->col_agg_loaded_[c].store(1u, std::memory_order_release);
+            }
+        }
     }
 
     // Deterministic 64-bit table identity hash.
@@ -6980,6 +7441,142 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
     err = "tzdb container unsupported on non-POSIX platform";
     return std::shared_ptr<TzdbTableHandle>();
 #endif
+}
+
+bool TzdbTableHandle::EnsureColumnChunksLoaded(uint32_t col_idx, std::string &err) const {
+    if (col_idx >= sb_.num_cols) {
+        err = "tzdb column index out of range";
+        return false;
+    }
+    if (col_chunks_loaded_[col_idx].load(std::memory_order_acquire) != 0u) {
+        return true;
+    }
+
+    std::lock_guard<std::mutex> lk(col_load_mus_[col_idx & (kColLoadLockStripes - 1u)]);
+    if (col_chunks_loaded_[col_idx].load(std::memory_order_acquire) != 0u) {
+        return true;
+    }
+    if (total_rgs_ == 0u) {
+        col_chunks_[col_idx].clear();
+        col_chunks_loaded_[col_idx].store(1u, std::memory_order_release);
+        return true;
+    }
+    if (!is_col_indexed_ || col_idx >= col_footer_entries_.size()) {
+        err = "tzdb column chunk metadata unavailable for col " + std::to_string(col_idx);
+        return false;
+    }
+
+    const TzdbColFooterEntry &ce = col_footer_entries_[col_idx];
+    std::vector<TzdbChunkDesc> loaded(total_rgs_);
+    if (ce.chunks_outer_codec == TQEX_CODEC_NONE) {
+        if (!PreadAll(fd_buffered_, loaded.data(), ce.chunks_compressed_bytes,
+                      ce.chunks_file_offset, err)) {
+            err = "failed to read tzdb column chunk metadata (col " + std::to_string(col_idx) +
+                  "): " + err;
+            return false;
+        }
+    } else {
+        std::vector<uint8_t> comp_buf(ce.chunks_compressed_bytes);
+        if (!PreadAll(fd_buffered_, comp_buf.data(), comp_buf.size(), ce.chunks_file_offset, err)) {
+            err = "failed to read tzdb column chunk metadata (col " + std::to_string(col_idx) +
+                  "): " + err;
+            return false;
+        }
+        if (!DecompressTzdbOuterCpuSerial(ce.chunks_outer_codec, comp_buf.data(),
+                                          ce.chunks_compressed_bytes,
+                                          reinterpret_cast<uint8_t *>(loaded.data()),
+                                          ce.chunks_uncompressed_bytes, err)) {
+            err = "failed to decompress tzdb column chunk metadata (col " +
+                  std::to_string(col_idx) + "): " + err;
+            return false;
+        }
+    }
+
+    for (uint32_t rg = 0u; rg < total_rgs_; ++rg) {
+        const TzdbChunkDesc &cd = loaded[rg];
+        if (cd.col_idx != col_idx || cd.rg_idx != rg || cd.row_start != rg_row_starts_[rg] ||
+            cd.row_count != rg_row_counts_[rg]) {
+            err = "tzdb column chunk descriptor invariant mismatch (col " +
+                  std::to_string(col_idx) + ", rg " + std::to_string(rg) + ")";
+            return false;
+        }
+    }
+
+    col_chunks_[col_idx].swap(loaded);
+    col_chunks_loaded_[col_idx].store(1u, std::memory_order_release);
+    return true;
+}
+
+void TzdbTableHandle::EnsureColumnChunksLoadedOrThrow(uint32_t col_idx) const {
+    std::string err;
+    if (!EnsureColumnChunksLoaded(col_idx, err)) {
+        throw IOException("%s", err.c_str());
+    }
+}
+
+bool TzdbTableHandle::EnsureColumnAggStatsLoaded(uint32_t col_idx, std::string &err) const {
+    if (!has_agg_stats_) {
+        err = "tzdb file does not contain RG aggregate stats";
+        return false;
+    }
+    if (col_idx >= sb_.num_cols) {
+        err = "tzdb column index out of range";
+        return false;
+    }
+    if (col_agg_loaded_[col_idx].load(std::memory_order_acquire) != 0u) {
+        return true;
+    }
+
+    std::lock_guard<std::mutex> lk(col_load_mus_[col_idx & (kColLoadLockStripes - 1u)]);
+    if (col_agg_loaded_[col_idx].load(std::memory_order_acquire) != 0u) {
+        return true;
+    }
+    if (total_rgs_ == 0u) {
+        col_agg_stats_[col_idx].clear();
+        col_agg_loaded_[col_idx].store(1u, std::memory_order_release);
+        return true;
+    }
+    if (!is_col_indexed_ || col_idx >= col_footer_entries_.size()) {
+        err = "tzdb column agg stats metadata unavailable for col " + std::to_string(col_idx);
+        return false;
+    }
+
+    const TzdbColFooterEntry &ce = col_footer_entries_[col_idx];
+    std::vector<TzdbRgAggStats> loaded(total_rgs_);
+    if (ce.agg_outer_codec == TQEX_CODEC_NONE) {
+        if (!PreadAll(fd_buffered_, loaded.data(), ce.agg_compressed_bytes, ce.agg_file_offset,
+                      err)) {
+            err = "failed to read tzdb column agg stats metadata (col " +
+                  std::to_string(col_idx) + "): " + err;
+            return false;
+        }
+    } else {
+        std::vector<uint8_t> comp_buf(ce.agg_compressed_bytes);
+        if (!PreadAll(fd_buffered_, comp_buf.data(), comp_buf.size(), ce.agg_file_offset, err)) {
+            err = "failed to read tzdb column agg stats metadata (col " +
+                  std::to_string(col_idx) + "): " + err;
+            return false;
+        }
+        if (!DecompressTzdbOuterCpuSerial(ce.agg_outer_codec, comp_buf.data(),
+                                          ce.agg_compressed_bytes,
+                                          reinterpret_cast<uint8_t *>(loaded.data()),
+                                          ce.agg_uncompressed_bytes, err)) {
+            err = "failed to decompress tzdb column agg stats metadata (col " +
+                  std::to_string(col_idx) + "): " + err;
+            return false;
+        }
+    }
+
+    col_agg_stats_[col_idx].swap(loaded);
+    col_agg_loaded_[col_idx].store(1u, std::memory_order_release);
+    return true;
+}
+
+void TzdbTableHandle::EnsureColumnAggStatsLoadedOrThrow(uint32_t col_idx) const {
+    std::string err;
+    if (!EnsureColumnAggStatsLoaded(col_idx, err)) {
+        throw IOException("%s", err.c_str());
+    }
 }
 
 const std::shared_ptr<AsyncIoTransport> &TzdbTableHandle::EnsureTransport() const {
@@ -7297,6 +7894,9 @@ bool TzdbTableHandle::ReadVarcharDictEntriesCpu(uint32_t col_idx, const uint32_t
     if (eff_n == 0u) {
         out_used_dict_only = true;
         return true;
+    }
+    if (!EnsureColumnChunksLoaded(col_idx, err)) {
+        return false;
     }
 
     // Zero-I/O metadata pre-check: ensure every requested RG is dictionary/constant/all-null
@@ -7653,6 +8253,9 @@ bool TzdbTableHandle::ReadVarcharDictLensAndCodesForRgs(
     if (eff_n == 0u) {
         out_used_substream_only = true;
         return true;
+    }
+    if (!EnsureColumnChunksLoaded(col_idx, err)) {
+        return false;
     }
 
     // Zero-I/O metadata pre-check.
@@ -8094,6 +8697,9 @@ bool TzdbTableHandle::ReadFixedRleUniqueValuesCpu(uint32_t col_idx, const uint32
     if (eff_n == 0u) {
         return true;
     }
+    if (!EnsureColumnChunksLoaded(col_idx, err)) {
+        return false;
+    }
     for (uint32_t i = 0u; i < eff_n; ++i) {
         const uint32_t rg = rg_ids ? rg_ids[i] : i;
         if (rg >= total_rgs_) {
@@ -8436,6 +9042,9 @@ bool TzdbTableHandle::ReadColumnChunks(uint32_t col_idx, const uint32_t *rg_ids,
                                        std::vector<uint8_t> &out_buf,
                                        std::vector<uint64_t> &out_offsets,
                                        std::string &err) const {
+    if (!EnsureColumnChunksLoaded(col_idx, err)) {
+        return false;
+    }
     std::vector<ChunkReadItem> items;
     std::vector<CoalescedSpan> spans;
     uint32_t eff_count = 0u;
@@ -8505,6 +9114,9 @@ size_t TzdbTableHandle::EstimateColumnContiguousBytes(uint32_t col_idx, const ui
     std::vector<CoalescedSpan> spans;
     uint32_t eff_count = 0u;
     std::string ignore_err;
+    if (!EnsureColumnChunksLoaded(col_idx, ignore_err)) {
+        return 0u;
+    }
     if (!PlanCoalescedSpans(*this, col_idx, rg_ids, num_rgs, items, spans, eff_count, ignore_err)) {
         return 0u;
     }
@@ -8523,6 +9135,9 @@ bool TzdbTableHandle::ReadColumnContiguousInto(uint32_t col_idx, void *aligned_d
                                                uint32_t num_rgs) const {
     out_base_offset = 0ULL;
     out_total_bytes = 0u;
+    if (!EnsureColumnChunksLoaded(col_idx, err)) {
+        return false;
+    }
     std::vector<ChunkReadItem> items;
     std::vector<CoalescedSpan> spans;
     uint32_t eff_count = 0u;
@@ -8830,6 +9445,9 @@ bool TzdbTableHandle::DecodeFixedRgCpu(uint32_t col_idx, uint32_t rg_idx, void *
         err = "DecodeFixedRgCpu out-of-range index";
         return false;
     }
+    if (!EnsureColumnChunksLoaded(col_idx, err)) {
+        return false;
+    }
     const TzdbColSchema &sc = col_schemas_[col_idx];
     const TzdbChunkDesc &cd = chunk(col_idx, rg_idx);
     if (cd.row_count == 0u) return true;
@@ -8929,6 +9547,9 @@ bool TzdbTableHandle::DecodeVarcharRgCpu(uint32_t col_idx, uint32_t rg_idx,
                                          std::string &err) const {
     if (col_idx >= num_cols() || rg_idx >= total_rgs_) {
         err = "DecodeVarcharRgCpu out-of-range index";
+        return false;
+    }
+    if (!EnsureColumnChunksLoaded(col_idx, err)) {
         return false;
     }
     const TzdbChunkDesc &cd = chunk(col_idx, rg_idx);
@@ -9054,6 +9675,9 @@ bool TzdbTableHandle::ReadColumnWaveIntoPinned(uint32_t col_idx, uint32_t rg_beg
     out_outer_codecs.assign(wn, static_cast<uint8_t>(TQEX_CODEC_NONE));
     out_comp_bytes.assign(wn, 0u);
     if (wn == 0u) return true;
+    if (!EnsureColumnChunksLoaded(col_idx, err)) {
+        return false;
+    }
 
     std::vector<uint32_t> rg_ids(wn);
     const bool gpu_zstd = TzdbGpuSupportsZstd();
@@ -9250,6 +9874,13 @@ bool TzdbTableHandle::ReadColumnChunksForGpu(uint32_t col_idx, const uint32_t *r
                                              std::vector<uint8_t> &out_outer_codecs,
                                              std::vector<uint32_t> &out_comp_bytes,
                                              std::string &err) const {
+    if (col_idx >= num_cols()) {
+        err = "ReadColumnChunksForGpu column index out of bounds";
+        return false;
+    }
+    if (!EnsureColumnChunksLoaded(col_idx, err)) {
+        return false;
+    }
     const uint32_t eff_n = (rg_ids == nullptr) ? total_rgs_ : num_rgs;
     const bool gpu_zstd = TzdbGpuSupportsZstd();
     bool need_cpu_zstd = false;
@@ -9817,6 +10448,9 @@ std::shared_ptr<const std::vector<uint8_t>> TzdbTableHandle::GetOrLoadInnerChunk
         }
     }
 
+    if (!EnsureColumnChunksLoaded(col_idx, err)) {
+        return nullptr;
+    }
     const TzdbChunkDesc &cd = chunk(col_idx, rg_idx);
     auto inner = std::make_shared<std::vector<uint8_t>>();
     if (cd.validity_mode != TZDB_VAL_ALL_NULL && cd.uncompressed_bytes > 0u &&
@@ -9894,6 +10528,48 @@ bool TzdbTableHandle::FetchRowsByIds64(const std::vector<uint64_t> &row_ids,
     if (row_ids.empty()) {
         out_chunk.SetCardinality(0);
         return true;
+    }
+
+    // Lazily pre-load chunk descriptors only for the requested columns (in parallel for wide
+    // projections) before launching worker tasks.
+    {
+        std::vector<uint32_t> unloaded_cols;
+        for (size_t i = 0u; i < n_cols; ++i) {
+            const uint32_t c = col_ids[i];
+            if (col_chunks_loaded_[c].load(std::memory_order_acquire) == 0u) {
+                unloaded_cols.push_back(c);
+            }
+        }
+        if (unloaded_cols.size() > 1u) {
+            std::sort(unloaded_cols.begin(), unloaded_cols.end());
+            unloaded_cols.erase(std::unique(unloaded_cols.begin(), unloaded_cols.end()),
+                                unloaded_cols.end());
+        }
+        if (unloaded_cols.size() < 4u) {
+            for (size_t i = 0u; i < unloaded_cols.size(); ++i) {
+                if (!EnsureColumnChunksLoaded(unloaded_cols[i], err)) {
+                    return false;
+                }
+            }
+        } else {
+            std::atomic<bool> load_failed(false);
+            std::mutex load_err_mu;
+            std::string load_first_err;
+            TzdbDecompPool().ParallelFor(unloaded_cols.size(), [&](size_t idx) {
+                if (load_failed.load(std::memory_order_acquire)) return;
+                std::string lerr;
+                if (!EnsureColumnChunksLoaded(unloaded_cols[idx], lerr)) {
+                    if (!load_failed.exchange(true, std::memory_order_acq_rel)) {
+                        std::lock_guard<std::mutex> lk(load_err_mu);
+                        load_first_err = lerr;
+                    }
+                }
+            });
+            if (load_failed.load(std::memory_order_acquire)) {
+                err = load_first_err;
+                return false;
+            }
+        }
     }
 
     // Map each row_id to (rg_idx, row_in_rg) via binary search over rg_row_starts_.
@@ -10664,8 +11340,15 @@ bool TzdbParallelWriter::Open(const TzdbParallelWriteOptions &opts, std::string 
         impl_->next_row_start = impl_->base_row_offset;
         impl_->next_rg_idx = impl_->base_rg_idx;
         impl_->next_stripe_idx = static_cast<uint32_t>(impl_->all_stripes.size());
-        impl_->file_cursor =
-            tzdb_align_up_u64(existing->superblock().footer_offset, TZDB_BLOCK_ALIGN);
+        uint64_t data_end = TZDB_SUPERBLOCK_BYTES;
+        for (size_t s = 0u; s < impl_->all_stripes.size(); ++s) {
+            const uint64_t send =
+                impl_->all_stripes[s].stripe_file_offset + impl_->all_stripes[s].stripe_bytes;
+            if (send > data_end) {
+                data_end = send;
+            }
+        }
+        impl_->file_cursor = tzdb_align_up_u64(data_end, TZDB_BLOCK_ALIGN);
 
         impl_->all_chunks.clear();
         impl_->all_agg_stats.clear();
@@ -10673,6 +11356,43 @@ bool TzdbParallelWriter::Open(const TzdbParallelWriteOptions &opts, std::string 
         impl_->all_chunks.reserve(num_cols * impl_->base_rg_idx);
         if (impl_->emit_agg_stats) {
             impl_->all_agg_stats.reserve(num_cols * impl_->base_rg_idx);
+        }
+        if (impl_->base_rg_idx > 0u) {
+            auto preload_existing_col = [&](size_t c, std::string &lerr) -> bool {
+                const uint32_t ci = static_cast<uint32_t>(c);
+                if (!existing->EnsureColumnChunksLoaded(ci, lerr)) {
+                    return false;
+                }
+                if (impl_->emit_agg_stats && !existing->EnsureColumnAggStatsLoaded(ci, lerr)) {
+                    return false;
+                }
+                return true;
+            };
+            if (num_cols >= 8u && impl_->base_rg_idx >= 16u) {
+                std::atomic<bool> load_failed(false);
+                std::mutex load_err_mu;
+                std::string load_first_err;
+                TzdbDecompPool().ParallelFor(num_cols, [&](size_t c) {
+                    if (load_failed.load(std::memory_order_acquire)) return;
+                    std::string lerr;
+                    if (!preload_existing_col(c, lerr)) {
+                        if (!load_failed.exchange(true, std::memory_order_acq_rel)) {
+                            std::lock_guard<std::mutex> lk(load_err_mu);
+                            load_first_err = lerr;
+                        }
+                    }
+                });
+                if (load_failed.load(std::memory_order_acquire)) {
+                    err = load_first_err;
+                    return false;
+                }
+            } else {
+                for (size_t c = 0u; c < num_cols; ++c) {
+                    if (!preload_existing_col(c, err)) {
+                        return false;
+                    }
+                }
+            }
         }
         uint32_t rg_base = 0u;
         for (size_t s = 0; s < impl_->all_stripes.size(); ++s) {
@@ -11159,21 +11879,22 @@ bool TzdbParallelWriter::Finalize(TzdbWriteStats &out_stats, uint64_t *out_foote
     }
 
     const uint64_t final_total_rows = impl_->base_row_offset + impl_->rows_written;
-    const uint64_t footer_offset = tzdb_align_up_u64(impl_->file_cursor, TZDB_BLOCK_ALIGN);
-    if (footer_offset > impl_->file_cursor) {
-        std::vector<uint8_t> pad(static_cast<size_t>(footer_offset - impl_->file_cursor), 0u);
+    const uint64_t meta_start_offset = tzdb_align_up_u64(impl_->file_cursor, TZDB_BLOCK_ALIGN);
+    if (meta_start_offset > impl_->file_cursor) {
+        std::vector<uint8_t> pad(static_cast<size_t>(meta_start_offset - impl_->file_cursor), 0u);
         if (!PwriteAll(impl_->fd, pad.data(), pad.size(), impl_->file_cursor, err)) {
             return false;
         }
     }
 
+    uint64_t footer_offset = meta_start_offset;
     uint8_t footer_codec = static_cast<uint8_t>(TQEX_CODEC_NONE);
     uint64_t footer_comp_bytes = 0ULL;
     uint64_t footer_uncomp_bytes = 0ULL;
-    if (!SerializeAndWriteFooter(impl_->fd, footer_offset, impl_->col_schemas, impl_->all_stripes,
-                                 impl_->all_chunks, impl_->all_agg_stats, final_total_rows,
-                                 impl_->outer_codec_pref, footer_codec, footer_comp_bytes,
-                                 footer_uncomp_bytes, err)) {
+    if (!SerializeAndWriteFooter(impl_->fd, meta_start_offset, impl_->col_schemas,
+                                 impl_->all_stripes, impl_->all_chunks, impl_->all_agg_stats,
+                                 final_total_rows, impl_->outer_codec_pref, footer_offset,
+                                 footer_codec, footer_comp_bytes, footer_uncomp_bytes, err)) {
         return false;
     }
 

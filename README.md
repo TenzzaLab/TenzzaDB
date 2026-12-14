@@ -42,7 +42,7 @@ TenzzaDB hooks into DuckDB's optimizer to execute analytical SQL natively on an 
 
 ### ClickBench 100M (43 queries)
 
-On the official 99,997,497-row ClickBench dataset (`mode="auto"`, untuned, standard ZoneMaps only with `emit_agg_stats=false` by default, 43/43 verified against DuckDB 1.3.0), a single **AMD MI325X** with default `.tzdb` v2 columnar compression (`7.84 GB` on disk), cost-based compressed-domain CPU execution for small/pruned queries, and bounded streaming overlap with lazy on-demand GPU initialization completes all 43 queries in **0.191 s** hot and **11.93 s** cold (`13.65 s` incl. `43×` startup, genuine `drop_caches=3`) with **13.70 s** load time, **0.040 s** cold startup, and **374.7 QPS** (10-connection sustained, `0.000` errors) — ranking **#1 on ClickBench Combined (`1.373×` vs #2 `1.734×`), Hot (`1.126×`), and Concurrent QPS** simultaneously (and **#4 on default-machine Cold**, fastest local-disk durable Cold total in ClickBench). On hot queries, a single GPU runs **2.72× faster** than the fastest 192-vCPU engine (`intent-gizmosql`), **5.62× faster** than `Sirius` GH200, **8.08× faster** than 192-vCPU ClickHouse, and **15.8× faster** than 192-vCPU DuckDB.
+On the official 99,997,497-row ClickBench dataset (`mode="auto"`, untuned, standard ZoneMaps only with `emit_agg_stats=false` by default, 43/43 verified against DuckDB 1.3.0), a single **AMD MI325X** with default `.tzdb` v2 columnar compression (`7.84 GB` on disk, column-indexed lazy footer), cost-based compressed-domain parallel CPU execution for small/pruned queries, and deferred HIP module loading with bounded streaming overlap completes all 43 queries in **0.196 s** hot and **10.47 s** cold (`11.94 s` incl. `43×` startup, genuine `drop_caches=3`) with **13.99 s** load time, **0.034 s** cold startup, and **452.8 QPS** (10-connection sustained, `0.000` errors) — ranking **#1 on ClickBench Combined (`1.265×` All-Categories untuned vs #2 `elosdb 2.177×`; `1.180×` Default view vs #2 `ClickHouse Cloud 3.196×`), #1 Hot (`1.064×` Default / `1.113×` All), #1 Concurrent QPS, and #2 Cold (`1.551×` Default / `1.707×` All, #1 among all `startup_time`-measured systems)** simultaneously. On hot queries, a single GPU runs **2.65× faster** than the fastest 192-vCPU engine (`intent-gizmosql`), **2.98× faster** than `elosdb`, **5.48× faster** than `Sirius` GH200, **7.88× faster** than 192-vCPU ClickHouse, and **15.4× faster** than 192-vCPU DuckDB.
 
 <div align="center">
 <picture>
@@ -54,7 +54,7 @@ On the official 99,997,497-row ClickBench dataset (`mode="auto"`, untuned, stand
 
 | System | Hardware | Hot (43Q) | Shifted Geomean | Cold (43Q) | Load Time |
 |---|---|---:|---:|---:|---:|
-| **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.191 s** | **4.28 ms** | **11.93 s** | **13.70 s** |
+| **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.196 s** | **4.36 ms** | **10.47 s** | **13.99 s** |
 | **TenzzaDB** | 1× NVIDIA H100 SXM5 80 GB (CUDA 13.0) | **0.223 s** | **4.76 ms** | **25.76 s** | **76.40 s** |
 | intent-gizmosql *(tuned #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.519 s | 8.55 ms | 26.40 s | — |
 | elosdb *(untuned #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.584 s | 9.73 ms | 25.75 s | 28 s |

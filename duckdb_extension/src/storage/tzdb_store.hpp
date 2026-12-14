@@ -135,14 +135,20 @@ public:
     const std::vector<TzdbStripeDesc> &stripes() const { return stripes_; }
 
     const TzdbChunkDesc &chunk(uint32_t col_idx, uint32_t rg_idx) const {
-        return chunks_by_col_rg_[static_cast<size_t>(col_idx) * static_cast<size_t>(total_rgs_) +
-                                 static_cast<size_t>(rg_idx)];
+        if (col_idx >= sb_.num_cols ||
+            col_chunks_loaded_[col_idx].load(std::memory_order_acquire) == 0u) {
+            EnsureColumnChunksLoadedOrThrow(col_idx);
+        }
+        return col_chunks_[col_idx][rg_idx];
     }
 
-    bool has_agg_stats() const { return !agg_stats_by_col_rg_.empty(); }
+    bool has_agg_stats() const { return has_agg_stats_; }
     const TzdbRgAggStats &agg_stats(uint32_t col_idx, uint32_t rg_idx) const {
-        return agg_stats_by_col_rg_[static_cast<size_t>(col_idx) * static_cast<size_t>(total_rgs_) +
-                                    static_cast<size_t>(rg_idx)];
+        if (!has_agg_stats_ || col_idx >= sb_.num_cols ||
+            col_agg_loaded_[col_idx].load(std::memory_order_acquire) == 0u) {
+            EnsureColumnAggStatsLoadedOrThrow(col_idx);
+        }
+        return col_agg_stats_[col_idx][rg_idx];
     }
     bool ColumnHasRefChunks(uint32_t col_idx) const {
         return col_idx < col_has_ref_chunks_.size() && col_has_ref_chunks_[col_idx] != 0u;
@@ -281,7 +287,13 @@ public:
                                      std::string &err) const;
 
 private:
+    friend class TzdbParallelWriter;
     TzdbTableHandle();
+
+    bool EnsureColumnChunksLoaded(uint32_t col_idx, std::string &err) const;
+    void EnsureColumnChunksLoadedOrThrow(uint32_t col_idx) const;
+    bool EnsureColumnAggStatsLoaded(uint32_t col_idx, std::string &err) const;
+    void EnsureColumnAggStatsLoadedOrThrow(uint32_t col_idx) const;
 
     const std::shared_ptr<AsyncIoTransport> &EnsureTransport() const;
     bool ExecuteAlignedReadSpans(const std::vector<uint64_t> &file_offsets,
@@ -303,12 +315,25 @@ private:
 
     TzdbSuperblock sb_;
     uint32_t total_rgs_;
+    bool has_agg_stats_;
+    bool is_col_indexed_;
     std::vector<TzdbColSchema> col_schemas_;
     std::vector<LogicalType> duckdb_types_;
     std::vector<std::string> col_names_;
     std::vector<TzdbStripeDesc> stripes_;
-    std::vector<TzdbChunkDesc> chunks_by_col_rg_;
-    std::vector<TzdbRgAggStats> agg_stats_by_col_rg_;
+    std::vector<TzdbColFooterEntry> col_footer_entries_;
+
+    // Per-column lazy metadata storage. Outer vectors are sized once in Open() and never
+    // reallocated; each inner vector is populated once under its striped mutex and published via
+    // release-store on col_*_loaded_[col_idx], guaranteeing permanent reference stability and
+    // lock-free reads thereafter.
+    enum : size_t { kColLoadLockStripes = 32u };
+    mutable std::mutex col_load_mus_[kColLoadLockStripes];
+    mutable std::unique_ptr<std::atomic<uint8_t>[]> col_chunks_loaded_;
+    mutable std::unique_ptr<std::atomic<uint8_t>[]> col_agg_loaded_;
+    mutable std::vector<std::vector<TzdbChunkDesc>> col_chunks_;
+    mutable std::vector<std::vector<TzdbRgAggStats>> col_agg_stats_;
+
     std::vector<uint8_t> col_has_ref_chunks_;
     std::vector<uint64_t> col_compressed_bytes_;
     std::vector<uint64_t> rg_row_starts_;

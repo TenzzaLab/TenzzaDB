@@ -193,6 +193,50 @@ if(TQEX_ROCM_STRING_KERNELS)
             set_target_properties(tqex_rocm_fast PROPERTIES HIP_ARCHITECTURES "${_tqex_hip_archs}")
             set_target_properties(tqex_libtorch PROPERTIES HIP_ARCHITECTURES "${_tqex_hip_archs}")
         endif()
+
+        # Compress embedded .hip_fatbin bundles when supported by the ROCm clang/HIP toolchain
+        # (shrinks libtqex_rocm_fast.so cold page-in I/O substantially with zero runtime semantics change).
+        if(NOT DEFINED TQEX_HIP_OFFLOAD_COMPRESS)
+            set(_tqex_oc_src "${CMAKE_CURRENT_BINARY_DIR}/_tqex_check_offload_compress.hip")
+            set(_tqex_oc_obj "${CMAKE_CURRENT_BINARY_DIR}/_tqex_check_offload_compress.o")
+            file(WRITE "${_tqex_oc_src}"
+                "#include <hip/hip_runtime.h>\n__global__ void _tqex_oc_k(int *x){if(x)*x=1;}\n")
+            set(_tqex_oc_arch_flag "")
+            if(NOT "${_tqex_hip_archs}" STREQUAL "")
+                list(GET _tqex_hip_archs 0 _tqex_oc_first_arch)
+                set(_tqex_oc_arch_flag "--offload-arch=${_tqex_oc_first_arch}")
+            elseif(DEFINED CMAKE_HIP_ARCHITECTURES AND NOT "${CMAKE_HIP_ARCHITECTURES}" STREQUAL "")
+                list(GET CMAKE_HIP_ARCHITECTURES 0 _tqex_oc_first_arch)
+                set(_tqex_oc_arch_flag "--offload-arch=${_tqex_oc_first_arch}")
+            endif()
+            execute_process(
+                COMMAND "${CMAKE_HIP_COMPILER}" -x hip ${_tqex_oc_arch_flag}
+                        --offload-compress -O2 -fPIC -c "${_tqex_oc_src}" -o "${_tqex_oc_obj}"
+                RESULT_VARIABLE _tqex_oc_rc
+                OUTPUT_QUIET
+                ERROR_QUIET)
+            file(REMOVE "${_tqex_oc_src}" "${_tqex_oc_obj}")
+            if(_tqex_oc_rc EQUAL 0)
+                set(TQEX_HIP_OFFLOAD_COMPRESS ON CACHE BOOL "Enable --offload-compress for HIP fatbins")
+            else()
+                set(TQEX_HIP_OFFLOAD_COMPRESS OFF CACHE BOOL "Enable --offload-compress for HIP fatbins")
+            endif()
+        endif()
+        if(TQEX_HIP_OFFLOAD_COMPRESS)
+            message(STATUS "TQEX HIP --offload-compress: enabled")
+            target_compile_options(tqex_rocm_fast PRIVATE $<$<COMPILE_LANGUAGE:HIP>:--offload-compress>)
+            target_link_options(tqex_rocm_fast PRIVATE --offload-compress)
+            target_compile_options(tqex_libtorch PRIVATE $<$<COMPILE_LANGUAGE:HIP>:--offload-compress>)
+            target_link_options(tqex_libtorch PRIVATE --offload-compress)
+        endif()
+
+        # Strip non-dynamic symbol/string tables (.symtab/.strtab) in Release builds while
+        # preserving .dynsym and SHF_ALLOC .hip_fatbin sections for smaller cold-load I/O.
+        if(CMAKE_STRIP AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+            add_custom_command(TARGET tqex_rocm_fast POST_BUILD
+                COMMAND "${CMAKE_STRIP}" --strip-unneeded "$<TARGET_FILE:tqex_rocm_fast>"
+                COMMENT "Stripping non-dynamic symbols from libtqex_rocm_fast.so")
+        endif()
     else()
         set(_tqex_cuda_archs "")
         if(NOT "${TQEX_CUDA_ARCHITECTURES}" STREQUAL "")

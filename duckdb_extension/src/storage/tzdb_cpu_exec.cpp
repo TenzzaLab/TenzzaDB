@@ -24,10 +24,12 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <limits>
 #include <list>
@@ -63,22 +65,39 @@ static bool CpuFastPathEnabled() {
     return true;
 }
 
+static bool CpuFastPathForceColdBudgets() {
+    const char *env = std::getenv("TQEX_TZDB_CPU_FAST_PATH");
+    if (env && std::strcmp(env, "force") == 0) {
+        return true;
+    }
+    const char *force_env = std::getenv("TQEX_CPU_EXEC_FORCE");
+    return force_env && force_env[0] == '1' && force_env[1] == '\0';
+}
+
 static bool CpuFastPathTraceEnabled() {
     const char *env = std::getenv("TQEX_TZDB_CPU_TRACE");
     return env && env[0] == '1' && env[1] == '\0';
 }
 
 static constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+// Cold-GPU avoidance budgets (applied when GPU runtime is not yet initialized).
 static constexpr uint64_t kSmallUngroupedCompCap = 48ULL * kMiB;
 static constexpr uint64_t kRleUngroupedCompCap = 200ULL * kMiB;
 static constexpr uint64_t kSmallGroupedCompCap = 16ULL * kMiB;
 static constexpr uint64_t kPrunedGroupedCompCap = 64ULL * kMiB;
 static constexpr uint64_t kPrunedMaxRows = 4000000ULL;
+// Warm-GPU steady-state budgets (applied when GPU runtime is already initialized and
+// gpu_init_cost == 0): only ultra-tiny sub-millisecond plans stay on CPU while multi-MB
+// scans execute concurrently across warm GPU streams.
+static constexpr uint64_t kWarmCompCap = 2ULL * kMiB;
+static constexpr uint64_t kWarmInnerCap = 8ULL * kMiB;
+static constexpr uint64_t kWarmGroupedMaxRows = 500000ULL;
+static constexpr uint64_t kWarmShape5CompCap = 4ULL * kMiB;
 static constexpr int32_t kCpuPredIsNull = 100;
 static constexpr int32_t kCpuPredIsNotNull = 101;
 
 // ============================================================================
-// Persistent Bounded CPU Thread Pool (Zero Per-Query pthread_create Overhead)
+// Persistent Bounded Multi-Caller CPU Thread Pool (Lazy Spawn, Zero Busy-Spin)
 // ============================================================================
 
 class TzdbCpuPool {
@@ -88,151 +107,256 @@ public:
         return pool;
     }
 
-    size_t NumWorkers() const { return workers_.size(); }
+    size_t NumWorkers() const { return max_workers_; }
 
     void ParallelFor(size_t n, const std::function<void(size_t)> &fn) {
         if (n == 0u) return;
-        if (n == 1u || workers_.empty()) {
+        if (n == 1u || max_workers_ == 0u || IsWorkerThread()) {
             for (size_t i = 0u; i < n; ++i) fn(i);
             return;
         }
-        // Under high concurrent QPS, avoid oversubscribing or blocking on the pool mutex:
-        // if another query already owns the pool, run inline on the caller's HTTP thread.
-        if (active_calls_.exchange(1, std::memory_order_acq_rel) != 0) {
-            for (size_t i = 0u; i < n; ++i) fn(i);
-            return;
-        }
-        struct ActiveGuard {
-            std::atomic<int> &flag;
-            explicit ActiveGuard(std::atomic<int> &f) : flag(f) {}
-            ~ActiveGuard() { flag.store(0, std::memory_order_release); }
-        } active_guard(active_calls_);
 
-        std::atomic<size_t> next_idx(0u);
-        std::atomic<size_t> done_workers(0u);
-        const size_t use_workers = std::min<size_t>(workers_.size(), n - 1u);
+        const size_t eff_threads = std::min<size_t>(max_workers_ + 1u, n);
         const size_t grain =
-            (n >= (use_workers + 1u) * 8u)
-                ? std::min<size_t>(16u, std::max<size_t>(1u, n / ((use_workers + 1u) * 4u)))
+            (n >= eff_threads * 8u)
+                ? std::min<size_t>(16u, std::max<size_t>(1u, n / (eff_threads * 4u)))
                 : 1u;
 
+        Job job(&fn, n, grain);
+        bool run_inline = false;
+        size_t wake_count = 0u;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            cur_fn_ = &fn;
-            cur_n_ = n;
-            cur_grain_ = grain;
-            cur_next_ = &next_idx;
-            cur_done_ = &done_workers;
-            cur_target_workers_ = use_workers;
-            ++gen_;
+            if (stop_) {
+                run_inline = true;
+            } else {
+                const size_t need_workers = std::min<size_t>(max_workers_, n - 1u);
+                EnsureWorkersLocked(need_workers);
+                if (workers_.empty()) {
+                    run_inline = true;
+                } else {
+                    job.queued = true;
+                    active_jobs_.push_back(&job);
+                    active_job_count_.store(active_jobs_.size(), std::memory_order_release);
+                    wake_count = std::min<size_t>(need_workers, workers_.size());
+                }
+            }
         }
-        cv_work_.notify_all();
+        if (run_inline) {
+            for (size_t i = 0u; i < n; ++i) fn(i);
+            return;
+        }
 
+        if (wake_count >= max_workers_) {
+            cv_work_.notify_all();
+        } else {
+            for (size_t w = 0u; w < wake_count; ++w) {
+                cv_work_.notify_one();
+            }
+        }
+
+        // Calling thread always helps drain its own job (zero deadlock even if all
+        // workers are busy servicing other concurrent callers).
+        std::exception_ptr caller_exc;
         for (;;) {
-            const size_t start = next_idx.fetch_add(grain, std::memory_order_relaxed);
+            if (job.cancelled.load(std::memory_order_acquire)) break;
+            const size_t start = job.next_item.fetch_add(grain, std::memory_order_relaxed);
             if (start >= n) break;
             const size_t end = std::min<size_t>(n, start + grain);
-            for (size_t i = start; i < end; ++i) fn(i);
+            try {
+                for (size_t i = start; i < end; ++i) fn(i);
+            } catch (...) {
+                job.cancelled.store(true, std::memory_order_release);
+                if (!caller_exc) caller_exc = std::current_exception();
+                break;
+            }
         }
 
-        if (done_workers.load(std::memory_order_acquire) < use_workers) {
-            std::unique_lock<std::mutex> lk(mu_);
-            cv_done_.wait(lk, [&]() {
-                return done_workers.load(std::memory_order_acquire) >= use_workers;
-            });
-        }
+        // Unlink job and wait until every worker currently executing a chunk of this
+        // job has exited before the stack-allocated Job goes out of scope.
+        std::exception_ptr worker_exc;
         {
-            std::lock_guard<std::mutex> lk(mu_);
-            cur_fn_ = nullptr;
-            cur_n_ = 0u;
-            cur_grain_ = 1u;
-            cur_next_ = nullptr;
-            cur_done_ = nullptr;
-            cur_target_workers_ = 0u;
+            std::unique_lock<std::mutex> lk(mu_);
+            UnlinkJobPtrLocked(&job);
+            if (job.active_workers > 0u) {
+                job.done_cv.wait(lk, [&]() { return job.active_workers == 0u; });
+            }
+            worker_exc = job.first_exception;
         }
+
+        if (caller_exc) std::rethrow_exception(caller_exc);
+        if (worker_exc) std::rethrow_exception(worker_exc);
     }
 
 private:
-    TzdbCpuPool()
-        : stop_(false),
-          gen_(0ULL),
-          cur_fn_(nullptr),
-          cur_n_(0u),
-          cur_grain_(1u),
-          cur_next_(nullptr),
-          cur_done_(nullptr),
-          cur_target_workers_(0u),
-          active_calls_(0) {
+    struct Job {
+        const std::function<void(size_t)> *fn;
+        size_t total_items;
+        size_t grain;
+        std::atomic<size_t> next_item;
+        std::atomic<bool> cancelled;
+        size_t active_workers; // guarded by mu_
+        bool queued;           // guarded by mu_
+        std::exception_ptr first_exception; // guarded by mu_
+        std::condition_variable done_cv;
+
+        Job(const std::function<void(size_t)> *f, size_t n, size_t g)
+            : fn(f),
+              total_items(n),
+              grain(g),
+              next_item(0u),
+              cancelled(false),
+              active_workers(0u),
+              queued(false) {}
+    };
+
+    static size_t ComputeMaxWorkers() {
         size_t hw = static_cast<size_t>(std::thread::hardware_concurrency());
         if (hw < 2u) hw = 2u;
-        const size_t nw = std::min<size_t>(19u, hw - 1u);
-        workers_.reserve(nw);
-        for (size_t w = 0u; w < nw; ++w) {
-            workers_.emplace_back([this, w]() { WorkerLoop(w); });
-        }
+        return std::min<size_t>(19u, hw - 1u);
+    }
+
+    static bool &WorkerFlagSlot() {
+        static thread_local bool in_worker = false;
+        return in_worker;
+    }
+
+    static bool IsWorkerThread() { return WorkerFlagSlot(); }
+
+    struct WorkerFlagGuard {
+        WorkerFlagGuard() { WorkerFlagSlot() = true; }
+        ~WorkerFlagGuard() { WorkerFlagSlot() = false; }
+    };
+
+    TzdbCpuPool()
+        : stop_(false),
+          max_workers_(ComputeMaxWorkers()),
+          rr_cursor_(0u),
+          active_job_count_(0u) {
+        workers_.reserve(max_workers_);
     }
 
     ~TzdbCpuPool() {
+        std::vector<std::thread> to_join;
         {
             std::lock_guard<std::mutex> lk(mu_);
             stop_ = true;
-            ++gen_;
+            to_join.swap(workers_);
         }
         cv_work_.notify_all();
-        for (size_t i = 0u; i < workers_.size(); ++i) {
-            if (workers_[i].joinable()) workers_[i].join();
+        for (size_t i = 0u; i < to_join.size(); ++i) {
+            if (to_join[i].joinable()) to_join[i].join();
         }
     }
 
-    void WorkerLoop(size_t worker_id) {
-        uint64_t seen_gen = 0ULL;
+    void EnsureWorkersLocked(size_t need_workers) {
+        const size_t target = std::min<size_t>(max_workers_, need_workers);
+        while (workers_.size() < target) {
+            try {
+                workers_.emplace_back([this]() { WorkerLoop(); });
+            } catch (...) {
+                break;
+            }
+        }
+    }
+
+    void UnlinkJobAtLocked(size_t idx) {
+        Job *j = active_jobs_[idx];
+        j->queued = false;
+        active_jobs_.erase(active_jobs_.begin() + static_cast<std::ptrdiff_t>(idx));
+        active_job_count_.store(active_jobs_.size(), std::memory_order_release);
+        if (active_jobs_.empty() || rr_cursor_ >= active_jobs_.size()) {
+            rr_cursor_ = 0u;
+        }
+    }
+
+    void UnlinkJobPtrLocked(Job *job) {
+        if (!job->queued) return;
+        for (size_t i = 0u; i < active_jobs_.size(); ++i) {
+            if (active_jobs_[i] == job) {
+                UnlinkJobAtLocked(i);
+                return;
+            }
+        }
+        job->queued = false;
+    }
+
+    void WorkerLoop() {
+        WorkerFlagGuard worker_guard;
         for (;;) {
-            const std::function<void(size_t)> *fn = nullptr;
-            size_t n = 0u;
-            size_t grain = 1u;
-            std::atomic<size_t> *next_idx = nullptr;
-            std::atomic<size_t> *done_workers = nullptr;
-            size_t target_workers = 0u;
+            Job *job = nullptr;
+            size_t start = 0u;
+            size_t end = 0u;
             {
                 std::unique_lock<std::mutex> lk(mu_);
-                cv_work_.wait(lk, [&]() { return stop_ || gen_ != seen_gen; });
-                if (stop_) return;
-                seen_gen = gen_;
-                if (worker_id >= cur_target_workers_ || !cur_fn_) {
-                    continue;
+                for (;;) {
+                    while (!active_jobs_.empty()) {
+                        const size_t nj = active_jobs_.size();
+                        if (rr_cursor_ >= nj) rr_cursor_ = 0u;
+                        Job *cand = active_jobs_[rr_cursor_];
+                        if (!cand->cancelled.load(std::memory_order_acquire)) {
+                            const size_t s =
+                                cand->next_item.fetch_add(cand->grain, std::memory_order_relaxed);
+                            if (s < cand->total_items) {
+                                job = cand;
+                                start = s;
+                                end = std::min<size_t>(cand->total_items, s + cand->grain);
+                                rr_cursor_ = (rr_cursor_ + 1u) % nj;
+                                ++job->active_workers;
+                                break;
+                            }
+                        }
+                        UnlinkJobAtLocked(rr_cursor_);
+                    }
+                    if (job != nullptr) break;
+                    if (stop_) return;
+                    cv_work_.wait(lk, [&]() { return stop_ || !active_jobs_.empty(); });
                 }
-                fn = cur_fn_;
-                n = cur_n_;
-                grain = cur_grain_;
-                next_idx = cur_next_;
-                done_workers = cur_done_;
-                target_workers = cur_target_workers_;
             }
+
+            std::exception_ptr caught;
             for (;;) {
-                const size_t start = next_idx->fetch_add(grain, std::memory_order_relaxed);
-                if (start >= n) break;
-                const size_t end = std::min<size_t>(n, start + grain);
-                for (size_t i = start; i < end; ++i) (*fn)(i);
+                try {
+                    for (size_t i = start; i < end; ++i) {
+                        (*job->fn)(i);
+                    }
+                } catch (...) {
+                    job->cancelled.store(true, std::memory_order_release);
+                    caught = std::current_exception();
+                    break;
+                }
+                if (job->cancelled.load(std::memory_order_acquire)) break;
+                // Lock-free fast path when this is the sole active job in the pool.
+                if (active_job_count_.load(std::memory_order_acquire) != 1u) {
+                    break;
+                }
+                const size_t s = job->next_item.fetch_add(job->grain, std::memory_order_relaxed);
+                if (s >= job->total_items) break;
+                start = s;
+                end = std::min<size_t>(job->total_items, s + job->grain);
             }
-            if (done_workers->fetch_add(1u, std::memory_order_acq_rel) + 1u >= target_workers) {
+
+            {
                 std::lock_guard<std::mutex> lk(mu_);
-                cv_done_.notify_one();
+                if (caught && !job->first_exception) {
+                    job->first_exception = caught;
+                }
+                --job->active_workers;
+                if (job->active_workers == 0u && !job->queued) {
+                    // Notify while holding mu_ so caller cannot destroy job before notify returns.
+                    job->done_cv.notify_one();
+                }
             }
         }
     }
 
     std::mutex mu_;
     std::condition_variable cv_work_;
-    std::condition_variable cv_done_;
     bool stop_;
-    uint64_t gen_;
-    const std::function<void(size_t)> *cur_fn_;
-    size_t cur_n_;
-    size_t cur_grain_;
-    std::atomic<size_t> *cur_next_;
-    std::atomic<size_t> *cur_done_;
-    size_t cur_target_workers_;
-    std::atomic<int> active_calls_;
+    size_t max_workers_;
+    size_t rr_cursor_;
+    std::atomic<size_t> active_job_count_;
+    std::vector<Job *> active_jobs_;
     std::vector<std::thread> workers_;
 };
 
@@ -283,6 +407,25 @@ public:
                   std::vector<std::shared_ptr<const std::vector<uint8_t>>> &out,
                   std::vector<uint32_t> &miss_rgs, std::vector<size_t> &miss_pos) {
         const size_t n = rg_ids.size();
+        // Inspect chunk descriptors outside mu_ so lazy per-column footer loading in
+        // TzdbTableHandle never executes while holding the process-wide chunk cache mutex.
+        std::vector<uint32_t> query_rgs;
+        std::vector<size_t> query_pos;
+        query_rgs.reserve(n);
+        query_pos.reserve(n);
+        for (size_t i = 0u; i < n; ++i) {
+            const uint32_t rg = rg_ids[i];
+            const TzdbChunkDesc &cd = tz.chunk(col_idx, rg);
+            if (cd.validity_mode == TZDB_VAL_ALL_NULL || cd.uncompressed_bytes == 0u ||
+                cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA ||
+                cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
+                continue;
+            }
+            query_rgs.push_back(rg);
+            query_pos.push_back(i);
+        }
+        if (query_rgs.empty()) return;
+
         const ColCacheKey k{th, col_idx};
         std::lock_guard<std::mutex> lk(mu_);
         auto it = cols_.find(k);
@@ -292,19 +435,14 @@ public:
             rgs_vec = &it->second.rgs;
         }
         const size_t cached_rgs = rgs_vec ? rgs_vec->size() : 0u;
-        for (size_t i = 0u; i < n; ++i) {
-            const uint32_t rg = rg_ids[i];
-            const TzdbChunkDesc &cd = tz.chunk(col_idx, rg);
-            if (cd.validity_mode == TZDB_VAL_ALL_NULL || cd.uncompressed_bytes == 0u ||
-                cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA ||
-                cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
-                continue;
-            }
+        for (size_t q = 0u; q < query_rgs.size(); ++q) {
+            const uint32_t rg = query_rgs[q];
+            const size_t pos = query_pos[q];
             if (rg < total_rgs && rg < cached_rgs && (*rgs_vec)[rg]) {
-                out[i] = (*rgs_vec)[rg];
+                out[pos] = (*rgs_vec)[rg];
             } else {
                 miss_rgs.push_back(rg);
-                miss_pos.push_back(i);
+                miss_pos.push_back(pos);
             }
         }
     }
@@ -1208,8 +1346,172 @@ static bool OpenVarcharRgInner(const TzdbTableHandle &tz, uint32_t col_idx, uint
 }
 
 // ============================================================================
-// Common Plan & Pruning Helpers
+// Common Plan, Pruning, Work Estimation & Plan-to-Execute Handoff Helpers
 // ============================================================================
+
+struct CpuGroupedKeyDesc {
+    enum Kind { FIXED = 0, VARCHAR = 1, TEMPORAL = 2, STRING_CASE = 3 };
+    Kind kind = FIXED;
+    uint32_t col_idx = 0u;
+    LogicalType type;
+    int32_t temporal_opcode = 0;
+};
+
+struct CpuGroupedPlanInfo {
+    std::vector<CpuGroupedKeyDesc> keys;
+    std::vector<int32_t> agg_kinds; // TQEX_GROUPED_AGGREGATE_KIND_*
+    std::vector<int32_t> agg_cids;  // -1 for COUNT_STAR
+    std::vector<LogicalType> agg_result_types;
+    std::vector<uint32_t> case_pred_cids;
+    std::vector<int32_t> case_pred_ops;
+    std::vector<int64_t> case_pred_vals;
+    std::string case_else_lit;
+    uint32_t case_src_cidx = 0u;
+    bool has_case = false;
+    GpuFiltTopNPredSet pset;
+    std::vector<uint32_t> all_cols;
+};
+
+static uint64_t ComputePlanFingerprint(const NativePlan &plan) {
+    uint64_t h = tzdb_mix64(reinterpret_cast<uintptr_t>(plan.scan.get()) ^
+                            (static_cast<uint64_t>(plan.kind) * 0x9E3779B97F4A7C15ULL));
+    h ^= tzdb_mix64(static_cast<uint64_t>(plan.types.size()) |
+                    (static_cast<uint64_t>(plan.filter_clauses.size()) << 16u) |
+                    (static_cast<uint64_t>(plan.string_filters.size()) << 32u) |
+                    (static_cast<uint64_t>(plan.aggregates.size()) << 48u));
+    h ^= tzdb_mix64(static_cast<uint64_t>(plan.grouped_keys.size()) |
+                    (static_cast<uint64_t>(plan.grouped_aggregates.size()) << 16u) |
+                    (static_cast<uint64_t>(plan.ordered_sort_keys.size()) << 32u) |
+                    (static_cast<uint64_t>(plan.linear_aggregate_specs.size()) << 48u));
+    if (plan.scan && plan.scan->table_filters) {
+        h ^= tzdb_mix64(reinterpret_cast<uintptr_t>(plan.scan->table_filters.get()));
+    }
+    return h;
+}
+
+// One-shot thread-local handoff from IsSmallTzdbCpuPlanEligible() to TryExecuteSmallTzdbOnCpu()
+// so predicate extraction and RowGroup ZoneMap pruning are never performed twice on the same
+// query. Validated via plan/context/storage pointers, weak handle identity, table hash, and
+// structural fingerprint, and consumed immediately on first execution.
+struct CpuPlanPruneHandoff {
+    const NativePlan *plan_ptr;
+    const ClientContext *ctx_ptr;
+    const void *storage_ptr;
+    NativePlanKind kind;
+    uint64_t table_hash;
+    uint64_t plan_fingerprint;
+    std::weak_ptr<TzdbTableHandle> tz_weak;
+    bool has_prune;
+    bool has_pred_set;
+    bool has_linear_preds;
+    bool has_grouped_info;
+    RowGroupPruneResult prune_result;
+    GpuFiltTopNPredSet pred_set;
+    std::vector<GpuFiltTopNPredItem> linear_preds;
+    std::vector<uint32_t> linear_pred_cids;
+    CpuGroupedPlanInfo grouped_info;
+
+    CpuPlanPruneHandoff()
+        : plan_ptr(nullptr),
+          ctx_ptr(nullptr),
+          storage_ptr(nullptr),
+          kind(NativePlanKind::CONSTANT_ROW),
+          table_hash(0ULL),
+          plan_fingerprint(0ULL),
+          has_prune(false),
+          has_pred_set(false),
+          has_linear_preds(false),
+          has_grouped_info(false) {}
+
+    void Reset() {
+        plan_ptr = nullptr;
+        ctx_ptr = nullptr;
+        storage_ptr = nullptr;
+        kind = NativePlanKind::CONSTANT_ROW;
+        table_hash = 0ULL;
+        plan_fingerprint = 0ULL;
+        tz_weak.reset();
+        has_prune = false;
+        has_pred_set = false;
+        has_linear_preds = false;
+        has_grouped_info = false;
+        prune_result.Clear();
+        pred_set = GpuFiltTopNPredSet();
+        linear_preds.clear();
+        linear_pred_cids.clear();
+        grouped_info = CpuGroupedPlanInfo();
+    }
+
+    bool Matches(const ClientContext &ctx, const NativePlan &plan, DuckTableEntry &dt,
+                 const std::shared_ptr<TzdbTableHandle> &tz) const {
+        if (plan_ptr != &plan || ctx_ptr != &ctx || storage_ptr != &dt.GetStorage() ||
+            kind != plan.kind || !tz || table_hash != tz->table_hash() ||
+            plan_fingerprint != ComputePlanFingerprint(plan)) {
+            return false;
+        }
+        std::shared_ptr<TzdbTableHandle> locked = tz_weak.lock();
+        return locked && locked.get() == tz.get();
+    }
+};
+
+static CpuPlanPruneHandoff &GetPlanHandoffSlot() {
+    static thread_local CpuPlanPruneHandoff slot;
+    return slot;
+}
+
+static bool QuickStructuralPrecheck(const NativePlan &plan) {
+    if (!plan.scan || !plan.scan->bind_data || plan.scan->function.name != "seq_scan") {
+        return false;
+    }
+    switch (plan.kind) {
+    case NativePlanKind::LINEAR_AGGREGATE_SCAN:
+        return !plan.linear_aggregate_specs.empty() &&
+               plan.linear_aggregate_specs.size() == plan.types.size() &&
+               plan.string_filters.empty() && plan.string_transforms.empty() &&
+               !plan.string_case && plan.expression_instructions.empty();
+    case NativePlanKind::UNGROUPED_AGGREGATE_SCAN:
+        if (!plan.scan->projection_ids.empty() || plan.aggregates.empty() ||
+            plan.aggregate_output_indices.size() != plan.types.size() ||
+            !plan.expression_instructions.empty() || !plan.string_filters.empty() ||
+            !plan.string_transforms.empty() || plan.string_case ||
+            !plan.varchar_dictionary_requests.empty()) {
+            return false;
+        }
+        for (size_t i = 0u; i < plan.aggregates.size(); ++i) {
+            if (plan.aggregates[i].string_distinct || plan.aggregates[i].decimal_product_sum) {
+                return false;
+            }
+        }
+        return true;
+    case NativePlanKind::GROUPED_AGGREGATE_SCAN:
+        if (!plan.scan->projection_ids.empty() || plan.grouped_unordered_limit ||
+            plan.grouped_filtered_topn || plan.grouped_having_count_greater_than >= 0 ||
+            !plan.grouped_affine_outputs.empty() || !plan.grouped_literal_outputs.empty() ||
+            !plan.string_transforms.empty() || plan.grouped_aggregates.empty() ||
+            plan.grouped_aggregates.size() > 4u ||
+            plan.grouped_output_sources.size() != plan.types.size()) {
+            return false;
+        }
+        for (size_t i = 0u; i < plan.grouped_aggregates.size(); ++i) {
+            if (plan.grouped_aggregates[i].string_min) return false;
+        }
+        return true;
+    case NativePlanKind::FILTERED_SCAN:
+        return plan.scan->projection_ids.empty() && plan.string_filters.empty() &&
+               plan.string_transforms.empty() && !plan.string_case &&
+               plan.expression_instructions.empty() && !plan.filtered_output_sources.empty() &&
+               plan.filtered_output_sources.size() == plan.types.size();
+    case NativePlanKind::ORDERED_FILTERED_SCAN:
+        return plan.scan->projection_ids.empty() && plan.ordered_limit > 0 &&
+               plan.ordered_offset >= 0 && plan.ordered_limit <= 1024 &&
+               plan.ordered_offset <= 1024 - plan.ordered_limit &&
+               !plan.ordered_sort_keys.empty() && plan.ordered_sort_keys.size() <= 2u &&
+               plan.string_transforms.empty() && !plan.string_case &&
+               plan.expression_instructions.empty();
+    default:
+        return false;
+    }
+}
 
 static bool ResolveTzdbTable(ClientContext &ctx, const NativePlan &plan, DuckTableEntry *&dt_out,
                              std::shared_ptr<TzdbTableHandle> &tz_out) {
@@ -1359,9 +1661,69 @@ static bool ExtractLinearPreds(const NativePlan &plan, DuckTableEntry &dt,
     return true;
 }
 
-static bool PruneTzdbRgs(ClientContext &ctx, DuckTableEntry &dt, const NativeScanSpec &scan,
-                         const GpuFiltTopNPredSet &pset, RowGroupCollectionView &rg_view,
-                         RowGroupPruneResult &pr) {
+static void BuildAllNonEmptyRgs(const TzdbTableHandle &tz, RowGroupPruneResult &pr) {
+    pr.Clear();
+    const uint32_t num_rgs = tz.rg_count();
+    pr.total_rgs = num_rgs;
+    pr.total_rows = tz.total_rows();
+    pr.surviving.reserve(num_rgs);
+    for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
+        const uint32_t rc = tz.row_count(rg);
+        if (rc == 0u) {
+            pr.pruned_rgs += 1u;
+            continue;
+        }
+        RowGroupInfo info;
+        info.rg_idx = rg;
+        info.row_start = tz.row_start(rg);
+        info.row_count = rc;
+        pr.surviving.push_back(info);
+        pr.surviving_rows += static_cast<uint64_t>(rc);
+    }
+}
+
+static bool PruneLinearTzdbRgsDirect(const TzdbTableHandle &tz, DuckTableEntry &dt,
+                                     const NativeScanSpec &scan,
+                                     const std::vector<GpuFiltTopNPredItem> &lin_preds,
+                                     const std::vector<uint32_t> &pred_cids,
+                                     RowGroupPruneResult &pr) {
+    if (lin_preds.empty()) {
+        BuildAllNonEmptyRgs(tz, pr);
+        return true;
+    }
+    std::vector<RgFilterPred> rg_preds;
+    rg_preds.reserve(lin_preds.size());
+    for (size_t i = 0u; i < lin_preds.size(); ++i) {
+        tqex_gpu_store::ResFixedPred rp;
+        std::memset(&rp, 0, sizeof(rp));
+        rp.col_idx = pred_cids[i];
+        rp.op = lin_preds[i].op;
+        rp.in_count = lin_preds[i].in_count;
+        rp.vals[0] = lin_preds[i].vals[0];
+        RgFilterPred rgp;
+        const LogicalType pt =
+            (lin_preds[i].scan_slot < scan.output_types.size())
+                ? scan.output_types[lin_preds[i].scan_slot]
+                : dt.GetColumn(scan.column_ids[lin_preds[i].scan_slot].ToLogical()).GetType();
+        if (RowGroupPruner::FromResFixedPred(rp, pt, rgp)) {
+            rg_preds.push_back(rgp);
+        } else if (lin_preds[i].op == kCpuPredIsNull || lin_preds[i].op == kCpuPredIsNotNull) {
+            rgp.col_primary_idx = static_cast<idx_t>(pred_cids[i]);
+            rgp.col_type = pt;
+            rgp.op = (lin_preds[i].op == kCpuPredIsNull) ? RG_PRED_IS_NULL : RG_PRED_IS_NOT_NULL;
+            rg_preds.push_back(rgp);
+        }
+    }
+    return RowGroupPruner::PruneRowGroupsTzdb(tz, rg_preds, pr);
+}
+
+static bool PruneTzdbRgsDirect(const TzdbTableHandle &tz, DuckTableEntry &dt,
+                               const NativeScanSpec &scan, const GpuFiltTopNPredSet &pset,
+                               RowGroupPruneResult &pr) {
+    if (pset.fixed_preds.empty() && !pset.has_nonempty_str && !pset.has_like) {
+        BuildAllNonEmptyRgs(tz, pr);
+        return true;
+    }
     std::vector<RgFilterPred> rg_preds;
     rg_preds.reserve(pset.fixed_preds.size());
     for (size_t i = 0u; i < pset.fixed_preds.size(); ++i) {
@@ -1376,9 +1738,14 @@ static bool PruneTzdbRgs(ClientContext &ctx, DuckTableEntry &dt, const NativeSca
         RgFilterPred rgp;
         if (RowGroupPruner::FromResFixedPred(rp, scan.output_types[pi.scan_slot], rgp)) {
             rg_preds.push_back(rgp);
+        } else if (pi.op == kCpuPredIsNull || pi.op == kCpuPredIsNotNull) {
+            rgp.col_primary_idx = static_cast<idx_t>(rp.col_idx);
+            rgp.col_type = scan.output_types[pi.scan_slot];
+            rgp.op = (pi.op == kCpuPredIsNull) ? RG_PRED_IS_NULL : RG_PRED_IS_NOT_NULL;
+            rg_preds.push_back(rgp);
         }
     }
-    if (!RowGroupPruner::PruneRowGroups(ctx, dt, rg_preds, rg_view, pr)) {
+    if (!RowGroupPruner::PruneRowGroupsTzdb(tz, rg_preds, pr)) {
         return false;
     }
     uint32_t extra_pruned = 0u;
@@ -1386,8 +1753,8 @@ static bool PruneTzdbRgs(ClientContext &ctx, DuckTableEntry &dt, const NativeSca
         const StorageIndex ne_si =
             ResolveLateFetchStorageIndex(dt, scan.column_ids[pset.nonempty_str_slot]);
         uint32_t p = 0u;
-        GpuFiltTopNPruneByStringStats(rg_view, ne_si.GetPrimaryIndex(), true, 0u, false,
-                                      pr.surviving, pr.surviving_rows, p);
+        RowGroupPruner::PruneSurvivingByTzdbStringStats(tz, ne_si.GetPrimaryIndex(), true, 0u,
+                                                        false, pr.surviving, pr.surviving_rows, p);
         extra_pruned += p;
     }
     if (pset.has_like && !pr.surviving.empty()) {
@@ -1395,33 +1762,104 @@ static bool PruneTzdbRgs(ClientContext &ctx, DuckTableEntry &dt, const NativeSca
         const uint32_t min_len =
             (pset.like_negate == 0) ? static_cast<uint32_t>(pset.like_lit.size()) : 0u;
         uint32_t p = 0u;
-        GpuFiltTopNPruneByStringStats(rg_view, lk_si.GetPrimaryIndex(), false, min_len,
-                                      pset.like_negate != 0, pr.surviving, pr.surviving_rows, p);
+        RowGroupPruner::PruneSurvivingByTzdbStringStats(tz, lk_si.GetPrimaryIndex(), false, min_len,
+                                                        pset.like_negate != 0, pr.surviving,
+                                                        pr.surviving_rows, p);
         extra_pruned += p;
     }
     pr.pruned_rgs += extra_pruned;
     return true;
 }
 
-static void ComputeSurvivingColWork(const TzdbTableHandle &tz, const std::vector<uint32_t> &cols,
-                                    const std::vector<RowGroupInfo> &surviving,
-                                    uint64_t &total_comp_bytes_out, uint64_t &rle_const_chunks_out,
-                                    uint64_t &total_chunks_out) {
-    total_comp_bytes_out = 0ULL;
-    rle_const_chunks_out = 0ULL;
-    total_chunks_out = 0ULL;
+static uint64_t SumUniqueColCompressedBytes(const TzdbTableHandle &tz,
+                                            const std::vector<uint32_t> &cols) {
+    if (cols.empty()) return 0ULL;
     std::vector<uint32_t> uniq = cols;
     std::sort(uniq.begin(), uniq.end());
     uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+    uint64_t sum = 0ULL;
+    for (size_t i = 0u; i < uniq.size(); ++i) {
+        sum += tz.ColumnCompressedBytes(uniq[i]);
+    }
+    return sum;
+}
+
+static void ComputeAllRgsWork(const TzdbTableHandle &tz, const std::vector<uint32_t> &cols,
+                              uint64_t stop_inner_cap, uint64_t &total_inner_bytes_out,
+                              uint64_t &rle_const_chunks_out, uint64_t &total_chunks_out,
+                              bool &exceeded_inner_out) {
+    total_inner_bytes_out = 0ULL;
+    rle_const_chunks_out = 0ULL;
+    total_chunks_out = 0ULL;
+    exceeded_inner_out = false;
+    const uint32_t nrg = tz.rg_count();
+    if (cols.empty() || nrg == 0u) return;
+
+    std::vector<uint32_t> uniq = cols;
+    std::sort(uniq.begin(), uniq.end());
+    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+    if (uniq.size() > 1u) {
+        std::sort(uniq.begin(), uniq.end(), [&](uint32_t a, uint32_t b) {
+            return tz.ColumnCompressedBytes(a) > tz.ColumnCompressedBytes(b);
+        });
+    }
+    for (size_t ci = 0u; ci < uniq.size(); ++ci) {
+        const uint32_t cidx = uniq[ci];
+        for (uint32_t rg = 0u; rg < nrg; ++rg) {
+            if (tz.row_count(rg) == 0u) continue;
+            const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
+            total_inner_bytes_out += cd.uncompressed_bytes;
+            ++total_chunks_out;
+            if (cd.inner_codec == TZDB_INNER_CONSTANT || cd.inner_codec == TZDB_INNER_RLE ||
+                cd.validity_mode == TZDB_VAL_ALL_NULL) {
+                ++rle_const_chunks_out;
+            }
+            if (total_inner_bytes_out > stop_inner_cap) {
+                exceeded_inner_out = true;
+                return;
+            }
+        }
+    }
+}
+
+static void ComputeSurvivingColWork(const TzdbTableHandle &tz, const std::vector<uint32_t> &cols,
+                                    const std::vector<RowGroupInfo> &surviving,
+                                    uint64_t stop_comp_cap, uint64_t stop_inner_cap,
+                                    uint64_t &total_comp_bytes_out,
+                                    uint64_t &total_inner_bytes_out,
+                                    uint64_t &rle_const_chunks_out, uint64_t &total_chunks_out,
+                                    bool &exceeded_cap_out) {
+    total_comp_bytes_out = 0ULL;
+    total_inner_bytes_out = 0ULL;
+    rle_const_chunks_out = 0ULL;
+    total_chunks_out = 0ULL;
+    exceeded_cap_out = false;
+    if (cols.empty() || surviving.empty()) return;
+
+    std::vector<uint32_t> uniq = cols;
+    std::sort(uniq.begin(), uniq.end());
+    uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+    // Inspect largest columns first (via O(1) ColumnCompressedBytes) so oversized plans
+    // trip stop_comp_cap before touching smaller columns' lazy chunk descriptors.
+    if (uniq.size() > 1u) {
+        std::sort(uniq.begin(), uniq.end(), [&](uint32_t a, uint32_t b) {
+            return tz.ColumnCompressedBytes(a) > tz.ColumnCompressedBytes(b);
+        });
+    }
     for (size_t ci = 0u; ci < uniq.size(); ++ci) {
         const uint32_t cidx = uniq[ci];
         for (size_t ri = 0u; ri < surviving.size(); ++ri) {
             const TzdbChunkDesc &cd = tz.chunk(cidx, surviving[ri].rg_idx);
             total_comp_bytes_out += cd.compressed_bytes;
+            total_inner_bytes_out += cd.uncompressed_bytes;
             ++total_chunks_out;
             if (cd.inner_codec == TZDB_INNER_CONSTANT || cd.inner_codec == TZDB_INNER_RLE ||
                 cd.validity_mode == TZDB_VAL_ALL_NULL) {
                 ++rle_const_chunks_out;
+            }
+            if (total_comp_bytes_out > stop_comp_cap || total_inner_bytes_out > stop_inner_cap) {
+                exceeded_cap_out = true;
+                return;
             }
         }
     }
@@ -1492,9 +1930,9 @@ struct UngroupedAggAccum {
     int64_t max_v = std::numeric_limits<int64_t>::min();
 };
 
-static bool IsShape1UngroupedEligible(ClientContext &ctx, DuckTableEntry &dt,
-                                      const TzdbTableHandle &tz, const NativePlan &plan,
-                                      uint64_t &out_work_bytes) {
+static bool IsShape1UngroupedEligible(DuckTableEntry &dt, const TzdbTableHandle &tz,
+                                      const NativePlan &plan, bool gpu_ready,
+                                      uint64_t &out_work_bytes, CpuPlanPruneHandoff &handoff) {
     out_work_bytes = 0ULL;
     const NativeScanSpec &scan = *plan.scan;
     if (plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN) {
@@ -1530,33 +1968,83 @@ static bool IsShape1UngroupedEligible(ClientContext &ctx, DuckTableEntry &dt,
         const StorageIndex si = ResolveLateFetchStorageIndex(dt, scan.column_ids[col_slot]);
         std::vector<uint32_t> cols = pred_cids;
         cols.push_back(static_cast<uint32_t>(si.GetPrimaryIndex()));
+        const uint64_t total_col_comp = SumUniqueColCompressedBytes(tz, cols);
 
-        std::vector<RgFilterPred> rg_preds;
-        for (size_t i = 0u; i < lin_preds.size(); ++i) {
-            tqex_gpu_store::ResFixedPred rp;
-            std::memset(&rp, 0, sizeof(rp));
-            rp.col_idx = pred_cids[i];
-            rp.op = lin_preds[i].op;
-            rp.in_count = lin_preds[i].in_count;
-            rp.vals[0] = lin_preds[i].vals[0];
-            RgFilterPred rgp;
-            const LogicalType pt = (lin_preds[i].scan_slot < scan.output_types.size())
-                                       ? scan.output_types[lin_preds[i].scan_slot]
-                                       : dt.GetColumn(scan.column_ids[lin_preds[i].scan_slot].ToLogical()).GetType();
-            if (RowGroupPruner::FromResFixedPred(rp, pt, rgp)) rg_preds.push_back(rgp);
+        if (lin_preds.empty()) {
+            out_work_bytes = total_col_comp;
+            if (gpu_ready) {
+                if (total_col_comp > kWarmCompCap) return false;
+                uint64_t inner_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+                bool exceeded_inner = false;
+                ComputeAllRgsWork(tz, cols, kWarmInnerCap, inner_bytes, rle_cnt, tot_chunks,
+                                  exceeded_inner);
+                if (exceeded_inner) return false;
+            } else {
+                if (total_col_comp > kRleUngroupedCompCap) return false;
+                if (total_col_comp > kSmallUngroupedCompCap) {
+                    uint64_t inner_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+                    bool exceeded_inner = false;
+                    ComputeAllRgsWork(tz, cols, std::numeric_limits<uint64_t>::max(), inner_bytes,
+                                      rle_cnt, tot_chunks, exceeded_inner);
+                    const bool rle_dom = (tot_chunks > 0ULL && rle_cnt * 2ULL >= tot_chunks);
+                    if (!rle_dom) return false;
+                }
+            }
+            handoff.has_linear_preds = true;
+            handoff.linear_preds.clear();
+            handoff.linear_pred_cids.clear();
+            handoff.has_prune = false;
+            return true;
         }
-        RowGroupCollectionView rg_view;
-        RowGroupPruneResult pr;
-        if (!RowGroupPruner::PruneRowGroups(ctx, dt, rg_preds, rg_view, pr)) return false;
 
-        uint64_t comp_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
-        ComputeSurvivingColWork(tz, cols, pr.surviving, comp_bytes, rle_cnt, tot_chunks);
+        if (!gpu_ready && total_col_comp <= kSmallUngroupedCompCap) {
+            out_work_bytes = total_col_comp;
+            handoff.has_linear_preds = true;
+            handoff.linear_preds = std::move(lin_preds);
+            handoff.linear_pred_cids = std::move(pred_cids);
+            handoff.has_prune = false;
+            return true;
+        }
+
+        RowGroupPruneResult pr;
+        if (!PruneLinearTzdbRgsDirect(tz, dt, scan, lin_preds, pred_cids, pr)) return false;
+        if (pr.surviving.empty()) {
+            out_work_bytes = 0ULL;
+            handoff.has_linear_preds = true;
+            handoff.linear_preds = std::move(lin_preds);
+            handoff.linear_pred_cids = std::move(pred_cids);
+            handoff.has_prune = true;
+            handoff.prune_result = std::move(pr);
+            return true;
+        }
+        if (pr.pruned_rgs == 0u) {
+            if (gpu_ready && total_col_comp > kWarmCompCap) return false;
+            if (!gpu_ready && total_col_comp > kRleUngroupedCompCap) return false;
+        }
+
+        const uint64_t stop_comp = gpu_ready ? kWarmCompCap : kRleUngroupedCompCap;
+        const uint64_t stop_inner =
+            gpu_ready ? kWarmInnerCap : std::numeric_limits<uint64_t>::max();
+        uint64_t comp_bytes = 0ULL, inner_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+        bool exceeded = false;
+        ComputeSurvivingColWork(tz, cols, pr.surviving, stop_comp, stop_inner, comp_bytes,
+                                inner_bytes, rle_cnt, tot_chunks, exceeded);
         out_work_bytes = comp_bytes;
-        const bool rle_dom = (tot_chunks > 0ULL && rle_cnt * 2ULL >= tot_chunks);
-        return (comp_bytes <= kSmallUngroupedCompCap) ||
-               (rle_dom && comp_bytes <= kRleUngroupedCompCap) ||
-               (pr.pruned_rgs > 0u && pr.surviving_rows <= kPrunedMaxRows &&
-                comp_bytes <= kPrunedGroupedCompCap);
+        if (exceeded) return false;
+        if (!gpu_ready) {
+            const bool rle_dom = (tot_chunks > 0ULL && rle_cnt * 2ULL >= tot_chunks);
+            const bool ok = (comp_bytes <= kSmallUngroupedCompCap) ||
+                            (rle_dom && comp_bytes <= kRleUngroupedCompCap) ||
+                            (pr.pruned_rgs > 0u && pr.surviving_rows <= kPrunedMaxRows &&
+                             comp_bytes <= kPrunedGroupedCompCap);
+            if (!ok) return false;
+        }
+        handoff.has_linear_preds = true;
+        handoff.linear_preds = std::move(lin_preds);
+        handoff.linear_pred_cids = std::move(pred_cids);
+        handoff.has_prune = true;
+        handoff.prune_result = std::move(pr);
+        return true;
     }
 
     if (plan.kind != NativePlanKind::UNGROUPED_AGGREGATE_SCAN) return false;
@@ -1628,18 +2116,78 @@ static bool IsShape1UngroupedEligible(ClientContext &ctx, DuckTableEntry &dt,
         cols.push_back(static_cast<uint32_t>(si.GetPrimaryIndex()));
     }
 
-    RowGroupCollectionView rg_view;
-    RowGroupPruneResult pr;
-    if (!PruneTzdbRgs(ctx, dt, scan, pset, rg_view, pr)) return false;
+    const uint64_t total_col_comp = SumUniqueColCompressedBytes(tz, cols);
+    if (pset.fixed_preds.empty()) {
+        out_work_bytes = total_col_comp;
+        if (gpu_ready) {
+            if (total_col_comp > kWarmCompCap) return false;
+            uint64_t inner_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+            bool exceeded_inner = false;
+            ComputeAllRgsWork(tz, cols, kWarmInnerCap, inner_bytes, rle_cnt, tot_chunks,
+                              exceeded_inner);
+            if (exceeded_inner) return false;
+        } else {
+            if (total_col_comp > kRleUngroupedCompCap) return false;
+            if (total_col_comp > kSmallUngroupedCompCap) {
+                uint64_t inner_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+                bool exceeded_inner = false;
+                ComputeAllRgsWork(tz, cols, std::numeric_limits<uint64_t>::max(), inner_bytes,
+                                  rle_cnt, tot_chunks, exceeded_inner);
+                const bool rle_dom = (tot_chunks > 0ULL && rle_cnt * 2ULL >= tot_chunks);
+                if (!rle_dom) return false;
+            }
+        }
+        handoff.has_pred_set = true;
+        handoff.pred_set = std::move(pset);
+        handoff.has_prune = false;
+        return true;
+    }
 
-    uint64_t comp_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
-    ComputeSurvivingColWork(tz, cols, pr.surviving, comp_bytes, rle_cnt, tot_chunks);
+    if (!gpu_ready && total_col_comp <= kSmallUngroupedCompCap) {
+        out_work_bytes = total_col_comp;
+        handoff.has_pred_set = true;
+        handoff.pred_set = std::move(pset);
+        handoff.has_prune = false;
+        return true;
+    }
+
+    RowGroupPruneResult pr;
+    if (!PruneTzdbRgsDirect(tz, dt, scan, pset, pr)) return false;
+    if (pr.surviving.empty()) {
+        out_work_bytes = 0ULL;
+        handoff.has_pred_set = true;
+        handoff.pred_set = std::move(pset);
+        handoff.has_prune = true;
+        handoff.prune_result = std::move(pr);
+        return true;
+    }
+    if (pr.pruned_rgs == 0u) {
+        if (gpu_ready && total_col_comp > kWarmCompCap) return false;
+        if (!gpu_ready && total_col_comp > kRleUngroupedCompCap) return false;
+    }
+
+    const uint64_t stop_comp = gpu_ready ? kWarmCompCap : kRleUngroupedCompCap;
+    const uint64_t stop_inner =
+        gpu_ready ? kWarmInnerCap : std::numeric_limits<uint64_t>::max();
+    uint64_t comp_bytes = 0ULL, inner_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+    bool exceeded = false;
+    ComputeSurvivingColWork(tz, cols, pr.surviving, stop_comp, stop_inner, comp_bytes, inner_bytes,
+                            rle_cnt, tot_chunks, exceeded);
     out_work_bytes = comp_bytes;
-    const bool rle_dom = (tot_chunks > 0ULL && rle_cnt * 2ULL >= tot_chunks);
-    return (comp_bytes <= kSmallUngroupedCompCap) ||
-           (rle_dom && comp_bytes <= kRleUngroupedCompCap) ||
-           (pr.pruned_rgs > 0u && pr.surviving_rows <= kPrunedMaxRows &&
-            comp_bytes <= kPrunedGroupedCompCap);
+    if (exceeded) return false;
+    if (!gpu_ready) {
+        const bool rle_dom = (tot_chunks > 0ULL && rle_cnt * 2ULL >= tot_chunks);
+        const bool ok = (comp_bytes <= kSmallUngroupedCompCap) ||
+                        (rle_dom && comp_bytes <= kRleUngroupedCompCap) ||
+                        (pr.pruned_rgs > 0u && pr.surviving_rows <= kPrunedMaxRows &&
+                         comp_bytes <= kPrunedGroupedCompCap);
+        if (!ok) return false;
+    }
+    handoff.has_pred_set = true;
+    handoff.pred_set = std::move(pset);
+    handoff.has_prune = true;
+    handoff.prune_result = std::move(pr);
+    return true;
 }
 
 // Typed hoisted inner loops for TZDB_INNER_RLE reduction (strict-aliasing-clean memcpy loads).
@@ -2002,7 +2550,9 @@ static bool TryReduceSingleColCompressed(const TzdbChunkDesc &cd, const TzdbColS
 
 static bool ExecuteShape1Ungrouped(ExecutionContext &context, DuckTableEntry &dt,
                                    const TzdbTableHandle &tz, const NativePlan &plan,
-                                   DataChunk &chunk, exec_detail::TqexExecutionSourceState &state) {
+                                   DataChunk &chunk, exec_detail::TqexExecutionSourceState &state,
+                                   CpuPlanPruneHandoff *handoff) {
+    (void)context;
     const NativeScanSpec &scan = *plan.scan;
     if (plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN) {
         const idx_t col_slot = scan.projection_ids.empty()
@@ -2012,25 +2562,17 @@ static bool ExecuteShape1Ungrouped(ExecutionContext &context, DuckTableEntry &dt
             static_cast<uint32_t>(ResolveLateFetchStorageIndex(dt, scan.column_ids[col_slot]).GetPrimaryIndex());
         std::vector<GpuFiltTopNPredItem> lin_preds;
         std::vector<uint32_t> pred_cids;
-        if (!ExtractLinearPreds(plan, dt, lin_preds, pred_cids)) return false;
-
-        std::vector<RgFilterPred> rg_preds;
-        for (size_t i = 0u; i < lin_preds.size(); ++i) {
-            tqex_gpu_store::ResFixedPred rp;
-            std::memset(&rp, 0, sizeof(rp));
-            rp.col_idx = pred_cids[i];
-            rp.op = lin_preds[i].op;
-            rp.in_count = lin_preds[i].in_count;
-            rp.vals[0] = lin_preds[i].vals[0];
-            RgFilterPred rgp;
-            const LogicalType pt = (lin_preds[i].scan_slot < scan.output_types.size())
-                                       ? scan.output_types[lin_preds[i].scan_slot]
-                                       : dt.GetColumn(scan.column_ids[lin_preds[i].scan_slot].ToLogical()).GetType();
-            if (RowGroupPruner::FromResFixedPred(rp, pt, rgp)) rg_preds.push_back(rgp);
+        if (handoff && handoff->has_linear_preds) {
+            lin_preds = std::move(handoff->linear_preds);
+            pred_cids = std::move(handoff->linear_pred_cids);
+        } else if (!ExtractLinearPreds(plan, dt, lin_preds, pred_cids)) {
+            return false;
         }
-        RowGroupCollectionView rg_view;
+
         RowGroupPruneResult pr;
-        if (!RowGroupPruner::PruneRowGroups(context.client, dt, rg_preds, rg_view, pr)) {
+        if (handoff && handoff->has_prune) {
+            pr = std::move(handoff->prune_result);
+        } else if (!PruneLinearTzdbRgsDirect(tz, dt, scan, lin_preds, pred_cids, pr)) {
             return false;
         }
         if (pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(pr.pruned_rgs));
@@ -2182,10 +2724,17 @@ static bool ExecuteShape1Ungrouped(ExecutionContext &context, DuckTableEntry &dt
 
     // UNGROUPED_AGGREGATE_SCAN
     GpuFiltTopNPredSet pset;
-    if (!GpuFiltTopNExtractAllPredicates(plan, false, 8u, pset)) return false;
-    RowGroupCollectionView rg_view;
+    if (handoff && handoff->has_pred_set) {
+        pset = std::move(handoff->pred_set);
+    } else if (!GpuFiltTopNExtractAllPredicates(plan, false, 8u, pset)) {
+        return false;
+    }
     RowGroupPruneResult pr;
-    if (!PruneTzdbRgs(context.client, dt, scan, pset, rg_view, pr)) return false;
+    if (handoff && handoff->has_prune) {
+        pr = std::move(handoff->prune_result);
+    } else if (!PruneTzdbRgsDirect(tz, dt, scan, pset, pr)) {
+        return false;
+    }
     if (pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(pr.pruned_rgs));
 
     std::vector<uint32_t> rg_ids;
@@ -2489,32 +3038,8 @@ static bool ExecuteShape1Ungrouped(ExecutionContext &context, DuckTableEntry &dt
 // Shape 2: Small / Pruned Grouped Aggregate (1..5 Keys, Fixed/VARCHAR/Temporal/CASE)
 // ============================================================================
 
-struct CpuGroupedKeyDesc {
-    enum Kind { FIXED = 0, VARCHAR = 1, TEMPORAL = 2, STRING_CASE = 3 };
-    Kind kind = FIXED;
-    uint32_t col_idx = 0u;
-    LogicalType type;
-    int32_t temporal_opcode = 0;
-};
-
-struct CpuGroupedPlanInfo {
-    std::vector<CpuGroupedKeyDesc> keys;
-    std::vector<int32_t> agg_kinds; // TQEX_GROUPED_AGGREGATE_KIND_*
-    std::vector<int32_t> agg_cids;  // -1 for COUNT_STAR
-    std::vector<LogicalType> agg_result_types;
-    std::vector<uint32_t> case_pred_cids;
-    std::vector<int32_t> case_pred_ops;
-    std::vector<int64_t> case_pred_vals;
-    std::string case_else_lit;
-    uint32_t case_src_cidx = 0u;
-    bool has_case = false;
-    GpuFiltTopNPredSet pset;
-    std::vector<uint32_t> all_cols;
-};
-
-static bool AnalyzeShape2Grouped(ClientContext &ctx, DuckTableEntry &dt, const TzdbTableHandle &tz,
-                                 const NativePlan &plan, CpuGroupedPlanInfo &info,
-                                 RowGroupPruneResult &pr_out) {
+static bool ExtractShape2GroupedInfo(DuckTableEntry &dt, const NativePlan &plan,
+                                     CpuGroupedPlanInfo &info) {
     if (plan.kind != NativePlanKind::GROUPED_AGGREGATE_SCAN || !plan.scan ||
         !plan.scan->projection_ids.empty() || plan.grouped_unordered_limit ||
         plan.grouped_filtered_topn || plan.grouped_having_count_greater_than >= 0 ||
@@ -2682,14 +3207,15 @@ static bool AnalyzeShape2Grouped(ClientContext &ctx, DuckTableEntry &dt, const T
         }
     }
 
-    RowGroupCollectionView rg_view;
-    if (!PruneTzdbRgs(ctx, dt, scan, info.pset, rg_view, pr_out)) return false;
+    return true;
+}
 
-    uint64_t comp_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
-    ComputeSurvivingColWork(tz, info.all_cols, pr_out.surviving, comp_bytes, rle_cnt, tot_chunks);
+static bool IsShape2GroupedEligible(DuckTableEntry &dt, const TzdbTableHandle &tz,
+                                    const NativePlan &plan, bool gpu_ready,
+                                    CpuPlanPruneHandoff &handoff) {
+    CpuGroupedPlanInfo info;
+    if (!ExtractShape2GroupedInfo(dt, plan, info)) return false;
 
-    // High-cardinality multi-VARCHAR grouping is memory-bandwidth / hash-table bound on CPU
-    // and runs much faster on GPU; keep multi-string heavy groups on the GPU path.
     size_t num_str_keys = 0u;
     for (size_t k = 0u; k < info.keys.size(); ++k) {
         if (info.keys[k].kind == CpuGroupedKeyDesc::VARCHAR ||
@@ -2697,16 +3223,83 @@ static bool AnalyzeShape2Grouped(ClientContext &ctx, DuckTableEntry &dt, const T
             ++num_str_keys;
         }
     }
-    if (num_str_keys >= 2u && pr_out.surviving_rows > 200000ULL &&
-        comp_bytes > (4ULL * kMiB)) {
-        return false;
+
+    const uint64_t total_col_comp = SumUniqueColCompressedBytes(tz, info.all_cols);
+    const bool has_filters =
+        !info.pset.fixed_preds.empty() || info.pset.has_like || info.pset.has_nonempty_str;
+
+    if (!has_filters) {
+        if (gpu_ready) {
+            if (total_col_comp > kWarmCompCap || tz.total_rows() > kWarmGroupedMaxRows) {
+                return false;
+            }
+            uint64_t inner_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+            bool exceeded_inner = false;
+            ComputeAllRgsWork(tz, info.all_cols, kWarmInnerCap, inner_bytes, rle_cnt, tot_chunks,
+                              exceeded_inner);
+            if (exceeded_inner) return false;
+        } else {
+            if (num_str_keys >= 2u && tz.total_rows() > 200000ULL &&
+                total_col_comp > (4ULL * kMiB)) {
+                return false;
+            }
+            if (total_col_comp > kSmallGroupedCompCap) return false;
+        }
+        handoff.has_grouped_info = true;
+        handoff.grouped_info = std::move(info);
+        handoff.has_prune = false;
+        return true;
     }
 
-    const bool small_full = (comp_bytes <= kSmallGroupedCompCap);
-    const bool pruned_small =
-        (pr_out.pruned_rgs > 0u && pr_out.surviving_rows <= kPrunedMaxRows &&
-         comp_bytes <= kPrunedGroupedCompCap);
-    return small_full || pruned_small;
+    if (!gpu_ready && total_col_comp <= kSmallGroupedCompCap &&
+        !(num_str_keys >= 2u && tz.total_rows() > 200000ULL && total_col_comp > (4ULL * kMiB))) {
+        handoff.has_grouped_info = true;
+        handoff.grouped_info = std::move(info);
+        handoff.has_prune = false;
+        return true;
+    }
+
+    RowGroupPruneResult pr;
+    if (!PruneTzdbRgsDirect(tz, dt, *plan.scan, info.pset, pr)) return false;
+    if (pr.surviving.empty()) {
+        handoff.has_grouped_info = true;
+        handoff.grouped_info = std::move(info);
+        handoff.has_prune = true;
+        handoff.prune_result = std::move(pr);
+        return true;
+    }
+
+    if (gpu_ready) {
+        if (pr.surviving_rows > kWarmGroupedMaxRows) return false;
+        if (pr.pruned_rgs == 0u && total_col_comp > kWarmCompCap) return false;
+        uint64_t comp_bytes = 0ULL, inner_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+        bool exceeded = false;
+        ComputeSurvivingColWork(tz, info.all_cols, pr.surviving, kWarmCompCap, kWarmInnerCap,
+                                comp_bytes, inner_bytes, rle_cnt, tot_chunks, exceeded);
+        if (exceeded) return false;
+    } else {
+        const bool can_pruned_small =
+            (pr.pruned_rgs > 0u && pr.surviving_rows <= kPrunedMaxRows);
+        const uint64_t max_cap = can_pruned_small ? kPrunedGroupedCompCap : kSmallGroupedCompCap;
+        if (pr.pruned_rgs == 0u && total_col_comp > max_cap) return false;
+        uint64_t comp_bytes = 0ULL, inner_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+        bool exceeded = false;
+        ComputeSurvivingColWork(tz, info.all_cols, pr.surviving, max_cap,
+                                std::numeric_limits<uint64_t>::max(), comp_bytes, inner_bytes,
+                                rle_cnt, tot_chunks, exceeded);
+        if (exceeded) return false;
+        // High-cardinality multi-VARCHAR grouping is memory-bandwidth / hash-table bound on CPU
+        // and runs much faster on GPU; keep multi-string heavy groups on the GPU path.
+        if (num_str_keys >= 2u && pr.surviving_rows > 200000ULL && comp_bytes > (4ULL * kMiB)) {
+            return false;
+        }
+    }
+
+    handoff.has_grouped_info = true;
+    handoff.grouped_info = std::move(info);
+    handoff.has_prune = true;
+    handoff.prune_result = std::move(pr);
+    return true;
 }
 
 // Local RG integer-coded group key (up to 5 keys; VARCHAR keys stored as uint32_t RG dict code
@@ -2935,7 +3528,8 @@ static bool TryFilterSingleColCompressedLocal(const TzdbChunkDesc &cd, const Tzd
 static bool ExecuteShape2Grouped(ExecutionContext &context, DuckTableEntry &dt,
                                  const TzdbTableHandle &tz, const NativePlan &plan,
                                  DataChunk &chunk, exec_detail::TqexExecutionSourceState &state,
-                                 SourceResultType &out_res) {
+                                 SourceResultType &out_res, CpuPlanPruneHandoff *handoff) {
+    (void)context;
     // Handle multi-chunk pagination if already materialized.
     if (state.stage_materialized) {
         const size_t total =
@@ -2961,8 +3555,17 @@ static bool ExecuteShape2Grouped(ExecutionContext &context, DuckTableEntry &dt,
     }
 
     CpuGroupedPlanInfo info;
+    if (handoff && handoff->has_grouped_info) {
+        info = std::move(handoff->grouped_info);
+    } else if (!ExtractShape2GroupedInfo(dt, plan, info)) {
+        return false;
+    }
     RowGroupPruneResult pr;
-    if (!AnalyzeShape2Grouped(context.client, dt, tz, plan, info, pr)) return false;
+    if (handoff && handoff->has_prune) {
+        pr = std::move(handoff->prune_result);
+    } else if (!PruneTzdbRgsDirect(tz, dt, *plan.scan, info.pset, pr)) {
+        return false;
+    }
     if (pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(pr.pruned_rgs));
 
     if (pr.surviving.empty()) {
@@ -4697,8 +5300,9 @@ static bool ExecuteShape2Grouped(ExecutionContext &context, DuckTableEntry &dt,
 // Shape 3: Selective / Point-Equality FILTERED_SCAN (with RLE/CONST/DICT Fast Path)
 // ============================================================================
 
-static bool IsShape3FilteredEligible(ClientContext &ctx, DuckTableEntry &dt,
-                                     const TzdbTableHandle &tz, const NativePlan &plan) {
+static bool IsShape3FilteredEligible(DuckTableEntry &dt, const TzdbTableHandle &tz,
+                                     const NativePlan &plan, bool gpu_ready,
+                                     CpuPlanPruneHandoff &handoff) {
     if (plan.kind != NativePlanKind::FILTERED_SCAN || !plan.scan ||
         !plan.scan->projection_ids.empty() || !plan.string_filters.empty() ||
         !plan.string_transforms.empty() || plan.string_case ||
@@ -4732,17 +5336,49 @@ static bool IsShape3FilteredEligible(ClientContext &ctx, DuckTableEntry &dt,
     }
     if (!has_eq_or_in) return false;
 
-    RowGroupCollectionView rg_view;
-    RowGroupPruneResult pr;
-    if (!PruneTzdbRgs(ctx, dt, scan, pset, rg_view, pr)) return false;
+    const uint64_t total_col_comp = SumUniqueColCompressedBytes(tz, cols);
+    if (!gpu_ready && total_col_comp <= kSmallUngroupedCompCap) {
+        handoff.has_pred_set = true;
+        handoff.pred_set = std::move(pset);
+        handoff.has_prune = false;
+        return true;
+    }
 
-    uint64_t comp_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
-    ComputeSurvivingColWork(tz, cols, pr.surviving, comp_bytes, rle_cnt, tot_chunks);
-    const bool rle_dom = (tot_chunks > 0ULL && rle_cnt * 2ULL >= tot_chunks);
-    return (comp_bytes <= kSmallUngroupedCompCap) ||
-           (rle_dom && comp_bytes <= kRleUngroupedCompCap) ||
-           (pr.pruned_rgs > 0u && pr.surviving_rows <= kPrunedMaxRows &&
-            comp_bytes <= kPrunedGroupedCompCap);
+    RowGroupPruneResult pr;
+    if (!PruneTzdbRgsDirect(tz, dt, scan, pset, pr)) return false;
+    if (pr.surviving.empty()) {
+        handoff.has_pred_set = true;
+        handoff.pred_set = std::move(pset);
+        handoff.has_prune = true;
+        handoff.prune_result = std::move(pr);
+        return true;
+    }
+    if (pr.pruned_rgs == 0u) {
+        if (gpu_ready && total_col_comp > kWarmCompCap) return false;
+        if (!gpu_ready && total_col_comp > kRleUngroupedCompCap) return false;
+    }
+
+    const uint64_t stop_comp = gpu_ready ? kWarmCompCap : kRleUngroupedCompCap;
+    const uint64_t stop_inner =
+        gpu_ready ? kWarmInnerCap : std::numeric_limits<uint64_t>::max();
+    uint64_t comp_bytes = 0ULL, inner_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+    bool exceeded = false;
+    ComputeSurvivingColWork(tz, cols, pr.surviving, stop_comp, stop_inner, comp_bytes, inner_bytes,
+                            rle_cnt, tot_chunks, exceeded);
+    if (exceeded) return false;
+    if (!gpu_ready) {
+        const bool rle_dom = (tot_chunks > 0ULL && rle_cnt * 2ULL >= tot_chunks);
+        const bool ok = (comp_bytes <= kSmallUngroupedCompCap) ||
+                        (rle_dom && comp_bytes <= kRleUngroupedCompCap) ||
+                        (pr.pruned_rgs > 0u && pr.surviving_rows <= kPrunedMaxRows &&
+                         comp_bytes <= kPrunedGroupedCompCap);
+        if (!ok) return false;
+    }
+    handoff.has_pred_set = true;
+    handoff.pred_set = std::move(pset);
+    handoff.has_prune = true;
+    handoff.prune_result = std::move(pr);
+    return true;
 }
 
 // Value-first blocked SIMD scan for TZDB_INNER_RLE equality predicates: scans ONLY `rv`
@@ -5074,7 +5710,7 @@ static bool TryFilterSingleColCompressedLocal(const TzdbChunkDesc &cd, const Tzd
 static bool ExecuteShape3Filtered(ExecutionContext &context, DuckTableEntry &dt,
                                   const TzdbTableHandle &tz, const NativePlan &plan,
                                   DataChunk &chunk, exec_detail::TqexExecutionSourceState &state,
-                                  SourceResultType &out_res) {
+                                  SourceResultType &out_res, CpuPlanPruneHandoff *handoff) {
     if (state.stage_materialized) {
         const size_t total =
             state.stage_output_columns.empty() ? 0u : state.stage_output_columns[0].size();
@@ -5100,12 +5736,20 @@ static bool ExecuteShape3Filtered(ExecutionContext &context, DuckTableEntry &dt,
 
     const NativeScanSpec &scan = *plan.scan;
     GpuFiltTopNPredSet pset;
-    if (!GpuFiltTopNExtractAllPredicates(plan, false, 8u, pset) || pset.fixed_preds.empty()) {
+    if (handoff && handoff->has_pred_set) {
+        pset = std::move(handoff->pred_set);
+    } else if (!GpuFiltTopNExtractAllPredicates(plan, false, 8u, pset)) {
         return false;
     }
-    RowGroupCollectionView rg_view;
+    if (pset.fixed_preds.empty()) {
+        return false;
+    }
     RowGroupPruneResult pr;
-    if (!PruneTzdbRgs(context.client, dt, scan, pset, rg_view, pr)) return false;
+    if (handoff && handoff->has_prune) {
+        pr = std::move(handoff->prune_result);
+    } else if (!PruneTzdbRgsDirect(tz, dt, scan, pset, pr)) {
+        return false;
+    }
     if (pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(pr.pruned_rgs));
 
     if (pr.surviving.empty()) {
@@ -5336,11 +5980,13 @@ static bool ValidateOrderedOutputCols(DuckTableEntry &dt, const NativePlan &plan
     return true;
 }
 
-static bool IsShape4FixedTopKEligible(ClientContext &ctx, DuckTableEntry &dt,
-                                      const TzdbTableHandle &tz, const NativePlan &plan) {
+static bool IsShape4FixedTopKEligible(DuckTableEntry &dt, const TzdbTableHandle &tz,
+                                      const NativePlan &plan, bool gpu_ready,
+                                      CpuPlanPruneHandoff &handoff) {
     if (plan.kind != NativePlanKind::ORDERED_FILTERED_SCAN || !plan.scan ||
         !plan.scan->projection_ids.empty() || plan.ordered_limit <= 0 ||
-        plan.ordered_offset < 0 || plan.ordered_limit + plan.ordered_offset > 1024 ||
+        plan.ordered_offset < 0 || plan.ordered_limit > 1024 ||
+        plan.ordered_offset > 1024 - plan.ordered_limit ||
         plan.ordered_sort_keys.empty() || plan.ordered_sort_keys.size() > 2u ||
         !plan.string_transforms.empty() || plan.string_case ||
         !plan.expression_instructions.empty()) {
@@ -5371,10 +6017,190 @@ static bool IsShape4FixedTopKEligible(ClientContext &ctx, DuckTableEntry &dt,
     GpuFiltTopNPredSet pset;
     if (!GpuFiltTopNExtractAllPredicates(plan, true, 4u, pset)) return false;
 
-    RowGroupCollectionView rg_view;
+    const uint32_t k0_cidx = static_cast<uint32_t>(
+        ResolveLateFetchStorageIndex(dt, scan.column_ids[plan.ordered_sort_keys[0].source_index])
+            .GetPrimaryIndex());
+    const bool desc0 = (plan.ordered_sort_keys[0].order_type != 0);
+    const bool nf0 = (plan.ordered_sort_keys[0].null_order != 0);
+    const bool has_filters =
+        !pset.fixed_preds.empty() || pset.has_like || pset.has_nonempty_str;
+
+    if (gpu_ready) {
+        std::vector<uint32_t> key_cols;
+        key_cols.push_back(k0_cidx);
+        if (plan.ordered_sort_keys.size() == 2u) {
+            key_cols.push_back(static_cast<uint32_t>(
+                ResolveLateFetchStorageIndex(
+                    dt, scan.column_ids[plan.ordered_sort_keys[1].source_index])
+                    .GetPrimaryIndex()));
+        }
+        if (!has_filters) {
+            const uint64_t total_key_comp = SumUniqueColCompressedBytes(tz, key_cols);
+            if (total_key_comp <= kWarmCompCap) {
+                uint64_t inner_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+                bool exceeded_inner = false;
+                ComputeAllRgsWork(tz, key_cols, kWarmInnerCap, inner_bytes, rle_cnt, tot_chunks,
+                                  exceeded_inner);
+                if (!exceeded_inner) {
+                    handoff.has_pred_set = true;
+                    handoff.pred_set = std::move(pset);
+                    handoff.has_prune = false;
+                    return true;
+                }
+            }
+            // Provable single-batch early-termination check for unfiltered clustered Top-K:
+            // only stay on CPU when the first <= 16 RGs strictly prune all remaining RGs and
+            // fit within the warm sub-millisecond byte caps.
+            struct WarmRgBound {
+                uint32_t rg_idx;
+                uint32_t row_count;
+                uint64_t null_cnt;
+                int64_t mn;
+                int64_t mx;
+                bool has_mm;
+            };
+            const uint32_t nrg = tz.rg_count();
+            std::vector<WarmRgBound> bounds;
+            bounds.reserve(nrg);
+            for (uint32_t rg = 0u; rg < nrg; ++rg) {
+                const uint32_t rc = tz.row_count(rg);
+                if (rc == 0u) continue;
+                const TzdbChunkDesc &cd = tz.chunk(k0_cidx, rg);
+                bounds.push_back(WarmRgBound{
+                    rg, rc, cd.zone_map.null_count, cd.zone_map.min_i64, cd.zone_map.max_i64,
+                    cd.zone_map.has_min_max != 0u && !cd.zone_map.is_floating &&
+                        !cd.zone_map.is_unsigned});
+            }
+            if (bounds.empty()) {
+                handoff.has_pred_set = true;
+                handoff.pred_set = std::move(pset);
+                handoff.has_prune = false;
+                return true;
+            }
+            std::sort(bounds.begin(), bounds.end(),
+                      [&](const WarmRgBound &a, const WarmRgBound &b) {
+                          if (nf0 && (a.null_cnt > 0ULL) != (b.null_cnt > 0ULL)) {
+                              return a.null_cnt > 0ULL;
+                          }
+                          if (a.has_mm != b.has_mm) return !a.has_mm;
+                          if (desc0 ? (a.mx != b.mx) : (a.mn != b.mn)) {
+                              return desc0 ? (a.mx > b.mx) : (a.mn < b.mn);
+                          }
+                          return a.rg_idx < b.rg_idx;
+                      });
+            const size_t K = static_cast<size_t>(plan.ordered_limit + plan.ordered_offset);
+            const size_t w1 = std::min<size_t>(16u, bounds.size());
+            bool provably_terminates = (w1 == bounds.size());
+            if (!provably_terminates) {
+                const WarmRgBound &nxt = bounds[w1];
+                uint64_t w1_nulls = 0ULL;
+                uint64_t non_null_rows = 0ULL;
+                bool prefix_has_mm = true;
+                int64_t guar_cutoff = desc0 ? std::numeric_limits<int64_t>::max()
+                                            : std::numeric_limits<int64_t>::min();
+                for (size_t i = 0u; i < w1; ++i) {
+                    w1_nulls += bounds[i].null_cnt;
+                    if (nf0 && w1_nulls >= K && nxt.null_cnt == 0ULL) {
+                        provably_terminates = true;
+                        break;
+                    }
+                    if (!bounds[i].has_mm) {
+                        prefix_has_mm = false;
+                    } else if (prefix_has_mm) {
+                        const uint64_t nn =
+                            (bounds[i].row_count > bounds[i].null_cnt)
+                                ? (static_cast<uint64_t>(bounds[i].row_count) - bounds[i].null_cnt)
+                                : 0ULL;
+                        if (nn > 0ULL) {
+                            if (desc0) {
+                                if (bounds[i].mn < guar_cutoff) guar_cutoff = bounds[i].mn;
+                            } else {
+                                if (bounds[i].mx > guar_cutoff) guar_cutoff = bounds[i].mx;
+                            }
+                            non_null_rows += nn;
+                            if (non_null_rows >= K && nxt.has_mm &&
+                                (!nf0 || nxt.null_cnt == 0ULL) &&
+                                (desc0 ? (nxt.mx < guar_cutoff) : (nxt.mn > guar_cutoff))) {
+                                provably_terminates = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!provably_terminates) return false;
+            std::vector<RowGroupInfo> w1_rgs;
+            w1_rgs.reserve(w1);
+            for (size_t i = 0u; i < w1; ++i) {
+                RowGroupInfo ri;
+                ri.rg_idx = bounds[i].rg_idx;
+                ri.row_count = bounds[i].row_count;
+                w1_rgs.push_back(ri);
+            }
+            uint64_t comp_bytes = 0ULL, inner_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+            bool exceeded = false;
+            ComputeSurvivingColWork(tz, key_cols, w1_rgs, kWarmCompCap, kWarmInnerCap, comp_bytes,
+                                    inner_bytes, rle_cnt, tot_chunks, exceeded);
+            if (exceeded) return false;
+            handoff.has_pred_set = true;
+            handoff.pred_set = std::move(pset);
+            handoff.has_prune = false;
+            return true;
+        }
+
+        // Warm filtered Top-K: stay on CPU only if all surviving filter + sort columns fit
+        // within the warm sub-millisecond budget.
+        std::vector<uint32_t> scan_cols = key_cols;
+        for (size_t i = 0u; i < pset.fixed_preds.size(); ++i) {
+            scan_cols.push_back(static_cast<uint32_t>(
+                ResolveLateFetchStorageIndex(dt, scan.column_ids[pset.fixed_preds[i].scan_slot])
+                    .GetPrimaryIndex()));
+        }
+        if (pset.has_nonempty_str) {
+            scan_cols.push_back(static_cast<uint32_t>(
+                ResolveLateFetchStorageIndex(dt, scan.column_ids[pset.nonempty_str_slot])
+                    .GetPrimaryIndex()));
+        }
+        if (pset.has_like) {
+            scan_cols.push_back(static_cast<uint32_t>(
+                ResolveLateFetchStorageIndex(dt, scan.column_ids[pset.like_slot])
+                    .GetPrimaryIndex()));
+        }
+
+        RowGroupPruneResult pr;
+        if (!PruneTzdbRgsDirect(tz, dt, scan, pset, pr)) return false;
+        if (pr.surviving.empty()) {
+            handoff.has_pred_set = true;
+            handoff.pred_set = std::move(pset);
+            handoff.has_prune = true;
+            handoff.prune_result = std::move(pr);
+            return true;
+        }
+        if (pr.pruned_rgs == 0u && SumUniqueColCompressedBytes(tz, scan_cols) > kWarmCompCap) {
+            return false;
+        }
+        uint64_t comp_bytes = 0ULL, inner_bytes = 0ULL, rle_cnt = 0ULL, tot_chunks = 0ULL;
+        bool exceeded = false;
+        ComputeSurvivingColWork(tz, scan_cols, pr.surviving, kWarmCompCap, kWarmInnerCap,
+                                comp_bytes, inner_bytes, rle_cnt, tot_chunks, exceeded);
+        if (exceeded) return false;
+        handoff.has_pred_set = true;
+        handoff.pred_set = std::move(pset);
+        handoff.has_prune = true;
+        handoff.prune_result = std::move(pr);
+        return true;
+    }
+
+    // Cold-GPU avoidance mode (!gpu_ready): preserve full ZoneMap-guided Top-K coverage.
     RowGroupPruneResult pr;
-    if (!PruneTzdbRgs(ctx, dt, scan, pset, rg_view, pr)) return false;
-    if (pr.surviving.empty() || pr.surviving_rows <= kPrunedMaxRows) return true;
+    if (!PruneTzdbRgsDirect(tz, dt, scan, pset, pr)) return false;
+    if (pr.surviving.empty() || pr.surviving_rows <= kPrunedMaxRows) {
+        handoff.has_pred_set = true;
+        handoff.pred_set = std::move(pset);
+        handoff.has_prune = true;
+        handoff.prune_result = std::move(pr);
+        return true;
+    }
     // Unpruned full-table VARCHAR LIKE combined with wide multi-column late materialization
     // is memory-bandwidth bound on CPU and runs much faster on GPU.
     if (pr.surviving_rows > kPrunedMaxRows && pset.has_like && out_cids.size() > 16u) {
@@ -5382,11 +6208,6 @@ static bool IsShape4FixedTopKEligible(ClientContext &ctx, DuckTableEntry &dt,
     }
 
     // General ZoneMap clustering / early-termination selectivity check on primary sort key:
-    const uint32_t k0_cidx = static_cast<uint32_t>(
-        ResolveLateFetchStorageIndex(dt, scan.column_ids[plan.ordered_sort_keys[0].source_index])
-            .GetPrimaryIndex());
-    const bool desc0 = (plan.ordered_sort_keys[0].order_type != 0);
-
     struct RgBound {
         int64_t mn;
         int64_t mx;
@@ -5418,30 +6239,46 @@ static bool IsShape4FixedTopKEligible(ClientContext &ctx, DuckTableEntry &dt,
     const size_t mid = bounds.size() / 2u;
     if (!bounds[mid].has_mm) return false;
     // Span-relative median clustering test: admits clustered/semi-sorted key distributions where
-    // early ZoneMap waves prune the vast majority of RGs, while rejecting uniform random keys.
+    // early ZoneMap batches prune the vast majority of RGs, while rejecting uniform random keys.
+    bool clustered = false;
     if (desc0) {
         const __int128 shift =
             static_cast<__int128>(global_max) - static_cast<__int128>(bounds[mid].mx);
-        return shift * 10 >= span;
+        clustered = (shift * 10 >= span);
+    } else {
+        const __int128 shift =
+            static_cast<__int128>(bounds[mid].mn) - static_cast<__int128>(global_min);
+        clustered = (shift * 10 >= span);
     }
-    const __int128 shift =
-        static_cast<__int128>(bounds[mid].mn) - static_cast<__int128>(global_min);
-    return shift * 10 >= span;
+    if (!clustered) return false;
+    handoff.has_pred_set = true;
+    handoff.pred_set = std::move(pset);
+    handoff.has_prune = true;
+    handoff.prune_result = std::move(pr);
+    return true;
 }
 
 static bool ExecuteShape4FixedTopK(ExecutionContext &context, DuckTableEntry &dt,
                                    const TzdbTableHandle &tz, const NativePlan &plan,
-                                   DataChunk &chunk, exec_detail::TqexExecutionSourceState &state) {
+                                   DataChunk &chunk, exec_detail::TqexExecutionSourceState &state,
+                                   CpuPlanPruneHandoff *handoff) {
     const NativeScanSpec &scan = *plan.scan;
     std::vector<uint32_t> out_cids;
     if (!ValidateOrderedOutputCols(dt, plan, out_cids)) return false;
 
     GpuFiltTopNPredSet pset;
-    if (!GpuFiltTopNExtractAllPredicates(plan, true, 4u, pset)) return false;
+    if (handoff && handoff->has_pred_set) {
+        pset = std::move(handoff->pred_set);
+    } else if (!GpuFiltTopNExtractAllPredicates(plan, true, 4u, pset)) {
+        return false;
+    }
 
-    RowGroupCollectionView rg_view;
     RowGroupPruneResult pr;
-    if (!PruneTzdbRgs(context.client, dt, scan, pset, rg_view, pr)) return false;
+    if (handoff && handoff->has_prune) {
+        pr = std::move(handoff->prune_result);
+    } else if (!PruneTzdbRgsDirect(tz, dt, scan, pset, pr)) {
+        return false;
+    }
     if (pr.pruned_rgs > 0u) AddStorageRgPruned(static_cast<int64_t>(pr.pruned_rgs));
 
     SetStorageBackend("tzdb");
@@ -6084,11 +6921,13 @@ static bool ExecuteShape4FixedTopK(ExecutionContext &context, DuckTableEntry &dt
 // Shape 5: Sorted-Dictionary VARCHAR Top-K (Substream-Prefix Pruned, Zero Codes Read!)
 // ============================================================================
 
-static bool IsShape5VarcharTopKEligible(ClientContext &ctx, DuckTableEntry &dt,
-                                        const TzdbTableHandle &tz, const NativePlan &plan) {
+static bool IsShape5VarcharTopKEligible(DuckTableEntry &dt, const TzdbTableHandle &tz,
+                                        const NativePlan &plan, bool gpu_ready,
+                                        CpuPlanPruneHandoff &handoff) {
     if (plan.kind != NativePlanKind::ORDERED_FILTERED_SCAN || !plan.scan ||
         !plan.scan->projection_ids.empty() || plan.ordered_limit <= 0 ||
-        plan.ordered_offset < 0 || plan.ordered_limit + plan.ordered_offset > 1024 ||
+        plan.ordered_offset < 0 || plan.ordered_limit > 1024 ||
+        plan.ordered_offset > 1024 - plan.ordered_limit ||
         plan.ordered_sort_keys.size() != 1u || !plan.string_transforms.empty() ||
         plan.string_case || !plan.expression_instructions.empty()) {
         return false;
@@ -6113,6 +6952,11 @@ static bool IsShape5VarcharTopKEligible(ClientContext &ctx, DuckTableEntry &dt,
 
     const uint32_t cidx = static_cast<uint32_t>(
         ResolveLateFetchStorageIndex(dt, scan.column_ids[ks.source_index]).GetPrimaryIndex());
+    // Warm-GPU steady state: bail out in O(1) without touching per-RG chunk descriptors when
+    // the sort column exceeds the warm sorted-dictionary prefix budget.
+    if (gpu_ready && tz.ColumnCompressedBytes(cidx) > kWarmShape5CompCap) {
+        return false;
+    }
     // Require all RGs to be sorted-dict substream or constant (O(num_rgs) footer check, 0 I/O).
     for (uint32_t rg = 0u; rg < tz.rg_count(); ++rg) {
         const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
@@ -6122,7 +6966,9 @@ static bool IsShape5VarcharTopKEligible(ClientContext &ctx, DuckTableEntry &dt,
             return false;
         }
     }
-    (void)ctx;
+    handoff.has_pred_set = true;
+    handoff.pred_set = std::move(pset);
+    handoff.has_prune = false;
     return true;
 }
 
@@ -6449,7 +7295,8 @@ static bool ReadRgVarcharDictPrefix(const TzdbTableHandle &tz, uint32_t col_idx,
 static bool ExecuteShape5VarcharTopK(ExecutionContext &context, DuckTableEntry &dt,
                                      const TzdbTableHandle &tz, const NativePlan &plan,
                                      DataChunk &chunk,
-                                     exec_detail::TqexExecutionSourceState &state) {
+                                     exec_detail::TqexExecutionSourceState &state,
+                                     CpuPlanPruneHandoff *handoff) {
     const NativeScanSpec &scan = *plan.scan;
     std::vector<uint32_t> out_cids;
     if (!ValidateOrderedOutputCols(dt, plan, out_cids)) return false;
@@ -6461,7 +7308,11 @@ static bool ExecuteShape5VarcharTopK(ExecutionContext &context, DuckTableEntry &
     const bool nulls_first = (ks.null_order != 0);
 
     GpuFiltTopNPredSet pset;
-    if (!GpuFiltTopNExtractAllPredicates(plan, false, 0u, pset)) return false;
+    if (handoff && handoff->has_pred_set) {
+        pset = std::move(handoff->pred_set);
+    } else if (!GpuFiltTopNExtractAllPredicates(plan, false, 0u, pset)) {
+        return false;
+    }
     const bool skip_empty = pset.has_nonempty_str;
     const bool only_sort_col_out = (out_cids.size() == 1u && out_cids[0] == col_idx);
 
@@ -6802,6 +7653,9 @@ static bool ExecuteShape5VarcharTopK(ExecutionContext &context, DuckTableEntry &
 
 bool IsSmallTzdbCpuPlanEligible(ClientContext &context, const NativePlan &plan,
                                 TqexExecutionMode mode) {
+    CpuPlanPruneHandoff &slot = GetPlanHandoffSlot();
+    slot.Reset();
+
     if (!CpuFastPathEnabled()) return false;
     // Only route in AUTO mode (explicit TQEX_GPU / TQEX_HYBRID / forced-variant / CPU-LibTorch
     // tests keep their exact existing execution paths).
@@ -6813,50 +7667,99 @@ bool IsSmallTzdbCpuPlanEligible(ClientContext &context, const NativePlan &plan,
         plan.grouped_update_many_policy == TqexFusionPolicy::REQUIRED) {
         return false;
     }
+    if (!QuickStructuralPrecheck(plan)) return false;
 
     DuckTableEntry *dt = nullptr;
     std::shared_ptr<TzdbTableHandle> tz;
     if (!ResolveTzdbTable(context, plan, dt, tz)) return false;
 
-    uint64_t work_bytes = 0ULL;
-    if (IsShape1UngroupedEligible(context, *dt, *tz, plan, work_bytes)) {
-        if (CpuFastPathTraceEnabled()) {
-            std::fprintf(stderr, "TQEX_TZDB_CPU_TRACE eligible=1 shape=1_ungrouped work_bytes=%llu\n",
-                         static_cast<unsigned long long>(work_bytes));
-        }
-        return true;
-    }
-    if (plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN) {
-        CpuGroupedPlanInfo ginfo;
-        RowGroupPruneResult gpr;
-        if (AnalyzeShape2Grouped(context, *dt, *tz, plan, ginfo, gpr)) {
+    // Lock-free atomic readiness check (zero dlopen / zero GPU driver touch): when GPU is
+    // already warm, gpu_init_cost == 0 and only sub-millisecond plans stay on CPU.
+    const bool gpu_ready =
+        !CpuFastPathForceColdBudgets() && NativeAggregateBackend::IsFastScanReadyNow();
+
+    auto commit_handoff = [&]() {
+        slot.plan_ptr = &plan;
+        slot.ctx_ptr = &context;
+        slot.storage_ptr = &dt->GetStorage();
+        slot.kind = plan.kind;
+        slot.table_hash = tz->table_hash();
+        slot.plan_fingerprint = ComputePlanFingerprint(plan);
+        slot.tz_weak = tz;
+    };
+
+    if (plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN ||
+        plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN) {
+        uint64_t work_bytes = 0ULL;
+        if (IsShape1UngroupedEligible(*dt, *tz, plan, gpu_ready, work_bytes, slot)) {
+            commit_handoff();
             if (CpuFastPathTraceEnabled()) {
                 std::fprintf(stderr,
-                             "TQEX_TZDB_CPU_TRACE eligible=1 shape=2_grouped surv_rgs=%zu surv_rows=%llu\n",
-                             gpr.surviving.size(),
-                             static_cast<unsigned long long>(gpr.surviving_rows));
+                             "TQEX_TZDB_CPU_TRACE eligible=1 shape=1_ungrouped gpu_ready=%d work_bytes=%llu\n",
+                             gpu_ready ? 1 : 0, static_cast<unsigned long long>(work_bytes));
             }
             return true;
         }
+        slot.Reset();
+        return false;
     }
-    if (IsShape3FilteredEligible(context, *dt, *tz, plan)) {
-        if (CpuFastPathTraceEnabled()) {
-            std::fprintf(stderr, "TQEX_TZDB_CPU_TRACE eligible=1 shape=3_filtered\n");
+    if (plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN) {
+        if (IsShape2GroupedEligible(*dt, *tz, plan, gpu_ready, slot)) {
+            commit_handoff();
+            if (CpuFastPathTraceEnabled()) {
+                std::fprintf(stderr,
+                             "TQEX_TZDB_CPU_TRACE eligible=1 shape=2_grouped gpu_ready=%d surv_rgs=%zu surv_rows=%llu\n",
+                             gpu_ready ? 1 : 0,
+                             slot.has_prune ? slot.prune_result.surviving.size()
+                                            : static_cast<size_t>(tz->rg_count()),
+                             static_cast<unsigned long long>(
+                                 slot.has_prune ? slot.prune_result.surviving_rows
+                                                : tz->total_rows()));
+            }
+            return true;
         }
-        return true;
+        slot.Reset();
+        return false;
     }
-    if (IsShape4FixedTopKEligible(context, *dt, *tz, plan)) {
-        if (CpuFastPathTraceEnabled()) {
-            std::fprintf(stderr, "TQEX_TZDB_CPU_TRACE eligible=1 shape=4_fixed_topk\n");
+    if (plan.kind == NativePlanKind::FILTERED_SCAN) {
+        if (IsShape3FilteredEligible(*dt, *tz, plan, gpu_ready, slot)) {
+            commit_handoff();
+            if (CpuFastPathTraceEnabled()) {
+                std::fprintf(stderr,
+                             "TQEX_TZDB_CPU_TRACE eligible=1 shape=3_filtered gpu_ready=%d\n",
+                             gpu_ready ? 1 : 0);
+            }
+            return true;
         }
-        return true;
+        slot.Reset();
+        return false;
     }
-    if (IsShape5VarcharTopKEligible(context, *dt, *tz, plan)) {
-        if (CpuFastPathTraceEnabled()) {
-            std::fprintf(stderr, "TQEX_TZDB_CPU_TRACE eligible=1 shape=5_varchar_topk\n");
+    if (plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN && !plan.ordered_sort_keys.empty()) {
+        if (plan.ordered_sort_keys[0].type.id() == LogicalTypeId::VARCHAR) {
+            if (IsShape5VarcharTopKEligible(*dt, *tz, plan, gpu_ready, slot)) {
+                commit_handoff();
+                if (CpuFastPathTraceEnabled()) {
+                    std::fprintf(stderr,
+                                 "TQEX_TZDB_CPU_TRACE eligible=1 shape=5_varchar_topk gpu_ready=%d\n",
+                                 gpu_ready ? 1 : 0);
+                }
+                return true;
+            }
+        } else {
+            if (IsShape4FixedTopKEligible(*dt, *tz, plan, gpu_ready, slot)) {
+                commit_handoff();
+                if (CpuFastPathTraceEnabled()) {
+                    std::fprintf(stderr,
+                                 "TQEX_TZDB_CPU_TRACE eligible=1 shape=4_fixed_topk gpu_ready=%d\n",
+                                 gpu_ready ? 1 : 0);
+                }
+                return true;
+            }
         }
-        return true;
+        slot.Reset();
+        return false;
     }
+    slot.Reset();
     return false;
 }
 
@@ -6870,6 +7773,17 @@ bool TryExecuteSmallTzdbOnCpu(ExecutionContext &context, const NativePlan &plan,
     std::shared_ptr<TzdbTableHandle> tz;
     if (!ResolveTzdbTable(context.client, plan, dt, tz)) return false;
 
+    CpuPlanPruneHandoff local_handoff;
+    CpuPlanPruneHandoff *handoff_ptr = nullptr;
+    {
+        CpuPlanPruneHandoff &slot = GetPlanHandoffSlot();
+        if (slot.Matches(context.client, plan, *dt, tz)) {
+            local_handoff = std::move(slot);
+            slot.Reset();
+            handoff_ptr = &local_handoff;
+        }
+    }
+
     if (plan.kind == NativePlanKind::UNGROUPED_AGGREGATE_SCAN ||
         plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN) {
         if (state.emitted) {
@@ -6879,13 +7793,13 @@ bool TryExecuteSmallTzdbOnCpu(ExecutionContext &context, const NativePlan &plan,
         }
         state.emitted = true;
         out_result = SourceResultType::FINISHED;
-        return ExecuteShape1Ungrouped(context, *dt, *tz, plan, chunk, state);
+        return ExecuteShape1Ungrouped(context, *dt, *tz, plan, chunk, state, handoff_ptr);
     }
     if (plan.kind == NativePlanKind::GROUPED_AGGREGATE_SCAN) {
-        return ExecuteShape2Grouped(context, *dt, *tz, plan, chunk, state, out_result);
+        return ExecuteShape2Grouped(context, *dt, *tz, plan, chunk, state, out_result, handoff_ptr);
     }
     if (plan.kind == NativePlanKind::FILTERED_SCAN) {
-        return ExecuteShape3Filtered(context, *dt, *tz, plan, chunk, state, out_result);
+        return ExecuteShape3Filtered(context, *dt, *tz, plan, chunk, state, out_result, handoff_ptr);
     }
     if (plan.kind == NativePlanKind::ORDERED_FILTERED_SCAN) {
         if (state.emitted) {
@@ -6897,9 +7811,9 @@ bool TryExecuteSmallTzdbOnCpu(ExecutionContext &context, const NativePlan &plan,
         out_result = SourceResultType::FINISHED;
         if (!plan.ordered_sort_keys.empty() &&
             plan.ordered_sort_keys[0].type.id() == LogicalTypeId::VARCHAR) {
-            return ExecuteShape5VarcharTopK(context, *dt, *tz, plan, chunk, state);
+            return ExecuteShape5VarcharTopK(context, *dt, *tz, plan, chunk, state, handoff_ptr);
         }
-        return ExecuteShape4FixedTopK(context, *dt, *tz, plan, chunk, state);
+        return ExecuteShape4FixedTopK(context, *dt, *tz, plan, chunk, state, handoff_ptr);
     }
     return false;
 }

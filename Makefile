@@ -98,6 +98,14 @@ verify-packaging:
 build-server:
 	env PATH="$(VENV)/bin:$$PATH" $(CMAKE) -S "$(CURDIR)/native/server" -B "$(CURDIR)/native/server/build" -G Ninja -DCMAKE_MAKE_PROGRAM="$(NINJA)" -DCMAKE_BUILD_TYPE=Release
 	env PATH="$(VENV)/bin:$$PATH" $(CMAKE) --build "$(CURDIR)/native/server/build" --parallel "$${CMAKE_BUILD_PARALLEL_LEVEL:-6}"
+	@if command -v strip >/dev/null 2>&1; then \
+		if [ -f "$(CURDIR)/duckdb_extension/build/release/src/libduckdb.so" ]; then \
+			strip --strip-unneeded "$(CURDIR)/duckdb_extension/build/release/src/libduckdb.so" || true; \
+		fi; \
+		if [ -f "$(CURDIR)/native/server/build/tenzza_http_server" ]; then \
+			strip --strip-unneeded "$(CURDIR)/native/server/build/tenzza_http_server" || true; \
+		fi; \
+	fi
 
 lint:
 	$(PYTHON) scripts/ci/check_anti_hack.py

@@ -29,7 +29,8 @@ extern "C" {
 
 #define TZDB_OUTER_FRAME_MAGIC     0x424D5A54u /* "TZMB" */
 #define TZDB_FOOTER_MAGIC          0x54465A54u /* "TZFT" */
-#define TZDB_FOOTER_FLAG_RG_AGG_STATS 1u       /* Footer appends TzdbRgAggStats[num_chunks] */
+#define TZDB_FOOTER_FLAG_RG_AGG_STATS 1u       /* Footer includes TzdbRgAggStats per chunk */
+#define TZDB_FOOTER_FLAG_COL_INDEXED  2u       /* Column-indexed lazy footer with per-column metadata blobs */
 
 /* 32-lane interleaved order-0 rANS wire constants (M = 4096, L = 2^16) */
 #define TZDB_RANS32_LOG_M          12u
@@ -110,18 +111,32 @@ typedef enum TzdbValidityMode {
  *
  * File layout:
  *   [0 .. 4095]                     TzdbSuperblock (4096 bytes)
- *   [4096 .. footer_offset - 1]     Stripe data regions. Within each stripe,
+ *   [4096 .. last_stripe_end - 1]   Stripe data regions. Within each stripe,
  *                                   column c's first RG chunk is 4096-byte
  *                                   aligned and all RGs of column c in that
  *                                   stripe are physically contiguous.
+ *   [last_stripe_end .. footer_offset - 1]
+ *                                   (When TZDB_FOOTER_FLAG_COL_INDEXED is set)
+ *                                   Independent per-column compressed blobs for
+ *                                   TzdbChunkDesc[total_rgs] (and optional
+ *                                   TzdbRgAggStats[total_rgs]), zero-padded to
+ *                                   4096-byte aligned footer_offset.
  *   [footer_offset .. EOF]          Footer payload (raw if footer_outer_codec == NONE,
  *                                   else wrapped in TzdbOuterFrameHeader).
  *
- * Uncompressed footer layout:
+ * Uncompressed legacy footer layout (TZDB_FOOTER_FLAG_COL_INDEXED == 0):
  *   TzdbFooterHeader                (32 bytes)
  *   TzdbColSchema[num_cols]         (num_cols * 136 bytes)
  *   TzdbStripeDesc[num_stripes]     (num_stripes * 40 bytes)
  *   TzdbChunkDesc[num_chunks]       (num_chunks * 136 bytes, ordered by stripe, col, rg)
+ *   [TzdbRgAggStats[num_chunks]]    (optional, when TZDB_FOOTER_FLAG_RG_AGG_STATS is set)
+ *
+ * Uncompressed column-indexed base footer layout (TZDB_FOOTER_FLAG_COL_INDEXED != 0):
+ *   TzdbFooterHeader                (32 bytes)
+ *   TzdbColSchema[num_cols]         (num_cols * 136 bytes)
+ *   TzdbStripeDesc[num_stripes]     (num_stripes * 40 bytes)
+ *   TzdbColFooterEntry[num_cols]    (num_cols * 48 bytes)
+ *   uint32_t rg_row_counts[total_rgs] (total_rgs * 4 bytes)
  */
 
 typedef struct TzdbSuperblock {
@@ -203,6 +218,24 @@ typedef struct TzdbFooterHeader {
     uint32_t flags;                       /* TZDB_FOOTER_FLAG_* bitmask */
     uint64_t total_rows;                  /* Must match superblock.total_rows */
 } TzdbFooterHeader;
+
+/* Per-column metadata directory entry in column-indexed base footers
+ * (TZDB_FOOTER_FLAG_COL_INDEXED). Enables O(touched_cols) lazy metadata loading on cold open
+ * while keeping column byte totals and ref-codec flags available in O(1) without I/O. */
+typedef struct TzdbColFooterEntry {
+    uint64_t chunks_file_offset;          /* File offset of column's TzdbChunkDesc[num_rgs] blob */
+    uint32_t chunks_compressed_bytes;     /* On-disk byte length of chunks blob */
+    uint32_t chunks_uncompressed_bytes;   /* Uncompressed bytes (num_rgs * sizeof(TzdbChunkDesc)) */
+    uint64_t col_compressed_bytes;        /* Total on-disk data bytes of this column across all RGs */
+    uint64_t agg_file_offset;             /* File offset of TzdbRgAggStats[num_rgs] blob (0 if absent) */
+    uint32_t agg_compressed_bytes;        /* On-disk byte length of agg stats blob (0 if absent) */
+    uint32_t agg_uncompressed_bytes;      /* Uncompressed bytes (num_rgs * sizeof(TzdbRgAggStats) or 0) */
+    uint32_t num_rgs;                     /* Exact row-group count for this column */
+    uint8_t chunks_outer_codec;           /* TqexBlockCodecKind for chunks blob */
+    uint8_t agg_outer_codec;              /* TqexBlockCodecKind for agg stats blob (NONE if absent) */
+    uint8_t col_has_ref_chunks;           /* 1 if any RG uses a cross-column ref codec, 0 otherwise */
+    uint8_t reserved;                     /* Must be 0 */
+} TzdbColFooterEntry;
 
 /* General per-RG aggregate summary appended in v2 footers when TZDB_FOOTER_FLAG_RG_AGG_STATS
  * is set (ordered identically to TzdbChunkDesc[num_chunks]). Enables O(num_rgs) metadata
@@ -485,6 +518,7 @@ static_assert(sizeof(TzdbStripeDesc) == 40u, "TzdbStripeDesc must be 40 bytes");
 static_assert(sizeof(TzdbRgZoneMap) == 80u, "TzdbRgZoneMap must be 80 bytes");
 static_assert(sizeof(TzdbChunkDesc) == 136u, "TzdbChunkDesc must be 136 bytes");
 static_assert(sizeof(TzdbFooterHeader) == 32u, "TzdbFooterHeader must be 32 bytes");
+static_assert(sizeof(TzdbColFooterEntry) == 48u, "TzdbColFooterEntry must be 48 bytes");
 static_assert(sizeof(TzdbRgAggStats) == 40u, "TzdbRgAggStats must be 40 bytes");
 static_assert(sizeof(TzdbOuterFrameHeader) == 16u, "TzdbOuterFrameHeader must be 16 bytes");
 static_assert(sizeof(TzdbOuterBlockDesc) == 16u, "TzdbOuterBlockDesc must be 16 bytes");

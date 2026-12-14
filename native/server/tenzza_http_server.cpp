@@ -8,10 +8,12 @@
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/uhugeint.hpp"
+#include "duckdb/main/client_context.hpp"
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <link.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -117,29 +119,36 @@ std::string ComputeDefaultMemoryLimit() {
         }
     }
     uint64_t bytes = 0;
-    std::ifstream f("/proc/meminfo");
-    for (std::string line; std::getline(f, line);) {
-        if (line.rfind("MemTotal:", 0) == 0) {
-            std::istringstream iss(line.substr(9));
-            uint64_t kb = 0;
-            if (iss >> kb) bytes = kb * 1024ULL;
-            break;
+    const long ps = ::sysconf(_SC_PAGESIZE), pp = ::sysconf(_SC_PHYS_PAGES);
+    if (ps > 0 && pp > 0) {
+        bytes = static_cast<uint64_t>(ps) * static_cast<uint64_t>(pp);
+    } else {
+        std::ifstream f("/proc/meminfo");
+        for (std::string line; std::getline(f, line);) {
+            if (line.rfind("MemTotal:", 0) == 0) {
+                std::istringstream iss(line.substr(9));
+                uint64_t kb = 0;
+                if (iss >> kb) bytes = kb * 1024ULL;
+                break;
+            }
         }
-    }
-    if (bytes == 0) {
-        const long ps = ::sysconf(_SC_PAGESIZE), pp = ::sysconf(_SC_PHYS_PAGES);
-        if (ps > 0 && pp > 0) bytes = static_cast<uint64_t>(ps) * static_cast<uint64_t>(pp);
     }
     const uint64_t gb = bytes > 0 ? std::max<uint64_t>(6ULL, (bytes * 3ULL / 4ULL) >> 30) : 6ULL;
     return std::to_string(gb) + "GB";
 }
 
 std::string DetectRuntimeMode() {
-    std::ifstream maps("/proc/self/maps");
-    for (std::string line; std::getline(maps, line);) {
-        if (line.find("libtqex_libtorch.so") != std::string::npos) return "LIBTORCH";
-    }
-    return "FAST_ONLY";
+    bool found = false;
+    ::dl_iterate_phdr(
+        [](struct dl_phdr_info *info, size_t, void *data) -> int {
+            if (info && info->dlpi_name && std::strstr(info->dlpi_name, "libtqex_libtorch.so") != nullptr) {
+                *static_cast<bool *>(data) = true;
+                return 1;
+            }
+            return 0;
+        },
+        &found);
+    return found ? "LIBTORCH" : "FAST_ONLY";
 }
 
 bool HasGpuDeviceNode() {
@@ -187,35 +196,53 @@ fs::path CanonFile(const fs::path &p) {
 }
 
 fs::path FindFastGpuLibrary() {
-    std::vector<fs::path> cands;
+    auto try_cand = [](const fs::path &p) -> fs::path { return CanonFile(p); };
+    if (const std::string fast_ov = Trim(GetEnvFirst({"TQEX_ROCM_FAST_LIBRARY"})); !fast_ov.empty()) {
+        if (fs::path f = try_cand(fs::path(fast_ov)); !f.empty()) return f;
+    }
     if (const std::string ov = Trim(GetEnvFirst({"TQEX_LIBTORCH_LIBRARY"})); !ov.empty()) {
         fs::path p(ov);
-        if (p.filename() == "libtqex_libtorch.so") cands.push_back(p.parent_path() / "libtqex_rocm_fast.so");
-        else if (p.filename() == "libtqex_rocm_fast.so") cands.push_back(p);
+        if (p.filename() == "libtqex_libtorch.so") {
+            if (fs::path f = try_cand(p.parent_path() / "libtqex_rocm_fast.so"); !f.empty()) return f;
+        } else if (p.filename() == "libtqex_rocm_fast.so") {
+            if (fs::path f = try_cand(p); !f.empty()) return f;
+        }
+    }
+    if (const std::string root = Trim(GetEnvFirst({"TQEX_PROJECT_ROOT"})); !root.empty()) {
+        if (fs::path f = try_cand(fs::path(root) / "native/build/libtqex_rocm_fast.so"); !f.empty()) return f;
     }
     if (const std::string ext = Trim(GetEnvFirst({"TQEX_DUCKDB_EXTENSION"})); !ext.empty()) {
         std::error_code ec;
         fs::path d = fs::weakly_canonical(fs::path(ext), ec).parent_path();
-        cands.push_back(d / "libtqex_rocm_fast.so");
-        cands.push_back(d / "../../../../../native/build/libtqex_rocm_fast.so");
-        cands.push_back(d / "../../../native/build/libtqex_rocm_fast.so");
-    }
-    if (const std::string root = Trim(GetEnvFirst({"TQEX_PROJECT_ROOT"})); !root.empty()) {
-        cands.push_back(fs::path(root) / "native/build/libtqex_rocm_fast.so");
+        for (const fs::path &c : {d / "libtqex_rocm_fast.so",
+                                  d / "../../../../../native/build/libtqex_rocm_fast.so",
+                                  d / "../../../native/build/libtqex_rocm_fast.so"}) {
+            if (fs::path f = try_cand(c); !f.empty()) return f;
+        }
     }
     const fs::path ed = ExeDir();
-    cands.push_back(ed / "../../build/libtqex_rocm_fast.so");
-    cands.push_back(ed / "../../../native/build/libtqex_rocm_fast.so");
-    cands.push_back(fs::current_path() / "native/build/libtqex_rocm_fast.so");
-    for (const auto &c : cands) { if (fs::path f = CanonFile(c); !f.empty()) return f; }
+    for (const fs::path &c : {ed / "../../build/libtqex_rocm_fast.so",
+                              ed / "../../../native/build/libtqex_rocm_fast.so"}) {
+        if (fs::path f = try_cand(c); !f.empty()) return f;
+    }
+    if (fs::path f = try_cand(fs::current_path() / "native/build/libtqex_rocm_fast.so"); !f.empty()) return f;
     return {};
 }
 
 void ConfigureFastGpuEnvOnly() {
+    // Enable lazy HIP module loading before any GPU library is ever dlopen'd
+    // (respects explicit user override via overwrite=0).
+    ::setenv("HIP_MODULE_LAZY_LOADING", "1", 0);
+    const char *fast_ov = std::getenv("TQEX_ROCM_FAST_LIBRARY");
+    const char *lt_ov = std::getenv("TQEX_LIBTORCH_LIBRARY");
+    if ((fast_ov && fast_ov[0]) || (lt_ov && lt_ov[0])) {
+        return;
+    }
+    // Locate the fast GPU backend library path via TQEX_ROCM_FAST_LIBRARY without
+    // setting TQEX_LIBTORCH_LIBRARY, preserving deferred lazy GPU initialization overlap.
     const fs::path lib = FindFastGpuLibrary();
     if (!lib.empty()) {
-        const std::string libtorch_sibling = (lib.parent_path() / "libtqex_libtorch.so").string();
-        ::setenv("TQEX_LIBTORCH_LIBRARY", libtorch_sibling.c_str(), 0);
+        ::setenv("TQEX_ROCM_FAST_LIBRARY", lib.c_str(), 0);
     }
 }
 
@@ -236,16 +263,15 @@ void *WarmFastGpuRuntime(const std::string &device) {
 }
 
 fs::path FindExtensionPath() {
-    std::vector<fs::path> cands;
     if (const std::string cfg = Trim(GetEnvFirst({"TQEX_DUCKDB_EXTENSION"})); !cfg.empty()) {
-        cands.emplace_back(cfg);
-    } else {
-        const fs::path rel("duckdb_extension/build/release/extension/tqex_planner/tqex_planner.duckdb_extension");
-        if (const std::string root = Trim(GetEnvFirst({"TQEX_PROJECT_ROOT"})); !root.empty()) cands.push_back(fs::path(root) / rel);
-        cands.push_back(ExeDir() / "../../.." / rel);
-        cands.push_back(fs::current_path() / rel);
+        return CanonFile(fs::path(cfg));
     }
-    for (const auto &c : cands) { if (fs::path f = CanonFile(c); !f.empty()) return f; }
+    const fs::path rel("duckdb_extension/build/release/extension/tqex_planner/tqex_planner.duckdb_extension");
+    if (const std::string root = Trim(GetEnvFirst({"TQEX_PROJECT_ROOT"})); !root.empty()) {
+        if (fs::path f = CanonFile(fs::path(root) / rel); !f.empty()) return f;
+    }
+    if (fs::path f = CanonFile(ExeDir() / "../../.." / rel); !f.empty()) return f;
+    if (fs::path f = CanonFile(fs::current_path() / rel); !f.empty()) return f;
     return {};
 }
 
@@ -497,7 +523,7 @@ struct ServerConfig {
     std::string host = "127.0.0.1", db_path = "database.duckdb", parquet_path, storage_mode;
     std::string mode = "auto", device, memory_limit, temp_dir;
     int port = 8000, threads = 8, workers = 16, query_timeout_ms = 0;
-    bool zero_ingest_parquet = false, explicit_device = false, require_native = false;
+    bool zero_ingest_parquet = false, explicit_device = false, explicit_temp_dir = false, require_native = false;
     bool read_only = true, trace_status = false;
 };
 
@@ -729,17 +755,50 @@ public:
     }
 
 private:
-    static void ConfigureSession(duckdb::Connection &conn, const std::string &mode,
-                                 const std::string &device, bool req_native) {
-        const std::string batch =
-            "SET tqex_execution_mode='" + SqlQuote(mode) + "'; "
-            "SET tqex_device='" + SqlQuote(device) + "'; "
-            "SET tqex_required=" + std::string(req_native ? "true" : "false") + "; "
-            "SET tqex_expression_fusion='auto';";
-        auto r = conn.Query(batch);
-        if (!r || r->HasError()) {
-            throw std::runtime_error("failed session options: " + (r ? r->GetError() : "null"));
+    static bool HasLocalDuckDbSuffix(const std::string &path) {
+        if (path.empty() || path == ":memory:" || path.find(':') != std::string::npos) return false;
+        const std::string low = ToLowerAscii(path);
+        return (low.size() > 3 && low.compare(low.size() - 3, 3, ".db") == 0) ||
+               (low.size() > 7 && low.compare(low.size() - 7, 7, ".duckdb") == 0);
+    }
+
+    // Configure TQEX extension options directly through DuckDB's C++ DBConfig /
+    // ClientConfig API (invoking each option's registered validator & hook opt-in
+    // callback) without parsing or executing 4 separate SQL SET statements.
+    // Returns false if tqex_planner options are not registered on this DatabaseInstance.
+    static bool ConfigureSessionDirect(duckdb::Connection &conn, const std::string &mode,
+                                       const std::string &device, bool req_native) {
+        auto &ctx = *conn.context;
+        auto &db_cfg = duckdb::DBConfig::GetConfig(ctx);
+        {
+            duckdb::lock_guard<duckdb::mutex> lk(db_cfg.config_lock);
+            if (db_cfg.extension_parameters.find("tqex_execution_mode") == db_cfg.extension_parameters.end()) {
+                return false;
+            }
         }
+        auto apply = [&](const char *name, duckdb::Value val) {
+            duckdb::LogicalType target_type;
+            duckdb::set_option_callback_t set_fn = nullptr;
+            {
+                duckdb::lock_guard<duckdb::mutex> lk(db_cfg.config_lock);
+                auto it = db_cfg.extension_parameters.find(name);
+                if (it == db_cfg.extension_parameters.end()) {
+                    throw std::runtime_error(std::string("missing extension option: ") + name);
+                }
+                target_type = it->second.type;
+                set_fn = it->second.set_function;
+            }
+            duckdb::Value target = val.DefaultCastAs(target_type);
+            if (set_fn) {
+                set_fn(ctx, duckdb::SetScope::SESSION, target);
+            }
+            ctx.config.set_variables[name] = std::move(target);
+        };
+        apply("tqex_execution_mode", duckdb::Value(mode));
+        apply("tqex_device", duckdb::Value(device));
+        apply("tqex_required", duckdb::Value::BOOLEAN(req_native));
+        apply("tqex_expression_fusion", duckdb::Value("auto"));
+        return true;
     }
 
     static std::string QueryHookStatusJson(duckdb::Connection &conn) {
@@ -792,42 +851,55 @@ private:
         }
     }
 
-    void OpenWithDevice(const std::string &chosen_device, const fs::path &ext_path) {
+    void OpenWithDevice(const std::string &chosen_device) {
         duckdb::DBConfig db_cfg;
         db_cfg.options.allow_unsigned_extensions = true;
+        db_cfg.options.autoinstall_known_extensions = false;
+        db_cfg.options.autoload_known_extensions = false;
         if (cfg_.db_path != ":memory:") {
             db_cfg.options.access_mode = cfg_.read_only ? duckdb::AccessMode::READ_ONLY : duckdb::AccessMode::READ_WRITE;
+            if (cfg_.read_only) {
+                db_cfg.options.checkpoint_on_shutdown = false;
+            }
+            if (HasLocalDuckDbSuffix(cfg_.db_path)) {
+                db_cfg.options.database_type = "duckdb";
+            }
         }
-        db_cfg.SetOptionByName("threads", duckdb::Value::BIGINT(cfg_.threads));
-        db_cfg.SetOptionByName("memory_limit", duckdb::Value(cfg_.memory_limit));
+        db_cfg.options.maximum_threads = static_cast<duckdb::idx_t>(cfg_.threads);
+        db_cfg.options.maximum_memory = duckdb::DBConfig::ParseMemoryLimit(cfg_.memory_limit);
         if (!cfg_.temp_dir.empty()) {
-            std::error_code ec; fs::create_directories(fs::path(cfg_.temp_dir), ec);
-            db_cfg.SetOptionByName("temp_directory", duckdb::Value(cfg_.temp_dir));
+            if (cfg_.explicit_temp_dir) {
+                std::error_code ec;
+                fs::create_directories(fs::path(cfg_.temp_dir), ec);
+            }
+            db_cfg.options.temporary_directory = cfg_.temp_dir;
+            db_cfg.options.use_temporary_directory = true;
         }
         const char *open_path = (cfg_.db_path == ":memory:") ? nullptr : cfg_.db_path.c_str();
         auto db = std::make_unique<duckdb::DuckDB>(open_path, &db_cfg);
         auto primary = std::make_unique<duckdb::Connection>(*db);
-        bool loaded_ext = false;
-        // Fast path: libduckdb.so statically links tqex_planner; configure directly without redundant LOAD.
-        try {
-            ConfigureSession(*primary, cfg_.mode, chosen_device, cfg_.require_native);
-            loaded_ext = true;
-        } catch (...) {
+        // Fast path: libduckdb.so statically links tqex_planner; configure session
+        // options directly without SQL parsing or scanning for an external .duckdb_extension.
+        bool loaded_ext = ConfigureSessionDirect(*primary, cfg_.mode, chosen_device, cfg_.require_native);
+        if (!loaded_ext) {
+            const fs::path ext_path = FindExtensionPath();
             if (!ext_path.empty()) {
                 auto r = primary->Query("LOAD '" + SqlQuote(ext_path.string()) + "'");
                 if (!r || r->HasError()) throw std::runtime_error("failed loading extension: " + (r ? r->GetError() : "null"));
-                ConfigureSession(*primary, cfg_.mode, chosen_device, cfg_.require_native);
+                if (!ConfigureSessionDirect(*primary, cfg_.mode, chosen_device, cfg_.require_native)) {
+                    throw std::runtime_error("tqex_planner extension options unavailable after LOAD");
+                }
                 loaded_ext = true;
             } else if (cfg_.mode != "duckdb") {
                 throw std::runtime_error("tqex_planner.duckdb_extension not found");
             }
         }
-        {
-            auto ping = primary->Query("SELECT 1");
-            if (!ping || ping->HasError()) {
-                throw std::runtime_error("failed readiness check: " + (ping ? ping->GetError() : "null"));
-            }
-            while (auto ch = ping->Fetch()) { (void)ch; }
+        if (loaded_ext) {
+            auto &live_cfg = duckdb::DBConfig::GetConfig(*primary->context);
+            live_cfg.SetOption("tqex_execution_mode", duckdb::Value(cfg_.mode));
+            live_cfg.SetOption("tqex_device", duckdb::Value(chosen_device));
+            live_cfg.SetOption("tqex_required", duckdb::Value::BOOLEAN(cfg_.require_native));
+            live_cfg.SetOption("tqex_expression_fusion", duckdb::Value("auto"));
         }
         if (loaded_ext && cfg_.mode != "duckdb" && chosen_device != "cpu" &&
             ParseBoolFlag(GetEnvFirst({"BENCH_TQEX_EAGER_WARMUP", "TENZZA_EAGER_GPU_WARMUP"}), false)) {
@@ -857,11 +929,10 @@ private:
             std::error_code ec;
             if (!fs::is_regular_file(fs::path(cfg_.db_path), ec)) throw std::runtime_error("database not found: " + cfg_.db_path);
         }
-        const fs::path ext_path = FindExtensionPath();
-        try { OpenWithDevice(cfg_.device, ext_path); }
+        try { OpenWithDevice(cfg_.device); }
         catch (...) {
             if (cfg_.explicit_device || cfg_.device == "cpu") throw;
-            OpenWithDevice("cpu", ext_path);
+            OpenWithDevice("cpu");
         }
     }
 
@@ -881,7 +952,9 @@ private:
         if (extension_loaded_) {
             std::string dev;
             { std::lock_guard<std::mutex> mlk(meta_mu_); dev = active_device_; }
-            ConfigureSession(*conn, cfg_.mode, dev, cfg_.require_native);
+            if (!ConfigureSessionDirect(*conn, cfg_.mode, dev, cfg_.require_native)) {
+                throw std::runtime_error("failed session options: extension options unavailable");
+            }
         }
         active_conns_.fetch_add(1, std::memory_order_relaxed);
         return conn;
@@ -1075,9 +1148,11 @@ public:
     int Run() {
         listen_fd_ = Listen(cfg_.host, cfg_.port);
         if (listen_fd_ < 0) return 1;
-        const int nw = std::clamp(cfg_.workers, kMinWorkers, kMaxWorkers);
-        workers_.reserve(static_cast<size_t>(nw));
-        for (int i = 0; i < nw; ++i) workers_.emplace_back(&HttpServer::WorkerLoop, this);
+        max_workers_ = std::clamp(cfg_.workers, kMinWorkers, kMaxWorkers);
+        workers_.reserve(static_cast<size_t>(max_workers_));
+        // Start with a single ready worker thread so /health is served immediately;
+        // additional workers scale up on demand up to max_workers_ under concurrency.
+        workers_.emplace_back(&HttpServer::WorkerLoop, this);
         struct pollfd fds[2] = {{listen_fd_, POLLIN, 0}, {g_wakeup_pipe[0], POLLIN, 0}};
         while (!g_stop_requested.load(std::memory_order_acquire)) {
             const int rc = ::poll(fds, 2, 250);
@@ -1100,20 +1175,43 @@ public:
     }
 
 private:
+    static int BindAndListen(int family, const struct sockaddr *addr, socklen_t addrlen) {
+        const int fd = ::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd < 0) return -1;
+        int one = 1;
+        (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        if (::bind(fd, addr, addrlen) == 0 && ::listen(fd, 128) == 0) {
+            return fd;
+        }
+        ::close(fd);
+        return -1;
+    }
+
     static int Listen(const std::string &host, int port) {
+        if (port < 1 || port > 65535) return -1;
+        // Fast path for numeric IPv4/IPv6 addresses (e.g. 127.0.0.1, 0.0.0.0, ::1):
+        // avoids getaddrinfo() NSS/resolver config reads on cold page cache.
+        if (!host.empty()) {
+            struct sockaddr_in sin {};
+            sin.sin_family = AF_INET;
+            sin.sin_port = htons(static_cast<uint16_t>(port));
+            if (::inet_pton(AF_INET, host.c_str(), &sin.sin_addr) == 1) {
+                return BindAndListen(AF_INET, reinterpret_cast<const struct sockaddr *>(&sin), sizeof(sin));
+            }
+            struct sockaddr_in6 sin6 {};
+            sin6.sin6_family = AF_INET6;
+            sin6.sin6_port = htons(static_cast<uint16_t>(port));
+            if (::inet_pton(AF_INET6, host.c_str(), &sin6.sin6_addr) == 1) {
+                return BindAndListen(AF_INET6, reinterpret_cast<const struct sockaddr *>(&sin6), sizeof(sin6));
+            }
+        }
         struct addrinfo hints {}; hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_STREAM; hints.ai_flags = AI_PASSIVE;
         struct addrinfo *res = nullptr;
         if (::getaddrinfo(host.empty() ? nullptr : host.c_str(), std::to_string(port).c_str(), &hints, &res) != 0 || !res) return -1;
         int fd = -1;
         for (auto *rp = res; rp; rp = rp->ai_next) {
-            fd = ::socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
-            if (fd < 0) continue;
-            int one = 1; (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-            if (::bind(fd, rp->ai_addr, rp->ai_addrlen) == 0 && ::listen(fd, 128) == 0) {
-                if (const int fl = ::fcntl(fd, F_GETFL, 0); fl >= 0) (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-                break;
-            }
-            ::close(fd); fd = -1;
+            fd = BindAndListen(rp->ai_family, rp->ai_addr, rp->ai_addrlen);
+            if (fd >= 0) break;
         }
         ::freeaddrinfo(res);
         return fd;
@@ -1126,7 +1224,18 @@ private:
             if (cfd < 0) { if (errno == EINTR) continue; break; }
             int one = 1; (void)::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
             struct timeval tv {30, 0}; (void)::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-            { std::lock_guard<std::mutex> lk(queue_mu_); client_queue_.push_back(cfd); }
+            bool spawn_worker = false;
+            {
+                std::lock_guard<std::mutex> lk(queue_mu_);
+                client_queue_.push_back(cfd);
+                if (!stopping_ && idle_workers_ < client_queue_.size() &&
+                    static_cast<int>(workers_.size()) < max_workers_) {
+                    spawn_worker = true;
+                }
+            }
+            if (spawn_worker) {
+                workers_.emplace_back(&HttpServer::WorkerLoop, this);
+            }
             queue_cv_.notify_one();
         }
     }
@@ -1136,7 +1245,9 @@ private:
             int cfd = -1;
             {
                 std::unique_lock<std::mutex> lk(queue_mu_);
+                ++idle_workers_;
                 queue_cv_.wait(lk, [this] { return stopping_ || !client_queue_.empty(); });
+                --idle_workers_;
                 if (stopping_ && client_queue_.empty()) return;
                 cfd = client_queue_.front(); client_queue_.pop_front();
             }
@@ -1267,10 +1378,12 @@ private:
     ServerConfig cfg_;
     DatabasePool &pool_;
     int listen_fd_ = -1;
+    int max_workers_ = kMinWorkers;
     std::vector<std::thread> workers_;
     std::mutex queue_mu_;
     std::condition_variable queue_cv_;
     std::deque<int> client_queue_;
+    size_t idle_workers_ = 0;
     bool stopping_ = false;
 };
 
@@ -1291,11 +1404,20 @@ ServerConfig LoadServerConfig() {
     cfg.threads = ParseIntBounded(GetEnvFirst({"BENCH_TQEX_THREADS", "TENZZA_SERVER_THREADS"}, "8"), 8, kMinCpuThreads, kMaxCpuThreads);
     cfg.memory_limit = ComputeDefaultMemoryLimit();
     cfg.temp_dir = Trim(GetEnvFirst({"BENCH_TQEX_TEMP_DIR", "TENZZA_SERVER_TEMP_DIR"}));
-    if (cfg.temp_dir.empty() && cfg.db_path != ":memory:") {
-        std::error_code ec;
-        const fs::path db_abs = fs::weakly_canonical(fs::path(cfg.db_path), ec);
-        const fs::path parent = ec ? fs::path(cfg.db_path).parent_path() : db_abs.parent_path();
-        cfg.temp_dir = ((parent.empty() ? fs::current_path() : parent) / ".tqex-tmp").string();
+    if (!cfg.temp_dir.empty()) {
+        cfg.explicit_temp_dir = true;
+    } else if (cfg.db_path != ":memory:") {
+        const fs::path dbp(cfg.db_path);
+        if (dbp.is_absolute()) {
+            cfg.temp_dir = (dbp.parent_path() / ".tqex-tmp").string();
+        } else if (dbp.parent_path().empty()) {
+            cfg.temp_dir = (fs::current_path() / ".tqex-tmp").string();
+        } else {
+            std::error_code ec;
+            const fs::path db_abs = fs::weakly_canonical(dbp, ec);
+            const fs::path parent = ec ? dbp.parent_path() : db_abs.parent_path();
+            cfg.temp_dir = ((parent.empty() ? fs::current_path() : parent) / ".tqex-tmp").string();
+        }
     }
     cfg.trace_status = ParseBoolFlag(GetEnvFirst({"TENZZA_TRACE_STATUS", "BENCH_TQEX_TRACE_STATUS"}), false);
     cfg.workers = ParseIntBounded(GetEnvFirst({"BENCH_TQEX_WORKERS", "TENZZA_SERVER_WORKERS"}, "16"), 16, kMinWorkers, kMaxWorkers);

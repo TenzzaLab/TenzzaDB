@@ -92,6 +92,13 @@ FastScanSingletonState &GetFastScanSingleton() {
     return state;
 }
 
+void EnsureFastGpuLazyLoadingEnv() {
+    // Respect explicit user overrides (overwrite = 0). On ROCm HIP, deferred/lazy
+    // module loading avoids eagerly loading unused GPU code objects on first query.
+    ::setenv("HIP_ENABLE_DEFERRED_LOADING", "1", 0);
+    ::setenv("HIP_MODULE_LAZY_LOADING", "1", 0);
+}
+
 bool DeriveFastLibraryPath(const string &libtorch_candidate, string &fast_path) {
     const string name = "libtqex_libtorch.so";
     if (libtorch_candidate != name && !StringUtil::EndsWith(libtorch_candidate, "/" + name)) {
@@ -188,6 +195,7 @@ bool RunWarmFastScanSyncImpl(int32_t device_index, string &error) {
     }
 
     const vector<string> fast_candidates = FastLibraryCandidates();
+    EnsureFastGpuLazyLoadingEnv();
     string last_err;
     for (size_t i = 0; i < fast_candidates.size(); ++i) {
         const string &fast_path = fast_candidates[i];
@@ -361,6 +369,7 @@ shared_ptr<NativeAggregateBackend> NativeAggregateBackend::OpenFastScan(
             }
         }
         if (!fast_handle) {
+            EnsureFastGpuLazyLoadingEnv();
             void *loaded = dlopen(fast_path.c_str(), RTLD_LAZY | RTLD_LOCAL);
             if (!loaded) {
                 // Absent libtqex_rocm_fast.so (e.g. CPU-only build): continue so callers
@@ -624,6 +633,7 @@ const TqexTzdbCodecAPI *NativeAggregateBackend::TzdbCodecAPI() {
     }
     void *h = ws.handle;
     if (!h) {
+        EnsureFastGpuLazyLoadingEnv();
         const char *explicit_fast = std::getenv("TQEX_ROCM_FAST_LIBRARY");
         if (explicit_fast && explicit_fast[0]) {
             h = dlopen(explicit_fast, RTLD_LAZY | RTLD_LOCAL);

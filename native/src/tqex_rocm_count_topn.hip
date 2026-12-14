@@ -84,8 +84,10 @@ extern "C" int tqex_rocm_fast_device_available(int device, char *error, size_t c
     }
     if (rc == hipSuccess && value == 1) {
         if (device == 0) {
-            (void)tqex_fast_pool::WarmPool(0);
-            (void)tqex_gpu_store_internal::WarmScratchArena(0);
+            // Keep pinned staging slots and scratch arenas lazy on first cold query so
+            // small cold queries allocate only the exact slot size they need (e.g. 8 MiB)
+            // instead of paying synchronous multi-tens-of-ms hipHostMalloc upfront.
+            // Explicit pre-warming remains available via tqex_gpu_store_warmup_runtime_v1().
             dev0_verified.store(true, std::memory_order_release);
         }
         return 1;
