@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstdlib>
 #include <mutex>
 #include <utility>
 
@@ -32,10 +33,23 @@ struct GlobalPool {
         size_t cached = ring_slot_bytes.load(std::memory_order_acquire);
         if (cached != 0u) return cached;
         size_t chosen = kPinnedSlotBytes;
-        if (EnsureDevice(dev)) {
+        bool tight_budget = false;
+        if (const char *b_env = std::getenv("TQEX_GPU_STORE_BUDGET_BYTES")) {
+            const unsigned long long v = std::strtoull(b_env, nullptr, 10);
+            if (v > 0ULL && v < (2ULL << 30)) tight_budget = true;
+        }
+        if (const char *l_env = std::getenv("TQEX_GPU_VRAM_LIMIT_MB")) {
+            const unsigned long long v = std::strtoull(l_env, nullptr, 10);
+            if (v > 0ULL && v < 2048ULL) tight_budget = true;
+        }
+        if (!tight_budget && EnsureDevice(dev)) {
             size_t free_b = 0u, total_b = 0u;
-            if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b >= (64ULL << 30)) {
-                chosen = 128ULL << 20;
+            if (hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
+                if (total_b >= (64ULL << 30)) {
+                    chosen = 128ULL << 20;
+                } else if (total_b >= (20ULL << 30)) {
+                    chosen = 64ULL << 20;
+                }
             } else {
                 (void)hipGetLastError();
             }

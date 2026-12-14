@@ -38,12 +38,12 @@ Dataset: 9,999,997 real Bluesky NDJSON documents (4.86 GB raw JSON). All timings
 |---|---:|---:|---:|
 | Load Time | 10.44 s | **5.82 s** | **1.79x faster load** |
 | On-Disk Size | 5.020 GB | **1.055 GB** | **4.76x smaller** |
-| Q1 (`GROUP BY $.commit.collection`) | 688.4 ms | **1.74 ms** (cold 38.7 ms) | **396x** |
-| Q2 (`COUNT(DISTINCT $.did)` filtered) | 2,706.6 ms | **12.41 ms** (cold 125.0 ms) | **218x** |
-| Q3 (`hour(TO_TIMESTAMP($.time_us/1e6))`) | 2,344.4 ms | **4.19 ms** (cold 30.7 ms) | **560x** |
-| Q4 (`MIN($.time_us)` top-3 users) | 1,789.8 ms | **5.21 ms** (cold 14.9 ms) | **344x** |
-| Q5 (`date_diff('milliseconds', MIN, MAX)` top-3) | 1,898.8 ms | **6.00 ms** (cold 6.6 ms) | **316x** |
-| **5-Query Hot Total (Best of Hot Runs)** | **9,428.0 ms** | **29.54 ms** (cold 215.9 ms) | **319x** |
+| Q1 (`GROUP BY $.commit.collection`) | 955.6 ms | **1.34 ms** (cold 31.5 ms) | **713x** |
+| Q2 (`COUNT(DISTINCT $.did)` filtered) | 2,846.8 ms | **9.40 ms** (cold 182.4 ms) | **303x** |
+| Q3 (`hour(TO_TIMESTAMP($.time_us/1e6))`) | 2,622.6 ms | **3.75 ms** (cold 24.1 ms) | **699x** |
+| Q4 (`MIN($.time_us)` top-3 users) | 2,171.9 ms | **4.98 ms** (cold 8.6 ms) | **436x** |
+| Q5 (`date_diff('milliseconds', MIN, MAX)` top-3) | 2,163.8 ms | **6.36 ms** (cold 6.4 ms) | **340x** |
+| **5-Query Hot Total (Best of Hot Runs)** | **10,760.7 ms** | **25.82 ms** (cold 253.0 ms) | **417x** |
 
 ## Reference Results (Real 100M Official Bluesky NDJSON on 1x NVIDIA V100 32GB)
 
@@ -53,12 +53,12 @@ Dataset: Official `file_0001.json.gz` .. `file_0100.json.gz` (`99,999,968` valid
 |---|---:|---:|---:|---:|
 | Load Time (`.json.gz` -> `.tzdb`, 32 threads) | — | 530.3 s | **42.29 s** | **42.29 s** |
 | On-Disk Size | 47.184 GB | 9.662 GB | **10.074 GB** | **10.074 GB** |
-| Q1 (`GROUP BY $.commit.collection`) | 5,485.0 ms | 27.0 ms | **3.32 ms** | **2.82 ms** |
-| Q2 (`COUNT(DISTINCT $.did)` filtered) | 15,209.0 ms | 402.0 ms | **135.09 ms** | **142.44 ms** |
-| Q3 (`hour(TO_TIMESTAMP($.time_us/1e6))`) | 13,357.0 ms | 214.0 ms | **10.94 ms** | **10.67 ms** |
-| Q4 (`MIN($.time_us)` top-3 users) | 7,544.0 ms | 79.0 ms | **38.79 ms** | **38.59 ms** |
-| Q5 (`date_diff('milliseconds', MIN, MAX)` top-3) | 8,120.0 ms | 88.0 ms | **61.57 ms** | **50.50 ms** |
-| **5-Query Hot Total (Best of Hot Runs)** | **49,715.0 ms** | **810.0 ms** (latest CH: 561.0 ms) | **249.71 ms** | **245.02 ms** |
+| Q1 (`GROUP BY $.commit.collection`) | 5,485.0 ms | 27.0 ms | **2.09 ms** | **2.06 ms** |
+| Q2 (`COUNT(DISTINCT $.did)` filtered) | 15,209.0 ms | 402.0 ms | **66.10 ms** | **64.69 ms** |
+| Q3 (`hour(TO_TIMESTAMP($.time_us/1e6))`) | 13,357.0 ms | 214.0 ms | **10.78 ms** | **11.05 ms** |
+| Q4 (`MIN($.time_us)` top-3 users) | 7,544.0 ms | 79.0 ms | **41.64 ms** | **43.34 ms** |
+| Q5 (`date_diff('milliseconds', MIN, MAX)` top-3) | 8,120.0 ms | 88.0 ms | **47.51 ms** | **49.06 ms** |
+| **5-Query Hot Total (Best of Hot Runs)** | **49,715.0 ms** | **810.0 ms** (latest CH: 561.0 ms) | **168.12 ms** | **170.20 ms** |
 
 ## Official Cloud GPU Submission Runbook (10M / 100M / 1B)
 

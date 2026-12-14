@@ -220,6 +220,25 @@ struct VarcharDedupMetaDev {
     uint64_t bloom64;
 };
 
+struct BatchSubstreamRgDesc {
+    const uint8_t *d_in_ends;
+    const uint8_t *d_in_bytes;
+    const uint8_t *d_in_codes;
+    uint8_t *rg_bytes;
+    uint32_t *rg_ends;
+    uint32_t *rg_codes;
+    uint32_t *rg_weights;
+    uint64_t *rg_hash;
+    uint16_t *rg_len;
+    uint32_t dict_entries;
+    uint32_t total_dict_bytes;
+    uint32_t row_count;
+    uint8_t ends_mode;
+    uint8_t bytes_backwards;
+    uint8_t code_bytes;
+    uint8_t _pad;
+};
+
 // ============================================================================
 // Pooled Reusable GPU Encoder Workspaces (16 Non-Blocking Slots)
 // ============================================================================
@@ -265,6 +284,7 @@ struct TzdbEncodeWorkspaceSlot {
     ReusableDevBuf<uint32_t> d_fc_d;
     ReusableDevBuf<uint32_t> d_fc_inc;
     ReusableDevBuf<uint32_t> d_err;
+    ReusableDevBuf<BatchSubstreamRgDesc> d_substream_descs;
 
     // Pinned host staging buffers for low-latency H2D/D2H transfers
     ReusablePinnedBuf h_pinned;
@@ -3185,6 +3205,185 @@ __global__ void DecodeVarcharByteSplitCodesKernel(const uint8_t *code_planes, ui
     }
 }
 
+// Batched wave kernel replacing per-RG ExpandU16 + InclusiveScan + D2D bytes copy/reverse + Hash.
+// Launches 1 block per RG so an entire wave executes concurrently in a single kernel launch.
+__global__ void BatchDecodeSubstreamDictAndHashKernel(const BatchSubstreamRgDesc *__restrict__ descs,
+                                                      uint32_t num_descs,
+                                                      uint32_t *__restrict__ d_err) {
+    const uint32_t b = static_cast<uint32_t>(blockIdx.x);
+    if (b >= num_descs) return;
+    const BatchSubstreamRgDesc desc = descs[b];
+    const uint32_t tx = static_cast<uint32_t>(threadIdx.x);
+
+    // Step 1: Populate rg_ends (u32 copy or single-block looping shared-memory inclusive scan).
+    if (desc.ends_mode == 0u) {
+        const uint32_t *src_ends = reinterpret_cast<const uint32_t *>(desc.d_in_ends);
+        for (uint32_t e = tx; e < desc.dict_entries; e += kBlockThreads) {
+            desc.rg_ends[e] = src_ends[e];
+        }
+    } else {
+        __shared__ uint32_t s_scan[kBlockThreads];
+        const uint16_t *src_lens = reinterpret_cast<const uint16_t *>(desc.d_in_ends);
+        uint32_t carry = 0u;
+        for (uint32_t base = 0u; base < desc.dict_entries; base += kBlockThreads) {
+            const uint32_t idx = base + tx;
+            s_scan[tx] = (idx < desc.dict_entries) ? static_cast<uint32_t>(src_lens[idx]) : 0u;
+            __syncthreads();
+            for (uint32_t off = 1u; off < kBlockThreads; off <<= 1u) {
+                const uint32_t add = (tx >= off) ? s_scan[tx - off] : 0u;
+                __syncthreads();
+                s_scan[tx] += add;
+                __syncthreads();
+            }
+            if (idx < desc.dict_entries) {
+                desc.rg_ends[idx] = carry + s_scan[tx];
+            }
+            carry += s_scan[kBlockThreads - 1u];
+            __syncthreads();
+        }
+    }
+    __syncthreads();
+
+    // Step 2: Copy backwards dictionary bytes directly or reverse forward bytes.
+    if (desc.total_dict_bytes > 0u) {
+        if (desc.bytes_backwards != 0u) {
+            const bool aligned8 =
+                ((reinterpret_cast<uintptr_t>(desc.d_in_bytes) |
+                  reinterpret_cast<uintptr_t>(desc.rg_bytes)) &
+                 7u) == 0u;
+            if (aligned8) {
+                const uint32_t nwords = desc.total_dict_bytes >> 3u;
+                const uint64_t *s64 = reinterpret_cast<const uint64_t *>(desc.d_in_bytes);
+                uint64_t *d64 = reinterpret_cast<uint64_t *>(desc.rg_bytes);
+                for (uint32_t w = tx; w < nwords; w += kBlockThreads) {
+                    d64[w] = s64[w];
+                }
+                const uint32_t tail_base = nwords << 3u;
+                for (uint32_t i = tail_base + tx; i < desc.total_dict_bytes; i += kBlockThreads) {
+                    desc.rg_bytes[i] = desc.d_in_bytes[i];
+                }
+            } else {
+                for (uint32_t i = tx; i < desc.total_dict_bytes; i += kBlockThreads) {
+                    desc.rg_bytes[i] = desc.d_in_bytes[i];
+                }
+            }
+        } else {
+            for (uint32_t e = 1u + tx; e < desc.dict_entries; e += kBlockThreads) {
+                const uint32_t off0 = desc.rg_ends[e - 1u];
+                const uint32_t off1 = desc.rg_ends[e];
+                if (off0 > off1 || off1 > desc.total_dict_bytes) {
+                    (void)atomicExch(d_err, 1u);
+                } else {
+                    const uint32_t len = off1 - off0;
+                    if (len > 0u) {
+                        uint8_t *dst = desc.rg_bytes + (desc.total_dict_bytes - off1);
+                        for (uint32_t k = 0u; k < len; ++k) dst[k] = desc.d_in_bytes[off0 + k];
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    // Step 3: Populate precomputed 64-bit hashes and encoded lengths while dict bytes are hot in L2.
+    if (desc.rg_hash || desc.rg_len) {
+        for (uint32_t e = tx; e < desc.dict_entries; e += kBlockThreads) {
+            if (e == 0u) {
+                if (desc.rg_hash) desc.rg_hash[0] = 0ULL;
+                if (desc.rg_len) desc.rg_len[0] = 0xFFFFu;
+                continue;
+            }
+            const uint32_t off0 = desc.rg_ends[e - 1u];
+            const uint32_t off1 = desc.rg_ends[e];
+            if (off0 > off1 || off1 > desc.total_dict_bytes) {
+                (void)atomicExch(d_err, 1u);
+                continue;
+            }
+            const uint32_t len = off1 - off0;
+            if (desc.rg_hash) {
+                desc.rg_hash[e] =
+                    (len > 0u)
+                        ? DevHashBytes64(desc.rg_bytes + (desc.total_dict_bytes - off1), len)
+                        : 0ULL;
+            }
+            if (desc.rg_len) {
+                desc.rg_len[e] = DevEncodeVNativeLen(len);
+            }
+        }
+    }
+}
+
+// Batched wave kernel replacing per-RG DecodeVarcharByteSplitCodesKernel launches.
+// 2D grid: blockIdx.y = RG index in wave, blockIdx.x = 256-row tile within that RG.
+__global__ void BatchDecodeSubstreamCodesKernel(const BatchSubstreamRgDesc *__restrict__ descs,
+                                                uint32_t num_descs, uint32_t *__restrict__ d_err) {
+    const uint32_t b = static_cast<uint32_t>(blockIdx.y);
+    if (b >= num_descs) return;
+    const BatchSubstreamRgDesc desc = descs[b];
+    const uint32_t tile_base = static_cast<uint32_t>(blockIdx.x) * kBlockThreads;
+    if (tile_base >= desc.row_count) return;
+
+    __shared__ uint32_t s_hist[kBlockThreads];
+    __shared__ uint32_t s_hot_cnt[kBlockThreads];
+    __shared__ uint32_t s_hot_code;
+
+    const uint32_t tx = static_cast<uint32_t>(threadIdx.x);
+    const uint32_t r = tile_base + tx;
+    s_hist[tx] = 0u;
+    s_hot_cnt[tx] = 0u;
+    if (tx == 0u) s_hot_code = 0xFFFFFFFFu;
+
+    bool valid = (r < desc.row_count);
+    uint32_t code = 0u;
+    if (valid) {
+        code = static_cast<uint32_t>(desc.d_in_codes[r]);
+        if (desc.code_bytes >= 2u) {
+            code |= static_cast<uint32_t>(desc.d_in_codes[static_cast<size_t>(desc.row_count) + r])
+                    << 8u;
+        }
+        if (desc.code_bytes >= 3u) {
+            code |= static_cast<uint32_t>(
+                        desc.d_in_codes[static_cast<size_t>(desc.row_count) * 2u + r])
+                    << 16u;
+        }
+        if (code >= desc.dict_entries) {
+            (void)atomicExch(d_err, 1u);
+            valid = false;
+        } else {
+            desc.rg_codes[r] = code;
+            if (tx == 0u) s_hot_code = code;
+        }
+    }
+    __syncthreads();
+
+    if (!desc.rg_weights) return;
+
+    const uint32_t hot = s_hot_code;
+    if (valid) {
+        if (code == hot) {
+            s_hot_cnt[tx] = 1u;
+        } else if (code < kBlockThreads) {
+            (void)atomicAdd(&s_hist[code], 1u);
+        } else {
+            (void)atomicAdd(&desc.rg_weights[code], 1u);
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t stride = kBlockThreads >> 1u; stride > 0u; stride >>= 1u) {
+        if (tx < stride) {
+            s_hot_cnt[tx] += s_hot_cnt[tx + stride];
+        }
+        __syncthreads();
+    }
+    if (tx == 0u && hot < desc.dict_entries && s_hot_cnt[0] != 0u) {
+        (void)atomicAdd(&desc.rg_weights[hot], s_hot_cnt[0]);
+    }
+    if (tx < desc.dict_entries && s_hist[tx] != 0u) {
+        (void)atomicAdd(&desc.rg_weights[tx], s_hist[tx]);
+    }
+}
+
 // ============================================================================
 // CPU Reference Decompression Helpers (Zero GPU Dependency)
 // ============================================================================
@@ -5416,6 +5615,11 @@ extern "C" int32_t tqex_gpu_tzdb_decode_varchar_batch_v1(const TzdbVarcharDecode
     lease.MarkStreamDirty();
 
     // Step 4: Parallel GPU inner decode per RG directly into backwards LOCAL_DICT layout.
+    // Batch all TZDB_INNER_VARCHAR_DICT_SUBSTREAM (ends_mode != 2) RGs into 2 wave kernels.
+    std::vector<BatchSubstreamRgDesc> h_sub_descs;
+    h_sub_descs.reserve(num_chunks);
+    uint32_t max_sub_rows = 0u;
+
     for (uint32_t i = 0u; i < num_chunks; ++i) {
         const auto &c = chunks[i];
         const auto &meta = out->out_rg_meta[i];
@@ -5516,59 +5720,45 @@ extern "C" int32_t tqex_gpu_tzdb_decode_varchar_batch_v1(const TzdbVarcharDecode
             } else {
                 const size_t off_bytes = off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
                 const size_t off_codes = off_bytes + tzdb_align_up_u64(sh.total_dict_bytes, 8u);
-
-                if (sh.ends_mode == 0u) {
-                    if (hipMemcpyAsync(rg_ends, d_in + off_ends,
-                                       static_cast<size_t>(sh.dict_entries) * sizeof(uint32_t),
-                                       hipMemcpyDeviceToDevice, stream) != hipSuccess) {
-                        (void)hipGetLastError();
-                        return TQEX_CODEC_ERR_DEVICE;
-                    }
-                } else {
-                    if (!ws.d_tmp_u32_a.Ensure(sh.dict_entries)) return TQEX_CODEC_ERR_DEVICE;
-                    const uint32_t eblocks = (sh.dict_entries + kBlockThreads - 1u) / kBlockThreads;
-                    ExpandU16LensToU32Kernel<<<eblocks, kBlockThreads, 0, stream>>>(
-                        reinterpret_cast<const uint16_t *>(d_in + off_ends), sh.dict_entries,
-                        ws.d_tmp_u32_a.ptr);
-                    if (hipGetLastError() != hipSuccess ||
-                        !RunGpuInclusiveScanAsync<uint32_t>(ws.d_tmp_u32_a.ptr, rg_ends,
-                                                            sh.dict_entries, ws.d_scan_u32,
-                                                            stream)) {
-                        (void)hipGetLastError();
-                        return TQEX_CODEC_ERR_DEVICE;
-                    }
-                }
-
-                if (sh.total_dict_bytes > 0u) {
-                    if (sh.bytes_backwards != 0u) {
-                        if (hipMemcpyAsync(rg_bytes, d_in + off_bytes, sh.total_dict_bytes,
-                                           hipMemcpyDeviceToDevice, stream) != hipSuccess) {
-                            (void)hipGetLastError();
-                            return TQEX_CODEC_ERR_DEVICE;
-                        }
-                    } else {
-                        const uint32_t eblocks =
-                            (sh.dict_entries + kBlockThreads - 1u) / kBlockThreads;
-                        ReverseForwardDictBytesKernel<<<eblocks, kBlockThreads, 0, stream>>>(
-                            d_in + off_bytes, rg_ends, sh.dict_entries, sh.total_dict_bytes,
-                            rg_bytes, ws.d_err.ptr);
-                    }
-                }
-
-                if (rg_hash || rg_len) {
-                    const uint32_t eblocks = (sh.dict_entries + kBlockThreads - 1u) / kBlockThreads;
-                    HashLocalDictEntriesKernel<<<eblocks, kBlockThreads, 0, stream>>>(
-                        rg_bytes, rg_ends, sh.dict_entries, sh.total_dict_bytes, rg_hash, rg_len,
-                        ws.d_err.ptr);
-                }
-
-                if (c.row_count > 0u) {
-                    const uint32_t rblocks = (c.row_count + kBlockThreads - 1u) / kBlockThreads;
-                    DecodeVarcharByteSplitCodesKernel<<<rblocks, kBlockThreads, 0, stream>>>(
-                        d_in + off_codes, c.row_count, sh.code_bytes, sh.dict_entries, rg_codes,
-                        rg_weights, ws.d_err.ptr);
-                }
+                BatchSubstreamRgDesc sd;
+                sd.d_in_ends = d_in + off_ends;
+                sd.d_in_bytes = d_in + off_bytes;
+                sd.d_in_codes = d_in + off_codes;
+                sd.rg_bytes = rg_bytes;
+                sd.rg_ends = rg_ends;
+                sd.rg_codes = rg_codes;
+                sd.rg_weights = rg_weights;
+                sd.rg_hash = rg_hash;
+                sd.rg_len = rg_len;
+                sd.dict_entries = sh.dict_entries;
+                sd.total_dict_bytes = sh.total_dict_bytes;
+                sd.row_count = c.row_count;
+                sd.ends_mode = sh.ends_mode;
+                sd.bytes_backwards = sh.bytes_backwards;
+                sd.code_bytes = sh.code_bytes;
+                sd._pad = 0u;
+                h_sub_descs.push_back(sd);
+                if (c.row_count > max_sub_rows) max_sub_rows = c.row_count;
             }
+        }
+    }
+
+    if (!h_sub_descs.empty()) {
+        const uint32_t nsub = static_cast<uint32_t>(h_sub_descs.size());
+        if (!ws.d_substream_descs.Ensure(nsub) ||
+            hipMemcpyAsync(ws.d_substream_descs.ptr, h_sub_descs.data(),
+                           static_cast<size_t>(nsub) * sizeof(BatchSubstreamRgDesc),
+                           hipMemcpyHostToDevice, stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return TQEX_CODEC_ERR_DEVICE;
+        }
+        BatchDecodeSubstreamDictAndHashKernel<<<nsub, kBlockThreads, 0, stream>>>(
+            ws.d_substream_descs.ptr, nsub, ws.d_err.ptr);
+        if (max_sub_rows > 0u) {
+            const uint32_t max_rblocks = (max_sub_rows + kBlockThreads - 1u) / kBlockThreads;
+            const dim3 cgrid(max_rblocks, nsub, 1u);
+            BatchDecodeSubstreamCodesKernel<<<cgrid, kBlockThreads, 0, stream>>>(
+                ws.d_substream_descs.ptr, nsub, ws.d_err.ptr);
         }
     }
 
