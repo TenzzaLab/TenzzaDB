@@ -1469,11 +1469,20 @@ extern "C" int32_t tqex_tcr_merge_sort_v1(const TqexTcrColumnView *keys_in,
 
 namespace {
 
+struct TcrLiveAllocMeta {
+    uint64_t req_bytes = 0ULL;
+    uint64_t alloc_bytes = 0ULL;
+    int32_t device_id = 0;
+};
+
 struct TcrDeviceAllocTracker {
     std::mutex mu;
-    std::unordered_map<void *, uint64_t> sizes;
+    std::unordered_map<void *, TcrLiveAllocMeta> allocs;
+    // Per-(device_id, bucket_size) free pool eliminating synchronous hipMalloc/hipFree stalls.
+    std::unordered_map<uint64_t, std::vector<void *>> free_pool;
     uint64_t live_bytes = 0ULL;
     uint64_t peak_bytes = 0ULL;
+    uint64_t pooled_bytes = 0ULL;
 };
 
 TcrDeviceAllocTracker &DeviceAllocTracker() {
@@ -1488,6 +1497,45 @@ uint64_t ParseEnvU64OrZero(const char *name) {
     const unsigned long long val = std::strtoull(raw, &end, 10);
     if (!end || *end != '\0') return 0ULL;
     return static_cast<uint64_t>(val);
+}
+
+uint64_t RoundPoolBucketBytes(uint64_t bytes) {
+    uint64_t cap = 4096ULL;
+    while (cap < bytes && cap < (1ULL << 30u)) {
+        cap <<= 1u;
+    }
+    return (cap >= bytes) ? cap : bytes;
+}
+
+uint64_t PoolBucketKey(int32_t device_id, uint64_t bucket_bytes) {
+    const uint64_t d = static_cast<uint64_t>(device_id >= 0 ? device_id : 0) & 0xFFULL;
+    return (d << 56u) | (bucket_bytes & 0x00FFFFFFFFFFFFFFULL);
+}
+
+uint64_t EffectiveMaxPoolBytes() {
+    if (ParseEnvU64OrZero("TQEX_TCR_DISABLE_POOL") != 0ULL) return 0ULL;
+    if (ParseEnvU64OrZero("TQEX_TEST_FORCE_GPU_OOM_BYTES") != 0ULL) return 0ULL;
+    uint64_t cap = 512ULL * 1024ULL * 1024ULL;
+    const uint64_t store_budget = ParseEnvU64OrZero("TQEX_GPU_STORE_BUDGET_BYTES");
+    if (store_budget > 0ULL) {
+        cap = std::min<uint64_t>(cap, store_budget / 4ULL);
+    }
+    const uint64_t limit_mb = ParseEnvU64OrZero("TQEX_GPU_VRAM_LIMIT_MB");
+    if (limit_mb > 0ULL && limit_mb < (1ULL << 40u)) {
+        cap = std::min<uint64_t>(cap, (limit_mb << 20u) / 4ULL);
+    }
+    return cap;
+}
+
+void DrainDevicePoolUnlocked(TcrDeviceAllocTracker &tr, std::vector<void *> &to_free) {
+    for (auto &kv : tr.free_pool) {
+        for (void *p : kv.second) {
+            if (p) to_free.push_back(p);
+        }
+        kv.second.clear();
+    }
+    tr.free_pool.clear();
+    tr.pooled_bytes = 0ULL;
 }
 
 bool ExceedsConfiguredVramLimit(uint64_t live_bytes, uint64_t req_bytes) {
@@ -1523,29 +1571,61 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
     if (bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
         return TQEX_TCR_ERR_OVERFLOW;
     }
+    const int32_t eff_dev = (device_id >= 0) ? device_id : 0;
+    const uint64_t max_pool = EffectiveMaxPoolBytes();
+    const bool poolable = (max_pool > 0ULL) && (bytes <= (256ULL * 1024ULL * 1024ULL));
+    const uint64_t alloc_bytes = poolable ? RoundPoolBucketBytes(bytes) : bytes;
+    const uint64_t bkey = PoolBucketKey(eff_dev, alloc_bytes);
+
+    void *ptr = nullptr;
     {
         auto &tr = DeviceAllocTracker();
         std::lock_guard<std::mutex> lk(tr.mu);
         if (ExceedsConfiguredVramLimit(tr.live_bytes, bytes)) {
             return TQEX_TCR_ERR_DEVICE_ALLOC;
         }
+        if (poolable) {
+            auto pit = tr.free_pool.find(bkey);
+            if (pit != tr.free_pool.end() && !pit->second.empty()) {
+                ptr = pit->second.back();
+                pit->second.pop_back();
+                tr.pooled_bytes =
+                    (alloc_bytes <= tr.pooled_bytes) ? (tr.pooled_bytes - alloc_bytes) : 0ULL;
+            }
+        }
         // Reserve atomically before hipMalloc so concurrent allocations cannot overshoot cap.
         tr.live_bytes += bytes;
         if (tr.live_bytes > tr.peak_bytes) {
             tr.peak_bytes = tr.live_bytes;
         }
+        if (ptr) {
+            tr.allocs[ptr] = TcrLiveAllocMeta{bytes, alloc_bytes, eff_dev};
+            *d_ptr_out = ptr;
+            return TQEX_TCR_OK;
+        }
     }
-    void *ptr = nullptr;
-    if (HipFail(hipMalloc(&ptr, static_cast<size_t>(bytes))) || !ptr) {
-        auto &tr = DeviceAllocTracker();
-        std::lock_guard<std::mutex> lk(tr.mu);
-        tr.live_bytes = (bytes <= tr.live_bytes) ? (tr.live_bytes - bytes) : 0ULL;
-        return TQEX_TCR_ERR_DEVICE_ALLOC;
+
+    if (HipFail(hipMalloc(&ptr, static_cast<size_t>(alloc_bytes))) || !ptr) {
+        // Drain cached buffers outside mutex and retry once before failing closed.
+        std::vector<void *> to_free;
+        {
+            auto &tr = DeviceAllocTracker();
+            std::lock_guard<std::mutex> lk(tr.mu);
+            DrainDevicePoolUnlocked(tr, to_free);
+        }
+        for (void *p : to_free) (void)hipFree(p);
+        ptr = nullptr;
+        if (HipFail(hipMalloc(&ptr, static_cast<size_t>(alloc_bytes))) || !ptr) {
+            auto &tr = DeviceAllocTracker();
+            std::lock_guard<std::mutex> lk(tr.mu);
+            tr.live_bytes = (bytes <= tr.live_bytes) ? (tr.live_bytes - bytes) : 0ULL;
+            return TQEX_TCR_ERR_DEVICE_ALLOC;
+        }
     }
     {
         auto &tr = DeviceAllocTracker();
         std::lock_guard<std::mutex> lk(tr.mu);
-        tr.sizes[ptr] = bytes;
+        tr.allocs[ptr] = TcrLiveAllocMeta{bytes, alloc_bytes, eff_dev};
     }
     *d_ptr_out = ptr;
     return TQEX_TCR_OK;
@@ -1556,16 +1636,28 @@ extern "C" int32_t tqex_tcr_device_free_v1(void *d_ptr, int32_t device_id) {
     if (!d_ptr) return TQEX_TCR_OK;
     const int32_t dev_rc = ValidateDevice(device_id);
     if (dev_rc != TQEX_TCR_OK) return dev_rc;
+    bool cached = false;
     {
         auto &tr = DeviceAllocTracker();
         std::lock_guard<std::mutex> lk(tr.mu);
-        auto it = tr.sizes.find(d_ptr);
-        if (it != tr.sizes.end()) {
-            tr.live_bytes = (it->second <= tr.live_bytes) ? (tr.live_bytes - it->second) : 0ULL;
-            tr.sizes.erase(it);
+        auto it = tr.allocs.find(d_ptr);
+        if (it != tr.allocs.end()) {
+            const TcrLiveAllocMeta meta = it->second;
+            tr.live_bytes =
+                (meta.req_bytes <= tr.live_bytes) ? (tr.live_bytes - meta.req_bytes) : 0ULL;
+            tr.allocs.erase(it);
+            const uint64_t max_pool = EffectiveMaxPoolBytes();
+            if (max_pool > 0ULL && meta.alloc_bytes <= (256ULL * 1024ULL * 1024ULL) &&
+                tr.pooled_bytes + meta.alloc_bytes <= max_pool) {
+                tr.free_pool[PoolBucketKey(meta.device_id, meta.alloc_bytes)].push_back(d_ptr);
+                tr.pooled_bytes += meta.alloc_bytes;
+                cached = true;
+            }
         }
     }
-    if (HipFail(hipFree(d_ptr))) return TQEX_TCR_ERR_DEVICE_ALLOC;
+    if (!cached) {
+        if (HipFail(hipFree(d_ptr))) return TQEX_TCR_ERR_DEVICE_ALLOC;
+    }
     return TQEX_TCR_OK;
 }
 

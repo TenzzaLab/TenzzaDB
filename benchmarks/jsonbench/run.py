@@ -186,6 +186,26 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[ORACLE] Q{qi}: runs_s={q_runs} rows={len(rows)}", flush=True)
         oc.close()
 
+    if args.verify_lossless_sample > 0:
+        with tqex.connect(
+            db_path,
+            mode="auto",
+            device=args.device,
+            read_only=True,
+            extension_path=args.extension,
+        ) as vcon:
+            sample_rows = vcon.execute(
+                f"SELECT j FROM bluesky LIMIT {int(args.verify_lossless_sample)}"
+            ).fetchall()
+            for (doc_str,) in sample_rows:
+                if doc_str is None:
+                    continue
+                json.loads(doc_str)
+            print(
+                f"[LOSSLESS] Verified {len(sample_rows)} reconstructed JSON documents via SELECT j",
+                flush=True,
+            )
+
     results_matrix: list[list[float]] = []
     with tqex.connect(
         db_path,
@@ -195,18 +215,6 @@ def main(argv: list[str] | None = None) -> int:
         extension_path=args.extension,
     ) as con:
         con.execute("SET tqex_execution_cache=false")
-        if args.verify_lossless_sample > 0:
-            sample_rows = con.execute(
-                f"SELECT j FROM bluesky LIMIT {int(args.verify_lossless_sample)}"
-            ).fetchall()
-            for idx, (doc_str,) in enumerate(sample_rows):
-                if doc_str is None:
-                    continue
-                json.loads(doc_str)
-            print(
-                f"[LOSSLESS] Verified {len(sample_rows)} reconstructed JSON documents via SELECT j",
-                flush=True,
-            )
 
         for qi, sql in enumerate(queries, start=1):
             q_runs = []

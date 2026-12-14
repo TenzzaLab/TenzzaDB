@@ -5125,6 +5125,22 @@ int TcrColStoreEvalDateDiffUnits(const int64_t *d_start_us, const uint64_t *d_st
                                  uint64_t row_count, int64_t unit_us, int64_t offset_us,
                                  int64_t *d_out_diff, uint64_t *d_out_valid_bits,
                                  uint8_t *out_has_nulls, int32_t device_id);
+int TcrColStoreResFilteredDictGroupedCountDistinct(
+    ColKey key_col, ColKey distinct_col, int32_t has_distinct_col, const void *dict_filters,
+    uint32_t num_dict_filters,
+    int (*emit)(void *user_ctx, const uint8_t *key_bytes, uint32_t key_len, int32_t key_is_null,
+                uint64_t count, uint64_t distinct_count),
+    void *user_ctx, int32_t device_id);
+int TcrColStoreResFilteredDictHourGroupedCount(
+    ColKey key_col, ColKey ts_i64_col, double div_scale, int64_t offset_us,
+    const void *dict_filters, uint32_t num_dict_filters,
+    int (*emit)(void *user_ctx, const uint8_t *key_bytes, uint32_t key_len, int32_t key_is_null,
+                int64_t hour_val, int32_t hour_is_null, uint64_t count),
+    void *user_ctx, int32_t device_id);
+int TcrColStoreResFilteredHighCardDictMinMax(ColKey key_col, ColKey val_i64_col,
+                                             int32_t has_val_col, uint32_t agg_mask,
+                                             const void *dict_filters, uint32_t num_dict_filters,
+                                             void *out_struct, int32_t device_id);
 } // namespace tqex_gpu_store_internal
 
 extern "C" int tqex_gpu_store_warmup_runtime_v1() { return WarmupRuntimeImpl(); }
@@ -5219,6 +5235,9 @@ extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1() {
         tqex_gpu_store_internal::TcrColStoreEvalExtractHourOffset,
         tqex_gpu_store_internal::TcrColStoreEvalI64MinMax,
         tqex_gpu_store_internal::TcrColStoreEvalDateDiffUnits,
+        tqex_gpu_store_internal::TcrColStoreResFilteredDictGroupedCountDistinct,
+        tqex_gpu_store_internal::TcrColStoreResFilteredDictHourGroupedCount,
+        tqex_gpu_store_internal::TcrColStoreResFilteredHighCardDictMinMax,
     };
     return &api;
 }

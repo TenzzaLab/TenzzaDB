@@ -29,6 +29,7 @@ set(_tqex_shared_legacy_gpu_sources
     src/tqex_gpu_varchar_native.hip
     src/tqex_gpu_sparse_rg.hip
     src/tqex_gpu_tcr_colstore_bridge.hip
+    src/tqex_gpu_tcr_resident_agg.hip
 )
 
 set(_tqex_libtorch_only_gpu_sources

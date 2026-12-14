@@ -30,17 +30,17 @@ Useful flags:
 
 ## Reference Results (10M Real Bluesky NDJSON on 1x NVIDIA V100 32GB)
 
-Dataset: 9,999,997 real Bluesky NDJSON documents (4.86 GB raw JSON).
+Dataset: 9,999,997 real Bluesky NDJSON documents (4.86 GB raw JSON). All timings reported from official `benchmarks/jsonbench/run.py --mode auto --runs 3 --verify-oracle` (best of 2 hot runs; cold = run 1).
 
 | Metric / Query | DuckDB 1.3.0 (CPU) | TenzzaDB GPU (`mode=auto`) | Speedup / Ratio |
 |---|---:|---:|---:|
 | Load Time | 10.44 s | **5.82 s** | **1.79x faster load** |
 | On-Disk Size | 5.020 GB | **1.055 GB** | **4.76x smaller** |
-| Q1 (`GROUP BY $.commit.collection`) | 754.3 ms | **1.7 ms** (cold 42.3 ms) | **444x** |
-| Q2 (`COUNT(DISTINCT $.did)` filtered) | 2,872.4 ms | **78.5 ms** (cold 222.0 ms) | **36.6x** |
-| Q3 (`hour(TO_TIMESTAMP($.time_us/1e6))`) | 2,386.7 ms | **25.9 ms** (cold 72.0 ms) | **92.2x** |
-| Q4 (`MIN($.time_us)` top-3 users) | 2,146.4 ms | **26.0 ms** (cold 33.7 ms) | **82.6x** |
-| Q5 (`date_diff('milliseconds', MIN, MAX)` top-3) | 2,151.2 ms | **38.0 ms** (cold 32.8 ms) | **56.6x** |
-| **5-Query Hot Total** | **10.31 s** | **0.17 s** | **60.6x** |
+| Q1 (`GROUP BY $.commit.collection`) | 641.0 ms | **2.48 ms** (cold 22.2 ms) | **258x** |
+| Q2 (`COUNT(DISTINCT $.did)` filtered) | 2,821.0 ms | **12.03 ms** (cold 84.2 ms) | **235x** |
+| Q3 (`hour(TO_TIMESTAMP($.time_us/1e6))`) | 2,494.1 ms | **5.38 ms** (cold 26.4 ms) | **463x** |
+| Q4 (`MIN($.time_us)` top-3 users) | 1,752.7 ms | **5.18 ms** (cold 9.6 ms) | **338x** |
+| Q5 (`date_diff('milliseconds', MIN, MAX)` top-3) | 1,753.2 ms | **6.30 ms** (cold 8.3 ms) | **278x** |
+| **5-Query Hot Total (Best of Hot Runs)** | **9,462.0 ms** | **31.37 ms** (cold 150.7 ms) | **302x** |
 
 All 5 queries match DuckDB 1.3.0 Oracle row-for-row with 0 CPU fallbacks and 100% lossless JSON document reconstruction.

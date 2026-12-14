@@ -25,6 +25,12 @@ bool TryExecuteTzdbGpuResidentScan(TcrExecRuntimeState &state, const TcrExecNode
 bool TryExecuteGpuLocalDictGroupedCount(TcrExecRuntimeState &state, const TcrExecNode &node,
                                         TcrDeviceTable &out_table);
 
+// Executes filtered resident LOCAL_DICT grouped aggregations directly in VRAM without
+// materializing input VARCHAR payloads (supports low-card COUNT(*)/COUNT(DISTINCT),
+// low-card derived hour(to_timestamp(...)) histogram, and high-card MIN/MAX/COUNT(i64)).
+bool TryExecuteGpuFilteredResidentGroupedAgg(TcrExecRuntimeState &state, const TcrExecNode &node,
+                                             TcrDeviceTable &out_table);
+
 // Evaluates `to_timestamp(DOUBLE)` on GPU with exact finite/int64-range fail-closed guard.
 bool TryEvaluateGpuToTimestampSec(TcrExecRuntimeState &state, const TcrDeviceColumn &sec_col,
                                   const LogicalType &return_type, TcrDeviceColumn &out_col);

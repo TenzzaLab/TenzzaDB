@@ -1537,6 +1537,9 @@ TcrDeviceTable ExecuteAggregateNode(TcrExecRuntimeState &state, const TcrExecNod
         if (TryExecuteGpuLocalDictGroupedCount(state, node, meta_out)) {
             return meta_out;
         }
+        if (TryExecuteGpuFilteredResidentGroupedAgg(state, node, meta_out)) {
+            return meta_out;
+        }
 #endif
     }
     TcrDeviceTable input = ExecuteTcrExecNode(state, *node.children[0]);

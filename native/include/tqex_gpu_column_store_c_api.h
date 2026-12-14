@@ -675,6 +675,54 @@ struct GpuColumnStoreAPI {
                                 uint64_t row_count, int64_t unit_us, int64_t offset_us,
                                 int64_t *d_out_diff, uint64_t *d_out_valid_bits,
                                 uint8_t *out_has_nulls, int32_t device_id);
+
+    // Zero-materialization fused filtered resident LOCAL_DICT grouped aggregations
+    // (strictly appended after eval_date_diff_units to preserve existing ABI offsets).
+    int (*res_filtered_dict_grouped_count_distinct)(
+        ColKey key_col, ColKey distinct_col, int32_t has_distinct_col,
+        const void *dict_filters, uint32_t num_dict_filters,
+        int (*emit)(void *user_ctx, const uint8_t *key_bytes, uint32_t key_len,
+                    int32_t key_is_null, uint64_t count, uint64_t distinct_count),
+        void *user_ctx, int32_t device_id);
+    int (*res_filtered_dict_hour_grouped_count)(
+        ColKey key_col, ColKey ts_i64_col, double div_scale, int64_t offset_us,
+        const void *dict_filters, uint32_t num_dict_filters,
+        int (*emit)(void *user_ctx, const uint8_t *key_bytes, uint32_t key_len,
+                    int32_t key_is_null, int64_t hour_val, int32_t hour_is_null,
+                    uint64_t count),
+        void *user_ctx, int32_t device_id);
+    int (*res_filtered_highcard_dict_minmax)(
+        ColKey key_col, ColKey val_i64_col, int32_t has_val_col,
+        uint32_t agg_mask, // bit 0=MIN, bit 1=MAX, bit 2=COUNT_STAR, bit 3=COUNT_VAL
+        const void *dict_filters, uint32_t num_dict_filters,
+        void *out_struct, int32_t device_id);
+};
+
+// Descriptor passed via `dict_filters` array to res_filtered_dict_* APIs.
+struct ResDictFilterCond {
+    ColKey col_key;
+    int32_t op; // 0=EQ, 1=NE, 2=LT, 3=LE, 4=GT, 5=GE, 6=IN, 7=IS_NULL, 8=IS_NOT_NULL
+    uint32_t num_lits;
+    const uint8_t *lit_bytes;
+    const uint32_t *lit_offs; // [num_lits + 1]
+};
+
+// Device-resident output populated via tqex_tcr_device_alloc_v1 by res_filtered_highcard_dict_minmax.
+struct ResHighCardDictAggOut {
+    uint64_t num_groups;
+    uint64_t key_total_bytes;
+    uint8_t key_has_nulls;
+    uint8_t agg_has_nulls;
+    uint8_t _pad[6];
+    void *d_key_bytes;
+    void *d_key_offsets;
+    void *d_key_lengths;
+    void *d_key_valid_bits;
+    void *d_min_vals;
+    void *d_max_vals;
+    void *d_agg_valid_bits;
+    void *d_count_star;
+    void *d_count_val;
 };
 
 } // namespace tqex_gpu_store

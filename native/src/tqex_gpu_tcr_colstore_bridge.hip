@@ -16,6 +16,9 @@
 #include <unordered_map>
 #include <vector>
 
+extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, int32_t device_id);
+extern "C" int32_t tqex_tcr_device_free_v1(void *d_ptr, int32_t device_id);
+
 namespace tqex_gpu_store_internal {
 
 namespace {
@@ -32,15 +35,45 @@ constexpr int32_t kFiltIsNotNull = 8;
 
 struct ScopedGpuBuf {
     void *ptr = nullptr;
-    ~ScopedGpuBuf() {
-        if (ptr) (void)hipFree(ptr);
+    bool from_tcr_pool = false;
+    ScopedGpuBuf() = default;
+    ScopedGpuBuf(const ScopedGpuBuf &) = delete;
+    ScopedGpuBuf &operator=(const ScopedGpuBuf &) = delete;
+    ScopedGpuBuf(ScopedGpuBuf &&o) noexcept : ptr(o.ptr), from_tcr_pool(o.from_tcr_pool) {
+        o.ptr = nullptr;
+        o.from_tcr_pool = false;
+    }
+    ScopedGpuBuf &operator=(ScopedGpuBuf &&o) noexcept {
+        if (this != &o) {
+            Reset();
+            ptr = o.ptr;
+            from_tcr_pool = o.from_tcr_pool;
+            o.ptr = nullptr;
+            o.from_tcr_pool = false;
+        }
+        return *this;
+    }
+    ~ScopedGpuBuf() { Reset(); }
+    void Reset() {
+        if (!ptr) return;
+        if (from_tcr_pool) {
+            (void)tqex_tcr_device_free_v1(ptr, 0);
+        } else {
+            (void)hipFree(ptr);
+        }
+        ptr = nullptr;
+        from_tcr_pool = false;
     }
     bool Alloc(size_t bytes) {
-        if (ptr) {
-            (void)hipFree(ptr);
-            ptr = nullptr;
+        Reset();
+        const size_t req = std::max<size_t>(bytes, 16u);
+        if (tqex_tcr_device_alloc_v1(static_cast<uint64_t>(req), &ptr, 0) == 0 && ptr != nullptr) {
+            from_tcr_pool = true;
+            return true;
         }
-        return StoreAllocWithEvict(&ptr, std::max<size_t>(bytes, 16u));
+        ptr = nullptr;
+        from_tcr_pool = false;
+        return StoreAllocWithEvict(&ptr, req);
     }
     template <class T>
     T *As() const {

@@ -38,6 +38,7 @@ public:
     TcrDeviceBuffer &operator=(const TcrDeviceBuffer &) = delete;
 
     void Allocate(uint64_t bytes, int32_t device_id);
+    void Adopt(void *d_ptr, uint64_t bytes, int32_t device_id);
     void Reset();
 
     void CopyFromHost(const void *host_src, uint64_t copy_bytes) const;

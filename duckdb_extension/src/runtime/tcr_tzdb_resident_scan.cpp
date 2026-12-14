@@ -25,6 +25,7 @@
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
@@ -36,6 +37,7 @@
 #include "duckdb/planner/filter/optional_filter.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -991,6 +993,665 @@ bool TryEvaluateGpuDateDiff(TcrExecRuntimeState &state, const std::string &unit,
     state.RecordKernelLaunch(1ULL);
     out_col = std::move(res);
     return true;
+}
+
+namespace {
+
+bool ResolveBindingToTzdbPhysCol(const ColumnBinding &in_binding, const TcrExecNode *proj_node,
+                                 const TcrExecNode &scan_node, const TzdbTableHandle &tz,
+                                 uint32_t &out_cidx) {
+    ColumnBinding b = in_binding;
+    if (proj_node) {
+        idx_t pos = 0;
+        bool found = false;
+        for (size_t i = 0; i < proj_node->output_bindings.size(); ++i) {
+            if (proj_node->output_bindings[i] == b) {
+                pos = i;
+                found = true;
+                break;
+            }
+        }
+        if (!found || pos >= proj_node->expressions.size() || !proj_node->expressions[pos] ||
+            proj_node->expressions[pos]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+            return false;
+        }
+        b = proj_node->expressions[pos]->Cast<BoundColumnRefExpression>().binding;
+    }
+    idx_t out_pos = 0;
+    bool found_out = false;
+    for (size_t i = 0; i < scan_node.output_bindings.size(); ++i) {
+        if (scan_node.output_bindings[i] == b) {
+            out_pos = i;
+            found_out = true;
+            break;
+        }
+    }
+    if (!found_out) return false;
+    const idx_t cid_slot =
+        !scan_node.projection_ids.empty()
+            ? ((out_pos < scan_node.projection_ids.size()) ? scan_node.projection_ids[out_pos]
+                                                           : scan_node.column_ids.size())
+            : out_pos;
+    if (cid_slot >= scan_node.column_ids.size() ||
+        scan_node.column_ids[cid_slot].IsVirtualColumn()) {
+        return false;
+    }
+    const uint32_t cidx = static_cast<uint32_t>(scan_node.column_ids[cid_slot].GetPrimaryIndex());
+    if (cidx >= tz.num_cols()) return false;
+    out_cidx = cidx;
+    return true;
+}
+
+bool MatchHourOfToTimestampDivI64(const Expression &expr, const TcrExecNode *proj_node,
+                                  const TcrExecNode &scan_node, const TzdbTableHandle &tz,
+                                  uint32_t &out_ts_cidx, double &out_div_scale) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+        expr.return_type.id() != LogicalTypeId::BIGINT) {
+        return false;
+    }
+    const auto &fn = expr.Cast<BoundFunctionExpression>();
+    const std::string lname = StringUtil::Lower(fn.function.name);
+    const Expression *ts_arg = nullptr;
+    if (lname == "hour" && fn.children.size() == 1u) {
+        ts_arg = fn.children[0].get();
+    } else if ((lname == "date_part" || lname == "extract") && fn.children.size() == 2u &&
+               fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+        const auto &uv = fn.children[0]->Cast<BoundConstantExpression>().value;
+        if (!uv.IsNull() && uv.type().id() == LogicalTypeId::VARCHAR) {
+            const std::string lu = StringUtil::Lower(StringValue::Get(uv));
+            if (lu == "hour" || lu == "hours") {
+                ts_arg = fn.children[1].get();
+            }
+        }
+    }
+    if (!ts_arg || ts_arg->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+        ts_arg->return_type.id() != LogicalTypeId::TIMESTAMP_TZ) {
+        return false;
+    }
+    const auto &to_ts = ts_arg->Cast<BoundFunctionExpression>();
+    if (StringUtil::Lower(to_ts.function.name) != "to_timestamp" || to_ts.children.size() != 1u ||
+        to_ts.children[0]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+        return false;
+    }
+    const auto &div_fn = to_ts.children[0]->Cast<BoundFunctionExpression>();
+    const std::string dname = StringUtil::Lower(div_fn.function.name);
+    if ((dname != "/" && dname != "divide") || div_fn.children.size() != 2u ||
+        div_fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    const auto &dv = div_fn.children[1]->Cast<BoundConstantExpression>().value;
+    if (dv.IsNull() || !dv.type().IsNumeric()) return false;
+    const double div_scale = dv.DefaultCastAs(LogicalType::DOUBLE).GetValue<double>();
+    if (!std::isfinite(div_scale) || !(div_scale > 0.0)) return false;
+
+    const Expression *num_expr = div_fn.children[0].get();
+    while (num_expr && num_expr->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        const auto &ce = num_expr->Cast<BoundCastExpression>();
+        if (ce.try_cast) return false;
+        num_expr = ce.child.get();
+    }
+    if (!num_expr || num_expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+        num_expr->return_type.id() != LogicalTypeId::BIGINT) {
+        return false;
+    }
+    uint32_t ts_cidx = 0u;
+    if (!ResolveBindingToTzdbPhysCol(num_expr->Cast<BoundColumnRefExpression>().binding, proj_node,
+                                     scan_node, tz, ts_cidx)) {
+        return false;
+    }
+    if (tz.col_schema(ts_cidx).logical_type != TZDB_TYPE_INT64) return false;
+    out_ts_cidx = ts_cidx;
+    out_div_scale = div_scale;
+    return true;
+}
+
+bool ComputeTzdbInt64ZoneMapRange(const TzdbTableHandle &tz, uint32_t cidx, int64_t &out_min,
+                                  int64_t &out_max, bool &out_has_valid) {
+    out_has_valid = false;
+    out_min = std::numeric_limits<int64_t>::max();
+    out_max = std::numeric_limits<int64_t>::min();
+    if (cidx >= tz.num_cols() || tz.col_schema(cidx).logical_type != TZDB_TYPE_INT64) return false;
+    for (uint32_t rg = 0u; rg < tz.rg_count(); ++rg) {
+        const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
+        if (cd.row_count == 0u || cd.validity_mode == TZDB_VAL_ALL_NULL ||
+            cd.zone_map.null_count >= cd.row_count) {
+            continue;
+        }
+        if (!cd.zone_map.has_min_max || cd.zone_map.is_floating || cd.zone_map.is_unsigned) {
+            return false;
+        }
+        if (!out_has_valid) {
+            out_min = cd.zone_map.min_i64;
+            out_max = cd.zone_map.max_i64;
+            out_has_valid = true;
+        } else {
+            if (cd.zone_map.min_i64 < out_min) out_min = cd.zone_map.min_i64;
+            if (cd.zone_map.max_i64 > out_max) out_max = cd.zone_map.max_i64;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool TryExecuteGpuFilteredResidentGroupedAgg(TcrExecRuntimeState &state, const TcrExecNode &node,
+                                             TcrDeviceTable &out_table) {
+#ifndef TQEX_PACKED_VARCHAR_130
+    (void)state;
+    (void)node;
+    (void)out_table;
+    return false;
+#else
+    if (!TqexGpuStoreEnabled() || state.device_id != 0) return false;
+    if (node.kind != TcrExecNodeKind::AGGREGATE || node.groups.empty() ||
+        node.groups.size() > 2u || node.expressions.empty() || node.expressions.size() > 4u ||
+        node.children.size() != 1u || !node.children[0]) {
+        return false;
+    }
+
+    const TcrExecNode *proj_node = nullptr;
+    const TcrExecNode *scan_node = node.children[0].get();
+    if (scan_node->kind == TcrExecNodeKind::PROJECTION) {
+        if (scan_node->children.size() != 1u || !scan_node->children[0]) return false;
+        proj_node = scan_node;
+        scan_node = scan_node->children[0].get();
+    }
+    if (!scan_node || scan_node->kind != TcrExecNodeKind::SEQ_SCAN ||
+        !scan_node->expressions.empty()) {
+        return false;
+    }
+
+    std::shared_ptr<TzdbTableHandle> tz;
+    uint64_t table_hash = 0ULL;
+    if (!ResolveTzdbFromScanNode(state.exec_ctx.client, *scan_node, tz, table_hash)) {
+        return false;
+    }
+    const uint64_t total_rows = tz->total_rows();
+    if (total_rows == 0ULL || total_rows > (1ULL << 30)) return false;
+
+    const tqex_gpu_store::GpuColumnStoreAPI *store = NativeAggregateBackend::FastGpuColumnStoreAPI();
+    if (!store) return false;
+
+    // Flatten pushed table_filters; require all-VARCHAR LOCAL_DICT-eligible filters (<= 6).
+    std::vector<FlattenedColFilter> flat_filters;
+    if (scan_node->table_filters && !scan_node->table_filters->filters.empty()) {
+        for (const auto &kv : scan_node->table_filters->filters) {
+            const idx_t slot = kv.first;
+            if (!kv.second || slot >= scan_node->column_ids.size() ||
+                scan_node->column_ids[slot].IsVirtualColumn()) {
+                return false;
+            }
+            const uint32_t cidx =
+                static_cast<uint32_t>(scan_node->column_ids[slot].GetPrimaryIndex());
+            if (cidx >= tz->num_cols()) return false;
+            if (!FlattenTableFilterForTzdb(*kv.second, cidx, tz->col_schema(cidx), flat_filters)) {
+                return false;
+            }
+        }
+    }
+    if (flat_filters.size() > 6u) return false;
+    for (size_t i = 0; i < flat_filters.size(); ++i) {
+        if (!flat_filters[i].is_varchar) return false;
+    }
+
+    std::vector<tqex_gpu_store::ResDictFilterCond> dict_conds;
+    dict_conds.reserve(flat_filters.size());
+    for (size_t i = 0; i < flat_filters.size(); ++i) {
+        const FlattenedColFilter &ff = flat_filters[i];
+        if (!EnsureGpuTzdbVarcharColumn(*tz, table_hash, ff.phys_col_idx, store)) return false;
+        tqex_gpu_store::ResDictFilterCond dc;
+        dc.col_key = tqex_gpu_store::ColKey{table_hash, total_rows, ff.phys_col_idx, 0u};
+        dc.op = ff.op;
+        dc.num_lits = ff.lit_offs.empty() ? 0u : static_cast<uint32_t>(ff.lit_offs.size() - 1u);
+        dc.lit_bytes = ff.lit_bytes.empty() ? nullptr : ff.lit_bytes.data();
+        dc.lit_offs = ff.lit_offs.empty() ? nullptr : ff.lit_offs.data();
+        dict_conds.push_back(dc);
+    }
+
+    // Validate all aggregate expressions have no FILTER / ORDER BY clauses.
+    for (size_t i = 0; i < node.expressions.size(); ++i) {
+        if (!node.expressions[i] ||
+            node.expressions[i]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+            return false;
+        }
+        const auto &agg = node.expressions[i]->Cast<BoundAggregateExpression>();
+        if (agg.filter || (agg.order_bys && !agg.order_bys->orders.empty())) return false;
+    }
+
+    // ------------------------------------------------------------------------
+    // Path 1: GROUP BY (varchar_key, hour(to_timestamp(CAST(i64 AS DOUBLE)/scale))), COUNT(*)
+    // ------------------------------------------------------------------------
+    if (node.groups.size() == 2u && node.expressions.size() == 1u &&
+        store->res_filtered_dict_hour_grouped_count) {
+        const auto &agg0 = node.expressions[0]->Cast<BoundAggregateExpression>();
+        const std::string fname = StringUtil::Lower(agg0.function.name);
+        if (!agg0.IsDistinct() &&
+            (fname == "count_star" || (fname == "count" && agg0.children.empty())) &&
+            agg0.return_type.id() == LogicalTypeId::BIGINT) {
+            int str_slot = -1;
+            int hr_slot = -1;
+            uint32_t key_cidx = 0u;
+            uint32_t ts_cidx = 0u;
+            double div_scale = 0.0;
+            for (int g = 0; g < 2; ++g) {
+                if (node.groups[g]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+                    node.groups[g]->return_type.id() == LogicalTypeId::VARCHAR) {
+                    uint32_t c = 0u;
+                    if (ResolveBindingToTzdbPhysCol(
+                            node.groups[g]->Cast<BoundColumnRefExpression>().binding, proj_node,
+                            *scan_node, *tz, c) &&
+                        tz->col_schema(c).logical_type == TZDB_TYPE_VARCHAR) {
+                        str_slot = g;
+                        key_cidx = c;
+                    }
+                } else if (MatchHourOfToTimestampDivI64(*node.groups[g], proj_node, *scan_node,
+                                                        *tz, ts_cidx, div_scale)) {
+                    hr_slot = g;
+                }
+            }
+            if (str_slot >= 0 && hr_slot >= 0 && str_slot != hr_slot) {
+                int64_t raw_min = 0LL, raw_max = 0LL;
+                bool has_valid = false;
+                if (ComputeTzdbInt64ZoneMapRange(*tz, ts_cidx, raw_min, raw_max, has_valid)) {
+                    int64_t offset_us = 0LL;
+                    bool tz_ok = true;
+                    if (has_valid) {
+                        const double lo_d = (static_cast<double>(raw_min) / div_scale) * 1000000.0;
+                        const double hi_d = (static_cast<double>(raw_max) / div_scale) * 1000000.0;
+                        if (!std::isfinite(lo_d) || !std::isfinite(hi_d) ||
+                            lo_d < -9.0e18 || hi_d > 9.0e18) {
+                            tz_ok = false;
+                        } else {
+                            tz_ok = ProbeConstantTimezoneOffsetUs(
+                                state.exec_ctx.client, static_cast<int64_t>(std::llrint(lo_d)),
+                                static_cast<int64_t>(std::llrint(hi_d)), offset_us);
+                        }
+                    }
+                    if (tz_ok && EnsureGpuTzdbVarcharColumn(*tz, table_hash, key_cidx, store) &&
+                        EnsureGpuTzdbFixedCompColumn(*tz, table_hash, ts_cidx, store)) {
+                        struct HrEmitRow {
+                            std::string key;
+                            bool key_null;
+                            int64_t hr;
+                            bool hr_null;
+                            uint64_t cnt;
+                        };
+                        struct HrEmitCtx {
+                            std::vector<HrEmitRow> rows;
+                        } ectx;
+                        auto emit_cb = [](void *uc, const uint8_t *kb, uint32_t kl, int32_t kn,
+                                          int64_t hv, int32_t hn, uint64_t c) -> int {
+                            auto *ctx = reinterpret_cast<HrEmitCtx *>(uc);
+                            HrEmitRow r;
+                            r.key_null = (kn != 0);
+                            r.hr = hv;
+                            r.hr_null = (hn != 0);
+                            r.cnt = c;
+                            if (!r.key_null && kb && kl > 0u) {
+                                r.key.assign(reinterpret_cast<const char *>(kb), kl);
+                            }
+                            ctx->rows.push_back(std::move(r));
+                            return 0;
+                        };
+                        const tqex_gpu_store::ColKey kkey{table_hash, total_rows, key_cidx, 0u};
+                        const tqex_gpu_store::ColKey tkey{table_hash, total_rows, ts_cidx, 0u};
+                        const int rc = store->res_filtered_dict_hour_grouped_count(
+                            kkey, tkey, div_scale, offset_us,
+                            dict_conds.empty() ? nullptr : dict_conds.data(),
+                            static_cast<uint32_t>(dict_conds.size()), emit_cb, &ectx,
+                            state.device_id);
+                        if (rc == 0) {
+                            ColumnDataCollection coll(state.exec_ctx.client, node.output_types);
+                            ColumnDataAppendState append_state;
+                            coll.InitializeAppend(append_state);
+                            DataChunk ch;
+                            ch.Initialize(Allocator::Get(state.exec_ctx.client), node.output_types);
+                            size_t pos = 0u;
+                            while (pos < ectx.rows.size()) {
+                                const idx_t n = static_cast<idx_t>(std::min<size_t>(
+                                    ectx.rows.size() - pos,
+                                    static_cast<size_t>(STANDARD_VECTOR_SIZE)));
+                                ch.Reset();
+                                auto *s_data = FlatVector::GetData<string_t>(ch.data[str_slot]);
+                                auto &s_val = FlatVector::Validity(ch.data[str_slot]);
+                                s_val.SetAllValid(n);
+                                auto *h_data = FlatVector::GetData<int64_t>(ch.data[hr_slot]);
+                                auto &h_val = FlatVector::Validity(ch.data[hr_slot]);
+                                h_val.SetAllValid(n);
+                                auto *c_data = FlatVector::GetData<int64_t>(ch.data[2]);
+                                FlatVector::Validity(ch.data[2]).SetAllValid(n);
+                                for (idx_t i = 0; i < n; ++i) {
+                                    const HrEmitRow &r = ectx.rows[pos + i];
+                                    if (r.key_null) {
+                                        s_val.SetInvalid(i);
+                                    } else {
+                                        s_data[i] = StringVector::AddString(
+                                            ch.data[str_slot], r.key.data(), r.key.size());
+                                    }
+                                    if (r.hr_null) {
+                                        h_val.SetInvalid(i);
+                                        h_data[i] = 0LL;
+                                    } else {
+                                        h_data[i] = r.hr;
+                                    }
+                                    c_data[i] = static_cast<int64_t>(r.cnt);
+                                }
+                                ch.SetCardinality(n);
+                                coll.Append(append_state, ch);
+                                pos += static_cast<size_t>(n);
+                            }
+                            state.RecordVariant("agg.a4_global_hash", "tcr_grouped_aggregate_scan");
+                            state.RecordKernelLaunch(1ULL);
+                            out_table =
+                                UploadCollectionToTcrTable(coll, node.output_bindings, state.device_id);
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    // Remaining paths require single VARCHAR group key.
+    if (node.groups.size() != 1u ||
+        node.groups[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+        node.groups[0]->return_type.id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    uint32_t key_cidx = 0u;
+    if (!ResolveBindingToTzdbPhysCol(node.groups[0]->Cast<BoundColumnRefExpression>().binding,
+                                     proj_node, *scan_node, *tz, key_cidx) ||
+        tz->col_schema(key_cidx).logical_type != TZDB_TYPE_VARCHAR) {
+        return false;
+    }
+
+    // ------------------------------------------------------------------------
+    // Path 2: Low-card GROUP BY varchar_key, COUNT(*) [, COUNT(DISTINCT varchar_col)]
+    // ------------------------------------------------------------------------
+    if (node.expressions.size() <= 2u && store->res_filtered_dict_grouped_count_distinct) {
+        int cstar_pos = -1;
+        int dist_pos = -1;
+        uint32_t dist_cidx = 0u;
+        bool cd_match = true;
+        for (size_t i = 0; i < node.expressions.size(); ++i) {
+            const auto &agg = node.expressions[i]->Cast<BoundAggregateExpression>();
+            const std::string fname = StringUtil::Lower(agg.function.name);
+            if (agg.return_type.id() != LogicalTypeId::BIGINT) {
+                cd_match = false;
+                break;
+            }
+            if (!agg.IsDistinct() &&
+                (fname == "count_star" || (fname == "count" && agg.children.empty())) &&
+                cstar_pos < 0) {
+                cstar_pos = static_cast<int>(i);
+            } else if (agg.IsDistinct() && fname == "count" && agg.children.size() == 1u &&
+                       agg.children[0]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+                       agg.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+                       dist_pos < 0) {
+                uint32_t dc = 0u;
+                if (ResolveBindingToTzdbPhysCol(
+                        agg.children[0]->Cast<BoundColumnRefExpression>().binding, proj_node,
+                        *scan_node, *tz, dc) &&
+                    tz->col_schema(dc).logical_type == TZDB_TYPE_VARCHAR) {
+                    dist_pos = static_cast<int>(i);
+                    dist_cidx = dc;
+                } else {
+                    cd_match = false;
+                    break;
+                }
+            } else {
+                cd_match = false;
+                break;
+            }
+        }
+        if (cd_match && (cstar_pos >= 0 || dist_pos >= 0)) {
+            const bool has_dist = (dist_pos >= 0);
+            if (EnsureGpuTzdbVarcharColumn(*tz, table_hash, key_cidx, store) &&
+                (!has_dist || EnsureGpuTzdbVarcharColumn(*tz, table_hash, dist_cidx, store))) {
+                struct CdEmitRow {
+                    std::string key;
+                    bool key_null;
+                    uint64_t cnt;
+                    uint64_t dist;
+                };
+                struct CdEmitCtx {
+                    std::vector<CdEmitRow> rows;
+                } ectx;
+                auto emit_cb = [](void *uc, const uint8_t *kb, uint32_t kl, int32_t kn,
+                                  uint64_t c, uint64_t d) -> int {
+                    auto *ctx = reinterpret_cast<CdEmitCtx *>(uc);
+                    CdEmitRow r;
+                    r.key_null = (kn != 0);
+                    r.cnt = c;
+                    r.dist = d;
+                    if (!r.key_null && kb && kl > 0u) {
+                        r.key.assign(reinterpret_cast<const char *>(kb), kl);
+                    }
+                    ctx->rows.push_back(std::move(r));
+                    return 0;
+                };
+                const tqex_gpu_store::ColKey kkey{table_hash, total_rows, key_cidx, 0u};
+                const tqex_gpu_store::ColKey dkey{table_hash, total_rows,
+                                                  has_dist ? dist_cidx : key_cidx, 0u};
+                const int rc = store->res_filtered_dict_grouped_count_distinct(
+                    kkey, dkey, has_dist ? 1 : 0,
+                    dict_conds.empty() ? nullptr : dict_conds.data(),
+                    static_cast<uint32_t>(dict_conds.size()), emit_cb, &ectx, state.device_id);
+                if (rc == 0) {
+                    ColumnDataCollection coll(state.exec_ctx.client, node.output_types);
+                    ColumnDataAppendState append_state;
+                    coll.InitializeAppend(append_state);
+                    DataChunk ch;
+                    ch.Initialize(Allocator::Get(state.exec_ctx.client), node.output_types);
+                    size_t pos = 0u;
+                    while (pos < ectx.rows.size()) {
+                        const idx_t n = static_cast<idx_t>(std::min<size_t>(
+                            ectx.rows.size() - pos, static_cast<size_t>(STANDARD_VECTOR_SIZE)));
+                        ch.Reset();
+                        auto *k_data = FlatVector::GetData<string_t>(ch.data[0]);
+                        auto &k_val = FlatVector::Validity(ch.data[0]);
+                        k_val.SetAllValid(n);
+                        for (size_t a = 0; a < node.expressions.size(); ++a) {
+                            FlatVector::Validity(ch.data[1 + a]).SetAllValid(n);
+                        }
+                        for (idx_t i = 0; i < n; ++i) {
+                            const CdEmitRow &r = ectx.rows[pos + i];
+                            if (r.key_null) {
+                                k_val.SetInvalid(i);
+                            } else {
+                                k_data[i] =
+                                    StringVector::AddString(ch.data[0], r.key.data(), r.key.size());
+                            }
+                            if (cstar_pos >= 0) {
+                                FlatVector::GetData<int64_t>(ch.data[1 + cstar_pos])[i] =
+                                    static_cast<int64_t>(r.cnt);
+                            }
+                            if (dist_pos >= 0) {
+                                FlatVector::GetData<int64_t>(ch.data[1 + dist_pos])[i] =
+                                    static_cast<int64_t>(r.dist);
+                            }
+                        }
+                        ch.SetCardinality(n);
+                        coll.Append(append_state, ch);
+                        pos += static_cast<size_t>(n);
+                    }
+                    state.RecordVariant("agg.a4_global_hash", "tcr_grouped_aggregate_scan");
+                    state.RecordKernelLaunch(1ULL);
+                    out_table =
+                        UploadCollectionToTcrTable(coll, node.output_bindings, state.device_id);
+                    return true;
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Path 3: High-card GROUP BY varchar_key, MIN/MAX/COUNT(i64) (stays 100% in VRAM!)
+    // ------------------------------------------------------------------------
+    if (store->res_filtered_highcard_dict_minmax) {
+        enum HcAggSlotKind { HC_MIN = 0, HC_MAX = 1, HC_CSTAR = 2, HC_CVAL = 3 };
+        std::vector<HcAggSlotKind> slot_kinds;
+        slot_kinds.reserve(node.expressions.size());
+        uint32_t agg_mask = 0u;
+        bool has_val_col = false;
+        uint32_t val_cidx = 0u;
+        bool hc_ok = true;
+
+        for (size_t i = 0; i < node.expressions.size(); ++i) {
+            const auto &agg = node.expressions[i]->Cast<BoundAggregateExpression>();
+            if (agg.IsDistinct() || agg.return_type.id() != LogicalTypeId::BIGINT) {
+                hc_ok = false;
+                break;
+            }
+            const std::string fname = StringUtil::Lower(agg.function.name);
+            if (fname == "count_star" || (fname == "count" && agg.children.empty())) {
+                if (agg_mask & 4u) {
+                    hc_ok = false;
+                    break;
+                }
+                agg_mask |= 4u;
+                slot_kinds.push_back(HC_CSTAR);
+            } else if ((fname == "min" || fname == "max" || fname == "count") &&
+                       agg.children.size() == 1u &&
+                       agg.children[0]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+                       agg.children[0]->return_type.id() == LogicalTypeId::BIGINT) {
+                uint32_t vc = 0u;
+                if (!ResolveBindingToTzdbPhysCol(
+                        agg.children[0]->Cast<BoundColumnRefExpression>().binding, proj_node,
+                        *scan_node, *tz, vc) ||
+                    tz->col_schema(vc).logical_type != TZDB_TYPE_INT64) {
+                    hc_ok = false;
+                    break;
+                }
+                if (has_val_col && val_cidx != vc) {
+                    hc_ok = false;
+                    break;
+                }
+                has_val_col = true;
+                val_cidx = vc;
+                if (fname == "min") {
+                    if (agg_mask & 1u) { hc_ok = false; break; }
+                    agg_mask |= 1u;
+                    slot_kinds.push_back(HC_MIN);
+                } else if (fname == "max") {
+                    if (agg_mask & 2u) { hc_ok = false; break; }
+                    agg_mask |= 2u;
+                    slot_kinds.push_back(HC_MAX);
+                } else {
+                    if (agg_mask & 8u) { hc_ok = false; break; }
+                    agg_mask |= 8u;
+                    slot_kinds.push_back(HC_CVAL);
+                }
+            } else {
+                hc_ok = false;
+                break;
+            }
+        }
+
+        if (hc_ok && agg_mask != 0u &&
+            EnsureGpuTzdbVarcharColumn(*tz, table_hash, key_cidx, store) &&
+            (!has_val_col || EnsureGpuTzdbFixedCompColumn(*tz, table_hash, val_cidx, store))) {
+            tqex_gpu_store::ResHighCardDictAggOut res_out;
+            std::memset(&res_out, 0, sizeof(res_out));
+            const tqex_gpu_store::ColKey kkey{table_hash, total_rows, key_cidx, 0u};
+            const tqex_gpu_store::ColKey vkey{table_hash, total_rows,
+                                              has_val_col ? val_cidx : key_cidx, 0u};
+            const int rc = store->res_filtered_highcard_dict_minmax(
+                kkey, vkey, has_val_col ? 1 : 0, agg_mask,
+                dict_conds.empty() ? nullptr : dict_conds.data(),
+                static_cast<uint32_t>(dict_conds.size()), &res_out, state.device_id);
+            if (rc == 0) {
+                if (res_out.num_groups == 0ULL) {
+                    out_table =
+                        MakeEmptyTcrTable(node.output_types, node.output_bindings, state.device_id);
+                    state.RecordVariant("agg.a4_global_hash", "tcr_grouped_aggregate_scan");
+                    state.RecordKernelLaunch(1ULL);
+                    return true;
+                }
+
+                const uint64_t ng = res_out.num_groups;
+                const uint64_t vbytes = BitmaskWordCount(ng) * sizeof(uint64_t);
+
+                TcrDeviceTable tbl;
+                tbl.row_count = ng;
+                tbl.device_id = state.device_id;
+                tbl.bindings = node.output_bindings;
+                tbl.columns.reserve(node.output_types.size());
+
+                // Column 0: VARCHAR group key adopted directly from pooled TCR VRAM buffers.
+                TcrDeviceColumn kcol;
+                kcol.logical_type = node.output_types[0];
+                kcol.dtype = TQEX_TCR_VARCHAR;
+                kcol.row_count = ng;
+                kcol.byte_count = res_out.key_total_bytes;
+                kcol.has_nulls = (res_out.key_has_nulls != 0u);
+                kcol.device_id = state.device_id;
+                kcol.data.Adopt(res_out.d_key_bytes,
+                                std::max<uint64_t>(res_out.key_total_bytes, 16ULL),
+                                state.device_id);
+                kcol.offsets.Adopt(res_out.d_key_offsets, (ng + 1ULL) * sizeof(uint32_t),
+                                   state.device_id);
+                kcol.lengths.Adopt(res_out.d_key_lengths, ng * sizeof(uint32_t), state.device_id);
+                kcol.valid_bits.Adopt(res_out.d_key_valid_bits, vbytes, state.device_id);
+                tbl.columns.push_back(std::move(kcol));
+
+                // Prepare shared agg validity bitmask (adopted by first MIN/MAX, copied for second).
+                TcrDeviceBuffer agg_vbits_holder;
+                if (res_out.d_agg_valid_bits) {
+                    agg_vbits_holder.Adopt(res_out.d_agg_valid_bits, vbytes, state.device_id);
+                }
+                bool agg_vbits_adopted = false;
+                std::vector<uint64_t> h_agg_vbits_copy;
+
+                for (size_t i = 0; i < slot_kinds.size(); ++i) {
+                    TcrDeviceColumn acol;
+                    acol.logical_type = node.output_types[1 + i];
+                    acol.dtype = TQEX_TCR_I64;
+                    acol.row_count = ng;
+                    acol.byte_count = ng * sizeof(int64_t);
+                    acol.device_id = state.device_id;
+                    if (slot_kinds[i] == HC_MIN || slot_kinds[i] == HC_MAX) {
+                        void *raw_v =
+                            (slot_kinds[i] == HC_MIN) ? res_out.d_min_vals : res_out.d_max_vals;
+                        acol.data.Adopt(raw_v, ng * sizeof(int64_t), state.device_id);
+                        acol.has_nulls = (res_out.agg_has_nulls != 0u);
+                        if (!agg_vbits_adopted) {
+                            if (res_out.agg_has_nulls && (agg_mask & 1u) && (agg_mask & 2u)) {
+                                h_agg_vbits_copy.resize(BitmaskWordCount(ng), ~0ULL);
+                                agg_vbits_holder.CopyToHost(h_agg_vbits_copy.data(), vbytes);
+                            }
+                            acol.valid_bits = std::move(agg_vbits_holder);
+                            agg_vbits_adopted = true;
+                        } else {
+                            acol.valid_bits.Allocate(vbytes, state.device_id);
+                            if (res_out.agg_has_nulls && !h_agg_vbits_copy.empty()) {
+                                acol.valid_bits.CopyFromHost(h_agg_vbits_copy.data(), vbytes);
+                            } else {
+                                acol.valid_bits.Memset(0xFF, vbytes);
+                            }
+                        }
+                    } else {
+                        void *raw_c =
+                            (slot_kinds[i] == HC_CSTAR) ? res_out.d_count_star : res_out.d_count_val;
+                        acol.data.Adopt(raw_c, ng * sizeof(int64_t), state.device_id);
+                        acol.has_nulls = false;
+                        acol.valid_bits.Allocate(vbytes, state.device_id);
+                        acol.valid_bits.Memset(0xFF, vbytes);
+                    }
+                    tbl.columns.push_back(std::move(acol));
+                }
+
+                state.RecordVariant("agg.a4_global_hash", "tcr_grouped_aggregate_scan");
+                state.RecordKernelLaunch(4ULL);
+                out_table = std::move(tbl);
+                return true;
+            }
+        }
+    }
+
+    return false;
+#endif
 }
 
 } // namespace tqex

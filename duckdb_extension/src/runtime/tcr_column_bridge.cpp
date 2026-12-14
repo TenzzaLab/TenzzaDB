@@ -508,6 +508,13 @@ void TcrDeviceBuffer::Allocate(uint64_t bytes, int32_t device_id) {
     bytes_ = bytes;
 }
 
+void TcrDeviceBuffer::Adopt(void *d_ptr, uint64_t bytes, int32_t device_id) {
+    Reset();
+    ptr_ = d_ptr;
+    bytes_ = bytes;
+    device_id_ = device_id;
+}
+
 void TcrDeviceBuffer::Reset() {
     if (ptr_ != nullptr) {
         const TcrPrimitivesApiTable &api = GetTcrPrimitivesApi();
