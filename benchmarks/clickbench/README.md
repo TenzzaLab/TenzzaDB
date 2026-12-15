@@ -110,7 +110,7 @@ python3 benchmarks/clickbench/run_random_vs_clickhouse.py \
   --validate-report benchmarks/clickbench/results/<YYYYMMDD>/random-vs-clickhouse-local-rtx4090.json
 ```
 
-## Measured Results (`2026-12-06` – `2026-12-14`)
+## Measured Results (`2026-12-06` – `2026-12-15`)
 
 All official-protocol measurements below were executed with default `mode="auto"`, **zero** custom `TQEX_*` tuning environment variables (`"tuned": "no"`), and full HTTP/TSV row serialization:
 
@@ -121,6 +121,12 @@ All official-protocol measurements below were executed with default `mode="auto"
   - **Cold Total**: **`10.4734 s`** raw (`132.35 ms` shifted geomean — **2.40× faster** shifted geomean than Wave 4.3 `318.14 ms`) / **`11.9354 s`** effective including `43 × startup_time` (`192.53 ms` shifted geomean — **2.23× faster** end-to-end than eager-warmup `26.63 s`, **#2 Cold overall (`1.551×` Default / `1.707×` All), #1 among all `startup_time`-measured systems**).
   - **Hot Total**: **`0.1960 s`** (`4.36 ms` shifted geomean — **2.65× faster** than `intent-gizmosql 0.519 s`, **2.98× faster** than `elosdb 0.584 s`, **5.48× faster** than `Sirius` GH200 `1.075 s`, **7.88× faster** than 192-vCPU ClickHouse `1.545 s`, **15.36× faster** than 192-vCPU DuckDB `3.011 s`).
   - **Concurrent QPS (10 connections × 600 s)**: **`452.762 QPS`** (`0.000` error ratio, `+24.9%` vs Wave 1 `362.383 QPS`, **3.90× faster** than `intent-gizmosql 116.193 QPS`, **5.35× faster** than #2 untuned `Umbra 84.650 QPS`, **9.10× faster** than 192-vCPU ClickHouse `49.732 QPS`), **Combined `#1` (`1.265×` All-Categories untuned vs #2 `elosdb 2.177×`; `1.180×` Default view vs #2 `ClickHouse Cloud 3.196×`)**, **43/43 double-pass live DuckDB 1.3.0 3-stage Oracle PASS (`86/86` checks)**, zero-LibTorch `libtqex_rocm_fast.so`.
+
+- **Cloud NVIDIA H100 80 GB HBM3 (`sm_90`, CUDA 13.0, Official `lib/benchmark-common.sh`, `BENCH_DURABLE=yes`, Genuine Cold Disk / `43/43` `drop_caches=3`)** ([`results/20261215/digitalocean-h100-80gb.json`](results/20261215/digitalocean-h100-80gb.json), validated via `verify_oracle.py --validate-43q` / upstream `ClickBench/validate-results.py`):
+  - **Storage & Load**: Default `.tzdb` v2 durable columnar compression with column-indexed lazy footer and standard ZoneMaps only (`emit_agg_stats=false`, `"tuned": "no"`; `7.84 GB` / `7,839,664,400 B`, `-67.0%` vs `23.77 GB`), **`load_time = 19.306 s`** (incl. `sync`, **3.96× faster** than `76.40 s`), **`startup_time = 0.104 s`** (median of 3 cold restarts with `drop_caches=3`).
+  - **Cold Total**: **`20.3916 s`** raw (`265.37 ms` shifted geomean) / **`24.8636 s`** effective incl. `43 × startup_time` (`436.45 ms` shifted geomean, **#3 Default Cold `3.419×`**).
+  - **Hot Total**: **`0.2908 s`** (`6.38 ms` shifted geomean — **5.15× faster** than `Sirius` H100 `1.499 s`, **3.70× faster** than `Sirius` GH200 `1.075 s`, **2.01× faster** than 192-vCPU `elosdb 0.584 s`, **5.31× faster** than 192-vCPU ClickHouse `1.545 s`).
+  - **Concurrent QPS (10 connections × 600 s)**: **`323.280 QPS`** (`0.000` error ratio, **6.50× faster** than 192-vCPU ClickHouse `49.732 QPS` and **3.82× faster** than `Umbra 84.650 QPS`), **Combined `#2`** (`1.551×` Default / `1.662×` All untuned — behind only TenzzaDB MI325X), **43/43 double-pass live DuckDB 1.3.0 3-stage Oracle PASS (`86/86` checks)**, zero-LibTorch `libtqex_rocm_fast.so`.
 
 - **Local NVIDIA RTX 4090 24 GB (`sm_89`, CUDA 13.1, Warm OS Page Cache / `drop_caches=false` on unprivileged WSL2)** ([`results/20261206/local-rtx4090-24gb.json`](results/20261206/local-rtx4090-24gb.json), validated via `verify_oracle.py --validate-43q` / upstream `ClickBench/validate-results.py`):
   - **Cold Total**: **`8.1018 s`** (`125.88 ms` shifted geomean — **12.08× faster** than Run 1 `97.884 s`, beating same-machine 32-core ClickHouse Cold `9.073 s` / Run 1 `9.323 s` and our `<= 9.00 s` target).

@@ -57,7 +57,7 @@ TenzzaDB 通过扩展钩子接入 DuckDB 优化器，在零 LibTorch 生产运�
 | 系统 | 硬件配置 | 热查询 (43 条) | 平移几何均值 | 冷查询 (43 条) | 导入耗时 |
 |---|---|---:|---:|---:|---:|
 | **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.196 s** | **4.36 ms** | **10.47 s** | **13.99 s** |
-| **TenzzaDB** | 1× NVIDIA H100 SXM5 80 GB (CUDA 13.0) | **0.223 s** | **4.76 ms** | **25.76 s** | **76.40 s** |
+| **TenzzaDB** | 1× NVIDIA H100 SXM5 80 GB (CUDA 13.0) | **0.291 s** | **6.38 ms** | **20.39 s** | **19.31 s** |
 | intent-gizmosql *(调优榜 #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.519 s | 8.55 ms | 26.40 s | — |
 | elosdb *(未调优榜 #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.584 s | 9.73 ms | 25.75 s | 28 s |
 | Sirius *(GPU 榜 #1)* | Lambda GH200 96 GB | 1.075 s | 14.21 ms | 216.62 s | 22 s |
@@ -80,7 +80,7 @@ TenzzaDB 通过扩展钩子接入 DuckDB 优化器，在零 LibTorch 生产运�
 | Apache DataFusion (Parquet) | AWS c8g.metal-48xl (192 vCPU) | 8.497 s | 129.70 ms | 173.66 s | 4 s | 官方榜 |
 | DuckDB (标准云主机) | AWS c6a.4xlarge (16 vCPU) | 25.354 s | 219.11 ms | 115.08 s | 111 s | 官方榜 |
 
-- **旗舰真冷盘原始 JSON**：[MI325X 256 GB (2026-12-14, 7.84 GB `.tzdb` v2)](benchmarks/clickbench/results/20261214/digitalocean-mi325x-256gb.json) · [H100 80 GB (2026-12-13, 23.77 GB)](benchmarks/clickbench/results/20261213/digitalocean-h100-80gb.json)。
+- **旗舰真冷盘原始 JSON**：[MI325X 256 GB (2026-12-14, 7.84 GB `.tzdb` v2)](benchmarks/clickbench/results/20261214/digitalocean-mi325x-256gb.json) · [H100 80 GB (2026-12-15, 7.84 GB `.tzdb` v2)](benchmarks/clickbench/results/20261215/digitalocean-h100-80gb.json)。
 - `*` RTX 4090 冷查询在 WSL2 温 OS 页缓存下测得（冷/热查询均快于同机 32 核 ClickHouse，热查询快 34.5×）。`†` MI300X 压缩域真冷盘（`drop_caches=3`，同次热查询 `0.283 s`）；`0.158 s` 热查询来自 `2026-12-06` 基线 JSON。
 
 ```bash

@@ -55,7 +55,7 @@ On the official 99,997,497-row ClickBench dataset (`mode="auto"`, untuned, stand
 | System | Hardware | Hot (43Q) | Shifted Geomean | Cold (43Q) | Load Time |
 |---|---|---:|---:|---:|---:|
 | **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.196 s** | **4.36 ms** | **10.47 s** | **13.99 s** |
-| **TenzzaDB** | 1× NVIDIA H100 SXM5 80 GB (CUDA 13.0) | **0.223 s** | **4.76 ms** | **25.76 s** | **76.40 s** |
+| **TenzzaDB** | 1× NVIDIA H100 SXM5 80 GB (CUDA 13.0) | **0.291 s** | **6.38 ms** | **20.39 s** | **19.31 s** |
 | intent-gizmosql *(tuned #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.519 s | 8.55 ms | 26.40 s | — |
 | elosdb *(untuned #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.584 s | 9.73 ms | 25.75 s | 28 s |
 | Sirius *(GPU #1)* | Lambda GH200 96 GB | 1.075 s | 14.21 ms | 216.62 s | 22 s |
@@ -78,7 +78,7 @@ On the official 99,997,497-row ClickBench dataset (`mode="auto"`, untuned, stand
 | Apache DataFusion (Parquet) | AWS c8g.metal-48xl (192 vCPU) | 8.497 s | 129.70 ms | 173.66 s | 4 s | Official |
 | DuckDB (standard cloud) | AWS c6a.4xlarge (16 vCPU) | 25.354 s | 219.11 ms | 115.08 s | 111 s | Official |
 
-- **Flagship durable JSONs**: [MI325X 256 GB (2026-12-14, 7.84 GB `.tzdb` v2)](benchmarks/clickbench/results/20261214/digitalocean-mi325x-256gb.json) · [H100 80 GB (2026-12-13, 23.77 GB)](benchmarks/clickbench/results/20261213/digitalocean-h100-80gb.json).
+- **Flagship durable JSONs**: [MI325X 256 GB (2026-12-14, 7.84 GB `.tzdb` v2)](benchmarks/clickbench/results/20261214/digitalocean-mi325x-256gb.json) · [H100 80 GB (2026-12-15, 7.84 GB `.tzdb` v2)](benchmarks/clickbench/results/20261215/digitalocean-h100-80gb.json).
 - `*` RTX 4090 cold run used warm WSL2 OS page cache (still faster cold and 34.5× faster hot than same-machine 32-core ClickHouse). `†` MI300X compressed-domain cold run (`drop_caches=3`, `0.283 s` hot in that run); `0.158 s` hot is from the `2026-12-06` baseline JSON.
 
 ```bash
