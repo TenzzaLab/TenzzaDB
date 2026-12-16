@@ -56,6 +56,15 @@ int32_t tqex_sort_v2_multi_key_v1(const TqexTcrTableDesc *input_table,
                                   uint64_t *h_out_count,
                                   int32_t device_id);
 
+/* Same as tqex_sort_v2_multi_key_v1, restricting input rows to those where
+ * LSB-first bit `r` of `d_filter_bitmask_or_null` is 1 (all rows if NULL). */
+int32_t tqex_sort_v2_multi_key_filtered_v1(const TqexTcrTableDesc *input_table,
+                                           const TqexSortPlanDesc *plan,
+                                           const uint64_t *d_filter_bitmask_or_null,
+                                           uint32_t *d_out_row_ids,
+                                           uint64_t *h_out_count,
+                                           int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif

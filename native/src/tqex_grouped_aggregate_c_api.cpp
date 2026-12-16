@@ -497,26 +497,6 @@ void UpdateGroupedIntegerSum(std::array<at::Tensor, 4> &current,
     AddInt128Batch(current, ScatterInt128Batch(values, scalar_type, groups, group_count));
 }
 
-void MergeNullableInt64(at::Tensor &state_value, at::Tensor &state_has_value, const at::Tensor &batch_value,
-                        const at::Tensor &batch_has_value, bool is_min) {
-    const auto both = state_has_value.logical_and(batch_has_value);
-    const auto only_batch = batch_has_value.logical_and(state_has_value.logical_not());
-    const auto merged = is_min ? at::minimum(state_value, batch_value) : at::maximum(state_value, batch_value);
-    state_value = at::where(both, merged, state_value);
-    state_value = at::where(only_batch, batch_value, state_value);
-    state_has_value = state_has_value.logical_or(batch_has_value);
-}
-
-void MergeNullableDouble(at::Tensor &state_value, at::Tensor &state_has_value, const at::Tensor &batch_value,
-                         const at::Tensor &batch_has_value, bool is_min) {
-    const auto both = state_has_value.logical_and(batch_has_value);
-    const auto only_batch = batch_has_value.logical_and(state_has_value.logical_not());
-    const auto merged = is_min ? at::minimum(state_value, batch_value) : at::maximum(state_value, batch_value);
-    state_value = at::where(both, merged, state_value);
-    state_value = at::where(only_batch, batch_value, state_value);
-    state_has_value = state_has_value.logical_or(batch_has_value);
-}
-
 DistinctPairRun SortUniqueDistinctPairs(const at::Tensor &groups,
                                         const at::Tensor &values) {
     if (groups.numel() == 0) {
@@ -749,15 +729,24 @@ GroupedAggregateSpecState MakeSpecState(const tqex_grouped_aggregate_spec &spec,
         }
         break;
     case TQEX_GROUPED_AGGREGATE_KIND_MIN:
-    case TQEX_GROUPED_AGGREGATE_KIND_MAX:
+    case TQEX_GROUPED_AGGREGATE_KIND_MAX: {
+        const bool is_min = spec.kind == TQEX_GROUPED_AGGREGATE_KIND_MIN;
         state.has_value = at::zeros({group_count}, bool_options);
         if (IsIntegerScalarType(spec.scalar_type)) {
-            state.int64_value = at::zeros({group_count}, long_options);
+            state.int64_value = at::full(
+                {group_count},
+                is_min ? std::numeric_limits<int64_t>::max()
+                       : std::numeric_limits<int64_t>::min(),
+                long_options);
         } else {
-            state.double_value = at::zeros({group_count},
-                                           at::TensorOptions().dtype(at::kDouble).device(device));
+            state.double_value = at::full(
+                {group_count},
+                is_min ? std::numeric_limits<double>::infinity()
+                       : -std::numeric_limits<double>::infinity(),
+                at::TensorOptions().dtype(at::kDouble).device(device));
         }
         break;
+    }
     case TQEX_GROUPED_AGGREGATE_KIND_AVG:
         state.count = at::zeros({group_count}, long_options);
         if (IsIntegerScalarType(spec.scalar_type)) {
@@ -794,12 +783,39 @@ void GrowZeroPaddedTensor(at::Tensor &tensor, int64_t old_capacity,
     tensor = std::move(grown);
 }
 
+void GrowFilledTensor(at::Tensor &tensor, int64_t old_capacity,
+                      int64_t new_capacity, const at::Scalar &fill_value) {
+    if (!tensor.defined()) {
+        return;
+    }
+    if (tensor.dim() != 1 || tensor.numel() != old_capacity) {
+        throw std::runtime_error(
+            "grouped aggregate state tensor has inconsistent capacity");
+    }
+    auto grown = at::full({new_capacity}, fill_value, tensor.options());
+    if (old_capacity > 0) {
+        grown.narrow(0, 0, old_capacity).copy_(tensor);
+    }
+    tensor = std::move(grown);
+}
+
 void GrowSpecState(GroupedAggregateSpecState &state, int64_t old_capacity,
                    int64_t new_capacity) {
     GrowZeroPaddedTensor(state.count, old_capacity, new_capacity);
     GrowZeroPaddedTensor(state.has_value, old_capacity, new_capacity);
-    GrowZeroPaddedTensor(state.int64_value, old_capacity, new_capacity);
-    GrowZeroPaddedTensor(state.double_value, old_capacity, new_capacity);
+    if (state.spec.kind == TQEX_GROUPED_AGGREGATE_KIND_MIN ||
+        state.spec.kind == TQEX_GROUPED_AGGREGATE_KIND_MAX) {
+        const bool is_min = state.spec.kind == TQEX_GROUPED_AGGREGATE_KIND_MIN;
+        GrowFilledTensor(state.int64_value, old_capacity, new_capacity,
+                         is_min ? std::numeric_limits<int64_t>::max()
+                                : std::numeric_limits<int64_t>::min());
+        GrowFilledTensor(state.double_value, old_capacity, new_capacity,
+                         is_min ? std::numeric_limits<double>::infinity()
+                                : -std::numeric_limits<double>::infinity());
+    } else {
+        GrowZeroPaddedTensor(state.int64_value, old_capacity, new_capacity);
+        GrowZeroPaddedTensor(state.double_value, old_capacity, new_capacity);
+    }
     for (auto &limb : state.int128_limbs) {
         GrowZeroPaddedTensor(limb, old_capacity, new_capacity);
     }
@@ -861,15 +877,13 @@ void ApplyResidentUpdate(tqex_grouped_aggregate_state *state, const std::vector<
     bool needs_count_star = false;
     bool needs_values = false;
     bool needs_valid_counts = false;
-    bool needs_has_valid = false;
     for (auto spec_index : matching_specs) {
         const auto kind = state->specs[spec_index].spec.kind;
         needs_count_star |= kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR;
         needs_values |= kind != TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR;
-        needs_valid_counts |= kind != TQEX_GROUPED_AGGREGATE_KIND_COUNT_STAR &&
-                              kind != TQEX_GROUPED_AGGREGATE_KIND_COUNT_DISTINCT;
-        needs_has_valid |= kind == TQEX_GROUPED_AGGREGATE_KIND_MIN ||
-                           kind == TQEX_GROUPED_AGGREGATE_KIND_MAX;
+        needs_valid_counts |= kind == TQEX_GROUPED_AGGREGATE_KIND_COUNT_VALUE ||
+                              kind == TQEX_GROUPED_AGGREGATE_KIND_SUM ||
+                              kind == TQEX_GROUPED_AGGREGATE_KIND_AVG;
     }
     const auto row_count = groups.numel();
     for (int64_t offset = 0; offset < row_count; offset += kChunkRows) {
@@ -893,7 +907,7 @@ void ApplyResidentUpdate(tqex_grouped_aggregate_state *state, const std::vector<
 #ifdef TQEX_ROCM_STRING_KERNELS
         // Fused updates may share count storage across aggregate specs.
         // Preserve copy-on-update semantics whenever any count is shared.
-        const bool sparse_counts = !needs_has_valid &&
+        const bool sparse_counts =
             PreferSparseRocmGroups(chunk_groups, state->group_count) &&
             std::all_of(matching_specs.begin(), matching_specs.end(), [&](size_t index) {
                 const auto &count = state->specs[index].count;
@@ -916,7 +930,6 @@ void ApplyResidentUpdate(tqex_grouped_aggregate_state *state, const std::vector<
         };
         const auto star_counts = needs_count_star ? count_delta(count_groups) : at::Tensor();
         const auto valid_counts = needs_valid_counts ? count_delta(valid_groups) : at::Tensor();
-        const auto has_valid = needs_has_valid ? valid_counts.gt(0) : at::Tensor();
         const auto valid_data = data && data->defined()
                                     ? (has_value_mask ? chunk_data.masked_select(chunk_value_mask) : chunk_data)
                                     : at::Tensor();
@@ -952,27 +965,19 @@ void ApplyResidentUpdate(tqex_grouped_aggregate_state *state, const std::vector<
             case TQEX_GROUPED_AGGREGATE_KIND_MIN:
             case TQEX_GROUPED_AGGREGATE_KIND_MAX: {
                 const bool is_min = spec.kind == TQEX_GROUPED_AGGREGATE_KIND_MIN;
-                if (!has_valid.any().item<bool>()) {
+                if (valid_groups.numel() == 0) {
                     break;
                 }
                 if (IsIntegerScalarType(spec.scalar_type)) {
                     auto values = valid_data.to(at::kLong);
-                    auto batch_value = at::full({state->group_count},
-                                                is_min ? std::numeric_limits<int64_t>::max()
-                                                       : std::numeric_limits<int64_t>::min(),
-                                                at::TensorOptions().dtype(at::kLong).device(state->device));
-                    batch_value.scatter_reduce_(0, valid_groups, values, is_min ? "amin" : "amax", false);
-                    MergeNullableInt64(spec_state.int64_value, spec_state.has_value, batch_value, has_valid, is_min);
+                    spec_state.int64_value.scatter_reduce_(
+                        0, valid_groups, values, is_min ? "amin" : "amax", true);
                 } else {
                     auto values = valid_data.to(at::kDouble);
-                    auto batch_value = at::full({state->group_count},
-                                                is_min ? std::numeric_limits<double>::infinity()
-                                                       : -std::numeric_limits<double>::infinity(),
-                                                at::TensorOptions().dtype(at::kDouble).device(state->device));
-                    batch_value.scatter_reduce_(0, valid_groups, values, is_min ? "amin" : "amax", false);
-                    MergeNullableDouble(spec_state.double_value, spec_state.has_value, batch_value, has_valid,
-                                        is_min);
+                    spec_state.double_value.scatter_reduce_(
+                        0, valid_groups, values, is_min ? "amin" : "amax", true);
                 }
+                spec_state.has_value.index_fill_(0, valid_groups, true);
                 break;
             }
             case TQEX_GROUPED_AGGREGATE_KIND_AVG:

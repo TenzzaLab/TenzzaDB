@@ -2,6 +2,7 @@
 // Zero-LibTorch GPU Expr Engine: E1 (algebraic/RLE/dict lift) and E2 (TileLang AOT templates).
 // Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe), ScratchArenaPool-backed.
 
+#include "expr_engine/expr_bytecode_vm.hpp"
 #include "include/tqex_expr_engine_c_api.h"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
@@ -156,6 +157,14 @@ inline int32_t ValidateFlatView(const TqexTcrColumnView *v, bool allow_i128 = fa
     return (v->row_count > 0u && !v->data) ? TQEX_EXPR_ERR_INVALID_ARG : TQEX_EXPR_OK;
 }
 
+inline int32_t ValidateScalarInputView(const TqexTcrColumnView *v) {
+    if (!v) return TQEX_EXPR_ERR_INVALID_ARG;
+    const bool is_fixed_ref = (v->storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF);
+    if (v->storage_kind != TQEX_TCR_STORAGE_FLAT && !is_fixed_ref) return TQEX_EXPR_ERR_UNSUPPORTED;
+    if (!IsScalarNumericOrBool(v->dtype)) return TQEX_EXPR_ERR_UNSUPPORTED;
+    return (!is_fixed_ref && v->row_count > 0u && !v->data) ? TQEX_EXPR_ERR_INVALID_ARG : TQEX_EXPR_OK;
+}
+
 inline double BitCastI64ToDouble(int64_t raw) {
     double d = 0.0;
     std::memcpy(&d, &raw, sizeof(d));
@@ -195,13 +204,23 @@ inline int32_t FinishEmpty(TqexTcrColumnView *dst_out, double *h_scalar_sum_out)
 struct DeviceColRef {
     const void *data = nullptr;
     const uint64_t *valid_bits = nullptr;
+    const uint8_t *valid_u8 = nullptr;
     int32_t dtype = TQEX_TCR_I64;
+    uint8_t fixed_width = 0u;
+    uint8_t valid_is_u8 = 0u;
 };
 
 struct DeviceInputSet {
     uint32_t count = 0u;
     DeviceColRef cols[kMaxEvalInputs];
 };
+
+__device__ inline bool ColRefValid(const DeviceColRef &col, uint64_t row) {
+    if (col.valid_is_u8 != 0u) {
+        return (col.valid_u8 == nullptr) || (col.valid_u8[row] != 0u);
+    }
+    return tqex_tcr_prim::BitmaskRowValid(col.valid_bits, row);
+}
 
 __device__ inline void PackBlockValidBits(uint8_t *s_valid, uint8_t valid_flag, uint64_t block_row,
                                           uint64_t total_rows, uint64_t *dst_valid) {
@@ -269,6 +288,30 @@ __device__ inline int64_t RegToI64(uint64_t reg, uint8_t dt) {
     if (dt == TQEX_TCR_F64) return static_cast<int64_t>(tqex_semantics::BitsToDouble(reg));
     if (dt == TQEX_TCR_F32) return static_cast<int64_t>(tqex_semantics::BitsToFloat(static_cast<uint32_t>(reg)));
     return (dt == TQEX_TCR_BOOL) ? (reg != 0ULL ? 1LL : 0LL) : static_cast<int64_t>(reg);
+}
+
+__device__ inline uint64_t LoadColRefToReg(const DeviceColRef &col, uint64_t row) {
+    if (col.fixed_width == 0u) return LoadRawToReg(col.data, col.dtype, row);
+    if (col.dtype == TQEX_TCR_F32) {
+        return static_cast<uint64_t>(tqex_semantics::FloatToBits(static_cast<const float *>(col.data)[row]));
+    }
+    if (col.dtype == TQEX_TCR_F64) {
+        return tqex_semantics::DoubleToBits(static_cast<const double *>(col.data)[row]);
+    }
+    int64_t sv = 0LL;
+    if (col.fixed_width == 1u) sv = static_cast<int64_t>(static_cast<const int8_t *>(col.data)[row]);
+    else if (col.fixed_width == 2u) sv = static_cast<int64_t>(static_cast<const int16_t *>(col.data)[row]);
+    else if (col.fixed_width == 4u) sv = static_cast<int64_t>(static_cast<const int32_t *>(col.data)[row]);
+    else sv = static_cast<const int64_t *>(col.data)[row];
+    if (col.dtype == TQEX_TCR_BOOL) return (sv != 0LL) ? 1ULL : 0ULL;
+    if (IsUnsignedDType(static_cast<uint8_t>(col.dtype))) {
+        return static_cast<uint64_t>(sv) & tqex_expr::UnsignedMaxFor(static_cast<uint8_t>(col.dtype));
+    }
+    return static_cast<uint64_t>(sv);
+}
+
+__device__ inline double LoadColRefAsDouble(const DeviceColRef &col, uint64_t row) {
+    return RegToDouble(LoadColRefToReg(col, row), static_cast<uint8_t>(col.dtype));
 }
 
 __device__ inline double LoadNumericAsDouble(const void *data, int32_t dt, uint64_t row) {
@@ -374,8 +417,8 @@ __device__ inline void EvalCompactProgramRow(const TqexExprProgramDesc &prog,
         const bool chk = (ins.flags & kFlagCheckedOverflow) != 0u;
         if (op == TQEX_EOP_COLUMN) {
             const DeviceColRef &col = in_set.cols[s0];
-            const bool ok = tqex_tcr_prim::BitmaskRowValid(col.valid_bits, row);
-            set_r(d, ok ? LoadRawToReg(col.data, col.dtype, row) : 0ULL, static_cast<uint8_t>(col.dtype), ok);
+            const bool ok = ColRefValid(col, row);
+            set_r(d, ok ? LoadColRefToReg(col, row) : 0ULL, static_cast<uint8_t>(col.dtype), ok);
         } else if (op == TQEX_EOP_CONSTANT) {
             if (ins.flags & kFlagConstNull) set_r(d, 0ULL, rt, false);
             else if (rt == TQEX_TCR_F32) set_r(d, DoubleToReg(tqex_semantics::BitsToDouble(static_cast<uint64_t>(ins.imm_i64)), rt), rt, true);
@@ -444,31 +487,21 @@ __device__ inline void EvalCompactProgramRow(const TqexExprProgramDesc &prog,
             else if (rt == TQEX_TCR_BOOL) set_r(d, (IsFloatDType(rtype[s0]) ? RegToDouble(regs[s0], rtype[s0]) != 0.0 : regs[s0] != 0ULL) ? 1ULL : 0ULL, rt, true);
             else if (IsUnsignedDType(rt)) set_r(d, IsFloatDType(rtype[s0]) ? static_cast<uint64_t>(RegToDouble(regs[s0], rtype[s0])) : regs[s0], rt, true);
             else set_r(d, static_cast<uint64_t>(RegToI64(regs[s0], rtype[s0])), rt, true);
-        } else if (op == TQEX_EOP_EXTRACT_YEAR) {
-            set_r(d, !get_v(s0) ? 0ULL : static_cast<uint64_t>(rtype[s0] == TQEX_TCR_I32
-                         ? tqex_semantics::ExtractYearFromDateDays(static_cast<int32_t>(RegToI64(regs[s0], rtype[s0])))
-                         : tqex_semantics::ExtractYearFromTimestampMicros(RegToI64(regs[s0], rtype[s0]))),
-                  static_cast<uint8_t>(TQEX_TCR_I64), get_v(s0));
-        } else if (op == TQEX_EOP_DATE_TRUNC_SECOND || op == TQEX_EOP_DATE_TRUNC_MINUTE ||
-                   op == TQEX_EOP_DATE_TRUNC_HOUR || op == TQEX_EOP_DATE_TRUNC_DAY ||
-                   op == TQEX_EOP_EXTRACT_MINUTE) {
-            const int64_t ts = get_v(s0) ? RegToI64(regs[s0], rtype[s0]) : 0LL;
-            int64_t res = 0LL;
-            uint8_t res_dt = static_cast<uint8_t>(TQEX_TCR_I64);
-            if (op == TQEX_EOP_DATE_TRUNC_SECOND) {
-                res = tqex_semantics::DateTruncSecondMicros(ts);
-            } else if (op == TQEX_EOP_DATE_TRUNC_MINUTE) {
-                res = tqex_semantics::DateTruncMinuteMicros(ts);
-            } else if (op == TQEX_EOP_DATE_TRUNC_HOUR) {
-                res = tqex_semantics::DateTruncHourMicros(ts);
-            } else if (op == TQEX_EOP_DATE_TRUNC_DAY) {
-                res = static_cast<int64_t>(tqex_semantics::DateTruncDayDays(ts));
-                res_dt = (rt == TQEX_TCR_I32) ? static_cast<uint8_t>(TQEX_TCR_I32)
-                                              : static_cast<uint8_t>(TQEX_TCR_I64);
+        } else if (tqex_expr::IsTemporalOpcode(op)) {
+            const uint8_t eff_rt =
+                (op == TQEX_EOP_EXTRACT_EPOCH)
+                    ? ((rt == TQEX_TCR_F32) ? static_cast<uint8_t>(TQEX_TCR_F32)
+                                            : static_cast<uint8_t>(TQEX_TCR_F64))
+                    : ((rt == TQEX_TCR_I32) ? static_cast<uint8_t>(TQEX_TCR_I32)
+                                            : static_cast<uint8_t>(TQEX_TCR_I64));
+            if (!get_v(s0)) {
+                set_r(d, 0ULL, eff_rt, false);
             } else {
-                res = tqex_semantics::ExtractMinuteFromTimestampMicros(ts);
+                uint64_t res = 0ULL;
+                bool tv = true;
+                tqex_expr::EvalTemporal64(op, rtype[s0], eff_rt, regs[s0], res, &tv);
+                set_r(d, res, eff_rt, tv);
             }
-            set_r(d, get_v(s0) ? static_cast<uint64_t>(res) : 0ULL, res_dt, get_v(s0));
         } else {
             set_r(d, 0ULL, rt, false);
         }
@@ -484,11 +517,11 @@ __device__ inline void EvalAffineOrProg(const TqexExprProgramDesc *d_prog, const
                                         uint32_t *d_overflow) {
     if (d_prog) { EvalCompactProgramRow(*d_prog, in_set, row, out_reg, out_dt, out_ok, d_overflow); return; }
     out_dt = static_cast<uint8_t>(TQEX_TCR_F64);
-    out_ok = tqex_tcr_prim::BitmaskRowValid(in_set.cols[0].valid_bits, row) &&
-             (in_set.count < 2u || tqex_tcr_prim::BitmaskRowValid(in_set.cols[1].valid_bits, row));
+    out_ok = ColRefValid(in_set.cols[0], row) &&
+             (in_set.count < 2u || ColRefValid(in_set.cols[1], row));
     if (!out_ok) { out_reg = 0ULL; return; }
-    const double x = LoadNumericAsDouble(in_set.cols[0].data, in_set.cols[0].dtype, row);
-    const double y = (in_set.count >= 2u) ? LoadNumericAsDouble(in_set.cols[1].data, in_set.cols[1].dtype, row) : 0.0;
+    const double x = LoadColRefAsDouble(in_set.cols[0], row);
+    const double y = (in_set.count >= 2u) ? LoadColRefAsDouble(in_set.cols[1], row) : 0.0;
     out_reg = tqex_semantics::DoubleToBits(a * x + b * y + c);
 }
 
@@ -513,7 +546,7 @@ inline int32_t ValidateCompactProgram(const TqexExprProgramDesc *prog, uint32_t 
         } else if (op == TQEX_EOP_NOT || op == TQEX_EOP_CAST || op == TQEX_EOP_REFERENCE ||
                    (op >= TQEX_EOP_EXTRACT_YEAR && op <= TQEX_EOP_EXTRACT_MINUTE) ||
                    (op >= TQEX_EOP_IS_NULL && op <= TQEX_EOP_ABS) ||
-                   (op >= TQEX_EOP_DATE_TRUNC_SECOND && op <= TQEX_EOP_DATE_TRUNC_DAY)) {
+                   (op >= TQEX_EOP_DATE_TRUNC_SECOND && op <= TQEX_EOP_TIMESTAMP_TO_DATE)) {
             if (ins.src0_reg >= TQEX_EXPR_MAX_REGISTERS) return TQEX_EXPR_ERR_INVALID_ARG;
         } else if ((op >= TQEX_EOP_ADD && op <= TQEX_EOP_OR) ||
                    (op >= TQEX_EOP_DECIMAL_ADD && op <= TQEX_EOP_DECIMAL_MULTIPLY) ||
@@ -540,10 +573,9 @@ __global__ void LinearSumKernel(DeviceColRef col0, DeviceColRef col1, uint32_t n
     uint64_t lc = 0ULL;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < row_count; idx += stride) {
-        if (tqex_tcr_prim::BitmaskRowValid(col0.valid_bits, idx) &&
-            (num_cols < 2u || tqex_tcr_prim::BitmaskRowValid(col1.valid_bits, idx))) {
-            lx += LoadNumericAsDouble(col0.data, col0.dtype, idx);
-            if (num_cols == 2u) ly += LoadNumericAsDouble(col1.data, col1.dtype, idx);
+        if (ColRefValid(col0, idx) && (num_cols < 2u || ColRefValid(col1, idx))) {
+            lx += LoadColRefAsDouble(col0, idx);
+            if (num_cols == 2u) ly += LoadColRefAsDouble(col1, idx);
             ++lc;
         }
     }
@@ -617,19 +649,20 @@ __global__ void DictMapScatterKernel(const void *d_dict_vals, const uint64_t *d_
         const uint64_t r = br + threadIdx.x;
         uint8_t is_valid = 0u;
         if (r < row_count) {
-            bool ok = tqex_tcr_prim::BitmaskRowValid(codes_col.valid_bits, r);
+            bool ok = ColRefValid(codes_col, r);
             uint32_t code = 0u;
             if (ok) {
+                const uint64_t raw = LoadColRefToReg(codes_col, r);
                 if (codes_col.dtype == TQEX_TCR_U32) {
-                    code = static_cast<const uint32_t *>(codes_col.data)[r];
+                    code = static_cast<uint32_t>(raw);
                     if (code == ~0u) ok = false;
                 } else if (codes_col.dtype == TQEX_TCR_I32) {
-                    const int32_t sc = static_cast<const int32_t *>(codes_col.data)[r];
+                    const int32_t sc = static_cast<int32_t>(static_cast<int64_t>(raw));
                     if (sc < 0) ok = false; else code = static_cast<uint32_t>(sc);
                 } else if (codes_col.dtype == TQEX_TCR_U16) {
-                    code = static_cast<uint32_t>(static_cast<const uint16_t *>(codes_col.data)[r]);
+                    code = static_cast<uint32_t>(raw & 0xFFFFULL);
                 } else {
-                    code = static_cast<uint32_t>(static_cast<const uint8_t *>(codes_col.data)[r]);
+                    code = static_cast<uint32_t>(raw & 0xFFULL);
                 }
             }
             if (ok) {
@@ -696,9 +729,9 @@ __global__ void BitmaskAndOrFillKernel(const uint64_t *a_valid, const uint64_t *
     }
 }
 
-__global__ void ExtractYearKernel(const void *src, int32_t src_dt, const uint64_t *src_valid,
-                                  uint8_t is_date_days, uint64_t n, void *dst, int32_t dst_dt,
-                                  uint64_t *dst_valid, double *d_sum_out, uint32_t *d_any_null) {
+__global__ void ExtractYearKernel(DeviceColRef src_col, uint8_t is_date_days, uint64_t n, void *dst,
+                                  int32_t dst_dt, uint64_t *dst_valid, double *d_sum_out,
+                                  uint32_t *d_any_null) {
     __shared__ double s_sum[kBlockThreads];
     __shared__ uint8_t s_valid[kBlockThreads];
     double local_sum = 0.0;
@@ -707,15 +740,14 @@ __global__ void ExtractYearKernel(const void *src, int32_t src_dt, const uint64_
         const uint64_t r = br + threadIdx.x;
         uint8_t is_valid = 0u;
         if (r < n) {
-            const bool ok = tqex_tcr_prim::BitmaskRowValid(src_valid, r);
+            const bool ok = ColRefValid(src_col, r);
             int64_t yr = 0;
             if (ok) {
+                const int64_t raw = static_cast<int64_t>(LoadColRefToReg(src_col, r));
                 is_valid = 1u;
                 yr = is_date_days
-                         ? tqex_semantics::ExtractYearFromDateDays(
-                               src_dt == TQEX_TCR_I32 ? static_cast<const int32_t *>(src)[r]
-                                                      : static_cast<int32_t>(static_cast<const int64_t *>(src)[r]))
-                         : tqex_semantics::ExtractYearFromTimestampMicros(static_cast<const int64_t *>(src)[r]);
+                         ? tqex_semantics::ExtractYearFromDateDays(static_cast<int32_t>(raw))
+                         : tqex_semantics::ExtractYearFromTimestampMicros(raw);
                 if (d_sum_out) local_sum += static_cast<double>(yr);
             } else if (d_any_null) {
                 AtomicOr(d_any_null, 1u);
@@ -744,11 +776,25 @@ __global__ void ReduceI64SumF64Kernel(const int64_t *vals, const uint64_t *valid
 // E1 Host Orchestrators
 // ---------------------------------------------------------------------------
 
-inline DeviceInputSet PackInputSet(const TqexTcrColumnView *inputs, uint32_t count) {
-    DeviceInputSet s{};
-    s.count = count;
-    for (uint32_t i = 0u; i < count; ++i) s.cols[i] = DeviceColRef{inputs[i].data, inputs[i].valid_bits, inputs[i].dtype};
-    return s;
+inline int32_t ResolveLiftColRef(const TqexTcrColumnView &v, uint64_t row_count, int32_t device_id,
+                                 std::vector<std::shared_ptr<void>> &pins, DeviceColRef &out) {
+    tqex_expr::ExprDeviceCol dc{};
+    const int32_t rc = tqex_expr::ResolveDeviceCol(v, row_count, device_id, pins, dc);
+    if (rc != TQEX_EXPR_OK) return rc;
+    out = DeviceColRef{dc.data, dc.valid_bits, dc.valid_u8, v.dtype, dc.fixed_width, dc.valid_is_u8};
+    return TQEX_EXPR_OK;
+}
+
+inline int32_t ResolveInputSet(const TqexTcrColumnView *inputs, uint32_t count, uint64_t row_count,
+                               int32_t device_id, std::vector<std::shared_ptr<void>> &pins,
+                               DeviceInputSet &out) {
+    out = DeviceInputSet{};
+    out.count = count;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const int32_t rc = ResolveLiftColRef(inputs[i], row_count, device_id, pins, out.cols[i]);
+        if (rc != TQEX_EXPR_OK) return rc;
+    }
+    return TQEX_EXPR_OK;
 }
 
 int32_t EvalLiftLinearSum(const TqexExprLiftSpec *spec, const TqexTcrColumnView *inputs,
@@ -756,11 +802,18 @@ int32_t EvalLiftLinearSum(const TqexExprLiftSpec *spec, const TqexTcrColumnView 
                           int32_t device_id) {
     if (!h_scalar_sum_out || !inputs || (num_inputs != 1u && num_inputs != 2u)) return TQEX_EXPR_ERR_INVALID_ARG;
     for (uint32_t i = 0u; i < num_inputs; ++i) {
-        if (const int32_t rc = ValidateFlatView(&inputs[i]); rc != TQEX_EXPR_OK) return rc;
+        if (const int32_t rc = ValidateScalarInputView(&inputs[i]); rc != TQEX_EXPR_OK) return rc;
     }
     if (num_inputs == 2u && inputs[0].row_count != inputs[1].row_count) return TQEX_EXPR_ERR_INVALID_ARG;
     const uint64_t n = inputs[0].row_count;
     if (n == 0u) { *h_scalar_sum_out = 0.0; return TQEX_EXPR_OK; }
+
+    std::vector<std::shared_ptr<void>> pins;
+    DeviceColRef c0{}, c1{};
+    if (const int32_t rc = ResolveLiftColRef(inputs[0], n, device_id, pins, c0); rc != TQEX_EXPR_OK) return rc;
+    if (num_inputs == 2u) {
+        if (const int32_t rc = ResolveLiftColRef(inputs[1], n, device_id, pins, c1); rc != TQEX_EXPR_OK) return rc;
+    }
 
     ScratchSession sess;
     if (const int32_t orc = sess.Open(4096u, 256u, device_id); orc != TQEX_EXPR_OK) return orc;
@@ -768,8 +821,6 @@ int32_t EvalLiftLinearSum(const TqexExprLiftSpec *spec, const TqexTcrColumnView 
     uint64_t *d_cnt = sess.AllocZero<uint64_t>(1u);
     if (!d_sum_xy || !d_cnt) return TQEX_EXPR_ERR_DEVICE_ALLOC;
 
-    DeviceColRef c0{inputs[0].data, inputs[0].valid_bits, inputs[0].dtype};
-    DeviceColRef c1 = (num_inputs == 2u) ? DeviceColRef{inputs[1].data, inputs[1].valid_bits, inputs[1].dtype} : DeviceColRef{};
     LinearSumKernel<<<std::min(kReduceBlocks, std::max(1u, GridBlocksFor(n))), kBlockThreads, 0, sess.stream>>>(
         c0, c1, num_inputs, n, d_sum_xy, d_cnt);
     auto *h_sum_xy = reinterpret_cast<double *>(sess.lease.h_meta());
@@ -796,7 +847,7 @@ int32_t EvalLiftRle(const TqexExprProgramDesc *prog, const TqexExprLiftSpec *spe
     } else if (num_inputs > 2u) return TQEX_EXPR_ERR_INVALID_ARG;
     const uint64_t num_runs = spec->num_runs;
     for (uint32_t i = 0u; i < num_inputs; ++i) {
-        if (const int32_t rc = ValidateFlatView(&inputs[i]); rc != TQEX_EXPR_OK) return rc;
+        if (const int32_t rc = ValidateScalarInputView(&inputs[i]); rc != TQEX_EXPR_OK) return rc;
         if (inputs[i].row_count < num_runs) return TQEX_EXPR_ERR_INVALID_ARG;
     }
     if (dst_out) {
@@ -805,6 +856,13 @@ int32_t EvalLiftRle(const TqexExprProgramDesc *prog, const TqexExprLiftSpec *spe
     }
     if (num_runs == 0u) return FinishEmpty(dst_out, h_scalar_sum_out);
     if (!spec->d_rle_run_lengths) return TQEX_EXPR_ERR_INVALID_ARG;
+
+    std::vector<std::shared_ptr<void>> pins;
+    DeviceInputSet in_set{};
+    if (const int32_t rrc = ResolveInputSet(inputs, num_inputs, num_runs, device_id, pins, in_set);
+        rrc != TQEX_EXPR_OK) {
+        return rrc;
+    }
 
     ScratchSession sess;
     if (const int32_t orc = sess.Open(AlignUp(sizeof(TqexExprProgramDesc)) + 4096u, 4096u, device_id); orc != TQEX_EXPR_OK) return orc;
@@ -815,7 +873,7 @@ int32_t EvalLiftRle(const TqexExprProgramDesc *prog, const TqexExprLiftSpec *spe
     if (!d_sum || !d_flags) return TQEX_EXPR_ERR_DEVICE_ALLOC;
 
     RleEvalKernel<<<std::max(1u, GridBlocksFor(num_runs)), kBlockThreads, 0, sess.stream>>>(
-        d_prog, PackInputSet(inputs, num_inputs), spec->d_rle_run_lengths, num_runs, spec->coeff_a,
+        d_prog, in_set, spec->d_rle_run_lengths, num_runs, spec->coeff_a,
         spec->coeff_b, spec->coeff_c, dst_out ? dst_out->data : nullptr, dst_out ? dst_out->valid_bits : nullptr,
         dst_out ? dst_out->dtype : static_cast<int32_t>(TQEX_TCR_F64),
         h_scalar_sum_out ? d_sum : nullptr, &d_flags[0], &d_flags[1]);
@@ -838,10 +896,10 @@ int32_t EvalLiftDictDomain(const TqexExprProgramDesc *prog, const TqexExprLiftSp
     const uint32_t num_dict_cols = num_inputs - 1u;
     const TqexTcrColumnView &codes_col = inputs[num_inputs - 1u];
     for (uint32_t i = 0u; i < num_dict_cols; ++i) {
-        if (const int32_t rc = ValidateFlatView(&inputs[i]); rc != TQEX_EXPR_OK) return rc;
+        if (const int32_t rc = ValidateScalarInputView(&inputs[i]); rc != TQEX_EXPR_OK) return rc;
         if (inputs[i].row_count != inputs[0].row_count) return TQEX_EXPR_ERR_INVALID_ARG;
     }
-    if (const int32_t rc = ValidateFlatView(&codes_col); rc != TQEX_EXPR_OK) return rc;
+    if (const int32_t rc = ValidateScalarInputView(&codes_col); rc != TQEX_EXPR_OK) return rc;
     if (!IsCodeDType(codes_col.dtype)) return TQEX_EXPR_ERR_UNSUPPORTED;
 
     int32_t out_dt = dst_out ? dst_out->dtype : static_cast<int32_t>(TQEX_TCR_F64);
@@ -856,6 +914,18 @@ int32_t EvalLiftDictDomain(const TqexExprProgramDesc *prog, const TqexExprLiftSp
     }
     const uint64_t num_unique = inputs[0].row_count, row_count = codes_col.row_count;
     if (row_count == 0u) return FinishEmpty(dst_out, h_scalar_sum_out);
+
+    std::vector<std::shared_ptr<void>> pins;
+    DeviceInputSet dict_set{};
+    DeviceColRef c_ref{};
+    if (const int32_t rc = ResolveInputSet(inputs, num_dict_cols, num_unique, device_id, pins, dict_set);
+        rc != TQEX_EXPR_OK) {
+        return rc;
+    }
+    if (const int32_t rc = ResolveLiftColRef(codes_col, row_count, device_id, pins, c_ref);
+        rc != TQEX_EXPR_OK) {
+        return rc;
+    }
 
     const size_t dict_val_bytes = AlignUp(std::max<size_t>(1u, static_cast<size_t>(num_unique) * DTypeByteWidth(out_dt)));
     const size_t dict_valid_bytes = AlignUp(std::max<size_t>(1u, static_cast<size_t>((num_unique + 63u) >> 6u)) * sizeof(uint64_t));
@@ -872,11 +942,10 @@ int32_t EvalLiftDictDomain(const TqexExprProgramDesc *prog, const TqexExprLiftSp
 
     if (num_unique > 0u) {
         DictDomainEvalKernel<<<std::max(1u, GridBlocksFor(num_unique)), kBlockThreads, 0, sess.stream>>>(
-            d_prog, PackInputSet(inputs, num_dict_cols), num_unique, spec->coeff_a, spec->coeff_b,
+            d_prog, dict_set, num_unique, spec->coeff_a, spec->coeff_b,
             spec->coeff_c, d_dict_vals, d_dict_valid, out_dt, &d_flags[0]);
         if (HipFail(hipGetLastError())) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
     }
-    DeviceColRef c_ref{codes_col.data, codes_col.valid_bits, codes_col.dtype};
     DictMapScatterKernel<<<std::max(1u, GridBlocksFor(row_count)), kBlockThreads, 0, sess.stream>>>(
         d_dict_vals, d_dict_valid, num_unique, c_ref, row_count, dst_out ? dst_out->data : nullptr,
         dst_out ? dst_out->valid_bits : nullptr, out_dt, h_scalar_sum_out ? d_sum : nullptr,
@@ -978,7 +1047,7 @@ int32_t EvalAotCondAffineSum(const TqexTcrColumnView *inputs, uint32_t num_input
 int32_t EvalAotExtractYear(const TqexTcrColumnView *inputs, uint32_t num_inputs, int64_t param0,
                            TqexTcrColumnView *dst_out, double *h_scalar_sum_out, int32_t device_id) {
     if (!inputs || num_inputs != 1u || (!dst_out && !h_scalar_sum_out)) return TQEX_EXPR_ERR_INVALID_ARG;
-    if (const int32_t rc = ValidateFlatView(&inputs[0]); rc != TQEX_EXPR_OK) return rc;
+    if (const int32_t rc = ValidateScalarInputView(&inputs[0]); rc != TQEX_EXPR_OK) return rc;
     if (inputs[0].dtype != TQEX_TCR_I64 && inputs[0].dtype != TQEX_TCR_I32) return TQEX_EXPR_ERR_UNSUPPORTED;
     if (param0 < 0 || param0 > 2 || (param0 == 2 && inputs[0].dtype != TQEX_TCR_I64)) return TQEX_EXPR_ERR_INVALID_ARG;
     const uint8_t is_date_days = (param0 == 1 || (param0 == 0 && inputs[0].dtype == TQEX_TCR_I32)) ? 1u : 0u;
@@ -990,6 +1059,10 @@ int32_t EvalAotExtractYear(const TqexTcrColumnView *inputs, uint32_t num_inputs,
     const uint64_t n = inputs[0].row_count;
     if (n == 0u) return FinishEmpty(dst_out, h_scalar_sum_out);
 
+    std::vector<std::shared_ptr<void>> pins;
+    DeviceColRef src_col{};
+    if (const int32_t rc = ResolveLiftColRef(inputs[0], n, device_id, pins, src_col); rc != TQEX_EXPR_OK) return rc;
+
     ScratchSession sess;
     if (const int32_t orc = sess.Open(4096u, 256u, device_id); orc != TQEX_EXPR_OK) return orc;
     double *d_sum = sess.AllocZero<double>(1u);
@@ -997,7 +1070,7 @@ int32_t EvalAotExtractYear(const TqexTcrColumnView *inputs, uint32_t num_inputs,
     if (!d_sum || !d_any_null) return TQEX_EXPR_ERR_DEVICE_ALLOC;
 
     ExtractYearKernel<<<std::max(1u, GridBlocksFor(n)), kBlockThreads, 0, sess.stream>>>(
-        inputs[0].data, inputs[0].dtype, inputs[0].valid_bits, is_date_days, n,
+        src_col, is_date_days, n,
         dst_out ? dst_out->data : nullptr, dst_out ? dst_out->dtype : static_cast<int32_t>(TQEX_TCR_I64),
         dst_out ? dst_out->valid_bits : nullptr, h_scalar_sum_out ? d_sum : nullptr, d_any_null);
     auto *h_sum = reinterpret_cast<double *>(sess.lease.h_meta());

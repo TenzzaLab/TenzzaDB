@@ -563,6 +563,55 @@ void RunWindowSetOpSingleAndForcedSuite() {
         }
     }
 
+    // 4b. Unsupported column/expression types (MAP/LIST/STRUCT) fail closed during planning,
+    // while wide tables with unreferenced unsupported columns and SQLNULL constants stay eligible.
+    con.Query(
+        "CREATE TABLE wtab_mixed(id INT, label VARCHAR, meta MAP(VARCHAR, VARCHAR), tags VARCHAR[])");
+    con.Query("INSERT INTO wtab_mixed VALUES (1, 'a', MAP {'k': 'v'}, ['x', 'y'])");
+    {
+        struct TypeGuardCase {
+            const char *label;
+            const char *sql;
+            bool expect_ok;
+        };
+        const TypeGuardCase cases[] = {
+            {"TABLE-FN-MAP-FAIL-CLOSED",
+             "SELECT function_name FROM duckdb_functions() WHERE function_name LIKE 'tqex%' GROUP BY 1",
+             false},
+            {"WIDE-TABLE-SUPPORTED-PROJ-OK", "SELECT id, label FROM wtab_mixed", true},
+            {"WIDE-TABLE-MAP-PROJ-FAIL-CLOSED", "SELECT id, meta FROM wtab_mixed", false},
+            {"WIDE-TABLE-MAP-FILTER-FAIL-CLOSED",
+             "SELECT id FROM wtab_mixed WHERE meta IS NOT NULL", false},
+            {"WIDE-TABLE-LIST-PROJ-FAIL-CLOSED", "SELECT id, tags FROM wtab_mixed", false},
+            {"WIDE-TABLE-SQLNULL-OK", "SELECT id, NULL FROM wtab_mixed", true},
+            {"INTERMEDIATE-LIST-EXPR-FAIL-CLOSED",
+             "SELECT id, list_extract(list_value(id, id + 1), 1) FROM wtab_mixed", false},
+        };
+        const size_t ncases = sizeof(cases) / sizeof(cases[0]);
+        for (size_t i = 0; i < ncases; ++i) {
+            con.context->transaction.BeginTransaction();
+            duckdb::Parser parser;
+            parser.ParseQuery(cases[i].sql);
+            duckdb::Planner planner(*con.context);
+            planner.CreatePlan(std::move(parser.statements[0]));
+            duckdb::Optimizer optimizer(*planner.binder, *con.context);
+            duckdb::unique_ptr<duckdb::LogicalOperator> plan =
+                optimizer.Optimize(std::move(planner.plan));
+            plan->ResolveOperatorTypes();
+            std::string reason;
+            const bool ok =
+                duckdb::tqex::CanLowerLogicalPlanToTcrExec(*con.context, *plan, reason);
+            con.context->transaction.Rollback(nullptr);
+            CHECK_TRUE(ok == cases[i].expect_ok,
+                       std::string(cases[i].label) + " expected CanLower=" +
+                           (cases[i].expect_ok ? "true" : "false") + ", got " +
+                           (ok ? "true" : "false") + " (" + reason + ")");
+            if (ok == cases[i].expect_ok) {
+                std::cout << "[PASS] " << cases[i].label << std::endl;
+            }
+        }
+    }
+
     // 5. Honest Forced-Variant Tests (A2, A5, J1, J3, J4, SortV2)
     {
         duckdb::tqex::TcrExecutionStats stats;

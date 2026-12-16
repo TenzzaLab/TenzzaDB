@@ -6,6 +6,7 @@
 #include "include/tqex_tcr_primitives_c_api.h"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
+#include "src/tqex_gpu_column_store_internal.hpp"
 #include "tcr/tcr_table.hpp"
 
 #include <algorithm>
@@ -124,6 +125,238 @@ inline int32_t SyncAndCheck(hipStream_t stream) {
     TQEX_TRY_HIP(hipGetLastError());
     TQEX_TRY_HIP(hipStreamSynchronize(stream));
     return TQEX_TCR_OK;
+}
+
+inline bool HipFailAdv(hipError_t err) {
+    if (err == hipSuccess) return false;
+    (void)hipGetLastError();
+    return true;
+}
+
+inline int32_t ValidateDeviceAdv(int32_t device_id) {
+    int count = 0;
+    if (HipFailAdv(hipGetDeviceCount(&count)) || count <= 0) return TQEX_TCR_ERR_INVALID_ARG;
+    if (device_id < 0 || device_id >= count) return TQEX_TCR_ERR_INVALID_ARG;
+    if (HipFailAdv(hipSetDevice(device_id))) return TQEX_TCR_ERR_INVALID_ARG;
+    return TQEX_TCR_OK;
+}
+
+// Orders a non-blocking ArenaPool stream after any pending legacy stream-0 work via a
+// GPU-side event without serializing concurrent slots on stream 0.
+// Declare before ExecSlotLease so slot teardown syncs the stream prior to event destroy.
+struct DefaultStreamFenceAdv {
+    hipEvent_t ev = nullptr;
+    bool Wait(hipStream_t stream) {
+        if (HipFailAdv(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return false;
+        return !HipFailAdv(hipEventRecord(ev, nullptr)) &&
+               !HipFailAdv(hipStreamWaitEvent(stream, ev, 0u));
+    }
+    ~DefaultStreamFenceAdv() {
+        if (ev != nullptr) (void)hipEventDestroy(ev);
+    }
+};
+
+// Wave32/wave64-safe per-block LSB-first validity bitmask packer (256 threads -> 4 u64 words).
+__device__ inline void PackBlockValidBitsAdv(uint8_t *s_valid, uint8_t valid_flag,
+                                             uint64_t block_row, uint64_t total_rows,
+                                             uint64_t *dst_valid) {
+    if (dst_valid == nullptr) return;
+    const uint32_t tid = threadIdx.x;
+    s_valid[tid] = valid_flag;
+    __syncthreads();
+    if (tid < 4u) {
+        const uint64_t word_idx = (block_row >> 6u) + tid;
+        if ((word_idx << 6u) < total_rows) {
+            uint64_t word = 0ULL;
+            const uint32_t base = tid * 64u;
+            for (uint32_t b = 0u; b < 64u; ++b) {
+                if (s_valid[base + b] != 0u) word |= (1ULL << b);
+            }
+            dst_valid[word_idx] = word;
+        }
+    }
+    __syncthreads();
+}
+
+// ---------------------------------------------------------------------------
+// Primitives 11-12: String Compression Packing & Selective Bool Scatter
+// ---------------------------------------------------------------------------
+
+template <typename OutT>
+__device__ __forceinline__ OutT EncodeCompressedStringDev(const uint8_t *bytes, uint32_t len) {
+    if constexpr (sizeof(OutT) == 1u) {
+        return (len == 0u) ? static_cast<uint8_t>(0u)
+                           : static_cast<uint8_t>(1u + static_cast<uint32_t>(bytes[0]));
+    } else {
+        constexpr uint32_t kDstBytes = static_cast<uint32_t>(sizeof(OutT));
+        uint64_t acc = static_cast<uint64_t>(len);
+        for (uint32_t i = 0u; i < len; ++i) {
+            acc |= static_cast<uint64_t>(bytes[i]) << ((kDstBytes - 1u - i) * 8u);
+        }
+        return static_cast<OutT>(acc);
+    }
+}
+
+__device__ __forceinline__ bool DecodeFsstBoundedDev(const uint8_t *cbytes, uint32_t clen,
+                                                     const uint64_t *sym, const uint8_t *slen,
+                                                     uint32_t max_len, uint8_t out_buf[8],
+                                                     uint32_t &out_len) {
+    out_len = 0u;
+    if (clen == 0u) return true;
+    if (!cbytes || !sym || !slen) return false;
+    for (uint32_t i = 0u; i < clen;) {
+        const uint8_t c = cbytes[i];
+        if (c == 255u) {
+            if (i + 1u < clen) {
+                if (out_len >= max_len) return false;
+                out_buf[out_len++] = cbytes[i + 1u];
+            }
+            i += 2u;
+        } else {
+            const uint32_t L = static_cast<uint32_t>(slen[c]);
+            if (out_len + L > max_len) return false;
+            uint64_t w = sym[c];
+            for (uint32_t k = 0u; k < L; ++k) {
+                out_buf[out_len++] = static_cast<uint8_t>(w & 0xFFu);
+                w >>= 8u;
+            }
+            i += 1u;
+        }
+    }
+    return true;
+}
+
+template <typename OutT>
+__global__ void CompressStringFlatKernel(const uint8_t *__restrict__ src_chars,
+                                         const uint32_t *__restrict__ src_offsets,
+                                         const uint32_t *__restrict__ src_lengths_or_null,
+                                         const uint64_t *__restrict__ src_valid,
+                                         uint64_t byte_count, uint64_t n,
+                                         OutT *__restrict__ dst_data,
+                                         uint64_t *__restrict__ dst_valid,
+                                         uint32_t *__restrict__ d_flags) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    constexpr uint32_t kMaxLen =
+        (sizeof(OutT) == 1u) ? 1u : static_cast<uint32_t>(sizeof(OutT) - 1u);
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t local_overflow = 0u;
+    uint32_t local_null = 0u;
+    uint32_t local_oob = 0u;
+
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; block_row < n;
+         block_row += block_stride) {
+        const uint64_t row = block_row + tid;
+        uint8_t valid_flag = 0u;
+        if (row < n) {
+            if (!tqex_tcr_prim::BitmaskRowValid(src_valid, row)) {
+                dst_data[row] = OutT{0};
+                local_null = 1u;
+            } else {
+                const uint32_t off = src_offsets[row];
+                uint32_t len = 0u;
+                bool ok_span = true;
+                if (src_lengths_or_null != nullptr) {
+                    len = src_lengths_or_null[row];
+                } else {
+                    const uint32_t next_off = src_offsets[row + 1ULL];
+                    if (next_off < off) {
+                        ok_span = false;
+                    } else {
+                        len = next_off - off;
+                    }
+                }
+                if (!ok_span ||
+                    static_cast<uint64_t>(off) + static_cast<uint64_t>(len) > byte_count) {
+                    dst_data[row] = OutT{0};
+                    local_oob = 1u;
+                } else if (len > kMaxLen) {
+                    dst_data[row] = OutT{0};
+                    local_overflow = 1u;
+                } else {
+                    const uint8_t *sp = (len > 0u) ? (src_chars + off) : nullptr;
+                    dst_data[row] = EncodeCompressedStringDev<OutT>(sp, len);
+                    valid_flag = 1u;
+                }
+            }
+        }
+        PackBlockValidBitsAdv(s_valid, valid_flag, block_row, n, dst_valid);
+    }
+
+    if (local_overflow != 0u) atomicOr(&d_flags[0], 1u);
+    if (local_null != 0u) atomicOr(&d_flags[1], 1u);
+    if (local_oob != 0u) atomicOr(&d_flags[2], 1u);
+}
+
+template <typename OutT>
+__global__ void CompressStringFlexKernel(tqex_gpu_store_internal::FlexStrColDev scol, uint64_t n,
+                                         OutT *__restrict__ dst_data,
+                                         uint64_t *__restrict__ dst_valid,
+                                         uint32_t *__restrict__ d_flags) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    constexpr uint32_t kMaxLen =
+        (sizeof(OutT) == 1u) ? 1u : static_cast<uint32_t>(sizeof(OutT) - 1u);
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t local_overflow = 0u;
+    uint32_t local_null = 0u;
+
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; block_row < n;
+         block_row += block_stride) {
+        const uint64_t row = block_row + tid;
+        uint8_t valid_flag = 0u;
+        if (row < n) {
+            const uint64_t *sym = nullptr;
+            const uint8_t *slen = nullptr;
+            const auto sp = tqex_gpu_store_internal::ReadFlexStrRowDev(scol, row, sym, slen);
+            if (sp.is_null != 0u) {
+                dst_data[row] = OutT{0};
+                local_null = 1u;
+            } else if (!sp.is_fsst) {
+                if (sp.len > kMaxLen) {
+                    dst_data[row] = OutT{0};
+                    local_overflow = 1u;
+                } else {
+                    dst_data[row] = EncodeCompressedStringDev<OutT>(sp.ptr, sp.len);
+                    valid_flag = 1u;
+                }
+            } else {
+                uint8_t buf[8];
+                uint32_t dec_len = 0u;
+                if (!DecodeFsstBoundedDev(sp.ptr, sp.len, sym, slen, kMaxLen, buf, dec_len)) {
+                    dst_data[row] = OutT{0};
+                    local_overflow = 1u;
+                } else {
+                    dst_data[row] = EncodeCompressedStringDev<OutT>(buf, dec_len);
+                    valid_flag = 1u;
+                }
+            }
+        }
+        PackBlockValidBitsAdv(s_valid, valid_flag, block_row, n, dst_valid);
+    }
+
+    if (local_overflow != 0u) atomicOr(&d_flags[0], 1u);
+    if (local_null != 0u) atomicOr(&d_flags[1], 1u);
+}
+
+__global__ void ScatterBoolTrueKernel(const uint8_t *__restrict__ src_data,
+                                      const uint64_t *__restrict__ src_valid,
+                                      const uint32_t *__restrict__ d_row_ids,
+                                      uint64_t src_count, uint64_t dst_rows,
+                                      uint8_t *__restrict__ dst_data,
+                                      uint32_t *__restrict__ d_oob) {
+    uint32_t local_oob = 0u;
+    TQEX_GRID_STRIDE(i, src_count) {
+        const uint32_t row = d_row_ids[i];
+        if (static_cast<uint64_t>(row) >= dst_rows) {
+            local_oob = 1u;
+            continue;
+        }
+        if (src_data[i] != 0u && tqex_tcr_prim::BitmaskRowValid(src_valid, i)) {
+            dst_data[row] = 1u;
+        }
+    }
+    if (local_oob != 0u) atomicOr(d_oob, 1u);
 }
 
 template <typename T>
@@ -1460,6 +1693,179 @@ int32_t tqex_tcr_elementwise_where_v1(int32_t op_kind, const uint8_t *d_cond_or_
     }
 
     return TQEX_TCR_ERR_INVALID_ARG;
+}
+
+int32_t tqex_tcr_compress_string_v1(const TqexTcrColumnView *src,
+                                    TqexTcrColumnView *dst_out,
+                                    int32_t device_id) {
+    using namespace tqex_tcr_adv;
+    if (!src || !IsFlat(dst_out)) return TQEX_TCR_ERR_INVALID_ARG;
+    if (src->dtype != TQEX_TCR_VARCHAR) return TQEX_TCR_ERR_UNSUPPORTED_DTYPE;
+    const int32_t out_dt = dst_out->dtype;
+    if (out_dt != TQEX_TCR_U8 && out_dt != TQEX_TCR_U16 &&
+        out_dt != TQEX_TCR_U32 && out_dt != TQEX_TCR_U64) {
+        return TQEX_TCR_ERR_UNSUPPORTED_DTYPE;
+    }
+    const int32_t dev_rc = ValidateDeviceAdv(device_id);
+    if (dev_rc != TQEX_TCR_OK) return dev_rc;
+
+    const uint64_t n = src->row_count;
+    if (n == 0u) {
+        dst_out->row_count = 0u;
+        dst_out->has_nulls = 0u;
+        return TQEX_TCR_OK;
+    }
+    if (!dst_out->data) return TQEX_TCR_ERR_INVALID_ARG;
+
+    if (src->storage_kind == TQEX_TCR_STORAGE_FLAT) {
+        if (!src->offsets || (src->byte_count > 0u && !src->data)) {
+            return TQEX_TCR_ERR_INVALID_ARG;
+        }
+        DefaultStreamFenceAdv fence;
+        auto sc = tqex_arena_pool::ArenaPool().Acquire(
+            tqex_arena_pool::ExecLane::FAST, kMinScratchBytes, device_id);
+        if (!sc || !sc.Ensure(kMinScratchBytes, 64u, device_id)) return TQEX_TCR_ERR_DEVICE_ALLOC;
+        hipStream_t stream = sc.stream();
+        if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+
+        auto *d_flags = reinterpret_cast<uint32_t *>(sc.d_base());
+        TQEX_TRY_HIP(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 3u, stream));
+
+        const uint32_t grid = GridBlocks(n);
+        auto launch_flat = [&](auto tag) {
+            using OutT = decltype(tag);
+            CompressStringFlatKernel<OutT><<<grid, kBlockThreads, 0, stream>>>(
+                static_cast<const uint8_t *>(src->data), src->offsets, src->lengths,
+                src->valid_bits, src->byte_count, n, static_cast<OutT *>(dst_out->data),
+                dst_out->valid_bits, d_flags);
+        };
+        switch (out_dt) {
+        case TQEX_TCR_U8: launch_flat(uint8_t{}); break;
+        case TQEX_TCR_U16: launch_flat(uint16_t{}); break;
+        case TQEX_TCR_U32: launch_flat(uint32_t{}); break;
+        case TQEX_TCR_U64: launch_flat(uint64_t{}); break;
+        default: return TQEX_TCR_ERR_UNSUPPORTED_DTYPE;
+        }
+
+        auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
+        TQEX_TRY_HIP(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 3u,
+                                    hipMemcpyDeviceToHost, stream));
+        const int32_t rc = SyncAndCheck(stream);
+        if (rc != TQEX_TCR_OK) return rc;
+        if (h_flags[2] != 0u) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
+        if (h_flags[0] != 0u) return TQEX_TCR_ERR_OVERFLOW;
+        dst_out->row_count = n;
+        dst_out->has_nulls = (h_flags[1] != 0u) ? 1u : 0u;
+        return TQEX_TCR_OK;
+    }
+
+    if (src->storage_kind == TQEX_TCR_STORAGE_VARCHAR_NATIVE_REF ||
+        src->storage_kind == TQEX_TCR_STORAGE_VARCHAR_DICT_REF) {
+        if (device_id != 0) return TQEX_TCR_ERR_INVALID_ARG;
+        const uint64_t ref_rows = (src->ref_table_rows != 0u) ? src->ref_table_rows : n;
+        if (n > ref_rows) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
+
+        // Resolve resident store entry BEFORE acquiring ArenaPool slot (strict lock order).
+        tqex_gpu_store::ColKey ck{src->ref_table_hash, ref_rows, src->ref_col_idx, 0u};
+        auto entry = tqex_gpu_store_internal::Store().Find(ck);
+        if (!entry) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
+        const auto scol = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get());
+        if (scol.kind == 0) return TQEX_TCR_ERR_INVALID_ARG;
+
+        DefaultStreamFenceAdv fence;
+        auto sc = tqex_arena_pool::ArenaPool().Acquire(
+            tqex_arena_pool::ExecLane::FAST, kMinScratchBytes, device_id);
+        if (!sc || !sc.Ensure(kMinScratchBytes, 64u, device_id)) return TQEX_TCR_ERR_DEVICE_ALLOC;
+        hipStream_t stream = sc.stream();
+        if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+
+        auto *d_flags = reinterpret_cast<uint32_t *>(sc.d_base());
+        TQEX_TRY_HIP(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream));
+
+        const uint32_t grid = GridBlocks(n);
+        auto launch_flex = [&](auto tag) {
+            using OutT = decltype(tag);
+            CompressStringFlexKernel<OutT><<<grid, kBlockThreads, 0, stream>>>(
+                scol, n, static_cast<OutT *>(dst_out->data), dst_out->valid_bits, d_flags);
+        };
+        switch (out_dt) {
+        case TQEX_TCR_U8: launch_flex(uint8_t{}); break;
+        case TQEX_TCR_U16: launch_flex(uint16_t{}); break;
+        case TQEX_TCR_U32: launch_flex(uint32_t{}); break;
+        case TQEX_TCR_U64: launch_flex(uint64_t{}); break;
+        default: return TQEX_TCR_ERR_UNSUPPORTED_DTYPE;
+        }
+
+        auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
+        TQEX_TRY_HIP(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 2u,
+                                    hipMemcpyDeviceToHost, stream));
+        const int32_t rc = SyncAndCheck(stream);
+        if (rc != TQEX_TCR_OK) return rc;
+        if (h_flags[0] != 0u) return TQEX_TCR_ERR_OVERFLOW;
+        dst_out->row_count = n;
+        dst_out->has_nulls = (h_flags[1] != 0u) ? 1u : 0u;
+        return TQEX_TCR_OK;
+    }
+
+    return TQEX_TCR_ERR_INVALID_ARG;
+}
+
+int32_t tqex_tcr_scatter_bool_v1(const TqexTcrColumnView *src_bool,
+                                 const uint32_t *d_row_ids,
+                                 uint64_t src_count,
+                                 uint64_t dst_rows,
+                                 TqexTcrColumnView *dst_out,
+                                 int32_t device_id) {
+    using namespace tqex_tcr_adv;
+    if (!IsFlat(src_bool) || !IsFlat(dst_out)) return TQEX_TCR_ERR_INVALID_ARG;
+    if (src_bool->dtype != TQEX_TCR_BOOL || dst_out->dtype != TQEX_TCR_BOOL) {
+        return TQEX_TCR_ERR_UNSUPPORTED_DTYPE;
+    }
+    if (src_bool->row_count < src_count) return TQEX_TCR_ERR_INVALID_ARG;
+    const int32_t dev_rc = ValidateDeviceAdv(device_id);
+    if (dev_rc != TQEX_TCR_OK) return dev_rc;
+
+    if (dst_rows == 0u) {
+        if (src_count > 0u) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
+        dst_out->row_count = 0u;
+        dst_out->has_nulls = 0u;
+        return TQEX_TCR_OK;
+    }
+    if (!dst_out->data || (src_count > 0u && (!d_row_ids || !src_bool->data))) {
+        return TQEX_TCR_ERR_INVALID_ARG;
+    }
+
+    DefaultStreamFenceAdv fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(
+        tqex_arena_pool::ExecLane::FAST, kMinScratchBytes, device_id);
+    if (!sc || !sc.Ensure(kMinScratchBytes, 64u, device_id)) return TQEX_TCR_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+
+    TQEX_TRY_HIP(hipMemsetAsync(dst_out->data, 0, static_cast<size_t>(dst_rows), stream));
+    if (dst_out->valid_bits != nullptr) {
+        FillAllValidBitmaskKernel<<<GridBlocks(NumBitmaskWords(dst_rows)), kBlockThreads, 0,
+                                    stream>>>(dst_out->valid_bits, dst_rows);
+    }
+
+    if (src_count > 0u) {
+        auto *d_oob = reinterpret_cast<uint32_t *>(sc.d_base());
+        TQEX_TRY_HIP(hipMemsetAsync(d_oob, 0, sizeof(uint32_t), stream));
+        ScatterBoolTrueKernel<<<GridBlocks(src_count), kBlockThreads, 0, stream>>>(
+            static_cast<const uint8_t *>(src_bool->data), src_bool->valid_bits, d_row_ids,
+            src_count, dst_rows, static_cast<uint8_t *>(dst_out->data), d_oob);
+        uint32_t h_oob = 0u;
+        const int32_t rc = CopyScalarToHostAndSync(stream, d_oob, sc.h_meta(), h_oob);
+        if (rc != TQEX_TCR_OK) return rc;
+        if (h_oob != 0u) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
+    } else {
+        const int32_t rc = SyncAndCheck(stream);
+        if (rc != TQEX_TCR_OK) return rc;
+    }
+
+    dst_out->row_count = dst_rows;
+    dst_out->has_nulls = 0u;
+    return TQEX_TCR_OK;
 }
 
 } // extern "C"

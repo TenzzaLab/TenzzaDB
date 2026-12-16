@@ -15,6 +15,7 @@
 #include "duckdb/planner/column_binding.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -24,7 +25,8 @@ class ClientContext;
 
 namespace tqex {
 
-// RAII wrapper for device VRAM allocated exclusively via tqex_tcr_device_alloc_v1.
+// RAII ref-counted wrapper for device VRAM allocated exclusively via tqex_tcr_device_alloc_v1.
+// Immutable buffers can be shared zero-copy across columns/operators via Share().
 class TcrDeviceBuffer {
 public:
     TcrDeviceBuffer();
@@ -37,6 +39,10 @@ public:
     TcrDeviceBuffer(const TcrDeviceBuffer &) = delete;
     TcrDeviceBuffer &operator=(const TcrDeviceBuffer &) = delete;
 
+    // Returns a zero-copy ref-counted view sharing the same underlying GPU allocation.
+    TcrDeviceBuffer Share() const;
+    bool IsUnique() const { return !block_ || block_.use_count() == 1; }
+
     void Allocate(uint64_t bytes, int32_t device_id);
     void Reset();
 
@@ -44,22 +50,24 @@ public:
     void CopyToHost(void *host_dst, uint64_t copy_bytes) const;
     void Memset(int32_t byte_value, uint64_t set_bytes) const;
 
-    void *Data() const { return ptr_; }
+    void *Data() const;
     template <typename T>
     T *As() const {
-        return reinterpret_cast<T *>(ptr_);
+        return reinterpret_cast<T *>(Data());
     }
-    uint64_t SizeBytes() const { return bytes_; }
-    int32_t DeviceId() const { return device_id_; }
-    bool Empty() const { return ptr_ == nullptr || bytes_ == 0; }
+    uint64_t SizeBytes() const;
+    int32_t DeviceId() const;
+    bool Empty() const;
 
 private:
-    void *ptr_;
-    uint64_t bytes_;
+    struct Block;
+    explicit TcrDeviceBuffer(std::shared_ptr<Block> block);
+    std::shared_ptr<Block> block_;
     int32_t device_id_;
 };
 
-// Device-resident flat column preserving exact DuckDB LogicalType (e.g., DECIMAL(w,s), DATE).
+// Device-resident column (flat materialized or zero-copy GpuColumnStore compressed ref)
+// preserving exact DuckDB LogicalType (e.g., DECIMAL(w,s), DATE).
 struct TcrDeviceColumn {
     LogicalType logical_type;
     TqexTcrDType dtype;
@@ -67,6 +75,12 @@ struct TcrDeviceColumn {
     uint64_t byte_count;
     bool has_nulls;
     int32_t device_id;
+
+    // Optional resident GpuColumnStore reference metadata (FLAT when storage_kind == FLAT).
+    TqexTcrStorageKind storage_kind;
+    uint64_t ref_table_hash;
+    uint64_t ref_table_rows;
+    uint32_t ref_col_idx;
 
     TcrDeviceBuffer data;
     TcrDeviceBuffer offsets;    // VARCHAR: uint32_t[row_count + 1]
@@ -80,16 +94,23 @@ struct TcrDeviceColumn {
     TcrDeviceColumn(const TcrDeviceColumn &) = delete;
     TcrDeviceColumn &operator=(const TcrDeviceColumn &) = delete;
 
+    bool IsFlat() const { return storage_kind == TQEX_TCR_STORAGE_FLAT; }
+    bool IsStoreRef() const { return storage_kind != TQEX_TCR_STORAGE_FLAT; }
+
     TqexTcrColumnView MakeView() const;
     TqexTcrColumnView MakeMutableView();
 };
 
-// Device-resident flat table carrying DuckDB column bindings alongside GPU columns.
+// Device-resident table carrying DuckDB column bindings alongside GPU columns
+// and an optional lazy filter bitmask (1 bit/row, LSB-first) to avoid eager >4 GiB
+// materialization of compressed VARCHAR store-ref columns on high-selectivity filters.
 struct TcrDeviceTable {
     uint64_t row_count;
     int32_t device_id;
     std::vector<TcrDeviceColumn> columns;
     vector<ColumnBinding> bindings;
+    bool has_filter_bitmask;
+    TcrDeviceBuffer filter_bitmask;
 
     TcrDeviceTable();
     TcrDeviceTable(TcrDeviceTable &&other) noexcept;
@@ -147,12 +168,27 @@ void DownloadTcrColumnToVector(const TcrDeviceColumn &col, uint64_t row_offset, 
 void DownloadTcrTableToCollection(ClientContext &ctx, const TcrDeviceTable &src,
                                   int32_t device_id, ColumnDataCollection &dst);
 
-// GPU Gather, Clone, Slice, and Bool-to-Bitmask conversion.
+// Creates a zero-copy handle referencing a resident GpuColumnStore column in VRAM.
+TcrDeviceColumn MakeStoreRefColumn(const LogicalType &logical_type, TqexTcrDType dtype,
+                                   TqexTcrStorageKind storage_kind, uint64_t ref_table_hash,
+                                   uint64_t ref_table_rows, uint32_t ref_col_idx,
+                                   bool has_nulls, int32_t device_id);
+
+// Materializes a GpuColumnStore ref column into a flat GPU column purely on GPU (no-op share if flat).
+TcrDeviceColumn MaterializeStoreRefToFlatOnGpu(const TcrDeviceColumn &src, int32_t device_id);
+void EnsureFlatOnGpu(TcrDeviceColumn &col, int32_t device_id);
+void EnsureTableFlatOnGpu(TcrDeviceTable &tbl, int32_t device_id);
+
+// GPU Gather, Zero-Copy Share, Clone, Slice, and Bool-to-Bitmask conversion.
 TcrDeviceColumn GatherTcrColumn(const TcrDeviceColumn &src, const int32_t *d_row_ids,
                                 uint64_t out_rows, bool allow_null_sentinel, int32_t device_id);
 
 TcrDeviceTable GatherTcrTable(const TcrDeviceTable &src, const int32_t *d_row_ids,
                               uint64_t out_rows, bool allow_null_sentinel, int32_t device_id);
+
+// Zero-copy ref-counted column / table views (shares immutable device buffers).
+TcrDeviceColumn ShareTcrColumn(const TcrDeviceColumn &src);
+TcrDeviceTable ShareTcrTable(const TcrDeviceTable &src);
 
 TcrDeviceColumn CloneTcrColumn(const TcrDeviceColumn &src, int32_t device_id);
 TcrDeviceTable CloneTcrTable(const TcrDeviceTable &src, int32_t device_id);
@@ -162,6 +198,28 @@ TcrDeviceTable SliceTcrTable(const TcrDeviceTable &src, uint64_t offset, uint64_
 
 // Packs a BOOL device column into an LSB-first uint64_t truth bitmask (1 iff valid && true).
 TcrDeviceBuffer PackBoolColumnToBitmaskOnGpu(const TcrDeviceColumn &bool_col, int32_t device_id);
+
+// Computes bitwise AND of two LSB-first uint64_t row bitmasks on GPU (zeroing tail bits).
+TcrDeviceBuffer IntersectBitmasksOnGpu(const TcrDeviceBuffer &lhs, const TcrDeviceBuffer &rhs,
+                                       uint64_t row_count, int32_t device_id);
+
+// Compacts a masked TcrDeviceTable on demand via select_nonzero + GatherTcrTable
+// (zero-copy share if unmasked or all rows survive).
+TcrDeviceTable CompactFilteredTableOnGpu(const TcrDeviceTable &src, int32_t device_id);
+void EnsureCompactedOnGpu(TcrDeviceTable &tbl, int32_t device_id);
+
+// Bit-exact GPU string-to-unsigned-integer compression (__internal_compress_string_*).
+// Operates directly on FLAT, VARCHAR_NATIVE_REF, and VARCHAR_DICT_REF inputs without unpacking.
+// Returns false cleanly when the native symbol is unavailable or any string overflows target width.
+bool TryCompressStringColumnOnGpu(const TcrDeviceColumn &src, const LogicalType &target_type,
+                                  TqexTcrDType target_dtype, int32_t device_id,
+                                  TcrDeviceColumn &dst_out);
+
+// Scatters valid-and-true BOOL values from `src_bool` (length `src_count`) into an initially-zero
+// all-valid BOOL column `dst_out` (length `dst_rows`) at `d_row_ids`. Returns false if unavailable.
+bool TryScatterBoolMaskOnGpu(const TcrDeviceColumn &src_bool, const uint32_t *d_row_ids,
+                             uint64_t src_count, uint64_t dst_rows, int32_t device_id,
+                             TcrDeviceColumn &dst_out);
 
 } // namespace tqex
 } // namespace duckdb

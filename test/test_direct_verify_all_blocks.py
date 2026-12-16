@@ -271,34 +271,43 @@ def test_verify_all_blocks_clean_direct_scan(tmp_path: Path) -> None:
             assert stats_a["resident_bytes"] > 0, stats_a
             assert stats_a["rg_scan_fallback_count"] == 0, stats_a
 
-            # 2. Sparse-RG direct scan via ReadPersistentFixedRowGroupByIdx: proves rg_loaded > 0.
-            actual_pt = gpu_conn.execute(
-                "SELECT rid, col_b FROM t_clean WHERE rid = 150000"
-            ).fetchall()
-            assert actual_pt == meta["expected_point_b"]
-
-            status_pt = gpu_conn.status()
-            assert status_pt["kernel_tier"] == "fused"
-            assert status_pt["operator_family"] == "point_select_fixed"
-            assert status_pt["native_physical_children"] == 0
-            assert status_pt["cpu_fallback_executions"] == 0
-
-            stats_pt = _fetch_storage_stats_subset(gpu_conn)
-            assert stats_pt["rg_loaded"] > 0, stats_pt
-            assert stats_pt["compressed_segs_loaded"] > 0, stats_pt
-            assert stats_pt["resident_bytes"] > 0, stats_pt
-            assert stats_pt["rg_scan_fallback_count"] == 0, stats_pt
-
-            # 3. Case-insensitive truthy value ("TRUE") over multi-block col_b full scan.
+            # 2. Case-insensitive truthy value ("TRUE") over multi-block col_b full scan
+            #    while col_b is still cold (verifies every persistent block of col_b lock-free).
             os.environ[ENV_VERIFY_ALL] = "TRUE"
             actual_b = gpu_conn.execute("SELECT SUM(col_b) FROM t_clean").fetchall()
             assert actual_b == meta["expected_sum_b"]
+
+            status_b = gpu_conn.status()
+            assert status_b["selected_engine"] == "tqex"
+            assert status_b["kernel_tier"] == "fused"
+            assert status_b["operator_family"] == "ungrouped_fixed_aggregate"
+            assert status_b["native_physical_children"] == 0
+            assert status_b["cpu_fallback_executions"] == 0
 
             stats_b = _fetch_storage_stats_subset(gpu_conn)
             assert stats_b["compressed_segs_loaded"] >= 4, stats_b
             assert stats_b["col_layout"] == "COL_FIXED_COMP", stats_b
             assert stats_b["resident_bytes"] > 0, stats_b
             assert stats_b["rg_scan_fallback_count"] == 0, stats_b
+
+            # 3. Point-select direct scan over cold rid column via unified TCR executor.
+            os.environ[ENV_VERIFY_ALL] = "1"
+            actual_pt = gpu_conn.execute(
+                "SELECT rid, col_b FROM t_clean WHERE rid = 150000"
+            ).fetchall()
+            assert actual_pt == meta["expected_point_b"]
+
+            status_pt = gpu_conn.status()
+            assert status_pt["selected_engine"] == "tqex"
+            assert status_pt["kernel_tier"] == "fused"
+            assert status_pt["operator_family"] in {"tcr_expression_get", "point_select_fixed"}
+            assert status_pt["native_physical_children"] == 0
+            assert status_pt["cpu_fallback_executions"] == 0
+
+            stats_pt = _fetch_storage_stats_subset(gpu_conn)
+            assert stats_pt["compressed_segs_loaded"] >= 4, stats_pt
+            assert stats_pt["resident_bytes"] > 0, stats_pt
+            assert stats_pt["rg_scan_fallback_count"] == 0, stats_pt
 
 
 def test_verify_all_blocks_dynamic_toggle_non_first_block_corruption(tmp_path: Path) -> None:

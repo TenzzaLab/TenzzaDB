@@ -612,14 +612,14 @@ def test_string_distinct(lib):
     print(f"PASS: test_string_distinct (exact={expected}, empty+unicode+long strings)")
 
 
-def _ref_extract_host(s: bytes) -> bytes:
-    import re
-    return re.sub(rb"^https?://(?:www\.)?([^/]+)/.*$", rb"\1", s)
-
-
 def test_string_key_agg(lib):
     api = lib.tqex_tl_string_key_agg_v1().contents
-    # Test URL host extraction + identical 8-byte prefix ("http://www.") MIN + edge cases + weights!
+    # 1. Removed unparameterized v1 do_host_extract=1 MUST fail closed (return NULL).
+    assert not api.create(1, 1000, 1 << 28, 1, 1, 1), (
+        "v1 tqex_tl_string_key_agg_v1 must fail closed when do_host_extract=1"
+    )
+
+    # 2. Identity-key v1 (do_host_extract=0) with identical prefixes, weights, HAVING, MIN, empty, '\n'.
     samples = [
         # (url_bytes, weight)
         (b"http://www.alpha.com/zzz", 5),
@@ -635,7 +635,7 @@ def test_string_key_agg(lib):
         (b"http://www.nl.com/a\nb", 8),      # embedded '\n' -> no match, key = full string!
         (b"", 11),                           # empty string -> key = b"", count=11
     ]
-    ctx = api.create(1, 1000, 1 << 28, 1, 1, 1)
+    ctx = api.create(1, 1000, 1 << 28, 0, 1, 1)
     assert ctx
     slot = StringKeyAggSlot()
     assert api.acquire_slot(ctx, 0, 0, ctypes.byref(slot)) == 0
@@ -649,6 +649,40 @@ def test_string_key_agg(lib):
         slot.weights[i] = w
     assert api.submit_slot(ctx, 0, 0, len(samples), byte_pos) == 0
 
+    got_id = []
+    def on_emit_id(_uctx, kb, kl, cnt, lsum, mb, ml, mnull):
+        k = ctypes.string_at(kb, kl) if kl else b""
+        m = None if mnull else (ctypes.string_at(mb, ml) if ml else b"")
+        got_id.append((k, int(cnt), int(lsum), m))
+        return 0
+    cb_id = StringKeyAggEmitFn(on_emit_id)
+    assert api.finish(ctx, 5, 1, 25, cb_id, None) == 0
+    api.destroy(ctx)
+
+    agg_id = {}
+    for b, w in samples:
+        prev = agg_id.get(b)
+        if prev is None:
+            agg_id[b] = [w, w * len(b), b]
+        else:
+            prev[0] += w
+            prev[1] += w * len(b)
+            if b < prev[2]:
+                prev[2] = b
+    expected_id = [(k, v[0], v[1], v[2]) for k, v in agg_id.items() if v[0] > 5]
+    expected_id.sort(key=lambda r: (-(r[2] / r[1]), r[0]))
+    assert got_id == expected_id, f"string_key_agg identity mismatch:\n  got ={got_id}\n  want={expected_id}"
+
+    # 3. Parameterized delimited capture via generalized v2 API with explicit TqexDelimitedCaptureSpec.
+    lib.tqex_gpu_column_store_v1.restype = ctypes.c_void_p
+    store_api = ctypes.cast(lib.tqex_gpu_column_store_v1(), ctypes.POINTER(GpuColumnStoreAPIV2)).contents
+    store_api.clear_all()
+    expanded_rows = [b for b, w in samples for _ in range(w)]
+    th = 0x5151000000000001
+    _upload_dict_col(store_api, th, len(expanded_rows), 0, expanded_rows)
+    cap_spec = _make_capture_spec([b"https://", b"http://"], b"www.", b"/")
+
+    # Verify v1 res_string_key_agg with do_host_extract=1 also fails closed!
     got = []
     def on_emit(_uctx, kb, kl, cnt, lsum, mb, ml, mnull):
         k = ctypes.string_at(kb, kl) if kl else b""
@@ -656,13 +690,17 @@ def test_string_key_agg(lib):
         got.append((k, int(cnt), int(lsum), m))
         return 0
     cb = StringKeyAggEmitFn(on_emit)
-    assert api.finish(ctx, 5, 1, 25, cb, None) == 0
-    api.destroy(ctx)
+    assert store_api.res_string_key_agg(th, len(expanded_rows), 0, 1, 1, 1, 1, 5, 1, 25, cb, None) != 0
+    assert store_api.res_string_key_agg_v2(
+        th, len(expanded_rows), 0, ctypes.byref(cap_spec), 1, 1, 1, 5, 1, 25, cb, None
+    ) == 0
+    store_api.clear_all()
 
-    # Oracle
     agg = {}
     for b, w in samples:
-        k = _ref_extract_host(b)
+        if not b:
+            continue
+        k = _ref_delimited_capture(b, [b"https://", b"http://"], b"www.", b"/")
         prev = agg.get(k)
         if prev is None:
             agg[k] = [w, w * len(b), b]
@@ -671,13 +709,9 @@ def test_string_key_agg(lib):
             prev[1] += w * len(b)
             if b < prev[2]:
                 prev[2] = b
-    expected = [
-        (k, v[0], v[1], v[2])
-        for k, v in agg.items()
-        if v[0] > 5
-    ]
+    expected = [(k, v[0], v[1], v[2]) for k, v in agg.items() if v[0] > 5]
     expected.sort(key=lambda r: (-(r[2] / r[1]), r[0]))
-    assert got == expected, f"string_key_agg mismatch:\n  got ={got}\n  want={expected}"
+    assert got == expected, f"string_key_agg_v2 capture mismatch:\n  got ={got}\n  want={expected}"
     print(f"PASS: test_string_key_agg (host regex edge cases + identical-prefix MIN + HAVING + weights)")
 
 
@@ -983,9 +1017,13 @@ def test_fsst_gpu_pipeline(lib):
     dapi.destroy(ctx)
     assert out_d.value == len(set(all_strs)), f"FSST distinct got {out_d.value}, want {len(set(all_strs))}"
 
-    # 3. Test FSST StringKeyAgg (host extract + AVG(len) + MIN + HAVING)
+    # 3. Test FSST StringKeyAgg: v1 do_host_extract=1 fails closed; v1 identity (do_host_extract=0)
+    #    and generalized v2 parameterized delimited capture both match oracle bit-for-bit.
     kapi = lib.tqex_tl_string_key_agg_v1().contents
-    ctx = kapi.create(1, len(all_strs), 1 << 28, 1, 1, 1)
+    assert not kapi.create(1, len(all_strs), 1 << 28, 1, 1, 1), (
+        "v1 FSST StringKeyAgg must fail closed when do_host_extract=1"
+    )
+    ctx = kapi.create(1, len(all_strs), 1 << 28, 0, 1, 1)
     assert ctx
     assert kapi.acquire_fsst_slot(ctx, 0, 0, ctypes.byref(fslot)) == 0
     nr, cb, ns, nb = _fill_fsst_slot(fslot, [(seg0_strs, seg0_syms, seg0_w), (seg1_strs, seg1_syms, seg1_w)])
@@ -1000,10 +1038,9 @@ def test_fsst_gpu_pipeline(lib):
     kapi.destroy(ctx)
     oracle_k = {}
     for s, w in zip(all_strs, all_w):
-        k = _ref_extract_host(s)
-        g = oracle_k.get(k)
+        g = oracle_k.get(s)
         if g is None:
-            oracle_k[k] = [w, len(s) * w, s]
+            oracle_k[s] = [w, len(s) * w, s]
         else:
             g[0] += w
             g[1] += len(s) * w
@@ -1011,7 +1048,45 @@ def test_fsst_gpu_pipeline(lib):
                 g[2] = s
     want_k = sorted([(k, v[0], v[1], v[2]) for k, v in oracle_k.items() if v[0] > 10],
                     key=lambda r: (-(r[2] / r[1]), r[0]))[:25]
-    assert got_k == want_k, f"FSST StringKeyAgg mismatch:\ngot={got_k}\nwant={want_k}"
+    assert got_k == want_k, f"FSST StringKeyAgg identity mismatch:\ngot={got_k}\nwant={want_k}"
+
+    # Parameterized capture via v2 API over compressed native VARCHAR
+    lib.tqex_gpu_column_store_v1.restype = ctypes.c_void_p
+    store_v2 = ctypes.cast(lib.tqex_gpu_column_store_v1(), ctypes.POINTER(GpuColumnStoreAPIV2)).contents
+    store_v2.clear_all()
+    expanded_fsst = [s for s, w in zip(all_strs, all_w) for _ in range(w)]
+    th_fsst = 0xF557000000000001
+    _upload_native_comp_varchar_col(store_v2, th_fsst, len(expanded_fsst), 0, expanded_fsst)
+    cap_spec_fsst = _make_capture_spec([b"https://", b"http://"], b"www.", b"/")
+    got_kv2 = []
+    def on_kv2(_u, kb, kl, cnt, lsum, mb, ml, mnull):
+        got_kv2.append((ctypes.string_at(kb, kl) if kl else b"", int(cnt), int(lsum),
+                        None if mnull else (ctypes.string_at(mb, ml) if ml else b"")))
+        return 0
+    cb_kv2 = StringKeyAggEmitFn(on_kv2)
+    assert store_v2.res_string_key_agg(
+        th_fsst, len(expanded_fsst), 0, 1, 1, 1, 1, 10, 1, 25, cb_kv2, None
+    ) != 0
+    assert store_v2.res_string_key_agg_v2(
+        th_fsst, len(expanded_fsst), 0, ctypes.byref(cap_spec_fsst), 1, 1, 1, 10, 1, 25, cb_kv2, None
+    ) == 0
+    store_v2.clear_all()
+    oracle_kv2 = {}
+    for s, w in zip(all_strs, all_w):
+        if not s:
+            continue
+        k = _ref_delimited_capture(s, [b"https://", b"http://"], b"www.", b"/")
+        g = oracle_kv2.get(k)
+        if g is None:
+            oracle_kv2[k] = [w, len(s) * w, s]
+        else:
+            g[0] += w
+            g[1] += len(s) * w
+            if s < g[2]:
+                g[2] = s
+    want_kv2 = sorted([(k, v[0], v[1], v[2]) for k, v in oracle_kv2.items() if v[0] > 10],
+                      key=lambda r: (-(r[2] / r[1]), r[0]))[:25]
+    assert got_kv2 == want_kv2, f"Compressed StringKeyAggV2 mismatch:\ngot={got_kv2}\nwant={want_kv2}"
 
     # 4. Test StringCountTopN (mixed weighted uncompressed Dict + GPU FSST + NULLs + empty!)
     tapi = lib.tqex_tl_string_count_topn_v1().contents
@@ -1441,7 +1516,13 @@ def test_gpu_column_store_operators(lib):
         ska_got.append((ctypes.string_at(kb, kl) if kl else b"", int(cnt), int(lsum),
                         None if mnull else (ctypes.string_at(mb, ml) if ml else b"")))
         return 0
-    assert api.res_string_key_agg(th, N, 4, 1, 0, 1, 1, 10, 1, 10, StringKeyAggEmitFn(on_ska), None) == 0
+    # Unparameterized v1 do_host_extract=1 must fail closed; parameterized v2 succeeds.
+    assert api.res_string_key_agg(th, N, 4, 1, 0, 1, 1, 10, 1, 10, StringKeyAggEmitFn(on_ska), None) != 0
+    api_v2 = ctypes.cast(lib.tqex_gpu_column_store_v1(), ctypes.POINTER(GpuColumnStoreAPIV2)).contents
+    url_cap_spec = _make_capture_spec([b"https://", b"http://"], b"www.", b"/")
+    assert api_v2.res_string_key_agg_v2(
+        th, N, 4, ctypes.byref(url_cap_spec), 0, 1, 1, 10, 1, 10, StringKeyAggEmitFn(on_ska), None
+    ) == 0
     assert len(ska_got) >= 3
 
     sct_got = []
@@ -2671,6 +2752,7 @@ def test_gpu_column_store_v2_operators(lib):
     assert ctypes.sizeof(TqexDelimitedCaptureSpec) == 152
 
     # Obtain V2 view over the exact same v1 singleton without altering GpuColumnStoreAPI v1 layout.
+    lib.tqex_gpu_column_store_v1.restype = ctypes.c_void_p
     raw_ptr = ctypes.cast(lib.tqex_gpu_column_store_v1(), ctypes.POINTER(GpuColumnStoreAPIV2))
     api = raw_ptr.contents
     assert bool(api.res_string_key_agg_v2)
@@ -2777,15 +2859,17 @@ def test_gpu_column_store_v2_operators(lib):
                 want = ref_key_agg(strings_a, ref_tuple, byte_length, 1)
                 assert got == want, f"col={col_idx} pat={name} byte_len={byte_length}: got={got[:5]} want={want[:5]}"
 
-        # Verify legacy v1 res_string_key_agg matches v2 default URL spec bit-for-bit
+        # Removed unparameterized v1 do_host_extract=1 MUST fail closed; v1 identity mode (0)
+        # still matches res_string_key_agg_v2(capture_spec=NULL) bit-for-bit.
         legacy_got = []
         def on_v1(_u, kb, kl, cnt, lsum, mb, ml, mnull):
             k = ctypes.string_at(kb, kl) if kl else b""
             mv = None if mnull else (ctypes.string_at(mb, ml) if ml else b"")
             legacy_got.append((k, int(cnt), int(lsum), mv))
             return 0
-        assert api.res_string_key_agg(th_a, N_a, col_idx, 1, 0, 1, 1, 0, 1, 64, StringKeyAggEmitFn(on_v1), None) == 0
-        assert legacy_got == run_v2_key_agg(col_idx, spec_default_url, 0, 1)
+        assert api.res_string_key_agg(th_a, N_a, col_idx, 1, 0, 1, 1, 0, 1, 64, StringKeyAggEmitFn(on_v1), None) != 0
+        assert api.res_string_key_agg(th_a, N_a, col_idx, 0, 0, 1, 1, 0, 1, 64, StringKeyAggEmitFn(on_v1), None) == 0
+        assert legacy_got == run_v2_key_agg(col_idx, None, 0, 1)
 
         # Invalid capture specs must fail closed
         bad_spec = _make_capture_spec([b""], b"", b"\n")

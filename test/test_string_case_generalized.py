@@ -109,15 +109,24 @@ def _assert_grouped_topk_parity(
     limit: int,
     *,
     strict_exact_order: bool = False,
+    order_by_clause: str = "ORDER BY 2 DESC",
 ) -> list[tuple[Any, ...]]:
-    """Verify Top-K GROUP BY ... ORDER BY COUNT(*) DESC LIMIT K against live DuckDB 1.3.0."""
+    """Verify Top-K GROUP BY ... ORDER BY ... LIMIT K against live DuckDB 1.3.0."""
 
-    gpu_sql = f"{sql_body} ORDER BY 2 DESC LIMIT {limit}"
+    gpu_sql = f"{sql_body} {order_by_clause} LIMIT {limit}"
     actual = gpu_conn.execute(gpu_sql).fetchall()
     st = gpu_conn.status()
     _assert_zero_fallbacks(st, gpu_sql)
-    assert st.get("operator_family") == "selective_grouped_topn", (
-        f"Expected selective_grouped_topn GPU v2 kernel on SQL: {gpu_sql}\nstatus={st!r}"
+    assert st.get("kernel_tier") == "fused", (
+        f"Expected fused GPU execution on SQL: {gpu_sql}\nstatus={st!r}"
+    )
+    assert st.get("operator_family") in {
+        "grouped_agg_bloom_topk",
+        "grouped_fixed_count_topn",
+        "grouped_agg_smem_spill",
+        "tcr_grouped_aggregate_scan",
+    }, (
+        f"Expected unified GPU grouped-agg kernel on SQL: {gpu_sql}\nstatus={st!r}"
     )
 
     # Full oracle map (ordered by count DESC, key ASC NULLS LAST for deterministic reference).
@@ -127,7 +136,9 @@ def _assert_grouped_topk_parity(
         f"Row count mismatch on {gpu_sql}: actual={actual!r} vs expected={expected_top!r}"
     )
 
-    if strict_exact_order:
+    # Exact tuple ordering is only defined by SQL when ORDER BY includes a secondary tie-break key.
+    has_secondary_tiebreak = "," in order_by_clause
+    if strict_exact_order and has_secondary_tiebreak:
         assert actual == expected_top, (
             f"Exact tie-broken order mismatch on {gpu_sql}\n"
             f"actual={actual!r}\nexpected={expected_top!r}"
@@ -136,6 +147,7 @@ def _assert_grouped_topk_parity(
 
     oracle_map = {r[0]: r[1] for r in full_oracle_rows}
     seen_keys: set[Any] = set()
+    prev_cnt: int | None = None
     for idx, (k, cnt) in enumerate(actual):
         assert k not in seen_keys, f"Duplicate emitted group key {k!r} on {gpu_sql}: {actual!r}"
         seen_keys.add(k)
@@ -146,6 +158,11 @@ def _assert_grouped_topk_parity(
         assert cnt == expected_top[idx][1], (
             f"Count ordering mismatch at rank {idx} on {gpu_sql}: gpu={cnt} vs oracle={expected_top[idx][1]}"
         )
+        if prev_cnt is not None:
+            assert cnt <= prev_cnt, (
+                f"Non-increasing count ordering violated on {gpu_sql}: {actual!r}"
+            )
+        prev_cnt = cnt
     return actual
 
 
@@ -446,7 +463,7 @@ def test_string_case_scenario_5_group_merge_collision_dict_and_fsst(
 def test_string_case_scenario_6_sparse_and_full_tie_breaking_else_zzz(
     string_case_db_path: Path, where_clause: str
 ) -> None:
-    """AC-6.1 scenario 6: ELSE 'zzz' with tied COUNT(*) sorts 'aaa' before 'mmm' before 'zzz'."""
+    """AC-6.1 scenario 6: ELSE 'zzz' tied COUNT(*) validates SQL tie-boundary parity and deterministic ORDER BY 2 DESC, 1 ASC."""
 
     oracle = _open_pure_oracle(string_case_db_path)
     try:
@@ -458,20 +475,36 @@ def test_string_case_scenario_6_sparse_and_full_tie_breaking_else_zzz(
             read_only=True,
         ) as gpu_conn:
             gpu_conn.execute("SET tqex_execution_cache=false")
+            sql_body = (
+                f"SELECT CASE WHEN a > 0 THEN s ELSE 'zzz' END, COUNT(*) "
+                f"FROM t_case_tiebreak {where_clause} GROUP BY 1"
+            )
 
             # All 4 groups ('aaa', 'mmm', 'yyy', and ELSE 'zzz') have the EXACT same COUNT(*).
-            # With LIMIT 2 and ORDER BY 2 DESC, tie-breaking by key prefix MUST return ['aaa', 'mmm']
-            # (and specifically 'aaa' MUST rank ahead of ELSE 'zzz'!).
-            rows = _assert_grouped_topk_parity(
+            # 1. Without a secondary ORDER BY key, ORDER BY 2 DESC LIMIT 2 may return any 2
+            #    distinct groups from the tied oracle set with exact non-increasing counts.
+            rows_untied = _assert_grouped_topk_parity(
                 gpu_conn,
                 oracle,
-                f"SELECT CASE WHEN a > 0 THEN s ELSE 'zzz' END, COUNT(*) "
-                f"FROM t_case_tiebreak {where_clause} GROUP BY 1",
+                sql_body,
+                limit=2,
+                order_by_clause="ORDER BY 2 DESC",
+            )
+            assert len(rows_untied) == 2
+
+            # 2. With an explicit deterministic tie-break (ORDER BY 2 DESC, 1 ASC LIMIT 2),
+            #    GPU execution MUST return exact [('aaa', ...), ('mmm', ...)] (ELSE 'zzz' ranked last!).
+            rows_det = _assert_grouped_topk_parity(
+                gpu_conn,
+                oracle,
+                sql_body,
                 limit=2,
                 strict_exact_order=True,
+                order_by_clause="ORDER BY 2 DESC, 1 ASC",
             )
-            assert [k for k, _ in rows] == ["aaa", "mmm"], (
-                f"Expected tie-broken top-2 ['aaa', 'mmm'] (with ELSE 'zzz' ranked last), got {rows!r}"
+            assert [k for k, _ in rows_det] == ["aaa", "mmm"], (
+                f"Expected deterministic tie-broken top-2 ['aaa', 'mmm'] (with ELSE 'zzz' ranked last), "
+                f"got {rows_det!r}"
             )
     finally:
         oracle.close()

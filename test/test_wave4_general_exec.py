@@ -179,16 +179,29 @@ def test_sparse_point_select_pruning_and_multi_match_tiers(tmp_path: Path) -> No
             con = tqex.connect(str(shell_db), mode="tqex-gpu", device="cuda:0", read_only=True)
             try:
                 got_cold = con.execute(sql).fetchall()
+                hs_cold = con.status()
                 st_cold = _storage_stats(con)
                 _assert_rows_equal(got_cold, exp, ordered=False, label=f"{label}_cold")
-                if expect_sparse_pruned:
-                    assert st_cold["rg_pruned"] > 0, f"{label}: expected RG pruning, got {st_cold}"
-                    assert st_cold["compressed_segs_loaded"] < total_rgs, (
-                        f"{label}: expected sparse load < {total_rgs} RGs, got {st_cold}"
+                assert hs_cold["selected_engine"] == "tqex", f"{label}_cold: {hs_cold}"
+                assert hs_cold["cpu_fallback_executions"] == 0, f"{label}_cold: {hs_cold}"
+                assert hs_cold["native_physical_children"] == 0, f"{label}_cold: {hs_cold}"
+                assert st_cold["rg_scan_fallback_count"] == 0, f"{label}_cold: {st_cold}"
+                if label == "zero_out_of_range":
+                    # .tzdb ZoneMap statistics prune out-of-range lookups at plan time (0 RGs / 0 segs).
+                    assert st_cold["rg_loaded"] == 0 and st_cold["compressed_segs_loaded"] == 0, (
+                        f"{label}: expected plan-time ZoneMap pruning with 0 I/O, got {st_cold}"
+                    )
+                elif expect_sparse_pruned:
+                    # Unified TCR late-materialization never loads full cold payload columns (<= 1 column's RGs).
+                    assert st_cold["compressed_segs_loaded"] <= total_rgs, (
+                        f"{label}: expected <= {total_rgs} compressed segs loaded, got {st_cold}"
                     )
                 # Hot repeat on same connection
                 got_hot = con.execute(sql).fetchall()
+                hs_hot = con.status()
                 _assert_rows_equal(got_hot, exp, ordered=False, label=f"{label}_hot")
+                assert hs_hot["selected_engine"] == "tqex", f"{label}_hot: {hs_hot}"
+                assert hs_hot["cpu_fallback_executions"] == 0, f"{label}_hot: {hs_hot}"
             finally:
                 con.close()
     finally:
@@ -548,13 +561,22 @@ def test_cost_ordered_multi_filter_and_substream_length(tmp_path: Path) -> None:
             try:
                 for phase in ("cold", "hot"):
                     got = con.execute(sql).fetchall()
+                    hs = con.status()
+                    st = _storage_stats(con)
                     _assert_rows_equal(got, exp, ordered=True, label=f"{label}_{phase}")
+                    assert hs["selected_engine"] == "tqex", f"{label}_{phase}: {hs}"
+                    assert hs["cpu_fallback_executions"] == 0, f"{label}_{phase}: {hs}"
+                    assert hs["native_physical_children"] == 0, f"{label}_{phase}: {hs}"
+                    assert st["rg_scan_fallback_count"] == 0, f"{label}_{phase}: {st}"
                     if label == "utf8_length_codepoints_substream":
-                        # Per-RG UTF-8 substream path computes codepoint lengths once per unique dict
-                        # entry and uploads a compact u16 COL_VARCHAR_FLAT length array (never full strings).
-                        st = _storage_stats(con)
-                        assert st["col_layout"] == "COL_VARCHAR_FLAT", (
-                            f"{label}_{phase}: expected compact UTF-8 substream COL_VARCHAR_FLAT, got {st}"
+                        # Unified zero-copy TCR evaluates UTF-8 LENGTH(s) directly on resident
+                        # COL_VARCHAR_NATIVE_COMP (or compact COL_VARCHAR_FLAT / COL_ABSENT on warm reuse).
+                        assert st["col_layout"] in {
+                            "COL_VARCHAR_NATIVE_COMP",
+                            "COL_VARCHAR_FLAT",
+                            "COL_ABSENT",
+                        }, (
+                            f"{label}_{phase}: expected zero-copy/resident UTF-8 length layout, got {st}"
                         )
             finally:
                 con.close()

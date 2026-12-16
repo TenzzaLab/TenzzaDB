@@ -84,9 +84,12 @@ endif
 		git clone --depth 1 --branch "$(EXTENSION_CI_TOOLS_VERSION)" https://github.com/duckdb/extension-ci-tools.git "$(THIRD_PARTY_DIR)/extension-ci-tools"; \
 	fi
 
+BUILD_JOBS ?= $(shell nproc 2>/dev/null || echo 8)
+export CMAKE_BUILD_PARALLEL_LEVEL ?= $(BUILD_JOBS)
+
 build:
 	$(MAKE) -C native PYTHON="$(PYTHON)" CMAKE="$(CMAKE)" NINJA="$(NINJA)"
-	env PATH="$(VENV)/bin:$$PATH" $(MAKE) -C duckdb_extension
+	env PATH="$(VENV)/bin:$$PATH" CMAKE_BUILD_PARALLEL_LEVEL="$(CMAKE_BUILD_PARALLEL_LEVEL)" $(MAKE) -C duckdb_extension
 	$(MAKE) build-server
 
 build-release-fatbin:
@@ -97,7 +100,7 @@ verify-packaging:
 
 build-server:
 	env PATH="$(VENV)/bin:$$PATH" $(CMAKE) -S "$(CURDIR)/native/server" -B "$(CURDIR)/native/server/build" -G Ninja -DCMAKE_MAKE_PROGRAM="$(NINJA)" -DCMAKE_BUILD_TYPE=Release
-	env PATH="$(VENV)/bin:$$PATH" $(CMAKE) --build "$(CURDIR)/native/server/build" --parallel "$${CMAKE_BUILD_PARALLEL_LEVEL:-6}"
+	env PATH="$(VENV)/bin:$$PATH" $(CMAKE) --build "$(CURDIR)/native/server/build" --parallel "$(CMAKE_BUILD_PARALLEL_LEVEL)"
 	@if command -v strip >/dev/null 2>&1; then \
 		if [ -f "$(CURDIR)/duckdb_extension/build/release/src/libduckdb.so" ]; then \
 			strip --strip-unneeded "$(CURDIR)/duckdb_extension/build/release/src/libduckdb.so" || true; \

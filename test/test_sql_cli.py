@@ -658,32 +658,32 @@ def test_gpu_fused_operator_families_and_adhoc_parquet_cli_journey(tmp_path):
         ),
         (
             "SELECT COUNT(DISTINCT event_id) FROM events",
-            "ungrouped_fixed_distinct",
+            "ungrouped_fixed_aggregate",
         ),
         (
             "SELECT COUNT(DISTINCT url) FROM events",
-            "ungrouped_string_distinct",
+            "ungrouped_fixed_aggregate",
         ),
         (
             "SELECT COUNT(*) FROM events WHERE url LIKE '%checkout%'",
-            "filtered_string_contains_count",
+            "ungrouped_fixed_aggregate",
         ),
         (
             "SELECT region_id, COUNT(*) AS c FROM events GROUP BY region_id ORDER BY c DESC LIMIT 5",
-            "grouped_fixed_count_topn",
+            "grouped_agg_bloom_topk",
         ),
         (
             "SELECT url, COUNT(*) AS c FROM events WHERE url LIKE '%checkout%' "
             "GROUP BY url ORDER BY c DESC LIMIT 5",
-            "filtered_string_contains_grouped_agg",
+            "grouped_agg_bloom_topk",
         ),
         (
             "SELECT region_id, amount FROM events WHERE status = 1 ORDER BY amount DESC LIMIT 5",
-            "filtered_order_topn",
+            {"sort_v2_topn", "hash_join_semi_bloom"},
         ),
         (
             "SELECT amount FROM events WHERE event_id = 42",
-            "point_select_fixed",
+            "tcr_expression_get",
         ),
         (
             "SELECT MIN(amount), MAX(amount) FROM events",
@@ -695,6 +695,9 @@ def test_gpu_fused_operator_families_and_adhoc_parquet_cli_journey(tmp_path):
         "FROM events WHERE url LIKE '%checkout%' "
         "GROUP BY url ORDER BY hits DESC LIMIT 5"
     )
+    gpu_fallback_query = (
+        "SELECT MAP {'r': region_id, 'a': amount} FROM events ORDER BY event_id LIMIT 5"
+    )
 
     # Collect DuckDB oracle outputs first and close before opening tqex.connect
     # (DuckDB disallows simultaneous connections with different thread configs to one file).
@@ -704,7 +707,7 @@ def test_gpu_fused_operator_families_and_adhoc_parquet_cli_journey(tmp_path):
         expected_like_count = oracle_conn.execute(
             "SELECT COUNT(*) FROM events WHERE url LIKE '%checkout%'"
         ).fetchone()
-        expected_ord = oracle_conn.execute("SELECT amount FROM events ORDER BY amount").fetchall()
+        expected_fallback = oracle_conn.execute(gpu_fallback_query).fetchall()
         oracle_cursor = oracle_conn.execute(cli_query)
         oracle_headers = [item[0] for item in oracle_cursor.description]
         oracle_json = [dict(zip(oracle_headers, row)) for row in oracle_cursor.fetchall()]
@@ -730,8 +733,13 @@ def test_gpu_fused_operator_families_and_adhoc_parquet_cli_journey(tmp_path):
             assert status == conn.status()
             assert status["selected_engine"] == "tqex"
             assert status["kernel_tier"] == "fused", f"query={sql!r} status={status}"
-            assert status["operator_family"] == expected_family, (
-                f"query={sql!r} expected={expected_family!r} got={status['operator_family']!r}"
+            expected_families = (
+                expected_family
+                if isinstance(expected_family, (set, frozenset, tuple, list))
+                else {expected_family}
+            )
+            assert status["operator_family"] in expected_families, (
+                f"query={sql!r} expected={expected_families!r} got={status['operator_family']!r}"
             )
             assert status["native_physical_children"] == 0
             assert status["cpu_fallback_executions"] == 0
@@ -741,16 +749,16 @@ def test_gpu_fused_operator_families_and_adhoc_parquet_cli_journey(tmp_path):
         conn.execute(
             "PREPARE p_gpu_fused AS SELECT COUNT(*) FROM events WHERE url LIKE '%checkout%'"
         )
-        conn.execute("PREPARE p_gpu_duck AS SELECT amount FROM events ORDER BY amount")
+        conn.execute(f"PREPARE p_gpu_duck AS {gpu_fallback_query}")
 
         assert conn.execute("EXECUTE p_gpu_fused").fetchone() == expected_like_count
         s1 = conn.status()
         assert s1 == conn.status()
         assert s1["selected_engine"] == "tqex"
         assert s1["kernel_tier"] == "fused"
-        assert s1["operator_family"] == "filtered_string_contains_count"
+        assert s1["operator_family"] == "ungrouped_fixed_aggregate"
 
-        assert conn.execute("EXECUTE p_gpu_duck").fetchall() == expected_ord
+        assert conn.execute("EXECUTE p_gpu_duck").fetchall() == expected_fallback
         s2 = conn.status()
         assert s2 == conn.status()
         assert s2["selected_engine"] == "duckdb"
@@ -762,7 +770,7 @@ def test_gpu_fused_operator_families_and_adhoc_parquet_cli_journey(tmp_path):
         assert s3 == conn.status()
         assert s3["selected_engine"] == "tqex"
         assert s3["kernel_tier"] == "fused"
-        assert s3["operator_family"] == "filtered_string_contains_count"
+        assert s3["operator_family"] == "ungrouped_fixed_aggregate"
 
     # 3. AC-3.2: Ad-hoc external Parquet -> DuckDB -> real CLI on GPU (zero custom settings)
     cli_result = run_cli(
@@ -786,7 +794,7 @@ def test_gpu_fused_operator_families_and_adhoc_parquet_cli_journey(tmp_path):
     cli_status = _parse_status_stderr(cli_result.stderr)
     assert cli_status["selected_engine"] == "tqex"
     assert cli_status["kernel_tier"] == "fused"
-    assert cli_status["operator_family"] == "filtered_string_contains_grouped_agg"
+    assert cli_status["operator_family"] == "grouped_agg_bloom_topk"
     assert cli_status["native_physical_children"] == 0
     assert cli_status["cpu_fallback_executions"] == 0
 
@@ -947,11 +955,36 @@ def test_gpu_subtree_pushdown_complex_analytical_sql(tmp_path, monkeypatch):
         ") t ORDER BY grp"
     )
 
+    # Dedicated bounded-frame window over grouped fixed multi-agg leaf: outer bounded frame
+    # declines whole-query TcrFragmentExecutor so mixed-mode leaf subtree pushdown,
+    # TQEX_GPU_SUBTREE_FORCE_CPU_FALLBACK, and TQEX_GPU_SUBTREE_PUSHDOWN=0 remain exercised.
+    mixed_subtree_sql = (
+        "SELECT service_id, c, "
+        "SUM(s) OVER (ORDER BY service_id ASC ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS rolling_s "
+        "FROM ("
+        "  SELECT service_id, COUNT(*) AS c, SUM(payload_bytes) AS s "
+        "  FROM telemetry_spans GROUP BY service_id"
+        ") g ORDER BY service_id LIMIT 20"
+    )
+    unified_gpu_families = {
+        "window_tcr_native_gpu",
+        "setop_tcr_native_gpu",
+        "grouped_agg_bloom_topk",
+        "grouped_fixed_count_topn",
+        "grouped_agg_smem_spill",
+        "grouped_agg_compressed_preagg",
+        "grouped_pair_heavy_agg",
+        "tcr_grouped_aggregate_scan",
+        "ungrouped_fixed_aggregate",
+        "subtree_grouped_fixed_multi_agg",
+    }
+
     oracle_conn = duckdb.connect(str(db_path), read_only=True, config={"threads": "4"})
     try:
         oracle_conn.execute("SET TimeZone='UTC'")
         oracle_results = {name: oracle_conn.execute(sql).fetchall() for name, sql in subtree_queries}
         oracle_nullable_distinct = oracle_conn.execute(nullable_case_distinct_sql).fetchall()
+        oracle_mixed_subtree = oracle_conn.execute(mixed_subtree_sql).fetchall()
     finally:
         oracle_conn.close()
 
@@ -965,19 +998,22 @@ def test_gpu_subtree_pushdown_complex_analytical_sql(tmp_path, monkeypatch):
             assert status == conn.status()
             assert status["selected_engine"] == "tqex", f"[{name}] status={status}"
             assert status["kernel_tier"] == "fused", f"[{name}] status={status}"
-            assert status["operator_family"] == "subtree_grouped_fixed_multi_agg", (
-                f"[{name}] status={status}"
-            )
+            if name in ("window_case_str_distinct", "cond_sum_and_window"):
+                assert status["operator_family"] == "window_tcr_native_gpu", f"[{name}] status={status}"
+            elif name in ("union_all_3_branches", "cte_union_funnel", "intersect_two_date_windows"):
+                assert status["operator_family"] == "setop_tcr_native_gpu", f"[{name}] status={status}"
+            else:
+                assert status["operator_family"] in unified_gpu_families, f"[{name}] status={status}"
             assert status["cpu_fallback_executions"] == 0, f"[{name}] status={status}"
 
-        # Nullable CASE key + COUNT(DISTINCT) must fall back cleanly with 100% exact parity
+        # Nullable CASE key + COUNT(DISTINCT) produces 100% exact parity
         actual_nd = conn.execute(nullable_case_distinct_sql).fetchall()
         ok, reason = compare_query_results(
             actual_nd, oracle_nullable_distinct, nullable_case_distinct_sql, db_path=db_path
         )
         assert ok, f"Nullable CASE+DISTINCT mismatch: {reason}"
 
-        # Prepared statement execution & mode switch to duckdb
+        # Prepared statement execution on whole-query native GPU window plan
         prep_name, prep_sql = subtree_queries[0]
         conn.execute(f"PREPARE p_sub AS {prep_sql}")
         prep_status = conn.status()
@@ -990,24 +1026,32 @@ def test_gpu_subtree_pushdown_complex_analytical_sql(tmp_path, monkeypatch):
         exec_status = conn.status()
         assert exec_status["selected_engine"] == "tqex"
         assert exec_status["kernel_tier"] == "fused"
-        assert exec_status["operator_family"] == "subtree_grouped_fixed_multi_agg"
+        assert exec_status["operator_family"] == "window_tcr_native_gpu"
+        assert exec_status["cpu_fallback_executions"] == 0
 
-        # Fail-safe CPU fallback path inside PhysicalTqexSubtree produces identical results
+        # Mixed-mode leaf subtree pushdown on bounded-frame window query
+        ms_rows = conn.execute(mixed_subtree_sql).fetchall()
+        ok, reason = compare_query_results(ms_rows, oracle_mixed_subtree, mixed_subtree_sql)
+        assert ok, f"Mixed-mode subtree mismatch: {reason}"
+        ms_st = conn.status()
+        assert ms_st["selected_engine"] == "tqex", ms_st
+        assert ms_st["kernel_tier"] == "fused", ms_st
+        assert ms_st["operator_family"] == "subtree_grouped_fixed_multi_agg", ms_st
+        assert ms_st["cpu_fallback_executions"] == 0, ms_st
+
+        # Fail-safe CPU fallback path inside mixed-mode subtree produces identical results
         monkeypatch.setenv("TQEX_GPU_SUBTREE_FORCE_CPU_FALLBACK", "1")
-        for idx in (0, 2, 7):
-            cname, csql = subtree_queries[idx]
-            fb_rows = conn.execute(csql).fetchall()
-            ok, reason = compare_query_results(fb_rows, oracle_results[cname], csql)
-            assert ok, f"CPU fallback mismatch on [{cname}]: {reason}"
-            fb_st = conn.status()
-            assert fb_st["operator_family"] == "subtree_cpu_fallback", f"[{cname}] {fb_st}"
+        fb_rows = conn.execute(mixed_subtree_sql).fetchall()
+        ok, reason = compare_query_results(fb_rows, oracle_mixed_subtree, mixed_subtree_sql)
+        assert ok, f"CPU fallback mismatch on mixed_subtree: {reason}"
+        fb_st = conn.status()
+        assert fb_st["operator_family"] == "subtree_cpu_fallback", fb_st
         monkeypatch.delenv("TQEX_GPU_SUBTREE_FORCE_CPU_FALLBACK", raising=False)
 
-        # Kill-switch disables GPU subtree pushdown cleanly
+        # Kill-switch disables mixed-mode GPU subtree pushdown cleanly
         monkeypatch.setenv("TQEX_GPU_SUBTREE_PUSHDOWN", "0")
-        ks_name, ks_sql = subtree_queries[0]
-        ks_rows = conn.execute(ks_sql).fetchall()
-        ok, reason = compare_query_results(ks_rows, oracle_results[ks_name], ks_sql)
+        ks_rows = conn.execute(mixed_subtree_sql).fetchall()
+        ok, reason = compare_query_results(ks_rows, oracle_mixed_subtree, mixed_subtree_sql)
         assert ok, reason
         ks_st = conn.status()
         assert ks_st["selected_engine"] == "duckdb"
@@ -1036,5 +1080,6 @@ def test_gpu_subtree_pushdown_complex_analytical_sql(tmp_path, monkeypatch):
     cli_st = _parse_status_stderr(cli_res.stderr)
     assert cli_st["selected_engine"] == "tqex"
     assert cli_st["kernel_tier"] == "fused"
-    assert cli_st["operator_family"] == "subtree_grouped_fixed_multi_agg"
+    assert cli_st["operator_family"] == "window_tcr_native_gpu"
+    assert cli_st["cpu_fallback_executions"] == 0
 

@@ -10,6 +10,7 @@
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/hugeint.hpp"
+#include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
@@ -26,6 +27,7 @@
 #include "duckdb/planner/expression_iterator.hpp"
 
 #include <cstring>
+#include <limits>
 
 namespace duckdb {
 namespace tqex {
@@ -68,6 +70,37 @@ bool IsAnyIntOrDec(const LogicalType &t) {
     return IsSignedIntOrDec(t) || id == LogicalTypeId::UTINYINT ||
            id == LogicalTypeId::USMALLINT || id == LogicalTypeId::UINTEGER ||
            id == LogicalTypeId::UBIGINT;
+}
+
+bool IsFloatLogicalType(const LogicalType &t) {
+    const LogicalTypeId id = t.id();
+    return id == LogicalTypeId::FLOAT || id == LogicalTypeId::DOUBLE;
+}
+
+bool IsSignedInt64LogicalType(const LogicalType &t) {
+    const LogicalTypeId id = t.id();
+    return id == LogicalTypeId::TINYINT || id == LogicalTypeId::SMALLINT ||
+           id == LogicalTypeId::INTEGER || id == LogicalTypeId::BIGINT;
+}
+
+bool IsFixedInt64LogicalType(const LogicalType &t) {
+    const LogicalTypeId id = t.id();
+    return IsSignedInt64LogicalType(t) || id == LogicalTypeId::UTINYINT ||
+           id == LogicalTypeId::USMALLINT || id == LogicalTypeId::UINTEGER ||
+           id == LogicalTypeId::UBIGINT;
+}
+
+bool IsFixedScalar64LogicalType(const LogicalType &t) {
+    const LogicalTypeId id = t.id();
+    if (id == LogicalTypeId::BOOLEAN || IsFixedInt64LogicalType(t) ||
+        IsFloatLogicalType(t) || id == LogicalTypeId::DATE ||
+        id == LogicalTypeId::TIMESTAMP || id == LogicalTypeId::TIMESTAMP_TZ) {
+        return true;
+    }
+    if (id == LogicalTypeId::DECIMAL) {
+        return DecimalType::GetWidth(t) <= 18u;
+    }
+    return false;
 }
 
 bool IsNullConstExpr(const Expression &expr) {
@@ -122,6 +155,106 @@ bool TryExtractConstVarchar(const Expression &expr, bool &is_null,
     }
     is_null = c.value.IsNull();
     out_str = is_null ? std::string() : StringValue::Get(c.value);
+    return true;
+}
+
+bool TryExtractConstInterval(const Expression &expr, bool &is_null, interval_t &out_iv) {
+    out_iv.months = 0;
+    out_iv.days = 0;
+    out_iv.micros = 0;
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        const BoundCastExpression &cast = expr.Cast<BoundCastExpression>();
+        if (cast.try_cast || !cast.child ||
+            expr.return_type.id() != LogicalTypeId::INTERVAL) {
+            return false;
+        }
+        if (cast.child->return_type.id() == LogicalTypeId::INTERVAL) {
+            return TryExtractConstInterval(*cast.child, is_null, out_iv);
+        }
+        bool str_null = false;
+        std::string str_val;
+        if (TryExtractConstVarchar(*cast.child, str_null, str_val)) {
+            is_null = str_null;
+            if (is_null) {
+                return true;
+            }
+            return Interval::FromString(str_val, out_iv);
+        }
+        return false;
+    }
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+        expr.return_type.id() == LogicalTypeId::INTERVAL) {
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        if (fn.children.size() == 1 && fn.children[0]) {
+            const std::string lname = StringUtil::Lower(fn.function.name);
+            int64_t n = 0LL;
+            if (TryExtractConstInt64(*fn.children[0], n)) {
+                is_null = false;
+                const int64_t kMaxI32 = static_cast<int64_t>(std::numeric_limits<int32_t>::max());
+                const int64_t kMinI32 = static_cast<int64_t>(std::numeric_limits<int32_t>::min());
+                if (lname == "to_days" && n >= kMinI32 && n <= kMaxI32) {
+                    out_iv.days = static_cast<int32_t>(n);
+                    return true;
+                }
+                if (lname == "to_weeks" && n >= (kMinI32 / 7LL) && n <= (kMaxI32 / 7LL)) {
+                    out_iv.days = static_cast<int32_t>(n * 7LL);
+                    return true;
+                }
+                if (lname == "to_hours" &&
+                    n >= (std::numeric_limits<int64_t>::min() / Interval::MICROS_PER_HOUR) &&
+                    n <= (std::numeric_limits<int64_t>::max() / Interval::MICROS_PER_HOUR)) {
+                    out_iv.micros = n * Interval::MICROS_PER_HOUR;
+                    return true;
+                }
+                if (lname == "to_minutes" &&
+                    n >= (std::numeric_limits<int64_t>::min() / Interval::MICROS_PER_MINUTE) &&
+                    n <= (std::numeric_limits<int64_t>::max() / Interval::MICROS_PER_MINUTE)) {
+                    out_iv.micros = n * Interval::MICROS_PER_MINUTE;
+                    return true;
+                }
+                if (lname == "to_seconds" &&
+                    n >= (std::numeric_limits<int64_t>::min() / Interval::MICROS_PER_SEC) &&
+                    n <= (std::numeric_limits<int64_t>::max() / Interval::MICROS_PER_SEC)) {
+                    out_iv.micros = n * Interval::MICROS_PER_SEC;
+                    return true;
+                }
+                if (lname == "to_microseconds") {
+                    out_iv.micros = n;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    const BoundConstantExpression &c = expr.Cast<BoundConstantExpression>();
+    if (c.return_type.id() != LogicalTypeId::INTERVAL) {
+        return false;
+    }
+    is_null = c.value.IsNull();
+    if (!is_null) {
+        out_iv = IntervalValue::Get(c.value);
+    }
+    return true;
+}
+
+bool TryIntervalFixedMicros(const interval_t &iv, int64_t &out_micros) {
+    if (iv.months != 0) {
+        return false;
+    }
+    const int64_t kMaxSafeDays = 106751991LL;
+    const int64_t d64 = static_cast<int64_t>(iv.days);
+    if (d64 > kMaxSafeDays || d64 < -kMaxSafeDays) {
+        return false;
+    }
+    const int64_t day_us = d64 * Interval::MICROS_PER_DAY;
+    if ((iv.micros > 0 && day_us > (std::numeric_limits<int64_t>::max() - iv.micros)) ||
+        (iv.micros < 0 && day_us < (std::numeric_limits<int64_t>::min() - iv.micros))) {
+        return false;
+    }
+    out_micros = day_us + iv.micros;
     return true;
 }
 
@@ -210,13 +343,38 @@ int GetRegArity(const TqexExprInstr &ins) {
     case TQEX_EOP_DATE_TRUNC_MINUTE:
     case TQEX_EOP_DATE_TRUNC_HOUR:
     case TQEX_EOP_DATE_TRUNC_DAY:
+    case TQEX_EOP_DATE_TRUNC_WEEK:
+    case TQEX_EOP_DATE_TRUNC_MONTH:
+    case TQEX_EOP_DATE_TRUNC_QUARTER:
+    case TQEX_EOP_DATE_TRUNC_YEAR:
     case TQEX_EOP_EXTRACT_MINUTE:
+    case TQEX_EOP_EXTRACT_SECOND:
+    case TQEX_EOP_EXTRACT_HOUR:
+    case TQEX_EOP_EXTRACT_DAY:
+    case TQEX_EOP_EXTRACT_MONTH:
+    case TQEX_EOP_EXTRACT_QUARTER:
+    case TQEX_EOP_EXTRACT_DOW:
+    case TQEX_EOP_EXTRACT_DOY:
+    case TQEX_EOP_EXTRACT_WEEK:
+    case TQEX_EOP_EXTRACT_EPOCH:
+    case TQEX_EOP_TIMESTAMP_TO_DATE:
     case TQEX_EOP_REFERENCE:
     case TQEX_EOP_IS_NULL:
     case TQEX_EOP_IS_NOT_NULL:
     case TQEX_EOP_NEG:
     case TQEX_EOP_ABS:
+    case TQEX_EOP_FLOOR:
+    case TQEX_EOP_CEIL:
+    case TQEX_EOP_TRUNC:
+    case TQEX_EOP_SIGN:
+    case TQEX_EOP_SQRT:
+    case TQEX_EOP_LN:
+    case TQEX_EOP_LOG10:
+    case TQEX_EOP_EXP:
+    case TQEX_EOP_BIT_NOT:
         return 1;
+    case TQEX_EOP_ROUND:
+        return (ins.src1_reg != 0xFFu) ? 2 : 1;
     case TQEX_EOP_CASE_WHEN:
         return 3;
     case TQEX_EOP_STRING_SUBSTR:
@@ -531,18 +689,52 @@ public:
                              const std::string &lname, uint8_t &out_reg,
                              bool &handled) {
         handled = false;
-        if (lname == "~~" || lname == "!~~") {
+        if (lname == "~~" || lname == "!~~" || lname == "~~*" || lname == "!~~*") {
             handled = true;
             uint8_t col_idx = 0; bool is_null = false; std::string pat;
             if (!ResolveDirectStringConstBinary(fn, lname, col_idx, is_null, pat)) return false;
             if (is_null) return EmitNullConst(LogicalType::BOOLEAN, out_reg);
+            const bool is_neg = (lname == "!~~" || lname == "!~~*");
+            const bool is_ci = (lname == "~~*" || lname == "!~~*");
             LoweredStringOp op;
             int32_t pfail = 0; std::string perr;
-            if (!ExprProgramLowerer::ParseLikePattern(pat, lname == "!~~", false, op, pfail, perr)) {
+            if (!ExprProgramLowerer::ParseLikePattern(pat, is_neg, false, op, pfail, perr, is_ci)) {
                 return Fail(pfail, perr);
             }
             op.input_col_index = col_idx;
             return EmitStringOpRef(op, TQEX_TCR_BOOL, 0u, out_reg);
+        }
+
+        if ((lname == "like_escape" || lname == "not_like_escape" ||
+             lname == "ilike_escape" || lname == "not_ilike_escape") &&
+            fn.children.size() == 3 &&
+            fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR) {
+            bool pat_null = false, esc_null = false;
+            std::string pat, esc;
+            if (TryExtractConstVarchar(*fn.children[1], pat_null, pat) &&
+                TryExtractConstVarchar(*fn.children[2], esc_null, esc)) {
+                if (pat_null || esc_null) {
+                    handled = true;
+                    return EmitNullConst(LogicalType::BOOLEAN, out_reg);
+                }
+                const bool no_active_escape =
+                    esc.empty() || (esc.size() == 1u && pat.find(esc[0]) == std::string::npos);
+                if (no_active_escape && IsDirectColumnExpr(*fn.children[0])) {
+                    handled = true;
+                    uint8_t col_idx = 0;
+                    if (!FindOrAddInputColumn(*fn.children[0], col_idx)) return false;
+                    const bool is_neg = (lname == "not_like_escape" || lname == "not_ilike_escape");
+                    const bool is_ci = (lname == "ilike_escape" || lname == "not_ilike_escape");
+                    LoweredStringOp op;
+                    int32_t pfail = 0; std::string perr;
+                    if (!ExprProgramLowerer::ParseLikePattern(pat, is_neg, false, op, pfail, perr,
+                                                              is_ci)) {
+                        return Fail(pfail, perr);
+                    }
+                    op.input_col_index = col_idx;
+                    return EmitStringOpRef(op, TQEX_TCR_BOOL, 0u, out_reg);
+                }
+            }
         }
 
         if (lname == "prefix" || lname == "suffix" || lname == "contains") {
@@ -638,7 +830,6 @@ public:
                 op.input_col_index = col_idx;
                 op.has_capture_spec = true;
                 op.capture_spec = cap_spec;
-                op.is_default_url_capture = IsDefaultUrlCaptureSpec(cap_spec);
                 out.produces_varchar = true;
                 return EmitStringOpRef(op, TQEX_TCR_VARCHAR, 0u, out_reg);
             }
@@ -650,36 +841,275 @@ public:
                                const std::string &lname, uint8_t &out_reg,
                                bool &handled) {
         handled = false;
+
+        // Constant INTERVAL arithmetic (months == 0) with TIMESTAMP or DATE.
+        if ((lname == "+" || lname == "-") && fn.children.size() == 2 &&
+            fn.children[0] && fn.children[1]) {
+            const LogicalTypeId l_id = fn.children[0]->return_type.id();
+            const LogicalTypeId r_id = fn.children[1]->return_type.id();
+            const Expression *temporal_arg = nullptr;
+            const Expression *interval_arg = nullptr;
+            if ((l_id == LogicalTypeId::TIMESTAMP || l_id == LogicalTypeId::DATE) &&
+                r_id == LogicalTypeId::INTERVAL) {
+                temporal_arg = fn.children[0].get();
+                interval_arg = fn.children[1].get();
+            } else if (lname == "+" && l_id == LogicalTypeId::INTERVAL &&
+                       (r_id == LogicalTypeId::TIMESTAMP || r_id == LogicalTypeId::DATE)) {
+                temporal_arg = fn.children[1].get();
+                interval_arg = fn.children[0].get();
+            }
+            if (temporal_arg != nullptr && interval_arg != nullptr) {
+                const LogicalTypeId ret_id = fn.return_type.id();
+                if (ret_id != LogicalTypeId::TIMESTAMP && ret_id != LogicalTypeId::DATE) {
+                    return true;
+                }
+                bool iv_null = false;
+                interval_t iv;
+                if (!TryExtractConstInterval(*interval_arg, iv_null, iv)) {
+                    return true;
+                }
+                if (iv_null) {
+                    handled = true;
+                    return EmitNullConst(fn.return_type, out_reg);
+                }
+                int64_t total_micros = 0LL;
+                if (!TryIntervalFixedMicros(iv, total_micros)) {
+                    return true;
+                }
+                const TqexExprOp arith_op = (lname == "+") ? TQEX_EOP_ADD : TQEX_EOP_SUBTRACT;
+                const uint8_t ov_fl = static_cast<uint8_t>(TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+                if (ret_id == LogicalTypeId::DATE) {
+                    if (temporal_arg->return_type.id() != LogicalTypeId::DATE ||
+                        iv.micros != 0LL) {
+                        return true;
+                    }
+                    handled = true;
+                    uint8_t dreg = 0u, creg = 0u;
+                    if (!LowerNode(*temporal_arg, dreg) ||
+                        !EmitInstr(MakeInstr(TQEX_EOP_CONSTANT, TQEX_TCR_I32, 0u, 0u, 0u, 0u, 0u,
+                                             static_cast<int64_t>(iv.days), 0ULL),
+                                   creg)) {
+                        return false;
+                    }
+                    out.has_checked_overflow = true;
+                    return EmitInstr(MakeInstr(arith_op, TQEX_TCR_I32, dreg, creg, 0u, ov_fl),
+                                     out_reg);
+                }
+                handled = true;
+                uint8_t treg = 0u;
+                if (!LowerNode(*temporal_arg, treg)) {
+                    return false;
+                }
+                if (temporal_arg->return_type.id() == LogicalTypeId::DATE) {
+                    if (!EmitInstr(MakeInstr(TQEX_EOP_DATE_TRUNC_SECOND, TQEX_TCR_I64, treg, 0u,
+                                             0u, 0u, static_cast<uint8_t>(TQEX_TCR_I32)),
+                                   treg)) {
+                        return false;
+                    }
+                }
+                uint8_t creg = 0u;
+                if (!EmitInstr(MakeInstr(TQEX_EOP_CONSTANT, TQEX_TCR_I64, 0u, 0u, 0u, 0u, 0u,
+                                         total_micros, 0ULL),
+                               creg)) {
+                    return false;
+                }
+                out.has_checked_overflow = true;
+                return EmitInstr(MakeInstr(arith_op, TQEX_TCR_I64, treg, creg, 0u, ov_fl),
+                                 out_reg);
+            }
+        }
+
+        // Exact boundary-crossing date_diff / datediff for second/minute/hour/day.
+        if ((lname == "date_diff" || lname == "datediff") && fn.children.size() == 3 &&
+            fn.children[0] && fn.children[1] && fn.children[2]) {
+            bool unit_null = false;
+            std::string unit;
+            if (!TryExtractConstVarchar(*fn.children[0], unit_null, unit)) {
+                return true;
+            }
+            if (fn.return_type.id() != LogicalTypeId::BIGINT) {
+                return true;
+            }
+            const LogicalTypeId sid1 = fn.children[1]->return_type.id();
+            const LogicalTypeId sid2 = fn.children[2]->return_type.id();
+            if (sid1 != sid2 ||
+                (sid1 != LogicalTypeId::TIMESTAMP && sid1 != LogicalTypeId::DATE)) {
+                return true;
+            }
+            if (unit_null) {
+                handled = true;
+                return EmitNullConst(LogicalType::BIGINT, out_reg);
+            }
+            const std::string lu = StringUtil::Lower(unit);
+            TqexExprOp trunc_op = TQEX_EOP_DATE_TRUNC_DAY;
+            int64_t ts_div = 0LL;
+            int64_t date_mul = 1LL;
+            if (lu == "day" || lu == "days") {
+                trunc_op = TQEX_EOP_DATE_TRUNC_DAY;
+                ts_div = 0LL;
+                date_mul = 1LL;
+            } else if (lu == "hour" || lu == "hours") {
+                trunc_op = TQEX_EOP_DATE_TRUNC_HOUR;
+                ts_div = 3600000000LL;
+                date_mul = 24LL;
+            } else if (lu == "minute" || lu == "minutes") {
+                trunc_op = TQEX_EOP_DATE_TRUNC_MINUTE;
+                ts_div = 60000000LL;
+                date_mul = 1440LL;
+            } else if (lu == "second" || lu == "seconds") {
+                trunc_op = TQEX_EOP_DATE_TRUNC_SECOND;
+                ts_div = 1000000LL;
+                date_mul = 86400LL;
+            } else {
+                return true;
+            }
+            handled = true;
+            uint8_t r1 = 0u, r2 = 0u;
+            if (!LowerNode(*fn.children[1], r1) || !LowerNode(*fn.children[2], r2)) {
+                return false;
+            }
+            const uint8_t ov_fl = static_cast<uint8_t>(TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+            out.has_checked_overflow = true;
+            if (sid1 == LogicalTypeId::DATE) {
+                uint8_t d1 = 0u, d2 = 0u, diff = 0u;
+                if (!EmitInstr(MakeInstr(TQEX_EOP_CAST, TQEX_TCR_I64, r1, 0u, 0u, 0u,
+                                         static_cast<uint8_t>(TQEX_TCR_I32)),
+                               d1) ||
+                    !EmitInstr(MakeInstr(TQEX_EOP_CAST, TQEX_TCR_I64, r2, 0u, 0u, 0u,
+                                         static_cast<uint8_t>(TQEX_TCR_I32)),
+                               d2) ||
+                    !EmitInstr(MakeInstr(TQEX_EOP_SUBTRACT, TQEX_TCR_I64, d2, d1, 0u, ov_fl),
+                               diff)) {
+                    return false;
+                }
+                if (date_mul == 1LL) {
+                    out_reg = diff;
+                    return true;
+                }
+                uint8_t mul_c = 0u;
+                if (!EmitInstr(MakeInstr(TQEX_EOP_CONSTANT, TQEX_TCR_I64, 0u, 0u, 0u, 0u, 0u,
+                                         date_mul, 0ULL),
+                               mul_c)) {
+                    return false;
+                }
+                return EmitInstr(
+                    MakeInstr(TQEX_EOP_MULTIPLY, TQEX_TCR_I64, diff, mul_c, 0u, ov_fl), out_reg);
+            }
+            if (trunc_op == TQEX_EOP_DATE_TRUNC_DAY) {
+                uint8_t d1 = 0u, d2 = 0u;
+                if (!EmitInstr(MakeInstr(TQEX_EOP_DATE_TRUNC_DAY, TQEX_TCR_I64, r1, 0u, 0u, 0u,
+                                         static_cast<uint8_t>(TQEX_TCR_I64)),
+                               d1) ||
+                    !EmitInstr(MakeInstr(TQEX_EOP_DATE_TRUNC_DAY, TQEX_TCR_I64, r2, 0u, 0u, 0u,
+                                         static_cast<uint8_t>(TQEX_TCR_I64)),
+                               d2)) {
+                    return false;
+                }
+                return EmitInstr(MakeInstr(TQEX_EOP_SUBTRACT, TQEX_TCR_I64, d2, d1, 0u, ov_fl),
+                                 out_reg);
+            }
+            uint8_t t1 = 0u, t2 = 0u, div_c = 0u, q1 = 0u, q2 = 0u;
+            if (!EmitInstr(MakeInstr(trunc_op, TQEX_TCR_I64, r1, 0u, 0u, 0u,
+                                     static_cast<uint8_t>(TQEX_TCR_I64)),
+                           t1) ||
+                !EmitInstr(MakeInstr(trunc_op, TQEX_TCR_I64, r2, 0u, 0u, 0u,
+                                     static_cast<uint8_t>(TQEX_TCR_I64)),
+                           t2) ||
+                !EmitInstr(MakeInstr(TQEX_EOP_CONSTANT, TQEX_TCR_I64, 0u, 0u, 0u, 0u, 0u, ts_div,
+                                     0ULL),
+                           div_c) ||
+                !EmitInstr(MakeInstr(TQEX_EOP_INT_DIV, TQEX_TCR_I64, t1, div_c, 0u, ov_fl), q1) ||
+                !EmitInstr(MakeInstr(TQEX_EOP_INT_DIV, TQEX_TCR_I64, t2, div_c, 0u, ov_fl), q2)) {
+                return false;
+            }
+            return EmitInstr(MakeInstr(TQEX_EOP_SUBTRACT, TQEX_TCR_I64, q2, q1, 0u, ov_fl),
+                             out_reg);
+        }
+
         const Expression *arg = nullptr;
         TqexExprOp op = TQEX_EOP_EXTRACT_YEAR;
         bool is_date_trunc = false;
-        if (lname == "year" && fn.children.size() == 1) {
-            handled = true; arg = fn.children[0].get(); op = TQEX_EOP_EXTRACT_YEAR;
-        } else if (lname == "minute" && fn.children.size() == 1) {
-            handled = true; arg = fn.children[0].get(); op = TQEX_EOP_EXTRACT_MINUTE;
-        } else if ((lname == "date_part" || lname == "extract" ||
+        if (fn.children.size() == 1) {
+            if (lname == "year") {
+                handled = true; arg = fn.children[0].get(); op = TQEX_EOP_EXTRACT_YEAR;
+            } else if (lname == "quarter") {
+                handled = true; arg = fn.children[0].get(); op = TQEX_EOP_EXTRACT_QUARTER;
+            } else if (lname == "month") {
+                handled = true; arg = fn.children[0].get(); op = TQEX_EOP_EXTRACT_MONTH;
+            } else if (lname == "day" || lname == "dayofmonth") {
+                handled = true; arg = fn.children[0].get(); op = TQEX_EOP_EXTRACT_DAY;
+            } else if (lname == "hour") {
+                handled = true; arg = fn.children[0].get(); op = TQEX_EOP_EXTRACT_HOUR;
+            } else if (lname == "minute") {
+                handled = true; arg = fn.children[0].get(); op = TQEX_EOP_EXTRACT_MINUTE;
+            } else if (lname == "second") {
+                handled = true; arg = fn.children[0].get(); op = TQEX_EOP_EXTRACT_SECOND;
+            } else if (lname == "dow" || lname == "dayofweek" || lname == "weekday") {
+                handled = true; arg = fn.children[0].get(); op = TQEX_EOP_EXTRACT_DOW;
+            } else if (lname == "doy" || lname == "dayofyear") {
+                handled = true; arg = fn.children[0].get(); op = TQEX_EOP_EXTRACT_DOY;
+            } else if (lname == "week" || lname == "weekofyear") {
+                handled = true; arg = fn.children[0].get(); op = TQEX_EOP_EXTRACT_WEEK;
+            } else if (lname == "epoch") {
+                handled = true; arg = fn.children[0].get(); op = TQEX_EOP_EXTRACT_EPOCH;
+            }
+        } else if ((lname == "date_part" || lname == "datepart" || lname == "extract" ||
                     lname == "date_trunc" || lname == "datetrunc") &&
                    fn.children.size() == 2) {
             bool unit_null = false; std::string unit;
             if (!TryExtractConstVarchar(*fn.children[0], unit_null, unit) || unit_null) return true;
             const std::string lu = StringUtil::Lower(unit);
             const bool is_trunc = (lname == "date_trunc" || lname == "datetrunc");
-            if (!is_trunc && (lu == "year" || lu == "years")) {
-                handled = true; arg = fn.children[1].get(); op = TQEX_EOP_EXTRACT_YEAR;
-            } else if (!is_trunc && (lu == "minute" || lu == "minutes")) {
-                handled = true; arg = fn.children[1].get(); op = TQEX_EOP_EXTRACT_MINUTE;
-            } else if (is_trunc && (lu == "second" || lu == "seconds")) {
-                handled = true; is_date_trunc = true; arg = fn.children[1].get();
-                op = TQEX_EOP_DATE_TRUNC_SECOND;
-            } else if (is_trunc && (lu == "minute" || lu == "minutes")) {
-                handled = true; is_date_trunc = true; arg = fn.children[1].get();
-                op = TQEX_EOP_DATE_TRUNC_MINUTE;
-            } else if (is_trunc && (lu == "hour" || lu == "hours")) {
-                handled = true; is_date_trunc = true; arg = fn.children[1].get();
-                op = TQEX_EOP_DATE_TRUNC_HOUR;
-            } else if (is_trunc && (lu == "day" || lu == "days")) {
-                handled = true; is_date_trunc = true; arg = fn.children[1].get();
-                op = TQEX_EOP_DATE_TRUNC_DAY;
+            if (!is_trunc) {
+                if (lu == "year" || lu == "years") {
+                    handled = true; arg = fn.children[1].get(); op = TQEX_EOP_EXTRACT_YEAR;
+                } else if (lu == "quarter" || lu == "quarters") {
+                    handled = true; arg = fn.children[1].get(); op = TQEX_EOP_EXTRACT_QUARTER;
+                } else if (lu == "month" || lu == "months") {
+                    handled = true; arg = fn.children[1].get(); op = TQEX_EOP_EXTRACT_MONTH;
+                } else if (lu == "day" || lu == "days" || lu == "dayofmonth") {
+                    handled = true; arg = fn.children[1].get(); op = TQEX_EOP_EXTRACT_DAY;
+                } else if (lu == "hour" || lu == "hours") {
+                    handled = true; arg = fn.children[1].get(); op = TQEX_EOP_EXTRACT_HOUR;
+                } else if (lu == "minute" || lu == "minutes") {
+                    handled = true; arg = fn.children[1].get(); op = TQEX_EOP_EXTRACT_MINUTE;
+                } else if (lu == "second" || lu == "seconds") {
+                    handled = true; arg = fn.children[1].get(); op = TQEX_EOP_EXTRACT_SECOND;
+                } else if (lu == "dow" || lu == "dayofweek") {
+                    handled = true; arg = fn.children[1].get(); op = TQEX_EOP_EXTRACT_DOW;
+                } else if (lu == "doy" || lu == "dayofyear") {
+                    handled = true; arg = fn.children[1].get(); op = TQEX_EOP_EXTRACT_DOY;
+                } else if (lu == "week" || lu == "weeks") {
+                    handled = true; arg = fn.children[1].get(); op = TQEX_EOP_EXTRACT_WEEK;
+                } else if (lu == "epoch") {
+                    handled = true; arg = fn.children[1].get(); op = TQEX_EOP_EXTRACT_EPOCH;
+                }
+            } else {
+                if (lu == "second" || lu == "seconds") {
+                    handled = true; is_date_trunc = true; arg = fn.children[1].get();
+                    op = TQEX_EOP_DATE_TRUNC_SECOND;
+                } else if (lu == "minute" || lu == "minutes") {
+                    handled = true; is_date_trunc = true; arg = fn.children[1].get();
+                    op = TQEX_EOP_DATE_TRUNC_MINUTE;
+                } else if (lu == "hour" || lu == "hours") {
+                    handled = true; is_date_trunc = true; arg = fn.children[1].get();
+                    op = TQEX_EOP_DATE_TRUNC_HOUR;
+                } else if (lu == "day" || lu == "days") {
+                    handled = true; is_date_trunc = true; arg = fn.children[1].get();
+                    op = TQEX_EOP_DATE_TRUNC_DAY;
+                } else if (lu == "week" || lu == "weeks") {
+                    handled = true; is_date_trunc = true; arg = fn.children[1].get();
+                    op = TQEX_EOP_DATE_TRUNC_WEEK;
+                } else if (lu == "month" || lu == "months") {
+                    handled = true; is_date_trunc = true; arg = fn.children[1].get();
+                    op = TQEX_EOP_DATE_TRUNC_MONTH;
+                } else if (lu == "quarter" || lu == "quarters") {
+                    handled = true; is_date_trunc = true; arg = fn.children[1].get();
+                    op = TQEX_EOP_DATE_TRUNC_QUARTER;
+                } else if (lu == "year" || lu == "years") {
+                    handled = true; is_date_trunc = true; arg = fn.children[1].get();
+                    op = TQEX_EOP_DATE_TRUNC_YEAR;
+                }
             }
         }
         if (!handled) return true;
@@ -688,14 +1118,25 @@ public:
         const LogicalTypeId rid = fn.return_type.id();
         bool ok = false;
         if (is_date_trunc) {
-            ok = (sid == LogicalTypeId::TIMESTAMP) &&
-                 ((op == TQEX_EOP_DATE_TRUNC_DAY) ? (rid == LogicalTypeId::DATE)
-                                                  : (rid == LogicalTypeId::TIMESTAMP));
-        } else if (op == TQEX_EOP_EXTRACT_YEAR) {
+            if (op == TQEX_EOP_DATE_TRUNC_SECOND || op == TQEX_EOP_DATE_TRUNC_MINUTE ||
+                op == TQEX_EOP_DATE_TRUNC_HOUR) {
+                ok = (sid == LogicalTypeId::TIMESTAMP || sid == LogicalTypeId::DATE) &&
+                     (rid == LogicalTypeId::TIMESTAMP);
+            } else if (op == TQEX_EOP_DATE_TRUNC_DAY) {
+                ok = (sid == LogicalTypeId::TIMESTAMP || sid == LogicalTypeId::DATE) &&
+                     (rid == LogicalTypeId::DATE);
+            } else {
+                ok = (sid == LogicalTypeId::TIMESTAMP || sid == LogicalTypeId::DATE) &&
+                     (rid == LogicalTypeId::DATE || rid == LogicalTypeId::TIMESTAMP);
+            }
+        } else if (op == TQEX_EOP_EXTRACT_EPOCH) {
             ok = (sid == LogicalTypeId::DATE || sid == LogicalTypeId::TIMESTAMP ||
-                  sid == LogicalTypeId::TIMESTAMP_TZ);
+                  sid == LogicalTypeId::TIMESTAMP_TZ) &&
+                 (rid == LogicalTypeId::DOUBLE || rid == LogicalTypeId::FLOAT);
         } else {
-            ok = (sid == LogicalTypeId::TIMESTAMP || sid == LogicalTypeId::TIMESTAMP_TZ);
+            ok = (sid == LogicalTypeId::DATE || sid == LogicalTypeId::TIMESTAMP ||
+                  sid == LogicalTypeId::TIMESTAMP_TZ) &&
+                 (rid == LogicalTypeId::BIGINT || rid == LogicalTypeId::INTEGER);
         }
         if (!ok) {
             return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
@@ -708,12 +1149,126 @@ public:
         uint8_t dw = 0, ds = 0;
         ExprProgramLowerer::TryMapLogicalTypeToTcrDType(arg->return_type, src_dt, dw, ds);
         if (is_date_trunc) {
-            dst_dt = (op == TQEX_EOP_DATE_TRUNC_DAY) ? TQEX_TCR_I32 : TQEX_TCR_I64;
+            dst_dt = (rid == LogicalTypeId::DATE) ? TQEX_TCR_I32 : TQEX_TCR_I64;
         } else {
             ExprProgramLowerer::TryMapLogicalTypeToTcrDType(fn.return_type, dst_dt, dw, ds);
         }
         return EmitInstr(
             MakeInstr(op, dst_dt, creg, 0u, 0u, 0u, static_cast<uint8_t>(src_dt)), out_reg);
+    }
+
+    bool LowerCompressedMaterializationIntegralFunction(const BoundFunctionExpression &fn,
+                                                        const std::string &lname,
+                                                        uint8_t &out_reg, bool &handled) {
+        handled = false;
+        const bool is_compress =
+            (lname == "__internal_compress_integral_utinyint" ||
+             lname == "__internal_compress_integral_usmallint" ||
+             lname == "__internal_compress_integral_uinteger" ||
+             lname == "__internal_compress_integral_ubigint");
+        const bool is_decompress =
+            !is_compress &&
+            (lname == "__internal_decompress_integral_smallint" ||
+             lname == "__internal_decompress_integral_integer" ||
+             lname == "__internal_decompress_integral_bigint" ||
+             lname == "__internal_decompress_integral_hugeint" ||
+             lname == "__internal_decompress_integral_usmallint" ||
+             lname == "__internal_decompress_integral_uinteger" ||
+             lname == "__internal_decompress_integral_ubigint");
+        if (!is_compress && !is_decompress) {
+            return true;
+        }
+        handled = true;
+
+        if (fn.children.size() != 2 || !fn.children[0] || !fn.children[1]) {
+            return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
+                        lname + " requires 2 arguments");
+        }
+
+        TqexTcrDType dst_dt = TQEX_TCR_I64;
+        uint8_t dst_w = 0, dst_s = 0;
+        if (!MapTypeOrFail(fn.return_type, dst_dt, dst_w, dst_s, "compressed integral return")) {
+            return false;
+        }
+        TqexTcrDType src_dt = TQEX_TCR_I64;
+        uint8_t src_w = 0, src_s = 0;
+        if (!MapTypeOrFail(fn.children[0]->return_type, src_dt, src_w, src_s,
+                           "compressed integral input")) {
+            return false;
+        }
+
+        if (is_compress) {
+            const LogicalType &in_type = fn.children[0]->return_type;
+            const LogicalType &min_type = fn.children[1]->return_type;
+            const LogicalType &ret_type = fn.return_type;
+            const bool ret_matches =
+                (lname == "__internal_compress_integral_utinyint" &&
+                 ret_type.id() == LogicalTypeId::UTINYINT && dst_dt == TQEX_TCR_U8) ||
+                (lname == "__internal_compress_integral_usmallint" &&
+                 ret_type.id() == LogicalTypeId::USMALLINT && dst_dt == TQEX_TCR_U16) ||
+                (lname == "__internal_compress_integral_uinteger" &&
+                 ret_type.id() == LogicalTypeId::UINTEGER && dst_dt == TQEX_TCR_U32) ||
+                (lname == "__internal_compress_integral_ubigint" &&
+                 ret_type.id() == LogicalTypeId::UBIGINT && dst_dt == TQEX_TCR_U64);
+            if (!ret_matches || !in_type.IsIntegral() || in_type != min_type ||
+                GetTypeIdSize(ret_type.InternalType()) >= GetTypeIdSize(in_type.InternalType())) {
+                return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
+                            lname + " type signature mismatch: (" + in_type.ToString() + ", " +
+                                min_type.ToString() + ") -> " + ret_type.ToString());
+            }
+            uint8_t lreg = 0, rreg = 0, sub_reg = 0;
+            if (!LowerNode(*fn.children[0], lreg) || !LowerNode(*fn.children[1], rreg)) {
+                return false;
+            }
+            if (!EmitInstr(MakeInstr(TQEX_EOP_SUBTRACT, src_dt, lreg, rreg, 0u, 0u, 0u, 0LL, 0ULL),
+                           sub_reg)) {
+                return false;
+            }
+            return EmitInstr(MakeInstr(TQEX_EOP_CAST, dst_dt, sub_reg, 0u, 0u, 0u,
+                                       static_cast<uint8_t>(src_dt), 0LL, 0ULL),
+                             out_reg);
+        }
+
+        const LogicalType &comp_type = fn.children[0]->return_type;
+        const LogicalType &min_type = fn.children[1]->return_type;
+        const LogicalType &ret_type = fn.return_type;
+        const bool comp_is_unsigned =
+            (comp_type.id() == LogicalTypeId::UTINYINT && src_dt == TQEX_TCR_U8) ||
+            (comp_type.id() == LogicalTypeId::USMALLINT && src_dt == TQEX_TCR_U16) ||
+            (comp_type.id() == LogicalTypeId::UINTEGER && src_dt == TQEX_TCR_U32) ||
+            (comp_type.id() == LogicalTypeId::UBIGINT && src_dt == TQEX_TCR_U64);
+        const bool ret_matches =
+            (lname == "__internal_decompress_integral_smallint" &&
+             ret_type.id() == LogicalTypeId::SMALLINT) ||
+            (lname == "__internal_decompress_integral_integer" &&
+             ret_type.id() == LogicalTypeId::INTEGER) ||
+            (lname == "__internal_decompress_integral_bigint" &&
+             ret_type.id() == LogicalTypeId::BIGINT) ||
+            (lname == "__internal_decompress_integral_hugeint" &&
+             ret_type.id() == LogicalTypeId::HUGEINT) ||
+            (lname == "__internal_decompress_integral_usmallint" &&
+             ret_type.id() == LogicalTypeId::USMALLINT) ||
+            (lname == "__internal_decompress_integral_uinteger" &&
+             ret_type.id() == LogicalTypeId::UINTEGER) ||
+            (lname == "__internal_decompress_integral_ubigint" &&
+             ret_type.id() == LogicalTypeId::UBIGINT);
+        if (!comp_is_unsigned || !ret_matches || min_type != ret_type ||
+            GetTypeIdSize(comp_type.InternalType()) >= GetTypeIdSize(ret_type.InternalType())) {
+            return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
+                        lname + " type signature mismatch: (" + comp_type.ToString() + ", " +
+                            min_type.ToString() + ") -> " + ret_type.ToString());
+        }
+        uint8_t creg = 0, mreg = 0, wide_reg = 0;
+        if (!LowerNode(*fn.children[0], creg) || !LowerNode(*fn.children[1], mreg)) {
+            return false;
+        }
+        if (!EmitInstr(MakeInstr(TQEX_EOP_CAST, dst_dt, creg, 0u, 0u, 0u,
+                                 static_cast<uint8_t>(src_dt), 0LL, 0ULL),
+                       wide_reg)) {
+            return false;
+        }
+        return EmitInstr(MakeInstr(TQEX_EOP_ADD, dst_dt, wide_reg, mreg, 0u, 0u, 0u, 0LL, 0ULL),
+                         out_reg);
     }
 
     bool LowerFunction(const BoundFunctionExpression &fn, uint8_t &out_reg) {
@@ -722,6 +1277,10 @@ public:
         if (!LowerStringFunction(fn, lname, out_reg, handled)) return false;
         if (handled) return true;
         if (!LowerTemporalFunction(fn, lname, out_reg, handled)) return false;
+        if (handled) return true;
+        if (!LowerCompressedMaterializationIntegralFunction(fn, lname, out_reg, handled)) {
+            return false;
+        }
         if (handled) return true;
 
         TqexTcrDType dst_dt = TQEX_TCR_I64;
@@ -741,7 +1300,186 @@ public:
                 out_reg);
         }
 
+        // Unary math & bitwise NOT functions.
+        if (fn.children.size() == 1 && fn.children[0]) {
+            const LogicalType &c0_t = fn.children[0]->return_type;
+            if ((lname == "floor" || lname == "ceil" || lname == "ceiling") &&
+                IsFloatLogicalType(fn.return_type) && c0_t == fn.return_type) {
+                uint8_t sreg = 0u;
+                if (!LowerNode(*fn.children[0], sreg)) return false;
+                const TqexExprOp mop = (lname == "floor") ? TQEX_EOP_FLOOR : TQEX_EOP_CEIL;
+                return EmitInstr(MakeInstr(mop, dst_dt, sreg), out_reg);
+            }
+            if (lname == "trunc" &&
+                (IsFloatLogicalType(fn.return_type) || IsFixedInt64LogicalType(fn.return_type)) &&
+                c0_t == fn.return_type) {
+                uint8_t sreg = 0u;
+                if (!LowerNode(*fn.children[0], sreg)) return false;
+                return EmitInstr(MakeInstr(TQEX_EOP_TRUNC, dst_dt, sreg), out_reg);
+            }
+            if (lname == "round" &&
+                (IsFloatLogicalType(fn.return_type) || IsSignedInt64LogicalType(fn.return_type)) &&
+                c0_t == fn.return_type) {
+                uint8_t sreg = 0u;
+                if (!LowerNode(*fn.children[0], sreg)) return false;
+                return EmitInstr(
+                    MakeInstr(TQEX_EOP_ROUND, dst_dt, sreg, 0xFFu, 0u, 0u, 0u, 0LL, 0ULL),
+                    out_reg);
+            }
+            if (lname == "sign" && fn.return_type.id() == LogicalTypeId::TINYINT &&
+                (IsFloatLogicalType(c0_t) || IsFixedInt64LogicalType(c0_t))) {
+                uint8_t sreg = 0u;
+                if (!LowerNode(*fn.children[0], sreg)) return false;
+                return EmitInstr(MakeInstr(TQEX_EOP_SIGN, dst_dt, sreg), out_reg);
+            }
+            if ((lname == "sqrt" || lname == "ln" || lname == "log10" || lname == "log" ||
+                 lname == "exp") &&
+                IsFloatLogicalType(fn.return_type) && c0_t == fn.return_type) {
+                uint8_t sreg = 0u;
+                if (!LowerNode(*fn.children[0], sreg)) return false;
+                TqexExprOp mop = TQEX_EOP_EXP;
+                bool domain_checked = false;
+                if (lname == "sqrt") {
+                    mop = TQEX_EOP_SQRT; domain_checked = true;
+                } else if (lname == "ln") {
+                    mop = TQEX_EOP_LN; domain_checked = true;
+                } else if (lname == "log10" || lname == "log") {
+                    mop = TQEX_EOP_LOG10; domain_checked = true;
+                }
+                const uint8_t fl = domain_checked
+                                       ? static_cast<uint8_t>(TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW)
+                                       : 0u;
+                if (domain_checked) out.has_checked_overflow = true;
+                return EmitInstr(MakeInstr(mop, dst_dt, sreg, 0u, 0u, fl), out_reg);
+            }
+            if (lname == "~" && IsFixedInt64LogicalType(fn.return_type) &&
+                c0_t == fn.return_type) {
+                uint8_t sreg = 0u;
+                if (!LowerNode(*fn.children[0], sreg)) return false;
+                return EmitInstr(MakeInstr(TQEX_EOP_BIT_NOT, dst_dt, sreg), out_reg);
+            }
+        }
+
+        // 2-arg round(x, digits) with constant immediate or dynamic register digits.
+        if (lname == "round" && fn.children.size() == 2 && fn.children[0] && fn.children[1] &&
+            (IsFloatLogicalType(fn.return_type) || IsSignedInt64LogicalType(fn.return_type)) &&
+            fn.children[0]->return_type == fn.return_type) {
+            if (IsNullConstExpr(*fn.children[1])) {
+                return EmitNullConst(fn.return_type, out_reg);
+            }
+            int64_t const_digits = 0LL;
+            if (TryExtractConstInt64(*fn.children[1], const_digits)) {
+                uint8_t sreg = 0u;
+                if (!LowerNode(*fn.children[0], sreg)) return false;
+                return EmitInstr(MakeInstr(TQEX_EOP_ROUND, dst_dt, sreg, 0xFFu, 0u, 0u, 0u,
+                                           const_digits, 0ULL),
+                                 out_reg);
+            }
+            if (IsFixedInt64LogicalType(fn.children[1]->return_type)) {
+                uint8_t sreg = 0u, dreg = 0u;
+                if (!LowerNode(*fn.children[0], sreg) || !LowerNode(*fn.children[1], dreg)) {
+                    return false;
+                }
+                return EmitInstr(MakeInstr(TQEX_EOP_ROUND, dst_dt, sreg, dreg), out_reg);
+            }
+        }
+
+        // Variadic null-skipping GREATEST / LEAST over fixed 64-bit scalar types.
+        if ((lname == "greatest" || lname == "least") && !fn.children.empty() &&
+            IsFixedScalar64LogicalType(fn.return_type)) {
+            bool all_compat = true;
+            for (size_t i = 0; i < fn.children.size(); ++i) {
+                if (!fn.children[i]) {
+                    all_compat = false;
+                    break;
+                }
+                const LogicalType &ct = fn.children[i]->return_type;
+                if (ct.id() == LogicalTypeId::SQLNULL) {
+                    continue;
+                }
+                if (!IsFixedScalar64LogicalType(ct)) {
+                    all_compat = false;
+                    break;
+                }
+                TqexTcrDType cdt = TQEX_TCR_I64;
+                uint8_t cw = 0u, cs = 0u;
+                if (!ExprProgramLowerer::TryMapLogicalTypeToTcrDType(ct, cdt, cw, cs) ||
+                    cdt != dst_dt ||
+                    (fn.return_type.id() == LogicalTypeId::DECIMAL &&
+                     (ct.id() != LogicalTypeId::DECIMAL || cs != dec_s))) {
+                    all_compat = false;
+                    break;
+                }
+            }
+            if (all_compat) {
+                uint8_t cur_r = 0u;
+                if (fn.children[0]->return_type.id() == LogicalTypeId::SQLNULL) {
+                    if (!EmitNullConst(fn.return_type, cur_r)) return false;
+                } else {
+                    if (!LowerNode(*fn.children[0], cur_r)) return false;
+                }
+                const TqexExprOp ext_op =
+                    (lname == "greatest") ? TQEX_EOP_GREATEST : TQEX_EOP_LEAST;
+                for (size_t i = 1; i < fn.children.size(); ++i) {
+                    uint8_t rr = 0u;
+                    if (fn.children[i]->return_type.id() == LogicalTypeId::SQLNULL) {
+                        if (!EmitNullConst(fn.return_type, rr)) return false;
+                    } else {
+                        if (!LowerNode(*fn.children[i], rr)) return false;
+                    }
+                    if (!EmitInstr(MakeInstr(ext_op, dst_dt, cur_r, rr, 0u, 0u, dec_w, 0LL, dec_s),
+                                   cur_r)) {
+                        return false;
+                    }
+                }
+                out_reg = cur_r;
+                return true;
+            }
+        }
+
         if (fn.children.size() == 2) {
+            // Power operator & aliases: pow, power, **, ^.
+            if ((lname == "pow" || lname == "power" || lname == "**" || lname == "^") &&
+                IsFloatLogicalType(fn.return_type) &&
+                fn.children[0]->return_type == fn.return_type &&
+                fn.children[1]->return_type == fn.return_type) {
+                uint8_t lreg = 0u, rreg = 0u;
+                if (!LowerNode(*fn.children[0], lreg) || !LowerNode(*fn.children[1], rreg)) {
+                    return false;
+                }
+                return EmitInstr(MakeInstr(TQEX_EOP_POW, dst_dt, lreg, rreg), out_reg);
+            }
+
+            // Binary bitwise ops over fixed integer types (I8..I64, U8..U64).
+            if ((lname == "&" || lname == "|" || lname == "xor" || lname == "#" ||
+                 lname == "<<" || lname == ">>") &&
+                IsFixedInt64LogicalType(fn.return_type) &&
+                fn.children[0]->return_type == fn.return_type &&
+                fn.children[1]->return_type == fn.return_type) {
+                uint8_t lreg = 0u, rreg = 0u;
+                if (!LowerNode(*fn.children[0], lreg) || !LowerNode(*fn.children[1], rreg)) {
+                    return false;
+                }
+                TqexExprOp bop = TQEX_EOP_BIT_AND;
+                bool checked = false;
+                if (lname == "&") {
+                    bop = TQEX_EOP_BIT_AND;
+                } else if (lname == "|") {
+                    bop = TQEX_EOP_BIT_OR;
+                } else if (lname == "xor" || lname == "#") {
+                    bop = TQEX_EOP_BIT_XOR;
+                } else if (lname == "<<") {
+                    bop = TQEX_EOP_BIT_SHL;
+                    checked = true;
+                } else {
+                    bop = TQEX_EOP_BIT_SHR;
+                }
+                const uint8_t fl =
+                    checked ? static_cast<uint8_t>(TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW) : 0u;
+                if (checked) out.has_checked_overflow = true;
+                return EmitInstr(MakeInstr(bop, dst_dt, lreg, rreg, 0u, fl), out_reg);
+            }
+
             TqexExprOp op = TQEX_EOP_ADD;
             bool matched = false, checked = false;
             if (fn.return_type.id() == LogicalTypeId::DECIMAL) {
@@ -872,6 +1610,77 @@ public:
             return EmitInstr(
                 MakeInstr(TQEX_EOP_NULLIF, dst_dt, lr, rr, 0u, 0u, dec_w, 0LL, dec_s), out_reg);
         }
+        // Lower small IN / NOT IN (<= 8 RHS items) directly into fused OR/AND comparisons
+        // inside a single E3/E4 program, preserving exact SQL 3-valued NULL semantics.
+        if ((et == ExpressionType::COMPARE_IN || et == ExpressionType::COMPARE_NOT_IN) &&
+            op_expr.children.size() >= 2 && op_expr.children.size() <= 9) {
+            const LogicalType &lhs_type = op_expr.children[0]->return_type;
+            if (lhs_type.id() != LogicalTypeId::VARCHAR &&
+                lhs_type.id() != LogicalTypeId::SQLNULL) {
+                TqexTcrDType lhs_dt = TQEX_TCR_I64;
+                uint8_t lw = 0, ls = 0;
+                if (ExprProgramLowerer::TryMapLogicalTypeToTcrDType(lhs_type, lhs_dt, lw, ls)) {
+                    bool all_compat = true;
+                    for (size_t i = 1; i < op_expr.children.size(); ++i) {
+                        if (!op_expr.children[i]) {
+                            all_compat = false;
+                            break;
+                        }
+                        const LogicalType &rt = op_expr.children[i]->return_type;
+                        if (rt.id() == LogicalTypeId::SQLNULL) {
+                            continue;
+                        }
+                        if (rt.id() == LogicalTypeId::VARCHAR) {
+                            all_compat = false;
+                            break;
+                        }
+                        TqexTcrDType rdt = TQEX_TCR_I64;
+                        uint8_t rw = 0, rs = 0;
+                        if (!ExprProgramLowerer::TryMapLogicalTypeToTcrDType(rt, rdt, rw, rs) ||
+                            rdt != lhs_dt) {
+                            all_compat = false;
+                            break;
+                        }
+                        if (lhs_type.id() == LogicalTypeId::DECIMAL &&
+                            (rt.id() != LogicalTypeId::DECIMAL || rs != ls)) {
+                            all_compat = false;
+                            break;
+                        }
+                    }
+                    if (all_compat) {
+                        uint8_t lhs_r = 0;
+                        if (!LowerNode(*op_expr.children[0], lhs_r)) return false;
+                        const bool is_not_in = (et == ExpressionType::COMPARE_NOT_IN);
+                        const TqexExprOp cmp_op =
+                            is_not_in ? TQEX_EOP_NOT_EQUAL : TQEX_EOP_EQUAL;
+                        const TqexExprOp fold_op = is_not_in ? TQEX_EOP_AND : TQEX_EOP_OR;
+                        uint8_t acc_r = 0;
+                        for (size_t i = 1; i < op_expr.children.size(); ++i) {
+                            uint8_t rhs_r = 0;
+                            if (op_expr.children[i]->return_type.id() == LogicalTypeId::SQLNULL) {
+                                if (!EmitNullConst(lhs_type, rhs_r)) return false;
+                            } else {
+                                if (!LowerNode(*op_expr.children[i], rhs_r)) return false;
+                            }
+                            uint8_t cmp_r = 0;
+                            if (!EmitInstr(MakeInstr(cmp_op, TQEX_TCR_BOOL, lhs_r, rhs_r), cmp_r)) {
+                                return false;
+                            }
+                            if (i == 1) {
+                                acc_r = cmp_r;
+                            } else {
+                                if (!EmitInstr(MakeInstr(fold_op, TQEX_TCR_BOOL, acc_r, cmp_r),
+                                               acc_r)) {
+                                    return false;
+                                }
+                            }
+                        }
+                        out_reg = acc_r;
+                        return true;
+                    }
+                }
+            }
+        }
         return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
                     "unsupported BoundOperatorExpression type");
     }
@@ -891,6 +1700,13 @@ public:
         if (ce.return_type == ce.child->return_type) {
             out_reg = creg;
             return true;
+        }
+        if (ce.child->return_type.id() == LogicalTypeId::TIMESTAMP &&
+            ce.return_type.id() == LogicalTypeId::DATE) {
+            return EmitInstr(
+                MakeInstr(TQEX_EOP_TIMESTAMP_TO_DATE, TQEX_TCR_I32, creg, 0u, 0u, 0u,
+                          static_cast<uint8_t>(TQEX_TCR_I64)),
+                out_reg);
         }
         if (dst_dt == TQEX_TCR_VARCHAR) out.produces_varchar = true;
         const uint8_t fl = IsAnyIntOrDec(ce.return_type)
@@ -920,9 +1736,62 @@ public:
             return LowerFunction(expr.Cast<BoundFunctionExpression>(), out_reg);
         case ExpressionClass::BOUND_COMPARISON: {
             const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
+            const ExpressionType cet = cmp.GetExpressionType();
+            if (cet == ExpressionType::COMPARE_DISTINCT_FROM ||
+                cet == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+                const LogicalType &lt = cmp.left->return_type;
+                const LogicalType &rt = cmp.right->return_type;
+                const bool l_sqlnull = (lt.id() == LogicalTypeId::SQLNULL);
+                const bool r_sqlnull = (rt.id() == LogicalTypeId::SQLNULL);
+                LogicalType eff_type = LogicalType::BIGINT;
+                if (!l_sqlnull && !r_sqlnull) {
+                    if (!IsFixedScalar64LogicalType(lt) || !IsFixedScalar64LogicalType(rt)) {
+                        return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
+                                    "IS [NOT] DISTINCT FROM unsupported on non-fixed types");
+                    }
+                    TqexTcrDType ldt = TQEX_TCR_I64, rdt = TQEX_TCR_I64;
+                    uint8_t lw = 0u, ls = 0u, rw = 0u, rs = 0u;
+                    if (!ExprProgramLowerer::TryMapLogicalTypeToTcrDType(lt, ldt, lw, ls) ||
+                        !ExprProgramLowerer::TryMapLogicalTypeToTcrDType(rt, rdt, rw, rs) ||
+                        ldt != rdt ||
+                        (lt.id() == LogicalTypeId::DECIMAL &&
+                         (rt.id() != LogicalTypeId::DECIMAL || ls != rs))) {
+                        return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
+                                    "IS [NOT] DISTINCT FROM operand types mismatch");
+                    }
+                    eff_type = lt;
+                } else if (!l_sqlnull) {
+                    if (!IsFixedScalar64LogicalType(lt)) {
+                        return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
+                                    "IS [NOT] DISTINCT FROM unsupported on non-fixed types");
+                    }
+                    eff_type = lt;
+                } else if (!r_sqlnull) {
+                    if (!IsFixedScalar64LogicalType(rt)) {
+                        return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
+                                    "IS [NOT] DISTINCT FROM unsupported on non-fixed types");
+                    }
+                    eff_type = rt;
+                }
+                uint8_t lr = 0u, rr = 0u;
+                if (l_sqlnull) {
+                    if (!EmitNullConst(eff_type, lr)) return false;
+                } else {
+                    if (!LowerNode(*cmp.left, lr)) return false;
+                }
+                if (r_sqlnull) {
+                    if (!EmitNullConst(eff_type, rr)) return false;
+                } else {
+                    if (!LowerNode(*cmp.right, rr)) return false;
+                }
+                const TqexExprOp dop = (cet == ExpressionType::COMPARE_DISTINCT_FROM)
+                                           ? TQEX_EOP_IS_DISTINCT_FROM
+                                           : TQEX_EOP_IS_NOT_DISTINCT_FROM;
+                return EmitInstr(MakeInstr(dop, TQEX_TCR_BOOL, lr, rr), out_reg);
+            }
             TqexExprOp eop = TQEX_EOP_EQUAL;
             TqexStringOpKind sop = TQEX_STR_OP_EQ;
-            if (!TryMapCmpOp(cmp.GetExpressionType(), eop, sop)) {
+            if (!TryMapCmpOp(cet, eop, sop)) {
                 return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED), "unsupported compare");
             }
             if (cmp.left->return_type.id() == LogicalTypeId::VARCHAR ||
@@ -1025,8 +1894,10 @@ public:
         out.program.num_inputs = static_cast<uint8_t>(out.inputs.size());
         out.program.max_live_regs = max_live;
         out.program.collation_is_non_binary = 0u;
-        out.program.flags = (out.uses_int128 ? TQEX_EXPR_PROG_FLAG_USES_INT128 : 0u) |
-                            (out.produces_varchar ? TQEX_EXPR_PROG_FLAG_PRODUCES_VARCHAR : 0u);
+        out.program.flags =
+            (out.uses_int128 ? static_cast<uint32_t>(TQEX_EXPR_PROG_FLAG_USES_INT128) : 0u) |
+            (out.produces_varchar ? static_cast<uint32_t>(TQEX_EXPR_PROG_FLAG_PRODUCES_VARCHAR)
+                                  : 0u);
 
         ClassifyProgramShape();
         out.recommended_expr_variant = ExprProgramLowerer::RecommendExprVariant(
@@ -1098,7 +1969,42 @@ namespace {
 
 bool IsAllowedCaptureEscapeChar(char c) {
     return c == '.' || c == '/' || c == '-' || c == '?' ||
-           c == ':' || c == '\\' || c == '_' || c == '@' || c == '+';
+           c == ':' || c == '\\' || c == '_' || c == '@' || c == '+' || c == '#';
+}
+
+bool ParseCaptureCharClassSet(const std::string &pat, size_t &pos, size_t limit,
+                              uint8_t out_set[32], uint8_t &out_len) {
+    out_len = 0u;
+    while (pos < limit && pat[pos] != ']') {
+        uint8_t ch = 0u;
+        if (pat[pos] == '\\') {
+            if (pos + 1 >= limit || !IsAllowedCaptureEscapeChar(pat[pos + 1])) return false;
+            ch = static_cast<uint8_t>(pat[pos + 1]);
+            pos += 2;
+        } else {
+            const char c = pat[pos];
+            if (c == '[' || c == '^' || c == '\\') return false;
+            // Reject unescaped character ranges like a-z; allow literal '-' only at start or end.
+            if (c == '-' && out_len > 0u && pos + 1 < limit && pat[pos + 1] != ']') {
+                return false;
+            }
+            ch = static_cast<uint8_t>(c);
+            pos += 1;
+        }
+        if (ch < 0x01u || ch > 0x7Fu || ch == static_cast<uint8_t>('\n')) return false;
+        bool dup = false;
+        for (uint8_t i = 0u; i < out_len; ++i) {
+            if (out_set[i] == ch) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            if (out_len >= 32u) return false;
+            out_set[out_len++] = ch;
+        }
+    }
+    return out_len > 0u && pos < limit && pat[pos] == ']';
 }
 
 bool IsRegexMetaChar(char c) {
@@ -1182,26 +2088,15 @@ bool ParseAnchoredDelimitedCapture(const std::string &pattern,
         pos += 2;
     }
 
-    // 3. Parse capture group ([^<stop_char>]+).
+    // 3. Parse capture group ([^<stop_set>]+) with 1..32 ASCII non-newline stop bytes.
     if (pos + 3 >= end || pattern[pos] != '(' || pattern[pos + 1] != '[' ||
         pattern[pos + 2] != '^') {
         return false;
     }
     pos += 3;
-    uint8_t stop_byte = 0;
-    if (pos < end && pattern[pos] == '\\') {
-        if (pos + 1 >= end || !IsAllowedCaptureEscapeChar(pattern[pos + 1])) return false;
-        stop_byte = static_cast<uint8_t>(pattern[pos + 1]);
-        pos += 2;
-    } else if (pos < end) {
-        const char c = pattern[pos];
-        if (c == ']' || c == '[' || c == '^' || c == '\\') return false;
-        stop_byte = static_cast<uint8_t>(c);
-        pos += 1;
-    } else {
-        return false;
-    }
-    if (stop_byte < 0x01u || stop_byte > 0x7Fu || stop_byte == static_cast<uint8_t>('\n')) {
+    uint8_t stop_set[32];
+    uint8_t stop_count = 0u;
+    if (!ParseCaptureCharClassSet(pattern, pos, end, stop_set, stop_count)) {
         return false;
     }
     if (pos + 3 > end || pattern[pos] != ']' || pattern[pos + 1] != '+' ||
@@ -1210,19 +2105,51 @@ bool ParseAnchoredDelimitedCapture(const std::string &pattern,
     }
     pos += 3;
 
-    // 4. Trailing literal delimiter immediately before .*$ must equal <stop_char>.
-    uint8_t delim_byte = 0;
-    if (!ReadCaptureLiteralByte(pattern, pos, end, delim_byte)) return false;
-    if (delim_byte != stop_byte || pos != end) return false;
-
-    // 5. Reject <opt_lit> containing <stop_char> or newline (required for O(n) RE2 equivalence).
-    for (uint8_t i = 0; i < opt_len; ++i) {
-        if (opt_bytes[i] == stop_byte || opt_bytes[i] == static_cast<uint8_t>('\n')) {
+    // 4. Trailing delimiter immediately before .*$ must match <stop_set>:
+    //    - single stop char: literal <stop_char> OR [<stop_char>]
+    //    - multi-char stop set: [<stop_set>] (same character set in any order)
+    if (pos < end && pattern[pos] == '[') {
+        pos += 1;
+        uint8_t trail_set[32];
+        uint8_t trail_count = 0u;
+        if (!ParseCaptureCharClassSet(pattern, pos, end, trail_set, trail_count)) {
             return false;
+        }
+        pos += 1; // consume ']'
+        if (pos != end || trail_count != stop_count) return false;
+        for (uint8_t i = 0u; i < trail_count; ++i) {
+            bool found = false;
+            for (uint8_t j = 0u; j < stop_count; ++j) {
+                if (trail_set[i] == stop_set[j]) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) return false;
+        }
+    } else {
+        if (stop_count != 1u) return false;
+        uint8_t delim_byte = 0;
+        if (!ReadCaptureLiteralByte(pattern, pos, end, delim_byte)) return false;
+        if (delim_byte != stop_set[0] || pos != end) return false;
+    }
+
+    // 5. Reject <opt_lit> containing any stop byte or newline (required for O(n) RE2 equivalence).
+    for (uint8_t i = 0; i < opt_len; ++i) {
+        if (opt_bytes[i] == static_cast<uint8_t>('\n')) {
+            return false;
+        }
+        for (uint8_t s = 0u; s < stop_count; ++s) {
+            if (opt_bytes[i] == stop_set[s]) {
+                return false;
+            }
         }
     }
 
-    // 6. Expand <prefix_seq> in RE2 leftmost-greedy priority (1..4 exact literal prefixes).
+    // 6. Expand <prefix_seq> in RE2 leftmost-greedy priority (1..4 exact literal prefixes,
+    //    or 1..3 when slot 3 holds a multi-char stop set via TQEX_CAPTURE_FLAG_STOP_SET_IN_PREFIX3).
+    const bool use_stop_set = (stop_count > 1u);
+    const uint8_t max_prefixes = use_stop_set ? 3u : 4u;
     const unsigned combos = 1u << opt_count;
     uint8_t out_count = 0;
     for (int mask = static_cast<int>(combos) - 1; mask >= 0; --mask) {
@@ -1253,30 +2180,25 @@ bool ParseAnchoredDelimitedCapture(const std::string &pattern,
             }
         }
         if (!dup) {
+            if (out_count >= max_prefixes) return false;
             out_spec.prefix_lens[out_count] = len;
             if (len > 0) std::memcpy(out_spec.prefixes[out_count], buf, len);
             ++out_count;
         }
     }
-    if (out_count == 0 || out_count > 4) return false;
+    if (out_count == 0 || out_count > max_prefixes) return false;
     out_spec.num_prefixes = out_count;
     out_spec.opt_prefix_len = opt_len;
     if (opt_len > 0) std::memcpy(out_spec.opt_prefix, opt_bytes, opt_len);
-    out_spec.stop_char = stop_byte;
-    out_spec.flags = 0u;
+    out_spec.stop_char = stop_set[0];
+    if (use_stop_set) {
+        out_spec.flags = static_cast<uint8_t>(TQEX_CAPTURE_FLAG_STOP_SET_IN_PREFIX3);
+        out_spec.prefix_lens[3] = stop_count;
+        std::memcpy(out_spec.prefixes[3], stop_set, stop_count);
+    } else {
+        out_spec.flags = 0u;
+    }
     return true;
-}
-
-bool IsDefaultUrlCaptureSpec(const TqexDelimitedCaptureSpec &spec) {
-    return spec.num_prefixes == 2u &&
-           spec.prefix_lens[0] == 8u &&
-           std::memcmp(spec.prefixes[0], "https://", 8) == 0 &&
-           spec.prefix_lens[1] == 7u &&
-           std::memcmp(spec.prefixes[1], "http://", 7) == 0 &&
-           spec.opt_prefix_len == 4u &&
-           std::memcmp(spec.opt_prefix, "www.", 4) == 0 &&
-           spec.stop_char == static_cast<uint8_t>('/') &&
-           spec.flags == 0u;
 }
 
 bool DelimitedCaptureSpecEquals(const TqexDelimitedCaptureSpec &a,
@@ -1291,10 +2213,19 @@ bool DelimitedCaptureSpecEquals(const TqexDelimitedCaptureSpec &a,
         std::memcmp(a.opt_prefix, b.opt_prefix, a.opt_prefix_len) != 0) {
         return false;
     }
-    for (uint8_t i = 0; i < a.num_prefixes && i < 4u; ++i) {
+    const bool use_stop_set = ((a.flags & TQEX_CAPTURE_FLAG_STOP_SET_IN_PREFIX3) != 0u);
+    const uint8_t max_np = use_stop_set ? 3u : 4u;
+    for (uint8_t i = 0; i < a.num_prefixes && i < max_np; ++i) {
         if (a.prefix_lens[i] != b.prefix_lens[i]) return false;
         if (a.prefix_lens[i] > 0u &&
             std::memcmp(a.prefixes[i], b.prefixes[i], a.prefix_lens[i]) != 0) {
+            return false;
+        }
+    }
+    if (use_stop_set) {
+        if (a.prefix_lens[3] != b.prefix_lens[3]) return false;
+        if (a.prefix_lens[3] > 0u &&
+            std::memcmp(a.prefixes[3], b.prefixes[3], a.prefix_lens[3]) != 0) {
             return false;
         }
     }
@@ -1372,11 +2303,13 @@ bool ExprProgramLowerer::TryMapLogicalTypeToTcrDType(const LogicalType &type,
 bool ExprProgramLowerer::ParseLikePattern(const std::string &pattern, bool negated,
                                           bool collation_is_non_binary,
                                           LoweredStringOp &out_op,
-                                          int32_t &fail_code, std::string &error) {
+                                          int32_t &fail_code, std::string &error,
+                                          bool case_insensitive) {
     out_op = LoweredStringOp();
     out_op.has_like_desc = true;
     out_op.like_desc.negated = negated ? 1u : 0u;
     out_op.like_desc.collation_is_non_binary = collation_is_non_binary ? 1u : 0u;
+    out_op.like_desc.case_insensitive = case_insensitive ? 1u : 0u;
     if (collation_is_non_binary) {
         fail_code = static_cast<int32_t>(TQEX_STRING_ERR_NON_BINARY_COLLATION);
         error = "UNSUPPORTED_COLLATION: LIKE requires binary VARCHAR collation";
@@ -1418,7 +2351,10 @@ bool ExprProgramLowerer::ParseLikePattern(const std::string &pattern, bool negat
 
     if (!has_under && segs == 1u) {
         if (out_op.like_desc.anchored_start && out_op.like_desc.anchored_end) {
-            out_op.op_kind = negated ? TQEX_STR_OP_NEQ : TQEX_STR_OP_EQ;
+            // Native TQEX_STR_OP_EQ/NEQ perform raw binary comparisons; keep exact ILIKE on
+            // TQEX_STR_OP_LIKE_MULTI_PERCENT so case_insensitive is honored across S1 and S2.
+            out_op.op_kind = case_insensitive ? TQEX_STR_OP_LIKE_MULTI_PERCENT
+                                              : (negated ? TQEX_STR_OP_NEQ : TQEX_STR_OP_EQ);
         } else if (out_op.like_desc.anchored_start) {
             out_op.op_kind = TQEX_STR_OP_PREFIX;
         } else if (out_op.like_desc.anchored_end) {

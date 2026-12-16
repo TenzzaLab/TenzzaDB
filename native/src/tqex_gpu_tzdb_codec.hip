@@ -19,6 +19,8 @@ namespace tqex_tzdb_internal {
 namespace {
 
 constexpr uint32_t kBlockThreads = 256u;
+constexpr uint32_t kDecodeTileRows = 1024u;
+constexpr uint32_t kCopyTileBytes = 65536u;
 constexpr uint32_t kMaxGridBlocks = 65535u;
 constexpr uint32_t kTzdbPoolSlots = 4u;
 constexpr uint32_t kOuterMicroblockBytes = 16384u;
@@ -220,6 +222,43 @@ struct VarcharDedupMetaDev {
     uint64_t bloom64;
 };
 
+struct FixedBatchJob {
+    uint64_t in_off;         // Byte offset into inner_dev_base (0 for ALL_NULL)
+    uint64_t dst_row_offset; // Row offset in dst_values / dst_valid_bits
+    uint32_t row_count;
+    uint32_t in_len;         // uncompressed_bytes
+    uint32_t elem_bytes;     // 1, 2, 4, 8, or 16
+    uint32_t vbytes;         // Trailing validity bitmask bytes
+    uint32_t aux0;           // RLE: ends_off; Const/Validity: validity_mode
+    uint32_t aux1;           // RLE: max_runs upper bound
+    uint32_t tile_end;       // Cumulative inclusive tile count end
+    uint32_t _pad;
+};
+
+struct VarcharBatchJob {
+    uint64_t in_off;         // Byte offset into inner_dev_base (0 for ALL_NULL)
+    uint64_t bytes_off;      // Byte offset into d_bytes
+    uint64_t dict_ends_off;  // Element offset into d_dict_ends / d_weights / d_hash / d_len
+    uint64_t codes_off;      // Element offset into d_codes
+    uint32_t row_count;
+    uint32_t in_len;         // uncompressed_bytes
+    uint32_t dict_entries;   // Expected or known dict_entries
+    uint32_t bytes_len;      // Expected or known total_dict_bytes
+    uint32_t orig_idx;       // Original chunk index [0..num_chunks)
+    uint32_t flags;          // low 8 bits: validity_mode; bit 8: check_meta
+    uint32_t row_tile_end;   // Cumulative tiles of ceil(row_count / kDecodeTileRows)
+    uint32_t byte_tile_end;  // Cumulative tiles of ceil(bytes_len / kCopyTileBytes)
+    uint32_t entry_tile_end; // Cumulative tiles of ceil(dict_entries / kDecodeTileRows)
+    uint32_t group_tile_end; // Cumulative tiles of ceil(num_groups / kBlockThreads)
+};
+
+struct VarcharBatchMetaOut {
+    uint32_t empty_code;
+    uint32_t has_null;
+    uint32_t bit_width;
+    uint32_t _pad;
+};
+
 // ============================================================================
 // Pooled Reusable GPU Encoder Workspaces (16 Non-Blocking Slots)
 // ============================================================================
@@ -265,6 +304,11 @@ struct TzdbEncodeWorkspaceSlot {
     ReusableDevBuf<uint32_t> d_fc_d;
     ReusableDevBuf<uint32_t> d_fc_inc;
     ReusableDevBuf<uint32_t> d_err;
+
+    // Batched multi-RG GPU cold decode descriptor & metadata arenas
+    ReusableDevBuf<FixedBatchJob> d_fixed_jobs;
+    ReusableDevBuf<VarcharBatchJob> d_varchar_jobs;
+    ReusableDevBuf<uint32_t> d_vbatch_meta;
 
     // Pinned host staging buffers for low-latency H2D/D2H transfers
     ReusablePinnedBuf h_pinned;
@@ -405,6 +449,16 @@ __device__ __forceinline__ bool DevValidBit(const uint64_t *valid_bits, uint32_t
     return ((valid_bits[row >> 6u] >> (row & 63u)) & 1ULL) != 0ULL;
 }
 
+__device__ __forceinline__ bool DevValidBitBytes(const uint8_t *valid_bytes, uint32_t row) {
+    if (!valid_bytes) return true;
+    return ((valid_bytes[row >> 3u] >> (row & 7u)) & 1u) != 0u;
+}
+
+__device__ __forceinline__ uint16_t DevReadU16Le(const uint8_t *p) {
+    return static_cast<uint16_t>(static_cast<uint32_t>(p[0]) |
+                                 (static_cast<uint32_t>(p[1]) << 8u));
+}
+
 __device__ __forceinline__ uint32_t DevReadU32Le(const uint8_t *p) {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u) |
            (static_cast<uint32_t>(p[2]) << 16u) | (static_cast<uint32_t>(p[3]) << 24u);
@@ -529,6 +583,67 @@ __device__ __forceinline__ void DevStoreFixedRawU64(uint8_t *data, uint32_t elem
     } else if (elem_bytes == 8u) {
         __builtin_memcpy(p, &val, 8u);
     }
+}
+
+__device__ __forceinline__ void DevCopyElem(uint8_t *dst, const uint8_t *src,
+                                            uint32_t elem_bytes) {
+    if (elem_bytes == 1u) {
+        dst[0] = src[0];
+    } else if (elem_bytes == 2u) {
+        uint16_t v;
+        __builtin_memcpy(&v, src, 2u);
+        __builtin_memcpy(dst, &v, 2u);
+    } else if (elem_bytes == 4u) {
+        uint32_t v;
+        __builtin_memcpy(&v, src, 4u);
+        __builtin_memcpy(dst, &v, 4u);
+    } else if (elem_bytes == 8u) {
+        uint64_t v;
+        __builtin_memcpy(&v, src, 8u);
+        __builtin_memcpy(dst, &v, 8u);
+    } else {
+        uint64_t v0, v1;
+        __builtin_memcpy(&v0, src, 8u);
+        __builtin_memcpy(&v1, src + 8u, 8u);
+        __builtin_memcpy(dst, &v0, 8u);
+        __builtin_memcpy(dst + 8u, &v1, 8u);
+    }
+}
+
+__device__ __forceinline__ uint32_t DevBitpackBytesU32(uint32_t count, uint32_t bit_width) {
+    if (count == 0u || bit_width == 0u) return 0u;
+    return static_cast<uint32_t>(
+        ((static_cast<uint64_t>(count) * static_cast<uint64_t>(bit_width) + 31ULL) / 32ULL) *
+        4ULL);
+}
+
+__device__ __forceinline__ uint32_t DevBitpackBytesU64(uint32_t count, uint32_t bit_width) {
+    if (count == 0u || bit_width == 0u) return 0u;
+    if (bit_width <= 32u) return DevBitpackBytesU32(count, bit_width);
+    return static_cast<uint32_t>(
+        ((static_cast<uint64_t>(count) * static_cast<uint64_t>(bit_width) + 63ULL) / 64ULL) *
+        8ULL);
+}
+
+template <typename T>
+__device__ __forceinline__ T DevBlockInclusiveScan256(T val, uint32_t tid,
+                                                      T (&s)[2][kBlockThreads],
+                                                      T *out_block_total) {
+    int cur = 0;
+    s[0][tid] = val;
+    __syncthreads();
+    for (uint32_t off = 1u; off < kBlockThreads; off <<= 1u) {
+        const T v = s[cur][tid];
+        s[1 - cur][tid] = (tid >= off) ? static_cast<T>(v + s[cur][tid - off]) : v;
+        cur = 1 - cur;
+        __syncthreads();
+    }
+    const T res = s[cur][tid];
+    if (out_block_total) {
+        *out_block_total = s[cur][kBlockThreads - 1u];
+    }
+    __syncthreads();
+    return res;
 }
 
 __device__ __forceinline__ bool DevFixedRowEq(const uint8_t *data, uint32_t elem_bytes,
@@ -1401,10 +1516,15 @@ bool GatherBatch32BHeaders(const std::vector<ChunkOuterMeta> &chunks,
 
     std::vector<CopyRegionDesc> regs;
     regs.reserve(n);
+    bool need_zero_stage = false;
     for (uint32_t i = 0u; i < n; ++i) {
         const auto &ch = chunks[i];
-        if (ch.validity_mode == TZDB_VAL_ALL_NULL || ch.uncompressed_bytes == 0u) continue;
+        if (ch.validity_mode == TZDB_VAL_ALL_NULL || ch.uncompressed_bytes == 0u) {
+            need_zero_stage = true;
+            continue;
+        }
         const uint32_t cn = (ch.uncompressed_bytes < 32u) ? ch.uncompressed_bytes : 32u;
+        if (cn < 32u) need_zero_stage = true;
         regs.push_back(CopyRegionDesc{inner_offsets[i], static_cast<uint64_t>(i) * 32ULL, cn, 0u});
     }
     if (regs.empty()) return true;
@@ -1416,7 +1536,8 @@ bool GatherBatch32BHeaders(const std::vector<ChunkOuterMeta> &chunks,
         return false;
     }
     std::memcpy(ws.h_pinned.ptr, regs.data(), regs_bytes);
-    if (hipMemsetAsync(ws.d_hdr_stage.ptr, 0, total_hdr_bytes, stream) != hipSuccess ||
+    if ((need_zero_stage &&
+         hipMemsetAsync(ws.d_hdr_stage.ptr, 0, total_hdr_bytes, stream) != hipSuccess) ||
         hipMemcpyAsync(ws.d_copy_regs.ptr, ws.h_pinned.ptr, regs_bytes, hipMemcpyHostToDevice,
                        stream) != hipSuccess) {
         (void)hipGetLastError();
@@ -1673,6 +1794,86 @@ int32_t DecompressOuterChunksToDevice(const std::vector<ChunkOuterMeta> &chunks,
                                         src_total_bytes, d_inner_out.ptr,
                                         static_cast<size_t>(total_inner), dec_flags,
                                         reinterpret_cast<void *>(stream), nullptr, nullptr);
+}
+
+// Single-H2D contiguous host staging when all non-empty chunks already have outer_codec == NONE
+// on host: bypasses `tqex_gpu_decompress_batch_v1` (zero extra kernels, zero intermediate sync).
+int32_t StageAllNoneHostToDevice(const std::vector<ChunkOuterMeta> &chunks, const uint8_t *src_buf,
+                                 size_t src_total_bytes, hipStream_t stream,
+                                 TzdbEncodeWorkspaceSlot &ws, ReusableDevBuf<uint8_t> &d_inner_out,
+                                 std::vector<uint8_t> &h_stage_fallback,
+                                 std::vector<uint64_t> &out_inner_offsets) {
+    const uint32_t n = static_cast<uint32_t>(chunks.size());
+    out_inner_offsets.assign(n, 0ULL);
+
+    uint64_t min_off = UINT64_MAX;
+    uint64_t max_end = 0ULL;
+    uint64_t sum_bytes = 0ULL;
+    uint64_t packed_total = 0ULL;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const auto &ch = chunks[i];
+        if (ch.validity_mode == TZDB_VAL_ALL_NULL || ch.uncompressed_bytes == 0u) continue;
+        if (ch.compressed_bytes != ch.uncompressed_bytes) return TQEX_CODEC_ERR_CORRUPT_INPUT;
+        if (ch.src_offset > src_total_bytes ||
+            ch.compressed_bytes > src_total_bytes - ch.src_offset) {
+            return TQEX_CODEC_ERR_INVALID_ARG;
+        }
+        if (ch.src_offset < min_off) min_off = ch.src_offset;
+        const uint64_t end = ch.src_offset + static_cast<uint64_t>(ch.compressed_bytes);
+        if (end > max_end) max_end = end;
+        sum_bytes += static_cast<uint64_t>(ch.compressed_bytes);
+        packed_total = tzdb_align_up_u64(packed_total, 8u) + static_cast<uint64_t>(ch.compressed_bytes);
+    }
+
+    if (sum_bytes == 0ULL) return TQEX_CODEC_OK;
+    if (src_buf == nullptr) return TQEX_CODEC_ERR_INVALID_ARG;
+
+    const uint64_t span = max_end - min_off;
+    if (span <= sum_bytes + (64ULL << 10)) {
+        const size_t span_sz = static_cast<size_t>(span);
+        if (!d_inner_out.Ensure(span_sz)) return TQEX_CODEC_ERR_DEVICE;
+        const uint8_t *h_ptr = src_buf + min_off;
+        if (span_sz <= kMaxPinnedStageBytes && ws.h_pinned_in.Ensure(span_sz)) {
+            std::memcpy(ws.h_pinned_in.ptr, h_ptr, span_sz);
+            h_ptr = ws.h_pinned_in.ptr;
+        }
+        if (hipMemcpyAsync(d_inner_out.ptr, h_ptr, span_sz, hipMemcpyHostToDevice, stream) !=
+            hipSuccess) {
+            (void)hipGetLastError();
+            return TQEX_CODEC_ERR_DEVICE;
+        }
+        for (uint32_t i = 0u; i < n; ++i) {
+            const auto &ch = chunks[i];
+            if (ch.validity_mode == TZDB_VAL_ALL_NULL || ch.uncompressed_bytes == 0u) continue;
+            out_inner_offsets[i] = ch.src_offset - min_off;
+        }
+        return TQEX_CODEC_OK;
+    }
+
+    const size_t packed_sz = static_cast<size_t>(packed_total);
+    if (!d_inner_out.Ensure(packed_sz)) return TQEX_CODEC_ERR_DEVICE;
+    uint8_t *dst_stage = nullptr;
+    if (packed_sz <= kMaxPinnedStageBytes && ws.h_pinned_in.Ensure(packed_sz)) {
+        dst_stage = ws.h_pinned_in.ptr;
+    } else {
+        h_stage_fallback.resize(packed_sz);
+        dst_stage = h_stage_fallback.data();
+    }
+    uint64_t cursor = 0ULL;
+    for (uint32_t i = 0u; i < n; ++i) {
+        const auto &ch = chunks[i];
+        if (ch.validity_mode == TZDB_VAL_ALL_NULL || ch.uncompressed_bytes == 0u) continue;
+        cursor = tzdb_align_up_u64(cursor, 8u);
+        out_inner_offsets[i] = cursor;
+        std::memcpy(dst_stage + cursor, src_buf + ch.src_offset, ch.compressed_bytes);
+        cursor += static_cast<uint64_t>(ch.compressed_bytes);
+    }
+    if (hipMemcpyAsync(d_inner_out.ptr, dst_stage, packed_sz, hipMemcpyHostToDevice, stream) !=
+        hipSuccess) {
+        (void)hipGetLastError();
+        return TQEX_CODEC_ERR_DEVICE;
+    }
+    return TQEX_CODEC_OK;
 }
 
 // ============================================================================
@@ -2280,203 +2481,880 @@ __global__ void BitpackFixedDictCodesKernel(const uint8_t *data, const uint64_t 
 }
 
 // ============================================================================
-// GPU Fixed-Width Inner Decode Kernels
+// Batched Multi-RG GPU Fixed-Width Inner Decode Kernels (Wave32/Wave64 Safe)
 // ============================================================================
 
-__global__ void WriteValidityBitsKernel(uint64_t *dst_valid_bits, uint64_t dst_row_offset,
-                                        uint32_t row_count, uint8_t validity_mode,
-                                        const uint64_t *src_valid_bits) {
-    if (!dst_valid_bits || row_count == 0u) return;
-    const uint32_t r = static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (r >= row_count) return;
-
-    // Fast word path when dst_row_offset is 64-bit aligned and r is inside full 64-bit words.
-    if ((dst_row_offset & 63ULL) == 0ULL && (r & 63u) == 0u && (r + 64u) <= row_count) {
-        const uint64_t w_idx = (dst_row_offset >> 6u) + (r >> 6u);
-        if (validity_mode == TZDB_VAL_ALL_VALID) {
-            dst_valid_bits[w_idx] = 0xFFFFFFFFFFFFFFFFULL;
-        } else if (validity_mode == TZDB_VAL_ALL_NULL) {
-            dst_valid_bits[w_idx] = 0ULL;
-        } else if (src_valid_bits != nullptr) {
-            dst_valid_bits[w_idx] = src_valid_bits[r >> 6u];
-        }
-        return;
-    }
-    if ((dst_row_offset & 63ULL) == 0ULL && (r < (row_count & ~63u))) {
-        return;
-    }
-
-    const uint64_t gr = dst_row_offset + static_cast<uint64_t>(r);
-    auto *u32_dst = reinterpret_cast<unsigned int *>(dst_valid_bits);
-    const uint32_t w32 = static_cast<uint32_t>(gr >> 5u);
-    const unsigned int mask = 1u << static_cast<uint32_t>(gr & 31ULL);
-    bool is_valid = true;
-    if (validity_mode == TZDB_VAL_ALL_NULL) {
-        is_valid = false;
-    } else if (validity_mode == TZDB_VAL_BITMASK && src_valid_bits != nullptr) {
-        is_valid = ((src_valid_bits[r >> 6u] >> (r & 63u)) & 1ULL) != 0ULL;
-    }
-    if (is_valid) {
-        (void)atomicOr(u32_dst + w32, mask);
-    } else {
-        (void)atomicAnd(u32_dst + w32, ~mask);
-    }
-}
-
-__global__ void DecodeFixedConstKernel(uint8_t *dst_vals, uint64_t dst_row_offset,
-                                       uint32_t row_count, uint32_t elem_bytes,
-                                       uint64_t val_lo, uint64_t val_hi) {
-    const uint32_t r = static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (r >= row_count) return;
-    uint8_t *p = dst_vals + (dst_row_offset + static_cast<uint64_t>(r)) * elem_bytes;
-    if (elem_bytes == 16u) {
-        __builtin_memcpy(p, &val_lo, 8u);
-        __builtin_memcpy(p + 8u, &val_hi, 8u);
-    } else {
-        DevStoreFixedRawU64(dst_vals, elem_bytes, static_cast<uint32_t>(dst_row_offset + r), val_lo);
-    }
-}
-
-__global__ void DecodeFixedRleKernel(const uint8_t *run_vals, const uint32_t *run_ends,
-                                     uint32_t num_runs, uint32_t row_count, uint32_t elem_bytes,
-                                     uint8_t *dst_vals, uint64_t dst_row_offset) {
-    const uint32_t r = static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (r >= row_count || num_runs == 0u) return;
+__device__ __forceinline__ void DevFindFixedJobTile(const FixedBatchJob *jobs, uint32_t num_jobs,
+                                                    uint32_t tile_id, uint32_t &out_job_idx,
+                                                    uint32_t &out_local_tile) {
     uint32_t lo = 0u;
-    uint32_t hi = num_runs;
+    uint32_t hi = num_jobs;
     while (lo < hi) {
         const uint32_t mid = lo + ((hi - lo) >> 1u);
-        if (run_ends[mid] <= r) {
+        if (jobs[mid].tile_end <= tile_id) {
             lo = mid + 1u;
         } else {
             hi = mid;
         }
     }
-    const uint32_t run_idx = (lo < num_runs) ? lo : (num_runs - 1u);
-    const uint8_t *src = run_vals + static_cast<uint64_t>(run_idx) * elem_bytes;
-    uint8_t *dst = dst_vals + (dst_row_offset + static_cast<uint64_t>(r)) * elem_bytes;
-    for (uint32_t b = 0u; b < elem_bytes; ++b) dst[b] = src[b];
+    out_job_idx = lo;
+    const uint32_t prev = (lo == 0u) ? 0u : jobs[lo - 1u].tile_end;
+    out_local_tile = tile_id - prev;
 }
 
-__global__ void DecodeFixedForBpKernel(const uint8_t *packed, uint32_t row_count,
-                                       uint32_t elem_bytes, uint64_t base_val, uint32_t bit_width,
-                                       uint8_t *dst_vals, uint64_t dst_row_offset) {
-    const uint32_t r = static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (r >= row_count) return;
-    const uint64_t delta = DevUnpackU64(packed, r, bit_width);
-    const uint64_t val = base_val + delta;
-    uint8_t *dst = dst_vals + (dst_row_offset + static_cast<uint64_t>(r)) * elem_bytes;
-    __builtin_memcpy(dst, &val, elem_bytes);
-}
+__global__ void BatchWriteValidityBitsKernel(const FixedBatchJob *jobs, uint32_t num_jobs,
+                                             uint32_t total_tiles, const uint8_t *inner_base,
+                                             uint64_t *dst_valid_bits) {
+    __shared__ uint32_t s_job_idx;
+    __shared__ uint32_t s_local_tile;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+    if (!dst_valid_bits) return;
 
-__global__ void UnpackDeltaDiffsKernel(const uint8_t *packed, uint32_t row_count,
-                                       uint32_t bit_width, uint64_t *out_diffs) {
-    const uint32_t r = static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (r >= row_count) return;
-    out_diffs[r] = (r == 0u) ? 0ULL : DevUnpackU64(packed, r - 1u, bit_width);
-}
-
-__global__ void FinalizeDeltaForBpKernel(const uint64_t *prefix_diffs, uint32_t row_count,
-                                         uint32_t elem_bytes, uint64_t first_val,
-                                         uint64_t min_delta, uint8_t *dst_vals,
-                                         uint64_t dst_row_offset) {
-    const uint32_t r = static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (r >= row_count) return;
-    const uint64_t val =
-        first_val + static_cast<uint64_t>(r) * min_delta + prefix_diffs[r];
-    uint8_t *dst = dst_vals + (dst_row_offset + static_cast<uint64_t>(r)) * elem_bytes;
-    __builtin_memcpy(dst, &val, elem_bytes);
-}
-
-__global__ void DecodeFixedDictBpKernel(const uint8_t *dict_vals, uint32_t num_dict,
-                                        const uint8_t *packed_codes, uint32_t row_count,
-                                        uint32_t elem_bytes, uint32_t bit_width, uint8_t *dst_vals,
-                                        uint64_t dst_row_offset, uint32_t *d_err) {
-    const uint32_t r = static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (r >= row_count) return;
-    const uint32_t code = DevUnpackU32(packed_codes, r, bit_width);
-    if (code >= num_dict) {
-        (void)atomicExch(d_err, 1u);
-        return;
-    }
-    const uint8_t *src = dict_vals + static_cast<uint64_t>(code) * elem_bytes;
-    uint8_t *dst = dst_vals + (dst_row_offset + static_cast<uint64_t>(r)) * elem_bytes;
-    for (uint32_t b = 0u; b < elem_bytes; ++b) dst[b] = src[b];
-}
-
-__global__ void DecodeFixedByteSplitKernel(const uint8_t *planes, uint32_t row_count,
-                                           uint32_t elem_bytes, uint32_t active_bytes,
-                                           uint64_t base_val, uint64_t scale_factor,
-                                           uint8_t *dst_vals, uint64_t dst_row_offset) {
-    const uint32_t r =
-        static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (r >= row_count) return;
-    uint8_t *dst = dst_vals + (dst_row_offset + static_cast<uint64_t>(r)) * elem_bytes;
-    if (elem_bytes == 16u) {
-        for (uint32_t b = 0u; b < active_bytes; ++b) {
-            dst[b] = planes[static_cast<size_t>(b) * row_count + r];
+    for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_tiles;
+         tile_id += static_cast<uint32_t>(gridDim.x)) {
+        if (tile_id != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
+        if (tid == 0u) {
+            DevFindFixedJobTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
         }
-        for (uint32_t b = active_bytes; b < 16u; ++b) {
-            dst[b] = 0u;
+        __syncthreads();
+
+        const FixedBatchJob job = jobs[s_job_idx];
+        const uint32_t r_begin = s_local_tile * kDecodeTileRows;
+        if (r_begin >= job.row_count) continue;
+        const uint32_t r_end =
+            (r_begin + kDecodeTileRows < job.row_count) ? (r_begin + kDecodeTileRows) : job.row_count;
+        const uint8_t vmode = static_cast<uint8_t>(job.aux0);
+        const uint8_t *src_vbytes =
+            (vmode == TZDB_VAL_BITMASK && job.vbytes > 0u)
+                ? (inner_base + job.in_off + (job.in_len - job.vbytes))
+                : nullptr;
+
+        if ((job.dst_row_offset & 63ULL) == 0ULL) {
+            const uint32_t w_begin = r_begin >> 6u;
+            const uint32_t w_full_end = r_end >> 6u;
+            const uint32_t n_words = w_full_end - w_begin;
+            if (tid < n_words) {
+                const uint32_t w = w_begin + tid;
+                const uint64_t dst_w = (job.dst_row_offset >> 6u) + static_cast<uint64_t>(w);
+                if (vmode == TZDB_VAL_ALL_VALID) {
+                    dst_valid_bits[dst_w] = 0xFFFFFFFFFFFFFFFFULL;
+                } else if (vmode == TZDB_VAL_ALL_NULL) {
+                    dst_valid_bits[dst_w] = 0ULL;
+                } else if (src_vbytes != nullptr) {
+                    dst_valid_bits[dst_w] = DevReadU64Le(src_vbytes + (static_cast<size_t>(w) << 3u));
+                }
+            }
+            const uint32_t tail_start = w_full_end << 6u;
+            if (tail_start + tid < r_end) {
+                const uint32_t r = tail_start + tid;
+                const uint64_t gr = job.dst_row_offset + static_cast<uint64_t>(r);
+                auto *u32_dst = reinterpret_cast<unsigned int *>(dst_valid_bits);
+                const uint32_t w32 = static_cast<uint32_t>(gr >> 5u);
+                const unsigned int mask = 1u << static_cast<uint32_t>(gr & 31ULL);
+                bool is_valid = true;
+                if (vmode == TZDB_VAL_ALL_NULL) {
+                    is_valid = false;
+                } else if (vmode == TZDB_VAL_BITMASK && src_vbytes != nullptr) {
+                    is_valid = DevValidBitBytes(src_vbytes, r);
+                }
+                if (is_valid) {
+                    (void)atomicOr(u32_dst + w32, mask);
+                } else {
+                    (void)atomicAnd(u32_dst + w32, ~mask);
+                }
+            }
+        } else {
+            auto *u32_dst = reinterpret_cast<unsigned int *>(dst_valid_bits);
+            for (uint32_t r = r_begin + tid; r < r_end; r += kBlockThreads) {
+                const uint64_t gr = job.dst_row_offset + static_cast<uint64_t>(r);
+                const uint32_t w32 = static_cast<uint32_t>(gr >> 5u);
+                const unsigned int mask = 1u << static_cast<uint32_t>(gr & 31ULL);
+                bool is_valid = true;
+                if (vmode == TZDB_VAL_ALL_NULL) {
+                    is_valid = false;
+                } else if (vmode == TZDB_VAL_BITMASK && src_vbytes != nullptr) {
+                    is_valid = DevValidBitBytes(src_vbytes, r);
+                }
+                if (is_valid) {
+                    (void)atomicOr(u32_dst + w32, mask);
+                } else {
+                    (void)atomicAnd(u32_dst + w32, ~mask);
+                }
+            }
         }
-        return;
+        __syncthreads();
     }
-    uint64_t delta = 0ULL;
-    for (uint32_t b = 0u; b < active_bytes; ++b) {
-        delta |= static_cast<uint64_t>(planes[static_cast<size_t>(b) * row_count + r]) << (b * 8u);
-    }
-    const uint64_t val = base_val + delta * scale_factor;
-    __builtin_memcpy(dst, &val, elem_bytes);
 }
 
-__global__ void UnpackZigZagDeltaByteSplitKernel(const uint8_t *planes, uint32_t row_count,
-                                                 uint32_t active_bytes, uint64_t *out_deltas) {
-    const uint32_t r =
-        static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (r >= row_count) return;
-    if (r == 0u) {
-        out_deltas[0] = 0ULL;
-        return;
+__global__ void BatchDecodeFixedConstKernel(const FixedBatchJob *jobs, uint32_t num_jobs,
+                                            uint32_t total_tiles, const uint8_t *inner_base,
+                                            uint8_t *dst_vals, uint32_t *d_err) {
+    __shared__ uint32_t s_job_idx;
+    __shared__ uint32_t s_local_tile;
+    __shared__ uint64_t s_val_lo;
+    __shared__ uint64_t s_val_hi;
+    __shared__ uint32_t s_bad;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_tiles;
+         tile_id += static_cast<uint32_t>(gridDim.x)) {
+        if (tid == 0u) {
+            DevFindFixedJobTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
+            const FixedBatchJob &job = jobs[s_job_idx];
+            s_bad = 0u;
+            if (job.aux0 == TZDB_VAL_ALL_NULL) {
+                s_val_lo = 0ULL;
+                s_val_hi = 0ULL;
+            } else {
+                const uint32_t need = (job.elem_bytes == 16u) ? 16u : 8u;
+                if (job.in_len < need + job.vbytes) {
+                    s_bad = 1u;
+                    (void)atomicExch(d_err, 1u);
+                } else {
+                    const uint8_t *d_in = inner_base + job.in_off;
+                    s_val_lo = DevReadU64Le(d_in);
+                    s_val_hi = (job.elem_bytes == 16u) ? DevReadU64Le(d_in + 8u) : 0ULL;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_bad == 0u) {
+            const FixedBatchJob job = jobs[s_job_idx];
+            const uint32_t r_begin = s_local_tile * kDecodeTileRows;
+            const uint32_t r_end = (r_begin + kDecodeTileRows < job.row_count)
+                                       ? (r_begin + kDecodeTileRows)
+                                       : job.row_count;
+            const uint64_t vlo = s_val_lo;
+            const uint64_t vhi = s_val_hi;
+            const uint32_t eb = job.elem_bytes;
+            for (uint32_t r = r_begin + tid; r < r_end; r += kBlockThreads) {
+                uint8_t *p = dst_vals + (job.dst_row_offset + static_cast<uint64_t>(r)) * eb;
+                if (eb == 16u) {
+                    __builtin_memcpy(p, &vlo, 8u);
+                    __builtin_memcpy(p + 8u, &vhi, 8u);
+                } else {
+                    __builtin_memcpy(p, &vlo, eb);
+                }
+            }
+        }
+        __syncthreads();
     }
-    uint64_t zz = 0ULL;
-    for (uint32_t b = 0u; b < active_bytes; ++b) {
-        zz |= static_cast<uint64_t>(planes[static_cast<size_t>(b) * row_count + r]) << (b * 8u);
-    }
-    const uint64_t signed_delta = (zz >> 1u) ^ (0ULL - (zz & 1ULL));
-    out_deltas[r] = signed_delta;
 }
 
-__global__ void FinalizeZigZagDeltaKernel(const uint64_t *prefix_deltas, uint32_t row_count,
-                                          uint32_t elem_bytes, uint64_t first_val,
-                                          uint64_t scale_factor, uint8_t *dst_vals,
-                                          uint64_t dst_row_offset) {
-    const uint32_t r =
-        static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (r >= row_count) return;
-    const uint64_t val = first_val + prefix_deltas[r] * scale_factor;
-    uint8_t *dst = dst_vals + (dst_row_offset + static_cast<uint64_t>(r)) * elem_bytes;
-    __builtin_memcpy(dst, &val, elem_bytes);
+__global__ void BatchDecodeFixedRawKernel(const FixedBatchJob *jobs, uint32_t num_jobs,
+                                          uint32_t total_tiles, const uint8_t *inner_base,
+                                          uint8_t *dst_vals, uint32_t *d_err) {
+    __shared__ uint32_t s_job_idx;
+    __shared__ uint32_t s_local_tile;
+    __shared__ uint32_t s_bad;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_tiles;
+         tile_id += static_cast<uint32_t>(gridDim.x)) {
+        if (tid == 0u) {
+            DevFindFixedJobTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
+            const FixedBatchJob &job = jobs[s_job_idx];
+            s_bad = 0u;
+            if (job.in_len < sizeof(TzdbInnerRawFixedHeader) + job.vbytes) {
+                s_bad = 1u;
+                (void)atomicExch(d_err, 1u);
+            } else {
+                TzdbInnerRawFixedHeader hdr{};
+                __builtin_memcpy(&hdr, inner_base + job.in_off, sizeof(hdr));
+                const uint64_t need = static_cast<uint64_t>(sizeof(hdr)) +
+                                      static_cast<uint64_t>(job.row_count) * job.elem_bytes;
+                if (hdr.num_rows != job.row_count || hdr.elem_bytes != job.elem_bytes ||
+                    need + static_cast<uint64_t>(job.vbytes) > static_cast<uint64_t>(job.in_len)) {
+                    s_bad = 1u;
+                    (void)atomicExch(d_err, 1u);
+                }
+            }
+        }
+        __syncthreads();
+        if (s_bad == 0u) {
+            const FixedBatchJob job = jobs[s_job_idx];
+            const uint32_t r_begin = s_local_tile * kDecodeTileRows;
+            const uint32_t r_end = (r_begin + kDecodeTileRows < job.row_count)
+                                       ? (r_begin + kDecodeTileRows)
+                                       : job.row_count;
+            const uint32_t eb = job.elem_bytes;
+            const uint8_t *src =
+                inner_base + job.in_off + sizeof(TzdbInnerRawFixedHeader) +
+                static_cast<uint64_t>(r_begin) * eb;
+            uint8_t *dst = dst_vals + (job.dst_row_offset + static_cast<uint64_t>(r_begin)) * eb;
+            const uint32_t copy_bytes = (r_end - r_begin) * eb;
+            if (copy_bytes >= 16u &&
+                ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 3u) ==
+                    0u) {
+                const uint32_t words = copy_bytes >> 2u;
+                const uint32_t *s32 = reinterpret_cast<const uint32_t *>(src);
+                uint32_t *d32 = reinterpret_cast<uint32_t *>(dst);
+                for (uint32_t w = tid; w < words; w += kBlockThreads) {
+                    d32[w] = s32[w];
+                }
+                const uint32_t tail = words << 2u;
+                for (uint32_t b = tail + tid; b < copy_bytes; b += kBlockThreads) {
+                    dst[b] = src[b];
+                }
+            } else {
+                for (uint32_t b = tid; b < copy_bytes; b += kBlockThreads) {
+                    dst[b] = src[b];
+                }
+            }
+        }
+        __syncthreads();
+    }
 }
 
-__global__ void DecodeFixedDictByteSplitKernel(const uint8_t *dict_vals, uint32_t num_dict,
-                                               const uint8_t *code_planes, uint32_t row_count,
-                                               uint32_t elem_bytes, uint32_t code_bytes,
-                                               uint8_t *dst_vals, uint64_t dst_row_offset,
-                                               uint32_t *d_err) {
-    const uint32_t r =
-        static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (r >= row_count) return;
-    uint32_t code = static_cast<uint32_t>(code_planes[r]);
-    if (code_bytes >= 2u) {
-        code |= static_cast<uint32_t>(code_planes[static_cast<size_t>(row_count) + r]) << 8u;
+__global__ void BatchFixedRlePrefixSumKernel(const FixedBatchJob *jobs, uint32_t num_jobs,
+                                             const uint8_t *inner_base, uint32_t *d_rle_ends,
+                                             uint32_t *d_err) {
+    __shared__ uint32_t s_tile[kDecodeTileRows];
+    __shared__ uint32_t s_scan[2][kBlockThreads];
+    __shared__ uint32_t s_num_runs;
+    __shared__ uint32_t s_lens_off;
+    __shared__ uint32_t s_bad;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t j = static_cast<uint32_t>(blockIdx.x); j < num_jobs;
+         j += static_cast<uint32_t>(gridDim.x)) {
+        if (j != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
+        const FixedBatchJob job = jobs[j];
+        if (tid == 0u) {
+            s_bad = 0u;
+            s_num_runs = 0u;
+            s_lens_off = 0u;
+            if (job.in_len < sizeof(TzdbInnerRleHeader) + job.vbytes) {
+                s_bad = 1u;
+                (void)atomicExch(d_err, 1u);
+            } else {
+                TzdbInnerRleHeader hdr{};
+                __builtin_memcpy(&hdr, inner_base + job.in_off, sizeof(hdr));
+                const uint64_t vals_raw =
+                    static_cast<uint64_t>(hdr.num_runs) * static_cast<uint64_t>(job.elem_bytes);
+                const uint64_t vals_padded = (vals_raw + 3ULL) & ~3ULL;
+                const uint64_t need = static_cast<uint64_t>(sizeof(hdr)) + vals_padded +
+                                      static_cast<uint64_t>(hdr.num_runs) * 4ULL;
+                if (hdr.num_runs == 0u || hdr.num_runs > job.aux1 ||
+                    hdr.num_rows != job.row_count || hdr.elem_bytes != job.elem_bytes ||
+                    need + static_cast<uint64_t>(job.vbytes) > static_cast<uint64_t>(job.in_len)) {
+                    s_bad = 1u;
+                    (void)atomicExch(d_err, 1u);
+                } else {
+                    s_num_runs = hdr.num_runs;
+                    s_lens_off = static_cast<uint32_t>(sizeof(hdr) + vals_padded);
+                }
+            }
+        }
+        __syncthreads();
+        if (s_bad != 0u) continue;
+
+        const uint32_t num_runs = s_num_runs;
+        const uint8_t *lens_bytes = inner_base + job.in_off + s_lens_off;
+        uint32_t *out_ends = d_rle_ends + job.aux0;
+        uint32_t carry = 0u;
+
+        for (uint32_t base = 0u; base < num_runs; base += kDecodeTileRows) {
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t local = tid + k * kBlockThreads;
+                const uint32_t idx = base + local;
+                s_tile[local] =
+                    (idx < num_runs) ? DevReadU32Le(lens_bytes + static_cast<size_t>(idx) * 4u) : 0u;
+            }
+            __syncthreads();
+
+            const uint32_t b4 = tid * 4u;
+            const uint32_t v0 = s_tile[b4 + 0u];
+            const uint32_t v1 = v0 + s_tile[b4 + 1u];
+            const uint32_t v2 = v1 + s_tile[b4 + 2u];
+            const uint32_t v3 = v2 + s_tile[b4 + 3u];
+
+            uint32_t tile_total = 0u;
+            const uint32_t t_inc = DevBlockInclusiveScan256<uint32_t>(v3, tid, s_scan, &tile_total);
+            const uint32_t t_exc = carry + (t_inc - v3);
+
+            s_tile[b4 + 0u] = t_exc + v0;
+            s_tile[b4 + 1u] = t_exc + v1;
+            s_tile[b4 + 2u] = t_exc + v2;
+            s_tile[b4 + 3u] = t_exc + v3;
+            __syncthreads();
+
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t local = tid + k * kBlockThreads;
+                const uint32_t idx = base + local;
+                if (idx < num_runs) {
+                    out_ends[idx] = s_tile[local];
+                }
+            }
+            __syncthreads();
+            carry += tile_total;
+        }
     }
-    if (code >= num_dict) {
-        (void)atomicExch(d_err, 1u);
-        return;
+}
+
+__global__ void BatchDecodeFixedRleKernel(const FixedBatchJob *jobs, uint32_t num_jobs,
+                                          uint32_t total_tiles, const uint8_t *inner_base,
+                                          const uint32_t *d_rle_ends, uint8_t *dst_vals) {
+    __shared__ uint32_t s_job_idx;
+    __shared__ uint32_t s_local_tile;
+    __shared__ uint32_t s_num_runs;
+    __shared__ uint32_t s_run_lo;
+    __shared__ uint32_t s_run_hi;
+    __shared__ uint32_t s_ends[kBlockThreads];
+    __shared__ uint8_t s_const_val[16];
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_tiles;
+         tile_id += static_cast<uint32_t>(gridDim.x)) {
+        if (tile_id != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
+        if (tid == 0u) {
+            DevFindFixedJobTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
+            const FixedBatchJob &job = jobs[s_job_idx];
+            s_num_runs = 0u;
+            if (job.in_len >= sizeof(TzdbInnerRleHeader) + job.vbytes) {
+                TzdbInnerRleHeader hdr{};
+                __builtin_memcpy(&hdr, inner_base + job.in_off, sizeof(hdr));
+                const uint64_t vals_raw =
+                    static_cast<uint64_t>(hdr.num_runs) * static_cast<uint64_t>(job.elem_bytes);
+                const uint64_t vals_padded = (vals_raw + 3ULL) & ~3ULL;
+                const uint64_t need = static_cast<uint64_t>(sizeof(hdr)) + vals_padded +
+                                      static_cast<uint64_t>(hdr.num_runs) * 4ULL;
+                if (hdr.num_runs > 0u && hdr.num_runs <= job.aux1 &&
+                    hdr.num_rows == job.row_count && hdr.elem_bytes == job.elem_bytes &&
+                    need + static_cast<uint64_t>(job.vbytes) <= static_cast<uint64_t>(job.in_len)) {
+                    s_num_runs = hdr.num_runs;
+                }
+            }
+        }
+        __syncthreads();
+        const uint32_t num_runs = s_num_runs;
+        if (num_runs == 0u) continue;
+
+        const FixedBatchJob job = jobs[s_job_idx];
+        const uint32_t r_begin = s_local_tile * kDecodeTileRows;
+        const uint32_t r_end = (r_begin + kDecodeTileRows < job.row_count)
+                                   ? (r_begin + kDecodeTileRows)
+                                   : job.row_count;
+        const uint32_t *run_ends = d_rle_ends + job.aux0;
+        const uint8_t *run_vals = inner_base + job.in_off + sizeof(TzdbInnerRleHeader);
+        const uint32_t eb = job.elem_bytes;
+
+        if (tid == 0u) {
+            uint32_t lo = 0u, hi = num_runs;
+            while (lo < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1u);
+                if (run_ends[mid] <= r_begin) lo = mid + 1u;
+                else hi = mid;
+            }
+            s_run_lo = (lo < num_runs) ? lo : (num_runs - 1u);
+        }
+        if (tid == 1u) {
+            const uint32_t r_last = r_end - 1u;
+            uint32_t lo = 0u, hi = num_runs;
+            while (lo < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1u);
+                if (run_ends[mid] <= r_last) lo = mid + 1u;
+                else hi = mid;
+            }
+            s_run_hi = (lo < num_runs) ? lo : (num_runs - 1u);
+        }
+        __syncthreads();
+
+        const uint32_t run_lo = s_run_lo;
+        const uint32_t run_hi = (s_run_hi >= run_lo) ? s_run_hi : run_lo;
+
+        if (run_lo == run_hi) {
+            if (tid < eb) {
+                s_const_val[tid] = run_vals[static_cast<uint64_t>(run_lo) * eb + tid];
+            }
+            __syncthreads();
+            for (uint32_t r = r_begin + tid; r < r_end; r += kBlockThreads) {
+                uint8_t *dst = dst_vals + (job.dst_row_offset + static_cast<uint64_t>(r)) * eb;
+                DevCopyElem(dst, s_const_val, eb);
+            }
+        } else {
+            const uint32_t span = run_hi - run_lo + 1u;
+            if (span <= kBlockThreads) {
+                if (tid < span) {
+                    s_ends[tid] = run_ends[run_lo + tid];
+                }
+                __syncthreads();
+                for (uint32_t r = r_begin + tid; r < r_end; r += kBlockThreads) {
+                    uint32_t lo = 0u, hi = span;
+                    while (lo < hi) {
+                        const uint32_t mid = lo + ((hi - lo) >> 1u);
+                        if (s_ends[mid] <= r) lo = mid + 1u;
+                        else hi = mid;
+                    }
+                    const uint32_t run_idx = run_lo + ((lo < span) ? lo : (span - 1u));
+                    const uint8_t *src = run_vals + static_cast<uint64_t>(run_idx) * eb;
+                    uint8_t *dst = dst_vals + (job.dst_row_offset + static_cast<uint64_t>(r)) * eb;
+                    DevCopyElem(dst, src, eb);
+                }
+            } else {
+                for (uint32_t r = r_begin + tid; r < r_end; r += kBlockThreads) {
+                    uint32_t lo = run_lo, hi = run_hi + 1u;
+                    while (lo < hi) {
+                        const uint32_t mid = lo + ((hi - lo) >> 1u);
+                        if (run_ends[mid] <= r) lo = mid + 1u;
+                        else hi = mid;
+                    }
+                    const uint32_t run_idx = (lo <= run_hi) ? lo : run_hi;
+                    const uint8_t *src = run_vals + static_cast<uint64_t>(run_idx) * eb;
+                    uint8_t *dst = dst_vals + (job.dst_row_offset + static_cast<uint64_t>(r)) * eb;
+                    DevCopyElem(dst, src, eb);
+                }
+            }
+        }
+        __syncthreads();
     }
-    const uint8_t *src = dict_vals + static_cast<uint64_t>(code) * elem_bytes;
-    uint8_t *dst = dst_vals + (dst_row_offset + static_cast<uint64_t>(r)) * elem_bytes;
-    for (uint32_t b = 0u; b < elem_bytes; ++b) dst[b] = src[b];
+}
+
+__global__ void BatchDecodeFixedForBpKernel(const FixedBatchJob *jobs, uint32_t num_jobs,
+                                            uint32_t total_tiles, const uint8_t *inner_base,
+                                            uint8_t *dst_vals, uint32_t *d_err) {
+    __shared__ uint32_t s_job_idx;
+    __shared__ uint32_t s_local_tile;
+    __shared__ uint64_t s_base_val;
+    __shared__ uint32_t s_bit_width;
+    __shared__ uint32_t s_bad;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_tiles;
+         tile_id += static_cast<uint32_t>(gridDim.x)) {
+        if (tid == 0u) {
+            DevFindFixedJobTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
+            const FixedBatchJob &job = jobs[s_job_idx];
+            s_bad = 0u;
+            if (job.in_len < sizeof(TzdbInnerForBpHeader) + job.vbytes) {
+                s_bad = 1u;
+                (void)atomicExch(d_err, 1u);
+            } else {
+                TzdbInnerForBpHeader hdr{};
+                __builtin_memcpy(&hdr, inner_base + job.in_off, sizeof(hdr));
+                const uint32_t pbytes = DevBitpackBytesU64(job.row_count, hdr.bit_width);
+                if (hdr.num_rows != job.row_count || hdr.elem_bytes != job.elem_bytes ||
+                    hdr.bit_width > 64u ||
+                    static_cast<uint64_t>(sizeof(hdr)) + static_cast<uint64_t>(pbytes) +
+                            static_cast<uint64_t>(job.vbytes) >
+                        static_cast<uint64_t>(job.in_len)) {
+                    s_bad = 1u;
+                    (void)atomicExch(d_err, 1u);
+                } else {
+                    uint64_t bv = 0ULL;
+                    __builtin_memcpy(&bv, &hdr.base_val, 8u);
+                    s_base_val = bv;
+                    s_bit_width = hdr.bit_width;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_bad == 0u) {
+            const FixedBatchJob job = jobs[s_job_idx];
+            const uint32_t r_begin = s_local_tile * kDecodeTileRows;
+            const uint32_t r_end = (r_begin + kDecodeTileRows < job.row_count)
+                                       ? (r_begin + kDecodeTileRows)
+                                       : job.row_count;
+            const uint8_t *packed = inner_base + job.in_off + sizeof(TzdbInnerForBpHeader);
+            const uint64_t base_val = s_base_val;
+            const uint32_t bw = s_bit_width;
+            const uint32_t eb = job.elem_bytes;
+            for (uint32_t r = r_begin + tid; r < r_end; r += kBlockThreads) {
+                const uint64_t val = base_val + DevUnpackU64(packed, r, bw);
+                uint8_t *dst = dst_vals + (job.dst_row_offset + static_cast<uint64_t>(r)) * eb;
+                __builtin_memcpy(dst, &val, eb);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void BatchDecodeFixedDeltaForBpKernel(const FixedBatchJob *jobs, uint32_t num_jobs,
+                                                 const uint8_t *inner_base, uint8_t *dst_vals,
+                                                 uint32_t *d_err) {
+    __shared__ uint64_t s_tile[kDecodeTileRows];
+    __shared__ uint64_t s_scan[2][kBlockThreads];
+    __shared__ uint64_t s_first_val;
+    __shared__ uint64_t s_min_delta;
+    __shared__ uint32_t s_bit_width;
+    __shared__ uint32_t s_bad;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t j = static_cast<uint32_t>(blockIdx.x); j < num_jobs;
+         j += static_cast<uint32_t>(gridDim.x)) {
+        if (j != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
+        const FixedBatchJob job = jobs[j];
+        if (tid == 0u) {
+            s_bad = 0u;
+            if (job.in_len < sizeof(TzdbInnerDeltaForBpHeader) + job.vbytes) {
+                s_bad = 1u;
+                (void)atomicExch(d_err, 1u);
+            } else {
+                TzdbInnerDeltaForBpHeader hdr{};
+                __builtin_memcpy(&hdr, inner_base + job.in_off, sizeof(hdr));
+                const uint32_t ndeltas = (job.row_count > 1u) ? (job.row_count - 1u) : 0u;
+                const uint32_t pbytes = DevBitpackBytesU64(ndeltas, hdr.bit_width);
+                if (hdr.num_rows != job.row_count || hdr.elem_bytes != job.elem_bytes ||
+                    hdr.bit_width > 64u ||
+                    static_cast<uint64_t>(sizeof(hdr)) + static_cast<uint64_t>(pbytes) +
+                            static_cast<uint64_t>(job.vbytes) >
+                        static_cast<uint64_t>(job.in_len)) {
+                    s_bad = 1u;
+                    (void)atomicExch(d_err, 1u);
+                } else {
+                    uint64_t fv = 0ULL, md = 0ULL;
+                    __builtin_memcpy(&fv, &hdr.first_val, 8u);
+                    __builtin_memcpy(&md, &hdr.min_delta, 8u);
+                    s_first_val = fv;
+                    s_min_delta = md;
+                    s_bit_width = hdr.bit_width;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_bad != 0u) continue;
+
+        const uint8_t *packed = inner_base + job.in_off + sizeof(TzdbInnerDeltaForBpHeader);
+        const uint64_t first_val = s_first_val;
+        const uint64_t min_delta = s_min_delta;
+        const uint32_t bw = s_bit_width;
+        const uint32_t eb = job.elem_bytes;
+        uint64_t carry = 0ULL;
+
+        for (uint32_t base = 0u; base < job.row_count; base += kDecodeTileRows) {
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t local = tid + k * kBlockThreads;
+                const uint32_t r = base + local;
+                uint64_t d = 0ULL;
+                if (r > 0u && r < job.row_count) {
+                    d = DevUnpackU64(packed, r - 1u, bw);
+                }
+                s_tile[local] = d;
+            }
+            __syncthreads();
+
+            const uint32_t b4 = tid * 4u;
+            const uint64_t v0 = s_tile[b4 + 0u];
+            const uint64_t v1 = v0 + s_tile[b4 + 1u];
+            const uint64_t v2 = v1 + s_tile[b4 + 2u];
+            const uint64_t v3 = v2 + s_tile[b4 + 3u];
+
+            uint64_t tile_total = 0ULL;
+            const uint64_t t_inc = DevBlockInclusiveScan256<uint64_t>(v3, tid, s_scan, &tile_total);
+            const uint64_t t_exc = carry + (t_inc - v3);
+
+            s_tile[b4 + 0u] = t_exc + v0;
+            s_tile[b4 + 1u] = t_exc + v1;
+            s_tile[b4 + 2u] = t_exc + v2;
+            s_tile[b4 + 3u] = t_exc + v3;
+            __syncthreads();
+
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                const uint32_t local = tid + k * kBlockThreads;
+                const uint32_t r = base + local;
+                if (r < job.row_count) {
+                    const uint64_t val =
+                        first_val + static_cast<uint64_t>(r) * min_delta + s_tile[local];
+                    uint8_t *dst = dst_vals + (job.dst_row_offset + static_cast<uint64_t>(r)) * eb;
+                    __builtin_memcpy(dst, &val, eb);
+                }
+            }
+            __syncthreads();
+            carry += tile_total;
+        }
+    }
+}
+
+__global__ void BatchDecodeFixedDictBpKernel(const FixedBatchJob *jobs, uint32_t num_jobs,
+                                             uint32_t total_tiles, const uint8_t *inner_base,
+                                             uint8_t *dst_vals, uint32_t *d_err) {
+    __shared__ uint32_t s_job_idx;
+    __shared__ uint32_t s_local_tile;
+    __shared__ uint32_t s_num_dict;
+    __shared__ uint32_t s_bit_width;
+    __shared__ uint32_t s_dict_padded;
+    __shared__ uint32_t s_bad;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_tiles;
+         tile_id += static_cast<uint32_t>(gridDim.x)) {
+        if (tid == 0u) {
+            DevFindFixedJobTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
+            const FixedBatchJob &job = jobs[s_job_idx];
+            s_bad = 0u;
+            if (job.in_len < sizeof(TzdbInnerDictBpHeader) + job.vbytes) {
+                s_bad = 1u;
+                (void)atomicExch(d_err, 1u);
+            } else {
+                TzdbInnerDictBpHeader hdr{};
+                __builtin_memcpy(&hdr, inner_base + job.in_off, sizeof(hdr));
+                const uint64_t dict_raw =
+                    static_cast<uint64_t>(hdr.num_dict) * static_cast<uint64_t>(job.elem_bytes);
+                const uint64_t dict_padded = (dict_raw + 3ULL) & ~3ULL;
+                const uint32_t pbytes = DevBitpackBytesU32(job.row_count, hdr.bit_width);
+                if (hdr.num_dict == 0u || hdr.num_rows != job.row_count ||
+                    hdr.elem_bytes != job.elem_bytes || hdr.bit_width > 32u ||
+                    static_cast<uint64_t>(sizeof(hdr)) + dict_padded +
+                            static_cast<uint64_t>(pbytes) + static_cast<uint64_t>(job.vbytes) >
+                        static_cast<uint64_t>(job.in_len)) {
+                    s_bad = 1u;
+                    (void)atomicExch(d_err, 1u);
+                } else {
+                    s_num_dict = hdr.num_dict;
+                    s_bit_width = hdr.bit_width;
+                    s_dict_padded = static_cast<uint32_t>(dict_padded);
+                }
+            }
+        }
+        __syncthreads();
+        if (s_bad == 0u) {
+            const FixedBatchJob job = jobs[s_job_idx];
+            const uint32_t r_begin = s_local_tile * kDecodeTileRows;
+            const uint32_t r_end = (r_begin + kDecodeTileRows < job.row_count)
+                                       ? (r_begin + kDecodeTileRows)
+                                       : job.row_count;
+            const uint8_t *dict_vals = inner_base + job.in_off + sizeof(TzdbInnerDictBpHeader);
+            const uint8_t *packed_codes = dict_vals + s_dict_padded;
+            const uint32_t num_dict = s_num_dict;
+            const uint32_t bw = s_bit_width;
+            const uint32_t eb = job.elem_bytes;
+            for (uint32_t r = r_begin + tid; r < r_end; r += kBlockThreads) {
+                const uint32_t code = DevUnpackU32(packed_codes, r, bw);
+                if (code >= num_dict) {
+                    (void)atomicExch(d_err, 1u);
+                } else {
+                    const uint8_t *src = dict_vals + static_cast<uint64_t>(code) * eb;
+                    uint8_t *dst = dst_vals + (job.dst_row_offset + static_cast<uint64_t>(r)) * eb;
+                    DevCopyElem(dst, src, eb);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void BatchDecodeFixedByteSplitKernel(const FixedBatchJob *jobs, uint32_t num_jobs,
+                                                uint32_t total_tiles, const uint8_t *inner_base,
+                                                uint8_t *dst_vals, uint32_t *d_err) {
+    __shared__ uint64_t s_tile[kDecodeTileRows];
+    __shared__ uint64_t s_scan[2][kBlockThreads];
+    __shared__ uint32_t s_job_idx;
+    __shared__ uint32_t s_local_tile;
+    __shared__ uint64_t s_base_val;
+    __shared__ uint64_t s_scale_factor;
+    __shared__ uint32_t s_active_bytes;
+    __shared__ uint32_t s_is_zigzag;
+    __shared__ uint32_t s_bad;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_tiles;
+         tile_id += static_cast<uint32_t>(gridDim.x)) {
+        if (tile_id != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
+        if (tid == 0u) {
+            DevFindFixedJobTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
+            const FixedBatchJob &job = jobs[s_job_idx];
+            s_bad = 0u;
+            s_is_zigzag = 0u;
+            if (job.in_len < sizeof(TzdbInnerByteSplitHeader) + job.vbytes) {
+                s_bad = 1u;
+                (void)atomicExch(d_err, 1u);
+            } else {
+                TzdbInnerByteSplitHeader hdr{};
+                __builtin_memcpy(&hdr, inner_base + job.in_off, sizeof(hdr));
+                const uint64_t planes_bytes = static_cast<uint64_t>(hdr.active_bytes) *
+                                              static_cast<uint64_t>(job.row_count);
+                const bool is_zz = ((hdr.flags & TZDB_BS_FLAG_ZIGZAG_DELTA) != 0u);
+                if (hdr.num_rows != job.row_count || hdr.elem_bytes != job.elem_bytes ||
+                    hdr.active_bytes == 0u || hdr.active_bytes > job.elem_bytes ||
+                    (is_zz && job.elem_bytes > 8u) ||
+                    static_cast<uint64_t>(sizeof(hdr)) + planes_bytes +
+                            static_cast<uint64_t>(job.vbytes) >
+                        static_cast<uint64_t>(job.in_len)) {
+                    s_bad = 1u;
+                    (void)atomicExch(d_err, 1u);
+                } else {
+                    s_base_val = hdr.base_val;
+                    s_scale_factor =
+                        ((hdr.flags & TZDB_BS_FLAG_SCALED) != 0u && hdr.scale_factor > 1ULL)
+                            ? hdr.scale_factor
+                            : 1ULL;
+                    s_active_bytes = hdr.active_bytes;
+                    s_is_zigzag = is_zz ? 1u : 0u;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_bad != 0u) continue;
+
+        const FixedBatchJob job = jobs[s_job_idx];
+        const uint8_t *planes = inner_base + job.in_off + sizeof(TzdbInnerByteSplitHeader);
+        const uint32_t eb = job.elem_bytes;
+        const uint32_t active_bytes = s_active_bytes;
+        const uint64_t base_val = s_base_val;
+        const uint64_t scale_factor = s_scale_factor;
+
+        if (s_is_zigzag != 0u) {
+            if (s_local_tile != 0u) continue;
+            uint64_t carry = 0ULL;
+            for (uint32_t base = 0u; base < job.row_count; base += kDecodeTileRows) {
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t local = tid + k * kBlockThreads;
+                    const uint32_t r = base + local;
+                    uint64_t sdelta = 0ULL;
+                    if (r > 0u && r < job.row_count) {
+                        uint64_t zz = 0ULL;
+                        for (uint32_t b = 0u; b < active_bytes; ++b) {
+                            zz |= static_cast<uint64_t>(
+                                      planes[static_cast<size_t>(b) * job.row_count + r])
+                                  << (b * 8u);
+                        }
+                        sdelta = (zz >> 1u) ^ (0ULL - (zz & 1ULL));
+                    }
+                    s_tile[local] = sdelta;
+                }
+                __syncthreads();
+
+                const uint32_t b4 = tid * 4u;
+                const uint64_t v0 = s_tile[b4 + 0u];
+                const uint64_t v1 = v0 + s_tile[b4 + 1u];
+                const uint64_t v2 = v1 + s_tile[b4 + 2u];
+                const uint64_t v3 = v2 + s_tile[b4 + 3u];
+
+                uint64_t tile_total = 0ULL;
+                const uint64_t t_inc =
+                    DevBlockInclusiveScan256<uint64_t>(v3, tid, s_scan, &tile_total);
+                const uint64_t t_exc = carry + (t_inc - v3);
+
+                s_tile[b4 + 0u] = t_exc + v0;
+                s_tile[b4 + 1u] = t_exc + v1;
+                s_tile[b4 + 2u] = t_exc + v2;
+                s_tile[b4 + 3u] = t_exc + v3;
+                __syncthreads();
+
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t local = tid + k * kBlockThreads;
+                    const uint32_t r = base + local;
+                    if (r < job.row_count) {
+                        const uint64_t val = base_val + s_tile[local] * scale_factor;
+                        uint8_t *dst =
+                            dst_vals + (job.dst_row_offset + static_cast<uint64_t>(r)) * eb;
+                        __builtin_memcpy(dst, &val, eb);
+                    }
+                }
+                __syncthreads();
+                carry += tile_total;
+            }
+        } else {
+            const uint32_t r_begin = s_local_tile * kDecodeTileRows;
+            const uint32_t r_end = (r_begin + kDecodeTileRows < job.row_count)
+                                       ? (r_begin + kDecodeTileRows)
+                                       : job.row_count;
+            if (eb == 16u) {
+                for (uint32_t r = r_begin + tid; r < r_end; r += kBlockThreads) {
+                    uint8_t *dst = dst_vals + (job.dst_row_offset + static_cast<uint64_t>(r)) * 16u;
+                    for (uint32_t b = 0u; b < active_bytes; ++b) {
+                        dst[b] = planes[static_cast<size_t>(b) * job.row_count + r];
+                    }
+                    for (uint32_t b = active_bytes; b < 16u; ++b) {
+                        dst[b] = 0u;
+                    }
+                }
+            } else {
+                for (uint32_t r = r_begin + tid; r < r_end; r += kBlockThreads) {
+                    uint64_t delta = 0ULL;
+                    for (uint32_t b = 0u; b < active_bytes; ++b) {
+                        delta |= static_cast<uint64_t>(
+                                     planes[static_cast<size_t>(b) * job.row_count + r])
+                                 << (b * 8u);
+                    }
+                    const uint64_t val = base_val + delta * scale_factor;
+                    uint8_t *dst = dst_vals + (job.dst_row_offset + static_cast<uint64_t>(r)) * eb;
+                    __builtin_memcpy(dst, &val, eb);
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__global__ void BatchDecodeFixedDictByteSplitKernel(const FixedBatchJob *jobs, uint32_t num_jobs,
+                                                    uint32_t total_tiles, const uint8_t *inner_base,
+                                                    uint8_t *dst_vals, uint32_t *d_err) {
+    __shared__ uint32_t s_job_idx;
+    __shared__ uint32_t s_local_tile;
+    __shared__ uint32_t s_num_dict;
+    __shared__ uint32_t s_code_bytes;
+    __shared__ uint32_t s_dict_padded;
+    __shared__ uint32_t s_bad;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_tiles;
+         tile_id += static_cast<uint32_t>(gridDim.x)) {
+        if (tid == 0u) {
+            DevFindFixedJobTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
+            const FixedBatchJob &job = jobs[s_job_idx];
+            s_bad = 0u;
+            if (job.in_len < sizeof(TzdbInnerDictBsHeader) + job.vbytes) {
+                s_bad = 1u;
+                (void)atomicExch(d_err, 1u);
+            } else {
+                TzdbInnerDictBsHeader hdr{};
+                __builtin_memcpy(&hdr, inner_base + job.in_off, sizeof(hdr));
+                const uint64_t dict_raw =
+                    static_cast<uint64_t>(hdr.num_dict) * static_cast<uint64_t>(job.elem_bytes);
+                const uint64_t dict_padded = (dict_raw + 7ULL) & ~7ULL;
+                const uint64_t cbytes = static_cast<uint64_t>(hdr.code_bytes) *
+                                        static_cast<uint64_t>(job.row_count);
+                if (hdr.num_dict == 0u || hdr.num_dict > 65536u ||
+                    hdr.num_rows != job.row_count || hdr.elem_bytes != job.elem_bytes ||
+                    (hdr.code_bytes != 1u && hdr.code_bytes != 2u) ||
+                    static_cast<uint64_t>(sizeof(hdr)) + dict_padded + cbytes +
+                            static_cast<uint64_t>(job.vbytes) >
+                        static_cast<uint64_t>(job.in_len)) {
+                    s_bad = 1u;
+                    (void)atomicExch(d_err, 1u);
+                } else {
+                    s_num_dict = hdr.num_dict;
+                    s_code_bytes = hdr.code_bytes;
+                    s_dict_padded = static_cast<uint32_t>(dict_padded);
+                }
+            }
+        }
+        __syncthreads();
+        if (s_bad == 0u) {
+            const FixedBatchJob job = jobs[s_job_idx];
+            const uint32_t r_begin = s_local_tile * kDecodeTileRows;
+            const uint32_t r_end = (r_begin + kDecodeTileRows < job.row_count)
+                                       ? (r_begin + kDecodeTileRows)
+                                       : job.row_count;
+            const uint8_t *dict_vals = inner_base + job.in_off + sizeof(TzdbInnerDictBsHeader);
+            const uint8_t *code_planes = dict_vals + s_dict_padded;
+            const uint32_t num_dict = s_num_dict;
+            const uint32_t code_bytes = s_code_bytes;
+            const uint32_t eb = job.elem_bytes;
+            for (uint32_t r = r_begin + tid; r < r_end; r += kBlockThreads) {
+                uint32_t code = static_cast<uint32_t>(code_planes[r]);
+                if (code_bytes >= 2u) {
+                    code |= static_cast<uint32_t>(code_planes[static_cast<size_t>(job.row_count) + r])
+                            << 8u;
+                }
+                if (code >= num_dict) {
+                    (void)atomicExch(d_err, 1u);
+                } else {
+                    const uint8_t *src = dict_vals + static_cast<uint64_t>(code) * eb;
+                    uint8_t *dst = dst_vals + (job.dst_row_offset + static_cast<uint64_t>(r)) * eb;
+                    DevCopyElem(dst, src, eb);
+                }
+            }
+        }
+        __syncthreads();
+    }
 }
 
 // ============================================================================
@@ -2843,7 +3721,7 @@ __global__ void VarcharBitpackCodesKernel(const uint32_t *d_row_rep, const uint3
 }
 
 // ============================================================================
-// GPU VARCHAR Inner Decode Kernels (Direct to Backwards LOCAL_DICT in VRAM)
+// Batched Multi-RG GPU VARCHAR Inner Decode Kernels (Direct to LOCAL_DICT)
 // ============================================================================
 
 __device__ __forceinline__ uint16_t DevEncodeVNativeLen(uint32_t len) {
@@ -2851,25 +3729,129 @@ __device__ __forceinline__ uint16_t DevEncodeVNativeLen(uint32_t len) {
     return (len >= 32766u) ? static_cast<uint16_t>(0x7FFEu) : static_cast<uint16_t>(len);
 }
 
-__global__ void DecodeVarcharFcDictGroupsKernel(const uint8_t *fc_stream, uint32_t fc_stream_bytes,
-                                                const uint32_t *restart_offsets,
-                                                const uint32_t *restart_out_offsets,
-                                                uint32_t dict_entries, uint32_t total_dict_bytes,
-                                                uint32_t num_groups, uint32_t restart_interval,
-                                                uint8_t *rg_bytes, uint32_t *rg_dict_ends,
-                                                uint64_t *rg_dict_full_hash,
-                                                uint16_t *rg_dict_entry_len, uint32_t *d_err) {
-    const uint32_t g = static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (g >= num_groups) return;
+__device__ __forceinline__ uint32_t DevBitsRequiredU32(uint32_t max_val) {
+    uint32_t bits = 0u;
+    while (max_val != 0u) {
+        max_val >>= 1u;
+        ++bits;
+    }
+    return bits;
+}
 
+__device__ __forceinline__ void DevFindVarcharJobByRowTile(const VarcharBatchJob *jobs,
+                                                           uint32_t num_jobs, uint32_t tile_id,
+                                                           uint32_t &out_job_idx,
+                                                           uint32_t &out_local_tile) {
+    uint32_t lo = 0u, hi = num_jobs;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (jobs[mid].row_tile_end <= tile_id) lo = mid + 1u;
+        else hi = mid;
+    }
+    out_job_idx = lo;
+    const uint32_t prev = (lo == 0u) ? 0u : jobs[lo - 1u].row_tile_end;
+    out_local_tile = tile_id - prev;
+}
+
+__device__ __forceinline__ void DevFindVarcharJobByByteTile(const VarcharBatchJob *jobs,
+                                                            uint32_t num_jobs, uint32_t tile_id,
+                                                            uint32_t &out_job_idx,
+                                                            uint32_t &out_local_tile) {
+    uint32_t lo = 0u, hi = num_jobs;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (jobs[mid].byte_tile_end <= tile_id) lo = mid + 1u;
+        else hi = mid;
+    }
+    out_job_idx = lo;
+    const uint32_t prev = (lo == 0u) ? 0u : jobs[lo - 1u].byte_tile_end;
+    out_local_tile = tile_id - prev;
+}
+
+__device__ __forceinline__ void DevFindVarcharJobByEntryTile(const VarcharBatchJob *jobs,
+                                                             uint32_t num_jobs, uint32_t tile_id,
+                                                             uint32_t &out_job_idx,
+                                                             uint32_t &out_local_tile) {
+    uint32_t lo = 0u, hi = num_jobs;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (jobs[mid].entry_tile_end <= tile_id) lo = mid + 1u;
+        else hi = mid;
+    }
+    out_job_idx = lo;
+    const uint32_t prev = (lo == 0u) ? 0u : jobs[lo - 1u].entry_tile_end;
+    out_local_tile = tile_id - prev;
+}
+
+__device__ __forceinline__ void DevFindVarcharJobByGroupTile(const VarcharBatchJob *jobs,
+                                                             uint32_t num_jobs, uint32_t tile_id,
+                                                             uint32_t &out_job_idx,
+                                                             uint32_t &out_local_tile) {
+    uint32_t lo = 0u, hi = num_jobs;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (jobs[mid].group_tile_end <= tile_id) lo = mid + 1u;
+        else hi = mid;
+    }
+    out_job_idx = lo;
+    const uint32_t prev = (lo == 0u) ? 0u : jobs[lo - 1u].group_tile_end;
+    out_local_tile = tile_id - prev;
+}
+
+// Validates a TZDB_INNER_VARCHAR_DICT_SUBSTREAM header directly on GPU.
+// Returns 0 if valid, 1 on corrupt input, 2 on caller meta-hint mismatch.
+__device__ __forceinline__ uint32_t DevValidateDictSubstreamHdr(
+    const VarcharBatchJob &job, const uint8_t *d_in, TzdbInnerVarcharDictSubstreamHeader &sh) {
+    if (job.in_len < sizeof(sh)) return 1u;
+    __builtin_memcpy(&sh, d_in, sizeof(sh));
+    if (sh.num_rows != job.row_count || sh.dict_entries == 0u ||
+        sh.code_bytes < 1u || sh.code_bytes > 3u) {
+        return 1u;
+    }
+    const uint64_t codes_bytes =
+        static_cast<uint64_t>(sh.code_bytes) * static_cast<uint64_t>(job.row_count);
+    if (sh.ends_mode == 2u) {
+        const uint32_t ng =
+            (sh.dict_entries + TZDB_FC_RESTART_INTERVAL - 1u) / TZDB_FC_RESTART_INTERVAL;
+        const uint32_t exp_ends_bytes = ng * 8u;
+        const uint64_t ends_padded = (static_cast<uint64_t>(sh.ends_bytes) + 7ULL) & ~7ULL;
+        const uint64_t fc_padded = (static_cast<uint64_t>(sh.fc_stream_bytes) + 7ULL) & ~7ULL;
+        if (sh.bytes_backwards != 2u || sh.ends_bytes != exp_ends_bytes ||
+            static_cast<uint64_t>(sizeof(sh)) + ends_padded + fc_padded + codes_bytes >
+                static_cast<uint64_t>(job.in_len)) {
+            return 1u;
+        }
+    } else {
+        const uint32_t exp_ends_bytes =
+            (sh.ends_mode == 1u) ? (sh.dict_entries * 2u) : (sh.dict_entries * 4u);
+        const uint64_t ends_padded = (static_cast<uint64_t>(sh.ends_bytes) + 7ULL) & ~7ULL;
+        const uint64_t bytes_padded = (static_cast<uint64_t>(sh.total_dict_bytes) + 7ULL) & ~7ULL;
+        if ((sh.ends_mode != 0u && sh.ends_mode != 1u) || sh.ends_bytes != exp_ends_bytes ||
+            static_cast<uint64_t>(sizeof(sh)) + ends_padded + bytes_padded + codes_bytes >
+                static_cast<uint64_t>(job.in_len)) {
+            return 1u;
+        }
+    }
+    if ((job.flags & 0x100u) != 0u &&
+        (sh.dict_entries != job.dict_entries || sh.total_dict_bytes != job.bytes_len)) {
+        return 2u;
+    }
+    return 0u;
+}
+
+__device__ __forceinline__ void DevDecodeFcGroup(
+    const uint8_t *fc_stream, uint32_t fc_stream_bytes, const uint8_t *ro_bytes,
+    const uint8_t *roo_bytes, uint32_t g, uint32_t dict_entries, uint32_t total_dict_bytes,
+    uint32_t restart_interval, uint8_t *rg_bytes, uint32_t *rg_dict_ends,
+    uint64_t *rg_dict_full_hash, uint16_t *rg_dict_entry_len, uint32_t *d_err) {
     const uint32_t e_begin = g * restart_interval;
     uint32_t e_end = e_begin + restart_interval;
     if (e_end > dict_entries) e_end = dict_entries;
 
-    uint32_t fpos = restart_offsets[g];
-    uint32_t cum_out = restart_out_offsets[g];
+    uint32_t fpos = DevReadU32Le(ro_bytes + static_cast<size_t>(g) * 4u);
+    uint32_t cum_out = DevReadU32Le(roo_bytes + static_cast<size_t>(g) * 4u);
     if (fpos > fc_stream_bytes || cum_out > total_dict_bytes) {
-        (void)atomicExch(d_err, 1u);
+        (void)atomicOr(d_err, 1u);
         return;
     }
 
@@ -2878,26 +3860,26 @@ __global__ void DecodeVarcharFcDictGroupsKernel(const uint8_t *fc_stream, uint32
 
     for (uint32_t e = e_begin; e < e_end; ++e) {
         if (fpos + 2u > fc_stream_bytes) {
-            (void)atomicExch(d_err, 1u);
+            (void)atomicOr(d_err, 1u);
             return;
         }
         const uint32_t lcp = static_cast<uint32_t>(fc_stream[fpos++]);
         uint32_t suf_len = static_cast<uint32_t>(fc_stream[fpos++]);
         if (suf_len == 255u) {
             if (fpos + 4u > fc_stream_bytes) {
-                (void)atomicExch(d_err, 1u);
+                (void)atomicOr(d_err, 1u);
                 return;
             }
             suf_len = DevReadU32Le(fc_stream + fpos);
             fpos += 4u;
         }
         if (lcp > prev_len || suf_len > fc_stream_bytes - fpos) {
-            (void)atomicExch(d_err, 1u);
+            (void)atomicOr(d_err, 1u);
             return;
         }
         const uint32_t full_len = lcp + suf_len;
         if (full_len > total_dict_bytes - cum_out) {
-            (void)atomicExch(d_err, 1u);
+            (void)atomicOr(d_err, 1u);
             return;
         }
 
@@ -2916,7 +3898,6 @@ __global__ void DecodeVarcharFcDictGroupsKernel(const uint8_t *fc_stream, uint32
 
         uint8_t *cur_ptr = nullptr;
         if (full_len > 0u) {
-            // Backwards LOCAL_DICT pool: entry e occupies [total_dict_bytes - cum_end .. total_dict_bytes - cum_out).
             cur_ptr = rg_bytes + (total_dict_bytes - cum_end);
             for (uint32_t k = 0u; k < lcp; ++k) {
                 cur_ptr[k] = prev_ptr[k];
@@ -2939,249 +3920,859 @@ __global__ void DecodeVarcharFcDictGroupsKernel(const uint8_t *fc_stream, uint32
     }
 }
 
-__global__ void DecodeVarcharFcCodesKernel(const uint8_t *packed_codes, uint32_t row_count,
-                                           uint32_t bit_width, uint32_t dict_entries,
-                                           uint32_t *rg_codes, uint32_t *rg_weights,
-                                           uint32_t *d_err) {
-    __shared__ uint32_t s_hist[kBlockThreads];
-    __shared__ uint32_t s_hot_cnt[kBlockThreads];
-    __shared__ uint32_t s_hot_code;
+// 1-launch batched dictionary ends/lens-scan (or legacy FC decode) for all DICT_SUBSTREAM RGs.
+// Fuses u16->u32 length expansion + tiled SMEM inclusive prefix sum for arbitrary dict_entries.
+__global__ void BatchDecodeVarcharDictSubstreamDictKernel(
+    const VarcharBatchJob *jobs, uint32_t num_jobs, const uint8_t *inner_base, uint8_t *d_bytes,
+    uint32_t *d_ends, uint64_t *d_hash, uint16_t *d_len, VarcharBatchMetaOut *d_vmeta_out,
+    uint32_t *d_err) {
+    __shared__ uint32_t s_tile[kDecodeTileRows];
+    __shared__ uint32_t s_scan[2][kBlockThreads];
+    __shared__ TzdbInnerVarcharDictSubstreamHeader s_sh;
+    __shared__ uint32_t s_status;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
 
-    const uint32_t tx = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t r = static_cast<uint32_t>(blockIdx.x) * kBlockThreads + tx;
-    s_hist[tx] = 0u;
-    s_hot_cnt[tx] = 0u;
-    if (tx == 0u) s_hot_code = 0xFFFFFFFFu;
-
-    bool valid = (r < row_count);
-    uint32_t code = 0u;
-    if (valid) {
-        code = DevUnpackU32(packed_codes, r, bit_width);
-        if (code >= dict_entries) {
-            (void)atomicExch(d_err, 1u);
-            valid = false;
-        } else {
-            rg_codes[r] = code;
-            if (tx == 0u) s_hot_code = code;
-        }
-    }
-    __syncthreads();
-
-    if (!rg_weights) return;
-
-    const uint32_t hot = s_hot_code;
-    if (valid) {
-        if (code == hot) {
-            s_hot_cnt[tx] = 1u;
-        } else if (code < kBlockThreads) {
-            (void)atomicAdd(&s_hist[code], 1u);
-        } else {
-            (void)atomicAdd(&rg_weights[code], 1u);
-        }
-    }
-    __syncthreads();
-
-    for (uint32_t stride = kBlockThreads >> 1u; stride > 0u; stride >>= 1u) {
-        if (tx < stride) {
-            s_hot_cnt[tx] += s_hot_cnt[tx + stride];
-        }
-        __syncthreads();
-    }
-    if (tx == 0u && hot < dict_entries && s_hot_cnt[0] != 0u) {
-        (void)atomicAdd(&rg_weights[hot], s_hot_cnt[0]);
-    }
-    if (tx < dict_entries && s_hist[tx] != 0u) {
-        (void)atomicAdd(&rg_weights[tx], s_hist[tx]);
-    }
-}
-
-__global__ void DecodeVarcharConstKernel(const uint8_t *str_bytes, uint32_t str_len,
-                                         uint32_t row_count, uint8_t validity_mode,
-                                         const uint64_t *valid_bits, uint8_t *rg_bytes,
-                                         uint32_t *rg_dict_ends, uint32_t *rg_codes,
-                                         uint32_t *rg_weights, uint64_t *rg_dict_full_hash,
-                                         uint16_t *rg_dict_entry_len) {
-    const uint32_t tid = static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (tid == 0u) {
-        rg_dict_ends[0] = 0u;
-        if (rg_dict_full_hash) rg_dict_full_hash[0] = 0ULL;
-        if (rg_dict_entry_len) rg_dict_entry_len[0] = 0xFFFFu;
-        if (validity_mode != TZDB_VAL_ALL_NULL) {
-            rg_dict_ends[1] = str_len;
-            for (uint32_t k = 0u; k < str_len; ++k) rg_bytes[k] = str_bytes[k];
-            if (rg_dict_full_hash) {
-                rg_dict_full_hash[1] = (str_len > 0u) ? DevHashBytes64(str_bytes, str_len) : 0ULL;
+    for (uint32_t j = static_cast<uint32_t>(blockIdx.x); j < num_jobs;
+         j += static_cast<uint32_t>(gridDim.x)) {
+        if (j != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
+        const VarcharBatchJob job = jobs[j];
+        const uint8_t *d_in = inner_base + job.in_off;
+        if (tid == 0u) {
+            TzdbInnerVarcharDictSubstreamHeader sh{};
+            const uint32_t st = DevValidateDictSubstreamHdr(job, d_in, sh);
+            s_status = st;
+            if (st != 0u) {
+                (void)atomicOr(d_err, st);
+            } else {
+                s_sh = sh;
+                if (d_vmeta_out != nullptr) {
+                    d_vmeta_out[job.orig_idx].empty_code = sh.empty_code;
+                    d_vmeta_out[job.orig_idx].has_null = static_cast<uint32_t>(sh.has_null);
+                    d_vmeta_out[job.orig_idx].bit_width = sh.code_bytes * 8u;
+                    d_vmeta_out[job.orig_idx]._pad = 0u;
+                }
             }
-            if (rg_dict_entry_len) rg_dict_entry_len[1] = DevEncodeVNativeLen(str_len);
         }
-    }
-    if (tid >= row_count) return;
-    uint32_t code = 1u;
-    if (validity_mode == TZDB_VAL_ALL_NULL) {
-        code = 0u;
-    } else if (validity_mode == TZDB_VAL_BITMASK && valid_bits != nullptr) {
-        code = DevValidBit(valid_bits, tid) ? 1u : 0u;
-    }
-    rg_codes[tid] = code;
-    if (rg_weights) (void)atomicAdd(&rg_weights[code], 1u);
-}
+        __syncthreads();
+        if (s_status != 0u) continue;
 
-__global__ void DecodeVarcharRawToLocalDictKernel(const uint32_t *offsets, const uint8_t *bytes,
-                                                  uint32_t total_bytes, uint32_t row_count,
-                                                  uint8_t validity_mode, const uint64_t *valid_bits,
-                                                  uint8_t *rg_bytes, uint32_t *rg_dict_ends,
-                                                  uint32_t *rg_codes, uint32_t *rg_weights,
-                                                  uint64_t *rg_dict_full_hash,
-                                                  uint16_t *rg_dict_entry_len, uint32_t *d_err) {
-    const uint32_t r = static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (r == 0u) {
-        rg_dict_ends[0] = 0u;
-        if (rg_dict_full_hash) rg_dict_full_hash[0] = 0ULL;
-        if (rg_dict_entry_len) rg_dict_entry_len[0] = 0xFFFFu;
-    }
-    if (r >= row_count) return;
-    const uint32_t off0 = offsets[r];
-    const uint32_t off1 = offsets[r + 1u];
-    if (off0 > off1 || off1 > total_bytes) {
-        (void)atomicExch(d_err, 1u);
-        return;
-    }
-    const uint32_t len = off1 - off0;
-    const uint32_t e = r + 1u;
-    rg_dict_ends[e] = off1;
-    uint8_t *dst_ptr = nullptr;
-    if (len > 0u) {
-        dst_ptr = rg_bytes + (total_bytes - off1);
-        for (uint32_t k = 0u; k < len; ++k) dst_ptr[k] = bytes[off0 + k];
-    }
-    if (rg_dict_full_hash) {
-        rg_dict_full_hash[e] = (len > 0u) ? DevHashBytes64(dst_ptr, len) : 0ULL;
-    }
-    if (rg_dict_entry_len) {
-        rg_dict_entry_len[e] = DevEncodeVNativeLen(len);
-    }
-    bool valid = true;
-    if (validity_mode == TZDB_VAL_ALL_NULL) valid = false;
-    else if (validity_mode == TZDB_VAL_BITMASK && valid_bits != nullptr) valid = DevValidBit(valid_bits, r);
-    const uint32_t code = valid ? e : 0u;
-    rg_codes[r] = code;
-    if (rg_weights) (void)atomicAdd(&rg_weights[code], 1u);
-}
+        const TzdbInnerVarcharDictSubstreamHeader sh = s_sh;
+        uint32_t *rg_ends = d_ends + job.dict_ends_off;
 
-__global__ void ExpandU16LensToU32Kernel(const uint16_t *lens, uint32_t count, uint32_t *out_u32) {
-    const uint32_t i =
-        static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (i < count) {
-        out_u32[i] = static_cast<uint32_t>(lens[i]);
-    }
-}
+        if (sh.ends_mode == 1u) {
+            const uint8_t *lens_p = d_in + sizeof(sh);
+            const uint32_t n = sh.dict_entries;
+            uint32_t carry = 0u;
+            for (uint32_t base = 0u; base < n; base += kDecodeTileRows) {
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t local = tid + k * kBlockThreads;
+                    const uint32_t idx = base + local;
+                    s_tile[local] = (idx < n)
+                                        ? static_cast<uint32_t>(
+                                              DevReadU16Le(lens_p + static_cast<size_t>(idx) * 2u))
+                                        : 0u;
+                }
+                __syncthreads();
 
-__global__ void ReverseForwardDictBytesKernel(const uint8_t *fwd_bytes, const uint32_t *dict_ends,
-                                              uint32_t dict_entries, uint32_t total_dict_bytes,
-                                              uint8_t *bwd_bytes, uint32_t *d_err) {
-    const uint32_t e =
-        static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (e == 0u || e >= dict_entries) return;
-    const uint32_t off0 = dict_ends[e - 1u];
-    const uint32_t off1 = dict_ends[e];
-    if (off0 > off1 || off1 > total_dict_bytes) {
-        (void)atomicExch(d_err, 1u);
-        return;
-    }
-    const uint32_t len = off1 - off0;
-    if (len > 0u) {
-        uint8_t *dst = bwd_bytes + (total_dict_bytes - off1);
-        for (uint32_t k = 0u; k < len; ++k) dst[k] = fwd_bytes[off0 + k];
-    }
-}
+                const uint32_t b4 = tid * 4u;
+                const uint32_t v0 = s_tile[b4 + 0u];
+                const uint32_t v1 = v0 + s_tile[b4 + 1u];
+                const uint32_t v2 = v1 + s_tile[b4 + 2u];
+                const uint32_t v3 = v2 + s_tile[b4 + 3u];
 
-__global__ void HashLocalDictEntriesKernel(const uint8_t *rg_bytes, const uint32_t *rg_dict_ends,
-                                           uint32_t dict_entries, uint32_t total_dict_bytes,
-                                           uint64_t *rg_dict_full_hash,
-                                           uint16_t *rg_dict_entry_len, uint32_t *d_err) {
-    const uint32_t e =
-        static_cast<uint32_t>(blockIdx.x) * kBlockThreads + static_cast<uint32_t>(threadIdx.x);
-    if (e >= dict_entries) return;
-    if (e == 0u) {
-        if (rg_dict_full_hash) rg_dict_full_hash[0] = 0ULL;
-        if (rg_dict_entry_len) rg_dict_entry_len[0] = 0xFFFFu;
-        return;
-    }
-    const uint32_t off0 = rg_dict_ends[e - 1u];
-    const uint32_t off1 = rg_dict_ends[e];
-    if (off0 > off1 || off1 > total_dict_bytes) {
-        (void)atomicExch(d_err, 1u);
-        return;
-    }
-    const uint32_t len = off1 - off0;
-    if (rg_dict_full_hash) {
-        rg_dict_full_hash[e] =
-            (len > 0u) ? DevHashBytes64(rg_bytes + (total_dict_bytes - off1), len) : 0ULL;
-    }
-    if (rg_dict_entry_len) {
-        rg_dict_entry_len[e] = DevEncodeVNativeLen(len);
-    }
-}
+                uint32_t tile_total = 0u;
+                const uint32_t t_inc =
+                    DevBlockInclusiveScan256<uint32_t>(v3, tid, s_scan, &tile_total);
+                const uint32_t t_exc = carry + (t_inc - v3);
 
-__global__ void DecodeVarcharByteSplitCodesKernel(const uint8_t *code_planes, uint32_t row_count,
-                                                  uint32_t code_bytes, uint32_t dict_entries,
-                                                  uint32_t *rg_codes, uint32_t *rg_weights,
-                                                  uint32_t *d_err) {
-    __shared__ uint32_t s_hist[kBlockThreads];
-    __shared__ uint32_t s_hot_cnt[kBlockThreads];
-    __shared__ uint32_t s_hot_code;
+                s_tile[b4 + 0u] = t_exc + v0;
+                s_tile[b4 + 1u] = t_exc + v1;
+                s_tile[b4 + 2u] = t_exc + v2;
+                s_tile[b4 + 3u] = t_exc + v3;
+                __syncthreads();
 
-    const uint32_t tx = static_cast<uint32_t>(threadIdx.x);
-    const uint32_t r = static_cast<uint32_t>(blockIdx.x) * kBlockThreads + tx;
-    s_hist[tx] = 0u;
-    s_hot_cnt[tx] = 0u;
-    if (tx == 0u) s_hot_code = 0xFFFFFFFFu;
-
-    bool valid = (r < row_count);
-    uint32_t code = 0u;
-    if (valid) {
-        code = static_cast<uint32_t>(code_planes[r]);
-        if (code_bytes >= 2u) {
-            code |= static_cast<uint32_t>(code_planes[static_cast<size_t>(row_count) + r]) << 8u;
-        }
-        if (code_bytes >= 3u) {
-            code |= static_cast<uint32_t>(code_planes[static_cast<size_t>(row_count) * 2u + r]) << 16u;
-        }
-        if (code >= dict_entries) {
-            (void)atomicExch(d_err, 1u);
-            valid = false;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    const uint32_t local = tid + k * kBlockThreads;
+                    const uint32_t idx = base + local;
+                    if (idx < n) {
+                        rg_ends[idx] = s_tile[local];
+                    }
+                }
+                __syncthreads();
+                carry += tile_total;
+            }
+        } else if (sh.ends_mode == 0u) {
+            const uint8_t *ends_p = d_in + sizeof(sh);
+            const uint32_t n = sh.dict_entries;
+            for (uint32_t e = tid; e < n; e += kBlockThreads) {
+                rg_ends[e] = DevReadU32Le(ends_p + static_cast<size_t>(e) * 4u);
+            }
+            __syncthreads();
         } else {
-            rg_codes[r] = code;
-            if (tx == 0u) s_hot_code = code;
+            // Legacy ends_mode == 2: 16-entry Front-Coded dict inside DICT_SUBSTREAM.
+            const uint32_t ng =
+                (sh.dict_entries + TZDB_FC_RESTART_INTERVAL - 1u) / TZDB_FC_RESTART_INTERVAL;
+            const size_t off_ro = sizeof(sh);
+            const size_t off_roo = off_ro + static_cast<size_t>(ng) * 4u;
+            const size_t off_fc = sizeof(sh) + ((static_cast<size_t>(sh.ends_bytes) + 7u) & ~7u);
+            uint8_t *rg_bytes = d_bytes ? (d_bytes + job.bytes_off) : nullptr;
+            uint64_t *rg_hash = d_hash ? (d_hash + job.dict_ends_off) : nullptr;
+            uint16_t *rg_len = d_len ? (d_len + job.dict_ends_off) : nullptr;
+            for (uint32_t g = tid; g < ng; g += kBlockThreads) {
+                DevDecodeFcGroup(d_in + off_fc, sh.fc_stream_bytes, d_in + off_ro, d_in + off_roo,
+                                 g, sh.dict_entries, sh.total_dict_bytes, TZDB_FC_RESTART_INTERVAL,
+                                 rg_bytes, rg_ends, rg_hash, rg_len, d_err);
+            }
+            __syncthreads();
         }
     }
-    __syncthreads();
+}
 
-    if (!rg_weights) return;
+// 1-launch tiled vectorized HBM copy (or legacy forward->backwards reversal) of dict string bytes
+// across all DICT_SUBSTREAM RGs (replaces N per-RG D2D hipMemcpyAsync calls).
+__global__ void BatchCopyVarcharDictBytesKernel(const VarcharBatchJob *jobs, uint32_t num_jobs,
+                                                uint32_t total_byte_tiles,
+                                                const uint8_t *inner_base, const uint32_t *d_ends,
+                                                uint8_t *d_bytes, uint32_t *d_err) {
+    __shared__ uint32_t s_job_idx;
+    __shared__ uint32_t s_local_tile;
+    __shared__ TzdbInnerVarcharDictSubstreamHeader s_sh;
+    __shared__ uint32_t s_status;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
 
-    const uint32_t hot = s_hot_code;
-    if (valid) {
-        if (code == hot) {
-            s_hot_cnt[tx] = 1u;
-        } else if (code < kBlockThreads) {
-            (void)atomicAdd(&s_hist[code], 1u);
-        } else {
-            (void)atomicAdd(&rg_weights[code], 1u);
+    for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_byte_tiles;
+         tile_id += static_cast<uint32_t>(gridDim.x)) {
+        if (tile_id != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
+        if (tid == 0u) {
+            DevFindVarcharJobByByteTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
+            const VarcharBatchJob &job = jobs[s_job_idx];
+            TzdbInnerVarcharDictSubstreamHeader sh{};
+            s_status = DevValidateDictSubstreamHdr(job, inner_base + job.in_off, sh);
+            if (s_status == 0u) {
+                s_sh = sh;
+            }
         }
-    }
-    __syncthreads();
+        __syncthreads();
+        if (s_status != 0u) continue;
 
-    for (uint32_t stride = kBlockThreads >> 1u; stride > 0u; stride >>= 1u) {
-        if (tx < stride) {
-            s_hot_cnt[tx] += s_hot_cnt[tx + stride];
+        const TzdbInnerVarcharDictSubstreamHeader sh = s_sh;
+        if (sh.ends_mode == 2u || sh.total_dict_bytes == 0u) continue;
+
+        const VarcharBatchJob job = jobs[s_job_idx];
+        const size_t off_bytes = sizeof(sh) + ((static_cast<size_t>(sh.ends_bytes) + 7u) & ~7u);
+        const uint8_t *src_base = inner_base + job.in_off + off_bytes;
+        uint8_t *dst_base = d_bytes + job.bytes_off;
+
+        if (sh.bytes_backwards != 0u) {
+            const uint32_t b_begin = s_local_tile * kCopyTileBytes;
+            if (b_begin < sh.total_dict_bytes) {
+                const uint32_t b_end = (b_begin + kCopyTileBytes < sh.total_dict_bytes)
+                                           ? (b_begin + kCopyTileBytes)
+                                           : sh.total_dict_bytes;
+                const uint32_t len = b_end - b_begin;
+                const uint8_t *s = src_base + b_begin;
+                uint8_t *d = dst_base + b_begin;
+                const uintptr_t align_bits =
+                    reinterpret_cast<uintptr_t>(s) | reinterpret_cast<uintptr_t>(d);
+                if (len >= 64u && (align_bits & 15u) == 0u) {
+                    const uint32_t n16 = len >> 4u;
+                    const uint4 *s16 = reinterpret_cast<const uint4 *>(s);
+                    uint4 *d16 = reinterpret_cast<uint4 *>(d);
+                    for (uint32_t i = tid; i < n16; i += kBlockThreads) {
+                        d16[i] = s16[i];
+                    }
+                    const uint32_t tail = n16 << 4u;
+                    for (uint32_t i = tail + tid; i < len; i += kBlockThreads) {
+                        d[i] = s[i];
+                    }
+                } else if (len >= 16u && (align_bits & 3u) == 0u) {
+                    const uint32_t n4 = len >> 2u;
+                    const uint32_t *s4 = reinterpret_cast<const uint32_t *>(s);
+                    uint32_t *d4 = reinterpret_cast<uint32_t *>(d);
+                    for (uint32_t i = tid; i < n4; i += kBlockThreads) {
+                        d4[i] = s4[i];
+                    }
+                    const uint32_t tail = n4 << 2u;
+                    for (uint32_t i = tail + tid; i < len; i += kBlockThreads) {
+                        d[i] = s[i];
+                    }
+                } else {
+                    for (uint32_t i = tid; i < len; i += kBlockThreads) {
+                        d[i] = s[i];
+                    }
+                }
+            }
+        } else if (s_local_tile == 0u) {
+            const uint32_t *rg_ends = d_ends + job.dict_ends_off;
+            for (uint32_t e = 1u + tid; e < sh.dict_entries; e += kBlockThreads) {
+                const uint32_t off0 = rg_ends[e - 1u];
+                const uint32_t off1 = rg_ends[e];
+                if (off0 > off1 || off1 > sh.total_dict_bytes) {
+                    (void)atomicOr(d_err, 1u);
+                } else {
+                    const uint32_t slen = off1 - off0;
+                    if (slen > 0u) {
+                        uint8_t *dst = dst_base + (sh.total_dict_bytes - off1);
+                        for (uint32_t k = 0u; k < slen; ++k) {
+                            dst[k] = src_base[off0 + k];
+                        }
+                    }
+                }
+            }
         }
         __syncthreads();
     }
-    if (tx == 0u && hot < dict_entries && s_hot_cnt[0] != 0u) {
-        (void)atomicAdd(&rg_weights[hot], s_hot_cnt[0]);
+}
+
+__global__ void BatchHashLocalDictEntriesKernel(const VarcharBatchJob *jobs, uint32_t num_jobs,
+                                                uint32_t total_entry_tiles,
+                                                const uint8_t *inner_base, const uint8_t *d_bytes,
+                                                const uint32_t *d_ends, uint64_t *d_hash,
+                                                uint16_t *d_len, uint32_t *d_err) {
+    __shared__ uint32_t s_job_idx;
+    __shared__ uint32_t s_local_tile;
+    __shared__ TzdbInnerVarcharDictSubstreamHeader s_sh;
+    __shared__ uint32_t s_status;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_entry_tiles;
+         tile_id += static_cast<uint32_t>(gridDim.x)) {
+        if (tile_id != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
+        if (tid == 0u) {
+            DevFindVarcharJobByEntryTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
+            const VarcharBatchJob &job = jobs[s_job_idx];
+            TzdbInnerVarcharDictSubstreamHeader sh{};
+            s_status = DevValidateDictSubstreamHdr(job, inner_base + job.in_off, sh);
+            if (s_status == 0u) {
+                s_sh = sh;
+            }
+        }
+        __syncthreads();
+        if (s_status != 0u) continue;
+
+        const TzdbInnerVarcharDictSubstreamHeader sh = s_sh;
+        if (sh.ends_mode == 2u) continue;
+
+        const VarcharBatchJob job = jobs[s_job_idx];
+        const uint32_t e_begin = s_local_tile * kDecodeTileRows;
+        const uint32_t e_end = (e_begin + kDecodeTileRows < sh.dict_entries)
+                                   ? (e_begin + kDecodeTileRows)
+                                   : sh.dict_entries;
+        const uint8_t *rg_bytes = d_bytes ? (d_bytes + job.bytes_off) : nullptr;
+        const uint32_t *rg_ends = d_ends + job.dict_ends_off;
+        uint64_t *rg_hash = d_hash ? (d_hash + job.dict_ends_off) : nullptr;
+        uint16_t *rg_len = d_len ? (d_len + job.dict_ends_off) : nullptr;
+
+        for (uint32_t e = e_begin + tid; e < e_end; e += kBlockThreads) {
+            if (e == 0u) {
+                if (rg_hash) rg_hash[0] = 0ULL;
+                if (rg_len) rg_len[0] = 0xFFFFu;
+                continue;
+            }
+            const uint32_t off0 = rg_ends[e - 1u];
+            const uint32_t off1 = rg_ends[e];
+            if (off0 > off1 || off1 > sh.total_dict_bytes) {
+                (void)atomicOr(d_err, 1u);
+                continue;
+            }
+            const uint32_t len = off1 - off0;
+            if (rg_hash) {
+                rg_hash[e] =
+                    (len > 0u) ? DevHashBytes64(rg_bytes + (sh.total_dict_bytes - off1), len) : 0ULL;
+            }
+            if (rg_len) {
+                rg_len[e] = DevEncodeVNativeLen(len);
+            }
+        }
+        __syncthreads();
     }
-    if (tx < dict_entries && s_hist[tx] != 0u) {
-        (void)atomicAdd(&rg_weights[tx], s_hist[tx]);
+}
+
+// 1-launch tiled multi-RG byte-split code decoder + SMEM-reduced weight histogram.
+__global__ void BatchDecodeVarcharByteSplitCodesKernel(
+    const VarcharBatchJob *jobs, uint32_t num_jobs, uint32_t total_row_tiles,
+    const uint8_t *inner_base, uint32_t *d_codes, uint32_t *d_weights, uint32_t *d_err) {
+    __shared__ uint32_t s_hist[kBlockThreads];
+    __shared__ uint32_t s_hot_cnt[kBlockThreads];
+    __shared__ uint32_t s_hot_code;
+    __shared__ uint32_t s_job_idx;
+    __shared__ uint32_t s_local_tile;
+    __shared__ uint32_t s_code_bytes;
+    __shared__ uint32_t s_dict_entries;
+    __shared__ uint64_t s_off_codes;
+    __shared__ uint32_t s_status;
+    const uint32_t tx = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_row_tiles;
+         tile_id += static_cast<uint32_t>(gridDim.x)) {
+        if (tile_id != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
+        if (tx == 0u) {
+            DevFindVarcharJobByRowTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
+            const VarcharBatchJob &job = jobs[s_job_idx];
+            TzdbInnerVarcharDictSubstreamHeader sh{};
+            const uint32_t st = DevValidateDictSubstreamHdr(job, inner_base + job.in_off, sh);
+            s_status = st;
+            if (st == 0u) {
+                s_code_bytes = sh.code_bytes;
+                s_dict_entries = sh.dict_entries;
+                const uint64_t ends_padded = (static_cast<uint64_t>(sh.ends_bytes) + 7ULL) & ~7ULL;
+                const uint64_t mid_padded =
+                    (sh.ends_mode == 2u)
+                        ? ((static_cast<uint64_t>(sh.fc_stream_bytes) + 7ULL) & ~7ULL)
+                        : ((static_cast<uint64_t>(sh.total_dict_bytes) + 7ULL) & ~7ULL);
+                s_off_codes = static_cast<uint64_t>(sizeof(sh)) + ends_padded + mid_padded;
+            }
+            s_hot_code = 0xFFFFFFFFu;
+        }
+        if (d_weights != nullptr) {
+            s_hist[tx] = 0u;
+            s_hot_cnt[tx] = 0u;
+        }
+        __syncthreads();
+        if (s_status != 0u) continue;
+
+        const VarcharBatchJob job = jobs[s_job_idx];
+        const uint32_t r_begin = s_local_tile * kDecodeTileRows;
+        const uint32_t r_end = (r_begin + kDecodeTileRows < job.row_count)
+                                   ? (r_begin + kDecodeTileRows)
+                                   : job.row_count;
+        const uint8_t *code_planes = inner_base + job.in_off + s_off_codes;
+        const uint32_t code_bytes = s_code_bytes;
+        const uint32_t dict_entries = s_dict_entries;
+        uint32_t *rg_codes = d_codes + job.codes_off;
+        uint32_t *rg_weights = d_weights ? (d_weights + job.dict_ends_off) : nullptr;
+
+        uint32_t c_reg[4];
+        bool v_reg[4];
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t r = r_begin + tx + k * kBlockThreads;
+            if (r < r_end) {
+                uint32_t code = static_cast<uint32_t>(code_planes[r]);
+                if (code_bytes >= 2u) {
+                    code |= static_cast<uint32_t>(
+                                code_planes[static_cast<size_t>(job.row_count) + r])
+                            << 8u;
+                }
+                if (code_bytes >= 3u) {
+                    code |= static_cast<uint32_t>(
+                                code_planes[static_cast<size_t>(job.row_count) * 2u + r])
+                            << 16u;
+                }
+                if (code >= dict_entries) {
+                    (void)atomicOr(d_err, 1u);
+                    v_reg[k] = false;
+                    c_reg[k] = 0u;
+                } else {
+                    rg_codes[r] = code;
+                    v_reg[k] = true;
+                    c_reg[k] = code;
+                    if (k == 0u && tx == 0u) s_hot_code = code;
+                }
+            } else {
+                v_reg[k] = false;
+                c_reg[k] = 0u;
+            }
+        }
+
+        if (rg_weights != nullptr) {
+            __syncthreads();
+            const uint32_t hot = s_hot_code;
+            uint32_t local_hot = 0u;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                if (v_reg[k]) {
+                    const uint32_t code = c_reg[k];
+                    if (code == hot) {
+                        ++local_hot;
+                    } else if (code < kBlockThreads) {
+                        (void)atomicAdd(&s_hist[code], 1u);
+                    } else {
+                        (void)atomicAdd(&rg_weights[code], 1u);
+                    }
+                }
+            }
+            s_hot_cnt[tx] = local_hot;
+            __syncthreads();
+
+            for (uint32_t stride = kBlockThreads >> 1u; stride > 0u; stride >>= 1u) {
+                if (tx < stride) {
+                    s_hot_cnt[tx] += s_hot_cnt[tx + stride];
+                }
+                __syncthreads();
+            }
+            if (tx == 0u && hot < dict_entries && s_hot_cnt[0] != 0u) {
+                (void)atomicAdd(&rg_weights[hot], s_hot_cnt[0]);
+            }
+            if (tx < dict_entries && s_hist[tx] != 0u) {
+                (void)atomicAdd(&rg_weights[tx], s_hist[tx]);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void BatchDecodeVarcharConstKernel(const VarcharBatchJob *jobs, uint32_t num_jobs,
+                                              uint32_t total_row_tiles, const uint8_t *inner_base,
+                                              uint8_t *d_bytes, uint32_t *d_ends,
+                                              uint32_t *d_codes, uint32_t *d_weights,
+                                              uint64_t *d_hash, uint16_t *d_len,
+                                              VarcharBatchMetaOut *d_vmeta_out, uint32_t *d_err) {
+    __shared__ uint32_t s_cnt0[kBlockThreads];
+    __shared__ uint32_t s_cnt1[kBlockThreads];
+    __shared__ uint32_t s_job_idx;
+    __shared__ uint32_t s_local_tile;
+    __shared__ uint32_t s_str_len;
+    __shared__ uint32_t s_status;
+    const uint32_t tx = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_row_tiles;
+         tile_id += static_cast<uint32_t>(gridDim.x)) {
+        if (tile_id != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
+        if (tx == 0u) {
+            DevFindVarcharJobByRowTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
+            const VarcharBatchJob &job = jobs[s_job_idx];
+            const uint8_t vmode = static_cast<uint8_t>(job.flags & 0xFFu);
+            s_status = 0u;
+            s_str_len = 0u;
+            if (vmode != TZDB_VAL_ALL_NULL) {
+                const uint32_t vbytes =
+                    (vmode == TZDB_VAL_BITMASK) ? (((job.row_count + 63u) / 64u) * 8u) : 0u;
+                if (job.in_len < sizeof(TzdbInnerVarcharConstHeader) + vbytes) {
+                    s_status = 1u;
+                    (void)atomicOr(d_err, 1u);
+                } else {
+                    TzdbInnerVarcharConstHeader ch{};
+                    __builtin_memcpy(&ch, inner_base + job.in_off, sizeof(ch));
+                    if (ch.num_rows != job.row_count ||
+                        static_cast<uint64_t>(sizeof(ch)) + static_cast<uint64_t>(ch.str_len) +
+                                static_cast<uint64_t>(vbytes) >
+                            static_cast<uint64_t>(job.in_len)) {
+                        s_status = 1u;
+                        (void)atomicOr(d_err, 1u);
+                    } else if ((job.flags & 0x100u) != 0u &&
+                               (2u != job.dict_entries || ch.str_len != job.bytes_len)) {
+                        s_status = 2u;
+                        (void)atomicOr(d_err, 2u);
+                    } else {
+                        s_str_len = ch.str_len;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (s_status != 0u) continue;
+
+        const VarcharBatchJob job = jobs[s_job_idx];
+        const uint8_t vmode = static_cast<uint8_t>(job.flags & 0xFFu);
+        uint8_t *rg_bytes = d_bytes ? (d_bytes + job.bytes_off) : nullptr;
+        uint32_t *rg_ends = d_ends + job.dict_ends_off;
+        uint32_t *rg_codes = d_codes ? (d_codes + job.codes_off) : nullptr;
+        uint32_t *rg_weights = d_weights ? (d_weights + job.dict_ends_off) : nullptr;
+        uint64_t *rg_hash = d_hash ? (d_hash + job.dict_ends_off) : nullptr;
+        uint16_t *rg_len = d_len ? (d_len + job.dict_ends_off) : nullptr;
+
+        if (s_local_tile == 0u) {
+            const uint32_t slen = s_str_len;
+            const uint8_t *str_src =
+                (vmode != TZDB_VAL_ALL_NULL)
+                    ? (inner_base + job.in_off + sizeof(TzdbInnerVarcharConstHeader))
+                    : nullptr;
+            if (tx == 0u) {
+                rg_ends[0] = 0u;
+                if (rg_hash) rg_hash[0] = 0ULL;
+                if (rg_len) rg_len[0] = 0xFFFFu;
+                if (vmode != TZDB_VAL_ALL_NULL) {
+                    rg_ends[1] = slen;
+                    if (rg_hash) rg_hash[1] = (slen > 0u) ? DevHashBytes64(str_src, slen) : 0ULL;
+                    if (rg_len) rg_len[1] = DevEncodeVNativeLen(slen);
+                    if (d_vmeta_out != nullptr) {
+                        d_vmeta_out[job.orig_idx].empty_code =
+                            (slen == 0u) ? 1u : static_cast<uint32_t>(TZDB_NO_EMPTY_CODE);
+                        d_vmeta_out[job.orig_idx].has_null =
+                            (vmode == TZDB_VAL_BITMASK) ? 1u : 0u;
+                        d_vmeta_out[job.orig_idx].bit_width = 1u;
+                        d_vmeta_out[job.orig_idx]._pad = 0u;
+                    }
+                } else if (d_vmeta_out != nullptr) {
+                    d_vmeta_out[job.orig_idx].empty_code = static_cast<uint32_t>(TZDB_NO_EMPTY_CODE);
+                    d_vmeta_out[job.orig_idx].has_null = (job.row_count > 0u) ? 1u : 0u;
+                    d_vmeta_out[job.orig_idx].bit_width = 0u;
+                    d_vmeta_out[job.orig_idx]._pad = 0u;
+                }
+            }
+            if (vmode != TZDB_VAL_ALL_NULL && slen > 0u) {
+                for (uint32_t k = tx; k < slen; k += kBlockThreads) {
+                    rg_bytes[k] = str_src[k];
+                }
+            }
+        }
+
+        const uint32_t r_begin = s_local_tile * kDecodeTileRows;
+        const uint32_t r_end = (r_begin + kDecodeTileRows < job.row_count)
+                                   ? (r_begin + kDecodeTileRows)
+                                   : job.row_count;
+        const uint32_t vbytes =
+            (vmode == TZDB_VAL_BITMASK) ? (((job.row_count + 63u) / 64u) * 8u) : 0u;
+        const uint8_t *vptr =
+            (vmode == TZDB_VAL_BITMASK) ? (inner_base + job.in_off + (job.in_len - vbytes)) : nullptr;
+
+        uint32_t c0 = 0u, c1 = 0u;
+        for (uint32_t r = r_begin + tx; r < r_end; r += kBlockThreads) {
+            uint32_t code = 1u;
+            if (vmode == TZDB_VAL_ALL_NULL) {
+                code = 0u;
+            } else if (vmode == TZDB_VAL_BITMASK && vptr != nullptr) {
+                code = DevValidBitBytes(vptr, r) ? 1u : 0u;
+            }
+            rg_codes[r] = code;
+            if (code == 0u) ++c0;
+            else ++c1;
+        }
+
+        if (rg_weights != nullptr) {
+            s_cnt0[tx] = c0;
+            s_cnt1[tx] = c1;
+            __syncthreads();
+            for (uint32_t stride = kBlockThreads >> 1u; stride > 0u; stride >>= 1u) {
+                if (tx < stride) {
+                    s_cnt0[tx] += s_cnt0[tx + stride];
+                    s_cnt1[tx] += s_cnt1[tx + stride];
+                }
+                __syncthreads();
+            }
+            if (tx == 0u) {
+                if (s_cnt0[0] != 0u) (void)atomicAdd(&rg_weights[0], s_cnt0[0]);
+                if (s_cnt1[0] != 0u && vmode != TZDB_VAL_ALL_NULL) {
+                    (void)atomicAdd(&rg_weights[1], s_cnt1[0]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void BatchDecodeVarcharRawKernel(const VarcharBatchJob *jobs, uint32_t num_jobs,
+                                            uint32_t total_row_tiles, const uint8_t *inner_base,
+                                            uint8_t *d_bytes, uint32_t *d_ends, uint32_t *d_codes,
+                                            uint32_t *d_weights, uint64_t *d_hash, uint16_t *d_len,
+                                            VarcharBatchMetaOut *d_vmeta_out, uint32_t *d_err) {
+    __shared__ uint32_t s_job_idx;
+    __shared__ uint32_t s_local_tile;
+    __shared__ uint32_t s_total_bytes;
+    __shared__ uint32_t s_status;
+    const uint32_t tx = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_row_tiles;
+         tile_id += static_cast<uint32_t>(gridDim.x)) {
+        if (tile_id != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
+        if (tx == 0u) {
+            DevFindVarcharJobByRowTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
+            const VarcharBatchJob &job = jobs[s_job_idx];
+            const uint8_t vmode = static_cast<uint8_t>(job.flags & 0xFFu);
+            const uint32_t vbytes =
+                (vmode == TZDB_VAL_BITMASK) ? (((job.row_count + 63u) / 64u) * 8u) : 0u;
+            s_status = 0u;
+            s_total_bytes = 0u;
+            if (job.in_len < sizeof(TzdbInnerVarcharRawHeader) + vbytes) {
+                s_status = 1u;
+                (void)atomicOr(d_err, 1u);
+            } else {
+                TzdbInnerVarcharRawHeader rh{};
+                __builtin_memcpy(&rh, inner_base + job.in_off, sizeof(rh));
+                const uint64_t need = static_cast<uint64_t>(sizeof(rh)) +
+                                      (static_cast<uint64_t>(job.row_count) + 1ULL) * 4ULL +
+                                      static_cast<uint64_t>(rh.total_bytes);
+                if (rh.num_rows != job.row_count ||
+                    need + static_cast<uint64_t>(vbytes) > static_cast<uint64_t>(job.in_len)) {
+                    s_status = 1u;
+                    (void)atomicOr(d_err, 1u);
+                } else if ((job.flags & 0x100u) != 0u &&
+                           ((job.row_count + 1u) != job.dict_entries ||
+                            rh.total_bytes != job.bytes_len)) {
+                    s_status = 2u;
+                    (void)atomicOr(d_err, 2u);
+                } else {
+                    s_total_bytes = rh.total_bytes;
+                }
+            }
+        }
+        __syncthreads();
+        if (s_status != 0u) continue;
+
+        const VarcharBatchJob job = jobs[s_job_idx];
+        const uint8_t vmode = static_cast<uint8_t>(job.flags & 0xFFu);
+        const uint32_t total_bytes = s_total_bytes;
+        const uint8_t *d_in = inner_base + job.in_off;
+        const uint8_t *offs_bytes = d_in + sizeof(TzdbInnerVarcharRawHeader);
+        const uint8_t *raw_bytes =
+            offs_bytes + (static_cast<size_t>(job.row_count) + 1u) * sizeof(uint32_t);
+        const uint32_t vbytes =
+            (vmode == TZDB_VAL_BITMASK) ? (((job.row_count + 63u) / 64u) * 8u) : 0u;
+        const uint8_t *vptr = (vmode == TZDB_VAL_BITMASK) ? (d_in + (job.in_len - vbytes)) : nullptr;
+
+        uint8_t *rg_bytes = d_bytes ? (d_bytes + job.bytes_off) : nullptr;
+        uint32_t *rg_ends = d_ends + job.dict_ends_off;
+        uint32_t *rg_codes = d_codes ? (d_codes + job.codes_off) : nullptr;
+        uint32_t *rg_weights = d_weights ? (d_weights + job.dict_ends_off) : nullptr;
+        uint64_t *rg_hash = d_hash ? (d_hash + job.dict_ends_off) : nullptr;
+        uint16_t *rg_len = d_len ? (d_len + job.dict_ends_off) : nullptr;
+
+        if (s_local_tile == 0u && tx == 0u) {
+            rg_ends[0] = 0u;
+            if (rg_hash) rg_hash[0] = 0ULL;
+            if (rg_len) rg_len[0] = 0xFFFFu;
+            if (d_vmeta_out != nullptr) {
+                d_vmeta_out[job.orig_idx].empty_code = static_cast<uint32_t>(TZDB_NO_EMPTY_CODE);
+                d_vmeta_out[job.orig_idx].has_null = (vmode == TZDB_VAL_BITMASK) ? 1u : 0u;
+                d_vmeta_out[job.orig_idx].bit_width = DevBitsRequiredU32(job.row_count);
+                d_vmeta_out[job.orig_idx]._pad = 0u;
+            }
+        }
+
+        const uint32_t r_begin = s_local_tile * kDecodeTileRows;
+        const uint32_t r_end = (r_begin + kDecodeTileRows < job.row_count)
+                                   ? (r_begin + kDecodeTileRows)
+                                   : job.row_count;
+        for (uint32_t r = r_begin + tx; r < r_end; r += kBlockThreads) {
+            const uint32_t off0 = DevReadU32Le(offs_bytes + static_cast<size_t>(r) * 4u);
+            const uint32_t off1 = DevReadU32Le(offs_bytes + static_cast<size_t>(r + 1u) * 4u);
+            if (off0 > off1 || off1 > total_bytes) {
+                (void)atomicOr(d_err, 1u);
+                continue;
+            }
+            const uint32_t len = off1 - off0;
+            const uint32_t e = r + 1u;
+            rg_ends[e] = off1;
+            uint8_t *dst_ptr = nullptr;
+            if (len > 0u) {
+                dst_ptr = rg_bytes + (total_bytes - off1);
+                for (uint32_t k = 0u; k < len; ++k) dst_ptr[k] = raw_bytes[off0 + k];
+            }
+            if (rg_hash) rg_hash[e] = (len > 0u) ? DevHashBytes64(dst_ptr, len) : 0ULL;
+            if (rg_len) rg_len[e] = DevEncodeVNativeLen(len);
+            bool valid = true;
+            if (vmode == TZDB_VAL_ALL_NULL) valid = false;
+            else if (vmode == TZDB_VAL_BITMASK && vptr != nullptr) valid = DevValidBitBytes(vptr, r);
+            const uint32_t code = valid ? e : 0u;
+            rg_codes[r] = code;
+            if (rg_weights) (void)atomicAdd(&rg_weights[code], 1u);
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void BatchDecodeVarcharFcDictGroupsKernel(
+    const VarcharBatchJob *jobs, uint32_t num_jobs, uint32_t total_group_tiles,
+    const uint8_t *inner_base, uint8_t *d_bytes, uint32_t *d_ends, uint64_t *d_hash,
+    uint16_t *d_len, VarcharBatchMetaOut *d_vmeta_out, uint32_t *d_err) {
+    __shared__ uint32_t s_job_idx;
+    __shared__ uint32_t s_local_tile;
+    __shared__ TzdbInnerVarcharFcDictHeader s_fh;
+    __shared__ uint32_t s_ng;
+    __shared__ uint32_t s_status;
+    const uint32_t tid = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_group_tiles;
+         tile_id += static_cast<uint32_t>(gridDim.x)) {
+        if (tile_id != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
+        if (tid == 0u) {
+            DevFindVarcharJobByGroupTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
+            const VarcharBatchJob &job = jobs[s_job_idx];
+            s_status = 0u;
+            s_ng = 0u;
+            if (job.in_len < sizeof(TzdbInnerVarcharFcDictHeader)) {
+                s_status = 1u;
+                (void)atomicOr(d_err, 1u);
+            } else {
+                TzdbInnerVarcharFcDictHeader fh{};
+                __builtin_memcpy(&fh, inner_base + job.in_off, sizeof(fh));
+                if (fh.dict_entries == 0u || fh.restart_interval == 0u || fh.bit_width > 32u) {
+                    s_status = 1u;
+                    (void)atomicOr(d_err, 1u);
+                } else {
+                    const uint32_t ng =
+                        (fh.dict_entries + fh.restart_interval - 1u) / fh.restart_interval;
+                    const uint64_t fc_pad = (static_cast<uint64_t>(fh.fc_stream_bytes) + 3ULL) & ~3ULL;
+                    const uint64_t need = static_cast<uint64_t>(sizeof(fh)) +
+                                          static_cast<uint64_t>(ng) * 8ULL + fc_pad +
+                                          static_cast<uint64_t>(fh.codes_bytes);
+                    if (need > static_cast<uint64_t>(job.in_len) ||
+                        fh.codes_bytes < DevBitpackBytesU32(job.row_count, fh.bit_width)) {
+                        s_status = 1u;
+                        (void)atomicOr(d_err, 1u);
+                    } else if ((job.flags & 0x100u) != 0u &&
+                               (fh.dict_entries != job.dict_entries ||
+                                fh.total_dict_bytes != job.bytes_len ||
+                                fh.restart_interval != TZDB_FC_RESTART_INTERVAL)) {
+                        s_status = 2u;
+                        (void)atomicOr(d_err, 2u);
+                    } else {
+                        s_fh = fh;
+                        s_ng = ng;
+                        if (s_local_tile == 0u && d_vmeta_out != nullptr) {
+                            d_vmeta_out[job.orig_idx].empty_code = fh.empty_code;
+                            d_vmeta_out[job.orig_idx].has_null = fh.has_null;
+                            d_vmeta_out[job.orig_idx].bit_width = fh.bit_width;
+                            d_vmeta_out[job.orig_idx]._pad = 0u;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (s_status != 0u) continue;
+
+        const uint32_t g = s_local_tile * kBlockThreads + tid;
+        if (g < s_ng) {
+            const VarcharBatchJob job = jobs[s_job_idx];
+            const TzdbInnerVarcharFcDictHeader fh = s_fh;
+            const uint8_t *d_in = inner_base + job.in_off;
+            const size_t off_ro = sizeof(fh);
+            const size_t off_roo = off_ro + static_cast<size_t>(s_ng) * 4u;
+            const size_t off_fc = off_roo + static_cast<size_t>(s_ng) * 4u;
+            uint8_t *rg_bytes = d_bytes ? (d_bytes + job.bytes_off) : nullptr;
+            uint32_t *rg_ends = d_ends + job.dict_ends_off;
+            uint64_t *rg_hash = d_hash ? (d_hash + job.dict_ends_off) : nullptr;
+            uint16_t *rg_len = d_len ? (d_len + job.dict_ends_off) : nullptr;
+            DevDecodeFcGroup(d_in + off_fc, fh.fc_stream_bytes, d_in + off_ro, d_in + off_roo, g,
+                             fh.dict_entries, fh.total_dict_bytes, fh.restart_interval, rg_bytes,
+                             rg_ends, rg_hash, rg_len, d_err);
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void BatchDecodeVarcharFcCodesKernel(const VarcharBatchJob *jobs, uint32_t num_jobs,
+                                                uint32_t total_row_tiles, const uint8_t *inner_base,
+                                                uint32_t *d_codes, uint32_t *d_weights,
+                                                uint32_t *d_err) {
+    __shared__ uint32_t s_hist[kBlockThreads];
+    __shared__ uint32_t s_hot_cnt[kBlockThreads];
+    __shared__ uint32_t s_hot_code;
+    __shared__ uint32_t s_job_idx;
+    __shared__ uint32_t s_local_tile;
+    __shared__ uint32_t s_bit_width;
+    __shared__ uint32_t s_dict_entries;
+    __shared__ uint64_t s_off_codes;
+    __shared__ uint32_t s_status;
+    const uint32_t tx = static_cast<uint32_t>(threadIdx.x);
+
+    for (uint32_t tile_id = static_cast<uint32_t>(blockIdx.x); tile_id < total_row_tiles;
+         tile_id += static_cast<uint32_t>(gridDim.x)) {
+        if (tile_id != static_cast<uint32_t>(blockIdx.x)) __syncthreads();
+        if (tx == 0u) {
+            DevFindVarcharJobByRowTile(jobs, num_jobs, tile_id, s_job_idx, s_local_tile);
+            const VarcharBatchJob &job = jobs[s_job_idx];
+            s_status = 0u;
+            s_hot_code = 0xFFFFFFFFu;
+            if (job.in_len < sizeof(TzdbInnerVarcharFcDictHeader)) {
+                s_status = 1u;
+            } else {
+                TzdbInnerVarcharFcDictHeader fh{};
+                __builtin_memcpy(&fh, inner_base + job.in_off, sizeof(fh));
+                if (fh.dict_entries == 0u || fh.restart_interval == 0u || fh.bit_width > 32u) {
+                    s_status = 1u;
+                } else {
+                    const uint32_t ng =
+                        (fh.dict_entries + fh.restart_interval - 1u) / fh.restart_interval;
+                    const uint64_t fc_pad = (static_cast<uint64_t>(fh.fc_stream_bytes) + 3ULL) & ~3ULL;
+                    const uint64_t off_codes = static_cast<uint64_t>(sizeof(fh)) +
+                                               static_cast<uint64_t>(ng) * 8ULL + fc_pad;
+                    if (off_codes + static_cast<uint64_t>(fh.codes_bytes) >
+                            static_cast<uint64_t>(job.in_len) ||
+                        fh.codes_bytes < DevBitpackBytesU32(job.row_count, fh.bit_width)) {
+                        s_status = 1u;
+                    } else if ((job.flags & 0x100u) != 0u &&
+                               (fh.dict_entries != job.dict_entries ||
+                                fh.total_dict_bytes != job.bytes_len ||
+                                fh.restart_interval != TZDB_FC_RESTART_INTERVAL)) {
+                        s_status = 2u;
+                    } else {
+                        s_bit_width = fh.bit_width;
+                        s_dict_entries = fh.dict_entries;
+                        s_off_codes = off_codes;
+                    }
+                }
+            }
+        }
+        if (d_weights != nullptr) {
+            s_hist[tx] = 0u;
+            s_hot_cnt[tx] = 0u;
+        }
+        __syncthreads();
+        if (s_status != 0u) continue;
+
+        const VarcharBatchJob job = jobs[s_job_idx];
+        const uint32_t r_begin = s_local_tile * kDecodeTileRows;
+        const uint32_t r_end = (r_begin + kDecodeTileRows < job.row_count)
+                                   ? (r_begin + kDecodeTileRows)
+                                   : job.row_count;
+        const uint8_t *packed_codes = inner_base + job.in_off + s_off_codes;
+        const uint32_t bw = s_bit_width;
+        const uint32_t dict_entries = s_dict_entries;
+        uint32_t *rg_codes = d_codes + job.codes_off;
+        uint32_t *rg_weights = d_weights ? (d_weights + job.dict_ends_off) : nullptr;
+
+        uint32_t c_reg[4];
+        bool v_reg[4];
+        #pragma unroll
+        for (uint32_t k = 0u; k < 4u; ++k) {
+            const uint32_t r = r_begin + tx + k * kBlockThreads;
+            if (r < r_end) {
+                const uint32_t code = DevUnpackU32(packed_codes, r, bw);
+                if (code >= dict_entries) {
+                    (void)atomicOr(d_err, 1u);
+                    v_reg[k] = false;
+                    c_reg[k] = 0u;
+                } else {
+                    rg_codes[r] = code;
+                    v_reg[k] = true;
+                    c_reg[k] = code;
+                    if (k == 0u && tx == 0u) s_hot_code = code;
+                }
+            } else {
+                v_reg[k] = false;
+                c_reg[k] = 0u;
+            }
+        }
+
+        if (rg_weights != nullptr) {
+            __syncthreads();
+            const uint32_t hot = s_hot_code;
+            uint32_t local_hot = 0u;
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                if (v_reg[k]) {
+                    const uint32_t code = c_reg[k];
+                    if (code == hot) {
+                        ++local_hot;
+                    } else if (code < kBlockThreads) {
+                        (void)atomicAdd(&s_hist[code], 1u);
+                    } else {
+                        (void)atomicAdd(&rg_weights[code], 1u);
+                    }
+                }
+            }
+            s_hot_cnt[tx] = local_hot;
+            __syncthreads();
+
+            for (uint32_t stride = kBlockThreads >> 1u; stride > 0u; stride >>= 1u) {
+                if (tx < stride) {
+                    s_hot_cnt[tx] += s_hot_cnt[tx + stride];
+                }
+                __syncthreads();
+            }
+            if (tx == 0u && hot < dict_entries && s_hot_cnt[0] != 0u) {
+                (void)atomicAdd(&rg_weights[hot], s_hot_cnt[0]);
+            }
+            if (tx < dict_entries && s_hist[tx] != 0u) {
+                (void)atomicAdd(&rg_weights[tx], s_hist[tx]);
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -4824,6 +6415,10 @@ extern "C" int32_t tqex_gpu_tzdb_decode_fixed_batch_v1(const TzdbFixedDecodeChun
     }
     if (max_val_end_bytes > 0u && dst_values == nullptr) return TQEX_CODEC_ERR_INVALID_ARG;
 
+    // Declare host staging vectors BEFORE lease so ~lease() syncs before freeing host memory.
+    std::vector<uint8_t> h_host_stage;
+    std::vector<FixedBatchJob> all_jobs;
+
     int dev = 0;
     if (!EnsureActiveDevice(&dev)) return TQEX_CODEC_ERR_DEVICE;
     TzdbEncodeWorkspaceLease lease;
@@ -4831,8 +6426,7 @@ extern "C" int32_t tqex_gpu_tzdb_decode_fixed_batch_v1(const TzdbFixedDecodeChun
     hipStream_t stream = lease.stream();
     TzdbEncodeWorkspaceSlot &ws = lease.ws();
 
-    // Step 1: Batched outer GPU decompression into `ws.d_inner` (zero-copy bypass when all chunks
-    // are already uncompressed NONE in device VRAM!).
+    // Step 1: Prepare device-resident uncompressed inner payloads (0 extra kernels on NONE).
     bool all_outer_none = true;
     for (uint32_t i = 0u; i < num_chunks; ++i) {
         if (outer_meta[i].validity_mode != TZDB_VAL_ALL_NULL &&
@@ -4859,22 +6453,151 @@ extern "C" int32_t tqex_gpu_tzdb_decode_fixed_batch_v1(const TzdbFixedDecodeChun
             inner_offsets[i] = outer_meta[i].src_offset;
         }
         inner_dev_base = src_buf;
+    } else if (all_outer_none && !src_is_device) {
+        const int32_t stage_rc = StageAllNoneHostToDevice(
+            outer_meta, src_buf, src_total_bytes, stream, ws, ws.d_inner, h_host_stage,
+            inner_offsets);
+        if (stage_rc != TQEX_CODEC_OK) return stage_rc;
+        lease.MarkStreamDirty();
+        inner_dev_base = ws.d_inner.ptr;
     } else {
         const int32_t outer_rc = DecompressOuterChunksToDevice(
             outer_meta, src_buf, src_total_bytes, src_is_device, stream, ws, ws.d_inner, inner_offsets);
         if (outer_rc != TQEX_CODEC_OK) return outer_rc;
+        lease.MarkStreamDirty();
         inner_dev_base = ws.d_inner.ptr;
     }
 
-    // Batched 32-byte header gather (single D2H or 0 D2H when host NONE).
-    std::vector<uint8_t> h_all_hdrs;
-    if (!GatherBatch32BHeaders(outer_meta, inner_dev_base, inner_offsets,
-                               (all_outer_none && !src_is_device) ? src_buf : nullptr, stream, ws,
-                               h_all_hdrs)) {
-        return TQEX_CODEC_ERR_DEVICE;
+    // Step 2: Partition chunks into batched encoding groups (0 header gather D2H, 0 mid-wave sync).
+    std::vector<FixedBatchJob> val_jobs;
+    std::vector<FixedBatchJob> const_jobs;
+    std::vector<FixedBatchJob> raw_jobs;
+    std::vector<FixedBatchJob> rle_jobs;
+    std::vector<FixedBatchJob> for_jobs;
+    std::vector<FixedBatchJob> delta_jobs;
+    std::vector<FixedBatchJob> dict_bp_jobs;
+    std::vector<FixedBatchJob> bs_jobs;
+    std::vector<FixedBatchJob> dict_bs_jobs;
+
+    uint32_t val_tiles = 0u;
+    uint32_t const_tiles = 0u;
+    uint32_t raw_tiles = 0u;
+    uint32_t rle_tiles = 0u;
+    uint32_t for_tiles = 0u;
+    uint32_t dict_bp_tiles = 0u;
+    uint32_t bs_tiles = 0u;
+    uint32_t dict_bs_tiles = 0u;
+    uint64_t total_rle_ends = 0ULL;
+
+    for (uint32_t i = 0u; i < num_chunks; ++i) {
+        const auto &c = chunks[i];
+        if (c.row_count == 0u) continue;
+        const uint32_t tiles = (c.row_count + kDecodeTileRows - 1u) / kDecodeTileRows;
+
+        if (c.validity_mode == TZDB_VAL_ALL_NULL) {
+            FixedBatchJob j{};
+            j.in_off = 0ULL;
+            j.dst_row_offset = c.dst_row_offset;
+            j.row_count = c.row_count;
+            j.in_len = 0u;
+            j.elem_bytes = c.elem_bytes;
+            j.vbytes = 0u;
+            j.aux0 = TZDB_VAL_ALL_NULL;
+            j.aux1 = 0u;
+            const_tiles += tiles;
+            j.tile_end = const_tiles;
+            const_jobs.push_back(j);
+            if (dst_valid_bits != nullptr) {
+                val_tiles += tiles;
+                j.tile_end = val_tiles;
+                val_jobs.push_back(j);
+            }
+            continue;
+        }
+
+        const uint32_t in_len = c.uncompressed_bytes;
+        const uint32_t vbytes =
+            (c.validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(c.row_count) : 0u;
+        if (vbytes > in_len) return TQEX_CODEC_ERR_CORRUPT_INPUT;
+
+        FixedBatchJob base{};
+        base.in_off = inner_offsets[i];
+        base.dst_row_offset = c.dst_row_offset;
+        base.row_count = c.row_count;
+        base.in_len = in_len;
+        base.elem_bytes = c.elem_bytes;
+        base.vbytes = vbytes;
+        base.aux0 = c.validity_mode;
+        base.aux1 = 0u;
+        base.tile_end = 0u;
+
+        if (dst_valid_bits != nullptr) {
+            FixedBatchJob vj = base;
+            val_tiles += tiles;
+            vj.tile_end = val_tiles;
+            val_jobs.push_back(vj);
+        }
+
+        if (c.inner_codec == TZDB_INNER_CONSTANT) {
+            const_tiles += tiles;
+            base.tile_end = const_tiles;
+            const_jobs.push_back(base);
+        } else if (c.inner_codec == TZDB_INNER_RAW_FIXED) {
+            raw_tiles += tiles;
+            base.tile_end = raw_tiles;
+            raw_jobs.push_back(base);
+        } else if (c.inner_codec == TZDB_INNER_RLE) {
+            const uint32_t avail =
+                (in_len > sizeof(TzdbInnerRleHeader) + vbytes)
+                    ? (in_len - static_cast<uint32_t>(sizeof(TzdbInnerRleHeader)) - vbytes)
+                    : 0u;
+            const uint32_t max_runs = avail / (c.elem_bytes + 4u);
+            if (total_rle_ends > 0xFFFFFFFFULL - static_cast<uint64_t>(max_runs)) {
+                return TQEX_CODEC_ERR_CORRUPT_INPUT;
+            }
+            base.aux0 = static_cast<uint32_t>(total_rle_ends);
+            base.aux1 = max_runs;
+            total_rle_ends += static_cast<uint64_t>(max_runs);
+            rle_tiles += tiles;
+            base.tile_end = rle_tiles;
+            rle_jobs.push_back(base);
+        } else if (c.inner_codec == TZDB_INNER_FOR_BP) {
+            for_tiles += tiles;
+            base.tile_end = for_tiles;
+            for_jobs.push_back(base);
+        } else if (c.inner_codec == TZDB_INNER_DELTA_FOR_BP) {
+            base.tile_end = static_cast<uint32_t>(delta_jobs.size() + 1u);
+            delta_jobs.push_back(base);
+        } else if (c.inner_codec == TZDB_INNER_DICT_BP) {
+            dict_bp_tiles += tiles;
+            base.tile_end = dict_bp_tiles;
+            dict_bp_jobs.push_back(base);
+        } else if (c.inner_codec == TZDB_INNER_BYTE_SPLIT) {
+            bs_tiles += tiles;
+            base.tile_end = bs_tiles;
+            bs_jobs.push_back(base);
+        } else if (c.inner_codec == TZDB_INNER_DICT_BYTE_SPLIT) {
+            dict_bs_tiles += tiles;
+            base.tile_end = dict_bs_tiles;
+            dict_bs_jobs.push_back(base);
+        } else {
+            return TQEX_CODEC_ERR_UNSUPPORTED;
+        }
     }
 
-    // Step 2: Prepare destination device buffers.
+    const size_t total_jobs = val_jobs.size() + const_jobs.size() + raw_jobs.size() +
+                              rle_jobs.size() + for_jobs.size() + delta_jobs.size() +
+                              dict_bp_jobs.size() + bs_jobs.size() + dict_bs_jobs.size();
+    if (total_jobs == 0u) {
+        if (hipStreamSynchronize(stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return TQEX_CODEC_ERR_DEVICE;
+        }
+        lease.ClearStreamDirty();
+        return TQEX_CODEC_OK;
+    }
+
+    // Step 3: Prepare destination device buffers.
     DevBuf<uint8_t> d_val_stage;
     DevBuf<uint64_t> d_valid_stage;
     uint8_t *d_dst_vals = reinterpret_cast<uint8_t *>(dst_values);
@@ -4900,209 +6623,105 @@ extern "C" int32_t tqex_gpu_tzdb_decode_fixed_batch_v1(const TzdbFixedDecodeChun
         }
     }
 
-    if (!ws.d_err.Ensure(1u) ||
+    if (total_rle_ends > 0ULL && !ws.d_tmp_u32_a.Ensure(static_cast<size_t>(total_rle_ends))) {
+        return TQEX_CODEC_ERR_DEVICE;
+    }
+
+    // Pack all job groups into ONE descriptor array and upload with ONE H2D transfer.
+    all_jobs.reserve(total_jobs);
+    auto append_group = [&](const std::vector<FixedBatchJob> &g) -> size_t {
+        const size_t off = all_jobs.size();
+        all_jobs.insert(all_jobs.end(), g.begin(), g.end());
+        return off;
+    };
+    const size_t off_val = append_group(val_jobs);
+    const size_t off_const = append_group(const_jobs);
+    const size_t off_raw = append_group(raw_jobs);
+    const size_t off_rle = append_group(rle_jobs);
+    const size_t off_for = append_group(for_jobs);
+    const size_t off_delta = append_group(delta_jobs);
+    const size_t off_dict_bp = append_group(dict_bp_jobs);
+    const size_t off_bs = append_group(bs_jobs);
+    const size_t off_dict_bs = append_group(dict_bs_jobs);
+
+    const size_t jobs_bytes = all_jobs.size() * sizeof(FixedBatchJob);
+    if (!ws.d_fixed_jobs.Ensure(all_jobs.size()) || !ws.d_err.Ensure(1u) ||
         hipMemsetAsync(ws.d_err.ptr, 0, sizeof(uint32_t), stream) != hipSuccess) {
+        (void)hipGetLastError();
+        return TQEX_CODEC_ERR_DEVICE;
+    }
+    const void *jobs_src_ptr = all_jobs.data();
+    if (jobs_bytes <= kMaxPinnedStageBytes && ws.h_pinned.Ensure(jobs_bytes)) {
+        std::memcpy(ws.h_pinned.ptr, all_jobs.data(), jobs_bytes);
+        jobs_src_ptr = ws.h_pinned.ptr;
+    }
+    if (hipMemcpyAsync(ws.d_fixed_jobs.ptr, jobs_src_ptr, jobs_bytes, hipMemcpyHostToDevice,
+                       stream) != hipSuccess) {
         (void)hipGetLastError();
         return TQEX_CODEC_ERR_DEVICE;
     }
     lease.MarkStreamDirty();
 
-    // Step 3: Decode each chunk's inner payload on GPU.
-    for (uint32_t i = 0u; i < num_chunks; ++i) {
-        const auto &c = chunks[i];
-        if (c.row_count == 0u) continue;
-        const uint32_t blocks = (c.row_count + kBlockThreads - 1u) / kBlockThreads;
-
-        if (c.validity_mode == TZDB_VAL_ALL_NULL) {
-            DecodeFixedConstKernel<<<blocks, kBlockThreads, 0, stream>>>(
-                d_dst_vals, c.dst_row_offset, c.row_count, c.elem_bytes, 0ULL, 0ULL);
-            if (d_dst_valid) {
-                WriteValidityBitsKernel<<<blocks, kBlockThreads, 0, stream>>>(
-                    d_dst_valid, c.dst_row_offset, c.row_count, TZDB_VAL_ALL_NULL, nullptr);
-            }
-            continue;
-        }
-
-        const uint8_t *d_in = inner_dev_base + inner_offsets[i];
-        const uint32_t in_len = c.uncompressed_bytes;
-        const uint32_t vbytes =
-            (c.validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(c.row_count) : 0u;
-        if (vbytes > in_len) return TQEX_CODEC_ERR_CORRUPT_INPUT;
-        const uint64_t *d_chunk_valid =
-            (c.validity_mode == TZDB_VAL_BITMASK)
-                ? reinterpret_cast<const uint64_t *>(d_in + (in_len - vbytes))
-                : nullptr;
-
-        if (d_dst_valid) {
-            WriteValidityBitsKernel<<<blocks, kBlockThreads, 0, stream>>>(
-                d_dst_valid, c.dst_row_offset, c.row_count, c.validity_mode, d_chunk_valid);
-        }
-
-        const uint8_t *h_hdr = h_all_hdrs.data() + static_cast<size_t>(i) * 32u;
-
-        if (c.inner_codec == TZDB_INNER_CONSTANT) {
-            const uint32_t need = (c.elem_bytes == 16u) ? 16u : 8u;
-            if (in_len < need + vbytes) return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            uint64_t lo = 0ULL, hi = 0ULL;
-            std::memcpy(&lo, h_hdr, 8u);
-            if (c.elem_bytes == 16u) std::memcpy(&hi, h_hdr + 8u, 8u);
-            DecodeFixedConstKernel<<<blocks, kBlockThreads, 0, stream>>>(
-                d_dst_vals, c.dst_row_offset, c.row_count, c.elem_bytes, lo, hi);
-        } else if (c.inner_codec == TZDB_INNER_RAW_FIXED) {
-            TzdbInnerRawFixedHeader hdr{};
-            if (in_len < sizeof(hdr) + vbytes) return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            std::memcpy(&hdr, h_hdr, sizeof(hdr));
-            const uint64_t need = sizeof(hdr) + static_cast<uint64_t>(c.row_count) * c.elem_bytes;
-            if (hdr.num_rows != c.row_count || hdr.elem_bytes != c.elem_bytes ||
-                need + vbytes > in_len) {
-                return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            }
-            if (hipMemcpyAsync(d_dst_vals + c.dst_row_offset * c.elem_bytes, d_in + sizeof(hdr),
-                               static_cast<size_t>(c.row_count) * c.elem_bytes,
-                               hipMemcpyDeviceToDevice, stream) != hipSuccess) {
-                (void)hipGetLastError();
-                return TQEX_CODEC_ERR_DEVICE;
-            }
-        } else if (c.inner_codec == TZDB_INNER_RLE) {
-            TzdbInnerRleHeader hdr{};
-            if (in_len < sizeof(hdr) + vbytes) return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            std::memcpy(&hdr, h_hdr, sizeof(hdr));
-            const uint32_t vals_padded = tzdb_align_up_u32(hdr.num_runs * c.elem_bytes, 4u);
-            const uint64_t need =
-                sizeof(hdr) + vals_padded + static_cast<uint64_t>(hdr.num_runs) * 4ULL;
-            if (hdr.num_runs == 0u || hdr.num_rows != c.row_count ||
-                hdr.elem_bytes != c.elem_bytes || need + vbytes > in_len) {
-                return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            }
-            if (!ws.d_tmp_u32_a.Ensure(hdr.num_runs)) return TQEX_CODEC_ERR_DEVICE;
-            const auto *d_run_lens =
-                reinterpret_cast<const uint32_t *>(d_in + sizeof(hdr) + vals_padded);
-            if (!RunGpuInclusiveScanAsync<uint32_t>(d_run_lens, ws.d_tmp_u32_a.ptr, hdr.num_runs,
-                                                    ws.d_scan_u32, stream)) {
-                (void)hipGetLastError();
-                return TQEX_CODEC_ERR_DEVICE;
-            }
-            DecodeFixedRleKernel<<<blocks, kBlockThreads, 0, stream>>>(
-                d_in + sizeof(hdr), ws.d_tmp_u32_a.ptr, hdr.num_runs, c.row_count, c.elem_bytes,
-                d_dst_vals, c.dst_row_offset);
-            if (hipGetLastError() != hipSuccess) {
-                (void)hipGetLastError();
-                return TQEX_CODEC_ERR_DEVICE;
-            }
-        } else if (c.inner_codec == TZDB_INNER_FOR_BP) {
-            TzdbInnerForBpHeader hdr{};
-            if (in_len < sizeof(hdr) + vbytes) return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            std::memcpy(&hdr, h_hdr, sizeof(hdr));
-            const uint32_t pbytes = tzdb_bitpack_bytes_u64(c.row_count, hdr.bit_width);
-            if (hdr.num_rows != c.row_count || hdr.elem_bytes != c.elem_bytes ||
-                hdr.bit_width > 64u || sizeof(hdr) + pbytes + vbytes > in_len) {
-                return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            }
-            uint64_t base_u64 = 0ULL;
-            std::memcpy(&base_u64, &hdr.base_val, 8u);
-            DecodeFixedForBpKernel<<<blocks, kBlockThreads, 0, stream>>>(
-                d_in + sizeof(hdr), c.row_count, c.elem_bytes, base_u64, hdr.bit_width, d_dst_vals,
-                c.dst_row_offset);
-        } else if (c.inner_codec == TZDB_INNER_DELTA_FOR_BP) {
-            TzdbInnerDeltaForBpHeader hdr{};
-            if (in_len < sizeof(hdr) + vbytes) return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            std::memcpy(&hdr, h_hdr, sizeof(hdr));
-            const uint32_t ndeltas = (c.row_count > 1u) ? (c.row_count - 1u) : 0u;
-            const uint32_t pbytes = tzdb_bitpack_bytes_u64(ndeltas, hdr.bit_width);
-            if (hdr.num_rows != c.row_count || hdr.elem_bytes != c.elem_bytes ||
-                hdr.bit_width > 64u || sizeof(hdr) + pbytes + vbytes > in_len) {
-                return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            }
-            if (!ws.d_tmp_u64_a.Ensure(c.row_count) || !ws.d_tmp_u64_b.Ensure(c.row_count)) {
-                return TQEX_CODEC_ERR_DEVICE;
-            }
-            UnpackDeltaDiffsKernel<<<blocks, kBlockThreads, 0, stream>>>(
-                d_in + sizeof(hdr), c.row_count, hdr.bit_width, ws.d_tmp_u64_a.ptr);
-            if (hipGetLastError() != hipSuccess ||
-                !RunGpuInclusiveScanAsync<uint64_t>(ws.d_tmp_u64_a.ptr, ws.d_tmp_u64_b.ptr,
-                                                    c.row_count, ws.d_scan_u64, stream)) {
-                (void)hipGetLastError();
-                return TQEX_CODEC_ERR_DEVICE;
-            }
-            uint64_t first_u64 = 0ULL, min_d_u64 = 0ULL;
-            std::memcpy(&first_u64, &hdr.first_val, 8u);
-            std::memcpy(&min_d_u64, &hdr.min_delta, 8u);
-            FinalizeDeltaForBpKernel<<<blocks, kBlockThreads, 0, stream>>>(
-                ws.d_tmp_u64_b.ptr, c.row_count, c.elem_bytes, first_u64, min_d_u64, d_dst_vals,
-                c.dst_row_offset);
-            if (hipGetLastError() != hipSuccess) {
-                (void)hipGetLastError();
-                return TQEX_CODEC_ERR_DEVICE;
-            }
-        } else if (c.inner_codec == TZDB_INNER_DICT_BP) {
-            TzdbInnerDictBpHeader hdr{};
-            if (in_len < sizeof(hdr) + vbytes) return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            std::memcpy(&hdr, h_hdr, sizeof(hdr));
-            const uint32_t dict_padded = tzdb_align_up_u32(hdr.num_dict * c.elem_bytes, 4u);
-            const uint32_t pbytes = tzdb_bitpack_bytes_u32(c.row_count, hdr.bit_width);
-            if (hdr.num_dict == 0u || hdr.num_rows != c.row_count ||
-                hdr.elem_bytes != c.elem_bytes || hdr.bit_width > 32u ||
-                sizeof(hdr) + dict_padded + pbytes + vbytes > in_len) {
-                return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            }
-            DecodeFixedDictBpKernel<<<blocks, kBlockThreads, 0, stream>>>(
-                d_in + sizeof(hdr), hdr.num_dict, d_in + sizeof(hdr) + dict_padded, c.row_count,
-                c.elem_bytes, hdr.bit_width, d_dst_vals, c.dst_row_offset, ws.d_err.ptr);
-        } else if (c.inner_codec == TZDB_INNER_BYTE_SPLIT) {
-            TzdbInnerByteSplitHeader hdr{};
-            if (in_len < sizeof(hdr) + vbytes) return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            std::memcpy(&hdr, h_hdr, sizeof(hdr));
-            const uint64_t planes_bytes =
-                static_cast<uint64_t>(hdr.active_bytes) * static_cast<uint64_t>(c.row_count);
-            if (hdr.num_rows != c.row_count || hdr.elem_bytes != c.elem_bytes ||
-                hdr.active_bytes == 0u || hdr.active_bytes > c.elem_bytes ||
-                sizeof(hdr) + planes_bytes + vbytes > in_len) {
-                return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            }
-            const uint64_t scale_factor =
-                ((hdr.flags & TZDB_BS_FLAG_SCALED) != 0u && hdr.scale_factor > 1ULL)
-                    ? hdr.scale_factor
-                    : 1ULL;
-            if ((hdr.flags & TZDB_BS_FLAG_ZIGZAG_DELTA) != 0u) {
-                if (c.elem_bytes > 8u) return TQEX_CODEC_ERR_CORRUPT_INPUT;
-                if (!ws.d_tmp_u64_a.Ensure(c.row_count) || !ws.d_tmp_u64_b.Ensure(c.row_count)) {
-                    return TQEX_CODEC_ERR_DEVICE;
-                }
-                UnpackZigZagDeltaByteSplitKernel<<<blocks, kBlockThreads, 0, stream>>>(
-                    d_in + sizeof(hdr), c.row_count, hdr.active_bytes, ws.d_tmp_u64_a.ptr);
-                if (hipGetLastError() != hipSuccess ||
-                    !RunGpuInclusiveScanAsync<uint64_t>(ws.d_tmp_u64_a.ptr, ws.d_tmp_u64_b.ptr,
-                                                        c.row_count, ws.d_scan_u64, stream)) {
-                    (void)hipGetLastError();
-                    return TQEX_CODEC_ERR_DEVICE;
-                }
-                FinalizeZigZagDeltaKernel<<<blocks, kBlockThreads, 0, stream>>>(
-                    ws.d_tmp_u64_b.ptr, c.row_count, c.elem_bytes, hdr.base_val, scale_factor,
-                    d_dst_vals, c.dst_row_offset);
-            } else {
-                DecodeFixedByteSplitKernel<<<blocks, kBlockThreads, 0, stream>>>(
-                    d_in + sizeof(hdr), c.row_count, c.elem_bytes, hdr.active_bytes, hdr.base_val,
-                    scale_factor, d_dst_vals, c.dst_row_offset);
-            }
-        } else if (c.inner_codec == TZDB_INNER_DICT_BYTE_SPLIT) {
-            TzdbInnerDictBsHeader hdr{};
-            if (in_len < sizeof(hdr) + vbytes) return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            std::memcpy(&hdr, h_hdr, sizeof(hdr));
-            const uint32_t dict_padded = tzdb_align_up_u32(hdr.num_dict * c.elem_bytes, 8u);
-            const uint64_t cbytes =
-                static_cast<uint64_t>(hdr.code_bytes) * static_cast<uint64_t>(c.row_count);
-            if (hdr.num_dict == 0u || hdr.num_dict > 65536u || hdr.num_rows != c.row_count ||
-                hdr.elem_bytes != c.elem_bytes ||
-                (hdr.code_bytes != 1u && hdr.code_bytes != 2u) ||
-                sizeof(hdr) + dict_padded + cbytes + vbytes > in_len) {
-                return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            }
-            DecodeFixedDictByteSplitKernel<<<blocks, kBlockThreads, 0, stream>>>(
-                d_in + sizeof(hdr), hdr.num_dict, d_in + sizeof(hdr) + dict_padded, c.row_count,
-                c.elem_bytes, hdr.code_bytes, d_dst_vals, c.dst_row_offset, ws.d_err.ptr);
-        } else {
-            return TQEX_CODEC_ERR_UNSUPPORTED;
-        }
+    // Step 4: Launch at most 1 batched multi-RG kernel per active encoding group!
+    if (!val_jobs.empty() && d_dst_valid != nullptr) {
+        const uint32_t grid = std::min<uint32_t>(val_tiles, kMaxGridBlocks);
+        BatchWriteValidityBitsKernel<<<grid, kBlockThreads, 0, stream>>>(
+            ws.d_fixed_jobs.ptr + off_val, static_cast<uint32_t>(val_jobs.size()), val_tiles,
+            inner_dev_base, d_dst_valid);
+    }
+    if (!const_jobs.empty()) {
+        const uint32_t grid = std::min<uint32_t>(const_tiles, kMaxGridBlocks);
+        BatchDecodeFixedConstKernel<<<grid, kBlockThreads, 0, stream>>>(
+            ws.d_fixed_jobs.ptr + off_const, static_cast<uint32_t>(const_jobs.size()), const_tiles,
+            inner_dev_base, d_dst_vals, ws.d_err.ptr);
+    }
+    if (!raw_jobs.empty()) {
+        const uint32_t grid = std::min<uint32_t>(raw_tiles, kMaxGridBlocks);
+        BatchDecodeFixedRawKernel<<<grid, kBlockThreads, 0, stream>>>(
+            ws.d_fixed_jobs.ptr + off_raw, static_cast<uint32_t>(raw_jobs.size()), raw_tiles,
+            inner_dev_base, d_dst_vals, ws.d_err.ptr);
+    }
+    if (!rle_jobs.empty()) {
+        const uint32_t pgrid =
+            std::min<uint32_t>(static_cast<uint32_t>(rle_jobs.size()), kMaxGridBlocks);
+        BatchFixedRlePrefixSumKernel<<<pgrid, kBlockThreads, 0, stream>>>(
+            ws.d_fixed_jobs.ptr + off_rle, static_cast<uint32_t>(rle_jobs.size()), inner_dev_base,
+            ws.d_tmp_u32_a.ptr, ws.d_err.ptr);
+        const uint32_t egrid = std::min<uint32_t>(rle_tiles, kMaxGridBlocks);
+        BatchDecodeFixedRleKernel<<<egrid, kBlockThreads, 0, stream>>>(
+            ws.d_fixed_jobs.ptr + off_rle, static_cast<uint32_t>(rle_jobs.size()), rle_tiles,
+            inner_dev_base, ws.d_tmp_u32_a.ptr, d_dst_vals);
+    }
+    if (!for_jobs.empty()) {
+        const uint32_t grid = std::min<uint32_t>(for_tiles, kMaxGridBlocks);
+        BatchDecodeFixedForBpKernel<<<grid, kBlockThreads, 0, stream>>>(
+            ws.d_fixed_jobs.ptr + off_for, static_cast<uint32_t>(for_jobs.size()), for_tiles,
+            inner_dev_base, d_dst_vals, ws.d_err.ptr);
+    }
+    if (!delta_jobs.empty()) {
+        const uint32_t grid =
+            std::min<uint32_t>(static_cast<uint32_t>(delta_jobs.size()), kMaxGridBlocks);
+        BatchDecodeFixedDeltaForBpKernel<<<grid, kBlockThreads, 0, stream>>>(
+            ws.d_fixed_jobs.ptr + off_delta, static_cast<uint32_t>(delta_jobs.size()),
+            inner_dev_base, d_dst_vals, ws.d_err.ptr);
+    }
+    if (!dict_bp_jobs.empty()) {
+        const uint32_t grid = std::min<uint32_t>(dict_bp_tiles, kMaxGridBlocks);
+        BatchDecodeFixedDictBpKernel<<<grid, kBlockThreads, 0, stream>>>(
+            ws.d_fixed_jobs.ptr + off_dict_bp, static_cast<uint32_t>(dict_bp_jobs.size()),
+            dict_bp_tiles, inner_dev_base, d_dst_vals, ws.d_err.ptr);
+    }
+    if (!bs_jobs.empty()) {
+        const uint32_t grid = std::min<uint32_t>(bs_tiles, kMaxGridBlocks);
+        BatchDecodeFixedByteSplitKernel<<<grid, kBlockThreads, 0, stream>>>(
+            ws.d_fixed_jobs.ptr + off_bs, static_cast<uint32_t>(bs_jobs.size()), bs_tiles,
+            inner_dev_base, d_dst_vals, ws.d_err.ptr);
+    }
+    if (!dict_bs_jobs.empty()) {
+        const uint32_t grid = std::min<uint32_t>(dict_bs_tiles, kMaxGridBlocks);
+        BatchDecodeFixedDictByteSplitKernel<<<grid, kBlockThreads, 0, stream>>>(
+            ws.d_fixed_jobs.ptr + off_dict_bs, static_cast<uint32_t>(dict_bs_jobs.size()),
+            dict_bs_tiles, inner_dev_base, d_dst_vals, ws.d_err.ptr);
     }
 
     uint32_t h_err = 0u;
@@ -5161,6 +6780,11 @@ extern "C" int32_t tqex_gpu_tzdb_decode_varchar_batch_v1(const TzdbVarcharDecode
                                        chunks[i].validity_mode};
     }
 
+    // Declare host staging vectors BEFORE lease so ~lease() syncs before freeing host memory.
+    std::vector<uint8_t> h_host_stage;
+    std::vector<VarcharBatchJob> all_jobs;
+    std::vector<uint32_t> h_vmeta_raw;
+
     int dev = 0;
     if (!EnsureActiveDevice(&dev)) return TQEX_CODEC_ERR_DEVICE;
     TzdbEncodeWorkspaceLease lease;
@@ -5168,8 +6792,7 @@ extern "C" int32_t tqex_gpu_tzdb_decode_varchar_batch_v1(const TzdbVarcharDecode
     hipStream_t stream = lease.stream();
     TzdbEncodeWorkspaceSlot &ws = lease.ws();
 
-    // Step 1: Batched outer GPU decompression for all VARCHAR chunks into `ws.d_inner`
-    // (zero-copy bypass when all chunks are already uncompressed NONE in device VRAM!).
+    // Step 1: Prepare device-resident uncompressed inner payloads (0 extra kernels on NONE).
     bool all_outer_none = true;
     for (uint32_t i = 0u; i < num_chunks; ++i) {
         if (outer_meta[i].validity_mode != TZDB_VAL_ALL_NULL &&
@@ -5196,176 +6819,65 @@ extern "C" int32_t tqex_gpu_tzdb_decode_varchar_batch_v1(const TzdbVarcharDecode
             inner_offsets[i] = outer_meta[i].src_offset;
         }
         inner_dev_base = src_buf;
+    } else if (all_outer_none && !src_is_device) {
+        const int32_t stage_rc = StageAllNoneHostToDevice(
+            outer_meta, src_buf, src_total_bytes, stream, ws, ws.d_inner, h_host_stage,
+            inner_offsets);
+        if (stage_rc != TQEX_CODEC_OK) return stage_rc;
+        lease.MarkStreamDirty();
+        inner_dev_base = ws.d_inner.ptr;
     } else {
         const int32_t outer_rc = DecompressOuterChunksToDevice(
             outer_meta, src_buf, src_total_bytes, src_is_device, stream, ws, ws.d_inner, inner_offsets);
         if (outer_rc != TQEX_CODEC_OK) return outer_rc;
+        lease.MarkStreamDirty();
         inner_dev_base = ws.d_inner.ptr;
     }
 
-    // Batched 32-byte header gather (1 async D2H instead of num_chunks sync stalls).
-    std::vector<uint8_t> h_all_hdrs;
-    if (!GatherBatch32BHeaders(outer_meta, inner_dev_base, inner_offsets,
-                               (all_outer_none && !src_is_device) ? src_buf : nullptr, stream, ws,
-                               h_all_hdrs)) {
-        return TQEX_CODEC_ERR_DEVICE;
-    }
-
-    // Step 2: Inspect each chunk's 32B inner header to plan exact LOCAL_DICT slice offsets.
-    struct VarcharInnerPlan {
-        TzdbInnerVarcharFcDictHeader fc_hdr{};
-        TzdbInnerVarcharConstHeader const_hdr{};
-        TzdbInnerVarcharRawHeader raw_hdr{};
-        TzdbInnerVarcharDictSubstreamHeader sub_hdr{};
-        uint32_t num_groups = 0u;
-    };
-    std::vector<VarcharInnerPlan> vplans(num_chunks);
-
-    uint64_t total_bytes = 0u;
-    uint64_t total_dict_entries = 0u;
-    uint64_t total_rows = 0u;
-
-    for (uint32_t i = 0u; i < num_chunks; ++i) {
-        const auto &c = chunks[i];
-        TzdbVarcharDecodedRgMeta &meta = out->out_rg_meta[i];
-        std::memset(&meta, 0, sizeof(meta));
-        meta.row_start = c.row_start;
-        meta.row_count = c.row_count;
-        meta.bytes_off = total_bytes;
-        meta.dict_ends_off = total_dict_entries;
-        meta.codes_off = total_rows;
-        meta.empty_code = TZDB_NO_EMPTY_CODE;
-
-        if (c.validity_mode == TZDB_VAL_ALL_NULL) {
-            meta.dict_entries = 1u;
-            meta.has_null = (c.row_count > 0u) ? 1u : 0u;
-            meta.bytes_len = 0u;
-            total_dict_entries += 1u;
-            total_rows += c.row_count;
-            continue;
-        }
-
-        const uint32_t in_len = c.uncompressed_bytes;
-        const uint8_t *h_hdr = h_all_hdrs.data() + static_cast<size_t>(i) * 32u;
-
-        if (c.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT) {
-            if (in_len < sizeof(TzdbInnerVarcharFcDictHeader)) return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            std::memcpy(&vplans[i].fc_hdr, h_hdr, sizeof(TzdbInnerVarcharFcDictHeader));
-            const auto &fh = vplans[i].fc_hdr;
-            if (fh.dict_entries == 0u || fh.restart_interval == 0u || fh.bit_width > 32u) {
-                return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            }
-            const uint32_t ng =
-                (fh.dict_entries + fh.restart_interval - 1u) / fh.restart_interval;
-            const uint64_t need = sizeof(fh) + static_cast<uint64_t>(ng) * 8ULL +
-                                  tzdb_align_up_u64(fh.fc_stream_bytes, 4u) + fh.codes_bytes;
-            if (need > in_len || fh.codes_bytes < tzdb_bitpack_bytes_u32(c.row_count, fh.bit_width)) {
-                return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            }
-            vplans[i].num_groups = ng;
-            meta.dict_entries = fh.dict_entries;
-            meta.empty_code = fh.empty_code;
-            meta.has_null = fh.has_null;
-            meta.bit_width = fh.bit_width;
-            meta.bytes_len = fh.total_dict_bytes;
-        } else if (c.inner_codec == TZDB_INNER_VARCHAR_CONSTANT) {
-            const uint32_t vbytes =
-                (c.validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(c.row_count) : 0u;
-            if (in_len < sizeof(TzdbInnerVarcharConstHeader) + vbytes) {
-                return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            }
-            std::memcpy(&vplans[i].const_hdr, h_hdr, sizeof(TzdbInnerVarcharConstHeader));
-            const auto &ch = vplans[i].const_hdr;
-            if (ch.num_rows != c.row_count || sizeof(ch) + ch.str_len + vbytes > in_len) {
-                return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            }
-            meta.dict_entries = 2u;
-            meta.empty_code = (ch.str_len == 0u) ? 1u : TZDB_NO_EMPTY_CODE;
-            meta.has_null = (c.validity_mode == TZDB_VAL_BITMASK) ? 1u : 0u;
-            meta.bit_width = 1u;
-            meta.bytes_len = ch.str_len;
-        } else if (c.inner_codec == TZDB_INNER_VARCHAR_RAW) {
-            const uint32_t vbytes =
-                (c.validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(c.row_count) : 0u;
-            if (in_len < sizeof(TzdbInnerVarcharRawHeader) + vbytes) {
-                return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            }
-            std::memcpy(&vplans[i].raw_hdr, h_hdr, sizeof(TzdbInnerVarcharRawHeader));
-            const auto &rh = vplans[i].raw_hdr;
-            const uint64_t need = sizeof(rh) + (static_cast<uint64_t>(c.row_count) + 1ULL) * 4ULL +
-                                  rh.total_bytes;
-            if (rh.num_rows != c.row_count || need + vbytes > in_len) {
-                return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            }
-            meta.dict_entries = c.row_count + 1u;
-            meta.empty_code = TZDB_NO_EMPTY_CODE;
-            meta.has_null = (c.validity_mode == TZDB_VAL_BITMASK) ? 1u : 0u;
-            meta.bit_width = tzdb_bits_required_u64(c.row_count);
-            meta.bytes_len = rh.total_bytes;
-        } else if (c.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
-            if (in_len < sizeof(TzdbInnerVarcharDictSubstreamHeader)) {
-                return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            }
-            std::memcpy(&vplans[i].sub_hdr, h_hdr, sizeof(TzdbInnerVarcharDictSubstreamHeader));
-            const auto &sh = vplans[i].sub_hdr;
-            const uint64_t codes_bytes =
-                static_cast<uint64_t>(sh.code_bytes) * static_cast<uint64_t>(c.row_count);
-            if (sh.num_rows != c.row_count || sh.dict_entries == 0u ||
-                (sh.code_bytes < 1u || sh.code_bytes > 3u)) {
-                return TQEX_CODEC_ERR_CORRUPT_INPUT;
-            }
-            if (sh.ends_mode == 2u) {
-                const uint32_t ng =
-                    (sh.dict_entries + TZDB_FC_RESTART_INTERVAL - 1u) / TZDB_FC_RESTART_INTERVAL;
-                const uint32_t exp_ends_bytes = ng * 8u;
-                const uint64_t ends_padded = tzdb_align_up_u64(sh.ends_bytes, 8u);
-                const uint64_t fc_padded = tzdb_align_up_u64(sh.fc_stream_bytes, 8u);
-                if (sh.bytes_backwards != 2u || sh.ends_bytes != exp_ends_bytes ||
-                    sizeof(sh) + ends_padded + fc_padded + codes_bytes > in_len) {
-                    return TQEX_CODEC_ERR_CORRUPT_INPUT;
+    // Decide whether we can bypass `GatherBatch32BHeaders` completely (eliminates ScatterCopy +
+    // mid-wave D2H + mid-wave sync!) by trusting valid caller dict_entries/total_dict_bytes hints
+    // and validating them on-GPU inside the batched decode kernels (error bit 2 triggers fallback).
+    bool can_skip_hdr = !(all_outer_none && !src_is_device);
+    if (can_skip_hdr) {
+        for (uint32_t i = 0u; i < num_chunks; ++i) {
+            const auto &c = chunks[i];
+            if (c.validity_mode == TZDB_VAL_ALL_NULL) continue;
+            if (c.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM ||
+                c.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT) {
+                if (c.dict_entries == 0u || (c.dict_entries > 2u && c.total_dict_bytes == 0u)) {
+                    can_skip_hdr = false;
+                    break;
                 }
-                vplans[i].num_groups = ng;
+            } else if (c.inner_codec == TZDB_INNER_VARCHAR_CONSTANT) {
+                if (c.dict_entries != 2u || c.total_dict_bytes > c.uncompressed_bytes) {
+                    can_skip_hdr = false;
+                    break;
+                }
+            } else if (c.inner_codec == TZDB_INNER_VARCHAR_RAW) {
+                if (c.dict_entries != c.row_count + 1u ||
+                    c.total_dict_bytes > c.uncompressed_bytes) {
+                    can_skip_hdr = false;
+                    break;
+                }
             } else {
-                const uint32_t exp_ends_bytes =
-                    (sh.ends_mode == 1u) ? (sh.dict_entries * 2u) : (sh.dict_entries * 4u);
-                const uint64_t ends_padded = tzdb_align_up_u64(sh.ends_bytes, 8u);
-                const uint64_t bytes_padded = tzdb_align_up_u64(sh.total_dict_bytes, 8u);
-                if ((sh.ends_mode != 0u && sh.ends_mode != 1u) ||
-                    sh.ends_bytes != exp_ends_bytes ||
-                    sizeof(sh) + ends_padded + bytes_padded + codes_bytes > in_len) {
-                    return TQEX_CODEC_ERR_CORRUPT_INPUT;
-                }
+                return TQEX_CODEC_ERR_UNSUPPORTED;
             }
-            meta.dict_entries = sh.dict_entries;
-            meta.empty_code = sh.empty_code;
-            meta.has_null = sh.has_null;
-            meta.bit_width = sh.code_bytes * 8u;
-            meta.bytes_len = sh.total_dict_bytes;
-        } else {
-            return TQEX_CODEC_ERR_UNSUPPORTED;
         }
-
-        // 16-byte align every RG's dictionary byte slice for vectorized uint4 CUDA/ROCm loads.
-        total_bytes = tzdb_align_up_u64(total_bytes + meta.bytes_len, 16u);
-        total_dict_entries += meta.dict_entries;
-        total_rows += c.row_count;
     }
 
-    if (total_bytes > out->bytes_cap || total_dict_entries > out->dict_ends_cap ||
-        total_rows > out->codes_cap) {
-        return TQEX_CODEC_ERR_OUTPUT_OVERFLOW;
-    }
-    if ((total_bytes > 0u && !out->d_bytes) || (total_dict_entries > 0u && !out->d_dict_ends) ||
-        (total_rows > 0u && !out->d_codes)) {
-        return TQEX_CODEC_ERR_INVALID_ARG;
-    }
+    // Step 2-4: Plan offsets and dispatch batched multi-RG VARCHAR decode kernels.
+    // Pass 0 skips header gather when hints are present; pass 1 falls back to GatherBatch32BHeaders
+    // only if a synthetic caller supplied stale hints (error bit 2) or exceeded output cap.
+    const int max_passes = can_skip_hdr ? 2 : 1;
+    std::vector<uint8_t> h_all_hdrs;
 
-    // Step 3: Stage output arrays on device when !dst_is_device.
     DevBuf<uint8_t> st_bytes;
     DevBuf<uint32_t> st_ends, st_codes, st_weights;
     DevBuf<uint64_t> st_hash;
     DevBuf<uint16_t> st_len;
-
+    uint64_t total_bytes = 0u;
+    uint64_t total_dict_entries = 0u;
+    uint64_t total_rows = 0u;
     uint8_t *d_bytes = out->d_bytes;
     uint32_t *d_ends = out->d_dict_ends;
     uint32_t *d_codes = out->d_codes;
@@ -5373,215 +6885,450 @@ extern "C" int32_t tqex_gpu_tzdb_decode_varchar_batch_v1(const TzdbVarcharDecode
     uint64_t *d_hash = out->d_dict_full_hash;
     uint16_t *d_len = out->d_dict_entry_len;
 
-    if (!dst_is_device) {
-        if (total_bytes > 0u) {
-            if (!st_bytes.Alloc(static_cast<size_t>(total_bytes))) return TQEX_CODEC_ERR_DEVICE;
-            d_bytes = st_bytes.ptr;
-        }
-        if (total_dict_entries > 0u) {
-            if (!st_ends.Alloc(static_cast<size_t>(total_dict_entries))) return TQEX_CODEC_ERR_DEVICE;
-            d_ends = st_ends.ptr;
-            if (out->d_dict_weights) {
-                if (!st_weights.Alloc(static_cast<size_t>(total_dict_entries))) return TQEX_CODEC_ERR_DEVICE;
-                d_weights = st_weights.ptr;
+    for (int pass = 0; pass < max_passes; ++pass) {
+        const bool skip_hdr = (pass == 0 && can_skip_hdr);
+        if (!skip_hdr) {
+            h_all_hdrs.clear();
+            if (!GatherBatch32BHeaders(outer_meta, inner_dev_base, inner_offsets,
+                                       (all_outer_none && !src_is_device) ? src_buf : nullptr,
+                                       stream, ws, h_all_hdrs)) {
+                return TQEX_CODEC_ERR_DEVICE;
             }
-            if (out->d_dict_full_hash) {
-                if (!st_hash.Alloc(static_cast<size_t>(total_dict_entries))) return TQEX_CODEC_ERR_DEVICE;
-                d_hash = st_hash.ptr;
-            }
-            if (out->d_dict_entry_len) {
-                if (!st_len.Alloc(static_cast<size_t>(total_dict_entries))) return TQEX_CODEC_ERR_DEVICE;
-                d_len = st_len.ptr;
+            if (!(all_outer_none && !src_is_device)) {
+                lease.ClearStreamDirty();
             }
         }
-        if (total_rows > 0u) {
-            if (!st_codes.Alloc(static_cast<size_t>(total_rows))) return TQEX_CODEC_ERR_DEVICE;
-            d_codes = st_codes.ptr;
-        }
-    }
 
-    if (d_weights != nullptr && total_dict_entries > 0u) {
-        if (hipMemsetAsync(d_weights, 0, static_cast<size_t>(total_dict_entries) * sizeof(uint32_t),
-                           stream) != hipSuccess) {
+        total_bytes = 0u;
+        total_dict_entries = 0u;
+        total_rows = 0u;
+
+        std::vector<VarcharBatchJob> sub_jobs;
+        std::vector<VarcharBatchJob> const_jobs;
+        std::vector<VarcharBatchJob> raw_jobs;
+        std::vector<VarcharBatchJob> fc_jobs;
+        uint32_t sub_row_tiles = 0u;
+        uint32_t sub_byte_tiles = 0u;
+        uint32_t sub_entry_tiles = 0u;
+        uint32_t const_row_tiles = 0u;
+        uint32_t raw_row_tiles = 0u;
+        uint32_t fc_row_tiles = 0u;
+        uint32_t fc_group_tiles = 0u;
+
+        for (uint32_t i = 0u; i < num_chunks; ++i) {
+            const auto &c = chunks[i];
+            TzdbVarcharDecodedRgMeta &meta = out->out_rg_meta[i];
+            std::memset(&meta, 0, sizeof(meta));
+            meta.row_start = c.row_start;
+            meta.row_count = c.row_count;
+            meta.bytes_off = total_bytes;
+            meta.dict_ends_off = total_dict_entries;
+            meta.codes_off = total_rows;
+            meta.empty_code = TZDB_NO_EMPTY_CODE;
+
+            if (c.validity_mode == TZDB_VAL_ALL_NULL) {
+                meta.dict_entries = 1u;
+                meta.has_null = (c.row_count > 0u) ? 1u : 0u;
+                meta.bytes_len = 0u;
+
+                VarcharBatchJob job{};
+                job.in_off = 0ULL;
+                job.bytes_off = meta.bytes_off;
+                job.dict_ends_off = meta.dict_ends_off;
+                job.codes_off = meta.codes_off;
+                job.row_count = c.row_count;
+                job.in_len = 0u;
+                job.dict_entries = 1u;
+                job.bytes_len = 0u;
+                job.orig_idx = i;
+                job.flags = static_cast<uint32_t>(TZDB_VAL_ALL_NULL);
+                const uint32_t rtiles =
+                    (c.row_count > 0u) ? ((c.row_count + kDecodeTileRows - 1u) / kDecodeTileRows)
+                                       : 1u;
+                const_row_tiles += rtiles;
+                job.row_tile_end = const_row_tiles;
+                const_jobs.push_back(job);
+
+                total_dict_entries += 1u;
+                total_rows += c.row_count;
+                continue;
+            }
+
+            const uint32_t in_len = c.uncompressed_bytes;
+            const uint8_t *h_hdr =
+                skip_hdr ? nullptr : (h_all_hdrs.data() + static_cast<size_t>(i) * 32u);
+            uint32_t fc_ng = 0u;
+
+            if (c.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT) {
+                if (skip_hdr) {
+                    meta.dict_entries = c.dict_entries;
+                    meta.bytes_len = c.total_dict_bytes;
+                    fc_ng = (c.dict_entries + TZDB_FC_RESTART_INTERVAL - 1u) /
+                            TZDB_FC_RESTART_INTERVAL;
+                } else {
+                    if (in_len < sizeof(TzdbInnerVarcharFcDictHeader)) {
+                        return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    }
+                    TzdbInnerVarcharFcDictHeader fh{};
+                    std::memcpy(&fh, h_hdr, sizeof(fh));
+                    if (fh.dict_entries == 0u || fh.restart_interval == 0u || fh.bit_width > 32u) {
+                        return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    }
+                    fc_ng = (fh.dict_entries + fh.restart_interval - 1u) / fh.restart_interval;
+                    const uint64_t need = sizeof(fh) + static_cast<uint64_t>(fc_ng) * 8ULL +
+                                          tzdb_align_up_u64(fh.fc_stream_bytes, 4u) +
+                                          fh.codes_bytes;
+                    if (need > in_len ||
+                        fh.codes_bytes < tzdb_bitpack_bytes_u32(c.row_count, fh.bit_width)) {
+                        return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    }
+                    meta.dict_entries = fh.dict_entries;
+                    meta.empty_code = fh.empty_code;
+                    meta.has_null = fh.has_null;
+                    meta.bit_width = fh.bit_width;
+                    meta.bytes_len = fh.total_dict_bytes;
+                }
+            } else if (c.inner_codec == TZDB_INNER_VARCHAR_CONSTANT) {
+                if (skip_hdr) {
+                    meta.dict_entries = 2u;
+                    meta.bytes_len = c.total_dict_bytes;
+                } else {
+                    const uint32_t vbytes = (c.validity_mode == TZDB_VAL_BITMASK)
+                                                ? tzdb_valid_bitmask_bytes(c.row_count)
+                                                : 0u;
+                    if (in_len < sizeof(TzdbInnerVarcharConstHeader) + vbytes) {
+                        return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    }
+                    TzdbInnerVarcharConstHeader ch{};
+                    std::memcpy(&ch, h_hdr, sizeof(ch));
+                    if (ch.num_rows != c.row_count || sizeof(ch) + ch.str_len + vbytes > in_len) {
+                        return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    }
+                    meta.dict_entries = 2u;
+                    meta.empty_code = (ch.str_len == 0u) ? 1u : TZDB_NO_EMPTY_CODE;
+                    meta.has_null = (c.validity_mode == TZDB_VAL_BITMASK) ? 1u : 0u;
+                    meta.bit_width = 1u;
+                    meta.bytes_len = ch.str_len;
+                }
+            } else if (c.inner_codec == TZDB_INNER_VARCHAR_RAW) {
+                if (skip_hdr) {
+                    meta.dict_entries = c.row_count + 1u;
+                    meta.bytes_len = c.total_dict_bytes;
+                } else {
+                    const uint32_t vbytes = (c.validity_mode == TZDB_VAL_BITMASK)
+                                                ? tzdb_valid_bitmask_bytes(c.row_count)
+                                                : 0u;
+                    if (in_len < sizeof(TzdbInnerVarcharRawHeader) + vbytes) {
+                        return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    }
+                    TzdbInnerVarcharRawHeader rh{};
+                    std::memcpy(&rh, h_hdr, sizeof(rh));
+                    const uint64_t need =
+                        sizeof(rh) + (static_cast<uint64_t>(c.row_count) + 1ULL) * 4ULL +
+                        rh.total_bytes;
+                    if (rh.num_rows != c.row_count || need + vbytes > in_len) {
+                        return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    }
+                    meta.dict_entries = c.row_count + 1u;
+                    meta.empty_code = TZDB_NO_EMPTY_CODE;
+                    meta.has_null = (c.validity_mode == TZDB_VAL_BITMASK) ? 1u : 0u;
+                    meta.bit_width = tzdb_bits_required_u64(c.row_count);
+                    meta.bytes_len = rh.total_bytes;
+                }
+            } else if (c.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
+                if (skip_hdr) {
+                    meta.dict_entries = c.dict_entries;
+                    meta.bytes_len = c.total_dict_bytes;
+                } else {
+                    if (in_len < sizeof(TzdbInnerVarcharDictSubstreamHeader)) {
+                        return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    }
+                    TzdbInnerVarcharDictSubstreamHeader sh{};
+                    std::memcpy(&sh, h_hdr, sizeof(sh));
+                    const uint64_t codes_bytes =
+                        static_cast<uint64_t>(sh.code_bytes) * static_cast<uint64_t>(c.row_count);
+                    if (sh.num_rows != c.row_count || sh.dict_entries == 0u ||
+                        (sh.code_bytes < 1u || sh.code_bytes > 3u)) {
+                        return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                    }
+                    if (sh.ends_mode == 2u) {
+                        const uint32_t ng =
+                            (sh.dict_entries + TZDB_FC_RESTART_INTERVAL - 1u) /
+                            TZDB_FC_RESTART_INTERVAL;
+                        const uint32_t exp_ends_bytes = ng * 8u;
+                        const uint64_t ends_padded = tzdb_align_up_u64(sh.ends_bytes, 8u);
+                        const uint64_t fc_padded = tzdb_align_up_u64(sh.fc_stream_bytes, 8u);
+                        if (sh.bytes_backwards != 2u || sh.ends_bytes != exp_ends_bytes ||
+                            sizeof(sh) + ends_padded + fc_padded + codes_bytes > in_len) {
+                            return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                        }
+                    } else {
+                        const uint32_t exp_ends_bytes =
+                            (sh.ends_mode == 1u) ? (sh.dict_entries * 2u) : (sh.dict_entries * 4u);
+                        const uint64_t ends_padded = tzdb_align_up_u64(sh.ends_bytes, 8u);
+                        const uint64_t bytes_padded = tzdb_align_up_u64(sh.total_dict_bytes, 8u);
+                        if ((sh.ends_mode != 0u && sh.ends_mode != 1u) ||
+                            sh.ends_bytes != exp_ends_bytes ||
+                            sizeof(sh) + ends_padded + bytes_padded + codes_bytes > in_len) {
+                            return TQEX_CODEC_ERR_CORRUPT_INPUT;
+                        }
+                    }
+                    meta.dict_entries = sh.dict_entries;
+                    meta.empty_code = sh.empty_code;
+                    meta.has_null = sh.has_null;
+                    meta.bit_width = sh.code_bytes * 8u;
+                    meta.bytes_len = sh.total_dict_bytes;
+                }
+            } else {
+                return TQEX_CODEC_ERR_UNSUPPORTED;
+            }
+
+            VarcharBatchJob job{};
+            job.in_off = inner_offsets[i];
+            job.bytes_off = meta.bytes_off;
+            job.dict_ends_off = meta.dict_ends_off;
+            job.codes_off = meta.codes_off;
+            job.row_count = c.row_count;
+            job.in_len = in_len;
+            job.dict_entries = meta.dict_entries;
+            job.bytes_len = meta.bytes_len;
+            job.orig_idx = i;
+            job.flags = static_cast<uint32_t>(c.validity_mode) | (skip_hdr ? 0x100u : 0u);
+
+            if (c.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
+                const uint32_t rtiles =
+                    (c.row_count + kDecodeTileRows - 1u) / kDecodeTileRows;
+                const uint32_t btiles =
+                    (meta.bytes_len > 0u) ? ((meta.bytes_len + kCopyTileBytes - 1u) / kCopyTileBytes)
+                                          : 0u;
+                const uint32_t etiles =
+                    (meta.dict_entries + kDecodeTileRows - 1u) / kDecodeTileRows;
+                sub_row_tiles += rtiles;
+                sub_byte_tiles += btiles;
+                sub_entry_tiles += etiles;
+                job.row_tile_end = sub_row_tiles;
+                job.byte_tile_end = sub_byte_tiles;
+                job.entry_tile_end = sub_entry_tiles;
+                sub_jobs.push_back(job);
+            } else if (c.inner_codec == TZDB_INNER_VARCHAR_CONSTANT) {
+                const uint32_t rtiles =
+                    (c.row_count > 0u) ? ((c.row_count + kDecodeTileRows - 1u) / kDecodeTileRows)
+                                       : 1u;
+                const_row_tiles += rtiles;
+                job.row_tile_end = const_row_tiles;
+                const_jobs.push_back(job);
+            } else if (c.inner_codec == TZDB_INNER_VARCHAR_RAW) {
+                const uint32_t rtiles =
+                    (c.row_count > 0u) ? ((c.row_count + kDecodeTileRows - 1u) / kDecodeTileRows)
+                                       : 1u;
+                raw_row_tiles += rtiles;
+                job.row_tile_end = raw_row_tiles;
+                raw_jobs.push_back(job);
+            } else {
+                const uint32_t rtiles =
+                    (c.row_count + kDecodeTileRows - 1u) / kDecodeTileRows;
+                const uint32_t gtiles =
+                    (fc_ng > 0u) ? ((fc_ng + kBlockThreads - 1u) / kBlockThreads) : 1u;
+                fc_row_tiles += rtiles;
+                fc_group_tiles += gtiles;
+                job.row_tile_end = fc_row_tiles;
+                job.group_tile_end = fc_group_tiles;
+                fc_jobs.push_back(job);
+            }
+
+            // 16-byte align every RG's dictionary byte slice for vectorized uint4 loads.
+            total_bytes = tzdb_align_up_u64(total_bytes + meta.bytes_len, 16u);
+            total_dict_entries += meta.dict_entries;
+            total_rows += c.row_count;
+        }
+
+        if (total_bytes > out->bytes_cap || total_dict_entries > out->dict_ends_cap ||
+            total_rows > out->codes_cap) {
+            if (skip_hdr) continue; // Retry with exact header gather before failing overflow.
+            return TQEX_CODEC_ERR_OUTPUT_OVERFLOW;
+        }
+        if ((total_bytes > 0u && !out->d_bytes) ||
+            (total_dict_entries > 0u && !out->d_dict_ends) ||
+            (total_rows > 0u && !out->d_codes)) {
+            if (skip_hdr) continue;
+            return TQEX_CODEC_ERR_INVALID_ARG;
+        }
+
+        d_bytes = out->d_bytes;
+        d_ends = out->d_dict_ends;
+        d_codes = out->d_codes;
+        d_weights = out->d_dict_weights;
+        d_hash = out->d_dict_full_hash;
+        d_len = out->d_dict_entry_len;
+
+        if (!dst_is_device) {
+            if (total_bytes > 0u) {
+                if (!st_bytes.Alloc(static_cast<size_t>(total_bytes))) return TQEX_CODEC_ERR_DEVICE;
+                d_bytes = st_bytes.ptr;
+            }
+            if (total_dict_entries > 0u) {
+                if (!st_ends.Alloc(static_cast<size_t>(total_dict_entries))) {
+                    return TQEX_CODEC_ERR_DEVICE;
+                }
+                d_ends = st_ends.ptr;
+                if (out->d_dict_weights) {
+                    if (!st_weights.Alloc(static_cast<size_t>(total_dict_entries))) {
+                        return TQEX_CODEC_ERR_DEVICE;
+                    }
+                    d_weights = st_weights.ptr;
+                }
+                if (out->d_dict_full_hash) {
+                    if (!st_hash.Alloc(static_cast<size_t>(total_dict_entries))) {
+                        return TQEX_CODEC_ERR_DEVICE;
+                    }
+                    d_hash = st_hash.ptr;
+                }
+                if (out->d_dict_entry_len) {
+                    if (!st_len.Alloc(static_cast<size_t>(total_dict_entries))) {
+                        return TQEX_CODEC_ERR_DEVICE;
+                    }
+                    d_len = st_len.ptr;
+                }
+            }
+            if (total_rows > 0u) {
+                if (!st_codes.Alloc(static_cast<size_t>(total_rows))) return TQEX_CODEC_ERR_DEVICE;
+                d_codes = st_codes.ptr;
+            }
+        }
+
+        if (d_weights != nullptr && total_dict_entries > 0u) {
+            if (hipMemsetAsync(d_weights, 0,
+                               static_cast<size_t>(total_dict_entries) * sizeof(uint32_t),
+                               stream) != hipSuccess) {
+                (void)hipGetLastError();
+                return TQEX_CODEC_ERR_DEVICE;
+            }
+        }
+
+        // Combined error flag (first 16B) + optional VarcharBatchMetaOut[num_chunks] readback.
+        const size_t meta_u32_count =
+            4u + (skip_hdr ? (static_cast<size_t>(num_chunks) * 4u) : 0u);
+        if (!ws.d_vbatch_meta.Ensure(meta_u32_count) ||
+            hipMemsetAsync(ws.d_vbatch_meta.ptr, 0, meta_u32_count * sizeof(uint32_t), stream) !=
+                hipSuccess) {
             (void)hipGetLastError();
             return TQEX_CODEC_ERR_DEVICE;
         }
-    }
+        uint32_t *d_err = ws.d_vbatch_meta.ptr;
+        VarcharBatchMetaOut *d_vmeta_out =
+            skip_hdr ? reinterpret_cast<VarcharBatchMetaOut *>(ws.d_vbatch_meta.ptr + 4u)
+                     : nullptr;
 
-    if (!ws.d_err.Ensure(1u) ||
-        hipMemsetAsync(ws.d_err.ptr, 0, sizeof(uint32_t), stream) != hipSuccess) {
-        (void)hipGetLastError();
-        return TQEX_CODEC_ERR_DEVICE;
-    }
-    lease.MarkStreamDirty();
+        // Pack all VARCHAR job groups into ONE descriptor array and upload with ONE H2D.
+        all_jobs.clear();
+        all_jobs.reserve(sub_jobs.size() + const_jobs.size() + raw_jobs.size() + fc_jobs.size());
+        auto append_vgroup = [&](const std::vector<VarcharBatchJob> &g) -> size_t {
+            const size_t off = all_jobs.size();
+            all_jobs.insert(all_jobs.end(), g.begin(), g.end());
+            return off;
+        };
+        const size_t off_sub = append_vgroup(sub_jobs);
+        const size_t off_const = append_vgroup(const_jobs);
+        const size_t off_raw = append_vgroup(raw_jobs);
+        const size_t off_fc = append_vgroup(fc_jobs);
 
-    // Step 4: Parallel GPU inner decode per RG directly into backwards LOCAL_DICT layout.
-    for (uint32_t i = 0u; i < num_chunks; ++i) {
-        const auto &c = chunks[i];
-        const auto &meta = out->out_rg_meta[i];
-        uint8_t *rg_bytes = d_bytes ? (d_bytes + meta.bytes_off) : nullptr;
-        uint32_t *rg_ends = d_ends + meta.dict_ends_off;
-        uint32_t *rg_codes = d_codes ? (d_codes + meta.codes_off) : nullptr;
-        uint32_t *rg_weights = d_weights ? (d_weights + meta.dict_ends_off) : nullptr;
-        uint64_t *rg_hash = d_hash ? (d_hash + meta.dict_ends_off) : nullptr;
-        uint16_t *rg_len = d_len ? (d_len + meta.dict_ends_off) : nullptr;
-
-        if (c.validity_mode == TZDB_VAL_ALL_NULL) {
-            const uint32_t rblocks =
-                (c.row_count > 0u) ? ((c.row_count + kBlockThreads - 1u) / kBlockThreads) : 1u;
-            DecodeVarcharConstKernel<<<rblocks, kBlockThreads, 0, stream>>>(
-                nullptr, 0u, c.row_count, TZDB_VAL_ALL_NULL, nullptr, rg_bytes, rg_ends, rg_codes,
-                rg_weights, rg_hash, rg_len);
-            continue;
-        }
-
-        const uint8_t *d_in = inner_dev_base + inner_offsets[i];
-        const uint32_t in_len = c.uncompressed_bytes;
-
-        if (c.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT) {
-            const auto &fh = vplans[i].fc_hdr;
-            const uint32_t ng = vplans[i].num_groups;
-            const size_t off_ro = sizeof(fh);
-            const size_t off_roo = off_ro + static_cast<size_t>(ng) * 4u;
-            const size_t off_fc = off_roo + static_cast<size_t>(ng) * 4u;
-            const size_t off_codes = off_fc + tzdb_align_up_u32(fh.fc_stream_bytes, 4u);
-
-            const uint32_t gblocks = (ng + kBlockThreads - 1u) / kBlockThreads;
-            DecodeVarcharFcDictGroupsKernel<<<gblocks, kBlockThreads, 0, stream>>>(
-                d_in + off_fc, fh.fc_stream_bytes,
-                reinterpret_cast<const uint32_t *>(d_in + off_ro),
-                reinterpret_cast<const uint32_t *>(d_in + off_roo), fh.dict_entries,
-                fh.total_dict_bytes, ng, fh.restart_interval, rg_bytes, rg_ends, rg_hash, rg_len,
-                ws.d_err.ptr);
-
-            if (c.row_count > 0u) {
-                const uint32_t rblocks = (c.row_count + kBlockThreads - 1u) / kBlockThreads;
-                DecodeVarcharFcCodesKernel<<<rblocks, kBlockThreads, 0, stream>>>(
-                    d_in + off_codes, c.row_count, fh.bit_width, fh.dict_entries, rg_codes,
-                    rg_weights, ws.d_err.ptr);
+        if (!all_jobs.empty()) {
+            const size_t jobs_bytes = all_jobs.size() * sizeof(VarcharBatchJob);
+            if (!ws.d_varchar_jobs.Ensure(all_jobs.size())) return TQEX_CODEC_ERR_DEVICE;
+            const void *jobs_src_ptr = all_jobs.data();
+            if (jobs_bytes <= kMaxPinnedStageBytes && ws.h_pinned.Ensure(jobs_bytes)) {
+                std::memcpy(ws.h_pinned.ptr, all_jobs.data(), jobs_bytes);
+                jobs_src_ptr = ws.h_pinned.ptr;
             }
-        } else if (c.inner_codec == TZDB_INNER_VARCHAR_CONSTANT) {
-            const auto &ch = vplans[i].const_hdr;
-            const uint32_t vbytes =
-                (c.validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(c.row_count) : 0u;
-            const uint64_t *d_vbits =
-                (c.validity_mode == TZDB_VAL_BITMASK)
-                    ? reinterpret_cast<const uint64_t *>(d_in + (in_len - vbytes))
-                    : nullptr;
-            const uint32_t rblocks =
-                (c.row_count > 0u) ? ((c.row_count + kBlockThreads - 1u) / kBlockThreads) : 1u;
-            DecodeVarcharConstKernel<<<rblocks, kBlockThreads, 0, stream>>>(
-                d_in + sizeof(ch), ch.str_len, c.row_count, c.validity_mode, d_vbits, rg_bytes,
-                rg_ends, rg_codes, rg_weights, rg_hash, rg_len);
-        } else if (c.inner_codec == TZDB_INNER_VARCHAR_RAW) {
-            const auto &rh = vplans[i].raw_hdr;
-            const uint32_t vbytes =
-                (c.validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(c.row_count) : 0u;
-            const uint64_t *d_vbits =
-                (c.validity_mode == TZDB_VAL_BITMASK)
-                    ? reinterpret_cast<const uint64_t *>(d_in + (in_len - vbytes))
-                    : nullptr;
-            const size_t off_bytes =
-                sizeof(rh) + (static_cast<size_t>(c.row_count) + 1u) * sizeof(uint32_t);
-            const uint32_t rblocks =
-                (c.row_count > 0u) ? ((c.row_count + kBlockThreads - 1u) / kBlockThreads) : 1u;
-            DecodeVarcharRawToLocalDictKernel<<<rblocks, kBlockThreads, 0, stream>>>(
-                reinterpret_cast<const uint32_t *>(d_in + sizeof(rh)), d_in + off_bytes,
-                rh.total_bytes, c.row_count, c.validity_mode, d_vbits, rg_bytes, rg_ends, rg_codes,
-                rg_weights, rg_hash, rg_len, ws.d_err.ptr);
-        } else if (c.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
-            const auto &sh = vplans[i].sub_hdr;
-            const size_t off_ends = sizeof(sh);
-            if (sh.ends_mode == 2u) {
-                const uint32_t ng = vplans[i].num_groups;
-                const size_t off_ro = off_ends;
-                const size_t off_roo = off_ro + static_cast<size_t>(ng) * 4u;
-                const size_t off_fc = off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
-                const size_t off_codes = off_fc + tzdb_align_up_u64(sh.fc_stream_bytes, 8u);
-
-                const uint32_t gblocks = (ng + kBlockThreads - 1u) / kBlockThreads;
-                DecodeVarcharFcDictGroupsKernel<<<gblocks, kBlockThreads, 0, stream>>>(
-                    d_in + off_fc, sh.fc_stream_bytes,
-                    reinterpret_cast<const uint32_t *>(d_in + off_ro),
-                    reinterpret_cast<const uint32_t *>(d_in + off_roo), sh.dict_entries,
-                    sh.total_dict_bytes, ng, TZDB_FC_RESTART_INTERVAL, rg_bytes, rg_ends, rg_hash,
-                    rg_len, ws.d_err.ptr);
-
-                if (c.row_count > 0u) {
-                    const uint32_t rblocks = (c.row_count + kBlockThreads - 1u) / kBlockThreads;
-                    DecodeVarcharByteSplitCodesKernel<<<rblocks, kBlockThreads, 0, stream>>>(
-                        d_in + off_codes, c.row_count, sh.code_bytes, sh.dict_entries, rg_codes,
-                        rg_weights, ws.d_err.ptr);
-                }
-            } else {
-                const size_t off_bytes = off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
-                const size_t off_codes = off_bytes + tzdb_align_up_u64(sh.total_dict_bytes, 8u);
-
-                if (sh.ends_mode == 0u) {
-                    if (hipMemcpyAsync(rg_ends, d_in + off_ends,
-                                       static_cast<size_t>(sh.dict_entries) * sizeof(uint32_t),
-                                       hipMemcpyDeviceToDevice, stream) != hipSuccess) {
-                        (void)hipGetLastError();
-                        return TQEX_CODEC_ERR_DEVICE;
-                    }
-                } else {
-                    if (!ws.d_tmp_u32_a.Ensure(sh.dict_entries)) return TQEX_CODEC_ERR_DEVICE;
-                    const uint32_t eblocks = (sh.dict_entries + kBlockThreads - 1u) / kBlockThreads;
-                    ExpandU16LensToU32Kernel<<<eblocks, kBlockThreads, 0, stream>>>(
-                        reinterpret_cast<const uint16_t *>(d_in + off_ends), sh.dict_entries,
-                        ws.d_tmp_u32_a.ptr);
-                    if (hipGetLastError() != hipSuccess ||
-                        !RunGpuInclusiveScanAsync<uint32_t>(ws.d_tmp_u32_a.ptr, rg_ends,
-                                                            sh.dict_entries, ws.d_scan_u32,
-                                                            stream)) {
-                        (void)hipGetLastError();
-                        return TQEX_CODEC_ERR_DEVICE;
-                    }
-                }
-
-                if (sh.total_dict_bytes > 0u) {
-                    if (sh.bytes_backwards != 0u) {
-                        if (hipMemcpyAsync(rg_bytes, d_in + off_bytes, sh.total_dict_bytes,
-                                           hipMemcpyDeviceToDevice, stream) != hipSuccess) {
-                            (void)hipGetLastError();
-                            return TQEX_CODEC_ERR_DEVICE;
-                        }
-                    } else {
-                        const uint32_t eblocks =
-                            (sh.dict_entries + kBlockThreads - 1u) / kBlockThreads;
-                        ReverseForwardDictBytesKernel<<<eblocks, kBlockThreads, 0, stream>>>(
-                            d_in + off_bytes, rg_ends, sh.dict_entries, sh.total_dict_bytes,
-                            rg_bytes, ws.d_err.ptr);
-                    }
-                }
-
-                if (rg_hash || rg_len) {
-                    const uint32_t eblocks = (sh.dict_entries + kBlockThreads - 1u) / kBlockThreads;
-                    HashLocalDictEntriesKernel<<<eblocks, kBlockThreads, 0, stream>>>(
-                        rg_bytes, rg_ends, sh.dict_entries, sh.total_dict_bytes, rg_hash, rg_len,
-                        ws.d_err.ptr);
-                }
-
-                if (c.row_count > 0u) {
-                    const uint32_t rblocks = (c.row_count + kBlockThreads - 1u) / kBlockThreads;
-                    DecodeVarcharByteSplitCodesKernel<<<rblocks, kBlockThreads, 0, stream>>>(
-                        d_in + off_codes, c.row_count, sh.code_bytes, sh.dict_entries, rg_codes,
-                        rg_weights, ws.d_err.ptr);
-                }
+            if (hipMemcpyAsync(ws.d_varchar_jobs.ptr, jobs_src_ptr, jobs_bytes,
+                               hipMemcpyHostToDevice, stream) != hipSuccess) {
+                (void)hipGetLastError();
+                return TQEX_CODEC_ERR_DEVICE;
             }
         }
-    }
+        lease.MarkStreamDirty();
 
-    uint32_t h_err = 0u;
-    if (hipGetLastError() != hipSuccess ||
-        hipMemcpyAsync(&h_err, ws.d_err.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
-            hipSuccess ||
-        hipStreamSynchronize(stream) != hipSuccess) {
-        (void)hipGetLastError();
-        return TQEX_CODEC_ERR_DEVICE;
+        // Launch batched multi-RG VARCHAR decode kernels (at most 3-4 launches total for ALL RGs!).
+        if (!sub_jobs.empty()) {
+            const uint32_t dgrid =
+                std::min<uint32_t>(static_cast<uint32_t>(sub_jobs.size()), kMaxGridBlocks);
+            BatchDecodeVarcharDictSubstreamDictKernel<<<dgrid, kBlockThreads, 0, stream>>>(
+                ws.d_varchar_jobs.ptr + off_sub, static_cast<uint32_t>(sub_jobs.size()),
+                inner_dev_base, d_bytes, d_ends, d_hash, d_len, d_vmeta_out, d_err);
+            if (sub_byte_tiles > 0u) {
+                const uint32_t bgrid = std::min<uint32_t>(sub_byte_tiles, kMaxGridBlocks);
+                BatchCopyVarcharDictBytesKernel<<<bgrid, kBlockThreads, 0, stream>>>(
+                    ws.d_varchar_jobs.ptr + off_sub, static_cast<uint32_t>(sub_jobs.size()),
+                    sub_byte_tiles, inner_dev_base, d_ends, d_bytes, d_err);
+            }
+            if ((d_hash != nullptr || d_len != nullptr) && sub_entry_tiles > 0u) {
+                const uint32_t egrid = std::min<uint32_t>(sub_entry_tiles, kMaxGridBlocks);
+                BatchHashLocalDictEntriesKernel<<<egrid, kBlockThreads, 0, stream>>>(
+                    ws.d_varchar_jobs.ptr + off_sub, static_cast<uint32_t>(sub_jobs.size()),
+                    sub_entry_tiles, inner_dev_base, d_bytes, d_ends, d_hash, d_len, d_err);
+            }
+            if (sub_row_tiles > 0u) {
+                const uint32_t rgrid = std::min<uint32_t>(sub_row_tiles, kMaxGridBlocks);
+                BatchDecodeVarcharByteSplitCodesKernel<<<rgrid, kBlockThreads, 0, stream>>>(
+                    ws.d_varchar_jobs.ptr + off_sub, static_cast<uint32_t>(sub_jobs.size()),
+                    sub_row_tiles, inner_dev_base, d_codes, d_weights, d_err);
+            }
+        }
+        if (!const_jobs.empty()) {
+            const uint32_t grid = std::min<uint32_t>(const_row_tiles, kMaxGridBlocks);
+            BatchDecodeVarcharConstKernel<<<grid, kBlockThreads, 0, stream>>>(
+                ws.d_varchar_jobs.ptr + off_const, static_cast<uint32_t>(const_jobs.size()),
+                const_row_tiles, inner_dev_base, d_bytes, d_ends, d_codes, d_weights, d_hash, d_len,
+                d_vmeta_out, d_err);
+        }
+        if (!raw_jobs.empty()) {
+            const uint32_t grid = std::min<uint32_t>(raw_row_tiles, kMaxGridBlocks);
+            BatchDecodeVarcharRawKernel<<<grid, kBlockThreads, 0, stream>>>(
+                ws.d_varchar_jobs.ptr + off_raw, static_cast<uint32_t>(raw_jobs.size()),
+                raw_row_tiles, inner_dev_base, d_bytes, d_ends, d_codes, d_weights, d_hash, d_len,
+                d_vmeta_out, d_err);
+        }
+        if (!fc_jobs.empty()) {
+            const uint32_t ggrid = std::min<uint32_t>(fc_group_tiles, kMaxGridBlocks);
+            BatchDecodeVarcharFcDictGroupsKernel<<<ggrid, kBlockThreads, 0, stream>>>(
+                ws.d_varchar_jobs.ptr + off_fc, static_cast<uint32_t>(fc_jobs.size()),
+                fc_group_tiles, inner_dev_base, d_bytes, d_ends, d_hash, d_len, d_vmeta_out, d_err);
+            if (fc_row_tiles > 0u) {
+                const uint32_t rgrid = std::min<uint32_t>(fc_row_tiles, kMaxGridBlocks);
+                BatchDecodeVarcharFcCodesKernel<<<rgrid, kBlockThreads, 0, stream>>>(
+                    ws.d_varchar_jobs.ptr + off_fc, static_cast<uint32_t>(fc_jobs.size()),
+                    fc_row_tiles, inner_dev_base, d_codes, d_weights, d_err);
+            }
+        }
+
+        h_vmeta_raw.resize(meta_u32_count);
+        if (hipGetLastError() != hipSuccess ||
+            hipMemcpyAsync(h_vmeta_raw.data(), ws.d_vbatch_meta.ptr,
+                           meta_u32_count * sizeof(uint32_t), hipMemcpyDeviceToHost, stream) !=
+                hipSuccess ||
+            hipStreamSynchronize(stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return TQEX_CODEC_ERR_DEVICE;
+        }
+        lease.ClearStreamDirty();
+
+        const uint32_t h_err = h_vmeta_raw[0];
+        if ((h_err & 1u) != 0u) return TQEX_CODEC_ERR_CORRUPT_INPUT;
+        if ((h_err & 2u) != 0u) {
+            if (skip_hdr) continue; // Hint mismatch -> fall back to exact header gather.
+            return TQEX_CODEC_ERR_CORRUPT_INPUT;
+        }
+        if (skip_hdr) {
+            const auto *h_vmeta =
+                reinterpret_cast<const VarcharBatchMetaOut *>(h_vmeta_raw.data() + 4u);
+            for (uint32_t i = 0u; i < num_chunks; ++i) {
+                out->out_rg_meta[i].empty_code = h_vmeta[i].empty_code;
+                out->out_rg_meta[i].has_null = static_cast<uint8_t>(h_vmeta[i].has_null);
+                out->out_rg_meta[i].bit_width = h_vmeta[i].bit_width;
+            }
+        }
+        break;
     }
-    lease.ClearStreamDirty();
-    if (h_err != 0u) return TQEX_CODEC_ERR_CORRUPT_INPUT;
 
     if (!dst_is_device) {
         if (total_bytes > 0u &&
@@ -5762,20 +7509,31 @@ extern "C" int32_t tqex_cpu_tzdb_decode_fixed_chunk_v1(const TzdbFixedDecodeChun
     }
     if (!src_chunk && desc->compressed_bytes > 0u) return TQEX_CODEC_ERR_INVALID_ARG;
 
-    std::vector<uint8_t> inner(desc->uncompressed_bytes);
-    const int32_t outer_rc = tqex_cpu_tzdb_decompress_outer_v1(
-        desc->outer_codec, src_chunk, desc->compressed_bytes, inner.data(),
-        desc->uncompressed_bytes);
-    if (outer_rc != TQEX_CODEC_OK) return outer_rc;
+    std::vector<uint8_t> inner;
+    const uint8_t *in = nullptr;
+    if (desc->outer_codec == TQEX_CODEC_NONE) {
+        if (desc->compressed_bytes != desc->uncompressed_bytes) {
+            return TQEX_CODEC_ERR_CORRUPT_INPUT;
+        }
+        if (desc->uncompressed_bytes > 0u && !src_chunk) {
+            return TQEX_CODEC_ERR_INVALID_ARG;
+        }
+        in = src_chunk;
+    } else {
+        inner.resize(desc->uncompressed_bytes);
+        const int32_t outer_rc = tqex_cpu_tzdb_decompress_outer_v1(
+            desc->outer_codec, src_chunk, desc->compressed_bytes, inner.data(),
+            desc->uncompressed_bytes);
+        if (outer_rc != TQEX_CODEC_OK) return outer_rc;
+        in = inner.data();
+    }
 
     const uint32_t in_len = desc->uncompressed_bytes;
     const uint32_t vbytes =
         (desc->validity_mode == TZDB_VAL_BITMASK) ? tzdb_valid_bitmask_bytes(desc->row_count) : 0u;
     if (vbytes > in_len) return TQEX_CODEC_ERR_CORRUPT_INPUT;
-    const uint8_t *vptr = (desc->validity_mode == TZDB_VAL_BITMASK) ? (inner.data() + in_len - vbytes) : nullptr;
+    const uint8_t *vptr = (desc->validity_mode == TZDB_VAL_BITMASK) ? (in + in_len - vbytes) : nullptr;
     CpuWriteValidMask(dst_valid_bits, desc->row_count, desc->validity_mode, vptr);
-
-    const uint8_t *in = inner.data();
     if (desc->inner_codec == TZDB_INNER_CONSTANT) {
         const uint32_t need = (eb == 16u) ? 16u : 8u;
         if (in_len < need + vbytes) return TQEX_CODEC_ERR_CORRUPT_INPUT;
@@ -5978,13 +7736,24 @@ extern "C" int32_t tqex_cpu_tzdb_decode_varchar_chunk_v1(const TzdbVarcharDecode
     }
 
     if (!src_chunk && desc->compressed_bytes > 0u) return TQEX_CODEC_ERR_INVALID_ARG;
-    std::vector<uint8_t> inner(desc->uncompressed_bytes);
-    const int32_t outer_rc = tqex_cpu_tzdb_decompress_outer_v1(
-        desc->outer_codec, src_chunk, desc->compressed_bytes, inner.data(),
-        desc->uncompressed_bytes);
-    if (outer_rc != TQEX_CODEC_OK) return outer_rc;
-
-    const uint8_t *in = inner.data();
+    std::vector<uint8_t> inner;
+    const uint8_t *in = nullptr;
+    if (desc->outer_codec == TQEX_CODEC_NONE) {
+        if (desc->compressed_bytes != desc->uncompressed_bytes) {
+            return TQEX_CODEC_ERR_CORRUPT_INPUT;
+        }
+        if (desc->uncompressed_bytes > 0u && !src_chunk) {
+            return TQEX_CODEC_ERR_INVALID_ARG;
+        }
+        in = src_chunk;
+    } else {
+        inner.resize(desc->uncompressed_bytes);
+        const int32_t outer_rc = tqex_cpu_tzdb_decompress_outer_v1(
+            desc->outer_codec, src_chunk, desc->compressed_bytes, inner.data(),
+            desc->uncompressed_bytes);
+        if (outer_rc != TQEX_CODEC_OK) return outer_rc;
+        in = inner.data();
+    }
     const uint32_t in_len = desc->uncompressed_bytes;
 
     if (desc->inner_codec == TZDB_INNER_VARCHAR_CONSTANT) {

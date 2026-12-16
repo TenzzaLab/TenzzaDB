@@ -7,6 +7,12 @@
 #include "include/tqex_expr_engine_c_api.h"
 #include "runtime/duckdb_semantics.hpp"
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#include "src/tqex_gpu_column_store_internal.hpp"
+#include <memory>
+#include <vector>
+#endif
+
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -46,11 +52,14 @@ struct ExprDeviceCol {
     const uint32_t *offsets;
     const uint32_t *lengths;
     const uint64_t *valid_bits;
+    const uint8_t *valid_u8;
     uint64_t row_count;
     uint64_t byte_count;
     uint8_t dtype;
     uint8_t has_nulls;
-    uint8_t _pad[6];
+    uint8_t fixed_width;
+    uint8_t valid_is_u8;
+    uint8_t _pad[4];
 };
 
 struct ExprProgramMeta {
@@ -89,6 +98,13 @@ TQEX_SEM_HD inline bool IsWide16DType(uint8_t dt) { return dt == TQEX_TCR_I128 |
 
 TQEX_SEM_HD inline bool BitmaskValid(const uint64_t *valid_bits, uint64_t row) {
     return (!valid_bits) || (((valid_bits[row >> 6u] >> (row & 63u)) & 1ULL) != 0ULL);
+}
+
+TQEX_SEM_HD inline bool ColRowValid(const ExprDeviceCol &col, uint64_t row) {
+    if (col.valid_is_u8 != 0u) {
+        return (col.valid_u8 == nullptr) || (col.valid_u8[row] != 0u);
+    }
+    return BitmaskValid(col.valid_bits, row);
 }
 
 TQEX_SEM_HD inline bool IsFiniteF64(double x) {
@@ -154,8 +170,31 @@ TQEX_SEM_HD inline uint64_t UnsignedMaxFor(uint8_t dt) {
 
 TQEX_SEM_HD inline void LoadScalar64FromCol(const ExprDeviceCol &col, uint64_t row,
                                             uint64_t &val_out, bool &valid_out) {
-    valid_out = BitmaskValid(col.valid_bits, row);
+    valid_out = ColRowValid(col, row);
     if (!valid_out) { val_out = 0ULL; return; }
+    if (col.fixed_width != 0u) {
+        if (col.dtype == TQEX_TCR_F32) {
+            val_out = tqex_semantics::FloatToBits(static_cast<const float *>(col.data)[row]);
+            return;
+        }
+        if (col.dtype == TQEX_TCR_F64) {
+            val_out = tqex_semantics::DoubleToBits(static_cast<const double *>(col.data)[row]);
+            return;
+        }
+        int64_t sv = 0LL;
+        if (col.fixed_width == 1u) sv = static_cast<int64_t>(static_cast<const int8_t *>(col.data)[row]);
+        else if (col.fixed_width == 2u) sv = static_cast<int64_t>(static_cast<const int16_t *>(col.data)[row]);
+        else if (col.fixed_width == 4u) sv = static_cast<int64_t>(static_cast<const int32_t *>(col.data)[row]);
+        else sv = static_cast<const int64_t *>(col.data)[row];
+        if (col.dtype == TQEX_TCR_BOOL) {
+            val_out = (sv != 0LL) ? 1ULL : 0ULL;
+        } else if (IsUnsignedIntDType(col.dtype)) {
+            val_out = static_cast<uint64_t>(sv) & UnsignedMaxFor(col.dtype);
+        } else {
+            val_out = static_cast<uint64_t>(sv);
+        }
+        return;
+    }
     switch (col.dtype) {
     case TQEX_TCR_BOOL: val_out = (static_cast<const uint8_t *>(col.data)[row] != 0u) ? 1ULL : 0ULL; return;
     case TQEX_TCR_I8:   val_out = static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int8_t *>(col.data)[row])); return;
@@ -174,7 +213,7 @@ TQEX_SEM_HD inline void LoadScalar64FromCol(const ExprDeviceCol &col, uint64_t r
 
 TQEX_SEM_HD inline void LoadStrSliceFromCol(const ExprDeviceCol &col, uint64_t row,
                                             ExprStrSlice &slice_out, bool &valid_out) {
-    valid_out = BitmaskValid(col.valid_bits, row);
+    valid_out = ColRowValid(col, row);
     if (!valid_out) { slice_out = ExprStrSlice{nullptr, 0u, 0u}; return; }
     const uint32_t off = col.offsets[row];
     const uint32_t len = (col.lengths != nullptr)
@@ -496,27 +535,200 @@ TQEX_SEM_HD inline void EvalCast64(uint8_t src_dt, uint8_t dst_dt, uint64_t src_
     dst_val = src_val;
 }
 
+struct CivilDate {
+    int64_t year;
+    int32_t month;
+    int32_t day;
+};
+
+TQEX_SEM_HD inline int64_t FloorDivI64(int64_t a, int64_t b) {
+    int64_t q = a / b;
+    if (a < 0 && (a % b) != 0) --q;
+    return q;
+}
+
+TQEX_SEM_HD inline int64_t FloorModI64(int64_t a, int64_t b) {
+    int64_t r = a % b;
+    if (r < 0) r += b;
+    return r;
+}
+
+// Exact Howard Hinnant civil-from-days / days-from-civil (proleptic Gregorian, all signed days).
+TQEX_SEM_HD inline CivilDate CivilFromDays(int64_t days) {
+    const int64_t z = days + 719468LL;
+    const int64_t era = (z >= 0 ? z : z - 146096LL) / 146097LL;
+    const uint64_t doe = static_cast<uint64_t>(z - era * 146097LL);
+    const uint64_t yoe = (doe - doe / 1460ULL + doe / 36524ULL - doe / 146096ULL) / 365ULL;
+    const int64_t y = static_cast<int64_t>(yoe) + era * 400LL;
+    const uint64_t doy = doe - (365ULL * yoe + yoe / 4ULL - yoe / 100ULL);
+    const uint64_t mp = (5ULL * doy + 2ULL) / 153ULL;
+    const uint64_t d = doy - (153ULL * mp + 2ULL) / 5ULL + 1ULL;
+    const uint64_t m = mp < 10ULL ? (mp + 3ULL) : (mp - 9ULL);
+    return CivilDate{y + (m <= 2ULL ? 1LL : 0LL), static_cast<int32_t>(m), static_cast<int32_t>(d)};
+}
+
+TQEX_SEM_HD inline int64_t DaysFromCivil(int64_t y, int32_t m, int32_t d) {
+    y -= (m <= 2) ? 1LL : 0LL;
+    const int64_t era = (y >= 0 ? y : y - 399LL) / 400LL;
+    const uint64_t yoe = static_cast<uint64_t>(y - era * 400LL);
+    const uint64_t mp = static_cast<uint64_t>(m > 2 ? (m - 3) : (m + 9));
+    const uint64_t doy = (153ULL * mp + 2ULL) / 5ULL + static_cast<uint64_t>(d) - 1ULL;
+    const uint64_t doe = yoe * 365ULL + yoe / 4ULL - yoe / 100ULL + doy;
+    return era * 146097LL + static_cast<int64_t>(doe) - 719468LL;
+}
+
+TQEX_SEM_HD inline bool IsTemporalOpcode(uint8_t op) {
+    return op == TQEX_EOP_EXTRACT_YEAR || op == TQEX_EOP_DATE_TRUNC_MINUTE ||
+           op == TQEX_EOP_EXTRACT_MINUTE ||
+           (op >= TQEX_EOP_DATE_TRUNC_SECOND && op <= TQEX_EOP_TIMESTAMP_TO_DATE);
+}
+
 TQEX_SEM_HD inline void EvalTemporal64(uint8_t opcode, uint8_t src_dt, uint8_t dst_dt,
-                                       uint64_t src_val, uint64_t &dst_val) {
-    int64_t res = 0LL;
-    if (opcode == TQEX_EOP_EXTRACT_YEAR) {
-        res = (src_dt == TQEX_TCR_I32)
-                  ? tqex_semantics::ExtractYearFromDateDays(static_cast<int32_t>(static_cast<int64_t>(src_val)))
-                  : tqex_semantics::ExtractYearFromTimestampMicros(static_cast<int64_t>(src_val));
-    } else if (opcode == TQEX_EOP_DATE_TRUNC_SECOND) {
-        res = tqex_semantics::DateTruncSecondMicros(static_cast<int64_t>(src_val));
-    } else if (opcode == TQEX_EOP_DATE_TRUNC_MINUTE) {
-        res = tqex_semantics::DateTruncMinuteMicros(static_cast<int64_t>(src_val));
-    } else if (opcode == TQEX_EOP_DATE_TRUNC_HOUR) {
-        res = tqex_semantics::DateTruncHourMicros(static_cast<int64_t>(src_val));
-    } else if (opcode == TQEX_EOP_DATE_TRUNC_DAY) {
-        res = static_cast<int64_t>(tqex_semantics::DateTruncDayDays(static_cast<int64_t>(src_val)));
+                                       uint64_t src_val, uint64_t &dst_val,
+                                       bool *out_valid = nullptr) {
+    constexpr int64_t kMicrosPerDay = 86400000000LL;
+    constexpr int64_t kMicrosPerHour = 3600000000LL;
+    constexpr int64_t kMicrosPerMin = 60000000LL;
+    constexpr int64_t kMicrosPerSec = 1000000LL;
+    if (out_valid) *out_valid = true;
+
+    const bool src_is_date = (src_dt == TQEX_TCR_I32);
+    const int64_t raw_i64 = static_cast<int64_t>(src_val);
+    const int32_t raw_i32 = static_cast<int32_t>(raw_i64);
+
+    int inf_kind = 0;
+    if (src_is_date) {
+        if (raw_i32 == INT32_MAX) inf_kind = 1;
+        else if (raw_i32 == -INT32_MAX) inf_kind = -1;
+        else if (raw_i32 == INT32_MIN) inf_kind = -2;
     } else {
-        res = tqex_semantics::ExtractMinuteFromTimestampMicros(static_cast<int64_t>(src_val));
+        if (raw_i64 == INT64_MAX) inf_kind = 1;
+        else if (raw_i64 == -INT64_MAX) inf_kind = -1;
+        else if (raw_i64 == INT64_MIN) inf_kind = -2;
     }
-    dst_val = (dst_dt == TQEX_TCR_I32)
-                  ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(res)))
-                  : static_cast<uint64_t>(res);
+
+    auto store_int = [&](int64_t v) {
+        dst_val = (dst_dt == TQEX_TCR_I32)
+                      ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(v)))
+                      : static_cast<uint64_t>(v);
+    };
+    auto store_inf = [&]() {
+        if (dst_dt == TQEX_TCR_I32) {
+            const int32_t iv = (inf_kind == 1) ? INT32_MAX : ((inf_kind == -1) ? -INT32_MAX : INT32_MIN);
+            dst_val = static_cast<uint64_t>(static_cast<int64_t>(iv));
+        } else {
+            const int64_t iv = (inf_kind == 1) ? INT64_MAX : ((inf_kind == -1) ? -INT64_MAX : INT64_MIN);
+            dst_val = static_cast<uint64_t>(iv);
+        }
+    };
+
+    if (opcode == TQEX_EOP_DATE_TRUNC_SECOND) {
+        if (inf_kind != 0) { store_inf(); return; }
+        store_int(src_is_date ? (static_cast<int64_t>(raw_i32) * kMicrosPerDay)
+                              : tqex_semantics::DateTruncSecondMicros(raw_i64));
+        return;
+    }
+    if (opcode == TQEX_EOP_DATE_TRUNC_MINUTE) {
+        if (inf_kind != 0) { store_inf(); return; }
+        store_int(src_is_date ? (static_cast<int64_t>(raw_i32) * kMicrosPerDay)
+                              : tqex_semantics::DateTruncMinuteMicros(raw_i64));
+        return;
+    }
+    if (opcode == TQEX_EOP_DATE_TRUNC_HOUR) {
+        if (inf_kind != 0) { store_inf(); return; }
+        store_int(src_is_date ? (static_cast<int64_t>(raw_i32) * kMicrosPerDay)
+                              : tqex_semantics::DateTruncHourMicros(raw_i64));
+        return;
+    }
+    if (opcode == TQEX_EOP_DATE_TRUNC_DAY || opcode == TQEX_EOP_TIMESTAMP_TO_DATE) {
+        if (src_is_date) {
+            if (inf_kind != 0) { store_inf(); return; }
+            store_int(static_cast<int64_t>(raw_i32));
+            return;
+        }
+        store_int(static_cast<int64_t>(tqex_semantics::DateTruncDayDays(raw_i64)));
+        return;
+    }
+    if (opcode == TQEX_EOP_DATE_TRUNC_WEEK || opcode == TQEX_EOP_DATE_TRUNC_MONTH ||
+        opcode == TQEX_EOP_DATE_TRUNC_QUARTER || opcode == TQEX_EOP_DATE_TRUNC_YEAR) {
+        if (inf_kind != 0) { store_inf(); return; }
+        const int64_t days = src_is_date ? static_cast<int64_t>(raw_i32)
+                                         : FloorDivI64(raw_i64, kMicrosPerDay);
+        int64_t tdays = days;
+        if (opcode == TQEX_EOP_DATE_TRUNC_WEEK) {
+            tdays = days - FloorModI64(days + 3LL, 7LL);
+        } else {
+            const CivilDate c = CivilFromDays(days);
+            if (opcode == TQEX_EOP_DATE_TRUNC_MONTH) {
+                tdays = DaysFromCivil(c.year, c.month, 1);
+            } else if (opcode == TQEX_EOP_DATE_TRUNC_QUARTER) {
+                tdays = DaysFromCivil(c.year, ((c.month - 1) / 3) * 3 + 1, 1);
+            } else {
+                tdays = DaysFromCivil(c.year, 1, 1);
+            }
+        }
+        store_int(dst_dt == TQEX_TCR_I32 ? tdays : (tdays * kMicrosPerDay));
+        return;
+    }
+
+    // DuckDB 1.3.0: EXTRACT/DATE_PART of +/-infinity returns SQL NULL.
+    if (inf_kind != 0) {
+        if (out_valid) *out_valid = false;
+        dst_val = 0ULL;
+        return;
+    }
+
+    if (opcode == TQEX_EOP_EXTRACT_EPOCH) {
+        const double epoch = src_is_date ? (static_cast<double>(raw_i32) * 86400.0)
+                                         : (static_cast<double>(raw_i64) / 1000000.0);
+        if (dst_dt == TQEX_TCR_F32) {
+            dst_val = static_cast<uint64_t>(tqex_semantics::FloatToBits(static_cast<float>(epoch)));
+        } else {
+            dst_val = tqex_semantics::DoubleToBits(epoch);
+        }
+        return;
+    }
+    if (opcode == TQEX_EOP_EXTRACT_SECOND) {
+        store_int(src_is_date ? 0LL : (FloorModI64(raw_i64, kMicrosPerMin) / kMicrosPerSec));
+        return;
+    }
+    if (opcode == TQEX_EOP_EXTRACT_MINUTE) {
+        store_int(src_is_date ? 0LL : tqex_semantics::ExtractMinuteFromTimestampMicros(raw_i64));
+        return;
+    }
+    if (opcode == TQEX_EOP_EXTRACT_HOUR) {
+        store_int(src_is_date ? 0LL : (FloorModI64(raw_i64, kMicrosPerDay) / kMicrosPerHour));
+        return;
+    }
+
+    const int64_t days = src_is_date ? static_cast<int64_t>(raw_i32)
+                                     : FloorDivI64(raw_i64, kMicrosPerDay);
+    if (opcode == TQEX_EOP_EXTRACT_DOW) {
+        store_int(FloorModI64(days + 4LL, 7LL));
+        return;
+    }
+    if (opcode == TQEX_EOP_EXTRACT_WEEK) {
+        const int64_t mon0 = FloorModI64(days + 3LL, 7LL);
+        const int64_t thu_days = days - mon0 + 3LL;
+        const int64_t iso_year = CivilFromDays(thu_days).year;
+        const int64_t jan1_days = DaysFromCivil(iso_year, 1, 1);
+        store_int((thu_days - jan1_days) / 7LL + 1LL);
+        return;
+    }
+    const CivilDate c = CivilFromDays(days);
+    if (opcode == TQEX_EOP_EXTRACT_YEAR) {
+        store_int(c.year);
+    } else if (opcode == TQEX_EOP_EXTRACT_MONTH) {
+        store_int(static_cast<int64_t>(c.month));
+    } else if (opcode == TQEX_EOP_EXTRACT_DAY) {
+        store_int(static_cast<int64_t>(c.day));
+    } else if (opcode == TQEX_EOP_EXTRACT_QUARTER) {
+        store_int(static_cast<int64_t>((c.month - 1) / 3 + 1));
+    } else if (opcode == TQEX_EOP_EXTRACT_DOY) {
+        store_int(days - DaysFromCivil(c.year, 1, 1) + 1LL);
+    } else {
+        store_int(0LL);
+    }
 }
 
 // 1-indexed DuckDB SUBSTRING(src, start_1idx, req_len) over UTF-8 codepoints or raw bytes.
@@ -611,13 +823,20 @@ inline int32_t ValidateAndAnalyzeProgram(const TqexExprProgramDesc *prog,
     if (num_inputs > 0u) {
         out_row_count = inputs[0].row_count;
         for (uint32_t i = 0u; i < num_inputs; ++i) {
-            if (inputs[i].storage_kind != TQEX_TCR_STORAGE_FLAT) return TQEX_EXPR_ERR_UNSUPPORTED;
+            const bool is_fixed_ref = (inputs[i].storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF);
+            if (inputs[i].storage_kind != TQEX_TCR_STORAGE_FLAT && !is_fixed_ref) {
+                return TQEX_EXPR_ERR_UNSUPPORTED;
+            }
             if (inputs[i].row_count != out_row_count ||
                 !IsValidDType(static_cast<uint8_t>(inputs[i].dtype))) {
                 return TQEX_EXPR_ERR_INVALID_ARG;
             }
+            if (is_fixed_ref &&
+                (inputs[i].dtype == TQEX_TCR_VARCHAR || inputs[i].dtype == TQEX_TCR_I128)) {
+                return TQEX_EXPR_ERR_UNSUPPORTED;
+            }
             if (!allow_int128 && inputs[i].dtype == TQEX_TCR_I128) return TQEX_EXPR_ERR_UNSUPPORTED;
-            if (out_row_count > 0ULL) {
+            if (out_row_count > 0ULL && !is_fixed_ref) {
                 if (inputs[i].dtype == TQEX_TCR_VARCHAR) {
                     if (!inputs[i].offsets || (inputs[i].byte_count > 0ULL && !inputs[i].data)) {
                         return TQEX_EXPR_ERR_INVALID_ARG;
@@ -804,7 +1023,32 @@ inline int32_t ValidateAndAnalyzeProgram(const TqexExprProgramDesc *prog,
             meta.src0_dtype[pc] = ins.result_type;
             meta.src1_dtype[pc] = ins.result_type;
             break;
+        case TQEX_EOP_DATE_TRUNC_SECOND:
+        case TQEX_EOP_DATE_TRUNC_MINUTE:
+        case TQEX_EOP_DATE_TRUNC_HOUR:
+            if (!has_reg(ins.src0_reg) ||
+                (reg_dtype[ins.src0_reg] != TQEX_TCR_I32 && reg_dtype[ins.src0_reg] != TQEX_TCR_I64) ||
+                ins.result_type != TQEX_TCR_I64) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
+            meta.src0_dtype[pc] = reg_dtype[ins.src0_reg];
+            break;
+        case TQEX_EOP_DATE_TRUNC_DAY:
+        case TQEX_EOP_DATE_TRUNC_WEEK:
+        case TQEX_EOP_DATE_TRUNC_MONTH:
+        case TQEX_EOP_DATE_TRUNC_QUARTER:
+        case TQEX_EOP_DATE_TRUNC_YEAR:
+        case TQEX_EOP_TIMESTAMP_TO_DATE:
         case TQEX_EOP_EXTRACT_YEAR:
+        case TQEX_EOP_EXTRACT_MINUTE:
+        case TQEX_EOP_EXTRACT_SECOND:
+        case TQEX_EOP_EXTRACT_HOUR:
+        case TQEX_EOP_EXTRACT_DAY:
+        case TQEX_EOP_EXTRACT_MONTH:
+        case TQEX_EOP_EXTRACT_QUARTER:
+        case TQEX_EOP_EXTRACT_DOW:
+        case TQEX_EOP_EXTRACT_DOY:
+        case TQEX_EOP_EXTRACT_WEEK:
             if (!has_reg(ins.src0_reg) ||
                 (reg_dtype[ins.src0_reg] != TQEX_TCR_I32 && reg_dtype[ins.src0_reg] != TQEX_TCR_I64) ||
                 (ins.result_type != TQEX_TCR_I32 && ins.result_type != TQEX_TCR_I64)) {
@@ -812,28 +1056,13 @@ inline int32_t ValidateAndAnalyzeProgram(const TqexExprProgramDesc *prog,
             }
             meta.src0_dtype[pc] = reg_dtype[ins.src0_reg];
             break;
-        case TQEX_EOP_DATE_TRUNC_SECOND:
-        case TQEX_EOP_DATE_TRUNC_MINUTE:
-        case TQEX_EOP_DATE_TRUNC_HOUR:
-            if (!has_reg(ins.src0_reg) || reg_dtype[ins.src0_reg] != TQEX_TCR_I64 ||
-                ins.result_type != TQEX_TCR_I64) {
+        case TQEX_EOP_EXTRACT_EPOCH:
+            if (!has_reg(ins.src0_reg) ||
+                (reg_dtype[ins.src0_reg] != TQEX_TCR_I32 && reg_dtype[ins.src0_reg] != TQEX_TCR_I64) ||
+                (ins.result_type != TQEX_TCR_F64 && ins.result_type != TQEX_TCR_F32)) {
                 return TQEX_EXPR_ERR_INVALID_ARG;
             }
-            meta.src0_dtype[pc] = TQEX_TCR_I64;
-            break;
-        case TQEX_EOP_DATE_TRUNC_DAY:
-            if (!has_reg(ins.src0_reg) || reg_dtype[ins.src0_reg] != TQEX_TCR_I64 ||
-                (ins.result_type != TQEX_TCR_I32 && ins.result_type != TQEX_TCR_I64)) {
-                return TQEX_EXPR_ERR_INVALID_ARG;
-            }
-            meta.src0_dtype[pc] = TQEX_TCR_I64;
-            break;
-        case TQEX_EOP_EXTRACT_MINUTE:
-            if (!has_reg(ins.src0_reg) || reg_dtype[ins.src0_reg] != TQEX_TCR_I64 ||
-                (ins.result_type != TQEX_TCR_I32 && ins.result_type != TQEX_TCR_I64)) {
-                return TQEX_EXPR_ERR_INVALID_ARG;
-            }
-            meta.src0_dtype[pc] = TQEX_TCR_I64;
+            meta.src0_dtype[pc] = reg_dtype[ins.src0_reg];
             break;
         case TQEX_EOP_STRING_PRED_REF:
             if (ins.result_type != TQEX_TCR_BOOL || !d_string_preds_or_null || ins.src0_reg >= num_string_preds) {
@@ -892,11 +1121,60 @@ inline ExprDeviceCol MakeDeviceCol(const TqexTcrColumnView &v) {
     c.offsets = v.offsets;
     c.lengths = v.lengths;
     c.valid_bits = v.valid_bits;
+    c.valid_u8 = nullptr;
     c.row_count = v.row_count;
     c.byte_count = v.byte_count;
     c.dtype = static_cast<uint8_t>(v.dtype);
     c.has_nulls = v.has_nulls;
+    c.fixed_width = 0u;
+    c.valid_is_u8 = 0u;
     return c;
 }
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+inline int32_t ResolveDeviceCol(const TqexTcrColumnView &v, uint64_t row_count, int32_t device_id,
+                                std::vector<std::shared_ptr<void>> &pins, ExprDeviceCol &out) {
+    if (v.storage_kind == TQEX_TCR_STORAGE_FLAT) {
+        out = MakeDeviceCol(v);
+        return TQEX_EXPR_OK;
+    }
+    if (v.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF) {
+        if (v.dtype == TQEX_TCR_VARCHAR || v.dtype == TQEX_TCR_I128) {
+            return TQEX_EXPR_ERR_UNSUPPORTED;
+        }
+        if (row_count == 0ULL) {
+            out = MakeDeviceCol(v);
+            out.row_count = 0ULL;
+            return TQEX_EXPR_OK;
+        }
+        if (device_id != 0) return TQEX_EXPR_ERR_UNSUPPORTED;
+        const uint64_t ref_rows = (v.ref_table_rows != 0ULL) ? v.ref_table_rows : row_count;
+        tqex_gpu_store::ColKey ck{v.ref_table_hash, ref_rows, v.ref_col_idx, 0u};
+        auto entry = tqex_gpu_store_internal::Store().Find(ck);
+        if (!entry) return TQEX_EXPR_ERR_INVALID_ARG;
+        auto ff = tqex_gpu_store_internal::ResolveFixedColView(ck, entry, nullptr);
+        if (!ff || !ff->d_data || ff->rows < row_count) return TQEX_EXPR_ERR_INVALID_ARG;
+        if (ff->width != 1u && ff->width != 2u && ff->width != 4u && ff->width != 8u) {
+            return TQEX_EXPR_ERR_UNSUPPORTED;
+        }
+        if ((v.dtype == TQEX_TCR_F32 && ff->width != 4u) ||
+            (v.dtype == TQEX_TCR_F64 && ff->width != 8u)) {
+            return TQEX_EXPR_ERR_UNSUPPORTED;
+        }
+        pins.push_back(std::move(entry));
+        pins.push_back(ff);
+        out = ExprDeviceCol{};
+        out.data = ff->d_data;
+        out.valid_u8 = (ff->has_null && ff->d_valid != nullptr) ? ff->d_valid : nullptr;
+        out.row_count = row_count;
+        out.dtype = static_cast<uint8_t>(v.dtype);
+        out.has_nulls = (out.valid_u8 != nullptr) ? 1u : 0u;
+        out.fixed_width = ff->width;
+        out.valid_is_u8 = (out.valid_u8 != nullptr) ? 1u : 0u;
+        return TQEX_EXPR_OK;
+    }
+    return TQEX_EXPR_ERR_UNSUPPORTED;
+}
+#endif
 
 } // namespace tqex_expr

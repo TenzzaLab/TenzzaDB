@@ -710,6 +710,7 @@ __global__ void CollectStrKeyAggKernel(
 
 void *StrKeyAggCreate(unsigned workers, uint64_t row_bound, uint64_t budget_bytes,
                       int32_t do_host_extract, int32_t byte_length, int32_t compute_min) {
+    if (do_host_extract != 0) return nullptr;
     int dev = -1;
     if (!workers || workers > kMaxWorkers || hipGetDevice(&dev) != hipSuccess || dev != 0)
         return nullptr;
@@ -856,9 +857,9 @@ int StrKeyAggSubmitSlot(void *raw, unsigned worker, unsigned slot, unsigned rows
 
     const unsigned blocks = (rows + 255u) / 256u;
     tcr_fused_extract_host_and_len_kernel<<<blocks, 256, 0, wk.stream>>>(
-        wk.d_bytes[slot], wk.d_ends[slot],
+        wk.d_bytes[slot], nullptr, wk.d_ends[slot],
         wk.d_kbeg[slot], wk.d_kend[slot], wk.d_khash[slot], wk.d_len[slot], wk.d_mpfx[slot],
-        static_cast<int>(byte_len), st.byte_length, st.do_host_extract, static_cast<int>(rows));
+        static_cast<int>(byte_len), st.byte_length, 0, static_cast<int>(rows));
     if (st.compute_min) {
         StrKeyAggInsertKernel<true><<<blocks, 256, 0, wk.stream>>>(
             wk.d_bytes[slot], wk.d_ends[slot], wk.d_weights[slot],
@@ -901,9 +902,9 @@ int StrKeyAggSubmitFsstSlot(void *raw, unsigned worker, unsigned slot, unsigned 
 
     const unsigned blocks = (rows + 255u) / 256u;
     tcr_fused_extract_host_and_len_kernel<<<blocks, 256, 0, wk.stream>>>(
-        wk.d_dec_bytes[slot], wk.d_ends[slot],
+        wk.d_dec_bytes[slot], nullptr, wk.d_ends[slot],
         wk.d_kbeg[slot], wk.d_kend[slot], wk.d_khash[slot], wk.d_len[slot], wk.d_mpfx[slot],
-        static_cast<int>(kFsstMaxDecodedBytes), st.byte_length, st.do_host_extract,
+        static_cast<int>(kFsstMaxDecodedBytes), st.byte_length, 0,
         static_cast<int>(rows));
     if (st.compute_min) {
         StrKeyAggInsertKernel<true><<<blocks, 256, 0, wk.stream>>>(

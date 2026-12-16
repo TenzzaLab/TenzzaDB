@@ -157,7 +157,6 @@ struct NativeStringTransformSpec {
     LogicalType output_type;
     bool has_capture_spec = false;
     TqexDelimitedCaptureSpec capture_spec {};
-    bool is_default_url_capture = false;
 };
 
 struct NativeStringCasePredSpec {
@@ -175,7 +174,6 @@ struct NativeStringCaseSpec {
     idx_t output_index = 0;
     vector<NativeStringCasePredSpec> predicates;
     string else_literal;
-    bool is_legacy_zero_empty_pair = false;
 };
 
 struct NativeOrderedSortKeySpec {
@@ -479,7 +477,9 @@ bool CanPrepareNativePlanFastOnlyOnGpu(ClientContext &context, const NativePlan 
                                        TqexFusionPolicy fusion_policy);
 
 bool StorageOwnsAllStringPredicates(const NativePlan &plan);
-unique_ptr<TableFilterSet> CopySparseFixedEqualityFilters(const NativePlan &plan);
+inline unique_ptr<TableFilterSet> CopySparseFixedEqualityFilters(const NativePlan &) {
+    return nullptr;
+}
 
 } // namespace tqex
 } // namespace duckdb

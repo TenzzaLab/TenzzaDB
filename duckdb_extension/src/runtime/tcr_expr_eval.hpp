@@ -48,6 +48,9 @@ struct TcrExecRuntimeState {
 void CheckNonBinaryCollationInTypeOrThrow(const LogicalType &type);
 void CheckNonBinaryCollationOrThrow(const Expression &expr);
 
+// Returns true iff `expr` contains a DuckDB scalar `error(...)` call anywhere in its subtree.
+bool ExprContainsErrorFunction(const Expression &expr);
+
 // Evaluates a single DuckDB bound expression on a GPU TcrDeviceTable, returning a GPU column.
 TcrDeviceColumn EvaluateExprOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
                                   const Expression &expr,

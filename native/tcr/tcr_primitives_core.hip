@@ -7,18 +7,23 @@
 #include "include/tqex_tcr_primitives_c_api.h"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
+#include "src/tqex_gpu_column_store_internal.hpp"
 #include "tcr/tcr_table.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <limits>
+#include <list>
 #include <mutex>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace tqex_tcr_core {
 namespace {
@@ -58,12 +63,34 @@ inline uint32_t GridBlocksFor(uint64_t items) {
     return static_cast<uint32_t>(blocks > kMaxGridBlocks ? kMaxGridBlocks : blocks);
 }
 
-inline int32_t ValidateDevice(int32_t device_id) {
-    int count = 0;
-    if (HipFail(hipGetDeviceCount(&count)) || count <= 0) return TQEX_TCR_ERR_INVALID_ARG;
-    if (device_id < 0 || device_id >= count) return TQEX_TCR_ERR_INVALID_ARG;
-    if (HipFail(hipSetDevice(device_id))) return TQEX_TCR_ERR_INVALID_ARG;
+inline int CachedDeviceCount() {
+    static std::atomic<int> cached{0};
+    int c = cached.load(std::memory_order_relaxed);
+    if (c <= 0) {
+        int n = 0;
+        if (!HipFail(hipGetDeviceCount(&n)) && n > 0) {
+            cached.store(n, std::memory_order_relaxed);
+            c = n;
+        }
+    }
+    return c;
+}
+
+inline int32_t ValidateDeviceFast(int32_t device_id, bool ensure_current) {
+    if (device_id < 0) return TQEX_TCR_ERR_INVALID_ARG;
+    const int count = CachedDeviceCount();
+    if (count <= 0 || device_id >= count) return TQEX_TCR_ERR_INVALID_ARG;
+    if (ensure_current) {
+        int cur = -1;
+        if (hipGetDevice(&cur) != hipSuccess || cur != device_id) {
+            if (HipFail(hipSetDevice(device_id))) return TQEX_TCR_ERR_INVALID_ARG;
+        }
+    }
     return TQEX_TCR_OK;
+}
+
+inline int32_t ValidateDevice(int32_t device_id) {
+    return ValidateDeviceFast(device_id, true);
 }
 
 inline tqex_arena_pool::ExecLane LaneForBytes(size_t need_bytes) {
@@ -562,6 +589,512 @@ int32_t DispatchGatherVarchar(const TqexTcrColumnView *src, const int32_t *d_ind
         CopyVarcharGatherKernel<<<grid, kBlockThreads, 0, stream>>>(
             static_cast<const uint8_t *>(src->data), src->offsets, d_indices, dst_out->offsets,
             d_len, out_count, static_cast<uint8_t *>(dst_out->data));
+        if (HipFail(hipGetLastError())) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    }
+    if (HipFail(hipStreamSynchronize(stream))) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+
+    dst_out->row_count = out_count;
+    dst_out->byte_count = total_bytes;
+    dst_out->has_nulls = (h_meta->any_null != 0u) ? 1u : 0u;
+    return TQEX_TCR_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Resident GpuColumnStore Zero-Copy Unpack & Late-Materialization Gather
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ uint32_t FindSegForRowCoreDev(
+    const tqex_gpu_store_internal::FixedCompSegDesc *segs, uint32_t num_segs, uint64_t row_id) {
+    uint32_t lo = 0u;
+    uint32_t hi = num_segs;
+    while (lo + 1u < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (segs[mid].row_start <= row_id) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+__device__ __forceinline__ uint32_t FindRleRunCoreDev(const uint32_t *prefix, uint32_t n_runs,
+                                                      uint32_t local_row) {
+    uint32_t lo = 0u;
+    uint32_t hi = n_runs;
+    while (lo + 1u < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (prefix[mid] <= local_row) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+__device__ __forceinline__ uint64_t ReadUnalignedRawUCoreDev(const uint8_t *p, uint8_t w) {
+    uint64_t v = 0ULL;
+    for (uint8_t b = 0u; b < w; ++b) {
+        v |= static_cast<uint64_t>(p[b]) << (static_cast<uint32_t>(b) * 8u);
+    }
+    return v;
+}
+
+__device__ __forceinline__ int64_t ExtendFixedRawCoreDev(uint64_t raw, uint8_t w, uint8_t sgn) {
+    if (sgn == 0u) return static_cast<int64_t>(raw);
+    if (w == 1u) return static_cast<int64_t>(static_cast<int8_t>(raw));
+    if (w == 2u) return static_cast<int64_t>(static_cast<int16_t>(raw));
+    if (w == 4u) return static_cast<int64_t>(static_cast<int32_t>(raw));
+    return static_cast<int64_t>(raw);
+}
+
+__device__ __forceinline__ bool SegRowValidCoreDev(
+    const tqex_gpu_store_internal::FixedCompSegDesc &seg, const uint64_t *d_valid_bits,
+    uint32_t local_row) {
+    if (seg.valid_kind == tqex_gpu_store::TQEX_VALID_ALL_VALID) return true;
+    if (seg.valid_kind == tqex_gpu_store::TQEX_VALID_ALL_NULL) return false;
+    if (!d_valid_bits) return true;
+    const uint64_t *words = d_valid_bits + (seg.valid_off >> 3u);
+    return ((words[local_row >> 6u] >> (local_row & 63u)) & 1ULL) != 0ULL;
+}
+
+template <typename DstT, bool RawBitsMode>
+__global__ void GatherFromStoreFixedKernel(const void *__restrict__ src_data, uint8_t src_width,
+                                           const uint8_t *__restrict__ src_valid_u8,
+                                           uint64_t src_rows,
+                                           const int32_t *__restrict__ indices_or_null,
+                                           uint64_t out_count, uint8_t allow_null_sentinel,
+                                           DstT *__restrict__ dst_data,
+                                           uint64_t *__restrict__ dst_valid,
+                                           uint32_t *__restrict__ d_flags) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t local_oob = 0u;
+    uint32_t local_null = 0u;
+
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
+         block_row < out_count; block_row += block_stride) {
+        const uint64_t row = block_row + tid;
+        uint8_t valid_flag = 0u;
+        if (row < out_count) {
+            uint64_t uidx = row;
+            bool in_bounds = true;
+            if (indices_or_null != nullptr) {
+                const int32_t idx = indices_or_null[row];
+                if (idx < 0 || static_cast<uint64_t>(idx) >= src_rows) {
+                    in_bounds = false;
+                } else {
+                    uidx = static_cast<uint64_t>(idx);
+                }
+            } else if (uidx >= src_rows) {
+                in_bounds = false;
+            }
+            if (!in_bounds) {
+                dst_data[row] = DstT{};
+                if (allow_null_sentinel != 0u) local_null = 1u;
+                else local_oob = 1u;
+            } else if (!src_valid_u8 || src_valid_u8[uidx] != 0u) {
+                if (RawBitsMode) {
+                    dst_data[row] = static_cast<const DstT *>(src_data)[uidx];
+                } else {
+                    const int64_t v =
+                        tqex_gpu_store_internal::ReadFixedValDev(src_data, src_width, uidx);
+                    dst_data[row] = static_cast<DstT>(v);
+                }
+                valid_flag = 1u;
+            } else {
+                dst_data[row] = DstT{};
+                local_null = 1u;
+            }
+        }
+        PackBlockValidBits(s_valid, valid_flag, block_row, out_count, dst_valid);
+    }
+
+    if (local_oob != 0u) atomicOr(&d_flags[0], 1u);
+    if (local_null != 0u) atomicOr(&d_flags[1], 1u);
+}
+
+// Direct point-gather from GpuFixedCompCol (CONST_ALL_NULL, CONST_VAL, UNCOMPRESSED, RLE)
+// without materializing a full-column lazy_flat buffer when out_count is selective.
+template <typename DstT, bool RawBitsMode>
+__global__ void GatherFromFixedCompDirectKernel(
+    const tqex_gpu_store_internal::FixedCompSegDesc *__restrict__ d_segs, uint32_t num_segs,
+    const uint8_t *__restrict__ d_payload, const uint64_t *__restrict__ d_valid_bits,
+    const uint32_t *__restrict__ d_rle_prefix, uint64_t src_rows,
+    const int32_t *__restrict__ indices, uint64_t out_count, uint8_t allow_null_sentinel,
+    DstT *__restrict__ dst_data, uint64_t *__restrict__ dst_valid,
+    uint32_t *__restrict__ d_flags) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t local_oob = 0u;
+    uint32_t local_null = 0u;
+
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
+         block_row < out_count; block_row += block_stride) {
+        const uint64_t row = block_row + tid;
+        uint8_t valid_flag = 0u;
+        if (row < out_count) {
+            const int32_t idx = indices[row];
+            if (idx < 0 || static_cast<uint64_t>(idx) >= src_rows) {
+                dst_data[row] = DstT{};
+                if (allow_null_sentinel != 0u) local_null = 1u;
+                else local_oob = 1u;
+            } else {
+                const uint64_t uidx = static_cast<uint64_t>(idx);
+                const uint32_t si = FindSegForRowCoreDev(d_segs, num_segs, uidx);
+                const auto seg = d_segs[si];
+                const uint32_t lr = static_cast<uint32_t>(uidx - seg.row_start);
+                if (seg.encoding == tqex_gpu_store::TQEX_FIXED_SEG_CONST_ALL_NULL ||
+                    !SegRowValidCoreDev(seg, d_valid_bits, lr)) {
+                    dst_data[row] = DstT{};
+                    local_null = 1u;
+                } else {
+                    uint64_t raw_u = 0ULL;
+                    if (seg.encoding == tqex_gpu_store::TQEX_FIXED_SEG_CONST_VAL) {
+                        raw_u = static_cast<uint64_t>(seg.const_val);
+                    } else if (seg.encoding == tqex_gpu_store::TQEX_FIXED_SEG_UNCOMPRESSED) {
+                        const uint8_t *base = d_payload + seg.payload_off;
+                        raw_u = ReadUnalignedRawUCoreDev(
+                            base + static_cast<size_t>(lr) * seg.src_width, seg.src_width);
+                    } else if (seg.encoding == tqex_gpu_store::TQEX_FIXED_SEG_RLE) {
+                        const uint32_t *pref = d_rle_prefix + seg.rle_prefix_off;
+                        const uint8_t *vals = d_payload + seg.payload_off + 8u;
+                        const uint32_t rk = FindRleRunCoreDev(pref, seg.entry_count, lr);
+                        raw_u = ReadUnalignedRawUCoreDev(
+                            vals + static_cast<size_t>(rk) * seg.src_width, seg.src_width);
+                    } else {
+                        raw_u = 0ULL;
+                        local_oob = 1u;
+                    }
+                    if (RawBitsMode) {
+                        dst_data[row] = static_cast<DstT>(raw_u);
+                    } else {
+                        const int64_t v =
+                            (seg.encoding == tqex_gpu_store::TQEX_FIXED_SEG_CONST_VAL)
+                                ? seg.const_val
+                                : ExtendFixedRawCoreDev(raw_u, seg.src_width, seg.is_signed);
+                        dst_data[row] = static_cast<DstT>(v);
+                    }
+                    valid_flag = 1u;
+                }
+            }
+        }
+        PackBlockValidBits(s_valid, valid_flag, block_row, out_count, dst_valid);
+    }
+
+    if (local_oob != 0u) atomicOr(&d_flags[0], 1u);
+    if (local_null != 0u) atomicOr(&d_flags[1], 1u);
+}
+
+template <typename DstT, bool RawBitsMode>
+int32_t DispatchGatherFixedFromStore(const TqexTcrColumnView *src, const int32_t *d_indices,
+                                     uint64_t out_count, uint8_t allow_null_sentinel,
+                                     TqexTcrColumnView *dst_out, int32_t device_id) {
+    if (device_id != 0 || !dst_out->data) return TQEX_TCR_ERR_INVALID_ARG;
+    const uint64_t ref_rows = (src->ref_table_rows != 0u) ? src->ref_table_rows : src->row_count;
+    if (d_indices == nullptr && out_count > ref_rows) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
+
+    tqex_gpu_store::ColKey ck{src->ref_table_hash, ref_rows, src->ref_col_idx, 0u};
+    auto entry = tqex_gpu_store_internal::Store().Find(ck);
+    if (!entry) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
+
+    // Fast selective late-materialization gather directly from compressed segments when no
+    // lazy_flat exists yet and segments do not use BitPacking (always true for .tzdb).
+    bool use_direct_comp = false;
+    std::shared_ptr<tqex_gpu_store_internal::GpuFixedCol> flat;
+    if (entry->layout == tqex_gpu_store::COL_FIXED && entry->fixed) {
+        flat = entry->fixed;
+    } else if (entry->layout == tqex_gpu_store::COL_FIXED_COMP && entry->fixed_comp) {
+        flat = tqex_gpu_store_internal::Store().GetLazyFlat(entry);
+        const auto &fc = *entry->fixed_comp;
+        if (!flat && d_indices != nullptr && out_count < (fc.total_rows >> 3u) &&
+            fc.num_segs > 0u && fc.d_segs != nullptr) {
+            bool has_bp = false;
+            for (uint32_t s = 0u; s < fc.num_segs; ++s) {
+                if (fc.h_segs[s].encoding == tqex_gpu_store::TQEX_FIXED_SEG_BITPACKING) {
+                    has_bp = true;
+                    break;
+                }
+            }
+            if (!has_bp && (!RawBitsMode || fc.src_width == sizeof(DstT))) {
+                use_direct_comp = true;
+            }
+        }
+        if (!flat && !use_direct_comp) {
+            // Resolve BEFORE acquiring ArenaPool slot to obey strict lock ordering.
+            flat = tqex_gpu_store_internal::ResolveFixedColView(ck, entry, nullptr);
+        }
+    } else {
+        return TQEX_TCR_ERR_INVALID_ARG;
+    }
+
+    if (!use_direct_comp) {
+        if (!flat || !flat->d_data) return TQEX_TCR_ERR_DEVICE_ALLOC;
+        if (RawBitsMode && flat->width != sizeof(DstT)) return TQEX_TCR_ERR_INVALID_ARG;
+    }
+
+    DefaultStreamFence fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, kScratchAlign,
+                                                   device_id);
+    if (!sc || !sc.Ensure(kScratchAlign, kScratchAlign, device_id)) return TQEX_TCR_ERR_DEVICE_ALLOC;
+
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
+    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
+    if (!d_flags) return TQEX_TCR_ERR_DEVICE_ALLOC;
+    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream))) {
+        return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    }
+
+    if (use_direct_comp) {
+        const auto &fc = *entry->fixed_comp;
+        GatherFromFixedCompDirectKernel<DstT, RawBitsMode>
+            <<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
+                fc.d_segs, fc.num_segs, fc.d_payload, fc.d_valid_bits, fc.d_rle_prefix,
+                fc.total_rows, d_indices, out_count, allow_null_sentinel,
+                static_cast<DstT *>(dst_out->data), dst_out->valid_bits, d_flags);
+    } else {
+        GatherFromStoreFixedKernel<DstT, RawBitsMode>
+            <<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
+                flat->d_data, flat->width, flat->d_valid, flat->rows, d_indices, out_count,
+                allow_null_sentinel, static_cast<DstT *>(dst_out->data), dst_out->valid_bits,
+                d_flags);
+    }
+    if (HipFail(hipGetLastError())) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+
+    auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
+    if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
+                               stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    }
+    if (h_flags[0] != 0u) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
+    dst_out->row_count = out_count;
+    dst_out->has_nulls = (h_flags[1] != 0u) ? 1u : 0u;
+    return TQEX_TCR_OK;
+}
+
+__global__ void GatherStoreVarcharMetaKernel(tqex_gpu_store_internal::FlexStrColDev scol,
+                                             uint64_t src_rows,
+                                             const int32_t *__restrict__ indices_or_null,
+                                             uint64_t out_count, uint8_t allow_null_sentinel,
+                                             uint32_t *__restrict__ d_len_scratch,
+                                             uint32_t *__restrict__ dst_lengths,
+                                             uint64_t *__restrict__ dst_valid,
+                                             uint32_t *__restrict__ d_flags,
+                                             unsigned long long *__restrict__ d_total_bytes) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint64_t s_bytes[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+
+    if (d_len_scratch != nullptr && blockIdx.x == 0u && tid == 0u) {
+        d_len_scratch[out_count] = 0u;
+    }
+
+    uint32_t local_oob = 0u;
+    uint32_t local_null = 0u;
+    uint64_t thread_bytes = 0ULL;
+
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
+         block_row < out_count; block_row += block_stride) {
+        const uint64_t row = block_row + tid;
+        uint8_t valid_flag = 0u;
+        uint32_t len = 0u;
+        if (row < out_count) {
+            uint64_t uidx = row;
+            bool in_bounds = true;
+            if (indices_or_null != nullptr) {
+                const int32_t idx = indices_or_null[row];
+                if (idx < 0 || static_cast<uint64_t>(idx) >= src_rows) {
+                    in_bounds = false;
+                } else {
+                    uidx = static_cast<uint64_t>(idx);
+                }
+            } else if (uidx >= src_rows) {
+                in_bounds = false;
+            }
+            if (!in_bounds) {
+                if (allow_null_sentinel != 0u) local_null = 1u;
+                else local_oob = 1u;
+            } else {
+                const uint64_t *sym = nullptr;
+                const uint8_t *slen = nullptr;
+                const auto sp =
+                    tqex_gpu_store_internal::ReadFlexStrRowDev(scol, uidx, sym, slen);
+                if (sp.is_null != 0u) {
+                    local_null = 1u;
+                } else {
+                    len = tqex_gpu_store_internal::VNativeRowDecodedLenDev(sp, slen);
+                    valid_flag = 1u;
+                    thread_bytes += static_cast<uint64_t>(len);
+                }
+            }
+            if (d_len_scratch != nullptr) d_len_scratch[row] = len;
+            if (dst_lengths != nullptr) dst_lengths[row] = len;
+        }
+        PackBlockValidBits(s_valid, valid_flag, block_row, out_count, dst_valid);
+    }
+
+    s_bytes[tid] = thread_bytes;
+    __syncthreads();
+    for (uint32_t stride = kBlockThreads >> 1u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) s_bytes[tid] += s_bytes[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0u && s_bytes[0] > 0ULL) {
+        atomicAdd(d_total_bytes, static_cast<unsigned long long>(s_bytes[0]));
+    }
+    if (local_oob != 0u) atomicOr(&d_flags[0], 1u);
+    if (local_null != 0u) atomicOr(&d_flags[1], 1u);
+}
+
+__global__ void CopyStoreVarcharKernel(tqex_gpu_store_internal::FlexStrColDev scol,
+                                       uint64_t src_rows,
+                                       const int32_t *__restrict__ indices_or_null,
+                                       const uint32_t *__restrict__ dst_offsets,
+                                       const uint32_t *__restrict__ dst_lengths,
+                                       uint64_t out_count, uint8_t *__restrict__ dst_chars) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         row < out_count; row += stride) {
+        const uint32_t len = dst_lengths[row];
+        if (len == 0u) continue;
+        const uint64_t uidx =
+            (indices_or_null != nullptr) ? static_cast<uint64_t>(indices_or_null[row]) : row;
+        if (uidx >= src_rows) continue;
+        const uint64_t *sym = nullptr;
+        const uint8_t *slen = nullptr;
+        const auto sp = tqex_gpu_store_internal::ReadFlexStrRowDev(scol, uidx, sym, slen);
+        (void)tqex_gpu_store_internal::VNativeRowCopyBytesDev(sp, sym, slen, dst_chars,
+                                                              dst_offsets[row]);
+    }
+}
+
+int32_t DispatchGatherVarcharFromStore(const TqexTcrColumnView *src, const int32_t *d_indices,
+                                       uint64_t out_count, uint8_t allow_null_sentinel,
+                                       TqexTcrColumnView *dst_out, int32_t device_id) {
+    if (device_id != 0) return TQEX_TCR_ERR_INVALID_ARG;
+    const uint64_t ref_rows = (src->ref_table_rows != 0u) ? src->ref_table_rows : src->row_count;
+    if (d_indices == nullptr && out_count > ref_rows) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
+    if (dst_out->data != nullptr && dst_out->offsets == nullptr) return TQEX_TCR_ERR_INVALID_ARG;
+    if (out_count >= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return TQEX_TCR_ERR_OVERFLOW;
+    }
+
+    tqex_gpu_store::ColKey ck{src->ref_table_hash, ref_rows, src->ref_col_idx, 0u};
+    auto entry = tqex_gpu_store_internal::Store().Find(ck);
+    if (!entry) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
+    const auto scol = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get());
+    if (scol.kind == 0) return TQEX_TCR_ERR_INVALID_ARG;
+
+    const bool need_offsets = (dst_out->offsets != nullptr);
+    const size_t scan_count = static_cast<size_t>(out_count) + 1u;
+    size_t len_bytes = 0u;
+    if (need_offsets && MulOverflow(scan_count, sizeof(uint32_t), &len_bytes)) {
+        return TQEX_TCR_ERR_OVERFLOW;
+    }
+
+    size_t temp_bytes = 0u;
+    if (need_offsets && HipFail(tqex_tcr_prim::ExclusiveSum(
+                            nullptr, temp_bytes, static_cast<const uint32_t *>(nullptr),
+                            static_cast<uint32_t *>(nullptr), scan_count, nullptr))) {
+        return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    }
+
+    size_t need = 0u;
+    const size_t temp_alloc =
+        need_offsets ? AlignUp(temp_bytes == 0u ? kScratchAlign : temp_bytes) : 0u;
+    if (AddOverflow(need_offsets ? AlignUp(len_bytes) : 0u, temp_alloc, &need) ||
+        AddOverflow(need, kScratchAlign * 2u, &need)) {
+        return TQEX_TCR_ERR_OVERFLOW;
+    }
+
+    DefaultStreamFence fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(LaneForBytes(need), need, device_id);
+    if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) return TQEX_TCR_ERR_DEVICE_ALLOC;
+
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
+    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
+    auto *d_total_bytes = ba.Alloc<unsigned long long>(1u);
+    uint32_t *d_len = need_offsets ? ba.Alloc<uint32_t>(scan_count) : nullptr;
+    void *d_temp = need_offsets ? ba.AllocBytes(temp_alloc) : nullptr;
+    if (!d_flags || !d_total_bytes || (need_offsets && (!d_len || !d_temp))) {
+        return TQEX_TCR_ERR_DEVICE_ALLOC;
+    }
+
+    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
+        HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream))) {
+        return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    }
+
+    const uint32_t grid = GridBlocksFor(out_count);
+    GatherStoreVarcharMetaKernel<<<grid, kBlockThreads, 0, stream>>>(
+        scol, ref_rows, d_indices, out_count, allow_null_sentinel, d_len, dst_out->lengths,
+        dst_out->valid_bits, d_flags, d_total_bytes);
+    if (HipFail(hipGetLastError())) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+
+    struct VarcharMetaHost {
+        uint32_t oob;
+        uint32_t any_null;
+        unsigned long long total_bytes;
+    };
+    auto *h_meta = reinterpret_cast<VarcharMetaHost *>(sc.h_meta());
+    if (HipFail(hipMemcpyAsync(&h_meta->oob, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
+                               stream)) ||
+        HipFail(hipMemcpyAsync(&h_meta->total_bytes, d_total_bytes, sizeof(unsigned long long),
+                               hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    }
+
+    if (h_meta->oob != 0u) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
+    const uint64_t total_bytes = static_cast<uint64_t>(h_meta->total_bytes);
+    if (total_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        return TQEX_TCR_ERR_OVERFLOW;
+    }
+
+    // Mode A (probe): dst_out->data == nullptr returns exact byte_count (and fills offsets if
+    // provided so empty-string results finish in one pass).
+    if (dst_out->data == nullptr) {
+        if (need_offsets) {
+            size_t exec_temp = temp_alloc;
+            if (HipFail(tqex_tcr_prim::ExclusiveSum(d_temp, exec_temp, d_len, dst_out->offsets,
+                                                    scan_count, stream)) ||
+                HipFail(hipStreamSynchronize(stream))) {
+                return TQEX_TCR_ERR_KERNEL_LAUNCH;
+            }
+        }
+        dst_out->row_count = out_count;
+        dst_out->byte_count = total_bytes;
+        dst_out->has_nulls = (h_meta->any_null != 0u) ? 1u : 0u;
+        return TQEX_TCR_OK;
+    }
+
+    // Mode B (copy): require dst_out->byte_count >= total_bytes; if undersized, report exact
+    // required byte_count in dst_out->byte_count and return TQEX_TCR_ERR_EMPTY_OR_BOUNDS.
+    if (total_bytes > dst_out->byte_count) {
+        dst_out->row_count = out_count;
+        dst_out->byte_count = total_bytes;
+        dst_out->has_nulls = (h_meta->any_null != 0u) ? 1u : 0u;
+        return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
+    }
+
+    size_t exec_temp = temp_alloc;
+    if (HipFail(tqex_tcr_prim::ExclusiveSum(d_temp, exec_temp, d_len, dst_out->offsets, scan_count,
+                                            stream))) {
+        return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    }
+    if (total_bytes > 0u) {
+        CopyStoreVarcharKernel<<<grid, kBlockThreads, 0, stream>>>(
+            scol, ref_rows, d_indices, dst_out->offsets, d_len, out_count,
+            static_cast<uint8_t *>(dst_out->data));
         if (HipFail(hipGetLastError())) return TQEX_TCR_ERR_KERNEL_LAUNCH;
     }
     if (HipFail(hipStreamSynchronize(stream))) return TQEX_TCR_ERR_KERNEL_LAUNCH;
@@ -1278,7 +1811,12 @@ extern "C" int32_t tqex_tcr_gather_v1(const TqexTcrColumnView *src, const int32_
                                       TqexTcrColumnView *dst_out, int32_t device_id) {
     using namespace tqex_tcr_core;
     if (!src || !dst_out) return TQEX_TCR_ERR_INVALID_ARG;
-    if (src->storage_kind != TQEX_TCR_STORAGE_FLAT ||
+    const bool src_is_flat = (src->storage_kind == TQEX_TCR_STORAGE_FLAT);
+    const bool src_is_store_ref =
+        (src->storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF ||
+         src->storage_kind == TQEX_TCR_STORAGE_VARCHAR_NATIVE_REF ||
+         src->storage_kind == TQEX_TCR_STORAGE_VARCHAR_DICT_REF);
+    if ((!src_is_flat && !src_is_store_ref) ||
         dst_out->storage_kind != TQEX_TCR_STORAGE_FLAT || src->dtype != dst_out->dtype) {
         return TQEX_TCR_ERR_INVALID_ARG;
     }
@@ -1309,6 +1847,37 @@ extern "C" int32_t tqex_tcr_gather_v1(const TqexTcrColumnView *src, const int32_
         dst_out->has_nulls = 0u;
         return TQEX_TCR_OK;
     }
+
+    if (src_is_store_ref) {
+        switch (dtype) {
+        case TQEX_TCR_I8:
+            return DispatchGatherFixedFromStore<int8_t, false>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
+        case TQEX_TCR_I16:
+            return DispatchGatherFixedFromStore<int16_t, false>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
+        case TQEX_TCR_I32:
+            return DispatchGatherFixedFromStore<int32_t, false>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
+        case TQEX_TCR_I64:
+            return DispatchGatherFixedFromStore<int64_t, false>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
+        case TQEX_TCR_U8:
+        case TQEX_TCR_BOOL:
+            return DispatchGatherFixedFromStore<uint8_t, false>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
+        case TQEX_TCR_U16:
+            return DispatchGatherFixedFromStore<uint16_t, false>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
+        case TQEX_TCR_U32:
+            return DispatchGatherFixedFromStore<uint32_t, false>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
+        case TQEX_TCR_U64:
+            return DispatchGatherFixedFromStore<uint64_t, false>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
+        case TQEX_TCR_F32:
+            return DispatchGatherFixedFromStore<uint32_t, true>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
+        case TQEX_TCR_F64:
+            return DispatchGatherFixedFromStore<uint64_t, true>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
+        case TQEX_TCR_VARCHAR:
+            return DispatchGatherVarcharFromStore(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
+        default:
+            return TQEX_TCR_ERR_UNSUPPORTED_DTYPE;
+        }
+    }
+
     if (!d_indices) return TQEX_TCR_ERR_INVALID_ARG;
     if (src->row_count == 0u && allow_null_sentinel == 0u) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
 
@@ -1469,16 +2038,71 @@ extern "C" int32_t tqex_tcr_merge_sort_v1(const TqexTcrColumnView *keys_in,
 
 namespace {
 
-struct TcrDeviceAllocTracker {
-    std::mutex mu;
-    std::unordered_map<void *, uint64_t> sizes;
-    uint64_t live_bytes = 0ULL;
-    uint64_t peak_bytes = 0ULL;
+constexpr uint64_t kTcrPoolMinBlockBytes = 4096ULL;
+constexpr uint64_t kTcrPoolSmallGpuMaxBlockBytes = 1024ULL << 20;        // 1.0 GiB max slab (<= 32 GiB GPU)
+constexpr uint64_t kTcrPoolLargeGpuMaxBlockBytes = 2048ULL << 20;        // 2.0 GiB max slab (>= 40 GiB GPU)
+constexpr uint64_t kTcrPoolSmallGpuMaxCacheBytes = 2560ULL << 20;        // 2.5 GiB slab cache (<= 32 GiB GPU)
+constexpr uint64_t kTcrPoolLargeGpuMaxCacheBytes = 8192ULL << 20;        // 8.0 GiB slab cache (>= 40 GiB GPU)
+constexpr uint64_t kTcrPoolHeadroomCheckMinBytes = 64ULL << 20;          // 64 MiB proactive headroom threshold
+constexpr uint64_t kTcrPoolSmallGpuHeadroomReserveBytes = 1536ULL << 20; // 1.5 GiB safety margin (<= 32 GiB GPU)
+constexpr uint64_t kTcrPoolLargeGpuHeadroomReserveBytes = 512ULL << 20;  // 512 MiB safety margin (>= 40 GiB GPU)
+constexpr size_t kTcrPoolMaxRecycledLruNodes = 4096u;
+
+struct TcrLiveAllocMeta {
+    uint64_t req_bytes = 0ULL;
+    uint64_t alloc_bytes = 0ULL;
+    int32_t device_id = 0;
+    bool poolable = false;
 };
 
+struct TcrPoolBucketKey {
+    int32_t device_id = 0;
+    uint64_t alloc_bytes = 0ULL;
+    bool operator==(const TcrPoolBucketKey &o) const {
+        return device_id == o.device_id && alloc_bytes == o.alloc_bytes;
+    }
+};
+
+struct TcrPoolBucketKeyHash {
+    size_t operator()(const TcrPoolBucketKey &k) const {
+        return std::hash<uint64_t>{}(k.alloc_bytes ^
+                                     (static_cast<uint64_t>(static_cast<uint32_t>(k.device_id))
+                                      << 56u));
+    }
+};
+
+struct TcrCachedBlock {
+    void *ptr = nullptr;
+    int32_t device_id = 0;
+    uint64_t alloc_bytes = 0ULL;
+    size_t bucket_idx = 0u;
+};
+
+struct TcrPoolConfig {
+    uint64_t max_cache_bytes = 0ULL;
+    uint64_t max_block_bytes = 0ULL;
+    uint64_t force_oom_bytes = 0ULL;
+    uint64_t vram_limit_bytes = 0ULL;
+};
+
+struct TcrDeviceAllocTracker {
+    using LruList = std::list<TcrCachedBlock>;
+    using LruIter = LruList::iterator;
+
+    std::mutex mu;
+    std::unordered_map<void *, TcrLiveAllocMeta> allocs;
+    std::unordered_map<TcrPoolBucketKey, std::vector<LruIter>, TcrPoolBucketKeyHash> free_lists;
+    LruList lru_list;      // front = oldest (LRU), back = newest (MRU)
+    LruList lru_node_pool; // recycled list nodes to avoid heap churn inside mu
+    uint64_t live_bytes = 0ULL;
+    uint64_t peak_bytes = 0ULL;
+    uint64_t cached_free_bytes = 0ULL;
+};
+
+// Immortal singleton avoids hipFree during static destruction after GPU runtime teardown.
 TcrDeviceAllocTracker &DeviceAllocTracker() {
-    static TcrDeviceAllocTracker tracker;
-    return tracker;
+    static auto *tracker = new TcrDeviceAllocTracker();
+    return *tracker;
 }
 
 uint64_t ParseEnvU64OrZero(const char *name) {
@@ -1490,21 +2114,190 @@ uint64_t ParseEnvU64OrZero(const char *name) {
     return static_cast<uint64_t>(val);
 }
 
-bool ExceedsConfiguredVramLimit(uint64_t live_bytes, uint64_t req_bytes) {
-    const uint64_t force_oom_bytes = ParseEnvU64OrZero("TQEX_TEST_FORCE_GPU_OOM_BYTES");
-    if (force_oom_bytes > 0ULL &&
-        (req_bytes >= force_oom_bytes ||
-         live_bytes > std::numeric_limits<uint64_t>::max() - req_bytes ||
-         (live_bytes + req_bytes) >= force_oom_bytes)) {
-        return true;
+bool IsTcrPoolDisabled() {
+    return ParseEnvU64OrZero("TQEX_TCR_POOL_DISABLE") != 0ULL;
+}
+
+uint64_t CachedDeviceTotalVramBytes(int32_t device_id) {
+    constexpr int32_t kMaxCachedDevices = 16;
+    static std::atomic<uint64_t> cached_totals[kMaxCachedDevices] = {};
+    if (device_id >= 0 && device_id < kMaxCachedDevices) {
+        const uint64_t v = cached_totals[device_id].load(std::memory_order_relaxed);
+        if (v != 0ULL) return v;
     }
+    int cur = -1;
+    const bool need_switch = (hipGetDevice(&cur) != hipSuccess || cur != device_id);
+    if (need_switch) {
+        (void)hipSetDevice(device_id);
+    }
+    size_t free_b = 0u, total_b = 0u;
+    uint64_t v = 0ULL;
+    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0u) {
+        v = static_cast<uint64_t>(total_b);
+        if (device_id >= 0 && device_id < kMaxCachedDevices) {
+            cached_totals[device_id].store(v, std::memory_order_relaxed);
+        }
+    } else {
+        (void)hipGetLastError();
+    }
+    if (need_switch && cur >= 0) {
+        (void)hipSetDevice(cur);
+    }
+    return v;
+}
+
+TcrPoolConfig GetTcrPoolConfig(int32_t device_id) {
+    TcrPoolConfig cfg{};
+    cfg.force_oom_bytes = ParseEnvU64OrZero("TQEX_TEST_FORCE_GPU_OOM_BYTES");
     const uint64_t limit_mb = ParseEnvU64OrZero("TQEX_GPU_VRAM_LIMIT_MB");
     if (limit_mb > 0ULL) {
-        const uint64_t limit_bytes =
-            (limit_mb > (std::numeric_limits<uint64_t>::max() >> 20u))
-                ? std::numeric_limits<uint64_t>::max()
-                : (limit_mb << 20u);
-        if (live_bytes > limit_bytes || req_bytes > (limit_bytes - live_bytes)) {
+        cfg.vram_limit_bytes = (limit_mb > (std::numeric_limits<uint64_t>::max() >> 20u))
+                                   ? std::numeric_limits<uint64_t>::max()
+                                   : (limit_mb << 20u);
+    }
+    if (IsTcrPoolDisabled() || cfg.force_oom_bytes != 0ULL) {
+        return cfg;
+    }
+
+    const uint64_t total_b = CachedDeviceTotalVramBytes(device_id);
+    const bool large_gpu = (total_b >= (40ULL << 30));
+    uint64_t cap = large_gpu ? kTcrPoolLargeGpuMaxCacheBytes : kTcrPoolSmallGpuMaxCacheBytes;
+    uint64_t max_blk = large_gpu ? kTcrPoolLargeGpuMaxBlockBytes : kTcrPoolSmallGpuMaxBlockBytes;
+
+    const uint64_t env_mb = ParseEnvU64OrZero("TQEX_TCR_POOL_MAX_MB");
+    if (env_mb > 0ULL) {
+        cap = (env_mb > (std::numeric_limits<uint64_t>::max() >> 20u))
+                  ? std::numeric_limits<uint64_t>::max()
+                  : (env_mb << 20u);
+    }
+    if (cfg.vram_limit_bytes > 0ULL) {
+        cap = std::min<uint64_t>(cap, cfg.vram_limit_bytes / 4ULL);
+    }
+    cfg.max_cache_bytes = cap;
+    cfg.max_block_bytes = std::min<uint64_t>(max_blk, cap);
+    return cfg;
+}
+
+uint64_t RoundTcrPoolAllocBytes(uint64_t req, uint64_t max_block_bytes) {
+    if (req == 0ULL) return 0ULL;
+    if (max_block_bytes < kTcrPoolMinBlockBytes || req > max_block_bytes) return req;
+    if (req <= kTcrPoolMinBlockBytes) return kTcrPoolMinBlockBytes;
+    uint64_t p = kTcrPoolMinBlockBytes;
+    while (p < req && p < max_block_bytes) {
+        p <<= 1u;
+    }
+    const uint64_t mid = (p >> 1u) + (p >> 2u); // 1.5x sub-step (<= 33% internal waste)
+    if (mid >= kTcrPoolMinBlockBytes && mid <= max_block_bytes && req <= mid) return mid;
+    return std::min<uint64_t>(p, max_block_bytes);
+}
+
+void PoolRecycleNodeLocked(TcrDeviceAllocTracker &tr, TcrDeviceAllocTracker::LruIter it) {
+    if (tr.lru_node_pool.size() < kTcrPoolMaxRecycledLruNodes) {
+        tr.lru_node_pool.splice(tr.lru_node_pool.end(), tr.lru_list, it);
+    } else {
+        tr.lru_list.erase(it);
+    }
+}
+
+void PoolPushLocked(TcrDeviceAllocTracker &tr, void *d_ptr, int32_t device_id,
+                    uint64_t alloc_bytes) {
+    auto &vec = tr.free_lists[TcrPoolBucketKey{device_id, alloc_bytes}];
+    TcrDeviceAllocTracker::LruIter node_it;
+    if (!tr.lru_node_pool.empty()) {
+        node_it = tr.lru_node_pool.begin();
+        *node_it = TcrCachedBlock{d_ptr, device_id, alloc_bytes, vec.size()};
+        tr.lru_list.splice(tr.lru_list.end(), tr.lru_node_pool, node_it);
+    } else {
+        tr.lru_list.push_back(TcrCachedBlock{d_ptr, device_id, alloc_bytes, vec.size()});
+        node_it = std::prev(tr.lru_list.end());
+    }
+    vec.push_back(node_it);
+    tr.cached_free_bytes += alloc_bytes;
+}
+
+void *PoolPopLocked(TcrDeviceAllocTracker &tr, int32_t device_id, uint64_t alloc_bytes) {
+    auto it = tr.free_lists.find(TcrPoolBucketKey{device_id, alloc_bytes});
+    if (it == tr.free_lists.end() || it->second.empty()) return nullptr;
+    auto lru_it = it->second.back();
+    it->second.pop_back();
+    void *cached_ptr = lru_it->ptr;
+    PoolRecycleNodeLocked(tr, lru_it);
+    tr.cached_free_bytes = (alloc_bytes <= tr.cached_free_bytes)
+                               ? (tr.cached_free_bytes - alloc_bytes)
+                               : 0ULL;
+    return cached_ptr;
+}
+
+bool PoolEvictOldestLruLocked(TcrDeviceAllocTracker &tr, int32_t *ev_dev_out, void **ev_ptr_out) {
+    if (tr.lru_list.empty()) return false;
+    auto oldest_it = tr.lru_list.begin();
+    const int32_t ev_dev = oldest_it->device_id;
+    const uint64_t ev_sz = oldest_it->alloc_bytes;
+    const size_t idx = oldest_it->bucket_idx;
+    void *ev_ptr = oldest_it->ptr;
+
+    auto fit = tr.free_lists.find(TcrPoolBucketKey{ev_dev, ev_sz});
+    if (fit != tr.free_lists.end()) {
+        auto &vec = fit->second;
+        if (idx < vec.size()) {
+            if (idx + 1u < vec.size()) {
+                vec[idx] = vec.back();
+                vec[idx]->bucket_idx = idx;
+            }
+            vec.pop_back();
+        }
+    }
+    PoolRecycleNodeLocked(tr, oldest_it);
+    tr.cached_free_bytes = (ev_sz <= tr.cached_free_bytes) ? (tr.cached_free_bytes - ev_sz) : 0ULL;
+    *ev_dev_out = ev_dev;
+    *ev_ptr_out = ev_ptr;
+    return true;
+}
+
+void DrainTcrPoolForDevice(TcrDeviceAllocTracker &tr, int32_t device_id) {
+    std::vector<void *> to_free;
+    {
+        std::lock_guard<std::mutex> lk(tr.mu);
+        for (auto it = tr.lru_list.begin(); it != tr.lru_list.end();) {
+            if (it->device_id == device_id) {
+                to_free.push_back(it->ptr);
+                const uint64_t blk_sz = it->alloc_bytes;
+                tr.cached_free_bytes =
+                    (blk_sz <= tr.cached_free_bytes) ? (tr.cached_free_bytes - blk_sz) : 0ULL;
+                it = tr.lru_list.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (auto it = tr.free_lists.begin(); it != tr.free_lists.end();) {
+            if (it->first.device_id == device_id) {
+                it = tr.free_lists.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    if (!to_free.empty()) {
+        int cur = -1;
+        if (hipGetDevice(&cur) != hipSuccess || cur != device_id) {
+            (void)hipSetDevice(device_id);
+        }
+        for (void *p : to_free) {
+            (void)hipFree(p);
+        }
+        (void)hipGetLastError();
+    }
+}
+
+bool ExceedsConfiguredVramLimit(const TcrPoolConfig &cfg, uint64_t live_bytes, uint64_t req_bytes) {
+    if (cfg.force_oom_bytes > 0ULL &&
+        (req_bytes >= cfg.force_oom_bytes ||
+         live_bytes > std::numeric_limits<uint64_t>::max() - req_bytes ||
+         (live_bytes + req_bytes) >= cfg.force_oom_bytes)) {
+        return true;
+    }
+    if (cfg.vram_limit_bytes > 0ULL) {
+        if (live_bytes > cfg.vram_limit_bytes || req_bytes > (cfg.vram_limit_bytes - live_bytes)) {
             return true;
         }
     }
@@ -1517,35 +2310,121 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
     using namespace tqex_tcr_core;
     if (!d_ptr_out) return TQEX_TCR_ERR_INVALID_ARG;
     *d_ptr_out = nullptr;
-    const int32_t dev_rc = ValidateDevice(device_id);
+    const int32_t dev_rc = ValidateDeviceFast(device_id, /*ensure_current=*/false);
     if (dev_rc != TQEX_TCR_OK) return dev_rc;
     if (bytes == 0u) return TQEX_TCR_OK;
     if (bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
         return TQEX_TCR_ERR_OVERFLOW;
     }
+
+    auto &tr = DeviceAllocTracker();
+    const TcrPoolConfig cfg = GetTcrPoolConfig(device_id);
+    const bool use_pool = (cfg.max_cache_bytes > 0ULL && bytes <= cfg.max_block_bytes);
+    uint64_t alloc_bytes = use_pool ? RoundTcrPoolAllocBytes(bytes, cfg.max_block_bytes) : bytes;
+    const bool poolable_req = (use_pool && alloc_bytes <= cfg.max_cache_bytes);
+    if (!poolable_req) {
+        alloc_bytes = bytes;
+    }
+
+    uint64_t cached_snapshot = 0ULL;
     {
-        auto &tr = DeviceAllocTracker();
         std::lock_guard<std::mutex> lk(tr.mu);
-        if (ExceedsConfiguredVramLimit(tr.live_bytes, bytes)) {
+        if (ExceedsConfiguredVramLimit(cfg, tr.live_bytes, bytes)) {
             return TQEX_TCR_ERR_DEVICE_ALLOC;
         }
-        // Reserve atomically before hipMalloc so concurrent allocations cannot overshoot cap.
+        // Reserve atomically before pool pop or hipMalloc so concurrent allocations cannot overshoot cap.
         tr.live_bytes += bytes;
         if (tr.live_bytes > tr.peak_bytes) {
             tr.peak_bytes = tr.live_bytes;
         }
+        if (poolable_req) {
+            void *cached_ptr = PoolPopLocked(tr, device_id, alloc_bytes);
+            if (cached_ptr != nullptr) {
+                tr.allocs[cached_ptr] = TcrLiveAllocMeta{bytes, alloc_bytes, device_id, true};
+                *d_ptr_out = cached_ptr;
+                return TQEX_TCR_OK;
+            }
+        }
+        cached_snapshot = tr.cached_free_bytes;
     }
+
+    // Strictly outside tr.mu: switch active device and service OS hipMalloc miss.
+    if (ValidateDeviceFast(device_id, /*ensure_current=*/true) != TQEX_TCR_OK) {
+        std::lock_guard<std::mutex> lk(tr.mu);
+        tr.live_bytes = (bytes <= tr.live_bytes) ? (tr.live_bytes - bytes) : 0ULL;
+        return TQEX_TCR_ERR_INVALID_ARG;
+    }
+
+    bool alloc_poolable = poolable_req;
+    // Proactive VRAM headroom guard: ONLY on pool misses >= 64 MiB (zero hipMemGetInfo on pool hits).
+    // Prevents WDDM / shared-memory oversubscription by reclaiming unused slabs and cold column
+    // store entries before hipMalloc whenever OS free VRAM drops below alloc_bytes + reserve.
+    if (alloc_bytes >= kTcrPoolHeadroomCheckMinBytes) {
+        size_t free_b = 0u, total_b = 0u;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0u) {
+            const uint64_t total_u64 = static_cast<uint64_t>(total_b);
+            const uint64_t raw_reserve = (total_u64 < (40ULL << 30))
+                                             ? kTcrPoolSmallGpuHeadroomReserveBytes
+                                             : kTcrPoolLargeGpuHeadroomReserveBytes;
+            const uint64_t reserve = std::min<uint64_t>(raw_reserve, total_u64 / 4ULL);
+            const uint64_t need =
+                (alloc_bytes <= std::numeric_limits<uint64_t>::max() - reserve)
+                    ? (alloc_bytes + reserve)
+                    : alloc_bytes;
+            if (static_cast<uint64_t>(free_b) < need) {
+                if (cached_snapshot > 0ULL) {
+                    DrainTcrPoolForDevice(tr, device_id);
+                    (void)ValidateDeviceFast(device_id, /*ensure_current=*/true);
+                    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
+                        (void)hipGetLastError();
+                    }
+                }
+                if (device_id == 0 && static_cast<uint64_t>(free_b) < need) {
+                    const uint64_t deficit = need - static_cast<uint64_t>(free_b);
+                    if (const auto *store_api = tqex_gpu_column_store_v1();
+                        store_api && store_api->evict_to_free) {
+                        (void)store_api->evict_to_free(deficit, nullptr);
+                    } else {
+                        (void)tqex_gpu_store_internal::Store().EvictToFree(deficit);
+                    }
+                    (void)ValidateDeviceFast(device_id, /*ensure_current=*/true);
+                }
+            }
+        } else {
+            (void)hipGetLastError();
+        }
+    }
+
     void *ptr = nullptr;
-    if (HipFail(hipMalloc(&ptr, static_cast<size_t>(bytes))) || !ptr) {
-        auto &tr = DeviceAllocTracker();
+    bool ok = (!HipFail(hipMalloc(&ptr, static_cast<size_t>(alloc_bytes))) && ptr != nullptr);
+    if (!ok) {
+        // OOM recovery: drain all cached pool slabs first, then evict unpinned column store entries.
+        DrainTcrPoolForDevice(tr, device_id);
+        if (device_id == 0) {
+            if (const auto *store_api = tqex_gpu_column_store_v1();
+                store_api && store_api->evict_to_free) {
+                (void)store_api->evict_to_free(alloc_bytes, nullptr);
+            } else {
+                (void)tqex_gpu_store_internal::Store().EvictToFree(alloc_bytes);
+            }
+        }
+        (void)hipGetLastError();
+        (void)ValidateDeviceFast(device_id, /*ensure_current=*/true);
+        ok = (!HipFail(hipMalloc(&ptr, static_cast<size_t>(alloc_bytes))) && ptr != nullptr);
+        if (!ok && alloc_bytes > bytes) {
+            alloc_bytes = bytes;
+            alloc_poolable = false;
+            ok = (!HipFail(hipMalloc(&ptr, static_cast<size_t>(alloc_bytes))) && ptr != nullptr);
+        }
+    }
+    if (!ok) {
         std::lock_guard<std::mutex> lk(tr.mu);
         tr.live_bytes = (bytes <= tr.live_bytes) ? (tr.live_bytes - bytes) : 0ULL;
         return TQEX_TCR_ERR_DEVICE_ALLOC;
     }
     {
-        auto &tr = DeviceAllocTracker();
         std::lock_guard<std::mutex> lk(tr.mu);
-        tr.sizes[ptr] = bytes;
+        tr.allocs[ptr] = TcrLiveAllocMeta{bytes, alloc_bytes, device_id, alloc_poolable};
     }
     *d_ptr_out = ptr;
     return TQEX_TCR_OK;
@@ -1554,16 +2433,57 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
 extern "C" int32_t tqex_tcr_device_free_v1(void *d_ptr, int32_t device_id) {
     using namespace tqex_tcr_core;
     if (!d_ptr) return TQEX_TCR_OK;
-    const int32_t dev_rc = ValidateDevice(device_id);
+    const int32_t dev_rc = ValidateDeviceFast(device_id, /*ensure_current=*/false);
     if (dev_rc != TQEX_TCR_OK) return dev_rc;
+
+    auto &tr = DeviceAllocTracker();
+    const TcrPoolConfig cfg = GetTcrPoolConfig(device_id);
+    bool returned_to_pool = false;
+    std::vector<std::pair<int32_t, void *>> evicted_to_free;
     {
-        auto &tr = DeviceAllocTracker();
         std::lock_guard<std::mutex> lk(tr.mu);
-        auto it = tr.sizes.find(d_ptr);
-        if (it != tr.sizes.end()) {
-            tr.live_bytes = (it->second <= tr.live_bytes) ? (tr.live_bytes - it->second) : 0ULL;
-            tr.sizes.erase(it);
+        auto it = tr.allocs.find(d_ptr);
+        if (it != tr.allocs.end()) {
+            const TcrLiveAllocMeta meta = it->second;
+            tr.live_bytes =
+                (meta.req_bytes <= tr.live_bytes) ? (tr.live_bytes - meta.req_bytes) : 0ULL;
+            tr.allocs.erase(it);
+            if (meta.poolable && cfg.max_cache_bytes > 0ULL && meta.device_id == device_id &&
+                meta.alloc_bytes >= kTcrPoolMinBlockBytes &&
+                meta.alloc_bytes <= cfg.max_block_bytes &&
+                meta.alloc_bytes <= cfg.max_cache_bytes) {
+                while (!tr.lru_list.empty() &&
+                       tr.cached_free_bytes > cfg.max_cache_bytes - meta.alloc_bytes) {
+                    int32_t ev_dev = 0;
+                    void *ev_ptr = nullptr;
+                    if (!PoolEvictOldestLruLocked(tr, &ev_dev, &ev_ptr)) break;
+                    evicted_to_free.emplace_back(ev_dev, ev_ptr);
+                }
+                if (tr.cached_free_bytes <= cfg.max_cache_bytes - meta.alloc_bytes) {
+                    PoolPushLocked(tr, d_ptr, device_id, meta.alloc_bytes);
+                    returned_to_pool = true;
+                }
+            }
         }
+    }
+
+    // Free any LRU-evicted blocks strictly outside tr.mu.
+    if (!evicted_to_free.empty()) {
+        int cur_dev = -1;
+        (void)hipGetDevice(&cur_dev);
+        for (const auto &ev : evicted_to_free) {
+            if (ev.first != cur_dev) {
+                (void)hipSetDevice(ev.first);
+                cur_dev = ev.first;
+            }
+            (void)hipFree(ev.second);
+        }
+        (void)hipGetLastError();
+    }
+
+    if (returned_to_pool) return TQEX_TCR_OK;
+    if (ValidateDeviceFast(device_id, /*ensure_current=*/true) != TQEX_TCR_OK) {
+        return TQEX_TCR_ERR_INVALID_ARG;
     }
     if (HipFail(hipFree(d_ptr))) return TQEX_TCR_ERR_DEVICE_ALLOC;
     return TQEX_TCR_OK;

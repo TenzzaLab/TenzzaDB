@@ -510,8 +510,18 @@ __device__ inline int8_t EvalResidualPair(const ResidualBundleDev &rb, uint64_t 
         }
         case TQEX_EOP_EXTRACT_YEAR: case TQEX_EOP_DATE_TRUNC_SECOND: case TQEX_EOP_DATE_TRUNC_MINUTE:
         case TQEX_EOP_DATE_TRUNC_HOUR: case TQEX_EOP_DATE_TRUNC_DAY: case TQEX_EOP_EXTRACT_MINUTE:
+        case TQEX_EOP_DATE_TRUNC_WEEK: case TQEX_EOP_DATE_TRUNC_MONTH:
+        case TQEX_EOP_DATE_TRUNC_QUARTER: case TQEX_EOP_DATE_TRUNC_YEAR:
+        case TQEX_EOP_EXTRACT_SECOND: case TQEX_EOP_EXTRACT_HOUR: case TQEX_EOP_EXTRACT_DAY:
+        case TQEX_EOP_EXTRACT_MONTH: case TQEX_EOP_EXTRACT_QUARTER: case TQEX_EOP_EXTRACT_DOW:
+        case TQEX_EOP_EXTRACT_DOY: case TQEX_EOP_EXTRACT_WEEK: case TQEX_EOP_EXTRACT_EPOCH:
+        case TQEX_EOP_TIMESTAMP_TO_DATE:
             if (!gv(s0)) { reg[dst] = 0ULL; sv(dst, false); }
-            else { tqex_expr::EvalTemporal64(op, s0_dt, dt, reg[s0], reg[dst]); sv(dst, true); }
+            else {
+                bool tv = true;
+                tqex_expr::EvalTemporal64(op, s0_dt, dt, reg[s0], reg[dst], &tv);
+                sv(dst, tv);
+            }
             break;
         case TQEX_EOP_STRING_SUBSTR: {
             const uint8_t m = meta.substr_mode[pc];

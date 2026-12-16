@@ -3,18 +3,19 @@
 
 Covers every WS4B / AC-4.2 requirement:
   - DATE_TRUNC and DATETRUNC alias for 'second'/'seconds', 'minute'/'minutes',
-    'hour'/'hours', 'day'/'days' (case-insensitive)
+    'hour'/'hours', 'day'/'days', 'week'/'weeks', 'month'/'months',
+    'quarter'/'quarters', and 'year'/'years' (case-insensitive)
   - Projection and filter expressions
   - Unfiltered and filtered GROUP BY DATE_TRUNC(unit, ts) on BOTH full-column AND sparse-RG
   - String-composite GROUP BY str_col, DATE_TRUNC(unit, ts)
   - Explicit schema type check (DESCRIBE) AND Python return value type check:
-      * 'day'/'days' -> DATE (datetime.date and NOT datetime.datetime for finite values)
+      * 'day'/'week'/'month'/'quarter'/'year' -> DATE (datetime.date and NOT datetime.datetime for finite values)
       * 'second'/'minute'/'hour' -> TIMESTAMP (datetime.datetime for finite values)
   - Edge values: positive, pre-1970 (1969-12-31 23:59:59.999999 -> 1969-12-31),
     exact boundaries, NULL, and DuckDB TIMESTAMP 'infinity' / TIMESTAMP '-infinity'
   - mode='tqex-gpu' runs with 0 fallbacks and native_physical_children == 0
-  - Unsupported units ('month', 'week', 'year') fail closed cleanly to DuckDB in
-    mode='auto' and raise an unsupported error in mode='tqex-gpu' (require_native=True)
+  - Truly unsupported units ('millisecond', 'microsecond', 'decade', 'century') fail closed
+    cleanly to DuckDB in mode='auto' and raise an unsupported error in mode='tqex-gpu' (require_native=True)
 """
 
 from __future__ import annotations
@@ -254,6 +255,14 @@ def date_trunc_db_path(tmp_path_factory: pytest.TempPathFactory) -> Path:
         ("DATETRUNC", "HOURS", "TIMESTAMP", False),
         ("DATE_TRUNC", "day", "DATE", True),
         ("DATETRUNC", "DAYS", "DATE", True),
+        ("DATE_TRUNC", "week", "DATE", True),
+        ("DATETRUNC", "WEEKS", "DATE", True),
+        ("DATE_TRUNC", "month", "DATE", True),
+        ("DATETRUNC", "MONTHS", "DATE", True),
+        ("DATE_TRUNC", "quarter", "DATE", True),
+        ("DATETRUNC", "QUARTERS", "DATE", True),
+        ("DATE_TRUNC", "year", "DATE", True),
+        ("DATETRUNC", "YEARS", "DATE", True),
     ],
 )
 def test_date_trunc_projection_and_filter_gpu(
@@ -263,7 +272,7 @@ def test_date_trunc_projection_and_filter_gpu(
     expected_sql_type: str,
     expect_date: bool,
 ) -> None:
-    """AC-4.2(a): Projection & filter expressions for all 4 units + aliases + edge values."""
+    """AC-4.2(a): Projection & filter expressions for all 8 native units + aliases + edge values."""
 
     oracle = _open_pure_oracle(date_trunc_db_path)
     try:
@@ -287,14 +296,24 @@ def test_date_trunc_projection_and_filter_gpu(
 
             # Spot-check pre-1970 floor division on row 1 (1969-12-31 23:59:59.999999).
             row1_val = dict(actual)[1]
+            lu = unit.lower()
             if expect_date:
-                assert row1_val == datetime.date(1969, 12, 31)
                 assert not isinstance(row1_val, datetime.datetime)
-            elif unit.lower().startswith("second"):
+                if lu.startswith("day"):
+                    assert row1_val == datetime.date(1969, 12, 31)
+                elif lu.startswith("week"):
+                    assert row1_val == datetime.date(1969, 12, 29)
+                elif lu.startswith("month"):
+                    assert row1_val == datetime.date(1969, 12, 1)
+                elif lu.startswith("quarter"):
+                    assert row1_val == datetime.date(1969, 10, 1)
+                elif lu.startswith("year"):
+                    assert row1_val == datetime.date(1969, 1, 1)
+            elif lu.startswith("second"):
                 assert row1_val == datetime.datetime(1969, 12, 31, 23, 59, 59)
-            elif unit.lower().startswith("minute"):
+            elif lu.startswith("minute"):
                 assert row1_val == datetime.datetime(1969, 12, 31, 23, 59, 0)
-            elif unit.lower().startswith("hour"):
+            elif lu.startswith("hour"):
                 assert row1_val == datetime.datetime(1969, 12, 31, 23, 0, 0)
 
             # Filter expression using DATE_TRUNC in WHERE predicate.
@@ -329,6 +348,12 @@ def test_date_trunc_projection_and_filter_gpu(
         ("DATETRUNC", "hours", "TIMESTAMP", False),
         ("DATE_TRUNC", "day", "DATE", True),
         ("DATETRUNC", "days", "DATE", True),
+        ("DATE_TRUNC", "week", "DATE", True),
+        ("DATETRUNC", "weeks", "DATE", True),
+        ("DATE_TRUNC", "month", "DATE", True),
+        ("DATETRUNC", "months", "DATE", True),
+        ("DATE_TRUNC", "quarter", "DATE", True),
+        ("DATE_TRUNC", "year", "DATE", True),
     ],
 )
 def test_date_trunc_grouped_full_sparse_and_string_composite_gpu(
@@ -425,7 +450,7 @@ def test_date_trunc_grouped_full_sparse_and_string_composite_gpu(
         oracle.close()
 
 
-@pytest.mark.parametrize("bad_unit", ["month", "week", "year"])
+@pytest.mark.parametrize("bad_unit", ["millisecond", "microsecond", "decade", "century"])
 def test_date_trunc_unsupported_units_fail_closed(
     date_trunc_db_path: Path, bad_unit: str
 ) -> None:

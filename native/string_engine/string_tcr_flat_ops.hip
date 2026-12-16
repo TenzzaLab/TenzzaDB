@@ -198,7 +198,15 @@ struct DeviceLikeMeta {
     uint8_t anchored_end = 0u;
     uint8_t negated = 0u;
     uint8_t has_wildcard = 0u;
+    uint8_t case_insensitive = 0u;
+    uint8_t _pad[3]{};
 };
+
+__host__ __device__ __forceinline__ uint8_t AsciiToLower(uint8_t c) {
+    return (c >= static_cast<uint8_t>('A') && c <= static_cast<uint8_t>('Z'))
+               ? static_cast<uint8_t>(c | 0x20u)
+               : c;
+}
 
 // ---------------------------------------------------------------------------
 // Portable Device Inline Primitives (wave32/wave64 safe)
@@ -229,15 +237,31 @@ __device__ __forceinline__ uint64_t BucketizeRowByBytePos(const uint32_t *offset
 }
 
 __device__ __forceinline__ bool MatchAtDev(const uint8_t *str, uint32_t pos, const uint8_t *pat,
-                                           const uint8_t *wc, uint32_t seg_off, uint32_t seg_len) {
+                                           const uint8_t *wc, uint32_t seg_off, uint32_t seg_len,
+                                           uint8_t ci = 0u) {
+    if (ci == 0u) {
+        if (wc == nullptr) {
+            for (uint32_t j = 0u; j < seg_len; ++j) {
+                if (str[pos + j] != pat[seg_off + j]) return false;
+            }
+            return true;
+        }
+        for (uint32_t j = 0u; j < seg_len; ++j) {
+            if (wc[seg_off + j] == 0u && str[pos + j] != pat[seg_off + j]) return false;
+        }
+        return true;
+    }
     if (wc == nullptr) {
         for (uint32_t j = 0u; j < seg_len; ++j) {
-            if (str[pos + j] != pat[seg_off + j]) return false;
+            if (AsciiToLower(str[pos + j]) != AsciiToLower(pat[seg_off + j])) return false;
         }
         return true;
     }
     for (uint32_t j = 0u; j < seg_len; ++j) {
-        if (wc[seg_off + j] == 0u && str[pos + j] != pat[seg_off + j]) return false;
+        if (wc[seg_off + j] == 0u &&
+            AsciiToLower(str[pos + j]) != AsciiToLower(pat[seg_off + j])) {
+            return false;
+        }
     }
     return true;
 }
@@ -447,11 +471,9 @@ __device__ __forceinline__ void ComputeSubstringSpanDev(const uint8_t *chars, ui
 // Parameterized anchored delimited capture span extractor (exact RE2 semantics).
 __device__ __forceinline__ void ExtractDelimitedCaptureSpanDev(
     const uint8_t *bytes, uint32_t begin, uint32_t end,
-    const TqexDelimitedCaptureSpec &spec, uint8_t is_default_url,
+    const TqexDelimitedCaptureSpec &spec,
     uint32_t &out_beg, uint32_t &out_len) {
-    const uint64_t span = is_default_url
-                              ? tqex_tl::ExtractHostSpan(bytes, begin, end)
-                              : tqex_tl::ExtractDelimitedCaptureSpan(bytes, begin, end, spec);
+    const uint64_t span = tqex_tl::ExtractDelimitedCaptureSpan(bytes, begin, end, spec);
     const uint32_t b = static_cast<uint32_t>(span >> 32u);
     const uint32_t e = static_cast<uint32_t>(span & 0xFFFFFFFFULL);
     out_beg = b;
@@ -500,9 +522,10 @@ __device__ __forceinline__ bool MatchMultiSegmentLikeDev(const uint8_t *str, uin
     if (k == 0u) {
         return (meta.anchored_start != 0u && meta.anchored_end != 0u) ? (str_len == 0u) : true;
     }
+    const uint8_t ci = meta.case_insensitive;
     if (k == 1u && meta.anchored_start != 0u && meta.anchored_end != 0u) {
         if (str_len != meta.seg_lengths[0]) return false;
-        return MatchAtDev(str, 0u, pat, wc, meta.seg_offsets[0], meta.seg_lengths[0]);
+        return MatchAtDev(str, 0u, pat, wc, meta.seg_offsets[0], meta.seg_lengths[0], ci);
     }
 
     uint32_t cursor = 0u;
@@ -513,7 +536,7 @@ __device__ __forceinline__ bool MatchMultiSegmentLikeDev(const uint8_t *str, uin
 
     if (meta.anchored_start != 0u) {
         const uint32_t slen = meta.seg_lengths[0];
-        if (!MatchAtDev(str, 0u, pat, wc, meta.seg_offsets[0], slen)) return false;
+        if (!MatchAtDev(str, 0u, pat, wc, meta.seg_offsets[0], slen, ci)) return false;
         cursor = slen;
         seg_lo = 1u;
         rem_len -= slen;
@@ -523,7 +546,7 @@ __device__ __forceinline__ bool MatchMultiSegmentLikeDev(const uint8_t *str, uin
         const uint32_t slen = meta.seg_lengths[last];
         if (limit < cursor + slen) return false;
         const uint32_t suffix_pos = limit - slen;
-        if (!MatchAtDev(str, suffix_pos, pat, wc, meta.seg_offsets[last], slen)) return false;
+        if (!MatchAtDev(str, suffix_pos, pat, wc, meta.seg_offsets[last], slen, ci)) return false;
         limit = suffix_pos;
         seg_hi = last;
         rem_len -= slen;
@@ -545,9 +568,13 @@ __device__ __forceinline__ bool MatchMultiSegmentLikeDev(const uint8_t *str, uin
         const uint8_t t_byte = meta.seg_tail_byte[s];
         bool matched = false;
         for (uint32_t p = cursor; p <= max_pos; ++p) {
-            if (str[p + h_idx] != h_byte) continue;
-            if (h_idx != t_idx && str[p + t_idx] != t_byte) continue;
-            if (MatchAtDev(str, p, pat, wc, soff, slen)) {
+            const uint8_t hb = ci ? AsciiToLower(str[p + h_idx]) : str[p + h_idx];
+            if (hb != h_byte) continue;
+            if (h_idx != t_idx) {
+                const uint8_t tb = ci ? AsciiToLower(str[p + t_idx]) : str[p + t_idx];
+                if (tb != t_byte) continue;
+            }
+            if (MatchAtDev(str, p, pat, wc, soff, slen, ci)) {
                 cursor = p + slen;
                 rem_len -= slen;
                 matched = true;
@@ -609,7 +636,8 @@ __global__ void CompareScalarOpKernel(const uint8_t *char_arr, const uint32_t *o
                                       const uint32_t *lengths, const uint64_t *valid_bits,
                                       uint64_t row_count, int32_t op_kind, const uint8_t *pat,
                                       const uint8_t *wc, uint32_t pat_off, uint32_t pat_len,
-                                      uint8_t negated, uint8_t *dst_bool) {
+                                      uint8_t negated, uint8_t case_insensitive,
+                                      uint8_t *dst_bool) {
     TQEX_S2_GRID_STRIDE(r, row_count) {
         if (!tqex_tcr_prim::BitmaskRowValid(valid_bits, r)) {
             dst_bool[r] = 0u;
@@ -642,11 +670,11 @@ __global__ void CompareScalarOpKernel(const uint8_t *char_arr, const uint32_t *o
             break;
         case TQEX_STR_OP_PREFIX:
             res = (len >= pat_len) &&
-                  (pat_len == 0u || MatchAtDev(row_ptr, 0u, pat, wc, pat_off, pat_len));
+                  (pat_len == 0u || MatchAtDev(row_ptr, 0u, pat, wc, pat_off, pat_len, case_insensitive));
             break;
         case TQEX_STR_OP_SUFFIX:
             res = (len >= pat_len) &&
-                  (pat_len == 0u || MatchAtDev(row_ptr, len - pat_len, pat, wc, pat_off, pat_len));
+                  (pat_len == 0u || MatchAtDev(row_ptr, len - pat_len, pat, wc, pat_off, pat_len, case_insensitive));
             break;
         default:
             res = false;
@@ -667,14 +695,15 @@ __global__ void ByteParallelHeadTailBucketizeKernel(
     uint64_t row_count, uint64_t byte_cap, const uint8_t *__restrict__ pat,
     const uint8_t *__restrict__ wc, uint32_t seg_off, uint32_t seg_len, uint32_t head_idx,
     uint32_t tail_idx, uint8_t head_byte, uint8_t tail_byte, uint32_t min_row_len,
-    uint8_t *__restrict__ dst_match) {
+    uint8_t case_insensitive, uint8_t *__restrict__ dst_match) {
     __shared__ uint8_t s_pat[kSharedPatMaxBytes];
     __shared__ uint8_t s_wc[kSharedPatMaxBytes];
 
     const bool use_smem = (seg_len <= kSharedPatMaxBytes);
     if (use_smem) {
         if (threadIdx.x < seg_len) {
-            s_pat[threadIdx.x] = pat[seg_off + threadIdx.x];
+            const uint8_t pb = pat[seg_off + threadIdx.x];
+            s_pat[threadIdx.x] = case_insensitive ? AsciiToLower(pb) : pb;
             s_wc[threadIdx.x] = (wc != nullptr) ? wc[seg_off + threadIdx.x] : 0u;
         }
         __syncthreads();
@@ -689,8 +718,14 @@ __global__ void ByteParallelHeadTailBucketizeKernel(
 
     TQEX_S2_GRID_STRIDE(pos, scan_limit) {
         // Stage 1: Coalesced Head+Tail prefilter (zero warp divergence on misses).
-        if (char_arr[pos + head_idx] != head_byte) continue;
-        if (head_idx != tail_idx && char_arr[pos + tail_idx] != tail_byte) continue;
+        const uint8_t hb = case_insensitive ? AsciiToLower(char_arr[pos + head_idx])
+                                            : char_arr[pos + head_idx];
+        if (hb != head_byte) continue;
+        if (head_idx != tail_idx) {
+            const uint8_t tb = case_insensitive ? AsciiToLower(char_arr[pos + tail_idx])
+                                                : char_arr[pos + tail_idx];
+            if (tb != tail_byte) continue;
+        }
 
         // Stage 2: Verify interior bytes (skipping already-verified head/tail positions).
         bool ok = true;
@@ -698,7 +733,9 @@ __global__ void ByteParallelHeadTailBucketizeKernel(
             for (uint32_t j = 0u; j < seg_len; ++j) {
                 if (j == head_idx || j == tail_idx) continue;
                 if (!has_wc || s_wc[j] == 0u) {
-                    if (char_arr[pos + j] != s_pat[j]) {
+                    const uint8_t cb = case_insensitive ? AsciiToLower(char_arr[pos + j])
+                                                        : char_arr[pos + j];
+                    if (cb != s_pat[j]) {
                         ok = false;
                         break;
                     }
@@ -708,7 +745,11 @@ __global__ void ByteParallelHeadTailBucketizeKernel(
             for (uint32_t j = 0u; j < seg_len; ++j) {
                 if (j == head_idx || j == tail_idx) continue;
                 if (!has_wc || wc[seg_off + j] == 0u) {
-                    if (char_arr[pos + j] != pat[seg_off + j]) {
+                    const uint8_t cb = case_insensitive ? AsciiToLower(char_arr[pos + j])
+                                                        : char_arr[pos + j];
+                    const uint8_t pb = case_insensitive ? AsciiToLower(pat[seg_off + j])
+                                                        : pat[seg_off + j];
+                    if (cb != pb) {
                         ok = false;
                         break;
                     }
@@ -845,7 +886,7 @@ __global__ void SubstringSpanPassKernel(const uint8_t *char_arr, const uint32_t 
 __global__ void HostExtractSpanPassKernel(const uint8_t *char_arr, const uint32_t *offsets,
                                           const uint32_t *lengths, const uint64_t *valid_bits,
                                           uint64_t row_count, TqexDelimitedCaptureSpec cap_spec,
-                                          uint8_t is_default_url, uint32_t *d_span_beg,
+                                          uint32_t *d_span_beg,
                                           uint32_t *d_span_len, uint32_t *dst_lengths,
                                           unsigned long long *d_total_bytes) {
     __shared__ uint64_t s_bytes[kBlockThreads];
@@ -861,7 +902,7 @@ __global__ void HostExtractSpanPassKernel(const uint8_t *char_arr, const uint32_
             uint32_t len = 0u;
             LoadRowSpan(offsets, lengths, r, beg, len);
             if (len > 0u) {
-                ExtractDelimitedCaptureSpanDev(char_arr, beg, beg + len, cap_spec, is_default_url,
+                ExtractDelimitedCaptureSpanDev(char_arr, beg, beg + len, cap_spec,
                                                out_beg, out_len);
                 local_bytes += static_cast<uint64_t>(out_len);
             } else {
@@ -990,6 +1031,7 @@ inline int32_t BuildDeviceLikeMeta(const TqexLikePatternDesc *pat, DeviceLikeMet
     meta.anchored_end = (pat->anchored_end != 0u) ? 1u : 0u;
     meta.negated = (pat->negated != 0u) ? 1u : 0u;
     meta.has_wildcard = (pat->wildcard_mask != nullptr) ? 1u : 0u;
+    meta.case_insensitive = (pat->case_insensitive != 0u) ? 1u : 0u;
 
     // Normalize boundary empty segments if caller passed split-on-'%' segments verbatim.
     if (pat->num_segments > 1u) {
@@ -1019,6 +1061,10 @@ inline int32_t BuildDeviceLikeMeta(const TqexLikePatternDesc *pat, DeviceLikeMet
         ComputeSegmentHeadTail(pat->pattern_bytes, pat->wildcard_mask, off, len,
                                meta.seg_head_idx[dst_idx], meta.seg_tail_idx[dst_idx],
                                meta.seg_head_byte[dst_idx], meta.seg_tail_byte[dst_idx], lit_cnt);
+        if (meta.case_insensitive != 0u) {
+            meta.seg_head_byte[dst_idx] = AsciiToLower(meta.seg_head_byte[dst_idx]);
+            meta.seg_tail_byte[dst_idx] = AsciiToLower(meta.seg_tail_byte[dst_idx]);
+        }
         if (lit_cnt > best_seg_lit_out ||
             (lit_cnt == best_seg_lit_out && lit_cnt > 0u && len > best_seg_len)) {
             best_seg_lit_out = lit_cnt;
@@ -1152,9 +1198,13 @@ int32_t DispatchCompareScalar(const TqexTcrColumnView *str_col, int32_t op_kind,
         if (urc != TQEX_STRING_OK) return urc;
     }
 
+    const uint8_t ci = ((op_kind == TQEX_STR_OP_PREFIX || op_kind == TQEX_STR_OP_SUFFIX) &&
+                        pat->case_insensitive != 0u)
+                           ? 1u
+                           : 0u;
     CompareScalarOpKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
         static_cast<const uint8_t *>(str_col->data), str_col->offsets, str_col->lengths,
-        str_col->valid_bits, rows, op_kind, d_pat, d_wc, pat_off, pat_len, pat->negated,
+        str_col->valid_bits, rows, op_kind, d_pat, d_wc, pat_off, pat_len, pat->negated, ci,
         static_cast<uint8_t *>(dst_out->data));
     if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
 
@@ -1182,9 +1232,14 @@ int32_t DispatchContainsSegment(const TqexTcrColumnView *str_col, const TqexLike
     uint8_t head_byte = 0u;
     uint8_t tail_byte = 0u;
     uint32_t lit_cnt = 0u;
+    const uint8_t ci = (pat->case_insensitive != 0u) ? 1u : 0u;
     if (seg_len > 0u) {
         ComputeSegmentHeadTail(pat->pattern_bytes, pat->wildcard_mask, seg_off, seg_len, head_idx,
                                tail_idx, head_byte, tail_byte, lit_cnt);
+        if (ci != 0u) {
+            head_byte = AsciiToLower(head_byte);
+            tail_byte = AsciiToLower(tail_byte);
+        }
     }
 
     size_t need = 0u;
@@ -1232,7 +1287,7 @@ int32_t DispatchContainsSegment(const TqexTcrColumnView *str_col, const TqexLike
                                                   stream>>>(
                 static_cast<const uint8_t *>(str_col->data), str_col->offsets, str_col->lengths,
                 str_col->valid_bits, rows, scan_bytes, d_pat, d_wc, seg_off, seg_len, head_idx,
-                tail_idx, head_byte, tail_byte, seg_len, dst_bool);
+                tail_idx, head_byte, tail_byte, seg_len, ci, dst_bool);
             if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
         }
         if (negated != 0u) {
@@ -1384,7 +1439,7 @@ int32_t DispatchLikeMultiPercent(const TqexTcrColumnView *str_col, const TqexLik
                 str_col->valid_bits, rows, scan_bytes, d_pat, d_wc, meta.seg_offsets[best_seg],
                 seg_len, meta.seg_head_idx[best_seg], meta.seg_tail_idx[best_seg],
                 meta.seg_head_byte[best_seg], meta.seg_tail_byte[best_seg], meta.min_total_len,
-                d_cand_flags);
+                meta.case_insensitive, d_cand_flags);
             if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
 
             size_t exec_temp = temp_alloc;
@@ -1500,18 +1555,11 @@ int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_ki
         return TQEX_STRING_ERR_INVALID_ARG;
     }
     TqexDelimitedCaptureSpec eff_spec{};
-    uint8_t is_default_url = 1u;
     if (op_kind == TQEX_STR_OP_HOST_EXTRACT) {
-        if (capture_spec != nullptr) {
-            if (!tqex_tl::IsValidDelimitedCaptureSpec(*capture_spec)) {
-                return TQEX_STRING_ERR_INVALID_ARG;
-            }
-            eff_spec = *capture_spec;
-            is_default_url = tqex_tl::IsDefaultUrlCaptureSpec(*capture_spec) ? 1u : 0u;
-        } else {
-            eff_spec = tqex_tl::MakeDefaultUrlCaptureSpec();
-            is_default_url = 1u;
+        if (capture_spec == nullptr || !tqex_tl::IsValidDelimitedCaptureSpec(*capture_spec)) {
+            return TQEX_STRING_ERR_INVALID_ARG;
         }
+        eff_spec = *capture_spec;
     }
     if (!dst_out->offsets) return TQEX_STRING_ERR_INVALID_ARG;
 
@@ -1590,7 +1638,7 @@ int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_ki
     } else {
         HostExtractSpanPassKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
             static_cast<const uint8_t *>(str_col->data), str_col->offsets, str_col->lengths,
-            str_col->valid_bits, rows, eff_spec, is_default_url, d_span_beg, d_span_len,
+            str_col->valid_bits, rows, eff_spec, d_span_beg, d_span_len,
             dst_out->lengths, d_total_bytes);
     }
     if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;

@@ -136,6 +136,10 @@ struct TcrExecNode {
     // SET_OP payload
     bool setop_all;
 
+    // Optimizer cardinality estimate (used to size grouped-agg hash tables without retries)
+    uint64_t estimated_cardinality;
+    bool has_estimated_cardinality;
+
     TcrExecNode()
         : kind(TcrExecNodeKind::EMPTY_RESULT),
           original_type(LogicalOperatorType::LOGICAL_EMPTY_RESULT),
@@ -152,7 +156,9 @@ struct TcrExecNode {
           offset_val(0),
           has_limit(false),
           has_offset(false),
-          setop_all(false) {}
+          setop_all(false),
+          estimated_cardinality(0ULL),
+          has_estimated_cardinality(false) {}
 };
 
 struct TcrExecutionStats {

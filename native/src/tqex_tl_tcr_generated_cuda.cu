@@ -481,8 +481,8 @@ extern "C" __global__ void __launch_bounds__(256, 1) tcr_fused_string_hash_batch
 }
 
 // --- TileLang TCR operator: tcr_fused_extract_host_and_len ---
-extern "C" __global__ void tcr_fused_extract_host_and_len_kernel(const uchar* __restrict__ Bytes, const uint* __restrict__ Ends, uint* __restrict__ OutKeyBegin, uint* __restrict__ OutKeyEnd, uint64_t* __restrict__ OutKeyHash, uint* __restrict__ OutLen, uint64_t* __restrict__ OutMinPfx, int B, int ByteLength, int DoHostExtract, int N);
-extern "C" __global__ void __launch_bounds__(256, 1) tcr_fused_extract_host_and_len_kernel(const uchar* __restrict__ Bytes, const uint* __restrict__ Ends, uint* __restrict__ OutKeyBegin, uint* __restrict__ OutKeyEnd, uint64_t* __restrict__ OutKeyHash, uint* __restrict__ OutLen, uint64_t* __restrict__ OutMinPfx, int B, int ByteLength, int DoHostExtract, int N) {
+extern "C" __global__ void tcr_fused_extract_host_and_len_kernel(const uchar* __restrict__ Bytes, const uchar* __restrict__ CapSpec, const uint* __restrict__ Ends, uint* __restrict__ OutKeyBegin, uint* __restrict__ OutKeyEnd, uint64_t* __restrict__ OutKeyHash, uint* __restrict__ OutLen, uint64_t* __restrict__ OutMinPfx, int B, int ByteLength, int DoHostExtract, int N);
+extern "C" __global__ void __launch_bounds__(256, 1) tcr_fused_extract_host_and_len_kernel(const uchar* __restrict__ Bytes, const uchar* __restrict__ CapSpec, const uint* __restrict__ Ends, uint* __restrict__ OutKeyBegin, uint* __restrict__ OutKeyEnd, uint64_t* __restrict__ OutKeyHash, uint* __restrict__ OutLen, uint64_t* __restrict__ OutMinPfx, int B, int ByteLength, int DoHostExtract, int N) {
   uint b0[1];
   uint b1[1];
   uint64_t span[1];
@@ -492,7 +492,7 @@ extern "C" __global__ void __launch_bounds__(256, 1) tcr_fused_extract_host_and_
     b0[0] = Ends[((((int64_t)((int)blockIdx.x)) * (int64_t)256) + ((int64_t)((int)threadIdx.x)))];
     b1[0] = Ends[(((((int64_t)((int)blockIdx.x)) * (int64_t)256) + ((int64_t)((int)threadIdx.x))) + (int64_t)1)];
     if (DoHostExtract != 0) {
-      span[0] = ExtractHostSpan((&(Bytes[0])), b0[0], b1[0]);
+      span[0] = ExtractDelimitedCaptureSpanRaw((&(Bytes[0])), b0[0], b1[0], (&(CapSpec[0])));
       k0[0] = ((uint)(span[0] >> (uint64_t)32));
       k1[0] = ((uint)(span[0] & (uint64_t)4294967295));
     } else {

@@ -609,8 +609,7 @@ namespace {
 idx_t FindOrAddStringTransform(
     NativePlan &plan, idx_t input_index, int32_t kind,
     const LogicalType &output_type, int32_t output_scalar_type,
-    const TqexDelimitedCaptureSpec *capture_spec = nullptr,
-    bool is_default_url_capture = false) {
+    const TqexDelimitedCaptureSpec *capture_spec = nullptr) {
     const bool has_capture = (capture_spec != nullptr);
     for (auto &transform : plan.string_transforms) {
         if (transform.input_index == input_index && transform.kind == kind &&
@@ -634,7 +633,6 @@ idx_t FindOrAddStringTransform(
     if (has_capture) {
         transform.has_capture_spec = true;
         transform.capture_spec = *capture_spec;
-        transform.is_default_url_capture = is_default_url_capture;
     }
     plan.string_transforms.push_back(std::move(transform));
     return plan.string_transforms.back().output_index;
@@ -754,12 +752,11 @@ bool TryLowerDelimitedCaptureTransform(
         error = "native delimited capture transform requires an anchored delimited-capture pattern and \\1 replacement";
         return false;
     }
-    const bool is_default_url = IsDefaultUrlCaptureSpec(capture_spec);
     output_index = FindOrAddStringTransform(
         plan, scan_index,
         TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT,
         LogicalType::VARCHAR, TQEX_BATCH_SCALAR_STRING,
-        &capture_spec, is_default_url);
+        &capture_spec);
     return true;
 }
 
@@ -1098,15 +1095,6 @@ bool TryLowerStringCaseKey(
         return false;
     }
 
-    const bool is_legacy_zero_empty_pair =
-        predicates.size() == 2 &&
-        predicates[0].input_index != predicates[1].input_index &&
-        predicates[0].op == 0 && predicates[0].cmp_val == 0 &&
-        predicates[1].op == 0 && predicates[1].cmp_val == 0 &&
-        IsSignedFixedWidthInteger(predicates[0].column_type) &&
-        IsSignedFixedWidthInteger(predicates[1].column_type) &&
-        else_literal.empty();
-
     auto case_spec = make_uniq<NativeStringCaseSpec>();
     case_spec->cond_left_input_index = predicates[0].input_index;
     case_spec->cond_right_input_index =
@@ -1114,75 +1102,7 @@ bool TryLowerStringCaseKey(
     case_spec->source_input_index = source_str_index;
     case_spec->predicates = std::move(predicates);
     case_spec->else_literal = else_literal;
-    case_spec->is_legacy_zero_empty_pair = is_legacy_zero_empty_pair;
-
-    if (is_legacy_zero_empty_pair) {
-        const idx_t first_condition_index = case_spec->cond_left_input_index;
-        const idx_t second_condition_index = case_spec->cond_right_input_index;
-        const auto instruction_offset =
-            expression_plan.expression_instructions.size();
-        const auto find_or_add_input = [&](idx_t scan_index) -> idx_t {
-            for (idx_t index = 0;
-                 index < expression_plan.expression_input_indices.size();
-                 ++index) {
-                if (expression_plan.expression_input_indices[index] ==
-                    scan_index) {
-                    return index;
-                }
-            }
-            expression_plan.expression_input_indices.push_back(scan_index);
-            const auto scalar_type =
-                NativeScanColumnType(get, scan_index).id() ==
-                        LogicalTypeId::BIGINT
-                    ? TQEX_BATCH_SCALAR_INT64
-                    : TQEX_BATCH_SCALAR_INT32;
-            expression_plan.expression_input_scalar_types.push_back(
-                scalar_type);
-            return expression_plan.expression_input_indices.size() - 1;
-        };
-        const auto append_zero_comparison = [&](idx_t scan_index) {
-            tqex_expression_instruction column {};
-            column.opcode = TQEX_EXPRESSION_OPCODE_COLUMN;
-            column.result_type =
-                NativeScanColumnType(get, scan_index).id() ==
-                        LogicalTypeId::BIGINT
-                    ? TQEX_EXPRESSION_SCALAR_INT64
-                    : TQEX_EXPRESSION_SCALAR_INT32;
-            column.input_index = NumericCast<int32_t>(
-                find_or_add_input(scan_index));
-            expression_plan.expression_instructions.push_back(column);
-            tqex_expression_instruction zero {};
-            zero.opcode = TQEX_EXPRESSION_OPCODE_CONSTANT;
-            zero.result_type = column.result_type;
-            zero.int64_value = 0;
-            expression_plan.expression_instructions.push_back(zero);
-            tqex_expression_instruction equals {};
-            equals.opcode = TQEX_EXPRESSION_OPCODE_EQUAL;
-            equals.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
-            expression_plan.expression_instructions.push_back(equals);
-        };
-        append_zero_comparison(first_condition_index);
-        append_zero_comparison(second_condition_index);
-        tqex_expression_instruction conjunction_instruction {};
-        conjunction_instruction.opcode = TQEX_EXPRESSION_OPCODE_AND;
-        conjunction_instruction.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
-        expression_plan.expression_instructions.push_back(
-            conjunction_instruction);
-        tqex_expression_output_spec condition_output {};
-        condition_output.instruction_offset =
-            NumericCast<int64_t>(instruction_offset);
-        condition_output.instruction_count = NumericCast<int64_t>(
-            expression_plan.expression_instructions.size() -
-            instruction_offset);
-        condition_output.result_type = TQEX_EXPRESSION_SCALAR_BOOL;
-        expression_plan.expression_outputs.push_back(condition_output);
-        case_spec->condition_output_index =
-            expression_plan.runtime_input_count++;
-        expression_plan.expression_output_indices.push_back(
-            case_spec->condition_output_index);
-    } else {
-        case_spec->condition_output_index = DConstants::INVALID_INDEX;
-    }
+    case_spec->condition_output_index = DConstants::INVALID_INDEX;
     case_spec->output_index = expression_plan.runtime_input_count++;
     key_spec.runtime_source_index = case_spec->output_index;
     key_spec.logical_type = LogicalType::VARCHAR;

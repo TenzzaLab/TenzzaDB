@@ -1372,6 +1372,382 @@ bool BuildSubtreeBaseSpec(ClientContext &ctx, LogicalAggregate &agg, uint64_t mi
     return true;
 }
 
+uint64_t SubtreeKeyTransformUpperBound(const SubtreeMultiAggKeyOutput &k) {
+    switch (k.gpu_key.transform) {
+    case MA_KEY_COND_NE:
+    case MA_KEY_COND_EQ:
+    case MA_KEY_COND_GT:
+    case MA_KEY_COND_GE:
+    case MA_KEY_COND_LT:
+    case MA_KEY_COND_LE:
+        return 3ULL;
+    case MA_KEY_TS_HOUR:
+        return 25ULL;
+    case MA_KEY_TS_MINUTE:
+        return 61ULL;
+    case MA_KEY_DATE_DAY:
+        return 32ULL;
+    case MA_KEY_DATE_MONTH:
+        return 13ULL;
+    case MA_KEY_DATE_YEAR:
+        return 4096ULL;
+    case MA_KEY_IDENTITY:
+        switch (k.col_type.id()) {
+        case LogicalTypeId::TINYINT:
+        case LogicalTypeId::UTINYINT:
+            return 257ULL;
+        case LogicalTypeId::SMALLINT:
+        case LogicalTypeId::USMALLINT:
+        case LogicalTypeId::DATE:
+            return 65537ULL;
+        default:
+            return 0ULL;
+        }
+    default:
+        return 0ULL;
+    }
+}
+
+bool TzdbChunkCanMatchMultiAggFilter(const TzdbChunkDesc &cd, const TqexGpuMultiAggFilter &f) {
+    const TzdbRgZoneMap &zm = cd.zone_map;
+    if (cd.row_count == 0u) {
+        return false;
+    }
+    if (f.pred_op == MA_PRED_IS_NULL) {
+        return zm.null_count > 0ULL || cd.validity_mode == TZDB_VAL_ALL_NULL;
+    }
+    if (cd.validity_mode == TZDB_VAL_ALL_NULL || zm.null_count >= cd.row_count) {
+        return false;
+    }
+    if (f.pred_op == MA_PRED_IS_NOT_NULL) {
+        return true;
+    }
+    if (!zm.has_min_max || zm.is_floating) {
+        return true;
+    }
+    if (!zm.is_unsigned) {
+        const int64_t c = f.val;
+        if (f.pred_op == MA_PRED_EQ) {
+            if (c < zm.min_i64 || c > zm.max_i64) return false;
+            if (!tzdb_bloom64_may_contain_hash(zm.bloom64, tzdb_mix64(static_cast<uint64_t>(c)))) {
+                return false;
+            }
+        } else if (f.pred_op == MA_PRED_NE) {
+            if (zm.min_i64 == c && zm.max_i64 == c) return false;
+        } else if (f.pred_op == MA_PRED_LT) {
+            if (zm.min_i64 >= c) return false;
+        } else if (f.pred_op == MA_PRED_LE) {
+            if (zm.min_i64 > c) return false;
+        } else if (f.pred_op == MA_PRED_GT) {
+            if (zm.max_i64 <= c) return false;
+        } else if (f.pred_op == MA_PRED_GE) {
+            if (zm.max_i64 < c) return false;
+        }
+    } else if (f.val >= 0LL) {
+        uint64_t min_u = 0ULL;
+        uint64_t max_u = 0ULL;
+        std::memcpy(&min_u, &zm.min_i64, 8u);
+        std::memcpy(&max_u, &zm.max_i64, 8u);
+        const uint64_t u = static_cast<uint64_t>(f.val);
+        if (f.pred_op == MA_PRED_EQ) {
+            if (u < min_u || u > max_u) return false;
+            if (!tzdb_bloom64_may_contain_hash(zm.bloom64, tzdb_mix64(u))) return false;
+        } else if (f.pred_op == MA_PRED_NE) {
+            if (min_u == u && max_u == u) return false;
+        } else if (f.pred_op == MA_PRED_LT) {
+            if (min_u >= u) return false;
+        } else if (f.pred_op == MA_PRED_LE) {
+            if (min_u > u) return false;
+        } else if (f.pred_op == MA_PRED_GT) {
+            if (max_u <= u) return false;
+        } else if (f.pred_op == MA_PRED_GE) {
+            if (max_u < u) return false;
+        }
+    }
+    return true;
+}
+
+bool TryGetDuckNumericSpan(const BaseStatistics &stats, const LogicalType &lt, uint64_t &out_span) {
+    if (stats.GetStatsType() != StatisticsType::NUMERIC_STATS ||
+        !NumericStats::HasMinMax(stats)) {
+        return false;
+    }
+    switch (lt.id()) {
+    case LogicalTypeId::TINYINT: {
+        const int64_t lo = NumericStats::GetMin<int8_t>(stats);
+        const int64_t hi = NumericStats::GetMax<int8_t>(stats);
+        if (hi < lo) return false;
+        out_span = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
+        return true;
+    }
+    case LogicalTypeId::SMALLINT: {
+        const int64_t lo = NumericStats::GetMin<int16_t>(stats);
+        const int64_t hi = NumericStats::GetMax<int16_t>(stats);
+        if (hi < lo) return false;
+        out_span = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
+        return true;
+    }
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::DATE: {
+        const int64_t lo = NumericStats::GetMin<int32_t>(stats);
+        const int64_t hi = NumericStats::GetMax<int32_t>(stats);
+        if (hi < lo) return false;
+        out_span = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
+        return true;
+    }
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::TIMESTAMP:
+    case LogicalTypeId::TIMESTAMP_TZ: {
+        const int64_t lo = NumericStats::GetMin<int64_t>(stats);
+        const int64_t hi = NumericStats::GetMax<int64_t>(stats);
+        if (hi < lo) return false;
+        out_span = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
+        return true;
+    }
+    case LogicalTypeId::UTINYINT: {
+        const uint64_t lo = NumericStats::GetMin<uint8_t>(stats);
+        const uint64_t hi = NumericStats::GetMax<uint8_t>(stats);
+        if (hi < lo) return false;
+        out_span = hi - lo;
+        return true;
+    }
+    case LogicalTypeId::USMALLINT: {
+        const uint64_t lo = NumericStats::GetMin<uint16_t>(stats);
+        const uint64_t hi = NumericStats::GetMax<uint16_t>(stats);
+        if (hi < lo) return false;
+        out_span = hi - lo;
+        return true;
+    }
+    case LogicalTypeId::UINTEGER: {
+        const uint64_t lo = NumericStats::GetMin<uint32_t>(stats);
+        const uint64_t hi = NumericStats::GetMax<uint32_t>(stats);
+        if (hi < lo) return false;
+        out_span = hi - lo;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
+// Strict cardinality guard preventing GPU `max_out` overflow on high-cardinality grouped
+// aggregates (e.g. near-unique 64-bit keys or > 16M estimated output groups).
+bool ExceedsSubtreeMultiAggSafeCardinality(ClientContext &ctx, const LogicalAggregate &agg,
+                                           DuckTableEntry &dt,
+                                           const FragmentSubtreeMultiAggSpec &spec) {
+    static const uint64_t kMaxSafeGroups = 16000000ULL;
+    if (spec.keys.empty() || spec.expected_row_count <= kMaxSafeGroups) {
+        return false;
+    }
+
+    std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt);
+
+    // 1. Check `.tzdb` ZoneMap filter pruning to bound surviving input rows.
+    uint64_t surviving_rows = spec.expected_row_count;
+    if (tz && !spec.filters.empty()) {
+        uint64_t kept = 0ULL;
+        const uint32_t num_rgs = tz->rg_count();
+        for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
+            bool keep = true;
+            for (size_t fi = 0; fi < spec.filters.size(); ++fi) {
+                const uint32_t cid = spec.filters[fi].col_id;
+                if (cid >= tz->num_cols()) {
+                    continue;
+                }
+                if (!TzdbChunkCanMatchMultiAggFilter(tz->chunk(cid, rg), spec.filters[fi])) {
+                    keep = false;
+                    break;
+                }
+            }
+            if (keep) {
+                kept += tz->row_count(rg);
+            }
+        }
+        surviving_rows = kept;
+        if (surviving_rows <= kMaxSafeGroups) {
+            return false;
+        }
+    }
+
+    bool has_selective_filter = (surviving_rows <= spec.expected_row_count / 4ULL);
+    if (!has_selective_filter) {
+        for (size_t fi = 0; fi < spec.filters.size(); ++fi) {
+            if (spec.filters[fi].pred_op == MA_PRED_EQ) {
+                has_selective_filter = true;
+                break;
+            }
+        }
+    }
+
+    // 2. Inspect each group key's proven domain bound & distinct-count heuristics.
+    bool all_keys_strict_bounded = true;
+    uint64_t strict_domain_prod = 1ULL;
+
+    for (size_t k = 0; k < spec.keys.size(); ++k) {
+        const SubtreeMultiAggKeyOutput &ks = spec.keys[k];
+        uint64_t strict_bound = SubtreeKeyTransformUpperBound(ks);
+
+        if (strict_bound == 0ULL) {
+            const uint32_t col_oid = ks.gpu_key.col_id;
+            if (tz && col_oid < tz->num_cols()) {
+                const uint32_t num_rgs = tz->rg_count();
+                bool all_have_minmax = true;
+                bool all_have_distinct = true;
+                bool any_rg_near_unique = false;
+                bool is_unsigned_zm = false;
+                bool saw_valid_rg = false;
+                int64_t min_i64 = std::numeric_limits<int64_t>::max();
+                int64_t max_i64 = std::numeric_limits<int64_t>::min();
+                uint64_t min_u64 = std::numeric_limits<uint64_t>::max();
+                uint64_t max_u64 = 0ULL;
+                uint64_t max_rg_distinct = 0ULL;
+                uint64_t sum_rg_distinct = 0ULL;
+
+                for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
+                    const TzdbChunkDesc &cd = tz->chunk(col_oid, rg);
+                    if (cd.row_count == 0u || cd.validity_mode == TZDB_VAL_ALL_NULL ||
+                        cd.zone_map.null_count >= cd.row_count) {
+                        continue;
+                    }
+                    saw_valid_rg = true;
+                    const TzdbRgZoneMap &zm = cd.zone_map;
+                    if (zm.distinct_count > 0ULL) {
+                        if (zm.distinct_count > max_rg_distinct) {
+                            max_rg_distinct = zm.distinct_count;
+                        }
+                        if (sum_rg_distinct <=
+                            std::numeric_limits<uint64_t>::max() - zm.distinct_count) {
+                            sum_rg_distinct += zm.distinct_count;
+                        } else {
+                            sum_rg_distinct = std::numeric_limits<uint64_t>::max();
+                        }
+                        if (cd.row_count >= 1024u && zm.distinct_count * 4ULL > cd.row_count) {
+                            any_rg_near_unique = true;
+                        }
+                    } else {
+                        all_have_distinct = false;
+                    }
+
+                    if (zm.has_min_max && !zm.is_floating) {
+                        if (zm.is_unsigned) {
+                            is_unsigned_zm = true;
+                            uint64_t lo = 0ULL;
+                            uint64_t hi = 0ULL;
+                            std::memcpy(&lo, &zm.min_i64, 8u);
+                            std::memcpy(&hi, &zm.max_i64, 8u);
+                            if (lo < min_u64) min_u64 = lo;
+                            if (hi > max_u64) max_u64 = hi;
+                        } else {
+                            if (zm.min_i64 < min_i64) min_i64 = zm.min_i64;
+                            if (zm.max_i64 > max_i64) max_i64 = zm.max_i64;
+                        }
+                    } else {
+                        all_have_minmax = false;
+                    }
+                }
+
+                if (!saw_valid_rg) {
+                    strict_bound = 1ULL;
+                } else {
+                    if (all_have_minmax) {
+                        uint64_t span = std::numeric_limits<uint64_t>::max();
+                        if (is_unsigned_zm && max_u64 >= min_u64) {
+                            span = max_u64 - min_u64;
+                        } else if (!is_unsigned_zm && max_i64 >= min_i64) {
+                            span = static_cast<uint64_t>(max_i64) - static_cast<uint64_t>(min_i64);
+                        }
+                        if (span < kMaxSafeGroups) {
+                            strict_bound = span + 2ULL;
+                        }
+                    }
+                    if (all_have_distinct && sum_rg_distinct < kMaxSafeGroups) {
+                        const uint64_t db = sum_rg_distinct + 1ULL;
+                        if (strict_bound == 0ULL || db < strict_bound) {
+                            strict_bound = db;
+                        }
+                    }
+
+                    if (strict_bound == 0ULL && !has_selective_filter) {
+                        if (all_have_distinct) {
+                            if ((sum_rg_distinct > kMaxSafeGroups && max_rg_distinct > 16384ULL) ||
+                                (any_rg_near_unique && sum_rg_distinct > kMaxSafeGroups / 2ULL)) {
+                                return true;
+                            }
+                        } else {
+                            // Column exceeded `.tzdb` per-RG dictionary threshold (high cardinality).
+                            const LogicalTypeId tid = ks.col_type.id();
+                            if (tid == LogicalTypeId::BIGINT) {
+                                return true;
+                            }
+                            if (tid == LogicalTypeId::TIMESTAMP ||
+                                tid == LogicalTypeId::TIMESTAMP_TZ) {
+                                if (!all_have_minmax || max_i64 < min_i64) {
+                                    return true;
+                                }
+                                const uint64_t span_us =
+                                    static_cast<uint64_t>(max_i64) - static_cast<uint64_t>(min_i64);
+                                if (span_us / 1000000ULL > kMaxSafeGroups) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (!tz) {
+                // Native DuckDB storage statistics (min/max span + HyperLogLog distinct_count).
+                for (auto &col : dt.GetColumns().Logical()) {
+                    if (static_cast<uint32_t>(col.StorageOid()) == col_oid) {
+                        auto stats = dt.GetStatistics(
+                            ctx, static_cast<column_t>(col.Logical().index));
+                        if (stats) {
+                            uint64_t span = 0ULL;
+                            if (TryGetDuckNumericSpan(*stats, ks.col_type, span) &&
+                                span < kMaxSafeGroups) {
+                                strict_bound = span + 2ULL;
+                            }
+                            const uint64_t dist = static_cast<uint64_t>(stats->GetDistinctCount());
+                            if (strict_bound == 0ULL && !has_selective_filter && dist > 0ULL) {
+                                if (dist > kMaxSafeGroups ||
+                                    dist > spec.expected_row_count / 4ULL) {
+                                    return true;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (strict_bound == 0ULL) {
+            all_keys_strict_bounded = false;
+        } else if (all_keys_strict_bounded) {
+            if (strict_bound > kMaxSafeGroups ||
+                strict_domain_prod > kMaxSafeGroups / strict_bound) {
+                strict_domain_prod = kMaxSafeGroups + 1ULL;
+            } else {
+                strict_domain_prod *= strict_bound;
+            }
+        }
+    }
+
+    if (all_keys_strict_bounded && strict_domain_prod <= kMaxSafeGroups) {
+        return false;
+    }
+
+    // Multi-key GROUP BY with any unbounded high-cardinality key and no selective filter.
+    if (!has_selective_filter && spec.keys.size() >= 2u && !all_keys_strict_bounded) {
+        return true;
+    }
+
+    // DuckDB's estimated group cardinality exceeds safe GPU max_out threshold.
+    if (agg.has_estimated_cardinality && agg.estimated_cardinality > kMaxSafeGroups) {
+        return true;
+    }
+
+    return false;
+}
+
 bool TryMatchMultiAggSubtree(ClientContext &ctx, LogicalOperator &op, uint64_t min_rows,
                              shared_ptr<const FragmentSubtreeMultiAggSpec> &spec_out,
                              vector<ColumnBinding> &bindings_out,
@@ -1388,6 +1764,10 @@ bool TryMatchMultiAggSubtree(ClientContext &ctx, LogicalOperator &op, uint64_t m
     const LogicalGet *get_ptr = nullptr;
     DuckTableEntry *table_ptr = nullptr;
     if (!BuildSubtreeBaseSpec(ctx, agg, min_rows, layers, get_ptr, table_ptr, *spec)) {
+        return false;
+    }
+
+    if (table_ptr && ExceedsSubtreeMultiAggSafeCardinality(ctx, agg, *table_ptr, *spec)) {
         return false;
     }
 

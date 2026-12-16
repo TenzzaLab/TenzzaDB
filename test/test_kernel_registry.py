@@ -395,19 +395,24 @@ def test_gpu_physical_variant_telemetry_and_forced_override(tmp_path, monkeypatc
             "agg.a0_tree_rle",
         ),
         (
-            "SELECT region_id, COUNT(*) AS cnt FROM metrics GROUP BY region_id ORDER BY cnt DESC LIMIT 5",
+            "SELECT region_id, COUNT(*) AS cnt FROM metrics GROUP BY region_id",
             "grouped_fixed_count_topn",
             "agg.a1_smem_direct",
         ),
         (
+            "SELECT region_id, COUNT(*) AS cnt FROM metrics GROUP BY region_id ORDER BY cnt DESC LIMIT 5",
+            "grouped_agg_bloom_topk",
+            "agg.a7_bloom_topk",
+        ),
+        (
             "SELECT COUNT(*) FROM metrics WHERE label LIKE '%alpha%'",
-            "filtered_string_contains_count",
-            "str.s1_compressed",
+            "ungrouped_fixed_aggregate",
+            "agg.a0_tree_rle",
         ),
         (
             "SELECT amount FROM metrics WHERE row_id = 42",
-            "point_select_fixed",
-            "scan.compressed_fixed",
+            "tcr_expression_get",
+            "expr.e3_bytecode_vm",
         ),
         (
             "SELECT MIN(amount), MAX(amount) FROM metrics",

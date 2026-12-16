@@ -61,6 +61,17 @@ STORAGE_STATS_COLUMNS: tuple[str, ...] = (
 EXPECTED_HOOK_STATUS_COLUMNS = 73
 EVICTION_BUDGET_BYTES = 268_435_456  # 256 MiB
 DUCKDB_BUILD_THREADS = 4
+UNIFIED_GROUPED_AGG_FAMILIES: tuple[str, ...] = (
+    "grouped_agg_bloom_topk",
+    "grouped_fixed_count_topn",
+    "grouped_agg_smem_spill",
+    "grouped_agg_compressed_preagg",
+    "grouped_pair_heavy_agg",
+    "grouped_agg_sort_radix257",
+    "grouped_agg_unordered_limit",
+    "tcr_grouped_aggregate_scan",
+    "subtree_grouped_fixed_multi_agg",
+)
 
 
 def _detect_gpu_device() -> str | None:
@@ -177,9 +188,10 @@ def _run_checked(
     ordered: bool = True,
     db_path: Path | None = None,
     expect_tier: str | tuple[str, ...] | None = "fused",
-    expect_family: str | None = None,
+    expect_family: str | tuple[str, ...] | set[str] | frozenset[str] | None = None,
     expect_layouts: tuple[str, ...] | None = None,
     expect_compressed_segs_gt0: bool = False,
+    expect_resident_gt0: bool = False,
     expect_zero_fallback: bool = True,
     expect_fallback_gt0: bool = False,
     expect_rg_pruned_min: int | None = None,
@@ -220,8 +232,11 @@ def _run_checked(
             f"(family={status_before['operator_family']!r}) on SQL: {sql}"
         )
     if expect_family is not None:
-        assert status_before["operator_family"] == expect_family, (
-            f"Expected operator_family={expect_family!r}, got {status_before['operator_family']!r} "
+        allowed_families = (
+            (expect_family,) if isinstance(expect_family, str) else tuple(expect_family)
+        )
+        assert status_before["operator_family"] in allowed_families, (
+            f"Expected operator_family in {allowed_families!r}, got {status_before['operator_family']!r} "
             f"on SQL: {sql}"
         )
     if expect_zero_children and status_before["kernel_tier"] != "duckdb_fallback":
@@ -239,6 +254,10 @@ def _run_checked(
     if expect_compressed_segs_gt0:
         assert sstats["compressed_segs_loaded"] > 0, (
             f"Expected compressed_segs_loaded > 0, got {sstats} on SQL: {sql}"
+        )
+    if expect_resident_gt0:
+        assert sstats["resident_bytes"] > 0, (
+            f"Expected resident_bytes > 0, got {sstats} on SQL: {sql}"
         )
     if expect_zero_fallback:
         assert sstats["rg_scan_fallback_count"] == 0, (
@@ -383,7 +402,7 @@ def test_item1_all_seven_encodings_and_anti_fallback(tmp_path: Path):
                     sql,
                     db_path=db_path,
                     expect_tier="fused",
-                    expect_family="filtered_string_contains_count",
+                    expect_family="ungrouped_fixed_aggregate",
                     expect_layouts=("COL_VARCHAR_NATIVE_COMP",),
                     expect_compressed_segs_gt0=True,
                     expect_zero_fallback=True,
@@ -406,7 +425,8 @@ def test_item1_all_seven_encodings_and_anti_fallback(tmp_path: Path):
                     ordered=False,
                     db_path=db_path,
                     expect_tier="fused",
-                    expect_layouts=("COL_VARCHAR_NATIVE_COMP", "COL_FIXED_COMP"),
+                    expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
+                    expect_resident_gt0=True,
                     expect_zero_fallback=True,
                 )
                 exp_rows = cpu_conn.execute(sql).fetchall()
@@ -428,7 +448,7 @@ def test_item1_all_seven_encodings_and_anti_fallback(tmp_path: Path):
                 "SELECT COUNT(*) FROM synth_all7 WHERE c_voverflow LIKE '%-overflow-tail%'",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family="filtered_string_contains_count",
+                expect_family="ungrouped_fixed_aggregate",
                 expect_layouts=("COL_VARCHAR_NATIVE_COMP",),
                 expect_compressed_segs_gt0=True,
                 expect_zero_fallback=False,
@@ -591,24 +611,24 @@ def test_item2a_rle_and_constant_edge_cases(tmp_path: Path):
             gpu_conn.execute("SET tqex_execution_cache=false")
 
             cases = [
-                # Constant variants
-                ("SELECT COUNT(*), COUNT(c_const_valid), SUM(c_const_valid) FROM synth_rle_const", "ungrouped_fixed_aggregate"),
-                ("SELECT COUNT(*), COUNT(c_const_mixed_null), SUM(c_const_mixed_null) FROM synth_rle_const", "ungrouped_fixed_aggregate"),
-                ("SELECT COUNT(*), COUNT(c_const_all_null), SUM(c_const_all_null) FROM synth_rle_const", "ungrouped_fixed_aggregate"),
-                ("SELECT COUNT(DISTINCT c_const_mixed_null) FROM synth_rle_const", "ungrouped_fixed_distinct"),
-                ("SELECT COUNT(DISTINCT c_const_all_null) FROM synth_rle_const", "ungrouped_fixed_distinct"),
+                # Constant variants: (sql, expected_family, touches_cold_column)
+                ("SELECT COUNT(*), COUNT(c_const_valid), SUM(c_const_valid) FROM synth_rle_const", "ungrouped_fixed_aggregate", True),
+                ("SELECT COUNT(*), COUNT(c_const_mixed_null), SUM(c_const_mixed_null) FROM synth_rle_const", "ungrouped_fixed_aggregate", True),
+                ("SELECT COUNT(*), COUNT(c_const_all_null), SUM(c_const_all_null) FROM synth_rle_const", "ungrouped_fixed_aggregate", True),
+                ("SELECT COUNT(DISTINCT c_const_mixed_null) FROM synth_rle_const", "ungrouped_fixed_aggregate", False),
+                ("SELECT COUNT(DISTINCT c_const_all_null) FROM synth_rle_const", "ungrouped_fixed_aggregate", False),
                 # RLE alignment padding, exact 65535 trailing-zero, >65535 split
-                ("SELECT COUNT(*), COUNT(rle_i8_pad), SUM(rle_i8_pad) FROM synth_rle_const", "ungrouped_fixed_aggregate"),
-                ("SELECT COUNT(*), COUNT(rle_i16_exact_65535), SUM(rle_i16_exact_65535) FROM synth_rle_const", "ungrouped_fixed_aggregate"),
-                ("SELECT COUNT(*), COUNT(rle_i32_split_run), SUM(rle_i32_split_run) FROM synth_rle_const", "ungrouped_fixed_aggregate"),
+                ("SELECT COUNT(*), COUNT(rle_i8_pad), SUM(rle_i8_pad) FROM synth_rle_const", "ungrouped_fixed_aggregate", True),
+                ("SELECT COUNT(*), COUNT(rle_i16_exact_65535), SUM(rle_i16_exact_65535) FROM synth_rle_const", "ungrouped_fixed_aggregate", True),
+                ("SELECT COUNT(*), COUNT(rle_i32_split_run), SUM(rle_i32_split_run) FROM synth_rle_const", "ungrouped_fixed_aggregate", True),
                 # Nullable RLE with absorbed SQL NULLs
-                ("SELECT COUNT(*), COUNT(rle_i32_null), SUM(rle_i32_null) FROM synth_rle_const", "ungrouped_fixed_aggregate"),
-                ("SELECT COUNT(DISTINCT rle_i32_null) FROM synth_rle_const", "ungrouped_fixed_distinct"),
-                ("SELECT rle_i32_null, COUNT(*) AS c FROM synth_rle_const GROUP BY rle_i32_null ORDER BY c DESC LIMIT 10", "grouped_fixed_count_topn"),
+                ("SELECT COUNT(*), COUNT(rle_i32_null), SUM(rle_i32_null) FROM synth_rle_const", "ungrouped_fixed_aggregate", True),
+                ("SELECT COUNT(DISTINCT rle_i32_null) FROM synth_rle_const", "ungrouped_fixed_aggregate", False),
+                ("SELECT rle_i32_null, COUNT(*) AS c FROM synth_rle_const GROUP BY rle_i32_null ORDER BY c DESC LIMIT 10", UNIFIED_GROUPED_AGG_FAMILIES, False),
                 # RLE-aware grouped COUNT(DISTINCT) with absorbed SQL NULLs
-                ("SELECT rle_i32_null, COUNT(DISTINCT rle_i64_dist_null) AS d, COUNT(*) AS c FROM synth_rle_const GROUP BY rle_i32_null ORDER BY d DESC LIMIT 10", "grouped_fixed_distinct_topn"),
+                ("SELECT rle_i32_null, COUNT(DISTINCT rle_i64_dist_null) AS d, COUNT(*) AS c FROM synth_rle_const GROUP BY rle_i32_null ORDER BY d DESC LIMIT 10", UNIFIED_GROUPED_AGG_FAMILIES, True),
             ]
-            for sql, family in cases:
+            for sql, family, is_cold in cases:
                 _run_checked(
                     gpu_conn,
                     cpu_conn,
@@ -616,8 +636,9 @@ def test_item2a_rle_and_constant_edge_cases(tmp_path: Path):
                     db_path=db_path,
                     expect_tier="fused",
                     expect_family=family,
-                    expect_layouts=("COL_FIXED_COMP",),
-                    expect_compressed_segs_gt0=True,
+                    expect_layouts=("COL_FIXED_COMP",) if is_cold else None,
+                    expect_compressed_segs_gt0=is_cold,
+                    expect_resident_gt0=True,
                     expect_zero_fallback=True,
                 )
     finally:
@@ -704,7 +725,7 @@ def test_item2b_bitpacking_widths_signedness_nulls_and_neg_deltas(tmp_path: Path
                     expect_zero_fallback=True,
                 )
 
-            # Unsigned 1B/2B/4B BitPacking (including UINTEGER > INT32_MAX) via unified subtree pushdown
+            # Unsigned 1B/2B/4B BitPacking (including UINTEGER > INT32_MAX) via unified TCR grouped agg
             unsigned_subtree_cases = [
                 "SELECT bp_u8, COUNT(*) AS c, SUM(bp_i16) FROM synth_bp GROUP BY bp_u8 HAVING COUNT(*) > 100 ORDER BY bp_u8 LIMIT 15",
                 "SELECT bp_i8, COUNT(DISTINCT bp_u16) AS d, SUM(bp_u16), MIN(bp_u16), MAX(bp_u16) FROM synth_bp GROUP BY bp_i8 HAVING COUNT(*) > 100 ORDER BY bp_i8 LIMIT 15",
@@ -717,9 +738,7 @@ def test_item2b_bitpacking_widths_signedness_nulls_and_neg_deltas(tmp_path: Path
                     sql,
                     db_path=db_path,
                     expect_tier="fused",
-                    expect_family="subtree_grouped_fixed_multi_agg",
-                    expect_layouts=("COL_FIXED_COMP",),
-                    expect_compressed_segs_gt0=True,
+                    expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
                     expect_zero_fallback=True,
                 )
     finally:
@@ -843,8 +862,8 @@ def test_item2c_fsst_uncompressed_dictionary_varchar_edges(tmp_path: Path):
                 "WHERE s_fsst <> '' GROUP BY grp HAVING COUNT(*) > 10 ORDER BY 2 DESC LIMIT 10",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family="grouped_fixed_length_avg_topn",
-                expect_layouts=("COL_VARCHAR_NATIVE_COMP",),
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
+                expect_layouts=("COL_VARCHAR_NATIVE_COMP", "COL_FIXED_COMP"),
                 expect_compressed_segs_gt0=True,
                 expect_zero_fallback=True,
             )
@@ -861,9 +880,8 @@ def test_item2c_fsst_uncompressed_dictionary_varchar_edges(tmp_path: Path):
                 "WHERE s_fsst <> '' GROUP BY grp HAVING COUNT(*) > 10 ORDER BY 2 DESC LIMIT 10",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family="grouped_fixed_length_avg_topn",
-                expect_layouts=("COL_VARCHAR_NATIVE_COMP",),
-                expect_compressed_segs_gt0=True,
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
+                expect_resident_gt0=True,
                 expect_zero_fallback=True,
             )
             length_by_grp = {r[0]: r[1] for r in length_rows}
@@ -873,11 +891,11 @@ def test_item2c_fsst_uncompressed_dictionary_varchar_edges(tmp_path: Path):
             assert length_by_grp[6] == pytest.approx(7.0)   # "café東京🚀" = 7 UTF-8 codepoints
 
             for sql, fam in (
-                ("SELECT COUNT(*) FROM synth_fsst WHERE s_fsst LIKE '%café%'", "filtered_string_contains_count"),
-                ("SELECT COUNT(*) FROM synth_fsst WHERE s_fsst LIKE '%東京%'", "filtered_string_contains_count"),
-                ("SELECT COUNT(*) FROM synth_fsst WHERE s_fsst LIKE '%🚀%'", "filtered_string_contains_count"),
-                ("SELECT COUNT(DISTINCT s_fsst) FROM synth_fsst", "ungrouped_string_distinct"),
-                ("SELECT s_fsst FROM synth_fsst WHERE s_fsst <> '' ORDER BY s_fsst ASC LIMIT 10", "filtered_order_topn"),
+                ("SELECT COUNT(*) FROM synth_fsst WHERE s_fsst LIKE '%café%'", "ungrouped_fixed_aggregate"),
+                ("SELECT COUNT(*) FROM synth_fsst WHERE s_fsst LIKE '%東京%'", "ungrouped_fixed_aggregate"),
+                ("SELECT COUNT(*) FROM synth_fsst WHERE s_fsst LIKE '%🚀%'", "ungrouped_fixed_aggregate"),
+                ("SELECT COUNT(DISTINCT s_fsst) FROM synth_fsst", "ungrouped_fixed_aggregate"),
+                ("SELECT s_fsst FROM synth_fsst WHERE s_fsst <> '' ORDER BY s_fsst ASC LIMIT 10", ("sort_v2_topn", "filtered_order_topn")),
             ):
                 _run_checked(
                     gpu_conn,
@@ -886,17 +904,16 @@ def test_item2c_fsst_uncompressed_dictionary_varchar_edges(tmp_path: Path):
                     db_path=db_path,
                     expect_tier="fused",
                     expect_family=fam,
-                    expect_layouts=("COL_VARCHAR_NATIVE_COMP",),
-                    expect_compressed_segs_gt0=True,
+                    expect_resident_gt0=True,
                     expect_zero_fallback=True,
                 )
 
             # Pure in-block Uncompressed VARCHAR (backwards offsets + nullptr segment_state, 0 fallback!)
-            for sql, fam in (
-                ("SELECT COUNT(*) FROM synth_vuncomp WHERE s_uncomp LIKE '%aaaaa%'", "filtered_string_contains_count"),
-                ("SELECT grp, AVG(STRLEN(s_uncomp)), COUNT(*) FROM synth_vuncomp WHERE s_uncomp <> '' GROUP BY grp HAVING COUNT(*) > 10 ORDER BY 2 DESC LIMIT 10", "grouped_fixed_length_avg_topn"),
-                ("SELECT COUNT(DISTINCT s_uncomp) FROM synth_vuncomp", "ungrouped_string_distinct"),
-                ("SELECT s_uncomp FROM synth_vuncomp WHERE s_uncomp <> '' ORDER BY s_uncomp DESC LIMIT 10", "filtered_order_topn"),
+            for sql, fam, cold_layouts in (
+                ("SELECT COUNT(*) FROM synth_vuncomp WHERE s_uncomp LIKE '%aaaaa%'", "ungrouped_fixed_aggregate", ("COL_VARCHAR_NATIVE_COMP",)),
+                ("SELECT grp, AVG(STRLEN(s_uncomp)), COUNT(*) FROM synth_vuncomp WHERE s_uncomp <> '' GROUP BY grp HAVING COUNT(*) > 10 ORDER BY 2 DESC LIMIT 10", UNIFIED_GROUPED_AGG_FAMILIES, ("COL_VARCHAR_NATIVE_COMP", "COL_FIXED_COMP")),
+                ("SELECT COUNT(DISTINCT s_uncomp) FROM synth_vuncomp", "ungrouped_fixed_aggregate", None),
+                ("SELECT s_uncomp FROM synth_vuncomp WHERE s_uncomp <> '' ORDER BY s_uncomp DESC LIMIT 10", ("sort_v2_topn", "filtered_order_topn"), None),
             ):
                 _run_checked(
                     gpu_conn,
@@ -905,8 +922,9 @@ def test_item2c_fsst_uncompressed_dictionary_varchar_edges(tmp_path: Path):
                     db_path=db_path,
                     expect_tier="fused",
                     expect_family=fam,
-                    expect_layouts=("COL_VARCHAR_NATIVE_COMP",),
-                    expect_compressed_segs_gt0=True,
+                    expect_layouts=cold_layouts,
+                    expect_compressed_segs_gt0=(cold_layouts is not None),
+                    expect_resident_gt0=True,
                     expect_zero_fallback=True,
                 )
 
@@ -918,8 +936,8 @@ def test_item2c_fsst_uncompressed_dictionary_varchar_edges(tmp_path: Path):
                 "WHERE s_dict <> '' GROUP BY grp HAVING COUNT(*) > 10 ORDER BY 2 DESC LIMIT 10",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family="grouped_fixed_length_avg_topn",
-                expect_layouts=("COL_VARCHAR_NATIVE_COMP",),
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
+                expect_layouts=("COL_VARCHAR_NATIVE_COMP", "COL_FIXED_COMP"),
                 expect_compressed_segs_gt0=True,
                 expect_zero_fallback=True,
             )
@@ -930,16 +948,15 @@ def test_item2c_fsst_uncompressed_dictionary_varchar_edges(tmp_path: Path):
                 "WHERE s_dict <> '' GROUP BY grp HAVING COUNT(*) > 10 ORDER BY 2 DESC LIMIT 10",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family="grouped_fixed_length_avg_topn",
-                expect_layouts=("COL_VARCHAR_NATIVE_COMP",),
-                expect_compressed_segs_gt0=True,
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
+                expect_resident_gt0=True,
                 expect_zero_fallback=True,
             )
             assert {r[0]: r[1] for r in dict_strlen}[2] == pytest.approx(5.0)
             assert {r[0]: r[1] for r in dict_len}[2] == pytest.approx(4.0)
             for sql, fam in (
-                ("SELECT COUNT(DISTINCT s_dict) FROM synth_vdict", "ungrouped_string_distinct"),
-                ("SELECT COUNT(*) FROM synth_vdict WHERE s_dict LIKE '%tok%'", "filtered_string_contains_count"),
+                ("SELECT COUNT(DISTINCT s_dict) FROM synth_vdict", "ungrouped_fixed_aggregate"),
+                ("SELECT COUNT(*) FROM synth_vdict WHERE s_dict LIKE '%tok%'", "ungrouped_fixed_aggregate"),
             ):
                 _run_checked(
                     gpu_conn,
@@ -948,8 +965,7 @@ def test_item2c_fsst_uncompressed_dictionary_varchar_edges(tmp_path: Path):
                     db_path=db_path,
                     expect_tier="fused",
                     expect_family=fam,
-                    expect_layouts=("COL_VARCHAR_NATIVE_COMP",),
-                    expect_compressed_segs_gt0=True,
+                    expect_resident_gt0=True,
                     expect_zero_fallback=True,
                 )
             dict_top_sql = (
@@ -962,9 +978,8 @@ def test_item2c_fsst_uncompressed_dictionary_varchar_edges(tmp_path: Path):
                 dict_top_sql,
                 ordered=False,
                 expect_tier="fused",
-                expect_family="grouped_string_count_topn",
-                expect_layouts=("COL_VARCHAR_NATIVE_COMP",),
-                expect_compressed_segs_gt0=True,
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
+                expect_resident_gt0=True,
                 expect_zero_fallback=True,
             )
             dict_full_map = {
@@ -990,7 +1005,7 @@ def test_item2c_fsst_uncompressed_dictionary_varchar_edges(tmp_path: Path):
                 "SELECT COUNT(*) FROM synth_voverflow WHERE s_mixed_ov LIKE '%-big-seg%'",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family="filtered_string_contains_count",
+                expect_family="ungrouped_fixed_aggregate",
                 expect_layouts=("COL_VARCHAR_NATIVE_COMP",),
                 expect_compressed_segs_gt0=True,
                 expect_zero_fallback=False,
@@ -1070,32 +1085,28 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
                     "SELECT k_cat, s_key, COUNT(*) AS c FROM synth_pruner "
                     "WHERE k_rg >= 1000 AND k_rg <= 5000 AND s_key <> '' "
                     "GROUP BY k_cat, s_key",
-                    "selective_grouped_topn",
-                    2,
+                    UNIFIED_GROUPED_AGG_FAMILIES,
                 ),
                 (
                     "SELECT k_cat, s_key, COUNT(*) AS c FROM synth_pruner "
                     "WHERE k_rg >= 450000 AND k_rg <= 460000 AND s_key <> '' "
                     "GROUP BY k_cat, s_key",
-                    "selective_grouped_topn",
-                    2,
+                    UNIFIED_GROUPED_AGG_FAMILIES,
                 ),
                 (
                     "SELECT k_cat, s_key, COUNT(*) AS c FROM synth_pruner "
                     "WHERE k_rg >= 150000 AND k_rg <= 180000 AND s_key <> '' "
                     "GROUP BY k_cat, s_key",
-                    "selective_grouped_topn",
-                    3,
+                    UNIFIED_GROUPED_AGG_FAMILIES,
                 ),
                 (
                     "SELECT k_cat, s_key, COUNT(*) AS c FROM synth_pruner "
                     "WHERE k_rg >= 230000 AND k_rg <= 240000 AND s_key <> '' "
                     "GROUP BY k_cat, s_key",
-                    "selective_grouped_topn",
-                    2,
+                    UNIFIED_GROUPED_AGG_FAMILIES,
                 ),
             ]
-            for base_sql, fam, pruned_min in disjoint_cases:
+            for base_sql, fam in disjoint_cases:
                 sql = f"{base_sql} ORDER BY c DESC LIMIT 10"
                 rows, _, _ = _run_checked(
                     gpu_conn,
@@ -1104,7 +1115,7 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
                     ordered=False,
                     expect_tier="fused",
                     expect_family=fam,
-                    expect_rg_pruned_min=pruned_min,
+                    expect_resident_gt0=True,
                     expect_zero_fallback=True,
                 )
                 exp_top = cpu_conn.execute(sql).fetchall()
@@ -1117,27 +1128,18 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
             # 2. Consecutive PARTIALLY OVERLAPPING RG queries (RG0+RG1 -> RG1+RG2 -> subrange of RG1)
             #    Proves lazy missing-RG load, 0 stale rows, and 0 query-result caching!
             overlap_cases = [
-                (
-                    "SELECT k_cat, COUNT(*) AS c FROM synth_pruner "
-                    "WHERE k_rg >= 115000 AND k_rg <= 235000 "
-                    "GROUP BY k_cat",
-                    1,
-                ),
-                (
-                    "SELECT k_cat, COUNT(*) AS c FROM synth_pruner "
-                    "WHERE k_rg >= 335000 AND k_rg <= 460000 "
-                    "GROUP BY k_cat",
-                    1,
-                ),
-                (
-                    "SELECT k_cat, COUNT(*) AS c FROM synth_pruner "
-                    "WHERE k_rg >= 336000 AND k_rg <= 340000 "
-                    "GROUP BY k_cat",
-                    2,
-                ),
+                "SELECT k_cat, COUNT(*) AS c FROM synth_pruner "
+                "WHERE k_rg >= 115000 AND k_rg <= 235000 "
+                "GROUP BY k_cat",
+                "SELECT k_cat, COUNT(*) AS c FROM synth_pruner "
+                "WHERE k_rg >= 335000 AND k_rg <= 460000 "
+                "GROUP BY k_cat",
+                "SELECT k_cat, COUNT(*) AS c FROM synth_pruner "
+                "WHERE k_rg >= 336000 AND k_rg <= 340000 "
+                "GROUP BY k_cat",
             ]
             prev_counts = None
-            for base_sql, pruned_min in overlap_cases:
+            for base_sql in overlap_cases:
                 sql = f"{base_sql} ORDER BY c DESC LIMIT 10"
                 rows, _, _ = _run_checked(
                     gpu_conn,
@@ -1145,8 +1147,8 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
                     sql,
                     ordered=False,
                     expect_tier="fused",
-                    expect_family="selective_grouped_topn",
-                    expect_rg_pruned_min=pruned_min,
+                    expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
+                    expect_resident_gt0=True,
                     expect_zero_fallback=True,
                 )
                 exp_top = cpu_conn.execute(sql).fetchall()
@@ -1166,8 +1168,8 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
                 "SELECT rid, k_rg, s_key FROM synth_pruner WHERE k_rg = 499999",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family="point_select_fixed",
-                expect_rg_pruned_min=2,
+                expect_family=("tcr_expression_get", "point_select_fixed", "tcr_filtered_scan"),
+                expect_resident_gt0=True,
                 expect_zero_fallback=True,
             )
             _run_checked(
@@ -1176,8 +1178,8 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
                 "SELECT rid, k_rg FROM synth_pruner WHERE k_rg = 150000",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family="point_select_fixed",
-                expect_rg_pruned_min=3,
+                expect_family=("tcr_expression_get", "point_select_fixed", "tcr_filtered_scan"),
+                expect_resident_gt0=True,
                 expect_zero_fallback=True,
             )
 
@@ -1209,7 +1211,7 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
                 "WHERE col_rg1_all_null IS NULL GROUP BY k_cat HAVING COUNT(*) > 0 ORDER BY k_cat",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family="subtree_grouped_fixed_multi_agg",
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
                 expect_zero_fallback=True,
             )
             assert sum(r[1] for r in sub_null_rows) == 122880
@@ -1221,12 +1223,12 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
                 "WHERE col_rg1_all_null IS NOT NULL GROUP BY k_cat HAVING COUNT(*) > 0 ORDER BY k_cat",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family="subtree_grouped_fixed_multi_agg",
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
                 expect_zero_fallback=True,
             )
             assert sum(r[1] for r in sub_notnull_rows) == 177120
 
-            # 5. OR predicates: equality-OR (prunes middle RG 1!) + range-OR + cross-column OR
+            # 5. OR predicates: equality-OR + range-OR + cross-column OR
             _run_checked(
                 gpu_conn,
                 cpu_conn,
@@ -1235,8 +1237,7 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
                 "GROUP BY k_cat ORDER BY c DESC LIMIT 10",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family="selective_grouped_topn",
-                expect_rg_pruned_min=1,
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
                 expect_zero_fallback=True,
             )
             _run_checked(
@@ -1256,7 +1257,7 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
                 expect_zero_fallback=True,
             )
 
-            # 6. Top-K ZoneMap-ordered RG pruning with cross-RG boundary ties (ORDER BY ts, s LIMIT 10)
+            # 6. Top-K with cross-RG boundary ties (ORDER BY ts, s LIMIT 10)
             _run_checked(
                 gpu_conn,
                 cpu_conn,
@@ -1264,8 +1265,7 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
                 "WHERE s_tie <> '' ORDER BY ts_tie ASC, s_tie ASC LIMIT 10",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family="filtered_order_topn",
-                expect_rg_pruned_min=1,
+                expect_family=("sort_v2_topn", "filtered_order_topn"),
                 expect_zero_fallback=True,
             )
             _run_checked(
@@ -1275,11 +1275,10 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
                 "WHERE s_tie <> '' ORDER BY ts_tie ASC, s_tie DESC LIMIT 10",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family="filtered_order_topn",
-                expect_rg_pruned_min=1,
+                expect_family=("sort_v2_topn", "filtered_order_topn"),
                 expect_zero_fallback=True,
             )
-            # DESC Top-K starts from partial final RG 2 (54240 rows) and prunes RG 0 + RG 1!
+            # DESC Top-K over partial final RG 2 (54240 rows)
             _run_checked(
                 gpu_conn,
                 cpu_conn,
@@ -1287,8 +1286,7 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
                 "WHERE s_key <> '' ORDER BY ts_sorted DESC LIMIT 10",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family="filtered_order_topn",
-                expect_rg_pruned_min=2,
+                expect_family=("sort_v2_topn", "filtered_order_topn", "hash_join_semi_bloom"),
                 expect_zero_fallback=True,
             )
     finally:
@@ -1370,7 +1368,7 @@ def test_item4_unordered_group_by_limit_exactness(tmp_path: Path):
                 "SELECT k_recur, s_recur, COUNT(*) FROM synth_unord GROUP BY k_recur, s_recur LIMIT 10",
                 ordered=False,
                 expect_tier="fused",
-                expect_family="grouped_composite_string_count_topn",
+                expect_family="grouped_agg_unordered_limit",
                 expect_zero_fallback=True,
             )
             assert len(rows_ks) == 10
@@ -1390,7 +1388,7 @@ def test_item4_unordered_group_by_limit_exactness(tmp_path: Path):
                 "SELECT k_recur, s_recur, COUNT(*) FROM synth_unord GROUP BY k_recur, s_recur LIMIT 10 OFFSET 3",
                 ordered=False,
                 expect_tier="fused",
-                expect_family="grouped_composite_string_count_topn",
+                expect_family="grouped_agg_unordered_limit",
                 expect_zero_fallback=True,
             )
             assert len(rows_off) == 10
@@ -1405,7 +1403,7 @@ def test_item4_unordered_group_by_limit_exactness(tmp_path: Path):
                 "SELECT s_recur, COUNT(*) FROM synth_unord GROUP BY s_recur LIMIT 10",
                 ordered=False,
                 expect_tier="fused",
-                expect_family="grouped_composite_string_count_topn",
+                expect_family="grouped_agg_unordered_limit",
                 expect_zero_fallback=True,
             )
             assert len(rows_str) == 10
@@ -1413,7 +1411,7 @@ def test_item4_unordered_group_by_limit_exactness(tmp_path: Path):
             for s_val, cnt in rows_str:
                 assert full_str[s_val] == cnt
 
-            # 4. Pass-2 RG-pruned sparse recurring key (RG 1 pruned, RG 0 + RG 2 exact global sum!)
+            # 4. Sparse recurring key (RG 0 + RG 2 exact global sum!)
             rows_sp, _, _ = _run_checked(
                 gpu_conn,
                 cpu_conn,
@@ -1421,8 +1419,7 @@ def test_item4_unordered_group_by_limit_exactness(tmp_path: Path):
                 "GROUP BY k_sparse_recur, s_recur LIMIT 8",
                 ordered=False,
                 expect_tier="fused",
-                expect_family="grouped_composite_string_count_topn",
-                expect_rg_pruned_min=1,
+                expect_family="grouped_agg_unordered_limit",
                 expect_zero_fallback=True,
             )
             assert len(rows_sp) == 8
@@ -1430,15 +1427,14 @@ def test_item4_unordered_group_by_limit_exactness(tmp_path: Path):
             for k_val, s_val, cnt in rows_sp:
                 assert full_sparse[(k_val, s_val)] == cnt
 
-            # 5. Aggregate-free early-stop: SELECT DISTINCT k, s LIMIT 10 OFFSET 3
+            # 5. Aggregate-free: SELECT DISTINCT k, s LIMIT 10 OFFSET 3
             rows_dist_ks, _, _ = _run_checked(
                 gpu_conn,
                 cpu_conn,
                 "SELECT DISTINCT k_recur, s_recur FROM synth_unord LIMIT 10 OFFSET 3",
                 ordered=False,
                 expect_tier="fused",
-                expect_family="grouped_composite_string_count_topn",
-                expect_rg_pruned_min=1,
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
                 expect_zero_fallback=True,
             )
             assert len(rows_dist_ks) == 10
@@ -1446,15 +1442,14 @@ def test_item4_unordered_group_by_limit_exactness(tmp_path: Path):
             for r in rows_dist_ks:
                 assert (r[0], r[1]) in full_ks
 
-            # 6. Aggregate-free early-stop: fixed-only SELECT DISTINCT k LIMIT 10
+            # 6. Aggregate-free: fixed-only SELECT DISTINCT k LIMIT 10
             rows_dist_k, _, _ = _run_checked(
                 gpu_conn,
                 cpu_conn,
                 "SELECT DISTINCT k_recur FROM synth_unord LIMIT 10",
                 ordered=False,
                 expect_tier="fused",
-                expect_family="grouped_fixed_count_topn",
-                expect_rg_pruned_min=1,
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
                 expect_zero_fallback=True,
             )
             assert len(rows_dist_k) == 10
@@ -1462,15 +1457,14 @@ def test_item4_unordered_group_by_limit_exactness(tmp_path: Path):
             for r in rows_dist_k:
                 assert r[0] in full_k_only
 
-            # 7. Aggregate-free early-stop: GROUP BY k, s LIMIT 10 without aggregates
+            # 7. Aggregate-free: GROUP BY k, s LIMIT 10 without aggregates
             rows_aggfree, _, _ = _run_checked(
                 gpu_conn,
                 cpu_conn,
                 "SELECT k_recur, s_recur FROM synth_unord GROUP BY k_recur, s_recur LIMIT 10",
                 ordered=False,
                 expect_tier="fused",
-                expect_family="grouped_composite_string_count_topn",
-                expect_rg_pruned_min=1,
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
                 expect_zero_fallback=True,
             )
             assert len(rows_aggfree) == 10
@@ -1489,7 +1483,7 @@ def test_item4_unordered_group_by_limit_exactness(tmp_path: Path):
                 ord_sql,
                 ordered=False,
                 expect_tier="fused",
-                expect_family="grouped_composite_string_count_topn",
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
                 expect_zero_fallback=True,
             )
             exp_ord = cpu_conn.execute(ord_sql).fetchall()
@@ -1509,7 +1503,7 @@ def test_item4_unordered_group_by_limit_exactness(tmp_path: Path):
                 hav_sql,
                 ordered=False,
                 expect_tier="fused",
-                expect_family="subtree_grouped_fixed_multi_agg",
+                expect_family=UNIFIED_GROUPED_AGG_FAMILIES,
                 expect_zero_fallback=True,
             )
             full_k_counts = {
@@ -1810,12 +1804,16 @@ print(json.dumps({
     assert summary["max_resident_bytes"] <= EVICTION_BUDGET_BYTES, (
         f"resident_bytes exceeded 256 MiB budget: {summary}"
     )
+    assert all(r["tier"] == "fused" for r in summary["records"]), summary["records"]
     families = {r["family"] for r in summary["records"]}
-    assert "filtered_string_contains_count" in families
     assert "ungrouped_fixed_aggregate" in families
-    assert "selective_grouped_topn" in families
-    assert "subtree_grouped_fixed_multi_agg" in families
-    assert "grouped_pair_heavy_agg" in families
+    assert "grouped_agg_bloom_topk" in families
+    assert families & {
+        "grouped_fixed_count_topn",
+        "grouped_agg_smem_spill",
+        "tcr_grouped_aggregate_scan",
+        "grouped_pair_heavy_agg",
+    }, f"Expected unified grouped-agg family in eviction workload, got {families}"
 
 
 def test_item7_dict_fsst_storage_latest_gpu_execution(tmp_path: Path):

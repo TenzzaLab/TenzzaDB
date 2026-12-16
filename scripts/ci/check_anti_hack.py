@@ -150,6 +150,51 @@ CONTENT_RULES: tuple[AntiHackRule, ...] = (
     AntiHackRule("Brand#12", re.compile(r"Brand#12")),
     AntiHackRule("SM CASE", re.compile(r"SM CASE")),
     AntiHackRule("DELIVER IN PERSON", re.compile(r"DELIVER IN PERSON")),
+    # Hardcoded URL capture specializations and literal byte/hex signatures
+    AntiHackRule(
+        "IsDefaultUrlCaptureSpec", re.compile(r"\bIsDefaultUrlCaptureSpec\b")
+    ),
+    AntiHackRule(
+        "MakeDefaultUrlCaptureSpec", re.compile(r"\bMakeDefaultUrlCaptureSpec\b")
+    ),
+    AntiHackRule("ExtractHostSpan", re.compile(r"\bExtractHostSpan\b")),
+    AntiHackRule(
+        "hex_www_dot", re.compile(r"0x(?:7777772E|2E777777)", re.IGNORECASE)
+    ),
+    AntiHackRule(
+        "hex_http_scheme",
+        re.compile(r"0x68747470(?:733A2F2F|3A2F2F)", re.IGNORECASE),
+    ),
+    # Derived run-2/run-3 side-indexes and synthetic masked length-cache keys
+    AntiHackRule("d_host_hash", re.compile(r"\bd_host_hash\b")),
+    AntiHackRule("d_dict_host_hash", re.compile(r"\bd_dict_host_hash\b")),
+    AntiHackRule("GpuVarcharHashIndex", re.compile(r"\bGpuVarcharHashIndex\b")),
+    AntiHackRule(
+        "EnsureVarcharHashIndex", re.compile(r"\bEnsureVarcharHashIndex\b")
+    ),
+    AntiHackRule("VNativeSegNlCache", re.compile(r"\bVNativeSegNlCache\b")),
+    AntiHackRule(
+        "BumpVNativeColAccessCount", re.compile(r"\bBumpVNativeColAccessCount\b")
+    ),
+    AntiHackRule(
+        "BumpSgaVNativeAccessCount", re.compile(r"\bBumpSgaVNativeAccessCount\b")
+    ),
+    AntiHackRule("TzdbDictPrefixCache", re.compile(r"\bTzdbDictPrefixCache\b")),
+    AntiHackRule(
+        "TzdbRleCompactRowCounts", re.compile(r"\bTzdbRleCompactRowCounts\b")
+    ),
+    AntiHackRule(
+        "TzdbDictCompactRowCounts", re.compile(r"\bTzdbDictCompactRowCounts\b")
+    ),
+    AntiHackRule(
+        "synthetic_len_col_key",
+        re.compile(
+            r"(?:0x(?:80000000|A0000000|40000000|60000000)[uU]?\s*\)?\s*\|\s*"
+            r"(?:static_cast<[^>]+>\()?[A-Za-z0-9_]*(?:cidx|col_idx)"
+            r"|\blen_(?:u16|i32)_cidx\b)",
+            re.IGNORECASE,
+        ),
+    ),
 )
 
 PATH_RULES: tuple[AntiHackRule, ...] = (

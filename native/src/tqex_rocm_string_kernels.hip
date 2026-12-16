@@ -305,61 +305,19 @@ __global__ void ReduceGroupedStringMin(const int64_t *groups, const int64_t *sta
     }
 }
 
-template <bool Domain, bool Length>
-__global__ void TransformRows(const int64_t *offsets, const uint8_t *bytes,
-                              int64_t rows, int64_t *domain_starts,
-                              int64_t *domain_lengths, int64_t *utf8_lengths) {
+__global__ void TransformRowsUtf8Len(const int64_t *offsets, const uint8_t *bytes,
+                                     int64_t rows, int64_t *utf8_lengths) {
     const auto row = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (row >= rows) {
         return;
     }
     const auto begin = offsets[row];
     const auto end = offsets[row + 1];
-    auto host = begin;
-    auto host_end = end;
-    if constexpr (Domain) {
-        if (end - begin >= 7 && bytes[begin] == 'h' && bytes[begin + 1] == 't' &&
-            bytes[begin + 2] == 't' && bytes[begin + 3] == 'p') {
-            auto colon = begin + 4;
-            if (bytes[colon] == 's') {
-                ++colon;
-            }
-            if (end - colon >= 3 && bytes[colon] == ':' &&
-                bytes[colon + 1] == '/' && bytes[colon + 2] == '/') {
-                const auto first = colon + 3;
-                auto slash = first;
-                while (slash < end && bytes[slash] != '/') {
-                    ++slash;
-                }
-                if (slash > first && slash < end) {
-                    auto path = slash + 1;
-                    while (path < end && bytes[path] != '\n') {
-                        ++path;
-                    }
-                    if (path == end) {
-                        host = first;
-                        host_end = slash;
-                        // The optional prefix can only be removed if the
-                        // remaining capture is nonempty.
-                        if (slash - first > 4 && bytes[first] == 'w' &&
-                            bytes[first + 1] == 'w' && bytes[first + 2] == 'w' &&
-                            bytes[first + 3] == '.') {
-                            host += 4;
-                        }
-                    }
-                }
-            }
-        }
-        domain_starts[row] = host;
-        domain_lengths[row] = host_end - host;
+    int64_t count = 0;
+    for (auto pos = begin; pos < end; ++pos) {
+        count += (bytes[pos] & 0xC0) != 0x80;
     }
-    if constexpr (Length) {
-        int64_t count = 0;
-        for (auto pos = begin; pos < end; ++pos) {
-            count += (bytes[pos] & 0xC0) != 0x80;
-        }
-        utf8_lengths[row] = count;
-    }
+    utf8_lengths[row] = count;
 }
 
 } // namespace
@@ -440,21 +398,17 @@ const char *TqexRocmStringRows(const int64_t *offsets, const uint8_t *bytes,
                              int64_t rows, int64_t *domain_starts,
                              int64_t *domain_lengths, int64_t *utf8_lengths,
                              void *stream_handle) {
-    if (rows == 0) {
+    (void)domain_lengths;
+    if (domain_starts != nullptr) {
+        return "hardcoded URL host transform removed; pass explicit TqexDelimitedCaptureSpec";
+    }
+    if (rows == 0 || utf8_lengths == nullptr) {
         return nullptr;
     }
     const auto blocks = Blocks(rows);
     const auto stream = static_cast<hipStream_t>(stream_handle);
-    if (domain_starts && utf8_lengths) {
-        TransformRows<true, true><<<blocks, kThreads, 0, stream>>>(
-            offsets, bytes, rows, domain_starts, domain_lengths, utf8_lengths);
-    } else if (domain_starts) {
-        TransformRows<true, false><<<blocks, kThreads, 0, stream>>>(
-            offsets, bytes, rows, domain_starts, domain_lengths, nullptr);
-    } else {
-        TransformRows<false, true><<<blocks, kThreads, 0, stream>>>(
-            offsets, bytes, rows, nullptr, nullptr, utf8_lengths);
-    }
+    TransformRowsUtf8Len<<<blocks, kThreads, 0, stream>>>(
+        offsets, bytes, rows, utf8_lengths);
     return LaunchError();
 }
 

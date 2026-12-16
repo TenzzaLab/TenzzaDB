@@ -400,6 +400,7 @@ def generate_random_queries(
     rng: random.Random,
     *,
     target_count: int,
+    include_gpu_only: bool = True,
 ) -> list[FuzzQuery]:
     """Generate randomized SQL queries spanning all major TQEX operator families."""
 
@@ -669,6 +670,11 @@ def generate_random_queries(
         ),
     ]
 
+    # Parameterized delimited capture (REGEXP_REPLACE) is owned exclusively by the unified
+    # zero-LibTorch GPU TcrFragmentExecutor (legacy hardcoded CPU LibTorch path was retired).
+    if not include_gpu_only:
+        queries = [q for q in queries if q.family_tag != "url_host_extract_grouped"]
+
     if target_count <= len(queries):
         # Shuffle and slice cleanly while rotating extra builders when small.
         pool = list(queries)
@@ -799,7 +805,9 @@ def test_random_sql_differential_fuzz_native(tmp_path: Path):
 
         db_path = tmp_path / f"fuzz_schema_{schema_idx}.duckdb"
         populate_random_table(db_path, spec, rng)
-        queries = generate_random_queries(spec, rng, target_count=query_count)
+        queries = generate_random_queries(
+            spec, rng, target_count=query_count, include_gpu_only=is_gpu
+        )
 
         # Collect DuckDB CPU oracle results first, then close before opening TQEX.
         ref_results = _run_reference_oracle(db_path, queries)
@@ -1083,12 +1091,24 @@ def test_random_sql_gpu_subtree_pushdown_200k(tmp_path: Path):
             status = conn.status()
             cand_results.append((rows, status))
 
+    unified_complex_families = {
+        "window_tcr_native_gpu",
+        "setop_tcr_native_gpu",
+        "grouped_agg_bloom_topk",
+        "grouped_fixed_count_topn",
+        "grouped_agg_smem_spill",
+        "grouped_agg_compressed_preagg",
+        "grouped_pair_heavy_agg",
+        "tcr_grouped_aggregate_scan",
+        "ungrouped_fixed_aggregate",
+        "subtree_grouped_fixed_multi_agg",
+    }
     for query, ref_rows, (cand_rows, status) in zip(queries, ref_results, cand_results):
         ok, reason = compare_query_results(cand_rows, ref_rows, query.sql, db_path=db_path)
         assert ok, f"GPU subtree fuzz oracle mismatch on [{query.family_tag}]: {reason}"
         assert status["selected_engine"] == "tqex", f"[{query.family_tag}] {status}"
         assert status["kernel_tier"] == "fused", f"[{query.family_tag}] {status}"
-        assert status["operator_family"] == "subtree_grouped_fixed_multi_agg", (
+        assert status["operator_family"] in unified_complex_families, (
             f"[{query.family_tag}] {status}"
         )
         assert status["cpu_fallback_executions"] == 0, f"[{query.family_tag}] {status}"
@@ -1249,6 +1269,7 @@ def test_random_sql_gpu_compressed_all7_encodings_200k(tmp_path: Path):
             )
             cand_results.append((rows, status, sstats))
 
+    seen_compressed_layouts: set[str] = set()
     for query, ref_rows, (cand_rows, status, sstats) in zip(queries, ref_results, cand_results):
         ok, reason = compare_query_results(cand_rows, ref_rows, query.sql, db_path=db_path)
         assert ok, (
@@ -1265,9 +1286,15 @@ def test_random_sql_gpu_compressed_all7_encodings_200k(tmp_path: Path):
             assert sstats["rg_scan_fallback_count"] == 0, (
                 f"Unexpected rg_scan_fallback_count on [{query.family_tag}]: {sstats}"
             )
-            assert sstats["col_layout"] in {
-                "COL_FIXED_COMP",
-                "COL_VARCHAR_NATIVE_COMP",
-            }, f"Unexpected col_layout on [{query.family_tag}]: {sstats}"
+            if sstats["col_layout"] in {"COL_FIXED_COMP", "COL_VARCHAR_NATIVE_COMP"}:
+                seen_compressed_layouts.add(sstats["col_layout"])
+            else:
+                # Warm VRAM hit on already-resident compressed columns keeps resident_bytes > 0.
+                assert sstats["col_layout"] == "COL_ABSENT" and sstats["resident_bytes"] > 0, (
+                    f"Unexpected col_layout on [{query.family_tag}]: {sstats}"
+                )
+    assert {"COL_FIXED_COMP", "COL_VARCHAR_NATIVE_COMP"}.issubset(seen_compressed_layouts), (
+        f"Expected both compressed fixed & varchar layouts across batch, got {seen_compressed_layouts}"
+    )
 
 

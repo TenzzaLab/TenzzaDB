@@ -75,7 +75,6 @@ struct LoweredStringOp {
     bool has_slice_desc;
     bool has_wildcard;
     bool has_capture_spec;
-    bool is_default_url_capture;
     std::vector<uint8_t> pattern_storage;
     std::vector<uint8_t> wildcard_storage;
     TqexLikePatternDesc like_desc;
@@ -89,8 +88,7 @@ struct LoweredStringOp {
           has_like_desc(false),
           has_slice_desc(false),
           has_wildcard(false),
-          has_capture_spec(false),
-          is_default_url_capture(false) {
+          has_capture_spec(false) {
         std::memset(&like_desc, 0, sizeof(like_desc));
         std::memset(&slice_desc, 0, sizeof(slice_desc));
         std::memset(&capture_spec, 0, sizeof(capture_spec));
@@ -104,7 +102,6 @@ struct LoweredStringOp {
           has_slice_desc(other.has_slice_desc),
           has_wildcard(other.has_wildcard),
           has_capture_spec(other.has_capture_spec),
-          is_default_url_capture(other.is_default_url_capture),
           pattern_storage(other.pattern_storage),
           wildcard_storage(other.wildcard_storage),
           like_desc(other.like_desc),
@@ -124,7 +121,6 @@ struct LoweredStringOp {
         has_slice_desc = other.has_slice_desc;
         has_wildcard = other.has_wildcard;
         has_capture_spec = other.has_capture_spec;
-        is_default_url_capture = other.is_default_url_capture;
         pattern_storage = other.pattern_storage;
         wildcard_storage = other.wildcard_storage;
         like_desc = other.like_desc;
@@ -142,7 +138,6 @@ struct LoweredStringOp {
           has_slice_desc(other.has_slice_desc),
           has_wildcard(other.has_wildcard),
           has_capture_spec(other.has_capture_spec),
-          is_default_url_capture(other.is_default_url_capture),
           pattern_storage(std::move(other.pattern_storage)),
           wildcard_storage(std::move(other.wildcard_storage)),
           like_desc(other.like_desc),
@@ -162,7 +157,6 @@ struct LoweredStringOp {
         has_slice_desc = other.has_slice_desc;
         has_wildcard = other.has_wildcard;
         has_capture_spec = other.has_capture_spec;
-        is_default_url_capture = other.is_default_url_capture;
         pattern_storage = std::move(other.pattern_storage);
         wildcard_storage = std::move(other.wildcard_storage);
         like_desc = other.like_desc;
@@ -275,11 +269,12 @@ public:
         const LogicalAnyJoin &join,
         const ExprLoweringOptions &options = ExprLoweringOptions());
 
-    // Parses an arbitrary SQL LIKE / NOT LIKE pattern with multi-% segments and '_' wildcards.
+    // Parses an arbitrary SQL LIKE / NOT LIKE / ILIKE / NOT ILIKE pattern with multi-% segments
+    // and '_' wildcards.
     static bool ParseLikePattern(const std::string &pattern, bool negated,
                                  bool collation_is_non_binary,
                                  LoweredStringOp &out_op, int32_t &fail_code,
-                                 std::string &error);
+                                 std::string &error, bool case_insensitive = false);
 
     // Mandatory binary-collation guard: returns true if ANY VARCHAR node in `expr`
     // carries a non-empty collation (e.g., NOCASE, NOACCENT, en_US).
@@ -304,7 +299,6 @@ public:
 bool ParseAnchoredDelimitedCapture(const std::string &pattern,
                                    const std::string &replacement,
                                    TqexDelimitedCaptureSpec &out_spec);
-bool IsDefaultUrlCaptureSpec(const TqexDelimitedCaptureSpec &spec);
 bool DelimitedCaptureSpecEquals(const TqexDelimitedCaptureSpec &a,
                                 const TqexDelimitedCaptureSpec &b);
 

@@ -400,29 +400,6 @@ struct VarcharNativeSegDesc {
     uint32_t _pad4 = 0;
 };
 
-struct GpuVarcharHashIndex {
-    uint64_t total_rows = 0;
-    uint64_t total_local_entries = 0;
-    uint64_t *d_full_hash = nullptr;
-    uint64_t *d_host_hash = nullptr;
-    uint16_t *d_row_len = nullptr;
-    uint64_t *d_dict_full_hash = nullptr;
-    uint64_t *d_dict_host_hash = nullptr;
-    uint16_t *d_dict_entry_len = nullptr;
-    uint32_t flags = 0; // bit 0 = full_hash, bit 1 = host_hash, bit 2 = row_len
-    uint64_t host_spec_fingerprint = 0; // 64-bit fingerprint of TqexDelimitedCaptureSpec cached in d_host_hash/d_row_len
-    size_t vram_bytes = 0;
-
-    ~GpuVarcharHashIndex() {
-        if (d_full_hash) (void)hipFree(d_full_hash);
-        if (d_host_hash) (void)hipFree(d_host_hash);
-        if (d_row_len) (void)hipFree(d_row_len);
-        if (d_dict_full_hash) (void)hipFree(d_dict_full_hash);
-        if (d_dict_host_hash) (void)hipFree(d_dict_host_hash);
-        if (d_dict_entry_len) (void)hipFree(d_dict_entry_len);
-    }
-};
-
 struct GpuVarcharNativeCompCol {
     uint64_t total_rows = 0;
     uint64_t empty_rows = 0;
@@ -452,11 +429,6 @@ struct GpuVarcharNativeCompCol {
     size_t valid_bytes = 0;
 
     std::vector<VarcharNativeSegDesc> h_segs;
-
-    // Optional lazy GPU 64-bit string/host hash side-index:
-    // ALL reads, writes, and resets MUST occur under Store().mu!
-    // Accounted in both Store().used_bytes and parent GpuColEntry::vram_bytes.
-    std::shared_ptr<GpuVarcharHashIndex> lazy_hash_idx;
     size_t vram_bytes = 0;
 
     ~GpuVarcharNativeCompCol() {
@@ -610,15 +582,6 @@ struct GpuStoreManager {
                 entry->vram_bytes =
                     (entry->vram_bytes >= sub_bytes) ? (entry->vram_bytes - sub_bytes) : 0u;
                 garbage.push_back(std::move(entry->fixed_comp->lazy_flat));
-                ++eviction_count;
-                return true;
-            }
-            if (entry->vnative && entry->vnative->lazy_hash_idx) {
-                const size_t sub_bytes = entry->vnative->lazy_hash_idx->vram_bytes;
-                used_bytes = (used_bytes >= sub_bytes) ? (used_bytes - sub_bytes) : 0u;
-                entry->vram_bytes =
-                    (entry->vram_bytes >= sub_bytes) ? (entry->vram_bytes - sub_bytes) : 0u;
-                garbage.push_back(std::move(entry->vnative->lazy_hash_idx));
                 ++eviction_count;
                 return true;
             }
@@ -869,57 +832,6 @@ struct GpuStoreManager {
                 entry->last_use = ++tick;
                 entry->fixed_comp->lazy_flat = std::move(flat_ptr);
                 result = entry->fixed_comp->lazy_flat;
-            }
-        }
-        garbage.clear();
-        return result;
-    }
-
-    std::shared_ptr<GpuVarcharHashIndex> GetLazyHashIndex(
-        const std::shared_ptr<GpuColEntry> &entry) {
-        if (!entry) return nullptr;
-        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(mu);
-        if (!entry->vnative || !entry->vnative->lazy_hash_idx) return nullptr;
-        entry->last_use = ++tick;
-        return entry->vnative->lazy_hash_idx;
-    }
-
-    std::shared_ptr<GpuVarcharHashIndex> AttachLazyHashIndex(
-        const ColKey &key, const std::shared_ptr<GpuColEntry> &entry,
-        std::shared_ptr<GpuVarcharHashIndex> hash_ptr) {
-        if (!entry || !entry->vnative || !hash_ptr) return hash_ptr;
-        const size_t sub_bytes = hash_ptr->vram_bytes;
-        std::vector<std::shared_ptr<void>> garbage;
-        std::shared_ptr<GpuVarcharHashIndex> result;
-        {
-            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(mu);
-            auto it = cols.find(key);
-            if (it == cols.end() || it->second != entry) {
-                return hash_ptr; // Orphan guard: return ephemerally, zero VRAM leak.
-            }
-            if (entry->vnative->lazy_hash_idx) {
-                result = entry->vnative->lazy_hash_idx;
-                entry->last_use = ++tick;
-                garbage.push_back(std::move(hash_ptr));
-            } else {
-                const size_t limit = Budget();
-                if (sub_bytes > limit / 3u || entry->vram_bytes + sub_bytes > limit) {
-                    return hash_ptr; // Budget guard: return ephemerally.
-                }
-                if (entry->pinned && PinnedBytesLocked() + sub_bytes > PinBudgetLocked()) {
-                    return hash_ptr; // Preserve strict <= 80% VRAM pin cap.
-                }
-                EvictForLocked(sub_bytes, garbage, /*protect=*/entry.get());
-                if (sub_bytes > limit || used_bytes > limit - sub_bytes) {
-                    return hash_ptr;
-                }
-                used_bytes += sub_bytes;
-                entry->vram_bytes += sub_bytes;
-                entry->last_use = ++tick;
-                entry->vnative->lazy_hash_idx = std::move(hash_ptr);
-                result = entry->vnative->lazy_hash_idx;
             }
         }
         garbage.clear();
@@ -1299,18 +1211,11 @@ inline std::shared_ptr<GpuFixedCol> ResolveFixedColView(
 }
 
 // Native compressed VARCHAR engine (native/src/tqex_gpu_varchar_native.hip)
-constexpr uint32_t kVarcharHashFlagFull = 1u << 0;
-constexpr uint32_t kVarcharHashFlagHost = 1u << 1;
-constexpr uint32_t kVarcharHashFlagLen = 1u << 2;
-
 std::shared_ptr<GpuVarcharNativeCompCol> BuildVarcharNativeCompCol(
     const TqexVarcharNativeSegInput *segs, uint32_t num_segs,
     uint64_t total_rows, int32_t has_null, uint64_t &compressed_segs_out);
 int StoreUploadVarcharNativeComp(ColKey key, const TqexVarcharNativeSegInput *segs,
                                  uint32_t num_segs, uint64_t total_rows, int32_t has_null);
-std::shared_ptr<GpuVarcharHashIndex> EnsureVarcharHashIndex(
-    ColKey key, const std::shared_ptr<GpuColEntry> &entry,
-    uint32_t required_flags, hipStream_t stream);
 int NativeVarcharContainsCount(uint64_t table_hash, uint64_t row_count, uint32_t col_idx,
                                const uint8_t *literal, uint32_t lit_len,
                                int32_t negate, int32_t case_insensitive,

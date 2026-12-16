@@ -526,7 +526,7 @@ def make_tcr_fused_string_hash_batch(block_threads: int = 256):
 
 
 def make_tcr_fused_extract_host_and_len(block_threads: int = 256):
-    """Fused URL host regex transform + length (byte or UTF-8) + host hash + 8B MIN prefix."""
+    """Fused parameterized delimited capture + length (byte or UTF-8) + key hash + 8B MIN prefix."""
     N = T.symbolic("N")
     B = T.symbolic("B")
 
@@ -534,6 +534,7 @@ def make_tcr_fused_extract_host_and_len(block_threads: int = 256):
     def tcr_fused_extract_host_and_len(
         Bytes: T.Tensor((B,), "uint8"),
         Ends: T.Tensor((N + 1,), "uint32"),
+        CapSpec: T.Tensor((152,), "uint8"),
         DoHostExtract: T.int32,
         ByteLength: T.int32,
         OutKeyBegin: T.Tensor((N,), "uint32"),
@@ -554,7 +555,14 @@ def make_tcr_fused_extract_host_and_len(block_threads: int = 256):
                 b1[0] = Ends[idx + 1]
                 if DoHostExtract != 0:
                     span = T.alloc_local((1,), "uint64")
-                    span[0] = T.call_pure_extern("uint64", "ExtractHostSpan", Bytes.access_ptr("r"), b0[0], b1[0])
+                    span[0] = T.call_pure_extern(
+                        "uint64",
+                        "ExtractDelimitedCaptureSpanRaw",
+                        Bytes.access_ptr("r"),
+                        b0[0],
+                        b1[0],
+                        CapSpec.access_ptr("r"),
+                    )
                     k0[0] = T.cast(span[0] >> T.uint64(32), "uint32")
                     k1[0] = T.cast(span[0] & T.uint64(0xFFFFFFFF), "uint32")
                 else:

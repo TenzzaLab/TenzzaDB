@@ -1392,9 +1392,28 @@ void SanitizeTzdbShellScanStatistics(ClientContext &ctx, LogicalOperator &op) {
             if (tbl.IsDuckTable()) {
                 auto &dt = tbl.Cast<DuckTableEntry>();
                 if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt)) {
-                    // Prevent DuckDB StatisticsPropagator / CompressedMaterialization from
-                    // pruning or truncating columns based on the 0-row DuckDB catalog shell.
-                    get.function.statistics = nullptr;
+                    // Replace 0-row DuckDB catalog shell statistics with real `.tzdb`
+                    // ZoneMap statistics so StatisticsPropagator & CompressedMaterialization
+                    // optimize accurately instead of pruning on the empty shell.
+                    get.function.statistics =
+                        [](ClientContext &context, const FunctionData *bind_data_p,
+                           column_t column_index) -> unique_ptr<BaseStatistics> {
+                        if (!bind_data_p) {
+                            return nullptr;
+                        }
+                        auto &t = bind_data_p->Cast<TableScanBindData>().table;
+                        if (!t.IsDuckTable()) {
+                            return nullptr;
+                        }
+                        auto &d = t.Cast<DuckTableEntry>();
+                        std::shared_ptr<TzdbTableHandle> h = FindTzdbForDuckTable(context, d);
+                        if (!h || column_index == COLUMN_IDENTIFIER_ROW_ID ||
+                            column_index == COLUMN_IDENTIFIER_EMPTY ||
+                            column_index >= h->num_cols()) {
+                            return nullptr;
+                        }
+                        return BuildTzdbColumnStatistics(*h, static_cast<uint32_t>(column_index));
+                    };
                     get.function.cardinality = TzdbShellScanCardinality;
                     get.estimated_cardinality = static_cast<idx_t>(tz->total_rows());
                     get.has_estimated_cardinality = true;
@@ -1447,28 +1466,6 @@ void CapturePreOptimizedSemanticFilters(OptimizerExtensionInput &input,
     }
 }
 
-bool HasLargeReadOnlyDuckTable(const LogicalOperator &op, uint64_t threshold_rows) {
-    if (op.type == LogicalOperatorType::LOGICAL_GET) {
-        const auto &get = op.Cast<LogicalGet>();
-        if (get.function.name == "seq_scan" && get.bind_data) {
-            auto &tbl = get.bind_data->Cast<TableScanBindData>().table;
-            if (tbl.IsDuckTable() &&
-                (tbl.ParentCatalog().GetAttached().IsReadOnly() ||
-                 static_cast<bool>(FindTzdbForTable(tbl)))) {
-                if (TqexGetTableTotalRows(tbl) >= threshold_rows) {
-                    return true;
-                }
-            }
-        }
-    }
-    for (size_t i = 0; i < op.children.size(); ++i) {
-        if (op.children[i] && HasLargeReadOnlyDuckTable(*op.children[i], threshold_rows)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 void RewriteRemainingTzdbScans(ClientContext &ctx, unique_ptr<LogicalOperator> &op) {
     if (!op) {
         return;
@@ -1495,16 +1492,6 @@ void RewriteRemainingTzdbScans(ClientContext &ctx, unique_ptr<LogicalOperator> &
     for (size_t i = 0; i < op->children.size(); ++i) {
         RewriteRemainingTzdbScans(ctx, op->children[i]);
     }
-}
-
-bool IsNativeTcrGpuVariantId(const std::string &vid) {
-    if (vid == "str.s1_compressed" || vid == "expr.e1_lift") {
-        return false;
-    }
-    return StringUtil::StartsWith(vid, "agg.a") || StringUtil::StartsWith(vid, "join.j") ||
-           StringUtil::StartsWith(vid, "expr.e") || StringUtil::StartsWith(vid, "str.s") ||
-           StringUtil::StartsWith(vid, "sort.v2") || StringUtil::StartsWith(vid, "window.") ||
-           StringUtil::StartsWith(vid, "setop.");
 }
 
 bool TryParseValidGpuDeviceId(const string &norm_device, int32_t &dev_id_out) {
@@ -1598,98 +1585,128 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
         }
         return fast_gpu_cached;
     };
-    auto plan_needs_no_gpu_probe = [&](NativePlan &plan) -> bool {
-        if (IsCleanStorageMetadataOnlyPlan(input.context, plan)) {
-            if (plan.kind != NativePlanKind::CONSTANT_ROW &&
-                plan.kind != NativePlanKind::EMPTY_RESULT) {
-                plan.storage_metadata_only = true;
-            }
-            return true;
-        }
-        if (IsSmallTzdbCpuPlanEligible(input.context, plan, exec_mode)) {
-            plan.cpu_small_tzdb_eligible = true;
-            return true;
-        }
-        return false;
-    };
     const bool require_native = IsTqexRequired(input.context);
     const auto fusion_policy = GetTqexFusionPolicy(input.context);
     const std::string forced_variant = KernelSelector::ActiveForcedVariantEnv();
+    const bool cpu_device = (norm_device == "cpu");
+    const bool has_libtorch_override =
+        std::getenv("TQEX_LIBTORCH_LIBRARY") && std::getenv("TQEX_LIBTORCH_LIBRARY")[0];
+    const bool legacy_scans_opt_in =
+        std::getenv("TQEX_LEGACY_SCANS") && std::getenv("TQEX_LEGACY_SCANS")[0] == '1' &&
+        std::getenv("TQEX_LEGACY_SCANS")[1] == '\0';
+    const bool use_legacy_native_path =
+        cpu_device || has_libtorch_override || legacy_scans_opt_in;
 
     bool forced_unknown = false;
-    bool force_tcr_gpu_variant = false;
     if (!forced_variant.empty()) {
         PhysicalKernelDescriptor forced_desc;
         if (!registry.FindById(forced_variant, forced_desc)) {
             forced_unknown = true;
-        } else if (IsNativeTcrGpuVariantId(forced_variant) && get_fast_gpu_ready()) {
-            force_tcr_gpu_variant = true;
         }
     }
 
     bool whole_query_claimed = false;
     bool provenance_rejected = false;
     if (!is_explain) {
-    try {
-        PreserveSemanticFilters(*active_plan, semantic_filters);
-        if (!VerifyIncompleteSemanticFiltersSurvive(
-                input.context, active_plan, semantic_filters)) {
-            NativePlanCandidate candidate;
-            candidate.decision = TqexSupportDecision(
-                false, TqexSupportCode::UNSUPPORTED_EXPRESSION,
-                "optimizer provenance cannot safely preserve an ambiguous integral predicate");
-            state->CaptureNativeCandidate(epoch, std::move(candidate), true);
-            provenance_rejected = true;
-        } else {
-            if (semantic_filters.complete) {
-                MarkOptimizerDerivedJoinRangeFilters(*active_plan, semantic_filters);
-            }
-            if (!force_tcr_gpu_variant) {
-                auto candidate = LowerTqexPlan(*active_plan);
-                bool can_use_native_plan =
-                    static_cast<bool>(candidate.plan) && candidate.decision.supported;
-                const bool allow_deferred_fast_probe =
-                    !NativeAggregateBackend::IsFastScanReadyNow() &&
-                    NativeAggregateBackend::HasFastGpuDeviceNode() &&
-                    exec_mode == TqexExecutionMode::AUTO &&
-                    (norm_device == "auto" || norm_device == "cuda:0") &&
-                    forced_variant.empty() &&
-                    (!std::getenv("TQEX_LIBTORCH_LIBRARY") ||
-                     !std::getenv("TQEX_LIBTORCH_LIBRARY")[0]);
-                if (can_use_native_plan && !plan_needs_no_gpu_probe(*candidate.plan) &&
-                    (allow_deferred_fast_probe || get_fast_gpu_ready())) {
-                    candidate.plan->grouped_update_many_policy =
-                        GetTqexGroupedUpdatePolicy(input.context);
-                    candidate.plan->cuda_graph_policy =
-                        GetTqexCudaGraphPolicy(input.context);
-                    if (!CanPrepareNativePlanFastOnlyOnGpu(input.context, *candidate.plan,
-                                                           exec_mode, norm_device, fusion_policy)) {
+        try {
+            PreserveSemanticFilters(*active_plan, semantic_filters);
+            if (!VerifyIncompleteSemanticFiltersSurvive(
+                    input.context, active_plan, semantic_filters)) {
+                NativePlanCandidate candidate;
+                candidate.decision = TqexSupportDecision(
+                    false, TqexSupportCode::UNSUPPORTED_EXPRESSION,
+                    "optimizer provenance cannot safely preserve an ambiguous integral predicate");
+                const bool force_fail_closed =
+                    require_native || exec_mode != TqexExecutionMode::AUTO;
+                state->CaptureNativeCandidate(epoch, std::move(candidate), force_fail_closed);
+                provenance_rejected = true;
+            } else {
+                if (semantic_filters.complete) {
+                    MarkOptimizerDerivedJoinRangeFilters(*active_plan, semantic_filters);
+                }
+                if (use_legacy_native_path) {
+                    auto candidate = LowerTqexPlan(*active_plan);
+                    bool can_use_native_plan =
+                        static_cast<bool>(candidate.plan) && candidate.decision.supported;
+                    if (can_use_native_plan && forced_variant.empty() &&
+                        IsCleanStorageMetadataOnlyPlan(input.context, *candidate.plan)) {
+                        if (candidate.plan->kind != NativePlanKind::CONSTANT_ROW &&
+                            candidate.plan->kind != NativePlanKind::EMPTY_RESULT) {
+                            candidate.plan->storage_metadata_only = true;
+                        }
+                    } else if (can_use_native_plan && !cpu_device && !has_libtorch_override) {
                         can_use_native_plan = false;
                         candidate.plan.reset();
                     }
+                    whole_query_claimed = can_use_native_plan;
+                    state->CaptureNativeCandidate(epoch, std::move(candidate));
+                } else if (!forced_unknown && forced_variant.empty()) {
+                    // Strictly general, zero-shape-matcher pre-checks BEFORE FragmentPushdown::Run:
+                    // 1) Unfiltered storage-metadata COUNT(*)/MIN/MAX, CONSTANT_ROW, EMPTY_RESULT.
+                    // 2) Cold-process (before GPU init) cost-based compressed-domain CPU execution
+                    //    for small/ZoneMap-pruned .tzdb queries in mode="auto" (!require_native),
+                    //    avoiding CUDA/HIP driver load on tiny queries.
+                    auto candidate = LowerTqexPlan(*active_plan);
+                    if (candidate.plan && candidate.decision.supported) {
+                        if (IsCleanStorageMetadataOnlyPlan(input.context, *candidate.plan)) {
+                            if (candidate.plan->kind != NativePlanKind::CONSTANT_ROW &&
+                                candidate.plan->kind != NativePlanKind::EMPTY_RESULT) {
+                                candidate.plan->storage_metadata_only = true;
+                            }
+                            whole_query_claimed = true;
+                            state->CaptureNativeCandidate(epoch, std::move(candidate));
+                        } else if (!NativeAggregateBackend::IsFastScanReadyNow() &&
+                                   exec_mode == TqexExecutionMode::AUTO && !require_native &&
+                                   IsSmallTzdbCpuPlanEligible(input.context, *candidate.plan,
+                                                              exec_mode)) {
+                            candidate.plan->cpu_small_tzdb_eligible = true;
+                            whole_query_claimed = true;
+                            state->CaptureNativeCandidate(epoch, std::move(candidate));
+                        }
+                    }
                 }
-                whole_query_claimed = can_use_native_plan;
+            }
+        } catch (const std::exception &exception) {
+            if (use_legacy_native_path) {
+                NativePlanCandidate candidate;
+                candidate.decision = TqexSupportDecision(
+                    false, TqexSupportCode::NATIVE_PLAN_UNAVAILABLE,
+                    "native lowering raised an exception: " + string(exception.what()));
+                state->CaptureNativeCandidate(epoch, std::move(candidate));
+            }
+        } catch (...) {
+            if (use_legacy_native_path) {
+                NativePlanCandidate candidate;
+                candidate.decision = TqexSupportDecision(
+                    false, TqexSupportCode::NATIVE_PLAN_UNAVAILABLE,
+                    "native lowering raised a non-standard exception");
                 state->CaptureNativeCandidate(epoch, std::move(candidate));
             }
         }
-    } catch (const std::exception &exception) {
-        NativePlanCandidate candidate;
-        candidate.decision = TqexSupportDecision(
-            false, TqexSupportCode::NATIVE_PLAN_UNAVAILABLE,
-            "native lowering raised an exception: " + string(exception.what()));
-        state->CaptureNativeCandidate(epoch, std::move(candidate));
-    } catch (...) {
-        NativePlanCandidate candidate;
-        candidate.decision = TqexSupportDecision(
-            false, TqexSupportCode::NATIVE_PLAN_UNAVAILABLE,
-            "native lowering raised a non-standard exception");
-        state->CaptureNativeCandidate(epoch, std::move(candidate));
-    }
     }
 
     state->CapturePlan(*active_plan);
 
-    if (whole_query_claimed || provenance_rejected || forced_unknown || !get_fast_gpu_ready()) {
+    if (whole_query_claimed || provenance_rejected || forced_unknown) {
+        return;
+    }
+
+    if (!get_fast_gpu_ready()) {
+        if (!is_explain) {
+            if (exec_mode == TqexExecutionMode::TQEX_GPU) {
+                NativePlanCandidate unavailable;
+                unavailable.decision = TqexSupportDecision(
+                    false, TqexSupportCode::BACKEND_UNAVAILABLE,
+                    "requested GPU device is unavailable (" + norm_device + ")");
+                state->CaptureNativeCandidate(epoch, std::move(unavailable));
+            } else if (!use_legacy_native_path) {
+                try {
+                    auto candidate = LowerTqexPlan(*active_plan);
+                    state->CaptureNativeCandidate(epoch, std::move(candidate));
+                } catch (...) {
+                }
+            }
+        }
         return;
     }
 
@@ -1707,26 +1724,19 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
     frag_opts.gpu_device_id = gpu_dev_id;
     frag_opts.forced_variant = forced_variant;
 
-    const bool strict_whole_query = exec_mode == TqexExecutionMode::TQEX_GPU ||
-                                    exec_mode == TqexExecutionMode::TQEX_HYBRID ||
-                                    require_native;
+    unique_ptr<LogicalOperator> &frag_target =
+        (active_plan->type == LogicalOperatorType::LOGICAL_PREPARE &&
+         active_plan->children.size() == 1 && active_plan->children[0])
+            ? active_plan->children[0]
+            : active_plan;
 
-    FragmentPushdownResult frag_res;
-    if (!strict_whole_query && !force_tcr_gpu_variant && !is_explain &&
-        exec_mode == TqexExecutionMode::AUTO &&
-        HasLargeReadOnlyDuckTable(*active_plan, FragmentPushdown::LeafMinRowsFromEnv())) {
-        if (!FragmentPushdown::IsSubtreePushdownEnabled()) {
-            return;
-        }
-        frag_res = FragmentPushdown::RewriteMixedMode(input.context, active_plan, frag_opts, state);
-    } else {
-        frag_res = FragmentPushdown::Run(input.context, active_plan, frag_opts, state);
-    }
+    // Route ALL GPU analytical queries through ONE unified compositional executor
+    // (FragmentPushdown::Run -> TcrFragmentExecutor whole-query execution, with automatic
+    // mixed-mode subtree pushdown fallback in mode="auto" when an outer op is unsupported).
+    FragmentPushdownResult frag_res =
+        FragmentPushdown::Run(input.context, frag_target, frag_opts, state);
 
-    if (!frag_res.pushed_down &&
-        (strict_whole_query ||
-         frag_res.decision.message.find("INELIGIBLE_FORCED_VARIANT") != string::npos ||
-         frag_res.decision.message.find("outer block codec") != string::npos)) {
+    if (!frag_res.pushed_down && !is_explain) {
         NativePlanCandidate rejected;
         rejected.decision = frag_res.decision;
         state->CaptureNativeCandidate(epoch, std::move(rejected));

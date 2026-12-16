@@ -275,6 +275,30 @@ __global__ void MaterializeFlexStrPass2Kernel(tqex_gpu_store_internal::FlexStrCo
     }
 }
 
+__global__ void ConvertFixedCompWidthKernel(const void *src, uint8_t src_width, int32_t dst_dtype,
+                                            uint64_t rows, void *dst) {
+    TQEX_HJ_GSTRIDE(r, rows) {
+        int64_t sv = 0LL;
+        if (src_width == 1u) sv = static_cast<int64_t>(static_cast<const int8_t *>(src)[r]);
+        else if (src_width == 2u) sv = static_cast<int64_t>(static_cast<const int16_t *>(src)[r]);
+        else if (src_width == 4u) sv = static_cast<int64_t>(static_cast<const int32_t *>(src)[r]);
+        else sv = static_cast<const int64_t *>(src)[r];
+
+        switch (dst_dtype) {
+        case TQEX_TCR_BOOL: static_cast<uint8_t *>(dst)[r] = (sv != 0LL) ? 1u : 0u; break;
+        case TQEX_TCR_I8:   static_cast<int8_t *>(dst)[r] = static_cast<int8_t>(sv); break;
+        case TQEX_TCR_I16:  static_cast<int16_t *>(dst)[r] = static_cast<int16_t>(sv); break;
+        case TQEX_TCR_I32:  static_cast<int32_t *>(dst)[r] = static_cast<int32_t>(sv); break;
+        case TQEX_TCR_I64:  static_cast<int64_t *>(dst)[r] = sv; break;
+        case TQEX_TCR_U8:   static_cast<uint8_t *>(dst)[r] = static_cast<uint8_t>(static_cast<uint64_t>(sv)); break;
+        case TQEX_TCR_U16:  static_cast<uint16_t *>(dst)[r] = static_cast<uint16_t>(static_cast<uint64_t>(sv)); break;
+        case TQEX_TCR_U32:  static_cast<uint32_t *>(dst)[r] = static_cast<uint32_t>(static_cast<uint64_t>(sv)); break;
+        case TQEX_TCR_U64:  static_cast<uint64_t *>(dst)[r] = static_cast<uint64_t>(sv); break;
+        default: break;
+        }
+    }
+}
+
 int32_t MaterializeColToFlat(const TqexTcrColumnView &src, uint64_t rows, OwnedTempPool &pool,
                              TqexTcrColumnView &out) {
     out = src;
@@ -286,17 +310,52 @@ int32_t MaterializeColToFlat(const TqexTcrColumnView &src, uint64_t rows, OwnedT
     pool.pins.push_back(entry);
 
     if (src.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF) {
+        const size_t expected_w = FixedWidth(src.dtype);
+        TQEX_HJ_CHK(expected_w == 0u || expected_w > 8u, TQEX_JOIN_ERR_UNSUPPORTED);
         auto ff = tqex_gpu_store_internal::ResolveFixedColView(ck, entry, nullptr);
         TQEX_HJ_CHK(!ff || ff->rows != rows, TQEX_JOIN_ERR_INVALID_ARG);
+        TQEX_HJ_CHK(ff->width != 1u && ff->width != 2u && ff->width != 4u && ff->width != 8u,
+                    TQEX_JOIN_ERR_INVALID_ARG);
+        if (src.dtype == TQEX_TCR_F32 || src.dtype == TQEX_TCR_F64) {
+            TQEX_HJ_CHK(static_cast<size_t>(ff->width) != expected_w, TQEX_JOIN_ERR_INVALID_ARG);
+        }
         pool.pins.push_back(ff);
-        out.storage_kind = TQEX_TCR_STORAGE_FLAT; out.data = ff->d_data;
-        out.row_count = rows; out.has_nulls = ff->has_null ? 1u : 0u; out.valid_bits = nullptr;
-        if (ff->has_null && ff->d_valid && rows > 0ULL) {
+        out.storage_kind = TQEX_TCR_STORAGE_FLAT;
+        out.row_count = rows;
+        out.has_nulls = (ff->has_null || ff->d_valid != nullptr) ? 1u : 0u;
+        out.valid_bits = nullptr;
+
+        bool need_sync = false;
+        if (rows == 0ULL) {
+            out.data = nullptr;
+        } else if (static_cast<size_t>(ff->width) == expected_w) {
+            TQEX_HJ_CHK(!ff->d_data, TQEX_JOIN_ERR_INVALID_ARG);
+            out.data = ff->d_data;
+        } else {
+            TQEX_HJ_CHK(!ff->d_data, TQEX_JOIN_ERR_INVALID_ARG);
+            size_t wide_bytes = 0u;
+            TQEX_HJ_CHK(MulOvf(static_cast<size_t>(rows), expected_w, &wide_bytes),
+                        TQEX_JOIN_ERR_INVALID_ARG);
+            void *d_wide = pool.AllocBytes(wide_bytes);
+            TQEX_HJ_CHK(!d_wide, TQEX_JOIN_ERR_DEVICE_ALLOC);
+            ConvertFixedCompWidthKernel<<<GridFor(rows), kBlockThreads>>>(
+                ff->d_data, ff->width, src.dtype, rows, d_wide);
+            TQEX_HJ_CHK(HipFail(hipGetLastError()), TQEX_JOIN_ERR_KERNEL_LAUNCH);
+            out.data = d_wide;
+            need_sync = true;
+        }
+
+        if (ff->d_valid != nullptr && rows > 0ULL) {
             auto *vb = pool.Alloc<uint64_t>(BitWords(rows));
             TQEX_HJ_CHK(!vb, TQEX_JOIN_ERR_DEVICE_ALLOC);
-            PackValidNotEqKernel<uint8_t, 0u><<<GridFor(BitWords(rows)), kBlockThreads>>>(ff->d_valid, rows, vb);
-            TQEX_HJ_CHK(HipFail(hipGetLastError()) || HipFail(hipDeviceSynchronize()), TQEX_JOIN_ERR_KERNEL_LAUNCH);
+            PackValidNotEqKernel<uint8_t, 0u><<<GridFor(BitWords(rows)), kBlockThreads>>>(
+                ff->d_valid, rows, vb);
+            TQEX_HJ_CHK(HipFail(hipGetLastError()), TQEX_JOIN_ERR_KERNEL_LAUNCH);
             out.valid_bits = vb;
+            need_sync = true;
+        }
+        if (need_sync) {
+            TQEX_HJ_CHK(HipFail(hipDeviceSynchronize()), TQEX_JOIN_ERR_KERNEL_LAUNCH);
         }
         return TQEX_JOIN_OK;
     }
@@ -568,8 +627,18 @@ __device__ inline void EvalMultiTableExpr(const TqexExprProgramDesc &prog,
         }
         case TQEX_EOP_EXTRACT_YEAR: case TQEX_EOP_DATE_TRUNC_SECOND: case TQEX_EOP_DATE_TRUNC_MINUTE:
         case TQEX_EOP_DATE_TRUNC_HOUR: case TQEX_EOP_DATE_TRUNC_DAY: case TQEX_EOP_EXTRACT_MINUTE:
+        case TQEX_EOP_DATE_TRUNC_WEEK: case TQEX_EOP_DATE_TRUNC_MONTH:
+        case TQEX_EOP_DATE_TRUNC_QUARTER: case TQEX_EOP_DATE_TRUNC_YEAR:
+        case TQEX_EOP_EXTRACT_SECOND: case TQEX_EOP_EXTRACT_HOUR: case TQEX_EOP_EXTRACT_DAY:
+        case TQEX_EOP_EXTRACT_MONTH: case TQEX_EOP_EXTRACT_QUARTER: case TQEX_EOP_EXTRACT_DOW:
+        case TQEX_EOP_EXTRACT_DOY: case TQEX_EOP_EXTRACT_WEEK: case TQEX_EOP_EXTRACT_EPOCH:
+        case TQEX_EOP_TIMESTAMP_TO_DATE:
             if (!gv(s0)) { vm.reg[d] = 0ULL; sv(d, false); }
-            else { uint64_t r = 0ULL; tqex_expr::EvalTemporal64(op, dt0, ins.result_type, vm.reg[s0], r); vm.reg[d] = r; sv(d, true); }
+            else {
+                uint64_t r = 0ULL; bool tv = true;
+                tqex_expr::EvalTemporal64(op, dt0, ins.result_type, vm.reg[s0], r, &tv);
+                vm.reg[d] = r; sv(d, tv);
+            }
             break;
         case TQEX_EOP_STRING_SUBSTR:
             if constexpr (kHasStr) {

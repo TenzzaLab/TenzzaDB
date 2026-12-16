@@ -705,6 +705,47 @@ class StringTransformCApiTests(unittest.TestCase):
         self.assertEqual(status, 0, self._error(error))
         return state
 
+    def _create_transform_failure(
+        self,
+        kind,
+        device_index,
+        *,
+        start=0,
+        length=0,
+        max_output_payload_bytes=0,
+        max_temporary_payload_bytes=0,
+    ):
+        state = ctypes.POINTER(TransformState)()
+        spec = TransformSpec(
+            kind,
+            0,
+            start,
+            length,
+            max_output_payload_bytes,
+            max_temporary_payload_bytes,
+        )
+        error = ctypes.create_string_buffer(ERROR_CAPACITY)
+        status = self.transform.tqex_string_transform_state_create(
+            ctypes.byref(spec),
+            device_index,
+            ctypes.byref(state),
+            error,
+            len(error),
+        )
+        self.assertEqual(status, 1)
+        self.assertFalse(bool(state))
+        message = self._error(error)
+        self.assertTrue(message)
+        return message
+
+    def _assert_legacy_url_host_extract_rejected(self, device_index):
+        message = self._create_transform_failure(
+            TransformKind.URL_HOST_EXTRACT, device_index
+        )
+        self.assertIn("hardcoded URL transform removed", message)
+        self.assertIn("TqexDelimitedCaptureSpec", message)
+        return message
+
     def _evaluate(self, state, batch, input_slot):
         output_slot = ctypes.c_int32(-1)
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
@@ -887,7 +928,7 @@ class StringTransformCApiTests(unittest.TestCase):
         self.assertEqual(metadata.scalar_type, BatchScalarType.INT32)
         return list(values), list(validity)
 
-    def _prepare_dictionary_result(
+    def _prepare_dictionary_result_failure(
         self, transform, dictionary, batch, source_slot, budget=1 << 30
     ):
         result = ctypes.POINTER(TransformDictionaryResult)()
@@ -902,108 +943,11 @@ class StringTransformCApiTests(unittest.TestCase):
             error,
             len(error),
         )
-        self.assertEqual(status, 0, self._error(error))
-        self.assertTrue(bool(result))
-        return result
-
-    def _apply_dictionary_result(self, function, result, batch, source_slot):
-        output_slot = ctypes.c_int32(-1)
-        error = ctypes.create_string_buffer(ERROR_CAPACITY)
-        status = function(
-            result,
-            batch,
-            source_slot,
-            ctypes.byref(output_slot),
-            error,
-            len(error),
-        )
-        self.assertEqual(status, 0, self._error(error))
-        return output_slot.value
-
-    def _dictionary_result_info(self, result):
-        info = TransformDictionaryInfo()
-        error = ctypes.create_string_buffer(ERROR_CAPACITY)
-        status = self.transform.tqex_string_transform_dictionary_result_info(
-            result, ctypes.byref(info), error, len(error)
-        )
-        self.assertEqual(status, 0, self._error(error))
-        return info
-
-    def _dictionary_result_categories(self, result):
-        info = self._dictionary_result_info(result)
-        offsets = (ctypes.c_int64 * (info.derived_cardinality + 1))()
-        byte_capacity = max(info.derived_string_bytes, 1)
-        payload = (ctypes.c_uint8 * byte_capacity)()
-        error = ctypes.create_string_buffer(ERROR_CAPACITY)
-        status = self.transform.tqex_string_transform_dictionary_result_copy_categories(
-            result,
-            offsets,
-            len(offsets),
-            payload,
-            byte_capacity,
-            error,
-            len(error),
-        )
-        self.assertEqual(status, 0, self._error(error))
-        raw = bytes(payload[: offsets[-1]])
-        return [
-            raw[offsets[index] : offsets[index + 1]]
-            for index in range(info.derived_cardinality)
-        ]
-
-    def _dictionary_result_selected(
-        self, result, codes, validity=None, byte_budget=1 << 20
-    ):
-        code_buffer = (
-            (ctypes.c_int32 * len(codes))(*codes) if codes else None
-        )
-        validity_buffer = (
-            (ctypes.c_uint8 * len(validity))(*validity)
-            if validity is not None
-            else None
-        )
-        selected = ctypes.POINTER(TransformDictionarySelectedExport)()
-        error = ctypes.create_string_buffer(ERROR_CAPACITY)
-        status = self.transform.tqex_string_transform_dictionary_result_export_selected(
-            result,
-            code_buffer,
-            validity_buffer,
-            len(codes),
-            byte_budget,
-            ctypes.byref(selected),
-            error,
-            len(error),
-        )
-        self.assertEqual(status, 0, self._error(error))
-        self.assertTrue(bool(selected))
-        try:
-            view = TransformDictionarySelectedView()
-            status = self.transform.tqex_string_transform_dictionary_selected_export_view(
-                selected, ctypes.byref(view), error, len(error)
-            )
-            self.assertEqual(status, 0, self._error(error))
-            self.assertEqual(view.row_count, len(codes))
-            offsets = [view.offsets[index] for index in range(len(codes) + 1)]
-            raw = (
-                ctypes.string_at(view.bytes, view.byte_count)
-                if view.byte_count
-                else b""
-            )
-            actual_validity = (
-                [view.validity[index] for index in range(len(codes))]
-                if codes
-                else []
-            )
-            return [
-                raw[offsets[index] : offsets[index + 1]]
-                if actual_validity[index]
-                else None
-                for index in range(len(codes))
-            ]
-        finally:
-            self.transform.tqex_string_transform_dictionary_selected_export_destroy(
-                selected
-            )
+        self.assertEqual(status, 1)
+        self.assertFalse(bool(result))
+        message = self._error(error)
+        self.assertTrue(message)
+        return message
 
     def _truncate_columns(self, batch, raw_column_count):
         error = ctypes.create_string_buffer(ERROR_CAPACITY)
@@ -1190,6 +1134,7 @@ class StringTransformCApiTests(unittest.TestCase):
             self.assertEqual(status, 1)
             self.assertFalse(bool(state))
             self.assertTrue(self._error(error))
+        self._assert_legacy_url_host_extract_rejected(-1)
 
     def test_utf8_length_matches_old_tqex_continuation_byte_semantics(self):
         values = [
@@ -1356,35 +1301,70 @@ class StringTransformCApiTests(unittest.TestCase):
         self._run_code_only_length_replay(0)
 
     def _run_domain_slice_lut_case(self, device_index):
-        values = [b"http://www.a.example/x", b"https://a.example/y",
-                  b"not-a-url", b"", b"http://line\nhost/x",
-                  b"http://nul\x00host/x", b"http://\xffhost/x",
-                  b"http://www.a.example/x", b"ignored-null"]
+        self._assert_legacy_url_host_extract_rejected(device_index)
+        values = [
+            b"http://www.a.example/x",
+            b"https://a.example/y",
+            b"not-a-url",
+            b"",
+            b"http://line\nhost/x",
+            b"http://nul\x00host/x",
+            b"http://\xffhost/x",
+            b"http://www.a.example/x",
+            b"ignored-null",
+        ]
         validity = [1] * 8 + [0]
         batch, slot, _ = self._create_batch(values, validity, device_index)
         dictionary = transform = None
         try:
             row_slot = self._add_row_ids(batch, len(values), device_index)
             dictionary = self._create_dictionary(
-                batch, row_slot, slot, values, device_index)
+                batch, row_slot, slot, values, device_index
+            )
             self._attach_dictionary(dictionary, batch, row_slot, slot)
-            expected = _discovery_categories(
-                [_referer_domain_oracle(value) for value in values],
-                validity, [1] * len(values))
+            expected_lengths = _discovery_categories(
+                [_old_tqex_character_length(value) for value in values],
+                validity,
+                [1] * len(values),
+            )
+            expected_length_rows = [
+                _old_tqex_character_length(value) if valid else None
+                for value, valid in zip(values, validity)
+            ]
             live = None
-            # New SQL preparations must share the dictionary-owned slices.
+            # New SQL preparations must share the dictionary-owned length LUT.
             for budget, used in ((0, 0), (1 << 20, 1), (1 << 20, 1)):
                 transform = self._create_transform(
-                    TransformKind.URL_HOST_EXTRACT, device_index)
+                    TransformKind.UTF8_CODEPOINT_LENGTH, device_index
+                )
                 output, actual_used = self._evaluate_dictionary(
-                    transform, dictionary, batch, slot, budget)
+                    transform, dictionary, batch, slot, budget
+                )
                 self.assertEqual(actual_used, used)
-                self.assertEqual(self._output_categories(
-                    batch, output, BatchScalarType.STRING, device_index,
-                    sum(map(len, values)) + 64), expected)
-                self.assertEqual(self._selection(batch, len(values)),
-                                 list(range(len(values))))
-                current = self.base.tqex_string_dictionary_state_current_live_payload_bytes(dictionary)
+                actual_values, actual_validity = self._gather_int64(
+                    batch, output, len(values)
+                )
+                self.assertEqual(actual_validity, validity)
+                self.assertEqual(
+                    [
+                        val if valid else None
+                        for val, valid in zip(actual_values, actual_validity)
+                    ],
+                    expected_length_rows,
+                )
+                self.assertCountEqual(
+                    self._output_categories(
+                        batch, output, BatchScalarType.INT64, device_index, 0
+                    ),
+                    expected_lengths,
+                )
+                self.assertEqual(
+                    self._selection(batch, len(values)),
+                    list(range(len(values))),
+                )
+                current = self.base.tqex_string_dictionary_state_current_live_payload_bytes(
+                    dictionary
+                )
                 if live is not None:
                     self.assertEqual(current, live)
                 if used:
@@ -1392,6 +1372,45 @@ class StringTransformCApiTests(unittest.TestCase):
                 self.transform.tqex_string_transform_state_destroy(transform)
                 transform = None
                 self._truncate_columns(batch, 2)
+
+            expected_bytes = _discovery_categories(
+                [len(value) for value in values], validity, [1] * len(values)
+            )
+            expected_byte_rows = [
+                len(value) if valid else None
+                for value, valid in zip(values, validity)
+            ]
+            transform = self._create_transform(
+                TransformKind.BYTE_LENGTH, device_index
+            )
+            output, actual_used = self._evaluate_dictionary(
+                transform, dictionary, batch, slot, 1 << 20
+            )
+            self.assertEqual(actual_used, 0)
+            actual_bytes, actual_byte_validity = self._gather_int64(
+                batch, output, len(values)
+            )
+            self.assertEqual(actual_byte_validity, validity)
+            self.assertEqual(
+                [
+                    val if valid else None
+                    for val, valid in zip(actual_bytes, actual_byte_validity)
+                ],
+                expected_byte_rows,
+            )
+            self.assertCountEqual(
+                self._output_categories(
+                    batch, output, BatchScalarType.INT64, device_index, 0
+                ),
+                expected_bytes,
+            )
+            self.assertEqual(
+                self._selection(batch, len(values)),
+                list(range(len(values))),
+            )
+            self.transform.tqex_string_transform_state_destroy(transform)
+            transform = None
+            self._truncate_columns(batch, 2)
         finally:
             if transform:
                 self.transform.tqex_string_transform_state_destroy(transform)
@@ -1514,140 +1533,6 @@ class StringTransformCApiTests(unittest.TestCase):
                 self.base.tqex_batch_destroy(query)
             self.base.tqex_batch_destroy(build)
 
-    @unittest.skipUnless(
-        os.environ.get("TQEX_RUN_STRING_TRANSFORM_DICTIONARY_AB") == "1",
-        "set TQEX_RUN_STRING_TRANSFORM_DICTIONARY_AB=1 for the focused A/B",
-    )
-    def test_referer_dictionary_result_million_row_microbenchmark(self):
-        device_index = int(
-            os.environ.get("TQEX_STRING_TRANSFORM_DICTIONARY_AB_DEVICE", "-1")
-        )
-        row_count = int(
-            os.environ.get(
-                "TQEX_STRING_TRANSFORM_DICTIONARY_AB_ROWS", str(1 << 20)
-            )
-        )
-        category_count = 128
-        categories = [
-            f"http://www.host-{index:03d}.example/path/to/page".encode()
-            for index in range(category_count)
-        ]
-        build, build_slot, _ = self._create_batch(
-            categories, [1] * category_count, device_index
-        )
-        dictionary = domain_transform = length_transform = prepared = query = None
-        try:
-            build_row_slot = self._add_row_ids(
-                build, category_count, device_index
-            )
-            dictionary = self._create_dictionary(
-                build,
-                build_row_slot,
-                build_slot,
-                categories,
-                device_index,
-            )
-            domain = DictionaryDomain()
-            error = ctypes.create_string_buffer(ERROR_CAPACITY)
-            status = self.base.tqex_string_dictionary_state_domain_info(
-                dictionary, ctypes.byref(domain), error, len(error)
-            )
-            self.assertEqual(status, 0, self._error(error))
-
-            values = [categories[index % category_count] for index in range(row_count)]
-            query, string_slot, _ = self._create_batch(
-                values, [1] * row_count, device_index
-            )
-            codes = (ctypes.c_int32 * row_count)(
-                *(index % category_count for index in range(row_count))
-            )
-            status = self.base.tqex_batch_attach_dictionary_domain(
-                query,
-                string_slot,
-                codes,
-                row_count,
-                ctypes.byref(domain),
-                error,
-                len(error),
-            )
-            self.assertEqual(status, 0, self._error(error))
-            domain_transform = self._create_transform(
-                TransformKind.URL_HOST_EXTRACT, device_index
-            )
-            length_transform = self._create_transform(
-                TransformKind.UTF8_CODEPOINT_LENGTH, device_index
-            )
-            prepared = self._prepare_dictionary_result(
-                domain_transform,
-                dictionary,
-                query,
-                string_slot,
-                64 << 20,
-            )
-
-            def synchronize():
-                if device_index >= 0:
-                    torch.cuda.synchronize(device_index)
-
-            def raw_evaluator():
-                self._evaluate(domain_transform, query, string_slot)
-                self._evaluate(length_transform, query, string_slot)
-
-            def category_evaluator():
-                self._apply_dictionary_result(
-                    self.transform.tqex_string_transform_dictionary_result_apply_codes_batch,
-                    prepared,
-                    query,
-                    string_slot,
-                )
-                self._apply_dictionary_result(
-                    self.transform.tqex_string_transform_dictionary_result_apply_source_lengths_batch,
-                    prepared,
-                    query,
-                    string_slot,
-                )
-
-            def timed(evaluator):
-                samples = []
-                for _ in range(5):
-                    self._truncate_columns(query, 1)
-                    synchronize()
-                    started = time.perf_counter()
-                    evaluator()
-                    synchronize()
-                    samples.append((time.perf_counter() - started) * 1000.0)
-                return statistics.median(samples)
-
-            category_evaluator()
-            self._truncate_columns(query, 1)
-            raw_ms = timed(raw_evaluator)
-            category_ms = timed(category_evaluator)
-            self.assertLess(category_ms, raw_ms)
-            print(
-                "referer-domain-category-result "
-                f"device={device_index} rows={row_count} categories={category_count} "
-                f"raw_ms={raw_ms:.3f} category_ms={category_ms:.3f} "
-                f"speedup={raw_ms / category_ms:.3f}x"
-            )
-        finally:
-            if prepared:
-                self.transform.tqex_string_transform_dictionary_result_destroy(
-                    prepared
-                )
-            if length_transform:
-                self.transform.tqex_string_transform_state_destroy(
-                    length_transform
-                )
-            if domain_transform:
-                self.transform.tqex_string_transform_state_destroy(
-                    domain_transform
-                )
-            if dictionary:
-                self.base.tqex_string_dictionary_state_destroy(dictionary)
-            if query:
-                self.base.tqex_batch_destroy(query)
-            self.base.tqex_batch_destroy(build)
-
     def test_utf8_substring_uses_one_based_strict_codepoint_semantics(self):
         values = [
             b"",
@@ -1759,6 +1644,11 @@ class StringTransformCApiTests(unittest.TestCase):
                     self.base.tqex_batch_destroy(batch)
 
     def test_domain_specialization_matches_old_master_edge_rules(self):
+        devices = [-1] + ([0] if torch.cuda.is_available() else [])
+        for device_index in devices:
+            with self.subTest(device_index=device_index):
+                self._assert_legacy_url_host_extract_rejected(device_index)
+
         values = [
             b"http://example.com/path",
             b"https://www.example.org/",
@@ -1778,16 +1668,67 @@ class StringTransformCApiTests(unittest.TestCase):
             b"ignored-null",
         ]
         validity = [1] * (len(values) - 1) + [0]
-        transformed = [_referer_domain_oracle(value) for value in values]
-        expected = _discovery_categories(
-            transformed, validity, [1] * len(values)
+        expected_lengths = _discovery_categories(
+            [_old_tqex_character_length(value) for value in values],
+            validity,
+            [1] * len(values),
         )
-        result = self._run_case(
-            TransformKind.URL_HOST_EXTRACT,
-            values,
-            validity=validity,
+        expected_bytes = _discovery_categories(
+            [len(value) for value in values],
+            validity,
+            [1] * len(values),
         )
-        self.assertEqual(result["categories"], expected)
+        for device_index in devices:
+            with self.subTest(device_index=device_index, kind="lengths"):
+                self.assertCountEqual(
+                    self._run_case(
+                        TransformKind.UTF8_CODEPOINT_LENGTH,
+                        values,
+                        validity=validity,
+                        device_index=device_index,
+                    )["categories"],
+                    expected_lengths,
+                )
+                self.assertCountEqual(
+                    self._run_case(
+                        TransformKind.BYTE_LENGTH,
+                        values,
+                        validity=validity,
+                        device_index=device_index,
+                    )["categories"],
+                    expected_bytes,
+                )
+
+        utf8_values = [value for value in values if b"\xff" not in value]
+        utf8_validity = [1] * (len(utf8_values) - 1) + [0]
+        start, sub_len = 1, 10
+        expected_substrings = _discovery_categories(
+            [
+                _utf8_substring_oracle(value, start, sub_len)
+                for value in utf8_values
+            ],
+            utf8_validity,
+            [1] * len(utf8_values),
+        )
+        for device_index in devices:
+            with self.subTest(device_index=device_index, kind="substring"):
+                self.assertEqual(
+                    self._run_case(
+                        TransformKind.UTF8_SUBSTRING,
+                        utf8_values,
+                        validity=utf8_validity,
+                        device_index=device_index,
+                        start=start,
+                        length=sub_len,
+                        max_output_payload_bytes=_substring_output_payload(
+                            utf8_values, start, sub_len
+                        ),
+                        max_temporary_payload_bytes=_substring_temporary_payload(
+                            utf8_values
+                        ),
+                    )["categories"],
+                    expected_substrings,
+                )
 
     def test_domain_oracle_matches_duckdb_for_anchor_and_byte_edges(self):
         values = [
@@ -1822,6 +1763,7 @@ class StringTransformCApiTests(unittest.TestCase):
             connection.close()
 
     def test_random_domain_oracle_is_exact_over_raw_bytes(self):
+        self._assert_legacy_url_host_extract_rejected(-1)
         rng = random.Random(0x7A11CE)
         values = []
         for index in range(512):
@@ -1844,16 +1786,59 @@ class StringTransformCApiTests(unittest.TestCase):
             else:
                 value = b"http://\xff" + host + b"/x"
             values.append(value)
-        transformed = [_referer_domain_oracle(value) for value in values]
-        expected = _discovery_categories(
-            transformed, [1] * len(values), [1] * len(values)
+        expected_lengths = _discovery_categories(
+            [_old_tqex_character_length(value) for value in values],
+            [1] * len(values),
+            [1] * len(values),
         )
-        result = self._run_case(
-            TransformKind.URL_HOST_EXTRACT, values
+        expected_bytes = _discovery_categories(
+            [len(value) for value in values],
+            [1] * len(values),
+            [1] * len(values),
         )
-        self.assertEqual(result["categories"], expected)
+        self.assertCountEqual(
+            self._run_case(TransformKind.UTF8_CODEPOINT_LENGTH, values)[
+                "categories"
+            ],
+            expected_lengths,
+        )
+        self.assertCountEqual(
+            self._run_case(TransformKind.BYTE_LENGTH, values)["categories"],
+            expected_bytes,
+        )
+        utf8_values = [
+            f"row-{index:04d}-é中😀-{rng.randrange(1 << 20):05x}".encode("utf-8")
+            for index in range(128)
+        ]
+        start, sub_len = 5, 8
+        expected_substrings = _discovery_categories(
+            [
+                _utf8_substring_oracle(value, start, sub_len)
+                for value in utf8_values
+            ],
+            [1] * len(utf8_values),
+            [1] * len(utf8_values),
+        )
+        self.assertEqual(
+            self._run_case(
+                TransformKind.UTF8_SUBSTRING,
+                utf8_values,
+                start=start,
+                length=sub_len,
+                max_output_payload_bytes=_substring_output_payload(
+                    utf8_values, start, sub_len
+                ),
+                max_temporary_payload_bytes=_substring_temporary_payload(
+                    utf8_values
+                ),
+            )["categories"],
+            expected_substrings,
+        )
 
     def _run_referer_dictionary_result_case(self, device_index):
+        create_error = self._assert_legacy_url_host_extract_rejected(
+            device_index
+        )
         values = [
             b"http://www.alpha.example/x",
             b"http://alpha.example/y",
@@ -1872,7 +1857,7 @@ class StringTransformCApiTests(unittest.TestCase):
         batch, string_slot, _ = self._create_batch(
             values, validity, device_index
         )
-        dictionary = transform = prepared = reused = None
+        dictionary = length_transform = byte_transform = None
         try:
             row_slot = self._add_row_ids(batch, len(values), device_index)
             dictionary = self._create_dictionary(
@@ -1883,120 +1868,124 @@ class StringTransformCApiTests(unittest.TestCase):
             )
             self._apply_selection(batch, selection, device_index)
             selection_before = self._selection(batch, len(values))
-            transform = self._create_transform(
-                TransformKind.URL_HOST_EXTRACT, device_index
+            length_transform = self._create_transform(
+                TransformKind.UTF8_CODEPOINT_LENGTH, device_index
+            )
+            byte_transform = self._create_transform(
+                TransformKind.BYTE_LENGTH, device_index
             )
 
-            prepared = self._prepare_dictionary_result(
-                transform, dictionary, batch, string_slot
+            prepare_error = self._prepare_dictionary_result_failure(
+                length_transform, dictionary, batch, string_slot
             )
-            reused = self._prepare_dictionary_result(
-                transform, dictionary, batch, string_slot
+            self.assertIn("TqexDelimitedCaptureSpec", prepare_error)
+            byte_prepare_error = self._prepare_dictionary_result_failure(
+                byte_transform, dictionary, batch, string_slot
             )
-            first_info = self._dictionary_result_info(prepared)
-            reused_info = self._dictionary_result_info(reused)
-            self.assertEqual(
-                first_info.derived_domain_id,
-                reused_info.derived_domain_id,
-            )
-            self.assertEqual(first_info.lineage_version, 1)
-            self.assertEqual(
-                first_info.transform_kind,
-                TransformKind.URL_HOST_EXTRACT,
-            )
-            self.assertEqual(first_info.source_semantics, 2)
-            self.assertEqual(first_info.derived_semantics, 2)
-            self.assertGreater(first_info.resident_payload_bytes, 0)
+            self.assertEqual(byte_prepare_error, prepare_error)
 
-            codes_slot = self._apply_dictionary_result(
-                self.transform.tqex_string_transform_dictionary_result_apply_codes_batch,
-                prepared,
-                batch,
-                string_slot,
+            first_slot, first_used = self._evaluate_dictionary(
+                length_transform, dictionary, batch, string_slot, 1 << 20
             )
-            lengths_slot = self._apply_dictionary_result(
-                self.transform.tqex_string_transform_dictionary_result_apply_source_lengths_batch,
-                prepared,
-                batch,
-                string_slot,
+            second_slot, second_used = self._evaluate_dictionary(
+                length_transform, dictionary, batch, string_slot, 1 << 20
             )
-            codes, code_validity = self._gather_int32(
-                batch, codes_slot, len(values)
-            )
+            self.assertEqual((first_used, second_used), (1, 1))
             lengths, length_validity = self._gather_int64(
-                batch, lengths_slot, len(values)
+                batch, first_slot, len(values)
             )
-            categories = self._dictionary_result_categories(prepared)
-            expected_categories = sorted(
-                {
-                    _referer_domain_oracle(value)
-                    for value, valid in zip(values, validity)
-                    if valid
-                }
+            reused_lengths, reused_validity = self._gather_int64(
+                batch, second_slot, len(values)
             )
-            self.assertEqual(categories, expected_categories)
+            self.assertEqual(length_validity, validity)
+            self.assertEqual(reused_validity, validity)
+            normalized_lengths = [
+                value if valid else None
+                for value, valid in zip(lengths, length_validity)
+            ]
             self.assertEqual(
-                first_info.derived_cardinality, len(expected_categories)
-            )
-            actual_values = [
-                categories[code] if valid else None
-                for code, valid in zip(codes, code_validity)
-            ]
-            expected_values = [
-                _referer_domain_oracle(value) if valid else None
-                for value, valid in zip(values, validity)
-            ]
-            self.assertEqual(actual_values, expected_values)
-            selected_rows = [4, 0, 7, 9, 3, 1, 0]
-            selected_codes = [codes[index] for index in selected_rows]
-            selected_validity = [
-                validity[index] for index in selected_rows
-            ]
-            selected_expected = [
-                expected_values[index] for index in selected_rows
-            ]
-            selected_budget = sum(
-                len(value) for value in selected_expected if value is not None
-            )
-            self.assertEqual(
-                self._dictionary_result_selected(
-                    prepared,
-                    selected_codes,
-                    selected_validity,
-                    selected_budget,
-                ),
-                selected_expected,
-            )
-            self.assertEqual(
-                lengths,
                 [
-                    _old_tqex_character_length(value) if valid else 0
+                    value if valid else None
+                    for value, valid in zip(reused_lengths, reused_validity)
+                ],
+                normalized_lengths,
+            )
+            self.assertEqual(
+                normalized_lengths,
+                [
+                    _old_tqex_character_length(value) if valid else None
                     for value, valid in zip(values, validity)
                 ],
             )
-            self.assertEqual(code_validity, validity)
-            self.assertEqual(length_validity, validity)
+
+            bytes_slot, bytes_used = self._evaluate_dictionary(
+                byte_transform, dictionary, batch, string_slot, 1 << 20
+            )
+            self.assertEqual(bytes_used, 0)
+            byte_lengths, byte_validity = self._gather_int64(
+                batch, bytes_slot, len(values)
+            )
+            self.assertEqual(byte_validity, validity)
+            normalized_byte_lengths = [
+                value if valid else None
+                for value, valid in zip(byte_lengths, byte_validity)
+            ]
+            self.assertEqual(
+                normalized_byte_lengths,
+                [
+                    len(value) if valid else None
+                    for value, valid in zip(values, validity)
+                ],
+            )
             self.assertEqual(
                 self._selection(batch, len(values)), selection_before
             )
+
+            utf8_values = [value for value in values if b"\xff" not in value]
+            utf8_validity = [1] * (len(utf8_values) - 1) + [0]
+            start, sub_len = 2, 8
+            substring = self._run_case(
+                TransformKind.UTF8_SUBSTRING,
+                utf8_values,
+                validity=utf8_validity,
+                device_index=device_index,
+                start=start,
+                length=sub_len,
+                max_output_payload_bytes=_substring_output_payload(
+                    utf8_values, start, sub_len
+                ),
+                max_temporary_payload_bytes=_substring_temporary_payload(
+                    utf8_values
+                ),
+            )
+            self.assertEqual(
+                substring["categories"],
+                _discovery_categories(
+                    [
+                        _utf8_substring_oracle(value, start, sub_len)
+                        for value in utf8_values
+                    ],
+                    utf8_validity,
+                    [1] * len(utf8_values),
+                ),
+            )
             return {
-                "categories": categories,
-                "codes": codes,
-                "validity": code_validity,
-                "lengths": lengths,
-                "derived_domain_id": first_info.derived_domain_id,
+                "create_error": create_error,
+                "prepare_error": prepare_error,
+                "lengths": normalized_lengths,
+                "byte_lengths": normalized_byte_lengths,
+                "validity": length_validity,
+                "substrings": substring["categories"],
             }
         finally:
-            if reused:
-                self.transform.tqex_string_transform_dictionary_result_destroy(
-                    reused
+            if byte_transform:
+                self.transform.tqex_string_transform_state_destroy(
+                    byte_transform
                 )
-            if prepared:
-                self.transform.tqex_string_transform_dictionary_result_destroy(
-                    prepared
+            if length_transform:
+                self.transform.tqex_string_transform_state_destroy(
+                    length_transform
                 )
-            if transform:
-                self.transform.tqex_string_transform_state_destroy(transform)
             if dictionary:
                 self.base.tqex_string_dictionary_state_destroy(dictionary)
             self.base.tqex_batch_destroy(batch)
@@ -2008,15 +1997,14 @@ class StringTransformCApiTests(unittest.TestCase):
     def test_referer_dictionary_result_matches_cpu_on_cuda(self):
         cuda = self._run_referer_dictionary_result_case(0)
         cpu = self._run_referer_dictionary_result_case(-1)
-        cuda.pop("derived_domain_id")
-        cpu.pop("derived_domain_id")
         self.assertEqual(cuda, cpu)
 
     def test_referer_dictionary_result_rejects_budget_and_domain_mismatch(self):
+        self._assert_legacy_url_host_extract_rejected(-1)
         values = [b"http://a.example/x", b"http://b.example/y"]
         batch, string_slot, _ = self._create_batch(values, [1, 1], -1)
         other_batch, other_slot, _ = self._create_batch(values, [1, 1], -1)
-        dictionary = other_dictionary = transform = prepared = None
+        dictionary = other_dictionary = length_transform = None
         try:
             row_slot = self._add_row_ids(batch, len(values), -1)
             dictionary = self._create_dictionary(
@@ -2041,78 +2029,31 @@ class StringTransformCApiTests(unittest.TestCase):
                 other_row_slot,
                 other_slot,
             )
-            transform = self._create_transform(
-                TransformKind.URL_HOST_EXTRACT, -1
+            length_transform = self._create_transform(
+                TransformKind.UTF8_CODEPOINT_LENGTH, -1
             )
 
-            rejected = ctypes.POINTER(TransformDictionaryResult)()
-            error = ctypes.create_string_buffer(ERROR_CAPACITY)
-            status = self.transform.tqex_string_transform_state_prepare_dictionary_result(
-                transform,
-                dictionary,
-                batch,
-                string_slot,
-                0,
-                ctypes.byref(rejected),
-                error,
-                len(error),
+            neg_budget_error = self._prepare_dictionary_result_failure(
+                length_transform, dictionary, batch, string_slot, -1
             )
-            self.assertEqual(status, 1)
-            self.assertFalse(bool(rejected))
-            self.assertIn("budget", self._error(error))
+            self.assertIn("budget", neg_budget_error)
+            self.assertIn("non-negative", neg_budget_error)
 
-            prepared = self._prepare_dictionary_result(
-                transform, dictionary, batch, string_slot
+            null_arg_error = self._prepare_dictionary_result_failure(
+                None, dictionary, batch, string_slot, 1 << 20
             )
-            info = self._dictionary_result_info(prepared)
-            self.assertEqual(
-                self._dictionary_result_selected(
-                    prepared,
-                    [info.derived_cardinality],
-                    [0],
-                    0,
-                ),
-                [None],
-            )
-            for selected_codes, selected_validity, row_count, budget, message in (
-                ([0], [1], 1, 0, "byte budget"),
-                (
-                    [info.derived_cardinality],
-                    [1],
-                    1,
-                    1 << 20,
-                    "out of range",
-                ),
-                ([0] * 10001, None, 10001, 1 << 20, "exceeds 10000"),
-            ):
-                code_buffer = (ctypes.c_int32 * row_count)(*selected_codes)
-                validity_buffer = (
-                    (ctypes.c_uint8 * row_count)(*selected_validity)
-                    if selected_validity is not None
-                    else None
+            self.assertIn("must not be null", null_arg_error)
+
+            for budget in (0, 1 << 20):
+                unavailable_error = self._prepare_dictionary_result_failure(
+                    length_transform, dictionary, batch, string_slot, budget
                 )
-                rejected_selected = ctypes.POINTER(
-                    TransformDictionarySelectedExport
-                )()
-                error = ctypes.create_string_buffer(ERROR_CAPACITY)
-                status = self.transform.tqex_string_transform_dictionary_result_export_selected(
-                    prepared,
-                    code_buffer,
-                    validity_buffer,
-                    row_count,
-                    budget,
-                    ctypes.byref(rejected_selected),
-                    error,
-                    len(error),
-                )
-                self.assertEqual(status, 1)
-                self.assertFalse(bool(rejected_selected))
-                self.assertIn(message, self._error(error))
+                self.assertIn("TqexDelimitedCaptureSpec", unavailable_error)
 
             output_slot = ctypes.c_int32(-1)
             error = ctypes.create_string_buffer(ERROR_CAPACITY)
             status = self.transform.tqex_string_transform_dictionary_result_apply_codes_batch(
-                prepared,
+                None,
                 other_batch,
                 other_slot,
                 ctypes.byref(output_slot),
@@ -2121,14 +2062,115 @@ class StringTransformCApiTests(unittest.TestCase):
             )
             self.assertEqual(status, 1)
             self.assertEqual(output_slot.value, -1)
-            self.assertIn("lineage mismatch", self._error(error))
+            self.assertIn("must not be null", self._error(error))
+
+            output_slot = ctypes.c_int32(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.transform.tqex_string_transform_dictionary_result_apply_source_lengths_batch(
+                None,
+                other_batch,
+                other_slot,
+                ctypes.byref(output_slot),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 1)
+            self.assertEqual(output_slot.value, -1)
+            self.assertIn("must not be null", self._error(error))
+
+            info = TransformDictionaryInfo()
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.transform.tqex_string_transform_dictionary_result_info(
+                None, ctypes.byref(info), error, len(error)
+            )
+            self.assertEqual(status, 1)
+            self.assertIn("must not be null", self._error(error))
+
+            code_buffer = (ctypes.c_int32 * 1)(0)
+            rejected_selected = ctypes.POINTER(
+                TransformDictionarySelectedExport
+            )()
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.transform.tqex_string_transform_dictionary_result_export_selected(
+                None,
+                code_buffer,
+                None,
+                1,
+                1 << 20,
+                ctypes.byref(rejected_selected),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 1)
+            self.assertFalse(bool(rejected_selected))
+            self.assertIn("must not be null", self._error(error))
+
+            # Negative LUT cache budget fails closed on evaluate_dictionary_batch.
+            output_slot = ctypes.c_int32(-1)
+            used_lut = ctypes.c_int32(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.transform.tqex_string_transform_state_evaluate_dictionary_batch(
+                length_transform,
+                dictionary,
+                batch,
+                string_slot,
+                -1,
+                ctypes.byref(output_slot),
+                ctypes.byref(used_lut),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 1)
+            self.assertEqual(output_slot.value, -1)
+            self.assertEqual(used_lut.value, 0)
+            self.assertIn("non-negative", self._error(error))
+
+            # Zero budget and domain mismatch reject LUT use and fall back on raw payload.
+            zero_slot, zero_used = self._evaluate_dictionary(
+                length_transform, dictionary, batch, string_slot, 0
+            )
+            self.assertEqual(zero_used, 0)
+            self.assertEqual(
+                self._gather_int64(batch, zero_slot, len(values))[0],
+                [_old_tqex_character_length(value) for value in values],
+            )
+            mismatch_slot, mismatch_used = self._evaluate_dictionary(
+                length_transform, dictionary, other_batch, other_slot, 1 << 20
+            )
+            self.assertEqual(mismatch_used, 0)
+            self.assertEqual(
+                self._gather_int64(other_batch, mismatch_slot, len(values))[0],
+                [_old_tqex_character_length(value) for value in values],
+            )
+
+            # Code-only column with mismatched dictionary fails closed.
+            self._truncate_columns(other_batch, 2)
+            self._attach_dictionary(
+                other_dictionary, other_batch, other_row_slot, -1
+            )
+            output_slot = ctypes.c_int32(-1)
+            used_lut = ctypes.c_int32(-1)
+            error = ctypes.create_string_buffer(ERROR_CAPACITY)
+            status = self.transform.tqex_string_transform_state_evaluate_dictionary_batch(
+                length_transform,
+                dictionary,
+                other_batch,
+                2,
+                1 << 20,
+                ctypes.byref(output_slot),
+                ctypes.byref(used_lut),
+                error,
+                len(error),
+            )
+            self.assertEqual(status, 1)
+            self.assertEqual(output_slot.value, -1)
+            self.assertEqual(used_lut.value, 0)
+            self.assertIn("unavailable", self._error(error))
         finally:
-            if prepared:
-                self.transform.tqex_string_transform_dictionary_result_destroy(
-                    prepared
+            if length_transform:
+                self.transform.tqex_string_transform_state_destroy(
+                    length_transform
                 )
-            if transform:
-                self.transform.tqex_string_transform_state_destroy(transform)
             if other_dictionary:
                 self.base.tqex_string_dictionary_state_destroy(
                     other_dictionary
@@ -2139,6 +2181,7 @@ class StringTransformCApiTests(unittest.TestCase):
             self.base.tqex_batch_destroy(batch)
 
     def test_selection_is_unchanged_and_output_validity_survives_reset(self):
+        self._assert_legacy_url_host_extract_rejected(-1)
         values = [
             b"http://a.example/x",
             b"http://b.example/x",
@@ -2148,48 +2191,77 @@ class StringTransformCApiTests(unittest.TestCase):
         ]
         validity = [1, 0, 1, 1, 1]
         selection = [1, 1, 0, 1, 0]
-        transformed = [_referer_domain_oracle(value) for value in values]
-        expected_selected = _discovery_categories(
-            transformed, validity, selection
-        )
-        expected_all = _discovery_categories(
-            transformed, validity, [1] * len(values)
-        )
-        result = self._run_case(
-            TransformKind.URL_HOST_EXTRACT,
-            values,
-            validity=validity,
-            selection=selection,
-            reset_selection=True,
-        )
         selected_rows = [index for index, keep in enumerate(selection) if keep]
-        self.assertEqual(result["selection_before"], selected_rows)
-        self.assertEqual(result["selection_after"], selected_rows)
-        self.assertEqual(result["categories"], expected_selected)
-        self.assertEqual(result["reset_categories"], expected_all)
+        start, sub_len = 2, 6
+        cases = (
+            (
+                TransformKind.UTF8_CODEPOINT_LENGTH,
+                [_old_tqex_character_length(value) for value in values],
+                {},
+            ),
+            (
+                TransformKind.BYTE_LENGTH,
+                [len(value) for value in values],
+                {},
+            ),
+            (
+                TransformKind.UTF8_SUBSTRING,
+                [
+                    _utf8_substring_oracle(value, start, sub_len)
+                    for value in values
+                ],
+                {
+                    "start": start,
+                    "length": sub_len,
+                    "max_output_payload_bytes": _substring_output_payload(
+                        values, start, sub_len
+                    ),
+                    "max_temporary_payload_bytes": _substring_temporary_payload(
+                        values
+                    ),
+                },
+            ),
+        )
+        for kind, transformed, kwargs in cases:
+            with self.subTest(kind=kind):
+                expected_selected = _discovery_categories(
+                    transformed, validity, selection
+                )
+                expected_all = _discovery_categories(
+                    transformed, validity, [1] * len(values)
+                )
+                result = self._run_case(
+                    kind,
+                    values,
+                    validity=validity,
+                    selection=selection,
+                    reset_selection=True,
+                    **kwargs,
+                )
+                self.assertEqual(result["selection_before"], selected_rows)
+                self.assertEqual(result["selection_after"], selected_rows)
+                if kind == TransformKind.UTF8_SUBSTRING:
+                    self.assertEqual(result["categories"], expected_selected)
+                    self.assertEqual(result["reset_categories"], expected_all)
+                else:
+                    self.assertCountEqual(
+                        result["categories"], expected_selected
+                    )
+                    self.assertCountEqual(
+                        result["reset_categories"], expected_all
+                    )
 
     def test_byte_chunking_handles_eighteen_mib_payload(self):
         path = b"x" * (18 * 1024 * 1024)
         value = b"http://www.big.example/" + path
+        substring_value = b"a" * (1024 * 1024 + 64)
+        sub_start, sub_len = 1, 1024 * 1024 + 32
         devices = [-1] + ([0] if torch.cuda.is_available() else [])
         for device_index in devices:
             with self.subTest(device_index=device_index):
+                self._assert_legacy_url_host_extract_rejected(device_index)
                 if device_index == 0:
                     torch.cuda.synchronize(0)
-                    domain_baseline = torch.cuda.memory_allocated(0)
-                    torch.cuda.reset_peak_memory_stats(0)
-                domain = self._run_case(
-                    TransformKind.URL_HOST_EXTRACT,
-                    [value],
-                    device_index=device_index,
-                )
-                self.assertEqual(domain["categories"], [b"big.example"])
-                if device_index == 0:
-                    torch.cuda.synchronize(0)
-                    domain_peak = (
-                        torch.cuda.max_memory_allocated(0) - domain_baseline
-                    )
-                    self.assertLess(domain_peak, 128 * 1024 * 1024)
                     length_baseline = torch.cuda.memory_allocated(0)
                     torch.cuda.reset_peak_memory_stats(0)
                 length = self._run_case(
@@ -2204,9 +2276,44 @@ class StringTransformCApiTests(unittest.TestCase):
                         torch.cuda.max_memory_allocated(0) - length_baseline
                     )
                     self.assertLess(length_peak, 128 * 1024 * 1024)
+                    byte_baseline = torch.cuda.memory_allocated(0)
+                    torch.cuda.reset_peak_memory_stats(0)
+                byte_length = self._run_case(
+                    TransformKind.BYTE_LENGTH,
+                    [value],
+                    device_index=device_index,
+                )
+                self.assertEqual(byte_length["categories"], [len(value)])
+                if device_index == 0:
+                    torch.cuda.synchronize(0)
+                    byte_peak = (
+                        torch.cuda.max_memory_allocated(0) - byte_baseline
+                    )
+                    self.assertLess(byte_peak, 128 * 1024 * 1024)
+                substring = self._run_case(
+                    TransformKind.UTF8_SUBSTRING,
+                    [substring_value],
+                    device_index=device_index,
+                    start=sub_start,
+                    length=sub_len,
+                    max_output_payload_bytes=_substring_output_payload(
+                        [substring_value], sub_start, sub_len
+                    ),
+                    max_temporary_payload_bytes=_substring_temporary_payload(
+                        [substring_value]
+                    ),
+                )
+                self.assertEqual(
+                    substring["categories"],
+                    [_utf8_substring_oracle(substring_value, sub_start, sub_len)],
+                )
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_cuda_matches_cpu_for_length_and_domain(self):
+        cpu_rejected = self._assert_legacy_url_host_extract_rejected(-1)
+        cuda_rejected = self._assert_legacy_url_host_extract_rejected(0)
+        self.assertEqual(cuda_rejected, cpu_rejected)
+
         values = [
             b"",
             "é中😀",
@@ -2228,25 +2335,26 @@ class StringTransformCApiTests(unittest.TestCase):
         selection[2] = 0
         for kind in (
             TransformKind.UTF8_CODEPOINT_LENGTH,
-            TransformKind.URL_HOST_EXTRACT,
+            TransformKind.BYTE_LENGTH,
         ):
-            cpu = self._run_case(
-                kind,
-                values,
-                validity=validity,
-                selection=selection,
-                device_index=-1,
-                reset_selection=True,
-            )
-            cuda = self._run_case(
-                kind,
-                values,
-                validity=validity,
-                selection=selection,
-                device_index=0,
-                reset_selection=True,
-            )
-            self.assertEqual(cuda, cpu)
+            with self.subTest(kind=kind):
+                cpu = self._run_case(
+                    kind,
+                    values,
+                    validity=validity,
+                    selection=selection,
+                    device_index=-1,
+                    reset_selection=True,
+                )
+                cuda = self._run_case(
+                    kind,
+                    values,
+                    validity=validity,
+                    selection=selection,
+                    device_index=0,
+                    reset_selection=True,
+                )
+                self.assertEqual(cuda, cpu)
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA is not available")
     def test_cuda_matches_cpu_for_utf8_substring(self):
@@ -2297,13 +2405,30 @@ class StringTransformCApiTests(unittest.TestCase):
             ".to(at::kCPU)",
             "data_ptr<",
             "repeat_interleave",
+            "http://",
+            "https://",
+            "www.",
+            "ExtractHostSpan",
         ):
             self.assertNotIn(forbidden, source)
+        for forbidden_header in (
+            "^https?://(?:www\\.)?([^/]+)/.*$",
+            "http://",
+            "https://",
+            "www.",
+            "ExtractHostSpan",
+        ):
+            self.assertNotIn(forbidden_header, header)
+        self.assertIn(
+            "spec->kind == TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT", source
+        )
+        self.assertIn(
+            "hardcoded URL transform removed; pass explicit TqexDelimitedCaptureSpec",
+            source,
+        )
         self.assertIn("constexpr int64_t kByteChunk = 1LL << 20", source)
         self.assertIn("byte_begin += kByteChunk", source)
         self.assertIn("at::searchsorted", source)
-        self.assertIn("first_slash.scatter_reduce_", source)
-        self.assertIn("last_newline.scatter_reduce_", source)
         self.assertIn("input.validity.clone()", source)
         self.assertNotIn("batch->selection =", source)
         self.assertIn("TQEX_STRING_TRANSFORM_C_API_VERSION 4u", header)
@@ -2312,8 +2437,8 @@ class StringTransformCApiTests(unittest.TestCase):
         )
         self.assertIn("TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT = 2", header)
         self.assertIn("TQEX_STRING_TRANSFORM_UTF8_SUBSTRING = 3", header)
+        self.assertIn("TQEX_STRING_TRANSFORM_BYTE_LENGTH = 4", header)
         self.assertIn("TqexDelimitedCaptureSpec", header)
-        self.assertNotIn("^https?://(?:www\\.)?([^/]+)/.*$", header)
         compact_start = source.index(
             "std::pair<at::Tensor, at::Tensor> CompactSlices"
         )
@@ -2327,7 +2452,9 @@ class StringTransformCApiTests(unittest.TestCase):
         self.assertEqual(compact_source.count(".item<int64_t>()"), 1)
 
         substring_start = source.index("at::Tensor StrictUtf8CodepointStarts")
-        substring_end = source.index("at::Tensor GatherFixedWidth", substring_start)
+        substring_end = source.index(
+            "std::pair<at::Tensor, at::Tensor> CompactSlices", substring_start
+        )
         substring_source = source[substring_start:substring_end]
         self.assertIn("at::searchsorted", substring_source)
         self.assertIn("codepoint_starts.nonzero()", substring_source)

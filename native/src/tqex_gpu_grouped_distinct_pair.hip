@@ -3028,7 +3028,6 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
 
     std::shared_ptr<GpuColEntry> es, ea, ef;
     std::shared_ptr<GpuFixedCol> fs, fa;
-    std::shared_ptr<GpuVarcharHashIndex> vn_hidx_keep;
     if (sum_col_idx != kNoCol) {
         const ColKey skey{table_hash, row_count, sum_col_idx, 0};
         es = Store().Find(skey);
@@ -3231,12 +3230,7 @@ int ResPairHeavyAgg(uint64_t table_hash, uint64_t row_count,
             const unsigned vblks =
                 std::min<unsigned>(4096u, static_cast<unsigned>(vnative_tiles.size()));
             const VNativeColView vview = MakeVNativeColView(*ef->vnative);
-            vn_hidx_keep = Store().GetLazyHashIndex(ef);
-            const uint16_t *d_vn_dict_len =
-                (vn_hidx_keep && (vn_hidx_keep->flags & kVarcharHashFlagLen) &&
-                 vn_hidx_keep->d_dict_entry_len)
-                    ? vn_hidx_keep->d_dict_entry_len
-                    : nullptr;
+            const uint16_t *d_vn_dict_len = nullptr;
             if (vnative_sparse) {
                 if (hipMemsetAsync(d_vn_cnt, 0, 2u * sizeof(uint32_t), stream) != hipSuccess) {
                     return -1;

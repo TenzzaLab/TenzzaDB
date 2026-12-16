@@ -167,8 +167,15 @@ struct CompiledPatternDev {
     uint8_t negated = 0u;
     uint8_t has_wildcard = 0u;
     uint8_t use_shift_and = 0u;
-    uint8_t _pad[3]{};
+    uint8_t case_insensitive = 0u;
+    uint8_t _pad[2]{};
 };
+
+__host__ __device__ __forceinline__ uint8_t AsciiToLower(uint8_t c) {
+    return (c >= static_cast<uint8_t>('A') && c <= static_cast<uint8_t>('Z'))
+               ? static_cast<uint8_t>(c | 0x20u)
+               : c;
+}
 
 struct HostPreparedPattern {
     CompiledPatternDev dev{};
@@ -183,8 +190,7 @@ struct SliceParamsDev {
     int64_t start_pos = 1;
     int64_t slice_len = -1;
     uint8_t is_utf8 = 1u;
-    uint8_t is_default_url = 1u;
-    uint8_t _pad[6]{};
+    uint8_t _pad[7]{};
     TqexDelimitedCaptureSpec capture{};
 };
 
@@ -255,6 +261,13 @@ int32_t PreparePatternHost(int32_t op_kind, const TqexLikePatternDesc *pat,
         }
     }
 
+    out.dev.case_insensitive = (!IsOrderCompareOp(op_kind) && pat->case_insensitive != 0u) ? 1u : 0u;
+    if (out.dev.case_insensitive != 0u) {
+        for (size_t i = 0u; i < out.pat_bytes.size(); ++i) {
+            out.pat_bytes[i] = AsciiToLower(out.pat_bytes[i]);
+        }
+    }
+
     if (op_kind == TQEX_STR_OP_CONTAINS || op_kind == TQEX_STR_OP_LIKE_MULTI_PERCENT) {
         uint64_t sum_seg_len = 0ULL;
         for (uint32_t s = 0u; s < out.dev.num_segments; ++s) {
@@ -273,7 +286,12 @@ int32_t PreparePatternHost(int32_t op_kind, const TqexLikePatternDesc *pat,
                     if (is_wc) {
                         for (uint32_t b = 0u; b < 256u; ++b) out.char_mask[b] |= m;
                     } else {
-                        out.char_mask[out.pat_bytes[off + j]] |= m;
+                        const uint8_t pb = out.pat_bytes[off + j];
+                        out.char_mask[pb] |= m;
+                        if (out.dev.case_insensitive != 0u &&
+                            pb >= static_cast<uint8_t>('a') && pb <= static_cast<uint8_t>('z')) {
+                            out.char_mask[pb ^ 0x20u] |= m;
+                        }
                     }
                 }
                 bit += len;
@@ -443,10 +461,8 @@ __device__ __forceinline__ uint32_t CountUtf8Swar(const uint8_t *bytes, uint32_t
 // Parameterized anchored delimited capture span extractor (exact RE2 semantics).
 __device__ __forceinline__ void ExtractDelimitedCaptureSlice(
     const uint8_t *bytes, uint32_t byte_len, const TqexDelimitedCaptureSpec &spec,
-    uint8_t is_default_url, uint32_t &rel_off, uint32_t &out_len) {
-    const uint64_t span = is_default_url
-                              ? tqex_tl::ExtractHostSpan(bytes, 0u, byte_len)
-                              : tqex_tl::ExtractDelimitedCaptureSpan(bytes, 0u, byte_len, spec);
+    uint32_t &rel_off, uint32_t &out_len) {
+    const uint64_t span = tqex_tl::ExtractDelimitedCaptureSpan(bytes, 0u, byte_len, spec);
     const uint32_t b = static_cast<uint32_t>(span >> 32u);
     const uint32_t e = static_cast<uint32_t>(span & 0xFFFFFFFFULL);
     rel_off = b;
@@ -536,15 +552,19 @@ __device__ __forceinline__ void ExtractSubstrSlice(const uint8_t *bytes, uint32_
 }
 
 __device__ __forceinline__ bool MatchFlatAt(const uint8_t *str, uint32_t pos, const uint8_t *pat,
-                                            const uint8_t *wmask, uint32_t len) {
+                                            const uint8_t *wmask, uint32_t len, uint8_t ci) {
     if (!wmask) {
         for (uint32_t i = 0u; i < len; ++i) {
-            if (str[pos + i] != pat[i]) return false;
+            const uint8_t sb = ci ? AsciiToLower(str[pos + i]) : str[pos + i];
+            if (sb != pat[i]) return false;
         }
         return true;
     }
     for (uint32_t i = 0u; i < len; ++i) {
-        if (wmask[i] == 0u && str[pos + i] != pat[i]) return false;
+        if (wmask[i] == 0u) {
+            const uint8_t sb = ci ? AsciiToLower(str[pos + i]) : str[pos + i];
+            if (sb != pat[i]) return false;
+        }
     }
     return true;
 }
@@ -580,7 +600,7 @@ __device__ __forceinline__ bool FindEarliestFlat(const uint8_t *str, uint32_t st
         const uint32_t *pi = cp.d_kmp_pi + cp.seg_pi_base[seg_idx];
         uint32_t q = 0u;
         for (uint32_t i = start_pos; i < str_len; ++i) {
-            const uint8_t b = str[i];
+            const uint8_t b = cp.case_insensitive ? AsciiToLower(str[i]) : str[i];
             while (q > 0u && seg_pat[q] != b) q = pi[q - 1u];
             if (seg_pat[q] == b) ++q;
             if (q == L) {
@@ -594,7 +614,7 @@ __device__ __forceinline__ bool FindEarliestFlat(const uint8_t *str, uint32_t st
     const uint8_t *seg_wm = cp.d_wmask ? (cp.d_wmask + off) : nullptr;
     const uint32_t limit = str_len - L;
     for (uint32_t i = start_pos; i <= limit; ++i) {
-        if (MatchFlatAt(str, i, seg_pat, seg_wm, L)) {
+        if (MatchFlatAt(str, i, seg_pat, seg_wm, L, cp.case_insensitive)) {
             out_end_pos = i + L;
             return true;
         }
@@ -608,11 +628,13 @@ __device__ __forceinline__ bool EvalPatternOnEntry(int32_t op_kind, const uint8_
     bool matched = false;
     if (op_kind == TQEX_STR_OP_PREFIX) {
         const uint32_t L = cp.seg_lengths[0];
-        matched = (str_len >= L) && (L == 0u || MatchFlatAt(str, 0u, cp.d_pat, cp.d_wmask, L));
+        matched = (str_len >= L) &&
+                  (L == 0u || MatchFlatAt(str, 0u, cp.d_pat, cp.d_wmask, L, cp.case_insensitive));
     } else if (op_kind == TQEX_STR_OP_SUFFIX) {
         const uint32_t L = cp.seg_lengths[0];
         matched = (str_len >= L) &&
-                  (L == 0u || MatchFlatAt(str, str_len - L, cp.d_pat, cp.d_wmask, L));
+                  (L == 0u ||
+                   MatchFlatAt(str, str_len - L, cp.d_pat, cp.d_wmask, L, cp.case_insensitive));
     } else if (op_kind == TQEX_STR_OP_CONTAINS) {
         uint32_t end_pos = 0u;
         matched = FindEarliestFlat(str, 0u, str_len, cp, 0u, s_cm, end_pos);
@@ -625,7 +647,8 @@ __device__ __forceinline__ bool EvalPatternOnEntry(int32_t op_kind, const uint8_
             const uint32_t L = cp.seg_lengths[0];
             matched = (str_len == L) &&
                       (L == 0u || MatchFlatAt(str, 0u, cp.d_pat + off,
-                                              cp.d_wmask ? (cp.d_wmask + off) : nullptr, L));
+                                              cp.d_wmask ? (cp.d_wmask + off) : nullptr, L,
+                                              cp.case_insensitive));
         } else {
             matched = true;
             uint32_t pos = 0u;
@@ -635,7 +658,8 @@ __device__ __forceinline__ bool EvalPatternOnEntry(int32_t op_kind, const uint8_
                 const uint32_t L = cp.seg_lengths[0];
                 if (str_len < L ||
                     (L > 0u && !MatchFlatAt(str, 0u, cp.d_pat + off,
-                                            cp.d_wmask ? (cp.d_wmask + off) : nullptr, L))) {
+                                            cp.d_wmask ? (cp.d_wmask + off) : nullptr, L,
+                                            cp.case_insensitive))) {
                     matched = false;
                 } else {
                     pos = L;
@@ -656,7 +680,8 @@ __device__ __forceinline__ bool EvalPatternOnEntry(int32_t op_kind, const uint8_
                 const uint32_t L = cp.seg_lengths[K - 1u];
                 if (str_len < L || str_len - L < pos ||
                     (L > 0u && !MatchFlatAt(str, str_len - L, cp.d_pat + off,
-                                            cp.d_wmask ? (cp.d_wmask + off) : nullptr, L))) {
+                                            cp.d_wmask ? (cp.d_wmask + off) : nullptr, L,
+                                            cp.case_insensitive))) {
                     matched = false;
                 }
             }
@@ -960,8 +985,7 @@ __global__ void LexDictBuildSliceLutKernel(const uint8_t *__restrict__ dict_char
             uint32_t rel = 0u, out_l = 0u;
             if (len > 0u) {
                 if (op_kind == TQEX_STR_OP_HOST_EXTRACT) {
-                    ExtractDelimitedCaptureSlice(dict_chars + off, len, sp.capture,
-                                                 sp.is_default_url, rel, out_l);
+                    ExtractDelimitedCaptureSlice(dict_chars + off, len, sp.capture, rel, out_l);
                 } else {
                     ExtractSubstrSlice(dict_chars + off, len, sp, rel, out_l);
                 }
@@ -1115,16 +1139,10 @@ extern "C" int32_t tqex_string_lex_dict_eval_v2(const uint32_t *d_row_codes, uin
         sp_desc.slice_len = slice_or_null->slice_len;
         sp_desc.is_utf8 = slice_or_null->is_utf8 ? 1u : 0u;
     } else if (op_kind == TQEX_STR_OP_HOST_EXTRACT) {
-        if (capture_spec != nullptr) {
-            if (!tqex_tl::IsValidDelimitedCaptureSpec(*capture_spec)) {
-                return TQEX_STRING_ERR_INVALID_ARG;
-            }
-            sp_desc.capture = *capture_spec;
-            sp_desc.is_default_url = tqex_tl::IsDefaultUrlCaptureSpec(*capture_spec) ? 1u : 0u;
-        } else {
-            sp_desc.capture = tqex_tl::MakeDefaultUrlCaptureSpec();
-            sp_desc.is_default_url = 1u;
+        if (capture_spec == nullptr || !tqex_tl::IsValidDelimitedCaptureSpec(*capture_spec)) {
+            return TQEX_STRING_ERR_INVALID_ARG;
         }
+        sp_desc.capture = *capture_spec;
     }
 
     const int32_t drc = ValidateDevice(device_id);

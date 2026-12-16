@@ -1026,11 +1026,7 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
             return false;
         }
         const bool expr_ok =
-            sc.is_legacy_zero_empty_pair
-                ? (plan.expression_outputs.size() == 1u &&
-                   plan.expression_output_indices.size() == 1u &&
-                   plan.expression_output_indices[0] == sc.condition_output_index)
-                : (plan.expression_outputs.empty() && plan.expression_instructions.empty());
+            (plan.expression_outputs.empty() && plan.expression_instructions.empty());
         if (!expr_ok) {
             return false;
         }
@@ -1688,7 +1684,7 @@ bool TryGpuSelectiveGrouped(ExecutionContext &ctx, const NativePlan &plan,
             add_str_col(str_key_si[k]);
         }
         const bool is_non_legacy_case =
-            has_case && plan.string_case && !plan.string_case->is_legacy_zero_empty_pair;
+            has_case && static_cast<bool>(plan.string_case);
         const bool uploaded_ok = EnsureGpuMixedCompColumns(
             ctx.client, dt, th, total_rows, fixed_specs, str_cols, store);
         int rc = -1;

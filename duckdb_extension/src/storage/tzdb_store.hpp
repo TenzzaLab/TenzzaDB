@@ -11,8 +11,10 @@
 
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/common/types/selection_vector.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/parser/column_list.hpp"
+#include "duckdb/storage/statistics/base_statistics.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -29,6 +31,7 @@
 namespace duckdb {
 
 class ClientContext;
+class ColumnDataCollection;
 class DuckTableEntry;
 
 namespace tqex {
@@ -52,16 +55,43 @@ bool IsTzdbFixedFloating(uint8_t logical_type);
 // CPU chunk decoders (preferring libtqex_rocm_fast.so symbols via NativeAggregateBackend::TzdbCodecAPI(),
 // with built-in zero-dependency fallback when the shared library is not loaded).
 bool DecompressTzdbOuterCpu(uint8_t outer_codec, const uint8_t *src, uint32_t src_bytes,
-                            uint8_t *dst, uint32_t expected_uncompressed_bytes, std::string &err);
+                            uint8_t *dst, uint32_t expected_uncompressed_bytes, std::string &err,
+                            bool allow_parallel_blocks = true);
 
 bool DecodeTzdbFixedChunkCpu(const TzdbChunkDesc &chunk, const TzdbColSchema &schema,
                              const uint8_t *src_bytes, void *dst_values, uint64_t *dst_valid_bits,
-                             std::string &err);
+                             std::string &err, bool allow_parallel_blocks = true,
+                             std::vector<uint8_t> *scratch_inner = nullptr);
 
 bool DecodeTzdbVarcharChunkCpu(const TzdbChunkDesc &chunk, const uint8_t *src_bytes,
                                std::vector<uint32_t> &dst_offsets,
                                std::vector<uint8_t> &dst_bytes,
-                               std::vector<uint64_t> &dst_valid_bits, std::string &err);
+                               std::vector<uint64_t> &dst_valid_bits, std::string &err,
+                               bool allow_parallel_blocks = true,
+                               size_t *out_total_bytes = nullptr,
+                               std::vector<uint8_t> *scratch_inner = nullptr);
+
+// Per-RG dictionary-encoded VARCHAR representation decoded directly into a DuckDB VARCHAR
+// dictionary Vector + per-row `sel_t` codes (code 0 == NULL sentinel).
+struct TzdbVarcharDictRgDecoded {
+    uint32_t row_count;
+    uint32_t dict_entries;
+    bool has_null;
+    unique_ptr<Vector> dict_vec;
+    std::vector<sel_t> codes;
+    std::vector<uint32_t> dict_ends_scratch;
+
+    TzdbVarcharDictRgDecoded() : row_count(0u), dict_entries(0u), has_null(false) {}
+};
+
+// Decodes dictionary-encoded VARCHAR chunks (`TZDB_INNER_VARCHAR_DICT_SUBSTREAM` and
+// `TZDB_INNER_VARCHAR_SORTED_FC_DICT`) directly into a DuckDB dictionary Vector + row codes,
+// eliminating flat string expansion and per-row StringVector::AddString calls.
+// Sets `out_used_dict = false` (returning true) for non-dictionary inner codecs.
+bool DecodeTzdbVarcharDictChunkCpu(const TzdbChunkDesc &chunk, const uint8_t *src_bytes,
+                                   TzdbVarcharDictRgDecoded &out_dict, bool &out_used_dict,
+                                   std::string &err, bool allow_parallel_blocks = true,
+                                   std::vector<uint8_t> *scratch_inner = nullptr);
 
 void WriteTzdbFixedSliceToVector(const TzdbColSchema &schema, const uint8_t *values,
                                  const uint64_t *valid_bits, uint32_t src_offset, idx_t count,
@@ -174,10 +204,12 @@ public:
                                  TzdbVarcharDecodeChunkDesc &out_desc) const;
 
     bool DecodeFixedRgCpu(uint32_t col_idx, uint32_t rg_idx, void *dst_values,
-                          uint64_t *dst_valid_bits, std::string &err) const;
+                          uint64_t *dst_valid_bits, std::string &err,
+                          bool prefer_direct = true, bool allow_parallel_blocks = true) const;
     bool DecodeVarcharRgCpu(uint32_t col_idx, uint32_t rg_idx,
                             std::vector<uint32_t> &dst_offsets, std::vector<uint8_t> &dst_bytes,
-                            std::vector<uint64_t> &dst_valid_bits, std::string &err) const;
+                            std::vector<uint64_t> &dst_valid_bits, std::string &err,
+                            bool prefer_direct = true, bool allow_parallel_blocks = true) const;
 
     uint64_t row_start(uint32_t rg_idx) const { return rg_row_starts_[rg_idx]; }
     uint32_t row_count(uint32_t rg_idx) const { return rg_row_counts_[rg_idx]; }
@@ -193,12 +225,13 @@ public:
     bool MatchesDuckSchema(const ColumnList &cols) const;
 
     // Reads compressed chunks for column `col_idx` across the requested RG IDs (or all RGs
-    // 0..rg_count()-1 when `rg_ids == nullptr`). Adjacent chunks are coalesced into 4 KiB-aligned
-    // O_DIRECT reads dispatched via io_uring or a 16-thread pread pool.
+    // 0..rg_count()-1 when `rg_ids == nullptr`). When `prefer_direct == true`, adjacent chunks are
+    // coalesced into 4 KiB-aligned O_DIRECT reads via io_uring or a 16-thread pread pool; when
+    // `prefer_direct == false`, reads through `fd_buffered_` to leverage the OS page cache.
     // `out_offsets[i]` gives the byte offset of the i-th requested RG inside `out_buf`.
     bool ReadColumnChunks(uint32_t col_idx, const uint32_t *rg_ids, uint32_t num_rgs,
                           std::vector<uint8_t> &out_buf, std::vector<uint64_t> &out_offsets,
-                          std::string &err) const;
+                          std::string &err, bool prefer_direct = true) const;
 
     // Exact aligned buffer capacity required by ReadColumnContiguousInto() for the given RGs
     // (or all RGs when `rg_ids == nullptr`).
@@ -236,6 +269,13 @@ public:
                                 std::vector<uint8_t> &out_outer_codecs,
                                 std::vector<uint32_t> &out_comp_bytes, std::string &err) const;
 
+    // Special column-index sentinels accepted by ReadRowsByRowIds() to populate virtual columns
+    // directly without touching disk chunks.
+    enum : uint32_t {
+        kRowIdColSentinel = 0xFFFFFFFFu,
+        kEmptyColSentinel = 0xFFFFFFFEu
+    };
+
     // Fast point-row materialization for top-K / LIMIT row-ID lookups: reads and decodes only
     // the minimal set of touched RGs for the requested columns into `out_chunk`.
     bool FetchRowsByIds(const std::vector<uint32_t> &row_ids,
@@ -245,6 +285,17 @@ public:
     bool FetchRowsByIds64(const std::vector<uint64_t> &row_ids,
                           const std::vector<uint32_t> &col_ids, DataChunk &out_chunk,
                           std::string &err) const;
+
+    // General random-access point-row reader into a DuckDB ColumnDataCollection.
+    // Reads and decodes each touched (column, row-group) at most once using buffered page-cache
+    // I/O (`prefer_direct=false`, `allow_parallel_blocks=false`), handles arbitrary (unsorted or
+    // duplicate) 0-based `row_ids`, preserves exact input order, and emits `kRowIdColSentinel` /
+    // `kEmptyColSentinel` columns directly without disk I/O.
+    bool ReadRowsByRowIds(const std::vector<uint32_t> &col_indices,
+                          const std::vector<LogicalType> &col_types,
+                          const std::vector<uint64_t> &row_ids,
+                          ColumnDataCollection &out_collection,
+                          std::string &error_out) const;
 
     // Substream-only VARCHAR dictionary reader for ungrouped COUNT(DISTINCT varchar_col):
     // reads ONLY substream 0 + substream 1 (dict_ends + dict_bytes), skipping `codes` completely,
@@ -299,7 +350,7 @@ private:
     bool ExecuteAlignedReadSpans(const std::vector<uint64_t> &file_offsets,
                                  const std::vector<uint64_t> &byte_lengths,
                                  const std::vector<void *> &dst_ptrs, bool dst_4k_aligned,
-                                 std::string &err) const;
+                                 std::string &err, bool prefer_direct = true) const;
 
     std::string path_;
     int fd_buffered_;
@@ -343,10 +394,20 @@ private:
     mutable std::mutex transport_mu_;
     mutable std::shared_ptr<AsyncIoTransport> transport_;
 
-    // Bounded storage-level inner-chunk page cache (<= 64 MiB) for point lookups (FetchRowsByIds).
+    // Bounded storage-level inner-chunk page cache for point lookups (FetchRowsByIds /
+    // ReadRowsByRowIds).
     struct PointChunkCacheEntry {
         uint64_t key;
         std::shared_ptr<const std::vector<uint8_t>> inner_bytes;
+    };
+    struct GatheredPointCol {
+        bool is_varchar;
+        std::vector<uint8_t> fixed_vals;
+        std::vector<uint32_t> str_offs;
+        std::vector<uint8_t> str_bytes;
+        std::vector<uint64_t> valid_bits;
+
+        GatheredPointCol() : is_varchar(false) {}
     };
     mutable std::mutex point_cache_mu_;
     mutable std::list<PointChunkCacheEntry> point_cache_lru_;
@@ -354,7 +415,16 @@ private:
     mutable size_t point_cache_bytes_ = 0u;
     std::shared_ptr<const std::vector<uint8_t>> GetOrLoadInnerChunkCached(
         uint32_t col_idx, uint32_t rg_idx, std::string &err) const;
+    bool GatherPointRowsForUniqueCols(const std::vector<uint32_t> &unique_cols,
+                                      const std::vector<uint64_t> &row_ids,
+                                      std::vector<GatheredPointCol> &gathered_out,
+                                      std::string &err) const;
 };
+
+// Builds column-level DuckDB BaseStatistics by aggregating per-RG `.tzdb` ZoneMaps for `col_idx`
+// (min/max bounds, NULL/non-NULL flags, distinct count, and VARCHAR ASCII/unicode metadata).
+unique_ptr<BaseStatistics> BuildTzdbColumnStatistics(const TzdbTableHandle &handle,
+                                                     uint32_t col_idx);
 
 // ============================================================================
 // TzdbRegistry: Thread-Safe Handle Cache, Companion Discovery & Format Switch

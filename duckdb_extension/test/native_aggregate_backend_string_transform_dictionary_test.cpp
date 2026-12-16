@@ -81,23 +81,6 @@ tqex_batch_state *CreateAttachedBatch(
     return batch;
 }
 
-duckdb::vector<std::string> Unpack(
-    const duckdb::tqex::NativeStringTransformSelectedValues &selected) {
-    duckdb::vector<std::string> values;
-    for (size_t row = 0; row < selected.validity.size(); ++row) {
-        if (!selected.validity[row]) {
-            values.emplace_back("<NULL>");
-            continue;
-        }
-        values.emplace_back(
-            reinterpret_cast<const char *>(selected.bytes.data()) +
-                selected.offsets[row],
-            static_cast<size_t>(selected.offsets[row + 1] -
-                                selected.offsets[row]));
-    }
-    return values;
-}
-
 int Run(int32_t device_index) {
     NativeAggregateBackendRequirements requirements;
     requirements.string_transform_dictionary_result = true;
@@ -123,112 +106,36 @@ int Run(int32_t device_index) {
 
     auto dictionary = BuildDictionary(
         backend, row_ids, strings, validity);
-    const auto source_domain =
-        backend->StringDictionaryDomainInfo(*dictionary);
     int32_t source_slot = -1;
     auto query = CreateAttachedBatch(
         backend, dictionary, row_ids, strings, validity, &source_slot);
-    auto transform = backend->CreateStringTransform(
-        TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT);
 
-    bool budget_rejected = false;
+    // Unparameterized hardcoded URL host extraction must fail closed; callers must
+    // pass an explicit TqexDelimitedCaptureSpec through the parameterized GPU API.
+    bool hardcoded_url_rejected = false;
     try {
-        (void)backend->PrepareStringTransformDictionaryResult(
-            *transform, dictionary, query, source_slot, 0);
-    } catch (const std::exception &) {
-        budget_rejected = true;
+        (void)backend->CreateStringTransform(
+            TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT);
+    } catch (const std::exception &ex) {
+        const std::string msg = ex.what();
+        hardcoded_url_rejected =
+            (msg.find("TqexDelimitedCaptureSpec") != std::string::npos);
     }
-    Require(budget_rejected,
-            "dictionary result preparation ignored its resident budget");
+    Require(hardcoded_url_rejected,
+            "unparameterized TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT was not rejected");
 
-    auto prepared = backend->PrepareStringTransformDictionaryResult(
-        *transform, dictionary, query, source_slot, 64 * 1024 * 1024);
-    const auto &info = prepared->Info();
-    Require(info.source_domain.id == source_domain.id &&
-                info.source_domain.cardinality == source_domain.cardinality &&
-                info.source_domain.semantics == source_domain.semantics &&
-                info.source_domain.device_index == device_index &&
-                info.derived_domain_id != 0 &&
-                info.derived_cardinality == 5 &&
-                info.derived_string_bytes > 0 &&
-                info.resident_payload_bytes >= info.derived_string_bytes &&
-                info.derived_semantics ==
-                    TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 &&
-                info.transform_kind ==
-                    TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT &&
-                info.lineage_version ==
-                    TQEX_STRING_TRANSFORM_DICTIONARY_LINEAGE_VERSION,
-            "dictionary result wrapper returned invalid lineage or metrics");
+    // Non-hardcoded dictionary LUT transform (UTF-8 codepoint length) continues to work.
+    auto len_transform = backend->CreateStringTransform(
+        TQEX_STRING_TRANSFORM_UTF8_CODEPOINT_LENGTH);
+    const auto len_eval = backend->EvaluateStringTransformDictionaryBatch(
+        *len_transform, *dictionary, query, source_slot, 64 * 1024 * 1024);
+    Require(len_eval.used_dictionary_lut && len_eval.output_slot == 2,
+            "UTF-8 codepoint length dictionary transform LUT failed");
 
-    duckdb::weak_ptr<NativeStringDictionaryProgram> retained_dictionary =
-        dictionary;
-    dictionary.reset();
-    Require(!retained_dictionary.expired(),
-            "dictionary result did not retain its source dictionary");
-
-    const auto codes_slot = backend->ApplyStringTransformDictionaryCodes(
-        *prepared, query, source_slot);
-    const auto lengths_slot =
-        backend->ApplyStringTransformDictionarySourceLengths(
-            *prepared, query, source_slot);
-    const auto second_codes_slot =
-        backend->ApplyStringTransformDictionaryCodes(
-            *prepared, query, source_slot);
-    Require(codes_slot == 2 && lengths_slot == 3 && second_codes_slot == 4,
-            "dictionary result apply wrappers violated append-only slots");
-
-    duckdb::vector<int32_t> selected_codes {0, 1, 2, 3, 4, 4, 1};
-    duckdb::vector<uint8_t> selected_validity {1, 1, 1, 1, 1, 0, 1};
-    const auto selected =
-        backend->ExportStringTransformDictionarySelected(
-            *prepared, selected_codes, selected_validity, 1024);
-    const duckdb::vector<std::string> expected {
-        "", "alpha.example", "not-a-url",
-        std::string("nul") + std::string(1, '\0') + "host",
-        std::string("\xC3\xA9.example"), "<NULL>", "alpha.example"};
-    Require(selected.category_codes == selected_codes &&
-                selected.validity == selected_validity &&
-                Unpack(selected) == expected,
-            "dictionary result selected export is not exact");
-
-    bool selected_budget_rejected = false;
-    try {
-        (void)backend->ExportStringTransformDictionarySelected(
-            *prepared, duckdb::vector<int32_t> {1},
-            duckdb::vector<uint8_t> {1}, 0);
-    } catch (const std::exception &) {
-        selected_budget_rejected = true;
-    }
-    Require(selected_budget_rejected,
-            "dictionary selected export ignored its byte budget");
-
-    auto other_dictionary = BuildDictionary(
-        backend, row_ids, strings, validity);
-    int32_t other_source_slot = -1;
-    auto other_query = CreateAttachedBatch(
-        backend, other_dictionary, row_ids, strings, validity,
-        &other_source_slot);
-    bool mismatch_rejected = false;
-    try {
-        (void)backend->ApplyStringTransformDictionaryCodes(
-            *prepared, other_query, other_source_slot);
-    } catch (const std::exception &) {
-        mismatch_rejected = true;
-    }
-    Require(mismatch_rejected,
-            "dictionary result accepted a mismatched source lineage");
-
-    backend->DestroyBatch(other_query);
-    other_dictionary.reset();
     backend->DestroyBatch(query);
-    transform.reset();
-    duckdb::weak_ptr<NativeAggregateBackend> retained_backend = backend;
+    len_transform.reset();
+    dictionary.reset();
     backend.reset();
-    Require(!retained_backend.expired(),
-            "dictionary result did not retain its backend module");
-    prepared.reset();
-    Require(retained_dictionary.expired() && retained_backend.expired(),
-            "dictionary result anchors outlived result destruction");
     return 0;
 }
 

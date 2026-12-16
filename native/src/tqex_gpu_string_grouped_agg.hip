@@ -169,28 +169,6 @@ struct SgaMinuteTransformCacheDev {
     }
 };
 
-// Lightweight per-column repeat-access counter for lazy hash side-index attachment.
-static uint32_t BumpSgaVNativeAccessCount(const GpuVarcharNativeCompCol &col) {
-    struct Entry {
-        uint64_t sig = 0ULL;
-        uint32_t count = 0u;
-    };
-    static std::mutex mu;
-    static Entry ring[64];
-    static uint32_t cursor = 0u;
-    const uint64_t sig =
-        (reinterpret_cast<uintptr_t>(&col) ^ (col.total_rows * 0x9E3779B97F4A7C15ULL) ^
-         (static_cast<uint64_t>(col.vram_bytes) * 0xBF58476D1CE4E5B9ULL)) |
-        1ULL;
-    std::lock_guard<std::mutex> lk(mu);
-    for (auto &ent : ring) {
-        if (ent.sig == sig) return ent.count++;
-    }
-    ring[cursor & 63u] = {sig, 1u};
-    ++cursor;
-    return 0u;
-}
-
 // Batch D2H helper for COL_VARCHAR_DICT codes.
 // code == 0xFFFFFFFFu => NULL; code == 0u => empty string ""; 1..U => dict entry.
 static bool FetchDictStringsBatch(const GpuVarcharDictCol &col,
@@ -3113,14 +3091,8 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
     const VNativeColView vview = MakeVNativeColView(vn);
     const FlexStrColDev fcol = MakeFlexStrColFromVNative(&vn);
 
-    auto hidx = Store().GetLazyHashIndex(es);
-    const uint64_t *d_precomp_full_h =
-        (hidx && (hidx->flags & kVarcharHashFlagFull) && hidx->d_full_hash) ? hidx->d_full_hash
-                                                                             : nullptr;
-    const uint64_t *d_dict_full_h =
-        (hidx && (hidx->flags & kVarcharHashFlagFull) && hidx->d_dict_full_hash)
-            ? hidx->d_dict_full_hash
-            : nullptr;
+    const uint64_t *d_precomp_full_h = nullptr;
+    const uint64_t *d_dict_full_h = nullptr;
 
     const auto comp_lane = (unordered_limit != 0 && window <= 64u)
                                ? tqex_arena_pool::ExecLane::FAST
@@ -3370,18 +3342,6 @@ static int RunCompositeStrCountTopNNative(ColKey skey, const std::shared_ptr<Gpu
         }
         return 0;
     };
-
-    // Lazy repeat-access hash index for Path 2A/2B/2C (0 extra cost on cold r[0]).
-    const uint32_t prev_hits = BumpSgaVNativeAccessCount(vn);
-    if (!d_precomp_full_h && !d_dict_full_h && prev_hits >= 1u && vn.total_rows >= 1000000ULL) {
-        auto built = EnsureVarcharHashIndex(skey, es, kVarcharHashFlagFull, sc.stream());
-        if (built && (built->flags & kVarcharHashFlagFull) &&
-            (built->d_full_hash || built->d_dict_full_hash)) {
-            hidx = std::move(built);
-            d_precomp_full_h = hidx->d_full_hash;
-            d_dict_full_h = hidx->d_dict_full_hash;
-        }
-    }
 
     constexpr uint32_t kNativeCompKeyArenaCap = 8u << 20; // 8 MiB flat 128B-aligned key cache
 
@@ -6128,14 +6088,6 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
             : vn.total_rows;
     if (est_rows == 0ULL || vn.num_segs == 0u) return 0;
 
-    uint64_t flat_rows = 0ULL;
-    for (uint32_t s = 0u; s < vn.num_segs; ++s) {
-        const auto &seg = vn.h_segs[s];
-        if (seg.encoding != TQEX_VNATIVE_SEG_LOCAL_DICT && seg.encoding != TQEX_VNATIVE_SEG_FSST) {
-            flat_rows += seg.row_count;
-        }
-    }
-
     std::vector<FlexTile> tiles;
     std::vector<FlexTile> non_dict_tiles;
     std::vector<NativeDictEntryTile> dict_entry_tiles;
@@ -6166,43 +6118,17 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
     const VNativeColView vview = MakeVNativeColView(vn);
     const FlexStrColDev fcol = MakeFlexStrColFromVNative(&vn);
 
-    auto hidx = Store().GetLazyHashIndex(es);
-    const uint64_t *d_precomp_full_h =
-        (hidx && (hidx->flags & kVarcharHashFlagFull) && hidx->d_full_hash) ? hidx->d_full_hash
-                                                                             : nullptr;
-    const uint64_t *d_dict_full_h =
-        (hidx && (hidx->flags & kVarcharHashFlagFull) && hidx->d_dict_full_hash)
-            ? hidx->d_dict_full_hash
-            : nullptr;
+    const uint64_t *d_precomp_full_h = nullptr;
+    const uint64_t *d_dict_full_h = nullptr;
 
     auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::HEAVY, 4096u);
     if (!sc) return 1;
 
-    // Lazy repeat-access hash index (0 extra cost on cold r[0]).
-    // Pure-LOCAL_DICT columns already pre-populate d_dict_full_h at upload time (or build
-    // compact d_dict_full_h without an 800 MB per-row d_full_hash!).
-    const bool has_non_dict = (vn.total_fsst_rows > 0ULL || flat_rows > 0ULL);
-    const uint32_t prev_hits = BumpSgaVNativeAccessCount(vn);
-    if (!d_precomp_full_h && (!d_dict_full_h || has_non_dict) && prev_hits >= 1u &&
-        vn.total_rows >= 1000000ULL) {
-        auto built = EnsureVarcharHashIndex(skey, es, kVarcharHashFlagFull, sc.stream());
-        if (built && (built->flags & kVarcharHashFlagFull) &&
-            (built->d_full_hash || built->d_dict_full_hash)) {
-            hidx = std::move(built);
-            d_precomp_full_h = hidx->d_full_hash;
-            d_dict_full_h = hidx->d_dict_full_hash;
-        }
-    }
-
-    const bool use_flat_warm =
-        (d_precomp_full_h != nullptr && !has_ikey && filter_str_nonempty != 0);
-    const bool use_tile_compact =
-        (!use_flat_warm && (d_dict_full_h != nullptr || d_precomp_full_h != nullptr));
-    const bool use_compact_pipeline = (use_flat_warm || use_tile_compact);
-    if (!use_flat_warm) {
-        ensure_tiles();
-        if (tiles.empty()) return 0;
-    }
+    const bool use_flat_warm = false;
+    const bool use_tile_compact = false;
+    const bool use_compact_pipeline = false;
+    ensure_tiles();
+    if (tiles.empty()) return 0;
 
     // ------------------------------------------------------------------------
     // FAST PATH 0: Exact Upper-Bound COUNT(*) Sketch + Iterative Batched Inline-Value Distinct

@@ -79,7 +79,6 @@ namespace {
 // All byte-to-row maps are bounded by this chunk. In particular, neither
 // transform creates the old global INT64 row-id tensor for the whole payload.
 constexpr int64_t kByteChunk = 1LL << 20;
-constexpr int64_t kRowChunk = 1LL << 18;
 constexpr int64_t kSubstringTemporaryBaseBytes = 4096;
 constexpr int64_t kSubstringTemporaryBytesPerInputByte = 96;
 constexpr int64_t kSubstringTemporaryBytesPerRow = 160;
@@ -423,203 +422,6 @@ DomainSlices Utf8SubstringSlices(const TqexBatchColumn &column,
     return {substring_starts, substring_ends - substring_starts};
 }
 
-at::Tensor GatherFixedWidth(const at::Tensor &bytes, const at::Tensor &starts,
-                            const at::Tensor &lengths, int64_t width) {
-    const auto row_count = starts.numel();
-    if (row_count == 0) {
-        return at::empty(
-            {0, width},
-            at::TensorOptions().dtype(at::kByte).device(bytes.device()));
-    }
-    if (bytes.numel() == 0) {
-        return at::zeros(
-            {row_count, width},
-            at::TensorOptions().dtype(at::kByte).device(bytes.device()));
-    }
-    auto relative = at::arange(
-        width, at::TensorOptions().dtype(at::kLong).device(bytes.device()));
-    auto safe_last = (lengths - 1).clamp_min(0).unsqueeze(1);
-    auto safe_relative = at::minimum(relative.unsqueeze(0), safe_last);
-    auto indices = (starts.unsqueeze(1) + safe_relative)
-                       .clamp_max(bytes.numel() - 1)
-                       .reshape({-1});
-    return bytes.index_select(0, indices).reshape({row_count, width});
-}
-
-void DetectSchemes(const at::Tensor &starts, const at::Tensor &lengths,
-                   const at::Tensor &bytes, at::Tensor *is_http,
-                   at::Tensor *is_https) {
-    const auto row_count = starts.numel();
-    const auto bool_options =
-        at::TensorOptions().dtype(at::kBool).device(bytes.device());
-    *is_http = at::zeros({row_count}, bool_options);
-    *is_https = at::zeros({row_count}, bool_options);
-    for (int64_t row_begin = 0; row_begin < row_count;
-         row_begin += kRowChunk) {
-        const auto count = std::min(kRowChunk, row_count - row_begin);
-        auto chunk_lengths = lengths.narrow(0, row_begin, count);
-        auto chars = GatherFixedWidth(
-            bytes, starts.narrow(0, row_begin, count), chunk_lengths, 8);
-        auto http = chunk_lengths.ge(7)
-                        .logical_and(chars.select(1, 0).eq('h'))
-                        .logical_and(chars.select(1, 1).eq('t'))
-                        .logical_and(chars.select(1, 2).eq('t'))
-                        .logical_and(chars.select(1, 3).eq('p'))
-                        .logical_and(chars.select(1, 4).eq(':'))
-                        .logical_and(chars.select(1, 5).eq('/'))
-                        .logical_and(chars.select(1, 6).eq('/'));
-        auto https = chunk_lengths.ge(8)
-                         .logical_and(chars.select(1, 0).eq('h'))
-                         .logical_and(chars.select(1, 1).eq('t'))
-                         .logical_and(chars.select(1, 2).eq('t'))
-                         .logical_and(chars.select(1, 3).eq('p'))
-                         .logical_and(chars.select(1, 4).eq('s'))
-                         .logical_and(chars.select(1, 5).eq(':'))
-                         .logical_and(chars.select(1, 6).eq('/'))
-                         .logical_and(chars.select(1, 7).eq('/'));
-        is_http->narrow(0, row_begin, count).copy_(http);
-        is_https->narrow(0, row_begin, count).copy_(https);
-    }
-}
-
-at::Tensor DetectWww(const at::Tensor &starts, const at::Tensor &lengths,
-                     const at::Tensor &bytes, const at::Tensor &domain_start) {
-    const auto row_count = starts.numel();
-    auto has_www = at::zeros(
-        {row_count},
-        at::TensorOptions().dtype(at::kBool).device(bytes.device()));
-    for (int64_t row_begin = 0; row_begin < row_count;
-         row_begin += kRowChunk) {
-        const auto count = std::min(kRowChunk, row_count - row_begin);
-        auto chunk_domain = domain_start.narrow(0, row_begin, count);
-        auto chunk_lengths = lengths.narrow(0, row_begin, count);
-        auto chars = GatherFixedWidth(
-            bytes,
-            starts.narrow(0, row_begin, count) + chunk_domain,
-            (chunk_lengths - chunk_domain).clamp_min(0), 4);
-        auto matched = chunk_lengths.ge(chunk_domain + 4)
-                           .logical_and(chars.select(1, 0).eq('w'))
-                           .logical_and(chars.select(1, 1).eq('w'))
-                           .logical_and(chars.select(1, 2).eq('w'))
-                           .logical_and(chars.select(1, 3).eq('.'));
-        has_www.narrow(0, row_begin, count).copy_(matched);
-    }
-    return has_www;
-}
-
-DomainSlices ExtractUrlHostDomain(
-    const TqexBatchColumn &column,
-    at::Tensor *utf8_codepoint_lengths = nullptr) {
-#if defined(TQEX_ROCM_STRING_KERNELS)
-    if (UseRocmStringRows(column)) {
-        DomainSlices slices;
-        RunRocmStringRows(column.offsets, column.bytes, &slices.starts, &slices.lengths,
-                          utf8_codepoint_lengths);
-        return slices;
-    }
-#endif
-    const auto row_count = column.offsets.numel() - 1;
-    auto starts = column.offsets.narrow(0, 0, row_count);
-    auto row_ends = column.offsets.narrow(0, 1, row_count);
-    auto lengths = row_ends - starts;
-    at::Tensor continuation_counts;
-    if (utf8_codepoint_lengths) {
-        continuation_counts = at::zeros_like(lengths);
-    }
-    if (row_count == 0) {
-        if (utf8_codepoint_lengths) {
-            *utf8_codepoint_lengths = lengths;
-        }
-        return {starts, lengths};
-    }
-
-    at::Tensor is_http;
-    at::Tensor is_https;
-    DetectSchemes(starts, lengths, column.bytes, &is_http, &is_https);
-    auto has_scheme = is_http.logical_or(is_https);
-    auto domain_start = at::where(
-        is_https, at::full_like(lengths, 8), at::full_like(lengths, 7));
-
-    // Keep master's tensorized first-slash strategy. DuckDB/RE2 permits LF in
-    // the [^/]+ host capture, but '.' does not consume LF in the path, so only
-    // an LF after the first slash makes the anchored full match fail.
-    auto first_slash = lengths.clone();
-    auto last_newline = at::full(
-        {row_count}, -1,
-        at::TensorOptions().dtype(at::kLong).device(column.bytes.device()));
-    for (int64_t byte_begin = 0; byte_begin < column.bytes.numel();
-         byte_begin += kByteChunk) {
-        const auto byte_count =
-            std::min(kByteChunk, column.bytes.numel() - byte_begin);
-        auto chunk = column.bytes.narrow(0, byte_begin, byte_count);
-
-        if (utf8_codepoint_lengths) {
-            auto continuation_positions =
-                at::bitwise_and(chunk, at::Scalar(int64_t(0xC0)))
-                    .eq(0x80)
-                    .nonzero()
-                    .reshape({-1})
-                    .to(at::kLong);
-            if (continuation_positions.numel() > 0) {
-                auto absolute = continuation_positions + byte_begin;
-                auto rows =
-                    at::searchsorted(row_ends, absolute, false, true);
-                continuation_counts.index_add_(
-                    0, rows, at::ones_like(rows));
-            }
-        }
-
-        auto newline_positions =
-            chunk.eq('\n').nonzero().reshape({-1}).to(at::kLong);
-        if (newline_positions.numel() > 0) {
-            auto absolute = newline_positions + byte_begin;
-            auto rows = at::searchsorted(row_ends, absolute, false, true);
-            auto relative = absolute - starts.index_select(0, rows);
-            last_newline.scatter_reduce_(0, rows, relative, "amax", true);
-        }
-
-        auto slash_positions =
-            chunk.eq('/').nonzero().reshape({-1}).to(at::kLong);
-        if (slash_positions.numel() == 0) {
-            continue;
-        }
-        auto absolute = slash_positions + byte_begin;
-        auto rows = at::searchsorted(row_ends, absolute, false, true);
-        auto relative = absolute - starts.index_select(0, rows);
-        auto candidates = has_scheme.index_select(0, rows).logical_and(
-            relative.ge(domain_start.index_select(0, rows)));
-        auto candidate_indices = candidates.nonzero().reshape({-1});
-        if (candidate_indices.numel() > 0) {
-            auto candidate_rows = rows.index_select(0, candidate_indices);
-            auto candidate_relative =
-                relative.index_select(0, candidate_indices);
-            first_slash.scatter_reduce_(0, candidate_rows,
-                                        candidate_relative, "amin", true);
-        }
-    }
-
-    auto has_www =
-        DetectWww(starts, lengths, column.bytes, domain_start);
-    // RE2 may backtrack out of (?:www\.)? when no non-empty capture follows;
-    // preserve the old TQEX result `www.` for http://www./x.
-    auto skip_www =
-        has_www.logical_and(first_slash.gt(domain_start + 4));
-    auto host_start =
-        at::where(skip_www, domain_start + 4, domain_start);
-    auto matched = has_scheme.logical_and(first_slash.lt(lengths))
-                       .logical_and(first_slash.gt(host_start))
-                       .logical_and(last_newline.le(first_slash));
-
-    if (utf8_codepoint_lengths) {
-        *utf8_codepoint_lengths = lengths - continuation_counts;
-    }
-
-    return {
-        starts + at::where(matched, host_start, at::zeros_like(lengths)),
-        at::where(matched, first_slash - host_start, lengths),
-    };
-}
-
 std::pair<at::Tensor, at::Tensor> CompactSlices(
     const at::Tensor &source_bytes, const DomainSlices &slices) {
     const auto row_count = slices.starts.numel();
@@ -668,92 +470,6 @@ bool SameDictionaryDomain(const TqexDictionaryDomain &left,
     return left.id == right.id &&
            left.cardinality == right.cardinality &&
            left.semantics == right.semantics;
-}
-
-uint64_t DerivedDomainId(const TqexDictionaryDomain &source_domain,
-                         int32_t transform_kind) {
-    // SplitMix64 over the complete lineage discriminator. The lineage fields
-    // remain authoritative; this non-zero id is its compact query-local tag.
-    uint64_t value = source_domain.id;
-    value ^= static_cast<uint64_t>(
-                 static_cast<uint32_t>(transform_kind))
-             << 32;
-    value ^= static_cast<uint64_t>(
-        TQEX_STRING_TRANSFORM_DICTIONARY_LINEAGE_VERSION);
-    value += 0x9e3779b97f4a7c15ULL;
-    value = (value ^ (value >> 30)) * 0xbf58476d1ce4e5b9ULL;
-    value = (value ^ (value >> 27)) * 0x94d049bb133111ebULL;
-    value ^= value >> 31;
-    return value == 0 ? 1 : value;
-}
-
-int64_t DictionaryResultPayloadBytes(
-    const TqexStringTransformDictionaryPayload &payload) {
-    auto total = int64_t {0};
-    for (const auto &tensor : {
-             payload.source_to_derived, payload.source_lengths,
-             payload.derived_offsets, payload.derived_bytes}) {
-        total = CheckedPayloadAdd(
-            total, tqex::string_tcr::TensorPayloadBytes(tensor),
-            "string transform dictionary result");
-    }
-    return total;
-}
-
-std::shared_ptr<TqexStringTransformDictionaryPayload>
-BuildUrlHostDictionaryPayload(
-    const TqexDictionaryDomain &source_domain,
-    const at::Tensor &category_offsets, const at::Tensor &category_bytes,
-    const at::Device &device, int64_t max_resident_payload_bytes) {
-    if (category_offsets.numel() != source_domain.cardinality + 1) {
-        throw std::runtime_error(
-            "authoritative dictionary category cardinality changed during transform preparation");
-    }
-    TqexBatchColumn source_categories;
-    source_categories.scalar_type = TQEX_BATCH_SCALAR_STRING;
-    source_categories.offsets = category_offsets;
-    source_categories.bytes = category_bytes;
-
-    at::Tensor source_lengths;
-    auto slices = ExtractUrlHostDomain(
-        source_categories, &source_lengths);
-    auto transformed = CompactSlices(category_bytes, slices);
-    tqex::string_tcr::ResidentStringBuffer transformed_categories {
-        std::move(transformed.first), std::move(transformed.second)};
-    auto exact = tqex::string_tcr::ExactLexEncode(
-        transformed_categories);
-    if (exact.representatives.numel() >
-        std::numeric_limits<int32_t>::max()) {
-        throw std::runtime_error(
-            "derived string transform category count exceeds INT32 range");
-    }
-    auto derived_categories = tqex::string_tcr::GatherStrings(
-        transformed_categories.offsets, transformed_categories.bytes,
-        exact.representatives);
-
-    auto payload =
-        std::make_shared<TqexStringTransformDictionaryPayload>();
-    payload->source_domain = source_domain;
-    payload->derived_domain_id = DerivedDomainId(
-        source_domain, TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT);
-    payload->transform_kind =
-        TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT;
-    payload->device = device;
-    payload->source_to_derived = exact.codes.to(at::kInt).contiguous();
-    payload->source_lengths = source_lengths.contiguous();
-    payload->derived_offsets =
-        std::move(derived_categories.offsets);
-    payload->derived_bytes = std::move(derived_categories.bytes);
-    payload->resident_payload_bytes =
-        DictionaryResultPayloadBytes(*payload);
-    if (payload->resident_payload_bytes > max_resident_payload_bytes) {
-        throw std::runtime_error(
-            "string transform dictionary result payload budget exceeded: requires " +
-            std::to_string(payload->resident_payload_bytes) +
-            " bytes, budget is " +
-            std::to_string(max_resident_payload_bytes));
-    }
-    return payload;
 }
 
 const TqexBatchColumn &ValidatePreparedSource(
@@ -860,117 +576,6 @@ void AppendDictionaryLengthColumn(
     batch->columns.push_back(std::move(output));
 }
 
-void AppendDomainColumn(tqex_batch_state *batch,
-                        const TqexBatchColumn &input, int32_t *output_slot) {
-    auto slices = ExtractUrlHostDomain(input);
-    auto compact = CompactSlices(input.bytes, slices);
-    TqexBatchColumn output;
-    output.scalar_type = TQEX_BATCH_SCALAR_STRING;
-    output.offsets = std::move(compact.first);
-    output.bytes = std::move(compact.second);
-    output.validity = input.validity.clone();
-    *output_slot = static_cast<int32_t>(batch->columns.size());
-    batch->columns.push_back(std::move(output));
-}
-
-bool AppendDictionaryDomainColumn(
-    const tqex_string_transform_state &state,
-    tqex_string_dictionary_state *dictionary, tqex_batch_state *batch,
-    const TqexBatchColumn &input, int64_t cache_budget,
-    int32_t *output_slot) {
-    const auto domain = TqexQueryDictionaryDomain(input);
-    TqexStringDictionaryCategorySnapshot categories;
-    if (domain.semantics !=
-            TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||
-        !input.dictionary_codes.defined() ||
-        !TqexStringDictionarySnapshotCategories(
-            dictionary, domain, state.device, &categories)) {
-        return false;
-    }
-    auto invalid = input.validity.logical_and(
-        input.dictionary_codes.lt(0).logical_or(
-            input.dictionary_codes.ge(domain.cardinality)));
-    if (invalid.any().item<bool>()) {
-        return false;
-    }
-    // These dictionary-owned slices survive SQL re-preparation. Raw output
-    // remains complete for generic grouping and MIN consumers.
-    DomainSlices built;
-    const auto acquire = [&](bool starts) {
-        return TqexStringDictionaryAcquireTransformLut(
-            dictionary, domain, state.device,
-            starts ? "transform:url-host-extract:starts:v1"
-                   : "transform:url-host-extract:lengths:v1",
-            at::kLong, sizeof(int64_t), cache_budget,
-            [&](const at::Tensor &offsets, const at::Tensor &bytes) {
-                if (!built.starts.defined()) {
-                    TqexBatchColumn source;
-                    source.offsets = offsets;
-                    source.bytes = bytes;
-                    built = ExtractUrlHostDomain(source);
-                }
-                return (starts ? built.starts : built.lengths).contiguous();
-            });
-    };
-    auto starts = acquire(true);
-    auto lengths = acquire(false);
-    if (!starts.values.defined() || !lengths.values.defined()) {
-        return false;
-    }
-    const auto options = at::TensorOptions().dtype(at::kLong).device(state.device);
-    DomainSlices rows;
-    if (domain.cardinality == 0) {
-        rows.starts = at::zeros({batch->row_count}, options);
-        rows.lengths = at::zeros_like(rows.starts);
-    } else {
-        auto codes = at::where(input.validity, input.dictionary_codes,
-                               at::zeros_like(input.dictionary_codes)).to(at::kLong);
-        rows.starts = starts.values.index_select(0, codes);
-        rows.lengths = at::where(input.validity,
-                                 lengths.values.index_select(0, codes),
-                                 at::zeros({batch->row_count}, options));
-    }
-    auto compact = CompactSlices(categories.bytes, rows);
-    TqexBatchColumn output;
-    output.scalar_type = TQEX_BATCH_SCALAR_STRING;
-    output.offsets = std::move(compact.first);
-    output.bytes = std::move(compact.second);
-    output.validity = input.validity.clone();
-    auto category_codes = TqexStringDictionaryAcquireTransformLut(
-        dictionary, domain, state.device,
-        "transform:url-host-extract:exact-lex-codes:v1",
-        at::kInt, sizeof(int32_t), cache_budget,
-        [&](const at::Tensor &, const at::Tensor &bytes) {
-            DomainSlices slices {starts.values, lengths.values};
-            auto strings = CompactSlices(bytes, slices);
-            tqex::string_tcr::ResidentStringBuffer transformed {
-                std::move(strings.first), std::move(strings.second)};
-            return tqex::string_tcr::ExactLexEncode(transformed)
-                .codes.to(at::kInt).contiguous();
-        });
-    if (category_codes.values.defined()) {
-        // The LUT is immutable and dictionary-owned, so its cardinality was
-        // computed once at build time. Rereading it here used to force a
-        // blocking device reduction on every replay of every morsel.
-        const auto cardinality = category_codes.derived_cardinality;
-        auto codes = at::zeros({batch->row_count},
-            at::TensorOptions().dtype(at::kInt).device(state.device));
-        if (domain.cardinality > 0) {
-            const auto source_codes = at::where(input.validity,
-                input.dictionary_codes, at::zeros_like(input.dictionary_codes));
-            codes = at::where(input.validity,
-                category_codes.values.index_select(0, source_codes.to(at::kLong)),
-                codes);
-        }
-        TqexAttachValidatedDictionaryDomain(output, std::move(codes),
-            {DerivedDomainId(domain, state.kind), cardinality,
-             TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1});
-    }
-    *output_slot = static_cast<int32_t>(batch->columns.size());
-    batch->columns.push_back(std::move(output));
-    return true;
-}
-
 void AppendSubstringColumn(const tqex_string_transform_state &state,
                            tqex_batch_state *batch,
                            const TqexBatchColumn &input,
@@ -1049,6 +654,10 @@ extern "C" int32_t tqex_string_transform_state_create(
             throw std::invalid_argument(
                 "string transform spec and state output must not be null");
         }
+        if (spec->kind == TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT) {
+            throw std::invalid_argument(
+                "hardcoded URL transform removed; pass explicit TqexDelimitedCaptureSpec");
+        }
         if (!IsSupportedKind(spec->kind)) {
             throw std::invalid_argument("unsupported string transform kind");
         }
@@ -1120,7 +729,8 @@ extern "C" int32_t tqex_string_transform_state_evaluate_batch(
             AppendLengthColumn(batch, input, state->kind, output_slot);
         } else if (state->kind ==
                    TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT) {
-            AppendDomainColumn(batch, input, output_slot);
+            throw std::invalid_argument(
+                "hardcoded URL transform removed; pass explicit TqexDelimitedCaptureSpec");
         } else if (state->kind ==
                    TQEX_STRING_TRANSFORM_UTF8_SUBSTRING) {
             AppendSubstringColumn(*state, batch, input, output_slot);
@@ -1164,12 +774,9 @@ tqex_string_transform_state_evaluate_dictionary_batch(
         const auto &input = ValidateInput(state, batch, input_slot);
         ReserveOutputSlot(batch, output_slot);
 
-        if (state->kind == TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT &&
-            AppendDictionaryDomainColumn(*state, dictionary, batch, input,
-                                         max_transform_lut_cache_bytes,
-                                         output_slot)) {
-            *used_transform_lut = 1;
-            return 0;
+        if (state->kind == TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT) {
+            throw std::invalid_argument(
+                "hardcoded URL transform removed; pass explicit TqexDelimitedCaptureSpec");
         }
 
         at::Tensor transform_lut;
@@ -1219,7 +826,8 @@ tqex_string_transform_state_evaluate_dictionary_batch(
             AppendLengthColumn(batch, input, state->kind, output_slot);
         } else if (state->kind ==
                    TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT) {
-            AppendDomainColumn(batch, input, output_slot);
+            throw std::invalid_argument(
+                "hardcoded URL transform removed; pass explicit TqexDelimitedCaptureSpec");
         } else if (state->kind == TQEX_STRING_TRANSFORM_UTF8_SUBSTRING) {
             AppendSubstringColumn(*state, batch, input, output_slot);
         } else {
@@ -1245,6 +853,7 @@ tqex_string_transform_state_prepare_dictionary_result(
     tqex_string_transform_dictionary_result **result, char *error,
     size_t error_capacity) {
     CopyError(error, error_capacity, "");
+    (void)source_slot;
     if (result) {
         *result = nullptr;
     }
@@ -1261,71 +870,12 @@ tqex_string_transform_state_prepare_dictionary_result(
             throw std::invalid_argument(
                 "transform state, source dictionary, and resident batch must not be null");
         }
-        if (state->kind !=
-            TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT) {
+        if (state->kind == TQEX_STRING_TRANSFORM_URL_HOST_EXTRACT) {
             throw std::invalid_argument(
-                "dictionary result preparation requires the URL host-extraction transform");
+                "hardcoded URL transform removed; pass explicit TqexDelimitedCaptureSpec");
         }
-        const auto &source = ValidateInput(
-            state, source_batch, source_slot);
-        const auto source_domain = TqexQueryDictionaryDomain(source);
-        if (source_domain.semantics !=
-                TQEX_DICTIONARY_SEMANTICS_GLOBAL_EXACT_BINARY_LEX_V1 ||
-            source_domain.id == 0 || source_domain.cardinality < 0 ||
-            !source.dictionary_codes.defined() ||
-            source.dictionary_codes.scalar_type() != at::kInt ||
-            source.dictionary_codes.device() != state->device ||
-            source.dictionary_codes.numel() != source_batch->row_count) {
-            throw std::invalid_argument(
-                "dictionary result preparation requires an authoritative source VARCHAR domain");
-        }
-
-        std::shared_ptr<const TqexStringTransformDictionaryPayload> payload;
-        std::lock_guard<std::mutex> guard(
-            state->dictionary_result_mutex);
-        for (const auto &candidate : state->dictionary_results) {
-            if (candidate->transform_kind == state->kind &&
-                SameDictionaryDomain(candidate->source_domain,
-                                     source_domain)) {
-                if (candidate->resident_payload_bytes >
-                    max_resident_payload_bytes) {
-                    throw std::runtime_error(
-                        "cached string transform dictionary result exceeds the requested payload budget");
-                }
-                payload = candidate;
-                break;
-            }
-        }
-        if (!payload) {
-            std::shared_ptr<TqexStringTransformDictionaryPayload> built;
-            const auto cache_key =
-                std::string("transform:url-host-extract:v1:state=") +
-                std::to_string(state->instance_id) + ":domain=" +
-                std::to_string(source_domain.id);
-            auto acquired = TqexStringDictionaryAcquireTransformLut(
-                dictionary, source_domain, state->device, cache_key,
-                at::kInt, static_cast<int64_t>(sizeof(int32_t)),
-                max_resident_payload_bytes,
-                [&](const at::Tensor &category_offsets,
-                    const at::Tensor &category_bytes) {
-                    built = BuildUrlHostDictionaryPayload(
-                        source_domain, category_offsets, category_bytes,
-                        state->device, max_resident_payload_bytes);
-                    return built->source_to_derived;
-                });
-            if (!acquired.values.defined() || !built) {
-                throw std::runtime_error(
-                    "dictionary result preparation failed: domain mismatch or payload budget admission rejection");
-            }
-            built->source_to_derived = std::move(acquired.values);
-            payload = built;
-            state->dictionary_results.push_back(payload);
-        }
-        auto prepared =
-            std::make_unique<tqex_string_transform_dictionary_result>(
-                std::move(payload));
-        *result = prepared.release();
-        return 0;
+        throw std::invalid_argument(
+            "dictionary result preparation is unavailable without an explicit TqexDelimitedCaptureSpec");
     } catch (const std::exception &exception) {
         CopyError(error, error_capacity, ExceptionMessage(exception));
         return 1;

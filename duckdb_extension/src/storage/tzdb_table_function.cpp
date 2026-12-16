@@ -474,6 +474,8 @@ struct ScanTzdbGlobalState : public GlobalTableFunctionState {
     std::vector<idx_t> projection_ids;
     std::vector<LogicalType> output_types; // aligned 1:1 with column_ids
     std::vector<uint8_t> col_needed;       // aligned 1:1 with column_ids
+    std::vector<uint8_t> col_is_filter;    // aligned 1:1 with column_ids
+    std::vector<idx_t> filter_col_indices; // scan column indices referenced by filters
     std::vector<uint32_t> active_rgs;
     unique_ptr<TableFilterSet> filters_copy;
     std::atomic<size_t> next_rg_cursor;
@@ -485,13 +487,26 @@ struct ScanTzdbGlobalState : public GlobalTableFunctionState {
 };
 
 struct DecodedRgColBuf {
+    bool decoded_for_current_rg;
     bool is_varchar;
+    bool is_all_null;
+    bool all_valid;
+    bool is_dict;
     std::vector<uint8_t> fixed_vals;
     std::vector<uint32_t> str_offs;
     std::vector<uint8_t> str_bytes;
+    size_t str_logical_bytes;
     std::vector<uint64_t> valid_bits;
+    TzdbVarcharDictRgDecoded dict_decoded;
+    std::string dict_id;
 
-    DecodedRgColBuf() : is_varchar(false) {}
+    DecodedRgColBuf()
+        : decoded_for_current_rg(false),
+          is_varchar(false),
+          is_all_null(false),
+          all_valid(true),
+          is_dict(false),
+          str_logical_bytes(0u) {}
 };
 
 struct ScanTzdbLocalState : public LocalTableFunctionState {
@@ -500,8 +515,13 @@ struct ScanTzdbLocalState : public LocalTableFunctionState {
     uint64_t rg_row_start;
     uint32_t rg_row_count;
     uint32_t row_in_rg;
-    // Decoded columns aligned 1:1 with gstate.column_ids (only populated for needed real cols).
+    // Decoded columns aligned 1:1 with gstate.column_ids (populated lazily per RG).
     std::vector<DecodedRgColBuf> decoded_cols;
+
+    // Reusable per-thread I/O & outer decompression scratch buffers (zero per-RG realloc).
+    std::vector<uint8_t> comp_buf;
+    std::vector<uint64_t> comp_offs;
+    std::vector<uint8_t> zstd_inner;
 
     DataChunk filter_chunk;
     bool has_filter_chunk;
@@ -561,6 +581,22 @@ unique_ptr<NodeStatistics> ScanTzdbCardinality(ClientContext &context,
     return make_uniq<NodeStatistics>(rows, rows);
 }
 
+unique_ptr<BaseStatistics> ScanTzdbStatistics(ClientContext &context,
+                                              const FunctionData *bind_data_p,
+                                              column_t column_index) {
+    (void)context;
+    if (!bind_data_p) {
+        return nullptr;
+    }
+    const auto &bind_data = bind_data_p->Cast<ScanTzdbBindData>();
+    if (!bind_data.handle || column_index == COLUMN_IDENTIFIER_ROW_ID ||
+        column_index == COLUMN_IDENTIFIER_EMPTY ||
+        column_index >= bind_data.handle->num_cols()) {
+        return nullptr;
+    }
+    return BuildTzdbColumnStatistics(*bind_data.handle, static_cast<uint32_t>(column_index));
+}
+
 unique_ptr<GlobalTableFunctionState> ScanTzdbInitGlobal(ClientContext &context,
                                                         TableFunctionInitInput &input) {
     const auto &bind_data = input.bind_data->Cast<ScanTzdbBindData>();
@@ -600,6 +636,17 @@ unique_ptr<GlobalTableFunctionState> ScanTzdbInitGlobal(ClientContext &context,
                 if (it->first < gstate->col_needed.size()) {
                     gstate->col_needed[it->first] = 1u;
                 }
+            }
+        }
+    }
+
+    gstate->col_is_filter.assign(gstate->column_ids.size(), 0u);
+    if (gstate->filters_copy) {
+        for (auto it = gstate->filters_copy->filters.begin();
+             it != gstate->filters_copy->filters.end(); ++it) {
+            if (it->first < gstate->col_is_filter.size() && gstate->col_is_filter[it->first] == 0u) {
+                gstate->col_is_filter[it->first] = 1u;
+                gstate->filter_col_indices.push_back(it->first);
             }
         }
     }
@@ -698,35 +745,298 @@ unique_ptr<LocalTableFunctionState> ScanTzdbInitLocal(ExecutionContext &context,
     return unique_ptr<LocalTableFunctionState>(lstate.release());
 }
 
-void EmitDecodedColToVector(const TzdbTableHandle &handle, column_t cid,
-                            const DecodedRgColBuf &dbuf, uint64_t rg_row_start,
-                            uint32_t row_in_rg, idx_t emit_count, Vector &dst_vec) {
+void EnsureColDecodedForCurrentRg(const TzdbTableHandle &handle,
+                                  const ScanTzdbGlobalState &gstate,
+                                  ScanTzdbLocalState &lstate, idx_t scan_col_idx) {
+    DecodedRgColBuf &dbuf = lstate.decoded_cols[scan_col_idx];
+    if (dbuf.decoded_for_current_rg) {
+        return;
+    }
+    dbuf.decoded_for_current_rg = true;
+    dbuf.is_all_null = false;
+    dbuf.all_valid = true;
+    dbuf.is_dict = false;
+
+    const column_t cid = gstate.column_ids[scan_col_idx];
+    if (cid == COLUMN_IDENTIFIER_ROW_ID || cid == COLUMN_IDENTIFIER_EMPTY ||
+        cid >= handle.num_cols()) {
+        return;
+    }
+
+    const uint32_t col_idx = static_cast<uint32_t>(cid);
+    const uint32_t rg = lstate.current_rg;
+    const TzdbColSchema &sc = handle.col_schema(col_idx);
+    const TzdbChunkDesc &cd = handle.chunk(col_idx, rg);
+
+    dbuf.is_varchar = (sc.logical_type == TZDB_TYPE_VARCHAR);
+    if (cd.row_count == 0u || cd.validity_mode == TZDB_VAL_ALL_NULL) {
+        dbuf.is_all_null = true;
+        dbuf.all_valid = false;
+        return;
+    }
+
+    std::string err;
+    if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA) {
+        dbuf.fixed_vals.resize(static_cast<size_t>(cd.row_count) * sc.type_width);
+        if (cd.validity_mode == TZDB_VAL_ALL_VALID) {
+            dbuf.all_valid = true;
+            if (!handle.DecodeFixedRgCpu(col_idx, rg, dbuf.fixed_vals.data(), nullptr, err,
+                                         /*prefer_direct=*/false,
+                                         /*allow_parallel_blocks=*/false)) {
+                throw InvalidInputException("tqex_scan_tzdb ref decode failed: %s", err.c_str());
+            }
+        } else {
+            dbuf.all_valid = false;
+            dbuf.valid_bits.resize((cd.row_count + 63u) / 64u, 0ULL);
+            if (!handle.DecodeFixedRgCpu(
+                    col_idx, rg, dbuf.fixed_vals.data(),
+                    dbuf.valid_bits.empty() ? nullptr : dbuf.valid_bits.data(), err,
+                    /*prefer_direct=*/false, /*allow_parallel_blocks=*/false)) {
+                throw InvalidInputException("tqex_scan_tzdb ref decode failed: %s", err.c_str());
+            }
+        }
+        AddStorageCompressedSegsLoaded(1);
+        return;
+    }
+    if (cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
+        dbuf.all_valid = false;
+        if (!handle.DecodeVarcharRgCpu(col_idx, rg, dbuf.str_offs, dbuf.str_bytes,
+                                       dbuf.valid_bits, err, /*prefer_direct=*/false,
+                                       /*allow_parallel_blocks=*/false)) {
+            throw InvalidInputException("tqex_scan_tzdb ref decode failed: %s", err.c_str());
+        }
+        dbuf.str_logical_bytes = dbuf.str_bytes.size();
+        AddStorageCompressedSegsLoaded(1);
+        return;
+    }
+
+    // Use buffered I/O (fd_buffered_) to leverage the OS page cache and reuse scratch buffers.
+    if (!handle.ReadColumnChunks(col_idx, &rg, 1u, lstate.comp_buf, lstate.comp_offs, err,
+                                 /*prefer_direct=*/false)) {
+        throw IOException("tqex_scan_tzdb read failed: %s", err.c_str());
+    }
+    const uint8_t *src =
+        (cd.compressed_bytes > 0u) ? (lstate.comp_buf.data() + lstate.comp_offs[0]) : nullptr;
+
+    if (!dbuf.is_varchar) {
+        dbuf.fixed_vals.resize(static_cast<size_t>(cd.row_count) * sc.type_width);
+        if (cd.validity_mode == TZDB_VAL_ALL_VALID) {
+            dbuf.all_valid = true;
+            if (!DecodeTzdbFixedChunkCpu(cd, sc, src, dbuf.fixed_vals.data(), nullptr, err,
+                                         /*allow_parallel_blocks=*/false, &lstate.zstd_inner)) {
+                throw InvalidInputException("tqex_scan_tzdb decode failed: %s", err.c_str());
+            }
+        } else {
+            dbuf.all_valid = false;
+            dbuf.valid_bits.resize((cd.row_count + 63u) / 64u, 0ULL);
+            if (!DecodeTzdbFixedChunkCpu(
+                    cd, sc, src, dbuf.fixed_vals.data(),
+                    dbuf.valid_bits.empty() ? nullptr : dbuf.valid_bits.data(), err,
+                    /*allow_parallel_blocks=*/false, &lstate.zstd_inner)) {
+                throw InvalidInputException("tqex_scan_tzdb decode failed: %s", err.c_str());
+            }
+        }
+    } else {
+        bool used_dict = false;
+        if (cd.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM ||
+            cd.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT) {
+            if (!DecodeTzdbVarcharDictChunkCpu(cd, src, dbuf.dict_decoded, used_dict, err,
+                                               /*allow_parallel_blocks=*/false,
+                                               &lstate.zstd_inner)) {
+                throw InvalidInputException("tqex_scan_tzdb dict decode failed: %s", err.c_str());
+            }
+        }
+        if (used_dict) {
+            dbuf.is_dict = true;
+            dbuf.all_valid = !dbuf.dict_decoded.has_null;
+            dbuf.dict_id = "tzdb_" + std::to_string(handle.table_hash()) + "_" +
+                           std::to_string(col_idx) + "_" + std::to_string(rg);
+        } else {
+            dbuf.all_valid = (cd.validity_mode == TZDB_VAL_ALL_VALID);
+            if (!DecodeTzdbVarcharChunkCpu(cd, src, dbuf.str_offs, dbuf.str_bytes, dbuf.valid_bits,
+                                           err, /*allow_parallel_blocks=*/false,
+                                           &dbuf.str_logical_bytes, &lstate.zstd_inner)) {
+                throw InvalidInputException("tqex_scan_tzdb decode failed: %s", err.c_str());
+            }
+        }
+    }
+    AddStorageCompressedSegsLoaded(1);
+}
+
+inline bool TzdbBitValid(const uint64_t *valid_bits, uint32_t idx) {
+    if (!valid_bits) {
+        return true;
+    }
+    return ((valid_bits[idx >> 6u] >> (idx & 63u)) & 1ULL) != 0ULL;
+}
+
+template <typename T>
+void GatherFixedSelected(const uint8_t *src_raw, const uint64_t *valid_bits, uint32_t row_in_rg,
+                         const SelectionVector &row_sel, idx_t out_count, Vector &dst_vec) {
+    const T *src = reinterpret_cast<const T *>(src_raw);
+    T *dst = FlatVector::GetData<T>(dst_vec);
+    auto &validity = FlatVector::Validity(dst_vec);
+    validity.Reset(std::max<idx_t>(out_count, STANDARD_VECTOR_SIZE));
+    if (valid_bits == nullptr) {
+        for (idx_t r = 0; r < out_count; ++r) {
+            dst[r] = src[row_in_rg + static_cast<uint32_t>(row_sel.get_index(r))];
+        }
+    } else {
+        for (idx_t r = 0; r < out_count; ++r) {
+            const uint32_t s = row_in_rg + static_cast<uint32_t>(row_sel.get_index(r));
+            if (!TzdbBitValid(valid_bits, s)) {
+                validity.SetInvalid(r);
+                dst[r] = T();
+            } else {
+                dst[r] = src[s];
+            }
+        }
+    }
+}
+
+void EmitDecodedColToVectorSelected(const TzdbTableHandle &handle, column_t cid,
+                                    DecodedRgColBuf &dbuf, uint64_t rg_row_start,
+                                    uint32_t row_in_rg, const SelectionVector *row_sel,
+                                    idx_t out_count, Vector &dst_vec) {
     if (cid == COLUMN_IDENTIFIER_ROW_ID) {
         if (dst_vec.GetType().id() == LogicalTypeId::BIGINT) {
             int64_t *dst = FlatVector::GetData<int64_t>(dst_vec);
-            FlatVector::Validity(dst_vec).SetAllValid(emit_count);
+            FlatVector::Validity(dst_vec).Reset(std::max<idx_t>(out_count, STANDARD_VECTOR_SIZE));
             const uint64_t base = rg_row_start + row_in_rg;
-            for (idx_t r = 0; r < emit_count; ++r) {
-                dst[r] = static_cast<int64_t>(base + static_cast<uint64_t>(r));
+            if (row_sel == nullptr) {
+                for (idx_t r = 0; r < out_count; ++r) {
+                    dst[r] = static_cast<int64_t>(base + static_cast<uint64_t>(r));
+                }
+            } else {
+                for (idx_t r = 0; r < out_count; ++r) {
+                    dst[r] = static_cast<int64_t>(base + static_cast<uint64_t>(row_sel->get_index(r)));
+                }
             }
         } else {
             dst_vec.Reference(Value(dst_vec.GetType()));
         }
         return;
     }
-    if (cid == COLUMN_IDENTIFIER_EMPTY || cid >= handle.num_cols()) {
+    if (cid == COLUMN_IDENTIFIER_EMPTY || cid >= handle.num_cols() || dbuf.is_all_null) {
         dst_vec.Reference(Value(dst_vec.GetType()));
         return;
     }
+
     const uint32_t col_idx = static_cast<uint32_t>(cid);
     const TzdbColSchema &sc = handle.col_schema(col_idx);
-    const uint64_t *vptr = dbuf.valid_bits.empty() ? nullptr : dbuf.valid_bits.data();
-    if (!dbuf.is_varchar) {
-        WriteTzdbFixedSliceToVector(sc, dbuf.fixed_vals.data(), vptr, row_in_rg, emit_count,
+
+    if (dbuf.is_varchar) {
+        if (dbuf.is_dict && dbuf.dict_decoded.dict_vec) {
+            // Allocate an owned SelectionVector (<= 8 KiB) so emitted DictionaryVectors remain
+            // 100% refcounted and safe across subsequent chunks / row groups.
+            SelectionVector slice_sel(std::max<idx_t>(out_count, static_cast<idx_t>(1)));
+            sel_t *sptr = slice_sel.data();
+            const sel_t *rg_codes = dbuf.dict_decoded.codes.data() + row_in_rg;
+            if (row_sel == nullptr) {
+                if (out_count > 0u) {
+                    std::memcpy(sptr, rg_codes, static_cast<size_t>(out_count) * sizeof(sel_t));
+                }
+            } else {
+                for (idx_t r = 0; r < out_count; ++r) {
+                    sptr[r] = rg_codes[row_sel->get_index(r)];
+                }
+            }
+            dst_vec.Dictionary(*dbuf.dict_decoded.dict_vec, dbuf.dict_decoded.dict_entries,
+                               slice_sel, out_count);
+            DictionaryVector::SetDictionaryId(dst_vec, dbuf.dict_id);
+            return;
+        }
+
+        const uint64_t *vptr =
+            dbuf.all_valid ? nullptr : (dbuf.valid_bits.empty() ? nullptr : dbuf.valid_bits.data());
+        if (row_sel == nullptr) {
+            WriteTzdbVarcharSliceToVector(dbuf.str_offs.data(), dbuf.str_bytes.data(), vptr,
+                                          row_in_rg, out_count, dst_vec);
+            return;
+        }
+        auto &validity = FlatVector::Validity(dst_vec);
+        validity.Reset(std::max<idx_t>(out_count, STANDARD_VECTOR_SIZE));
+        string_t *dst = FlatVector::GetData<string_t>(dst_vec);
+        const uint32_t *offs = dbuf.str_offs.data();
+        const uint8_t *bytes = dbuf.str_bytes.data();
+        for (idx_t r = 0; r < out_count; ++r) {
+            const uint32_t s = row_in_rg + static_cast<uint32_t>(row_sel->get_index(r));
+            if (!TzdbBitValid(vptr, s)) {
+                validity.SetInvalid(r);
+                continue;
+            }
+            const uint32_t b0 = offs[s];
+            const uint32_t b1 = offs[s + 1u];
+            const idx_t slen = static_cast<idx_t>(b1 - b0);
+            const char *sptr = (slen > 0u) ? reinterpret_cast<const char *>(bytes + b0) : "";
+            dst[r] = StringVector::AddString(dst_vec, sptr, slen);
+        }
+        return;
+    }
+
+    const uint64_t *vptr =
+        dbuf.all_valid ? nullptr : (dbuf.valid_bits.empty() ? nullptr : dbuf.valid_bits.data());
+    if (row_sel == nullptr) {
+        WriteTzdbFixedSliceToVector(sc, dbuf.fixed_vals.data(), vptr, row_in_rg, out_count,
                                     dst_vec);
-    } else {
-        WriteTzdbVarcharSliceToVector(dbuf.str_offs.data(), dbuf.str_bytes.data(), vptr, row_in_rg,
-                                      emit_count, dst_vec);
+        return;
+    }
+
+    if (sc.logical_type == TZDB_TYPE_BOOL) {
+        bool *dst = FlatVector::GetData<bool>(dst_vec);
+        auto &validity = FlatVector::Validity(dst_vec);
+        validity.Reset(std::max<idx_t>(out_count, STANDARD_VECTOR_SIZE));
+        const uint8_t *vals = dbuf.fixed_vals.data();
+        for (idx_t r = 0; r < out_count; ++r) {
+            const uint32_t s = row_in_rg + static_cast<uint32_t>(row_sel->get_index(r));
+            if (!TzdbBitValid(vptr, s)) {
+                validity.SetInvalid(r);
+                dst[r] = false;
+            } else {
+                dst[r] = (vals[s] != 0u);
+            }
+        }
+        return;
+    }
+
+    switch (sc.type_width) {
+    case 1u:
+        GatherFixedSelected<uint8_t>(dbuf.fixed_vals.data(), vptr, row_in_rg, *row_sel, out_count,
+                                     dst_vec);
+        return;
+    case 2u:
+        GatherFixedSelected<uint16_t>(dbuf.fixed_vals.data(), vptr, row_in_rg, *row_sel, out_count,
+                                      dst_vec);
+        return;
+    case 4u:
+        GatherFixedSelected<uint32_t>(dbuf.fixed_vals.data(), vptr, row_in_rg, *row_sel, out_count,
+                                      dst_vec);
+        return;
+    case 8u:
+        GatherFixedSelected<uint64_t>(dbuf.fixed_vals.data(), vptr, row_in_rg, *row_sel, out_count,
+                                      dst_vec);
+        return;
+    case 16u:
+        GatherFixedSelected<hugeint_t>(dbuf.fixed_vals.data(), vptr, row_in_rg, *row_sel,
+                                       out_count, dst_vec);
+        return;
+    default: {
+        auto &validity = FlatVector::Validity(dst_vec);
+        validity.Reset(std::max<idx_t>(out_count, STANDARD_VECTOR_SIZE));
+        uint8_t *dst = FlatVector::GetData<uint8_t>(dst_vec);
+        const uint32_t eb = sc.type_width;
+        for (idx_t r = 0; r < out_count; ++r) {
+            const uint32_t s = row_in_rg + static_cast<uint32_t>(row_sel->get_index(r));
+            if (!TzdbBitValid(vptr, s)) {
+                validity.SetInvalid(r);
+                std::memset(dst + static_cast<size_t>(r) * eb, 0, eb);
+            } else {
+                std::memcpy(dst + static_cast<size_t>(r) * eb,
+                            dbuf.fixed_vals.data() + static_cast<size_t>(s) * eb, eb);
+            }
+        }
+        return;
+    }
     }
 }
 
@@ -754,71 +1064,10 @@ void ScanTzdbFunction(ClientContext &context, TableFunctionInput &input, DataChu
             lstate.rg_row_count = handle.row_count(rg);
             lstate.row_in_rg = 0u;
             lstate.has_rg = true;
-
-            int64_t segs_loaded = 0;
-            for (size_t i = 0; i < gstate.column_ids.size(); ++i) {
-                if (i < gstate.col_needed.size() && gstate.col_needed[i] == 0u) {
-                    continue;
-                }
-                const column_t cid = gstate.column_ids[i];
-                if (cid == COLUMN_IDENTIFIER_ROW_ID || cid == COLUMN_IDENTIFIER_EMPTY ||
-                    cid >= handle.num_cols()) {
-                    continue;
-                }
-                const uint32_t col_idx = static_cast<uint32_t>(cid);
-                const TzdbColSchema &sc = handle.col_schema(col_idx);
-                const TzdbChunkDesc &cd = handle.chunk(col_idx, rg);
-
-                DecodedRgColBuf &dbuf = lstate.decoded_cols[i];
-                dbuf.is_varchar = (sc.logical_type == TZDB_TYPE_VARCHAR);
-                std::string err;
-
-                if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA) {
-                    dbuf.fixed_vals.resize(static_cast<size_t>(cd.row_count) * sc.type_width);
-                    dbuf.valid_bits.resize((cd.row_count + 63u) / 64u, 0ULL);
-                    if (!handle.DecodeFixedRgCpu(
-                            col_idx, rg, dbuf.fixed_vals.data(),
-                            dbuf.valid_bits.empty() ? nullptr : dbuf.valid_bits.data(), err)) {
-                        throw InvalidInputException("tqex_scan_tzdb ref decode failed: %s",
-                                                    err.c_str());
-                    }
-                } else if (cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK) {
-                    if (!handle.DecodeVarcharRgCpu(col_idx, rg, dbuf.str_offs, dbuf.str_bytes,
-                                                   dbuf.valid_bits, err)) {
-                        throw InvalidInputException("tqex_scan_tzdb ref decode failed: %s",
-                                                    err.c_str());
-                    }
-                } else {
-                    std::vector<uint8_t> comp_buf;
-                    std::vector<uint64_t> comp_offs;
-                    if (!handle.ReadColumnChunks(col_idx, &rg, 1u, comp_buf, comp_offs, err)) {
-                        throw IOException("tqex_scan_tzdb read failed: %s", err.c_str());
-                    }
-                    const uint8_t *src =
-                        (cd.compressed_bytes > 0u) ? (comp_buf.data() + comp_offs[0]) : nullptr;
-                    if (!dbuf.is_varchar) {
-                        dbuf.fixed_vals.resize(static_cast<size_t>(cd.row_count) * sc.type_width);
-                        dbuf.valid_bits.resize((cd.row_count + 63u) / 64u, 0ULL);
-                        if (!DecodeTzdbFixedChunkCpu(
-                                cd, sc, src, dbuf.fixed_vals.data(),
-                                dbuf.valid_bits.empty() ? nullptr : dbuf.valid_bits.data(), err)) {
-                            throw InvalidInputException("tqex_scan_tzdb decode failed: %s",
-                                                        err.c_str());
-                        }
-                    } else {
-                        if (!DecodeTzdbVarcharChunkCpu(cd, src, dbuf.str_offs, dbuf.str_bytes,
-                                                       dbuf.valid_bits, err)) {
-                            throw InvalidInputException("tqex_scan_tzdb decode failed: %s",
-                                                        err.c_str());
-                        }
-                    }
-                }
-                ++segs_loaded;
+            for (size_t i = 0; i < lstate.decoded_cols.size(); ++i) {
+                lstate.decoded_cols[i].decoded_for_current_rg = false;
             }
             AddStorageRgLoaded(1);
-            if (segs_loaded > 0) {
-                AddStorageCompressedSegsLoaded(segs_loaded);
-            }
         }
 
         const uint32_t remaining = lstate.rg_row_count - lstate.row_in_rg;
@@ -832,38 +1081,64 @@ void ScanTzdbFunction(ClientContext &context, TableFunctionInput &input, DataChu
         const uint32_t cur_row_in_rg = lstate.row_in_rg;
         lstate.row_in_rg += static_cast<uint32_t>(emit_count);
 
+        // Path 1: No projection pruning (output aligns 1:1 with gstate.column_ids).
         if (gstate.projection_ids.empty()) {
-            output.Reset();
-            for (size_t i = 0; i < gstate.column_ids.size(); ++i) {
-                EmitDecodedColToVector(handle, gstate.column_ids[i], lstate.decoded_cols[i],
-                                       lstate.rg_row_start, cur_row_in_rg, emit_count,
-                                       output.data[i]);
-            }
-            output.SetCardinality(emit_count);
-
             if (lstate.filter_executor) {
+                // Filter-before-decode: decode & emit ONLY filter columns first!
+                output.Reset();
+                for (size_t fi = 0; fi < gstate.filter_col_indices.size(); ++fi) {
+                    const idx_t col_slot = gstate.filter_col_indices[fi];
+                    EnsureColDecodedForCurrentRg(handle, gstate, lstate, col_slot);
+                    EmitDecodedColToVectorSelected(handle, gstate.column_ids[col_slot],
+                                                   lstate.decoded_cols[col_slot],
+                                                   lstate.rg_row_start, cur_row_in_rg, nullptr,
+                                                   emit_count, output.data[col_slot]);
+                }
+                output.SetCardinality(emit_count);
                 const idx_t sel_cnt = lstate.filter_executor->SelectExpression(output, lstate.sel);
                 if (sel_cnt == 0u) {
                     continue;
                 }
-                if (sel_cnt < emit_count) {
-                    output.Slice(lstate.sel, sel_cnt);
+                const SelectionVector *row_sel = (sel_cnt < emit_count) ? &lstate.sel : nullptr;
+                if (row_sel != nullptr) {
+                    for (size_t fi = 0; fi < gstate.filter_col_indices.size(); ++fi) {
+                        output.data[gstate.filter_col_indices[fi]].Slice(lstate.sel, sel_cnt);
+                    }
                 }
+                for (size_t i = 0; i < gstate.column_ids.size(); ++i) {
+                    if (gstate.col_is_filter[i] != 0u) {
+                        continue;
+                    }
+                    EnsureColDecodedForCurrentRg(handle, gstate, lstate, i);
+                    EmitDecodedColToVectorSelected(handle, gstate.column_ids[i],
+                                                   lstate.decoded_cols[i], lstate.rg_row_start,
+                                                   cur_row_in_rg, row_sel, sel_cnt, output.data[i]);
+                }
+                output.SetCardinality(sel_cnt);
+                return;
             }
+
+            output.Reset();
+            for (size_t i = 0; i < gstate.column_ids.size(); ++i) {
+                EnsureColDecodedForCurrentRg(handle, gstate, lstate, i);
+                EmitDecodedColToVectorSelected(handle, gstate.column_ids[i], lstate.decoded_cols[i],
+                                               lstate.rg_row_start, cur_row_in_rg, nullptr,
+                                               emit_count, output.data[i]);
+            }
+            output.SetCardinality(emit_count);
             return;
         }
 
+        // Path 2: Filter pushdown + projection pruning (filter-before-decode, zero triple copy).
         if (lstate.filter_executor && lstate.has_filter_chunk) {
             lstate.filter_chunk.Reset();
-            for (size_t i = 0; i < gstate.column_ids.size(); ++i) {
-                if (gstate.col_needed[i] == 0u) {
-                    lstate.filter_chunk.data[i].Reference(
-                        Value(lstate.filter_chunk.data[i].GetType()));
-                    continue;
-                }
-                EmitDecodedColToVector(handle, gstate.column_ids[i], lstate.decoded_cols[i],
-                                       lstate.rg_row_start, cur_row_in_rg, emit_count,
-                                       lstate.filter_chunk.data[i]);
+            for (size_t fi = 0; fi < gstate.filter_col_indices.size(); ++fi) {
+                const idx_t col_slot = gstate.filter_col_indices[fi];
+                EnsureColDecodedForCurrentRg(handle, gstate, lstate, col_slot);
+                EmitDecodedColToVectorSelected(handle, gstate.column_ids[col_slot],
+                                               lstate.decoded_cols[col_slot], lstate.rg_row_start,
+                                               cur_row_in_rg, nullptr, emit_count,
+                                               lstate.filter_chunk.data[col_slot]);
             }
             lstate.filter_chunk.SetCardinality(emit_count);
             const idx_t sel_cnt =
@@ -871,27 +1146,27 @@ void ScanTzdbFunction(ClientContext &context, TableFunctionInput &input, DataChu
             if (sel_cnt == 0u) {
                 continue;
             }
+            const SelectionVector *row_sel = (sel_cnt < emit_count) ? &lstate.sel : nullptr;
             output.Reset();
             for (size_t out_i = 0; out_i < gstate.projection_ids.size(); ++out_i) {
                 const idx_t in_i = gstate.projection_ids[out_i];
-                if (sel_cnt < emit_count) {
-                    VectorOperations::Copy(lstate.filter_chunk.data[in_i], output.data[out_i],
-                                           lstate.sel, sel_cnt, 0, 0);
-                } else {
-                    VectorOperations::Copy(lstate.filter_chunk.data[in_i], output.data[out_i],
-                                           emit_count, 0, 0);
-                }
+                EnsureColDecodedForCurrentRg(handle, gstate, lstate, in_i);
+                EmitDecodedColToVectorSelected(handle, gstate.column_ids[in_i],
+                                               lstate.decoded_cols[in_i], lstate.rg_row_start,
+                                               cur_row_in_rg, row_sel, sel_cnt, output.data[out_i]);
             }
             output.SetCardinality(sel_cnt);
             return;
         }
 
+        // Path 3: Projection pruning without filters.
         output.Reset();
         for (size_t out_i = 0; out_i < gstate.projection_ids.size(); ++out_i) {
             const idx_t in_i = gstate.projection_ids[out_i];
-            EmitDecodedColToVector(handle, gstate.column_ids[in_i], lstate.decoded_cols[in_i],
-                                   lstate.rg_row_start, cur_row_in_rg, emit_count,
-                                   output.data[out_i]);
+            EnsureColDecodedForCurrentRg(handle, gstate, lstate, in_i);
+            EmitDecodedColToVectorSelected(handle, gstate.column_ids[in_i],
+                                           lstate.decoded_cols[in_i], lstate.rg_row_start,
+                                           cur_row_in_rg, nullptr, emit_count, output.data[out_i]);
         }
         output.SetCardinality(emit_count);
         return;
@@ -1879,6 +2154,7 @@ TableFunction MakeTzdbScanTableFunction(bool filter_prune) {
     scan_fn.filter_pushdown = true;
     scan_fn.filter_prune = filter_prune;
     scan_fn.cardinality = ScanTzdbCardinality;
+    scan_fn.statistics = ScanTzdbStatistics;
     return scan_fn;
 }
 

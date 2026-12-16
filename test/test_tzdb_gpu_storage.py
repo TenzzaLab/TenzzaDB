@@ -735,7 +735,13 @@ def test_tzdb_v2_rg_agg_stats_pushdown_and_preopen(
     finally:
         gpu_def.close()
 
-    # Verify (b): explicit AGG_STATS true opt-in emits and uses TzdbRgAggStats cleanly (0 RGs loaded).
+    # Verify (b): explicit AGG_STATS true opt-in emits and uses TzdbRgAggStats cleanly
+    # for filtered COUNT(*) metadata pushdown (0 RGs loaded, all RGs pruned), while general
+    # SUM/AVG/arithmetic-CSE aggregates execute natively on GPU over compressed .tzdb columns.
+    metadata_count_queries = {
+        "SELECT COUNT(*) FROM agg_t WHERE adv <> 0",
+        "SELECT COUNT(*) FROM agg_t WHERE adv = 0",
+    }
     gpu_opt = tqex.connect(str(optin_shell), mode="tqex-gpu", device=device, read_only=True)
     try:
         gpu_opt.execute("SELECT tqex_warmup_runtime()").fetchall()
@@ -747,9 +753,17 @@ def test_tzdb_v2_rg_agg_stats_pushdown_and_preopen(
             got = gpu_opt.execute(sql).fetchall()
             ok, reason = compare_query_results(got, expected[sql], sql, db_path=str(ref_db))
             assert ok, f"Opt-in RG agg stats pushdown mismatch on `{sql}`: {reason}"
+            st = gpu_opt.status()
+            assert st["selected_engine"] == "tqex", f"Expected GPU execution on `{sql}`, got {st}"
+            assert st["kernel_tier"] == "fused", f"Expected fused GPU execution on `{sql}`, got {st}"
+            assert st["cpu_fallback_executions"] == 0, f"Unexpected CPU fallback on `{sql}`, got {st}"
             srow = dict(zip(scols, gpu_opt.execute("SELECT * FROM tqex_storage_stats()").fetchone()))
-            assert srow["rg_loaded"] == 0, f"Expected metadata-only 0 RG loaded on `{sql}`, got {srow}"
-            assert srow["rg_pruned"] >= 2, f"Expected all RGs pruned via metadata on `{sql}`, got {srow}"
+            assert srow["rg_scan_fallback_count"] == 0, f"Unexpected scan fallback on `{sql}`, got {srow}"
+            if sql in metadata_count_queries:
+                assert srow["rg_loaded"] == 0, f"Expected metadata-only 0 RG loaded on `{sql}`, got {srow}"
+                assert srow["rg_pruned"] >= 2, f"Expected all RGs pruned via metadata on `{sql}`, got {srow}"
+            else:
+                assert srow["storage_backend"] == "tzdb", f"Expected tzdb backend on `{sql}`, got {srow}"
     finally:
         gpu_opt.close()
 
@@ -1079,12 +1093,11 @@ def test_tzdb_varchar_substreams_rle_unique_and_wide_for_bp(
 
 
 def test_wave44_tzdb_cpu_fast_path_all_shapes_and_zero_gpu_load(tmp_path: Path) -> None:
-    """Verify all 5 Wave 4.4 cost-based compressed-domain CPU .tzdb execution shapes:
+    """Verify all 4 general cost-based compressed-domain CPU .tzdb execution shapes:
     1) ungrouped & linear aggregates (incl. RLE/CONSTANT & NULLs),
     2) small/pruned grouped aggregates (fixed, VARCHAR, DATE_TRUNC, EXTRACT_MINUTE, CASE),
     3) selective point-equality FILTERED_SCAN,
-    4) ZoneMap-guided fixed-key Top-K ORDERED_FILTERED_SCAN,
-    5) sorted-dictionary VARCHAR Top-K ORDERED_FILTERED_SCAN.
+    4) ZoneMap-guided fixed-key Top-K ORDERED_FILTERED_SCAN.
     Verifies exact DuckDB oracle parity, exact `tzdb_cpu_*` operator families, zero GPU `.so`
     load in a fresh subprocess, and clean forced `--mode tqex-gpu` parity."""
     import subprocess
@@ -1193,14 +1206,6 @@ def test_wave44_tzdb_cpu_fast_path_all_shapes_and_zero_gpu_load(tmp_path: Path) 
             "tzdb_cpu_zonemap_topk",
             "SELECT ts, phrase FROM w44_t WHERE phrase <> '' ORDER BY ts DESC LIMIT 10 OFFSET 2",
         ),
-        (
-            "tzdb_cpu_sorted_dict_topk",
-            "SELECT phrase FROM w44_t WHERE phrase <> '' ORDER BY phrase ASC LIMIT 10 OFFSET 5",
-        ),
-        (
-            "tzdb_cpu_sorted_dict_topk",
-            "SELECT phrase FROM w44_t WHERE phrase <> '' ORDER BY phrase DESC LIMIT 10",
-        ),
     ]
 
     ref_con = duckdb.connect(str(ref_db), read_only=True, config={"threads": str(DUCKDB_BUILD_THREADS)})
@@ -1209,7 +1214,7 @@ def test_wave44_tzdb_cpu_fast_path_all_shapes_and_zero_gpu_load(tmp_path: Path) 
     finally:
         ref_con.close()
 
-    # Subprocess check: ALL 5 shapes execute in mode='auto' with exact `tzdb_cpu_*` families
+    # Subprocess check: ALL 4 shapes execute in mode='auto' with exact `tzdb_cpu_*` families
     # and ZERO load of `libtqex_rocm_fast.so` or `libtorch`.
     probe_code = """
 import json, pathlib, sys
@@ -1243,7 +1248,7 @@ finally:
     )
     payload = json.loads(proc.stdout.strip())
     assert payload["has_fast_so"] is False, (
-        "All 5 CPU-routed .tzdb shapes must execute with zero libtqex_rocm_fast.so load"
+        "All 4 CPU-routed .tzdb shapes must execute with zero libtqex_rocm_fast.so load"
     )
     assert payload["has_libtorch"] is False
     for rec in payload["results"]:

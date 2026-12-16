@@ -32,6 +32,8 @@
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/conjunction_filter.hpp"
+#include "duckdb/planner/filter/optional_filter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_any_join.hpp"
 #include "duckdb/planner/operator/logical_column_data_get.hpp"
@@ -55,7 +57,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -64,17 +68,24 @@ namespace tqex {
 
 namespace {
 
+bool ValidateSupportedTypeAndCollation(const LogicalType &type, std::string &fail_reason) {
+    std::string coll;
+    if (HasNonBinaryVarcharCollationInType(type, coll)) {
+        fail_reason = "NON_BINARY_COLLATION: " + coll;
+        return false;
+    }
+    TqexTcrDType dt = TQEX_TCR_I64;
+    if (!TryMapLogicalTypeToBridgeDType(type, dt)) {
+        fail_reason = "Unsupported column type: " + type.ToString();
+        return false;
+    }
+    return true;
+}
+
 bool ValidateSupportedTypesAndCollation(const vector<LogicalType> &types,
                                         std::string &fail_reason) {
     for (size_t i = 0; i < types.size(); ++i) {
-        std::string coll;
-        if (HasNonBinaryVarcharCollationInType(types[i], coll)) {
-            fail_reason = "NON_BINARY_COLLATION: " + coll;
-            return false;
-        }
-        TqexTcrDType dt = TQEX_TCR_I64;
-        if (!TryMapLogicalTypeToBridgeDType(types[i], dt)) {
-            fail_reason = "Unsupported column type: " + types[i].ToString();
+        if (!ValidateSupportedTypeAndCollation(types[i], fail_reason)) {
             return false;
         }
     }
@@ -82,6 +93,11 @@ bool ValidateSupportedTypesAndCollation(const vector<LogicalType> &types,
 }
 
 bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_reason) {
+    TqexTcrDType expr_dt = TQEX_TCR_I64;
+    if (!TryMapLogicalTypeToBridgeDType(expr.return_type, expr_dt)) {
+        fail_reason = "Unsupported expression type: " + expr.return_type.ToString();
+        return false;
+    }
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
         const std::string lname = StringUtil::Lower(fn.function.name);
@@ -90,7 +106,8 @@ bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_
             if (fn.children.size() == 2 && fn.children[0] && fn.children[1] &&
                 fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
                 fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
-                fn.children[1]->return_type.id() == LogicalTypeId::TIMESTAMP) {
+                (fn.children[1]->return_type.id() == LogicalTypeId::TIMESTAMP ||
+                 fn.children[1]->return_type.id() == LogicalTypeId::DATE)) {
                 const auto &c = fn.children[0]->Cast<BoundConstantExpression>();
                 if (!c.value.IsNull() && c.value.type().id() == LogicalTypeId::VARCHAR) {
                     const std::string lu = StringUtil::Lower(c.value.GetValue<string>());
@@ -99,14 +116,17 @@ bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_
                          lu == "minutes" || lu == "hour" || lu == "hours") &&
                         rid == LogicalTypeId::TIMESTAMP) {
                         supported = true;
-                    } else if ((lu == "day" || lu == "days") && rid == LogicalTypeId::DATE) {
+                    } else if ((lu == "day" || lu == "days" || lu == "week" || lu == "weeks" ||
+                                lu == "month" || lu == "months" || lu == "quarter" ||
+                                lu == "quarters" || lu == "year" || lu == "years") &&
+                               (rid == LogicalTypeId::DATE || rid == LogicalTypeId::TIMESTAMP)) {
                         supported = true;
                     }
                 }
             }
             if (!supported) {
                 fail_reason =
-                    "UNSUPPORTED_DATE_TRUNC: only DATE_TRUNC(second/minute/hour/day, TIMESTAMP) is supported natively";
+                    "UNSUPPORTED_DATE_TRUNC: only DATE_TRUNC(second/minute/hour/day/week/month/quarter/year, TIMESTAMP|DATE) is supported natively";
                 return false;
             }
         } else if (lname == "regexp_replace") {
@@ -181,11 +201,87 @@ bool IsSupportedAggregateFunctionName(const std::string &raw_name, bool is_disti
     return false;
 }
 
+// Strips strictly optional table filters (`OPTIONAL_FILTER`, e.g. runtime Top-N/Join dynamic
+// pruning hints or partial-pushdown zone-map hints whose exact predicate is always enforced by
+// a parent operator). Returns `nullptr` when the filter reduces to tautologically TRUE (no-op).
+// Non-optional filter types are preserved untouched.
+unique_ptr<TableFilter> StripOptionalTableFilter(const TableFilter &tf, int depth = 0) {
+    if (depth > 16) {
+        return tf.Copy();
+    }
+    switch (tf.filter_type) {
+    case TableFilterType::OPTIONAL_FILTER:
+        return nullptr;
+    case TableFilterType::CONJUNCTION_AND: {
+        const ConjunctionAndFilter &conj = tf.Cast<ConjunctionAndFilter>();
+        vector<unique_ptr<TableFilter>> kept;
+        kept.reserve(conj.child_filters.size());
+        for (size_t i = 0; i < conj.child_filters.size(); ++i) {
+            if (!conj.child_filters[i]) {
+                continue;
+            }
+            unique_ptr<TableFilter> child =
+                StripOptionalTableFilter(*conj.child_filters[i], depth + 1);
+            if (child) {
+                kept.push_back(std::move(child));
+            }
+        }
+        if (kept.empty()) {
+            return nullptr;
+        }
+        if (kept.size() == 1u) {
+            return std::move(kept[0]);
+        }
+        unique_ptr<ConjunctionAndFilter> out = make_uniq<ConjunctionAndFilter>();
+        out->child_filters = std::move(kept);
+        return unique_ptr<TableFilter>(std::move(out));
+    }
+    case TableFilterType::CONJUNCTION_OR: {
+        const ConjunctionOrFilter &conj = tf.Cast<ConjunctionOrFilter>();
+        if (conj.child_filters.empty()) {
+            return tf.Copy();
+        }
+        vector<unique_ptr<TableFilter>> kept;
+        kept.reserve(conj.child_filters.size());
+        for (size_t i = 0; i < conj.child_filters.size(); ++i) {
+            if (!conj.child_filters[i]) {
+                continue;
+            }
+            unique_ptr<TableFilter> child =
+                StripOptionalTableFilter(*conj.child_filters[i], depth + 1);
+            if (!child) {
+                // Any tautologically TRUE branch makes the disjunction tautologically TRUE.
+                return nullptr;
+            }
+            kept.push_back(std::move(child));
+        }
+        if (kept.empty()) {
+            return tf.Copy();
+        }
+        if (kept.size() == 1u) {
+            return std::move(kept[0]);
+        }
+        unique_ptr<ConjunctionOrFilter> out = make_uniq<ConjunctionOrFilter>();
+        out->child_filters = std::move(kept);
+        return unique_ptr<TableFilter>(std::move(out));
+    }
+    default:
+        return tf.Copy();
+    }
+}
+
 unique_ptr<TableFilterSet> CloneAndRemapTableFilters(const TableFilterSet &src_filters,
                                                      const vector<ColumnIndex> &column_ids,
                                                      std::string &fail_reason) {
     unique_ptr<TableFilterSet> remapped = make_uniq<TableFilterSet>();
     for (const auto &entry : src_filters.filters) {
+        if (!entry.second) {
+            continue;
+        }
+        unique_ptr<TableFilter> stripped = StripOptionalTableFilter(*entry.second);
+        if (!stripped) {
+            continue;
+        }
         bool found = false;
         idx_t rel_idx = 0;
         for (idx_t i = 0; i < column_ids.size(); ++i) {
@@ -199,7 +295,7 @@ unique_ptr<TableFilterSet> CloneAndRemapTableFilters(const TableFilterSet &src_f
             fail_reason = "Could not map table filter column index into LogicalGet column_ids";
             return nullptr;
         }
-        remapped->filters[rel_idx] = entry.second->Copy();
+        remapped->filters[rel_idx] = std::move(stripped);
     }
     return remapped;
 }
@@ -238,6 +334,8 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
     node->original_type = op.type;
     node->output_types = mut_op.types;
     node->output_bindings = mut_op.GetColumnBindings();
+    node->has_estimated_cardinality = op.has_estimated_cardinality;
+    node->estimated_cardinality = static_cast<uint64_t>(op.estimated_cardinality);
 
     switch (op.type) {
     case LogicalOperatorType::LOGICAL_GET: {
@@ -269,13 +367,21 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
             node->column_ids = get.GetColumnIds();
             node->projection_ids = get.projection_ids;
             node->scan_returned_types = get.returned_types;
+            if (!ValidateSupportedTypesAndCollation(node->direct_storage.output_types,
+                                                    fail_reason)) {
+                return nullptr;
+            }
             for (size_t ci_idx = 0; ci_idx < node->column_ids.size(); ++ci_idx) {
                 const ColumnIndex &ci = node->column_ids[ci_idx];
                 if (!ci.IsVirtualColumn() && ci.GetPrimaryIndex() < get.returned_types.size()) {
-                    const LogicalType &ct = get.returned_types[ci.GetPrimaryIndex()];
-                    std::string coll;
-                    if (HasNonBinaryVarcharCollationInType(ct, coll)) {
-                        fail_reason = "NON_BINARY_COLLATION: " + coll;
+                    if (!ValidateSupportedTypeAndCollation(get.returned_types[ci.GetPrimaryIndex()],
+                                                           fail_reason)) {
+                        return nullptr;
+                    }
+                } else if (ci.IsVirtualColumn()) {
+                    auto vit = get.virtual_columns.find(ci.GetPrimaryIndex());
+                    if (vit != get.virtual_columns.end() &&
+                        !ValidateSupportedTypeAndCollation(vit->second.type, fail_reason)) {
                         return nullptr;
                     }
                 }
@@ -316,15 +422,30 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
         node->projection_ids = get.projection_ids;
         node->scan_returned_types = get.returned_types;
 
-        // Validate binary collation across ALL scanned columns (including filter-only columns).
-        for (size_t ci_idx = 0; ci_idx < node->column_ids.size(); ++ci_idx) {
-            const ColumnIndex &ci = node->column_ids[ci_idx];
-            if (!ci.IsVirtualColumn()) {
-                const LogicalType &ct = get.returned_types[ci.GetPrimaryIndex()];
-                std::string coll;
-                if (HasNonBinaryVarcharCollationInType(ct, coll)) {
-                    fail_reason = "NON_BINARY_COLLATION: " + coll;
-                    return nullptr;
+        // Validate binary collation and supported GPU column types across all columns that
+        // ExecuteScanNode will actually scan and upload:
+        // - If the table function lacks projection_pushdown, ExecuteScanNode uploads all
+        //   scan_returned_types columns before projecting column_ids.
+        // - If projection_pushdown is enabled, validate only the referenced column_ids
+        //   (projected and filter-only columns), leaving unreferenced wide-table columns alone.
+        if (!node->table_function.projection_pushdown) {
+            if (!ValidateSupportedTypesAndCollation(node->scan_returned_types, fail_reason)) {
+                return nullptr;
+            }
+        } else {
+            for (size_t ci_idx = 0; ci_idx < node->column_ids.size(); ++ci_idx) {
+                const ColumnIndex &ci = node->column_ids[ci_idx];
+                if (!ci.IsVirtualColumn() && ci.GetPrimaryIndex() < get.returned_types.size()) {
+                    if (!ValidateSupportedTypeAndCollation(get.returned_types[ci.GetPrimaryIndex()],
+                                                           fail_reason)) {
+                        return nullptr;
+                    }
+                } else if (ci.IsVirtualColumn()) {
+                    auto vit = get.virtual_columns.find(ci.GetPrimaryIndex());
+                    if (vit != get.virtual_columns.end() &&
+                        !ValidateSupportedTypeAndCollation(vit->second.type, fail_reason)) {
+                        return nullptr;
+                    }
                 }
             }
         }
@@ -393,6 +514,9 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
         node->kind = TcrExecNodeKind::CHUNK_GET;
         node->table_index = cget.table_index;
         if (cget.collection) {
+            if (!ValidateSupportedTypesAndCollation(cget.collection->Types(), fail_reason)) {
+                return nullptr;
+            }
             node->inline_collection = CloneColumnDataCollection(context, *cget.collection);
         }
         return node;
@@ -494,10 +618,6 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
         }
         if (agg.groups.size() > TQEX_GROUPED_AGG_MAX_KEYS) {
             fail_reason = "GROUP BY exceeds 16 key limit";
-            return nullptr;
-        }
-        if (!agg.groups.empty() && agg.expressions.size() > TQEX_GROUPED_AGG_MAX_AGGS) {
-            fail_reason = "Aggregate exceeds 16 aggregate expressions limit";
             return nullptr;
         }
 
@@ -682,6 +802,9 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
 
     case LogicalOperatorType::LOGICAL_DELIM_GET: {
         const LogicalDelimGet &dget = op.Cast<LogicalDelimGet>();
+        if (!ValidateSupportedTypesAndCollation(dget.chunk_types, fail_reason)) {
+            return nullptr;
+        }
         node->kind = TcrExecNodeKind::DELIM_GET;
         node->table_index = dget.table_index;
         node->delim_chunk_types = dget.chunk_types;
@@ -1032,7 +1155,9 @@ void InspectExprForVariantCaps(const Expression &expr, ExprLoweringSite site,
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
         const std::string lname = StringUtil::Lower(fn.function.name);
         if (lname == "substring" || lname == "substr" || lname == "~~" || lname == "!~~" ||
-            lname == "like_escape" || lname == "not_like_escape" || lname == "prefix" ||
+            lname == "~~*" || lname == "!~~*" || lname == "like_escape" ||
+            lname == "not_like_escape" || lname == "ilike_escape" ||
+            lname == "not_ilike_escape" || lname == "prefix" ||
             lname == "suffix" || lname == "contains" || lname == "length" || lname == "strlen") {
             caps.has_s2_string_op = true;
         }
@@ -1198,7 +1323,177 @@ void CollectTcrTreeVariantCaps(const TcrExecNode &node, TcrTreeVariantCaps &caps
     }
 }
 
+// ============================================================================
+// Per-Execution Host-Backed Tiny Table Registry (Zero-GPU-Roundtrip Fast Path)
+// ============================================================================
+
+static const uint64_t kHostBackedTableMagic = 0x54514558484F5354ULL;
+static const uint64_t kMaxHostBackedTableRows = 4096ULL;
+
+struct HostTableRegistryEntry {
+    uint64_t next_token;
+    std::unordered_map<uint64_t, shared_ptr<ColumnDataCollection>> tables;
+
+    HostTableRegistryEntry() : next_token(1ULL) {}
+};
+
+struct HostTableRegistryGlobal {
+    std::mutex mu;
+    std::unordered_map<const TcrExecRuntimeState *, HostTableRegistryEntry> by_state;
+};
+
+HostTableRegistryGlobal &GetHostTableRegistry() {
+    static HostTableRegistryGlobal reg;
+    return reg;
+}
+
+struct ScopedHostTableRegistryGuard {
+    const TcrExecRuntimeState *key;
+
+    explicit ScopedHostTableRegistryGuard(const TcrExecRuntimeState *k) : key(k) {
+        HostTableRegistryGlobal &reg = GetHostTableRegistry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        reg.by_state[key] = HostTableRegistryEntry();
+    }
+
+    ~ScopedHostTableRegistryGuard() {
+        HostTableRegistryGlobal &reg = GetHostTableRegistry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        reg.by_state.erase(key);
+    }
+
+    ScopedHostTableRegistryGuard(const ScopedHostTableRegistryGuard &) = delete;
+    ScopedHostTableRegistryGuard &operator=(const ScopedHostTableRegistryGuard &) = delete;
+};
+
 } // namespace
+
+bool IsHostBackedTcrTable(const TcrDeviceTable &tbl) {
+    return !tbl.has_filter_bitmask && !tbl.columns.empty() &&
+           tbl.columns[0].storage_kind == TQEX_TCR_STORAGE_FLAT &&
+           tbl.columns[0].ref_table_rows == kHostBackedTableMagic &&
+           tbl.columns[0].ref_table_hash != 0ULL && tbl.columns[0].data.Empty();
+}
+
+shared_ptr<ColumnDataCollection> GetHostBackedCollection(const TcrExecRuntimeState &state,
+                                                         const TcrDeviceTable &tbl) {
+    if (!IsHostBackedTcrTable(tbl)) {
+        return shared_ptr<ColumnDataCollection>();
+    }
+    const uint64_t token = tbl.columns[0].ref_table_hash;
+    HostTableRegistryGlobal &reg = GetHostTableRegistry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    std::unordered_map<const TcrExecRuntimeState *, HostTableRegistryEntry>::const_iterator sit =
+        reg.by_state.find(&state);
+    if (sit == reg.by_state.end()) {
+        return shared_ptr<ColumnDataCollection>();
+    }
+    std::unordered_map<uint64_t, shared_ptr<ColumnDataCollection>>::const_iterator tit =
+        sit->second.tables.find(token);
+    if (tit == sit->second.tables.end()) {
+        return shared_ptr<ColumnDataCollection>();
+    }
+    return tit->second;
+}
+
+TcrDeviceTable MakeHostBackedTcrTable(TcrExecRuntimeState &state,
+                                      shared_ptr<ColumnDataCollection> collection,
+                                      const vector<ColumnBinding> &bindings) {
+    if (!collection || collection->ColumnCount() == 0u) {
+        TcrDeviceTable empty;
+        empty.row_count = 0ULL;
+        empty.device_id = state.device_id;
+        empty.bindings = bindings;
+        return empty;
+    }
+    const uint64_t nrows = static_cast<uint64_t>(collection->Count());
+    if (nrows > kMaxHostBackedTableRows) {
+        return UploadCollectionToTcrTable(*collection, bindings, state.device_id);
+    }
+
+    uint64_t token = 0ULL;
+    {
+        HostTableRegistryGlobal &reg = GetHostTableRegistry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        std::unordered_map<const TcrExecRuntimeState *, HostTableRegistryEntry>::iterator sit =
+            reg.by_state.find(&state);
+        if (sit == reg.by_state.end()) {
+            return UploadCollectionToTcrTable(*collection, bindings, state.device_id);
+        }
+        token = sit->second.next_token++;
+        sit->second.tables[token] = collection;
+    }
+
+    const vector<LogicalType> &types = collection->Types();
+    TcrDeviceTable tbl;
+    tbl.row_count = nrows;
+    tbl.device_id = state.device_id;
+    tbl.bindings = bindings;
+    tbl.has_filter_bitmask = false;
+    tbl.columns.resize(types.size());
+    for (size_t c = 0u; c < types.size(); ++c) {
+        TcrDeviceColumn &col = tbl.columns[c];
+        col.logical_type = types[c];
+        TqexTcrDType dt = TQEX_TCR_I64;
+        if (!TryMapLogicalTypeToBridgeDType(types[c], dt)) {
+            dt = TQEX_TCR_I128;
+        }
+        col.dtype = dt;
+        col.row_count = nrows;
+        col.byte_count = 0ULL;
+        col.has_nulls = true;
+        col.device_id = state.device_id;
+        col.storage_kind = TQEX_TCR_STORAGE_FLAT;
+        col.ref_table_hash = token;
+        col.ref_table_rows = kHostBackedTableMagic;
+        col.ref_col_idx = static_cast<uint32_t>(c);
+    }
+    return tbl;
+}
+
+void EnsureHostTableUploadedToGpu(TcrExecRuntimeState &state, TcrDeviceTable &tbl) {
+    if (!IsHostBackedTcrTable(tbl)) {
+        return;
+    }
+    shared_ptr<ColumnDataCollection> coll = GetHostBackedCollection(state, tbl);
+    if (!coll) {
+        throw InternalException("Host-backed TcrDeviceTable missing registered collection");
+    }
+    vector<ColumnBinding> saved_bindings = std::move(tbl.bindings);
+    tbl = UploadCollectionToTcrTable(*coll, saved_bindings, state.device_id);
+}
+
+bool TryDrainHostBackedTableToCollection(const TcrExecRuntimeState &state,
+                                         const TcrDeviceTable &tbl,
+                                         ColumnDataCollection &dst) {
+    if (!IsHostBackedTcrTable(tbl)) {
+        return false;
+    }
+    shared_ptr<ColumnDataCollection> coll = GetHostBackedCollection(state, tbl);
+    if (!coll || coll->ColumnCount() != dst.ColumnCount()) {
+        return false;
+    }
+    const vector<LogicalType> &src_types = coll->Types();
+    const vector<LogicalType> &dst_types = dst.Types();
+    for (size_t c = 0u; c < src_types.size(); ++c) {
+        if (src_types[c] != dst_types[c]) {
+            return false;
+        }
+    }
+    if (coll->Count() == 0u) {
+        return true;
+    }
+    ColumnDataScanState scan_state;
+    coll->InitializeScan(scan_state);
+    DataChunk chunk;
+    coll->InitializeScanChunk(chunk);
+    ColumnDataAppendState append_state;
+    dst.InitializeAppend(append_state);
+    while (coll->Scan(scan_state, chunk)) {
+        dst.Append(append_state, chunk);
+    }
+    return true;
+}
 
 // ============================================================================
 // Tree Dispatcher & Public Entrypoints
@@ -1328,6 +1623,13 @@ bool IsForcedVariantEligibleForTcrTree(const TcrExecNode &root,
     return false;
 }
 
+// Defined in tcr_fragment_ops_a.cpp: tiny-table batched host projection helpers.
+bool TryExecuteTinyHostProjectionToCollection(TcrExecRuntimeState &state, const TcrExecNode &node,
+                                              const TcrDeviceTable &input,
+                                              ColumnDataCollection &out_collection);
+TcrDeviceTable ExecuteProjectionNodeWithInput(TcrExecRuntimeState &state, const TcrExecNode &node,
+                                              TcrDeviceTable input);
+
 void ExecuteTcrExecTreeOnGpu(ExecutionContext &exec_ctx, const TcrExecNode &root,
                              const std::string &forced_variant, int32_t device_id,
                              ColumnDataCollection &out_collection, TcrExecutionStats &stats_out,
@@ -1357,7 +1659,22 @@ void ExecuteTcrExecTreeOnGpu(ExecutionContext &exec_ctx, const TcrExecNode &root
     }
 
     TcrExecRuntimeState state(exec_ctx, device_id, forced_variant, stats_out, hook_state);
-    TcrDeviceTable result_table = ExecuteTcrExecNode(state, root);
+    ScopedHostTableRegistryGuard host_registry_guard(&state);
+    bool root_materialized_to_out = false;
+    TcrDeviceTable result_table;
+    if (root.kind == TcrExecNodeKind::PROJECTION && root.children.size() == 1u &&
+        root.children[0] && root.expressions.size() >= 16u &&
+        forced_variant != "expr.e3_bytecode_vm" && forced_variant != "expr.e4_microtile" &&
+        forced_variant != "str.s2_tcr_flat") {
+        TcrDeviceTable child_table = ExecuteTcrExecNode(state, *root.children[0]);
+        if (TryExecuteTinyHostProjectionToCollection(state, root, child_table, out_collection)) {
+            root_materialized_to_out = true;
+        } else {
+            result_table = ExecuteProjectionNodeWithInput(state, root, std::move(child_table));
+        }
+    } else {
+        result_table = ExecuteTcrExecNode(state, root);
+    }
 
     // Honest forced-variant verification: the forced variant must have genuinely executed.
     if (!forced_variant.empty()) {
@@ -1399,7 +1716,12 @@ void ExecuteTcrExecTreeOnGpu(ExecutionContext &exec_ctx, const TcrExecNode &root
     }
 
     stats_out.executed_on_gpu = true;
-    DownloadTcrTableToCollection(exec_ctx.client, result_table, device_id, out_collection);
+    if (!root_materialized_to_out) {
+        if (!TryDrainHostBackedTableToCollection(state, result_table, out_collection)) {
+            EnsureHostTableUploadedToGpu(state, result_table);
+            DownloadTcrTableToCollection(exec_ctx.client, result_table, device_id, out_collection);
+        }
+    }
 }
 
 } // namespace tqex

@@ -637,7 +637,52 @@ struct GpuColumnStoreAPI {
         void *wave_ctx);
 };
 
+struct TqexLocalDictWeightsPlan {
+    uint64_t out_rows;          // surviving unique LocalDict entries M (including <= 1 NULL entry)
+    uint64_t out_bytes;         // exact total flat VARCHAR payload bytes across M entries
+    uint8_t out_has_nulls;      // 1 iff any SQL NULL row passed the filter
+    uint8_t _pad[7];
+};
+
 } // namespace tqex_gpu_store
 
 extern "C" const tqex_gpu_store::GpuColumnStoreAPI *tqex_gpu_column_store_v1();
 extern "C" int tqex_gpu_store_warmup_runtime_v1();
+
+// Two-phase ephemeral compressed-domain weighted extraction for resident COL_VARCHAR_NATIVE_COMP
+// columns composed exclusively of TQEX_VNATIVE_SEG_LOCAL_DICT segments (zero cross-query cache).
+//
+// Phase 1 (`prepare`): counts exact per-(seg, code) multiplicities (applying optional LSB-first
+// `d_filter_bitmask_or_null`), compacts surviving entries with weight > 0, and returns exact
+// `out_plan` (`out_rows`, `out_bytes`, `out_has_nulls`) plus an ephemeral `out_handle` (NULL when
+// `out_rows == 0`). Caller owns `out_handle` and MUST release it via `destroy`.
+// Returns:
+//   0  = eligible and prepared
+//   1  = ineligible (not resident LOCAL_DICT-only COL_VARCHAR_NATIVE_COMP, total slots exceed
+//        `max_entries_cap`, or surviving flat bytes exceed 32-bit VARCHAR offset capacity)
+//  <0  = invalid argument or device error
+extern "C" int32_t tqex_gpu_store_local_dict_weights_prepare_v1(
+    uint64_t table_hash,
+    uint64_t ref_table_rows,
+    uint32_t col_idx,
+    const uint64_t *d_filter_bitmask_or_null,
+    uint64_t row_count,
+    uint64_t max_entries_cap,
+    tqex_gpu_store::TqexLocalDictWeightsPlan *out_plan,
+    void **out_handle,
+    int32_t device_id);
+
+// Phase 2 (`materialize`): populates caller-allocated device buffers (e.g., via AllocateDeviceColumn)
+// from a prepared handle: flat VARCHAR bytes, offsets[M+1], lengths[M], optional valid_bits[(M+63)/64],
+// and exact int64 row multiplicities d_weights[M]. Does not destroy `handle`.
+extern "C" int32_t tqex_gpu_store_local_dict_weights_materialize_v1(
+    void *handle,
+    void *d_varchar_bytes,
+    uint32_t *d_varchar_offsets,
+    uint32_t *d_varchar_lengths,
+    uint64_t *d_varchar_valid,
+    int64_t *d_weights,
+    int32_t device_id);
+
+// Releases all ephemeral GPU scratch memory owned by `handle` (NULL is a no-op).
+extern "C" void tqex_gpu_store_local_dict_weights_destroy_v1(void *handle);

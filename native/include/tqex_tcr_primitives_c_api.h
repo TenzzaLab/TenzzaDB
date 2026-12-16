@@ -202,6 +202,22 @@ int32_t tqex_tcr_elementwise_where_v1(int32_t op_kind,
                                       TqexTcrColumnView *dst_out,
                                       int32_t device_id);
 
+/* 11. Bit-exact compressed-materialization string packing (U8/U16/U32/U64) over FLAT,
+ * VARCHAR_NATIVE_REF, or VARCHAR_DICT_REF inputs without unpacking compressed storage.
+ * Returns TQEX_TCR_ERR_OVERFLOW if any non-null string exceeds target byte capacity. */
+int32_t tqex_tcr_compress_string_v1(const TqexTcrColumnView *src,
+                                    TqexTcrColumnView *dst_out,
+                                    int32_t device_id);
+
+/* 12. Scatters valid-and-true BOOL values from `src_bool` (length `src_count`) into an
+ * initially-zero all-valid BOOL column `dst_out` (length `dst_rows`) at `d_row_ids`. */
+int32_t tqex_tcr_scatter_bool_v1(const TqexTcrColumnView *src_bool,
+                                 const uint32_t *d_row_ids,
+                                 uint64_t src_count,
+                                 uint64_t dst_rows,
+                                 TqexTcrColumnView *dst_out,
+                                 int32_t device_id);
+
 /* --- Pure-C11 Zero-LibTorch Device Buffer Helpers (native/tcr/tcr_primitives_core.hip) --- */
 
 /* Allocates `bytes` bytes of device memory on `device_id` (0 bytes yields NULL + OK). */

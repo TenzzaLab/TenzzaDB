@@ -28,7 +28,7 @@ endif
 BUILD_NINJA := $(CURDIR)/build/build.ninja
 CANARY_BUILD_DIR := $(CURDIR)/build-cxx23
 FATBIN_BUILD_DIR := $(CURDIR)/build-fatbin
-BUILD_JOBS := $(if $(strip $(CMAKE_BUILD_PARALLEL_LEVEL)),$(CMAKE_BUILD_PARALLEL_LEVEL),6)
+BUILD_JOBS := $(if $(strip $(CMAKE_BUILD_PARALLEL_LEVEL)),$(CMAKE_BUILD_PARALLEL_LEVEL),$(shell nproc 2>/dev/null || echo 8))
 
 .PHONY: all configure build build-release-fatbin test canary-cxx23
 

@@ -19,10 +19,9 @@ namespace {
 // ---------------------------------------------------------------------------
 
 template <typename T>
-__global__ void GatherFixedByRowIdsKernel(const T *src_data, const uint64_t *src_valid,
-                                          uint8_t src_has_nulls, const uint32_t *row_ids,
-                                          uint64_t out_count, int32_t dtype, T *dst_data,
-                                          uint64_t *dst_valid, uint32_t *d_any_null) {
+__global__ void GatherFixedByRowIdsKernel(GaggDeviceCol src, const uint32_t *row_ids,
+                                          uint64_t out_count, T *dst_data, uint64_t *dst_valid,
+                                          uint32_t *d_any_null) {
     __shared__ uint8_t s_valid[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
@@ -33,10 +32,10 @@ __global__ void GatherFixedByRowIdsKernel(const T *src_data, const uint64_t *src
         uint8_t vf = 0u;
         if (i < out_count) {
             const uint32_t r = row_ids[i];
-            if (r == kEmptyRowId || (src_has_nulls != 0u && !RowIsValid(src_valid, r))) {
+            if (r == kEmptyRowId || !ColRowValid(src, r)) {
                 dst_data[i] = T{};
             } else {
-                T val = src_data[r];
+                T val = ReadFixedTyped<T>(src, r);
                 if constexpr (std::is_same_v<T, float>) {
                     val = tqex_semantics::CanonicalizeF32(val);
                 } else if constexpr (std::is_same_v<T, double>) {
@@ -46,7 +45,6 @@ __global__ void GatherFixedByRowIdsKernel(const T *src_data, const uint64_t *src
                 vf = 1u;
             }
         }
-        (void)dtype;
         PackBlockValidBits(s_valid, vf, block_row, out_count, dst_valid, d_any_null);
     }
 }
@@ -68,9 +66,7 @@ __global__ void GatherVarcharMetaKernel(GaggDeviceCol src, const uint32_t *row_i
         if (i < out_count) {
             const uint32_t r = row_ids[i];
             uint32_t len = 0u;
-            if (r != kEmptyRowId && ColRowValid(src, r)) {
-                const uint8_t *p = nullptr;
-                GetVarcharSpan(src, r, p, len);
+            if (r != kEmptyRowId && GetVarcharRowLenAndValid(src, r, len)) {
                 vf = 1u;
                 local_bytes += static_cast<uint64_t>(len);
             }
@@ -101,11 +97,7 @@ __global__ void GatherVarcharCopyKernel(GaggDeviceCol src, const uint32_t *row_i
         const uint32_t len = d_lens[i];
         if (len == 0u) continue;
         const uint32_t r = row_ids[i];
-        const uint8_t *sp = nullptr;
-        uint32_t slen = 0u;
-        GetVarcharSpan(src, r, sp, slen);
-        uint8_t *dp = dst_chars + dst_offsets[i];
-        for (uint32_t k = 0u; k < len; ++k) dp[k] = sp[k];
+        CopyVarcharRowBytes(src, r, dst_chars, dst_offsets[i], len);
     }
 }
 
@@ -144,89 +136,136 @@ __global__ void FinalizeNonVarcharAggKernel(GaggAggDesc ad, AggSoaPtrs p,
 // ---------------------------------------------------------------------------
 
 __global__ void A0BlockReduceKernel(GaggAggDesc ad, const uint64_t *global_filter,
-                                    uint64_t row_count, GaggPartialAggState *block_out,
-                                    uint32_t *d_overflow) {
+                                    const uint32_t *d_active_rows_or_null, uint64_t num_rows,
+                                    GaggPartialAggState *block_out, uint32_t *d_overflow) {
     __shared__ GaggPartialAggState s_part[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     GaggPartialAggState acc = IdentityPartial(ad);
 
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; r < row_count;
-         r += stride) {
-        if (!RowPassesFilter(global_filter, ad.has_filter ? ad.filter_bits : nullptr, r)) continue;
-        if (ad.agg_op == TQEX_GAGG_OP_COUNT_STAR) {
-            acc.u0 += 1ULL;
-            continue;
+    if (IsMinMaxOp(ad.agg_op) && ad.val_col.dtype == TQEX_TCR_VARCHAR) {
+        const bool is_min = (ad.agg_op == TQEX_GAGG_OP_MIN);
+        uint32_t best_row = kEmptyRowId;
+        uint64_t best_p0 = is_min ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
+        uint64_t best_p1 = is_min ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
+        VNativePrefCursor vn_cur{};
+        uint64_t row_begin = 0ULL;
+        uint64_t row_end = 0ULL;
+        ComputeBlockRowChunk(num_rows, row_begin, row_end);
+        for (uint64_t i = row_begin + tid; i < row_end; i += kBlockThreads) {
+            const uint64_t r =
+                d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
+            if (!RowPassesFilter(global_filter, ad.has_filter ? ad.filter_bits : nullptr, r)) {
+                continue;
+            }
+            uint64_t p0 = 0ULL;
+            uint64_t p1 = 0ULL;
+            if (!ReadVarcharBe128PrefixWithCursor(ad.val_col, r, vn_cur, p0, p1)) continue;
+            if (best_row == kEmptyRowId) {
+                best_row = static_cast<uint32_t>(r);
+                best_p0 = p0;
+                best_p1 = p1;
+            } else if (p0 != best_p0) {
+                if (is_min ? (p0 < best_p0) : (p0 > best_p0)) {
+                    best_row = static_cast<uint32_t>(r);
+                    best_p0 = p0;
+                    best_p1 = p1;
+                }
+            } else if (p1 != best_p1) {
+                if (is_min ? (p1 < best_p1) : (p1 > best_p1)) {
+                    best_row = static_cast<uint32_t>(r);
+                    best_p1 = p1;
+                }
+            } else {
+                const int cmp = CompareVarcharRows(ad.val_col, r, best_row);
+                if (is_min ? (cmp < 0) : (cmp > 0)) {
+                    best_row = static_cast<uint32_t>(r);
+                }
+            }
         }
-        if (!ColRowValid(ad.val_col, r)) continue;
+        acc.u0 = static_cast<uint64_t>(best_row);
+    } else {
+        const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+        for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; i < num_rows;
+             i += stride) {
+            const uint64_t r =
+                d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
+            if (!RowPassesFilter(global_filter, ad.has_filter ? ad.filter_bits : nullptr, r)) {
+                continue;
+            }
+            if (ad.agg_op == TQEX_GAGG_OP_COUNT_STAR) {
+                acc.u0 += 1ULL;
+                continue;
+            }
+            if (!ColRowValid(ad.val_col, r)) continue;
 
-        switch (ad.agg_op) {
-        case TQEX_GAGG_OP_COUNT:
-            acc.u0 += 1ULL;
-            break;
-        case TQEX_GAGG_OP_SUM_I128: {
-            const auto v = LoadNumericAsI128(ad.val_col, r);
-            tqex_semantics::SignedI128 cur{acc.u0, static_cast<int64_t>(acc.u1)};
-            tqex_semantics::SignedI128 next{};
-            if (!tqex_semantics::CheckedAddI128(cur, v, next)) atomicOr(d_overflow, 1u);
-            acc.u0 = next.lo;
-            acc.u1 = static_cast<uint64_t>(next.hi);
-            acc.u2 = (next.hi < 0) ? ~0ULL : 0ULL;
-            acc.u3 += 1ULL;
-            break;
-        }
-        case TQEX_GAGG_OP_SUM_F64: {
-            const double x = LoadNumericAsDouble(ad.val_col, r);
-            acc.d0 = (acc.u3 == 0ULL) ? x : (acc.d0 + x);
-            acc.u3 += 1ULL;
-            break;
-        }
-        case TQEX_GAGG_OP_AVG:
-            if (ad.is_int_avg != 0u) {
+            switch (ad.agg_op) {
+            case TQEX_GAGG_OP_COUNT:
+                acc.u0 += 1ULL;
+                break;
+            case TQEX_GAGG_OP_SUM_I128: {
                 const auto v = LoadNumericAsI128(ad.val_col, r);
                 tqex_semantics::SignedI128 cur{acc.u0, static_cast<int64_t>(acc.u1)};
                 tqex_semantics::SignedI128 next{};
-                (void)tqex_semantics::CheckedAddI128(cur, v, next);
+                if (!tqex_semantics::CheckedAddI128(cur, v, next)) atomicOr(d_overflow, 1u);
                 acc.u0 = next.lo;
                 acc.u1 = static_cast<uint64_t>(next.hi);
                 acc.u2 = (next.hi < 0) ? ~0ULL : 0ULL;
-            } else {
+                acc.u3 += 1ULL;
+                break;
+            }
+            case TQEX_GAGG_OP_SUM_F64: {
                 const double x = LoadNumericAsDouble(ad.val_col, r);
                 acc.d0 = (acc.u3 == 0ULL) ? x : (acc.d0 + x);
-            }
-            acc.u3 += 1ULL;
-            break;
-        case TQEX_GAGG_OP_MIN:
-        case TQEX_GAGG_OP_MAX: {
-            const bool is_min = (ad.agg_op == TQEX_GAGG_OP_MIN);
-            if (IsRowIdMinMaxDType(ad.val_col.dtype)) {
-                const uint32_t cur = static_cast<uint32_t>(acc.u0);
-                if (cur == kEmptyRowId) {
-                    acc.u0 = r;
-                } else {
-                    const int cmp = CompareSingleValuesNonNull(ad.val_col, r, cur);
-                    if (is_min ? (cmp < 0) : (cmp > 0)) acc.u0 = r;
-                }
-            } else {
-                const uint64_t ok = EncodeTotalOrderKey64(ad.val_col, r);
-                if (acc.u3 == 0ULL || (is_min ? (ok < acc.u0) : (ok > acc.u0))) acc.u0 = ok;
                 acc.u3 += 1ULL;
+                break;
             }
-            break;
-        }
-        case TQEX_GAGG_OP_VAR_SAMP:
-        case TQEX_GAGG_OP_VAR_POP:
-        case TQEX_GAGG_OP_STDDEV_SAMP:
-        case TQEX_GAGG_OP_STDDEV_POP: {
-            WelfordState wf{acc.u3, acc.d0, acc.d1};
-            WelfordAdd(wf, LoadNumericAsDouble(ad.val_col, r));
-            acc.u3 = wf.count;
-            acc.d0 = wf.mean;
-            acc.d1 = wf.m2;
-            break;
-        }
-        default:
-            break;
+            case TQEX_GAGG_OP_AVG:
+                if (ad.is_int_avg != 0u) {
+                    const auto v = LoadNumericAsI128(ad.val_col, r);
+                    tqex_semantics::SignedI128 cur{acc.u0, static_cast<int64_t>(acc.u1)};
+                    tqex_semantics::SignedI128 next{};
+                    (void)tqex_semantics::CheckedAddI128(cur, v, next);
+                    acc.u0 = next.lo;
+                    acc.u1 = static_cast<uint64_t>(next.hi);
+                    acc.u2 = (next.hi < 0) ? ~0ULL : 0ULL;
+                } else {
+                    const double x = LoadNumericAsDouble(ad.val_col, r);
+                    acc.d0 = (acc.u3 == 0ULL) ? x : (acc.d0 + x);
+                }
+                acc.u3 += 1ULL;
+                break;
+            case TQEX_GAGG_OP_MIN:
+            case TQEX_GAGG_OP_MAX: {
+                const bool is_min = (ad.agg_op == TQEX_GAGG_OP_MIN);
+                if (IsRowIdMinMaxDType(ad.val_col.dtype)) {
+                    const uint32_t cur = static_cast<uint32_t>(acc.u0);
+                    if (cur == kEmptyRowId) {
+                        acc.u0 = r;
+                    } else {
+                        const int cmp = CompareSingleValuesNonNull(ad.val_col, r, cur);
+                        if (is_min ? (cmp < 0) : (cmp > 0)) acc.u0 = r;
+                    }
+                } else {
+                    const uint64_t ok = EncodeTotalOrderKey64(ad.val_col, r);
+                    if (acc.u3 == 0ULL || (is_min ? (ok < acc.u0) : (ok > acc.u0))) acc.u0 = ok;
+                    acc.u3 += 1ULL;
+                }
+                break;
+            }
+            case TQEX_GAGG_OP_VAR_SAMP:
+            case TQEX_GAGG_OP_VAR_POP:
+            case TQEX_GAGG_OP_STDDEV_SAMP:
+            case TQEX_GAGG_OP_STDDEV_POP: {
+                WelfordState wf{acc.u3, acc.d0, acc.d1};
+                WelfordAdd(wf, LoadNumericAsDouble(ad.val_col, r));
+                acc.u3 = wf.count;
+                acc.d0 = wf.mean;
+                acc.d1 = wf.m2;
+                break;
+            }
+            default:
+                break;
+            }
         }
     }
 
@@ -262,7 +301,8 @@ __global__ void A0FinalReduceToSoaKernel(GaggAggDesc ad, const GaggPartialAggSta
 // ---------------------------------------------------------------------------
 
 __global__ void FindIntKeyDomainKernel(GaggDeviceCol col, const uint64_t *global_filter,
-                                       uint64_t row_count, uint64_t *d_min_ord, uint64_t *d_max_ord,
+                                       const uint32_t *d_active_rows_or_null, uint64_t num_rows,
+                                       uint64_t *d_min_ord, uint64_t *d_max_ord,
                                        uint32_t *d_has_valid, uint32_t *d_has_null_key) {
     __shared__ uint64_t s_min[kBlockThreads];
     __shared__ uint64_t s_max[kBlockThreads];
@@ -275,8 +315,9 @@ __global__ void FindIntKeyDomainKernel(GaggDeviceCol col, const uint64_t *global
     uint32_t lnull = 0u;
 
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; r < row_count;
-         r += stride) {
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; i < num_rows;
+         i += stride) {
+        const uint64_t r = d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
         if (global_filter != nullptr && !RowIsValid(global_filter, r)) continue;
         if (!ColRowValid(col, r)) {
             lnull = 1u;
@@ -314,7 +355,8 @@ __global__ void FindIntKeyDomainKernel(GaggDeviceCol col, const uint64_t *global
 
 // Warp-replicated (sub-block 32-lane slices, wave32/wave64 safe) dense SMEM slot aggregation.
 __global__ void A1DenseSmemCountAndSlotKernel(GaggDeviceCol key_col, GaggAggSet aggs,
-                                              uint64_t row_count, uint64_t min_ord,
+                                              const uint32_t *d_active_rows_or_null,
+                                              uint64_t num_rows, uint64_t min_ord,
                                               uint32_t domain_size, uint32_t *d_slot_rep,
                                               AggSoaSet soa) {
     // 8 replicas of 65 dense slots for primary presence + COUNT_STAR / fast path in SMEM.
@@ -336,8 +378,9 @@ __global__ void A1DenseSmemCountAndSlotKernel(GaggDeviceCol key_col, GaggAggSet 
     __syncthreads();
 
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; r < row_count;
-         r += stride) {
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; i < num_rows;
+         i += stride) {
+        const uint64_t r = d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
         if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) continue;
         const uint32_t slot = ColRowValid(key_col, r)
                                   ? static_cast<uint32_t>(EncodeTotalOrderKey64(key_col, r) - min_ord)
@@ -362,60 +405,73 @@ __global__ void A1DenseSmemCountAndSlotKernel(GaggDeviceCol key_col, GaggAggSet 
     }
 }
 
-__global__ void DenseDirectSlotAggKernel(GaggDeviceCol key_col, GaggAggSet aggs, uint64_t row_count,
+__global__ void DenseDirectSlotAggKernel(GaggDeviceCol key_col, GaggAggSet aggs,
+                                         const uint32_t *d_active_rows_or_null, uint64_t num_rows,
                                          uint64_t min_ord, uint32_t domain_size,
                                          uint32_t *d_slot_rep, AggSoaSet soa) {
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < row_count;
-         r += stride) {
+    __shared__ uint32_t s_gid[kAggCombMaxSlots];
+    __shared__ SmemWord64 s_pool[kAggCombPoolWords];
+    __shared__ uint16_t s_agg_off[TQEX_GROUPED_AGG_MAX_AGGS];
+    const uint32_t comb_slots = SmemCombSetup(aggs, s_gid, s_pool, s_agg_off);
+
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+    const volatile uint32_t *v_slot_rep = d_slot_rep;
+
+    for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads) {
+        const uint64_t r = d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
         if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) continue;
         const uint32_t slot = ColRowValid(key_col, r)
                                   ? static_cast<uint32_t>(EncodeTotalOrderKey64(key_col, r) - min_ord)
                                   : domain_size;
-        atomicMin(&d_slot_rep[slot], static_cast<uint32_t>(r));
-        AtomicAccumulateRowToSoa(aggs, soa, slot, static_cast<uint32_t>(r));
+        const uint32_t r32 = static_cast<uint32_t>(r);
+        if (r32 < v_slot_rep[slot]) atomicMin(&d_slot_rep[slot], r32);
+        (void)SmemCombAccumulateRow(aggs, soa, s_gid, s_pool, s_agg_off, comb_slots, slot, r32);
     }
+    SmemCombFlushToSoa(aggs, soa, s_gid, s_pool, s_agg_off, comb_slots);
 }
 
-__global__ void DenseVariancePass2Kernel(GaggDeviceCol key_col, GaggAggSet aggs, uint64_t row_count,
+__global__ void DenseVariancePass2Kernel(GaggDeviceCol key_col, GaggAggSet aggs,
+                                         const uint32_t *d_active_rows_or_null, uint64_t num_rows,
                                          uint64_t min_ord, uint32_t domain_size, AggSoaSet soa) {
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < row_count;
-         r += stride) {
+    __shared__ uint32_t s_gid[kAggCombMaxSlots];
+    __shared__ SmemWord64 s_pool[kAggCombPoolWords];
+    __shared__ uint16_t s_var_off[TQEX_GROUPED_AGG_MAX_AGGS];
+    const uint32_t comb_slots = SmemVar2Setup(aggs, s_gid, s_pool, s_var_off);
+
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+
+    for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads) {
+        const uint64_t r = d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
         if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) continue;
         const uint32_t slot = ColRowValid(key_col, r)
                                   ? static_cast<uint32_t>(EncodeTotalOrderKey64(key_col, r) - min_ord)
                                   : domain_size;
-        for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
-            const GaggAggDesc &ad = aggs.aggs[a];
-            if (!IsVarOrStdOp(ad.agg_op)) continue;
-            if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, r)) continue;
-            if (!ColRowValid(ad.val_col, r)) continue;
-            const AggSoaPtrs &p = soa.ptrs[a];
-            const uint64_t cnt = p.u64_b[slot];
-            if (cnt < 2ULL) continue;
-            const double mean = p.f64_a[slot] / static_cast<double>(cnt);
-            const double d = LoadNumericAsDouble(ad.val_col, r) - mean;
-            AtomicAddF64(&p.f64_b[slot], d * d);
-            AtomicAddF64(&p.f64_c[slot], d);
-        }
+        SmemVar2AccumulateRow(aggs, soa, s_gid, s_pool, s_var_off, comb_slots, slot,
+                              static_cast<uint32_t>(r));
     }
+    SmemVar2FlushToSoa(aggs, soa, s_gid, s_pool, s_var_off, comb_slots);
 }
 
 __global__ void MapDenseSlotToGidKernel(GaggDeviceCol key_col, const uint64_t *global_filter,
-                                        uint64_t row_count, uint64_t min_ord, uint32_t domain_size,
+                                        const uint32_t *d_active_rows_or_null, uint64_t num_rows,
+                                        uint64_t min_ord, uint32_t domain_size,
                                         const uint32_t *d_slot_to_gid, uint32_t *d_row_gids) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < row_count;
-         r += stride) {
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < num_rows;
+         i += stride) {
+        const uint64_t r = d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
         if (global_filter != nullptr && !RowIsValid(global_filter, r)) {
-            d_row_gids[r] = kInvalidGroupId;
+            d_row_gids[i] = kInvalidGroupId;
             continue;
         }
         const uint32_t slot = ColRowValid(key_col, r)
                                   ? static_cast<uint32_t>(EncodeTotalOrderKey64(key_col, r) - min_ord)
                                   : domain_size;
-        d_row_gids[r] = d_slot_to_gid[slot];
+        d_row_gids[i] = d_slot_to_gid[slot];
     }
 }
 
@@ -506,9 +562,10 @@ __device__ inline void AccumulateRowToBlockPartial(const GaggAggSet &aggs,
 }
 
 __global__ void A2SmemHeavyHitterKernel(
-    GaggKeySet keys, GaggAggSet aggs, uint64_t row_count, uint64_t num_tiles, uint32_t tile_rows,
-    uint32_t *d_tile_cursor, uint32_t *d_spill_flag, uint8_t *d_tile_done, uint32_t *d_overflow_rows,
-    uint32_t *d_overflow_cnt, GaggPartialAggState *d_block_partials, uint32_t *d_block_var_anchors,
+    GaggKeySet keys, GaggAggSet aggs, const uint32_t *d_active_rows_or_null, uint64_t num_rows,
+    uint64_t num_tiles, uint32_t tile_rows, uint32_t *d_tile_cursor, uint32_t *d_spill_flag,
+    uint8_t *d_tile_done, uint32_t *d_overflow_rows, uint32_t *d_overflow_cnt,
+    GaggPartialAggState *d_block_partials, uint32_t *d_block_var_anchors,
     FlushedSmemKey *d_flushed_keys, GaggPartialAggState *d_flushed_aggs, uint32_t *d_flushed_cnt) {
     constexpr uint32_t kMaxLoad = 192u;
     constexpr uint32_t kMask = kA2SmemCap - 1u;
@@ -561,13 +618,16 @@ __global__ void A2SmemHeavyHitterKernel(
         if (s_stop != 0u) break;
 
         const uint64_t t_start = static_cast<uint64_t>(s_tile_id) * tile_rows;
-        const uint64_t t_end = (t_start + tile_rows < row_count) ? (t_start + tile_rows) : row_count;
+        const uint64_t t_end = (t_start + tile_rows < num_rows) ? (t_start + tile_rows) : num_rows;
 
         for (uint64_t base = t_start; base < t_end; base += kBlockThreads) {
-            const uint64_t r = base + tid;
+            const uint64_t idx = base + tid;
+            const bool in_range = (idx < t_end);
+            const uint64_t r =
+                in_range ? (d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[idx]) : idx)
+                         : 0ULL;
             const bool active =
-                (r < t_end) &&
-                (aggs.global_filter == nullptr || RowIsValid(aggs.global_filter, r));
+                in_range && (aggs.global_filter == nullptr || RowIsValid(aggs.global_filter, r));
             uint64_t h64 = 0ULL;
             if (active) h64 = HashKeyTuple(keys, r);
 
@@ -820,7 +880,18 @@ __global__ void A3RleWeightedAggKernel(GaggAggSet aggs, const uint32_t *d_run_le
                 case TQEX_GAGG_OP_MIN:
                 case TQEX_GAGG_OP_MAX: {
                     const bool is_min = (ad.agg_op == TQEX_GAGG_OP_MIN);
-                    if (IsRowIdMinMaxDType(ad.val_col.dtype)) {
+                    if (ad.val_col.dtype == TQEX_TCR_VARCHAR) {
+                        uint64_t p0 = 0ULL;
+                        uint64_t p1 = 0ULL;
+                        if (ReadVarcharBe128PrefixAndValid(ad.val_col, vr, p0, p1)) {
+                            AtomicMinMaxVarcharRowId(&p.row_id[gid],
+                                                     p.u64_a ? &p.u64_a[gid] : nullptr,
+                                                     p.u64_b ? &p.u64_b[gid] : nullptr,
+                                                     p.u64_c ? &p.u64_c[gid] : nullptr,
+                                                     p.u64_d ? &p.u64_d[gid] : nullptr, vr, p0, p1,
+                                                     ad.val_col, is_min);
+                        }
+                    } else if (IsRowIdMinMaxDType(ad.val_col.dtype)) {
                         AtomicMinMaxRowId(&p.row_id[gid], vr, ad.val_col, is_min);
                     } else {
                         const uint64_t ok = EncodeTotalOrderKey64(ad.val_col, vr);
@@ -992,6 +1063,391 @@ int32_t EvalExprToTempView(const TqexExprProgramDesc *prog, const TqexTcrTableDe
     return TQEX_GAGG_OK;
 }
 
+// Fast 2-kernel active-row compaction for selective global filter bitmasks (< 25% selectivity).
+__global__ void CountBitmaskPopcntKernel(const uint64_t *bitmask, uint64_t num_words,
+                                         uint64_t row_count, uint64_t *d_total) {
+    __shared__ uint64_t s_sum[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    uint64_t acc = 0ULL;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t w = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; w < num_words;
+         w += stride) {
+        const uint64_t word = bitmask[w] & WordTailMask(w, num_words, row_count);
+        acc += static_cast<uint64_t>(__popcll(static_cast<unsigned long long>(word)));
+    }
+    s_sum[tid] = acc;
+    __syncthreads();
+    for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) s_sum[tid] += s_sum[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0u && s_sum[0] != 0ULL) AtomicAddU64(d_total, s_sum[0]);
+}
+
+__global__ void CompactBitmaskRowsKernel(const uint64_t *bitmask, uint64_t num_words,
+                                         uint64_t row_count, uint32_t *d_active_rows,
+                                         uint32_t *d_cursor) {
+    __shared__ uint32_t s_scan[kBlockThreads];
+    __shared__ uint32_t s_tile_base;
+    const uint32_t tid = threadIdx.x;
+    uint64_t w_begin = 0ULL;
+    uint64_t w_end = 0ULL;
+    ComputeBlockRowChunk(num_words, w_begin, w_end);
+    for (uint64_t base = w_begin; base < w_end; base += kBlockThreads) {
+        const uint64_t w = base + tid;
+        uint64_t word = 0ULL;
+        uint32_t cnt = 0u;
+        if (w < w_end) {
+            word = bitmask[w] & WordTailMask(w, num_words, row_count);
+            cnt = static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(word)));
+        }
+        s_scan[tid] = cnt;
+        __syncthreads();
+        for (uint32_t off = 1u; off < kBlockThreads; off <<= 1u) {
+            const uint32_t add = (tid >= off) ? s_scan[tid - off] : 0u;
+            __syncthreads();
+            s_scan[tid] += add;
+            __syncthreads();
+        }
+        const uint32_t excl = s_scan[tid] - cnt;
+        if (tid == kBlockThreads - 1u) {
+            const uint32_t tile_total = s_scan[tid];
+            s_tile_base = (tile_total != 0u) ? atomicAdd(d_cursor, tile_total) : 0u;
+        }
+        __syncthreads();
+        if (word != 0ULL) {
+            uint32_t out_pos = s_tile_base + excl;
+            const uint32_t row_base = static_cast<uint32_t>(w << 6u);
+            while (word != 0ULL) {
+                const uint32_t bit =
+                    static_cast<uint32_t>(__ffsll(static_cast<long long>(word)) - 1);
+                d_active_rows[out_pos++] = row_base + bit;
+                word &= (word - 1ULL);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Strictly per-query ephemeral hash table over unique LocalDict entries of a
+// COL_VARCHAR_NATIVE_COMP column (SMEM-tiled coalesced 16-byte loads, 100% bit-exact with
+// FastHashBytes64Exact / FastVNativeRowHash64Dev).
+__launch_bounds__(256)
+__global__ void ComputeEphemeralLocalDictHashesKernel(
+    tqex_gpu_store_internal::VNativeColView vn, const uint32_t *d_ld_seg_ids,
+    const uint32_t *d_ld_prefix, uint32_t num_ld_segs, uint32_t total_entries,
+    uint64_t *d_dict_h64) {
+    constexpr uint32_t kSmemTileBytes = 8192u;
+    alignas(16) __shared__ uint8_t s_bytes[kSmemTileBytes + 32u];
+    __shared__ uint32_t s_off[kBlockThreads + 1u];
+    __shared__ uint32_t s_stop;
+    __shared__ uint32_t s_seg_li;
+
+    uint64_t entry_begin = 0ULL;
+    uint64_t entry_end = 0ULL;
+    ComputeBlockRowChunk(static_cast<uint64_t>(total_entries), entry_begin, entry_end);
+    const uint32_t tid = threadIdx.x;
+
+    uint32_t cur_li = 0xFFFFFFFFu;
+    uint32_t cur_base = 0u;
+    uint32_t cur_end = 0u;
+    uint32_t cur_num_entries = 0u;
+    uint32_t cur_empty_code = 0xFFFFFFFFu;
+    uint32_t cur_bytes_len = 0u;
+    const uint32_t *cur_idx_buf = nullptr;
+    const uint8_t *cur_seg_bytes = nullptr;
+
+    uint64_t pos = entry_begin;
+    while (pos < entry_end) {
+        const uint32_t pos32 = static_cast<uint32_t>(pos);
+        if (cur_li == 0xFFFFFFFFu || pos32 < cur_base || pos32 >= cur_end) {
+            __syncthreads();
+            if (tid == 0u) {
+                uint32_t li = 0u;
+                if (cur_li != 0xFFFFFFFFu && cur_li + 1u < num_ld_segs &&
+                    pos32 >= cur_end && pos32 < d_ld_prefix[cur_li + 2u]) {
+                    li = cur_li + 1u;
+                } else {
+                    uint32_t lo = 0u;
+                    uint32_t hi = num_ld_segs;
+                    while (lo + 1u < hi) {
+                        const uint32_t mid = lo + ((hi - lo) >> 1u);
+                        if (d_ld_prefix[mid] <= pos32) lo = mid;
+                        else hi = mid;
+                    }
+                    li = lo;
+                }
+                s_seg_li = li;
+            }
+            __syncthreads();
+            cur_li = s_seg_li;
+            cur_base = d_ld_prefix[cur_li];
+            cur_end = d_ld_prefix[cur_li + 1u];
+            const auto &seg = vn.d_segs[d_ld_seg_ids[cur_li]];
+            cur_num_entries = seg.num_entries;
+            cur_empty_code = seg.empty_code;
+            cur_bytes_len = seg.bytes_len;
+            cur_idx_buf = vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr;
+            cur_seg_bytes = vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr;
+        }
+
+        const uint64_t seg_limit = (entry_end < static_cast<uint64_t>(cur_end))
+                                       ? entry_end
+                                       : static_cast<uint64_t>(cur_end);
+        const uint32_t batch = static_cast<uint32_t>(
+            (seg_limit - pos > kBlockThreads) ? kBlockThreads : (seg_limit - pos));
+        const uint32_t c0 = pos32 - cur_base;
+
+        if (cur_idx_buf == nullptr || cur_seg_bytes == nullptr || cur_bytes_len == 0u) {
+            if (tid < batch) {
+                const uint32_t code = c0 + tid;
+                const auto sp = tqex_tl::VarcharNativeReadLocalDictEntry(
+                    code, cur_num_entries, cur_empty_code, cur_bytes_len, cur_idx_buf,
+                    cur_seg_bytes);
+                d_dict_h64[pos32 + tid] = FastVNativeRowHash64Dev(sp, nullptr, nullptr);
+            }
+            pos += static_cast<uint64_t>(batch);
+            __syncthreads();
+            continue;
+        }
+
+        if (tid == 0u) {
+            s_off[0] = (c0 > 0u) ? cur_idx_buf[c0 - 1u] : 0u;
+        }
+        if (tid < batch) {
+            const uint32_t code = c0 + tid;
+            s_off[tid + 1u] = (code < cur_num_entries) ? cur_idx_buf[code] : cur_bytes_len;
+        }
+        __syncthreads();
+
+        uint32_t sub_lo = 0u;
+        if (c0 == 0u && batch > 0u) {
+            if (tid == 0u) {
+                d_dict_h64[pos32] = 0x9E3779B97F4A7C15ULL;
+            }
+            sub_lo = 1u;
+        }
+
+        while (sub_lo < batch) {
+            const uint32_t off_lo = s_off[sub_lo];
+            if (tid == 0u) {
+                s_stop = (off_lo <= cur_bytes_len) ? batch : sub_lo;
+            }
+            __syncthreads();
+            if (tid >= sub_lo && tid < batch) {
+                const uint32_t prev_o = s_off[tid];
+                const uint32_t next_o = s_off[tid + 1u];
+                const uint32_t code = c0 + tid;
+                const bool ok = (code < cur_num_entries) && (next_o >= prev_o) &&
+                                (next_o <= cur_bytes_len) && (next_o >= off_lo) &&
+                                ((next_o - off_lo) <= kSmemTileBytes);
+                if (!ok) {
+                    atomicMin(&s_stop, tid);
+                }
+            }
+            __syncthreads();
+            const uint32_t sub_hi = s_stop;
+            if (sub_hi <= sub_lo) {
+                if (tid == 0u) {
+                    const uint32_t code = c0 + sub_lo;
+                    const auto sp = tqex_tl::VarcharNativeReadLocalDictEntry(
+                        code, cur_num_entries, cur_empty_code, cur_bytes_len, cur_idx_buf,
+                        cur_seg_bytes);
+                    d_dict_h64[pos32 + sub_lo] = FastVNativeRowHash64Dev(sp, nullptr, nullptr);
+                }
+                __syncthreads();
+                sub_lo += 1u;
+                continue;
+            }
+
+            const uint32_t off_hi = s_off[sub_hi];
+            const uint32_t span_bytes = off_hi - off_lo;
+            uint32_t pad = 0u;
+            if (span_bytes > 0u) {
+                const uint8_t *base_ptr = cur_seg_bytes + (cur_bytes_len - off_hi);
+                pad = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(base_ptr) & 15u);
+                const uint32_t lead_raw = (16u - pad) & 15u;
+                const uint32_t lead = (lead_raw < span_bytes) ? lead_raw : span_bytes;
+                if (tid < lead) {
+                    s_bytes[pad + tid] = base_ptr[tid];
+                }
+                const uint32_t rem_bytes = span_bytes - lead;
+                const uint32_t n16 = rem_bytes >> 4u;
+                const uint4 *src16 = reinterpret_cast<const uint4 *>(base_ptr + lead);
+                uint4 *dst16 = reinterpret_cast<uint4 *>(s_bytes + pad + lead);
+                for (uint32_t w = tid; w < n16; w += kBlockThreads) {
+                    dst16[w] = src16[w];
+                }
+                const uint32_t tail_off = lead + (n16 << 4u);
+                const uint32_t tail_len = span_bytes - tail_off;
+                if (tid < tail_len) {
+                    s_bytes[pad + tail_off + tid] = base_ptr[tail_off + tid];
+                }
+            }
+            __syncthreads();
+
+            const uint32_t k = sub_lo + tid;
+            if (k < sub_hi) {
+                const uint32_t code = c0 + k;
+                uint64_t h = 0xBF58476D1CE4E5B9ULL;
+                if (code == 0u || code >= cur_num_entries) {
+                    h = 0x9E3779B97F4A7C15ULL;
+                } else if (code != cur_empty_code) {
+                    const uint32_t prev_o = s_off[k];
+                    const uint32_t end_o = s_off[k + 1u];
+                    const uint32_t len = (end_o >= prev_o) ? (end_o - prev_o) : 0u;
+                    if (len > 0u) {
+                        const uint8_t *sp_smem = s_bytes + pad + (off_hi - end_o);
+                        h = FastHashBytes64Exact(sp_smem, len);
+                    }
+                }
+                d_dict_h64[pos32 + k] = h;
+            }
+            __syncthreads();
+            sub_lo = sub_hi;
+        }
+
+        pos += static_cast<uint64_t>(batch);
+    }
+}
+
+int32_t ResolveInputColumn(
+    const TqexTcrColumnView &cv, uint64_t table_rows, int32_t device_id, GaggResolvedContext &ctx,
+    std::vector<GaggFlexVarcharRef> &h_flex,
+    std::vector<const tqex_gpu_store_internal::GpuVarcharNativeCompCol *> &h_vnative_ptrs,
+    std::vector<uint8_t> &h_need_ephemeral_hash, bool need_ephemeral_hash, int32_t &flex_idx_out,
+    GaggDeviceCol &col_out, bool *is_known_const_out = nullptr) {
+    flex_idx_out = -1;
+    if (is_known_const_out != nullptr) *is_known_const_out = false;
+    if (cv.dtype < TQEX_TCR_I8 || cv.dtype > TQEX_TCR_I128) return TQEX_GAGG_ERR_UNSUPPORTED;
+
+    if (cv.storage_kind == TQEX_TCR_STORAGE_FLAT) {
+        col_out = MakeDeviceCol(cv);
+        return TQEX_GAGG_OK;
+    }
+
+    if (cv.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF) {
+        if (cv.dtype == TQEX_TCR_VARCHAR || cv.dtype == TQEX_TCR_I128) {
+            return TQEX_GAGG_ERR_UNSUPPORTED;
+        }
+        if (table_rows == 0ULL) {
+            col_out = GaggDeviceCol{};
+            col_out.dtype = cv.dtype;
+            col_out.row_count = 0ULL;
+            return TQEX_GAGG_OK;
+        }
+        if (device_id != 0) return TQEX_GAGG_ERR_UNSUPPORTED;
+        const uint64_t ref_rows = (cv.ref_table_rows != 0ULL) ? cv.ref_table_rows : table_rows;
+        tqex_gpu_store::ColKey ck{cv.ref_table_hash, ref_rows, cv.ref_col_idx, 0u};
+        auto entry = tqex_gpu_store_internal::Store().Find(ck);
+        if (!entry) return TQEX_GAGG_ERR_INVALID_ARG;
+        auto ff = tqex_gpu_store_internal::ResolveFixedColView(ck, entry, nullptr);
+        if (!ff || !ff->d_data || ff->rows < table_rows) return TQEX_GAGG_ERR_INVALID_ARG;
+        if (ff->width != 1u && ff->width != 2u && ff->width != 4u && ff->width != 8u) {
+            return TQEX_GAGG_ERR_UNSUPPORTED;
+        }
+        if ((cv.dtype == TQEX_TCR_F32 && ff->width != 4u) ||
+            (cv.dtype == TQEX_TCR_F64 && ff->width != 8u)) {
+            return TQEX_GAGG_ERR_UNSUPPORTED;
+        }
+        if (is_known_const_out != nullptr && entry->fixed_comp != nullptr &&
+            entry->fixed_comp->total_rows >= table_rows) {
+            const auto &fc = *entry->fixed_comp;
+            if (!fc.has_null && fc.has_minmax && fc.min_val == fc.max_val &&
+                cv.dtype != TQEX_TCR_F32 && cv.dtype != TQEX_TCR_F64) {
+                *is_known_const_out = true;
+            } else if (fc.num_segs > 0u && fc.h_segs.size() == fc.num_segs) {
+                bool all_const_val = true;
+                bool all_const_null = true;
+                const int64_t cv0 = fc.h_segs[0].const_val;
+                for (const auto &seg : fc.h_segs) {
+                    if (seg.encoding != tqex_gpu_store::TQEX_FIXED_SEG_CONST_VAL ||
+                        seg.const_val != cv0 || seg.seg_has_null != 0u) {
+                        all_const_val = false;
+                    }
+                    if (seg.encoding != tqex_gpu_store::TQEX_FIXED_SEG_CONST_ALL_NULL) {
+                        all_const_null = false;
+                    }
+                }
+                if (all_const_val || all_const_null) *is_known_const_out = true;
+            }
+        }
+        ctx.pinned_store_refs.push_back(std::move(entry));
+        ctx.pinned_store_refs.push_back(ff);
+
+        col_out = GaggDeviceCol{};
+        col_out.data = ff->d_data;
+        col_out.valid_u8 = (ff->has_null && ff->d_valid != nullptr) ? ff->d_valid : nullptr;
+        col_out.row_count = table_rows;
+        col_out.dtype = cv.dtype;
+        col_out.has_nulls = (col_out.valid_u8 != nullptr) ? 1u : 0u;
+        col_out.valid_is_u8 = (col_out.valid_u8 != nullptr) ? 1u : 0u;
+        col_out.fixed_width = ff->width;
+        return TQEX_GAGG_OK;
+    }
+
+    if (cv.storage_kind == TQEX_TCR_STORAGE_VARCHAR_NATIVE_REF ||
+        cv.storage_kind == TQEX_TCR_STORAGE_VARCHAR_DICT_REF) {
+        if (cv.dtype != TQEX_TCR_VARCHAR) return TQEX_GAGG_ERR_UNSUPPORTED;
+        if (table_rows == 0ULL) {
+            col_out = GaggDeviceCol{};
+            col_out.dtype = TQEX_TCR_VARCHAR;
+            col_out.row_count = 0ULL;
+            return TQEX_GAGG_OK;
+        }
+        if (device_id != 0) return TQEX_GAGG_ERR_UNSUPPORTED;
+        const uint64_t ref_rows = (cv.ref_table_rows != 0ULL) ? cv.ref_table_rows : table_rows;
+        tqex_gpu_store::ColKey ck{cv.ref_table_hash, ref_rows, cv.ref_col_idx, 0u};
+        auto entry = tqex_gpu_store_internal::Store().Find(ck);
+        if (!entry) return TQEX_GAGG_ERR_INVALID_ARG;
+        const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get());
+        if (flex.kind != 1 && flex.kind != 2) return TQEX_GAGG_ERR_UNSUPPORTED;
+
+        bool has_nulls = false;
+        uint64_t aux_meta = 0ULL;
+        const tqex_gpu_store_internal::GpuVarcharNativeCompCol *vnative_ptr = nullptr;
+        if (flex.kind == 1) {
+            if (!entry->vnative || entry->vnative->total_rows < table_rows) {
+                return TQEX_GAGG_ERR_INVALID_ARG;
+            }
+            vnative_ptr = entry->vnative.get();
+            has_nulls = entry->vnative->has_null || (entry->vnative->null_rows > 0ULL);
+            if (!has_nulls) {
+                for (const auto &seg : entry->vnative->h_segs) {
+                    if (seg.seg_has_null != 0u ||
+                        seg.valid_kind != tqex_gpu_store::TQEX_VALID_ALL_VALID) {
+                        has_nulls = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            if (!entry->vdict || entry->vdict->total_rows < table_rows) {
+                return TQEX_GAGG_ERR_INVALID_ARG;
+            }
+            has_nulls = (entry->vdict->null_rows > 0ULL) || (cv.has_nulls != 0u);
+            aux_meta = static_cast<uint64_t>(flex.dict_num_unique);
+        }
+        ctx.pinned_store_refs.push_back(std::move(entry));
+        flex_idx_out = static_cast<int32_t>(h_flex.size());
+        GaggFlexVarcharRef fref{};
+        fref.flex = flex;
+        h_flex.push_back(fref);
+        h_vnative_ptrs.push_back(vnative_ptr);
+        h_need_ephemeral_hash.push_back(need_ephemeral_hash ? 1u : 0u);
+
+        col_out = GaggDeviceCol{};
+        col_out.row_count = table_rows;
+        col_out.byte_count = aux_meta;
+        col_out.dtype = TQEX_TCR_VARCHAR;
+        col_out.has_nulls = has_nulls ? 1u : 0u;
+        col_out.is_flex_varchar = static_cast<uint8_t>(flex.kind);
+        return TQEX_GAGG_OK;
+    }
+
+    return TQEX_GAGG_ERR_UNSUPPORTED;
+}
+
 int32_t ValidateAndResolvePlan(const TqexTcrTableDesc *table, const TqexGroupAggPlanDesc *plan,
                                const TqexGroupAggResultDesc *result, int32_t device_id,
                                GaggResolvedContext &ctx, ScratchBudgetTracker &tracker) {
@@ -1028,25 +1484,42 @@ int32_t ValidateAndResolvePlan(const TqexTcrTableDesc *table, const TqexGroupAgg
     if (const int32_t drc = ValidateDevice(device_id); drc != TQEX_GAGG_OK) return drc;
 
     ctx.row_count = table->row_count;
+    ctx.d_active_rows = nullptr;
+    ctx.active_row_count = table->row_count;
+    ctx.global_filter_all_false = false;
     ctx.keys.num_keys = plan->num_keys;
     ctx.aggs.num_aggs = plan->num_aggs;
     ctx.aggs.global_filter = plan->d_global_filter_bitmask_or_null;
 
-    // Resolve keys (evaluating optional ExprPrograms strictly BEFORE acquiring ExecSlotLease).
+    std::vector<GaggFlexVarcharRef> h_flex;
+    std::vector<const tqex_gpu_store_internal::GpuVarcharNativeCompCol *> h_vnative_ptrs;
+    std::vector<uint8_t> h_need_ephemeral_hash;
+    int32_t key_flex_idx[TQEX_GROUPED_AGG_MAX_KEYS];
+    int32_t agg_flex_idx[TQEX_GROUPED_AGG_MAX_AGGS];
+    for (uint32_t i = 0u; i < TQEX_GROUPED_AGG_MAX_KEYS; ++i) key_flex_idx[i] = -1;
+    for (uint32_t i = 0u; i < TQEX_GROUPED_AGG_MAX_AGGS; ++i) agg_flex_idx[i] = -1;
+
+    // Resolve keys (evaluating ExprPrograms & Store() lookups strictly BEFORE acquiring ExecSlotLease).
     for (uint32_t k = 0u; k < plan->num_keys; ++k) {
         const TqexGroupKeySpec &ks = plan->keys[k];
         if (ks.is_expr != 0u) {
             const int32_t rc = EvalExprToTempView(ks.expr_program_or_null, table, device_id, ctx,
                                                   tracker, ctx.key_views[k]);
             if (rc != TQEX_GAGG_OK) return rc;
+            ctx.keys.cols[k] = MakeDeviceCol(ctx.key_views[k]);
         } else {
             if (ks.col_idx >= table->num_cols) return TQEX_GAGG_ERR_INVALID_ARG;
             const TqexTcrColumnView &cv = table->cols[ks.col_idx];
-            if (cv.storage_kind != TQEX_TCR_STORAGE_FLAT) return TQEX_GAGG_ERR_UNSUPPORTED;
-            if (cv.dtype < TQEX_TCR_I8 || cv.dtype > TQEX_TCR_I128) return TQEX_GAGG_ERR_UNSUPPORTED;
             ctx.key_views[k] = cv;
+            const int32_t rc = ResolveInputColumn(
+                cv, ctx.row_count, device_id, ctx, h_flex, h_vnative_ptrs, h_need_ephemeral_hash,
+                /*need_ephemeral_hash=*/true, key_flex_idx[k], ctx.keys.cols[k],
+                &ctx.key_is_known_const[k]);
+            if (rc != TQEX_GAGG_OK) return rc;
+            if (key_flex_idx[k] >= 0) {
+                ctx.key_host_vnative[k] = h_vnative_ptrs[static_cast<size_t>(key_flex_idx[k])];
+            }
         }
-        ctx.keys.cols[k] = MakeDeviceCol(ctx.key_views[k]);
     }
 
     // Resolve aggregates & optional ExprProgram inputs.
@@ -1067,16 +1540,20 @@ int32_t ValidateAndResolvePlan(const TqexTcrTableDesc *table, const TqexGroupAgg
                 const int32_t rc = EvalExprToTempView(as.expr_input_or_null, table, device_id, ctx,
                                                       tracker, ctx.agg_views[a]);
                 if (rc != TQEX_GAGG_OK) return rc;
+                ad.val_col = MakeDeviceCol(ctx.agg_views[a]);
             } else {
                 if (as.value_col_idx >= table->num_cols) return TQEX_GAGG_ERR_INVALID_ARG;
                 const TqexTcrColumnView &cv = table->cols[as.value_col_idx];
-                if (cv.storage_kind != TQEX_TCR_STORAGE_FLAT) return TQEX_GAGG_ERR_UNSUPPORTED;
-                if (cv.dtype < TQEX_TCR_I8 || cv.dtype > TQEX_TCR_I128) {
-                    return TQEX_GAGG_ERR_UNSUPPORTED;
-                }
                 ctx.agg_views[a] = cv;
+                const bool need_hash = (as.agg_op == TQEX_GAGG_OP_COUNT_DISTINCT);
+                const int32_t rc = ResolveInputColumn(
+                    cv, ctx.row_count, device_id, ctx, h_flex, h_vnative_ptrs,
+                    h_need_ephemeral_hash, need_hash, agg_flex_idx[a], ad.val_col);
+                if (rc != TQEX_GAGG_OK) return rc;
+                if (agg_flex_idx[a] >= 0) {
+                    ad.host_vnative = h_vnative_ptrs[static_cast<size_t>(agg_flex_idx[a])];
+                }
             }
-            ad.val_col = MakeDeviceCol(ctx.agg_views[a]);
             if (as.agg_op == TQEX_GAGG_OP_SUM_I128 || as.agg_op == TQEX_GAGG_OP_SUM_F64 ||
                 as.agg_op == TQEX_GAGG_OP_AVG || IsVarOrStdOp(as.agg_op)) {
                 if (ad.val_col.dtype == TQEX_TCR_VARCHAR) return TQEX_GAGG_ERR_UNSUPPORTED;
@@ -1091,6 +1568,292 @@ int32_t ValidateAndResolvePlan(const TqexTcrTableDesc *table, const TqexGroupAgg
         if (as.agg_op == TQEX_GAGG_OP_COUNT_DISTINCT) ctx.has_any_distinct = true;
     }
 
+    // Internal active-row compaction for selective global filters (< 25% selectivity):
+    // counts passing rows in ~0.05 ms and compacts row IDs so all downstream variants run on
+    // active_count threads and skip full-dictionary hashing when active_count is small.
+    uint64_t effective_active_rows = ctx.row_count;
+    if (plan->d_global_filter_bitmask_or_null != nullptr && ctx.row_count >= 262144ULL) {
+        const uint64_t num_words = NumBitmaskWords(ctx.row_count);
+        DeviceBuf d_pop_cnt;
+        if (d_pop_cnt.Alloc(sizeof(uint64_t), &tracker) &&
+            !HipFail(hipMemsetAsync(d_pop_cnt.ptr, 0, sizeof(uint64_t), nullptr))) {
+            const uint32_t pgrid =
+                std::min<uint32_t>(1024u, std::max<uint32_t>(1u, GridBlocksFor(num_words)));
+            CountBitmaskPopcntKernel<<<pgrid, kBlockThreads, 0, nullptr>>>(
+                plan->d_global_filter_bitmask_or_null, num_words, ctx.row_count,
+                d_pop_cnt.As<uint64_t>());
+            uint64_t h_pop = 0ULL;
+            if (!HipFail(hipGetLastError()) &&
+                !HipFail(hipMemcpy(&h_pop, d_pop_cnt.ptr, sizeof(uint64_t),
+                                   hipMemcpyDeviceToHost))) {
+                effective_active_rows = h_pop;
+                if (h_pop == 0ULL) {
+                    ctx.global_filter_all_false = true;
+                    ctx.active_row_count = 0ULL;
+                } else if (h_pop * 4ULL < ctx.row_count) {
+                    const size_t act_bytes = static_cast<size_t>(h_pop) * sizeof(uint32_t);
+                    if (tracker.CanReserve(static_cast<uint64_t>(AlignUp(act_bytes)) + 4096ULL)) {
+                        DeviceBuf d_act;
+                        DeviceBuf d_cur;
+                        if (d_act.Alloc(act_bytes, &tracker) &&
+                            d_cur.Alloc(sizeof(uint32_t), &tracker) &&
+                            !HipFail(hipMemsetAsync(d_cur.ptr, 0, sizeof(uint32_t), nullptr))) {
+                            const uint32_t cgrid = std::min<uint32_t>(
+                                1024u, std::max<uint32_t>(1u, GridBlocksFor(num_words)));
+                            CompactBitmaskRowsKernel<<<cgrid, kBlockThreads, 0, nullptr>>>(
+                                plan->d_global_filter_bitmask_or_null, num_words, ctx.row_count,
+                                d_act.As<uint32_t>(), d_cur.As<uint32_t>());
+                            uint32_t h_written = 0u;
+                            if (!HipFail(hipGetLastError()) &&
+                                !HipFail(hipMemcpy(&h_written, d_cur.ptr, sizeof(uint32_t),
+                                                   hipMemcpyDeviceToHost)) &&
+                                static_cast<uint64_t>(h_written) == h_pop) {
+                                ctx.d_active_rows = d_act.As<uint32_t>();
+                                ctx.active_row_count = h_pop;
+                                ctx.aggs.global_filter = nullptr;
+                                ctx.owned_expr_bufs.push_back(std::move(d_act));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (!h_flex.empty()) {
+        // Build strictly per-query ephemeral LocalDict entry hashes for hashed native VARCHAR
+        // columns (owned by ctx.owned_expr_bufs, destroyed automatically at query exit).
+        uint64_t max_eph_bytes = 256ULL << 20;
+        if (tracker.budget_bytes > 0ULL) {
+            max_eph_bytes = tracker.budget_bytes / 8ULL;
+        } else {
+            size_t free_b = 0u;
+            size_t total_b = 0u;
+            if (!HipFail(hipMemGetInfo(&free_b, &total_b)) && free_b > 0u) {
+                max_eph_bytes = std::min<uint64_t>(512ULL << 20, static_cast<uint64_t>(free_b) / 8ULL);
+            }
+        }
+        std::vector<const uint32_t *> h_eph_ld_prefix(h_flex.size(), nullptr);
+        std::vector<const uint32_t *> h_eph_ld_seg_ids(h_flex.size(), nullptr);
+        std::vector<uint64_t *> h_eph_dict_h64_mut(h_flex.size(), nullptr);
+        std::vector<uint32_t> h_eph_num_ld_segs(h_flex.size(), 0u);
+        std::vector<uint32_t> h_eph_total_entries(h_flex.size(), 0u);
+        std::vector<uint8_t> h_eph_deferred(h_flex.size(), 0u);
+        bool any_eph_kernel_launched = false;
+
+        // Detect when A7 Stage -1 (weighted LocalDict-entry Top-K) is eligible so we can fuse
+        // SMEM-tiled dictionary hashing directly into Pass 1 and skip the standalone hash kernel.
+        int32_t defer_ld_fi = -1;
+        {
+            const bool will_run_a7 =
+                (plan->variant_hint == TQEX_GAGG_VARIANT_A7_BLOOM_TOPK) ||
+                (plan->variant_hint == TQEX_GAGG_VARIANT_AUTO && plan->num_keys > 0u &&
+                 plan->has_limit != 0u && plan->order_by_agg_idx != UINT32_MAX);
+            bool all_unfiltered_cstar = (plan->num_aggs > 0u);
+            for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
+                if (plan->aggs[a].agg_op != TQEX_GAGG_OP_COUNT_STAR ||
+                    plan->aggs[a].has_filter_mask != 0u) {
+                    all_unfiltered_cstar = false;
+                    break;
+                }
+            }
+            const bool limit_sum_safe =
+                (plan->has_limit != 0u) &&
+                (plan->limit_k <= std::numeric_limits<uint64_t>::max() - plan->offset_m);
+            const uint64_t needed_window = limit_sum_safe ? (plan->limit_k + plan->offset_m) : 0ULL;
+            if (will_run_a7 && all_unfiltered_cstar &&
+                plan->d_global_filter_bitmask_or_null == nullptr &&
+                ctx.aggs.global_filter == nullptr && ctx.d_active_rows == nullptr &&
+                ctx.active_row_count == ctx.row_count && limit_sum_safe &&
+                needed_window >= 1ULL && needed_window <= 2048ULL && plan->order_desc != 0u &&
+                ctx.row_count >= 262144ULL &&
+                (plan->vram_budget_bytes == 0ULL || plan->vram_budget_bytes >= (64ULL << 20))) {
+                int32_t k_ld_cand = -1;
+                bool ok = (plan->num_keys >= 1u);
+                for (uint32_t k = 0u; k < plan->num_keys && ok; ++k) {
+                    if (key_flex_idx[k] >= 0 &&
+                        h_flex[static_cast<size_t>(key_flex_idx[k])].flex.kind == 1) {
+                        if (k_ld_cand >= 0) {
+                            ok = false;
+                        } else {
+                            k_ld_cand = static_cast<int32_t>(k);
+                        }
+                    } else {
+                        const GaggDeviceCol &col = ctx.keys.cols[k];
+                        const bool can_check_const =
+                            ctx.key_is_known_const[k] ||
+                            (col.is_flex_varchar == 0u &&
+                             ((col.data != nullptr && IsFixed64EncodableDType(col.dtype)) ||
+                              col.dtype == TQEX_TCR_VARCHAR));
+                        if (!can_check_const) ok = false;
+                    }
+                }
+                if (ok && k_ld_cand >= 0) {
+                    defer_ld_fi = key_flex_idx[static_cast<size_t>(k_ld_cand)];
+                }
+            }
+        }
+
+        for (size_t fi = 0u; fi < h_flex.size(); ++fi) {
+            if (ctx.global_filter_all_false) break;
+            if (h_flex[fi].flex.kind != 1 || h_need_ephemeral_hash[fi] == 0u) continue;
+            const auto *vn = h_vnative_ptrs[fi];
+            if (!vn || vn->num_segs == 0u || vn->h_segs.size() != vn->num_segs ||
+                ctx.row_count == 0ULL) {
+                continue;
+            }
+            // Skip ephemeral LocalDict hashing if this column is ONLY used by an ungrouped,
+            // unfiltered all-LocalDict COUNT(DISTINCT) handled directly over weighted dict entries.
+            if (plan->num_keys == 0u && plan->d_global_filter_bitmask_or_null == nullptr &&
+                vn->d_local_weights != nullptr && vn->total_rows == ctx.row_count) {
+                bool only_direct_ld_distinct = true;
+                for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
+                    if (agg_flex_idx[a] == static_cast<int32_t>(fi)) {
+                        const TqexGroupAggSpec &as = plan->aggs[a];
+                        if (as.agg_op != TQEX_GAGG_OP_COUNT_DISTINCT || as.has_filter_mask != 0u ||
+                            as.distinct_tier_hint == TQEX_GAGG_DISTINCT_SORT_DEDUP) {
+                            only_direct_ld_distinct = false;
+                            break;
+                        }
+                    }
+                }
+                if (only_direct_ld_distinct) {
+                    bool all_ld = true;
+                    for (uint32_t s = 0u; s < vn->num_segs; ++s) {
+                        if (vn->h_segs[s].encoding != tqex_gpu_store::TQEX_VNATIVE_SEG_LOCAL_DICT) {
+                            all_ld = false;
+                            break;
+                        }
+                    }
+                    if (all_ld) continue;
+                }
+            }
+            bool reused = false;
+            for (size_t prev = 0u; prev < fi; ++prev) {
+                if (h_vnative_ptrs[prev] == vn && h_flex[prev].d_ephemeral_dict_h64 != nullptr) {
+                    h_flex[fi].d_ephemeral_dict_h64 = h_flex[prev].d_ephemeral_dict_h64;
+                    h_flex[fi].d_ephemeral_seg_dict_base = h_flex[prev].d_ephemeral_seg_dict_base;
+                    h_flex[fi].ephemeral_num_segs = h_flex[prev].ephemeral_num_segs;
+                    h_eph_ld_prefix[fi] = h_eph_ld_prefix[prev];
+                    h_eph_ld_seg_ids[fi] = h_eph_ld_seg_ids[prev];
+                    h_eph_dict_h64_mut[fi] = h_eph_dict_h64_mut[prev];
+                    h_eph_num_ld_segs[fi] = h_eph_num_ld_segs[prev];
+                    h_eph_total_entries[fi] = h_eph_total_entries[prev];
+                    h_eph_deferred[fi] = h_eph_deferred[prev];
+                    reused = true;
+                    break;
+                }
+            }
+            if (reused) continue;
+
+            std::vector<uint32_t> h_seg_meta(vn->num_segs, 0xFFFFFFFFu);
+            std::vector<uint32_t> h_ld_seg_ids;
+            std::vector<uint32_t> h_ld_prefix;
+            h_ld_seg_ids.reserve(vn->num_segs);
+            h_ld_prefix.reserve(static_cast<size_t>(vn->num_segs) + 1u);
+            h_ld_prefix.push_back(0u);
+            uint64_t total_entries = 0ULL;
+            uint64_t sum_ld_rows = 0ULL;
+            uint32_t local_dict_segs = 0u;
+            for (uint32_t s = 0u; s < vn->num_segs; ++s) {
+                const auto &seg = vn->h_segs[s];
+                if (seg.encoding == tqex_gpu_store::TQEX_VNATIVE_SEG_LOCAL_DICT &&
+                    seg.num_entries > 0u) {
+                    if (total_entries > 0x7FFFFFFFULL - static_cast<uint64_t>(seg.num_entries)) {
+                        total_entries = 0ULL;
+                        local_dict_segs = 0u;
+                        break;
+                    }
+                    h_seg_meta[s] = static_cast<uint32_t>(total_entries);
+                    h_ld_seg_ids.push_back(s);
+                    total_entries += static_cast<uint64_t>(seg.num_entries);
+                    sum_ld_rows += static_cast<uint64_t>(seg.row_count);
+                    h_ld_prefix.push_back(static_cast<uint32_t>(total_entries));
+                    ++local_dict_segs;
+                }
+            }
+            // Skip hashing all LocalDict entries when active surviving rows < total_entries / 2:
+            // hashing only the surviving active rows directly is much faster!
+            if (local_dict_segs == 0u || total_entries == 0ULL ||
+                total_entries > 67108864ULL || total_entries > ctx.row_count ||
+                effective_active_rows * 2ULL < total_entries) {
+                continue;
+            }
+            h_seg_meta.insert(h_seg_meta.end(), h_ld_seg_ids.begin(), h_ld_seg_ids.end());
+            h_seg_meta.insert(h_seg_meta.end(), h_ld_prefix.begin(), h_ld_prefix.end());
+            const size_t seg_meta_bytes = h_seg_meta.size() * sizeof(uint32_t);
+            const size_t hash_bytes = static_cast<size_t>(total_entries) * sizeof(uint64_t);
+            const uint64_t need_bytes =
+                static_cast<uint64_t>(AlignUp(seg_meta_bytes) + AlignUp(hash_bytes));
+            if (need_bytes > max_eph_bytes || !tracker.CanReserve(need_bytes)) continue;
+
+            DeviceBuf d_seg_base_buf;
+            DeviceBuf d_dict_h64_buf;
+            if (!d_seg_base_buf.Alloc(seg_meta_bytes, &tracker) ||
+                !d_dict_h64_buf.Alloc(hash_bytes, &tracker)) {
+                continue;
+            }
+            if (HipFail(hipMemcpy(d_seg_base_buf.ptr, h_seg_meta.data(), seg_meta_bytes,
+                                  hipMemcpyHostToDevice))) {
+                continue;
+            }
+            const uint32_t *d_ld_seg_ids = d_seg_base_buf.As<uint32_t>() + vn->num_segs;
+            const uint32_t *d_ld_prefix = d_ld_seg_ids + local_dict_segs;
+            const bool defer_hash =
+                (defer_ld_fi >= 0 && static_cast<int32_t>(fi) == defer_ld_fi &&
+                 vn->d_local_weights != nullptr && vn->total_rows == ctx.row_count &&
+                 local_dict_segs == vn->num_segs && sum_ld_rows == vn->total_rows &&
+                 total_entries < ctx.row_count);
+            if (!defer_hash) {
+                const uint32_t sgrid = std::min<uint32_t>(
+                    kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(total_entries)));
+                ComputeEphemeralLocalDictHashesKernel<<<sgrid, kBlockThreads, 0, nullptr>>>(
+                    h_flex[fi].flex.vn, d_ld_seg_ids, d_ld_prefix, local_dict_segs,
+                    static_cast<uint32_t>(total_entries), d_dict_h64_buf.As<uint64_t>());
+                if (HipFail(hipGetLastError())) continue;
+                any_eph_kernel_launched = true;
+            }
+
+            h_flex[fi].d_ephemeral_dict_h64 = d_dict_h64_buf.As<uint64_t>();
+            h_flex[fi].d_ephemeral_seg_dict_base = d_seg_base_buf.As<uint32_t>();
+            h_flex[fi].ephemeral_num_segs = vn->num_segs;
+            h_eph_ld_prefix[fi] = d_ld_prefix;
+            h_eph_ld_seg_ids[fi] = d_ld_seg_ids;
+            h_eph_dict_h64_mut[fi] = d_dict_h64_buf.As<uint64_t>();
+            h_eph_num_ld_segs[fi] = local_dict_segs;
+            h_eph_total_entries[fi] = static_cast<uint32_t>(total_entries);
+            h_eph_deferred[fi] = defer_hash ? 1u : 0u;
+            ctx.owned_expr_bufs.push_back(std::move(d_seg_base_buf));
+            ctx.owned_expr_bufs.push_back(std::move(d_dict_h64_buf));
+        }
+
+        DeviceBuf flex_buf;
+        const size_t nbytes = h_flex.size() * sizeof(GaggFlexVarcharRef);
+        if (!flex_buf.Alloc(nbytes, &tracker)) return TQEX_GAGG_ERR_DEVICE_ALLOC;
+        if (HipFail(hipMemcpy(flex_buf.ptr, h_flex.data(), nbytes, hipMemcpyHostToDevice)) ||
+            (any_eph_kernel_launched && HipFail(hipStreamSynchronize(nullptr)))) {
+            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        }
+        const auto *d_base = flex_buf.As<GaggFlexVarcharRef>();
+        for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+            if (key_flex_idx[k] >= 0) {
+                const size_t fi = static_cast<size_t>(key_flex_idx[k]);
+                ctx.keys.cols[k].d_flex = d_base + fi;
+                ctx.key_ephemeral_dict_h64[k] = h_flex[fi].d_ephemeral_dict_h64;
+                ctx.key_ephemeral_dict_h64_mut[k] = h_eph_dict_h64_mut[fi];
+                ctx.key_ephemeral_ld_seg_ids[k] = h_eph_ld_seg_ids[fi];
+                ctx.key_ephemeral_ld_prefix[k] = h_eph_ld_prefix[fi];
+                ctx.key_ephemeral_num_ld_segs[k] = h_eph_num_ld_segs[fi];
+                ctx.key_ephemeral_total_entries[k] = h_eph_total_entries[fi];
+                ctx.key_ephemeral_hashes_deferred[k] = (h_eph_deferred[fi] != 0u);
+            }
+        }
+        for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
+            if (agg_flex_idx[a] >= 0) ctx.aggs.aggs[a].val_col.d_flex = d_base + agg_flex_idx[a];
+        }
+        ctx.owned_expr_bufs.push_back(std::move(flex_buf));
+    }
+
     return TQEX_GAGG_OK;
 }
 
@@ -1102,9 +1865,13 @@ int32_t RunA0Ungrouped(const GaggResolvedContext &ctx, TqexGroupAggResultDesc *r
     }
 
     DefaultStreamFence fence;
+    const uint64_t eff_rows = ctx.active_row_count;
     const size_t soa_bytes = EstimateAggSoaBytes(ctx.aggs, 1ULL, /*alloc_welford=*/true);
+    const uint32_t max_a0_blocks = (eff_rows >= 1000000ULL) ? 1024u : 256u;
     const uint32_t nblocks =
-        (ctx.row_count > 0ULL) ? std::min<uint32_t>(256u, std::max<uint32_t>(1u, GridBlocksFor(ctx.row_count))) : 1u;
+        (eff_rows > 0ULL)
+            ? std::min<uint32_t>(max_a0_blocks, std::max<uint32_t>(1u, GridBlocksFor(eff_rows)))
+            : 1u;
     const size_t part_bytes = AlignUp(static_cast<size_t>(nblocks) * sizeof(GaggPartialAggState));
     const size_t need_dev = soa_bytes + part_bytes + kScratchAlign * 4u;
 
@@ -1129,28 +1896,18 @@ int32_t RunA0Ungrouped(const GaggResolvedContext &ctx, TqexGroupAggResultDesc *r
         return TQEX_GAGG_ERR_KERNEL_LAUNCH;
     }
 
-    if (ctx.row_count > 0ULL) {
+    if (eff_rows > 0ULL) {
         for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
             const GaggAggDesc &ad = ctx.aggs.aggs[a];
             if (ad.agg_op == TQEX_GAGG_OP_COUNT_DISTINCT) {
-                DeviceBuf zero_gids;
-                if (!zero_gids.Alloc(static_cast<size_t>(ctx.row_count) * sizeof(uint32_t),
-                                     &tracker)) {
-                    return TQEX_GAGG_ERR_DEVICE_ALLOC;
-                }
-                if (HipFail(hipMemsetAsync(zero_gids.ptr, 0,
-                                           static_cast<size_t>(ctx.row_count) * sizeof(uint32_t),
-                                           stream))) {
-                    return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-                }
                 const int32_t drc = ComputeCountDistinctForGroups(
-                    stream, sc.h_meta(), ad, ctx.aggs.global_filter, nullptr,
-                    zero_gids.As<uint32_t>(), ctx.row_count, 1ULL, soa.ptrs[a].u64_a, tracker);
+                    stream, sc.h_meta(), ad, ctx.aggs.global_filter, ctx.d_active_rows, nullptr,
+                    eff_rows, 1ULL, soa.ptrs[a].u64_a, tracker);
                 if (drc != TQEX_GAGG_OK) return drc;
                 continue;
             }
             A0BlockReduceKernel<<<nblocks, kBlockThreads, 0, stream>>>(
-                ad, ctx.aggs.global_filter, ctx.row_count, d_part, d_overflow);
+                ad, ctx.aggs.global_filter, ctx.d_active_rows, eff_rows, d_part, d_overflow);
             if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
             A0FinalReduceToSoaKernel<<<1u, kBlockThreads, 0, stream>>>(
                 ad, d_part, nblocks, soa.ptrs[a], d_overflow);
@@ -1180,7 +1937,8 @@ int32_t RunDenseDirectSlotPath(const GaggResolvedContext &ctx, const TqexGroupAg
                                TqexGroupAggResultDesc *result, int32_t device_id,
                                ScratchBudgetTracker &tracker, uint32_t max_domain,
                                int32_t variant_tag, bool use_smem_replicated) {
-    if (ctx.row_count == 0ULL) {
+    const uint64_t eff_rows = ctx.active_row_count;
+    if (eff_rows == 0ULL) {
         DefaultStreamFence fence;
         auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 4096u,
                                                        device_id);
@@ -1218,10 +1976,10 @@ int32_t RunDenseDirectSlotPath(const GaggResolvedContext &ctx, const TqexGroupAg
         return TQEX_GAGG_ERR_KERNEL_LAUNCH;
     }
 
-    const uint32_t grid = std::min<uint32_t>(256u, std::max<uint32_t>(1u, GridBlocksFor(ctx.row_count)));
+    const uint32_t grid = std::min<uint32_t>(256u, std::max<uint32_t>(1u, GridBlocksFor(eff_rows)));
     FindIntKeyDomainKernel<<<grid, kBlockThreads, 0, stream>>>(
-        ctx.keys.cols[0], ctx.aggs.global_filter, ctx.row_count, d_min, d_max, &d_flags[0],
-        &d_flags[1]);
+        ctx.keys.cols[0], ctx.aggs.global_filter, ctx.d_active_rows, eff_rows, d_min, d_max,
+        &d_flags[0], &d_flags[1]);
     if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
 
     struct DomainHost {
@@ -1244,11 +2002,12 @@ int32_t RunDenseDirectSlotPath(const GaggResolvedContext &ctx, const TqexGroupAg
     if (h_dom->has_valid == 0u && h_dom->has_null == 0u) {
         return FinalizeEmptyResult(stream, ctx, variant_tag, result);
     }
-    const uint64_t span = (h_dom->has_valid != 0u) ? (h_dom->max_ord - h_dom->min_ord + 1ULL) : 0ULL;
-    if (span > static_cast<uint64_t>(max_domain)) {
+    const uint64_t diff = (h_dom->has_valid != 0u) ? (h_dom->max_ord - h_dom->min_ord) : 0ULL;
+    if (h_dom->has_valid != 0u && diff >= static_cast<uint64_t>(max_domain)) {
         sc.Release();
         return RunA4GlobalHash(ctx, plan, result, device_id, tracker);
     }
+    const uint64_t span = (h_dom->has_valid != 0u) ? (diff + 1ULL) : 0ULL;
 
     const uint32_t domain_size = static_cast<uint32_t>(span);
     const uint32_t num_slots = domain_size + 1u;
@@ -1267,18 +2026,24 @@ int32_t RunDenseDirectSlotPath(const GaggResolvedContext &ctx, const TqexGroupAg
         return TQEX_GAGG_ERR_KERNEL_LAUNCH;
     }
 
-    if (use_smem_replicated && domain_size <= kA1MaxDomain) {
+    const bool pure_a1_cstar =
+        use_smem_replicated && domain_size <= kA1MaxDomain && ctx.aggs.num_aggs == 1u &&
+        ctx.aggs.aggs[0].agg_op == TQEX_GAGG_OP_COUNT_STAR && ctx.aggs.aggs[0].has_filter == 0u;
+    if (pure_a1_cstar) {
         A1DenseSmemCountAndSlotKernel<<<grid, kBlockThreads, 0, stream>>>(
-            ctx.keys.cols[0], ctx.aggs, ctx.row_count, h_dom->min_ord, domain_size, d_slot_rep, soa);
+            ctx.keys.cols[0], ctx.aggs, ctx.d_active_rows, eff_rows, h_dom->min_ord, domain_size,
+            d_slot_rep, soa);
     } else {
         DenseDirectSlotAggKernel<<<grid, kBlockThreads, 0, stream>>>(
-            ctx.keys.cols[0], ctx.aggs, ctx.row_count, h_dom->min_ord, domain_size, d_slot_rep, soa);
+            ctx.keys.cols[0], ctx.aggs, ctx.d_active_rows, eff_rows, h_dom->min_ord, domain_size,
+            d_slot_rep, soa);
     }
     if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
 
     if (ctx.has_any_var) {
         DenseVariancePass2Kernel<<<grid, kBlockThreads, 0, stream>>>(
-            ctx.keys.cols[0], ctx.aggs, ctx.row_count, h_dom->min_ord, domain_size, soa);
+            ctx.keys.cols[0], ctx.aggs, ctx.d_active_rows, eff_rows, h_dom->min_ord, domain_size,
+            soa);
         if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
     }
 
@@ -1319,19 +2084,19 @@ int32_t RunDenseDirectSlotPath(const GaggResolvedContext &ctx, const TqexGroupAg
     if (ctx.has_any_distinct) {
         DeviceBuf row_gids;
         DeviceBuf dist_compact;
-        if (!row_gids.Alloc(static_cast<size_t>(ctx.row_count) * sizeof(uint32_t), &tracker) ||
+        if (!row_gids.Alloc(static_cast<size_t>(eff_rows) * sizeof(uint32_t), &tracker) ||
             !dist_compact.Alloc(static_cast<size_t>(out_groups) * sizeof(uint64_t), &tracker)) {
             return TQEX_GAGG_ERR_DEVICE_ALLOC;
         }
-        MapDenseSlotToGidKernel<<<GridBlocksFor(ctx.row_count), kBlockThreads, 0, stream>>>(
-            ctx.keys.cols[0], ctx.aggs.global_filter, ctx.row_count, h_dom->min_ord, domain_size,
-            d_slot_to_gid, row_gids.As<uint32_t>());
+        MapDenseSlotToGidKernel<<<GridBlocksFor(eff_rows), kBlockThreads, 0, stream>>>(
+            ctx.keys.cols[0], ctx.aggs.global_filter, ctx.d_active_rows, eff_rows, h_dom->min_ord,
+            domain_size, d_slot_to_gid, row_gids.As<uint32_t>());
         if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
             if (ctx.aggs.aggs[a].agg_op != TQEX_GAGG_OP_COUNT_DISTINCT) continue;
             const int32_t drc = ComputeCountDistinctForGroups(
-                stream, sc.h_meta(), ctx.aggs.aggs[a], ctx.aggs.global_filter, nullptr,
-                row_gids.As<uint32_t>(), ctx.row_count, out_groups, dist_compact.As<uint64_t>(),
+                stream, sc.h_meta(), ctx.aggs.aggs[a], ctx.aggs.global_filter, ctx.d_active_rows,
+                row_gids.As<uint32_t>(), eff_rows, out_groups, dist_compact.As<uint64_t>(),
                 tracker);
             if (drc != TQEX_GAGG_OK) return drc;
             // Scatter compact distinct counts into slot-indexed soa.ptrs[a].u64_a.
@@ -1365,7 +2130,8 @@ int32_t RunDenseDirectSlotPath(const GaggResolvedContext &ctx, const TqexGroupAg
 int32_t RunA2SmemSpill(const GaggResolvedContext &ctx, const TqexGroupAggPlanDesc *plan,
                        TqexGroupAggResultDesc *result, int32_t device_id,
                        ScratchBudgetTracker &tracker) {
-    if (ctx.row_count == 0ULL) {
+    const uint64_t eff_rows = ctx.active_row_count;
+    if (eff_rows == 0ULL) {
         DefaultStreamFence fence;
         auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 4096u,
                                                        device_id);
@@ -1374,7 +2140,7 @@ int32_t RunA2SmemSpill(const GaggResolvedContext &ctx, const TqexGroupAggPlanDes
         return FinalizeEmptyResult(sc.stream(), ctx, TQEX_GAGG_VARIANT_A2_SMEM_SPILL, result);
     }
 
-    const uint64_t num_tiles = (ctx.row_count + kA2TileRows - 1ULL) / kA2TileRows;
+    const uint64_t num_tiles = (eff_rows + kA2TileRows - 1ULL) / kA2TileRows;
     const uint32_t blocks = static_cast<uint32_t>(std::min<uint64_t>(32ULL, num_tiles));
     const size_t max_flushed = static_cast<size_t>(blocks) * kA2SmemCap;
     const size_t na = ctx.aggs.num_aggs;
@@ -1384,7 +2150,7 @@ int32_t RunA2SmemSpill(const GaggResolvedContext &ctx, const TqexGroupAggPlanDes
     const size_t flush_key_bytes = AlignUp(max_flushed * sizeof(FlushedSmemKey));
     const size_t flush_agg_bytes = AlignUp(max_flushed * na * sizeof(GaggPartialAggState));
     const size_t tile_done_bytes = AlignUp(static_cast<size_t>(num_tiles));
-    const size_t ovf_rows_bytes = AlignUp(static_cast<size_t>(ctx.row_count) * sizeof(uint32_t));
+    const size_t ovf_rows_bytes = AlignUp(static_cast<size_t>(eff_rows) * sizeof(uint32_t));
     const size_t need_dev = block_part_bytes + block_anc_bytes + flush_key_bytes + flush_agg_bytes +
                             tile_done_bytes + ovf_rows_bytes + 4096u;
 
@@ -1401,7 +2167,7 @@ int32_t RunA2SmemSpill(const GaggResolvedContext &ctx, const TqexGroupAggPlanDes
     BumpAlloc ba(sc.d_base(), sc.d_cap());
     auto *d_ctrl = ba.Alloc<uint32_t>(4u); // [0]=tile_cursor, [1]=spill_flag, [2]=ovf_cnt, [3]=flush_cnt
     auto *d_tile_done = ba.Alloc<uint8_t>(num_tiles);
-    auto *d_ovf_rows = ba.Alloc<uint32_t>(ctx.row_count);
+    auto *d_ovf_rows = ba.Alloc<uint32_t>(eff_rows);
     auto *d_block_partials = ba.Alloc<GaggPartialAggState>(max_flushed * na);
     auto *d_block_anchors = ba.Alloc<uint32_t>(max_flushed * na);
     auto *d_flushed_keys = ba.Alloc<FlushedSmemKey>(max_flushed);
@@ -1416,9 +2182,9 @@ int32_t RunA2SmemSpill(const GaggResolvedContext &ctx, const TqexGroupAggPlanDes
     }
 
     A2SmemHeavyHitterKernel<<<blocks, kBlockThreads, 0, stream>>>(
-        ctx.keys, ctx.aggs, ctx.row_count, num_tiles, kA2TileRows, &d_ctrl[0], &d_ctrl[1],
-        d_tile_done, d_ovf_rows, &d_ctrl[2], d_block_partials, d_block_anchors, d_flushed_keys,
-        d_flushed_aggs, &d_ctrl[3]);
+        ctx.keys, ctx.aggs, ctx.d_active_rows, eff_rows, num_tiles, kA2TileRows, &d_ctrl[0],
+        &d_ctrl[1], d_tile_done, d_ovf_rows, &d_ctrl[2], d_block_partials, d_block_anchors,
+        d_flushed_keys, d_flushed_aggs, &d_ctrl[3]);
     if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
 
     uint32_t h_ctrl[4] = {0u, 0u, 0u, 0u};
@@ -1650,11 +2416,12 @@ int32_t SelectAutoVariant(const GaggResolvedContext &ctx, const TqexGroupAggPlan
         return TQEX_GAGG_VARIANT_A8_UNORDERED_LIMIT;
     }
     if (plan->vram_budget_bytes > 0ULL) {
-        const uint64_t est_ndv = (plan->ndv_hint > 0ULL) ? plan->ndv_hint : ctx.row_count;
+        const uint64_t eff_rows = ctx.active_row_count;
+        const uint64_t est_ndv = (plan->ndv_hint > 0ULL) ? std::min<uint64_t>(plan->ndv_hint, eff_rows) : eff_rows;
         const uint64_t est_a4 =
             NextPow2(std::max<uint64_t>(64ULL, est_ndv * 2ULL)) * 12ULL +
-            ctx.row_count * 4ULL +
-            EstimateAggSoaBytes(ctx.aggs, std::min(est_ndv, ctx.row_count), false);
+            eff_rows * 4ULL +
+            EstimateAggSoaBytes(ctx.aggs, std::min(est_ndv, eff_rows), false);
         if (est_a4 > plan->vram_budget_bytes) return TQEX_GAGG_VARIANT_A5_RADIX_PARTITIONED;
     }
     bool any_seg_null = false;
@@ -1692,6 +2459,27 @@ inline int32_t ResetEmptyView(hipStream_t stream, TqexTcrColumnView &v) {
         }
     }
     return TQEX_GAGG_OK;
+}
+
+bool MaterializeDeferredLocalDictHashes(hipStream_t stream, const GaggResolvedContext &ctx,
+                                        uint32_t key_idx) {
+    if (key_idx >= ctx.keys.num_keys) return false;
+    const auto *vn_host = ctx.key_host_vnative[key_idx];
+    uint64_t *d_dict_h64 = ctx.key_ephemeral_dict_h64_mut[key_idx];
+    const uint32_t *d_ld_seg_ids = ctx.key_ephemeral_ld_seg_ids[key_idx];
+    const uint32_t *d_ld_prefix = ctx.key_ephemeral_ld_prefix[key_idx];
+    const uint32_t num_ld_segs = ctx.key_ephemeral_num_ld_segs[key_idx];
+    const uint32_t total_entries = ctx.key_ephemeral_total_entries[key_idx];
+    if (!vn_host || !d_dict_h64 || !d_ld_seg_ids || !d_ld_prefix || num_ld_segs == 0u ||
+        total_entries == 0u) {
+        return false;
+    }
+    const auto vn_view = tqex_gpu_store_internal::MakeVNativeColView(*vn_host);
+    const uint32_t sgrid = std::min<uint32_t>(
+        kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(total_entries)));
+    ComputeEphemeralLocalDictHashesKernel<<<sgrid, kBlockThreads, 0, stream>>>(
+        vn_view, d_ld_seg_ids, d_ld_prefix, num_ld_segs, total_entries, d_dict_h64);
+    return !HipFail(hipGetLastError());
 }
 
 int32_t FinalizeEmptyResult(hipStream_t stream, const GaggResolvedContext &ctx,
@@ -1798,8 +2586,8 @@ int32_t GatherSingleColumnByRowIds(hipStream_t stream, uint8_t *h_meta, const Ga
     auto launch = [&](auto tag) {
         using T = decltype(tag);
         GatherFixedByRowIdsKernel<T><<<grid, kBlockThreads, 0, stream>>>(
-            static_cast<const T *>(src.data), src.valid_bits, src.has_nulls, d_row_ids, out_count,
-            src.dtype, static_cast<T *>(dst_out->data), dst_out->valid_bits, d_any_null);
+            src, d_row_ids, out_count, static_cast<T *>(dst_out->data), dst_out->valid_bits,
+            d_any_null);
     };
     switch (src.dtype) {
     case TQEX_TCR_I8:   launch(int8_t{}); break;
@@ -1863,11 +2651,18 @@ int32_t MaterializeFinalOutputs(hipStream_t stream, uint8_t *h_meta,
         }
     }
 
-    // Materialize every aggregate column.
+    // Materialize every aggregate column (batch all non-VARCHAR finalizations into 1 stream sync).
+    const size_t flags_count = static_cast<size_t>(ctx.aggs.num_aggs) * 2u;
     DeviceBuf flag_buf;
-    if (!flag_buf.Alloc(sizeof(uint32_t) * 2u, &tracker)) return TQEX_GAGG_ERR_DEVICE_ALLOC;
-    auto *d_flags = flag_buf.As<uint32_t>(); // [0]=any_null, [1]=overflow
+    if (!flag_buf.Alloc(flags_count * sizeof(uint32_t), &tracker)) return TQEX_GAGG_ERR_DEVICE_ALLOC;
+    StreamSyncGuard flag_sync_guard;
+    auto *d_flags = flag_buf.As<uint32_t>(); // [2*a]=any_null, [2*a+1]=overflow
+    if (HipFail(hipMemsetAsync(d_flags, 0, flags_count * sizeof(uint32_t), stream))) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    flag_sync_guard.Arm(stream);
     const uint32_t grid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
+    bool any_non_varchar_agg = false;
 
     for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
         const GaggAggDesc &ad = ctx.aggs.aggs[a];
@@ -1891,24 +2686,33 @@ int32_t MaterializeFinalOutputs(hipStream_t stream, uint8_t *h_meta,
         }
 
         if (!dst->data) return TQEX_GAGG_ERR_INVALID_ARG;
-        if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream))) {
-            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        }
         FinalizeNonVarcharAggKernel<<<grid, kBlockThreads, 0, stream>>>(
             ad, soa.ptrs[a], d_selected_gids_or_null, out_groups, use_welford_soa ? 1u : 0u,
-            dst->data, dst->dtype, dst->valid_bits, &d_flags[0], &d_flags[1]);
+            dst->data, dst->dtype, dst->valid_bits, &d_flags[a * 2u], &d_flags[a * 2u + 1u]);
         if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        any_non_varchar_agg = true;
+    }
 
-        uint32_t h_f[2] = {0u, 0u};
-        if (HipFail(hipMemcpyAsync(h_meta, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
-                                   stream)) ||
+    if (any_non_varchar_agg) {
+        uint32_t h_f[TQEX_GROUPED_AGG_MAX_AGGS * 2u]{};
+        if (HipFail(hipMemcpyAsync(h_meta, d_flags, flags_count * sizeof(uint32_t),
+                                   hipMemcpyDeviceToHost, stream)) ||
             HipFail(hipStreamSynchronize(stream))) {
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
-        std::memcpy(h_f, h_meta, sizeof(h_f));
-        if (h_f[1] != 0u) return TQEX_GAGG_ERR_OVERFLOW;
-        dst->row_count = out_groups;
-        dst->has_nulls = (h_f[0] != 0u) ? 1u : 0u;
+        flag_sync_guard.Disarm();
+        std::memcpy(h_f, h_meta, flags_count * sizeof(uint32_t));
+        for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+            const GaggAggDesc &ad = ctx.aggs.aggs[a];
+            if (IsMinMaxOp(ad.agg_op) && ad.val_col.dtype == TQEX_TCR_VARCHAR) continue;
+            if (h_f[a * 2u + 1u] != 0u) return TQEX_GAGG_ERR_OVERFLOW;
+            TqexTcrColumnView *dst = &result->out_agg_cols[a];
+            dst->row_count = out_groups;
+            dst->has_nulls = (h_f[a * 2u] != 0u) ? 1u : 0u;
+        }
+    } else {
+        if (HipFail(hipStreamSynchronize(stream))) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        flag_sync_guard.Disarm();
     }
 
     return TQEX_GAGG_OK;
@@ -1955,6 +2759,19 @@ extern "C" int32_t tqex_grouped_agg_v2_eval_v1(const TqexTcrTableDesc *input_tab
     }
     if (variant != TQEX_GAGG_VARIANT_A0_TREE_RLE && plan->num_keys == 0u) {
         return TQEX_GAGG_ERR_INVALID_ARG;
+    }
+
+    // Immediate zero-row shortcut when global filter selected 0 rows on grouped queries.
+    if (ctx.global_filter_all_false && plan->num_keys > 0u &&
+        variant != TQEX_GAGG_VARIANT_A3_COMPRESSED_PREAGG) {
+        DefaultStreamFence fence;
+        auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 4096u,
+                                                       device_id);
+        if (!sc) return TQEX_GAGG_ERR_DEVICE_ALLOC;
+        if (!fence.Wait(sc.stream())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        const int32_t erc = FinalizeEmptyResult(sc.stream(), ctx, variant, result_inout);
+        result_inout->peak_scratch_bytes = tracker.peak_bytes;
+        return erc;
     }
 
     int32_t rc = TQEX_GAGG_ERR_UNSUPPORTED;
