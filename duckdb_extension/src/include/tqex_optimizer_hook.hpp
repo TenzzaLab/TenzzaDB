@@ -114,6 +114,7 @@ struct TqexSemanticFilterCapture {
     bool complete = false;
     vector<TqexSemanticFilterSignature> signatures;
     vector<TqexSemanticFilterColumn> passthrough_columns;
+    vector<TqexSemanticFilterColumn> direct_filter_columns;
     vector<unique_ptr<Expression>> passthrough_expressions;
     bool has_unresolved_ambiguity = false;
     bool incomplete_allows_exact_survival = true;

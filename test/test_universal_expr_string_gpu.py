@@ -230,7 +230,7 @@ def w2_env(tmp_path_factory: pytest.TempPathFactory):
     oracle_path = tmp / "w2_oracle.db"
 
     for p in (db_path, oracle_path):
-        c = duckdb.connect(str(p))
+        c = duckdb.connect(str(p), config={"threads": "4"})
         try:
             _populate_core_tables(c)
             c.execute("CHECKPOINT")
@@ -244,7 +244,7 @@ def w2_env(tmp_path_factory: pytest.TempPathFactory):
     tz_file = tmp / "w2_tz.tzdb"
     tz_oracle = tmp / "w2_tz_oracle.db"
     for p in (tz_ref, tz_oracle):
-        c = duckdb.connect(str(p))
+        c = duckdb.connect(str(p), config={"threads": "4"})
         try:
             _populate_core_tables(c)
             c.execute(
@@ -270,7 +270,7 @@ def w2_env(tmp_path_factory: pytest.TempPathFactory):
         finally:
             c.close()
 
-    sh = duckdb.connect(str(tz_shell))
+    sh = duckdb.connect(str(tz_shell), config={"threads": "4"})
     try:
         sh.execute(
             """
@@ -317,7 +317,7 @@ def w2_env(tmp_path_factory: pytest.TempPathFactory):
         read_only=True,
         require_native=False,
     )
-    oracle_flat = duckdb.connect(str(oracle_path), read_only=True)
+    oracle_flat = duckdb.connect(str(oracle_path), read_only=True, config={"threads": "4"})
 
     gpu_tz = tqex.connect(
         str(tz_shell),
@@ -326,7 +326,7 @@ def w2_env(tmp_path_factory: pytest.TempPathFactory):
         read_only=True,
         require_native=True,
     )
-    oracle_tz = duckdb.connect(str(tz_oracle), read_only=True)
+    oracle_tz = duckdb.connect(str(tz_oracle), read_only=True, config={"threads": "4"})
 
     yield {
         "gpu_flat": gpu_flat,

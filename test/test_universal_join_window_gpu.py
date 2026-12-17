@@ -286,14 +286,14 @@ def gpu_and_oracle(tmp_path_factory: pytest.TempPathFactory):
     tmp_dir = tmp_path_factory.mktemp("w3_join_win")
     db_path = tmp_dir / "w3_jw_gpu.duckdb"
     oracle_path = tmp_dir / "w3_jw_oracle.duckdb"
-    setup_con = duckdb.connect(str(db_path))
+    setup_con = duckdb.connect(str(db_path), config={"threads": "4"})
     setup_con.execute("PRAGMA threads=1")
     _seed_core_tables(setup_con)
     setup_con.execute("CHECKPOINT")
     setup_con.close()
     shutil.copy2(db_path, oracle_path)
 
-    oracle = duckdb.connect(str(oracle_path), read_only=True)
+    oracle = duckdb.connect(str(oracle_path), read_only=True, config={"threads": "4"})
     oracle.execute("PRAGMA threads=1")
     gpu_conn = tqex.connect(
         str(db_path),
@@ -337,7 +337,7 @@ def test_f5_sip_multi_rg_tzdb_pruning_and_bloom(tmp_path: Path) -> None:
         CREATE TABLE sip_dim_str (tag VARCHAR, sgrp VARCHAR);
     """
 
-    ref_con = duckdb.connect(str(ref_db))
+    ref_con = duckdb.connect(str(ref_db), config={"threads": "4"})
     ref_con.execute("PRAGMA threads=1")
     ref_con.execute(fact_ddl)
     ref_con.execute(
@@ -365,7 +365,7 @@ def test_f5_sip_multi_rg_tzdb_pruning_and_bloom(tmp_path: Path) -> None:
     ref_con.execute("CHECKPOINT")
     ref_con.close()
 
-    shell_con = duckdb.connect(str(shell_db))
+    shell_con = duckdb.connect(str(shell_db), config={"threads": "4"})
     shell_con.execute("PRAGMA threads=1")
     shell_con.execute(fact_ddl)
     shell_con.execute(dim_ddl)
@@ -396,7 +396,7 @@ def test_f5_sip_multi_rg_tzdb_pruning_and_bloom(tmp_path: Path) -> None:
     finally:
         writer.close()
 
-    oracle = duckdb.connect(str(ref_db), read_only=True)
+    oracle = duckdb.connect(str(ref_db), read_only=True, config={"threads": "4"})
     oracle.execute("PRAGMA threads=1")
     try:
         # Case A: Selective INNER JOIN over `.tzdb` -> ZoneMap SIP prunes >= 9 of 12 RGs!

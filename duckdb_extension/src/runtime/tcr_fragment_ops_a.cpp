@@ -14875,6 +14875,37 @@ bool TryExecuteFusedExprAggregate(TcrExecRuntimeState &state, const TcrExecNode 
     if (pre_est_ndv == 0ULL && num_keys > 0u && pre_rows_est > 0ULL) {
         pre_est_ndv = EstimateGroupedAggNdv(state, node, pre_rows_est);
     }
+    bool only_internal_compress_keys = any_inline_key && !filter_prog.active && !any_inline_agg;
+    if (only_internal_compress_keys) {
+        for (size_t k = 0u; k < num_keys; ++k) {
+            if (!key_progs[k].active) continue;
+            const Expression *ke = inlined_keys[k].get();
+            while (ke && ke->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+                ke = ke->Cast<BoundCastExpression>().child.get();
+            }
+            if (!ke || ke->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION ||
+                !StringUtil::StartsWith(
+                    StringUtil::Lower(ke->Cast<BoundFunctionExpression>().function.name),
+                    "__internal_compress_integral_")) {
+                only_internal_compress_keys = false;
+                break;
+            }
+        }
+    }
+    // Preserve dedicated A1 (ndv <= 32 direct SMEM) and A7 (Top-K Bloom/CMS) selection when
+    // the only fused expression is DuckDB's internal integral key compression wrapper.
+    const bool defer_compress_only_to_a1 =
+        only_internal_compress_keys && !has_limit && num_keys == 1u &&
+        pre_est_ndv > 0ULL && pre_est_ndv <= 32ULL &&
+        state.forced_variant != "agg.a4_global_hash";
+    const bool defer_compress_only_to_a7 =
+        only_internal_compress_keys && has_limit && override_opts != nullptr &&
+        override_opts->order_by_agg_idx != std::numeric_limits<uint32_t>::max() &&
+        state.forced_variant != "agg.a4_global_hash";
+    if (defer_compress_only_to_a1 || defer_compress_only_to_a7) {
+        return false;
+    }
+
     const bool f2_topk_ndv_ok =
         (use_store_scan && pre_rows_est <= 2097152ULL) ||
         (pre_est_ndv > 0ULL && pre_est_ndv <= 524288ULL);

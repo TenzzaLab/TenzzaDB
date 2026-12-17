@@ -836,17 +836,23 @@ bool CanonicalMarkJoinInFilter(const LogicalFilter &filter,
     return true;
 }
 
-bool TryCaptureDirectInFilter(const BoundOperatorExpression &op,
-                              const BaseColumnResolver &resolver,
+void AddDirectFilterColumn(const BaseColumnIdentity &identity, TqexSemanticFilterCapture &capture) {
+    for (auto &c : capture.direct_filter_columns) {
+        if (c.table_index == identity.table_index && c.physical_column_id == identity.physical_column_id) return;
+    }
+    TqexSemanticFilterColumn col; col.table_index = identity.table_index;
+    col.physical_column_id = identity.physical_column_id; col.column_type = identity.type;
+    capture.direct_filter_columns.push_back(std::move(col));
+}
+
+bool TryCaptureDirectInFilter(const BoundOperatorExpression &op, const BaseColumnResolver &resolver,
                               TqexSemanticFilterCapture &capture) {
     BaseColumnIdentity identity;
-    if (op.children.size() < 2 || !resolver.ResolveExpression(*op.children[0], identity)) {
-        return false;
-    }
+    if (op.children.size() < 2 || !resolver.ResolveExpression(*op.children[0], identity)) return false;
     for (idx_t index = 1; index < op.children.size(); index++) {
         if (!op.children[index]->IsFoldable()) return false;
     }
-    AddPassthroughColumn(identity, capture);
+    AddDirectFilterColumn(identity, capture);
     return true;
 }
 
@@ -855,13 +861,11 @@ bool TryCaptureDirectDistinctFilter(const BoundComparisonExpression &comparison,
                                     TqexSemanticFilterCapture &capture) {
     const auto cmp = comparison.GetExpressionType();
     if (cmp != ExpressionType::COMPARE_DISTINCT_FROM &&
-        cmp != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
-        return false;
-    }
+        cmp != ExpressionType::COMPARE_NOT_DISTINCT_FROM) return false;
     BaseColumnIdentity dist_id;
     if ((comparison.right->IsFoldable() && resolver.ResolveExpression(*comparison.left, dist_id)) ||
         (comparison.left->IsFoldable() && resolver.ResolveExpression(*comparison.right, dist_id))) {
-        AddPassthroughColumn(dist_id, capture);
+        AddDirectFilterColumn(dist_id, capture);
         return true;
     }
     return false;
@@ -1206,6 +1210,9 @@ bool HasSemanticFilterOnColumn(const TqexSemanticFilterCapture &capture,
             signature.physical_column_id == candidate.physical_column_id) {
             return true;
         }
+    }
+    for (auto &c : capture.direct_filter_columns) {
+        if (c.table_index == candidate.table_index && c.physical_column_id == candidate.physical_column_id) return true;
     }
     return CaptureContainsPassthroughColumn(capture, candidate);
 }

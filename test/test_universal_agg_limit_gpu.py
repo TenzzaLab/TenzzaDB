@@ -210,12 +210,12 @@ def agg_conns(tmp_path_factory: pytest.TempPathFactory):
     tmp = tmp_path_factory.mktemp("wave3_agg")
     db_path = tmp / "agg_suite.duckdb"
     oracle_db_path = tmp / "agg_suite_oracle.duckdb"
-    setup_con = duckdb.connect(str(db_path))
+    setup_con = duckdb.connect(str(db_path), config={"threads": "4"})
     _seed_agg_tables(setup_con)
     setup_con.close()
     shutil.copy2(db_path, oracle_db_path)
 
-    oracle = duckdb.connect(str(oracle_db_path), read_only=True)
+    oracle = duckdb.connect(str(oracle_db_path), read_only=True, config={"threads": "4"})
     gpu_strict = tqex.connect(
         str(db_path),
         mode="tqex-gpu",
@@ -678,7 +678,7 @@ def test_f11_tzdb_per_rg_early_stop_limit_offset(tmp_path: Path) -> None:
             tag VARCHAR
         )
     """
-    ref_con = duckdb.connect(str(ref_db))
+    ref_con = duckdb.connect(str(ref_db), config={"threads": "4"})
     ref_con.execute("PRAGMA threads=1")
     ref_con.execute(schema_ddl)
     ref_con.execute(
@@ -694,7 +694,7 @@ def test_f11_tzdb_per_rg_early_stop_limit_offset(tmp_path: Path) -> None:
     )
     ref_con.close()
 
-    shell_con = duckdb.connect(str(shell_db))
+    shell_con = duckdb.connect(str(shell_db), config={"threads": "4"})
     shell_con.execute(schema_ddl)
     shell_con.close()
 
@@ -714,7 +714,7 @@ def test_f11_tzdb_per_rg_early_stop_limit_offset(tmp_path: Path) -> None:
     finally:
         writer.close()
 
-    oracle = duckdb.connect(str(ref_db), read_only=True)
+    oracle = duckdb.connect(str(ref_db), read_only=True, config={"threads": "4"})
     oracle.execute("PRAGMA threads=1")
     try:
         # Case A: Cold fresh connection, filter matches densely starting in RG 0 -> early stop!
@@ -840,7 +840,7 @@ def test_f11_tzdb_per_rg_early_stop_limit_offset(tmp_path: Path) -> None:
 
 def test_f12_filtered_expr_sort_topn_and_overflow_parity(tmp_path: Path) -> None:
     db_path = tmp_path / "f12_sort.duckdb"
-    setup_con = duckdb.connect(str(db_path))
+    setup_con = duckdb.connect(str(db_path), config={"threads": "4"})
     setup_con.execute(
         """
         CREATE TABLE sdata (
@@ -885,7 +885,7 @@ def test_f12_filtered_expr_sort_topn_and_overflow_parity(tmp_path: Path) -> None
     oracle_db_path = tmp_path / "f12_sort_oracle.duckdb"
     shutil.copy2(db_path, oracle_db_path)
 
-    oracle = duckdb.connect(str(oracle_db_path), read_only=True)
+    oracle = duckdb.connect(str(oracle_db_path), read_only=True, config={"threads": "4"})
     gpu = tqex.connect(
         str(db_path),
         mode="tqex-gpu",
