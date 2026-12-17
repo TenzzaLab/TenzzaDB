@@ -1083,11 +1083,13 @@ __global__ void Utf8BmpCasePassKernel(const uint8_t *char_arr, const uint32_t *o
             uint32_t beg = 0u;
             uint32_t len = 0u;
             LoadRowSpan(offsets, lengths, r, beg, len);
-            if (len > 0u && !tqex_utf8_case::ValidateUtf8BmpCaseSpan<ToUpper>(char_arr + beg, len)) {
-                local_unsup = 1u;
-            }
             out_beg = beg;
-            out_len = len;
+            if (len > 0u) {
+                if (!tqex_utf8_case::MeasureUtf8CaseSpan<ToUpper>(char_arr + beg, len, out_len)) {
+                    local_unsup = 1u;
+                    out_len = 0u;
+                }
+            }
             local_bytes += static_cast<uint64_t>(out_len);
         }
         d_span_beg[r] = out_beg;
@@ -1116,7 +1118,7 @@ __global__ void CopyUtf8BmpCaseRowsKernel(const uint8_t *__restrict__ src_chars,
     TQEX_S2_GRID_STRIDE(r, row_count) {
         const uint32_t len = d_span_len[r];
         if (len == 0u) continue;
-        tqex_utf8_case::CopyUtf8BmpCaseSpan<ToUpper>(
+        tqex_utf8_case::CopyUtf8CaseSpanByOutLen<ToUpper>(
             dst_chars + dst_offsets[r], src_chars + src_span_beg[r], len);
     }
 }

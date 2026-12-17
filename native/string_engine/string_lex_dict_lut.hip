@@ -1018,13 +1018,11 @@ __global__ void LexDictBuildSliceLutKernel(const uint8_t *__restrict__ dict_char
                         dict_chars + off, len, sp.slice_len,
                         op_kind == TQEX_STR_OP_RIGHT_UTF8, rel, out_l);
                 } else if (op_kind == TQEX_STR_OP_LOWER_UTF8_BMP) {
-                    unsup = !tqex_utf8_case::ValidateUtf8BmpCaseSpan<false>(dict_chars + off, len);
+                    unsup = !tqex_utf8_case::MeasureUtf8CaseSpan<false>(dict_chars + off, len, out_l);
                     rel = 0u;
-                    out_l = len;
                 } else if (op_kind == TQEX_STR_OP_UPPER_UTF8_BMP) {
-                    unsup = !tqex_utf8_case::ValidateUtf8BmpCaseSpan<true>(dict_chars + off, len);
+                    unsup = !tqex_utf8_case::MeasureUtf8CaseSpan<true>(dict_chars + off, len, out_l);
                     rel = 0u;
-                    out_l = len;
                 } else {
                     ExtractSubstrSlice(dict_chars + off, len, sp, rel, out_l);
                 }
@@ -1118,9 +1116,9 @@ __global__ void LexDictGatherSliceCopyKernel(const uint32_t *__restrict__ d_row_
         const uint8_t *sp = dict_chars + d_dict_off[d_row_codes[row]];
         uint8_t *dp = dst_chars + dst_offsets[row];
         if constexpr (CaseMode == 1) {
-            tqex_utf8_case::CopyUtf8BmpCaseSpan<false>(dp, sp, len);
+            tqex_utf8_case::CopyUtf8CaseSpanByOutLen<false>(dp, sp, len);
         } else if constexpr (CaseMode == 2) {
-            tqex_utf8_case::CopyUtf8BmpCaseSpan<true>(dp, sp, len);
+            tqex_utf8_case::CopyUtf8CaseSpanByOutLen<true>(dp, sp, len);
         } else {
             for (uint32_t k = 0u; k < len; ++k) dp[k] = sp[k];
         }

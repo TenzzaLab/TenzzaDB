@@ -3385,18 +3385,51 @@ typedef int (*TqexMemGetInfoFn)(size_t *, size_t *);
 TqexMemGetInfoFn ResolveGpuMemGetInfoFn() {
 #if !defined(_WIN32)
     static std::mutex mu;
-    static bool probed = false;
     static TqexMemGetInfoFn fn = nullptr;
     std::lock_guard<std::mutex> lk(mu);
-    if (!probed) {
-        probed = true;
-        void *sym = dlsym(RTLD_DEFAULT, "hipMemGetInfo");
-        if (!sym) {
-            sym = dlsym(RTLD_DEFAULT, "cudaMemGetInfo");
+    if (fn != nullptr) {
+        return fn;
+    }
+    auto try_lookup = [](void *h) -> void * {
+        if (!h) {
+            return nullptr;
         }
-        if (sym) {
-            std::memcpy(&fn, &sym, sizeof(fn));
+        void *s = dlsym(h, "hipMemGetInfo");
+        if (!s) {
+            s = dlsym(h, "cudaMemGetInfo");
         }
+        return s;
+    };
+    void *sym = try_lookup(RTLD_DEFAULT);
+    if (!sym) {
+        const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
+        if (!papi.library_path.empty()) {
+            void *h = dlopen(papi.library_path.c_str(), RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+            sym = try_lookup(h);
+        }
+    }
+    if (!sym) {
+        const tqex_gpu_store::GpuColumnStoreAPI *store =
+            NativeAggregateBackend::FastGpuColumnStoreAPI();
+        if (store && store->has_col) {
+            Dl_info info;
+            if (dladdr(reinterpret_cast<const void *>(store->has_col), &info) != 0 &&
+                info.dli_fname != nullptr) {
+                void *h = dlopen(info.dli_fname, RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+                sym = try_lookup(h);
+            }
+        }
+    }
+    if (!sym) {
+        const char *libs[] = {"libamdhip64.so", "libcudart.so.13", "libcudart.so.12",
+                              "libcudart.so"};
+        for (size_t i = 0u; i < sizeof(libs) / sizeof(libs[0]) && !sym; ++i) {
+            void *h = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL | RTLD_NOLOAD);
+            sym = try_lookup(h);
+        }
+    }
+    if (sym) {
+        std::memcpy(&fn, &sym, sizeof(fn));
     }
     return fn;
 #else
@@ -3406,13 +3439,11 @@ TqexMemGetInfoFn ResolveGpuMemGetInfoFn() {
 
 uint64_t QueryGpuTotalVramBytesCached() {
     static std::mutex mu;
-    static bool probed = false;
     static uint64_t cached_total = 0ULL;
     std::lock_guard<std::mutex> lk(mu);
-    if (probed) {
+    if (cached_total > 0ULL) {
         return cached_total;
     }
-    probed = true;
     TqexMemGetInfoFn fn = ResolveGpuMemGetInfoFn();
     size_t free_b = 0u;
     size_t total_b = 0u;
@@ -3443,7 +3474,7 @@ bool IsVramTightForColdCol(uint64_t running_resident_bytes, uint64_t est_col_byt
         const uint64_t free_b = QueryGpuFreeVramBytesLive();
         if (free_b > 0ULL) {
             const uint64_t raw_res =
-                (total_b < (40ULL << 30)) ? (2560ULL << 20) : (4096ULL << 20);
+                (total_b < (40ULL << 30)) ? (1536ULL << 20) : (4096ULL << 20);
             const uint64_t reserve = std::min<uint64_t>(raw_res, total_b / 3ULL);
             const uint64_t need = (est_col_bytes <= std::numeric_limits<uint64_t>::max() - reserve)
                                       ? (est_col_bytes + reserve)
@@ -3472,7 +3503,7 @@ uint64_t EstimateCoordinatedStoreBudgetBytes() {
     }
     const uint64_t raw_budget = (total_b >= (40ULL << 30))
                                     ? ((total_b / 100ULL) * 80ULL)
-                                    : ((total_b / 100ULL) * 66ULL);
+                                    : ((total_b / 100ULL) * 71ULL);
     const uint64_t kSafetyMargin = 128ULL << 20;
     return (raw_budget > (256ULL << 20)) ? (raw_budget - kSafetyMargin) : raw_budget;
 }
@@ -5651,6 +5682,80 @@ bool TryMaterializeTinyTzdbRowsToHostTable(TcrExecRuntimeState &state, const Sto
     CheckTcrStatus(papi.memcpy_d2h(&h_row_ids[0], d_row_ids_u32, out_count * sizeof(uint32_t),
                                    state.device_id),
                    d2h_label);
+    // Apply the same RG-spread cost model as MaterializeSelectedStoreColsOnGpu so unclustered
+    // 65..4,096-row subsets spanning many RGs over cold columns cache in GpuColumnStore instead
+    // of repeatedly thrashing CPU PointBlockCache across every hot run.
+    if (out_count > 64ULL && src.tz->rg_count() > 0u) {
+        const uint32_t total_rgs = src.tz->rg_count();
+        const std::vector<uint64_t> &rg_starts = src.tz->rg_row_starts();
+        const std::vector<uint32_t> &rg_counts = src.tz->rg_row_counts();
+        std::vector<uint8_t> rg_seen(static_cast<size_t>(total_rgs), 0u);
+        std::vector<uint32_t> touched_rgs;
+        touched_rgs.reserve(std::min<size_t>(static_cast<size_t>(total_rgs),
+                                             static_cast<size_t>(out_count)));
+        uint32_t cur_rg = 0u;
+        uint64_t cur_lo = rg_starts[0];
+        uint64_t cur_hi = cur_lo + static_cast<uint64_t>(rg_counts[0]);
+        for (size_t i = 0u; i < h_row_ids.size(); ++i) {
+            const uint64_t rid = static_cast<uint64_t>(h_row_ids[i]);
+            if (rid < cur_lo || rid >= cur_hi) {
+                if (cur_rg + 1u < total_rgs && rid >= rg_starts[cur_rg + 1u] &&
+                    rid < rg_starts[cur_rg + 1u] +
+                              static_cast<uint64_t>(rg_counts[cur_rg + 1u])) {
+                    ++cur_rg;
+                } else {
+                    std::vector<uint64_t>::const_iterator it =
+                        std::upper_bound(rg_starts.begin(), rg_starts.end(), rid);
+                    cur_rg = (it == rg_starts.begin())
+                                 ? 0u
+                                 : static_cast<uint32_t>((it - rg_starts.begin()) - 1);
+                }
+                cur_lo = rg_starts[cur_rg];
+                cur_hi = cur_lo + static_cast<uint64_t>(rg_counts[cur_rg]);
+            }
+            if (!rg_seen[cur_rg]) {
+                rg_seen[cur_rg] = 1u;
+                touched_rgs.push_back(cur_rg);
+            }
+        }
+        const uint64_t budget_bytes = EstimateCoordinatedStoreBudgetBytes();
+        const uint64_t cur_resident = GetStoreResidentBytesSafe(src);
+        uint64_t total_cold_est = 0ULL;
+        uint64_t total_touched_uncomp = 0ULL;
+        std::unordered_set<uint32_t> seen_cold;
+        for (size_t i = 0u; i < final_specs.size(); ++i) {
+            const StoreColSpec &sp = final_specs[i];
+            if (sp.is_row_id || !seen_cold.insert(sp.cidx).second) {
+                continue;
+            }
+            const tqex_gpu_store::ColKey key{src.table_hash, src.total_rows, sp.cidx, 0u};
+            TqexTcrStorageKind sk = TQEX_TCR_STORAGE_FLAT;
+            if (src.store &&
+                MapStoreLayoutToStorageKind(src.store->has_col(key), sp.is_varchar, sk)) {
+                continue;
+            }
+            const uint64_t est_b = EstimateTzdbFullColGpuBytes(*src.tz, sp);
+            total_cold_est = (est_b <= std::numeric_limits<uint64_t>::max() - total_cold_est)
+                                 ? (total_cold_est + est_b)
+                                 : std::numeric_limits<uint64_t>::max();
+            if (touched_rgs.size() <= 32u) {
+                for (size_t k = 0u; k < touched_rgs.size(); ++k) {
+                    const TzdbChunkDesc &cd = src.tz->chunk(sp.cidx, touched_rgs[k]);
+                    if (cd.validity_mode == TZDB_VAL_ALL_NULL ||
+                        cd.inner_codec == TZDB_INNER_CONSTANT) {
+                        continue;
+                    }
+                    total_touched_uncomp += static_cast<uint64_t>(cd.uncompressed_bytes);
+                }
+            }
+        }
+        const bool compact_clustered =
+            (touched_rgs.size() <= 32u && total_touched_uncomp <= (64ULL << 20));
+        if (total_cold_est > 0ULL && !compact_clustered &&
+            !IsVramTightForColdCol(cur_resident, total_cold_est, budget_bytes)) {
+            return false;
+        }
+    }
     std::vector<uint64_t> rids64(h_row_ids.size());
     for (size_t i = 0u; i < h_row_ids.size(); ++i) {
         rids64[i] = static_cast<uint64_t>(h_row_ids[i]);

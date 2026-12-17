@@ -775,18 +775,23 @@ __device__ __forceinline__ uint64_t SwarCaseFoldU64(uint64_t w) {
     return w;
 }
 
-__device__ __forceinline__ bool CheckCaseFoldUnsupportedFlat(int32_t op_kind, const uint8_t *p,
-                                                             uint32_t len) {
-    if (len == 0u) return false;
+__device__ __forceinline__ bool MeasureCaseFoldFlat(int32_t op_kind, const uint8_t *p,
+                                                    uint32_t len, uint32_t &out_len) {
+    if (len == 0u) {
+        out_len = 0u;
+        return false;
+    }
     if (op_kind == TQEX_STR_OP_LOWER_ASCII || op_kind == TQEX_STR_OP_UPPER_ASCII) {
+        out_len = len;
         return HasNonAsciiSwar(p, len);
     }
     if (op_kind == TQEX_STR_OP_LOWER_UTF8_BMP) {
-        return !tqex_utf8_case::ValidateUtf8BmpCaseSpan<false>(p, len);
+        return !tqex_utf8_case::MeasureUtf8CaseSpan<false>(p, len, out_len);
     }
     if (op_kind == TQEX_STR_OP_UPPER_UTF8_BMP) {
-        return !tqex_utf8_case::ValidateUtf8BmpCaseSpan<true>(p, len);
+        return !tqex_utf8_case::MeasureUtf8CaseSpan<true>(p, len, out_len);
     }
+    out_len = len;
     return false;
 }
 
@@ -1356,21 +1361,22 @@ __device__ __forceinline__ uint32_t FsstMeasureLenAndCheckUtf8Bmp(
     const uint8_t *p = seg_bytes + coff;
     FsstCursor cur{};
     uint8_t b0 = 0u;
+    uint32_t out_len = 0u;
     while (cur.NextByte(p, clen, s_sym, s_slen, b0)) {
-        if (b0 < 0x80u) continue;
+        if (b0 < 0x80u) {
+            ++out_len;
+            continue;
+        }
         if (b0 >= 0xC2u && b0 <= 0xDFu) {
             uint8_t b1 = 0u;
             if (!cur.NextByte(p, clen, s_sym, s_slen, b1) || (b1 & 0xC0u) != 0x80u) {
                 unsupported = true;
-                return dec_len;
+                return 0u;
             }
             const uint32_t cp =
                 (static_cast<uint32_t>(b0 & 0x1Fu) << 6u) | static_cast<uint32_t>(b1 & 0x3Fu);
-            if (tqex_utf8_case::Lookup2ByteBmpCase<ToUpper>(cp) ==
-                tqex_utf8_case::kBmpCaseUnsupported) {
-                unsupported = true;
-                return dec_len;
-            }
+            out_len += tqex_utf8_case::Utf8CodepointBytes(
+                tqex_utf8_case::LookupUnicodeCase<ToUpper>(cp));
             continue;
         }
         if (b0 >= 0xE0u && b0 <= 0xEFu) {
@@ -1380,22 +1386,38 @@ __device__ __forceinline__ uint32_t FsstMeasureLenAndCheckUtf8Bmp(
                 (b2 & 0xC0u) != 0x80u || (b0 == 0xE0u && b1 < 0xA0u) ||
                 (b0 == 0xEDu && b1 >= 0xA0u)) {
                 unsupported = true;
-                return dec_len;
+                return 0u;
             }
             const uint32_t cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12u) |
                                 (static_cast<uint32_t>(b1 & 0x3Fu) << 6u) |
                                 static_cast<uint32_t>(b2 & 0x3Fu);
-            if (!tqex_utf8_case::IsProvenUncased3ByteBmp(cp)) {
+            out_len += tqex_utf8_case::Utf8CodepointBytes(
+                tqex_utf8_case::LookupUnicodeCase<ToUpper>(cp));
+            continue;
+        }
+        if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            uint8_t b1 = 0u, b2 = 0u, b3 = 0u;
+            if (!cur.NextByte(p, clen, s_sym, s_slen, b1) ||
+                !cur.NextByte(p, clen, s_sym, s_slen, b2) ||
+                !cur.NextByte(p, clen, s_sym, s_slen, b3) || (b1 & 0xC0u) != 0x80u ||
+                (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u || (b0 == 0xF0u && b1 < 0x90u) ||
+                (b0 == 0xF4u && b1 >= 0x90u)) {
                 unsupported = true;
-                return dec_len;
+                return 0u;
             }
+            const uint32_t cp = (static_cast<uint32_t>(b0 & 0x07u) << 18u) |
+                                (static_cast<uint32_t>(b1 & 0x3Fu) << 12u) |
+                                (static_cast<uint32_t>(b2 & 0x3Fu) << 6u) |
+                                static_cast<uint32_t>(b3 & 0x3Fu);
+            out_len += tqex_utf8_case::Utf8CodepointBytes(
+                tqex_utf8_case::LookupUnicodeCase<ToUpper>(cp));
             continue;
         }
         unsupported = true;
-        return dec_len;
+        return 0u;
     }
     unsupported = false;
-    return dec_len;
+    return out_len;
 }
 
 __device__ __forceinline__ void FsstFindTrimCharsSlice(
@@ -1581,28 +1603,37 @@ __device__ __forceinline__ void FsstDecodeSliceTo(const uint8_t *seg_bytes, uint
             if (!cur.NextByte(p, clen, s_sym, s_slen, b0)) break;
             if (b0 < 0x80u) {
                 dst[k++] = CaseFoldByte<kToUpper ? 2 : 1>(b0);
-            } else if (b0 >= 0xC2u && b0 <= 0xDFu && k + 1u < slen) {
+            } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
                 uint8_t b1 = 0u;
-                if (!cur.NextByte(p, clen, s_sym, s_slen, b1)) {
-                    dst[k++] = b0;
-                    break;
-                }
+                if (!cur.NextByte(p, clen, s_sym, s_slen, b1)) break;
                 const uint32_t cp =
                     (static_cast<uint32_t>(b0 & 0x1Fu) << 6u) | static_cast<uint32_t>(b1 & 0x3Fu);
-                const uint16_t mapped = tqex_utf8_case::Lookup2ByteBmpCase<kToUpper>(cp);
-                if (mapped != tqex_utf8_case::kBmpCaseUnsupported) {
-                    dst[k] = static_cast<uint8_t>(0xC0u | (mapped >> 6u));
-                    dst[k + 1u] = static_cast<uint8_t>(0x80u | (mapped & 0x3Fu));
-                } else {
-                    dst[k] = b0;
-                    dst[k + 1u] = b1;
-                }
-                k += 2u;
-            } else if (b0 >= 0xE0u && b0 <= 0xEFu && k + 2u < slen) {
+                k += tqex_utf8_case::WriteUtf8Codepoint(
+                    dst + k, tqex_utf8_case::LookupUnicodeCase<kToUpper>(cp));
+            } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
                 uint8_t b1 = 0u, b2 = 0u;
-                dst[k++] = b0;
-                if (cur.NextByte(p, clen, s_sym, s_slen, b1)) dst[k++] = b1;
-                if (cur.NextByte(p, clen, s_sym, s_slen, b2)) dst[k++] = b2;
+                if (!cur.NextByte(p, clen, s_sym, s_slen, b1) ||
+                    !cur.NextByte(p, clen, s_sym, s_slen, b2)) {
+                    break;
+                }
+                const uint32_t cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12u) |
+                                    (static_cast<uint32_t>(b1 & 0x3Fu) << 6u) |
+                                    static_cast<uint32_t>(b2 & 0x3Fu);
+                k += tqex_utf8_case::WriteUtf8Codepoint(
+                    dst + k, tqex_utf8_case::LookupUnicodeCase<kToUpper>(cp));
+            } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+                uint8_t b1 = 0u, b2 = 0u, b3 = 0u;
+                if (!cur.NextByte(p, clen, s_sym, s_slen, b1) ||
+                    !cur.NextByte(p, clen, s_sym, s_slen, b2) ||
+                    !cur.NextByte(p, clen, s_sym, s_slen, b3)) {
+                    break;
+                }
+                const uint32_t cp = (static_cast<uint32_t>(b0 & 0x07u) << 18u) |
+                                    (static_cast<uint32_t>(b1 & 0x3Fu) << 12u) |
+                                    (static_cast<uint32_t>(b2 & 0x3Fu) << 6u) |
+                                    static_cast<uint32_t>(b3 & 0x3Fu);
+                k += tqex_utf8_case::WriteUtf8Codepoint(
+                    dst + k, tqex_utf8_case::LookupUnicodeCase<kToUpper>(cp));
             } else {
                 dst[k++] = b0;
             }
@@ -1687,11 +1718,11 @@ __global__ void FlatEvalKernel(const uint8_t *__restrict__ chars, const uint32_t
                 uint32_t rel = 0u, out_l = 0u;
                 if (span_ok) {
                     if (check_case) {
-                        if (len > 0u && CheckCaseFoldUnsupportedFlat(op_kind, ptr, len)) {
-                            l_non_ascii = 1u;
-                        }
                         rel = 0u;
-                        out_l = len;
+                        if (MeasureCaseFoldFlat(op_kind, ptr, len, out_l)) {
+                            l_non_ascii = 1u;
+                            out_l = 0u;
+                        }
                     } else {
                         FlatTransformSlice(op_kind, ptr, len, sp_desc, rel, out_l);
                     }
@@ -1718,9 +1749,9 @@ __device__ __forceinline__ void CopyBytesBulk(uint8_t *__restrict__ dp,
                                               uint32_t len,
                                               const uint8_t *src_buf_base) {
     if constexpr (CaseMode == 3) {
-        tqex_utf8_case::CopyUtf8BmpCaseSpan<false>(dp, sp, len);
+        tqex_utf8_case::CopyUtf8CaseSpanByOutLen<false>(dp, sp, len);
     } else if constexpr (CaseMode == 4) {
-        tqex_utf8_case::CopyUtf8BmpCaseSpan<true>(dp, sp, len);
+        tqex_utf8_case::CopyUtf8CaseSpanByOutLen<true>(dp, sp, len);
     } else {
         uint32_t j = 0u;
     if (len >= 16u) {
@@ -2224,11 +2255,15 @@ __global__ void LocalDictEntryKernel(NativeS1View v, const SegTile *__restrict__
                 if (!sp.is_null && sp.len > 0u) {
                     if (check_case) {
                         const bool active = (!weights) || (weights[code] > 0u);
-                        if (active && CheckCaseFoldUnsupportedFlat(op_kind, sp.ptr, sp.len)) {
-                            l_non_ascii = 1u;
-                        }
                         rel = 0u;
-                        ol = sp.len;
+                        if (active) {
+                            if (MeasureCaseFoldFlat(op_kind, sp.ptr, sp.len, ol)) {
+                                l_non_ascii = 1u;
+                                ol = 0u;
+                            }
+                        } else {
+                            ol = 0u;
+                        }
                     } else {
                         FlatTransformSlice(op_kind, sp.ptr, sp.len, sp_desc, rel, ol);
                     }
@@ -2516,9 +2551,11 @@ __global__ void UncompFlatEvalKernel(NativeS1View v, const SegTile *__restrict__
                 uint32_t rel = 0u, sl = 0u;
                 if (!sp.is_null && sp.len > 0u) {
                     if (check_case) {
-                        if (CheckCaseFoldUnsupportedFlat(op_kind, sp.ptr, sp.len)) l_non_ascii = 1u;
                         rel = 0u;
-                        sl = sp.len;
+                        if (MeasureCaseFoldFlat(op_kind, sp.ptr, sp.len, sl)) {
+                            l_non_ascii = 1u;
+                            sl = 0u;
+                        }
                     } else {
                         FlatTransformSlice(op_kind, sp.ptr, sp.len, sp_desc, rel, sl);
                     }
@@ -3611,9 +3648,11 @@ __global__ void GlobalDictEntryKernel(const uint8_t *__restrict__ dict_bytes,
             uint32_t rel = 0u, ol = 0u;
             if (len > 0u) {
                 if (check_case) {
-                    if (CheckCaseFoldUnsupportedFlat(op_kind, ptr, len)) l_non_ascii = 1u;
                     rel = 0u;
-                    ol = len;
+                    if (MeasureCaseFoldFlat(op_kind, ptr, len, ol)) {
+                        l_non_ascii = 1u;
+                        ol = 0u;
+                    }
                 } else {
                     FlatTransformSlice(op_kind, ptr, len, sp_desc, rel, ol);
                 }

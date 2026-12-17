@@ -636,16 +636,19 @@ def test_utf8_bmp_lower_upper_and_fail_closed(w2_env):
         ORDER BY id
         """,
     )
-    # Fail-closed on UPPER('ß') and LOWER('İ') under require_native=True...
+    # Full 1,114,112-codepoint DuckDB 1.3.0 Unicode parity natively on GPU (including
+    # byte-length-changing UPPER('ß') -> 'ẞ' and LOWER('İ') -> 'i' under require_native=True).
     for sql in (
-        "SELECT UPPER(s) FROM w2_neg WHERE id = 0",
-        "SELECT LOWER(s) FROM w2_neg WHERE id = 1",
+        "SELECT UPPER(s), LOWER(s) FROM w2_neg WHERE id = 0",
+        "SELECT UPPER(s), LOWER(s) FROM w2_neg WHERE id = 1",
     ):
-        with pytest.raises(duckdb.NotImplementedException) as exc_info:
-            g.execute(sql).fetchall()
-        assert "NATIVE_PLAN_UNAVAILABLE" in str(exc_info.value)
-        # ...and clean CPU fallback with exact DuckDB parity under mode='auto'.
-        assert auto.execute(sql).fetchall() == o.execute(sql).fetchall()
+        _assert_oracle_parity(g, o, sql)
+    # Fail-closed on unsupported inline regex flag under require_native=True with clean auto fallback.
+    bad_re = "SELECT REGEXP_MATCHES(s, '(?i)a') FROM w2_neg WHERE id = 2"
+    with pytest.raises(duckdb.NotImplementedException) as exc_info:
+        g.execute(bad_re).fetchall()
+    assert "NATIVE_PLAN_UNAVAILABLE" in str(exc_info.value)
+    assert auto.execute(bad_re).fetchall() == o.execute(bad_re).fetchall()
 
 
 # =============================================================================

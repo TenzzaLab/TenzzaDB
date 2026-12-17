@@ -677,9 +677,14 @@ bool TryEvalExtendedStringTransformOnGpu(TcrExecRuntimeState &state, int32_t op_
                 state, op_name,
                 "input contains characters or options outside native GPU string support");
         }
-        if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL && attempt < 3) {
-            uint64_t next_cap = std::max<uint64_t>(dst_view.byte_count, varchar_cap * 2ULL);
+        if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL) {
             const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;
+            if (dst_view.byte_count > kMaxFlatVarcharCap) {
+                return HandleExtendedOpUnsupportedOrThrow(
+                    state, op_name, "materialized flat VARCHAR output exceeds 32-bit offset limit");
+            }
+            if (attempt < 3) {
+            uint64_t next_cap = std::max<uint64_t>(dst_view.byte_count, varchar_cap * 2ULL);
             if (next_cap > kMaxFlatVarcharCap && dst_view.byte_count <= kMaxFlatVarcharCap) {
                 next_cap = (dst_view.byte_count > varchar_cap) ? dst_view.byte_count
                                                                : kMaxFlatVarcharCap;
@@ -687,6 +692,7 @@ bool TryEvalExtendedStringTransformOnGpu(TcrExecRuntimeState &state, int32_t op_
             if (next_cap > varchar_cap) {
                 varchar_cap = next_cap;
                 continue;
+            }
             }
         }
         if (rc != TQEX_STRING_OK) {
