@@ -1245,6 +1245,7 @@ __global__ void A2SmemHeavyHitterKernel(
     __shared__ uint32_t s_lane_row[kBlockThreads];
     __shared__ uint32_t s_lane_slot[kBlockThreads];
     __shared__ uint8_t s_lane_active[kBlockThreads];
+    __shared__ uint8_t s_lane_eq_prev[kBlockThreads];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t na = aggs.num_aggs;
@@ -1310,18 +1311,22 @@ __global__ void A2SmemHeavyHitterKernel(
                 KeyTuplesEqual(keys, r, s_lane_row[tid - 1u])) {
                 coalesced_follower = true;
             }
+            s_lane_eq_prev[tid] = coalesced_follower ? 1u : 0u;
 
             uint32_t found_slot = kEmptyRowId;
             if (active && !coalesced_follower) {
                 const uint32_t tag = static_cast<uint32_t>(h64 >> 32u);
                 const uint64_t desired =
                     (static_cast<uint64_t>(tag) << 32u) | static_cast<uint64_t>(r);
+                const volatile uint64_t *v_entries =
+                    reinterpret_cast<const volatile uint64_t *>(s_entries);
+                const volatile uint32_t *v_distinct =
+                    reinterpret_cast<const volatile uint32_t *>(&s_distinct_cnt);
                 for (uint32_t step = 0u; step < kA2SmemCap; ++step) {
                     const uint32_t sl = (static_cast<uint32_t>(h64) + step) & kMask;
-                    uint64_t cur = atomicAdd(reinterpret_cast<unsigned long long *>(&s_entries[sl]),
-                                             0ULL);
+                    uint64_t cur = v_entries[sl];
                     if (cur == kEmptyEntryU64) {
-                        if (atomicAdd(&s_distinct_cnt, 0u) >= kMaxLoad) break;
+                        if (*v_distinct >= kMaxLoad) break;
                         const uint64_t prev = AtomicCasU64(&s_entries[sl], kEmptyEntryU64, desired);
                         if (prev == kEmptyEntryU64) {
                             s_hashes[sl] = h64;
@@ -1347,9 +1352,7 @@ __global__ void A2SmemHeavyHitterKernel(
                 uint32_t sl = s_lane_slot[tid];
                 if (coalesced_follower) {
                     uint32_t leader = tid;
-                    while ((leader & 31u) != 0u && s_lane_active[leader - 1u] != 0u &&
-                           s_lane_hash[leader - 1u] == h64 &&
-                           KeyTuplesEqual(keys, r, s_lane_row[leader - 1u])) {
+                    while ((leader & 31u) != 0u && s_lane_eq_prev[leader] != 0u) {
                         --leader;
                     }
                     sl = s_lane_slot[leader];
@@ -1360,8 +1363,7 @@ __global__ void A2SmemHeavyHitterKernel(
                             uint64_t run_w = 1ULL;
                             uint32_t nxt = tid + 1u;
                             while ((nxt & 31u) != 0u && nxt < kBlockThreads &&
-                                   s_lane_active[nxt] != 0u && s_lane_hash[nxt] == h64 &&
-                                   KeyTuplesEqual(keys, r, s_lane_row[nxt])) {
+                                   s_lane_eq_prev[nxt] != 0u) {
                                 ++run_w;
                                 ++nxt;
                             }
@@ -3766,7 +3768,7 @@ int32_t RunA2SmemSpill(const GaggResolvedContext &ctx, const TqexGroupAggPlanDes
     }
 
     const uint64_t num_tiles = (eff_rows + kA2TileRows - 1ULL) / kA2TileRows;
-    const uint32_t blocks = static_cast<uint32_t>(std::min<uint64_t>(32ULL, num_tiles));
+    const uint32_t blocks = static_cast<uint32_t>(std::min<uint64_t>(128ULL, num_tiles));
     const size_t max_flushed = static_cast<size_t>(blocks) * kA2SmemCap;
     const size_t na = ctx.aggs.num_aggs;
 

@@ -1338,7 +1338,14 @@ bool TryExecuteSipHashJoin(TcrExecRuntimeState &state, const TcrExecNode &node,
                 if (surviving_rgs.empty()) {
                     return finish_empty_sip(false);
                 }
-                if (LoadPrunedTzdbProbeTable(state, *active_tz, surviving_rgs, probe_table)) {
+                uint64_t surviving_rows = 0ULL;
+                for (size_t i = 0u; i < surviving_rgs.size(); ++i) {
+                    surviving_rows += static_cast<uint64_t>(active_tz->tz->row_count(surviving_rgs[i]));
+                }
+                if ((surviving_rows <= 250000ULL ||
+                     (surviving_rgs.size() * 8u <= static_cast<size_t>(total_rgs) &&
+                      surviving_rows <= 4000000ULL)) &&
+                    LoadPrunedTzdbProbeTable(state, *active_tz, surviving_rgs, probe_table)) {
                     loaded_via_pruned_tzdb = true;
                 }
             }

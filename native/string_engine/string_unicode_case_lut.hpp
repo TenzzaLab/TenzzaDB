@@ -721,4 +721,62 @@ TQEX_UTF8_HD void ComputeLeftRightSpanUtf8(const uint8_t *p,
     }
 }
 
+// Exact DuckDB 1.3.0 default 1-arg trim/ltrim/rtrim whitespace matchers (17 Unicode Zs codepoints:
+// U+0020, U+00A0, U+1680, U+2000..U+200A, U+202F, U+205F, U+3000).
+TQEX_UTF8_HD uint32_t MatchUtf8ZsLeft(const uint8_t *p, uint32_t len) {
+    const uint8_t b0 = p[0];
+    if (b0 == 0x20u) return 1u;
+    if (b0 < 0xC2u || b0 > 0xE3u) return 0u;
+    if (b0 == 0xC2u) return (len >= 2u && p[1] == 0xA0u) ? 2u : 0u;
+    if (len < 3u) return 0u;
+    const uint8_t b1 = p[1], b2 = p[2];
+    if (b0 == 0xE1u) return (b1 == 0x9Au && b2 == 0x80u) ? 3u : 0u;
+    if (b0 == 0xE2u) {
+        if (b1 == 0x80u && ((b2 >= 0x80u && b2 <= 0x8Au) || b2 == 0xAFu)) return 3u;
+        if (b1 == 0x81u && b2 == 0x9Fu) return 3u;
+        return 0u;
+    }
+    if (b0 == 0xE3u) return (b1 == 0x80u && b2 == 0x80u) ? 3u : 0u;
+    return 0u;
+}
+
+TQEX_UTF8_HD uint32_t MatchUtf8ZsRight(const uint8_t *p, uint32_t end_pos) {
+    const uint8_t bl = p[end_pos - 1u];
+    if (bl == 0x20u) return 1u;
+    if (bl < 0x80u) return 0u;
+    if (bl == 0xA0u && end_pos >= 2u && p[end_pos - 2u] == 0xC2u) return 2u;
+    if (end_pos < 3u) return 0u;
+    const uint8_t b0 = p[end_pos - 3u], b1 = p[end_pos - 2u];
+    if (b0 == 0xE1u && b1 == 0x9Au && bl == 0x80u) return 3u;
+    if (b0 == 0xE2u) {
+        if (b1 == 0x80u && ((bl >= 0x80u && bl <= 0x8Au) || bl == 0xAFu)) return 3u;
+        if (b1 == 0x81u && bl == 0x9Fu) return 3u;
+        return 0u;
+    }
+    if (b0 == 0xE3u && b1 == 0x80u && bl == 0x80u) return 3u;
+    return 0u;
+}
+
+TQEX_UTF8_HD void ComputeTrimWsSpan(const uint8_t *p, uint32_t byte_len,
+                                    bool trim_left, bool trim_right,
+                                    uint32_t &rel_off, uint32_t &out_len) {
+    uint32_t s = 0u, e = byte_len;
+    if (trim_left) {
+        while (s < e) {
+            const uint32_t adv = MatchUtf8ZsLeft(p + s, e - s);
+            if (adv == 0u) break;
+            s += adv;
+        }
+    }
+    if (trim_right) {
+        while (e > s) {
+            const uint32_t dec = MatchUtf8ZsRight(p + s, e - s);
+            if (dec == 0u) break;
+            e -= dec;
+        }
+    }
+    rel_off = s;
+    out_len = e - s;
+}
+
 } // namespace tqex_utf8_case

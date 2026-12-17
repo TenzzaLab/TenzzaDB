@@ -314,6 +314,7 @@ unique_ptr<TableFilter> StripOptionalTableFilter(const TableFilter &tf, int dept
     }
     switch (tf.filter_type) {
     case TableFilterType::OPTIONAL_FILTER:
+    case TableFilterType::DYNAMIC_FILTER:
         return nullptr;
     case TableFilterType::CONJUNCTION_AND: {
         const ConjunctionAndFilter &conj = tf.Cast<ConjunctionAndFilter>();

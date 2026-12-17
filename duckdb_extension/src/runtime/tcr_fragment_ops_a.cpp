@@ -1182,6 +1182,7 @@ bool IsTableFilterGpuExprSafe(const TableFilter &tf, int depth) {
     case TableFilterType::IN_FILTER:
     case TableFilterType::EXPRESSION_FILTER:
     case TableFilterType::OPTIONAL_FILTER:
+    case TableFilterType::DYNAMIC_FILTER:
         return true;
     case TableFilterType::CONJUNCTION_AND: {
         const ConjunctionAndFilter &conj = tf.Cast<ConjunctionAndFilter>();
@@ -1215,6 +1216,7 @@ bool IsTableFilterNoOpOptional(const TableFilter &tf, int depth) {
     }
     switch (tf.filter_type) {
     case TableFilterType::OPTIONAL_FILTER:
+    case TableFilterType::DYNAMIC_FILTER:
         return true;
     case TableFilterType::CONJUNCTION_AND: {
         const ConjunctionAndFilter &conj = tf.Cast<ConjunctionAndFilter>();
@@ -1253,6 +1255,7 @@ unique_ptr<Expression> TableFilterToGpuExpression(const TableFilter &tf, const E
     }
     switch (tf.filter_type) {
     case TableFilterType::OPTIONAL_FILTER:
+    case TableFilterType::DYNAMIC_FILTER:
         is_noop_out = true;
         return nullptr;
     case TableFilterType::CONJUNCTION_AND: {
@@ -8461,7 +8464,8 @@ bool CseValueFitsSignedType(const hugeint_t &v, LogicalTypeId id) {
 bool CseExtractTableFilter(const TableFilter &tf, uint32_t col_id, const LogicalType &col_type,
                            std::vector<tqex_gpu_store::TqexGpuMultiAggFilter> &out, int depth) {
     if (depth > 8) return false;
-    if (tf.filter_type == TableFilterType::OPTIONAL_FILTER) {
+    if (tf.filter_type == TableFilterType::OPTIONAL_FILTER ||
+        tf.filter_type == TableFilterType::DYNAMIC_FILTER) {
         return true;
     }
     if (tf.filter_type == TableFilterType::CONJUNCTION_AND) {

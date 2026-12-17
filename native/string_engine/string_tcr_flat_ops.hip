@@ -984,6 +984,46 @@ __global__ void TrimCharsSpanPassKernel(const uint8_t *char_arr, const uint32_t 
     }
 }
 
+__global__ void TrimWsSpanPassKernel(const uint8_t *char_arr, const uint32_t *offsets,
+                                     const uint32_t *lengths, const uint64_t *valid_bits,
+                                     uint64_t row_count, uint8_t trim_left, uint8_t trim_right,
+                                     uint32_t *d_span_beg, uint32_t *d_span_len,
+                                     uint32_t *dst_lengths, unsigned long long *d_total_bytes) {
+    __shared__ uint64_t s_bytes[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    if (blockIdx.x == 0u && tid == 0u) d_span_len[row_count] = 0u;
+
+    uint64_t local_bytes = 0ULL;
+    TQEX_S2_GRID_STRIDE(r, row_count) {
+        uint32_t out_beg = 0u;
+        uint32_t out_len = 0u;
+        if (tqex_tcr_prim::BitmaskRowValid(valid_bits, r)) {
+            uint32_t beg = 0u;
+            uint32_t len = 0u;
+            LoadRowSpan(offsets, lengths, r, beg, len);
+            uint32_t rel = 0u;
+            tqex_utf8_case::ComputeTrimWsSpan(
+                (len > 0u) ? (char_arr + beg) : nullptr, len, trim_left != 0u,
+                trim_right != 0u, rel, out_len);
+            out_beg = beg + rel;
+            local_bytes += static_cast<uint64_t>(out_len);
+        }
+        d_span_beg[r] = out_beg;
+        d_span_len[r] = out_len;
+        if (dst_lengths != nullptr) dst_lengths[r] = out_len;
+    }
+
+    s_bytes[tid] = local_bytes;
+    __syncthreads();
+    for (uint32_t stride = kBlockThreads >> 1u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) s_bytes[tid] += s_bytes[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0u && s_bytes[0] > 0ULL) {
+        atomicAdd(d_total_bytes, static_cast<unsigned long long>(s_bytes[0]));
+    }
+}
+
 __global__ void LeftRightSpanPassKernel(const uint8_t *char_arr, const uint32_t *offsets,
                                         const uint32_t *lengths, const uint64_t *valid_bits,
                                         uint64_t row_count, int64_t count_n, uint8_t is_right,
@@ -1691,6 +1731,9 @@ int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_ki
                                  const TqexDelimitedCaptureSpec *capture_spec,
                                  TqexTcrColumnView *dst_out, int32_t device_id) {
     if (dst_out->dtype != TQEX_TCR_VARCHAR) return TQEX_STRING_ERR_INVALID_ARG;
+    const bool is_trim_ws =
+        (op_kind == TQEX_STR_OP_TRIM_WS || op_kind == TQEX_STR_OP_LTRIM_WS ||
+         op_kind == TQEX_STR_OP_RTRIM_WS);
     const bool is_trim_chars =
         (op_kind == TQEX_STR_OP_TRIM_CHARS || op_kind == TQEX_STR_OP_LTRIM_CHARS ||
          op_kind == TQEX_STR_OP_RTRIM_CHARS);
@@ -1796,6 +1839,13 @@ int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_ki
             static_cast<const uint8_t *>(str_col->data), str_col->offsets, str_col->lengths,
             str_col->valid_bits, rows, slice_or_null->start_pos, slice_or_null->slice_len,
             slice_or_null->is_utf8, d_span_beg, d_span_len, dst_out->lengths, d_total_bytes);
+    } else if (is_trim_ws) {
+        TrimWsSpanPassKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+            static_cast<const uint8_t *>(str_col->data), str_col->offsets, str_col->lengths,
+            str_col->valid_bits, rows,
+            (op_kind != TQEX_STR_OP_RTRIM_WS) ? 1u : 0u,
+            (op_kind != TQEX_STR_OP_LTRIM_WS) ? 1u : 0u, d_span_beg, d_span_len,
+            dst_out->lengths, d_total_bytes);
     } else if (is_trim_chars) {
         TrimCharsSpanPassKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
             static_cast<const uint8_t *>(str_col->data), str_col->offsets, str_col->lengths,
@@ -2011,6 +2061,9 @@ extern "C" int32_t tqex_string_tcr_flat_eval_v2(const TqexTcrColumnView *str_col
     case TQEX_STR_OP_HOST_EXTRACT:
     case TQEX_STR_OP_LOWER_UTF8_BMP:
     case TQEX_STR_OP_UPPER_UTF8_BMP:
+    case TQEX_STR_OP_TRIM_WS:
+    case TQEX_STR_OP_LTRIM_WS:
+    case TQEX_STR_OP_RTRIM_WS:
     case TQEX_STR_OP_TRIM_CHARS:
     case TQEX_STR_OP_LTRIM_CHARS:
     case TQEX_STR_OP_RTRIM_CHARS:
