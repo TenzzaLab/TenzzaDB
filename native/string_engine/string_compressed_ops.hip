@@ -641,9 +641,11 @@ __device__ __forceinline__ void FastExtractDelimitedCapture(const uint8_t *bytes
             }
         }
 
-        if (delim > first && delim < byte_len) {
+        const bool delim_optional =
+            (sp.capture.flags & TQEX_CAPTURE_FLAG_DELIM_OPTIONAL) != 0u;
+        if (delim > first && (delim < byte_len || delim_optional)) {
             bool has_nl = false;
-            uint32_t path = delim + 1u;
+            uint32_t path = (delim < byte_len) ? (delim + 1u) : byte_len;
             while (path + 8u <= byte_len) {
                 if (SwarEqZeroMask(LoadU64Unaligned(bytes + path) ^ kNlSplat) != 0ULL) {
                     has_nl = true;

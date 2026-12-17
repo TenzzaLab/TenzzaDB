@@ -13966,7 +13966,7 @@ bool TzdbTableHandle::GatherPointRowsForUniqueCols(const std::vector<uint32_t> &
         }
         col_work[uc] = w;
     }
-    if (n_ucols >= 8u) {
+    if (n_ucols >= 2u) {
         std::sort(col_order.begin(), col_order.end(), [&](size_t a, size_t b) {
             if (col_work[a] != col_work[b]) return col_work[a] > col_work[b];
             return a < b;
@@ -14361,6 +14361,7 @@ bool TzdbTableHandle::GatherPointRowsForUniqueCols(const std::vector<uint32_t> &
             std::vector<std::vector<uint64_t>> dec_valids;
             std::vector<uint8_t> decoded_full;
             std::vector<std::shared_ptr<const std::vector<uint8_t>>> ref_inner_cache;
+            std::vector<std::vector<uint32_t>> sub_dict_ends;
             std::string fc_scratch;
             std::vector<uint8_t> blk_str_scratch;
             gc.str_offs.resize(row_ids.size() + 1u, 0u);
@@ -14540,21 +14541,97 @@ bool TzdbTableHandle::GatherPointRowsForUniqueCols(const std::vector<uint32_t> &
                     const std::vector<uint8_t> *in_ptr = ensure_full_chunk(ts);
                     if (!in_ptr) return;
                     const auto &in_vec = *in_ptr;
-                    bool allow_point = true;
+                    // O(dict_entries) one-time prefix-sum per touched RG for ends_mode == 1
+                    // (16-bit lengths) so multi-hit point reads stay O(1)/row without decoding
+                    // all 122,880 rows in the chunk.
                     if (cd.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM &&
-                        rg_hit_counts[ts] > 32u &&
+                        rg_hit_counts[ts] > 2u &&
                         in_vec.size() >= sizeof(TzdbInnerVarcharDictSubstreamHeader)) {
                         TzdbInnerVarcharDictSubstreamHeader sh;
                         std::memcpy(&sh, in_vec.data(), sizeof(sh));
-                        if (sh.ends_mode == 1u) {
-                            allow_point = false;
+                        if (sh.ends_mode == 1u && sh.num_rows == cd.row_count &&
+                            sh.dict_entries > 0u && sh.code_bytes >= 1u && sh.code_bytes <= 3u) {
+                            const size_t off_ends = sizeof(sh);
+                            const uint32_t exp_ends_bytes = sh.dict_entries * 2u;
+                            const size_t off_bytes =
+                                off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
+                            const size_t off_codes =
+                                off_bytes + tzdb_align_up_u64(sh.total_dict_bytes, 8u);
+                            const uint64_t codes_bytes =
+                                static_cast<uint64_t>(sh.code_bytes) * cd.row_count;
+                            if (sh.ends_bytes == exp_ends_bytes &&
+                                off_codes + codes_bytes <= in_vec.size()) {
+                                if (sub_dict_ends.empty()) {
+                                    sub_dict_ends.resize(n_touched);
+                                }
+                                std::vector<uint32_t> &ends_vec = sub_dict_ends[ts];
+                                bool ends_ok = !ends_vec.empty();
+                                if (!ends_ok) {
+                                    ends_vec.resize(sh.dict_entries);
+                                    const uint8_t *ep = in_vec.data() + off_ends;
+                                    uint32_t acc = 0u;
+                                    ends_ok = true;
+                                    for (uint32_t e = 0u; e < sh.dict_entries; ++e) {
+                                        const uint32_t ln = static_cast<uint32_t>(
+                                            ReadU16Le(ep + static_cast<size_t>(e) * 2u));
+                                        if (ln > sh.total_dict_bytes - acc) {
+                                            ends_ok = false;
+                                            ends_vec.clear();
+                                            break;
+                                        }
+                                        acc += ln;
+                                        ends_vec[e] = acc;
+                                    }
+                                }
+                                if (ends_ok) {
+                                    const uint8_t *cp = in_vec.data() + off_codes;
+                                    uint32_t code = static_cast<uint32_t>(cp[ir]);
+                                    if (sh.code_bytes >= 2u) {
+                                        code |= static_cast<uint32_t>(
+                                                    cp[static_cast<size_t>(cd.row_count) + ir])
+                                                << 8u;
+                                    }
+                                    if (sh.code_bytes >= 3u) {
+                                        code |= static_cast<uint32_t>(
+                                                    cp[static_cast<size_t>(cd.row_count) * 2u + ir])
+                                                << 16u;
+                                    }
+                                    if (code < sh.dict_entries) {
+                                        if (code > 0u) {
+                                            const uint32_t e0 = ends_vec[code - 1u];
+                                            const uint32_t e1 = ends_vec[code];
+                                            const uint32_t slen = e1 - e0;
+                                            if (static_cast<uint64_t>(gc.str_bytes.size()) +
+                                                    static_cast<uint64_t>(slen) >
+                                                0xFFFFFFFFULL) {
+                                                record_error(
+                                                    "Tzdb point-lookup VARCHAR payload exceeded "
+                                                    "4 GiB");
+                                                return;
+                                            }
+                                            gc.valid_bits[r >> 6u] |= (1ULL << (r & 63u));
+                                            if (slen > 0u) {
+                                                const uint8_t *db = in_vec.data() + off_bytes;
+                                                const uint8_t *sp_fast =
+                                                    (sh.bytes_backwards != 0u)
+                                                        ? (db + (sh.total_dict_bytes - e1))
+                                                        : (db + e0);
+                                                gc.str_bytes.insert(gc.str_bytes.end(), sp_fast,
+                                                                    sp_fast + slen);
+                                            }
+                                        }
+                                        gc.str_offs[r + 1u] =
+                                            static_cast<uint32_t>(gc.str_bytes.size());
+                                        continue;
+                                    }
+                                }
+                            }
                         }
                     }
                     const uint8_t *sp = nullptr;
                     uint32_t slen = 0u;
                     bool is_valid = false;
-                    if (allow_point &&
-                        TryPointExtractVarcharInner(cd, in_vec.empty() ? nullptr : in_vec.data(),
+                    if (TryPointExtractVarcharInner(cd, in_vec.empty() ? nullptr : in_vec.data(),
                                                     in_vec.size(), ir, sp, slen, is_valid,
                                                     fc_scratch)) {
                         if (is_valid) {
@@ -14729,8 +14806,9 @@ bool TzdbTableHandle::GatherPointRowsForUniqueCols(const std::vector<uint32_t> &
     };
 
     // Dynamic LPT per-column parallel decode across strictly <= 8 concurrent threads
-    // (calling thread + <= 7 persistent TzdbPointReadPool workers) whenever >= 8 columns!
-    if (n_ucols >= 8u && !row_ids.empty()) {
+    // (calling thread + <= 7 persistent TzdbPointReadPool workers).
+    if ((n_ucols >= 8u || (n_ucols >= 2u && (n_touched >= 4u || row_ids.size() >= 64u))) &&
+        !row_ids.empty()) {
         TzdbPointReadPool().ParallelFor(n_ucols, [&](size_t slot) {
             if (failed.load(std::memory_order_acquire)) return;
             fetch_col_fn(col_order[slot]);

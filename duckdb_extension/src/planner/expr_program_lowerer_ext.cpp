@@ -1415,7 +1415,10 @@ bool ParseAnchoredDelimitedCapture(const std::string &pattern,
     }
     pos += 3;
 
-    if (pos < end && pattern[pos] == '[') {
+    bool delim_optional = false;
+    if (pos == end) {
+        delim_optional = true;
+    } else if (pattern[pos] == '[') {
         pos += 1;
         uint8_t trail_set[32];
         uint8_t trail_count = 0u;
@@ -1495,13 +1498,16 @@ bool ParseAnchoredDelimitedCapture(const std::string &pattern,
     out_spec.opt_prefix_len = opt_len;
     if (opt_len > 0) std::memcpy(out_spec.opt_prefix, opt_bytes, opt_len);
     out_spec.stop_char = stop_set[0];
+    uint8_t cap_flags = 0u;
     if (use_stop_set) {
-        out_spec.flags = static_cast<uint8_t>(TQEX_CAPTURE_FLAG_STOP_SET_IN_PREFIX3);
+        cap_flags |= static_cast<uint8_t>(TQEX_CAPTURE_FLAG_STOP_SET_IN_PREFIX3);
         out_spec.prefix_lens[3] = stop_count;
         std::memcpy(out_spec.prefixes[3], stop_set, stop_count);
-    } else {
-        out_spec.flags = 0u;
     }
+    if (delim_optional) {
+        cap_flags |= static_cast<uint8_t>(TQEX_CAPTURE_FLAG_DELIM_OPTIONAL);
+    }
+    out_spec.flags = cap_flags;
     return true;
 }
 

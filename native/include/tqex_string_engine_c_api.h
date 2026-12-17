@@ -111,8 +111,12 @@ typedef struct TqexStringSliceDesc {
 /* Flag bits for TqexDelimitedCaptureSpec::flags (keeps sizeof == 152 bytes).
  * When TQEX_CAPTURE_FLAG_STOP_SET_IN_PREFIX3 is set (requires num_prefixes <= 3):
  *   prefix_lens[3] holds stop_set_len (1..32) and prefixes[3][0..stop_set_len-1]
- *   holds the ASCII stop character set (matching [^<stop_set>]+[<stop_set>] .*). */
+ *   holds the ASCII stop character set (matching [^<stop_set>]+[<stop_set>] .*).
+ * When TQEX_CAPTURE_FLAG_DELIM_OPTIONAL is set:
+ *   trailing delimiter before .*$ is optional (matching ^<pfx>([^<stops>]+).*$ -> \1,
+ *   so capture may terminate either at a stop byte or at end-of-string). */
 #define TQEX_CAPTURE_FLAG_STOP_SET_IN_PREFIX3 1u
+#define TQEX_CAPTURE_FLAG_DELIM_OPTIONAL      2u
 
 typedef struct TqexDelimitedCaptureSpec {
     uint8_t num_prefixes;      /* 1..4 (1..3 when TQEX_CAPTURE_FLAG_STOP_SET_IN_PREFIX3 set) */

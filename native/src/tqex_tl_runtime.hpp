@@ -204,7 +204,8 @@ __host__ __device__ __forceinline__ bool IsCaptureStopByte(
 
 __host__ __device__ __forceinline__ bool IsValidDelimitedCaptureSpec(
     const ::TqexDelimitedCaptureSpec &spec) {
-    if ((spec.flags & ~static_cast<uint8_t>(TQEX_CAPTURE_FLAG_STOP_SET_IN_PREFIX3)) != 0u) {
+    if ((spec.flags & ~static_cast<uint8_t>(TQEX_CAPTURE_FLAG_STOP_SET_IN_PREFIX3 |
+                                            TQEX_CAPTURE_FLAG_DELIM_OPTIONAL)) != 0u) {
         return false;
     }
     const bool use_stop_set = (spec.flags & TQEX_CAPTURE_FLAG_STOP_SET_IN_PREFIX3) != 0u;
@@ -287,6 +288,7 @@ __host__ __device__ __forceinline__ uint64_t ExtractDelimitedCaptureSpanWithMatc
     uint64_t stop_lo = 0ULL;
     uint64_t stop_hi = 0ULL;
     BuildStopCharMask128(spec, use_stop_set, stop, stop_lo, stop_hi);
+    const bool delim_optional = (spec.flags & TQEX_CAPTURE_FLAG_DELIM_OPTIONAL) != 0u;
     const uint8_t max_np = use_stop_set ? 3u : 4u;
     const uint8_t np = (spec.num_prefixes <= max_np) ? spec.num_prefixes : max_np;
     const uint32_t opt_len = (spec.opt_prefix_len <= 16u) ? spec.opt_prefix_len : 0u;
@@ -307,8 +309,8 @@ __host__ __device__ __forceinline__ uint64_t ExtractDelimitedCaptureSpanWithMatc
                !IsCaptureStopByte(bytes[delim], use_stop_set, stop, stop_lo, stop_hi)) {
             ++delim;
         }
-        if (delim > first && delim < end) {
-            uint32_t path = delim + 1u;
+        if (delim > first && (delim < end || delim_optional)) {
+            uint32_t path = (delim < end) ? (delim + 1u) : end;
             while (path < end && bytes[path] != '\n') {
                 ++path;
             }
@@ -981,10 +983,14 @@ __device__ __forceinline__ int FsstDelimitedCaptureCore(
                 break;
             }
         }
+        const bool delim_optional = (spec.flags & TQEX_CAPTURE_FLAG_DELIM_OPTIONAL) != 0u;
         if (delim == 0xFFFFFFFFu) {
             delim = first_stop_ge_max;
         }
-        if (delim > pl && delim < dec_bytes) {
+        if (delim == 0xFFFFFFFFu && delim_optional) {
+            delim = dec_bytes;
+        }
+        if (delim > pl && (delim < dec_bytes || (delim_optional && delim == dec_bytes))) {
             if (last_nl_pos == 0xFFFFFFFFu || last_nl_pos <= delim) {
                 uint32_t cap_begin = pl;
                 if (opt_len > 0u && (delim - pl) > opt_len) {
