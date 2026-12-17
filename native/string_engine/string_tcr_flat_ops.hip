@@ -10,6 +10,7 @@
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
 #include "src/tqex_tl_runtime.hpp"
+#include "string_engine/string_unicode_case_lut.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -942,6 +943,144 @@ __global__ void CopySpansByteCoalescedKernel(const uint8_t *__restrict__ src_cha
     }
 }
 
+__global__ void TrimCharsSpanPassKernel(const uint8_t *char_arr, const uint32_t *offsets,
+                                        const uint32_t *lengths, const uint64_t *valid_bits,
+                                        uint64_t row_count, tqex_utf8_case::TrimCharsSpec spec,
+                                        uint8_t trim_left, uint8_t trim_right,
+                                        uint32_t *d_span_beg, uint32_t *d_span_len,
+                                        uint32_t *dst_lengths, unsigned long long *d_total_bytes) {
+    __shared__ uint64_t s_bytes[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    if (blockIdx.x == 0u && tid == 0u) d_span_len[row_count] = 0u;
+
+    uint64_t local_bytes = 0ULL;
+    TQEX_S2_GRID_STRIDE(r, row_count) {
+        uint32_t out_beg = 0u;
+        uint32_t out_len = 0u;
+        if (tqex_tcr_prim::BitmaskRowValid(valid_bits, r)) {
+            uint32_t beg = 0u;
+            uint32_t len = 0u;
+            LoadRowSpan(offsets, lengths, r, beg, len);
+            uint32_t rel = 0u;
+            tqex_utf8_case::ComputeTrimCharsSpan(
+                (len > 0u) ? (char_arr + beg) : nullptr, len, spec, trim_left != 0u,
+                trim_right != 0u, rel, out_len);
+            out_beg = beg + rel;
+            local_bytes += static_cast<uint64_t>(out_len);
+        }
+        d_span_beg[r] = out_beg;
+        d_span_len[r] = out_len;
+        if (dst_lengths != nullptr) dst_lengths[r] = out_len;
+    }
+
+    s_bytes[tid] = local_bytes;
+    __syncthreads();
+    for (uint32_t stride = kBlockThreads >> 1u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) s_bytes[tid] += s_bytes[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0u && s_bytes[0] > 0ULL) {
+        atomicAdd(d_total_bytes, static_cast<unsigned long long>(s_bytes[0]));
+    }
+}
+
+__global__ void LeftRightSpanPassKernel(const uint8_t *char_arr, const uint32_t *offsets,
+                                        const uint32_t *lengths, const uint64_t *valid_bits,
+                                        uint64_t row_count, int64_t count_n, uint8_t is_right,
+                                        uint32_t *d_span_beg, uint32_t *d_span_len,
+                                        uint32_t *dst_lengths, unsigned long long *d_total_bytes) {
+    __shared__ uint64_t s_bytes[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    if (blockIdx.x == 0u && tid == 0u) d_span_len[row_count] = 0u;
+
+    uint64_t local_bytes = 0ULL;
+    TQEX_S2_GRID_STRIDE(r, row_count) {
+        uint32_t out_beg = 0u;
+        uint32_t out_len = 0u;
+        if (tqex_tcr_prim::BitmaskRowValid(valid_bits, r)) {
+            uint32_t beg = 0u;
+            uint32_t len = 0u;
+            LoadRowSpan(offsets, lengths, r, beg, len);
+            uint32_t rel = 0u;
+            tqex_utf8_case::ComputeLeftRightSpanUtf8(
+                (len > 0u) ? (char_arr + beg) : nullptr, len, count_n, is_right != 0u, rel,
+                out_len);
+            out_beg = beg + rel;
+            local_bytes += static_cast<uint64_t>(out_len);
+        }
+        d_span_beg[r] = out_beg;
+        d_span_len[r] = out_len;
+        if (dst_lengths != nullptr) dst_lengths[r] = out_len;
+    }
+
+    s_bytes[tid] = local_bytes;
+    __syncthreads();
+    for (uint32_t stride = kBlockThreads >> 1u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) s_bytes[tid] += s_bytes[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0u && s_bytes[0] > 0ULL) {
+        atomicAdd(d_total_bytes, static_cast<unsigned long long>(s_bytes[0]));
+    }
+}
+
+template <bool ToUpper>
+__global__ void Utf8BmpCasePassKernel(const uint8_t *char_arr, const uint32_t *offsets,
+                                      const uint32_t *lengths, const uint64_t *valid_bits,
+                                      uint64_t row_count, uint32_t *d_span_beg,
+                                      uint32_t *d_span_len, uint32_t *dst_lengths,
+                                      uint32_t *d_unsupported, unsigned long long *d_total_bytes) {
+    __shared__ uint64_t s_bytes[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    if (blockIdx.x == 0u && tid == 0u) d_span_len[row_count] = 0u;
+
+    uint64_t local_bytes = 0ULL;
+    uint32_t local_unsup = 0u;
+    TQEX_S2_GRID_STRIDE(r, row_count) {
+        uint32_t out_beg = 0u;
+        uint32_t out_len = 0u;
+        if (tqex_tcr_prim::BitmaskRowValid(valid_bits, r)) {
+            uint32_t beg = 0u;
+            uint32_t len = 0u;
+            LoadRowSpan(offsets, lengths, r, beg, len);
+            if (len > 0u && !tqex_utf8_case::ValidateUtf8BmpCaseSpan<ToUpper>(char_arr + beg, len)) {
+                local_unsup = 1u;
+            }
+            out_beg = beg;
+            out_len = len;
+            local_bytes += static_cast<uint64_t>(out_len);
+        }
+        d_span_beg[r] = out_beg;
+        d_span_len[r] = out_len;
+        if (dst_lengths != nullptr) dst_lengths[r] = out_len;
+    }
+
+    s_bytes[tid] = local_bytes;
+    __syncthreads();
+    for (uint32_t stride = kBlockThreads >> 1u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) s_bytes[tid] += s_bytes[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0u && s_bytes[0] > 0ULL) {
+        atomicAdd(d_total_bytes, static_cast<unsigned long long>(s_bytes[0]));
+    }
+    if (local_unsup != 0u) atomicOr(d_unsupported, 1u);
+}
+
+template <bool ToUpper>
+__global__ void CopyUtf8BmpCaseRowsKernel(const uint8_t *__restrict__ src_chars,
+                                          const uint32_t *__restrict__ src_span_beg,
+                                          const uint32_t *__restrict__ dst_offsets,
+                                          const uint32_t *__restrict__ d_span_len,
+                                          uint64_t row_count, uint8_t *__restrict__ dst_chars) {
+    TQEX_S2_GRID_STRIDE(r, row_count) {
+        const uint32_t len = d_span_len[r];
+        if (len == 0u) continue;
+        tqex_utf8_case::CopyUtf8BmpCaseSpan<ToUpper>(
+            dst_chars + dst_offsets[r], src_chars + src_span_beg[r], len);
+    }
+}
+
 template <typename OutT>
 __global__ void Hash64Kernel(const uint8_t *char_arr, const uint32_t *offsets,
                              const uint32_t *lengths, const uint64_t *valid_bits,
@@ -1547,12 +1686,31 @@ int32_t DispatchLengthOp(const TqexTcrColumnView *str_col, bool is_utf8, TqexTcr
 }
 
 int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_kind,
+                                 const TqexLikePatternDesc *pattern_or_null,
                                  const TqexStringSliceDesc *slice_or_null,
                                  const TqexDelimitedCaptureSpec *capture_spec,
                                  TqexTcrColumnView *dst_out, int32_t device_id) {
     if (dst_out->dtype != TQEX_TCR_VARCHAR) return TQEX_STRING_ERR_INVALID_ARG;
-    if (op_kind == TQEX_STR_OP_SUBSTRING_UTF8 && slice_or_null == nullptr) {
+    const bool is_trim_chars =
+        (op_kind == TQEX_STR_OP_TRIM_CHARS || op_kind == TQEX_STR_OP_LTRIM_CHARS ||
+         op_kind == TQEX_STR_OP_RTRIM_CHARS);
+    const bool is_left_right =
+        (op_kind == TQEX_STR_OP_LEFT_UTF8 || op_kind == TQEX_STR_OP_RIGHT_UTF8);
+    const bool is_utf8_bmp_case =
+        (op_kind == TQEX_STR_OP_LOWER_UTF8_BMP || op_kind == TQEX_STR_OP_UPPER_UTF8_BMP);
+
+    if ((op_kind == TQEX_STR_OP_SUBSTRING_UTF8 || is_left_right) && slice_or_null == nullptr) {
         return TQEX_STRING_ERR_INVALID_ARG;
+    }
+    tqex_utf8_case::TrimCharsSpec trim_spec{};
+    if (is_trim_chars) {
+        uint32_t off = 0u, len = 0u;
+        const int32_t lrc = ResolveSingleLiteralSpan(pattern_or_null, off, len);
+        if (lrc != TQEX_STRING_OK) return lrc;
+        if (!tqex_utf8_case::PrepareTrimCharsHost(
+                (len > 0u) ? (pattern_or_null->pattern_bytes + off) : nullptr, len, trim_spec)) {
+            return TQEX_STRING_ERR_UNSUPPORTED_OP;
+        }
     }
     TqexDelimitedCaptureSpec eff_spec{};
     if (op_kind == TQEX_STR_OP_HOST_EXTRACT) {
@@ -1596,7 +1754,7 @@ int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_ki
     }
 
     size_t need = 0u;
-    if (!AddAlignedBytes(&need, sizeof(uint32_t)) ||
+    if (!AddAlignedBytes(&need, sizeof(uint32_t) * 2u) ||
         !AddAlignedBytes(&need, sizeof(unsigned long long)) ||
         !AddAlignedCount(&need, static_cast<size_t>(rows), sizeof(uint32_t)) ||
         !AddAlignedCount(&need, scan_count, sizeof(uint32_t)) ||
@@ -1615,17 +1773,20 @@ int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_ki
     if (brc != TQEX_STRING_OK) return brc;
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
-    uint32_t *d_any_null = ba.Alloc<uint32_t>(1u);
+    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
+    uint32_t *d_any_null = d_flags;
+    uint32_t *d_unsupported = d_flags ? (d_flags + 1u) : nullptr;
     auto *d_total_bytes = ba.Alloc<unsigned long long>(1u);
     uint32_t *d_span_beg = ba.Alloc<uint32_t>(static_cast<size_t>(rows));
     uint32_t *d_span_len = ba.Alloc<uint32_t>(scan_count);
     const size_t temp_alloc = AlignUp(temp_scan == 0u ? kScratchAlign : temp_scan);
     void *d_temp = ba.AllocBytes(temp_alloc);
-    if (!d_any_null || !d_total_bytes || !d_span_beg || !d_span_len || !d_temp) {
+    if (!d_flags || !d_total_bytes || !d_span_beg || !d_span_len || !d_temp) {
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
 
-    if (HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream))) {
+    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
+        HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
 
@@ -1635,6 +1796,29 @@ int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_ki
             static_cast<const uint8_t *>(str_col->data), str_col->offsets, str_col->lengths,
             str_col->valid_bits, rows, slice_or_null->start_pos, slice_or_null->slice_len,
             slice_or_null->is_utf8, d_span_beg, d_span_len, dst_out->lengths, d_total_bytes);
+    } else if (is_trim_chars) {
+        TrimCharsSpanPassKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+            static_cast<const uint8_t *>(str_col->data), str_col->offsets, str_col->lengths,
+            str_col->valid_bits, rows, trim_spec,
+            (op_kind != TQEX_STR_OP_RTRIM_CHARS) ? 1u : 0u,
+            (op_kind != TQEX_STR_OP_LTRIM_CHARS) ? 1u : 0u, d_span_beg, d_span_len,
+            dst_out->lengths, d_total_bytes);
+    } else if (is_left_right) {
+        LeftRightSpanPassKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+            static_cast<const uint8_t *>(str_col->data), str_col->offsets, str_col->lengths,
+            str_col->valid_bits, rows, slice_or_null->slice_len,
+            (op_kind == TQEX_STR_OP_RIGHT_UTF8) ? 1u : 0u, d_span_beg, d_span_len,
+            dst_out->lengths, d_total_bytes);
+    } else if (op_kind == TQEX_STR_OP_LOWER_UTF8_BMP) {
+        Utf8BmpCasePassKernel<false><<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+            static_cast<const uint8_t *>(str_col->data), str_col->offsets, str_col->lengths,
+            str_col->valid_bits, rows, d_span_beg, d_span_len, dst_out->lengths, d_unsupported,
+            d_total_bytes);
+    } else if (op_kind == TQEX_STR_OP_UPPER_UTF8_BMP) {
+        Utf8BmpCasePassKernel<true><<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+            static_cast<const uint8_t *>(str_col->data), str_col->offsets, str_col->lengths,
+            str_col->valid_bits, rows, d_span_beg, d_span_len, dst_out->lengths, d_unsupported,
+            d_total_bytes);
     } else {
         HostExtractSpanPassKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
             static_cast<const uint8_t *>(str_col->data), str_col->offsets, str_col->lengths,
@@ -1643,14 +1827,27 @@ int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_ki
     }
     if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
 
-    auto *h_total = reinterpret_cast<unsigned long long *>(sc.h_meta());
-    if (HipFail(hipMemcpyAsync(h_total, d_total_bytes, sizeof(unsigned long long),
+    struct Pass1Meta {
+        unsigned long long total_bytes;
+        uint32_t unsupported;
+        uint32_t _pad;
+    };
+    auto *h_p1 = reinterpret_cast<Pass1Meta *>(sc.h_meta());
+    h_p1->total_bytes = 0ULL;
+    h_p1->unsupported = 0u;
+    if (HipFail(hipMemcpyAsync(&h_p1->total_bytes, d_total_bytes, sizeof(unsigned long long),
                                hipMemcpyDeviceToHost, stream)) ||
+        (is_utf8_bmp_case &&
+         HipFail(hipMemcpyAsync(&h_p1->unsupported, d_unsupported, sizeof(uint32_t),
+                                hipMemcpyDeviceToHost, stream))) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
+    if (is_utf8_bmp_case && h_p1->unsupported != 0u) {
+        return TQEX_STRING_ERR_UNSUPPORTED_OP;
+    }
 
-    const uint64_t total_out_bytes = static_cast<uint64_t>(*h_total);
+    const uint64_t total_out_bytes = static_cast<uint64_t>(h_p1->total_bytes);
     if (total_out_bytes > kMaxU32) {
         dst_out->byte_count = total_out_bytes;
         return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
@@ -1671,11 +1868,21 @@ int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_ki
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
 
-    // Pass 2: Coalesced byte-parallel copy into contiguous dst_out->data.
+    // Pass 2: Coalesced copy (or 1:1 BMP UTF-8 case-folding copy) into contiguous dst_out->data.
     if (total_out_bytes > 0u) {
-        CopySpansByteCoalescedKernel<<<GridBlocksFor(total_out_bytes), kBlockThreads, 0, stream>>>(
-            static_cast<const uint8_t *>(str_col->data), d_span_beg, dst_out->offsets, rows,
-            total_out_bytes, static_cast<uint8_t *>(dst_out->data));
+        if (op_kind == TQEX_STR_OP_LOWER_UTF8_BMP) {
+            CopyUtf8BmpCaseRowsKernel<false><<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+                static_cast<const uint8_t *>(str_col->data), d_span_beg, dst_out->offsets,
+                d_span_len, rows, static_cast<uint8_t *>(dst_out->data));
+        } else if (op_kind == TQEX_STR_OP_UPPER_UTF8_BMP) {
+            CopyUtf8BmpCaseRowsKernel<true><<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+                static_cast<const uint8_t *>(str_col->data), d_span_beg, dst_out->offsets,
+                d_span_len, rows, static_cast<uint8_t *>(dst_out->data));
+        } else {
+            CopySpansByteCoalescedKernel<<<GridBlocksFor(total_out_bytes), kBlockThreads, 0, stream>>>(
+                static_cast<const uint8_t *>(str_col->data), d_span_beg, dst_out->offsets, rows,
+                total_out_bytes, static_cast<uint8_t *>(dst_out->data));
+        }
         if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
 
@@ -1802,8 +2009,15 @@ extern "C" int32_t tqex_string_tcr_flat_eval_v2(const TqexTcrColumnView *str_col
 
     case TQEX_STR_OP_SUBSTRING_UTF8:
     case TQEX_STR_OP_HOST_EXTRACT:
-        return DispatchVarcharTransform(str_col, op_kind, slice_or_null, capture_spec, dst_out,
-                                        device_id);
+    case TQEX_STR_OP_LOWER_UTF8_BMP:
+    case TQEX_STR_OP_UPPER_UTF8_BMP:
+    case TQEX_STR_OP_TRIM_CHARS:
+    case TQEX_STR_OP_LTRIM_CHARS:
+    case TQEX_STR_OP_RTRIM_CHARS:
+    case TQEX_STR_OP_LEFT_UTF8:
+    case TQEX_STR_OP_RIGHT_UTF8:
+        return DispatchVarcharTransform(str_col, op_kind, pattern_or_null, slice_or_null,
+                                        capture_spec, dst_out, device_id);
 
     case TQEX_STR_OP_HASH64:
         return DispatchHash64(str_col, dst_out, device_id);

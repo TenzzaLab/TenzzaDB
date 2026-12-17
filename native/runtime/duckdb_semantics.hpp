@@ -3,6 +3,9 @@
 // Portable across NVIDIA CUDA, AMD ROCm HIP (wave32/wave64), and host C++20/C++23 compilers.
 #pragma once
 
+#include "tqex_tcr_primitives_c_api.h"
+
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -525,6 +528,637 @@ TQEX_SEM_HD inline int64_t ExtractMinuteFromTimestampMicros(int64_t micros) {
     int64_t rem = micros % kMicrosPerHour;
     if (rem < 0) rem += kMicrosPerHour;
     return rem / kMicrosPerMinute;
+}
+
+// ---------------------------------------------------------------------------
+// Extended DuckDB 1.3.0 Temporal, Calendar, Decimal, & Checked TRY_CAST Helpers
+// ---------------------------------------------------------------------------
+
+constexpr int32_t kDateMinYear = -5877641;
+constexpr int32_t kDateMaxYear = 5881580;
+constexpr int32_t kDateMinDays = -2147483646; // -INT32_MAX + 1 (DuckDB min finite DATE)
+constexpr int32_t kDateMaxDays = 2147483646;  //  INT32_MAX - 1 (DuckDB max finite DATE)
+constexpr int64_t kMicrosPerDay = 86400000000LL;
+
+struct CivilDateYMD {
+    int64_t year;
+    int32_t month;
+    int32_t day;
+};
+
+TQEX_SEM_HD inline int64_t FloorDivI64(int64_t a, int64_t b) {
+    int64_t q = a / b;
+    if (a < 0LL && (a % b) != 0LL) --q;
+    return q;
+}
+
+TQEX_SEM_HD inline int64_t FloorModI64(int64_t a, int64_t b) {
+    int64_t r = a % b;
+    if (r < 0LL) r += b;
+    return r;
+}
+
+TQEX_SEM_HD inline bool IsLeapYearGregorian(int64_t y) {
+    return (((y % 4LL) == 0LL) && ((y % 100LL) != 0LL)) || ((y % 400LL) == 0LL);
+}
+
+TQEX_SEM_HD inline int32_t DaysInMonthGregorian(int64_t y, int32_t m) {
+    switch (m) {
+    case 1:
+    case 3:
+    case 5:
+    case 7:
+    case 8:
+    case 10:
+    case 12:
+        return 31;
+    case 4:
+    case 6:
+    case 9:
+    case 11:
+        return 30;
+    case 2:
+        return IsLeapYearGregorian(y) ? 29 : 28;
+    default:
+        return 0;
+    }
+}
+
+TQEX_SEM_HD inline CivilDateYMD CivilFromDays(int64_t days) {
+    const int64_t z = days + 719468LL;
+    const int64_t era = (z >= 0LL ? z : z - 146096LL) / 146097LL;
+    const uint64_t doe = static_cast<uint64_t>(z - era * 146097LL);
+    const uint64_t yoe = (doe - doe / 1460ULL + doe / 36524ULL - doe / 146096ULL) / 365ULL;
+    const int64_t y = static_cast<int64_t>(yoe) + era * 400LL;
+    const uint64_t doy = doe - (365ULL * yoe + yoe / 4ULL - yoe / 100ULL);
+    const uint64_t mp = (5ULL * doy + 2ULL) / 153ULL;
+    const uint64_t d = doy - (153ULL * mp + 2ULL) / 5ULL + 1ULL;
+    const uint64_t m = mp < 10ULL ? (mp + 3ULL) : (mp - 9ULL);
+    return CivilDateYMD{y + (m <= 2ULL ? 1LL : 0LL), static_cast<int32_t>(m),
+                        static_cast<int32_t>(d)};
+}
+
+TQEX_SEM_HD inline int64_t DaysFromCivil(int64_t y, int32_t m, int32_t d) {
+    y -= (m <= 2) ? 1LL : 0LL;
+    const int64_t era = (y >= 0LL ? y : y - 399LL) / 400LL;
+    const uint64_t yoe = static_cast<uint64_t>(y - era * 400LL);
+    const uint64_t mp = static_cast<uint64_t>(m > 2 ? (m - 3) : (m + 9));
+    const uint64_t doy = (153ULL * mp + 2ULL) / 5ULL + static_cast<uint64_t>(d) - 1ULL;
+    const uint64_t doe = yoe * 365ULL + yoe / 4ULL - yoe / 100ULL + doy;
+    return era * 146097LL + static_cast<int64_t>(doe) - 719468LL;
+}
+
+// DuckDB 1.3.0 MAKE_DATE(year, month, day): validates Gregorian calendar and finite DATE bounds.
+TQEX_SEM_HD inline bool MakeDateChecked(int64_t year, int64_t month, int64_t day,
+                                        int32_t &days_out) {
+    if (year < static_cast<int64_t>(kDateMinYear) || year > static_cast<int64_t>(kDateMaxYear)) {
+        days_out = 0;
+        return false;
+    }
+    if (month < 1LL || month > 12LL) {
+        days_out = 0;
+        return false;
+    }
+    const int32_t m = static_cast<int32_t>(month);
+    const int32_t max_d = DaysInMonthGregorian(year, m);
+    if (day < 1LL || day > static_cast<int64_t>(max_d)) {
+        days_out = 0;
+        return false;
+    }
+    const int64_t days = DaysFromCivil(year, m, static_cast<int32_t>(day));
+    if (days < static_cast<int64_t>(kDateMinDays) || days > static_cast<int64_t>(kDateMaxDays)) {
+        days_out = 0;
+        return false;
+    }
+    days_out = static_cast<int32_t>(days);
+    return true;
+}
+
+// DuckDB 1.3.0 EPOCH_MS(bigint_ms) -> TIMESTAMP microseconds with checked finite bounds.
+TQEX_SEM_HD inline bool EpochMsChecked(int64_t ms, int64_t &micros_out) {
+    constexpr int64_t kMaxFiniteMs = INT64_MAX / 1000LL; // 9223372036854775
+    constexpr int64_t kMinFiniteMs = -kMaxFiniteMs;      // -9223372036854775
+    if (ms < kMinFiniteMs || ms > kMaxFiniteMs) {
+        micros_out = 0LL;
+        return false;
+    }
+    micros_out = ms * 1000LL;
+    return true;
+}
+
+// DuckDB 1.3.0 calendar month addition with end-of-month clamping (preserves +/-infinity).
+TQEX_SEM_HD inline bool AddMonthsClampDate(int32_t date_days, int64_t months, int32_t &out_days) {
+    if (date_days == INT32_MAX || date_days == -INT32_MAX || date_days == INT32_MIN) {
+        out_days = date_days;
+        return true;
+    }
+    const CivilDateYMD c = CivilFromDays(static_cast<int64_t>(date_days));
+    int64_t total_m = 0LL;
+    if (!CheckedAddI64(static_cast<int64_t>(c.month - 1), months, total_m)) {
+        out_days = 0;
+        return false;
+    }
+    const int64_t year_delta = FloorDivI64(total_m, 12LL);
+    const int32_t new_month = static_cast<int32_t>(FloorModI64(total_m, 12LL)) + 1;
+    int64_t new_year = 0LL;
+    if (!CheckedAddI64(c.year, year_delta, new_year)) {
+        out_days = 0;
+        return false;
+    }
+    if (new_year < static_cast<int64_t>(kDateMinYear) ||
+        new_year > static_cast<int64_t>(kDateMaxYear)) {
+        out_days = 0;
+        return false;
+    }
+    const int32_t max_d = DaysInMonthGregorian(new_year, new_month);
+    const int32_t new_day = (c.day > max_d) ? max_d : c.day;
+    const int64_t new_days = DaysFromCivil(new_year, new_month, new_day);
+    if (new_days < static_cast<int64_t>(kDateMinDays) ||
+        new_days > static_cast<int64_t>(kDateMaxDays)) {
+        out_days = 0;
+        return false;
+    }
+    out_days = static_cast<int32_t>(new_days);
+    return true;
+}
+
+TQEX_SEM_HD inline bool AddMonthsClampTimestamp(int64_t ts_micros, int64_t months,
+                                                int64_t &out_micros) {
+    if (ts_micros == INT64_MAX || ts_micros == -INT64_MAX || ts_micros == INT64_MIN) {
+        out_micros = ts_micros;
+        return true;
+    }
+    const int64_t days = FloorDivI64(ts_micros, kMicrosPerDay);
+    const int64_t tod = ts_micros - days * kMicrosPerDay;
+    int32_t new_days = 0;
+    if (!AddMonthsClampDate(static_cast<int32_t>(days), months, new_days)) {
+        out_micros = 0LL;
+        return false;
+    }
+    int64_t base_us = 0LL;
+    int64_t total_us = 0LL;
+    if (!CheckedMulI64(static_cast<int64_t>(new_days), kMicrosPerDay, base_us) ||
+        !CheckedAddI64(base_us, tod, total_us) || total_us >= INT64_MAX || total_us <= -INT64_MAX) {
+        out_micros = 0LL;
+        return false;
+    }
+    out_micros = total_us;
+    return true;
+}
+
+TQEX_SEM_HD inline bool AddMonthsClampDateToTimestamp(int32_t date_days, int64_t months,
+                                                      int64_t &out_micros) {
+    if (date_days == INT32_MAX) {
+        out_micros = INT64_MAX;
+        return true;
+    }
+    if (date_days == -INT32_MAX || date_days == INT32_MIN) {
+        out_micros = -INT64_MAX;
+        return true;
+    }
+    int32_t new_days = 0;
+    if (!AddMonthsClampDate(date_days, months, new_days)) {
+        out_micros = 0LL;
+        return false;
+    }
+    int64_t total_us = 0LL;
+    if (!CheckedMulI64(static_cast<int64_t>(new_days), kMicrosPerDay, total_us) ||
+        total_us >= INT64_MAX || total_us <= -INT64_MAX) {
+        out_micros = 0LL;
+        return false;
+    }
+    out_micros = total_us;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Scale-Aware Decimal ROUND (half-away-from-zero) & TRUNC (toward zero)
+// ---------------------------------------------------------------------------
+
+TQEX_SEM_HD inline uint64_t Pow10U64(uint32_t exp) {
+    uint64_t p = 1ULL;
+    for (uint32_t i = 0u; i < exp; ++i) p *= 10ULL;
+    return p;
+}
+
+TQEX_SEM_HD inline void Pow10U128(uint32_t exp, uint64_t &lo_out, uint64_t &hi_out) {
+    SignedI128 acc = MakeI128FromI64(1LL);
+    const SignedI128 ten = MakeI128FromI64(10LL);
+    for (uint32_t i = 0u; i < exp; ++i) {
+        SignedI128 next{0ULL, 0LL};
+        CheckedMulI128(acc, ten, next);
+        acc = next;
+    }
+    lo_out = acc.lo;
+    hi_out = static_cast<uint64_t>(acc.hi);
+}
+
+TQEX_SEM_HD inline int CmpU128(uint64_t a_lo, uint64_t a_hi, uint64_t b_lo, uint64_t b_hi) {
+    if (a_hi != b_hi) return (a_hi < b_hi) ? -1 : 1;
+    if (a_lo != b_lo) return (a_lo < b_lo) ? -1 : 1;
+    return 0;
+}
+
+TQEX_SEM_HD inline void DivModU128(uint64_t n_lo, uint64_t n_hi, uint64_t d_lo, uint64_t d_hi,
+                                   uint64_t &q_lo, uint64_t &q_hi, uint64_t &r_lo, uint64_t &r_hi) {
+    if (n_hi == 0ULL && d_hi == 0ULL) {
+        q_hi = 0ULL;
+        r_hi = 0ULL;
+        q_lo = (d_lo != 0ULL) ? (n_lo / d_lo) : 0ULL;
+        r_lo = (d_lo != 0ULL) ? (n_lo % d_lo) : 0ULL;
+        return;
+    }
+    q_lo = 0ULL;
+    q_hi = 0ULL;
+    r_lo = 0ULL;
+    r_hi = 0ULL;
+    if (d_lo == 0ULL && d_hi == 0ULL) return;
+    for (int bit = 127; bit >= 0; --bit) {
+        r_hi = (r_hi << 1u) | (r_lo >> 63u);
+        r_lo <<= 1u;
+        const uint64_t nbit = (bit >= 64) ? ((n_hi >> static_cast<uint32_t>(bit - 64)) & 1ULL)
+                                          : ((n_lo >> static_cast<uint32_t>(bit)) & 1ULL);
+        r_lo |= nbit;
+        if (CmpU128(r_lo, r_hi, d_lo, d_hi) >= 0) {
+            const uint64_t borrow = (r_lo < d_lo) ? 1ULL : 0ULL;
+            r_lo -= d_lo;
+            r_hi = r_hi - d_hi - borrow;
+            if (bit >= 64) {
+                q_hi |= (1ULL << static_cast<uint32_t>(bit - 64));
+            } else {
+                q_lo |= (1ULL << static_cast<uint32_t>(bit));
+            }
+        }
+    }
+}
+
+TQEX_SEM_HD inline bool DecimalRoundOrTruncI64(int64_t val, uint32_t width, uint32_t in_scale,
+                                               int64_t digits, uint32_t out_scale, bool is_round,
+                                               int64_t &out) {
+    const uint32_t eff_width = (width == 0u || width > 18u) ? 18u : width;
+    if (in_scale > 18u || out_scale > 18u) {
+        out = 0LL;
+        return false;
+    }
+    if (digits < 0LL) {
+        const int64_t int_digits =
+            static_cast<int64_t>(eff_width) - static_cast<int64_t>(in_scale);
+        if (digits <= -int_digits) {
+            out = 0LL;
+            return true;
+        }
+    }
+    const int64_t eff_digits =
+        (digits > static_cast<int64_t>(in_scale)) ? static_cast<int64_t>(in_scale) : digits;
+    const int64_t drop = static_cast<int64_t>(in_scale) - eff_digits;
+    if (drop >= 19LL) {
+        out = 0LL;
+        return true;
+    }
+    int64_t q = val;
+    if (drop > 0LL) {
+        const int64_t div_s = static_cast<int64_t>(Pow10U64(static_cast<uint32_t>(drop)));
+        q = val / div_s;
+        if (is_round) {
+            const int64_t rem = val % div_s;
+            const int64_t half = div_s / 2LL;
+            if (val >= 0LL && rem >= half) {
+                if (!CheckedAddI64(q, 1LL, q)) {
+                    out = 0LL;
+                    return false;
+                }
+            } else if (val < 0LL && rem <= -half) {
+                if (!CheckedSubI64(q, 1LL, q)) {
+                    out = 0LL;
+                    return false;
+                }
+            }
+        }
+    }
+    const int64_t shift = static_cast<int64_t>(out_scale) - eff_digits;
+    if (shift > 0LL) {
+        if (q == 0LL) {
+            out = 0LL;
+            return true;
+        }
+        if (shift > 18LL) {
+            out = 0LL;
+            return false;
+        }
+        const int64_t mul = static_cast<int64_t>(Pow10U64(static_cast<uint32_t>(shift)));
+        if (!CheckedMulI64(q, mul, out)) {
+            out = 0LL;
+            return false;
+        }
+    } else if (shift < 0LL) {
+        if (-shift >= 19LL) {
+            out = 0LL;
+            return true;
+        }
+        const int64_t div2 = static_cast<int64_t>(Pow10U64(static_cast<uint32_t>(-shift)));
+        out = q / div2;
+    } else {
+        out = q;
+    }
+    return true;
+}
+
+TQEX_SEM_HD inline bool DecimalRoundI64(int64_t val, uint32_t width, uint32_t in_scale,
+                                        int64_t digits, uint32_t out_scale, int64_t &out) {
+    return DecimalRoundOrTruncI64(val, width, in_scale, digits, out_scale, true, out);
+}
+
+TQEX_SEM_HD inline bool DecimalTruncI64(int64_t val, uint32_t width, uint32_t in_scale,
+                                        int64_t digits, uint32_t out_scale, int64_t &out) {
+    return DecimalRoundOrTruncI64(val, width, in_scale, digits, out_scale, false, out);
+}
+
+TQEX_SEM_HD inline bool DecimalRoundOrTruncI128(SignedI128 val, uint32_t width, uint32_t in_scale,
+                                                int64_t digits, uint32_t out_scale, bool is_round,
+                                                SignedI128 &out) {
+    const uint32_t eff_width = (width == 0u || width > 38u) ? 38u : width;
+    if (in_scale > 38u || out_scale > 38u) {
+        out = SignedI128{0ULL, 0LL};
+        return false;
+    }
+    if (digits < 0LL) {
+        const int64_t int_digits =
+            static_cast<int64_t>(eff_width) - static_cast<int64_t>(in_scale);
+        if (digits <= -int_digits) {
+            out = SignedI128{0ULL, 0LL};
+            return true;
+        }
+    }
+    const int64_t eff_digits =
+        (digits > static_cast<int64_t>(in_scale)) ? static_cast<int64_t>(in_scale) : digits;
+    const int64_t drop = static_cast<int64_t>(in_scale) - eff_digits;
+    if (drop >= 39LL) {
+        out = SignedI128{0ULL, 0LL};
+        return true;
+    }
+    const bool neg = (val.hi < 0LL);
+    uint64_t mag_lo = val.lo;
+    uint64_t mag_hi = static_cast<uint64_t>(val.hi);
+    if (neg) {
+        mag_lo = ~val.lo + 1ULL;
+        mag_hi = static_cast<uint64_t>(~val.hi) + (mag_lo == 0ULL ? 1ULL : 0ULL);
+    }
+
+    uint64_t q_lo = mag_lo;
+    uint64_t q_hi = mag_hi;
+    if (drop > 0LL) {
+        uint64_t d_lo = 0ULL;
+        uint64_t d_hi = 0ULL;
+        Pow10U128(static_cast<uint32_t>(drop), d_lo, d_hi);
+        uint64_t r_lo = 0ULL;
+        uint64_t r_hi = 0ULL;
+        DivModU128(mag_lo, mag_hi, d_lo, d_hi, q_lo, q_hi, r_lo, r_hi);
+        if (is_round) {
+            const uint64_t half_lo = (d_lo >> 1u) | (d_hi << 63u);
+            const uint64_t half_hi = d_hi >> 1u;
+            if (CmpU128(r_lo, r_hi, half_lo, half_hi) >= 0) {
+                ++q_lo;
+                if (q_lo == 0ULL) ++q_hi;
+            }
+        }
+    }
+
+    SignedI128 q_signed{0ULL, 0LL};
+    if (neg) {
+        if (q_hi > 0x8000000000000000ULL || (q_hi == 0x8000000000000000ULL && q_lo != 0ULL)) {
+            out = SignedI128{0ULL, 0LL};
+            return false;
+        }
+        const uint64_t s_lo = ~q_lo + 1ULL;
+        const uint64_t s_hi = ~q_hi + (s_lo == 0ULL ? 1ULL : 0ULL);
+        q_signed = SignedI128{s_lo, static_cast<int64_t>(s_hi)};
+    } else {
+        if (q_hi >= 0x8000000000000000ULL) {
+            out = SignedI128{0ULL, 0LL};
+            return false;
+        }
+        q_signed = SignedI128{q_lo, static_cast<int64_t>(q_hi)};
+    }
+
+    const int64_t shift = static_cast<int64_t>(out_scale) - eff_digits;
+    if (shift > 0LL) {
+        if (q_signed.lo == 0ULL && q_signed.hi == 0LL) {
+            out = SignedI128{0ULL, 0LL};
+            return true;
+        }
+        if (shift > 38LL) {
+            out = SignedI128{0ULL, 0LL};
+            return false;
+        }
+        uint64_t m_lo = 0ULL;
+        uint64_t m_hi = 0ULL;
+        Pow10U128(static_cast<uint32_t>(shift), m_lo, m_hi);
+        if (!CheckedMulI128(q_signed, SignedI128{m_lo, static_cast<int64_t>(m_hi)}, out)) {
+            out = SignedI128{0ULL, 0LL};
+            return false;
+        }
+    } else if (shift < 0LL) {
+        if (-shift >= 39LL) {
+            out = SignedI128{0ULL, 0LL};
+            return true;
+        }
+        uint64_t d2_lo = 0ULL;
+        uint64_t d2_hi = 0ULL;
+        Pow10U128(static_cast<uint32_t>(-shift), d2_lo, d2_hi);
+        uint64_t q2_lo = 0ULL;
+        uint64_t q2_hi = 0ULL;
+        uint64_t r2_lo = 0ULL;
+        uint64_t r2_hi = 0ULL;
+        DivModU128(q_lo, q_hi, d2_lo, d2_hi, q2_lo, q2_hi, r2_lo, r2_hi);
+        if (neg) {
+            const uint64_t s_lo = ~q2_lo + 1ULL;
+            const uint64_t s_hi = ~q2_hi + (s_lo == 0ULL ? 1ULL : 0ULL);
+            out = SignedI128{s_lo, static_cast<int64_t>(s_hi)};
+        } else {
+            out = SignedI128{q2_lo, static_cast<int64_t>(q2_hi)};
+        }
+    } else {
+        out = q_signed;
+    }
+    return true;
+}
+
+TQEX_SEM_HD inline bool DecimalRoundI128(SignedI128 val, uint32_t width, uint32_t in_scale,
+                                         int64_t digits, uint32_t out_scale, SignedI128 &out) {
+    return DecimalRoundOrTruncI128(val, width, in_scale, digits, out_scale, true, out);
+}
+
+TQEX_SEM_HD inline bool DecimalTruncI128(SignedI128 val, uint32_t width, uint32_t in_scale,
+                                         int64_t digits, uint32_t out_scale, SignedI128 &out) {
+    return DecimalRoundOrTruncI128(val, width, in_scale, digits, out_scale, false, out);
+}
+
+// DuckDB 1.3.0 checked TRY_CAST for 64-bit register numeric/bool/date/timestamp values.
+// Returns true on valid conversion; returns false (caller emits SQL NULL) on overflow / NaN->int
+// / Inf->int / double->float range overflow.
+// `mode_aux`: 0 = standard numeric/bool, 1 = DATE(I32)->TIMESTAMP(I64), 2 = TIMESTAMP(I64)->DATE(I32).
+TQEX_SEM_HD inline bool TryCastNumeric64(uint8_t src_dt, uint8_t dst_dt, uint64_t src_val,
+                                         uint64_t &dst_val, uint8_t mode_aux = 0u) {
+    if (mode_aux == 1u) {
+        const int32_t days = static_cast<int32_t>(static_cast<int64_t>(src_val));
+        if (days == INT32_MAX) {
+            dst_val = static_cast<uint64_t>(INT64_MAX);
+            return true;
+        }
+        if (days == -INT32_MAX || days == INT32_MIN) {
+            dst_val = static_cast<uint64_t>(-INT64_MAX);
+            return true;
+        }
+        int64_t us = 0LL;
+        if (!CheckedMulI64(static_cast<int64_t>(days), kMicrosPerDay, us) || us >= INT64_MAX ||
+            us <= -INT64_MAX) {
+            dst_val = 0ULL;
+            return false;
+        }
+        dst_val = static_cast<uint64_t>(us);
+        return true;
+    }
+    if (mode_aux == 2u) {
+        const int64_t us = static_cast<int64_t>(src_val);
+        const int32_t days = DateTruncDayDays(us);
+        dst_val = static_cast<uint64_t>(static_cast<int64_t>(days));
+        return true;
+    }
+    if (src_dt == dst_dt) {
+        dst_val = src_val;
+        return true;
+    }
+    auto is_signed = [](uint8_t dt) {
+        return dt == TQEX_TCR_I8 || dt == TQEX_TCR_I16 || dt == TQEX_TCR_I32 || dt == TQEX_TCR_I64;
+    };
+    auto is_unsigned = [](uint8_t dt) {
+        return dt == TQEX_TCR_U8 || dt == TQEX_TCR_U16 || dt == TQEX_TCR_U32 || dt == TQEX_TCR_U64;
+    };
+    auto is_float = [](uint8_t dt) { return dt == TQEX_TCR_F32 || dt == TQEX_TCR_F64; };
+    auto signed_min = [](uint8_t dt) -> int64_t {
+        if (dt == TQEX_TCR_I8) return INT8_MIN;
+        if (dt == TQEX_TCR_I16) return INT16_MIN;
+        if (dt == TQEX_TCR_I32) return INT32_MIN;
+        return INT64_MIN;
+    };
+    auto signed_max = [](uint8_t dt) -> int64_t {
+        if (dt == TQEX_TCR_I8) return INT8_MAX;
+        if (dt == TQEX_TCR_I16) return INT16_MAX;
+        if (dt == TQEX_TCR_I32) return INT32_MAX;
+        return INT64_MAX;
+    };
+    auto unsigned_max = [](uint8_t dt) -> uint64_t {
+        if (dt == TQEX_TCR_U8) return UINT8_MAX;
+        if (dt == TQEX_TCR_U16) return UINT16_MAX;
+        if (dt == TQEX_TCR_U32) return UINT32_MAX;
+        return UINT64_MAX;
+    };
+    auto to_double = [&](uint8_t dt, uint64_t v) -> double {
+        if (dt == TQEX_TCR_F64) return BitsToDouble(v);
+        if (dt == TQEX_TCR_F32) return static_cast<double>(BitsToFloat(static_cast<uint32_t>(v)));
+        if (is_signed(dt)) return static_cast<double>(static_cast<int64_t>(v));
+        return static_cast<double>(v);
+    };
+
+    if (dst_dt == TQEX_TCR_BOOL) {
+        if (src_dt == TQEX_TCR_F64) {
+            dst_val = (BitsToDouble(src_val) != 0.0) ? 1ULL : 0ULL;
+        } else if (src_dt == TQEX_TCR_F32) {
+            dst_val = (BitsToFloat(static_cast<uint32_t>(src_val)) != 0.0f) ? 1ULL : 0ULL;
+        } else {
+            dst_val = (src_val != 0ULL) ? 1ULL : 0ULL;
+        }
+        return true;
+    }
+    if (dst_dt == TQEX_TCR_F64) {
+        dst_val = DoubleToBits(to_double(src_dt, src_val));
+        return true;
+    }
+    if (dst_dt == TQEX_TCR_F32) {
+        const double d = to_double(src_dt, src_val);
+        const bool src_finite =
+            (DoubleToBits(d) & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+        const float f = static_cast<float>(d);
+        const bool dst_finite = (FloatToBits(f) & 0x7F800000u) != 0x7F800000u;
+        if (src_finite && !dst_finite) {
+            dst_val = 0ULL;
+            return false;
+        }
+        dst_val = static_cast<uint64_t>(FloatToBits(f));
+        return true;
+    }
+    if (is_float(src_dt)) {
+        const double d = to_double(src_dt, src_val);
+        if ((DoubleToBits(d) & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL) {
+            dst_val = 0ULL;
+            return false;
+        }
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        const double r = rint(d);
+#else
+        const double r = std::nearbyint(d);
+#endif
+        if (is_signed(dst_dt)) {
+            if (dst_dt == TQEX_TCR_I64) {
+                if (d < -9223372036854775808.0 || d >= 9223372036854775808.0 ||
+                    r < -9223372036854775808.0 || r >= 9223372036854775808.0) {
+                    dst_val = 0ULL;
+                    return false;
+                }
+            } else {
+                const double lo_d = static_cast<double>(signed_min(dst_dt));
+                const double hi_d = static_cast<double>(signed_max(dst_dt));
+                if (d < lo_d || r < lo_d || r > hi_d) {
+                    dst_val = 0ULL;
+                    return false;
+                }
+            }
+            dst_val = static_cast<uint64_t>(static_cast<int64_t>(r));
+            return true;
+        }
+        if (is_unsigned(dst_dt)) {
+            if (d < 0.0 || r < 0.0 || r >= 18446744073709551616.0 ||
+                static_cast<uint64_t>(r) > unsigned_max(dst_dt)) {
+                dst_val = 0ULL;
+                return false;
+            }
+            dst_val = static_cast<uint64_t>(r);
+            return true;
+        }
+        dst_val = 0ULL;
+        return false;
+    }
+    const bool src_signed = is_signed(src_dt);
+    if (is_signed(dst_dt)) {
+        const int64_t lo = signed_min(dst_dt);
+        const int64_t hi = signed_max(dst_dt);
+        if (src_signed) {
+            const int64_t sv = static_cast<int64_t>(src_val);
+            if (sv < lo || sv > hi) {
+                dst_val = 0ULL;
+                return false;
+            }
+            dst_val = static_cast<uint64_t>(sv);
+            return true;
+        }
+        if (src_val > static_cast<uint64_t>(hi)) {
+            dst_val = 0ULL;
+            return false;
+        }
+        dst_val = src_val;
+        return true;
+    }
+    if (is_unsigned(dst_dt)) {
+        if ((src_signed && static_cast<int64_t>(src_val) < 0LL) ||
+            src_val > unsigned_max(dst_dt)) {
+            dst_val = 0ULL;
+            return false;
+        }
+        dst_val = src_val;
+        return true;
+    }
+    dst_val = 0ULL;
+    return false;
 }
 
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)

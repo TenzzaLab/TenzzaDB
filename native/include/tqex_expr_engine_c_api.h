@@ -32,6 +32,7 @@ typedef enum TqexExprStatus {
     TQEX_EXPR_OVERFLOW_OUT_OF_RANGE = -5,
     TQEX_EXPR_ERR_PROGRAM_TOO_LARGE = -6,
     TQEX_EXPR_ERR_NON_BINARY_COLLATION = -7,
+    TQEX_EXPR_ERR_BUFFER_TOO_SMALL = -8,
 } TqexExprStatus;
 
 typedef enum TqexExprVariantHint {
@@ -125,6 +126,17 @@ typedef enum TqexExprOp {
     /* Null-safe comparisons (always non-null BOOL output). */
     TQEX_EOP_IS_DISTINCT_FROM = 74,
     TQEX_EOP_IS_NOT_DISTINCT_FROM = 75,
+    /* Checked-to-NULL TRY_CAST, SQL boolean tests, temporal & scale-aware decimal ops. */
+    TQEX_EOP_TRY_CAST = 76,
+    TQEX_EOP_IS_TRUE = 77,
+    TQEX_EOP_IS_FALSE = 78,
+    TQEX_EOP_IS_NOT_TRUE = 79,
+    TQEX_EOP_IS_NOT_FALSE = 80,
+    TQEX_EOP_EPOCH_MS = 81,
+    TQEX_EOP_MAKE_DATE = 82,
+    TQEX_EOP_ADD_MONTHS_INTERVAL = 83,
+    TQEX_EOP_DECIMAL_ROUND = 84,
+    TQEX_EOP_DECIMAL_TRUNC = 85,
 } TqexExprOp;
 
 /* Compact 24-byte register-based instruction (64 * 24 = 1,536 bytes). */
@@ -236,6 +248,69 @@ int32_t tqex_expr_eval_microtile_v1(const TqexExprProgramDesc *program,
                                     uint32_t num_string_preds,
                                     TqexTcrColumnView *dst_out,
                                     int32_t device_id);
+
+/* Logical target kind for `tqex_expr_eval_try_cast_varchar_v1`.
+ * Values 0..10 match `TqexTcrDType` 0..10 identically; 11..13 disambiguate
+ * DATE (I32), TIMESTAMP (I64), and DECIMAL64 (I16/I32/I64 with width & scale). */
+typedef enum TqexTryCastTargetKind {
+    TQEX_TRYCAST_I8 = 0,
+    TQEX_TRYCAST_I16 = 1,
+    TQEX_TRYCAST_I32 = 2,
+    TQEX_TRYCAST_I64 = 3,
+    TQEX_TRYCAST_U8 = 4,
+    TQEX_TRYCAST_U16 = 5,
+    TQEX_TRYCAST_U32 = 6,
+    TQEX_TRYCAST_U64 = 7,
+    TQEX_TRYCAST_F32 = 8,
+    TQEX_TRYCAST_F64 = 9,
+    TQEX_TRYCAST_BOOL = 10,
+    TQEX_TRYCAST_DATE = 11,
+    TQEX_TRYCAST_TIMESTAMP = 12,
+    TQEX_TRYCAST_DECIMAL64 = 13,
+} TqexTryCastTargetKind;
+
+/* Large-list `col [NOT] IN (list_col)` with exact SQL 3-valued NULL semantics and
+ * DuckDB 1.3.0 total-order float equality (NaN == NaN, -0.0 == +0.0).
+ * - `col`: FLAT, FIXED_COMP_REF, VARCHAR_NATIVE_REF, or VARCHAR_DICT_REF input column.
+ * - `list_col`: FLAT device column of list elements with matching `TqexTcrDType`
+ *   (may be unsorted, contain duplicates, or contain NULLs; NULL or 0 rows = empty list).
+ * - `list_has_null`: non-zero if SQL list contains a NULL literal (OR'd with any NULL in `list_col`).
+ * - `is_not_in`: 0 for `IN`, non-zero for `NOT IN`.
+ * - `dst_out`: preallocated FLAT `TQEX_TCR_BOOL` output column (`row_count == col->row_count`). */
+int32_t tqex_expr_eval_in_list_v1(const TqexTcrColumnView *col,
+                                  const TqexTcrColumnView *list_col,
+                                  uint8_t list_has_null,
+                                  uint8_t is_not_in,
+                                  TqexTcrColumnView *dst_out,
+                                  int32_t device_id);
+
+/* 2-pass GPU byte-synthesizing `STRFTIME(DATE | TIMESTAMP, fmt_utf8)` -> FLAT `TQEX_TCR_VARCHAR`.
+ * - `temporal_col`: FLAT or FIXED_COMP_REF DATE (`I32` days) or TIMESTAMP (`I64` micros).
+ * - `fmt_utf8`, `fmt_len`: UTF-8 format string (max 256 bytes). Supports %Y, %m, %d, %H, %M, %S,
+ *   %j, %w, %u, %V, %a, %A, %b, %B, %%, and arbitrary UTF-8 literals. Fails closed with
+ *   `TQEX_EXPR_ERR_UNSUPPORTED` on any unsupported specifier or trailing bare '%'.
+ * - `dst_out`: FLAT `TQEX_TCR_VARCHAR` output with caller-allocated `offsets` (`uint32_t[N+1]`),
+ *   optional `lengths`/`valid_bits`, and `data` buffer of capacity `dst_out->byte_count`. If the
+ *   required total byte count exceeds `dst_out->byte_count` (or `data == NULL` when > 0 bytes),
+ *   writes required bytes into `dst_out->byte_count` and returns `TQEX_EXPR_ERR_BUFFER_TOO_SMALL`. */
+int32_t tqex_expr_eval_strftime_v1(const TqexTcrColumnView *temporal_col,
+                                   const char *fmt_utf8,
+                                   uint32_t fmt_len,
+                                   TqexTcrColumnView *dst_out,
+                                   int32_t device_id);
+
+/* GPU `TRY_CAST(varchar_col AS dst_dtype)` with DuckDB 1.3.0 parsing semantics.
+ * Invalid syntax or range overflow yields SQL NULL (never raises overflow error).
+ * - `str_col`: FLAT, VARCHAR_NATIVE_REF (LocalDict/FSST/Uncomp/Flat), or VARCHAR_DICT_REF.
+ * - `dst_dtype`: `TqexTryCastTargetKind` (0..10 match `TqexTcrDType`, 11=DATE, 12=TIMESTAMP,
+ *   13=DECIMAL64 using `decimal_width` in [1..18] and `decimal_scale` in [0..decimal_width]).
+ * - `dst_out`: preallocated FLAT output column matching target physical dtype (`row_count == N`). */
+int32_t tqex_expr_eval_try_cast_varchar_v1(const TqexTcrColumnView *str_col,
+                                           int32_t dst_dtype,
+                                           int32_t decimal_width,
+                                           int32_t decimal_scale,
+                                           TqexTcrColumnView *dst_out,
+                                           int32_t device_id);
 
 #ifdef __cplusplus
 }

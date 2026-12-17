@@ -12,6 +12,7 @@ add_executable(
   tqex_expr_program_lowerer_test
   test/expr_program_lowerer_test.cpp
   src/planner/expr_program_lowerer.cpp
+  src/planner/expr_program_lowerer_ext.cpp
   src/runtime/string_expr_variants.cpp
   src/runtime/kernel_registry.cpp
   src/runtime/kernel_selector.cpp)

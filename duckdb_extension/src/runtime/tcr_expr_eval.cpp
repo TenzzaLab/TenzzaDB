@@ -6,6 +6,7 @@
 // Strict -std=c++11.
 
 #include "runtime/tcr_expr_eval.hpp"
+#include "runtime/tcr_expr_eval_ext.hpp"
 
 #include "planner/fragment_tpch_ops.hpp"
 
@@ -15,6 +16,7 @@
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/hugeint.hpp"
+#include "duckdb/common/types/interval.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -244,7 +246,7 @@ bool RequiresRecursiveGpuEval(const Expression &expr) {
     switch (expr.GetExpressionClass()) {
     case ExpressionClass::BOUND_CAST: {
         const BoundCastExpression &ce = expr.Cast<BoundCastExpression>();
-        if (ce.try_cast || !ce.child) {
+        if (!ce.child) {
             return true;
         }
         const LogicalType &src = ce.child->return_type;
@@ -253,6 +255,34 @@ bool RequiresRecursiveGpuEval(const Expression &expr) {
             return true;
         }
         if (src.id() == LogicalTypeId::VARCHAR || dst.id() == LogicalTypeId::VARCHAR) {
+            return true;
+        }
+        if (ce.try_cast) {
+            // Pure numeric/bool and DATE<->TIMESTAMP TRY_CAST fuse directly into E3/E4
+            // via TQEX_EOP_TRY_CAST (opcode 76).
+            if (src.id() == LogicalTypeId::DECIMAL || dst.id() == LogicalTypeId::DECIMAL ||
+                src.id() == LogicalTypeId::HUGEINT || dst.id() == LogicalTypeId::HUGEINT) {
+                return true;
+            }
+            const bool src_date = (src.id() == LogicalTypeId::DATE);
+            const bool dst_date = (dst.id() == LogicalTypeId::DATE);
+            const bool src_ts = (src.id() == LogicalTypeId::TIMESTAMP);
+            const bool dst_ts = (dst.id() == LogicalTypeId::TIMESTAMP);
+            if (src_date || dst_date || src_ts || dst_ts) {
+                if ((src_date && dst_ts) || (src_ts && dst_date) ||
+                    (src_date && dst_date) || (src_ts && dst_ts)) {
+                    return RequiresRecursiveGpuEval(*ce.child);
+                }
+                return true;
+            }
+            TqexTcrDType sdt = TQEX_TCR_I64, ddt = TQEX_TCR_I64;
+            uint8_t sw = 0u, ss = 0u, dw = 0u, ds = 0u;
+            if (ExprProgramLowerer::TryMapLogicalTypeToTcrDType(src, sdt, sw, ss) &&
+                ExprProgramLowerer::TryMapLogicalTypeToTcrDType(dst, ddt, dw, ds) &&
+                sdt != TQEX_TCR_I128 && ddt != TQEX_TCR_I128 &&
+                sdt != TQEX_TCR_VARCHAR && ddt != TQEX_TCR_VARCHAR) {
+                return RequiresRecursiveGpuEval(*ce.child);
+            }
             return true;
         }
         const bool src_dec = (src.id() == LogicalTypeId::DECIMAL);
@@ -285,8 +315,12 @@ bool RequiresRecursiveGpuEval(const Expression &expr) {
         const std::string lname = StringUtil::Lower(fn.function.name);
         if (lname == "substring" || lname == "substr" || lname == "left" || lname == "right" ||
             lname == "lower" || lname == "lcase" || lname == "upper" || lname == "ucase" ||
-            lname == "trim" || lname == "ltrim" || lname == "rtrim" || lname == "strpos" ||
-            lname == "instr" || lname == "position" ||
+            lname == "trim" || lname == "btrim" || lname == "ltrim" || lname == "rtrim" ||
+            lname == "strpos" || lname == "instr" || lname == "position" ||
+            lname == "strftime" || lname == "concat" || lname == "||" || lname == "concat_ws" ||
+            lname == "replace" || lname == "split_part" ||
+            lname == "regexp_matches" || lname == "regexp_full_match" ||
+            lname == "regexp_extract" ||
             lname == "__internal_compress_string_utinyint" ||
             lname == "__internal_compress_string_usmallint" ||
             lname == "__internal_compress_string_uinteger" ||
@@ -333,7 +367,26 @@ bool RequiresRecursiveGpuEval(const Expression &expr) {
         const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
         if (cmp.GetExpressionType() == ExpressionType::COMPARE_DISTINCT_FROM ||
             cmp.GetExpressionType() == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
-            return true;
+            // Fixed-width/BOOL/I128 IS [NOT] DISTINCT FROM and IS [NOT] TRUE/FALSE fuse directly
+            // into E3/E4 (opcodes 74, 75, 77..80); route VARCHAR, SQLNULL, or mismatched types
+            // through recursive GPU eval.
+            if (!cmp.left || !cmp.right ||
+                cmp.left->return_type.id() == LogicalTypeId::VARCHAR ||
+                cmp.right->return_type.id() == LogicalTypeId::VARCHAR ||
+                cmp.left->return_type.id() == LogicalTypeId::SQLNULL ||
+                cmp.right->return_type.id() == LogicalTypeId::SQLNULL) {
+                return true;
+            }
+            TqexTcrDType ldt = TQEX_TCR_I64, rdt = TQEX_TCR_I64;
+            uint8_t lw = 0u, ls = 0u, rw = 0u, rs = 0u;
+            if (!ExprProgramLowerer::TryMapLogicalTypeToTcrDType(cmp.left->return_type, ldt, lw,
+                                                                 ls) ||
+                !ExprProgramLowerer::TryMapLogicalTypeToTcrDType(cmp.right->return_type, rdt, rw,
+                                                                 rs) ||
+                ldt != rdt ||
+                (cmp.left->return_type.id() == LogicalTypeId::DECIMAL && ls != rs)) {
+                return true;
+            }
         }
         return (cmp.left && RequiresRecursiveGpuEval(*cmp.left)) ||
                (cmp.right && RequiresRecursiveGpuEval(*cmp.right));
@@ -349,6 +402,10 @@ bool RequiresRecursiveGpuEval(const Expression &expr) {
     }
     case ExpressionClass::BOUND_OPERATOR: {
         const BoundOperatorExpression &op = expr.Cast<BoundOperatorExpression>();
+        if (op.GetExpressionType() == ExpressionType::OPERATOR_COALESCE &&
+            IsSplitPartCoalescePattern(op)) {
+            return true;
+        }
         if (op.GetExpressionType() == ExpressionType::COMPARE_IN ||
             op.GetExpressionType() == ExpressionType::COMPARE_NOT_IN) {
             // Allow small non-VARCHAR IN / NOT IN (<= 8 RHS items of matching TCR dtype)
@@ -1291,27 +1348,29 @@ TcrDeviceColumn EvaluateFunctionRecursiveOnGpu(TcrExecRuntimeState &state,
             if (n_null) {
                 return MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
             }
-            if (n_val >= 0LL) {
-                TcrDeviceColumn hay = EvaluateExprOnGpu(state, input, *fn.children[0], site);
-                LoweredStringOp sop;
-                sop.op_kind = TQEX_STR_OP_SUBSTRING_UTF8;
-                sop.has_slice_desc = true;
-                sop.slice_desc.is_utf8 = 1u;
-                sop.slice_desc.collation_is_non_binary = 0u;
-                if (lname == "left") {
-                    sop.slice_desc.start_pos = 1LL;
-                    sop.slice_desc.slice_len = n_val;
-                } else if (n_val == 0LL) {
-                    sop.slice_desc.start_pos = 1LL;
-                    sop.slice_desc.slice_len = 0LL;
-                } else {
-                    sop.slice_desc.start_pos = -n_val;
-                    sop.slice_desc.slice_len = n_val;
-                }
-                TcrDeviceColumn res = EvaluateStringOpOnGpu(state, sop, hay);
+            TcrDeviceColumn hay = EvaluateExprOnGpu(state, input, *fn.children[0], site);
+            TqexStringSliceDesc slice_desc;
+            std::memset(&slice_desc, 0, sizeof(slice_desc));
+            slice_desc.start_pos = 0LL;
+            slice_desc.slice_len = n_val;
+            slice_desc.is_utf8 = 1u;
+            slice_desc.collation_is_non_binary = 0u;
+            const int32_t op_code =
+                (lname == "left") ? TQEX_STR_OP_LEFT_UTF8 : TQEX_STR_OP_RIGHT_UTF8;
+            TcrDeviceColumn res;
+            if (TryEvalExtendedStringTransformOnGpu(state, op_code, lname.c_str(), hay, nullptr,
+                                                 &slice_desc, fn.return_type, res)) {
                 res.logical_type = fn.return_type;
                 return res;
             }
+            TcrDeviceColumn n_col = EvaluateExprOnGpu(state, input, *fn.children[1], site);
+            std::vector<const TcrDeviceColumn *> ptrs;
+            ptrs.push_back(&hay);
+            ptrs.push_back(&n_col);
+            std::vector<LogicalType> types;
+            types.push_back(fn.children[0]->return_type);
+            types.push_back(fn.children[1]->return_type);
+            return EvaluateLeafNodeViaDuckDB(state, fn, ptrs, types);
         }
     }
 
@@ -1321,11 +1380,12 @@ TcrDeviceColumn EvaluateFunctionRecursiveOnGpu(TcrExecRuntimeState &state,
         CheckNonBinaryCollationInTypeOrThrow(fn.children[0]->return_type);
         CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
         TcrDeviceColumn hay = EvaluateExprOnGpu(state, input, *fn.children[0], site);
-        const int32_t op_code =
-            (lname == "lower" || lname == "lcase") ? kStrOpLowerAscii : kStrOpUpperAscii;
+        const int32_t op_code = (lname == "lower" || lname == "lcase")
+                                    ? TQEX_STR_OP_LOWER_UTF8_BMP
+                                    : TQEX_STR_OP_UPPER_UTF8_BMP;
         TcrDeviceColumn res;
-        if (TryEvaluateExtendedStringOpOnGpu(state, op_code, hay, nullptr, fn.return_type,
-                                             TQEX_TCR_VARCHAR, res)) {
+        if (TryEvalExtendedStringTransformOnGpu(state, op_code, lname.c_str(), hay, nullptr, nullptr,
+                                             fn.return_type, res)) {
             res.logical_type = fn.return_type;
             return res;
         }
@@ -1334,13 +1394,13 @@ TcrDeviceColumn EvaluateFunctionRecursiveOnGpu(TcrExecRuntimeState &state,
         return EvaluateLeafNodeViaDuckDB(state, fn, ptrs, types);
     }
 
-    if ((lname == "trim" || lname == "ltrim" || lname == "rtrim") && fn.children.size() == 1 &&
-        fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+    if ((lname == "trim" || lname == "btrim" || lname == "ltrim" || lname == "rtrim") &&
+        fn.children.size() == 1 && fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
         fn.return_type.id() == LogicalTypeId::VARCHAR) {
         CheckNonBinaryCollationInTypeOrThrow(fn.children[0]->return_type);
         CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
         TcrDeviceColumn hay = EvaluateExprOnGpu(state, input, *fn.children[0], site);
-        const int32_t op_code = (lname == "trim")
+        const int32_t op_code = (lname == "trim" || lname == "btrim")
                                     ? kStrOpTrimWs
                                     : ((lname == "ltrim") ? kStrOpLtrimWs : kStrOpRtrimWs);
         TcrDeviceColumn res;
@@ -1352,6 +1412,85 @@ TcrDeviceColumn EvaluateFunctionRecursiveOnGpu(TcrExecRuntimeState &state,
         std::vector<const TcrDeviceColumn *> ptrs(1u, &hay);
         std::vector<LogicalType> types(1u, fn.children[0]->return_type);
         return EvaluateLeafNodeViaDuckDB(state, fn, ptrs, types);
+    }
+
+    if ((lname == "trim" || lname == "btrim" || lname == "ltrim" || lname == "rtrim") &&
+        fn.children.size() == 2 && fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+        fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
+        fn.return_type.id() == LogicalTypeId::VARCHAR) {
+        CheckNonBinaryCollationInTypeOrThrow(fn.children[0]->return_type);
+        CheckNonBinaryCollationInTypeOrThrow(fn.children[1]->return_type);
+        CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
+        bool c_null = false;
+        std::string chars;
+        if (TryExtractConstString(*fn.children[1], c_null, chars)) {
+            if (c_null) {
+                return MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+            }
+            TcrDeviceColumn hay = EvaluateExprOnGpu(state, input, *fn.children[0], site);
+            TqexLikePatternDesc pat_desc;
+            std::memset(&pat_desc, 0, sizeof(pat_desc));
+            pat_desc.pattern_bytes =
+                chars.empty() ? nullptr : reinterpret_cast<const uint8_t *>(chars.data());
+            pat_desc.total_pattern_bytes = static_cast<uint32_t>(chars.size());
+            pat_desc.num_segments = chars.empty() ? 0u : 1u;
+            pat_desc.seg_offsets[0] = 0u;
+            pat_desc.seg_lengths[0] = static_cast<uint32_t>(chars.size());
+            pat_desc.collation_is_non_binary = 0u;
+            const int32_t op_code = (lname == "trim" || lname == "btrim")
+                                        ? TQEX_STR_OP_TRIM_CHARS
+                                        : ((lname == "ltrim") ? TQEX_STR_OP_LTRIM_CHARS
+                                                              : TQEX_STR_OP_RTRIM_CHARS);
+            TcrDeviceColumn res;
+            if (TryEvalExtendedStringTransformOnGpu(state, op_code, lname.c_str(), hay, &pat_desc,
+                                                 nullptr, fn.return_type, res)) {
+                res.logical_type = fn.return_type;
+                return res;
+            }
+            TcrDeviceColumn chars_col = EvaluateExprOnGpu(state, input, *fn.children[1], site);
+            std::vector<const TcrDeviceColumn *> ptrs;
+            ptrs.push_back(&hay);
+            ptrs.push_back(&chars_col);
+            std::vector<LogicalType> types;
+            types.push_back(fn.children[0]->return_type);
+            types.push_back(fn.children[1]->return_type);
+            return EvaluateLeafNodeViaDuckDB(state, fn, ptrs, types);
+        }
+    }
+
+    if (lname == "strftime" && fn.children.size() == 2) {
+        TcrDeviceColumn res;
+        if (TryEvalStrftimeOnGpu(state, input, fn, site, res)) {
+            return res;
+        }
+    }
+
+    if (lname == "concat" || lname == "||" || lname == "concat_ws") {
+        TcrDeviceColumn res;
+        if (TryEvalStringConcatOnGpu(state, input, fn, site, res)) {
+            return res;
+        }
+    }
+
+    if (lname == "replace" && fn.children.size() == 3) {
+        TcrDeviceColumn res;
+        if (TryEvalStringReplaceOnGpu(state, input, fn, site, res)) {
+            return res;
+        }
+    }
+
+    if (lname == "split_part" && fn.children.size() == 3) {
+        TcrDeviceColumn res;
+        if (TryEvalSplitPartFuncOnGpu(state, input, fn, site, res)) {
+            return res;
+        }
+    }
+
+    if (lname == "regexp_matches" || lname == "regexp_full_match" || lname == "regexp_extract") {
+        TcrDeviceColumn res;
+        if (TryEvalStringRegexpOnGpu(state, input, fn, site, res)) {
+            return res;
+        }
     }
 
     if ((lname == "strpos" || lname == "instr" || lname == "position") &&
@@ -1612,6 +1751,159 @@ TcrDeviceColumn EvaluateFunctionRecursiveOnGpu(TcrExecRuntimeState &state,
         }
     }
 
+    // 2b. Extended temporal (epoch_ms, make_date, DATE/TIMESTAMP +/- const INTERVAL) and
+    // DECIMAL round/trunc when a child expression forced recursive GPU evaluation.
+    if (lname == "epoch_ms" && fn.children.size() == 1 && fn.children[0] &&
+        fn.return_type.id() == LogicalTypeId::TIMESTAMP) {
+        TcrDeviceColumn child = EvaluateExprOnGpu(state, input, *fn.children[0], site);
+        if (child.dtype >= TQEX_TCR_I8 && child.dtype <= TQEX_TCR_U64) {
+            return EvalUnaryVmOp(state, TQEX_EOP_EPOCH_MS, child, fn.return_type, TQEX_TCR_I64,
+                                 TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+        }
+    }
+    if (lname == "make_date" && fn.children.size() == 3 && fn.children[0] && fn.children[1] &&
+        fn.children[2] && fn.return_type.id() == LogicalTypeId::DATE) {
+        TcrDeviceColumn y = EvaluateExprOnGpu(state, input, *fn.children[0], site);
+        TcrDeviceColumn m = EvaluateExprOnGpu(state, input, *fn.children[1], site);
+        TcrDeviceColumn d = EvaluateExprOnGpu(state, input, *fn.children[2], site);
+        if (y.dtype >= TQEX_TCR_I8 && y.dtype <= TQEX_TCR_U64 &&
+            m.dtype >= TQEX_TCR_I8 && m.dtype <= TQEX_TCR_U64 &&
+            d.dtype >= TQEX_TCR_I8 && d.dtype <= TQEX_TCR_U64) {
+            TqexExprProgramDesc md_prog;
+            std::memset(&md_prog, 0, sizeof(md_prog));
+            md_prog.num_instructions = 4u;
+            md_prog.output_reg = 3u;
+            md_prog.output_dtype = TQEX_TCR_I32;
+            md_prog.num_inputs = 3u;
+            md_prog.max_live_regs = 4u;
+            SetInstr(md_prog.instructions[0], TQEX_EOP_COLUMN, 0, 0, 0, 0,
+                     static_cast<uint8_t>(y.dtype));
+            SetInstr(md_prog.instructions[1], TQEX_EOP_COLUMN, 1, 1, 0, 0,
+                     static_cast<uint8_t>(m.dtype));
+            SetInstr(md_prog.instructions[2], TQEX_EOP_COLUMN, 2, 2, 0, 0,
+                     static_cast<uint8_t>(d.dtype));
+            SetInstr(md_prog.instructions[3], TQEX_EOP_MAKE_DATE, 3, 0, 1, 2, TQEX_TCR_I32,
+                     TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+            std::vector<const TcrDeviceColumn *> ins;
+            ins.push_back(&y);
+            ins.push_back(&m);
+            ins.push_back(&d);
+            return RunCompiledProgramOnGpu(state, md_prog, ins, fn.return_type);
+        }
+    }
+    if ((lname == "+" || lname == "-") && fn.children.size() == 2 && fn.children[0] &&
+        fn.children[1] &&
+        (fn.return_type.id() == LogicalTypeId::DATE ||
+         fn.return_type.id() == LogicalTypeId::TIMESTAMP)) {
+        const LogicalTypeId l_id = fn.children[0]->return_type.id();
+        const LogicalTypeId r_id = fn.children[1]->return_type.id();
+        const Expression *t_expr = nullptr;
+        const Expression *iv_expr = nullptr;
+        if ((l_id == LogicalTypeId::DATE || l_id == LogicalTypeId::TIMESTAMP) &&
+            r_id == LogicalTypeId::INTERVAL) {
+            t_expr = fn.children[0].get();
+            iv_expr = fn.children[1].get();
+        } else if (lname == "+" && l_id == LogicalTypeId::INTERVAL &&
+                   (r_id == LogicalTypeId::DATE || r_id == LogicalTypeId::TIMESTAMP)) {
+            t_expr = fn.children[1].get();
+            iv_expr = fn.children[0].get();
+        }
+        if (t_expr != nullptr && iv_expr != nullptr && IsSupportedConstantIntervalExpr(*iv_expr)) {
+            Value iv_val;
+            if (ExpressionExecutor::TryEvaluateScalar(state.exec_ctx.client, *iv_expr, iv_val)) {
+                if (iv_val.IsNull()) {
+                    return MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+                }
+                const interval_t iv = IntervalValue::Get(iv_val);
+                TcrDeviceColumn tcol = EvaluateExprOnGpu(state, input, *t_expr, site);
+                const TqexTcrDType out_tdt =
+                    (fn.return_type.id() == LogicalTypeId::DATE) ? TQEX_TCR_I32 : TQEX_TCR_I64;
+                const TqexExprOp aop = (lname == "+") ? TQEX_EOP_ADD : TQEX_EOP_SUBTRACT;
+                const int64_t eff_months = (lname == "+") ? static_cast<int64_t>(iv.months)
+                                                          : -static_cast<int64_t>(iv.months);
+                if (eff_months != 0LL) {
+                    TqexExprProgramDesc mp;
+                    std::memset(&mp, 0, sizeof(mp));
+                    mp.num_instructions = 2u;
+                    mp.output_reg = 1u;
+                    mp.output_dtype = static_cast<uint8_t>(out_tdt);
+                    mp.num_inputs = 1u;
+                    mp.max_live_regs = 2u;
+                    SetInstr(mp.instructions[0], TQEX_EOP_COLUMN, 0, 0, 0, 0,
+                             static_cast<uint8_t>(tcol.dtype));
+                    SetInstr(mp.instructions[1], TQEX_EOP_ADD_MONTHS_INTERVAL, 1, 0, 0xFFu, 0,
+                             static_cast<uint8_t>(out_tdt), TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW,
+                             0u, eff_months, 0ULL);
+                    std::vector<const TcrDeviceColumn *> ins(1u, &tcol);
+                    tcol = RunCompiledProgramOnGpu(state, mp, ins, fn.return_type);
+                } else if (tcol.dtype != out_tdt) {
+                    tcol = CastColumnOnGpu(state, tcol, fn.return_type);
+                }
+                if (out_tdt == TQEX_TCR_I32 && iv.days != 0) {
+                    TcrDeviceColumn dcol = MakeConstantColumnOnGpu(
+                        Value::INTEGER(iv.days), LogicalType::INTEGER, tcol.row_count,
+                        state.device_id);
+                    tcol = EvalBinaryVmOp(state, aop, tcol, dcol, fn.return_type, TQEX_TCR_I32,
+                                          TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+                } else if (out_tdt == TQEX_TCR_I64 && (iv.days != 0 || iv.micros != 0LL)) {
+                    const int64_t total_us =
+                        static_cast<int64_t>(iv.days) * Interval::MICROS_PER_DAY + iv.micros;
+                    TcrDeviceColumn us_col = MakeConstantColumnOnGpu(
+                        Value::BIGINT(total_us), LogicalType::BIGINT, tcol.row_count,
+                        state.device_id);
+                    tcol = EvalBinaryVmOp(state, aop, tcol, us_col, fn.return_type, TQEX_TCR_I64,
+                                          TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+                }
+                tcol.logical_type = fn.return_type;
+                return tcol;
+            }
+        }
+    }
+    if ((lname == "round" || lname == "trunc") &&
+        (fn.children.size() == 1 || fn.children.size() == 2) && fn.children[0] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::DECIMAL &&
+        fn.return_type.id() == LogicalTypeId::DECIMAL) {
+        TcrDeviceColumn src_dec = EvaluateExprOnGpu(state, input, *fn.children[0], site);
+        TqexTcrDType out_dec_dt = TQEX_TCR_I64;
+        if (TryMapLogicalTypeToBridgeDType(fn.return_type, out_dec_dt) &&
+            src_dec.dtype == out_dec_dt) {
+            const uint8_t in_s = DecimalType::GetScale(fn.children[0]->return_type);
+            const uint8_t out_w = DecimalType::GetWidth(fn.return_type);
+            const uint8_t out_s = DecimalType::GetScale(fn.return_type);
+            const uint64_t scale_imm =
+                static_cast<uint64_t>(in_s) | (static_cast<uint64_t>(out_s + 1u) << 32u);
+            const TqexExprOp rop =
+                (lname == "round") ? TQEX_EOP_DECIMAL_ROUND : TQEX_EOP_DECIMAL_TRUNC;
+            bool d_null = false;
+            int64_t d_val = 0LL;
+            const bool const_digits =
+                (fn.children.size() == 1) ||
+                (fn.children[1] && TryExtractConstInt64Value(*fn.children[1], d_null, d_val));
+            if (const_digits) {
+                if (d_null) {
+                    return MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+                }
+                TqexExprProgramDesc rp;
+                std::memset(&rp, 0, sizeof(rp));
+                rp.num_instructions = 2u;
+                rp.output_reg = 1u;
+                rp.output_dtype = static_cast<uint8_t>(out_dec_dt);
+                rp.num_inputs = 1u;
+                rp.max_live_regs = 2u;
+                if (out_dec_dt == TQEX_TCR_I128) {
+                    rp.flags |= TQEX_EXPR_PROG_FLAG_USES_INT128;
+                }
+                SetInstr(rp.instructions[0], TQEX_EOP_COLUMN, 0, 0, 0, 0,
+                         static_cast<uint8_t>(src_dec.dtype));
+                SetInstr(rp.instructions[1], static_cast<uint8_t>(rop), 1, 0, 0xFFu, 0,
+                         static_cast<uint8_t>(out_dec_dt), TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW,
+                         out_w, d_val, scale_imm);
+                std::vector<const TcrDeviceColumn *> ins(1u, &src_dec);
+                return RunCompiledProgramOnGpu(state, rp, ins, fn.return_type);
+            }
+        }
+    }
+
     // 3. Unary arithmetic (-, abs) on GPU.
     TqexTcrDType out_dt = TQEX_TCR_I64;
     const bool out_dt_ok = TryMapLogicalTypeToBridgeDType(fn.return_type, out_dt);
@@ -1733,6 +2025,43 @@ TcrDeviceColumn EvaluateExprRecursiveOnGpu(TcrExecRuntimeState &state, const Tcr
         const BoundCastExpression &ce = expr.Cast<BoundCastExpression>();
         TcrDeviceColumn child = EvaluateExprOnGpu(state, input, *ce.child, site);
         if (ce.try_cast) {
+            if (ce.child->return_type.id() == LogicalTypeId::VARCHAR) {
+                TcrDeviceColumn try_res;
+                if (TryEvalTryCastVarcharOnGpu(state, child, ce.return_type, try_res)) {
+                    return try_res;
+                }
+            } else {
+                const LogicalType &src_t = ce.child->return_type;
+                const LogicalType &dst_t = ce.return_type;
+                const bool s_date = (src_t.id() == LogicalTypeId::DATE);
+                const bool d_date = (dst_t.id() == LogicalTypeId::DATE);
+                const bool s_ts = (src_t.id() == LogicalTypeId::TIMESTAMP);
+                const bool d_ts = (dst_t.id() == LogicalTypeId::TIMESTAMP);
+                if ((s_date && d_date) || (s_ts && d_ts)) {
+                    TcrDeviceColumn same = ShareTcrColumn(child);
+                    same.logical_type = dst_t;
+                    return same;
+                }
+                if (s_date && d_ts) {
+                    return EvalUnaryVmOp(state, TQEX_EOP_TRY_CAST, child, dst_t, TQEX_TCR_I64, 0u,
+                                         1u);
+                }
+                if (s_ts && d_date) {
+                    return EvalUnaryVmOp(state, TQEX_EOP_TRY_CAST, child, dst_t, TQEX_TCR_I32, 0u,
+                                         2u);
+                }
+                TqexTcrDType dst_dt = TQEX_TCR_I64;
+                uint8_t dw = 0u, ds = 0u;
+                if (src_t.id() != LogicalTypeId::DECIMAL && dst_t.id() != LogicalTypeId::DECIMAL &&
+                    src_t.id() != LogicalTypeId::HUGEINT && dst_t.id() != LogicalTypeId::HUGEINT &&
+                    src_t.id() != LogicalTypeId::SQLNULL && dst_t.id() != LogicalTypeId::SQLNULL &&
+                    !s_date && !d_date && !s_ts && !d_ts &&
+                    ExprProgramLowerer::TryMapLogicalTypeToTcrDType(dst_t, dst_dt, dw, ds) &&
+                    child.dtype != TQEX_TCR_I128 && dst_dt != TQEX_TCR_I128 &&
+                    dst_dt != TQEX_TCR_VARCHAR) {
+                    return EvalUnaryVmOp(state, TQEX_EOP_TRY_CAST, child, dst_t, dst_dt, 0u, 0u);
+                }
+            }
             std::vector<const TcrDeviceColumn *> ptrs;
             ptrs.push_back(&child);
             std::vector<LogicalType> types;
@@ -1782,6 +2111,10 @@ TcrDeviceColumn EvaluateExprRecursiveOnGpu(TcrExecRuntimeState &state, const Tcr
                 c, LogicalType::BOOLEAN, TQEX_TCR_BOOL);
         }
         if (et == ExpressionType::OPERATOR_COALESCE && !op.children.empty()) {
+            TcrDeviceColumn sp_res;
+            if (TryEvalSplitPartCoalesceOnGpu(state, input, op, site, sp_res)) {
+                return sp_res;
+            }
             TcrDeviceColumn acc = EvaluateExprOnGpu(state, input, *op.children[0], site);
             if (acc.logical_type != op.return_type) {
                 acc = CastColumnOnGpu(state, acc, op.return_type);
@@ -1796,7 +2129,16 @@ TcrDeviceColumn EvaluateExprRecursiveOnGpu(TcrExecRuntimeState &state, const Tcr
             return acc;
         }
         if ((et == ExpressionType::COMPARE_IN || et == ExpressionType::COMPARE_NOT_IN) &&
-            op.children.size() >= 2) {
+            op.children.size() >= 1) {
+            TcrDeviceColumn in_res;
+            if (TryEvalInListOnGpu(state, input, op, site, in_res)) {
+                return in_res;
+            }
+            if (op.children.size() < 2) {
+                return MakeConstantColumnOnGpu(
+                    Value::BOOLEAN(et == ExpressionType::COMPARE_NOT_IN), LogicalType::BOOLEAN,
+                    input.row_count, state.device_id);
+            }
             const bool is_not_in = (et == ExpressionType::COMPARE_NOT_IN);
             const TqexExprOp cmp_op = is_not_in ? TQEX_EOP_NOT_EQUAL : TQEX_EOP_EQUAL;
             const TqexExprOp fold_op = is_not_in ? TQEX_EOP_AND : TQEX_EOP_OR;
@@ -1987,6 +2329,17 @@ TcrDeviceColumn EvaluateExprRecursiveOnGpu(TcrExecRuntimeState &state, const Tcr
                 }
             }
             return acc;
+        }
+
+        // Multi-branch (and unmasked single-branch) VARCHAR CASE WHEN via native
+        // `tqex_string_case_when_v1` (supports compressed store-ref branches, 1-row scalar
+        // broadcasts, and arbitrary branch counts in a single GPU pass).
+        if (ce.return_type.id() == LogicalTypeId::VARCHAR &&
+            (ce.case_checks.size() >= 2u || !input.has_filter_bitmask)) {
+            TcrDeviceColumn case_res;
+            if (TryEvalVarcharCaseWhenOnGpu(state, input, ce, site, case_res)) {
+                return case_res;
+            }
         }
 
         // Fast GPU path for single-branch VARCHAR CASE (CASE WHEN <cond> THEN <str_col>

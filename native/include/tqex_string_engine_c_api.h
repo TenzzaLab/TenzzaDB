@@ -61,6 +61,15 @@ typedef enum TqexStringOpKind {
     TQEX_STR_OP_LTRIM_WS = 21,
     TQEX_STR_OP_RTRIM_WS = 22,
     TQEX_STR_OP_STRPOS = 23,
+    TQEX_STR_OP_LOWER_UTF8_BMP = 24,
+    TQEX_STR_OP_UPPER_UTF8_BMP = 25,
+    TQEX_STR_OP_TRIM_CHARS = 26,
+    TQEX_STR_OP_LTRIM_CHARS = 27,
+    TQEX_STR_OP_RTRIM_CHARS = 28,
+    TQEX_STR_OP_LEFT_UTF8 = 29,
+    TQEX_STR_OP_RIGHT_UTF8 = 30,
+    TQEX_STR_OP_CONCAT = 31,
+    TQEX_STR_OP_REPLACE = 32,
 } TqexStringOpKind;
 
 /* Multi-% ordered LIKE pattern with optional '_' single-byte wildcard masks per segment. */
@@ -81,10 +90,13 @@ typedef struct TqexLikePatternDesc {
     uint8_t _pad[3];
 } TqexLikePatternDesc;
 
-/* 1-indexed SQL SUBSTRING(str, start, length) or fixed-offset byte slice descriptor. */
+/* 1-indexed SQL SUBSTRING(str, start, length), LEFT_UTF8/RIGHT_UTF8, or byte slice descriptor.
+ * For TQEX_STR_OP_LEFT_UTF8 / TQEX_STR_OP_RIGHT_UTF8:
+ *   slice_len carries the signed DuckDB count `n` (n > 0: keep first/last n UTF-8 codepoints;
+ *   n == 0: empty ""; n < 0: drop last/first |n| UTF-8 codepoints); start_pos is ignored. */
 typedef struct TqexStringSliceDesc {
     int64_t start_pos;               /* 1-indexed SQL start (negative/zero handled per DuckDB) */
-    int64_t slice_len;               /* < 0 means to end of string */
+    int64_t slice_len;               /* SUBSTRING: <0 to end; LEFT_UTF8/RIGHT_UTF8: signed count n */
     uint8_t is_utf8;                 /* 1 = UTF-8 codepoints, 0 = raw byte offsets */
     uint8_t collation_is_non_binary; /* non-zero = fail closed */
     uint8_t _pad[6];
@@ -258,6 +270,75 @@ int32_t tqex_string_s1_local_dict_slice_group_agg_v1(
     TqexTcrColumnView *out_min_col_or_null,
     TqexTcrColumnView *out_max_col_or_null,
     int32_t device_id);
+
+/* --- Extended GPU String Operators (native/string_engine/string_extended_ops.hip) ---
+ * All four entrypoints support FLAT VARCHAR, VARCHAR_NATIVE_REF, and VARCHAR_DICT_REF inputs,
+ * allocate output device buffers in `dst_out` via `tqex_tcr_device_alloc_v1` (caller owns &
+ * frees non-NULL data/offsets/lengths/valid_bits via `tqex_tcr_device_free_v1`), and leave
+ * `dst_out` zeroed with zero leaks on any error return. */
+
+/* Concatenates num_inputs (1..16) VARCHAR columns (including 1-row scalar broadcasts).
+ *   mode == 0: CONCAT(a, b, ...)         — NULL inputs skipped (treated as ""); output never NULL.
+ *   mode == 1: a || b || ...             — if ANY input is NULL on row r, output row r is NULL.
+ *   mode == 2: CONCAT_WS(sep, a, b, ...) — if sep_is_null != 0, all output rows are NULL;
+ *              otherwise joins all non-NULL inputs with h_sep_or_null[0..sep_len-1]
+ *              (all inputs NULL yields non-NULL ""). */
+int32_t tqex_string_concat_v1(const TqexTcrColumnView *inputs,
+                              uint32_t num_inputs,
+                              uint8_t mode,
+                              const char *h_sep_or_null,
+                              uint32_t sep_len,
+                              uint8_t sep_is_null,
+                              TqexTcrColumnView *dst_out,
+                              int32_t device_id);
+
+/* String REPLACE and SPLIT_PART (binary collation, exact DuckDB 1.3.0 semantics):
+ *   op_mode == 0: REPLACE(src, from_str, to_str) — arg1=from, arg2=to; from_len==0 returns src
+ *                 unchanged; non-overlapping left-to-right replacement; NULL src -> NULL.
+ *   op_mode == 1: SPLIT_PART(src, delim_str, split_part_index) — arg1=delim; 1-based positive
+ *                 index or negative index counting from end; split_part_index == 0 fails closed
+ *                 with TQEX_STRING_ERR_UNSUPPORTED_OP; delim_len==0 splits by UTF-8 codepoint
+ *                 matching DuckDB 1.3.0; out-of-range -> non-NULL ""; NULL src -> NULL. */
+int32_t tqex_string_replace_split_v1(const TqexTcrColumnView *src_col,
+                                     uint8_t op_mode,
+                                     const char *h_arg1,
+                                     uint32_t arg1_len,
+                                     const char *h_arg2_or_null,
+                                     uint32_t arg2_len,
+                                     int64_t split_part_index,
+                                     TqexTcrColumnView *dst_out,
+                                     int32_t device_id);
+
+/* Bounded Thompson-NFA / PikeVM GPU regex engine (exact RE2 leftmost-first DuckDB 1.3.0 subset):
+ *   op_mode == 0: REGEXP_MATCHES(src, pattern[, options])    -> FLAT BOOL
+ *   op_mode == 1: REGEXP_FULL_MATCH(src, pattern[, options]) -> FLAT BOOL
+ *   op_mode == 2: REGEXP_EXTRACT(src, pattern[, group_idx, options]) -> FLAT VARCHAR
+ *                 (no match or unmatched group -> non-NULL ""; NULL src -> NULL).
+ * Options subset: 'i' (ASCII case-insensitive), 'c' (case-sensitive), 's' (dotall), 'p' (no dotall).
+ * Strictly fails closed with TQEX_STRING_ERR_UNSUPPORTED_OP on lookarounds, backreferences,
+ * unsupported options/escapes, Unicode property classes, or patterns exceeding 128 NFA states. */
+int32_t tqex_string_regexp_v1(const TqexTcrColumnView *src_col,
+                              uint8_t op_mode,
+                              const char *h_pattern,
+                              uint32_t pattern_len,
+                              const char *h_options_or_null,
+                              uint32_t options_len,
+                              int32_t group_idx,
+                              TqexTcrColumnView *dst_out,
+                              int32_t device_id);
+
+/* Generic multi-branch VARCHAR CASE WHEN (1..32 branches):
+ *   CASE WHEN conds[0] THEN thens[0] ... ELSE else_col_or_null END
+ * Each conds[b] is a FLAT BOOL (or U8) column (1-row broadcast supported; NULL treated as FALSE).
+ * Each thens[b] and else_col_or_null may be FLAT VARCHAR, VARCHAR_NATIVE_REF, VARCHAR_DICT_REF,
+ * or 1-row scalar broadcast (row_count == 1). else_col_or_null == NULL yields NULL when unmatched. */
+int32_t tqex_string_case_when_v1(const TqexTcrColumnView *conds,
+                                 const TqexTcrColumnView *thens,
+                                 uint32_t num_branches,
+                                 const TqexTcrColumnView *else_col_or_null,
+                                 uint64_t row_count,
+                                 TqexTcrColumnView *dst_out,
+                                 int32_t device_id);
 
 #ifdef __cplusplus
 }

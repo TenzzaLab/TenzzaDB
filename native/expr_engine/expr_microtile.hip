@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Zero-LibTorch GPU Expr Engine E4: 64K-row L2 micro-tile evaluator (< 4 MiB VRAM
 // workspace on ScratchArenaPool; zero full-table intermediates).
-// Supports all opcodes 1..38 including INT128/DECIMAL(38,s), wide DAGs (up to 64 virtual
+// Supports all opcodes 1..85 including INT128/DECIMAL(38,s), wide DAGs (up to 64 virtual
 // registers in L2-resident tile register banks), and multi-stage VARCHAR streaming.
 // Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe).
 
@@ -279,6 +279,48 @@ __device__ inline void EvalArithI128(uint8_t opcode, uint8_t aux_u8, tqex_semant
     }
 }
 
+__device__ __noinline__ void EvalTileMathOp64(uint8_t op, uint8_t dst_dt, uint8_t src0_dt,
+                                              uint8_t src1_dt, uint64_t a, uint64_t b,
+                                              int64_t imm_i64, bool has_reg_b, uint64_t &out,
+                                              bool &overflow) {
+    tqex_expr::EvalMathOp64Common(op, dst_dt, src0_dt, src1_dt, a, b, imm_i64, has_reg_b, out,
+                                  overflow);
+}
+
+__device__ __noinline__ void EvalTileExtendedOp64(uint8_t op, uint8_t dst_dt, uint8_t s0_dt,
+                                                  uint8_t s1_dt, uint8_t s2_dt, uint8_t aux_u8,
+                                                  int64_t imm_i64, uint64_t imm_u64, uint64_t a,
+                                                  uint64_t b, uint64_t c, bool has_reg_b,
+                                                  uint64_t &out, bool &overflow) {
+    switch (op) {
+    case TQEX_EOP_EPOCH_MS:
+        tqex_expr::EvalEpochMs64(s0_dt, a, out, overflow);
+        return;
+    case TQEX_EOP_MAKE_DATE:
+        tqex_expr::EvalMakeDate64(s0_dt, s1_dt, s2_dt, dst_dt, a, b, c, out, overflow);
+        return;
+    case TQEX_EOP_ADD_MONTHS_INTERVAL:
+        tqex_expr::EvalAddMonths64(s0_dt, s1_dt, dst_dt, a, b, imm_i64, has_reg_b, out, overflow);
+        return;
+    case TQEX_EOP_DECIMAL_ROUND:
+    case TQEX_EOP_DECIMAL_TRUNC:
+        tqex_expr::EvalDecimalRoundTrunc64(op, dst_dt, s1_dt, aux_u8, imm_i64, imm_u64, a, b,
+                                           has_reg_b, out, overflow);
+        return;
+    default:
+        out = 0ULL;
+        return;
+    }
+}
+
+__device__ __noinline__ void EvalTileDecimalRoundTruncI128(
+    uint8_t op, uint8_t s1_dt, uint8_t aux_u8, int64_t imm_i64, uint64_t imm_u64,
+    tqex_semantics::SignedI128 a, uint64_t b, bool has_reg_b, tqex_semantics::SignedI128 &out,
+    bool &overflow) {
+    tqex_expr::EvalDecimalRoundTruncI128(op, s1_dt, aux_u8, imm_i64, imm_u64, a, b, has_reg_b, out,
+                                         overflow);
+}
+
 // Liveness-based physical bank compaction for up to 64 virtual registers.
 void BuildTileBankPlan(const TqexExprProgramDesc &prog, const tqex_expr::ExprProgramMeta &meta,
                        TileBankPlan &plan) {
@@ -312,6 +354,21 @@ void BuildTileBankPlan(const TqexExprProgramDesc &prog, const tqex_expr::ExprPro
         case TQEX_EOP_IS_NULL:
         case TQEX_EOP_IS_NOT_NULL:
         case TQEX_EOP_CAST:
+        case TQEX_EOP_TRY_CAST:
+        case TQEX_EOP_IS_TRUE:
+        case TQEX_EOP_IS_FALSE:
+        case TQEX_EOP_IS_NOT_TRUE:
+        case TQEX_EOP_IS_NOT_FALSE:
+        case TQEX_EOP_EPOCH_MS:
+        case TQEX_EOP_FLOOR:
+        case TQEX_EOP_CEIL:
+        case TQEX_EOP_TRUNC:
+        case TQEX_EOP_SIGN:
+        case TQEX_EOP_SQRT:
+        case TQEX_EOP_LN:
+        case TQEX_EOP_LOG10:
+        case TQEX_EOP_EXP:
+        case TQEX_EOP_BIT_NOT:
         case TQEX_EOP_EXTRACT_YEAR:
         case TQEX_EOP_DATE_TRUNC_SECOND:
         case TQEX_EOP_DATE_TRUNC_MINUTE:
@@ -334,7 +391,17 @@ void BuildTileBankPlan(const TqexExprProgramDesc &prog, const tqex_expr::ExprPro
         case TQEX_EOP_TIMESTAMP_TO_DATE:
             mark_use(ins.src0_reg, pc);
             break;
+        case TQEX_EOP_ROUND:
+        case TQEX_EOP_ADD_MONTHS_INTERVAL:
+        case TQEX_EOP_DECIMAL_ROUND:
+        case TQEX_EOP_DECIMAL_TRUNC:
+            mark_use(ins.src0_reg, pc);
+            if (ins.src1_reg != tqex_expr::kExprUnusedReg) {
+                mark_use(ins.src1_reg, pc);
+            }
+            break;
         case TQEX_EOP_CASE_WHEN:
+        case TQEX_EOP_MAKE_DATE:
             mark_use(ins.src0_reg, pc);
             mark_use(ins.src1_reg, pc);
             mark_use(ins.src2_reg, pc);
@@ -546,6 +613,7 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
                 const uint8_t s2 = ins.src2_reg;
                 const uint8_t s0_dt = s_meta.src0_dtype[pc];
                 const uint8_t s1_dt = s_meta.src1_dtype[pc];
+                const uint8_t s2_dt = s_meta.src2_dtype[pc];
 
                 switch (op) {
                 case TQEX_EOP_COLUMN: {
@@ -915,6 +983,265 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
                             UnpackStrSlice(read_slot16(s0)), start_1idx, req_len, to_end, is_utf8);
                         write_slot16(dst, PackStrSlice(sliced));
                         set_valid(dst, true);
+                    }
+                    break;
+                }
+                case TQEX_EOP_FLOOR:
+                case TQEX_EOP_CEIL:
+                case TQEX_EOP_TRUNC:
+                case TQEX_EOP_ROUND:
+                case TQEX_EOP_SIGN:
+                case TQEX_EOP_SQRT:
+                case TQEX_EOP_POW:
+                case TQEX_EOP_LN:
+                case TQEX_EOP_LOG10:
+                case TQEX_EOP_EXP: {
+                    const bool has_reg_b =
+                        (op == TQEX_EOP_POW) ||
+                        (op == TQEX_EOP_ROUND && s1 != tqex_expr::kExprUnusedReg);
+                    if (!get_valid(s0) || (has_reg_b && !get_valid(s1))) {
+                        write_u64(dst, 0ULL);
+                        set_valid(dst, false);
+                    } else {
+                        uint64_t res = 0ULL;
+                        bool ov = false;
+                        EvalTileMathOp64(op, ins.result_type, s0_dt, s1_dt, read_u64(s0),
+                                         has_reg_b ? read_u64(s1) : 0ULL, ins.imm_i64, has_reg_b,
+                                         res, ov);
+                        if (ov) overflow = true;
+                        write_u64(dst, res);
+                        set_valid(dst, !ov);
+                    }
+                    break;
+                }
+                case TQEX_EOP_GREATEST:
+                case TQEX_EOP_LEAST: {
+                    const bool v0 = get_valid(s0);
+                    const bool v1 = get_valid(s1);
+                    if (!v0 && !v1) {
+                        if (tqex_expr::IsWide16DType(ins.result_type)) {
+                            write_slot16(dst, TileSlot16{0ULL, 0ULL});
+                        } else {
+                            write_u64(dst, 0ULL);
+                        }
+                        set_valid(dst, false);
+                    } else if (v0 && !v1) {
+                        if (tqex_expr::IsWide16DType(ins.result_type)) {
+                            write_slot16(dst, read_slot16(s0));
+                        } else {
+                            write_u64(dst, read_u64(s0));
+                        }
+                        set_valid(dst, true);
+                    } else if (!v0 && v1) {
+                        if (tqex_expr::IsWide16DType(ins.result_type)) {
+                            write_slot16(dst, read_slot16(s1));
+                        } else {
+                            write_u64(dst, read_u64(s1));
+                        }
+                        set_valid(dst, true);
+                    } else {
+                        const uint8_t cmp_op = (op == TQEX_EOP_GREATEST) ? TQEX_EOP_GREATER_THAN
+                                                                         : TQEX_EOP_LESS_THAN;
+                        bool take_s1 = false;
+                        if (ins.result_type == TQEX_TCR_I128) {
+                            take_s1 = EvalCompareI128(cmp_op, UnpackI128(read_slot16(s1)),
+                                                      UnpackI128(read_slot16(s0)));
+                            write_slot16(dst, read_slot16(take_s1 ? s1 : s0));
+                        } else if (ins.result_type == TQEX_TCR_VARCHAR) {
+                            take_s1 = tqex_expr::EvalCompareStr(
+                                cmp_op, UnpackStrSlice(read_slot16(s1)),
+                                UnpackStrSlice(read_slot16(s0)));
+                            write_slot16(dst, read_slot16(take_s1 ? s1 : s0));
+                        } else {
+                            const uint64_t a0 = read_u64(s0);
+                            const uint64_t a1 = read_u64(s1);
+                            take_s1 = tqex_expr::EvalCompare64(cmp_op, ins.result_type, a1, a0);
+                            write_u64(dst, take_s1 ? a1 : a0);
+                        }
+                        set_valid(dst, true);
+                    }
+                    break;
+                }
+                case TQEX_EOP_BIT_AND:
+                case TQEX_EOP_BIT_OR:
+                case TQEX_EOP_BIT_XOR:
+                case TQEX_EOP_BIT_SHL:
+                case TQEX_EOP_BIT_SHR: {
+                    if (!get_valid(s0) || !get_valid(s1)) {
+                        write_u64(dst, 0ULL);
+                        set_valid(dst, false);
+                    } else {
+                        uint64_t res = 0ULL;
+                        bool ov = false;
+                        tqex_expr::EvalBitwiseOp64(op, ins.result_type, read_u64(s0), read_u64(s1),
+                                                   res, ov);
+                        if (ov) overflow = true;
+                        write_u64(dst, res);
+                        set_valid(dst, !ov);
+                    }
+                    break;
+                }
+                case TQEX_EOP_BIT_NOT: {
+                    if (!get_valid(s0)) {
+                        write_u64(dst, 0ULL);
+                        set_valid(dst, false);
+                    } else {
+                        uint64_t res = 0ULL;
+                        bool ov = false;
+                        tqex_expr::EvalBitwiseOp64(op, ins.result_type, read_u64(s0), 0ULL, res,
+                                                   ov);
+                        write_u64(dst, res);
+                        set_valid(dst, true);
+                    }
+                    break;
+                }
+                case TQEX_EOP_IS_DISTINCT_FROM:
+                case TQEX_EOP_IS_NOT_DISTINCT_FROM: {
+                    const bool v0 = get_valid(s0);
+                    const bool v1 = get_valid(s1);
+                    bool is_eq = false;
+                    if (!v0 && !v1) {
+                        is_eq = true;
+                    } else if (v0 && v1) {
+                        if (s0_dt == TQEX_TCR_I128) {
+                            is_eq = EvalCompareI128(TQEX_EOP_EQUAL, UnpackI128(read_slot16(s0)),
+                                                    UnpackI128(read_slot16(s1)));
+                        } else if (s0_dt == TQEX_TCR_VARCHAR) {
+                            is_eq = tqex_expr::EvalCompareStr(TQEX_EOP_EQUAL,
+                                                              UnpackStrSlice(read_slot16(s0)),
+                                                              UnpackStrSlice(read_slot16(s1)));
+                        } else {
+                            is_eq = tqex_expr::EvalCompare64(TQEX_EOP_EQUAL, s0_dt, read_u64(s0),
+                                                             read_u64(s1));
+                        }
+                    }
+                    const bool res = (op == TQEX_EOP_IS_DISTINCT_FROM) ? !is_eq : is_eq;
+                    write_u64(dst, res ? 1ULL : 0ULL);
+                    set_valid(dst, true);
+                    break;
+                }
+                case TQEX_EOP_TRY_CAST: {
+                    if (!get_valid(s0)) {
+                        if (ins.result_type == TQEX_TCR_I128) {
+                            write_slot16(dst, TileSlot16{0ULL, 0ULL});
+                        } else {
+                            write_u64(dst, 0ULL);
+                        }
+                        set_valid(dst, false);
+                    } else if (s0_dt == TQEX_TCR_I128 && ins.result_type == TQEX_TCR_I128) {
+                        write_slot16(dst, read_slot16(s0));
+                        set_valid(dst, true);
+                    } else if (ins.result_type == TQEX_TCR_I128) {
+                        tqex_semantics::SignedI128 iv{0ULL, 0LL};
+                        bool local_ov = false;
+                        EvalCastToI128(s0_dt, read_u64(s0), iv, local_ov);
+                        write_slot16(dst, local_ov ? TileSlot16{0ULL, 0ULL} : PackI128(iv));
+                        set_valid(dst, !local_ov);
+                    } else if (s0_dt == TQEX_TCR_I128) {
+                        uint64_t res = 0ULL;
+                        bool local_ov = false;
+                        EvalCastFromI128(ins.result_type, UnpackI128(read_slot16(s0)), res,
+                                         local_ov);
+                        write_u64(dst, local_ov ? 0ULL : res);
+                        set_valid(dst, !local_ov);
+                    } else {
+                        uint64_t res = 0ULL;
+                        bool tv = false;
+                        tqex_expr::EvalTryCast64(s0_dt, ins.result_type, ins.aux_u8, read_u64(s0),
+                                                 res, tv);
+                        write_u64(dst, res);
+                        set_valid(dst, tv);
+                    }
+                    break;
+                }
+                case TQEX_EOP_IS_TRUE:
+                case TQEX_EOP_IS_FALSE:
+                case TQEX_EOP_IS_NOT_TRUE:
+                case TQEX_EOP_IS_NOT_FALSE: {
+                    write_u64(dst, tqex_expr::EvalIsBoolTest(op, read_u64(s0), get_valid(s0)));
+                    set_valid(dst, true);
+                    break;
+                }
+                case TQEX_EOP_EPOCH_MS: {
+                    if (!get_valid(s0)) {
+                        write_u64(dst, 0ULL);
+                        set_valid(dst, false);
+                    } else {
+                        uint64_t res = 0ULL;
+                        bool ov = false;
+                        EvalTileExtendedOp64(op, ins.result_type, s0_dt, 0u, 0u, ins.aux_u8,
+                                             ins.imm_i64, ins.imm_u64, read_u64(s0), 0ULL, 0ULL,
+                                             false, res, ov);
+                        if (ov) overflow = true;
+                        write_u64(dst, res);
+                        set_valid(dst, !ov);
+                    }
+                    break;
+                }
+                case TQEX_EOP_MAKE_DATE: {
+                    if (!get_valid(s0) || !get_valid(s1) || !get_valid(s2)) {
+                        write_u64(dst, 0ULL);
+                        set_valid(dst, false);
+                    } else {
+                        uint64_t res = 0ULL;
+                        bool ov = false;
+                        EvalTileExtendedOp64(op, ins.result_type, s0_dt, s1_dt, s2_dt, ins.aux_u8,
+                                             ins.imm_i64, ins.imm_u64, read_u64(s0), read_u64(s1),
+                                             read_u64(s2), true, res, ov);
+                        if (ov) overflow = true;
+                        write_u64(dst, res);
+                        set_valid(dst, !ov);
+                    }
+                    break;
+                }
+                case TQEX_EOP_ADD_MONTHS_INTERVAL: {
+                    const bool has_reg_b = (s1 != tqex_expr::kExprUnusedReg);
+                    if (!get_valid(s0) || (has_reg_b && !get_valid(s1))) {
+                        write_u64(dst, 0ULL);
+                        set_valid(dst, false);
+                    } else {
+                        uint64_t res = 0ULL;
+                        bool ov = false;
+                        EvalTileExtendedOp64(op, ins.result_type, s0_dt, s1_dt, 0u, ins.aux_u8,
+                                             ins.imm_i64, ins.imm_u64, read_u64(s0),
+                                             has_reg_b ? read_u64(s1) : 0ULL, 0ULL, has_reg_b, res,
+                                             ov);
+                        if (ov) overflow = true;
+                        write_u64(dst, res);
+                        set_valid(dst, !ov);
+                    }
+                    break;
+                }
+                case TQEX_EOP_DECIMAL_ROUND:
+                case TQEX_EOP_DECIMAL_TRUNC: {
+                    const bool has_reg_b = (s1 != tqex_expr::kExprUnusedReg);
+                    if (!get_valid(s0) || (has_reg_b && !get_valid(s1))) {
+                        if (ins.result_type == TQEX_TCR_I128) {
+                            write_slot16(dst, TileSlot16{0ULL, 0ULL});
+                        } else {
+                            write_u64(dst, 0ULL);
+                        }
+                        set_valid(dst, false);
+                    } else if (ins.result_type == TQEX_TCR_I128) {
+                        tqex_semantics::SignedI128 res{0ULL, 0LL};
+                        bool ov = false;
+                        EvalTileDecimalRoundTruncI128(op, s1_dt, ins.aux_u8, ins.imm_i64,
+                                                      ins.imm_u64, UnpackI128(read_slot16(s0)),
+                                                      has_reg_b ? read_u64(s1) : 0ULL, has_reg_b,
+                                                      res, ov);
+                        if (ov) overflow = true;
+                        write_slot16(dst, ov ? TileSlot16{0ULL, 0ULL} : PackI128(res));
+                        set_valid(dst, !ov);
+                    } else {
+                        uint64_t res = 0ULL;
+                        bool ov = false;
+                        EvalTileExtendedOp64(op, ins.result_type, s0_dt, s1_dt, 0u, ins.aux_u8,
+                                             ins.imm_i64, ins.imm_u64, read_u64(s0),
+                                             has_reg_b ? read_u64(s1) : 0ULL, 0ULL, has_reg_b, res,
+                                             ov);
+                        if (ov) overflow = true;
+                        write_u64(dst, res);
+                        set_valid(dst, !ov);
                     }
                     break;
                 }

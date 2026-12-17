@@ -10,6 +10,7 @@
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
 #include "src/tqex_tl_runtime.hpp"
+#include "string_engine/string_unicode_case_lut.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -135,8 +136,22 @@ inline bool IsLengthOp(int32_t op) {
     return op == TQEX_STR_OP_STRLEN_BYTES || op == TQEX_STR_OP_LENGTH_UTF8;
 }
 
+inline bool IsTrimCharsOp(int32_t op) {
+    return op == TQEX_STR_OP_TRIM_CHARS || op == TQEX_STR_OP_LTRIM_CHARS ||
+           op == TQEX_STR_OP_RTRIM_CHARS;
+}
+
+inline bool IsLeftRightOp(int32_t op) {
+    return op == TQEX_STR_OP_LEFT_UTF8 || op == TQEX_STR_OP_RIGHT_UTF8;
+}
+
+inline bool IsUtf8BmpCaseOp(int32_t op) {
+    return op == TQEX_STR_OP_LOWER_UTF8_BMP || op == TQEX_STR_OP_UPPER_UTF8_BMP;
+}
+
 inline bool IsStringTransformOp(int32_t op) {
-    return op == TQEX_STR_OP_HOST_EXTRACT || op == TQEX_STR_OP_SUBSTRING_UTF8;
+    return op == TQEX_STR_OP_HOST_EXTRACT || op == TQEX_STR_OP_SUBSTRING_UTF8 ||
+           IsTrimCharsOp(op) || IsLeftRightOp(op) || IsUtf8BmpCaseOp(op);
 }
 
 inline bool IsValidPredOutDType(int32_t dt) {
@@ -192,6 +207,7 @@ struct SliceParamsDev {
     uint8_t is_utf8 = 1u;
     uint8_t _pad[7]{};
     TqexDelimitedCaptureSpec capture{};
+    tqex_utf8_case::TrimCharsSpec trim_chars{};
 };
 
 int32_t PreparePatternHost(int32_t op_kind, const TqexLikePatternDesc *pat,
@@ -959,6 +975,8 @@ __global__ void LexDictGatherLenLutKernel(const uint32_t *__restrict__ d_row_cod
     if (local_null) atomicOr(&d_flags[1], 1u);
 }
 
+constexpr uint32_t kDictEntryUnsupportedSentinel = 0xFFFFFFFFu;
+
 __global__ void LexDictBuildSliceLutKernel(const uint8_t *__restrict__ dict_chars,
                                            const uint32_t *__restrict__ dict_offsets,
                                            const uint32_t *__restrict__ dict_lengths,
@@ -983,15 +1001,41 @@ __global__ void LexDictBuildSliceLutKernel(const uint8_t *__restrict__ dict_char
             local_err = 1u;
         } else {
             uint32_t rel = 0u, out_l = 0u;
+            bool unsup = false;
             if (len > 0u) {
                 if (op_kind == TQEX_STR_OP_HOST_EXTRACT) {
                     ExtractDelimitedCaptureSlice(dict_chars + off, len, sp.capture, rel, out_l);
+                } else if (op_kind == TQEX_STR_OP_TRIM_CHARS ||
+                           op_kind == TQEX_STR_OP_LTRIM_CHARS ||
+                           op_kind == TQEX_STR_OP_RTRIM_CHARS) {
+                    tqex_utf8_case::ComputeTrimCharsSpan(
+                        dict_chars + off, len, sp.trim_chars,
+                        op_kind != TQEX_STR_OP_RTRIM_CHARS,
+                        op_kind != TQEX_STR_OP_LTRIM_CHARS, rel, out_l);
+                } else if (op_kind == TQEX_STR_OP_LEFT_UTF8 ||
+                           op_kind == TQEX_STR_OP_RIGHT_UTF8) {
+                    tqex_utf8_case::ComputeLeftRightSpanUtf8(
+                        dict_chars + off, len, sp.slice_len,
+                        op_kind == TQEX_STR_OP_RIGHT_UTF8, rel, out_l);
+                } else if (op_kind == TQEX_STR_OP_LOWER_UTF8_BMP) {
+                    unsup = !tqex_utf8_case::ValidateUtf8BmpCaseSpan<false>(dict_chars + off, len);
+                    rel = 0u;
+                    out_l = len;
+                } else if (op_kind == TQEX_STR_OP_UPPER_UTF8_BMP) {
+                    unsup = !tqex_utf8_case::ValidateUtf8BmpCaseSpan<true>(dict_chars + off, len);
+                    rel = 0u;
+                    out_l = len;
                 } else {
                     ExtractSubstrSlice(dict_chars + off, len, sp, rel, out_l);
                 }
             }
-            d_dict_off[c] = (out_l > 0u) ? (off + rel) : 0u;
-            d_dict_len[c] = out_l;
+            if (unsup) {
+                d_dict_off[c] = 0u;
+                d_dict_len[c] = kDictEntryUnsupportedSentinel;
+            } else {
+                d_dict_off[c] = (out_l > 0u) ? (off + rel) : 0u;
+                d_dict_len[c] = out_l;
+            }
         }
     }
     if (local_err) atomicOr(&d_flags[0], 1u);
@@ -1013,6 +1057,7 @@ __global__ void LexDictGatherSliceMetaKernel(const uint32_t *__restrict__ d_row_
 
     uint32_t local_oob = 0u;
     uint32_t local_null = 0u;
+    uint32_t local_unsup = 0u;
     uint64_t thread_bytes = 0ULL;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
@@ -1028,9 +1073,15 @@ __global__ void LexDictGatherSliceMetaKernel(const uint32_t *__restrict__ d_row_
                        (dict_valid && !tqex_tcr_prim::BitmaskRowValid(dict_valid, code))) {
                 local_null = 1u;
             } else {
-                len = d_dict_len[code];
-                vf = 1u;
-                thread_bytes += static_cast<uint64_t>(len);
+                const uint32_t dl = d_dict_len[code];
+                if (dl == kDictEntryUnsupportedSentinel) {
+                    local_unsup = 1u;
+                    len = 0u;
+                } else {
+                    len = dl;
+                    vf = 1u;
+                    thread_bytes += static_cast<uint64_t>(len);
+                }
             }
             d_row_len[row] = len;
             if (dst_lengths) dst_lengths[row] = len;
@@ -1049,8 +1100,10 @@ __global__ void LexDictGatherSliceMetaKernel(const uint32_t *__restrict__ d_row_
     }
     if (local_oob) atomicOr(&d_flags[0], 1u);
     if (local_null) atomicOr(&d_flags[1], 1u);
+    if (local_unsup) atomicOr(&d_flags[2], 1u);
 }
 
+template <int CaseMode = 0>
 __global__ void LexDictGatherSliceCopyKernel(const uint32_t *__restrict__ d_row_codes,
                                              const uint8_t *__restrict__ dict_chars,
                                              const uint32_t *__restrict__ d_dict_off,
@@ -1064,7 +1117,13 @@ __global__ void LexDictGatherSliceCopyKernel(const uint32_t *__restrict__ d_row_
         if (len == 0u) continue;
         const uint8_t *sp = dict_chars + d_dict_off[d_row_codes[row]];
         uint8_t *dp = dst_chars + dst_offsets[row];
-        for (uint32_t k = 0u; k < len; ++k) dp[k] = sp[k];
+        if constexpr (CaseMode == 1) {
+            tqex_utf8_case::CopyUtf8BmpCaseSpan<false>(dp, sp, len);
+        } else if constexpr (CaseMode == 2) {
+            tqex_utf8_case::CopyUtf8BmpCaseSpan<true>(dp, sp, len);
+        } else {
+            for (uint32_t k = 0u; k < len; ++k) dp[k] = sp[k];
+        }
     }
 }
 
@@ -1138,6 +1197,32 @@ extern "C" int32_t tqex_string_lex_dict_eval_v2(const uint32_t *d_row_codes, uin
         sp_desc.start_pos = slice_or_null->start_pos;
         sp_desc.slice_len = slice_or_null->slice_len;
         sp_desc.is_utf8 = slice_or_null->is_utf8 ? 1u : 0u;
+    } else if (IsLeftRightOp(op_kind)) {
+        if (!slice_or_null) return TQEX_STRING_ERR_INVALID_ARG;
+        sp_desc.slice_len = slice_or_null->slice_len;
+        sp_desc.is_utf8 = 1u;
+    } else if (IsTrimCharsOp(op_kind)) {
+        if (!pattern_or_null) return TQEX_STRING_ERR_INVALID_ARG;
+        if (pattern_or_null->total_pattern_bytes > 0u && !pattern_or_null->pattern_bytes) {
+            return TQEX_STRING_ERR_INVALID_ARG;
+        }
+        uint32_t off = 0u, len = pattern_or_null->total_pattern_bytes;
+        if (pattern_or_null->num_segments == 1u) {
+            if (static_cast<uint64_t>(pattern_or_null->seg_offsets[0]) +
+                    pattern_or_null->seg_lengths[0] >
+                pattern_or_null->total_pattern_bytes) {
+                return TQEX_STRING_ERR_INVALID_ARG;
+            }
+            off = pattern_or_null->seg_offsets[0];
+            len = pattern_or_null->seg_lengths[0];
+        } else if (pattern_or_null->num_segments > 1u) {
+            return TQEX_STRING_ERR_INVALID_ARG;
+        }
+        if (!tqex_utf8_case::PrepareTrimCharsHost(
+                (len > 0u) ? (pattern_or_null->pattern_bytes + off) : nullptr, len,
+                sp_desc.trim_chars)) {
+            return TQEX_STRING_ERR_UNSUPPORTED_OP;
+        }
     } else if (op_kind == TQEX_STR_OP_HOST_EXTRACT) {
         if (capture_spec == nullptr || !tqex_tl::IsValidDelimitedCaptureSpec(*capture_spec)) {
             return TQEX_STRING_ERR_INVALID_ARG;
@@ -1328,7 +1413,7 @@ extern "C" int32_t tqex_string_lex_dict_eval_v2(const uint32_t *d_row_codes, uin
     if (!fence.Wait(stream)) return TQEX_STRING_ERR_KERNEL_LAUNCH;
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
-    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
+    uint32_t *d_flags = ba.Alloc<uint32_t>(3u);
     auto *d_total_bytes = ba.Alloc<unsigned long long>(1u);
     uint32_t *d_dict_off = ba.Alloc<uint32_t>(static_cast<size_t>(dict_size));
     uint32_t *d_dict_len = ba.Alloc<uint32_t>(static_cast<size_t>(dict_size));
@@ -1340,7 +1425,7 @@ extern "C" int32_t tqex_string_lex_dict_eval_v2(const uint32_t *d_row_codes, uin
     }
 
     guard.MarkDirty();
-    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
+    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 3u, stream)) ||
         HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
@@ -1356,10 +1441,12 @@ extern "C" int32_t tqex_string_lex_dict_eval_v2(const uint32_t *d_row_codes, uin
     struct HostMeta {
         uint32_t err;
         uint32_t any_null;
+        uint32_t unsup;
+        uint32_t _pad;
         unsigned long long total_bytes;
     };
     auto *h_meta = reinterpret_cast<HostMeta *>(sc.h_meta());
-    if (HipFail(hipMemcpyAsync(&h_meta->err, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
+    if (HipFail(hipMemcpyAsync(&h_meta->err, d_flags, sizeof(uint32_t) * 3u, hipMemcpyDeviceToHost,
                                stream)) ||
         HipFail(hipMemcpyAsync(&h_meta->total_bytes, d_total_bytes, sizeof(unsigned long long),
                                hipMemcpyDeviceToHost, stream)) ||
@@ -1369,6 +1456,7 @@ extern "C" int32_t tqex_string_lex_dict_eval_v2(const uint32_t *d_row_codes, uin
     guard.MarkSynced();
 
     if (h_meta->err != 0u) return TQEX_STRING_ERR_INVALID_ARG;
+    if (h_meta->unsup != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
     const uint64_t total_bytes = static_cast<uint64_t>(h_meta->total_bytes);
     if (total_bytes > kMaxU32 ||
         (total_bytes > 0u &&
@@ -1385,9 +1473,19 @@ extern "C" int32_t tqex_string_lex_dict_eval_v2(const uint32_t *d_row_codes, uin
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
     if (total_bytes > 0u) {
-        LexDictGatherSliceCopyKernel<<<row_grid, kBlockThreads, 0, stream>>>(
-            d_row_codes, dict_chars, d_dict_off, dst_out->offsets, d_row_len, row_count,
-            static_cast<uint8_t *>(dst_out->data));
+        if (op_kind == TQEX_STR_OP_LOWER_UTF8_BMP) {
+            LexDictGatherSliceCopyKernel<1><<<row_grid, kBlockThreads, 0, stream>>>(
+                d_row_codes, dict_chars, d_dict_off, dst_out->offsets, d_row_len, row_count,
+                static_cast<uint8_t *>(dst_out->data));
+        } else if (op_kind == TQEX_STR_OP_UPPER_UTF8_BMP) {
+            LexDictGatherSliceCopyKernel<2><<<row_grid, kBlockThreads, 0, stream>>>(
+                d_row_codes, dict_chars, d_dict_off, dst_out->offsets, d_row_len, row_count,
+                static_cast<uint8_t *>(dst_out->data));
+        } else {
+            LexDictGatherSliceCopyKernel<0><<<row_grid, kBlockThreads, 0, stream>>>(
+                d_row_codes, dict_chars, d_dict_off, dst_out->offsets, d_row_len, row_count,
+                static_cast<uint8_t *>(dst_out->data));
+        }
         if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
     if (HipFail(hipStreamSynchronize(stream))) return TQEX_STRING_ERR_KERNEL_LAUNCH;

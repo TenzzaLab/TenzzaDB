@@ -14,6 +14,7 @@
 #include "runtime/kernel_registry.hpp"
 #include "runtime/tcr_column_bridge.hpp"
 #include "runtime/tcr_expr_eval.hpp"
+#include "runtime/tcr_expr_eval_ext.hpp"
 #include "runtime/tcr_primitives_api.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/tzdb_table_function.hpp"
@@ -29,6 +30,7 @@
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -93,6 +95,18 @@ bool ValidateSupportedTypesAndCollation(const vector<LogicalType> &types,
 }
 
 bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_reason) {
+    // Allow DuckDB 1.3.0's SQL macro expansion for `split_part(src, delim, idx)`:
+    //   COALESCE(array_extract(string_split(src, delim), idx), '')
+    // without rejecting the intermediate LIST return type of `string_split`.
+    const Expression *sp_src = nullptr;
+    const Expression *sp_delim = nullptr;
+    const Expression *sp_idx = nullptr;
+    if (IsSplitPartCoalescePattern(expr, &sp_src, &sp_delim, &sp_idx)) {
+        return ValidateExprUnsupportedFunctions(*sp_src, fail_reason) &&
+               ValidateExprUnsupportedFunctions(*sp_delim, fail_reason) &&
+               ValidateExprUnsupportedFunctions(*sp_idx, fail_reason);
+    }
+
     TqexTcrDType expr_dt = TQEX_TCR_I64;
     if (!TryMapLogicalTypeToBridgeDType(expr.return_type, expr_dt)) {
         fail_reason = "Unsupported expression type: " + expr.return_type.ToString();
@@ -101,6 +115,71 @@ bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
         const std::string lname = StringUtil::Lower(fn.function.name);
+        // Allow DATE/TIMESTAMP +/- constant INTERVAL without failing on INTERVAL child type.
+        if ((lname == "+" || lname == "-") && fn.children.size() == 2 && fn.children[0] &&
+            fn.children[1] &&
+            (fn.return_type.id() == LogicalTypeId::DATE ||
+             fn.return_type.id() == LogicalTypeId::TIMESTAMP)) {
+            const LogicalTypeId id0 = fn.children[0]->return_type.id();
+            const LogicalTypeId id1 = fn.children[1]->return_type.id();
+            if ((id0 == LogicalTypeId::DATE || id0 == LogicalTypeId::TIMESTAMP) &&
+                IsSupportedConstantIntervalExpr(*fn.children[1])) {
+                return ValidateExprUnsupportedFunctions(*fn.children[0], fail_reason);
+            }
+            if (lname == "+" && IsSupportedConstantIntervalExpr(*fn.children[0]) &&
+                (id1 == LogicalTypeId::DATE || id1 == LogicalTypeId::TIMESTAMP)) {
+                return ValidateExprUnsupportedFunctions(*fn.children[1], fail_reason);
+            }
+        }
+        if (lname == "strftime" && fn.children.size() == 2 && fn.children[0] && fn.children[1]) {
+            const Expression *fmt_child = nullptr;
+            if ((fn.children[0]->return_type.id() == LogicalTypeId::DATE ||
+                 fn.children[0]->return_type.id() == LogicalTypeId::TIMESTAMP) &&
+                fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR) {
+                fmt_child = fn.children[1].get();
+            } else if (fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+                       (fn.children[1]->return_type.id() == LogicalTypeId::DATE ||
+                        fn.children[1]->return_type.id() == LogicalTypeId::TIMESTAMP)) {
+                fmt_child = fn.children[0].get();
+            }
+            if (fmt_child != nullptr &&
+                fmt_child->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+                const auto &fc = fmt_child->Cast<BoundConstantExpression>();
+                if (!fc.value.IsNull() && fc.value.type().id() == LogicalTypeId::VARCHAR) {
+                    if (!ValidateExtendedStrftimeFormat(StringValue::Get(fc.value), fail_reason)) {
+                        return false;
+                    }
+                }
+            }
+        } else if ((lname == "regexp_matches" || lname == "regexp_full_match" ||
+                    lname == "regexp_extract") &&
+                   fn.children.size() >= 2 && fn.children[1] &&
+                   fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                   fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR) {
+            const auto &pc = fn.children[1]->Cast<BoundConstantExpression>();
+            if (!pc.value.IsNull() && pc.value.type().id() == LogicalTypeId::VARCHAR) {
+                std::string opts_str;
+                const Expression *opts_child = nullptr;
+                if ((lname == "regexp_matches" || lname == "regexp_full_match") &&
+                    fn.children.size() == 3) {
+                    opts_child = fn.children[2].get();
+                } else if (lname == "regexp_extract" && fn.children.size() == 4) {
+                    opts_child = fn.children[3].get();
+                }
+                if (opts_child != nullptr &&
+                    opts_child->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                    opts_child->return_type.id() == LogicalTypeId::VARCHAR) {
+                    const auto &oc = opts_child->Cast<BoundConstantExpression>();
+                    if (!oc.value.IsNull() && oc.value.type().id() == LogicalTypeId::VARCHAR) {
+                        opts_str = StringValue::Get(oc.value);
+                    }
+                }
+                if (!ValidateExtendedRegexpPatternAndOptions(StringValue::Get(pc.value), opts_str,
+                                                          fail_reason)) {
+                    return false;
+                }
+            }
+        }
         if (lname == "date_trunc" || lname == "datetrunc") {
             bool supported = false;
             if (fn.children.size() == 2 && fn.children[0] && fn.children[1] &&

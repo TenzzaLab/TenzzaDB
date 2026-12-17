@@ -1,0 +1,1660 @@
+// SPDX-License-Identifier: Apache-2.0
+// Extended Zero-LibTorch GPU expression & string operators.
+// Strict -std=c++11.
+
+#include "runtime/tcr_expr_eval_ext.hpp"
+
+#include "include/tqex_execution_mode.hpp"
+#include "runtime/tcr_primitives_api.hpp"
+
+#include "duckdb/common/allocator.hpp"
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
+#include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/common/types/decimal.hpp"
+#include "duckdb/common/types/interval.hpp"
+#include "duckdb/common/types/string_type.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+#include <string>
+#include <vector>
+
+namespace duckdb {
+namespace tqex {
+
+namespace {
+
+// RAII owner for raw device buffers returned by self-allocating extended string C ABI functions.
+struct ScopedRawTcrViewGuard {
+    TqexTcrColumnView view;
+    int32_t device_id;
+
+    explicit ScopedRawTcrViewGuard(int32_t dev_id) : device_id(dev_id) {
+        std::memset(&view, 0, sizeof(view));
+    }
+
+    ~ScopedRawTcrViewGuard() {
+        const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
+        if (papi.device_free == nullptr) {
+            return;
+        }
+        void *ptrs[4];
+        ptrs[0] = view.data;
+        ptrs[1] = view.offsets;
+        ptrs[2] = view.lengths;
+        ptrs[3] = view.valid_bits;
+        for (int i = 0; i < 4; ++i) {
+            if (ptrs[i] == nullptr) {
+                continue;
+            }
+            bool dup = false;
+            for (int j = 0; j < i; ++j) {
+                if (ptrs[j] == ptrs[i]) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                (void)papi.device_free(ptrs[i], device_id);
+            }
+        }
+        view.data = nullptr;
+        view.offsets = nullptr;
+        view.lengths = nullptr;
+        view.valid_bits = nullptr;
+    }
+
+private:
+    ScopedRawTcrViewGuard(const ScopedRawTcrViewGuard &);
+    ScopedRawTcrViewGuard &operator=(const ScopedRawTcrViewGuard &);
+};
+
+// Copies a self-allocated native `TqexTcrColumnView` into a ref-counted `TcrDeviceColumn`
+// purely on GPU using identity gather (`MakeArangeI32OnGpu` + `tqex_tcr_gather_v1`).
+TcrDeviceColumn AdoptRawViewToOwnedColumnOnGpu(const TqexTcrColumnView &raw_view,
+                                               const LogicalType &out_ltype,
+                                               TqexTcrDType out_dtype, int32_t device_id) {
+    const uint64_t rows = raw_view.row_count;
+    if (rows == 0ULL) {
+        return AllocateDeviceColumn(out_ltype, out_dtype, 0ULL, 0ULL, true, device_id);
+    }
+    if (rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+        throw OutOfRangeException("Extended GPU string output exceeds 32-bit row gather capacity");
+    }
+
+    const uint64_t vcap =
+        (out_dtype == TQEX_TCR_VARCHAR) ? std::max<uint64_t>(16ULL, raw_view.byte_count) : 0ULL;
+    const bool has_valid = (raw_view.has_nulls != 0u && raw_view.valid_bits != nullptr);
+    TcrDeviceColumn dst =
+        AllocateDeviceColumn(out_ltype, out_dtype, rows, vcap, has_valid, device_id);
+
+    TqexTcrColumnView src_v = raw_view;
+    src_v.row_count = rows;
+    src_v.dtype = static_cast<int32_t>(out_dtype);
+    src_v.storage_kind = TQEX_TCR_STORAGE_FLAT;
+    if (out_dtype == TQEX_TCR_VARCHAR && src_v.byte_count == 0ULL && src_v.data == nullptr) {
+        src_v.data = dst.data.Data();
+    }
+
+    TcrDeviceBuffer d_arange = MakeArangeI32OnGpu(0LL, rows, device_id);
+    TqexTcrColumnView dst_v = dst.MakeMutableView();
+    const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
+    CheckTcrStatus(papi.gather(&src_v, d_arange.As<int32_t>(), rows, 0u, &dst_v, device_id),
+                   "AdoptRawViewToOwnedColumnOnGpu:gather");
+    dst.row_count = rows;
+    dst.byte_count = (out_dtype == TQEX_TCR_VARCHAR) ? dst_v.byte_count : 0ULL;
+    dst.has_nulls = (dst_v.has_nulls != 0u);
+    if (out_dtype == TQEX_TCR_VARCHAR) {
+        EnsureVarcharLengthsOnGpu(dst, device_id);
+    }
+    return dst;
+}
+
+bool HasAnyColumnOrRuntimeRef(const Expression &expr) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF ||
+        cls == ExpressionClass::BOUND_PARAMETER || cls == ExpressionClass::BOUND_SUBQUERY ||
+        cls == ExpressionClass::BOUND_AGGREGATE || cls == ExpressionClass::BOUND_WINDOW ||
+        cls == ExpressionClass::BOUND_UNNEST) {
+        return true;
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!found && HasAnyColumnOrRuntimeRef(child)) {
+            found = true;
+        }
+    });
+    return found;
+}
+
+bool TryEvalConstantScalar(ClientContext &client, const Expression &expr, Value &out_val) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+        out_val = expr.Cast<BoundConstantExpression>().value;
+        return true;
+    }
+    if (!expr.IsFoldable() || !expr.IsScalar() || expr.IsVolatile() || expr.HasParameter() ||
+        expr.HasSubquery() || HasAnyColumnOrRuntimeRef(expr) || ExprContainsErrorFunction(expr)) {
+        return false;
+    }
+    return ExpressionExecutor::TryEvaluateScalar(client, expr, out_val);
+}
+
+bool TryExtractConstVarcharScalar(ClientContext &client, const Expression &expr, bool &is_null,
+                                  std::string &out_str) {
+    Value v;
+    if (!TryEvalConstantScalar(client, expr, v)) {
+        return false;
+    }
+    if (v.IsNull()) {
+        is_null = true;
+        out_str.clear();
+        return true;
+    }
+    if (v.type().id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    is_null = false;
+    out_str = StringValue::Get(v);
+    return true;
+}
+
+bool TryExtractConstInt64Scalar(ClientContext &client, const Expression &expr, bool &is_null,
+                                int64_t &out_val) {
+    Value v;
+    if (!TryEvalConstantScalar(client, expr, v)) {
+        return false;
+    }
+    if (v.IsNull()) {
+        is_null = true;
+        out_val = 0LL;
+        return true;
+    }
+    is_null = false;
+    switch (v.type().id()) {
+    case LogicalTypeId::TINYINT:
+        out_val = static_cast<int64_t>(TinyIntValue::Get(v));
+        return true;
+    case LogicalTypeId::SMALLINT:
+        out_val = static_cast<int64_t>(SmallIntValue::Get(v));
+        return true;
+    case LogicalTypeId::INTEGER:
+        out_val = static_cast<int64_t>(IntegerValue::Get(v));
+        return true;
+    case LogicalTypeId::BIGINT:
+        out_val = BigIntValue::Get(v);
+        return true;
+    case LogicalTypeId::UTINYINT:
+        out_val = static_cast<int64_t>(UTinyIntValue::Get(v));
+        return true;
+    case LogicalTypeId::USMALLINT:
+        out_val = static_cast<int64_t>(USmallIntValue::Get(v));
+        return true;
+    case LogicalTypeId::UINTEGER:
+        out_val = static_cast<int64_t>(UIntegerValue::Get(v));
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool TryExtractConstEmptyVarchar(const Expression &expr) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    const BoundConstantExpression &c = expr.Cast<BoundConstantExpression>();
+    return !c.value.IsNull() && c.return_type.id() == LogicalTypeId::VARCHAR &&
+           StringValue::Get(c.value).empty();
+}
+
+TqexTcrColumnView MakeConstNullVarcharBroadcastView() {
+    TqexTcrColumnView v;
+    std::memset(&v, 0, sizeof(v));
+    v.dtype = static_cast<int32_t>(TQEX_TCR_VARCHAR);
+    v.storage_kind = static_cast<int32_t>(TQEX_TCR_STORAGE_FLAT);
+    v.row_count = 1ULL;
+    v.has_nulls = 1u;
+    return v;
+}
+
+void FlattenConcatOpTree(const Expression &expr, std::vector<const Expression *> &leaves) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+        expr.return_type.id() == LogicalTypeId::VARCHAR) {
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        if (fn.function.name == "||" && fn.children.size() == 2 && fn.children[0] &&
+            fn.children[1] && fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+            fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR) {
+            FlattenConcatOpTree(*fn.children[0], leaves);
+            FlattenConcatOpTree(*fn.children[1], leaves);
+            return;
+        }
+    }
+    leaves.push_back(&expr);
+}
+
+bool EvalStringConcatBatchOnGpu(TcrExecRuntimeState &state, const StringExprEngineApiTable &api,
+                                const std::vector<TqexTcrColumnView> &views, uint8_t mode,
+                                const char *sep_ptr, uint32_t sep_len, uint8_t sep_is_null,
+                                const LogicalType &out_ltype, TcrDeviceColumn &out_col) {
+    ScopedRawTcrViewGuard raw_guard(state.device_id);
+    const int32_t rc = api.string_concat(views.data(), static_cast<uint32_t>(views.size()), mode,
+                                         sep_ptr, sep_len, sep_is_null, &raw_guard.view,
+                                         state.device_id);
+    if (rc == TQEX_STRING_ERR_UNSUPPORTED_OP) {
+        return HandleExtendedOpUnsupportedOrThrow(state, "concat",
+                                             "unsupported GPU string concatenation inputs");
+    }
+    if (rc != TQEX_STRING_OK) {
+        MapStringEngineStatusToDuckDBException(rc, "tqex_string_concat_v1");
+    }
+    out_col = AdoptRawViewToOwnedColumnOnGpu(raw_guard.view, out_ltype, TQEX_TCR_VARCHAR,
+                                             state.device_id);
+    state.RecordVariant("str.concat", "string_concat");
+    state.RecordKernelLaunch(1ULL);
+    return true;
+}
+
+bool TryMapTryCastTargetKind(const LogicalType &target_type, TqexTryCastTargetKind &kind_out,
+                             TqexTcrDType &phys_dtype_out, int32_t &dec_w_out,
+                             int32_t &dec_s_out) {
+    dec_w_out = 0;
+    dec_s_out = 0;
+    switch (target_type.id()) {
+    case LogicalTypeId::TINYINT:
+        kind_out = TQEX_TRYCAST_I8;
+        phys_dtype_out = TQEX_TCR_I8;
+        return true;
+    case LogicalTypeId::SMALLINT:
+        kind_out = TQEX_TRYCAST_I16;
+        phys_dtype_out = TQEX_TCR_I16;
+        return true;
+    case LogicalTypeId::INTEGER:
+        kind_out = TQEX_TRYCAST_I32;
+        phys_dtype_out = TQEX_TCR_I32;
+        return true;
+    case LogicalTypeId::BIGINT:
+        kind_out = TQEX_TRYCAST_I64;
+        phys_dtype_out = TQEX_TCR_I64;
+        return true;
+    case LogicalTypeId::UTINYINT:
+        kind_out = TQEX_TRYCAST_U8;
+        phys_dtype_out = TQEX_TCR_U8;
+        return true;
+    case LogicalTypeId::USMALLINT:
+        kind_out = TQEX_TRYCAST_U16;
+        phys_dtype_out = TQEX_TCR_U16;
+        return true;
+    case LogicalTypeId::UINTEGER:
+        kind_out = TQEX_TRYCAST_U32;
+        phys_dtype_out = TQEX_TCR_U32;
+        return true;
+    case LogicalTypeId::UBIGINT:
+        kind_out = TQEX_TRYCAST_U64;
+        phys_dtype_out = TQEX_TCR_U64;
+        return true;
+    case LogicalTypeId::FLOAT:
+        kind_out = TQEX_TRYCAST_F32;
+        phys_dtype_out = TQEX_TCR_F32;
+        return true;
+    case LogicalTypeId::DOUBLE:
+        kind_out = TQEX_TRYCAST_F64;
+        phys_dtype_out = TQEX_TCR_F64;
+        return true;
+    case LogicalTypeId::BOOLEAN:
+        kind_out = TQEX_TRYCAST_BOOL;
+        phys_dtype_out = TQEX_TCR_BOOL;
+        return true;
+    case LogicalTypeId::DATE:
+        kind_out = TQEX_TRYCAST_DATE;
+        phys_dtype_out = TQEX_TCR_I32;
+        return true;
+    case LogicalTypeId::TIMESTAMP:
+        kind_out = TQEX_TRYCAST_TIMESTAMP;
+        phys_dtype_out = TQEX_TCR_I64;
+        return true;
+    case LogicalTypeId::DECIMAL: {
+        const uint8_t w = DecimalType::GetWidth(target_type);
+        const uint8_t s = DecimalType::GetScale(target_type);
+        if (w >= 1u && w <= 18u && s <= w) {
+            kind_out = TQEX_TRYCAST_DECIMAL64;
+            // TcrDeviceColumn stores all DECIMAL(w <= 18, s) in TQEX_TCR_I64.
+            phys_dtype_out = TQEX_TCR_I64;
+            dec_w_out = static_cast<int32_t>(w);
+            dec_s_out = static_cast<int32_t>(s);
+            return true;
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+bool TryExtractConstIntervalInt64Local(const Expression &expr, int64_t &out_val) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        const std::string lname = StringUtil::Lower(fn.function.name);
+        if (lname == "trunc" && fn.children.size() == 1 && fn.children[0]) {
+            return TryExtractConstIntervalInt64Local(*fn.children[0], out_val);
+        }
+    }
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        const BoundCastExpression &ce = expr.Cast<BoundCastExpression>();
+        if (!ce.try_cast && ce.child) {
+            return TryExtractConstIntervalInt64Local(*ce.child, out_val);
+        }
+    }
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    const BoundConstantExpression &c = expr.Cast<BoundConstantExpression>();
+    if (c.value.IsNull()) {
+        return false;
+    }
+    switch (c.return_type.id()) {
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+        out_val = c.value.GetValue<int64_t>();
+        return true;
+    case LogicalTypeId::DOUBLE:
+    case LogicalTypeId::FLOAT: {
+        const double d = c.value.GetValue<double>();
+        if (d >= -1e15 && d <= 1e15) {
+            out_val = static_cast<int64_t>(d);
+            return true;
+        }
+        return false;
+    }
+    default:
+        return false;
+    }
+}
+
+} // namespace
+
+// ============================================================================
+// Plan-Time Validation & Pattern Matching Helpers
+// ============================================================================
+
+bool IsSplitPartCoalescePattern(const Expression &expr, const Expression **src_out,
+                                const Expression **delim_out, const Expression **idx_out) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_OPERATOR ||
+        expr.GetExpressionType() != ExpressionType::OPERATOR_COALESCE ||
+        expr.return_type.id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    const BoundOperatorExpression &op = expr.Cast<BoundOperatorExpression>();
+    if (op.children.size() != 2 || !op.children[0] || !op.children[1]) {
+        return false;
+    }
+    if (!TryExtractConstEmptyVarchar(*op.children[1])) {
+        return false;
+    }
+    if (op.children[0]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+        return false;
+    }
+    const BoundFunctionExpression &ext_fn = op.children[0]->Cast<BoundFunctionExpression>();
+    const std::string ext_name = StringUtil::Lower(ext_fn.function.name);
+    if ((ext_name != "array_extract" && ext_name != "list_extract") ||
+        ext_fn.children.size() != 2 || !ext_fn.children[0] || !ext_fn.children[1] ||
+        ext_fn.return_type.id() != LogicalTypeId::VARCHAR ||
+        !ext_fn.children[1]->return_type.IsIntegral()) {
+        return false;
+    }
+    if (ext_fn.children[0]->GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+        return false;
+    }
+    const BoundFunctionExpression &sp_fn = ext_fn.children[0]->Cast<BoundFunctionExpression>();
+    const std::string sp_name = StringUtil::Lower(sp_fn.function.name);
+    if ((sp_name != "string_split" && sp_name != "str_split" &&
+         sp_name != "string_to_array" && sp_name != "split") ||
+        sp_fn.children.size() != 2 || !sp_fn.children[0] || !sp_fn.children[1] ||
+        sp_fn.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
+        sp_fn.children[1]->return_type.id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    if (src_out != nullptr) {
+        *src_out = sp_fn.children[0].get();
+    }
+    if (delim_out != nullptr) {
+        *delim_out = sp_fn.children[1].get();
+    }
+    if (idx_out != nullptr) {
+        *idx_out = ext_fn.children[1].get();
+    }
+    return true;
+}
+
+bool ValidateExtendedStrftimeFormat(const std::string &fmt, std::string &fail_reason) {
+    if (fmt.size() > 256u) {
+        fail_reason = "UNSUPPORTED_STRFTIME: format string exceeds 256 bytes";
+        return false;
+    }
+    for (size_t i = 0; i < fmt.size(); ++i) {
+        if (fmt[i] != '%') {
+            continue;
+        }
+        if (i + 1u >= fmt.size()) {
+            fail_reason = "UNSUPPORTED_STRFTIME: trailing bare '%' specifier";
+            return false;
+        }
+        const char sp = fmt[++i];
+        switch (sp) {
+        case 'Y':
+        case 'm':
+        case 'd':
+        case 'H':
+        case 'M':
+        case 'S':
+        case 'j':
+        case 'w':
+        case 'u':
+        case 'V':
+        case 'a':
+        case 'A':
+        case 'b':
+        case 'B':
+        case '%':
+            break;
+        default:
+            fail_reason = std::string("UNSUPPORTED_STRFTIME: unsupported format specifier '%") +
+                          sp + "'";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ValidateExtendedRegexpPatternAndOptions(const std::string &pat, const std::string &opts,
+                                          std::string &fail_reason) {
+    for (size_t i = 0; i < opts.size(); ++i) {
+        const char ch = opts[i];
+        if (ch != 'i' && ch != 'c' && ch != 's' && ch != 'p') {
+            fail_reason =
+                std::string("UNSUPPORTED_REGEXP: unsupported regex option flag '") + ch + "'";
+            return false;
+        }
+    }
+    bool in_char_class = false;
+    for (size_t i = 0; i < pat.size(); ++i) {
+        const char c = pat[i];
+        if (c == '\\') {
+            if (i + 1u >= pat.size()) {
+                fail_reason = "UNSUPPORTED_REGEXP: trailing backslash in pattern";
+                return false;
+            }
+            const char nx = pat[++i];
+            if (!in_char_class && nx >= '1' && nx <= '9') {
+                fail_reason = "UNSUPPORTED_REGEXP: backreferences are unsupported on GPU";
+                return false;
+            }
+            if (nx == 'p' || nx == 'P') {
+                fail_reason = "UNSUPPORTED_REGEXP: Unicode property classes are unsupported on GPU";
+                return false;
+            }
+            continue;
+        }
+        if (in_char_class) {
+            if (c == ']') {
+                in_char_class = false;
+            }
+            continue;
+        }
+        if (c == '[') {
+            in_char_class = true;
+            if (i + 1u < pat.size() && pat[i + 1u] == '^') {
+                ++i;
+            }
+            if (i + 1u < pat.size() && pat[i + 1u] == ']') {
+                ++i;
+            }
+            continue;
+        }
+        if (c == '(' && i + 1u < pat.size() && pat[i + 1u] == '?') {
+            if (i + 2u < pat.size() && pat[i + 2u] == ':') {
+                // Non-capturing group `(?:...)` is supported natively.
+                continue;
+            }
+            fail_reason = "UNSUPPORTED_REGEXP: lookarounds and inline flags are unsupported on GPU";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool IsSupportedConstantIntervalExpr(const Expression &expr) {
+    if (expr.return_type.id() != LogicalTypeId::INTERVAL) {
+        return false;
+    }
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+        return true;
+    }
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        const BoundCastExpression &ce = expr.Cast<BoundCastExpression>();
+        if (!ce.try_cast && ce.child) {
+            if (ce.child->return_type.id() == LogicalTypeId::INTERVAL) {
+                return IsSupportedConstantIntervalExpr(*ce.child);
+            }
+            if (ce.child->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                ce.child->return_type.id() == LogicalTypeId::VARCHAR) {
+                const BoundConstantExpression &c = ce.child->Cast<BoundConstantExpression>();
+                if (c.value.IsNull()) {
+                    return true;
+                }
+                interval_t iv;
+                return Interval::FromString(StringValue::Get(c.value), iv);
+            }
+        }
+        return false;
+    }
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        if (fn.children.size() == 1 && fn.children[0]) {
+            const std::string lname = StringUtil::Lower(fn.function.name);
+            int64_t dummy = 0LL;
+            if (TryExtractConstIntervalInt64Local(*fn.children[0], dummy) &&
+                (lname == "to_months" || lname == "to_quarters" || lname == "to_years" ||
+                 lname == "to_decades" || lname == "to_centuries" || lname == "to_millennia" ||
+                 lname == "to_days" || lname == "to_weeks" || lname == "to_hours" ||
+                 lname == "to_minutes" || lname == "to_seconds" || lname == "to_microseconds")) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool HandleExtendedOpUnsupportedOrThrow(TcrExecRuntimeState &state, const char *op_name,
+                                   const std::string &detail) {
+    if (IsTqexRequired(state.exec_ctx.client)) {
+        throw NotImplementedException(std::string("NATIVE_PLAN_UNAVAILABLE: ") +
+                                      (op_name != nullptr ? op_name : "extended_op") + ": " + detail);
+    }
+    return false;
+}
+
+// ============================================================================
+// Runtime Extended GPU Evaluators
+// ============================================================================
+
+bool TryEvalExtendedStringTransformOnGpu(TcrExecRuntimeState &state, int32_t op_code,
+                                      const char *op_name, const TcrDeviceColumn &src_col,
+                                      const TqexLikePatternDesc *pat_ptr,
+                                      const TqexStringSliceDesc *slice_ptr,
+                                      const LogicalType &out_ltype, TcrDeviceColumn &out_col) {
+    CheckNonBinaryCollationInTypeOrThrow(src_col.logical_type);
+    CheckNonBinaryCollationInTypeOrThrow(out_ltype);
+    if (pat_ptr != nullptr && pat_ptr->collation_is_non_binary != 0u) {
+        throw NotImplementedException("NON_BINARY_COLLATION in string operation");
+    }
+    if (slice_ptr != nullptr && slice_ptr->collation_is_non_binary != 0u) {
+        throw NotImplementedException("NON_BINARY_COLLATION in string operation");
+    }
+    if (src_col.dtype != TQEX_TCR_VARCHAR) {
+        throw InternalException("TryEvalExtendedStringTransformOnGpu requires VARCHAR input");
+    }
+    const StringExprEngineApiTable &api = GetStringExprEngineApi();
+    if (!api.library_loaded) {
+        return HandleExtendedOpUnsupportedOrThrow(state, op_name, "native library unavailable");
+    }
+    if (src_col.row_count == 0ULL) {
+        out_col =
+            AllocateDeviceColumn(out_ltype, TQEX_TCR_VARCHAR, 0ULL, 0ULL, true, state.device_id);
+        return true;
+    }
+
+    const TcrDeviceColumn *eff_src = &src_col;
+    TcrDeviceColumn flat_holder;
+    const bool force_flat_str = (state.forced_variant == "str.s2_tcr_flat");
+    if (force_flat_str && src_col.IsStoreRef()) {
+        flat_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
+        eff_src = &flat_holder;
+    }
+
+    const bool is_compressed_src =
+        (eff_src->storage_kind == TQEX_TCR_STORAGE_VARCHAR_NATIVE_REF ||
+         eff_src->storage_kind == TQEX_TCR_STORAGE_VARCHAR_DICT_REF);
+    uint64_t varchar_cap = 0ULL;
+    if (is_compressed_src && eff_src->byte_count == 0ULL) {
+        varchar_cap = std::max<uint64_t>(4096ULL, eff_src->row_count * 16ULL);
+        const uint64_t kMaxInitialGuess = 256ULL << 20;
+        if (varchar_cap > kMaxInitialGuess) {
+            varchar_cap = kMaxInitialGuess;
+        }
+    } else if (op_code == TQEX_STR_OP_LOWER_UTF8_BMP || op_code == TQEX_STR_OP_UPPER_UTF8_BMP) {
+        // Rare 1:1 BMP folds can change UTF-8 byte length (e.g., 2 <-> 3 bytes).
+        varchar_cap = std::max<uint64_t>(16ULL, eff_src->byte_count + (eff_src->byte_count / 2ULL) +
+                                                    16ULL);
+    } else {
+        varchar_cap = std::max<uint64_t>(16ULL, eff_src->byte_count);
+    }
+
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        TcrDeviceColumn dst = AllocateDeviceColumn(out_ltype, TQEX_TCR_VARCHAR, eff_src->row_count,
+                                                   varchar_cap, true, state.device_id);
+        const TqexTcrColumnView src_view = eff_src->MakeView();
+        TqexTcrColumnView dst_view = dst.MakeMutableView();
+        int32_t rc = TQEX_STRING_ERR_UNSUPPORTED_OP;
+        if (is_compressed_src) {
+            if (api.string_eval_compressed_v2 != nullptr) {
+                rc = api.string_eval_compressed_v2(&src_view, op_code, pat_ptr, slice_ptr, nullptr,
+                                                   &dst_view, state.device_id);
+            } else if (api.string_eval_compressed != nullptr) {
+                rc = api.string_eval_compressed(&src_view, op_code, pat_ptr, slice_ptr, &dst_view,
+                                                state.device_id);
+            } else {
+                return HandleExtendedOpUnsupportedOrThrow(state, op_name,
+                                                     "compressed string engine unavailable");
+            }
+        } else {
+            if (api.string_tcr_flat_eval_v2 != nullptr) {
+                rc = api.string_tcr_flat_eval_v2(&src_view, op_code, pat_ptr, slice_ptr, nullptr,
+                                                 &dst_view, state.device_id);
+            } else if (api.string_tcr_flat_eval != nullptr) {
+                rc = api.string_tcr_flat_eval(&src_view, op_code, pat_ptr, slice_ptr, &dst_view,
+                                              state.device_id);
+            } else {
+                return HandleExtendedOpUnsupportedOrThrow(state, op_name,
+                                                     "flat string engine unavailable");
+            }
+        }
+        if (rc == TQEX_STRING_ERR_UNSUPPORTED_OP) {
+            return HandleExtendedOpUnsupportedOrThrow(
+                state, op_name,
+                "input contains characters or options outside native GPU string support");
+        }
+        if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL && attempt < 3) {
+            uint64_t next_cap = std::max<uint64_t>(dst_view.byte_count, varchar_cap * 2ULL);
+            const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;
+            if (next_cap > kMaxFlatVarcharCap && dst_view.byte_count <= kMaxFlatVarcharCap) {
+                next_cap = (dst_view.byte_count > varchar_cap) ? dst_view.byte_count
+                                                               : kMaxFlatVarcharCap;
+            }
+            if (next_cap > varchar_cap) {
+                varchar_cap = next_cap;
+                continue;
+            }
+        }
+        if (rc != TQEX_STRING_OK) {
+            MapStringEngineStatusToDuckDBException(rc, op_name);
+        }
+        dst.row_count = dst_view.row_count;
+        dst.byte_count = dst_view.byte_count;
+        dst.has_nulls = (dst_view.has_nulls != 0u);
+        EnsureVarcharLengthsOnGpu(dst, state.device_id);
+        state.RecordVariant(is_compressed_src ? "str.s1_compressed" : "str.s2_tcr_flat",
+                            is_compressed_src ? "filtered_string_contains_count"
+                                              : "string_tcr_flat");
+        state.RecordKernelLaunch(1ULL);
+        out_col = std::move(dst);
+        return true;
+    }
+    return false;
+}
+
+bool TryEvalInListOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
+                        const BoundOperatorExpression &op, ExprLoweringSite site,
+                        TcrDeviceColumn &out_col) {
+    const ExpressionType et = op.GetExpressionType();
+    if ((et != ExpressionType::COMPARE_IN && et != ExpressionType::COMPARE_NOT_IN) ||
+        op.children.empty() || !op.children[0]) {
+        return false;
+    }
+    const StringExprEngineApiTable &api = GetStringExprEngineApi();
+    if (!api.library_loaded || api.expr_eval_in_list == nullptr) {
+        return false;
+    }
+    const bool is_not_in = (et == ExpressionType::COMPARE_NOT_IN);
+    const LogicalType &lhs_type = op.children[0]->return_type;
+    CheckNonBinaryCollationInTypeOrThrow(lhs_type);
+
+    // Handle SQLNULL LHS cleanly: empty list -> FALSE (IN) / TRUE (NOT IN); non-empty -> NULL.
+    if (lhs_type.id() == LogicalTypeId::SQLNULL) {
+        if (op.children.size() == 1u) {
+            out_col = MakeConstantColumnOnGpu(Value::BOOLEAN(is_not_in), LogicalType::BOOLEAN,
+                                              input.row_count, state.device_id);
+        } else {
+            out_col =
+                MakeAllNullColumnOnGpu(LogicalType::BOOLEAN, input.row_count, state.device_id);
+        }
+        state.RecordVariant("expr.in_list", "expr_in_list");
+        state.RecordKernelLaunch(1ULL);
+        return true;
+    }
+
+    TqexTcrDType lhs_dt = TQEX_TCR_I64;
+    if (!TryMapLogicalTypeToBridgeDType(lhs_type, lhs_dt)) {
+        return false;
+    }
+
+    // Verify all RHS list entries are foldable constants and collect non-NULL values.
+    std::vector<Value> non_null_vals;
+    non_null_vals.reserve(op.children.size() > 1u ? op.children.size() - 1u : 0u);
+    uint8_t list_has_null = 0u;
+    for (size_t i = 1u; i < op.children.size(); ++i) {
+        if (!op.children[i]) {
+            return false;
+        }
+        CheckNonBinaryCollationInTypeOrThrow(op.children[i]->return_type);
+        Value val;
+        if (!TryEvalConstantScalar(state.exec_ctx.client, *op.children[i], val)) {
+            return false;
+        }
+        if (val.IsNull()) {
+            list_has_null = 1u;
+            continue;
+        }
+        if (val.type() != lhs_type) {
+            Value cast_val;
+            string err_msg;
+            if (!val.TryCastAs(state.exec_ctx.client, lhs_type, cast_val, &err_msg)) {
+                return false;
+            }
+            val = std::move(cast_val);
+        }
+        non_null_vals.push_back(std::move(val));
+    }
+
+    TcrDeviceColumn lhs = EvaluateExprOnGpu(state, input, *op.children[0], site);
+    if (lhs.row_count == 0ULL) {
+        out_col = AllocateDeviceColumn(LogicalType::BOOLEAN, TQEX_TCR_BOOL, 0ULL, 0ULL, true,
+                                       state.device_id);
+        return true;
+    }
+
+    TcrDeviceColumn list_col;
+    TqexTcrColumnView list_view;
+    std::memset(&list_view, 0, sizeof(list_view));
+    const TqexTcrColumnView *list_view_ptr = nullptr;
+    if (!non_null_vals.empty()) {
+        vector<LogicalType> list_types;
+        list_types.push_back(lhs_type);
+        ColumnDataCollection list_coll(state.exec_ctx.client, list_types);
+        ColumnDataAppendState append_state;
+        list_coll.InitializeAppend(append_state);
+        DataChunk chunk;
+        chunk.Initialize(Allocator::Get(state.exec_ctx.client), list_types);
+
+        const size_t total = non_null_vals.size();
+        for (size_t off = 0u; off < total; off += STANDARD_VECTOR_SIZE) {
+            const idx_t batch =
+                static_cast<idx_t>(std::min<size_t>(STANDARD_VECTOR_SIZE, total - off));
+            chunk.Reset();
+            for (idx_t j = 0; j < batch; ++j) {
+                chunk.data[0].SetValue(j, non_null_vals[off + static_cast<size_t>(j)]);
+            }
+            chunk.SetCardinality(batch);
+            list_coll.Append(append_state, chunk);
+        }
+        vector<ColumnBinding> single_binding;
+        single_binding.push_back(ColumnBinding(0, 0));
+        TcrDeviceTable uploaded =
+            UploadCollectionToTcrTable(list_coll, single_binding, state.device_id);
+        list_col = std::move(uploaded.columns[0]);
+        list_view = list_col.MakeView();
+        list_view_ptr = &list_view;
+    }
+
+    TcrDeviceColumn dst = AllocateDeviceColumn(LogicalType::BOOLEAN, TQEX_TCR_BOOL, lhs.row_count,
+                                               0ULL, true, state.device_id);
+    const TqexTcrColumnView lhs_view = lhs.MakeView();
+    TqexTcrColumnView dst_view = dst.MakeMutableView();
+
+    const int32_t rc =
+        api.expr_eval_in_list(&lhs_view, list_view_ptr, list_has_null, is_not_in ? 1u : 0u,
+                              &dst_view, state.device_id);
+    if (rc == TQEX_EXPR_ERR_UNSUPPORTED) {
+        return HandleExtendedOpUnsupportedOrThrow(state, "in_list",
+                                             "unsupported IN/NOT IN list column type");
+    }
+    if (rc != TQEX_EXPR_OK) {
+        MapExprEngineStatusToDuckDBException(rc, "tqex_expr_eval_in_list_v1");
+    }
+    dst.row_count = dst_view.row_count;
+    dst.has_nulls = (dst_view.has_nulls != 0u);
+    state.RecordVariant("expr.in_list", "expr_in_list");
+    state.RecordKernelLaunch(1ULL);
+    out_col = std::move(dst);
+    return true;
+}
+
+bool TryEvalStrftimeOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
+                          const BoundFunctionExpression &fn, ExprLoweringSite site,
+                          TcrDeviceColumn &out_col) {
+    if (fn.children.size() != 2 || !fn.children[0] || !fn.children[1] ||
+        fn.return_type.id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
+    const StringExprEngineApiTable &api = GetStringExprEngineApi();
+    if (!api.library_loaded || api.expr_eval_strftime == nullptr) {
+        return HandleExtendedOpUnsupportedOrThrow(state, "strftime",
+                                             "tqex_expr_eval_strftime_v1 unavailable");
+    }
+
+    const Expression *temporal_expr = nullptr;
+    const Expression *fmt_expr = nullptr;
+    const LogicalTypeId id0 = fn.children[0]->return_type.id();
+    const LogicalTypeId id1 = fn.children[1]->return_type.id();
+    if ((id0 == LogicalTypeId::DATE || id0 == LogicalTypeId::TIMESTAMP) &&
+        id1 == LogicalTypeId::VARCHAR) {
+        temporal_expr = fn.children[0].get();
+        fmt_expr = fn.children[1].get();
+    } else if (id0 == LogicalTypeId::VARCHAR &&
+               (id1 == LogicalTypeId::DATE || id1 == LogicalTypeId::TIMESTAMP)) {
+        fmt_expr = fn.children[0].get();
+        temporal_expr = fn.children[1].get();
+    } else {
+        return false;
+    }
+
+    bool fmt_is_null = false;
+    std::string fmt_str;
+    if (!TryExtractConstVarcharScalar(state.exec_ctx.client, *fmt_expr, fmt_is_null, fmt_str)) {
+        return HandleExtendedOpUnsupportedOrThrow(state, "strftime",
+                                             "non-constant STRFTIME format string is unsupported");
+    }
+    if (fmt_is_null) {
+        out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+        state.RecordVariant("expr.strftime", "expr_strftime");
+        state.RecordKernelLaunch(1ULL);
+        return true;
+    }
+    std::string fmt_err;
+    if (!ValidateExtendedStrftimeFormat(fmt_str, fmt_err)) {
+        return HandleExtendedOpUnsupportedOrThrow(state, "strftime", fmt_err);
+    }
+
+    TcrDeviceColumn temporal_col = EvaluateExprOnGpu(state, input, *temporal_expr, site);
+    if (temporal_col.row_count == 0ULL) {
+        out_col = AllocateDeviceColumn(fn.return_type, TQEX_TCR_VARCHAR, 0ULL, 0ULL, true,
+                                       state.device_id);
+        return true;
+    }
+
+    const uint64_t est_per_row =
+        std::max<uint64_t>(16ULL, static_cast<uint64_t>(fmt_str.size()) * 2ULL);
+    uint64_t byte_cap = std::max<uint64_t>(64ULL, temporal_col.row_count * est_per_row);
+    const uint64_t kMaxInitialGuess = 256ULL << 20;
+    if (byte_cap > kMaxInitialGuess) {
+        byte_cap = kMaxInitialGuess;
+    }
+
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        TcrDeviceColumn dst = AllocateDeviceColumn(fn.return_type, TQEX_TCR_VARCHAR,
+                                                   temporal_col.row_count, byte_cap, true,
+                                                   state.device_id);
+        const TqexTcrColumnView src_view = temporal_col.MakeView();
+        TqexTcrColumnView dst_view = dst.MakeMutableView();
+        const int32_t rc =
+            api.expr_eval_strftime(&src_view, fmt_str.data(), static_cast<uint32_t>(fmt_str.size()),
+                                   &dst_view, state.device_id);
+        if (rc == TQEX_EXPR_ERR_BUFFER_TOO_SMALL && attempt < 2) {
+            uint64_t next_cap = std::max<uint64_t>(dst_view.byte_count, byte_cap * 2ULL);
+            const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;
+            if (next_cap > kMaxFlatVarcharCap && dst_view.byte_count <= kMaxFlatVarcharCap) {
+                next_cap = dst_view.byte_count;
+            }
+            if (next_cap > byte_cap) {
+                byte_cap = next_cap;
+                continue;
+            }
+        }
+        if (rc == TQEX_EXPR_ERR_UNSUPPORTED) {
+            return HandleExtendedOpUnsupportedOrThrow(state, "strftime",
+                                                 "unsupported STRFTIME format or temporal type");
+        }
+        if (rc != TQEX_EXPR_OK) {
+            MapExprEngineStatusToDuckDBException(rc, "tqex_expr_eval_strftime_v1");
+        }
+        dst.row_count = dst_view.row_count;
+        dst.byte_count = dst_view.byte_count;
+        dst.has_nulls = (dst_view.has_nulls != 0u);
+        EnsureVarcharLengthsOnGpu(dst, state.device_id);
+        state.RecordVariant("expr.strftime", "expr_strftime");
+        state.RecordKernelLaunch(1ULL);
+        out_col = std::move(dst);
+        return true;
+    }
+    return false;
+}
+
+bool TryEvalTryCastVarcharOnGpu(TcrExecRuntimeState &state, const TcrDeviceColumn &src_col,
+                                const LogicalType &target_type, TcrDeviceColumn &out_col) {
+    CheckNonBinaryCollationInTypeOrThrow(src_col.logical_type);
+    CheckNonBinaryCollationInTypeOrThrow(target_type);
+    if (src_col.dtype != TQEX_TCR_VARCHAR) {
+        return false;
+    }
+    if (target_type.id() == LogicalTypeId::VARCHAR) {
+        out_col = ShareTcrColumn(src_col);
+        out_col.logical_type = target_type;
+        return true;
+    }
+    const StringExprEngineApiTable &api = GetStringExprEngineApi();
+    if (!api.library_loaded || api.expr_eval_try_cast_varchar == nullptr) {
+        return false;
+    }
+    TqexTryCastTargetKind target_kind = TQEX_TRYCAST_I64;
+    TqexTcrDType phys_dtype = TQEX_TCR_I64;
+    int32_t dec_w = 0;
+    int32_t dec_s = 0;
+    if (!TryMapTryCastTargetKind(target_type, target_kind, phys_dtype, dec_w, dec_s)) {
+        return false;
+    }
+    if (src_col.row_count == 0ULL) {
+        out_col =
+            AllocateDeviceColumn(target_type, phys_dtype, 0ULL, 0ULL, true, state.device_id);
+        return true;
+    }
+
+    TcrDeviceColumn dst = AllocateDeviceColumn(target_type, phys_dtype, src_col.row_count, 0ULL,
+                                               true, state.device_id);
+    const TqexTcrColumnView src_view = src_col.MakeView();
+    TqexTcrColumnView dst_view = dst.MakeMutableView();
+
+    const int32_t rc = api.expr_eval_try_cast_varchar(
+        &src_view, static_cast<int32_t>(target_kind), dec_w, dec_s, &dst_view, state.device_id);
+    if (rc == TQEX_EXPR_ERR_UNSUPPORTED) {
+        return HandleExtendedOpUnsupportedOrThrow(state, "try_cast_varchar",
+                                             "unsupported TRY_CAST target type");
+    }
+    if (rc != TQEX_EXPR_OK) {
+        MapExprEngineStatusToDuckDBException(rc, "tqex_expr_eval_try_cast_varchar_v1");
+    }
+    dst.row_count = dst_view.row_count;
+    dst.has_nulls = (dst_view.has_nulls != 0u);
+    state.RecordVariant("expr.try_cast_varchar", "expr_try_cast_varchar");
+    state.RecordKernelLaunch(1ULL);
+    out_col = std::move(dst);
+    return true;
+}
+
+bool TryEvalStringConcatOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
+                              const BoundFunctionExpression &fn, ExprLoweringSite site,
+                              TcrDeviceColumn &out_col) {
+    if (fn.return_type.id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
+    const StringExprEngineApiTable &api = GetStringExprEngineApi();
+    if (!api.library_loaded || api.string_concat == nullptr) {
+        return false;
+    }
+
+    const std::string lname = StringUtil::Lower(fn.function.name);
+    uint8_t mode = 0u;
+    std::string sep_str;
+    uint8_t sep_is_null = 0u;
+    std::vector<const Expression *> arg_exprs;
+
+    if (lname == "concat") {
+        mode = 0u;
+        for (size_t i = 0; i < fn.children.size(); ++i) {
+            if (!fn.children[i]) {
+                return false;
+            }
+            arg_exprs.push_back(fn.children[i].get());
+        }
+        if (arg_exprs.empty()) {
+            out_col = MakeConstantColumnOnGpu(Value(""), fn.return_type, input.row_count,
+                                              state.device_id);
+            state.RecordVariant("str.concat", "string_concat");
+            state.RecordKernelLaunch(1ULL);
+            return true;
+        }
+    } else if (lname == "||") {
+        mode = 1u;
+        FlattenConcatOpTree(fn, arg_exprs);
+        if (arg_exprs.empty()) {
+            return false;
+        }
+    } else if (lname == "concat_ws") {
+        mode = 2u;
+        if (fn.children.empty() || !fn.children[0]) {
+            return false;
+        }
+        bool s_null = false;
+        if (!TryExtractConstVarcharScalar(state.exec_ctx.client, *fn.children[0], s_null,
+                                          sep_str)) {
+            return false;
+        }
+        sep_is_null = s_null ? 1u : 0u;
+        if (s_null) {
+            out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+            state.RecordVariant("str.concat", "string_concat");
+            state.RecordKernelLaunch(1ULL);
+            return true;
+        }
+        for (size_t i = 1u; i < fn.children.size(); ++i) {
+            if (!fn.children[i]) {
+                return false;
+            }
+            arg_exprs.push_back(fn.children[i].get());
+        }
+        if (arg_exprs.empty()) {
+            out_col = MakeConstantColumnOnGpu(Value(""), fn.return_type, input.row_count,
+                                              state.device_id);
+            state.RecordVariant("str.concat", "string_concat");
+            state.RecordKernelLaunch(1ULL);
+            return true;
+        }
+        if (arg_exprs.size() > 16u) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    if (input.row_count == 0ULL) {
+        out_col = AllocateDeviceColumn(fn.return_type, TQEX_TCR_VARCHAR, 0ULL, 0ULL, true,
+                                       state.device_id);
+        return true;
+    }
+
+    // Evaluate all arguments; represent constant VARCHAR args as 1-row scalar broadcasts to save
+    // VRAM, ensuring at least one input has `row_count == input.row_count`.
+    struct ArgSlot {
+        bool is_const_null;
+        bool is_scalar_broadcast;
+        TcrDeviceColumn col;
+        ArgSlot() : is_const_null(false), is_scalar_broadcast(false) {}
+    };
+    std::vector<ArgSlot> slots(arg_exprs.size());
+    bool any_full_rows = false;
+    for (size_t i = 0; i < arg_exprs.size(); ++i) {
+        const Expression &ae = *arg_exprs[i];
+        CheckNonBinaryCollationInTypeOrThrow(ae.return_type);
+        if (ae.return_type.id() == LogicalTypeId::SQLNULL) {
+            slots[i].is_const_null = true;
+            slots[i].is_scalar_broadcast = true;
+            continue;
+        }
+        bool c_null = false;
+        std::string c_str;
+        if (ae.return_type.id() == LogicalTypeId::VARCHAR &&
+            TryExtractConstVarcharScalar(state.exec_ctx.client, ae, c_null, c_str)) {
+            if (c_null) {
+                slots[i].is_const_null = true;
+                slots[i].is_scalar_broadcast = true;
+            } else {
+                slots[i].is_scalar_broadcast = true;
+                slots[i].col =
+                    MakeConstantColumnOnGpu(Value(c_str), LogicalType::VARCHAR, 1ULL,
+                                            state.device_id);
+            }
+            continue;
+        }
+        TcrDeviceColumn evaluated = EvaluateExprOnGpu(state, input, ae, site);
+        if (evaluated.logical_type.id() != LogicalTypeId::VARCHAR) {
+            evaluated = CastColumnOnGpu(state, evaluated, LogicalType::VARCHAR);
+        }
+        slots[i].col = std::move(evaluated);
+        if (slots[i].col.row_count == input.row_count) {
+            any_full_rows = true;
+        }
+    }
+
+    if (!any_full_rows && input.row_count > 1ULL) {
+        if (slots[0].is_const_null) {
+            slots[0].is_const_null = false;
+            slots[0].is_scalar_broadcast = false;
+            slots[0].col =
+                MakeAllNullColumnOnGpu(LogicalType::VARCHAR, input.row_count, state.device_id);
+        } else {
+            bool c_null = false;
+            std::string c_str;
+            (void)TryExtractConstVarcharScalar(state.exec_ctx.client, *arg_exprs[0], c_null, c_str);
+            slots[0].is_scalar_broadcast = false;
+            slots[0].col = MakeConstantColumnOnGpu(Value(c_str), LogicalType::VARCHAR,
+                                                   input.row_count, state.device_id);
+        }
+    }
+
+    auto make_slot_view = [&](const ArgSlot &sl) -> TqexTcrColumnView {
+        if (sl.is_const_null) {
+            return MakeConstNullVarcharBroadcastView();
+        }
+        return sl.col.MakeView();
+    };
+
+    const char *sep_ptr = sep_str.empty() ? nullptr : sep_str.data();
+    const uint32_t sep_len = static_cast<uint32_t>(sep_str.size());
+
+    if (slots.size() <= 16u) {
+        std::vector<TqexTcrColumnView> views;
+        views.reserve(slots.size());
+        for (size_t i = 0; i < slots.size(); ++i) {
+            views.push_back(make_slot_view(slots[i]));
+        }
+        return EvalStringConcatBatchOnGpu(state, api, views, mode, sep_ptr, sep_len, sep_is_null,
+                                          fn.return_type, out_col);
+    }
+
+    // Associative chunked fold for >16 arguments (modes 0 and 1).
+    size_t pos = 0u;
+    TcrDeviceColumn acc;
+    bool have_acc = false;
+    while (pos < slots.size()) {
+        std::vector<TqexTcrColumnView> batch_views;
+        batch_views.reserve(16u);
+        if (have_acc) {
+            batch_views.push_back(acc.MakeView());
+        }
+        while (pos < slots.size() && batch_views.size() < 16u) {
+            batch_views.push_back(make_slot_view(slots[pos]));
+            ++pos;
+        }
+        TcrDeviceColumn next_acc;
+        if (!EvalStringConcatBatchOnGpu(state, api, batch_views, mode, nullptr, 0u, 0u,
+                                        fn.return_type, next_acc)) {
+            return false;
+        }
+        acc = std::move(next_acc);
+        have_acc = true;
+    }
+    out_col = std::move(acc);
+    return true;
+}
+
+bool TryEvalStringReplaceOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
+                               const BoundFunctionExpression &fn, ExprLoweringSite site,
+                               TcrDeviceColumn &out_col) {
+    if (fn.children.size() != 3 || !fn.children[0] || !fn.children[1] || !fn.children[2] ||
+        fn.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
+        fn.children[1]->return_type.id() != LogicalTypeId::VARCHAR ||
+        fn.children[2]->return_type.id() != LogicalTypeId::VARCHAR ||
+        fn.return_type.id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    CheckNonBinaryCollationInTypeOrThrow(fn.children[0]->return_type);
+    CheckNonBinaryCollationInTypeOrThrow(fn.children[1]->return_type);
+    CheckNonBinaryCollationInTypeOrThrow(fn.children[2]->return_type);
+    CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
+
+    const StringExprEngineApiTable &api = GetStringExprEngineApi();
+    if (!api.library_loaded || api.string_replace_split == nullptr) {
+        return false;
+    }
+
+    bool from_null = false;
+    bool to_null = false;
+    std::string from_str;
+    std::string to_str;
+    if (!TryExtractConstVarcharScalar(state.exec_ctx.client, *fn.children[1], from_null,
+                                      from_str) ||
+        !TryExtractConstVarcharScalar(state.exec_ctx.client, *fn.children[2], to_null, to_str)) {
+        return false;
+    }
+    if (from_null || to_null) {
+        out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+        state.RecordVariant("str.replace", "string_replace");
+        state.RecordKernelLaunch(1ULL);
+        return true;
+    }
+
+    TcrDeviceColumn src = EvaluateExprOnGpu(state, input, *fn.children[0], site);
+    if (src.row_count == 0ULL) {
+        out_col = AllocateDeviceColumn(fn.return_type, TQEX_TCR_VARCHAR, 0ULL, 0ULL, true,
+                                       state.device_id);
+        return true;
+    }
+
+    const TqexTcrColumnView src_view = src.MakeView();
+    ScopedRawTcrViewGuard raw_guard(state.device_id);
+    const int32_t rc = api.string_replace_split(
+        &src_view, 0u, from_str.empty() ? nullptr : from_str.data(),
+        static_cast<uint32_t>(from_str.size()), to_str.empty() ? nullptr : to_str.data(),
+        static_cast<uint32_t>(to_str.size()), 0LL, &raw_guard.view, state.device_id);
+    if (rc == TQEX_STRING_ERR_UNSUPPORTED_OP) {
+        return HandleExtendedOpUnsupportedOrThrow(state, "replace",
+                                             "unsupported GPU REPLACE operation");
+    }
+    if (rc != TQEX_STRING_OK) {
+        MapStringEngineStatusToDuckDBException(rc, "tqex_string_replace_split_v1:replace");
+    }
+    out_col = AdoptRawViewToOwnedColumnOnGpu(raw_guard.view, fn.return_type, TQEX_TCR_VARCHAR,
+                                             state.device_id);
+    state.RecordVariant("str.replace", "string_replace");
+    state.RecordKernelLaunch(1ULL);
+    return true;
+}
+
+namespace {
+
+bool EvalSplitPartCoreOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
+                            const Expression &src_expr, const Expression &delim_expr,
+                            const Expression &idx_expr, const LogicalType &out_ltype,
+                            bool coalesce_nulls_to_empty, ExprLoweringSite site,
+                            TcrDeviceColumn &out_col) {
+    CheckNonBinaryCollationInTypeOrThrow(src_expr.return_type);
+    CheckNonBinaryCollationInTypeOrThrow(delim_expr.return_type);
+    CheckNonBinaryCollationInTypeOrThrow(out_ltype);
+
+    const StringExprEngineApiTable &api = GetStringExprEngineApi();
+    if (!api.library_loaded || api.string_replace_split == nullptr) {
+        return false;
+    }
+
+    bool delim_null = false;
+    std::string delim_str;
+    bool idx_null = false;
+    int64_t idx_val = 0LL;
+    if (!TryExtractConstVarcharScalar(state.exec_ctx.client, delim_expr, delim_null, delim_str) ||
+        !TryExtractConstInt64Scalar(state.exec_ctx.client, idx_expr, idx_null, idx_val)) {
+        return false;
+    }
+    if (delim_null || idx_null) {
+        out_col = coalesce_nulls_to_empty
+                      ? MakeConstantColumnOnGpu(Value(""), out_ltype, input.row_count,
+                                                state.device_id)
+                      : MakeAllNullColumnOnGpu(out_ltype, input.row_count, state.device_id);
+        state.RecordVariant("str.split_part", "string_split_part");
+        state.RecordKernelLaunch(1ULL);
+        return true;
+    }
+
+    // DuckDB 1.3.0: `split_part(s, delim, 0)` evaluates `array_extract(..., 0)` -> NULL,
+    // which `COALESCE(..., '')` turns into `''` (and outer CASE preserves NULL for NULL `s`).
+    if (idx_val == 0LL) {
+        if (coalesce_nulls_to_empty) {
+            out_col =
+                MakeConstantColumnOnGpu(Value(""), out_ltype, input.row_count, state.device_id);
+            state.RecordVariant("str.split_part", "string_split_part");
+            state.RecordKernelLaunch(1ULL);
+            return true;
+        }
+        TcrDeviceColumn src = EvaluateExprOnGpu(state, input, src_expr, site);
+        if (src.row_count == 0ULL) {
+            out_col = AllocateDeviceColumn(out_ltype, TQEX_TCR_VARCHAR, 0ULL, 0ULL, true,
+                                           state.device_id);
+            return true;
+        }
+        if (api.string_case_when != nullptr) {
+            TcrDeviceColumn flat_src =
+                src.IsStoreRef() ? MaterializeStoreRefToFlatOnGpu(src, state.device_id)
+                                 : ShareTcrColumn(src);
+            TqexExprProgramDesc p;
+            std::memset(&p, 0, sizeof(p));
+            p.num_instructions = 2u;
+            p.output_reg = 1u;
+            p.output_dtype = TQEX_TCR_BOOL;
+            p.num_inputs = 1u;
+            p.max_live_regs = 2u;
+            p.instructions[0].opcode = TQEX_EOP_COLUMN;
+            p.instructions[0].dst_reg = 0u;
+            p.instructions[0].src0_reg = 0u;
+            p.instructions[0].result_type = TQEX_TCR_VARCHAR;
+            p.instructions[1].opcode = TQEX_EOP_IS_NOT_NULL;
+            p.instructions[1].dst_reg = 1u;
+            p.instructions[1].src0_reg = 0u;
+            p.instructions[1].result_type = TQEX_TCR_BOOL;
+            std::vector<const TcrDeviceColumn *> ins(1u, &flat_src);
+            TcrDeviceColumn is_nn = RunCompiledProgramOnGpu(state, p, ins, LogicalType::BOOLEAN);
+            TcrDeviceColumn empty_lit =
+                MakeConstantColumnOnGpu(Value(""), out_ltype, 1ULL, state.device_id);
+            TqexTcrColumnView cv = is_nn.MakeView();
+            TqexTcrColumnView tv = empty_lit.MakeView();
+            ScopedRawTcrViewGuard raw_guard(state.device_id);
+            const int32_t rc = api.string_case_when(&cv, &tv, 1u, nullptr, src.row_count,
+                                                    &raw_guard.view, state.device_id);
+            if (rc == TQEX_STRING_OK) {
+                out_col = AdoptRawViewToOwnedColumnOnGpu(raw_guard.view, out_ltype,
+                                                         TQEX_TCR_VARCHAR, state.device_id);
+                state.RecordVariant("str.split_part", "string_split_part");
+                state.RecordKernelLaunch(1ULL);
+                return true;
+            }
+        }
+        return HandleExtendedOpUnsupportedOrThrow(state, "split_part",
+                                             "split_part index 0 unsupported");
+    }
+
+    TcrDeviceColumn src = EvaluateExprOnGpu(state, input, src_expr, site);
+    if (src.row_count == 0ULL) {
+        out_col = AllocateDeviceColumn(out_ltype, TQEX_TCR_VARCHAR, 0ULL, 0ULL, true,
+                                       state.device_id);
+        return true;
+    }
+
+    const TqexTcrColumnView src_view = src.MakeView();
+    ScopedRawTcrViewGuard raw_guard(state.device_id);
+    const int32_t rc = api.string_replace_split(
+        &src_view, 1u, delim_str.empty() ? nullptr : delim_str.data(),
+        static_cast<uint32_t>(delim_str.size()), nullptr, 0u, idx_val, &raw_guard.view,
+        state.device_id);
+    if (rc == TQEX_STRING_ERR_UNSUPPORTED_OP) {
+        return HandleExtendedOpUnsupportedOrThrow(state, "split_part",
+                                             "unsupported GPU SPLIT_PART operation");
+    }
+    if (rc != TQEX_STRING_OK) {
+        MapStringEngineStatusToDuckDBException(rc, "tqex_string_replace_split_v1:split_part");
+    }
+    TcrDeviceColumn res = AdoptRawViewToOwnedColumnOnGpu(raw_guard.view, out_ltype,
+                                                         TQEX_TCR_VARCHAR, state.device_id);
+    state.RecordVariant("str.split_part", "string_split_part");
+    state.RecordKernelLaunch(1ULL);
+
+    if (coalesce_nulls_to_empty && res.has_nulls && api.string_concat != nullptr) {
+        // `CONCAT(res)` maps NULL rows to non-NULL `""` while preserving every non-NULL string.
+        std::vector<TqexTcrColumnView> single(1u, res.MakeView());
+        TcrDeviceColumn coalesced;
+        if (EvalStringConcatBatchOnGpu(state, api, single, 0u, nullptr, 0u, 0u, out_ltype,
+                                       coalesced)) {
+            out_col = std::move(coalesced);
+            return true;
+        }
+    }
+    out_col = std::move(res);
+    return true;
+}
+
+} // namespace
+
+bool TryEvalSplitPartFuncOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
+                               const BoundFunctionExpression &fn, ExprLoweringSite site,
+                               TcrDeviceColumn &out_col) {
+    if (fn.children.size() != 3 || !fn.children[0] || !fn.children[1] || !fn.children[2] ||
+        fn.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
+        fn.children[1]->return_type.id() != LogicalTypeId::VARCHAR ||
+        !fn.children[2]->return_type.IsIntegral() ||
+        fn.return_type.id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    return EvalSplitPartCoreOnGpu(state, input, *fn.children[0], *fn.children[1], *fn.children[2],
+                                  fn.return_type, false, site, out_col);
+}
+
+bool TryEvalSplitPartCoalesceOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
+                                   const BoundOperatorExpression &op, ExprLoweringSite site,
+                                   TcrDeviceColumn &out_col) {
+    const Expression *src_expr = nullptr;
+    const Expression *delim_expr = nullptr;
+    const Expression *idx_expr = nullptr;
+    if (!IsSplitPartCoalescePattern(op, &src_expr, &delim_expr, &idx_expr)) {
+        return false;
+    }
+    return EvalSplitPartCoreOnGpu(state, input, *src_expr, *delim_expr, *idx_expr, op.return_type,
+                                  true, site, out_col);
+}
+
+bool TryEvalStringRegexpOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
+                              const BoundFunctionExpression &fn, ExprLoweringSite site,
+                              TcrDeviceColumn &out_col) {
+    const std::string lname = StringUtil::Lower(fn.function.name);
+    uint8_t op_mode = 0u;
+    TqexTcrDType out_dtype = TQEX_TCR_BOOL;
+    const Expression *src_expr = nullptr;
+    const Expression *pat_expr = nullptr;
+    const Expression *group_expr = nullptr;
+    const Expression *opts_expr = nullptr;
+
+    if (lname == "regexp_matches" || lname == "regexp_full_match") {
+        if ((fn.children.size() != 2 && fn.children.size() != 3) || !fn.children[0] ||
+            !fn.children[1] || fn.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
+            fn.children[1]->return_type.id() != LogicalTypeId::VARCHAR ||
+            fn.return_type.id() != LogicalTypeId::BOOLEAN) {
+            return false;
+        }
+        if (fn.children.size() == 3 &&
+            (!fn.children[2] || fn.children[2]->return_type.id() != LogicalTypeId::VARCHAR)) {
+            return false;
+        }
+        op_mode = (lname == "regexp_full_match") ? 1u : 0u;
+        out_dtype = TQEX_TCR_BOOL;
+        src_expr = fn.children[0].get();
+        pat_expr = fn.children[1].get();
+        if (fn.children.size() == 3) {
+            opts_expr = fn.children[2].get();
+        }
+    } else if (lname == "regexp_extract") {
+        // Guard against DuckDB's STRUCT-returning `regexp_extract(s, pat, name_list)` overload.
+        if (fn.return_type.id() != LogicalTypeId::VARCHAR ||
+            fn.children.size() < 2 || fn.children.size() > 4 || !fn.children[0] ||
+            !fn.children[1] || fn.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
+            fn.children[1]->return_type.id() != LogicalTypeId::VARCHAR) {
+            return false;
+        }
+        if (fn.children.size() >= 3) {
+            if (!fn.children[2] || !fn.children[2]->return_type.IsIntegral()) {
+                return false;
+            }
+            group_expr = fn.children[2].get();
+        }
+        if (fn.children.size() == 4) {
+            if (!fn.children[3] || fn.children[3]->return_type.id() != LogicalTypeId::VARCHAR) {
+                return false;
+            }
+            opts_expr = fn.children[3].get();
+        }
+        op_mode = 2u;
+        out_dtype = TQEX_TCR_VARCHAR;
+        src_expr = fn.children[0].get();
+        pat_expr = fn.children[1].get();
+    } else {
+        return false;
+    }
+
+    CheckNonBinaryCollationInTypeOrThrow(src_expr->return_type);
+    CheckNonBinaryCollationInTypeOrThrow(pat_expr->return_type);
+    CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
+
+    const StringExprEngineApiTable &api = GetStringExprEngineApi();
+    if (!api.library_loaded || api.string_regexp == nullptr) {
+        return HandleExtendedOpUnsupportedOrThrow(state, lname.c_str(),
+                                             "tqex_string_regexp_v1 unavailable");
+    }
+
+    bool pat_null = false;
+    std::string pat_str;
+    if (!TryExtractConstVarcharScalar(state.exec_ctx.client, *pat_expr, pat_null, pat_str)) {
+        return HandleExtendedOpUnsupportedOrThrow(state, lname.c_str(),
+                                             "non-constant regex pattern is unsupported");
+    }
+
+    bool group_null = false;
+    int64_t group_val = 0LL;
+    if (group_expr != nullptr) {
+        if (!TryExtractConstInt64Scalar(state.exec_ctx.client, *group_expr, group_null,
+                                        group_val)) {
+            return HandleExtendedOpUnsupportedOrThrow(state, lname.c_str(),
+                                                 "non-constant capture group index is unsupported");
+        }
+    }
+
+    bool opts_null = false;
+    std::string opts_str;
+    if (opts_expr != nullptr) {
+        if (!TryExtractConstVarcharScalar(state.exec_ctx.client, *opts_expr, opts_null, opts_str)) {
+            return HandleExtendedOpUnsupportedOrThrow(state, lname.c_str(),
+                                                 "non-constant regex options are unsupported");
+        }
+    }
+
+    if (pat_null || group_null || opts_null) {
+        out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+        state.RecordVariant("str.regexp", "string_regexp");
+        state.RecordKernelLaunch(1ULL);
+        return true;
+    }
+
+    if (group_val < 0LL || group_val > static_cast<int64_t>(std::numeric_limits<int32_t>::max())) {
+        return HandleExtendedOpUnsupportedOrThrow(state, lname.c_str(),
+                                             "capture group index out of supported range");
+    }
+
+    std::string re_err;
+    if (!ValidateExtendedRegexpPatternAndOptions(pat_str, opts_str, re_err)) {
+        return HandleExtendedOpUnsupportedOrThrow(state, lname.c_str(), re_err);
+    }
+
+    TcrDeviceColumn src = EvaluateExprOnGpu(state, input, *src_expr, site);
+    if (src.row_count == 0ULL) {
+        out_col = AllocateDeviceColumn(fn.return_type, out_dtype, 0ULL, 0ULL, true,
+                                       state.device_id);
+        return true;
+    }
+
+    const TqexTcrColumnView src_view = src.MakeView();
+    ScopedRawTcrViewGuard raw_guard(state.device_id);
+    const int32_t rc = api.string_regexp(
+        &src_view, op_mode, pat_str.empty() ? nullptr : pat_str.data(),
+        static_cast<uint32_t>(pat_str.size()), opts_str.empty() ? nullptr : opts_str.data(),
+        static_cast<uint32_t>(opts_str.size()), static_cast<int32_t>(group_val), &raw_guard.view,
+        state.device_id);
+    if (rc == TQEX_STRING_ERR_UNSUPPORTED_OP) {
+        return HandleExtendedOpUnsupportedOrThrow(
+            state, lname.c_str(),
+            "regex pattern, options, or capture group outside native GPU NFA/PikeVM subset");
+    }
+    if (rc != TQEX_STRING_OK) {
+        MapStringEngineStatusToDuckDBException(rc, "tqex_string_regexp_v1");
+    }
+
+    out_col =
+        AdoptRawViewToOwnedColumnOnGpu(raw_guard.view, fn.return_type, out_dtype, state.device_id);
+    state.RecordVariant("str.regexp", "string_regexp");
+    state.RecordKernelLaunch(1ULL);
+    return true;
+}
+
+bool TryEvalVarcharCaseWhenOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
+                                 const BoundCaseExpression &ce, ExprLoweringSite site,
+                                 TcrDeviceColumn &out_col) {
+    if (ce.return_type.id() != LogicalTypeId::VARCHAR || ce.case_checks.empty()) {
+        return false;
+    }
+    CheckNonBinaryCollationInTypeOrThrow(ce.return_type);
+    const StringExprEngineApiTable &api = GetStringExprEngineApi();
+    if (!api.library_loaded || api.string_case_when == nullptr) {
+        return false;
+    }
+    if (input.row_count == 0ULL) {
+        out_col = AllocateDeviceColumn(ce.return_type, TQEX_TCR_VARCHAR, 0ULL, 0ULL, true,
+                                       state.device_id);
+        return true;
+    }
+
+    struct BranchValSlot {
+        bool is_const_null;
+        TcrDeviceColumn col;
+        BranchValSlot() : is_const_null(false) {}
+    };
+
+    auto eval_varchar_branch = [&](const Expression &e, BranchValSlot &slot) {
+        CheckNonBinaryCollationInTypeOrThrow(e.return_type);
+        if (e.return_type.id() == LogicalTypeId::SQLNULL) {
+            slot.is_const_null = true;
+            return;
+        }
+        bool c_null = false;
+        std::string c_str;
+        if (e.return_type.id() == LogicalTypeId::VARCHAR &&
+            TryExtractConstVarcharScalar(state.exec_ctx.client, e, c_null, c_str)) {
+            if (c_null) {
+                slot.is_const_null = true;
+            } else {
+                slot.col = MakeConstantColumnOnGpu(Value(c_str), ce.return_type, 1ULL,
+                                                   state.device_id);
+            }
+            return;
+        }
+        TcrDeviceColumn v = EvaluateExprOnGpu(state, input, e, site);
+        if (v.logical_type != ce.return_type) {
+            v = CastColumnOnGpu(state, v, ce.return_type);
+        }
+        slot.col = std::move(v);
+    };
+
+    const size_t total_branches = ce.case_checks.size();
+    std::vector<TcrDeviceColumn> cond_cols(total_branches);
+    std::vector<BranchValSlot> then_slots(total_branches);
+    for (size_t b = 0; b < total_branches; ++b) {
+        const BoundCaseCheck &chk = ce.case_checks[b];
+        TcrDeviceColumn c = EvaluateExprOnGpu(state, input, *chk.when_expr, site);
+        if (c.dtype != TQEX_TCR_BOOL) {
+            c = CastColumnOnGpu(state, c, LogicalType::BOOLEAN);
+        }
+        if (c.IsStoreRef()) {
+            EnsureFlatOnGpu(c, state.device_id);
+        }
+        cond_cols[b] = std::move(c);
+        eval_varchar_branch(*chk.then_expr, then_slots[b]);
+    }
+
+    BranchValSlot else_slot;
+    bool has_else = false;
+    if (ce.else_expr) {
+        eval_varchar_branch(*ce.else_expr, else_slot);
+        has_else = !else_slot.is_const_null;
+    }
+
+    // Native `tqex_string_case_when_v1` supports up to 256 branches per call; chunk from the back
+    // when >256 branches are present so arbitrary branch counts execute natively on GPU.
+    const size_t kMaxNativeBranches = 256u;
+    TcrDeviceColumn running_else;
+    bool have_running_else = false;
+    size_t end = total_branches;
+    while (end > 0u) {
+        const size_t start = (end > kMaxNativeBranches) ? (end - kMaxNativeBranches) : 0u;
+        const size_t count = end - start;
+
+        std::vector<TqexTcrColumnView> c_views;
+        std::vector<TqexTcrColumnView> t_views;
+        c_views.reserve(count);
+        t_views.reserve(count);
+        for (size_t b = start; b < end; ++b) {
+            c_views.push_back(cond_cols[b].MakeView());
+            t_views.push_back(then_slots[b].is_const_null ? MakeConstNullVarcharBroadcastView()
+                                                          : then_slots[b].col.MakeView());
+        }
+
+        TqexTcrColumnView else_view;
+        const TqexTcrColumnView *else_ptr = nullptr;
+        if (have_running_else) {
+            else_view = running_else.MakeView();
+            else_ptr = &else_view;
+        } else if (has_else) {
+            else_view = else_slot.col.MakeView();
+            else_ptr = &else_view;
+        }
+
+        ScopedRawTcrViewGuard raw_guard(state.device_id);
+        const int32_t rc = api.string_case_when(
+            c_views.data(), t_views.data(), static_cast<uint32_t>(count), else_ptr,
+            input.row_count, &raw_guard.view, state.device_id);
+        if (rc == TQEX_STRING_ERR_UNSUPPORTED_OP) {
+            return HandleExtendedOpUnsupportedOrThrow(state, "case_when_varchar",
+                                                 "unsupported GPU VARCHAR CASE WHEN");
+        }
+        if (rc != TQEX_STRING_OK) {
+            MapStringEngineStatusToDuckDBException(rc, "tqex_string_case_when_v1");
+        }
+        running_else = AdoptRawViewToOwnedColumnOnGpu(raw_guard.view, ce.return_type,
+                                                      TQEX_TCR_VARCHAR, state.device_id);
+        have_running_else = true;
+        state.RecordVariant("str.case_when", "string_case_when");
+        state.RecordKernelLaunch(1ULL);
+        end = start;
+    }
+
+    out_col = std::move(running_else);
+    return true;
+}
+
+} // namespace tqex
+} // namespace duckdb

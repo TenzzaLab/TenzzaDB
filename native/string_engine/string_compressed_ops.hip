@@ -9,6 +9,7 @@
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
 #include "src/tqex_gpu_column_store_internal.hpp"
+#include "string_engine/string_unicode_case_lut.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -135,19 +136,33 @@ inline bool IsStrposOp(int32_t op) { return op == TQEX_STR_OP_STRPOS; }
 inline bool IsLenOp(int32_t op) {
     return op == TQEX_STR_OP_STRLEN_BYTES || op == TQEX_STR_OP_LENGTH_UTF8 || IsStrposOp(op);
 }
-inline bool IsTrimOp(int32_t op) {
+inline bool IsTrimWsOp(int32_t op) {
     return op == TQEX_STR_OP_TRIM_WS || op == TQEX_STR_OP_LTRIM_WS || op == TQEX_STR_OP_RTRIM_WS;
 }
+inline bool IsTrimCharsOp(int32_t op) {
+    return op == TQEX_STR_OP_TRIM_CHARS || op == TQEX_STR_OP_LTRIM_CHARS ||
+           op == TQEX_STR_OP_RTRIM_CHARS;
+}
+inline bool IsTrimOp(int32_t op) { return IsTrimWsOp(op) || IsTrimCharsOp(op); }
+inline bool IsLeftRightOp(int32_t op) {
+    return op == TQEX_STR_OP_LEFT_UTF8 || op == TQEX_STR_OP_RIGHT_UTF8;
+}
 inline bool IsCaseFoldOp(int32_t op) {
-    return op == TQEX_STR_OP_LOWER_ASCII || op == TQEX_STR_OP_UPPER_ASCII;
+    return op == TQEX_STR_OP_LOWER_ASCII || op == TQEX_STR_OP_UPPER_ASCII ||
+           op == TQEX_STR_OP_LOWER_UTF8_BMP || op == TQEX_STR_OP_UPPER_UTF8_BMP;
 }
 inline bool IsSliceXformOp(int32_t op) {
-    return op == TQEX_STR_OP_HOST_EXTRACT || op == TQEX_STR_OP_SUBSTRING_UTF8 || IsTrimOp(op);
+    return op == TQEX_STR_OP_HOST_EXTRACT || op == TQEX_STR_OP_SUBSTRING_UTF8 || IsTrimOp(op) ||
+           IsLeftRightOp(op);
 }
 inline bool IsXformOp(int32_t op) { return IsSliceXformOp(op) || IsCaseFoldOp(op); }
 inline bool NeedsPatternOp(int32_t op) { return IsPredOp(op) || IsStrposOp(op); }
 inline int CaseFoldModeForOp(int32_t op) {
-    return (op == TQEX_STR_OP_LOWER_ASCII) ? 1 : ((op == TQEX_STR_OP_UPPER_ASCII) ? 2 : 0);
+    if (op == TQEX_STR_OP_LOWER_ASCII) return 1;
+    if (op == TQEX_STR_OP_UPPER_ASCII) return 2;
+    if (op == TQEX_STR_OP_LOWER_UTF8_BMP) return 3;
+    if (op == TQEX_STR_OP_UPPER_UTF8_BMP) return 4;
+    return 0;
 }
 inline bool IsLenDType(int32_t dt) {
     return dt == TQEX_TCR_I64 || dt == TQEX_TCR_U64 || dt == TQEX_TCR_I32 || dt == TQEX_TCR_U32;
@@ -190,6 +205,7 @@ struct SliceParamsDev {
     uint8_t is_utf8 = 1u, cap_use_stop_set = 0u, cap_stop_char = 0u, cap_np = 0u;
     uint8_t cap_opt_len = 0u, _pad[3]{};
     TqexDelimitedCaptureSpec capture{};
+    tqex_utf8_case::TrimCharsSpec trim_chars{};
 };
 
 struct NativeS1View {
@@ -756,6 +772,21 @@ __device__ __forceinline__ uint64_t SwarCaseFoldU64(uint64_t w) {
     return w;
 }
 
+__device__ __forceinline__ bool CheckCaseFoldUnsupportedFlat(int32_t op_kind, const uint8_t *p,
+                                                             uint32_t len) {
+    if (len == 0u) return false;
+    if (op_kind == TQEX_STR_OP_LOWER_ASCII || op_kind == TQEX_STR_OP_UPPER_ASCII) {
+        return HasNonAsciiSwar(p, len);
+    }
+    if (op_kind == TQEX_STR_OP_LOWER_UTF8_BMP) {
+        return !tqex_utf8_case::ValidateUtf8BmpCaseSpan<false>(p, len);
+    }
+    if (op_kind == TQEX_STR_OP_UPPER_UTF8_BMP) {
+        return !tqex_utf8_case::ValidateUtf8BmpCaseSpan<true>(p, len);
+    }
+    return false;
+}
+
 __device__ __forceinline__ void FlatTransformSlice(int32_t op_kind, const uint8_t *bytes,
                                                    uint32_t byte_len, const SliceParamsDev &sp,
                                                    uint32_t &rel_off, uint32_t &out_len) {
@@ -786,7 +817,20 @@ __device__ __forceinline__ void FlatTransformSlice(int32_t op_kind, const uint8_
         out_len = e - s;
         return;
     }
-    if (op_kind == TQEX_STR_OP_LOWER_ASCII || op_kind == TQEX_STR_OP_UPPER_ASCII) {
+    if (op_kind == TQEX_STR_OP_TRIM_CHARS || op_kind == TQEX_STR_OP_LTRIM_CHARS ||
+        op_kind == TQEX_STR_OP_RTRIM_CHARS) {
+        tqex_utf8_case::ComputeTrimCharsSpan(
+            bytes, byte_len, sp.trim_chars, op_kind != TQEX_STR_OP_RTRIM_CHARS,
+            op_kind != TQEX_STR_OP_LTRIM_CHARS, rel_off, out_len);
+        return;
+    }
+    if (op_kind == TQEX_STR_OP_LEFT_UTF8 || op_kind == TQEX_STR_OP_RIGHT_UTF8) {
+        tqex_utf8_case::ComputeLeftRightSpanUtf8(
+            bytes, byte_len, sp.slice_len, op_kind == TQEX_STR_OP_RIGHT_UTF8, rel_off, out_len);
+        return;
+    }
+    if (op_kind == TQEX_STR_OP_LOWER_ASCII || op_kind == TQEX_STR_OP_UPPER_ASCII ||
+        op_kind == TQEX_STR_OP_LOWER_UTF8_BMP || op_kind == TQEX_STR_OP_UPPER_UTF8_BMP) {
         rel_off = 0u;
         out_len = byte_len;
         return;
@@ -1295,6 +1339,178 @@ __device__ __forceinline__ uint32_t FsstMeasureLenAndCheckAscii(
     return out;
 }
 
+template <bool ToUpper>
+__device__ __forceinline__ uint32_t FsstMeasureLenAndCheckUtf8Bmp(
+    const uint8_t *seg_bytes, uint32_t coff, uint32_t clen, const uint64_t *s_sym,
+    const uint8_t *s_slen, const uint8_t *s_non_ascii, bool &unsupported) {
+    bool non_ascii = false;
+    const uint32_t dec_len =
+        FsstMeasureLenAndCheckAscii(seg_bytes, coff, clen, s_slen, s_non_ascii, non_ascii);
+    if (!non_ascii) {
+        unsupported = false;
+        return dec_len;
+    }
+    const uint8_t *p = seg_bytes + coff;
+    FsstCursor cur{};
+    uint8_t b0 = 0u;
+    while (cur.NextByte(p, clen, s_sym, s_slen, b0)) {
+        if (b0 < 0x80u) continue;
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            uint8_t b1 = 0u;
+            if (!cur.NextByte(p, clen, s_sym, s_slen, b1) || (b1 & 0xC0u) != 0x80u) {
+                unsupported = true;
+                return dec_len;
+            }
+            const uint32_t cp =
+                (static_cast<uint32_t>(b0 & 0x1Fu) << 6u) | static_cast<uint32_t>(b1 & 0x3Fu);
+            if (tqex_utf8_case::Lookup2ByteBmpCase<ToUpper>(cp) ==
+                tqex_utf8_case::kBmpCaseUnsupported) {
+                unsupported = true;
+                return dec_len;
+            }
+            continue;
+        }
+        if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            uint8_t b1 = 0u, b2 = 0u;
+            if (!cur.NextByte(p, clen, s_sym, s_slen, b1) ||
+                !cur.NextByte(p, clen, s_sym, s_slen, b2) || (b1 & 0xC0u) != 0x80u ||
+                (b2 & 0xC0u) != 0x80u || (b0 == 0xE0u && b1 < 0xA0u) ||
+                (b0 == 0xEDu && b1 >= 0xA0u)) {
+                unsupported = true;
+                return dec_len;
+            }
+            const uint32_t cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12u) |
+                                (static_cast<uint32_t>(b1 & 0x3Fu) << 6u) |
+                                static_cast<uint32_t>(b2 & 0x3Fu);
+            if (!tqex_utf8_case::IsProvenUncased3ByteBmp(cp)) {
+                unsupported = true;
+                return dec_len;
+            }
+            continue;
+        }
+        unsupported = true;
+        return dec_len;
+    }
+    unsupported = false;
+    return dec_len;
+}
+
+__device__ __forceinline__ void FsstFindTrimCharsSlice(
+    const uint8_t *seg_bytes, uint32_t coff, uint32_t clen, const uint64_t *s_sym,
+    const uint8_t *s_slen, int32_t op_kind, const tqex_utf8_case::TrimCharsSpec &spec,
+    uint32_t &out_begin, uint32_t &out_len) {
+    out_begin = 0u;
+    out_len = 0u;
+    if (clen == 0u) return;
+    if (spec.has_ascii == 0u && spec.num_mb == 0u) {
+        out_len = FsstMeasureLen(seg_bytes, coff, clen, s_slen);
+        return;
+    }
+    const uint8_t *p = seg_bytes + coff;
+    FsstCursor cur{};
+    bool seen_non_trim = false;
+    uint32_t first_non_trim = 0u, last_non_trim_end = 0u;
+    uint8_t b0 = 0u;
+    while (cur.NextByte(p, clen, s_sym, s_slen, b0)) {
+        const uint32_t cp_start = cur.byte_pos - 1u;
+        bool is_trim = false;
+        if (b0 < 0x80u) {
+            is_trim = tqex_utf8_case::TrimCharsContains(spec, static_cast<uint32_t>(b0));
+        } else if (spec.num_mb > 0u) {
+            uint8_t buf[4]{b0, 0u, 0u, 0u};
+            uint32_t need_extra = 0u;
+            if (b0 >= 0xC2u && b0 <= 0xDFu) need_extra = 1u;
+            else if (b0 >= 0xE0u && b0 <= 0xEFu) need_extra = 2u;
+            else if (b0 >= 0xF0u && b0 <= 0xF4u) need_extra = 3u;
+            if (need_extra > 0u) {
+                FsstCursor probe = cur;
+                bool ok = true;
+                for (uint32_t j = 0u; j < need_extra; ++j) {
+                    if (!probe.NextByte(p, clen, s_sym, s_slen, buf[1u + j])) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    uint32_t cp = 0u;
+                    if (tqex_utf8_case::DecodeUtf8CodepointForward(buf, 1u + need_extra, cp) ==
+                        1u + need_extra) {
+                        cur = probe;
+                        is_trim = tqex_utf8_case::TrimCharsContains(spec, cp);
+                    }
+                }
+            }
+        }
+        if (!is_trim) {
+            if (!seen_non_trim) {
+                first_non_trim = cp_start;
+                seen_non_trim = true;
+            }
+            last_non_trim_end = cur.byte_pos;
+        }
+    }
+    if (!seen_non_trim) return;
+    const uint32_t total = cur.byte_pos;
+    if (op_kind == TQEX_STR_OP_LTRIM_CHARS) {
+        out_begin = first_non_trim;
+        out_len = total - first_non_trim;
+    } else if (op_kind == TQEX_STR_OP_RTRIM_CHARS) {
+        out_begin = 0u;
+        out_len = last_non_trim_end;
+    } else {
+        out_begin = first_non_trim;
+        out_len = last_non_trim_end - first_non_trim;
+    }
+}
+
+__device__ __forceinline__ void FsstFindSubstrSlice(const uint8_t *seg_bytes, uint32_t coff,
+                                                    uint32_t clen, const uint64_t *s_sym,
+                                                    const uint8_t *s_slen, const uint8_t *s_utf8,
+                                                    const SliceParamsDev &sp, uint32_t &out_begin,
+                                                    uint32_t &out_len);
+
+__device__ __forceinline__ void FsstFindLeftRightSlice(
+    const uint8_t *seg_bytes, uint32_t coff, uint32_t clen, const uint64_t *s_sym,
+    const uint8_t *s_slen, const uint8_t *s_utf8, int64_t n, bool is_right,
+    uint32_t &out_begin, uint32_t &out_len) {
+    out_begin = 0u;
+    out_len = 0u;
+    if (clen == 0u || n == 0) return;
+    const uint32_t total_cp = FsstMeasureUtf8Len(seg_bytes, coff, clen, s_utf8);
+    if (total_cp == 0u) return;
+    uint32_t cs = 0u, ce = 0u;
+    if (!is_right) {
+        if (n > 0) {
+            const uint64_t keep = static_cast<uint64_t>(n);
+            cs = 0u;
+            ce = (keep >= static_cast<uint64_t>(total_cp)) ? total_cp : static_cast<uint32_t>(keep);
+        } else {
+            const uint64_t drop = static_cast<uint64_t>(-(n + 1)) + 1ULL;
+            if (drop >= static_cast<uint64_t>(total_cp)) return;
+            cs = 0u;
+            ce = total_cp - static_cast<uint32_t>(drop);
+        }
+    } else {
+        if (n > 0) {
+            const uint64_t keep = static_cast<uint64_t>(n);
+            cs = (keep >= static_cast<uint64_t>(total_cp)) ? 0u
+                                                           : (total_cp - static_cast<uint32_t>(keep));
+            ce = total_cp;
+        } else {
+            const uint64_t drop = static_cast<uint64_t>(-(n + 1)) + 1ULL;
+            if (drop >= static_cast<uint64_t>(total_cp)) return;
+            cs = static_cast<uint32_t>(drop);
+            ce = total_cp;
+        }
+    }
+    if (cs >= ce) return;
+    SliceParamsDev tmp{};
+    tmp.start_pos = static_cast<int64_t>(cs) + 1;
+    tmp.slice_len = static_cast<int64_t>(ce - cs);
+    tmp.is_utf8 = 1u;
+    FsstFindSubstrSlice(seg_bytes, coff, clen, s_sym, s_slen, s_utf8, tmp, out_begin, out_len);
+}
+
 __device__ __forceinline__ void FsstFindSubstrSlice(const uint8_t *seg_bytes, uint32_t coff,
                                                     uint32_t clen, const uint64_t *s_sym,
                                                     const uint8_t *s_slen, const uint8_t *s_utf8,
@@ -1354,10 +1570,47 @@ __device__ __forceinline__ void FsstDecodeSliceTo(const uint8_t *seg_bytes, uint
     const uint8_t *p = seg_bytes + coff;
     FsstCursor cur{};
     if (!cur.SkipTo(sbegin, p, clen, s_sym, s_slen)) return;
-    for (uint32_t k = 0u; k < slen; ++k) {
-        uint8_t b = 0u;
-        if (!cur.NextByte(p, clen, s_sym, s_slen, b)) break;
-        dst[k] = CaseFoldByte<CaseMode>(b);
+    if constexpr (CaseMode == 3 || CaseMode == 4) {
+        constexpr bool kToUpper = (CaseMode == 4);
+        uint32_t k = 0u;
+        while (k < slen) {
+            uint8_t b0 = 0u;
+            if (!cur.NextByte(p, clen, s_sym, s_slen, b0)) break;
+            if (b0 < 0x80u) {
+                dst[k++] = CaseFoldByte<kToUpper ? 2 : 1>(b0);
+            } else if (b0 >= 0xC2u && b0 <= 0xDFu && k + 1u < slen) {
+                uint8_t b1 = 0u;
+                if (!cur.NextByte(p, clen, s_sym, s_slen, b1)) {
+                    dst[k++] = b0;
+                    break;
+                }
+                const uint32_t cp =
+                    (static_cast<uint32_t>(b0 & 0x1Fu) << 6u) | static_cast<uint32_t>(b1 & 0x3Fu);
+                const uint16_t mapped = tqex_utf8_case::Lookup2ByteBmpCase<kToUpper>(cp);
+                if (mapped != tqex_utf8_case::kBmpCaseUnsupported) {
+                    dst[k] = static_cast<uint8_t>(0xC0u | (mapped >> 6u));
+                    dst[k + 1u] = static_cast<uint8_t>(0x80u | (mapped & 0x3Fu));
+                } else {
+                    dst[k] = b0;
+                    dst[k + 1u] = b1;
+                }
+                k += 2u;
+            } else if (b0 >= 0xE0u && b0 <= 0xEFu && k + 2u < slen) {
+                uint8_t b1 = 0u, b2 = 0u;
+                dst[k++] = b0;
+                if (cur.NextByte(p, clen, s_sym, s_slen, b1)) dst[k++] = b1;
+                if (cur.NextByte(p, clen, s_sym, s_slen, b2)) dst[k++] = b2;
+            } else {
+                dst[k++] = b0;
+            }
+        }
+        return;
+    } else {
+        for (uint32_t k = 0u; k < slen; ++k) {
+            uint8_t b = 0u;
+            if (!cur.NextByte(p, clen, s_sym, s_slen, b)) break;
+            dst[k] = CaseFoldByte<CaseMode>(b);
+        }
     }
 }
 
@@ -1393,8 +1646,11 @@ __global__ void FlatEvalKernel(const uint8_t *__restrict__ chars, const uint32_t
     } else if constexpr (Mode == kModeXform) {
         if (blockIdx.x == 0u && tid == 0u) d_row_len[n] = 0u;
     }
-    const bool check_ascii = (Mode == kModeXform) &&
-                             (op_kind == TQEX_STR_OP_LOWER_ASCII || op_kind == TQEX_STR_OP_UPPER_ASCII);
+    const bool check_case = (Mode == kModeXform) &&
+                            (op_kind == TQEX_STR_OP_LOWER_ASCII ||
+                             op_kind == TQEX_STR_OP_UPPER_ASCII ||
+                             op_kind == TQEX_STR_OP_LOWER_UTF8_BMP ||
+                             op_kind == TQEX_STR_OP_UPPER_UTF8_BMP);
     uint32_t l_err = 0u, l_null = 0u, l_non_ascii = 0u;
     uint64_t tbytes = 0ULL;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
@@ -1427,8 +1683,10 @@ __global__ void FlatEvalKernel(const uint8_t *__restrict__ chars, const uint32_t
             } else {
                 uint32_t rel = 0u, out_l = 0u;
                 if (span_ok) {
-                    if (check_ascii) {
-                        if (len > 0u && HasNonAsciiSwar(ptr, len)) l_non_ascii = 1u;
+                    if (check_case) {
+                        if (len > 0u && CheckCaseFoldUnsupportedFlat(op_kind, ptr, len)) {
+                            l_non_ascii = 1u;
+                        }
                         rel = 0u;
                         out_l = len;
                     } else {
@@ -1456,7 +1714,12 @@ __device__ __forceinline__ void CopyBytesBulk(uint8_t *__restrict__ dp,
                                               const uint8_t *__restrict__ sp,
                                               uint32_t len,
                                               const uint8_t *src_buf_base) {
-    uint32_t j = 0u;
+    if constexpr (CaseMode == 3) {
+        tqex_utf8_case::CopyUtf8BmpCaseSpan<false>(dp, sp, len);
+    } else if constexpr (CaseMode == 4) {
+        tqex_utf8_case::CopyUtf8BmpCaseSpan<true>(dp, sp, len);
+    } else {
+        uint32_t j = 0u;
     if (len >= 16u) {
         const uint32_t dst_mis4 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(dp) & 3u);
         if (dst_mis4 != 0u) {
@@ -1530,7 +1793,8 @@ __device__ __forceinline__ void CopyBytesBulk(uint8_t *__restrict__ dp,
             *reinterpret_cast<uint32_t *>(dp + j) = SwarCaseFoldU32<CaseMode>(w4);
         }
     }
-    for (; j < len; ++j) dp[j] = CaseFoldByte<CaseMode>(sp[j]);
+        for (; j < len; ++j) dp[j] = CaseFoldByte<CaseMode>(sp[j]);
+    }
 }
 
 template <int CaseMode = 0>
@@ -1888,8 +2152,11 @@ __global__ void LocalDictEntryKernel(NativeS1View v, const SegTile *__restrict__
         }
         __syncthreads();
     }
-    const bool check_ascii = (Mode == kModeXform) &&
-                             (op_kind == TQEX_STR_OP_LOWER_ASCII || op_kind == TQEX_STR_OP_UPPER_ASCII);
+    const bool check_case = (Mode == kModeXform) &&
+                            (op_kind == TQEX_STR_OP_LOWER_ASCII ||
+                             op_kind == TQEX_STR_OP_UPPER_ASCII ||
+                             op_kind == TQEX_STR_OP_LOWER_UTF8_BMP ||
+                             op_kind == TQEX_STR_OP_UPPER_UTF8_BMP);
     uint32_t l_non_ascii = 0u;
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
         const SegTile tile = tiles[t];
@@ -1952,9 +2219,11 @@ __global__ void LocalDictEntryKernel(NativeS1View v, const SegTile *__restrict__
             } else {
                 uint32_t rel = 0u, ol = 0u;
                 if (!sp.is_null && sp.len > 0u) {
-                    if (check_ascii) {
+                    if (check_case) {
                         const bool active = (!weights) || (weights[code] > 0u);
-                        if (active && HasNonAsciiSwar(sp.ptr, sp.len)) l_non_ascii = 1u;
+                        if (active && CheckCaseFoldUnsupportedFlat(op_kind, sp.ptr, sp.len)) {
+                            l_non_ascii = 1u;
+                        }
                         rel = 0u;
                         ol = sp.len;
                     } else {
@@ -2049,6 +2318,9 @@ __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles
     const bool is_strpos = (Mode == kModeLen) && (op_kind == TQEX_STR_OP_STRPOS);
     const bool check_ascii = (Mode == kModeXform) &&
                              (op_kind == TQEX_STR_OP_LOWER_ASCII || op_kind == TQEX_STR_OP_UPPER_ASCII);
+    const bool check_utf8_bmp =
+        (Mode == kModeXform) &&
+        (op_kind == TQEX_STR_OP_LOWER_UTF8_BMP || op_kind == TQEX_STR_OP_UPPER_UTF8_BMP);
     if constexpr (Mode == kModePred || Mode == kModeLen) {
         if ((Mode == kModePred || is_strpos) && cp.use_shift_and && cp.d_char_mask) {
             smem.cm[tid] = cp.d_char_mask[tid];
@@ -2082,7 +2354,7 @@ __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles
                 smem.sym[tid] = sw;
                 smem.slen[tid] = sl;
                 smem.utf8[tid] = v.d_fsst_utf8_lens[fbase + tid];
-                if (check_ascii) {
+                if (check_ascii || check_utf8_bmp) {
                     const uint32_t sl32 = static_cast<uint32_t>(sl);
                     const uint64_t lmask =
                         (sl32 >= 8u) ? ~0ULL : ((sl32 == 0u) ? 0ULL : ((1ULL << (sl32 << 3u)) - 1ULL));
@@ -2136,11 +2408,30 @@ __global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles
                     } else if (op_kind == TQEX_STR_OP_TRIM_WS || op_kind == TQEX_STR_OP_LTRIM_WS ||
                                op_kind == TQEX_STR_OP_RTRIM_WS) {
                         FsstFindTrimSlice(seg_bytes, co, cl, smem.sym, smem.slen, op_kind, so, sl);
+                    } else if (op_kind == TQEX_STR_OP_TRIM_CHARS ||
+                               op_kind == TQEX_STR_OP_LTRIM_CHARS ||
+                               op_kind == TQEX_STR_OP_RTRIM_CHARS) {
+                        FsstFindTrimCharsSlice(seg_bytes, co, cl, smem.sym, smem.slen, op_kind,
+                                               sp_desc.trim_chars, so, sl);
+                    } else if (op_kind == TQEX_STR_OP_LEFT_UTF8 ||
+                               op_kind == TQEX_STR_OP_RIGHT_UTF8) {
+                        FsstFindLeftRightSlice(seg_bytes, co, cl, smem.sym, smem.slen, smem.utf8,
+                                               sp_desc.slice_len,
+                                               op_kind == TQEX_STR_OP_RIGHT_UTF8, so, sl);
                     } else if (check_ascii) {
                         bool na = false;
                         sl = FsstMeasureLenAndCheckAscii(seg_bytes, co, cl, smem.slen,
                                                          smem.non_ascii, na);
                         if (na) l_non_ascii = 1u;
+                        so = 0u;
+                    } else if (check_utf8_bmp) {
+                        bool unsup = false;
+                        sl = (op_kind == TQEX_STR_OP_UPPER_UTF8_BMP)
+                                 ? FsstMeasureLenAndCheckUtf8Bmp<true>(
+                                       seg_bytes, co, cl, smem.sym, smem.slen, smem.non_ascii, unsup)
+                                 : FsstMeasureLenAndCheckUtf8Bmp<false>(
+                                       seg_bytes, co, cl, smem.sym, smem.slen, smem.non_ascii, unsup);
+                        if (unsup) l_non_ascii = 1u;
                         so = 0u;
                     } else {
                         FsstFindSubstrSlice(seg_bytes, co, cl, smem.sym, smem.slen, smem.utf8,
@@ -2186,8 +2477,11 @@ __global__ void UncompFlatEvalKernel(NativeS1View v, const SegTile *__restrict__
         }
         __syncthreads();
     }
-    const bool check_ascii = (Mode == kModeXform) &&
-                             (op_kind == TQEX_STR_OP_LOWER_ASCII || op_kind == TQEX_STR_OP_UPPER_ASCII);
+    const bool check_case = (Mode == kModeXform) &&
+                            (op_kind == TQEX_STR_OP_LOWER_ASCII ||
+                             op_kind == TQEX_STR_OP_UPPER_ASCII ||
+                             op_kind == TQEX_STR_OP_LOWER_UTF8_BMP ||
+                             op_kind == TQEX_STR_OP_UPPER_UTF8_BMP);
     uint32_t l_null = 0u, l_non_ascii = 0u;
     uint64_t tbytes = 0ULL;
     for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
@@ -2218,8 +2512,8 @@ __global__ void UncompFlatEvalKernel(NativeS1View v, const SegTile *__restrict__
             } else {
                 uint32_t rel = 0u, sl = 0u;
                 if (!sp.is_null && sp.len > 0u) {
-                    if (check_ascii) {
-                        if (HasNonAsciiSwar(sp.ptr, sp.len)) l_non_ascii = 1u;
+                    if (check_case) {
+                        if (CheckCaseFoldUnsupportedFlat(op_kind, sp.ptr, sp.len)) l_non_ascii = 1u;
                         rel = 0u;
                         sl = sp.len;
                     } else {
@@ -2941,6 +3235,12 @@ int32_t EvalFlatView(const TqexTcrColumnView *str_col, int32_t op_kind, HostPrep
             } else if (case_mode == 2) {
                 FlatTransformCopyKernel<2><<<grid, kBlockThreads, 0, stream>>>(
                     chars, d_off, dst_out->offsets, d_len, n, d_chars);
+            } else if (case_mode == 3) {
+                FlatTransformCopyKernel<3><<<grid, kBlockThreads, 0, stream>>>(
+                    chars, d_off, dst_out->offsets, d_len, n, d_chars);
+            } else if (case_mode == 4) {
+                FlatTransformCopyKernel<4><<<grid, kBlockThreads, 0, stream>>>(
+                    chars, d_off, dst_out->offsets, d_len, n, d_chars);
             } else {
                 FlatTransformCopyKernel<0><<<grid, kBlockThreads, 0, stream>>>(
                     chars, d_off, dst_out->offsets, d_len, n, d_chars);
@@ -3234,6 +3534,8 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
             };
             if (case_mode == 1) launch_copy(std::integral_constant<int, 1>{});
             else if (case_mode == 2) launch_copy(std::integral_constant<int, 2>{});
+            else if (case_mode == 3) launch_copy(std::integral_constant<int, 3>{});
+            else if (case_mode == 4) launch_copy(std::integral_constant<int, 4>{});
             else launch_copy(std::integral_constant<int, 0>{});
             if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
         }
@@ -3270,8 +3572,11 @@ __global__ void GlobalDictEntryKernel(const uint8_t *__restrict__ dict_bytes,
         }
         __syncthreads();
     }
-    const bool check_ascii = (Mode == kModeXform) &&
-                             (op_kind == TQEX_STR_OP_LOWER_ASCII || op_kind == TQEX_STR_OP_UPPER_ASCII);
+    const bool check_case = (Mode == kModeXform) &&
+                            (op_kind == TQEX_STR_OP_LOWER_ASCII ||
+                             op_kind == TQEX_STR_OP_UPPER_ASCII ||
+                             op_kind == TQEX_STR_OP_LOWER_UTF8_BMP ||
+                             op_kind == TQEX_STR_OP_UPPER_UTF8_BMP);
     uint32_t l_non_ascii = 0u;
     const uint64_t num_entries = static_cast<uint64_t>(num_unique) + 1ULL;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
@@ -3295,8 +3600,8 @@ __global__ void GlobalDictEntryKernel(const uint8_t *__restrict__ dict_bytes,
         } else {
             uint32_t rel = 0u, ol = 0u;
             if (len > 0u) {
-                if (check_ascii) {
-                    if (HasNonAsciiSwar(ptr, len)) l_non_ascii = 1u;
+                if (check_case) {
+                    if (CheckCaseFoldUnsupportedFlat(op_kind, ptr, len)) l_non_ascii = 1u;
                     rel = 0u;
                     ol = len;
                 } else {
@@ -3496,6 +3801,12 @@ int32_t EvalVarcharDictCol(const GpuVarcharDictCol &col, int32_t op_kind, HostPr
             } else if (case_mode == 2) {
                 FlatTransformCopyKernel<2><<<row_grid, kBlockThreads, 0, stream>>>(
                     col.d_dict_bytes, d_row_off, dst_out->offsets, d_row_len, n, d_chars);
+            } else if (case_mode == 3) {
+                FlatTransformCopyKernel<3><<<row_grid, kBlockThreads, 0, stream>>>(
+                    col.d_dict_bytes, d_row_off, dst_out->offsets, d_row_len, n, d_chars);
+            } else if (case_mode == 4) {
+                FlatTransformCopyKernel<4><<<row_grid, kBlockThreads, 0, stream>>>(
+                    col.d_dict_bytes, d_row_off, dst_out->offsets, d_row_len, n, d_chars);
             } else {
                 FlatTransformCopyKernel<0><<<row_grid, kBlockThreads, 0, stream>>>(
                     col.d_dict_bytes, d_row_off, dst_out->offsets, d_row_len, n, d_chars);
@@ -3528,7 +3839,8 @@ inline uint32_t NextPow2U32(uint64_t x) {
     return static_cast<uint32_t>(p);
 }
 
-int32_t BuildSliceParams(int32_t op_kind, const TqexStringSliceDesc *slice_or_null,
+int32_t BuildSliceParams(int32_t op_kind, const TqexLikePatternDesc *pattern_or_null,
+                         const TqexStringSliceDesc *slice_or_null,
                          const TqexDelimitedCaptureSpec *capture_spec, SliceParamsDev &sp_desc) {
     sp_desc = SliceParamsDev{};
     if (op_kind == TQEX_STR_OP_SUBSTRING_UTF8) {
@@ -3539,6 +3851,38 @@ int32_t BuildSliceParams(int32_t op_kind, const TqexStringSliceDesc *slice_or_nu
         sp_desc.start_pos = slice_or_null->start_pos;
         sp_desc.slice_len = slice_or_null->slice_len;
         sp_desc.is_utf8 = slice_or_null->is_utf8 ? 1u : 0u;
+    } else if (IsLeftRightOp(op_kind)) {
+        if (!slice_or_null) return TQEX_STRING_ERR_INVALID_ARG;
+        if (slice_or_null->collation_is_non_binary != 0u) {
+            return TQEX_STRING_ERR_NON_BINARY_COLLATION;
+        }
+        sp_desc.slice_len = slice_or_null->slice_len;
+        sp_desc.is_utf8 = 1u;
+    } else if (IsTrimCharsOp(op_kind)) {
+        if (!pattern_or_null) return TQEX_STRING_ERR_INVALID_ARG;
+        if (pattern_or_null->collation_is_non_binary != 0u) {
+            return TQEX_STRING_ERR_NON_BINARY_COLLATION;
+        }
+        if (pattern_or_null->total_pattern_bytes > 0u && !pattern_or_null->pattern_bytes) {
+            return TQEX_STRING_ERR_INVALID_ARG;
+        }
+        uint32_t off = 0u, len = pattern_or_null->total_pattern_bytes;
+        if (pattern_or_null->num_segments == 1u) {
+            if (static_cast<uint64_t>(pattern_or_null->seg_offsets[0]) +
+                    pattern_or_null->seg_lengths[0] >
+                pattern_or_null->total_pattern_bytes) {
+                return TQEX_STRING_ERR_INVALID_ARG;
+            }
+            off = pattern_or_null->seg_offsets[0];
+            len = pattern_or_null->seg_lengths[0];
+        } else if (pattern_or_null->num_segments > 1u) {
+            return TQEX_STRING_ERR_INVALID_ARG;
+        }
+        if (!tqex_utf8_case::PrepareTrimCharsHost(
+                (len > 0u) ? (pattern_or_null->pattern_bytes + off) : nullptr, len,
+                sp_desc.trim_chars)) {
+            return TQEX_STRING_ERR_UNSUPPORTED_OP;
+        }
     } else if (op_kind == TQEX_STR_OP_HOST_EXTRACT) {
         if (capture_spec == nullptr || !tqex_tl::IsValidDelimitedCaptureSpec(*capture_spec)) {
             return TQEX_STRING_ERR_INVALID_ARG;
@@ -6123,7 +6467,8 @@ int32_t tqex_string_eval_compressed_v2(const TqexTcrColumnView *str_col, int32_t
     }
     SliceParamsDev sp_desc{};
     if (is_xform) {
-        const int32_t src = BuildSliceParams(op_kind, slice_or_null, capture_spec, sp_desc);
+        const int32_t src =
+            BuildSliceParams(op_kind, pattern_or_null, slice_or_null, capture_spec, sp_desc);
         if (src != TQEX_STRING_OK) return src;
     }
     const int32_t drc = ValidateDevice(device_id);
@@ -6237,7 +6582,9 @@ int32_t tqex_string_s1_local_dict_slice_group_agg_v1(
         return TQEX_STRING_ERR_NON_BINARY_COLLATION;
     }
     if (str_col->dtype != TQEX_TCR_VARCHAR) return TQEX_STRING_ERR_INVALID_ARG;
-    if (!IsSliceXformOp(spec->xform_op_kind)) return TQEX_STRING_ERR_UNSUPPORTED_OP;
+    if (!IsSliceXformOp(spec->xform_op_kind) || IsTrimCharsOp(spec->xform_op_kind)) {
+        return TQEX_STRING_ERR_UNSUPPORTED_OP;
+    }
 
     constexpr uint32_t kAllAggFlags =
         TQEX_LD_AGG_FLAG_SUM_LEN_UTF8 | TQEX_LD_AGG_FLAG_SUM_LEN_BYTES |
@@ -6249,8 +6596,8 @@ int32_t tqex_string_s1_local_dict_slice_group_agg_v1(
     }
 
     SliceParamsDev sp_desc{};
-    const int32_t s_rc =
-        BuildSliceParams(spec->xform_op_kind, spec->slice_or_null, spec->capture_or_null, sp_desc);
+    const int32_t s_rc = BuildSliceParams(spec->xform_op_kind, nullptr, spec->slice_or_null,
+                                          spec->capture_or_null, sp_desc);
     if (s_rc != TQEX_STRING_OK) return s_rc;
 
     const bool has_pred = (spec->pred_op_kind >= 0);

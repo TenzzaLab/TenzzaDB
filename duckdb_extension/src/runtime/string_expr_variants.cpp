@@ -283,6 +283,14 @@ void LoadApiLocked(ApiLoaderState &state) {
         ResolveSym<TqexStringTcrFlatEvalV2Fn>(loaded, "tqex_string_tcr_flat_eval_v2");
     state.table.string_lex_dict_eval_v2 =
         ResolveSym<TqexStringLexDictEvalV2Fn>(loaded, "tqex_string_lex_dict_eval_v2");
+    state.table.string_concat =
+        ResolveSym<TqexStringConcatFn>(loaded, "tqex_string_concat_v1");
+    state.table.string_replace_split =
+        ResolveSym<TqexStringReplaceSplitFn>(loaded, "tqex_string_replace_split_v1");
+    state.table.string_regexp =
+        ResolveSym<TqexStringRegexpFn>(loaded, "tqex_string_regexp_v1");
+    state.table.string_case_when =
+        ResolveSym<TqexStringCaseWhenFn>(loaded, "tqex_string_case_when_v1");
 
     if (state.table.string_abi_version_fn != nullptr) {
         state.table.string_abi_version = state.table.string_abi_version_fn();
@@ -299,6 +307,12 @@ void LoadApiLocked(ApiLoaderState &state) {
         ResolveSym<TqexExprEvalVmFn>(loaded, "tqex_expr_eval_vm_v1");
     state.table.expr_eval_microtile =
         ResolveSym<TqexExprEvalMicrotileFn>(loaded, "tqex_expr_eval_microtile_v1");
+    state.table.expr_eval_in_list =
+        ResolveSym<TqexExprEvalInListFn>(loaded, "tqex_expr_eval_in_list_v1");
+    state.table.expr_eval_strftime =
+        ResolveSym<TqexExprEvalStrftimeFn>(loaded, "tqex_expr_eval_strftime_v1");
+    state.table.expr_eval_try_cast_varchar =
+        ResolveSym<TqexExprEvalTryCastVarcharFn>(loaded, "tqex_expr_eval_try_cast_varchar_v1");
 
     if (state.table.expr_abi_version_fn != nullptr) {
         state.table.expr_abi_version = state.table.expr_abi_version_fn();

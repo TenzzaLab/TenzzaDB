@@ -1313,7 +1313,10 @@ void TestGeneralMathBitwiseNullSafeTemporalLowering() {
             CHECK_TRUE(d_iv.ok && ProgramHasOpcode(d_iv.program, TQEX_EOP_ADD) &&
                            d_iv.program.output_dtype == static_cast<uint8_t>(TQEX_TCR_I64),
                        "d_day + INTERVAL '5 days' lowers to TIMESTAMP I64 ADD");
-            CHECK_TRUE(!mon_iv.ok, "month-bearing INTERVAL fails closed cleanly");
+            CHECK_TRUE(mon_iv.ok &&
+                           ProgramHasOpcode(mon_iv.program, TQEX_EOP_ADD_MONTHS_INTERVAL) &&
+                           mon_iv.program.output_dtype == static_cast<uint8_t>(TQEX_TCR_I64),
+                       "month-bearing INTERVAL lowers to ADD_MONTHS_INTERVAL");
         }
     }
     con.Rollback();
@@ -1442,6 +1445,198 @@ void TestGeneralMathBitwiseNullSafeTemporalLowering() {
               << std::endl;
 }
 
+// ============================================================================
+// Test 8: Wave 2 Opcodes 76..85 & Ops 24..30 Lowering
+// ============================================================================
+
+void TestWave2OpcodesAndStringOpsLowering() {
+    using namespace duckdb;
+    using namespace duckdb::tqex;
+
+    DuckDB db(nullptr);
+    Connection con(db);
+    CHECK_TRUE(!con.Query("CREATE TABLE t_w2 ("
+                          "  i INT, "
+                          "  b BIGINT, "
+                          "  x DOUBLE, "
+                          "  flag BOOLEAN, "
+                          "  d DATE, "
+                          "  ts TIMESTAMP, "
+                          "  dec10 DECIMAL(10, 2), "
+                          "  dec24 DECIMAL(24, 4), "
+                          "  s VARCHAR"
+                          ")")
+                    ->HasError(),
+               "create t_w2 test table");
+
+    con.BeginTransaction();
+    {
+        unique_ptr<LogicalOperator> plan = PlanSql(
+            con,
+            "SELECT "
+            "  TRY_CAST(x AS INTEGER), "
+            "  TRY_CAST(d AS TIMESTAMP), "
+            "  TRY_CAST(ts AS DATE), "
+            "  flag IS TRUE, "
+            "  flag IS FALSE, "
+            "  flag IS NOT TRUE, "
+            "  flag IS NOT FALSE, "
+            "  EPOCH_MS(b), "
+            "  MAKE_DATE(2024, i, 15), "
+            "  d + INTERVAL '1 month', "
+            "  d - INTERVAL '2 months', "
+            "  ts + INTERVAL '1 year 2 months 3 days', "
+            "  ROUND(dec10), "
+            "  ROUND(dec10, 1), "
+            "  ROUND(dec10, -1), "
+            "  TRUNC(dec10), "
+            "  ROUND(dec24, 2), "
+            "  TRUNC(dec24) "
+            "FROM t_w2",
+            true);
+        const LogicalOperator *proj_op =
+            FindFirstOp(plan.get(), LogicalOperatorType::LOGICAL_PROJECTION);
+        CHECK_TRUE(proj_op != nullptr, "found LogicalProjection for Wave 2 opcodes 76..85");
+        if (proj_op) {
+            const LogicalProjection &proj = proj_op->Cast<LogicalProjection>();
+            CHECK_TRUE(proj.expressions.size() == 18u, "expected 18 Wave 2 expressions");
+
+            // 0..2: TRY_CAST (opcode 76) with aux_u8 = 0, 1, 2 and NO overflow flag.
+            for (size_t idx = 0; idx < 3u; ++idx) {
+                const LoweredExprProgram lp =
+                    ExprProgramLowerer::LowerExpression(*proj.expressions[idx]);
+                CHECK_TRUE(lp.ok && ProgramHasOpcode(lp.program, TQEX_EOP_TRY_CAST) &&
+                               !lp.has_checked_overflow,
+                           "TRY_CAST[" + std::to_string(idx) + "] lowers to TQEX_EOP_TRY_CAST: " +
+                               lp.error);
+                uint8_t found_aux = 255u;
+                for (uint16_t pc = 0; pc < lp.program.num_instructions; ++pc) {
+                    if (lp.program.instructions[pc].opcode == TQEX_EOP_TRY_CAST) {
+                        found_aux = lp.program.instructions[pc].aux_u8;
+                    }
+                }
+                CHECK_TRUE(found_aux == static_cast<uint8_t>(idx),
+                           "TRY_CAST[" + std::to_string(idx) + "] sets expected aux_u8 mode");
+            }
+
+            // 3..6: IS TRUE / IS FALSE / IS NOT TRUE / IS NOT FALSE (opcodes 77..80).
+            const TqexExprOp bool_ops[4] = {
+                TQEX_EOP_IS_TRUE,
+                TQEX_EOP_IS_FALSE,
+                TQEX_EOP_IS_NOT_TRUE,
+                TQEX_EOP_IS_NOT_FALSE,
+            };
+            for (size_t idx = 0; idx < 4u; ++idx) {
+                const LoweredExprProgram lp =
+                    ExprProgramLowerer::LowerExpression(*proj.expressions[3u + idx]);
+                CHECK_TRUE(lp.ok && ProgramHasOpcode(lp.program, bool_ops[idx]) &&
+                               lp.program.output_dtype == static_cast<uint8_t>(TQEX_TCR_BOOL),
+                           "IS [NOT] TRUE/FALSE[" + std::to_string(idx) +
+                               "] lowers to opcodes 77..80: " + lp.error);
+            }
+
+            // 7: EPOCH_MS (opcode 81).
+            {
+                const LoweredExprProgram lp =
+                    ExprProgramLowerer::LowerExpression(*proj.expressions[7]);
+                CHECK_TRUE(lp.ok && ProgramHasOpcode(lp.program, TQEX_EOP_EPOCH_MS) &&
+                               lp.program.output_dtype == static_cast<uint8_t>(TQEX_TCR_I64),
+                           "EPOCH_MS lowers to TQEX_EOP_EPOCH_MS: " + lp.error);
+            }
+
+            // 8: MAKE_DATE (opcode 82).
+            {
+                const LoweredExprProgram lp =
+                    ExprProgramLowerer::LowerExpression(*proj.expressions[8]);
+                CHECK_TRUE(lp.ok && ProgramHasOpcode(lp.program, TQEX_EOP_MAKE_DATE) &&
+                               lp.program.output_dtype == static_cast<uint8_t>(TQEX_TCR_I32),
+                           "MAKE_DATE lowers to TQEX_EOP_MAKE_DATE: " + lp.error);
+            }
+
+            // 9..11: Calendar-month INTERVAL +/- (opcode 83).
+            for (size_t idx = 9; idx <= 11u; ++idx) {
+                const LoweredExprProgram lp =
+                    ExprProgramLowerer::LowerExpression(*proj.expressions[idx]);
+                CHECK_TRUE(lp.ok && ProgramHasOpcode(lp.program, TQEX_EOP_ADD_MONTHS_INTERVAL) &&
+                               lp.program.output_dtype == static_cast<uint8_t>(TQEX_TCR_I64),
+                           "calendar INTERVAL[" + std::to_string(idx) +
+                               "] lowers to TQEX_EOP_ADD_MONTHS_INTERVAL: " + lp.error);
+            }
+            {
+                const LoweredExprProgram lp_combo =
+                    ExprProgramLowerer::LowerExpression(*proj.expressions[11]);
+                CHECK_TRUE(lp_combo.ok &&
+                               ProgramHasOpcode(lp_combo.program, TQEX_EOP_ADD_MONTHS_INTERVAL) &&
+                               ProgramHasOpcode(lp_combo.program, TQEX_EOP_ADD),
+                           "ts + INTERVAL '1 year 2 months 3 days' emits ADD_MONTHS + ADD");
+            }
+
+            // 12..15: DECIMAL64 ROUND & TRUNC (opcodes 84, 85).
+            for (size_t idx = 12; idx <= 14u; ++idx) {
+                const LoweredExprProgram lp =
+                    ExprProgramLowerer::LowerExpression(*proj.expressions[idx]);
+                CHECK_TRUE(lp.ok && ProgramHasOpcode(lp.program, TQEX_EOP_DECIMAL_ROUND) &&
+                               lp.program.output_dtype == static_cast<uint8_t>(TQEX_TCR_I64) &&
+                               !lp.uses_int128,
+                           "DECIMAL64 ROUND[" + std::to_string(idx) + "] lowers cleanly: " +
+                               lp.error);
+            }
+            {
+                const LoweredExprProgram lp =
+                    ExprProgramLowerer::LowerExpression(*proj.expressions[15]);
+                CHECK_TRUE(lp.ok && ProgramHasOpcode(lp.program, TQEX_EOP_DECIMAL_TRUNC) &&
+                               lp.program.output_dtype == static_cast<uint8_t>(TQEX_TCR_I64) &&
+                               !lp.uses_int128,
+                           "DECIMAL64 TRUNC lowers cleanly: " + lp.error);
+            }
+
+            // 16..17: DECIMAL128 ROUND & TRUNC (opcodes 84, 85 with E4_MICROTILE).
+            {
+                const LoweredExprProgram lp_r128 =
+                    ExprProgramLowerer::LowerExpression(*proj.expressions[16]);
+                const LoweredExprProgram lp_t128 =
+                    ExprProgramLowerer::LowerExpression(*proj.expressions[17]);
+                CHECK_TRUE(lp_r128.ok &&
+                               ProgramHasOpcode(lp_r128.program, TQEX_EOP_DECIMAL_ROUND) &&
+                               lp_r128.uses_int128 &&
+                               lp_r128.recommended_expr_variant == TQEX_EXPR_VARIANT_E4_MICROTILE,
+                           "DECIMAL128 ROUND lowers to E4_MICROTILE: " + lp_r128.error);
+                CHECK_TRUE(lp_t128.ok &&
+                               ProgramHasOpcode(lp_t128.program, TQEX_EOP_DECIMAL_TRUNC) &&
+                               lp_t128.uses_int128 &&
+                               lp_t128.recommended_expr_variant == TQEX_EXPR_VARIANT_E4_MICROTILE,
+                           "DECIMAL128 TRUNC lowers to E4_MICROTILE: " + lp_t128.error);
+            }
+        }
+    }
+    con.Rollback();
+
+    // Verify RecommendStringVariant handles Wave 2 string ops 24..30.
+    {
+        const TqexStringOpKind w2_ops[7] = {
+            TQEX_STR_OP_LOWER_UTF8_BMP, TQEX_STR_OP_UPPER_UTF8_BMP, TQEX_STR_OP_TRIM_CHARS,
+            TQEX_STR_OP_LTRIM_CHARS,    TQEX_STR_OP_RTRIM_CHARS,    TQEX_STR_OP_LEFT_UTF8,
+            TQEX_STR_OP_RIGHT_UTF8,
+        };
+        ExprLoweringOptions comp_opts;
+        comp_opts.is_compressed_storage = true;
+        ExprLoweringOptions flat_opts;
+        flat_opts.is_compressed_storage = false;
+        for (size_t i = 0; i < 7u; ++i) {
+            LoweredStringOp sop;
+            sop.op_kind = w2_ops[i];
+            CHECK_TRUE(ExprProgramLowerer::RecommendStringVariant(sop, comp_opts) ==
+                           TQEX_STR_VARIANT_S1_COMPRESSED,
+                       "Wave 2 string op recommends S1_COMPRESSED on compressed storage");
+            CHECK_TRUE(ExprProgramLowerer::RecommendStringVariant(sop, flat_opts) ==
+                           TQEX_STR_VARIANT_S2_TCR_FLAT,
+                       "Wave 2 string op recommends S2_TCR_FLAT on flat storage");
+        }
+    }
+
+    std::cout << "[PASS] Wave 2 opcodes 76..85 & string ops 24..30 lowering" << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -1452,6 +1647,7 @@ int main() {
     TestRegistryWiringAndLazyBridge();
     TestCompressedMaterializationIntegralLowering();
     TestGeneralMathBitwiseNullSafeTemporalLowering();
+    TestWave2OpcodesAndStringOpsLowering();
     if (g_failures != 0) {
         std::cerr << "FAILED: " << g_failures << " assertion(s) failed" << std::endl;
         return 1;

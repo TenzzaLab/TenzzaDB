@@ -24,6 +24,14 @@
 #include <vector>
 
 namespace duckdb {
+
+class BoundCaseExpression;
+class BoundCastExpression;
+class BoundComparisonExpression;
+class BoundConstantExpression;
+class BoundFunctionExpression;
+class BoundOperatorExpression;
+
 namespace tqex {
 
 // Bit masks for TqexExprInstr::flags and TqexExprProgramDesc::flags.
@@ -357,6 +365,21 @@ typedef int32_t (*TqexStringLexDictEvalV2Fn)(const uint32_t *, uint64_t,
                                              const TqexStringSliceDesc *,
                                              const TqexDelimitedCaptureSpec *,
                                              TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexStringConcatFn)(const TqexTcrColumnView *, uint32_t, uint8_t,
+                                      const char *, uint32_t, uint8_t,
+                                      TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexStringReplaceSplitFn)(const TqexTcrColumnView *, uint8_t,
+                                            const char *, uint32_t,
+                                            const char *, uint32_t, int64_t,
+                                            TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexStringRegexpFn)(const TqexTcrColumnView *, uint8_t,
+                                      const char *, uint32_t,
+                                      const char *, uint32_t, int32_t,
+                                      TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexStringCaseWhenFn)(const TqexTcrColumnView *,
+                                        const TqexTcrColumnView *, uint32_t,
+                                        const TqexTcrColumnView *, uint64_t,
+                                        TqexTcrColumnView *, int32_t);
 
 typedef uint32_t (*TqexExprAbiVersionFn)(void);
 typedef int32_t (*TqexExprEvalLiftFn)(const TqexExprProgramDesc *,
@@ -374,6 +397,15 @@ typedef int32_t (*TqexExprEvalMicrotileFn)(const TqexExprProgramDesc *,
                                            const TqexTcrColumnView *, uint32_t,
                                            const uint8_t *, uint32_t,
                                            TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexExprEvalInListFn)(const TqexTcrColumnView *,
+                                        const TqexTcrColumnView *, uint8_t, uint8_t,
+                                        TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexExprEvalStrftimeFn)(const TqexTcrColumnView *,
+                                          const char *, uint32_t,
+                                          TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexExprEvalTryCastVarcharFn)(const TqexTcrColumnView *,
+                                                int32_t, int32_t, int32_t,
+                                                TqexTcrColumnView *, int32_t);
 
 struct StringExprEngineApiTable {
     bool library_loaded;
@@ -391,12 +423,19 @@ struct StringExprEngineApiTable {
     TqexStringEvalCompressedV2Fn string_eval_compressed_v2;
     TqexStringTcrFlatEvalV2Fn string_tcr_flat_eval_v2;
     TqexStringLexDictEvalV2Fn string_lex_dict_eval_v2;
+    TqexStringConcatFn string_concat;
+    TqexStringReplaceSplitFn string_replace_split;
+    TqexStringRegexpFn string_regexp;
+    TqexStringCaseWhenFn string_case_when;
 
     TqexExprAbiVersionFn expr_abi_version_fn;
     TqexExprEvalLiftFn expr_eval_lift;
     TqexExprEvalAotFn expr_eval_aot;
     TqexExprEvalVmFn expr_eval_vm;
     TqexExprEvalMicrotileFn expr_eval_microtile;
+    TqexExprEvalInListFn expr_eval_in_list;
+    TqexExprEvalStrftimeFn expr_eval_strftime;
+    TqexExprEvalTryCastVarcharFn expr_eval_try_cast_varchar;
 
     StringExprEngineApiTable()
         : library_loaded(false),
@@ -412,11 +451,18 @@ struct StringExprEngineApiTable {
           string_eval_compressed_v2(nullptr),
           string_tcr_flat_eval_v2(nullptr),
           string_lex_dict_eval_v2(nullptr),
+          string_concat(nullptr),
+          string_replace_split(nullptr),
+          string_regexp(nullptr),
+          string_case_when(nullptr),
           expr_abi_version_fn(nullptr),
           expr_eval_lift(nullptr),
           expr_eval_aot(nullptr),
           expr_eval_vm(nullptr),
-          expr_eval_microtile(nullptr) {}
+          expr_eval_microtile(nullptr),
+          expr_eval_in_list(nullptr),
+          expr_eval_strftime(nullptr),
+          expr_eval_try_cast_varchar(nullptr) {}
 };
 
 // Idempotently registers all 5 String variants (S1..S5) under STRING_OP and all 4 Expr
@@ -432,6 +478,84 @@ void ReloadStringExprEngineApiForTesting();
 
 bool IsStringVariantAvailable(TqexStringVariantHint hint);
 bool IsExprVariantAvailable(TqexExprVariantHint hint);
+
+// Internal builder shared between expr_program_lowerer.cpp and expr_program_lowerer_ext.cpp.
+namespace expr_lower_detail {
+
+inline TqexExprInstr MakeExprInstr(TqexExprOp op, TqexTcrDType dtype, uint8_t s0 = 0u,
+                                   uint8_t s1 = 0u, uint8_t s2 = 0u, uint8_t flags = 0u,
+                                   uint8_t aux = 0u, int64_t imm_i = 0LL,
+                                   uint64_t imm_u = 0ULL) {
+    TqexExprInstr ins;
+    std::memset(&ins, 0, sizeof(ins));
+    ins.opcode = static_cast<uint8_t>(op);
+    ins.src0_reg = s0;
+    ins.src1_reg = s1;
+    ins.src2_reg = s2;
+    ins.result_type = static_cast<uint8_t>(dtype);
+    ins.flags = flags;
+    ins.aux_u8 = aux;
+    ins.imm_i64 = imm_i;
+    ins.imm_u64 = imm_u;
+    return ins;
+}
+
+bool IsNullConstExpr(const Expression &expr);
+bool TryExtractConstInt64(const Expression &expr, int64_t &out_val);
+bool TryExtractConstVarchar(const Expression &expr, bool &is_null, std::string &out_str);
+
+class ExprLoweringBuilder {
+public:
+    ExprLoweringBuilder(const ExprLoweringOptions &opts_p, LoweredExprProgram &out_p);
+
+    bool Fail(int32_t code, const std::string &msg);
+    bool FailCollation(const std::string &coll);
+    bool MapTypeOrFail(const LogicalType &type, TqexTcrDType &dtype,
+                       uint8_t &dec_w, uint8_t &dec_s, const char *ctx);
+    bool EmitInstr(const TqexExprInstr &raw, uint8_t &out_ssa_reg);
+    bool FindOrAddInputColumn(const Expression &expr, uint8_t &out_idx);
+    bool InternStringLiteral(const std::string &lit, uint8_t &out_idx,
+                             uint16_t &out_off, uint16_t &out_len);
+    bool EmitNullConst(const LogicalType &type, uint8_t &out_reg);
+    bool LowerConstant(const BoundConstantExpression &cexpr, uint8_t &out_reg);
+    bool EmitStringOpRef(const LoweredStringOp &op_in, TqexTcrDType rtype,
+                         uint8_t extra_flags, uint8_t &out_reg);
+    bool ResolveDirectStringConstBinary(const BoundFunctionExpression &fn,
+                                        const std::string &lname,
+                                        uint8_t &col_idx, bool &rhs_is_null,
+                                        std::string &literal);
+    bool LowerStringComparison(const BoundComparisonExpression &cmp,
+                               TqexStringOpKind str_op, uint8_t &out_reg);
+    bool LowerStringFunction(const BoundFunctionExpression &fn,
+                             const std::string &lname, uint8_t &out_reg,
+                             bool &handled);
+    bool LowerCase(const BoundCaseExpression &ce, uint8_t &out_reg);
+    bool LowerOperator(const BoundOperatorExpression &op_expr, uint8_t &out_reg);
+    bool LowerNode(const Expression &expr, uint8_t &out_reg);
+    void FinalizeProgram(uint8_t root_ssa, const LogicalType &root_type);
+
+    // Extended lowering methods implemented in expr_program_lowerer_ext.cpp.
+    bool LowerTemporalFunction(const BoundFunctionExpression &fn,
+                               const std::string &lname, uint8_t &out_reg,
+                               bool &handled);
+    bool LowerCompressedMaterializationIntegralFunction(const BoundFunctionExpression &fn,
+                                                        const std::string &lname,
+                                                        uint8_t &out_reg, bool &handled);
+    bool LowerDecimalRoundTrunc(const BoundFunctionExpression &fn,
+                                const std::string &lname, uint8_t &out_reg,
+                                bool &handled);
+    bool LowerFunction(const BoundFunctionExpression &fn, uint8_t &out_reg);
+    bool LowerCast(const BoundCastExpression &ce, uint8_t &out_reg);
+    bool LowerDistinctOrBoolTest(const BoundComparisonExpression &cmp, uint8_t &out_reg);
+
+private:
+    void ClassifyProgramShape();
+
+    const ExprLoweringOptions &opts;
+    LoweredExprProgram &out;
+};
+
+} // namespace expr_lower_detail
 
 } // namespace tqex
 } // namespace duckdb
