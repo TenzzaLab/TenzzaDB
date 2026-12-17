@@ -2890,6 +2890,10 @@ int32_t ValidateAndResolvePlan(const TqexTcrTableDesc *table, const TqexGroupAgg
         ad.agg_op = as.agg_op;
         ad.val_transform = as.val_transform;
         ad.distinct_tier_hint = as.distinct_tier_hint;
+        if (as.has_filter_mask != 0u && as.d_filter_bitmask_or_null == nullptr &&
+            table->row_count > 0ULL) {
+            return TQEX_GAGG_ERR_INVALID_ARG;
+        }
         ad.has_filter = (as.has_filter_mask != 0u && as.d_filter_bitmask_or_null != nullptr) ? 1u : 0u;
         ad.filter_bits = ad.has_filter ? as.d_filter_bitmask_or_null : nullptr;
 
@@ -3606,7 +3610,7 @@ int32_t RunDenseDirectSlotPath(const GaggResolvedContext &ctx, const TqexGroupAg
     const size_t soa_bytes = EstimateAggSoaBytes(ctx.aggs, est_slots, /*alloc_welford=*/false);
     const size_t need_dev = soa_bytes + AlignUp(est_slots * sizeof(uint32_t) * 3u) + 4096u;
     const size_t need_hmeta = AlignUp(est_slots * sizeof(uint64_t) * 2u +
-                                      est_slots * sizeof(uint32_t) * 3u + 512u,
+                                      est_slots * sizeof(uint32_t) * 4u + 1024u,
                                       64u);
     auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, need_dev,
                                                    device_id);
@@ -3769,7 +3773,8 @@ int32_t RunDenseDirectSlotPath(const GaggResolvedContext &ctx, const TqexGroupAg
             for (uint64_t g = 0ULL; g < out_groups; ++g) h_slot_dc_pin[h_sel_pin[g]] = h_dc_pin[g];
             if (HipFail(hipMemcpyAsync(soa.ptrs[a].u64_a, h_slot_dc_pin,
                                        num_slots * sizeof(uint64_t), hipMemcpyHostToDevice,
-                                       stream))) {
+                                       stream)) ||
+                HipFail(hipStreamSynchronize(stream))) {
                 return TQEX_GAGG_ERR_KERNEL_LAUNCH;
             }
         }
@@ -4078,7 +4083,11 @@ int32_t SelectAutoVariant(const GaggResolvedContext &ctx, const TqexGroupAggPlan
     for (uint32_t k = 0u; k < plan->num_keys; ++k) {
         if (plan->keys[k].seg_has_null != 0u) any_seg_null = true;
     }
-    if (!any_seg_null && plan->keys[0].d_rle_run_lengths_or_null != nullptr &&
+    bool any_agg_filter = false;
+    for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+        if (ctx.aggs.aggs[a].has_filter != 0u) any_agg_filter = true;
+    }
+    if (!any_seg_null && !any_agg_filter && plan->keys[0].d_rle_run_lengths_or_null != nullptr &&
         plan->keys[0].rle_num_runs > 0ULL && plan->d_global_filter_bitmask_or_null == nullptr &&
         !ctx.has_any_distinct) {
         return TQEX_GAGG_VARIANT_A3_COMPRESSED_PREAGG;
@@ -4154,6 +4163,22 @@ bool MaterializeDeferredLocalDictHashesAndCms(hipStream_t stream, const GaggReso
     ComputeEphemeralLocalDictHashesKernel<true><<<sgrid, kBlockThreads, 0, stream>>>(
         vn_view, d_ld_seg_ids, d_ld_prefix, num_ld_segs, total_entries, d_dict_h64, cms);
     return !HipFail(hipGetLastError());
+}
+
+int32_t ResolveExtColumnView(
+    const TqexTcrColumnView &cv, uint64_t table_rows, int32_t device_id, GaggResolvedContext &ctx,
+    std::vector<GaggFlexVarcharRef> &h_flex,
+    std::vector<const tqex_gpu_store_internal::GpuVarcharNativeCompCol *> &h_vnative_ptrs,
+    std::vector<uint8_t> &h_need_ephemeral_hash, bool need_ephemeral_hash, int32_t &flex_idx_out,
+    GaggDeviceCol &col_out) {
+    return ResolveInputColumn(cv, table_rows, device_id, ctx, h_flex, h_vnative_ptrs,
+                              h_need_ephemeral_hash, need_ephemeral_hash, flex_idx_out, col_out);
+}
+
+int32_t EvalExtExprToTempView(const TqexExprProgramDesc *prog, const TqexTcrTableDesc *table,
+                              int32_t device_id, GaggResolvedContext &ctx,
+                              ScratchBudgetTracker &tracker, TqexTcrColumnView &view_out) {
+    return EvalExprToTempView(prog, table, device_id, ctx, tracker, view_out);
 }
 
 int32_t FinalizeEmptyResult(hipStream_t stream, const GaggResolvedContext &ctx,
@@ -4633,6 +4658,10 @@ extern "C" int32_t tqex_grouped_agg_v2_eval_fused_v1(
         if (as.collation_is_non_binary != 0u) return TQEX_GAGG_ERR_NON_BINARY_COLLATION;
         if (IsVarOrStdOp(as.agg_op)) any_var = true;
         if (as.agg_op == TQEX_GAGG_OP_COUNT_DISTINCT) any_distinct = true;
+        if (as.has_filter_mask != 0u && as.d_filter_bitmask_or_null == nullptr &&
+            input_table->row_count > 0ULL) {
+            return TQEX_GAGG_ERR_INVALID_ARG;
+        }
         if (as.has_filter_mask != 0u && as.d_filter_bitmask_or_null != nullptr) {
             any_agg_filter = true;
         }

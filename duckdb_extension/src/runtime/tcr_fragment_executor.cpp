@@ -9,6 +9,7 @@
 #include "runtime/tcr_fragment_executor.hpp"
 
 #include "planner/expr_program_lowerer.hpp"
+#include "planner/fragment_pushdown.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "runtime/exec_agg_join_sort_tcr.hpp"
 #include "runtime/kernel_registry.hpp"
@@ -115,6 +116,15 @@ bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
         const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
         const std::string lname = StringUtil::Lower(fn.function.name);
+        // Allow DuckDB CompressedMaterialization integral/string wrappers for F13 two-stage aggs.
+        if (IsCompressedMaterializationFunctionName(lname)) {
+            for (size_t i = 0; i < fn.children.size(); ++i) {
+                if (fn.children[i] && !ValidateExprUnsupportedFunctions(*fn.children[i], fail_reason)) {
+                    return false;
+                }
+            }
+            return true;
+        }
         // Allow DATE/TIMESTAMP +/- constant INTERVAL without failing on INTERVAL child type.
         if ((lname == "+" || lname == "-") && fn.children.size() == 2 && fn.children[0] &&
             fn.children[1] &&
@@ -254,30 +264,44 @@ bool ValidateExprCollation(const Expression &expr, std::string &fail_reason) {
     return ValidateExprUnsupportedFunctions(expr, fail_reason);
 }
 
-bool IsSupportedAggregateFunctionName(const std::string &raw_name, bool is_distinct,
-                                      std::string &fail_reason) {
-    const std::string lname = StringUtil::Lower(raw_name);
-    if (lname == "count_star" || lname == "count") {
-        return true;
-    }
-    if (lname == "sum" || lname == "sum_no_overflow" || lname == "fsum" || lname == "avg") {
-        if (is_distinct) {
-            fail_reason = "DISTINCT non-COUNT aggregate is unsupported: " + raw_name;
-            return false;
+bool ClassifyAggregateForTcrExec(const BoundAggregateExpression &ba,
+                                 TcrExecExtendedAggSpec &spec_out,
+                                 std::string &fail_reason) {
+    ExtendedAggItemDesc item;
+    bool ok = TryClassifyExtendedAggregate(ba, item);
+    if (!ok && ba.filter != nullptr &&
+        item.fail_reason.compare(0, 37, "unsupported aggregate FILTER predicate") == 0) {
+        // Universal agg FILTER fallback: when the FILTER expression uses GPU-evaluable
+        // recursive operators (e.g. S2/E4 string ops) already validated by ValidateExprCollation,
+        // classify the underlying aggregate without restricting FILTER to single-program E3.
+        unique_ptr<Expression> ba_copy = ba.Copy();
+        BoundAggregateExpression &ba_no_flt = ba_copy->Cast<BoundAggregateExpression>();
+        ba_no_flt.filter.reset();
+        ExtendedAggItemDesc retry_item;
+        if (TryClassifyExtendedAggregate(ba_no_flt, retry_item)) {
+            item = retry_item;
+            item.has_filter = true;
+            ok = true;
         }
-        return true;
     }
-    if (lname == "min" || lname == "max" || lname == "first" || lname == "any_value" ||
-        lname == "arbitrary" || lname == "var_samp" || lname == "variance" || lname == "var_pop" ||
-        lname == "stddev_samp" || lname == "stddev" || lname == "stddev_pop") {
-        if (is_distinct && lname != "min" && lname != "max") {
-            fail_reason = "DISTINCT aggregate is unsupported: " + raw_name;
-            return false;
-        }
-        return true;
+    if (!ok) {
+        fail_reason = item.fail_reason;
+        return false;
     }
-    fail_reason = "Unsupported aggregate function: " + raw_name;
-    return false;
+    spec_out = TcrExecExtendedAggSpec();
+    spec_out.agg_op = item.agg_op;
+    spec_out.is_extended_op = item.is_extended_op;
+    spec_out.is_distinct = item.is_distinct;
+    spec_out.is_first_any_value = item.is_first_any_value;
+    spec_out.has_filter = item.has_filter;
+    spec_out.has_order_arg = item.has_order_arg;
+    spec_out.is_quantile = item.is_quantile;
+    spec_out.order_col_is_non_binary_collation = item.order_col_is_non_binary_collation;
+    spec_out.order_col_idx = item.ext_spec.order_col_idx;
+    spec_out.quantile_q = item.quantile_q;
+    spec_out.quantile_desc = item.quantile_desc;
+    spec_out.ext_spec = item.ext_spec;
+    return true;
 }
 
 // Strips strictly optional table filters (`OPTIONAL_FILTER`, e.g. runtime Top-N/Join dynamic
@@ -654,6 +678,15 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
             }
             node->expressions.push_back(flt.expressions[i]->Copy());
         }
+        WindowQualifyTopKMatch qualify_match;
+        if (TryMatchWindowQualifyTopK(flt, qualify_match)) {
+            node->has_qualify_topk = true;
+            node->qualify_window_expr_idx = qualify_match.window_expr_idx;
+            node->qualify_filter_expr_idx = qualify_match.filter_expr_idx;
+            node->qualify_func_kind = qualify_match.func_kind;
+            node->qualify_k = qualify_match.qualify_k;
+            node->qualify_strict_lt = qualify_match.strict_lt;
+        }
         shared_ptr<TcrExecNode> child = LowerNodeRecursive(context, *op.children[0], fail_reason);
         if (!child) {
             return nullptr;
@@ -677,6 +710,14 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
             }
             node->expressions.push_back(proj.expressions[i]->Copy());
         }
+        ScalarSubqueryErrorGuardDesc sq_guard;
+        if (MatchScalarSubqueryErrorGuard(op, sq_guard)) {
+            node->is_scalar_subquery_error_guard = true;
+            node->scalar_guard_first_agg_idx = sq_guard.first_agg_expr_idx;
+            node->scalar_guard_count_agg_idx = sq_guard.count_agg_expr_idx;
+            node->scalar_guard_output_expr_idx = sq_guard.guard_output_expr_idx;
+            node->scalar_guard_error_message = sq_guard.error_message;
+        }
         shared_ptr<TcrExecNode> child = LowerNodeRecursive(context, *op.children[0], fail_reason);
         if (!child) {
             return nullptr;
@@ -691,19 +732,44 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
             fail_reason = "LogicalAggregate must have exactly 1 child";
             return nullptr;
         }
-        if (agg.grouping_sets.size() > 1 || !agg.grouping_functions.empty()) {
-            fail_reason = "GROUPING SETS / ROLLUP / CUBE are unsupported on GPU";
-            return nullptr;
-        }
         if (agg.groups.size() > TQEX_GROUPED_AGG_MAX_KEYS) {
             fail_reason = "GROUP BY exceeds 16 key limit";
             return nullptr;
+        }
+        for (size_t f = 0; f < agg.grouping_functions.size(); ++f) {
+            const unsafe_vector<idx_t> &gargs = agg.grouping_functions[f];
+            if (gargs.size() >= 63u) {
+                fail_reason = "GROUPING(...) exceeds 62-bit BIGINT bitmask capacity";
+                return nullptr;
+            }
+            for (idx_t k = 0; k < gargs.size(); ++k) {
+                if (gargs[k] >= agg.groups.size()) {
+                    fail_reason = "GROUPING(...) references out-of-range group index";
+                    return nullptr;
+                }
+            }
+        }
+        for (size_t s = 0; s < agg.grouping_sets.size(); ++s) {
+            const GroupingSet &gset = agg.grouping_sets[s];
+            for (GroupingSet::const_iterator it = gset.begin(); it != gset.end(); ++it) {
+                if (*it >= agg.groups.size()) {
+                    fail_reason = "GROUPING SET contains out-of-range group index";
+                    return nullptr;
+                }
+            }
         }
 
         node->kind = TcrExecNodeKind::AGGREGATE;
         node->group_index = agg.group_index;
         node->aggregate_index = agg.aggregate_index;
         node->groupings_index = agg.groupings_index;
+        node->grouping_sets = agg.grouping_sets;
+        node->grouping_functions = agg.grouping_functions;
+        const bool partial_single_set =
+            (agg.grouping_sets.size() == 1u &&
+             agg.grouping_sets[0].size() != agg.groups.size());
+        node->has_grouping_sets = (agg.grouping_sets.size() > 1u ||
+                                   !agg.grouping_functions.empty() || partial_single_set);
 
         node->groups.reserve(agg.groups.size());
         for (size_t g = 0; g < agg.groups.size(); ++g) {
@@ -713,6 +779,7 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
             node->groups.push_back(agg.groups[g]->Copy());
         }
         node->expressions.reserve(agg.expressions.size());
+        node->extended_agg_specs.reserve(agg.expressions.size());
         for (size_t a = 0; a < agg.expressions.size(); ++a) {
             if (agg.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
                 fail_reason = "Non-aggregate expression inside LogicalAggregate";
@@ -727,10 +794,25 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
                 fail_reason = "Ordered aggregates are unsupported on GPU";
                 return nullptr;
             }
-            if (!IsSupportedAggregateFunctionName(ba.function.name, ba.IsDistinct(), fail_reason)) {
+            TcrExecExtendedAggSpec ext_spec;
+            if (!ClassifyAggregateForTcrExec(ba, ext_spec, fail_reason)) {
                 return nullptr;
             }
+            if (ext_spec.is_extended_op) {
+                node->has_extended_aggs = true;
+            }
+            if (ext_spec.has_filter) {
+                node->has_agg_filters = true;
+            }
+            node->extended_agg_specs.push_back(ext_spec);
             node->expressions.push_back(agg.expressions[a]->Copy());
+        }
+
+        TwoStageGpuAggDesc two_stage;
+        if (MatchTwoStageGpuAggregate(op, two_stage)) {
+            node->is_two_stage_gpu_agg = true;
+            node->two_stage_has_compressed_materialization =
+                two_stage.has_compressed_materialization_wrapper;
         }
 
         shared_ptr<TcrExecNode> child = LowerNodeRecursive(context, *op.children[0], fail_reason);
@@ -810,6 +892,14 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
             }
         }
 
+        if (!is_delim) {
+            ScalarSubqueryJoinRhsDesc sq_join;
+            if (MatchScalarSubqueryJoinRhs(op, sq_join)) {
+                node->has_scalar_subquery_rhs = true;
+                node->scalar_subquery_child_idx = sq_join.scalar_child_idx;
+            }
+        }
+
         shared_ptr<TcrExecNode> lhs = LowerNodeRecursive(context, *op.children[0], fail_reason);
         if (!lhs) {
             return nullptr;
@@ -846,6 +936,13 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
             }
             node->join_predicate = ajoin.condition->Copy();
         }
+        {
+            ScalarSubqueryJoinRhsDesc sq_join;
+            if (MatchScalarSubqueryJoinRhs(op, sq_join)) {
+                node->has_scalar_subquery_rhs = true;
+                node->scalar_subquery_child_idx = sq_join.scalar_child_idx;
+            }
+        }
         shared_ptr<TcrExecNode> lhs = LowerNodeRecursive(context, *op.children[0], fail_reason);
         if (!lhs) {
             return nullptr;
@@ -866,6 +963,13 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
         }
         node->kind = TcrExecNodeKind::CROSS_PRODUCT;
         node->join_type = JoinType::INNER;
+        {
+            ScalarSubqueryJoinRhsDesc sq_join;
+            if (MatchScalarSubqueryJoinRhs(op, sq_join)) {
+                node->has_scalar_subquery_rhs = true;
+                node->scalar_subquery_child_idx = sq_join.scalar_child_idx;
+            }
+        }
         shared_ptr<TcrExecNode> lhs = LowerNodeRecursive(context, *op.children[0], fail_reason);
         if (!lhs) {
             return nullptr;
@@ -1056,7 +1160,12 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
         }
         node->kind = TcrExecNodeKind::WINDOW;
         node->window_index = win.window_index;
+        node->window_lowering = WindowLoweringDesc();
+        node->window_lowering.window_index = win.window_index;
         node->expressions.reserve(win.expressions.size());
+        node->window_lowering.frame_kinds.reserve(win.expressions.size());
+        node->window_lowering.bounded_frame_specs.reserve(win.expressions.size());
+        node->window_lowering.has_bounded_frames.reserve(win.expressions.size());
         for (size_t i = 0; i < win.expressions.size(); ++i) {
             if (win.expressions[i]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
                 fail_reason = "Non-window expression inside LogicalWindow";
@@ -1072,15 +1181,33 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
                 fail_reason = "Window exceeds 16 partition/order keys";
                 return nullptr;
             }
-            if (ClassifyWindowFrame(wexpr, fail_reason) == TQEX_WIN_FRAME_UNSUPPORTED) {
+            TqexTcrWindowBoundedFrameSpec bspec;
+            std::memset(&bspec, 0, sizeof(bspec));
+            bool has_bounded = false;
+            const TqexTcrWindowFrameKind fkind =
+                ClassifyWindowFrame(wexpr, bspec, has_bounded, fail_reason);
+            if (fkind == TQEX_WIN_FRAME_UNSUPPORTED) {
                 return nullptr;
             }
             TqexTcrWindowFunc fk = TQEX_WIN_ROW_NUMBER;
             if (!TryMapWindowFunctionKind(wexpr, fk, fail_reason)) {
                 return nullptr;
             }
+            node->window_lowering.frame_kinds.push_back(fkind);
+            node->window_lowering.bounded_frame_specs.push_back(bspec);
+            node->window_lowering.has_bounded_frames.push_back(has_bounded ? 1u : 0u);
+            if (has_bounded && !node->window_lowering.has_bounded_frame) {
+                node->window_lowering.has_bounded_frame = true;
+                node->window_lowering.start_kind =
+                    static_cast<TqexTcrWindowBoundKind>(bspec.start_kind);
+                node->window_lowering.end_kind =
+                    static_cast<TqexTcrWindowBoundKind>(bspec.end_kind);
+                node->window_lowering.start_offset = bspec.start_offset;
+                node->window_lowering.end_offset = bspec.end_offset;
+            }
             node->expressions.push_back(win.expressions[i]->Copy());
         }
+        node->window_lowering.all_frames_supported = true;
         shared_ptr<TcrExecNode> child = LowerNodeRecursive(context, *op.children[0], fail_reason);
         if (!child) {
             return nullptr;
@@ -1271,7 +1398,22 @@ void CollectTcrTreeVariantCaps(const TcrExecNode &node, TcrTreeVariantCaps &caps
         }
         break;
     case TcrExecNodeKind::AGGREGATE:
-        if (node.groups.empty()) {
+        if (node.has_grouping_sets) {
+            for (size_t s = 0; s < node.grouping_sets.size(); ++s) {
+                if (node.grouping_sets[s].empty()) {
+                    caps.has_ungrouped_agg = true;
+                } else {
+                    caps.has_grouped_agg = true;
+                }
+            }
+            if (node.grouping_sets.empty()) {
+                if (node.groups.empty()) {
+                    caps.has_ungrouped_agg = true;
+                } else {
+                    caps.has_grouped_agg = true;
+                }
+            }
+        } else if (node.groups.empty()) {
             caps.has_ungrouped_agg = true;
         } else {
             caps.has_grouped_agg = true;

@@ -10,6 +10,8 @@
 #include "runtime/tcr_column_bridge.hpp"
 #include "runtime/tcr_expr_eval.hpp"
 #include "runtime/tcr_fragment_executor.hpp"
+#include "runtime/tcr_fragment_ops_join_sip.hpp"
+#include "runtime/tcr_fragment_ops_window_ext.hpp"
 #include "runtime/tcr_primitives_api.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/tzdb_store.hpp"
@@ -314,23 +316,6 @@ bool CollectJoinColRefBindings(const Expression &expr,
     return ok;
 }
 
-struct LateProbePayloadOverride {
-    const TcrDeviceTable *orig_lhs;
-    const TcrDeviceBuffer *d_lhs_orig_ids;
-    uint64_t lhs_compacted_rows;
-    const TcrDeviceTable *orig_rhs;
-    const TcrDeviceBuffer *d_rhs_orig_ids;
-    uint64_t rhs_compacted_rows;
-
-    LateProbePayloadOverride()
-        : orig_lhs(nullptr),
-          d_lhs_orig_ids(nullptr),
-          lhs_compacted_rows(0ULL),
-          orig_rhs(nullptr),
-          d_rhs_orig_ids(nullptr),
-          rhs_compacted_rows(0ULL) {}
-};
-
 TcrDeviceBuffer MapCompactedJoinRowIdsOnGpu(TcrExecRuntimeState &state,
                                             const TcrDeviceBuffer &d_orig_ids, uint64_t orig_count,
                                             const int32_t *d_match_ids, uint64_t match_count) {
@@ -361,11 +346,14 @@ TcrDeviceBuffer MapCompactedJoinRowIdsOnGpu(TcrExecRuntimeState &state,
     return d_mapped;
 }
 
-// Core join executor shared by COMPARISON_JOIN, ANY_JOIN, CROSS_PRODUCT, and DELIM_JOIN.
+} // namespace
+
+// Core join executor shared by COMPARISON_JOIN, ANY_JOIN, CROSS_PRODUCT, DELIM_JOIN,
+// and F5 SIP pushdown (`tcr_fragment_ops_join_sip.cpp`).
 TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode &node,
                                    const TcrDeviceTable &lhs_table,
                                    const TcrDeviceTable &rhs_table,
-                                   const LateProbePayloadOverride *late_override = nullptr) {
+                                   const LateProbePayloadOverride *late_override) {
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasHashJoinV2()) {
         throw NotImplementedException(
@@ -886,89 +874,7 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
     return out;
 }
 
-bool TryExtractConstantInt64(const Expression &expr, int64_t &out_val) {
-    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-        return false;
-    }
-    const BoundConstantExpression &c = expr.Cast<BoundConstantExpression>();
-    if (c.value.IsNull()) {
-        return false;
-    }
-    switch (c.return_type.id()) {
-    case LogicalTypeId::TINYINT:
-        out_val = TinyIntValue::Get(c.value);
-        return true;
-    case LogicalTypeId::SMALLINT:
-        out_val = SmallIntValue::Get(c.value);
-        return true;
-    case LogicalTypeId::INTEGER:
-        out_val = IntegerValue::Get(c.value);
-        return true;
-    case LogicalTypeId::BIGINT:
-        out_val = BigIntValue::Get(c.value);
-        return true;
-    default:
-        return false;
-    }
-}
-
-bool TryExtractWindowDefaultBits(const Expression &expr, const LogicalType &val_type,
-                                 TqexTcrDType val_dtype, int64_t &out_bits) {
-    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-        return false;
-    }
-    const BoundConstantExpression &c = expr.Cast<BoundConstantExpression>();
-    if (c.value.IsNull()) {
-        return false;
-    }
-    Value v = c.value;
-    if (v.type() != val_type) {
-        v = v.DefaultCastAs(val_type);
-    }
-    switch (val_dtype) {
-    case TQEX_TCR_BOOL:
-        out_bits = BooleanValue::Get(v) ? 1LL : 0LL;
-        return true;
-    case TQEX_TCR_I8:
-        out_bits = static_cast<int64_t>(TinyIntValue::Get(v));
-        return true;
-    case TQEX_TCR_I16:
-        out_bits = static_cast<int64_t>(SmallIntValue::Get(v));
-        return true;
-    case TQEX_TCR_I32:
-        out_bits = (val_type.id() == LogicalTypeId::DATE)
-                       ? static_cast<int64_t>(DateValue::Get(v).days)
-                       : static_cast<int64_t>(IntegerValue::Get(v));
-        return true;
-    case TQEX_TCR_I64:
-        if (val_type.id() == LogicalTypeId::DECIMAL) {
-            if (val_type.InternalType() == PhysicalType::INT16) {
-                out_bits = static_cast<int64_t>(SmallIntValue::Get(v));
-            } else if (val_type.InternalType() == PhysicalType::INT32) {
-                out_bits = static_cast<int64_t>(IntegerValue::Get(v));
-            } else {
-                out_bits = BigIntValue::Get(v);
-            }
-            return true;
-        }
-        out_bits = BigIntValue::Get(v);
-        return true;
-    case TQEX_TCR_F32: {
-        const float f = FloatValue::Get(v);
-        uint32_t b = 0u;
-        std::memcpy(&b, &f, sizeof(b));
-        out_bits = static_cast<int64_t>(b);
-        return true;
-    }
-    case TQEX_TCR_F64: {
-        const double d = DoubleValue::Get(v);
-        std::memcpy(&out_bits, &d, sizeof(d));
-        return true;
-    }
-    default:
-        return false;
-    }
-}
+namespace {
 
 enum : uint64_t { kRowIdPointLookupMaxBuildRows = 65536ULL };
 
@@ -1322,6 +1228,15 @@ bool TryExtractUniqueBuildRowIds(TcrExecRuntimeState &state, const TcrDeviceTabl
 // ============================================================================
 
 TcrDeviceTable ExecuteJoinNode(TcrExecRuntimeState &state, const TcrExecNode &node) {
+    // F13: Fold 0/1-row scalar subquery RHS directly into GPU filters / constant broadcasts
+    // (and enforce DuckDB's `> 1 row` InvalidInputException even when the probe side is empty).
+    if (node.has_scalar_subquery_rhs) {
+        TcrDeviceTable sq_out;
+        if (TryExecuteScalarSubqueryJoinRhs(state, node, sq_out)) {
+            return sq_out;
+        }
+    }
+
     RowIdProbeCandidate cand;
     if (TrySelectRowIdProbeCandidate(state, node, cand)) {
         // Evaluate the build side first: when it returns <= 65536 rows (e.g. DuckDB's
@@ -1462,6 +1377,14 @@ TcrDeviceTable ExecuteJoinNode(TcrExecRuntimeState &state, const TcrExecNode &no
         EnsureHostTableUploadedToGpu(state, probe_table);
         EnsureCompactedOnGpu(probe_table, state.device_id);
         return finish_join(probe_table);
+    }
+
+    // F5: Build-side Bloom + Min/Max SIP pushdown (`.tzdb` RG pruning + GPU Bloom bitmask).
+    {
+        TcrDeviceTable sip_out;
+        if (TryExecuteSipHashJoin(state, node, sip_out)) {
+            return sip_out;
+        }
     }
 
     TcrDeviceTable lhs = ExecuteTcrExecNode(state, *node.children[0]);
@@ -1685,472 +1608,7 @@ TcrDeviceTable ExecuteCteRefNode(TcrExecRuntimeState &state, const TcrExecNode &
 // ============================================================================
 
 TcrDeviceTable ExecuteWindowNode(TcrExecRuntimeState &state, const TcrExecNode &node) {
-    TcrDeviceTable input = ExecuteTcrExecNode(state, *node.children[0]);
-    EnsureHostTableUploadedToGpu(state, input);
-    EnsureCompactedOnGpu(input, state.device_id);
-
-    TcrDeviceTable out;
-    out.row_count = input.row_count;
-    out.device_id = state.device_id;
-    out.bindings = node.output_bindings;
-    out.columns.reserve(input.columns.size() + node.expressions.size());
-    for (size_t c = 0; c < input.columns.size(); ++c) {
-        out.columns.push_back(ShareTcrColumn(input.columns[c]));
-    }
-
-    for (size_t w = 0; w < node.expressions.size(); ++w) {
-        if (node.expressions[w]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
-            throw InternalException("Non-window expression inside WINDOW node");
-        }
-        const BoundWindowExpression &wexpr =
-            node.expressions[w]->Cast<BoundWindowExpression>();
-        CheckNonBinaryCollationOrThrow(wexpr);
-
-        std::string fail_reason;
-        const TqexTcrWindowFrameKind frame_kind = ClassifyWindowFrame(wexpr, fail_reason);
-        if (frame_kind == TQEX_WIN_FRAME_UNSUPPORTED) {
-            throw NotImplementedException("Unsupported GPU window frame: " + fail_reason);
-        }
-        const bool is_first_value = (wexpr.type == ExpressionType::WINDOW_FIRST_VALUE);
-        const bool is_last_value = (wexpr.type == ExpressionType::WINDOW_LAST_VALUE);
-        TqexTcrWindowFunc func_kind = TQEX_WIN_ROW_NUMBER;
-        if (!is_first_value && !is_last_value &&
-            !TryMapWindowFunctionKind(wexpr, func_kind, fail_reason)) {
-            throw NotImplementedException("Unsupported GPU window function: " + fail_reason);
-        }
-        if (wexpr.partitions.size() > TQEX_TCR_RA_MAX_KEYS ||
-            wexpr.orders.size() > TQEX_TCR_RA_MAX_KEYS) {
-            throw NotImplementedException("GPU window exceeds 16 partition/order keys");
-        }
-
-        if (input.row_count == 0ULL) {
-            TqexTcrDType out_dt = TQEX_TCR_I64;
-            if (!TryMapLogicalTypeToBridgeDType(wexpr.return_type, out_dt)) {
-                throw NotImplementedException("Unsupported window output type: " +
-                                              wexpr.return_type.ToString());
-            }
-            out.columns.push_back(
-                AllocateDeviceColumn(wexpr.return_type, out_dt, 0ULL, 0ULL, true, state.device_id));
-            continue;
-        }
-
-        // Native GPU FIRST_VALUE / LAST_VALUE across FULL_PARTITION, ROWS UNBOUNDED..CURRENT,
-        // and RANGE UNBOUNDED..CURRENT (supports all scalar types + VARCHAR + RESPECT NULLS).
-        if (is_first_value || is_last_value) {
-            if (wexpr.children.empty()) {
-                throw InternalException("FIRST_VALUE/LAST_VALUE missing required input child");
-            }
-            TcrDeviceColumn vcol =
-                EvaluateExprOnGpu(state, input, *wexpr.children[0], ExprLoweringSite::AGG_INPUT);
-            TcrDeviceColumn dst;
-            if (is_last_value && frame_kind == TQEX_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT) {
-                // In ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW, LAST_VALUE is the current row.
-                dst = ShareTcrColumn(vcol);
-                state.RecordVariant("window.tcr_native_gpu", "tcr_window");
-            } else {
-                TcrDeviceTable work;
-                work.row_count = input.row_count;
-                work.device_id = state.device_id;
-
-                TqexTcrWindowSpec base_spec;
-                std::memset(&base_spec, 0, sizeof(base_spec));
-                base_spec.frame_kind = static_cast<int32_t>(frame_kind);
-                base_spec.num_partition_keys = static_cast<uint32_t>(wexpr.partitions.size());
-                base_spec.num_order_keys = static_cast<uint32_t>(wexpr.orders.size());
-                for (size_t p = 0; p < wexpr.partitions.size(); ++p) {
-                    base_spec.partition_col_idxs[p] = static_cast<uint32_t>(work.columns.size());
-                    work.columns.push_back(EvaluateExprOnGpu(state, input, *wexpr.partitions[p],
-                                                             ExprLoweringSite::PROJECTION));
-                }
-                for (size_t o = 0; o < wexpr.orders.size(); ++o) {
-                    base_spec.order_col_idxs[o] = static_cast<uint32_t>(work.columns.size());
-                    uint32_t fl = (wexpr.orders[o].type == OrderType::DESCENDING)
-                                      ? TQEX_TCR_ORDER_DESC
-                                      : TQEX_TCR_ORDER_ASC;
-                    if (wexpr.orders[o].null_order == OrderByNullType::NULLS_LAST ||
-                        wexpr.orders[o].null_order == OrderByNullType::ORDER_DEFAULT) {
-                        fl |= TQEX_TCR_ORDER_NULLS_LAST;
-                    } else {
-                        fl |= TQEX_TCR_ORDER_NULLS_FIRST;
-                    }
-                    base_spec.order_flags[o] = fl;
-                    work.columns.push_back(EvaluateExprOnGpu(
-                        state, input, *wexpr.orders[o].expression, ExprLoweringSite::PROJECTION));
-                }
-                if (work.columns.empty()) {
-                    work.columns.push_back(MakeConstantColumnOnGpu(
-                        Value::TINYINT(0), LogicalType::TINYINT, input.row_count, state.device_id));
-                }
-                EnsureTableFlatOnGpu(work, state.device_id);
-
-                // Step 1: ROW_NUMBER() within each partition -> strictly increasing 1..part_len.
-                TqexTcrWindowSpec rn_spec = base_spec;
-                rn_spec.func_kind = static_cast<int32_t>(TQEX_WIN_ROW_NUMBER);
-                TcrDeviceColumn rn_col = AllocateDeviceColumn(
-                    LogicalType::UBIGINT, TQEX_TCR_U64, input.row_count, 0ULL, false,
-                    state.device_id);
-                {
-                    std::vector<TqexTcrColumnView> work_views;
-                    const TqexTcrTableDesc work_desc = work.BuildTableDesc(work_views);
-                    TqexTcrColumnView rn_view = rn_col.MakeMutableView();
-                    DispatchTcrWindow(work_desc, rn_spec, rn_view, state.device_id);
-                    state.RecordKernelLaunch(1ULL);
-                    rn_col.row_count = rn_view.row_count;
-                    rn_col.has_nulls = false;
-                }
-
-                // Step 2: Pack (rn << 32) | orig_row_id into U64 so MIN picks p_start and MAX
-                // picks the exact last row of the frame (p_end - 1 or peer_end - 1).
-                TcrDeviceColumn orig_rid_col;
-                orig_rid_col.logical_type = LogicalType::INTEGER;
-                orig_rid_col.dtype = TQEX_TCR_I32;
-                orig_rid_col.row_count = input.row_count;
-                orig_rid_col.has_nulls = false;
-                orig_rid_col.device_id = state.device_id;
-                orig_rid_col.data = MakeArangeI32OnGpu(0LL, input.row_count, state.device_id);
-                state.RecordKernelLaunch(1ULL);
-
-                const int64_t kShift32Mul = static_cast<int64_t>(1ULL << 32u);
-                TqexExprProgramDesc pack_prog;
-                std::memset(&pack_prog, 0, sizeof(pack_prog));
-                pack_prog.num_instructions = 6u;
-                pack_prog.output_reg = 5u;
-                pack_prog.output_dtype = TQEX_TCR_U64;
-                pack_prog.num_inputs = 2u;
-                pack_prog.max_live_regs = 6u;
-                SetJoinInstr(pack_prog.instructions[0], TQEX_EOP_COLUMN, 0, 0, 0, 0, TQEX_TCR_U64);
-                SetJoinInstr(pack_prog.instructions[1], TQEX_EOP_COLUMN, 1, 1, 0, 0, TQEX_TCR_I32);
-                SetJoinInstr(pack_prog.instructions[2], TQEX_EOP_CAST, 2, 1, 0, 0, TQEX_TCR_U64);
-                SetJoinInstr(pack_prog.instructions[3], TQEX_EOP_CONSTANT, 3, 0, 0, 0, TQEX_TCR_U64,
-                             kShift32Mul);
-                SetJoinInstr(pack_prog.instructions[4], TQEX_EOP_MULTIPLY, 4, 0, 3, 0,
-                             TQEX_TCR_U64);
-                SetJoinInstr(pack_prog.instructions[5], TQEX_EOP_ADD, 5, 4, 2, 0, TQEX_TCR_U64);
-                std::vector<const TcrDeviceColumn *> pack_ins;
-                pack_ins.push_back(&rn_col);
-                pack_ins.push_back(&orig_rid_col);
-                TcrDeviceColumn packed_col =
-                    RunCompiledProgramOnGpu(state, pack_prog, pack_ins, LogicalType::UBIGINT);
-
-                // Step 3: Window MIN (FIRST_VALUE) or MAX (LAST_VALUE) over packed U64.
-                TqexTcrWindowSpec mm_spec = base_spec;
-                mm_spec.func_kind =
-                    static_cast<int32_t>(is_first_value ? TQEX_WIN_MIN : TQEX_WIN_MAX);
-                mm_spec.value_col_idx = static_cast<uint32_t>(work.columns.size());
-                work.columns.push_back(std::move(packed_col));
-                TcrDeviceColumn win_packed = AllocateDeviceColumn(
-                    LogicalType::UBIGINT, TQEX_TCR_U64, input.row_count, 0ULL, true,
-                    state.device_id);
-                {
-                    std::vector<TqexTcrColumnView> work_views;
-                    const TqexTcrTableDesc work_desc = work.BuildTableDesc(work_views);
-                    TqexTcrColumnView wp_view = win_packed.MakeMutableView();
-                    DispatchTcrWindow(work_desc, mm_spec, wp_view, state.device_id);
-                    state.RecordVariant("window.tcr_native_gpu", "tcr_window");
-                    state.RecordKernelLaunch(1ULL);
-                    win_packed.row_count = wp_view.row_count;
-                    win_packed.has_nulls = (wp_view.has_nulls != 0u);
-                }
-
-                // Step 4: Unpack lower 32 bits -> exact target row IDs and gather `vcol`.
-                TqexExprProgramDesc unpack_prog;
-                std::memset(&unpack_prog, 0, sizeof(unpack_prog));
-                unpack_prog.num_instructions = 4u;
-                unpack_prog.output_reg = 3u;
-                unpack_prog.output_dtype = TQEX_TCR_I32;
-                unpack_prog.num_inputs = 1u;
-                unpack_prog.max_live_regs = 4u;
-                SetJoinInstr(unpack_prog.instructions[0], TQEX_EOP_COLUMN, 0, 0, 0, 0,
-                             TQEX_TCR_U64);
-                SetJoinInstr(unpack_prog.instructions[1], TQEX_EOP_CONSTANT, 1, 0, 0, 0,
-                             TQEX_TCR_U64, kShift32Mul);
-                SetJoinInstr(unpack_prog.instructions[2], TQEX_EOP_MOD, 2, 0, 1, 0, TQEX_TCR_U64);
-                SetJoinInstr(unpack_prog.instructions[3], TQEX_EOP_CAST, 3, 2, 0, 0, TQEX_TCR_I32);
-                std::vector<const TcrDeviceColumn *> unpack_ins(1u, &win_packed);
-                TcrDeviceColumn target_rids =
-                    RunCompiledProgramOnGpu(state, unpack_prog, unpack_ins, LogicalType::INTEGER);
-
-                dst = GatherTcrColumn(vcol, target_rids.data.As<int32_t>(), input.row_count, false,
-                                      state.device_id);
-                state.RecordKernelLaunch(1ULL);
-            }
-
-            TqexTcrDType expected_dt = dst.dtype;
-            TryMapLogicalTypeToBridgeDType(wexpr.return_type, expected_dt);
-            if (dst.dtype != expected_dt) {
-                dst = CastColumnOnGpu(state, dst, wexpr.return_type);
-            } else {
-                dst.logical_type = wexpr.return_type;
-            }
-            out.columns.push_back(std::move(dst));
-            continue;
-        }
-
-        TcrDeviceTable work;
-        work.row_count = input.row_count;
-        work.device_id = state.device_id;
-
-        TqexTcrWindowSpec spec;
-        std::memset(&spec, 0, sizeof(spec));
-        spec.func_kind = static_cast<int32_t>(func_kind);
-        spec.frame_kind = static_cast<int32_t>(frame_kind);
-        spec.num_partition_keys = static_cast<uint32_t>(wexpr.partitions.size());
-        spec.num_order_keys = static_cast<uint32_t>(wexpr.orders.size());
-
-        for (size_t p = 0; p < wexpr.partitions.size(); ++p) {
-            spec.partition_col_idxs[p] = static_cast<uint32_t>(work.columns.size());
-            work.columns.push_back(EvaluateExprOnGpu(state, input, *wexpr.partitions[p],
-                                                     ExprLoweringSite::PROJECTION));
-        }
-        for (size_t o = 0; o < wexpr.orders.size(); ++o) {
-            spec.order_col_idxs[o] = static_cast<uint32_t>(work.columns.size());
-            uint32_t fl = (wexpr.orders[o].type == OrderType::DESCENDING) ? TQEX_TCR_ORDER_DESC
-                                                                          : TQEX_TCR_ORDER_ASC;
-            if (wexpr.orders[o].null_order == OrderByNullType::NULLS_LAST ||
-                wexpr.orders[o].null_order == OrderByNullType::ORDER_DEFAULT) {
-                fl |= TQEX_TCR_ORDER_NULLS_LAST;
-            } else {
-                fl |= TQEX_TCR_ORDER_NULLS_FIRST;
-            }
-            spec.order_flags[o] = fl;
-            work.columns.push_back(EvaluateExprOnGpu(state, input, *wexpr.orders[o].expression,
-                                                     ExprLoweringSite::PROJECTION));
-        }
-
-        const bool needs_val =
-            (func_kind != TQEX_WIN_ROW_NUMBER && func_kind != TQEX_WIN_RANK &&
-             func_kind != TQEX_WIN_DENSE_RANK && func_kind != TQEX_WIN_COUNT_STAR);
-        uint8_t decimal_post_scale = 0u;
-        TqexTcrDType val_dtype = TQEX_TCR_I64;
-        LogicalType val_ltype = LogicalType::BIGINT;
-        TcrDeviceColumn indirect_lag_val_col;
-        bool use_indirect_lag_lead = false;
-
-        if (needs_val) {
-            if (wexpr.children.empty()) {
-                throw InternalException("Window function missing required input child");
-            }
-            TcrDeviceColumn vcol =
-                EvaluateExprOnGpu(state, input, *wexpr.children[0], ExprLoweringSite::AGG_INPUT);
-            val_ltype = wexpr.children[0]->return_type;
-            if (val_ltype.id() == LogicalTypeId::DECIMAL) {
-                const uint8_t dec_s = DecimalType::GetScale(val_ltype);
-                if (func_kind == TQEX_WIN_AVG && dec_s > 0u) {
-                    decimal_post_scale = dec_s;
-                } else if (func_kind == TQEX_WIN_SUM_F64 && dec_s > 0u) {
-                    vcol = CastColumnOnGpu(state, vcol, LogicalType::DOUBLE);
-                    val_ltype = LogicalType::DOUBLE;
-                }
-            }
-            val_dtype = vcol.dtype;
-            if (func_kind == TQEX_WIN_LAG || func_kind == TQEX_WIN_LEAD) {
-                spec.lag_lead_offset = 1LL;
-                if (wexpr.offset_expr) {
-                    if (wexpr.offset_expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-                        wexpr.offset_expr->Cast<BoundConstantExpression>().value.IsNull()) {
-                        state.RecordVariant("window.tcr_native_gpu", "tcr_window");
-                        out.columns.push_back(MakeAllNullColumnOnGpu(
-                            wexpr.return_type, input.row_count, state.device_id));
-                        continue;
-                    }
-                    int64_t off_v = 1LL;
-                    if (!TryExtractConstantInt64(*wexpr.offset_expr, off_v)) {
-                        throw NotImplementedException("Non-constant LAG/LEAD offset unsupported");
-                    }
-                    spec.lag_lead_offset = off_v;
-                }
-                const bool def_is_const_null =
-                    !wexpr.default_expr ||
-                    (wexpr.default_expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-                     wexpr.default_expr->Cast<BoundConstantExpression>().value.IsNull());
-                int64_t def_bits = 0LL;
-                const bool direct_fixed_ok =
-                    (val_dtype != TQEX_TCR_VARCHAR) &&
-                    (def_is_const_null ||
-                     (val_dtype != TQEX_TCR_I128 &&
-                      TryExtractWindowDefaultBits(*wexpr.default_expr, val_ltype, val_dtype,
-                                                  def_bits)));
-                if (direct_fixed_ok) {
-                    if (!def_is_const_null) {
-                        spec.has_default_value = 1u;
-                        spec.default_i64_or_bits = def_bits;
-                    }
-                    spec.value_col_idx = static_cast<uint32_t>(work.columns.size());
-                    work.columns.push_back(std::move(vcol));
-                } else {
-                    // Indirect row-ID LAG/LEAD supporting VARCHAR, I128/DECIMAL38, and
-                    // general default expressions while preserving NULL source values.
-                    use_indirect_lag_lead = true;
-                    indirect_lag_val_col = std::move(vcol);
-                    TcrDeviceColumn orig_rid_col;
-                    orig_rid_col.logical_type = LogicalType::INTEGER;
-                    orig_rid_col.dtype = TQEX_TCR_I32;
-                    orig_rid_col.row_count = input.row_count;
-                    orig_rid_col.has_nulls = false;
-                    orig_rid_col.device_id = state.device_id;
-                    orig_rid_col.data = MakeArangeI32OnGpu(0LL, input.row_count, state.device_id);
-                    state.RecordKernelLaunch(1ULL);
-                    spec.has_default_value = 1u;
-                    spec.default_i64_or_bits = -1LL;
-                    spec.value_col_idx = static_cast<uint32_t>(work.columns.size());
-                    work.columns.push_back(std::move(orig_rid_col));
-                }
-            } else {
-                spec.value_col_idx = static_cast<uint32_t>(work.columns.size());
-                work.columns.push_back(std::move(vcol));
-            }
-        }
-
-        if (work.columns.empty()) {
-            work.columns.push_back(MakeConstantColumnOnGpu(
-                Value::TINYINT(0), LogicalType::TINYINT, input.row_count, state.device_id));
-        }
-
-        if (use_indirect_lag_lead) {
-            EnsureTableFlatOnGpu(work, state.device_id);
-            TcrDeviceColumn src_rids = AllocateDeviceColumn(
-                LogicalType::INTEGER, TQEX_TCR_I32, input.row_count, 0ULL, true, state.device_id);
-            std::vector<TqexTcrColumnView> work_views;
-            const TqexTcrTableDesc work_desc = work.BuildTableDesc(work_views);
-            TqexTcrColumnView rids_view = src_rids.MakeMutableView();
-            DispatchTcrWindow(work_desc, spec, rids_view, state.device_id);
-            state.RecordVariant("window.tcr_native_gpu", "tcr_window");
-            state.RecordKernelLaunch(1ULL);
-            src_rids.row_count = rids_view.row_count;
-            src_rids.has_nulls = (rids_view.has_nulls != 0u);
-
-            TcrDeviceColumn gathered = GatherTcrColumn(
-                indirect_lag_val_col, src_rids.data.As<int32_t>(), input.row_count, true,
-                state.device_id);
-            state.RecordKernelLaunch(1ULL);
-
-            TcrDeviceColumn dst;
-            const bool def_is_const_null =
-                !wexpr.default_expr ||
-                (wexpr.default_expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-                 wexpr.default_expr->Cast<BoundConstantExpression>().value.IsNull());
-            if (def_is_const_null) {
-                dst = std::move(gathered);
-            } else {
-                TcrDeviceColumn def_col = EvaluateExprOnGpu(
-                    state, input, *wexpr.default_expr, ExprLoweringSite::PROJECTION);
-                if (def_col.logical_type != gathered.logical_type) {
-                    def_col = CastColumnOnGpu(state, def_col, gathered.logical_type);
-                }
-                if (def_col.IsStoreRef()) {
-                    EnsureFlatOnGpu(def_col, state.device_id);
-                }
-                if (gathered.IsStoreRef()) {
-                    EnsureFlatOnGpu(gathered, state.device_id);
-                }
-
-                TqexExprProgramDesc inb_prog;
-                std::memset(&inb_prog, 0, sizeof(inb_prog));
-                inb_prog.num_instructions = 3u;
-                inb_prog.output_reg = 2u;
-                inb_prog.output_dtype = TQEX_TCR_BOOL;
-                inb_prog.num_inputs = 1u;
-                inb_prog.max_live_regs = 3u;
-                SetJoinInstr(inb_prog.instructions[0], TQEX_EOP_COLUMN, 0, 0, 0, 0, TQEX_TCR_I32);
-                SetJoinInstr(inb_prog.instructions[1], TQEX_EOP_CONSTANT, 1, 0, 0, 0, TQEX_TCR_I32,
-                             0LL);
-                SetJoinInstr(inb_prog.instructions[2], TQEX_EOP_GREATER_THAN_OR_EQUAL, 2, 0, 1, 0,
-                             TQEX_TCR_BOOL);
-                std::vector<const TcrDeviceColumn *> inb_ins(1u, &src_rids);
-                TcrDeviceColumn in_bounds =
-                    RunCompiledProgramOnGpu(state, inb_prog, inb_ins, LogicalType::BOOLEAN);
-
-                TqexExprProgramDesc mux_prog;
-                std::memset(&mux_prog, 0, sizeof(mux_prog));
-                mux_prog.num_instructions = 4u;
-                mux_prog.output_reg = 3u;
-                mux_prog.output_dtype = static_cast<uint8_t>(gathered.dtype);
-                mux_prog.num_inputs = 3u;
-                mux_prog.max_live_regs = 4u;
-                if (gathered.dtype == TQEX_TCR_I128) {
-                    mux_prog.flags |= TQEX_EXPR_PROG_FLAG_USES_INT128;
-                }
-                if (gathered.dtype == TQEX_TCR_VARCHAR) {
-                    mux_prog.flags |= TQEX_EXPR_PROG_FLAG_PRODUCES_VARCHAR;
-                }
-                SetJoinInstr(mux_prog.instructions[0], TQEX_EOP_COLUMN, 0, 0, 0, 0, TQEX_TCR_BOOL);
-                SetJoinInstr(mux_prog.instructions[1], TQEX_EOP_COLUMN, 1, 1, 0, 0,
-                             static_cast<uint8_t>(gathered.dtype));
-                SetJoinInstr(mux_prog.instructions[2], TQEX_EOP_COLUMN, 2, 2, 0, 0,
-                             static_cast<uint8_t>(def_col.dtype));
-                SetJoinInstr(mux_prog.instructions[3], TQEX_EOP_CASE_WHEN, 3, 0, 1, 2,
-                             static_cast<uint8_t>(gathered.dtype));
-                std::vector<const TcrDeviceColumn *> mux_ins;
-                mux_ins.push_back(&in_bounds);
-                mux_ins.push_back(&gathered);
-                mux_ins.push_back(&def_col);
-                dst = RunCompiledProgramOnGpu(state, mux_prog, mux_ins, gathered.logical_type);
-            }
-
-            TqexTcrDType expected_dt = dst.dtype;
-            TryMapLogicalTypeToBridgeDType(wexpr.return_type, expected_dt);
-            if (dst.dtype != expected_dt) {
-                dst = CastColumnOnGpu(state, dst, wexpr.return_type);
-            } else {
-                dst.logical_type = wexpr.return_type;
-            }
-            out.columns.push_back(std::move(dst));
-            continue;
-        }
-
-        TqexTcrDType kernel_out_dtype = TQEX_TCR_I64;
-        switch (func_kind) {
-        case TQEX_WIN_ROW_NUMBER:
-        case TQEX_WIN_RANK:
-        case TQEX_WIN_DENSE_RANK:
-        case TQEX_WIN_COUNT:
-        case TQEX_WIN_COUNT_STAR:
-            kernel_out_dtype = TQEX_TCR_I64;
-            break;
-        case TQEX_WIN_SUM_I128:
-            kernel_out_dtype = TQEX_TCR_I128;
-            break;
-        case TQEX_WIN_SUM_F64:
-        case TQEX_WIN_AVG:
-            kernel_out_dtype = TQEX_TCR_F64;
-            break;
-        case TQEX_WIN_LAG:
-        case TQEX_WIN_LEAD:
-        case TQEX_WIN_MIN:
-        case TQEX_WIN_MAX:
-            kernel_out_dtype = val_dtype;
-            break;
-        default:
-            throw NotImplementedException("Unsupported window function kind");
-        }
-
-        EnsureTableFlatOnGpu(work, state.device_id);
-        TcrDeviceColumn dst = AllocateDeviceColumn(wexpr.return_type, kernel_out_dtype,
-                                                   input.row_count, 0ULL, true, state.device_id);
-        std::vector<TqexTcrColumnView> work_views;
-        const TqexTcrTableDesc work_desc = work.BuildTableDesc(work_views);
-        TqexTcrColumnView dst_view = dst.MakeMutableView();
-
-        DispatchTcrWindow(work_desc, spec, dst_view, state.device_id);
-        state.RecordVariant("window.tcr_native_gpu", "tcr_window");
-        state.RecordKernelLaunch(1ULL);
-
-        dst.row_count = dst_view.row_count;
-        dst.has_nulls = (dst_view.has_nulls != 0u);
-        if (decimal_post_scale > 0u) {
-            dst = ScaleDecimalF64OnGpu(state, dst, decimal_post_scale);
-        }
-        TqexTcrDType expected_dt = dst.dtype;
-        TryMapLogicalTypeToBridgeDType(wexpr.return_type, expected_dt);
-        if (dst.dtype != expected_dt) {
-            dst = CastColumnOnGpu(state, dst, wexpr.return_type);
-        } else {
-            dst.logical_type = wexpr.return_type;
-        }
-        out.columns.push_back(std::move(dst));
-    }
-
-    return out;
+    return ExecuteWindowExtNode(state, node);
 }
 
 // ============================================================================

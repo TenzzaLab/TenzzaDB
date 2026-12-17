@@ -1155,6 +1155,9 @@ __global__ void A4InsertInline64MultiAggFusedKernel(
                 while (am != 0u) {
                     const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(am)) - 1);
                     am &= (am - 1u);
+                    if (aggs.aggs[a].has_filter != 0u && !RowIsValid(aggs.aggs[a].filter_bits, r)) {
+                        continue;
+                    }
                     const auto &aref = d_inline_exprs->agg_progs[a];
                     const auto ares = tqex_expr_inline::EvalFixedExprRow64Call(
                         aref.d_prog, aref.d_meta, aref.d_inputs, r);
@@ -1416,6 +1419,9 @@ __global__ void A4InsertInline128MultiAggFusedKernel(
                 while (am != 0u) {
                     const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(am)) - 1);
                     am &= (am - 1u);
+                    if (aggs.aggs[a].has_filter != 0u && !RowIsValid(aggs.aggs[a].filter_bits, r)) {
+                        continue;
+                    }
                     const auto &aref = d_inline_exprs->agg_progs[a];
                     const auto ares = tqex_expr_inline::EvalFixedExprRow64Call(
                         aref.d_prog, aref.d_meta, aref.d_inputs, r);
@@ -2451,6 +2457,7 @@ int32_t ReduceOnePartitionDevice(
 
     if (part_groups == 0u) return TQEX_GAGG_OK;
     if (total_out_groups + static_cast<uint64_t>(part_groups) > result->capacity_groups) {
+        result->out_num_groups = total_out_groups + static_cast<uint64_t>(part_groups);
         return TQEX_GAGG_ERR_BUFFER_TOO_SMALL;
     }
 
@@ -2589,9 +2596,9 @@ int32_t ReduceOnePartitionDevice(
 
         const uint32_t rgrid = std::max<uint32_t>(1u, GridBlocksFor(np));
         const uint32_t agrid = std::min<uint32_t>(kAggCombMaxBlocks, rgrid);
-        if (HasAnyNonDistinctAgg(ctx.aggs)) {
+        if (HasAnyNonDistinctAgg(part_aggs)) {
             A4AggregateRowsKernel<<<agrid, kBlockThreads, 0, stream>>>(
-                ctx.aggs, d_part_rows, d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), np,
+                part_aggs, d_part_rows, d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), np,
                 part_groups, soa);
             if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
             part_guard.Arm(stream);
@@ -2599,7 +2606,7 @@ int32_t ReduceOnePartitionDevice(
 
         if (ctx.has_any_var) {
             A4VariancePass2Kernel<<<agrid, kBlockThreads, 0, stream>>>(
-                ctx.aggs, d_part_rows, d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), np,
+                part_aggs, d_part_rows, d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), np,
                 soa);
             if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
             part_guard.Arm(stream);

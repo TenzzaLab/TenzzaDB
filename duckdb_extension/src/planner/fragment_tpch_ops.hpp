@@ -33,6 +33,9 @@
 #include <vector>
 
 namespace duckdb {
+
+class LogicalFilter;
+
 namespace tqex {
 
 enum class ExtendedAnalyticalOpFamily : uint8_t {
@@ -261,6 +264,13 @@ struct WindowLoweringDesc {
     idx_t window_index;
     std::vector<TqexTcrWindowSpec> window_specs;
     std::vector<TqexTcrWindowFrameKind> frame_kinds;
+    std::vector<TqexTcrWindowBoundedFrameSpec> bounded_frame_specs;
+    std::vector<uint8_t> has_bounded_frames;
+    bool has_bounded_frame;
+    TqexTcrWindowBoundKind start_kind;
+    TqexTcrWindowBoundKind end_kind;
+    int64_t start_offset;
+    int64_t end_offset;
     bool all_frames_supported;
     bool collation_is_non_binary;
     int32_t tcr_ra_status;
@@ -268,9 +278,41 @@ struct WindowLoweringDesc {
 
     WindowLoweringDesc()
         : window_index(0),
+          has_bounded_frame(false),
+          start_kind(TQEX_WIN_BOUND_UNBOUNDED_PRECEDING),
+          end_kind(TQEX_WIN_BOUND_CURRENT_ROW),
+          start_offset(0),
+          end_offset(0),
           all_frames_supported(false),
           collation_is_non_binary(false),
           tcr_ra_status(TQEX_TCR_RA_OK) {}
+
+    const TqexTcrWindowBoundedFrameSpec *BoundedFrameSpecFor(size_t idx) const {
+        if (idx >= bounded_frame_specs.size() || idx >= has_bounded_frames.size() ||
+            has_bounded_frames[idx] == 0u) {
+            return nullptr;
+        }
+        return &bounded_frame_specs[idx];
+    }
+};
+
+struct WindowQualifyTopKMatch {
+    bool matched;
+    const LogicalWindow *window_op;
+    idx_t window_expr_idx;
+    idx_t filter_expr_idx;
+    TqexTcrWindowFunc func_kind;
+    int64_t qualify_k;
+    bool strict_lt;
+
+    WindowQualifyTopKMatch()
+        : matched(false),
+          window_op(nullptr),
+          window_expr_idx(0),
+          filter_expr_idx(0),
+          func_kind(TQEX_WIN_ROW_NUMBER),
+          qualify_k(0),
+          strict_lt(false) {}
 };
 
 struct SetOpLoweringDesc {
@@ -331,6 +373,7 @@ bool TryMapDuckDbComparisonToJoinRangeOp(ExpressionType cmp, TqexJoinRangeOp &ou
 const char *JoinVariantToRegistryId(TqexJoinVariant variant);
 const char *SetOpKindToName(TqexTcrSetOpKind kind);
 const char *WindowFrameKindToName(TqexTcrWindowFrameKind kind);
+const char *WindowBoundKindToName(TqexTcrWindowBoundKind kind);
 
 bool HasNonBinaryVarcharCollationInType(const LogicalType &type,
                                         std::string &found_collation);
@@ -338,11 +381,20 @@ bool HasNonBinaryVarcharCollationInExpr(const Expression &expr,
                                         std::string &found_collation);
 
 // Window frame & function classifiers (strict fail-closed on unsupported frames/clauses).
+bool TryParseBoundedRowsFrame(const BoundWindowExpression &expr,
+                              TqexTcrWindowBoundedFrameSpec &out_bounds,
+                              std::string &fail_reason_out);
+TqexTcrWindowFrameKind ClassifyWindowFrame(const BoundWindowExpression &expr,
+                                           TqexTcrWindowBoundedFrameSpec &out_bounds,
+                                           bool &out_has_bounded_frame,
+                                           std::string &fail_reason_out);
 TqexTcrWindowFrameKind ClassifyWindowFrame(const BoundWindowExpression &expr,
                                            std::string &fail_reason_out);
 bool TryMapWindowFunctionKind(const BoundWindowExpression &expr,
                               TqexTcrWindowFunc &out_func,
                               std::string &fail_reason_out);
+bool TryMatchWindowQualifyTopK(const LogicalFilter &filter,
+                               WindowQualifyTopKMatch &out_match);
 bool TryMapSetOpKind(LogicalOperatorType op_type, bool setop_all,
                      TqexTcrSetOpKind &out_kind);
 

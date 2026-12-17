@@ -4,12 +4,14 @@
 //   - tqex_sort_v2_abi_version_v1
 //   - tqex_sort_v2_multi_key_v1
 //   - tqex_sort_v2_multi_key_filtered_v1
+//   - tqex_sort_v2_multi_key_expr_filtered_v1
 // Supports 1..16 mixed keys (I8..I64, U8..U64, BOOL, I128/DECIMAL(38,s), F32/F64 with strict
 // DuckDB 1.3.0 total order -Inf < finite < +Inf < NaN and -0.0 == +0.0, Exact-Lex dict VARCHAR,
-// and Base-257 7-byte radix key + exact unsigned-byte tie-breaker VARCHAR), per-key ASC/DESC
-// and NULLS FIRST/NULLS LAST, stable tiebreak, LIMIT/OFFSET slicing, and fail-closed non-binary
-// collation guards. Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe).
+// Base-257 7-byte radix key + exact unsigned-byte tie-breaker VARCHAR, and inline E3 expression
+// sort keys), per-key ASC/DESC and NULLS FIRST/NULLS LAST, stable tiebreak, LIMIT/OFFSET slicing,
+// and fail-closed non-binary collation guards. Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe).
 
+#include "expr_engine/expr_vm_device_eval.hpp"
 #include "include/tqex_sort_v2_c_api.h"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
@@ -100,6 +102,57 @@ struct DefaultStreamFence {
         if (ev != nullptr) (void)hipEventDestroy(ev);
     }
 };
+
+struct StreamSyncGuard {
+    hipStream_t stream = nullptr;
+    bool dirty = false;
+    explicit StreamSyncGuard(hipStream_t st) : stream(st) {}
+    ~StreamSyncGuard() {
+        if (dirty && stream != nullptr) (void)hipStreamSynchronize(stream);
+    }
+};
+
+struct ScopedSortDevBufs {
+    std::vector<void *> ptrs;
+    ~ScopedSortDevBufs() {
+        for (void *p : ptrs) {
+            if (p != nullptr) (void)hipFree(p);
+        }
+    }
+    void *AllocBytes(size_t bytes) {
+        void *p = nullptr;
+        if (HipFail(hipMalloc(&p, bytes == 0u ? 16u : bytes))) return nullptr;
+        ptrs.push_back(p);
+        return p;
+    }
+    template <typename T>
+    T *Alloc(size_t count) {
+        size_t bytes = 0u;
+        return MulOverflow(count, sizeof(T), &bytes) ? nullptr : static_cast<T *>(AllocBytes(bytes));
+    }
+};
+
+inline size_t FixedWidthForSortDType(int32_t dt) {
+    switch (dt) {
+    case TQEX_TCR_I8:
+    case TQEX_TCR_U8:
+    case TQEX_TCR_BOOL:
+        return 1u;
+    case TQEX_TCR_I16:
+    case TQEX_TCR_U16:
+        return 2u;
+    case TQEX_TCR_I32:
+    case TQEX_TCR_U32:
+    case TQEX_TCR_F32:
+        return 4u;
+    case TQEX_TCR_I64:
+    case TQEX_TCR_U64:
+    case TQEX_TCR_F64:
+        return 8u;
+    default:
+        return 0u;
+    }
+}
 
 struct BumpAlloc {
     uint8_t *base = nullptr;
@@ -220,7 +273,9 @@ __host__ __device__ __forceinline__ void ResolveVarcharSpan(const SortKeyColDev 
 // Max key value: 257^7 - 1 = 74,051,159,531,521,792 < 2^57 < 2^62.
 __host__ __device__ __forceinline__ uint64_t EncodeRadix257(const uint8_t *bytes, uint32_t len) {
     uint64_t key = 0ULL;
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
 #pragma unroll
+#endif
     for (uint32_t k = 0u; k < kRadix257Bytes; ++k) {
         const uint64_t digit = (k < len) ? (static_cast<uint64_t>(bytes[k]) + 1ULL) : 0ULL;
         key = key * kRadix257Base + digit;
@@ -431,6 +486,45 @@ __global__ void MapSlotsToRowsKernel(const uint32_t *d_sorted_slots,
          i += stride) {
         d_out_rows[i] = d_compact_to_row[d_sorted_slots[i]];
     }
+}
+
+// Single-pass inline E3 scalar expression sort-key evaluation over surviving rows [0..num_slots).
+__global__ void EvalExprSortKeyFilteredKernel(tqex_expr_inline::ExprInlineProgramRef ref,
+                                              const uint32_t *d_surv_row_ids_or_null,
+                                              uint64_t num_slots,
+                                              void *d_out_data,
+                                              uint8_t *d_out_valid_u8,
+                                              uint32_t *d_any_null,
+                                              uint32_t *d_overflow_flag) {
+    __shared__ TqexExprProgramDesc s_prog;
+    __shared__ tqex_expr::ExprProgramMeta s_meta;
+    __shared__ tqex_expr::ExprDeviceCol s_inputs[tqex_expr_inline::kInlineMaxInputs];
+    tqex_expr_inline::LoadInlineProgramToShared(ref, s_prog, s_meta, s_inputs);
+
+    const uint8_t out_dt = ref.output_dtype;
+    uint32_t local_null = 0u;
+    uint32_t local_ovf = 0u;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t slot = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
+         slot < num_slots; slot += stride) {
+        const uint64_t row = (d_surv_row_ids_or_null != nullptr)
+                                 ? static_cast<uint64_t>(d_surv_row_ids_or_null[slot])
+                                 : slot;
+        const auto r = tqex_expr_inline::EvalFixedExprRow64(s_prog, s_meta, s_inputs, row);
+        if (r.overflow != 0u) {
+            local_ovf = 1u;
+        }
+        if (r.valid != 0u) {
+            tqex_expr::StoreScalar64ToCol(d_out_data, out_dt, slot, r.val);
+            d_out_valid_u8[slot] = 1u;
+        } else {
+            tqex_expr::StoreScalar64ToCol(d_out_data, out_dt, slot, 0ULL);
+            d_out_valid_u8[slot] = 0u;
+            local_null = 1u;
+        }
+    }
+    if (local_null != 0u) atomicOr(d_any_null, 1u);
+    if (local_ovf != 0u) atomicOr(d_overflow_flag, 1u);
 }
 
 __global__ void BuildRadix257Kernel(const uint8_t *chars, const uint32_t *offsets,
@@ -1381,7 +1475,8 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TqexSortPlanDesc *plan,
                         uint64_t sort_n, const uint32_t *h_compact_rows_or_null,
                         const uint64_t *d_filter_mask_or_null, uint64_t total_table_rows,
                         uint64_t slice_begin, uint64_t slice_count, uint32_t *d_out_row_ids,
-                        int32_t device_id) {
+                        int32_t device_id,
+                        const uint32_t *d_external_out_map_or_null = nullptr) {
     const size_t n_sz = static_cast<size_t>(sort_n);
     const bool use_host_compact = (h_compact_rows_or_null != nullptr);
     const bool use_filter_compact = (!use_host_compact && d_filter_mask_or_null != nullptr);
@@ -1538,13 +1633,13 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TqexSortPlanDesc *plan,
                     keys_host[k].radix257_keys = d_r257;
                     if (keys_host[k].is_flex_str != 0u) {
                         BuildRadix257FlexKernel<<<grid, kBlockThreads, 0, stream>>>(
-                            keys_host[k].flex_str, d_compact_to_row, sort_n, d_r257,
+                            keys_host[k].flex_str, keys_host[k].compact_to_row, sort_n, d_r257,
                             d_long_str_flag);
                     } else {
                         BuildRadix257Kernel<<<grid, kBlockThreads, 0, stream>>>(
                             static_cast<const uint8_t *>(keys_host[k].data), keys_host[k].offsets,
                             keys_host[k].lengths, keys_host[k].valid_bits, keys_host[k].has_nulls,
-                            d_compact_to_row, sort_n, d_r257, d_long_str_flag);
+                            keys_host[k].compact_to_row, sort_n, d_r257, d_long_str_flag);
                     }
                     if (HipFail(hipGetLastError())) return TQEX_SORT_ERR_KERNEL_LAUNCH;
                 }
@@ -1624,9 +1719,10 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TqexSortPlanDesc *plan,
         }
     }
 
-    if (use_compact) {
+    const uint32_t *d_out_map = use_compact ? d_compact_to_row : d_external_out_map_or_null;
+    if (d_out_map != nullptr) {
         MapSlotsToRowsKernel<<<GridBlocksFor(slice_count), kBlockThreads, 0, stream>>>(
-            d_sorted_slots + slice_begin, d_compact_to_row, slice_count, d_out_row_ids);
+            d_sorted_slots + slice_begin, d_out_map, slice_count, d_out_row_ids);
         if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
             return TQEX_SORT_ERR_KERNEL_LAUNCH;
         }
@@ -1638,6 +1734,242 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TqexSortPlanDesc *plan,
             return TQEX_SORT_ERR_KERNEL_LAUNCH;
         }
     }
+    return TQEX_SORT_OK;
+}
+
+struct PreparedSortExprKey {
+    TqexExprProgramDesc prog{};
+    tqex_expr::ExprProgramMeta meta{};
+    tqex_expr::ExprDeviceCol inputs[tqex_expr_inline::kInlineMaxInputs]{};
+    uint32_t num_inputs = 0u;
+    uint32_t key_idx = 0u;
+    uint8_t out_dtype = 0u;
+};
+
+int32_t ResolvePlainSortKeyCol(const TqexTcrTableDesc *input_table, const TqexSortKeySpec &ks,
+                               uint64_t n, int32_t device_id,
+                               std::vector<std::shared_ptr<void>> &pins, SortKeyColDev &kc_out,
+                               uint32_t &num_raw_varchar_inout, bool &has_i128_inout,
+                               bool &has_nullable_full64_inout) {
+    if (ks.collation_is_non_binary != 0u) return TQEX_SORT_ERR_NON_BINARY_COLLATION;
+    if (ks.col_idx >= input_table->num_cols) return TQEX_SORT_ERR_INVALID_ARG;
+
+    const TqexTcrColumnView &v = input_table->cols[ks.col_idx];
+    if (!IsValidDType(v.dtype) || v.row_count != n) return TQEX_SORT_ERR_INVALID_ARG;
+
+    const bool is_dict = (ks.use_exact_lex_dict != 0u);
+    SortKeyColDev kc{};
+    kc.dtype = v.dtype;
+    kc.descending = ((ks.order_flags & TQEX_TCR_ORDER_DESC) != 0u) ? 1u : 0u;
+    kc.nulls_last = ((ks.order_flags & TQEX_TCR_ORDER_NULLS_LAST) != 0u) ? 1u : 0u;
+    kc.use_exact_lex_dict = is_dict ? 1u : 0u;
+
+    if (v.storage_kind == TQEX_TCR_STORAGE_FLAT) {
+        if (is_dict) {
+            if (v.dtype != TQEX_TCR_VARCHAR && v.dtype != TQEX_TCR_U32 && v.dtype != TQEX_TCR_I32) {
+                return TQEX_SORT_ERR_INVALID_ARG;
+            }
+            if (n > 0ULL && !v.data) return TQEX_SORT_ERR_INVALID_ARG;
+        } else if (v.dtype == TQEX_TCR_VARCHAR) {
+            if (n > 0ULL && (!v.offsets || (v.byte_count > 0ULL && !v.data))) {
+                return TQEX_SORT_ERR_INVALID_ARG;
+            }
+            ++num_raw_varchar_inout;
+        } else {
+            if (n > 0ULL && !v.data) return TQEX_SORT_ERR_INVALID_ARG;
+        }
+        kc.data = v.data;
+        kc.offsets = v.offsets;
+        kc.lengths = v.lengths;
+        kc.valid_bits = v.valid_bits;
+        kc.byte_count = v.byte_count;
+        kc.has_nulls = (v.valid_bits != nullptr) ? 1u : 0u;
+    } else if (v.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF) {
+        if (is_dict || v.dtype == TQEX_TCR_VARCHAR || v.dtype == TQEX_TCR_I128) {
+            return TQEX_SORT_ERR_UNSUPPORTED;
+        }
+        if (n > 0ULL) {
+            if (device_id != 0) return TQEX_SORT_ERR_UNSUPPORTED;
+            const uint64_t ref_rows = (v.ref_table_rows != 0ULL) ? v.ref_table_rows : n;
+            tqex_gpu_store::ColKey ck{v.ref_table_hash, ref_rows, v.ref_col_idx, 0u};
+            auto entry = tqex_gpu_store_internal::Store().Find(ck);
+            if (!entry) return TQEX_SORT_ERR_INVALID_ARG;
+            auto ff = tqex_gpu_store_internal::ResolveFixedColView(ck, entry, nullptr);
+            if (!ff || !ff->d_data || ff->rows < n) return TQEX_SORT_ERR_INVALID_ARG;
+            if (ff->width != 1u && ff->width != 2u && ff->width != 4u && ff->width != 8u) {
+                return TQEX_SORT_ERR_UNSUPPORTED;
+            }
+            if ((v.dtype == TQEX_TCR_F32 && ff->width != 4u) ||
+                (v.dtype == TQEX_TCR_F64 && ff->width != 8u)) {
+                return TQEX_SORT_ERR_UNSUPPORTED;
+            }
+            pins.push_back(std::move(entry));
+            pins.push_back(ff);
+            kc.data = ff->d_data;
+            kc.valid_u8 = (ff->has_null && ff->d_valid != nullptr) ? ff->d_valid : nullptr;
+            kc.has_nulls = (kc.valid_u8 != nullptr) ? 1u : 0u;
+            kc.valid_is_u8 = (kc.valid_u8 != nullptr) ? 1u : 0u;
+            kc.fixed_width = ff->width;
+        }
+    } else if (v.storage_kind == TQEX_TCR_STORAGE_VARCHAR_NATIVE_REF ||
+               v.storage_kind == TQEX_TCR_STORAGE_VARCHAR_DICT_REF) {
+        if (is_dict || v.dtype != TQEX_TCR_VARCHAR) return TQEX_SORT_ERR_UNSUPPORTED;
+        ++num_raw_varchar_inout;
+        kc.is_flex_str = 1u;
+        if (n > 0ULL) {
+            if (device_id != 0) return TQEX_SORT_ERR_UNSUPPORTED;
+            const uint64_t ref_rows = (v.ref_table_rows != 0ULL) ? v.ref_table_rows : n;
+            tqex_gpu_store::ColKey ck{v.ref_table_hash, ref_rows, v.ref_col_idx, 0u};
+            auto entry = tqex_gpu_store_internal::Store().Find(ck);
+            if (!entry) return TQEX_SORT_ERR_INVALID_ARG;
+            const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get());
+            if (flex.kind != 1 && flex.kind != 2) return TQEX_SORT_ERR_UNSUPPORTED;
+            if (flex.kind == 1) {
+                if (!entry->vnative || entry->vnative->total_rows < n) {
+                    return TQEX_SORT_ERR_INVALID_ARG;
+                }
+                kc.has_nulls =
+                    (entry->vnative->has_null || entry->vnative->null_rows > 0ULL) ? 1u : 0u;
+            } else {
+                if (!entry->vdict || entry->vdict->total_rows < n) {
+                    return TQEX_SORT_ERR_INVALID_ARG;
+                }
+                kc.has_nulls = (entry->vdict->null_rows > 0ULL) ? 1u : 0u;
+            }
+            pins.push_back(std::move(entry));
+            kc.flex_str = flex;
+        }
+    } else {
+        return TQEX_SORT_ERR_UNSUPPORTED;
+    }
+
+    if (v.dtype == TQEX_TCR_I128) has_i128_inout = true;
+    if (kc.has_nulls != 0u && !FitsIn62Bits(kc.dtype, kc.use_exact_lex_dict) &&
+        kc.dtype != TQEX_TCR_I128) {
+        has_nullable_full64_inout = true;
+    }
+    kc_out = kc;
+    return TQEX_SORT_OK;
+}
+
+int32_t PrepareInlineSortExprKey(const TqexExprProgramDesc *src_prog,
+                                 const TqexTcrTableDesc *input_table, uint32_t key_idx,
+                                 int32_t device_id, std::vector<std::shared_ptr<void>> &pins,
+                                 PreparedSortExprKey &out) {
+    out = PreparedSortExprKey{};
+    if (!src_prog) return TQEX_SORT_ERR_INVALID_ARG;
+    if (src_prog->collation_is_non_binary != 0u) return TQEX_SORT_ERR_NON_BINARY_COLLATION;
+    if (src_prog->num_instructions == 0u ||
+        src_prog->num_instructions > TQEX_EXPR_MAX_INSTRUCTIONS) {
+        return TQEX_SORT_ERR_INVALID_ARG;
+    }
+    if (src_prog->num_inputs > input_table->num_cols) {
+        return TQEX_SORT_ERR_INVALID_ARG;
+    }
+
+    // Remap ONLY columns actually referenced by TQEX_EOP_COLUMN into compact slots [0..num_used-1]
+    // so tables with >32 columns or unrelated VARCHAR/I128 columns work seamlessly with inline E3.
+    uint32_t used_orig_cols[tqex_expr_inline::kInlineMaxInputs]{};
+    TqexTcrColumnView used_views[tqex_expr_inline::kInlineMaxInputs]{};
+    uint32_t num_used = 0u;
+
+    out.prog = *src_prog;
+    const uint32_t max_col =
+        (src_prog->num_inputs > 0u) ? static_cast<uint32_t>(src_prog->num_inputs)
+                                    : input_table->num_cols;
+    for (uint16_t pc = 0u; pc < out.prog.num_instructions; ++pc) {
+        TqexExprInstr &ins = out.prog.instructions[pc];
+        if (ins.opcode != TQEX_EOP_COLUMN) continue;
+        const uint32_t orig_c = ins.src0_reg;
+        if (orig_c >= max_col || orig_c >= input_table->num_cols) {
+            return TQEX_SORT_ERR_INVALID_ARG;
+        }
+        uint32_t dense = num_used;
+        for (uint32_t s = 0u; s < num_used; ++s) {
+            if (used_orig_cols[s] == orig_c) {
+                dense = s;
+                break;
+            }
+        }
+        if (dense == num_used) {
+            if (num_used >= tqex_expr_inline::kInlineMaxInputs) {
+                return TQEX_SORT_ERR_UNSUPPORTED;
+            }
+            used_orig_cols[num_used] = orig_c;
+            used_views[num_used] = input_table->cols[orig_c];
+            ++num_used;
+        }
+        ins.src0_reg = static_cast<uint8_t>(dense);
+    }
+    out.prog.num_inputs = static_cast<uint8_t>(num_used);
+
+    if (!tqex_expr_inline::CanInlineEvalFixedProgram(
+            &out.prog, (num_used > 0u) ? used_views : nullptr, num_used, input_table->row_count,
+            out.meta)) {
+        return TQEX_SORT_ERR_UNSUPPORTED;
+    }
+    if (FixedWidthForSortDType(static_cast<int32_t>(out.prog.output_dtype)) == 0u) {
+        return TQEX_SORT_ERR_UNSUPPORTED;
+    }
+    for (uint32_t s = 0u; s < num_used; ++s) {
+        const int32_t rrc = tqex_expr::ResolveDeviceCol(
+            used_views[s], input_table->row_count, device_id, pins, out.inputs[s]);
+        if (rrc == TQEX_EXPR_ERR_UNSUPPORTED) return TQEX_SORT_ERR_UNSUPPORTED;
+        if (rrc != TQEX_EXPR_OK) return TQEX_SORT_ERR_INVALID_ARG;
+    }
+    out.num_inputs = num_used;
+    out.key_idx = key_idx;
+    out.out_dtype = out.prog.output_dtype;
+    return TQEX_SORT_OK;
+}
+
+int32_t CompactFilterBitmaskToDeviceRows(const uint64_t *d_filter, uint64_t total_rows,
+                                         uint32_t *d_out_surv_rows, int32_t device_id) {
+    const size_t num_words = static_cast<size_t>((total_rows + 63ULL) >> 6u);
+    if (num_words == 0u) return TQEX_SORT_OK;
+    size_t temp_scan = 0u;
+    if (HipFail(tqex_tcr_prim::ExclusiveSum(nullptr, temp_scan,
+                                            static_cast<const uint32_t *>(nullptr),
+                                            static_cast<uint32_t *>(nullptr), num_words,
+                                            nullptr))) {
+        return TQEX_SORT_ERR_KERNEL_LAUNCH;
+    }
+    const size_t temp_alloc = AlignUp(std::max<size_t>(temp_scan, kScratchAlign));
+    size_t need_dev = temp_alloc;
+    size_t wc_bytes = 0u;
+    if (MulOverflow(num_words, sizeof(uint32_t), &wc_bytes) ||
+        AddOverflow(need_dev, AlignUp(wc_bytes == 0u ? kScratchAlign : wc_bytes) * 2u, &need_dev)) {
+        return TQEX_SORT_ERR_DEVICE_ALLOC;
+    }
+    DefaultStreamFence fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(LaneForBytes(need_dev), need_dev, device_id);
+    if (!sc || !sc.Ensure(need_dev, 64u, device_id)) return TQEX_SORT_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    StreamSyncGuard guard(stream);
+    if (!fence.Wait(stream)) return TQEX_SORT_ERR_KERNEL_LAUNCH;
+    guard.dirty = true;
+
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
+    auto *d_word_counts = ba.Alloc<uint32_t>(num_words);
+    auto *d_word_offs = ba.Alloc<uint32_t>(num_words);
+    void *d_temp = ba.AllocBytes(temp_alloc);
+    if (!d_word_counts || !d_word_offs || !d_temp) return TQEX_SORT_ERR_DEVICE_ALLOC;
+
+    const uint32_t word_grid = GridBlocksFor(num_words);
+    BitmaskWordCountsKernel<<<word_grid, kBlockThreads, 0, stream>>>(
+        d_filter, total_rows, num_words, d_word_counts);
+    if (HipFail(hipGetLastError())) return TQEX_SORT_ERR_KERNEL_LAUNCH;
+    size_t exec_scan = temp_alloc;
+    if (HipFail(tqex_tcr_prim::ExclusiveSum(d_temp, exec_scan, d_word_counts, d_word_offs,
+                                            num_words, stream))) {
+        return TQEX_SORT_ERR_KERNEL_LAUNCH;
+    }
+    BitmaskExpandToRowIdsKernel<<<word_grid, kBlockThreads, 0, stream>>>(
+        d_filter, total_rows, num_words, d_word_offs, d_out_surv_rows);
+    if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+        return TQEX_SORT_ERR_KERNEL_LAUNCH;
+    }
+    guard.dirty = false;
     return TQEX_SORT_OK;
 }
 
@@ -1684,106 +2016,10 @@ int32_t tqex_sort_v2_multi_key_filtered_v1(const TqexTcrTableDesc *input_table,
     bool has_nullable_full64 = false;
 
     for (uint32_t k = 0u; k < plan->num_keys; ++k) {
-        const TqexSortKeySpec &ks = plan->keys[k];
-        if (ks.collation_is_non_binary != 0u) return TQEX_SORT_ERR_NON_BINARY_COLLATION;
-        if (ks.col_idx >= input_table->num_cols) return TQEX_SORT_ERR_INVALID_ARG;
-
-        const TqexTcrColumnView &v = input_table->cols[ks.col_idx];
-        if (!IsValidDType(v.dtype) || v.row_count != n) return TQEX_SORT_ERR_INVALID_ARG;
-
-        const bool is_dict = (ks.use_exact_lex_dict != 0u);
-        SortKeyColDev kc{};
-        kc.dtype = v.dtype;
-        kc.descending = ((ks.order_flags & TQEX_TCR_ORDER_DESC) != 0u) ? 1u : 0u;
-        kc.nulls_last = ((ks.order_flags & TQEX_TCR_ORDER_NULLS_LAST) != 0u) ? 1u : 0u;
-        kc.use_exact_lex_dict = is_dict ? 1u : 0u;
-
-        if (v.storage_kind == TQEX_TCR_STORAGE_FLAT) {
-            if (is_dict) {
-                if (v.dtype != TQEX_TCR_VARCHAR && v.dtype != TQEX_TCR_U32 && v.dtype != TQEX_TCR_I32) {
-                    return TQEX_SORT_ERR_INVALID_ARG;
-                }
-                if (n > 0ULL && !v.data) return TQEX_SORT_ERR_INVALID_ARG;
-            } else if (v.dtype == TQEX_TCR_VARCHAR) {
-                if (n > 0ULL && (!v.offsets || (v.byte_count > 0ULL && !v.data))) {
-                    return TQEX_SORT_ERR_INVALID_ARG;
-                }
-                ++num_raw_varchar;
-            } else {
-                if (n > 0ULL && !v.data) return TQEX_SORT_ERR_INVALID_ARG;
-            }
-            kc.data = v.data;
-            kc.offsets = v.offsets;
-            kc.lengths = v.lengths;
-            kc.valid_bits = v.valid_bits;
-            kc.byte_count = v.byte_count;
-            kc.has_nulls = (v.valid_bits != nullptr) ? 1u : 0u;
-        } else if (v.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF) {
-            if (is_dict || v.dtype == TQEX_TCR_VARCHAR || v.dtype == TQEX_TCR_I128) {
-                return TQEX_SORT_ERR_UNSUPPORTED;
-            }
-            if (n > 0ULL) {
-                if (device_id != 0) return TQEX_SORT_ERR_UNSUPPORTED;
-                const uint64_t ref_rows = (v.ref_table_rows != 0ULL) ? v.ref_table_rows : n;
-                tqex_gpu_store::ColKey ck{v.ref_table_hash, ref_rows, v.ref_col_idx, 0u};
-                auto entry = tqex_gpu_store_internal::Store().Find(ck);
-                if (!entry) return TQEX_SORT_ERR_INVALID_ARG;
-                auto ff = tqex_gpu_store_internal::ResolveFixedColView(ck, entry, nullptr);
-                if (!ff || !ff->d_data || ff->rows < n) return TQEX_SORT_ERR_INVALID_ARG;
-                if (ff->width != 1u && ff->width != 2u && ff->width != 4u && ff->width != 8u) {
-                    return TQEX_SORT_ERR_UNSUPPORTED;
-                }
-                if ((v.dtype == TQEX_TCR_F32 && ff->width != 4u) ||
-                    (v.dtype == TQEX_TCR_F64 && ff->width != 8u)) {
-                    return TQEX_SORT_ERR_UNSUPPORTED;
-                }
-                pins.push_back(std::move(entry));
-                pins.push_back(ff);
-                kc.data = ff->d_data;
-                kc.valid_u8 = (ff->has_null && ff->d_valid != nullptr) ? ff->d_valid : nullptr;
-                kc.has_nulls = (kc.valid_u8 != nullptr) ? 1u : 0u;
-                kc.valid_is_u8 = (kc.valid_u8 != nullptr) ? 1u : 0u;
-                kc.fixed_width = ff->width;
-            }
-        } else if (v.storage_kind == TQEX_TCR_STORAGE_VARCHAR_NATIVE_REF ||
-                   v.storage_kind == TQEX_TCR_STORAGE_VARCHAR_DICT_REF) {
-            if (is_dict || v.dtype != TQEX_TCR_VARCHAR) return TQEX_SORT_ERR_UNSUPPORTED;
-            ++num_raw_varchar;
-            kc.is_flex_str = 1u;
-            if (n > 0ULL) {
-                if (device_id != 0) return TQEX_SORT_ERR_UNSUPPORTED;
-                const uint64_t ref_rows = (v.ref_table_rows != 0ULL) ? v.ref_table_rows : n;
-                tqex_gpu_store::ColKey ck{v.ref_table_hash, ref_rows, v.ref_col_idx, 0u};
-                auto entry = tqex_gpu_store_internal::Store().Find(ck);
-                if (!entry) return TQEX_SORT_ERR_INVALID_ARG;
-                const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get());
-                if (flex.kind != 1 && flex.kind != 2) return TQEX_SORT_ERR_UNSUPPORTED;
-                if (flex.kind == 1) {
-                    if (!entry->vnative || entry->vnative->total_rows < n) {
-                        return TQEX_SORT_ERR_INVALID_ARG;
-                    }
-                    kc.has_nulls =
-                        (entry->vnative->has_null || entry->vnative->null_rows > 0ULL) ? 1u : 0u;
-                } else {
-                    if (!entry->vdict || entry->vdict->total_rows < n) {
-                        return TQEX_SORT_ERR_INVALID_ARG;
-                    }
-                    kc.has_nulls = (entry->vdict->null_rows > 0ULL) ? 1u : 0u;
-                }
-                pins.push_back(std::move(entry));
-                kc.flex_str = flex;
-            }
-        } else {
-            return TQEX_SORT_ERR_UNSUPPORTED;
-        }
-
-        if (v.dtype == TQEX_TCR_I128) has_i128 = true;
-        keys_host[k] = kc;
-
-        if (kc.has_nulls != 0u && !FitsIn62Bits(kc.dtype, kc.use_exact_lex_dict) &&
-            kc.dtype != TQEX_TCR_I128) {
-            has_nullable_full64 = true;
-        }
+        const int32_t krc = ResolvePlainSortKeyCol(
+            input_table, plan->keys[k], n, device_id, pins, keys_host[k], num_raw_varchar,
+            has_i128, has_nullable_full64);
+        if (krc != TQEX_SORT_OK) return krc;
     }
 
     if (n == 0ULL || (plan->has_limit != 0u && (plan->offset_m >= n || plan->limit_k == 0ULL))) {
@@ -1879,6 +2115,314 @@ int32_t tqex_sort_v2_multi_key_v1(const TqexTcrTableDesc *input_table,
                                   int32_t device_id) {
     return tqex_sort_v2_multi_key_filtered_v1(input_table, plan, nullptr, d_out_row_ids,
                                               h_out_count, device_id);
+}
+
+int32_t tqex_sort_v2_multi_key_expr_filtered_v1(
+    const TqexTcrTableDesc *input_table,
+    const TqexSortPlanDesc *plan,
+    const TqexExprProgramDesc *const *key_expr_progs_or_null,
+    const uint64_t *d_filter_bitmask_or_null,
+    uint32_t *d_out_row_ids,
+    uint64_t *h_out_count,
+    int32_t device_id) {
+    using namespace tqex_sort_v2;
+    if (!input_table || !plan || !h_out_count) return TQEX_SORT_ERR_INVALID_ARG;
+    *h_out_count = 0ULL;
+
+    if (plan->num_keys == 0u || plan->num_keys > TQEX_SORT_V2_MAX_KEYS || !plan->keys) {
+        return TQEX_SORT_ERR_INVALID_ARG;
+    }
+
+    bool any_expr = false;
+    if (key_expr_progs_or_null != nullptr) {
+        for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+            if (key_expr_progs_or_null[k] != nullptr) {
+                any_expr = true;
+                break;
+            }
+        }
+    }
+    if (!any_expr) {
+        return tqex_sort_v2_multi_key_filtered_v1(input_table, plan, d_filter_bitmask_or_null,
+                                                  d_out_row_ids, h_out_count, device_id);
+    }
+
+    if (input_table->num_cols > 0u && !input_table->cols) {
+        return TQEX_SORT_ERR_INVALID_ARG;
+    }
+    const uint64_t n = input_table->row_count;
+    if (n > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        return TQEX_SORT_ERR_UNSUPPORTED;
+    }
+    const int32_t drc = ValidateDevice(device_id);
+    if (drc != TQEX_SORT_OK) return drc;
+
+    // Validate and resolve all plain & inline-E3 expression sort keys outside any ExecSlotLease.
+    std::vector<std::shared_ptr<void>> pins;
+    SortKeyColDev keys_host[TQEX_SORT_V2_MAX_KEYS]{};
+    bool is_expr_key[TQEX_SORT_V2_MAX_KEYS]{};
+    std::vector<PreparedSortExprKey> expr_keys;
+    expr_keys.reserve(plan->num_keys);
+
+    uint32_t num_raw_varchar = 0u;
+    bool has_i128 = false;
+    bool has_nullable_full64 = false;
+
+    for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+        const TqexSortKeySpec &ks = plan->keys[k];
+        const TqexExprProgramDesc *prog = key_expr_progs_or_null[k];
+        if (prog == nullptr) {
+            if (input_table->num_cols == 0u) return TQEX_SORT_ERR_INVALID_ARG;
+            const int32_t krc = ResolvePlainSortKeyCol(
+                input_table, ks, n, device_id, pins, keys_host[k], num_raw_varchar, has_i128,
+                has_nullable_full64);
+            if (krc != TQEX_SORT_OK) return krc;
+        } else {
+            if (ks.collation_is_non_binary != 0u) return TQEX_SORT_ERR_NON_BINARY_COLLATION;
+            if (ks.use_exact_lex_dict != 0u) return TQEX_SORT_ERR_UNSUPPORTED;
+            PreparedSortExprKey pk{};
+            const int32_t prc =
+                PrepareInlineSortExprKey(prog, input_table, k, device_id, pins, pk);
+            if (prc != TQEX_SORT_OK) return prc;
+            is_expr_key[k] = true;
+            SortKeyColDev kc{};
+            kc.dtype = static_cast<int32_t>(pk.out_dtype);
+            kc.descending = ((ks.order_flags & TQEX_TCR_ORDER_DESC) != 0u) ? 1u : 0u;
+            kc.nulls_last = ((ks.order_flags & TQEX_TCR_ORDER_NULLS_LAST) != 0u) ? 1u : 0u;
+            keys_host[k] = kc;
+            expr_keys.push_back(pk);
+        }
+    }
+
+    if (n == 0ULL || (plan->has_limit != 0u && (plan->offset_m >= n || plan->limit_k == 0ULL))) {
+        *h_out_count = 0ULL;
+        return TQEX_SORT_OK;
+    }
+
+    uint64_t active_cnt = n;
+    if (d_filter_bitmask_or_null != nullptr) {
+        const int32_t crc =
+            CountActiveRowsDevice(d_filter_bitmask_or_null, n, device_id, active_cnt);
+        if (crc != TQEX_SORT_OK) return crc;
+    }
+
+    uint64_t slice_begin = 0ULL;
+    uint64_t slice_count = active_cnt;
+    if (plan->has_limit != 0u) {
+        if (plan->offset_m >= active_cnt || plan->limit_k == 0ULL) {
+            slice_begin = active_cnt;
+            slice_count = 0ULL;
+        } else {
+            slice_begin = plan->offset_m;
+            slice_count = std::min<uint64_t>(plan->limit_k, active_cnt - plan->offset_m);
+        }
+    }
+    if (active_cnt == 0ULL || slice_count == 0ULL) {
+        *h_out_count = 0ULL;
+        return TQEX_SORT_OK;
+    }
+    if (!d_out_row_ids) return TQEX_SORT_ERR_INVALID_ARG;
+
+    // RAII temporary buffers for compacted surviving row IDs and evaluated compact expression keys.
+    ScopedSortDevBufs temp_bufs;
+    uint32_t *d_surv_row_ids = nullptr;
+    if (d_filter_bitmask_or_null != nullptr) {
+        d_surv_row_ids = temp_bufs.Alloc<uint32_t>(static_cast<size_t>(active_cnt));
+        if (!d_surv_row_ids) return TQEX_SORT_ERR_DEVICE_ALLOC;
+        const int32_t xrc = CompactFilterBitmaskToDeviceRows(
+            d_filter_bitmask_or_null, n, d_surv_row_ids, device_id);
+        if (xrc != TQEX_SORT_OK) return xrc;
+    }
+
+    const size_t num_expr = expr_keys.size();
+    std::vector<void *> d_expr_data(num_expr, nullptr);
+    std::vector<uint8_t *> d_expr_valid(num_expr, nullptr);
+    for (size_t e = 0u; e < num_expr; ++e) {
+        const size_t elem_w = FixedWidthForSortDType(static_cast<int32_t>(expr_keys[e].out_dtype));
+        size_t data_bytes = 0u;
+        if (elem_w == 0u || MulOverflow(static_cast<size_t>(active_cnt), elem_w, &data_bytes)) {
+            return TQEX_SORT_ERR_DEVICE_ALLOC;
+        }
+        d_expr_data[e] = temp_bufs.AllocBytes(data_bytes);
+        d_expr_valid[e] = temp_bufs.Alloc<uint8_t>(static_cast<size_t>(active_cnt));
+        if (!d_expr_data[e] || !d_expr_valid[e]) return TQEX_SORT_ERR_DEVICE_ALLOC;
+    }
+
+    // Evaluate all expression sort keys over surviving rows [0..active_cnt) in one scoped lease.
+    std::vector<uint32_t> h_any_null(num_expr, 0u);
+    uint32_t h_overflow = 0u;
+    {
+        size_t need_dev = kScratchAlign * 4u;
+        size_t need_host = 0u;
+        const size_t per_expr_dev = AlignUp(sizeof(TqexExprProgramDesc)) +
+                                    AlignUp(sizeof(tqex_expr::ExprProgramMeta)) +
+                                    AlignUp(tqex_expr_inline::kInlineMaxInputs *
+                                            sizeof(tqex_expr::ExprDeviceCol));
+        if (MulOverflow(num_expr, per_expr_dev, &need_host) ||
+            AddOverflow(need_dev, need_host, &need_dev)) {
+            return TQEX_SORT_ERR_DEVICE_ALLOC;
+        }
+        const size_t host_bytes =
+            AlignUp(sizeof(TqexExprProgramDesc), 64u) +
+            AlignUp(sizeof(tqex_expr::ExprProgramMeta), 64u) +
+            AlignUp(tqex_expr_inline::kInlineMaxInputs * sizeof(tqex_expr::ExprDeviceCol), 64u) +
+            AlignUp((num_expr + 1u) * sizeof(uint32_t), 64u);
+
+        DefaultStreamFence fence;
+        auto sc = tqex_arena_pool::ArenaPool().Acquire(LaneForBytes(need_dev), need_dev, device_id);
+        if (!sc || !sc.Ensure(need_dev, host_bytes, device_id)) {
+            return TQEX_SORT_ERR_DEVICE_ALLOC;
+        }
+        hipStream_t stream = sc.stream();
+        StreamSyncGuard guard(stream);
+        if (!fence.Wait(stream)) return TQEX_SORT_ERR_KERNEL_LAUNCH;
+        guard.dirty = true;
+
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
+        auto *d_flags = ba.Alloc<uint32_t>(num_expr + 1u);
+        if (!d_flags) return TQEX_SORT_ERR_DEVICE_ALLOC;
+        if (HipFail(hipMemsetAsync(d_flags, 0, (num_expr + 1u) * sizeof(uint32_t), stream))) {
+            return TQEX_SORT_ERR_KERNEL_LAUNCH;
+        }
+        uint32_t *d_ovf_flag = d_flags + num_expr;
+        const uint32_t eval_grid = GridBlocksFor(active_cnt);
+
+        for (size_t e = 0u; e < num_expr; ++e) {
+            const PreparedSortExprKey &pk = expr_keys[e];
+            auto *d_prog = ba.Alloc<TqexExprProgramDesc>(1u);
+            auto *d_meta = ba.Alloc<tqex_expr::ExprProgramMeta>(1u);
+            tqex_expr::ExprDeviceCol *d_in =
+                (pk.num_inputs > 0u) ? ba.Alloc<tqex_expr::ExprDeviceCol>(pk.num_inputs) : nullptr;
+            if (!d_prog || !d_meta || (pk.num_inputs > 0u && !d_in)) {
+                return TQEX_SORT_ERR_DEVICE_ALLOC;
+            }
+            if (HipFail(hipMemcpyAsync(d_prog, &pk.prog, sizeof(TqexExprProgramDesc),
+                                       hipMemcpyHostToDevice, stream)) ||
+                HipFail(hipMemcpyAsync(d_meta, &pk.meta, sizeof(tqex_expr::ExprProgramMeta),
+                                       hipMemcpyHostToDevice, stream)) ||
+                (pk.num_inputs > 0u &&
+                 HipFail(hipMemcpyAsync(d_in, pk.inputs,
+                                        static_cast<size_t>(pk.num_inputs) *
+                                            sizeof(tqex_expr::ExprDeviceCol),
+                                        hipMemcpyHostToDevice, stream)))) {
+                return TQEX_SORT_ERR_KERNEL_LAUNCH;
+            }
+            tqex_expr_inline::ExprInlineProgramRef ref{};
+            ref.d_prog = d_prog;
+            ref.d_meta = d_meta;
+            ref.d_inputs = d_in;
+            ref.num_inputs = pk.num_inputs;
+            ref.active = 1u;
+            ref.output_dtype = pk.out_dtype;
+
+            EvalExprSortKeyFilteredKernel<<<eval_grid, kBlockThreads, 0, stream>>>(
+                ref, d_surv_row_ids, active_cnt, d_expr_data[e], d_expr_valid[e], d_flags + e,
+                d_ovf_flag);
+            if (HipFail(hipGetLastError())) return TQEX_SORT_ERR_KERNEL_LAUNCH;
+        }
+
+        auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
+        if (HipFail(hipMemcpyAsync(h_flags, d_flags, (num_expr + 1u) * sizeof(uint32_t),
+                                   hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TQEX_SORT_ERR_KERNEL_LAUNCH;
+        }
+        guard.dirty = false;
+        for (size_t e = 0u; e < num_expr; ++e) h_any_null[e] = h_flags[e];
+        h_overflow = h_flags[num_expr];
+    }
+
+    // Fail closed to caller's EvalExpr + standard sort on checked arithmetic overflow so DuckDB
+    // raises the exact OutOfRangeException.
+    if (h_overflow != 0u) {
+        return TQEX_SORT_ERR_UNSUPPORTED;
+    }
+
+    for (size_t e = 0u; e < num_expr; ++e) {
+        const uint32_t k = expr_keys[e].key_idx;
+        SortKeyColDev &kc = keys_host[k];
+        kc.data = d_expr_data[e];
+        kc.valid_u8 = (h_any_null[e] != 0u) ? d_expr_valid[e] : nullptr;
+        kc.has_nulls = (h_any_null[e] != 0u) ? 1u : 0u;
+        kc.valid_is_u8 = (h_any_null[e] != 0u) ? 1u : 0u;
+        if (kc.has_nulls != 0u && !FitsIn62Bits(kc.dtype, 0u) && kc.dtype != TQEX_TCR_I128) {
+            has_nullable_full64 = true;
+        }
+    }
+
+    // Fast GPU Top-K radix-histogram pre-filter over compact surviving slots [0..active_cnt)
+    // whenever key0 is directly slot-indexed (expression key0 or unfiltered plain key0).
+    const bool eligible_topk =
+        (plan->has_limit != 0u) && (plan->offset_m <= kTopKMaxTargetK) &&
+        (plan->limit_k <= kTopKMaxTargetK - plan->offset_m) &&
+        (plan->offset_m + plan->limit_k > 0ULL) && (active_cnt > kTopKMinRows) &&
+        (keys_host[0].dtype != TQEX_TCR_I128) &&
+        (is_expr_key[0] || d_surv_row_ids == nullptr);
+
+    if (eligible_topk) {
+        std::vector<uint32_t> h_cand_slots;
+        uint64_t topk_active = active_cnt;
+        bool topk_has_active = true;
+        const TopKPreFilterStatus st = TryTopKPreFilter(
+            keys_host[0], active_cnt, nullptr, plan->offset_m, plan->limit_k,
+            plan->stable_tiebreak, device_id, h_cand_slots, topk_active, topk_has_active);
+        if (st == TopKPreFilterStatus::kEmptyResult) {
+            *h_out_count = 0ULL;
+            return TQEX_SORT_OK;
+        }
+        if (st == TopKPreFilterStatus::kCompacted) {
+            const uint64_t cand_cnt = static_cast<uint64_t>(h_cand_slots.size());
+            auto *d_topk_slots = temp_bufs.Alloc<uint32_t>(static_cast<size_t>(cand_cnt));
+            uint32_t *d_topk_orig = d_topk_slots;
+            if (!d_topk_slots) return TQEX_SORT_ERR_DEVICE_ALLOC;
+            if (d_surv_row_ids != nullptr) {
+                d_topk_orig = temp_bufs.Alloc<uint32_t>(static_cast<size_t>(cand_cnt));
+                if (!d_topk_orig) return TQEX_SORT_ERR_DEVICE_ALLOC;
+            }
+            {
+                DefaultStreamFence fence;
+                auto sc = tqex_arena_pool::ArenaPool().Acquire(
+                    tqex_arena_pool::ExecLane::FAST, kScratchAlign, device_id);
+                if (!sc) return TQEX_SORT_ERR_DEVICE_ALLOC;
+                hipStream_t stream = sc.stream();
+                StreamSyncGuard guard(stream);
+                if (!fence.Wait(stream)) return TQEX_SORT_ERR_KERNEL_LAUNCH;
+                guard.dirty = true;
+                if (HipFail(hipMemcpyAsync(d_topk_slots, h_cand_slots.data(),
+                                           static_cast<size_t>(cand_cnt) * sizeof(uint32_t),
+                                           hipMemcpyHostToDevice, stream))) {
+                    return TQEX_SORT_ERR_KERNEL_LAUNCH;
+                }
+                if (d_surv_row_ids != nullptr) {
+                    MapSlotsToRowsKernel<<<GridBlocksFor(cand_cnt), kBlockThreads, 0, stream>>>(
+                        d_topk_slots, d_surv_row_ids, cand_cnt, d_topk_orig);
+                    if (HipFail(hipGetLastError())) return TQEX_SORT_ERR_KERNEL_LAUNCH;
+                }
+                if (HipFail(hipStreamSynchronize(stream))) return TQEX_SORT_ERR_KERNEL_LAUNCH;
+                guard.dirty = false;
+            }
+            for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+                keys_host[k].compact_to_row = is_expr_key[k] ? d_topk_slots : d_topk_orig;
+            }
+            const int32_t src = RunMultiKeySort(
+                keys_host, plan, num_raw_varchar, has_i128, has_nullable_full64, cand_cnt, nullptr,
+                nullptr, n, slice_begin, slice_count, d_out_row_ids, device_id, d_topk_orig);
+            if (src != TQEX_SORT_OK) return src;
+            *h_out_count = slice_count;
+            return TQEX_SORT_OK;
+        }
+    }
+
+    for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+        keys_host[k].compact_to_row = is_expr_key[k] ? nullptr : d_surv_row_ids;
+    }
+    const int32_t src = RunMultiKeySort(keys_host, plan, num_raw_varchar, has_i128,
+                                        has_nullable_full64, active_cnt, nullptr, nullptr, n,
+                                        slice_begin, slice_count, d_out_row_ids, device_id,
+                                        d_surv_row_ids);
+    if (src != TQEX_SORT_OK) return src;
+    *h_out_count = slice_count;
+    return TQEX_SORT_OK;
 }
 
 } // extern "C"

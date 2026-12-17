@@ -5,17 +5,27 @@
 // and STAGE_GRAPH_BRIDGE / LEGACY_NATIVE_PLAN delegation (strict -std=c++11).
 #pragma once
 
+#include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_ir.hpp"
 #include "runtime/physical_gpu_fragment.hpp"
 #include "tqex_execution_mode.hpp"
+#include "tqex_grouped_agg_v2_c_api.h"
 #include "tqex_optimizer_hook.hpp"
 
+#include "duckdb/parser/group_by_node.hpp"
+#include "duckdb/planner/column_binding.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/logical_operator.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace duckdb {
 
@@ -126,6 +136,195 @@ public:
                                       const FragmentPushdownOptions &options,
                                       shared_ptr<TqexClientContextState> hook_state = nullptr);
 };
+
+// ============================================================================
+// Extended Aggregate, GROUPING SETS, agg FILTER, Scalar-Subquery RHS, and
+// Two-Stage GPU Aggregation Planner Descriptors (fragment_pushdown_ext.cpp)
+// ============================================================================
+
+struct ExtendedAggItemDesc {
+    bool supported;
+    TqexGroupAggOpKind agg_op;
+    bool is_distinct;
+    bool is_extended_op;
+    bool is_first_any_value;
+    bool has_filter;
+    bool has_order_arg;
+    bool is_quantile;
+    double quantile_q;
+    bool quantile_desc;
+    bool collation_is_non_binary;
+    bool order_col_is_non_binary_collation;
+    TqexGroupAggExtSpec ext_spec;
+    LoweredExprProgram filter_program;
+    std::string func_name;
+    std::string fail_reason;
+
+    ExtendedAggItemDesc()
+        : supported(false),
+          agg_op(TQEX_GAGG_OP_COUNT_STAR),
+          is_distinct(false),
+          is_extended_op(false),
+          is_first_any_value(false),
+          has_filter(false),
+          has_order_arg(false),
+          is_quantile(false),
+          quantile_q(0.5),
+          quantile_desc(false),
+          collation_is_non_binary(false),
+          order_col_is_non_binary_collation(false) {
+        std::memset(&ext_spec, 0, sizeof(ext_spec));
+        ext_spec.order_col_idx = std::numeric_limits<uint32_t>::max();
+        ext_spec.quantile_q = 0.5;
+    }
+};
+
+struct GroupingSetPlanEntry {
+    std::vector<idx_t> active_group_indices;
+    std::vector<idx_t> null_group_indices;
+    std::vector<int64_t> grouping_function_values;
+    bool is_empty_set;
+
+    GroupingSetPlanEntry() : is_empty_set(false) {}
+};
+
+struct ExtendedAggregateLoweringDesc {
+    bool ok;
+    bool has_extended_agg;
+    bool has_agg_filter;
+    bool has_grouping_sets;
+    bool collation_is_non_binary;
+    idx_t group_index;
+    idx_t aggregate_index;
+    idx_t groupings_index;
+    uint32_t num_groups;
+    uint32_t num_aggregates;
+    uint32_t num_grouping_functions;
+    std::vector<ExtendedAggItemDesc> aggs;
+    std::vector<GroupingSetPlanEntry> grouping_sets;
+    TqexSupportCode support_code;
+    std::string fail_reason;
+
+    ExtendedAggregateLoweringDesc()
+        : ok(false),
+          has_extended_agg(false),
+          has_agg_filter(false),
+          has_grouping_sets(false),
+          collation_is_non_binary(false),
+          group_index(0),
+          aggregate_index(0),
+          groupings_index(DConstants::INVALID_INDEX),
+          num_groups(0),
+          num_aggregates(0),
+          num_grouping_functions(0),
+          support_code(TqexSupportCode::NOT_EVALUATED) {}
+};
+
+enum class ScalarSubqueryRhsKind : uint8_t {
+    NONE = 0,
+    // LOGICAL_PROJECTION(CASE WHEN count_star > 1 THEN error(...) ELSE first(...) END)
+    //   -> LOGICAL_AGGREGATE(groups.empty(), first(...), count_star())
+    FIRST_WITH_ERROR_GUARD = 1,
+    // [LOGICAL_PROJECTION*] -> LOGICAL_AGGREGATE(groups.empty()) (guaranteed 1-row scalar agg)
+    UNGROUPED_SCALAR_AGGREGATE = 2,
+};
+
+struct ScalarSubqueryErrorGuardDesc {
+    bool matched;
+    const LogicalProjection *guard_projection;
+    const LogicalAggregate *scalar_aggregate;
+    idx_t first_agg_expr_idx;
+    idx_t count_agg_expr_idx;
+    idx_t guard_output_expr_idx;
+    ColumnBinding output_binding;
+    LogicalType value_type;
+    std::string error_message;
+
+    ScalarSubqueryErrorGuardDesc()
+        : matched(false),
+          guard_projection(nullptr),
+          scalar_aggregate(nullptr),
+          first_agg_expr_idx(0),
+          count_agg_expr_idx(0),
+          guard_output_expr_idx(0),
+          output_binding(0, 0),
+          value_type(LogicalType::INVALID) {}
+};
+
+struct ScalarSubqueryJoinRhsDesc {
+    bool matched;
+    ScalarSubqueryRhsKind kind;
+    uint32_t scalar_child_idx;
+    uint32_t probe_child_idx;
+    const LogicalOperator *scalar_subtree_root;
+    const LogicalAggregate *scalar_aggregate;
+    ScalarSubqueryErrorGuardDesc error_guard;
+    uint32_t outer_projection_count;
+    std::vector<const LogicalProjection *> outer_projections;
+
+    ScalarSubqueryJoinRhsDesc()
+        : matched(false),
+          kind(ScalarSubqueryRhsKind::NONE),
+          scalar_child_idx(1),
+          probe_child_idx(0),
+          scalar_subtree_root(nullptr),
+          scalar_aggregate(nullptr),
+          outer_projection_count(0) {}
+};
+
+struct TwoStageGpuAggDesc {
+    bool matched;
+    bool has_compressed_materialization_wrapper;
+    bool has_integral_compress_wrapper;
+    bool has_integral_decompress_wrapper;
+    bool has_string_compress_wrapper;
+    const LogicalAggregate *outer_aggregate;
+    const LogicalAggregate *inner_aggregate;
+    std::vector<const LogicalProjection *> intermediate_projections;
+    ExtendedAggregateLoweringDesc outer_agg_desc;
+    ExtendedAggregateLoweringDesc inner_agg_desc;
+    std::string fail_reason;
+
+    TwoStageGpuAggDesc()
+        : matched(false),
+          has_compressed_materialization_wrapper(false),
+          has_integral_compress_wrapper(false),
+          has_integral_decompress_wrapper(false),
+          has_string_compress_wrapper(false),
+          outer_aggregate(nullptr),
+          inner_aggregate(nullptr) {}
+};
+
+// Extended aggregate admission, scalar quantile parameter extraction, per-aggregate FILTER
+// lowering, and GROUPING SETS / ROLLUP / CUBE / GROUPING(...) analysis.
+bool TryExtractScalarQuantileParams(const BoundAggregateExpression &agg_expr,
+                                    double &out_q, bool &out_desc,
+                                    std::string &fail_reason_out);
+bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
+                                  ExtendedAggItemDesc &out_item);
+bool IsExtendedAggregateFunctionSupported(const BoundAggregateExpression &agg_expr,
+                                          std::string &fail_reason_out);
+int64_t ComputeGroupingFunctionValue(const GroupingSet &grouping_set,
+                                     const unsafe_vector<idx_t> &grouping_func_args);
+bool LowerExtendedAggregateOperator(const LogicalAggregate &agg,
+                                    ExtendedAggregateLoweringDesc &out_desc);
+
+// Post-optimizer scalar-subquery RHS recognition (error-guarded first+count_star and
+// ungrouped 1-row scalar aggregate subtrees under comparison/cross/any joins).
+bool MatchScalarSubqueryErrorGuard(const LogicalOperator &op,
+                                   ScalarSubqueryErrorGuardDesc &out_desc);
+bool MatchScalarSubqueryJoinRhs(const LogicalOperator &join_op,
+                                ScalarSubqueryJoinRhsDesc &out_desc);
+
+// Two-stage GPU aggregation handoff across DuckDB CompressedMaterialization wrappers
+// (`__internal_compress_integral_*` / `__internal_decompress_integral_*`).
+bool IsCompressedMaterializationFunctionName(const std::string &raw_name);
+bool IsCompressedMaterializationProjection(const LogicalProjection &proj,
+                                           bool *out_has_integral_compress = nullptr,
+                                           bool *out_has_integral_decompress = nullptr,
+                                           bool *out_has_string_compress = nullptr);
+bool MatchTwoStageGpuAggregate(const LogicalOperator &op,
+                               TwoStageGpuAggDesc &out_desc);
 
 } // namespace tqex
 } // namespace duckdb

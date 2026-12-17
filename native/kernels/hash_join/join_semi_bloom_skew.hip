@@ -14,12 +14,15 @@
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
+#include "src/tqex_gpu_column_store_internal.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <vector>
 
 namespace tqex_join_spec {
 namespace {
@@ -547,11 +550,309 @@ __device__ inline int8_t EvalResidualPair(const ResidualBundleDev &rb, uint64_t 
 // Blocked Bloom Filter + Signed-Int ZoneMap Build Kernel
 // ---------------------------------------------------------------------------
 
+struct BloomBuildKeyColDev {
+    const void *data;
+    const uint32_t *offsets;
+    const uint32_t *lengths;
+    const uint64_t *valid_bits;
+    const uint8_t *valid_u8;
+    int32_t dtype;
+    uint8_t has_nulls;
+    uint8_t is_not_distinct_from;
+    uint8_t fixed_width; // 0 = flat native dtype width, else 1/2/4/8 for GpuFixedCol
+    uint8_t valid_is_u8; // 1 iff valid_u8 is active instead of valid_bits
+    uint8_t is_flex_str; // 1 iff flex_str (VARCHAR_NATIVE_REF / VARCHAR_DICT_REF) is active
+    uint8_t _pad[3];
+    tqex_gpu_store_internal::FlexStrColDev flex_str;
+};
+
 struct BloomBuildMetaDev {
-    JoinKeyColumnDevice keys[TQEX_HASH_JOIN_MAX_KEYS];
+    BloomBuildKeyColDev keys[TQEX_HASH_JOIN_MAX_KEYS];
     uint32_t num_keys;
     uint32_t track_zonemap;
 };
+
+__device__ __forceinline__ uint64_t BloomHashBytesFnv1a(const uint8_t *ptr, uint32_t len) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (uint32_t i = 0u; i < len; ++i) {
+        h ^= static_cast<uint64_t>(ptr[i]);
+        h *= 0x100000001B3ULL;
+    }
+    return tqex_join_codec::SplitMix64(h ^ (static_cast<uint64_t>(len) << 32u));
+}
+
+__device__ __forceinline__ uint64_t BloomHashFsstFnv1a(const uint8_t *cbytes, uint32_t clen,
+                                                       const uint64_t *sym, const uint8_t *slen) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < clen;) {
+        const uint8_t code = cbytes[i++];
+        if (code == 255u) {
+            if (i < clen) {
+                h ^= static_cast<uint64_t>(cbytes[i++]);
+                h *= 0x100000001B3ULL;
+                ++n;
+            }
+        } else {
+            const uint8_t L = slen[code];
+            uint64_t w = sym[code];
+            for (uint8_t j = 0u; j < L; ++j) {
+                h ^= static_cast<uint64_t>(w & 0xFFu);
+                h *= 0x100000001B3ULL;
+                w >>= 8u;
+                ++n;
+            }
+        }
+    }
+    return tqex_join_codec::SplitMix64(h ^ (static_cast<uint64_t>(n) << 32u));
+}
+
+__device__ __forceinline__ int64_t BloomReadSignedNarrowI64(const void *data, uint8_t width,
+                                                            uint64_t row) {
+    if (width == 1u) return static_cast<int64_t>(static_cast<const int8_t *>(data)[row]);
+    if (width == 2u) return static_cast<int64_t>(static_cast<const int16_t *>(data)[row]);
+    if (width == 4u) return static_cast<int64_t>(static_cast<const int32_t *>(data)[row]);
+    return static_cast<const int64_t *>(data)[row];
+}
+
+__device__ __forceinline__ void EvalBloomBuildKey(const BloomBuildKeyColDev &col, uint64_t row,
+                                                  bool &valid_out, uint64_t &hash_out,
+                                                  int64_t &signed_val_out) {
+    signed_val_out = 0LL;
+    if (col.dtype == TQEX_TCR_VARCHAR) {
+        if (col.is_flex_str != 0u) {
+            const uint64_t *sym = nullptr;
+            const uint8_t *slen = nullptr;
+            const auto sp =
+                tqex_gpu_store_internal::ReadFlexStrRowDev(col.flex_str, row, sym, slen);
+            if (sp.is_null != 0u) {
+                valid_out = false;
+                hash_out = 0ULL;
+                return;
+            }
+            valid_out = true;
+            if (sp.len == 0u) {
+                hash_out = BloomHashBytesFnv1a(nullptr, 0u);
+            } else if (sp.is_fsst != 0u && sym != nullptr && slen != nullptr) {
+                hash_out = BloomHashFsstFnv1a(sp.ptr, sp.len, sym, slen);
+            } else {
+                hash_out = BloomHashBytesFnv1a(sp.ptr, sp.len);
+            }
+            return;
+        }
+        valid_out = (col.has_nulls == 0u) || tqex_join_codec::RowIsValid(col.valid_bits, row);
+        if (!valid_out) {
+            hash_out = 0ULL;
+            return;
+        }
+        const uint32_t off = col.offsets[row];
+        const uint32_t len =
+            (col.lengths != nullptr) ? col.lengths[row] : (col.offsets[row + 1u] - off);
+        const uint8_t *ptr =
+            (len > 0u && col.data != nullptr) ? (static_cast<const uint8_t *>(col.data) + off)
+                                              : nullptr;
+        hash_out = BloomHashBytesFnv1a(ptr, len);
+        return;
+    }
+
+    if (col.has_nulls == 0u) {
+        valid_out = true;
+    } else if (col.valid_is_u8 != 0u) {
+        valid_out = (col.valid_u8 == nullptr) || (col.valid_u8[row] != 0u);
+    } else {
+        valid_out = tqex_join_codec::RowIsValid(col.valid_bits, row);
+    }
+    if (!valid_out) {
+        hash_out = 0ULL;
+        return;
+    }
+
+    if (col.fixed_width != 0u) {
+        if (col.dtype == TQEX_TCR_F32) {
+            hash_out = tqex_join_codec::SplitMix64(static_cast<uint64_t>(
+                tqex_semantics::FloatTotalOrderKey(static_cast<const float *>(col.data)[row])));
+            return;
+        }
+        if (col.dtype == TQEX_TCR_F64) {
+            hash_out = tqex_join_codec::SplitMix64(
+                tqex_semantics::DoubleTotalOrderKey(static_cast<const double *>(col.data)[row]));
+            return;
+        }
+        const int64_t sv = BloomReadSignedNarrowI64(col.data, col.fixed_width, row);
+        switch (col.dtype) {
+        case TQEX_TCR_I8:
+        case TQEX_TCR_I16:
+        case TQEX_TCR_I32:
+        case TQEX_TCR_I64:
+            signed_val_out = sv;
+            hash_out = tqex_join_codec::SplitMix64(static_cast<uint64_t>(sv));
+            return;
+        case TQEX_TCR_U8:
+            hash_out = tqex_join_codec::SplitMix64(static_cast<uint64_t>(sv) & 0xFFULL);
+            return;
+        case TQEX_TCR_U16:
+            hash_out = tqex_join_codec::SplitMix64(static_cast<uint64_t>(sv) & 0xFFFFULL);
+            return;
+        case TQEX_TCR_U32:
+            hash_out = tqex_join_codec::SplitMix64(static_cast<uint64_t>(sv) & 0xFFFFFFFFULL);
+            return;
+        case TQEX_TCR_U64:
+            hash_out = tqex_join_codec::SplitMix64(static_cast<uint64_t>(sv));
+            return;
+        case TQEX_TCR_BOOL:
+            hash_out = tqex_join_codec::SplitMix64(static_cast<uint64_t>(sv != 0LL));
+            return;
+        default:
+            hash_out = 0ULL;
+            return;
+        }
+    }
+
+    switch (col.dtype) {
+    case TQEX_TCR_I8:
+        signed_val_out = static_cast<int64_t>(static_cast<const int8_t *>(col.data)[row]);
+        hash_out = tqex_join_codec::SplitMix64(static_cast<uint64_t>(signed_val_out));
+        return;
+    case TQEX_TCR_I16:
+        signed_val_out = static_cast<int64_t>(static_cast<const int16_t *>(col.data)[row]);
+        hash_out = tqex_join_codec::SplitMix64(static_cast<uint64_t>(signed_val_out));
+        return;
+    case TQEX_TCR_I32:
+        signed_val_out = static_cast<int64_t>(static_cast<const int32_t *>(col.data)[row]);
+        hash_out = tqex_join_codec::SplitMix64(static_cast<uint64_t>(signed_val_out));
+        return;
+    case TQEX_TCR_I64:
+        signed_val_out = static_cast<const int64_t *>(col.data)[row];
+        hash_out = tqex_join_codec::SplitMix64(static_cast<uint64_t>(signed_val_out));
+        return;
+    case TQEX_TCR_U8:
+        hash_out = tqex_join_codec::SplitMix64(
+            static_cast<uint64_t>(static_cast<const uint8_t *>(col.data)[row]));
+        return;
+    case TQEX_TCR_U16:
+        hash_out = tqex_join_codec::SplitMix64(
+            static_cast<uint64_t>(static_cast<const uint16_t *>(col.data)[row]));
+        return;
+    case TQEX_TCR_U32:
+        hash_out = tqex_join_codec::SplitMix64(
+            static_cast<uint64_t>(static_cast<const uint32_t *>(col.data)[row]));
+        return;
+    case TQEX_TCR_U64:
+        hash_out = tqex_join_codec::SplitMix64(static_cast<const uint64_t *>(col.data)[row]);
+        return;
+    case TQEX_TCR_BOOL:
+        hash_out = tqex_join_codec::SplitMix64(
+            static_cast<uint64_t>(static_cast<const uint8_t *>(col.data)[row] != 0u));
+        return;
+    case TQEX_TCR_F32:
+        hash_out = tqex_join_codec::SplitMix64(static_cast<uint64_t>(
+            tqex_semantics::FloatTotalOrderKey(static_cast<const float *>(col.data)[row])));
+        return;
+    case TQEX_TCR_F64:
+        hash_out = tqex_join_codec::SplitMix64(
+            tqex_semantics::DoubleTotalOrderKey(static_cast<const double *>(col.data)[row]));
+        return;
+    case TQEX_TCR_I128: {
+        const TqexTcrI128 v = static_cast<const TqexTcrI128 *>(col.data)[row];
+        hash_out = tqex_join_codec::CombineHash64(
+            tqex_join_codec::SplitMix64(v.lo),
+            tqex_join_codec::SplitMix64(static_cast<uint64_t>(v.hi)));
+        return;
+    }
+    default:
+        hash_out = 0ULL;
+        return;
+    }
+}
+
+inline int32_t ResolveBloomBuildKeyCol(const TqexTcrColumnView &v, uint64_t build_rows,
+                                       uint8_t is_ndf, int32_t device_id,
+                                       std::vector<std::shared_ptr<void>> &pins,
+                                       BloomBuildKeyColDev &out) {
+    out = BloomBuildKeyColDev{};
+    if (!IsValidDType(v.dtype) ||
+        (build_rows > 0ULL && v.row_count != 0ULL && v.row_count != build_rows)) {
+        return TQEX_JOIN_ERR_INVALID_ARG;
+    }
+    out.dtype = v.dtype;
+    out.is_not_distinct_from = is_ndf ? 1u : 0u;
+
+    if (v.storage_kind == TQEX_TCR_STORAGE_FLAT) {
+        if (build_rows > 0ULL) {
+            if (v.dtype == TQEX_TCR_VARCHAR) {
+                if (!v.offsets || (v.byte_count > 0ULL && !v.data)) return TQEX_JOIN_ERR_INVALID_ARG;
+            } else if (!v.data) {
+                return TQEX_JOIN_ERR_INVALID_ARG;
+            }
+        }
+        out.data = v.data;
+        out.offsets = v.offsets;
+        out.lengths = v.lengths;
+        out.valid_bits = v.valid_bits;
+        out.has_nulls = (v.valid_bits != nullptr) ? 1u : 0u;
+        return TQEX_JOIN_OK;
+    }
+
+    if (v.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF) {
+        if (v.dtype == TQEX_TCR_VARCHAR || v.dtype == TQEX_TCR_I128) {
+            return TQEX_JOIN_ERR_UNSUPPORTED;
+        }
+        if (build_rows == 0ULL) return TQEX_JOIN_OK;
+        if (device_id != 0) return TQEX_JOIN_ERR_UNSUPPORTED;
+        const uint64_t ref_rows = (v.ref_table_rows != 0ULL) ? v.ref_table_rows : build_rows;
+        tqex_gpu_store::ColKey ck{v.ref_table_hash, ref_rows, v.ref_col_idx, 0u};
+        auto entry = tqex_gpu_store_internal::Store().Find(ck);
+        if (!entry) return TQEX_JOIN_ERR_INVALID_ARG;
+        auto ff = tqex_gpu_store_internal::ResolveFixedColView(ck, entry, nullptr);
+        if (!ff || !ff->d_data || ff->rows < build_rows) return TQEX_JOIN_ERR_INVALID_ARG;
+        if (ff->width != 1u && ff->width != 2u && ff->width != 4u && ff->width != 8u) {
+            return TQEX_JOIN_ERR_UNSUPPORTED;
+        }
+        if ((v.dtype == TQEX_TCR_F32 && ff->width != 4u) ||
+            (v.dtype == TQEX_TCR_F64 && ff->width != 8u)) {
+            return TQEX_JOIN_ERR_UNSUPPORTED;
+        }
+        pins.push_back(std::move(entry));
+        pins.push_back(ff);
+        out.data = ff->d_data;
+        out.valid_u8 = (ff->has_null && ff->d_valid != nullptr) ? ff->d_valid : nullptr;
+        out.has_nulls = (out.valid_u8 != nullptr) ? 1u : 0u;
+        out.valid_is_u8 = (out.valid_u8 != nullptr) ? 1u : 0u;
+        out.fixed_width = ff->width;
+        return TQEX_JOIN_OK;
+    }
+
+    if (v.storage_kind == TQEX_TCR_STORAGE_VARCHAR_NATIVE_REF ||
+        v.storage_kind == TQEX_TCR_STORAGE_VARCHAR_DICT_REF) {
+        if (v.dtype != TQEX_TCR_VARCHAR) return TQEX_JOIN_ERR_UNSUPPORTED;
+        out.is_flex_str = 1u;
+        if (build_rows == 0ULL) return TQEX_JOIN_OK;
+        if (device_id != 0) return TQEX_JOIN_ERR_UNSUPPORTED;
+        const uint64_t ref_rows = (v.ref_table_rows != 0ULL) ? v.ref_table_rows : build_rows;
+        tqex_gpu_store::ColKey ck{v.ref_table_hash, ref_rows, v.ref_col_idx, 0u};
+        auto entry = tqex_gpu_store_internal::Store().Find(ck);
+        if (!entry) return TQEX_JOIN_ERR_INVALID_ARG;
+        const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get());
+        if (flex.kind != 1 && flex.kind != 2) return TQEX_JOIN_ERR_UNSUPPORTED;
+        if (flex.kind == 1) {
+            if (!entry->vnative || entry->vnative->total_rows < build_rows) {
+                return TQEX_JOIN_ERR_INVALID_ARG;
+            }
+            out.has_nulls =
+                (entry->vnative->has_null || entry->vnative->null_rows > 0ULL) ? 1u : 0u;
+        } else {
+            if (!entry->vdict || entry->vdict->total_rows < build_rows) {
+                return TQEX_JOIN_ERR_INVALID_ARG;
+            }
+            out.has_nulls = (entry->vdict->null_rows > 0ULL) ? 1u : 0u;
+        }
+        pins.push_back(std::move(entry));
+        out.flex_str = flex;
+        return TQEX_JOIN_OK;
+    }
+
+    return TQEX_JOIN_ERR_UNSUPPORTED;
+}
 
 __global__ void BuildBloomAndZoneMapKernel(const BloomBuildMetaDev *meta, uint64_t build_rows,
                                            uint32_t *d_bloom_words, uint64_t num_blocks,
@@ -569,17 +870,32 @@ __global__ void BuildBloomAndZoneMapKernel(const BloomBuildMetaDev *meta, uint64
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + tid; row < build_rows;
          row += stride) {
+        uint64_t h = 0x243F6A8885A308D3ULL;
         bool null_reject = false;
-        const uint64_t h = tqex_join_codec::HashMultiKeyRow(meta->keys, num_keys, 0u, row, null_reject);
-        if (!null_reject) BloomInsertDev(d_bloom_words, num_blocks, h);
-        if (do_zm) {
-            const JoinKeyColumnDevice &c0 = meta->keys[0];
-            if (!c0.has_nulls || tqex_join_codec::RowIsValid(c0.valid_bits, row)) {
-                const int64_t v = LoadSignedI64(c0, row);
-                if (v < lmin) lmin = v;
-                if (v > lmax) lmax = v;
-                lhas = 1u;
+        for (uint32_t k = 0u; k < num_keys; ++k) {
+            bool valid = false;
+            uint64_t kh = 0ULL;
+            int64_t sv = 0LL;
+            EvalBloomBuildKey(meta->keys[k], row, valid, kh, sv);
+            if (!valid) {
+                if (meta->keys[k].is_not_distinct_from == 0u) {
+                    null_reject = true;
+                    break;
+                }
+                h = tqex_join_codec::CombineHash64(
+                    h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
+            } else {
+                if (do_zm && k == 0u) {
+                    if (sv < lmin) lmin = sv;
+                    if (sv > lmax) lmax = sv;
+                    lhas = 1u;
+                }
+                h = tqex_join_codec::CombineHash64(h, kh);
             }
+        }
+        if (!null_reject) {
+            if (h == 0ULL) h = 1ULL;
+            BloomInsertDev(d_bloom_words, num_blocks, h);
         }
     }
     if (do_zm) {
@@ -1787,6 +2103,11 @@ int32_t tqex_hash_join_v2_build_bloom_v1(const TqexTcrTableDesc *build_table,
         num_keys > TQEX_HASH_JOIN_MAX_KEYS || build_table->num_cols == 0u || !build_table->cols) {
         return TQEX_JOIN_ERR_INVALID_ARG;
     }
+    const int32_t drc = ValidateDevice(device_id);
+    if (drc != TQEX_JOIN_OK) return drc;
+
+    const uint64_t build_rows = build_table->row_count;
+    std::vector<std::shared_ptr<void>> pins;
     BloomBuildMetaDev meta_h{};
     uint32_t equi_cnt = 0u;
     for (uint32_t k = 0u; k < num_keys; ++k) {
@@ -1794,18 +2115,18 @@ int32_t tqex_hash_join_v2_build_bloom_v1(const TqexTcrTableDesc *build_table,
         if (keys[k].has_expr_key != 0u) return TQEX_JOIN_ERR_UNSUPPORTED;
         if (keys[k].build_col_idx >= build_table->num_cols) return TQEX_JOIN_ERR_INVALID_ARG;
         const TqexTcrColumnView &v = build_table->cols[keys[k].build_col_idx];
-        const int32_t vrc = ValidateFlatColView(v, build_table->row_count);
+        BloomBuildKeyColDev kdev{};
+        const int32_t vrc = ResolveBloomBuildKeyCol(
+            v, build_rows, keys[k].is_not_distinct_from, device_id, pins, kdev);
         if (vrc != TQEX_JOIN_OK) return vrc;
-        if (keys[k].cmp_op == TQEX_JOIN_CMP_EQ) meta_h.keys[equi_cnt++] = MakeKeyColDevice(v, keys[k].is_not_distinct_from);
+        if (keys[k].cmp_op == TQEX_JOIN_CMP_EQ) meta_h.keys[equi_cnt++] = kdev;
     }
     if (equi_cnt == 0u) return TQEX_JOIN_ERR_INVALID_ARG;
     meta_h.num_keys = equi_cnt;
-    meta_h.track_zonemap = (equi_cnt == 1u && IsSignedIntDType(meta_h.keys[0].dtype)) ? 1u : 0u;
-    const int32_t drc = ValidateDevice(device_id);
-    if (drc != TQEX_JOIN_OK) return drc;
+    meta_h.track_zonemap =
+        (build_rows > 0ULL && equi_cnt == 1u && IsSignedIntDType(meta_h.keys[0].dtype)) ? 1u : 0u;
 
     std::memset(bloom_out, 0, sizeof(*bloom_out));
-    const uint64_t build_rows = build_table->row_count;
     const uint64_t num_blocks = std::min<uint64_t>(std::max<uint64_t>(16ULL, (build_rows + 15ULL) / 16ULL), kMaxBloomBlocks);
     size_t bloom_bytes = 0u;
     if (MulOverflow(static_cast<size_t>(num_blocks),

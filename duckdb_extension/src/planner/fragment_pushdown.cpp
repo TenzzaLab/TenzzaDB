@@ -955,16 +955,49 @@ unique_ptr<FragmentNode> FragmentPushdown::BuildFragmentGraph(const LogicalOpera
         if (has_string_op) {
             node->op_class = LogicalOpClass::STRING_OP;
         }
-        node->op_summary = "PROJECTION(" + std::to_string(proj.expressions.size()) + ")";
+        ScalarSubqueryErrorGuardDesc sq_guard;
+        if (MatchScalarSubqueryErrorGuard(root, sq_guard)) {
+            node->op_summary = "PROJECTION(SCALAR_SUBQUERY_GUARD)";
+        } else if (IsCompressedMaterializationProjection(proj)) {
+            node->op_summary = "PROJECTION(COMPRESSED_MATERIALIZATION)";
+        } else {
+            node->op_summary = "PROJECTION(" + std::to_string(proj.expressions.size()) + ")";
+        }
         break;
     }
     case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY: {
         const auto &agg = root.Cast<LogicalAggregate>();
+        ExtendedAggregateLoweringDesc agg_desc;
+        if (!LowerExtendedAggregateOperator(agg, agg_desc)) {
+            decision = TqexSupportDecision(false, agg_desc.support_code, agg_desc.fail_reason,
+                                           "AGGREGATE");
+            return nullptr;
+        }
         node->table_index = agg.group_index;
-        node->op_class =
-            agg.groups.empty() ? LogicalOpClass::UNGROUPED_AGG : LogicalOpClass::GROUPED_AGG;
-        node->op_summary = "AGGREGATE(groups=" + std::to_string(agg.groups.size()) +
-                           ",aggs=" + std::to_string(agg.expressions.size()) + ")";
+        node->op_class = (agg.groups.empty() && !agg_desc.has_grouping_sets)
+                             ? LogicalOpClass::UNGROUPED_AGG
+                             : LogicalOpClass::GROUPED_AGG;
+        if (agg_desc.collation_is_non_binary) {
+            node->requires_binary_collation = true;
+        }
+        std::string summary = "AGGREGATE(groups=" + std::to_string(agg.groups.size()) +
+                              ",aggs=" + std::to_string(agg.expressions.size());
+        if (agg_desc.has_grouping_sets) {
+            summary += ",grouping_sets=" + std::to_string(agg_desc.grouping_sets.size());
+        }
+        if (agg_desc.has_extended_agg) {
+            summary += ",ext";
+        }
+        if (agg_desc.has_agg_filter) {
+            summary += ",filtered";
+        }
+        TwoStageGpuAggDesc two_stage;
+        if (MatchTwoStageGpuAggregate(root, two_stage)) {
+            summary += two_stage.has_compressed_materialization_wrapper ? ",two_stage_cm"
+                                                                      : ",two_stage";
+        }
+        summary += ")";
+        node->op_summary = summary;
         break;
     }
     case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
@@ -1057,6 +1090,17 @@ unique_ptr<FragmentNode> FragmentPushdown::BuildFragmentGraph(const LogicalOpera
             node->table_index = ext_desc.cte.table_index;
         } else if (root.type == LogicalOperatorType::LOGICAL_DELIM_GET) {
             node->table_index = ext_desc.delim.table_index;
+        }
+    }
+
+    if (root.type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+        root.type == LogicalOperatorType::LOGICAL_CROSS_PRODUCT ||
+        root.type == LogicalOperatorType::LOGICAL_ANY_JOIN) {
+        ScalarSubqueryJoinRhsDesc sq_join;
+        if (MatchScalarSubqueryJoinRhs(root, sq_join)) {
+            node->op_summary += (sq_join.kind == ScalarSubqueryRhsKind::FIRST_WITH_ERROR_GUARD)
+                                    ? "[SCALAR_SUBQUERY_GUARD]"
+                                    : "[SCALAR_SUBQUERY_AGG]";
         }
     }
 

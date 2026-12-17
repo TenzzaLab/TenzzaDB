@@ -498,25 +498,125 @@ void RunWindowSetOpSingleAndForcedSuite() {
         }
     }
 
-    // Fail-closed on bounded window frame (1 PRECEDING AND 1 FOLLOWING).
+    // 1b. Wave 3 F9: Bounded ROWS frames, FIRST_VALUE/LAST_VALUE (numeric + VARCHAR + peer ties),
+    //     and Fused QUALIFY Top-K (ROW_NUMBER / RANK / DENSE_RANK <= K, K=0)
     {
-        con.context->transaction.BeginTransaction();
-        duckdb::Parser parser;
-        parser.ParseQuery(
-            "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM wtab");
-        duckdb::Planner planner(*con.context);
-        planner.CreatePlan(std::move(parser.statements[0]));
-        duckdb::Optimizer optimizer(*planner.binder, *con.context);
-        duckdb::unique_ptr<duckdb::LogicalOperator> plan =
-            optimizer.Optimize(std::move(planner.plan));
-        plan->ResolveOperatorTypes();
-        std::string reason;
-        const bool ok =
-            duckdb::tqex::CanLowerLogicalPlanToTcrExec(*con.context, *plan, reason);
-        con.context->transaction.Rollback(nullptr);
-        CHECK_TRUE(!ok, "Bounded window frame must fail closed in CanLowerLogicalPlanToTcrExec");
-        std::cout << "[PASS] WINDOW-BOUNDED-FAIL-CLOSED: " << reason << std::endl;
+        duckdb::tqex::TcrExecutionStats stats;
+        const std::string bounded_sql =
+            "SELECT p, k, v, "
+            "  SUM(v) OVER (PARTITION BY p ORDER BY k, v ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS s_win, "
+            "  COUNT(v) OVER (PARTITION BY p ORDER BY k, v ROWS BETWEEN 2 PRECEDING AND 1 PRECEDING) AS c_prev, "
+            "  AVG(v) OVER (PARTITION BY p ORDER BY k, v ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING) AS a_suf, "
+            "  MIN(v) OVER (PARTITION BY p ORDER BY k, v ROWS BETWEEN 2 FOLLOWING AND 1 FOLLOWING) AS m_empty, "
+            "  FIRST_VALUE(v) OVER (PARTITION BY p ORDER BY k, v ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS fv_b, "
+            "  LAST_VALUE(v) OVER (PARTITION BY p ORDER BY k) AS lv_range_ties "
+            "FROM wtab ORDER BY p NULLS LAST, k, v NULLS LAST";
+        if (ExecuteGpuAndCompareOracle(con, "WINDOW-F9-BOUNDED", bounded_sql,
+                                       "window.tcr_native_gpu", stats, true)) {
+            CHECK_TRUE(HasExecutedVariant(stats, "window.tcr_native_gpu"),
+                       "WINDOW-F9-BOUNDED must record window.tcr_native_gpu");
+        }
     }
+    {
+        duckdb::tqex::TcrExecutionStats stats;
+        const std::string q_rn =
+            "SELECT p, k, v FROM wtab QUALIFY ROW_NUMBER() OVER (PARTITION BY p ORDER BY k, v) <= 2 "
+            "ORDER BY p NULLS LAST, k, v NULLS LAST";
+        ExecuteGpuAndCompareOracle(con, "QUALIFY-RN-LE2", q_rn, std::string(), stats, true);
+    }
+    {
+        duckdb::tqex::TcrExecutionStats stats;
+        const std::string q_rk =
+            "SELECT p, k, v, RANK() OVER (PARTITION BY p ORDER BY k) AS rk "
+            "FROM wtab QUALIFY RANK() OVER (PARTITION BY p ORDER BY k) <= 2 "
+            "ORDER BY p NULLS LAST, k, v NULLS LAST";
+        ExecuteGpuAndCompareOracle(con, "QUALIFY-RANK-TIES", q_rk, std::string(), stats, true);
+    }
+    {
+        duckdb::tqex::TcrExecutionStats stats;
+        const std::string q_dr =
+            "SELECT p, k, v FROM wtab QUALIFY DENSE_RANK() OVER (PARTITION BY p ORDER BY k DESC NULLS FIRST) <= 1 "
+            "ORDER BY p NULLS LAST, k, v NULLS LAST";
+        ExecuteGpuAndCompareOracle(con, "QUALIFY-DENSE-RANK", q_dr, std::string(), stats, true);
+    }
+    {
+        duckdb::tqex::TcrExecutionStats stats;
+        const std::string q_zero =
+            "SELECT p, k, v FROM wtab QUALIFY ROW_NUMBER() OVER (PARTITION BY p ORDER BY k) <= 0";
+        ExecuteGpuAndCompareOracle(con, "QUALIFY-K-ZERO", q_zero, std::string(), stats, false);
+    }
+
+    // 1c. Fail-closed on unsupported window frames: GROUPS and bounded RANGE (n PRECEDING/FOLLOWING).
+    {
+        const char *fail_sqls[2] = {
+            "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM wtab",
+            "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM wtab"};
+        const char *fail_labels[2] = {"WINDOW-GROUPS-FAIL-CLOSED", "WINDOW-BOUNDED-RANGE-FAIL-CLOSED"};
+        for (int i = 0; i < 2; ++i) {
+            con.context->transaction.BeginTransaction();
+            duckdb::Parser parser;
+            parser.ParseQuery(fail_sqls[i]);
+            duckdb::Planner planner(*con.context);
+            planner.CreatePlan(std::move(parser.statements[0]));
+            duckdb::Optimizer optimizer(*planner.binder, *con.context);
+            duckdb::unique_ptr<duckdb::LogicalOperator> plan =
+                optimizer.Optimize(std::move(planner.plan));
+            plan->ResolveOperatorTypes();
+            std::string reason;
+            const bool ok =
+                duckdb::tqex::CanLowerLogicalPlanToTcrExec(*con.context, *plan, reason);
+            con.context->transaction.Rollback(nullptr);
+            CHECK_TRUE(!ok, std::string(fail_labels[i]) + " must fail closed in CanLowerLogicalPlanToTcrExec");
+            std::cout << "[PASS] " << fail_labels[i] << ": " << reason << std::endl;
+        }
+    }
+
+    // 1d. Wave 3 F5 SIP, F6 Star-Join Probe->Agg (2-way + 3-way + empty build), and F13
+    //     (Scalar Subquery 0/1/>1 rows + 2-Stage GPU Agg)
+    con.Query("CREATE TABLE j_dim2(g INT, dlabel VARCHAR, mult BIGINT)");
+    con.Query("INSERT INTO j_dim2 VALUES (0, 'z', 2), (1, 'a', 3), (2, 'b', 5), (3, 'c', 7)");
+    con.Query("CREATE TABLE j_empty(k INT, ev BIGINT)");
+    con.Query("CREATE TABLE sq_empty(x BIGINT)");
+    con.Query("CREATE TABLE sq_one(x BIGINT)");
+    con.Query("INSERT INTO sq_one VALUES (25)");
+    con.Query("CREATE TABLE sq_two(x BIGINT)");
+    con.Query("INSERT INTO sq_two VALUES (10), (20)");
+    {
+        duckdb::tqex::TcrExecutionStats stats;
+        ExecuteGpuAndCompareOracle(
+            con, "F6-STAR-3WAY-GROUPED",
+            "SELECT d2.dlabel, COUNT(*), SUM(b.bv * d2.mult), AVG(b.bv), MIN(s.sv), MAX(s.sv) "
+            "FROM j_big b JOIN j_small s ON b.k = s.k JOIN j_dim2 d2 ON b.g = d2.g "
+            "GROUP BY d2.dlabel ORDER BY d2.dlabel",
+            std::string(), stats, true);
+        ExecuteGpuAndCompareOracle(
+            con, "F6-STAR-EMPTY-UNGROUPED",
+            "SELECT COUNT(*), SUM(b.bv), AVG(b.bv), MIN(b.bv), MAX(b.bv) "
+            "FROM j_big b JOIN j_empty e ON b.k = e.k",
+            std::string(), stats, true);
+        ExecuteGpuAndCompareOracle(
+            con, "F6-STAR-EMPTY-GROUPED",
+            "SELECT b.g, COUNT(*), SUM(b.bv) FROM j_big b JOIN j_empty e ON b.k = e.k GROUP BY b.g",
+            std::string(), stats, false);
+        ExecuteGpuAndCompareOracle(
+            con, "F13-SCALAR-SUBQ-0ROW",
+            "SELECT k, sv, (SELECT x FROM sq_empty) AS sx FROM j_small ORDER BY k",
+            std::string(), stats, true);
+        ExecuteGpuAndCompareOracle(
+            con, "F13-SCALAR-SUBQ-1ROW-WHERE",
+            "SELECT k, sv FROM j_small WHERE sv >= (SELECT x FROM sq_one) ORDER BY k",
+            std::string(), stats, true);
+        ExecuteGpuAndCompareOracle(
+            con, "F13-TWO-STAGE-AGG",
+            "SELECT k, SUM(sub_sum), COUNT(*) FROM "
+            "  (SELECT k, g, SUM(bv) AS sub_sum FROM j_big GROUP BY k, g) t "
+            "GROUP BY k ORDER BY k",
+            std::string(), stats, true);
+    }
+    ExpectGpuThrows<duckdb::InvalidInputException>(
+        con, "F13-SCALAR-SUBQ-MULTIROW",
+        "SELECT k, (SELECT x FROM sq_two) FROM j_small",
+        std::string(), "More than one row returned by a subquery used as an expression");
 
     // 2. All 6 Set Operations (UNION / INTERSECT / EXCEPT with & without ALL)
     const char *setop_names[6] = {

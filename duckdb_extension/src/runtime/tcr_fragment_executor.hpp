@@ -7,9 +7,12 @@
 // Strict -std=c++11.
 #pragma once
 
+#include "planner/fragment_tpch_ops.hpp"
 #include "runtime/direct_storage_gpu_scan.hpp"
 #include "storage/compressed_storage_source.hpp"
+#include "tqex_grouped_agg_v2_c_api.h"
 #include "tqex_tcr_primitives_c_api.h"
+#include "tqex_tcr_ra_c_api.h"
 
 #include "duckdb/common/enums/join_type.hpp"
 #include "duckdb/common/enums/logical_operator_type.hpp"
@@ -17,6 +20,7 @@
 #include "duckdb/common/unique_ptr.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/parser/group_by_node.hpp"
 #include "duckdb/planner/bound_query_node.hpp"
 #include "duckdb/planner/column_binding.hpp"
 #include "duckdb/planner/expression.hpp"
@@ -26,6 +30,8 @@
 #include "duckdb/planner/table_filter.hpp"
 
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -81,6 +87,39 @@ struct TcrExecJoinCondSpec {
     TcrExecJoinCondSpec() : comparison(ExpressionType::COMPARE_EQUAL) {}
 };
 
+// Per-aggregate extended metadata lowered from BoundAggregateExpression (ops 0..22).
+struct TcrExecExtendedAggSpec {
+    TqexGroupAggOpKind agg_op;
+    bool is_extended_op;
+    bool is_distinct;
+    bool is_first_any_value;
+    bool has_filter;
+    bool has_order_arg;
+    bool is_quantile;
+    bool order_col_is_non_binary_collation;
+    uint32_t order_col_idx;
+    double quantile_q;
+    bool quantile_desc;
+    TqexGroupAggExtSpec ext_spec;
+
+    TcrExecExtendedAggSpec()
+        : agg_op(TQEX_GAGG_OP_COUNT_STAR),
+          is_extended_op(false),
+          is_distinct(false),
+          is_first_any_value(false),
+          has_filter(false),
+          has_order_arg(false),
+          is_quantile(false),
+          order_col_is_non_binary_collation(false),
+          order_col_idx(std::numeric_limits<uint32_t>::max()),
+          quantile_q(0.5),
+          quantile_desc(false) {
+        std::memset(&ext_spec, 0, sizeof(ext_spec));
+        ext_spec.order_col_idx = std::numeric_limits<uint32_t>::max();
+        ext_spec.quantile_q = 0.5;
+    }
+};
+
 // Self-contained executable relational node cloned from DuckDB's post-optimizer LogicalOperator.
 struct TcrExecNode {
     TcrExecNodeKind kind;
@@ -114,6 +153,34 @@ struct TcrExecNode {
     vector<unique_ptr<Expression>> expressions;
     vector<unique_ptr<Expression>> groups;
     vector<idx_t> projection_map;
+
+    // Extended AGGREGATE / GROUPING SETS / ROLLUP / CUBE / GROUPING(...) payload
+    vector<GroupingSet> grouping_sets;
+    vector<unsafe_vector<idx_t>> grouping_functions;
+    bool has_extended_aggs;
+    bool has_agg_filters;
+    bool has_grouping_sets;
+    std::vector<TcrExecExtendedAggSpec> extended_agg_specs;
+
+    // WINDOW bounded frame & FILTER QUALIFY Top-K payload
+    WindowLoweringDesc window_lowering;
+    bool has_qualify_topk;
+    idx_t qualify_window_expr_idx;
+    idx_t qualify_filter_expr_idx;
+    TqexTcrWindowFunc qualify_func_kind;
+    int64_t qualify_k;
+    bool qualify_strict_lt;
+
+    // F13 scalar-subquery & two-stage GPU aggregation metadata
+    bool is_scalar_subquery_error_guard;
+    idx_t scalar_guard_first_agg_idx;
+    idx_t scalar_guard_count_agg_idx;
+    idx_t scalar_guard_output_expr_idx;
+    std::string scalar_guard_error_message;
+    bool has_scalar_subquery_rhs;
+    uint32_t scalar_subquery_child_idx;
+    bool is_two_stage_gpu_agg;
+    bool two_stage_has_compressed_materialization;
 
     // JOIN / DELIM_JOIN payload
     JoinType join_type;
@@ -149,6 +216,23 @@ struct TcrExecNode {
           groupings_index(0),
           window_index(0),
           cte_index(0),
+          has_extended_aggs(false),
+          has_agg_filters(false),
+          has_grouping_sets(false),
+          has_qualify_topk(false),
+          qualify_window_expr_idx(0),
+          qualify_filter_expr_idx(0),
+          qualify_func_kind(TQEX_WIN_ROW_NUMBER),
+          qualify_k(0),
+          qualify_strict_lt(false),
+          is_scalar_subquery_error_guard(false),
+          scalar_guard_first_agg_idx(0),
+          scalar_guard_count_agg_idx(0),
+          scalar_guard_output_expr_idx(0),
+          has_scalar_subquery_rhs(false),
+          scalar_subquery_child_idx(1u),
+          is_two_stage_gpu_agg(false),
+          two_stage_has_compressed_materialization(false),
           join_type(JoinType::INNER),
           delim_flipped(false),
           mark_index(0),

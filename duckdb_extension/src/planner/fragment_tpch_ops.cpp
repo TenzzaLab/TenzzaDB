@@ -7,7 +7,9 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/function/aggregate_function.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -19,6 +21,7 @@
 #include "duckdb/planner/operator/logical_cteref.hpp"
 #include "duckdb/planner/operator/logical_delim_get.hpp"
 #include "duckdb/planner/operator/logical_dummy_scan.hpp"
+#include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
 
 #include <cstring>
@@ -197,13 +200,85 @@ bool IsGroupsBoundary(WindowBoundary b) {
            b == WindowBoundary::EXPR_FOLLOWING_GROUPS;
 }
 
-bool IsBoundedOffsetBoundary(WindowBoundary b) {
-    return b == WindowBoundary::EXPR_PRECEDING_ROWS ||
-           b == WindowBoundary::EXPR_FOLLOWING_ROWS ||
-           b == WindowBoundary::EXPR_PRECEDING_RANGE ||
-           b == WindowBoundary::EXPR_FOLLOWING_RANGE ||
-           b == WindowBoundary::EXPR_PRECEDING_GROUPS ||
-           b == WindowBoundary::EXPR_FOLLOWING_GROUPS;
+bool IsRangeOffsetBoundary(WindowBoundary b) {
+    return b == WindowBoundary::EXPR_PRECEDING_RANGE ||
+           b == WindowBoundary::EXPR_FOLLOWING_RANGE;
+}
+
+// Extracts a strictly non-negative constant integral row offset for bounded ROWS frames.
+// Unwraps safe integer-to-integer casts (e.g., DuckDB's binder cast to BIGINT).
+// Fails closed on dynamic column/expression bounds, NULL, non-integral types, or negative offsets.
+bool TryExtractNonNegativeConstRowsOffset(const Expression &expr, int64_t &out_offset,
+                                          std::string &fail_reason_out) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        const auto &cast = expr.Cast<BoundCastExpression>();
+        if (!cast.try_cast && cast.child && expr.return_type.IsIntegral() &&
+            cast.child->return_type.IsIntegral()) {
+            return TryExtractNonNegativeConstRowsOffset(*cast.child, out_offset, fail_reason_out);
+        }
+        fail_reason_out = "non-integral or dynamic cast in bounded ROWS window frame offset";
+        return false;
+    }
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+        fail_reason_out = "dynamic/non-constant bounded ROWS window frame offset is unsupported";
+        return false;
+    }
+    const Value &val = expr.Cast<BoundConstantExpression>().value;
+    if (val.IsNull()) {
+        fail_reason_out = "NULL bounded ROWS window frame offset is unsupported";
+        return false;
+    }
+    int64_t parsed = 0;
+    switch (val.type().id()) {
+    case LogicalTypeId::TINYINT:
+        parsed = static_cast<int64_t>(val.GetValue<int8_t>());
+        break;
+    case LogicalTypeId::SMALLINT:
+        parsed = static_cast<int64_t>(val.GetValue<int16_t>());
+        break;
+    case LogicalTypeId::INTEGER:
+        parsed = static_cast<int64_t>(val.GetValue<int32_t>());
+        break;
+    case LogicalTypeId::BIGINT:
+        parsed = val.GetValue<int64_t>();
+        break;
+    case LogicalTypeId::UTINYINT:
+        parsed = static_cast<int64_t>(val.GetValue<uint8_t>());
+        break;
+    case LogicalTypeId::USMALLINT:
+        parsed = static_cast<int64_t>(val.GetValue<uint16_t>());
+        break;
+    case LogicalTypeId::UINTEGER:
+        parsed = static_cast<int64_t>(val.GetValue<uint32_t>());
+        break;
+    case LogicalTypeId::UBIGINT: {
+        const uint64_t u = val.GetValue<uint64_t>();
+        if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            fail_reason_out = "bounded ROWS window frame offset overflows int64";
+            return false;
+        }
+        parsed = static_cast<int64_t>(u);
+        break;
+    }
+    case LogicalTypeId::HUGEINT: {
+        const hugeint_t h = val.GetValue<hugeint_t>();
+        if (h < hugeint_t(0) || h > hugeint_t(std::numeric_limits<int64_t>::max())) {
+            fail_reason_out = "bounded ROWS window frame offset out of non-negative int64 range";
+            return false;
+        }
+        parsed = static_cast<int64_t>(h.lower);
+        break;
+    }
+    default:
+        fail_reason_out = "non-integer bounded ROWS window frame offset is unsupported";
+        return false;
+    }
+    if (parsed < 0) {
+        fail_reason_out = "negative bounded ROWS window frame offset is unsupported";
+        return false;
+    }
+    out_offset = parsed;
+    return true;
 }
 
 } // namespace
@@ -331,9 +406,28 @@ const char *WindowFrameKindToName(TqexTcrWindowFrameKind kind) {
         return "ROWS_UNBOUNDED_TO_CURRENT";
     case TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT:
         return "RANGE_UNBOUNDED_TO_CURRENT";
+    case TQEX_WIN_FRAME_ROWS_BOUNDED:
+        return "ROWS_BOUNDED";
     case TQEX_WIN_FRAME_UNSUPPORTED:
     default:
         return "UNSUPPORTED";
+    }
+}
+
+const char *WindowBoundKindToName(TqexTcrWindowBoundKind kind) {
+    switch (kind) {
+    case TQEX_WIN_BOUND_UNBOUNDED_PRECEDING:
+        return "UNBOUNDED_PRECEDING";
+    case TQEX_WIN_BOUND_PRECEDING:
+        return "PRECEDING";
+    case TQEX_WIN_BOUND_CURRENT_ROW:
+        return "CURRENT_ROW";
+    case TQEX_WIN_BOUND_FOLLOWING:
+        return "FOLLOWING";
+    case TQEX_WIN_BOUND_UNBOUNDED_FOLLOWING:
+        return "UNBOUNDED_FOLLOWING";
+    default:
+        return "UNKNOWN_BOUND";
     }
 }
 
@@ -370,8 +464,111 @@ bool HasNonBinaryVarcharCollationInExpr(const Expression &expr,
 // Window Frame & Function Classifiers
 // ============================================================================
 
+bool TryParseBoundedRowsFrame(const BoundWindowExpression &expr,
+                              TqexTcrWindowBoundedFrameSpec &out_bounds,
+                              std::string &fail_reason_out) {
+    std::memset(&out_bounds, 0, sizeof(out_bounds));
+    fail_reason_out.clear();
+
+    // Parse start bound (ROWS-compatible only; UNBOUNDED FOLLOWING cannot be a start bound).
+    switch (expr.start) {
+    case WindowBoundary::UNBOUNDED_PRECEDING:
+        if (expr.start_expr != nullptr) {
+            fail_reason_out = "unexpected start_expr on UNBOUNDED PRECEDING frame bound";
+            return false;
+        }
+        out_bounds.start_kind = static_cast<int32_t>(TQEX_WIN_BOUND_UNBOUNDED_PRECEDING);
+        out_bounds.start_offset = 0;
+        break;
+    case WindowBoundary::EXPR_PRECEDING_ROWS:
+        if (!expr.start_expr) {
+            fail_reason_out = "missing start_expr on ROWS PRECEDING frame bound";
+            return false;
+        }
+        out_bounds.start_kind = static_cast<int32_t>(TQEX_WIN_BOUND_PRECEDING);
+        if (!TryExtractNonNegativeConstRowsOffset(*expr.start_expr, out_bounds.start_offset,
+                                                  fail_reason_out)) {
+            return false;
+        }
+        break;
+    case WindowBoundary::CURRENT_ROW_ROWS:
+        if (expr.start_expr != nullptr) {
+            fail_reason_out = "unexpected start_expr on ROWS CURRENT ROW frame bound";
+            return false;
+        }
+        out_bounds.start_kind = static_cast<int32_t>(TQEX_WIN_BOUND_CURRENT_ROW);
+        out_bounds.start_offset = 0;
+        break;
+    case WindowBoundary::EXPR_FOLLOWING_ROWS:
+        if (!expr.start_expr) {
+            fail_reason_out = "missing start_expr on ROWS FOLLOWING frame bound";
+            return false;
+        }
+        out_bounds.start_kind = static_cast<int32_t>(TQEX_WIN_BOUND_FOLLOWING);
+        if (!TryExtractNonNegativeConstRowsOffset(*expr.start_expr, out_bounds.start_offset,
+                                                  fail_reason_out)) {
+            return false;
+        }
+        break;
+    default:
+        fail_reason_out = "unsupported start boundary in bounded ROWS window frame";
+        return false;
+    }
+
+    // Parse end bound (ROWS-compatible only; UNBOUNDED PRECEDING cannot be an end bound).
+    switch (expr.end) {
+    case WindowBoundary::EXPR_PRECEDING_ROWS:
+        if (!expr.end_expr) {
+            fail_reason_out = "missing end_expr on ROWS PRECEDING frame bound";
+            return false;
+        }
+        out_bounds.end_kind = static_cast<int32_t>(TQEX_WIN_BOUND_PRECEDING);
+        if (!TryExtractNonNegativeConstRowsOffset(*expr.end_expr, out_bounds.end_offset,
+                                                  fail_reason_out)) {
+            return false;
+        }
+        break;
+    case WindowBoundary::CURRENT_ROW_ROWS:
+        if (expr.end_expr != nullptr) {
+            fail_reason_out = "unexpected end_expr on ROWS CURRENT ROW frame bound";
+            return false;
+        }
+        out_bounds.end_kind = static_cast<int32_t>(TQEX_WIN_BOUND_CURRENT_ROW);
+        out_bounds.end_offset = 0;
+        break;
+    case WindowBoundary::EXPR_FOLLOWING_ROWS:
+        if (!expr.end_expr) {
+            fail_reason_out = "missing end_expr on ROWS FOLLOWING frame bound";
+            return false;
+        }
+        out_bounds.end_kind = static_cast<int32_t>(TQEX_WIN_BOUND_FOLLOWING);
+        if (!TryExtractNonNegativeConstRowsOffset(*expr.end_expr, out_bounds.end_offset,
+                                                  fail_reason_out)) {
+            return false;
+        }
+        break;
+    case WindowBoundary::UNBOUNDED_FOLLOWING:
+        if (expr.end_expr != nullptr) {
+            fail_reason_out = "unexpected end_expr on UNBOUNDED FOLLOWING frame bound";
+            return false;
+        }
+        out_bounds.end_kind = static_cast<int32_t>(TQEX_WIN_BOUND_UNBOUNDED_FOLLOWING);
+        out_bounds.end_offset = 0;
+        break;
+    default:
+        fail_reason_out = "unsupported end boundary in bounded ROWS window frame";
+        return false;
+    }
+
+    return true;
+}
+
 TqexTcrWindowFrameKind ClassifyWindowFrame(const BoundWindowExpression &expr,
+                                           TqexTcrWindowBoundedFrameSpec &out_bounds,
+                                           bool &out_has_bounded_frame,
                                            std::string &fail_reason_out) {
+    std::memset(&out_bounds, 0, sizeof(out_bounds));
+    out_has_bounded_frame = false;
     fail_reason_out.clear();
 
     if (expr.exclude_clause != WindowExcludeMode::NO_OTHER) {
@@ -398,22 +595,25 @@ TqexTcrWindowFrameKind ClassifyWindowFrame(const BoundWindowExpression &expr,
         fail_reason_out = "GROUPS window frame mode is unsupported on native GPU window engine";
         return TQEX_WIN_FRAME_UNSUPPORTED;
     }
-    if (expr.start_expr != nullptr || expr.end_expr != nullptr ||
-        IsBoundedOffsetBoundary(expr.start) || IsBoundedOffsetBoundary(expr.end)) {
-        fail_reason_out = "bounded PRECEDING/FOLLOWING window frame offsets are unsupported";
+    if (IsRangeOffsetBoundary(expr.start) || IsRangeOffsetBoundary(expr.end)) {
+        fail_reason_out =
+            "bounded RANGE PRECEDING/FOLLOWING window frame offsets are unsupported on native GPU window engine";
         return TQEX_WIN_FRAME_UNSUPPORTED;
     }
 
     if (expr.start == WindowBoundary::UNBOUNDED_PRECEDING &&
-        expr.end == WindowBoundary::UNBOUNDED_FOLLOWING) {
+        expr.end == WindowBoundary::UNBOUNDED_FOLLOWING &&
+        expr.start_expr == nullptr && expr.end_expr == nullptr) {
         return TQEX_WIN_FRAME_FULL_PARTITION;
     }
     if (expr.start == WindowBoundary::UNBOUNDED_PRECEDING &&
-        expr.end == WindowBoundary::CURRENT_ROW_ROWS) {
+        expr.end == WindowBoundary::CURRENT_ROW_ROWS &&
+        expr.start_expr == nullptr && expr.end_expr == nullptr) {
         return TQEX_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT;
     }
     if (expr.start == WindowBoundary::UNBOUNDED_PRECEDING &&
-        expr.end == WindowBoundary::CURRENT_ROW_RANGE) {
+        expr.end == WindowBoundary::CURRENT_ROW_RANGE &&
+        expr.start_expr == nullptr && expr.end_expr == nullptr) {
         // Without an ORDER BY clause, SQL RANGE UNBOUNDED PRECEDING TO CURRENT ROW
         // treats all rows within the partition as peers (equivalent to FULL_PARTITION).
         if (expr.orders.empty()) {
@@ -422,8 +622,27 @@ TqexTcrWindowFrameKind ClassifyWindowFrame(const BoundWindowExpression &expr,
         return TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT;
     }
 
-    fail_reason_out = "unsupported window frame boundary combination";
+    if (expr.start == WindowBoundary::CURRENT_ROW_RANGE ||
+        expr.end == WindowBoundary::CURRENT_ROW_RANGE) {
+        fail_reason_out = "unsupported RANGE window frame boundary combination";
+        return TQEX_WIN_FRAME_UNSUPPORTED;
+    }
+
+    if (TryParseBoundedRowsFrame(expr, out_bounds, fail_reason_out)) {
+        out_has_bounded_frame = true;
+        return TQEX_WIN_FRAME_ROWS_BOUNDED;
+    }
+    if (fail_reason_out.empty()) {
+        fail_reason_out = "unsupported window frame boundary combination";
+    }
     return TQEX_WIN_FRAME_UNSUPPORTED;
+}
+
+TqexTcrWindowFrameKind ClassifyWindowFrame(const BoundWindowExpression &expr,
+                                           std::string &fail_reason_out) {
+    TqexTcrWindowBoundedFrameSpec ignored_bounds;
+    bool ignored_has_bounded = false;
+    return ClassifyWindowFrame(expr, ignored_bounds, ignored_has_bounded, fail_reason_out);
 }
 
 bool TryMapWindowFunctionKind(const BoundWindowExpression &expr,
@@ -445,6 +664,12 @@ bool TryMapWindowFunctionKind(const BoundWindowExpression &expr,
         return true;
     case ExpressionType::WINDOW_LEAD:
         out_func = TQEX_WIN_LEAD;
+        return true;
+    case ExpressionType::WINDOW_FIRST_VALUE:
+        out_func = TQEX_WIN_FIRST_VALUE;
+        return true;
+    case ExpressionType::WINDOW_LAST_VALUE:
+        out_func = TQEX_WIN_LAST_VALUE;
         return true;
     case ExpressionType::WINDOW_AGGREGATE: {
         if (!expr.aggregate) {
@@ -486,6 +711,99 @@ bool TryMapWindowFunctionKind(const BoundWindowExpression &expr,
         fail_reason_out = "unsupported window function expression type";
         return false;
     }
+}
+
+bool TryMatchWindowQualifyTopK(const LogicalFilter &filter,
+                               WindowQualifyTopKMatch &out_match) {
+    out_match = WindowQualifyTopKMatch();
+    if (filter.children.size() != 1u || !filter.children[0] ||
+        filter.children[0]->type != LogicalOperatorType::LOGICAL_WINDOW) {
+        return false;
+    }
+    const auto &win = filter.children[0]->Cast<LogicalWindow>();
+    if (win.expressions.empty()) {
+        return false;
+    }
+
+    for (size_t fi = 0; fi < filter.expressions.size(); ++fi) {
+        if (!filter.expressions[fi] ||
+            filter.expressions[fi]->GetExpressionClass() != ExpressionClass::BOUND_COMPARISON) {
+            continue;
+        }
+        const auto &cmp = filter.expressions[fi]->Cast<BoundComparisonExpression>();
+        if (!cmp.left || !cmp.right) {
+            continue;
+        }
+        const Expression *col_side = nullptr;
+        const Expression *const_side = nullptr;
+        ExpressionType normalized_cmp = cmp.type;
+        if (cmp.left->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+            col_side = cmp.left.get();
+            const_side = cmp.right.get();
+        } else if (cmp.right->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+            col_side = cmp.right.get();
+            const_side = cmp.left.get();
+            if (normalized_cmp == ExpressionType::COMPARE_GREATERTHANOREQUALTO) {
+                normalized_cmp = ExpressionType::COMPARE_LESSTHANOREQUALTO;
+            } else if (normalized_cmp == ExpressionType::COMPARE_GREATERTHAN) {
+                normalized_cmp = ExpressionType::COMPARE_LESSTHAN;
+            } else if (normalized_cmp != ExpressionType::COMPARE_EQUAL) {
+                continue;
+            }
+        } else {
+            continue;
+        }
+
+        if (normalized_cmp != ExpressionType::COMPARE_LESSTHANOREQUALTO &&
+            normalized_cmp != ExpressionType::COMPARE_LESSTHAN &&
+            normalized_cmp != ExpressionType::COMPARE_EQUAL) {
+            continue;
+        }
+
+        const auto &colref = col_side->Cast<BoundColumnRefExpression>();
+        if (colref.binding.table_index != win.window_index ||
+            colref.binding.column_index >= win.expressions.size()) {
+            continue;
+        }
+        const idx_t widx = colref.binding.column_index;
+        if (!win.expressions[widx] ||
+            win.expressions[widx]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
+            continue;
+        }
+        const auto &wexpr = win.expressions[widx]->Cast<BoundWindowExpression>();
+        TqexTcrWindowFunc func_kind = TQEX_WIN_ROW_NUMBER;
+        std::string ignored_fail;
+        if (!TryMapWindowFunctionKind(wexpr, func_kind, ignored_fail)) {
+            continue;
+        }
+        if (func_kind != TQEX_WIN_ROW_NUMBER && func_kind != TQEX_WIN_RANK &&
+            func_kind != TQEX_WIN_DENSE_RANK) {
+            continue;
+        }
+        if (ClassifyWindowFrame(wexpr, ignored_fail) == TQEX_WIN_FRAME_UNSUPPORTED) {
+            continue;
+        }
+        int64_t k_val = 0;
+        if (!TryExtractNonNegativeConstRowsOffset(*const_side, k_val, ignored_fail)) {
+            continue;
+        }
+        if (normalized_cmp == ExpressionType::COMPARE_EQUAL && k_val != 1) {
+            continue;
+        }
+        if (k_val <= 0) {
+            continue;
+        }
+
+        out_match.matched = true;
+        out_match.window_op = &win;
+        out_match.window_expr_idx = widx;
+        out_match.filter_expr_idx = static_cast<idx_t>(fi);
+        out_match.func_kind = func_kind;
+        out_match.qualify_k = k_val;
+        out_match.strict_lt = (normalized_cmp == ExpressionType::COMPARE_LESSTHAN);
+        return true;
+    }
+    return false;
 }
 
 bool TryMapSetOpKind(LogicalOperatorType op_type, bool setop_all,
@@ -1088,6 +1406,8 @@ bool LowerWindowOperator(const LogicalWindow &op, ExtendedAnalyticalOpDesc &out_
 
     out_desc.window.window_specs.reserve(op.expressions.size());
     out_desc.window.frame_kinds.reserve(op.expressions.size());
+    out_desc.window.bounded_frame_specs.reserve(op.expressions.size());
+    out_desc.window.has_bounded_frames.reserve(op.expressions.size());
     out_desc.window.all_frames_supported = true;
 
     for (size_t i = 0; i < op.expressions.size(); ++i) {
@@ -1107,6 +1427,8 @@ bool LowerWindowOperator(const LogicalWindow &op, ExtendedAnalyticalOpDesc &out_
         const auto &wexpr = op.expressions[i]->Cast<BoundWindowExpression>();
         TqexTcrWindowSpec spec;
         std::memset(&spec, 0, sizeof(spec));
+        TqexTcrWindowBoundedFrameSpec bounded_spec;
+        std::memset(&bounded_spec, 0, sizeof(bounded_spec));
         spec.has_exclude_clause =
             (wexpr.exclude_clause != WindowExcludeMode::NO_OTHER) ? 1u : 0u;
         spec.ignore_nulls = wexpr.ignore_nulls ? 1u : 0u;
@@ -1138,6 +1460,8 @@ bool LowerWindowOperator(const LogicalWindow &op, ExtendedAnalyticalOpDesc &out_
             spec.frame_kind = static_cast<int32_t>(TQEX_WIN_FRAME_UNSUPPORTED);
             out_desc.window.window_specs.push_back(spec);
             out_desc.window.frame_kinds.push_back(TQEX_WIN_FRAME_UNSUPPORTED);
+            out_desc.window.bounded_frame_specs.push_back(bounded_spec);
+            out_desc.window.has_bounded_frames.push_back(0u);
             out_desc.ok = false;
             out_desc.requires_binary_collation = true;
             out_desc.window.collation_is_non_binary = true;
@@ -1152,14 +1476,19 @@ bool LowerWindowOperator(const LogicalWindow &op, ExtendedAnalyticalOpDesc &out_
             return true;
         }
 
-        // 2. Explicit frame & clause classification (fail closed on GROUPS, bounded, EXCLUDE,
+        // 2. Explicit frame & clause classification (admits constant bounded ROWS frames;
+        //    fails closed on GROUPS, bounded RANGE, dynamic/negative ROWS offsets, EXCLUDE,
         //    IGNORE NULLS, FILTER, DISTINCT, arg_orders).
         std::string frame_fail;
-        const TqexTcrWindowFrameKind frame_kind = ClassifyWindowFrame(wexpr, frame_fail);
+        bool has_bounded = false;
+        const TqexTcrWindowFrameKind frame_kind =
+            ClassifyWindowFrame(wexpr, bounded_spec, has_bounded, frame_fail);
         spec.frame_kind = static_cast<int32_t>(frame_kind);
         if (frame_kind == TQEX_WIN_FRAME_UNSUPPORTED) {
             out_desc.window.window_specs.push_back(spec);
             out_desc.window.frame_kinds.push_back(TQEX_WIN_FRAME_UNSUPPORTED);
+            out_desc.window.bounded_frame_specs.push_back(bounded_spec);
+            out_desc.window.has_bounded_frames.push_back(0u);
             out_desc.ok = false;
             out_desc.window.all_frames_supported = false;
             out_desc.window.tcr_ra_status =
@@ -1177,6 +1506,8 @@ bool LowerWindowOperator(const LogicalWindow &op, ExtendedAnalyticalOpDesc &out_
         if (!TryMapWindowFunctionKind(wexpr, func_kind, func_fail)) {
             out_desc.window.window_specs.push_back(spec);
             out_desc.window.frame_kinds.push_back(frame_kind);
+            out_desc.window.bounded_frame_specs.push_back(bounded_spec);
+            out_desc.window.has_bounded_frames.push_back(has_bounded ? 1u : 0u);
             out_desc.ok = false;
             out_desc.window.all_frames_supported = false;
             out_desc.window.tcr_ra_status =
@@ -1257,6 +1588,17 @@ bool LowerWindowOperator(const LogicalWindow &op, ExtendedAnalyticalOpDesc &out_
 
         out_desc.window.window_specs.push_back(spec);
         out_desc.window.frame_kinds.push_back(frame_kind);
+        out_desc.window.bounded_frame_specs.push_back(bounded_spec);
+        out_desc.window.has_bounded_frames.push_back(has_bounded ? 1u : 0u);
+        if (has_bounded && !out_desc.window.has_bounded_frame) {
+            out_desc.window.has_bounded_frame = true;
+            out_desc.window.start_kind =
+                static_cast<TqexTcrWindowBoundKind>(bounded_spec.start_kind);
+            out_desc.window.end_kind =
+                static_cast<TqexTcrWindowBoundKind>(bounded_spec.end_kind);
+            out_desc.window.start_offset = bounded_spec.start_offset;
+            out_desc.window.end_offset = bounded_spec.end_offset;
+        }
     }
 
     out_desc.ok = true;

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Native zero-LibTorch TCR Composable Relational Algebra:
-//   - TcrWindow (12 window functions x 3 framing modes + fail-closed checks)
+//   - TcrWindow (14 window functions x 3 non-bounded framing modes + fail-closed checks)
 //   - TcrSetOps (UNION/INTERSECT/EXCEPT [ALL], multi-column mixed types)
 //   - Composable filter/projection stage (E3 bytecode VM + select_nonzero)
 // Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe) via hip* & tqex_tcr_prim::*.
@@ -12,6 +12,7 @@
 #include "tcr/tcr_table.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -691,8 +692,8 @@ __global__ void EvalLagLeadWindowKernel(bool is_lead, int64_t offset, uint8_t ha
         const bool forward = (offset >= 0LL) ? is_lead : !is_lead;
         const uint64_t mag = (offset >= 0LL)
                                  ? static_cast<uint64_t>(offset)
-                                 : ((offset == std::numeric_limits<int64_t>::min())
-                                        ? (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) + 1ULL)
+                                 : ((offset == INT64_MIN)
+                                        ? (static_cast<uint64_t>(INT64_MAX) + 1ULL)
                                         : static_cast<uint64_t>(-offset));
         const bool in_bounds = forward ? (mag < p_end - s) : (mag <= s - p_start);
         if (in_bounds) {
@@ -1012,15 +1013,18 @@ extern "C" int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
 
     // 1. Mandatory fail-closed checks FIRST.
     if (spec->collation_is_non_binary != 0u) return TQEX_TCR_RA_ERR_NON_BINARY_COLLATION;
-    if (spec->frame_kind == TQEX_WIN_FRAME_UNSUPPORTED ||
-        spec->frame_kind < TQEX_WIN_FRAME_FULL_PARTITION ||
-        spec->frame_kind > TQEX_WIN_FRAME_UNSUPPORTED ||
+    if (spec->frame_kind < TQEX_WIN_FRAME_FULL_PARTITION ||
+        spec->frame_kind >= TQEX_WIN_FRAME_UNSUPPORTED ||
         spec->has_exclude_clause != 0u || spec->ignore_nulls != 0u ||
         spec->has_filter_clause != 0u) {
         return TQEX_TCR_RA_ERR_UNSUPPORTED_FRAME;
     }
 
     const int32_t fn = spec->func_kind;
+    if (fn == TQEX_WIN_FIRST_VALUE || fn == TQEX_WIN_LAST_VALUE ||
+        ((fn == TQEX_WIN_MIN || fn == TQEX_WIN_MAX) && dst_out->dtype == TQEX_TCR_VARCHAR)) {
+        return tqex_tcr_window_eval_bounded_v1(input_table, spec, nullptr, dst_out, device_id);
+    }
     if (fn < TQEX_WIN_ROW_NUMBER || fn > TQEX_WIN_COUNT_STAR) return TQEX_TCR_RA_ERR_UNSUPPORTED_OP;
     if (spec->num_partition_keys > TQEX_TCR_RA_MAX_KEYS ||
         spec->num_order_keys > TQEX_TCR_RA_MAX_KEYS) return TQEX_TCR_RA_ERR_INVALID_ARG;

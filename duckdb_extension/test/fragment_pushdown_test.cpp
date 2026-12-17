@@ -10,6 +10,7 @@
 #include "duckdb/common/enums/join_type.hpp"
 #include "duckdb/execution/column_binding_resolver.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
@@ -17,14 +18,20 @@
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/logical_operator.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_any_join.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
+#include "duckdb/planner/operator/logical_cross_product.hpp"
 #include "duckdb/planner/operator/logical_dummy_scan.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/planner.hpp"
 
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
@@ -847,6 +854,495 @@ void TestCompatibilityBridgeDetection() {
     std::cout << "[PASS] Compatibility bridge detection (STAGE_GRAPH_BRIDGE)" << std::endl;
 }
 
+// ============================================================================
+// Helpers for Extended Planner Admission Unit Tests
+// ============================================================================
+
+const duckdb::LogicalOperator *FindFirstLogicalOp(const duckdb::LogicalOperator *op,
+                                                  duckdb::LogicalOperatorType target) {
+    if (!op) {
+        return nullptr;
+    }
+    if (op->type == target) {
+        return op;
+    }
+    for (size_t i = 0; i < op->children.size(); ++i) {
+        const duckdb::LogicalOperator *found = FindFirstLogicalOp(op->children[i].get(), target);
+        if (found) {
+            return found;
+        }
+    }
+    return nullptr;
+}
+
+void SeedExtendedAggTable(duckdb::Connection &con) {
+    auto res = con.Query(
+        "CREATE TABLE t_ext_agg ("
+        "  id INTEGER, grp INTEGER, val BIGINT, flag BOOLEAN, mask INTEGER,"
+        "  label VARCHAR, label_nc VARCHAR COLLATE NOCASE);"
+        "INSERT INTO t_ext_agg VALUES"
+        "  (1, 10, 100, TRUE, 7, 'a', 'A'),"
+        "  (2, 10, 200, FALSE, 3, 'b', 'B'),"
+        "  (3, 20, 300, TRUE, 5, 'c', 'C'),"
+        "  (4, 20, 300, TRUE, 6, 'd', 'D'),"
+        "  (5, 30, 500, FALSE, 1, 'e', 'E');");
+    CHECK_TRUE(!res->HasError(),
+               "seed t_ext_agg: " + (res->HasError() ? res->GetError() : std::string("ok")));
+}
+
+// ============================================================================
+// Test 6: Extended Aggregates Admission & Fail-Closed List Quantiles
+// ============================================================================
+
+void TestExtendedAggregatesAndFailClosedQuantile() {
+    using namespace duckdb;
+    using namespace duckdb::tqex;
+
+    DBConfig cfg;
+    cfg.options.maximum_threads = 2;
+    DuckDB db(nullptr, &cfg);
+    Connection con(db);
+    SeedExtendedAggTable(con);
+
+    struct ExtAggCase {
+        const char *sql;
+        TqexGroupAggOpKind expected_op;
+        bool expect_order_arg;
+        bool expect_quantile;
+        double expected_q;
+        bool expected_desc;
+        const char *label;
+    };
+    const ExtAggCase ok_cases[] = {
+        {"SELECT grp, arg_min(label, val) FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_ARG_MIN, true, false, 0.5, false, "arg_min"},
+        {"SELECT grp, argmin(label, val) FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_ARG_MIN, true, false, 0.5, false, "argmin"},
+        {"SELECT grp, min_by(label, val) FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_ARG_MIN, true, false, 0.5, false, "min_by"},
+        {"SELECT grp, arg_max(label, val) FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_ARG_MAX, true, false, 0.5, false, "arg_max"},
+        {"SELECT grp, argmax(label, val) FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_ARG_MAX, true, false, 0.5, false, "argmax"},
+        {"SELECT grp, max_by(label, val) FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_ARG_MAX, true, false, 0.5, false, "max_by"},
+        {"SELECT grp, bool_and(flag) FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_BOOL_AND, false, false, 0.5, false, "bool_and"},
+        {"SELECT grp, bool_or(flag) FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_BOOL_OR, false, false, 0.5, false, "bool_or"},
+        {"SELECT grp, bit_and(mask) FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_BIT_AND, false, false, 0.5, false, "bit_and"},
+        {"SELECT grp, bit_or(mask) FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_BIT_OR, false, false, 0.5, false, "bit_or"},
+        {"SELECT grp, bit_xor(mask) FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_BIT_XOR, false, false, 0.5, false, "bit_xor"},
+        {"SELECT grp, sum(DISTINCT val) FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_SUM_DISTINCT, false, false, 0.5, false, "sum_distinct"},
+        {"SELECT grp, avg(DISTINCT val) FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_AVG_DISTINCT, false, false, 0.5, false, "avg_distinct"},
+        {"SELECT grp, quantile_cont(val, 0.9) FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_QUANTILE_CONT, false, true, 0.9, false, "quantile_cont"},
+        {"SELECT grp, quantile_disc(val, 0.25) FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_QUANTILE_DISC, false, true, 0.25, false, "quantile_disc"},
+        {"SELECT grp, median(val) FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_QUANTILE_CONT, false, true, 0.5, false, "median"},
+        {"SELECT grp, PERCENTILE_CONT(0.75) WITHIN GROUP (ORDER BY val DESC) "
+         "FROM t_ext_agg GROUP BY grp",
+         TQEX_GAGG_OP_QUANTILE_CONT, false, true, 0.75, true, "percentile_cont_desc"},
+    };
+
+    for (size_t i = 0; i < sizeof(ok_cases) / sizeof(ok_cases[0]); ++i) {
+        con.BeginTransaction();
+        unique_ptr<LogicalOperator> plan = PlanOptimized(con, ok_cases[i].sql, true);
+        const LogicalOperator *agg_op =
+            FindFirstLogicalOp(plan.get(), LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+        CHECK_TRUE(agg_op != nullptr,
+                   std::string("found LOGICAL_AGGREGATE for ") + ok_cases[i].label);
+        if (agg_op) {
+            ExtendedAggregateLoweringDesc desc;
+            CHECK_TRUE(LowerExtendedAggregateOperator(agg_op->Cast<LogicalAggregate>(), desc) &&
+                           desc.ok && desc.has_extended_agg && desc.aggs.size() == 1u &&
+                           desc.aggs[0].agg_op == ok_cases[i].expected_op &&
+                           desc.aggs[0].has_order_arg == ok_cases[i].expect_order_arg &&
+                           desc.aggs[0].is_quantile == ok_cases[i].expect_quantile,
+                       std::string("extended agg lowered cleanly: ") + ok_cases[i].label + " (" +
+                           desc.fail_reason + ")");
+            if (ok_cases[i].expect_quantile && !desc.aggs.empty()) {
+                CHECK_TRUE(std::fabs(desc.aggs[0].quantile_q - ok_cases[i].expected_q) < 1e-9 &&
+                               desc.aggs[0].quantile_desc == ok_cases[i].expected_desc &&
+                               std::fabs(desc.aggs[0].ext_spec.quantile_q -
+                                         ok_cases[i].expected_q) < 1e-9 &&
+                               (desc.aggs[0].ext_spec.quantile_desc != 0u) ==
+                                   ok_cases[i].expected_desc,
+                           std::string("scalar quantile params extracted accurately for ") +
+                               ok_cases[i].label);
+            }
+        }
+        TqexSupportDecision gdec;
+        unique_ptr<FragmentNode> graph = FragmentPushdown::BuildFragmentGraph(*plan, gdec);
+        CHECK_TRUE(graph != nullptr && gdec.supported,
+                   std::string("BuildFragmentGraph admitted extended agg: ") + ok_cases[i].label);
+        con.Rollback();
+    }
+
+    // Fail-closed negative cases: list-returning quantiles, 3-arg arg_min, non-binary collation.
+    const char *fail_sqls[] = {
+        "SELECT quantile(val, [0.25, 0.75]) FROM t_ext_agg",
+        "SELECT quantile_cont(val, [0.1, 0.9]) FROM t_ext_agg",
+        "SELECT quantile_disc(val, [0.25, 0.75]) FROM t_ext_agg",
+        "SELECT arg_min(label, val, 2) FROM t_ext_agg",
+        "SELECT arg_min(val, label_nc) FROM t_ext_agg",
+    };
+    for (size_t i = 0; i < sizeof(fail_sqls) / sizeof(fail_sqls[0]); ++i) {
+        con.BeginTransaction();
+        unique_ptr<LogicalOperator> plan = PlanOptimized(con, fail_sqls[i], true);
+        const LogicalOperator *agg_op =
+            FindFirstLogicalOp(plan.get(), LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+        CHECK_TRUE(agg_op != nullptr,
+                   std::string("found LOGICAL_AGGREGATE for fail-closed case ") +
+                       std::to_string(i));
+        if (agg_op) {
+            ExtendedAggregateLoweringDesc desc;
+            CHECK_TRUE(!LowerExtendedAggregateOperator(agg_op->Cast<LogicalAggregate>(), desc) &&
+                           !desc.ok && desc.support_code == TqexSupportCode::UNSUPPORTED_EXPRESSION,
+                       std::string("LowerExtendedAggregateOperator failed closed for ") +
+                           fail_sqls[i]);
+        }
+        TqexSupportDecision gdec;
+        unique_ptr<FragmentNode> graph = FragmentPushdown::BuildFragmentGraph(*plan, gdec);
+        CHECK_TRUE(graph == nullptr && !gdec.supported &&
+                       gdec.code == TqexSupportCode::UNSUPPORTED_EXPRESSION,
+                   std::string("BuildFragmentGraph failed closed for ") + fail_sqls[i]);
+        con.Rollback();
+    }
+
+    std::cout << "[PASS] Extended aggregates admission & fail-closed list quantile" << std::endl;
+}
+
+// ============================================================================
+// Test 7: GROUPING SETS / ROLLUP / CUBE / GROUPING(...) & agg FILTER Admission
+// ============================================================================
+
+void TestGroupingSetsAndAggFilterAdmission() {
+    using namespace duckdb;
+    using namespace duckdb::tqex;
+
+    DBConfig cfg;
+    cfg.options.maximum_threads = 2;
+    DuckDB db(nullptr, &cfg);
+    Connection con(db);
+    SeedExtendedAggTable(con);
+
+    // 7a. GROUPING SETS with GROUPING(grp, label)
+    con.BeginTransaction();
+    {
+        unique_ptr<LogicalOperator> plan = PlanOptimized(
+            con,
+            "SELECT grp, label, GROUPING(grp, label), SUM(val), COUNT(*) "
+            "FROM t_ext_agg GROUP BY GROUPING SETS ((grp, label), (grp), ())",
+            true);
+        const LogicalOperator *agg_op =
+            FindFirstLogicalOp(plan.get(), LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+        CHECK_TRUE(agg_op != nullptr, "found LOGICAL_AGGREGATE for GROUPING SETS");
+        if (agg_op) {
+            ExtendedAggregateLoweringDesc desc;
+            CHECK_TRUE(LowerExtendedAggregateOperator(agg_op->Cast<LogicalAggregate>(), desc) &&
+                           desc.ok && desc.has_grouping_sets && desc.grouping_sets.size() == 3u &&
+                           desc.num_grouping_functions == 1u,
+                       "GROUPING SETS lowered cleanly with 3 sets and 1 GROUPING() function");
+            if (desc.ok && desc.grouping_sets.size() == 3u) {
+                std::set<int64_t> observed_masks;
+                bool saw_empty = false;
+                for (size_t s = 0; s < desc.grouping_sets.size(); ++s) {
+                    if (desc.grouping_sets[s].is_empty_set) {
+                        saw_empty = true;
+                    }
+                    CHECK_TRUE(desc.grouping_sets[s].grouping_function_values.size() == 1u,
+                               "each grouping set carries computed GROUPING() value");
+                    if (!desc.grouping_sets[s].grouping_function_values.empty()) {
+                        observed_masks.insert(desc.grouping_sets[s].grouping_function_values[0]);
+                    }
+                }
+                CHECK_TRUE(saw_empty && observed_masks.count(0) == 1u &&
+                               observed_masks.count(1) == 1u && observed_masks.count(3) == 1u,
+                           "GROUPING(grp, label) masks match {0, 1, 3} with grand-total () set");
+            }
+        }
+        TqexSupportDecision gdec;
+        unique_ptr<FragmentNode> graph = FragmentPushdown::BuildFragmentGraph(*plan, gdec);
+        CHECK_TRUE(graph != nullptr && gdec.supported,
+                   "BuildFragmentGraph admitted GROUPING SETS + GROUPING(...)");
+    }
+    con.Rollback();
+
+    // 7b. ROLLUP & CUBE
+    const char *rollup_cube_sqls[2] = {
+        "SELECT grp, label, GROUPING(grp), GROUPING(label), SUM(val) "
+        "FROM t_ext_agg GROUP BY ROLLUP(grp, label)",
+        "SELECT grp, label, GROUPING(grp, label), COUNT(*), SUM(val) "
+        "FROM t_ext_agg GROUP BY CUBE(grp, label)",
+    };
+    const size_t expected_set_counts[2] = {3u, 4u};
+    for (int i = 0; i < 2; ++i) {
+        con.BeginTransaction();
+        unique_ptr<LogicalOperator> plan = PlanOptimized(con, rollup_cube_sqls[i], true);
+        const LogicalOperator *agg_op =
+            FindFirstLogicalOp(plan.get(), LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+        CHECK_TRUE(agg_op != nullptr, "found LOGICAL_AGGREGATE for ROLLUP/CUBE");
+        if (agg_op) {
+            ExtendedAggregateLoweringDesc desc;
+            CHECK_TRUE(LowerExtendedAggregateOperator(agg_op->Cast<LogicalAggregate>(), desc) &&
+                           desc.ok && desc.has_grouping_sets &&
+                           desc.grouping_sets.size() == expected_set_counts[i],
+                       "ROLLUP/CUBE lowered with exact grouping set count");
+        }
+        TqexSupportDecision gdec;
+        unique_ptr<FragmentNode> graph = FragmentPushdown::BuildFragmentGraph(*plan, gdec);
+        CHECK_TRUE(graph != nullptr && gdec.supported,
+                   "BuildFragmentGraph admitted ROLLUP/CUBE");
+        con.Rollback();
+    }
+
+    // 7c. Universal agg FILTER (WHERE ...) across standard and extended aggregates
+    con.BeginTransaction();
+    {
+        unique_ptr<LogicalOperator> plan = PlanOptimized(
+            con,
+            "SELECT grp, "
+            "  COUNT(*) FILTER (WHERE id > 1), "
+            "  SUM(val) FILTER (WHERE flag), "
+            "  AVG(DISTINCT val) FILTER (WHERE mask > 0), "
+            "  ARG_MAX(label, val) FILTER (WHERE id >= 2), "
+            "  MEDIAN(val) FILTER (WHERE val >= 100) "
+            "FROM t_ext_agg GROUP BY grp",
+            true);
+        const LogicalOperator *agg_op =
+            FindFirstLogicalOp(plan.get(), LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+        CHECK_TRUE(agg_op != nullptr, "found LOGICAL_AGGREGATE for universal agg FILTER");
+        if (agg_op) {
+            ExtendedAggregateLoweringDesc desc;
+            CHECK_TRUE(LowerExtendedAggregateOperator(agg_op->Cast<LogicalAggregate>(), desc) &&
+                           desc.ok && desc.has_agg_filter && desc.has_extended_agg &&
+                           desc.aggs.size() == 5u,
+                       "universal agg FILTER lowered across 5 standard+extended aggregates (" +
+                           desc.fail_reason + ")");
+            for (size_t a = 0; a < desc.aggs.size(); ++a) {
+                CHECK_TRUE(desc.aggs[a].has_filter && desc.aggs[a].filter_program.ok,
+                           "per-aggregate FILTER lowered cleanly for agg index " +
+                               std::to_string(a));
+            }
+        }
+        TqexSupportDecision gdec;
+        unique_ptr<FragmentNode> graph = FragmentPushdown::BuildFragmentGraph(*plan, gdec);
+        CHECK_TRUE(graph != nullptr && gdec.supported,
+                   "BuildFragmentGraph admitted universal agg FILTER");
+    }
+    con.Rollback();
+
+    // 7d. Non-binary collation inside agg FILTER must fail closed.
+    con.BeginTransaction();
+    {
+        unique_ptr<LogicalOperator> bad_plan = PlanOptimized(
+            con, "SELECT SUM(val) FILTER (WHERE label_nc = 'Alpha') FROM t_ext_agg", true);
+        TqexSupportDecision gdec;
+        unique_ptr<FragmentNode> graph = FragmentPushdown::BuildFragmentGraph(*bad_plan, gdec);
+        CHECK_TRUE(graph == nullptr && !gdec.supported &&
+                       gdec.code == TqexSupportCode::UNSUPPORTED_EXPRESSION,
+                   "BuildFragmentGraph failed closed on non-binary collation in agg FILTER");
+    }
+    con.Rollback();
+
+    std::cout << "[PASS] GROUPING SETS / ROLLUP / CUBE / GROUPING(...) & universal agg FILTER"
+              << std::endl;
+}
+
+// ============================================================================
+// Test 8: F13 Scalar-Subquery RHS Recognition & Two-Stage GPU Agg Handoff
+// ============================================================================
+
+void TestScalarSubqueryRhsAndTwoStageAgg() {
+    using namespace duckdb;
+    using namespace duckdb::tqex;
+
+    DBConfig cfg;
+    cfg.options.maximum_threads = 2;
+    DuckDB db(nullptr, &cfg);
+    Connection con(db);
+    SeedStandardTables(con);
+
+    // 8a. Post-optimizer scalar-subquery RHS with CASE WHEN count_star > 1 THEN error(...) ELSE first(...)
+    con.BeginTransaction();
+    {
+        unique_ptr<LogicalOperator> plan = PlanOptimized(
+            con,
+            "SELECT id FROM t_metrics WHERE val > (SELECT weight FROM t_dims WHERE id = 1)",
+            true);
+        const LogicalOperator *join_op =
+            FindFirstLogicalOp(plan.get(), LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+        if (!join_op) {
+            join_op = FindFirstLogicalOp(plan.get(), LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
+        }
+        CHECK_TRUE(join_op != nullptr, "found join for scalar-subquery WHERE comparison");
+        if (join_op) {
+            ScalarSubqueryJoinRhsDesc sq_desc;
+            CHECK_TRUE(MatchScalarSubqueryJoinRhs(*join_op, sq_desc) && sq_desc.matched &&
+                           sq_desc.kind == ScalarSubqueryRhsKind::FIRST_WITH_ERROR_GUARD &&
+                           sq_desc.error_guard.matched &&
+                           sq_desc.scalar_aggregate != nullptr &&
+                           sq_desc.error_guard.error_message.find(
+                               "More than one row returned by a subquery") != std::string::npos,
+                       "MatchScalarSubqueryJoinRhs recognized post-optimizer FIRST_WITH_ERROR_GUARD");
+        }
+        TqexSupportDecision gdec;
+        unique_ptr<FragmentNode> graph = FragmentPushdown::BuildFragmentGraph(*plan, gdec);
+        CHECK_TRUE(graph != nullptr && gdec.supported,
+                   "BuildFragmentGraph admitted scalar-subquery error-guard plan");
+    }
+    con.Rollback();
+
+    // 8b. Scalar subquery in SELECT list (CROSS_PRODUCT + FIRST_WITH_ERROR_GUARD)
+    con.BeginTransaction();
+    {
+        unique_ptr<LogicalOperator> plan = PlanOptimized(
+            con, "SELECT id, (SELECT weight FROM t_dims WHERE id = 1) AS w FROM t_metrics", true);
+        const LogicalOperator *cp_op =
+            FindFirstLogicalOp(plan.get(), LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
+        CHECK_TRUE(cp_op != nullptr, "found LOGICAL_CROSS_PRODUCT for scalar SELECT subquery");
+        if (cp_op) {
+            ScalarSubqueryJoinRhsDesc sq_desc;
+            CHECK_TRUE(MatchScalarSubqueryJoinRhs(*cp_op, sq_desc) && sq_desc.matched &&
+                           sq_desc.kind == ScalarSubqueryRhsKind::FIRST_WITH_ERROR_GUARD,
+                       "MatchScalarSubqueryJoinRhs recognized CROSS_PRODUCT scalar subquery");
+        }
+        TqexSupportDecision gdec;
+        unique_ptr<FragmentNode> graph = FragmentPushdown::BuildFragmentGraph(*plan, gdec);
+        CHECK_TRUE(graph != nullptr && gdec.supported,
+                   "BuildFragmentGraph admitted CROSS_PRODUCT scalar subquery");
+    }
+    con.Rollback();
+
+    // 8c. Scalar subquery returning guaranteed 1-row ungrouped aggregate (both real SQL & direct tree)
+    con.BeginTransaction();
+    {
+        unique_ptr<LogicalOperator> plan = PlanOptimized(
+            con, "SELECT id FROM t_metrics WHERE val > (SELECT AVG(weight) FROM t_dims)", true);
+        const LogicalOperator *join_op =
+            FindFirstLogicalOp(plan.get(), LogicalOperatorType::LOGICAL_COMPARISON_JOIN);
+        if (!join_op) {
+            join_op = FindFirstLogicalOp(plan.get(), LogicalOperatorType::LOGICAL_CROSS_PRODUCT);
+        }
+        CHECK_TRUE(join_op != nullptr, "found join for ungrouped scalar-agg subquery");
+        if (join_op) {
+            ScalarSubqueryJoinRhsDesc sq_desc;
+            CHECK_TRUE(MatchScalarSubqueryJoinRhs(*join_op, sq_desc) && sq_desc.matched &&
+                           sq_desc.scalar_aggregate != nullptr,
+                       "MatchScalarSubqueryJoinRhs matched AVG() scalar subquery RHS");
+        }
+        TqexSupportDecision gdec;
+        unique_ptr<FragmentNode> graph = FragmentPushdown::BuildFragmentGraph(*plan, gdec);
+        CHECK_TRUE(graph != nullptr && gdec.supported,
+                   "BuildFragmentGraph admitted AVG() scalar subquery");
+    }
+    con.Rollback();
+
+    // Direct 1-row ungrouped aggregate RHS (no error-guard wrapper)
+    {
+        vector<unique_ptr<Expression>> empty_aggs;
+        unique_ptr<LogicalAggregate> scalar_agg =
+            make_uniq<LogicalAggregate>(10, 11, std::move(empty_aggs));
+        scalar_agg->children.push_back(make_uniq<LogicalDummyScan>(9));
+        unique_ptr<LogicalCrossProduct> cp = make_uniq<LogicalCrossProduct>(
+            make_uniq<LogicalDummyScan>(8), std::move(scalar_agg));
+        ScalarSubqueryJoinRhsDesc sq_desc;
+        CHECK_TRUE(MatchScalarSubqueryJoinRhs(*cp, sq_desc) && sq_desc.matched &&
+                       sq_desc.kind == ScalarSubqueryRhsKind::UNGROUPED_SCALAR_AGGREGATE &&
+                       sq_desc.scalar_child_idx == 1u && sq_desc.probe_child_idx == 0u,
+                   "MatchScalarSubqueryJoinRhs recognized UNGROUPED_SCALAR_AGGREGATE RHS");
+    }
+
+    // 8d. Two-stage GPU aggregation handoff (real DuckDB SQL + explicit CompressedMaterialization)
+    con.BeginTransaction();
+    {
+        unique_ptr<LogicalOperator> plan = PlanOptimized(
+            con,
+            "SELECT grp, SUM(s) FROM (SELECT id, grp, SUM(val) AS s "
+            "FROM t_metrics GROUP BY id, grp) GROUP BY grp",
+            true);
+        const LogicalOperator *outer_agg =
+            FindFirstLogicalOp(plan.get(), LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+        CHECK_TRUE(outer_agg != nullptr, "found outer LOGICAL_AGGREGATE for 2-stage SQL agg");
+        if (outer_agg) {
+            TwoStageGpuAggDesc ts_desc;
+            CHECK_TRUE(MatchTwoStageGpuAggregate(*outer_agg, ts_desc) && ts_desc.matched &&
+                           ts_desc.outer_aggregate != nullptr &&
+                           ts_desc.inner_aggregate != nullptr &&
+                           ts_desc.outer_agg_desc.ok && ts_desc.inner_agg_desc.ok,
+                       "MatchTwoStageGpuAggregate matched 2-stage SQL aggregation (" +
+                           ts_desc.fail_reason + ")");
+        }
+        TqexSupportDecision gdec;
+        unique_ptr<FragmentNode> graph = FragmentPushdown::BuildFragmentGraph(*plan, gdec);
+        CHECK_TRUE(graph != nullptr && gdec.supported,
+                   "BuildFragmentGraph admitted 2-stage SQL aggregation in one fragment");
+    }
+    con.Rollback();
+
+    // Explicit LOGICAL_AGGREGATE -> LOGICAL_PROJECTION(__internal_compress_integral_utinyint) -> LOGICAL_AGGREGATE
+    {
+        vector<unique_ptr<Expression>> inner_aggs;
+        unique_ptr<LogicalAggregate> inner_agg =
+            make_uniq<LogicalAggregate>(20, 21, std::move(inner_aggs));
+        inner_agg->groups.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(1, 0)));
+        inner_agg->children.push_back(make_uniq<LogicalDummyScan>(1));
+        inner_agg->ResolveOperatorTypes();
+
+        ScalarFunction cm_fn("__internal_compress_integral_utinyint",
+                             {LogicalType::INTEGER, LogicalType::INTEGER}, LogicalType::UTINYINT,
+                             nullptr);
+        vector<unique_ptr<Expression>> cm_args;
+        cm_args.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::INTEGER, ColumnBinding(20, 0)));
+        cm_args.push_back(make_uniq<BoundConstantExpression>(Value::INTEGER(0)));
+        vector<unique_ptr<Expression>> proj_exprs;
+        proj_exprs.push_back(make_uniq<BoundFunctionExpression>(
+            LogicalType::UTINYINT, cm_fn, std::move(cm_args), nullptr));
+        unique_ptr<LogicalProjection> cm_proj =
+            make_uniq<LogicalProjection>(30, std::move(proj_exprs));
+        cm_proj->children.push_back(std::move(inner_agg));
+        cm_proj->ResolveOperatorTypes();
+
+        bool has_ic = false;
+        CHECK_TRUE(IsCompressedMaterializationProjection(*cm_proj, &has_ic) && has_ic,
+                   "IsCompressedMaterializationProjection detected __internal_compress_integral_*");
+
+        vector<unique_ptr<Expression>> outer_aggs;
+        unique_ptr<LogicalAggregate> outer_agg =
+            make_uniq<LogicalAggregate>(40, 41, std::move(outer_aggs));
+        outer_agg->groups.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::UTINYINT, ColumnBinding(30, 0)));
+        outer_agg->children.push_back(std::move(cm_proj));
+        outer_agg->ResolveOperatorTypes();
+
+        TwoStageGpuAggDesc ts_desc;
+        CHECK_TRUE(MatchTwoStageGpuAggregate(*outer_agg, ts_desc) && ts_desc.matched &&
+                       ts_desc.has_compressed_materialization_wrapper &&
+                       ts_desc.has_integral_compress_wrapper &&
+                       ts_desc.intermediate_projections.size() == 1u,
+                   "MatchTwoStageGpuAggregate recognized 2-stage agg across "
+                   "__internal_compress_integral_* wrapper");
+
+        TqexSupportDecision gdec;
+        unique_ptr<FragmentNode> graph = FragmentPushdown::BuildFragmentGraph(*outer_agg, gdec);
+        CHECK_TRUE(graph != nullptr && gdec.supported &&
+                       graph->op_summary.find("two_stage_cm") != std::string::npos,
+                   "BuildFragmentGraph admitted 2-stage agg across CompressedMaterialization");
+    }
+
+    std::cout << "[PASS] F13 scalar-subquery RHS recognition & 2-stage GPU agg handoff"
+              << std::endl;
+}
+
 } // namespace
 
 int main() {
@@ -855,6 +1351,9 @@ int main() {
     TestLeafSourcePushdownAndEnvControls();
     TestStreamingOperatorIngestionAndOutput();
     TestCompatibilityBridgeDetection();
+    TestExtendedAggregatesAndFailClosedQuantile();
+    TestGroupingSetsAndAggFilterAdmission();
+    TestScalarSubqueryRhsAndTwoStageAgg();
 
     if (g_failures > 0) {
         std::cerr << "FAILED: " << g_failures << " test assertion(s) failed." << std::endl;

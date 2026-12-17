@@ -55,6 +55,17 @@ typedef enum TqexGroupAggOpKind {
     TQEX_GAGG_OP_VAR_POP = 9,
     TQEX_GAGG_OP_STDDEV_SAMP = 10,
     TQEX_GAGG_OP_STDDEV_POP = 11,
+    TQEX_GAGG_OP_ARG_MIN = 12,
+    TQEX_GAGG_OP_ARG_MAX = 13,
+    TQEX_GAGG_OP_BOOL_AND = 14,
+    TQEX_GAGG_OP_BOOL_OR = 15,
+    TQEX_GAGG_OP_BIT_AND = 16,
+    TQEX_GAGG_OP_BIT_OR = 17,
+    TQEX_GAGG_OP_BIT_XOR = 18,
+    TQEX_GAGG_OP_SUM_DISTINCT = 19,
+    TQEX_GAGG_OP_AVG_DISTINCT = 20,
+    TQEX_GAGG_OP_QUANTILE_CONT = 21,
+    TQEX_GAGG_OP_QUANTILE_DISC = 22,
 } TqexGroupAggOpKind;
 
 typedef enum TqexGroupAggDistinctTier {
@@ -163,6 +174,25 @@ int32_t tqex_grouped_agg_v2_eval_fused_v1(const TqexTcrTableDesc *input_table,
                                           const TqexGroupFusedExprInput *fused_expr_or_null,
                                           TqexGroupAggResultDesc *result_inout,
                                           int32_t device_id);
+
+/* Additive per-aggregate extension descriptor preserving TqexGroupAggSpec v1 layout. */
+typedef struct TqexGroupAggExtSpec {
+    uint32_t order_col_idx;   /* 2nd arg column index for ARG_MIN/ARG_MAX (UINT32_MAX if unused) */
+    uint8_t quantile_desc;    /* 1 iff QUANTILE_CONT/QUANTILE_DISC uses DESC order, 0 = ASC */
+    uint8_t order_col_is_non_binary_collation; /* non-zero = fail closed on VARCHAR order key */
+    uint8_t _pad[2];
+    double quantile_q;        /* quantile fraction in [0.0, 1.0] (0.5 for MEDIAN) */
+} TqexGroupAggExtSpec;
+
+/* Evaluates grouped or ungrouped aggregation supporting extended ops 12..22
+ * (ARG_MIN/ARG_MAX, BOOL_AND/BOOL_OR, BIT_AND/BIT_OR/BIT_XOR, SUM/AVG(DISTINCT),
+ * QUANTILE_CONT/QUANTILE_DISC/MEDIAN) and full per-aggregate FILTER bitmasks.
+ * ext_specs_or_null: optional array [plan->num_aggs] of TqexGroupAggExtSpec. */
+int32_t tqex_grouped_agg_v2_eval_ext_v1(const TqexTcrTableDesc *input_table,
+                                        const TqexGroupAggPlanDesc *plan,
+                                        const TqexGroupAggExtSpec *ext_specs_or_null,
+                                        TqexGroupAggResultDesc *result_inout,
+                                        int32_t device_id);
 
 #ifdef __cplusplus
 }

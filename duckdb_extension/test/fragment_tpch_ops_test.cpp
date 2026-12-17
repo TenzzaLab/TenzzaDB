@@ -21,6 +21,7 @@
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/planner/operator/logical_any_join.hpp"
 #include "duckdb/planner/operator/logical_column_data_get.hpp"
@@ -28,6 +29,7 @@
 #include "duckdb/planner/operator/logical_cross_product.hpp"
 #include "duckdb/planner/operator/logical_delim_get.hpp"
 #include "duckdb/planner/operator/logical_dummy_scan.hpp"
+#include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_set_operation.hpp"
 #include "duckdb/planner/operator/logical_window.hpp"
 #include "duckdb/planner/planner.hpp"
@@ -486,7 +488,8 @@ void TestColumnDataScanLowering() {
 }
 
 // ============================================================================
-// Test 5: WINDOW (3 supported frames + all fail-closed clauses & collation)
+// Test 5: WINDOW (4 supported frames including bounded ROWS, FIRST_VALUE,
+//         LAST_VALUE, QUALIFY + all fail-closed clauses & collation)
 // ============================================================================
 
 void TestWindowLoweringAndFailClosedFrames() {
@@ -499,39 +502,85 @@ void TestWindowLoweringAndFailClosedFrames() {
     Connection con(db);
     SeedAnalyticalSchema(con);
 
-    // 5a. All 3 supported frames + ranking/navigation/aggregate window functions.
+    // 5a. All 4 supported frames + ranking/navigation/FIRST_VALUE/LAST_VALUE/aggregate window ops.
     struct SupportedWinCase {
         const char *sql;
         TqexTcrWindowFrameKind expected_frame;
         TqexTcrWindowFunc expected_func;
+        bool expect_bounded;
+        TqexTcrWindowBoundKind expected_start_kind;
+        TqexTcrWindowBoundKind expected_end_kind;
+        int64_t expected_start_offset;
+        int64_t expected_end_offset;
         const char *label;
     };
     const SupportedWinCase ok_cases[] = {
         {"SELECT SUM(val) OVER (PARTITION BY grp) FROM t_orders",
-         TQEX_WIN_FRAME_FULL_PARTITION, TQEX_WIN_SUM_I128, "FULL_PARTITION(implicit)"},
+         TQEX_WIN_FRAME_FULL_PARTITION, TQEX_WIN_SUM_I128, false,
+         TQEX_WIN_BOUND_UNBOUNDED_PRECEDING, TQEX_WIN_BOUND_CURRENT_ROW, 0, 0,
+         "FULL_PARTITION(implicit)"},
         {"SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
          "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM t_orders",
-         TQEX_WIN_FRAME_FULL_PARTITION, TQEX_WIN_SUM_I128, "FULL_PARTITION(explicit)"},
+         TQEX_WIN_FRAME_FULL_PARTITION, TQEX_WIN_SUM_I128, false,
+         TQEX_WIN_BOUND_UNBOUNDED_PRECEDING, TQEX_WIN_BOUND_CURRENT_ROW, 0, 0,
+         "FULL_PARTITION(explicit)"},
         {"SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
          "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t_orders",
-         TQEX_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT, TQEX_WIN_SUM_I128,
+         TQEX_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT, TQEX_WIN_SUM_I128, false,
+         TQEX_WIN_BOUND_UNBOUNDED_PRECEDING, TQEX_WIN_BOUND_CURRENT_ROW, 0, 0,
          "ROWS_UNBOUNDED_TO_CURRENT"},
         {"SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
          "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t_orders",
-         TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT, TQEX_WIN_SUM_I128,
+         TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT, TQEX_WIN_SUM_I128, false,
+         TQEX_WIN_BOUND_UNBOUNDED_PRECEDING, TQEX_WIN_BOUND_CURRENT_ROW, 0, 0,
          "RANGE_UNBOUNDED_TO_CURRENT"},
         {"SELECT ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id) FROM t_orders",
-         TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT, TQEX_WIN_ROW_NUMBER, "ROW_NUMBER"},
+         TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT, TQEX_WIN_ROW_NUMBER, false,
+         TQEX_WIN_BOUND_UNBOUNDED_PRECEDING, TQEX_WIN_BOUND_CURRENT_ROW, 0, 0, "ROW_NUMBER"},
         {"SELECT RANK() OVER (PARTITION BY grp ORDER BY id DESC) FROM t_orders",
-         TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT, TQEX_WIN_RANK, "RANK"},
+         TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT, TQEX_WIN_RANK, false,
+         TQEX_WIN_BOUND_UNBOUNDED_PRECEDING, TQEX_WIN_BOUND_CURRENT_ROW, 0, 0, "RANK"},
         {"SELECT DENSE_RANK() OVER (PARTITION BY grp ORDER BY id) FROM t_orders",
-         TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT, TQEX_WIN_DENSE_RANK, "DENSE_RANK"},
+         TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT, TQEX_WIN_DENSE_RANK, false,
+         TQEX_WIN_BOUND_UNBOUNDED_PRECEDING, TQEX_WIN_BOUND_CURRENT_ROW, 0, 0, "DENSE_RANK"},
         {"SELECT LAG(val, 2, 0) OVER (PARTITION BY grp ORDER BY id) FROM t_orders",
-         TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT, TQEX_WIN_LAG, "LAG"},
+         TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT, TQEX_WIN_LAG, false,
+         TQEX_WIN_BOUND_UNBOUNDED_PRECEDING, TQEX_WIN_BOUND_CURRENT_ROW, 0, 0, "LAG"},
         {"SELECT LEAD(val, 1, -1) OVER (PARTITION BY grp ORDER BY id) FROM t_orders",
-         TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT, TQEX_WIN_LEAD, "LEAD"},
+         TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT, TQEX_WIN_LEAD, false,
+         TQEX_WIN_BOUND_UNBOUNDED_PRECEDING, TQEX_WIN_BOUND_CURRENT_ROW, 0, 0, "LEAD"},
         {"SELECT AVG(val) OVER (PARTITION BY grp) FROM t_orders",
-         TQEX_WIN_FRAME_FULL_PARTITION, TQEX_WIN_AVG, "AVG"},
+         TQEX_WIN_FRAME_FULL_PARTITION, TQEX_WIN_AVG, false,
+         TQEX_WIN_BOUND_UNBOUNDED_PRECEDING, TQEX_WIN_BOUND_CURRENT_ROW, 0, 0, "AVG"},
+        {"SELECT FIRST_VALUE(val) OVER (PARTITION BY grp ORDER BY id) FROM t_orders",
+         TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT, TQEX_WIN_FIRST_VALUE, false,
+         TQEX_WIN_BOUND_UNBOUNDED_PRECEDING, TQEX_WIN_BOUND_CURRENT_ROW, 0, 0, "FIRST_VALUE"},
+        {"SELECT LAST_VALUE(val) OVER (PARTITION BY grp ORDER BY id "
+         "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) FROM t_orders",
+         TQEX_WIN_FRAME_FULL_PARTITION, TQEX_WIN_LAST_VALUE, false,
+         TQEX_WIN_BOUND_UNBOUNDED_PRECEDING, TQEX_WIN_BOUND_CURRENT_ROW, 0, 0, "LAST_VALUE"},
+        {"SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
+         "ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t_orders",
+         TQEX_WIN_FRAME_ROWS_BOUNDED, TQEX_WIN_SUM_I128, true,
+         TQEX_WIN_BOUND_PRECEDING, TQEX_WIN_BOUND_FOLLOWING, 1, 1, "bounded_ROWS_offsets"},
+        {"SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
+         "ROWS BETWEEN 2 PRECEDING AND 1 FOLLOWING) FROM t_orders",
+         TQEX_WIN_FRAME_ROWS_BOUNDED, TQEX_WIN_SUM_I128, true,
+         TQEX_WIN_BOUND_PRECEDING, TQEX_WIN_BOUND_FOLLOWING, 2, 1, "ROWS_2_PREC_1_FOLL"},
+        {"SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
+         "ROWS BETWEEN CURRENT ROW AND 3 FOLLOWING) FROM t_orders",
+         TQEX_WIN_FRAME_ROWS_BOUNDED, TQEX_WIN_SUM_I128, true,
+         TQEX_WIN_BOUND_CURRENT_ROW, TQEX_WIN_BOUND_FOLLOWING, 0, 3, "ROWS_CURR_3_FOLL"},
+        {"SELECT LAST_VALUE(val) OVER (PARTITION BY grp ORDER BY id "
+         "ROWS BETWEEN UNBOUNDED PRECEDING AND 1 FOLLOWING) FROM t_orders",
+         TQEX_WIN_FRAME_ROWS_BOUNDED, TQEX_WIN_LAST_VALUE, true,
+         TQEX_WIN_BOUND_UNBOUNDED_PRECEDING, TQEX_WIN_BOUND_FOLLOWING, 0, 1,
+         "ROWS_UNB_PREC_1_FOLL"},
+        {"SELECT id, grp, val FROM t_orders "
+         "QUALIFY ROW_NUMBER() OVER (PARTITION BY grp ORDER BY id) <= 5",
+         TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT, TQEX_WIN_ROW_NUMBER, false,
+         TQEX_WIN_BOUND_UNBOUNDED_PRECEDING, TQEX_WIN_BOUND_CURRENT_ROW, 0, 0,
+         "QUALIFY_ROW_NUMBER_LE_5"},
     };
 
     for (size_t i = 0; i < sizeof(ok_cases) / sizeof(ok_cases[0]); ++i) {
@@ -551,6 +600,39 @@ void TestWindowLoweringAndFailClosedFrames() {
                            desc.window.window_specs[0].func_kind ==
                                static_cast<int32_t>(ok_cases[i].expected_func),
                        std::string("supported window lowered cleanly: ") + ok_cases[i].label);
+            CHECK_TRUE(desc.window.has_bounded_frame == ok_cases[i].expect_bounded,
+                       std::string("has_bounded_frame matches expected for ") + ok_cases[i].label);
+            if (ok_cases[i].expect_bounded) {
+                const TqexTcrWindowBoundedFrameSpec *bf = desc.window.BoundedFrameSpecFor(0);
+                CHECK_TRUE(bf != nullptr &&
+                               desc.window.start_kind == ok_cases[i].expected_start_kind &&
+                               desc.window.end_kind == ok_cases[i].expected_end_kind &&
+                               desc.window.start_offset == ok_cases[i].expected_start_offset &&
+                               desc.window.end_offset == ok_cases[i].expected_end_offset &&
+                               bf->start_kind == static_cast<int32_t>(ok_cases[i].expected_start_kind) &&
+                               bf->end_kind == static_cast<int32_t>(ok_cases[i].expected_end_kind) &&
+                               bf->start_offset == ok_cases[i].expected_start_offset &&
+                               bf->end_offset == ok_cases[i].expected_end_offset,
+                           std::string("parsed bounded ROWS frame bounds exact for ") +
+                               ok_cases[i].label);
+            } else {
+                CHECK_TRUE(desc.window.BoundedFrameSpecFor(0) == nullptr,
+                           std::string("non-bounded frame has null BoundedFrameSpecFor(0) for ") +
+                               ok_cases[i].label);
+            }
+        }
+        if (std::string(ok_cases[i].label) == "QUALIFY_ROW_NUMBER_LE_5") {
+            const LogicalOperator *fop =
+                FindFirstOp(plan.get(), LogicalOperatorType::LOGICAL_FILTER);
+            CHECK_TRUE(fop != nullptr, "found LOGICAL_FILTER for QUALIFY ROW_NUMBER() <= 5");
+            if (fop) {
+                WindowQualifyTopKMatch qmatch;
+                CHECK_TRUE(TryMatchWindowQualifyTopK(fop->Cast<LogicalFilter>(), qmatch) &&
+                               qmatch.matched &&
+                               qmatch.func_kind == TQEX_WIN_ROW_NUMBER &&
+                               qmatch.qualify_k == 5 && !qmatch.strict_lt,
+                           "TryMatchWindowQualifyTopK matched QUALIFY ROW_NUMBER() <= 5");
+            }
         }
         TqexSupportDecision gdec;
         unique_ptr<FragmentNode> graph = FragmentPushdown::BuildFragmentGraph(*plan, gdec);
@@ -559,8 +641,8 @@ void TestWindowLoweringAndFailClosedFrames() {
         con.Rollback();
     }
 
-    // 5b. Fail-closed window frames and clauses: GROUPS, bounded offsets, EXCLUDE,
-    //     IGNORE NULLS, FILTER, and non-binary collation.
+    // 5b. Fail-closed window frames and clauses: GROUPS, bounded RANGE, dynamic ROWS,
+    //     EXCLUDE, IGNORE NULLS, FILTER, non-binary collation, and negative constant ROWS offset.
     struct FailClosedWinCase {
         const char *sql;
         int32_t expected_status;
@@ -571,8 +653,11 @@ void TestWindowLoweringAndFailClosedFrames() {
          "GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t_orders",
          static_cast<int32_t>(TQEX_TCR_RA_ERR_UNSUPPORTED_FRAME), "GROUPS"},
         {"SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
-         "ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t_orders",
-         static_cast<int32_t>(TQEX_TCR_RA_ERR_UNSUPPORTED_FRAME), "bounded_ROWS_offsets"},
+         "RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t_orders",
+         static_cast<int32_t>(TQEX_TCR_RA_ERR_UNSUPPORTED_FRAME), "bounded_RANGE_offsets"},
+        {"SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
+         "ROWS BETWEEN id PRECEDING AND CURRENT ROW) FROM t_orders",
+         static_cast<int32_t>(TQEX_TCR_RA_ERR_UNSUPPORTED_FRAME), "dynamic_ROWS_offsets"},
         {"SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
          "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) FROM t_orders",
          static_cast<int32_t>(TQEX_TCR_RA_ERR_UNSUPPORTED_FRAME), "EXCLUDE_CURRENT_ROW"},
@@ -609,7 +694,30 @@ void TestWindowLoweringAndFailClosedFrames() {
         con.Rollback();
     }
 
-    std::cout << "[PASS] WINDOW frame classification (3 supported + 6 fail-closed cases)"
+    // 5c. Synthetic negative constant ROWS offset must fail closed.
+    {
+        LogicalWindow neg_win(55);
+        unique_ptr<BoundWindowExpression> neg_expr =
+            make_uniq<BoundWindowExpression>(ExpressionType::WINDOW_FIRST_VALUE,
+                                             LogicalType::BIGINT, nullptr, nullptr);
+        neg_expr->children.push_back(
+            make_uniq<BoundColumnRefExpression>(LogicalType::BIGINT, ColumnBinding(0, 0)));
+        neg_expr->start = WindowBoundary::EXPR_PRECEDING_ROWS;
+        neg_expr->end = WindowBoundary::CURRENT_ROW_ROWS;
+        neg_expr->start_expr = make_uniq<BoundConstantExpression>(Value::BIGINT(-1));
+        neg_win.expressions.push_back(std::move(neg_expr));
+
+        ExtendedAnalyticalOpDesc ndesc;
+        CHECK_TRUE(TryLowerExtendedAnalyticalOperator(neg_win, ndesc) && !ndesc.ok &&
+                       ndesc.native_status ==
+                           static_cast<int32_t>(TQEX_TCR_RA_ERR_UNSUPPORTED_FRAME) &&
+                       !ndesc.window.frame_kinds.empty() &&
+                       ndesc.window.frame_kinds[0] == TQEX_WIN_FRAME_UNSUPPORTED,
+                   "negative constant ROWS offset fails closed");
+    }
+
+    std::cout << "[PASS] WINDOW frame classification (4 supported frames, FIRST/LAST_VALUE, "
+                 "QUALIFY + 8 fail-closed cases)"
               << std::endl;
 }
 

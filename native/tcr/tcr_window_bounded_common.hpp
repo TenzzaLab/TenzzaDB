@@ -1,0 +1,749 @@
+// SPDX-License-Identifier: Apache-2.0
+// Shared device/host helpers, frame math, and RMQ primitives for tcr_window_bounded.hip.
+#pragma once
+
+#include "include/tqex_sort_v2_c_api.h"
+#include "include/tqex_tcr_ra_c_api.h"
+#include "runtime/duckdb_semantics.hpp"
+#include "runtime/scratch_arena_pool.hpp"
+#include "runtime/tcr_prim_compat.hpp"
+#include "src/tqex_gpu_column_store_internal.hpp"
+
+#include <algorithm>
+#include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <vector>
+
+#define TQEX_WIN_GRID_STRIDE(idx, limit)                                                           \
+    for (uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;              \
+         idx < (limit); idx += static_cast<uint64_t>(gridDim.x) * blockDim.x)
+
+namespace tqex_tcr_win_ext {
+
+constexpr uint32_t kBlockThreads = 256u;
+constexpr uint32_t kMaxGridBlocks = 65535u;
+constexpr size_t kScratchAlign = 256u;
+constexpr size_t kTempHeadroomBytes = 65536u;
+constexpr uint32_t kMaxWindowSortKeys = TQEX_TCR_RA_MAX_KEYS * 2u;
+constexpr uint32_t kValidOrderMask =
+    static_cast<uint32_t>(TQEX_TCR_ORDER_DESC) |
+    static_cast<uint32_t>(TQEX_TCR_ORDER_NULLS_LAST);
+constexpr uint32_t kNullRowSentinel = 0xFFFFFFFFu;
+constexpr uint64_t kRmqBlockSize = 64ULL;
+constexpr uint32_t kRmqBlockShift = 6u;
+constexpr uint64_t kSortV2MinRows = 65536ULL;
+constexpr int64_t kI64Max = INT64_MAX;
+constexpr int64_t kI64Min = INT64_MIN;
+constexpr uint64_t kMaxU32 = 0xFFFFFFFFULL;
+
+// ---------------------------------------------------------------------------
+// Unified Device Column Descriptor (FLAT, FIXED_COMP_REF, VARCHAR_NATIVE/DICT)
+// ---------------------------------------------------------------------------
+
+struct WinDeviceCol {
+    const void *data;
+    const uint32_t *offsets;
+    const uint32_t *lengths;
+    const uint64_t *valid_bits;
+    const uint8_t *valid_u8;
+    uint64_t byte_count;
+    int32_t dtype;
+    uint8_t fixed_width; // 0 = native flat dtype width, else 1/2/4/8 for GpuFixedCol
+    uint8_t valid_is_u8; // 1 iff valid_u8 is active instead of valid_bits
+    uint8_t is_flex_str; // 1 iff flex_str is active (VARCHAR_NATIVE_REF / VARCHAR_DICT_REF)
+    uint8_t _pad;
+    tqex_gpu_store_internal::FlexStrColDev flex_str;
+};
+
+template <typename T>
+struct ValidState {
+    T val;
+    uint64_t has_val;
+};
+
+struct alignas(16) I128SumState {
+    TqexTcrI128 sum;
+    uint64_t count;
+    uint64_t _pad;
+};
+
+struct alignas(16) FloatSumState {
+    double finite_sum;
+    uint64_t cnt_valid;
+    uint32_t cnt_nan;
+    uint32_t cnt_pinf;
+    uint32_t cnt_ninf;
+    uint32_t _pad;
+};
+
+struct alignas(16) VarcharGatherMeta {
+    unsigned long long total_bytes;
+    uint32_t any_null;
+    uint32_t _pad;
+};
+static_assert(sizeof(VarcharGatherMeta) == 16u, "VarcharGatherMeta layout");
+
+// ---------------------------------------------------------------------------
+// Portable 128-bit & IEEE-754 Device/Host Value Helpers
+// ---------------------------------------------------------------------------
+
+__host__ __device__ __forceinline__ int CompareI128Vals(TqexTcrI128 a, TqexTcrI128 b) {
+    if (a.hi != b.hi) return (a.hi < b.hi) ? -1 : 1;
+    return (a.lo < b.lo) ? -1 : ((a.lo > b.lo) ? 1 : 0);
+}
+
+__host__ __device__ __forceinline__ TqexTcrI128 AddI128Vals(TqexTcrI128 a, TqexTcrI128 b) {
+    const uint64_t lo = a.lo + b.lo;
+    const uint64_t carry = (lo < a.lo) ? 1ULL : 0ULL;
+    const uint64_t hi_u = static_cast<uint64_t>(a.hi) + static_cast<uint64_t>(b.hi) + carry;
+    return TqexTcrI128{lo, static_cast<int64_t>(hi_u)};
+}
+
+__host__ __device__ __forceinline__ TqexTcrI128 SubI128Vals(TqexTcrI128 a, TqexTcrI128 b) {
+    const uint64_t lo = a.lo - b.lo;
+    const uint64_t borrow = (a.lo < b.lo) ? 1ULL : 0ULL;
+    const uint64_t hi_u = static_cast<uint64_t>(a.hi) - static_cast<uint64_t>(b.hi) - borrow;
+    return TqexTcrI128{lo, static_cast<int64_t>(hi_u)};
+}
+
+__host__ __device__ __forceinline__ double I128ToDouble(TqexTcrI128 v) {
+    if (v.hi < 0LL) {
+        const uint64_t neg_lo = ~v.lo + 1ULL;
+        const uint64_t neg_hi = static_cast<uint64_t>(~v.hi) + (neg_lo == 0ULL ? 1ULL : 0ULL);
+        return -(static_cast<double>(neg_hi) * 18446744073709551616.0 +
+                 static_cast<double>(neg_lo));
+    }
+    return static_cast<double>(v.hi) * 18446744073709551616.0 + static_cast<double>(v.lo);
+}
+
+__host__ __device__ __forceinline__ bool IsFiniteF64(double v) {
+    const uint64_t b = tqex_semantics::DoubleToBits(v);
+    return (b & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+}
+
+__host__ __device__ __forceinline__ bool IsPosInfF64(double v) {
+    return tqex_semantics::DoubleToBits(v) == 0x7FF0000000000000ULL;
+}
+
+__host__ __device__ __forceinline__ bool IsNegInfF64(double v) {
+    return tqex_semantics::DoubleToBits(v) == 0xFFF0000000000000ULL;
+}
+
+__host__ __device__ __forceinline__ double QuietNaNF64() {
+    return tqex_semantics::BitsToDouble(0x7FF8000000000000ULL);
+}
+
+__host__ __device__ __forceinline__ double PosInfF64() {
+    return tqex_semantics::BitsToDouble(0x7FF0000000000000ULL);
+}
+
+__host__ __device__ __forceinline__ double NegInfF64() {
+    return tqex_semantics::BitsToDouble(0xFFF0000000000000ULL);
+}
+
+__host__ __device__ __forceinline__ int64_t LoadNarrowSignedI64(const void *data, uint8_t width,
+                                                                uint64_t row) {
+    if (width == 1u) return static_cast<int64_t>(static_cast<const int8_t *>(data)[row]);
+    if (width == 2u) return static_cast<int64_t>(static_cast<const int16_t *>(data)[row]);
+    if (width == 4u) return static_cast<int64_t>(static_cast<const int32_t *>(data)[row]);
+    return static_cast<const int64_t *>(data)[row];
+}
+
+__device__ __forceinline__ VarcharNativeRowSpan ReadVarcharWinRowDev(
+    const WinDeviceCol &col, uint64_t row, const uint64_t *&sym_out, const uint8_t *&slen_out) {
+    sym_out = nullptr;
+    slen_out = nullptr;
+    if (col.is_flex_str != 0u) {
+        return tqex_gpu_store_internal::ReadFlexStrRowDev(col.flex_str, row, sym_out, slen_out);
+    }
+    VarcharNativeRowSpan sp{};
+    if (!tqex_tcr_prim::BitmaskRowValid(col.valid_bits, row)) {
+        sp.is_null = 1u;
+        return sp;
+    }
+    const uint32_t off = col.offsets[row];
+    const uint32_t len = (col.lengths != nullptr)
+                             ? col.lengths[row]
+                             : ((col.offsets[row + 1ULL] >= off)
+                                    ? (col.offsets[row + 1ULL] - off)
+                                    : 0u);
+    sp.len = len;
+    sp.ptr = (len > 0u && col.data != nullptr)
+                 ? (static_cast<const uint8_t *>(col.data) + off)
+                 : nullptr;
+    return sp;
+}
+
+__host__ __device__ __forceinline__ bool WinColRowValid(const WinDeviceCol &col, uint64_t row) {
+    if (col.is_flex_str != 0u) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        const uint64_t *sym = nullptr;
+        const uint8_t *slen = nullptr;
+        const auto sp = tqex_gpu_store_internal::ReadFlexStrRowDev(col.flex_str, row, sym, slen);
+        return sp.is_null == 0u;
+#else
+        return true;
+#endif
+    }
+    if (col.valid_is_u8 != 0u) {
+        return (col.valid_u8 == nullptr) || (col.valid_u8[row] != 0u);
+    }
+    return tqex_tcr_prim::BitmaskRowValid(col.valid_bits, row);
+}
+
+__host__ __device__ __forceinline__ uint64_t EncodeWinColOrderU64(const WinDeviceCol &col,
+                                                                  uint64_t row) {
+    if (col.fixed_width != 0u) {
+        if (col.dtype == TQEX_TCR_F32) {
+            return static_cast<uint64_t>(
+                tqex_tcr_prim::FloatToCanonicalOrderKey(static_cast<const float *>(col.data)[row]));
+        }
+        if (col.dtype == TQEX_TCR_F64) {
+            return tqex_tcr_prim::DoubleToCanonicalOrderKey(
+                static_cast<const double *>(col.data)[row]);
+        }
+        const int64_t sv = LoadNarrowSignedI64(col.data, col.fixed_width, row);
+        switch (col.dtype) {
+        case TQEX_TCR_I8:
+            return static_cast<uint64_t>(static_cast<uint8_t>(static_cast<int8_t>(sv)) ^ 0x80u);
+        case TQEX_TCR_I16:
+            return static_cast<uint64_t>(static_cast<uint16_t>(static_cast<int16_t>(sv)) ^ 0x8000u);
+        case TQEX_TCR_I32:
+            return static_cast<uint64_t>(
+                static_cast<uint32_t>(static_cast<int32_t>(sv)) ^ 0x80000000u);
+        case TQEX_TCR_I64:
+            return static_cast<uint64_t>(sv) ^ 0x8000000000000000ULL;
+        case TQEX_TCR_U8:
+            return static_cast<uint64_t>(sv) & 0xFFULL;
+        case TQEX_TCR_U16:
+            return static_cast<uint64_t>(sv) & 0xFFFFULL;
+        case TQEX_TCR_U32:
+            return static_cast<uint64_t>(sv) & 0xFFFFFFFFULL;
+        case TQEX_TCR_U64:
+            return static_cast<uint64_t>(sv);
+        case TQEX_TCR_BOOL:
+            return (sv != 0LL) ? 1ULL : 0ULL;
+        default:
+            return 0ULL;
+        }
+    }
+    switch (col.dtype) {
+    case TQEX_TCR_I8:
+        return static_cast<uint64_t>(
+            static_cast<uint8_t>(static_cast<const int8_t *>(col.data)[row]) ^ 0x80u);
+    case TQEX_TCR_I16:
+        return static_cast<uint64_t>(
+            static_cast<uint16_t>(static_cast<const int16_t *>(col.data)[row]) ^ 0x8000u);
+    case TQEX_TCR_I32:
+        return static_cast<uint64_t>(
+            static_cast<uint32_t>(static_cast<const int32_t *>(col.data)[row]) ^ 0x80000000u);
+    case TQEX_TCR_I64:
+        return static_cast<uint64_t>(static_cast<const int64_t *>(col.data)[row]) ^
+               0x8000000000000000ULL;
+    case TQEX_TCR_U8:
+        return static_cast<const uint8_t *>(col.data)[row];
+    case TQEX_TCR_BOOL:
+        return (static_cast<const uint8_t *>(col.data)[row] != 0u) ? 1ULL : 0ULL;
+    case TQEX_TCR_U16:
+        return static_cast<const uint16_t *>(col.data)[row];
+    case TQEX_TCR_U32:
+        return static_cast<const uint32_t *>(col.data)[row];
+    case TQEX_TCR_U64:
+        return static_cast<const uint64_t *>(col.data)[row];
+    case TQEX_TCR_F32:
+        return static_cast<uint64_t>(
+            tqex_tcr_prim::FloatToCanonicalOrderKey(static_cast<const float *>(col.data)[row]));
+    case TQEX_TCR_F64:
+        return tqex_tcr_prim::DoubleToCanonicalOrderKey(static_cast<const double *>(col.data)[row]);
+    default:
+        return 0ULL;
+    }
+}
+
+__host__ __device__ __forceinline__ void DecodeOrderU64(void *dst, int32_t dt, uint64_t row,
+                                                        uint64_t bits) {
+    switch (dt) {
+    case TQEX_TCR_I8:
+        static_cast<int8_t *>(dst)[row] =
+            static_cast<int8_t>(static_cast<uint8_t>(bits) ^ 0x80u);
+        break;
+    case TQEX_TCR_I16:
+        static_cast<int16_t *>(dst)[row] =
+            static_cast<int16_t>(static_cast<uint16_t>(bits) ^ 0x8000u);
+        break;
+    case TQEX_TCR_I32:
+        static_cast<int32_t *>(dst)[row] =
+            static_cast<int32_t>(static_cast<uint32_t>(bits) ^ 0x80000000u);
+        break;
+    case TQEX_TCR_I64:
+        static_cast<int64_t *>(dst)[row] = static_cast<int64_t>(bits ^ 0x8000000000000000ULL);
+        break;
+    case TQEX_TCR_U8:
+        static_cast<uint8_t *>(dst)[row] = static_cast<uint8_t>(bits);
+        break;
+    case TQEX_TCR_BOOL:
+        static_cast<uint8_t *>(dst)[row] = (bits != 0ULL) ? 1u : 0u;
+        break;
+    case TQEX_TCR_U16:
+        static_cast<uint16_t *>(dst)[row] = static_cast<uint16_t>(bits);
+        break;
+    case TQEX_TCR_U32:
+        static_cast<uint32_t *>(dst)[row] = static_cast<uint32_t>(bits);
+        break;
+    case TQEX_TCR_U64:
+        static_cast<uint64_t *>(dst)[row] = bits;
+        break;
+    case TQEX_TCR_F32:
+        static_cast<float *>(dst)[row] =
+            tqex_tcr_prim::CanonicalOrderKeyToFloat(static_cast<uint32_t>(bits));
+        break;
+    case TQEX_TCR_F64:
+        static_cast<double *>(dst)[row] = tqex_tcr_prim::CanonicalOrderKeyToDouble(bits);
+        break;
+    default:
+        break;
+    }
+}
+
+__host__ __device__ __forceinline__ double LoadWinColAsDouble(const WinDeviceCol &col,
+                                                              uint64_t row) {
+    if (col.fixed_width != 0u) {
+        if (col.dtype == TQEX_TCR_F32) return static_cast<double>(static_cast<const float *>(col.data)[row]);
+        if (col.dtype == TQEX_TCR_F64) return static_cast<const double *>(col.data)[row];
+        const int64_t sv = LoadNarrowSignedI64(col.data, col.fixed_width, row);
+        switch (col.dtype) {
+        case TQEX_TCR_U8:  return static_cast<double>(static_cast<uint64_t>(sv) & 0xFFULL);
+        case TQEX_TCR_U16: return static_cast<double>(static_cast<uint64_t>(sv) & 0xFFFFULL);
+        case TQEX_TCR_U32: return static_cast<double>(static_cast<uint64_t>(sv) & 0xFFFFFFFFULL);
+        case TQEX_TCR_U64: return static_cast<double>(static_cast<uint64_t>(sv));
+        default:           return static_cast<double>(sv);
+        }
+    }
+    switch (col.dtype) {
+    case TQEX_TCR_I8:   return static_cast<double>(static_cast<const int8_t *>(col.data)[row]);
+    case TQEX_TCR_I16:  return static_cast<double>(static_cast<const int16_t *>(col.data)[row]);
+    case TQEX_TCR_I32:  return static_cast<double>(static_cast<const int32_t *>(col.data)[row]);
+    case TQEX_TCR_I64:  return static_cast<double>(static_cast<const int64_t *>(col.data)[row]);
+    case TQEX_TCR_U8:   return static_cast<double>(static_cast<const uint8_t *>(col.data)[row]);
+    case TQEX_TCR_U16:  return static_cast<double>(static_cast<const uint16_t *>(col.data)[row]);
+    case TQEX_TCR_U32:  return static_cast<double>(static_cast<const uint32_t *>(col.data)[row]);
+    case TQEX_TCR_U64:  return static_cast<double>(static_cast<const uint64_t *>(col.data)[row]);
+    case TQEX_TCR_F32:  return static_cast<double>(static_cast<const float *>(col.data)[row]);
+    case TQEX_TCR_F64:  return static_cast<const double *>(col.data)[row];
+    case TQEX_TCR_I128: return I128ToDouble(static_cast<const TqexTcrI128 *>(col.data)[row]);
+    default:            return 0.0;
+    }
+}
+
+__host__ __device__ __forceinline__ TqexTcrI128 LoadWinColAsI128(const WinDeviceCol &col,
+                                                                 uint64_t row) {
+    auto from_i64 = [](int64_t v) {
+        return TqexTcrI128{static_cast<uint64_t>(v), v < 0LL ? -1LL : 0LL};
+    };
+    if (col.fixed_width != 0u) {
+        const int64_t sv = LoadNarrowSignedI64(col.data, col.fixed_width, row);
+        switch (col.dtype) {
+        case TQEX_TCR_U8:   return TqexTcrI128{static_cast<uint64_t>(sv) & 0xFFULL, 0LL};
+        case TQEX_TCR_U16:  return TqexTcrI128{static_cast<uint64_t>(sv) & 0xFFFFULL, 0LL};
+        case TQEX_TCR_U32:  return TqexTcrI128{static_cast<uint64_t>(sv) & 0xFFFFFFFFULL, 0LL};
+        case TQEX_TCR_U64:  return TqexTcrI128{static_cast<uint64_t>(sv), 0LL};
+        case TQEX_TCR_BOOL: return TqexTcrI128{(sv != 0LL) ? 1ULL : 0ULL, 0LL};
+        default:            return from_i64(sv);
+        }
+    }
+    switch (col.dtype) {
+    case TQEX_TCR_I8:   return from_i64(static_cast<const int8_t *>(col.data)[row]);
+    case TQEX_TCR_I16:  return from_i64(static_cast<const int16_t *>(col.data)[row]);
+    case TQEX_TCR_I32:  return from_i64(static_cast<const int32_t *>(col.data)[row]);
+    case TQEX_TCR_I64:  return from_i64(static_cast<const int64_t *>(col.data)[row]);
+    case TQEX_TCR_U8:   return TqexTcrI128{static_cast<const uint8_t *>(col.data)[row], 0LL};
+    case TQEX_TCR_BOOL:
+        return TqexTcrI128{(static_cast<const uint8_t *>(col.data)[row] != 0u) ? 1ULL : 0ULL, 0LL};
+    case TQEX_TCR_U16:  return TqexTcrI128{static_cast<const uint16_t *>(col.data)[row], 0LL};
+    case TQEX_TCR_U32:  return TqexTcrI128{static_cast<const uint32_t *>(col.data)[row], 0LL};
+    case TQEX_TCR_U64:  return TqexTcrI128{static_cast<const uint64_t *>(col.data)[row], 0LL};
+    case TQEX_TCR_I128: return static_cast<const TqexTcrI128 *>(col.data)[row];
+    default:            return TqexTcrI128{0ULL, 0LL};
+    }
+}
+
+__host__ __device__ __forceinline__ void WriteZeroFixed(void *dst, int32_t dt, uint64_t row) {
+    switch (dt) {
+    case TQEX_TCR_I8:
+    case TQEX_TCR_U8:
+    case TQEX_TCR_BOOL: static_cast<uint8_t *>(dst)[row] = 0u; break;
+    case TQEX_TCR_I16:
+    case TQEX_TCR_U16:  static_cast<uint16_t *>(dst)[row] = 0u; break;
+    case TQEX_TCR_I32:
+    case TQEX_TCR_U32:
+    case TQEX_TCR_F32:  static_cast<uint32_t *>(dst)[row] = 0u; break;
+    case TQEX_TCR_I64:
+    case TQEX_TCR_U64:
+    case TQEX_TCR_F64:  static_cast<uint64_t *>(dst)[row] = 0ULL; break;
+    case TQEX_TCR_I128: static_cast<TqexTcrI128 *>(dst)[row] = TqexTcrI128{0ULL, 0LL}; break;
+    default:            break;
+    }
+}
+
+__host__ __device__ __forceinline__ void WriteIntValue(void *dst, int32_t dt, uint64_t row,
+                                                       uint64_t v) {
+    switch (dt) {
+    case TQEX_TCR_I64: static_cast<int64_t *>(dst)[row] = static_cast<int64_t>(v); break;
+    case TQEX_TCR_U64: static_cast<uint64_t *>(dst)[row] = v; break;
+    case TQEX_TCR_I32: static_cast<int32_t *>(dst)[row] = static_cast<int32_t>(v); break;
+    case TQEX_TCR_U32: static_cast<uint32_t *>(dst)[row] = static_cast<uint32_t>(v); break;
+    default:           break;
+    }
+}
+
+__host__ __device__ __forceinline__ void CopyWinColFixedElem(const WinDeviceCol &src, void *dst,
+                                                             uint64_t sr, uint64_t dr) {
+    const int32_t dt = src.dtype;
+    if (src.fixed_width != 0u) {
+        if (dt == TQEX_TCR_F32) {
+            static_cast<uint32_t *>(dst)[dr] = static_cast<const uint32_t *>(src.data)[sr];
+            return;
+        }
+        if (dt == TQEX_TCR_F64) {
+            static_cast<uint64_t *>(dst)[dr] = static_cast<const uint64_t *>(src.data)[sr];
+            return;
+        }
+        const int64_t sv = LoadNarrowSignedI64(src.data, src.fixed_width, sr);
+        switch (dt) {
+        case TQEX_TCR_I8:   static_cast<int8_t *>(dst)[dr] = static_cast<int8_t>(sv); break;
+        case TQEX_TCR_I16:  static_cast<int16_t *>(dst)[dr] = static_cast<int16_t>(sv); break;
+        case TQEX_TCR_I32:  static_cast<int32_t *>(dst)[dr] = static_cast<int32_t>(sv); break;
+        case TQEX_TCR_I64:  static_cast<int64_t *>(dst)[dr] = sv; break;
+        case TQEX_TCR_U8:   static_cast<uint8_t *>(dst)[dr] = static_cast<uint8_t>(sv); break;
+        case TQEX_TCR_U16:  static_cast<uint16_t *>(dst)[dr] = static_cast<uint16_t>(sv); break;
+        case TQEX_TCR_U32:  static_cast<uint32_t *>(dst)[dr] = static_cast<uint32_t>(sv); break;
+        case TQEX_TCR_U64:  static_cast<uint64_t *>(dst)[dr] = static_cast<uint64_t>(sv); break;
+        case TQEX_TCR_BOOL: static_cast<uint8_t *>(dst)[dr] = (sv != 0LL) ? 1u : 0u; break;
+        default:            break;
+        }
+        return;
+    }
+    switch (dt) {
+    case TQEX_TCR_I8:
+    case TQEX_TCR_U8:
+        static_cast<uint8_t *>(dst)[dr] = static_cast<const uint8_t *>(src.data)[sr];
+        break;
+    case TQEX_TCR_BOOL:
+        static_cast<uint8_t *>(dst)[dr] =
+            (static_cast<const uint8_t *>(src.data)[sr] != 0u) ? 1u : 0u;
+        break;
+    case TQEX_TCR_I16:
+    case TQEX_TCR_U16:
+        static_cast<uint16_t *>(dst)[dr] = static_cast<const uint16_t *>(src.data)[sr];
+        break;
+    case TQEX_TCR_I32:
+    case TQEX_TCR_U32:
+    case TQEX_TCR_F32:
+        static_cast<uint32_t *>(dst)[dr] = static_cast<const uint32_t *>(src.data)[sr];
+        break;
+    case TQEX_TCR_I64:
+    case TQEX_TCR_U64:
+    case TQEX_TCR_F64:
+        static_cast<uint64_t *>(dst)[dr] = static_cast<const uint64_t *>(src.data)[sr];
+        break;
+    case TQEX_TCR_I128:
+        static_cast<TqexTcrI128 *>(dst)[dr] = static_cast<const TqexTcrI128 *>(src.data)[sr];
+        break;
+    default:
+        break;
+    }
+}
+
+__host__ __device__ __forceinline__ void StoreDefaultFixed(void *dst, int32_t dt, uint64_t row,
+                                                           int64_t def_bits) {
+    const uint64_t u = static_cast<uint64_t>(def_bits);
+    switch (dt) {
+    case TQEX_TCR_I8:   static_cast<int8_t *>(dst)[row] = static_cast<int8_t>(def_bits); break;
+    case TQEX_TCR_I16:  static_cast<int16_t *>(dst)[row] = static_cast<int16_t>(def_bits); break;
+    case TQEX_TCR_I32:  static_cast<int32_t *>(dst)[row] = static_cast<int32_t>(def_bits); break;
+    case TQEX_TCR_I64:  static_cast<int64_t *>(dst)[row] = def_bits; break;
+    case TQEX_TCR_U8:   static_cast<uint8_t *>(dst)[row] = static_cast<uint8_t>(u); break;
+    case TQEX_TCR_U16:  static_cast<uint16_t *>(dst)[row] = static_cast<uint16_t>(u); break;
+    case TQEX_TCR_U32:  static_cast<uint32_t *>(dst)[row] = static_cast<uint32_t>(u); break;
+    case TQEX_TCR_U64:  static_cast<uint64_t *>(dst)[row] = u; break;
+    case TQEX_TCR_BOOL: static_cast<uint8_t *>(dst)[row] = (def_bits != 0LL) ? 1u : 0u; break;
+    case TQEX_TCR_F32:
+        static_cast<float *>(dst)[row] = tqex_semantics::BitsToFloat(static_cast<uint32_t>(u));
+        break;
+    case TQEX_TCR_F64:
+        static_cast<double *>(dst)[row] = tqex_semantics::BitsToDouble(u);
+        break;
+    case TQEX_TCR_I128:
+        static_cast<TqexTcrI128 *>(dst)[row] = TqexTcrI128{u, def_bits < 0LL ? -1LL : 0LL};
+        break;
+    default:
+        break;
+    }
+}
+
+// Canonical DuckDB 1.3.0 total-order compare: NULL==NULL, NaN==NaN, NaN>+Inf, -0.0==+0.0.
+__host__ __device__ inline int CompareWinColPair(const WinDeviceCol &ca, uint32_t ra,
+                                                 const WinDeviceCol &cb, uint32_t rb,
+                                                 bool descending, bool nulls_last) {
+    if (ca.dtype == TQEX_TCR_VARCHAR) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        const uint64_t *sym_a = nullptr;
+        const uint64_t *sym_b = nullptr;
+        const uint8_t *slen_a = nullptr;
+        const uint8_t *slen_b = nullptr;
+        const auto sa = ReadVarcharWinRowDev(ca, ra, sym_a, slen_a);
+        const auto sb = ReadVarcharWinRowDev(cb, rb, sym_b, slen_b);
+        const bool va = (sa.is_null == 0u);
+        const bool vb = (sb.is_null == 0u);
+        if (!va && !vb) return 0;
+        if (va != vb) return nulls_last ? (va ? -1 : 1) : (va ? 1 : -1);
+        const int cmp = tqex_tl::FsstCompareRow(sa, sym_a, slen_a, sb, sym_b, slen_b);
+        return descending ? -cmp : cmp;
+#else
+        (void)ca;
+        (void)ra;
+        (void)cb;
+        (void)rb;
+        (void)descending;
+        (void)nulls_last;
+        return 0;
+#endif
+    }
+
+    const bool va = WinColRowValid(ca, ra);
+    const bool vb = WinColRowValid(cb, rb);
+    if (!va && !vb) return 0;
+    if (va != vb) return nulls_last ? (va ? -1 : 1) : (va ? 1 : -1);
+
+    int cmp = 0;
+    if (ca.dtype == TQEX_TCR_I128) {
+        cmp = CompareI128Vals(static_cast<const TqexTcrI128 *>(ca.data)[ra],
+                              static_cast<const TqexTcrI128 *>(cb.data)[rb]);
+    } else {
+        const uint64_t ka = EncodeWinColOrderU64(ca, ra);
+        const uint64_t kb = EncodeWinColOrderU64(cb, rb);
+        cmp = (ka < kb) ? -1 : ((ka > kb) ? 1 : 0);
+    }
+    return descending ? -cmp : cmp;
+}
+
+// ---------------------------------------------------------------------------
+// Functors (in named namespace to avoid internal-linkage template warnings)
+// ---------------------------------------------------------------------------
+
+struct WinRowCompare {
+    const WinDeviceCol *cols;
+    const uint32_t *flags;
+    uint32_t num_keys;
+
+    __host__ __device__ inline bool operator()(uint32_t a, uint32_t b) const {
+        for (uint32_t k = 0u; k < num_keys; ++k) {
+            const uint32_t fl = flags[k];
+            const int c = CompareWinColPair(cols[k], a, cols[k], b,
+                                            (fl & TQEX_TCR_ORDER_DESC) != 0u,
+                                            (fl & TQEX_TCR_ORDER_NULLS_LAST) != 0u);
+            if (c != 0) return c < 0;
+        }
+        return a < b;
+    }
+};
+
+struct PlusU64Op {
+    __host__ __device__ __forceinline__ uint64_t operator()(uint64_t a, uint64_t b) const {
+        return a + b;
+    }
+};
+
+struct PlusI128SumOp {
+    __host__ __device__ __forceinline__ I128SumState operator()(const I128SumState &a,
+                                                                const I128SumState &b) const {
+        return I128SumState{AddI128Vals(a.sum, b.sum), a.count + b.count, 0ULL};
+    }
+};
+
+struct PlusFloatSumOp {
+    __host__ __device__ __forceinline__ FloatSumState operator()(const FloatSumState &a,
+                                                                 const FloatSumState &b) const {
+        return FloatSumState{a.finite_sum + b.finite_sum,
+                             a.cnt_valid + b.cnt_valid,
+                             a.cnt_nan + b.cnt_nan,
+                             a.cnt_pinf + b.cnt_pinf,
+                             a.cnt_ninf + b.cnt_ninf,
+                             0u};
+    }
+};
+
+struct MinU64ValidOp {
+    __device__ __forceinline__ ValidState<uint64_t> operator()(
+        const ValidState<uint64_t> &a, const ValidState<uint64_t> &b) const {
+        if (a.has_val == 0ULL) return b;
+        if (b.has_val == 0ULL) return a;
+        return ValidState<uint64_t>{(a.val <= b.val) ? a.val : b.val, 1ULL};
+    }
+};
+
+struct MaxU64ValidOp {
+    __device__ __forceinline__ ValidState<uint64_t> operator()(
+        const ValidState<uint64_t> &a, const ValidState<uint64_t> &b) const {
+        if (a.has_val == 0ULL) return b;
+        if (b.has_val == 0ULL) return a;
+        return ValidState<uint64_t>{(a.val >= b.val) ? a.val : b.val, 1ULL};
+    }
+};
+
+struct MinI128ValidOp {
+    __device__ __forceinline__ ValidState<TqexTcrI128> operator()(
+        const ValidState<TqexTcrI128> &a, const ValidState<TqexTcrI128> &b) const {
+        if (a.has_val == 0ULL) return b;
+        if (b.has_val == 0ULL) return a;
+        return ValidState<TqexTcrI128>{
+            (CompareI128Vals(a.val, b.val) <= 0) ? a.val : b.val, 1ULL};
+    }
+};
+
+struct MaxI128ValidOp {
+    __device__ __forceinline__ ValidState<TqexTcrI128> operator()(
+        const ValidState<TqexTcrI128> &a, const ValidState<TqexTcrI128> &b) const {
+        if (a.has_val == 0ULL) return b;
+        if (b.has_val == 0ULL) return a;
+        return ValidState<TqexTcrI128>{
+            (CompareI128Vals(a.val, b.val) >= 0) ? a.val : b.val, 1ULL};
+    }
+};
+
+struct VarcharMinMaxOp {
+    WinDeviceCol col;
+    uint8_t is_max;
+    uint8_t _pad[3];
+
+    __device__ __forceinline__ uint32_t operator()(uint32_t a, uint32_t b) const {
+        if (a == kNullRowSentinel) return b;
+        if (b == kNullRowSentinel) return a;
+        if (a == b) return a;
+        const uint64_t *sym_a = nullptr;
+        const uint64_t *sym_b = nullptr;
+        const uint8_t *slen_a = nullptr;
+        const uint8_t *slen_b = nullptr;
+        const auto sa = ReadVarcharWinRowDev(col, a, sym_a, slen_a);
+        const auto sb = ReadVarcharWinRowDev(col, b, sym_b, slen_b);
+        const int cmp = tqex_tl::FsstCompareRow(sa, sym_a, slen_a, sb, sym_b, slen_b);
+        if (is_max != 0u) {
+            return (cmp >= 0) ? a : b;
+        }
+        return (cmp <= 0) ? a : b;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Device Helpers: Bitmask, Frame Bounds, & O(1) 2-Level RMQ
+// ---------------------------------------------------------------------------
+
+__host__ __device__ __forceinline__ uint64_t WordTailMask(uint64_t w, uint64_t nw, uint64_t n) {
+    if (w + 1ULL < nw) return ~0ULL;
+    const uint64_t rem = n & 63ULL;
+    return (rem == 0ULL) ? ~0ULL : ((1ULL << rem) - 1ULL);
+}
+
+__device__ __forceinline__ uint32_t FloorLog2U32(uint32_t x) {
+    return 31u - static_cast<uint32_t>(__clz(static_cast<int>(x)));
+}
+
+__device__ __forceinline__ int64_t EvalOneBound(int32_t kind, int64_t offset, int64_t pos,
+                                                int64_t part_lo, int64_t part_hi) {
+    switch (kind) {
+    case TQEX_WIN_BOUND_UNBOUNDED_PRECEDING:
+        return part_lo;
+    case TQEX_WIN_BOUND_PRECEDING:
+        return pos - offset;
+    case TQEX_WIN_BOUND_CURRENT_ROW:
+        return pos;
+    case TQEX_WIN_BOUND_FOLLOWING: {
+        const int64_t max_add = kI64Max - pos;
+        return (offset > max_add) ? kI64Max : (pos + offset);
+    }
+    case TQEX_WIN_BOUND_UNBOUNDED_FOLLOWING:
+        return part_hi;
+    default:
+        return part_hi + 1LL;
+    }
+}
+
+__device__ __forceinline__ bool ComputeFrameBounds(
+    int32_t frame_kind, TqexTcrWindowBoundedFrameSpec bounds, uint64_t pos,
+    const uint32_t *part_id, const uint32_t *part_starts, const uint32_t *part_lens,
+    const uint32_t *peer_id, const uint32_t *peer_starts, const uint32_t *peer_lens,
+    uint64_t &part_lo_out, uint64_t &lo_out, uint64_t &hi_out) {
+    const uint32_t p = part_id[pos];
+    const int64_t part_lo = static_cast<int64_t>(part_starts[p]);
+    const int64_t part_hi = part_lo + static_cast<int64_t>(part_lens[p]) - 1LL;
+    part_lo_out = static_cast<uint64_t>(part_lo);
+    if (frame_kind == TQEX_WIN_FRAME_FULL_PARTITION) {
+        lo_out = static_cast<uint64_t>(part_lo);
+        hi_out = static_cast<uint64_t>(part_hi);
+        return true;
+    }
+    if (frame_kind == TQEX_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT) {
+        lo_out = static_cast<uint64_t>(part_lo);
+        hi_out = pos;
+        return true;
+    }
+    if (frame_kind == TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT) {
+        const uint32_t g = peer_id[pos];
+        lo_out = static_cast<uint64_t>(part_lo);
+        hi_out =
+            static_cast<uint64_t>(peer_starts[g]) + static_cast<uint64_t>(peer_lens[g]) - 1ULL;
+        return true;
+    }
+    const int64_t pos_i64 = static_cast<int64_t>(pos);
+    const int64_t raw_lo =
+        EvalOneBound(bounds.start_kind, bounds.start_offset, pos_i64, part_lo, part_hi);
+    const int64_t raw_hi =
+        EvalOneBound(bounds.end_kind, bounds.end_offset, pos_i64, part_lo, part_hi);
+    const int64_t lo = (raw_lo > part_lo) ? raw_lo : part_lo;
+    const int64_t hi = (raw_hi < part_hi) ? raw_hi : part_hi;
+    if (lo > hi) {
+        lo_out = 0ULL;
+        hi_out = 0ULL;
+        return false;
+    }
+    lo_out = static_cast<uint64_t>(lo);
+    hi_out = static_cast<uint64_t>(hi);
+    return true;
+}
+
+template <typename StateT, typename CombineOp>
+__device__ __forceinline__ StateT QueryRmqRange(
+    uint64_t lo, uint64_t hi, const StateT *vals, const StateT *blk_pref, const StateT *blk_suff,
+    const StateT *st, uint64_t num_blocks, CombineOp combine) {
+    const uint64_t b_lo = lo >> kRmqBlockShift;
+    const uint64_t b_hi = hi >> kRmqBlockShift;
+    if (b_lo == b_hi) {
+        StateT acc = vals[lo];
+        for (uint64_t i = lo + 1ULL; i <= hi; ++i) {
+            acc = combine(acc, vals[i]);
+        }
+        return acc;
+    }
+    StateT acc = blk_suff[lo];
+    if (b_lo + 1ULL < b_hi) {
+        const uint64_t m_lo = b_lo + 1ULL;
+        const uint64_t m_hi = b_hi - 1ULL;
+        const uint32_t m_len = static_cast<uint32_t>(m_hi - m_lo + 1ULL);
+        const uint32_t k = FloorLog2U32(m_len);
+        const uint64_t step = 1ULL << k;
+        const StateT *lvl = st + static_cast<uint64_t>(k) * num_blocks;
+        StateT mid = lvl[m_lo];
+        if (m_len > step) {
+            mid = combine(mid, lvl[m_hi - step + 1ULL]);
+        }
+        acc = combine(acc, mid);
+    }
+    acc = combine(acc, blk_pref[hi]);
+    return acc;
+}
+
+}  // namespace tqex_tcr_win_ext

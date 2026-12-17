@@ -444,7 +444,7 @@ void LoadAnalyticalApiLocked(AnalyticalApiLoaderState &state) {
             ResolveSym<TqexFastDeviceCountFn>(loaded, "cudaGetDeviceCount");
     }
 
-    // 1. Grouped Aggregation v2 C ABI (A0..A8 + F1/F2 inline E3 expression fusion)
+    // 1. Grouped Aggregation v2 C ABI (A0..A8 + F1/F2 inline E3 expression fusion + extended ops 12..22)
     state.table.grouped_agg_v2_abi_version_fn =
         ResolveSym<TqexGroupedAggV2AbiVersionFn>(loaded,
                                                  "tqex_grouped_agg_v2_abi_version_v1");
@@ -452,12 +452,14 @@ void LoadAnalyticalApiLocked(AnalyticalApiLoaderState &state) {
         ResolveSym<TqexGroupedAggV2EvalFn>(loaded, "tqex_grouped_agg_v2_eval_v1");
     state.table.grouped_agg_v2_eval_fused =
         ResolveSym<TqexGroupedAggV2EvalFusedFn>(loaded, "tqex_grouped_agg_v2_eval_fused_v1");
+    state.table.grouped_agg_v2_eval_ext =
+        ResolveSym<TqexGroupedAggV2EvalExtFn>(loaded, "tqex_grouped_agg_v2_eval_ext_v1");
     if (state.table.grouped_agg_v2_abi_version_fn != nullptr) {
         state.table.grouped_agg_v2_abi_version =
             state.table.grouped_agg_v2_abi_version_fn();
     }
 
-    // 2. Hash / Range / NLJ Join v2 C ABI (J1..J6)
+    // 2. Hash / Range / NLJ Join v2 C ABI (J1..J6 + F5 SIP Bloom bitmask pushdown)
     state.table.hash_join_v2_abi_version_fn =
         ResolveSym<TqexHashJoinV2AbiVersionFn>(loaded,
                                                "tqex_hash_join_v2_abi_version_v1");
@@ -471,25 +473,35 @@ void LoadAnalyticalApiLocked(AnalyticalApiLoaderState &state) {
         loaded, "tqex_hash_join_v2_build_bloom_v1");
     state.table.hash_join_v2_destroy_bloom = ResolveSym<TqexHashJoinV2DestroyBloomFn>(
         loaded, "tqex_hash_join_v2_destroy_bloom_v1");
+    state.table.hash_join_v2_probe_bloom_bitmask =
+        ResolveSym<TqexHashJoinV2ProbeBloomBitmaskFn>(
+            loaded, "tqex_hash_join_v2_probe_bloom_bitmask_v1");
     if (state.table.hash_join_v2_abi_version_fn != nullptr) {
         state.table.hash_join_v2_abi_version =
             state.table.hash_join_v2_abi_version_fn();
     }
 
-    // 3. Multi-Key Mixed-Type Sort / Bounded TopN v2 C ABI
+    // 3. Multi-Key Mixed-Type Sort / Bounded TopN v2 C ABI (+ F12 inline E3 expr sort keys)
     state.table.sort_v2_abi_version_fn =
         ResolveSym<TqexSortV2AbiVersionFn>(loaded, "tqex_sort_v2_abi_version_v1");
     state.table.sort_v2_multi_key =
         ResolveSym<TqexSortV2MultiKeyFn>(loaded, "tqex_sort_v2_multi_key_v1");
+    state.table.sort_v2_multi_key_expr_filtered =
+        ResolveSym<TqexSortV2MultiKeyExprFilteredFn>(
+            loaded, "tqex_sort_v2_multi_key_expr_filtered_v1");
     if (state.table.sort_v2_abi_version_fn != nullptr) {
         state.table.sort_v2_abi_version = state.table.sort_v2_abi_version_fn();
     }
 
-    // 4. Native TCR Relational Algebra (Window, SetOps, Filter/Project) C ABI
+    // 4. Native TCR Relational Algebra (Window + Bounded/QUALIFY, SetOps, Filter/Project) C ABI
     state.table.tcr_ra_abi_version_fn =
         ResolveSym<TqexTcrRaAbiVersionFn>(loaded, "tqex_tcr_ra_abi_version_v1");
     state.table.tcr_window_eval =
         ResolveSym<TqexTcrWindowEvalFn>(loaded, "tqex_tcr_window_eval_v1");
+    state.table.tcr_window_eval_bounded =
+        ResolveSym<TqexTcrWindowEvalBoundedFn>(loaded, "tqex_tcr_window_eval_bounded_v1");
+    state.table.tcr_window_qualify_topk =
+        ResolveSym<TqexTcrWindowQualifyTopKFn>(loaded, "tqex_tcr_window_qualify_topk_v1");
     state.table.tcr_setop_eval =
         ResolveSym<TqexTcrSetOpEvalFn>(loaded, "tqex_tcr_setop_eval_v1");
     state.table.tcr_ra_filter_project =
@@ -864,6 +876,21 @@ void DispatchGroupedAggV2Fused(const TqexTcrTableDesc &input_table,
     ThrowOnGroupedAggV2Status(status);
 }
 
+void DispatchGroupedAggV2Ext(const TqexTcrTableDesc &input_table,
+                             const TqexGroupAggPlanDesc &plan,
+                             const TqexGroupAggExtSpec *ext_specs_or_null,
+                             TqexGroupAggResultDesc &result_inout,
+                             int32_t device_id) {
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasGroupedAggV2Ext()) {
+        throw NotImplementedException(
+            "Native GPU extended grouped aggregation v2 symbol is unavailable in libtqex_rocm_fast.so");
+    }
+    const int32_t status = api.grouped_agg_v2_eval_ext(
+        &input_table, &plan, ext_specs_or_null, &result_inout, device_id);
+    ThrowOnGroupedAggV2Status(status);
+}
+
 void DispatchHashJoinV2Core(const TqexTcrTableDesc &build_table,
                             const TqexTcrTableDesc &probe_table,
                             const TqexJoinPlanDesc &plan,
@@ -908,6 +935,25 @@ void DispatchHashJoinV2Spec(const TqexTcrTableDesc &build_table,
     ThrowOnJoinV2Status(status);
 }
 
+void DispatchHashJoinV2ProbeBloomBitmask(const TqexJoinBloomFilterHandle &bloom,
+                                         const TqexTcrTableDesc &probe_table,
+                                         const TqexJoinKeySpec *probe_keys,
+                                         uint32_t num_keys,
+                                         const uint64_t *d_in_filter_bitmask_or_null,
+                                         uint64_t *d_out_bitmask,
+                                         uint64_t *h_surviving_count_out,
+                                         int32_t device_id) {
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasHashJoinV2ProbeBloomBitmask()) {
+        throw NotImplementedException(
+            "Native GPU SIP Bloom bitmask probe symbol is unavailable in libtqex_rocm_fast.so");
+    }
+    const int32_t status = api.hash_join_v2_probe_bloom_bitmask(
+        &bloom, &probe_table, probe_keys, num_keys, d_in_filter_bitmask_or_null,
+        d_out_bitmask, h_surviving_count_out, device_id);
+    ThrowOnJoinV2Status(status);
+}
+
 void DispatchSortV2MultiKey(const TqexTcrTableDesc &input_table,
                             const TqexSortPlanDesc &plan, uint32_t *d_out_row_ids,
                             uint64_t *h_out_count, int32_t device_id) {
@@ -921,6 +967,38 @@ void DispatchSortV2MultiKey(const TqexTcrTableDesc &input_table,
     ThrowOnSortV2Status(status);
 }
 
+int32_t TryDispatchSortV2MultiKeyExprFiltered(
+    const TqexTcrTableDesc &input_table, const TqexSortPlanDesc &plan,
+    const TqexExprProgramDesc *const *key_expr_progs_or_null,
+    const uint64_t *d_filter_bitmask_or_null, uint32_t *d_out_row_ids,
+    uint64_t *h_out_count, int32_t device_id) {
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasSortV2MultiKeyExprFiltered()) {
+        return TQEX_SORT_ERR_UNSUPPORTED;
+    }
+    return api.sort_v2_multi_key_expr_filtered(&input_table, &plan, key_expr_progs_or_null,
+                                               d_filter_bitmask_or_null, d_out_row_ids,
+                                               h_out_count, device_id);
+}
+
+void DispatchSortV2MultiKeyExprFiltered(const TqexTcrTableDesc &input_table,
+                                        const TqexSortPlanDesc &plan,
+                                        const TqexExprProgramDesc *const *key_expr_progs_or_null,
+                                        const uint64_t *d_filter_bitmask_or_null,
+                                        uint32_t *d_out_row_ids,
+                                        uint64_t *h_out_count,
+                                        int32_t device_id) {
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasSortV2MultiKeyExprFiltered()) {
+        throw NotImplementedException(
+            "Native GPU filtered expr sort v2 symbol is unavailable in libtqex_rocm_fast.so");
+    }
+    const int32_t status = api.sort_v2_multi_key_expr_filtered(
+        &input_table, &plan, key_expr_progs_or_null, d_filter_bitmask_or_null,
+        d_out_row_ids, h_out_count, device_id);
+    ThrowOnSortV2Status(status);
+}
+
 void DispatchTcrWindow(const TqexTcrTableDesc &input_table,
                        const TqexTcrWindowSpec &spec, TqexTcrColumnView &dst_out,
                        int32_t device_id) {
@@ -931,6 +1009,37 @@ void DispatchTcrWindow(const TqexTcrTableDesc &input_table,
     }
     const int32_t status =
         api.tcr_window_eval(&input_table, &spec, &dst_out, device_id);
+    ThrowOnTcrRaStatus(status);
+}
+
+void DispatchTcrWindowBounded(const TqexTcrTableDesc &input_table,
+                              const TqexTcrWindowSpec &spec,
+                              const TqexTcrWindowBoundedFrameSpec *bounds_or_null,
+                              TqexTcrColumnView &dst_out, int32_t device_id) {
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasTcrWindowBounded()) {
+        throw NotImplementedException(
+            "Native GPU TCR bounded window symbol is unavailable in libtqex_rocm_fast.so");
+    }
+    const int32_t status = api.tcr_window_eval_bounded(
+        &input_table, &spec, bounds_or_null, &dst_out, device_id);
+    ThrowOnTcrRaStatus(status);
+}
+
+void DispatchTcrWindowQualifyTopK(const TqexTcrTableDesc &input_table,
+                                  const TqexTcrWindowSpec &spec, int64_t qualify_k,
+                                  uint8_t strict_lt, uint32_t *d_out_row_ids,
+                                  uint64_t *h_out_count,
+                                  TqexTcrColumnView *out_rank_col_or_null,
+                                  int32_t device_id) {
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasTcrWindowQualifyTopK()) {
+        throw NotImplementedException(
+            "Native GPU TCR QUALIFY Top-K symbol is unavailable in libtqex_rocm_fast.so");
+    }
+    const int32_t status = api.tcr_window_qualify_topk(
+        &input_table, &spec, qualify_k, strict_lt, d_out_row_ids, h_out_count,
+        out_rank_col_or_null, device_id);
     ThrowOnTcrRaStatus(status);
 }
 

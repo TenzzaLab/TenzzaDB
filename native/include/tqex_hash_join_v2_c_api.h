@@ -158,6 +158,18 @@ int32_t tqex_hash_join_v2_build_bloom_v1(const TqexTcrTableDesc *build_table,
 
 int32_t tqex_hash_join_v2_destroy_bloom_v1(TqexJoinBloomFilterHandle *bloom_inout);
 
+/* F5 SIP: Probes a build-side Blocked Bloom + I64 Min/Max filter directly against a
+ * probe/fact table's key columns (supporting FLAT, COL_FIXED_COMP, VARCHAR_NATIVE_REF,
+ * VARCHAR_DICT_REF) and emits an LSB-first bitmask (0 false negatives). */
+int32_t tqex_hash_join_v2_probe_bloom_bitmask_v1(const TqexJoinBloomFilterHandle *bloom,
+                                                 const TqexTcrTableDesc *probe_table,
+                                                 const TqexJoinKeySpec *probe_keys,
+                                                 uint32_t num_keys,
+                                                 const uint64_t *d_in_filter_bitmask_or_null,
+                                                 uint64_t *d_out_bitmask,
+                                                 uint64_t *h_surviving_count_out,
+                                                 int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif

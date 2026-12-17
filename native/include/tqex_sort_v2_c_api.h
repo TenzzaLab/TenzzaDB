@@ -6,6 +6,7 @@
 #ifndef TQEX_SORT_V2_C_API_H
 #define TQEX_SORT_V2_C_API_H
 
+#include "tqex_expr_engine_c_api.h"
 #include "tqex_tcr_primitives_c_api.h"
 
 #include <stddef.h>
@@ -64,6 +65,19 @@ int32_t tqex_sort_v2_multi_key_filtered_v1(const TqexTcrTableDesc *input_table,
                                            uint32_t *d_out_row_ids,
                                            uint64_t *h_out_count,
                                            int32_t device_id);
+
+/* F12: Multi-key GPU sort / bounded Top-N supporting inline E3 expression sort keys.
+ * key_expr_progs_or_null: array of [plan->num_keys] pointers (NULL entry = plain column
+ *   plan->keys[k].col_idx; non-NULL entry = E3 program evaluated over input_table
+ *   for surviving rows before sorting/Top-N). */
+int32_t tqex_sort_v2_multi_key_expr_filtered_v1(
+    const TqexTcrTableDesc *input_table,
+    const TqexSortPlanDesc *plan,
+    const TqexExprProgramDesc *const *key_expr_progs_or_null,
+    const uint64_t *d_filter_bitmask_or_null,
+    uint32_t *d_out_row_ids,
+    uint64_t *h_out_count,
+    int32_t device_id);
 
 #ifdef __cplusplus
 }

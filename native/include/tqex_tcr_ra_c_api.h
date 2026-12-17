@@ -42,6 +42,8 @@ typedef enum TqexTcrWindowFunc {
     TQEX_WIN_MAX = 9,
     TQEX_WIN_COUNT = 10,
     TQEX_WIN_COUNT_STAR = 11,
+    TQEX_WIN_FIRST_VALUE = 12,
+    TQEX_WIN_LAST_VALUE = 13,
 } TqexTcrWindowFunc;
 
 /* Explicitly distinguishes SQL window framing semantics and fails closed on unsupported frames. */
@@ -52,9 +54,26 @@ typedef enum TqexTcrWindowFrameKind {
     TQEX_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT = 1,
     /* RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW (peer-group broadcast via RLE). */
     TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT = 2,
-    /* Unsupported framing (GROUPS, bounded offsets, etc.) -> fail closed. */
+    /* Unsupported framing (GROUPS, bounded RANGE, dynamic offsets, etc.) -> fail closed. */
     TQEX_WIN_FRAME_UNSUPPORTED = 3,
+    /* ROWS BETWEEN start_bound AND end_bound with constant offsets. */
+    TQEX_WIN_FRAME_ROWS_BOUNDED = 4,
 } TqexTcrWindowFrameKind;
+
+typedef enum TqexTcrWindowBoundKind {
+    TQEX_WIN_BOUND_UNBOUNDED_PRECEDING = 0,
+    TQEX_WIN_BOUND_PRECEDING = 1,
+    TQEX_WIN_BOUND_CURRENT_ROW = 2,
+    TQEX_WIN_BOUND_FOLLOWING = 3,
+    TQEX_WIN_BOUND_UNBOUNDED_FOLLOWING = 4,
+} TqexTcrWindowBoundKind;
+
+typedef struct TqexTcrWindowBoundedFrameSpec {
+    int32_t start_kind;   /* TqexTcrWindowBoundKind */
+    int32_t end_kind;     /* TqexTcrWindowBoundKind */
+    int64_t start_offset; /* non-negative offset for PRECEDING / FOLLOWING */
+    int64_t end_offset;   /* non-negative offset for PRECEDING / FOLLOWING */
+} TqexTcrWindowBoundedFrameSpec;
 
 typedef struct TqexTcrWindowSpec {
     int32_t func_kind;  /* TqexTcrWindowFunc */
@@ -107,6 +126,25 @@ int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
                                 const TqexTcrWindowSpec *spec,
                                 TqexTcrColumnView *dst_out,
                                 int32_t device_id);
+
+/* Evaluates window functions with explicit bounded ROWS frame bounds, FIRST_VALUE, LAST_VALUE. */
+int32_t tqex_tcr_window_eval_bounded_v1(const TqexTcrTableDesc *input_table,
+                                        const TqexTcrWindowSpec *spec,
+                                        const TqexTcrWindowBoundedFrameSpec *bounds_or_null,
+                                        TqexTcrColumnView *dst_out,
+                                        int32_t device_id);
+
+/* Fused QUALIFY ROW_NUMBER()/RANK()/DENSE_RANK() <= qualify_k (or < qualify_k when strict_lt != 0)
+ * returning surviving original input row IDs without wide payload materialization.
+ * Optional out_rank_col_or_null writes the matching rank values in surviving row order. */
+int32_t tqex_tcr_window_qualify_topk_v1(const TqexTcrTableDesc *input_table,
+                                        const TqexTcrWindowSpec *spec,
+                                        int64_t qualify_k,
+                                        uint8_t strict_lt,
+                                        uint32_t *d_out_row_ids,
+                                        uint64_t *h_out_count,
+                                        TqexTcrColumnView *out_rank_col_or_null,
+                                        int32_t device_id);
 
 /* Evaluates UNION [ALL], INTERSECT [ALL], and EXCEPT [ALL] with NULL==NULL and NaN==NaN. */
 int32_t tqex_tcr_setop_eval_v1(const TqexTcrTableDesc *lhs_table,

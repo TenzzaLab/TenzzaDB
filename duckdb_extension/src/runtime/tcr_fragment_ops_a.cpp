@@ -10,6 +10,10 @@
 #include "runtime/tcr_column_bridge.hpp"
 #include "runtime/tcr_expr_eval.hpp"
 #include "runtime/tcr_fragment_executor.hpp"
+#include "runtime/tcr_fragment_ops_agg_ext.hpp"
+#include "runtime/tcr_fragment_ops_join_sip.hpp"
+#include "runtime/tcr_fragment_ops_scan_limit.hpp"
+#include "runtime/tcr_fragment_ops_window_ext.hpp"
 #include "runtime/tcr_primitives_api.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
@@ -6217,6 +6221,15 @@ TcrDeviceTable ExecuteScanNode(TcrExecRuntimeState &state, const TcrExecNode &no
 // ============================================================================
 
 TcrDeviceTable ExecuteFilterNode(TcrExecRuntimeState &state, const TcrExecNode &node) {
+    // F9: Fused QUALIFY ROW_NUMBER() / RANK() / DENSE_RANK() <= K Top-K directly over
+    // the WINDOW child's input without materializing wide non-surviving rows.
+    if (node.children.size() == 1u && node.children[0] &&
+        node.children[0]->kind == TcrExecNodeKind::WINDOW) {
+        TcrDeviceTable qualify_out;
+        if (TryExecuteQualifyTopKFilter(state, node, qualify_out)) {
+            return qualify_out;
+        }
+    }
 #ifdef TQEX_PACKED_VARCHAR_130
     if (node.children.size() == 1u && node.children[0] &&
         node.children[0]->kind == TcrExecNodeKind::SEQ_SCAN) {
@@ -8214,6 +8227,12 @@ bool TryExecuteFusedStoreScanProjection(TcrExecRuntimeState &state, const TcrExe
 } // namespace
 
 TcrDeviceTable ExecuteProjectionNode(TcrExecRuntimeState &state, const TcrExecNode &node) {
+    if (node.is_scalar_subquery_error_guard) {
+        TcrDeviceTable guard_out;
+        if (TryExecuteScalarSubqueryErrorGuardProjection(state, node, guard_out)) {
+            return guard_out;
+        }
+    }
     TcrDeviceTable bypassed;
     if (TryExecuteHostCompressSortDecompressBypass(state, node, bypassed)) {
         return bypassed;
@@ -16621,6 +16640,15 @@ bool TryPrepareNarrowedExtractProjAggInput(TcrExecRuntimeState &state, const Tcr
 TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExecNode &node,
                                         const GroupedAggExecOptions *override_opts,
                                         CapturedAggWorkTable *captured_work_out) {
+    if (node.has_extended_aggs || node.has_grouping_sets) {
+        TcrDeviceTable ext_out;
+        if (TryExecuteExtendedOrGroupingSetsAggregate(state, node, ext_out)) {
+            if (captured_work_out != nullptr) {
+                captured_work_out->valid = false;
+            }
+            return ext_out;
+        }
+    }
     if (override_opts == nullptr) {
         TcrDeviceTable meta_out;
         if (TryTzdbMetadataCountStar(state, node, meta_out)) {
@@ -16631,9 +16659,16 @@ TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExe
             return meta_out;
         }
 #endif
+        TcrDeviceTable star_agg_out;
+        if (TryExecuteStarJoinAggFusion(state, node, star_agg_out)) {
+            if (captured_work_out != nullptr) {
+                captured_work_out->valid = false;
+            }
+            return star_agg_out;
+        }
     }
 
-    if (node.groups.size() >= 2u) {
+    if (!node.is_two_stage_gpu_agg && node.groups.size() >= 2u) {
         TcrDeviceTable stripped_out;
         if (TryExecuteAggregateWithStrippedGroupKeys(state, node, override_opts, captured_work_out,
                                                      stripped_out)) {
@@ -16707,8 +16742,12 @@ TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExe
     } else {
         bool prepared_special = false;
         bool empty_special = false;
+        if (node.is_two_stage_gpu_agg && TryPrepareTwoStageGpuAggInput(state, node, input)) {
+            prepared_special = true;
+        }
 #ifdef TQEX_PACKED_VARCHAR_130
-        if (TryPrepareFusedCondCaseAggInput(state, node, input, pre_eval_keys, has_pre_eval_key,
+        if (!prepared_special &&
+            TryPrepareFusedCondCaseAggInput(state, node, input, pre_eval_keys, has_pre_eval_key,
                                             empty_special)) {
             prepared_special = true;
         }
@@ -18641,6 +18680,7 @@ bool TryExecuteTopNOverAggregate(TcrExecRuntimeState &state, const TcrExecNode &
         agg_node = agg_node->children[0].get();
     }
     if (!agg_node || agg_node->kind != TcrExecNodeKind::AGGREGATE || agg_node->groups.empty() ||
+        agg_node->has_extended_aggs || agg_node->has_grouping_sets ||
         agg_node->expressions.empty() ||
         agg_node->expressions.size() > TQEX_GROUPED_AGG_MAX_AGGS) {
         return false;
@@ -19442,6 +19482,7 @@ bool TryExecuteLimitOverAggregate(TcrExecRuntimeState &state, const TcrExecNode 
         agg_node = agg_node->children[0].get();
     }
     if (!agg_node || agg_node->kind != TcrExecNodeKind::AGGREGATE || agg_node->groups.empty() ||
+        agg_node->has_extended_aggs || agg_node->has_grouping_sets ||
         agg_node->expressions.empty() ||
         agg_node->expressions.size() > TQEX_GROUPED_AGG_MAX_AGGS) {
         return false;
@@ -19805,6 +19846,14 @@ TcrDeviceTable ExecuteSortOrTopNOnTable(TcrExecRuntimeState &state, const TcrExe
         EnsureHostTableUploadedToGpu(state, input);
     }
 
+    // F12: Filter + inline E3 expression sort key + Top-N / Order-By fast path.
+    {
+        TcrDeviceTable expr_sorted;
+        if (TryExecuteFusedExprSortOnTable(state, node, input, expr_sorted)) {
+            return expr_sorted;
+        }
+    }
+
     const bool is_topn = (node.kind == TcrExecNodeKind::TOP_N);
     const bool force_full_sort = (state.forced_variant == "sort.v2_multi_key_gpu");
     const bool use_topn_mode = is_topn && !force_full_sort;
@@ -20073,7 +20122,18 @@ TcrDeviceTable ExecuteSortOrTopNNode(TcrExecRuntimeState &state, const TcrExecNo
         }
 #endif
     }
-    TcrDeviceTable input = ExecuteTcrExecNode(state, *node.children[0]);
+    TcrDeviceTable fallback_child;
+    bool has_fallback_child = false;
+    {
+        TcrDeviceTable fused_expr_out;
+        if (TryExecuteFusedExprSortTopN(state, node, fused_expr_out, &fallback_child,
+                                        &has_fallback_child)) {
+            return fused_expr_out;
+        }
+    }
+    TcrDeviceTable input = has_fallback_child
+                               ? std::move(fallback_child)
+                               : ExecuteTcrExecNode(state, *node.children[0]);
     return ExecuteSortOrTopNOnTable(state, node, std::move(input));
 }
 
@@ -20081,6 +20141,9 @@ TcrDeviceTable ExecuteLimitNode(TcrExecRuntimeState &state, const TcrExecNode &n
     {
         TcrDeviceTable fused_out;
         if (TryExecuteLimitOverAggregate(state, node, fused_out)) {
+            return fused_out;
+        }
+        if (TryExecuteEarlyStopScanLimit(state, node, fused_out)) {
             return fused_out;
         }
     }
