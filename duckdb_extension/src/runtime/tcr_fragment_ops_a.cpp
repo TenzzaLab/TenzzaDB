@@ -5686,7 +5686,7 @@ bool TryExecuteStoreScanOrFilter(TcrExecRuntimeState &state, const TcrExecNode &
     const bool keep_lazy_bitmask =
         has_sel && !any_rowid_out && !prefer_selective_cold_out && surviving > 0ULL &&
         has_lazy_mask_source &&
-        (surviving > src.total_rows / 4ULL ||
+        ((src.total_rows > 4096ULL && surviving > src.total_rows / 4ULL) ||
          (allow_lazy_varchar_mask && any_varchar_out && surviving > varchar_lazy_min));
 
     auto emit_lazy_bitmask_table = [&]() -> bool {
@@ -7036,7 +7036,70 @@ TcrDeviceTable ExecuteProjectionNodeWithInput(TcrExecRuntimeState &state, const 
                 continue;
             }
             const Expression &e = *node.expressions[i];
-            if (ExprContainsErrorFunction(e)) {
+            // Compact filtered-out dead rows before evaluating expressions that can throw
+            // or fail-closed on invalid/non-1:1 inputs (error(), UPPER/LOWER, non-TRY CAST).
+            auto expr_can_trap_dead_row = [](const Expression &root_e) -> bool {
+                std::function<bool(const Expression &, int)> walk =
+                    [&](const Expression &cur, int depth) -> bool {
+                    if (depth > 32) return true;
+                    const ExpressionClass cls = cur.GetExpressionClass();
+                    if (cls == ExpressionClass::BOUND_FUNCTION) {
+                        const auto &fn = cur.Cast<BoundFunctionExpression>();
+                        const std::string ln = StringUtil::Lower(fn.function.name);
+                        if (ln == "error" || ln == "lower" || ln == "lcase" || ln == "upper" ||
+                            ln == "ucase") {
+                            return true;
+                        }
+                        for (size_t k = 0u; k < fn.children.size(); ++k) {
+                            if (fn.children[k] && walk(*fn.children[k], depth + 1)) return true;
+                        }
+                        return false;
+                    }
+                    if (cls == ExpressionClass::BOUND_CAST) {
+                        const auto &ce = cur.Cast<BoundCastExpression>();
+                        if (!ce.try_cast && ce.child &&
+                            ce.child->return_type.id() == LogicalTypeId::VARCHAR &&
+                            ce.return_type.id() != LogicalTypeId::VARCHAR) {
+                            return true;
+                        }
+                        return ce.child && walk(*ce.child, depth + 1);
+                    }
+                    if (cls == ExpressionClass::BOUND_CASE) {
+                        const auto &cse = cur.Cast<BoundCaseExpression>();
+                        for (size_t k = 0u; k < cse.case_checks.size(); ++k) {
+                            if ((cse.case_checks[k].when_expr &&
+                                 walk(*cse.case_checks[k].when_expr, depth + 1)) ||
+                                (cse.case_checks[k].then_expr &&
+                                 walk(*cse.case_checks[k].then_expr, depth + 1))) {
+                                return true;
+                            }
+                        }
+                        return cse.else_expr && walk(*cse.else_expr, depth + 1);
+                    }
+                    if (cls == ExpressionClass::BOUND_OPERATOR) {
+                        const auto &op = cur.Cast<BoundOperatorExpression>();
+                        for (size_t k = 0u; k < op.children.size(); ++k) {
+                            if (op.children[k] && walk(*op.children[k], depth + 1)) return true;
+                        }
+                        return false;
+                    }
+                    if (cls == ExpressionClass::BOUND_COMPARISON) {
+                        const auto &cmp = cur.Cast<BoundComparisonExpression>();
+                        return (cmp.left && walk(*cmp.left, depth + 1)) ||
+                               (cmp.right && walk(*cmp.right, depth + 1));
+                    }
+                    if (cls == ExpressionClass::BOUND_CONJUNCTION) {
+                        const auto &cj = cur.Cast<BoundConjunctionExpression>();
+                        for (size_t k = 0u; k < cj.children.size(); ++k) {
+                            if (cj.children[k] && walk(*cj.children[k], depth + 1)) return true;
+                        }
+                        return false;
+                    }
+                    return false;
+                };
+                return walk(root_e, 0);
+            };
+            if (ExprContainsErrorFunction(e) || expr_can_trap_dead_row(e)) {
                 need_compact = true;
                 break;
             }
