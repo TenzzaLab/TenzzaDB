@@ -395,6 +395,7 @@ private:
         if (op.type == LogicalOperatorType::LOGICAL_GET) {
             auto &get = op.Cast<LogicalGet>();
             auto &column_ids = get.GetColumnIds();
+            bindings.reserve(bindings.size() + column_ids.size());
             for (idx_t index = 0; index < column_ids.size(); index++) {
                 const auto &column_id = column_ids[index];
                 if (column_id.IsRowIdColumn() || column_id.IsEmptyColumn()) {
@@ -410,6 +411,7 @@ private:
             return;
         }
         auto &projection = op.Cast<LogicalProjection>();
+        bindings.reserve(bindings.size() + projection.expressions.size());
         for (idx_t index = 0; index < projection.expressions.size(); index++) {
             BaseColumnIdentity identity;
             if (ResolveExpression(*projection.expressions[index], identity)) {
@@ -667,7 +669,7 @@ bool CanonicalSemanticFilter(ClientContext &context,
     if (expression.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
         expression.GetExpressionType() == ExpressionType::COMPARE_IN) {
         auto &in = expression.Cast<BoundOperatorExpression>();
-        if (in.children.size() < 2) {
+        if (in.children.size() < 2 || in.children.size() >= 6) {
             return false;
         }
         BaseColumnIdentity identity;
@@ -834,15 +836,53 @@ bool CanonicalMarkJoinInFilter(const LogicalFilter &filter,
     return true;
 }
 
+bool TryCaptureDirectInFilter(const BoundOperatorExpression &op,
+                              const BaseColumnResolver &resolver,
+                              TqexSemanticFilterCapture &capture) {
+    BaseColumnIdentity identity;
+    if (op.children.size() < 2 || !resolver.ResolveExpression(*op.children[0], identity)) {
+        return false;
+    }
+    for (idx_t index = 1; index < op.children.size(); index++) {
+        if (!op.children[index]->IsFoldable()) return false;
+    }
+    AddPassthroughColumn(identity, capture);
+    return true;
+}
+
+bool TryCaptureDirectDistinctFilter(const BoundComparisonExpression &comparison,
+                                    const BaseColumnResolver &resolver,
+                                    TqexSemanticFilterCapture &capture) {
+    const auto cmp = comparison.GetExpressionType();
+    if (cmp != ExpressionType::COMPARE_DISTINCT_FROM &&
+        cmp != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+        return false;
+    }
+    BaseColumnIdentity dist_id;
+    if ((comparison.right->IsFoldable() && resolver.ResolveExpression(*comparison.left, dist_id)) ||
+        (comparison.left->IsFoldable() && resolver.ResolveExpression(*comparison.right, dist_id))) {
+        AddPassthroughColumn(dist_id, capture);
+        return true;
+    }
+    return false;
+}
+
 void CaptureNestedWhitelistedFilters(
     ClientContext &context, const Expression &expression,
     const BaseColumnResolver &resolver, TqexSemanticFilterCapture &capture) {
     if (expression.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
-        expression.GetExpressionType() == ExpressionType::COMPARE_IN) {
-        string canonical;
-        if (CanonicalSemanticFilter(context, expression, resolver, canonical) ||
-            HasAmbiguousIntegralFilterConstant(expression, resolver)) {
-            MarkIncompleteFilterCapture(expression, resolver, capture);
+        (expression.GetExpressionType() == ExpressionType::COMPARE_IN ||
+         expression.GetExpressionType() == ExpressionType::COMPARE_NOT_IN)) {
+        if (TryCaptureDirectInFilter(expression.Cast<BoundOperatorExpression>(),
+                                     resolver, capture)) {
+            return;
+        }
+        if (expression.GetExpressionType() == ExpressionType::COMPARE_IN) {
+            string canonical;
+            if (CanonicalSemanticFilter(context, expression, resolver, canonical) ||
+                HasAmbiguousIntegralFilterConstant(expression, resolver)) {
+                MarkIncompleteFilterCapture(expression, resolver, capture);
+            }
         }
         return;
     }
@@ -857,6 +897,11 @@ void CaptureNestedWhitelistedFilters(
         for (auto &child : conjunction.children) {
             CaptureNestedWhitelistedFilters(context, *child, resolver, capture);
         }
+        return;
+    }
+    if (expression.GetExpressionClass() == ExpressionClass::BOUND_COMPARISON &&
+        TryCaptureDirectDistinctFilter(
+            expression.Cast<BoundComparisonExpression>(), resolver, capture)) {
         return;
     }
     if (expression.GetExpressionClass() == ExpressionClass::BOUND_COMPARISON &&
@@ -906,6 +951,14 @@ void CaptureFilterExpression(ClientContext &context, const Expression &expressio
         return;
     }
     if (expression.GetExpressionClass() != ExpressionClass::BOUND_COMPARISON) {
+        if (expression.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR &&
+            (expression.GetExpressionType() == ExpressionType::COMPARE_IN ||
+             expression.GetExpressionType() == ExpressionType::COMPARE_NOT_IN)) {
+            if (TryCaptureDirectInFilter(expression.Cast<BoundOperatorExpression>(),
+                                         resolver, capture)) {
+                return;
+            }
+        }
         if (expression.GetExpressionType() == ExpressionType::COMPARE_IN ||
             (expression.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
              expression.GetExpressionType() == ExpressionType::CONJUNCTION_OR)) {
@@ -917,6 +970,9 @@ void CaptureFilterExpression(ClientContext &context, const Expression &expressio
     }
 
     auto &comparison = expression.Cast<BoundComparisonExpression>();
+    if (TryCaptureDirectDistinctFilter(comparison, resolver, capture)) {
+        return;
+    }
     if (!IsConstantFilterComparison(comparison.GetExpressionType())) {
         if (HasAmbiguousIntegralFilterConstant(expression, resolver)) {
             MarkIncompleteFilterCapture(expression, resolver, capture);
@@ -1151,7 +1207,7 @@ bool HasSemanticFilterOnColumn(const TqexSemanticFilterCapture &capture,
             return true;
         }
     }
-    return false;
+    return CaptureContainsPassthroughColumn(capture, candidate);
 }
 
 bool ConstantMatchesSignature(const ConstantFilter &filter,
@@ -1292,7 +1348,11 @@ void MarkOptimizerDerivedJoinRangeFilters(LogicalOperator &plan,
 }
 
 bool ExpressionContainsStatusFunction(const Expression &expr) {
-    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+    const auto cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    if (cls == ExpressionClass::BOUND_FUNCTION) {
         const auto &fn = expr.Cast<BoundFunctionExpression>();
         if (fn.function.name == TQEX_WARMUP_RUNTIME_FUNCTION) {
             return true;
@@ -1742,6 +1802,18 @@ bool TryParseValidGpuDeviceId(const string &norm_device, int32_t &dev_id_out) {
     return true;
 }
 
+KernelRegistry &EnsureAllKernelVariantsRegisteredOnce() {
+    KernelRegistry &registry = KernelRegistry::Instance();
+    static const bool registered = [&]() {
+        registry.EnsureBuiltinRegistered();
+        RegisterStringExprEngineVariants();
+        EnsureWave4KernelVariantsRegistered(registry);
+        return true;
+    }();
+    (void)registered;
+    return registry;
+}
+
 void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
     tqex::NativePhaseScope phase_scope("hook_optimize");
     if (plan && PlanContainsDml(*plan)) {
@@ -1787,10 +1859,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
         return;
     }
 
-    KernelRegistry &registry = KernelRegistry::Instance();
-    registry.EnsureBuiltinRegistered();
-    RegisterStringExprEngineVariants();
-    EnsureWave4KernelVariantsRegistered(registry);
+    KernelRegistry &registry = EnsureAllKernelVariantsRegisteredOnce();
 
     const string norm_device = NormalizeTqexDevice(GetTqexDevice(input.context));
     int32_t gpu_dev_id = 0;
@@ -1799,8 +1868,10 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
     auto get_fast_gpu_ready = [&]() -> bool {
         if (!fast_gpu_checked) {
             fast_gpu_checked = true;
-            fast_gpu_cached =
-                TryParseValidGpuDeviceId(norm_device, gpu_dev_id) && IsFastOnlyGpuRuntimeReady();
+            fast_gpu_cached = (norm_device != "cpu") && IsFastOnlyGpuRuntimeReady() &&
+                              ((norm_device == "auto")
+                                   ? (gpu_dev_id = 0, true)
+                                   : TryParseValidGpuDeviceId(norm_device, gpu_dev_id));
         }
         return fast_gpu_cached;
     };
@@ -2142,12 +2213,9 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
          candidate.decision.code != TqexSupportCode::NOT_EVALUATED);
     const std::string forced_variant = KernelSelector::ActiveForcedVariantEnv();
     if (prepares_select && !forced_variant.empty()) {
-        KernelRegistry::Instance().EnsureBuiltinRegistered();
-        RegisterStringExprEngineVariants();
-        EnsureWave4KernelVariantsRegistered(KernelRegistry::Instance());
+        KernelRegistry &registry = EnsureAllKernelVariantsRegisteredOnce();
         PhysicalKernelDescriptor forced_desc;
-        const bool forced_known =
-            KernelRegistry::Instance().FindById(forced_variant, forced_desc);
+        const bool forced_known = registry.FindById(forced_variant, forced_desc);
         const bool is_cpu_device = NormalizeTqexDevice(GetTqexDevice(context)) == "cpu";
         string forced_fail_detail;
         if (!forced_known) {

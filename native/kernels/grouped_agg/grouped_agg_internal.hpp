@@ -4479,6 +4479,517 @@ __device__ inline void FusedMultiCombFlushToSoa(const GaggAggSet &aggs, const Ag
     }
 }
 
+// Ultra-lean compile-time 512/256/128-slot write-once direct-mapped SMEM combiner (2048 pool words
+// = 16 KiB pool + <= 2 KiB slot table -> 4-5 blocks/SM on sm_89, 3 blocks/CU on ROCm).
+// Uses overflow-proof 64-bit block accumulation for narrow integer (<= 32-bit, including narrowed
+// fixed_width <= 4 on I64 columns) SUM/AVG and shares unfiltered COUNT(*) slot counts for non-null
+// SUM/AVG, quadrupling effective combiner capacity (64/128 -> 512 slots) and cutting global atomics.
+constexpr uint32_t kLocalMultiCombPoolWords = 2048u;
+constexpr uint64_t kLocalMultiNarrowMaxRows = 1ULL << 30u; // <= 1.07B rows: max |sum| < 2^62 < INT64_MAX
+
+enum : uint8_t {
+    kLocalCombFull = 0u,
+    kLocalCombNarrow2W = 1u,
+    kLocalCombNarrowShareCstar = 2u,
+    kLocalCombF64ShareCstar = 3u,
+};
+
+__host__ __device__ inline int8_t LocalFindFirstUnfilteredCstar(const GaggAggSet &aggs) {
+    for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+        const GaggAggDesc &ad = aggs.aggs[a];
+        if (ad.agg_op == TQEX_GAGG_OP_COUNT_STAR && ad.has_filter == 0u) {
+            return static_cast<int8_t>(a);
+        }
+    }
+    return -1;
+}
+
+__host__ __device__ inline bool LocalIsNarrowI64SumSafe(const GaggAggDesc &ad,
+                                                        bool narrow_rows_ok) {
+    if (!narrow_rows_ok) return false;
+    if (ad.agg_op != TQEX_GAGG_OP_SUM_I128 &&
+        !(ad.agg_op == TQEX_GAGG_OP_AVG && ad.is_int_avg != 0u)) {
+        return false;
+    }
+    if (ad.val_transform != TQEX_GAGG_VAL_IDENTITY) return true;
+    const uint8_t dt = ad.val_col.dtype;
+    if (dt == TQEX_TCR_I8 || dt == TQEX_TCR_U8 || dt == TQEX_TCR_I16 || dt == TQEX_TCR_U16 ||
+        dt == TQEX_TCR_I32 || dt == TQEX_TCR_U32) {
+        return true;
+    }
+    return (dt == TQEX_TCR_I64 && ad.val_col.fixed_width > 0u && ad.val_col.fixed_width <= 4u);
+}
+
+__host__ __device__ inline uint8_t LocalCombModeForAgg(const GaggAggDesc &ad, bool narrow_rows_ok,
+                                                       int8_t first_cstar) {
+    const bool always_non_null = (ad.has_filter == 0u) && (ad.val_col.has_nulls == 0u) &&
+                                 (ad.val_transform == TQEX_GAGG_VAL_IDENTITY);
+    if (LocalIsNarrowI64SumSafe(ad, narrow_rows_ok)) {
+        return (always_non_null && first_cstar >= 0) ? kLocalCombNarrowShareCstar
+                                                     : kLocalCombNarrow2W;
+    }
+    if (always_non_null && first_cstar >= 0 &&
+        (ad.agg_op == TQEX_GAGG_OP_SUM_F64 ||
+         (ad.agg_op == TQEX_GAGG_OP_AVG && ad.is_int_avg == 0u))) {
+        return kLocalCombF64ShareCstar;
+    }
+    return kLocalCombFull;
+}
+
+__host__ __device__ inline uint32_t LocalCombWordsForAgg(const GaggAggDesc &ad, bool narrow_rows_ok,
+                                                         int8_t first_cstar) {
+    const uint8_t mode = LocalCombModeForAgg(ad, narrow_rows_ok, first_cstar);
+    if (mode == kLocalCombNarrow2W) return 2u;
+    if (mode == kLocalCombNarrowShareCstar || mode == kLocalCombF64ShareCstar) return 1u;
+    return AggCombWordsPerSlot(ad, /*bypass_varchar_mm=*/true);
+}
+
+__host__ __device__ inline uint32_t LocalCombTotalWords(const GaggAggSet &aggs,
+                                                        bool narrow_rows_ok) {
+    const int8_t first_cstar = LocalFindFirstUnfilteredCstar(aggs);
+    uint32_t total = 0u;
+    for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+        total += LocalCombWordsForAgg(aggs.aggs[a], narrow_rows_ok, first_cstar);
+    }
+    return total;
+}
+
+template <uint32_t kCombSlots, uint32_t kPoolWords>
+__device__ inline uint32_t LocalMultiCombSetup(const GaggAggSet &aggs, bool narrow_rows_ok,
+                                               int8_t first_cstar, uint32_t *s_slot,
+                                               SmemWord64 *s_pool, uint16_t *s_agg_off,
+                                               uint8_t *s_agg_mode) {
+    const uint32_t tid = threadIdx.x;
+    uint32_t words_per_slot = 0u;
+    bool has_min_fixed = false;
+    for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+        const uint8_t mode = LocalCombModeForAgg(aggs.aggs[a], narrow_rows_ok, first_cstar);
+        const uint32_t w = LocalCombWordsForAgg(aggs.aggs[a], narrow_rows_ok, first_cstar);
+        if (tid == 0u) {
+            s_agg_off[a] = static_cast<uint16_t>(words_per_slot);
+            s_agg_mode[a] = mode;
+        }
+        words_per_slot += w;
+        if (w > 0u && aggs.aggs[a].agg_op == TQEX_GAGG_OP_MIN &&
+            !IsRowIdMinMaxCol(aggs.aggs[a].val_col)) {
+            has_min_fixed = true;
+        }
+    }
+    if (words_per_slot == 0u || (words_per_slot * kCombSlots) > kPoolWords) {
+        __syncthreads();
+        return 0u;
+    }
+    const uint32_t total_words = kCombSlots * words_per_slot;
+    for (uint32_t i = tid; i < total_words; i += kBlockThreads) s_pool[i].u = 0ULL;
+    for (uint32_t cs = tid; cs < kCombSlots; cs += kBlockThreads) s_slot[cs] = kEmptyRowId;
+    __syncthreads();
+    if (has_min_fixed) {
+        for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+            const GaggAggDesc &ad = aggs.aggs[a];
+            if (ad.agg_op == TQEX_GAGG_OP_MIN && !IsRowIdMinMaxCol(ad.val_col)) {
+                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * kCombSlots;
+                for (uint32_t cs = tid; cs < kCombSlots; cs += kBlockThreads) {
+                    s_pool[base + cs].u = 0xFFFFFFFFFFFFFFFFULL;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    return words_per_slot;
+}
+
+template <uint32_t kCombSlots>
+__device__ inline uint32_t LocalMultiCombLookup(uint32_t *s_slot, uint32_t slot) {
+    constexpr uint32_t kShift =
+        (kCombSlots >= 512u) ? 9u : ((kCombSlots >= 256u) ? 8u : ((kCombSlots >= 128u) ? 7u : 6u));
+    const uint32_t cs = (slot ^ (slot >> kShift)) & (kCombSlots - 1u);
+    uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&s_slot[cs]);
+    if (cur == kEmptyRowId) {
+        const uint32_t prev = atomicCAS(&s_slot[cs], kEmptyRowId, slot);
+        cur = (prev == kEmptyRowId) ? slot : prev;
+    }
+    return (cur == slot) ? cs : kCombSlots;
+}
+
+template <uint32_t kCombSlots>
+__device__ inline void LocalRegCoalFlushSlotToSmem(const GaggAggDesc &ad, SmemWord64 *s_pool,
+                                                   uint16_t agg_off, uint8_t mode, uint32_t cs,
+                                                   RegCoalSlot &st) {
+    if (st.cnt == 0ULL) return;
+    if (mode == kLocalCombFull) {
+        RegCoalFlushSlotToSmem<kCombSlots>(ad, s_pool, agg_off, cs, st);
+        return;
+    }
+    const uint32_t base = static_cast<uint32_t>(agg_off) * kCombSlots;
+    if (mode == kLocalCombNarrowShareCstar) {
+        if (st.a.u != 0ULL) AtomicAddU64(&s_pool[base + cs].u, st.a.u);
+    } else if (mode == kLocalCombNarrow2W) {
+        if (st.a.u != 0ULL) AtomicAddU64(&s_pool[base + cs].u, st.a.u);
+        if (ad.agg_op == TQEX_GAGG_OP_SUM_I128) {
+            if (*reinterpret_cast<const volatile uint64_t *>(&s_pool[base + kCombSlots + cs].u) ==
+                0ULL) {
+                AtomicAddU64(&s_pool[base + kCombSlots + cs].u, 1ULL);
+            }
+        } else {
+            AtomicAddU64(&s_pool[base + kCombSlots + cs].u, st.cnt);
+        }
+    } else {
+        AtomicAddF64(&s_pool[base + cs].d, st.a.d);
+    }
+    st.a.u = 0ULL;
+    st.hi = 0LL;
+    st.cnt = 0ULL;
+}
+
+template <uint32_t kCombSlots>
+__device__ inline void LocalMultiCombFlushRegSingle(
+    const GaggAggSet &aggs, const AggSoaSet &slot_soa, const RegCoalPlan &rp, uint32_t *s_slot,
+    SmemWord64 *s_pool, const uint16_t *s_agg_off, const uint8_t *s_agg_mode, bool comb_on,
+    uint32_t slot, uint64_t &cstar_run, RegCoalSlot &s0) {
+    if (cstar_run == 0ULL && s0.cnt == 0ULL) return;
+    const uint32_t cs = comb_on ? LocalMultiCombLookup<kCombSlots>(s_slot, slot) : kCombSlots;
+    if (cs < kCombSlots) {
+        if (cstar_run != 0ULL) {
+            uint32_t m = rp.cstar_mask;
+            while (m != 0u) {
+                const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
+                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * kCombSlots;
+                AtomicAddU64(&s_pool[base + cs].u, cstar_run);
+                m &= (m - 1u);
+            }
+            cstar_run = 0ULL;
+        }
+        if (rp.num_coal >= 1u) {
+            const uint32_t a0 = rp.coal_idx[0];
+            LocalRegCoalFlushSlotToSmem<kCombSlots>(aggs.aggs[a0], s_pool, s_agg_off[a0],
+                                                    s_agg_mode[a0], cs, s0);
+        }
+    } else {
+        if (cstar_run != 0ULL) {
+            uint32_t m = rp.cstar_mask;
+            while (m != 0u) {
+                const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
+                AtomicAddU64(&slot_soa.ptrs[a].u64_a[slot], cstar_run);
+                m &= (m - 1u);
+            }
+            cstar_run = 0ULL;
+        }
+        if (rp.num_coal >= 1u) {
+            const uint32_t a0 = rp.coal_idx[0];
+            RegCoalFlushSlotToSoa(aggs.aggs[a0], slot_soa.ptrs[a0], slot, s0);
+        }
+    }
+}
+
+template <uint32_t kCombSlots>
+__device__ inline void LocalMultiCombFlushReg(const GaggAggSet &aggs, const AggSoaSet &slot_soa,
+                                              const RegCoalPlan &rp, uint32_t *s_slot,
+                                              SmemWord64 *s_pool, const uint16_t *s_agg_off,
+                                              const uint8_t *s_agg_mode, bool comb_on,
+                                              uint32_t slot, uint64_t &cstar_run, RegCoalSlot &s0,
+                                              RegCoalSlot &s1) {
+    if (cstar_run == 0ULL && s0.cnt == 0ULL && s1.cnt == 0ULL) return;
+    const uint32_t cs = comb_on ? LocalMultiCombLookup<kCombSlots>(s_slot, slot) : kCombSlots;
+    if (cs < kCombSlots) {
+        if (cstar_run != 0ULL) {
+            uint32_t m = rp.cstar_mask;
+            while (m != 0u) {
+                const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
+                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * kCombSlots;
+                AtomicAddU64(&s_pool[base + cs].u, cstar_run);
+                m &= (m - 1u);
+            }
+            cstar_run = 0ULL;
+        }
+        if (rp.num_coal >= 1u) {
+            const uint32_t a0 = rp.coal_idx[0];
+            LocalRegCoalFlushSlotToSmem<kCombSlots>(aggs.aggs[a0], s_pool, s_agg_off[a0],
+                                                    s_agg_mode[a0], cs, s0);
+        }
+        if (rp.num_coal >= 2u) {
+            const uint32_t a1 = rp.coal_idx[1];
+            LocalRegCoalFlushSlotToSmem<kCombSlots>(aggs.aggs[a1], s_pool, s_agg_off[a1],
+                                                    s_agg_mode[a1], cs, s1);
+        }
+    } else {
+        RegCoalFlushToSoa(aggs, slot_soa, rp, slot, cstar_run, s0, s1);
+    }
+}
+
+template <int kValXformMode, uint32_t kCombSlots>
+__device__ inline void LocalMultiCombAccumDirectMask(
+    const GaggAggSet &aggs, const AggSoaSet &slot_soa, uint16_t direct_mask, uint32_t *s_slot,
+    SmemWord64 *s_pool, const uint16_t *s_agg_off, const uint8_t *s_agg_mode, bool comb_on,
+    uint32_t slot, uint32_t row, uint32_t *seg_hint = nullptr) {
+    const uint32_t cs = comb_on ? LocalMultiCombLookup<kCombSlots>(s_slot, slot) : kCombSlots;
+    uint32_t m = direct_mask;
+    while (m != 0u) {
+        const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
+        m &= (m - 1u);
+        const GaggAggDesc &ad = aggs.aggs[a];
+        if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, row)) continue;
+        const AggSoaPtrs &p = slot_soa.ptrs[a];
+        const bool hit = (cs < kCombSlots);
+        if (ad.agg_op == TQEX_GAGG_OP_COUNT_STAR) {
+            if (hit) {
+                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * kCombSlots;
+                AtomicAddU64(&s_pool[base + cs].u, 1ULL);
+            } else {
+                AtomicAddU64(&p.u64_a[slot], 1ULL);
+            }
+            continue;
+        }
+        bool has_vlen = false;
+        int64_t vlen = 0LL;
+        if constexpr (kValXformMode != 0) {
+            if (ad.val_transform != TQEX_GAGG_VAL_IDENTITY) {
+                uint32_t local_seg = (seg_hint != nullptr) ? *seg_hint : 0xFFFFFFFFu;
+                vlen = (kValXformMode == 1)
+                           ? LoadVarcharTransformedLenLeafDev(ad.val_col, row, local_seg)
+                           : LoadVarcharTransformedLenDevWithHint(ad.val_col, row, local_seg);
+                if (seg_hint != nullptr) *seg_hint = local_seg;
+                if (vlen < 0LL) continue;
+                has_vlen = true;
+            }
+        }
+        if (!has_vlen && !ColRowValidFixed(ad.val_col, row)) {
+            continue;
+        }
+        const uint32_t base = hit ? (static_cast<uint32_t>(s_agg_off[a]) * kCombSlots) : 0u;
+        const uint8_t mode = hit ? s_agg_mode[a] : kLocalCombFull;
+        switch (ad.agg_op) {
+        case TQEX_GAGG_OP_COUNT:
+            AtomicAddU64(hit ? &s_pool[base + cs].u : &p.u64_a[slot], 1ULL);
+            break;
+        case TQEX_GAGG_OP_SUM_I128: {
+            const auto v = has_vlen ? tqex_semantics::MakeI128FromI64(vlen)
+                                    : LoadNumericAsI128Fixed(ad.val_col, row);
+            if (hit) {
+                if (mode == kLocalCombNarrowShareCstar) {
+                    if (v.lo != 0ULL) AtomicAddU64(&s_pool[base + cs].u, v.lo);
+                } else if (mode == kLocalCombNarrow2W) {
+                    if (v.lo != 0ULL) AtomicAddU64(&s_pool[base + cs].u, v.lo);
+                    if (*reinterpret_cast<const volatile uint64_t *>(
+                            &s_pool[base + kCombSlots + cs].u) == 0ULL) {
+                        AtomicAddU64(&s_pool[base + kCombSlots + cs].u, 1ULL);
+                    }
+                } else {
+                    AtomicAddI128Checked(&s_pool[base + cs].u, &s_pool[base + kCombSlots + cs].u,
+                                         &s_pool[base + 2u * kCombSlots + cs].u, v);
+                    if (*reinterpret_cast<const volatile uint64_t *>(
+                            &s_pool[base + 3u * kCombSlots + cs].u) == 0ULL) {
+                        AtomicAddU64(&s_pool[base + 3u * kCombSlots + cs].u, 1ULL);
+                    }
+                }
+            } else {
+                AtomicAddI128Checked(&p.u64_a[slot], &p.u64_b[slot], &p.u64_c[slot], v);
+                if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_d[slot]) == 0ULL) {
+                    AtomicAddU64(&p.u64_d[slot], 1ULL);
+                }
+            }
+            break;
+        }
+        case TQEX_GAGG_OP_SUM_F64: {
+            const double x =
+                has_vlen ? static_cast<double>(vlen) : LoadNumericAsDoubleFixed(ad.val_col, row);
+            if (hit) {
+                AtomicAddF64(&s_pool[base + cs].d, x);
+                if (mode != kLocalCombF64ShareCstar) {
+                    if (*reinterpret_cast<const volatile uint64_t *>(
+                            &s_pool[base + kCombSlots + cs].u) == 0ULL) {
+                        AtomicAddU64(&s_pool[base + kCombSlots + cs].u, 1ULL);
+                    }
+                }
+            } else {
+                AtomicAddF64(&p.f64_a[slot], x);
+                if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[slot]) == 0ULL) {
+                    AtomicAddU64(&p.u64_b[slot], 1ULL);
+                }
+            }
+            break;
+        }
+        case TQEX_GAGG_OP_AVG:
+            if (ad.is_int_avg != 0u) {
+                const auto v = has_vlen ? tqex_semantics::MakeI128FromI64(vlen)
+                                        : LoadNumericAsI128Fixed(ad.val_col, row);
+                if (hit) {
+                    if (mode == kLocalCombNarrowShareCstar) {
+                        if (v.lo != 0ULL) AtomicAddU64(&s_pool[base + cs].u, v.lo);
+                    } else if (mode == kLocalCombNarrow2W) {
+                        if (v.lo != 0ULL) AtomicAddU64(&s_pool[base + cs].u, v.lo);
+                        AtomicAddU64(&s_pool[base + kCombSlots + cs].u, 1ULL);
+                    } else {
+                        AtomicAddI128Checked(&s_pool[base + cs].u,
+                                             &s_pool[base + kCombSlots + cs].u,
+                                             &s_pool[base + 2u * kCombSlots + cs].u, v);
+                        AtomicAddU64(&s_pool[base + 3u * kCombSlots + cs].u, 1ULL);
+                    }
+                } else {
+                    AtomicAddI128Checked(&p.u64_a[slot], &p.u64_b[slot], &p.u64_c[slot], v);
+                    AtomicAddU64(&p.u64_d[slot], 1ULL);
+                }
+            } else {
+                const double x = has_vlen ? static_cast<double>(vlen)
+                                          : LoadNumericAsDoubleFixed(ad.val_col, row);
+                if (hit) {
+                    AtomicAddF64(&s_pool[base + cs].d, x);
+                    if (mode != kLocalCombF64ShareCstar) {
+                        AtomicAddU64(&s_pool[base + kCombSlots + cs].u, 1ULL);
+                    }
+                } else {
+                    AtomicAddF64(&p.f64_a[slot], x);
+                    AtomicAddU64(&p.u64_b[slot], 1ULL);
+                }
+            }
+            break;
+        case TQEX_GAGG_OP_MIN:
+        case TQEX_GAGG_OP_MAX: {
+            const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
+                                         : EncodeTotalOrderKey64Fixed(ad.val_col, row);
+            uint64_t *val_ptr = hit ? &s_pool[base + cs].u : &p.u64_a[slot];
+            uint64_t *cnt_ptr = hit ? &s_pool[base + kCombSlots + cs].u : &p.u64_b[slot];
+            const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(val_ptr);
+            if (ad.agg_op == TQEX_GAGG_OP_MIN) {
+                if (ok < cur) AtomicMinU64(val_ptr, ok);
+            } else {
+                if (ok > cur) AtomicMaxU64(val_ptr, ok);
+            }
+            if (*reinterpret_cast<const volatile uint64_t *>(cnt_ptr) == 0ULL) {
+                AtomicAddU64(cnt_ptr, 1ULL);
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
+template <uint32_t kCombSlots>
+__device__ inline void LocalMultiCombFlushToSoa(const GaggAggSet &aggs, const AggSoaSet &slot_soa,
+                                                int8_t first_cstar, const uint32_t *s_slot,
+                                                const SmemWord64 *s_pool, const uint16_t *s_agg_off,
+                                                const uint8_t *s_agg_mode, bool comb_on,
+                                                const uint32_t *d_need_grow) {
+    if (!comb_on) return;
+    __syncthreads();
+    if (*reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u) return;
+    const uint32_t cstar_base =
+        (first_cstar >= 0) ? (static_cast<uint32_t>(s_agg_off[first_cstar]) * kCombSlots) : 0u;
+    for (uint32_t cs = threadIdx.x; cs < kCombSlots; cs += kBlockThreads) {
+        const uint32_t sl = s_slot[cs];
+        if (sl == kEmptyRowId) continue;
+        const uint64_t cstar_cnt = (first_cstar >= 0) ? s_pool[cstar_base + cs].u : 0ULL;
+        for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+            const GaggAggDesc &ad = aggs.aggs[a];
+            if (ad.agg_op == TQEX_GAGG_OP_COUNT_DISTINCT) continue;
+            if (IsVarcharMinMaxAgg(ad)) continue;
+            const AggSoaPtrs &p = slot_soa.ptrs[a];
+            const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * kCombSlots;
+            const uint8_t mode = s_agg_mode[a];
+            if (mode == kLocalCombNarrowShareCstar || mode == kLocalCombNarrow2W) {
+                const uint64_t cnt = (mode == kLocalCombNarrowShareCstar)
+                                         ? cstar_cnt
+                                         : s_pool[base + kCombSlots + cs].u;
+                if (cnt != 0ULL) {
+                    const int64_t s64 = static_cast<int64_t>(s_pool[base + cs].u);
+                    AtomicAddI128Checked(&p.u64_a[sl], &p.u64_b[sl], &p.u64_c[sl],
+                                         tqex_semantics::MakeI128FromI64(s64));
+                    if (ad.agg_op == TQEX_GAGG_OP_SUM_I128) {
+                        if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_d[sl]) == 0ULL) {
+                            AtomicAddU64(&p.u64_d[sl], 1ULL);
+                        }
+                    } else {
+                        AtomicAddU64(&p.u64_d[sl], cnt);
+                    }
+                }
+                continue;
+            }
+            if (mode == kLocalCombF64ShareCstar) {
+                if (cstar_cnt != 0ULL) {
+                    AtomicAddF64(&p.f64_a[sl], s_pool[base + cs].d);
+                    if (ad.agg_op == TQEX_GAGG_OP_SUM_F64) {
+                        if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[sl]) == 0ULL) {
+                            AtomicAddU64(&p.u64_b[sl], 1ULL);
+                        }
+                    } else {
+                        AtomicAddU64(&p.u64_b[sl], cstar_cnt);
+                    }
+                }
+                continue;
+            }
+            switch (ad.agg_op) {
+            case TQEX_GAGG_OP_COUNT_STAR:
+            case TQEX_GAGG_OP_COUNT: {
+                const uint64_t cnt = s_pool[base + cs].u;
+                if (cnt != 0ULL) AtomicAddU64(&p.u64_a[sl], cnt);
+                break;
+            }
+            case TQEX_GAGG_OP_SUM_I128: {
+                const uint64_t cnt = s_pool[base + 3u * kCombSlots + cs].u;
+                if (cnt != 0ULL) {
+                    const uint64_t lo = s_pool[base + cs].u;
+                    const uint64_t hi_u = s_pool[base + kCombSlots + cs].u;
+                    const uint64_t ext = s_pool[base + 2u * kCombSlots + cs].u;
+                    AtomicAddI128Checked(
+                        &p.u64_a[sl], &p.u64_b[sl], &p.u64_c[sl],
+                        tqex_semantics::SignedI128{lo, static_cast<int64_t>(hi_u)});
+                    const uint64_t sign_ext = (static_cast<int64_t>(hi_u) < 0) ? ~0ULL : 0ULL;
+                    if (ext != sign_ext) AtomicAddU64(&p.u64_c[sl], ext - sign_ext);
+                    AtomicAddU64(&p.u64_d[sl], cnt);
+                }
+                break;
+            }
+            case TQEX_GAGG_OP_SUM_F64: {
+                const uint64_t cnt = s_pool[base + kCombSlots + cs].u;
+                if (cnt != 0ULL) {
+                    AtomicAddF64(&p.f64_a[sl], s_pool[base + cs].d);
+                    AtomicAddU64(&p.u64_b[sl], cnt);
+                }
+                break;
+            }
+            case TQEX_GAGG_OP_AVG:
+                if (ad.is_int_avg != 0u) {
+                    const uint64_t cnt = s_pool[base + 3u * kCombSlots + cs].u;
+                    if (cnt != 0ULL) {
+                        const uint64_t lo = s_pool[base + cs].u;
+                        const uint64_t hi_u = s_pool[base + kCombSlots + cs].u;
+                        const uint64_t ext = s_pool[base + 2u * kCombSlots + cs].u;
+                        AtomicAddI128Checked(
+                            &p.u64_a[sl], &p.u64_b[sl], &p.u64_c[sl],
+                            tqex_semantics::SignedI128{lo, static_cast<int64_t>(hi_u)});
+                        const uint64_t sign_ext = (static_cast<int64_t>(hi_u) < 0) ? ~0ULL : 0ULL;
+                        if (ext != sign_ext) AtomicAddU64(&p.u64_c[sl], ext - sign_ext);
+                        AtomicAddU64(&p.u64_d[sl], cnt);
+                    }
+                } else {
+                    const uint64_t cnt = s_pool[base + kCombSlots + cs].u;
+                    if (cnt != 0ULL) {
+                        AtomicAddF64(&p.f64_a[sl], s_pool[base + cs].d);
+                        AtomicAddU64(&p.u64_b[sl], cnt);
+                    }
+                }
+                break;
+            case TQEX_GAGG_OP_MIN:
+            case TQEX_GAGG_OP_MAX: {
+                const uint64_t cnt = s_pool[base + kCombSlots + cs].u;
+                if (cnt != 0ULL) {
+                    const uint64_t ok = s_pool[base + cs].u;
+                    if (ad.agg_op == TQEX_GAGG_OP_MIN) AtomicMinU64(&p.u64_a[sl], ok);
+                    else AtomicMaxU64(&p.u64_a[sl], ok);
+                    if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[sl]) == 0ULL) {
+                        AtomicAddU64(&p.u64_b[sl], 1ULL);
+                    }
+                }
+                break;
+            }
+            default:
+                break;
+            }
+        }
+    }
+}
+
 __device__ inline void CopySoaSlotToGroup(const GaggAggSet &aggs, const AggSoaSet &src_slot_soa,
                                           uint32_t sl, const AggSoaSet &dst_soa, uint32_t g) {
     for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {

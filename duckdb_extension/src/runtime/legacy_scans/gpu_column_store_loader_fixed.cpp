@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -699,9 +700,9 @@ bool EnsureGpuFixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, uint64_t 
                     if (uniq_cols.size() == 1u) {
                         return EnsureGpuTzdbFixedCompColumnLazyStore(*tz, table_hash, uniq_cidxs[0]);
                     }
-                    // LPT ordering: schedule heaviest .tzdb columns first so <= 2 concurrent
-                    // workers overlap CPU pread+Zstd of column i+1 with GPU H2D+decode of column i
-                    // while bounding active cold staging well under 2.5 GiB.
+                    // LPT ordering: schedule heaviest .tzdb columns first across up to 4 concurrent
+                    // workers to overlap buffered pread+Zstd with GPU H2D+decode across the 4-slot
+                    // pinned staging ring.
                     std::sort(uniq_cidxs.begin(), uniq_cidxs.end(),
                               [&](uint32_t a, uint32_t b) {
                                   const uint64_t ba = tz->ColumnCompressedBytes(a);
@@ -727,7 +728,7 @@ bool EnsureGpuFixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, uint64_t 
                         return false;
                     }
                     tqex::ScopedGpuUploadStripes stripe_lock(table_hash, uniq_cidxs);
-                    const size_t num_workers = std::min<size_t>(2u, uniq_cidxs.size());
+                    const size_t num_workers = std::min<size_t>(4u, uniq_cidxs.size());
                     std::atomic<size_t> next_idx(0u);
                     std::atomic<bool> failed(false);
                     tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
@@ -816,8 +817,8 @@ bool EnsureGpuFixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, uint64_t 
     }
 
     // Acquire all required stripes once in ascending global order. For .tzdb columns, sort
-    // descending by compressed size (LPT) and cap at <= 2 concurrent workers so CPU pread+Zstd
-    // of column i+1 overlaps GPU H2D+decode of column i while keeping active staging bounded.
+    // descending by compressed size (LPT) and run up to 4 concurrent column workers across
+    // the 4-slot pinned staging ring for full CPU/DMA/GPU overlap on multi-column cold loads.
     std::shared_ptr<TzdbTableHandle> tz_fixed = FindTzdbForDuckTable(ctx, dt);
     if (tz_fixed && tz_fixed->total_rows() == total_rows) {
         std::sort(missing.begin(), missing.end(),
@@ -831,8 +832,7 @@ bool EnsureGpuFixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, uint64_t 
                   });
     }
     tqex::ScopedGpuUploadStripes stripe_lock(table_hash, missing_cidxs);
-    const size_t max_col_workers =
-        (tz_fixed && tz_fixed->total_rows() == total_rows) ? 2u : 4u;
+    const size_t max_col_workers = 4u;
     const size_t num_workers = std::min<size_t>(max_col_workers, missing.size());
     const size_t read_threads =
         (num_workers <= 1u) ? 20u : std::max<size_t>(4u, (20u + num_workers - 1u) / num_workers);
@@ -997,7 +997,11 @@ bool EnsureGpuMixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, uint64_t 
                             return false;
                         }
                         tqex::ScopedGpuUploadStripes stripe_lock(table_hash, all_cidxs);
-                        const size_t num_workers = std::min<size_t>(2u, tasks.size());
+                        const size_t num_workers = std::min<size_t>(4u, tasks.size());
+                        const size_t max_concurrent_str = 2u;
+                        std::mutex str_perm_mu;
+                        std::condition_variable str_perm_cv;
+                        size_t str_active = 0u;
                         const unsigned fb_workers = std::max<unsigned>(
                             1u, TqexGpuStoreWorkers(ctx, total_rows) /
                                     static_cast<unsigned>(num_workers));
@@ -1029,6 +1033,27 @@ bool EnsureGpuMixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, uint64_t 
                                                                          : nullptr;
                                     bool ok = false;
                                     if (task.is_str) {
+                                        struct StrPermitGuard {
+                                            std::mutex &mu;
+                                            std::condition_variable &cv;
+                                            size_t &active;
+                                            StrPermitGuard(std::mutex &m,
+                                                           std::condition_variable &c, size_t &a,
+                                                           size_t cap)
+                                                : mu(m), cv(c), active(a) {
+                                                std::unique_lock<std::mutex> lk(mu);
+                                                cv.wait(lk, [&]() { return active < cap; });
+                                                ++active;
+                                            }
+                                            ~StrPermitGuard() {
+                                                {
+                                                    std::lock_guard<std::mutex> lk(mu);
+                                                    --active;
+                                                }
+                                                cv.notify_one();
+                                            }
+                                        } str_guard(str_perm_mu, str_perm_cv, str_active,
+                                                    max_concurrent_str);
                                         ok = UploadTzdbVarcharColumnWithPreReadUnlocked(
                                             *tz, key, task.cidx, total_rows, pw, store,
                                             allow_fallback);
@@ -1198,17 +1223,18 @@ bool EnsureGpuMixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, uint64_t 
                   });
     }
     tqex::ScopedGpuUploadStripes stripe_lock(table_hash, all_cidxs);
-    const size_t max_mixed_workers =
-        (tz_mixed && tz_mixed->total_rows() == total_rows) ? 2u : 4u;
+    const size_t max_mixed_workers = 4u;
     const size_t num_workers = std::min<size_t>(max_mixed_workers, tasks.size());
-    const size_t str_mem_cap = GpuVarcharConcurrentMemCap(ctx, dt, total_rows, missing_str.size());
-    const bool serialize_str = (missing_str.size() > 1u && str_mem_cap <= 1u);
+    const size_t str_mem_cap = std::max<size_t>(
+        1u, GpuVarcharConcurrentMemCap(ctx, dt, total_rows, missing_str.size()));
     const unsigned fb_workers = std::max<unsigned>(
         1u, TqexGpuStoreWorkers(ctx, total_rows) / static_cast<unsigned>(num_workers));
     const size_t read_threads =
         (num_workers <= 1u) ? 20u : std::max<size_t>(5u, (20u + num_workers - 1u) / num_workers);
 
-    std::mutex str_serial_mu;
+    std::mutex str_perm_mu;
+    std::condition_variable str_perm_cv;
+    size_t str_active = 0u;
     std::atomic<size_t> next_idx(0u);
     std::atomic<bool> failed(false);
     tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
@@ -1226,16 +1252,28 @@ bool EnsureGpuMixedCompColumns(ClientContext &ctx, DuckTableEntry &dt, uint64_t 
                 const MixedColTask &task = tasks[idx];
                 bool ok = false;
                 if (task.is_str) {
-                    if (serialize_str) {
-                        std::lock_guard<std::mutex> slk(str_serial_mu);
-                        ok = EnsureGpuVarcharNativeCompColumnUnlocked(
-                            ctx, dt, table_hash, total_rows, task.col_idx, store, allow_fallback,
-                            fb_workers, read_threads);
-                    } else {
-                        ok = EnsureGpuVarcharNativeCompColumnUnlocked(
-                            ctx, dt, table_hash, total_rows, task.col_idx, store, allow_fallback,
-                            fb_workers, read_threads);
-                    }
+                    struct StrPermitGuard {
+                        std::mutex &mu;
+                        std::condition_variable &cv;
+                        size_t &active;
+                        StrPermitGuard(std::mutex &m, std::condition_variable &c, size_t &a,
+                                       size_t cap)
+                            : mu(m), cv(c), active(a) {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv.wait(lk, [&]() { return active < cap; });
+                            ++active;
+                        }
+                        ~StrPermitGuard() {
+                            {
+                                std::lock_guard<std::mutex> lk(mu);
+                                --active;
+                            }
+                            cv.notify_one();
+                        }
+                    } str_guard(str_perm_mu, str_perm_cv, str_active, str_mem_cap);
+                    ok = EnsureGpuVarcharNativeCompColumnUnlocked(
+                        ctx, dt, table_hash, total_rows, task.col_idx, store, allow_fallback,
+                        fb_workers, read_threads);
                 } else {
                     ok = EnsureGpuFixedCompColumnUnlocked(ctx, dt, table_hash, total_rows,
                                                           task.col_idx, task.col_type, store,

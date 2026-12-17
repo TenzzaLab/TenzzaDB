@@ -4819,24 +4819,50 @@ bool TryEvalStoreScanFiltersToSelection(
                     has_zm_ids = true;
                 } else if (spans.size() > 1u && zm_pr.surviving_rows * 4ULL < src.total_rows &&
                            zm_pr.surviving_rows <= 16000000ULL) {
-                    std::vector<uint32_t> h_zm_ids;
-                    h_zm_ids.reserve(static_cast<size_t>(zm_pr.surviving_rows));
-                    for (size_t s = 0u; s < spans.size(); ++s) {
-                        const uint32_t start_u32 = static_cast<uint32_t>(spans[s].first);
-                        const uint32_t len_u32 = static_cast<uint32_t>(spans[s].second);
-                        for (uint32_t k = 0u; k < len_u32; ++k) {
-                            h_zm_ids.push_back(start_u32 + k);
+                    const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
+                    if (papi.fill_spans_u32 != nullptr &&
+                        spans.size() <= static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+                        std::vector<uint32_t> h_starts(spans.size());
+                        std::vector<uint32_t> h_offs(spans.size());
+                        std::vector<uint32_t> h_lens(spans.size());
+                        uint64_t running = 0ULL;
+                        for (size_t s = 0u; s < spans.size(); ++s) {
+                            h_starts[s] = static_cast<uint32_t>(spans[s].first);
+                            h_offs[s] = static_cast<uint32_t>(running);
+                            h_lens[s] = static_cast<uint32_t>(spans[s].second);
+                            running += spans[s].second;
                         }
-                    }
-                    if (!h_zm_ids.empty()) {
-                        d_zm_row_ids.Allocate(
-                            static_cast<uint64_t>(h_zm_ids.size()) * sizeof(uint32_t),
-                            state.device_id);
-                        d_zm_row_ids.CopyFromHost(
-                            &h_zm_ids[0],
-                            static_cast<uint64_t>(h_zm_ids.size()) * sizeof(uint32_t));
-                        zm_surviving_rows = static_cast<uint64_t>(h_zm_ids.size());
-                        has_zm_ids = true;
+                        if (running > 0ULL) {
+                            d_zm_row_ids.Allocate(running * sizeof(uint32_t), state.device_id);
+                            CheckTcrStatus(
+                                papi.fill_spans_u32(&h_starts[0], &h_offs[0], &h_lens[0],
+                                                    static_cast<uint32_t>(spans.size()), running,
+                                                    d_zm_row_ids.As<uint32_t>(), state.device_id),
+                                "TryEvalStoreScanFiltersToSelection:fill_spans_u32");
+                            state.RecordKernelLaunch(1ULL);
+                            zm_surviving_rows = running;
+                            has_zm_ids = true;
+                        }
+                    } else {
+                        std::vector<uint32_t> h_zm_ids;
+                        h_zm_ids.reserve(static_cast<size_t>(zm_pr.surviving_rows));
+                        for (size_t s = 0u; s < spans.size(); ++s) {
+                            const uint32_t start_u32 = static_cast<uint32_t>(spans[s].first);
+                            const uint32_t len_u32 = static_cast<uint32_t>(spans[s].second);
+                            for (uint32_t k = 0u; k < len_u32; ++k) {
+                                h_zm_ids.push_back(start_u32 + k);
+                            }
+                        }
+                        if (!h_zm_ids.empty()) {
+                            d_zm_row_ids.Allocate(
+                                static_cast<uint64_t>(h_zm_ids.size()) * sizeof(uint32_t),
+                                state.device_id);
+                            d_zm_row_ids.CopyFromHost(
+                                &h_zm_ids[0],
+                                static_cast<uint64_t>(h_zm_ids.size()) * sizeof(uint32_t));
+                            zm_surviving_rows = static_cast<uint64_t>(h_zm_ids.size());
+                            has_zm_ids = true;
+                        }
                     }
                 }
             }

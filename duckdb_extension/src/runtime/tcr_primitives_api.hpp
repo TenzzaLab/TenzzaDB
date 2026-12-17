@@ -47,6 +47,8 @@ typedef int32_t (*TqexTcrMemcpyD2HFn)(void *, const void *, uint64_t, int32_t);
 typedef int32_t (*TqexTcrDeviceMemsetFn)(void *, int32_t, uint64_t, int32_t);
 typedef int32_t (*TqexTcrDeviceSyncFn)(int32_t);
 typedef int32_t (*TqexTcrDeviceVramStatsFn)(uint64_t *, uint64_t *);
+typedef int32_t (*TqexTcrFillSpansU32Fn)(const uint32_t *, const uint32_t *, const uint32_t *,
+                                         uint32_t, uint64_t, uint32_t *, int32_t);
 
 typedef uint32_t (*TqexGpuCodecProbeFn)(void);
 typedef int32_t (*TqexGpuDecompressBatchFn)(const TqexGpuCodecPageDesc *, uint32_t,
@@ -78,6 +80,7 @@ struct TcrPrimitivesApiTable {
     TqexTcrDeviceMemsetFn device_memset;
     TqexTcrDeviceSyncFn device_sync;
     TqexTcrDeviceVramStatsFn device_vram_stats;
+    TqexTcrFillSpansU32Fn fill_spans_u32;
 
     TqexGpuCodecProbeFn gpu_codec_probe;
     TqexGpuDecompressBatchFn gpu_decompress_batch;
@@ -104,6 +107,7 @@ struct TcrPrimitivesApiTable {
           device_memset(nullptr),
           device_sync(nullptr),
           device_vram_stats(nullptr),
+          fill_spans_u32(nullptr),
           gpu_codec_probe(nullptr),
           gpu_decompress_batch(nullptr) {}
 

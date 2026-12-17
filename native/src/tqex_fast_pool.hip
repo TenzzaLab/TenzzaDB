@@ -22,6 +22,7 @@ struct GlobalPool {
     // 128/64 MiB on >= 20 GiB GPUs, 64/32 MiB on >= 12 GiB GPUs, 32/16 MiB otherwise).
     std::mutex ring_init_mu[kPinnedRingSlots];
     std::atomic<bool> ring_ready[kPinnedRingSlots]{};
+    std::atomic<bool> ring_touched[kPinnedRingSlots]{};
     std::atomic<bool> ring_device_drained[kPinnedRingSlots]{};
     std::atomic<size_t> ring_alloc_bytes[kPinnedRingSlots]{};
     std::atomic<size_t> ring_slot_bytes{0u};
@@ -113,33 +114,38 @@ struct GlobalPool {
     bool EnsureRingSlot(unsigned slot, int dev, size_t min_bytes = 0u) {
         if (slot >= kPinnedRingSlots) return false;
         const size_t max_pbytes = ResolveRingSlotBytes(dev);
-        const size_t want_pbytes = RoundSlotBytes(min_bytes, max_pbytes);
+        // Allocate every ring slot directly at full DefaultPinnedSlotBytes() (host RAM only on
+        // <= 32 GiB GPUs) so early small uploads never force repeated 8->16->32->64->128 MiB
+        // hipHostMalloc/hipHostFree re-allocations during later cold loads.
+        (void)min_bytes;
+        const size_t want_pbytes = max_pbytes;
         if (ring_ready[slot].load(std::memory_order_acquire) &&
             ring_alloc_bytes[slot].load(std::memory_order_acquire) >= want_pbytes) {
             if (ring_device_drained[slot].load(std::memory_order_acquire)) {
                 std::lock_guard<std::mutex> lock(ring_init_mu[slot]);
                 if (ring_device_drained[slot].load(std::memory_order_relaxed) &&
                     ring_device[slot] == nullptr && EnsureDevice(dev)) {
-                    const size_t dbytes =
-                        ring_alloc_bytes[slot].load(std::memory_order_relaxed) >> 1u;
-                    size_t free_b = 0u, total_b = 0u;
-                    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
-                        const uint64_t total_u64 = (total_b > 0u)
-                                                       ? static_cast<uint64_t>(total_b)
-                                                       : ResolveTotalVramBytes(dev);
-                        const size_t min_headroom =
-                            (total_u64 < (40ULL << 30)) ? (3072ULL << 20) : (2ULL << 30);
-                        if (free_b >= dbytes + min_headroom) {
-                            uint8_t *d = nullptr;
-                            if (hipMalloc(&d, dbytes) == hipSuccess && d != nullptr) {
-                                ring_device[slot] = d;
-                                ring_device_drained[slot].store(false, std::memory_order_release);
-                            } else {
-                                (void)hipGetLastError();
+                    const uint64_t total_u64 = ResolveTotalVramBytes(dev);
+                    if (total_u64 >= (40ULL << 30)) {
+                        const size_t dbytes =
+                            ring_alloc_bytes[slot].load(std::memory_order_relaxed) >> 1u;
+                        size_t free_b = 0u, total_b = 0u;
+                        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess) {
+                            if (free_b >= dbytes + (2ULL << 30)) {
+                                uint8_t *d = nullptr;
+                                if (hipMalloc(&d, dbytes) == hipSuccess && d != nullptr) {
+                                    ring_device[slot] = d;
+                                    ring_device_drained[slot].store(false,
+                                                                    std::memory_order_release);
+                                } else {
+                                    (void)hipGetLastError();
+                                }
                             }
+                        } else {
+                            (void)hipGetLastError();
                         }
                     } else {
-                        (void)hipGetLastError();
+                        ring_device_drained[slot].store(false, std::memory_order_release);
                     }
                 }
             }
@@ -181,19 +187,10 @@ struct GlobalPool {
             if (created_st) (void)hipStreamDestroy(st);
             return false;
         }
-        bool allow_dev_staging = true;
-        {
-            const uint64_t cached_total = ResolveTotalVramBytes(dev);
-            if (cached_total == 0ULL || cached_total < (40ULL << 30)) {
-                size_t free_b = 0u, total_b = 0u;
-                if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b < (40ULL << 30) &&
-                    free_b < dbytes + (3072ULL << 20)) {
-                    allow_dev_staging = false;
-                } else {
-                    (void)hipGetLastError();
-                }
-            }
-        }
+        // On <= 32 GiB GPUs, keep FastPool strictly 0-VRAM (host pinned RAM + streams/events only)
+        // and let streaming cold uploads reuse unified TcrPool device staging slabs cleanly.
+        const uint64_t cached_total = ResolveTotalVramBytes(dev);
+        const bool allow_dev_staging = (cached_total >= (40ULL << 30));
         if (allow_dev_staging && hipMalloc(&d, dbytes) != hipSuccess) {
             (void)hipGetLastError();
             d = nullptr;
@@ -210,7 +207,9 @@ struct GlobalPool {
         ring_device[slot] = d;
         ring_streams[slot] = st;
         ring_events[slot] = ev;
-        ring_device_drained[slot].store(d == nullptr, std::memory_order_release);
+        ring_touched[slot].store(false, std::memory_order_release);
+        ring_device_drained[slot].store(allow_dev_staging && d == nullptr,
+                                        std::memory_order_release);
         ring_alloc_bytes[slot].store(want_pbytes, std::memory_order_release);
         ring_ready[slot].store(true, std::memory_order_release);
         return true;
@@ -453,6 +452,18 @@ bool WarmPool(int device) {
         pool.pinned_slot_mask |= 1u;
     }
     const bool ok = pool.EnsureRingSlot(0u, device, full_bytes);
+    if (ok && !pool.ring_touched[0].load(std::memory_order_acquire)) {
+        uint8_t *p = pool.ring_pinned[0];
+        const size_t nbytes = pool.ring_alloc_bytes[0].load(std::memory_order_acquire);
+        if (p != nullptr && nbytes > 0u) {
+            volatile uint8_t *vp = p;
+            for (size_t off = 0u; off < nbytes; off += 4096u) {
+                vp[off] = 0u;
+            }
+            vp[nbytes - 1u] = 0u;
+        }
+        pool.ring_touched[0].store(true, std::memory_order_release);
+    }
     {
         std::lock_guard<std::mutex> lk(pool.slot_mu);
         pool.pinned_slot_mask &= static_cast<uint8_t>(~1u);

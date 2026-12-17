@@ -321,6 +321,7 @@ Zero-LibTorch native GPU primitives live in `libtqex_rocm_fast.so` (backed by po
 | `tqex_tcr_compress_string_v1` | Adv 11 — Compress String | Bit-exact compressed-materialization string packing (`U8`/`U16`/`U32`/`U64`) over `FLAT`, `VARCHAR_NATIVE_REF`, or `VARCHAR_DICT_REF` without unpacking compressed storage (`TQEX_TCR_ERR_OVERFLOW` on width overflow) |
 | `tqex_tcr_scatter_bool_v1` | Adv 12 — Scatter Bool | Scatters valid-and-true `BOOL` values from `src_bool` (`src_count`) into an initially-zero all-valid `BOOL` output (`dst_rows`) at `d_row_ids` |
 | `tqex_tcr_device_alloc_v1` / `tqex_tcr_device_free_v1` / `tqex_tcr_device_vram_stats_v1` | Device Memory & Tracking | Portable HIP/CUDA device buffer allocation, deallocation, `TQEX_GPU_VRAM_LIMIT_MB` enforcement, and live/peak VRAM byte accounting (`libtqex_rocm_fast.so` only) |
+| `tqex_tcr_fill_spans_u32_v1` | GPU Span Materialization | Generates multi-span `uint32_t` row-ID selection arrays directly on GPU from compact `(row_start, out_off, len)` ZoneMap descriptors |
 | `tqex_tcr_memcpy_h2d_v1` / `tqex_tcr_memcpy_d2h_v1` | Device Transfer | Synchronous host-to-device & device-to-host copies (`libtqex_rocm_fast.so` only) |
 | `tqex_tcr_device_memset_v1` / `tqex_tcr_device_sync_v1` | Device Control | Synchronous device byte fill & device synchronization (`libtqex_rocm_fast.so` only) |
 

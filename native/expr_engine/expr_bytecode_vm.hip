@@ -987,15 +987,23 @@ template <bool kTrackNulls>
 __global__ __launch_bounds__(kBlockThreads) void EvalVmFixedInlineKernel(
     VmInlineFixedBundle bundle, const uint8_t *d_string_preds, uint64_t row_count, void *dst_data,
     uint64_t *dst_valid, uint32_t *d_flags) {
+#if !(defined(TQEX_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700)
     __shared__ uint8_t s_valid[kTrackNulls ? kBlockThreads : 1u];
     if constexpr (!kTrackNulls) {
         (void)s_valid;
+    }
+#endif
+    if constexpr (!kTrackNulls) {
         (void)d_flags;
     }
 
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     const uint8_t out_dtype = bundle.output_dtype;
+#if defined(TQEX_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    auto *dst_valid_u32 = reinterpret_cast<uint32_t *>(dst_valid);
+    const uint64_t total_valid_halves = ((row_count + 63ULL) >> 6u) << 1u;
+#endif
     uint32_t local_overflow = 0u;
     uint32_t local_null = 0u;
 
@@ -1024,7 +1032,19 @@ __global__ __launch_bounds__(kBlockThreads) void EvalVmFixedInlineKernel(
             }
         }
         if constexpr (kTrackNulls) {
-            PackBlockValidBits(s_valid, valid_flag, block_row, row_count, dst_valid);
+            if (dst_valid != nullptr) {
+#if defined(TQEX_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                const uint32_t m32 = __ballot_sync(0xFFFFFFFFu, valid_flag != 0u);
+                if ((tid & 31u) == 0u) {
+                    const uint64_t hidx = (block_row >> 5u) + (tid >> 5u);
+                    if (hidx < total_valid_halves) {
+                        dst_valid_u32[hidx] = m32;
+                    }
+                }
+#else
+                PackBlockValidBits(s_valid, valid_flag, block_row, row_count, dst_valid);
+#endif
+            }
         } else {
             (void)valid_flag;
             if (dst_valid != nullptr && tid < 4u) {
@@ -1484,12 +1504,99 @@ bool LaunchFastTemporalKernel(uint8_t op, const tqex_expr::ExprDeviceCol &col0, 
     }
 }
 
+// Fast 4x-unrolled streaming predicate kernel for non-null 3-op (COLUMN(I64/I32), CONSTANT,
+// EQ/NEQ/LT/LE/GT/GE -> BOOL) programs: eliminates per-row bytecode switch and saturates HBM BW.
+__global__ __launch_bounds__(kBlockThreads) void EvalFastCmpI64ConstNoNullKernel(
+    const int64_t *__restrict__ src, uint64_t row_count, uint8_t cmp_op, int64_t rhs,
+    uint8_t *__restrict__ dst_bool, uint64_t *__restrict__ dst_valid) {
+    constexpr uint64_t kIterRows = static_cast<uint64_t>(kBlockThreads) * 4ULL;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kIterRows;
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kIterRows; block_row < row_count;
+         block_row += block_stride) {
+#pragma unroll
+        for (uint32_t u = 0u; u < 4u; ++u) {
+            const uint64_t row = block_row + static_cast<uint64_t>(u) * kBlockThreads + tid;
+            if (row < row_count) {
+                const int64_t v = FastVmLoadI64(src + row);
+                bool res = false;
+                switch (cmp_op) {
+                case TQEX_EOP_EQUAL: res = (v == rhs); break;
+                case TQEX_EOP_NOT_EQUAL: res = (v != rhs); break;
+                case TQEX_EOP_LESS_THAN: res = (v < rhs); break;
+                case TQEX_EOP_LESS_THAN_OR_EQUAL: res = (v <= rhs); break;
+                case TQEX_EOP_GREATER_THAN: res = (v > rhs); break;
+                case TQEX_EOP_GREATER_THAN_OR_EQUAL: res = (v >= rhs); break;
+                default: break;
+                }
+                dst_bool[row] = res ? 1u : 0u;
+            }
+        }
+        if (dst_valid != nullptr && tid < 16u) {
+            const uint64_t word_idx = (block_row >> 6u) + tid;
+            const uint64_t word_base = word_idx << 6u;
+            if (word_base < row_count) {
+                const uint64_t rem = row_count - word_base;
+                dst_valid[word_idx] = (rem >= 64ULL) ? ~0ULL : ((1ULL << rem) - 1ULL);
+            }
+        }
+    }
+}
+
+bool TryMatchFastCmpI64ConstProgram(const TqexExprProgramDesc *prog,
+                                    const tqex_expr::ExprProgramMeta &meta, uint32_t num_inputs,
+                                    uint8_t &col_idx_out, uint8_t &cmp_op_out, int64_t &rhs_out) {
+    if (meta.uses_varchar != 0u || meta.uses_string_preds != 0u) return false;
+    if (prog->num_instructions != 3u || prog->output_dtype != TQEX_TCR_BOOL) return false;
+    const TqexExprInstr &i0 = prog->instructions[0];
+    const TqexExprInstr &i1 = prog->instructions[1];
+    const TqexExprInstr &i2 = prog->instructions[2];
+    if (i2.dst_reg != prog->output_reg) return false;
+    const uint8_t op = i2.opcode;
+    if (op != TQEX_EOP_EQUAL && op != TQEX_EOP_NOT_EQUAL && op != TQEX_EOP_LESS_THAN &&
+        op != TQEX_EOP_LESS_THAN_OR_EQUAL && op != TQEX_EOP_GREATER_THAN &&
+        op != TQEX_EOP_GREATER_THAN_OR_EQUAL) {
+        return false;
+    }
+    const TqexExprInstr *col_i = nullptr;
+    const TqexExprInstr *cst_i = nullptr;
+    if (i0.opcode == TQEX_EOP_COLUMN && i1.opcode == TQEX_EOP_CONSTANT) {
+        col_i = &i0;
+        cst_i = &i1;
+    } else if (i1.opcode == TQEX_EOP_COLUMN && i0.opcode == TQEX_EOP_CONSTANT) {
+        col_i = &i1;
+        cst_i = &i0;
+    } else {
+        return false;
+    }
+    if (col_i->src0_reg >= num_inputs || col_i->result_type != TQEX_TCR_I64 ||
+        cst_i->result_type != TQEX_TCR_I64 || (cst_i->flags & tqex_expr::kInstrFlagConstNull) != 0u) {
+        return false;
+    }
+    uint8_t eff_op = op;
+    if (i2.src0_reg == col_i->dst_reg && i2.src1_reg == cst_i->dst_reg) {
+        eff_op = op;
+    } else if (i2.src0_reg == cst_i->dst_reg && i2.src1_reg == col_i->dst_reg) {
+        if (op == TQEX_EOP_LESS_THAN) eff_op = TQEX_EOP_GREATER_THAN;
+        else if (op == TQEX_EOP_LESS_THAN_OR_EQUAL) eff_op = TQEX_EOP_GREATER_THAN_OR_EQUAL;
+        else if (op == TQEX_EOP_GREATER_THAN) eff_op = TQEX_EOP_LESS_THAN;
+        else if (op == TQEX_EOP_GREATER_THAN_OR_EQUAL) eff_op = TQEX_EOP_LESS_THAN_OR_EQUAL;
+    } else {
+        return false;
+    }
+    col_idx_out = col_i->src0_reg;
+    cmp_op_out = eff_op;
+    rhs_out = cst_i->imm_i64;
+    return true;
+}
+
 bool TryMatchFastTemporalProgram(const TqexExprProgramDesc *prog,
                                  const tqex_expr::ExprProgramMeta &meta, uint32_t num_inputs,
                                  uint8_t &col_idx_out, uint8_t &op_out, uint8_t &mid_dtype_out,
                                  uint8_t &out_dtype_out, bool &has_cast_out) {
     if (meta.uses_varchar != 0u || meta.uses_string_preds != 0u) return false;
-    if (prog->num_instructions != 2u && prog->num_instructions != 3u) return false;
+    const uint16_t n_ins = prog->num_instructions;
+    if (n_ins != 2u && n_ins != 3u && n_ins != 4u && n_ins != 5u) return false;
     const TqexExprInstr &ins0 = prog->instructions[0];
     const TqexExprInstr &ins1 = prog->instructions[1];
     if (ins0.opcode != TQEX_EOP_COLUMN || ins0.src0_reg >= num_inputs) return false;
@@ -1511,9 +1618,9 @@ bool TryMatchFastTemporalProgram(const TqexExprProgramDesc *prog,
 
     bool has_cast = false;
     uint8_t out_dt = ins1.result_type;
-    if (prog->num_instructions == 2u) {
+    if (n_ins == 2u) {
         if (ins1.dst_reg != prog->output_reg) return false;
-    } else {
+    } else if (n_ins == 3u) {
         const TqexExprInstr &ins2 = prog->instructions[2];
         if (ins2.opcode != TQEX_EOP_CAST || ins2.src0_reg != ins1.dst_reg ||
             ins2.dst_reg != prog->output_reg) {
@@ -1521,6 +1628,34 @@ bool TryMatchFastTemporalProgram(const TqexExprProgramDesc *prog,
         }
         has_cast = true;
         out_dt = ins2.result_type;
+    } else {
+        // Match identity +/- 0 offset (e.g. DuckDB compressed materialization integral wrappers
+        // lowering to COLUMN -> TEMPORAL -> CONSTANT(0) -> SUBTRACT/ADD -> optional CAST).
+        const TqexExprInstr &ins2 = prog->instructions[2];
+        const TqexExprInstr &ins3 = prog->instructions[3];
+        if (ins2.opcode != TQEX_EOP_CONSTANT ||
+            (ins2.flags & tqex_expr::kInstrFlagConstNull) != 0u ||
+            ins2.result_type != ins1.result_type || ins2.imm_i64 != 0LL) {
+            return false;
+        }
+        const bool is_sub0 = (ins3.opcode == TQEX_EOP_SUBTRACT && ins3.src0_reg == ins1.dst_reg &&
+                              ins3.src1_reg == ins2.dst_reg);
+        const bool is_add0 =
+            (ins3.opcode == TQEX_EOP_ADD &&
+             ((ins3.src0_reg == ins1.dst_reg && ins3.src1_reg == ins2.dst_reg) ||
+              (ins3.src1_reg == ins1.dst_reg && ins3.src0_reg == ins2.dst_reg)));
+        if ((!is_sub0 && !is_add0) || ins3.result_type != ins1.result_type) return false;
+        if (n_ins == 4u) {
+            if (ins3.dst_reg != prog->output_reg) return false;
+        } else {
+            const TqexExprInstr &ins4 = prog->instructions[4];
+            if (ins4.opcode != TQEX_EOP_CAST || ins4.src0_reg != ins3.dst_reg ||
+                ins4.dst_reg != prog->output_reg) {
+                return false;
+            }
+            has_cast = true;
+            out_dt = ins4.result_type;
+        }
     }
 
     if (op == TQEX_EOP_DATE_TRUNC_SECOND || op == TQEX_EOP_DATE_TRUNC_MINUTE ||
@@ -1890,6 +2025,42 @@ int32_t DispatchVmFixed(const TqexExprProgramDesc *prog, const tqex_expr::ExprPr
                 dst_out->row_count = row_count;
                 dst_out->has_nulls = 0u;
             }
+            return TQEX_EXPR_OK;
+        }
+    }
+
+    uint8_t cmp_col_idx = 0u;
+    uint8_t cmp_op = 0u;
+    int64_t cmp_rhs = 0LL;
+    if (TryMatchFastCmpI64ConstProgram(prog, meta, num_inputs, cmp_col_idx, cmp_op, cmp_rhs)) {
+        std::vector<std::shared_ptr<void>> pins;
+        tqex_expr::ExprDeviceCol col0{};
+        const int32_t rrc =
+            tqex_expr::ResolveDeviceCol(inputs[cmp_col_idx], row_count, device_id, pins, col0);
+        if (rrc != TQEX_EXPR_OK) return rrc;
+        const bool no_nulls =
+            (col0.has_nulls == 0u) ||
+            ((col0.valid_is_u8 != 0u) ? (col0.valid_u8 == nullptr) : (col0.valid_bits == nullptr));
+        if (no_nulls && col0.dtype == TQEX_TCR_I64 &&
+            (col0.fixed_width == 0u || col0.fixed_width == 8u) && col0.data != nullptr) {
+            DefaultStreamFence fence;
+            auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 0u,
+                                                           device_id);
+            if (!sc) return TQEX_EXPR_ERR_DEVICE_ALLOC;
+            hipStream_t stream = sc.stream();
+            if (!fence.Wait(stream, device_id)) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+            constexpr uint64_t kIterRows = static_cast<uint64_t>(kBlockThreads) * 4ULL;
+            const uint64_t blocks_raw = (row_count + kIterRows - 1ULL) / kIterRows;
+            const uint32_t grid = static_cast<uint32_t>(
+                blocks_raw == 0ULL ? 1ULL : (blocks_raw > kMaxGridBlocks ? kMaxGridBlocks : blocks_raw));
+            EvalFastCmpI64ConstNoNullKernel<<<grid, kBlockThreads, 0, stream>>>(
+                static_cast<const int64_t *>(col0.data), row_count, cmp_op, cmp_rhs,
+                static_cast<uint8_t *>(dst_out->data), dst_out->valid_bits);
+            if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+                return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+            }
+            dst_out->row_count = row_count;
+            dst_out->has_nulls = 0u;
             return TQEX_EXPR_OK;
         }
     }

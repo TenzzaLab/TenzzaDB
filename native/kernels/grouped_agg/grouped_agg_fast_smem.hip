@@ -1955,89 +1955,41 @@ static __device__ __noinline__ uint64_t HashLocalDictEntrySlowWithClassDev(
     return tqex_tl::HashBytes64(sp.ptr, 0u, sp.len);
 }
 
+// Lightweight 64-bit-hash heavy-hitter lower-bound tracker for Pass 1 weighted CMS pruning.
+// Exactness is always post-verified by A7CountGeThreshGroupsKernel over exact Pass 2 counts,
+// eliminating global DRAM binary searches and string comparisons during the SMEM hashing pass.
 struct EphemLocalDictHhCtx {
-    const tqex_gpu_store_internal::VarcharNativeSegDesc *d_segs;
-    const uint32_t *d_idx;
-    const uint8_t *d_bytes;
-    const uint32_t *d_ld_seg_ids;
-    const uint32_t *d_ld_prefix;
-    uint64_t *d_hh_slots;
     uint64_t *d_hh_hash;
     uint32_t *d_hh_lb;
     uint32_t *d_hh_occupied;
-    uint32_t num_ld_segs;
     uint32_t hh_mask;
 };
 
-__device__ inline uint32_t EphemFindLdSegDev(const uint32_t *d_ld_prefix, uint32_t num_ld_segs,
-                                             uint32_t eid) {
-    uint32_t lo = 0u;
-    uint32_t hi = num_ld_segs;
-    while (lo + 1u < hi) {
-        const uint32_t mid = lo + ((hi - lo) >> 1u);
-        if (d_ld_prefix[mid] <= eid) lo = mid;
-        else hi = mid;
-    }
-    return lo;
-}
-
 static __device__ __noinline__ void EphemLocalDictTrackHh(const EphemLocalDictHhCtx *ctx,
-                                                          uint64_t fh, uint32_t feid, uint32_t fw) {
+                                                          uint64_t fh, uint32_t fw) {
     const uint64_t h_nz = (fh == 0ULL) ? 1ULL : fh;
-    const uint32_t tag = static_cast<uint32_t>(h_nz >> 32u);
-    const uint64_t desired = (static_cast<uint64_t>(tag) << 32u) | static_cast<uint64_t>(feid);
-    const tqex_gpu_store_internal::VarcharNativeSegDesc *d_segs = ctx->d_segs;
-    const uint32_t *d_idx = ctx->d_idx;
-    const uint8_t *d_bytes = ctx->d_bytes;
-    const uint32_t *d_ld_seg_ids = ctx->d_ld_seg_ids;
-    const uint32_t *d_ld_prefix = ctx->d_ld_prefix;
-    const uint32_t num_ld_segs = ctx->num_ld_segs;
     const uint32_t hh_mask = ctx->hh_mask;
-    uint64_t *d_hh_slots = ctx->d_hh_slots;
     uint64_t *d_hh_hash = ctx->d_hh_hash;
     uint32_t *d_hh_lb = ctx->d_hh_lb;
     uint32_t *d_hh_occupied = ctx->d_hh_occupied;
     uint32_t sl = static_cast<uint32_t>(h_nz) & hh_mask;
     for (uint32_t step = 0u; step < 16u; ++step) {
-        uint64_t cur = d_hh_slots[sl];
-        if (cur == kEmptyEntryU64) {
+        const uint64_t cur = d_hh_hash[sl];
+        if (cur == h_nz) {
+            atomicAdd(&d_hh_lb[sl], fw);
+            return;
+        }
+        if (cur == 0ULL) {
             if (*reinterpret_cast<const volatile uint32_t *>(d_hh_occupied) >= 2048u) return;
-            const uint64_t prev = AtomicCasU64(&d_hh_slots[sl], kEmptyEntryU64, desired);
-            if (prev == kEmptyEntryU64) {
-                AtomicCasU64(&d_hh_hash[sl], 0ULL, h_nz);
+            const uint64_t prev = AtomicCasU64(&d_hh_hash[sl], 0ULL, h_nz);
+            if (prev == 0ULL) {
                 atomicAdd(d_hh_occupied, 1u);
                 atomicAdd(&d_hh_lb[sl], fw);
                 return;
             }
-            cur = prev;
-        }
-        if (static_cast<uint32_t>(cur >> 32u) == tag) {
-            const uint64_t ch = *reinterpret_cast<const volatile uint64_t *>(&d_hh_hash[sl]);
-            if (ch == 0ULL || ch == h_nz) {
-                const uint32_t ceid = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
-                bool eq = (ceid == feid);
-                if (!eq) {
-                    const uint32_t li_a = EphemFindLdSegDev(d_ld_prefix, num_ld_segs, ceid);
-                    const uint32_t li_b = EphemFindLdSegDev(d_ld_prefix, num_ld_segs, feid);
-                    const uint32_t code_a = ceid - d_ld_prefix[li_a];
-                    const uint32_t code_b = feid - d_ld_prefix[li_b];
-                    const auto &sa = d_segs[d_ld_seg_ids[li_a]];
-                    const auto &sb = d_segs[d_ld_seg_ids[li_b]];
-                    const auto sp_a = tqex_tl::VarcharNativeReadLocalDictEntry(
-                        code_a, sa.num_entries, sa.empty_code, sa.bytes_len,
-                        d_idx ? (d_idx + sa.idx_off) : nullptr,
-                        d_bytes ? (d_bytes + sa.bytes_off) : nullptr);
-                    const auto sp_b = tqex_tl::VarcharNativeReadLocalDictEntry(
-                        code_b, sb.num_entries, sb.empty_code, sb.bytes_len,
-                        d_idx ? (d_idx + sb.idx_off) : nullptr,
-                        d_bytes ? (d_bytes + sb.bytes_off) : nullptr);
-                    eq = tqex_gpu_store_internal::VNativeSpansEqualDev(sp_a, nullptr, nullptr, sp_b,
-                                                                       nullptr, nullptr);
-                }
-                if (eq) {
-                    atomicAdd(&d_hh_lb[sl], fw);
-                    return;
-                }
+            if (prev == h_nz) {
+                atomicAdd(&d_hh_lb[sl], fw);
+                return;
             }
         }
         sl = (sl + 1u) & hh_mask;
@@ -2061,8 +2013,8 @@ __device__ __forceinline__ uint64_t FastHashSmemBytes64Exact(const uint8_t *s_by
     uint32_t widx = off >> 2u;
     const uint32_t sh = (off & 3u) << 3u;
     uint32_t n64 = len >> 3u;
+    uint32_t cur = s32[widx];
     if (n64 > 0u) {
-        uint32_t cur = s32[widx];
 #pragma unroll 1
         while (n64-- > 0u) {
             const uint32_t mid = s32[widx + 1u];
@@ -2080,14 +2032,18 @@ __device__ __forceinline__ uint64_t FastHashSmemBytes64Exact(const uint8_t *s_by
     uint32_t pos = len & ~7u;
     uint32_t tsh = 0u;
     if (pos + 4u <= len) {
-        const uint32_t lo32 = FunnelShiftR32(s32[widx], s32[widx + 1u], sh);
+        const uint32_t mid = s32[widx + 1u];
+        const uint32_t lo32 = FunnelShiftR32(cur, mid, sh);
         tail = static_cast<uint64_t>(lo32);
+        cur = mid;
+        widx += 1u;
         pos += 4u;
         tsh = 32u;
     }
-#pragma unroll 1
-    for (; pos < len; ++pos, tsh += 8u) {
-        tail |= static_cast<uint64_t>(s_bytes[off + pos]) << tsh;
+    const uint32_t rem = len - pos;
+    if (rem > 0u) {
+        const uint32_t w = FunnelShiftR32(cur, s32[widx + 1u], sh) & ((1u << (rem << 3u)) - 1u);
+        tail |= static_cast<uint64_t>(w) << tsh;
     }
     h ^= tail;
     h *= 0xFF51AFD7ED558CCDULL;
@@ -2097,21 +2053,23 @@ __device__ __forceinline__ uint64_t FastHashSmemBytes64Exact(const uint8_t *s_by
     return h ? h : 1ULL;
 }
 
+constexpr uint32_t kEphemHashBlockThreads = 64u;
+
 // Strictly per-query ephemeral hash table over unique LocalDict entries of a
-// COL_VARCHAR_NATIVE_COMP column (23.5 KiB SMEM-tiled 2x-unrolled uint4 StreamLoadU4 loads fitting
-// 4 blocks/SM on sm_89, sliding batch advancement eliminating tail sub-tile idle threads, 2 barriers
-// per batch, branchless funnel-shift SMEM hash bit-exact with FastHashBytes64Exact, 0 spills).
-// When kUpdateCms=true, fuses L2-hot weighted CMS + heavy-hitter accumulation in the same pass
-// using streaming d_dict_h64 writes so the 400 MB hash table does not evict the 32 MiB CMS from L2.
+// COL_VARCHAR_NATIVE_COMP column (11.75 KiB SMEM-tiled 2x-unrolled uint4 StreamLoadU4 loads at
+// 64 threads/block = 2 warps (NVIDIA) / 1 wave64 (AMD), fitting 8 blocks/SM with MaxShared
+// carveout on sm_89: ~97% active lanes on long URLs, 2-warp barrier, sliding batch advancement,
+// branchless funnel-shift SMEM hash bit-exact with FastHashBytes64Exact). When kUpdateCms=true,
+// fuses L2-hot weighted CMS + heavy-hitter accumulation using streaming d_dict_h64 writes.
 template <bool kUpdateCms = false>
-__launch_bounds__(256, 4)
+__launch_bounds__(64, 8)
 __global__ void ComputeEphemeralLocalDictHashesKernel(
     tqex_gpu_store_internal::VNativeColView vn, const uint32_t *__restrict__ d_ld_seg_ids,
     const uint32_t *__restrict__ d_ld_prefix, uint32_t num_ld_segs, uint32_t total_entries,
     uint64_t *__restrict__ d_dict_h64, EphemLocalDictCmsParams cms) {
-    constexpr uint32_t kSmemTileBytes = 24064u;
+    constexpr uint32_t kSmemTileBytes = 12032u;
     alignas(16) __shared__ uint8_t s_bytes[kSmemTileBytes + 32u];
-    __shared__ uint32_t s_warp_fail[kBlockThreads / 32u];
+    __shared__ uint32_t s_warp_fail[kEphemHashBlockThreads / 32u];
     __shared__ EphemDictSegPod s_seg;
     __shared__ std::conditional_t<kUpdateCms, EphemLocalDictHhCtx, uint32_t> s_hh_ctx;
 
@@ -2133,16 +2091,9 @@ __global__ void ComputeEphemeralLocalDictHashesKernel(
         s_seg.idx_buf = nullptr;
         s_seg.seg_bytes = nullptr;
         if constexpr (kUpdateCms) {
-            s_hh_ctx.d_segs = vn.d_segs;
-            s_hh_ctx.d_idx = vn.d_idx;
-            s_hh_ctx.d_bytes = vn.d_bytes;
-            s_hh_ctx.d_ld_seg_ids = d_ld_seg_ids;
-            s_hh_ctx.d_ld_prefix = d_ld_prefix;
-            s_hh_ctx.d_hh_slots = cms.d_hh_slots;
             s_hh_ctx.d_hh_hash = cms.d_hh_hash;
             s_hh_ctx.d_hh_lb = cms.d_hh_lb;
             s_hh_ctx.d_hh_occupied = cms.d_hh_occupied;
-            s_hh_ctx.num_ld_segs = num_ld_segs;
             s_hh_ctx.hh_mask = cms.hh_mask;
         }
     }
@@ -2161,8 +2112,6 @@ __global__ void ComputeEphemeralLocalDictHashesKernel(
     (void)reg_seg_weights;
 
     while (pos < entry_end) {
-        // Uniform register-only segment reload check: never read shared `s_seg` across warps
-        // concurrently with tid==0 mutating `s_seg` (avoids divergent __syncthreads).
         if (pos < reg_seg_base || pos >= reg_seg_end) {
             __syncthreads();
             if (tid == 0u) {
@@ -2185,7 +2134,7 @@ __global__ void ComputeEphemeralLocalDictHashesKernel(
 
         const uint32_t seg_limit = (entry_end < reg_seg_end) ? entry_end : reg_seg_end;
         const uint32_t rem = seg_limit - pos;
-        const uint32_t batch = (rem > kBlockThreads) ? kBlockThreads : rem;
+        const uint32_t batch = (rem > kEphemHashBlockThreads) ? kEphemHashBlockThreads : rem;
         const uint32_t c0 = pos - reg_seg_base;
 
         if (reg_idx_buf == nullptr || reg_seg_bytes == nullptr || reg_bytes_len == 0u) {
@@ -2213,7 +2162,7 @@ __global__ void ComputeEphemeralLocalDictHashesKernel(
                                 cms.cms_mask;
                             const uint32_t est = atomicAdd(&cms.d_cms[i0], w) + w;
                             if (est >= cms.hh_thresh) {
-                                EphemLocalDictTrackHh(&s_hh_ctx, h, eid, w);
+                                EphemLocalDictTrackHh(&s_hh_ctx, h, w);
                             }
                         }
                     }
@@ -2248,12 +2197,16 @@ __global__ void ComputeEphemeralLocalDictHashesKernel(
         const uint32_t off_lo = ReadOnlyLoadU32(&reg_idx_buf[c0 - 1u]);
         uint32_t prev_o = 0u;
         uint32_t next_o = 0u;
+        uint32_t pre_w = 0u;
         bool fail = false;
         if (tid < batch) {
             const uint32_t code = c0 + tid;
             if (code < reg_num_entries) {
                 prev_o = (tid == 0u) ? off_lo : ReadOnlyLoadU32(&reg_idx_buf[code - 1u]);
                 next_o = ReadOnlyLoadU32(&reg_idx_buf[code]);
+                if constexpr (kUpdateCms) {
+                    pre_w = StreamLoadU32(&reg_seg_weights[code]);
+                }
                 const bool ok = (prev_o >= off_lo) && (next_o >= prev_o) &&
                                 (next_o <= reg_bytes_len) && ((next_o - off_lo) <= kSmemTileBytes);
                 fail = !ok;
@@ -2261,6 +2214,7 @@ __global__ void ComputeEphemeralLocalDictHashesKernel(
                 fail = true;
             }
         }
+        (void)pre_w;
 
 #if defined(TQEX_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         {
@@ -2272,7 +2226,7 @@ __global__ void ComputeEphemeralLocalDictHashesKernel(
         __syncthreads();
         uint32_t sub_hi = batch;
 #pragma unroll
-        for (uint32_t w = 0u; w < (kBlockThreads / 32u); ++w) {
+        for (uint32_t w = 0u; w < (kEphemHashBlockThreads / 32u); ++w) {
             const uint32_t m = s_warp_fail[w];
             if (m != 0u) {
                 sub_hi = (w << 5u) + static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
@@ -2312,7 +2266,7 @@ __global__ void ComputeEphemeralLocalDictHashesKernel(
                                 cms.cms_mask;
                             const uint32_t est = atomicAdd(&cms.d_cms[i0], w) + w;
                             if (est >= cms.hh_thresh) {
-                                EphemLocalDictTrackHh(&s_hh_ctx, h, eid, w);
+                                EphemLocalDictTrackHh(&s_hh_ctx, h, w);
                             }
                         }
                     }
@@ -2341,11 +2295,11 @@ __global__ void ComputeEphemeralLocalDictHashesKernel(
             const uint4 *src16 = reinterpret_cast<const uint4 *>(base_ptr + lead);
             uint4 *dst16 = reinterpret_cast<uint4 *>(s_bytes + pad + lead);
             uint32_t wi = tid;
-            for (; wi + kBlockThreads < n16; wi += kBlockThreads * 2u) {
+            for (; wi + kEphemHashBlockThreads < n16; wi += kEphemHashBlockThreads * 2u) {
                 const uint4 v0 = StreamLoadU4(&src16[wi]);
-                const uint4 v1 = StreamLoadU4(&src16[wi + kBlockThreads]);
+                const uint4 v1 = StreamLoadU4(&src16[wi + kEphemHashBlockThreads]);
                 dst16[wi] = v0;
-                dst16[wi + kBlockThreads] = v1;
+                dst16[wi + kEphemHashBlockThreads] = v1;
             }
             if (wi < n16) {
                 dst16[wi] = StreamLoadU4(&src16[wi]);
@@ -2372,7 +2326,7 @@ __global__ void ComputeEphemeralLocalDictHashesKernel(
             }
             if constexpr (kUpdateCms) {
                 StreamStoreU64(&d_dict_h64[eid], h);
-                const uint32_t w = StreamLoadU32(&reg_seg_weights[code]);
+                const uint32_t w = pre_w;
                 if (w > 0u) {
                     if (is_empty) {
                         AtomicAddU64(&cms.d_special[1], static_cast<uint64_t>(w));
@@ -2383,7 +2337,7 @@ __global__ void ComputeEphemeralLocalDictHashesKernel(
                             cms.cms_mask;
                         const uint32_t est = atomicAdd(&cms.d_cms[i0], w) + w;
                         if (est >= cms.hh_thresh) {
-                            EphemLocalDictTrackHh(&s_hh_ctx, h, eid, w);
+                            EphemLocalDictTrackHh(&s_hh_ctx, h, w);
                         }
                     }
                 }
@@ -3257,8 +3211,16 @@ int32_t ValidateAndResolvePlan(const TqexTcrTableDesc *table, const TqexGroupAgg
                      local_dict_segs == vn->num_segs && sum_ld_rows == vn->total_rows &&
                      total_entries < ctx.row_count);
                 if (!defer_hash) {
+                    static const bool s_carve0 = []() {
+                        tqexPreferMaxSharedCarveout(ComputeEphemeralLocalDictHashesKernel<false>);
+                        return true;
+                    }();
+                    (void)s_carve0;
+                    const uint32_t hgrid = std::min<uint32_t>(
+                        kInsertMaxBlocks * 4u,
+                        std::max<uint32_t>(1u, static_cast<uint32_t>((total_entries + 63u) / 64u)));
                     ComputeEphemeralLocalDictHashesKernel<false>
-                        <<<sgrid, kBlockThreads, 0, nullptr>>>(
+                        <<<hgrid, kEphemHashBlockThreads, 0, nullptr>>>(
                             h_flex[fi].flex.vn, d_ld_seg_ids, d_ld_prefix, local_dict_segs,
                             static_cast<uint32_t>(total_entries), d_dict_h64_buf.As<uint64_t>(),
                             EphemLocalDictCmsParams{});
@@ -4133,10 +4095,15 @@ bool MaterializeDeferredLocalDictHashes(hipStream_t stream, const GaggResolvedCo
         total_entries == 0u) {
         return false;
     }
+    static const bool s_carve_f = []() {
+        tqexPreferMaxSharedCarveout(ComputeEphemeralLocalDictHashesKernel<false>);
+        return true;
+    }();
+    (void)s_carve_f;
     const auto vn_view = tqex_gpu_store_internal::MakeVNativeColView(*vn_host);
     const uint32_t sgrid = std::min<uint32_t>(
-        kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(total_entries)));
-    ComputeEphemeralLocalDictHashesKernel<false><<<sgrid, kBlockThreads, 0, stream>>>(
+        kInsertMaxBlocks * 4u, std::max<uint32_t>(1u, (total_entries + 63u) / 64u));
+    ComputeEphemeralLocalDictHashesKernel<false><<<sgrid, kEphemHashBlockThreads, 0, stream>>>(
         vn_view, d_ld_seg_ids, d_ld_prefix, num_ld_segs, total_entries, d_dict_h64,
         EphemLocalDictCmsParams{});
     return !HipFail(hipGetLastError());
@@ -4157,10 +4124,15 @@ bool MaterializeDeferredLocalDictHashesAndCms(hipStream_t stream, const GaggReso
         !cms.d_hh_hash || !cms.d_hh_lb || !cms.d_hh_occupied || !cms.d_special) {
         return false;
     }
+    static const bool s_carve_t = []() {
+        tqexPreferMaxSharedCarveout(ComputeEphemeralLocalDictHashesKernel<true>);
+        return true;
+    }();
+    (void)s_carve_t;
     const auto vn_view = tqex_gpu_store_internal::MakeVNativeColView(*vn_host);
     const uint32_t sgrid = std::min<uint32_t>(
-        kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(total_entries)));
-    ComputeEphemeralLocalDictHashesKernel<true><<<sgrid, kBlockThreads, 0, stream>>>(
+        kInsertMaxBlocks * 4u, std::max<uint32_t>(1u, (total_entries + 63u) / 64u));
+    ComputeEphemeralLocalDictHashesKernel<true><<<sgrid, kEphemHashBlockThreads, 0, stream>>>(
         vn_view, d_ld_seg_ids, d_ld_prefix, num_ld_segs, total_entries, d_dict_h64, cms);
     return !HipFail(hipGetLastError());
 }

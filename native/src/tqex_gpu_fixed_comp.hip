@@ -5587,6 +5587,105 @@ struct FixedAsyncPipeLease {
     ~FixedAsyncPipeLease() { Release(); }
 };
 
+struct OptionalTcrPoolOps {
+    using AllocFn = int32_t (*)(uint64_t, void **, int32_t);
+    using FreeFn = int32_t (*)(void *, int32_t);
+    AllocFn alloc_fn = nullptr;
+    FreeFn free_fn = nullptr;
+};
+
+static const OptionalTcrPoolOps &GetOptionalTcrPoolOps() {
+    static const OptionalTcrPoolOps ops = []() -> OptionalTcrPoolOps {
+        OptionalTcrPoolOps res{};
+#if !defined(_WIN32)
+        auto resolve = [](const char *sym_name) -> void * {
+            void *sym = dlsym(RTLD_DEFAULT, sym_name);
+            if (!sym) {
+                Dl_info info{};
+                if (dladdr(reinterpret_cast<const void *>(&GetOptionalTcrPoolOps), &info) != 0 &&
+                    info.dli_fname != nullptr) {
+                    if (void *self_h = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_LAZY)) {
+                        sym = dlsym(self_h, sym_name);
+                        dlclose(self_h);
+                    }
+                }
+            }
+            return sym;
+        };
+        void *sa = resolve("tqex_tcr_device_alloc_v1");
+        void *sf = resolve("tqex_tcr_device_free_v1");
+        if (sa && sf) {
+            std::memcpy(&res.alloc_fn, &sa, sizeof(res.alloc_fn));
+            std::memcpy(&res.free_fn, &sf, sizeof(res.free_fn));
+        }
+#endif
+        return res;
+    }();
+    return ops;
+}
+
+static bool TryAllocViaOptionalTcrPool(void **out_ptr, size_t bytes) {
+    if (!out_ptr || bytes == 0u) return false;
+    *out_ptr = nullptr;
+    const auto &ops = GetOptionalTcrPoolOps();
+    if (!ops.alloc_fn || !ops.free_fn) return false;
+    void *p = nullptr;
+    if (ops.alloc_fn(static_cast<uint64_t>(bytes), &p, 0) == 0 && p != nullptr) {
+        *out_ptr = p;
+        return true;
+    }
+    return false;
+}
+
+static void FreeViaOptionalTcrPool(void *ptr) {
+    if (!ptr) return;
+    const auto &ops = GetOptionalTcrPoolOps();
+    if (ops.free_fn) {
+        (void)ops.free_fn(ptr, 0);
+    } else {
+        (void)hipFree(ptr);
+    }
+}
+
+struct FixedTempTcrBuf {
+    uint8_t *ptr = nullptr;
+    size_t cap = 0u;
+    bool from_tcr = false;
+    hipStream_t sync_stream = nullptr;
+
+    void Reset() {
+        if (ptr) {
+            if (sync_stream) (void)hipStreamSynchronize(sync_stream);
+            if (from_tcr) FreeViaOptionalTcrPool(ptr);
+            else (void)hipFree(ptr);
+            ptr = nullptr;
+            cap = 0u;
+            from_tcr = false;
+            sync_stream = nullptr;
+        }
+    }
+
+    bool Alloc(size_t bytes, const void *protect = nullptr) {
+        Reset();
+        const size_t need = std::max<size_t>(256u, Align256(bytes));
+        void *p = nullptr;
+        if (TryAllocViaOptionalTcrPool(&p, need)) {
+            ptr = static_cast<uint8_t *>(p);
+            cap = need;
+            from_tcr = true;
+            return true;
+        }
+        uint8_t *sp = nullptr;
+        if (!StoreAllocWithEvict(&sp, need, protect)) return false;
+        ptr = sp;
+        cap = need;
+        from_tcr = false;
+        return true;
+    }
+
+    ~FixedTempTcrBuf() { Reset(); }
+};
+
 static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
     const ::TzdbFixedDecodeChunkDesc *chunks, uint32_t num_chunks, uint64_t total_rows,
     int32_t has_null_i, int32_t col_type, TzdbFixedWaveReadFn wave_read_fn, void *wave_ctx) {
@@ -6009,12 +6108,20 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
         }
 
         // 2-slot 4 KiB-aligned pinned host ring buffer: zero-alloc borrow from PinnedSlotLease
-        // whenever 2 * max_slot_bytes <= slot.bytes; falls back to hipHostMalloc only for oversized chunks.
+        // whenever 2 * max_slot_bytes <= slot.bytes (or single-wave <= slot.bytes); falls back to
+        // hipHostMalloc only for oversized chunks.
         struct PinnedRing2 {
             uint8_t *buf[2] = {nullptr, nullptr};
             size_t cap = 0u;
             bool owned = false;
-            bool Init(size_t bytes, uint8_t *pool_pinned, size_t pool_bytes) {
+            bool Init(size_t bytes, size_t num_waves, uint8_t *pool_pinned, size_t pool_bytes) {
+                if (num_waves <= 1u && pool_pinned != nullptr && bytes <= pool_bytes) {
+                    buf[0] = pool_pinned;
+                    buf[1] = nullptr;
+                    cap = pool_bytes;
+                    owned = false;
+                    return true;
+                }
                 const size_t half_pool = (pool_bytes >> 1u) & ~static_cast<size_t>(4095u);
                 if (pool_pinned != nullptr && bytes <= half_pool) {
                     buf[0] = pool_pinned;
@@ -6051,22 +6158,11 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             }
             ~PinnedRing2() { Free(); }
         } ring;
-        if (!ring.Init(max_slot_bytes, slot.pinned, slot.bytes)) return nullptr;
+        if (!ring.Init(max_slot_bytes, waves.size(), slot.pinned, slot.bytes)) return nullptr;
 
-        uint8_t *d_src_priv[2] = {nullptr, nullptr};
+        FixedTempTcrBuf d_src_priv[2];
         uint8_t *d_src_slot[2] = {nullptr, nullptr};
         size_t d_src_slot_cap[2] = {0u, 0u};
-        struct SrcPairGuard {
-            uint8_t **ptrs;
-            ~SrcPairGuard() {
-                for (int k = 0; k < 2; ++k) {
-                    if (ptrs[k]) {
-                        (void)hipFree(ptrs[k]);
-                        ptrs[k] = nullptr;
-                    }
-                }
-            }
-        } src_guard{d_src_priv};
 
         {
             const size_t half_dev =
@@ -6082,14 +6178,14 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                     d_src_slot[0] = slot.device_staging;
                     d_src_slot_cap[0] = slot.device_staging_bytes;
                 } else {
-                    if (!StoreAllocWithEvict(&d_src_priv[0], want_dev, nullptr)) return nullptr;
-                    d_src_slot[0] = d_src_priv[0];
-                    d_src_slot_cap[0] = want_dev;
+                    if (!d_src_priv[0].Alloc(want_dev, nullptr)) return nullptr;
+                    d_src_slot[0] = d_src_priv[0].ptr;
+                    d_src_slot_cap[0] = d_src_priv[0].cap;
                 }
                 if (waves.size() >= 2u && !dec_items.empty()) {
-                    if (!StoreAllocWithEvict(&d_src_priv[1], want_dev, nullptr)) return nullptr;
-                    d_src_slot[1] = d_src_priv[1];
-                    d_src_slot_cap[1] = want_dev;
+                    if (!d_src_priv[1].Alloc(want_dev, nullptr)) return nullptr;
+                    d_src_slot[1] = d_src_priv[1].ptr;
+                    d_src_slot_cap[1] = d_src_priv[1].cap;
                 } else {
                     d_src_slot[1] = d_src_slot[0];
                     d_src_slot_cap[1] = d_src_slot_cap[0];
@@ -6097,37 +6193,20 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             }
         }
 
-        struct DevBufGuard {
-            uint8_t **ptr;
-            ~DevBufGuard() {
-                if (*ptr) {
-                    (void)hipFree(*ptr);
-                    *ptr = nullptr;
-                }
-            }
-        };
-
-        uint8_t *d_rle_meta = nullptr;
-        size_t d_rle_meta_cap = 0u;
-        DevBufGuard rle_meta_guard{&d_rle_meta};
-
-        uint8_t *d_rle_inner = nullptr;
-        size_t d_rle_inner_cap = 0u;
-        DevBufGuard rle_inner_guard{&d_rle_inner};
-
+        FixedTempTcrBuf d_rle_meta_buf;
+        FixedTempTcrBuf d_rle_inner_buf;
+        FixedTempTcrBuf d_wave_wide_buf;
         uint8_t *d_wave_wide = nullptr;
         size_t wave_wide_bytes = 0u;
-        DevBufGuard wave_wide_guard{&d_wave_wide};
         if (need_wave_stage && max_wave_dec_rows > 0ULL) {
             wave_wide_bytes = std::max<size_t>(
                 256u, Align256(static_cast<size_t>(max_wave_dec_rows) *
                                static_cast<size_t>(src_width)));
-            if (!StoreAllocWithEvict(&d_wave_wide, wave_wide_bytes, nullptr)) return nullptr;
+            if (!d_wave_wide_buf.Alloc(wave_wide_bytes, nullptr)) return nullptr;
+            d_wave_wide = d_wave_wide_buf.ptr;
         }
 
-        uint8_t *d_post_jobs[2] = {nullptr, nullptr};
-        size_t d_post_jobs_cap[2] = {0u, 0u};
-        SrcPairGuard post_jobs_guard{d_post_jobs};
+        FixedTempTcrBuf d_post_jobs[2];
         std::vector<TzdbForBpEncodeJob> h_bp_jobs_slot[2];
         std::vector<TzdbNarrowFlatJob> h_flat_jobs_slot[2];
 
@@ -6147,23 +6226,19 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             const size_t flat_bytes =
                 Align256(flat_jobs.size() * sizeof(TzdbNarrowFlatJob));
             const size_t need_pj = std::max<size_t>(256u, bp_bytes + flat_bytes);
-            if (need_pj > d_post_jobs_cap[s_slot]) {
-                if (d_post_jobs[s_slot]) {
+            if (need_pj > d_post_jobs[s_slot].cap) {
+                if (d_post_jobs[s_slot].ptr) {
                     if (hipStreamSynchronize(slot.stream) != hipSuccess) {
                         (void)hipGetLastError();
                         return false;
                     }
                     slot_compute_pending[0] = false;
                     slot_compute_pending[1] = false;
-                    (void)hipFree(d_post_jobs[s_slot]);
-                    d_post_jobs[s_slot] = nullptr;
-                    d_post_jobs_cap[s_slot] = 0u;
                 }
-                if (!StoreAllocWithEvict(&d_post_jobs[s_slot], need_pj, nullptr)) return false;
-                d_post_jobs_cap[s_slot] = need_pj;
+                if (!d_post_jobs[s_slot].Alloc(need_pj, nullptr)) return false;
             }
             if (!bp_jobs.empty()) {
-                auto *d_bp = reinterpret_cast<TzdbForBpEncodeJob *>(d_post_jobs[s_slot]);
+                auto *d_bp = reinterpret_cast<TzdbForBpEncodeJob *>(d_post_jobs[s_slot].ptr);
                 if (hipMemcpyAsync(d_bp, bp_jobs.data(),
                                    bp_jobs.size() * sizeof(TzdbForBpEncodeJob),
                                    hipMemcpyHostToDevice, slot.stream) != hipSuccess) {
@@ -6178,7 +6253,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             }
             if (!flat_jobs.empty()) {
                 auto *d_fl =
-                    reinterpret_cast<TzdbNarrowFlatJob *>(d_post_jobs[s_slot] + bp_bytes);
+                    reinterpret_cast<TzdbNarrowFlatJob *>(d_post_jobs[s_slot].ptr + bp_bytes);
                 if (hipMemcpyAsync(d_fl, flat_jobs.data(),
                                    flat_jobs.size() * sizeof(TzdbNarrowFlatJob),
                                    hipMemcpyHostToDevice, slot.stream) != hipSuccess) {
@@ -6457,13 +6532,9 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                         }
                         slot_compute_pending[0] = false;
                         slot_compute_pending[1] = false;
-                        if (d_src_priv[s]) {
-                            (void)hipFree(d_src_priv[s]);
-                            d_src_priv[s] = nullptr;
-                        }
-                        if (!StoreAllocWithEvict(&d_src_priv[s], need_src, nullptr)) return nullptr;
-                        d_src_slot[s] = d_src_priv[s];
-                        d_src_slot_cap[s] = need_src;
+                        if (!d_src_priv[s].Alloc(need_src, nullptr)) return nullptr;
+                        d_src_slot[s] = d_src_priv[s].ptr;
+                        d_src_slot_cap[s] = d_src_priv[s].cap;
                     }
                     uint8_t *d_src_use = d_src_slot[s];
 
@@ -6540,24 +6611,20 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                             if (!rle_outer_pages.empty()) {
                                 const size_t need_inner = std::max<size_t>(
                                     256u, Align256(static_cast<size_t>(rle_inner_cursor)));
-                                if (need_inner > d_rle_inner_cap) {
-                                    if (d_rle_inner) {
+                                if (need_inner > d_rle_inner_buf.cap) {
+                                    if (d_rle_inner_buf.ptr) {
                                         (void)hipStreamSynchronize(slot.stream);
-                                        (void)hipFree(d_rle_inner);
-                                        d_rle_inner = nullptr;
-                                        d_rle_inner_cap = 0u;
                                     }
-                                    if (!StoreAllocWithEvict(&d_rle_inner, need_inner, nullptr)) {
+                                    if (!d_rle_inner_buf.Alloc(need_inner, nullptr)) {
                                         return nullptr;
                                     }
-                                    d_rle_inner_cap = need_inner;
                                 }
                                 int32_t orc = TQEX_CODEC_ERR_DEVICE;
                                 for (int attempt = 0; attempt < 32; ++attempt) {
                                     orc = tqex_gpu_decompress_batch_v1(
                                         rle_outer_pages.data(),
                                         static_cast<uint32_t>(rle_outer_pages.size()), d_src_use,
-                                        got_bytes, d_rle_inner,
+                                        got_bytes, d_rle_inner_buf.ptr,
                                         static_cast<size_t>(rle_inner_cursor),
                                         TQEX_CODEC_FLAG_SRC_DEVICE | TQEX_CODEC_FLAG_DST_DEVICE,
                                         static_cast<void *>(slot.stream), nullptr, nullptr);
@@ -6586,21 +6653,17 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                             const size_t out_bytes =
                                 Align256(static_cast<size_t>(n_rle) * sizeof(TzdbRleGpuOutMeta));
                             const size_t need_meta = jobs_bytes + out_bytes;
-                            if (need_meta > d_rle_meta_cap) {
-                                if (d_rle_meta) {
+                            if (need_meta > d_rle_meta_buf.cap) {
+                                if (d_rle_meta_buf.ptr) {
                                     (void)hipStreamSynchronize(slot.stream);
-                                    (void)hipFree(d_rle_meta);
-                                    d_rle_meta = nullptr;
-                                    d_rle_meta_cap = 0u;
                                 }
-                                if (!StoreAllocWithEvict(&d_rle_meta, need_meta, nullptr)) {
+                                if (!d_rle_meta_buf.Alloc(need_meta, nullptr)) {
                                     return nullptr;
                                 }
-                                d_rle_meta_cap = need_meta;
                             }
-                            auto *d_jobs = reinterpret_cast<TzdbRleGpuJob *>(d_rle_meta);
-                            auto *d_out =
-                                reinterpret_cast<TzdbRleGpuOutMeta *>(d_rle_meta + jobs_bytes);
+                            auto *d_jobs = reinterpret_cast<TzdbRleGpuJob *>(d_rle_meta_buf.ptr);
+                            auto *d_out = reinterpret_cast<TzdbRleGpuOutMeta *>(
+                                d_rle_meta_buf.ptr + jobs_bytes);
                             h_rle_out.assign(n_rle, TzdbRleGpuOutMeta{0u, 0u, 0u, 0u});
                             if (hipMemcpyAsync(d_jobs, rle_jobs.data(),
                                                static_cast<size_t>(n_rle) * sizeof(TzdbRleGpuJob),
@@ -6609,7 +6672,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                                 return nullptr;
                             }
                             ConvertTzdbRleBatchKernel<<<n_rle, 256, 0, slot.stream>>>(
-                                d_jobs, n_rle, d_src_use, d_rle_inner, col->d_payload,
+                                d_jobs, n_rle, d_src_use, d_rle_inner_buf.ptr, col->d_payload,
                                 col->d_rle_prefix, src_width, is_signed ? 1u : 0u, eff_w, d_out);
                             if (hipGetLastError() != hipSuccess ||
                                 hipMemcpyAsync(h_rle_out.data(), d_out,
@@ -6697,7 +6760,8 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                                 in_p = ring.buf[s] + job.src_offset;
                             } else {
                                 d2h_inner.resize(job.src_bytes);
-                                if (hipMemcpyAsync(d2h_inner.data(), d_rle_inner + job.src_offset,
+                                if (hipMemcpyAsync(d2h_inner.data(),
+                                                   d_rle_inner_buf.ptr + job.src_offset,
                                                    job.src_bytes, hipMemcpyDeviceToHost,
                                                    slot.stream) != hipSuccess ||
                                     hipStreamSynchronize(slot.stream) != hipSuccess) {
@@ -6830,27 +6894,17 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                     Align256(static_cast<size_t>(num_dec) * sizeof(TzdbDecodedSegMeta)) +
                     2u * Align256(static_cast<size_t>(num_dec) * sizeof(int64_t)) +
                     2u * Align256(static_cast<size_t>(num_dec) * sizeof(uint32_t));
-                uint8_t *d_mm_raw = nullptr;
-                struct MmGuard {
-                    uint8_t **ptr;
-                    hipStream_t stream;
-                    ~MmGuard() {
-                        if (*ptr) {
-                            if (stream) (void)hipStreamSynchronize(stream);
-                            (void)hipFree(*ptr);
-                            *ptr = nullptr;
-                        }
-                    }
-                } mm_guard{&d_mm_raw, slot.stream};
+                FixedTempTcrBuf d_mm_raw;
                 uint8_t *d_mm_use = nullptr;
                 size_t d_mm_cap = 0u;
                 if (slot.device_staging != nullptr && mm_bytes <= slot.device_staging_bytes) {
                     d_mm_use = slot.device_staging;
                     d_mm_cap = slot.device_staging_bytes;
                 } else {
-                    if (!StoreAllocWithEvict(&d_mm_raw, mm_bytes, nullptr)) return nullptr;
-                    d_mm_use = d_mm_raw;
-                    d_mm_cap = mm_bytes;
+                    if (!d_mm_raw.Alloc(mm_bytes, nullptr)) return nullptr;
+                    d_mm_raw.sync_stream = slot.stream;
+                    d_mm_use = d_mm_raw.ptr;
+                    d_mm_cap = d_mm_raw.cap;
                 }
 
                 BumpAlloc mba(d_mm_use, d_mm_cap);
@@ -6895,7 +6949,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                     (void)hipGetLastError();
                     return nullptr;
                 }
-                mm_guard.stream = nullptr;
+                d_mm_raw.sync_stream = nullptr;
                 for (uint32_t k = 0u; k < num_dec; ++k) {
                     const uint32_t si = need_mm[k].seg_idx;
                     FixedCompSegDesc &seg = col->h_segs[si];
@@ -7078,66 +7132,6 @@ int UnpackFixedCompTile(const GpuFixedCompCol &col, uint64_t tile_start, uint32_
 
 namespace {
 
-struct OptionalTcrPoolOps {
-    using AllocFn = int32_t (*)(uint64_t, void **, int32_t);
-    using FreeFn = int32_t (*)(void *, int32_t);
-    AllocFn alloc_fn = nullptr;
-    FreeFn free_fn = nullptr;
-};
-
-static const OptionalTcrPoolOps &GetOptionalTcrPoolOps() {
-    static const OptionalTcrPoolOps ops = []() -> OptionalTcrPoolOps {
-        OptionalTcrPoolOps res{};
-#if !defined(_WIN32)
-        auto resolve = [](const char *sym_name) -> void * {
-            void *sym = dlsym(RTLD_DEFAULT, sym_name);
-            if (!sym) {
-                Dl_info info{};
-                if (dladdr(reinterpret_cast<const void *>(&GetOptionalTcrPoolOps), &info) != 0 &&
-                    info.dli_fname != nullptr) {
-                    if (void *self_h = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_LAZY)) {
-                        sym = dlsym(self_h, sym_name);
-                        dlclose(self_h);
-                    }
-                }
-            }
-            return sym;
-        };
-        void *sa = resolve("tqex_tcr_device_alloc_v1");
-        void *sf = resolve("tqex_tcr_device_free_v1");
-        if (sa && sf) {
-            std::memcpy(&res.alloc_fn, &sa, sizeof(res.alloc_fn));
-            std::memcpy(&res.free_fn, &sf, sizeof(res.free_fn));
-        }
-#endif
-        return res;
-    }();
-    return ops;
-}
-
-static bool TryAllocViaOptionalTcrPool(void **out_ptr, size_t bytes) {
-    if (!out_ptr || bytes == 0u) return false;
-    *out_ptr = nullptr;
-    const auto &ops = GetOptionalTcrPoolOps();
-    if (!ops.alloc_fn || !ops.free_fn) return false;
-    void *p = nullptr;
-    if (ops.alloc_fn(static_cast<uint64_t>(bytes), &p, 0) == 0 && p != nullptr) {
-        *out_ptr = p;
-        return true;
-    }
-    return false;
-}
-
-static void FreeViaOptionalTcrPool(void *ptr) {
-    if (!ptr) return;
-    const auto &ops = GetOptionalTcrPoolOps();
-    if (ops.free_fn) {
-        (void)ops.free_fn(ptr, 0);
-    } else {
-        (void)hipFree(ptr);
-    }
-}
-
 struct FixedUnpackStreamPool {
     static constexpr uint32_t kNumSlots = 4u;
     std::mutex mu;
@@ -7287,10 +7281,12 @@ struct FixedCompMruFlatEntry {
     std::weak_ptr<GpuFixedCompCol> owner;
     std::shared_ptr<GpuFixedCol> flat;
     size_t vram_bytes = 0u;
+    size_t data_cap_bytes = 0u;
+    bool data_from_tcr = false;
 };
 
 struct FixedCompMruFlatCache {
-    static constexpr size_t kSmallGpuCapBytes = 416ULL << 20;  // 224 MiB on <= 32 GiB GPUs
+    static constexpr size_t kSmallGpuCapBytes = 392ULL << 20;  // 392 MiB on <= 32 GiB GPUs (fits 100M int32 cols)
     static constexpr size_t kLargeGpuCapBytes = 2048ULL << 20; // 2.0 GiB on >= 40 GiB GPUs
 
     std::mutex mu;
@@ -7340,15 +7336,33 @@ struct FixedCompMruFlatCache {
         return hit;
     }
 
-    void PrepareRoomFor(size_t incoming_bytes) {
+    void PrepareRoomAndTrySteal(size_t data_bytes, size_t valid_bytes, void *&stolen_data_out,
+                                size_t &stolen_cap_out) {
+        stolen_data_out = nullptr;
+        stolen_cap_out = 0u;
         const size_t cap = CapacityBytes();
+        const size_t incoming_bytes = data_bytes + valid_bytes;
+        const size_t max_steal_cap = std::max<size_t>(cap, data_bytes * 2u);
         std::vector<std::shared_ptr<GpuFixedCol>> to_drop;
+        auto try_steal_from = [&](FixedCompMruFlatEntry &ent) {
+            if (stolen_data_out != nullptr || !ent.data_from_tcr || !ent.flat ||
+                ent.flat->d_data == nullptr || ent.flat.use_count() != 1) {
+                return;
+            }
+            if (ent.data_cap_bytes >= data_bytes && ent.data_cap_bytes <= max_steal_cap &&
+                ent.data_cap_bytes + valid_bytes <= cap) {
+                stolen_data_out = ent.flat->d_data;
+                stolen_cap_out = ent.data_cap_bytes;
+                ent.flat->d_data = nullptr;
+            }
+        };
         {
             std::lock_guard<std::mutex> lk(mu);
             for (auto it = lru.begin(); it != lru.end();) {
                 if (it->owner.expired()) {
                     cached_bytes =
                         (it->vram_bytes <= cached_bytes) ? (cached_bytes - it->vram_bytes) : 0u;
+                    try_steal_from(*it);
                     to_drop.push_back(std::move(it->flat));
                     it = lru.erase(it);
                 } else {
@@ -7361,15 +7375,16 @@ struct FixedCompMruFlatCache {
                     if (it->flat.use_count() == 1) {
                         cached_bytes =
                             (it->vram_bytes <= cached_bytes) ? (cached_bytes - it->vram_bytes) : 0u;
+                        try_steal_from(*it);
                         to_drop.push_back(std::move(it->flat));
                         it = lru.erase(it);
                     } else {
                         ++it;
                     }
                 }
-            } else {
-                // Incoming flat unpack exceeds MRU cap (ephemeral unpack): drop idle unpinned
-                // MRU views first so their slabs return to TcrPool instead of stacking peak VRAM.
+            } else if (incoming_bytes > (512ULL << 20)) {
+                // Only drop idle MRU views preemptively for >512 MiB ephemeral unpacks; smaller
+                // ephemeral unpacks reuse TcrPool slabs directly without churning warm MRU views.
                 for (auto it = lru.begin(); it != lru.end();) {
                     if (it->flat.use_count() == 1) {
                         cached_bytes =
@@ -7388,8 +7403,10 @@ struct FixedCompMruFlatCache {
 
     std::shared_ptr<GpuFixedCol> InsertOrReuse(const std::shared_ptr<GpuFixedCompCol> &owner_sp,
                                                std::shared_ptr<GpuFixedCol> flat_sp,
-                                               size_t flat_bytes) {
+                                               size_t data_cap_bytes, size_t valid_bytes,
+                                               bool data_from_tcr) {
         const size_t cap = CapacityBytes();
+        const size_t flat_bytes = data_cap_bytes + valid_bytes;
         if (!owner_sp || !flat_sp || flat_bytes > cap) return flat_sp;
         std::vector<std::shared_ptr<GpuFixedCol>> to_drop;
         std::shared_ptr<GpuFixedCol> result = flat_sp;
@@ -7425,7 +7442,8 @@ struct FixedCompMruFlatCache {
                     }
                 }
                 if (cached_bytes + flat_bytes <= cap) {
-                    lru.push_back(FixedCompMruFlatEntry{owner_sp, flat_sp, flat_bytes});
+                    lru.push_back(FixedCompMruFlatEntry{owner_sp, flat_sp, flat_bytes,
+                                                        data_cap_bytes, data_from_tcr});
                     cached_bytes += flat_bytes;
                 }
             }
@@ -7492,11 +7510,14 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const ColKey &key,
         (!alias_payload && data_bytes > 0u && fc.vram_bytes * 100u < data_bytes * 80u);
     const size_t flat_bytes = alias_payload ? 0u : (data_bytes + valid_bytes);
 
+    void *stolen_mru_data = nullptr;
+    size_t stolen_mru_cap = 0u;
     if (use_mru_scratch) {
         if (auto mru_hit = FixedCompMruFlatCache::Instance().Lookup(entry->fixed_comp)) {
             return mru_hit;
         }
-        FixedCompMruFlatCache::Instance().PrepareRoomFor(flat_bytes);
+        FixedCompMruFlatCache::Instance().PrepareRoomAndTrySteal(
+            data_bytes, valid_bytes, stolen_mru_data, stolen_mru_cap);
     } else if (!alias_payload) {
         // Proactively evict stale entries (protecting `entry`) when cacheable under budget/3.
         bool need_trim = false;
@@ -7525,14 +7546,21 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const ColKey &key,
 
     void *alloc_data = nullptr;
     uint8_t *alloc_valid = nullptr;
+    size_t alloc_data_cap = data_bytes;
     bool data_from_tcr = false;
     bool valid_from_tcr = false;
     if (!alias_payload) {
         if (use_mru_scratch) {
-            data_from_tcr = TryAllocViaOptionalTcrPool(&alloc_data, data_bytes);
-            if (!data_from_tcr &&
-                !StoreAllocWithEvict(&alloc_data, data_bytes, /*protect=*/entry.get())) {
-                return nullptr;
+            if (stolen_mru_data != nullptr) {
+                alloc_data = stolen_mru_data;
+                alloc_data_cap = stolen_mru_cap;
+                data_from_tcr = true;
+            } else {
+                data_from_tcr = TryAllocViaOptionalTcrPool(&alloc_data, data_bytes);
+                if (!data_from_tcr &&
+                    !StoreAllocWithEvict(&alloc_data, data_bytes, /*protect=*/entry.get())) {
+                    return nullptr;
+                }
             }
             if (fc.has_null) {
                 void *vp = nullptr;
@@ -7744,8 +7772,8 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const ColKey &key,
 
     if (use_mru_scratch) {
         if (Store().Find(key) == entry) {
-            return FixedCompMruFlatCache::Instance().InsertOrReuse(entry->fixed_comp,
-                                                                   std::move(flat), flat_bytes);
+            return FixedCompMruFlatCache::Instance().InsertOrReuse(
+                entry->fixed_comp, std::move(flat), alloc_data_cap, valid_bytes, data_from_tcr);
         }
         return flat;
     }

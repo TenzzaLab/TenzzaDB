@@ -84,7 +84,38 @@ static_assert(offsetof(TzdbColFooterEntry, num_rgs) == 40u,
 static_assert(sizeof(hugeint_t) == 16u, "DuckDB hugeint_t must be 16 bytes");
 
 static const uint64_t kMaxSubReadBytes = 8ULL * 1024ULL * 1024ULL;
+static const uint64_t kMaxBufferedSubReadBytes = 2ULL * 1024ULL * 1024ULL;
 static const uint64_t kMaxSinglePosixIoBytes = 0x7ffff000ULL;
+
+uint64_t DetectHostTotalRamBytes() {
+    static const uint64_t bytes = []() -> uint64_t {
+#if defined(__linux__) || defined(__unix__) || defined(__APPLE__)
+        const long pages = ::sysconf(_SC_PHYS_PAGES);
+        const long psize = ::sysconf(_SC_PAGESIZE);
+        if (pages > 0L && psize > 0L) {
+            return static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize);
+        }
+#endif
+        return 0ULL;
+    }();
+    return bytes;
+}
+
+bool TzdbShouldUseDirectIo(uint64_t file_size) {
+    const char *env = std::getenv("TQEX_TZDB_DIRECT_IO");
+    if (env && env[0] != '\0') {
+        if (env[0] == '1' && env[1] == '\0') return true;
+        if (env[0] == '0' && env[1] == '\0') return false;
+    }
+    // Use buffered OS page-cache I/O when the container fits comfortably within half of host
+    // physical RAM (enabling multi-core page-cache bandwidth and kernel readahead), and switch
+    // automatically to O_DIRECT for larger-than-RAM containers to avoid page-cache thrashing.
+    const uint64_t total_ram = DetectHostTotalRamBytes();
+    if (total_ram > 0ULL && file_size <= (total_ram >> 1u)) {
+        return false;
+    }
+    return true;
+}
 static const size_t kMaxPreadThreads = 16u;
 static const size_t kMaxPwriteThreads = 16u;
 static const size_t kDefaultMaxGpuEncoders = 4u;
@@ -160,6 +191,20 @@ std::string ToLowerAscii(const std::string &s) {
         out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
     }
     return out;
+}
+
+bool EqualsIgnoreCaseAscii(const std::string &a, const std::string &b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0u; i < a.size(); ++i) {
+        const unsigned char ca = static_cast<unsigned char>(a[i]);
+        const unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca != cb && std::tolower(ca) != std::tolower(cb)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 std::string TrimAscii(const std::string &s) {
@@ -8300,6 +8345,90 @@ void WriteTzdbVarcharSliceToVector(const uint32_t *offsets, const uint8_t *bytes
     }
 }
 
+namespace {
+
+struct TzdbColStatsCacheKey {
+    uint64_t table_hash;
+    uint64_t file_size;
+    int64_t mtime_sec;
+    int64_t mtime_nsec;
+    uint32_t col_idx;
+
+    bool operator==(const TzdbColStatsCacheKey &o) const {
+        return table_hash == o.table_hash && file_size == o.file_size && mtime_sec == o.mtime_sec &&
+               mtime_nsec == o.mtime_nsec && col_idx == o.col_idx;
+    }
+};
+
+struct TzdbColStatsCacheKeyHash {
+    size_t operator()(const TzdbColStatsCacheKey &k) const {
+        uint64_t h = k.table_hash ^ (k.file_size * 0x9E3779B97F4A7C15ULL) ^
+                     (static_cast<uint64_t>(k.mtime_sec) * 0xBF58476D1CE4E5B9ULL) ^
+                     (static_cast<uint64_t>(k.mtime_nsec) * 0x94D049BB133111EBULL) ^
+                     (static_cast<uint64_t>(k.col_idx) << 32u);
+        return static_cast<size_t>(tzdb_mix64(h));
+    }
+};
+
+struct TzdbColStatsSummary {
+    bool any_null;
+    bool any_valid;
+    bool all_valid_rgs_have_minmax;
+    bool all_valid_rgs_have_distinct;
+    uint64_t max_rg_distinct;
+    uint64_t sum_rg_distinct;
+    int64_t min_i64;
+    int64_t max_i64;
+    uint64_t min_u64;
+    uint64_t max_u64;
+    double min_f64;
+    double max_f64;
+    bool all_ascii;
+    uint64_t min_str8;
+    uint64_t max_str8;
+    bool all_const_varchar;
+    uint32_t max_const_str_len;
+};
+
+class TzdbColStatsSummaryCache {
+public:
+    static const size_t kMaxEntries = 4096u;
+
+    bool Get(const TzdbColStatsCacheKey &key, TzdbColStatsSummary &out) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = map_.find(key);
+        if (it == map_.end()) {
+            return false;
+        }
+        out = it->second;
+        return true;
+    }
+
+    void Put(const TzdbColStatsCacheKey &key, const TzdbColStatsSummary &val) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (map_.size() >= kMaxEntries && map_.find(key) == map_.end()) {
+            map_.clear();
+        }
+        map_[key] = val;
+    }
+
+    void Clear() {
+        std::lock_guard<std::mutex> lk(mu_);
+        map_.clear();
+    }
+
+private:
+    std::mutex mu_;
+    std::unordered_map<TzdbColStatsCacheKey, TzdbColStatsSummary, TzdbColStatsCacheKeyHash> map_;
+};
+
+inline TzdbColStatsSummaryCache &ColStatsCacheInstance() {
+    static TzdbColStatsSummaryCache *inst = new TzdbColStatsSummaryCache();
+    return *inst;
+}
+
+} // namespace
+
 unique_ptr<BaseStatistics> BuildTzdbColumnStatistics(const TzdbTableHandle &handle,
                                                      uint32_t col_idx) {
     if (col_idx >= handle.num_cols()) {
@@ -8312,107 +8441,129 @@ unique_ptr<BaseStatistics> BuildTzdbColumnStatistics(const TzdbTableHandle &hand
         return BaseStatistics::CreateUnknown(lt).ToUnique();
     }
 
-    bool any_null = false;
-    bool any_valid = false;
-    bool all_valid_rgs_have_minmax = true;
-    bool all_valid_rgs_have_distinct = true;
-    uint64_t max_rg_distinct = 0ULL;
-    uint64_t sum_rg_distinct = 0ULL;
-
-    int64_t min_i64 = std::numeric_limits<int64_t>::max();
-    int64_t max_i64 = std::numeric_limits<int64_t>::min();
-    uint64_t min_u64 = std::numeric_limits<uint64_t>::max();
-    uint64_t max_u64 = 0ULL;
-    double min_f64 = std::numeric_limits<double>::infinity();
-    double max_f64 = -std::numeric_limits<double>::infinity();
-
-    bool all_ascii = true;
-    uint64_t min_str8 = std::numeric_limits<uint64_t>::max();
-    uint64_t max_str8 = 0ULL;
-    bool all_const_varchar = true;
-    uint32_t max_const_str_len = 0u;
-
     const bool is_varchar = (sc.logical_type == TZDB_TYPE_VARCHAR);
     const bool is_floating = IsTzdbFixedFloating(sc.logical_type);
     const bool is_signed = IsTzdbFixedSigned(sc.logical_type) ||
                            (sc.logical_type == TZDB_TYPE_HUGEINT);
 
-    for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
-        const TzdbChunkDesc &cd = handle.chunk(col_idx, rg);
-        if (cd.row_count == 0u) {
-            continue;
-        }
-        const TzdbRgZoneMap &zm = cd.zone_map;
-        const bool rg_has_null =
-            (zm.null_count > 0ULL || cd.validity_mode == TZDB_VAL_ALL_NULL);
-        const bool rg_has_valid =
-            (cd.validity_mode != TZDB_VAL_ALL_NULL && zm.null_count < cd.row_count);
-        if (rg_has_null) {
-            any_null = true;
-        }
-        if (!rg_has_valid) {
-            continue;
-        }
-        any_valid = true;
+    const TzdbColStatsCacheKey cache_key{handle.table_hash(), handle.file_size(),
+                                         handle.mtime_sec(), handle.mtime_nsec(), col_idx};
+    TzdbColStatsSummary sum;
+    if (!ColStatsCacheInstance().Get(cache_key, sum)) {
+        sum.any_null = false;
+        sum.any_valid = false;
+        sum.all_valid_rgs_have_minmax = true;
+        sum.all_valid_rgs_have_distinct = true;
+        sum.max_rg_distinct = 0ULL;
+        sum.sum_rg_distinct = 0ULL;
+        sum.min_i64 = std::numeric_limits<int64_t>::max();
+        sum.max_i64 = std::numeric_limits<int64_t>::min();
+        sum.min_u64 = std::numeric_limits<uint64_t>::max();
+        sum.max_u64 = 0ULL;
+        sum.min_f64 = std::numeric_limits<double>::infinity();
+        sum.max_f64 = -std::numeric_limits<double>::infinity();
+        sum.all_ascii = true;
+        sum.min_str8 = std::numeric_limits<uint64_t>::max();
+        sum.max_str8 = 0ULL;
+        sum.all_const_varchar = true;
+        sum.max_const_str_len = 0u;
 
-        if (zm.distinct_count > 0ULL) {
-            if (zm.distinct_count > max_rg_distinct) {
-                max_rg_distinct = zm.distinct_count;
+        for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
+            const TzdbChunkDesc &cd = handle.chunk(col_idx, rg);
+            if (cd.row_count == 0u) {
+                continue;
             }
-            if (sum_rg_distinct <= std::numeric_limits<uint64_t>::max() - zm.distinct_count) {
-                sum_rg_distinct += zm.distinct_count;
-            } else {
-                sum_rg_distinct = std::numeric_limits<uint64_t>::max();
+            const TzdbRgZoneMap &zm = cd.zone_map;
+            const bool rg_has_null =
+                (zm.null_count > 0ULL || cd.validity_mode == TZDB_VAL_ALL_NULL);
+            const bool rg_has_valid =
+                (cd.validity_mode != TZDB_VAL_ALL_NULL && zm.null_count < cd.row_count);
+            if (rg_has_null) {
+                sum.any_null = true;
             }
-        } else {
-            all_valid_rgs_have_distinct = false;
-        }
+            if (!rg_has_valid) {
+                continue;
+            }
+            sum.any_valid = true;
 
-        if (is_varchar) {
-            if ((zm.reserved[0] & TZDB_ZM_FLAG_ALL_ASCII) == 0u) {
-                all_ascii = false;
-            }
-            if (cd.inner_codec == TZDB_INNER_VARCHAR_CONSTANT) {
-                if (cd.extra_u32_1 > max_const_str_len) {
-                    max_const_str_len = cd.extra_u32_1;
+            if (zm.distinct_count > 0ULL) {
+                if (zm.distinct_count > sum.max_rg_distinct) {
+                    sum.max_rg_distinct = zm.distinct_count;
+                }
+                if (sum.sum_rg_distinct <= std::numeric_limits<uint64_t>::max() - zm.distinct_count) {
+                    sum.sum_rg_distinct += zm.distinct_count;
+                } else {
+                    sum.sum_rg_distinct = std::numeric_limits<uint64_t>::max();
                 }
             } else {
-                all_const_varchar = false;
+                sum.all_valid_rgs_have_distinct = false;
             }
-            if (zm.has_min_max) {
-                if (zm.min_str8 < min_str8) min_str8 = zm.min_str8;
-                if (zm.max_str8 > max_str8) max_str8 = zm.max_str8;
+
+            if (is_varchar) {
+                if ((zm.reserved[0] & TZDB_ZM_FLAG_ALL_ASCII) == 0u) {
+                    sum.all_ascii = false;
+                }
+                if (cd.inner_codec == TZDB_INNER_VARCHAR_CONSTANT) {
+                    if (cd.extra_u32_1 > sum.max_const_str_len) {
+                        sum.max_const_str_len = cd.extra_u32_1;
+                    }
+                } else {
+                    sum.all_const_varchar = false;
+                }
+                if (zm.has_min_max) {
+                    if (zm.min_str8 < sum.min_str8) sum.min_str8 = zm.min_str8;
+                    if (zm.max_str8 > sum.max_str8) sum.max_str8 = zm.max_str8;
+                } else {
+                    sum.all_valid_rgs_have_minmax = false;
+                }
+            } else if (is_floating) {
+                if (zm.has_min_max && zm.is_floating &&
+                    std::isfinite(zm.min_f64) && std::isfinite(zm.max_f64)) {
+                    if (zm.min_f64 < sum.min_f64) sum.min_f64 = zm.min_f64;
+                    if (zm.max_f64 > sum.max_f64) sum.max_f64 = zm.max_f64;
+                } else {
+                    sum.all_valid_rgs_have_minmax = false;
+                }
+            } else if (is_signed) {
+                if (zm.has_min_max && !zm.is_floating && !zm.is_unsigned) {
+                    if (zm.min_i64 < sum.min_i64) sum.min_i64 = zm.min_i64;
+                    if (zm.max_i64 > sum.max_i64) sum.max_i64 = zm.max_i64;
+                } else {
+                    sum.all_valid_rgs_have_minmax = false;
+                }
             } else {
-                all_valid_rgs_have_minmax = false;
-            }
-        } else if (is_floating) {
-            if (zm.has_min_max && zm.is_floating &&
-                std::isfinite(zm.min_f64) && std::isfinite(zm.max_f64)) {
-                if (zm.min_f64 < min_f64) min_f64 = zm.min_f64;
-                if (zm.max_f64 > max_f64) max_f64 = zm.max_f64;
-            } else {
-                all_valid_rgs_have_minmax = false;
-            }
-        } else if (is_signed) {
-            if (zm.has_min_max && !zm.is_floating && !zm.is_unsigned) {
-                if (zm.min_i64 < min_i64) min_i64 = zm.min_i64;
-                if (zm.max_i64 > max_i64) max_i64 = zm.max_i64;
-            } else {
-                all_valid_rgs_have_minmax = false;
-            }
-        } else {
-            if (zm.has_min_max && !zm.is_floating && zm.is_unsigned) {
-                uint64_t lo = 0ULL;
-                uint64_t hi = 0ULL;
-                std::memcpy(&lo, &zm.min_i64, 8u);
-                std::memcpy(&hi, &zm.max_i64, 8u);
-                if (lo < min_u64) min_u64 = lo;
-                if (hi > max_u64) max_u64 = hi;
-            } else {
-                all_valid_rgs_have_minmax = false;
+                if (zm.has_min_max && !zm.is_floating && zm.is_unsigned) {
+                    uint64_t lo = 0ULL;
+                    uint64_t hi = 0ULL;
+                    std::memcpy(&lo, &zm.min_i64, 8u);
+                    std::memcpy(&hi, &zm.max_i64, 8u);
+                    if (lo < sum.min_u64) sum.min_u64 = lo;
+                    if (hi > sum.max_u64) sum.max_u64 = hi;
+                } else {
+                    sum.all_valid_rgs_have_minmax = false;
+                }
             }
         }
+        ColStatsCacheInstance().Put(cache_key, sum);
     }
+
+    const bool any_null = sum.any_null;
+    const bool any_valid = sum.any_valid;
+    const bool all_valid_rgs_have_minmax = sum.all_valid_rgs_have_minmax;
+    const bool all_valid_rgs_have_distinct = sum.all_valid_rgs_have_distinct;
+    const uint64_t max_rg_distinct = sum.max_rg_distinct;
+    const uint64_t sum_rg_distinct = sum.sum_rg_distinct;
+    const int64_t min_i64 = sum.min_i64;
+    const int64_t max_i64 = sum.max_i64;
+    const uint64_t min_u64 = sum.min_u64;
+    const uint64_t max_u64 = sum.max_u64;
+    const double min_f64 = sum.min_f64;
+    const double max_f64 = sum.max_f64;
+    const bool all_ascii = sum.all_ascii;
+    const uint64_t min_str8 = sum.min_str8;
+    const uint64_t max_str8 = sum.max_str8;
+    const bool all_const_varchar = sum.all_const_varchar;
+    const uint32_t max_const_str_len = sum.max_const_str_len;
 
     if (is_varchar) {
         if (!any_valid) {
@@ -10602,9 +10753,8 @@ bool TzdbTableHandle::ReadFixedRleUniqueValuesCpu(uint32_t col_idx, const uint32
 }
 
 bool TzdbTableHandle::FindColumnIndex(const std::string &name, uint32_t &out_col_idx) const {
-    const std::string target = ToLowerAscii(name);
     for (uint32_t c = 0u; c < col_names_.size(); ++c) {
-        if (ToLowerAscii(col_names_[c]) == target) {
+        if (EqualsIgnoreCaseAscii(col_names_[c], name)) {
             out_col_idx = c;
             return true;
         }
@@ -10621,7 +10771,7 @@ bool TzdbTableHandle::MatchesDuckSchema(const ColumnList &cols) const {
         if (c >= num_cols()) {
             return false;
         }
-        if (ToLowerAscii(col.Name()) != ToLowerAscii(col_names_[c])) {
+        if (!EqualsIgnoreCaseAscii(col.Name(), col_names_[c])) {
             return false;
         }
         if (col.Type() != duckdb_types_[c]) {
@@ -10641,7 +10791,8 @@ bool TzdbTableHandle::ExecuteAlignedReadSpans(const std::vector<uint64_t> &file_
         return true;
     }
 
-    bool can_direct = prefer_direct && (fd_direct_ >= 0) &&
+    const bool eff_direct = prefer_direct && TzdbShouldUseDirectIo(file_size_);
+    bool can_direct = eff_direct && (fd_direct_ >= 0) &&
                       !direct_disabled_.load(std::memory_order_relaxed) && dst_4k_aligned;
     if (can_direct) {
         for (size_t i = 0; i < file_offsets.size(); ++i) {
@@ -10654,14 +10805,16 @@ bool TzdbTableHandle::ExecuteAlignedReadSpans(const std::vector<uint64_t> &file_
         }
     }
 
-    auto run_reads = [&](int fd, std::string &local_err) -> bool {
+    auto run_reads = [&](int fd, bool use_direct_fd, std::string &local_err) -> bool {
+        const uint64_t max_sub = use_direct_fd ? kMaxSubReadBytes : kMaxBufferedSubReadBytes;
         std::vector<IoReadRequest> reqs;
+        reqs.reserve(file_offsets.size());
         for (size_t i = 0; i < file_offsets.size(); ++i) {
             uint64_t off = file_offsets[i];
             uint64_t rem = byte_lengths[i];
             uint8_t *dst = static_cast<uint8_t *>(dst_ptrs[i]);
             while (rem > 0ULL) {
-                const uint64_t chunk_len = std::min<uint64_t>(rem, kMaxSubReadBytes);
+                const uint64_t chunk_len = std::min<uint64_t>(rem, max_sub);
                 IoReadRequest r;
                 r.fd = fd;
                 r.file_offset = off;
@@ -10678,22 +10831,21 @@ bool TzdbTableHandle::ExecuteAlignedReadSpans(const std::vector<uint64_t> &file_
             return true;
         }
 
-        if (!prefer_direct && reqs.size() == 1u) {
-            return PreadAll(reqs[0].fd, reqs[0].dst_buffer,
-                            static_cast<size_t>(reqs[0].byte_length), reqs[0].file_offset,
-                            local_err);
-        }
-
-        const std::shared_ptr<AsyncIoTransport> &transport = EnsureTransport();
-        if (transport && transport->Kind() != IoTransportKind::PREAD) {
-            return transport->ReadBatch(reqs, &local_err);
-        }
-
-        // Persistent 16-thread POSIX pread pool (zero per-wave pthread_create/join overhead).
         if (reqs.size() == 1u) {
             return PreadAll(reqs[0].fd, reqs[0].dst_buffer,
                             static_cast<size_t>(reqs[0].byte_length), reqs[0].file_offset,
                             local_err);
+        }
+
+        // For O_DIRECT reads, prefer async io_uring batching when available. For buffered
+        // page-cache reads, dispatch directly across lock-free persistent POSIX pread workers
+        // so multiple concurrent column loaders and large spans scale across cores without
+        // single-ring mutex serialization.
+        if (use_direct_fd) {
+            const std::shared_ptr<AsyncIoTransport> &transport = EnsureTransport();
+            if (transport && transport->Kind() != IoTransportKind::PREAD) {
+                return transport->ReadBatch(reqs, &local_err);
+            }
         }
 
         std::atomic<bool> failed(false);
@@ -10720,13 +10872,13 @@ bool TzdbTableHandle::ExecuteAlignedReadSpans(const std::vector<uint64_t> &file_
 
     if (can_direct) {
         std::string direct_err;
-        if (run_reads(fd_direct_, direct_err)) {
+        if (run_reads(fd_direct_, true, direct_err)) {
             return true;
         }
         // Gracefully fall back to buffered I/O if the filesystem rejects O_DIRECT at runtime.
         direct_disabled_.store(true, std::memory_order_relaxed);
     }
-    return run_reads(fd_buffered_, err);
+    return run_reads(fd_buffered_, false, err);
 }
 
 bool TzdbTableHandle::ReadColumnChunks(uint32_t col_idx, const uint32_t *rg_ids, uint32_t num_rgs,
@@ -11104,6 +11256,14 @@ bool DecompressChunksParallelIntoBuffer(const TzdbTableHandle &handle, uint32_t 
     out_bytes_written = static_cast<size_t>(cursor);
     return true;
 }
+
+struct DirectBlockReadDecompTask {
+    uint64_t file_off;
+    uint32_t src_bytes;
+    uint8_t *dst;
+    uint32_t dst_bytes;
+    uint8_t codec;
+};
 
 // Coalesced parallel materialization for waves containing FIXED_REF_DELTA or VARCHAR_REF_MASK
 // chunks: issues 1 coalesced bulk read for col_idx + 1 coalesced bulk read per referenced base
@@ -11937,7 +12097,7 @@ bool TzdbTableHandle::ReadColumnWaveIntoPinned(uint32_t col_idx, uint32_t rg_beg
                     static_cast<uint64_t>(span_dst_offs[s]) + (it.file_offset - spans[s].aligned_off);
             }
         }
-        if (!ExecuteAlignedReadSpans(foffs, flens, dptrs, is_4k, err)) {
+        if (!ExecuteAlignedReadSpans(foffs, flens, dptrs, is_4k, err, TzdbShouldUseDirectIo(file_size_))) {
             return false;
         }
         for (uint32_t k = 0u; k < wn; ++k) {
@@ -11971,7 +12131,7 @@ bool TzdbTableHandle::ReadColumnWaveIntoPinned(uint32_t col_idx, uint32_t rg_beg
                 static_cast<uint64_t>(span_dst_offs[s]) + (it.file_offset - spans[s].aligned_off);
         }
     }
-    if (!ExecuteAlignedReadSpans(foffs, flens, dptrs, true, err)) {
+    if (!ExecuteAlignedReadSpans(foffs, flens, dptrs, true, err, TzdbShouldUseDirectIo(file_size_))) {
         return false;
     }
 
@@ -12706,8 +12866,8 @@ struct PointBlockKeyHash {
 
 class ShardedPointBlockCache {
 public:
-    static const size_t kNumShards = 16u;
-    static const size_t kMaxBytesPerShard = 16ULL << 20; // 256 MiB total across 16 shards
+    static const size_t kNumShards = 32u;
+    static const size_t kMaxBytesPerShard = 16ULL << 20; // 512 MiB total across 32 shards
     static const size_t kMaxFramesPerShard = 4096u;
 
     std::shared_ptr<const PointFrameMeta> GetFrame(uint64_t th, uint32_t col, uint32_t rg) {
@@ -13308,6 +13468,46 @@ bool TryPointExtractFixedBlockWise(PointOuterBlockReader &br, const TzdbChunkDes
     return false;
 }
 
+bool ExtractFcEntryBlockWise(PointOuterBlockReader &br, uint32_t off_ro, uint32_t off_fc,
+                             uint32_t fc_stream_bytes, uint32_t dict_entries,
+                             uint32_t restart_interval, uint32_t code,
+                             std::vector<uint8_t> &out_str_buf, std::string &err,
+                             bool &io_failed) {
+    if (code == 0u || code >= dict_entries || restart_interval == 0u) return false;
+    const uint32_t g = code / restart_interval;
+    const uint32_t e_begin = g * restart_interval;
+    uint8_t ro4[4] = {0u, 0u, 0u, 0u};
+    if (!br.ReadRange(off_ro + g * 4u, 4u, ro4, err, io_failed)) return false;
+    uint32_t fpos = tzdb_read_u32_le(ro4);
+    if (fpos > fc_stream_bytes) return false;
+    out_str_buf.clear();
+    for (uint32_t e = e_begin; e <= code; ++e) {
+        if (fpos + 2u > fc_stream_bytes) return false;
+        uint8_t hdr2[2] = {0u, 0u};
+        if (!br.ReadRange(off_fc + fpos, 2u, hdr2, err, io_failed)) return false;
+        fpos += 2u;
+        const uint32_t lcp = hdr2[0];
+        uint32_t slen = hdr2[1];
+        if (slen == 255u) {
+            if (fpos + 4u > fc_stream_bytes) return false;
+            uint8_t ext4[4] = {0u, 0u, 0u, 0u};
+            if (!br.ReadRange(off_fc + fpos, 4u, ext4, err, io_failed)) return false;
+            slen = tzdb_read_u32_le(ext4);
+            fpos += 4u;
+        }
+        if (lcp > out_str_buf.size() || slen > fc_stream_bytes - fpos) return false;
+        out_str_buf.resize(lcp);
+        if (slen > 0u) {
+            out_str_buf.resize(lcp + slen);
+            if (!br.ReadRange(off_fc + fpos, slen, out_str_buf.data() + lcp, err, io_failed)) {
+                return false;
+            }
+        }
+        fpos += slen;
+    }
+    return true;
+}
+
 bool TryPointExtractVarcharBlockWise(PointOuterBlockReader &br, const TzdbChunkDesc &cd,
                                      uint32_t ir, std::vector<uint8_t> &out_str_buf,
                                      uint32_t &out_len, bool &out_valid, std::string &err,
@@ -13389,6 +13589,62 @@ bool TryPointExtractVarcharBlockWise(PointOuterBlockReader &br, const TzdbChunkD
         }
         return true;
     }
+    if (cd.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT) {
+        if (in_len < sizeof(TzdbInnerVarcharFcDictHeader)) return false;
+        TzdbInnerVarcharFcDictHeader fh;
+        if (!br.ReadRange(0u, static_cast<uint32_t>(sizeof(fh)),
+                          reinterpret_cast<uint8_t *>(&fh), err, io_failed)) {
+            return false;
+        }
+        if (fh.dict_entries == 0u || fh.restart_interval == 0u || fh.bit_width > 32u) return false;
+        const uint32_t ng = (fh.dict_entries + fh.restart_interval - 1u) / fh.restart_interval;
+        const uint64_t off_ro64 = sizeof(fh);
+        const uint64_t off_roo64 = off_ro64 + static_cast<uint64_t>(ng) * 4ULL;
+        const uint64_t off_fc64 = off_roo64 + static_cast<uint64_t>(ng) * 4ULL;
+        const uint64_t off_codes64 = off_fc64 + tzdb_align_up_u32(fh.fc_stream_bytes, 4u);
+        if (off_codes64 + fh.codes_bytes > in_len ||
+            fh.codes_bytes < tzdb_bitpack_bytes_u32(n, fh.bit_width)) {
+            return false;
+        }
+        uint32_t code = 0u;
+        const uint32_t bw = fh.bit_width;
+        if (bw > 0u) {
+            const uint32_t off_codes = static_cast<uint32_t>(off_codes64);
+            const uint64_t bit_pos = static_cast<uint64_t>(ir) * bw;
+            const uint32_t wi = static_cast<uint32_t>(bit_pos >> 5u);
+            const uint32_t sh = static_cast<uint32_t>(bit_pos & 31ULL);
+            uint32_t w0 = 0u;
+            if (!br.ReadRange(off_codes + wi * 4u, 4u, reinterpret_cast<uint8_t *>(&w0), err,
+                              io_failed)) {
+                return false;
+            }
+            uint64_t v = static_cast<uint64_t>(w0 >> sh);
+            if (sh + bw > 32u) {
+                uint32_t w1 = 0u;
+                if (!br.ReadRange(off_codes + (wi + 1u) * 4u, 4u, reinterpret_cast<uint8_t *>(&w1),
+                                  err, io_failed)) {
+                    return false;
+                }
+                v |= static_cast<uint64_t>(w1) << (32u - sh);
+            }
+            const uint64_t mask = (bw == 32u) ? 0xFFFFFFFFULL : ((1ULL << bw) - 1ULL);
+            code = static_cast<uint32_t>(v & mask);
+        }
+        if (code >= fh.dict_entries) return false;
+        if (code == 0u) {
+            out_valid = false;
+            return true;
+        }
+        if (!ExtractFcEntryBlockWise(br, static_cast<uint32_t>(off_ro64),
+                                     static_cast<uint32_t>(off_fc64), fh.fc_stream_bytes,
+                                     fh.dict_entries, fh.restart_interval, code, out_str_buf, err,
+                                     io_failed)) {
+            return false;
+        }
+        out_valid = true;
+        out_len = static_cast<uint32_t>(out_str_buf.size());
+        return true;
+    }
     if (cd.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
         if (in_len < sizeof(TzdbInnerVarcharDictSubstreamHeader)) return false;
         TzdbInnerVarcharDictSubstreamHeader sh;
@@ -13397,15 +13653,56 @@ bool TryPointExtractVarcharBlockWise(PointOuterBlockReader &br, const TzdbChunkD
             return false;
         }
         if (sh.num_rows != n || sh.dict_entries == 0u || sh.code_bytes < 1u ||
-            sh.code_bytes > 3u || (sh.ends_mode != 0u && sh.ends_mode != 1u)) {
+            sh.code_bytes > 3u) {
             return false;
         }
         const uint32_t off_ends = static_cast<uint32_t>(sizeof(sh));
+        const uint64_t codes_bytes = static_cast<uint64_t>(sh.code_bytes) * n;
+        if (sh.ends_mode == 2u) {
+            const uint32_t ng =
+                (sh.dict_entries + TZDB_FC_RESTART_INTERVAL - 1u) / TZDB_FC_RESTART_INTERVAL;
+            const uint64_t off_fc64 = off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
+            const uint64_t off_codes64 = off_fc64 + tzdb_align_up_u64(sh.fc_stream_bytes, 8u);
+            if (sh.bytes_backwards != 2u || sh.ends_bytes != ng * 8u ||
+                off_codes64 + codes_bytes > in_len) {
+                return false;
+            }
+            const uint32_t off_codes = static_cast<uint32_t>(off_codes64);
+            uint8_t c0 = 0u;
+            if (!br.ReadByte(off_codes + ir, c0, err, io_failed)) return false;
+            uint32_t code = static_cast<uint32_t>(c0);
+            if (sh.code_bytes >= 2u) {
+                uint8_t c1 = 0u;
+                if (!br.ReadByte(off_codes + n + ir, c1, err, io_failed)) return false;
+                code |= static_cast<uint32_t>(c1) << 8u;
+            }
+            if (sh.code_bytes >= 3u) {
+                uint8_t c2 = 0u;
+                if (!br.ReadByte(off_codes + n * 2u + ir, c2, err, io_failed)) return false;
+                code |= static_cast<uint32_t>(c2) << 16u;
+            }
+            if (code >= sh.dict_entries) return false;
+            if (code == 0u) {
+                out_valid = false;
+                return true;
+            }
+            if (!ExtractFcEntryBlockWise(br, off_ends, static_cast<uint32_t>(off_fc64),
+                                         sh.fc_stream_bytes, sh.dict_entries,
+                                         TZDB_FC_RESTART_INTERVAL, code, out_str_buf, err,
+                                         io_failed)) {
+                return false;
+            }
+            out_valid = true;
+            out_len = static_cast<uint32_t>(out_str_buf.size());
+            return true;
+        }
+        if (sh.ends_mode != 0u && sh.ends_mode != 1u) {
+            return false;
+        }
         const uint32_t exp_ends_bytes =
             (sh.ends_mode == 1u) ? (sh.dict_entries * 2u) : (sh.dict_entries * 4u);
         const uint64_t off_bytes64 = off_ends + tzdb_align_up_u64(sh.ends_bytes, 8u);
         const uint64_t off_codes64 = off_bytes64 + tzdb_align_up_u64(sh.total_dict_bytes, 8u);
-        const uint64_t codes_bytes = static_cast<uint64_t>(sh.code_bytes) * n;
         if (sh.ends_bytes != exp_ends_bytes || off_codes64 + codes_bytes > in_len) {
             return false;
         }
@@ -13635,16 +13932,19 @@ bool TzdbTableHandle::GatherPointRowsForUniqueCols(const std::vector<uint32_t> &
     std::vector<std::shared_ptr<const std::vector<uint8_t>>> cached_inner_chunks(total_chunk_tasks);
     {
         std::lock_guard<std::mutex> lk(point_cache_mu_);
-        for (size_t uc = 0u; uc < n_ucols; ++uc) {
-            const uint32_t cidx = unique_cols[uc];
-            const uint64_t col_hi = static_cast<uint64_t>(cidx) << 32u;
-            const size_t row_base = uc * n_touched;
-            for (size_t t = 0u; t < n_touched; ++t) {
-                const uint64_t key = col_hi | static_cast<uint64_t>(touched_rgs[t]);
-                auto it = point_cache_map_.find(key);
-                if (it != point_cache_map_.end()) {
-                    point_cache_lru_.splice(point_cache_lru_.begin(), point_cache_lru_, it->second);
-                    cached_inner_chunks[row_base + t] = it->second->inner_bytes;
+        if (!point_cache_map_.empty()) {
+            for (size_t uc = 0u; uc < n_ucols; ++uc) {
+                const uint32_t cidx = unique_cols[uc];
+                const uint64_t col_hi = static_cast<uint64_t>(cidx) << 32u;
+                const size_t row_base = uc * n_touched;
+                for (size_t t = 0u; t < n_touched; ++t) {
+                    const uint64_t key = col_hi | static_cast<uint64_t>(touched_rgs[t]);
+                    auto it = point_cache_map_.find(key);
+                    if (it != point_cache_map_.end()) {
+                        point_cache_lru_.splice(point_cache_lru_.begin(), point_cache_lru_,
+                                                it->second);
+                        cached_inner_chunks[row_base + t] = it->second->inner_bytes;
+                    }
                 }
             }
         }
@@ -13776,6 +14076,7 @@ bool TzdbTableHandle::GatherPointRowsForUniqueCols(const std::vector<uint32_t> &
             return false;
         }
         return cd.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM ||
+               cd.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT ||
                cd.inner_codec == TZDB_INNER_VARCHAR_RAW ||
                cd.inner_codec == TZDB_INNER_VARCHAR_CONSTANT ||
                cd.inner_codec == TZDB_INNER_VARCHAR_REF_MASK ||
@@ -14620,22 +14921,24 @@ bool TzdbTableHandle::ReadRowsByRowIds(const std::vector<uint32_t> &col_indices,
         return false;
     }
 
+    const size_t total = row_ids.size();
+    const idx_t chunk_cap = std::max<idx_t>(
+        1u, std::min<idx_t>(static_cast<idx_t>(STANDARD_VECTOR_SIZE), static_cast<idx_t>(total)));
     vector<LogicalType> chunk_types(col_types.begin(), col_types.end());
     DataChunk chunk;
-    chunk.Initialize(Allocator::DefaultAllocator(), chunk_types);
+    chunk.Initialize(Allocator::DefaultAllocator(), chunk_types, chunk_cap);
     ColumnDataAppendState append_state;
     out_collection.InitializeAppend(append_state);
 
-    const size_t total = row_ids.size();
-    for (size_t offset = 0u; offset < total; offset += STANDARD_VECTOR_SIZE) {
-        const idx_t cnt = static_cast<idx_t>(
-            std::min<size_t>(static_cast<size_t>(STANDARD_VECTOR_SIZE), total - offset));
+    for (size_t offset = 0u; offset < total; offset += static_cast<size_t>(chunk_cap)) {
+        const idx_t cnt =
+            static_cast<idx_t>(std::min<size_t>(static_cast<size_t>(chunk_cap), total - offset));
         chunk.Reset();
         for (size_t out_c = 0u; out_c < n_cols; ++out_c) {
             const uint32_t cid = col_indices[out_c];
             if (cid == kRowIdColSentinel) {
                 Vector &vec = chunk.data[out_c];
-                FlatVector::Validity(vec).Reset(STANDARD_VECTOR_SIZE);
+                FlatVector::Validity(vec).Reset(chunk_cap);
                 if (col_types[out_c].id() == LogicalTypeId::UBIGINT) {
                     uint64_t *dst = FlatVector::GetData<uint64_t>(vec);
                     for (idx_t r = 0; r < cnt; ++r) {
@@ -14650,7 +14953,7 @@ bool TzdbTableHandle::ReadRowsByRowIds(const std::vector<uint32_t> &col_indices,
             } else if (cid == kEmptyColSentinel) {
                 Vector &vec = chunk.data[out_c];
                 auto &val = FlatVector::Validity(vec);
-                val.Reset(STANDARD_VECTOR_SIZE);
+                val.Reset(chunk_cap);
                 for (idx_t r = 0; r < cnt; ++r) {
                     val.SetInvalid(r);
                 }
@@ -14678,6 +14981,48 @@ bool TzdbTableHandle::ReadRowsByRowIds(const std::vector<uint32_t> &col_indices,
 // ============================================================================
 // TzdbRegistry Implementation
 // ============================================================================
+
+namespace {
+
+std::atomic<uint64_t> g_tzdb_registry_epoch(1ULL);
+
+inline void BumpTzdbRegistryEpoch() {
+    g_tzdb_registry_epoch.fetch_add(1ULL, std::memory_order_acq_rel);
+}
+
+struct IntraQueryTzdbMemoSlot {
+    const ClientContext *ctx;
+    const DuckTableEntry *dt;
+    const DuckTransaction *dtx;
+    transaction_t tx_id;
+    transaction_t qid;
+    uint64_t duck_rows;
+    uint64_t reg_epoch;
+    bool valid;
+    bool has_handle;
+    std::weak_ptr<TzdbTableHandle> handle;
+
+    IntraQueryTzdbMemoSlot()
+        : ctx(nullptr),
+          dt(nullptr),
+          dtx(nullptr),
+          tx_id(0),
+          qid(0),
+          duck_rows(0ULL),
+          reg_epoch(0ULL),
+          valid(false),
+          has_handle(false) {}
+};
+
+struct IntraQueryTzdbMemo {
+    static const size_t kSlots = 4u;
+    IntraQueryTzdbMemoSlot slots[kSlots];
+    size_t next_slot;
+
+    IntraQueryTzdbMemo() : next_slot(0u) {}
+};
+
+} // namespace
 
 TzdbRegistry &TzdbRegistry::Instance() {
     static TzdbRegistry *inst = new TzdbRegistry();
@@ -14741,6 +15086,8 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::OpenOrGet(const std::string &tzdb
 }
 
 void TzdbRegistry::Invalidate(const std::string &tzdb_path) {
+    PointBlockCacheInstance().Clear();
+    ColStatsCacheInstance().Clear();
     const std::string canon = CanonicalizePath(tzdb_path);
     std::string tz_dir;
     std::string tz_stem;
@@ -14751,6 +15098,7 @@ void TzdbRegistry::Invalidate(const std::string &tzdb_path) {
     handles_.erase(canon);
     handles_.erase(tzdb_path);
     negative_table_cache_.clear();
+    BumpTzdbRegistryEpoch();
 
     // Re-enable companion discovery only for DB/table invalidations matching this freshly written
     // `.tzdb` path (never un-invalidate unrelated mutated databases in the same directory).
@@ -14798,6 +15146,7 @@ void TzdbRegistry::Invalidate(const std::string &tzdb_path) {
 
 void TzdbRegistry::InvalidateAll() {
     PointBlockCacheInstance().Clear();
+    ColStatsCacheInstance().Clear();
     std::lock_guard<std::mutex> lk(mu_);
     handles_.clear();
     discovered_table_paths_.clear();
@@ -14805,6 +15154,7 @@ void TzdbRegistry::InvalidateAll() {
     negative_table_cache_.clear();
     invalidated_tables_.clear();
     invalidated_dbs_.clear();
+    BumpTzdbRegistryEpoch();
 }
 
 static std::string MakeTableCacheKey(const std::string &db_path, const std::string &table_name) {
@@ -14851,6 +15201,8 @@ std::vector<uint64_t> TzdbRegistry::InvalidateTable(const std::string &db_path,
     if (!canon_db.empty() && db_path != ":memory:") {
         invalidated_tables_.insert(key);
     }
+    ColStatsCacheInstance().Clear();
+    BumpTzdbRegistryEpoch();
     return evicted_hashes;
 }
 
@@ -14881,6 +15233,8 @@ std::vector<uint64_t> TzdbRegistry::InvalidateDatabase(const std::string &db_pat
         discovered_table_paths_.clear();
         handles_.clear();
         negative_table_cache_.clear();
+        ColStatsCacheInstance().Clear();
+        BumpTzdbRegistryEpoch();
         return evicted_hashes;
     }
 
@@ -14929,13 +15283,15 @@ std::vector<uint64_t> TzdbRegistry::InvalidateDatabase(const std::string &db_pat
         }
     }
     invalidated_dbs_.insert(canon_db);
+    ColStatsCacheInstance().Clear();
+    BumpTzdbRegistryEpoch();
     return evicted_hashes;
 }
 
 void TzdbRegistry::RegisterTablePath(const std::string &db_path, const std::string &table_name,
                                      const std::string &tzdb_path) {
     const std::string canon_db = CanonicalizePath(db_path);
-    const std::string key = MakeTableCacheKey(db_path, table_name);
+    const std::string key = canon_db + "\x1f" + ToLowerAscii(table_name);
     const std::string canon = CanonicalizePath(tzdb_path);
     std::lock_guard<std::mutex> lk(mu_);
     explicit_table_paths_[key] = canon;
@@ -14945,6 +15301,7 @@ void TzdbRegistry::RegisterTablePath(const std::string &db_path, const std::stri
     if (!canon_db.empty()) {
         invalidated_dbs_.erase(canon_db);
     }
+    BumpTzdbRegistryEpoch();
 }
 
 void TzdbRegistry::UnregisterTablePath(const std::string &db_path, const std::string &table_name) {
@@ -14954,11 +15311,13 @@ void TzdbRegistry::UnregisterTablePath(const std::string &db_path, const std::st
     discovered_table_paths_.erase(key);
     table_hashes_.erase(key);
     negative_table_cache_.erase(key);
+    BumpTzdbRegistryEpoch();
 }
 
 void TzdbRegistry::ClearNegativeCache() {
     std::lock_guard<std::mutex> lk(mu_);
     negative_table_cache_.clear();
+    BumpTzdbRegistryEpoch();
 }
 
 std::shared_ptr<TzdbTableHandle> TzdbRegistry::FindForDuckTable(ClientContext &ctx,
@@ -14975,24 +15334,85 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::FindForDuckTableImpl(ClientContex
     if (dt.deleted || !IsTzdbDiscoveryEnabled(ctx)) {
         return std::shared_ptr<TzdbTableHandle>();
     }
+    DataTable &storage = dt.GetStorage();
+    const uint64_t duck_rows = static_cast<uint64_t>(storage.GetTotalRows());
+
+    // 1. Reject immediately if the active transaction has uncommitted LocalStorage rows, and
+    //    check the strictly intra-query verification memo (expires automatically on next query_id
+    //    or any registry invalidation) to avoid O(num_cols) repeated realpath/stat/schema checks
+    //    during wide-projection optimizer statistics propagation.
+    const DuckTransaction *dtx_ptr = nullptr;
+    transaction_t dtx_id = 0;
+    transaction_t active_qid = MAXIMUM_QUERY_ID;
+    const uint64_t reg_epoch = g_tzdb_registry_epoch.load(std::memory_order_acquire);
+    if (ctx != nullptr) {
+        DuckTransaction &dtx = DuckTransaction::Get(*ctx, dt.catalog);
+        if (LocalStorage::Get(dtx).Find(storage)) {
+            return std::shared_ptr<TzdbTableHandle>();
+        }
+        dtx_ptr = &dtx;
+        dtx_id = dtx.transaction_id;
+        active_qid = dtx.active_query.load(std::memory_order_relaxed);
+        if (active_qid != MAXIMUM_QUERY_ID) {
+            thread_local IntraQueryTzdbMemo tl_memo;
+            for (size_t i = 0u; i < IntraQueryTzdbMemo::kSlots; ++i) {
+                const IntraQueryTzdbMemoSlot &s = tl_memo.slots[i];
+                if (s.valid && s.ctx == ctx && s.dt == &dt && s.dtx == dtx_ptr &&
+                    s.tx_id == dtx_id && s.qid == active_qid && s.duck_rows == duck_rows &&
+                    s.reg_epoch == reg_epoch) {
+                    if (!s.has_handle) {
+                        return std::shared_ptr<TzdbTableHandle>();
+                    }
+                    std::shared_ptr<TzdbTableHandle> h = s.handle.lock();
+                    if (h) {
+                        return h;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    auto record_intra_query_memo = [&](const std::shared_ptr<TzdbTableHandle> &h)
+        -> std::shared_ptr<TzdbTableHandle> {
+        if (ctx != nullptr && dtx_ptr != nullptr && active_qid != MAXIMUM_QUERY_ID &&
+            g_tzdb_registry_epoch.load(std::memory_order_acquire) == reg_epoch) {
+            thread_local IntraQueryTzdbMemo tl_memo;
+            size_t slot_idx = tl_memo.next_slot;
+            for (size_t i = 0u; i < IntraQueryTzdbMemo::kSlots; ++i) {
+                const IntraQueryTzdbMemoSlot &s = tl_memo.slots[i];
+                if (s.valid && s.ctx == ctx && s.dt == &dt && s.qid == active_qid) {
+                    slot_idx = i;
+                    break;
+                }
+            }
+            if (slot_idx == tl_memo.next_slot) {
+                tl_memo.next_slot = (tl_memo.next_slot + 1u) % IntraQueryTzdbMemo::kSlots;
+            }
+            IntraQueryTzdbMemoSlot &dst = tl_memo.slots[slot_idx];
+            dst.ctx = ctx;
+            dst.dt = &dt;
+            dst.dtx = dtx_ptr;
+            dst.tx_id = dtx_id;
+            dst.qid = active_qid;
+            dst.duck_rows = duck_rows;
+            dst.reg_epoch = reg_epoch;
+            dst.valid = true;
+            dst.has_handle = static_cast<bool>(h);
+            dst.handle = h;
+        }
+        return h;
+    };
+
     auto &attached = dt.ParentCatalog().GetAttached();
     auto &manager = attached.GetStorageManager();
     const bool is_read_only = attached.IsReadOnly();
     const std::string db_path = manager.GetDBPath();
     const std::string canon_db = CanonicalizePath(db_path);
     const std::string table_name = dt.name;
-    const std::string key = MakeTableCacheKey(db_path, table_name);
-    DataTable &storage = dt.GetStorage();
-    const uint64_t duck_rows = static_cast<uint64_t>(storage.GetTotalRows());
+    const std::string key = canon_db + "\x1f" + ToLowerAscii(table_name);
     // Strictly preserve read-only 0-row metadata stubs (e.g. shell.db + shell.tzdb).
     const bool is_ro_zero_stub = (is_read_only && duck_rows == 0ULL);
-
-    // 1. Reject immediately if the active transaction has uncommitted LocalStorage rows.
-    if (ctx != nullptr) {
-        if (LocalStorage::Get(DuckTransaction::Get(*ctx, dt.catalog)).Find(storage)) {
-            return std::shared_ptr<TzdbTableHandle>();
-        }
-    }
 
     // 2. Check in-process invalidation and cached path lookup under registry mutex.
     std::string known_path;
@@ -15001,10 +15421,10 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::FindForDuckTableImpl(ClientContex
         if (!is_ro_zero_stub &&
             (invalidated_tables_.find(key) != invalidated_tables_.end() ||
              (!canon_db.empty() && invalidated_dbs_.find(canon_db) != invalidated_dbs_.end()))) {
-            return std::shared_ptr<TzdbTableHandle>();
+            return record_intra_query_memo(std::shared_ptr<TzdbTableHandle>());
         }
         if (negative_table_cache_.find(key) != negative_table_cache_.end()) {
-            return std::shared_ptr<TzdbTableHandle>();
+            return record_intra_query_memo(std::shared_ptr<TzdbTableHandle>());
         }
         std::unordered_map<std::string, std::string>::const_iterator eit =
             explicit_table_paths_.find(key);
@@ -15030,16 +15450,16 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::FindForDuckTableImpl(ClientContex
         }
     }
     if (!is_ro_zero_stub && (has_wal_mem || wal_file_nonempty)) {
-        return std::shared_ptr<TzdbTableHandle>();
+        return record_intra_query_memo(std::shared_ptr<TzdbTableHandle>());
     }
     if (!is_read_only && duck_rows > 0ULL) {
         if (!storage.IsMainTable() || !storage.IsRoot()) {
-            return std::shared_ptr<TzdbTableHandle>();
+            return record_intra_query_memo(std::shared_ptr<TzdbTableHandle>());
         }
         const vector<ColumnSegmentInfo> segs = storage.GetColumnSegmentInfo();
         for (size_t i = 0u; i < segs.size(); ++i) {
             if (segs[i].has_updates || !segs[i].persistent) {
-                return std::shared_ptr<TzdbTableHandle>();
+                return record_intra_query_memo(std::shared_ptr<TzdbTableHandle>());
             }
         }
         if (ctx != nullptr) {
@@ -15047,12 +15467,12 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::FindForDuckTableImpl(ClientContex
             uint64_t part_rows = 0ULL;
             for (size_t i = 0u; i < pstats.size(); ++i) {
                 if (pstats[i].count_type != CountType::COUNT_EXACT) {
-                    return std::shared_ptr<TzdbTableHandle>();
+                    return record_intra_query_memo(std::shared_ptr<TzdbTableHandle>());
                 }
                 part_rows += static_cast<uint64_t>(pstats[i].count);
             }
             if (part_rows != duck_rows) {
-                return std::shared_ptr<TzdbTableHandle>();
+                return record_intra_query_memo(std::shared_ptr<TzdbTableHandle>());
             }
         }
     }
@@ -15087,14 +15507,28 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::FindForDuckTableImpl(ClientContex
     };
 
     if (!known_path.empty()) {
-        std::string err;
-        std::shared_ptr<TzdbTableHandle> h = OpenOrGet(known_path, err);
+        std::shared_ptr<TzdbTableHandle> h;
+        uint64_t dev = 0ULL, ino = 0ULL, sz = 0ULL;
+        int64_t msec = 0LL, mnsec = 0LL;
+        if (StatFileInfo(known_path, dev, ino, sz, msec, mnsec)) {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = handles_.find(known_path);
+            if (it != handles_.end() && it->second.handle && it->second.dev == dev &&
+                it->second.ino == ino && it->second.size == sz &&
+                it->second.mtime_sec == msec && it->second.mtime_nsec == mnsec) {
+                h = it->second.handle;
+            }
+        }
+        if (!h) {
+            std::string err;
+            h = OpenOrGet(known_path, err);
+        }
         if (is_companion_fresh(h)) {
             std::lock_guard<std::mutex> lk(mu_);
             table_hashes_[key] = h->table_hash();
-            return h;
+            return record_intra_query_memo(h);
         }
-        return std::shared_ptr<TzdbTableHandle>();
+        return record_intra_query_memo(std::shared_ptr<TzdbTableHandle>());
     }
 
     // Companion discovery (100% general; zero hardcoded table names).
@@ -15131,10 +15565,12 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::FindForDuckTableImpl(ClientContex
                 saw_stale_candidate = true;
                 continue;
             }
-            std::lock_guard<std::mutex> lk(mu_);
-            discovered_table_paths_[key] = h->path();
-            table_hashes_[key] = h->table_hash();
-            return h;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                discovered_table_paths_[key] = h->path();
+                table_hashes_[key] = h->table_hash();
+            }
+            return record_intra_query_memo(h);
         }
     }
 
@@ -15142,7 +15578,7 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::FindForDuckTableImpl(ClientContex
         std::lock_guard<std::mutex> lk(mu_);
         negative_table_cache_.insert(key);
     }
-    return std::shared_ptr<TzdbTableHandle>();
+    return record_intra_query_memo(std::shared_ptr<TzdbTableHandle>());
 }
 
 // ============================================================================

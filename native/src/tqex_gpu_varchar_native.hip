@@ -12,8 +12,12 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <thread>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__CUDACC_RTC__)
 #include <emmintrin.h>
 #endif
@@ -349,25 +353,101 @@ __device__ __forceinline__ int VNativeRefsCompareDev(const VNativeDevView &v, ui
     return FsstCompareRow(a, sym_a, slen_a, b, sym_b, slen_b);
 }
 
-// Temporary GPU allocation RAII guard (freed strictly outside Store().mu).
+struct VNativeOptionalTcrPoolOps {
+    using AllocFn = int32_t (*)(uint64_t, void **, int32_t);
+    using FreeFn = int32_t (*)(void *, int32_t);
+    AllocFn alloc_fn = nullptr;
+    FreeFn free_fn = nullptr;
+};
+
+static const VNativeOptionalTcrPoolOps &GetVNativeOptionalTcrPoolOps() {
+    static const VNativeOptionalTcrPoolOps ops = []() -> VNativeOptionalTcrPoolOps {
+        VNativeOptionalTcrPoolOps res{};
+#if !defined(_WIN32)
+        auto resolve = [](const char *sym_name) -> void * {
+            void *sym = dlsym(RTLD_DEFAULT, sym_name);
+            if (!sym) {
+                Dl_info info{};
+                if (dladdr(reinterpret_cast<const void *>(&GetVNativeOptionalTcrPoolOps), &info) !=
+                        0 &&
+                    info.dli_fname != nullptr) {
+                    if (void *self_h = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_LAZY)) {
+                        sym = dlsym(self_h, sym_name);
+                        dlclose(self_h);
+                    }
+                }
+            }
+            return sym;
+        };
+        void *sa = resolve("tqex_tcr_device_alloc_v1");
+        void *sf = resolve("tqex_tcr_device_free_v1");
+        if (sa && sf) {
+            std::memcpy(&res.alloc_fn, &sa, sizeof(res.alloc_fn));
+            std::memcpy(&res.free_fn, &sf, sizeof(res.free_fn));
+        }
+#endif
+        return res;
+    }();
+    return ops;
+}
+
+static bool TryAllocVNativeViaTcrPool(void **out_ptr, size_t bytes) {
+    if (!out_ptr || bytes == 0u) return false;
+    *out_ptr = nullptr;
+    const auto &ops = GetVNativeOptionalTcrPoolOps();
+    if (!ops.alloc_fn || !ops.free_fn) return false;
+    void *p = nullptr;
+    if (ops.alloc_fn(static_cast<uint64_t>(bytes), &p, 0) == 0 && p != nullptr) {
+        *out_ptr = p;
+        return true;
+    }
+    return false;
+}
+
+static void FreeVNativeViaTcrPool(void *ptr) {
+    if (!ptr) return;
+    const auto &ops = GetVNativeOptionalTcrPoolOps();
+    if (ops.free_fn) {
+        (void)ops.free_fn(ptr, 0);
+    } else {
+        (void)hipFree(ptr);
+    }
+}
+
+// Temporary GPU allocation RAII guard routed through TcrPool (freed strictly outside Store().mu).
 struct TempGpuBuf {
     void *ptr = nullptr;
     size_t bytes = 0u;
+    bool from_tcr = false;
     hipStream_t sync_stream = nullptr;
-    ~TempGpuBuf() {
+    void Reset() {
         if (ptr) {
             if (sync_stream) (void)hipStreamSynchronize(sync_stream);
-            (void)hipFree(ptr);
+            if (from_tcr) FreeVNativeViaTcrPool(ptr);
+            else (void)hipFree(ptr);
             ptr = nullptr;
+            bytes = 0u;
+            from_tcr = false;
+            sync_stream = nullptr;
         }
     }
+    ~TempGpuBuf() { Reset(); }
     template <class T>
     bool Alloc(size_t count, const void *protect = nullptr) {
+        Reset();
         const size_t need = std::max<size_t>(16u, Align256(count * sizeof(T)));
+        void *tp = nullptr;
+        if (TryAllocVNativeViaTcrPool(&tp, need)) {
+            ptr = tp;
+            bytes = need;
+            from_tcr = true;
+            return true;
+        }
         T *p = nullptr;
         if (!StoreAllocWithEvict(&p, need, protect)) return false;
         ptr = p;
         bytes = need;
+        from_tcr = false;
         return true;
     }
     template <class T>
@@ -6505,9 +6585,7 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompCol(
             if (need_src > d_src_cap) {
                 if (d_src_buf.ptr) {
                     (void)hipStreamSynchronize(lease.stream);
-                    (void)hipFree(d_src_buf.ptr);
-                    d_src_buf.ptr = nullptr;
-                    d_src_buf.bytes = 0u;
+                    d_src_buf.Reset();
                     d_src_cap = 0u;
                 }
                 if (!d_src_buf.Alloc<uint8_t>(need_src)) return nullptr;
@@ -7069,7 +7147,14 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
         uint8_t *buf[2] = {nullptr, nullptr};
         size_t cap = 0u;
         bool owned = false;
-        bool Init(size_t bytes, uint8_t *pool_pinned, size_t pool_bytes) {
+        bool Init(size_t bytes, size_t num_waves, uint8_t *pool_pinned, size_t pool_bytes) {
+            if (num_waves <= 1u && pool_pinned != nullptr && bytes <= pool_bytes) {
+                buf[0] = pool_pinned;
+                buf[1] = nullptr;
+                cap = pool_bytes;
+                owned = false;
+                return true;
+            }
             const size_t half_pool = (pool_bytes >> 1u) & ~static_cast<size_t>(4095u);
             if (pool_pinned != nullptr && bytes <= half_pool) {
                 buf[0] = pool_pinned;
@@ -7106,7 +7191,7 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
         }
         ~PinnedRing2() { Free(); }
     } ring;
-    if (!ring.Init(max_slot_bytes, lease.pinned, lease.bytes)) return nullptr;
+    if (!ring.Init(max_slot_bytes, waves.size(), lease.pinned, lease.bytes)) return nullptr;
 
     TempGpuBuf d_src_extra[2];
     uint8_t *d_src[2] = {nullptr, nullptr};
@@ -7245,11 +7330,7 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
                 }
                 slot_compute_pending[0] = false;
                 slot_compute_pending[1] = false;
-                if (d_src_extra[s].ptr) {
-                    (void)hipFree(d_src_extra[s].ptr);
-                    d_src_extra[s].ptr = nullptr;
-                    d_src_extra[s].bytes = 0u;
-                }
+                d_src_extra[s].Reset();
                 if (!d_src_extra[s].Alloc<uint8_t>(need_src)) return nullptr;
                 d_src[s] = d_src_extra[s].As<uint8_t>();
                 d_src_cap[s] = d_src_extra[s].bytes;
@@ -9913,8 +9994,16 @@ int NativeVarcharFilteredTopN(const ResFilteredTopNSpec *spec, uint32_t *out_row
                     ne_order.resize(keep_n);
                     for (size_t i = 0u; i < keep_n; ++i) ne_order[i] = i;
                     std::sort(ne_order.begin(), ne_order.end(), [&](size_t a, size_t b) {
-                        if (sel_strs[a] != sel_strs[b]) {
-                            return desc0 ? (sel_strs[a] > sel_strs[b]) : (sel_strs[a] < sel_strs[b]);
+                        const auto &va = sel_strs[a];
+                        const auto &vb = sel_strs[b];
+                        const size_t min_len = std::min(va.size(), vb.size());
+                        const int cmp =
+                            (min_len > 0u) ? std::memcmp(va.data(), vb.data(), min_len) : 0;
+                        if (cmp != 0) {
+                            return desc0 ? (cmp > 0) : (cmp < 0);
+                        }
+                        if (va.size() != vb.size()) {
+                            return desc0 ? (va.size() > vb.size()) : (va.size() < vb.size());
                         }
                         if (sel_cands[a].seg_idx != sel_cands[b].seg_idx) {
                             return sel_cands[a].seg_idx < sel_cands[b].seg_idx;

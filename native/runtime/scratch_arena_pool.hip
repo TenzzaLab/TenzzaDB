@@ -240,8 +240,12 @@ inline bool EnsureSlotResourcesInitialized(ExecContextSlot *slot, int device_id,
         slot->h_meta_cap = kDefaultHostMetaBytes;
     }
     if (!slot->d_base) {
+        const uint64_t total_vram_b = CachedDeviceTotalVramBytes(device_id);
+        const bool small_gpu = (total_vram_b > 0ULL && total_vram_b < (40ULL << 30));
         const size_t base_bytes =
-            (slot->lane == ExecLane::FAST) ? kFastSlotDefaultBytes : kHeavySlotDefaultBytes;
+            (slot->lane == ExecLane::FAST)
+                ? (small_gpu ? (16ULL << 20) : kFastSlotDefaultBytes)
+                : (small_gpu ? (32ULL << 20) : kHeavySlotDefaultBytes);
         uint8_t *db = nullptr;
         if (!AllocDeviceWithEvict(&db, base_bytes, evict_cb, /*evict_hint_bytes=*/0u)) {
             return false;
@@ -301,10 +305,11 @@ size_t ScratchArenaPool::EffectiveVramBudgetBytes() const {
             return static_cast<size_t>(v);
         }
     }
-    size_t free_b = 0u, total_b = 0u;
-    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0u) {
-        const size_t reserve = (total_b >= (16ULL << 30)) ? (7ULL << 30) : (total_b / 3u);
-        return (total_b > reserve) ? (total_b - reserve) : (total_b / 2u);
+    const uint64_t total_b = CachedDeviceTotalVramBytes(device_id_ >= 0 ? device_id_ : 0);
+    if (total_b > 0ULL) {
+        const size_t total_sz = static_cast<size_t>(total_b);
+        const size_t reserve = (total_sz >= (16ULL << 30)) ? (7ULL << 30) : (total_sz / 3u);
+        return (total_sz > reserve) ? (total_sz - reserve) : (total_sz / 2u);
     }
     return 12ULL << 30;
 }
@@ -484,13 +489,15 @@ bool ScratchArenaPool::EnsureSlotCapacity(ExecContextSlot *slot, size_t need_byt
     size_t resident_cap = 0u;
     if (slot->lane == ExecLane::FAST) {
         resident_cap =
-            (total_vram_b >= (40ULL << 30)) ? kFastSlotMaxResidentBytes : kFastSlotDefaultBytes;
+            (total_vram_b >= (40ULL << 30)) ? kFastSlotMaxResidentBytes : (16ULL << 20);
     } else if (slot->slot_idx == static_cast<int>(fast_slots_)) {
-        const size_t hw_cap =
-            (total_vram_b >= (40ULL << 30)) ? kPrimaryHeavyMaxResidentBytes : (64ULL << 20);
+        const bool large_gpu = (total_vram_b >= (40ULL << 30));
+        const size_t hw_cap = large_gpu ? kPrimaryHeavyMaxResidentBytes : (32ULL << 20);
+        const size_t min_base = large_gpu ? kHeavySlotDefaultBytes : (32ULL << 20);
         const size_t budget_cap = EffectiveVramBudgetBytes() / 4u;
-        resident_cap = std::max<size_t>(kHeavySlotDefaultBytes, std::min<size_t>(hw_cap, budget_cap));
-    } else if (std::getenv("TQEX_GPU_STORE_BUDGET_BYTES") == nullptr) {
+        resident_cap = std::max<size_t>(min_base, std::min<size_t>(hw_cap, budget_cap));
+    } else if (total_vram_b >= (64ULL << 30) &&
+               std::getenv("TQEX_GPU_STORE_BUDGET_BYTES") == nullptr) {
         // On high-VRAM GPUs (>= 64 GiB), retain bounded reusable scratch on secondary Heavy
         // slots too so concurrent heavy queries avoid per-query hipMalloc/hipFree TLB shootdowns.
         size_t free_b = 0u, total_b = 0u;

@@ -6,6 +6,8 @@
 #ifndef TQEX_GPU_BACKEND_ROCM
 #define TQEX_GPU_BACKEND_ROCM 1
 #endif
+template <class Fn>
+inline void tqexPreferMaxSharedCarveout(Fn) {}
 #else
 #include <cuda_runtime.h>
 #ifdef __CUDACC__
@@ -114,4 +116,9 @@ inline hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream = nullptr)
 }
 inline hipError_t hipEventSynchronize(hipEvent_t event) { return cudaEventSynchronize(event); }
 inline hipError_t hipEventQuery(hipEvent_t event) { return cudaEventQuery(event); }
+template <class Fn>
+inline void tqexPreferMaxSharedCarveout(Fn fn) {
+    (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
+}
 #endif

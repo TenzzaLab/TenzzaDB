@@ -242,6 +242,11 @@ int32_t tqex_tcr_device_sync_v1(int32_t device_id);
 /* Reports live and peak device bytes currently allocated via tqex_tcr_device_alloc_v1. */
 int32_t tqex_tcr_device_vram_stats_v1(uint64_t *live_bytes_out, uint64_t *peak_bytes_out);
 
+/* Generates concatenated uint32 row-ID spans directly on GPU from host span arrays. */
+int32_t tqex_tcr_fill_spans_u32_v1(const uint32_t *h_starts, const uint32_t *h_out_offs,
+                                   const uint32_t *h_lens, uint32_t num_spans, uint64_t total_rows,
+                                   uint32_t *d_out, int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif

@@ -653,6 +653,7 @@ __device__ __forceinline__ uint64_t EvalTopKVarcharKey0WithCursor(
 // Top-K Pass 0 (VARCHAR): single-pass prefix-key materialization (optional) + block min/max/valid/active.
 __global__ void BuildTopKVarcharKey0AndStatsKernel(SortKeyColDev col, uint64_t n,
                                                    const uint64_t *d_filter_mask,
+                                                   const uint32_t *d_act_rows,
                                                    uint64_t *d_key0_out, uint64_t *d_blk_min,
                                                    uint64_t *d_blk_max, uint64_t *d_blk_valid,
                                                    uint64_t *d_blk_active) {
@@ -669,11 +670,12 @@ __global__ void BuildTopKVarcharKey0AndStatsKernel(SortKeyColDev col, uint64_t n
     uint64_t row_end = 0ULL;
     ComputeTopKBlockRowChunk(n, row_begin, row_end);
     TopKVNativeSegCursor cur{};
-    for (uint64_t r = row_begin + tid; r < row_end; r += kBlockThreads) {
-        if (!FilterBitTest(d_filter_mask, r)) continue;
+    for (uint64_t i = row_begin + tid; i < row_end; i += kBlockThreads) {
+        if (d_act_rows == nullptr && !FilterBitTest(d_filter_mask, i)) continue;
         ++lact;
+        const uint64_t r = d_act_rows ? static_cast<uint64_t>(d_act_rows[i]) : i;
         const uint64_t k = EvalTopKVarcharKey0WithCursor(col, r, cur);
-        if (d_key0_out != nullptr) d_key0_out[r] = k;
+        if (d_key0_out != nullptr) d_key0_out[i] = k;
         if ((k & kFlexNullSentinel) == 0ULL) {
             if (k < lmin) lmin = k;
             if (k > lmax) lmax = k;
@@ -889,7 +891,8 @@ __global__ void TopKCompactCandidatesKernel(SortKeyColDev col, uint64_t n,
 }
 
 __global__ void TopKCompactPrecompKernel(const uint64_t *d_key0, uint64_t n,
-                                         const uint64_t *d_filter_mask, uint8_t include_nulls,
+                                         const uint64_t *d_filter_mask,
+                                         const uint32_t *d_act_rows, uint8_t include_nulls,
                                          uint8_t include_valid, uint64_t thresh_hi,
                                          uint32_t max_out, uint32_t *d_out_rows,
                                          uint32_t *d_out_cnt) {
@@ -939,7 +942,9 @@ __global__ void TopKCompactPrecompKernel(const uint64_t *d_key0, uint64_t n,
             }
             if (keep) {
                 const uint32_t out_pos = s_base + s_scan[tid];
-                if (out_pos < max_out) d_out_rows[out_pos] = static_cast<uint32_t>(row);
+                if (out_pos < max_out) {
+                    d_out_rows[out_pos] = d_act_rows ? d_act_rows[row] : static_cast<uint32_t>(row);
+                }
             }
         }
         __syncthreads();
@@ -1225,13 +1230,46 @@ TopKPreFilterStatus TryTopKPreFilter(const SortKeyColDev &k0, uint64_t n,
 
     const bool is_raw_varchar = (k0.dtype == TQEX_TCR_VARCHAR && k0.use_exact_lex_dict == 0u);
     bool use_cached_key0 = false;
+    bool use_compact_key0 = false;
+    uint64_t compact_act_n = 0ULL;
+    size_t num_fwords = 0u;
+    size_t temp_fscan_alloc = 0u;
     size_t key0_bytes = 0u;
     size_t need_dev_cached = need_dev_base;
+    constexpr size_t kMaxCachedKey0Bytes = 192ULL << 20;
     if (is_raw_varchar && !MulOverflow(static_cast<size_t>(n), sizeof(uint64_t), &key0_bytes)) {
-        const size_t key0_aligned = AlignUp(key0_bytes == 0u ? kScratchAlign : key0_bytes);
-        if (!AddOverflow(need_dev_base, key0_aligned, &need_dev_cached) &&
-            need_dev_cached <= tqex_arena_pool::kPrimaryHeavyMaxResidentBytes) {
-            use_cached_key0 = true;
+        if (key0_bytes <= kMaxCachedKey0Bytes) {
+            const size_t key0_aligned = AlignUp(key0_bytes == 0u ? kScratchAlign : key0_bytes);
+            if (!AddOverflow(need_dev_base, key0_aligned, &need_dev_cached) &&
+                need_dev_cached <= tqex_arena_pool::kPrimaryHeavyMaxResidentBytes) {
+                use_cached_key0 = true;
+            }
+        } else if (d_filter_mask != nullptr && n <= 0xFFFFFFFFULL) {
+            if (CountActiveRowsDevice(d_filter_mask, n, device_id, compact_act_n) == TQEX_SORT_OK) {
+                if (compact_act_n == 0ULL || offset_m >= compact_act_n || limit_k == 0ULL) {
+                    h_active_count_out = compact_act_n;
+                    h_has_active_count_out = true;
+                    return TopKPreFilterStatus::kEmptyResult;
+                }
+                if (compact_act_n <= 20000000ULL && compact_act_n * 2ULL < n) {
+                    num_fwords = static_cast<size_t>((n + 63ULL) >> 6u);
+                    size_t temp_fscan = 0u;
+                    if (!HipFail(tqex_tcr_prim::ExclusiveSum(
+                            nullptr, temp_fscan, static_cast<const uint32_t *>(nullptr),
+                            static_cast<uint32_t *>(nullptr), num_fwords, nullptr))) {
+                        temp_fscan_alloc = AlignUp(std::max<size_t>(temp_fscan, kScratchAlign));
+                        const size_t extra =
+                            AlignUp(static_cast<size_t>(compact_act_n) * sizeof(uint32_t)) +
+                            AlignUp(static_cast<size_t>(compact_act_n) * sizeof(uint64_t)) +
+                            AlignUp(num_fwords * sizeof(uint32_t)) * 2u + temp_fscan_alloc;
+                        if (!AddOverflow(need_dev_base, extra, &need_dev_cached) &&
+                            need_dev_cached <= tqex_arena_pool::kPrimaryHeavyMaxResidentBytes) {
+                            use_compact_key0 = true;
+                            use_cached_key0 = true;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1243,6 +1281,7 @@ TopKPreFilterStatus TryTopKPreFilter(const SortKeyColDev &k0, uint64_t n,
         if (!sc || !sc.Ensure(need_dev_cached, need_host, device_id)) {
             sc.Release();
             use_cached_key0 = false;
+            use_compact_key0 = false;
         }
     }
     if (!use_cached_key0) {
@@ -1266,28 +1305,55 @@ TopKPreFilterStatus TryTopKPreFilter(const SortKeyColDev &k0, uint64_t n,
     auto *d_cand_a = ba.Alloc<uint32_t>(static_cast<size_t>(compact_cap));
     auto *d_cand_b = stable_tiebreak ? ba.Alloc<uint32_t>(static_cast<size_t>(compact_cap)) : nullptr;
     void *d_temp_sort = stable_tiebreak ? ba.AllocBytes(temp_sort_alloc) : nullptr;
-    uint64_t *d_key0 = use_cached_key0 ? ba.Alloc<uint64_t>(static_cast<size_t>(n)) : nullptr;
+    uint32_t *d_act_rows =
+        use_compact_key0 ? ba.Alloc<uint32_t>(static_cast<size_t>(compact_act_n)) : nullptr;
+    uint64_t *d_key0 =
+        use_cached_key0
+            ? ba.Alloc<uint64_t>(static_cast<size_t>(use_compact_key0 ? compact_act_n : n))
+            : nullptr;
     if (!d_blk_min || !d_blk_max || !d_blk_val || !d_blk_act || !d_hist || !d_cand_cnt ||
         !d_cand_a || (stable_tiebreak && (!d_cand_b || !d_temp_sort)) ||
-        (use_cached_key0 && !d_key0)) {
+        (use_compact_key0 && !d_act_rows) || (use_cached_key0 && !d_key0)) {
         return TopKPreFilterStatus::kFallback;
     }
 
+    uint64_t eff_n = n;
+    const uint64_t *eff_filter = d_filter_mask;
+    if (use_compact_key0) {
+        auto *d_wc = ba.Alloc<uint32_t>(num_fwords);
+        auto *d_wo = ba.Alloc<uint32_t>(num_fwords);
+        void *d_fs = ba.AllocBytes(temp_fscan_alloc);
+        if (!d_wc || !d_wo || !d_fs) return TopKPreFilterStatus::kFallback;
+        const uint32_t wg = GridBlocksFor(num_fwords);
+        BitmaskWordCountsKernel<<<wg, kBlockThreads, 0, stream>>>(d_filter_mask, n, num_fwords, d_wc);
+        size_t exec_fscan = temp_fscan_alloc;
+        if (HipFail(hipGetLastError()) ||
+            HipFail(tqex_tcr_prim::ExclusiveSum(d_fs, exec_fscan, d_wc, d_wo, num_fwords, stream))) {
+            return TopKPreFilterStatus::kFallback;
+        }
+        BitmaskExpandToRowIdsKernel<<<wg, kBlockThreads, 0, stream>>>(
+            d_filter_mask, n, num_fwords, d_wo, d_act_rows);
+        if (HipFail(hipGetLastError())) return TopKPreFilterStatus::kFallback;
+        eff_n = compact_act_n;
+        eff_filter = nullptr;
+    }
+    const uint32_t eff_stats_grid = std::min<uint32_t>(GridBlocksFor(eff_n), stats_grid);
+
     // Pass 0: min/max ordered key0, valid count & active count (plus optional VARCHAR key0 cache).
     if (is_raw_varchar) {
-        BuildTopKVarcharKey0AndStatsKernel<<<stats_grid, kBlockThreads, 0, stream>>>(
-            k0, n, d_filter_mask, d_key0, d_blk_min, d_blk_max, d_blk_val, d_blk_act);
+        BuildTopKVarcharKey0AndStatsKernel<<<eff_stats_grid, kBlockThreads, 0, stream>>>(
+            k0, eff_n, eff_filter, d_act_rows, d_key0, d_blk_min, d_blk_max, d_blk_val, d_blk_act);
     } else {
-        TopKKey0StatsKernel<<<stats_grid, kBlockThreads, 0, stream>>>(
-            k0, n, d_filter_mask, d_blk_min, d_blk_max, d_blk_val, d_blk_act);
+        TopKKey0StatsKernel<<<eff_stats_grid, kBlockThreads, 0, stream>>>(
+            k0, eff_n, eff_filter, d_blk_min, d_blk_max, d_blk_val, d_blk_act);
     }
     if (HipFail(hipGetLastError())) return TopKPreFilterStatus::kFallback;
 
     auto *h_min_arr = reinterpret_cast<uint64_t *>(sc.h_meta());
-    auto *h_max_arr = h_min_arr + stats_grid;
-    auto *h_val_arr = h_max_arr + stats_grid;
-    auto *h_act_arr = h_val_arr + stats_grid;
-    const size_t blk_bytes = static_cast<size_t>(stats_grid) * sizeof(uint64_t);
+    auto *h_max_arr = h_min_arr + eff_stats_grid;
+    auto *h_val_arr = h_max_arr + eff_stats_grid;
+    auto *h_act_arr = h_val_arr + eff_stats_grid;
+    const size_t blk_bytes = static_cast<size_t>(eff_stats_grid) * sizeof(uint64_t);
     if (HipFail(hipMemcpyAsync(h_min_arr, d_blk_min, blk_bytes, hipMemcpyDeviceToHost, stream)) ||
         HipFail(hipMemcpyAsync(h_max_arr, d_blk_max, blk_bytes, hipMemcpyDeviceToHost, stream)) ||
         HipFail(hipMemcpyAsync(h_val_arr, d_blk_val, blk_bytes, hipMemcpyDeviceToHost, stream)) ||
@@ -1300,7 +1366,7 @@ TopKPreFilterStatus TryTopKPreFilter(const SortKeyColDev &k0, uint64_t n,
     uint64_t max_key = 0ULL;
     uint64_t valid_cnt = 0ULL;
     uint64_t active_cnt = 0ULL;
-    for (uint32_t b = 0u; b < stats_grid; ++b) {
+    for (uint32_t b = 0u; b < eff_stats_grid; ++b) {
         active_cnt += h_act_arr[b];
         if (h_val_arr[b] > 0ULL) {
             if (h_min_arr[b] < min_key) min_key = h_min_arr[b];
@@ -1358,7 +1424,7 @@ TopKPreFilterStatus TryTopKPreFilter(const SortKeyColDev &k0, uint64_t n,
             uint64_t prefix = min_key & prefix_mask;
             uint64_t strict_lt_cnt = 0ULL;
             uint64_t win_cnt = valid_cnt;
-            const uint32_t hist_grid = std::min<uint32_t>(GridBlocksFor(n), 2048u);
+            const uint32_t hist_grid = std::min<uint32_t>(GridBlocksFor(eff_n), 2048u);
             auto *h_hist = reinterpret_cast<unsigned long long *>(sc.h_meta());
 
             while (bit_hi >= 0) {
@@ -1373,7 +1439,7 @@ TopKPreFilterStatus TryTopKPreFilter(const SortKeyColDev &k0, uint64_t n,
                 }
                 if (use_cached_key0) {
                     TopKRadixHistPrecompKernel<<<hist_grid, kBlockThreads, 0, stream>>>(
-                        d_key0, n, d_filter_mask, prefix, prefix_mask,
+                        d_key0, eff_n, eff_filter, prefix, prefix_mask,
                         static_cast<uint32_t>(shift), num_bins, d_hist);
                 } else if (is_raw_varchar) {
                     TopKRadixHistVarcharKernel<<<hist_grid, kBlockThreads, 0, stream>>>(
@@ -1422,8 +1488,8 @@ TopKPreFilterStatus TryTopKPreFilter(const SortKeyColDev &k0, uint64_t n,
         return TopKPreFilterStatus::kFallback;
     }
     if (use_cached_key0) {
-        TopKCompactPrecompKernel<<<GridBlocksFor(n), kBlockThreads, 0, stream>>>(
-            d_key0, n, d_filter_mask, include_nulls, include_valid, thresh_hi,
+        TopKCompactPrecompKernel<<<GridBlocksFor(eff_n), kBlockThreads, 0, stream>>>(
+            d_key0, eff_n, eff_filter, d_act_rows, include_nulls, include_valid, thresh_hi,
             static_cast<uint32_t>(compact_cap), d_cand_a, d_cand_cnt);
     } else if (is_raw_varchar) {
         const uint32_t compact_grid = std::min<uint32_t>(GridBlocksFor(n), 2048u);

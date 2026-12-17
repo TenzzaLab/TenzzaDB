@@ -356,6 +356,41 @@ __global__ void FillArangeU32Kernel(uint32_t *dst, uint64_t n) {
     }
 }
 
+struct TcrRowSpanU32 {
+    uint32_t row_start;
+    uint32_t out_off;
+    uint32_t len;
+};
+
+__launch_bounds__(256)
+__global__ void FillSpansU32Kernel(const TcrRowSpanU32 *__restrict__ spans, uint32_t num_spans,
+                                   uint64_t total_rows, uint32_t *__restrict__ d_out) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    uint32_t hint = 0u;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total_rows;
+         i += stride) {
+        const uint32_t idx = static_cast<uint32_t>(i);
+        uint32_t sp_i = hint;
+        if (sp_i >= num_spans || idx < spans[sp_i].out_off ||
+            idx >= spans[sp_i].out_off + spans[sp_i].len) {
+            uint32_t lo = 0u;
+            uint32_t hi = num_spans;
+            while (lo + 1u < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1u);
+                if (spans[mid].out_off <= idx) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            sp_i = lo;
+            hint = lo;
+        }
+        const TcrRowSpanU32 sp = spans[sp_i];
+        d_out[i] = sp.row_start + (idx - sp.out_off);
+    }
+}
+
 __global__ void FillValidRangeBitmaskKernel(uint64_t *valid_bits, uint64_t total_rows,
                                             uint64_t valid_begin, uint64_t valid_end) {
     const uint64_t num_words = (total_rows + 63ULL) >> 6u;
@@ -2410,45 +2445,37 @@ extern "C" int32_t tqex_tcr_merge_sort_v1(const TqexTcrColumnView *keys_in,
 
 namespace {
 
+constexpr uint64_t kTcrArenaAlignBytes = 256ULL;
 constexpr uint64_t kTcrPoolMinBlockBytes = 4096ULL;
-constexpr uint64_t kTcrPoolSmallGpuMaxBlockBytes = 896ULL << 20;         // 896 MiB max slab (<= 32 GiB GPU)
-constexpr uint64_t kTcrPoolLargeGpuMaxBlockBytes = 2048ULL << 20;        // 2.0 GiB max slab (>= 40 GiB GPU)
-constexpr uint64_t kTcrPoolSmallGpuMaxCacheBytes = 1376ULL << 20;        // 1376 MiB steady slab cache (<= 32 GiB GPU, best-fit reuse)
-constexpr uint64_t kTcrPoolLargeGpuMaxCacheBytes = 8192ULL << 20;        // 8.0 GiB slab cache (>= 40 GiB GPU)
-constexpr uint64_t kTcrPoolLargeEvictPrefBytes = 16ULL << 20;            // Always prefer evicting >= 16 MiB slabs before tiny warm buckets
+constexpr uint64_t kTcrPoolSmallGpuMaxBlockBytes = 512ULL << 20;         // 512 MiB max super-slab (<= 32 GiB GPU)
+constexpr uint64_t kTcrPoolLargeGpuMaxBlockBytes = 2048ULL << 20;        // 2.0 GiB max super-slab (>= 40 GiB GPU)
+constexpr uint64_t kTcrPoolSmallGpuMaxCacheBytes = 1024ULL << 20;        // 1024 MiB coalescing arena (2x 512 MiB, <= 32 GiB GPU)
+constexpr uint64_t kTcrPoolLargeGpuMaxCacheBytes = 8192ULL << 20;        // 8.0 GiB coalescing arena (>= 40 GiB GPU)
 constexpr uint64_t kTcrPoolHeadroomCheckMinBytes = 64ULL << 20;          // 64 MiB proactive headroom threshold
-constexpr uint64_t kTcrPoolSmallGpuHeadroomReserveBytes = 512ULL << 20;  // 512 MiB safety margin (<= 32 GiB GPU)
+constexpr uint64_t kTcrPoolSmallGpuHeadroomReserveBytes = 384ULL << 20;  // 384 MiB safety margin (<= 32 GiB GPU)
 constexpr uint64_t kTcrPoolLargeGpuHeadroomReserveBytes = 512ULL << 20;  // 512 MiB safety margin (>= 40 GiB GPU)
-constexpr size_t kTcrPoolMaxRecycledLruNodes = 4096u;
+
+struct TcrArenaExtent {
+    uint64_t off = 0ULL;
+    uint64_t len = 0ULL;
+};
+
+struct TcrArenaSlab {
+    uint64_t id = 0ULL;
+    uint8_t *base = nullptr;
+    uint64_t bytes = 0ULL;
+    uint64_t used_bytes = 0ULL;
+    uint64_t last_use_seq = 0ULL;
+    int32_t device_id = 0;
+    std::vector<TcrArenaExtent> free_extents; // ascending by off, always coalesced
+};
 
 struct TcrLiveAllocMeta {
     uint64_t req_bytes = 0ULL;
     uint64_t alloc_bytes = 0ULL;
+    uint64_t slab_id = 0ULL; // 0 == standalone unpooled hipMalloc
+    uint64_t slab_off = 0ULL;
     int32_t device_id = 0;
-    bool poolable = false;
-};
-
-struct TcrPoolBucketKey {
-    int32_t device_id = 0;
-    uint64_t alloc_bytes = 0ULL;
-    bool operator==(const TcrPoolBucketKey &o) const {
-        return device_id == o.device_id && alloc_bytes == o.alloc_bytes;
-    }
-};
-
-struct TcrPoolBucketKeyHash {
-    size_t operator()(const TcrPoolBucketKey &k) const {
-        return std::hash<uint64_t>{}(k.alloc_bytes ^
-                                     (static_cast<uint64_t>(static_cast<uint32_t>(k.device_id))
-                                      << 56u));
-    }
-};
-
-struct TcrCachedBlock {
-    void *ptr = nullptr;
-    int32_t device_id = 0;
-    uint64_t alloc_bytes = 0ULL;
-    size_t bucket_idx = 0u;
 };
 
 struct TcrPoolConfig {
@@ -2459,17 +2486,15 @@ struct TcrPoolConfig {
 };
 
 struct TcrDeviceAllocTracker {
-    using LruList = std::list<TcrCachedBlock>;
-    using LruIter = LruList::iterator;
-
     std::mutex mu;
     std::unordered_map<void *, TcrLiveAllocMeta> allocs;
-    std::unordered_map<TcrPoolBucketKey, std::vector<LruIter>, TcrPoolBucketKeyHash> free_lists;
-    LruList lru_list;      // front = oldest (LRU), back = newest (MRU)
-    LruList lru_node_pool; // recycled list nodes to avoid heap churn inside mu
+    std::vector<TcrArenaSlab> slabs;
+    uint64_t next_slab_id = 0ULL;
+    uint64_t use_seq = 0ULL;
     uint64_t live_bytes = 0ULL;
+    uint64_t live_alloc_bytes = 0ULL;
     uint64_t peak_bytes = 0ULL;
-    uint64_t cached_free_bytes = 0ULL;
+    uint64_t total_slab_bytes = 0ULL;
 };
 
 // Immortal singleton avoids hipFree during static destruction after GPU runtime teardown.
@@ -2551,205 +2576,181 @@ TcrPoolConfig GetTcrPoolConfig(int32_t device_id) {
     return cfg;
 }
 
-uint64_t RoundTcrPoolAllocBytes(uint64_t req, uint64_t max_block_bytes) {
+uint64_t AlignArenaBytes(uint64_t req) {
     if (req == 0ULL) return 0ULL;
-    if (max_block_bytes < kTcrPoolMinBlockBytes || req > max_block_bytes) return req;
-    if (req <= kTcrPoolMinBlockBytes) return kTcrPoolMinBlockBytes;
-    uint64_t p = kTcrPoolMinBlockBytes;
-    while (p < req && p < max_block_bytes) {
-        p <<= 1u;
-    }
-    const uint64_t mid = (p >> 1u) + (p >> 2u); // 1.5x sub-step (<= 33% internal waste)
-    if (mid >= kTcrPoolMinBlockBytes && mid <= max_block_bytes && req <= mid) return mid;
-    return std::min<uint64_t>(p, max_block_bytes);
+    if (req > std::numeric_limits<uint64_t>::max() - (kTcrArenaAlignBytes - 1ULL)) return req;
+    return (req + kTcrArenaAlignBytes - 1ULL) & ~(kTcrArenaAlignBytes - 1ULL);
 }
 
-void PoolRecycleNodeLocked(TcrDeviceAllocTracker &tr, TcrDeviceAllocTracker::LruIter it) {
-    if (tr.lru_node_pool.size() < kTcrPoolMaxRecycledLruNodes) {
-        tr.lru_node_pool.splice(tr.lru_node_pool.end(), tr.lru_list, it);
+uint64_t ChooseArenaSlabBytes(uint64_t need_bytes, uint64_t max_slab_bytes,
+                              uint64_t max_cache_bytes) {
+    if (max_cache_bytes < kTcrPoolMinBlockBytes || max_slab_bytes < kTcrPoolMinBlockBytes ||
+        need_bytes > max_slab_bytes || need_bytes > max_cache_bytes) {
+        return 0ULL;
+    }
+    uint64_t sz = 16ULL << 20;
+    if (need_bytes > (512ULL << 20)) {
+        constexpr uint64_t kStep = 256ULL << 20;
+        sz = ((need_bytes + kStep - 1ULL) / kStep) * kStep;
+    } else if (need_bytes >= (90ULL << 20)) {
+        sz = 512ULL << 20;
+    } else if (need_bytes >= (24ULL << 20)) {
+        sz = 128ULL << 20;
+    } else if (need_bytes >= (4ULL << 20)) {
+        sz = 32ULL << 20;
+    }
+    const uint64_t cap = std::min<uint64_t>(max_slab_bytes, max_cache_bytes);
+    if (sz > cap) sz = cap;
+    if (sz < need_bytes) sz = need_bytes;
+    return sz;
+}
+
+void *ArenaAllocLocked(TcrDeviceAllocTracker &tr, int32_t device_id, uint64_t req_bytes,
+                       uint64_t need_bytes) {
+    size_t best_s = tr.slabs.size();
+    size_t best_e = 0u;
+    uint64_t best_len = std::numeric_limits<uint64_t>::max();
+    bool best_used_slab = false;
+    const bool prefer_used_slab = (need_bytes <= (128ULL << 20));
+    for (size_t s = 0u; s < tr.slabs.size(); ++s) {
+        const auto &slab = tr.slabs[s];
+        if (slab.device_id != device_id) continue;
+        const bool is_used = (slab.used_bytes > 0ULL);
+        for (size_t e = 0u; e < slab.free_extents.size(); ++e) {
+            const uint64_t elen = slab.free_extents[e].len;
+            if (elen < need_bytes) continue;
+            bool better = false;
+            if (best_s == tr.slabs.size()) {
+                better = true;
+            } else if (prefer_used_slab && is_used != best_used_slab) {
+                better = is_used;
+            } else if (elen < best_len) {
+                better = true;
+            }
+            if (better) {
+                best_s = s;
+                best_e = e;
+                best_len = elen;
+                best_used_slab = is_used;
+            }
+        }
+    }
+    if (best_s == tr.slabs.size()) return nullptr;
+    auto &slab = tr.slabs[best_s];
+    const uint64_t off = slab.free_extents[best_e].off;
+    if (slab.free_extents[best_e].len == need_bytes) {
+        slab.free_extents.erase(slab.free_extents.begin() + static_cast<std::ptrdiff_t>(best_e));
     } else {
-        tr.lru_list.erase(it);
+        slab.free_extents[best_e].off += need_bytes;
+        slab.free_extents[best_e].len -= need_bytes;
     }
+    slab.used_bytes += need_bytes;
+    slab.last_use_seq = ++tr.use_seq;
+    tr.live_alloc_bytes += need_bytes;
+    void *ptr = static_cast<void *>(slab.base + off);
+    tr.allocs[ptr] = TcrLiveAllocMeta{req_bytes, need_bytes, slab.id, off, device_id};
+    return ptr;
 }
 
-void PoolPushLocked(TcrDeviceAllocTracker &tr, void *d_ptr, int32_t device_id,
-                    uint64_t alloc_bytes) {
-    auto &vec = tr.free_lists[TcrPoolBucketKey{device_id, alloc_bytes}];
-    TcrDeviceAllocTracker::LruIter node_it;
-    if (!tr.lru_node_pool.empty()) {
-        node_it = tr.lru_node_pool.begin();
-        *node_it = TcrCachedBlock{d_ptr, device_id, alloc_bytes, vec.size()};
-        tr.lru_list.splice(tr.lru_list.end(), tr.lru_node_pool, node_it);
+void ArenaFreeExtentLocked(TcrArenaSlab &slab, uint64_t off, uint64_t len) {
+    slab.used_bytes = (len <= slab.used_bytes) ? (slab.used_bytes - len) : 0ULL;
+    size_t pos = 0u;
+    while (pos < slab.free_extents.size() && slab.free_extents[pos].off < off) {
+        ++pos;
+    }
+    const bool merge_left =
+        (pos > 0u && slab.free_extents[pos - 1u].off + slab.free_extents[pos - 1u].len == off);
+    const bool merge_right =
+        (pos < slab.free_extents.size() && off + len == slab.free_extents[pos].off);
+    if (merge_left && merge_right) {
+        slab.free_extents[pos - 1u].len += len + slab.free_extents[pos].len;
+        slab.free_extents.erase(slab.free_extents.begin() + static_cast<std::ptrdiff_t>(pos));
+    } else if (merge_left) {
+        slab.free_extents[pos - 1u].len += len;
+    } else if (merge_right) {
+        slab.free_extents[pos].off = off;
+        slab.free_extents[pos].len += len;
     } else {
-        tr.lru_list.push_back(TcrCachedBlock{d_ptr, device_id, alloc_bytes, vec.size()});
-        node_it = std::prev(tr.lru_list.end());
+        slab.free_extents.insert(slab.free_extents.begin() + static_cast<std::ptrdiff_t>(pos),
+                                 TcrArenaExtent{off, len});
     }
-    vec.push_back(node_it);
-    tr.cached_free_bytes += alloc_bytes;
 }
 
-void *PoolPopLocked(TcrDeviceAllocTracker &tr, int32_t device_id, uint64_t alloc_bytes,
-                    uint64_t max_accept_bytes, uint64_t *actual_bytes_out) {
-    auto it = tr.free_lists.find(TcrPoolBucketKey{device_id, alloc_bytes});
-    if (it != tr.free_lists.end() && !it->second.empty()) {
-        auto lru_it = it->second.back();
-        it->second.pop_back();
-        void *cached_ptr = lru_it->ptr;
-        PoolRecycleNodeLocked(tr, lru_it);
-        tr.cached_free_bytes = (alloc_bytes <= tr.cached_free_bytes)
-                                   ? (tr.cached_free_bytes - alloc_bytes)
-                                   : 0ULL;
-        if (actual_bytes_out) *actual_bytes_out = alloc_bytes;
-        return cached_ptr;
+uint64_t ArenaIdleBytesLocked(const TcrDeviceAllocTracker &tr, int32_t filter_device_id) {
+    uint64_t idle = 0ULL;
+    for (const auto &slab : tr.slabs) {
+        if (filter_device_id >= 0 && slab.device_id != filter_device_id) continue;
+        if (slab.used_bytes == 0ULL) idle += slab.bytes;
     }
-    // Best-fit reuse of a slightly larger already-committed slab (eliminates WDDM cudaMalloc/
-    // page-table commit ping-pong across neighboring buckets like 384/512/768 MiB).
-    if (max_accept_bytes > alloc_bytes) {
-        auto best_it = tr.free_lists.end();
-        uint64_t best_sz = std::numeric_limits<uint64_t>::max();
-        for (auto fit = tr.free_lists.begin(); fit != tr.free_lists.end(); ++fit) {
-            if (fit->first.device_id != device_id || fit->second.empty()) continue;
-            const uint64_t sz = fit->first.alloc_bytes;
-            if (sz >= alloc_bytes && sz <= max_accept_bytes && sz < best_sz) {
-                best_sz = sz;
-                best_it = fit;
-            }
-        }
-        if (best_it != tr.free_lists.end()) {
-            auto lru_it = best_it->second.back();
-            best_it->second.pop_back();
-            void *cached_ptr = lru_it->ptr;
-            PoolRecycleNodeLocked(tr, lru_it);
-            tr.cached_free_bytes = (best_sz <= tr.cached_free_bytes)
-                                       ? (tr.cached_free_bytes - best_sz)
-                                       : 0ULL;
-            if (actual_bytes_out) *actual_bytes_out = best_sz;
-            return cached_ptr;
-        }
-    }
-    return nullptr;
+    return idle;
 }
 
-void PoolEvictIterLocked(TcrDeviceAllocTracker &tr, TcrDeviceAllocTracker::LruIter target_it,
-                         int32_t *ev_dev_out, void **ev_ptr_out, uint64_t *ev_sz_out) {
-    const int32_t ev_dev = target_it->device_id;
-    const uint64_t ev_sz = target_it->alloc_bytes;
-    const size_t idx = target_it->bucket_idx;
-    void *ev_ptr = target_it->ptr;
-
-    auto fit = tr.free_lists.find(TcrPoolBucketKey{ev_dev, ev_sz});
-    if (fit != tr.free_lists.end()) {
-        auto &vec = fit->second;
-        if (idx < vec.size()) {
-            if (idx + 1u < vec.size()) {
-                vec[idx] = vec.back();
-                vec[idx]->bucket_idx = idx;
+uint64_t EvictIdleSlabsLocked(TcrDeviceAllocTracker &tr, int32_t filter_device_id,
+                              uint64_t target_free_bytes,
+                              std::vector<std::pair<int32_t, void *>> &to_free) {
+    uint64_t freed = 0ULL;
+    while (freed < target_free_bytes) {
+        size_t best_s = tr.slabs.size();
+        uint64_t best_seq = std::numeric_limits<uint64_t>::max();
+        for (size_t s = 0u; s < tr.slabs.size(); ++s) {
+            const auto &slab = tr.slabs[s];
+            if (filter_device_id >= 0 && slab.device_id != filter_device_id) continue;
+            if (slab.used_bytes != 0ULL) continue;
+            if (slab.last_use_seq < best_seq) {
+                best_seq = slab.last_use_seq;
+                best_s = s;
             }
-            vec.pop_back();
         }
+        if (best_s == tr.slabs.size()) break;
+        const auto &ev = tr.slabs[best_s];
+        const uint64_t ev_bytes = ev.bytes;
+        to_free.emplace_back(ev.device_id, static_cast<void *>(ev.base));
+        tr.total_slab_bytes =
+            (ev_bytes <= tr.total_slab_bytes) ? (tr.total_slab_bytes - ev_bytes) : 0ULL;
+        tr.slabs.erase(tr.slabs.begin() + static_cast<std::ptrdiff_t>(best_s));
+        freed += ev_bytes;
     }
-    PoolRecycleNodeLocked(tr, target_it);
-    tr.cached_free_bytes = (ev_sz <= tr.cached_free_bytes) ? (tr.cached_free_bytes - ev_sz) : 0ULL;
-    *ev_dev_out = ev_dev;
-    *ev_ptr_out = ev_ptr;
-    if (ev_sz_out) *ev_sz_out = ev_sz;
+    return freed;
 }
 
-// Reclaims a single >= prefer_min_bytes LRU slab first when shedding large byte excesses so
-// returning or trimming large buffers costs 1-2 hipFree calls instead of evicting dozens of
-// tiny warm slabs. Falls back to strict LRU order if no large slab qualifies.
-bool PoolEvictForDeficitLocked(TcrDeviceAllocTracker &tr, int32_t filter_device_id,
-                               uint64_t prefer_min_bytes, int32_t *ev_dev_out, void **ev_ptr_out,
-                               uint64_t *ev_sz_out) {
-    if (tr.lru_list.empty()) return false;
-    auto picked = tr.lru_list.end();
-    if (prefer_min_bytes > 0ULL) {
-        for (auto it = tr.lru_list.begin(); it != tr.lru_list.end(); ++it) {
-            if (filter_device_id >= 0 && it->device_id != filter_device_id) continue;
-            if (it->alloc_bytes >= prefer_min_bytes) {
-                picked = it;
-                break;
-            }
+void FreeDevicePtrList(const std::vector<std::pair<int32_t, void *>> &to_free) {
+    if (to_free.empty()) return;
+    int cur_dev = -1;
+    const bool have_cur = (hipGetDevice(&cur_dev) == hipSuccess && cur_dev >= 0);
+    int active_dev = have_cur ? cur_dev : -1;
+    for (const auto &ev : to_free) {
+        if (ev.first != active_dev) {
+            (void)hipSetDevice(ev.first);
+            active_dev = ev.first;
         }
+        (void)hipFree(ev.second);
     }
-    if (picked == tr.lru_list.end()) {
-        for (auto it = tr.lru_list.begin(); it != tr.lru_list.end(); ++it) {
-            if (filter_device_id >= 0 && it->device_id != filter_device_id) continue;
-            picked = it;
-            break;
-        }
+    if (have_cur && active_dev != cur_dev) {
+        (void)hipSetDevice(cur_dev);
     }
-    if (picked == tr.lru_list.end()) return false;
-    PoolEvictIterLocked(tr, picked, ev_dev_out, ev_ptr_out, ev_sz_out);
-    return true;
+    (void)hipGetLastError();
 }
 
 uint64_t TrimTcrPoolForDeviceByBytes(TcrDeviceAllocTracker &tr, int32_t device_id,
                                      uint64_t target_free_bytes) {
     if (target_free_bytes == 0ULL) return 0ULL;
-    std::vector<void *> to_free;
+    std::vector<std::pair<int32_t, void *>> to_free;
     uint64_t freed = 0ULL;
     {
         std::lock_guard<std::mutex> lk(tr.mu);
-        while (freed < target_free_bytes) {
-            int32_t ev_dev = 0;
-            void *ev_ptr = nullptr;
-            uint64_t ev_sz = 0ULL;
-            if (!PoolEvictForDeficitLocked(tr, device_id, kTcrPoolLargeEvictPrefBytes, &ev_dev,
-                                           &ev_ptr, &ev_sz)) {
-                break;
-            }
-            (void)ev_dev;
-            to_free.push_back(ev_ptr);
-            freed += ev_sz;
-        }
+        freed = EvictIdleSlabsLocked(tr, device_id, target_free_bytes, to_free);
     }
-    if (!to_free.empty()) {
-        int cur = -1;
-        if (hipGetDevice(&cur) != hipSuccess || cur != device_id) {
-            (void)hipSetDevice(device_id);
-        }
-        for (void *p : to_free) {
-            (void)hipFree(p);
-        }
-        (void)hipGetLastError();
-    }
+    FreeDevicePtrList(to_free);
     return freed;
 }
 
 void DrainTcrPoolForDevice(TcrDeviceAllocTracker &tr, int32_t device_id) {
-    std::vector<void *> to_free;
+    std::vector<std::pair<int32_t, void *>> to_free;
     {
         std::lock_guard<std::mutex> lk(tr.mu);
-        for (auto it = tr.lru_list.begin(); it != tr.lru_list.end();) {
-            if (it->device_id == device_id) {
-                to_free.push_back(it->ptr);
-                const uint64_t blk_sz = it->alloc_bytes;
-                tr.cached_free_bytes =
-                    (blk_sz <= tr.cached_free_bytes) ? (tr.cached_free_bytes - blk_sz) : 0ULL;
-                it = tr.lru_list.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = tr.free_lists.begin(); it != tr.free_lists.end();) {
-            if (it->first.device_id == device_id) {
-                it = tr.free_lists.erase(it);
-            } else {
-                ++it;
-            }
-        }
+        (void)EvictIdleSlabsLocked(tr, device_id, std::numeric_limits<uint64_t>::max(), to_free);
     }
-    if (!to_free.empty()) {
-        int cur = -1;
-        if (hipGetDevice(&cur) != hipSuccess || cur != device_id) {
-            (void)hipSetDevice(device_id);
-        }
-        for (void *p : to_free) {
-            (void)hipFree(p);
-        }
-        (void)hipGetLastError();
-    }
+    FreeDevicePtrList(to_free);
 }
 
 bool ExceedsConfiguredVramLimit(const TcrPoolConfig &cfg, uint64_t live_bytes, uint64_t req_bytes) {
@@ -2892,30 +2893,12 @@ extern "C" TQEX_TCR_INTERNAL_EXPORT void tqex_tcr_pool_trim_v1(size_t keep_bytes
     {
         std::lock_guard<std::mutex> lk(tr.mu);
         const uint64_t keep_u64 = static_cast<uint64_t>(keep_bytes);
-        while (!tr.lru_list.empty() && tr.cached_free_bytes > keep_u64) {
-            int32_t ev_dev = 0;
-            void *ev_ptr = nullptr;
-            const uint64_t pref = (keep_u64 > 0ULL) ? kTcrPoolLargeEvictPrefBytes : 0ULL;
-            if (!PoolEvictForDeficitLocked(tr, -1, pref, &ev_dev, &ev_ptr, nullptr)) break;
-            to_free.emplace_back(ev_dev, ev_ptr);
+        const uint64_t idle_b = ArenaIdleBytesLocked(tr, -1);
+        if (idle_b > keep_u64) {
+            (void)EvictIdleSlabsLocked(tr, -1, idle_b - keep_u64, to_free);
         }
     }
-    if (!to_free.empty()) {
-        int cur_dev = -1;
-        const bool have_cur = (hipGetDevice(&cur_dev) == hipSuccess && cur_dev >= 0);
-        int active_dev = have_cur ? cur_dev : -1;
-        for (const auto &ev : to_free) {
-            if (ev.first != active_dev) {
-                (void)hipSetDevice(ev.first);
-                active_dev = ev.first;
-            }
-            (void)hipFree(ev.second);
-        }
-        if (have_cur && active_dev != cur_dev) {
-            (void)hipSetDevice(cur_dev);
-        }
-        (void)hipGetLastError();
-    }
+    FreeDevicePtrList(to_free);
 }
 
 extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, int32_t device_id) {
@@ -2931,34 +2914,23 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
 
     auto &tr = DeviceAllocTracker();
     const TcrPoolConfig cfg = GetTcrPoolConfig(device_id);
-    const bool use_pool = (cfg.max_cache_bytes > 0ULL && bytes <= cfg.max_block_bytes);
-    uint64_t alloc_bytes = use_pool ? RoundTcrPoolAllocBytes(bytes, cfg.max_block_bytes) : bytes;
-    const bool poolable_req = (use_pool && alloc_bytes <= cfg.max_cache_bytes);
-    if (!poolable_req) {
-        alloc_bytes = bytes;
-    }
+    const uint64_t need_bytes = AlignArenaBytes(bytes);
+    const bool use_pool = (cfg.max_cache_bytes >= kTcrPoolMinBlockBytes &&
+                           need_bytes <= cfg.max_block_bytes && need_bytes <= cfg.max_cache_bytes);
 
     {
         std::lock_guard<std::mutex> lk(tr.mu);
         if (ExceedsConfiguredVramLimit(cfg, tr.live_bytes, bytes)) {
             return TQEX_TCR_ERR_DEVICE_ALLOC;
         }
-        // Reserve atomically before pool pop or hipMalloc so concurrent allocations cannot overshoot cap.
+        // Reserve atomically before arena pop or hipMalloc so concurrent allocations cannot overshoot cap.
         tr.live_bytes += bytes;
         if (tr.live_bytes > tr.peak_bytes) {
             tr.peak_bytes = tr.live_bytes;
         }
-        if (poolable_req) {
-            const uint64_t max_accept =
-                (alloc_bytes >= (64ULL << 20))
-                    ? cfg.max_block_bytes
-                    : std::min<uint64_t>(cfg.max_block_bytes, alloc_bytes * 2ULL);
-            uint64_t actual_slab_bytes = alloc_bytes;
-            void *cached_ptr =
-                PoolPopLocked(tr, device_id, alloc_bytes, max_accept, &actual_slab_bytes);
+        if (use_pool) {
+            void *cached_ptr = ArenaAllocLocked(tr, device_id, bytes, need_bytes);
             if (cached_ptr != nullptr) {
-                tr.allocs[cached_ptr] =
-                    TcrLiveAllocMeta{bytes, actual_slab_bytes, device_id, true};
                 *d_ptr_out = cached_ptr;
                 return TQEX_TCR_OK;
             }
@@ -2972,11 +2944,37 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
         return TQEX_TCR_ERR_INVALID_ARG;
     }
 
-    bool alloc_poolable = poolable_req;
-    // Proactive VRAM headroom guard: ONLY on pool misses >= 64 MiB (zero hipMemGetInfo on pool hits).
-    // Prevents WDDM / shared-memory oversubscription by reclaiming non-TCR scratch pools first,
-    // then deficit-trimming large idle TcrPool slabs (avoiding full-pool hipFree storms), and only
-    // evicting resident column store entries as a last resort.
+    uint64_t slab_sz =
+        use_pool ? ChooseArenaSlabBytes(need_bytes, cfg.max_block_bytes, cfg.max_cache_bytes) : 0ULL;
+    // Before allocating a new super-slab, evict idle slabs if adding slab_sz would exceed cap.
+    if (slab_sz > 0ULL) {
+        std::vector<std::pair<int32_t, void *>> to_free;
+        {
+            std::lock_guard<std::mutex> lk(tr.mu);
+            if (tr.total_slab_bytes + slab_sz > cfg.max_cache_bytes) {
+                const uint64_t deficit = tr.total_slab_bytes + slab_sz - cfg.max_cache_bytes;
+                const uint64_t freed_dev = EvictIdleSlabsLocked(tr, device_id, deficit, to_free);
+                if (freed_dev < deficit) {
+                    (void)EvictIdleSlabsLocked(tr, -1, deficit - freed_dev, to_free);
+                }
+            }
+            if (tr.total_slab_bytes + slab_sz > cfg.max_cache_bytes) {
+                if (cfg.max_cache_bytes >= tr.total_slab_bytes + need_bytes) {
+                    slab_sz = (cfg.max_cache_bytes - tr.total_slab_bytes) &
+                              ~(kTcrArenaAlignBytes - 1ULL);
+                    if (slab_sz < need_bytes) slab_sz = 0ULL;
+                } else {
+                    slab_sz = 0ULL;
+                }
+            }
+        }
+        FreeDevicePtrList(to_free);
+    }
+
+    uint64_t alloc_bytes = (slab_sz > 0ULL) ? slab_sz : bytes;
+    // Proactive VRAM headroom guard: ONLY on super-slab / large standalone hipMalloc misses
+    // (zero hipMemGetInfo on arena hits). Reclaims non-TCR scratch pools first (retrying arena
+    // reuse if e.g. FixedCompMru just freed an extent inside an existing super-slab!).
     if (alloc_bytes >= kTcrPoolHeadroomCheckMinBytes) {
         size_t free_b = 0u, total_b = 0u;
         if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0u) {
@@ -2992,18 +2990,10 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
             if (static_cast<uint64_t>(free_b) < need) {
                 if (device_id == 0) {
                     tqex_gpu_store_internal::DrainNonTcrIdleScratchPools();
-                    // If a non-TCR scratch cache just returned a matching slab into TcrPool,
-                    // reuse it immediately without hipFree/hipMalloc round-trip.
-                    if (poolable_req) {
-                        const uint64_t max_accept =
-                            std::min<uint64_t>(cfg.max_block_bytes, alloc_bytes * 2ULL);
-                        uint64_t actual_slab_bytes = alloc_bytes;
+                    if (use_pool) {
                         std::lock_guard<std::mutex> lk(tr.mu);
-                        void *reclaimed = PoolPopLocked(tr, device_id, alloc_bytes, max_accept,
-                                                        &actual_slab_bytes);
+                        void *reclaimed = ArenaAllocLocked(tr, device_id, bytes, need_bytes);
                         if (reclaimed != nullptr) {
-                            tr.allocs[reclaimed] =
-                                TcrLiveAllocMeta{bytes, actual_slab_bytes, device_id, true};
                             *d_ptr_out = reclaimed;
                             return TQEX_TCR_OK;
                         }
@@ -3014,9 +3004,6 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
                     }
                 }
                 if (static_cast<uint64_t>(free_b) < need) {
-                    // Trim ONLY the VRAM deficit from idle TcrPool slabs (large slabs first) so
-                    // warm small/medium buckets stay intact with 1-2 hipFree calls instead of a
-                    // full-pool flush.
                     const uint64_t deficit = need - static_cast<uint64_t>(free_b);
                     const uint64_t trimmed = TrimTcrPoolForDeviceByBytes(tr, device_id, deficit);
                     if (trimmed > 0ULL) {
@@ -3045,9 +3032,16 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
     void *ptr = nullptr;
     bool ok = (!HipFail(hipMalloc(&ptr, static_cast<size_t>(alloc_bytes))) && ptr != nullptr);
     if (!ok) {
-        // OOM recovery step 1: drain all non-TCR scratch pools first, then TcrPool slabs.
         if (device_id == 0) {
             tqex_gpu_store_internal::DrainNonTcrIdleScratchPools();
+            if (use_pool) {
+                std::lock_guard<std::mutex> lk(tr.mu);
+                void *reclaimed = ArenaAllocLocked(tr, device_id, bytes, need_bytes);
+                if (reclaimed != nullptr) {
+                    *d_ptr_out = reclaimed;
+                    return TQEX_TCR_OK;
+                }
+            }
         }
         DrainTcrPoolForDevice(tr, device_id);
         (void)hipGetLastError();
@@ -3055,7 +3049,6 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
         ok = (!HipFail(hipMalloc(&ptr, static_cast<size_t>(alloc_bytes))) && ptr != nullptr);
     }
     if (!ok) {
-        // OOM recovery step 2: evict unpinned column store entries if scratch drain was insufficient.
         if (device_id == 0) {
             if (const auto *store_api = tqex_gpu_column_store_v1();
                 store_api && store_api->evict_to_free) {
@@ -3067,9 +3060,9 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
         (void)hipGetLastError();
         (void)ValidateDeviceFast(device_id, /*ensure_current=*/true);
         ok = (!HipFail(hipMalloc(&ptr, static_cast<size_t>(alloc_bytes))) && ptr != nullptr);
-        if (!ok && alloc_bytes > bytes) {
+        if (!ok && slab_sz > bytes) {
+            slab_sz = 0ULL;
             alloc_bytes = bytes;
-            alloc_poolable = false;
             ok = (!HipFail(hipMalloc(&ptr, static_cast<size_t>(alloc_bytes))) && ptr != nullptr);
         }
     }
@@ -3080,7 +3073,26 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
     }
     {
         std::lock_guard<std::mutex> lk(tr.mu);
-        tr.allocs[ptr] = TcrLiveAllocMeta{bytes, alloc_bytes, device_id, alloc_poolable};
+        if (slab_sz > 0ULL) {
+            TcrArenaSlab slab{};
+            slab.id = ++tr.next_slab_id;
+            slab.base = static_cast<uint8_t *>(ptr);
+            slab.bytes = slab_sz;
+            slab.used_bytes = need_bytes;
+            slab.last_use_seq = ++tr.use_seq;
+            slab.device_id = device_id;
+            if (slab_sz > need_bytes) {
+                slab.free_extents.push_back(TcrArenaExtent{need_bytes, slab_sz - need_bytes});
+            }
+            const uint64_t sid = slab.id;
+            tr.slabs.push_back(std::move(slab));
+            tr.total_slab_bytes += slab_sz;
+            tr.live_alloc_bytes += need_bytes;
+            tr.allocs[ptr] = TcrLiveAllocMeta{bytes, need_bytes, sid, 0ULL, device_id};
+        } else {
+            tr.live_alloc_bytes += alloc_bytes;
+            tr.allocs[ptr] = TcrLiveAllocMeta{bytes, alloc_bytes, 0ULL, 0ULL, device_id};
+        }
     }
     *d_ptr_out = ptr;
     return TQEX_TCR_OK;
@@ -3103,43 +3115,28 @@ extern "C" int32_t tqex_tcr_device_free_v1(void *d_ptr, int32_t device_id) {
             const TcrLiveAllocMeta meta = it->second;
             tr.live_bytes =
                 (meta.req_bytes <= tr.live_bytes) ? (tr.live_bytes - meta.req_bytes) : 0ULL;
+            tr.live_alloc_bytes = (meta.alloc_bytes <= tr.live_alloc_bytes)
+                                      ? (tr.live_alloc_bytes - meta.alloc_bytes)
+                                      : 0ULL;
             tr.allocs.erase(it);
-            if (meta.poolable && cfg.max_cache_bytes > 0ULL && meta.device_id == device_id &&
-                meta.alloc_bytes >= kTcrPoolMinBlockBytes &&
-                meta.alloc_bytes <= cfg.max_block_bytes &&
-                meta.alloc_bytes <= cfg.max_cache_bytes) {
-                const uint64_t target_keep = cfg.max_cache_bytes - meta.alloc_bytes;
-                while (!tr.lru_list.empty() && tr.cached_free_bytes > target_keep) {
-                    int32_t ev_dev = 0;
-                    void *ev_ptr = nullptr;
-                    if (!PoolEvictForDeficitLocked(tr, -1, kTcrPoolLargeEvictPrefBytes, &ev_dev,
-                                                   &ev_ptr, nullptr)) {
+            if (meta.slab_id != 0ULL) {
+                for (auto &slab : tr.slabs) {
+                    if (slab.id == meta.slab_id) {
+                        ArenaFreeExtentLocked(slab, meta.slab_off, meta.alloc_bytes);
+                        slab.last_use_seq = ++tr.use_seq;
+                        returned_to_pool = true;
                         break;
                     }
-                    evicted_to_free.emplace_back(ev_dev, ev_ptr);
                 }
-                if (tr.cached_free_bytes <= target_keep) {
-                    PoolPushLocked(tr, d_ptr, device_id, meta.alloc_bytes);
-                    returned_to_pool = true;
+                if (tr.total_slab_bytes > cfg.max_cache_bytes) {
+                    (void)EvictIdleSlabsLocked(tr, -1, tr.total_slab_bytes - cfg.max_cache_bytes,
+                                               evicted_to_free);
                 }
             }
         }
     }
 
-    // Free any LRU-evicted blocks strictly outside tr.mu.
-    if (!evicted_to_free.empty()) {
-        int cur_dev = -1;
-        (void)hipGetDevice(&cur_dev);
-        for (const auto &ev : evicted_to_free) {
-            if (ev.first != cur_dev) {
-                (void)hipSetDevice(ev.first);
-                cur_dev = ev.first;
-            }
-            (void)hipFree(ev.second);
-        }
-        (void)hipGetLastError();
-    }
-
+    FreeDevicePtrList(evicted_to_free);
     if (returned_to_pool) return TQEX_TCR_OK;
     if (ValidateDeviceFast(device_id, /*ensure_current=*/true) != TQEX_TCR_OK) {
         return TQEX_TCR_ERR_INVALID_ARG;
@@ -3247,5 +3244,44 @@ extern "C" int32_t tqex_tcr_device_vram_stats_v1(uint64_t *live_bytes_out,
     std::lock_guard<std::mutex> lk(tr.mu);
     if (live_bytes_out) *live_bytes_out = tr.live_bytes;
     if (peak_bytes_out) *peak_bytes_out = tr.peak_bytes;
+    return TQEX_TCR_OK;
+}
+
+extern "C" TQEX_TCR_INTERNAL_EXPORT int32_t tqex_tcr_fill_spans_u32_v1(
+    const uint32_t *h_starts, const uint32_t *h_out_offs, const uint32_t *h_lens,
+    uint32_t num_spans, uint64_t total_rows, uint32_t *d_out, int32_t device_id) {
+    using namespace tqex_tcr_core;
+    const int32_t dev_rc = ValidateDevice(device_id);
+    if (dev_rc != TQEX_TCR_OK) return dev_rc;
+    if (total_rows == 0ULL || num_spans == 0u) return TQEX_TCR_OK;
+    if (!h_starts || !h_out_offs || !h_lens || !d_out) return TQEX_TCR_ERR_INVALID_ARG;
+    if (total_rows > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        return TQEX_TCR_ERR_OVERFLOW;
+    }
+
+    const size_t spans_bytes = static_cast<size_t>(num_spans) * sizeof(TcrRowSpanU32);
+    const size_t need_dev = AlignUp(spans_bytes);
+    const size_t need_host = AlignUp(spans_bytes, 64u);
+
+    DefaultStreamFence fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, need_dev,
+                                                   device_id);
+    if (!sc || !sc.Ensure(need_dev, need_host, device_id)) return TQEX_TCR_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream, device_id)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+
+    auto *h_stage = reinterpret_cast<TcrRowSpanU32 *>(sc.h_meta());
+    for (uint32_t s = 0u; s < num_spans; ++s) {
+        h_stage[s] = TcrRowSpanU32{h_starts[s], h_out_offs[s], h_lens[s]};
+    }
+    auto *d_spans = reinterpret_cast<TcrRowSpanU32 *>(sc.d_base());
+    if (HipFail(hipMemcpyAsync(d_spans, h_stage, spans_bytes, hipMemcpyHostToDevice, stream))) {
+        return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    }
+    FillSpansU32Kernel<<<GridBlocksFor(total_rows), kBlockThreads, 0, stream>>>(
+        d_spans, num_spans, total_rows, d_out);
+    if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+        return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    }
     return TQEX_TCR_OK;
 }

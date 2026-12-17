@@ -36,6 +36,7 @@ using tqex_gpu_store_internal::VarcharNativeSegDesc;
 constexpr uint32_t kBlockThreads = 256u;
 constexpr uint32_t kMaxGridBlocks = 65535u;
 constexpr uint32_t kNativeRowTile = 1024u;
+constexpr uint32_t kLocalDictRowTile = 16384u;
 constexpr uint32_t kDictEntryTile = 256u;
 constexpr uint32_t kSwarChunkBytes = 8192u;
 constexpr uint32_t kSwarMaxNeedle = 64u;
@@ -3298,17 +3299,24 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
         }
     }
     const uint32_t swar_tile_bytes =
-        (total_local_dict_bytes > (256ULL << 20u))   ? (kSwarChunkBytes * 8u)
-        : (total_local_dict_bytes > (64ULL << 20u))  ? (kSwarChunkBytes * 4u)
+        (total_local_dict_bytes > (256ULL << 20u))   ? (kSwarChunkBytes * 64u)
+        : (total_local_dict_bytes > (64ULL << 20u))  ? (kSwarChunkBytes * 16u)
                                                      : kSwarChunkBytes;
     const uint32_t swar_needle_len = use_local_dict_swar ? hp.dev.seg_lengths[0] : 0u;
 
     std::vector<SegTile> dict_et, dict_swar_t, dict_rt, fsst_rt, uncomp_rt;
+    if (use_local_dict_swar) {
+        dict_swar_t.reserve(static_cast<size_t>(total_local_dict_bytes / swar_tile_bytes) +
+                            col.num_segs + 16u);
+    }
+    if (total_dict > 0u) {
+        dict_rt.reserve(static_cast<size_t>(n / kLocalDictRowTile) + col.num_segs + 16u);
+    }
     for (uint32_t s = 0u; s < col.num_segs; ++s) {
         const auto &seg = col.h_segs[s];
-        auto push_rows = [&](std::vector<SegTile> &dst) {
-            for (uint32_t o = 0u; o < seg.row_count; o += kNativeRowTile) {
-                dst.push_back({s, o, std::min(kNativeRowTile, seg.row_count - o), 0u});
+        auto push_rows = [&](std::vector<SegTile> &dst, uint32_t tile_rows) {
+            for (uint32_t o = 0u; o < seg.row_count; o += tile_rows) {
+                dst.push_back({s, o, std::min(tile_rows, seg.row_count - o), 0u});
             }
         };
         if (seg.encoding == TQEX_VNATIVE_SEG_LOCAL_DICT) {
@@ -3325,11 +3333,11 @@ int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
                     dict_et.push_back({s, o, std::min(kDictEntryTile, seg.num_entries - o), 0u});
                 }
             }
-            push_rows(dict_rt);
+            push_rows(dict_rt, kLocalDictRowTile);
         } else if (seg.encoding == TQEX_VNATIVE_SEG_FSST) {
-            push_rows(fsst_rt);
+            push_rows(fsst_rt, kNativeRowTile);
         } else {
-            push_rows(uncomp_rt);
+            push_rows(uncomp_rt, kNativeRowTile);
         }
     }
 
@@ -4403,10 +4411,14 @@ void BuildLocalDictPredPlan(const GpuVarcharNativeCompCol &col, int32_t op_kind,
         }
     }
     const uint32_t swar_tile_bytes =
-        (total_local_dict_bytes > (256ULL << 20u))   ? (kSwarChunkBytes * 8u)
-        : (total_local_dict_bytes > (64ULL << 20u))  ? (kSwarChunkBytes * 4u)
+        (total_local_dict_bytes > (256ULL << 20u))   ? (kSwarChunkBytes * 64u)
+        : (total_local_dict_bytes > (64ULL << 20u))  ? (kSwarChunkBytes * 16u)
                                                      : kSwarChunkBytes;
     plan.swar_needle_len = plan.use_swar ? hp.dev.seg_lengths[0] : 0u;
+    if (plan.use_swar) {
+        plan.dict_swar_t.reserve(static_cast<size_t>(total_local_dict_bytes / swar_tile_bytes) +
+                                 col.num_segs + 16u);
+    }
     for (uint32_t s = 0u; s < col.num_segs; ++s) {
         const auto &seg = col.h_segs[s];
         if (seg.encoding != TQEX_VNATIVE_SEG_LOCAL_DICT) continue;
@@ -5468,6 +5480,24 @@ __global__ void LocalDictSliceAggFromCmsCacheKernel(
         }
     };
 
+    // Per-thread 1-slot register coalescer for SMEM combiner hits: LocalDict entries inside each
+    // segment are sorted lexicographically so runs of identical slices (e.g., domains) coalesce
+    // in registers before a single SMEM atomic, cutting 256-way SMEM bank contention cleanly.
+    uint32_t rc_slot = kCacheCombSlots;
+    uint64_t rc_cnt = 0ULL;
+    uint64_t rc_sum = 0ULL;
+    auto flush_rc = [&]() {
+        if (rc_slot < kCacheCombSlots) {
+            if (rc_cnt != 0ULL) AtomicAddU64(&s_cnt[rc_slot], rc_cnt);
+            if constexpr (SumLenMode != 0) {
+                if (rc_sum != 0ULL) AtomicAddU64(&s_sum_st.sum[rc_slot], rc_sum);
+            }
+            rc_slot = kCacheCombSlots;
+            rc_cnt = 0ULL;
+            rc_sum = 0ULL;
+        }
+    };
+
     auto insert_survivor = [&](uint64_t h, uint32_t rel_off, uint32_t key_len,
                                const uint8_t *src_ptr, uint32_t src_len, uint64_t src_abs_off,
                                uint32_t w) {
@@ -5495,45 +5525,55 @@ __global__ void LocalDictSliceAggFromCmsCacheKernel(
         }
 
         if (smem_hit) {
-            AtomicAddU64(&s_cnt[c], static_cast<uint64_t>(w));
+            if (rc_slot != c) {
+                flush_rc();
+                rc_slot = c;
+            }
+            rc_cnt += static_cast<uint64_t>(w);
             if constexpr (SumLenMode == 1) {
                 const uint32_t ulen = (src_len > 0u) ? CountUtf8Swar(src_ptr, src_len) : 0u;
-                const uint64_t add_len = static_cast<uint64_t>(ulen) * static_cast<uint64_t>(w);
-                if (add_len > 0ULL) AtomicAddU64(&s_sum_st.sum[c], add_len);
+                rc_sum += static_cast<uint64_t>(ulen) * static_cast<uint64_t>(w);
             } else if constexpr (SumLenMode == 2) {
-                const uint64_t add_len = static_cast<uint64_t>(src_len) * static_cast<uint64_t>(w);
-                if (add_len > 0ULL) AtomicAddU64(&s_sum_st.sum[c], add_len);
+                rc_sum += static_cast<uint64_t>(src_len) * static_cast<uint64_t>(w);
             }
             if constexpr (WantMin || WantMax) {
                 const uint64_t src_pref0 = ReadBe64Prefix(src_ptr, src_len);
-                const uint64_t src_pref1 =
-                    (src_len > 8u) ? ReadBe64Prefix(src_ptr + 8u, src_len - 8u) : 0ULL;
-                const uint64_t src_desc = PackSliceDesc(src_abs_off, src_len);
                 if constexpr (WantMin) {
                     const uint64_t sp0 = s_min_st.pref0[c];
-                    if ((src_pref0 < sp0 ||
-                         (src_pref0 == sp0 && src_pref1 <= s_min_st.pref1[c])) &&
-                        src_pref0 <= ReadOnlyLoadU64(&d_ht_min_pref[gslot])) {
-                        if (AtomicMinMaxSliceSmem<true>(&s_min_st.src[c], src_desc, src_pref0,
-                                                        src_pref1, v.d_bytes, src_ptr, src_len)) {
-                            s_min_st.dirty[c] = 1u;
+                    if (src_pref0 <= sp0) {
+                        const uint64_t src_pref1 =
+                            (src_len > 8u) ? ReadBe64Prefix(src_ptr + 8u, src_len - 8u) : 0ULL;
+                        if ((src_pref0 < sp0 || src_pref1 <= s_min_st.pref1[c]) &&
+                            src_pref0 <= ReadOnlyLoadU64(&d_ht_min_pref[gslot])) {
+                            const uint64_t src_desc = PackSliceDesc(src_abs_off, src_len);
+                            if (AtomicMinMaxSliceSmem<true>(&s_min_st.src[c], src_desc, src_pref0,
+                                                            src_pref1, v.d_bytes, src_ptr,
+                                                            src_len)) {
+                                s_min_st.dirty[c] = 1u;
+                            }
                         }
                     }
                 }
                 if constexpr (WantMax) {
                     const uint64_t xp0 = s_max_st.pref0[c];
-                    if ((src_pref0 > xp0 ||
-                         (src_pref0 == xp0 && src_pref1 >= s_max_st.pref1[c])) &&
-                        src_pref0 >= ReadOnlyLoadU64(&d_ht_max_pref[gslot])) {
-                        if (AtomicMinMaxSliceSmem<false>(&s_max_st.src[c], src_desc, src_pref0,
-                                                         src_pref1, v.d_bytes, src_ptr, src_len)) {
-                            s_max_st.dirty[c] = 1u;
+                    if (src_pref0 >= xp0) {
+                        const uint64_t src_pref1 =
+                            (src_len > 8u) ? ReadBe64Prefix(src_ptr + 8u, src_len - 8u) : 0ULL;
+                        if ((src_pref0 > xp0 || src_pref1 >= s_max_st.pref1[c]) &&
+                            src_pref0 >= ReadOnlyLoadU64(&d_ht_max_pref[gslot])) {
+                            const uint64_t src_desc = PackSliceDesc(src_abs_off, src_len);
+                            if (AtomicMinMaxSliceSmem<false>(&s_max_st.src[c], src_desc, src_pref0,
+                                                             src_pref1, v.d_bytes, src_ptr,
+                                                             src_len)) {
+                                s_max_st.dirty[c] = 1u;
+                            }
                         }
                     }
                 }
             }
             return;
         }
+        flush_rc();
 
         uint32_t slot = static_cast<uint32_t>(h) & ht_mask;
         bool found = false;
@@ -5665,6 +5705,7 @@ __global__ void LocalDictSliceAggFromCmsCacheKernel(
             }
             insert_survivor(h, rel_off, key_len, src_ptr, src_len, src_abs_off, w);
         }
+        flush_rc();
         __syncthreads();
     }
 
@@ -6009,6 +6050,7 @@ int32_t EvalLocalDictSliceGroupAgg(const GpuVarcharNativeCompCol &col,
     const size_t total_dict = static_cast<size_t>(col.total_local_entries);
     uint64_t active_local_entries = 0ULL;
     std::vector<SegTile> agg_tiles;
+    agg_tiles.reserve(static_cast<size_t>(total_dict / kSliceAggEntryTile) + col.num_segs + 16u);
     for (uint32_t s = 0u; s < col.num_segs; ++s) {
         const auto &seg = col.h_segs[s];
         if (seg.encoding != TQEX_VNATIVE_SEG_LOCAL_DICT) continue;
@@ -6149,12 +6191,18 @@ int32_t EvalLocalDictSliceGroupAgg(const GpuVarcharNativeCompCol &col,
     }
 
     const uint32_t agg_grid = std::min<uint32_t>(TileGrid(agg_tiles.size()), 2048u);
-    const uint32_t cms_grid = std::min<uint32_t>(TileGrid(agg_tiles.size()), 1024u);
+    const uint32_t cms_grid = std::min<uint32_t>(TileGrid(agg_tiles.size()), 2048u);
     if (use_cms) {
         const size_t cms_bytes = static_cast<size_t>(cms_buckets) * sizeof(uint32_t);
         if (HipFail(hipMemsetAsync(d_cms, 0, cms_bytes, stream))) {
             return TQEX_STRING_ERR_KERNEL_LAUNCH;
         }
+        static const bool s_cms_carve = []() {
+            tqexPreferMaxSharedCarveout(LocalDictSliceCmsPass1Kernel<true>);
+            tqexPreferMaxSharedCarveout(LocalDictSliceCmsPass1Kernel<false>);
+            return true;
+        }();
+        (void)s_cms_carve;
         if (use_cms_cache) {
             LocalDictSliceCmsPass1Kernel<true><<<cms_grid, kBlockThreads, 0, stream>>>(
                 nv, d_agg_tiles, static_cast<uint32_t>(agg_tiles.size()), spec->xform_op_kind,
