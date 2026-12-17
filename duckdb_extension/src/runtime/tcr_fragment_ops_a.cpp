@@ -3569,12 +3569,10 @@ bool ShouldSelectiveFetchColdTzdbCol(const StoreScanSource &src, const StoreColS
     if (!src.tz || sp.is_row_id || surviving_rows == 0ULL) {
         return false;
     }
-    if (surviving_rows <= 4096ULL) {
-        return true;
-    }
-    // Hard cap: CPU row-list fetch is only sub-few-ms for small surviving sets (<= 32,768 rows,
-    // or <= 65,536 rows strictly when GPU column store headroom is genuinely tight). Larger
-    // surviving subsets should upload to GpuColumnStore so hot runs stay fast on GPU.
+    // Hard cap: CPU row-list fetch is only eligible as a candidate for small surviving sets
+    // (<= 32,768 rows, or <= 65,536 rows strictly when GPU column store headroom is tight).
+    // Final CPU-vs-GPU placement also inspects exact touched row-group spread below so unclustered
+    // subsets spanning many RGs cache in GpuColumnStore instead of thrashing PointBlockCache.
     if (surviving_rows > 65536ULL || surviving_rows * 20ULL >= src.total_rows) {
         return false;
     }
@@ -3671,41 +3669,122 @@ bool MaterializeSelectedStoreColsOnGpu(
     if (src.tz && !cold_specs.empty()) {
         const uint64_t budget_bytes = EstimateCoordinatedStoreBudgetBytes();
         uint64_t running_resident = GetStoreResidentBytesSafe(src);
-        std::vector<StoreColSpec> selective_specs;
+        std::vector<StoreColSpec> cand_selective;
+        std::vector<uint64_t> cand_est_bytes;
         std::vector<StoreColSpec> upload_specs;
-        selective_specs.reserve(cold_specs.size());
+        cand_selective.reserve(cold_specs.size());
+        cand_est_bytes.reserve(cold_specs.size());
         upload_specs.reserve(cold_specs.size());
+        auto advance_resident = [&](uint64_t est_b) {
+            if (est_b <= std::numeric_limits<uint64_t>::max() - running_resident) {
+                running_resident += est_b;
+            } else {
+                running_resident = std::numeric_limits<uint64_t>::max();
+            }
+        };
         for (size_t i = 0u; i < cold_specs.size(); ++i) {
             uint64_t est_bytes = 0ULL;
             if (ShouldSelectiveFetchColdTzdbCol(src, cold_specs[i], out_rows, running_resident,
                                                 budget_bytes, est_bytes)) {
-                selective_specs.push_back(cold_specs[i]);
+                cand_selective.push_back(cold_specs[i]);
+                cand_est_bytes.push_back(est_bytes);
             } else {
                 if (est_bytes == 0ULL) {
                     est_bytes = EstimateTzdbFullColGpuBytes(*src.tz, cold_specs[i]);
                 }
-                if (est_bytes <= std::numeric_limits<uint64_t>::max() - running_resident) {
-                    running_resident += est_bytes;
-                } else {
-                    running_resident = std::numeric_limits<uint64_t>::max();
-                }
+                advance_resident(est_bytes);
                 upload_specs.push_back(cold_specs[i]);
             }
         }
 
-        if (!selective_specs.empty()) {
+        if (!cand_selective.empty()) {
             const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
             std::vector<uint32_t> h_row_ids(static_cast<size_t>(out_rows), 0u);
             CheckTcrStatus(papi.memcpy_d2h(&h_row_ids[0], d_row_ids_or_null,
                                            out_rows * sizeof(uint32_t), state.device_id),
                            "MaterializeSelectedStoreColsOnGpu:row_ids_d2h");
+
+            // Compute exact touched row groups for the surviving row_ids (O(out_rows + nrgs)).
+            const uint32_t total_rgs = src.tz->rg_count();
+            const std::vector<uint64_t> &rg_starts = src.tz->rg_row_starts();
+            const std::vector<uint32_t> &rg_counts = src.tz->rg_row_counts();
+            std::vector<uint32_t> touched_rgs;
+            if (out_rows > 64ULL && total_rgs > 0u) {
+                std::vector<uint8_t> rg_seen(static_cast<size_t>(total_rgs), 0u);
+                touched_rgs.reserve(std::min<size_t>(static_cast<size_t>(total_rgs),
+                                                     static_cast<size_t>(out_rows)));
+                uint32_t cur_rg = 0u;
+                uint64_t cur_lo = rg_starts[0];
+                uint64_t cur_hi = cur_lo + static_cast<uint64_t>(rg_counts[0]);
+                for (size_t i = 0u; i < h_row_ids.size(); ++i) {
+                    const uint64_t rid = static_cast<uint64_t>(h_row_ids[i]);
+                    if (rid < cur_lo || rid >= cur_hi) {
+                        if (cur_rg + 1u < total_rgs &&
+                            rid >= rg_starts[cur_rg + 1u] &&
+                            rid < rg_starts[cur_rg + 1u] +
+                                      static_cast<uint64_t>(rg_counts[cur_rg + 1u])) {
+                            ++cur_rg;
+                        } else {
+                            std::vector<uint64_t>::const_iterator it =
+                                std::upper_bound(rg_starts.begin(), rg_starts.end(), rid);
+                            cur_rg = (it == rg_starts.begin())
+                                         ? 0u
+                                         : static_cast<uint32_t>((it - rg_starts.begin()) - 1);
+                        }
+                        cur_lo = rg_starts[cur_rg];
+                        cur_hi = cur_lo + static_cast<uint64_t>(rg_counts[cur_rg]);
+                    }
+                    if (!rg_seen[cur_rg]) {
+                        rg_seen[cur_rg] = 1u;
+                        touched_rgs.push_back(cur_rg);
+                    }
+                }
+            }
+
+            // RG-spread cost model: keep a cold column on CPU point/row-list fetch ONLY when:
+            //   1) Tiny point/LIMIT-K lookup (`out_rows <= 64`, always fits PointBlockCache), OR
+            //   2) Compact clustered subset (`touched_rgs <= 32` AND `touched_uncomp_bytes <= 64 MiB`), OR
+            //   3) VRAM headroom is genuinely tight (prevents evicting hot resident columns).
+            // Unclustered multi-RG subsets with available VRAM promote to GpuColumnStore so hot
+            // runs execute GPU-native gathers instead of repeatedly decompressing full columns on CPU.
+            std::vector<StoreColSpec> selective_specs;
+            selective_specs.reserve(cand_selective.size());
+            const bool tiny_point = (out_rows <= 64ULL);
+            for (size_t i = 0u; i < cand_selective.size(); ++i) {
+                const StoreColSpec &sp = cand_selective[i];
+                const uint64_t est_bytes = cand_est_bytes[i];
+                bool keep_selective = tiny_point;
+                if (!keep_selective && touched_rgs.size() <= 32u) {
+                    uint64_t touched_uncomp = 0ULL;
+                    for (size_t k = 0u; k < touched_rgs.size(); ++k) {
+                        const TzdbChunkDesc &cd = src.tz->chunk(sp.cidx, touched_rgs[k]);
+                        if (cd.validity_mode == TZDB_VAL_ALL_NULL ||
+                            cd.inner_codec == TZDB_INNER_CONSTANT) {
+                            continue;
+                        }
+                        touched_uncomp += static_cast<uint64_t>(cd.uncompressed_bytes);
+                    }
+                    keep_selective = (touched_uncomp <= (64ULL << 20));
+                }
+                if (!keep_selective &&
+                    IsVramTightForColdCol(running_resident, est_bytes, budget_bytes)) {
+                    keep_selective = true;
+                }
+                if (keep_selective) {
+                    selective_specs.push_back(sp);
+                } else {
+                    advance_resident(est_bytes);
+                    upload_specs.push_back(sp);
+                }
+            }
+
+            bool selective_ok = selective_specs.empty();
             std::vector<uint32_t> sel_cidxs;
             sel_cidxs.reserve(selective_specs.size());
             for (size_t i = 0u; i < selective_specs.size(); ++i) {
                 sel_cidxs.push_back(selective_specs[i].cidx);
             }
-
-            bool selective_ok = false;
+            if (!selective_specs.empty()) {
             if (out_rows <= static_cast<uint64_t>(STANDARD_VECTOR_SIZE)) {
                 DataChunk fetched;
                 std::string ferr;
@@ -3745,10 +3824,13 @@ bool MaterializeSelectedStoreColsOnGpu(
                     selective_ok = true;
                 }
             }
+            }
 
             if (selective_ok) {
-                SetStorageBackend("tzdb");
-                SetStorageIoTransport(IoTransportKindToName(src.tz->transport_kind()));
+                if (!selective_specs.empty()) {
+                    SetStorageBackend("tzdb");
+                    SetStorageIoTransport(IoTransportKindToName(src.tz->transport_kind()));
+                }
                 cold_specs = std::move(upload_specs);
             }
         }

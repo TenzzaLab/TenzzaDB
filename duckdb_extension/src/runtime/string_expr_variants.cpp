@@ -291,6 +291,8 @@ void LoadApiLocked(ApiLoaderState &state) {
         ResolveSym<TqexStringRegexpFn>(loaded, "tqex_string_regexp_v1");
     state.table.string_case_when =
         ResolveSym<TqexStringCaseWhenFn>(loaded, "tqex_string_case_when_v1");
+    state.table.string_cast_int_to_varchar =
+        ResolveSym<TqexStringCastIntToVarcharFn>(loaded, "tqex_string_cast_int_to_varchar_v1");
 
     if (state.table.string_abi_version_fn != nullptr) {
         state.table.string_abi_version = state.table.string_abi_version_fn();

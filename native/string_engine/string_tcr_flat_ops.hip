@@ -1995,6 +1995,255 @@ int32_t DispatchHash64(const TqexTcrColumnView *str_col, TqexTcrColumnView *dst_
     return TQEX_STRING_ERR_INVALID_ARG;
 }
 
+__device__ __forceinline__ uint32_t FormatIntOrBoolRow(const void *data, int32_t dtype,
+                                                       uint64_t row, uint8_t *out_or_null) {
+    if (dtype == TQEX_TCR_BOOL) {
+        const bool v = (static_cast<const uint8_t *>(data)[row] != 0u);
+        if (out_or_null != nullptr) {
+            if (v) {
+                out_or_null[0] = 't';
+                out_or_null[1] = 'r';
+                out_or_null[2] = 'u';
+                out_or_null[3] = 'e';
+            } else {
+                out_or_null[0] = 'f';
+                out_or_null[1] = 'a';
+                out_or_null[2] = 'l';
+                out_or_null[3] = 's';
+                out_or_null[4] = 'e';
+            }
+        }
+        return v ? 4u : 5u;
+    }
+    bool neg = false;
+    uint64_t u = 0ULL;
+    switch (dtype) {
+    case TQEX_TCR_I8: {
+        const int64_t sv = static_cast<int64_t>(static_cast<const int8_t *>(data)[row]);
+        neg = (sv < 0);
+        u = neg ? (0ULL - static_cast<uint64_t>(sv)) : static_cast<uint64_t>(sv);
+        break;
+    }
+    case TQEX_TCR_I16: {
+        const int64_t sv = static_cast<int64_t>(static_cast<const int16_t *>(data)[row]);
+        neg = (sv < 0);
+        u = neg ? (0ULL - static_cast<uint64_t>(sv)) : static_cast<uint64_t>(sv);
+        break;
+    }
+    case TQEX_TCR_I32: {
+        const int64_t sv = static_cast<int64_t>(static_cast<const int32_t *>(data)[row]);
+        neg = (sv < 0);
+        u = neg ? (0ULL - static_cast<uint64_t>(sv)) : static_cast<uint64_t>(sv);
+        break;
+    }
+    case TQEX_TCR_I64: {
+        const int64_t sv = static_cast<const int64_t *>(data)[row];
+        neg = (sv < 0);
+        u = neg ? (0ULL - static_cast<uint64_t>(sv)) : static_cast<uint64_t>(sv);
+        break;
+    }
+    case TQEX_TCR_U8:
+        u = static_cast<uint64_t>(static_cast<const uint8_t *>(data)[row]);
+        break;
+    case TQEX_TCR_U16:
+        u = static_cast<uint64_t>(static_cast<const uint16_t *>(data)[row]);
+        break;
+    case TQEX_TCR_U32:
+        u = static_cast<uint64_t>(static_cast<const uint32_t *>(data)[row]);
+        break;
+    case TQEX_TCR_U64:
+        u = static_cast<const uint64_t *>(data)[row];
+        break;
+    default:
+        return 0u;
+    }
+    uint8_t digits[24];
+    uint32_t nd = 0u;
+    do {
+        digits[nd++] = static_cast<uint8_t>('0' + (u % 10ULL));
+        u /= 10ULL;
+    } while (u != 0ULL);
+    const uint32_t total = nd + (neg ? 1u : 0u);
+    if (out_or_null != nullptr) {
+        uint32_t pos = 0u;
+        if (neg) out_or_null[pos++] = '-';
+        for (uint32_t i = 0u; i < nd; ++i) {
+            out_or_null[pos++] = digits[nd - 1u - i];
+        }
+    }
+    return total;
+}
+
+__global__ void IntToVarcharLenPassKernel(const void *src_data, const uint64_t *valid_bits,
+                                          int32_t dtype, uint64_t row_count, uint32_t *d_row_len,
+                                          uint32_t *dst_lengths,
+                                          unsigned long long *d_total_bytes) {
+    __shared__ uint64_t s_bytes[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    if (blockIdx.x == 0u && tid == 0u) d_row_len[row_count] = 0u;
+
+    uint64_t local_bytes = 0ULL;
+    TQEX_S2_GRID_STRIDE(r, row_count) {
+        uint32_t out_len = 0u;
+        if (tqex_tcr_prim::BitmaskRowValid(valid_bits, r)) {
+            out_len = FormatIntOrBoolRow(src_data, dtype, r, nullptr);
+            local_bytes += static_cast<uint64_t>(out_len);
+        }
+        d_row_len[r] = out_len;
+        if (dst_lengths != nullptr) dst_lengths[r] = out_len;
+    }
+
+    s_bytes[tid] = local_bytes;
+    __syncthreads();
+    for (uint32_t stride = kBlockThreads >> 1u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) s_bytes[tid] += s_bytes[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0u && s_bytes[0] > 0ULL) {
+        atomicAdd(d_total_bytes, static_cast<unsigned long long>(s_bytes[0]));
+    }
+}
+
+__global__ void IntToVarcharWritePassKernel(const void *src_data, const uint64_t *valid_bits,
+                                            int32_t dtype, const uint32_t *dst_offsets,
+                                            uint64_t row_count, uint8_t *dst_bytes) {
+    TQEX_S2_GRID_STRIDE(r, row_count) {
+        if (tqex_tcr_prim::BitmaskRowValid(valid_bits, r)) {
+            (void)FormatIntOrBoolRow(src_data, dtype, r, dst_bytes + dst_offsets[r]);
+        }
+    }
+}
+
+inline bool IsSupportedCastIntOrBoolDType(int32_t dt) {
+    switch (dt) {
+    case TQEX_TCR_I8:
+    case TQEX_TCR_I16:
+    case TQEX_TCR_I32:
+    case TQEX_TCR_I64:
+    case TQEX_TCR_U8:
+    case TQEX_TCR_U16:
+    case TQEX_TCR_U32:
+    case TQEX_TCR_U64:
+    case TQEX_TCR_BOOL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+int32_t DispatchCastIntToVarchar(const TqexTcrColumnView *src_col, TqexTcrColumnView *dst_out,
+                                 int32_t device_id) {
+    if (src_col == nullptr || dst_out == nullptr) return TQEX_STRING_ERR_INVALID_ARG;
+    if (src_col->storage_kind != TQEX_TCR_STORAGE_FLAT ||
+        dst_out->storage_kind != TQEX_TCR_STORAGE_FLAT || dst_out->dtype != TQEX_TCR_VARCHAR ||
+        !IsSupportedCastIntOrBoolDType(src_col->dtype) || dst_out->offsets == nullptr) {
+        return TQEX_STRING_ERR_INVALID_ARG;
+    }
+    if (src_col->row_count > 0u && src_col->data == nullptr) return TQEX_STRING_ERR_INVALID_ARG;
+    const int32_t dev_rc = ValidateDevice(device_id);
+    if (dev_rc != TQEX_STRING_OK) return dev_rc;
+
+    const uint64_t rows = src_col->row_count;
+    if (rows == 0u) {
+        DefaultStreamFence fence;
+        auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST,
+                                                       kScratchAlign, device_id);
+        if (!sc || !sc.Ensure(kScratchAlign, kScratchAlign, device_id)) {
+            return TQEX_STRING_ERR_DEVICE_ALLOC;
+        }
+        hipStream_t stream = sc.stream();
+        if (!fence.Wait(stream)) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+        if (HipFail(hipMemsetAsync(dst_out->offsets, 0, sizeof(uint32_t), stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TQEX_STRING_ERR_KERNEL_LAUNCH;
+        }
+        dst_out->row_count = 0u;
+        dst_out->byte_count = 0u;
+        dst_out->has_nulls = 0u;
+        return TQEX_STRING_OK;
+    }
+    if (rows >= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return TQEX_STRING_ERR_INVALID_ARG;
+    }
+
+    const size_t scan_count = static_cast<size_t>(rows) + 1u;
+    size_t temp_scan = 0u;
+    if (HipFail(tqex_tcr_prim::ExclusiveSum(nullptr, temp_scan,
+                                            static_cast<const uint32_t *>(nullptr),
+                                            static_cast<uint32_t *>(nullptr), scan_count,
+                                            nullptr))) {
+        return TQEX_STRING_ERR_KERNEL_LAUNCH;
+    }
+
+    size_t need = 0u;
+    if (!AddAlignedBytes(&need, sizeof(uint32_t)) ||
+        !AddAlignedBytes(&need, sizeof(unsigned long long)) ||
+        !AddAlignedCount(&need, scan_count, sizeof(uint32_t)) ||
+        !AddAlignedBytes(&need, temp_scan)) {
+        return TQEX_STRING_ERR_DEVICE_ALLOC;
+    }
+
+    DefaultStreamFence fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(LaneForBytes(need), need, device_id);
+    if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) return TQEX_STRING_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
+    uint32_t *d_any_null = ba.Alloc<uint32_t>(1u);
+    auto *d_total_bytes = ba.Alloc<unsigned long long>(1u);
+    uint32_t *d_row_len = ba.Alloc<uint32_t>(scan_count);
+    const size_t temp_alloc = AlignUp(temp_scan == 0u ? kScratchAlign : temp_scan);
+    void *d_temp = ba.AllocBytes(temp_alloc);
+    if (!d_any_null || !d_total_bytes || !d_row_len || !d_temp) {
+        return TQEX_STRING_ERR_DEVICE_ALLOC;
+    }
+
+    if (HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream))) {
+        return TQEX_STRING_ERR_KERNEL_LAUNCH;
+    }
+
+    const uint64_t *src_valid = (src_col->has_nulls != 0u) ? src_col->valid_bits : nullptr;
+    IntToVarcharLenPassKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+        src_col->data, src_valid, src_col->dtype, rows, d_row_len, dst_out->lengths,
+        d_total_bytes);
+    if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+
+    auto *h_total = reinterpret_cast<unsigned long long *>(sc.h_meta());
+    *h_total = 0ULL;
+    if (HipFail(hipMemcpyAsync(h_total, d_total_bytes, sizeof(unsigned long long),
+                               hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TQEX_STRING_ERR_KERNEL_LAUNCH;
+    }
+    const uint64_t total_out_bytes = static_cast<uint64_t>(*h_total);
+    if (total_out_bytes > kMaxU32 ||
+        (total_out_bytes > 0u && (dst_out->data == nullptr || total_out_bytes > dst_out->byte_count))) {
+        dst_out->byte_count = total_out_bytes;
+        return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
+    }
+
+    size_t exec_temp = temp_alloc;
+    if (HipFail(tqex_tcr_prim::ExclusiveSum(d_temp, exec_temp, d_row_len, dst_out->offsets,
+                                            scan_count, stream))) {
+        return TQEX_STRING_ERR_KERNEL_LAUNCH;
+    }
+    if (total_out_bytes > 0u) {
+        IntToVarcharWritePassKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+            src_col->data, src_valid, src_col->dtype, dst_out->offsets, rows,
+            static_cast<uint8_t *>(dst_out->data));
+        if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+    }
+
+    TqexTcrColumnView sv_norm = *src_col;
+    sv_norm.valid_bits = (src_col->has_nulls != 0u) ? src_col->valid_bits : nullptr;
+    const int32_t vrc = FinalizeValidBitsAndSync(&sv_norm, dst_out, d_any_null, sc.h_meta(), stream);
+    if (vrc != TQEX_STRING_OK) return vrc;
+    dst_out->row_count = rows;
+    dst_out->byte_count = total_out_bytes;
+    return TQEX_STRING_OK;
+}
+
 } // namespace
 } // namespace tqex_string_s2
 
@@ -2089,4 +2338,10 @@ extern "C" int32_t tqex_string_tcr_flat_eval_v1(const TqexTcrColumnView *str_col
                                                 TqexTcrColumnView *dst_out, int32_t device_id) {
     return tqex_string_tcr_flat_eval_v2(str_col, op_kind, pattern_or_null, slice_or_null, nullptr,
                                         dst_out, device_id);
+}
+
+extern "C" int32_t tqex_string_cast_int_to_varchar_v1(const TqexTcrColumnView *src_col,
+                                                      TqexTcrColumnView *dst_out,
+                                                      int32_t device_id) {
+    return tqex_string_s2::DispatchCastIntToVarchar(src_col, dst_out, device_id);
 }

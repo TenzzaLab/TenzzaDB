@@ -782,21 +782,29 @@ TcrDeviceColumn EvaluateLeafNodeViaDuckDB(TcrExecRuntimeState &state, const Expr
     out_chunk.Initialize(Allocator::Get(state.exec_ctx.client), out_types);
 
     const uint64_t batch_cap = static_cast<uint64_t>(STANDARD_VECTOR_SIZE);
-    for (uint64_t off = 0ULL; off < total_rows; off += batch_cap) {
-        const uint64_t batch = std::min<uint64_t>(batch_cap, total_rows - off);
+    const uint64_t slab_cap = batch_cap * 64ULL;
+    std::vector<TcrHostColumnSlab> slabs(child_cols.size());
+    for (uint64_t slab_off = 0ULL; slab_off < total_rows; slab_off += slab_cap) {
+        const uint64_t slab_rows = std::min<uint64_t>(slab_cap, total_rows - slab_off);
         if (!in_types.empty()) {
-            in_chunk.Reset();
             for (size_t c = 0; c < child_cols.size(); ++c) {
-                DownloadTcrColumnToVector(*child_cols[c], off, batch, state.device_id,
-                                          in_chunk.data[c]);
+                DownloadTcrColumnSlabToHost(*child_cols[c], slab_off, slab_rows, state.device_id,
+                                            slabs[c]);
+            }
+        }
+        for (uint64_t local_off = 0ULL; local_off < slab_rows; local_off += batch_cap) {
+            const uint64_t batch = std::min<uint64_t>(batch_cap, slab_rows - local_off);
+            if (!in_types.empty()) {
+                in_chunk.Reset();
+                for (size_t c = 0; c < child_cols.size(); ++c) {
+                    CopyHostSlabToVector(slabs[c], local_off, batch, in_chunk.data[c]);
+                }
             }
             in_chunk.SetCardinality(static_cast<idx_t>(batch));
-        } else {
-            in_chunk.SetCardinality(static_cast<idx_t>(batch));
+            out_chunk.Reset();
+            executor.Execute(in_chunk, out_chunk);
+            out_coll.Append(append_state, out_chunk);
         }
-        out_chunk.Reset();
-        executor.Execute(in_chunk, out_chunk);
-        out_coll.Append(append_state, out_chunk);
     }
 
     vector<ColumnBinding> single_binding;
@@ -2996,6 +3004,64 @@ TcrDeviceColumn CastColumnOnGpu(TcrExecRuntimeState &state, const TcrDeviceColum
     const LogicalType &src_type = src.logical_type;
     const bool src_is_dec = (src_type.id() == LogicalTypeId::DECIMAL);
     const bool dst_is_dec = (target_type.id() == LogicalTypeId::DECIMAL);
+
+    // Native GPU CAST(integer/bool -> VARCHAR) via tqex_string_cast_int_to_varchar_v1.
+    if (target_type.id() == LogicalTypeId::VARCHAR &&
+        (src_type.id() == LogicalTypeId::TINYINT || src_type.id() == LogicalTypeId::SMALLINT ||
+         src_type.id() == LogicalTypeId::INTEGER || src_type.id() == LogicalTypeId::BIGINT ||
+         src_type.id() == LogicalTypeId::UTINYINT || src_type.id() == LogicalTypeId::USMALLINT ||
+         src_type.id() == LogicalTypeId::UINTEGER || src_type.id() == LogicalTypeId::UBIGINT ||
+         src_type.id() == LogicalTypeId::BOOLEAN)) {
+        const StringExprEngineApiTable &sapi = GetStringExprEngineApi();
+        if (sapi.string_cast_int_to_varchar != nullptr) {
+            TcrDeviceColumn flat_src =
+                src.IsStoreRef() ? MaterializeStoreRefToFlatOnGpu(src, state.device_id)
+                                 : ShareTcrColumn(src);
+            const uint64_t rows = flat_src.row_count;
+            uint64_t est_chars = 12ULL;
+            if (src_type.id() == LogicalTypeId::BOOLEAN) {
+                est_chars = 5ULL;
+            } else if (src_type.id() == LogicalTypeId::TINYINT ||
+                       src_type.id() == LogicalTypeId::UTINYINT) {
+                est_chars = 4ULL;
+            } else if (src_type.id() == LogicalTypeId::SMALLINT ||
+                       src_type.id() == LogicalTypeId::USMALLINT) {
+                est_chars = 6ULL;
+            } else if (src_type.id() == LogicalTypeId::INTEGER ||
+                       src_type.id() == LogicalTypeId::UINTEGER) {
+                est_chars = 11ULL;
+            }
+            const uint64_t kMaxFlatCap = 0xF0000000ULL;
+            const uint64_t raw_est = rows * est_chars;
+            uint64_t cap = (raw_est <= (256ULL << 20)) ? std::max<uint64_t>(16ULL, raw_est)
+                                                       : 0ULL; // Probe exact size on huge columns.
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                TcrDeviceColumn dst = AllocateDeviceColumn(
+                    target_type, TQEX_TCR_VARCHAR, rows, cap, flat_src.has_nulls, state.device_id);
+                const TqexTcrColumnView sv = flat_src.MakeView();
+                TqexTcrColumnView dv = dst.MakeMutableView();
+                if (cap == 0ULL) {
+                    dv.data = nullptr;
+                    dv.byte_count = 0ULL;
+                }
+                const int32_t rc = sapi.string_cast_int_to_varchar(&sv, &dv, state.device_id);
+                if (rc == TQEX_STRING_OK) {
+                    dst.row_count = rows;
+                    dst.byte_count = dv.byte_count;
+                    dst.has_nulls = (dv.has_nulls != 0u);
+                    state.RecordVariant("str.s2_tcr_flat", "string_tcr_flat");
+                    state.RecordKernelLaunch(2ULL);
+                    return dst;
+                }
+                if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL && attempt == 0 &&
+                    dv.byte_count > cap && dv.byte_count <= kMaxFlatCap) {
+                    cap = dv.byte_count;
+                    continue;
+                }
+                break;
+            }
+        }
+    }
 
     // VARCHAR casts or DATE<->TIMESTAMP non-trivial casts use leaf DuckDB cast (zero LibTorch).
     if (src_type.id() == LogicalTypeId::VARCHAR || target_type.id() == LogicalTypeId::VARCHAR) {

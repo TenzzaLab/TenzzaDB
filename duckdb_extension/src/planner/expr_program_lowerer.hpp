@@ -380,6 +380,8 @@ typedef int32_t (*TqexStringCaseWhenFn)(const TqexTcrColumnView *,
                                         const TqexTcrColumnView *, uint32_t,
                                         const TqexTcrColumnView *, uint64_t,
                                         TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexStringCastIntToVarcharFn)(const TqexTcrColumnView *,
+                                                TqexTcrColumnView *, int32_t);
 
 typedef uint32_t (*TqexExprAbiVersionFn)(void);
 typedef int32_t (*TqexExprEvalLiftFn)(const TqexExprProgramDesc *,
@@ -427,6 +429,7 @@ struct StringExprEngineApiTable {
     TqexStringReplaceSplitFn string_replace_split;
     TqexStringRegexpFn string_regexp;
     TqexStringCaseWhenFn string_case_when;
+    TqexStringCastIntToVarcharFn string_cast_int_to_varchar;
 
     TqexExprAbiVersionFn expr_abi_version_fn;
     TqexExprEvalLiftFn expr_eval_lift;
@@ -455,6 +458,7 @@ struct StringExprEngineApiTable {
           string_replace_split(nullptr),
           string_regexp(nullptr),
           string_case_when(nullptr),
+          string_cast_int_to_varchar(nullptr),
           expr_abi_version_fn(nullptr),
           expr_eval_lift(nullptr),
           expr_eval_aot(nullptr),

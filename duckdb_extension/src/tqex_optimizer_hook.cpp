@@ -1907,7 +1907,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
     if (!is_explain) {
         try {
             PreserveSemanticFilters(*active_plan, semantic_filters);
-            if (!VerifyIncompleteSemanticFiltersSurvive(
+            if (use_legacy_native_path && !VerifyIncompleteSemanticFiltersSurvive(
                     input.context, active_plan, semantic_filters)) {
                 NativePlanCandidate candidate;
                 candidate.decision = TqexSupportDecision(
@@ -1954,7 +1954,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                                 }
                                 whole_query_claimed = true;
                                 state->CaptureNativeCandidate(epoch, std::move(candidate));
-                            } else if (!gpu_ready_now &&
+                            } else if (!gpu_ready_now && semantic_filters.complete &&
                                        exec_mode == TqexExecutionMode::AUTO && !require_native &&
                                        !ShouldPreferGpuUngroupedFixedAgg(input.context,
                                                                          *candidate.plan) &&
@@ -2005,10 +2005,11 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                 state->CaptureNativeCandidate(epoch, std::move(unavailable));
             } else if (!use_legacy_native_path) {
                 try {
-                    auto candidate = LowerTqexPlan(*active_plan);
-                    state->CaptureNativeCandidate(epoch, std::move(candidate));
-                } catch (...) {
-                }
+                    if (VerifyIncompleteSemanticFiltersSurvive(input.context, active_plan, semantic_filters)) {
+                        auto candidate = LowerTqexPlan(*active_plan);
+                        state->CaptureNativeCandidate(epoch, std::move(candidate));
+                    }
+                } catch (...) {}
             }
         }
         return;

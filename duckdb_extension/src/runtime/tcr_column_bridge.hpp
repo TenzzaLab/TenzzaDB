@@ -165,6 +165,37 @@ TcrDeviceTable UploadCollectionToTcrTable(const ColumnDataCollection &src,
 TcrDeviceColumn UploadVectorToTcrColumn(Vector &src_vec, uint64_t count,
                                         const LogicalType &logical_type, int32_t device_id);
 
+struct TcrHostColumnSlab {
+    LogicalType logical_type;
+    TqexTcrDType dtype;
+    uint64_t row_count;
+    uint64_t slab_base_row;
+    uint64_t first_valid_word;
+    bool check_valid;
+    bool is_sqlnull;
+    bool is_varchar;
+    uint32_t varchar_base_off;
+    std::vector<uint64_t> valid_bits;
+    std::vector<uint8_t> raw_bytes;
+    std::vector<uint32_t> varchar_offsets;
+    std::vector<char> varchar_chars;
+
+    TcrHostColumnSlab()
+        : logical_type(LogicalType::BIGINT),
+          dtype(TQEX_TCR_I64),
+          row_count(0ULL),
+          slab_base_row(0ULL),
+          first_valid_word(0ULL),
+          check_valid(false),
+          is_sqlnull(false),
+          is_varchar(false),
+          varchar_base_off(0u) {}
+};
+
+void DownloadTcrColumnSlabToHost(const TcrDeviceColumn &col, uint64_t row_offset, uint64_t count,
+                                 int32_t device_id, TcrHostColumnSlab &out_slab);
+void CopyHostSlabToVector(const TcrHostColumnSlab &slab, uint64_t local_offset, uint64_t count,
+                          Vector &dst_vec);
 void DownloadTcrColumnToVector(const TcrDeviceColumn &col, uint64_t row_offset, uint64_t count,
                                int32_t device_id, Vector &dst_vec);
 

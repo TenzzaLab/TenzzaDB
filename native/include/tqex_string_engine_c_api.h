@@ -344,6 +344,14 @@ int32_t tqex_string_case_when_v1(const TqexTcrColumnView *conds,
                                  TqexTcrColumnView *dst_out,
                                  int32_t device_id);
 
+/* Casts a FLAT signed/unsigned integer (I8/I16/I32/I64/U8/U16/U32/U64) or BOOL column
+ * to a caller-allocated FLAT VARCHAR column (`dst_out->offsets`, `dst_out->lengths`,
+ * `dst_out->data`, `dst_out->valid_bits`). Returns TQEX_STRING_ERR_BUFFER_TOO_SMALL with
+ * exact required bytes in `dst_out->byte_count` if `dst_out->data` is NULL or too small. */
+int32_t tqex_string_cast_int_to_varchar_v1(const TqexTcrColumnView *src_col,
+                                           TqexTcrColumnView *dst_out,
+                                           int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif

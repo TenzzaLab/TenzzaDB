@@ -1239,60 +1239,106 @@ TcrDeviceTable UploadCollectionToTcrTable(const ColumnDataCollection &src,
     return table;
 }
 
-void DownloadTcrColumnToVector(const TcrDeviceColumn &col, uint64_t row_offset, uint64_t count,
-                               int32_t device_id, Vector &dst_vec) {
+void DownloadTcrColumnSlabToHost(const TcrDeviceColumn &col, uint64_t row_offset, uint64_t count,
+                                 int32_t device_id, TcrHostColumnSlab &out_slab) {
+    out_slab.logical_type = col.logical_type;
+    out_slab.dtype = col.dtype;
+    out_slab.row_count = count;
+    out_slab.slab_base_row = row_offset;
+    out_slab.first_valid_word = 0ULL;
+    out_slab.check_valid = false;
+    out_slab.is_sqlnull = (col.logical_type.id() == LogicalTypeId::SQLNULL);
+    out_slab.is_varchar = (col.dtype == TQEX_TCR_VARCHAR);
+    out_slab.varchar_base_off = 0u;
+    out_slab.valid_bits.clear();
+    out_slab.raw_bytes.clear();
+    out_slab.varchar_offsets.clear();
+    out_slab.varchar_chars.clear();
     if (count == 0ULL) {
         return;
     }
     if (row_offset + count > col.row_count) {
-        throw InternalException("DownloadTcrColumnToVector out-of-bounds range");
+        throw InternalException("DownloadTcrColumnSlabToHost out-of-bounds range");
     }
     if (col.IsStoreRef()) {
-        // Materialize ONLY the requested output batch directly from resident GpuColumnStore.
         TcrDeviceBuffer batch_ids =
             MakeArangeI32OnGpu(static_cast<int64_t>(row_offset), count, device_id);
         TcrDeviceColumn flat_slice =
             GatherTcrColumn(col, batch_ids.As<int32_t>(), count, false, device_id);
-        DownloadTcrColumnToVector(flat_slice, 0ULL, count, device_id, dst_vec);
+        DownloadTcrColumnSlabToHost(flat_slice, 0ULL, count, device_id, out_slab);
         return;
     }
+    if (out_slab.is_sqlnull) {
+        return;
+    }
+    const TcrPrimitivesApiTable &api = RequireTcrPrimitivesApi();
+    out_slab.check_valid = col.has_nulls && !col.valid_bits.Empty();
+    if (out_slab.check_valid) {
+        out_slab.first_valid_word = row_offset >> 6;
+        const uint64_t last_word = (row_offset + count - 1ULL) >> 6;
+        const uint64_t num_words = (last_word - out_slab.first_valid_word) + 1ULL;
+        out_slab.valid_bits.assign(static_cast<size_t>(num_words), 0ULL);
+        const uint64_t *d_valid_ptr = col.valid_bits.As<uint64_t>() + out_slab.first_valid_word;
+        CheckTcrStatus(api.memcpy_d2h(out_slab.valid_bits.data(), d_valid_ptr,
+                                      num_words * sizeof(uint64_t), device_id),
+                       "DownloadTcrColumnSlabToHost:valid_bits");
+    }
+    if (out_slab.is_varchar) {
+        if (col.byte_count == 0ULL) {
+            return;
+        }
+        out_slab.varchar_offsets.assign(static_cast<size_t>(count + 1ULL), 0u);
+        const uint32_t *d_off_ptr = col.offsets.As<uint32_t>() + row_offset;
+        CheckTcrStatus(api.memcpy_d2h(out_slab.varchar_offsets.data(), d_off_ptr,
+                                      (count + 1ULL) * sizeof(uint32_t), device_id),
+                       "DownloadTcrColumnSlabToHost:varchar_offsets");
+        out_slab.varchar_base_off = out_slab.varchar_offsets[0];
+        const uint32_t end_off = out_slab.varchar_offsets[static_cast<size_t>(count)];
+        const uint32_t span =
+            (end_off >= out_slab.varchar_base_off) ? (end_off - out_slab.varchar_base_off) : 0u;
+        out_slab.varchar_chars.resize(static_cast<size_t>(span));
+        if (span > 0u) {
+            const uint8_t *d_char_ptr = col.data.As<uint8_t>() + out_slab.varchar_base_off;
+            CheckTcrStatus(api.memcpy_d2h(out_slab.varchar_chars.data(), d_char_ptr, span,
+                                          device_id),
+                           "DownloadTcrColumnSlabToHost:varchar_data");
+        }
+        return;
+    }
+    const uint64_t elem_sz = TcrDTypeElementBytes(col.dtype);
+    out_slab.raw_bytes.resize(static_cast<size_t>(count * elem_sz));
+    const uint8_t *d_src_ptr = col.data.As<uint8_t>() + (row_offset * elem_sz);
+    CheckTcrStatus(api.memcpy_d2h(out_slab.raw_bytes.data(), d_src_ptr, count * elem_sz, device_id),
+                   "DownloadTcrColumnSlabToHost:data");
+}
 
+void CopyHostSlabToVector(const TcrHostColumnSlab &slab, uint64_t local_offset, uint64_t count,
+                          Vector &dst_vec) {
+    if (count == 0ULL) {
+        return;
+    }
+    if (local_offset + count > slab.row_count) {
+        throw InternalException("CopyHostSlabToVector out-of-bounds range");
+    }
     ValidityMask &dst_valid = FlatVector::Validity(dst_vec);
     dst_valid.SetAllValid(static_cast<idx_t>(count));
-
-    if (col.logical_type.id() == LogicalTypeId::SQLNULL) {
+    if (slab.is_sqlnull) {
         for (uint64_t i = 0; i < count; ++i) {
             dst_valid.SetInvalid(static_cast<idx_t>(i));
         }
         return;
     }
-
-    const TcrPrimitivesApiTable &api = RequireTcrPrimitivesApi();
-    std::vector<uint64_t> host_valid;
-    const bool check_valid = col.has_nulls && !col.valid_bits.Empty();
-    const uint64_t first_word = row_offset >> 6;
-    const uint64_t last_word = (row_offset + count - 1ULL) >> 6;
-    if (check_valid) {
-        const uint64_t num_words = (last_word - first_word) + 1ULL;
-        host_valid.resize(static_cast<size_t>(num_words), 0ULL);
-        const uint64_t *d_valid_ptr = col.valid_bits.As<uint64_t>() + first_word;
-        CheckTcrStatus(api.memcpy_d2h(host_valid.data(), d_valid_ptr,
-                                      num_words * sizeof(uint64_t), device_id),
-                       "DownloadTcrColumnToVector:valid_bits");
-    }
-
-    auto is_row_valid = [&](uint64_t local_i) -> bool {
-        if (!check_valid) {
+    auto is_row_valid = [&](uint64_t i) -> bool {
+        if (!slab.check_valid) {
             return true;
         }
-        const uint64_t global_r = row_offset + local_i;
-        const uint64_t w = (global_r >> 6) - first_word;
-        return ((host_valid[static_cast<size_t>(w)] >> (global_r & 63ULL)) & 1ULL) != 0ULL;
+        const uint64_t global_r = slab.slab_base_row + local_offset + i;
+        const uint64_t w = (global_r >> 6) - slab.first_valid_word;
+        return ((slab.valid_bits[static_cast<size_t>(w)] >> (global_r & 63ULL)) & 1ULL) != 0ULL;
     };
-
-    if (col.dtype == TQEX_TCR_VARCHAR) {
-        if (col.byte_count == 0ULL) {
-            string_t *dst_strs = FlatVector::GetData<string_t>(dst_vec);
+    if (slab.is_varchar) {
+        string_t *dst_strs = FlatVector::GetData<string_t>(dst_vec);
+        if (slab.varchar_offsets.empty()) {
             for (uint64_t i = 0; i < count; ++i) {
                 if (!is_row_valid(i)) {
                     dst_valid.SetInvalid(static_cast<idx_t>(i));
@@ -1302,45 +1348,26 @@ void DownloadTcrColumnToVector(const TcrDeviceColumn &col, uint64_t row_offset, 
             }
             return;
         }
-        std::vector<uint32_t> h_offsets(static_cast<size_t>(count + 1ULL), 0u);
-        const uint32_t *d_off_ptr = col.offsets.As<uint32_t>() + row_offset;
-        CheckTcrStatus(api.memcpy_d2h(h_offsets.data(), d_off_ptr,
-                                      (count + 1ULL) * sizeof(uint32_t), device_id),
-                       "DownloadTcrColumnToVector:varchar_offsets");
-
-        const uint32_t base_off = h_offsets[0];
-        const uint32_t end_off = h_offsets[static_cast<size_t>(count)];
-        const uint32_t span = (end_off >= base_off) ? (end_off - base_off) : 0u;
-        std::vector<char> h_chars(static_cast<size_t>(span));
-        if (span > 0u) {
-            const uint8_t *d_char_ptr = col.data.As<uint8_t>() + base_off;
-            CheckTcrStatus(api.memcpy_d2h(h_chars.data(), d_char_ptr, span, device_id),
-                           "DownloadTcrColumnToVector:varchar_data");
-        }
-        string_t *dst_strs = FlatVector::GetData<string_t>(dst_vec);
         for (uint64_t i = 0; i < count; ++i) {
             if (!is_row_valid(i)) {
                 dst_valid.SetInvalid(static_cast<idx_t>(i));
                 continue;
             }
-            const uint32_t o0 = h_offsets[static_cast<size_t>(i)] - base_off;
-            const uint32_t o1 = h_offsets[static_cast<size_t>(i + 1ULL)] - base_off;
+            const uint32_t o0 =
+                slab.varchar_offsets[static_cast<size_t>(local_offset + i)] - slab.varchar_base_off;
+            const uint32_t o1 = slab.varchar_offsets[static_cast<size_t>(local_offset + i + 1ULL)] -
+                                slab.varchar_base_off;
             const uint32_t len = (o1 >= o0) ? (o1 - o0) : 0u;
-            const char *ptr = (len > 0u) ? (h_chars.data() + o0) : "";
+            const char *ptr = (len > 0u) ? (slab.varchar_chars.data() + o0) : "";
             dst_strs[i] = StringVector::AddString(dst_vec, ptr, len);
         }
         return;
     }
-
-    const uint64_t elem_sz = TcrDTypeElementBytes(col.dtype);
-    std::vector<uint8_t> h_raw(static_cast<size_t>(count * elem_sz), 0u);
-    const uint8_t *d_src_ptr = col.data.As<uint8_t>() + (row_offset * elem_sz);
-    CheckTcrStatus(api.memcpy_d2h(h_raw.data(), d_src_ptr, count * elem_sz, device_id),
-                   "DownloadTcrColumnToVector:data");
-
-    if (col.logical_type.id() == LogicalTypeId::DECIMAL && col.dtype == TQEX_TCR_I64) {
-        const int64_t *src = reinterpret_cast<const int64_t *>(h_raw.data());
-        switch (col.logical_type.InternalType()) {
+    const uint64_t elem_sz = TcrDTypeElementBytes(slab.dtype);
+    const uint8_t *base_ptr = slab.raw_bytes.data() + static_cast<size_t>(local_offset * elem_sz);
+    if (slab.logical_type.id() == LogicalTypeId::DECIMAL && slab.dtype == TQEX_TCR_I64) {
+        const int64_t *src = reinterpret_cast<const int64_t *>(base_ptr);
+        switch (slab.logical_type.InternalType()) {
         case PhysicalType::INT16: {
             int16_t *dst = FlatVector::GetData<int16_t>(dst_vec);
             for (uint64_t i = 0; i < count; ++i) {
@@ -1366,9 +1393,9 @@ void DownloadTcrColumnToVector(const TcrDeviceColumn &col, uint64_t row_offset, 
         case PhysicalType::INT64: {
             int64_t *dst = FlatVector::GetData<int64_t>(dst_vec);
             std::memcpy(dst, src, static_cast<size_t>(count * sizeof(int64_t)));
-            for (uint64_t i = 0; i < count; ++i) {
-                if (!is_row_valid(i)) {
-                    dst_valid.SetInvalid(static_cast<idx_t>(i));
+            if (slab.check_valid) {
+                for (uint64_t i = 0; i < count; ++i) {
+                    if (!is_row_valid(i)) dst_valid.SetInvalid(static_cast<idx_t>(i));
                 }
             }
             return;
@@ -1377,13 +1404,11 @@ void DownloadTcrColumnToVector(const TcrDeviceColumn &col, uint64_t row_offset, 
             break;
         }
     }
-
-    if (col.dtype == TQEX_TCR_BOOL) {
-        const uint8_t *src = h_raw.data();
+    if (slab.dtype == TQEX_TCR_BOOL) {
         bool *dst = FlatVector::GetData<bool>(dst_vec);
         for (uint64_t i = 0; i < count; ++i) {
             if (is_row_valid(i)) {
-                dst[i] = (src[i] != 0u);
+                dst[i] = (base_ptr[i] != 0u);
             } else {
                 dst[i] = false;
                 dst_valid.SetInvalid(static_cast<idx_t>(i));
@@ -1391,9 +1416,8 @@ void DownloadTcrColumnToVector(const TcrDeviceColumn &col, uint64_t row_offset, 
         }
         return;
     }
-
-    if (col.dtype == TQEX_TCR_I128) {
-        const TqexTcrI128 *src = reinterpret_cast<const TqexTcrI128 *>(h_raw.data());
+    if (slab.dtype == TQEX_TCR_I128) {
+        const TqexTcrI128 *src = reinterpret_cast<const TqexTcrI128 *>(base_ptr);
         hugeint_t *dst = FlatVector::GetData<hugeint_t>(dst_vec);
         for (uint64_t i = 0; i < count; ++i) {
             if (is_row_valid(i)) {
@@ -1406,17 +1430,23 @@ void DownloadTcrColumnToVector(const TcrDeviceColumn &col, uint64_t row_offset, 
         }
         return;
     }
-
-    // All remaining fixed-width types match DuckDB's in-memory physical layout byte-for-byte.
-    std::memcpy(FlatVector::GetData<uint8_t>(dst_vec), h_raw.data(),
+    std::memcpy(FlatVector::GetData<uint8_t>(dst_vec), base_ptr,
                 static_cast<size_t>(count * elem_sz));
-    if (check_valid) {
+    if (slab.check_valid) {
         for (uint64_t i = 0; i < count; ++i) {
-            if (!is_row_valid(i)) {
-                dst_valid.SetInvalid(static_cast<idx_t>(i));
-            }
+            if (!is_row_valid(i)) dst_valid.SetInvalid(static_cast<idx_t>(i));
         }
     }
+}
+
+void DownloadTcrColumnToVector(const TcrDeviceColumn &col, uint64_t row_offset, uint64_t count,
+                               int32_t device_id, Vector &dst_vec) {
+    if (count == 0ULL) {
+        return;
+    }
+    TcrHostColumnSlab slab;
+    DownloadTcrColumnSlabToHost(col, row_offset, count, device_id, slab);
+    CopyHostSlabToVector(slab, 0ULL, count, dst_vec);
 }
 
 void DownloadTcrTableToCollection(ClientContext &ctx, const TcrDeviceTable &src,
@@ -1463,31 +1493,47 @@ void DownloadTcrTableToCollection(ClientContext &ctx, const TcrDeviceTable &src,
                            "DownloadTcrTableToCollection:select_nonzero");
             d_ids_ptr = d_ids_storage.As<int32_t>();
         }
-        for (uint64_t offset = 0ULL; offset < surviving; offset += batch_cap) {
+        const uint64_t slab_cap = batch_cap * 64ULL;
+        std::vector<TcrHostColumnSlab> slabs(ncols);
+        for (uint64_t slab_off = 0ULL; slab_off < surviving; slab_off += slab_cap) {
             CheckQueryCancelled(ctx);
-            const uint64_t batch = std::min<uint64_t>(batch_cap, surviving - offset);
-            chunk.Reset();
-            const int32_t *batch_ids = d_ids_ptr + offset;
+            const uint64_t slab_rows = std::min<uint64_t>(slab_cap, surviving - slab_off);
+            const int32_t *slab_ids = d_ids_ptr + slab_off;
             for (size_t c = 0; c < ncols; ++c) {
-                TcrDeviceColumn batch_col =
-                    GatherTcrColumn(src.columns[c], batch_ids, batch, false, device_id);
-                DownloadTcrColumnToVector(batch_col, 0ULL, batch, device_id, chunk.data[c]);
+                TcrDeviceColumn gathered =
+                    GatherTcrColumn(src.columns[c], slab_ids, slab_rows, false, device_id);
+                DownloadTcrColumnSlabToHost(gathered, 0ULL, slab_rows, device_id, slabs[c]);
             }
-            chunk.SetCardinality(static_cast<idx_t>(batch));
-            dst.Append(append_state, chunk);
+            for (uint64_t local_off = 0ULL; local_off < slab_rows; local_off += batch_cap) {
+                const uint64_t batch = std::min<uint64_t>(batch_cap, slab_rows - local_off);
+                chunk.Reset();
+                for (size_t c = 0; c < ncols; ++c) {
+                    CopyHostSlabToVector(slabs[c], local_off, batch, chunk.data[c]);
+                }
+                chunk.SetCardinality(static_cast<idx_t>(batch));
+                dst.Append(append_state, chunk);
+            }
         }
         return;
     }
 
-    for (uint64_t offset = 0ULL; offset < src.row_count; offset += batch_cap) {
+    const uint64_t slab_cap = batch_cap * 64ULL;
+    std::vector<TcrHostColumnSlab> slabs(ncols);
+    for (uint64_t slab_off = 0ULL; slab_off < src.row_count; slab_off += slab_cap) {
         CheckQueryCancelled(ctx);
-        const uint64_t batch = std::min<uint64_t>(batch_cap, src.row_count - offset);
-        chunk.Reset();
+        const uint64_t slab_rows = std::min<uint64_t>(slab_cap, src.row_count - slab_off);
         for (size_t c = 0; c < ncols; ++c) {
-            DownloadTcrColumnToVector(src.columns[c], offset, batch, device_id, chunk.data[c]);
+            DownloadTcrColumnSlabToHost(src.columns[c], slab_off, slab_rows, device_id, slabs[c]);
         }
-        chunk.SetCardinality(static_cast<idx_t>(batch));
-        dst.Append(append_state, chunk);
+        for (uint64_t local_off = 0ULL; local_off < slab_rows; local_off += batch_cap) {
+            const uint64_t batch = std::min<uint64_t>(batch_cap, slab_rows - local_off);
+            chunk.Reset();
+            for (size_t c = 0; c < ncols; ++c) {
+                CopyHostSlabToVector(slabs[c], local_off, batch, chunk.data[c]);
+            }
+            chunk.SetCardinality(static_cast<idx_t>(batch));
+            dst.Append(append_state, chunk);
+        }
     }
 }
 
