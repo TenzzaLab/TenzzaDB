@@ -43,6 +43,9 @@ public:
     TcrDeviceBuffer Share() const;
     bool IsUnique() const { return !block_ || block_.use_count() == 1; }
 
+    // Adopts ownership of a raw pointer allocated via tqex_tcr_device_alloc_v1 (O(1) zero-copy).
+    static TcrDeviceBuffer Adopt(void *raw_ptr, uint64_t bytes, int32_t device_id);
+
     void Allocate(uint64_t bytes, int32_t device_id);
     void Reset();
 
@@ -124,6 +127,15 @@ struct TcrDeviceTable {
 
     bool FindColumnByBinding(const ColumnBinding &binding, idx_t &out_idx) const;
     TqexTcrTableDesc BuildTableDesc(std::vector<TqexTcrColumnView> &views_out) const;
+};
+
+// Raised when a single flat VARCHAR column materialization exceeds 32-bit offset capacity
+// (0xF0000000 bytes). Inherits from NotImplementedException so uncaught paths fail closed
+// cleanly under `tqex_required=true`, while chunked GPU operators can catch and morsel-split.
+class TcrFlatVarcharOverflowException : public NotImplementedException {
+public:
+    explicit TcrFlatVarcharOverflowException(const std::string &msg)
+        : NotImplementedException(msg) {}
 };
 
 // Throws on non-OK status from TCR primitives C ABI.

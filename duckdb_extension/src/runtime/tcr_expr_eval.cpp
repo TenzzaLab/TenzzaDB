@@ -7,6 +7,7 @@
 
 #include "runtime/tcr_expr_eval.hpp"
 #include "runtime/tcr_expr_eval_ext.hpp"
+#include "runtime/tcr_chunked_varchar_ops.hpp"
 
 #include "planner/fragment_tpch_ops.hpp"
 
@@ -590,17 +591,22 @@ TcrDeviceColumn EvaluateStringOpOnGpu(TcrExecRuntimeState &state, const LoweredS
                     state.device_id);
             }
         }
-        if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL && out_dtype == TQEX_TCR_VARCHAR &&
-            attempt < 3) {
-            uint64_t next_cap = std::max<uint64_t>(dst_view.byte_count, varchar_cap * 2ULL);
+        if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL && out_dtype == TQEX_TCR_VARCHAR) {
             const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;
-            if (next_cap > kMaxFlatVarcharCap && dst_view.byte_count <= kMaxFlatVarcharCap) {
-                next_cap = (dst_view.byte_count > varchar_cap) ? dst_view.byte_count
-                                                               : kMaxFlatVarcharCap;
+            if (dst_view.byte_count > kMaxFlatVarcharCap) {
+                throw TcrFlatVarcharOverflowException(
+                    "NATIVE_PLAN_UNAVAILABLE: string_eval: materialized flat VARCHAR output exceeds 32-bit offset limit");
             }
-            if (next_cap > varchar_cap) {
-                varchar_cap = next_cap;
-                continue;
+            if (attempt < 3) {
+                uint64_t next_cap = std::max<uint64_t>(dst_view.byte_count, varchar_cap * 2ULL);
+                if (next_cap > kMaxFlatVarcharCap) {
+                    next_cap = (dst_view.byte_count > varchar_cap) ? dst_view.byte_count
+                                                                   : kMaxFlatVarcharCap;
+                }
+                if (next_cap > varchar_cap) {
+                    varchar_cap = next_cap;
+                    continue;
+                }
             }
         }
         if (rc != TQEX_STRING_OK) {
@@ -696,17 +702,22 @@ bool TryEvaluateExtendedStringOpOnGpu(TcrExecRuntimeState &state, int32_t op_cod
         if (rc == TQEX_STRING_ERR_UNSUPPORTED_OP) {
             return false;
         }
-        if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL && out_dtype == TQEX_TCR_VARCHAR &&
-            attempt < 3) {
-            uint64_t next_cap = std::max<uint64_t>(dst_view.byte_count, varchar_cap * 2ULL);
+        if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL && out_dtype == TQEX_TCR_VARCHAR) {
             const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;
-            if (next_cap > kMaxFlatVarcharCap && dst_view.byte_count <= kMaxFlatVarcharCap) {
-                next_cap = (dst_view.byte_count > varchar_cap) ? dst_view.byte_count
-                                                               : kMaxFlatVarcharCap;
+            if (dst_view.byte_count > kMaxFlatVarcharCap) {
+                throw TcrFlatVarcharOverflowException(
+                    "NATIVE_PLAN_UNAVAILABLE: string_eval: materialized flat VARCHAR output exceeds 32-bit offset limit");
             }
-            if (next_cap > varchar_cap) {
-                varchar_cap = next_cap;
-                continue;
+            if (attempt < 3) {
+                uint64_t next_cap = std::max<uint64_t>(dst_view.byte_count, varchar_cap * 2ULL);
+                if (next_cap > kMaxFlatVarcharCap) {
+                    next_cap = (dst_view.byte_count > varchar_cap) ? dst_view.byte_count
+                                                                   : kMaxFlatVarcharCap;
+                }
+                if (next_cap > varchar_cap) {
+                    varchar_cap = next_cap;
+                    continue;
+                }
             }
         }
         if (rc != TQEX_STRING_OK) {
@@ -3285,12 +3296,23 @@ TcrDeviceColumn EvaluateExprOnGpu(TcrExecRuntimeState &state, const TcrDeviceTab
         }
     }
 
-    TcrDeviceColumn fast_res;
-    if (TryEvalViaExprProgramLowerer(state, input, expr, site, fast_res)) {
-        return fast_res;
+    TcrDeviceColumn chunked_res;
+    if (TryEvalChunkedFixedExprOnGpu(state, input, expr, site, chunked_res)) {
+        return chunked_res;
     }
 
-    return EvaluateExprRecursiveOnGpu(state, input, expr, site);
+    try {
+        TcrDeviceColumn fast_res;
+        if (TryEvalViaExprProgramLowerer(state, input, expr, site, fast_res)) {
+            return fast_res;
+        }
+        return EvaluateExprRecursiveOnGpu(state, input, expr, site);
+    } catch (const TcrFlatVarcharOverflowException &) {
+        if (TryEvalChunkedFixedExprOnGpuFallback(state, input, expr, site, chunked_res)) {
+            return chunked_res;
+        }
+        throw;
+    }
 }
 
 TcrDeviceColumn EvaluateConjunctionOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,

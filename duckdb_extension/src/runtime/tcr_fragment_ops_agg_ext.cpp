@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Zero-LibTorch GPU execution for extended aggregates (ops 12..22),
+// Zero-LibTorch GPU execution for extended aggregates (ops 12..25, including CORR/COVAR_POP/COVAR_SAMP),
 // mixed standard + extended aggregates, universal per-aggregate FILTER (WHERE ...),
 // GROUPING SETS / ROLLUP / CUBE + GROUPING(...) bitmask materialization, and
 // reusable multi-table GPU concatenation.
@@ -702,6 +702,7 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
                     item.ext_spec.quantile_desc = lowered_spec.quantile_desc ? 1u : 0u;
 
                     bool need_dec_f64_cast = false;
+                    bool need_ord_dec_f64_cast = false;
                     bool need_date_to_ts_cast = false;
                     bool cast_val_to_return = false;
 
@@ -828,9 +829,34 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
                                 ba.return_type.ToString());
                         }
                         break;
+                    case TQEX_GAGG_OP_CORR:
+                    case TQEX_GAGG_OP_COVAR_POP:
+                    case TQEX_GAGG_OP_COVAR_SAMP:
+                        item.has_value_col = true;
+                        item.has_order_col = true;
+                        if (ba.children.size() != 2u) {
+                            throw NotImplementedException(
+                                "CORR/COVAR_POP/COVAR_SAMP requires exactly 2 arguments");
+                        }
+                        item.kernel_out_type = LogicalType::DOUBLE;
+                        item.kernel_out_dtype = TQEX_TCR_F64;
+                        if (ba.children[0] &&
+                            ba.children[0]->return_type.id() == LogicalTypeId::DECIMAL) {
+                            need_dec_f64_cast = true;
+                        }
+                        if (ba.children[1] &&
+                            ba.children[1]->return_type.id() == LogicalTypeId::DECIMAL) {
+                            need_ord_dec_f64_cast = true;
+                        }
+                        break;
                     default:
                         throw NotImplementedException("Unsupported aggregate op kind");
                     }
+
+                    const bool is_bivariate_op =
+                        (item.agg_op == TQEX_GAGG_OP_CORR ||
+                         item.agg_op == TQEX_GAGG_OP_COVAR_POP ||
+                         item.agg_op == TQEX_GAGG_OP_COVAR_SAMP);
 
                     if (item.has_value_col) {
                         if (ba.children.empty() || !ba.children[0]) {
@@ -838,7 +864,9 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
                         }
                         TcrDeviceColumn val_col = EvaluateExprOnGpu(
                             state, input, *ba.children[0], ExprLoweringSite::AGG_INPUT);
-                        if (need_dec_f64_cast) {
+                        if (need_dec_f64_cast ||
+                            (is_bivariate_op &&
+                             val_col.logical_type.id() == LogicalTypeId::DECIMAL)) {
                             val_col = CastColumnOnGpu(state, val_col, LogicalType::DOUBLE);
                         } else if (need_date_to_ts_cast) {
                             val_col = CastColumnOnGpu(state, val_col, LogicalType::TIMESTAMP);
@@ -857,11 +885,16 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
 
                     if (item.has_order_col) {
                         if (ba.children.size() < 2u || !ba.children[1]) {
-                            throw InternalException("ARG_MIN/ARG_MAX missing order child");
+                            throw InternalException("Binary aggregate missing second child");
                         }
                         CheckNonBinaryCollationOrThrow(*ba.children[1]);
                         TcrDeviceColumn ord_col = EvaluateExprOnGpu(
                             state, input, *ba.children[1], ExprLoweringSite::AGG_INPUT);
+                        if (need_ord_dec_f64_cast ||
+                            (is_bivariate_op &&
+                             ord_col.logical_type.id() == LogicalTypeId::DECIMAL)) {
+                            ord_col = CastColumnOnGpu(state, ord_col, LogicalType::DOUBLE);
+                        }
                         item.ext_spec.order_col_idx =
                             static_cast<uint32_t>(work_table.columns.size());
                         work_table.columns.push_back(std::move(ord_col));

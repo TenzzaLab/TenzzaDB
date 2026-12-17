@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Extended planner admission & pattern recognition for unified GPU FragmentPushdown:
 //   - Extended aggregates (ARG_MIN/ARG_MAX, BOOL_AND/BOOL_OR, BIT_AND/BIT_OR/BIT_XOR,
-//     SUM/AVG(DISTINCT), scalar QUANTILE_CONT/QUANTILE_DISC/MEDIAN; fail-closed list quantile)
+//     SUM/AVG(DISTINCT), scalar QUANTILE_CONT/QUANTILE_DISC/MEDIAN, CORR/COVAR_POP/COVAR_SAMP;
+//     fail-closed list quantile)
 //   - GROUPING SETS / ROLLUP / CUBE and GROUPING(...) bitmask computation
 //   - Universal per-aggregate FILTER (WHERE ...) GPU expression validation & lowering
 //   - Post-optimizer scalar-subquery RHS recognition (error-guarded first+count_star &
@@ -148,6 +149,27 @@ bool IsSupportedBitwiseAggIntegralType(const LogicalType &type) {
     case LogicalTypeId::USMALLINT:
     case LogicalTypeId::UINTEGER:
     case LogicalTypeId::UBIGINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsSupportedBivariateAggNumericType(const LogicalType &type) {
+    switch (type.id()) {
+    case LogicalTypeId::BOOLEAN:
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::INTEGER:
+    case LogicalTypeId::BIGINT:
+    case LogicalTypeId::HUGEINT:
+    case LogicalTypeId::UTINYINT:
+    case LogicalTypeId::USMALLINT:
+    case LogicalTypeId::UINTEGER:
+    case LogicalTypeId::UBIGINT:
+    case LogicalTypeId::FLOAT:
+    case LogicalTypeId::DOUBLE:
+    case LogicalTypeId::DECIMAL:
         return true;
     default:
         return false;
@@ -660,6 +682,40 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             out_item.agg_op = TQEX_GAGG_OP_STDDEV_SAMP;
         } else {
             out_item.agg_op = TQEX_GAGG_OP_STDDEV_POP;
+        }
+        out_item.supported = true;
+        return true;
+    }
+
+    // 6b. Bivariate correlation / covariance: CORR(y, x), COVAR_POP(y, x), COVAR_SAMP(y, x)
+    if (lname == "corr" || lname == "covar_pop" || lname == "covar_samp") {
+        if (is_distinct) {
+            out_item.fail_reason = "DISTINCT " + lname + " is unsupported on GPU";
+            return false;
+        }
+        if (agg_expr.children.size() != 2u) {
+            out_item.fail_reason = lname + " requires exactly 2 arguments";
+            return false;
+        }
+        if (!IsSupportedBivariateAggNumericType(agg_expr.children[0]->return_type) ||
+            !IsSupportedBivariateAggNumericType(agg_expr.children[1]->return_type) ||
+            (agg_expr.return_type.id() != LogicalTypeId::DOUBLE &&
+             agg_expr.return_type.id() != LogicalTypeId::FLOAT)) {
+            out_item.fail_reason = lname + " requires numeric arguments and floating-point output";
+            return false;
+        }
+        if (lname == "corr") {
+            out_item.agg_op = TQEX_GAGG_OP_CORR;
+        } else if (lname == "covar_pop") {
+            out_item.agg_op = TQEX_GAGG_OP_COVAR_POP;
+        } else {
+            out_item.agg_op = TQEX_GAGG_OP_COVAR_SAMP;
+        }
+        out_item.is_extended_op = true;
+        out_item.has_order_arg = true;
+        uint32_t order_idx = std::numeric_limits<uint32_t>::max();
+        if (ExtractDirectColIndex(*agg_expr.children[1], order_idx)) {
+            out_item.ext_spec.order_col_idx = order_idx;
         }
         out_item.supported = true;
         return true;

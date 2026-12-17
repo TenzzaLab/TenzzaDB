@@ -79,43 +79,73 @@ private:
     ScopedRawTcrViewGuard &operator=(const ScopedRawTcrViewGuard &);
 };
 
-// Copies a self-allocated native `TqexTcrColumnView` into a ref-counted `TcrDeviceColumn`
-// purely on GPU using identity gather (`MakeArangeI32OnGpu` + `tqex_tcr_gather_v1`).
-TcrDeviceColumn AdoptRawViewToOwnedColumnOnGpu(const TqexTcrColumnView &raw_view,
+// Zero-copy adoption of a self-allocated native `TqexTcrColumnView` into a ref-counted
+// `TcrDeviceColumn` in O(1) without allocating a duplicate copy or launching a gather kernel.
+TcrDeviceColumn AdoptRawViewToOwnedColumnOnGpu(ScopedRawTcrViewGuard &raw_guard,
                                                const LogicalType &out_ltype,
                                                TqexTcrDType out_dtype, int32_t device_id) {
+    TqexTcrColumnView &raw_view = raw_guard.view;
     const uint64_t rows = raw_view.row_count;
     if (rows == 0ULL) {
         return AllocateDeviceColumn(out_ltype, out_dtype, 0ULL, 0ULL, true, device_id);
     }
-    if (rows > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
-        throw OutOfRangeException("Extended GPU string output exceeds 32-bit row gather capacity");
-    }
 
-    const uint64_t vcap =
-        (out_dtype == TQEX_TCR_VARCHAR) ? std::max<uint64_t>(16ULL, raw_view.byte_count) : 0ULL;
-    const bool has_valid = (raw_view.has_nulls != 0u && raw_view.valid_bits != nullptr);
-    TcrDeviceColumn dst =
-        AllocateDeviceColumn(out_ltype, out_dtype, rows, vcap, has_valid, device_id);
-
-    TqexTcrColumnView src_v = raw_view;
-    src_v.row_count = rows;
-    src_v.dtype = static_cast<int32_t>(out_dtype);
-    src_v.storage_kind = TQEX_TCR_STORAGE_FLAT;
-    if (out_dtype == TQEX_TCR_VARCHAR && src_v.byte_count == 0ULL && src_v.data == nullptr) {
-        src_v.data = dst.data.Data();
-    }
-
-    TcrDeviceBuffer d_arange = MakeArangeI32OnGpu(0LL, rows, device_id);
-    TqexTcrColumnView dst_v = dst.MakeMutableView();
-    const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
-    CheckTcrStatus(papi.gather(&src_v, d_arange.As<int32_t>(), rows, 0u, &dst_v, device_id),
-                   "AdoptRawViewToOwnedColumnOnGpu:gather");
+    TcrDeviceColumn dst;
+    dst.logical_type = out_ltype;
+    dst.dtype = out_dtype;
     dst.row_count = rows;
-    dst.byte_count = (out_dtype == TQEX_TCR_VARCHAR) ? dst_v.byte_count : 0ULL;
-    dst.has_nulls = (dst_v.has_nulls != 0u);
+    dst.byte_count = (out_dtype == TQEX_TCR_VARCHAR) ? raw_view.byte_count : 0ULL;
+    dst.has_nulls = (raw_view.has_nulls != 0u && raw_view.valid_bits != nullptr);
+    dst.device_id = device_id;
+    dst.storage_kind = TQEX_TCR_STORAGE_FLAT;
+
+    void *p_data = raw_view.data;
+    void *p_offsets = raw_view.offsets;
+    void *p_lengths = raw_view.lengths;
+    void *p_valid = raw_view.valid_bits;
+    raw_view.data = nullptr;
+    raw_view.offsets = nullptr;
+    raw_view.lengths = nullptr;
+    raw_view.valid_bits = nullptr;
+
     if (out_dtype == TQEX_TCR_VARCHAR) {
-        EnsureVarcharLengthsOnGpu(dst, device_id);
+        const uint64_t data_bytes = (raw_view.byte_count > 0ULL) ? raw_view.byte_count : 16ULL;
+        if (p_data != nullptr) {
+            dst.data = TcrDeviceBuffer::Adopt(p_data, data_bytes, device_id);
+        } else {
+            dst.data.Allocate(16ULL, device_id);
+        }
+        if (p_offsets != nullptr) {
+            dst.offsets =
+                TcrDeviceBuffer::Adopt(p_offsets, (rows + 1ULL) * sizeof(uint32_t), device_id);
+        }
+        if (p_lengths != nullptr) {
+            dst.lengths = TcrDeviceBuffer::Adopt(p_lengths, rows * sizeof(uint32_t), device_id);
+        } else {
+            EnsureVarcharLengthsOnGpu(dst, device_id);
+        }
+    } else {
+        const uint64_t elem_bytes = TcrDTypeElementBytes(out_dtype);
+        if (p_data != nullptr) {
+            dst.data = TcrDeviceBuffer::Adopt(p_data, rows * elem_bytes, device_id);
+        } else {
+            dst.data.Allocate(rows * elem_bytes, device_id);
+        }
+        if (p_offsets != nullptr) {
+            (void)TcrDeviceBuffer::Adopt(p_offsets, 0ULL, device_id);
+        }
+        if (p_lengths != nullptr) {
+            (void)TcrDeviceBuffer::Adopt(p_lengths, 0ULL, device_id);
+        }
+    }
+
+    if (p_valid != nullptr) {
+        if (dst.has_nulls) {
+            dst.valid_bits = TcrDeviceBuffer::Adopt(
+                p_valid, BitmaskWordCount(rows) * sizeof(uint64_t), device_id);
+        } else {
+            (void)TcrDeviceBuffer::Adopt(p_valid, 0ULL, device_id);
+        }
     }
     return dst;
 }
@@ -253,10 +283,14 @@ bool EvalStringConcatBatchOnGpu(TcrExecRuntimeState &state, const StringExprEngi
         return HandleExtendedOpUnsupportedOrThrow(state, "concat",
                                              "unsupported GPU string concatenation inputs");
     }
+    if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL) {
+        throw TcrFlatVarcharOverflowException(
+            "NATIVE_PLAN_UNAVAILABLE: tqex_string_concat_v1: materialized flat VARCHAR output exceeds 32-bit offset limit");
+    }
     if (rc != TQEX_STRING_OK) {
         MapStringEngineStatusToDuckDBException(rc, "tqex_string_concat_v1");
     }
-    out_col = AdoptRawViewToOwnedColumnOnGpu(raw_guard.view, out_ltype, TQEX_TCR_VARCHAR,
+    out_col = AdoptRawViewToOwnedColumnOnGpu(raw_guard, out_ltype, TQEX_TCR_VARCHAR,
                                              state.device_id);
     state.RecordVariant("str.concat", "string_concat");
     state.RecordKernelLaunch(1ULL);
@@ -680,8 +714,10 @@ bool TryEvalExtendedStringTransformOnGpu(TcrExecRuntimeState &state, int32_t op_
         if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL) {
             const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;
             if (dst_view.byte_count > kMaxFlatVarcharCap) {
-                return HandleExtendedOpUnsupportedOrThrow(
-                    state, op_name, "materialized flat VARCHAR output exceeds 32-bit offset limit");
+                throw TcrFlatVarcharOverflowException(
+                    std::string("NATIVE_PLAN_UNAVAILABLE: ") +
+                    (op_name != nullptr ? op_name : "string_op") +
+                    ": materialized flat VARCHAR output exceeds 32-bit offset limit");
             }
             if (attempt < 3) {
             uint64_t next_cap = std::max<uint64_t>(dst_view.byte_count, varchar_cap * 2ULL);
@@ -1230,10 +1266,14 @@ bool TryEvalStringReplaceOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable 
         return HandleExtendedOpUnsupportedOrThrow(state, "replace",
                                              "unsupported GPU REPLACE operation");
     }
+    if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL) {
+        throw TcrFlatVarcharOverflowException(
+            "NATIVE_PLAN_UNAVAILABLE: tqex_string_replace_split_v1:replace: materialized flat VARCHAR output exceeds 32-bit offset limit");
+    }
     if (rc != TQEX_STRING_OK) {
         MapStringEngineStatusToDuckDBException(rc, "tqex_string_replace_split_v1:replace");
     }
-    out_col = AdoptRawViewToOwnedColumnOnGpu(raw_guard.view, fn.return_type, TQEX_TCR_VARCHAR,
+    out_col = AdoptRawViewToOwnedColumnOnGpu(raw_guard, fn.return_type, TQEX_TCR_VARCHAR,
                                              state.device_id);
     state.RecordVariant("str.replace", "string_replace");
     state.RecordKernelLaunch(1ULL);
@@ -1319,7 +1359,7 @@ bool EvalSplitPartCoreOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &in
             const int32_t rc = api.string_case_when(&cv, &tv, 1u, nullptr, src.row_count,
                                                     &raw_guard.view, state.device_id);
             if (rc == TQEX_STRING_OK) {
-                out_col = AdoptRawViewToOwnedColumnOnGpu(raw_guard.view, out_ltype,
+                out_col = AdoptRawViewToOwnedColumnOnGpu(raw_guard, out_ltype,
                                                          TQEX_TCR_VARCHAR, state.device_id);
                 state.RecordVariant("str.split_part", "string_split_part");
                 state.RecordKernelLaunch(1ULL);
@@ -1347,10 +1387,14 @@ bool EvalSplitPartCoreOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &in
         return HandleExtendedOpUnsupportedOrThrow(state, "split_part",
                                              "unsupported GPU SPLIT_PART operation");
     }
+    if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL) {
+        throw TcrFlatVarcharOverflowException(
+            "NATIVE_PLAN_UNAVAILABLE: tqex_string_replace_split_v1:split_part: materialized flat VARCHAR output exceeds 32-bit offset limit");
+    }
     if (rc != TQEX_STRING_OK) {
         MapStringEngineStatusToDuckDBException(rc, "tqex_string_replace_split_v1:split_part");
     }
-    TcrDeviceColumn res = AdoptRawViewToOwnedColumnOnGpu(raw_guard.view, out_ltype,
+    TcrDeviceColumn res = AdoptRawViewToOwnedColumnOnGpu(raw_guard, out_ltype,
                                                          TQEX_TCR_VARCHAR, state.device_id);
     state.RecordVariant("str.split_part", "string_split_part");
     state.RecordKernelLaunch(1ULL);
@@ -1527,12 +1571,16 @@ bool TryEvalStringRegexpOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &
             state, lname.c_str(),
             "regex pattern, options, or capture group outside native GPU NFA/PikeVM subset");
     }
+    if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL) {
+        throw TcrFlatVarcharOverflowException(
+            "NATIVE_PLAN_UNAVAILABLE: tqex_string_regexp_v1: materialized flat VARCHAR output exceeds 32-bit offset limit");
+    }
     if (rc != TQEX_STRING_OK) {
         MapStringEngineStatusToDuckDBException(rc, "tqex_string_regexp_v1");
     }
 
     out_col =
-        AdoptRawViewToOwnedColumnOnGpu(raw_guard.view, fn.return_type, out_dtype, state.device_id);
+        AdoptRawViewToOwnedColumnOnGpu(raw_guard, fn.return_type, out_dtype, state.device_id);
     state.RecordVariant("str.regexp", "string_regexp");
     state.RecordKernelLaunch(1ULL);
     return true;
@@ -1647,10 +1695,14 @@ bool TryEvalVarcharCaseWhenOnGpu(TcrExecRuntimeState &state, const TcrDeviceTabl
             return HandleExtendedOpUnsupportedOrThrow(state, "case_when_varchar",
                                                  "unsupported GPU VARCHAR CASE WHEN");
         }
-        if (rc != TQEX_STRING_OK) {
+        if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL) {
+            throw TcrFlatVarcharOverflowException(
+                "NATIVE_PLAN_UNAVAILABLE: tqex_string_case_when_v1: materialized flat VARCHAR output exceeds 32-bit offset limit");
+        }
+            if (rc != TQEX_STRING_OK) {
             MapStringEngineStatusToDuckDBException(rc, "tqex_string_case_when_v1");
         }
-        running_else = AdoptRawViewToOwnedColumnOnGpu(raw_guard.view, ce.return_type,
+        running_else = AdoptRawViewToOwnedColumnOnGpu(raw_guard, ce.return_type,
                                                       TQEX_TCR_VARCHAR, state.device_id);
         have_running_else = true;
         state.RecordVariant("str.case_when", "string_case_when");

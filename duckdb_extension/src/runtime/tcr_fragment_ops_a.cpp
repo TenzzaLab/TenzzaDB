@@ -10,6 +10,7 @@
 #include "runtime/tcr_column_bridge.hpp"
 #include "runtime/tcr_expr_eval.hpp"
 #include "runtime/tcr_fragment_executor.hpp"
+#include "runtime/tcr_chunked_varchar_ops.hpp"
 #include "runtime/tcr_fragment_ops_agg_ext.hpp"
 #include "runtime/tcr_fragment_ops_join_sip.hpp"
 #include "runtime/tcr_fragment_ops_scan_limit.hpp"
@@ -5866,12 +5867,15 @@ bool TryExecuteStoreScanOrFilter(TcrExecRuntimeState &state, const TcrExecNode &
     }
     const bool has_lazy_mask_source =
         !direct_bitmask.Empty() ||
-        (pred_col.row_count == src.total_rows && pred_col.dtype == TQEX_TCR_BOOL);
+        (pred_col.row_count == src.total_rows && pred_col.dtype == TQEX_TCR_BOOL) ||
+        (!d_surv_ids.Empty() && surviving > 0ULL);
     const bool has_direct_row_ids = !d_surv_ids.Empty();
     const uint64_t varchar_lazy_min =
         has_direct_row_ids ? kMaxDirectRowIdsCompactVarcharRows : kLazyVarcharBitmaskMinRows;
+    const bool allow_rowid_lazy =
+        (!any_rowid_out) || (any_varchar_out && surviving > varchar_lazy_min);
     const bool keep_lazy_bitmask =
-        has_sel && !any_rowid_out && !prefer_selective_cold_out && surviving > 0ULL &&
+        has_sel && allow_rowid_lazy && !prefer_selective_cold_out && surviving > 0ULL &&
         has_lazy_mask_source &&
         ((src.total_rows > 4096ULL && surviving > src.total_rows / 4ULL) ||
          (allow_lazy_varchar_mask && any_varchar_out && surviving > varchar_lazy_min));
@@ -5992,7 +5996,8 @@ bool TryExecuteStoreScanOrFilter(TcrExecRuntimeState &state, const TcrExecNode &
 // Forward declarations for fused Top-N / Limit / Aggregate helpers within ops_a.
 TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExecNode &node,
                                         const GroupedAggExecOptions *override_opts,
-                                        CapturedAggWorkTable *captured_work_out = nullptr);
+                                        CapturedAggWorkTable *captured_work_out = nullptr,
+                                        TcrDeviceTable *precomputed_input_or_null = nullptr);
 TcrDeviceTable ExecuteSortOrTopNOnTable(TcrExecRuntimeState &state, const TcrExecNode &node,
                                         TcrDeviceTable input);
 
@@ -7233,8 +7238,7 @@ TcrDeviceTable ExecuteProjectionNodeWithInput(TcrExecRuntimeState &state, const 
                     if (cls == ExpressionClass::BOUND_FUNCTION) {
                         const auto &fn = cur.Cast<BoundFunctionExpression>();
                         const std::string ln = StringUtil::Lower(fn.function.name);
-                        if (ln == "error" || ln == "lower" || ln == "lcase" || ln == "upper" ||
-                            ln == "ucase") {
+                        if (ln == "error") {
                             return true;
                         }
                         for (size_t k = 0u; k < fn.children.size(); ++k) {
@@ -7332,7 +7336,7 @@ TcrDeviceTable ExecuteProjectionNodeWithInput(TcrExecRuntimeState &state, const 
             }
             if (have_surv) {
                 if (has_computed_varchar) {
-                    if (surv * 4ULL < input.row_count) {
+                    if (surv <= 16777216ULL && surv * 4ULL < input.row_count) {
                         need_compact = true;
                     }
                 } else if (has_computed_fixed) {
@@ -16950,8 +16954,9 @@ bool TryPrepareNarrowedExtractProjAggInput(TcrExecRuntimeState &state, const Tcr
 
 TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExecNode &node,
                                         const GroupedAggExecOptions *override_opts,
-                                        CapturedAggWorkTable *captured_work_out) {
-    if (node.has_extended_aggs || node.has_grouping_sets) {
+                                        CapturedAggWorkTable *captured_work_out,
+                                        TcrDeviceTable *precomputed_input_or_null) {
+    if (precomputed_input_or_null == nullptr && (node.has_extended_aggs || node.has_grouping_sets)) {
         TcrDeviceTable ext_out;
         if (TryExecuteExtendedOrGroupingSetsAggregate(state, node, ext_out)) {
             if (captured_work_out != nullptr) {
@@ -16960,7 +16965,7 @@ TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExe
             return ext_out;
         }
     }
-    if (override_opts == nullptr) {
+    if (precomputed_input_or_null == nullptr && override_opts == nullptr) {
         TcrDeviceTable meta_out;
         if (TryTzdbMetadataCountStar(state, node, meta_out)) {
             return meta_out;
@@ -16979,7 +16984,7 @@ TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExe
         }
     }
 
-    if (!node.is_two_stage_gpu_agg && node.groups.size() >= 2u) {
+    if (precomputed_input_or_null == nullptr && !node.is_two_stage_gpu_agg && node.groups.size() >= 2u) {
         TcrDeviceTable stripped_out;
         if (TryExecuteAggregateWithStrippedGroupKeys(state, node, override_opts, captured_work_out,
                                                      stripped_out)) {
@@ -16987,7 +16992,7 @@ TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExe
         }
     }
 
-    {
+    if (precomputed_input_or_null == nullptr) {
         TcrDeviceTable fused_e3_out;
         if (TryExecuteFusedExprAggregate(state, node, override_opts, captured_work_out,
                                          fused_e3_out)) {
@@ -16996,7 +17001,7 @@ TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExe
     }
 
 #ifdef TQEX_PACKED_VARCHAR_130
-    if (override_opts == nullptr) {
+    if (precomputed_input_or_null == nullptr && override_opts == nullptr) {
         TcrDeviceTable meta_out;
         if (TryStoreFilteredCountStar(state, node, meta_out)) {
             return meta_out;
@@ -17014,7 +17019,7 @@ TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExe
          override_opts->has_limit &&
          override_opts->order_by_agg_idx == std::numeric_limits<uint32_t>::max());
 #ifdef TQEX_PACKED_VARCHAR_130
-    if (!block_a3_for_a8 && node.groups.size() == 1u) {
+    if (precomputed_input_or_null == nullptr && !block_a3_for_a8 && node.groups.size() == 1u) {
         TcrDeviceTable s1_slice_out;
         if (TryExecuteZeroCopyLocalDictSliceGroupAgg(state, node, override_opts, s1_slice_out)) {
             if (captured_work_out != nullptr) {
@@ -17024,7 +17029,10 @@ TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExe
         }
     }
 #endif
-    if (!block_a3_for_a8 && AnalyzeLocalDictPreAggPlan(state, node, ld_plan)) {
+    if (precomputed_input_or_null != nullptr) {
+        input = std::move(*precomputed_input_or_null);
+        EnsureHostTableUploadedToGpu(state, input);
+    } else if (!block_a3_for_a8 && AnalyzeLocalDictPreAggPlan(state, node, ld_plan)) {
         TcrDeviceTable base_input = ExecuteTcrExecNode(state, *ld_plan.base_child);
         EnsureHostTableUploadedToGpu(state, base_input);
         if (base_input.row_count == 0ULL) {
@@ -17042,14 +17050,61 @@ TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExe
             }
             return preagg_out;
         }
-        // Ineligible at runtime (e.g. non-LocalDict segments or cardinality ratio above cap):
-        // finish replaying peeled PROJECTION layers on `base_input` with zero duplicate scan work.
-        input = std::move(base_input);
-        for (size_t p = ld_plan.below_projs.size(); p > 0u; --p) {
-            input = ExecuteProjectionNodeWithInput(state, *ld_plan.below_projs[p - 1u],
-                                                   std::move(input));
+        // Ineligible at runtime (e.g. FSST segments or cardinality ratio above cap):
+        // route large non-shrinking/overflowing VARCHAR transforms through bounded chunked agg
+        // on the already-computed `base_input` with zero duplicate scan work and zero evictions.
+        const bool ld_chunk_elig =
+            IsAggregateEligibleForChunkedVarchar(node, ld_plan.below_projs, false);
+        bool ld_any_vref = false;
+        for (size_t c = 0u; c < base_input.columns.size(); ++c) {
+            if (base_input.columns[c].dtype == TQEX_TCR_VARCHAR &&
+                base_input.columns[c].IsStoreRef()) {
+                ld_any_vref = true;
+                break;
+            }
         }
-        EnsureHostTableUploadedToGpu(state, input);
+        const uint64_t ld_eff_rows =
+            (base_input.has_filter_bitmask && base_input.has_filter_surviving_count &&
+             base_input.filter_surviving_count <= base_input.row_count)
+                ? base_input.filter_surviving_count
+                : base_input.row_count;
+        if (ld_chunk_elig && ld_any_vref && ld_eff_rows > 8388608ULL &&
+            IsAggregateEligibleForChunkedVarchar(node, ld_plan.below_projs, true)) {
+            if (override_opts != nullptr) {
+                throw TcrFlatVarcharOverflowException(
+                    "NATIVE_PLAN_UNAVAILABLE: chunked_varchar_agg: defer TopN-over-Agg fusion");
+            }
+            TcrDeviceTable chunked_out;
+            if (TryExecuteChunkedVarcharAggregateOnBase(state, node, ld_plan.below_projs,
+                                                        base_input, chunked_out)) {
+                if (captured_work_out != nullptr) {
+                    captured_work_out->valid = false;
+                }
+                return chunked_out;
+            }
+        }
+        try {
+            TcrDeviceTable stage = ld_chunk_elig ? ShareTcrTable(base_input) : std::move(base_input);
+            for (size_t p = ld_plan.below_projs.size(); p > 0u; --p) {
+                stage = ExecuteProjectionNodeWithInput(state, *ld_plan.below_projs[p - 1u],
+                                                       std::move(stage));
+            }
+            EnsureHostTableUploadedToGpu(state, stage);
+            input = std::move(stage);
+        } catch (const TcrFlatVarcharOverflowException &) {
+            if (!ld_chunk_elig || override_opts != nullptr) {
+                throw;
+            }
+            TcrDeviceTable chunked_out;
+            if (TryExecuteChunkedVarcharAggregateOnBase(state, node, ld_plan.below_projs,
+                                                        base_input, chunked_out)) {
+                if (captured_work_out != nullptr) {
+                    captured_work_out->valid = false;
+                }
+                return chunked_out;
+            }
+            throw;
+        }
     } else {
         bool prepared_special = false;
         bool empty_special = false;
@@ -17078,8 +17133,84 @@ TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExe
             }
             EnsureHostTableUploadedToGpu(state, input);
         } else {
-            input = ExecuteTcrExecNode(state, *node.children[0]);
-            EnsureHostTableUploadedToGpu(state, input);
+            // Peel 0..4 PROJECTION layers when a decomposable AGGREGATE involves a computed
+            // VARCHAR transform so huge (>3.75 GiB) flat VARCHAR pipelines run in bounded chunks
+            // with zero store evictions and zero 32-bit offset overflow.
+            std::vector<const TcrExecNode *> peeled_projs;
+            const TcrExecNode *base_child = node.children[0].get();
+            while (base_child != nullptr && base_child->kind == TcrExecNodeKind::PROJECTION &&
+                   peeled_projs.size() < 4u && base_child->children.size() == 1u &&
+                   base_child->children[0]) {
+                peeled_projs.push_back(base_child);
+                base_child = base_child->children[0].get();
+            }
+            const bool chunk_elig_any =
+                (base_child != nullptr) &&
+                IsAggregateEligibleForChunkedVarchar(node, peeled_projs, false);
+            if (chunk_elig_any) {
+                TcrDeviceTable base_tbl = ExecuteTcrExecNode(state, *base_child);
+                EnsureHostTableUploadedToGpu(state, base_tbl);
+                bool any_vref = false;
+                for (size_t c = 0u; c < base_tbl.columns.size(); ++c) {
+                    if (base_tbl.columns[c].dtype == TQEX_TCR_VARCHAR &&
+                        base_tbl.columns[c].IsStoreRef()) {
+                        any_vref = true;
+                        break;
+                    }
+                }
+                const uint64_t eff_rows =
+                    (base_tbl.has_filter_bitmask && base_tbl.has_filter_surviving_count &&
+                     base_tbl.filter_surviving_count <= base_tbl.row_count)
+                        ? base_tbl.filter_surviving_count
+                        : base_tbl.row_count;
+                const bool chunk_proactive =
+                    any_vref && eff_rows > 8388608ULL &&
+                    IsAggregateEligibleForChunkedVarchar(node, peeled_projs, true);
+                if (chunk_proactive) {
+                    if (override_opts != nullptr) {
+                        // Let TopN-over-Aggregate cleanly fall back to full chunked agg + SortV2.
+                        throw TcrFlatVarcharOverflowException(
+                            "NATIVE_PLAN_UNAVAILABLE: chunked_varchar_agg: defer TopN-over-Agg fusion");
+                    }
+                    TcrDeviceTable chunked_out;
+                    if (TryExecuteChunkedVarcharAggregateOnBase(state, node, peeled_projs,
+                                                                base_tbl, chunked_out)) {
+                        if (captured_work_out != nullptr) {
+                            captured_work_out->valid = false;
+                        }
+                        return chunked_out;
+                    }
+                }
+                try {
+                    TcrDeviceTable stage = ShareTcrTable(base_tbl);
+                    for (size_t p = peeled_projs.size(); p > 0u; --p) {
+                        stage = ExecuteProjectionNodeWithInput(state, *peeled_projs[p - 1u],
+                                                               std::move(stage));
+                    }
+                    EnsureHostTableUploadedToGpu(state, stage);
+                    if (override_opts == nullptr) {
+                        return ExecuteAggregateNodeImpl(state, node, nullptr, captured_work_out,
+                                                        &stage);
+                    }
+                    input = std::move(stage);
+                } catch (const TcrFlatVarcharOverflowException &) {
+                    if (override_opts != nullptr) {
+                        throw;
+                    }
+                    TcrDeviceTable chunked_out;
+                    if (TryExecuteChunkedVarcharAggregateOnBase(state, node, peeled_projs,
+                                                                base_tbl, chunked_out)) {
+                        if (captured_work_out != nullptr) {
+                            captured_work_out->valid = false;
+                        }
+                        return chunked_out;
+                    }
+                    throw;
+                }
+            } else {
+                input = ExecuteTcrExecNode(state, *node.children[0]);
+                EnsureHostTableUploadedToGpu(state, input);
+            }
         }
     }
 
@@ -17138,7 +17269,7 @@ TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExe
                 input.filter_surviving_count = surv;
                 have_surv = true;
             }
-            if (have_surv && surv * 4ULL < input.row_count) {
+            if (have_surv && surv <= 16777216ULL && surv * 4ULL < input.row_count) {
                 need_compact = true;
             }
         }
@@ -17848,6 +17979,16 @@ TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExe
 
 TcrDeviceTable ExecuteAggregateNode(TcrExecRuntimeState &state, const TcrExecNode &node) {
     return ExecuteAggregateNodeImpl(state, node, nullptr);
+}
+
+TcrDeviceTable ExecuteAggregateNodeOnTable(TcrExecRuntimeState &state, const TcrExecNode &node,
+                                           TcrDeviceTable input) {
+    return ExecuteAggregateNodeImpl(state, node, nullptr, nullptr, &input);
+}
+
+TcrDeviceTable ExecuteSortOrTopNNodeOnTable(TcrExecRuntimeState &state, const TcrExecNode &node,
+                                            TcrDeviceTable input) {
+    return ExecuteSortOrTopNOnTable(state, node, std::move(input));
 }
 
 TcrDeviceTable DeduplicateTableOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
@@ -20424,12 +20565,20 @@ TcrDeviceTable ExecuteSortOrTopNOnTable(TcrExecRuntimeState &state, const TcrExe
 TcrDeviceTable ExecuteSortOrTopNNode(TcrExecRuntimeState &state, const TcrExecNode &node) {
     if (node.kind == TcrExecNodeKind::TOP_N) {
         TcrDeviceTable fused_out;
-        if (TryExecuteTopNOverAggregate(state, node, fused_out)) {
-            return fused_out;
+        try {
+            if (TryExecuteTopNOverAggregate(state, node, fused_out)) {
+                return fused_out;
+            }
+        } catch (const TcrFlatVarcharOverflowException &) {
+            // Fall through cleanly to chunked aggregate execution followed by SortV2.
         }
 #ifdef TQEX_PACKED_VARCHAR_130
-        if (TryExecuteTopNOverStoreScan(state, node, fused_out)) {
-            return fused_out;
+        try {
+            if (TryExecuteTopNOverStoreScan(state, node, fused_out)) {
+                return fused_out;
+            }
+        } catch (const TcrFlatVarcharOverflowException &) {
+            // Fall through cleanly to chunked Top-N execution.
         }
 #endif
     }
@@ -20437,9 +20586,59 @@ TcrDeviceTable ExecuteSortOrTopNNode(TcrExecRuntimeState &state, const TcrExecNo
     bool has_fallback_child = false;
     {
         TcrDeviceTable fused_expr_out;
-        if (TryExecuteFusedExprSortTopN(state, node, fused_expr_out, &fallback_child,
-                                        &has_fallback_child)) {
-            return fused_expr_out;
+        try {
+            if (TryExecuteFusedExprSortTopN(state, node, fused_expr_out, &fallback_child,
+                                            &has_fallback_child)) {
+                return fused_expr_out;
+            }
+        } catch (const TcrFlatVarcharOverflowException &) {
+            has_fallback_child = false;
+        }
+    }
+    if (node.kind == TcrExecNodeKind::TOP_N && !has_fallback_child && !node.children.empty() &&
+        node.children[0]) {
+        std::vector<const TcrExecNode *> peeled_projs;
+        const TcrExecNode *base_child = node.children[0].get();
+        while (base_child != nullptr && base_child->kind == TcrExecNodeKind::PROJECTION &&
+               peeled_projs.size() < 4u && base_child->children.size() == 1u &&
+               base_child->children[0]) {
+            peeled_projs.push_back(base_child);
+            base_child = base_child->children[0].get();
+        }
+        bool has_vxform = false;
+        for (size_t p = 0u; !has_vxform && p < peeled_projs.size(); ++p) {
+            for (size_t i = 0u; i < peeled_projs[p]->expressions.size(); ++i) {
+                if (peeled_projs[p]->expressions[i] &&
+                    ExprHasComputedVarcharTransform(*peeled_projs[p]->expressions[i], false)) {
+                    has_vxform = true;
+                    break;
+                }
+            }
+        }
+        for (size_t i = 0u; !has_vxform && i < node.orders.size(); ++i) {
+            if (node.orders[i].expression &&
+                ExprHasComputedVarcharTransform(*node.orders[i].expression, false)) {
+                has_vxform = true;
+            }
+        }
+        if (has_vxform && base_child != nullptr) {
+            TcrDeviceTable base_tbl = ExecuteTcrExecNode(state, *base_child);
+            EnsureHostTableUploadedToGpu(state, base_tbl);
+            try {
+                TcrDeviceTable stage = ShareTcrTable(base_tbl);
+                for (size_t p = peeled_projs.size(); p > 0u; --p) {
+                    stage = ExecuteProjectionNodeWithInput(state, *peeled_projs[p - 1u],
+                                                           std::move(stage));
+                }
+                return ExecuteSortOrTopNOnTable(state, node, std::move(stage));
+            } catch (const TcrFlatVarcharOverflowException &) {
+                TcrDeviceTable chunked_out;
+                if (TryExecuteChunkedVarcharTopNOnBase(state, node, peeled_projs, base_tbl,
+                                                       chunked_out)) {
+                    return chunked_out;
+                }
+                throw;
+            }
         }
     }
     TcrDeviceTable input = has_fallback_child

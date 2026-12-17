@@ -868,3 +868,116 @@ def test_multi_branch_varchar_case_when(w2_env):
         ORDER BY id
         """,
     )
+
+
+# =============================================================================
+# 12. Inline FSST Composed String Ops & Unicode Case-Conversion Parity
+# =============================================================================
+
+
+def test_fsst_inline_composed_strings_and_unicode_case_agg(w2_env, tmp_path):
+    """Verifies inline FSST streaming in extended string ops (REPLACE, SPLIT_PART,
+    CONCAT/CONCAT_WS, REGEXP, CASE WHEN) composed with full-Unicode LOWER/UPPER/TRIM
+    over an FSST-compressed .tzdb table under tqex_required=true."""
+    import duckdb
+    import tqex
+
+    ref_path = tmp_path / "fsst_ref.db"
+    shell_path = tmp_path / "fsst_comp.db"
+    tz_path = tmp_path / "fsst_comp.tzdb"
+    setup = duckdb.connect(str(ref_path), config={"threads": "4"})
+    setup.execute(
+        """
+        CREATE TABLE fsst_t AS
+        SELECT
+            i::BIGINT AS id,
+            (i % 7)::INT AS grp,
+            CASE (i % 6)
+                WHEN 0 THEN 'https://example.org/straße/Path/' || CAST(i % 97 AS VARCHAR)
+                WHEN 1 THEN 'http://www.İstanbul.test/alpha/beta/' || CAST(i % 53 AS VARCHAR)
+                WHEN 2 THEN '  Привет—Мир/item/' || CAST(i % 41 AS VARCHAR) || '  '
+                WHEN 3 THEN 'https://sub.domain.net/foo/bar/baz/' || CAST(i % 29 AS VARCHAR)
+                WHEN 4 THEN ''
+                ELSE NULL
+            END AS url_s,
+            CASE (i % 4)
+                WHEN 0 THEN 'TAG-αβγ-' || CAST(i % 13 AS VARCHAR)
+                WHEN 1 THEN 'ß-suffix'
+                WHEN 2 THEN ''
+                ELSE NULL
+            END AS tag_s
+        FROM range(150000) t(i)
+        """
+    )
+    setup.execute("CHECKPOINT")
+    setup.close()
+
+    sh = duckdb.connect(str(shell_path), config={"threads": "4"})
+    sh.execute("CREATE TABLE fsst_t (id BIGINT, grp INT, url_s VARCHAR, tag_s VARCHAR)")
+    sh.execute("CHECKPOINT")
+    sh.close()
+
+    writer = tqex.connect(str(ref_path), mode="auto", device=_GPU_DEVICE)
+    try:
+        wrow = writer.execute(
+            "SELECT * FROM tqex_write_tzdb(?, 'fsst_t', 'SELECT * FROM fsst_t', 'auto')",
+            [str(tz_path)],
+        ).fetchone()
+        assert wrow is not None and wrow[0] == 150000
+    finally:
+        writer.close()
+
+    gpu = tqex.connect(
+        str(shell_path), mode="tqex-gpu", device=_GPU_DEVICE, read_only=True, require_native=True
+    )
+    ora = duckdb.connect(str(ref_path), read_only=True, config={"threads": "4"})
+    try:
+        for sql in (
+            """
+            SELECT LOWER(REPLACE(url_s, 'https://', '')) AS u, COUNT(*) AS c
+            FROM fsst_t
+            WHERE id >= 10000
+            GROUP BY u
+            ORDER BY c DESC, u ASC
+            LIMIT 15
+            """,
+            """
+            SELECT UPPER(SPLIT_PART(url_s, '/', 3)) AS host_u,
+                   LOWER(SPLIT_PART(url_s, '/', -1)) AS tail_l,
+                   COUNT(*) AS c
+            FROM fsst_t
+            WHERE url_s IS NOT NULL
+            GROUP BY host_u, tail_l
+            ORDER BY c DESC, host_u ASC, tail_l ASC
+            LIMIT 15
+            """,
+            """
+            SELECT COUNT(*),
+                   MIN(LOWER(TRIM(url_s))),
+                   MAX(UPPER(TRIM(url_s))),
+                   AVG(STRLEN(REPLACE(url_s, 'http://', 'https://')))
+            FROM fsst_t
+            WHERE LOWER(REPLACE(url_s, 'www.', '')) LIKE '%istanbul%'
+               OR LOWER(TRIM(url_s)) LIKE '%привет%'
+            """,
+            """
+            SELECT grp,
+                   COUNT(*) AS c,
+                   MIN(LOWER(CONCAT_WS('|', url_s, tag_s))) AS min_cw,
+                   MAX(UPPER(CASE WHEN grp < 3 THEN url_s ELSE tag_s END)) AS max_cs
+            FROM fsst_t
+            GROUP BY grp
+            ORDER BY grp
+            """,
+            """
+            SELECT id, LOWER(REGEXP_EXTRACT(url_s, '^https?://([^/]+)', 1)) AS clean_u
+            FROM fsst_t
+            WHERE url_s IS NOT NULL AND REGEXP_MATCHES(url_s, '^https?://')
+            ORDER BY clean_u DESC, id ASC
+            LIMIT 10
+            """,
+        ):
+            _assert_oracle_parity(gpu, ora, sql)
+    finally:
+        gpu.close()
+        ora.close()

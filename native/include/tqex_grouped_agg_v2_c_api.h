@@ -66,6 +66,9 @@ typedef enum TqexGroupAggOpKind {
     TQEX_GAGG_OP_AVG_DISTINCT = 20,
     TQEX_GAGG_OP_QUANTILE_CONT = 21,
     TQEX_GAGG_OP_QUANTILE_DISC = 22,
+    TQEX_GAGG_OP_CORR = 23,
+    TQEX_GAGG_OP_COVAR_POP = 24,
+    TQEX_GAGG_OP_COVAR_SAMP = 25,
 } TqexGroupAggOpKind;
 
 typedef enum TqexGroupAggDistinctTier {
@@ -177,16 +180,17 @@ int32_t tqex_grouped_agg_v2_eval_fused_v1(const TqexTcrTableDesc *input_table,
 
 /* Additive per-aggregate extension descriptor preserving TqexGroupAggSpec v1 layout. */
 typedef struct TqexGroupAggExtSpec {
-    uint32_t order_col_idx;   /* 2nd arg column index for ARG_MIN/ARG_MAX (UINT32_MAX if unused) */
+    uint32_t order_col_idx;   /* 2nd arg col index for ARG_MIN/ARG_MAX or x arg for CORR/COVAR (UINT32_MAX if unused) */
     uint8_t quantile_desc;    /* 1 iff QUANTILE_CONT/QUANTILE_DISC uses DESC order, 0 = ASC */
     uint8_t order_col_is_non_binary_collation; /* non-zero = fail closed on VARCHAR order key */
     uint8_t _pad[2];
     double quantile_q;        /* quantile fraction in [0.0, 1.0] (0.5 for MEDIAN) */
 } TqexGroupAggExtSpec;
 
-/* Evaluates grouped or ungrouped aggregation supporting extended ops 12..22
+/* Evaluates grouped or ungrouped aggregation supporting extended ops 12..25
  * (ARG_MIN/ARG_MAX, BOOL_AND/BOOL_OR, BIT_AND/BIT_OR/BIT_XOR, SUM/AVG(DISTINCT),
- * QUANTILE_CONT/QUANTILE_DISC/MEDIAN) and full per-aggregate FILTER bitmasks.
+ * QUANTILE_CONT/QUANTILE_DISC/MEDIAN, CORR/COVAR_POP/COVAR_SAMP) and full per-aggregate
+ * FILTER bitmasks.
  * ext_specs_or_null: optional array [plan->num_aggs] of TqexGroupAggExtSpec. */
 int32_t tqex_grouped_agg_v2_eval_ext_v1(const TqexTcrTableDesc *input_table,
                                         const TqexGroupAggPlanDesc *plan,

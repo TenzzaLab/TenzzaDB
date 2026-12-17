@@ -579,6 +579,15 @@ TcrDeviceBuffer TcrDeviceBuffer::Share() const {
     return TcrDeviceBuffer(block_);
 }
 
+TcrDeviceBuffer TcrDeviceBuffer::Adopt(void *raw_ptr, uint64_t bytes, int32_t device_id) {
+    TcrDeviceBuffer out;
+    out.device_id_ = device_id;
+    if (raw_ptr != nullptr) {
+        out.block_ = std::make_shared<Block>(raw_ptr, bytes, device_id);
+    }
+    return out;
+}
+
 void TcrDeviceBuffer::Allocate(uint64_t bytes, int32_t device_id) {
     Reset();
     device_id_ = device_id;
@@ -1585,9 +1594,13 @@ TcrDeviceColumn GatherOrUnpackStoreRefVarcharOnGpu(const TcrDeviceColumn &src,
     TqexTcrColumnView probe_view = dst.MakeMutableView();
     probe_view.data = nullptr;
     probe_view.byte_count = 0ULL;
-    CheckTcrStatus(api.gather(&src_view, d_row_ids_or_null, out_rows,
-                              allow_null_sentinel ? 1u : 0u, &probe_view, device_id),
-                   "GatherStoreRef(VARCHAR):probe");
+    const int32_t probe_rc = api.gather(&src_view, d_row_ids_or_null, out_rows,
+                                        allow_null_sentinel ? 1u : 0u, &probe_view, device_id);
+    if (probe_rc == TQEX_TCR_ERR_OVERFLOW) {
+        throw TcrFlatVarcharOverflowException(
+            "NATIVE_PLAN_UNAVAILABLE: GatherStoreRef(VARCHAR):probe: materialized flat VARCHAR output exceeds 32-bit offset limit");
+    }
+    CheckTcrStatus(probe_rc, "GatherStoreRef(VARCHAR):probe");
 
     const uint64_t total_bytes = probe_view.byte_count;
     if (total_bytes == 0ULL) {

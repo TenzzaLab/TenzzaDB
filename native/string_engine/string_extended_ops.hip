@@ -39,15 +39,19 @@ __global__ void ConcatMeasureKernel(const ExtStrInputDev *__restrict__ d_inputs,
             if (mode == 1u) {
                 // a || b || ...: NULL if any input is NULL
                 bool all_valid = true;
+                bool row_ovf = false;
                 uint64_t sum = 0ULL;
                 for (uint32_t i = 0u; i < num_inputs; ++i) {
-                    const uint8_t *p = nullptr;
-                    uint32_t l = 0u;
-                    if (!ReadExtStrRowDev(d_inputs[i], row, p, l)) {
+                    uint64_t l = 0ULL;
+                    if (!MeasureExtStrRowLenDev(d_inputs[i], row, l)) {
                         all_valid = false;
                         break;
                     }
-                    sum += static_cast<uint64_t>(l);
+                    if (l > kMaxU32 || sum > kMaxU32 - l) {
+                        row_ovf = true;
+                    } else {
+                        sum += l;
+                    }
                 }
                 if (!all_valid) {
                     l_null = 1u;
@@ -55,7 +59,7 @@ __global__ void ConcatMeasureKernel(const ExtStrInputDev *__restrict__ d_inputs,
                     out_len = 0u;
                 } else {
                     vf = 1u;
-                    if (sum > kMaxU32) {
+                    if (row_ovf || sum > kMaxU32) {
                         l_ovf = 1u;
                         out_len = 0u;
                     } else {
@@ -65,15 +69,19 @@ __global__ void ConcatMeasureKernel(const ExtStrInputDev *__restrict__ d_inputs,
             } else if (mode == 0u) {
                 // CONCAT: NULLs skipped, output never NULL
                 vf = 1u;
+                bool row_ovf = false;
                 uint64_t sum = 0ULL;
                 for (uint32_t i = 0u; i < num_inputs; ++i) {
-                    const uint8_t *p = nullptr;
-                    uint32_t l = 0u;
-                    if (ReadExtStrRowDev(d_inputs[i], row, p, l)) {
-                        sum += static_cast<uint64_t>(l);
+                    uint64_t l = 0ULL;
+                    if (MeasureExtStrRowLenDev(d_inputs[i], row, l)) {
+                        if (l > kMaxU32 || sum > kMaxU32 - l) {
+                            row_ovf = true;
+                        } else {
+                            sum += l;
+                        }
                     }
                 }
-                if (sum > kMaxU32) {
+                if (row_ovf || sum > kMaxU32) {
                     l_ovf = 1u;
                     out_len = 0u;
                 } else {
@@ -82,20 +90,30 @@ __global__ void ConcatMeasureKernel(const ExtStrInputDev *__restrict__ d_inputs,
             } else {
                 // CONCAT_WS with non-NULL sep: join non-NULL args with sep; never NULL
                 vf = 1u;
+                bool row_ovf = false;
                 uint64_t sum = 0ULL;
                 uint32_t nn = 0u;
                 for (uint32_t i = 0u; i < num_inputs; ++i) {
-                    const uint8_t *p = nullptr;
-                    uint32_t l = 0u;
-                    if (ReadExtStrRowDev(d_inputs[i], row, p, l)) {
-                        sum += static_cast<uint64_t>(l);
+                    uint64_t l = 0ULL;
+                    if (MeasureExtStrRowLenDev(d_inputs[i], row, l)) {
+                        if (l > kMaxU32 || sum > kMaxU32 - l) {
+                            row_ovf = true;
+                        } else {
+                            sum += l;
+                        }
                         ++nn;
                     }
                 }
                 if (nn > 1u) {
-                    sum += static_cast<uint64_t>(nn - 1u) * static_cast<uint64_t>(sep_len);
+                    const uint64_t sep_tot =
+                        static_cast<uint64_t>(nn - 1u) * static_cast<uint64_t>(sep_len);
+                    if (sep_tot > kMaxU32 || sum > kMaxU32 - sep_tot) {
+                        row_ovf = true;
+                    } else {
+                        sum += sep_tot;
+                    }
                 }
-                if (sum > kMaxU32) {
+                if (row_ovf || sum > kMaxU32) {
                     l_ovf = 1u;
                     out_len = 0u;
                 } else {
@@ -126,169 +144,23 @@ __global__ void ConcatCopyKernel(const ExtStrInputDev *__restrict__ d_inputs, ui
         uint8_t *dp = dst_chars + dst_offsets[row];
         bool written_any = false;
         for (uint32_t i = 0u; i < num_inputs; ++i) {
-            const uint8_t *p = nullptr;
-            uint32_t l = 0u;
-            if (!ReadExtStrRowDev(d_inputs[i], row, p, l)) continue;
+            ExtStrRowRawOrFsst sp{};
+            if (!ReadExtStrRowSpanDev(d_inputs[i], row, sp)) continue;
             if (mode == 2u && written_any && sep_len > 0u) {
                 CopyBytesSimple(dp, d_sep, sep_len);
                 dp += sep_len;
             }
-            if (l > 0u) {
-                CopyBytesSimple(dp, p, l);
-                dp += l;
-            }
+            dp += CopyExtStrRowSpanDev(sp, dp);
             written_any = true;
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// 2. REPLACE and SPLIT_PART Kernels
+// 2. REPLACE and SPLIT_PART Kernels (Raw + Inline Streaming FSST)
 // ---------------------------------------------------------------------------
 
-__device__ __forceinline__ bool MeasureReplaceLenDev(const uint8_t *p, uint32_t len,
-                                                     const uint8_t *from_p, uint32_t from_len,
-                                                     uint32_t to_len, uint32_t &out_len) {
-    if (from_len == 0u || len < from_len) {
-        out_len = len;
-        return true;
-    }
-    uint32_t pos = 0u;
-    uint32_t matches = 0u;
-    const uint8_t f0 = from_p[0];
-    while (pos + from_len <= len) {
-        if (p[pos] == f0 && (from_len == 1u || BytesEqDev(p + pos, from_p, from_len))) {
-            ++matches;
-            pos += from_len;
-        } else {
-            ++pos;
-        }
-    }
-    const uint64_t rem = static_cast<uint64_t>(len) -
-                         static_cast<uint64_t>(matches) * static_cast<uint64_t>(from_len);
-    const uint64_t add = static_cast<uint64_t>(matches) * static_cast<uint64_t>(to_len);
-    if (add > kMaxU32 - rem) {
-        out_len = 0u;
-        return false;
-    }
-    out_len = static_cast<uint32_t>(rem + add);
-    return true;
-}
-
-__device__ __forceinline__ void CopyReplaceDev(uint8_t *dp, const uint8_t *p, uint32_t len,
-                                               const uint8_t *from_p, uint32_t from_len,
-                                               const uint8_t *to_p, uint32_t to_len) {
-    if (from_len == 0u || len < from_len) {
-        if (len > 0u) CopyBytesSimple(dp, p, len);
-        return;
-    }
-    uint32_t pos = 0u;
-    const uint8_t f0 = from_p[0];
-    while (pos < len) {
-        if (pos + from_len <= len && p[pos] == f0 &&
-            (from_len == 1u || BytesEqDev(p + pos, from_p, from_len))) {
-            if (to_len > 0u) {
-                CopyBytesSimple(dp, to_p, to_len);
-                dp += to_len;
-            }
-            pos += from_len;
-        } else {
-            *dp++ = p[pos++];
-        }
-    }
-}
-
-__device__ __forceinline__ void ComputeSplitPartSpanDev(const uint8_t *p, uint32_t len,
-                                                        const uint8_t *delim, uint32_t delim_len,
-                                                        int64_t part_idx, uint32_t &rel_off,
-                                                        uint32_t &out_len) {
-    rel_off = 0u;
-    out_len = 0u;
-    if (len == 0u || part_idx == 0) return;
-
-    if (delim_len == 0u) {
-        // DuckDB 1.3.0: empty delimiter splits into individual UTF-8 codepoints.
-        if (part_idx > 0) {
-            const uint64_t target = static_cast<uint64_t>(part_idx) - 1ULL;
-            if (target >= static_cast<uint64_t>(len)) return;
-            uint64_t cp = 0ULL;
-            for (uint32_t i = 0u; i < len; ++i) {
-                if ((p[i] & 0xC0u) != 0x80u) {
-                    if (cp == target) {
-                        uint32_t end = i + 1u;
-                        while (end < len && (p[end] & 0xC0u) == 0x80u) ++end;
-                        rel_off = i;
-                        out_len = end - i;
-                        return;
-                    }
-                    ++cp;
-                }
-            }
-            return;
-        }
-        const uint64_t k = static_cast<uint64_t>(-(part_idx + 1)) + 1ULL;
-        if (k > static_cast<uint64_t>(len)) return;
-        uint64_t cp = 0ULL;
-        uint32_t end = len;
-        for (uint32_t i = len; i > 0u;) {
-            --i;
-            if ((p[i] & 0xC0u) != 0x80u) {
-                ++cp;
-                if (cp == k) {
-                    rel_off = i;
-                    out_len = end - i;
-                    return;
-                }
-                end = i;
-            }
-        }
-        return;
-    }
-
-    uint64_t target_part = 0ULL;
-    const uint8_t d0 = delim[0];
-    if (part_idx > 0) {
-        target_part = static_cast<uint64_t>(part_idx) - 1ULL;
-    } else {
-        const uint64_t k = static_cast<uint64_t>(-(part_idx + 1)) + 1ULL;
-        uint64_t num_delims = 0ULL;
-        uint32_t pos = 0u;
-        while (pos + delim_len <= len) {
-            if (p[pos] == d0 && (delim_len == 1u || BytesEqDev(p + pos, delim, delim_len))) {
-                ++num_delims;
-                pos += delim_len;
-            } else {
-                ++pos;
-            }
-        }
-        const uint64_t num_parts = num_delims + 1ULL;
-        if (k > num_parts) return;
-        target_part = num_parts - k;
-    }
-
-    uint64_t cur_part = 0ULL;
-    uint32_t part_start = 0u;
-    uint32_t pos = 0u;
-    while (pos + delim_len <= len) {
-        if (p[pos] == d0 && (delim_len == 1u || BytesEqDev(p + pos, delim, delim_len))) {
-            if (cur_part == target_part) {
-                rel_off = part_start;
-                out_len = pos - part_start;
-                return;
-            }
-            ++cur_part;
-            pos += delim_len;
-            part_start = pos;
-        } else {
-            ++pos;
-        }
-    }
-    if (cur_part == target_part) {
-        rel_off = part_start;
-        out_len = len - part_start;
-    }
-}
-
+template <bool AllowLargeBuf>
 __global__ void ReplaceMeasureKernel(ExtStrInputDev src, const uint8_t *__restrict__ d_from,
                                      uint32_t from_len, uint32_t to_len, uint64_t row_count,
                                      uint32_t *__restrict__ d_row_len,
@@ -301,7 +173,7 @@ __global__ void ReplaceMeasureKernel(ExtStrInputDev src, const uint8_t *__restri
     const uint32_t tid = threadIdx.x;
     if (blockIdx.x == 0u && tid == 0u) d_row_len[row_count] = 0u;
 
-    uint32_t l_null = 0u, l_ovf = 0u;
+    uint32_t l_null = 0u, l_ovf = 0u, l_unsup = 0u;
     uint64_t tbytes = 0ULL;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
@@ -310,14 +182,18 @@ __global__ void ReplaceMeasureKernel(ExtStrInputDev src, const uint8_t *__restri
         uint8_t vf = 0u;
         uint32_t out_len = 0u;
         if (row < row_count) {
-            const uint8_t *p = nullptr;
-            uint32_t len = 0u;
-            if (!ReadExtStrRowDev(src, row, p, len)) {
+            ExtStrRowRawOrFsst sp{};
+            if (!ReadExtStrRowSpanDev(src, row, sp)) {
                 l_null = 1u;
             } else {
                 vf = 1u;
-                if (!MeasureReplaceLenDev(p, len, d_from, from_len, to_len, out_len)) {
+                bool unsup = false;
+                if (!MeasureReplaceRowDev<AllowLargeBuf>(sp, d_from, from_len, to_len, out_len,
+                                                         unsup)) {
                     l_ovf = 1u;
+                    out_len = 0u;
+                } else if (unsup) {
+                    l_unsup = 1u;
                     out_len = 0u;
                 }
             }
@@ -329,9 +205,11 @@ __global__ void ReplaceMeasureKernel(ExtStrInputDev src, const uint8_t *__restri
     }
     BlockAccumBytes(s_bytes, tbytes, d_total_bytes);
     if (l_null) atomicOr(&d_flags[0], 1u);
-    if (l_ovf) atomicOr(&d_flags[1], 1u);
+    if (l_ovf) atomicOr(&d_flags[1], kExtFlagOvf);
+    if (l_unsup) atomicOr(&d_flags[1], kExtFlagUnsup);
 }
 
+template <bool AllowLargeBuf>
 __global__ void ReplaceCopyKernel(ExtStrInputDev src, const uint8_t *__restrict__ d_from,
                                   uint32_t from_len, const uint8_t *__restrict__ d_to,
                                   uint32_t to_len, const uint32_t *__restrict__ dst_offsets,
@@ -341,13 +219,14 @@ __global__ void ReplaceCopyKernel(ExtStrInputDev src, const uint8_t *__restrict_
     for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          row < row_count; row += stride) {
         if (d_row_len[row] == 0u) continue;
-        const uint8_t *p = nullptr;
-        uint32_t len = 0u;
-        if (!ReadExtStrRowDev(src, row, p, len)) continue;
-        CopyReplaceDev(dst_chars + dst_offsets[row], p, len, d_from, from_len, d_to, to_len);
+        ExtStrRowRawOrFsst sp{};
+        if (!ReadExtStrRowSpanDev(src, row, sp)) continue;
+        CopyReplaceRowDev<AllowLargeBuf>(dst_chars + dst_offsets[row], sp, d_from, from_len, d_to,
+                                         to_len);
     }
 }
 
+template <bool AllowLargeBuf>
 __global__ void SplitPartMeasureKernel(ExtStrInputDev src, const uint8_t *__restrict__ d_delim,
                                        uint32_t delim_len, int64_t part_idx, uint64_t row_count,
                                        uint32_t *__restrict__ d_rel_off,
@@ -361,7 +240,7 @@ __global__ void SplitPartMeasureKernel(ExtStrInputDev src, const uint8_t *__rest
     const uint32_t tid = threadIdx.x;
     if (blockIdx.x == 0u && tid == 0u) d_row_len[row_count] = 0u;
 
-    uint32_t l_null = 0u;
+    uint32_t l_null = 0u, l_ovf = 0u, l_unsup = 0u;
     uint64_t tbytes = 0ULL;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
@@ -370,13 +249,24 @@ __global__ void SplitPartMeasureKernel(ExtStrInputDev src, const uint8_t *__rest
         uint8_t vf = 0u;
         uint32_t rel = 0u, out_len = 0u;
         if (row < row_count) {
-            const uint8_t *p = nullptr;
-            uint32_t len = 0u;
-            if (!ReadExtStrRowDev(src, row, p, len)) {
+            ExtStrRowRawOrFsst sp{};
+            if (!ReadExtStrRowSpanDev(src, row, sp)) {
                 l_null = 1u;
             } else {
                 vf = 1u;
-                ComputeSplitPartSpanDev(p, len, d_delim, delim_len, part_idx, rel, out_len);
+                bool unsup = false;
+                bool ovf = false;
+                ComputeSplitPartRowDev<AllowLargeBuf>(sp, d_delim, delim_len, part_idx, rel,
+                                                      out_len, unsup, ovf);
+                if (ovf) {
+                    l_ovf = 1u;
+                    rel = 0u;
+                    out_len = 0u;
+                } else if (unsup) {
+                    l_unsup = 1u;
+                    rel = 0u;
+                    out_len = 0u;
+                }
             }
             d_rel_off[row] = rel;
             d_row_len[row] = out_len;
@@ -387,6 +277,8 @@ __global__ void SplitPartMeasureKernel(ExtStrInputDev src, const uint8_t *__rest
     }
     BlockAccumBytes(s_bytes, tbytes, d_total_bytes);
     if (l_null) atomicOr(&d_flags[0], 1u);
+    if (l_ovf) atomicOr(&d_flags[1], kExtFlagOvf);
+    if (l_unsup) atomicOr(&d_flags[1], kExtFlagUnsup);
 }
 
 __global__ void SliceCopyFromInputKernel(ExtStrInputDev src,
@@ -399,10 +291,7 @@ __global__ void SliceCopyFromInputKernel(ExtStrInputDev src,
          row < row_count; row += stride) {
         const uint32_t len = d_row_len[row];
         if (len == 0u) continue;
-        const uint8_t *p = nullptr;
-        uint32_t slen = 0u;
-        if (!ReadExtStrRowDev(src, row, p, slen)) continue;
-        CopyBytesSimple(dst_chars + dst_offsets[row], p + d_rel_off[row], len);
+        CopyExtStrRowSliceDev(src, row, d_rel_off[row], len, dst_chars + dst_offsets[row]);
     }
 }
 
@@ -1401,6 +1290,7 @@ __device__ __forceinline__ void EvalRegexExtractDev(const RegexProgramDev &prog,
 }
 
 // Direct per-row Regex BOOL kernel
+template <bool AllowFsst>
 __global__ void RegexBoolRowKernel(ExtStrInputDev src, const RegexProgramDev *__restrict__ d_prog,
                                    uint64_t row_count, uint8_t *__restrict__ dst_bool,
                                    uint64_t *__restrict__ dst_valid,
@@ -1431,15 +1321,31 @@ __global__ void RegexBoolRowKernel(ExtStrInputDev src, const RegexProgramDev *__
         const uint64_t row = br + tid;
         uint8_t vf = 0u;
         if (row < row_count) {
-            const uint8_t *p = nullptr;
-            uint32_t len = 0u;
-            if (!ReadExtStrRowDev(src, row, p, len)) {
+            ExtStrRowRawOrFsst sp{};
+            if (!ReadExtStrRowSpanDev(src, row, sp)) {
                 l_null = 1u;
                 dst_bool[row] = 0u;
             } else {
                 vf = 1u;
                 bool unsup = false;
-                const bool m = EvalRegexBoolDev(s_prog, p, len, unsup);
+                bool m = false;
+                if constexpr (AllowFsst) {
+                    if (sp.is_fsst) {
+                        const uint64_t dlen = ExtFsstMeasureLen64(sp.ptr, sp.len, sp.fsst_slens);
+                        if (dlen > kFsstStackBufBytes) {
+                            unsup = true;
+                        } else {
+                            uint8_t dec_buf[kFsstStackBufBytes];
+                            const uint32_t dec_len = tqex_tl::FsstDecompressTo(
+                                sp.ptr, 0u, sp.len, sp.fsst_syms, sp.fsst_slens, dec_buf, 0u);
+                            m = EvalRegexBoolDev(s_prog, dec_buf, dec_len, unsup);
+                        }
+                    } else {
+                        m = EvalRegexBoolDev(s_prog, sp.ptr, sp.len, unsup);
+                    }
+                } else {
+                    m = EvalRegexBoolDev(s_prog, sp.ptr, sp.len, unsup);
+                }
                 if (unsup) l_unsup = 1u;
                 dst_bool[row] = m ? 1u : 0u;
             }
@@ -1525,6 +1431,7 @@ __global__ void RegexBoolGlobalDictBroadcastKernel(const uint32_t *__restrict__ 
 }
 
 // Direct per-row Regex EXTRACT Pass 1 kernel
+template <bool AllowFsst>
 __global__ void RegexExtractMeasureKernel(ExtStrInputDev src,
                                           const RegexProgramDev *__restrict__ d_prog,
                                           uint8_t empty_group_fast, uint64_t row_count,
@@ -1566,15 +1473,31 @@ __global__ void RegexExtractMeasureKernel(ExtStrInputDev src,
         uint8_t vf = 0u;
         uint32_t rel = 0u, out_len = 0u;
         if (row < row_count) {
-            const uint8_t *p = nullptr;
-            uint32_t len = 0u;
-            if (!ReadExtStrRowDev(src, row, p, len)) {
+            ExtStrRowRawOrFsst sp{};
+            if (!ReadExtStrRowSpanDev(src, row, sp)) {
                 l_null = 1u;
             } else {
                 vf = 1u;
                 if (empty_group_fast == 0u) {
                     bool unsup = false;
-                    EvalRegexExtractDev(s_prog, p, len, rel, out_len, unsup);
+                    if constexpr (AllowFsst) {
+                        if (sp.is_fsst) {
+                            const uint64_t dlen =
+                                ExtFsstMeasureLen64(sp.ptr, sp.len, sp.fsst_slens);
+                            if (dlen > kFsstStackBufBytes) {
+                                unsup = true;
+                            } else {
+                                uint8_t dec_buf[kFsstStackBufBytes];
+                                const uint32_t dec_len = tqex_tl::FsstDecompressTo(
+                                    sp.ptr, 0u, sp.len, sp.fsst_syms, sp.fsst_slens, dec_buf, 0u);
+                                EvalRegexExtractDev(s_prog, dec_buf, dec_len, rel, out_len, unsup);
+                            }
+                        } else {
+                            EvalRegexExtractDev(s_prog, sp.ptr, sp.len, rel, out_len, unsup);
+                        }
+                    } else {
+                        EvalRegexExtractDev(s_prog, sp.ptr, sp.len, rel, out_len, unsup);
+                    }
                     if (unsup) {
                         l_unsup = 1u;
                         rel = 0u;
@@ -1614,7 +1537,7 @@ __global__ void CaseWhenMeasureKernel(const ExtBoolInputDev *__restrict__ d_cond
     const uint32_t tid = threadIdx.x;
     if (blockIdx.x == 0u && tid == 0u) d_row_len[row_count] = 0u;
 
-    uint32_t l_null = 0u;
+    uint32_t l_null = 0u, l_ovf = 0u;
     uint64_t tbytes = 0ULL;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
@@ -1634,13 +1557,17 @@ __global__ void CaseWhenMeasureKernel(const ExtBoolInputDev *__restrict__ d_cond
             if (win == kCaseNoMatch) {
                 l_null = 1u;
             } else {
-                const uint8_t *p = nullptr;
-                uint32_t len = 0u;
-                if (!ReadExtStrRowDev(d_vals[win], row, p, len)) {
+                uint64_t len64 = 0ULL;
+                if (!MeasureExtStrRowLenDev(d_vals[win], row, len64)) {
                     l_null = 1u;
                 } else {
                     vf = 1u;
-                    out_len = len;
+                    if (len64 > kMaxU32) {
+                        l_ovf = 1u;
+                        out_len = 0u;
+                    } else {
+                        out_len = static_cast<uint32_t>(len64);
+                    }
                 }
             }
             d_row_len[row] = out_len;
@@ -1651,6 +1578,7 @@ __global__ void CaseWhenMeasureKernel(const ExtBoolInputDev *__restrict__ d_cond
     }
     BlockAccumBytes(s_bytes, tbytes, d_total_bytes);
     if (l_null) atomicOr(&d_flags[0], 1u);
+    if (l_ovf) atomicOr(&d_flags[1], 1u);
 }
 
 __global__ void CaseWhenCopyKernel(const ExtStrInputDev *__restrict__ d_vals,
@@ -1665,10 +1593,7 @@ __global__ void CaseWhenCopyKernel(const ExtStrInputDev *__restrict__ d_vals,
         if (len == 0u) continue;
         const uint16_t win = d_win_branch[row];
         if (win == kCaseNoMatch) continue;
-        const uint8_t *p = nullptr;
-        uint32_t slen = 0u;
-        if (!ReadExtStrRowDev(d_vals[win], row, p, slen)) continue;
-        CopyBytesSimple(dst_chars + dst_offsets[row], p, len);
+        CopyExtStrRowBytesDev(d_vals[win], row, dst_chars + dst_offsets[row]);
     }
 }
 
@@ -1692,12 +1617,11 @@ int32_t tqex_string_concat_v1(const TqexTcrColumnView *inputs, uint32_t num_inpu
     if (drc != TQEX_STRING_OK) return drc;
 
     std::vector<std::shared_ptr<GpuColEntry>> pinned;
-    std::vector<OwnedFlatTemp> temps;
     std::vector<ExtStrInputDev> h_inputs(num_inputs);
     bool any_zero = false;
     uint64_t total_rows = 0ULL;
     for (uint32_t i = 0u; i < num_inputs; ++i) {
-        const int32_t rrc = ResolveStringInput(inputs[i], h_inputs[i], pinned, temps, device_id);
+        const int32_t rrc = ResolveStringInput(inputs[i], h_inputs[i], pinned);
         if (rrc != TQEX_STRING_OK) return rrc;
         const uint64_t r = h_inputs[i].row_count;
         if (r == 0ULL) any_zero = true;
@@ -1826,7 +1750,7 @@ int32_t tqex_string_concat_v1(const TqexTcrColumnView *inputs, uint32_t num_inpu
     guard.dirty = false;
 
     const uint64_t total_bytes = static_cast<uint64_t>(hm->total_bytes);
-    if (hm->ovf != 0u || total_bytes > kMaxU32) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
+    if (hm->ovf != 0u || total_bytes > kMaxExtOutBytes) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
     if (total_bytes > 0ULL && !b_data.Alloc(total_bytes)) return TQEX_STRING_ERR_DEVICE_ALLOC;
 
     guard.dirty = true;
@@ -1879,9 +1803,8 @@ int32_t tqex_string_replace_split_v1(const TqexTcrColumnView *src_col, uint8_t o
     if (drc != TQEX_STRING_OK) return drc;
 
     std::vector<std::shared_ptr<GpuColEntry>> pinned;
-    std::vector<OwnedFlatTemp> temps;
     ExtStrInputDev src_dev{};
-    const int32_t rrc = ResolveStringInput(*src_col, src_dev, pinned, temps, device_id);
+    const int32_t rrc = ResolveStringInput(*src_col, src_dev, pinned);
     if (rrc != TQEX_STRING_OK) return rrc;
 
     const uint64_t rows = src_dev.row_count;
@@ -1952,22 +1875,37 @@ int32_t tqex_string_replace_split_v1(const TqexTcrColumnView *src_col, uint8_t o
     }
 
     const uint32_t grid = GridBlocksFor(rows);
+    const bool allow_large_buf = (src_dev.kind == kInVNativeFsst && arg1_len > kFsstStreamMatchMax);
     if (op_mode == 0u) {
-        ReplaceMeasureKernel<<<grid, kBlockThreads, 0, stream>>>(
-            src_dev, d_arg1, arg1_len, arg2_len, rows, d_row_len,
-            static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr), d_flags,
-            d_total_bytes);
+        if (allow_large_buf) {
+            ReplaceMeasureKernel<true><<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, d_arg1, arg1_len, arg2_len, rows, d_row_len,
+                static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr),
+                d_flags, d_total_bytes);
+        } else {
+            ReplaceMeasureKernel<false><<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, d_arg1, arg1_len, arg2_len, rows, d_row_len,
+                static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr),
+                d_flags, d_total_bytes);
+        }
     } else {
-        SplitPartMeasureKernel<<<grid, kBlockThreads, 0, stream>>>(
-            src_dev, d_arg1, arg1_len, split_part_index, rows, d_rel_off, d_row_len,
-            static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr), d_flags,
-            d_total_bytes);
+        if (allow_large_buf) {
+            SplitPartMeasureKernel<true><<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, d_arg1, arg1_len, split_part_index, rows, d_rel_off, d_row_len,
+                static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr),
+                d_flags, d_total_bytes);
+        } else {
+            SplitPartMeasureKernel<false><<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, d_arg1, arg1_len, split_part_index, rows, d_rel_off, d_row_len,
+                static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr),
+                d_flags, d_total_bytes);
+        }
     }
     if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
 
     struct HostMeta {
         uint32_t any_null;
-        uint32_t ovf;
+        uint32_t err_flags;
         unsigned long long total_bytes;
     };
     auto *hm = reinterpret_cast<HostMeta *>(sc.h_meta());
@@ -1980,8 +1918,11 @@ int32_t tqex_string_replace_split_v1(const TqexTcrColumnView *src_col, uint8_t o
     }
     guard.dirty = false;
 
+    if ((hm->err_flags & kExtFlagUnsup) != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
     const uint64_t total_bytes = static_cast<uint64_t>(hm->total_bytes);
-    if (hm->ovf != 0u || total_bytes > kMaxU32) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
+    if ((hm->err_flags & kExtFlagOvf) != 0u || total_bytes > kMaxExtOutBytes) {
+        return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
+    }
     if (total_bytes > 0ULL && !b_data.Alloc(total_bytes)) return TQEX_STRING_ERR_DEVICE_ALLOC;
 
     guard.dirty = true;
@@ -1993,10 +1934,17 @@ int32_t tqex_string_replace_split_v1(const TqexTcrColumnView *src_col, uint8_t o
     }
     if (total_bytes > 0ULL) {
         if (op_mode == 0u) {
-            ReplaceCopyKernel<<<grid, kBlockThreads, 0, stream>>>(
-                src_dev, d_arg1, arg1_len, d_arg2, arg2_len,
-                static_cast<const uint32_t *>(b_offsets.ptr), d_row_len, rows,
-                static_cast<uint8_t *>(b_data.ptr));
+            if (allow_large_buf) {
+                ReplaceCopyKernel<true><<<grid, kBlockThreads, 0, stream>>>(
+                    src_dev, d_arg1, arg1_len, d_arg2, arg2_len,
+                    static_cast<const uint32_t *>(b_offsets.ptr), d_row_len, rows,
+                    static_cast<uint8_t *>(b_data.ptr));
+            } else {
+                ReplaceCopyKernel<false><<<grid, kBlockThreads, 0, stream>>>(
+                    src_dev, d_arg1, arg1_len, d_arg2, arg2_len,
+                    static_cast<const uint32_t *>(b_offsets.ptr), d_row_len, rows,
+                    static_cast<uint8_t *>(b_data.ptr));
+            }
         } else {
             SliceCopyFromInputKernel<<<grid, kBlockThreads, 0, stream>>>(
                 src_dev, d_rel_off, static_cast<const uint32_t *>(b_offsets.ptr), d_row_len, rows,
@@ -2061,12 +2009,9 @@ int32_t tqex_string_regexp_v1(const TqexTcrColumnView *src_col, uint8_t op_mode,
     if (drc != TQEX_STRING_OK) return drc;
 
     std::vector<std::shared_ptr<GpuColEntry>> pinned;
-    std::vector<OwnedFlatTemp> temps;
-    std::shared_ptr<GpuVarcharNativeCompCol> vnative_opt;
     std::shared_ptr<GpuVarcharDictCol> vdict_opt;
     ExtStrInputDev src_dev{};
-    const int32_t rrc =
-        ResolveStringInput(*src_col, src_dev, pinned, temps, device_id, &vnative_opt, &vdict_opt);
+    const int32_t rrc = ResolveStringInput(*src_col, src_dev, pinned, nullptr, &vdict_opt);
     if (rrc != TQEX_STRING_OK) return rrc;
 
     const uint64_t rows = src_dev.row_count;
@@ -2127,8 +2072,12 @@ int32_t tqex_string_regexp_v1(const TqexTcrColumnView *src_col, uint8_t op_mode,
             RegexBoolGlobalDictBroadcastKernel<<<grid, kBlockThreads, 0, stream>>>(
                 vdict_opt->d_row_codes, rows, vdict_opt->num_unique, d_epred,
                 static_cast<uint8_t *>(b_data.ptr), static_cast<uint64_t *>(b_valid.ptr), d_flags);
+        } else if (src_dev.kind == kInVNativeFsst) {
+            RegexBoolRowKernel<true><<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, d_prog, rows, static_cast<uint8_t *>(b_data.ptr),
+                static_cast<uint64_t *>(b_valid.ptr), d_flags);
         } else {
-            RegexBoolRowKernel<<<grid, kBlockThreads, 0, stream>>>(
+            RegexBoolRowKernel<false><<<grid, kBlockThreads, 0, stream>>>(
                 src_dev, d_prog, rows, static_cast<uint8_t *>(b_data.ptr),
                 static_cast<uint64_t *>(b_valid.ptr), d_flags);
         }
@@ -2214,10 +2163,17 @@ int32_t tqex_string_regexp_v1(const TqexTcrColumnView *src_col, uint8_t op_mode,
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
 
-    RegexExtractMeasureKernel<<<grid, kBlockThreads, 0, stream>>>(
-        src_dev, d_prog, empty_group_fast, rows, d_rel_off, d_row_len,
-        static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr), d_flags,
-        d_total_bytes);
+    if (src_dev.kind == kInVNativeFsst) {
+        RegexExtractMeasureKernel<true><<<grid, kBlockThreads, 0, stream>>>(
+            src_dev, d_prog, empty_group_fast, rows, d_rel_off, d_row_len,
+            static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr), d_flags,
+            d_total_bytes);
+    } else {
+        RegexExtractMeasureKernel<false><<<grid, kBlockThreads, 0, stream>>>(
+            src_dev, d_prog, empty_group_fast, rows, d_rel_off, d_row_len,
+            static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr), d_flags,
+            d_total_bytes);
+    }
     if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
 
     struct HostMeta {
@@ -2237,7 +2193,7 @@ int32_t tqex_string_regexp_v1(const TqexTcrColumnView *src_col, uint8_t op_mode,
 
     if (hm->unsup != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
     const uint64_t total_bytes = static_cast<uint64_t>(hm->total_bytes);
-    if (total_bytes > kMaxU32) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
+    if (total_bytes > kMaxExtOutBytes) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
     if (total_bytes > 0ULL && !b_data.Alloc(total_bytes)) return TQEX_STRING_ERR_DEVICE_ALLOC;
 
     guard.dirty = true;
@@ -2312,18 +2268,16 @@ int32_t tqex_string_case_when_v1(const TqexTcrColumnView *conds, const TqexTcrCo
     const uint8_t has_else = (else_col_or_null != nullptr) ? 1u : 0u;
     const uint32_t num_vals = num_branches + (has_else ? 1u : 0u);
     std::vector<std::shared_ptr<GpuColEntry>> pinned;
-    std::vector<OwnedFlatTemp> temps;
     std::vector<ExtStrInputDev> h_vals(num_vals);
     for (uint32_t b = 0u; b < num_branches; ++b) {
-        const int32_t rrc = ResolveStringInput(thens[b], h_vals[b], pinned, temps, device_id);
+        const int32_t rrc = ResolveStringInput(thens[b], h_vals[b], pinned);
         if (rrc != TQEX_STRING_OK) return rrc;
         if (h_vals[b].row_count != row_count && h_vals[b].row_count != 1ULL) {
             return TQEX_STRING_ERR_INVALID_ARG;
         }
     }
     if (has_else) {
-        const int32_t rrc =
-            ResolveStringInput(*else_col_or_null, h_vals[num_branches], pinned, temps, device_id);
+        const int32_t rrc = ResolveStringInput(*else_col_or_null, h_vals[num_branches], pinned);
         if (rrc != TQEX_STRING_OK) return rrc;
         if (h_vals[num_branches].row_count != row_count &&
             h_vals[num_branches].row_count != 1ULL) {
@@ -2367,7 +2321,7 @@ int32_t tqex_string_case_when_v1(const TqexTcrColumnView *conds, const TqexTcrCo
     if (!fence.Wait(stream)) return TQEX_STRING_ERR_KERNEL_LAUNCH;
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
-    uint32_t *d_flags = ba.Alloc<uint32_t>(1u);
+    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
     auto *d_total_bytes = ba.Alloc<unsigned long long>(1u);
     ExtBoolInputDev *d_conds = ba.Alloc<ExtBoolInputDev>(num_branches);
     ExtStrInputDev *d_vals = ba.Alloc<ExtStrInputDev>(num_vals);
@@ -2381,7 +2335,7 @@ int32_t tqex_string_case_when_v1(const TqexTcrColumnView *conds, const TqexTcrCo
     }
 
     guard.dirty = true;
-    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t), stream)) ||
+    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
         HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream)) ||
         HipFail(hipMemcpyAsync(d_conds, h_conds.data(), num_branches * sizeof(ExtBoolInputDev),
                                hipMemcpyHostToDevice, stream)) ||
@@ -2399,11 +2353,11 @@ int32_t tqex_string_case_when_v1(const TqexTcrColumnView *conds, const TqexTcrCo
 
     struct HostMeta {
         uint32_t any_null;
-        uint32_t _pad;
+        uint32_t ovf;
         unsigned long long total_bytes;
     };
     auto *hm = reinterpret_cast<HostMeta *>(sc.h_meta());
-    if (HipFail(hipMemcpyAsync(&hm->any_null, d_flags, sizeof(uint32_t), hipMemcpyDeviceToHost,
+    if (HipFail(hipMemcpyAsync(&hm->any_null, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
                                stream)) ||
         HipFail(hipMemcpyAsync(&hm->total_bytes, d_total_bytes, sizeof(unsigned long long),
                                hipMemcpyDeviceToHost, stream)) ||
@@ -2413,7 +2367,7 @@ int32_t tqex_string_case_when_v1(const TqexTcrColumnView *conds, const TqexTcrCo
     guard.dirty = false;
 
     const uint64_t total_bytes = static_cast<uint64_t>(hm->total_bytes);
-    if (total_bytes > kMaxU32) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
+    if (hm->ovf != 0u || total_bytes > kMaxExtOutBytes) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
     if (total_bytes > 0ULL && !b_data.Alloc(total_bytes)) return TQEX_STRING_ERR_DEVICE_ALLOC;
 
     guard.dirty = true;
