@@ -5,6 +5,7 @@
 #include "runtime/direct_storage_gpu_scan.hpp"
 #include "runtime/exec_agg_join_sort_tcr.hpp"
 #include "runtime/kernel_registry.hpp"
+#include "runtime/legacy_scans/legacy_scan_decl.hpp"
 #include "runtime/physical_gpu_fragment.hpp"
 #include "runtime/table_cache_invalidation.hpp"
 #include "storage/tzdb_cpu_exec.hpp"
@@ -18,7 +19,10 @@
 #include "tqex/native_phase_scope.hpp"
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/function/table/table_scan.hpp"
@@ -47,6 +51,7 @@
 #include "duckdb/planner/filter/conjunction_filter.hpp"
 #include "duckdb/planner/filter/constant_filter.hpp"
 #include "duckdb/planner/filter/optional_filter.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_column_data_get.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_execute.hpp"
@@ -302,11 +307,10 @@ public:
         if (column.depth != 0 || IsAmbiguous(column.binding)) {
             return false;
         }
-        for (auto &entry : bindings) {
-            if (entry.first == column.binding) {
-                result = entry.second;
-                return true;
-            }
+        auto it = bindings.find(PackKey(column.binding));
+        if (it != bindings.end()) {
+            result = it->second;
+            return true;
         }
         return false;
     }
@@ -363,26 +367,25 @@ public:
     }
 
 private:
+    static uint64_t PackKey(const ColumnBinding &binding) {
+        return (static_cast<uint64_t>(binding.table_index) << 32u) |
+               static_cast<uint64_t>(binding.column_index);
+    }
+
     void Add(ColumnBinding binding, BaseColumnIdentity identity) {
-        for (auto &entry : bindings) {
-            if (entry.first != binding) {
-                continue;
-            }
-            if (!SameBaseColumn(entry.second, identity)) {
-                ambiguous_bindings.push_back(binding);
+        const uint64_t key = PackKey(binding);
+        auto it = bindings.find(key);
+        if (it != bindings.end()) {
+            if (!SameBaseColumn(it->second, identity)) {
+                ambiguous_bindings.insert(key);
             }
             return;
         }
-        bindings.emplace_back(binding, std::move(identity));
+        bindings.emplace(key, std::move(identity));
     }
 
     bool IsAmbiguous(const ColumnBinding &binding) const {
-        for (auto &entry : ambiguous_bindings) {
-            if (entry == binding) {
-                return true;
-            }
-        }
-        return false;
+        return ambiguous_bindings.find(PackKey(binding)) != ambiguous_bindings.end();
     }
 
     void Collect(LogicalOperator &op) {
@@ -416,9 +419,21 @@ private:
     }
 
 private:
-    vector<std::pair<ColumnBinding, BaseColumnIdentity>> bindings;
-    vector<ColumnBinding> ambiguous_bindings;
+    std::unordered_map<uint64_t, BaseColumnIdentity> bindings;
+    std::unordered_set<uint64_t> ambiguous_bindings;
 };
+
+bool PlanContainsOperatorType(const LogicalOperator &op, LogicalOperatorType target_type) {
+    if (op.type == target_type) {
+        return true;
+    }
+    for (const auto &child : op.children) {
+        if (child && PlanContainsOperatorType(*child, target_type)) {
+            return true;
+        }
+    }
+    return false;
+}
 
 bool ContainsIntegralConstant(const Expression &expression) {
     if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
@@ -635,16 +650,13 @@ bool CanonicalSemanticFilter(ClientContext &context,
     if (expression.GetExpressionClass() == ExpressionClass::BOUND_COMPARISON &&
         IsConstantFilterComparison(expression.GetExpressionType())) {
         auto &comparison = expression.Cast<BoundComparisonExpression>();
-        const Expression *column = nullptr;
         Value constant;
         auto comparison_type = comparison.GetExpressionType();
         BaseColumnIdentity identity;
         if (TryGetFoldableConstant(context, *comparison.right, constant) &&
             resolver.ResolveExpression(*comparison.left, identity)) {
-            column = comparison.left.get();
         } else if (TryGetFoldableConstant(context, *comparison.left, constant) &&
                    resolver.ResolveExpression(*comparison.right, identity)) {
-            column = comparison.right.get();
             comparison_type = FlipComparisonExpression(comparison_type);
         } else {
             return false;
@@ -953,6 +965,9 @@ TqexSemanticFilterCapture CaptureSemanticFilters(ClientContext &context,
                                                  LogicalOperator &plan) {
     TqexSemanticFilterCapture capture;
     capture.complete = true;
+    if (!PlanContainsOperatorType(plan, LogicalOperatorType::LOGICAL_FILTER)) {
+        return capture;
+    }
     try {
         BaseColumnResolver resolver(plan);
         std::function<void(LogicalOperator &)> visit = [&](LogicalOperator &op) {
@@ -1246,7 +1261,8 @@ void MarkDerivedJoinRangeFilter(unique_ptr<TableFilter> &filter,
 
 void MarkOptimizerDerivedJoinRangeFilters(LogicalOperator &plan,
                                           const TqexSemanticFilterCapture &capture) {
-    if (!capture.complete) {
+    if (!capture.complete ||
+        !PlanContainsOperatorType(plan, LogicalOperatorType::LOGICAL_COMPARISON_JOIN)) {
         return;
     }
     BaseColumnResolver resolver(plan);
@@ -1369,6 +1385,203 @@ bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op) {
     return false;
 }
 
+std::atomic<bool> g_any_hook_status_observed(false);
+
+std::mutex &HookStatusObservedMutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_set<const TqexClientContextState *> &HookStatusObservedStates() {
+    static std::unordered_set<const TqexClientContextState *> states;
+    return states;
+}
+
+void MarkHookStatusObserved(const TqexClientContextState *state_ptr) {
+    if (!state_ptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(HookStatusObservedMutex());
+    HookStatusObservedStates().insert(state_ptr);
+    g_any_hook_status_observed.store(true, std::memory_order_release);
+}
+
+bool HasObservedHookStatus(const TqexClientContextState *state_ptr) {
+    if (!state_ptr || !g_any_hook_status_observed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(HookStatusObservedMutex());
+    return HookStatusObservedStates().find(state_ptr) != HookStatusObservedStates().end();
+}
+
+bool IsTruthyHookEnv(const char *raw) {
+    if (!raw || !raw[0]) {
+        return false;
+    }
+    if (raw[0] == '1' && raw[1] == '\0') {
+        return true;
+    }
+    const string low = StringUtil::Lower(string(raw));
+    return low == "true" || low == "yes" || low == "on";
+}
+
+bool PlanJsonCaptureEnvEnabled() {
+    return IsTruthyHookEnv(std::getenv("TQEX_CAPTURE_PLAN_JSON")) ||
+           IsTruthyHookEnv(std::getenv("TENZZA_TRACE_STATUS")) ||
+           IsTruthyHookEnv(std::getenv("BENCH_TQEX_TRACE_STATUS")) ||
+           IsTruthyHookEnv(std::getenv("TQEX_TRACE_STATUS"));
+}
+
+bool PhysicalPlanContainsHookStatusCall(const PhysicalOperator &op);
+
+bool PlanContainsHookStatusCall(const LogicalOperator &op) {
+    if (op.type == LogicalOperatorType::LOGICAL_EXECUTE) {
+        auto &execute = op.Cast<LogicalExecute>();
+        if (execute.prepared && execute.prepared->physical_plan &&
+            PhysicalPlanContainsHookStatusCall(execute.prepared->physical_plan->Root())) {
+            return true;
+        }
+    }
+    if (op.type == LogicalOperatorType::LOGICAL_GET &&
+        op.Cast<LogicalGet>().function.name == TQEX_STATUS_FUNCTION) {
+        return true;
+    }
+    for (const auto &child : op.children) {
+        if (child && PlanContainsHookStatusCall(*child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PhysicalPlanContainsHookStatusCall(const PhysicalOperator &op) {
+    if (op.type == PhysicalOperatorType::PREPARE) {
+        auto &prepare = op.Cast<PhysicalPrepare>();
+        if (prepare.prepared && prepare.prepared->physical_plan &&
+            PhysicalPlanContainsHookStatusCall(prepare.prepared->physical_plan->Root())) {
+            return true;
+        }
+    }
+    if (op.type == PhysicalOperatorType::EXECUTE) {
+        return PhysicalPlanContainsHookStatusCall(op.Cast<PhysicalExecute>().plan);
+    }
+    if (op.type == PhysicalOperatorType::TABLE_SCAN &&
+        op.Cast<PhysicalTableScan>().function.name == TQEX_STATUS_FUNCTION) {
+        return true;
+    }
+    for (const auto &child : op.GetChildren()) {
+        if (PhysicalPlanContainsHookStatusCall(child.get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ShouldCapturePlanJson(const LogicalOperator &active_plan, bool is_explain,
+                           const TqexClientContextState *state_ptr) {
+    return is_explain || active_plan.type == LogicalOperatorType::LOGICAL_PREPARE ||
+           PlanJsonCaptureEnvEnabled() || HasObservedHookStatus(state_ptr);
+}
+
+bool CanBeCleanStorageMetadataOnlyShape(const LogicalOperator &op) {
+    const LogicalOperator *root = &op;
+    if (root->type == LogicalOperatorType::LOGICAL_PREPARE && root->children.size() == 1 &&
+        root->children[0]) {
+        root = root->children[0].get();
+    }
+    if (root->type == LogicalOperatorType::LOGICAL_EMPTY_RESULT) {
+        return true;
+    }
+    if (root->type == LogicalOperatorType::LOGICAL_PROJECTION && root->children.size() == 1 &&
+        root->children[0]) {
+        const LogicalOperatorType ct = root->children[0]->type;
+        if (ct == LogicalOperatorType::LOGICAL_DUMMY_SCAN ||
+            ct == LogicalOperatorType::LOGICAL_EXPRESSION_GET) {
+            return true;
+        }
+        if (ct == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+            return root->children[0]->Cast<LogicalAggregate>().groups.empty();
+        }
+    }
+    return false;
+}
+
+bool IsGpuUngroupedFixedAggType(const LogicalType &lt) {
+    const LogicalTypeId id = lt.id();
+    return id == LogicalTypeId::TINYINT || id == LogicalTypeId::SMALLINT ||
+           id == LogicalTypeId::INTEGER || id == LogicalTypeId::BIGINT ||
+           id == LogicalTypeId::DATE || id == LogicalTypeId::TIMESTAMP ||
+           id == LogicalTypeId::TIMESTAMP_TZ;
+}
+
+bool ShouldPreferGpuUngroupedFixedAgg(ClientContext &context, const NativePlan &plan) {
+    const char *cpu_env = std::getenv("TQEX_TZDB_CPU_FAST_PATH");
+    if (cpu_env && std::strcmp(cpu_env, "force") == 0) {
+        return false;
+    }
+    const char *force_env = std::getenv("TQEX_CPU_EXEC_FORCE");
+    if (force_env && force_env[0] == '1' && force_env[1] == '\0') {
+        return false;
+    }
+    if (!NativeAggregateBackend::HasFastGpuDeviceNode() || !TqexGpuStoreEnabled()) {
+        return false;
+    }
+    if (plan.kind != NativePlanKind::UNGROUPED_AGGREGATE_SCAN &&
+        plan.kind != NativePlanKind::LINEAR_AGGREGATE_SCAN) {
+        return false;
+    }
+    if (!plan.scan || !plan.scan->bind_data || plan.scan->function.name != "seq_scan") {
+        return false;
+    }
+    // Route unfiltered full-table fixed value aggregates over large tables (>= 1M rows) to GPU A0
+    // so hot runs stay resident on GPU instead of repeating CPU .tzdb decodes, while keeping
+    // small tables (< 1M rows) and filtered pure COUNT(*) on the zero-GPU-load CPU fast path.
+    if (!plan.filter_clauses.empty() || plan.filter_root_index >= 0 ||
+        (plan.scan->table_filters && !plan.scan->table_filters->filters.empty()) ||
+        !plan.string_filters.empty() || !plan.string_transforms.empty() || plan.string_case ||
+        !plan.expression_instructions.empty() || !plan.varchar_dictionary_requests.empty()) {
+        return false;
+    }
+    bool has_value_agg = false;
+    if (plan.kind == NativePlanKind::LINEAR_AGGREGATE_SCAN) {
+        has_value_agg = !plan.linear_aggregate_specs.empty();
+    } else {
+        for (size_t i = 0u; i < plan.aggregates.size(); ++i) {
+            const auto &agg = plan.aggregates[i];
+            if (agg.string_distinct || agg.decimal_product_sum) {
+                return false;
+            }
+            const int32_t k = agg.backend_spec.kind;
+            if (k == TQEX_AGGREGATE_KIND_COUNT_STAR) {
+                continue;
+            }
+            if (k != TQEX_AGGREGATE_KIND_SUM && k != TQEX_AGGREGATE_KIND_AVG &&
+                k != TQEX_AGGREGATE_KIND_MIN && k != TQEX_AGGREGATE_KIND_MAX &&
+                k != TQEX_AGGREGATE_KIND_COUNT_VALUE) {
+                return false;
+            }
+            if (agg.backend_spec.input_index < 0 ||
+                static_cast<idx_t>(agg.backend_spec.input_index) >=
+                    plan.scan->output_types.size() ||
+                !IsGpuUngroupedFixedAggType(
+                    plan.scan->output_types[agg.backend_spec.input_index])) {
+                return false;
+            }
+            has_value_agg = true;
+        }
+    }
+    if (!has_value_agg) {
+        return false;
+    }
+    auto &tbl = plan.scan->bind_data->Cast<TableScanBindData>().table;
+    if (!tbl.IsDuckTable()) {
+        return false;
+    }
+    std::shared_ptr<TzdbTableHandle> tz =
+        FindTzdbForDuckTable(context, tbl.Cast<DuckTableEntry>());
+    return tz && tz->total_rows() >= 1000000ULL;
+}
+
 unique_ptr<NodeStatistics> TzdbShellScanCardinality(ClientContext &context,
                                                     const FunctionData *bind_data_p) {
     if (bind_data_p) {
@@ -1457,6 +1670,9 @@ void CapturePreOptimizedSemanticFilters(OptimizerExtensionInput &input,
     const auto epoch = state->BeginOptimizerPlanning();
     if (GetTqexExecutionMode(input.context) == TqexExecutionMode::DUCKDB ||
         PlanContainsStatusFunction(target)) {
+        if (PlanContainsHookStatusCall(target)) {
+            MarkHookStatusObserved(state.get());
+        }
         state->AbandonOptimizerPlanning(epoch);
         return;
     }
@@ -1558,6 +1774,9 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
         active_plan->type == LogicalOperatorType::LOGICAL_PRAGMA ||
         active_plan->type == LogicalOperatorType::LOGICAL_TRANSACTION ||
         PlanContainsStatusFunction(*active_plan)) {
+        if (PlanContainsHookStatusCall(*active_plan)) {
+            MarkHookStatusObserved(state.get());
+        }
         state->InvalidateOptimizerPlanning();
         return;
     }
@@ -1646,22 +1865,27 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                     // 2) Cold-process (before GPU init) cost-based compressed-domain CPU execution
                     //    for small/ZoneMap-pruned .tzdb queries in mode="auto" (!require_native),
                     //    avoiding CUDA/HIP driver load on tiny queries.
-                    auto candidate = LowerTqexPlan(*active_plan);
-                    if (candidate.plan && candidate.decision.supported) {
-                        if (IsCleanStorageMetadataOnlyPlan(input.context, *candidate.plan)) {
-                            if (candidate.plan->kind != NativePlanKind::CONSTANT_ROW &&
-                                candidate.plan->kind != NativePlanKind::EMPTY_RESULT) {
-                                candidate.plan->storage_metadata_only = true;
+                    const bool gpu_ready_now = NativeAggregateBackend::IsFastScanReadyNow();
+                    if (!gpu_ready_now || CanBeCleanStorageMetadataOnlyShape(*active_plan)) {
+                        auto candidate = LowerTqexPlan(*active_plan);
+                        if (candidate.plan && candidate.decision.supported) {
+                            if (IsCleanStorageMetadataOnlyPlan(input.context, *candidate.plan)) {
+                                if (candidate.plan->kind != NativePlanKind::CONSTANT_ROW &&
+                                    candidate.plan->kind != NativePlanKind::EMPTY_RESULT) {
+                                    candidate.plan->storage_metadata_only = true;
+                                }
+                                whole_query_claimed = true;
+                                state->CaptureNativeCandidate(epoch, std::move(candidate));
+                            } else if (!gpu_ready_now &&
+                                       exec_mode == TqexExecutionMode::AUTO && !require_native &&
+                                       !ShouldPreferGpuUngroupedFixedAgg(input.context,
+                                                                         *candidate.plan) &&
+                                       IsSmallTzdbCpuPlanEligible(input.context, *candidate.plan,
+                                                                  exec_mode)) {
+                                candidate.plan->cpu_small_tzdb_eligible = true;
+                                whole_query_claimed = true;
+                                state->CaptureNativeCandidate(epoch, std::move(candidate));
                             }
-                            whole_query_claimed = true;
-                            state->CaptureNativeCandidate(epoch, std::move(candidate));
-                        } else if (!NativeAggregateBackend::IsFastScanReadyNow() &&
-                                   exec_mode == TqexExecutionMode::AUTO && !require_native &&
-                                   IsSmallTzdbCpuPlanEligible(input.context, *candidate.plan,
-                                                              exec_mode)) {
-                            candidate.plan->cpu_small_tzdb_eligible = true;
-                            whole_query_claimed = true;
-                            state->CaptureNativeCandidate(epoch, std::move(candidate));
                         }
                     }
                 }
@@ -1685,7 +1909,9 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
         }
     }
 
-    state->CapturePlan(*active_plan);
+    if (ShouldCapturePlanJson(*active_plan, is_explain, state.get())) {
+        state->CapturePlan(*active_plan);
+    }
 
     if (whole_query_claimed || provenance_rejected || forced_unknown) {
         return;
@@ -1857,6 +2083,9 @@ RebindQueryInfo TqexClientContextState::OnFinalizePrepare(ClientContext &context
         return RebindQueryInfo::DO_NOT_REBIND;
     }
     if (PhysicalPlanContainsStatusFunction(prepared_statement.physical_plan->Root())) {
+        if (PhysicalPlanContainsHookStatusCall(prepared_statement.physical_plan->Root())) {
+            MarkHookStatusObserved(this);
+        }
         InvalidateOptimizerPlanning();
         return RebindQueryInfo::DO_NOT_REBIND;
     }

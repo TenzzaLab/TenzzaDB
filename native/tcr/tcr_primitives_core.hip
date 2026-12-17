@@ -25,6 +25,11 @@
 #include <utility>
 #include <vector>
 
+namespace tqex_gpu_store_internal {
+void DrainNonTcrIdleScratchPools();
+std::shared_ptr<GpuFixedCol> LookupFixedCompMruFlat(const std::shared_ptr<GpuFixedCompCol> &col);
+} // namespace tqex_gpu_store_internal
+
 namespace tqex_tcr_core {
 namespace {
 
@@ -99,18 +104,71 @@ inline tqex_arena_pool::ExecLane LaneForBytes(size_t need_bytes) {
                : tqex_arena_pool::ExecLane::HEAVY;
 }
 
+// Immortal per-device0 pool of timing-disabled events so DefaultStreamFence avoids
+// per-op hipEventCreateWithFlags/hipEventDestroy WDDM driver thunks on hot paths.
+struct TcrFenceEventPool {
+    static constexpr size_t kMaxCachedEvents = 64u;
+    std::mutex mu;
+    std::vector<hipEvent_t> free_events;
+};
+
+inline TcrFenceEventPool &FenceEventPool() {
+    static auto *pool = new TcrFenceEventPool();
+    return *pool;
+}
+
+inline hipEvent_t AcquireFenceEvent(int32_t device_id) {
+    if (device_id == 0) {
+        auto &pool = FenceEventPool();
+        std::lock_guard<std::mutex> lk(pool.mu);
+        if (!pool.free_events.empty()) {
+            hipEvent_t ev = pool.free_events.back();
+            pool.free_events.pop_back();
+            return ev;
+        }
+    }
+    hipEvent_t ev = nullptr;
+    if (HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return nullptr;
+    return ev;
+}
+
+inline void ReleaseFenceEvent(hipEvent_t ev, int32_t device_id) {
+    if (ev == nullptr) return;
+    if (device_id == 0 && hipEventQuery(ev) == hipSuccess) {
+        auto &pool = FenceEventPool();
+        std::lock_guard<std::mutex> lk(pool.mu);
+        if (pool.free_events.size() < TcrFenceEventPool::kMaxCachedEvents) {
+            pool.free_events.push_back(ev);
+            return;
+        }
+    } else {
+        (void)hipGetLastError();
+    }
+    (void)hipEventDestroy(ev);
+}
+
 // Orders a non-blocking ArenaPool stream after any pending legacy default-stream
 // (stream 0) work via a GPU-side event without stalling other non-blocking slots.
 // Declare before ExecSlotLease so slot teardown syncs the stream prior to destroy.
 struct DefaultStreamFence {
     hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        if (HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return false;
+    int32_t dev_id = -1;
+    bool Wait(hipStream_t stream, int32_t device_id = -1) {
+        if (device_id < 0) {
+            int cur = -1;
+            if (hipGetDevice(&cur) == hipSuccess) device_id = cur;
+        }
+        dev_id = device_id;
+        ev = AcquireFenceEvent(dev_id);
+        if (ev == nullptr) return false;
         return !HipFail(hipEventRecord(ev, nullptr)) &&
                !HipFail(hipStreamWaitEvent(stream, ev, 0u));
     }
     ~DefaultStreamFence() {
-        if (ev != nullptr) (void)hipEventDestroy(ev);
+        if (ev != nullptr) {
+            ReleaseFenceEvent(ev, dev_id);
+            ev = nullptr;
+        }
     }
 };
 
@@ -454,10 +512,65 @@ __global__ void GatherVarcharMetaKernel(const uint32_t *src_offsets, const uint3
     if (local_null != 0u) atomicOr(&d_flags[1], 1u);
 }
 
+#if defined(TQEX_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+// Warp-cooperative coalesced flat byte copy for strings >= 16 bytes.
+// Caller MUST invoke with all 32 lanes of each warp converged (warp-uniform loop condition).
+__device__ __forceinline__ void WarpCooperativeFlatCopy(const uint8_t *flat_src, uint8_t *flat_dst,
+                                                        uint32_t flat_len, bool need_warp_copy) {
+    const uint32_t lane_id = threadIdx.x & 31u;
+    uint32_t active_mask = __ballot_sync(0xFFFFFFFFu, need_warp_copy);
+    while (active_mask != 0u) {
+        const int src_lane = __ffs(static_cast<int>(active_mask)) - 1;
+        active_mask &= (active_mask - 1u);
+
+        const unsigned long long s_addr = __shfl_sync(
+            0xFFFFFFFFu, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(flat_src)),
+            src_lane);
+        const unsigned long long d_addr = __shfl_sync(
+            0xFFFFFFFFu, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(flat_dst)),
+            src_lane);
+        const uint32_t n = __shfl_sync(0xFFFFFFFFu, flat_len, src_lane);
+
+        const uint8_t *src_p = reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(s_addr));
+        uint8_t *dst_p = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(d_addr));
+        for (uint32_t j = lane_id; j < n; j += 32u) {
+            dst_p[j] = __ldg(src_p + j);
+        }
+    }
+}
+#endif
+
 __global__ void CopyVarcharGatherKernel(const uint8_t *src_chars, const uint32_t *src_offsets,
                                         const int32_t *indices, const uint32_t *dst_offsets,
                                         const uint32_t *dst_lengths, uint64_t out_count,
                                         uint8_t *dst_chars) {
+#if defined(TQEX_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * blockDim.x;
+         block_row < out_count; block_row += block_stride) {
+        const uint64_t row = block_row + threadIdx.x;
+        const uint8_t *flat_src = nullptr;
+        uint8_t *flat_dst = nullptr;
+        uint32_t flat_len = 0u;
+        bool need_warp_copy = false;
+        if (row < out_count) {
+            const uint32_t len = dst_lengths[row];
+            if (len > 0u) {
+                const uint8_t *sp = src_chars + src_offsets[static_cast<uint64_t>(indices[row])];
+                uint8_t *dp = dst_chars + dst_offsets[row];
+                if (len < 16u) {
+                    for (uint32_t k = 0u; k < len; ++k) dp[k] = __ldg(sp + k);
+                } else {
+                    flat_src = sp;
+                    flat_dst = dp;
+                    flat_len = len;
+                    need_warp_copy = true;
+                }
+            }
+        }
+        WarpCooperativeFlatCopy(flat_src, flat_dst, flat_len, need_warp_copy);
+    }
+#else
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          row < out_count; row += stride) {
@@ -467,6 +580,7 @@ __global__ void CopyVarcharGatherKernel(const uint8_t *src_chars, const uint32_t
         uint8_t *dp = dst_chars + dst_offsets[row];
         for (uint32_t k = 0u; k < len; ++k) dp[k] = sp[k];
     }
+#endif
 }
 
 template <typename T>
@@ -538,64 +652,63 @@ int32_t DispatchGatherVarchar(const TqexTcrColumnView *src, const int32_t *d_ind
     auto sc = tqex_arena_pool::ArenaPool().Acquire(LaneForBytes(need), need, device_id);
     if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) return TQEX_TCR_ERR_DEVICE_ALLOC;
 
+    struct VarcharMetaDev {
+        uint32_t flags[2];
+        unsigned long long total_bytes;
+    };
+    static_assert(sizeof(VarcharMetaDev) == 16u, "VarcharMetaDev layout");
+
     hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    if (!fence.Wait(stream, device_id)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
     BumpAlloc ba(sc.d_base(), sc.d_cap());
-    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
-    auto *d_total_bytes = ba.Alloc<unsigned long long>(1u);
+    auto *d_meta = ba.Alloc<VarcharMetaDev>(1u);
     uint32_t *d_len = ba.Alloc<uint32_t>(scan_count);
     void *d_temp = ba.AllocBytes(temp_alloc);
-    if (!d_flags || !d_total_bytes || !d_len || !d_temp) return TQEX_TCR_ERR_DEVICE_ALLOC;
+    if (!d_meta || !d_len || !d_temp) return TQEX_TCR_ERR_DEVICE_ALLOC;
 
-    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
-        HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream))) {
+    if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(VarcharMetaDev), stream))) {
         return TQEX_TCR_ERR_KERNEL_LAUNCH;
     }
 
     const uint32_t grid = GridBlocksFor(out_count);
     GatherVarcharMetaKernel<<<grid, kBlockThreads, 0, stream>>>(
         src->offsets, src->lengths, src->valid_bits, src->row_count, src->byte_count, d_indices,
-        out_count, allow_null_sentinel, d_len, dst_out->lengths, dst_out->valid_bits, d_flags,
-        d_total_bytes);
+        out_count, allow_null_sentinel, d_len, dst_out->lengths, dst_out->valid_bits,
+        d_meta->flags, &d_meta->total_bytes);
     if (HipFail(hipGetLastError())) return TQEX_TCR_ERR_KERNEL_LAUNCH;
 
-    struct VarcharMetaHost {
-        uint32_t oob;
-        uint32_t any_null;
-        unsigned long long total_bytes;
-    };
-    auto *h_meta = reinterpret_cast<VarcharMetaHost *>(sc.h_meta());
-    if (HipFail(hipMemcpyAsync(&h_meta->oob, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
-                               stream)) ||
-        HipFail(hipMemcpyAsync(&h_meta->total_bytes, d_total_bytes, sizeof(unsigned long long),
-                               hipMemcpyDeviceToHost, stream)) ||
-        HipFail(hipStreamSynchronize(stream))) {
-        return TQEX_TCR_ERR_KERNEL_LAUNCH;
-    }
-
-    if (h_meta->oob != 0u) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
-    const uint64_t total_bytes = static_cast<uint64_t>(h_meta->total_bytes);
-    if (total_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-        return TQEX_TCR_ERR_OVERFLOW;
-    }
-    if (total_bytes > 0u && (!dst_out->data || !src->data)) return TQEX_TCR_ERR_INVALID_ARG;
-
+    // Overlap ExclusiveSum with D2H metadata readback so empty-string gathers need only 1 sync.
     size_t exec_temp = temp_alloc;
     if (HipFail(tqex_tcr_prim::ExclusiveSum(d_temp, exec_temp, d_len, dst_out->offsets, scan_count,
                                             stream))) {
         return TQEX_TCR_ERR_KERNEL_LAUNCH;
     }
+
+    auto *h_meta = reinterpret_cast<VarcharMetaDev *>(sc.h_meta());
+    if (HipFail(hipMemcpyAsync(h_meta, d_meta, sizeof(VarcharMetaDev), hipMemcpyDeviceToHost,
+                               stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    }
+
+    if (h_meta->flags[0] != 0u) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
+    const uint64_t total_bytes = static_cast<uint64_t>(h_meta->total_bytes);
+    if (total_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        return TQEX_TCR_ERR_OVERFLOW;
+    }
     if (total_bytes > 0u) {
+        if (!dst_out->data || !src->data) return TQEX_TCR_ERR_INVALID_ARG;
         CopyVarcharGatherKernel<<<grid, kBlockThreads, 0, stream>>>(
             static_cast<const uint8_t *>(src->data), src->offsets, d_indices, dst_out->offsets,
             d_len, out_count, static_cast<uint8_t *>(dst_out->data));
-        if (HipFail(hipGetLastError())) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+        if (HipFail(hipGetLastError())) {
+            return TQEX_TCR_ERR_KERNEL_LAUNCH;
+        }
     }
-    if (HipFail(hipStreamSynchronize(stream))) return TQEX_TCR_ERR_KERNEL_LAUNCH;
 
     dst_out->row_count = out_count;
     dst_out->byte_count = total_bytes;
-    dst_out->has_nulls = (h_meta->any_null != 0u) ? 1u : 0u;
+    dst_out->has_nulls = (h_meta->flags[1] != 0u) ? 1u : 0u;
     return TQEX_TCR_OK;
 }
 
@@ -603,10 +716,9 @@ int32_t DispatchGatherVarchar(const TqexTcrColumnView *src, const int32_t *d_ind
 // Resident GpuColumnStore Zero-Copy Unpack & Late-Materialization Gather
 // ---------------------------------------------------------------------------
 
-__device__ __forceinline__ uint32_t FindSegForRowCoreDev(
-    const tqex_gpu_store_internal::FixedCompSegDesc *segs, uint32_t num_segs, uint64_t row_id) {
-    uint32_t lo = 0u;
-    uint32_t hi = num_segs;
+__device__ __forceinline__ uint32_t FindSegForRowBoundedCoreDev(
+    const tqex_gpu_store_internal::FixedCompSegDesc *segs, uint32_t lo, uint32_t hi,
+    uint64_t row_id) {
     while (lo + 1u < hi) {
         const uint32_t mid = lo + ((hi - lo) >> 1u);
         if (segs[mid].row_start <= row_id) {
@@ -616,6 +728,11 @@ __device__ __forceinline__ uint32_t FindSegForRowCoreDev(
         }
     }
     return lo;
+}
+
+__device__ __forceinline__ uint32_t FindSegForRowCoreDev(
+    const tqex_gpu_store_internal::FixedCompSegDesc *segs, uint32_t num_segs, uint64_t row_id) {
+    return FindSegForRowBoundedCoreDev(segs, 0u, num_segs, row_id);
 }
 
 __device__ __forceinline__ uint32_t FindRleRunCoreDev(const uint32_t *prefix, uint32_t n_runs,
@@ -633,25 +750,88 @@ __device__ __forceinline__ uint32_t FindRleRunCoreDev(const uint32_t *prefix, ui
     return lo;
 }
 
+__device__ __forceinline__ uint16_t ReadUnalignedU16CoreDev(const uint8_t *p) {
+    return static_cast<uint16_t>(static_cast<uint32_t>(p[0]) |
+                                 (static_cast<uint32_t>(p[1]) << 8u));
+}
+
+__device__ __forceinline__ uint32_t ReadUnalignedU32CoreDev(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u) |
+           (static_cast<uint32_t>(p[2]) << 16u) | (static_cast<uint32_t>(p[3]) << 24u);
+}
+
+__device__ __forceinline__ uint64_t ReadUnalignedU64CoreDev(const uint8_t *p) {
+    return static_cast<uint64_t>(ReadUnalignedU32CoreDev(p)) |
+           (static_cast<uint64_t>(ReadUnalignedU32CoreDev(p + 4)) << 32u);
+}
+
 __device__ __forceinline__ uint64_t ReadUnalignedRawUCoreDev(const uint8_t *p, uint8_t w) {
-    uint64_t v = 0ULL;
-    for (uint8_t b = 0u; b < w; ++b) {
-        v |= static_cast<uint64_t>(p[b]) << (static_cast<uint32_t>(b) * 8u);
-    }
-    return v;
+    if (w == 1u) return static_cast<uint64_t>(p[0]);
+    if (w == 2u) return static_cast<uint64_t>(ReadUnalignedU16CoreDev(p));
+    if (w == 4u) return static_cast<uint64_t>(ReadUnalignedU32CoreDev(p));
+    return ReadUnalignedU64CoreDev(p);
+}
+
+__device__ __forceinline__ uint64_t ReadAlignedRawUCoreDev(const uint8_t *p, uint8_t w) {
+    if (w == 1u) return static_cast<uint64_t>(p[0]);
+    if (w == 2u) return static_cast<uint64_t>(*reinterpret_cast<const uint16_t *>(p));
+    if (w == 4u) return static_cast<uint64_t>(*reinterpret_cast<const uint32_t *>(p));
+    return *reinterpret_cast<const uint64_t *>(p);
 }
 
 __device__ __forceinline__ int64_t ExtendFixedRawCoreDev(uint64_t raw, uint8_t w, uint8_t sgn) {
-    if (sgn == 0u) return static_cast<int64_t>(raw);
-    if (w == 1u) return static_cast<int64_t>(static_cast<int8_t>(raw));
-    if (w == 2u) return static_cast<int64_t>(static_cast<int16_t>(raw));
-    if (w == 4u) return static_cast<int64_t>(static_cast<int32_t>(raw));
+    if (w == 1u) {
+        return sgn ? static_cast<int64_t>(static_cast<int8_t>(raw))
+                   : static_cast<int64_t>(static_cast<uint8_t>(raw));
+    }
+    if (w == 2u) {
+        return sgn ? static_cast<int64_t>(static_cast<int16_t>(raw))
+                   : static_cast<int64_t>(static_cast<uint16_t>(raw));
+    }
+    if (w == 4u) {
+        return sgn ? static_cast<int64_t>(static_cast<int32_t>(raw))
+                   : static_cast<int64_t>(static_cast<uint32_t>(raw));
+    }
     return static_cast<int64_t>(raw);
 }
 
-__device__ __forceinline__ bool SegRowValidCoreDev(
-    const tqex_gpu_store_internal::FixedCompSegDesc &seg, const uint64_t *d_valid_bits,
-    uint32_t local_row) {
+// Trivially constructible subset of FixedCompSegDesc safe for __shared__ block caching.
+struct CoreSegCachePod {
+    uint64_t row_start;
+    uint64_t payload_off;
+    uint64_t valid_off;
+    int64_t const_val;
+    uint32_t row_count;
+    uint32_t aux_off;
+    uint32_t entry_count;
+    uint32_t rle_prefix_off;
+    int32_t encoding;
+    uint8_t src_width;
+    uint8_t is_signed;
+    uint8_t valid_kind;
+};
+
+__device__ __forceinline__ CoreSegCachePod LoadCoreSegPod(
+    const tqex_gpu_store_internal::FixedCompSegDesc &s) {
+    CoreSegCachePod p;
+    p.row_start = s.row_start;
+    p.payload_off = s.payload_off;
+    p.valid_off = s.valid_off;
+    p.const_val = s.const_val;
+    p.row_count = s.row_count;
+    p.aux_off = s.aux_off;
+    p.entry_count = s.entry_count;
+    p.rle_prefix_off = s.rle_prefix_off;
+    p.encoding = s.encoding;
+    p.src_width = s.src_width;
+    p.is_signed = s.is_signed;
+    p.valid_kind = s.valid_kind;
+    return p;
+}
+
+__device__ __forceinline__ bool SegRowValidPodCoreDev(const CoreSegCachePod &seg,
+                                                      const uint64_t *d_valid_bits,
+                                                      uint32_t local_row) {
     if (seg.valid_kind == tqex_gpu_store::TQEX_VALID_ALL_VALID) return true;
     if (seg.valid_kind == tqex_gpu_store::TQEX_VALID_ALL_NULL) return false;
     if (!d_valid_bits) return true;
@@ -716,8 +896,9 @@ __global__ void GatherFromStoreFixedKernel(const void *__restrict__ src_data, ui
     if (local_null != 0u) atomicOr(&d_flags[1], 1u);
 }
 
-// Direct point-gather from GpuFixedCompCol (CONST_ALL_NULL, CONST_VAL, UNCOMPRESSED, RLE)
-// without materializing a full-column lazy_flat buffer when out_count is selective.
+// Direct point-gather from GpuFixedCompCol (CONST_ALL_NULL, CONST_VAL, UNCOMPRESSED, RLE,
+// and O(1) random-access BitPacking CONSTANT/CONSTANT_DELTA/FOR) without materializing a
+// full-column flat buffer when out_count is selective.
 template <typename DstT, bool RawBitsMode>
 __global__ void GatherFromFixedCompDirectKernel(
     const tqex_gpu_store_internal::FixedCompSegDesc *__restrict__ d_segs, uint32_t num_segs,
@@ -727,13 +908,53 @@ __global__ void GatherFromFixedCompDirectKernel(
     DstT *__restrict__ dst_data, uint64_t *__restrict__ dst_valid,
     uint32_t *__restrict__ d_flags) {
     __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint32_t s_blk_si;
+    __shared__ CoreSegCachePod s_blk_seg;
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     uint32_t local_oob = 0u;
     uint32_t local_null = 0u;
+    uint32_t local_bp_fallback = 0u;
+    uint32_t last_si = 0u;
+    bool has_last_seg = false;
+    CoreSegCachePod cached_seg{};
 
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
          block_row < out_count; block_row += block_stride) {
+        if (tid == 0u) {
+            const int32_t idx0 = indices[block_row];
+            if (idx0 >= 0 && static_cast<uint64_t>(idx0) < src_rows) {
+                const uint64_t uidx0 = static_cast<uint64_t>(idx0);
+                if (!has_last_seg || uidx0 < cached_seg.row_start ||
+                    uidx0 >= cached_seg.row_start + cached_seg.row_count) {
+                    if (has_last_seg && last_si + 1u < num_segs) {
+                        const auto next_s = d_segs[last_si + 1u];
+                        if (uidx0 >= next_s.row_start &&
+                            uidx0 < next_s.row_start + next_s.row_count) {
+                            ++last_si;
+                            cached_seg = LoadCoreSegPod(next_s);
+                        } else {
+                            const uint32_t lo =
+                                (uidx0 >= cached_seg.row_start) ? last_si : 0u;
+                            const uint32_t hi =
+                                (uidx0 >= cached_seg.row_start) ? num_segs : last_si;
+                            last_si = FindSegForRowBoundedCoreDev(d_segs, lo, hi, uidx0);
+                            cached_seg = LoadCoreSegPod(d_segs[last_si]);
+                        }
+                    } else {
+                        last_si = FindSegForRowCoreDev(d_segs, num_segs, uidx0);
+                        cached_seg = LoadCoreSegPod(d_segs[last_si]);
+                    }
+                    has_last_seg = true;
+                }
+                s_blk_si = last_si;
+                s_blk_seg = cached_seg;
+            } else {
+                s_blk_si = 0xFFFFFFFFu;
+            }
+        }
+        __syncthreads();
+
         const uint64_t row = block_row + tid;
         uint8_t valid_flag = 0u;
         if (row < out_count) {
@@ -744,11 +965,45 @@ __global__ void GatherFromFixedCompDirectKernel(
                 else local_oob = 1u;
             } else {
                 const uint64_t uidx = static_cast<uint64_t>(idx);
-                const uint32_t si = FindSegForRowCoreDev(d_segs, num_segs, uidx);
-                const auto seg = d_segs[si];
+                CoreSegCachePod seg{};
+                if (s_blk_si != 0xFFFFFFFFu && uidx >= s_blk_seg.row_start &&
+                    uidx < s_blk_seg.row_start + s_blk_seg.row_count) {
+                    seg = s_blk_seg;
+                } else if (has_last_seg && uidx >= cached_seg.row_start &&
+                           uidx < cached_seg.row_start + cached_seg.row_count) {
+                    seg = cached_seg;
+                } else {
+                    bool resolved = false;
+                    if (s_blk_si != 0xFFFFFFFFu && s_blk_si + 1u < num_segs) {
+                        const auto next_s = d_segs[s_blk_si + 1u];
+                        if (uidx >= next_s.row_start &&
+                            uidx < next_s.row_start + next_s.row_count) {
+                            last_si = s_blk_si + 1u;
+                            cached_seg = LoadCoreSegPod(next_s);
+                            has_last_seg = true;
+                            seg = cached_seg;
+                            resolved = true;
+                        }
+                    }
+                    if (!resolved) {
+                        uint32_t lo = 0u;
+                        uint32_t hi = num_segs;
+                        if (has_last_seg) {
+                            if (uidx >= cached_seg.row_start) {
+                                lo = last_si;
+                            } else {
+                                hi = last_si;
+                            }
+                        }
+                        last_si = FindSegForRowBoundedCoreDev(d_segs, lo, hi, uidx);
+                        cached_seg = LoadCoreSegPod(d_segs[last_si]);
+                        has_last_seg = true;
+                        seg = cached_seg;
+                    }
+                }
                 const uint32_t lr = static_cast<uint32_t>(uidx - seg.row_start);
                 if (seg.encoding == tqex_gpu_store::TQEX_FIXED_SEG_CONST_ALL_NULL ||
-                    !SegRowValidCoreDev(seg, d_valid_bits, lr)) {
+                    !SegRowValidPodCoreDev(seg, d_valid_bits, lr)) {
                     dst_data[row] = DstT{};
                     local_null = 1u;
                 } else {
@@ -757,14 +1012,73 @@ __global__ void GatherFromFixedCompDirectKernel(
                         raw_u = static_cast<uint64_t>(seg.const_val);
                     } else if (seg.encoding == tqex_gpu_store::TQEX_FIXED_SEG_UNCOMPRESSED) {
                         const uint8_t *base = d_payload + seg.payload_off;
-                        raw_u = ReadUnalignedRawUCoreDev(
+                        raw_u = ReadAlignedRawUCoreDev(
                             base + static_cast<size_t>(lr) * seg.src_width, seg.src_width);
                     } else if (seg.encoding == tqex_gpu_store::TQEX_FIXED_SEG_RLE) {
-                        const uint32_t *pref = d_rle_prefix + seg.rle_prefix_off;
-                        const uint8_t *vals = d_payload + seg.payload_off + 8u;
-                        const uint32_t rk = FindRleRunCoreDev(pref, seg.entry_count, lr);
-                        raw_u = ReadUnalignedRawUCoreDev(
-                            vals + static_cast<size_t>(rk) * seg.src_width, seg.src_width);
+                        if (d_rle_prefix != nullptr && seg.entry_count > 0u) {
+                            const uint32_t *pref = d_rle_prefix + seg.rle_prefix_off;
+                            const uint8_t *vals = d_payload + seg.payload_off + 8u;
+                            const uint32_t rk = FindRleRunCoreDev(pref, seg.entry_count, lr);
+                            raw_u = ReadAlignedRawUCoreDev(
+                                vals + static_cast<size_t>(rk) * seg.src_width, seg.src_width);
+                        } else {
+                            raw_u = 0ULL;
+                            local_bp_fallback = 1u;
+                        }
+                    } else if (seg.encoding == tqex_gpu_store::TQEX_FIXED_SEG_BITPACKING) {
+                        constexpr uint32_t kCoreBpGroupSize = 2048u;
+                        const uint8_t *seg_base = d_payload + seg.payload_off;
+                        const uint32_t g = lr >> 11u;
+                        const uint32_t gi = lr & (kCoreBpGroupSize - 1u);
+                        const uint32_t meta_pos = seg.aux_off - (g + 1u) * 4u;
+                        const uint32_t enc = ReadUnalignedU32CoreDev(seg_base + meta_pos);
+                        const uint8_t mode = static_cast<uint8_t>(enc >> 24u);
+                        const uint32_t off = enc & 0x00FFFFFFu;
+                        const uint8_t *gptr = seg_base + off;
+                        const uint8_t w = seg.src_width;
+                        const uint8_t max_bits = static_cast<uint8_t>(w * 8u);
+                        if (mode == tqex_gpu_store::TQEX_BP_CONSTANT) {
+                            raw_u = ReadUnalignedRawUCoreDev(gptr, w);
+                        } else if (mode == tqex_gpu_store::TQEX_BP_CONSTANT_DELTA) {
+                            const uint64_t frame_raw = ReadUnalignedRawUCoreDev(gptr, w);
+                            const uint64_t step_raw = ReadUnalignedRawUCoreDev(gptr + w, w);
+                            raw_u = step_raw * static_cast<uint64_t>(gi) + frame_raw;
+                        } else if (mode == tqex_gpu_store::TQEX_BP_FOR) {
+                            const uint64_t frame_raw = ReadUnalignedRawUCoreDev(gptr, w);
+                            uint32_t bw =
+                                static_cast<uint32_t>(ReadUnalignedRawUCoreDev(gptr + w, w));
+                            if (bw > max_bits) bw = max_bits;
+                            uint64_t u = 0ULL;
+                            if (bw > 0u) {
+                                const uint32_t sb = gi >> 5u;
+                                const uint32_t lane = gi & 31u;
+                                const uint8_t *sub_ptr =
+                                    gptr + 2u * w + static_cast<size_t>(sb) * 4u * bw;
+                                const uint32_t bit_pos = lane * bw;
+                                const uint32_t widx = bit_pos >> 5u;
+                                const uint32_t shift = bit_pos & 31u;
+                                u = static_cast<uint64_t>(ReadUnalignedU32CoreDev(
+                                        sub_ptr + static_cast<size_t>(widx) * 4u)) >>
+                                    shift;
+                                if (shift + bw > 32u) {
+                                    u |= static_cast<uint64_t>(ReadUnalignedU32CoreDev(
+                                             sub_ptr + static_cast<size_t>(widx + 1u) * 4u))
+                                         << (32u - shift);
+                                }
+                                if (shift + bw > 64u) {
+                                    u |= static_cast<uint64_t>(ReadUnalignedU32CoreDev(
+                                             sub_ptr + static_cast<size_t>(widx + 2u) * 4u))
+                                         << (64u - shift);
+                                }
+                                if (bw < 64u) {
+                                    u &= (1ULL << bw) - 1ULL;
+                                }
+                            }
+                            raw_u = u + frame_raw;
+                        } else {
+                            raw_u = 0ULL;
+                            local_bp_fallback = 1u;
+                        }
                     } else {
                         raw_u = 0ULL;
                         local_oob = 1u;
@@ -783,10 +1097,14 @@ __global__ void GatherFromFixedCompDirectKernel(
             }
         }
         PackBlockValidBits(s_valid, valid_flag, block_row, out_count, dst_valid);
+        if (dst_valid == nullptr && block_row + block_stride < out_count) {
+            __syncthreads();
+        }
     }
 
     if (local_oob != 0u) atomicOr(&d_flags[0], 1u);
     if (local_null != 0u) atomicOr(&d_flags[1], 1u);
+    if (local_bp_fallback != 0u) atomicOr(&d_flags[2], 1u);
 }
 
 template <typename DstT, bool RawBitsMode>
@@ -802,24 +1120,21 @@ int32_t DispatchGatherFixedFromStore(const TqexTcrColumnView *src, const int32_t
     if (!entry) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
 
     // Fast selective late-materialization gather directly from compressed segments when no
-    // lazy_flat exists yet and segments do not use BitPacking (always true for .tzdb).
+    // warm flat or MRU-cached flat view exists yet (including O(1) random-access FOR/CONST
+    // BitPacking segments up to 50% selectivity, avoiding full-column unpack + MRU churn).
     bool use_direct_comp = false;
     std::shared_ptr<tqex_gpu_store_internal::GpuFixedCol> flat;
     if (entry->layout == tqex_gpu_store::COL_FIXED && entry->fixed) {
         flat = entry->fixed;
     } else if (entry->layout == tqex_gpu_store::COL_FIXED_COMP && entry->fixed_comp) {
         flat = tqex_gpu_store_internal::Store().GetLazyFlat(entry);
+        if (!flat) {
+            flat = tqex_gpu_store_internal::LookupFixedCompMruFlat(entry->fixed_comp);
+        }
         const auto &fc = *entry->fixed_comp;
-        if (!flat && d_indices != nullptr && out_count < (fc.total_rows >> 3u) &&
+        if (!flat && d_indices != nullptr && out_count <= (fc.total_rows >> 1u) &&
             fc.num_segs > 0u && fc.d_segs != nullptr) {
-            bool has_bp = false;
-            for (uint32_t s = 0u; s < fc.num_segs; ++s) {
-                if (fc.h_segs[s].encoding == tqex_gpu_store::TQEX_FIXED_SEG_BITPACKING) {
-                    has_bp = true;
-                    break;
-                }
-            }
-            if (!has_bp && (!RawBitsMode || fc.src_width == sizeof(DstT))) {
+            if (!RawBitsMode || fc.src_width == sizeof(DstT)) {
                 use_direct_comp = true;
             }
         }
@@ -836,45 +1151,66 @@ int32_t DispatchGatherFixedFromStore(const TqexTcrColumnView *src, const int32_t
         if (RawBitsMode && flat->width != sizeof(DstT)) return TQEX_TCR_ERR_INVALID_ARG;
     }
 
-    DefaultStreamFence fence;
-    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, kScratchAlign,
-                                                   device_id);
-    if (!sc || !sc.Ensure(kScratchAlign, kScratchAlign, device_id)) return TQEX_TCR_ERR_DEVICE_ALLOC;
+    auto run_gather = [&](bool direct, uint32_t out_flags[3]) -> int32_t {
+        DefaultStreamFence fence;
+        auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST,
+                                                       kScratchAlign, device_id);
+        if (!sc || !sc.Ensure(kScratchAlign, kScratchAlign, device_id)) {
+            return TQEX_TCR_ERR_DEVICE_ALLOC;
+        }
+        hipStream_t stream = sc.stream();
+        if (!fence.Wait(stream, device_id)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
+        uint32_t *d_flags = ba.Alloc<uint32_t>(3u);
+        if (!d_flags) return TQEX_TCR_ERR_DEVICE_ALLOC;
+        if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 3u, stream))) {
+            return TQEX_TCR_ERR_KERNEL_LAUNCH;
+        }
 
-    hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
-    BumpAlloc ba(sc.d_base(), sc.d_cap());
-    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
-    if (!d_flags) return TQEX_TCR_ERR_DEVICE_ALLOC;
-    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream))) {
-        return TQEX_TCR_ERR_KERNEL_LAUNCH;
-    }
+        if (direct) {
+            const auto &fc = *entry->fixed_comp;
+            GatherFromFixedCompDirectKernel<DstT, RawBitsMode>
+                <<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
+                    fc.d_segs, fc.num_segs, fc.d_payload, fc.d_valid_bits, fc.d_rle_prefix,
+                    fc.total_rows, d_indices, out_count, allow_null_sentinel,
+                    static_cast<DstT *>(dst_out->data), dst_out->valid_bits, d_flags);
+        } else {
+            GatherFromStoreFixedKernel<DstT, RawBitsMode>
+                <<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
+                    flat->d_data, flat->width, flat->d_valid, flat->rows, d_indices, out_count,
+                    allow_null_sentinel, static_cast<DstT *>(dst_out->data), dst_out->valid_bits,
+                    d_flags);
+        }
+        if (HipFail(hipGetLastError())) return TQEX_TCR_ERR_KERNEL_LAUNCH;
 
-    if (use_direct_comp) {
-        const auto &fc = *entry->fixed_comp;
-        GatherFromFixedCompDirectKernel<DstT, RawBitsMode>
-            <<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
-                fc.d_segs, fc.num_segs, fc.d_payload, fc.d_valid_bits, fc.d_rle_prefix,
-                fc.total_rows, d_indices, out_count, allow_null_sentinel,
-                static_cast<DstT *>(dst_out->data), dst_out->valid_bits, d_flags);
-    } else {
-        GatherFromStoreFixedKernel<DstT, RawBitsMode>
-            <<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
-                flat->d_data, flat->width, flat->d_valid, flat->rows, d_indices, out_count,
-                allow_null_sentinel, static_cast<DstT *>(dst_out->data), dst_out->valid_bits,
-                d_flags);
-    }
-    if (HipFail(hipGetLastError())) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+        auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
+        if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 3u, hipMemcpyDeviceToHost,
+                                   stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TQEX_TCR_ERR_KERNEL_LAUNCH;
+        }
+        out_flags[0] = h_flags[0];
+        out_flags[1] = h_flags[1];
+        out_flags[2] = h_flags[2];
+        return TQEX_TCR_OK;
+    };
 
-    auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
-    if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
-                               stream)) ||
-        HipFail(hipStreamSynchronize(stream))) {
-        return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    uint32_t flags[3] = {0u, 0u, 0u};
+    int32_t rc = run_gather(use_direct_comp, flags);
+    if (rc != TQEX_TCR_OK) return rc;
+    if (use_direct_comp && flags[2] != 0u) {
+        // Encountered DELTA_FOR BitPacking group requiring prefix scan: fall back cleanly
+        // outside ArenaPool lease to obey strict lock ordering.
+        flat = tqex_gpu_store_internal::ResolveFixedColView(ck, entry, nullptr);
+        if (!flat || !flat->d_data) return TQEX_TCR_ERR_DEVICE_ALLOC;
+        if (RawBitsMode && flat->width != sizeof(DstT)) return TQEX_TCR_ERR_INVALID_ARG;
+        flags[0] = flags[1] = flags[2] = 0u;
+        rc = run_gather(false, flags);
+        if (rc != TQEX_TCR_OK) return rc;
     }
-    if (h_flags[0] != 0u) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
+    if (flags[0] != 0u) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
     dst_out->row_count = out_count;
-    dst_out->has_nulls = (h_flags[1] != 0u) ? 1u : 0u;
+    dst_out->has_nulls = (flags[1] != 0u) ? 1u : 0u;
     return TQEX_TCR_OK;
 }
 
@@ -959,6 +1295,50 @@ __global__ void CopyStoreVarcharKernel(tqex_gpu_store_internal::FlexStrColDev sc
                                        const uint32_t *__restrict__ dst_offsets,
                                        const uint32_t *__restrict__ dst_lengths,
                                        uint64_t out_count, uint8_t *__restrict__ dst_chars) {
+#if defined(TQEX_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * blockDim.x;
+         block_row < out_count; block_row += block_stride) {
+        const uint64_t row = block_row + threadIdx.x;
+        const uint8_t *flat_src = nullptr;
+        uint8_t *flat_dst = nullptr;
+        uint32_t flat_len = 0u;
+        bool need_warp_copy = false;
+        if (row < out_count) {
+            const uint32_t len = dst_lengths[row];
+            if (len > 0u) {
+                const uint64_t uidx = (indices_or_null != nullptr)
+                                          ? static_cast<uint64_t>(indices_or_null[row])
+                                          : row;
+                if (uidx < src_rows) {
+                    const uint64_t *sym = nullptr;
+                    const uint8_t *slen = nullptr;
+                    const auto sp =
+                        tqex_gpu_store_internal::ReadFlexStrRowDev(scol, uidx, sym, slen);
+                    if (sp.is_null == 0u && sp.len > 0u && sp.ptr != nullptr) {
+                        const uint32_t dst_off = dst_offsets[row];
+                        if (sp.is_fsst != 0u) {
+                            (void)tqex_gpu_store_internal::VNativeRowCopyBytesDev(
+                                sp, sym, slen, dst_chars, dst_off);
+                        } else if (sp.len < 16u) {
+                            uint8_t *dp = dst_chars + dst_off;
+                            const uint8_t *src_p = sp.ptr;
+                            for (uint32_t j = 0u; j < sp.len; ++j) {
+                                dp[j] = __ldg(src_p + j);
+                            }
+                        } else {
+                            flat_src = sp.ptr;
+                            flat_dst = dst_chars + dst_off;
+                            flat_len = sp.len;
+                            need_warp_copy = true;
+                        }
+                    }
+                }
+            }
+        }
+        WarpCooperativeFlatCopy(flat_src, flat_dst, flat_len, need_warp_copy);
+    }
+#else
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
          row < out_count; row += stride) {
@@ -973,6 +1353,7 @@ __global__ void CopyStoreVarcharKernel(tqex_gpu_store_internal::FlexStrColDev sc
         (void)tqex_gpu_store_internal::VNativeRowCopyBytesDev(sp, sym, slen, dst_chars,
                                                               dst_offsets[row]);
     }
+#endif
 }
 
 int32_t DispatchGatherVarcharFromStore(const TqexTcrColumnView *src, const int32_t *d_indices,
@@ -1018,62 +1399,59 @@ int32_t DispatchGatherVarcharFromStore(const TqexTcrColumnView *src, const int32
     auto sc = tqex_arena_pool::ArenaPool().Acquire(LaneForBytes(need), need, device_id);
     if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) return TQEX_TCR_ERR_DEVICE_ALLOC;
 
+    struct VarcharMetaDev {
+        uint32_t flags[2];
+        unsigned long long total_bytes;
+    };
+    static_assert(sizeof(VarcharMetaDev) == 16u, "VarcharMetaDev layout");
+
     hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    if (!fence.Wait(stream, device_id)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
     BumpAlloc ba(sc.d_base(), sc.d_cap());
-    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
-    auto *d_total_bytes = ba.Alloc<unsigned long long>(1u);
+    auto *d_meta = ba.Alloc<VarcharMetaDev>(1u);
     uint32_t *d_len = need_offsets ? ba.Alloc<uint32_t>(scan_count) : nullptr;
     void *d_temp = need_offsets ? ba.AllocBytes(temp_alloc) : nullptr;
-    if (!d_flags || !d_total_bytes || (need_offsets && (!d_len || !d_temp))) {
+    if (!d_meta || (need_offsets && (!d_len || !d_temp))) {
         return TQEX_TCR_ERR_DEVICE_ALLOC;
     }
 
-    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
-        HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream))) {
+    if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(VarcharMetaDev), stream))) {
         return TQEX_TCR_ERR_KERNEL_LAUNCH;
     }
 
     const uint32_t grid = GridBlocksFor(out_count);
     GatherStoreVarcharMetaKernel<<<grid, kBlockThreads, 0, stream>>>(
         scol, ref_rows, d_indices, out_count, allow_null_sentinel, d_len, dst_out->lengths,
-        dst_out->valid_bits, d_flags, d_total_bytes);
+        dst_out->valid_bits, d_meta->flags, &d_meta->total_bytes);
     if (HipFail(hipGetLastError())) return TQEX_TCR_ERR_KERNEL_LAUNCH;
 
-    struct VarcharMetaHost {
-        uint32_t oob;
-        uint32_t any_null;
-        unsigned long long total_bytes;
-    };
-    auto *h_meta = reinterpret_cast<VarcharMetaHost *>(sc.h_meta());
-    if (HipFail(hipMemcpyAsync(&h_meta->oob, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
+    // Overlap ExclusiveSum with D2H metadata readback so Mode A probe & empty results need 1 sync.
+    if (need_offsets) {
+        size_t exec_temp = temp_alloc;
+        if (HipFail(tqex_tcr_prim::ExclusiveSum(d_temp, exec_temp, d_len, dst_out->offsets,
+                                                scan_count, stream))) {
+            return TQEX_TCR_ERR_KERNEL_LAUNCH;
+        }
+    }
+
+    auto *h_meta = reinterpret_cast<VarcharMetaDev *>(sc.h_meta());
+    if (HipFail(hipMemcpyAsync(h_meta, d_meta, sizeof(VarcharMetaDev), hipMemcpyDeviceToHost,
                                stream)) ||
-        HipFail(hipMemcpyAsync(&h_meta->total_bytes, d_total_bytes, sizeof(unsigned long long),
-                               hipMemcpyDeviceToHost, stream)) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TQEX_TCR_ERR_KERNEL_LAUNCH;
     }
 
-    if (h_meta->oob != 0u) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
+    if (h_meta->flags[0] != 0u) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
     const uint64_t total_bytes = static_cast<uint64_t>(h_meta->total_bytes);
     if (total_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
         return TQEX_TCR_ERR_OVERFLOW;
     }
 
-    // Mode A (probe): dst_out->data == nullptr returns exact byte_count (and fills offsets if
-    // provided so empty-string results finish in one pass).
+    // Mode A (probe): dst_out->data == nullptr returns exact byte_count (offsets already synced).
     if (dst_out->data == nullptr) {
-        if (need_offsets) {
-            size_t exec_temp = temp_alloc;
-            if (HipFail(tqex_tcr_prim::ExclusiveSum(d_temp, exec_temp, d_len, dst_out->offsets,
-                                                    scan_count, stream)) ||
-                HipFail(hipStreamSynchronize(stream))) {
-                return TQEX_TCR_ERR_KERNEL_LAUNCH;
-            }
-        }
         dst_out->row_count = out_count;
         dst_out->byte_count = total_bytes;
-        dst_out->has_nulls = (h_meta->any_null != 0u) ? 1u : 0u;
+        dst_out->has_nulls = (h_meta->flags[1] != 0u) ? 1u : 0u;
         return TQEX_TCR_OK;
     }
 
@@ -1082,26 +1460,22 @@ int32_t DispatchGatherVarcharFromStore(const TqexTcrColumnView *src, const int32
     if (total_bytes > dst_out->byte_count) {
         dst_out->row_count = out_count;
         dst_out->byte_count = total_bytes;
-        dst_out->has_nulls = (h_meta->any_null != 0u) ? 1u : 0u;
+        dst_out->has_nulls = (h_meta->flags[1] != 0u) ? 1u : 0u;
         return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
     }
 
-    size_t exec_temp = temp_alloc;
-    if (HipFail(tqex_tcr_prim::ExclusiveSum(d_temp, exec_temp, d_len, dst_out->offsets, scan_count,
-                                            stream))) {
-        return TQEX_TCR_ERR_KERNEL_LAUNCH;
-    }
     if (total_bytes > 0u) {
         CopyStoreVarcharKernel<<<grid, kBlockThreads, 0, stream>>>(
             scol, ref_rows, d_indices, dst_out->offsets, d_len, out_count,
             static_cast<uint8_t *>(dst_out->data));
-        if (HipFail(hipGetLastError())) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+        if (HipFail(hipGetLastError())) {
+            return TQEX_TCR_ERR_KERNEL_LAUNCH;
+        }
     }
-    if (HipFail(hipStreamSynchronize(stream))) return TQEX_TCR_ERR_KERNEL_LAUNCH;
 
     dst_out->row_count = out_count;
     dst_out->byte_count = total_bytes;
-    dst_out->has_nulls = (h_meta->any_null != 0u) ? 1u : 0u;
+    dst_out->has_nulls = (h_meta->flags[1] != 0u) ? 1u : 0u;
     return TQEX_TCR_OK;
 }
 
@@ -1267,9 +1641,8 @@ int32_t DispatchPrefixSum(const TqexTcrColumnView *src, const uint8_t *d_segment
             return TQEX_TCR_ERR_KERNEL_LAUNCH;
         }
         any_null = *h_any_null;
-    } else if (HipFail(hipStreamSynchronize(stream))) {
-        return TQEX_TCR_ERR_KERNEL_LAUNCH;
     }
+    // ExecSlotLease teardown synchronizes `stream` before releasing the slot.
 
     dst_out->row_count = n;
     dst_out->has_nulls = (any_null != 0u) ? 1u : 0u;
@@ -1586,7 +1959,7 @@ int32_t DispatchRadixSort(const TqexTcrColumnView *keys_in, const uint32_t *d_va
             keys_out->valid_bits, n, valid_offset, valid_offset + n_valid);
         if (HipFail(hipGetLastError())) return TQEX_TCR_ERR_KERNEL_LAUNCH;
     }
-    if (HipFail(hipStreamSynchronize(stream))) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    // ExecSlotLease teardown synchronizes `stream` before releasing the slot.
 
     keys_out->row_count = n;
     keys_out->has_nulls = (n_null > 0u) ? 1u : 0u;
@@ -1835,9 +2208,8 @@ extern "C" int32_t tqex_tcr_gather_v1(const TqexTcrColumnView *src, const int32_
                 auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 0u,
                                                                device_id);
                 if (!sc) return TQEX_TCR_ERR_DEVICE_ALLOC;
-                if (!fence.Wait(sc.stream()) ||
-                    HipFail(hipMemsetAsync(dst_out->offsets, 0, sizeof(uint32_t), sc.stream())) ||
-                    HipFail(hipStreamSynchronize(sc.stream()))) {
+                if (!fence.Wait(sc.stream(), device_id) ||
+                    HipFail(hipMemsetAsync(dst_out->offsets, 0, sizeof(uint32_t), sc.stream()))) {
                     return TQEX_TCR_ERR_KERNEL_LAUNCH;
                 }
             }
@@ -2039,12 +2411,13 @@ extern "C" int32_t tqex_tcr_merge_sort_v1(const TqexTcrColumnView *keys_in,
 namespace {
 
 constexpr uint64_t kTcrPoolMinBlockBytes = 4096ULL;
-constexpr uint64_t kTcrPoolSmallGpuMaxBlockBytes = 1024ULL << 20;        // 1.0 GiB max slab (<= 32 GiB GPU)
+constexpr uint64_t kTcrPoolSmallGpuMaxBlockBytes = 896ULL << 20;         // 896 MiB max slab (<= 32 GiB GPU)
 constexpr uint64_t kTcrPoolLargeGpuMaxBlockBytes = 2048ULL << 20;        // 2.0 GiB max slab (>= 40 GiB GPU)
-constexpr uint64_t kTcrPoolSmallGpuMaxCacheBytes = 2560ULL << 20;        // 2.5 GiB slab cache (<= 32 GiB GPU)
+constexpr uint64_t kTcrPoolSmallGpuMaxCacheBytes = 1376ULL << 20;        // 1376 MiB steady slab cache (<= 32 GiB GPU, best-fit reuse)
 constexpr uint64_t kTcrPoolLargeGpuMaxCacheBytes = 8192ULL << 20;        // 8.0 GiB slab cache (>= 40 GiB GPU)
+constexpr uint64_t kTcrPoolLargeEvictPrefBytes = 16ULL << 20;            // Always prefer evicting >= 16 MiB slabs before tiny warm buckets
 constexpr uint64_t kTcrPoolHeadroomCheckMinBytes = 64ULL << 20;          // 64 MiB proactive headroom threshold
-constexpr uint64_t kTcrPoolSmallGpuHeadroomReserveBytes = 1536ULL << 20; // 1.5 GiB safety margin (<= 32 GiB GPU)
+constexpr uint64_t kTcrPoolSmallGpuHeadroomReserveBytes = 512ULL << 20;  // 512 MiB safety margin (<= 32 GiB GPU)
 constexpr uint64_t kTcrPoolLargeGpuHeadroomReserveBytes = 512ULL << 20;  // 512 MiB safety margin (>= 40 GiB GPU)
 constexpr size_t kTcrPoolMaxRecycledLruNodes = 4096u;
 
@@ -2215,26 +2588,54 @@ void PoolPushLocked(TcrDeviceAllocTracker &tr, void *d_ptr, int32_t device_id,
     tr.cached_free_bytes += alloc_bytes;
 }
 
-void *PoolPopLocked(TcrDeviceAllocTracker &tr, int32_t device_id, uint64_t alloc_bytes) {
+void *PoolPopLocked(TcrDeviceAllocTracker &tr, int32_t device_id, uint64_t alloc_bytes,
+                    uint64_t max_accept_bytes, uint64_t *actual_bytes_out) {
     auto it = tr.free_lists.find(TcrPoolBucketKey{device_id, alloc_bytes});
-    if (it == tr.free_lists.end() || it->second.empty()) return nullptr;
-    auto lru_it = it->second.back();
-    it->second.pop_back();
-    void *cached_ptr = lru_it->ptr;
-    PoolRecycleNodeLocked(tr, lru_it);
-    tr.cached_free_bytes = (alloc_bytes <= tr.cached_free_bytes)
-                               ? (tr.cached_free_bytes - alloc_bytes)
-                               : 0ULL;
-    return cached_ptr;
+    if (it != tr.free_lists.end() && !it->second.empty()) {
+        auto lru_it = it->second.back();
+        it->second.pop_back();
+        void *cached_ptr = lru_it->ptr;
+        PoolRecycleNodeLocked(tr, lru_it);
+        tr.cached_free_bytes = (alloc_bytes <= tr.cached_free_bytes)
+                                   ? (tr.cached_free_bytes - alloc_bytes)
+                                   : 0ULL;
+        if (actual_bytes_out) *actual_bytes_out = alloc_bytes;
+        return cached_ptr;
+    }
+    // Best-fit reuse of a slightly larger already-committed slab (eliminates WDDM cudaMalloc/
+    // page-table commit ping-pong across neighboring buckets like 384/512/768 MiB).
+    if (max_accept_bytes > alloc_bytes) {
+        auto best_it = tr.free_lists.end();
+        uint64_t best_sz = std::numeric_limits<uint64_t>::max();
+        for (auto fit = tr.free_lists.begin(); fit != tr.free_lists.end(); ++fit) {
+            if (fit->first.device_id != device_id || fit->second.empty()) continue;
+            const uint64_t sz = fit->first.alloc_bytes;
+            if (sz >= alloc_bytes && sz <= max_accept_bytes && sz < best_sz) {
+                best_sz = sz;
+                best_it = fit;
+            }
+        }
+        if (best_it != tr.free_lists.end()) {
+            auto lru_it = best_it->second.back();
+            best_it->second.pop_back();
+            void *cached_ptr = lru_it->ptr;
+            PoolRecycleNodeLocked(tr, lru_it);
+            tr.cached_free_bytes = (best_sz <= tr.cached_free_bytes)
+                                       ? (tr.cached_free_bytes - best_sz)
+                                       : 0ULL;
+            if (actual_bytes_out) *actual_bytes_out = best_sz;
+            return cached_ptr;
+        }
+    }
+    return nullptr;
 }
 
-bool PoolEvictOldestLruLocked(TcrDeviceAllocTracker &tr, int32_t *ev_dev_out, void **ev_ptr_out) {
-    if (tr.lru_list.empty()) return false;
-    auto oldest_it = tr.lru_list.begin();
-    const int32_t ev_dev = oldest_it->device_id;
-    const uint64_t ev_sz = oldest_it->alloc_bytes;
-    const size_t idx = oldest_it->bucket_idx;
-    void *ev_ptr = oldest_it->ptr;
+void PoolEvictIterLocked(TcrDeviceAllocTracker &tr, TcrDeviceAllocTracker::LruIter target_it,
+                         int32_t *ev_dev_out, void **ev_ptr_out, uint64_t *ev_sz_out) {
+    const int32_t ev_dev = target_it->device_id;
+    const uint64_t ev_sz = target_it->alloc_bytes;
+    const size_t idx = target_it->bucket_idx;
+    void *ev_ptr = target_it->ptr;
 
     auto fit = tr.free_lists.find(TcrPoolBucketKey{ev_dev, ev_sz});
     if (fit != tr.free_lists.end()) {
@@ -2247,11 +2648,73 @@ bool PoolEvictOldestLruLocked(TcrDeviceAllocTracker &tr, int32_t *ev_dev_out, vo
             vec.pop_back();
         }
     }
-    PoolRecycleNodeLocked(tr, oldest_it);
+    PoolRecycleNodeLocked(tr, target_it);
     tr.cached_free_bytes = (ev_sz <= tr.cached_free_bytes) ? (tr.cached_free_bytes - ev_sz) : 0ULL;
     *ev_dev_out = ev_dev;
     *ev_ptr_out = ev_ptr;
+    if (ev_sz_out) *ev_sz_out = ev_sz;
+}
+
+// Reclaims a single >= prefer_min_bytes LRU slab first when shedding large byte excesses so
+// returning or trimming large buffers costs 1-2 hipFree calls instead of evicting dozens of
+// tiny warm slabs. Falls back to strict LRU order if no large slab qualifies.
+bool PoolEvictForDeficitLocked(TcrDeviceAllocTracker &tr, int32_t filter_device_id,
+                               uint64_t prefer_min_bytes, int32_t *ev_dev_out, void **ev_ptr_out,
+                               uint64_t *ev_sz_out) {
+    if (tr.lru_list.empty()) return false;
+    auto picked = tr.lru_list.end();
+    if (prefer_min_bytes > 0ULL) {
+        for (auto it = tr.lru_list.begin(); it != tr.lru_list.end(); ++it) {
+            if (filter_device_id >= 0 && it->device_id != filter_device_id) continue;
+            if (it->alloc_bytes >= prefer_min_bytes) {
+                picked = it;
+                break;
+            }
+        }
+    }
+    if (picked == tr.lru_list.end()) {
+        for (auto it = tr.lru_list.begin(); it != tr.lru_list.end(); ++it) {
+            if (filter_device_id >= 0 && it->device_id != filter_device_id) continue;
+            picked = it;
+            break;
+        }
+    }
+    if (picked == tr.lru_list.end()) return false;
+    PoolEvictIterLocked(tr, picked, ev_dev_out, ev_ptr_out, ev_sz_out);
     return true;
+}
+
+uint64_t TrimTcrPoolForDeviceByBytes(TcrDeviceAllocTracker &tr, int32_t device_id,
+                                     uint64_t target_free_bytes) {
+    if (target_free_bytes == 0ULL) return 0ULL;
+    std::vector<void *> to_free;
+    uint64_t freed = 0ULL;
+    {
+        std::lock_guard<std::mutex> lk(tr.mu);
+        while (freed < target_free_bytes) {
+            int32_t ev_dev = 0;
+            void *ev_ptr = nullptr;
+            uint64_t ev_sz = 0ULL;
+            if (!PoolEvictForDeficitLocked(tr, device_id, kTcrPoolLargeEvictPrefBytes, &ev_dev,
+                                           &ev_ptr, &ev_sz)) {
+                break;
+            }
+            (void)ev_dev;
+            to_free.push_back(ev_ptr);
+            freed += ev_sz;
+        }
+    }
+    if (!to_free.empty()) {
+        int cur = -1;
+        if (hipGetDevice(&cur) != hipSuccess || cur != device_id) {
+            (void)hipSetDevice(device_id);
+        }
+        for (void *p : to_free) {
+            (void)hipFree(p);
+        }
+        (void)hipGetLastError();
+    }
+    return freed;
 }
 
 void DrainTcrPoolForDevice(TcrDeviceAllocTracker &tr, int32_t device_id) {
@@ -2304,7 +2767,156 @@ bool ExceedsConfiguredVramLimit(const TcrPoolConfig &cfg, uint64_t live_bytes, u
     return false;
 }
 
+// Immortal pool of pinned host staging buffers + events for zero-blocking small H2D/D2H copies.
+struct TcrPinnedStageSlot {
+    uint8_t *buf = nullptr;
+    hipEvent_t ev = nullptr;
+    bool in_use = false;
+    bool has_event = false;
+};
+
+struct TcrPinnedStagingPool {
+    static constexpr size_t kNumSlots = 8u;
+    static constexpr size_t kSlotBytes = 65536u; // 64 KiB per slot
+    std::mutex mu;
+    TcrPinnedStageSlot slots[kNumSlots]{};
+    size_t rr_cursor = 0u;
+};
+
+TcrPinnedStagingPool &PinnedStagingPool() {
+    static auto *pool = new TcrPinnedStagingPool();
+    return *pool;
+}
+
+int AcquirePinnedStageSlot(uint8_t **buf_out, hipEvent_t *ev_out) {
+    auto &pool = PinnedStagingPool();
+    int picked = -1;
+    hipEvent_t wait_ev = nullptr;
+    bool need_alloc = false;
+    {
+        std::lock_guard<std::mutex> lk(pool.mu);
+        // Pass 1: prefer an idle, already-initialized, already-completed slot.
+        for (size_t k = 0u; k < TcrPinnedStagingPool::kNumSlots; ++k) {
+            const size_t idx = (pool.rr_cursor + k) % TcrPinnedStagingPool::kNumSlots;
+            auto &s = pool.slots[idx];
+            if (s.in_use || s.buf == nullptr) continue;
+            if (!s.has_event || hipEventQuery(s.ev) == hipSuccess) {
+                s.has_event = false;
+                s.in_use = true;
+                pool.rr_cursor = (idx + 1u) % TcrPinnedStagingPool::kNumSlots;
+                *buf_out = s.buf;
+                *ev_out = s.ev;
+                return static_cast<int>(idx);
+            }
+            (void)hipGetLastError();
+        }
+        // Pass 2: lazily allocate an uninitialized slot.
+        for (size_t k = 0u; k < TcrPinnedStagingPool::kNumSlots; ++k) {
+            const size_t idx = (pool.rr_cursor + k) % TcrPinnedStagingPool::kNumSlots;
+            auto &s = pool.slots[idx];
+            if (!s.in_use && s.buf == nullptr) {
+                s.in_use = true;
+                pool.rr_cursor = (idx + 1u) % TcrPinnedStagingPool::kNumSlots;
+                picked = static_cast<int>(idx);
+                need_alloc = true;
+                break;
+            }
+        }
+        // Pass 3: wait on an idle slot whose prior async H2D event is still in flight.
+        if (picked < 0) {
+            for (size_t k = 0u; k < TcrPinnedStagingPool::kNumSlots; ++k) {
+                const size_t idx = (pool.rr_cursor + k) % TcrPinnedStagingPool::kNumSlots;
+                auto &s = pool.slots[idx];
+                if (!s.in_use && s.buf != nullptr) {
+                    s.in_use = true;
+                    wait_ev = s.has_event ? s.ev : nullptr;
+                    s.has_event = false;
+                    pool.rr_cursor = (idx + 1u) % TcrPinnedStagingPool::kNumSlots;
+                    picked = static_cast<int>(idx);
+                    *buf_out = s.buf;
+                    *ev_out = s.ev;
+                    break;
+                }
+            }
+        }
+    }
+    if (picked < 0) return -1;
+    if (need_alloc) {
+        uint8_t *p = nullptr;
+        hipEvent_t e = nullptr;
+        if (hipHostMalloc(&p, TcrPinnedStagingPool::kSlotBytes) != hipSuccess || p == nullptr ||
+            hipEventCreateWithFlags(&e, hipEventDisableTiming) != hipSuccess || e == nullptr) {
+            (void)hipGetLastError();
+            if (e != nullptr) (void)hipEventDestroy(e);
+            if (p != nullptr) (void)hipHostFree(p);
+            std::lock_guard<std::mutex> lk(pool.mu);
+            pool.slots[picked].in_use = false;
+            return -1;
+        }
+        {
+            std::lock_guard<std::mutex> lk(pool.mu);
+            pool.slots[picked].buf = p;
+            pool.slots[picked].ev = e;
+            pool.slots[picked].has_event = false;
+        }
+        *buf_out = p;
+        *ev_out = e;
+        return picked;
+    }
+    if (wait_ev != nullptr) {
+        (void)hipEventSynchronize(wait_ev);
+        (void)hipGetLastError();
+    }
+    return picked;
+}
+
+void ReleasePinnedStageSlot(int idx, bool has_pending_event) {
+    if (idx < 0) return;
+    auto &pool = PinnedStagingPool();
+    std::lock_guard<std::mutex> lk(pool.mu);
+    pool.slots[idx].has_event = has_pending_event;
+    pool.slots[idx].in_use = false;
+}
+
 } // namespace
+
+#if defined(__GNUC__) || defined(__clang__)
+#define TQEX_TCR_INTERNAL_EXPORT __attribute__((visibility("default")))
+#else
+#define TQEX_TCR_INTERNAL_EXPORT
+#endif
+
+extern "C" TQEX_TCR_INTERNAL_EXPORT void tqex_tcr_pool_trim_v1(size_t keep_bytes) {
+    auto &tr = DeviceAllocTracker();
+    std::vector<std::pair<int32_t, void *>> to_free;
+    {
+        std::lock_guard<std::mutex> lk(tr.mu);
+        const uint64_t keep_u64 = static_cast<uint64_t>(keep_bytes);
+        while (!tr.lru_list.empty() && tr.cached_free_bytes > keep_u64) {
+            int32_t ev_dev = 0;
+            void *ev_ptr = nullptr;
+            const uint64_t pref = (keep_u64 > 0ULL) ? kTcrPoolLargeEvictPrefBytes : 0ULL;
+            if (!PoolEvictForDeficitLocked(tr, -1, pref, &ev_dev, &ev_ptr, nullptr)) break;
+            to_free.emplace_back(ev_dev, ev_ptr);
+        }
+    }
+    if (!to_free.empty()) {
+        int cur_dev = -1;
+        const bool have_cur = (hipGetDevice(&cur_dev) == hipSuccess && cur_dev >= 0);
+        int active_dev = have_cur ? cur_dev : -1;
+        for (const auto &ev : to_free) {
+            if (ev.first != active_dev) {
+                (void)hipSetDevice(ev.first);
+                active_dev = ev.first;
+            }
+            (void)hipFree(ev.second);
+        }
+        if (have_cur && active_dev != cur_dev) {
+            (void)hipSetDevice(cur_dev);
+        }
+        (void)hipGetLastError();
+    }
+}
 
 extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, int32_t device_id) {
     using namespace tqex_tcr_core;
@@ -2326,7 +2938,6 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
         alloc_bytes = bytes;
     }
 
-    uint64_t cached_snapshot = 0ULL;
     {
         std::lock_guard<std::mutex> lk(tr.mu);
         if (ExceedsConfiguredVramLimit(cfg, tr.live_bytes, bytes)) {
@@ -2338,14 +2949,20 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
             tr.peak_bytes = tr.live_bytes;
         }
         if (poolable_req) {
-            void *cached_ptr = PoolPopLocked(tr, device_id, alloc_bytes);
+            const uint64_t max_accept =
+                (alloc_bytes >= (64ULL << 20))
+                    ? cfg.max_block_bytes
+                    : std::min<uint64_t>(cfg.max_block_bytes, alloc_bytes * 2ULL);
+            uint64_t actual_slab_bytes = alloc_bytes;
+            void *cached_ptr =
+                PoolPopLocked(tr, device_id, alloc_bytes, max_accept, &actual_slab_bytes);
             if (cached_ptr != nullptr) {
-                tr.allocs[cached_ptr] = TcrLiveAllocMeta{bytes, alloc_bytes, device_id, true};
+                tr.allocs[cached_ptr] =
+                    TcrLiveAllocMeta{bytes, actual_slab_bytes, device_id, true};
                 *d_ptr_out = cached_ptr;
                 return TQEX_TCR_OK;
             }
         }
-        cached_snapshot = tr.cached_free_bytes;
     }
 
     // Strictly outside tr.mu: switch active device and service OS hipMalloc miss.
@@ -2357,8 +2974,9 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
 
     bool alloc_poolable = poolable_req;
     // Proactive VRAM headroom guard: ONLY on pool misses >= 64 MiB (zero hipMemGetInfo on pool hits).
-    // Prevents WDDM / shared-memory oversubscription by reclaiming unused slabs and cold column
-    // store entries before hipMalloc whenever OS free VRAM drops below alloc_bytes + reserve.
+    // Prevents WDDM / shared-memory oversubscription by reclaiming non-TCR scratch pools first,
+    // then deficit-trimming large idle TcrPool slabs (avoiding full-pool hipFree storms), and only
+    // evicting resident column store entries as a last resort.
     if (alloc_bytes >= kTcrPoolHeadroomCheckMinBytes) {
         size_t free_b = 0u, total_b = 0u;
         if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0u) {
@@ -2372,11 +2990,40 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
                     ? (alloc_bytes + reserve)
                     : alloc_bytes;
             if (static_cast<uint64_t>(free_b) < need) {
-                if (cached_snapshot > 0ULL) {
-                    DrainTcrPoolForDevice(tr, device_id);
+                if (device_id == 0) {
+                    tqex_gpu_store_internal::DrainNonTcrIdleScratchPools();
+                    // If a non-TCR scratch cache just returned a matching slab into TcrPool,
+                    // reuse it immediately without hipFree/hipMalloc round-trip.
+                    if (poolable_req) {
+                        const uint64_t max_accept =
+                            std::min<uint64_t>(cfg.max_block_bytes, alloc_bytes * 2ULL);
+                        uint64_t actual_slab_bytes = alloc_bytes;
+                        std::lock_guard<std::mutex> lk(tr.mu);
+                        void *reclaimed = PoolPopLocked(tr, device_id, alloc_bytes, max_accept,
+                                                        &actual_slab_bytes);
+                        if (reclaimed != nullptr) {
+                            tr.allocs[reclaimed] =
+                                TcrLiveAllocMeta{bytes, actual_slab_bytes, device_id, true};
+                            *d_ptr_out = reclaimed;
+                            return TQEX_TCR_OK;
+                        }
+                    }
                     (void)ValidateDeviceFast(device_id, /*ensure_current=*/true);
                     if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
                         (void)hipGetLastError();
+                    }
+                }
+                if (static_cast<uint64_t>(free_b) < need) {
+                    // Trim ONLY the VRAM deficit from idle TcrPool slabs (large slabs first) so
+                    // warm small/medium buckets stay intact with 1-2 hipFree calls instead of a
+                    // full-pool flush.
+                    const uint64_t deficit = need - static_cast<uint64_t>(free_b);
+                    const uint64_t trimmed = TrimTcrPoolForDeviceByBytes(tr, device_id, deficit);
+                    if (trimmed > 0ULL) {
+                        (void)ValidateDeviceFast(device_id, /*ensure_current=*/true);
+                        if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
+                            (void)hipGetLastError();
+                        }
                     }
                 }
                 if (device_id == 0 && static_cast<uint64_t>(free_b) < need) {
@@ -2398,8 +3045,17 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
     void *ptr = nullptr;
     bool ok = (!HipFail(hipMalloc(&ptr, static_cast<size_t>(alloc_bytes))) && ptr != nullptr);
     if (!ok) {
-        // OOM recovery: drain all cached pool slabs first, then evict unpinned column store entries.
+        // OOM recovery step 1: drain all non-TCR scratch pools first, then TcrPool slabs.
+        if (device_id == 0) {
+            tqex_gpu_store_internal::DrainNonTcrIdleScratchPools();
+        }
         DrainTcrPoolForDevice(tr, device_id);
+        (void)hipGetLastError();
+        (void)ValidateDeviceFast(device_id, /*ensure_current=*/true);
+        ok = (!HipFail(hipMalloc(&ptr, static_cast<size_t>(alloc_bytes))) && ptr != nullptr);
+    }
+    if (!ok) {
+        // OOM recovery step 2: evict unpinned column store entries if scratch drain was insufficient.
         if (device_id == 0) {
             if (const auto *store_api = tqex_gpu_column_store_v1();
                 store_api && store_api->evict_to_free) {
@@ -2452,14 +3108,17 @@ extern "C" int32_t tqex_tcr_device_free_v1(void *d_ptr, int32_t device_id) {
                 meta.alloc_bytes >= kTcrPoolMinBlockBytes &&
                 meta.alloc_bytes <= cfg.max_block_bytes &&
                 meta.alloc_bytes <= cfg.max_cache_bytes) {
-                while (!tr.lru_list.empty() &&
-                       tr.cached_free_bytes > cfg.max_cache_bytes - meta.alloc_bytes) {
+                const uint64_t target_keep = cfg.max_cache_bytes - meta.alloc_bytes;
+                while (!tr.lru_list.empty() && tr.cached_free_bytes > target_keep) {
                     int32_t ev_dev = 0;
                     void *ev_ptr = nullptr;
-                    if (!PoolEvictOldestLruLocked(tr, &ev_dev, &ev_ptr)) break;
+                    if (!PoolEvictForDeficitLocked(tr, -1, kTcrPoolLargeEvictPrefBytes, &ev_dev,
+                                                   &ev_ptr, nullptr)) {
+                        break;
+                    }
                     evicted_to_free.emplace_back(ev_dev, ev_ptr);
                 }
-                if (tr.cached_free_bytes <= cfg.max_cache_bytes - meta.alloc_bytes) {
+                if (tr.cached_free_bytes <= target_keep) {
                     PoolPushLocked(tr, d_ptr, device_id, meta.alloc_bytes);
                     returned_to_pool = true;
                 }
@@ -2499,7 +3158,27 @@ extern "C" int32_t tqex_tcr_memcpy_h2d_v1(void *d_dst, const void *h_src, uint64
     if (bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
         return TQEX_TCR_ERR_OVERFLOW;
     }
-    if (HipFail(hipMemcpy(d_dst, h_src, static_cast<size_t>(bytes), hipMemcpyHostToDevice))) {
+    const size_t nbytes = static_cast<size_t>(bytes);
+    if (device_id == 0 && nbytes <= TcrPinnedStagingPool::kSlotBytes) {
+        uint8_t *pin_buf = nullptr;
+        hipEvent_t ev = nullptr;
+        const int slot = AcquirePinnedStageSlot(&pin_buf, &ev);
+        if (slot >= 0) {
+            std::memcpy(pin_buf, h_src, nbytes);
+            if (HipFail(hipMemcpyAsync(d_dst, pin_buf, nbytes, hipMemcpyHostToDevice, nullptr))) {
+                ReleasePinnedStageSlot(slot, false);
+                return TQEX_TCR_ERR_KERNEL_LAUNCH;
+            }
+            const bool recorded = !HipFail(hipEventRecord(ev, nullptr));
+            if (!recorded) {
+                (void)hipStreamSynchronize(nullptr);
+            }
+            ReleasePinnedStageSlot(slot, recorded);
+            return TQEX_TCR_OK;
+        }
+    }
+    if (HipFail(hipMemcpyAsync(d_dst, h_src, nbytes, hipMemcpyHostToDevice, nullptr)) ||
+        HipFail(hipStreamSynchronize(nullptr))) {
         return TQEX_TCR_ERR_KERNEL_LAUNCH;
     }
     return TQEX_TCR_OK;
@@ -2515,7 +3194,24 @@ extern "C" int32_t tqex_tcr_memcpy_d2h_v1(void *h_dst, const void *d_src, uint64
     if (bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
         return TQEX_TCR_ERR_OVERFLOW;
     }
-    if (HipFail(hipMemcpy(h_dst, d_src, static_cast<size_t>(bytes), hipMemcpyDeviceToHost))) {
+    const size_t nbytes = static_cast<size_t>(bytes);
+    if (device_id == 0 && nbytes <= TcrPinnedStagingPool::kSlotBytes) {
+        uint8_t *pin_buf = nullptr;
+        hipEvent_t ev = nullptr;
+        const int slot = AcquirePinnedStageSlot(&pin_buf, &ev);
+        if (slot >= 0) {
+            const bool fail =
+                HipFail(hipMemcpyAsync(pin_buf, d_src, nbytes, hipMemcpyDeviceToHost, nullptr)) ||
+                HipFail(hipStreamSynchronize(nullptr));
+            if (!fail) {
+                std::memcpy(h_dst, pin_buf, nbytes);
+            }
+            ReleasePinnedStageSlot(slot, false);
+            return fail ? TQEX_TCR_ERR_KERNEL_LAUNCH : TQEX_TCR_OK;
+        }
+    }
+    if (HipFail(hipMemcpyAsync(h_dst, d_src, nbytes, hipMemcpyDeviceToHost, nullptr)) ||
+        HipFail(hipStreamSynchronize(nullptr))) {
         return TQEX_TCR_ERR_KERNEL_LAUNCH;
     }
     return TQEX_TCR_OK;
@@ -2531,7 +3227,7 @@ extern "C" int32_t tqex_tcr_device_memset_v1(void *d_dst, int32_t byte_value, ui
     if (bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
         return TQEX_TCR_ERR_OVERFLOW;
     }
-    if (HipFail(hipMemset(d_dst, byte_value, static_cast<size_t>(bytes)))) {
+    if (HipFail(hipMemsetAsync(d_dst, byte_value, static_cast<size_t>(bytes), nullptr))) {
         return TQEX_TCR_ERR_KERNEL_LAUNCH;
     }
     return TQEX_TCR_OK;

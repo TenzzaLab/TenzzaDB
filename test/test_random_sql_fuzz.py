@@ -670,10 +670,15 @@ def generate_random_queries(
         ),
     ]
 
-    # Parameterized delimited capture (REGEXP_REPLACE) is owned exclusively by the unified
-    # zero-LibTorch GPU TcrFragmentExecutor (legacy hardcoded CPU LibTorch path was retired).
+    # Parameterized delimited capture (REGEXP_REPLACE) and generalized string CASE are owned
+    # exclusively by the unified zero-LibTorch GPU TcrFragmentExecutor (legacy hardcoded CPU
+    # LibTorch paths were retired).
     if not include_gpu_only:
-        queries = [q for q in queries if q.family_tag != "url_host_extract_grouped"]
+        queries = [
+            q
+            for q in queries
+            if q.family_tag not in {"url_host_extract_grouped", "case_when_grouped_agg"}
+        ]
 
     if target_count <= len(queries):
         # Shuffle and slice cleanly while rotating extra builders when small.

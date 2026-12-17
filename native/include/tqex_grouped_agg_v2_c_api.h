@@ -75,6 +75,12 @@ typedef struct TqexGroupKeySpec {
     uint64_t rle_num_runs;
 } TqexGroupKeySpec;
 
+typedef enum TqexGroupAggValTransform {
+    TQEX_GAGG_VAL_IDENTITY = 0,          /* direct column value */
+    TQEX_GAGG_VAL_VARCHAR_CHAR_LEN = 1,  /* UTF-8 codepoint count (STRLEN / LENGTH / CHAR_LENGTH) */
+    TQEX_GAGG_VAL_VARCHAR_OCTET_LEN = 2, /* UTF-8 byte length (OCTET_LENGTH) */
+} TqexGroupAggValTransform;
+
 typedef struct TqexGroupAggSpec {
     int32_t agg_op;                   /* TqexGroupAggOpKind */
     uint32_t value_col_idx;           /* ignored for TQEX_GAGG_OP_COUNT_STAR */
@@ -82,7 +88,7 @@ typedef struct TqexGroupAggSpec {
     uint8_t collation_is_non_binary;  /* mandatory fail-closed guard on VARCHAR MIN/MAX/DISTINCT */
     uint8_t has_filter_mask;          /* 1 iff d_filter_bitmask_or_null is active */
     uint8_t has_expr_input;           /* 1 iff expr_input_or_null computes aggregate input */
-    uint8_t _pad;
+    uint8_t val_transform;            /* TqexGroupAggValTransform (0 = identity) */
     const uint64_t *d_filter_bitmask_or_null;
     const TqexExprProgramDesc *expr_input_or_null;
 } TqexGroupAggSpec;
@@ -119,6 +125,27 @@ typedef struct TqexGroupAggResultDesc {
     TqexTcrColumnView *out_agg_cols;  /* caller-allocated aggregate output views [num_aggs] */
 } TqexGroupAggResultDesc;
 
+typedef struct TqexGroupFusedExprInput {
+    /* Optional inline E3 boolean filter program evaluated per row before grouping/agg. */
+    const TqexExprProgramDesc *filter_prog_or_null;
+    /* Optional input columns for filter_prog_or_null (NULL => use input_table->cols). */
+    const TqexTcrColumnView *filter_cols_or_null;
+    uint32_t num_filter_cols;
+    uint32_t flags; /* reserved, must be 0 */
+    /* Optional per-key inline E3 program overrides [plan->num_keys] (NULL entries use plan->keys[k]). */
+    const TqexExprProgramDesc *const *key_progs_or_null;
+    const TqexTcrColumnView *const *key_prog_cols_or_null;
+    const uint32_t *key_prog_num_cols_or_null;
+    /* Optional per-agg inline E3 program overrides [plan->num_aggs] (NULL entries use plan->aggs[a]). */
+    const TqexExprProgramDesc *const *agg_progs_or_null;
+    const TqexTcrColumnView *const *agg_prog_cols_or_null;
+    const uint32_t *agg_prog_num_cols_or_null;
+    /* Optional device uint32_t overflow flag (NULL => managed internally; non-zero => TQEX_GAGG_ERR_OVERFLOW). */
+    uint32_t *d_overflow_flag_or_null;
+    /* Optional caller GPU stream handle (NULL => managed internally via ScratchArenaPool). */
+    void *stream_or_null;
+} TqexGroupFusedExprInput;
+
 /* Returns TQEX_GROUPED_AGG_V2_ABI_VERSION (1). */
 uint32_t tqex_grouped_agg_v2_abi_version_v1(void);
 
@@ -127,6 +154,15 @@ int32_t tqex_grouped_agg_v2_eval_v1(const TqexTcrTableDesc *input_table,
                                     const TqexGroupAggPlanDesc *plan,
                                     TqexGroupAggResultDesc *result_inout,
                                     int32_t device_id);
+
+/* Evaluates multi-variant grouped or ungrouped aggregation with inline E3 bytecode
+ * filter/key/aggregate-input fusion (F1/F2), eliminating intermediate filter masks
+ * and temporary expression columns for the 64-bit scalar E3 subset. */
+int32_t tqex_grouped_agg_v2_eval_fused_v1(const TqexTcrTableDesc *input_table,
+                                          const TqexGroupAggPlanDesc *plan,
+                                          const TqexGroupFusedExprInput *fused_expr_or_null,
+                                          TqexGroupAggResultDesc *result_inout,
+                                          int32_t device_id);
 
 #ifdef __cplusplus
 }

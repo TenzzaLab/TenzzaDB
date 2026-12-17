@@ -128,7 +128,7 @@ static bool PreadFullHost(const IoReadRequest &req, std::string *error_out) {
 }
 
 // ============================================================================
-// Tier 3: Multi-Threaded POSIX pread Pool (Inline for 1 Request, <= 4 Threads)
+// Tier 3: Multi-Threaded POSIX pread Pool (Inline for 1 Request, <= 8 Threads)
 // ============================================================================
 
 class PreadAsyncIoTransport : public AsyncIoTransport {
@@ -148,7 +148,7 @@ public:
             return PreadFullHost(requests[0], error_out);
         }
 
-        const size_t num_workers = std::min<size_t>(4u, requests.size());
+        const size_t num_workers = std::min<size_t>(8u, requests.size());
         std::atomic<size_t> next_idx(0u);
         std::atomic<bool> failed(false);
         std::mutex err_mu;
@@ -221,7 +221,7 @@ class IoUringAsyncIoTransport : public AsyncIoTransport {
 public:
     static std::shared_ptr<AsyncIoTransport> TryCreate(
         const std::shared_ptr<AsyncIoTransport> &fallback) {
-        static const unsigned kRingEntries = 64u;
+        static const unsigned kRingEntries = 128u;
         struct io_uring_params params;
         std::memset(&params, 0, sizeof(params));
 

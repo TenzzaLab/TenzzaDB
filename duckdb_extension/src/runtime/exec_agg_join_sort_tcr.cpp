@@ -444,12 +444,14 @@ void LoadAnalyticalApiLocked(AnalyticalApiLoaderState &state) {
             ResolveSym<TqexFastDeviceCountFn>(loaded, "cudaGetDeviceCount");
     }
 
-    // 1. Grouped Aggregation v2 C ABI (A0..A8)
+    // 1. Grouped Aggregation v2 C ABI (A0..A8 + F1/F2 inline E3 expression fusion)
     state.table.grouped_agg_v2_abi_version_fn =
         ResolveSym<TqexGroupedAggV2AbiVersionFn>(loaded,
                                                  "tqex_grouped_agg_v2_abi_version_v1");
     state.table.grouped_agg_v2_eval =
         ResolveSym<TqexGroupedAggV2EvalFn>(loaded, "tqex_grouped_agg_v2_eval_v1");
+    state.table.grouped_agg_v2_eval_fused =
+        ResolveSym<TqexGroupedAggV2EvalFusedFn>(loaded, "tqex_grouped_agg_v2_eval_fused_v1");
     if (state.table.grouped_agg_v2_abi_version_fn != nullptr) {
         state.table.grouped_agg_v2_abi_version =
             state.table.grouped_agg_v2_abi_version_fn();
@@ -844,6 +846,21 @@ void DispatchGroupedAggV2(const TqexTcrTableDesc &input_table,
     }
     const int32_t status =
         api.grouped_agg_v2_eval(&input_table, &plan, &result_inout, device_id);
+    ThrowOnGroupedAggV2Status(status);
+}
+
+void DispatchGroupedAggV2Fused(const TqexTcrTableDesc &input_table,
+                               const TqexGroupAggPlanDesc &plan,
+                               const TqexGroupFusedExprInput *fused_expr_or_null,
+                               TqexGroupAggResultDesc &result_inout,
+                               int32_t device_id) {
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasGroupedAggV2Fused()) {
+        throw NotImplementedException(
+            "Native GPU fused grouped aggregation v2 symbol is unavailable in libtqex_rocm_fast.so");
+    }
+    const int32_t status = api.grouped_agg_v2_eval_fused(
+        &input_table, &plan, fused_expr_or_null, &result_inout, device_id);
     ThrowOnGroupedAggV2Status(status);
 }
 

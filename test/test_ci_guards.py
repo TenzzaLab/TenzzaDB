@@ -74,6 +74,7 @@ def _stage_tilelang_copy(dst_root: Path) -> None:
         ("native/src/operator.hip", "// ClickBench specialization\n", "ClickBench"),
         ("native/include/op_c_api.h", "TQEX_STRING_TRANSFORM_CLICKBENCH_REFERER_DOMAIN = 2,\n", "ClickBench"),
         ("tqex/cli.py", "# clickbench mode\n", "ClickBench"),
+        ("tenzza/cli.py", "# clickbench mode\n", "ClickBench"),
         ("native/src/operator.hip", "int res_wave2_exec();\n", "res_wave"),
         ("duckdb_extension/src/tqex/plan.cpp", 'std::getenv("TQEX_RES_WAVE3_TRACE");\n', "res_wave"),
         ("native/src/operator.hip", "void TryResWave4PointSelect();\n", "ResWave"),

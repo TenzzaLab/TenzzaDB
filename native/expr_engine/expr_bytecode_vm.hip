@@ -10,11 +10,15 @@
 #include "runtime/tcr_prim_compat.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <type_traits>
+#include <vector>
 
 namespace tqex_expr_vm {
 namespace {
@@ -58,11 +62,27 @@ inline uint32_t GridBlocksFor(uint64_t items) {
     return static_cast<uint32_t>(blocks > kMaxGridBlocks ? kMaxGridBlocks : blocks);
 }
 
+inline int CachedDeviceCount() {
+    static std::atomic<int> cached{0};
+    int c = cached.load(std::memory_order_relaxed);
+    if (c <= 0) {
+        int n = 0;
+        if (!HipFail(hipGetDeviceCount(&n)) && n > 0) {
+            cached.store(n, std::memory_order_relaxed);
+            c = n;
+        }
+    }
+    return c;
+}
+
 inline int32_t ValidateDevice(int32_t device_id) {
-    int count = 0;
-    if (HipFail(hipGetDeviceCount(&count)) || count <= 0) return TQEX_EXPR_ERR_INVALID_ARG;
-    if (device_id < 0 || device_id >= count) return TQEX_EXPR_ERR_INVALID_ARG;
-    if (HipFail(hipSetDevice(device_id))) return TQEX_EXPR_ERR_INVALID_ARG;
+    if (device_id < 0) return TQEX_EXPR_ERR_INVALID_ARG;
+    const int count = CachedDeviceCount();
+    if (count <= 0 || device_id >= count) return TQEX_EXPR_ERR_INVALID_ARG;
+    int cur = -1;
+    if (hipGetDevice(&cur) != hipSuccess || cur != device_id) {
+        if (HipFail(hipSetDevice(device_id))) return TQEX_EXPR_ERR_INVALID_ARG;
+    }
     return TQEX_EXPR_OK;
 }
 
@@ -72,17 +92,206 @@ inline tqex_arena_pool::ExecLane LaneForBytes(size_t need_bytes) {
                : tqex_arena_pool::ExecLane::HEAVY;
 }
 
+// Immortal per-device0 pool of timing-disabled events so DefaultStreamFence avoids
+// per-op hipEventCreateWithFlags/hipEventDestroy WDDM driver thunks on hot paths.
+struct VmFenceEventPool {
+    static constexpr size_t kMaxCachedEvents = 64u;
+    std::mutex mu;
+    std::vector<hipEvent_t> free_events;
+};
+
+inline VmFenceEventPool &FenceEventPool() {
+    static auto *pool = new VmFenceEventPool();
+    return *pool;
+}
+
+inline hipEvent_t AcquireFenceEvent(int32_t device_id) {
+    if (device_id == 0) {
+        auto &pool = FenceEventPool();
+        std::lock_guard<std::mutex> lk(pool.mu);
+        if (!pool.free_events.empty()) {
+            hipEvent_t ev = pool.free_events.back();
+            pool.free_events.pop_back();
+            return ev;
+        }
+    }
+    hipEvent_t ev = nullptr;
+    if (HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return nullptr;
+    return ev;
+}
+
+inline void ReleaseFenceEvent(hipEvent_t ev, int32_t device_id) {
+    if (ev == nullptr) return;
+    if (device_id == 0 && hipEventQuery(ev) == hipSuccess) {
+        auto &pool = FenceEventPool();
+        std::lock_guard<std::mutex> lk(pool.mu);
+        if (pool.free_events.size() < VmFenceEventPool::kMaxCachedEvents) {
+            pool.free_events.push_back(ev);
+            return;
+        }
+    } else {
+        (void)hipGetLastError();
+    }
+    (void)hipEventDestroy(ev);
+}
+
 struct DefaultStreamFence {
     hipEvent_t ev = nullptr;
-    bool Wait(hipStream_t stream) {
-        if (HipFail(hipEventCreateWithFlags(&ev, hipEventDisableTiming))) return false;
+    int32_t dev_id = -1;
+    bool Wait(hipStream_t stream, int32_t device_id = -1) {
+        if (device_id < 0) {
+            int cur = -1;
+            if (hipGetDevice(&cur) == hipSuccess) device_id = cur;
+        }
+        dev_id = device_id;
+        ev = AcquireFenceEvent(dev_id);
+        if (ev == nullptr) return false;
         return !HipFail(hipEventRecord(ev, nullptr)) &&
                !HipFail(hipStreamWaitEvent(stream, ev, 0u));
     }
     ~DefaultStreamFence() {
-        if (ev != nullptr) (void)hipEventDestroy(ev);
+        if (ev != nullptr) {
+            ReleaseFenceEvent(ev, dev_id);
+            ev = nullptr;
+        }
     }
 };
+
+// Compact trivially-copyable POD bundle passed by value in kernel arguments for fixed-width
+// E3 programs (<= 32 instructions, <= 8 distinct referenced columns, inline 64-bit constants in
+// TqexExprInstr::imm_i64/imm_u64, <= 1.5 KiB total). Eliminates StageProgramBundle H2D copies,
+// device scratch staging, and SMEM descriptor loads on both NVIDIA CUDA and AMD ROCm HIP.
+constexpr uint32_t kInlineMaxInstrs = 32u;
+constexpr uint32_t kInlineMaxCols = 8u;
+
+struct VmInlineFixedCol {
+    const void *data;
+    const uint64_t *valid_bits;
+    const uint8_t *valid_u8;
+    uint8_t dtype;
+    uint8_t has_nulls;
+    uint8_t fixed_width;
+    uint8_t valid_is_u8;
+    uint8_t _pad[4];
+};
+static_assert(sizeof(VmInlineFixedCol) == 32u, "VmInlineFixedCol must remain 32 bytes");
+static_assert(std::is_trivially_copyable<VmInlineFixedCol>::value,
+              "VmInlineFixedCol must be trivially copyable");
+
+struct VmInlineFixedBundle {
+    uint16_t num_instructions;
+    uint8_t output_reg;
+    uint8_t output_dtype;
+    uint8_t num_cols;
+    uint8_t _pad[3];
+    uint8_t src0_dtype[kInlineMaxInstrs];
+    uint8_t src1_dtype[kInlineMaxInstrs];
+    VmInlineFixedCol cols[kInlineMaxCols];
+    TqexExprInstr instructions[kInlineMaxInstrs];
+};
+static_assert(std::is_trivially_copyable<VmInlineFixedBundle>::value,
+              "VmInlineFixedBundle must be trivially copyable");
+static_assert(sizeof(VmInlineFixedBundle) <= 1536u,
+              "VmInlineFixedBundle must stay <= 1.5 KiB for CUDA/ROCm kernel params");
+
+__device__ __forceinline__ bool InlineColRowValid(const VmInlineFixedCol &col, uint64_t row) {
+    if (col.has_nulls == 0u) return true;
+    if (col.valid_is_u8 != 0u) {
+        return (col.valid_u8 == nullptr) || (col.valid_u8[row] != 0u);
+    }
+    return tqex_expr::BitmaskValid(col.valid_bits, row);
+}
+
+__device__ __forceinline__ void LoadScalar64FromInlineCol(const VmInlineFixedCol &col,
+                                                          uint64_t row, uint64_t &val_out,
+                                                          bool &valid_out) {
+    valid_out = InlineColRowValid(col, row);
+    if (!valid_out) {
+        val_out = 0ULL;
+        return;
+    }
+    if (col.fixed_width != 0u) {
+        if (col.dtype == TQEX_TCR_F32) {
+            val_out = tqex_semantics::FloatToBits(static_cast<const float *>(col.data)[row]);
+            return;
+        }
+        if (col.dtype == TQEX_TCR_F64) {
+            val_out = tqex_semantics::DoubleToBits(static_cast<const double *>(col.data)[row]);
+            return;
+        }
+        int64_t sv = 0LL;
+        if (col.fixed_width == 1u) {
+            sv = static_cast<int64_t>(static_cast<const int8_t *>(col.data)[row]);
+        } else if (col.fixed_width == 2u) {
+            sv = static_cast<int64_t>(static_cast<const int16_t *>(col.data)[row]);
+        } else if (col.fixed_width == 4u) {
+            sv = static_cast<int64_t>(static_cast<const int32_t *>(col.data)[row]);
+        } else {
+            sv = static_cast<const int64_t *>(col.data)[row];
+        }
+        if (col.dtype == TQEX_TCR_BOOL) {
+            val_out = (sv != 0LL) ? 1ULL : 0ULL;
+        } else if (tqex_expr::IsUnsignedIntDType(col.dtype)) {
+            val_out = static_cast<uint64_t>(sv) & tqex_expr::UnsignedMaxFor(col.dtype);
+        } else {
+            val_out = static_cast<uint64_t>(sv);
+        }
+        return;
+    }
+    switch (col.dtype) {
+    case TQEX_TCR_BOOL:
+        val_out = (static_cast<const uint8_t *>(col.data)[row] != 0u) ? 1ULL : 0ULL;
+        return;
+    case TQEX_TCR_I8:
+        val_out =
+            static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int8_t *>(col.data)[row]));
+        return;
+    case TQEX_TCR_I16:
+        val_out = static_cast<uint64_t>(
+            static_cast<int64_t>(static_cast<const int16_t *>(col.data)[row]));
+        return;
+    case TQEX_TCR_I32:
+        val_out = static_cast<uint64_t>(
+            static_cast<int64_t>(static_cast<const int32_t *>(col.data)[row]));
+        return;
+    case TQEX_TCR_I64:
+        val_out = static_cast<uint64_t>(static_cast<const int64_t *>(col.data)[row]);
+        return;
+    case TQEX_TCR_U8:
+        val_out = static_cast<const uint8_t *>(col.data)[row];
+        return;
+    case TQEX_TCR_U16:
+        val_out = static_cast<const uint16_t *>(col.data)[row];
+        return;
+    case TQEX_TCR_U32:
+        val_out = static_cast<const uint32_t *>(col.data)[row];
+        return;
+    case TQEX_TCR_U64:
+        val_out = static_cast<const uint64_t *>(col.data)[row];
+        return;
+    case TQEX_TCR_F32:
+        val_out = tqex_semantics::FloatToBits(static_cast<const float *>(col.data)[row]);
+        return;
+    case TQEX_TCR_F64:
+        val_out = tqex_semantics::DoubleToBits(static_cast<const double *>(col.data)[row]);
+        return;
+    default:
+        val_out = 0ULL;
+        valid_out = false;
+        return;
+    }
+}
+
+__device__ __forceinline__ void LoadScalar64FromAnyCol(const tqex_expr::ExprDeviceCol &col,
+                                                       uint64_t row, uint64_t &val_out,
+                                                       bool &valid_out) {
+    tqex_expr::LoadScalar64FromCol(col, row, val_out, valid_out);
+}
+
+__device__ __forceinline__ void LoadScalar64FromAnyCol(const VmInlineFixedCol &col, uint64_t row,
+                                                       uint64_t &val_out, bool &valid_out) {
+    LoadScalar64FromInlineCol(col, row, val_out, valid_out);
+}
 
 struct BumpAlloc {
     uint8_t *base = nullptr;
@@ -471,14 +680,15 @@ __device__ __noinline__ void EvalMathOp64(uint8_t op, uint8_t dst_dt, uint8_t sr
     }
 }
 
-template <bool kHasVarchar>
-__device__ inline void EvalVmRow(const TqexExprProgramDesc &prog,
-                                 const tqex_expr::ExprProgramMeta &meta,
-                                 const tqex_expr::ExprDeviceCol *inputs,
+template <bool kHasVarchar, typename ProgT, typename MetaT, typename ColT>
+__device__ inline void EvalVmRow(const ProgT &prog, const MetaT &meta, const ColT *inputs,
                                  const uint8_t *d_string_preds, uint64_t total_rows, uint64_t row,
                                  const uint8_t *str_pool_base, uint64_t &out_scalar,
                                  tqex_expr::ExprStrSlice &out_str, bool &out_valid,
                                  bool &overflow) {
+    if constexpr (!kHasVarchar) {
+        (void)str_pool_base;
+    }
     tqex_expr::ExprVmState64 vm;
     vm.valid_mask = 0u;
     tqex_expr::ExprStrSlice str_reg[kHasVarchar ? TQEX_EXPR_MAX_REGISTERS : 1u];
@@ -512,7 +722,7 @@ __device__ inline void EvalVmRow(const TqexExprProgramDesc &prog,
                 }
             }
             uint64_t val = 0ULL;
-            tqex_expr::LoadScalar64FromCol(inputs[s0], row, val, v);
+            LoadScalar64FromAnyCol(inputs[s0], row, val, v);
             vm.reg[dst] = val;
             set_valid(dst, v);
             break;
@@ -969,6 +1179,248 @@ __global__ __launch_bounds__(kBlockThreads) void EvalVmFixedKernel(
     if (local_null != 0u) atomicOr(&d_flags[1], 1u);
 }
 
+// Inline-parameter fixed-width VM kernel: receives VmInlineFixedBundle directly by value in
+// kernel arguments (0 H2D staging, 0 SMEM program copies). When kTrackNulls is false (provably
+// non-null output and overflow-free program), writes all-valid bitmask words directly with zero
+// __syncthreads(), zero SMEM, and zero d_flags atomics/D2H readback.
+template <bool kTrackNulls>
+__global__ __launch_bounds__(kBlockThreads) void EvalVmFixedInlineKernel(
+    VmInlineFixedBundle bundle, const uint8_t *d_string_preds, uint64_t row_count, void *dst_data,
+    uint64_t *dst_valid, uint32_t *d_flags) {
+    __shared__ uint8_t s_valid[kTrackNulls ? kBlockThreads : 1u];
+    if constexpr (!kTrackNulls) {
+        (void)s_valid;
+        (void)d_flags;
+    }
+
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    const uint8_t out_dtype = bundle.output_dtype;
+    uint32_t local_overflow = 0u;
+    uint32_t local_null = 0u;
+
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
+         block_row < row_count; block_row += block_stride) {
+        const uint64_t row = block_row + tid;
+        uint8_t valid_flag = 0u;
+        if (row < row_count) {
+            uint64_t out_scalar = 0ULL;
+            tqex_expr::ExprStrSlice out_str{nullptr, 0u, 0u};
+            bool out_valid = false;
+            bool overflow = false;
+            EvalVmRow<false>(bundle, bundle, bundle.cols, d_string_preds, row_count, row, nullptr,
+                             out_scalar, out_str, out_valid, overflow);
+            if constexpr (kTrackNulls) {
+                if (overflow) local_overflow = 1u;
+                if (out_valid && !overflow) {
+                    tqex_expr::StoreScalar64ToCol(dst_data, out_dtype, row, out_scalar);
+                    valid_flag = 1u;
+                } else {
+                    tqex_expr::StoreScalar64ToCol(dst_data, out_dtype, row, 0ULL);
+                    if (!overflow) local_null = 1u;
+                }
+            } else {
+                tqex_expr::StoreScalar64ToCol(dst_data, out_dtype, row, out_scalar);
+            }
+        }
+        if constexpr (kTrackNulls) {
+            PackBlockValidBits(s_valid, valid_flag, block_row, row_count, dst_valid);
+        } else {
+            (void)valid_flag;
+            if (dst_valid != nullptr && tid < 4u) {
+                const uint64_t word_idx = (block_row >> 6u) + tid;
+                const uint64_t word_base = word_idx << 6u;
+                if (word_base < row_count) {
+                    const uint64_t rem = row_count - word_base;
+                    dst_valid[word_idx] = (rem >= 64ULL) ? ~0ULL : ((1ULL << rem) - 1ULL);
+                }
+            }
+        }
+    }
+
+    if constexpr (kTrackNulls) {
+        if (local_overflow != 0u) RecordDeviceOverflow(&d_flags[0]);
+        if (local_null != 0u) atomicOr(&d_flags[1], 1u);
+    } else {
+        (void)local_overflow;
+        (void)local_null;
+    }
+}
+
+__device__ __forceinline__ int64_t FastVmLoadI64(const int64_t *ptr) {
+#if defined(TQEX_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+    return __ldcs(ptr);
+#else
+    return *ptr;
+#endif
+}
+
+__device__ __forceinline__ int32_t FastVmLoadI32(const int32_t *ptr) {
+#if defined(TQEX_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+    return __ldcs(ptr);
+#else
+    return *ptr;
+#endif
+}
+
+template <typename OutT>
+__device__ __forceinline__ OutT FastVmCastOut(uint64_t v) {
+    return static_cast<OutT>(v);
+}
+
+template <>
+__device__ __forceinline__ int32_t FastVmCastOut<int32_t>(uint64_t v) {
+    return static_cast<int32_t>(static_cast<int64_t>(v));
+}
+
+template <>
+__device__ __forceinline__ int64_t FastVmCastOut<int64_t>(uint64_t v) {
+    return static_cast<int64_t>(v);
+}
+
+template <uint8_t kOp>
+__device__ __forceinline__ void EvalFastTemporalOne(uint8_t src_dt, uint8_t mid_dt,
+                                                    uint64_t raw_u64, uint64_t &mid_out,
+                                                    bool &valid_out) {
+    if constexpr (kOp == TQEX_EOP_EXTRACT_MINUTE || kOp == TQEX_EOP_EXTRACT_SECOND ||
+                  kOp == TQEX_EOP_EXTRACT_HOUR) {
+        if (src_dt == TQEX_TCR_I64) {
+            const int64_t raw_i64 = static_cast<int64_t>(raw_u64);
+            if (raw_i64 == INT64_MAX || raw_i64 <= -INT64_MAX) {
+                valid_out = false;
+                mid_out = 0ULL;
+                return;
+            }
+            if (raw_i64 >= 0LL) {
+                valid_out = true;
+                const uint64_t u = static_cast<uint64_t>(raw_i64);
+                uint32_t v = 0u;
+                if constexpr (kOp == TQEX_EOP_EXTRACT_MINUTE) {
+                    v = static_cast<uint32_t>(u % 3600000000ULL) / 60000000u;
+                } else if constexpr (kOp == TQEX_EOP_EXTRACT_SECOND) {
+                    v = static_cast<uint32_t>(u % 60000000ULL) / 1000000u;
+                } else {
+                    v = static_cast<uint32_t>((u % 86400000000ULL) >> 10u) / 3515625u;
+                }
+                mid_out = static_cast<uint64_t>(v);
+                return;
+            }
+        }
+    }
+    tqex_expr::EvalTemporal64(kOp, src_dt, mid_dt, raw_u64, mid_out, &valid_out);
+}
+
+// Specialized 4x-unrolled direct temporal kernel for 2-op (COLUMN -> EXTRACT/DATE_TRUNC) and
+// 3-op (COLUMN -> EXTRACT/DATE_TRUNC -> CAST) programs. Eliminates per-row bytecode switch,
+// register-array local spills, program H2D staging, and SMEM validity-bit barrier overhead while
+// preserving bit-exact DuckDB temporal, +/-infinity -> NULL, and checked-cast overflow semantics.
+template <uint8_t kOp, typename OutT>
+__global__ __launch_bounds__(kBlockThreads) void EvalFastTemporalFixedKernel(
+    tqex_expr::ExprDeviceCol col0, uint64_t row_count, uint8_t mid_dtype, uint8_t out_dtype,
+    uint8_t has_cast, OutT *__restrict__ dst_data, uint64_t *__restrict__ dst_valid,
+    uint32_t *__restrict__ d_flags) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    (void)s_valid;
+
+    constexpr uint32_t kUnroll = 4u;
+    constexpr uint64_t kIterRows = static_cast<uint64_t>(kBlockThreads) * kUnroll;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kIterRows;
+    const uint8_t src_dt = col0.dtype;
+    const bool no_in_nulls =
+        (col0.has_nulls == 0u) ||
+        ((col0.valid_is_u8 != 0u) ? (col0.valid_u8 == nullptr) : (col0.valid_bits == nullptr));
+    const bool direct_i64 =
+        (src_dt == TQEX_TCR_I64) && (col0.fixed_width == 0u || col0.fixed_width == 8u);
+    const bool direct_i32 =
+        (src_dt == TQEX_TCR_I32) && (col0.fixed_width == 0u || col0.fixed_width == 4u);
+    const auto *raw_i64_ptr = static_cast<const int64_t *>(col0.data);
+    const auto *raw_i32_ptr = static_cast<const int32_t *>(col0.data);
+#if defined(TQEX_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    auto *dst_valid_u32 = reinterpret_cast<uint32_t *>(dst_valid);
+    const uint64_t total_valid_halves = ((row_count + 63ULL) >> 6u) << 1u;
+#endif
+
+    uint32_t local_overflow = 0u;
+    uint32_t local_null = 0u;
+
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kIterRows; block_row < row_count;
+         block_row += block_stride) {
+        uint8_t vflag[kUnroll];
+        #pragma unroll
+        for (uint32_t u = 0u; u < kUnroll; ++u) {
+            vflag[u] = 0u;
+            const uint64_t row = block_row + static_cast<uint64_t>(u) * kBlockThreads + tid;
+            if (row < row_count) {
+                uint64_t raw_u64 = 0ULL;
+                bool in_valid = true;
+                if (no_in_nulls && direct_i64) {
+                    raw_u64 = static_cast<uint64_t>(FastVmLoadI64(raw_i64_ptr + row));
+                } else if (no_in_nulls && direct_i32) {
+                    raw_u64 =
+                        static_cast<uint64_t>(static_cast<int64_t>(FastVmLoadI32(raw_i32_ptr + row)));
+                } else {
+                    tqex_expr::LoadScalar64FromCol(col0, row, raw_u64, in_valid);
+                }
+                if (!in_valid) {
+                    dst_data[row] = static_cast<OutT>(0);
+                    local_null = 1u;
+                } else {
+                    uint64_t mid_u64 = 0ULL;
+                    bool tv = true;
+                    EvalFastTemporalOne<kOp>(src_dt, mid_dtype, raw_u64, mid_u64, tv);
+                    if (!tv) {
+                        dst_data[row] = static_cast<OutT>(0);
+                        local_null = 1u;
+                    } else {
+                        uint64_t out_u64 = mid_u64;
+                        bool overflow = false;
+                        if (has_cast != 0u) {
+                            tqex_expr::EvalCast64(mid_dtype, out_dtype, mid_u64, out_u64, overflow);
+                        }
+                        if (overflow) {
+                            local_overflow = 1u;
+                            dst_data[row] = static_cast<OutT>(0);
+                        } else {
+                            dst_data[row] = FastVmCastOut<OutT>(out_u64);
+                            vflag[u] = 1u;
+                        }
+                    }
+                }
+            }
+        }
+        if (dst_valid != nullptr) {
+#if defined(TQEX_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+            #pragma unroll
+            for (uint32_t u = 0u; u < kUnroll; ++u) {
+                const uint32_t m32 = __ballot_sync(0xFFFFFFFFu, vflag[u] != 0u);
+                if ((tid & 31u) == 0u) {
+                    const uint64_t hidx =
+                        ((block_row + static_cast<uint64_t>(u) * kBlockThreads) >> 5u) +
+                        (tid >> 5u);
+                    if (hidx < total_valid_halves) {
+                        dst_valid_u32[hidx] = m32;
+                    }
+                }
+            }
+#else
+            #pragma unroll
+            for (uint32_t u = 0u; u < kUnroll; ++u) {
+                const uint64_t tile_row = block_row + static_cast<uint64_t>(u) * kBlockThreads;
+                if (tile_row < row_count) {
+                    PackBlockValidBits(s_valid, vflag[u], tile_row, row_count, dst_valid);
+                }
+            }
+#endif
+        }
+    }
+
+    if (d_flags != nullptr) {
+        if (local_overflow != 0u) RecordDeviceOverflow(&d_flags[0]);
+        if (local_null != 0u) atomicOr(&d_flags[1], 1u);
+    }
+}
+
 __global__ __launch_bounds__(kBlockThreads) void EvalVmVarcharPass1Kernel(
     const TqexExprProgramDesc *d_prog, const tqex_expr::ExprProgramMeta *d_meta,
     const tqex_expr::ExprDeviceCol *d_inputs, uint32_t num_inputs, const uint8_t *d_string_preds,
@@ -1113,10 +1565,557 @@ int32_t StageProgramBundle(const TqexExprProgramDesc *prog, const tqex_expr::Exp
     return TQEX_EXPR_OK;
 }
 
+bool LaunchFastTemporalKernel(uint8_t op, const tqex_expr::ExprDeviceCol &col0, uint64_t row_count,
+                              uint8_t mid_dtype, uint8_t out_dtype, bool has_cast, void *dst_data,
+                              uint64_t *dst_valid, uint32_t *d_flags, hipStream_t stream) {
+    constexpr uint64_t kIterRows = static_cast<uint64_t>(kBlockThreads) * 4ULL;
+    const uint64_t blocks_raw = (row_count + kIterRows - 1ULL) / kIterRows;
+    const uint32_t grid = static_cast<uint32_t>(
+        blocks_raw == 0ULL ? 1ULL : (blocks_raw > kMaxGridBlocks ? kMaxGridBlocks : blocks_raw));
+    const uint8_t cast_u8 = has_cast ? 1u : 0u;
+
+    auto launch_typed = [&](auto op_tag) -> bool {
+        constexpr uint8_t kOp = decltype(op_tag)::value;
+        if constexpr (kOp == TQEX_EOP_DATE_TRUNC_SECOND || kOp == TQEX_EOP_DATE_TRUNC_MINUTE ||
+                      kOp == TQEX_EOP_DATE_TRUNC_HOUR) {
+            if (out_dtype != TQEX_TCR_I64) return false;
+            EvalFastTemporalFixedKernel<kOp, int64_t><<<grid, kBlockThreads, 0, stream>>>(
+                col0, row_count, mid_dtype, out_dtype, cast_u8, static_cast<int64_t *>(dst_data),
+                dst_valid, d_flags);
+            return true;
+        } else if constexpr (kOp == TQEX_EOP_DATE_TRUNC_DAY || kOp == TQEX_EOP_TIMESTAMP_TO_DATE ||
+                             kOp == TQEX_EOP_EXTRACT_YEAR) {
+            if (out_dtype == TQEX_TCR_I32) {
+                EvalFastTemporalFixedKernel<kOp, int32_t><<<grid, kBlockThreads, 0, stream>>>(
+                    col0, row_count, mid_dtype, out_dtype, cast_u8,
+                    static_cast<int32_t *>(dst_data), dst_valid, d_flags);
+                return true;
+            }
+            if (out_dtype == TQEX_TCR_I64) {
+                EvalFastTemporalFixedKernel<kOp, int64_t><<<grid, kBlockThreads, 0, stream>>>(
+                    col0, row_count, mid_dtype, out_dtype, cast_u8,
+                    static_cast<int64_t *>(dst_data), dst_valid, d_flags);
+                return true;
+            }
+            return false;
+        } else if constexpr (kOp == TQEX_EOP_EXTRACT_DOY) {
+            if (out_dtype == TQEX_TCR_U16) {
+                EvalFastTemporalFixedKernel<kOp, uint16_t><<<grid, kBlockThreads, 0, stream>>>(
+                    col0, row_count, mid_dtype, out_dtype, cast_u8,
+                    static_cast<uint16_t *>(dst_data), dst_valid, d_flags);
+                return true;
+            }
+            if (out_dtype == TQEX_TCR_I32) {
+                EvalFastTemporalFixedKernel<kOp, int32_t><<<grid, kBlockThreads, 0, stream>>>(
+                    col0, row_count, mid_dtype, out_dtype, cast_u8,
+                    static_cast<int32_t *>(dst_data), dst_valid, d_flags);
+                return true;
+            }
+            if (out_dtype == TQEX_TCR_I64) {
+                EvalFastTemporalFixedKernel<kOp, int64_t><<<grid, kBlockThreads, 0, stream>>>(
+                    col0, row_count, mid_dtype, out_dtype, cast_u8,
+                    static_cast<int64_t *>(dst_data), dst_valid, d_flags);
+                return true;
+            }
+            return false;
+        } else {
+            if (out_dtype == TQEX_TCR_U8) {
+                EvalFastTemporalFixedKernel<kOp, uint8_t><<<grid, kBlockThreads, 0, stream>>>(
+                    col0, row_count, mid_dtype, out_dtype, cast_u8,
+                    static_cast<uint8_t *>(dst_data), dst_valid, d_flags);
+                return true;
+            }
+            if (out_dtype == TQEX_TCR_U16) {
+                EvalFastTemporalFixedKernel<kOp, uint16_t><<<grid, kBlockThreads, 0, stream>>>(
+                    col0, row_count, mid_dtype, out_dtype, cast_u8,
+                    static_cast<uint16_t *>(dst_data), dst_valid, d_flags);
+                return true;
+            }
+            if (out_dtype == TQEX_TCR_I32) {
+                EvalFastTemporalFixedKernel<kOp, int32_t><<<grid, kBlockThreads, 0, stream>>>(
+                    col0, row_count, mid_dtype, out_dtype, cast_u8,
+                    static_cast<int32_t *>(dst_data), dst_valid, d_flags);
+                return true;
+            }
+            if (out_dtype == TQEX_TCR_I64) {
+                EvalFastTemporalFixedKernel<kOp, int64_t><<<grid, kBlockThreads, 0, stream>>>(
+                    col0, row_count, mid_dtype, out_dtype, cast_u8,
+                    static_cast<int64_t *>(dst_data), dst_valid, d_flags);
+                return true;
+            }
+            return false;
+        }
+    };
+
+    switch (op) {
+    case TQEX_EOP_EXTRACT_SECOND:
+        return launch_typed(std::integral_constant<uint8_t, TQEX_EOP_EXTRACT_SECOND>{});
+    case TQEX_EOP_EXTRACT_MINUTE:
+        return launch_typed(std::integral_constant<uint8_t, TQEX_EOP_EXTRACT_MINUTE>{});
+    case TQEX_EOP_EXTRACT_HOUR:
+        return launch_typed(std::integral_constant<uint8_t, TQEX_EOP_EXTRACT_HOUR>{});
+    case TQEX_EOP_EXTRACT_DAY:
+        return launch_typed(std::integral_constant<uint8_t, TQEX_EOP_EXTRACT_DAY>{});
+    case TQEX_EOP_EXTRACT_MONTH:
+        return launch_typed(std::integral_constant<uint8_t, TQEX_EOP_EXTRACT_MONTH>{});
+    case TQEX_EOP_EXTRACT_QUARTER:
+        return launch_typed(std::integral_constant<uint8_t, TQEX_EOP_EXTRACT_QUARTER>{});
+    case TQEX_EOP_EXTRACT_YEAR:
+        return launch_typed(std::integral_constant<uint8_t, TQEX_EOP_EXTRACT_YEAR>{});
+    case TQEX_EOP_EXTRACT_DOW:
+        return launch_typed(std::integral_constant<uint8_t, TQEX_EOP_EXTRACT_DOW>{});
+    case TQEX_EOP_EXTRACT_DOY:
+        return launch_typed(std::integral_constant<uint8_t, TQEX_EOP_EXTRACT_DOY>{});
+    case TQEX_EOP_EXTRACT_WEEK:
+        return launch_typed(std::integral_constant<uint8_t, TQEX_EOP_EXTRACT_WEEK>{});
+    case TQEX_EOP_DATE_TRUNC_SECOND:
+        return launch_typed(std::integral_constant<uint8_t, TQEX_EOP_DATE_TRUNC_SECOND>{});
+    case TQEX_EOP_DATE_TRUNC_MINUTE:
+        return launch_typed(std::integral_constant<uint8_t, TQEX_EOP_DATE_TRUNC_MINUTE>{});
+    case TQEX_EOP_DATE_TRUNC_HOUR:
+        return launch_typed(std::integral_constant<uint8_t, TQEX_EOP_DATE_TRUNC_HOUR>{});
+    case TQEX_EOP_DATE_TRUNC_DAY:
+        return launch_typed(std::integral_constant<uint8_t, TQEX_EOP_DATE_TRUNC_DAY>{});
+    case TQEX_EOP_TIMESTAMP_TO_DATE:
+        return launch_typed(std::integral_constant<uint8_t, TQEX_EOP_TIMESTAMP_TO_DATE>{});
+    default:
+        return false;
+    }
+}
+
+bool TryMatchFastTemporalProgram(const TqexExprProgramDesc *prog,
+                                 const tqex_expr::ExprProgramMeta &meta, uint32_t num_inputs,
+                                 uint8_t &col_idx_out, uint8_t &op_out, uint8_t &mid_dtype_out,
+                                 uint8_t &out_dtype_out, bool &has_cast_out) {
+    if (meta.uses_varchar != 0u || meta.uses_string_preds != 0u) return false;
+    if (prog->num_instructions != 2u && prog->num_instructions != 3u) return false;
+    const TqexExprInstr &ins0 = prog->instructions[0];
+    const TqexExprInstr &ins1 = prog->instructions[1];
+    if (ins0.opcode != TQEX_EOP_COLUMN || ins0.src0_reg >= num_inputs) return false;
+    if (ins0.result_type != TQEX_TCR_I64 && ins0.result_type != TQEX_TCR_I32) return false;
+    if (ins1.src0_reg != ins0.dst_reg) return false;
+    if (ins1.result_type != TQEX_TCR_I32 && ins1.result_type != TQEX_TCR_I64) return false;
+
+    const uint8_t op = ins1.opcode;
+    const bool op_supported =
+        (op == TQEX_EOP_EXTRACT_SECOND || op == TQEX_EOP_EXTRACT_MINUTE ||
+         op == TQEX_EOP_EXTRACT_HOUR || op == TQEX_EOP_EXTRACT_DAY ||
+         op == TQEX_EOP_EXTRACT_MONTH || op == TQEX_EOP_EXTRACT_QUARTER ||
+         op == TQEX_EOP_EXTRACT_YEAR || op == TQEX_EOP_EXTRACT_DOW ||
+         op == TQEX_EOP_EXTRACT_DOY || op == TQEX_EOP_EXTRACT_WEEK ||
+         op == TQEX_EOP_DATE_TRUNC_SECOND || op == TQEX_EOP_DATE_TRUNC_MINUTE ||
+         op == TQEX_EOP_DATE_TRUNC_HOUR || op == TQEX_EOP_DATE_TRUNC_DAY ||
+         op == TQEX_EOP_TIMESTAMP_TO_DATE);
+    if (!op_supported) return false;
+
+    bool has_cast = false;
+    uint8_t out_dt = ins1.result_type;
+    if (prog->num_instructions == 2u) {
+        if (ins1.dst_reg != prog->output_reg) return false;
+    } else {
+        const TqexExprInstr &ins2 = prog->instructions[2];
+        if (ins2.opcode != TQEX_EOP_CAST || ins2.src0_reg != ins1.dst_reg ||
+            ins2.dst_reg != prog->output_reg) {
+            return false;
+        }
+        has_cast = true;
+        out_dt = ins2.result_type;
+    }
+
+    if (op == TQEX_EOP_DATE_TRUNC_SECOND || op == TQEX_EOP_DATE_TRUNC_MINUTE ||
+        op == TQEX_EOP_DATE_TRUNC_HOUR) {
+        if (out_dt != TQEX_TCR_I64) return false;
+    } else if (op == TQEX_EOP_DATE_TRUNC_DAY || op == TQEX_EOP_TIMESTAMP_TO_DATE ||
+               op == TQEX_EOP_EXTRACT_YEAR) {
+        if (out_dt != TQEX_TCR_I32 && out_dt != TQEX_TCR_I64) return false;
+    } else if (op == TQEX_EOP_EXTRACT_DOY) {
+        if (out_dt != TQEX_TCR_U16 && out_dt != TQEX_TCR_I32 && out_dt != TQEX_TCR_I64) {
+            return false;
+        }
+    } else {
+        if (out_dt != TQEX_TCR_U8 && out_dt != TQEX_TCR_U16 && out_dt != TQEX_TCR_I32 &&
+            out_dt != TQEX_TCR_I64) {
+            return false;
+        }
+    }
+
+    col_idx_out = ins0.src0_reg;
+    op_out = op;
+    mid_dtype_out = ins1.result_type;
+    out_dtype_out = out_dt;
+    has_cast_out = has_cast;
+    return true;
+}
+
+inline bool IsSafeCastNoOverflow(uint8_t src_dt, uint8_t dst_dt) {
+    if (src_dt == dst_dt) return true;
+    if (dst_dt == TQEX_TCR_BOOL || dst_dt == TQEX_TCR_F32 || dst_dt == TQEX_TCR_F64) return true;
+    if (src_dt == TQEX_TCR_BOOL) {
+        return tqex_expr::IsIntegerDType(dst_dt);
+    }
+    if (tqex_expr::IsSignedIntDType(src_dt) && tqex_expr::IsSignedIntDType(dst_dt)) {
+        return tqex_expr::SignedMinFor(dst_dt) <= tqex_expr::SignedMinFor(src_dt) &&
+               tqex_expr::SignedMaxFor(dst_dt) >= tqex_expr::SignedMaxFor(src_dt);
+    }
+    if (tqex_expr::IsUnsignedIntDType(src_dt) && tqex_expr::IsUnsignedIntDType(dst_dt)) {
+        return tqex_expr::UnsignedMaxFor(dst_dt) >= tqex_expr::UnsignedMaxFor(src_dt);
+    }
+    if (tqex_expr::IsUnsignedIntDType(src_dt) && tqex_expr::IsSignedIntDType(dst_dt)) {
+        return tqex_expr::UnsignedMaxFor(src_dt) <=
+               static_cast<uint64_t>(tqex_expr::SignedMaxFor(dst_dt));
+    }
+    return false;
+}
+
+// Builds a compact by-value VmInlineFixedBundle (compacting referenced TQEX_EOP_COLUMN indices
+// into <= kInlineMaxCols slots) and performs exact register-level nullability + overflow analysis.
+// Returns false if the program exceeds inline limits (caller falls back to StageProgramBundle).
+bool TryBuildInlineFixedBundle(const TqexExprProgramDesc *prog,
+                               const tqex_expr::ExprProgramMeta &meta,
+                               const TqexTcrColumnView *inputs, uint32_t num_inputs,
+                               uint64_t row_count, int32_t device_id,
+                               std::vector<std::shared_ptr<void>> &pins,
+                               VmInlineFixedBundle &bundle_out, bool &output_may_be_null_out,
+                               bool &can_overflow_out, int32_t &err_rc_out) {
+    err_rc_out = TQEX_EXPR_OK;
+    output_may_be_null_out = true;
+    can_overflow_out = true;
+
+    if (meta.uses_varchar != 0u || meta.produces_varchar != 0u) return false;
+    if (prog->num_instructions == 0u || prog->num_instructions > kInlineMaxInstrs) return false;
+
+    std::memset(&bundle_out, 0, sizeof(bundle_out));
+    uint8_t orig_col_idx[kInlineMaxCols]{};
+    uint8_t used_cols = 0u;
+
+    for (uint16_t pc = 0u; pc < prog->num_instructions; ++pc) {
+        TqexExprInstr ins = prog->instructions[pc];
+        if (ins.opcode == TQEX_EOP_COLUMN) {
+            if (ins.src0_reg >= num_inputs) {
+                err_rc_out = TQEX_EXPR_ERR_INVALID_ARG;
+                return true;
+            }
+            uint8_t compact = used_cols;
+            for (uint8_t c = 0u; c < used_cols; ++c) {
+                if (orig_col_idx[c] == ins.src0_reg) {
+                    compact = c;
+                    break;
+                }
+            }
+            if (compact == used_cols) {
+                if (used_cols >= kInlineMaxCols) return false;
+                orig_col_idx[used_cols] = ins.src0_reg;
+                ++used_cols;
+            }
+            ins.src0_reg = compact;
+        }
+        bundle_out.instructions[pc] = ins;
+        bundle_out.src0_dtype[pc] = meta.src0_dtype[pc];
+        bundle_out.src1_dtype[pc] = meta.src1_dtype[pc];
+    }
+    bundle_out.num_instructions = prog->num_instructions;
+    bundle_out.output_reg = prog->output_reg;
+    bundle_out.output_dtype = prog->output_dtype;
+    bundle_out.num_cols = used_cols;
+
+    for (uint8_t c = 0u; c < used_cols; ++c) {
+        tqex_expr::ExprDeviceCol dc{};
+        const int32_t rrc =
+            tqex_expr::ResolveDeviceCol(inputs[orig_col_idx[c]], row_count, device_id, pins, dc);
+        if (rrc != TQEX_EXPR_OK) {
+            err_rc_out = rrc;
+            return true;
+        }
+        VmInlineFixedCol ic{};
+        ic.data = dc.data;
+        ic.dtype = dc.dtype;
+        ic.fixed_width = dc.fixed_width;
+        if (dc.has_nulls != 0u) {
+            const bool has_valid_ptr =
+                (dc.valid_is_u8 != 0u) ? (dc.valid_u8 != nullptr) : (dc.valid_bits != nullptr);
+            if (has_valid_ptr) {
+                ic.valid_bits = dc.valid_bits;
+                ic.valid_u8 = dc.valid_u8;
+                ic.valid_is_u8 = dc.valid_is_u8;
+                ic.has_nulls = 1u;
+            }
+        }
+        bundle_out.cols[c] = ic;
+    }
+
+    uint8_t reg_may_null[TQEX_EXPR_MAX_REGISTERS]{};
+    bool can_overflow = false;
+    for (uint16_t pc = 0u; pc < bundle_out.num_instructions; ++pc) {
+        const TqexExprInstr &ins = bundle_out.instructions[pc];
+        const uint8_t op = ins.opcode;
+        const uint8_t dst = ins.dst_reg;
+        const uint8_t s0 = ins.src0_reg;
+        const uint8_t s1 = ins.src1_reg;
+        const uint8_t s2 = ins.src2_reg;
+
+        switch (op) {
+        case TQEX_EOP_COLUMN:
+            reg_may_null[dst] = bundle_out.cols[s0].has_nulls;
+            break;
+        case TQEX_EOP_CONSTANT:
+            reg_may_null[dst] = ((ins.flags & tqex_expr::kInstrFlagConstNull) != 0u) ? 1u : 0u;
+            break;
+        case TQEX_EOP_REFERENCE:
+        case TQEX_EOP_NOT:
+        case TQEX_EOP_FLOOR:
+        case TQEX_EOP_CEIL:
+        case TQEX_EOP_TRUNC:
+        case TQEX_EOP_SIGN:
+        case TQEX_EOP_EXP:
+        case TQEX_EOP_BIT_NOT:
+        case TQEX_EOP_DATE_TRUNC_SECOND:
+        case TQEX_EOP_DATE_TRUNC_MINUTE:
+        case TQEX_EOP_DATE_TRUNC_HOUR:
+        case TQEX_EOP_DATE_TRUNC_DAY:
+        case TQEX_EOP_DATE_TRUNC_WEEK:
+        case TQEX_EOP_DATE_TRUNC_MONTH:
+        case TQEX_EOP_DATE_TRUNC_QUARTER:
+        case TQEX_EOP_DATE_TRUNC_YEAR:
+        case TQEX_EOP_TIMESTAMP_TO_DATE:
+            reg_may_null[dst] = reg_may_null[s0];
+            break;
+        case TQEX_EOP_ROUND:
+            reg_may_null[dst] =
+                (reg_may_null[s0] != 0u ||
+                 (s1 != tqex_expr::kExprUnusedReg && reg_may_null[s1] != 0u))
+                    ? 1u
+                    : 0u;
+            break;
+        case TQEX_EOP_ADD:
+        case TQEX_EOP_SUBTRACT:
+        case TQEX_EOP_MULTIPLY:
+            reg_may_null[dst] = (reg_may_null[s0] != 0u || reg_may_null[s1] != 0u) ? 1u : 0u;
+            if (tqex_expr::IsIntegerDType(ins.result_type)) can_overflow = true;
+            break;
+        case TQEX_EOP_DIVIDE:
+            if (ins.result_type == TQEX_TCR_F32 || ins.result_type == TQEX_TCR_F64) {
+                reg_may_null[dst] = (reg_may_null[s0] != 0u || reg_may_null[s1] != 0u) ? 1u : 0u;
+            } else {
+                reg_may_null[dst] = 1u; // Integer div-by-zero yields SQL NULL
+                if (tqex_expr::IsSignedIntDType(ins.result_type)) can_overflow = true;
+            }
+            break;
+        case TQEX_EOP_INT_DIV:
+            reg_may_null[dst] = 1u;
+            if (tqex_expr::IsSignedIntDType(ins.result_type)) can_overflow = true;
+            break;
+        case TQEX_EOP_MOD:
+            reg_may_null[dst] = 1u;
+            break;
+        case TQEX_EOP_DECIMAL_ADD:
+        case TQEX_EOP_DECIMAL_SUBTRACT:
+        case TQEX_EOP_DECIMAL_MULTIPLY:
+            reg_may_null[dst] = (reg_may_null[s0] != 0u || reg_may_null[s1] != 0u) ? 1u : 0u;
+            can_overflow = true;
+            break;
+        case TQEX_EOP_NEG:
+        case TQEX_EOP_ABS:
+            reg_may_null[dst] = reg_may_null[s0];
+            if (tqex_expr::IsSignedIntDType(ins.result_type)) can_overflow = true;
+            break;
+        case TQEX_EOP_CAST:
+            reg_may_null[dst] = reg_may_null[s0];
+            if (!IsSafeCastNoOverflow(bundle_out.src0_dtype[pc], ins.result_type)) {
+                can_overflow = true;
+            }
+            break;
+        case TQEX_EOP_EQUAL:
+        case TQEX_EOP_NOT_EQUAL:
+        case TQEX_EOP_LESS_THAN:
+        case TQEX_EOP_LESS_THAN_OR_EQUAL:
+        case TQEX_EOP_GREATER_THAN:
+        case TQEX_EOP_GREATER_THAN_OR_EQUAL:
+        case TQEX_EOP_AND:
+        case TQEX_EOP_OR:
+        case TQEX_EOP_POW:
+        case TQEX_EOP_BIT_AND:
+        case TQEX_EOP_BIT_OR:
+        case TQEX_EOP_BIT_XOR:
+        case TQEX_EOP_BIT_SHR:
+            reg_may_null[dst] = (reg_may_null[s0] != 0u || reg_may_null[s1] != 0u) ? 1u : 0u;
+            break;
+        case TQEX_EOP_IS_NULL:
+        case TQEX_EOP_IS_NOT_NULL:
+        case TQEX_EOP_IS_DISTINCT_FROM:
+        case TQEX_EOP_IS_NOT_DISTINCT_FROM:
+            reg_may_null[dst] = 0u;
+            break;
+        case TQEX_EOP_CASE_WHEN:
+            reg_may_null[dst] = (reg_may_null[s1] != 0u || reg_may_null[s2] != 0u) ? 1u : 0u;
+            break;
+        case TQEX_EOP_COALESCE:
+        case TQEX_EOP_GREATEST:
+        case TQEX_EOP_LEAST:
+            reg_may_null[dst] = (reg_may_null[s0] != 0u && reg_may_null[s1] != 0u) ? 1u : 0u;
+            break;
+        case TQEX_EOP_NULLIF:
+        case TQEX_EOP_STRING_PRED_REF:
+        case TQEX_EOP_EXTRACT_YEAR:
+        case TQEX_EOP_EXTRACT_MINUTE:
+        case TQEX_EOP_EXTRACT_SECOND:
+        case TQEX_EOP_EXTRACT_HOUR:
+        case TQEX_EOP_EXTRACT_DAY:
+        case TQEX_EOP_EXTRACT_MONTH:
+        case TQEX_EOP_EXTRACT_QUARTER:
+        case TQEX_EOP_EXTRACT_DOW:
+        case TQEX_EOP_EXTRACT_DOY:
+        case TQEX_EOP_EXTRACT_WEEK:
+        case TQEX_EOP_EXTRACT_EPOCH:
+            reg_may_null[dst] = 1u;
+            break;
+        case TQEX_EOP_SQRT:
+        case TQEX_EOP_LN:
+        case TQEX_EOP_LOG10:
+        case TQEX_EOP_BIT_SHL:
+            reg_may_null[dst] = 1u;
+            can_overflow = true;
+            break;
+        default:
+            reg_may_null[dst] = 1u;
+            can_overflow = true;
+            break;
+        }
+    }
+
+    output_may_be_null_out = (reg_may_null[bundle_out.output_reg] != 0u);
+    can_overflow_out = can_overflow;
+    return true;
+}
+
 int32_t DispatchVmFixed(const TqexExprProgramDesc *prog, const tqex_expr::ExprProgramMeta &meta,
                         const TqexTcrColumnView *inputs, uint32_t num_inputs,
                         const uint8_t *d_string_preds, uint64_t row_count,
                         TqexTcrColumnView *dst_out, int32_t device_id) {
+    uint8_t fast_col_idx = 0u;
+    uint8_t fast_op = 0u;
+    uint8_t fast_mid_dt = 0u;
+    uint8_t fast_out_dt = 0u;
+    bool fast_has_cast = false;
+    if (TryMatchFastTemporalProgram(prog, meta, num_inputs, fast_col_idx, fast_op, fast_mid_dt,
+                                    fast_out_dt, fast_has_cast)) {
+        std::vector<std::shared_ptr<void>> pins;
+        tqex_expr::ExprDeviceCol col0{};
+        const int32_t rrc =
+            tqex_expr::ResolveDeviceCol(inputs[fast_col_idx], row_count, device_id, pins, col0);
+        if (rrc != TQEX_EXPR_OK) return rrc;
+
+        const bool fast_in_nullable =
+            (col0.has_nulls != 0u) &&
+            ((col0.valid_is_u8 != 0u) ? (col0.valid_u8 != nullptr) : (col0.valid_bits != nullptr));
+        const bool fast_op_can_null =
+            (fast_op != TQEX_EOP_DATE_TRUNC_SECOND && fast_op != TQEX_EOP_DATE_TRUNC_MINUTE &&
+             fast_op != TQEX_EOP_DATE_TRUNC_HOUR && fast_op != TQEX_EOP_DATE_TRUNC_DAY &&
+             fast_op != TQEX_EOP_TIMESTAMP_TO_DATE);
+        const bool fast_can_overflow =
+            fast_has_cast && !IsSafeCastNoOverflow(fast_mid_dt, fast_out_dt);
+        const bool need_flags = fast_in_nullable || fast_op_can_null || fast_can_overflow;
+
+        DefaultStreamFence fence;
+        auto sc = tqex_arena_pool::ArenaPool().Acquire(
+            tqex_arena_pool::ExecLane::FAST, need_flags ? kScratchAlign : 0u, device_id);
+        if (!sc) return TQEX_EXPR_ERR_DEVICE_ALLOC;
+        if (need_flags && !sc.Ensure(kScratchAlign, 64u, device_id)) {
+            return TQEX_EXPR_ERR_DEVICE_ALLOC;
+        }
+
+        hipStream_t stream = sc.stream();
+        if (!fence.Wait(stream, device_id)) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+
+        uint32_t *d_flags = nullptr;
+        if (need_flags) {
+            BumpAlloc ba(sc.d_base(), sc.d_cap());
+            d_flags = ba.Alloc<uint32_t>(2u);
+            if (!d_flags) return TQEX_EXPR_ERR_DEVICE_ALLOC;
+            if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream))) {
+                return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+            }
+        }
+        if (LaunchFastTemporalKernel(fast_op, col0, row_count, fast_mid_dt, fast_out_dt,
+                                     fast_has_cast, dst_out->data, dst_out->valid_bits, d_flags,
+                                     stream)) {
+            if (HipFail(hipGetLastError())) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+            if (need_flags) {
+                auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
+                if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 2u,
+                                           hipMemcpyDeviceToHost, stream)) ||
+                    HipFail(hipStreamSynchronize(stream))) {
+                    return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+                }
+                if (h_flags[0] != 0u) return TQEX_EXPR_OVERFLOW_OUT_OF_RANGE;
+                dst_out->row_count = row_count;
+                dst_out->has_nulls = (h_flags[1] != 0u) ? 1u : 0u;
+            } else {
+                if (HipFail(hipStreamSynchronize(stream))) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+                dst_out->row_count = row_count;
+                dst_out->has_nulls = 0u;
+            }
+            return TQEX_EXPR_OK;
+        }
+    }
+
+    if (meta.uses_varchar == 0u && meta.produces_varchar == 0u && prog->num_instructions > 0u &&
+        prog->num_instructions <= kInlineMaxInstrs) {
+        std::vector<std::shared_ptr<void>> pins;
+        VmInlineFixedBundle bundle{};
+        bool output_may_be_null = true;
+        bool can_overflow = true;
+        int32_t build_rc = TQEX_EXPR_OK;
+        if (TryBuildInlineFixedBundle(prog, meta, inputs, num_inputs, row_count, device_id, pins,
+                                      bundle, output_may_be_null, can_overflow, build_rc)) {
+            if (build_rc != TQEX_EXPR_OK) return build_rc;
+            const bool need_flags = output_may_be_null || can_overflow;
+
+            DefaultStreamFence fence;
+            auto sc = tqex_arena_pool::ArenaPool().Acquire(
+                tqex_arena_pool::ExecLane::FAST, need_flags ? kScratchAlign : 0u, device_id);
+            if (!sc) return TQEX_EXPR_ERR_DEVICE_ALLOC;
+            if (need_flags && !sc.Ensure(kScratchAlign, 64u, device_id)) {
+                return TQEX_EXPR_ERR_DEVICE_ALLOC;
+            }
+
+            hipStream_t stream = sc.stream();
+            if (!fence.Wait(stream, device_id)) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+
+            const uint32_t grid = GridBlocksFor(row_count);
+            if (!need_flags) {
+                EvalVmFixedInlineKernel<false><<<grid, kBlockThreads, 0, stream>>>(
+                    bundle, d_string_preds, row_count, dst_out->data, dst_out->valid_bits, nullptr);
+                if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+                    return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+                }
+                dst_out->row_count = row_count;
+                dst_out->has_nulls = 0u;
+                return TQEX_EXPR_OK;
+            }
+
+            BumpAlloc ba(sc.d_base(), sc.d_cap());
+            uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
+            if (!d_flags) return TQEX_EXPR_ERR_DEVICE_ALLOC;
+            if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream))) {
+                return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+            }
+            EvalVmFixedInlineKernel<true><<<grid, kBlockThreads, 0, stream>>>(
+                bundle, d_string_preds, row_count, dst_out->data, dst_out->valid_bits, d_flags);
+            if (HipFail(hipGetLastError())) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+
+            auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
+            if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 2u,
+                                       hipMemcpyDeviceToHost, stream)) ||
+                HipFail(hipStreamSynchronize(stream))) {
+                return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+            }
+            if (h_flags[0] != 0u) return TQEX_EXPR_OVERFLOW_OUT_OF_RANGE;
+            dst_out->row_count = row_count;
+            dst_out->has_nulls = (h_flags[1] != 0u) ? 1u : 0u;
+            return TQEX_EXPR_OK;
+        }
+    }
+
     const size_t inputs_bytes =
         static_cast<size_t>(num_inputs) * sizeof(tqex_expr::ExprDeviceCol);
     const size_t need_dev = AlignUp(sizeof(TqexExprProgramDesc)) +
@@ -1131,7 +2130,7 @@ int32_t DispatchVmFixed(const TqexExprProgramDesc *prog, const tqex_expr::ExprPr
     if (!sc || !sc.Ensure(need_dev, need_host, device_id)) return TQEX_EXPR_ERR_DEVICE_ALLOC;
 
     hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+    if (!fence.Wait(stream, device_id)) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
     TqexExprProgramDesc *d_prog = nullptr;
@@ -1214,7 +2213,7 @@ int32_t DispatchVmVarchar(const TqexExprProgramDesc *prog, const tqex_expr::Expr
     if (!sc || !sc.Ensure(need_dev, need_host, device_id)) return TQEX_EXPR_ERR_DEVICE_ALLOC;
 
     hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+    if (!fence.Wait(stream, device_id)) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
     TqexExprProgramDesc *d_prog = nullptr;

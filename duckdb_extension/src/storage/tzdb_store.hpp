@@ -155,6 +155,8 @@ public:
     uint32_t rg_count() const { return total_rgs_; }
     uint64_t total_rows() const { return sb_.total_rows; }
     uint64_t file_size() const { return file_size_; }
+    int64_t mtime_sec() const { return stat_mtime_sec_; }
+    int64_t mtime_nsec() const { return stat_mtime_nsec_; }
     uint64_t table_hash() const { return table_hash_; }
 
     const TzdbSuperblock &superblock() const { return sb_; }
@@ -440,6 +442,9 @@ public:
     std::shared_ptr<TzdbTableHandle> OpenOrGet(const std::string &tzdb_path, std::string &err);
     void Invalidate(const std::string &tzdb_path);
     void InvalidateAll();
+    std::vector<uint64_t> InvalidateTable(const std::string &db_path,
+                                          const std::string &table_name);
+    std::vector<uint64_t> InvalidateDatabase(const std::string &db_path);
 
     void RegisterTablePath(const std::string &db_path, const std::string &table_name,
                            const std::string &tzdb_path);
@@ -472,7 +477,10 @@ private:
     std::unordered_map<std::string, CachedHandleEntry> handles_;
     std::unordered_map<std::string, std::string> explicit_table_paths_;
     std::unordered_map<std::string, std::string> discovered_table_paths_;
+    std::unordered_map<std::string, uint64_t> table_hashes_;
     std::unordered_set<std::string> negative_table_cache_;
+    std::unordered_set<std::string> invalidated_tables_;
+    std::unordered_set<std::string> invalidated_dbs_;
 };
 
 // ============================================================================

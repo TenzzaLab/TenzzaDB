@@ -98,6 +98,7 @@ inline hipError_t hipStreamCreateWithFlags(hipStream_t *stream, unsigned int fla
 }
 inline hipError_t hipStreamDestroy(hipStream_t stream) { return cudaStreamDestroy(stream); }
 inline hipError_t hipStreamSynchronize(hipStream_t stream) { return cudaStreamSynchronize(stream); }
+inline hipError_t hipStreamQuery(hipStream_t stream) { return cudaStreamQuery(stream); }
 inline hipError_t hipStreamWaitEvent(hipStream_t stream, hipEvent_t event, unsigned int flags = 0) {
     return cudaStreamWaitEvent(stream, event, flags);
 }

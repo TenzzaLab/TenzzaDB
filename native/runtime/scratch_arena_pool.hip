@@ -3,6 +3,7 @@
 // lazy per-slot allocation, anti-bloat dynamic borrow, out-of-lock hipFree).
 // Portable across NVIDIA CUDA and AMD ROCm HIP; zero LibTorch dependency.
 #include "runtime/scratch_arena_pool.hpp"
+#include <dlfcn.h>
 
 #include <algorithm>
 #include <chrono>
@@ -31,6 +32,35 @@ inline bool EnsureDevice(int device_id) {
     return true;
 }
 
+inline uint64_t CachedDeviceTotalVramBytes(int device_id) {
+    constexpr int kMaxCachedDevices = 16;
+    static std::atomic<uint64_t> cached_totals[kMaxCachedDevices] = {};
+    if (device_id >= 0 && device_id < kMaxCachedDevices) {
+        const uint64_t v = cached_totals[device_id].load(std::memory_order_relaxed);
+        if (v != 0ULL) return v;
+    }
+    int cur = -1;
+    const bool need_switch = (hipGetDevice(&cur) != hipSuccess || cur != device_id);
+    if (need_switch && hipSetDevice(device_id) != hipSuccess) {
+        (void)hipGetLastError();
+        return 0ULL;
+    }
+    size_t free_b = 0u, total_b = 0u;
+    uint64_t v = 0ULL;
+    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0u) {
+        v = static_cast<uint64_t>(total_b);
+        if (device_id >= 0 && device_id < kMaxCachedDevices) {
+            cached_totals[device_id].store(v, std::memory_order_relaxed);
+        }
+    } else {
+        (void)hipGetLastError();
+    }
+    if (need_switch && cur >= 0) {
+        (void)hipSetDevice(cur);
+    }
+    return v;
+}
+
 inline uint32_t ParseConfiguredSlots() {
     const char *env = std::getenv("TQEX_GPU_EXEC_SLOTS");
     if (!env || !env[0]) {
@@ -46,18 +76,94 @@ inline uint32_t ParseConfiguredSlots() {
     return static_cast<uint32_t>(parsed);
 }
 
+struct OptionalArenaTcrOps {
+    using AllocFn = int32_t (*)(uint64_t, void **, int32_t);
+    using FreeFn = int32_t (*)(void *, int32_t);
+    AllocFn alloc_fn = nullptr;
+    FreeFn free_fn = nullptr;
+};
+
+inline const OptionalArenaTcrOps &GetOptionalArenaTcrOps() {
+    static const OptionalArenaTcrOps ops = []() -> OptionalArenaTcrOps {
+        OptionalArenaTcrOps res{};
+#if !defined(_WIN32)
+        auto resolve = [](const char *sym_name) -> void * {
+            void *sym = dlsym(RTLD_DEFAULT, sym_name);
+            if (!sym) {
+                Dl_info info{};
+                if (dladdr(reinterpret_cast<const void *>(&GetOptionalArenaTcrOps), &info) != 0 &&
+                    info.dli_fname != nullptr) {
+                    if (void *self_h = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_LAZY)) {
+                        sym = dlsym(self_h, sym_name);
+                        dlclose(self_h);
+                    }
+                }
+            }
+            return sym;
+        };
+        void *sa = resolve("tqex_tcr_device_alloc_v1");
+        void *sf = resolve("tqex_tcr_device_free_v1");
+        if (sa && sf) {
+            std::memcpy(&res.alloc_fn, &sa, sizeof(res.alloc_fn));
+            std::memcpy(&res.free_fn, &sf, sizeof(res.free_fn));
+        }
+#endif
+        return res;
+    }();
+    return ops;
+}
+
+inline void SyncStreamIfBusy(hipStream_t stream) {
+    if (!stream) return;
+    const hipError_t q = hipStreamQuery(stream);
+    if (q == hipSuccess) return;
+    if (q == hipErrorNotReady) {
+        (void)hipGetLastError();
+        (void)hipStreamSynchronize(stream);
+    } else {
+        (void)hipGetLastError();
+        (void)hipStreamSynchronize(stream);
+    }
+}
+
+inline bool TryBorrowFromOptionalTcrPool(uint8_t **out_ptr, size_t alloc_bytes, int device_id) {
+    if (!out_ptr || alloc_bytes == 0u) return false;
+    const auto &ops = GetOptionalArenaTcrOps();
+    if (!ops.alloc_fn || !ops.free_fn) return false;
+    void *p = nullptr;
+    if (ops.alloc_fn(static_cast<uint64_t>(alloc_bytes), &p, static_cast<int32_t>(device_id)) == 0 &&
+        p != nullptr) {
+        *out_ptr = static_cast<uint8_t *>(p);
+        return true;
+    }
+    return false;
+}
+
+inline void FreeBorrowToOptionalTcrPool(void *ptr, int device_id) {
+    if (!ptr) return;
+    const auto &ops = GetOptionalArenaTcrOps();
+    if (ops.free_fn) {
+        (void)ops.free_fn(ptr, static_cast<int32_t>(device_id));
+    } else {
+        (void)hipFree(ptr);
+    }
+}
+
 inline void FreeBorrowedScratch(ExecContextSlot *slot,
                                 std::atomic<uint64_t> &dynamic_borrow_bytes) {
     if (!slot || !slot->d_borrow) {
         return;
     }
-    if (slot->stream) {
-        (void)hipStreamSynchronize(slot->stream);
+    SyncStreamIfBusy(slot->stream);
+    if (slot->d_borrow_from_tcr) {
+        FreeBorrowToOptionalTcrPool(slot->d_borrow, slot->device_id);
+    } else {
+        (void)hipFree(slot->d_borrow);
     }
-    (void)hipFree(slot->d_borrow);
     const uint64_t freed = static_cast<uint64_t>(slot->d_borrow_cap);
     slot->d_borrow = nullptr;
     slot->d_borrow_cap = 0u;
+    slot->d_borrow_from_tcr = false;
     uint64_t cur = dynamic_borrow_bytes.load(std::memory_order_relaxed);
     while (cur > 0u) {
         const uint64_t next = (cur >= freed) ? (cur - freed) : 0u;
@@ -233,6 +339,10 @@ ExecSlotLease ScratchArenaPool::Acquire(ExecLane lane, size_t min_scratch_bytes,
                                         bool track_thread_order) {
     tqex_lock_order::AssertCanAcquire(tqex_lock_order::kExecContextSlot);
 
+    const uint64_t total_vram_b = CachedDeviceTotalVramBytes(device_id);
+    const size_t fast_resident_cap =
+        (total_vram_b >= (40ULL << 30)) ? kFastSlotMaxResidentBytes : kFastSlotDefaultBytes;
+
     ExecContextSlot *claimed = nullptr;
     {
         std::unique_lock<std::mutex> lk(pool_mu_);
@@ -259,7 +369,7 @@ ExecSlotLease ScratchArenaPool::Acquire(ExecLane lane, size_t min_scratch_bytes,
 
         auto try_pick = [&]() -> ExecContextSlot * {
             if (lane == ExecLane::FAST) {
-                if (min_scratch_bytes > kFastSlotMaxResidentBytes) {
+                if (min_scratch_bytes > fast_resident_cap) {
                     if (ExecContextSlot *s = try_pick_range(fast_slots_, total_slots_)) {
                         return s;
                     }
@@ -364,19 +474,20 @@ bool ScratchArenaPool::EnsureSlotCapacity(ExecContextSlot *slot, size_t need_byt
         return true;
     }
 
-    // Fast Lane resident growth capped at 64 MiB (never bloats beyond cap).
-    // Primary Heavy slot (slot_idx == fast_slots_) retains reusable scratch up to 768 MiB
-    // (capped at 256 MiB on <16 GiB GPUs and <= budget/4) so hot queries avoid per-query
-    // hipMalloc/hipFree stalls, while secondary Heavy slots stay lean (64 MiB) and extreme
+    // Fast Lane resident growth capped at 32 MiB on <40 GiB GPUs (64 MiB on >=40 GiB GPUs).
+    // Primary Heavy slot (slot_idx == fast_slots_) retains reusable scratch up to 256 MiB on
+    // <40 GiB GPUs (and up to kPrimaryHeavyMaxResidentBytes on >=40 GiB GPUs, bounded by
+    // budget/4) so hot queries avoid per-query hipMalloc/hipFree stalls without inflating idle
+    // peak VRAM on <=32 GiB GPUs, while secondary Heavy slots stay lean (64 MiB) and extreme
     // allocations (> cap) use temporary d_borrow freed out-of-lock on ReleaseSlot.
+    const uint64_t total_vram_b = CachedDeviceTotalVramBytes(device_id);
     size_t resident_cap = 0u;
     if (slot->lane == ExecLane::FAST) {
-        resident_cap = kFastSlotMaxResidentBytes;
+        resident_cap =
+            (total_vram_b >= (40ULL << 30)) ? kFastSlotMaxResidentBytes : kFastSlotDefaultBytes;
     } else if (slot->slot_idx == static_cast<int>(fast_slots_)) {
-        size_t free_b = 0u, total_b = 0u;
-        size_t hw_cap = (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b >= (16ULL << 30))
-                            ? kPrimaryHeavyMaxResidentBytes
-                            : (512ULL << 20);
+        const size_t hw_cap =
+            (total_vram_b >= (40ULL << 30)) ? kPrimaryHeavyMaxResidentBytes : (64ULL << 20);
         const size_t budget_cap = EffectiveVramBudgetBytes() / 4u;
         resident_cap = std::max<size_t>(kHeavySlotDefaultBytes, std::min<size_t>(hw_cap, budget_cap));
     } else if (std::getenv("TQEX_GPU_STORE_BUDGET_BYTES") == nullptr) {
@@ -424,17 +535,24 @@ bool ScratchArenaPool::EnsureSlotCapacity(ExecContextSlot *slot, size_t need_byt
 
     uint8_t *d_ptr = nullptr;
     size_t alloc_bytes = aligned_need;
-    if (!AllocDeviceWithEvict(&d_ptr, alloc_bytes, cb, evict_hint)) {
-        alloc_bytes = need_bytes;
-        const size_t retry_hint =
-            std::min<size_t>(EffectiveVramBudgetBytes(), cur_borrow + alloc_bytes);
-        if (!AllocDeviceWithEvict(&d_ptr, alloc_bytes, cb, retry_hint)) {
-            return false;
+    bool from_tcr = TryBorrowFromOptionalTcrPool(&d_ptr, alloc_bytes, device_id);
+    if (!from_tcr) {
+        if (!AllocDeviceWithEvict(&d_ptr, alloc_bytes, cb, evict_hint)) {
+            alloc_bytes = need_bytes;
+            from_tcr = TryBorrowFromOptionalTcrPool(&d_ptr, alloc_bytes, device_id);
+            if (!from_tcr) {
+                const size_t retry_hint =
+                    std::min<size_t>(EffectiveVramBudgetBytes(), cur_borrow + alloc_bytes);
+                if (!AllocDeviceWithEvict(&d_ptr, alloc_bytes, cb, retry_hint)) {
+                    return false;
+                }
+            }
         }
     }
 
     slot->d_borrow = d_ptr;
     slot->d_borrow_cap = alloc_bytes;
+    slot->d_borrow_from_tcr = from_tcr;
 
     const uint64_t now_borrow =
         dynamic_borrow_bytes_.fetch_add(static_cast<uint64_t>(alloc_bytes),
@@ -455,7 +573,7 @@ void ScratchArenaPool::ReleaseSlot(ExecContextSlot *slot, bool track_thread_orde
     if (slot->d_borrow != nullptr) {
         FreeBorrowedScratch(slot, dynamic_borrow_bytes_);
     } else if (slot->stream) {
-        (void)hipStreamSynchronize(slot->stream);
+        SyncStreamIfBusy(slot->stream);
     }
 
     {

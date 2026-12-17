@@ -1276,7 +1276,12 @@ bool EnsureGpuVarcharNativeCompColumn(ClientContext &ctx, DuckTableEntry &dt,
 size_t GpuVarcharConcurrentMemCap(ClientContext &ctx, DuckTableEntry &dt,
                                          uint64_t total_rows, size_t max_cols) {
     size_t cap = std::min<size_t>(4u, max_cols);
-    if (tqex::CanUseDirectReadOnlyFileView(dt) || tqex::FindTzdbForDuckTable(ctx, dt)) {
+    if (tqex::FindTzdbForDuckTable(ctx, dt)) {
+        // Bound concurrent .tzdb VARCHAR uploads to <= 2 waves so CPU pread+Zstd of column i+1
+        // overlaps GPU H2D+decode of column i while keeping active cold staging strictly bounded.
+        return std::min<size_t>(2u, max_cols);
+    }
+    if (tqex::CanUseDirectReadOnlyFileView(dt)) {
         // DirectReadOnlyFileView maps persistent blocks read-only via POSIX mmap with 0 bytes
         // pinned in DuckDB BufferManager, so up to 4 concurrent column loaders are safe.
         return cap;
@@ -1332,8 +1337,15 @@ bool EnsureGpuVarcharNativeCompColumns(ClientContext &ctx, DuckTableEntry &dt,
                         return EnsureGpuTzdbVarcharNativeCompColumnLazyStore(*tz, table_hash,
                                                                              uniq_cidxs[0]);
                     }
+                    std::sort(uniq_cidxs.begin(), uniq_cidxs.end(),
+                              [&](uint32_t a, uint32_t b) {
+                                  const uint64_t ba = tz->ColumnCompressedBytes(a);
+                                  const uint64_t bb = tz->ColumnCompressedBytes(b);
+                                  if (ba != bb) return ba > bb;
+                                  return a < b;
+                              });
                     NativeAggregateBackend::KickoffAsyncWarmFastScan(0);
-                    std::vector<PreReadTzdbWaveCache> pre_cols(uniq_cols.size());
+                    std::vector<PreReadTzdbWaveCache> pre_cols(uniq_cidxs.size());
                     uint64_t total_comp_bytes = 0ULL;
                     for (size_t i = 0; i < uniq_cidxs.size(); ++i) {
                         total_comp_bytes += tz->ColumnCompressedBytes(uniq_cidxs[i]);
@@ -1343,7 +1355,7 @@ bool EnsureGpuVarcharNativeCompColumns(ClientContext &ctx, DuckTableEntry &dt,
                     // skip unpinned pre-read slab copies to avoid extra host copy overhead.
                     if (total_comp_bytes <= (1536ULL << 20)) {
                         size_t pre_bytes = 0u;
-                        for (size_t i = 0; i < uniq_cols.size(); ++i) {
+                        for (size_t i = 0; i < uniq_cidxs.size(); ++i) {
                             if (NativeAggregateBackend::IsFastScanReadyNow() ||
                                 pre_bytes >= kColdTzdbVarcharPreReadMemBudgetBytes) {
                                 break;
@@ -1359,7 +1371,7 @@ bool EnsureGpuVarcharNativeCompColumns(ClientContext &ctx, DuckTableEntry &dt,
                         return false;
                     }
                     tqex::ScopedGpuUploadStripes stripe_lock(table_hash, uniq_cidxs);
-                    const size_t num_workers = std::min<size_t>(4u, uniq_cols.size());
+                    const size_t num_workers = std::min<size_t>(2u, uniq_cidxs.size());
                     std::atomic<size_t> next_idx(0u);
                     std::atomic<bool> failed(false);
                     tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
@@ -1453,8 +1465,21 @@ bool EnsureGpuVarcharNativeCompColumns(ClientContext &ctx, DuckTableEntry &dt,
                                                 allow_fallback);
     }
 
-    // Acquire all required stripes once in ascending global order, then upload up to 4 string
-    // columns concurrently (bounded by PinnedRingPool slots and BufferManager memory limit).
+    // Acquire all required stripes once in ascending global order, then upload missing string
+    // columns concurrently (capped at <= 2 for .tzdb to overlap I/O+Zstd with GPU decode within
+    // strict VRAM staging bounds; up to 4 for mmap persistent blocks).
+    std::shared_ptr<TzdbTableHandle> tz_str = FindTzdbForDuckTable(ctx, dt);
+    if (tz_str && tz_str->total_rows() == total_rows) {
+        std::sort(missing.begin(), missing.end(),
+                  [&](const StorageIndex &a, const StorageIndex &b) {
+                      const uint32_t ca = static_cast<uint32_t>(a.GetPrimaryIndex());
+                      const uint32_t cb = static_cast<uint32_t>(b.GetPrimaryIndex());
+                      const uint64_t ba = tz_str->ColumnCompressedBytes(ca);
+                      const uint64_t bb = tz_str->ColumnCompressedBytes(cb);
+                      if (ba != bb) return ba > bb;
+                      return ca < cb;
+                  });
+    }
     tqex::ScopedGpuUploadStripes stripe_lock(table_hash, missing_cidxs);
     const size_t num_workers = GpuVarcharConcurrentMemCap(ctx, dt, total_rows, missing.size());
     const unsigned fb_workers = std::max<unsigned>(

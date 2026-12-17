@@ -9,13 +9,23 @@
 
 #include <list>
 #include <thread>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 
 namespace tqex_gpu_zstd {
 void WarmupGpuZstdModule(hipStream_t stream);
 } // namespace tqex_gpu_zstd
 
+namespace tqex_fast_pool {
+void DrainIdleDeviceStaging();
+bool HasIdleDeviceStaging();
+} // namespace tqex_fast_pool
+
 namespace tqex_gpu_store_internal {
 void WarmupTzdbCodecModule(hipStream_t stream);
+void DrainIdleTzdbCodecWorkspaces();
+void DrainFixedCompMruFlatCache();
 void WarmupFixedCompModule(hipStream_t stream);
 void WarmupVarcharNativeModule(hipStream_t stream);
 void WarmupSparseRgModule(hipStream_t stream);
@@ -85,6 +95,88 @@ namespace tqex_gpu_store_internal {
 
 static void DrainLocalDictScratchPool();
 
+static void TryTrimOptionalTcrPool(int device_id) {
+    (void)device_id;
+#if !defined(_WIN32)
+    typedef void (*TcrPoolTrimFn)(size_t);
+    static TcrPoolTrimFn s_trim_fn = []() -> TcrPoolTrimFn {
+        void *sym = dlsym(RTLD_DEFAULT, "tqex_tcr_pool_trim_v1");
+        if (!sym) {
+            Dl_info info{};
+            if (dladdr(reinterpret_cast<const void *>(&TryTrimOptionalTcrPool), &info) != 0 &&
+                info.dli_fname != nullptr) {
+                if (void *self_handle = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_LAZY)) {
+                    sym = dlsym(self_handle, "tqex_tcr_pool_trim_v1");
+                    dlclose(self_handle);
+                }
+            }
+        }
+        TcrPoolTrimFn fn = nullptr;
+        if (sym) std::memcpy(&fn, &sym, sizeof(fn));
+        return fn;
+    }();
+    if (s_trim_fn) {
+        s_trim_fn(0u);
+    }
+#endif
+}
+
+void DrainNonTcrIdleScratchPools() {
+    DrainFixedCompMruFlatCache();
+    DrainLocalDictScratchPool();
+    DrainIdleTzdbCodecWorkspaces();
+    tqex_fast_pool::DrainIdleDeviceStaging();
+}
+
+void DrainAllIdleScratchPools(int device_id = 0) {
+    DrainNonTcrIdleScratchPools();
+    TryTrimOptionalTcrPool(device_id);
+}
+
+void TrimIdlePoolsIfStoreWouldEvict(size_t incoming_bytes) {
+    bool would_evict = false;
+    {
+        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+        std::lock_guard<std::mutex> lk(Store().mu);
+        const size_t limit = Store().Budget();
+        would_evict = (incoming_bytes > limit || Store().used_bytes > limit - incoming_bytes);
+    }
+    if (would_evict) {
+        DrainAllIdleScratchPools(0);
+    }
+}
+
+void EvictStoreForBudgetOutsideLock(size_t incoming_bytes) {
+    TrimIdlePoolsIfStoreWouldEvict(incoming_bytes);
+    std::vector<std::shared_ptr<void>> garbage;
+    {
+        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+        std::lock_guard<std::mutex> lk(Store().mu);
+        Store().EvictForLocked(incoming_bytes, garbage);
+    }
+    garbage.clear();
+}
+
+static std::atomic<uint64_t> &Device0TotalVramCache() {
+    static std::atomic<uint64_t> cached{0ULL};
+    return cached;
+}
+
+static uint64_t CachedDevice0TotalVramBytes() {
+    auto &cached = Device0TotalVramCache();
+    uint64_t v = cached.load(std::memory_order_relaxed);
+    if (v == 0ULL) {
+        size_t fb = 0u, tb = 0u;
+        if (hipMemGetInfo(&fb, &tb) == hipSuccess && tb > 0u) {
+            v = static_cast<uint64_t>(tb);
+            cached.store(v, std::memory_order_relaxed);
+        } else {
+            (void)hipGetLastError();
+        }
+    }
+    return v;
+}
+
 static size_t ComputeCoordinatedStoreBudget() {
     if (const char *env = std::getenv("TQEX_GPU_STORE_BUDGET_BYTES")) {
         const uint64_t v = std::strtoull(env, nullptr, 10);
@@ -98,12 +190,14 @@ static size_t ComputeCoordinatedStoreBudget() {
         return 0u;
     }
     const uint64_t total_u64 = static_cast<uint64_t>(total_b);
+    Device0TotalVramCache().store(total_u64, std::memory_order_relaxed);
     if (total_u64 < (40ULL << 30)) {
-        // On <= 32 GiB GPUs, cap default column store at 58% of total VRAM (~13.9 GiB on 24 GiB)
-        // so Store + TcrPool + LocalDictScratchPool + ScratchArena never crosses WDDM paging wall.
-        const size_t total_cap = static_cast<size_t>((total_u64 * 58ULL) / 100ULL);
+        // On <= 32 GiB GPUs, cap default column store at 71% of total VRAM (~17.04 GiB on 24 GiB)
+        // since TcrPool idle cache is capped at 1024 MiB and DrainAllIdleScratchPools reclaims
+        // idle FixedCompMru/LocalDict/Codec/FastPool/TcrPool slabs before any Store eviction.
+        const size_t total_cap = static_cast<size_t>((total_u64 * 71ULL) / 100ULL);
         const size_t free_reserve =
-            (total_u64 >= (16ULL << 30)) ? (4608ULL << 20) : (total_b / 4u);
+            (total_u64 >= (16ULL << 30)) ? (1536ULL << 20) : (total_b / 4u);
         const size_t free_cap =
             (free_b > free_reserve) ? (free_b - free_reserve) : (free_b / 2u);
         return std::max<size_t>(256ULL << 20, std::min<size_t>(total_cap, free_cap));
@@ -160,7 +254,17 @@ static void EnsureVramHeadroomOutsideLock(size_t incoming_bytes, uint64_t small_
     if (static_cast<uint64_t>(free_b) >= need) {
         return;
     }
-    DrainLocalDictScratchPool();
+    // Reclaim non-TCR idle scratch pools (FixedCompMru, LocalDict, TzdbCodec, FastPool device
+    // staging) first, and only trim TcrPool slabs if OS free VRAM is still below target headroom.
+    DrainNonTcrIdleScratchPools();
+    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
+        (void)hipGetLastError();
+        return;
+    }
+    if (static_cast<uint64_t>(free_b) >= need) {
+        return;
+    }
+    TryTrimOptionalTcrPool(0);
     if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
         (void)hipGetLastError();
         return;
@@ -189,13 +293,46 @@ static void EnsureVramHeadroomOutsideLock(size_t incoming_bytes, uint64_t small_
 }
 
 static void EnsureColdUploadVramHeadroom(size_t incoming_bytes) {
-    // Keep >= 3.5 GiB real OS free VRAM on <= 32 GiB GPUs (4.0 GiB on >= 40 GiB GPUs)
-    // before cold column hipMalloc so WDDM never spills allocations to PCIe shared memory.
-    EnsureVramHeadroomOutsideLock(incoming_bytes, 3584ULL << 20, 4096ULL << 20, nullptr);
+    // Keep >= 1.0 GiB real OS free VRAM on <= 32 GiB GPUs (4.0 GiB on >= 40 GiB GPUs)
+    // after draining idle scratch slabs so WDDM never spills allocations to shared memory
+    // while avoiding spurious Store() evictions on desktop GPUs with compositor overhead.
+    EnsureVramHeadroomOutsideLock(incoming_bytes, 1024ULL << 20, 4096ULL << 20, nullptr);
+}
+
+// Proactively reclaims idle fast-pool device staging buffers and unpinned MRU flat views on
+// <= 32 GiB GPUs once resident column storage crosses 14.5 GiB (or real OS free VRAM drops below
+// 2.2 GiB after 12 GiB). Early/mid cold uploads keep the full 4-slot 128 MiB / 64 MiB staging
+// ring hot for peak PCIe DMA throughput, while late cold uploads recover 256+ MiB before the
+// final resident columns push Store to steady-state peak (leaving hot queries untouched).
+static void MaybeDrainIdleFastPoolAfterColdUpload() {
+    const uint64_t total_u64 = CachedDevice0TotalVramBytes();
+    if (total_u64 == 0ULL || total_u64 >= (40ULL << 30)) {
+        return;
+    }
+    size_t used_now = 0u;
+    {
+        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+        std::lock_guard<std::mutex> lk(Store().mu);
+        used_now = Store().used_bytes;
+    }
+    if (used_now >= (14848ULL << 20)) {
+        tqex_fast_pool::DrainIdleDeviceStaging();
+        DrainFixedCompMruFlatCache();
+        return;
+    }
+    if (used_now >= (12ULL << 30) && tqex_fast_pool::HasIdleDeviceStaging()) {
+        size_t free_b = 0u, total_b = 0u;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
+            static_cast<uint64_t>(free_b) < (2240ULL << 20)) {
+            tqex_fast_pool::DrainIdleDeviceStaging();
+        } else {
+            (void)hipGetLastError();
+        }
+    }
 }
 
 static void StoreBudgetEvictForArena(size_t bytes_needed) {
-    DrainLocalDictScratchPool();
+    DrainAllIdleScratchPools(0);
     std::vector<std::shared_ptr<void>> garbage;
     {
         tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
@@ -361,14 +498,7 @@ static int StoreUploadFixed(ColKey key, const void *data, int32_t src_width,
 
     // Evict stale columns before allocating so we never transiently exceed VRAM
     EnsureColdUploadVramHeadroom(col->vram_bytes);
-    {
-        std::vector<std::shared_ptr<void>> garbage;
-        {
-            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(Store().mu);
-            Store().EvictForLocked(col->vram_bytes, garbage);
-        }
-    }
+    EvictStoreForBudgetOutsideLock(col->vram_bytes);
 
     if (hipMalloc(&col->d_data, data_bytes) != hipSuccess) return -1;
     if (has_null && hipMalloc(&col->d_valid, valid_bytes) != hipSuccess) return -1;
@@ -407,8 +537,10 @@ static int StoreUploadFixed(ColKey key, const void *data, int32_t src_width,
     entry->layout = COL_FIXED;
     entry->vram_bytes = col->vram_bytes;
     entry->fixed = std::move(col);
+    TrimIdlePoolsIfStoreWouldEvict(entry->vram_bytes);
     Store().Insert(key, std::move(entry));
     flight.MarkSuccess();
+    MaybeDrainIdleFastPoolAfterColdUpload();
     return 0;
 }
 
@@ -438,14 +570,7 @@ static int StoreUploadVarcharFlat(ColKey key, const uint8_t *bytes, uint64_t nby
     col->vram_bytes = b_bytes + b_ends + b_ids + b_rlen;
 
     EnsureColdUploadVramHeadroom(col->vram_bytes);
-    {
-        std::vector<std::shared_ptr<void>> garbage;
-        {
-            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(Store().mu);
-            Store().EvictForLocked(col->vram_bytes, garbage);
-        }
-    }
+    EvictStoreForBudgetOutsideLock(col->vram_bytes);
 
     if (hipMalloc(&col->d_bytes, b_bytes) != hipSuccess ||
         hipMalloc(&col->d_ends, b_ends) != hipSuccess ||
@@ -466,8 +591,10 @@ static int StoreUploadVarcharFlat(ColKey key, const uint8_t *bytes, uint64_t nby
     entry->layout = COL_VARCHAR_FLAT;
     entry->vram_bytes = col->vram_bytes;
     entry->vflat = std::move(col);
+    TrimIdlePoolsIfStoreWouldEvict(entry->vram_bytes);
     Store().Insert(key, std::move(entry));
     flight.MarkSuccess();
+    MaybeDrainIdleFastPoolAfterColdUpload();
     return 0;
 }
 
@@ -508,14 +635,7 @@ static int StoreUploadVarcharComp(ColKey key, const VarcharCompUpload *in) {
                       b_rlen + b_rref;
 
     EnsureColdUploadVramHeadroom(col->vram_bytes);
-    {
-        std::vector<std::shared_ptr<void>> garbage;
-        {
-            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(Store().mu);
-            Store().EvictForLocked(col->vram_bytes, garbage);
-        }
-    }
+    EvictStoreForBudgetOutsideLock(col->vram_bytes);
 
     auto alloc_copy = [](auto **dst, const void *src, size_t alloc_sz, size_t copy_sz) -> bool {
         if (hipMalloc(dst, alloc_sz) != hipSuccess) return false;
@@ -576,13 +696,15 @@ static int StoreUploadVarcharComp(ColKey key, const VarcharCompUpload *in) {
     entry->layout = COL_VARCHAR_COMP;
     entry->vram_bytes = col->vram_bytes;
     entry->vcomp = std::move(col);
+    TrimIdlePoolsIfStoreWouldEvict(entry->vram_bytes);
     Store().Insert(key, std::move(entry));
     flight.MarkSuccess();
+    MaybeDrainIdleFastPoolAfterColdUpload();
     return 0;
 }
 
 static void StoreClearAll() {
-    tqex_gpu_store_internal::DrainLocalDictScratchPool();
+    tqex_gpu_store_internal::DrainAllIdleScratchPools(0);
     Store().Clear();
 }
 static uint64_t StoreResidentBytes() {
@@ -604,7 +726,7 @@ static int StoreInvalidateTable(uint64_t table_hash, uint64_t *freed_bytes_out) 
 }
 
 static int StoreEvictToFree(uint64_t target_free_bytes, uint64_t *freed_bytes_out) {
-    tqex_gpu_store_internal::DrainLocalDictScratchPool();
+    tqex_gpu_store_internal::DrainAllIdleScratchPools(0);
     const uint64_t freed = Store().EvictToFree(target_free_bytes);
     if (freed_bytes_out) *freed_bytes_out = freed;
     return 0;
@@ -651,10 +773,17 @@ static int WarmupRuntimeOnce() {
     (void)tqex_fast_pool::WarmPool(0);
     {
         const size_t full_slot_bytes = tqex_fast_pool::DefaultPinnedSlotBytes();
+        // On >= 20 GiB GPUs (128/256 MiB ring slots), eagerly warm all 4 staging slots for a
+        // full-speed overlapped PCIe DMA cold-upload pipeline (reclaimed automatically once
+        // resident storage crosses 14.5 GiB on <= 32 GiB GPUs). On < 20 GiB GPUs, warm 2 slots.
+        const uint64_t warm_total_b = CachedDevice0TotalVramBytes();
+        const bool large_gpu = (warm_total_b >= (40ULL << 30));
         const unsigned kRingSlots =
-            (full_slot_bytes >= (128ULL << 20))
+            large_gpu
                 ? std::min<unsigned>(tqex_fast_pool::kPinnedRingSlots, 4u)
-                : tqex_fast_pool::kPinnedRingSlots;
+                : ((full_slot_bytes >= (128ULL << 20))
+                       ? std::min<unsigned>(tqex_fast_pool::kPinnedRingSlots, 4u)
+                       : std::min<unsigned>(tqex_fast_pool::kPinnedRingSlots, 2u));
         std::mutex b_mu;
         std::condition_variable b_cv;
         unsigned expected = 1u;
@@ -1127,14 +1256,7 @@ static void *DictBuilderCreate(ColKey key, uint64_t total_rows) {
 
     const size_t row_codes_bytes = size_t(total_rows) * sizeof(uint32_t);
     EnsureColdUploadVramHeadroom(row_codes_bytes);
-    {
-        std::vector<std::shared_ptr<void>> garbage;
-        {
-            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
-            std::lock_guard<std::mutex> slk(Store().mu);
-            Store().EvictForLocked(row_codes_bytes, garbage);
-        }
-    }
+    EvictStoreForBudgetOutsideLock(row_codes_bytes);
     if (!StoreAllocWithEvict(&b->d_row_codes, row_codes_bytes)) return nullptr;
 
     const size_t fixed_need =
@@ -1513,14 +1635,7 @@ static int DictBuilderFinish(void *raw) {
     const size_t base_vram   = b_row_codes + b_row_len + b_dbytes + b_doff + b_dlen;
 
     EnsureColdUploadVramHeadroom(base_vram);
-    {
-        std::vector<std::shared_ptr<void>> garbage;
-        {
-            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
-            std::lock_guard<std::mutex> slk(Store().mu);
-            Store().EvictForLocked(base_vram, garbage);
-        }
-    }
+    EvictStoreForBudgetOutsideLock(base_vram);
 
     auto col = std::make_shared<GpuVarcharDictCol>();
     if (!StoreAllocWithEvict(&col->d_row_len, b_row_len)) return 1;
@@ -1545,14 +1660,7 @@ static int DictBuilderFinish(void *raw) {
     const size_t final_vram = base_vram + b_sparse;
 
     EnsureColdUploadVramHeadroom(b_dbytes + b_doff + b_dlen + b_sparse);
-    {
-        std::vector<std::shared_ptr<void>> garbage;
-        {
-            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
-            std::lock_guard<std::mutex> slk(Store().mu);
-            Store().EvictForLocked(final_vram, garbage);
-        }
-    }
+    EvictStoreForBudgetOutsideLock(final_vram);
 
     if (!StoreAllocWithEvict(&col->d_dict_bytes, b_dbytes) ||
         !StoreAllocWithEvict(&col->d_dict_off, b_doff) ||
@@ -1607,7 +1715,9 @@ static int DictBuilderFinish(void *raw) {
     entry->layout = COL_VARCHAR_DICT;
     entry->vram_bytes = final_vram;
     entry->vdict = std::move(col);
+    TrimIdlePoolsIfStoreWouldEvict(entry->vram_bytes);
     Store().Insert(b->key, std::move(entry));
+    MaybeDrainIdleFastPoolAfterColdUpload();
     return 0;
 }
 
@@ -3271,31 +3381,43 @@ static int ResFixedCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t c
     }
 
     uint32_t cand_cnt = 0;
+    auto *h_cnt_pin = reinterpret_cast<uint32_t *>(sc.h_meta() + 704u);
     if (total_groups > 0) {
         ResFixedCountCollectKernel<<<1024, 256, 0, stream>>>(
             d_table, cap, min_thresh, d_cands, d_cand_cnt);
         if (hipGetLastError() != hipSuccess ||
-            hipMemcpyAsync(&cand_cnt, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipMemcpyAsync(h_cnt_pin, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess)
             return -1;
+        cand_cnt = *h_cnt_pin;
         if (cand_cnt > kFixedMaxCands) {
-            uint32_t hi_cnt = 0;
             if (hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
             ResFixedCountCollectKernel<<<1024, 256, 0, stream>>>(
                 d_table, cap, min_thresh + 1ULL, d_cands, d_cand_cnt);
             if (hipGetLastError() != hipSuccess ||
-                hipMemcpyAsync(&hi_cnt, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                hipMemcpyAsync(h_cnt_pin, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
                 hipStreamSynchronize(stream) != hipSuccess)
                 return -1;
+            const uint32_t hi_cnt = *h_cnt_pin;
             if (hi_cnt >= window && hi_cnt <= kFixedMaxCands) cand_cnt = hi_cnt;
             else return 1;
         }
     }
 
     std::vector<FixedCountRow> rows(cand_cnt);
-    if (cand_cnt > 0 &&
-        hipMemcpy(rows.data(), d_cands, cand_cnt * sizeof(FixedCountRow), hipMemcpyDeviceToHost) != hipSuccess)
-        return -1;
+    if (cand_cnt > 0) {
+        const size_t cbytes = static_cast<size_t>(cand_cnt) * sizeof(FixedCountRow);
+        if (sc.h_meta_cap() >= 1024u + cbytes) {
+            uint8_t *pin_dst = sc.h_meta() + 1024u;
+            if (hipMemcpyAsync(pin_dst, d_cands, cbytes, hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess)
+                return -1;
+            std::memcpy(rows.data(), pin_dst, cbytes);
+        } else if (hipMemcpyAsync(rows.data(), d_cands, cbytes, hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                   hipStreamSynchronize(stream) != hipSuccess) {
+            return -1;
+        }
+    }
     if (*h_sent > 0) rows.push_back({static_cast<int64_t>(kFixedEmptyMask), *h_sent, 0, 0});
     if (*h_null > 0) rows.push_back({0, *h_null, 1, 0});
 
@@ -4342,8 +4464,19 @@ static int ResStringKeyAggV2(uint64_t table_hash, uint64_t row_count, uint32_t c
     if (!cand_cnt) return 0;
 
     std::vector<ResKeyAggCand> cands(cand_cnt);
-    if (hipMemcpy(cands.data(), d_cands, cand_cnt * sizeof(ResKeyAggCand), hipMemcpyDeviceToHost) != hipSuccess)
-        return -1;
+    {
+        const size_t cbytes = static_cast<size_t>(cand_cnt) * sizeof(ResKeyAggCand);
+        if (sc.h_meta_cap() >= 256u + cbytes) {
+            uint8_t *pin_dst = sc.h_meta() + 256u;
+            if (hipMemcpyAsync(pin_dst, d_cands, cbytes, hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess)
+                return -1;
+            std::memcpy(cands.data(), pin_dst, cbytes);
+        } else if (hipMemcpyAsync(cands.data(), d_cands, cbytes, hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                   hipStreamSynchronize(stream) != hipSuccess) {
+            return -1;
+        }
+    }
 
     struct HostRow {
         std::vector<uint8_t> key, min_val;
@@ -4927,21 +5060,23 @@ static int ResStringCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t 
     }
 
     uint32_t cand_cnt = 0;
+    auto *h_cnt_pin = reinterpret_cast<uint32_t *>(sc.h_meta() + 576u);
     if (total_groups > 0) {
         ResStrCntCollectKernel<<<1024, 256, 0, stream>>>(d_table, cap, min_thresh, d_cands, d_cand_cnt);
         if (hipGetLastError() != hipSuccess ||
-            hipMemcpyAsync(&cand_cnt, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+            hipMemcpyAsync(h_cnt_pin, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
             hipStreamSynchronize(stream) != hipSuccess)
             return -1;
+        cand_cnt = *h_cnt_pin;
         if (cand_cnt > kResStrCntMaxCands) {
-            uint32_t hi_cnt = 0;
             if (hipMemsetAsync(d_cand_cnt, 0, sizeof(uint32_t), stream) != hipSuccess) return -1;
             ResStrCntCollectKernel<<<1024, 256, 0, stream>>>(
                 d_table, cap, min_thresh + 1ULL, d_cands, d_cand_cnt);
             if (hipGetLastError() != hipSuccess ||
-                hipMemcpyAsync(&hi_cnt, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                hipMemcpyAsync(h_cnt_pin, d_cand_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost, stream) != hipSuccess ||
                 hipStreamSynchronize(stream) != hipSuccess)
                 return -1;
+            const uint32_t hi_cnt = *h_cnt_pin;
             if (hi_cnt >= window && hi_cnt <= kResStrCntMaxCands) cand_cnt = hi_cnt;
             else return 1;
         }
@@ -4957,9 +5092,17 @@ static int ResStringCountTopN(uint64_t table_hash, uint64_t row_count, uint32_t 
 
     if (cand_cnt > 0) {
         std::vector<ResStrCntCand> cands(cand_cnt);
-        if (hipMemcpy(cands.data(), d_cands, cand_cnt * sizeof(ResStrCntCand),
-                      hipMemcpyDeviceToHost) != hipSuccess)
+        const size_t cbytes = static_cast<size_t>(cand_cnt) * sizeof(ResStrCntCand);
+        if (sc.h_meta_cap() >= 1024u + cbytes) {
+            uint8_t *pin_dst = sc.h_meta() + 1024u;
+            if (hipMemcpyAsync(pin_dst, d_cands, cbytes, hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                hipStreamSynchronize(stream) != hipSuccess)
+                return -1;
+            std::memcpy(cands.data(), pin_dst, cbytes);
+        } else if (hipMemcpyAsync(cands.data(), d_cands, cbytes, hipMemcpyDeviceToHost, stream) != hipSuccess ||
+                   hipStreamSynchronize(stream) != hipSuccess) {
             return -1;
+        }
         std::sort(cands.begin(), cands.end(), [](const ResStrCntCand &a, const ResStrCntCand &b) {
             return a.count > b.count;
         });
@@ -5024,12 +5167,72 @@ constexpr uint64_t kLdLargeGpuMaxFlatVarcharBytes = 1536ULL << 20; // 1.5 GiB ca
 constexpr uint64_t kLdMinCountSlotsCap = 48000000ULL;
 
 constexpr size_t kLdPoolMinBlockBytes = 4096u;
-constexpr size_t kLdPoolSmallGpuMaxBlockBytes = 256ULL << 20;      // 256 MiB max slab on <= 32 GiB GPUs
-constexpr size_t kLdPoolLargeGpuMaxBlockBytes = 512ULL << 20;      // 512 MiB max slab on >= 40 GiB GPUs
-constexpr size_t kLdPoolSmallGpuMaxCacheBytes = 512ULL << 20;      // 512 MiB cap on <= 32 GiB GPUs
-constexpr size_t kLdPoolLargeGpuMaxCacheBytes = 2048ULL << 20;     // 2.0 GiB cap on >= 40 GiB GPUs
+constexpr size_t kLdPoolSmallGpuMaxBlockBytes = 128ULL << 20;      // 128 MiB fallback slab on <= 32 GiB GPUs
+constexpr size_t kLdPoolLargeGpuMaxBlockBytes = 512ULL << 20;      // 512 MiB fallback slab on >= 40 GiB GPUs
+constexpr size_t kLdPoolSmallGpuMaxCacheBytes = 128ULL << 20;      // 128 MiB fallback cap on <= 32 GiB GPUs
+constexpr size_t kLdPoolLargeGpuMaxCacheBytes = 2048ULL << 20;     // 2.0 GiB fallback cap on >= 40 GiB GPUs
 constexpr size_t kLdPoolHeadroomCheckMinBytes = 64ULL << 20;       // 64 MiB proactive headroom threshold
 constexpr size_t kLdPoolMaxRecycledLruNodes = 1024u;
+
+struct LdOptionalTcrPoolOps {
+    using AllocFn = int32_t (*)(uint64_t, void **, int32_t);
+    using FreeFn = int32_t (*)(void *, int32_t);
+    AllocFn alloc_fn = nullptr;
+    FreeFn free_fn = nullptr;
+};
+
+static const LdOptionalTcrPoolOps &GetLdOptionalTcrPoolOps() {
+    static const LdOptionalTcrPoolOps ops = []() -> LdOptionalTcrPoolOps {
+        LdOptionalTcrPoolOps res{};
+#if !defined(_WIN32)
+        auto resolve = [](const char *sym_name) -> void * {
+            void *sym = dlsym(RTLD_DEFAULT, sym_name);
+            if (!sym) {
+                Dl_info info{};
+                if (dladdr(reinterpret_cast<const void *>(&GetLdOptionalTcrPoolOps), &info) != 0 &&
+                    info.dli_fname != nullptr) {
+                    if (void *self_h = dlopen(info.dli_fname, RTLD_NOLOAD | RTLD_LAZY)) {
+                        sym = dlsym(self_h, sym_name);
+                        dlclose(self_h);
+                    }
+                }
+            }
+            return sym;
+        };
+        void *sa = resolve("tqex_tcr_device_alloc_v1");
+        void *sf = resolve("tqex_tcr_device_free_v1");
+        if (sa && sf) {
+            std::memcpy(&res.alloc_fn, &sa, sizeof(res.alloc_fn));
+            std::memcpy(&res.free_fn, &sf, sizeof(res.free_fn));
+        }
+#endif
+        return res;
+    }();
+    return ops;
+}
+
+static bool TryAllocLdViaOptionalTcrPool(void **out_ptr, size_t bytes) {
+    if (!out_ptr || bytes == 0u) return false;
+    *out_ptr = nullptr;
+    const auto &ops = GetLdOptionalTcrPoolOps();
+    if (!ops.alloc_fn || !ops.free_fn) return false;
+    void *p = nullptr;
+    if (ops.alloc_fn(static_cast<uint64_t>(bytes), &p, 0) == 0 && p != nullptr) {
+        *out_ptr = p;
+        return true;
+    }
+    return false;
+}
+
+static void FreeLdViaOptionalTcrPool(void *ptr) {
+    if (!ptr) return;
+    const auto &ops = GetLdOptionalTcrPoolOps();
+    if (ops.free_fn) {
+        (void)ops.free_fn(ptr, 0);
+    } else {
+        (void)hipFree(ptr);
+    }
+}
 
 struct LocalDictRowTile {
     uint32_t seg_idx;
@@ -5060,20 +5263,7 @@ static uint64_t ParseLdEnvU64OrZero(const char *name) {
     return static_cast<uint64_t>(v);
 }
 
-static uint64_t CachedLdTotalVramBytes() {
-    static std::atomic<uint64_t> cached{0ULL};
-    uint64_t v = cached.load(std::memory_order_relaxed);
-    if (v == 0ULL) {
-        size_t free_b = 0u, total_b = 0u;
-        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0u) {
-            v = static_cast<uint64_t>(total_b);
-            cached.store(v, std::memory_order_relaxed);
-        } else {
-            (void)hipGetLastError();
-        }
-    }
-    return v;
-}
+static uint64_t CachedLdTotalVramBytes() { return CachedDevice0TotalVramBytes(); }
 
 static size_t RoundLdPoolBytes(size_t req, size_t max_blk) {
     if (req == 0u) return 0u;
@@ -5129,11 +5319,27 @@ public:
     }
 
     bool Acquire(size_t need, const void *protect, void **out_ptr, size_t *out_cap,
-                 bool *out_poolable) {
+                 bool *out_poolable, bool *out_from_tcr) {
         *out_ptr = nullptr;
         *out_cap = 0u;
         *out_poolable = false;
+        *out_from_tcr = false;
         if (need == 0u) return true;
+
+        // Share unified TcrPool slabs in normal production runs so LocalDict scratch does not
+        // hold a separate duplicate idle slab cache on top of TcrPool.
+        if (ParseLdEnvU64OrZero("TQEX_TCR_POOL_DISABLE") == 0ULL &&
+            ParseLdEnvU64OrZero("TQEX_TEST_FORCE_GPU_OOM_BYTES") == 0ULL &&
+            ParseLdEnvU64OrZero("TQEX_GPU_VRAM_LIMIT_MB") == 0ULL) {
+            void *tp = nullptr;
+            if (TryAllocLdViaOptionalTcrPool(&tp, need)) {
+                *out_ptr = tp;
+                *out_cap = need;
+                *out_poolable = false;
+                *out_from_tcr = true;
+                return true;
+            }
+        }
 
         const size_t cap = MaxCacheBytes();
         const size_t max_blk = MaxBlockBytes(cap);
@@ -5162,12 +5368,12 @@ public:
 
         // Pool miss: enforce proactive VRAM headroom outside mu_ before OS hipMalloc.
         if (alloc_bytes >= kLdPoolHeadroomCheckMinBytes) {
-            EnsureVramHeadroomOutsideLock(alloc_bytes, 1536ULL << 20, 512ULL << 20, protect);
+            EnsureVramHeadroomOutsideLock(alloc_bytes, 1280ULL << 20, 512ULL << 20, protect);
         }
         void *p = nullptr;
         if (hipMalloc(&p, alloc_bytes) != hipSuccess || p == nullptr) {
             (void)hipGetLastError();
-            DrainAll();
+            DrainAllIdleScratchPools(0);
             uint8_t *ep = nullptr;
             if (!StoreAllocWithEvict(&ep, alloc_bytes, protect)) {
                 if (alloc_bytes > need) {
@@ -5291,6 +5497,7 @@ struct LocalDictDevBuf {
     void *ptr = nullptr;
     size_t bytes = 0u;
     bool poolable = false;
+    bool from_tcr = false;
 
     LocalDictDevBuf() = default;
     LocalDictDevBuf(const LocalDictDevBuf &) = delete;
@@ -5299,10 +5506,15 @@ struct LocalDictDevBuf {
 
     void Reset() {
         if (ptr) {
-            LocalDictScratchPool::Instance().Release(ptr, bytes, poolable);
+            if (from_tcr) {
+                FreeLdViaOptionalTcrPool(ptr);
+            } else {
+                LocalDictScratchPool::Instance().Release(ptr, bytes, poolable);
+            }
             ptr = nullptr;
             bytes = 0u;
             poolable = false;
+            from_tcr = false;
         }
     }
 
@@ -5317,12 +5529,15 @@ struct LocalDictDevBuf {
         void *p = nullptr;
         size_t cap = 0u;
         bool can_pool = false;
-        if (!LocalDictScratchPool::Instance().Acquire(need, protect, &p, &cap, &can_pool)) {
+        bool use_tcr = false;
+        if (!LocalDictScratchPool::Instance().Acquire(need, protect, &p, &cap, &can_pool,
+                                                      &use_tcr)) {
             return false;
         }
         ptr = p;
         bytes = cap;
         poolable = can_pool;
+        from_tcr = use_tcr;
         return true;
     }
 
@@ -6318,32 +6533,109 @@ static size_t EstimateVarcharNativeUploadBytes(const tqex_gpu_store::TqexVarchar
 }
 
 static size_t EstimateTzdbFixedUploadBytes(const ::TzdbFixedDecodeChunkDesc *chunks,
-                                           uint32_t num_chunks) {
+                                           uint32_t num_chunks, int32_t col_type) {
     if (!chunks || num_chunks == 0u) return 0u;
-    uint64_t total = static_cast<uint64_t>(num_chunks) * sizeof(tqex_gpu_store_internal::FixedCompSegDesc);
+    const bool is_floating = (col_type == TZDB_TYPE_FLOAT || col_type == TZDB_TYPE_DOUBLE);
+    const bool is_u64 = (col_type == TZDB_TYPE_UINT64);
+    const bool int_i64_safe = (!is_floating && !is_u64);
+
+    bool any_bitmask = false;
+    bool all_pre_minmax = int_i64_safe;
+    int64_t pre_min = std::numeric_limits<int64_t>::max();
+    int64_t pre_max = std::numeric_limits<int64_t>::min();
+    uint64_t src_w = 0ULL;
     for (uint32_t i = 0u; i < num_chunks; ++i) {
         const auto &c = chunks[i];
-        if (c.validity_mode == TZDB_VAL_ALL_NULL || c.inner_codec == TZDB_INNER_CONSTANT) {
+        if (c.row_count == 0u) continue;
+        if (src_w == 0ULL && c.elem_bytes > 0u) src_w = static_cast<uint64_t>(c.elem_bytes);
+        if (c.validity_mode == TZDB_VAL_BITMASK) any_bitmask = true;
+        if (c.validity_mode != TZDB_VAL_ALL_NULL) {
+            if (int_i64_safe && c.has_minmax != 0u && c.min_val <= c.max_val) {
+                if (c.min_val < pre_min) pre_min = c.min_val;
+                if (c.max_val > pre_max) pre_max = c.max_val;
+            } else {
+                all_pre_minmax = false;
+            }
+        }
+    }
+    if (src_w == 0ULL) src_w = 8ULL;
+
+    uint64_t eff_w = src_w;
+    if (int_i64_safe && !any_bitmask && all_pre_minmax && pre_min <= pre_max) {
+        if (pre_min >= -128LL && pre_max <= 127LL) eff_w = std::min<uint64_t>(src_w, 1ULL);
+        else if (pre_min >= -32768LL && pre_max <= 32767LL) eff_w = std::min<uint64_t>(src_w, 2ULL);
+        else if (pre_min >= INT32_MIN && pre_max <= INT32_MAX) eff_w = std::min<uint64_t>(src_w, 4ULL);
+    }
+
+    uint64_t total =
+        static_cast<uint64_t>(num_chunks) * sizeof(tqex_gpu_store_internal::FixedCompSegDesc);
+    uint64_t dec_wide_bytes = 0ULL;
+    for (uint32_t i = 0u; i < num_chunks; ++i) {
+        const auto &c = chunks[i];
+        if (c.row_count == 0u || c.validity_mode == TZDB_VAL_ALL_NULL) continue;
+        const bool seg_mm_ok = (int_i64_safe && c.has_minmax != 0u && c.min_val <= c.max_val);
+        if (c.validity_mode == TZDB_VAL_ALL_VALID &&
+            (c.inner_codec == TZDB_INNER_CONSTANT || (seg_mm_ok && c.min_val == c.max_val))) {
             continue;
         }
-        if (c.inner_codec == TZDB_INNER_RLE) {
-            total += static_cast<uint64_t>(c.uncompressed_bytes);
-        } else {
-            const uint64_t w = (c.elem_bytes > 0u) ? static_cast<uint64_t>(c.elem_bytes) : 8ULL;
-            total += static_cast<uint64_t>(c.row_count) * w;
+        const uint64_t flat_b = static_cast<uint64_t>(c.row_count) * eff_w;
+        uint64_t best_b = flat_b;
+        bool kept_rle = false;
+        if (c.inner_codec == TZDB_INNER_RLE && c.validity_mode == TZDB_VAL_ALL_VALID && seg_mm_ok &&
+            c.uncompressed_bytes >= sizeof(TzdbInnerRleHeader)) {
+            const uint64_t body_b =
+                static_cast<uint64_t>(c.uncompressed_bytes) - sizeof(TzdbInnerRleHeader);
+            const uint64_t max_runs =
+                (body_b / (src_w + 4ULL)) + (static_cast<uint64_t>(c.row_count) / 65535ULL) + 4ULL;
+            const uint64_t rle_b =
+                tzdb_align_up_u64(8ULL + max_runs * (eff_w + 2ULL) + 4ULL, 256u) +
+                (max_runs + 1ULL) * 4ULL;
+            if (rle_b * 100ULL < flat_b * 70ULL) {
+                best_b = rle_b;
+                kept_rle = true;
+            }
+        }
+        if (!any_bitmask && c.validity_mode == TZDB_VAL_ALL_VALID && seg_mm_ok &&
+            c.min_val < c.max_val) {
+            const uint64_t span =
+                static_cast<uint64_t>(c.max_val) - static_cast<uint64_t>(c.min_val);
+            uint32_t bw = 0u;
+            for (uint64_t tmp = span; tmp > 0ULL; tmp >>= 1u) ++bw;
+            const uint32_t max_bp_bw = std::min<uint32_t>(56u, static_cast<uint32_t>(eff_w) * 8u - 1u);
+            if (bw >= 1u && bw <= max_bp_bw) {
+                const uint64_t ng = (static_cast<uint64_t>(c.row_count) + 2047ULL) / 2048ULL;
+                const uint64_t bp_b =
+                    tzdb_align_up_u64((static_cast<uint64_t>(c.row_count) * bw + 7ULL) / 8ULL +
+                                          ng * (2ULL * eff_w + 8ULL) + 64ULL,
+                                      256u);
+                if (bp_b * 100ULL < flat_b * 75ULL && bp_b < best_b) {
+                    best_b = bp_b;
+                    kept_rle = false;
+                }
+            }
+        }
+        total += best_b;
+        if (!kept_rle) {
+            dec_wide_bytes += static_cast<uint64_t>(c.row_count) * src_w;
         }
         if (c.validity_mode == TZDB_VAL_BITMASK) {
             total += ((static_cast<uint64_t>(c.row_count) + 63ULL) >> 6u) * 8ULL;
         }
     }
-    return static_cast<size_t>(std::min<uint64_t>(total, static_cast<uint64_t>(std::numeric_limits<size_t>::max())));
+    // Account for bounded temporary wave wide-decode staging buffer (<= 48 MiB).
+    if (dec_wide_bytes > 0ULL && eff_w < src_w) {
+        total += std::min<uint64_t>(dec_wide_bytes, 48ULL << 20);
+    }
+    return static_cast<size_t>(
+        std::min<uint64_t>(total, static_cast<uint64_t>(std::numeric_limits<size_t>::max())));
 }
 
 static size_t EstimateTzdbVarcharUploadBytes(const ::TzdbVarcharDecodeChunkDesc *chunks,
                                              uint32_t num_chunks, uint64_t total_rows) {
     if (!chunks || num_chunks == 0u) return 0u;
-    uint64_t total = total_rows * sizeof(uint32_t) +
-                     static_cast<uint64_t>(num_chunks) * sizeof(tqex_gpu_store_internal::VarcharNativeSegDesc);
+    uint64_t total =
+        static_cast<uint64_t>(num_chunks) * sizeof(tqex_gpu_store_internal::VarcharNativeSegDesc);
+    uint64_t packed_bytes = 0ULL;
     for (uint32_t i = 0u; i < num_chunks; ++i) {
         const auto &c = chunks[i];
         if (c.validity_mode == TZDB_VAL_ALL_NULL) {
@@ -6356,8 +6648,24 @@ static size_t EstimateTzdbVarcharUploadBytes(const ::TzdbVarcharDecodeChunkDesc 
         const uint64_t bytes = (c.total_dict_bytes > 0u)
                                    ? static_cast<uint64_t>(c.total_dict_bytes)
                                    : static_cast<uint64_t>(c.uncompressed_bytes);
+        uint32_t bw = 0u;
+        if (ent > 1u) {
+            uint64_t v = ent - 1ULL;
+            while (v > 0ULL && bw < 32u) {
+                ++bw;
+                v >>= 1u;
+            }
+        }
+        if (bw > 0u && c.row_count > 0u) {
+            const uint64_t words =
+                (static_cast<uint64_t>(c.row_count) * static_cast<uint64_t>(bw) + 31ULL) / 32ULL;
+            packed_bytes += tzdb_align_up_u64(words * 4ULL, 16u);
+        }
         total += ent * 8ULL + bytes;
     }
+    // Account for bitpacked d_packed plus bounded temporary wave decode buffer (<= 64 MiB).
+    total += packed_bytes +
+             std::min<uint64_t>(total_rows * sizeof(uint32_t), 64ULL << 20);
     return static_cast<size_t>(std::min<uint64_t>(total, static_cast<uint64_t>(std::numeric_limits<size_t>::max())));
 }
 
@@ -6368,8 +6676,10 @@ static int StoreUploadFixedCompGuarded(tqex_gpu_store::ColKey key,
                                        int32_t has_null) {
     tqex_gpu_store_internal::EnsureColdUploadVramHeadroom(
         EstimateFixedCompUploadBytes(segs, num_segs));
-    return tqex_gpu_store_internal::StoreUploadFixedComp(
+    const int rc = tqex_gpu_store_internal::StoreUploadFixedComp(
         key, segs, num_segs, total_rows, src_width_bytes, is_signed, has_null);
+    tqex_gpu_store_internal::MaybeDrainIdleFastPoolAfterColdUpload();
+    return rc;
 }
 
 static int StoreUploadVarcharNativeCompGuarded(
@@ -6377,8 +6687,10 @@ static int StoreUploadVarcharNativeCompGuarded(
     uint32_t num_segs, uint64_t total_rows, int32_t has_null) {
     tqex_gpu_store_internal::EnsureColdUploadVramHeadroom(
         EstimateVarcharNativeUploadBytes(segs, num_segs));
-    return tqex_gpu_store_internal::StoreUploadVarcharNativeComp(
+    const int rc = tqex_gpu_store_internal::StoreUploadVarcharNativeComp(
         key, segs, num_segs, total_rows, has_null);
+    tqex_gpu_store_internal::MaybeDrainIdleFastPoolAfterColdUpload();
+    return rc;
 }
 
 static int StoreUploadSparseRgFixedGuarded(uint64_t table_hash, uint64_t row_count,
@@ -6389,9 +6701,11 @@ static int StoreUploadSparseRgFixedGuarded(uint64_t table_hash, uint64_t row_cou
                                            int32_t is_signed, int32_t has_null) {
     tqex_gpu_store_internal::EnsureColdUploadVramHeadroom(
         EstimateFixedCompUploadBytes(segs, num_segs));
-    return tqex_gpu_store_internal::StoreUploadSparseRgFixed(
+    const int rc = tqex_gpu_store_internal::StoreUploadSparseRgFixed(
         table_hash, row_count, col_idx, rg_idx, rg_start, rg_count, segs, num_segs,
         src_width_bytes, is_signed, has_null);
+    tqex_gpu_store_internal::MaybeDrainIdleFastPoolAfterColdUpload();
+    return rc;
 }
 
 static int StoreUploadSparseRgVarcharGuarded(
@@ -6400,8 +6714,10 @@ static int StoreUploadSparseRgVarcharGuarded(
     int32_t has_null) {
     tqex_gpu_store_internal::EnsureColdUploadVramHeadroom(
         EstimateVarcharNativeUploadBytes(segs, num_segs));
-    return tqex_gpu_store_internal::StoreUploadSparseRgVarchar(
+    const int rc = tqex_gpu_store_internal::StoreUploadSparseRgVarchar(
         table_hash, row_count, col_idx, rg_idx, rg_start, rg_count, segs, num_segs, has_null);
+    tqex_gpu_store_internal::MaybeDrainIdleFastPoolAfterColdUpload();
+    return rc;
 }
 
 static int StoreUploadTzdbFixedColGuarded(tqex_gpu_store::ColKey key,
@@ -6410,9 +6726,11 @@ static int StoreUploadTzdbFixedColGuarded(tqex_gpu_store::ColKey key,
                                           size_t src_total_bytes, uint64_t total_rows,
                                           int32_t has_null, int32_t col_type) {
     tqex_gpu_store_internal::EnsureColdUploadVramHeadroom(
-        EstimateTzdbFixedUploadBytes(chunks, num_chunks));
-    return tqex_gpu_store_internal::StoreUploadTzdbFixedCol(
+        EstimateTzdbFixedUploadBytes(chunks, num_chunks, col_type));
+    const int rc = tqex_gpu_store_internal::StoreUploadTzdbFixedCol(
         key, chunks, num_chunks, src_buf, src_total_bytes, total_rows, has_null, col_type);
+    tqex_gpu_store_internal::MaybeDrainIdleFastPoolAfterColdUpload();
+    return rc;
 }
 
 static int StoreUploadTzdbVarcharColGuarded(tqex_gpu_store::ColKey key,
@@ -6422,8 +6740,10 @@ static int StoreUploadTzdbVarcharColGuarded(tqex_gpu_store::ColKey key,
                                             int32_t has_null) {
     tqex_gpu_store_internal::EnsureColdUploadVramHeadroom(
         EstimateTzdbVarcharUploadBytes(chunks, num_chunks, total_rows));
-    return tqex_gpu_store_internal::StoreUploadTzdbVarcharCol(
+    const int rc = tqex_gpu_store_internal::StoreUploadTzdbVarcharCol(
         key, chunks, num_chunks, src_buf, src_total_bytes, total_rows, has_null);
+    tqex_gpu_store_internal::MaybeDrainIdleFastPoolAfterColdUpload();
+    return rc;
 }
 
 static int StoreUploadTzdbFixedSparseRgGuarded(tqex_gpu_store::ColKey key, uint32_t rg_idx,
@@ -6432,9 +6752,11 @@ static int StoreUploadTzdbFixedSparseRgGuarded(tqex_gpu_store::ColKey key, uint3
                                                const uint8_t *src_buf, size_t src_total_bytes,
                                                int32_t has_null, int32_t col_type) {
     tqex_gpu_store_internal::EnsureColdUploadVramHeadroom(
-        EstimateTzdbFixedUploadBytes(chunk, chunk ? 1u : 0u));
-    return tqex_gpu_store_internal::StoreUploadTzdbFixedSparseRg(
+        EstimateTzdbFixedUploadBytes(chunk, chunk ? 1u : 0u, col_type));
+    const int rc = tqex_gpu_store_internal::StoreUploadTzdbFixedSparseRg(
         key, rg_idx, rg_start, rg_count, chunk, src_buf, src_total_bytes, has_null, col_type);
+    tqex_gpu_store_internal::MaybeDrainIdleFastPoolAfterColdUpload();
+    return rc;
 }
 
 static int StoreUploadTzdbVarcharSparseRgGuarded(tqex_gpu_store::ColKey key, uint32_t rg_idx,
@@ -6444,8 +6766,10 @@ static int StoreUploadTzdbVarcharSparseRgGuarded(tqex_gpu_store::ColKey key, uin
                                                  int32_t has_null) {
     tqex_gpu_store_internal::EnsureColdUploadVramHeadroom(
         EstimateTzdbVarcharUploadBytes(chunk, chunk ? 1u : 0u, rg_count));
-    return tqex_gpu_store_internal::StoreUploadTzdbVarcharSparseRg(
+    const int rc = tqex_gpu_store_internal::StoreUploadTzdbVarcharSparseRg(
         key, rg_idx, rg_start, rg_count, chunk, src_buf, src_total_bytes, has_null);
+    tqex_gpu_store_internal::MaybeDrainIdleFastPoolAfterColdUpload();
+    return rc;
 }
 
 static int StoreUploadTzdbFixedStreamGuarded(
@@ -6456,9 +6780,11 @@ static int StoreUploadTzdbFixedStreamGuarded(
                         size_t *out_bytes_written),
     void *wave_ctx) {
     tqex_gpu_store_internal::EnsureColdUploadVramHeadroom(
-        EstimateTzdbFixedUploadBytes(chunks, num_chunks));
-    return tqex_gpu_store_internal::StoreUploadTzdbFixedStream(
+        EstimateTzdbFixedUploadBytes(chunks, num_chunks, col_type));
+    const int rc = tqex_gpu_store_internal::StoreUploadTzdbFixedStream(
         key, chunks, num_chunks, total_rows, has_null, col_type, wave_read_fn, wave_ctx);
+    tqex_gpu_store_internal::MaybeDrainIdleFastPoolAfterColdUpload();
+    return rc;
 }
 
 static int StoreUploadTzdbVarcharStreamGuarded(
@@ -6470,8 +6796,10 @@ static int StoreUploadTzdbVarcharStreamGuarded(
     void *wave_ctx) {
     tqex_gpu_store_internal::EnsureColdUploadVramHeadroom(
         EstimateTzdbVarcharUploadBytes(chunks, num_chunks, total_rows));
-    return tqex_gpu_store_internal::StoreUploadTzdbVarcharStream(
+    const int rc = tqex_gpu_store_internal::StoreUploadTzdbVarcharStream(
         key, chunks, num_chunks, total_rows, has_null, wave_read_fn, wave_ctx);
+    tqex_gpu_store_internal::MaybeDrainIdleFastPoolAfterColdUpload();
+    return rc;
 }
 
 } // namespace

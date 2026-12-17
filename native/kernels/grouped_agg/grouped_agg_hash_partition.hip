@@ -229,8 +229,8 @@ __global__ void A4InsertInline128Kernel(GaggKeySet keys, const uint64_t *global_
             if constexpr (!kFusedCount) d_row_slots[i] = kEmptyRowId;
             continue;
         }
-        const uint64_t k0 = EncodeTotalOrderKey64(keys.cols[0], r);
-        const uint64_t k1 = EncodeTotalOrderKey64(keys.cols[1], r);
+        const uint64_t k0 = EncodeTotalOrderKey64Fixed(keys.cols[0], r);
+        const uint64_t k1 = EncodeTotalOrderKey64Fixed(keys.cols[1], r);
         uint32_t matched = kEmptyRowId;
         if (has_prev && k0 == prev_k0 && k1 == prev_k1) {
             if constexpr (kFusedCount) {
@@ -277,8 +277,8 @@ __global__ void A4InsertInline128Kernel(GaggKeySet keys, const uint64_t *global_
                         }
                     } else {
                         const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
-                        if (EncodeTotalOrderKey64(keys.cols[0], crow) == k0 &&
-                            EncodeTotalOrderKey64(keys.cols[1], crow) == k1) {
+                        if (EncodeTotalOrderKey64Fixed(keys.cols[0], crow) == k0 &&
+                            EncodeTotalOrderKey64Fixed(keys.cols[1], crow) == k1) {
                             matched = static_cast<uint32_t>(sl);
                             break;
                         }
@@ -499,8 +499,8 @@ __global__ void A4CompactInline64WithCountKernel(const uint64_t *d_inline_keys,
 // pair32 keys): probes/claims slot and accumulates all non-distinct aggregates directly into
 // `slot_soa` (with 1-entry register coalescing + 64-slot direct-mapped SMEM combiner), eliminating
 // `d_row_slots` (when !kWriteRowSlots), `MapSlotsToGids`, and `A4AggregateRowsKernel`.
-template <bool kPair32>
-__launch_bounds__(256)
+template <bool kPair32, bool kValXform = false>
+__launch_bounds__(256, 4)
 __global__ void A4InsertInline64MultiAggKernel(
     GaggKeySet keys, GaggAggSet aggs, const uint32_t *d_row_ids_or_null, uint64_t num_rows,
     uint64_t *d_inline_keys, uint32_t *d_inline_rep, AggSoaSet slot_soa, uint64_t cap,
@@ -508,8 +508,11 @@ __global__ void A4InsertInline64MultiAggKernel(
     __shared__ uint32_t s_comb_slot[kFusedMultiCombSlots];
     __shared__ SmemWord64 s_comb_pool[kAggCombPoolWords];
     __shared__ uint16_t s_agg_off[TQEX_GROUPED_AGG_MAX_AGGS];
+    __shared__ RegCoalPlan s_rp;
+    constexpr uint8_t kMaxCoal = kValXform ? 1u : 2u;
+    if (threadIdx.x == 0u) s_rp = MakeRegCoalPlan(aggs, kMaxCoal);
     const bool comb_on = (FusedMultiCombSetup(aggs, s_comb_slot, s_comb_pool, s_agg_off) != 0u);
-    const RegCoalPlan rp = MakeRegCoalPlan(aggs);
+    const RegCoalPlan &rp = s_rp;
 
     uint64_t row_begin = 0ULL;
     uint64_t row_end = 0ULL;
@@ -523,6 +526,8 @@ __global__ void A4InsertInline64MultiAggKernel(
     uint64_t prev_cstar_run = 0ULL;
     RegCoalSlot s0{};
     RegCoalSlot s1{};
+    (void)s1;
+    uint32_t vlen_seg_hint = 0xFFFFFFFFu;
     uint32_t iter = 0u;
     bool aborted = false;
 
@@ -543,8 +548,13 @@ __global__ void A4InsertInline64MultiAggKernel(
             matched = prev_slot;
         } else {
             if (has_prev) {
-                FusedMultiCombFlushReg(aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off,
-                                       comb_on, prev_slot, prev_cstar_run, s0, s1);
+                if constexpr (kMaxCoal >= 2u) {
+                    FusedMultiCombFlushReg(aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off,
+                                           comb_on, prev_slot, prev_cstar_run, s0, s1);
+                } else {
+                    FusedMultiCombFlushRegSingle(aggs, slot_soa, rp, s_comb_slot, s_comb_pool,
+                                                 s_agg_off, comb_on, prev_slot, prev_cstar_run, s0);
+                }
             }
             if (key == kEmptyInlineKey) {
                 if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[sentinel_slot]) ==
@@ -590,17 +600,29 @@ __global__ void A4InsertInline64MultiAggKernel(
             d_row_slots_or_null[i] = matched;
         }
         if (rp.cstar_mask != 0u) ++prev_cstar_run;
-        if (rp.num_coal >= 1u) RegCoalAccumSlot(aggs.aggs[rp.coal_idx[0]], s0, r);
-        if (rp.num_coal >= 2u) RegCoalAccumSlot(aggs.aggs[rp.coal_idx[1]], s1, r);
+        if (rp.num_coal >= 1u) {
+            RegCoalAccumSlot<kValXform ? 1 : 0>(aggs.aggs[rp.coal_idx[0]], s0, r, &vlen_seg_hint);
+        }
+        if constexpr (kMaxCoal >= 2u) {
+            if (rp.num_coal >= 2u) {
+                RegCoalAccumSlot<0>(aggs.aggs[rp.coal_idx[1]], s1, r, &vlen_seg_hint);
+            }
+        }
         if (rp.direct_mask != 0u) {
-            FusedMultiCombAccumDirectMask(aggs, slot_soa, rp.direct_mask, s_comb_slot, s_comb_pool,
-                                          s_agg_off, comb_on, matched, r);
+            FusedMultiCombAccumDirectMask<kValXform ? 1 : 0>(
+                aggs, slot_soa, rp.direct_mask, s_comb_slot, s_comb_pool, s_agg_off, comb_on,
+                matched, r, &vlen_seg_hint);
         }
     }
 
     if (!aborted && has_prev) {
-        FusedMultiCombFlushReg(aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, comb_on,
-                               prev_slot, prev_cstar_run, s0, s1);
+        if constexpr (kMaxCoal >= 2u) {
+            FusedMultiCombFlushReg(aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, comb_on,
+                                   prev_slot, prev_cstar_run, s0, s1);
+        } else {
+            FusedMultiCombFlushRegSingle(aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off,
+                                         comb_on, prev_slot, prev_cstar_run, s0);
+        }
     }
     FusedMultiCombFlushToSoa(aggs, slot_soa, s_comb_slot, s_comb_pool, s_agg_off, comb_on,
                              d_need_grow);
@@ -615,8 +637,10 @@ __global__ void A4InsertInline64MultiAggVarcharKernel(
     __shared__ uint32_t s_comb_slot[kFusedMultiCombSlots];
     __shared__ SmemWord64 s_comb_pool[kAggCombPoolWords];
     __shared__ uint16_t s_agg_off[TQEX_GROUPED_AGG_MAX_AGGS];
+    __shared__ RegCoalPlan s_rp;
+    if (threadIdx.x == 0u) s_rp = MakeRegCoalPlan(aggs, 1u);
     const bool comb_on = (FusedMultiCombSetup(aggs, s_comb_slot, s_comb_pool, s_agg_off) != 0u);
-    const RegCoalPlan rp = MakeRegCoalPlan(aggs);
+    const RegCoalPlan &rp = s_rp;
     VNativePrefCursor vn_pref_cur{};
 
     uint64_t row_begin = 0ULL;
@@ -630,7 +654,7 @@ __global__ void A4InsertInline64MultiAggVarcharKernel(
     uint32_t prev_slot = kEmptyRowId;
     uint64_t prev_cstar_run = 0ULL;
     RegCoalSlot s0{};
-    RegCoalSlot s1{};
+    uint32_t vlen_seg_hint = 0xFFFFFFFFu;
     uint32_t iter = 0u;
     bool aborted = false;
 
@@ -651,8 +675,8 @@ __global__ void A4InsertInline64MultiAggVarcharKernel(
             matched = prev_slot;
         } else {
             if (has_prev) {
-                FusedMultiCombFlushReg(aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off,
-                                       comb_on, prev_slot, prev_cstar_run, s0, s1);
+                FusedMultiCombFlushRegSingle(aggs, slot_soa, rp, s_comb_slot, s_comb_pool,
+                                             s_agg_off, comb_on, prev_slot, prev_cstar_run, s0);
             }
             if (key == kEmptyInlineKey) {
                 if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[sentinel_slot]) ==
@@ -702,24 +726,27 @@ __global__ void A4InsertInline64MultiAggVarcharKernel(
                                           vn_pref_cur);
         }
         if (rp.cstar_mask != 0u) ++prev_cstar_run;
-        if (rp.num_coal >= 1u) RegCoalAccumSlot(aggs.aggs[rp.coal_idx[0]], s0, r);
-        if (rp.num_coal >= 2u) RegCoalAccumSlot(aggs.aggs[rp.coal_idx[1]], s1, r);
+        if (rp.num_coal >= 1u) {
+            RegCoalAccumSlot<1>(aggs.aggs[rp.coal_idx[0]], s0, r, &vlen_seg_hint);
+        }
         if (rp.direct_mask != 0u) {
-            FusedMultiCombAccumDirectMask(aggs, slot_soa, rp.direct_mask, s_comb_slot, s_comb_pool,
-                                          s_agg_off, comb_on, matched, r);
+            FusedMultiCombAccumDirectMask<1>(aggs, slot_soa, rp.direct_mask, s_comb_slot,
+                                             s_comb_pool, s_agg_off, comb_on, matched, r,
+                                             &vlen_seg_hint);
         }
     }
 
     if (!aborted && has_prev) {
-        FusedMultiCombFlushReg(aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, comb_on,
-                               prev_slot, prev_cstar_run, s0, s1);
+        FusedMultiCombFlushRegSingle(aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off,
+                                     comb_on, prev_slot, prev_cstar_run, s0);
     }
     FusedMultiCombFlushToSoa(aggs, slot_soa, s_comb_slot, s_comb_pool, s_agg_off, comb_on,
                              d_need_grow);
 }
 
 // Single-pass fused Insert + Multi-Agg kernel for wait-free inline 2-key 128-bit fixed keys.
-__launch_bounds__(256)
+template <bool kValXform = false>
+__launch_bounds__(256, 4)
 __global__ void A4InsertInline128MultiAggKernel(
     GaggKeySet keys, GaggAggSet aggs, const uint32_t *d_row_ids_or_null, uint64_t num_rows,
     uint64_t *d_entries, uint64_t *d_k0, uint64_t *d_k1, AggSoaSet slot_soa, uint64_t cap_mask,
@@ -727,8 +754,10 @@ __global__ void A4InsertInline128MultiAggKernel(
     __shared__ uint32_t s_comb_slot[kFusedMultiCombSlots];
     __shared__ SmemWord64 s_comb_pool[kAggCombPoolWords];
     __shared__ uint16_t s_agg_off[TQEX_GROUPED_AGG_MAX_AGGS];
+    __shared__ RegCoalPlan s_rp;
+    if (threadIdx.x == 0u) s_rp = MakeRegCoalPlan(aggs, 1u);
     const bool comb_on = (FusedMultiCombSetup(aggs, s_comb_slot, s_comb_pool, s_agg_off) != 0u);
-    const RegCoalPlan rp = MakeRegCoalPlan(aggs);
+    const RegCoalPlan &rp = s_rp;
 
     uint64_t row_begin = 0ULL;
     uint64_t row_end = 0ULL;
@@ -740,7 +769,7 @@ __global__ void A4InsertInline128MultiAggKernel(
     uint32_t prev_slot = kEmptyRowId;
     uint64_t prev_cstar_run = 0ULL;
     RegCoalSlot s0{};
-    RegCoalSlot s1{};
+    uint32_t vlen_seg_hint = 0xFFFFFFFFu;
     uint32_t iter = 0u;
     bool aborted = false;
 
@@ -755,15 +784,15 @@ __global__ void A4InsertInline128MultiAggKernel(
             if (d_row_slots_or_null != nullptr) d_row_slots_or_null[i] = kEmptyRowId;
             continue;
         }
-        const uint64_t k0 = EncodeTotalOrderKey64(keys.cols[0], r);
-        const uint64_t k1 = EncodeTotalOrderKey64(keys.cols[1], r);
+        const uint64_t k0 = EncodeTotalOrderKey64Fixed(keys.cols[0], r);
+        const uint64_t k1 = EncodeTotalOrderKey64Fixed(keys.cols[1], r);
         uint32_t matched = kEmptyRowId;
         if (has_prev && k0 == prev_k0 && k1 == prev_k1) {
             matched = prev_slot;
         } else {
             if (has_prev) {
-                FusedMultiCombFlushReg(aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off,
-                                       comb_on, prev_slot, prev_cstar_run, s0, s1);
+                FusedMultiCombFlushRegSingle(aggs, slot_soa, rp, s_comb_slot, s_comb_pool,
+                                             s_agg_off, comb_on, prev_slot, prev_cstar_run, s0);
             }
             uint64_t h64 = CombineHash64(0x243F6A8885A308D3ULL, SplitMix64(k0));
             h64 = CombineHash64(h64, SplitMix64(k1));
@@ -797,8 +826,8 @@ __global__ void A4InsertInline128MultiAggKernel(
                         }
                     } else {
                         const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
-                        if (EncodeTotalOrderKey64(keys.cols[0], crow) == k0 &&
-                            EncodeTotalOrderKey64(keys.cols[1], crow) == k1) {
+                        if (EncodeTotalOrderKey64Fixed(keys.cols[0], crow) == k0 &&
+                            EncodeTotalOrderKey64Fixed(keys.cols[1], crow) == k1) {
                             matched = static_cast<uint32_t>(sl);
                             break;
                         }
@@ -820,17 +849,19 @@ __global__ void A4InsertInline128MultiAggKernel(
             d_row_slots_or_null[i] = matched;
         }
         if (rp.cstar_mask != 0u) ++prev_cstar_run;
-        if (rp.num_coal >= 1u) RegCoalAccumSlot(aggs.aggs[rp.coal_idx[0]], s0, r);
-        if (rp.num_coal >= 2u) RegCoalAccumSlot(aggs.aggs[rp.coal_idx[1]], s1, r);
+        if (rp.num_coal >= 1u) {
+            RegCoalAccumSlot<kValXform ? 1 : 0>(aggs.aggs[rp.coal_idx[0]], s0, r, &vlen_seg_hint);
+        }
         if (rp.direct_mask != 0u) {
-            FusedMultiCombAccumDirectMask(aggs, slot_soa, rp.direct_mask, s_comb_slot, s_comb_pool,
-                                          s_agg_off, comb_on, matched, r);
+            FusedMultiCombAccumDirectMask<kValXform ? 1 : 0>(
+                aggs, slot_soa, rp.direct_mask, s_comb_slot, s_comb_pool, s_agg_off, comb_on,
+                matched, r, &vlen_seg_hint);
         }
     }
 
     if (!aborted && has_prev) {
-        FusedMultiCombFlushReg(aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, comb_on,
-                               prev_slot, prev_cstar_run, s0, s1);
+        FusedMultiCombFlushRegSingle(aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off,
+                                     comb_on, prev_slot, prev_cstar_run, s0);
     }
     FusedMultiCombFlushToSoa(aggs, slot_soa, s_comb_slot, s_comb_pool, s_agg_off, comb_on,
                              d_need_grow);
@@ -877,6 +908,544 @@ __global__ void A4CompactSlotsMultiAggKernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// F2 Inline E3 Filter/Key/Agg-Input Fused A4 Kernels (Zero Temp Materialization)
+// ---------------------------------------------------------------------------
+
+struct FilterProgSmem {
+    TqexExprProgramDesc prog;
+    tqex_expr::ExprProgramMeta meta;
+    tqex_expr::ExprDeviceCol inputs[tqex_expr_inline::kInlineMaxInputs];
+};
+
+struct EmptyFilterSmem {
+    uint32_t unused;
+};
+
+__global__ void A4CountOccupiedInline64ExtraKernel(const uint64_t *d_inline_keys,
+                                                   const uint32_t *d_inline_rep, uint64_t cap,
+                                                   uint32_t extra_slots, uint32_t *d_num_groups) {
+    __shared__ uint32_t s_cnt[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    uint32_t acc = 0u;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t sl = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; sl < cap;
+         sl += stride) {
+        if (d_inline_keys[sl] != kEmptyInlineKey) ++acc;
+    }
+    if (blockIdx.x == 0u && tid == 0u) {
+        for (uint32_t e = 0u; e < extra_slots; ++e) {
+            if (d_inline_rep[cap + e] != kEmptyRowId) ++acc;
+        }
+    }
+    s_cnt[tid] = acc;
+    __syncthreads();
+    for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) s_cnt[tid] += s_cnt[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0u && s_cnt[0] != 0u) atomicAdd(d_num_groups, s_cnt[0]);
+}
+
+__global__ void A4CompactInline64MultiAggExtraKernel(
+    GaggAggSet aggs, const uint64_t *d_inline_keys, const uint32_t *d_inline_rep,
+    AggSoaSet slot_soa, uint64_t cap, uint32_t extra_slots, uint32_t *d_slot_gid_or_null,
+    uint32_t *d_rep_rows, AggSoaSet dst_soa, uint32_t *d_cursor) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t sl = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; sl < cap;
+         sl += stride) {
+        if (d_inline_keys[sl] != kEmptyInlineKey) {
+            const uint32_t g = atomicAdd(d_cursor, 1u);
+            if (d_slot_gid_or_null != nullptr) d_slot_gid_or_null[sl] = g;
+            d_rep_rows[g] = d_inline_rep[sl];
+            CopySoaSlotToGroup(aggs, slot_soa, static_cast<uint32_t>(sl), dst_soa, g);
+        }
+    }
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        for (uint32_t e = 0u; e < extra_slots; ++e) {
+            const uint32_t srep = d_inline_rep[cap + e];
+            if (srep != kEmptyRowId) {
+                const uint32_t g = atomicAdd(d_cursor, 1u);
+                if (d_slot_gid_or_null != nullptr) d_slot_gid_or_null[cap + e] = g;
+                d_rep_rows[g] = srep;
+                CopySoaSlotToGroup(aggs, slot_soa, static_cast<uint32_t>(cap + e), dst_soa, g);
+            }
+        }
+    }
+}
+
+__device__ inline uint64_t LoadInlineFixed64KeyCols(const GaggDeviceCol &c0,
+                                                    const GaggDeviceCol &c1, uint32_t r,
+                                                    bool is_pair32) {
+    if (is_pair32) {
+        const uint64_t a = EncodeTotalOrderKey64Fixed(c0, r) & 0xFFFFFFFFULL;
+        const uint64_t b = EncodeTotalOrderKey64Fixed(c1, r) & 0xFFFFFFFFULL;
+        return (a << 32u) | b;
+    }
+    return EncodeTotalOrderKey64Fixed(c0, r);
+}
+
+template <bool kInlineFilter, bool kInlineAggExpr>
+__launch_bounds__(256)
+__global__ void A4InsertInline64MultiAggFusedKernel(
+    GaggDeviceCol key0, GaggDeviceCol key1, GaggAggSet aggs,
+    const GaggInlineAggExprSet *d_inline_exprs, uint8_t is_pair32, uint8_t allow_null_key,
+    const uint32_t *d_row_ids_or_null, uint64_t num_rows, uint64_t *d_inline_keys,
+    uint32_t *d_inline_rep, AggSoaSet slot_soa, uint64_t cap, uint64_t max_probe,
+    uint32_t *d_row_slots_or_null, uint32_t *d_need_grow, uint32_t *d_overflow) {
+    __shared__ uint32_t s_comb_slot[kFusedMultiCombSlots];
+    __shared__ SmemWord64 s_comb_pool[kAggCombPoolWords];
+    __shared__ uint16_t s_agg_off[TQEX_GROUPED_AGG_MAX_AGGS];
+    __shared__ RegCoalPlan s_rp;
+    __shared__ std::conditional_t<kInlineFilter, FilterProgSmem, EmptyFilterSmem> s_filt;
+    if constexpr (kInlineFilter) {
+        tqex_expr_inline::LoadInlineProgramToShared(d_inline_exprs->filter_prog, s_filt.prog,
+                                                    s_filt.meta, s_filt.inputs);
+    }
+    const uint32_t inline_key_mask = kInlineAggExpr ? d_inline_exprs->inline_key_mask : 0u;
+    const uint32_t inline_agg_mask = kInlineAggExpr ? d_inline_exprs->inline_agg_mask : 0u;
+    if (threadIdx.x == 0u) s_rp = MakeRegCoalPlan(aggs, 1u, inline_agg_mask);
+    const bool comb_on = (FusedMultiCombSetup(aggs, s_comb_slot, s_comb_pool, s_agg_off) != 0u);
+    const RegCoalPlan &rp = s_rp;
+
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+
+    const uint64_t cap_mask = cap - 1ULL;
+    const uint32_t sentinel_slot = static_cast<uint32_t>(cap);
+    const uint32_t null_slot = static_cast<uint32_t>(cap + 1ULL);
+    bool has_prev = false;
+    bool prev_is_null = false;
+    uint64_t prev_key = 0ULL;
+    uint32_t prev_slot = kEmptyRowId;
+    uint64_t prev_cstar_run = 0ULL;
+    RegCoalSlot s0{};
+    uint32_t iter = 0u;
+    bool aborted = false;
+
+    for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads, ++iter) {
+        if ((iter & 15u) == 0u &&
+            ((*reinterpret_cast<const volatile uint32_t *>(d_need_grow) |
+              *reinterpret_cast<const volatile uint32_t *>(d_overflow)) != 0u)) {
+            aborted = true;
+            break;
+        }
+        const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
+        if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) {
+            if (d_row_slots_or_null != nullptr) d_row_slots_or_null[i] = kEmptyRowId;
+            continue;
+        }
+        if constexpr (kInlineFilter) {
+            const auto fres = tqex_expr_inline::EvalFixedExprRow64Call(
+                &s_filt.prog, &s_filt.meta, s_filt.inputs, r);
+            if (fres.overflow != 0u) {
+                atomicOr(d_overflow, 1u);
+                aborted = true;
+                break;
+            }
+            if (fres.valid == 0u || fres.val == 0ULL) {
+                if (d_row_slots_or_null != nullptr) d_row_slots_or_null[i] = kEmptyRowId;
+                continue;
+            }
+        }
+
+        uint64_t key = 0ULL;
+        bool key_is_null = false;
+        if constexpr (kInlineAggExpr) {
+            if ((inline_key_mask & 1u) != 0u) {
+                const auto &kref = d_inline_exprs->key_progs[0];
+                const auto kres = tqex_expr_inline::EvalFixedExprRow64Call(
+                    kref.d_prog, kref.d_meta, kref.d_inputs, r);
+                if (kres.overflow != 0u) {
+                    atomicOr(d_overflow, 1u);
+                    aborted = true;
+                    break;
+                }
+                if (kres.valid == 0u) {
+                    key_is_null = true;
+                } else {
+                    key = tqex_expr_inline::EncodeInlineScalarTotalOrderKey64(kref.output_dtype,
+                                                                              kres.val);
+                }
+            } else if (allow_null_key != 0u && is_pair32 == 0u && !ColRowValidFixed(key0, r)) {
+                key_is_null = true;
+            } else {
+                key = LoadInlineFixed64KeyCols(key0, key1, r, is_pair32 != 0u);
+            }
+        } else {
+            if (allow_null_key != 0u && is_pair32 == 0u && !ColRowValidFixed(key0, r)) {
+                key_is_null = true;
+            } else {
+                key = LoadInlineFixed64KeyCols(key0, key1, r, is_pair32 != 0u);
+            }
+        }
+
+        uint32_t matched = kEmptyRowId;
+        if (has_prev && key_is_null == prev_is_null && (key_is_null || key == prev_key)) {
+            matched = prev_slot;
+        } else {
+            if (has_prev) {
+                FusedMultiCombFlushRegSingle(aggs, slot_soa, rp, s_comb_slot, s_comb_pool,
+                                             s_agg_off, comb_on, prev_slot, prev_cstar_run, s0);
+            }
+            if (key_is_null) {
+                if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[null_slot]) ==
+                    kEmptyRowId) {
+                    (void)atomicCAS(&d_inline_rep[null_slot], kEmptyRowId, r);
+                }
+                matched = null_slot;
+            } else if (key == kEmptyInlineKey) {
+                if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[sentinel_slot]) ==
+                    kEmptyRowId) {
+                    (void)atomicCAS(&d_inline_rep[sentinel_slot], kEmptyRowId, r);
+                }
+                matched = sentinel_slot;
+            } else {
+                const uint64_t h64 = SplitMix64(key);
+                uint64_t sl = h64 & cap_mask;
+                for (uint64_t step = 0ULL; step < max_probe; ++step) {
+                    const uint64_t cur = d_inline_keys[sl];
+                    if (cur == key) {
+                        matched = static_cast<uint32_t>(sl);
+                        break;
+                    }
+                    if (cur == kEmptyInlineKey) {
+                        const uint64_t prev =
+                            AtomicCasU64(&d_inline_keys[sl], kEmptyInlineKey, key);
+                        if (prev == kEmptyInlineKey) {
+                            d_inline_rep[sl] = r;
+                            matched = static_cast<uint32_t>(sl);
+                            break;
+                        }
+                        if (prev == key) {
+                            matched = static_cast<uint32_t>(sl);
+                            break;
+                        }
+                    }
+                    sl = (sl + 1ULL) & cap_mask;
+                }
+                if (matched == kEmptyRowId) {
+                    atomicOr(d_need_grow, 1u);
+                    aborted = true;
+                    break;
+                }
+            }
+            has_prev = true;
+            prev_is_null = key_is_null;
+            prev_key = key;
+            prev_slot = matched;
+        }
+
+        if (d_row_slots_or_null != nullptr) {
+            d_row_slots_or_null[i] = matched;
+        }
+        if (rp.cstar_mask != 0u) ++prev_cstar_run;
+        if (rp.num_coal >= 1u) RegCoalAccumSlot(aggs.aggs[rp.coal_idx[0]], s0, r);
+        if (rp.direct_mask != 0u) {
+            FusedMultiCombAccumDirectMask(aggs, slot_soa, rp.direct_mask, s_comb_slot, s_comb_pool,
+                                          s_agg_off, comb_on, matched, r);
+        }
+        if constexpr (kInlineAggExpr) {
+            if (inline_agg_mask != 0u) {
+                const uint32_t cs =
+                    comb_on ? FusedMultiCombLookup(s_comb_slot, matched) : kFusedMultiCombSlots;
+                uint32_t am = inline_agg_mask;
+                bool agg_ovf = false;
+                while (am != 0u) {
+                    const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(am)) - 1);
+                    am &= (am - 1u);
+                    const auto &aref = d_inline_exprs->agg_progs[a];
+                    const auto ares = tqex_expr_inline::EvalFixedExprRow64Call(
+                        aref.d_prog, aref.d_meta, aref.d_inputs, r);
+                    if (ares.overflow != 0u) {
+                        atomicOr(d_overflow, 1u);
+                        agg_ovf = true;
+                        break;
+                    }
+                    if (ares.valid != 0u) {
+                        FusedMultiCombAccumInlineScalar(aggs.aggs[a], slot_soa.ptrs[a],
+                                                        aref.output_dtype, ares.val, cs,
+                                                        s_comb_pool, s_agg_off[a], matched);
+                    }
+                }
+                if (agg_ovf) {
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!aborted && has_prev) {
+        FusedMultiCombFlushRegSingle(aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off,
+                                     comb_on, prev_slot, prev_cstar_run, s0);
+    }
+    FusedMultiCombFlushToSoa(aggs, slot_soa, s_comb_slot, s_comb_pool, s_agg_off, comb_on,
+                             d_need_grow);
+}
+
+template <bool kInlineAggExpr>
+__device__ inline bool EvalKey128Fused(const GaggDeviceCol &key0, const GaggDeviceCol &key1,
+                                       const GaggInlineAggExprSet *d_inline_exprs,
+                                       uint32_t inline_key_mask, uint32_t r, uint64_t &k0_out,
+                                       uint64_t &k1_out, uint32_t &nm_out, bool &ovf_out) {
+    bool n0 = false;
+    bool n1 = false;
+    if constexpr (kInlineAggExpr) {
+        if ((inline_key_mask & 1u) != 0u) {
+            const auto &kr0 = d_inline_exprs->key_progs[0];
+            const auto r0 =
+                tqex_expr_inline::EvalFixedExprRow64Call(kr0.d_prog, kr0.d_meta, kr0.d_inputs, r);
+            if (r0.overflow != 0u) {
+                ovf_out = true;
+                return false;
+            }
+            if (r0.valid == 0u) {
+                n0 = true;
+                k0_out = 0ULL;
+            } else {
+                k0_out = tqex_expr_inline::EncodeInlineScalarTotalOrderKey64(kr0.output_dtype,
+                                                                             r0.val);
+            }
+        } else if (!ColRowValidFixed(key0, r)) {
+            n0 = true;
+            k0_out = 0ULL;
+        } else {
+            k0_out = EncodeTotalOrderKey64Fixed(key0, r);
+        }
+        if ((inline_key_mask & 2u) != 0u) {
+            const auto &kr1 = d_inline_exprs->key_progs[1];
+            const auto r1 =
+                tqex_expr_inline::EvalFixedExprRow64Call(kr1.d_prog, kr1.d_meta, kr1.d_inputs, r);
+            if (r1.overflow != 0u) {
+                ovf_out = true;
+                return false;
+            }
+            if (r1.valid == 0u) {
+                n1 = true;
+                k1_out = 0ULL;
+            } else {
+                k1_out = tqex_expr_inline::EncodeInlineScalarTotalOrderKey64(kr1.output_dtype,
+                                                                             r1.val);
+            }
+        } else if (!ColRowValidFixed(key1, r)) {
+            n1 = true;
+            k1_out = 0ULL;
+        } else {
+            k1_out = EncodeTotalOrderKey64Fixed(key1, r);
+        }
+    } else {
+        if (!ColRowValidFixed(key0, r)) {
+            n0 = true;
+            k0_out = 0ULL;
+        } else {
+            k0_out = EncodeTotalOrderKey64Fixed(key0, r);
+        }
+        if (!ColRowValidFixed(key1, r)) {
+            n1 = true;
+            k1_out = 0ULL;
+        } else {
+            k1_out = EncodeTotalOrderKey64Fixed(key1, r);
+        }
+    }
+    nm_out = (n0 ? 1u : 0u) | (n1 ? 2u : 0u);
+    return true;
+}
+
+template <bool kInlineFilter, bool kInlineAggExpr>
+__launch_bounds__(256)
+__global__ void A4InsertInline128MultiAggFusedKernel(
+    GaggDeviceCol key0, GaggDeviceCol key1, GaggAggSet aggs,
+    const GaggInlineAggExprSet *d_inline_exprs, const uint32_t *d_row_ids_or_null,
+    uint64_t num_rows, uint64_t *d_entries, uint64_t *d_k0, uint64_t *d_k1, AggSoaSet slot_soa,
+    uint64_t cap_mask, uint64_t max_probe, uint32_t *d_row_slots_or_null, uint32_t *d_need_grow,
+    uint32_t *d_overflow) {
+    __shared__ uint32_t s_comb_slot[kFusedMultiCombSlots];
+    __shared__ SmemWord64 s_comb_pool[kAggCombPoolWords];
+    __shared__ uint16_t s_agg_off[TQEX_GROUPED_AGG_MAX_AGGS];
+    __shared__ RegCoalPlan s_rp;
+    __shared__ std::conditional_t<kInlineFilter, FilterProgSmem, EmptyFilterSmem> s_filt;
+    if constexpr (kInlineFilter) {
+        tqex_expr_inline::LoadInlineProgramToShared(d_inline_exprs->filter_prog, s_filt.prog,
+                                                    s_filt.meta, s_filt.inputs);
+    }
+    const uint32_t inline_key_mask = kInlineAggExpr ? d_inline_exprs->inline_key_mask : 0u;
+    const uint32_t inline_agg_mask = kInlineAggExpr ? d_inline_exprs->inline_agg_mask : 0u;
+    if (threadIdx.x == 0u) s_rp = MakeRegCoalPlan(aggs, 1u, inline_agg_mask);
+    const bool comb_on = (FusedMultiCombSetup(aggs, s_comb_slot, s_comb_pool, s_agg_off) != 0u);
+    const RegCoalPlan &rp = s_rp;
+
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+
+    bool has_prev = false;
+    uint64_t prev_k0 = 0ULL;
+    uint64_t prev_k1 = 0ULL;
+    uint32_t prev_nm = 0u;
+    uint32_t prev_slot = kEmptyRowId;
+    uint64_t prev_cstar_run = 0ULL;
+    RegCoalSlot s0{};
+    uint32_t iter = 0u;
+    bool aborted = false;
+
+    for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads, ++iter) {
+        if ((iter & 15u) == 0u &&
+            ((*reinterpret_cast<const volatile uint32_t *>(d_need_grow) |
+              *reinterpret_cast<const volatile uint32_t *>(d_overflow)) != 0u)) {
+            aborted = true;
+            break;
+        }
+        const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
+        if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) {
+            if (d_row_slots_or_null != nullptr) d_row_slots_or_null[i] = kEmptyRowId;
+            continue;
+        }
+        if constexpr (kInlineFilter) {
+            const auto fres = tqex_expr_inline::EvalFixedExprRow64Call(
+                &s_filt.prog, &s_filt.meta, s_filt.inputs, r);
+            if (fres.overflow != 0u) {
+                atomicOr(d_overflow, 1u);
+                aborted = true;
+                break;
+            }
+            if (fres.valid == 0u || fres.val == 0ULL) {
+                if (d_row_slots_or_null != nullptr) d_row_slots_or_null[i] = kEmptyRowId;
+                continue;
+            }
+        }
+
+        uint64_t k0 = 0ULL;
+        uint64_t k1 = 0ULL;
+        uint32_t nm = 0u;
+        bool kovf = false;
+        if (!EvalKey128Fused<kInlineAggExpr>(key0, key1, d_inline_exprs, inline_key_mask, r, k0, k1,
+                                             nm, kovf)) {
+            if (kovf) atomicOr(d_overflow, 1u);
+            aborted = true;
+            break;
+        }
+
+        uint32_t matched = kEmptyRowId;
+        if (has_prev && nm == prev_nm && k0 == prev_k0 && k1 == prev_k1) {
+            matched = prev_slot;
+        } else {
+            if (has_prev) {
+                FusedMultiCombFlushRegSingle(aggs, slot_soa, rp, s_comb_slot, s_comb_pool,
+                                             s_agg_off, comb_on, prev_slot, prev_cstar_run, s0);
+            }
+            uint64_t h64 = CombineHash64(
+                0x243F6A8885A308D3ULL,
+                ((nm & 1u) != 0u) ? 0xD1B54A32D192ED03ULL : SplitMix64(k0));
+            h64 = CombineHash64(
+                h64, ((nm & 2u) != 0u) ? 0xD1B54A32D192ED02ULL : SplitMix64(k1));
+            if (h64 == 0ULL) h64 = 1ULL;
+            const uint32_t tag31 =
+                (nm << 29u) | (static_cast<uint32_t>(h64 >> 35u) & 0x1FFFFFFFu);
+            const uint64_t desired_pending =
+                (static_cast<uint64_t>(tag31) << 33u) | static_cast<uint64_t>(r);
+            const uint64_t desired_ready = desired_pending | (1ULL << 32u);
+
+            uint64_t sl = h64 & cap_mask;
+            for (uint64_t step = 0ULL; step < max_probe; ++step) {
+                uint64_t cur = AtomicLoadU64(&d_entries[sl]);
+                if (cur == kEmptyEntryU64) {
+                    const uint64_t prev =
+                        AtomicCasU64(&d_entries[sl], kEmptyEntryU64, desired_pending);
+                    if (prev == kEmptyEntryU64) {
+                        d_k0[sl] = k0;
+                        d_k1[sl] = k1;
+                        __threadfence();
+                        (void)AtomicCasU64(&d_entries[sl], desired_pending, desired_ready);
+                        matched = static_cast<uint32_t>(sl);
+                        break;
+                    }
+                    cur = prev;
+                }
+                if (static_cast<uint32_t>(cur >> 33u) == tag31) {
+                    if (((cur >> 32u) & 1ULL) != 0ULL) {
+                        if (d_k0[sl] == k0 && d_k1[sl] == k1) {
+                            matched = static_cast<uint32_t>(sl);
+                            break;
+                        }
+                    } else {
+                        const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+                        uint64_t ck0 = 0ULL;
+                        uint64_t ck1 = 0ULL;
+                        uint32_t cnm = 0u;
+                        bool dummy_ovf = false;
+                        if (EvalKey128Fused<kInlineAggExpr>(key0, key1, d_inline_exprs,
+                                                            inline_key_mask, crow, ck0, ck1, cnm,
+                                                            dummy_ovf) &&
+                            cnm == nm && ck0 == k0 && ck1 == k1) {
+                            matched = static_cast<uint32_t>(sl);
+                            break;
+                        }
+                    }
+                }
+                sl = (sl + 1ULL) & cap_mask;
+            }
+            if (matched == kEmptyRowId) {
+                atomicOr(d_need_grow, 1u);
+                aborted = true;
+                break;
+            }
+            has_prev = true;
+            prev_k0 = k0;
+            prev_k1 = k1;
+            prev_nm = nm;
+            prev_slot = matched;
+        }
+
+        if (d_row_slots_or_null != nullptr) {
+            d_row_slots_or_null[i] = matched;
+        }
+        if (rp.cstar_mask != 0u) ++prev_cstar_run;
+        if (rp.num_coal >= 1u) RegCoalAccumSlot(aggs.aggs[rp.coal_idx[0]], s0, r);
+        if (rp.direct_mask != 0u) {
+            FusedMultiCombAccumDirectMask(aggs, slot_soa, rp.direct_mask, s_comb_slot, s_comb_pool,
+                                          s_agg_off, comb_on, matched, r);
+        }
+        if constexpr (kInlineAggExpr) {
+            if (inline_agg_mask != 0u) {
+                const uint32_t cs =
+                    comb_on ? FusedMultiCombLookup(s_comb_slot, matched) : kFusedMultiCombSlots;
+                uint32_t am = inline_agg_mask;
+                bool agg_ovf = false;
+                while (am != 0u) {
+                    const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(am)) - 1);
+                    am &= (am - 1u);
+                    const auto &aref = d_inline_exprs->agg_progs[a];
+                    const auto ares = tqex_expr_inline::EvalFixedExprRow64Call(
+                        aref.d_prog, aref.d_meta, aref.d_inputs, r);
+                    if (ares.overflow != 0u) {
+                        atomicOr(d_overflow, 1u);
+                        agg_ovf = true;
+                        break;
+                    }
+                    if (ares.valid != 0u) {
+                        FusedMultiCombAccumInlineScalar(aggs.aggs[a], slot_soa.ptrs[a],
+                                                        aref.output_dtype, ares.val, cs,
+                                                        s_comb_pool, s_agg_off[a], matched);
+                    }
+                }
+                if (agg_ovf) {
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!aborted && has_prev) {
+        FusedMultiCombFlushRegSingle(aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off,
+                                     comb_on, prev_slot, prev_cstar_run, s0);
+    }
+    FusedMultiCombFlushToSoa(aggs, slot_soa, s_comb_slot, s_comb_pool, s_agg_off, comb_on,
+                             d_need_grow);
+}
+
 __launch_bounds__(256)
 __global__ void A4AggregateRowsKernel(GaggAggSet aggs, const uint32_t *d_row_ids_or_null,
                                       const uint32_t *d_row_slots, const uint32_t *d_slot_gid,
@@ -894,6 +1463,7 @@ __global__ void A4AggregateRowsKernel(GaggAggSet aggs, const uint32_t *d_row_ids
         uint64_t prev_cstar_run = 0ULL;
         RegCoalSlot s0{};
         RegCoalSlot s1{};
+        uint32_t vlen_seg_hint = 0xFFFFFFFFu;
 
         for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads) {
             const uint32_t sl = d_row_slots[i];
@@ -908,8 +1478,12 @@ __global__ void A4AggregateRowsKernel(GaggAggSet aggs, const uint32_t *d_row_ids
                 prev_gid = gid;
             }
             if (rp.cstar_mask != 0u) ++prev_cstar_run;
-            if (rp.num_coal >= 1u) RegCoalAccumSlot(aggs.aggs[rp.coal_idx[0]], s0, r);
-            if (rp.num_coal >= 2u) RegCoalAccumSlot(aggs.aggs[rp.coal_idx[1]], s1, r);
+            if (rp.num_coal >= 1u) {
+                RegCoalAccumSlot<2>(aggs.aggs[rp.coal_idx[0]], s0, r, &vlen_seg_hint);
+            }
+            if (rp.num_coal >= 2u) {
+                RegCoalAccumSlot<2>(aggs.aggs[rp.coal_idx[1]], s1, r, &vlen_seg_hint);
+            }
             if (rp.direct_mask != 0u) {
                 uint32_t m = rp.direct_mask;
                 while (m != 0u) {
@@ -1587,12 +2161,17 @@ int32_t ReduceOnePartitionDevice(
     if (np == 0ULL) return TQEX_GAGG_OK;
 
     bool use_fused_cstar = IsPureFusedCountStar(ctx.aggs);
+    bool fused_ma_has_vmm = false;
+    bool use_fused_multi_agg =
+        !use_fused_cstar && CanUseFusedInlineMultiAgg(ctx.aggs, fused_ma_has_vmm);
+    GaggAggSet part_aggs = ctx.aggs;
+    part_aggs.global_filter = nullptr;
     DeviceBuf d_row_slots;
     DeviceBuf d_flags;
     if (!d_flags.Alloc(sizeof(uint32_t) * 3u, &tracker)) {
         return TQEX_GAGG_ERR_DEVICE_ALLOC;
     }
-    if (!use_fused_cstar) {
+    if (!use_fused_cstar && (!use_fused_multi_agg || ctx.has_any_distinct)) {
         if (!d_row_slots.Alloc(static_cast<size_t>(np) * sizeof(uint32_t), &tracker)) {
             return TQEX_GAGG_ERR_DEVICE_ALLOC;
         }
@@ -1609,6 +2188,8 @@ int32_t ReduceOnePartitionDevice(
     DeviceBuf d_inline_keys;
     DeviceBuf d_inline_rep;
     DeviceBuf d_slot_cnt;
+    DeviceBuf d_slot_soa_buf;
+    AggSoaSet slot_soa{};
     uint32_t part_groups = 0u;
     for (;;) {
         if (use_inline64) {
@@ -1661,6 +2242,48 @@ int32_t ReduceOnePartitionDevice(
                 return TQEX_GAGG_ERR_DEVICE_ALLOC;
             }
         }
+        if (use_fused_multi_agg) {
+            bool ma_ok = (use_inline64 || (use_inline128 && !fused_ma_has_vmm)) &&
+                         (ht_cap <= kFusedMultiAggMaxCap);
+            const uint64_t slot_soa_slots = use_inline64 ? (ht_cap + 1ULL) : ht_cap;
+            const size_t slot_soa_bytes =
+                ma_ok ? EstimateAggSoaBytes(part_aggs, slot_soa_slots, /*alloc_welford=*/false,
+                                            /*skip_distinct=*/true)
+                      : 0u;
+            if (ma_ok && static_cast<uint64_t>(slot_soa_bytes) > kFusedMultiAggMaxSoaBytes) {
+                ma_ok = false;
+            }
+            if (ma_ok && tracker.budget_bytes > 0ULL) {
+                if (!tracker.CanReserve(static_cast<uint64_t>(slot_soa_bytes) + 65536ULL)) {
+                    ma_ok = false;
+                }
+            } else if (ma_ok && slot_soa_bytes > (64ULL << 20)) {
+                size_t free_b = 0u;
+                size_t total_b = 0u;
+                if (!HipFail(hipMemGetInfo(&free_b, &total_b)) && free_b > 0u &&
+                    slot_soa_bytes > free_b / 4u) {
+                    ma_ok = false;
+                }
+            }
+            if (ma_ok && d_slot_soa_buf.Alloc(slot_soa_bytes, &tracker)) {
+                BumpAlloc sba(d_slot_soa_buf.As<uint8_t>(), d_slot_soa_buf.bytes);
+                if (!AllocAndInitAggSoa(part_aggs, slot_soa_slots, sba, stream, slot_soa,
+                                        /*alloc_welford=*/false, /*skip_distinct=*/true)) {
+                    d_slot_soa_buf.Reset();
+                    ma_ok = false;
+                }
+            } else {
+                d_slot_soa_buf.Reset();
+                ma_ok = false;
+            }
+            if (!ma_ok) {
+                use_fused_multi_agg = false;
+                if (!d_row_slots.ptr &&
+                    !d_row_slots.Alloc(static_cast<size_t>(np) * sizeof(uint32_t), &tracker)) {
+                    return TQEX_GAGG_ERR_DEVICE_ALLOC;
+                }
+            }
+        }
         if (use_fused_cstar) {
             const size_t cnt_slots = static_cast<size_t>(use_inline64 ? (ht_cap + 1ULL) : ht_cap);
             if (!d_slot_cnt.Alloc(cnt_slots * sizeof(uint64_t), &tracker)) {
@@ -1680,6 +2303,7 @@ int32_t ReduceOnePartitionDevice(
                 return TQEX_GAGG_ERR_KERNEL_LAUNCH;
             }
         }
+        uint32_t *ma_row_slots = ctx.has_any_distinct ? d_row_slots.As<uint32_t>() : nullptr;
         if (use_inline64) {
             if (HipFail(hipMemsetAsync(d_inline_keys.ptr, 0xFF,
                                        static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
@@ -1699,6 +2323,42 @@ int32_t ReduceOnePartitionDevice(
                         ctx.keys, nullptr, d_part_rows, np, d_inline_keys.As<uint64_t>(),
                         d_inline_rep.As<uint32_t>(), d_slot_cnt.As<uint64_t>(), ht_cap, max_probe,
                         nullptr, &flags[0]);
+                }
+            } else if (use_fused_multi_agg) {
+                const bool has_vx = HasAnyValTransform(part_aggs);
+                if (fused_ma_has_vmm) {
+                    A4InsertInline64MultiAggVarcharKernel<<<igrid, kBlockThreads, 0, stream>>>(
+                        ctx.keys, part_aggs, d_part_rows, np, d_inline_keys.As<uint64_t>(),
+                        d_inline_rep.As<uint32_t>(), slot_soa, ht_cap, max_probe, ma_row_slots,
+                        &flags[0], inline_pair32 ? 1u : 0u);
+                } else if (inline_pair32) {
+                    if (has_vx) {
+                        A4InsertInline64MultiAggKernel<true, true>
+                            <<<igrid, kBlockThreads, 0, stream>>>(
+                                ctx.keys, part_aggs, d_part_rows, np, d_inline_keys.As<uint64_t>(),
+                                d_inline_rep.As<uint32_t>(), slot_soa, ht_cap, max_probe,
+                                ma_row_slots, &flags[0]);
+                    } else {
+                        A4InsertInline64MultiAggKernel<true, false>
+                            <<<igrid, kBlockThreads, 0, stream>>>(
+                                ctx.keys, part_aggs, d_part_rows, np, d_inline_keys.As<uint64_t>(),
+                                d_inline_rep.As<uint32_t>(), slot_soa, ht_cap, max_probe,
+                                ma_row_slots, &flags[0]);
+                    }
+                } else {
+                    if (has_vx) {
+                        A4InsertInline64MultiAggKernel<false, true>
+                            <<<igrid, kBlockThreads, 0, stream>>>(
+                                ctx.keys, part_aggs, d_part_rows, np, d_inline_keys.As<uint64_t>(),
+                                d_inline_rep.As<uint32_t>(), slot_soa, ht_cap, max_probe,
+                                ma_row_slots, &flags[0]);
+                    } else {
+                        A4InsertInline64MultiAggKernel<false, false>
+                            <<<igrid, kBlockThreads, 0, stream>>>(
+                                ctx.keys, part_aggs, d_part_rows, np, d_inline_keys.As<uint64_t>(),
+                                d_inline_rep.As<uint32_t>(), slot_soa, ht_cap, max_probe,
+                                ma_row_slots, &flags[0]);
+                    }
                 }
             } else if (inline_pair32) {
                 A4InsertInline64Kernel<true, false><<<igrid, kBlockThreads, 0, stream>>>(
@@ -1725,6 +2385,18 @@ int32_t ReduceOnePartitionDevice(
                     ctx.keys, nullptr, d_part_rows, np, d_entries.As<uint64_t>(),
                     d_k0.As<uint64_t>(), d_k1.As<uint64_t>(), d_slot_cnt.As<uint64_t>(),
                     ht_cap - 1ULL, max_probe, nullptr, &flags[0]);
+            } else if (use_fused_multi_agg) {
+                if (HasAnyValTransform(part_aggs)) {
+                    A4InsertInline128MultiAggKernel<true><<<igrid, kBlockThreads, 0, stream>>>(
+                        ctx.keys, part_aggs, d_part_rows, np, d_entries.As<uint64_t>(),
+                        d_k0.As<uint64_t>(), d_k1.As<uint64_t>(), slot_soa, ht_cap - 1ULL,
+                        max_probe, ma_row_slots, &flags[0]);
+                } else {
+                    A4InsertInline128MultiAggKernel<false><<<igrid, kBlockThreads, 0, stream>>>(
+                        ctx.keys, part_aggs, d_part_rows, np, d_entries.As<uint64_t>(),
+                        d_k0.As<uint64_t>(), d_k1.As<uint64_t>(), slot_soa, ht_cap - 1ULL,
+                        max_probe, ma_row_slots, &flags[0]);
+                }
             } else {
                 A4InsertInline128Kernel<false><<<igrid, kBlockThreads, 0, stream>>>(
                     ctx.keys, nullptr, d_part_rows, np, d_entries.As<uint64_t>(),
@@ -1768,6 +2440,7 @@ int32_t ReduceOnePartitionDevice(
             d_inline_keys.Reset();
             d_inline_rep.Reset();
             d_slot_cnt.Reset();
+            d_slot_soa_buf.Reset();
             ht_cap <<= 1u;
             if (ht_cap > max_ht) return TQEX_GAGG_ERR_OVERFLOW;
             continue;
@@ -1794,10 +2467,14 @@ int32_t ReduceOnePartitionDevice(
         return TQEX_GAGG_ERR_DEVICE_ALLOC;
     }
 
+    DeviceBuf d_slot_gid;
+    StreamSyncGuard part_guard;
+    const bool eager_free = (tracker.budget_bytes > 0ULL);
     auto *flags = d_flags.As<uint32_t>();
     if (HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 3u, stream))) {
         return TQEX_GAGG_ERR_KERNEL_LAUNCH;
     }
+    part_guard.Arm(stream);
     if (use_fused_cstar) {
         if (use_inline64) {
             A4CompactInline64WithCountKernel<<<std::max<uint32_t>(1u, GridBlocksFor(ht_cap)),
@@ -1811,15 +2488,74 @@ int32_t ReduceOnePartitionDevice(
                 d_entries.As<uint64_t>(), d_slot_cnt.As<uint64_t>(), ht_cap,
                 d_rep_rows.As<uint32_t>(), soa.ptrs[0].u64_a, &flags[1]);
         }
-        if (HipFail(hipGetLastError()) || !SyncStream(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        d_inline_keys.Reset();
-        d_inline_rep.Reset();
-        d_entries.Reset();
-        d_k0.Reset();
-        d_k1.Reset();
-        d_slot_cnt.Reset();
+        if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        if (eager_free) {
+            if (!SyncStream(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            part_guard.Disarm();
+            d_inline_keys.Reset();
+            d_inline_rep.Reset();
+            d_entries.Reset();
+            d_k0.Reset();
+            d_k1.Reset();
+            d_slot_cnt.Reset();
+        }
+    } else if (use_fused_multi_agg) {
+        if (ctx.has_any_distinct) {
+            const size_t slot_gid_count =
+                static_cast<size_t>(use_inline64 ? (ht_cap + 1ULL) : ht_cap);
+            if (!d_slot_gid.Alloc(slot_gid_count * sizeof(uint32_t), &tracker)) {
+                return TQEX_GAGG_ERR_DEVICE_ALLOC;
+            }
+        }
+        if (use_inline64) {
+            A4CompactInline64MultiAggKernel<<<std::max<uint32_t>(1u, GridBlocksFor(ht_cap)),
+                                              kBlockThreads, 0, stream>>>(
+                part_aggs, d_inline_keys.As<uint64_t>(), d_inline_rep.As<uint32_t>(), slot_soa,
+                ht_cap, ctx.has_any_distinct ? d_slot_gid.As<uint32_t>() : nullptr,
+                d_rep_rows.As<uint32_t>(), soa, &flags[1]);
+        } else {
+            A4CompactSlotsMultiAggKernel<<<std::max<uint32_t>(1u, GridBlocksFor(ht_cap)),
+                                           kBlockThreads, 0, stream>>>(
+                part_aggs, d_entries.As<uint64_t>(), slot_soa, ht_cap,
+                ctx.has_any_distinct ? d_slot_gid.As<uint32_t>() : nullptr,
+                d_rep_rows.As<uint32_t>(), soa, &flags[1]);
+        }
+        if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        if (eager_free) {
+            if (!SyncStream(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            part_guard.Disarm();
+            d_inline_keys.Reset();
+            d_inline_rep.Reset();
+            d_entries.Reset();
+            d_k0.Reset();
+            d_k1.Reset();
+            d_slot_soa_buf.Reset();
+        }
+        if (ctx.has_any_distinct) {
+            const uint32_t rgrid = std::max<uint32_t>(1u, GridBlocksFor(np));
+            MapSlotsToGidsKernel<<<rgrid, kBlockThreads, 0, stream>>>(
+                d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), np,
+                d_row_slots.As<uint32_t>());
+            if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            part_guard.Arm(stream);
+            if (eager_free) {
+                if (!SyncAndReset(stream, d_slot_gid)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                part_guard.Disarm();
+            }
+            for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+                if (ctx.aggs.aggs[a].agg_op != TQEX_GAGG_OP_COUNT_DISTINCT) continue;
+                const int32_t drc = ComputeCountDistinctForGroups(
+                    stream, h_meta, ctx.aggs.aggs[a], nullptr, d_part_rows,
+                    d_row_slots.As<uint32_t>(), np, part_groups, soa.ptrs[a].u64_a, tracker);
+                if (drc != TQEX_GAGG_OK) return drc;
+            }
+            if (eager_free) {
+                if (!SyncStream(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                part_guard.Disarm();
+                d_row_slots.Reset();
+            }
+        }
     } else {
-        DeviceBuf d_slot_gid;
         const size_t slot_gid_count = static_cast<size_t>(use_inline64 ? (ht_cap + 1ULL) : ht_cap);
         if (!d_slot_gid.Alloc(slot_gid_count * sizeof(uint32_t), &tracker)) {
             return TQEX_GAGG_ERR_DEVICE_ALLOC;
@@ -1829,22 +2565,26 @@ int32_t ReduceOnePartitionDevice(
                                            kBlockThreads, 0, stream>>>(
                 d_inline_keys.As<uint64_t>(), d_inline_rep.As<uint32_t>(), ht_cap,
                 d_slot_gid.As<uint32_t>(), d_rep_rows.As<uint32_t>(), &flags[1]);
-            if (HipFail(hipGetLastError()) || !SyncStream(stream)) {
-                return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            if (eager_free) {
+                if (!SyncStream(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                part_guard.Disarm();
+                d_inline_keys.Reset();
+                d_inline_rep.Reset();
             }
-            d_inline_keys.Reset();
-            d_inline_rep.Reset();
         } else {
             A4CompactSlotsKernel<<<std::max<uint32_t>(1u, GridBlocksFor(ht_cap)), kBlockThreads, 0,
                                    stream>>>(d_entries.As<uint64_t>(), ht_cap,
                                              d_slot_gid.As<uint32_t>(), d_rep_rows.As<uint32_t>(),
                                              &flags[1]);
-            if (HipFail(hipGetLastError()) || !SyncStream(stream)) {
-                return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            if (eager_free) {
+                if (!SyncStream(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                part_guard.Disarm();
+                d_entries.Reset();
+                d_k0.Reset();
+                d_k1.Reset();
             }
-            d_entries.Reset();
-            d_k0.Reset();
-            d_k1.Reset();
         }
 
         const uint32_t rgrid = std::max<uint32_t>(1u, GridBlocksFor(np));
@@ -1854,6 +2594,7 @@ int32_t ReduceOnePartitionDevice(
                 ctx.aggs, d_part_rows, d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), np,
                 part_groups, soa);
             if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            part_guard.Arm(stream);
         }
 
         if (ctx.has_any_var) {
@@ -1861,6 +2602,7 @@ int32_t ReduceOnePartitionDevice(
                 ctx.aggs, d_part_rows, d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), np,
                 soa);
             if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            part_guard.Arm(stream);
         }
 
         if (ctx.has_any_distinct) {
@@ -1868,8 +2610,11 @@ int32_t ReduceOnePartitionDevice(
             MapSlotsToGidsKernel<<<rgrid, kBlockThreads, 0, stream>>>(
                 d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), np,
                 d_row_slots.As<uint32_t>());
-            if (HipFail(hipGetLastError()) || !SyncAndReset(stream, d_slot_gid)) {
-                return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            part_guard.Arm(stream);
+            if (eager_free) {
+                if (!SyncAndReset(stream, d_slot_gid)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                part_guard.Disarm();
             }
             for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
                 if (ctx.aggs.aggs[a].agg_op != TQEX_GAGG_OP_COUNT_DISTINCT) continue;
@@ -1878,10 +2623,14 @@ int32_t ReduceOnePartitionDevice(
                     d_row_slots.As<uint32_t>(), np, part_groups, soa.ptrs[a].u64_a, tracker);
                 if (drc != TQEX_GAGG_OK) return drc;
             }
+            if (eager_free) {
+                if (!SyncStream(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                part_guard.Disarm();
+                d_row_slots.Reset();
+            }
+        } else if (eager_free) {
             if (!SyncStream(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-            d_row_slots.Reset();
-        } else {
-            if (!SyncStream(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            part_guard.Disarm();
             d_slot_gid.Reset();
             d_row_slots.Reset();
         }
@@ -1894,6 +2643,7 @@ int32_t ReduceOnePartitionDevice(
                                    hipMemcpyDeviceToDevice, stream))) {
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
+        part_guard.Arm(stream);
     } else if (h_all_rep_rows_or_null != nullptr) {
         const size_t prev_sz = h_all_rep_rows_or_null->size();
         h_all_rep_rows_or_null->resize(prev_sz + part_groups);
@@ -1902,6 +2652,7 @@ int32_t ReduceOnePartitionDevice(
                                    hipMemcpyDeviceToHost, stream))) {
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
+        part_guard.Arm(stream);
     }
     if (result->d_rep_row_ids_out != nullptr &&
         result->d_rep_row_ids_out != d_all_rep_rows_or_null) {
@@ -1910,8 +2661,12 @@ int32_t ReduceOnePartitionDevice(
                                    hipMemcpyDeviceToDevice, stream))) {
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
+        part_guard.Arm(stream);
     }
-    if (!SyncAndReset(stream, d_rep_rows)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    if (eager_free) {
+        if (!SyncAndReset(stream, d_rep_rows)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        part_guard.Disarm();
+    }
 
     // Write each aggregate's partition slice directly into result->out_agg_cols[a] at total_out_groups.
     DeviceBuf d_val_u8;
@@ -1921,6 +2676,7 @@ int32_t ReduceOnePartitionDevice(
     if (HipFail(hipMemsetAsync(&flags[2], 0, sizeof(uint32_t), stream))) {
         return TQEX_GAGG_ERR_KERNEL_LAUNCH;
     }
+    part_guard.Arm(stream);
     const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(part_groups));
     const uint64_t w_start = total_out_groups >> 6u;
     const uint64_t w_end = (total_out_groups + static_cast<uint64_t>(part_groups) - 1ULL) >> 6u;
@@ -1928,7 +2684,7 @@ int32_t ReduceOnePartitionDevice(
 
     for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
         const GaggAggDesc &ad = ctx.aggs.aggs[a];
-        if (IsMinMaxOp(ad.agg_op) && ad.val_col.dtype == TQEX_TCR_VARCHAR) {
+        if (IsVarcharMinMaxAgg(ad)) {
             if (d_varchar_best_ptrs[a] != nullptr) {
                 if (HipFail(hipMemcpyAsync(d_varchar_best_ptrs[a] + total_out_groups,
                                            soa.ptrs[a].row_id,
@@ -1977,6 +2733,7 @@ int32_t ReduceOnePartitionDevice(
         !SyncStream(stream)) {
         return TQEX_GAGG_ERR_KERNEL_LAUNCH;
     }
+    part_guard.Disarm();
     std::memcpy(&h_ovf, h_meta, sizeof(uint32_t));
     if (h_ovf != 0u) return TQEX_GAGG_ERR_OVERFLOW;
 
@@ -2094,7 +2851,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TqexGroupAggPlanDe
                                                    device_id);
     if (!sc || !sc.Ensure(4096u, 4096u, device_id)) return TQEX_GAGG_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    if (!fence.Wait(stream, ctx.caller_stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
 
     if (ctx.active_row_count == 0ULL) {
         return FinalizeEmptyResult(stream, ctx, TQEX_GAGG_VARIANT_A4_GLOBAL_HASH, result);
@@ -2118,10 +2875,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TqexGroupAggPlanDe
         !(use_inline128 && fused_ma_has_vmm);
 
     DeviceBuf d_row_slots;
-    DeviceBuf d_flags;
-    if (!d_flags.Alloc(sizeof(uint32_t) * 2u, &tracker)) {
-        return TQEX_GAGG_ERR_DEVICE_ALLOC;
-    }
+    auto *d_flags_ptr = reinterpret_cast<uint32_t *>(sc.d_base());
     const bool need_row_slots_init =
         (!use_fused_cstar && !use_fused_multi_agg) || (use_fused_multi_agg && ctx.has_any_distinct);
     if (need_row_slots_init) {
@@ -2171,7 +2925,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TqexGroupAggPlanDe
                 use_inline128 = false;
             } else if (tracker.budget_bytes > 0ULL) {
                 if (!tracker.CanReserve(need_128 + 65536u)) use_inline128 = false;
-            } else {
+            } else if (need_128 > (64ULL << 20)) {
                 size_t free_b = 0u;
                 size_t total_b = 0u;
                 if (!HipFail(hipMemGetInfo(&free_b, &total_b)) && free_b > 0u &&
@@ -2210,7 +2964,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TqexGroupAggPlanDe
                 if (!tracker.CanReserve(static_cast<uint64_t>(slot_soa_bytes) + 65536ULL)) {
                     ma_ok = false;
                 }
-            } else if (ma_ok) {
+            } else if (ma_ok && slot_soa_bytes > (64ULL << 20)) {
                 size_t free_b = 0u;
                 size_t total_b = 0u;
                 if (!HipFail(hipMemGetInfo(&free_b, &total_b)) && free_b > 0u &&
@@ -2247,7 +3001,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TqexGroupAggPlanDe
                 }
             }
         }
-        auto *flags = d_flags.As<uint32_t>();
+        auto *flags = d_flags_ptr;
         const uint64_t max_probe = (ht_cap >= max_ht) ? ht_cap : std::min<uint64_t>(ht_cap, 256ULL);
         const uint32_t igrid = std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(n)));
         if (use_fused_cstar) {
@@ -2261,26 +3015,45 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TqexGroupAggPlanDe
                                        static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
                 HipFail(hipMemsetAsync(d_inline_rep.As<uint32_t>() + ht_cap, 0xFF, sizeof(uint32_t),
                                        stream)) ||
-                HipFail(hipMemsetAsync(d_flags.ptr, 0, sizeof(uint32_t) * 2u, stream))) {
+                HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 2u, stream))) {
                 return TQEX_GAGG_ERR_KERNEL_LAUNCH;
             }
             if (use_fused_multi_agg) {
                 uint32_t *d_rs_ptr = ctx.has_any_distinct ? d_row_slots.As<uint32_t>() : nullptr;
+                const bool has_vx = HasAnyValTransform(ctx.aggs);
                 if (fused_ma_has_vmm) {
                     A4InsertInline64MultiAggVarcharKernel<<<igrid, kBlockThreads, 0, stream>>>(
                         ctx.keys, ctx.aggs, d_act_rows, n, d_inline_keys.As<uint64_t>(),
                         d_inline_rep.As<uint32_t>(), slot_soa, ht_cap, max_probe, d_rs_ptr,
                         &flags[0], inline_pair32 ? 1u : 0u);
                 } else if (inline_pair32) {
-                    A4InsertInline64MultiAggKernel<true><<<igrid, kBlockThreads, 0, stream>>>(
-                        ctx.keys, ctx.aggs, d_act_rows, n, d_inline_keys.As<uint64_t>(),
-                        d_inline_rep.As<uint32_t>(), slot_soa, ht_cap, max_probe, d_rs_ptr,
-                        &flags[0]);
+                    if (has_vx) {
+                        A4InsertInline64MultiAggKernel<true, true>
+                            <<<igrid, kBlockThreads, 0, stream>>>(
+                                ctx.keys, ctx.aggs, d_act_rows, n, d_inline_keys.As<uint64_t>(),
+                                d_inline_rep.As<uint32_t>(), slot_soa, ht_cap, max_probe, d_rs_ptr,
+                                &flags[0]);
+                    } else {
+                        A4InsertInline64MultiAggKernel<true, false>
+                            <<<igrid, kBlockThreads, 0, stream>>>(
+                                ctx.keys, ctx.aggs, d_act_rows, n, d_inline_keys.As<uint64_t>(),
+                                d_inline_rep.As<uint32_t>(), slot_soa, ht_cap, max_probe, d_rs_ptr,
+                                &flags[0]);
+                    }
                 } else {
-                    A4InsertInline64MultiAggKernel<false><<<igrid, kBlockThreads, 0, stream>>>(
-                        ctx.keys, ctx.aggs, d_act_rows, n, d_inline_keys.As<uint64_t>(),
-                        d_inline_rep.As<uint32_t>(), slot_soa, ht_cap, max_probe, d_rs_ptr,
-                        &flags[0]);
+                    if (has_vx) {
+                        A4InsertInline64MultiAggKernel<false, true>
+                            <<<igrid, kBlockThreads, 0, stream>>>(
+                                ctx.keys, ctx.aggs, d_act_rows, n, d_inline_keys.As<uint64_t>(),
+                                d_inline_rep.As<uint32_t>(), slot_soa, ht_cap, max_probe, d_rs_ptr,
+                                &flags[0]);
+                    } else {
+                        A4InsertInline64MultiAggKernel<false, false>
+                            <<<igrid, kBlockThreads, 0, stream>>>(
+                                ctx.keys, ctx.aggs, d_act_rows, n, d_inline_keys.As<uint64_t>(),
+                                d_inline_rep.As<uint32_t>(), slot_soa, ht_cap, max_probe, d_rs_ptr,
+                                &flags[0]);
+                    }
                 }
             } else if (use_fused_cstar) {
                 if (inline_pair32) {
@@ -2311,14 +3084,23 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TqexGroupAggPlanDe
         } else if (use_inline128) {
             if (HipFail(hipMemsetAsync(d_entries.ptr, 0xFF,
                                        static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
-                HipFail(hipMemsetAsync(d_flags.ptr, 0, sizeof(uint32_t) * 2u, stream))) {
+                HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 2u, stream))) {
                 return TQEX_GAGG_ERR_KERNEL_LAUNCH;
             }
             if (use_fused_multi_agg) {
-                A4InsertInline128MultiAggKernel<<<igrid, kBlockThreads, 0, stream>>>(
-                    ctx.keys, ctx.aggs, d_act_rows, n, d_entries.As<uint64_t>(),
-                    d_k0.As<uint64_t>(), d_k1.As<uint64_t>(), slot_soa, ht_cap - 1ULL, max_probe,
-                    ctx.has_any_distinct ? d_row_slots.As<uint32_t>() : nullptr, &flags[0]);
+                if (HasAnyValTransform(ctx.aggs)) {
+                    A4InsertInline128MultiAggKernel<true><<<igrid, kBlockThreads, 0, stream>>>(
+                        ctx.keys, ctx.aggs, d_act_rows, n, d_entries.As<uint64_t>(),
+                        d_k0.As<uint64_t>(), d_k1.As<uint64_t>(), slot_soa, ht_cap - 1ULL,
+                        max_probe, ctx.has_any_distinct ? d_row_slots.As<uint32_t>() : nullptr,
+                        &flags[0]);
+                } else {
+                    A4InsertInline128MultiAggKernel<false><<<igrid, kBlockThreads, 0, stream>>>(
+                        ctx.keys, ctx.aggs, d_act_rows, n, d_entries.As<uint64_t>(),
+                        d_k0.As<uint64_t>(), d_k1.As<uint64_t>(), slot_soa, ht_cap - 1ULL,
+                        max_probe, ctx.has_any_distinct ? d_row_slots.As<uint32_t>() : nullptr,
+                        &flags[0]);
+                }
             } else if (use_fused_cstar) {
                 A4InsertInline128Kernel<true><<<igrid, kBlockThreads, 0, stream>>>(
                     ctx.keys, ctx.aggs.global_filter, d_act_rows, n, d_entries.As<uint64_t>(),
@@ -2336,7 +3118,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TqexGroupAggPlanDe
         } else {
             if (HipFail(hipMemsetAsync(d_entries.ptr, 0xFF,
                                        static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
-                HipFail(hipMemsetAsync(d_flags.ptr, 0, sizeof(uint32_t) * 2u, stream))) {
+                HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 2u, stream))) {
                 return TQEX_GAGG_ERR_KERNEL_LAUNCH;
             }
             if (use_fused_cstar) {
@@ -2360,6 +3142,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TqexGroupAggPlanDe
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
         std::memcpy(h_f, sc.h_meta(), sizeof(h_f));
+        ctx.pending_default_stream_work = false;
         if (h_f[0] != 0u) {
             d_entries.Reset();
             d_k0.Reset();
@@ -2402,7 +3185,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TqexGroupAggPlanDe
 
     DeviceBuf d_slot_gid;
     StreamSyncGuard stream_guard;
-    auto *flags = d_flags.As<uint32_t>();
+    auto *flags = d_flags_ptr;
     if (HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 2u, stream))) {
         return TQEX_GAGG_ERR_KERNEL_LAUNCH;
     }
@@ -2574,6 +3357,315 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TqexGroupAggPlanDe
     return TQEX_GAGG_OK;
 }
 
+int32_t RunA4GlobalHashFused(const GaggResolvedContext &ctx, const TqexGroupAggPlanDesc *plan,
+                             TqexGroupAggResultDesc *result, int32_t device_id,
+                             ScratchBudgetTracker &tracker) {
+    if (!ctx.has_inline_filter && !ctx.has_inline_key_expr && !ctx.has_inline_agg_expr) {
+        return RunA4GlobalHash(ctx, plan, result, device_id, tracker);
+    }
+    if (ctx.keys.num_keys == 0u || ctx.keys.num_keys > 2u ||
+        ctx.aggs.num_aggs == 0u || ctx.aggs.num_aggs > kFusedMultiAggMaxAggrs ||
+        ctx.has_any_var) {
+        return TQEX_GAGG_ERR_UNSUPPORTED;
+    }
+    for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+        const GaggAggDesc &ad = ctx.aggs.aggs[a];
+        const bool is_inline_agg = ((ctx.inline_exprs.inline_agg_mask & (1u << a)) != 0u);
+        if (ad.has_filter != 0u) return TQEX_GAGG_ERR_UNSUPPORTED;
+        if (ad.agg_op == TQEX_GAGG_OP_COUNT_DISTINCT) {
+            if (is_inline_agg) return TQEX_GAGG_ERR_UNSUPPORTED;
+            continue;
+        }
+        if (IsVarOrStdOp(ad.agg_op)) return TQEX_GAGG_ERR_UNSUPPORTED;
+        if (ad.agg_op == TQEX_GAGG_OP_COUNT && !is_inline_agg && ad.val_col.is_flex_varchar != 0u &&
+            ad.val_transform == TQEX_GAGG_VAL_IDENTITY) {
+            return TQEX_GAGG_ERR_UNSUPPORTED;
+        }
+        if (IsMinMaxOp(ad.agg_op) && !is_inline_agg && IsRowIdMinMaxCol(ad.val_col)) {
+            return TQEX_GAGG_ERR_UNSUPPORTED;
+        }
+    }
+
+    auto key_is_fixed64_ok = [&](uint32_t k) -> bool {
+        if ((ctx.inline_exprs.inline_key_mask & (1u << k)) != 0u) {
+            return IsFixed64EncodableDType(
+                static_cast<int32_t>(ctx.inline_exprs.key_progs[k].output_dtype));
+        }
+        return ctx.keys.cols[k].is_flex_varchar == 0u &&
+               IsFixed64EncodableDType(ctx.keys.cols[k].dtype);
+    };
+    for (uint32_t k = 0u; k < ctx.keys.num_keys; ++k) {
+        if (!key_is_fixed64_ok(k)) return TQEX_GAGG_ERR_UNSUPPORTED;
+    }
+
+    bool inline_pair32 = false;
+    bool use_inline64 = false;
+    bool allow_null_key = false;
+    if (ctx.keys.num_keys == 1u) {
+        use_inline64 = true;
+        allow_null_key = ((ctx.inline_exprs.inline_key_mask & 1u) != 0u) ||
+                         (ctx.keys.cols[0].has_nulls != 0u);
+    } else if (ctx.inline_exprs.inline_key_mask == 0u &&
+               CanUseInlineFixed64Key(ctx.keys, inline_pair32) && inline_pair32) {
+        use_inline64 = true;
+        allow_null_key = false;
+    }
+    const bool use_inline128 = !use_inline64 && (ctx.keys.num_keys == 2u);
+    if (!use_inline64 && !use_inline128) return TQEX_GAGG_ERR_UNSUPPORTED;
+
+    DefaultStreamFence fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 4096u,
+                                                   device_id);
+    if (!sc || !sc.Ensure(4096u, 4096u, device_id)) return TQEX_GAGG_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream, ctx.caller_stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+
+    if (ctx.active_row_count == 0ULL) {
+        ctx.pending_default_stream_work = false;
+        return FinalizeEmptyResult(stream, ctx, TQEX_GAGG_VARIANT_A4_GLOBAL_HASH, result);
+    }
+
+    const uint64_t n = ctx.active_row_count;
+    const uint32_t *d_act_rows = ctx.d_active_rows;
+    const uint64_t est_ndv =
+        (plan->ndv_hint > 0ULL) ? std::min<uint64_t>(plan->ndv_hint, n)
+                                : std::min<uint64_t>(n, 65536ULL);
+    uint64_t ht_cap = NextPow2(std::max<uint64_t>(64ULL, est_ndv * 2ULL));
+    if (ht_cap > kFusedMultiAggMaxCap) return TQEX_GAGG_ERR_UNSUPPORTED;
+
+    auto *d_flags_ptr = reinterpret_cast<uint32_t *>(sc.d_base());
+    DeviceBuf d_row_slots;
+    if (ctx.has_any_distinct) {
+        if (!d_row_slots.Alloc(static_cast<size_t>(n) * sizeof(uint32_t), &tracker)) {
+            return TQEX_GAGG_ERR_DEVICE_ALLOC;
+        }
+    }
+
+    const uint32_t extra_slots = allow_null_key ? 2u : 1u;
+    const bool has_filt = ctx.has_inline_filter;
+    const bool has_ekey_or_eagg = (ctx.has_inline_key_expr || ctx.has_inline_agg_expr);
+
+    DeviceBuf d_entries;
+    DeviceBuf d_k0;
+    DeviceBuf d_k1;
+    DeviceBuf d_inline_keys;
+    DeviceBuf d_inline_rep;
+    DeviceBuf d_slot_soa_buf;
+    AggSoaSet slot_soa{};
+    uint32_t out_groups = 0u;
+
+    if (ctx.d_inline_exprs == nullptr) return TQEX_GAGG_ERR_UNSUPPORTED;
+    const GaggDeviceCol key0 = ctx.keys.cols[0];
+    const GaggDeviceCol key1 = (ctx.keys.num_keys >= 2u) ? ctx.keys.cols[1] : GaggDeviceCol{};
+
+    for (;;) {
+        if (ht_cap > kFusedMultiAggMaxCap) return TQEX_GAGG_ERR_UNSUPPORTED;
+        const uint64_t slot_soa_slots = use_inline64 ? (ht_cap + extra_slots) : ht_cap;
+        const size_t slot_soa_bytes = EstimateAggSoaBytes(ctx.aggs, slot_soa_slots,
+                                                          /*alloc_welford=*/false,
+                                                          /*skip_distinct=*/true);
+        if (static_cast<uint64_t>(slot_soa_bytes) > kFusedMultiAggMaxSoaBytes) {
+            return TQEX_GAGG_ERR_UNSUPPORTED;
+        }
+        if (tracker.budget_bytes > 0ULL &&
+            !tracker.CanReserve(static_cast<uint64_t>(slot_soa_bytes) + 65536ULL)) {
+            return TQEX_GAGG_ERR_UNSUPPORTED;
+        }
+
+        if (use_inline64) {
+            if (!d_inline_keys.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker) ||
+                !d_inline_rep.Alloc(static_cast<size_t>(ht_cap + extra_slots) * sizeof(uint32_t),
+                                    &tracker)) {
+                return TQEX_GAGG_ERR_UNSUPPORTED;
+            }
+        } else {
+            if (!d_entries.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker) ||
+                !d_k0.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker) ||
+                !d_k1.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker)) {
+                return TQEX_GAGG_ERR_UNSUPPORTED;
+            }
+        }
+        if (!d_slot_soa_buf.Alloc(slot_soa_bytes, &tracker)) return TQEX_GAGG_ERR_UNSUPPORTED;
+        BumpAlloc sba(d_slot_soa_buf.As<uint8_t>(), d_slot_soa_buf.bytes);
+        if (!AllocAndInitAggSoa(ctx.aggs, slot_soa_slots, sba, stream, slot_soa,
+                                /*alloc_welford=*/false, /*skip_distinct=*/true)) {
+            return TQEX_GAGG_ERR_UNSUPPORTED;
+        }
+
+        auto *flags = d_flags_ptr;
+        const uint64_t max_probe = std::min<uint64_t>(ht_cap, 256ULL);
+        const uint32_t igrid =
+            std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(n)));
+        uint32_t *d_rs_ptr = ctx.has_any_distinct ? d_row_slots.As<uint32_t>() : nullptr;
+
+        if (use_inline64) {
+            if (HipFail(hipMemsetAsync(d_inline_keys.ptr, 0xFF,
+                                       static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
+                HipFail(hipMemsetAsync(d_inline_rep.As<uint32_t>() + ht_cap, 0xFF,
+                                       static_cast<size_t>(extra_slots) * sizeof(uint32_t),
+                                       stream)) ||
+                HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 3u, stream))) {
+                return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            }
+            const uint8_t p32 = inline_pair32 ? 1u : 0u;
+            const uint8_t anull = allow_null_key ? 1u : 0u;
+            if (has_filt && has_ekey_or_eagg) {
+                A4InsertInline64MultiAggFusedKernel<true, true><<<igrid, kBlockThreads, 0, stream>>>(
+                    key0, key1, ctx.aggs, ctx.d_inline_exprs, p32, anull, d_act_rows, n,
+                    d_inline_keys.As<uint64_t>(), d_inline_rep.As<uint32_t>(), slot_soa, ht_cap,
+                    max_probe, d_rs_ptr, &flags[0], &flags[2]);
+            } else if (has_filt) {
+                A4InsertInline64MultiAggFusedKernel<true, false><<<igrid, kBlockThreads, 0, stream>>>(
+                    key0, key1, ctx.aggs, ctx.d_inline_exprs, p32, anull, d_act_rows, n,
+                    d_inline_keys.As<uint64_t>(), d_inline_rep.As<uint32_t>(), slot_soa, ht_cap,
+                    max_probe, d_rs_ptr, &flags[0], &flags[2]);
+            } else {
+                A4InsertInline64MultiAggFusedKernel<false, true><<<igrid, kBlockThreads, 0, stream>>>(
+                    key0, key1, ctx.aggs, ctx.d_inline_exprs, p32, anull, d_act_rows, n,
+                    d_inline_keys.As<uint64_t>(), d_inline_rep.As<uint32_t>(), slot_soa, ht_cap,
+                    max_probe, d_rs_ptr, &flags[0], &flags[2]);
+            }
+            A4CountOccupiedInline64ExtraKernel<<<std::max<uint32_t>(1u, GridBlocksFor(ht_cap)),
+                                                 kBlockThreads, 0, stream>>>(
+                d_inline_keys.As<uint64_t>(), d_inline_rep.As<uint32_t>(), ht_cap, extra_slots,
+                &flags[1]);
+        } else {
+            if (HipFail(hipMemsetAsync(d_entries.ptr, 0xFF,
+                                       static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
+                HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 3u, stream))) {
+                return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            }
+            if (has_filt && has_ekey_or_eagg) {
+                A4InsertInline128MultiAggFusedKernel<true, true>
+                    <<<igrid, kBlockThreads, 0, stream>>>(
+                        key0, key1, ctx.aggs, ctx.d_inline_exprs, d_act_rows, n,
+                        d_entries.As<uint64_t>(), d_k0.As<uint64_t>(), d_k1.As<uint64_t>(),
+                        slot_soa, ht_cap - 1ULL, max_probe, d_rs_ptr, &flags[0], &flags[2]);
+            } else if (has_filt) {
+                A4InsertInline128MultiAggFusedKernel<true, false>
+                    <<<igrid, kBlockThreads, 0, stream>>>(
+                        key0, key1, ctx.aggs, ctx.d_inline_exprs, d_act_rows, n,
+                        d_entries.As<uint64_t>(), d_k0.As<uint64_t>(), d_k1.As<uint64_t>(),
+                        slot_soa, ht_cap - 1ULL, max_probe, d_rs_ptr, &flags[0], &flags[2]);
+            } else {
+                A4InsertInline128MultiAggFusedKernel<false, true>
+                    <<<igrid, kBlockThreads, 0, stream>>>(
+                        key0, key1, ctx.aggs, ctx.d_inline_exprs, d_act_rows, n,
+                        d_entries.As<uint64_t>(), d_k0.As<uint64_t>(), d_k1.As<uint64_t>(),
+                        slot_soa, ht_cap - 1ULL, max_probe, d_rs_ptr, &flags[0], &flags[2]);
+            }
+            A4CountOccupiedSlotsKernel<<<std::max<uint32_t>(1u, GridBlocksFor(ht_cap)),
+                                         kBlockThreads, 0, stream>>>(
+                d_entries.As<uint64_t>(), ht_cap, &flags[1]);
+        }
+
+        uint32_t h_f[3] = {0u, 0u, 0u};
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(sc.h_meta(), flags, sizeof(uint32_t) * 3u, hipMemcpyDeviceToHost,
+                                   stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        }
+        std::memcpy(h_f, sc.h_meta(), sizeof(h_f));
+        ctx.pending_default_stream_work = false;
+        if (h_f[2] != 0u) {
+            if (ctx.d_external_overflow_flag != nullptr) {
+                const uint32_t one = 1u;
+                (void)StageH2DAsync(ctx.d_external_overflow_flag, &one, sizeof(uint32_t), stream);
+            }
+            return TQEX_GAGG_ERR_OVERFLOW;
+        }
+        if (h_f[0] != 0u) {
+            d_entries.Reset();
+            d_k0.Reset();
+            d_k1.Reset();
+            d_inline_keys.Reset();
+            d_inline_rep.Reset();
+            d_slot_soa_buf.Reset();
+            const uint64_t grow_shift =
+                (ht_cap * 4ULL <= kFusedMultiAggMaxCap && ht_cap < n) ? 2u : 1u;
+            ht_cap <<= grow_shift;
+            continue;
+        }
+        out_groups = h_f[1];
+        break;
+    }
+
+    if (out_groups == 0u) {
+        return FinalizeEmptyResult(stream, ctx, TQEX_GAGG_VARIANT_A4_GLOBAL_HASH, result);
+    }
+    if (static_cast<uint64_t>(out_groups) > result->capacity_groups) {
+        result->out_num_groups = out_groups;
+        return TQEX_GAGG_ERR_BUFFER_TOO_SMALL;
+    }
+
+    DeviceBuf d_rep_rows;
+    if (!d_rep_rows.Alloc(static_cast<size_t>(out_groups) * sizeof(uint32_t), &tracker)) {
+        return TQEX_GAGG_ERR_DEVICE_ALLOC;
+    }
+    const size_t soa_bytes = EstimateAggSoaBytes(ctx.aggs, out_groups, /*alloc_welford=*/false);
+    DeviceBuf d_soa_buf;
+    if (!d_soa_buf.Alloc(soa_bytes, &tracker)) return TQEX_GAGG_ERR_DEVICE_ALLOC;
+    BumpAlloc ba(d_soa_buf.As<uint8_t>(), d_soa_buf.bytes);
+    AggSoaSet soa{};
+    if (!AllocAndInitAggSoa(ctx.aggs, out_groups, ba, stream, soa, /*alloc_welford=*/false)) {
+        return TQEX_GAGG_ERR_DEVICE_ALLOC;
+    }
+
+    DeviceBuf d_slot_gid;
+    StreamSyncGuard stream_guard;
+    auto *flags = d_flags_ptr;
+    if (HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 3u, stream))) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    stream_guard.Arm(stream);
+
+    if (ctx.has_any_distinct) {
+        const size_t slot_gid_count =
+            static_cast<size_t>(use_inline64 ? (ht_cap + extra_slots) : ht_cap);
+        if (!d_slot_gid.Alloc(slot_gid_count * sizeof(uint32_t), &tracker)) {
+            return TQEX_GAGG_ERR_DEVICE_ALLOC;
+        }
+    }
+    uint32_t *d_sg_ptr = ctx.has_any_distinct ? d_slot_gid.As<uint32_t>() : nullptr;
+    if (use_inline64) {
+        A4CompactInline64MultiAggExtraKernel<<<std::max<uint32_t>(1u, GridBlocksFor(ht_cap)),
+                                               kBlockThreads, 0, stream>>>(
+            ctx.aggs, d_inline_keys.As<uint64_t>(), d_inline_rep.As<uint32_t>(), slot_soa, ht_cap,
+            extra_slots, d_sg_ptr, d_rep_rows.As<uint32_t>(), soa, &flags[1]);
+    } else {
+        A4CompactSlotsMultiAggKernel<<<std::max<uint32_t>(1u, GridBlocksFor(ht_cap)),
+                                       kBlockThreads, 0, stream>>>(
+            ctx.aggs, d_entries.As<uint64_t>(), slot_soa, ht_cap, d_sg_ptr,
+            d_rep_rows.As<uint32_t>(), soa, &flags[1]);
+    }
+    if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+
+    if (ctx.has_any_distinct) {
+        const uint32_t rgrid = std::max<uint32_t>(1u, GridBlocksFor(n));
+        MapSlotsToGidsKernel<<<rgrid, kBlockThreads, 0, stream>>>(
+            d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), n, d_row_slots.As<uint32_t>());
+        if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+            if (ctx.aggs.aggs[a].agg_op != TQEX_GAGG_OP_COUNT_DISTINCT) continue;
+            const int32_t drc = ComputeCountDistinctForGroups(
+                stream, sc.h_meta(), ctx.aggs.aggs[a], nullptr, d_act_rows,
+                d_row_slots.As<uint32_t>(), n, out_groups, soa.ptrs[a].u64_a, tracker);
+            if (drc != TQEX_GAGG_OK) return drc;
+        }
+    }
+
+    const int32_t mrc = MaterializeFinalOutputs(stream, sc.h_meta(), ctx, out_groups,
+                                                d_rep_rows.As<uint32_t>(), soa, nullptr,
+                                                /*use_welford_soa=*/false, result, tracker);
+    if (mrc != TQEX_GAGG_OK) return mrc;
+    stream_guard.Disarm();
+    result->executed_variant = TQEX_GAGG_VARIANT_A4_GLOBAL_HASH;
+    result->spill_triggered = 0u;
+    result->partitions_processed = 0u;
+    return TQEX_GAGG_OK;
+}
+
 // ---------------------------------------------------------------------------
 // A2 -> A4 Zero-Rescan Mid-Scan Spill Merger
 // ---------------------------------------------------------------------------
@@ -2633,7 +3725,9 @@ int32_t RunA4FromSpill(const GaggResolvedContext &ctx, const TqexGroupAggPlanDes
             }
         }
     }
-    if (!SyncAndReset(stream, d_unclaimed_rows)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    if (tracker.budget_bytes > 0ULL) {
+        if (!SyncAndReset(stream, d_unclaimed_rows)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
 
     const uint64_t total_probes = handoff.num_flushed + num_rem;
     if (total_probes == 0ULL) {
@@ -2891,31 +3985,18 @@ int32_t RunA4FromSpill(const GaggResolvedContext &ctx, const TqexGroupAggPlanDes
 int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TqexGroupAggPlanDesc *plan,
                               TqexGroupAggResultDesc *result, int32_t device_id,
                               ScratchBudgetTracker &tracker) {
-    (void)device_id;
-    hipStream_t stream = nullptr;
-    if (HipFail(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking))) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    struct StreamGuard {
-        hipStream_t s;
-        ~StreamGuard() {
-            if (s) {
-                (void)hipStreamSynchronize(s);
-                (void)hipStreamDestroy(s);
-            }
-        }
-    } sg{stream};
-
     DefaultStreamFence fence;
-    if (!fence.Wait(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 4096u,
+                                                   device_id);
+    if (!sc || !sc.Ensure(4096u, 8192u, device_id)) return TQEX_GAGG_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream, ctx.caller_stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
 
     if (ctx.active_row_count == 0ULL) {
         return FinalizeEmptyResult(stream, ctx, TQEX_GAGG_VARIANT_A5_RADIX_PARTITIONED, result);
     }
 
-    PinnedHostBuf h_meta_buf;
-    if (!h_meta_buf.Alloc(4096u)) return TQEX_GAGG_ERR_DEVICE_ALLOC;
-    uint8_t *h_meta = h_meta_buf.As<uint8_t>();
+    uint8_t *h_meta = sc.h_meta();
 
     const uint64_t n = ctx.active_row_count;
     const uint32_t *d_act_rows = ctx.d_active_rows;
@@ -2979,13 +4060,15 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TqexGroupAgg
             d_row_part.ptr ? d_row_part.As<uint16_t>() : nullptr, d_counts.As<uint32_t>());
         A5SmallExclusiveSumKernel<<<1u, 1u, 0, stream>>>(
             d_counts.As<uint32_t>(), num_parts, d_offsets.As<uint32_t>(), d_cursors.As<uint32_t>());
+        const size_t part_off_bytes = static_cast<size_t>(num_parts + 1u) * sizeof(uint32_t);
         if (HipFail(hipGetLastError()) ||
-            HipFail(hipMemcpyAsync(h_part_offsets.data(), d_offsets.ptr,
-                                   static_cast<size_t>(num_parts + 1u) * sizeof(uint32_t),
+            HipFail(hipMemcpyAsync(h_meta, d_offsets.ptr, part_off_bytes,
                                    hipMemcpyDeviceToHost, stream)) ||
             !SyncStream(stream)) {
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
+        std::memcpy(h_part_offsets.data(), h_meta, part_off_bytes);
+        ctx.pending_default_stream_work = false;
 
         const uint32_t total_passing = h_part_offsets[num_parts];
         if (total_passing == 0u) {
@@ -3024,7 +4107,7 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TqexGroupAgg
         const uint64_t cap_words = NumBitmaskWords(result->capacity_groups);
         for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
             const GaggAggDesc &ad = ctx.aggs.aggs[a];
-            if (IsMinMaxOp(ad.agg_op) && ad.val_col.dtype == TQEX_TCR_VARCHAR) continue;
+            if (IsVarcharMinMaxAgg(ad)) continue;
             if (result->out_agg_cols[a].valid_bits != nullptr && cap_words > 0ULL) {
                 if (HipFail(hipMemsetAsync(result->out_agg_cols[a].valid_bits, 0,
                                            static_cast<size_t>(cap_words) * sizeof(uint64_t),
@@ -3051,8 +4134,7 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TqexGroupAgg
         std::vector<uint32_t *> d_vbest_ptrs(ctx.aggs.num_aggs, nullptr);
         std::vector<std::vector<uint32_t>> h_varchar_best(ctx.aggs.num_aggs);
         for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
-            if (!(IsMinMaxOp(ctx.aggs.aggs[a].agg_op) &&
-                  ctx.aggs.aggs[a].val_col.dtype == TQEX_TCR_VARCHAR)) {
+            if (!IsVarcharMinMaxAgg(ctx.aggs.aggs[a])) {
                 continue;
             }
             if (result->capacity_groups > 0ULL) {
@@ -3110,7 +4192,11 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TqexGroupAgg
             }
         }
 
-        if (!SyncAndReset(stream, d_all_part_rows)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        if (partitions_processed == 0u) {
+            if (!SyncAndReset(stream, d_all_part_rows)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        } else {
+            d_all_part_rows.Reset();
+        }
         if (total_out_groups == 0ULL) {
             return FinalizeEmptyResult(stream, ctx, TQEX_GAGG_VARIANT_A5_RADIX_PARTITIONED, result);
         }
@@ -3129,7 +4215,7 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TqexGroupAgg
         for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
             const GaggAggDesc &ad = ctx.aggs.aggs[a];
             TqexTcrColumnView *dst = &result->out_agg_cols[a];
-            if (IsMinMaxOp(ad.agg_op) && ad.val_col.dtype == TQEX_TCR_VARCHAR) {
+            if (IsVarcharMinMaxAgg(ad)) {
                 const int32_t vrc =
                     (d_vbest_ptrs[a] != nullptr)
                         ? GatherSingleColumnByRowIds(stream, h_meta, ad.val_col, d_vbest_ptrs[a],
@@ -3286,7 +4372,7 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TqexGroupAgg
     for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
         const GaggAggDesc &ad = ctx.aggs.aggs[a];
         TqexTcrColumnView *dst = &result->out_agg_cols[a];
-        if (IsMinMaxOp(ad.agg_op) && ad.val_col.dtype == TQEX_TCR_VARCHAR) {
+        if (IsVarcharMinMaxAgg(ad)) {
             const int32_t vrc =
                 A5StreamGatherVarchar(stream, ad.val_col, h_varchar_best[a], dst, tracker);
             if (vrc != TQEX_GAGG_OK) return vrc;

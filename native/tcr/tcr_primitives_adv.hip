@@ -110,17 +110,6 @@ inline tqex_arena_pool::ExecLane ChooseLane(size_t est_bytes) {
                : tqex_arena_pool::ExecLane::FAST;
 }
 
-inline tqex_arena_pool::ExecSlotLease AcquireSyncedSlot(tqex_arena_pool::ExecLane lane,
-                                                        int32_t device_id) {
-    auto sc = tqex_arena_pool::ArenaPool().Acquire(lane, 0u, device_id);
-    if (!sc) return sc;
-    if (hipStreamSynchronize(nullptr) != hipSuccess) {
-        (void)hipGetLastError();
-        sc.Release();
-    }
-    return sc;
-}
-
 inline int32_t SyncAndCheck(hipStream_t stream) {
     TQEX_TRY_HIP(hipGetLastError());
     TQEX_TRY_HIP(hipStreamSynchronize(stream));
@@ -825,6 +814,41 @@ __global__ void WhereDataKernel(const uint8_t *cond, const ElemT *lhs, const Ele
     TQEX_GRID_STRIDE(i, n) { dst[i] = (cond[i] != 0u) ? lhs[i] : rhs[i]; }
 }
 
+__global__ void WhereDataU8VecKernel(const uint8_t *__restrict__ cond,
+                                     const uint8_t *__restrict__ lhs,
+                                     const uint8_t *__restrict__ rhs, uint64_t n,
+                                     uint8_t *__restrict__ dst) {
+    const uint64_t n16 = n >> 4u;
+    const uint4 *c4 = reinterpret_cast<const uint4 *>(cond);
+    const uint4 *l4 = reinterpret_cast<const uint4 *>(lhs);
+    const uint4 *r4 = reinterpret_cast<const uint4 *>(rhs);
+    uint4 *d4 = reinterpret_cast<uint4 *>(dst);
+    auto sel4 = [](uint32_t c, uint32_t l, uint32_t r) -> uint32_t {
+        uint32_t m = 0u;
+        if (c & 0x000000FFu) m |= 0x000000FFu;
+        if (c & 0x0000FF00u) m |= 0x0000FF00u;
+        if (c & 0x00FF0000u) m |= 0x00FF0000u;
+        if (c & 0xFF000000u) m |= 0xFF000000u;
+        return (l & m) | (r & ~m);
+    };
+    TQEX_GRID_STRIDE(i, n16) {
+        const uint4 cv = c4[i];
+        const uint4 lv = l4[i];
+        const uint4 rv = r4[i];
+        uint4 out;
+        out.x = sel4(cv.x, lv.x, rv.x);
+        out.y = sel4(cv.y, lv.y, rv.y);
+        out.z = sel4(cv.z, lv.z, rv.z);
+        out.w = sel4(cv.w, lv.w, rv.w);
+        d4[i] = out;
+    }
+    const uint64_t tail_base = n16 << 4u;
+    for (uint64_t i = tail_base + static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < n; i += static_cast<uint64_t>(gridDim.x) * blockDim.x) {
+        dst[i] = (cond[i] != 0u) ? lhs[i] : rhs[i];
+    }
+}
+
 __global__ void WhereValidKernel(const uint8_t *cond, const uint64_t *lhs_v, const uint64_t *rhs_v,
                                  uint64_t n, uint64_t *dst_v, uint32_t *any_null_out) {
     const uint64_t nw = (n + 63ULL) >> 6u;
@@ -927,9 +951,11 @@ int32_t RunRleNonNullInt(const TqexTcrColumnView *keys_in, TqexTcrColumnView *un
     const auto *d_in = reinterpret_cast<const IntT *>(keys_in->data);
     auto *d_out = reinterpret_cast<IntT *>(unique_keys_out->data);
 
-    auto sc = AcquireSyncedSlot(tqex_arena_pool::ExecLane::FAST, device_id);
+    DefaultStreamFenceAdv fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 0u, device_id);
     if (!sc) return TQEX_TCR_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
 
     size_t temp_bytes = 0u;
     TQEX_TRY_HIP(tqex_tcr_prim::RunLengthEncode(nullptr, temp_bytes, d_in, d_out, d_run_lengths_out,
@@ -980,9 +1006,11 @@ int32_t RunReduceByKeyWithState(const TqexTcrColumnView *sorted_keys,
         return TQEX_TCR_ERR_OVERFLOW;
     }
 
-    auto sc = AcquireSyncedSlot(ChooseLane(est_bytes), device_id);
+    DefaultStreamFenceAdv fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(ChooseLane(est_bytes), 0u, device_id);
     if (!sc) return TQEX_TCR_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
 
     size_t temp_bytes = 0u;
     TQEX_TRY_HIP(tqex_tcr_prim::ReduceByKey(
@@ -1117,9 +1145,11 @@ int32_t tqex_tcr_rle_unique_v1(const TqexTcrColumnView *keys_in,
 
     size_t est_bytes = 0u;
     if (!AddAlignedRegion(est_bytes, n, sizeof(CanonicalKey64) * 2u)) return TQEX_TCR_ERR_OVERFLOW;
-    auto sc = AcquireSyncedSlot(ChooseLane(est_bytes), device_id);
+    DefaultStreamFenceAdv fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(ChooseLane(est_bytes), 0u, device_id);
     if (!sc) return TQEX_TCR_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
 
     size_t temp_bytes = 0u;
     TQEX_TRY_HIP(tqex_tcr_prim::RunLengthEncode(
@@ -1205,9 +1235,11 @@ int32_t tqex_tcr_binary_search_v1(const TqexTcrColumnView *sorted_haystack,
         return TQEX_TCR_ERR_INVALID_ARG;
     }
 
-    auto sc = AcquireSyncedSlot(tqex_arena_pool::ExecLane::FAST, device_id);
+    DefaultStreamFenceAdv fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 0u, device_id);
     if (!sc) return TQEX_TCR_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
 
     if (hay_n == 0u) {
         TQEX_TRY_HIP(hipMemsetAsync(d_out_positions, 0,
@@ -1259,9 +1291,11 @@ int32_t tqex_tcr_repeat_interleave_v1(const TqexTcrColumnView *src, const uint32
     const uint64_t src_n = src->row_count;
     size_t est_bytes = 0u;
     if (!AddAlignedRegion(est_bytes, src_n, sizeof(uint64_t) * 2u)) return TQEX_TCR_ERR_OVERFLOW;
-    auto sc = AcquireSyncedSlot(ChooseLane(est_bytes), device_id);
+    DefaultStreamFenceAdv fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(ChooseLane(est_bytes), 0u, device_id);
     if (!sc) return TQEX_TCR_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
 
     size_t temp_bytes = 0u;
     TQEX_TRY_HIP(tqex_tcr_prim::InclusiveSum(nullptr, temp_bytes,
@@ -1489,9 +1523,11 @@ int32_t tqex_tcr_histogram_scatter_v1(const uint32_t *d_bins,
         return TQEX_TCR_ERR_INVALID_ARG;
     }
 
-    auto sc = AcquireSyncedSlot(tqex_arena_pool::ExecLane::FAST, device_id);
+    DefaultStreamFenceAdv fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 0u, device_id);
     if (!sc) return TQEX_TCR_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
 
     const size_t elem_bytes = tqex_tcr::TcrDTypeByteWidth(static_cast<TqexTcrDType>(out_dtype));
     TQEX_TRY_HIP(
@@ -1569,20 +1605,37 @@ int32_t tqex_tcr_elementwise_where_v1(int32_t op_kind, const uint8_t *d_cond_or_
         if (n == 0u) { dst_out->row_count = 0u; dst_out->has_nulls = 0u; return TQEX_TCR_OK; }
         if (!d_cond_or_null || !lhs_or_null->data || !rhs_or_null->data || !dst_out->data)
             return TQEX_TCR_ERR_INVALID_ARG;
-        auto sc = AcquireSyncedSlot(tqex_arena_pool::ExecLane::FAST, device_id);
+        DefaultStreamFenceAdv fence;
+        auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 0u, device_id);
         if (!sc || !sc.Ensure(kMinScratchBytes, 64u, device_id)) return TQEX_TCR_ERR_DEVICE_ALLOC;
         hipStream_t stream = sc.stream();
-        const int32_t drc = DispatchByByteWidth(
-            tqex_tcr::TcrDTypeByteWidth(static_cast<TqexTcrDType>(dst_out->dtype)), [&](auto tag) {
+        if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+        const size_t elem_w = tqex_tcr::TcrDTypeByteWidth(static_cast<TqexTcrDType>(dst_out->dtype));
+        int32_t drc = TQEX_TCR_OK;
+        if (elem_w == 1u && n >= 64u &&
+            ((reinterpret_cast<uintptr_t>(d_cond_or_null) |
+              reinterpret_cast<uintptr_t>(lhs_or_null->data) |
+              reinterpret_cast<uintptr_t>(rhs_or_null->data) |
+              reinterpret_cast<uintptr_t>(dst_out->data)) & 15u) == 0u) {
+            WhereDataU8VecKernel<<<GridBlocks((n + 15ULL) >> 4u), kBlockThreads, 0, stream>>>(
+                d_cond_or_null, static_cast<const uint8_t *>(lhs_or_null->data),
+                static_cast<const uint8_t *>(rhs_or_null->data), n,
+                static_cast<uint8_t *>(dst_out->data));
+        } else {
+            drc = DispatchByByteWidth(elem_w, [&](auto tag) {
                 using ElemT = decltype(tag);
                 WhereDataKernel<ElemT><<<GridBlocks(n), kBlockThreads, 0, stream>>>(
                     d_cond_or_null, static_cast<const ElemT *>(lhs_or_null->data),
                     static_cast<const ElemT *>(rhs_or_null->data), n,
                     static_cast<ElemT *>(dst_out->data));
             });
+        }
         if (drc != TQEX_TCR_OK) return drc;
+        const bool where_has_valid =
+            (lhs_or_null->has_nulls != 0u && lhs_or_null->valid_bits != nullptr) ||
+            (rhs_or_null->has_nulls != 0u && rhs_or_null->valid_bits != nullptr);
         return FinalizeOptionalValid(
-            sc, lhs_or_null->valid_bits || rhs_or_null->valid_bits, dst_out, n,
+            sc, where_has_valid, dst_out, n,
             reinterpret_cast<uint32_t *>(sc.d_base()),
             [&](uint64_t words, uint32_t *flag, hipStream_t s) {
                 WhereValidKernel<<<GridBlocks(words), kBlockThreads, 0, s>>>(
@@ -1598,9 +1651,11 @@ int32_t tqex_tcr_elementwise_where_v1(int32_t op_kind, const uint8_t *d_cond_or_
         const uint64_t n = dst_out->row_count;
         if (n == 0u) { dst_out->has_nulls = 0u; return TQEX_TCR_OK; }
         if (!dst_out->data) return TQEX_TCR_ERR_INVALID_ARG;
-        auto sc = AcquireSyncedSlot(tqex_arena_pool::ExecLane::FAST, device_id);
+        DefaultStreamFenceAdv fence;
+        auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 0u, device_id);
         if (!sc) return TQEX_TCR_ERR_DEVICE_ALLOC;
         hipStream_t stream = sc.stream();
+        if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
         const uint64_t s0 = static_cast<uint64_t>(scalar_a), st = static_cast<uint64_t>(scalar_b);
         const uint32_t blocks = GridBlocks(n);
         if (dt == TQEX_TCR_I32)
@@ -1625,9 +1680,11 @@ int32_t tqex_tcr_elementwise_where_v1(int32_t op_kind, const uint8_t *d_cond_or_
         if (total == 0u) { dst_out->row_count = 0u; dst_out->has_nulls = 0u; return TQEX_TCR_OK; }
         if (!dst_out->data || (n1 > 0u && !lhs_or_null->data) || (n2 > 0u && !rhs_or_null->data))
             return TQEX_TCR_ERR_INVALID_ARG;
-        auto sc = AcquireSyncedSlot(tqex_arena_pool::ExecLane::FAST, device_id);
+        DefaultStreamFenceAdv fence;
+        auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 0u, device_id);
         if (!sc || !sc.Ensure(kMinScratchBytes, 64u, device_id)) return TQEX_TCR_ERR_DEVICE_ALLOC;
         hipStream_t stream = sc.stream();
+        if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
         const size_t eb = tqex_tcr::TcrDTypeByteWidth(static_cast<TqexTcrDType>(dst_out->dtype));
         if (n1 > 0u)
             TQEX_TRY_HIP(hipMemcpyAsync(dst_out->data, lhs_or_null->data, static_cast<size_t>(n1) * eb,
@@ -1651,9 +1708,11 @@ int32_t tqex_tcr_elementwise_where_v1(int32_t op_kind, const uint8_t *d_cond_or_
         const uint64_t n = dst_out->row_count;
         if (n == 0u) { dst_out->has_nulls = 0u; return TQEX_TCR_OK; }
         if (!dst_out->data) return TQEX_TCR_ERR_INVALID_ARG;
-        auto sc = AcquireSyncedSlot(tqex_arena_pool::ExecLane::FAST, device_id);
+        DefaultStreamFenceAdv fence;
+        auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 0u, device_id);
         if (!sc) return TQEX_TCR_ERR_DEVICE_ALLOC;
         hipStream_t stream = sc.stream();
+        if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
         const uint64_t raw64 =
             (dst_out->dtype == TQEX_TCR_BOOL) ? (scalar_a != 0 ? 1ULL : 0ULL) : static_cast<uint64_t>(scalar_a);
         const int32_t drc = DispatchByByteWidth(
@@ -1680,8 +1739,10 @@ int32_t tqex_tcr_elementwise_where_v1(int32_t op_kind, const uint8_t *d_cond_or_
         const uint64_t n = lhs_or_null->row_count;
         if (n == 0u) { dst_out->row_count = 0u; dst_out->has_nulls = 0u; return TQEX_TCR_OK; }
         if (!dst_out->valid_bits) return TQEX_TCR_ERR_INVALID_ARG;
-        auto sc = AcquireSyncedSlot(tqex_arena_pool::ExecLane::FAST, device_id);
+        DefaultStreamFenceAdv fence;
+        auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 0u, device_id);
         if (!sc || !sc.Ensure(kMinScratchBytes, 64u, device_id)) return TQEX_TCR_ERR_DEVICE_ALLOC;
+        if (!fence.Wait(sc.stream())) return TQEX_TCR_ERR_KERNEL_LAUNCH;
         const uint64_t *rhs_bits =
             (op_kind == TQEX_TCR_EW_VALIDITY_NOT || !rhs_or_null) ? nullptr : rhs_or_null->valid_bits;
         return FinalizeOptionalValid(

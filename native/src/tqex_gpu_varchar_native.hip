@@ -20,6 +20,24 @@
 
 namespace tqex_gpu_store_internal {
 
+void DrainAllIdleScratchPools(int device_id = 0);
+void TrimIdlePoolsIfStoreWouldEvict(size_t incoming_bytes);
+void EvictStoreForBudgetOutsideLock(size_t incoming_bytes);
+
+void *TzdbVarcharAsyncBegin(uint32_t max_wave_chunks, void *stream_opaque);
+uint32_t *TzdbVarcharAsyncErrDevPtr(void *session_opaque);
+void TzdbVarcharAsyncMarkSynced(void *session_opaque);
+void TzdbVarcharAsyncDestroy(void *session_opaque);
+int32_t TzdbVarcharAsyncEnqueueWave(void *session_opaque, int ring_slot,
+                                    const ::TzdbVarcharDecodeChunkDesc *chunks,
+                                    uint32_t num_chunks, const uint8_t *d_src_buf,
+                                    const uint8_t *h_src_buf, size_t src_total_bytes,
+                                    const uint8_t *seg_bw, const uint64_t *seg_packed_off,
+                                    uint8_t *d_bytes, size_t bytes_cap, uint32_t *d_dict_ends,
+                                    size_t dict_ends_cap, uint8_t *d_packed_base,
+                                    uint32_t *d_dict_weights, ::TzdbVarcharDecodedRgMeta *out_rg_meta,
+                                    bool weights_prezeroed, bool *out_did_sync);
+
 static_assert(tqex_tl::kVNativeEncLocalDict == TQEX_VNATIVE_SEG_LOCAL_DICT, "enc mismatch");
 static_assert(tqex_tl::kVNativeEncFsst == TQEX_VNATIVE_SEG_FSST, "enc mismatch");
 static_assert(tqex_tl::kVNativeEncUncompInblock == TQEX_VNATIVE_SEG_UNCOMPRESSED_INBLOCK,
@@ -2874,7 +2892,6 @@ struct NativeKeyAggCand {
 constexpr uint32_t kVNativeHavingSketchBits = 20u;
 constexpr uint32_t kVNativeHavingSketchSize = 1u << kVNativeHavingSketchBits; // 1M * 4B = 4 MiB L2
 constexpr uint32_t kVNativeHavingSketchMask = kVNativeHavingSketchSize - 1u;
-constexpr uint64_t kVNativeHostOvfHash = 0xFFFFFFFFFFFFFFFFULL;
 
 __device__ __forceinline__ uint32_t VNativeHavingBktDev(uint64_t h) {
     return static_cast<uint32_t>(h ^ (h >> 32u)) & kVNativeHavingSketchMask;
@@ -5818,16 +5835,11 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildVarcharNativeCompCol(
     col->vram_bytes = b_segs + b_packed + b_idx + b_bytes + b_weights + b_fcoffs + b_fclens +
                       b_fsyms + b_fslens + b_futf8 + b_fnl + b_valid;
 
-    // Pre-evict strictly with garbage destroyed outside Store().mu.
+    // Pre-evict strictly with idle pool trim and garbage destroyed outside Store().mu.
     {
         const size_t evict_need =
             col->vram_bytes + b_df_raw_bytes + b_df_raw_ends + b_df_tmp_syms + b_df_tmp_slens;
-        std::vector<std::shared_ptr<void>> garbage;
-        {
-            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(Store().mu);
-            Store().EvictForLocked(evict_need, garbage);
-        }
+        EvictStoreForBudgetOutsideLock(evict_need);
     }
 
     if (!StoreAllocWithEvict(&col->d_segs, b_segs) ||
@@ -6120,14 +6132,7 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildVarcharNativeCompCol(
         col->bytes_len = total_bytes;
         b_bytes = std::max<size_t>(16u, Align256(total_bytes));
         col->vram_bytes += b_bytes;
-        {
-            std::vector<std::shared_ptr<void>> garbage;
-            {
-                tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
-                std::lock_guard<std::mutex> lk(Store().mu);
-                Store().EvictForLocked(b_bytes, garbage);
-            }
-        }
+        EvictStoreForBudgetOutsideLock(b_bytes);
         if (!StoreAllocWithEvict(&col->d_bytes, b_bytes)) return nullptr;
 
         // Upload finalized segment descriptors (all segments now have final encoding + bytes_off/len).
@@ -6301,6 +6306,7 @@ int StoreUploadVarcharNativeComp(ColKey key, const TqexVarcharNativeSegInput *se
     entry->layout = COL_VARCHAR_NATIVE_COMP;
     entry->vram_bytes = col->vram_bytes;
     entry->vnative = std::move(col);
+    TrimIdlePoolsIfStoreWouldEvict(entry->vram_bytes);
     Store().Insert(key, std::move(entry), comp_segs);
     flight.MarkSuccess();
     return 0;
@@ -6419,15 +6425,7 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompCol(
     const size_t base_vram = b_segs + b_packed + b_idx + b_bytes + b_weights;
 
     const size_t initial_vram = base_vram;
-    {
-        std::vector<std::shared_ptr<void>> garbage;
-        {
-            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(Store().mu);
-            Store().EvictForLocked(initial_vram, garbage);
-        }
-        garbage.clear();
-    }
+    EvictStoreForBudgetOutsideLock(initial_vram);
 
     if (!StoreAllocWithEvict(&col->d_segs, b_segs) ||
         !StoreAllocWithEvict(&col->d_packed, b_packed) ||
@@ -6609,6 +6607,10 @@ std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompCol(
                 }
 
                 if (dec_rc == TQEX_CODEC_ERR_DEVICE) {
+                    if (attempt == 0) {
+                        DrainAllIdleScratchPools(0);
+                        continue;
+                    }
                     std::vector<std::shared_ptr<void>> garbage;
                     bool evicted = false;
                     {
@@ -6757,6 +6759,7 @@ int StoreUploadTzdbVarcharCol(ColKey key, const ::TzdbVarcharDecodeChunkDesc *ch
     entry->layout = COL_VARCHAR_NATIVE_COMP;
     entry->vram_bytes = col->vram_bytes;
     entry->vnative = std::move(col);
+    TrimIdlePoolsIfStoreWouldEvict(entry->vram_bytes);
     Store().Insert(key, std::move(entry), comp_segs);
     flight.MarkSuccess();
     return 0;
@@ -6766,6 +6769,130 @@ using TzdbVarcharWaveReadFn = int (*)(void *ctx, uint32_t rg_begin, uint32_t rg_
                                       uint8_t *dst_pinned_4k, size_t dst_cap,
                                       ::TzdbVarcharDecodeChunkDesc *wave_descs,
                                       size_t *out_bytes_written);
+
+// Immortal 4-slot pool of non-blocking copy streams & timing-disabled events so streaming
+// cold uploads overlap H2D DMA with GPU decode kernels without per-column stream/event churn.
+struct VNativeAsyncPipeSlot {
+    hipStream_t copy_stream = nullptr;
+    hipEvent_t h2d_done[2] = {nullptr, nullptr};
+    hipEvent_t compute_done[2] = {nullptr, nullptr};
+    bool ready = false;
+};
+
+struct VNativeAsyncPipePool {
+    static constexpr uint32_t kNumSlots = 4u;
+    std::mutex mu;
+    uint32_t busy_mask = 0u;
+    VNativeAsyncPipeSlot slots[kNumSlots]{};
+
+    static VNativeAsyncPipePool &Instance() {
+        static auto *inst = new VNativeAsyncPipePool();
+        return *inst;
+    }
+};
+
+struct VNativeAsyncPipeLease {
+    hipStream_t copy_stream = nullptr;
+    hipStream_t compute_stream = nullptr;
+    hipEvent_t h2d_done[2] = {nullptr, nullptr};
+    hipEvent_t compute_done[2] = {nullptr, nullptr};
+    int slot_idx = -1;
+    bool owned = false;
+    bool dirty = false;
+
+    bool Acquire(hipStream_t comp_stream) {
+        compute_stream = comp_stream;
+        auto &pool = VNativeAsyncPipePool::Instance();
+        int picked = -1;
+        {
+            std::lock_guard<std::mutex> lk(pool.mu);
+            for (uint32_t i = 0u; i < VNativeAsyncPipePool::kNumSlots; ++i) {
+                if ((pool.busy_mask & (1u << i)) == 0u) {
+                    pool.busy_mask |= (1u << i);
+                    picked = static_cast<int>(i);
+                    break;
+                }
+            }
+        }
+        if (picked >= 0) {
+            auto &sl = pool.slots[picked];
+            if (!sl.ready) {
+                if (hipStreamCreateWithFlags(&sl.copy_stream, hipStreamNonBlocking) != hipSuccess ||
+                    hipEventCreateWithFlags(&sl.h2d_done[0], hipEventDisableTiming) != hipSuccess ||
+                    hipEventCreateWithFlags(&sl.h2d_done[1], hipEventDisableTiming) != hipSuccess ||
+                    hipEventCreateWithFlags(&sl.compute_done[0], hipEventDisableTiming) != hipSuccess ||
+                    hipEventCreateWithFlags(&sl.compute_done[1], hipEventDisableTiming) != hipSuccess) {
+                    (void)hipGetLastError();
+                    if (sl.copy_stream) { (void)hipStreamDestroy(sl.copy_stream); sl.copy_stream = nullptr; }
+                    for (int k = 0; k < 2; ++k) {
+                        if (sl.h2d_done[k]) { (void)hipEventDestroy(sl.h2d_done[k]); sl.h2d_done[k] = nullptr; }
+                        if (sl.compute_done[k]) { (void)hipEventDestroy(sl.compute_done[k]); sl.compute_done[k] = nullptr; }
+                    }
+                    std::lock_guard<std::mutex> lk(pool.mu);
+                    pool.busy_mask &= ~(1u << static_cast<uint32_t>(picked));
+                    return false;
+                }
+                sl.ready = true;
+            }
+            slot_idx = picked;
+            copy_stream = sl.copy_stream;
+            h2d_done[0] = sl.h2d_done[0];
+            h2d_done[1] = sl.h2d_done[1];
+            compute_done[0] = sl.compute_done[0];
+            compute_done[1] = sl.compute_done[1];
+            return true;
+        }
+        owned = true;
+        if (hipStreamCreateWithFlags(&copy_stream, hipStreamNonBlocking) != hipSuccess ||
+            hipEventCreateWithFlags(&h2d_done[0], hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&h2d_done[1], hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&compute_done[0], hipEventDisableTiming) != hipSuccess ||
+            hipEventCreateWithFlags(&compute_done[1], hipEventDisableTiming) != hipSuccess) {
+            (void)hipGetLastError();
+            Release();
+            return false;
+        }
+        return true;
+    }
+
+    void MarkDirty() { dirty = true; }
+    void ClearDirty() { dirty = false; }
+
+    void Release() {
+        if (dirty) {
+            if (copy_stream) (void)hipStreamSynchronize(copy_stream);
+            if (compute_stream) (void)hipStreamSynchronize(compute_stream);
+            (void)hipGetLastError();
+            dirty = false;
+        }
+        if (owned) {
+            for (int k = 0; k < 2; ++k) {
+                if (h2d_done[k]) { (void)hipEventDestroy(h2d_done[k]); h2d_done[k] = nullptr; }
+                if (compute_done[k]) { (void)hipEventDestroy(compute_done[k]); compute_done[k] = nullptr; }
+            }
+            if (copy_stream) { (void)hipStreamDestroy(copy_stream); copy_stream = nullptr; }
+            owned = false;
+        }
+        if (slot_idx >= 0) {
+            auto &pool = VNativeAsyncPipePool::Instance();
+            std::lock_guard<std::mutex> lk(pool.mu);
+            pool.busy_mask &= ~(1u << static_cast<uint32_t>(slot_idx));
+            slot_idx = -1;
+        }
+        copy_stream = nullptr;
+        compute_stream = nullptr;
+    }
+
+    ~VNativeAsyncPipeLease() { Release(); }
+};
+
+static inline uint8_t ComputeVNativeCodeBitWidth(uint32_t dict_entries) {
+    if (dict_entries <= 1u) return 0u;
+    const uint32_t max_code = dict_entries - 1u;
+    uint8_t bw = 1u;
+    while (bw < 32u && (max_code >> bw) != 0u) ++bw;
+    return bw;
+}
 
 static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStream(
     const ::TzdbVarcharDecodeChunkDesc *chunks, uint32_t num_chunks, uint64_t total_rows,
@@ -6787,31 +6914,50 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
     uint64_t accum_rows = 0ULL;
     uint64_t cap_bytes = 0ULL;
     uint64_t cap_entries = 0ULL;
+    std::vector<uint8_t> seg_bw(num_chunks, 0u);
+    std::vector<uint64_t> seg_packed_off(num_chunks, 0ULL);
+    std::vector<uint32_t> seg_packed_bytes(num_chunks, 0u);
+    uint64_t total_packed_bytes = 0ULL;
     for (uint32_t i = 0u; i < num_chunks; ++i) {
         const auto &c = chunks[i];
         if (c.row_count == 0u || c.row_count >= kVNativeMaxLocalId ||
             c.validity_mode > TZDB_VAL_BITMASK) {
             return nullptr;
         }
+        uint32_t max_seg_entries = 1u;
         if (c.validity_mode == TZDB_VAL_ALL_NULL) {
             cap_entries += 1ULL;
+            max_seg_entries = 1u;
         } else if (c.inner_codec == TZDB_INNER_VARCHAR_CONSTANT) {
             cap_entries += 2ULL;
             cap_bytes += (c.dict_entries >= 2u) ? static_cast<uint64_t>(c.total_dict_bytes)
                                                 : static_cast<uint64_t>(c.uncompressed_bytes);
+            max_seg_entries = 2u;
         } else if (c.inner_codec == TZDB_INNER_VARCHAR_SORTED_FC_DICT ||
                    c.inner_codec == TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
             if (c.dict_entries == 0u || c.dict_entries >= kVNativeMaxLocalId) return nullptr;
             cap_entries += static_cast<uint64_t>(c.dict_entries);
             cap_bytes += static_cast<uint64_t>(c.total_dict_bytes);
+            max_seg_entries = c.dict_entries;
         } else if (c.inner_codec == TZDB_INNER_VARCHAR_RAW) {
             if (static_cast<uint64_t>(c.row_count) + 1ULL >= kVNativeMaxLocalId) return nullptr;
             cap_entries += static_cast<uint64_t>(c.row_count) + 1ULL;
             cap_bytes += (c.dict_entries > 0u) ? static_cast<uint64_t>(c.total_dict_bytes)
                                                : static_cast<uint64_t>(c.uncompressed_bytes);
+            max_seg_entries = c.row_count + 1u;
         } else {
             return nullptr;
         }
+        const uint8_t bw = ComputeVNativeCodeBitWidth(max_seg_entries);
+        const uint64_t pbytes =
+            (bw == 0u) ? 0ULL
+                       : (((static_cast<uint64_t>(c.row_count) * static_cast<uint64_t>(bw) + 31ULL) /
+                           32ULL) *
+                          4ULL);
+        seg_bw[i] = bw;
+        seg_packed_off[i] = total_packed_bytes;
+        seg_packed_bytes[i] = static_cast<uint32_t>(pbytes);
+        total_packed_bytes += pbytes;
         accum_rows += static_cast<uint64_t>(c.row_count);
     }
     if (accum_rows != total_rows || num_chunks >= kVNativeMaxSegs) return nullptr;
@@ -6826,22 +6972,13 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
     col->h_segs.resize(num_segs);
 
     size_t b_segs = Align256(static_cast<size_t>(num_segs) * sizeof(VarcharNativeSegDesc));
-    size_t b_packed = std::max<size_t>(16u, Align256(static_cast<size_t>(total_rows) * sizeof(uint32_t)));
+    size_t b_packed = std::max<size_t>(16u, Align256(static_cast<size_t>(total_packed_bytes) + 16u));
     size_t b_idx = std::max<size_t>(16u, Align256(static_cast<size_t>(cap_entries) * sizeof(uint32_t)));
     size_t b_bytes = std::max<size_t>(16u, Align256(static_cast<size_t>(cap_bytes)));
     size_t b_weights = std::max<size_t>(16u, Align256(static_cast<size_t>(cap_entries) * sizeof(uint32_t)));
     const size_t base_vram = b_segs + b_packed + b_idx + b_bytes + b_weights;
 
-    const size_t initial_vram = base_vram;
-    {
-        std::vector<std::shared_ptr<void>> garbage;
-        {
-            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(Store().mu);
-            Store().EvictForLocked(initial_vram, garbage);
-        }
-        garbage.clear();
-    }
+    EvictStoreForBudgetOutsideLock(base_vram);
 
     if (!StoreAllocWithEvict(&col->d_segs, b_segs) ||
         !StoreAllocWithEvict(&col->d_packed, b_packed) ||
@@ -6854,7 +6991,8 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
     size_t est_uncomp_total = 0u;
     for (uint32_t i = 0u; i < num_segs; ++i) {
         if (chunks[i].validity_mode != TZDB_VAL_ALL_NULL) {
-            est_uncomp_total += static_cast<size_t>(tzdb_align_up_u64(std::max<uint64_t>(chunks[i].uncompressed_bytes, chunks[i].compressed_bytes), 4096u));
+            est_uncomp_total += static_cast<size_t>(tzdb_align_up_u64(
+                std::max<uint64_t>(chunks[i].uncompressed_bytes, chunks[i].compressed_bytes), 4096u));
         }
     }
     const size_t want_slot = std::min<size_t>(
@@ -6864,8 +7002,10 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
     if (!lease.valid) return nullptr;
 
     // Partition chunks into waves matching half of the acquired PinnedSlotLease.
+    // Fused SMEM bitpacking writes directly to col->d_packed with ZERO d_wave_codes buffer.
     const size_t kMaxWaveBytes =
-        (lease.bytes >= (128ULL << 20)) ? (60ULL << 20)
+        (lease.bytes >= (256ULL << 20)) ? (120ULL << 20)
+        : (lease.bytes >= (128ULL << 20)) ? (60ULL << 20)
         : (lease.bytes >= (64ULL << 20)) ? (30ULL << 20)
         : (lease.bytes >= (32ULL << 20)) ? (15ULL << 20)
         : (lease.bytes >= (16ULL << 20)) ? (7ULL << 20)
@@ -6874,12 +7014,15 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
         uint32_t c0;
         uint32_t c1;
         size_t need_buf;
+        uint64_t wave_rows;
     };
     std::vector<WaveRange> waves;
     size_t max_slot_bytes = 0u;
+    uint32_t max_wave_segs = 0u;
     for (uint32_t c0 = 0u; c0 < num_segs;) {
         uint32_t c1 = c0;
         size_t w_bytes = 0u;
+        uint64_t w_rows = 0ULL;
         while (c1 < num_segs) {
             const auto &c = chunks[c1];
             const size_t u = (c.validity_mode == TZDB_VAL_ALL_NULL)
@@ -6889,14 +7032,37 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
                                  ? 0u
                                  : static_cast<size_t>(tzdb_align_up_u64(c.compressed_bytes, 4096u));
             const size_t add = std::max<size_t>(u, k) + 8192u;
-            if (c1 > c0 && w_bytes + add > kMaxWaveBytes) break;
+            if (c1 > c0 && w_bytes + add > kMaxWaveBytes) {
+                break;
+            }
             w_bytes += add;
+            w_rows += static_cast<uint64_t>(c.row_count);
             ++c1;
         }
         const size_t need = tzdb_align_up_u64(std::max<size_t>(4096u, w_bytes + 65536u), 4096u);
-        waves.push_back(WaveRange{c0, c1, need});
+        waves.push_back(WaveRange{c0, c1, need, w_rows});
         if (need > max_slot_bytes) max_slot_bytes = need;
+        if (c1 - c0 > max_wave_segs) max_wave_segs = c1 - c0;
         c0 = c1;
+    }
+
+    // Strict reverse-order RAII declaration:
+    //   lease -> sess_guard -> ring -> d_src_extra -> pipe -> rs -> reader_thr/join_guard
+    // Guarantees reader_thr joins first, then copy/compute streams sync, before any buffer frees.
+    struct AsyncVarcharSessionGuard {
+        void *sess = nullptr;
+        ~AsyncVarcharSessionGuard() {
+            if (sess) {
+                TzdbVarcharAsyncDestroy(sess);
+                sess = nullptr;
+            }
+        }
+    } sess_guard{TzdbVarcharAsyncBegin(max_wave_segs, static_cast<void *>(lease.stream))};
+    if (!sess_guard.sess) return nullptr;
+
+    if (hipMemsetAsync(col->d_local_weights, 0, b_weights, lease.stream) != hipSuccess) {
+        (void)hipGetLastError();
+        return nullptr;
     }
 
     struct PinnedRing2 {
@@ -6942,71 +7108,108 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
     } ring;
     if (!ring.Init(max_slot_bytes, lease.pinned, lease.bytes)) return nullptr;
 
-    struct RingState {
-        std::mutex mu;
-        std::condition_variable cv;
-        bool ready[2] = {false, false};
-        bool failed = false;
-        bool abort = false;
-        size_t wave_bytes[2] = {0u, 0u};
-        std::vector<::TzdbVarcharDecodeChunkDesc> wave_descs[2];
-    } rs;
-
-    std::thread reader_thr([&]() {
-        for (size_t wi = 0u; wi < waves.size(); ++wi) {
-            const int s = static_cast<int>(wi & 1u);
-            {
-                std::unique_lock<std::mutex> lk(rs.mu);
-                rs.cv.wait(lk, [&]() { return !rs.ready[s] || rs.abort; });
-                if (rs.abort) return;
+    TempGpuBuf d_src_extra[2];
+    uint8_t *d_src[2] = {nullptr, nullptr};
+    size_t d_src_cap[2] = {0u, 0u};
+    {
+        const size_t half_dev = (lease.device_staging_bytes >> 1u) & ~static_cast<size_t>(255u);
+        const size_t want_dev = std::max<size_t>(256u, Align256(max_slot_bytes));
+        if (waves.size() >= 2u && lease.device_staging != nullptr && want_dev <= half_dev) {
+            d_src[0] = lease.device_staging;
+            d_src[1] = lease.device_staging + half_dev;
+            d_src_cap[0] = half_dev;
+            d_src_cap[1] = half_dev;
+        } else {
+            if (lease.device_staging != nullptr && want_dev <= lease.device_staging_bytes) {
+                d_src[0] = lease.device_staging;
+                d_src_cap[0] = lease.device_staging_bytes;
+            } else {
+                if (!d_src_extra[0].Alloc<uint8_t>(want_dev)) return nullptr;
+                d_src[0] = d_src_extra[0].As<uint8_t>();
+                d_src_cap[0] = d_src_extra[0].bytes;
             }
-            const WaveRange &wr = waves[wi];
-            const uint32_t wn = wr.c1 - wr.c0;
-            std::vector<::TzdbVarcharDecodeChunkDesc> descs(wn);
-            for (uint32_t k = 0u; k < wn; ++k) {
-                descs[k] = chunks[wr.c0 + k];
-            }
-            size_t got_bytes = 0u;
-            const int rrc = wave_read_fn(wave_ctx, wr.c0, wr.c1, ring.buf[s], ring.cap,
-                                         descs.data(), &got_bytes);
-            {
-                std::lock_guard<std::mutex> lk(rs.mu);
-                if (rrc != 0 || got_bytes > ring.cap) {
-                    rs.failed = true;
-                    rs.ready[s] = true;
-                    rs.cv.notify_all();
-                    return;
-                }
-                rs.wave_descs[s] = std::move(descs);
-                rs.wave_bytes[s] = got_bytes;
-                rs.ready[s] = true;
-                rs.cv.notify_all();
+            if (waves.size() >= 2u) {
+                if (!d_src_extra[1].Alloc<uint8_t>(want_dev)) return nullptr;
+                d_src[1] = d_src_extra[1].As<uint8_t>();
+                d_src_cap[1] = d_src_extra[1].bytes;
             }
         }
-    });
+    }
 
-    struct ThreadJoinGuard {
-        std::thread &t;
-        RingState &rs;
-        ~ThreadJoinGuard() {
-            {
-                std::lock_guard<std::mutex> lk(rs.mu);
-                rs.abort = true;
-                rs.cv.notify_all();
-            }
-            if (t.joinable()) t.join();
-        }
-    } join_guard{reader_thr, rs};
+    VNativeAsyncPipeLease pipe;
+    if (!pipe.Acquire(lease.stream)) return nullptr;
 
     std::vector<::TzdbVarcharDecodedRgMeta> h_rg_meta(num_segs);
     uint64_t batch_bytes_off = 0ULL;
     uint64_t batch_entries_off = 0ULL;
     uint64_t batch_rows_off = 0ULL;
+    bool slot_h2d_recorded[2] = {false, false};
+    bool slot_compute_pending[2] = {false, false};
 
     {
-        TempGpuBuf d_src_buf;
-        d_src_buf.sync_stream = lease.stream;
-        size_t d_src_cap = 0u;
+        struct RingState {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool ready[2] = {false, false};
+            bool need_h2d_wait[2] = {false, false};
+            bool failed = false;
+            bool abort = false;
+            size_t wave_bytes[2] = {0u, 0u};
+            std::vector<::TzdbVarcharDecodeChunkDesc> wave_descs[2];
+        } rs;
+
+        std::thread reader_thr([&]() {
+            (void)hipSetDevice(0);
+            for (size_t wi = 0u; wi < waves.size(); ++wi) {
+                const int s = static_cast<int>(wi & 1u);
+                bool wait_h2d = false;
+                {
+                    std::unique_lock<std::mutex> lk(rs.mu);
+                    rs.cv.wait(lk, [&]() { return !rs.ready[s] || rs.abort; });
+                    if (rs.abort) return;
+                    wait_h2d = rs.need_h2d_wait[s];
+                    rs.need_h2d_wait[s] = false;
+                }
+                if (wait_h2d) {
+                    (void)hipEventSynchronize(pipe.h2d_done[s]);
+                }
+                const WaveRange &wr = waves[wi];
+                const uint32_t wn = wr.c1 - wr.c0;
+                std::vector<::TzdbVarcharDecodeChunkDesc> descs(wn);
+                for (uint32_t k = 0u; k < wn; ++k) {
+                    descs[k] = chunks[wr.c0 + k];
+                }
+                size_t got_bytes = 0u;
+                const int rrc = wave_read_fn(wave_ctx, wr.c0, wr.c1, ring.buf[s], ring.cap,
+                                             descs.data(), &got_bytes);
+                {
+                    std::lock_guard<std::mutex> lk(rs.mu);
+                    if (rrc != 0 || got_bytes > ring.cap) {
+                        rs.failed = true;
+                        rs.ready[s] = true;
+                        rs.cv.notify_all();
+                        return;
+                    }
+                    rs.wave_descs[s] = std::move(descs);
+                    rs.wave_bytes[s] = got_bytes;
+                    rs.ready[s] = true;
+                    rs.cv.notify_all();
+                }
+            }
+        });
+
+        struct ThreadJoinGuard {
+            std::thread &t;
+            RingState &rs;
+            ~ThreadJoinGuard() {
+                {
+                    std::lock_guard<std::mutex> lk(rs.mu);
+                    rs.abort = true;
+                    rs.cv.notify_all();
+                }
+                if (t.joinable()) t.join();
+            }
+        } join_guard{reader_thr, rs};
 
         for (size_t wi = 0u; wi < waves.size(); ++wi) {
             const int s = static_cast<int>(wi & 1u);
@@ -7023,72 +7226,149 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
             const WaveRange &wr = waves[wi];
             const uint32_t batch_n = wr.c1 - wr.c0;
             const size_t need_src = std::max<size_t>(256u, Align256(got_bytes));
-            uint8_t *d_src_use = nullptr;
-            if (lease.device_staging != nullptr && need_src <= lease.device_staging_bytes) {
-                d_src_use = lease.device_staging;
-            } else {
-                if (need_src > d_src_cap) {
-                    if (d_src_buf.ptr) {
-                        (void)hipStreamSynchronize(lease.stream);
-                        (void)hipFree(d_src_buf.ptr);
-                        d_src_buf.ptr = nullptr;
-                        d_src_buf.bytes = 0u;
-                        d_src_cap = 0u;
-                    }
-                    if (!d_src_buf.Alloc<uint8_t>(need_src)) return nullptr;
-                    d_src_cap = d_src_buf.bytes;
-                }
-                d_src_use = d_src_buf.As<uint8_t>();
-            }
-            if (got_bytes > 0u) {
-                if (hipMemcpyAsync(d_src_use, ring.buf[s], got_bytes,
-                                   hipMemcpyHostToDevice, lease.stream) != hipSuccess) {
+
+            // Wait for wave (wi - 2) on slot s to finish reading d_src[s] and job slot s.
+            // Runs 2 waves behind so wave (wi - 1) stays 100% overlapped on GPU.
+            if (slot_compute_pending[s]) {
+                if (hipEventSynchronize(pipe.compute_done[s]) != hipSuccess) {
                     (void)hipGetLastError();
                     return nullptr;
                 }
+                slot_compute_pending[s] = false;
             }
 
-            int32_t dec_rc = TQEX_CODEC_ERR_DEVICE;
-            for (int attempt = 0; attempt < 32; ++attempt) {
-                ::TzdbVarcharDecodedBatchOut bout{};
-                bout.d_bytes = col->d_bytes + batch_bytes_off;
-                bout.d_dict_ends = col->d_idx + batch_entries_off;
-                bout.d_codes = reinterpret_cast<uint32_t *>(col->d_packed) + batch_rows_off;
-                bout.d_dict_weights = col->d_local_weights + batch_entries_off;
-                bout.out_rg_meta = h_rg_meta.data() + wr.c0;
-                bout.bytes_cap = static_cast<size_t>(cap_bytes - batch_bytes_off);
-                bout.dict_ends_cap = static_cast<size_t>(cap_entries - batch_entries_off);
-                bout.codes_cap = static_cast<size_t>(total_rows - batch_rows_off);
-
-                dec_rc = tqex_gpu_tzdb_decode_varchar_batch_v1(
-                    batch_descs.data(), batch_n, d_src_use, got_bytes, &bout,
-                    TQEX_CODEC_FLAG_SRC_DEVICE | TQEX_CODEC_FLAG_DST_DEVICE,
-                    static_cast<void *>(lease.stream));
-                if (dec_rc != TQEX_CODEC_ERR_DEVICE) break;
-                std::vector<std::shared_ptr<void>> garbage;
-                bool evicted = false;
-                {
-                    tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
-                    std::lock_guard<std::mutex> lk(Store().mu);
-                    evicted = Store().EvictOneOldestLocked(garbage);
+            if (need_src > d_src_cap[s]) {
+                if (hipStreamSynchronize(pipe.copy_stream) != hipSuccess ||
+                    hipStreamSynchronize(lease.stream) != hipSuccess) {
+                    (void)hipGetLastError();
+                    return nullptr;
                 }
-                garbage.clear();
-                if (!evicted) break;
+                slot_compute_pending[0] = false;
+                slot_compute_pending[1] = false;
+                if (d_src_extra[s].ptr) {
+                    (void)hipFree(d_src_extra[s].ptr);
+                    d_src_extra[s].ptr = nullptr;
+                    d_src_extra[s].bytes = 0u;
+                }
+                if (!d_src_extra[s].Alloc<uint8_t>(need_src)) return nullptr;
+                d_src[s] = d_src_extra[s].As<uint8_t>();
+                d_src_cap[s] = d_src_extra[s].bytes;
             }
-            if (dec_rc != TQEX_CODEC_OK) return nullptr;
 
-            // Release pinned slot back to producer (stream already synced by decode_varchar_batch_v1).
-            {
-                std::lock_guard<std::mutex> lk(rs.mu);
-                rs.ready[s] = false;
-                rs.cv.notify_all();
+            bool wave_all_none = true;
+            for (uint32_t k = 0u; k < batch_n; ++k) {
+                if (batch_descs[k].validity_mode != TZDB_VAL_ALL_NULL &&
+                    batch_descs[k].uncompressed_bytes > 0u &&
+                    batch_descs[k].outer_codec != TQEX_CODEC_NONE) {
+                    wave_all_none = false;
+                    break;
+                }
+            }
+
+            pipe.MarkDirty();
+            if (wave_all_none) {
+                // Fast 3-stage overlapped path: H2D on copy_stream || GPU decode+bitpack on lease.stream!
+                if (got_bytes > 0u) {
+                    if (hipMemcpyAsync(d_src[s], ring.buf[s], got_bytes, hipMemcpyHostToDevice,
+                                       pipe.copy_stream) != hipSuccess ||
+                        hipEventRecord(pipe.h2d_done[s], pipe.copy_stream) != hipSuccess ||
+                        hipStreamWaitEvent(lease.stream, pipe.h2d_done[s], 0u) != hipSuccess) {
+                        (void)hipGetLastError();
+                        return nullptr;
+                    }
+                    slot_h2d_recorded[s] = true;
+                }
+
+                bool did_sync = false;
+                const int32_t dec_rc = TzdbVarcharAsyncEnqueueWave(
+                    sess_guard.sess, s, batch_descs.data(), batch_n, d_src[s], ring.buf[s],
+                    got_bytes, seg_bw.data() + wr.c0, seg_packed_off.data() + wr.c0,
+                    col->d_bytes + batch_bytes_off,
+                    static_cast<size_t>(cap_bytes - batch_bytes_off),
+                    col->d_idx + batch_entries_off,
+                    static_cast<size_t>(cap_entries - batch_entries_off), col->d_packed,
+                    col->d_local_weights + batch_entries_off, h_rg_meta.data() + wr.c0,
+                    /*weights_prezeroed=*/true, &did_sync);
+                if (dec_rc != TQEX_CODEC_OK) return nullptr;
+
+                if (hipEventRecord(pipe.compute_done[s], lease.stream) != hipSuccess) {
+                    (void)hipGetLastError();
+                    return nullptr;
+                }
+                slot_compute_pending[s] = true;
+
+                // Release pinned slot back to producer immediately; reader_thr waits only on h2d_done[s].
+                {
+                    std::lock_guard<std::mutex> lk(rs.mu);
+                    rs.need_h2d_wait[s] = (got_bytes > 0u);
+                    rs.ready[s] = false;
+                    rs.cv.notify_all();
+                }
+            } else {
+                // Compressed-outer path (GPU Zstd/LZ4): zero outer-header GPU roundtrip via host_src_hint.
+                if (slot_compute_pending[1 - s]) {
+                    if (hipStreamSynchronize(lease.stream) != hipSuccess) {
+                        (void)hipGetLastError();
+                        return nullptr;
+                    }
+                    slot_compute_pending[1 - s] = false;
+                }
+                if (got_bytes > 0u) {
+                    if (hipMemcpyAsync(d_src[s], ring.buf[s], got_bytes, hipMemcpyHostToDevice,
+                                       lease.stream) != hipSuccess) {
+                        (void)hipGetLastError();
+                        return nullptr;
+                    }
+                }
+                int32_t dec_rc = TQEX_CODEC_ERR_DEVICE;
+                bool did_sync = false;
+                for (int attempt = 0; attempt < 32; ++attempt) {
+                    dec_rc = TzdbVarcharAsyncEnqueueWave(
+                        sess_guard.sess, s, batch_descs.data(), batch_n, d_src[s], ring.buf[s],
+                        got_bytes, seg_bw.data() + wr.c0, seg_packed_off.data() + wr.c0,
+                        col->d_bytes + batch_bytes_off,
+                        static_cast<size_t>(cap_bytes - batch_bytes_off),
+                        col->d_idx + batch_entries_off,
+                        static_cast<size_t>(cap_entries - batch_entries_off), col->d_packed,
+                        col->d_local_weights + batch_entries_off, h_rg_meta.data() + wr.c0,
+                        /*weights_prezeroed=*/false, &did_sync);
+                    if (dec_rc != TQEX_CODEC_ERR_DEVICE) break;
+                    if (attempt == 0) {
+                        DrainAllIdleScratchPools(0);
+                        continue;
+                    }
+                    std::vector<std::shared_ptr<void>> garbage;
+                    bool evicted = false;
+                    {
+                        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+                        std::lock_guard<std::mutex> lk(Store().mu);
+                        evicted = Store().EvictOneOldestLocked(garbage);
+                    }
+                    garbage.clear();
+                    if (!evicted) break;
+                }
+                if (dec_rc != TQEX_CODEC_OK) return nullptr;
+
+                {
+                    std::lock_guard<std::mutex> lk(rs.mu);
+                    rs.need_h2d_wait[s] = false;
+                    rs.ready[s] = false;
+                    rs.cv.notify_all();
+                }
             }
 
             uint64_t wave_bytes_end = 0ULL;
             uint64_t add_entries = 0ULL;
             uint64_t add_rows = 0ULL;
             for (uint32_t k = 0u; k < batch_n; ++k) {
-                auto &m = h_rg_meta[wr.c0 + k];
+                const uint32_t seg_idx = wr.c0 + k;
+                auto &m = h_rg_meta[seg_idx];
+                const uint8_t bw = seg_bw[seg_idx];
+                const uint64_t max_allowed_entries =
+                    (bw == 0u) ? 1ULL : ((bw >= 32u) ? (1ULL << 32u) : (1ULL << bw));
+                if (static_cast<uint64_t>(m.dict_entries) > max_allowed_entries) {
+                    return nullptr;
+                }
                 const uint64_t local_end =
                     tzdb_align_up_u64(m.bytes_off + static_cast<uint64_t>(m.bytes_len), 16u);
                 if (local_end > wave_bytes_end) wave_bytes_end = local_end;
@@ -7102,7 +7382,6 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
             batch_entries_off += add_entries;
             batch_rows_off += add_rows;
         }
-        d_src_buf.sync_stream = nullptr;
     }
 
     if (batch_rows_off != total_rows) return nullptr;
@@ -7119,7 +7398,7 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
         d.row_start = seg_row_cursor;
         d.row_count = m.row_count;
         d.encoding = TQEX_VNATIVE_SEG_LOCAL_DICT;
-        d.bit_width = 32u;
+        d.bit_width = seg_bw[s];
         d.has_symtable = 0u;
         d.seg_has_null = (m.has_null != 0u || c.validity_mode == TZDB_VAL_ALL_NULL) ? 1u : 0u;
         d.valid_kind = (c.validity_mode == TZDB_VAL_ALL_NULL)
@@ -7128,9 +7407,8 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
         d.num_entries = m.dict_entries;
         d.empty_code = m.empty_code;
         d.fsst_seg_id = 0xFFFFFFFFu;
-        d.packed_off = m.codes_off * sizeof(uint32_t);
-        d.packed_bytes =
-            static_cast<uint32_t>(static_cast<uint64_t>(m.row_count) * sizeof(uint32_t));
+        d.packed_off = seg_packed_off[s];
+        d.packed_bytes = seg_packed_bytes[s];
         d.idx_off = m.dict_ends_off;
         d.idx_count = m.dict_entries;
         d.bytes_off = m.bytes_off;
@@ -7145,20 +7423,54 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
         seg_row_cursor += static_cast<uint64_t>(m.row_count);
     }
 
+    // Ensure copy_stream finished reading lease.pinned before reusing lease.pinned for segs/stats.
+    for (int s = 0; s < 2; ++s) {
+        if (slot_h2d_recorded[s]) {
+            if (hipEventSynchronize(pipe.h2d_done[s]) != hipSuccess) {
+                (void)hipGetLastError();
+                return nullptr;
+            }
+        }
+    }
+
     TempGpuBuf aux;
-    aux.sync_stream = lease.stream;
     const size_t aux_bytes = 512u + Align256(static_cast<size_t>(num_segs));
-    if (!aux.Alloc<uint8_t>(aux_bytes)) return nullptr;
-    BumpAlloc aba(aux.As<uint8_t>(), aux.bytes);
+    uint8_t *aux_dev_ptr = nullptr;
+    size_t aux_dev_cap = 0u;
+    if (lease.device_staging != nullptr && aux_bytes <= lease.device_staging_bytes) {
+        // Safe to reuse lease.device_staging on lease.stream (FIFO ordered after all wave kernels,
+        // and copy_stream already completed all H2D copies above).
+        aux_dev_ptr = lease.device_staging;
+        aux_dev_cap = lease.device_staging_bytes;
+    } else {
+        aux.sync_stream = lease.stream;
+        if (!aux.Alloc<uint8_t>(aux_bytes)) return nullptr;
+        aux_dev_ptr = aux.As<uint8_t>();
+        aux_dev_cap = aux.bytes;
+    }
+    BumpAlloc aba(aux_dev_ptr, aux_dev_cap);
     uint64_t *d_stats = aba.Alloc<uint64_t>(2u);
     uint8_t *d_is_raw = aba.Alloc<uint8_t>(num_segs);
     if (!d_stats || !d_is_raw) return nullptr;
 
-    if (hipMemcpyAsync(col->d_segs, col->h_segs.data(),
-                       static_cast<size_t>(num_segs) * sizeof(VarcharNativeSegDesc),
-                       hipMemcpyHostToDevice, lease.stream) != hipSuccess ||
+    const size_t segs_h2d_bytes = static_cast<size_t>(num_segs) * sizeof(VarcharNativeSegDesc);
+    const size_t raw_h2d_bytes = static_cast<size_t>(num_segs);
+    const size_t stage_off = 256u; // Keep [0..256) reserved for pinned D2H h_stats + h_err readback.
+    const void *segs_src = col->h_segs.data();
+    const void *raw_src = h_is_raw.data();
+    if (lease.pinned != nullptr &&
+        stage_off + Align256(segs_h2d_bytes) + raw_h2d_bytes <= lease.bytes) {
+        uint8_t *p_segs = lease.pinned + stage_off;
+        uint8_t *p_raw = p_segs + Align256(segs_h2d_bytes);
+        std::memcpy(p_segs, col->h_segs.data(), segs_h2d_bytes);
+        std::memcpy(p_raw, h_is_raw.data(), raw_h2d_bytes);
+        segs_src = p_segs;
+        raw_src = p_raw;
+    }
+    if (hipMemcpyAsync(col->d_segs, segs_src, segs_h2d_bytes, hipMemcpyHostToDevice,
+                       lease.stream) != hipSuccess ||
         hipMemsetAsync(d_stats, 0, 2u * sizeof(uint64_t), lease.stream) != hipSuccess ||
-        hipMemcpyAsync(d_is_raw, h_is_raw.data(), num_segs, hipMemcpyHostToDevice, lease.stream) !=
+        hipMemcpyAsync(d_is_raw, raw_src, raw_h2d_bytes, hipMemcpyHostToDevice, lease.stream) !=
             hipSuccess) {
         (void)hipGetLastError();
         return nullptr;
@@ -7169,27 +7481,35 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
         col->d_segs, d_is_raw, num_segs, col->d_idx, col->d_local_weights, d_stats);
 
     uint64_t *h_stats = reinterpret_cast<uint64_t *>(lease.pinned);
+    uint32_t *h_err = reinterpret_cast<uint32_t *>(lease.pinned + 32u);
+    *h_err = 0u;
+    uint32_t *d_err = TzdbVarcharAsyncErrDevPtr(sess_guard.sess);
     if (hipGetLastError() != hipSuccess ||
         hipMemcpyAsync(h_stats, d_stats, 2u * sizeof(uint64_t), hipMemcpyDeviceToHost,
                        lease.stream) != hipSuccess ||
+        (d_err != nullptr &&
+         hipMemcpyAsync(h_err, d_err, sizeof(uint32_t), hipMemcpyDeviceToHost, lease.stream) !=
+             hipSuccess) ||
         hipStreamSynchronize(lease.stream) != hipSuccess) {
         (void)hipGetLastError();
         return nullptr;
     }
 
+    TzdbVarcharAsyncMarkSynced(sess_guard.sess);
+    pipe.ClearDirty();
+    aux.sync_stream = nullptr;
+    if (*h_err != 0u) return nullptr;
+
     col->empty_rows = h_stats[0];
     col->null_rows = h_stats[1];
     col->has_null = (col->null_rows > 0ULL);
     col->total_local_entries = batch_entries_off;
-    col->packed_bytes = static_cast<size_t>(total_rows) * sizeof(uint32_t);
+    col->packed_bytes = static_cast<size_t>(total_packed_bytes);
     col->idx_count = static_cast<size_t>(batch_entries_off);
     col->bytes_len = static_cast<size_t>(batch_bytes_off);
     col->valid_bytes = 0u;
     col->vram_bytes = b_segs + b_packed + b_idx + b_bytes + b_weights;
 
-
-    aux.sync_stream = nullptr;
-    lease.Release();
     compressed_segs_out = static_cast<uint64_t>(num_segs);
     return col;
 }
@@ -7211,6 +7531,7 @@ int StoreUploadTzdbVarcharStream(ColKey key, const ::TzdbVarcharDecodeChunkDesc 
     entry->layout = COL_VARCHAR_NATIVE_COMP;
     entry->vram_bytes = col->vram_bytes;
     entry->vnative = std::move(col);
+    TrimIdlePoolsIfStoreWouldEvict(entry->vram_bytes);
     Store().Insert(key, std::move(entry), comp_segs);
     flight.MarkSuccess();
     return 0;

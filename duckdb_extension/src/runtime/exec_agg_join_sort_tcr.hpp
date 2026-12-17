@@ -26,6 +26,10 @@ typedef uint32_t (*TqexGroupedAggV2AbiVersionFn)(void);
 typedef int32_t (*TqexGroupedAggV2EvalFn)(const TqexTcrTableDesc *,
                                           const TqexGroupAggPlanDesc *,
                                           TqexGroupAggResultDesc *, int32_t);
+typedef int32_t (*TqexGroupedAggV2EvalFusedFn)(const TqexTcrTableDesc *,
+                                               const TqexGroupAggPlanDesc *,
+                                               const TqexGroupFusedExprInput *,
+                                               TqexGroupAggResultDesc *, int32_t);
 
 typedef uint32_t (*TqexHashJoinV2AbiVersionFn)(void);
 typedef int32_t (*TqexHashJoinV2CoreEvalFn)(const TqexTcrTableDesc *,
@@ -78,9 +82,10 @@ struct NativeAnalyticalApiTable {
     TqexFastDeviceAvailableFn device_available;
     TqexFastDeviceCountFn device_count;
 
-    // Grouped Agg v2 (A0..A8)
+    // Grouped Agg v2 (A0..A8 + F1/F2 inline E3 expression fusion)
     TqexGroupedAggV2AbiVersionFn grouped_agg_v2_abi_version_fn;
     TqexGroupedAggV2EvalFn grouped_agg_v2_eval;
+    TqexGroupedAggV2EvalFusedFn grouped_agg_v2_eval_fused;
 
     // Hash / Range / NLJ Join v2 (J1..J6)
     TqexHashJoinV2AbiVersionFn hash_join_v2_abi_version_fn;
@@ -110,6 +115,7 @@ struct NativeAnalyticalApiTable {
           device_count(nullptr),
           grouped_agg_v2_abi_version_fn(nullptr),
           grouped_agg_v2_eval(nullptr),
+          grouped_agg_v2_eval_fused(nullptr),
           hash_join_v2_abi_version_fn(nullptr),
           hash_join_v2_core_eval(nullptr),
           hash_join_v2_chained_probe(nullptr),
@@ -125,6 +131,10 @@ struct NativeAnalyticalApiTable {
 
     bool HasGroupedAggV2() const {
         return library_loaded && grouped_agg_v2_eval != nullptr;
+    }
+
+    bool HasGroupedAggV2Fused() const {
+        return library_loaded && grouped_agg_v2_eval_fused != nullptr;
     }
 
     bool HasHashJoinV2() const {
@@ -187,6 +197,12 @@ void DispatchGroupedAggV2(const TqexTcrTableDesc &input_table,
                           const TqexGroupAggPlanDesc &plan,
                           TqexGroupAggResultDesc &result_inout,
                           int32_t device_id);
+
+void DispatchGroupedAggV2Fused(const TqexTcrTableDesc &input_table,
+                               const TqexGroupAggPlanDesc &plan,
+                               const TqexGroupFusedExprInput *fused_expr_or_null,
+                               TqexGroupAggResultDesc &result_inout,
+                               int32_t device_id);
 
 void DispatchHashJoinV2Core(const TqexTcrTableDesc &build_table,
                             const TqexTcrTableDesc &probe_table,

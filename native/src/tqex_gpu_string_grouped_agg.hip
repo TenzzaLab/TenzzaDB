@@ -6125,7 +6125,6 @@ static int RunStrDistinctGroupAggNative(ColKey skey, const std::shared_ptr<GpuCo
     if (!sc) return 1;
 
     const bool use_flat_warm = false;
-    const bool use_tile_compact = false;
     const bool use_compact_pipeline = false;
     ensure_tiles();
     if (tiles.empty()) return 0;

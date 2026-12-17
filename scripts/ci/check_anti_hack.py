@@ -30,6 +30,7 @@ PRODUCTION_TARGETS: tuple[str, ...] = (
     "native/src",
     "native/tilelang",
     "duckdb_extension/src",
+    "tenzza",
     "tqex",
 )
 

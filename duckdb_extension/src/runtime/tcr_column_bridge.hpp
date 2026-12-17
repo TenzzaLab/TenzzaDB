@@ -111,6 +111,9 @@ struct TcrDeviceTable {
     vector<ColumnBinding> bindings;
     bool has_filter_bitmask;
     TcrDeviceBuffer filter_bitmask;
+    bool has_filter_surviving_count;
+    uint64_t filter_surviving_count;
+    TcrDeviceBuffer filter_surviving_row_ids;
 
     TcrDeviceTable();
     TcrDeviceTable(TcrDeviceTable &&other) noexcept;

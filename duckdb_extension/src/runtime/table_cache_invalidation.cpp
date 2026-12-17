@@ -5,8 +5,10 @@
 
 #include "runtime/table_cache_invalidation.hpp"
 
+#include "runtime/c_abi_bridge.hpp"
 #include "runtime/tcr_primitives_api.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
+#include "storage/tzdb_store.hpp"
 #include "tqex_gpu_column_store_c_api.h"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -55,12 +57,16 @@ namespace {
 typedef const tqex_gpu_store::GpuColumnStoreAPI *(*GpuColumnStoreApiFn)();
 
 const tqex_gpu_store::GpuColumnStoreAPI *ResolveFastGpuColumnStoreApi() {
+    if (NativeAggregateBackend::IsFastScanReadyNow()) {
+        if (const auto *api = NativeAggregateBackend::FastGpuColumnStoreAPI()) {
+            return api;
+        }
+    }
 #if !defined(_WIN32)
     static std::mutex mu;
-    static bool resolved = false;
     static const tqex_gpu_store::GpuColumnStoreAPI *cached = nullptr;
     std::lock_guard<std::mutex> lk(mu);
-    if (resolved) {
+    if (cached != nullptr) {
         return cached;
     }
     const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
@@ -77,7 +83,6 @@ const tqex_gpu_store::GpuColumnStoreAPI *ResolveFastGpuColumnStoreApi() {
         std::memcpy(&fn, &raw, sizeof(fn));
         if (fn) {
             cached = fn();
-            resolved = (cached != nullptr);
         }
     }
     return cached;
@@ -345,13 +350,19 @@ bool PlanContainsDml(const LogicalOperator &plan) {
 }
 
 uint64_t ComputeVersionedGpuTableHash(DuckTableEntry &dt) {
-    std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(dt);
-    if (tz) {
-        return tz->table_hash();
-    }
     const std::string db_path = dt.ParentCatalog().GetAttached().GetStorageManager().GetDBPath();
     const TableKey k{db_path, dt.schema.name, dt.name};
     const std::string canonical = k.Canonical();
+    std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(dt);
+    if (tz) {
+        const uint64_t h = tz->table_hash();
+        auto &reg = Registry();
+        std::lock_guard<std::mutex> lk(reg.mu);
+        TrackedTableState &st = reg.tables[canonical];
+        st.db_path = db_path;
+        st.active_hashes.insert(h);
+        return h;
+    }
     const uintptr_t storage_ptr = reinterpret_cast<uintptr_t>(&dt.GetStorage());
 
     auto &reg = Registry();
@@ -499,6 +510,7 @@ uint64_t InvalidateGpuTableCache(const std::string &db_path, const std::string &
     const TableKey k{db_path, schema_name, table_name};
     const std::string canonical = k.Canonical();
     std::vector<uint64_t> hashes_to_evict;
+    std::unordered_set<uint64_t> seen_hashes;
     {
         auto &reg = Registry();
         std::lock_guard<std::mutex> lk(reg.mu);
@@ -507,9 +519,21 @@ uint64_t InvalidateGpuTableCache(const std::string &db_path, const std::string &
         ++st.epoch;
         st.dirty_since_checkpoint = true;
         st.clean_checkpointed = false;
-        hashes_to_evict.assign(st.active_hashes.begin(), st.active_hashes.end());
+        for (std::unordered_set<uint64_t>::const_iterator it = st.active_hashes.begin();
+             it != st.active_hashes.end(); ++it) {
+            if (seen_hashes.insert(*it).second) {
+                hashes_to_evict.push_back(*it);
+            }
+        }
         st.active_hashes.clear();
         ++reg.stats.table_invalidations;
+    }
+    const std::vector<uint64_t> tz_hashes =
+        TzdbRegistry::Instance().InvalidateTable(db_path, table_name);
+    for (size_t i = 0u; i < tz_hashes.size(); ++i) {
+        if (seen_hashes.insert(tz_hashes[i]).second) {
+            hashes_to_evict.push_back(tz_hashes[i]);
+        }
     }
     uint64_t freed = 0ULL;
     InvalidateHashListInGpuStore(hashes_to_evict, freed);
@@ -523,6 +547,7 @@ uint64_t InvalidateGpuTableCache(const std::string &db_path, const std::string &
 
 uint64_t InvalidateGpuDatabaseCache(const std::string &db_path) {
     std::vector<uint64_t> hashes_to_evict;
+    std::unordered_set<uint64_t> seen_hashes;
     {
         auto &reg = Registry();
         std::lock_guard<std::mutex> lk(reg.mu);
@@ -533,11 +558,22 @@ uint64_t InvalidateGpuDatabaseCache(const std::string &db_path) {
             ++it->second.epoch;
             it->second.dirty_since_checkpoint = true;
             it->second.clean_checkpointed = false;
-            hashes_to_evict.insert(hashes_to_evict.end(), it->second.active_hashes.begin(),
-                                   it->second.active_hashes.end());
+            for (std::unordered_set<uint64_t>::const_iterator hit =
+                     it->second.active_hashes.begin();
+                 hit != it->second.active_hashes.end(); ++hit) {
+                if (seen_hashes.insert(*hit).second) {
+                    hashes_to_evict.push_back(*hit);
+                }
+            }
             it->second.active_hashes.clear();
         }
         ++reg.stats.database_invalidations;
+    }
+    const std::vector<uint64_t> tz_hashes = TzdbRegistry::Instance().InvalidateDatabase(db_path);
+    for (size_t i = 0u; i < tz_hashes.size(); ++i) {
+        if (seen_hashes.insert(tz_hashes[i]).second) {
+            hashes_to_evict.push_back(tz_hashes[i]);
+        }
     }
     uint64_t freed = 0ULL;
     InvalidateHashListInGpuStore(hashes_to_evict, freed);

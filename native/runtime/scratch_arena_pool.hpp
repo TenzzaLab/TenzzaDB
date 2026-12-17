@@ -161,6 +161,7 @@ struct ExecContextSlot {
     // Temporary large scratch borrowed for heavy operators; freed on lease release outside locks.
     uint8_t *d_borrow = nullptr;
     size_t d_borrow_cap = 0;
+    bool d_borrow_from_tcr = false;
 
     uint8_t *h_meta = nullptr;
     size_t h_meta_cap = 0;

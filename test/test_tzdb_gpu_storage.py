@@ -1277,3 +1277,218 @@ finally:
                 assert ok, f"Forced GPU parity mismatch on `{sql}`: {reason}"
         finally:
             gpu_con.close()
+
+
+def test_tzdb_companion_writable_dml_and_vram_invalidation(tmp_path: Path) -> None:
+    """Verify companion .tzdb invalidation on writable DML/DDL and preservation of 0-row stubs."""
+    import json
+    import os
+    import shutil
+    import subprocess
+    import sys
+    import time
+
+    device = _detect_gpu_device()
+    run_mode = "tqex-gpu" if device else "auto"
+    run_device = device if device else "cpu"
+
+    n_rows = 20_000
+    expected_sum = sum((i * 17) % 10_000 for i in range(n_rows))
+
+    def _create_ledger_db(db_file: Path) -> None:
+        con = duckdb.connect(str(db_file), config={"threads": str(DUCKDB_BUILD_THREADS)})
+        try:
+            con.execute(
+                """
+                CREATE TABLE ledger (
+                    id BIGINT NOT NULL,
+                    grp INTEGER NOT NULL,
+                    amount BIGINT NOT NULL,
+                    label VARCHAR NOT NULL
+                )
+                """
+            )
+            con.execute(
+                f"""
+                INSERT INTO ledger
+                SELECT
+                    i::BIGINT AS id,
+                    (i % 64)::INTEGER AS grp,
+                    ((i * 17) % 10000)::BIGINT AS amount,
+                    'row_' || (i % 512)::VARCHAR AS label
+                FROM range({n_rows}) t(i)
+                """
+            )
+            con.execute("CHECKPOINT")
+        finally:
+            con.close()
+
+    def _storage_stats_row(con) -> dict[str, object]:
+        cur = con.execute("SELECT * FROM tqex_storage_stats()")
+        cols = [d[0] for d in cur.description]
+        return dict(zip(cols, cur.fetchone()))
+
+    app_db = tmp_path / "ledger_app.db"
+    app_tzdb = tmp_path / "ledger_app.tzdb"
+    _create_ledger_db(app_db)
+
+    # Write companion .tzdb from the populated writable database.
+    time.sleep(0.05)
+    con = tqex.connect(str(app_db), mode=run_mode, device=run_device)
+    try:
+        wrow = con.execute(
+            "SELECT * FROM tqex_write_tzdb(?, 'ledger', 'SELECT * FROM ledger', 'zstd')",
+            [str(app_tzdb)],
+        ).fetchone()
+        assert wrow is not None and wrow[0] == n_rows
+
+        # 1. Clean initial query over companion .tzdb loads into GPU VRAM when GPU is active.
+        st_before_q0 = _storage_stats_row(con)
+        base_bytes_q0 = int(st_before_q0["resident_bytes"])
+        row0 = con.execute("SELECT COUNT(*), SUM(amount) FROM ledger").fetchone()
+        assert row0 == (n_rows, expected_sum)
+        st0 = _storage_stats_row(con)
+        if device:
+            assert st0["storage_backend"] == "tzdb", f"Expected tzdb backend, got {st0}"
+            assert int(st0["resident_bytes"]) > base_bytes_q0, (
+                f"Expected resident VRAM bytes to grow from {base_bytes_q0}, got {st0}"
+            )
+
+        # 2. INSERT must immediately evict companion .tzdb VRAM and never return stale rows.
+        con.execute("INSERT INTO ledger VALUES (999999, 7, 123456, 'fresh_insert')")
+        if device:
+            st_after_ins = _storage_stats_row(con)
+            assert int(st_after_ins["resident_bytes"]) <= base_bytes_q0, (
+                f"Expected immediate VRAM eviction back to <= {base_bytes_q0} after INSERT, "
+                f"got {st_after_ins}"
+            )
+        row_ins = con.execute("SELECT COUNT(*), SUM(amount) FROM ledger").fetchone()
+        assert row_ins == (n_rows + 1, expected_sum + 123_456)
+
+        # 3. DELETE restores row count and must never return stale rows.
+        con.execute("DELETE FROM ledger WHERE id = 999999")
+        row_del = con.execute("SELECT COUNT(*), SUM(amount) FROM ledger").fetchone()
+        assert row_del == (n_rows, expected_sum)
+
+        # 4. Same-row-count UPDATE + CHECKPOINT (same session AND across process restart).
+        time.sleep(0.05)
+        con.execute(
+            "UPDATE ledger SET amount = amount + 1000, label = 'updated_lbl' WHERE id < 100"
+        )
+        row_upd = con.execute(
+            """
+            SELECT COUNT(*), SUM(amount),
+                   SUM(CASE WHEN label = 'updated_lbl' THEN 1 ELSE 0 END)
+            FROM ledger
+            """
+        ).fetchone()
+        assert row_upd == (n_rows, expected_sum + 100_000, 100)
+        con.execute("CHECKPOINT")
+    finally:
+        con.close()
+
+    # Cross-restart verification in a brand-new process (both writable and read-only connections).
+    restart_probe = """
+import json, sys, tqex
+db_path, mode, device = sys.argv[1], sys.argv[2], sys.argv[3]
+out = {}
+for ro in (False, True):
+    con = tqex.connect(db_path, mode=mode, device=device, read_only=ro)
+    try:
+        r = con.execute(
+            "SELECT COUNT(*), SUM(amount), "
+            "SUM(CASE WHEN label = 'updated_lbl' THEN 1 ELSE 0 END) FROM ledger"
+        ).fetchone()
+        out[str(ro)] = [int(r[0]), int(r[1]), int(r[2])]
+    finally:
+        con.close()
+print(json.dumps(out))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", restart_probe, str(app_db), run_mode, run_device],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    restart_res = json.loads(proc.stdout.strip())
+    assert restart_res["False"] == [n_rows, expected_sum + 100_000, 100]
+    assert restart_res["True"] == [n_rows, expected_sum + 100_000, 100]
+
+    # 5. CREATE OR REPLACE TABLE must immediately evict VRAM and never return stale rows.
+    app2_db = tmp_path / "ledger_replace.db"
+    app2_tzdb = tmp_path / "ledger_replace.tzdb"
+    _create_ledger_db(app2_db)
+    time.sleep(0.05)
+    con2 = tqex.connect(str(app2_db), mode=run_mode, device=run_device)
+    try:
+        con2.execute(
+            "SELECT * FROM tqex_write_tzdb(?, 'ledger', 'SELECT * FROM ledger', 'zstd')",
+            [str(app2_tzdb)],
+        ).fetchone()
+        st_before_rep = _storage_stats_row(con2)
+        base_bytes_rep = int(st_before_rep["resident_bytes"])
+        assert con2.execute("SELECT COUNT(*), SUM(amount) FROM ledger").fetchone() == (
+            n_rows,
+            expected_sum,
+        )
+        if device:
+            assert int(_storage_stats_row(con2)["resident_bytes"]) > base_bytes_rep
+        con2.execute(
+            """
+            CREATE OR REPLACE TABLE ledger AS
+            SELECT 1::BIGINT AS id, 1::INTEGER AS grp, 777::BIGINT AS amount,
+                   'replaced'::VARCHAR AS label
+            """
+        )
+        if device:
+            st_rep = _storage_stats_row(con2)
+            assert int(st_rep["resident_bytes"]) <= base_bytes_rep, (
+                f"Expected immediate VRAM eviction back to <= {base_bytes_rep} after "
+                f"CREATE OR REPLACE TABLE, got {st_rep}"
+            )
+        assert con2.execute(
+            "SELECT COUNT(*), SUM(amount), MIN(label) FROM ledger"
+        ).fetchone() == (1, 777, "replaced")
+    finally:
+        con2.close()
+
+    # 6. Read-only 0-row metadata stub paired with companion .tzdb (even with stub mtime > .tzdb)
+    # must continue discovering and executing on GPU via .tzdb seamlessly.
+    stub_dir = tmp_path / "stub_case"
+    stub_dir.mkdir()
+    stub_db = stub_dir / "ledger_stub.db"
+    stub_tzdb = stub_dir / "ledger_stub.tzdb"
+    shutil.copy2(app_tzdb, stub_tzdb)
+    time.sleep(0.05)
+    sh = duckdb.connect(str(stub_db), config={"threads": str(DUCKDB_BUILD_THREADS)})
+    try:
+        sh.execute(
+            """
+            CREATE TABLE ledger (
+                id BIGINT NOT NULL,
+                grp INTEGER NOT NULL,
+                amount BIGINT NOT NULL,
+                label VARCHAR NOT NULL
+            )
+            """
+        )
+        sh.execute("CHECKPOINT")
+    finally:
+        sh.close()
+    assert os.stat(stub_db).st_mtime >= os.stat(stub_tzdb).st_mtime
+
+    stub_con = tqex.connect(str(stub_db), mode=run_mode, device=run_device, read_only=True)
+    try:
+        srow = stub_con.execute("SELECT COUNT(*), SUM(amount) FROM ledger").fetchone()
+        assert srow == (n_rows, expected_sum)
+        if device:
+            st_stub = _storage_stats_row(stub_con)
+            assert st_stub["storage_backend"] == "tzdb", (
+                f"Expected read-only 0-row stub to execute via tzdb, got {st_stub}"
+            )
+            assert int(st_stub["resident_bytes"]) > 0, (
+                f"Expected read-only 0-row stub to load GPU VRAM via tzdb, got {st_stub}"
+            )
+    finally:
+        stub_con.close()
