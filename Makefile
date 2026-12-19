@@ -25,6 +25,7 @@ RESULTS_JSON ?=
 CLICKBENCH_SUITE ?= 0
 
 PYTEST_CORE_TESTS := \
+	test/test_gpu_sql*.py \
 	test/test_documentation.py \
 	test/test_cpu_thread_contract.py \
 	test/test_native_library_smoke.py \
@@ -37,11 +38,12 @@ PYTEST_CORE_TESTS := \
 	test/test_clickbench_suite.py \
 	test_workloads/tpch/test_tpch_harness.py
 
-.PHONY: help setup build build-release-fatbin build-server verify-packaging test lint bench-clickbench clean
+.PHONY: verify-gpu-sql help setup build build-release-fatbin build-server verify-packaging test lint bench-clickbench clean
 
 help:
 	@printf '%s\n' \
 		'TQEX top-level build, verification, and benchmark targets:' \
+		'  make verify-gpu-sql   Run generated SQL coverage (SQL_ARGS overrides the default profile).' \
 		'  make setup            Idempotently create/reuse .venv, install deps + editable tqex CLI,' \
 		'                        and clone pinned third_party/duckdb ($(DUCKDB_VERSION)) & extension-ci-tools ($(EXTENSION_CI_TOOLS_VERSION)).' \
 		'                        Options: CPU=1 (CPU-only PyTorch wheel), FORCE_PIP=1 (force pip reinstall)' \
@@ -120,6 +122,22 @@ lint:
 		echo "$(PYTHON) scripts/ci/check_tilelang_codegen.py"; \
 		$(PYTHON) scripts/ci/check_tilelang_codegen.py; \
 	fi
+
+SQL_DEVICE ?= cuda:0
+SQL_SEED ?= $(shell date -u +%Y%m%d)
+.PHONY: verify-sql-nightly verify-sql-weekly
+verify-sql-nightly:
+	$(MAKE) verify-gpu-sql SQL_ARGS="--device $(SQL_DEVICE) --suite full --sqlglot --mutations 32 --guided 8 --profiles uniform,skew,nulls --seeds $(SQL_SEED) --cover-strength 3 --budgets 0,256 --reduce 2"
+
+verify-sql-weekly:
+	$(MAKE) verify-gpu-sql SQL_ARGS="--device $(SQL_DEVICE) --families throughput,targeted --suite fixed --rows 1048576 --threads 1,2,4,8 --budgets 0,256 --physical --repeat 4 --seeds $(SQL_SEED)"
+
+SQL_ARGS ?= --suite full --profiles uniform,skew,nulls --rows 257 --seeds 71747 --rounds 24
+
+verify-gpu-sql:
+	@dest="$(SQL_OUT)"; test -n "$$dest" || dest=$$(mktemp -d -t tqex-sql-report.XXXXXXXX); \
+	echo "Report directory $$dest"; \
+	$(PYTHON) -m verification.gpu_sql $(SQL_ARGS) --out "$$dest"
 
 test:
 	$(MAKE) -C native test PYTHON="$(PYTHON)" CMAKE="$(CMAKE)" NINJA="$(NINJA)"
