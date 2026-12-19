@@ -6,6 +6,8 @@
 // Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "expr_engine/expr_bytecode_vm.hpp"
+#include "expr_engine/expr_wide_cast.hpp"
+#include "expr_engine/expr_row_errors.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
 
@@ -158,95 +160,6 @@ __device__ inline bool EvalCompareI128(uint8_t opcode, tqex_semantics::SignedI12
     return tqex_expr::ApplyCmpResult(opcode, tqex_semantics::CmpI128(a, b));
 }
 
-__device__ inline void EvalCastToI128(uint8_t src_dt, uint64_t src_val,
-                                      tqex_semantics::SignedI128 &dst_val, bool &overflow) {
-    if (tqex_expr::IsSignedIntDType(src_dt)) {
-        dst_val = tqex_semantics::MakeI128FromI64(static_cast<int64_t>(src_val));
-        return;
-    }
-    if (tqex_expr::IsUnsignedIntDType(src_dt) || src_dt == TQEX_TCR_BOOL) {
-        dst_val = tqex_semantics::SignedI128{src_val, 0LL};
-        return;
-    }
-    if (tqex_expr::IsFloatDType(src_dt)) {
-        const double d = tqex_expr::Scalar64ToDouble(src_dt, src_val);
-        if (!tqex_expr::IsFiniteF64(d)) {
-            overflow = true;
-            dst_val = tqex_semantics::SignedI128{0ULL, 0LL};
-            return;
-        }
-        const double r = tqex_expr::RoundHalfAwayF64(d);
-        constexpr double kPow2_127 = 170141183460469231731687303715884105728.0;
-        constexpr double kPow2_64 = 18446744073709551616.0;
-        if (r < -kPow2_127 || r >= kPow2_127) {
-            overflow = true;
-            dst_val = tqex_semantics::SignedI128{0ULL, 0LL};
-            return;
-        }
-        const bool neg = (r < 0.0);
-        const double mag = neg ? -r : r;
-        const double hi_d = tqex_expr::FloorF64(mag / kPow2_64);
-        const uint64_t hi_u = static_cast<uint64_t>(hi_d);
-        const uint64_t lo_u = static_cast<uint64_t>(mag - hi_d * kPow2_64);
-        if (neg) {
-            const uint64_t r_lo = ~lo_u + 1ULL;
-            const uint64_t r_hi = ~hi_u + (r_lo == 0ULL ? 1ULL : 0ULL);
-            dst_val = tqex_semantics::SignedI128{r_lo, static_cast<int64_t>(r_hi)};
-        } else {
-            dst_val = tqex_semantics::SignedI128{lo_u, static_cast<int64_t>(hi_u)};
-        }
-        return;
-    }
-    overflow = true;
-    dst_val = tqex_semantics::SignedI128{0ULL, 0LL};
-}
-
-__device__ inline void EvalCastFromI128(uint8_t dst_dt, tqex_semantics::SignedI128 v,
-                                        uint64_t &dst_val, bool &overflow) {
-    if (dst_dt == TQEX_TCR_BOOL) {
-        dst_val = (v.hi != 0LL || v.lo != 0ULL) ? 1ULL : 0ULL;
-        return;
-    }
-    if (dst_dt == TQEX_TCR_F64 || dst_dt == TQEX_TCR_F32) {
-        constexpr double kPow2_64 = 18446744073709551616.0;
-        const bool neg = (v.hi < 0LL);
-        uint64_t mag_lo = v.lo;
-        uint64_t mag_hi = static_cast<uint64_t>(v.hi);
-        if (neg) {
-            mag_lo = ~v.lo + 1ULL;
-            mag_hi = static_cast<uint64_t>(~v.hi) + (mag_lo == 0ULL ? 1ULL : 0ULL);
-        }
-        const double mag = static_cast<double>(mag_hi) * kPow2_64 + static_cast<double>(mag_lo);
-        const double d = neg ? -mag : mag;
-        dst_val = (dst_dt == TQEX_TCR_F64)
-                      ? tqex_semantics::DoubleToBits(d)
-                      : tqex_semantics::FloatToBits(static_cast<float>(d));
-        return;
-    }
-    if (tqex_expr::IsSignedIntDType(dst_dt)) {
-        const bool fits_i64 =
-            (v.hi == 0LL && (v.lo >> 63u) == 0ULL) || (v.hi == -1LL && (v.lo >> 63u) == 1ULL);
-        if (!fits_i64) {
-            overflow = true;
-            dst_val = 0ULL;
-            return;
-        }
-        tqex_expr::EvalCast64(TQEX_TCR_I64, dst_dt, v.lo, dst_val, overflow);
-        return;
-    }
-    if (tqex_expr::IsUnsignedIntDType(dst_dt)) {
-        if (v.hi != 0LL) {
-            overflow = true;
-            dst_val = 0ULL;
-            return;
-        }
-        tqex_expr::EvalCast64(TQEX_TCR_U64, dst_dt, v.lo, dst_val, overflow);
-        return;
-    }
-    overflow = true;
-    dst_val = 0ULL;
-}
-
 __device__ inline void EvalArithI128(uint8_t opcode, uint8_t aux_u8, tqex_semantics::SignedI128 a,
                                      tqex_semantics::SignedI128 b, tqex_semantics::SignedI128 &out,
                                      bool &overflow) {
@@ -341,85 +254,10 @@ void BuildTileBankPlan(const TqexExprProgramDesc &prog, const tqex_expr::ExprPro
     for (uint16_t pc = 0u; pc < prog.num_instructions; ++pc) {
         const TqexExprInstr &ins = prog.instructions[pc];
         const uint8_t op = ins.opcode;
-        switch (op) {
-        case TQEX_EOP_COLUMN:
-        case TQEX_EOP_CONSTANT:
-        case TQEX_EOP_STRING_PRED_REF:
-        case TQEX_EOP_STRING_SLICE_LIT:
-            break;
-        case TQEX_EOP_REFERENCE:
-        case TQEX_EOP_NEG:
-        case TQEX_EOP_ABS:
-        case TQEX_EOP_NOT:
-        case TQEX_EOP_IS_NULL:
-        case TQEX_EOP_IS_NOT_NULL:
-        case TQEX_EOP_CAST:
-        case TQEX_EOP_TRY_CAST:
-        case TQEX_EOP_IS_TRUE:
-        case TQEX_EOP_IS_FALSE:
-        case TQEX_EOP_IS_NOT_TRUE:
-        case TQEX_EOP_IS_NOT_FALSE:
-        case TQEX_EOP_EPOCH_MS:
-        case TQEX_EOP_FLOOR:
-        case TQEX_EOP_CEIL:
-        case TQEX_EOP_TRUNC:
-        case TQEX_EOP_SIGN:
-        case TQEX_EOP_SQRT:
-        case TQEX_EOP_LN:
-        case TQEX_EOP_LOG10:
-        case TQEX_EOP_EXP:
-        case TQEX_EOP_BIT_NOT:
-        case TQEX_EOP_EXTRACT_YEAR:
-        case TQEX_EOP_DATE_TRUNC_SECOND:
-        case TQEX_EOP_DATE_TRUNC_MINUTE:
-        case TQEX_EOP_DATE_TRUNC_HOUR:
-        case TQEX_EOP_DATE_TRUNC_DAY:
-        case TQEX_EOP_DATE_TRUNC_WEEK:
-        case TQEX_EOP_DATE_TRUNC_MONTH:
-        case TQEX_EOP_DATE_TRUNC_QUARTER:
-        case TQEX_EOP_DATE_TRUNC_YEAR:
-        case TQEX_EOP_EXTRACT_MINUTE:
-        case TQEX_EOP_EXTRACT_SECOND:
-        case TQEX_EOP_EXTRACT_HOUR:
-        case TQEX_EOP_EXTRACT_DAY:
-        case TQEX_EOP_EXTRACT_MONTH:
-        case TQEX_EOP_EXTRACT_QUARTER:
-        case TQEX_EOP_EXTRACT_DOW:
-        case TQEX_EOP_EXTRACT_DOY:
-        case TQEX_EOP_EXTRACT_WEEK:
-        case TQEX_EOP_EXTRACT_EPOCH:
-        case TQEX_EOP_TIMESTAMP_TO_DATE:
-            mark_use(ins.src0_reg, pc);
-            break;
-        case TQEX_EOP_ROUND:
-        case TQEX_EOP_ADD_MONTHS_INTERVAL:
-        case TQEX_EOP_DECIMAL_ROUND:
-        case TQEX_EOP_DECIMAL_TRUNC:
-            mark_use(ins.src0_reg, pc);
-            if (ins.src1_reg != tqex_expr::kExprUnusedReg) {
-                mark_use(ins.src1_reg, pc);
-            }
-            break;
-        case TQEX_EOP_CASE_WHEN:
-        case TQEX_EOP_MAKE_DATE:
-            mark_use(ins.src0_reg, pc);
-            mark_use(ins.src1_reg, pc);
-            mark_use(ins.src2_reg, pc);
-            break;
-        case TQEX_EOP_STRING_SUBSTR:
-            mark_use(ins.src0_reg, pc);
-            if ((meta.substr_mode[pc] & tqex_expr::kSubstrModeRegStart) != 0u) {
-                mark_use(ins.src1_reg, pc);
-            }
-            if ((meta.substr_mode[pc] & tqex_expr::kSubstrModeRegLen) != 0u) {
-                mark_use(ins.src2_reg, pc);
-            }
-            break;
-        default:
-            mark_use(ins.src0_reg, pc);
-            mark_use(ins.src1_reg, pc);
-            break;
-        }
+        const uint8_t use = tqex_expr::RegisterOperands(op, ins.src1_reg, meta.substr_mode[pc]);
+        if (use & 1u) mark_use(ins.src0_reg, pc);
+        if (use & 2u) mark_use(ins.src1_reg, pc);
+        if (use & 4u) mark_use(ins.src2_reg, pc);
 
         const uint8_t dst = ins.dst_reg;
         if (first_def[dst] == 0xFFFFu) first_def[dst] = pc;
@@ -573,6 +411,7 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
         if (local_row < tile_rows) {
             const uint64_t row = tile_start + static_cast<uint64_t>(local_row);
             uint64_t valid_mask = 0ULL;
+            uint64_t pending = 0ULL;
             bool overflow = false;
 
             auto get_valid = [&](uint8_t r) -> bool { return ((valid_mask >> r) & 1ULL) != 0ULL; };
@@ -614,6 +453,7 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
                 const uint8_t s0_dt = s_meta.src0_dtype[pc];
                 const uint8_t s1_dt = s_meta.src1_dtype[pc];
                 const uint8_t s2_dt = s_meta.src2_dtype[pc];
+                uint8_t chosen = 0u;
 
                 switch (op) {
                 case TQEX_EOP_COLUMN: {
@@ -816,36 +656,45 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
                     set_valid(dst, true);
                     break;
                 }
-                case TQEX_EOP_CAST: {
-                    if (!get_valid(s0)) {
-                        if (ins.result_type == TQEX_TCR_I128) write_slot16(dst, TileSlot16{0ULL, 0ULL});
-                        else write_u64(dst, 0ULL);
-                        set_valid(dst, false);
-                    } else if (s0_dt == TQEX_TCR_I128 && ins.result_type == TQEX_TCR_I128) {
-                        write_slot16(dst, read_slot16(s0));
-                        set_valid(dst, true);
-                    } else if (ins.result_type == TQEX_TCR_I128) {
-                        tqex_semantics::SignedI128 iv{0ULL, 0LL};
-                        EvalCastToI128(s0_dt, read_u64(s0), iv, overflow);
-                        write_slot16(dst, PackI128(iv));
-                        set_valid(dst, true);
-                    } else if (s0_dt == TQEX_TCR_I128) {
-                        uint64_t res = 0ULL;
-                        EvalCastFromI128(ins.result_type, UnpackI128(read_slot16(s0)), res,
-                                         overflow);
-                        write_u64(dst, res);
-                        set_valid(dst, true);
-                    } else {
-                        uint64_t res = 0ULL;
-                        tqex_expr::EvalCast64(s0_dt, ins.result_type, read_u64(s0), res, overflow);
-                        write_u64(dst, res);
-                        set_valid(dst, true);
+                case TQEX_EOP_CAST:
+                case TQEX_EOP_TRY_CAST: {
+                    const bool is_try = op == TQEX_EOP_TRY_CAST;
+                    const bool typed = (ins.flags & tqex_expr_cast::kLogicalCast) != 0u;
+                    const bool wide_dst = ins.result_type == TQEX_TCR_I128;
+                    tqex_semantics::SignedI128 value{};
+                    bool valid = get_valid(s0);
+                    if (valid) {
+                        if (s0_dt == TQEX_TCR_I128 || wide_dst) {
+                            const auto input = s0_dt == TQEX_TCR_I128 ? UnpackI128(read_slot16(s0))
+                                : tqex_semantics::SignedI128{read_u64(s0), 0LL};
+                            const auto spec = typed ? tqex_expr_cast::Decode(ins.imm_u64)
+                                                    : tqex_expr_cast::Spec{};
+                            valid = tqex_expr_cast::ConvertWide(spec, s0_dt, ins.result_type,
+                                                               input, value);
+                            if (!valid && !is_try) overflow = true;
+                        } else if (typed) {
+                            const auto r = tqex_expr_cast::CastLogical64(
+                                ins.imm_u64, s0_dt, ins.result_type, read_u64(s0), is_try);
+                            value.lo = r.value;
+                            valid = r.valid != 0u;
+                            if (r.failed) overflow = true;
+                        } else if (is_try) {
+                            tqex_expr::EvalTryCast64(s0_dt, ins.result_type, ins.aux_u8,
+                                                     read_u64(s0), value.lo, valid);
+                        } else {
+                            tqex_expr::EvalCast64(s0_dt, ins.result_type, read_u64(s0),
+                                                  value.lo, overflow);
+                            valid = !overflow;
+                        }
                     }
+                    if (wide_dst) write_slot16(dst, valid ? PackI128(value) : TileSlot16{0ULL, 0ULL});
+                    else write_u64(dst, valid ? value.lo : 0ULL);
+                    set_valid(dst, valid);
                     break;
                 }
                 case TQEX_EOP_CASE_WHEN: {
                     const bool take_then = get_valid(s0) && (read_u64(s0) != 0ULL);
-                    const uint8_t chosen = take_then ? s1 : s2;
+                    chosen = take_then ? s1 : s2;
                     if (tqex_expr::IsWide16DType(ins.result_type)) {
                         write_slot16(dst, read_slot16(chosen));
                     } else {
@@ -855,7 +704,7 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
                     break;
                 }
                 case TQEX_EOP_COALESCE: {
-                    const uint8_t chosen = get_valid(s0) ? s0 : s1;
+                    chosen = get_valid(s0) ? s0 : s1;
                     if (tqex_expr::IsWide16DType(ins.result_type)) {
                         write_slot16(dst, read_slot16(chosen));
                     } else {
@@ -1120,40 +969,6 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
                     set_valid(dst, true);
                     break;
                 }
-                case TQEX_EOP_TRY_CAST: {
-                    if (!get_valid(s0)) {
-                        if (ins.result_type == TQEX_TCR_I128) {
-                            write_slot16(dst, TileSlot16{0ULL, 0ULL});
-                        } else {
-                            write_u64(dst, 0ULL);
-                        }
-                        set_valid(dst, false);
-                    } else if (s0_dt == TQEX_TCR_I128 && ins.result_type == TQEX_TCR_I128) {
-                        write_slot16(dst, read_slot16(s0));
-                        set_valid(dst, true);
-                    } else if (ins.result_type == TQEX_TCR_I128) {
-                        tqex_semantics::SignedI128 iv{0ULL, 0LL};
-                        bool local_ov = false;
-                        EvalCastToI128(s0_dt, read_u64(s0), iv, local_ov);
-                        write_slot16(dst, local_ov ? TileSlot16{0ULL, 0ULL} : PackI128(iv));
-                        set_valid(dst, !local_ov);
-                    } else if (s0_dt == TQEX_TCR_I128) {
-                        uint64_t res = 0ULL;
-                        bool local_ov = false;
-                        EvalCastFromI128(ins.result_type, UnpackI128(read_slot16(s0)), res,
-                                         local_ov);
-                        write_u64(dst, local_ov ? 0ULL : res);
-                        set_valid(dst, !local_ov);
-                    } else {
-                        uint64_t res = 0ULL;
-                        bool tv = false;
-                        tqex_expr::EvalTryCast64(s0_dt, ins.result_type, ins.aux_u8, read_u64(s0),
-                                                 res, tv);
-                        write_u64(dst, res);
-                        set_valid(dst, tv);
-                    }
-                    break;
-                }
                 case TQEX_EOP_IS_TRUE:
                 case TQEX_EOP_IS_FALSE:
                 case TQEX_EOP_IS_NOT_TRUE:
@@ -1248,10 +1063,16 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
                 default:
                     break;
                 }
+                if (overflow || pending != 0ULL) {
+                    pending = tqex_expr::PropagateRowError(pending, overflow, op, dst, s0, s1, s2,
+                                                           chosen, s_meta.substr_mode[pc]);
+                    overflow = false;
+                }
             }
 
-            if (overflow) local_overflow = 1u;
             const uint8_t out_r = s_prog.output_reg;
+            overflow = ((pending >> out_r) & 1ULL) != 0ULL;
+            if (overflow) local_overflow = 1u;
             const bool out_valid = get_valid(out_r) && !overflow;
             if (out_valid) valid_flag = 1u;
             else if (!overflow) local_null = 1u;

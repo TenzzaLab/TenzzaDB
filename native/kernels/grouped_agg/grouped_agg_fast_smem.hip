@@ -1611,21 +1611,17 @@ __global__ void A3RleVariancePass2Kernel(GaggAggSet aggs, const uint32_t *d_run_
             const uint64_t cnt = p.u64_b[gid];
             if (cnt < 2ULL) continue;
             const double mean = p.f64_a[gid] / static_cast<double>(cnt);
-            const bool val_is_run_array =
-                (d_run_starts_or_null == nullptr) || (ad.val_col.row_count == num_runs);
-            if (val_is_run_array) {
-                if (!ColRowValid(ad.val_col, r)) continue;
-                const double d = LoadNumericAsDouble(ad.val_col, r) - mean;
-                AtomicAddF64(&p.f64_b[gid], d * d * static_cast<double>(w));
-                AtomicAddF64(&p.f64_c[gid], d * static_cast<double>(w));
-            } else {
-                for (uint32_t k = 0u; k < w; ++k) {
-                    const uint32_t row = start_row + k;
-                    if (!ColRowValid(ad.val_col, row)) continue;
-                    const double d = LoadNumericAsDouble(ad.val_col, row) - mean;
-                    AtomicAddF64(&p.f64_b[gid], d * d);
-                    AtomicAddF64(&p.f64_c[gid], d);
-                }
+            const bool compressed = !d_run_starts_or_null || ad.val_col.row_count == num_runs;
+            const uint32_t count = compressed ? 1u : w;
+            const double weight = compressed ? static_cast<double>(w) : 1.0;
+            for (uint32_t k = 0u; k < count; ++k) {
+                const uint32_t row = compressed ? static_cast<uint32_t>(r) : start_row + k;
+                if (!ColRowValid(ad.val_col, row)) continue;
+                const double x = LoadNumericAsDouble(ad.val_col, row);
+                if (ObserveVarianceAnchor(p, gid, mean, x)) continue;
+                const double d = x - mean;
+                AtomicAddF64(&p.f64_b[gid], d * d * weight);
+                AtomicAddF64(&p.f64_c[gid], d * weight);
             }
         }
     }

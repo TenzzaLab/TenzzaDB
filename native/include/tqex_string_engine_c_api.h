@@ -296,13 +296,29 @@ int32_t tqex_string_concat_v1(const TqexTcrColumnView *inputs,
                               TqexTcrColumnView *dst_out,
                               int32_t device_id);
 
+typedef enum TqexStringReplaceMode {
+    TQEX_REPLACE_ALL = 0,
+    TQEX_SPLIT_PART = 1,
+    TQEX_REPLACE_LITERAL_FIRST = 2,
+    TQEX_REPLACE_LITERAL_GLOBAL = 3,
+    TQEX_REPLACE_LITERAL_PREFIX = 4,
+    TQEX_REPLACE_LITERAL_SUFFIX = 5,
+    TQEX_REPLACE_LITERAL_WHOLE = 6
+} TqexStringReplaceMode;
+
 /* String REPLACE and SPLIT_PART (binary collation, exact DuckDB 1.3.0 semantics):
  *   op_mode == 0: REPLACE(src, from_str, to_str) — arg1=from, arg2=to; from_len==0 returns src
  *                 unchanged; non-overlapping left-to-right replacement; NULL src -> NULL.
  *   op_mode == 1: SPLIT_PART(src, delim_str, split_part_index) — arg1=delim; 1-based positive
  *                 index or negative index counting from end; split_part_index == 0 fails closed
  *                 with TQEX_STRING_ERR_UNSUPPORTED_OP; delim_len==0 splits by UTF-8 codepoint
- *                 matching DuckDB 1.3.0; out-of-range -> non-NULL ""; NULL src -> NULL. */
+ *                 matching DuckDB 1.3.0; out-of-range -> non-NULL ""; NULL src -> NULL.
+ *   op_mode 2..6: literal REGEXP_REPLACE subset. The host passes a validated, anchor-stripped
+ *                 literal in arg1 and literal output bytes in arg2, with no capture expansion.
+ *                 FIRST replaces one leftmost match, GLOBAL all non-overlapping matches.
+ *                 PREFIX, SUFFIX and WHOLE require the corresponding input boundaries.
+ *                 An empty GLOBAL pattern matches at UTF-8 codepoint boundaries including end.
+ *                 No match returns src unchanged; NULL src -> NULL. */
 int32_t tqex_string_replace_split_v1(const TqexTcrColumnView *src_col,
                                      uint8_t op_mode,
                                      const char *h_arg1,
@@ -351,6 +367,40 @@ int32_t tqex_string_case_when_v1(const TqexTcrColumnView *conds,
 int32_t tqex_string_cast_int_to_varchar_v1(const TqexTcrColumnView *src_col,
                                            TqexTcrColumnView *dst_out,
                                            int32_t device_id);
+
+/* A logical formatting domain is separate from the physical FLAT column dtype. */
+typedef enum TqexTextDomain {
+    TQEX_TEXT_INT_OR_BOOL = 0,
+    TQEX_TEXT_DECIMAL = 1,       /* scaled I64 up to precision 18, I128 otherwise */
+    TQEX_TEXT_HUGEINT = 2,
+    TQEX_TEXT_BIASED_UHUGEINT = 3, /* I128 with the unsigned high bit flipped */
+    TQEX_TEXT_UUID = 4,            /* DuckDB's sign-biased UUID representation */
+    TQEX_TEXT_DATE_DAYS = 5,
+    TQEX_TEXT_TIME_US = 6,
+    TQEX_TEXT_TIMESTAMP_S = 7,
+    TQEX_TEXT_TIMESTAMP_MS = 8,
+    TQEX_TEXT_TIMESTAMP_US = 9,
+    TQEX_TEXT_TIMESTAMP_NS = 10,
+    TQEX_TEXT_BLOB = 11             /* raw bytes and offsets, no UTF-8 conversion */
+} TqexTextDomain;
+
+typedef struct TqexTextFormat {
+    uint8_t domain;
+    uint8_t precision; /* DECIMAL only, 1..38 */
+    uint8_t scale;     /* DECIMAL only, 0..precision */
+    uint8_t reserved;  /* must be zero */
+} TqexTextFormat;
+
+/* Format a FLAT column into FLAT VARCHAR. Caller supplies offsets[row_count+1]
+ * and optional lengths[row_count], and passes NULL data with byte_count=0.
+ * On success, dst_out->data owns exactly byte_count bytes allocated via
+ * tqex_tcr_device_alloc_v1 (NULL for zero bytes). Release with tqex_tcr_device_free_v1.
+ * The unchanged validity mask aliases the input and remains owned by the caller.
+ * A buffer-too-small result reports the required byte_count without transferring ownership. */
+int32_t tqex_string_cast_typed_to_varchar_v1(const TqexTcrColumnView *src_col,
+                                             const TqexTextFormat *format,
+                                             TqexTcrColumnView *dst_out,
+                                             int32_t device_id);
 
 #ifdef __cplusplus
 }

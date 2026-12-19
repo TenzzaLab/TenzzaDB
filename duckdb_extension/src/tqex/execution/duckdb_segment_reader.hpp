@@ -6,6 +6,7 @@
 #ifdef TQEX_PACKED_VARCHAR_130
 
 #include "runtime/table_cache_invalidation.hpp"
+#include "tqex/execution/storage_workers.hpp"
 #include "tqex_gpu_column_store_c_api.h"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -1814,17 +1815,10 @@ inline bool ReadPersistentFixedColumnSegmentsParallel(ClientContext &ctx, DuckTa
         DirectReadOnlyFileView::AcquireForAttached(dt.ParentCatalog().GetAttached(), &direct_bm);
 
     const size_t num_rgs = rgs.size();
-    const size_t hw_threads = static_cast<size_t>(std::thread::hardware_concurrency());
-    const size_t direct_cap = std::min<size_t>(20u, std::max<size_t>(12u, hw_threads));
-    const size_t thread_upper_cap = (direct_view && num_rgs >= 4u) ? direct_cap : 8u;
-    const size_t capped_threads =
-        std::max<size_t>(1u, std::min<size_t>(thread_upper_cap, max_threads));
-    const size_t num_threads =
-        (num_rgs >= 4u && capped_threads > 1u)
-            ? std::min<size_t>(capped_threads, std::max<size_t>(1u, (num_rgs + 1u) / 2u))
-            : 1u;
+    const size_t num_threads = storage_workers::ForSegments(ctx, num_rgs, max_threads);
 
-    if (num_threads <= 1u) {
+    // A single reader on a large mapped column still uses the look-ahead loop.
+    if (num_threads == 1u && !(direct_view && direct_bm && num_rgs >= 4u)) {
         out.owner.direct_view = direct_view;
         out.owner.direct_block_manager = direct_bm;
         out.owner.direct_view_resolved = true;
@@ -1933,30 +1927,7 @@ inline bool ReadPersistentFixedColumnSegmentsParallel(ClientContext &ctx, DuckTa
         }
     };
 
-    std::vector<std::thread> threads;
-    threads.reserve(num_threads - 1u);
-    try {
-        for (size_t t = 1u; t < num_threads; ++t) {
-            threads.push_back(std::thread(worker_fn, t));
-        }
-    } catch (...) {
-        failed.store(true, std::memory_order_release);
-        for (size_t i = 0; i < threads.size(); ++i) {
-            if (threads[i].joinable()) {
-                threads[i].join();
-            }
-        }
-        out.Clear();
-        return false;
-    }
-    worker_fn(0u);
-    for (size_t i = 0; i < threads.size(); ++i) {
-        if (threads[i].joinable()) {
-            threads[i].join();
-        }
-    }
-
-    if (failed.load(std::memory_order_acquire)) {
+    if (!storage_workers::Run(num_threads, failed, worker_fn)) {
         out.Clear();
         return false;
     }
@@ -1980,7 +1951,7 @@ template <class T>
 inline bool ReadPersistentFixedColumnSegments(ClientContext &ctx, DuckTableEntry &dt,
                                               StorageIndex col_idx,
                                               FixedCompSegmentBatch &out) {
-    return ReadPersistentFixedColumnSegmentsParallel<T>(ctx, dt, col_idx, out, 20u);
+    return ReadPersistentFixedColumnSegmentsParallel<T>(ctx, dt, col_idx, out, storage_workers::SessionLimit(ctx));
 }
 
 inline bool ReadPersistentFixedColumnSegmentsParallel(ClientContext &ctx, DuckTableEntry &dt,
@@ -2029,7 +2000,7 @@ inline bool ReadPersistentFixedColumnSegmentsParallel(ClientContext &ctx, DuckTa
 inline bool ReadPersistentFixedColumnSegments(ClientContext &ctx, DuckTableEntry &dt,
                                               StorageIndex col_idx, const LogicalType &col_type,
                                               FixedCompSegmentBatch &out) {
-    return ReadPersistentFixedColumnSegmentsParallel(ctx, dt, col_idx, col_type, out, 20u);
+    return ReadPersistentFixedColumnSegmentsParallel(ctx, dt, col_idx, col_type, out, storage_workers::SessionLimit(ctx));
 }
 
 // Convenience helper for sparse-RG loading: initializes a scan in a specific RowGroup of `coll`
@@ -3017,17 +2988,10 @@ inline bool ReadPersistentVarcharColumnSegmentsParallel(ClientContext &ctx, Duck
         DirectReadOnlyFileView::AcquireForAttached(dt.ParentCatalog().GetAttached(), &direct_bm);
 
     const size_t num_rgs = rgs.size();
-    const size_t hw_threads = static_cast<size_t>(std::thread::hardware_concurrency());
-    const size_t direct_cap = std::min<size_t>(20u, std::max<size_t>(12u, hw_threads));
-    const size_t thread_upper_cap = (direct_view && num_rgs >= 4u) ? direct_cap : 8u;
-    const size_t capped_threads =
-        std::max<size_t>(1u, std::min<size_t>(thread_upper_cap, max_threads));
-    const size_t num_threads =
-        (num_rgs >= 4u && capped_threads > 1u)
-            ? std::min<size_t>(capped_threads, std::max<size_t>(1u, (num_rgs + 1u) / 2u))
-            : 1u;
+    const size_t num_threads = storage_workers::ForSegments(ctx, num_rgs, max_threads);
 
-    if (num_threads <= 1u) {
+    // A single reader on a large mapped column still uses the look-ahead loop.
+    if (num_threads == 1u && !(direct_view && direct_bm && num_rgs >= 4u)) {
         out.owner.direct_view = direct_view;
         out.owner.direct_block_manager = direct_bm;
         out.owner.direct_view_resolved = true;
@@ -3136,30 +3100,7 @@ inline bool ReadPersistentVarcharColumnSegmentsParallel(ClientContext &ctx, Duck
         }
     };
 
-    std::vector<std::thread> threads;
-    threads.reserve(num_threads - 1u);
-    try {
-        for (size_t t = 1u; t < num_threads; ++t) {
-            threads.push_back(std::thread(worker_fn, t));
-        }
-    } catch (...) {
-        failed.store(true, std::memory_order_release);
-        for (size_t i = 0; i < threads.size(); ++i) {
-            if (threads[i].joinable()) {
-                threads[i].join();
-            }
-        }
-        out.Clear();
-        return false;
-    }
-    worker_fn(0u);
-    for (size_t i = 0; i < threads.size(); ++i) {
-        if (threads[i].joinable()) {
-            threads[i].join();
-        }
-    }
-
-    if (failed.load(std::memory_order_acquire)) {
+    if (!storage_workers::Run(num_threads, failed, worker_fn)) {
         out.Clear();
         return false;
     }
@@ -3184,7 +3125,7 @@ inline bool ReadPersistentVarcharColumnSegments(ClientContext &ctx, DuckTableEnt
                                                 VarcharNativeSegmentBatch &out,
                                                 bool allow_overflow_seg_fallback = true) {
     return ReadPersistentVarcharColumnSegmentsParallel(ctx, dt, col_idx, out,
-                                                       allow_overflow_seg_fallback, 20u);
+                                                       allow_overflow_seg_fallback, storage_workers::SessionLimit(ctx));
 }
 
 inline bool ReadPersistentVarcharRowGroupByIdx(ClientContext &ctx, RowGroupCollection &coll,

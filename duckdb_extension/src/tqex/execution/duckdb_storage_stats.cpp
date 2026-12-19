@@ -119,6 +119,8 @@ const char *ColLayoutToName(int32_t col_layout_enum) {
         return "COL_VARCHAR_NATIVE_COMP";
     case tqex_gpu_store::COL_FIXED_COMP:
         return "COL_FIXED_COMP";
+    case tqex_gpu_store::COL_FIXED_128:
+        return "COL_FIXED_128";
     case tqex_gpu_store::COL_ABSENT:
     default:
         return "COL_ABSENT";

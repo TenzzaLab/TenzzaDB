@@ -13,6 +13,7 @@
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/planner/column_binding.hpp"
+#include "duckdb/storage/storage_index.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -22,6 +23,7 @@
 namespace duckdb {
 
 class ClientContext;
+class DuckTableEntry;
 
 namespace tqex {
 
@@ -41,7 +43,10 @@ public:
 
     // Returns a zero-copy ref-counted view sharing the same underlying GPU allocation.
     TcrDeviceBuffer Share() const;
-    bool IsUnique() const { return !block_ || block_.use_count() == 1; }
+    bool IsReadOnly() const;
+    bool IsUnique() const { return !block_ || (!IsReadOnly() && block_.use_count() == 1); }
+    static TcrDeviceBuffer Borrow(const void *ptr, uint64_t bytes, int32_t device_id,
+                                  const std::shared_ptr<void> &owner);
 
     // Adopts ownership of a raw pointer allocated via tqex_tcr_device_alloc_v1 (O(1) zero-copy).
     static TcrDeviceBuffer Adopt(void *raw_ptr, uint64_t bytes, int32_t device_id);
@@ -85,6 +90,9 @@ struct TcrDeviceColumn {
     uint64_t ref_table_rows;
     uint32_t ref_col_idx;
 
+    // Tiny host results keep their owner alive across projections. ref_col_idx
+    // is the physical source ordinal, independent of SQL ColumnBinding.
+    shared_ptr<ColumnDataCollection> host_source;
     TcrDeviceBuffer data;
     TcrDeviceBuffer offsets;    // VARCHAR: uint32_t[row_count + 1]
     TcrDeviceBuffer lengths;    // VARCHAR: uint32_t[row_count]
@@ -97,7 +105,7 @@ struct TcrDeviceColumn {
     TcrDeviceColumn(const TcrDeviceColumn &) = delete;
     TcrDeviceColumn &operator=(const TcrDeviceColumn &) = delete;
 
-    bool IsFlat() const { return storage_kind == TQEX_TCR_STORAGE_FLAT; }
+    bool IsFlat() const { return !host_source && storage_kind == TQEX_TCR_STORAGE_FLAT; }
     bool IsStoreRef() const { return storage_kind != TQEX_TCR_STORAGE_FLAT; }
 
     TqexTcrColumnView MakeView() const;
@@ -169,6 +177,10 @@ TcrDeviceColumn MakeAllNullColumnOnGpu(const LogicalType &logical_type, uint64_t
 // Produces an I32 sequence [start, start + 1, ..., start + count - 1] on GPU.
 TcrDeviceBuffer MakeArangeI32OnGpu(int64_t start, uint64_t count, int32_t device_id);
 
+shared_ptr<ColumnDataCollection> TryProjectHostCollectionByMap(
+    ClientContext &client, const shared_ptr<ColumnDataCollection> &in_coll,
+    const vector<idx_t> &proj_map, const vector<LogicalType> &expected_types);
+
 // Bidirectional DuckDB <-> GPU VRAM converters.
 TcrDeviceTable UploadCollectionToTcrTable(const ColumnDataCollection &src,
                                           const vector<ColumnBinding> &bindings,
@@ -176,6 +188,13 @@ TcrDeviceTable UploadCollectionToTcrTable(const ColumnDataCollection &src,
 
 TcrDeviceColumn UploadVectorToTcrColumn(Vector &src_vec, uint64_t count,
                                         const LogicalType &logical_type, int32_t device_id);
+
+// Only checkpointed physical DuckDB columns in original row order may be
+// published. Selected rows are a query-local result and are never retained.
+bool TryLoadWideBaseColumn(ClientContext &ctx, DuckTableEntry &table, uint64_t table_hash,
+                           uint64_t rows, const StorageIndex &index, const LogicalType &type,
+                           int32_t device_id, TcrDeviceColumn &out,
+                           const int32_t *selected_ids = nullptr, uint64_t selected_rows = 0);
 
 struct TcrHostColumnSlab {
     LogicalType logical_type;

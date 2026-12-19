@@ -7,6 +7,7 @@
 #include "expr_engine/expr_vm_device_eval.hpp"
 #include "include/tqex_grouped_agg_v2_c_api.h"
 #include "include/tqex_tcr_primitives_c_api.h"
+#include "kernels/grouped_agg/grouped_agg_variance.hpp"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
@@ -704,12 +705,6 @@ struct GaggAggSet {
     GaggAggDesc aggs[TQEX_GROUPED_AGG_MAX_AGGS];
 };
 
-struct WelfordState {
-    uint64_t count;
-    double mean;
-    double m2;
-};
-
 struct GaggPartialAggState {
     uint64_t u0; // count / sum_i128.lo / ord_key / best_row_id
     uint64_t u1; // sum_i128.hi / valid_cnt
@@ -992,18 +987,6 @@ __host__ __device__ inline bool RowPassesFilter(const uint64_t *global_filter,
     if (global_filter != nullptr && !RowIsValid(global_filter, row)) return false;
     if (agg_filter != nullptr && !RowIsValid(agg_filter, row)) return false;
     return true;
-}
-
-__host__ __device__ inline bool IsFiniteF64(double x) {
-    return (tqex_semantics::DoubleToBits(x) & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
-}
-
-__host__ __device__ inline double SqrtF64(double x) {
-#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    return sqrt(x);
-#else
-    return std::sqrt(x);
-#endif
 }
 
 __host__ __device__ inline double SignedI128ToDouble(tqex_semantics::SignedI128 v) {
@@ -2128,14 +2111,10 @@ __host__ __device__ inline uint64_t EncodeTotalOrderKey64Fixed(const GaggDeviceC
         }
         const int64_t v = ReadNarrowedSignedI64(col.data, col.fixed_width, row);
         switch (col.dtype) {
-        case TQEX_TCR_I8:
-            return static_cast<uint64_t>(static_cast<uint8_t>(static_cast<int8_t>(v)) ^ 0x80u);
-        case TQEX_TCR_I16:
-            return static_cast<uint64_t>(static_cast<uint16_t>(static_cast<int16_t>(v)) ^ 0x8000u);
-        case TQEX_TCR_I32:
-            return static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(v)) ^ 0x80000000u);
-        case TQEX_TCR_I64:
-            return static_cast<uint64_t>(v) ^ 0x8000000000000000ULL;
+        case TQEX_TCR_I8: return tqex_expr_inline::SignedOrderBits<uint8_t>(v);
+        case TQEX_TCR_I16: return tqex_expr_inline::SignedOrderBits<uint16_t>(v);
+        case TQEX_TCR_I32: return tqex_expr_inline::SignedOrderBits<uint32_t>(v);
+        case TQEX_TCR_I64: return tqex_expr_inline::SignedOrderBits<uint64_t>(v);
         case TQEX_TCR_U8:   return static_cast<uint64_t>(static_cast<uint8_t>(v));
         case TQEX_TCR_U16:  return static_cast<uint64_t>(static_cast<uint16_t>(v));
         case TQEX_TCR_U32:  return static_cast<uint64_t>(static_cast<uint32_t>(v));
@@ -2146,17 +2125,13 @@ __host__ __device__ inline uint64_t EncodeTotalOrderKey64Fixed(const GaggDeviceC
     }
     switch (col.dtype) {
     case TQEX_TCR_I8:
-        return static_cast<uint64_t>(static_cast<uint8_t>(static_cast<const int8_t *>(col.data)[row]) ^
-                                     0x80u);
+        return tqex_expr_inline::SignedOrderBits<uint8_t>(static_cast<const int8_t *>(col.data)[row]);
     case TQEX_TCR_I16:
-        return static_cast<uint64_t>(
-            static_cast<uint16_t>(static_cast<const int16_t *>(col.data)[row]) ^ 0x8000u);
+        return tqex_expr_inline::SignedOrderBits<uint16_t>(static_cast<const int16_t *>(col.data)[row]);
     case TQEX_TCR_I32:
-        return static_cast<uint64_t>(
-            static_cast<uint32_t>(static_cast<const int32_t *>(col.data)[row]) ^ 0x80000000u);
+        return tqex_expr_inline::SignedOrderBits<uint32_t>(static_cast<const int32_t *>(col.data)[row]);
     case TQEX_TCR_I64:
-        return static_cast<uint64_t>(static_cast<const int64_t *>(col.data)[row]) ^
-               0x8000000000000000ULL;
+        return tqex_expr_inline::SignedOrderBits<uint64_t>(static_cast<const int64_t *>(col.data)[row]);
     case TQEX_TCR_U8:   return static_cast<const uint8_t *>(col.data)[row];
     case TQEX_TCR_U16:  return static_cast<const uint16_t *>(col.data)[row];
     case TQEX_TCR_U32:  return static_cast<const uint32_t *>(col.data)[row];
@@ -2184,18 +2159,16 @@ __host__ __device__ inline void DecodeTotalOrderKey64(void *dst, int32_t dtype, 
                                                       uint64_t key) {
     switch (dtype) {
     case TQEX_TCR_I8:
-        static_cast<int8_t *>(dst)[idx] = static_cast<int8_t>(static_cast<uint8_t>(key) ^ 0x80u);
+        static_cast<int8_t *>(dst)[idx] = static_cast<int8_t>(tqex_expr_inline::SignedOrderBits<uint8_t>(key));
         break;
     case TQEX_TCR_I16:
-        static_cast<int16_t *>(dst)[idx] =
-            static_cast<int16_t>(static_cast<uint16_t>(key) ^ 0x8000u);
+        static_cast<int16_t *>(dst)[idx] = static_cast<int16_t>(tqex_expr_inline::SignedOrderBits<uint16_t>(key));
         break;
     case TQEX_TCR_I32:
-        static_cast<int32_t *>(dst)[idx] =
-            static_cast<int32_t>(static_cast<uint32_t>(key) ^ 0x80000000u);
+        static_cast<int32_t *>(dst)[idx] = static_cast<int32_t>(tqex_expr_inline::SignedOrderBits<uint32_t>(key));
         break;
     case TQEX_TCR_I64:
-        static_cast<int64_t *>(dst)[idx] = static_cast<int64_t>(key ^ 0x8000000000000000ULL);
+        static_cast<int64_t *>(dst)[idx] = static_cast<int64_t>(tqex_expr_inline::SignedOrderBits<uint64_t>(key));
         break;
     case TQEX_TCR_U8:   static_cast<uint8_t *>(dst)[idx] = static_cast<uint8_t>(key); break;
     case TQEX_TCR_U16:  static_cast<uint16_t *>(dst)[idx] = static_cast<uint16_t>(key); break;
@@ -2516,65 +2489,6 @@ static __host__ __device__ __noinline__ int CompareKeyTuples(const GaggKeySet &k
 }
 
 // ---------------------------------------------------------------------------
-// Welford Parallel Merge & Finalization (DuckDB 1.3.0 Parity)
-// ---------------------------------------------------------------------------
-
-__host__ __device__ inline void WelfordAdd(WelfordState &st, double x) {
-    if (st.count == 0ULL) {
-        st.count = 1ULL;
-        st.mean = x;
-        st.m2 = 0.0;
-        return;
-    }
-    const uint64_t n = st.count + 1ULL;
-    const double delta = x - st.mean;
-    st.mean += delta / static_cast<double>(n);
-    const double delta2 = x - st.mean;
-    st.m2 += delta * delta2;
-    st.count = n;
-}
-
-__host__ __device__ inline WelfordState WelfordMerge(WelfordState a, WelfordState b) {
-    if (a.count == 0ULL) return b;
-    if (b.count == 0ULL) return a;
-    WelfordState out{};
-    out.count = a.count + b.count;
-    const double na = static_cast<double>(a.count);
-    const double nb = static_cast<double>(b.count);
-    const double n = static_cast<double>(out.count);
-    const double delta = b.mean - a.mean;
-    out.mean = a.mean + delta * (nb / n);
-    out.m2 = a.m2 + b.m2 + delta * delta * (na * nb / n);
-    return out;
-}
-
-__host__ __device__ inline bool FinalizeVarianceOp(int32_t op, uint64_t count, double m2,
-                                                   double &out_val) {
-    if (count == 0ULL) {
-        out_val = 0.0;
-        return false;
-    }
-    if (op == TQEX_GAGG_OP_VAR_SAMP || op == TQEX_GAGG_OP_STDDEV_SAMP) {
-        if (count < 2ULL) {
-            out_val = 0.0;
-            return false;
-        }
-        double v = m2 / static_cast<double>(count - 1ULL);
-        if (IsFiniteF64(v) && v < 0.0) v = 0.0;
-        out_val = (op == TQEX_GAGG_OP_STDDEV_SAMP) ? SqrtF64(v) : v;
-        return true;
-    }
-    if (count == 1ULL) {
-        out_val = 0.0;
-        return true;
-    }
-    double v = m2 / static_cast<double>(count);
-    if (IsFiniteF64(v) && v < 0.0) v = 0.0;
-    out_val = (op == TQEX_GAGG_OP_STDDEV_POP) ? SqrtF64(v) : v;
-    return true;
-}
-
-// ---------------------------------------------------------------------------
 // Portable Lock-Free Device Atomics (Zero Spin-Locks, CUDA + ROCm Safe)
 // ---------------------------------------------------------------------------
 
@@ -2880,6 +2794,20 @@ __device__ inline uint64_t AtomicCasU64(uint64_t *addr, uint64_t expected, uint6
     return static_cast<uint64_t>(atomicCAS(reinterpret_cast<unsigned long long *>(addr),
                                            static_cast<unsigned long long>(expected),
                                            static_cast<unsigned long long>(desired)));
+}
+
+// Rare two-pass groups reuse the correction slot as a finite anchor.
+// Distinct values at this magnitude produce a nonrepresentable M2. A
+// zero cannot be the sole value of an extreme group, so zero remains the
+// empty sentinel. No scratch allocation or host synchronization is needed.
+__device__ inline bool ObserveVarianceAnchor(const AggSoaPtrs &p, uint32_t g,
+                                             double mean, double x) {
+    if (!NeedsVarianceAnchor(mean)) return false;
+    const uint64_t bits = tqex_semantics::DoubleToBits(x);
+    const uint64_t prior = AtomicCasU64(reinterpret_cast<uint64_t *>(p.f64_c + g), 0ULL, bits);
+    if (!IsFiniteF64(x) || x == 0.0 || (prior != 0ULL && bits != prior))
+        AtomicOrU64(reinterpret_cast<uint64_t *>(p.f64_b + g), 0x7FF8000000000000ULL);
+    return true;
 }
 
 __device__ inline void AtomicAddF64(double *addr, double val) {
@@ -5097,6 +5025,7 @@ __device__ inline void SmemVar2AccumulateRow(const GaggAggSet &aggs, const AggSo
         const uint64_t cnt = p.u64_b[gid];
         if (cnt < 2ULL) continue;
         const double mean = p.f64_a[gid] / static_cast<double>(cnt);
+        if (ObserveVarianceAnchor(p, gid, mean, xv)) continue;
         const double d = xv - mean;
         if (hit_smem) {
             const uint32_t base = static_cast<uint32_t>(s_var_off[a]) * comb_slots;
@@ -5462,23 +5391,16 @@ __device__ inline uint8_t FinalizeSingleAggToDst(const GaggAggDesc &ad, const Ag
     case TQEX_GAGG_OP_VAR_POP:
     case TQEX_GAGG_OP_STDDEV_SAMP:
     case TQEX_GAGG_OP_STDDEV_POP: {
-        uint64_t cnt = 0ULL;
-        double m2 = 0.0;
-        if (use_welford_soa != 0u && p.wf != nullptr) {
-            cnt = p.wf[g].count;
-            m2 = p.wf[g].m2;
-        } else {
-            cnt = p.u64_b[g];
-            if (cnt >= 2ULL) {
-                const double raw_m2 = p.f64_b[g];
-                const double corr = p.f64_c[g];
-                m2 = IsFiniteF64(raw_m2) && IsFiniteF64(corr)
-                         ? (raw_m2 - (corr * corr) / static_cast<double>(cnt))
-                         : raw_m2;
-            }
-        }
+        const WelfordState state = use_welford_soa != 0u && p.wf != nullptr
+            ? p.wf[g] : FinishTwoPassVariance(p.u64_b[g], p.f64_a[g], p.f64_b[g], p.f64_c[g]);
         double out_v = 0.0;
-        if (FinalizeVarianceOp(ad.agg_op, cnt, m2, out_v)) { WriteF64Dst(dst_data, dst_dtype, dst_i, out_v); return 1u; }
+        if (FinalizeVarianceOp(ad.agg_op, state.count, state.m2, out_v)) {
+            // DuckDB validates non-NULL variance and standard deviation
+            // after applying the population and sample cardinality rules.
+            if (!IsFiniteF64(out_v)) atomicOr(d_overflow, 1u);
+            WriteF64Dst(dst_data, dst_dtype, dst_i, out_v);
+            return 1u;
+        }
         WriteF64Dst(dst_data, dst_dtype, dst_i, 0.0);
         return 0u;
     }

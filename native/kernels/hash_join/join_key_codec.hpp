@@ -88,6 +88,34 @@ TQEX_JCODEC_HD inline bool IsNotDistinctFromBit(uint32_t mask, uint32_t key_idx)
     return ((mask >> key_idx) & 1u) != 0u;
 }
 
+// Preserve the order of the referenced columns so the build/probe boundary
+// stays contiguous. Projection-only columns do not consume expression slots.
+inline bool CompactJoinProgramInputs(const TqexExprProgramDesc &src, uint64_t column_count,
+                                     TqexExprProgramDesc &compact, uint8_t *original) {
+    static_assert(TQEX_EXPR_MAX_INSTRUCTIONS <= UINT8_MAX, "Expression input index too narrow");
+    if (!src.num_instructions || src.num_instructions > TQEX_EXPR_MAX_INSTRUCTIONS ||
+        src.num_inputs > column_count) return false;
+    uint8_t map[UINT8_MAX + 1u]{};
+    for (uint16_t pc = 0; pc < src.num_instructions; ++pc) {
+        const auto &ins = src.instructions[pc];
+        if (ins.opcode != TQEX_EOP_COLUMN) continue;
+        if (ins.src0_reg >= column_count || (src.num_inputs && ins.src0_reg >= src.num_inputs)) return false;
+        map[ins.src0_reg] = 1u;
+    }
+    compact = src;
+    compact.num_inputs = 0u;
+    for (uint32_t i = 0; i <= UINT8_MAX; ++i) {
+        if (!map[i]) continue;
+        original[compact.num_inputs] = static_cast<uint8_t>(i);
+        map[i] = compact.num_inputs++;
+    }
+    for (uint16_t pc = 0; pc < compact.num_instructions; ++pc) {
+        auto &ins = compact.instructions[pc];
+        if (ins.opcode == TQEX_EOP_COLUMN) ins.src0_reg = map[ins.src0_reg];
+    }
+    return true;
+}
+
 TQEX_JCODEC_HD inline uint64_t SplitMix64(uint64_t x) {
     x += 0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
@@ -425,6 +453,88 @@ TQEX_JCODEC_HD inline bool VerifyJoinRowPairExact(const JoinKeyColumnDevice *bui
         }
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Key-Level 3-Valued Comparisons & Canonical Sort-Range Encoders
+// ---------------------------------------------------------------------------
+
+TQEX_JCODEC_HD inline int64_t LoadSignedI64(const JoinKeyColumnDevice &col, uint64_t row) {
+    switch (col.dtype) {
+    case TQEX_TCR_I8:  return static_cast<int64_t>(static_cast<const int8_t *>(col.data)[row]);
+    case TQEX_TCR_I16: return static_cast<int64_t>(static_cast<const int16_t *>(col.data)[row]);
+    case TQEX_TCR_I32: return static_cast<int64_t>(static_cast<const int32_t *>(col.data)[row]);
+    case TQEX_TCR_I64: return static_cast<const int64_t *>(col.data)[row];
+    default: return 0LL;
+    }
+}
+
+TQEX_JCODEC_HD inline uint64_t EncodeSortableU64(const JoinKeyColumnDevice &col, uint64_t row) {
+    switch (col.dtype) {
+    case TQEX_TCR_I8:
+    case TQEX_TCR_I16:
+    case TQEX_TCR_I32:
+    case TQEX_TCR_I64:
+        return static_cast<uint64_t>(LoadSignedI64(col, row)) ^ 0x8000000000000000ULL;
+    case TQEX_TCR_U8:   return static_cast<const uint8_t *>(col.data)[row];
+    case TQEX_TCR_U16:  return static_cast<const uint16_t *>(col.data)[row];
+    case TQEX_TCR_U32:  return static_cast<const uint32_t *>(col.data)[row];
+    case TQEX_TCR_U64:  return static_cast<const uint64_t *>(col.data)[row];
+    case TQEX_TCR_BOOL: return (static_cast<const uint8_t *>(col.data)[row] != 0u) ? 1ULL : 0ULL;
+    case TQEX_TCR_F32:
+        return tqex_semantics::FloatTotalOrderKey(static_cast<const float *>(col.data)[row]);
+    case TQEX_TCR_F64:
+        return tqex_semantics::DoubleTotalOrderKey(static_cast<const double *>(col.data)[row]);
+    default:
+        return 0ULL;
+    }
+}
+
+// 3-valued comparison: 1 (TRUE), 0 (FALSE), -1 (UNKNOWN) for probe[prow] <cmp_op> build[brow].
+TQEX_JCODEC_HD inline int8_t CompareKeyPair3Val(const JoinKeyColumnDevice &bcol, uint64_t brow,
+                                                     const JoinKeyColumnDevice &pcol, uint64_t prow,
+                                                     uint8_t cmp_op, bool is_ndf) {
+    const bool bv = !bcol.has_nulls || tqex_join_codec::RowIsValid(bcol.valid_bits, brow);
+    const bool pv = !pcol.has_nulls || tqex_join_codec::RowIsValid(pcol.valid_bits, prow);
+    if (!bv || !pv) {
+        if (is_ndf && cmp_op == TQEX_JOIN_CMP_EQ) return (!bv && !pv) ? int8_t{1} : int8_t{0};
+        if (is_ndf && cmp_op == TQEX_JOIN_CMP_NEQ) return (!bv && !pv) ? int8_t{0} : int8_t{1};
+        return int8_t{-1};
+    }
+
+    int cmp = 0;
+    if (pcol.dtype == TQEX_TCR_VARCHAR) {
+        tqex_join_codec::JoinStringByteCursor pc, bc;
+        pc.Init(pcol.str, prow);
+        bc.Init(bcol.str, brow);
+        uint8_t pb = 0u, bb = 0u;
+        for (;;) {
+            const bool pok = pc.NextByte(pb), bok = bc.NextByte(bb);
+            if (!pok && !bok) { cmp = 0; break; }
+            if (!pok) { cmp = -1; break; }
+            if (!bok) { cmp = 1; break; }
+            if (pb != bb) { cmp = (pb < bb) ? -1 : 1; break; }
+        }
+    } else if (pcol.dtype == TQEX_TCR_I128) {
+        const TqexTcrI128 p128 = static_cast<const TqexTcrI128 *>(pcol.data)[prow];
+        const TqexTcrI128 b128 = static_cast<const TqexTcrI128 *>(bcol.data)[brow];
+        cmp = tqex_semantics::CmpI128(tqex_semantics::SignedI128{p128.lo, p128.hi},
+                                      tqex_semantics::SignedI128{b128.lo, b128.hi});
+    } else {
+        const uint64_t pk = EncodeSortableU64(pcol, prow);
+        const uint64_t bk = EncodeSortableU64(bcol, brow);
+        cmp = (pk < bk) ? -1 : ((pk > bk) ? 1 : 0);
+    }
+
+    switch (cmp_op) {
+    case TQEX_JOIN_CMP_EQ:  return (cmp == 0) ? int8_t{1} : int8_t{0};
+    case TQEX_JOIN_CMP_LT:  return (cmp < 0)  ? int8_t{1} : int8_t{0};
+    case TQEX_JOIN_CMP_LE:  return (cmp <= 0) ? int8_t{1} : int8_t{0};
+    case TQEX_JOIN_CMP_GT:  return (cmp > 0)  ? int8_t{1} : int8_t{0};
+    case TQEX_JOIN_CMP_GE:  return (cmp >= 0) ? int8_t{1} : int8_t{0};
+    case TQEX_JOIN_CMP_NEQ: return (cmp != 0) ? int8_t{1} : int8_t{0};
+    default: return int8_t{0};
+    }
 }
 
 // ---------------------------------------------------------------------------

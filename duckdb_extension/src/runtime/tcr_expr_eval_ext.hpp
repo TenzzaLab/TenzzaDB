@@ -39,6 +39,9 @@ bool ValidateExtendedStrftimeFormat(const std::string &fmt, std::string &fail_re
 bool ValidateExtendedRegexpPatternAndOptions(const std::string &pat, const std::string &opts,
                                              std::string &fail_reason);
 
+// Same bound-argument and RE2 literal checks used during execution.
+bool CanEvalLiteralRegexpReplace(const BoundFunctionExpression &fn);
+
 // Plan-time helper: returns true iff `expr` is a supported constant INTERVAL expression
 // (bound constant, cast from constant VARCHAR, or constant to_months/to_days/etc.).
 bool IsSupportedConstantIntervalExpr(const Expression &expr);
@@ -77,7 +80,7 @@ bool TryEvalStringConcatOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &
                               const BoundFunctionExpression &fn, ExprLoweringSite site,
                               TcrDeviceColumn &out_col);
 
-// Evaluates `replace(s, const_from, const_to)` on GPU via `tqex_string_replace_split_v1(mode=0)`.
+// Evaluates REPLACE and literal REGEXP_REPLACE via tqex_string_replace_split_v1.
 bool TryEvalStringReplaceOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
                                const BoundFunctionExpression &fn, ExprLoweringSite site,
                                TcrDeviceColumn &out_col);

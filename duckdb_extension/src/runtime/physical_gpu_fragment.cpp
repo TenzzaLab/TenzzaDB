@@ -1560,7 +1560,13 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                             : (tcr_stats.primary_variant.empty() ? string("fast_gpu_native")
                                                                  : tcr_stats.primary_variant);
                     if (!oom_fallback_executed && hook_state) {
-                        hook_state->RecordTcrFragmentExecution("fused", family, variant);
+                        string host_work;
+                        if (tcr_stats.host_scalar_rows || tcr_stats.host_projection_rows || tcr_stats.host_sort_rows) {
+                            host_work = " [host_scalar_rows=" + std::to_string(tcr_stats.host_scalar_rows) +
+                                        " host_projection_rows=" + std::to_string(tcr_stats.host_projection_rows) +
+                                        " host_sort_rows=" + std::to_string(tcr_stats.host_sort_rows) + "]";
+                        }
+                        hook_state->RecordTcrFragmentExecution("fused", family, variant, std::move(host_work));
                     }
                     {
                         std::lock_guard<std::mutex> tlk(telemetry_mu);

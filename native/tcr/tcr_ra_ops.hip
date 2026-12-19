@@ -10,6 +10,7 @@
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
 #include "tcr/tcr_table.hpp"
+#include "tcr/tcr_window_bounded_common.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -75,13 +76,6 @@ __host__ __device__ __forceinline__ int CmpScalar(const void *da, uint32_t ra, c
 __host__ __device__ __forceinline__ int CompareI128Vals(TqexTcrI128 a, TqexTcrI128 b) {
     if (a.hi != b.hi) return (a.hi < b.hi) ? -1 : 1;
     return (a.lo < b.lo) ? -1 : ((a.lo > b.lo) ? 1 : 0);
-}
-
-__host__ __device__ __forceinline__ TqexTcrI128 AddI128Vals(TqexTcrI128 a, TqexTcrI128 b) {
-    const uint64_t lo = a.lo + b.lo;
-    const uint64_t carry = (lo < a.lo) ? 1ULL : 0ULL;
-    const uint64_t hi_u = static_cast<uint64_t>(a.hi) + static_cast<uint64_t>(b.hi) + carry;
-    return TqexTcrI128{lo, static_cast<int64_t>(hi_u)};
 }
 
 __host__ __device__ __forceinline__ double I128ToDouble(TqexTcrI128 v) {
@@ -201,23 +195,6 @@ __host__ __device__ __forceinline__ void WriteIntValue(void *dst, int32_t dt, ui
     }
 }
 
-struct WindowRowCompare {
-    const RaDeviceCol *cols;
-    const uint32_t *flags;
-    uint32_t num_keys;
-
-    __host__ __device__ inline bool operator()(uint32_t a, uint32_t b) const {
-        for (uint32_t k = 0u; k < num_keys; ++k) {
-            const uint32_t fl = flags[k];
-            const int c = CompareColPair(cols[k], a, cols[k], b,
-                                         (fl & TQEX_TCR_ORDER_DESC) != 0u,
-                                         (fl & TQEX_TCR_ORDER_NULLS_LAST) != 0u);
-            if (c != 0) return c < 0;
-        }
-        return a < b;
-    }
-};
-
 struct SetRowCompare {
     const RaDeviceCol *lhs_cols;
     const RaDeviceCol *rhs_cols;
@@ -250,11 +227,6 @@ struct PlusU64Op {
 };
 struct PlusF64Op {
     __host__ __device__ __forceinline__ double operator()(double a, double b) const { return a + b; }
-};
-struct PlusI128Op {
-    __host__ __device__ __forceinline__ TqexTcrI128 operator()(TqexTcrI128 a, TqexTcrI128 b) const {
-        return AddI128Vals(a, b);
-    }
 };
 struct MinU64Op {
     __host__ __device__ __forceinline__ uint64_t operator()(uint64_t a, uint64_t b) const { return a < b ? a : b; }
@@ -472,31 +444,6 @@ inline int32_t CopyScalarToHostSync(hipStream_t stream, const T *d_src, void *h_
     return TQEX_TCR_RA_OK;
 }
 
-inline int32_t RunRleAndStarts(const uint32_t *d_ids, size_t n_sz, uint32_t *d_unique,
-                               uint32_t *d_lens, uint32_t *d_starts, uint64_t *d_num_runs,
-                               void *d_temp, size_t temp_alloc, void *h_scalar, hipStream_t stream,
-                               uint64_t &num_runs_out) {
-    size_t exec_temp = temp_alloc;
-    if (HipFail(tqex_tcr_prim::RunLengthEncode(d_temp, exec_temp, d_ids, d_unique, d_lens,
-                                               d_num_runs, n_sz, stream))) {
-        return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-    }
-    const int32_t crc = CopyScalarToHostSync(stream, d_num_runs, h_scalar, num_runs_out);
-    if (crc != TQEX_TCR_RA_OK || num_runs_out == 0ULL) return crc;
-    size_t req_ex = 0u;
-    if (HipFail(tqex_tcr_prim::ExclusiveSum(nullptr, req_ex, d_lens, d_starts,
-                                            static_cast<size_t>(num_runs_out), stream)) ||
-        req_ex > temp_alloc) {
-        return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-    }
-    exec_temp = temp_alloc;
-    if (HipFail(tqex_tcr_prim::ExclusiveSum(d_temp, exec_temp, d_lens, d_starts,
-                                            static_cast<size_t>(num_runs_out), stream))) {
-        return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-    }
-    return TQEX_TCR_RA_OK;
-}
-
 // ---------------------------------------------------------------------------
 // Device Value Helpers & Bitmask Kernels (wave32/wave64 safe)
 // ---------------------------------------------------------------------------
@@ -621,43 +568,12 @@ __global__ void PackFlagsToBitmaskKernel(const uint8_t *flags, uint64_t n, uint6
 // Window Evaluation Kernels
 // ---------------------------------------------------------------------------
 
-__global__ void MarkWindowBoundariesKernel(const uint32_t *sorted_rows, const RaDeviceCol *cols,
-                                           uint32_t num_part_keys, uint32_t num_order_keys,
-                                           uint64_t n, uint32_t *part_heads,
-                                           uint32_t *peer_heads) {
-    TQEX_RA_GRID_STRIDE(s, n) {
-        if (s == 0ULL) {
-            part_heads[0] = 0u;
-            peer_heads[0] = 0u;
-            continue;
-        }
-        const uint32_t prev_r = sorted_rows[s - 1ULL];
-        const uint32_t curr_r = sorted_rows[s];
-        uint32_t diff_part = 0u;
-        for (uint32_t k = 0u; k < num_part_keys; ++k) {
-            if (CompareColPair(cols[k], prev_r, cols[k], curr_r, false, false) != 0) {
-                diff_part = 1u;
-                break;
-            }
-        }
-        uint32_t diff_peer = diff_part;
-        if (diff_peer == 0u) {
-            for (uint32_t k = 0u; k < num_order_keys; ++k) {
-                const uint32_t idx = num_part_keys + k;
-                if (CompareColPair(cols[idx], prev_r, cols[idx], curr_r, false, false) != 0) {
-                    diff_peer = 1u;
-                    break;
-                }
-            }
-        }
-        part_heads[s] = diff_part;
-        peer_heads[s] = diff_peer;
+__global__ void ScatterDenseRankKernel(const uint32_t *rows, const uint32_t *peers,
+                                       uint64_t n, int32_t dtype, void *dst) {
+    TQEX_RA_GRID_STRIDE(i, n) {
+        const uint64_t rank = (peers ? static_cast<uint64_t>(peers[i]) : i) + 1u;
+        WriteIntValue(dst, dtype, rows[i], rank);
     }
-}
-
-__global__ void MapPeerToPartitionKernel(const uint32_t *peer_starts, const uint32_t *part_ids,
-                                         uint64_t num_peers, uint32_t *peer_part_ids) {
-    TQEX_RA_GRID_STRIDE(g, num_peers) { peer_part_ids[g] = part_ids[peer_starts[g]]; }
 }
 
 __global__ void EvalRankWindowKernel(int32_t func_kind, const uint32_t *sorted_rows,
@@ -681,14 +597,14 @@ __global__ void EvalRankWindowKernel(int32_t func_kind, const uint32_t *sorted_r
 __global__ void EvalLagLeadWindowKernel(bool is_lead, int64_t offset, uint8_t has_default,
                                         int64_t def_bits, const uint32_t *sorted_rows,
                                         const uint32_t *part_ids, const uint32_t *part_starts,
-                                        const uint32_t *part_lens, const void *src_data,
+                                        const void *src_data,
                                         const uint64_t *src_valid, int32_t dtype, uint64_t n,
                                         void *dst_data, uint8_t *out_valid_flags) {
     TQEX_RA_GRID_STRIDE(s, n) {
         const uint32_t orig_row = sorted_rows[s];
         const uint32_t p = part_ids[s];
         const uint64_t p_start = static_cast<uint64_t>(part_starts[p]);
-        const uint64_t p_end = p_start + static_cast<uint64_t>(part_lens[p]);
+        const uint64_t p_end = static_cast<uint64_t>(part_starts[p + 1u]);
         const bool forward = (offset >= 0LL) ? is_lead : !is_lead;
         const uint64_t mag = (offset >= 0LL)
                                  ? static_cast<uint64_t>(offset)
@@ -790,8 +706,10 @@ __global__ void FillUnionAllKernel(uint64_t lhs_n, uint64_t total, uint8_t *out_
     }
 }
 
-__global__ void InitSetRefsKernel(uint64_t lhs_n, uint64_t total, SetRowRef *refs) {
+__global__ void InitSetRefsKernel(uint64_t lhs_n, uint64_t total, SetRowRef *refs,
+                                  uint8_t *dummy) {
     TQEX_RA_GRID_STRIDE(i, total) {
+        dummy[i] = 0u;
         refs[i] = (i < lhs_n) ? SetRowRef{static_cast<uint32_t>(i), 0u}
                               : SetRowRef{static_cast<uint32_t>(i - lhs_n), 1u};
     }
@@ -801,7 +719,7 @@ __global__ void MarkSetGroupHeadsKernel(const SetRowRef *refs, const RaDeviceCol
                                         const RaDeviceCol *rhs_cols, uint32_t num_cols,
                                         uint64_t total, uint32_t *heads) {
     TQEX_RA_GRID_STRIDE(s, total) {
-        if (s == 0ULL) { heads[0] = 0u; continue; }
+        if (s == 0ULL) { heads[0] = 1u; continue; }
         const SetRowRef a = refs[s - 1ULL];
         const SetRowRef b = refs[s];
         uint32_t diff = 0u;
@@ -814,54 +732,90 @@ __global__ void MarkSetGroupHeadsKernel(const SetRowRef *refs, const RaDeviceCol
     }
 }
 
-__global__ void ComputeSetEmitCountsKernel(int32_t setop_kind, const SetRowRef *refs,
-                                           const uint32_t *grp_starts, const uint32_t *grp_lens,
-                                           uint64_t num_groups, uint64_t *emit_counts) {
-    TQEX_RA_GRID_STRIDE(g, num_groups) {
-        const uint32_t start = grp_starts[g];
-        const uint32_t len = grp_lens[g];
-        uint32_t lo = 0u, hi = len;
-        while (lo < hi) {
-            const uint32_t mid = lo + ((hi - lo) >> 1u);
-            if (refs[start + mid].side == 0u) lo = mid + 1u;
-            else hi = mid;
-        }
-        const uint32_t c_l = lo;
-        const uint32_t c_r = len - lo;
+// SetRowCompare sorts each run by (side, row_id) after the complete key.
+// Its first reference is the representative for UNION and DISTINCT results.
+// The inclusive sum of one-based head flags never exceeds total (<= UINT32_MAX).
+__global__ void EmitUnionHeadsKernel(const SetRowRef *refs, const uint32_t *ids,
+                                     uint64_t total, uint64_t capacity,
+                                     uint8_t *out_side, uint32_t *out_ids) {
+    if (ids[total - 1u] > capacity) return;
+    TQEX_RA_GRID_STRIDE(i, total) {
+        if (i && ids[i] == ids[i - 1u]) continue;
+        const uint32_t dst = ids[i] - 1u;
+        out_side[dst] = static_cast<uint8_t>(refs[i].side);
+        out_ids[dst] = refs[i].row_id;
+    }
+}
+
+__global__ void IndexSetRunsKernel(const uint32_t *ids, uint64_t total, uint32_t *starts) {
+    TQEX_RA_GRID_STRIDE(i, total) {
+        const uint32_t id = ids[i];
+        if (!i || id != ids[i - 1u]) starts[id - 1u] = static_cast<uint32_t>(i);
+        if (i + 1u == total) starts[id] = static_cast<uint32_t>(total);
+    }
+}
+
+// Only mixed runs need a search, and only ALL variants need the exact split.
+// Write into the previous ID array after IndexSetRunsKernel has finished.
+__global__ void ComputeSetEmitCountsKernel(int32_t kind, const SetRowRef *refs,
+                                           const uint32_t *starts, uint64_t groups,
+                                           uint32_t *counts) {
+    TQEX_RA_GRID_STRIDE(g, groups) {
+        const uint32_t start = starts[g], end = starts[g + 1u];
+        const uint32_t len = end - start;
+        const bool left = refs[start].side == 0u;
+        const bool right = refs[end - 1u].side == 1u;
         uint32_t emit = 0u;
-        switch (setop_kind) {
-        case TQEX_SETOP_UNION:         emit = (len > 0u) ? 1u : 0u; break;
-        case TQEX_SETOP_INTERSECT:     emit = (c_l > 0u && c_r > 0u) ? 1u : 0u; break;
-        case TQEX_SETOP_INTERSECT_ALL: emit = (c_l < c_r) ? c_l : c_r; break;
-        case TQEX_SETOP_EXCEPT:        emit = (c_l > 0u && c_r == 0u) ? 1u : 0u; break;
-        case TQEX_SETOP_EXCEPT_ALL:    emit = (c_l > c_r) ? (c_l - c_r) : 0u; break;
-        default:                       emit = 0u; break;
+        if (kind == TQEX_SETOP_INTERSECT) {
+            emit = left && right;
+        } else if (kind == TQEX_SETOP_EXCEPT) {
+            emit = left && !right;
+        } else if (left && !right) {
+            emit = kind == TQEX_SETOP_EXCEPT_ALL ? len : 0u;
+        } else if (left) {
+            uint32_t lo = 1u, hi = len - 1u;
+            while (lo < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1u);
+                if (refs[start + mid].side == 0u) lo = mid + 1u;
+                else hi = mid;
+            }
+            const uint32_t right_count = len - lo;
+            emit = kind == TQEX_SETOP_INTERSECT_ALL
+                       ? (lo < right_count ? lo : right_count)
+                       : (lo > right_count ? lo - right_count : 0u);
         }
-        emit_counts[g] = static_cast<uint64_t>(emit);
+        counts[g] = emit;
     }
 }
 
-__device__ __forceinline__ uint64_t UpperBoundU64(const uint64_t *prefix, uint64_t n,
-                                                  uint64_t target) {
-    uint64_t lo = 0ULL, hi = n;
-    while (lo < hi) {
-        const uint64_t mid = lo + ((hi - lo) >> 1u);
-        if (target < prefix[mid]) hi = mid;
-        else lo = mid + 1ULL;
+__global__ void EmitDistinctSetRowsKernel(const SetRowRef *refs, const uint32_t *starts,
+                                          const uint32_t *prefix, uint64_t groups,
+                                          uint8_t *out_side, uint32_t *out_ids) {
+    TQEX_RA_GRID_STRIDE(g, groups) {
+        const uint32_t pos = prefix[g];
+        if (pos == (g ? prefix[g - 1u] : 0u)) continue;
+        const SetRowRef ref = refs[starts[g]];
+        out_side[pos - 1u] = static_cast<uint8_t>(ref.side);
+        out_ids[pos - 1u] = ref.row_id;
     }
-    return lo;
 }
 
-__global__ void EmitSetOpResultKernel(const SetRowRef *refs, const uint32_t *grp_starts,
-                                      const uint64_t *emit_prefix, uint64_t num_groups,
-                                      uint64_t out_count, uint8_t *out_side, uint32_t *out_ids) {
-    TQEX_RA_GRID_STRIDE(out_i, out_count) {
-        const uint64_t g = UpperBoundU64(emit_prefix, num_groups, out_i);
-        if (g >= num_groups) continue;
-        const uint64_t base = (g == 0ULL) ? 0ULL : emit_prefix[g - 1ULL];
-        const SetRowRef ref = refs[static_cast<uint64_t>(grp_starts[g]) + (out_i - base)];
-        out_side[out_i] = static_cast<uint8_t>(ref.side);
-        out_ids[out_i] = ref.row_id;
+// Output-parallel placement keeps long duplicate runs from serializing on
+// one thread. Equal adjacent prefixes are empty groups and must be skipped.
+__global__ void EmitBagSetRowsKernel(const SetRowRef *refs, const uint32_t *starts,
+                                     const uint32_t *prefix, uint64_t groups,
+                                     uint64_t output_rows, uint8_t *out_side, uint32_t *out_ids) {
+    TQEX_RA_GRID_STRIDE(i, output_rows) {
+        uint64_t lo = 0u, hi = groups;
+        while (lo < hi) {
+            const uint64_t mid = lo + ((hi - lo) >> 1u);
+            if (i < prefix[mid]) hi = mid;
+            else lo = mid + 1u;
+        }
+        const uint32_t base = lo ? prefix[lo - 1u] : 0u;
+        const SetRowRef ref = refs[starts[lo] + (i - base)];
+        out_side[i] = static_cast<uint8_t>(ref.side);
+        out_ids[i] = ref.row_id;
     }
 }
 
@@ -871,7 +825,6 @@ __global__ void EmitSetOpResultKernel(const SetRowRef *refs, const uint32_t *grp
 
 inline size_t WindowAggStateSize(int32_t fn, int32_t val_dtype) {
     switch (fn) {
-    case TQEX_WIN_SUM_I128: return sizeof(ValidState<TqexTcrI128>);
     case TQEX_WIN_SUM_F64:  return sizeof(ValidState<double>);
     case TQEX_WIN_AVG:      return sizeof(AvgState);
     case TQEX_WIN_MIN:
@@ -938,11 +891,13 @@ int32_t ExecuteWindowAgg(int32_t frame_kind, uint64_t n, uint64_t num_peers,
         d_final = d_b;
         d_idx_map = d_part_id;
     } else if (frame_kind == TQEX_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT) {
-        if (HipFail(tqex_tcr_prim::InclusiveScanByKey(d_temp, exec_temp, d_part_id, d_a, d_b, op,
+        // The prefix consumes each prepared value once. CUB and rocPRIM support
+        // identical input/output value pointers, with disjoint partition IDs.
+        if (HipFail(tqex_tcr_prim::InclusiveScanByKey(d_temp, exec_temp, d_part_id, d_a, d_a, op,
                                                       static_cast<size_t>(n), stream))) {
             return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
         }
-        d_final = d_b;
+        d_final = d_a;
     } else {
         if (HipFail(tqex_tcr_prim::ReduceByKey(d_temp, exec_temp, d_peer_id, d_rle_unique, d_a,
                                                d_b, d_num_runs, op, static_cast<size_t>(n),
@@ -994,23 +949,23 @@ inline int32_t MapTcrStatusToRa(int32_t rc) {
     }
 }
 
-} // namespace
-} // namespace tqex_tcr_ra
+struct WindowBatchPlan {
+    size_t max_temp = kScratchAlign;
+    size_t max_state = 0;
+    size_t max_reduce_state = 0;
+    bool need_peers = false;
+    bool map_peer_parts = false;
+};
 
-// ============================================================================
-// Pure-C ABI Exports
-// ============================================================================
-
-extern "C" uint32_t tqex_tcr_ra_abi_version_v1(void) {
-    return TQEX_TCR_RA_ABI_VERSION;
+inline const TqexTcrColumnView *WindowValue(const TqexTcrTableDesc *input,
+                                            const TqexTcrWindowSpec *spec) {
+    return tqex_tcr_win_ext::NeedsWindowValue(spec->func_kind)
+               ? &input->cols[spec->value_col_idx] : nullptr;
 }
 
-extern "C" int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
-                                           const TqexTcrWindowSpec *spec,
-                                           TqexTcrColumnView *dst_out, int32_t device_id) {
-    using namespace tqex_tcr_ra;
-    if (!input_table || !spec || !dst_out) return TQEX_TCR_RA_ERR_INVALID_ARG;
-
+int32_t PlanWindowOutput(const TqexTcrTableDesc *input_table, const TqexTcrWindowSpec *spec,
+                         const TqexTcrColumnView *dst_out, WindowBatchPlan &plan,
+                         int32_t device_id, bool first) {
     // 1. Mandatory fail-closed checks FIRST.
     if (spec->collation_is_non_binary != 0u) return TQEX_TCR_RA_ERR_NON_BINARY_COLLATION;
     if (spec->frame_kind < TQEX_WIN_FRAME_FULL_PARTITION ||
@@ -1021,11 +976,9 @@ extern "C" int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
     }
 
     const int32_t fn = spec->func_kind;
-    if (fn == TQEX_WIN_FIRST_VALUE || fn == TQEX_WIN_LAST_VALUE ||
-        ((fn == TQEX_WIN_MIN || fn == TQEX_WIN_MAX) && dst_out->dtype == TQEX_TCR_VARCHAR)) {
-        return tqex_tcr_window_eval_bounded_v1(input_table, spec, nullptr, dst_out, device_id);
-    }
-    if (fn < TQEX_WIN_ROW_NUMBER || fn > TQEX_WIN_COUNT_STAR) return TQEX_TCR_RA_ERR_UNSUPPORTED_OP;
+    if ((fn < TQEX_WIN_ROW_NUMBER || fn > TQEX_WIN_COUNT_STAR) &&
+        !tqex_tcr_win_ext::IsRelativeRank(fn) && fn != TQEX_WIN_NTILE)
+        return TQEX_TCR_RA_ERR_UNSUPPORTED_OP;
     if (spec->num_partition_keys > TQEX_TCR_RA_MAX_KEYS ||
         spec->num_order_keys > TQEX_TCR_RA_MAX_KEYS) return TQEX_TCR_RA_ERR_INVALID_ARG;
     if (input_table->num_cols > 0u && !input_table->cols) return TQEX_TCR_RA_ERR_INVALID_ARG;
@@ -1034,17 +987,12 @@ extern "C" int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
     }
 
     const uint64_t n = input_table->row_count;
-    const uint32_t total_keys = spec->num_partition_keys + spec->num_order_keys;
-    RaDeviceCol h_key_cols[kMaxWindowSortKeys]{};
-    uint32_t h_key_flags[kMaxWindowSortKeys]{};
 
     for (uint32_t k = 0u; k < spec->num_partition_keys; ++k) {
         const uint32_t ci = spec->partition_col_idxs[k];
         if (ci >= input_table->num_cols) return TQEX_TCR_RA_ERR_INVALID_ARG;
         const int32_t vrc = ValidateColumnView(input_table->cols[ci], n, TQEX_TCR_RA_ERR_UNSUPPORTED_OP);
         if (vrc != TQEX_TCR_RA_OK) return vrc;
-        h_key_cols[k] = MakeDeviceCol(input_table->cols[ci]);
-        h_key_flags[k] = 0u;
     }
     for (uint32_t k = 0u; k < spec->num_order_keys; ++k) {
         const uint32_t ci = spec->order_col_idxs[k];
@@ -1053,12 +1001,9 @@ extern "C" int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
         }
         const int32_t vrc = ValidateColumnView(input_table->cols[ci], n, TQEX_TCR_RA_ERR_UNSUPPORTED_OP);
         if (vrc != TQEX_TCR_RA_OK) return vrc;
-        h_key_cols[spec->num_partition_keys + k] = MakeDeviceCol(input_table->cols[ci]);
-        h_key_flags[spec->num_partition_keys + k] = spec->order_flags[k];
     }
 
-    const bool needs_val = (fn != TQEX_WIN_ROW_NUMBER && fn != TQEX_WIN_RANK &&
-                            fn != TQEX_WIN_DENSE_RANK && fn != TQEX_WIN_COUNT_STAR);
+    const bool needs_val = tqex_tcr_win_ext::NeedsWindowValue(fn);
     const TqexTcrColumnView *val_col = nullptr;
     if (needs_val) {
         if (spec->value_col_idx >= input_table->num_cols) return TQEX_TCR_RA_ERR_INVALID_ARG;
@@ -1068,6 +1013,13 @@ extern "C" int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
     }
 
     switch (fn) {
+    case TQEX_WIN_PERCENT_RANK: case TQEX_WIN_CUME_DIST:
+        if (dst_out->dtype != TQEX_TCR_F64) return TQEX_TCR_RA_ERR_UNSUPPORTED_OP;
+        break;
+    case TQEX_WIN_NTILE:
+        if (val_col->dtype != TQEX_TCR_I64 || dst_out->dtype != TQEX_TCR_I64)
+            return TQEX_TCR_RA_ERR_UNSUPPORTED_OP;
+        break;
     case TQEX_WIN_ROW_NUMBER: case TQEX_WIN_RANK: case TQEX_WIN_DENSE_RANK:
     case TQEX_WIN_COUNT: case TQEX_WIN_COUNT_STAR:
         if (!IsIntOutDType(dst_out->dtype)) return TQEX_TCR_RA_ERR_UNSUPPORTED_OP;
@@ -1083,6 +1035,7 @@ extern "C" int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
         }
         break;
     case TQEX_WIN_SUM_F64: case TQEX_WIN_AVG:
+        if (tqex_tcr_win_ext::IsDiscreteAverage(fn, val_col->dtype, dst_out->dtype)) break;
         if (!IsNumericDType(val_col->dtype) ||
             (dst_out->dtype != TQEX_TCR_F64 && dst_out->dtype != TQEX_TCR_F32)) {
             return TQEX_TCR_RA_ERR_UNSUPPORTED_OP;
@@ -1091,54 +1044,41 @@ extern "C" int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
     default: return TQEX_TCR_RA_ERR_UNSUPPORTED_OP;
     }
 
-    const int32_t dev_rc = ValidateDevice(device_id);
-    if (dev_rc != TQEX_TCR_RA_OK) return dev_rc;
-    if (n == 0ULL) {
-        dst_out->row_count = 0ULL;
-        dst_out->has_nulls = 0u;
-        return TQEX_TCR_RA_OK;
+    if (first) {
+        const int32_t rc = ValidateDevice(device_id);
+        if (rc != TQEX_TCR_RA_OK) return rc;
     }
+    if (!n) return TQEX_TCR_RA_OK;
+    if (fn == TQEX_WIN_LAG && spec->lag_lead_offset == INT64_MIN)
+        return TQEX_TCR_RA_ERR_OFFSET_OVERFLOW;
     if (n > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) || !dst_out->data) {
         return TQEX_TCR_RA_ERR_INVALID_ARG;
     }
 
-    // 2. Query temporary collective storage requirements.
     const size_t n_sz = static_cast<size_t>(n);
-    size_t max_temp = kScratchAlign, t = 0u;
-    if (total_keys > 0u) {
-        if (HipFail(tqex_tcr_prim::MergeSortPairs(nullptr, t, static_cast<uint32_t *>(nullptr),
-                                                  static_cast<uint32_t *>(nullptr), n_sz,
-                                                  WindowRowCompare{nullptr, nullptr, total_keys},
-                                                  nullptr))) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-        max_temp = std::max(max_temp, t);
-    }
-    t = 0u;
-    if (HipFail(tqex_tcr_prim::InclusiveSum(nullptr, t, static_cast<const uint32_t *>(nullptr),
-                                            static_cast<uint32_t *>(nullptr), n_sz, nullptr))) {
-        return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-    }
-    max_temp = std::max(max_temp, t);
-    t = 0u;
-    if (HipFail(tqex_tcr_prim::ExclusiveSum(nullptr, t, static_cast<const uint32_t *>(nullptr),
-                                            static_cast<uint32_t *>(nullptr), n_sz, nullptr))) {
-        return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-    }
-    max_temp = std::max(max_temp, t);
-    t = 0u;
-    if (HipFail(tqex_tcr_prim::RunLengthEncode(
-            nullptr, t, static_cast<const uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr),
-            static_cast<uint32_t *>(nullptr), static_cast<uint64_t *>(nullptr), n_sz, nullptr))) {
-        return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-    }
-    max_temp = std::max(max_temp, t);
-
+    size_t &max_temp = plan.max_temp;
     const int32_t val_dtype = val_col ? val_col->dtype : TQEX_TCR_I64;
+    if (tqex_tcr_win_ext::IsIntegralSum(fn, val_dtype)) {
+        using State = tqex_tcr_win_ext::I128SumState;
+        plan.max_state = std::max(plan.max_state, sizeof(State));
+        if (spec->frame_kind == TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT) plan.need_peers = true;
+        // The same prefix supports complete partitions, ROWS and peer-inclusive RANGE.
+        return QueryWindowAggTemp<State>(TQEX_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT, n_sz,
+                                         tqex_tcr_win_ext::PlusI128SumOp{}, max_temp);
+    }
     const size_t agg_state_sz = WindowAggStateSize(fn, val_dtype);
+    plan.max_state = std::max(plan.max_state, agg_state_sz);
+    if (spec->frame_kind != TQEX_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT)
+        plan.max_reduce_state = std::max(plan.max_reduce_state, agg_state_sz);
+    if (fn == TQEX_WIN_RANK || fn == TQEX_WIN_DENSE_RANK || tqex_tcr_win_ext::IsRelativeRank(fn))
+        plan.need_peers = true;
+    if (agg_state_sz && spec->frame_kind == TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT) {
+        plan.need_peers = true;
+        plan.map_peer_parts = true;
+    }
     if (agg_state_sz > 0u) {
         int32_t qrc = TQEX_TCR_RA_OK;
-        if (fn == TQEX_WIN_SUM_I128)
-            qrc = QueryWindowAggTemp<ValidState<TqexTcrI128>>(spec->frame_kind, n_sz, ValidCombineOp<TqexTcrI128, PlusI128Op>{PlusI128Op{}}, max_temp);
-        else if (fn == TQEX_WIN_SUM_F64)
+        if (fn == TQEX_WIN_SUM_F64)
             qrc = QueryWindowAggTemp<ValidState<double>>(spec->frame_kind, n_sz, ValidCombineOp<double, PlusF64Op>{PlusF64Op{}}, max_temp);
         else if (fn == TQEX_WIN_AVG)
             qrc = QueryWindowAggTemp<AvgState>(spec->frame_kind, n_sz, AvgCombineOp{}, max_temp);
@@ -1155,118 +1095,43 @@ extern "C" int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
         if (qrc != TQEX_TCR_RA_OK) return qrc;
     }
 
-    const size_t temp_alloc = AlignUp(max_temp + kTempHeadroomBytes);
-    size_t need_dev = 0u;
-    if (!AddRegion(need_dev, kMaxWindowSortKeys, sizeof(RaDeviceCol)) ||
-        !AddRegion(need_dev, kMaxWindowSortKeys, sizeof(uint32_t)) ||
-        !AddRegion(need_dev, n_sz, sizeof(uint32_t)) || !AddRegion(need_dev, n_sz, sizeof(uint32_t)) ||
-        !AddRegion(need_dev, n_sz, sizeof(uint32_t)) || !AddRegion(need_dev, n_sz, sizeof(uint32_t)) ||
-        !AddRegion(need_dev, n_sz, sizeof(uint32_t)) || !AddRegion(need_dev, n_sz, sizeof(uint32_t)) ||
-        !AddRegion(need_dev, n_sz, sizeof(uint32_t)) || !AddRegion(need_dev, n_sz, sizeof(uint32_t)) ||
-        !AddRegion(need_dev, n_sz, sizeof(uint32_t)) || !AddRegion(need_dev, n_sz, sizeof(uint32_t)) ||
-        !AddRegion(need_dev, n_sz, sizeof(uint8_t)) || !AddRegion(need_dev, 1u, sizeof(uint64_t)) ||
-        !AddRegion(need_dev, 1u, sizeof(uint32_t)) || !AddRegion(need_dev, temp_alloc, 1u) ||
-        (agg_state_sz > 0u && (!AddRegion(need_dev, n_sz, agg_state_sz) ||
-                               !AddRegion(need_dev, n_sz, agg_state_sz)))) {
-        return TQEX_TCR_RA_ERR_DEVICE_ALLOC;
-    }
-    const size_t h_flags_off = AlignUp(sizeof(h_key_cols), 64u);
-    const size_t h_scalar_off = h_flags_off + AlignUp(sizeof(h_key_flags), 64u);
-    const size_t need_host = h_scalar_off + 128u;
+    return TQEX_TCR_RA_OK;
+}
 
-    // 3. Acquire ArenaPool slot and allocate scratch buffers.
-    DefaultStreamFence fence;
-    auto sc = tqex_arena_pool::ArenaPool().Acquire(LaneForBytes(need_dev), need_dev, device_id);
-    if (!sc || !sc.Ensure(need_dev, need_host, device_id)) return TQEX_TCR_RA_ERR_DEVICE_ALLOC;
-    hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream)) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-
-    BumpAlloc ba(sc.d_base(), sc.d_cap());
-    auto *d_key_cols = ba.Alloc<RaDeviceCol>(kMaxWindowSortKeys);
-    auto *d_key_flags = ba.Alloc<uint32_t>(kMaxWindowSortKeys);
-    auto *d_sorted_rows = ba.Alloc<uint32_t>(n_sz);
-    auto *d_work_u32 = ba.Alloc<uint32_t>(n_sz);
-    auto *d_part_id = ba.Alloc<uint32_t>(n_sz);
-    auto *d_peer_id = ba.Alloc<uint32_t>(n_sz);
-    auto *d_rle_unique = ba.Alloc<uint32_t>(n_sz);
-    auto *d_part_lens = ba.Alloc<uint32_t>(n_sz);
-    auto *d_part_starts = ba.Alloc<uint32_t>(n_sz);
-    auto *d_peer_lens = ba.Alloc<uint32_t>(n_sz);
-    auto *d_peer_starts = ba.Alloc<uint32_t>(n_sz);
-    auto *d_peer_part_id = ba.Alloc<uint32_t>(n_sz);
+int32_t EvalWindowOutput(const TqexTcrTableDesc *input_table, const TqexTcrWindowSpec *spec,
+                         TqexTcrColumnView *dst_out, const tqex_tcr_win_ext::WindowOrder &order,
+                         const WindowBatchPlan &plan, size_t temp_alloc, size_t need_dev) {
+    const int32_t fn = spec->func_kind;
+    const auto *val_col = WindowValue(input_table, spec);
+    const uint64_t n = input_table->row_count;
+    const size_t n_sz = static_cast<size_t>(n);
+    const uint32_t grid = GridBlocksFor(n);
+    hipStream_t stream = order.lease.stream();
+    auto *d_sorted_rows = order.rows;
+    auto *d_part_id = order.parts;
+    auto *d_part_starts = order.part_starts;
+    auto *d_peer_id = order.peers;
+    auto *d_peer_starts = order.peer_starts;
+    auto *d_peer_part_id = order.peer_parts;
+    const uint64_t num_peers = order.peer_count;
+    void *h_scalar = order.host_scalar;
+    const size_t agg_state_sz = plan.max_state;
+    BumpAlloc ba(order.workspace, need_dev);
+    auto *d_rle_unique = plan.max_reduce_state ? ba.Alloc<uint32_t>(n_sz) : nullptr;
     auto *d_out_valid_flags = ba.Alloc<uint8_t>(n_sz);
     auto *d_num_runs = ba.Alloc<uint64_t>(1u);
     auto *d_any_null = ba.Alloc<uint32_t>(1u);
     void *d_temp = ba.AllocBytes(temp_alloc);
     void *d_state_a = (agg_state_sz > 0u) ? ba.AllocBytes(n_sz * agg_state_sz) : nullptr;
-    void *d_state_b = (agg_state_sz > 0u) ? ba.AllocBytes(n_sz * agg_state_sz) : nullptr;
-    if (!d_key_cols || !d_key_flags || !d_sorted_rows || !d_work_u32 || !d_part_id ||
-        !d_peer_id || !d_rle_unique || !d_part_lens || !d_part_starts || !d_peer_lens ||
-        !d_peer_starts || !d_peer_part_id || !d_out_valid_flags || !d_num_runs || !d_any_null ||
-        !d_temp || (agg_state_sz > 0u && (!d_state_a || !d_state_b))) {
+    void *d_state_b = plan.max_reduce_state ? ba.AllocBytes(n_sz * plan.max_reduce_state) : nullptr;
+    if (!d_out_valid_flags || !d_num_runs || !d_any_null || !d_temp ||
+        (agg_state_sz && !d_state_a) || (plan.max_reduce_state && (!d_state_b || !d_rle_unique)))
         return TQEX_TCR_RA_ERR_DEVICE_ALLOC;
-    }
 
-    const uint32_t grid = GridBlocksFor(n);
-    FillArangeU32Kernel<<<grid, kBlockThreads, 0, stream>>>(d_sorted_rows, n);
-    if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-
-    // 4. Sort row indices by (partition_keys..., order_keys...).
-    if (total_keys > 0u) {
-        auto *h_cols_s = sc.h_meta();
-        auto *h_flags_s = sc.h_meta() + h_flags_off;
-        std::memcpy(h_cols_s, h_key_cols, static_cast<size_t>(total_keys) * sizeof(RaDeviceCol));
-        std::memcpy(h_flags_s, h_key_flags, static_cast<size_t>(total_keys) * sizeof(uint32_t));
-        if (HipFail(hipMemcpyAsync(d_key_cols, h_cols_s,
-                                   static_cast<size_t>(total_keys) * sizeof(RaDeviceCol),
-                                   hipMemcpyHostToDevice, stream)) ||
-            HipFail(hipMemcpyAsync(d_key_flags, h_flags_s,
-                                   static_cast<size_t>(total_keys) * sizeof(uint32_t),
-                                   hipMemcpyHostToDevice, stream))) {
-            return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-        }
-        size_t exec_temp = temp_alloc;
-        if (HipFail(tqex_tcr_prim::MergeSortPairs(d_temp, exec_temp, d_sorted_rows, d_work_u32,
-                                                  n_sz, WindowRowCompare{d_key_cols, d_key_flags, total_keys},
-                                                  stream))) {
-            return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-        }
-    }
-
-    // 5. Compute partition & peer-group boundaries and RLE metadata.
-    if (total_keys == 0u) {
-        if (HipFail(hipMemsetAsync(d_part_id, 0, n_sz * sizeof(uint32_t), stream)) ||
-            HipFail(hipMemsetAsync(d_peer_id, 0, n_sz * sizeof(uint32_t), stream))) {
-            return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-        }
-    } else {
-        MarkWindowBoundariesKernel<<<grid, kBlockThreads, 0, stream>>>(
-            d_sorted_rows, d_key_cols, spec->num_partition_keys, spec->num_order_keys, n,
-            d_work_u32, d_part_lens);
-        if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-        size_t exec_temp = temp_alloc;
-        if (HipFail(tqex_tcr_prim::InclusiveSum(d_temp, exec_temp, d_work_u32, d_part_id, n_sz,
-                                                stream))) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-        exec_temp = temp_alloc;
-        if (HipFail(tqex_tcr_prim::InclusiveSum(d_temp, exec_temp, d_part_lens, d_peer_id, n_sz,
-                                                stream))) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-    }
-
-    void *h_scalar = sc.h_meta() + h_scalar_off;
-    uint64_t num_parts = 0ULL, num_peers = 0ULL;
-    int32_t rrc = RunRleAndStarts(d_part_id, n_sz, d_rle_unique, d_part_lens, d_part_starts,
-                                  d_num_runs, d_temp, temp_alloc, h_scalar, stream, num_parts);
-    if (rrc != TQEX_TCR_RA_OK) return rrc;
-    rrc = RunRleAndStarts(d_peer_id, n_sz, d_rle_unique, d_peer_lens, d_peer_starts, d_num_runs,
-                          d_temp, temp_alloc, h_scalar, stream, num_peers);
-    if (rrc != TQEX_TCR_RA_OK) return rrc;
-    MapPeerToPartitionKernel<<<GridBlocksFor(num_peers), kBlockThreads, 0, stream>>>(
-        d_peer_starts, d_part_id, num_peers, d_peer_part_id);
-    if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-
-    // 6. Evaluate window function & re-scatter to original input row order.
+    // Evaluate window function & re-scatter to original input row order.
     bool all_valid_out = false;
     int32_t arc = TQEX_TCR_RA_OK;
+    const bool integral = val_col && tqex_tcr_win_ext::IsIntegralSum(fn, val_col->dtype);
     if (fn == TQEX_WIN_ROW_NUMBER || fn == TQEX_WIN_RANK || fn == TQEX_WIN_DENSE_RANK) {
         EvalRankWindowKernel<<<grid, kBlockThreads, 0, stream>>>(
             fn, d_sorted_rows, d_part_id, d_peer_id, d_part_starts, d_peer_starts, n,
@@ -1276,20 +1141,27 @@ extern "C" int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
     } else if (fn == TQEX_WIN_LAG || fn == TQEX_WIN_LEAD) {
         EvalLagLeadWindowKernel<<<grid, kBlockThreads, 0, stream>>>(
             fn == TQEX_WIN_LEAD, spec->lag_lead_offset, spec->has_default_value,
-            spec->default_i64_or_bits, d_sorted_rows, d_part_id, d_part_starts, d_part_lens,
+            spec->default_i64_or_bits, d_sorted_rows, d_part_id, d_part_starts,
             val_col->data, val_col->valid_bits, val_col->dtype, n, dst_out->data,
             d_out_valid_flags);
         if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-    } else if (fn == TQEX_WIN_SUM_I128) {
-        arc = ExecuteWindowAgg<ValidState<TqexTcrI128>>(
-            spec->frame_kind, n, num_peers, d_sorted_rows, d_part_id, d_peer_id, d_peer_part_id,
-            d_rle_unique, d_num_runs, d_state_a, d_state_b, d_temp, temp_alloc, dst_out,
-            d_out_valid_flags, ValidCombineOp<TqexTcrI128, PlusI128Op>{PlusI128Op{}},
-            [&](ValidState<TqexTcrI128> *d_in, hipStream_t s) {
-                PrepWinSumI128Kernel<<<grid, kBlockThreads, 0, s>>>(
-                    d_sorted_rows, val_col->data, val_col->valid_bits, val_col->dtype, n, d_in);
-            },
-            StoreSumI128Fn{}, stream);
+    } else if (integral || fn == TQEX_WIN_NTILE || tqex_tcr_win_ext::IsRelativeRank(fn)) {
+        tqex_tcr_win_ext::WinDeviceCol value{};
+        if (val_col) {
+            value.data = val_col->data;
+            value.valid_bits = val_col->valid_bits;
+            value.dtype = val_col->dtype;
+        }
+        if (integral) {
+            arc = tqex_tcr_win_ext::EvalIntegralWindow(
+                order, *spec, TqexTcrWindowBoundedFrameSpec{}, value, n,
+                static_cast<tqex_tcr_win_ext::I128SumState *>(d_state_a), d_temp, temp_alloc,
+                *dst_out, d_out_valid_flags, d_any_null);
+        } else {
+            arc = tqex_tcr_win_ext::EvalDistributionWindow(order, fn, value, n, *dst_out,
+                                                           d_out_valid_flags, d_any_null);
+            all_valid_out = tqex_tcr_win_ext::IsRelativeRank(fn);
+        }
     } else if (fn == TQEX_WIN_SUM_F64) {
         arc = ExecuteWindowAgg<ValidState<double>>(
             spec->frame_kind, n, num_peers, d_sorted_rows, d_part_id, d_peer_id, d_peer_part_id,
@@ -1362,7 +1234,7 @@ extern "C" int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
     }
     if (arc != TQEX_TCR_RA_OK) return arc;
 
-    // 7. Pack validity bitmask (zero tail bits) & synchronize.
+    // Pack validity bitmask (zero tail bits) & synchronize.
     uint32_t any_null = 0u;
     if (all_valid_out) {
         if (dst_out->valid_bits != nullptr) {
@@ -1372,7 +1244,8 @@ extern "C" int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
         }
         if (HipFail(hipStreamSynchronize(stream))) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
     } else {
-        if (HipFail(hipMemsetAsync(d_any_null, 0, sizeof(uint32_t), stream))) {
+        if (!integral && fn != TQEX_WIN_NTILE &&
+            HipFail(hipMemsetAsync(d_any_null, 0, sizeof(uint32_t), stream))) {
             return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
         }
         PackFlagsToBitmaskKernel<<<GridBlocksFor(NumBitmaskWords(n)), kBlockThreads, 0, stream>>>(
@@ -1380,11 +1253,119 @@ extern "C" int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
         if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
         const int32_t crc = CopyScalarToHostSync(stream, d_any_null, h_scalar, any_null);
         if (crc != TQEX_TCR_RA_OK) return crc;
+        if (any_null & tqex_tcr_win_ext::kWindowOverflow) return TQEX_TCR_RA_ERR_OVERFLOW;
+        if (any_null & tqex_tcr_win_ext::kBadBucketCount) return TQEX_TCR_RA_ERR_BUCKET_COUNT;
     }
 
     dst_out->row_count = n;
     dst_out->has_nulls = (any_null != 0u) ? 1u : 0u;
     return TQEX_TCR_RA_OK;
+}
+
+} // namespace
+} // namespace tqex_tcr_ra
+
+// ============================================================================
+// Pure-C ABI Exports
+// ============================================================================
+
+extern "C" uint32_t tqex_tcr_ra_abi_version_v1(void) {
+    return TQEX_TCR_RA_ABI_VERSION;
+}
+
+extern "C" int32_t tqex_tcr_window_eval_batch_v1(
+    const TqexTcrTableDesc *input_table, const TqexTcrWindowSpec *specs, uint32_t count,
+    TqexTcrColumnView *outputs, int32_t device_id) {
+    using namespace tqex_tcr_ra;
+    if (!count || !input_table || !specs || !outputs) return TQEX_TCR_RA_ERR_INVALID_ARG;
+    WindowBatchPlan plan;
+    bool global_dense = specs[0].num_partition_keys == 0u;
+    for (uint32_t i = 0; i < count; ++i) {
+        const int32_t rc = PlanWindowOutput(input_table, specs + i, outputs + i, plan,
+                                            device_id, i == 0);
+        if (rc != TQEX_TCR_RA_OK) return rc;
+        if (i && !tqex_tcr_win_ext::SameWindowOrder(specs[0], specs[i])) return TQEX_TCR_RA_ERR_INVALID_ARG;
+        global_dense = global_dense && specs[i].func_kind == TQEX_WIN_DENSE_RANK;
+    }
+    const size_t n_sz = static_cast<size_t>(input_table->row_count);
+    if (!n_sz) {
+        for (uint32_t i = 0; i < count; ++i) {
+            outputs[i].row_count = 0;
+            outputs[i].has_nulls = 0;
+        }
+        return TQEX_TCR_RA_OK;
+    }
+
+    const size_t temp_alloc = AlignUp(plan.max_temp + kTempHeadroomBytes);
+    const size_t agg_state_sz = plan.max_state;
+    size_t need_dev = 0;
+    if (!global_dense && ((plan.max_reduce_state && !AddRegion(need_dev, n_sz, sizeof(uint32_t))) ||
+        !AddRegion(need_dev, n_sz, sizeof(uint8_t)) || !AddRegion(need_dev, 1u, sizeof(uint64_t)) ||
+        !AddRegion(need_dev, 1u, sizeof(uint32_t)) || !AddRegion(need_dev, temp_alloc, 1u) ||
+        (agg_state_sz && !AddRegion(need_dev, n_sz, agg_state_sz)) ||
+        (plan.max_reduce_state && !AddRegion(need_dev, n_sz, plan.max_reduce_state)))) {
+        return TQEX_TCR_RA_ERR_DEVICE_ALLOC;
+    }
+    tqex_tcr_win_ext::WinDeviceCol keys[kMaxWindowSortKeys]{};
+    const auto &first = specs[0];
+    for (uint32_t k = 0; k < first.num_partition_keys + first.num_order_keys; ++k) {
+        const uint32_t idx = k < first.num_partition_keys
+                                 ? first.partition_col_idxs[k]
+                                 : first.order_col_idxs[k - first.num_partition_keys];
+        const auto &src = input_table->cols[idx];
+        keys[k].data = src.data;
+        keys[k].offsets = src.offsets;
+        keys[k].lengths = src.lengths;
+        keys[k].valid_bits = src.valid_bits;
+        keys[k].byte_count = src.byte_count;
+        keys[k].dtype = src.dtype;
+    }
+    tqex_tcr_win_ext::WindowOrder order;
+    const int32_t order_rc = order.Build(input_table, specs, keys, device_id, plan.need_peers,
+                                         plan.map_peer_parts, need_dev, global_dense);
+    if (order_rc != TQEX_TCR_RA_OK) return order_rc;
+    if (global_dense) {
+        const auto stream = order.lease.stream();
+        for (uint32_t i = 0; i < count; ++i) {
+            auto &dst = outputs[i];
+            ScatterDenseRankKernel<<<GridBlocksFor(n_sz), kBlockThreads, 0, stream>>>(
+                order.rows, order.peers, n_sz, dst.dtype, dst.data);
+            if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+            if (dst.valid_bits) {
+                FillAllValidBitmaskKernel<<<GridBlocksFor(NumBitmaskWords(n_sz)), kBlockThreads, 0,
+                                            stream>>>(dst.valid_bits, n_sz);
+                if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+            }
+            dst.row_count = n_sz;
+            dst.has_nulls = 0;
+        }
+        return HipFail(hipStreamSynchronize(stream)) ? TQEX_TCR_RA_ERR_KERNEL_LAUNCH : TQEX_TCR_RA_OK;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        const int32_t rc = EvalWindowOutput(input_table, specs + i, outputs + i, order,
+                                            plan, temp_alloc, need_dev);
+        if (rc != TQEX_TCR_RA_OK) return rc;
+    }
+    return TQEX_TCR_RA_OK;
+}
+
+extern "C" int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
+                                           const TqexTcrWindowSpec *spec,
+                                           TqexTcrColumnView *dst_out, int32_t device_id) {
+    if (!input_table || !spec || !dst_out) return TQEX_TCR_RA_ERR_INVALID_ARG;
+
+    const int32_t fn = spec->func_kind;
+    if (fn == TQEX_WIN_FIRST_VALUE || fn == TQEX_WIN_LAST_VALUE ||
+        fn == TQEX_WIN_AVG_TIME_TZ || fn == TQEX_WIN_AVG_INTERVAL ||
+        fn == TQEX_WIN_NTH_ROW_ID ||
+        fn == TQEX_WIN_LAG_ROW_ID || fn == TQEX_WIN_LEAD_ROW_ID ||
+        fn == TQEX_WIN_MIN_ROW_ID || fn == TQEX_WIN_MAX_ROW_ID ||
+        ((fn == TQEX_WIN_MIN || fn == TQEX_WIN_MAX) && dst_out->dtype == TQEX_TCR_VARCHAR)) {
+        if (spec->frame_kind >= TQEX_WIN_FRAME_UNSUPPORTED)
+            return TQEX_TCR_RA_ERR_UNSUPPORTED_FRAME;
+        return tqex_tcr_window_eval_bounded_v1(input_table, spec, nullptr, dst_out, device_id);
+    }
+    return tqex_tcr_window_eval_batch_v1(input_table, spec, 1u, dst_out, device_id);
 }
 
 extern "C" int32_t tqex_tcr_setop_eval_v1(const TqexTcrTableDesc *lhs_table,
@@ -1463,50 +1444,31 @@ extern "C" int32_t tqex_tcr_setop_eval_v1(const TqexTcrTableDesc *lhs_table,
     }
 
     const size_t total_sz = static_cast<size_t>(total);
-    size_t max_temp = kScratchAlign, t = 0u;
-    if (HipFail(tqex_tcr_prim::MergeSortPairs(nullptr, t, static_cast<SetRowRef *>(nullptr),
-                                              static_cast<uint32_t *>(nullptr), total_sz,
-                                              SetRowCompare{nullptr, nullptr, num_cols}, nullptr))) {
-        return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-    }
-    max_temp = std::max(max_temp, t);
-    t = 0u;
-    if (HipFail(tqex_tcr_prim::InclusiveSum(nullptr, t, static_cast<const uint32_t *>(nullptr),
+    const bool is_union = spec->setop_kind == TQEX_SETOP_UNION;
+    size_t sort_bytes = 0u, scan_bytes = 0u;
+    if (HipFail(tqex_tcr_prim::MergeSortPairs(nullptr, sort_bytes, static_cast<SetRowRef *>(nullptr),
+                                              static_cast<uint8_t *>(nullptr), total_sz,
+                                              SetRowCompare{nullptr, nullptr, num_cols}, nullptr)) ||
+        HipFail(tqex_tcr_prim::InclusiveSum(nullptr, scan_bytes, static_cast<uint32_t *>(nullptr),
                                             static_cast<uint32_t *>(nullptr), total_sz, nullptr))) {
         return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
     }
-    max_temp = std::max(max_temp, t);
-    t = 0u;
-    if (HipFail(tqex_tcr_prim::InclusiveSum(nullptr, t, static_cast<const uint64_t *>(nullptr),
-                                            static_cast<uint64_t *>(nullptr), total_sz, nullptr))) {
-        return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-    }
-    max_temp = std::max(max_temp, t);
-    t = 0u;
-    if (HipFail(tqex_tcr_prim::ExclusiveSum(nullptr, t, static_cast<const uint32_t *>(nullptr),
-                                            static_cast<uint32_t *>(nullptr), total_sz, nullptr))) {
-        return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-    }
-    max_temp = std::max(max_temp, t);
-    t = 0u;
-    if (HipFail(tqex_tcr_prim::RunLengthEncode(
-            nullptr, t, static_cast<const uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr),
-            static_cast<uint32_t *>(nullptr), static_cast<uint64_t *>(nullptr), total_sz,
-            nullptr))) {
-        return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-    }
-    max_temp = std::max(max_temp, t);
 
-    const size_t temp_alloc = AlignUp(max_temp + kTempHeadroomBytes);
-    size_t need_dev = 0u;
-    if (!AddRegion(need_dev, TQEX_TCR_RA_MAX_KEYS, sizeof(RaDeviceCol)) ||
-        !AddRegion(need_dev, TQEX_TCR_RA_MAX_KEYS, sizeof(RaDeviceCol)) ||
+    // Each phase is ordered on one stream. The merge workspace is dead before
+    // the first scan, so the run table and scan temporary can reuse its bytes.
+    const size_t limit = std::numeric_limits<size_t>::max() - kTempHeadroomBytes;
+    if (sort_bytes > limit || scan_bytes > limit || total_sz == std::numeric_limits<size_t>::max())
+        return TQEX_TCR_RA_ERR_DEVICE_ALLOC;
+    size_t sort_alloc = 0u, scan_alloc = 0u, run_alloc = 0u, need_dev = 0u;
+    if (!AddRegion(sort_alloc, sort_bytes + kTempHeadroomBytes, 1u) ||
+        !AddRegion(scan_alloc, scan_bytes + kTempHeadroomBytes, 1u) ||
+        (!is_union && !AddRegion(run_alloc, total_sz + 1u, sizeof(uint32_t))) ||
+        !AddRegion(run_alloc, scan_alloc, 1u) ||
+        !AddRegion(need_dev, num_cols, sizeof(RaDeviceCol)) ||
+        !AddRegion(need_dev, num_cols, sizeof(RaDeviceCol)) ||
         !AddRegion(need_dev, total_sz, sizeof(SetRowRef)) ||
-        !AddRegion(need_dev, total_sz, sizeof(uint32_t)) || !AddRegion(need_dev, total_sz, sizeof(uint32_t)) ||
-        !AddRegion(need_dev, total_sz, sizeof(uint32_t)) || !AddRegion(need_dev, total_sz, sizeof(uint32_t)) ||
-        !AddRegion(need_dev, total_sz, sizeof(uint32_t)) || !AddRegion(need_dev, total_sz, sizeof(uint64_t)) ||
-        !AddRegion(need_dev, total_sz, sizeof(uint64_t)) || !AddRegion(need_dev, 1u, sizeof(uint64_t)) ||
-        !AddRegion(need_dev, temp_alloc, 1u)) {
+        !AddRegion(need_dev, total_sz, sizeof(uint32_t)) ||
+        !AddRegion(need_dev, std::max(sort_alloc, run_alloc), 1u)) {
         return TQEX_TCR_RA_ERR_DEVICE_ALLOC;
     }
     const size_t h_rhs_off = AlignUp(sizeof(h_lhs_cols), 64u);
@@ -1519,24 +1481,18 @@ extern "C" int32_t tqex_tcr_setop_eval_v1(const TqexTcrTableDesc *lhs_table,
     hipStream_t stream = sc.stream();
     if (!fence.Wait(stream)) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
 
-    BumpAlloc ba(sc.d_base(), sc.d_cap());
-    auto *d_lhs_cols = ba.Alloc<RaDeviceCol>(TQEX_TCR_RA_MAX_KEYS);
-    auto *d_rhs_cols = ba.Alloc<RaDeviceCol>(TQEX_TCR_RA_MAX_KEYS);
+    BumpAlloc ba(sc.d_base(), need_dev);
+    auto *d_lhs_cols = ba.Alloc<RaDeviceCol>(num_cols);
+    auto *d_rhs_cols = ba.Alloc<RaDeviceCol>(num_cols);
     auto *d_refs = ba.Alloc<SetRowRef>(total_sz);
-    auto *d_work_u32 = ba.Alloc<uint32_t>(total_sz);
-    auto *d_group_id = ba.Alloc<uint32_t>(total_sz);
-    auto *d_rle_unique = ba.Alloc<uint32_t>(total_sz);
-    auto *d_grp_lens = ba.Alloc<uint32_t>(total_sz);
-    auto *d_grp_starts = ba.Alloc<uint32_t>(total_sz);
-    auto *d_emit_counts = ba.Alloc<uint64_t>(total_sz);
-    auto *d_emit_prefix = ba.Alloc<uint64_t>(total_sz);
-    auto *d_num_groups = ba.Alloc<uint64_t>(1u);
-    void *d_temp = ba.AllocBytes(temp_alloc);
-    if (!d_lhs_cols || !d_rhs_cols || !d_refs || !d_work_u32 || !d_group_id || !d_rle_unique ||
-        !d_grp_lens || !d_grp_starts || !d_emit_counts || !d_emit_prefix || !d_num_groups ||
-        !d_temp) {
+    auto *d_work = ba.Alloc<uint32_t>(total_sz);
+    auto *d_temp = static_cast<uint8_t *>(ba.AllocBytes(std::max(sort_alloc, run_alloc)));
+    if (!d_lhs_cols || !d_rhs_cols || !d_refs || !d_work || !d_temp)
         return TQEX_TCR_RA_ERR_DEVICE_ALLOC;
-    }
+    BumpAlloc runs(d_temp, run_alloc);
+    auto *d_starts = is_union ? nullptr : runs.Alloc<uint32_t>(total_sz + 1u);
+    void *d_scan = runs.AllocBytes(scan_alloc);
+    if ((!is_union && !d_starts) || !d_scan) return TQEX_TCR_RA_ERR_DEVICE_ALLOC;
 
     auto *h_lhs_s = sc.h_meta();
     auto *h_rhs_s = sc.h_meta() + h_rhs_off;
@@ -1550,67 +1506,74 @@ extern "C" int32_t tqex_tcr_setop_eval_v1(const TqexTcrTableDesc *lhs_table,
     }
 
     const uint32_t grid = GridBlocksFor(total);
-    InitSetRefsKernel<<<grid, kBlockThreads, 0, stream>>>(lhs_n, total, d_refs);
-    if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-
-    size_t exec_temp = temp_alloc;
-    if (HipFail(tqex_tcr_prim::MergeSortPairs(d_temp, exec_temp, d_refs, d_work_u32, total_sz,
+    // MergeSortPairs requires a payload even though the references are the
+    // complete sort keys. A byte suffices and its lifetime ends with the sort.
+    auto *d_dummy = reinterpret_cast<uint8_t *>(d_work);
+    InitSetRefsKernel<<<grid, kBlockThreads, 0, stream>>>(lhs_n, total, d_refs, d_dummy);
+    size_t exec_temp = sort_alloc;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(tqex_tcr_prim::MergeSortPairs(d_temp, exec_temp, d_refs, d_dummy, total_sz,
                                               SetRowCompare{d_lhs_cols, d_rhs_cols, num_cols},
                                               stream))) {
         return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
     }
 
     MarkSetGroupHeadsKernel<<<grid, kBlockThreads, 0, stream>>>(d_refs, d_lhs_cols, d_rhs_cols,
-                                                                num_cols, total, d_work_u32);
-    if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-
-    exec_temp = temp_alloc;
-    if (HipFail(tqex_tcr_prim::InclusiveSum(d_temp, exec_temp, d_work_u32, d_group_id, total_sz,
-                                            stream))) {
+                                                                num_cols, total, d_work);
+    exec_temp = scan_alloc;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(tqex_tcr_prim::InclusiveSum(d_scan, exec_temp, d_work, d_work, total_sz, stream)))
         return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-    }
 
-    uint64_t num_groups = 0ULL;
-    const int32_t grc = RunRleAndStarts(d_group_id, total_sz, d_rle_unique, d_grp_lens,
-                                        d_grp_starts, d_num_groups, d_temp, temp_alloc, h_scalar,
-                                        stream, num_groups);
+    auto *out_side = result_inout->d_out_side;
+    auto *out_ids = result_inout->d_out_row_ids;
+    const uint64_t capacity = result_inout->capacity_rows;
+    if (is_union) {
+        // The kernel checks the final ID before writing. A sizing call or
+        // a short output buffer must not change either output array.
+        if (out_side && out_ids) {
+            EmitUnionHeadsKernel<<<grid, kBlockThreads, 0, stream>>>(
+                d_refs, d_work, total, capacity, out_side, out_ids);
+            if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+        }
+    } else {
+        IndexSetRunsKernel<<<grid, kBlockThreads, 0, stream>>>(d_work, total, d_starts);
+        if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+    }
+    uint32_t groups = 0u;
+    const int32_t grc = CopyScalarToHostSync(stream, d_work + total_sz - 1u, h_scalar, groups);
     if (grc != TQEX_TCR_RA_OK) return grc;
-    if (num_groups == 0ULL) {
-        result_inout->out_row_count = 0ULL;
-        return TQEX_TCR_RA_OK;
+    if (!groups || groups > total) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+
+    uint32_t out_count = groups;
+    if (!is_union) {
+        // Reuse group IDs as counts and then as the inclusive output prefix.
+        // Both group count and emitted rows are bounded by the checked total.
+        ComputeSetEmitCountsKernel<<<GridBlocksFor(groups), kBlockThreads, 0, stream>>>(
+            spec->setop_kind, d_refs, d_starts, groups, d_work);
+        size_t required = 0u;
+        if (HipFail(hipGetLastError()) ||
+            HipFail(tqex_tcr_prim::InclusiveSum(nullptr, required, d_work, d_work, groups, stream)) ||
+            required > scan_alloc) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+        exec_temp = scan_alloc;
+        if (HipFail(tqex_tcr_prim::InclusiveSum(d_scan, exec_temp, d_work, d_work, groups, stream)))
+            return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+        const int32_t rc = CopyScalarToHostSync(stream, d_work + groups - 1u, h_scalar, out_count);
+        if (rc != TQEX_TCR_RA_OK) return rc;
     }
+    result_inout->out_row_count = out_count;
+    if (!out_count) return TQEX_TCR_RA_OK;
+    if (capacity < out_count) return TQEX_TCR_RA_ERR_BUFFER_TOO_SMALL;
+    if (!out_side || !out_ids) return TQEX_TCR_RA_ERR_INVALID_ARG;
+    if (is_union) return TQEX_TCR_RA_OK;
 
-    ComputeSetEmitCountsKernel<<<GridBlocksFor(num_groups), kBlockThreads, 0, stream>>>(
-        spec->setop_kind, d_refs, d_grp_starts, d_grp_lens, num_groups, d_emit_counts);
-    if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-
-    size_t req_in = 0u;
-    if (HipFail(tqex_tcr_prim::InclusiveSum(nullptr, req_in, d_emit_counts, d_emit_prefix,
-                                            static_cast<size_t>(num_groups), stream)) ||
-        req_in > temp_alloc) {
-        return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+    if (spec->setop_kind == TQEX_SETOP_INTERSECT || spec->setop_kind == TQEX_SETOP_EXCEPT) {
+        EmitDistinctSetRowsKernel<<<GridBlocksFor(groups), kBlockThreads, 0, stream>>>(
+            d_refs, d_starts, d_work, groups, out_side, out_ids);
+    } else {
+        EmitBagSetRowsKernel<<<GridBlocksFor(out_count), kBlockThreads, 0, stream>>>(
+            d_refs, d_starts, d_work, groups, out_count, out_side, out_ids);
     }
-    exec_temp = temp_alloc;
-    if (HipFail(tqex_tcr_prim::InclusiveSum(d_temp, exec_temp, d_emit_counts, d_emit_prefix,
-                                            static_cast<size_t>(num_groups), stream))) {
-        return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-    }
-
-    uint64_t out_row_count = 0ULL;
-    const int32_t orc = CopyScalarToHostSync(stream, d_emit_prefix + (num_groups - 1ULL),
-                                             h_scalar, out_row_count);
-    if (orc != TQEX_TCR_RA_OK) return orc;
-
-    result_inout->out_row_count = out_row_count;
-    if (out_row_count == 0ULL) return TQEX_TCR_RA_OK;
-    if (result_inout->capacity_rows < out_row_count) return TQEX_TCR_RA_ERR_BUFFER_TOO_SMALL;
-    if (!result_inout->d_out_side || !result_inout->d_out_row_ids) {
-        return TQEX_TCR_RA_ERR_INVALID_ARG;
-    }
-
-    EmitSetOpResultKernel<<<GridBlocksFor(out_row_count), kBlockThreads, 0, stream>>>(
-        d_refs, d_grp_starts, d_emit_prefix, num_groups, out_row_count, result_inout->d_out_side,
-        result_inout->d_out_row_ids);
     return (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream)))
                ? TQEX_TCR_RA_ERR_KERNEL_LAUNCH
                : TQEX_TCR_RA_OK;

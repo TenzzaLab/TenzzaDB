@@ -8,6 +8,8 @@
 #pragma once
 
 #include "expr_engine/expr_bytecode_vm.hpp"
+#include "expr_engine/expr_logical_cast.hpp"
+#include "expr_engine/expr_row_errors.hpp"
 #include "include/tqex_expr_engine_c_api.h"
 #include "runtime/duckdb_semantics.hpp"
 
@@ -205,6 +207,8 @@ inline bool CanInlineEvalFixedProgram(const TqexExprProgramDesc *prog,
             if (!has_reg(ins.src0_reg)) return false;
             const uint8_t sdt = reg_dtype[ins.src0_reg];
             if (sdt == TQEX_TCR_VARCHAR || sdt == TQEX_TCR_I128) return false;
+            if ((ins.flags & tqex_expr_cast::kLogicalCast) &&
+                !tqex_expr_cast::ValidSpec(ins.imm_u64, sdt, ins.result_type)) return false;
             if (ins.opcode == TQEX_EOP_TRY_CAST) {
                 if (ins.aux_u8 == 1u) {
                     if (sdt != TQEX_TCR_I32 || ins.result_type != TQEX_TCR_I64) return false;
@@ -517,11 +521,12 @@ __device__ inline void LoadInlineProgramToShared(const ExprInlineProgramRef &ref
 
 // Evaluates a validated 64-bit scalar E3 bytecode program for a single row.
 // Returns {val, valid, overflow} with exact DuckDB 1.3.0 semantics for opcodes 1..85.
-__device__ inline InlineEvalResult64 EvalFixedExprRow64(
-    const TqexExprProgramDesc &prog, const tqex_expr::ExprProgramMeta &meta,
-    const tqex_expr::ExprDeviceCol *inputs, uint64_t row) {
+template <typename Load>
+__device__ inline InlineEvalResult64 EvalFixedExprWithLoader(
+    const TqexExprProgramDesc &prog, const tqex_expr::ExprProgramMeta &meta, Load load) {
     tqex_expr::ExprVmState64 vm;
     vm.valid_mask = 0u;
+    uint32_t pending = 0u;
     bool overflow = false;
 
     auto get_valid = [&](uint8_t r) -> bool { return ((vm.valid_mask >> r) & 1u) != 0u; };
@@ -540,12 +545,13 @@ __device__ inline InlineEvalResult64 EvalFixedExprRow64(
         const uint8_t s0_dt = meta.src0_dtype[pc];
         const uint8_t s1_dt = meta.src1_dtype[pc];
         const uint8_t s2_dt = meta.src2_dtype[pc];
+        uint8_t chosen = 0u;
 
         switch (op) {
         case TQEX_EOP_COLUMN: {
             uint64_t val = 0ULL;
             bool v = false;
-            tqex_expr::LoadScalar64FromCol(inputs[s0], row, val, v);
+            load(s0, val, v);
             vm.reg[dst] = val;
             set_valid(dst, v);
             break;
@@ -645,10 +651,23 @@ __device__ inline InlineEvalResult64 EvalFixedExprRow64(
             vm.reg[dst] = get_valid(s0) ? 1ULL : 0ULL;
             set_valid(dst, true);
             break;
-        case TQEX_EOP_CAST: {
+        case TQEX_EOP_CAST:
+        case TQEX_EOP_TRY_CAST: {
             if (!get_valid(s0)) {
                 vm.reg[dst] = 0ULL;
                 set_valid(dst, false);
+            } else if (ins.flags & tqex_expr_cast::kLogicalCast) {
+                const auto r = tqex_expr_cast::CastLogical64(
+                    ins.imm_u64, s0_dt, ins.result_type, vm.reg[s0], op == TQEX_EOP_TRY_CAST);
+                vm.reg[dst] = r.value;
+                set_valid(dst, r.valid != 0u);
+                if (r.failed) overflow = true;
+            } else if (op == TQEX_EOP_TRY_CAST) {
+                uint64_t res = 0ULL;
+                bool tv = false;
+                tqex_expr::EvalTryCast64(s0_dt, ins.result_type, ins.aux_u8, vm.reg[s0], res, tv);
+                vm.reg[dst] = res;
+                set_valid(dst, tv);
             } else {
                 uint64_t res = 0ULL;
                 tqex_expr::EvalCast64(s0_dt, ins.result_type, vm.reg[s0], res, overflow);
@@ -658,13 +677,13 @@ __device__ inline InlineEvalResult64 EvalFixedExprRow64(
             break;
         }
         case TQEX_EOP_CASE_WHEN: {
-            const uint8_t chosen = (get_valid(s0) && vm.reg[s0] != 0ULL) ? s1 : s2;
+            chosen = (get_valid(s0) && vm.reg[s0] != 0ULL) ? s1 : s2;
             vm.reg[dst] = vm.reg[chosen];
             set_valid(dst, get_valid(chosen));
             break;
         }
         case TQEX_EOP_COALESCE: {
-            const uint8_t chosen = get_valid(s0) ? s0 : s1;
+            chosen = get_valid(s0) ? s0 : s1;
             vm.reg[dst] = vm.reg[chosen];
             set_valid(dst, get_valid(chosen));
             break;
@@ -806,19 +825,6 @@ __device__ inline InlineEvalResult64 EvalFixedExprRow64(
             set_valid(dst, true);
             break;
         }
-        case TQEX_EOP_TRY_CAST: {
-            if (!get_valid(s0)) {
-                vm.reg[dst] = 0ULL;
-                set_valid(dst, false);
-            } else {
-                uint64_t res = 0ULL;
-                bool tv = false;
-                tqex_expr::EvalTryCast64(s0_dt, ins.result_type, ins.aux_u8, vm.reg[s0], res, tv);
-                vm.reg[dst] = res;
-                set_valid(dst, tv);
-            }
-            break;
-        }
         case TQEX_EOP_IS_TRUE:
         case TQEX_EOP_IS_FALSE:
         case TQEX_EOP_IS_NOT_TRUE:
@@ -875,15 +881,29 @@ __device__ inline InlineEvalResult64 EvalFixedExprRow64(
         default:
             break;
         }
+        if (overflow || pending != 0u) {
+            pending = tqex_expr::PropagateRowError(pending, overflow, op, dst, s0, s1, s2, chosen);
+            overflow = false;
+        }
     }
 
     const uint8_t out_r = prog.output_reg;
+    overflow = ((pending >> out_r) & 1u) != 0u;
     const bool out_valid = get_valid(out_r) && !overflow;
     InlineEvalResult64 out{};
     out.val = out_valid ? vm.reg[out_r] : 0ULL;
     out.valid = out_valid ? 1u : 0u;
     out.overflow = overflow ? 1u : 0u;
     return out;
+}
+
+__device__ inline InlineEvalResult64 EvalFixedExprRow64(
+    const TqexExprProgramDesc &prog, const tqex_expr::ExprProgramMeta &meta,
+    const tqex_expr::ExprDeviceCol *inputs, uint64_t row) {
+    auto load = [inputs, row](uint8_t index, uint64_t &val, bool &valid) {
+        tqex_expr::LoadScalar64FromCol(inputs[index], row, val, valid);
+    };
+    return EvalFixedExprWithLoader(prog, meta, load);
 }
 
 __device__ inline bool EvalFixedExprRow64(const TqexExprProgramDesc &prog,
@@ -918,14 +938,22 @@ static __device__ __noinline__ InlineEvalResult64 EvalFixedExprRow64Call(
     return EvalFixedExprRow64(*prog, *meta, inputs, row);
 }
 
+// Both register and materialized keys use the logical destination width.
+// Truncate sign extension before flipping the sign bit. This transform is
+// its own inverse, so the finalizer uses it for decoding as well.
+template <typename UInt>
+__host__ __device__ inline UInt SignedOrderBits(uint64_t raw) {
+    constexpr uint64_t sign = uint64_t(1) << (8 * sizeof(UInt) - 1);
+    return static_cast<UInt>(raw ^ sign);
+}
+
 // Convert a raw 64-bit register value (in E3 register encoding) to DuckDB total-order key64.
 __device__ inline uint64_t EncodeInlineScalarTotalOrderKey64(uint8_t dtype, uint64_t raw) {
     switch (dtype) {
-    case TQEX_TCR_I8:
-    case TQEX_TCR_I16:
-    case TQEX_TCR_I32:
-    case TQEX_TCR_I64:
-        return static_cast<uint64_t>(static_cast<int64_t>(raw)) ^ 0x8000000000000000ULL;
+    case TQEX_TCR_I8: return SignedOrderBits<uint8_t>(raw);
+    case TQEX_TCR_I16: return SignedOrderBits<uint16_t>(raw);
+    case TQEX_TCR_I32: return SignedOrderBits<uint32_t>(raw);
+    case TQEX_TCR_I64: return SignedOrderBits<uint64_t>(raw);
     case TQEX_TCR_BOOL:
         return (raw != 0ULL) ? 1ULL : 0ULL;
     case TQEX_TCR_U8:

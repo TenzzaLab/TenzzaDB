@@ -12,7 +12,10 @@
 
 #include "planner/fragment_pushdown.hpp"
 
+#include "planner/expr_cast_policy.hpp"
+#include "planner/expr_text_format.hpp"
 #include "planner/fragment_tpch_ops.hpp"
+#include "planner/tcr_type.hpp"
 
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
@@ -38,6 +41,101 @@ namespace duckdb {
 namespace tqex {
 
 namespace {
+
+// Each native input has fewer than 2^32 rows. Every possible partial sum of
+// DECIMAL(28,s) is bounded by 2^32 * 10^28 < 2^127 in unscaled integer units.
+// Beyond this proof the addition order matters, even if the final value fits.
+bool NeedsCheckedWideAccumulation(const LogicalType &type) {
+    return type.id() == LogicalTypeId::HUGEINT ||
+           (type.id() == LogicalTypeId::DECIMAL && DecimalType::GetWidth(type) > 28u);
+}
+
+// A FILTER may be a tree of native operations even if it cannot be encoded
+// in one expression program. Every leaf still needs a valid lowering.
+bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOptions &opts) {
+    if (expr.IsVolatile() || expr.HasSubquery() || expr.HasParameter()) return false;
+    if (ExprProgramLowerer::LowerExpression(expr, opts).ok) return true;
+    switch (expr.GetExpressionClass()) {
+    case ExpressionClass::BOUND_CASE: {
+        // The recursive projection evaluator guards unselected arms. Validate
+        // every branch here without flattening it into an eager expression.
+        const auto &ce = expr.Cast<BoundCaseExpression>();
+        if (ce.case_checks.empty() || !ResolveTcrType(ce.return_type).Supported() ||
+            !ce.else_expr || ce.else_expr->return_type != ce.return_type) return false;
+        for (const auto &arm : ce.case_checks) {
+            if (!arm.when_expr || arm.when_expr->return_type.id() != LogicalTypeId::BOOLEAN ||
+                !arm.then_expr || arm.then_expr->return_type != ce.return_type) return false;
+        }
+        break;
+    }
+    case ExpressionClass::BOUND_CAST: {
+        // A device cast may need its own kernel even when the surrounding
+        // predicate cannot fit in a single expression program.
+        const auto &cast = expr.Cast<BoundCastExpression>();
+        if (!cast.child) return false;
+        const auto &src = cast.child->return_type;
+        const auto &dst = cast.return_type;
+        if (!ResolveTcrType(src).Supported() || !ResolveTcrType(dst).Supported()) return false;
+        uint64_t metadata = 0u;
+        TqexTextFormat format = {};
+        if (src != dst && src.id() != LogicalTypeId::SQLNULL &&
+            !PlanGpuCast(src, dst, metadata) &&
+            !(dst.id() == LogicalTypeId::VARCHAR && ResolveTextFormat(src, format))) return false;
+        break;
+    }
+    case ExpressionClass::BOUND_COMPARISON: {
+        const auto &cmp = expr.Cast<BoundComparisonExpression>();
+        if (!cmp.left || !cmp.right || cmp.left->return_type != cmp.right->return_type) return false;
+        switch (cmp.GetExpressionType()) {
+        case ExpressionType::COMPARE_EQUAL:
+        case ExpressionType::COMPARE_NOTEQUAL:
+        case ExpressionType::COMPARE_LESSTHAN:
+        case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+        case ExpressionType::COMPARE_GREATERTHAN:
+        case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+        case ExpressionType::COMPARE_DISTINCT_FROM:
+        case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
+            break;
+        default:
+            return false;
+        }
+        break;
+    }
+    case ExpressionClass::BOUND_CONJUNCTION:
+        break;
+    case ExpressionClass::BOUND_OPERATOR:
+        if (expr.GetExpressionType() != ExpressionType::OPERATOR_NOT &&
+            expr.GetExpressionType() != ExpressionType::OPERATOR_IS_NULL &&
+            expr.GetExpressionType() != ExpressionType::OPERATOR_IS_NOT_NULL) return false;
+        break;
+    case ExpressionClass::BOUND_FUNCTION: {
+        const auto &fn = expr.Cast<BoundFunctionExpression>();
+        const auto name = StringUtil::Lower(fn.function.name);
+        if (fn.children.empty() || !fn.children[0] ||
+            fn.children[0]->return_type.id() != LogicalTypeId::VARCHAR) return false;
+        if (fn.children.size() == 1u) {
+            if (name != "lower" && name != "lcase" && name != "upper" && name != "ucase" &&
+                name != "trim" && name != "btrim" && name != "ltrim" && name != "rtrim" &&
+                name != "length" && name != "char_length" && name != "character_length" &&
+                name != "strlen" && name != "octet_length") return false;
+        } else if (fn.children.size() == 2u && fn.children[1] &&
+                   fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                   fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR) {
+            if (name != "prefix" && name != "suffix" && name != "contains") return false;
+        } else {
+            return false;
+        }
+        break;
+    }
+    default:
+        return false;
+    }
+    bool supported = true;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (supported) supported = CanEvaluateAggregateFilterTree(child, opts);
+    });
+    return supported;
+}
 
 bool ExtractDirectColIndex(const Expression &expr, uint32_t &out_idx) {
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
@@ -509,7 +607,8 @@ bool TryExtractScalarQuantileParams(const BoundAggregateExpression &agg_expr,
 }
 
 bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
-                                  ExtendedAggItemDesc &out_item) {
+                                  ExtendedAggItemDesc &out_item,
+                                  bool allow_validated_recursive_filter) {
     out_item = ExtendedAggItemDesc();
     out_item.func_name = StringUtil::Lower(agg_expr.function.name);
     out_item.is_distinct = agg_expr.IsDistinct();
@@ -543,12 +642,10 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         }
     }
 
-    // Fail closed on non-TCR return types (LIST, ARRAY, STRUCT, MAP, BIT, BLOB, etc.).
+    // Transport is necessary for every operand. Arithmetic below also
+    // requires an appropriate logical domain, not just a matching width.
     {
-        TqexTcrDType ret_dt = TQEX_TCR_I64;
-        uint8_t dw = 0, ds = 0;
-        if (!ExprProgramLowerer::TryMapLogicalTypeToTcrDType(agg_expr.return_type, ret_dt, dw,
-                                                             ds)) {
+        if (!ResolveTcrType(agg_expr.return_type).Supported()) {
             out_item.fail_reason =
                 "unsupported aggregate return type: " + agg_expr.return_type.ToString();
             return false;
@@ -558,8 +655,7 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
                 out_item.fail_reason = "null aggregate argument expression";
                 return false;
             }
-            if (!ExprProgramLowerer::TryMapLogicalTypeToTcrDType(agg_expr.children[i]->return_type,
-                                                                 ret_dt, dw, ds)) {
+            if (!ResolveTcrType(agg_expr.children[i]->return_type).Supported()) {
                 out_item.fail_reason = "unsupported aggregate input type: " +
                                        agg_expr.children[i]->return_type.ToString();
                 return false;
@@ -579,7 +675,10 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         ExprLoweringOptions filter_opts;
         filter_opts.site = ExprLoweringSite::AGG_FILTER;
         out_item.filter_program = ExprProgramLowerer::LowerExpression(*agg_expr.filter, filter_opts);
-        if (!out_item.filter_program.ok) {
+        if (!out_item.filter_program.ok &&
+            (!allow_validated_recursive_filter ||
+             agg_expr.filter->return_type.id() != LogicalTypeId::BOOLEAN ||
+             !CanEvaluateAggregateFilterTree(*agg_expr.filter, filter_opts))) {
             out_item.fail_reason =
                 "unsupported aggregate FILTER predicate: " + out_item.filter_program.error;
             return false;
@@ -605,18 +704,39 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             return false;
         }
         out_item.agg_op = is_distinct ? TQEX_GAGG_OP_COUNT_DISTINCT : TQEX_GAGG_OP_COUNT;
+        out_item.is_extended_op = is_distinct &&
+                                   agg_expr.children[0]->return_type.id() == LogicalTypeId::INTERVAL;
         out_item.supported = true;
         return true;
     }
 
     // 2. SUM / SUM(DISTINCT ...)
-    if (lname == "sum" || lname == "sum_no_overflow" || lname == "fsum" || lname == "kahan_sum") {
+    if (lname == "fsum" || lname == "kahan_sum" || lname == "sumkahan" || lname == "favg") {
+        if (is_distinct || agg_expr.children.size() != 1u ||
+            agg_expr.children[0]->return_type.id() != LogicalTypeId::DOUBLE ||
+            agg_expr.return_type.id() != LogicalTypeId::DOUBLE) {
+            out_item.fail_reason = lname + " requires one non-DISTINCT DOUBLE argument";
+            return false;
+        }
+        out_item.agg_op = lname == "favg" ? TQEX_GAGG_OP_FAVG : TQEX_GAGG_OP_FSUM;
+        out_item.is_extended_op = true;
+        out_item.supported = true;
+        return true;
+    }
+    if (lname == "sum" || lname == "sum_no_overflow") {
         if (agg_expr.children.size() != 1u) {
             out_item.fail_reason = "SUM requires exactly 1 argument";
             return false;
         }
+        if (ResolveTcrType(agg_expr.children[0]->return_type).UsesKeyEncoding()) {
+            out_item.fail_reason = "SUM requires a numeric input";
+            return false;
+        }
         if (is_distinct) {
             out_item.agg_op = TQEX_GAGG_OP_SUM_DISTINCT;
+            out_item.is_extended_op = true;
+        } else if (NeedsCheckedWideAccumulation(agg_expr.children[0]->return_type)) {
+            out_item.agg_op = TQEX_GAGG_OP_SUM_CHECKED_I128;
             out_item.is_extended_op = true;
         } else {
             const LogicalTypeId rid = agg_expr.return_type.id();
@@ -634,8 +754,30 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             out_item.fail_reason = "AVG requires exactly 1 argument";
             return false;
         }
-        if (is_distinct) {
+        const LogicalType &input = agg_expr.children[0]->return_type;
+        const LogicalTypeId result_id = agg_expr.return_type.id();
+        if (result_id == LogicalTypeId::TIME || result_id == LogicalTypeId::TIMESTAMP ||
+            result_id == LogicalTypeId::TIMESTAMP_TZ) {
+            if (input.id() != result_id) {
+                out_item.fail_reason = "temporal AVG requires an input bound to the output time unit";
+                return false;
+            }
+            out_item.agg_op = is_distinct ? TQEX_GAGG_OP_AVG_DISTINCT_DISCRETE
+                                          : TQEX_GAGG_OP_AVG_DISCRETE;
+            out_item.is_extended_op = true;
+        } else if ((result_id == LogicalTypeId::TIME_TZ || result_id == LogicalTypeId::INTERVAL) &&
+                   !is_distinct && input.id() == result_id) {
+            out_item.agg_op = result_id == LogicalTypeId::TIME_TZ ? TQEX_GAGG_OP_AVG_TIMETZ
+                                                                  : TQEX_GAGG_OP_AVG_INTERVAL;
+            out_item.is_extended_op = true;
+        } else if (result_id != LogicalTypeId::DOUBLE || ResolveTcrType(input).UsesKeyEncoding()) {
+            out_item.fail_reason = "unsupported AVG domain: " + input.ToString();
+            return false;
+        } else if (is_distinct) {
             out_item.agg_op = TQEX_GAGG_OP_AVG_DISTINCT;
+            out_item.is_extended_op = true;
+        } else if (NeedsCheckedWideAccumulation(input)) {
+            out_item.agg_op = TQEX_GAGG_OP_AVG_CHECKED_I128;
             out_item.is_extended_op = true;
         } else {
             out_item.agg_op = TQEX_GAGG_OP_AVG;
@@ -651,18 +793,22 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             return false;
         }
         out_item.agg_op = (lname == "min") ? TQEX_GAGG_OP_MIN : TQEX_GAGG_OP_MAX;
+        out_item.is_extended_op = agg_expr.children[0]->return_type.id() == LogicalTypeId::INTERVAL;
         out_item.supported = true;
         return true;
     }
 
-    // 5. FIRST / ANY_VALUE / ARBITRARY (representative row payload)
-    if (lname == "first" || lname == "any_value" || lname == "arbitrary") {
+    // A representative-row rewrite is sound only with proof of functional
+    // dependency. The general operator selects the qualifying input row.
+    if (lname == "first" || lname == "any_value" || lname == "arbitrary" || lname == "last") {
         if (is_distinct || agg_expr.children.size() != 1u) {
             out_item.fail_reason = "unsupported DISTINCT or arity for " + lname;
             return false;
         }
-        out_item.agg_op = TQEX_GAGG_OP_MIN;
-        out_item.is_first_any_value = true;
+        out_item.agg_op = lname == "any_value" ? TQEX_GAGG_OP_ANY_VALUE :
+                          (lname == "last" ? TQEX_GAGG_OP_LAST : TQEX_GAGG_OP_FIRST);
+        out_item.is_first_any_value = lname != "last";
+        out_item.is_extended_op = true;
         out_item.supported = true;
         return true;
     }
@@ -723,7 +869,8 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
 
     // 7. ARG_MIN / ARGMIN / MIN_BY & ARG_MAX / ARGMAX / MAX_BY (2-arg scalar only)
     if (lname == "arg_min" || lname == "argmin" || lname == "min_by" ||
-        lname == "arg_max" || lname == "argmax" || lname == "max_by") {
+        lname == "arg_max" || lname == "argmax" || lname == "max_by" ||
+        lname == "arg_min_null" || lname == "arg_max_null") {
         if (is_distinct) {
             out_item.fail_reason = "DISTINCT " + lname + " is unsupported on GPU";
             return false;
@@ -736,6 +883,8 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         out_item.agg_op = (lname == "arg_min" || lname == "argmin" || lname == "min_by")
                               ? TQEX_GAGG_OP_ARG_MIN
                               : TQEX_GAGG_OP_ARG_MAX;
+        if (lname == "arg_min_null") out_item.agg_op = TQEX_GAGG_OP_ARG_MIN_NULL;
+        if (lname == "arg_max_null") out_item.agg_op = TQEX_GAGG_OP_ARG_MAX_NULL;
         out_item.is_extended_op = true;
         out_item.has_order_arg = true;
         uint32_t order_idx = std::numeric_limits<uint32_t>::max();
@@ -797,6 +946,10 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
             out_item.fail_reason = "quantile/median aggregate missing input expression";
             return false;
         }
+        if (ResolveTcrType(agg_expr.children[0]->return_type).UsesKeyEncoding()) {
+            out_item.fail_reason = "quantile requires a supported native value domain";
+            return false;
+        }
         double q = 0.5;
         bool q_desc = false;
         if (!TryExtractScalarQuantileParams(agg_expr, q, q_desc, out_item.fail_reason)) {
@@ -828,7 +981,7 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
 bool IsExtendedAggregateFunctionSupported(const BoundAggregateExpression &agg_expr,
                                           std::string &fail_reason_out) {
     ExtendedAggItemDesc item;
-    if (TryClassifyExtendedAggregate(agg_expr, item)) {
+    if (TryClassifyExtendedAggregate(agg_expr, item, true)) {
         fail_reason_out.clear();
         return true;
     }
@@ -858,15 +1011,10 @@ bool LowerExtendedAggregateOperator(const LogicalAggregate &agg,
     out_desc.num_aggregates = static_cast<uint32_t>(agg.expressions.size());
     out_desc.num_grouping_functions = static_cast<uint32_t>(agg.grouping_functions.size());
     out_desc.has_grouping_sets =
-        (agg.grouping_sets.size() > 1u || !agg.grouping_functions.empty());
+        (agg.grouping_sets.size() > 1u || !agg.grouping_functions.empty() ||
+         (agg.grouping_sets.size() == 1u && agg.grouping_sets[0].size() != agg.groups.size()));
 
-    if (agg.groups.size() > static_cast<size_t>(TQEX_GROUPED_AGG_MAX_KEYS)) {
-        out_desc.ok = false;
-        out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
-        out_desc.fail_reason = "GROUP BY exceeds maximum 16 group key columns";
-        return false;
-    }
-
+    // Wider logical tuples are ranked exactly in bounded physical key blocks.
     // 1. Validate group expressions (binary collation + TCR-compatible type).
     std::string bad_col;
     for (size_t g = 0; g < agg.groups.size(); ++g) {
@@ -884,10 +1032,7 @@ bool LowerExtendedAggregateOperator(const LogicalAggregate &agg,
                 "NON_BINARY_COLLATION: GROUP BY key uses collation '" + bad_col + "'";
             return false;
         }
-        TqexTcrDType gdt = TQEX_TCR_I64;
-        uint8_t dw = 0, ds = 0;
-        if (!ExprProgramLowerer::TryMapLogicalTypeToTcrDType(agg.groups[g]->return_type, gdt, dw,
-                                                             ds)) {
+        if (!ResolveTcrType(agg.groups[g]->return_type).Supported()) {
             out_desc.ok = false;
             out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
             out_desc.fail_reason =
@@ -972,7 +1117,7 @@ bool LowerExtendedAggregateOperator(const LogicalAggregate &agg,
         }
         const auto &ba = agg.expressions[a]->Cast<BoundAggregateExpression>();
         ExtendedAggItemDesc item;
-        if (!TryClassifyExtendedAggregate(ba, item)) {
+        if (!TryClassifyExtendedAggregate(ba, item, true)) {
             out_desc.ok = false;
             out_desc.collation_is_non_binary = item.collation_is_non_binary;
             out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;

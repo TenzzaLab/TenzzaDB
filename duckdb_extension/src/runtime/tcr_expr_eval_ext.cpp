@@ -5,6 +5,7 @@
 #include "runtime/tcr_expr_eval_ext.hpp"
 
 #include "include/tqex_execution_mode.hpp"
+#include "planner/regexp_literal.hpp"
 #include "runtime/tcr_primitives_api.hpp"
 
 #include "duckdb/common/allocator.hpp"
@@ -1213,36 +1214,67 @@ bool TryEvalStringConcatOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &
     return true;
 }
 
+namespace {
+
+bool PlanLiteralRegexpReplace(const BoundFunctionExpression &fn, std::string &pattern,
+                              std::string &rewrite, uint8_t &mode, bool &null_result) {
+    if (!StringUtil::CIEquals(fn.function.name, "regexp_replace") ||
+        (fn.children.size() != 3u && fn.children.size() != 4u) ||
+        fn.return_type.id() != LogicalTypeId::VARCHAR ||
+        !StringType::GetCollation(fn.return_type).empty()) return false;
+    std::string options;
+    null_result = false;
+    for (size_t i = 0; i < fn.children.size(); ++i) {
+        const auto &arg = fn.children[i];
+        if (!arg || arg->return_type.id() != LogicalTypeId::VARCHAR ||
+            !StringType::GetCollation(arg->return_type).empty()) return false;
+        if (!i) continue;
+        bool is_null = false;
+        std::string &value = i == 1 ? pattern : i == 2 ? rewrite : options;
+        if (!expr_lower_detail::TryExtractConstVarchar(*arg, is_null, value)) return false;
+        null_result = null_result || is_null;
+    }
+    return ParseLiteralRegexpReplace(pattern, rewrite, options, mode);
+}
+
+} // namespace
+
+bool CanEvalLiteralRegexpReplace(const BoundFunctionExpression &fn) {
+    std::string pattern, rewrite;
+    uint8_t mode = 0u;
+    bool null_result = false;
+    return PlanLiteralRegexpReplace(fn, pattern, rewrite, mode, null_result);
+}
+
 bool TryEvalStringReplaceOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
                                const BoundFunctionExpression &fn, ExprLoweringSite site,
                                TcrDeviceColumn &out_col) {
-    if (fn.children.size() != 3 || !fn.children[0] || !fn.children[1] || !fn.children[2] ||
-        fn.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
-        fn.children[1]->return_type.id() != LogicalTypeId::VARCHAR ||
-        fn.children[2]->return_type.id() != LogicalTypeId::VARCHAR ||
-        fn.return_type.id() != LogicalTypeId::VARCHAR) {
-        return false;
+    uint8_t mode = TQEX_REPLACE_ALL;
+    bool null_result = false;
+    std::string from_str, to_str;
+    if (StringUtil::CIEquals(fn.function.name, "regexp_replace")) {
+        if (!PlanLiteralRegexpReplace(fn, from_str, to_str, mode, null_result)) return false;
+    } else {
+        if (fn.children.size() != 3 || fn.return_type.id() != LogicalTypeId::VARCHAR) return false;
+        for (const auto &arg : fn.children) {
+            if (!arg || arg->return_type.id() != LogicalTypeId::VARCHAR) return false;
+            CheckNonBinaryCollationInTypeOrThrow(arg->return_type);
+        }
+        CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
+        bool from_null = false, to_null = false;
+        if (!TryExtractConstVarcharScalar(state.exec_ctx.client, *fn.children[1], from_null, from_str) ||
+            !TryExtractConstVarcharScalar(state.exec_ctx.client, *fn.children[2], to_null, to_str)) {
+            return false;
+        }
+        null_result = from_null || to_null;
     }
-    CheckNonBinaryCollationInTypeOrThrow(fn.children[0]->return_type);
-    CheckNonBinaryCollationInTypeOrThrow(fn.children[1]->return_type);
-    CheckNonBinaryCollationInTypeOrThrow(fn.children[2]->return_type);
-    CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
 
     const StringExprEngineApiTable &api = GetStringExprEngineApi();
     if (!api.library_loaded || api.string_replace_split == nullptr) {
         return false;
     }
 
-    bool from_null = false;
-    bool to_null = false;
-    std::string from_str;
-    std::string to_str;
-    if (!TryExtractConstVarcharScalar(state.exec_ctx.client, *fn.children[1], from_null,
-                                      from_str) ||
-        !TryExtractConstVarcharScalar(state.exec_ctx.client, *fn.children[2], to_null, to_str)) {
-        return false;
-    }
-    if (from_null || to_null) {
+    if (null_result) {
         out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
         state.RecordVariant("str.replace", "string_replace");
         state.RecordKernelLaunch(1ULL);
@@ -1259,7 +1291,7 @@ bool TryEvalStringReplaceOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable 
     const TqexTcrColumnView src_view = src.MakeView();
     ScopedRawTcrViewGuard raw_guard(state.device_id);
     const int32_t rc = api.string_replace_split(
-        &src_view, 0u, from_str.empty() ? nullptr : from_str.data(),
+        &src_view, mode, from_str.empty() ? nullptr : from_str.data(),
         static_cast<uint32_t>(from_str.size()), to_str.empty() ? nullptr : to_str.data(),
         static_cast<uint32_t>(to_str.size()), 0LL, &raw_guard.view, state.device_id);
     if (rc == TQEX_STRING_ERR_UNSUPPORTED_OP) {

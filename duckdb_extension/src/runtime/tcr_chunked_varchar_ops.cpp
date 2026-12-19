@@ -326,10 +326,9 @@ bool AnalyzeDecomposableAggs(const TcrExecNode &agg_node,
         info.final_type = agg.return_type;
         if (lname == "count_star" || lname == "count") {
             info.kind = CHUNK_AGG_COUNT_LIKE;
-        } else if (lname == "sum" || lname == "sum_no_overflow" || lname == "fsum") {
+        } else if (lname == "sum" || lname == "sum_no_overflow") {
             info.kind = CHUNK_AGG_SUM;
-        } else if (lname == "min" || lname == "first" || lname == "any_value" ||
-                   lname == "arbitrary") {
+        } else if (lname == "min") {
             info.kind = CHUNK_AGG_MIN;
         } else if (lname == "max") {
             info.kind = CHUNK_AGG_MAX;

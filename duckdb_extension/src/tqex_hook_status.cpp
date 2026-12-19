@@ -665,7 +665,7 @@ void TqexClientContextState::RecordExecutionPath(string kernel_tier_p,
 
 void TqexClientContextState::RecordTcrFragmentExecution(string kernel_tier_p,
                                                         string operator_family_p,
-                                                        string physical_variant_p) {
+                                                        string physical_variant_p, string host_work) {
     auto registry = GetOrCreateResidentVarcharDictionaryRegistry();
     auto column_registry = GetOrCreateResidentColumnPageRegistry();
     registry->BeginQuery();
@@ -676,6 +676,11 @@ void TqexClientContextState::RecordTcrFragmentExecution(string kernel_tier_p,
     state.kernel_tier = std::move(kernel_tier_p);
     state.operator_family = std::move(operator_family_p);
     state.physical_variant = std::move(physical_variant_p);
+    // Preserve the 73-column status contract and replace per-execution scope
+    // on each invocation, including repeated executions of a prepared plan.
+    const auto detail = state.support_message.find(" [host_scalar_rows=");
+    if (detail != string::npos) state.support_message.resize(detail);
+    state.support_message += host_work;
     state.last_native_error.clear();
     state.native_scan_time_ns = 0;
     state.native_append_time_ns = 0;

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Zero-LibTorch Universal Bivariate GPU Aggregates (CORR, COVAR_POP, COVAR_SAMP)
 // and shared extended-aggregation finalization helpers.
-// Uses a numerically-stable compensated 2-pass centered algorithm matching
-// DuckDB 1.3.0 (corr.hpp / covar.hpp) bit-for-bit across all numeric dtypes,
-// pairwise NULLs, per-aggregate FILTER bitmasks, ungrouped and grouped plans.
+// Uses compensated centered moments and DuckDB 1.3.0's ordered recurrence for
+// COVAR groups whose inputs or intermediates overflow the centered reduction.
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 #pragma once
 
@@ -472,13 +471,197 @@ __global__ void ExtBivarPass2GroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_
     }
 }
 
+// A projection may reference the same resolved column in several slots.
+// Compare physical inputs after casts, including the precise null layout.
+// Reversing a pair or changing a FILTER always retains its own two passes.
+inline bool SameResolvedFixedColumn(const GaggDeviceCol &a, const GaggDeviceCol &b) {
+    return a.data != nullptr && a.data == b.data && a.dtype == b.dtype &&
+           a.row_count == b.row_count && a.fixed_width == b.fixed_width &&
+           a.has_nulls == b.has_nulls && a.valid_is_u8 == b.valid_is_u8 &&
+           a.valid_bits == b.valid_bits && a.valid_u8 == b.valid_u8 &&
+           a.val_transform == b.val_transform && !a.is_flex_varchar && !b.is_flex_varchar;
+}
+
+struct BivarDestinations {
+    struct Target {
+        void *data;
+        uint64_t *valid;
+        int32_t dtype, op;
+    };
+    uint32_t count;
+    Target items[TQEX_GROUPED_AGG_MAX_AGGS];
+};
+
+struct BivarFlags {
+    uint32_t overflow;
+    uint32_t replay_counts[2]; // group count, valid pair count
+    uint32_t cursor;
+    uint32_t any_null[TQEX_GROUPED_AGG_MAX_AGGS];
+};
+static_assert(sizeof(BivarFlags) <= kScratchAlign, "one flag slice per bivariate input pair");
+
+// In DuckDB's COVAR(y,x), dx uses the old mean of x and y uses its *new*
+// mean. A nonfinite y or NaN x always poisons the moment. Infinity in x can
+// instead produce either signed infinity or NaN, depending on input order.
+// Even for finite inputs, summing same-sign extremes can overflow a mean
+// and subtracting opposite-sign extremes can overflow a running delta.
+// Detect these via nonfinite uncorrected moments already computed by pass 2.
+struct CovarReplayRisk {
+    const double *m2_x, *m2_y, *c_xy;
+    const uint64_t *max_x, *max_y;
+
+    __device__ bool NeedsReplay(uint64_t g, uint64_t n) const {
+        if (n < 2ULL) return false;
+        if (IsFiniteF64(m2_x[g]) && IsFiniteF64(m2_y[g]) && IsFiniteF64(c_xy[g])) return false;
+        // A NaN in either input is absorbing in both algorithms.
+        return max_x[g] != ~0ULL && max_y[g] != ~0ULL;
+    }
+};
+
+struct CovarReplayInput {
+    GaggDeviceCol y, x;
+    const uint64_t *global_filter;
+    const uint64_t *agg_filter;
+    const uint32_t *gids;
+    uint64_t rows;
+
+    __device__ bool Accept(uint64_t r, uint32_t g) const {
+        if (gids ? gids[r] != g : (global_filter && !RowIsValid(global_filter, r))) return false;
+        return (!agg_filter || RowIsValid(agg_filter, r)) &&
+               ColRowValidFixed(y, r) && ColRowValidFixed(x, r);
+    }
+};
+
+// Multiple affected groups share a single compaction. Sorting (gid,row)
+// recovers the original input sequence regardless of atomic insertion order.
+__global__ void ExtPackCovarReplayKernel(CovarReplayInput in, const uint64_t *cnt,
+                                         CovarReplayRisk risk,
+                                         uint64_t *keys, uint32_t capacity, uint32_t *cursor) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         r < in.rows; r += stride) {
+        const uint32_t g = in.gids[r];
+        if (g == kInvalidGroupId || !risk.NeedsReplay(g, cnt[g]) ||
+            !in.Accept(r, g)) continue;
+        const uint32_t pos = atomicAdd(cursor, 1u);
+        if (pos < capacity) keys[pos] = (static_cast<uint64_t>(g) << 32u) | r;
+    }
+}
+
+// One block per affected group. Loads are cooperative, while the update is
+// sequential as required by CovarOperation::Operation in DuckDB 1.3.0.
+__global__ void ExtReplayCovarKernel(CovarReplayInput in, const uint64_t *groups,
+                                     uint32_t num_groups, const uint64_t *cnt,
+                                     const uint64_t *sorted, uint32_t packed_rows,
+                                     BivarDestinations outputs) {
+    __shared__ double xs[kBlockThreads], ys[kBlockThreads];
+    __shared__ uint8_t valid[kBlockThreads];
+    __shared__ uint64_t first;
+    __shared__ bool done;
+    const uint32_t tid = threadIdx.x;
+    for (uint64_t k = blockIdx.x; k < num_groups; k += gridDim.x) {
+        const uint32_t g = static_cast<uint32_t>(groups[k]);
+        if (tid == 0u) {
+            uint64_t lo = 0ULL, hi = sorted ? packed_rows : 0ULL;
+            while (lo < hi) {
+                const uint64_t mid = lo + (hi - lo) / 2ULL;
+                if ((sorted[mid] >> 32u) < g) lo = mid + 1ULL;
+                else hi = mid;
+            }
+            first = lo;
+        }
+        __syncthreads();
+        const uint64_t end = sorted ? first + cnt[g] : in.rows;
+        double mean_x = 0.0, mean_y = 0.0, moment = 0.0;
+        uint64_t n = 0ULL;
+        for (uint64_t start = first; start < end; start += kBlockThreads) {
+            const uint64_t i = start + tid;
+            valid[tid] = 0u;
+            if (i < end) {
+                const uint64_t r = sorted ? static_cast<uint32_t>(sorted[i]) : i;
+                if (sorted || in.Accept(r, g)) {
+                    xs[tid] = LoadNumericAsDoubleFixed(in.x, r);
+                    ys[tid] = LoadNumericAsDoubleFixed(in.y, r);
+                    valid[tid] = 1u;
+                }
+            }
+            __syncthreads();
+            if (tid == 0u) {
+                for (uint32_t j = 0u; j < kBlockThreads; ++j) {
+                    if (!valid[j]) continue;
+                    const double scale = static_cast<double>(++n);
+                    const double dx = xs[j] - mean_x;
+                    mean_x += dx / scale;
+                    mean_y += (ys[j] - mean_y) / scale;
+                    // Keep DuckDB's two rounding steps even if the product overflows.
+                    const volatile double product = dx * (ys[j] - mean_y);
+                    moment += product;
+                }
+                done = tqex_semantics::IsNaNF64(moment);
+            }
+            __syncthreads();
+            if (done) break; // A NaN moment is absorbing.
+        }
+        if (tid == 0u) {
+            for (uint32_t j = 0; j < outputs.count; ++j) {
+                const auto &out = outputs.items[j];
+                if (out.op == TQEX_GAGG_OP_CORR) continue;
+                const uint64_t denom = cnt[g] - (out.op == TQEX_GAGG_OP_COVAR_SAMP ? 1ULL : 0ULL);
+                WriteF64Dst(out.data, out.dtype, g, moment / static_cast<double>(denom));
+            }
+        }
+        __syncthreads();
+    }
+}
+
+inline int32_t ReplayCovar(hipStream_t stream, uint8_t *h_meta, const CovarReplayInput &in,
+                          const uint64_t *groups, uint32_t num_groups, uint32_t packed_rows,
+                          const uint64_t *cnt, const CovarReplayRisk &risk,
+                          uint32_t *cursor, const BivarDestinations &outputs,
+                          ScratchBudgetTracker &tracker) {
+    DeviceBuf keys, sorted, scratch;
+    StreamSyncGuard guard;
+    guard.Arm(stream);
+    if (num_groups > 1u) {
+        if (!in.gids || packed_rows > in.rows) return TQEX_GAGG_ERR_INVALID_ARG;
+        const size_t bytes = static_cast<size_t>(packed_rows) * sizeof(uint64_t);
+        if (!keys.Alloc(bytes, &tracker) || !sorted.Alloc(bytes, &tracker))
+            return TQEX_GAGG_ERR_DEVICE_ALLOC;
+        const uint32_t grid = std::min<uint32_t>(kInsertMaxBlocks, GridBlocksFor(in.rows));
+        ExtPackCovarReplayKernel<<<grid, kBlockThreads, 0, stream>>>(
+            in, cnt, risk, keys.As<uint64_t>(), packed_rows, cursor);
+        uint32_t actual = 0u;
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(h_meta, cursor, sizeof(actual), hipMemcpyDeviceToHost, stream)) ||
+            !SyncExtStream(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        std::memcpy(&actual, h_meta, sizeof(actual));
+        if (actual != packed_rows) return TQEX_GAGG_ERR_INVALID_ARG;
+        size_t temp_bytes = 0u;
+        if (HipFail(tqex_tcr_prim::RadixSortKeys(nullptr, temp_bytes, keys.As<uint64_t>(),
+                                                 sorted.As<uint64_t>(), packed_rows, false, stream)))
+            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        if (!scratch.Alloc(temp_bytes, &tracker)) return TQEX_GAGG_ERR_DEVICE_ALLOC;
+        if (HipFail(tqex_tcr_prim::RadixSortKeys(scratch.ptr, temp_bytes, keys.As<uint64_t>(),
+                                                 sorted.As<uint64_t>(), packed_rows, false, stream)))
+            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    const uint32_t grid = std::min<uint32_t>(kMaxGridBlocks, num_groups);
+    ExtReplayCovarKernel<<<grid, kBlockThreads, 0, stream>>>(
+        in, groups, num_groups, cnt, sorted.As<uint64_t>(), packed_rows, outputs);
+    if (HipFail(hipGetLastError()) || !SyncExtStream(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    guard.Disarm();
+    return TQEX_GAGG_OK;
+}
+
 // Pass 3: Finalize CORR / COVAR_POP / COVAR_SAMP matching DuckDB 1.3.0 corr.hpp & covar.hpp.
 __global__ void ExtFinalizeBivarKernel(int32_t agg_op, uint64_t out_groups, const uint64_t *d_cnt,
                                        const double *d_m2_x, const double *d_m2_y,
                                        const double *d_c_xy, const double *d_corr_x,
                                        const double *d_corr_y, void *dst_data, int32_t dst_dtype,
                                        uint64_t *dst_valid, uint32_t *d_any_null,
-                                       uint32_t *d_overflow) {
+                                       uint32_t *d_overflow, CovarReplayRisk risk,
+                                       uint64_t *d_replay_groups,
+                                       uint32_t *d_replay_counts) {
     __shared__ uint8_t s_valid[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
@@ -513,7 +696,14 @@ __global__ void ExtFinalizeBivarKernel(int32_t agg_op, uint64_t out_groups, cons
                     if (m2_y < 0.0) m2_y = 0.0;
                 }
 
-                if (agg_op == TQEX_GAGG_OP_COVAR_POP) {
+                if (agg_op != TQEX_GAGG_OP_CORR && risk.NeedsReplay(g, cnt)) {
+                    if (d_replay_groups) {
+                        const uint32_t pos = atomicAdd(d_replay_counts, 1u);
+                        d_replay_groups[pos] = g;
+                        atomicAdd(d_replay_counts + 1u, static_cast<uint32_t>(cnt));
+                    }
+                    vf = 1u; // Both COVAR outputs are valid for cnt >= 2.
+                } else if (agg_op == TQEX_GAGG_OP_COVAR_POP) {
                     WriteF64Dst(dst_data, dst_dtype, g, c_xy / n_d);
                     vf = 1u;
                 } else if (agg_op == TQEX_GAGG_OP_COVAR_SAMP) {
@@ -548,21 +738,37 @@ __global__ void ExtFinalizeBivarKernel(int32_t agg_op, uint64_t out_groups, cons
     }
 }
 
-inline int32_t EvalBivariateAgg(hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &ad,
-                                const GaggDeviceCol &x_col, const uint64_t *d_global_filter,
+inline int32_t EvalBivariateAgg(hipStream_t stream, uint8_t *h_meta, const GaggAggSet &aggs,
+                                const GaggDeviceCol *order_cols, uint32_t first,
                                 const uint32_t *d_row_gids_or_null, uint64_t num_rows,
-                                uint64_t out_groups, TqexTcrColumnView *dst,
-                                ScratchBudgetTracker &tracker) {
-    if (!dst->data || (dst->dtype != TQEX_TCR_F64 && dst->dtype != TQEX_TCR_F32)) {
-        return TQEX_GAGG_ERR_INVALID_ARG;
-    }
-    if (out_groups == 0ULL) {
-        dst->row_count = 0ULL;
-        dst->has_nulls = 0u;
-        return TQEX_GAGG_OK;
-    }
-    if (num_rows == 0ULL) {
-        return WriteAllNullColumn(stream, h_meta, out_groups, dst, tracker);
+                                uint64_t out_groups, TqexTcrColumnView *destinations,
+                                bool *finished, ScratchBudgetTracker &tracker) {
+    const GaggAggDesc &ad = aggs.aggs[first];
+    const GaggDeviceCol &x_col = order_cols[first];
+    const uint64_t *d_global_filter = aggs.global_filter;
+    BivarDestinations outputs{};
+    uint32_t indices[TQEX_GROUPED_AGG_MAX_AGGS]{};
+    for (uint32_t j = first; j < aggs.num_aggs; ++j) {
+        const GaggAggDesc &other = aggs.aggs[j];
+        if (j != first) {
+            if (finished[j] || (other.agg_op != TQEX_GAGG_OP_CORR &&
+                                other.agg_op != TQEX_GAGG_OP_COVAR_POP &&
+                                other.agg_op != TQEX_GAGG_OP_COVAR_SAMP)) continue;
+            if (ad.has_filter != other.has_filter || ad.filter_bits != other.filter_bits ||
+                !SameResolvedFixedColumn(ad.val_col, other.val_col) ||
+                !SameResolvedFixedColumn(x_col, order_cols[j])) continue;
+        }
+        auto &dst = destinations[j];
+        if (!dst.data || (dst.dtype != TQEX_TCR_F64 && dst.dtype != TQEX_TCR_F32))
+            return TQEX_GAGG_ERR_INVALID_ARG;
+        if (out_groups == 0ULL) {
+            dst.row_count = 0ULL;
+            dst.has_nulls = 0u;
+            return TQEX_GAGG_OK;
+        }
+        if (num_rows == 0ULL) return WriteAllNullColumn(stream, h_meta, out_groups, &dst, tracker);
+        indices[outputs.count] = j;
+        outputs.items[outputs.count++] = {dst.data, dst.valid_bits, dst.dtype, other.agg_op};
     }
 
     const size_t g = static_cast<size_t>(out_groups);
@@ -600,7 +806,7 @@ inline int32_t EvalBivariateAgg(hipStream_t stream, uint8_t *h_meta, const GaggA
     double *d_c_xy = zba.Alloc<double>(g);
     double *d_corr_x = zba.Alloc<double>(g);
     double *d_corr_y = zba.Alloc<double>(g);
-    uint32_t *d_flags = zba.Alloc<uint32_t>(2u);
+    BivarFlags *d_flags = zba.Alloc<BivarFlags>(1u);
 
     BumpAlloc mba(d_min_buf.As<uint8_t>(), d_min_buf.bytes);
     uint64_t *d_min_x = mba.Alloc<uint64_t>(g);
@@ -648,21 +854,41 @@ inline int32_t EvalBivariateAgg(hipStream_t stream, uint8_t *h_meta, const GaggA
     if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
 
     const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
-    ExtFinalizeBivarKernel<<<ggrid, kBlockThreads, 0, stream>>>(
-        ad.agg_op, out_groups, d_cnt, d_m2_x, d_m2_y, d_c_xy, d_corr_x, d_corr_y, dst->data,
-        dst->dtype, dst->valid_bits, &d_flags[0], &d_flags[1]);
-
-    uint32_t h_fl[2] = {0u, 0u};
-    if (HipFail(hipGetLastError()) ||
-        HipFail(hipMemcpyAsync(h_meta, d_flags, sizeof(h_fl), hipMemcpyDeviceToHost, stream)) ||
+    // After pass 2 the y minimum is dead. Reuse its slice as the work list.
+    uint64_t *d_replay_groups = d_min_y;
+    const CovarReplayRisk risk{d_m2_x, d_m2_y, d_c_xy, d_max_x, d_max_y};
+    bool replay_listed = false;
+    for (uint32_t j = 0u; j < outputs.count; ++j) {
+        const auto &out = outputs.items[j];
+        ExtFinalizeBivarKernel<<<ggrid, kBlockThreads, 0, stream>>>(
+            out.op, out_groups, d_cnt, d_m2_x, d_m2_y, d_c_xy, d_corr_x, d_corr_y, out.data,
+            out.dtype, out.valid, &d_flags->any_null[j], &d_flags->overflow, risk,
+            replay_listed ? nullptr : d_replay_groups, d_flags->replay_counts);
+        if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        if (out.op != TQEX_GAGG_OP_CORR) replay_listed = true;
+    }
+    BivarFlags flags{};
+    if (HipFail(hipMemcpyAsync(h_meta, d_flags, sizeof(flags), hipMemcpyDeviceToHost, stream)) ||
         !SyncExtStream(stream)) {
         return TQEX_GAGG_ERR_KERNEL_LAUNCH;
     }
     sync_guard.Disarm();
-    std::memcpy(h_fl, h_meta, sizeof(h_fl));
-    if (h_fl[1] != 0u) return TQEX_GAGG_ERR_OVERFLOW;
-    dst->row_count = out_groups;
-    dst->has_nulls = (h_fl[0] != 0u) ? 1u : 0u;
+    std::memcpy(&flags, h_meta, sizeof(flags));
+    if (flags.overflow) return TQEX_GAGG_ERR_OVERFLOW;
+    if (flags.replay_counts[0]) {
+        const CovarReplayInput in{ad.val_col, x_col, d_global_filter, agg_filter,
+                                  d_row_gids_or_null, num_rows};
+        const int32_t rc = ReplayCovar(stream, h_meta, in, d_replay_groups, flags.replay_counts[0],
+                                       flags.replay_counts[1], d_cnt, risk,
+                                       &d_flags->cursor, outputs, tracker);
+        if (rc != TQEX_GAGG_OK) return rc;
+    }
+    for (uint32_t j = 0u; j < outputs.count; ++j) {
+        auto &dst = destinations[indices[j]];
+        dst.row_count = out_groups;
+        dst.has_nulls = flags.any_null[j] ? 1u : 0u;
+        finished[indices[j]] = true;
+    }
     return TQEX_GAGG_OK;
 }
 

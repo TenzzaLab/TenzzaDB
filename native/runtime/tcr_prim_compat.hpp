@@ -212,28 +212,36 @@ inline hipError_t RadixSortKeys(void *d_temp, size_t &temp_bytes, const KeyT *d_
 }
 
 template <typename KeyT, typename ValueT>
-inline hipError_t RadixSortPairs(void *d_temp, size_t &temp_bytes, const KeyT *d_keys_in,
-                                 KeyT *d_keys_out, const ValueT *d_vals_in, ValueT *d_vals_out,
-                                 size_t num_items, bool descending, hipStream_t stream) {
+inline hipError_t RadixSortPairsBits(void *d_temp, size_t &temp_bytes, const KeyT *d_keys_in,
+                                     KeyT *d_keys_out, const ValueT *d_vals_in, ValueT *d_vals_out,
+                                     size_t num_items, bool descending, unsigned int end_bit,
+                                     hipStream_t stream) {
 #if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
     if (descending) {
         return rocprim::radix_sort_pairs_desc(
-            d_temp, temp_bytes, d_keys_in, d_keys_out, d_vals_in, d_vals_out, num_items, 0u,
-            static_cast<unsigned int>(sizeof(KeyT) * 8u), stream);
+            d_temp, temp_bytes, d_keys_in, d_keys_out, d_vals_in, d_vals_out, num_items, 0u, end_bit,
+            stream);
     }
     return rocprim::radix_sort_pairs(d_temp, temp_bytes, d_keys_in, d_keys_out, d_vals_in,
-                                     d_vals_out, num_items, 0u,
-                                     static_cast<unsigned int>(sizeof(KeyT) * 8u), stream);
+                                     d_vals_out, num_items, 0u, end_bit, stream);
 #else
     if (descending) {
         return cub::DeviceRadixSort::SortPairsDescending(
             d_temp, temp_bytes, d_keys_in, d_keys_out, d_vals_in, d_vals_out, num_items, 0,
-            static_cast<int>(sizeof(KeyT) * 8u), stream);
+            static_cast<int>(end_bit), stream);
     }
     return cub::DeviceRadixSort::SortPairs(d_temp, temp_bytes, d_keys_in, d_keys_out, d_vals_in,
-                                           d_vals_out, num_items, 0,
-                                           static_cast<int>(sizeof(KeyT) * 8u), stream);
+                                           d_vals_out, num_items, 0, static_cast<int>(end_bit), stream);
 #endif
+}
+
+template <typename KeyT, typename ValueT>
+inline hipError_t RadixSortPairs(void *d_temp, size_t &temp_bytes, const KeyT *d_keys_in,
+                                 KeyT *d_keys_out, const ValueT *d_vals_in, ValueT *d_vals_out,
+                                 size_t num_items, bool descending, hipStream_t stream) {
+    return RadixSortPairsBits(d_temp, temp_bytes, d_keys_in, d_keys_out, d_vals_in, d_vals_out,
+                              num_items, descending, static_cast<unsigned int>(sizeof(KeyT) * 8u),
+                              stream);
 }
 
 template <typename KeyIt, typename ValIt, typename CompareOp>

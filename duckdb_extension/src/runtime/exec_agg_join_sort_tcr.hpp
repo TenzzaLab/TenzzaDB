@@ -72,6 +72,13 @@ typedef uint32_t (*TqexTcrRaAbiVersionFn)(void);
 typedef int32_t (*TqexTcrWindowEvalFn)(const TqexTcrTableDesc *,
                                        const TqexTcrWindowSpec *,
                                        TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexTcrWindowEvalBatchFn)(const TqexTcrTableDesc *,
+                                            const TqexTcrWindowSpec *, uint32_t,
+                                            TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexTcrWindowEvalFramesFn)(const TqexTcrTableDesc *,
+                                             const TqexTcrWindowSpec *,
+                                             const TqexTcrWindowBoundedFrameSpec *, uint32_t,
+                                             TqexTcrColumnView *, int32_t);
 typedef int32_t (*TqexTcrWindowEvalBoundedFn)(const TqexTcrTableDesc *,
                                               const TqexTcrWindowSpec *,
                                               const TqexTcrWindowBoundedFrameSpec *,
@@ -127,6 +134,8 @@ struct NativeAnalyticalApiTable {
     // Native TCR Relational Algebra (Window + Bounded/QUALIFY, SetOps, Filter/Project)
     TqexTcrRaAbiVersionFn tcr_ra_abi_version_fn;
     TqexTcrWindowEvalFn tcr_window_eval;
+    TqexTcrWindowEvalBatchFn tcr_window_eval_batch;
+    TqexTcrWindowEvalFramesFn tcr_window_eval_frames;
     TqexTcrWindowEvalBoundedFn tcr_window_eval_bounded;
     TqexTcrWindowQualifyTopKFn tcr_window_qualify_topk;
     TqexTcrSetOpEvalFn tcr_setop_eval;
@@ -156,6 +165,8 @@ struct NativeAnalyticalApiTable {
           sort_v2_multi_key_expr_filtered(nullptr),
           tcr_ra_abi_version_fn(nullptr),
           tcr_window_eval(nullptr),
+          tcr_window_eval_batch(nullptr),
+          tcr_window_eval_frames(nullptr),
           tcr_window_eval_bounded(nullptr),
           tcr_window_qualify_topk(nullptr),
           tcr_setop_eval(nullptr),

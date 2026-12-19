@@ -782,6 +782,7 @@ bool ExecuteFusedExprSortCore(TcrExecRuntimeState &state, const TcrExecNode &nod
                                                     state.device_id);
             } else {
                 const uint64_t take = std::min<uint64_t>(limit_k, projected.row_count - offset_m);
+                EnsureHostTableUploadedToGpu(state, projected);
                 out_table = SliceTcrTable(projected, offset_m, take, state.device_id);
                 out_table.bindings = node.output_bindings;
             }

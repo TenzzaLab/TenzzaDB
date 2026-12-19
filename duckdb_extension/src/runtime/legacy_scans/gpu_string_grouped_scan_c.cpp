@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Resident GPU Substring Contains Filtered String-Key Grouped Dispatcher (strict -std=c++11).
 #include "runtime/legacy_scans/gpu_string_grouped_scan_internal.hpp"
+#include "tqex/execution/storage_workers.hpp"
 #include "runtime/legacy_scans/legacy_scan_decl.hpp"
 #include "runtime/legacy_scans/packed_varchar_reader.hpp"
 
@@ -456,25 +457,18 @@ bool TryGpuContainsGrouped(ExecutionContext &ctx, const NativePlan &p,
         if (tasks.size() >= 2u && target_rgs.size() >= 4u) {
             std::atomic<bool> failed(false);
             tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
-            std::vector<std::thread> threads;
-            threads.reserve(tasks.size() - 1u);
-            for (size_t i = 1u; i < tasks.size(); ++i) {
-                threads.emplace_back([&, i]() {
-                    tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
+            const auto team = storage_workers::ForSparse(ctx.client, tasks.size());
+            auto run_column = [&](size_t worker) {
+                tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
+                for (size_t i = worker; i < tasks.size(); i += team.count) {
+                    if (failed.load(std::memory_order_relaxed)) return;
                     if (!run_one(tasks[i])) {
                         failed.store(true, std::memory_order_release);
+                        return;
                     }
-                });
-            }
-            if (!run_one(tasks[0])) {
-                failed.store(true, std::memory_order_release);
-            }
-            for (size_t i = 0u; i < threads.size(); ++i) {
-                threads[i].join();
-            }
-            if (failed.load(std::memory_order_acquire)) {
-                return false;
-            }
+                }
+            };
+            if (!storage_workers::Run(team, failed, run_column)) return false;
         } else {
             for (size_t i = 0u; i < tasks.size(); ++i) {
                 if (!run_one(tasks[i])) {

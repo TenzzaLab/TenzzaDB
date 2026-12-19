@@ -59,26 +59,98 @@ struct WinDeviceCol {
     tqex_gpu_store_internal::FlexStrColDev flex_str;
 };
 
+inline bool SameWindowOrder(const TqexTcrWindowSpec &a, const TqexTcrWindowSpec &b) {
+    if (a.num_partition_keys != b.num_partition_keys || a.num_order_keys != b.num_order_keys)
+        return false;
+    for (uint32_t k = 0; k < a.num_partition_keys; ++k)
+        if (a.partition_col_idxs[k] != b.partition_col_idxs[k]) return false;
+    for (uint32_t k = 0; k < a.num_order_keys; ++k)
+        if (a.order_col_idxs[k] != b.order_col_idxs[k] || a.order_flags[k] != b.order_flags[k])
+            return false;
+    return true;
+}
+
+struct ScopedDeviceRaw {
+    void *ptr = nullptr;
+    ~ScopedDeviceRaw() {
+        if (ptr != nullptr) (void)hipFree(ptr);
+    }
+};
+
+// A single permutation, valid only for one call on one input. Adjacent starts
+// delimit half-open runs. The last start is the terminal row count.
+struct WindowOrder {
+    ScopedDeviceRaw presorted;
+    tqex_arena_pool::ExecSlotLease lease;
+    uint32_t *rows = nullptr;
+    uint32_t *parts = nullptr;
+    uint32_t *part_starts = nullptr;
+    uint32_t *peers = nullptr;
+    uint32_t *peer_starts = nullptr;
+    uint32_t *peer_parts = nullptr;
+    uint64_t peer_count = 0;
+    uint8_t *workspace = nullptr;
+    void *host_scalar = nullptr;
+
+    int32_t Build(const TqexTcrTableDesc *input, const TqexTcrWindowSpec *spec,
+                  const WinDeviceCol *keys, int32_t device_id, bool need_peers,
+                  bool map_peer_parts, size_t workspace_bytes, bool global_dense = false);
+};
+
 template <typename T>
 struct ValidState {
     T val;
     uint64_t has_val;
 };
 
+// Keep the high carry through prefix subtraction. A prefix that is too large
+// for HUGEINT need not belong to the frame being returned. At most UINT32_MAX
+// input rows fit in a window, so both counters and the extra limb are bounded.
 struct alignas(16) I128SumState {
     TqexTcrI128 sum;
-    uint64_t count;
-    uint64_t _pad;
+    int64_t wraps;
+    uint32_t count;
+    uint32_t large;
 };
 
 struct alignas(16) FloatSumState {
     double finite_sum;
-    uint64_t cnt_valid;
+    uint32_t cnt_valid;
     uint32_t cnt_nan;
     uint32_t cnt_pinf;
     uint32_t cnt_ninf;
-    uint32_t _pad;
+    double correction;
 };
+static_assert(sizeof(I128SumState) == 32 && sizeof(FloatSumState) == 32, "window prefix state");
+
+constexpr uint32_t kWindowOverflow = 2u;
+constexpr uint32_t kBadBucketCount = 4u;
+constexpr uint64_t kWindowFanout = 16u; // DuckDB 1.3.0 window_segment_tree.cpp
+inline bool IsRelativeRank(int32_t fn) {
+    return fn == TQEX_WIN_PERCENT_RANK || fn == TQEX_WIN_CUME_DIST;
+}
+inline bool NeedsWindowValue(int32_t fn) {
+    return fn != TQEX_WIN_ROW_NUMBER && fn != TQEX_WIN_RANK && fn != TQEX_WIN_DENSE_RANK &&
+           !IsRelativeRank(fn) && fn != TQEX_WIN_COUNT_STAR;
+}
+
+int32_t EvalDistributionWindow(const WindowOrder &order, int32_t fn, const WinDeviceCol &value,
+                               uint64_t n, TqexTcrColumnView &dst, uint8_t *valid, uint32_t *status);
+inline bool IsIntegralSum(int32_t fn, int32_t dt) {
+    return (fn == TQEX_WIN_SUM_I128 || fn == TQEX_WIN_AVG || fn == TQEX_WIN_SUM_F64 ||
+            fn == TQEX_WIN_AVG_TIME_TZ) &&
+           ((dt >= TQEX_TCR_I8 && dt <= TQEX_TCR_U64) || dt == TQEX_TCR_I128 ||
+            dt == TQEX_TCR_BOOL);
+}
+inline bool IsDiscreteAverage(int32_t fn, int32_t input, int32_t output) {
+    return fn == TQEX_WIN_AVG && input == TQEX_TCR_I64 && output == TQEX_TCR_I64;
+}
+
+int32_t EvalIntegralWindow(const WindowOrder &order, const TqexTcrWindowSpec &spec,
+                          TqexTcrWindowBoundedFrameSpec bounds, const WinDeviceCol &value,
+                          uint64_t n, I128SumState *prefix, void *temp, size_t capacity,
+                          TqexTcrColumnView &dst, uint8_t *valid, uint32_t *status,
+                          bool reuse_prefix = false);
 
 struct alignas(16) VarcharGatherMeta {
     unsigned long long total_bytes;
@@ -151,6 +223,11 @@ __host__ __device__ __forceinline__ int64_t LoadNarrowSignedI64(const void *data
     if (width == 2u) return static_cast<int64_t>(static_cast<const int16_t *>(data)[row]);
     if (width == 4u) return static_cast<int64_t>(static_cast<const int32_t *>(data)[row]);
     return static_cast<const int64_t *>(data)[row];
+}
+
+__device__ __forceinline__ int64_t ReadWindowIndex(const WinDeviceCol &col, uint32_t row) {
+    return col.fixed_width ? LoadNarrowSignedI64(col.data, col.fixed_width, row)
+                           : static_cast<const int64_t *>(col.data)[row];
 }
 
 __device__ __forceinline__ VarcharNativeRowSpan ReadVarcharWinRowDev(
@@ -561,19 +638,36 @@ struct PlusU64Op {
 struct PlusI128SumOp {
     __host__ __device__ __forceinline__ I128SumState operator()(const I128SumState &a,
                                                                 const I128SumState &b) const {
-        return I128SumState{AddI128Vals(a.sum, b.sum), a.count + b.count, 0ULL};
+        const auto sum = AddI128Vals(a.sum, b.sum);
+        int64_t wraps = a.wraps + b.wraps;
+        if ((a.sum.hi < 0) == (b.sum.hi < 0) && (sum.hi < 0) != (a.sum.hi < 0))
+            wraps += a.sum.hi < 0 ? -1 : 1;
+        return I128SumState{sum, wraps, a.count + b.count, a.large + b.large};
     }
 };
+
+__device__ __forceinline__ I128SumState Difference(const I128SumState &a, const I128SumState &b) {
+    const auto sum = SubI128Vals(a.sum, b.sum);
+    int64_t wraps = a.wraps - b.wraps;
+    if ((a.sum.hi < 0) != (b.sum.hi < 0) && (sum.hi < 0) != (a.sum.hi < 0))
+        wraps += a.sum.hi < 0 ? -1 : 1;
+    return I128SumState{sum, wraps, a.count - b.count, a.large - b.large};
+}
 
 struct PlusFloatSumOp {
     __host__ __device__ __forceinline__ FloatSumState operator()(const FloatSumState &a,
                                                                  const FloatSumState &b) const {
-        return FloatSumState{a.finite_sum + b.finite_sum,
+        // TwoSum retains low-order contributions when a much larger value
+        // precedes both endpoints and later drops out of a moving frame.
+        const double sum = a.finite_sum + b.finite_sum;
+        const double b_hi = sum - a.finite_sum;
+        const double error = (a.finite_sum - (sum - b_hi)) + (b.finite_sum - b_hi);
+        return FloatSumState{sum,
                              a.cnt_valid + b.cnt_valid,
                              a.cnt_nan + b.cnt_nan,
                              a.cnt_pinf + b.cnt_pinf,
                              a.cnt_ninf + b.cnt_ninf,
-                             0u};
+                             (a.correction + b.correction) + error};
     }
 };
 
@@ -615,7 +709,7 @@ struct MaxI128ValidOp {
     }
 };
 
-struct VarcharMinMaxOp {
+struct RowExtremumOp {
     WinDeviceCol col;
     uint8_t is_max;
     uint8_t _pad[3];
@@ -624,13 +718,7 @@ struct VarcharMinMaxOp {
         if (a == kNullRowSentinel) return b;
         if (b == kNullRowSentinel) return a;
         if (a == b) return a;
-        const uint64_t *sym_a = nullptr;
-        const uint64_t *sym_b = nullptr;
-        const uint8_t *slen_a = nullptr;
-        const uint8_t *slen_b = nullptr;
-        const auto sa = ReadVarcharWinRowDev(col, a, sym_a, slen_a);
-        const auto sb = ReadVarcharWinRowDev(col, b, sym_b, slen_b);
-        const int cmp = tqex_tl::FsstCompareRow(sa, sym_a, slen_a, sb, sym_b, slen_b);
+        const int cmp = CompareWinColPair(col, a, col, b, false, false);
         if (is_max != 0u) {
             return (cmp >= 0) ? a : b;
         }
@@ -674,12 +762,12 @@ __device__ __forceinline__ int64_t EvalOneBound(int32_t kind, int64_t offset, in
 
 __device__ __forceinline__ bool ComputeFrameBounds(
     int32_t frame_kind, TqexTcrWindowBoundedFrameSpec bounds, uint64_t pos,
-    const uint32_t *part_id, const uint32_t *part_starts, const uint32_t *part_lens,
-    const uint32_t *peer_id, const uint32_t *peer_starts, const uint32_t *peer_lens,
+    const uint32_t *part_id, const uint32_t *part_starts,
+    const uint32_t *peer_id, const uint32_t *peer_starts,
     uint64_t &part_lo_out, uint64_t &lo_out, uint64_t &hi_out) {
     const uint32_t p = part_id[pos];
     const int64_t part_lo = static_cast<int64_t>(part_starts[p]);
-    const int64_t part_hi = part_lo + static_cast<int64_t>(part_lens[p]) - 1LL;
+    const int64_t part_hi = static_cast<int64_t>(part_starts[p + 1u]) - 1LL;
     part_lo_out = static_cast<uint64_t>(part_lo);
     if (frame_kind == TQEX_WIN_FRAME_FULL_PARTITION) {
         lo_out = static_cast<uint64_t>(part_lo);
@@ -695,7 +783,7 @@ __device__ __forceinline__ bool ComputeFrameBounds(
         const uint32_t g = peer_id[pos];
         lo_out = static_cast<uint64_t>(part_lo);
         hi_out =
-            static_cast<uint64_t>(peer_starts[g]) + static_cast<uint64_t>(peer_lens[g]) - 1ULL;
+            static_cast<uint64_t>(peer_starts[g + 1u]) - 1ULL;
         return true;
     }
     const int64_t pos_i64 = static_cast<int64_t>(pos);

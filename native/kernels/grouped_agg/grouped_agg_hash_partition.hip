@@ -1779,21 +1779,7 @@ __global__ void SpillConvertCompensatedToWelfordKernel(uint64_t num_groups, AggS
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t g = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; g < num_groups;
          g += stride) {
-        const uint64_t cnt = p.u64_b[g];
-        if (cnt == 0ULL) {
-            d_wf_out[g] = WelfordState{0ULL, 0.0, 0.0};
-        } else if (cnt == 1ULL) {
-            d_wf_out[g] = WelfordState{1ULL, p.f64_a[g], 0.0};
-        } else {
-            const double mean = p.f64_a[g] / static_cast<double>(cnt);
-            const double raw_m2 = p.f64_b[g];
-            const double corr = p.f64_c[g];
-            double m2 = IsFiniteF64(raw_m2) && IsFiniteF64(corr)
-                            ? (raw_m2 - (corr * corr) / static_cast<double>(cnt))
-                            : raw_m2;
-            if (IsFiniteF64(m2) && m2 < 0.0) m2 = 0.0;
-            d_wf_out[g] = WelfordState{cnt, mean, m2};
-        }
+        d_wf_out[g] = FinishTwoPassVariance(p.u64_b[g], p.f64_a[g], p.f64_b[g], p.f64_c[g]);
     }
 }
 

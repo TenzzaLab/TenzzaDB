@@ -6,6 +6,8 @@
 // Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "expr_engine/expr_bytecode_vm.hpp"
+#include "expr_engine/expr_logical_cast.hpp"
+#include "expr_engine/expr_row_errors.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
 
@@ -183,7 +185,8 @@ struct VmInlineFixedBundle {
     uint8_t output_reg;
     uint8_t output_dtype;
     uint8_t num_cols;
-    uint8_t _pad[3];
+    uint8_t has_conditional;
+    uint8_t _pad[2];
     uint8_t src0_dtype[kInlineMaxInstrs];
     uint8_t src1_dtype[kInlineMaxInstrs];
     uint8_t src2_dtype[kInlineMaxInstrs];
@@ -413,7 +416,7 @@ __device__ __noinline__ void EvalExtendedOp64(uint8_t op, uint8_t dst_dt, uint8_
     }
 }
 
-template <bool kHasVarchar, typename ProgT, typename MetaT, typename ColT>
+template <bool kHasVarchar, bool kDeferErrors = true, typename ProgT, typename MetaT, typename ColT>
 __device__ inline void EvalVmRow(const ProgT &prog, const MetaT &meta, const ColT *inputs,
                                  const uint8_t *d_string_preds, uint64_t total_rows, uint64_t row,
                                  const uint8_t *str_pool_base, uint64_t &out_scalar,
@@ -424,6 +427,7 @@ __device__ inline void EvalVmRow(const ProgT &prog, const MetaT &meta, const Col
     }
     tqex_expr::ExprVmState64 vm;
     vm.valid_mask = 0u;
+    uint32_t pending = 0u;
     tqex_expr::ExprStrSlice str_reg[kHasVarchar ? TQEX_EXPR_MAX_REGISTERS : 1u];
 
     auto get_valid = [&](uint8_t r) -> bool { return ((vm.valid_mask >> r) & 1u) != 0u; };
@@ -442,6 +446,7 @@ __device__ inline void EvalVmRow(const ProgT &prog, const MetaT &meta, const Col
         const uint8_t s0_dt = meta.src0_dtype[pc];
         const uint8_t s1_dt = meta.src1_dtype[pc];
         const uint8_t s2_dt = meta.src2_dtype[pc];
+        uint8_t chosen = 0u;
 
         switch (op) {
         case TQEX_EOP_COLUMN: {
@@ -583,10 +588,23 @@ __device__ inline void EvalVmRow(const ProgT &prog, const MetaT &meta, const Col
             vm.reg[dst] = get_valid(s0) ? 1ULL : 0ULL;
             set_valid(dst, true);
             break;
-        case TQEX_EOP_CAST: {
+        case TQEX_EOP_CAST:
+        case TQEX_EOP_TRY_CAST: {
             if (!get_valid(s0)) {
                 vm.reg[dst] = 0ULL;
                 set_valid(dst, false);
+            } else if (ins.flags & tqex_expr_cast::kLogicalCast) {
+                const auto r = tqex_expr_cast::CastLogical64(
+                    ins.imm_u64, s0_dt, ins.result_type, vm.reg[s0], op == TQEX_EOP_TRY_CAST);
+                vm.reg[dst] = r.value;
+                set_valid(dst, r.valid != 0u);
+                if (r.failed) overflow = true;
+            } else if (op == TQEX_EOP_TRY_CAST) {
+                uint64_t res = 0ULL;
+                bool tv = false;
+                tqex_expr::EvalTryCast64(s0_dt, ins.result_type, ins.aux_u8, vm.reg[s0], res, tv);
+                vm.reg[dst] = res;
+                set_valid(dst, tv);
             } else {
                 uint64_t res = 0ULL;
                 tqex_expr::EvalCast64(s0_dt, ins.result_type, vm.reg[s0], res, overflow);
@@ -596,7 +614,7 @@ __device__ inline void EvalVmRow(const ProgT &prog, const MetaT &meta, const Col
             break;
         }
         case TQEX_EOP_CASE_WHEN: {
-            const uint8_t chosen = (get_valid(s0) && vm.reg[s0] != 0ULL) ? s1 : s2;
+            chosen = (get_valid(s0) && vm.reg[s0] != 0ULL) ? s1 : s2;
             if constexpr (kHasVarchar) {
                 if (ins.result_type == TQEX_TCR_VARCHAR) {
                     str_reg[dst] = str_reg[chosen];
@@ -609,7 +627,7 @@ __device__ inline void EvalVmRow(const ProgT &prog, const MetaT &meta, const Col
             break;
         }
         case TQEX_EOP_COALESCE: {
-            const uint8_t chosen = get_valid(s0) ? s0 : s1;
+            chosen = get_valid(s0) ? s0 : s1;
             if constexpr (kHasVarchar) {
                 if (ins.result_type == TQEX_TCR_VARCHAR) {
                     str_reg[dst] = str_reg[chosen];
@@ -850,19 +868,6 @@ __device__ inline void EvalVmRow(const ProgT &prog, const MetaT &meta, const Col
             set_valid(dst, true);
             break;
         }
-        case TQEX_EOP_TRY_CAST: {
-            if (!get_valid(s0)) {
-                vm.reg[dst] = 0ULL;
-                set_valid(dst, false);
-            } else {
-                uint64_t res = 0ULL;
-                bool tv = false;
-                tqex_expr::EvalTryCast64(s0_dt, ins.result_type, ins.aux_u8, vm.reg[s0], res, tv);
-                vm.reg[dst] = res;
-                set_valid(dst, tv);
-            }
-            break;
-        }
         case TQEX_EOP_IS_TRUE:
         case TQEX_EOP_IS_FALSE:
         case TQEX_EOP_IS_NOT_TRUE:
@@ -918,9 +923,19 @@ __device__ inline void EvalVmRow(const ProgT &prog, const MetaT &meta, const Col
         default:
             break;
         }
+        if constexpr (kDeferErrors) {
+            if (overflow || pending != 0u) {
+                uint8_t mode = 0u;
+                if constexpr (kHasVarchar) mode = meta.substr_mode[pc];
+                pending = tqex_expr::PropagateRowError(pending, overflow, op, dst, s0, s1, s2,
+                                                       chosen, mode);
+                overflow = false;
+            }
+        }
     }
 
     const uint8_t out_r = prog.output_reg;
+    if constexpr (kDeferErrors) overflow = ((pending >> out_r) & 1u) != 0u;
     out_valid = get_valid(out_r);
     if constexpr (kHasVarchar) {
         if (prog.output_dtype == TQEX_TCR_VARCHAR) {
@@ -983,7 +998,7 @@ __global__ __launch_bounds__(kBlockThreads) void EvalVmFixedKernel(
 // kernel arguments (0 H2D staging, 0 SMEM program copies). When kTrackNulls is false (provably
 // non-null output and overflow-free program), writes all-valid bitmask words directly with zero
 // __syncthreads(), zero SMEM, and zero d_flags atomics/D2H readback.
-template <bool kTrackNulls>
+template <bool kTrackNulls, bool kDeferErrors = false>
 __global__ __launch_bounds__(kBlockThreads) void EvalVmFixedInlineKernel(
     VmInlineFixedBundle bundle, const uint8_t *d_string_preds, uint64_t row_count, void *dst_data,
     uint64_t *dst_valid, uint32_t *d_flags) {
@@ -1016,8 +1031,8 @@ __global__ __launch_bounds__(kBlockThreads) void EvalVmFixedInlineKernel(
             tqex_expr::ExprStrSlice out_str{nullptr, 0u, 0u};
             bool out_valid = false;
             bool overflow = false;
-            EvalVmRow<false>(bundle, bundle, bundle.cols, d_string_preds, row_count, row, nullptr,
-                             out_scalar, out_str, out_valid, overflow);
+            EvalVmRow<false, kDeferErrors>(bundle, bundle, bundle.cols, d_string_preds, row_count,
+                                           row, nullptr, out_scalar, out_str, out_valid, overflow);
             if constexpr (kTrackNulls) {
                 if (overflow) local_overflow = 1u;
                 if (out_valid && !overflow) {
@@ -1622,7 +1637,8 @@ bool TryMatchFastTemporalProgram(const TqexExprProgramDesc *prog,
         if (ins1.dst_reg != prog->output_reg) return false;
     } else if (n_ins == 3u) {
         const TqexExprInstr &ins2 = prog->instructions[2];
-        if (ins2.opcode != TQEX_EOP_CAST || ins2.src0_reg != ins1.dst_reg ||
+        if (ins2.opcode != TQEX_EOP_CAST || (ins2.flags & tqex_expr_cast::kLogicalCast) ||
+            ins2.src0_reg != ins1.dst_reg ||
             ins2.dst_reg != prog->output_reg) {
             return false;
         }
@@ -1649,7 +1665,8 @@ bool TryMatchFastTemporalProgram(const TqexExprProgramDesc *prog,
             if (ins3.dst_reg != prog->output_reg) return false;
         } else {
             const TqexExprInstr &ins4 = prog->instructions[4];
-            if (ins4.opcode != TQEX_EOP_CAST || ins4.src0_reg != ins3.dst_reg ||
+            if (ins4.opcode != TQEX_EOP_CAST || (ins4.flags & tqex_expr_cast::kLogicalCast) ||
+                ins4.src0_reg != ins3.dst_reg ||
                 ins4.dst_reg != prog->output_reg) {
                 return false;
             }
@@ -1685,6 +1702,7 @@ bool TryMatchFastTemporalProgram(const TqexExprProgramDesc *prog,
 
 inline bool IsSafeCastNoOverflow(uint8_t src_dt, uint8_t dst_dt) {
     if (src_dt == dst_dt) return true;
+    if (src_dt == TQEX_TCR_F64 && dst_dt == TQEX_TCR_F32) return false;
     if (dst_dt == TQEX_TCR_BOOL || dst_dt == TQEX_TCR_F32 || dst_dt == TQEX_TCR_F64) return true;
     if (src_dt == TQEX_TCR_BOOL) {
         return tqex_expr::IsIntegerDType(dst_dt);
@@ -1857,11 +1875,17 @@ bool TryBuildInlineFixedBundle(const TqexExprProgramDesc *prog,
             break;
         case TQEX_EOP_CAST:
             reg_may_null[dst] = reg_may_null[s0];
-            if (!IsSafeCastNoOverflow(bundle_out.src0_dtype[pc], ins.result_type)) {
+            if ((ins.flags & tqex_expr_cast::kLogicalCast) ||
+                !IsSafeCastNoOverflow(bundle_out.src0_dtype[pc], ins.result_type)) {
                 can_overflow = true;
             }
             break;
         case TQEX_EOP_TRY_CAST: {
+            if (ins.flags & tqex_expr_cast::kLogicalCast) {
+                reg_may_null[dst] = 1u;
+                can_overflow = true;
+                break;
+            }
             const bool f64_to_f32 = (bundle_out.src0_dtype[pc] == TQEX_TCR_F64 &&
                                      ins.result_type == TQEX_TCR_F32);
             const bool may_fail = (ins.aux_u8 == 1u) ||
@@ -1917,9 +1941,12 @@ bool TryBuildInlineFixedBundle(const TqexExprProgramDesc *prog,
             can_overflow = true;
             break;
         case TQEX_EOP_CASE_WHEN:
+            bundle_out.has_conditional = 1u;
             reg_may_null[dst] = (reg_may_null[s1] != 0u || reg_may_null[s2] != 0u) ? 1u : 0u;
             break;
         case TQEX_EOP_COALESCE:
+            bundle_out.has_conditional = 1u;
+            [[fallthrough]];
         case TQEX_EOP_GREATEST:
         case TQEX_EOP_LEAST:
             reg_may_null[dst] = (reg_may_null[s0] != 0u && reg_may_null[s1] != 0u) ? 1u : 0u;
@@ -2106,8 +2133,13 @@ int32_t DispatchVmFixed(const TqexExprProgramDesc *prog, const tqex_expr::ExprPr
             if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream))) {
                 return TQEX_EXPR_ERR_KERNEL_LAUNCH;
             }
-            EvalVmFixedInlineKernel<true><<<grid, kBlockThreads, 0, stream>>>(
-                bundle, d_string_preds, row_count, dst_out->data, dst_out->valid_bits, d_flags);
+            if (can_overflow && bundle.has_conditional) {
+                EvalVmFixedInlineKernel<true, true><<<grid, kBlockThreads, 0, stream>>>(
+                    bundle, d_string_preds, row_count, dst_out->data, dst_out->valid_bits, d_flags);
+            } else {
+                EvalVmFixedInlineKernel<true><<<grid, kBlockThreads, 0, stream>>>(
+                    bundle, d_string_preds, row_count, dst_out->data, dst_out->valid_bits, d_flags);
+            }
             if (HipFail(hipGetLastError())) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
 
             auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());

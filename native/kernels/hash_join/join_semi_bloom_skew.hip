@@ -10,11 +10,18 @@
 
 #include "expr_engine/expr_bytecode_vm.hpp"
 #include "include/tqex_hash_join_v2_c_api.h"
+#include "kernels/hash_join/join_core_common.hpp"
 #include "kernels/hash_join/join_key_codec.hpp"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
 #include "src/tqex_gpu_column_store_internal.hpp"
+
+#if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+#include <rocprim/iterator/counting_iterator.hpp>
+#else
+#include <thrust/iterator/counting_iterator.h>
+#endif
 
 #include <algorithm>
 #include <cstddef>
@@ -36,6 +43,11 @@ constexpr uint32_t kMaxCombinedExprCols = 32u;
 
 using tqex_join_codec::JoinHashSlot16;
 using tqex_join_codec::JoinKeyColumnDevice;
+#if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+using ProbeRowIterator = rocprim::counting_iterator<int32_t>;
+#else
+using ProbeRowIterator = thrust::counting_iterator<int32_t>;
+#endif
 
 // Portable Wave32 / Wave64 Subgroup Primitives & Device Atomics
 #if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
@@ -234,87 +246,9 @@ inline JoinKeyColumnDevice MakeKeyColDevice(const TqexTcrColumnView &v, uint8_t 
     return c;
 }
 
-// ---------------------------------------------------------------------------
-// Key-Level 3-Valued Comparisons & Canonical Sort-Range Encoders
-// ---------------------------------------------------------------------------
-
-__host__ __device__ inline int64_t LoadSignedI64(const JoinKeyColumnDevice &col, uint64_t row) {
-    switch (col.dtype) {
-    case TQEX_TCR_I8:  return static_cast<int64_t>(static_cast<const int8_t *>(col.data)[row]);
-    case TQEX_TCR_I16: return static_cast<int64_t>(static_cast<const int16_t *>(col.data)[row]);
-    case TQEX_TCR_I32: return static_cast<int64_t>(static_cast<const int32_t *>(col.data)[row]);
-    case TQEX_TCR_I64: return static_cast<const int64_t *>(col.data)[row];
-    default: return 0LL;
-    }
-}
-
-__host__ __device__ inline uint64_t EncodeSortableU64(const JoinKeyColumnDevice &col, uint64_t row) {
-    switch (col.dtype) {
-    case TQEX_TCR_I8:
-    case TQEX_TCR_I16:
-    case TQEX_TCR_I32:
-    case TQEX_TCR_I64:
-        return static_cast<uint64_t>(LoadSignedI64(col, row)) ^ 0x8000000000000000ULL;
-    case TQEX_TCR_U8:   return static_cast<const uint8_t *>(col.data)[row];
-    case TQEX_TCR_U16:  return static_cast<const uint16_t *>(col.data)[row];
-    case TQEX_TCR_U32:  return static_cast<const uint32_t *>(col.data)[row];
-    case TQEX_TCR_U64:  return static_cast<const uint64_t *>(col.data)[row];
-    case TQEX_TCR_BOOL: return (static_cast<const uint8_t *>(col.data)[row] != 0u) ? 1ULL : 0ULL;
-    case TQEX_TCR_F32:
-        return tqex_semantics::FloatTotalOrderKey(static_cast<const float *>(col.data)[row]);
-    case TQEX_TCR_F64:
-        return tqex_semantics::DoubleTotalOrderKey(static_cast<const double *>(col.data)[row]);
-    default:
-        return 0ULL;
-    }
-}
-
-// 3-valued comparison: 1 (TRUE), 0 (FALSE), -1 (UNKNOWN) for probe[prow] <cmp_op> build[brow].
-__host__ __device__ inline int8_t CompareKeyPair3Val(const JoinKeyColumnDevice &bcol, uint64_t brow,
-                                                     const JoinKeyColumnDevice &pcol, uint64_t prow,
-                                                     uint8_t cmp_op, bool is_ndf) {
-    const bool bv = !bcol.has_nulls || tqex_join_codec::RowIsValid(bcol.valid_bits, brow);
-    const bool pv = !pcol.has_nulls || tqex_join_codec::RowIsValid(pcol.valid_bits, prow);
-    if (!bv || !pv) {
-        if (is_ndf && cmp_op == TQEX_JOIN_CMP_EQ) return (!bv && !pv) ? int8_t{1} : int8_t{0};
-        if (is_ndf && cmp_op == TQEX_JOIN_CMP_NEQ) return (!bv && !pv) ? int8_t{0} : int8_t{1};
-        return int8_t{-1};
-    }
-
-    int cmp = 0;
-    if (pcol.dtype == TQEX_TCR_VARCHAR) {
-        tqex_join_codec::JoinStringByteCursor pc, bc;
-        pc.Init(pcol.str, prow);
-        bc.Init(bcol.str, brow);
-        uint8_t pb = 0u, bb = 0u;
-        for (;;) {
-            const bool pok = pc.NextByte(pb), bok = bc.NextByte(bb);
-            if (!pok && !bok) { cmp = 0; break; }
-            if (!pok) { cmp = -1; break; }
-            if (!bok) { cmp = 1; break; }
-            if (pb != bb) { cmp = (pb < bb) ? -1 : 1; break; }
-        }
-    } else if (pcol.dtype == TQEX_TCR_I128) {
-        const TqexTcrI128 p128 = static_cast<const TqexTcrI128 *>(pcol.data)[prow];
-        const TqexTcrI128 b128 = static_cast<const TqexTcrI128 *>(bcol.data)[brow];
-        cmp = tqex_semantics::CmpI128(tqex_semantics::SignedI128{p128.lo, p128.hi},
-                                      tqex_semantics::SignedI128{b128.lo, b128.hi});
-    } else {
-        const uint64_t pk = EncodeSortableU64(pcol, prow);
-        const uint64_t bk = EncodeSortableU64(bcol, brow);
-        cmp = (pk < bk) ? -1 : ((pk > bk) ? 1 : 0);
-    }
-
-    switch (cmp_op) {
-    case TQEX_JOIN_CMP_EQ:  return (cmp == 0) ? int8_t{1} : int8_t{0};
-    case TQEX_JOIN_CMP_LT:  return (cmp < 0)  ? int8_t{1} : int8_t{0};
-    case TQEX_JOIN_CMP_LE:  return (cmp <= 0) ? int8_t{1} : int8_t{0};
-    case TQEX_JOIN_CMP_GT:  return (cmp > 0)  ? int8_t{1} : int8_t{0};
-    case TQEX_JOIN_CMP_GE:  return (cmp >= 0) ? int8_t{1} : int8_t{0};
-    case TQEX_JOIN_CMP_NEQ: return (cmp != 0) ? int8_t{1} : int8_t{0};
-    default: return int8_t{0};
-    }
-}
+using tqex_join_codec::CompareKeyPair3Val;
+using tqex_join_codec::EncodeSortableU64;
+using tqex_join_codec::LoadSignedI64;
 
 __host__ __device__ inline int8_t SqlAnd3Val(int8_t a, int8_t b) {
     if (a == 0 || b == 0) return int8_t{0};
@@ -328,12 +262,41 @@ __host__ __device__ inline int8_t SqlAnd3Val(int8_t a, int8_t b) {
 struct ResidualBundleDev {
     TqexExprProgramDesc prog;
     tqex_expr::ExprProgramMeta meta;
-    tqex_expr::ExprDeviceCol cols[kMaxCombinedExprCols];
+    tqex_hash_join_core::MultiTableColDev cols[kMaxCombinedExprCols];
     uint32_t num_build_cols;
     uint32_t num_total_cols;
     uint8_t active;
     uint8_t _pad[7];
 };
+
+// The wide evaluator covers typed comparisons and checked arithmetic. Keep
+// unsupported instructions out of the VM rather than interpreting a stale
+// register. Fixed-width scalar and string plans have their own shared policy.
+inline bool SupportsWideResidual(const TqexExprInstr &ins, uint8_t input_type) {
+    switch (ins.opcode) {
+    case TQEX_EOP_COLUMN: case TQEX_EOP_CONSTANT: case TQEX_EOP_STRING_SLICE_LIT:
+    case TQEX_EOP_REFERENCE: case TQEX_EOP_EQUAL: case TQEX_EOP_NOT_EQUAL:
+    case TQEX_EOP_LESS_THAN: case TQEX_EOP_LESS_THAN_OR_EQUAL:
+    case TQEX_EOP_GREATER_THAN: case TQEX_EOP_GREATER_THAN_OR_EQUAL:
+    case TQEX_EOP_IS_DISTINCT_FROM: case TQEX_EOP_IS_NOT_DISTINCT_FROM:
+    case TQEX_EOP_AND: case TQEX_EOP_OR: case TQEX_EOP_NOT:
+    case TQEX_EOP_IS_NULL: case TQEX_EOP_IS_NOT_NULL:
+    case TQEX_EOP_CASE_WHEN: case TQEX_EOP_COALESCE: case TQEX_EOP_NULLIF:
+    case TQEX_EOP_ADD: case TQEX_EOP_SUBTRACT: case TQEX_EOP_MULTIPLY:
+    case TQEX_EOP_DECIMAL_ADD: case TQEX_EOP_DECIMAL_SUBTRACT: case TQEX_EOP_DECIMAL_MULTIPLY:
+    case TQEX_EOP_DECIMAL128_ADD: case TQEX_EOP_DECIMAL128_SUB: case TQEX_EOP_DECIMAL128_MUL:
+    case TQEX_EOP_NEG: case TQEX_EOP_ABS: case TQEX_EOP_STRING_SUBSTR:
+        return true;
+    case TQEX_EOP_DIVIDE: case TQEX_EOP_INT_DIV: case TQEX_EOP_MOD:
+        return ins.result_type != TQEX_TCR_I128 && input_type != TQEX_TCR_I128;
+    case TQEX_EOP_CAST:
+        if (ins.flags & tqex_expr_cast::kLogicalCast) return false;
+        return ins.result_type == TQEX_TCR_I128 ? tqex_expr::IsSignedIntDType(input_type)
+                                                : input_type != TQEX_TCR_I128;
+    default:
+        return tqex_expr::IsTemporalOpcode(ins.opcode);
+    }
+}
 
 inline int32_t PrepareResidualBundle(const TqexExprProgramDesc *prog,
                                      const TqexTcrTableDesc *build_table,
@@ -345,22 +308,23 @@ inline int32_t PrepareResidualBundle(const TqexExprProgramDesc *prog,
 
     const uint32_t nb = build_table->num_cols;
     const uint32_t np = probe_table->num_cols;
-    if (nb + np > kMaxCombinedExprCols) return TQEX_JOIN_ERR_UNSUPPORTED;
-
+    uint8_t original[TQEX_EXPR_MAX_INSTRUCTIONS];
+    if (!tqex_join_codec::CompactJoinProgramInputs(*prog, static_cast<uint64_t>(nb) + np,
+                                                   out.prog, original)) return TQEX_JOIN_ERR_INVALID_ARG;
+    if (out.prog.num_inputs > kMaxCombinedExprCols) return TQEX_JOIN_ERR_UNSUPPORTED;
     TqexTcrColumnView combined[kMaxCombinedExprCols]{};
-    for (uint32_t i = 0u; i < nb; ++i) {
-        const int32_t rc = ValidateFlatColView(build_table->cols[i], build_table->row_count);
+    for (uint32_t i = 0u; i < out.prog.num_inputs; ++i) {
+        const uint32_t src = original[i];
+        const bool build = src < nb;
+        const auto &table = build ? *build_table : *probe_table;
+        const auto &col = table.cols[build ? src : src - nb];
+        const int32_t rc = ValidateFlatColView(col, table.row_count);
         if (rc != TQEX_JOIN_OK) return rc;
-        combined[i] = build_table->cols[i];
+        combined[i] = col;
         combined[i].row_count = 0ULL;
-        out.cols[i] = tqex_expr::MakeDeviceCol(build_table->cols[i]);
-    }
-    for (uint32_t i = 0u; i < np; ++i) {
-        const int32_t rc = ValidateFlatColView(probe_table->cols[i], probe_table->row_count);
-        if (rc != TQEX_JOIN_OK) return rc;
-        combined[nb + i] = probe_table->cols[i];
-        combined[nb + i].row_count = 0ULL;
-        out.cols[nb + i] = tqex_expr::MakeDeviceCol(probe_table->cols[i]);
+        out.cols[i].col = tqex_expr::MakeDeviceCol(col);
+        out.cols[i].table_idx = build ? 0u : 1u;
+        if (build) ++out.num_build_cols;
     }
 
     TqexTcrColumnView dummy_dst{};
@@ -368,7 +332,7 @@ inline int32_t PrepareResidualBundle(const TqexExprProgramDesc *prog,
     dummy_dst.storage_kind = TQEX_TCR_STORAGE_FLAT;
     uint64_t dummy_rows = 0ULL;
     const int32_t vrc = tqex_expr::ValidateAndAnalyzeProgram(
-        prog, combined, nb + np, nullptr, 0u, &dummy_dst, TQEX_EXPR_MAX_REGISTERS, true, out.meta,
+        &out.prog, combined, out.prog.num_inputs, nullptr, 0u, &dummy_dst, TQEX_EXPR_MAX_REGISTERS, true, out.meta,
         dummy_rows);
     if (vrc == TQEX_EXPR_ERR_NON_BINARY_COLLATION) return TQEX_JOIN_ERR_NON_BINARY_COLLATION;
     if (vrc == TQEX_EXPR_ERR_UNSUPPORTED || vrc == TQEX_EXPR_ERR_PROGRAM_TOO_LARGE) {
@@ -376,22 +340,27 @@ inline int32_t PrepareResidualBundle(const TqexExprProgramDesc *prog,
     }
     if (vrc != TQEX_EXPR_OK) return TQEX_JOIN_ERR_INVALID_ARG;
     if (out.meta.uses_string_preds != 0u) return TQEX_JOIN_ERR_UNSUPPORTED;
+    for (uint16_t pc = 0; pc < out.prog.num_instructions; ++pc) {
+        const auto &ins = out.prog.instructions[pc];
+        const bool supported = out.meta.uses_int128
+            ? SupportsWideResidual(ins, out.meta.src0_dtype[pc])
+            : tqex_hash_join_core::IsSupportedMultiTableOpcode(ins.opcode);
+        if (!supported) return TQEX_JOIN_ERR_UNSUPPORTED;
+    }
 
-    std::memcpy(&out.prog, prog, sizeof(TqexExprProgramDesc));
-    out.num_build_cols = nb;
-    out.num_total_cols = nb + np;
+    out.num_total_cols = out.prog.num_inputs;
     out.active = 1u;
     return TQEX_JOIN_OK;
 }
 
-__device__ inline int8_t EvalResidualPair(const ResidualBundleDev &rb, uint64_t build_row,
-                                          uint64_t probe_row, bool &ovf) {
+static __device__ __noinline__ int8_t EvalWideResidualPair(const ResidualBundleDev &rb, uint64_t build_row,
+                                                           uint64_t probe_row, bool &any_failure) {
     const TqexExprProgramDesc &prog = rb.prog;
     const tqex_expr::ExprProgramMeta &meta = rb.meta;
     uint64_t reg[TQEX_EXPR_MAX_REGISTERS]{};
     tqex_semantics::SignedI128 r128[TQEX_EXPR_MAX_REGISTERS]{};
     tqex_expr::ExprStrSlice sreg[TQEX_EXPR_MAX_REGISTERS]{};
-    uint32_t vmask = 0u;
+    uint32_t vmask = 0u, pending = 0u;
     auto gv = [&](uint8_t r) { return ((vmask >> r) & 1u) != 0u; };
     auto sv = [&](uint8_t r, bool v) { vmask = v ? (vmask | (1u << r)) : (vmask & ~(1u << r)); };
     auto copy_reg = [&](uint8_t dt, uint8_t d, uint8_t s) {
@@ -402,6 +371,8 @@ __device__ inline int8_t EvalResidualPair(const ResidualBundleDev &rb, uint64_t 
     };
 
     for (uint16_t pc = 0u; pc < prog.num_instructions; ++pc) {
+        bool ovf = false;
+        uint8_t chosen = 0u;
         const TqexExprInstr &ins = prog.instructions[pc];
         const uint8_t op = ins.opcode, dst = ins.dst_reg, s0 = ins.src0_reg, s1 = ins.src1_reg,
                       s2 = ins.src2_reg, dt = ins.result_type, s0_dt = meta.src0_dtype[pc],
@@ -410,12 +381,13 @@ __device__ inline int8_t EvalResidualPair(const ResidualBundleDev &rb, uint64_t 
         case TQEX_EOP_COLUMN: {
             const uint64_t r = (s0 < rb.num_build_cols) ? build_row : probe_row;
             bool v = false;
-            if (dt == TQEX_TCR_VARCHAR) tqex_expr::LoadStrSliceFromCol(rb.cols[s0], r, sreg[dst], v);
+            const auto &input = rb.cols[s0].col;
+            if (dt == TQEX_TCR_VARCHAR) tqex_expr::LoadStrSliceFromCol(input, r, sreg[dst], v);
             else if (dt == TQEX_TCR_I128) {
-                v = tqex_expr::BitmaskValid(rb.cols[s0].valid_bits, r);
-                const TqexTcrI128 raw = v ? static_cast<const TqexTcrI128 *>(rb.cols[s0].data)[r] : TqexTcrI128{0ULL, 0LL};
+                v = tqex_expr::ColRowValid(input, r);
+                const TqexTcrI128 raw = v ? static_cast<const TqexTcrI128 *>(input.data)[r] : TqexTcrI128{0ULL, 0LL};
                 r128[dst] = {raw.lo, raw.hi};
-            } else tqex_expr::LoadScalar64FromCol(rb.cols[s0], r, reg[dst], v);
+            } else tqex_expr::LoadScalar64FromCol(input, r, reg[dst], v);
             sv(dst, v);
             break;
         }
@@ -483,6 +455,18 @@ __device__ inline int8_t EvalResidualPair(const ResidualBundleDev &rb, uint64_t 
             reg[dst] = r ? 1ULL : 0ULL; sv(dst, true);
             break;
         }
+        case TQEX_EOP_IS_DISTINCT_FROM: case TQEX_EOP_IS_NOT_DISTINCT_FROM: {
+            const bool a = gv(s0), b = gv(s1);
+            bool eq = !a && !b;
+            if (a && b) {
+                eq = (s0_dt == TQEX_TCR_VARCHAR) ? tqex_expr::EvalCompareStr(TQEX_EOP_EQUAL, sreg[s0], sreg[s1])
+                    : ((s0_dt == TQEX_TCR_I128) ? tqex_semantics::CmpI128(r128[s0], r128[s1]) == 0
+                                                 : tqex_expr::EvalCompare64(TQEX_EOP_EQUAL, s0_dt, reg[s0], reg[s1]));
+            }
+            reg[dst] = (op == TQEX_EOP_IS_DISTINCT_FROM ? !eq : eq) ? 1ULL : 0ULL;
+            sv(dst, true);
+            break;
+        }
         case TQEX_EOP_AND: case TQEX_EOP_OR: {
             bool ov = false, oval = false;
             if (op == TQEX_EOP_AND) tqex_semantics::SqlAnd(reg[s0] != 0ULL, gv(s0), reg[s1] != 0ULL, gv(s1), ov, oval);
@@ -499,8 +483,10 @@ __device__ inline int8_t EvalResidualPair(const ResidualBundleDev &rb, uint64_t 
             else tqex_expr::EvalCast64(s0_dt, dt, reg[s0], reg[dst], ovf);
             sv(dst, true);
             break;
-        case TQEX_EOP_CASE_WHEN: copy_reg(dt, dst, (gv(s0) && reg[s0] != 0ULL) ? s1 : s2); break;
-        case TQEX_EOP_COALESCE:  copy_reg(dt, dst, gv(s0) ? s0 : s1); break;
+        case TQEX_EOP_CASE_WHEN: case TQEX_EOP_COALESCE:
+            chosen = op == TQEX_EOP_CASE_WHEN ? ((gv(s0) && reg[s0] != 0ULL) ? s1 : s2) : (gv(s0) ? s0 : s1);
+            copy_reg(dt, dst, chosen);
+            break;
         case TQEX_EOP_NULLIF: {
             bool null_out = !gv(s0);
             if (!null_out && gv(s1)) {
@@ -539,11 +525,27 @@ __device__ inline int8_t EvalResidualPair(const ResidualBundleDev &rb, uint64_t 
             }
             break;
         }
-        default: break;
+        default: any_failure = true; return int8_t{-1};
+        }
+        if (ovf || pending) {
+            pending = tqex_expr::PropagateRowError(pending, ovf, op, dst, s0, s1, s2, chosen, meta.substr_mode[pc]);
         }
     }
     const uint8_t out_r = prog.output_reg;
+    if ((pending >> out_r) & 1u) { any_failure = true; return int8_t{-1}; }
     return !gv(out_r) ? int8_t{-1} : ((reg[out_r] != 0ULL) ? int8_t{1} : int8_t{0});
+}
+
+__device__ inline int8_t EvalResidualPair(const ResidualBundleDev &rb, uint64_t build_row,
+                                          uint64_t probe_row, bool &ovf) {
+    if (rb.meta.uses_int128) return EvalWideResidualPair(rb, build_row, probe_row, ovf);
+    const int64_t rows[2] = {static_cast<int64_t>(build_row), static_cast<int64_t>(probe_row)};
+    tqex_expr::ExprStrSlice text{};
+    uint64_t scalar = 0ULL;
+    bool valid = false, failed = false;
+    tqex_hash_join_core::EvalJoinExpr(rb.prog, rb.meta, rb.cols, rows, scalar, text, valid, failed);
+    if (failed) ovf = true;
+    return !valid ? int8_t{-1} : (scalar ? int8_t{1} : int8_t{0});
 }
 
 // ---------------------------------------------------------------------------
@@ -977,13 +979,25 @@ __device__ inline int8_t EvalFullPair3Val(const JoinKeysBundleDev &kb, const Res
     return acc;
 }
 
-__device__ inline bool ProbeHasAnyNullEqui(const JoinKeysBundleDev &kb, uint64_t prow) {
-    for (uint32_t k = 0u; k < kb.num_equi; ++k) {
-        if (kb.equi_probe[k].has_nulls && !tqex_join_codec::RowIsValid(kb.equi_probe[k].valid_bits, prow)) {
+// DuckDB's uncorrelated equality MARK gives a match precedence over NULL.
+// On a non-empty build, an unmatched probe is UNKNOWN if either the probe
+// key or any build key contains NULL. Correlated and residual predicates
+// retain the exact pair-wise path below.
+__host__ __device__ inline bool UsesGlobalMarkNull(const JoinKeysBundleDev &kb, const ResidualBundleDev *rb) {
+    return kb.num_equi > 0u && kb.num_all == kb.num_equi && kb.equi_ndf_mask == 0u && (!rb || !rb->active);
+}
+
+__device__ inline bool HasAnyNullEqui(const JoinKeyColumnDevice *keys, uint32_t count, uint64_t row) {
+    for (uint32_t k = 0u; k < count; ++k) {
+        if (keys[k].has_nulls && !tqex_join_codec::RowIsValid(keys[k].valid_bits, row)) {
             return true;
         }
     }
     return false;
+}
+
+__device__ inline bool ProbeHasAnyNullEqui(const JoinKeysBundleDev &kb, uint64_t prow) {
+    return HasAnyNullEqui(kb.equi_probe, kb.num_equi, prow);
 }
 
 __device__ inline bool IsBloomOrZoneMapPruned(const JoinKeysBundleDev &kb,
@@ -1013,8 +1027,9 @@ __global__ void BuildCsrCountKernel(const JoinKeysBundleDev *kb, uint64_t build_
                                                             kb->equi_ndf_mask, b, null_reject);
         if (null_reject) {
             d_build_hashes[b] = 0ULL;
-            if (track_nulls && d_null_brows && d_null_cnt) {
-                d_null_brows[atomicAdd(d_null_cnt, 1u)] = static_cast<uint32_t>(b);
+            if (track_nulls && d_null_cnt) {
+                if (d_null_brows) d_null_brows[atomicAdd(d_null_cnt, 1u)] = static_cast<uint32_t>(b);
+                else atomicOr(d_null_cnt, 1u);
             }
         } else {
             d_build_hashes[b] = h;
@@ -1046,12 +1061,14 @@ __global__ void BuildCsrScatterKernel(const uint64_t *d_build_hashes, uint64_t b
 __global__ void ProbeHashMarkKernel(const JoinKeysBundleDev *kb, const ResidualBundleDev *rb,
                                     BloomPushdownDev bp, const uint32_t *d_bkt_offsets,
                                     const JoinHashSlot16 *d_entries, uint64_t cap_mask,
-                                    const uint32_t *d_null_brows, uint32_t null_bcnt,
+                                    const uint32_t *d_null_brows,
                                     uint64_t build_rows, uint64_t probe_rows,
                                     uint8_t *d_mark_vals, uint64_t *d_mark_valid,
                                     uint32_t *d_flags, unsigned long long *d_pruned) {
     __shared__ uint8_t s_valid[kBlockThreads];
     __shared__ uint64_t s_pruned[kBlockThreads];
+    const bool global_null = UsesGlobalMarkNull(*kb, rb);
+    const uint32_t null_bcnt = d_flags[3];
 
     const uint32_t tid = threadIdx.x;
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
@@ -1069,7 +1086,7 @@ __global__ void ProbeHashMarkKernel(const JoinKeysBundleDev *kb, const ResidualB
                 const uint64_t ph = tqex_join_codec::HashMultiKeyRow(
                     kb->equi_probe, kb->num_equi, kb->equi_ndf_mask, p, null_reject);
                 if (null_reject) {
-                    if (kb->num_all == 1u && (rb == nullptr || rb->active == 0u)) {
+                    if (global_null) {
                         saw_unk = true;
                     } else {
                         for (uint64_t b = 0ULL; b < build_rows; ++b) {
@@ -1099,7 +1116,7 @@ __global__ void ProbeHashMarkKernel(const JoinKeysBundleDev *kb, const ResidualB
                         }
                     }
                     if (!matched && !saw_unk && null_bcnt > 0u) {
-                        if (kb->num_all == 1u && (rb == nullptr || rb->active == 0u)) {
+                        if (global_null) {
                             saw_unk = true;
                         } else {
                             for (uint32_t ni = 0u; ni < null_bcnt; ++ni) {
@@ -1123,12 +1140,12 @@ __global__ void ProbeHashMarkKernel(const JoinKeysBundleDev *kb, const ResidualB
 }
 
 // Unified 2-Pass Hash Probe Kernel (kScatter=false -> Pass 1 count, kScatter=true -> Pass 2 scatter).
-template <bool kCoopSkew, bool kScatter>
+template <bool kCoopSkew, bool kScatter, typename CountT>
 __global__ void ProbeHashKernel(const JoinKeysBundleDev *kb, const ResidualBundleDev *rb,
                                 BloomPushdownDev bp, const uint32_t *d_bkt_offsets,
                                 const JoinHashSlot16 *d_entries, uint64_t cap_mask,
                                 uint64_t probe_rows, int32_t join_kind, uint32_t skew_threshold,
-                                uint64_t *d_probe_counts_or_offs, int32_t *d_semi_first,
+                                CountT *d_probe_counts_or_offs, int32_t *d_semi_first,
                                 uint32_t *d_build_matched, uint32_t *d_flags,
                                 unsigned long long *d_pruned, int32_t *d_probe_out,
                                 int32_t *d_build_out) {
@@ -1146,7 +1163,9 @@ __global__ void ProbeHashKernel(const JoinKeysBundleDev *kb, const ResidualBundl
     const bool is_anti = (join_kind == TQEX_JOIN_ANTI);
     const bool is_single = (join_kind == TQEX_JOIN_SINGLE);
     const bool emit_unm = (join_kind == TQEX_JOIN_LEFT || join_kind == TQEX_JOIN_FULL || is_single);
-    const bool stop_one = (!kScatter) && (is_semi || is_anti);
+    constexpr bool kProbeFlags = sizeof(CountT) == sizeof(uint8_t);
+    static_assert(!kProbeFlags || !kScatter, "Probe flags require a single match pass");
+    const bool stop_one = kProbeFlags || ((!kScatter) && (is_semi || is_anti));
 
     uint32_t l_max_chain = 0u, l_multi = 0u, l_ovf = 0u;
     uint64_t l_pruned = 0ULL;
@@ -1288,7 +1307,9 @@ __global__ void ProbeHashKernel(const JoinKeysBundleDev *kb, const ResidualBundl
 
         if constexpr (!kScatter) {
             if (active) {
-                if (is_semi) {
+                if constexpr (kProbeFlags) {
+                    d_probe_counts_or_offs[p] = static_cast<uint8_t>((match_cnt > 0ULL) == is_semi);
+                } else if (is_semi) {
                     d_probe_counts_or_offs[p] = (match_cnt > 0ULL) ? 1ULL : 0ULL;
                     if (d_semi_first) d_semi_first[p] = first_b;
                 } else if (is_anti) {
@@ -1391,12 +1412,14 @@ __device__ __forceinline__ void ComputeRangeBounds(const uint64_t *sb, uint32_t 
 __global__ void ExtractValidRangeBuildKernel(const JoinKeysBundleDev *kb, uint32_t pkey,
                                              uint64_t build_rows, uint64_t *d_keys,
                                              uint32_t *d_rows, uint32_t *d_vcnt,
-                                             uint32_t *d_nrows, uint32_t *d_ncnt) {
+                                             uint32_t *d_nrows, uint32_t *d_ncnt, bool global_null) {
     const JoinKeyColumnDevice &bc = kb->all_build[pkey];
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     for (uint64_t b = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
          b < build_rows; b += stride) {
-        if (!bc.has_nulls || tqex_join_codec::RowIsValid(bc.valid_bits, b)) {
+        if (global_null && HasAnyNullEqui(kb->equi_build, kb->num_equi, b)) {
+            atomicOr(d_ncnt, 1u);
+        } else if (!bc.has_nulls || tqex_join_codec::RowIsValid(bc.valid_bits, b)) {
             const uint32_t pos = atomicAdd(d_vcnt, 1u);
             d_keys[pos] = EncodeSortableU64(bc, b);
             d_rows[pos] = static_cast<uint32_t>(b);
@@ -1528,6 +1551,7 @@ __global__ void RangeOrNljMarkKernel(const JoinKeysBundleDev *kb, const Residual
                                      uint32_t n_nb, uint64_t build_rows, uint64_t probe_rows,
                                      uint8_t *d_mvals, uint64_t *d_mvalid, uint32_t *d_flags) {
     __shared__ uint8_t s_valid[kBlockThreads];
+    const bool global_null = UsesGlobalMarkNull(*kb, rb);
     const bool uncond = (kb->num_all == 0u) && (rb == nullptr || rb->active == 0u);
     const bool simple1 = use_range && (kb->num_all == 1u) && (rb == nullptr || rb->active == 0u);
     const uint32_t tid = threadIdx.x;
@@ -1541,13 +1565,19 @@ __global__ void RangeOrNljMarkKernel(const JoinKeysBundleDev *kb, const Residual
             bool matched = false, saw_unk = false, ovf = false;
             auto scan_all_build = [&]() {
                 for (uint64_t b = 0ULL; b < build_rows; ++b) {
+                    if (global_null && HasAnyNullEqui(kb->equi_build, kb->num_equi, b)) {
+                        saw_unk = true;
+                        continue;
+                    }
                     const int8_t r = EvalFullPair3Val(*kb, rb, b, p, ovf);
                     if (r == 1) { matched = true; return; }
                     if (r < 0) { saw_unk = true; if (use_range) return; }
                 }
             };
             if (build_rows > 0ULL) {
-                if (!use_range) {
+                if (global_null && ProbeHasAnyNullEqui(*kb, p)) {
+                    saw_unk = true;
+                } else if (!use_range) {
                     if (uncond) matched = true; else scan_all_build();
                 } else {
                     const JoinKeyColumnDevice &pc = kb->all_probe[pkey];
@@ -1571,7 +1601,7 @@ __global__ void RangeOrNljMarkKernel(const JoinKeysBundleDev *kb, const Residual
                             }
                         }
                         if (!matched && !saw_unk && n_nb > 0u) {
-                            if (simple1) saw_unk = true;
+                            if (simple1 || global_null) saw_unk = true;
                             else {
                                 for (uint32_t ni = 0u; ni < n_nb; ++ni) {
                                     const int8_t r = EvalFullPair3Val(*kb, rb, d_nbr[ni], p, ovf);
@@ -1758,6 +1788,7 @@ struct TwoPassCommonBufs {
     unsigned long long *d_pruned = nullptr;
     uint64_t *d_pcnt = nullptr;
     uint64_t *d_poff = nullptr;
+    uint8_t *d_keep = nullptr;
     int32_t *d_sfirst = nullptr;
     uint32_t *d_bmatched = nullptr;
     uint64_t *d_uflags = nullptr;
@@ -1772,15 +1803,22 @@ int32_t PrepareTwoPassCommon(const JoinKeysBundleDev &kb_h, const ResidualBundle
                              uint64_t build_rows, uint64_t probe_rows, int32_t join_kind,
                              bool with_pruned, size_t extra_temp, size_t extra_dev,
                              tqex_arena_pool::ExecSlotLease &sc, DefaultStreamFence &fence,
-                             BumpAlloc &ba_out, TwoPassCommonBufs &c, int32_t device_id) {
-    const bool is_mark = (join_kind == TQEX_JOIN_MARK), is_semi = (join_kind == TQEX_JOIN_SEMI);
+                             BumpAlloc &ba_out, TwoPassCommonBufs &c, int32_t device_id,
+                             bool probe_only = false) {
+    const bool is_mark = (join_kind == TQEX_JOIN_MARK);
+    const bool need_offsets = !is_mark && !probe_only;
+    const bool need_first = join_kind == TQEX_JOIN_SEMI && !probe_only;
     const bool need_bm = (join_kind == TQEX_JOIN_RIGHT || join_kind == TQEX_JOIN_FULL);
     const size_t prb1 = static_cast<size_t>(probe_rows + 1ULL);
     const size_t bld1 = static_cast<size_t>(build_rows + 1ULL);
     c.bm_words = static_cast<size_t>((build_rows + 31ULL) >> 5u);
 
     size_t t_prb = 0u, t_unm = 0u;
-    if ((!is_mark && HipFail(tqex_tcr_prim::ExclusiveSum(
+    if ((probe_only && HipFail(tqex_tcr_prim::SelectFlagged(
+                         nullptr, t_prb, ProbeRowIterator(0), static_cast<uint8_t *>(nullptr),
+                         static_cast<int32_t *>(nullptr), static_cast<uint32_t *>(nullptr),
+                         static_cast<size_t>(probe_rows), nullptr))) ||
+        (need_offsets && HipFail(tqex_tcr_prim::ExclusiveSum(
                          nullptr, t_prb, static_cast<const uint64_t *>(nullptr),
                          static_cast<uint64_t *>(nullptr), prb1, nullptr))) ||
         (need_bm && HipFail(tqex_tcr_prim::ExclusiveSum(
@@ -1792,9 +1830,10 @@ int32_t PrepareTwoPassCommon(const JoinKeysBundleDev &kb_h, const ResidualBundle
     size_t need_dev = extra_dev + AlignUp(sizeof(JoinKeysBundleDev)) +
                       (rb_h.active ? AlignUp(sizeof(ResidualBundleDev)) : 0u) +
                       kScratchAlign * 4u + c.temp_alloc;
-    if ((!is_mark && (!AddRegion(need_dev, prb1, sizeof(uint64_t)) ||
+    if ((probe_only && !AddRegion(need_dev, prb1, sizeof(uint8_t))) ||
+        (need_offsets && (!AddRegion(need_dev, prb1, sizeof(uint64_t)) ||
                       !AddRegion(need_dev, prb1, sizeof(uint64_t)))) ||
-        (is_semi && !AddRegion(need_dev, static_cast<size_t>(probe_rows), sizeof(int32_t))) ||
+        (need_first && !AddRegion(need_dev, static_cast<size_t>(probe_rows), sizeof(int32_t))) ||
         (need_bm && (!AddRegion(need_dev, c.bm_words, sizeof(uint32_t)) ||
                      !AddRegion(need_dev, bld1, sizeof(uint64_t)) ||
                      !AddRegion(need_dev, bld1, sizeof(uint64_t))))) {
@@ -1813,15 +1852,17 @@ int32_t PrepareTwoPassCommon(const JoinKeysBundleDev &kb_h, const ResidualBundle
     c.d_rb = rb_h.active ? ba_out.Alloc<ResidualBundleDev>(1u) : nullptr;
     c.d_flags = ba_out.Alloc<uint32_t>(5u);
     c.d_pruned = with_pruned ? ba_out.Alloc<unsigned long long>(1u) : nullptr;
-    c.d_pcnt = !is_mark ? ba_out.Alloc<uint64_t>(prb1) : nullptr;
-    c.d_poff = !is_mark ? ba_out.Alloc<uint64_t>(prb1) : nullptr;
-    c.d_sfirst = is_semi ? ba_out.Alloc<int32_t>(static_cast<size_t>(probe_rows)) : nullptr;
+    c.d_keep = probe_only ? ba_out.Alloc<uint8_t>(prb1) : nullptr;
+    c.d_pcnt = need_offsets ? ba_out.Alloc<uint64_t>(prb1) : nullptr;
+    c.d_poff = need_offsets ? ba_out.Alloc<uint64_t>(prb1) : nullptr;
+    c.d_sfirst = need_first ? ba_out.Alloc<int32_t>(static_cast<size_t>(probe_rows)) : nullptr;
     c.d_bmatched = need_bm ? ba_out.Alloc<uint32_t>(c.bm_words) : nullptr;
     c.d_uflags = need_bm ? ba_out.Alloc<uint64_t>(bld1) : nullptr;
     c.d_uoffs = need_bm ? ba_out.Alloc<uint64_t>(bld1) : nullptr;
     c.d_temp = ba_out.AllocBytes(c.temp_alloc);
     if (!c.d_kb || (rb_h.active && !c.d_rb) || !c.d_flags || (with_pruned && !c.d_pruned) ||
-        !c.d_temp || (!is_mark && (!c.d_pcnt || !c.d_poff)) || (is_semi && !c.d_sfirst) ||
+        !c.d_temp || (probe_only && !c.d_keep) || (need_offsets && (!c.d_pcnt || !c.d_poff)) ||
+        (need_first && !c.d_sfirst) ||
         (need_bm && (!c.d_bmatched || !c.d_uflags || !c.d_uoffs))) {
         return TQEX_JOIN_ERR_DEVICE_ALLOC;
     }
@@ -1855,6 +1896,7 @@ int32_t ExecuteHashSpecJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleD
     if (build_rows > UINT32_MAX || probe_rows > UINT32_MAX) return TQEX_JOIN_ERR_UNSUPPORTED;
     const bool is_mark = (join_kind == TQEX_JOIN_MARK), is_semi = (join_kind == TQEX_JOIN_SEMI),
                is_anti = (join_kind == TQEX_JOIN_ANTI), coop = (variant == TQEX_JOIN_VARIANT_J6_SKEW_COOP);
+    const bool track_null_rows = is_mark && !UsesGlobalMarkNull(kb_h, &rb_h);
     const bool need_bm = (join_kind == TQEX_JOIN_RIGHT || join_kind == TQEX_JOIN_FULL);
     if (is_mark && !res->d_mark_values_out) return TQEX_JOIN_ERR_INVALID_ARG;
 
@@ -1869,7 +1911,7 @@ int32_t ExecuteHashSpecJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleD
         !AddRegion(extra_dev, static_cast<size_t>(cap), sizeof(uint32_t)) ||
         !AddRegion(extra_dev, static_cast<size_t>(build_rows), sizeof(uint64_t)) ||
         !AddRegion(extra_dev, static_cast<size_t>(build_rows), sizeof(JoinHashSlot16)) ||
-        (is_mark && !AddRegion(extra_dev, static_cast<size_t>(build_rows), sizeof(uint32_t)))) {
+        (track_null_rows && !AddRegion(extra_dev, static_cast<size_t>(build_rows), sizeof(uint32_t)))) {
         return TQEX_JOIN_ERR_DEVICE_ALLOC;
     }
 
@@ -1877,8 +1919,13 @@ int32_t ExecuteHashSpecJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleD
     tqex_arena_pool::ExecSlotLease sc;
     BumpAlloc ba(nullptr, 0u);
     TwoPassCommonBufs c{};
+    // A stable select can write directly into a full-capacity single-sided
+    // result. Preserve the count-first ABI for smaller buffers and pair output.
+    const bool probe_only = variant == TQEX_JOIN_VARIANT_J4_SEMI_BLOOM && (is_semi || is_anti) &&
+        probe_rows <= static_cast<uint64_t>(INT32_MAX) && effective_cap >= probe_rows &&
+        res->d_probe_row_ids_out && !res->d_build_row_ids_out;
     const int32_t crc = PrepareTwoPassCommon(kb_h, rb_h, build_rows, probe_rows, join_kind, true,
-                                             t_bkt, extra_dev, sc, fence, ba, c, device_id);
+                                             t_bkt, extra_dev, sc, fence, ba, c, device_id, probe_only);
     if (crc != TQEX_JOIN_OK) return crc;
     hipStream_t stream = sc.stream();
 
@@ -1887,8 +1934,8 @@ int32_t ExecuteHashSpecJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleD
     auto *d_bkt_cur = ba.Alloc<uint32_t>(static_cast<size_t>(cap));
     auto *d_bhashes = ba.Alloc<uint64_t>(static_cast<size_t>(build_rows));
     auto *d_entries = ba.Alloc<JoinHashSlot16>(static_cast<size_t>(build_rows));
-    uint32_t *d_null_b = is_mark ? ba.Alloc<uint32_t>(static_cast<size_t>(build_rows)) : nullptr;
-    if (!d_bkt_cnt || !d_bkt_off || !d_bkt_cur || !d_bhashes || !d_entries || (is_mark && !d_null_b)) {
+    uint32_t *d_null_b = track_null_rows ? ba.Alloc<uint32_t>(static_cast<size_t>(build_rows)) : nullptr;
+    if (!d_bkt_cnt || !d_bkt_off || !d_bkt_cur || !d_bhashes || !d_entries || (track_null_rows && !d_null_b)) {
         return TQEX_JOIN_ERR_DEVICE_ALLOC;
     }
     if (HipFail(hipMemsetAsync(d_bkt_cnt, 0, cap1 * sizeof(uint32_t), stream)) ||
@@ -1909,11 +1956,8 @@ int32_t ExecuteHashSpecJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleD
     if (HipFail(hipGetLastError())) return TQEX_JOIN_ERR_KERNEL_LAUNCH;
 
     if (is_mark) {
-        if (HipFail(hipMemcpyAsync(&c.h_meta->flags[3], &c.d_flags[3], sizeof(uint32_t),
-                                   hipMemcpyDeviceToHost, stream)) ||
-            HipFail(hipStreamSynchronize(stream))) return TQEX_JOIN_ERR_KERNEL_LAUNCH;
         ProbeHashMarkKernel<<<pgrid, kBlockThreads, 0, stream>>>(
-            c.d_kb, c.d_rb, bp_h, d_bkt_off, d_entries, cap_mask, d_null_b, c.h_meta->flags[3],
+            c.d_kb, c.d_rb, bp_h, d_bkt_off, d_entries, cap_mask, d_null_b,
             build_rows, probe_rows, res->d_mark_values_out, res->d_mark_valid_bits_out, c.d_flags,
             c.d_pruned);
         if (HipFail(hipGetLastError()) ||
@@ -1927,6 +1971,27 @@ int32_t ExecuteHashSpecJoin(const JoinKeysBundleDev &kb_h, const ResidualBundleD
         res->bloom_pruned_rows = static_cast<uint64_t>(c.h_meta->pruned);
         res->out_match_count = probe_rows;
         return (c.h_meta->flags[2] != 0u) ? TQEX_JOIN_ERR_EXPR_OVERFLOW : TQEX_JOIN_OK;
+    }
+
+    if (probe_only) {
+        ProbeHashKernel<false, false><<<pgrid, kBlockThreads, 0, stream>>>(
+            c.d_kb, c.d_rb, bp_h, d_bkt_off, d_entries, cap_mask, probe_rows, join_kind,
+            skew_threshold, c.d_keep, nullptr, nullptr, c.d_flags, c.d_pruned, nullptr, nullptr);
+        size_t select_bytes = c.temp_alloc;
+        if (HipFail(hipGetLastError()) ||
+            HipFail(tqex_tcr_prim::SelectFlagged(c.d_temp, select_bytes, ProbeRowIterator(0),
+                c.d_keep, res->d_probe_row_ids_out, c.d_flags + 4u,
+                static_cast<size_t>(probe_rows), stream)) ||
+            HipFail(hipMemcpyAsync(c.h_meta->flags, c.d_flags, sizeof(c.h_meta->flags),
+                                   hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipMemcpyAsync(&c.h_meta->pruned, c.d_pruned, sizeof(c.h_meta->pruned),
+                                   hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipStreamSynchronize(stream))) return TQEX_JOIN_ERR_KERNEL_LAUNCH;
+        res->executed_variant = variant;
+        res->max_chain_len_observed = c.h_meta->flags[0];
+        res->bloom_pruned_rows = static_cast<uint64_t>(c.h_meta->pruned);
+        res->out_match_count = c.h_meta->flags[4];
+        return c.h_meta->flags[2] ? TQEX_JOIN_ERR_EXPR_OVERFLOW : TQEX_JOIN_OK;
     }
 
     auto launch_probe = [&](bool scatter) {
@@ -1991,6 +2056,8 @@ int32_t ExecuteRangeOrNljJoin(const JoinKeysBundleDev &kb_h, const ResidualBundl
         }
     }
     const bool use_range = (pkey >= 0);
+    const bool global_null = is_mark && UsesGlobalMarkNull(kb_h, &rb_h);
+    const bool track_null_rows = is_mark && !global_null;
     size_t t_sort = 0u, extra_dev = 0u;
     if (use_range) {
         if (HipFail(tqex_tcr_prim::RadixSortPairs(
@@ -2003,7 +2070,7 @@ int32_t ExecuteRangeOrNljJoin(const JoinKeysBundleDev &kb_h, const ResidualBundl
             !AddRegion(extra_dev, static_cast<size_t>(build_rows), sizeof(uint64_t)) ||
             !AddRegion(extra_dev, static_cast<size_t>(build_rows), sizeof(uint32_t)) ||
             !AddRegion(extra_dev, static_cast<size_t>(build_rows), sizeof(uint32_t)) ||
-            (is_mark && !AddRegion(extra_dev, static_cast<size_t>(build_rows), sizeof(uint32_t)))) {
+            (track_null_rows && !AddRegion(extra_dev, static_cast<size_t>(build_rows), sizeof(uint32_t)))) {
             return TQEX_JOIN_ERR_DEVICE_ALLOC;
         }
     }
@@ -2021,8 +2088,8 @@ int32_t ExecuteRangeOrNljJoin(const JoinKeysBundleDev &kb_h, const ResidualBundl
     uint64_t *d_bks = use_range ? ba.Alloc<uint64_t>(static_cast<size_t>(build_rows)) : nullptr;
     uint32_t *d_brin = use_range ? ba.Alloc<uint32_t>(static_cast<size_t>(build_rows)) : nullptr;
     uint32_t *d_brs = use_range ? ba.Alloc<uint32_t>(static_cast<size_t>(build_rows)) : nullptr;
-    uint32_t *d_null_b = (use_range && is_mark) ? ba.Alloc<uint32_t>(static_cast<size_t>(build_rows)) : nullptr;
-    if (use_range && (!d_bkin || !d_bks || !d_brin || !d_brs || (is_mark && !d_null_b))) {
+    uint32_t *d_null_b = (use_range && track_null_rows) ? ba.Alloc<uint32_t>(static_cast<size_t>(build_rows)) : nullptr;
+    if (use_range && (!d_bkin || !d_bks || !d_brin || !d_brs || (track_null_rows && !d_null_b))) {
         return TQEX_JOIN_ERR_DEVICE_ALLOC;
     }
 
@@ -2032,7 +2099,7 @@ int32_t ExecuteRangeOrNljJoin(const JoinKeysBundleDev &kb_h, const ResidualBundl
     if (use_range) {
         ExtractValidRangeBuildKernel<<<bgrid, kBlockThreads, 0, stream>>>(
             c.d_kb, pk_u, build_rows, d_bkin, d_brin, &c.d_flags[3], d_null_b,
-            is_mark ? &c.d_flags[4] : nullptr);
+            is_mark ? &c.d_flags[4] : nullptr, global_null);
         if (HipFail(hipGetLastError()) ||
             HipFail(hipMemcpyAsync(&c.h_meta->flags[3], &c.d_flags[3], sizeof(uint32_t) * 2u,
                                    hipMemcpyDeviceToHost, stream)) ||

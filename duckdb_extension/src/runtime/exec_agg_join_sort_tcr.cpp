@@ -6,6 +6,7 @@
 // Strict -std=c++11; gracefully reports unavailable on CPU-only environments.
 
 #include "runtime/exec_agg_join_sort_tcr.hpp"
+#include "planner/fragment_tpch_ops.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -498,6 +499,10 @@ void LoadAnalyticalApiLocked(AnalyticalApiLoaderState &state) {
         ResolveSym<TqexTcrRaAbiVersionFn>(loaded, "tqex_tcr_ra_abi_version_v1");
     state.table.tcr_window_eval =
         ResolveSym<TqexTcrWindowEvalFn>(loaded, "tqex_tcr_window_eval_v1");
+    state.table.tcr_window_eval_batch =
+        ResolveSym<TqexTcrWindowEvalBatchFn>(loaded, "tqex_tcr_window_eval_batch_v1");
+    state.table.tcr_window_eval_frames =
+        ResolveSym<TqexTcrWindowEvalFramesFn>(loaded, "tqex_tcr_window_eval_frames_v1");
     state.table.tcr_window_eval_bounded =
         ResolveSym<TqexTcrWindowEvalBoundedFn>(loaded, "tqex_tcr_window_eval_bounded_v1");
     state.table.tcr_window_qualify_topk =
@@ -591,38 +596,44 @@ void EnsureWave4KernelVariantsRegistered(KernelRegistry &registry) {
     // 3. HASH_JOIN (J1..J6)
     RegisterIfMissing(
         registry,
-        MakeDesc("join.j1_smem_broadcast", LogicalOpClass::HASH_JOIN,
-                 "hash_join_smem_broadcast", KernelTierKind::COMPRESSED_FAST, 92,
+        MakeDesc(JoinVariantToRegistryId(TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST), LogicalOpClass::HASH_JOIN,
+                 JoinVariantToFamily(TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST),
+                 KernelTierKind::COMPRESSED_FAST, 92,
                  false, false, PredJoinJ1SmemBroadcast, CostJoinJ1SmemBroadcast,
                  "Shared-memory broadcast small-build hash join (J1)"));
     RegisterIfMissing(
         registry,
-        MakeDesc("join.j2_chained_probe", LogicalOpClass::HASH_JOIN,
-                 "hash_join_chained_probe", KernelTierKind::FUSED_AOT, 88, false,
+        MakeDesc(JoinVariantToRegistryId(TQEX_JOIN_VARIANT_J2_CHAINED_PROBE), LogicalOpClass::HASH_JOIN,
+                 JoinVariantToFamily(TQEX_JOIN_VARIANT_J2_CHAINED_PROBE),
+                 KernelTierKind::FUSED_AOT, 88, false,
                  false, PredJoinJ2ChainedProbe, CostJoinJ2ChainedProbe,
                  "Lock-free multi-way chained hash probe with optional zero-mat agg sink (J2)"));
     RegisterIfMissing(
         registry,
-        MakeDesc("join.j3_radix_partitioned", LogicalOpClass::HASH_JOIN,
-                 "hash_join_radix_partitioned", KernelTierKind::FUSED_AOT, 85, false,
+        MakeDesc(JoinVariantToRegistryId(TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED), LogicalOpClass::HASH_JOIN,
+                 JoinVariantToFamily(TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED),
+                 KernelTierKind::FUSED_AOT, 85, false,
                  false, PredJoinJ3RadixPartitioned, CostJoinJ3RadixPartitioned,
                  "Streaming radix-partitioned hash join for large builds and tight VRAM (J3)"));
     RegisterIfMissing(
         registry,
-        MakeDesc("join.j4_semi_bloom", LogicalOpClass::HASH_JOIN,
-                 "hash_join_semi_bloom", KernelTierKind::COMPRESSED_FAST, 94, false,
+        MakeDesc(JoinVariantToRegistryId(TQEX_JOIN_VARIANT_J4_SEMI_BLOOM), LogicalOpClass::HASH_JOIN,
+                 JoinVariantToFamily(TQEX_JOIN_VARIANT_J4_SEMI_BLOOM),
+                 KernelTierKind::COMPRESSED_FAST, 94, false,
                  false, PredJoinJ4SemiBloom, CostJoinJ4SemiBloom,
                  "SEMI/ANTI/MARK join with L2 Blocked Bloom and ZoneMap pushdown (J4)"));
     RegisterIfMissing(
         registry,
-        MakeDesc("join.j5_range_nlj", LogicalOpClass::HASH_JOIN,
-                 "hash_join_range_nlj", KernelTierKind::TCR_NATIVE, 78, false, false,
+        MakeDesc(JoinVariantToRegistryId(TQEX_JOIN_VARIANT_J5_RANGE_NLJ), LogicalOpClass::HASH_JOIN,
+                 JoinVariantToFamily(TQEX_JOIN_VARIANT_J5_RANGE_NLJ),
+                 KernelTierKind::TCR_NATIVE, 78, false, false,
                  PredJoinJ5RangeNlj, CostJoinJ5RangeNlj,
                  "Tiled GPU nested-loop and range/inequality join with residual ExprProgram (J5)"));
     RegisterIfMissing(
         registry,
-        MakeDesc("join.j6_skew_coop", LogicalOpClass::HASH_JOIN,
-                 "hash_join_skew_coop", KernelTierKind::FUSED_AOT, 84, false, false,
+        MakeDesc(JoinVariantToRegistryId(TQEX_JOIN_VARIANT_J6_SKEW_COOP), LogicalOpClass::HASH_JOIN,
+                 JoinVariantToFamily(TQEX_JOIN_VARIANT_J6_SKEW_COOP),
+                 KernelTierKind::FUSED_AOT, 84, false, false,
                  PredJoinJ6SkewCoop, CostJoinJ6SkewCoop,
                  "Warp-cooperative skewed heavy-key probe hash join (J6)"));
 
@@ -837,6 +848,14 @@ void ThrowOnTcrRaStatus(int32_t status) {
     case TQEX_TCR_RA_ERR_BUFFER_TOO_SMALL:
         throw InternalException(
             "Output buffer too small for native GPU relational algebra result");
+    case TQEX_TCR_RA_ERR_OVERFLOW:
+        throw OutOfRangeException("Overflow in HUGEINT addition during native GPU window evaluation");
+    case TQEX_TCR_RA_ERR_OFFSET_OVERFLOW:
+        throw OutOfRangeException("Overflow in signed BIGINT window offset");
+    case TQEX_TCR_RA_ERR_INTERVAL_OVERFLOW:
+        throw OutOfRangeException("Overflow in INTERVAL window average");
+    case TQEX_TCR_RA_ERR_BUCKET_COUNT:
+        throw InvalidInputException("Argument for ntile must be greater than zero");
     default:
         throw InternalException("Unknown native GPU relational algebra status code: " +
                                 std::to_string(status));

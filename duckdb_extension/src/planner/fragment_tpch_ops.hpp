@@ -17,6 +17,7 @@
 #include "tqex_tcr_ra_c_api.h"
 #include "tqex_support.hpp"
 
+#include "duckdb/common/exception.hpp"
 #include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/common/enums/join_type.hpp"
 #include "duckdb/common/enums/logical_operator_type.hpp"
@@ -35,6 +36,7 @@
 namespace duckdb {
 
 class LogicalFilter;
+class LogicalComparisonJoin;
 
 namespace tqex {
 
@@ -260,6 +262,34 @@ struct ColumnDataScanLoweringDesc {
           collation_is_non_binary(false) {}
 };
 
+// Split a lexicographic tuple into contiguous runs which fit the consuming
+// descriptor. A multi-column run is represented by one non-null dense rank.
+// Keeping a singleton in its original representation avoids a whole sort.
+struct CompositeKeyLayout {
+    explicit CompositeKeyLayout(size_t count, size_t slots = TQEX_TCR_RA_MAX_KEYS)
+        : count_(count), stride_(1) {
+        static_assert(TQEX_TCR_RA_MAX_KEYS > 1u, "key ranking must reduce width");
+        if (!slots) throw InternalException("Composite key consumer has no key slots");
+        while (Size() > slots) {
+            stride_ = stride_ > count_ / TQEX_TCR_RA_MAX_KEYS ? count_ : stride_ * TQEX_TCR_RA_MAX_KEYS;
+        }
+    }
+
+    size_t Size() const { return count_ ? 1u + (count_ - 1u) / stride_ : 0u; }
+    size_t Begin(size_t slot) const { return slot * stride_; }
+    size_t Width(size_t slot) const {
+        const size_t remaining = count_ - Begin(slot);
+        return remaining < stride_ ? remaining : stride_;
+    }
+    uint32_t Flags(size_t slot, uint32_t original) const {
+        return Width(slot) == 1u ? original : TQEX_TCR_ORDER_ASC | TQEX_TCR_ORDER_NULLS_LAST;
+    }
+
+private:
+    size_t count_;
+    size_t stride_;
+};
+
 struct WindowLoweringDesc {
     idx_t window_index;
     std::vector<TqexTcrWindowSpec> window_specs;
@@ -369,8 +399,19 @@ struct ExtendedAnalyticalOpDesc {
 bool TryMapDuckDbJoinType(JoinType join_type, TqexJoinKind &out_kind,
                           bool &out_flipped_sides);
 bool TryMapDuckDbComparisonToJoinRangeOp(ExpressionType cmp, TqexJoinRangeOp &out_op,
-                                         bool &out_is_not_distinct);
+                                         bool &out_null_safe);
 const char *JoinVariantToRegistryId(TqexJoinVariant variant);
+const char *JoinVariantToFamily(TqexJoinVariant variant);
+bool TryParseForcedJoinVariant(const std::string &forced, int32_t &out_hint);
+bool JoinVariantSupportsKeys(int32_t hint, bool has_equi, bool has_non_equi, size_t num_conditions = 0u);
+bool IsCoreJoinVariant(int32_t hint);
+bool SupportsJoinConditions(const LogicalComparisonJoin &join);
+bool SupportsJoinKeyLayout(TqexJoinKind kind, size_t count, bool has_equi, bool has_residual,
+                           bool ordinary_equality);
+inline uint32_t JoinNullSafeBit(size_t index) {
+    // Wide plans retain all per-key flags. The legacy mask is just a prefix.
+    return index < 32u ? (uint32_t(1) << index) : 0u;
+}
 const char *SetOpKindToName(TqexTcrSetOpKind kind);
 const char *WindowFrameKindToName(TqexTcrWindowFrameKind kind);
 const char *WindowBoundKindToName(TqexTcrWindowBoundKind kind);

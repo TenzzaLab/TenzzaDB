@@ -77,10 +77,13 @@ struct TcrPrimitivesApiTable {
     TqexTcrDeviceFreeFn device_free;
     TqexTcrMemcpyH2DFn memcpy_h2d;
     TqexTcrMemcpyD2HFn memcpy_d2h;
+    decltype(&tqex_tcr_memcpy_d2h_batch_v1) memcpy_d2h_batch;
     TqexTcrDeviceMemsetFn device_memset;
     TqexTcrDeviceSyncFn device_sync;
     TqexTcrDeviceVramStatsFn device_vram_stats;
     TqexTcrFillSpansU32Fn fill_spans_u32;
+    decltype(&tqex_tcr_acquire_base128_v1) acquire_base128;
+    decltype(&tqex_tcr_retire_base128_v1) retire_base128;
 
     TqexGpuCodecProbeFn gpu_codec_probe;
     TqexGpuDecompressBatchFn gpu_decompress_batch;
@@ -104,10 +107,13 @@ struct TcrPrimitivesApiTable {
           device_free(nullptr),
           memcpy_h2d(nullptr),
           memcpy_d2h(nullptr),
+          memcpy_d2h_batch(nullptr),
           device_memset(nullptr),
           device_sync(nullptr),
           device_vram_stats(nullptr),
           fill_spans_u32(nullptr),
+          acquire_base128(nullptr),
+          retire_base128(nullptr),
           gpu_codec_probe(nullptr),
           gpu_decompress_batch(nullptr) {}
 

@@ -155,6 +155,8 @@ void LoadPrimitivesApiLocked(TcrPrimitivesLoaderState &state) {
         ResolveSym<TqexTcrDeviceFreeFn>(loaded, "tqex_tcr_device_free_v1");
     state.table.memcpy_h2d = ResolveSym<TqexTcrMemcpyH2DFn>(loaded, "tqex_tcr_memcpy_h2d_v1");
     state.table.memcpy_d2h = ResolveSym<TqexTcrMemcpyD2HFn>(loaded, "tqex_tcr_memcpy_d2h_v1");
+    state.table.memcpy_d2h_batch = ResolveSym<decltype(state.table.memcpy_d2h_batch)>(
+        loaded, "tqex_tcr_memcpy_d2h_batch_v1");
     state.table.device_memset =
         ResolveSym<TqexTcrDeviceMemsetFn>(loaded, "tqex_tcr_device_memset_v1");
     state.table.device_sync = ResolveSym<TqexTcrDeviceSyncFn>(loaded, "tqex_tcr_device_sync_v1");
@@ -162,6 +164,10 @@ void LoadPrimitivesApiLocked(TcrPrimitivesLoaderState &state) {
         ResolveSym<TqexTcrDeviceVramStatsFn>(loaded, "tqex_tcr_device_vram_stats_v1");
     state.table.fill_spans_u32 =
         ResolveSym<TqexTcrFillSpansU32Fn>(loaded, "tqex_tcr_fill_spans_u32_v1");
+    state.table.acquire_base128 = ResolveSym<decltype(state.table.acquire_base128)>(
+        loaded, "tqex_tcr_acquire_base128_v1");
+    state.table.retire_base128 = ResolveSym<decltype(state.table.retire_base128)>(
+        loaded, "tqex_tcr_retire_base128_v1");
 
     state.table.gpu_codec_probe =
         ResolveSym<TqexGpuCodecProbeFn>(loaded, "tqex_gpu_codec_probe_v1");

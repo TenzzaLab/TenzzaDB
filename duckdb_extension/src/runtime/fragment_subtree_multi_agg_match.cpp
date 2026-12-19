@@ -262,7 +262,7 @@ bool TryExtractConstantForColumn(const Value &v, const LogicalType &col_type, in
         if (v.type().id() != col_type.id()) {
             return false;
         }
-        out = v.GetValue<timestamp_t>().value;
+        out = BigIntValue::Get(v);
         return true;
     }
     if (IsSupportedFixedIntegralType(col_type.id())) {

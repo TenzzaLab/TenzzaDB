@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Pure-C ABI for Zero-LibTorch Multi-Variant Complex Hash/Range/NLJ Join (J1..J6).
- * Supports 1..16 mixed keys across heterogeneous string encodings, all 8 SQL join kinds,
+ * Supports dynamic core hash keys and up to 16 specialized keys across heterogeneous
+ * string encodings, all 8 SQL join kinds,
  * IS NOT DISTINCT FROM, inline residual ExprProgram, Blocked Bloom pushdown,
  * zero-materialization Probe->Expr->Agg sinks, and SINGLE multi-match error reporting.
  */
@@ -18,6 +19,7 @@ extern "C" {
 #endif
 
 #define TQEX_HASH_JOIN_V2_ABI_VERSION 1u
+/* Fixed capacity of specialized J4..J6 and Bloom bundles. Core J1..J3 use spans. */
 #define TQEX_HASH_JOIN_MAX_KEYS 16u
 #define TQEX_HASH_JOIN_MAX_CHAIN_DEPTH 8u
 
@@ -67,7 +69,7 @@ typedef enum TqexJoinRangeOp {
 typedef struct TqexJoinKeySpec {
     uint32_t build_col_idx;
     uint32_t probe_col_idx;
-    uint8_t is_not_distinct_from;    /* 1 iff NULL == NULL semantics apply for this key */
+    uint8_t is_not_distinct_from;    /* NULL-safe EQ or NEQ for this key, including beyond the mask */
     uint8_t collation_is_non_binary; /* non-zero = fail closed on VARCHAR keys */
     uint8_t cmp_op;                  /* TqexJoinRangeOp (default TQEX_JOIN_CMP_EQ) */
     uint8_t has_expr_key;            /* 1 iff key is evaluated via ExprProgramDesc */
@@ -91,8 +93,8 @@ typedef struct TqexJoinBloomFilterHandle {
 typedef struct TqexJoinPlanDesc {
     int32_t join_kind;               /* TqexJoinKind */
     int32_t variant_hint;            /* TqexJoinVariant */
-    uint32_t num_keys;               /* 0 for pure NLJ (J5), 1..16 for equi/range */
-    uint32_t is_not_distinct_from_mask;
+    uint32_t num_keys;               /* 0 for pure NLJ (J5), 1..16 for spec, dynamic for core hash */
+    uint32_t is_not_distinct_from_mask; /* Optional first 32 keys; per-key flags cover the whole span */
     uint32_t skew_chain_threshold;   /* default 64 for J6 warp-cooperative probe */
     uint32_t partition_bits;         /* 0 = auto for J3 radix partitioned join */
     uint64_t vram_budget_bytes;      /* 0 = default */
@@ -127,7 +129,11 @@ typedef struct TqexJoinResultDesc {
 /* Returns TQEX_HASH_JOIN_V2_ABI_VERSION (1). */
 uint32_t tqex_hash_join_v2_abi_version_v1(void);
 
-/* Core join engine (J1 SMEM Broadcast, J2 Lock-Free Chained Probe, J3 Radix Partitioned). */
+/* Core join engine (J1 SMEM Broadcast, J2 Lock-Free Chained Probe, J3 Radix Partitioned).
+ * Wide spans require an equality key. Other comparisons are checked before counting
+ * matches. Wide MARK requires ordinary equality on every key. Pushed Bloom handles
+ * and separate residual programs require fixed spans. Chained stages and
+ * zero-materialization sinks require pure equi-keys. */
 int32_t tqex_hash_join_v2_core_eval_v1(const TqexTcrTableDesc *build_table,
                                        const TqexTcrTableDesc *probe_table,
                                        const TqexJoinPlanDesc *plan,

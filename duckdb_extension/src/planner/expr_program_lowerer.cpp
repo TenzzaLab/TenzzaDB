@@ -4,6 +4,7 @@
 // and E1..E4 / S1..S5 variant recommendation.
 
 #include "planner/expr_program_lowerer.hpp"
+#include "planner/tcr_value.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -393,7 +394,11 @@ bool ExprLoweringBuilder::LowerConstant(const BoundConstantExpression &cexpr, ui
     if (!MapTypeOrFail(cexpr.return_type, dtype, dec_w, dec_s, "constant")) return false;
     if (cexpr.value.IsNull()) return EmitNullConst(cexpr.return_type, out_reg);
 
-    if (cexpr.return_type.id() == LogicalTypeId::VARCHAR) {
+    if (cexpr.return_type.IsNested()) {
+        return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
+                    "nested constants require a typed vector");
+    }
+    if (dtype == TQEX_TCR_VARCHAR) {
         uint8_t lit_idx = 0; uint16_t off = 0, len = 0;
         if (!InternStringLiteral(StringValue::Get(cexpr.value), lit_idx, off, len)) {
             return false;
@@ -405,62 +410,9 @@ bool ExprLoweringBuilder::LowerConstant(const BoundConstantExpression &cexpr, ui
 
     int64_t imm_i = 0LL;
     uint64_t imm_u = 0ULL;
-    switch (cexpr.return_type.id()) {
-    case LogicalTypeId::BOOLEAN:
-        imm_i = BooleanValue::Get(cexpr.value) ? 1LL : 0LL; break;
-    case LogicalTypeId::TINYINT:
-    case LogicalTypeId::SMALLINT:
-    case LogicalTypeId::INTEGER:
-    case LogicalTypeId::BIGINT:
-        imm_i = cexpr.value.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>(); break;
-    case LogicalTypeId::UTINYINT:
-    case LogicalTypeId::USMALLINT:
-    case LogicalTypeId::UINTEGER:
-    case LogicalTypeId::UBIGINT:
-        imm_i = static_cast<int64_t>(
-            cexpr.value.DefaultCastAs(LogicalType::UBIGINT).GetValue<uint64_t>()); break;
-    case LogicalTypeId::FLOAT: {
-        const float f = cexpr.value.GetValue<float>();
-        uint32_t b = 0u; std::memcpy(&b, &f, sizeof(b));
-        imm_i = static_cast<int64_t>(static_cast<uint64_t>(b)); break;
-    }
-    case LogicalTypeId::DOUBLE: {
-        const double d = cexpr.value.GetValue<double>();
-        uint64_t b = 0ULL; std::memcpy(&b, &d, sizeof(b));
-        imm_i = static_cast<int64_t>(b); break;
-    }
-    case LogicalTypeId::DATE:
-        imm_i = static_cast<int64_t>(DateValue::Get(cexpr.value).days); break;
-    case LogicalTypeId::TIMESTAMP:
-    case LogicalTypeId::TIMESTAMP_TZ:
-        imm_i = TimestampValue::Get(cexpr.value).value; break;
-    case LogicalTypeId::HUGEINT: {
-        const hugeint_t h = HugeIntValue::Get(cexpr.value);
-        imm_i = static_cast<int64_t>(h.lower);
-        imm_u = static_cast<uint64_t>(h.upper); break;
-    }
-    case LogicalTypeId::DECIMAL: {
-        const PhysicalType pt = cexpr.return_type.InternalType();
-        if (pt == PhysicalType::INT16) {
-            imm_i = cexpr.value.GetValueUnsafe<int16_t>(); imm_u = dec_s;
-        } else if (pt == PhysicalType::INT32) {
-            imm_i = cexpr.value.GetValueUnsafe<int32_t>(); imm_u = dec_s;
-        } else if (pt == PhysicalType::INT64) {
-            imm_i = cexpr.value.GetValueUnsafe<int64_t>(); imm_u = dec_s;
-        } else if (pt == PhysicalType::INT128) {
-            const hugeint_t h = cexpr.value.GetValueUnsafe<hugeint_t>();
-            imm_i = static_cast<int64_t>(h.lower);
-            imm_u = static_cast<uint64_t>(h.upper);
-        } else {
-            return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
-                        "unsupported DECIMAL physical carrier");
-        }
-        break;
-    }
-    default:
-        return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
-                    "unsupported constant logical type");
-    }
+    if (!TcrFixedConstant(cexpr.value, imm_i, imm_u))
+        return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED), "unsupported constant carrier");
+    if (dec_w && dtype == TQEX_TCR_I64) imm_u = dec_s;
     return EmitInstr(
         MakeExprInstr(TQEX_EOP_CONSTANT, dtype, 0u, 0u, 0u, 0u, dec_w, imm_i, imm_u),
         out_reg);
@@ -864,8 +816,21 @@ bool ExprLoweringBuilder::LowerNode(const Expression &expr, uint8_t &out_reg) {
     }
     case ExpressionClass::BOUND_CONSTANT:
         return LowerConstant(expr.Cast<BoundConstantExpression>(), out_reg);
-    case ExpressionClass::BOUND_FUNCTION:
-        return LowerFunction(expr.Cast<BoundFunctionExpression>(), out_reg);
+    case ExpressionClass::BOUND_FUNCTION: {
+        const auto &fn = expr.Cast<BoundFunctionExpression>();
+        // The numeric/UTF-8 instruction set cannot consume an arbitrary key
+        // merely because it happens to share a storage width.
+        for (auto &arg : fn.children) {
+            if (!arg || !ResolveTcrType(arg->return_type).UsesKeyEncoding()) continue;
+            const auto &name = fn.function.name;
+            if (name == "normalized_interval" || name == "timetz_byte_comparable" ||
+                (arg->return_type.id() == LogicalTypeId::INTERVAL && arg->IsFoldable()))
+                continue;
+            return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
+                        "function requires a typed argument");
+        }
+        return LowerFunction(fn, out_reg);
+    }
     case ExpressionClass::BOUND_COMPARISON: {
         const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
         const ExpressionType cet = cmp.GetExpressionType();
@@ -1083,33 +1048,12 @@ bool ExprProgramLowerer::TryMapLogicalTypeToTcrDType(const LogicalType &type,
                                                      TqexTcrDType &out_dtype,
                                                      uint8_t &out_w,
                                                      uint8_t &out_s) {
-    out_w = 0u; out_s = 0u;
-    switch (type.id()) {
-    case LogicalTypeId::BOOLEAN: out_dtype = TQEX_TCR_BOOL; return true;
-    case LogicalTypeId::TINYINT: out_dtype = TQEX_TCR_I8; return true;
-    case LogicalTypeId::SMALLINT: out_dtype = TQEX_TCR_I16; return true;
-    case LogicalTypeId::INTEGER:
-    case LogicalTypeId::DATE: out_dtype = TQEX_TCR_I32; return true;
-    case LogicalTypeId::BIGINT:
-    case LogicalTypeId::TIMESTAMP:
-    case LogicalTypeId::TIMESTAMP_TZ:
-    case LogicalTypeId::SQLNULL: out_dtype = TQEX_TCR_I64; return true;
-    case LogicalTypeId::UTINYINT: out_dtype = TQEX_TCR_U8; return true;
-    case LogicalTypeId::USMALLINT: out_dtype = TQEX_TCR_U16; return true;
-    case LogicalTypeId::UINTEGER: out_dtype = TQEX_TCR_U32; return true;
-    case LogicalTypeId::UBIGINT: out_dtype = TQEX_TCR_U64; return true;
-    case LogicalTypeId::FLOAT: out_dtype = TQEX_TCR_F32; return true;
-    case LogicalTypeId::DOUBLE: out_dtype = TQEX_TCR_F64; return true;
-    case LogicalTypeId::VARCHAR: out_dtype = TQEX_TCR_VARCHAR; return true;
-    case LogicalTypeId::HUGEINT: out_dtype = TQEX_TCR_I128; return true;
-    case LogicalTypeId::DECIMAL:
-        out_w = DecimalType::GetWidth(type);
-        out_s = DecimalType::GetScale(type);
-        out_dtype = (out_w <= 18u) ? TQEX_TCR_I64 : TQEX_TCR_I128;
-        return true;
-    default:
-        return false;
-    }
+    const auto info = ResolveTcrType(type);
+    out_w = info.precision;
+    out_s = info.scale;
+    if (!info.Supported()) return false;
+    out_dtype = info.dtype;
+    return true;
 }
 
 TqexExprVariantHint ExprProgramLowerer::RecommendExprVariant(

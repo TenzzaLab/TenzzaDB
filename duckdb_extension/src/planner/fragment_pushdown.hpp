@@ -301,7 +301,8 @@ bool TryExtractScalarQuantileParams(const BoundAggregateExpression &agg_expr,
                                     double &out_q, bool &out_desc,
                                     std::string &fail_reason_out);
 bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
-                                  ExtendedAggItemDesc &out_item);
+                                  ExtendedAggItemDesc &out_item,
+                                  bool allow_validated_recursive_filter = false);
 bool IsExtendedAggregateFunctionSupported(const BoundAggregateExpression &agg_expr,
                                           std::string &fail_reason_out);
 int64_t ComputeGroupingFunctionValue(const GroupingSet &grouping_set,

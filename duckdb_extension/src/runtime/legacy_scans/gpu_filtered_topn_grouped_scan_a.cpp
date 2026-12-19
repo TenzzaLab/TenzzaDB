@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Resident GPU Filtered Point-Lookup and Filtered Top-N Dispatchers (strict -std=c++11).
 #include "runtime/legacy_scans/gpu_filtered_topn_grouped_scan_internal.hpp"
+#include "tqex/execution/storage_workers.hpp"
 #include "runtime/legacy_scans/legacy_scan_decl.hpp"
 #include "runtime/legacy_scans/packed_varchar_reader.hpp"
 
@@ -705,23 +706,18 @@ bool TryGpuFilteredTopN(ExecutionContext &ctx, const NativePlan &plan,
         if (tasks.size() >= 2u && rg_slice.size() >= 4u) {
             std::atomic<bool> failed(false);
             tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
-            std::vector<std::thread> threads;
-            threads.reserve(tasks.size() - 1u);
-            for (size_t i = 1u; i < tasks.size(); ++i) {
-                threads.emplace_back([&, i]() {
-                    tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
+            const auto team = storage_workers::ForSparse(ctx.client, tasks.size());
+            auto run_column = [&](size_t worker) {
+                tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
+                for (size_t i = worker; i < tasks.size(); i += team.count) {
+                    if (failed.load(std::memory_order_relaxed)) return;
                     if (!run_task(tasks[i])) {
                         failed.store(true, std::memory_order_release);
+                        return;
                     }
-                });
-            }
-            if (!run_task(tasks[0])) {
-                failed.store(true, std::memory_order_release);
-            }
-            for (size_t i = 0u; i < threads.size(); ++i) {
-                threads[i].join();
-            }
-            return !failed.load(std::memory_order_acquire);
+                }
+            };
+            return storage_workers::Run(team, failed, run_column);
         }
 
         for (size_t i = 0u; i < tasks.size(); ++i) {

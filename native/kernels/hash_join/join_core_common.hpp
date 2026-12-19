@@ -4,6 +4,7 @@
 
 #include "include/tqex_hash_join_v2_c_api.h"
 #include "expr_engine/expr_bytecode_vm.hpp"
+#include "expr_engine/expr_vm_device_eval.hpp"
 #include "kernels/hash_join/join_key_codec.hpp"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -60,6 +62,39 @@ inline bool AddAligned(size_t &tot, size_t cnt, size_t elem) {
     return true;
 }
 inline bool HipFail(hipError_t e) { if (e == hipSuccess) return false; (void)hipGetLastError(); return true; }
+
+// Only immutable properties are cached. A worker switching devices refreshes
+// its entry. Current workspace and concurrent query counts are read per call.
+struct JoinDeviceLimits {
+    int32_t device = -1;
+    uint32_t processors = 0u;
+    uint32_t block_threads = 0u;
+    uint32_t shared_per_block = 0u;
+    uint32_t l2_bytes = 0u;
+};
+
+inline const JoinDeviceLimits &JoinLimitsForDevice(int32_t device) {
+    static thread_local JoinDeviceLimits limits;
+    if (limits.device == device) return limits;
+    auto read = [device](hipDeviceAttribute_t attr) -> uint32_t {
+        int value = 0;
+        return !HipFail(hipDeviceGetAttribute(&value, attr, device)) && value > 0
+                   ? static_cast<uint32_t>(value) : 0u;
+    };
+    limits.l2_bytes = read(hipDeviceAttributeL2CacheSize);
+#if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    limits.processors = read(hipDeviceAttributeMultiprocessorCount);
+    limits.block_threads = read(hipDeviceAttributeMaxThreadsPerBlock);
+    limits.shared_per_block = read(hipDeviceAttributeMaxSharedMemoryPerBlock);
+#else
+    limits.processors = read(cudaDevAttrMultiProcessorCount);
+    limits.block_threads = read(cudaDevAttrMaxThreadsPerBlock);
+    limits.shared_per_block = read(cudaDevAttrMaxSharedMemoryPerBlock);
+#endif
+    limits.device = device;
+    return limits;
+}
+
 inline uint32_t GridFor(uint64_t n) {
     if (n == 0ULL) return 0u;
     const uint64_t b = (n + kBlockThreads - 1ULL) / kBlockThreads;
@@ -130,12 +165,23 @@ struct BumpAlloc {
     }
 };
 struct OwnedTempPool {
+    int32_t device;
+    bool preparing = false;
     std::vector<void *> bufs;
     std::vector<std::shared_ptr<const void>> pins;
-    ~OwnedTempPool() { for (void *p : bufs) if (p) (void)hipFree(p); }
+    std::vector<std::shared_ptr<void>> fixed_pins;
+    explicit OwnedTempPool(int32_t dev) : device(dev) {}
+    OwnedTempPool(const OwnedTempPool &) = delete;
+    OwnedTempPool &operator=(const OwnedTempPool &) = delete;
+    ~OwnedTempPool() {
+        // A normal dispatch fences the default stream once and synchronizes
+        // its consuming stream. Early exits may precede that hand-off.
+        if (preparing) (void)hipStreamSynchronize(nullptr);
+        for (void *p : bufs) (void)tqex_tcr_device_free_v1(p, device);
+    }
     void *AllocBytes(size_t b) {
         void *p = nullptr;
-        if (HipFail(hipMalloc(&p, b == 0u ? 16u : b))) return nullptr;
+        if (tqex_tcr_device_alloc_v1(b ? b : 16u, &p, device) != TQEX_TCR_OK || !p) return nullptr;
         bufs.push_back(p); return p;
     }
     template <typename T>
@@ -203,6 +249,370 @@ __device__ inline uint32_t AtomicLoadAcqU32(const uint32_t *p) {
 __device__ inline bool AtomicCasAcqRelU32(uint32_t *p, uint32_t exp, uint32_t des) {
     return __hip_atomic_compare_exchange_strong(p, &exp, des, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE,
                                                 __HIP_MEMORY_SCOPE_AGENT);
+}
+
+struct MultiTableColDev { tqex_expr::ExprDeviceCol col; uint8_t table_idx, _pad[7]; };
+
+inline bool IsSupportedMultiTableOpcode(uint8_t op) {
+    switch (op) {
+    case TQEX_EOP_COLUMN:
+    case TQEX_EOP_CONSTANT:
+    case TQEX_EOP_ADD:
+    case TQEX_EOP_SUBTRACT:
+    case TQEX_EOP_MULTIPLY:
+    case TQEX_EOP_DIVIDE:
+    case TQEX_EOP_EQUAL:
+    case TQEX_EOP_NOT_EQUAL:
+    case TQEX_EOP_LESS_THAN:
+    case TQEX_EOP_LESS_THAN_OR_EQUAL:
+    case TQEX_EOP_GREATER_THAN:
+    case TQEX_EOP_GREATER_THAN_OR_EQUAL:
+    case TQEX_EOP_AND:
+    case TQEX_EOP_OR:
+    case TQEX_EOP_NOT:
+    case TQEX_EOP_CAST:
+    case TQEX_EOP_CASE_WHEN:
+    case TQEX_EOP_EXTRACT_YEAR:
+    case TQEX_EOP_DATE_TRUNC_MINUTE:
+    case TQEX_EOP_EXTRACT_MINUTE:
+    case TQEX_EOP_DECIMAL_ADD:
+    case TQEX_EOP_DECIMAL_SUBTRACT:
+    case TQEX_EOP_DECIMAL_MULTIPLY:
+    case TQEX_EOP_REFERENCE:
+    case TQEX_EOP_COALESCE:
+    case TQEX_EOP_NULLIF:
+    case TQEX_EOP_INT_DIV:
+    case TQEX_EOP_MOD:
+    case TQEX_EOP_STRING_SLICE_LIT:
+    case TQEX_EOP_STRING_SUBSTR:
+    case TQEX_EOP_IS_NULL:
+    case TQEX_EOP_IS_NOT_NULL:
+    case TQEX_EOP_NEG:
+    case TQEX_EOP_ABS:
+    case TQEX_EOP_DATE_TRUNC_SECOND:
+    case TQEX_EOP_DATE_TRUNC_HOUR:
+    case TQEX_EOP_DATE_TRUNC_DAY:
+    case TQEX_EOP_DATE_TRUNC_WEEK:
+    case TQEX_EOP_DATE_TRUNC_MONTH:
+    case TQEX_EOP_DATE_TRUNC_QUARTER:
+    case TQEX_EOP_DATE_TRUNC_YEAR:
+    case TQEX_EOP_EXTRACT_SECOND:
+    case TQEX_EOP_EXTRACT_HOUR:
+    case TQEX_EOP_EXTRACT_DAY:
+    case TQEX_EOP_EXTRACT_MONTH:
+    case TQEX_EOP_EXTRACT_QUARTER:
+    case TQEX_EOP_EXTRACT_DOW:
+    case TQEX_EOP_EXTRACT_DOY:
+    case TQEX_EOP_EXTRACT_WEEK:
+    case TQEX_EOP_EXTRACT_EPOCH:
+    case TQEX_EOP_TIMESTAMP_TO_DATE:
+    case TQEX_EOP_FLOOR:
+    case TQEX_EOP_CEIL:
+    case TQEX_EOP_TRUNC:
+    case TQEX_EOP_ROUND:
+    case TQEX_EOP_SIGN:
+    case TQEX_EOP_SQRT:
+    case TQEX_EOP_POW:
+    case TQEX_EOP_LN:
+    case TQEX_EOP_LOG10:
+    case TQEX_EOP_EXP:
+    case TQEX_EOP_GREATEST:
+    case TQEX_EOP_LEAST:
+    case TQEX_EOP_BIT_AND:
+    case TQEX_EOP_BIT_OR:
+    case TQEX_EOP_BIT_XOR:
+    case TQEX_EOP_BIT_SHL:
+    case TQEX_EOP_BIT_SHR:
+    case TQEX_EOP_BIT_NOT:
+    case TQEX_EOP_IS_DISTINCT_FROM:
+    case TQEX_EOP_IS_NOT_DISTINCT_FROM:
+    case TQEX_EOP_TRY_CAST:
+    case TQEX_EOP_IS_TRUE:
+    case TQEX_EOP_IS_FALSE:
+    case TQEX_EOP_IS_NOT_TRUE:
+    case TQEX_EOP_IS_NOT_FALSE:
+    case TQEX_EOP_EPOCH_MS:
+    case TQEX_EOP_MAKE_DATE:
+    case TQEX_EOP_ADD_MONTHS_INTERVAL:
+    case TQEX_EOP_DECIMAL_ROUND:
+    case TQEX_EOP_DECIMAL_TRUNC:
+        return true;
+    default:
+        return false;
+    }
+}
+
+template <bool kHasStr, typename RowIndex>
+__device__ inline void EvalJoinStringExpr(const TqexExprProgramDesc &prog,
+                                          const tqex_expr::ExprProgramMeta &meta,
+                                          const MultiTableColDev *cols, const RowIndex *rids,
+                                          uint64_t &out_s, tqex_expr::ExprStrSlice &out_str,
+                                          bool &out_v, bool &ovf) {
+    tqex_expr::ExprVmState64 vm{};
+    uint32_t pending = 0u;
+    tqex_expr::ExprStrSlice sr[kHasStr ? TQEX_EXPR_MAX_REGISTERS : 1u];
+    auto gv = [&](uint8_t r) { return ((vm.valid_mask >> r) & 1u) != 0u; };
+    auto sv = [&](uint8_t r, bool v) { if (v) vm.valid_mask |= (1u << r); else vm.valid_mask &= ~(1u << r); };
+
+    for (uint16_t pc = 0u; pc < prog.num_instructions; ++pc) {
+        const TqexExprInstr &ins = prog.instructions[pc];
+        const uint8_t op = ins.opcode, d = ins.dst_reg, s0 = ins.src0_reg, s1 = ins.src1_reg,
+                      s2 = ins.src2_reg, dt0 = meta.src0_dtype[pc], dt1 = meta.src1_dtype[pc],
+                      dt2 = meta.src2_dtype[pc];
+        uint8_t chosen = 0u;
+        switch (op) {
+        case TQEX_EOP_COLUMN: {
+            const auto r = rids[cols[s0].table_idx]; bool v = false;
+            if constexpr (kHasStr) if (ins.result_type == TQEX_TCR_VARCHAR) {
+                tqex_expr::ExprStrSlice sl{};
+                if (r >= 0) tqex_expr::LoadStrSliceFromCol(cols[s0].col, static_cast<uint64_t>(r), sl, v);
+                sr[d] = sl; sv(d, v); break;
+            }
+            uint64_t x = 0ULL;
+            if (r >= 0) tqex_expr::LoadScalar64FromCol(cols[s0].col, static_cast<uint64_t>(r), x, v);
+            vm.reg[d] = x; sv(d, v); break;
+        }
+        case TQEX_EOP_CONSTANT: case TQEX_EOP_STRING_SLICE_LIT: {
+            if constexpr (kHasStr) if (ins.result_type == TQEX_TCR_VARCHAR) {
+                if (ins.flags & tqex_expr::kInstrFlagConstNull) { sr[d] = {}; sv(d, false); }
+                else { const auto &l = prog.string_lits[s0]; sr[d] = {prog.string_pool + l.offset, l.length, s0}; sv(d, true); }
+                break;
+            }
+            uint64_t x = 0ULL; bool v = false;
+            tqex_expr::EvalConstScalar64(ins, x, v); vm.reg[d] = x; sv(d, v); break;
+        }
+        case TQEX_EOP_REFERENCE:
+            if constexpr (kHasStr) if (ins.result_type == TQEX_TCR_VARCHAR) { sr[d] = sr[s0]; sv(d, gv(s0)); break; }
+            vm.reg[d] = vm.reg[s0]; sv(d, gv(s0)); break;
+        case TQEX_EOP_ADD: case TQEX_EOP_SUBTRACT: case TQEX_EOP_MULTIPLY: case TQEX_EOP_DIVIDE:
+        case TQEX_EOP_INT_DIV: case TQEX_EOP_MOD: case TQEX_EOP_DECIMAL_ADD:
+        case TQEX_EOP_DECIMAL_SUBTRACT: case TQEX_EOP_DECIMAL_MULTIPLY:
+            if (!gv(s0) || !gv(s1)) { vm.reg[d] = 0ULL; sv(d, false); }
+            else { uint64_t res = 0ULL; bool rv = true; tqex_expr::EvalArith64(op, ins.result_type, dt0, dt1, ins.aux_u8, ins.imm_i64, vm.reg[s0], vm.reg[s1], res, rv, ovf); vm.reg[d] = res; sv(d, rv); }
+            break;
+        case TQEX_EOP_NEG: case TQEX_EOP_ABS:
+            if (!gv(s0)) { vm.reg[d] = 0ULL; sv(d, false); }
+            else { uint64_t r = 0ULL; tqex_expr::EvalUnary64(op, ins.result_type, vm.reg[s0], r, ovf); vm.reg[d] = r; sv(d, true); }
+            break;
+        case TQEX_EOP_EQUAL: case TQEX_EOP_NOT_EQUAL: case TQEX_EOP_LESS_THAN:
+        case TQEX_EOP_LESS_THAN_OR_EQUAL: case TQEX_EOP_GREATER_THAN: case TQEX_EOP_GREATER_THAN_OR_EQUAL:
+            if (!gv(s0) || !gv(s1)) { vm.reg[d] = 0ULL; sv(d, false); }
+            else {
+                bool r = false;
+                if constexpr (kHasStr) r = (dt0 == TQEX_TCR_VARCHAR) ? tqex_expr::EvalCompareStr(op, sr[s0], sr[s1]) : tqex_expr::EvalCompare64(op, dt0, vm.reg[s0], vm.reg[s1]);
+                else r = tqex_expr::EvalCompare64(op, dt0, vm.reg[s0], vm.reg[s1]);
+                vm.reg[d] = r ? 1ULL : 0ULL; sv(d, true);
+            }
+            break;
+        case TQEX_EOP_IS_DISTINCT_FROM: case TQEX_EOP_IS_NOT_DISTINCT_FROM: {
+            const bool v0 = gv(s0), v1 = gv(s1);
+            bool eq = false;
+            if (!v0 && !v1) eq = true;
+            else if (v0 && v1) {
+                if constexpr (kHasStr) eq = (dt0 == TQEX_TCR_VARCHAR) ? tqex_expr::EvalCompareStr(TQEX_EOP_EQUAL, sr[s0], sr[s1]) : tqex_expr::EvalCompare64(TQEX_EOP_EQUAL, dt0, vm.reg[s0], vm.reg[s1]);
+                else eq = tqex_expr::EvalCompare64(TQEX_EOP_EQUAL, dt0, vm.reg[s0], vm.reg[s1]);
+            }
+            vm.reg[d] = ((op == TQEX_EOP_IS_DISTINCT_FROM) ? !eq : eq) ? 1ULL : 0ULL;
+            sv(d, true);
+            break;
+        }
+        case TQEX_EOP_AND: case TQEX_EOP_OR: {
+            bool ov = false, oval = false;
+            if (op == TQEX_EOP_AND) tqex_semantics::SqlAnd(vm.reg[s0] != 0ULL, gv(s0), vm.reg[s1] != 0ULL, gv(s1), ov, oval);
+            else tqex_semantics::SqlOr(vm.reg[s0] != 0ULL, gv(s0), vm.reg[s1] != 0ULL, gv(s1), ov, oval);
+            vm.reg[d] = ov ? 1ULL : 0ULL; sv(d, oval); break;
+        }
+        case TQEX_EOP_NOT: vm.reg[d] = (gv(s0) && vm.reg[s0] == 0ULL) ? 1ULL : 0ULL; sv(d, gv(s0)); break;
+        case TQEX_EOP_IS_TRUE: case TQEX_EOP_IS_FALSE:
+        case TQEX_EOP_IS_NOT_TRUE: case TQEX_EOP_IS_NOT_FALSE:
+            vm.reg[d] = tqex_expr::EvalIsBoolTest(op, vm.reg[s0], gv(s0)); sv(d, true); break;
+        case TQEX_EOP_IS_NULL: vm.reg[d] = gv(s0) ? 0ULL : 1ULL; sv(d, true); break;
+        case TQEX_EOP_IS_NOT_NULL: vm.reg[d] = gv(s0) ? 1ULL : 0ULL; sv(d, true); break;
+        case TQEX_EOP_CAST: case TQEX_EOP_TRY_CAST: {
+            if (!gv(s0)) { vm.reg[d] = 0ULL; sv(d, false); break; }
+            if (ins.flags & tqex_expr_cast::kLogicalCast) {
+                const auto r = tqex_expr_cast::CastLogical64(ins.imm_u64, dt0, ins.result_type, vm.reg[s0],
+                                                             op == TQEX_EOP_TRY_CAST);
+                vm.reg[d] = r.value; sv(d, r.valid != 0u); ovf = r.failed;
+            } else if (op == TQEX_EOP_TRY_CAST) {
+                uint64_t r = 0ULL; bool valid = false;
+                tqex_expr::EvalTryCast64(dt0, ins.result_type, ins.aux_u8, vm.reg[s0], r, valid);
+                vm.reg[d] = r; sv(d, valid);
+            } else {
+                uint64_t r = 0ULL;
+                tqex_expr::EvalCast64(dt0, ins.result_type, vm.reg[s0], r, ovf);
+                vm.reg[d] = r; sv(d, !ovf);
+            }
+            break;
+        }
+        case TQEX_EOP_CASE_WHEN: case TQEX_EOP_COALESCE: {
+            chosen = (op == TQEX_EOP_CASE_WHEN) ? ((gv(s0) && vm.reg[s0] != 0ULL) ? s1 : s2) : (gv(s0) ? s0 : s1);
+            if constexpr (kHasStr) if (ins.result_type == TQEX_TCR_VARCHAR) { sr[d] = sr[chosen]; sv(d, gv(chosen)); break; }
+            vm.reg[d] = vm.reg[chosen]; sv(d, gv(chosen)); break;
+        }
+        case TQEX_EOP_NULLIF: {
+            bool nul = !gv(s0);
+            if (!nul && gv(s1)) {
+                if constexpr (kHasStr) nul = (ins.result_type == TQEX_TCR_VARCHAR) ? tqex_expr::EvalCompareStr(TQEX_EOP_EQUAL, sr[s0], sr[s1]) : tqex_expr::EvalCompare64(TQEX_EOP_EQUAL, ins.result_type, vm.reg[s0], vm.reg[s1]);
+                else nul = tqex_expr::EvalCompare64(TQEX_EOP_EQUAL, ins.result_type, vm.reg[s0], vm.reg[s1]);
+            }
+            if constexpr (kHasStr) if (ins.result_type == TQEX_TCR_VARCHAR) { sr[d] = nul ? tqex_expr::ExprStrSlice{} : sr[s0]; sv(d, !nul); break; }
+            vm.reg[d] = nul ? 0ULL : vm.reg[s0]; sv(d, !nul); break;
+        }
+        case TQEX_EOP_GREATEST: case TQEX_EOP_LEAST: {
+            const bool v0 = gv(s0), v1 = gv(s1);
+            const uint8_t cmp_op = (op == TQEX_EOP_GREATEST) ? TQEX_EOP_GREATER_THAN : TQEX_EOP_LESS_THAN;
+            if (!v0 && !v1) {
+                if constexpr (kHasStr) if (ins.result_type == TQEX_TCR_VARCHAR) { sr[d] = {}; sv(d, false); break; }
+                vm.reg[d] = 0ULL; sv(d, false);
+            } else if (v0 && !v1) {
+                if constexpr (kHasStr) if (ins.result_type == TQEX_TCR_VARCHAR) { sr[d] = sr[s0]; sv(d, true); break; }
+                vm.reg[d] = vm.reg[s0]; sv(d, true);
+            } else if (!v0 && v1) {
+                if constexpr (kHasStr) if (ins.result_type == TQEX_TCR_VARCHAR) { sr[d] = sr[s1]; sv(d, true); break; }
+                vm.reg[d] = vm.reg[s1]; sv(d, true);
+            } else {
+                if constexpr (kHasStr) if (ins.result_type == TQEX_TCR_VARCHAR) {
+                    const bool t1 = tqex_expr::EvalCompareStr(cmp_op, sr[s1], sr[s0]);
+                    sr[d] = t1 ? sr[s1] : sr[s0]; sv(d, true); break;
+                }
+                const bool t1 = tqex_expr::EvalCompare64(cmp_op, ins.result_type, vm.reg[s1], vm.reg[s0]);
+                vm.reg[d] = t1 ? vm.reg[s1] : vm.reg[s0]; sv(d, true);
+            }
+            break;
+        }
+        case TQEX_EOP_FLOOR: case TQEX_EOP_CEIL: case TQEX_EOP_TRUNC: case TQEX_EOP_ROUND:
+        case TQEX_EOP_SIGN: case TQEX_EOP_SQRT: case TQEX_EOP_POW: case TQEX_EOP_LN:
+        case TQEX_EOP_LOG10: case TQEX_EOP_EXP: {
+            const bool has_b = (op == TQEX_EOP_POW) || (op == TQEX_EOP_ROUND && s1 != tqex_expr::kExprUnusedReg);
+            if (!gv(s0) || (has_b && !gv(s1))) { vm.reg[d] = 0ULL; sv(d, false); }
+            else {
+                uint64_t r = 0ULL; bool lov = false;
+                tqex_expr::EvalMathOp64Common(op, ins.result_type, dt0, dt1, vm.reg[s0],
+                                              has_b ? vm.reg[s1] : 0ULL, ins.imm_i64, has_b, r, lov);
+                if (lov) ovf = true;
+                vm.reg[d] = r; sv(d, !lov);
+            }
+            break;
+        }
+        case TQEX_EOP_BIT_AND: case TQEX_EOP_BIT_OR: case TQEX_EOP_BIT_XOR:
+        case TQEX_EOP_BIT_SHL: case TQEX_EOP_BIT_SHR:
+            if (!gv(s0) || !gv(s1)) { vm.reg[d] = 0ULL; sv(d, false); }
+            else {
+                uint64_t r = 0ULL; bool lov = false;
+                tqex_expr::EvalBitwiseOp64(op, ins.result_type, vm.reg[s0], vm.reg[s1], r, lov);
+                if (lov) ovf = true;
+                vm.reg[d] = r; sv(d, !lov);
+            }
+            break;
+        case TQEX_EOP_BIT_NOT:
+            if (!gv(s0)) { vm.reg[d] = 0ULL; sv(d, false); }
+            else {
+                uint64_t r = 0ULL; bool lov = false;
+                tqex_expr::EvalBitwiseOp64(op, ins.result_type, vm.reg[s0], 0ULL, r, lov);
+                vm.reg[d] = r; sv(d, true);
+            }
+            break;
+        case TQEX_EOP_EPOCH_MS:
+            if (!gv(s0)) { vm.reg[d] = 0ULL; sv(d, false); }
+            else {
+                uint64_t r = 0ULL; bool lov = false;
+                tqex_expr::EvalEpochMs64(dt0, vm.reg[s0], r, lov);
+                if (lov) ovf = true;
+                vm.reg[d] = r; sv(d, !lov);
+            }
+            break;
+        case TQEX_EOP_MAKE_DATE:
+            if (!gv(s0) || !gv(s1) || !gv(s2)) { vm.reg[d] = 0ULL; sv(d, false); }
+            else {
+                uint64_t r = 0ULL; bool lov = false;
+                tqex_expr::EvalMakeDate64(dt0, dt1, dt2, ins.result_type, vm.reg[s0], vm.reg[s1], vm.reg[s2], r, lov);
+                if (lov) ovf = true;
+                vm.reg[d] = r; sv(d, !lov);
+            }
+            break;
+        case TQEX_EOP_ADD_MONTHS_INTERVAL:
+        case TQEX_EOP_DECIMAL_ROUND: case TQEX_EOP_DECIMAL_TRUNC: {
+            const bool has_b = (s1 != tqex_expr::kExprUnusedReg);
+            if (!gv(s0) || (has_b && !gv(s1))) { vm.reg[d] = 0ULL; sv(d, false); }
+            else {
+                uint64_t r = 0ULL; bool lov = false;
+                if (op == TQEX_EOP_ADD_MONTHS_INTERVAL) {
+                    tqex_expr::EvalAddMonths64(dt0, dt1, ins.result_type, vm.reg[s0], has_b ? vm.reg[s1] : 0ULL, ins.imm_i64, has_b, r, lov);
+                } else {
+                    tqex_expr::EvalDecimalRoundTrunc64(op, ins.result_type, dt1, ins.aux_u8, ins.imm_i64, ins.imm_u64, vm.reg[s0], has_b ? vm.reg[s1] : 0ULL, has_b, r, lov);
+                }
+                if (lov) ovf = true;
+                vm.reg[d] = r; sv(d, !lov);
+            }
+            break;
+        }
+        case TQEX_EOP_EXTRACT_YEAR: case TQEX_EOP_DATE_TRUNC_SECOND: case TQEX_EOP_DATE_TRUNC_MINUTE:
+        case TQEX_EOP_DATE_TRUNC_HOUR: case TQEX_EOP_DATE_TRUNC_DAY: case TQEX_EOP_EXTRACT_MINUTE:
+        case TQEX_EOP_DATE_TRUNC_WEEK: case TQEX_EOP_DATE_TRUNC_MONTH:
+        case TQEX_EOP_DATE_TRUNC_QUARTER: case TQEX_EOP_DATE_TRUNC_YEAR:
+        case TQEX_EOP_EXTRACT_SECOND: case TQEX_EOP_EXTRACT_HOUR: case TQEX_EOP_EXTRACT_DAY:
+        case TQEX_EOP_EXTRACT_MONTH: case TQEX_EOP_EXTRACT_QUARTER: case TQEX_EOP_EXTRACT_DOW:
+        case TQEX_EOP_EXTRACT_DOY: case TQEX_EOP_EXTRACT_WEEK: case TQEX_EOP_EXTRACT_EPOCH:
+        case TQEX_EOP_TIMESTAMP_TO_DATE:
+            if (!gv(s0)) { vm.reg[d] = 0ULL; sv(d, false); }
+            else {
+                uint64_t r = 0ULL; bool tv = true;
+                tqex_expr::EvalTemporal64(op, dt0, ins.result_type, vm.reg[s0], r, &tv);
+                vm.reg[d] = r; sv(d, tv);
+            }
+            break;
+        case TQEX_EOP_STRING_SUBSTR:
+            if constexpr (kHasStr) {
+                const uint8_t md = meta.substr_mode[pc];
+                const bool urs = (md & tqex_expr::kSubstrModeRegStart) != 0u, url = (md & tqex_expr::kSubstrModeRegLen) != 0u;
+                if (!gv(s0) || (urs && !gv(s1)) || (url && !gv(s2))) { sr[d] = {}; sv(d, false); }
+                else {
+                    const int64_t st = urs ? static_cast<int64_t>(vm.reg[s1]) : ins.imm_i64;
+                    const bool toe = !url && (ins.imm_u64 == UINT64_MAX);
+                    const int64_t ln = url ? static_cast<int64_t>(vm.reg[s2]) : (toe ? 0LL : static_cast<int64_t>(ins.imm_u64));
+                    sr[d] = tqex_expr::EvalSubstringSlice(sr[s0], st, ln, toe, (ins.flags & tqex_expr::kInstrFlagUtf8) != 0u);
+                    sv(d, true);
+                }
+            }
+            break;
+        default: ovf = true; out_v = false; return;
+        }
+        if (ovf || pending) {
+            pending = tqex_expr::PropagateRowError(pending, ovf, op, d, s0, s1, s2, chosen, meta.substr_mode[pc]);
+            ovf = false;
+        }
+    }
+    const uint8_t o = prog.output_reg;
+    ovf = ((pending >> o) & 1u) != 0u;
+    out_v = gv(o) && !ovf; out_s = out_v ? vm.reg[o] : 0ULL;
+    if constexpr (kHasStr) out_str = (out_v && prog.output_dtype == TQEX_TCR_VARCHAR) ? sr[o] : tqex_expr::ExprStrSlice{};
+    else out_str = {};
+}
+
+// Join inputs belong to different rows. Keep the common scalar VM's SQL
+// semantics and instruction coverage by supplying only its column loader.
+template <typename RowIndex>
+static __device__ __noinline__ void EvalJoinExpr(const TqexExprProgramDesc &prog,
+                                               const tqex_expr::ExprProgramMeta &meta,
+                                               const MultiTableColDev *cols, const RowIndex *rids,
+                                               uint64_t &value, tqex_expr::ExprStrSlice &text,
+                                               bool &valid, bool &failed) {
+    if (meta.uses_varchar) {
+        EvalJoinStringExpr<true>(prog, meta, cols, rids, value, text, valid, failed);
+        return;
+    }
+    auto load = [cols, rids](uint8_t index, uint64_t &v, bool &ok) {
+        const auto &input = cols[index];
+        const auto row = rids[input.table_idx];
+        if (row < 0) { v = 0ULL; ok = false; return; }
+        tqex_expr::LoadScalar64FromCol(input.col, static_cast<uint64_t>(row), v, ok);
+    };
+    const auto result = tqex_expr_inline::EvalFixedExprWithLoader(prog, meta, load);
+    value = result.val;
+    valid = result.valid != 0u;
+    failed = result.overflow != 0u;
+    text = {};
 }
 
 }  // namespace tqex_hash_join_core

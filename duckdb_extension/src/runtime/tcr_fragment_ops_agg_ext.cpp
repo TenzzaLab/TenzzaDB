@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Zero-LibTorch GPU execution for extended aggregates (ops 12..25, including CORR/COVAR_POP/COVAR_SAMP),
+// Zero-LibTorch GPU execution for extended aggregates and exact composite grouping,
 // mixed standard + extended aggregates, universal per-aggregate FILTER (WHERE ...),
 // GROUPING SETS / ROLLUP / CUBE + GROUPING(...) bitmask materialization, and
 // reusable multi-table GPU concatenation.
@@ -8,7 +8,9 @@
 #include "runtime/tcr_fragment_ops_agg_ext.hpp"
 
 #include "planner/fragment_pushdown.hpp"
+#include "planner/tcr_type.hpp"
 #include "runtime/exec_agg_join_sort_tcr.hpp"
+#include "runtime/tcr_composite_keys.hpp"
 #include "runtime/tcr_primitives_api.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -16,6 +18,8 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -330,6 +334,88 @@ struct PreparedExtAggItem {
     }
 };
 
+// A projection can put one Boolean column into several different slots.
+// Reuse packed bits only for identical deterministic expressions or identical
+// live input buffers, including their validity and source table identity.
+const TcrDeviceColumn *DirectFilterInput(const TcrDeviceTable &input, const Expression &expr) {
+    idx_t index = 0;
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        index = expr.Cast<BoundReferenceExpression>().index;
+    } else if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const auto &ref = expr.Cast<BoundColumnRefExpression>();
+        if (ref.depth || !input.FindColumnByBinding(ref.binding, index)) return nullptr;
+    } else return nullptr;
+    if (index >= input.columns.size() || input.columns[index].dtype != TQEX_TCR_BOOL) return nullptr;
+    return &input.columns[index];
+}
+
+bool SameFilterInput(const TcrDeviceColumn *a, const TcrDeviceColumn *b) {
+    if (!a || !b || a->row_count != b->row_count || a->device_id != b->device_id ||
+        a->storage_kind != b->storage_kind || a->has_nulls != b->has_nulls) return false;
+    if (a->IsStoreRef()) {
+        return a->ref_table_hash == b->ref_table_hash && a->ref_col_idx == b->ref_col_idx &&
+               a->ref_table_rows == b->ref_table_rows;
+    }
+    return !a->data.Empty() && a->data.Data() == b->data.Data() &&
+           a->valid_bits.Data() == b->valid_bits.Data();
+}
+
+struct PackedAggregateFilter {
+    const Expression *expr;
+    const TcrDeviceColumn *input;
+    size_t owner;
+};
+
+// Ordinary compound grouping can share exact integer states too. This is
+// only a cost decision. The device-side dispatcher checks resolved buffers,
+// masks, output types and the actual scratch footprint before any reuse.
+bool PreferSharedIntegerGroup(const TcrExecNode &node) {
+    if (node.kind != TcrExecNodeKind::AGGREGATE || node.groups.size() < 2u ||
+        node.children.size() != 1u || !node.children[0] || node.is_two_stage_gpu_agg ||
+        node.expressions.size() < 2u || node.extended_agg_specs.size() != node.expressions.size())
+        return false;
+    const auto &child = *node.children[0];
+    // Avoid creating a dense per-group state when most groups are singletons.
+    // The same bound is applied to actual group counts by the native path.
+    if (child.has_estimated_cardinality && child.estimated_cardinality) {
+        const uint64_t rows = child.estimated_cardinality;
+        if (rows <= 256ULL) return false;
+        const size_t slots = std::min<size_t>(node.expressions.size(), TQEX_GROUPED_AGG_MAX_AGGS);
+        if (node.has_estimated_cardinality && node.estimated_cardinality > 256ULL &&
+            node.estimated_cardinality > rows / (slots * 12u)) return false;
+    }
+    for (const auto &key : node.groups) {
+        if (!key || !ResolveTcrType(key->return_type).InlineFixed64() ||
+            key->IsVolatile() || key->HasSubquery()) return false;
+    }
+
+    bool arithmetic = false, shared = false;
+    for (size_t i = 0; i < node.expressions.size(); ++i) {
+        const auto op = node.extended_agg_specs[i].agg_op;
+        if (op == TQEX_GAGG_OP_COUNT_STAR) continue;
+        if (op != TQEX_GAGG_OP_SUM_I128 && op != TQEX_GAGG_OP_COUNT && op != TQEX_GAGG_OP_AVG)
+            return false;
+        const auto &agg = node.expressions[i]->Cast<BoundAggregateExpression>();
+        if (agg.children.size() != 1u || !agg.children[0] || agg.IsDistinct() ||
+            agg.children[0]->IsVolatile() || agg.children[0]->HasSubquery() ||
+            (agg.filter && agg.filter->IsVolatile())) return false;
+        const auto info = ResolveTcrType(agg.children[0]->return_type);
+        if (!info.InlineFixed64() || info.dtype == TQEX_TCR_F32 || info.dtype == TQEX_TCR_F64)
+            return false;
+        arithmetic |= op == TQEX_GAGG_OP_SUM_I128 || op == TQEX_GAGG_OP_AVG;
+        // Within a physical batch, equivalent inputs and predicates can use
+        // one count or sum. Independent columns still batch their outputs.
+        const size_t first = i - i % TQEX_GROUPED_AGG_MAX_AGGS;
+        for (size_t j = first; !shared && j < i; ++j) {
+            const auto &prior = node.expressions[j]->Cast<BoundAggregateExpression>();
+            if (bool(prior.filter) != bool(agg.filter) ||
+                (agg.filter && !agg.filter->Equals(*prior.filter))) continue;
+            shared = prior.children.empty() || agg.children[0]->Equals(*prior.children[0]);
+        }
+    }
+    return arithmetic && (shared || node.expressions.size() >= 3u);
+}
+
 // Executes tqex_grouped_agg_v2_eval_ext_v1 (or _eval_v1 when batch has no extended ops)
 // with adaptive grow-and-retry on TQEX_GAGG_ERR_BUFFER_TOO_SMALL (both group cap and VARCHAR cap).
 void RunExtendedAggBatchWithRetry(
@@ -341,8 +427,10 @@ void RunExtendedAggBatchWithRetry(
     const std::vector<TqexTcrDType> &out_agg_dtypes,
     const std::vector<uint64_t> &out_agg_vcaps, uint64_t ndv_hint, bool materialize_keys,
     std::vector<TcrDeviceColumn> &out_key_cols, std::vector<TcrDeviceColumn> &out_agg_cols,
-    TqexGroupAggResultDesc &final_res) {
+    TqexGroupAggResultDesc &final_res, TcrDeviceBuffer *representatives_out = nullptr,
+    bool shared_standard_a4 = false) {
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    batch_has_ext = batch_has_ext || shared_standard_a4;
     if (batch_has_ext) {
         if (!api.HasGroupedAggV2Ext()) {
             throw NotImplementedException(
@@ -366,7 +454,7 @@ void RunExtendedAggBatchWithRetry(
 
     TqexGroupAggPlanDesc plan;
     std::memset(&plan, 0, sizeof(plan));
-    plan.variant_hint = TQEX_GAGG_VARIANT_AUTO;
+    plan.variant_hint = shared_standard_a4 ? TQEX_GAGG_VARIANT_A4_GLOBAL_HASH : TQEX_GAGG_VARIANT_AUTO;
     plan.num_keys = static_cast<uint32_t>(key_specs.size());
     plan.num_aggs = static_cast<uint32_t>(agg_specs.size());
     plan.order_by_agg_idx = std::numeric_limits<uint32_t>::max();
@@ -382,6 +470,9 @@ void RunExtendedAggBatchWithRetry(
             : work_table.row_count;
     const uint64_t max_possible_groups =
         (plan.num_keys == 0u) ? 1ULL : std::max<uint64_t>(1ULL, eff_rows);
+    // A compound NDV estimate often reflects only one key. Reserve at least
+    // one output tile so a small underestimate need not repeat a full scan.
+    const uint64_t initial_floor = batch_has_ext && plan.num_keys > 1u ? 256ULL : 64ULL;
 
     uint64_t cap_groups = 1ULL;
     if (plan.num_keys == 0u) {
@@ -390,7 +481,7 @@ void RunExtendedAggBatchWithRetry(
         const uint64_t kMaxInitCap = 4194304ULL;
         cap_groups = std::min<uint64_t>(
             max_possible_groups,
-            std::max<uint64_t>(64ULL, std::min<uint64_t>(ndv_hint + (ndv_hint >> 2u), kMaxInitCap)));
+            std::max<uint64_t>(initial_floor, std::min<uint64_t>(ndv_hint + (ndv_hint >> 2u), kMaxInitCap)));
     } else {
         cap_groups = std::min<uint64_t>(
             max_possible_groups,
@@ -407,6 +498,8 @@ void RunExtendedAggBatchWithRetry(
                                       : ((ndv_hint > 0ULL)
                                              ? std::min<uint64_t>(max_possible_groups, ndv_hint)
                                              : 0ULL);
+        if (batch_has_ext && plan.num_keys > 1u && plan.ndv_hint && plan.ndv_hint < initial_floor)
+            plan.ndv_hint = std::min<uint64_t>(max_possible_groups, initial_floor);
         d_rep_row_ids.Allocate(cap_groups * sizeof(uint32_t), state.device_id);
 
         auto compute_vcap = [&](const TcrDeviceColumn *src_col, uint64_t explicit_cap) -> uint64_t {
@@ -537,6 +630,7 @@ void RunExtendedAggBatchWithRetry(
 
         RecordExecutedAggVariant(state, final_res.executed_variant, plan.num_keys == 0u);
         state.RecordKernelLaunch(1ULL);
+        if (representatives_out) *representatives_out = std::move(d_rep_row_ids);
         return;
     }
 
@@ -558,9 +652,9 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
 
     const size_t num_keys = active_group_indices.size();
     const size_t num_aggs = node.expressions.size();
-    if (num_keys > TQEX_GROUPED_AGG_MAX_KEYS) {
-        throw NotImplementedException("Aggregate exceeds GPU key slot limit (16)");
-    }
+    const bool wide_keys = num_keys > TQEX_GROUPED_AGG_MAX_KEYS;
+    const bool shared_standard_a4 = !node.has_extended_aggs && !node.has_grouping_sets &&
+                                    !wide_keys && num_keys > 1u;
 
     // Empty input table semantics (DuckDB 1.3.0 exact parity):
     // - Non-empty grouping set (K > 0) -> 0 rows.
@@ -626,6 +720,7 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
 
     const bool synthetic_count = (num_aggs == 0u);
     TcrDeviceTable work_table;
+    std::vector<TcrDeviceColumn> original_keys;
     std::vector<TqexGroupKeySpec> key_specs;
     std::vector<PreparedExtAggItem> items;
 
@@ -637,6 +732,7 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
             ShareInputFilterBitmask(input, work_table);
 
             key_specs.clear();
+            original_keys.clear();
             key_specs.reserve(num_keys);
             for (size_t k = 0u; k < num_keys; ++k) {
                 const idx_t gi = active_group_indices[k];
@@ -649,9 +745,17 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
                 work_table.columns.push_back(std::move(key_col));
                 key_specs.push_back(ks);
             }
+            if (wide_keys) {
+                // Rank only complete key tuples, preserving the input positions
+                // referenced by the global and per-aggregate filter bitmasks.
+                original_keys.swap(work_table.columns);
+                work_table.columns.push_back(RankCompositeKeys(state, original_keys, {}));
+                key_specs.resize(1u);
+            }
 
             items.clear();
             items.reserve(synthetic_count ? 1u : num_aggs);
+            std::vector<PackedAggregateFilter> packed_filters;
 
             if (synthetic_count) {
                 PreparedExtAggItem dummy;
@@ -678,7 +782,7 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
                         lowered_spec = node.extended_agg_specs[a];
                     } else {
                         ExtendedAggItemDesc cls_item;
-                        if (!TryClassifyExtendedAggregate(ba, cls_item)) {
+                        if (!TryClassifyExtendedAggregate(ba, cls_item, true)) {
                             throw NotImplementedException(cls_item.fail_reason);
                         }
                         lowered_spec.agg_op = cls_item.agg_op;
@@ -717,10 +821,14 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
                         item.kernel_out_dtype = TQEX_TCR_I64;
                         break;
                     case TQEX_GAGG_OP_SUM_I128:
+                    case TQEX_GAGG_OP_SUM_CHECKED_I128:
+                    case TQEX_GAGG_OP_AVG_INTERVAL:
                         item.has_value_col = true;
                         item.kernel_out_dtype = TQEX_TCR_I128;
                         break;
                     case TQEX_GAGG_OP_SUM_F64:
+                    case TQEX_GAGG_OP_FSUM:
+                    case TQEX_GAGG_OP_FAVG:
                     case TQEX_GAGG_OP_VAR_SAMP:
                     case TQEX_GAGG_OP_VAR_POP:
                     case TQEX_GAGG_OP_STDDEV_SAMP:
@@ -734,6 +842,7 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
                         }
                         break;
                     case TQEX_GAGG_OP_AVG:
+                    case TQEX_GAGG_OP_AVG_CHECKED_I128:
                     case TQEX_GAGG_OP_AVG_DISTINCT:
                         item.has_value_col = true;
                         item.kernel_out_dtype = TQEX_TCR_F64;
@@ -742,6 +851,12 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
                             item.decimal_post_scale =
                                 DecimalType::GetScale(ba.children[0]->return_type);
                         }
+                        break;
+                    case TQEX_GAGG_OP_AVG_DISCRETE:
+                    case TQEX_GAGG_OP_AVG_DISTINCT_DISCRETE:
+                    case TQEX_GAGG_OP_AVG_TIMETZ:
+                        item.has_value_col = true;
+                        item.kernel_out_dtype = TQEX_TCR_I64;
                         break;
                     case TQEX_GAGG_OP_SUM_DISTINCT:
                         item.has_value_col = true;
@@ -759,15 +874,20 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
                         break;
                     case TQEX_GAGG_OP_MIN:
                     case TQEX_GAGG_OP_MAX:
+                    case TQEX_GAGG_OP_FIRST:
+                    case TQEX_GAGG_OP_ANY_VALUE:
+                    case TQEX_GAGG_OP_LAST:
                         item.has_value_col = true;
                         if (!TryMapLogicalTypeToBridgeDType(ba.return_type,
                                                             item.kernel_out_dtype)) {
-                            throw NotImplementedException("Unsupported MIN/MAX return type: " +
+                            throw NotImplementedException("Unsupported aggregate payload type: " +
                                                           ba.return_type.ToString());
                         }
                         break;
                     case TQEX_GAGG_OP_ARG_MIN:
                     case TQEX_GAGG_OP_ARG_MAX:
+                    case TQEX_GAGG_OP_ARG_MIN_NULL:
+                    case TQEX_GAGG_OP_ARG_MAX_NULL:
                         item.has_value_col = true;
                         item.has_order_col = true;
                         if (ba.children.size() != 2u) {
@@ -873,6 +993,19 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
                         } else if (cast_val_to_return && val_col.dtype != item.kernel_out_dtype) {
                             val_col = CastColumnOnGpu(state, val_col, ba.return_type);
                         }
+                        if (val_col.logical_type.id() == LogicalTypeId::INTERVAL) {
+                            if (item.agg_op == TQEX_GAGG_OP_COUNT_DISTINCT) {
+                                val_col = TcrTemporalComparisonKey(state, val_col);
+                            } else if (item.agg_op == TQEX_GAGG_OP_MIN || item.agg_op == TQEX_GAGG_OP_MAX) {
+                                // Compare normalized intervals but return the original
+                                // calendar components of the first row at the extremum.
+                                item.agg_op = item.agg_op == TQEX_GAGG_OP_MIN
+                                                  ? TQEX_GAGG_OP_ARG_MIN : TQEX_GAGG_OP_ARG_MAX;
+                                item.ext_spec.order_col_idx =
+                                    static_cast<uint32_t>(work_table.columns.size());
+                                work_table.columns.push_back(TcrTemporalComparisonKey(state, val_col));
+                            }
+                        }
                         if (item.kernel_out_dtype == TQEX_TCR_VARCHAR) {
                             item.varchar_out_cap =
                                 val_col.IsStoreRef()
@@ -901,12 +1034,24 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
                     }
 
                     if (ba.filter) {
-                        TcrDeviceColumn fcol = EvaluateExprOnGpu(
-                            state, input, *ba.filter, ExprLoweringSite::AGG_FILTER);
-                        if (fcol.dtype != TQEX_TCR_BOOL) {
-                            fcol = CastColumnOnGpu(state, fcol, LogicalType::BOOLEAN);
+                        const bool reusable = !ba.filter->IsVolatile() && !ba.filter->HasSubquery() &&
+                                              !ba.filter->HasParameter();
+                        const auto *source = reusable ? DirectFilterInput(input, *ba.filter) : nullptr;
+                        if (reusable) {
+                            for (const auto &prior : packed_filters) {
+                                if (SameFilterInput(prior.input, source) || prior.expr->Equals(*ba.filter)) {
+                                    item.filter_bitmask = items[prior.owner].filter_bitmask.Share();
+                                    break;
+                                }
+                            }
                         }
-                        item.filter_bitmask = PackBoolColumnToBitmaskOnGpu(fcol, state.device_id);
+                        if (item.filter_bitmask.Empty()) {
+                            auto fcol = EvaluateExprOnGpu(state, input, *ba.filter, ExprLoweringSite::AGG_FILTER);
+                            if (fcol.dtype != TQEX_TCR_BOOL)
+                                fcol = CastColumnOnGpu(state, fcol, LogicalType::BOOLEAN);
+                            item.filter_bitmask = PackBoolColumnToBitmaskOnGpu(fcol, state.device_id);
+                            if (reusable) packed_filters.push_back({ba.filter.get(), source, items.size()});
+                        }
                         item.has_filter_mask = true;
                     }
 
@@ -981,6 +1126,7 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
 
     std::vector<TcrDeviceColumn> raw_key_cols;
     std::vector<TcrDeviceColumn> raw_agg_cols;
+    TcrDeviceBuffer representatives;
     uint64_t out_groups = 0ULL;
 
     if (agg_specs.size() <= TQEX_GROUPED_AGG_MAX_AGGS) {
@@ -993,8 +1139,9 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
         }
         TqexGroupAggResultDesc res_desc;
         RunExtendedAggBatchWithRetry(state, work_table, key_specs, agg_specs, ext_specs, any_ext,
-                                     out_agg_types, out_agg_dtypes, out_agg_vcaps, ndv_hint, true,
-                                     raw_key_cols, raw_agg_cols, res_desc);
+                                     out_agg_types, out_agg_dtypes, out_agg_vcaps, ndv_hint, !wide_keys,
+                                     raw_key_cols, raw_agg_cols, res_desc,
+                                     wide_keys ? &representatives : nullptr, shared_standard_a4);
         out_groups = res_desc.out_num_groups;
     } else if (num_keys == 0u) {
         raw_agg_cols.reserve(agg_specs.size());
@@ -1032,15 +1179,15 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
     } else {
         // Multi-batch grouped aggregation (>16 aggs): deterministically align batches by sorting
         // each batch on all group keys via SortV2 before combining columns 1-to-1.
-        std::vector<TqexSortKeySpec> align_keys(num_keys);
-        for (size_t k = 0u; k < num_keys; ++k) {
+        std::vector<TqexSortKeySpec> align_keys(key_specs.size());
+        for (size_t k = 0u; k < key_specs.size(); ++k) {
             std::memset(&align_keys[k], 0, sizeof(TqexSortKeySpec));
             align_keys[k].col_idx = static_cast<uint32_t>(k);
             align_keys[k].order_flags = TQEX_TCR_ORDER_ASC | TQEX_TCR_ORDER_NULLS_FIRST;
         }
         TqexSortPlanDesc align_plan;
         std::memset(&align_plan, 0, sizeof(align_plan));
-        align_plan.num_keys = static_cast<uint32_t>(num_keys);
+        align_plan.num_keys = static_cast<uint32_t>(key_specs.size());
         align_plan.stable_tiebreak = 1u;
         align_plan.keys = &align_keys[0];
 
@@ -1069,8 +1216,10 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
             std::vector<TcrDeviceColumn> sub_aggs;
             TqexGroupAggResultDesc sub_res;
             RunExtendedAggBatchWithRetry(state, work_table, key_specs, sub_specs, sub_ext,
-                                         batch_ext, sub_types, sub_dtypes, sub_vcaps, ndv_hint,
-                                         true, sub_keys, sub_aggs, sub_res);
+                                         batch_ext, sub_types, sub_dtypes, sub_vcaps,
+                                         off == 0u ? ndv_hint : out_groups,
+                                         true, sub_keys, sub_aggs, sub_res,
+                                         wide_keys && off == 0u ? &representatives : nullptr, shared_standard_a4);
             if (off == 0u) {
                 out_groups = sub_res.out_num_groups;
             } else if (sub_res.out_num_groups != out_groups) {
@@ -1091,8 +1240,22 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
             DispatchSortV2MultiKey(kdesc, align_plan, d_perm.As<uint32_t>(), &sorted_n,
                                    state.device_id);
             state.RecordKernelLaunch(1ULL);
+            if (sorted_n != out_groups)
+                throw InternalException("Extended aggregate alignment lost group rows");
 
-            if (off == 0u) {
+            if (off == 0u && wide_keys) {
+                // All batches sort by the same code. Permute the first batch's
+                // row ids with it, then recover the caller's complete key tuple.
+                TcrDeviceColumn ids;
+                ids.dtype = TQEX_TCR_U32;
+                ids.logical_type = LogicalType::UINTEGER;
+                ids.device_id = state.device_id;
+                ids.row_count = out_groups;
+                ids.data = std::move(representatives);
+                auto aligned = GatherTcrColumn(ids, d_perm.As<int32_t>(), sorted_n,
+                                               false, state.device_id);
+                representatives = std::move(aligned.data);
+            } else if (off == 0u) {
                 raw_key_cols.reserve(num_keys);
                 for (size_t k = 0u; k < num_keys; ++k) {
                     raw_key_cols.push_back(GatherTcrColumn(ktbl.columns[k], d_perm.As<int32_t>(),
@@ -1117,7 +1280,10 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
         const idx_t gi = active_group_indices[k];
         const LogicalType &expected_t =
             (gi < node.output_types.size()) ? node.output_types[gi] : node.groups[gi]->return_type;
-        TcrDeviceColumn kc = std::move(raw_key_cols[k]);
+        TcrDeviceColumn kc = wide_keys
+                                 ? GatherTcrColumn(original_keys[k], representatives.As<int32_t>(),
+                                                   out_groups, false, state.device_id)
+                                 : std::move(raw_key_cols[k]);
         if (kc.logical_type != expected_t) {
             kc = CastColumnOnGpu(state, kc, expected_t);
         }
@@ -1198,12 +1364,17 @@ TcrDeviceTable ConcatTcrTablesOnGpu(TcrExecRuntimeState &state,
 
 bool TryExecuteExtendedOrGroupingSetsAggregate(TcrExecRuntimeState &state,
                                                const TcrExecNode &node,
-                                               TcrDeviceTable &out_table) {
-    if (!node.has_extended_aggs && !node.has_grouping_sets) {
+                                               TcrDeviceTable &out_table,
+                                               TcrDeviceTable *precomputed_input_or_null) {
+    if (!node.has_extended_aggs && !node.has_grouping_sets &&
+        node.groups.size() <= TQEX_GROUPED_AGG_MAX_KEYS &&
+        (precomputed_input_or_null || !state.forced_variant.empty() ||
+         !PreferSharedIntegerGroup(node))) {
         return false;
     }
 
-    TcrDeviceTable input = ExecuteTcrExecNode(state, *node.children[0]);
+    TcrDeviceTable input = precomputed_input_or_null ? std::move(*precomputed_input_or_null)
+                                                      : ExecuteTcrExecNode(state, *node.children[0]);
     EnsureHostTableUploadedToGpu(state, input);
 
     const size_t G = node.groups.size();

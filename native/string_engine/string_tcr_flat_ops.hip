@@ -11,6 +11,7 @@
 #include "runtime/tcr_prim_compat.hpp"
 #include "src/tqex_tl_runtime.hpp"
 #include "string_engine/string_unicode_case_lut.hpp"
+#include "string_engine/string_typed_format.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -2059,37 +2060,36 @@ __device__ __forceinline__ uint32_t FormatIntOrBoolRow(const void *data, int32_t
     default:
         return 0u;
     }
-    uint8_t digits[24];
-    uint32_t nd = 0u;
-    do {
-        digits[nd++] = static_cast<uint8_t>('0' + (u % 10ULL));
-        u /= 10ULL;
-    } while (u != 0ULL);
-    const uint32_t total = nd + (neg ? 1u : 0u);
+    const uint32_t total = tqex_text::Digits(u) + (neg ? 1u : 0u);
     if (out_or_null != nullptr) {
-        uint32_t pos = 0u;
-        if (neg) out_or_null[pos++] = '-';
-        for (uint32_t i = 0u; i < nd; ++i) {
-            out_or_null[pos++] = digits[nd - 1u - i];
-        }
+        uint32_t pos = total;
+        do {
+            out_or_null[--pos] = static_cast<uint8_t>('0' + (u % 10ULL));
+            u /= 10ULL;
+        } while (u);
+        if (neg) out_or_null[0] = '-';
     }
     return total;
 }
 
-__global__ void IntToVarcharLenPassKernel(const void *src_data, const uint64_t *valid_bits,
-                                          int32_t dtype, uint64_t row_count, uint32_t *d_row_len,
-                                          uint32_t *dst_lengths,
-                                          unsigned long long *d_total_bytes) {
+template <bool Integer>
+__global__ void FormatLengthKernel(TqexTcrColumnView src, TqexTextFormat fmt,
+                                   uint32_t *d_row_len, uint32_t *dst_lengths,
+                                   unsigned long long *d_total_bytes) {
     __shared__ uint64_t s_bytes[kBlockThreads];
     const uint32_t tid = threadIdx.x;
+    const uint64_t row_count = src.row_count;
     if (blockIdx.x == 0u && tid == 0u) d_row_len[row_count] = 0u;
 
     uint64_t local_bytes = 0ULL;
     TQEX_S2_GRID_STRIDE(r, row_count) {
         uint32_t out_len = 0u;
-        if (tqex_tcr_prim::BitmaskRowValid(valid_bits, r)) {
-            out_len = FormatIntOrBoolRow(src_data, dtype, r, nullptr);
-            local_bytes += static_cast<uint64_t>(out_len);
+        if (tqex_tcr_prim::BitmaskRowValid(src.valid_bits, r)) {
+            uint64_t n;
+            if constexpr (Integer) n = FormatIntOrBoolRow(src.data, src.dtype, r, nullptr);
+            else n = tqex_text::FormatRow(src, fmt, r, nullptr);
+            out_len = static_cast<uint32_t>(n);
+            local_bytes += n;
         }
         d_row_len[r] = out_len;
         if (dst_lengths != nullptr) dst_lengths[r] = out_len;
@@ -2106,42 +2106,50 @@ __global__ void IntToVarcharLenPassKernel(const void *src_data, const uint64_t *
     }
 }
 
-__global__ void IntToVarcharWritePassKernel(const void *src_data, const uint64_t *valid_bits,
-                                            int32_t dtype, const uint32_t *dst_offsets,
-                                            uint64_t row_count, uint8_t *dst_bytes) {
-    TQEX_S2_GRID_STRIDE(r, row_count) {
-        if (tqex_tcr_prim::BitmaskRowValid(valid_bits, r)) {
-            (void)FormatIntOrBoolRow(src_data, dtype, r, dst_bytes + dst_offsets[r]);
+template <bool Integer>
+__global__ void FormatWriteKernel(TqexTcrColumnView src, TqexTextFormat fmt,
+                                  const uint32_t *dst_offsets, uint8_t *dst_bytes) {
+    TQEX_S2_GRID_STRIDE(r, src.row_count) {
+        if (tqex_tcr_prim::BitmaskRowValid(src.valid_bits, r)) {
+            uint8_t *out = dst_bytes + dst_offsets[r];
+            if constexpr (Integer) (void)FormatIntOrBoolRow(src.data, src.dtype, r, out);
+            else (void)tqex_text::FormatRow(src, fmt, r, out);
         }
     }
 }
 
-inline bool IsSupportedCastIntOrBoolDType(int32_t dt) {
-    switch (dt) {
-    case TQEX_TCR_I8:
-    case TQEX_TCR_I16:
-    case TQEX_TCR_I32:
-    case TQEX_TCR_I64:
-    case TQEX_TCR_U8:
-    case TQEX_TCR_U16:
-    case TQEX_TCR_U32:
-    case TQEX_TCR_U64:
-    case TQEX_TCR_BOOL:
-        return true;
-    default:
-        return false;
+struct FormatBuffer {
+    void *data = nullptr;
+    int32_t device;
+    explicit FormatBuffer(int32_t id) : device(id) {}
+    ~FormatBuffer() {
+        if (data) tqex_tcr_device_free_v1(data, device);
     }
-}
+};
 
-int32_t DispatchCastIntToVarchar(const TqexTcrColumnView *src_col, TqexTcrColumnView *dst_out,
-                                 int32_t device_id) {
+template <bool Integer>
+int32_t DispatchCastToVarchar(const TqexTcrColumnView *src_col, TqexTextFormat fmt,
+                              TqexTcrColumnView *dst_out, int32_t device_id, bool allocate) {
     if (src_col == nullptr || dst_out == nullptr) return TQEX_STRING_ERR_INVALID_ARG;
     if (src_col->storage_kind != TQEX_TCR_STORAGE_FLAT ||
         dst_out->storage_kind != TQEX_TCR_STORAGE_FLAT || dst_out->dtype != TQEX_TCR_VARCHAR ||
-        !IsSupportedCastIntOrBoolDType(src_col->dtype) || dst_out->offsets == nullptr) {
+        !tqex_text::ValidFormat(fmt, src_col->dtype) || dst_out->offsets == nullptr) {
         return TQEX_STRING_ERR_INVALID_ARG;
     }
-    if (src_col->row_count > 0u && src_col->data == nullptr) return TQEX_STRING_ERR_INVALID_ARG;
+    if (allocate && (dst_out->data || dst_out->byte_count ||
+                     (dst_out->valid_bits && dst_out->valid_bits != src_col->valid_bits))) {
+        return TQEX_STRING_ERR_INVALID_ARG;
+    }
+    if (src_col->row_count) {
+        if (fmt.domain == TQEX_TEXT_BLOB) {
+            if (!src_col->offsets || (src_col->byte_count && !src_col->data)) {
+                return TQEX_STRING_ERR_INVALID_ARG;
+            }
+        } else if (!src_col->data) {
+            return TQEX_STRING_ERR_INVALID_ARG;
+        }
+        if (allocate && src_col->has_nulls && !src_col->valid_bits) return TQEX_STRING_ERR_INVALID_ARG;
+    }
     const int32_t dev_rc = ValidateDevice(device_id);
     if (dev_rc != TQEX_STRING_OK) return dev_rc;
 
@@ -2205,10 +2213,10 @@ int32_t DispatchCastIntToVarchar(const TqexTcrColumnView *src_col, TqexTcrColumn
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
 
-    const uint64_t *src_valid = (src_col->has_nulls != 0u) ? src_col->valid_bits : nullptr;
-    IntToVarcharLenPassKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
-        src_col->data, src_valid, src_col->dtype, rows, d_row_len, dst_out->lengths,
-        d_total_bytes);
+    TqexTcrColumnView source = *src_col;
+    if (!source.has_nulls) source.valid_bits = nullptr;
+    FormatLengthKernel<Integer><<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+        source, fmt, d_row_len, dst_out->lengths, d_total_bytes);
     if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
 
     auto *h_total = reinterpret_cast<unsigned long long *>(sc.h_meta());
@@ -2219,28 +2227,40 @@ int32_t DispatchCastIntToVarchar(const TqexTcrColumnView *src_col, TqexTcrColumn
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
     const uint64_t total_out_bytes = static_cast<uint64_t>(*h_total);
-    if (total_out_bytes > kMaxU32 ||
-        (total_out_bytes > 0u && (dst_out->data == nullptr || total_out_bytes > dst_out->byte_count))) {
+    if (total_out_bytes > (allocate ? 0xF0000000ULL : kMaxU32) ||
+        (!allocate && total_out_bytes && (!dst_out->data || total_out_bytes > dst_out->byte_count))) {
         dst_out->byte_count = total_out_bytes;
         return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
     }
 
+    // The typed entry owns its output chars until the operations below complete.
+    // This retains the measured offsets input and avoids a probe / relaunch cycle.
+    FormatBuffer owned(device_id);
+    if (allocate && total_out_bytes &&
+        tqex_tcr_device_alloc_v1(total_out_bytes, &owned.data, device_id) != TQEX_TCR_OK) {
+        return TQEX_STRING_ERR_DEVICE_ALLOC;
+    }
     size_t exec_temp = temp_alloc;
     if (HipFail(tqex_tcr_prim::ExclusiveSum(d_temp, exec_temp, d_row_len, dst_out->offsets,
                                             scan_count, stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
     if (total_out_bytes > 0u) {
-        IntToVarcharWritePassKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
-            src_col->data, src_valid, src_col->dtype, dst_out->offsets, rows,
-            static_cast<uint8_t *>(dst_out->data));
+        FormatWriteKernel<Integer><<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
+            source, fmt, dst_out->offsets, static_cast<uint8_t *>(allocate ? owned.data : dst_out->data));
         if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
 
-    TqexTcrColumnView sv_norm = *src_col;
-    sv_norm.valid_bits = (src_col->has_nulls != 0u) ? src_col->valid_bits : nullptr;
-    const int32_t vrc = FinalizeValidBitsAndSync(&sv_norm, dst_out, d_any_null, sc.h_meta(), stream);
-    if (vrc != TQEX_STRING_OK) return vrc;
+    if (allocate) {
+        if (HipFail(hipStreamSynchronize(stream))) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+        dst_out->has_nulls = source.has_nulls;
+        dst_out->valid_bits = source.valid_bits;
+        dst_out->data = owned.data;
+        owned.data = nullptr;
+    } else {
+        const int32_t vrc = FinalizeValidBitsAndSync(&source, dst_out, d_any_null, sc.h_meta(), stream);
+        if (vrc != TQEX_STRING_OK) return vrc;
+    }
     dst_out->row_count = rows;
     dst_out->byte_count = total_out_bytes;
     return TQEX_STRING_OK;
@@ -2345,5 +2365,17 @@ extern "C" int32_t tqex_string_tcr_flat_eval_v1(const TqexTcrColumnView *str_col
 extern "C" int32_t tqex_string_cast_int_to_varchar_v1(const TqexTcrColumnView *src_col,
                                                       TqexTcrColumnView *dst_out,
                                                       int32_t device_id) {
-    return tqex_string_s2::DispatchCastIntToVarchar(src_col, dst_out, device_id);
+    return tqex_string_s2::DispatchCastToVarchar<true>(src_col, TqexTextFormat{}, dst_out,
+                                                       device_id, false);
+}
+
+extern "C" int32_t tqex_string_cast_typed_to_varchar_v1(const TqexTcrColumnView *src_col,
+                                                        const TqexTextFormat *format,
+                                                        TqexTcrColumnView *dst_out,
+                                                        int32_t device_id) {
+    if (!format) return TQEX_STRING_ERR_INVALID_ARG;
+    if (format->domain == TQEX_TEXT_INT_OR_BOOL) {
+        return tqex_string_s2::DispatchCastToVarchar<true>(src_col, *format, dst_out, device_id, true);
+    }
+    return tqex_string_s2::DispatchCastToVarchar<false>(src_col, *format, dst_out, device_id, true);
 }

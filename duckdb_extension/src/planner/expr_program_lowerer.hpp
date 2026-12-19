@@ -382,6 +382,8 @@ typedef int32_t (*TqexStringCaseWhenFn)(const TqexTcrColumnView *,
                                         TqexTcrColumnView *, int32_t);
 typedef int32_t (*TqexStringCastIntToVarcharFn)(const TqexTcrColumnView *,
                                                 TqexTcrColumnView *, int32_t);
+typedef int32_t (*TqexStringCastTypedToVarcharFn)(const TqexTcrColumnView *, const TqexTextFormat *,
+                                                  TqexTcrColumnView *, int32_t);
 
 typedef uint32_t (*TqexExprAbiVersionFn)(void);
 typedef int32_t (*TqexExprEvalLiftFn)(const TqexExprProgramDesc *,
@@ -439,6 +441,7 @@ struct StringExprEngineApiTable {
     TqexExprEvalInListFn expr_eval_in_list;
     TqexExprEvalStrftimeFn expr_eval_strftime;
     TqexExprEvalTryCastVarcharFn expr_eval_try_cast_varchar;
+    TqexStringCastTypedToVarcharFn string_cast_typed_to_varchar;
 
     StringExprEngineApiTable()
         : library_loaded(false),
@@ -466,7 +469,8 @@ struct StringExprEngineApiTable {
           expr_eval_microtile(nullptr),
           expr_eval_in_list(nullptr),
           expr_eval_strftime(nullptr),
-          expr_eval_try_cast_varchar(nullptr) {}
+          expr_eval_try_cast_varchar(nullptr),
+          string_cast_typed_to_varchar(nullptr) {}
 };
 
 // Idempotently registers all 5 String variants (S1..S5) under STRING_OP and all 4 Expr

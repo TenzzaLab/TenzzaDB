@@ -480,6 +480,7 @@ struct GpuSparseRgSlice {
     std::shared_ptr<GpuVarcharNativeCompCol> vnative;
 };
 
+struct GpuFlatBase128;
 struct GpuColEntry {
     ColLayout layout = COL_ABSENT;
     bool pinned = false;
@@ -491,6 +492,7 @@ struct GpuColEntry {
     std::shared_ptr<GpuVarcharDictCol> vdict;
     std::shared_ptr<GpuFixedCompCol> fixed_comp;
     std::shared_ptr<GpuVarcharNativeCompCol> vnative;
+    std::shared_ptr<GpuFlatBase128> flat128;
 };
 
 struct InFlightUpload {
@@ -498,6 +500,8 @@ struct InFlightUpload {
     std::condition_variable cv;
     bool done = false;
     bool ok = false;
+    bool invalidated = false; // only accessed under GpuStoreManager::mu
+    uint64_t wide_open = 0u;
 };
 
 enum class UploadClaim : uint8_t {
@@ -855,6 +859,9 @@ struct GpuStoreManager {
         {
             tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(mu);
+            for (auto &kv : in_flight_) {
+                if (kv.first.table_hash == table_hash) kv.second->invalidated = true;
+            }
             for (auto it = cols.begin(); it != cols.end();) {
                 if (it->first.table_hash == table_hash) {
                     const size_t b = it->second ? it->second->vram_bytes : 0u;
@@ -1045,6 +1052,7 @@ struct GpuStoreManager {
         {
             tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
             std::lock_guard<std::mutex> lk(mu);
+            for (auto &kv : in_flight_) kv.second->invalidated = true;
             garbage.reserve(cols.size() + sparse_rgs.size());
             for (auto &kv : cols) garbage.push_back(std::move(kv.second));
             for (auto &kv : sparse_rgs) garbage.push_back(std::move(kv.second));

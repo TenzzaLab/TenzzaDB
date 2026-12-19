@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Parallel DuckDB -> GPU Resident Column Store loader (VARCHAR dict, flat, native-comp, sparse RG).
 #include "runtime/legacy_scans/gpu_column_store_loader_internal.hpp"
+#include "tqex/execution/storage_workers.hpp"
 #include "runtime/legacy_scans/packed_varchar_reader.hpp"
 
 #include "duckdb/common/bitpacking.hpp"
@@ -258,7 +259,7 @@ bool EnsureGpuVarcharColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt, uint
         return UploadTzdbVarcharColumnUnlocked(*tz, key, cidx, total_rows, store);
     }
 
-    const unsigned nw = std::max(1u, std::min(workers, 8u));
+    const unsigned nw = std::max(1u, std::min(workers, TqexGpuStoreWorkers(ctx, total_rows)));
 
     // Try streaming GPU Global Dictionary (COL_VARCHAR_DICT) FIRST!
     // Interns strings directly on GPU in lock-free spin-free hash table; zero host CPU FSST decode,
@@ -614,10 +615,7 @@ bool EnsureGpuVarcharColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt, uint
                 }
             };
 
-            vector<std::thread> d_threads;
-            for (unsigned w = 1; w < nw; ++w) d_threads.emplace_back(dict_worker_fn, w);
-            dict_worker_fn(0);
-            for (auto &t : d_threads) t.join();
+            storage_workers::Run(nw, d_failed, dict_worker_fn);
 
             int finish_rc = 1;
             if (!d_failed.load()) {
@@ -938,11 +936,7 @@ bool EnsureGpuVarcharColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt, uint
         }
     };
 
-    vector<std::thread> threads;
-    for (unsigned w = 1; w < nw; ++w) threads.emplace_back(worker_fn, w);
-    worker_fn(0);
-    for (auto &t : threads) t.join();
-    if (failed.load()) return false;
+    if (!storage_workers::Run(nw, failed, worker_fn)) return false;
 
     uint64_t tot_raw = 0, tot_ne = 0, tot_empty = 0, tot_null = 0;
     bool any_overflow = false;
@@ -1001,10 +995,7 @@ bool EnsureGpuVarcharColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt, uint
                 }
             }
         };
-        threads.clear();
-        for (unsigned w = 1; w < nw; ++w) threads.emplace_back(build_flat, w);
-        build_flat(0);
-        for (auto &t : threads) t.join();
+        if (!storage_workers::Run(nw, failed, build_flat)) return false;
         flat_ends[tot_ne] = static_cast<uint32_t>(tot_raw);
 
         if (store->upload_varchar_flat(key, flat_bytes.data(), tot_raw, flat_ends.data(),
@@ -1094,10 +1085,7 @@ bool EnsureGpuVarcharColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt, uint
         }
     };
 
-    threads.clear();
-    for (unsigned w = 1; w < nw; ++w) threads.emplace_back(merge_comp, w);
-    merge_comp(0);
-    for (auto &t : threads) t.join();
+    if (!storage_workers::Run(nw, failed, merge_comp)) return false;
     g_dict_ends[de_off[nw]] = static_cast<uint32_t>(db_off[nw]);
 
     tqex_gpu_store::VarcharCompUpload up{};
@@ -1255,7 +1243,7 @@ bool EnsureGpuVarcharNativeCompColumn(ClientContext &ctx, DuckTableEntry &dt,
     tqex::ScopedGpuUploadStripes stripe_lock(table_hash, cidx);
     const unsigned fb_workers = TqexGpuStoreWorkers(ctx, total_rows);
     return EnsureGpuVarcharNativeCompColumnUnlocked(ctx, dt, table_hash, total_rows, col_idx, store,
-                                                    allow_fallback, fb_workers, 20u);
+                                                    allow_fallback, fb_workers, fb_workers);
 }
 
 bool EnsureGpuVarcharNativeCompColumn(ClientContext &ctx, DuckTableEntry &dt,
@@ -1275,11 +1263,11 @@ bool EnsureGpuVarcharNativeCompColumn(ClientContext &ctx, DuckTableEntry &dt,
 
 size_t GpuVarcharConcurrentMemCap(ClientContext &ctx, DuckTableEntry &dt,
                                          uint64_t total_rows, size_t max_cols) {
-    size_t cap = std::min<size_t>(4u, max_cols);
+    size_t cap = std::min<size_t>(storage_workers::kUploadSlots, max_cols);
     if (tqex::FindTzdbForDuckTable(ctx, dt)) {
         // Bound concurrent .tzdb VARCHAR uploads to <= 2 waves so CPU pread+Zstd of column i+1
         // overlaps GPU H2D+decode of column i while keeping active cold staging strictly bounded.
-        return std::min<size_t>(2u, max_cols);
+        return std::min<size_t>(storage_workers::kVarcharWaveSlots, max_cols);
     }
     if (tqex::CanUseDirectReadOnlyFileView(dt)) {
         // DirectReadOnlyFileView maps persistent blocks read-only via POSIX mmap with 0 bytes
@@ -1371,11 +1359,12 @@ bool EnsureGpuVarcharNativeCompColumns(ClientContext &ctx, DuckTableEntry &dt,
                         return false;
                     }
                     tqex::ScopedGpuUploadStripes stripe_lock(table_hash, uniq_cidxs);
-                    const size_t num_workers = std::min<size_t>(2u, uniq_cidxs.size());
+                    const storage_workers::Team team(storage_workers::ForRows(ctx, total_rows),
+                                                     uniq_cidxs.size(), storage_workers::kVarcharWaveSlots);
                     std::atomic<size_t> next_idx(0u);
                     std::atomic<bool> failed(false);
                     tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
-                    auto cold_worker = [&]() {
+                    auto cold_worker = [&](size_t) {
                         tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
                         try {
                             for (;;) {
@@ -1401,27 +1390,7 @@ bool EnsureGpuVarcharNativeCompColumns(ClientContext &ctx, DuckTableEntry &dt,
                             failed.store(true, std::memory_order_release);
                         }
                     };
-                    vector<std::thread> threads;
-                    try {
-                        for (size_t w = 1u; w < num_workers; ++w) {
-                            threads.emplace_back(cold_worker);
-                        }
-                    } catch (...) {
-                        failed.store(true, std::memory_order_release);
-                        for (size_t w = 0u; w < threads.size(); ++w) {
-                            if (threads[w].joinable()) {
-                                threads[w].join();
-                            }
-                        }
-                        return false;
-                    }
-                    cold_worker();
-                    for (size_t w = 0u; w < threads.size(); ++w) {
-                        if (threads[w].joinable()) {
-                            threads[w].join();
-                        }
-                    }
-                    return !failed.load(std::memory_order_acquire);
+                    return storage_workers::Run(team, failed, cold_worker);
                 }
             }
             NativeAggregateBackend::KickoffAsyncWarmFastScan(0);
@@ -1481,27 +1450,14 @@ bool EnsureGpuVarcharNativeCompColumns(ClientContext &ctx, DuckTableEntry &dt,
                   });
     }
     tqex::ScopedGpuUploadStripes stripe_lock(table_hash, missing_cidxs);
-    const size_t num_workers = GpuVarcharConcurrentMemCap(ctx, dt, total_rows, missing.size());
-    const unsigned fb_workers = std::max<unsigned>(
-        1u, TqexGpuStoreWorkers(ctx, total_rows) / static_cast<unsigned>(num_workers));
-    const size_t read_threads =
-        (num_workers <= 1u) ? 20u : std::max<size_t>(5u, (20u + num_workers - 1u) / num_workers);
-
-    if (num_workers <= 1u) {
-        for (size_t i = 0; i < missing.size(); ++i) {
-            if (!EnsureGpuVarcharNativeCompColumnUnlocked(ctx, dt, table_hash, total_rows,
-                                                          missing[i], store, allow_fallback,
-                                                          fb_workers, 20u)) {
-                return false;
-            }
-        }
-        return true;
-    }
+    const size_t memory_slots = GpuVarcharConcurrentMemCap(ctx, dt, total_rows, missing.size());
+    const storage_workers::Team team(storage_workers::ForRows(ctx, total_rows), missing.size(), memory_slots);
 
     std::atomic<size_t> next_idx(0u);
     std::atomic<bool> failed(false);
     tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
-    auto worker_fn = [&]() {
+    auto worker_fn = [&](size_t worker) {
+        const unsigned readers = static_cast<unsigned>(team.Share(worker));
         tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
         try {
             for (;;) {
@@ -1514,7 +1470,7 @@ bool EnsureGpuVarcharNativeCompColumns(ClientContext &ctx, DuckTableEntry &dt,
                 }
                 if (!EnsureGpuVarcharNativeCompColumnUnlocked(ctx, dt, table_hash, total_rows,
                                                               missing[idx], store, allow_fallback,
-                                                              fb_workers, read_threads)) {
+                                                              readers, readers)) {
                     failed.store(true, std::memory_order_release);
                     return;
                 }
@@ -1524,27 +1480,7 @@ bool EnsureGpuVarcharNativeCompColumns(ClientContext &ctx, DuckTableEntry &dt,
         }
     };
 
-    vector<std::thread> threads;
-    try {
-        for (size_t w = 1u; w < num_workers; ++w) {
-            threads.emplace_back(worker_fn);
-        }
-    } catch (...) {
-        failed.store(true, std::memory_order_release);
-        for (size_t w = 0u; w < threads.size(); ++w) {
-            if (threads[w].joinable()) {
-                threads[w].join();
-            }
-        }
-        return false;
-    }
-    worker_fn();
-    for (size_t w = 0u; w < threads.size(); ++w) {
-        if (threads[w].joinable()) {
-            threads[w].join();
-        }
-    }
-    return !failed.load(std::memory_order_acquire);
+    return storage_workers::Run(team, failed, worker_fn);
 }
 
 bool EnsureGpuVarcharNativeCompColumns(ClientContext &ctx, DuckTableEntry &dt,
@@ -1644,11 +1580,11 @@ bool EnsureGpuSparseRgVarchar(ClientContext &ctx, RowGroupCollection &coll,
         return true;
     }
 
-    const size_t num_workers = std::min<size_t>(12u, missing_rgs.size());
+    const auto team = storage_workers::ForSparse(ctx, missing_rgs.size());
     std::atomic<size_t> next_idx(0u);
     std::atomic<bool> failed(false);
     tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
-    auto worker_fn = [&]() {
+    auto worker_fn = [&](size_t) {
         tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
         try {
             tqex::VarcharNativeSegmentBatch batch;
@@ -1692,29 +1628,7 @@ bool EnsureGpuSparseRgVarchar(ClientContext &ctx, RowGroupCollection &coll,
         }
     };
 
-    vector<std::thread> threads;
-    try {
-        for (size_t w = 1u; w < num_workers; ++w) {
-            threads.emplace_back(worker_fn);
-        }
-    } catch (...) {
-        failed.store(true, std::memory_order_release);
-        for (size_t w = 0u; w < threads.size(); ++w) {
-            if (threads[w].joinable()) {
-                threads[w].join();
-            }
-        }
-        return false;
-    }
-    worker_fn();
-    for (size_t w = 0u; w < threads.size(); ++w) {
-        if (threads[w].joinable()) {
-            threads[w].join();
-        }
-    }
-    if (failed.load(std::memory_order_acquire)) {
-        return false;
-    }
+    if (!storage_workers::Run(team, failed, worker_fn)) return false;
     tqex::SetStorageColLayout(tqex_gpu_store::COL_VARCHAR_NATIVE_COMP);
     return true;
 }

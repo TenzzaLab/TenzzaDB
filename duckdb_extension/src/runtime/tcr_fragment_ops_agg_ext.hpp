@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Zero-LibTorch GPU execution for extended aggregates (ops 12..22),
+// Zero-LibTorch GPU execution for extended aggregates,
 // mixed standard + extended aggregates, universal per-aggregate FILTER (WHERE ...),
 // GROUPING SETS / ROLLUP / CUBE + GROUPING(...) bitmask materialization, and
 // reusable multi-table GPU concatenation.
@@ -26,14 +26,16 @@ TcrDeviceTable ConcatTcrTablesOnGpu(TcrExecRuntimeState &state,
                                     const vector<LogicalType> &output_types,
                                     const vector<ColumnBinding> &output_bindings);
 
-// Executes LogicalAggregate nodes containing extended aggregate ops (12..22: ARG_MIN/ARG_MAX,
-// BOOL_AND/BOOL_OR, BIT_AND/BIT_OR/BIT_XOR, SUM/AVG(DISTINCT), scalar QUANTILE_CONT/DISC/MEDIAN),
+// Executes LogicalAggregate nodes containing extended aggregate ops,
 // mixed standard + extended aggregates with universal per-aggregate FILTER, and/or
 // GROUPING SETS / ROLLUP / CUBE / GROUPING(...).
-// Returns false if `node` is a plain single-set standard aggregate (handled by A0..A8 fast paths).
+// A plain aggregate can opt into shared integer reduction before child execution.
+// A declined aggregate leaves its supplied child untouched. Once consumed,
+// any failure propagates to the caller without evaluating the child again.
 bool TryExecuteExtendedOrGroupingSetsAggregate(TcrExecRuntimeState &state,
                                                const TcrExecNode &node,
-                                               TcrDeviceTable &out_table);
+                                               TcrDeviceTable &out_table,
+                                               TcrDeviceTable *precomputed_input_or_null = nullptr);
 
 } // namespace tqex
 } // namespace duckdb

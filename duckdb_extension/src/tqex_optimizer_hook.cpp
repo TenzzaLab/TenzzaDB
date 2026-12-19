@@ -451,9 +451,8 @@ bool ContainsIntegralConstant(const Expression &expression) {
     return found;
 }
 
-void AddPassthroughColumn(const BaseColumnIdentity &identity,
-                          TqexSemanticFilterCapture &capture) {
-    for (auto &column : capture.passthrough_columns) {
+void AddFilterColumn(const BaseColumnIdentity &identity, vector<TqexSemanticFilterColumn> &columns) {
+    for (auto &column : columns) {
         if (column.table_index == identity.table_index &&
             column.physical_column_id == identity.physical_column_id) {
             return;
@@ -463,7 +462,7 @@ void AddPassthroughColumn(const BaseColumnIdentity &identity,
     column.table_index = identity.table_index;
     column.physical_column_id = identity.physical_column_id;
     column.column_type = identity.type;
-    capture.passthrough_columns.push_back(std::move(column));
+    columns.push_back(std::move(column));
 }
 
 void RecordPassthroughColumns(const Expression &expression,
@@ -474,7 +473,7 @@ void RecordPassthroughColumns(const Expression &expression,
         if (!resolver.Resolve(expression.Cast<BoundColumnRefExpression>(), identity)) {
             capture.has_unresolved_ambiguity = true;
         } else {
-            AddPassthroughColumn(identity, capture);
+            AddFilterColumn(identity, capture.passthrough_columns);
         }
         return;
     }
@@ -836,15 +835,6 @@ bool CanonicalMarkJoinInFilter(const LogicalFilter &filter,
     return true;
 }
 
-void AddDirectFilterColumn(const BaseColumnIdentity &identity, TqexSemanticFilterCapture &capture) {
-    for (auto &c : capture.direct_filter_columns) {
-        if (c.table_index == identity.table_index && c.physical_column_id == identity.physical_column_id) return;
-    }
-    TqexSemanticFilterColumn col; col.table_index = identity.table_index;
-    col.physical_column_id = identity.physical_column_id; col.column_type = identity.type;
-    capture.direct_filter_columns.push_back(std::move(col));
-}
-
 bool TryCaptureDirectInFilter(const BoundOperatorExpression &op, const BaseColumnResolver &resolver,
                               TqexSemanticFilterCapture &capture) {
     BaseColumnIdentity identity;
@@ -852,7 +842,7 @@ bool TryCaptureDirectInFilter(const BoundOperatorExpression &op, const BaseColum
     for (idx_t index = 1; index < op.children.size(); index++) {
         if (!op.children[index]->IsFoldable()) return false;
     }
-    AddDirectFilterColumn(identity, capture);
+    AddFilterColumn(identity, capture.direct_filter_columns);
     return true;
 }
 
@@ -865,7 +855,7 @@ bool TryCaptureDirectDistinctFilter(const BoundComparisonExpression &comparison,
     BaseColumnIdentity dist_id;
     if ((comparison.right->IsFoldable() && resolver.ResolveExpression(*comparison.left, dist_id)) ||
         (comparison.left->IsFoldable() && resolver.ResolveExpression(*comparison.right, dist_id))) {
-        AddDirectFilterColumn(dist_id, capture);
+        AddFilterColumn(dist_id, capture.direct_filter_columns);
         return true;
     }
     return false;
@@ -917,22 +907,12 @@ void CaptureNestedWhitelistedFilters(
             resolver.ResolveExpression(*comparison.left, left);
         const bool right_is_column =
             resolver.ResolveExpression(*comparison.right, right);
-        if (left_is_column && right_is_column) {
-            return;
-        }
-        const Expression *constant_expression = nullptr;
-        if (left_is_column) {
-            constant_expression = comparison.right.get();
-        } else if (right_is_column) {
-            constant_expression = comparison.left.get();
-        }
-        if (constant_expression) {
+        if (left_is_column && right_is_column) return;
+        if (left_is_column || right_is_column) {
+            const Expression &other = left_is_column ? *comparison.right : *comparison.left;
             Value constant;
-            if (TryGetStrictConstant(*constant_expression, constant)) {
-                return;
-            }
-            if (TryGetFoldableConstant(context, *constant_expression,
-                                       constant)) {
+            if (TryGetStrictConstant(other, constant)) return;
+            if (TryGetFoldableConstant(context, other, constant)) {
                 CaptureExactSurvivalExpression(expression, resolver, capture);
                 return;
             }
@@ -943,14 +923,43 @@ void CaptureNestedWhitelistedFilters(
     }
 }
 
+// A column binding can survive a window or limit even though a predicate cannot
+// move across it. Only replay predicates along a proven path in the original plan.
+bool CanReplayAtScan(const LogicalOperator &op, idx_t table_index) {
+    switch (op.type) {
+    case LogicalOperatorType::LOGICAL_GET:
+        return op.Cast<LogicalGet>().table_index == table_index;
+    case LogicalOperatorType::LOGICAL_COMPARISON_JOIN: {
+        auto &join = op.Cast<LogicalComparisonJoin>();
+        if (join.join_type != JoinType::INNER || join.predicate) return false;
+        for (auto &cond : join.conditions)
+            if (cond.left->IsVolatile() || cond.right->IsVolatile() ||
+                cond.left->CanThrow() || cond.right->CanThrow()) return false;
+        break;
+    }
+    case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+        break;
+    case LogicalOperatorType::LOGICAL_FILTER:
+    case LogicalOperatorType::LOGICAL_PROJECTION:
+        for (auto &expr : op.expressions)
+            if (expr->IsVolatile() || expr->CanThrow()) return false;
+        break;
+    default:
+        return false;
+    }
+    for (auto &child : op.children)
+        if (CanReplayAtScan(*child, table_index)) return true;
+    return false;
+}
+
 void CaptureFilterExpression(ClientContext &context, const Expression &expression,
-                             const BaseColumnResolver &resolver,
+                             const BaseColumnResolver &resolver, const LogicalOperator &input,
                              TqexSemanticFilterCapture &capture) {
     if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
         expression.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
         auto &conjunction = expression.Cast<BoundConjunctionExpression>();
         for (auto &child : conjunction.children) {
-            CaptureFilterExpression(context, *child, resolver, capture);
+            CaptureFilterExpression(context, *child, resolver, input, capture);
         }
         return;
     }
@@ -984,25 +993,24 @@ void CaptureFilterExpression(ClientContext &context, const Expression &expressio
         return;
     }
     Value constant;
-    const Expression *column = nullptr;
     BaseColumnIdentity identity;
     auto comparison_type = comparison.GetExpressionType();
-    if (TryGetFoldableConstant(context, *comparison.right, constant) &&
-        resolver.ResolveExpression(*comparison.left, identity)) {
-        column = comparison.left.get();
-    } else if (TryGetFoldableConstant(context, *comparison.left, constant) &&
-               resolver.ResolveExpression(*comparison.right, identity)) {
-        column = comparison.right.get();
-        comparison_type = FlipComparisonExpression(comparison_type);
-    } else {
-        if (HasAmbiguousIntegralFilterConstant(expression, resolver)) {
-            MarkIncompleteFilterCapture(expression, resolver, capture);
+    if (!TryGetFoldableConstant(context, *comparison.right, constant) ||
+        !resolver.ResolveExpression(*comparison.left, identity)) {
+        if (!TryGetFoldableConstant(context, *comparison.left, constant) ||
+            !resolver.ResolveExpression(*comparison.right, identity)) {
+            if (HasAmbiguousIntegralFilterConstant(expression, resolver))
+                MarkIncompleteFilterCapture(expression, resolver, capture);
+            return;
         }
-        return;
+        comparison_type = FlipComparisonExpression(comparison_type);
     }
-
-    if (!column) {
-        MarkIncompleteFilterCapture(expression, resolver, capture);
+    // Match DuckDB's FilterCombiner::TryPushdownConstantFilter. Composite
+    // predicates must stay expressions when the scan cannot compare their type.
+    const auto physical = identity.type.InternalType();
+    if (!(TypeIsNumeric(physical) || physical == PhysicalType::VARCHAR || physical == PhysicalType::BOOL) ||
+        !CanReplayAtScan(input, identity.table_index)) {
+        AddFilterColumn(identity, capture.direct_filter_columns);
         return;
     }
     Value normalized;
@@ -1031,10 +1039,9 @@ TqexSemanticFilterCapture CaptureSemanticFilters(ClientContext &context,
     try {
         BaseColumnResolver resolver(plan);
         std::function<void(LogicalOperator &)> visit = [&](LogicalOperator &op) {
-            if (op.type == LogicalOperatorType::LOGICAL_FILTER) {
+            if (op.type == LogicalOperatorType::LOGICAL_FILTER && op.children.size() == 1) {
                 for (auto &expression : op.expressions) {
-                    CaptureFilterExpression(context, *expression, resolver,
-                                            capture);
+                    CaptureFilterExpression(context, *expression, resolver, *op.children[0], capture);
                 }
             }
             for (auto &child : op.children) {
@@ -1189,14 +1196,8 @@ bool VerifyIncompleteSemanticFiltersSurvive(ClientContext &context,
                                      captured_signature)) {
             return false;
         }
-        bool found = false;
-        for (auto &surviving : surviving_signatures) {
-            if (captured_signature == surviving) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
+        if (std::find(surviving_signatures.begin(), surviving_signatures.end(), captured_signature) ==
+            surviving_signatures.end()) {
             return false;
         }
     }
@@ -1263,35 +1264,27 @@ bool PromoteSemanticFilter(unique_ptr<TableFilter> &filter,
     return true;
 }
 
-void PreserveSemanticFilters(LogicalOperator &plan,
-                             const TqexSemanticFilterCapture &capture) {
-    if (capture.signatures.empty()) {
-        return;
+void PreserveSemanticFilters(LogicalOperator &op, const TqexSemanticFilterCapture &capture) {
+    if (capture.signatures.empty()) return;
+    if (op.type == LogicalOperatorType::LOGICAL_GET) {
+        auto &get = op.Cast<LogicalGet>();
+        const auto &ids = get.GetColumnIds();
+        for (auto &signature : capture.signatures) {
+            if (signature.table_index != get.table_index || !get.function.filter_pushdown) continue;
+            const ColumnIndex column(signature.physical_column_id);
+            // Rewrites may prune a column or replace the scan after capture.
+            if (std::find(ids.begin(), ids.end(), column) == ids.end() ||
+                get.GetColumnType(column) != signature.column_type ||
+                (get.function.supports_pushdown_type &&
+                 !get.function.supports_pushdown_type(signature.column_type))) continue;
+            auto entry = get.table_filters.filters.find(signature.physical_column_id);
+            if (entry != get.table_filters.filters.end() && PromoteSemanticFilter(entry->second, signature))
+                continue;
+            get.table_filters.PushFilter(column, make_uniq<ConstantFilter>(
+                signature.comparison, signature.constant.Copy()));
+        }
     }
-    std::function<void(LogicalOperator &)> visit = [&](LogicalOperator &op) {
-        if (op.type == LogicalOperatorType::LOGICAL_GET) {
-            auto &get = op.Cast<LogicalGet>();
-            for (auto &signature : capture.signatures) {
-                if (signature.table_index != get.table_index) {
-                    continue;
-                }
-                auto entry = get.table_filters.filters.find(
-                    signature.physical_column_id);
-                if (entry != get.table_filters.filters.end() &&
-                    PromoteSemanticFilter(entry->second, signature)) {
-                    continue;
-                }
-                get.table_filters.PushFilter(
-                    ColumnIndex(signature.physical_column_id),
-                    make_uniq<ConstantFilter>(signature.comparison,
-                                              signature.constant.Copy()));
-            }
-        }
-        for (auto &child : op.children) {
-            visit(*child);
-        }
-    };
-    visit(plan);
+    for (auto &child : op.children) PreserveSemanticFilters(*child, capture);
 }
 
 void MarkDerivedJoinRangeFilter(unique_ptr<TableFilter> &filter,

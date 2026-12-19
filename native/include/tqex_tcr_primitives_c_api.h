@@ -232,6 +232,17 @@ int32_t tqex_tcr_memcpy_h2d_v1(void *d_dst, const void *h_src, uint64_t bytes, i
 /* Synchronous device-to-host copy (`bytes == 0` is a no-op). */
 int32_t tqex_tcr_memcpy_d2h_v1(void *h_dst, const void *d_src, uint64_t bytes, int32_t device_id);
 
+/* Optional synchronous readback of independent byte spans. The host
+ * destinations must not overlap. No span or pointer is retained on return.
+ * Zero-byte spans require no storage. The original scalar API is unchanged. */
+typedef struct TqexTcrD2HSpan {
+    void *host_dst;
+    const void *device_src;
+    uint64_t bytes;
+} TqexTcrD2HSpan;
+
+int32_t tqex_tcr_memcpy_d2h_batch_v1(const TqexTcrD2HSpan *spans, uint32_t count, int32_t device_id);
+
 /* Synchronous device byte memset (`bytes == 0` is a no-op). */
 int32_t tqex_tcr_device_memset_v1(void *d_dst, int32_t byte_value, uint64_t bytes,
                                   int32_t device_id);
@@ -241,6 +252,29 @@ int32_t tqex_tcr_device_sync_v1(int32_t device_id);
 
 /* Reports live and peak device bytes currently allocated via tqex_tcr_device_alloc_v1. */
 int32_t tqex_tcr_device_vram_stats_v1(uint64_t *live_bytes_out, uint64_t *peak_bytes_out);
+
+/* Optional physical-column lease. The producer runs synchronously only on a
+ * miss. It must fill all rows in physical order, with LSB-first validity
+ * words, on the device's default stream. No callback is retained by the store.
+ * A successful lease must be released exactly once after all readers finish.
+ * A return value of 1 means no entry was admitted, e.g. insufficient budget.
+ * An absent producer requests lookup only. Negative codes are TqexTcrStatus.
+ */
+typedef int32_t (*TqexTcrFillBase128Fn)(void *context, void *device_values,
+                                       uint64_t *device_validity, uint8_t *has_nulls);
+typedef struct TqexTcrBase128Lease {
+    const void *values;
+    const uint64_t *valid_bits; /* NULL for all valid */
+    void *owner;
+    void (*release)(void *);
+} TqexTcrBase128Lease;
+
+int32_t tqex_tcr_acquire_base128_v1(uint64_t table_hash, uint64_t row_count,
+                                    uint32_t col_idx, uint64_t open_id, int32_t device_id,
+                                    TqexTcrFillBase128Fn fill, void *context,
+                                    TqexTcrBase128Lease *out);
+/* End an open catalog's residency. Outstanding read leases remain usable. */
+void tqex_tcr_retire_base128_v1(uint64_t open_id);
 
 /* Generates concatenated uint32 row-ID spans directly on GPU from host span arrays. */
 int32_t tqex_tcr_fill_spans_u32_v1(const uint32_t *h_starts, const uint32_t *h_out_offs,

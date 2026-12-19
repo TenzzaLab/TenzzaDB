@@ -6,7 +6,7 @@
 //   - Variant A8 (A8_UNORDERED_LIMIT): 2-Path Exact Unordered LIMIT (Early Stop + Exact Probe)
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe, zero spin-locks).
 
-#include "kernels/grouped_agg/grouped_agg_internal.hpp"
+#include "kernels/grouped_agg/grouped_agg_partition_distinct.hpp"
 
 namespace tqex_gagg {
 
@@ -69,16 +69,8 @@ struct A7GroupOrderLess {
         case TQEX_GAGG_OP_VAR_POP:
         case TQEX_GAGG_OP_STDDEV_SAMP:
         case TQEX_GAGG_OP_STDDEV_POP: {
-            const uint64_t cnt = p.u64_b[g];
-            double m2 = 0.0;
-            if (cnt >= 2ULL) {
-                const double raw_m2 = p.f64_b[g];
-                const double corr = p.f64_c[g];
-                m2 = IsFiniteF64(raw_m2) && IsFiniteF64(corr)
-                         ? (raw_m2 - (corr * corr) / static_cast<double>(cnt))
-                         : raw_m2;
-            }
-            return FinalizeVarianceOp(ad.agg_op, cnt, m2, val_out);
+            const auto st = FinishTwoPassVariance(p.u64_b[g], p.f64_a[g], p.f64_b[g], p.f64_c[g]);
+            return FinalizeVarianceOp(ad.agg_op, st.count, st.m2, val_out);
         }
         default:
             return false;
@@ -261,7 +253,7 @@ __global__ void DistinctBitsetPopcountKernel(const uint32_t *d_bitset, uint64_t 
 // converged warp-level deduplication + 2-entry thread cache + 2048-slot (16 KiB) persistent
 // read-only SMEM pre-filter (zero barriers after warmup; d_ctrl[0] = overflow, d_ctrl[1] = sentinel).
 template <bool kDirectU64>
-__launch_bounds__(256, 6)
+__launch_bounds__(kBlockThreads, tqex_workspace::DistinctBlockHint(kBlockThreads, 6))
 __global__ void DistinctInline64SingleGroupKernel(GaggAggDesc ad, const uint64_t *global_filter,
                                                   const uint32_t *d_row_ids_or_null,
                                                   const uint32_t *d_row_gids_or_null,
@@ -569,7 +561,7 @@ __global__ void MaterializeInlineKeyGidsKernel(InlineKeyGidLookup lk,
 // streaming input loads (__ldcs) + 2-entry thread cache + converged warp-level (gid, val) dedup +
 // 1024-slot (15.4 KiB SMEM) duplicate-biased persistent read-only SMEM cache + SMEM count combiner.
 template <bool kDirectU64, bool kPartitioned = false, bool kInlineKeyGid = false>
-__launch_bounds__(256, kDirectU64 ? 6 : 5)
+__launch_bounds__(kBlockThreads, tqex_workspace::DistinctBlockHint(kBlockThreads, kDirectU64 ? 6 : 5))
 __global__ void DistinctDirectFixed64HashKernel(GaggAggDesc ad, const uint64_t *global_filter,
                                                 const uint32_t *d_row_ids_or_null,
                                                 const uint32_t *d_row_gids_or_null,
@@ -7479,10 +7471,12 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         }
     }
 
-    // Fast 1-pass GPU open-addressing hash-set distinct counter for ungrouped or grouped
-    // (num_groups <= 65536, num_rows >= 65536, non-I128): avoids 800 MiB row/gid compaction
-    // and O(N log N) RadixSort / string MergeSort; overflows cleanly to exact Tier 2/3 fallback.
-    if (hint != TQEX_GAGG_DISTINCT_SORT_DEDUP && num_groups <= 65536ULL &&
+    // High-cardinality groups get full 32-bit group IDs. Avoid repeatedly
+    // growing the small-group table if few rows can share a group.
+    const bool many_groups = num_groups > 65536ULL ||
+        (num_groups > kAggCombMaxGroups && num_groups * kBlockThreads >= num_rows &&
+         hint == TQEX_GAGG_DISTINCT_AUTO && IsFixed64EncodableDType(agg.val_col.dtype));
+    if (hint != TQEX_GAGG_DISTINCT_SORT_DEDUP && !many_groups &&
         num_rows >= 65536ULL && num_rows < 0xFFFFFFFFULL &&
         agg.val_col.dtype != TQEX_TCR_I128 &&
         agg.val_transform == TQEX_GAGG_VAL_IDENTITY) {
@@ -7683,7 +7677,12 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         }
     }
 
-    // Compact strictly passing, non-NULL rows for Tier 2 (GROUP_HASH) or Tier 3 (SORT_DEDUP).
+    if (many_groups || num_rows > 2000000ULL) {
+        bool done;
+        const int32_t rc = TryPartitionedDistinct(stream, h_meta, agg, d_global_filter, d_row_ids_or_null,
+                                                   d_row_gids, num_rows, num_groups, d_distinct_counts_out, tracker, done);
+        if (rc != TQEX_GAGG_OK || done) return rc;
+    }
     DeviceBuf d_val_rows;
     DeviceBuf d_val_gids;
     DeviceBuf d_val_cnt;
@@ -7758,15 +7757,10 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
     const uint32_t vgrid = std::max<uint32_t>(1u, GridBlocksFor(vn));
 
     if (!IsRowIdMinMaxCol(agg.val_col)) {
-        // 2-pass stable RadixSortPairs: Pass 1 by canonical_val, Pass 2 by group_id.
-        DeviceBuf d_ord_in;
-        DeviceBuf d_ord_out;
-        DeviceBuf d_idx_in;
-        DeviceBuf d_idx_mid;
-        DeviceBuf d_gid_mid;
-        DeviceBuf d_gid_out;
-        size_t t1 = 0u;
-        size_t t2 = 0u;
+        // Same stream: pass 2 reuses dead key storage for group IDs, and the
+        // first index input for the final permutation. Each sort has disjoint buffers.
+        DeviceBuf d_ord_in, d_ord_out, d_idx_mid;
+        size_t t1 = 0u, t2 = 0u;
         if (HipFail(tqex_tcr_prim::RadixSortPairs(
                 nullptr, t1, static_cast<const uint64_t *>(nullptr),
                 static_cast<uint64_t *>(nullptr), static_cast<const uint32_t *>(nullptr),
@@ -7780,27 +7774,24 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         DeviceBuf d_tmp;
         if (!d_ord_in.Alloc(vn * sizeof(uint64_t), &tracker) ||
             !d_ord_out.Alloc(vn * sizeof(uint64_t), &tracker) ||
-            !d_idx_in.Alloc(vn * sizeof(uint32_t), &tracker) ||
             !d_idx_mid.Alloc(vn * sizeof(uint32_t), &tracker) ||
-            !d_gid_mid.Alloc(vn * sizeof(uint32_t), &tracker) ||
-            !d_gid_out.Alloc(vn * sizeof(uint32_t), &tracker) ||
             !d_tmp.Alloc(std::max<size_t>(kScratchAlign, std::max(t1, t2)), &tracker)) {
             return TQEX_GAGG_ERR_DEVICE_ALLOC;
         }
         DistinctExtractOrdKeysKernel<<<vgrid, kBlockThreads, 0, stream>>>(
             agg.val_col, d_val_rows.As<uint32_t>(), vn, d_ord_in.As<uint64_t>(),
-            d_idx_in.As<uint32_t>());
+            d_sorted_idx.As<uint32_t>());
         size_t st1 = d_tmp.bytes;
         if (HipFail(tqex_tcr_prim::RadixSortPairs(
                 d_tmp.ptr, st1, d_ord_in.As<uint64_t>(), d_ord_out.As<uint64_t>(),
-                d_idx_in.As<uint32_t>(), d_idx_mid.As<uint32_t>(), vn, false, stream))) {
+                d_sorted_idx.As<uint32_t>(), d_idx_mid.As<uint32_t>(), vn, false, stream))) {
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
         GatherU32Kernel<<<vgrid, kBlockThreads, 0, stream>>>(
-            d_val_gids.As<uint32_t>(), d_idx_mid.As<uint32_t>(), vn, d_gid_mid.As<uint32_t>());
+            d_val_gids.As<uint32_t>(), d_idx_mid.As<uint32_t>(), vn, d_ord_in.As<uint32_t>());
         size_t st2 = d_tmp.bytes;
         if (HipFail(tqex_tcr_prim::RadixSortPairs(
-                d_tmp.ptr, st2, d_gid_mid.As<uint32_t>(), d_gid_out.As<uint32_t>(),
+                d_tmp.ptr, st2, d_ord_in.As<uint32_t>(), d_ord_out.As<uint32_t>(),
                 d_idx_mid.As<uint32_t>(), d_sorted_idx.As<uint32_t>(), vn, false, stream))) {
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }

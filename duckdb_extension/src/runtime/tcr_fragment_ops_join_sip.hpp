@@ -11,6 +11,7 @@
 #include "runtime/tcr_column_bridge.hpp"
 #include "runtime/tcr_expr_eval.hpp"
 #include "runtime/tcr_fragment_executor.hpp"
+#include "tqex_hash_join_v2_c_api.h"
 
 #include <cstdint>
 
@@ -36,11 +37,25 @@ struct LateProbePayloadOverride {
           rhs_compacted_rows(0ULL) {}
 };
 
+// Report only a variant returned by a successful native dispatch.
+void RecordExecutedJoinVariant(TcrExecRuntimeState &state, int32_t executed_variant);
+
+// Core joins can pin an entire resident fixed column and widen only when its
+// physical width requires it. Subsets and other devices need a local flat key.
+inline bool JoinNeedsFlatKey(const TcrDeviceColumn &column, int32_t device, bool specialized) {
+    if (!column.IsStoreRef()) return false;
+    if (specialized || device != 0) return true;
+    return column.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF &&
+           (column.dtype == TQEX_TCR_I128 ||
+            (column.ref_table_rows && column.ref_table_rows != column.row_count));
+}
+
 // Core GPU join executor over pre-evaluated LHS/RHS tables (defined in tcr_fragment_ops_b.cpp).
 TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode &node,
                                    const TcrDeviceTable &lhs_table,
                                    const TcrDeviceTable &rhs_table,
-                                   const LateProbePayloadOverride *late_override = nullptr);
+                                   const LateProbePayloadOverride *late_override = nullptr,
+                                   const TqexJoinBloomFilterHandle *sip_bloom = nullptr);
 
 // F5: Build-side Bloom + Min/Max SIP Pushdown for INNER / SEMI / RIGHT_SEMI equi-joins.
 // Evaluates build side first, short-circuits on 0 non-null equi-keys, prunes `.tzdb` probe RGs

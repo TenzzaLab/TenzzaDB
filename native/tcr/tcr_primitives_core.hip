@@ -6,6 +6,7 @@
 
 #include "include/tqex_tcr_primitives_c_api.h"
 #include "runtime/scratch_arena_pool.hpp"
+#include "runtime/tcr_workspace_policy.hpp"
 #include "runtime/tcr_prim_compat.hpp"
 #include "src/tqex_gpu_column_store_internal.hpp"
 #include "tcr/tcr_table.hpp"
@@ -2229,8 +2230,8 @@ extern "C" int32_t tqex_tcr_gather_v1(const TqexTcrColumnView *src, const int32_
         return TQEX_TCR_ERR_INVALID_ARG;
     }
     const auto dtype = static_cast<TqexTcrDType>(src->dtype);
-    if (dtype != TQEX_TCR_VARCHAR &&
-        (tqex_tcr::TcrDTypeByteWidth(dtype) == 0u || dtype == TQEX_TCR_I128)) {
+    if ((dtype != TQEX_TCR_VARCHAR && tqex_tcr::TcrDTypeByteWidth(dtype) == 0u) ||
+        (src_is_store_ref && dtype == TQEX_TCR_I128)) {
         return TQEX_TCR_ERR_UNSUPPORTED_DTYPE;
     }
     const int32_t dev_rc = ValidateDevice(device_id);
@@ -2287,12 +2288,12 @@ extern "C" int32_t tqex_tcr_gather_v1(const TqexTcrColumnView *src, const int32_
 
     if (!d_indices) return TQEX_TCR_ERR_INVALID_ARG;
     if (src->row_count == 0u && allow_null_sentinel == 0u) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
-
     switch (dtype) {
     case TQEX_TCR_I8: return DispatchGatherFixed<int8_t>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
     case TQEX_TCR_I16: return DispatchGatherFixed<int16_t>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
     case TQEX_TCR_I32: return DispatchGatherFixed<int32_t>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
     case TQEX_TCR_I64: return DispatchGatherFixed<int64_t>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
+    case TQEX_TCR_I128: return DispatchGatherFixed<TqexTcrI128>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
     case TQEX_TCR_U8:
     case TQEX_TCR_BOOL: return DispatchGatherFixed<uint8_t>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
     case TQEX_TCR_U16: return DispatchGatherFixed<uint16_t>(src, d_indices, out_count, allow_null_sentinel, dst_out, device_id);
@@ -2445,15 +2446,9 @@ extern "C" int32_t tqex_tcr_merge_sort_v1(const TqexTcrColumnView *keys_in,
 
 namespace {
 
-constexpr uint64_t kTcrArenaAlignBytes = 256ULL;
+constexpr uint64_t kTcrArenaAlignBytes = tqex_workspace::alignment;
 constexpr uint64_t kTcrPoolMinBlockBytes = 4096ULL;
-constexpr uint64_t kTcrPoolSmallGpuMaxBlockBytes = 512ULL << 20;         // 512 MiB max super-slab (<= 32 GiB GPU)
-constexpr uint64_t kTcrPoolLargeGpuMaxBlockBytes = 2048ULL << 20;        // 2.0 GiB max super-slab (>= 40 GiB GPU)
-constexpr uint64_t kTcrPoolSmallGpuMaxCacheBytes = 1024ULL << 20;        // 1024 MiB coalescing arena (2x 512 MiB, <= 32 GiB GPU)
-constexpr uint64_t kTcrPoolLargeGpuMaxCacheBytes = 8192ULL << 20;        // 8.0 GiB coalescing arena (>= 40 GiB GPU)
-constexpr uint64_t kTcrPoolHeadroomCheckMinBytes = 64ULL << 20;          // 64 MiB proactive headroom threshold
-constexpr uint64_t kTcrPoolSmallGpuHeadroomReserveBytes = 384ULL << 20;  // 384 MiB safety margin (<= 32 GiB GPU)
-constexpr uint64_t kTcrPoolLargeGpuHeadroomReserveBytes = 512ULL << 20;  // 512 MiB safety margin (>= 40 GiB GPU)
+constexpr uint64_t kTcrPoolHeadroomCheckMinBytes = 64ULL << 20;
 
 struct TcrArenaExtent {
     uint64_t off = 0ULL;
@@ -2495,6 +2490,31 @@ struct TcrDeviceAllocTracker {
     uint64_t live_alloc_bytes = 0ULL;
     uint64_t peak_bytes = 0ULL;
     uint64_t total_slab_bytes = 0ULL;
+    uint64_t pending_slab_bytes = 0ULL;
+};
+
+// Reserve pool capacity under the same mutex as the cache lookup. The driver
+// allocation and any eviction callbacks always execute with the mutex released.
+struct SlabReservation {
+    TcrDeviceAllocTracker &tracker;
+    uint64_t bytes = 0u;
+    explicit SlabReservation(TcrDeviceAllocTracker &t) : tracker(t) {}
+    SlabReservation(const SlabReservation &) = delete;
+    SlabReservation &operator=(const SlabReservation &) = delete;
+    void ReserveLocked(uint64_t n) {
+        bytes = n;
+        tracker.pending_slab_bytes += n;
+    }
+    void ReleaseLocked() {
+        tracker.pending_slab_bytes -= bytes;
+        bytes = 0u;
+    }
+    ~SlabReservation() {
+        if (bytes) {
+            std::lock_guard<std::mutex> lk(tracker.mu);
+            ReleaseLocked();
+        }
+    }
 };
 
 // Immortal singleton avoids hipFree during static destruction after GPU runtime teardown.
@@ -2557,22 +2577,13 @@ TcrPoolConfig GetTcrPoolConfig(int32_t device_id) {
         return cfg;
     }
 
-    const uint64_t total_b = CachedDeviceTotalVramBytes(device_id);
-    const bool large_gpu = (total_b >= (40ULL << 30));
-    uint64_t cap = large_gpu ? kTcrPoolLargeGpuMaxCacheBytes : kTcrPoolSmallGpuMaxCacheBytes;
-    uint64_t max_blk = large_gpu ? kTcrPoolLargeGpuMaxBlockBytes : kTcrPoolSmallGpuMaxBlockBytes;
-
     const uint64_t env_mb = ParseEnvU64OrZero("TQEX_TCR_POOL_MAX_MB");
-    if (env_mb > 0ULL) {
-        cap = (env_mb > (std::numeric_limits<uint64_t>::max() >> 20u))
-                  ? std::numeric_limits<uint64_t>::max()
-                  : (env_mb << 20u);
-    }
-    if (cfg.vram_limit_bytes > 0ULL) {
-        cap = std::min<uint64_t>(cap, cfg.vram_limit_bytes / 4ULL);
-    }
-    cfg.max_cache_bytes = cap;
-    cfg.max_block_bytes = std::min<uint64_t>(max_blk, cap);
+    const uint64_t max = std::numeric_limits<uint64_t>::max();
+    const auto limits = tqex_workspace::DeviceLimits(
+        CachedDeviceTotalVramBytes(device_id), env_mb > (max >> 20u) ? max : env_mb << 20u,
+        cfg.vram_limit_bytes);
+    cfg.max_cache_bytes = limits.cache;
+    cfg.max_block_bytes = limits.block;
     return cfg;
 }
 
@@ -2580,29 +2591,6 @@ uint64_t AlignArenaBytes(uint64_t req) {
     if (req == 0ULL) return 0ULL;
     if (req > std::numeric_limits<uint64_t>::max() - (kTcrArenaAlignBytes - 1ULL)) return req;
     return (req + kTcrArenaAlignBytes - 1ULL) & ~(kTcrArenaAlignBytes - 1ULL);
-}
-
-uint64_t ChooseArenaSlabBytes(uint64_t need_bytes, uint64_t max_slab_bytes,
-                              uint64_t max_cache_bytes) {
-    if (max_cache_bytes < kTcrPoolMinBlockBytes || max_slab_bytes < kTcrPoolMinBlockBytes ||
-        need_bytes > max_slab_bytes || need_bytes > max_cache_bytes) {
-        return 0ULL;
-    }
-    uint64_t sz = 16ULL << 20;
-    if (need_bytes > (512ULL << 20)) {
-        constexpr uint64_t kStep = 256ULL << 20;
-        sz = ((need_bytes + kStep - 1ULL) / kStep) * kStep;
-    } else if (need_bytes >= (90ULL << 20)) {
-        sz = 512ULL << 20;
-    } else if (need_bytes >= (24ULL << 20)) {
-        sz = 128ULL << 20;
-    } else if (need_bytes >= (4ULL << 20)) {
-        sz = 32ULL << 20;
-    }
-    const uint64_t cap = std::min<uint64_t>(max_slab_bytes, max_cache_bytes);
-    if (sz > cap) sz = cap;
-    if (sz < need_bytes) sz = need_bytes;
-    return sz;
 }
 
 void *ArenaAllocLocked(TcrDeviceAllocTracker &tr, int32_t device_id, uint64_t req_bytes,
@@ -2886,7 +2874,7 @@ void ReleasePinnedStageSlot(int idx, bool has_pending_event) {
 #else
 #define TQEX_TCR_INTERNAL_EXPORT
 #endif
-
+#include "tcr/tcr_flat_base128.hpp"
 extern "C" TQEX_TCR_INTERNAL_EXPORT void tqex_tcr_pool_trim_v1(size_t keep_bytes) {
     auto &tr = DeviceAllocTracker();
     std::vector<std::pair<int32_t, void *>> to_free;
@@ -2944,29 +2932,29 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
         return TQEX_TCR_ERR_INVALID_ARG;
     }
 
-    uint64_t slab_sz =
-        use_pool ? ChooseArenaSlabBytes(need_bytes, cfg.max_block_bytes, cfg.max_cache_bytes) : 0ULL;
-    // Before allocating a new super-slab, evict idle slabs if adding slab_sz would exceed cap.
-    if (slab_sz > 0ULL) {
+    using namespace tqex_workspace;
+    SlabReservation reservation(tr);
+    uint64_t slab_sz = 0;
+    if (use_pool) {
+        const uint64_t target = SlabTarget(need_bytes, cfg.max_block_bytes);
         std::vector<std::pair<int32_t, void *>> to_free;
         {
             std::lock_guard<std::mutex> lk(tr.mu);
-            if (tr.total_slab_bytes + slab_sz > cfg.max_cache_bytes) {
-                const uint64_t deficit = tr.total_slab_bytes + slab_sz - cfg.max_cache_bytes;
-                const uint64_t freed_dev = EvictIdleSlabsLocked(tr, device_id, deficit, to_free);
-                if (freed_dev < deficit) {
-                    (void)EvictIdleSlabsLocked(tr, -1, deficit - freed_dev, to_free);
-                }
+            if (auto *hit = ArenaAllocLocked(tr, device_id, bytes, need_bytes)) {
+                *d_ptr_out = hit;
+                return TQEX_TCR_OK;
             }
-            if (tr.total_slab_bytes + slab_sz > cfg.max_cache_bytes) {
-                if (cfg.max_cache_bytes >= tr.total_slab_bytes + need_bytes) {
-                    slab_sz = (cfg.max_cache_bytes - tr.total_slab_bytes) &
-                              ~(kTcrArenaAlignBytes - 1ULL);
-                    if (slab_sz < need_bytes) slab_sz = 0ULL;
-                } else {
-                    slab_sz = 0ULL;
-                }
+            const auto room = [&]() {
+                return Available(Available(cfg.max_cache_bytes, tr.total_slab_bytes), tr.pending_slab_bytes);
+            };
+            const uint64_t available = room();
+            if (need_bytes > available && tr.pending_slab_bytes < cfg.max_cache_bytes) {
+                const uint64_t deficit = need_bytes - available;
+                const uint64_t freed = EvictIdleSlabsLocked(tr, device_id, deficit, to_free);
+                if (freed < deficit) EvictIdleSlabsLocked(tr, -1, deficit - freed, to_free);
             }
+            slab_sz = Fit(need_bytes, target, room());
+            reservation.ReserveLocked(slab_sz);
         }
         FreeDevicePtrList(to_free);
     }
@@ -2978,15 +2966,12 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
     if (alloc_bytes >= kTcrPoolHeadroomCheckMinBytes) {
         size_t free_b = 0u, total_b = 0u;
         if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0u) {
-            const uint64_t total_u64 = static_cast<uint64_t>(total_b);
-            const uint64_t raw_reserve = (total_u64 < (40ULL << 30))
-                                             ? kTcrPoolSmallGpuHeadroomReserveBytes
-                                             : kTcrPoolLargeGpuHeadroomReserveBytes;
-            const uint64_t reserve = std::min<uint64_t>(raw_reserve, total_u64 / 4ULL);
-            const uint64_t need =
-                (alloc_bytes <= std::numeric_limits<uint64_t>::max() - reserve)
-                    ? (alloc_bytes + reserve)
-                    : alloc_bytes;
+            const uint64_t reserve = DeviceLimits(total_b, 0u, 0u).reserve;
+            if (slab_sz > need_bytes && free_b < WithMargin(alloc_bytes, reserve)) {
+                slab_sz = need_bytes;
+                alloc_bytes = need_bytes;
+            }
+            const uint64_t need = WithMargin(alloc_bytes, reserve);
             if (static_cast<uint64_t>(free_b) < need) {
                 if (device_id == 0) {
                     tqex_gpu_store_internal::DrainNonTcrIdleScratchPools();
@@ -3031,6 +3016,11 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
 
     void *ptr = nullptr;
     bool ok = (!HipFail(hipMalloc(&ptr, static_cast<size_t>(alloc_bytes))) && ptr != nullptr);
+    if (!ok && slab_sz > bytes) {
+        slab_sz = 0;
+        alloc_bytes = bytes;
+        ok = !HipFail(hipMalloc(&ptr, static_cast<size_t>(bytes))) && ptr != nullptr;
+    }
     if (!ok) {
         if (device_id == 0) {
             tqex_gpu_store_internal::DrainNonTcrIdleScratchPools();
@@ -3060,11 +3050,6 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
         (void)hipGetLastError();
         (void)ValidateDeviceFast(device_id, /*ensure_current=*/true);
         ok = (!HipFail(hipMalloc(&ptr, static_cast<size_t>(alloc_bytes))) && ptr != nullptr);
-        if (!ok && slab_sz > bytes) {
-            slab_sz = 0ULL;
-            alloc_bytes = bytes;
-            ok = (!HipFail(hipMalloc(&ptr, static_cast<size_t>(alloc_bytes))) && ptr != nullptr);
-        }
     }
     if (!ok) {
         std::lock_guard<std::mutex> lk(tr.mu);
@@ -3073,6 +3058,7 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
     }
     {
         std::lock_guard<std::mutex> lk(tr.mu);
+        reservation.ReleaseLocked();
         if (slab_sz > 0ULL) {
             TcrArenaSlab slab{};
             slab.id = ++tr.next_slab_id;
@@ -3213,7 +3199,7 @@ extern "C" int32_t tqex_tcr_memcpy_d2h_v1(void *h_dst, const void *d_src, uint64
     }
     return TQEX_TCR_OK;
 }
-
+#include "tcr/tcr_readback_batch.hpp"
 extern "C" int32_t tqex_tcr_device_memset_v1(void *d_dst, int32_t byte_value, uint64_t bytes,
                                              int32_t device_id) {
     using namespace tqex_tcr_core;

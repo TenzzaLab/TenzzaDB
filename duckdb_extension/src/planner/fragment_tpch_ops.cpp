@@ -3,6 +3,7 @@
 // materialized CTEs, comparison/arbitrary/cross joins, in-memory column data scans,
 // window frame classification, and bag/distinct set operations). Strict -std=c++11.
 #include "planner/fragment_tpch_ops.hpp"
+#include "planner/tcr_type.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -35,6 +36,33 @@ namespace duckdb {
 namespace tqex {
 
 namespace {
+
+enum class JoinKeyShape { EQUI_ONLY, EQUI_REQUIRED, ANY };
+
+struct JoinVariantInfo {
+    TqexJoinVariant variant;
+    const char *id;
+    const char *family;
+    JoinKeyShape keys;
+};
+
+// Registration, force parsing, eligibility and runtime telemetry share the
+// same identities. AUTO and unrecognized values do not name executed kernels.
+constexpr JoinVariantInfo kJoinVariants[] = {
+    {TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST, "join.j1_smem_broadcast", "hash_join_smem_broadcast", JoinKeyShape::EQUI_ONLY},
+    {TQEX_JOIN_VARIANT_J2_CHAINED_PROBE, "join.j2_chained_probe", "hash_join_chained_probe", JoinKeyShape::EQUI_ONLY},
+    {TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED, "join.j3_radix_partitioned", "hash_join_radix_partitioned", JoinKeyShape::EQUI_ONLY},
+    {TQEX_JOIN_VARIANT_J4_SEMI_BLOOM, "join.j4_semi_bloom", "hash_join_semi_bloom", JoinKeyShape::EQUI_REQUIRED},
+    {TQEX_JOIN_VARIANT_J5_RANGE_NLJ, "join.j5_range_nlj", "hash_join_range_nlj", JoinKeyShape::ANY},
+    {TQEX_JOIN_VARIANT_J6_SKEW_COOP, "join.j6_skew_coop", "hash_join_skew_coop", JoinKeyShape::EQUI_REQUIRED}
+};
+
+const JoinVariantInfo *FindJoinVariant(int32_t hint) {
+    for (const auto &entry : kJoinVariants) {
+        if (static_cast<int32_t>(entry.variant) == hint) return &entry;
+    }
+    return nullptr;
+}
 
 bool ExtractColumnIndexFromExpr(const Expression &expr, uint32_t &out_col_idx) {
     if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
@@ -164,22 +192,20 @@ uint64_t ReadEstimatedCardinality(const LogicalOperator *op) {
     return static_cast<uint64_t>(op->estimated_cardinality);
 }
 
-TqexJoinVariant RecommendEquiJoinVariant(TqexJoinKind join_kind,
-                                         uint64_t build_cardinality,
-                                         uint64_t probe_cardinality) {
-    if (join_kind == TQEX_JOIN_SEMI || join_kind == TQEX_JOIN_ANTI ||
-        join_kind == TQEX_JOIN_MARK) {
+TqexJoinVariant RecommendEquiJoinVariant(TqexJoinKind join_kind, uint64_t build_cardinality,
+                                         size_t num_conditions, bool has_non_equi) {
+    if (num_conditions <= TQEX_HASH_JOIN_MAX_KEYS &&
+        (join_kind == TQEX_JOIN_SEMI || join_kind == TQEX_JOIN_ANTI || join_kind == TQEX_JOIN_MARK)) {
         return TQEX_JOIN_VARIANT_J4_SEMI_BLOOM;
     }
-    if (build_cardinality > 0 && build_cardinality <= 65536ULL) {
+    if (has_non_equi && num_conditions <= TQEX_HASH_JOIN_MAX_KEYS) return TQEX_JOIN_VARIANT_J6_SKEW_COOP;
+    // Mirror the default core dispatch. The native side rechecks actual rows
+    // after filtering and may choose partitioning under memory pressure.
+    if (build_cardinality > 0 && build_cardinality <= 4096ULL) {
         return TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST;
     }
-    if (build_cardinality > 1048576ULL) {
+    if (build_cardinality > 2000000ULL) {
         return TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED;
-    }
-    if (build_cardinality > 65536ULL &&
-        probe_cardinality >= build_cardinality * 1000ULL) {
-        return TQEX_JOIN_VARIANT_J6_SKEW_COOP;
     }
     return TQEX_JOIN_VARIANT_J2_CHAINED_PROBE;
 }
@@ -329,15 +355,15 @@ bool TryMapDuckDbJoinType(JoinType join_type, TqexJoinKind &out_kind,
 }
 
 bool TryMapDuckDbComparisonToJoinRangeOp(ExpressionType cmp, TqexJoinRangeOp &out_op,
-                                         bool &out_is_not_distinct) {
-    out_is_not_distinct = false;
+                                         bool &out_null_safe) {
+    // The ABI's is_not_distinct_from bit controls two-valued NULL semantics
+    // for both EQ (IS NOT DISTINCT FROM) and NEQ (IS DISTINCT FROM).
+    out_null_safe = cmp == ExpressionType::COMPARE_NOT_DISTINCT_FROM ||
+                    cmp == ExpressionType::COMPARE_DISTINCT_FROM;
     switch (cmp) {
     case ExpressionType::COMPARE_EQUAL:
-        out_op = TQEX_JOIN_CMP_EQ;
-        return true;
     case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
         out_op = TQEX_JOIN_CMP_EQ;
-        out_is_not_distinct = true;
         return true;
     case ExpressionType::COMPARE_LESSTHAN:
         out_op = TQEX_JOIN_CMP_LT;
@@ -361,22 +387,69 @@ bool TryMapDuckDbComparisonToJoinRangeOp(ExpressionType cmp, TqexJoinRangeOp &ou
 }
 
 const char *JoinVariantToRegistryId(TqexJoinVariant variant) {
-    switch (variant) {
-    case TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST:
-        return "join.j1_smem_broadcast";
-    case TQEX_JOIN_VARIANT_J2_CHAINED_PROBE:
-        return "join.j2_chained_probe";
-    case TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED:
-        return "join.j3_radix_partitioned";
-    case TQEX_JOIN_VARIANT_J4_SEMI_BLOOM:
-        return "join.j4_semi_bloom";
-    case TQEX_JOIN_VARIANT_J5_RANGE_NLJ:
-        return "join.j5_range_nlj";
-    case TQEX_JOIN_VARIANT_J6_SKEW_COOP:
-        return "join.j6_skew_coop";
-    default:
-        return "join.j2_chained_probe";
+    const auto *entry = FindJoinVariant(variant);
+    return entry ? entry->id : "";
+}
+
+const char *JoinVariantToFamily(TqexJoinVariant variant) {
+    const auto *entry = FindJoinVariant(variant);
+    return entry ? entry->family : "";
+}
+
+bool TryParseForcedJoinVariant(const std::string &forced, int32_t &out_hint) {
+    for (const auto &entry : kJoinVariants) {
+        if (forced == entry.id) {
+            out_hint = entry.variant;
+            return true;
+        }
     }
+    out_hint = TQEX_JOIN_VARIANT_AUTO;
+    return false;
+}
+
+bool JoinVariantSupportsKeys(int32_t hint, bool has_equi, bool has_non_equi, size_t num_conditions) {
+    const auto *entry = FindJoinVariant(hint);
+    if (!entry || num_conditions > UINT32_MAX) return false;
+    // Wider bundles use a dynamic hash prefix with key-level comparisons on
+    // matching candidates. The specialized kernels retain their fixed capacity.
+    if (num_conditions > TQEX_HASH_JOIN_MAX_KEYS) return has_equi && entry->keys == JoinKeyShape::EQUI_ONLY;
+    switch (entry->keys) {
+    case JoinKeyShape::EQUI_ONLY: return has_equi && !has_non_equi;
+    case JoinKeyShape::EQUI_REQUIRED: return has_equi;
+    case JoinKeyShape::ANY: return true;
+    }
+    return false;
+}
+
+bool IsCoreJoinVariant(int32_t hint) {
+    const auto *entry = FindJoinVariant(hint);
+    return entry && entry->keys == JoinKeyShape::EQUI_ONLY;
+}
+
+bool SupportsJoinKeyLayout(TqexJoinKind kind, size_t count, bool has_equi, bool has_residual,
+                           bool ordinary_equality) {
+    // Dynamic core MARK has a global build-NULL flag. Correlated comparisons
+    // need the spec path to test NULL candidates in the appropriate group.
+    if (count <= TQEX_HASH_JOIN_MAX_KEYS) return true;
+    return count <= UINT32_MAX && has_equi && !has_residual &&
+           (kind != TQEX_JOIN_MARK || ordinary_equality);
+}
+
+bool SupportsJoinConditions(const LogicalComparisonJoin &join) {
+    TqexJoinKind kind = TQEX_JOIN_INNER;
+    bool flipped = false;
+    if (!TryMapDuckDbJoinType(join.join_type, kind, flipped)) return false;
+    bool has_equi = false, ordinary_equality = true;
+    for (const auto &condition : join.conditions) {
+        TqexJoinRangeOp op = TQEX_JOIN_CMP_EQ;
+        bool null_safe = false;
+        if (!condition.left || !condition.right ||
+            !TryMapDuckDbComparisonToJoinRangeOp(condition.comparison, op, null_safe)) return false;
+        has_equi |= op == TQEX_JOIN_CMP_EQ;
+        ordinary_equality &= op == TQEX_JOIN_CMP_EQ && !null_safe;
+    }
+    return SupportsJoinKeyLayout(kind, join.conditions.size(), has_equi, join.predicate != nullptr,
+                                 ordinary_equality);
 }
 
 const char *SetOpKindToName(TqexTcrSetOpKind kind) {
@@ -659,11 +732,32 @@ bool TryMapWindowFunctionKind(const BoundWindowExpression &expr,
     case ExpressionType::WINDOW_RANK_DENSE:
         out_func = TQEX_WIN_DENSE_RANK;
         return true;
-    case ExpressionType::WINDOW_LAG:
-        out_func = TQEX_WIN_LAG;
+    case ExpressionType::WINDOW_PERCENT_RANK:
+        out_func = TQEX_WIN_PERCENT_RANK;
         return true;
+    case ExpressionType::WINDOW_CUME_DIST:
+        out_func = TQEX_WIN_CUME_DIST;
+        return true;
+    case ExpressionType::WINDOW_NTILE:
+    case ExpressionType::WINDOW_NTH_VALUE: {
+        const bool tile = expr.type == ExpressionType::WINDOW_NTILE;
+        const size_t nargs = tile ? 1u : 2u;
+        if (expr.children.size() != nargs || !expr.children.back() ||
+            expr.children.back()->return_type.id() != LogicalTypeId::BIGINT) {
+            fail_reason_out = "NTILE and NTH_VALUE require a BIGINT position argument";
+            return false;
+        }
+        out_func = tile ? TQEX_WIN_NTILE : TQEX_WIN_NTH_ROW_ID;
+        return true;
+    }
+    case ExpressionType::WINDOW_LAG:
     case ExpressionType::WINDOW_LEAD:
-        out_func = TQEX_WIN_LEAD;
+        if (expr.offset_expr && expr.offset_expr->return_type.id() != LogicalTypeId::SQLNULL &&
+            !expr.offset_expr->return_type.IsIntegral()) {
+            fail_reason_out = "LAG/LEAD offset must bind to an integral value";
+            return false;
+        }
+        out_func = expr.type == ExpressionType::WINDOW_LAG ? TQEX_WIN_LAG : TQEX_WIN_LEAD;
         return true;
     case ExpressionType::WINDOW_FIRST_VALUE:
         out_func = TQEX_WIN_FIRST_VALUE;
@@ -684,6 +778,22 @@ bool TryMapWindowFunctionKind(const BoundWindowExpression &expr,
         if (name == "count") {
             out_func = TQEX_WIN_COUNT;
             return true;
+        }
+        if (name == "avg" && !expr.children.empty() && expr.children[0]->return_type == expr.return_type) {
+            if (expr.return_type.id() == LogicalTypeId::TIME_TZ) {
+                out_func = TQEX_WIN_AVG_TIME_TZ;
+                return true;
+            }
+            if (expr.return_type.id() == LogicalTypeId::INTERVAL) {
+                out_func = TQEX_WIN_AVG_INTERVAL;
+                return true;
+            }
+        }
+        if ((name == "sum" || name == "sum_no_overflow" || name == "avg") &&
+            !expr.children.empty() && ResolveTcrType(expr.children[0]->return_type).UsesKeyEncoding()) {
+            fail_reason_out = "GPU window " + name + " requires a typed accumulator for " +
+                              expr.children[0]->return_type.ToString();
+            return false;
         }
         if (name == "sum" || name == "sum_no_overflow") {
             const LogicalTypeId tid = expr.return_type.id();
@@ -844,7 +954,7 @@ bool LowerDelimOperator(const LogicalOperator &op, ExtendedAnalyticalOpDesc &out
                                                  dget.chunk_types.end());
         out_desc.delim.num_delim_columns = static_cast<uint32_t>(dget.chunk_types.size());
         out_desc.op_summary = "DELIM_SCAN";
-        out_desc.selected_variant = "join.j2_chained_probe";
+        out_desc.selected_variant = JoinVariantToRegistryId(TQEX_JOIN_VARIANT_J2_CHAINED_PROBE);
 
         std::string bad_col;
         if (CheckTypesForNonBinaryCollation(dget.chunk_types, bad_col)) {
@@ -904,11 +1014,11 @@ bool LowerDelimOperator(const LogicalOperator &op, ExtendedAnalyticalOpDesc &out
     out_desc.delim.join_kind = jkind;
     out_desc.delim.flipped_sides = flipped;
 
-    if (join.conditions.size() > static_cast<size_t>(TQEX_HASH_JOIN_MAX_KEYS)) {
+    if (!SupportsJoinConditions(join)) {
         out_desc.ok = false;
         out_desc.native_status = static_cast<int32_t>(TQEX_JOIN_ERR_UNSUPPORTED);
         out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
-        out_desc.error_message = "DELIM_JOIN exceeds maximum 16 join keys";
+        out_desc.error_message = "Unsupported DELIM_JOIN predicate or key descriptor count";
         return true;
     }
 
@@ -976,11 +1086,9 @@ bool LowerDelimOperator(const LogicalOperator &op, ExtendedAnalyticalOpDesc &out
         kspec.has_expr_key = (lhs_direct && rhs_direct) ? 0u : 1u;
         out_desc.delim.key_specs.push_back(kspec);
 
+        if (is_ndf) ndf_mask |= JoinNullSafeBit(i);
         if (rop == TQEX_JOIN_CMP_EQ) {
             ++equi_count;
-            if (is_ndf && i < 32u) {
-                ndf_mask |= (1u << static_cast<uint32_t>(i));
-            }
         } else {
             has_non_equi = true;
         }
@@ -1025,11 +1133,10 @@ bool LowerDelimOperator(const LogicalOperator &op, ExtendedAnalyticalOpDesc &out
     const uint64_t rhs_est =
         join.children.size() > 1 ? ReadEstimatedCardinality(join.children[1].get()) : 0ULL;
     const uint64_t build_est = flipped ? lhs_est : rhs_est;
-    const uint64_t probe_est = flipped ? rhs_est : lhs_est;
 
     out_desc.delim.recommended_variant =
         (equi_count == 0) ? TQEX_JOIN_VARIANT_J5_RANGE_NLJ
-                          : RecommendEquiJoinVariant(jkind, build_est, probe_est);
+                          : RecommendEquiJoinVariant(jkind, build_est, join.conditions.size(), has_non_equi);
     out_desc.selected_variant = JoinVariantToRegistryId(out_desc.delim.recommended_variant);
     out_desc.ok = true;
     out_desc.support_code = TqexSupportCode::SUPPORTED;
@@ -1209,11 +1316,11 @@ bool LowerJoinOrNestedLoopOperator(const LogicalOperator &op,
     out_desc.join.flipped_sides = flipped;
     out_desc.join.is_single_join = (join.join_type == JoinType::SINGLE);
 
-    if (join.conditions.size() > static_cast<size_t>(TQEX_HASH_JOIN_MAX_KEYS)) {
+    if (!SupportsJoinConditions(join)) {
         out_desc.ok = false;
         out_desc.native_status = static_cast<int32_t>(TQEX_JOIN_ERR_UNSUPPORTED);
         out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
-        out_desc.error_message = "LOGICAL_COMPARISON_JOIN exceeds maximum 16 join keys";
+        out_desc.error_message = "Unsupported comparison join predicate or key descriptor count";
         return true;
     }
 
@@ -1260,11 +1367,9 @@ bool LowerJoinOrNestedLoopOperator(const LogicalOperator &op,
         kspec.has_expr_key = (lhs_direct && rhs_direct) ? 0u : 1u;
         out_desc.join.key_specs.push_back(kspec);
 
+        if (is_ndf) ndf_mask |= JoinNullSafeBit(i);
         if (rop == TQEX_JOIN_CMP_EQ) {
             ++equi_count;
-            if (is_ndf && i < 32u) {
-                ndf_mask |= (1u << static_cast<uint32_t>(i));
-            }
         } else {
             has_non_equi = true;
         }
@@ -1301,11 +1406,10 @@ bool LowerJoinOrNestedLoopOperator(const LogicalOperator &op,
     const uint64_t rhs_est =
         join.children.size() > 1 ? ReadEstimatedCardinality(join.children[1].get()) : 0ULL;
     const uint64_t build_est = flipped ? lhs_est : rhs_est;
-    const uint64_t probe_est = flipped ? rhs_est : lhs_est;
 
     out_desc.join.recommended_variant =
         range_or_nlj ? TQEX_JOIN_VARIANT_J5_RANGE_NLJ
-                     : RecommendEquiJoinVariant(jkind, build_est, probe_est);
+                     : RecommendEquiJoinVariant(jkind, build_est, join.conditions.size(), has_non_equi);
 
     out_desc.join.plan_desc.join_kind = static_cast<int32_t>(jkind);
     out_desc.join.plan_desc.variant_hint =
@@ -1520,42 +1624,36 @@ bool LowerWindowOperator(const LogicalWindow &op, ExtendedAnalyticalOpDesc &out_
         }
         spec.func_kind = static_cast<int32_t>(func_kind);
 
-        // 4. Key limits & column bindings.
-        if (wexpr.partitions.size() > static_cast<size_t>(TQEX_TCR_RA_MAX_KEYS) ||
-            wexpr.orders.size() > static_cast<size_t>(TQEX_TCR_RA_MAX_KEYS)) {
-            out_desc.ok = false;
-            out_desc.window.all_frames_supported = false;
-            out_desc.window.tcr_ra_status =
-                static_cast<int32_t>(TQEX_TCR_RA_ERR_UNSUPPORTED_OP);
-            out_desc.native_status = out_desc.window.tcr_ra_status;
-            out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
-            out_desc.window.fail_reason = "window partition or order keys exceed maximum 16";
-            out_desc.error_message = out_desc.window.fail_reason;
-            return true;
-        }
-
-        spec.num_partition_keys = static_cast<uint32_t>(wexpr.partitions.size());
-        for (size_t p = 0; p < wexpr.partitions.size(); ++p) {
-            uint32_t col_idx = 0;
-            if (wexpr.partitions[p]) {
+        // Over-width tuples are projected to non-null dense ranks at execution.
+        // Describe that work table, never the unbounded logical tuple in a C array.
+        const CompositeKeyLayout parts(wexpr.partitions.size()), ordering(wexpr.orders.size());
+        const bool projected = parts.Size() != wexpr.partitions.size() || ordering.Size() != wexpr.orders.size();
+        spec.num_partition_keys = static_cast<uint32_t>(parts.Size());
+        for (uint32_t p = 0; p < spec.num_partition_keys; ++p) {
+            uint32_t col_idx = projected ? p : 0u;
+            if (!projected && wexpr.partitions[p]) {
                 (void)ExtractColumnIndexFromExpr(*wexpr.partitions[p], col_idx);
             }
             spec.partition_col_idxs[p] = col_idx;
         }
 
-        spec.num_order_keys = static_cast<uint32_t>(wexpr.orders.size());
-        for (size_t o = 0; o < wexpr.orders.size(); ++o) {
-            uint32_t col_idx = 0;
-            if (wexpr.orders[o].expression) {
+        spec.num_order_keys = static_cast<uint32_t>(ordering.Size());
+        for (uint32_t o = 0; o < spec.num_order_keys; ++o) {
+            uint32_t col_idx = projected ? spec.num_partition_keys + o : 0u;
+            if (!projected && wexpr.orders[o].expression) {
                 (void)ExtractColumnIndexFromExpr(*wexpr.orders[o].expression, col_idx);
             }
             spec.order_col_idxs[o] = col_idx;
-            spec.order_flags[o] = EncodeOrderFlags(wexpr.orders[o]);
+            spec.order_flags[o] = ordering.Flags(o, EncodeOrderFlags(wexpr.orders[ordering.Begin(o)]));
         }
 
-        if (!wexpr.children.empty() && wexpr.children[0]) {
+        if (func_kind == TQEX_WIN_NTH_ROW_ID) {
+            spec.value_col_idx = spec.num_partition_keys + spec.num_order_keys;
+        } else if (!wexpr.children.empty() && wexpr.children[0]) {
             uint32_t val_col = 0;
-            if (ExtractColumnIndexFromExpr(*wexpr.children[0], val_col)) {
+            if (projected) {
+                spec.value_col_idx = spec.num_partition_keys + spec.num_order_keys;
+            } else if (ExtractColumnIndexFromExpr(*wexpr.children[0], val_col)) {
                 spec.value_col_idx = val_col;
             }
         }
@@ -1564,18 +1662,12 @@ bool LowerWindowOperator(const LogicalWindow &op, ExtendedAnalyticalOpDesc &out_
             spec.lag_lead_offset = 1;
             if (wexpr.offset_expr) {
                 int64_t off_val = 1;
-                if (!TryExtractConstantInt64(*wexpr.offset_expr, off_val)) {
-                    out_desc.ok = false;
-                    out_desc.window.all_frames_supported = false;
-                    out_desc.window.tcr_ra_status =
-                        static_cast<int32_t>(TQEX_TCR_RA_ERR_UNSUPPORTED_OP);
-                    out_desc.native_status = out_desc.window.tcr_ra_status;
-                    out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
-                    out_desc.window.fail_reason = "dynamic LAG/LEAD offset is unsupported";
-                    out_desc.error_message = out_desc.window.fail_reason;
-                    return true;
+                if (TryExtractConstantInt64(*wexpr.offset_expr, off_val)) {
+                    spec.lag_lead_offset = off_val;
+                } else if (wexpr.offset_expr->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+                    spec.func_kind = func_kind == TQEX_WIN_LAG ? TQEX_WIN_LAG_ROW_ID : TQEX_WIN_LEAD_ROW_ID;
+                    spec.value_col_idx = spec.num_partition_keys + spec.num_order_keys;
                 }
-                spec.lag_lead_offset = off_val;
             }
             if (wexpr.default_expr) {
                 int64_t def_bits = 0;
@@ -1632,17 +1724,18 @@ bool LowerSetOperationOperator(const LogicalSetOperation &op,
     }
 
     out_desc.set_op.spec.setop_kind = static_cast<int32_t>(skind);
-    out_desc.set_op.spec.num_cols = static_cast<uint32_t>(op.column_count);
+    // A wide comparison tuple becomes one rank in the joint input domain.
+    out_desc.set_op.spec.num_cols = op.column_count > TQEX_TCR_RA_MAX_KEYS
+                                          ? 1u : static_cast<uint32_t>(op.column_count);
     out_desc.op_summary = SetOpKindToName(skind);
 
-    if (op.column_count == 0 ||
-        op.column_count > static_cast<idx_t>(TQEX_TCR_RA_MAX_KEYS)) {
+    if (op.column_count == 0) {
         out_desc.ok = false;
         out_desc.set_op.tcr_ra_status =
             static_cast<int32_t>(TQEX_TCR_RA_ERR_UNSUPPORTED_OP);
         out_desc.native_status = out_desc.set_op.tcr_ra_status;
         out_desc.support_code = TqexSupportCode::UNSUPPORTED_EXPRESSION;
-        out_desc.error_message = "SET_OP column count must be between 1 and 16";
+        out_desc.error_message = "SET_OP needs at least one column";
         return true;
     }
 

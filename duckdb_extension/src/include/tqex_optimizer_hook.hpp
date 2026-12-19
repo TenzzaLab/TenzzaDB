@@ -229,7 +229,7 @@ public:
     void RecordNativeQueryExecution(NativePlanKind plan_kind);
     void RecordExecutionPath(string kernel_tier, string operator_family);
     void RecordTcrFragmentExecution(string kernel_tier, string operator_family,
-                                    string physical_variant);
+                                    string physical_variant, string host_work);
     void RecordForcedVariantFailure(TqexExecutionMode requested_mode, string detail,
                                     bool strict_required);
     void RecordPhysicalVariant(string physical_variant_p) {

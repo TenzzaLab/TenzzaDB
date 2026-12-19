@@ -8,6 +8,8 @@
 #include "planner/fragment_tpch_ops.hpp"
 #include "runtime/exec_agg_join_sort_tcr.hpp"
 #include "runtime/tcr_column_bridge.hpp"
+#include "runtime/tcr_composite_keys.hpp"
+#include "runtime/tcr_fragment_ops_agg_ext.hpp"
 #include "runtime/tcr_expr_eval.hpp"
 #include "runtime/tcr_fragment_executor.hpp"
 #include "runtime/tcr_fragment_ops_join_sip.hpp"
@@ -58,55 +60,6 @@ bool TryExecuteHostProjectionOnCollection(TcrExecRuntimeState &state, const TcrE
 
 namespace {
 
-shared_ptr<ColumnDataCollection> TryProjectHostCollectionByMap(
-    ClientContext &client, const shared_ptr<ColumnDataCollection> &in_coll,
-    const vector<idx_t> &proj_map, const vector<LogicalType> &expected_types) {
-    if (!in_coll) {
-        return shared_ptr<ColumnDataCollection>();
-    }
-    const vector<LogicalType> &src_types = in_coll->Types();
-    if (proj_map.empty()) {
-        if (src_types.size() != expected_types.size()) {
-            return shared_ptr<ColumnDataCollection>();
-        }
-        for (size_t c = 0u; c < expected_types.size(); ++c) {
-            if (src_types[c] != expected_types[c]) {
-                return shared_ptr<ColumnDataCollection>();
-            }
-        }
-        return in_coll;
-    }
-    if (proj_map.size() != expected_types.size()) {
-        return shared_ptr<ColumnDataCollection>();
-    }
-    for (size_t i = 0u; i < proj_map.size(); ++i) {
-        if (proj_map[i] >= src_types.size() || src_types[proj_map[i]] != expected_types[i]) {
-            return shared_ptr<ColumnDataCollection>();
-        }
-    }
-    shared_ptr<ColumnDataCollection> out_coll =
-        make_shared_ptr<ColumnDataCollection>(client, expected_types);
-    if (in_coll->Count() == 0u) {
-        return out_coll;
-    }
-    ColumnDataScanState scan_state;
-    in_coll->InitializeScan(scan_state);
-    DataChunk src_chunk;
-    in_coll->InitializeScanChunk(src_chunk);
-    DataChunk out_chunk;
-    out_chunk.InitializeEmpty(expected_types);
-    ColumnDataAppendState append_state;
-    out_coll->InitializeAppend(append_state);
-    while (in_coll->Scan(scan_state, src_chunk)) {
-        for (size_t i = 0u; i < proj_map.size(); ++i) {
-            out_chunk.data[i].Reference(src_chunk.data[proj_map[i]]);
-        }
-        out_chunk.SetCardinality(src_chunk.size());
-        out_coll->Append(append_state, out_chunk);
-    }
-    return out_coll;
-}
-
 TcrDeviceTable MakeEmptyTableFromSchemaB(const vector<LogicalType> &types,
                                          const vector<ColumnBinding> &bindings,
                                          int32_t device_id) {
@@ -124,72 +77,6 @@ TcrDeviceTable MakeEmptyTableFromSchemaB(const vector<LogicalType> &types,
         tbl.columns.push_back(AllocateDeviceColumn(types[i], dt, 0ULL, 0ULL, true, device_id));
     }
     return tbl;
-}
-
-const char *JoinVariantEnumToId(int32_t variant_enum) {
-    switch (variant_enum) {
-    case TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST:
-        return "join.j1_smem_broadcast";
-    case TQEX_JOIN_VARIANT_J2_CHAINED_PROBE:
-        return "join.j2_chained_probe";
-    case TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED:
-        return "join.j3_radix_partitioned";
-    case TQEX_JOIN_VARIANT_J4_SEMI_BLOOM:
-        return "join.j4_semi_bloom";
-    case TQEX_JOIN_VARIANT_J5_RANGE_NLJ:
-        return "join.j5_range_nlj";
-    case TQEX_JOIN_VARIANT_J6_SKEW_COOP:
-        return "join.j6_skew_coop";
-    default:
-        return "join.j2_chained_probe";
-    }
-}
-
-const char *JoinVariantEnumToFamily(int32_t variant_enum) {
-    switch (variant_enum) {
-    case TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST:
-        return "hash_join_smem_broadcast";
-    case TQEX_JOIN_VARIANT_J2_CHAINED_PROBE:
-        return "hash_join_chained_probe";
-    case TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED:
-        return "hash_join_radix_partitioned";
-    case TQEX_JOIN_VARIANT_J4_SEMI_BLOOM:
-        return "hash_join_semi_bloom";
-    case TQEX_JOIN_VARIANT_J5_RANGE_NLJ:
-        return "hash_join_range_nlj";
-    case TQEX_JOIN_VARIANT_J6_SKEW_COOP:
-        return "hash_join_skew_coop";
-    default:
-        return "hash_join_chained_probe";
-    }
-}
-
-bool TryParseForcedJoinVariant(const std::string &forced, int32_t &out_hint) {
-    if (forced == "join.j1_smem_broadcast") {
-        out_hint = TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST;
-        return true;
-    }
-    if (forced == "join.j2_chained_probe") {
-        out_hint = TQEX_JOIN_VARIANT_J2_CHAINED_PROBE;
-        return true;
-    }
-    if (forced == "join.j3_radix_partitioned") {
-        out_hint = TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED;
-        return true;
-    }
-    if (forced == "join.j4_semi_bloom") {
-        out_hint = TQEX_JOIN_VARIANT_J4_SEMI_BLOOM;
-        return true;
-    }
-    if (forced == "join.j5_range_nlj") {
-        out_hint = TQEX_JOIN_VARIANT_J5_RANGE_NLJ;
-        return true;
-    }
-    if (forced == "join.j6_skew_coop") {
-        out_hint = TQEX_JOIN_VARIANT_J6_SKEW_COOP;
-        return true;
-    }
-    return false;
 }
 
 uint8_t FlipRangeOp(uint8_t cmp_op) {
@@ -316,6 +203,66 @@ bool CollectJoinColRefBindings(const Expression &expr,
     return ok;
 }
 
+// Native key and residual descriptors are independent of the projected result.
+// Keep the original tables alive for the final row-id gather and share only
+// those bindings actually read by the predicate.
+bool ProjectJoinInputs(const TcrDeviceTable &source, const std::unordered_set<uint64_t> &used,
+                       TcrDeviceTable &out) {
+    out.row_count = source.row_count;
+    out.device_id = source.device_id;
+    for (size_t i = 0; i < source.bindings.size(); ++i) {
+        if (!used.count(PackBindingKeyB(source.bindings[i]))) continue;
+        if (i >= source.columns.size()) return false;
+        out.bindings.push_back(source.bindings[i]);
+        out.columns.push_back(ShareTcrColumn(source.columns[i]));
+    }
+    return true;
+}
+
+// The spec evaluator has full-width comparison registers. Admit only an
+// already typed Boolean comparison tree here, never a cast or arithmetic that
+// would require different rounding, overflow or branch semantics.
+bool TryLowerWideJoinComparison(const Expression &predicate, const TcrDeviceTable &build,
+                                const TcrDeviceTable &probe, TqexExprProgramDesc &program) {
+    ExprLoweringOptions opts;
+    opts.site = ExprLoweringSite::JOIN_RESIDUAL;
+    const auto lowered = ExprProgramLowerer::LowerExpression(predicate, opts);
+    if (!lowered.ok || !lowered.uses_int128 || !lowered.string_ops.empty() ||
+        lowered.program.output_dtype != TQEX_TCR_BOOL || lowered.program.collation_is_non_binary ||
+        lowered.program.max_live_regs > TQEX_EXPR_MAX_REGISTERS ||
+        lowered.program.num_instructions > TQEX_EXPR_MAX_INSTRUCTIONS ||
+        build.columns.size() + probe.columns.size() > 32u) return false;
+    program = lowered.program;
+    program.num_inputs = static_cast<uint8_t>(build.columns.size() + probe.columns.size());
+    for (uint16_t pc = 0; pc < program.num_instructions; ++pc) {
+        auto &ins = program.instructions[pc];
+        switch (ins.opcode) {
+        case TQEX_EOP_COLUMN: {
+            if (ins.src0_reg >= lowered.inputs.size()) return false;
+            const auto &input = lowered.inputs[ins.src0_reg];
+            if (input.is_bound_ref) return false;
+            idx_t index = 0;
+            if (build.FindColumnByBinding(input.binding, index)) {
+                ins.src0_reg = static_cast<uint8_t>(index);
+            } else if (probe.FindColumnByBinding(input.binding, index)) {
+                ins.src0_reg = static_cast<uint8_t>(build.columns.size() + index);
+            } else return false;
+            break;
+        }
+        case TQEX_EOP_REFERENCE: case TQEX_EOP_CONSTANT:
+        case TQEX_EOP_EQUAL: case TQEX_EOP_NOT_EQUAL:
+        case TQEX_EOP_LESS_THAN: case TQEX_EOP_LESS_THAN_OR_EQUAL:
+        case TQEX_EOP_GREATER_THAN: case TQEX_EOP_GREATER_THAN_OR_EQUAL:
+        case TQEX_EOP_IS_DISTINCT_FROM: case TQEX_EOP_IS_NOT_DISTINCT_FROM:
+        case TQEX_EOP_IS_NULL: case TQEX_EOP_IS_NOT_NULL:
+        case TQEX_EOP_OR: case TQEX_EOP_AND: case TQEX_EOP_NOT:
+            break;
+        default: return false;
+        }
+    }
+    return true;
+}
+
 TcrDeviceBuffer MapCompactedJoinRowIdsOnGpu(TcrExecRuntimeState &state,
                                             const TcrDeviceBuffer &d_orig_ids, uint64_t orig_count,
                                             const int32_t *d_match_ids, uint64_t match_count) {
@@ -348,12 +295,20 @@ TcrDeviceBuffer MapCompactedJoinRowIdsOnGpu(TcrExecRuntimeState &state,
 
 } // namespace
 
+void RecordExecutedJoinVariant(TcrExecRuntimeState &state, int32_t executed_variant) {
+    const auto variant = static_cast<TqexJoinVariant>(executed_variant);
+    const char *id = JoinVariantToRegistryId(variant);
+    if (!*id) throw InternalException("Native join returned an unknown physical variant");
+    state.RecordVariant(id, JoinVariantToFamily(variant));
+}
+
 // Core join executor shared by COMPARISON_JOIN, ANY_JOIN, CROSS_PRODUCT, DELIM_JOIN,
 // and F5 SIP pushdown (`tcr_fragment_ops_join_sip.cpp`).
 TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode &node,
                                    const TcrDeviceTable &lhs_table,
                                    const TcrDeviceTable &rhs_table,
-                                   const LateProbePayloadOverride *late_override) {
+                                   const LateProbePayloadOverride *late_override,
+                                   const TqexJoinBloomFilterHandle *sip_bloom) {
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasHashJoinV2()) {
         throw NotImplementedException(
@@ -374,9 +329,7 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
     bool inner_swapped = false;
     if (join_kind == TQEX_JOIN_INNER && !flipped_sides &&
         lhs_table.row_count < rhs_table.row_count) {
-        if (!has_forced_join || forced_join_hint == TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST ||
-            forced_join_hint == TQEX_JOIN_VARIANT_J2_CHAINED_PROBE ||
-            forced_join_hint == TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED) {
+        if (!has_forced_join || IsCoreJoinVariant(forced_join_hint)) {
             inner_swapped = true;
         }
     }
@@ -386,34 +339,66 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
     const TcrDeviceTable &probe_src = swapped ? rhs_table : lhs_table;
     const TcrDeviceTable &build_src = swapped ? lhs_table : rhs_table;
 
-    // Build working copies that hold original columns (for inline residual indexing) plus
-    // any pre-evaluated join key expressions appended at the end.
-    TcrDeviceTable probe_work;
-    probe_work.row_count = probe_src.row_count;
-    probe_work.device_id = state.device_id;
-    probe_work.bindings = probe_src.bindings;
+    const size_t key_count = node.join_conditions.size();
+    if (key_count > UINT32_MAX || probe_src.columns.size() > UINT32_MAX - key_count ||
+        build_src.columns.size() > UINT32_MAX - key_count) {
+        throw NotImplementedException("Join key or column count exceeds the descriptor index range");
+    }
+    const bool wide_keys = key_count > TQEX_HASH_JOIN_MAX_KEYS;
+    if (wide_keys && has_forced_join && !IsCoreJoinVariant(forced_join_hint)) {
+        throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state.forced_variant);
+    }
 
-    TcrDeviceTable build_work;
-    build_work.row_count = build_src.row_count;
-    build_work.device_id = state.device_id;
-    build_work.bindings = build_src.bindings;
+    TcrDeviceTable pred_probe, pred_build;
+    TqexExprProgramDesc residual_prog{};
+    bool has_inline_residual = false, post_filter_residual = false, needs_wide_registers = false;
+    if (node.join_predicate) {
+        const auto &pred = *node.join_predicate;
+        CheckNonBinaryCollationOrThrow(pred);
+        std::unordered_set<uint64_t> used;
+        if (CollectJoinColRefBindings(pred, used) && ProjectJoinInputs(build_src, used, pred_build) &&
+            ProjectJoinInputs(probe_src, used, pred_probe)) {
+            has_inline_residual = TryLowerJoinResidualProgram(pred, pred_build, pred_probe, residual_prog);
+            if (!has_inline_residual && (!has_forced_join || !IsCoreJoinVariant(forced_join_hint))) {
+                needs_wide_registers = TryLowerWideJoinComparison(pred, pred_build, pred_probe, residual_prog);
+                has_inline_residual = needs_wide_registers;
+            }
+        }
+        if (!has_inline_residual) {
+            if (join_kind != TQEX_JOIN_INNER) {
+                throw NotImplementedException("Complex non-inline residual predicate on outer/semi/anti/mark/single join");
+            }
+            post_filter_residual = true;
+        }
+    }
+    const size_t base_build_cols = has_inline_residual ? pred_build.columns.size() : 0u;
+    const size_t base_probe_cols = has_inline_residual ? pred_probe.columns.size() : 0u;
+    if (has_inline_residual) {
+        // Layout: [build residual, build keys, probe residual, probe keys].
+        const uint64_t count = uint64_t(base_build_cols) + base_probe_cols + 2ULL * key_count;
+        if (count > UINT8_MAX) throw NotImplementedException("Join predicate exceeds expression addressing range");
+        for (uint16_t pc = 0; pc < residual_prog.num_instructions; ++pc) {
+            auto &ins = residual_prog.instructions[pc];
+            if (ins.opcode == TQEX_EOP_COLUMN && ins.src0_reg >= base_build_cols) {
+                ins.src0_reg = static_cast<uint8_t>(ins.src0_reg + key_count);
+            }
+        }
+        residual_prog.num_inputs = static_cast<uint8_t>(count);
+    }
 
-    // Keep lightweight views into source columns plus owned evaluated key columns.
     std::vector<TcrDeviceColumn> extra_probe_keys;
     std::vector<TcrDeviceColumn> extra_build_keys;
     std::vector<TqexTcrColumnView> probe_views;
     std::vector<TqexTcrColumnView> build_views;
-    probe_views.reserve(probe_src.columns.size() + node.join_conditions.size());
-    build_views.reserve(build_src.columns.size() + node.join_conditions.size());
-    for (size_t c = 0; c < probe_src.columns.size(); ++c) {
-        probe_views.push_back(probe_src.columns[c].MakeView());
+    probe_views.reserve(base_probe_cols + key_count);
+    build_views.reserve(base_build_cols + key_count);
+    for (size_t c = 0; c < base_probe_cols; ++c) {
+        if (pred_probe.columns[c].IsStoreRef()) EnsureFlatOnGpu(pred_probe.columns[c], state.device_id);
+        probe_views.push_back(pred_probe.columns[c].MakeView());
     }
-    for (size_t c = 0; c < build_src.columns.size(); ++c) {
-        build_views.push_back(build_src.columns[c].MakeView());
-    }
-
-    if (node.join_conditions.size() > TQEX_HASH_JOIN_MAX_KEYS) {
-        throw NotImplementedException("GPU join exceeds 16 join key conditions");
+    for (size_t c = 0; c < base_build_cols; ++c) {
+        if (pred_build.columns[c].IsStoreRef()) EnsureFlatOnGpu(pred_build.columns[c], state.device_id);
+        build_views.push_back(pred_build.columns[c].MakeView());
     }
 
     std::vector<TqexJoinKeySpec> key_specs;
@@ -424,6 +409,7 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
     uint32_t num_equi = 0u;
     uint32_t num_non_equi = 0u;
     uint32_t ndf_mask = 0u;
+    bool ordinary_equality = true;
 
     for (size_t k = 0; k < node.join_conditions.size(); ++k) {
         const TcrExecJoinCondSpec &cond = node.join_conditions[k];
@@ -474,156 +460,52 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
         } else {
             ++num_non_equi;
         }
-        if (is_ndf) {
-            ndf_mask |= (1u << static_cast<uint32_t>(k));
-        }
+        if (is_ndf) ndf_mask |= JoinNullSafeBit(k);
+        ordinary_equality &= cmp_u8 == TQEX_JOIN_CMP_EQ && !is_ndf;
     }
-
-    // Native join kernels require cols != nullptr when num_cols > 0 (and at least 1 dummy col
-    // for pure CROSS_PRODUCT if a side has 0 columns).
-    TcrDeviceColumn dummy_probe_col;
-    TcrDeviceColumn dummy_build_col;
-    if (probe_views.empty()) {
-        dummy_probe_col = MakeConstantColumnOnGpu(
-            Value::TINYINT(0), LogicalType::TINYINT, probe_src.row_count, state.device_id);
-        probe_views.push_back(dummy_probe_col.MakeView());
-    }
-    if (build_views.empty()) {
-        dummy_build_col = MakeConstantColumnOnGpu(
-            Value::TINYINT(0), LogicalType::TINYINT, build_src.row_count, state.device_id);
-        build_views.push_back(dummy_build_col.MakeView());
-    }
-
-    // Handle optional residual join_predicate (inline in GPU kernel when possible, or post-join
-    // GPU filter on INNER / CROSS_PRODUCT when expression uses string ops / I128 / >32 cols).
-    TqexExprProgramDesc residual_prog;
-    bool has_inline_residual = false;
-    bool post_filter_residual = false;
-    if (node.join_predicate) {
-        CheckNonBinaryCollationOrThrow(*node.join_predicate);
-        // Inline residual uses combined [0..build_src_cols-1], [build_src_cols..total-1];
-        // Note: build_views/probe_views may have appended key columns, so build a descriptor
-        // view only over the original source columns when checking inline lowering.
-        const bool can_inline =
-            (build_views.size() == build_src.columns.size() ||
-             build_src.columns.size() + probe_src.columns.size() <= 32u) &&
-            TryLowerJoinResidualProgram(*node.join_predicate, build_src, probe_src, residual_prog);
-        if (can_inline && build_views.size() == build_src.columns.size()) {
-            has_inline_residual = true;
-        } else if (can_inline) {
-            // Adjust probe column indices for appended extra build key columns.
-            const uint8_t orig_b = static_cast<uint8_t>(build_src.columns.size());
-            const uint8_t new_b = static_cast<uint8_t>(build_views.size());
-            const size_t total_v = build_views.size() + probe_views.size();
-            if (total_v <= 32u) {
-                for (uint16_t pc = 0; pc < residual_prog.num_instructions; ++pc) {
-                    TqexExprInstr &ins = residual_prog.instructions[pc];
-                    if (ins.opcode == TQEX_EOP_COLUMN && ins.src0_reg >= orig_b) {
-                        ins.src0_reg = static_cast<uint8_t>((ins.src0_reg - orig_b) + new_b);
-                    }
-                }
-                residual_prog.num_inputs = static_cast<uint8_t>(total_v);
-                has_inline_residual = true;
-            }
-        }
-        if (!has_inline_residual) {
-            if (join_kind == TQEX_JOIN_INNER) {
-                post_filter_residual = true;
-            } else {
-                throw NotImplementedException(
-                    "Complex non-inline residual predicate on outer/semi/anti/mark/single join");
-            }
-        }
+    if (!SupportsJoinKeyLayout(join_kind, key_count, num_equi != 0u, node.join_predicate != nullptr,
+                               ordinary_equality)) {
+        throw NotImplementedException("Unsupported comparison join predicate or key descriptor count");
     }
 
     // Decide Core (J1/J2/J3) vs Spec (J4/J5/J6) routing.
     bool use_spec = false;
     int32_t variant_hint = TQEX_JOIN_VARIANT_AUTO;
     if (has_forced_join) {
+        if (!JoinVariantSupportsKeys(forced_join_hint, num_equi > 0u, num_non_equi > 0u, key_count)) {
+            throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state.forced_variant);
+        }
         variant_hint = forced_join_hint;
-        if (forced_join_hint == TQEX_JOIN_VARIANT_J4_SEMI_BLOOM ||
-            forced_join_hint == TQEX_JOIN_VARIANT_J5_RANGE_NLJ ||
-            forced_join_hint == TQEX_JOIN_VARIANT_J6_SKEW_COOP) {
-            use_spec = true;
-        } else {
-            // Forced Core variant (J1/J2/J3): must have >= 1 equi key and 0 non-equi keys.
-            if (num_equi == 0u || num_non_equi > 0u) {
-                throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state.forced_variant);
-            }
-            use_spec = false;
-        }
+        use_spec = !IsCoreJoinVariant(variant_hint);
     } else {
-        if (num_equi == 0u || num_non_equi > 0u || join_kind == TQEX_JOIN_SEMI ||
-            join_kind == TQEX_JOIN_ANTI || join_kind == TQEX_JOIN_MARK) {
-            use_spec = true;
-        } else {
-            use_spec = false;
-        }
+        use_spec = !wide_keys && (needs_wide_registers || num_equi == 0u || num_non_equi > 0u ||
+                                  join_kind == TQEX_JOIN_SEMI || join_kind == TQEX_JOIN_ANTI || join_kind == TQEX_JOIN_MARK);
     }
 
-    // Materialize resident GpuColumnStore refs ONLY where required by the target join kernel:
-    //  - J4/J5/J6 (`use_spec`) requires FLAT views on key columns and inline residual inputs.
-    //  - J1/J2/J3 (`!use_spec`) natively consumes compressed VARCHAR_NATIVE_REF / VARCHAR_DICT_REF
-    //    keys, while FIXED_COMP_REF keys are unpacked width-safely via EnsureFlatOnGpu to handle
-    //    auto-narrowed GpuFixedCol widths (1/2/4B). Non-key payload columns remain zero-copy refs!
-    std::vector<TcrDeviceColumn> residual_flat_holders;
-    const size_t base_probe_cols = probe_src.columns.size();
-    const size_t base_build_cols = build_src.columns.size();
+    // Keep complete resident columns as references for the core key resolver.
     for (size_t k = 0; k < extra_probe_keys.size(); ++k) {
-        if (extra_probe_keys[k].IsStoreRef() &&
-            (use_spec || extra_probe_keys[k].storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF)) {
+        if (JoinNeedsFlatKey(extra_probe_keys[k], state.device_id, use_spec)) {
             EnsureFlatOnGpu(extra_probe_keys[k], state.device_id);
             probe_views[base_probe_cols + k] = extra_probe_keys[k].MakeView();
         }
     }
     for (size_t k = 0; k < extra_build_keys.size(); ++k) {
-        if (extra_build_keys[k].IsStoreRef() &&
-            (use_spec || extra_build_keys[k].storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF)) {
+        if (JoinNeedsFlatKey(extra_build_keys[k], state.device_id, use_spec)) {
             EnsureFlatOnGpu(extra_build_keys[k], state.device_id);
             build_views[base_build_cols + k] = extra_build_keys[k].MakeView();
         }
     }
-    if (has_inline_residual) {
-        residual_flat_holders.reserve(base_build_cols + base_probe_cols);
-        for (size_t c = 0; c < base_build_cols; ++c) {
-            if (build_src.columns[c].IsStoreRef()) {
-                residual_flat_holders.push_back(
-                    MaterializeStoreRefToFlatOnGpu(build_src.columns[c], state.device_id));
-                build_views[c] = residual_flat_holders.back().MakeView();
-            }
-        }
-        for (size_t c = 0; c < base_probe_cols; ++c) {
-            if (probe_src.columns[c].IsStoreRef()) {
-                residual_flat_holders.push_back(
-                    MaterializeStoreRefToFlatOnGpu(probe_src.columns[c], state.device_id));
-                probe_views[c] = residual_flat_holders.back().MakeView();
-            }
-        }
-        for (size_t k = 0; k < extra_build_keys.size(); ++k) {
-            if (extra_build_keys[k].IsStoreRef()) {
-                EnsureFlatOnGpu(extra_build_keys[k], state.device_id);
-                build_views[base_build_cols + k] = extra_build_keys[k].MakeView();
-            }
-        }
-        for (size_t k = 0; k < extra_probe_keys.size(); ++k) {
-            if (extra_probe_keys[k].IsStoreRef()) {
-                EnsureFlatOnGpu(extra_probe_keys[k], state.device_id);
-                probe_views[base_probe_cols + k] = extra_probe_keys[k].MakeView();
-            }
-        }
-    }
-
     TqexTcrTableDesc build_desc;
     std::memset(&build_desc, 0, sizeof(build_desc));
     build_desc.num_cols = static_cast<uint32_t>(build_views.size());
     build_desc.row_count = build_src.row_count;
-    build_desc.cols = &build_views[0];
+    build_desc.cols = build_views.empty() ? nullptr : build_views.data();
 
     TqexTcrTableDesc probe_desc;
     std::memset(&probe_desc, 0, sizeof(probe_desc));
     probe_desc.num_cols = static_cast<uint32_t>(probe_views.size());
     probe_desc.row_count = probe_src.row_count;
-    probe_desc.cols = &probe_views[0];
+    probe_desc.cols = probe_views.empty() ? nullptr : probe_views.data();
 
     // Build optional Blocked Bloom & ZoneMap pushdown filter for J4 SEMI/ANTI/MARK or forced J4.
     ScopedJoinBloomFilter bloom;
@@ -633,7 +515,13 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
          (variant_hint == TQEX_JOIN_VARIANT_AUTO &&
           (join_kind == TQEX_JOIN_SEMI || join_kind == TQEX_JOIN_ANTI ||
            join_kind == TQEX_JOIN_MARK)));
-    if (want_bloom) {
+    // Borrow the SIP filter only for the unchanged SEMI build in this call.
+    // The caller owns its lifetime through the synchronous native evaluation.
+    if (!want_bloom || join_kind != TQEX_JOIN_SEMI || !sip_bloom ||
+        sip_bloom->device_id != state.device_id || sip_bloom->build_row_count != build_src.row_count) {
+        sip_bloom = nullptr;
+    }
+    if (want_bloom && !sip_bloom) {
         const int32_t brc = api.hash_join_v2_build_bloom(
             &build_desc, &key_specs[0], static_cast<uint32_t>(key_specs.size()), &bloom.handle,
             state.device_id);
@@ -653,17 +541,23 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
     plan.is_not_distinct_from_mask = ndf_mask;
     plan.keys = key_specs.empty() ? nullptr : &key_specs[0];
     plan.residual_expr_or_null = has_inline_residual ? &residual_prog : nullptr;
-    plan.bloom_pushdown_or_null = bloom.active ? &bloom.handle : nullptr;
+    plan.bloom_pushdown_or_null = bloom.active ? &bloom.handle : sip_bloom;
 
     // Allocate output buffers with automatic resize on TQEX_JOIN_ERR_BUFFER_TOO_SMALL.
     const bool is_mark = (join_kind == TQEX_JOIN_MARK);
     const bool is_semi_anti = (join_kind == TQEX_JOIN_SEMI || join_kind == TQEX_JOIN_ANTI);
-    uint64_t cap_pairs = is_mark
-                             ? probe_src.row_count
-                             : std::max<uint64_t>(
-                                   64ULL, std::max<uint64_t>(probe_src.row_count,
-                                                             build_src.row_count) *
-                                              2ULL);
+    // At most one result per probe. J4 can emit only the side that survives.
+    const bool probe_only = use_spec && is_semi_anti && num_equi > 0u &&
+        (variant_hint == TQEX_JOIN_VARIANT_AUTO || variant_hint == TQEX_JOIN_VARIANT_J4_SEMI_BLOOM);
+    // A cardinality estimate cannot rule out duplicate build keys. Reserve
+    // expansion space unless the join itself guarantees one row per probe.
+    const uint64_t probe_rows = probe_src.row_count, build_rows = build_src.row_count;
+    if (probe_rows > INT32_MAX || build_rows > INT32_MAX)
+        throw NotImplementedException("Join input exceeds signed row-id capacity");
+    uint64_t cap_pairs = probe_rows;
+    if (!is_mark && !is_semi_anti && join_kind != TQEX_JOIN_SINGLE) {
+        cap_pairs = std::max<uint64_t>(64ULL, 2ULL * std::max(probe_rows, build_rows));
+    }
 
     TcrDeviceBuffer d_probe_ids;
     TcrDeviceBuffer d_build_ids;
@@ -685,9 +579,11 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
             }
         } else if (cap_pairs > 0ULL) {
             d_probe_ids.Allocate(cap_pairs * sizeof(int32_t), state.device_id);
-            d_build_ids.Allocate(cap_pairs * sizeof(int32_t), state.device_id);
             res.d_probe_row_ids_out = d_probe_ids.As<int32_t>();
-            res.d_build_row_ids_out = d_build_ids.As<int32_t>();
+            if (!probe_only) {
+                d_build_ids.Allocate(cap_pairs * sizeof(int32_t), state.device_id);
+                res.d_build_row_ids_out = d_build_ids.As<int32_t>();
+            }
         }
 
         const int32_t rc =
@@ -696,8 +592,9 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
                      : api.hash_join_v2_core_eval(&build_desc, &probe_desc, &plan, &res,
                                                   state.device_id);
         if (rc == TQEX_JOIN_ERR_BUFFER_TOO_SMALL) {
-            uint64_t next_cap = std::max<uint64_t>(res.out_match_count, cap_pairs * 2ULL);
-            if (next_cap <= cap_pairs) {
+            const uint64_t next_cap = res.out_match_count;
+            if (next_cap > std::numeric_limits<uint64_t>::max() / sizeof(int32_t)) ThrowOnJoinV2Status(rc);
+            if (next_cap <= cap_pairs || attempt == 7) {
                 ThrowOnJoinV2Status(rc);
             }
             cap_pairs = next_cap;
@@ -709,8 +606,7 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
         break;
     }
 
-    state.RecordVariant(JoinVariantEnumToId(res.executed_variant),
-                        JoinVariantEnumToFamily(res.executed_variant));
+    RecordExecutedJoinVariant(state, res.executed_variant);
     state.RecordKernelLaunch(1ULL);
 
     const uint64_t out_n = res.out_match_count;
@@ -1254,19 +1150,10 @@ TcrDeviceTable ExecuteJoinNode(TcrExecRuntimeState &state, const TcrExecNode &no
             return ExecuteJoinOnTables(state, node, build_table, probe_table);
         };
 
-        auto record_empty_rowid_join_variant = [&]() {
-            if (node.join_type == JoinType::SEMI || node.join_type == JoinType::RIGHT_SEMI) {
-                state.RecordVariant("join.j4_semi_bloom", "hash_join_semi_bloom");
-            } else {
-                state.RecordVariant("join.j1_smem_broadcast", "hash_join_smem_broadcast");
-            }
-        };
-
         if (build_table.row_count == 0ULL) {
             SetStorageBackend("tzdb");
             SetStorageIoTransport(IoTransportKindToName(cand.tz->transport_kind()));
             if (state.forced_variant.empty()) {
-                record_empty_rowid_join_variant();
                 return MakeEmptyTableFromSchemaB(node.output_types, node.output_bindings,
                                                  state.device_id);
             }
@@ -1286,7 +1173,6 @@ TcrDeviceTable ExecuteJoinNode(TcrExecRuntimeState &state, const TcrExecNode &no
                     SetStorageBackend("tzdb");
                     SetStorageIoTransport(IoTransportKindToName(cand.tz->transport_kind()));
                     if (state.forced_variant.empty()) {
-                        record_empty_rowid_join_variant();
                         return MakeEmptyTableFromSchemaB(node.output_types, node.output_bindings,
                                                          state.device_id);
                     }
@@ -1316,8 +1202,7 @@ TcrDeviceTable ExecuteJoinNode(TcrExecRuntimeState &state, const TcrExecNode &no
                         (node.join_type == JoinType::RIGHT_SEMI && cand.probe_side == 1u);
                     if (is_probe_semi && unique_rids.size() <= 4096ULL &&
                         node.join_conditions.size() == 1u && !node.join_predicate &&
-                        (state.forced_variant.empty() ||
-                         state.forced_variant == "join.j4_semi_bloom")) {
+                        state.forced_variant.empty()) {
                         CheckNonBinaryCollationOrThrow(*cond.left);
                         CheckNonBinaryCollationOrThrow(*cond.right);
                         shared_ptr<ColumnDataCollection> cur_coll = probe_coll;
@@ -1343,8 +1228,6 @@ TcrDeviceTable ExecuteJoinNode(TcrExecRuntimeState &state, const TcrExecNode &no
                                                               pmap, node.output_types);
                             if (out_coll &&
                                 out_coll->ColumnCount() == node.output_bindings.size()) {
-                                state.RecordVariant("join.j4_semi_bloom", "hash_join_semi_bloom");
-                                state.RecordKernelLaunch(1ULL);
                                 return MakeHostBackedTcrTable(state, out_coll,
                                                               node.output_bindings);
                             }
@@ -1624,10 +1507,8 @@ TcrDeviceTable ExecuteSetOpNode(TcrExecRuntimeState &state, const TcrExecNode &n
     EnsureCompactedOnGpu(rhs, state.device_id);
 
     const size_t ncols = node.output_types.size();
-    if (ncols == 0 || ncols > TQEX_TCR_RA_MAX_KEYS || lhs.columns.size() != ncols ||
-        rhs.columns.size() != ncols) {
-        throw NotImplementedException("GPU SetOp column count unsupported (must be 1..16)");
-    }
+    if (!ncols || lhs.columns.size() != ncols || rhs.columns.size() != ncols)
+        throw InternalException("Set operation input and output widths do not match");
 
     for (size_t c = 0; c < ncols; ++c) {
         CheckNonBinaryCollationInTypeOrThrow(node.output_types[c]);
@@ -1644,10 +1525,16 @@ TcrDeviceTable ExecuteSetOpNode(TcrExecRuntimeState &state, const TcrExecNode &n
         throw NotImplementedException("Unsupported SQL set operation kind");
     }
 
-    TqexTcrSetOpSpec spec;
-    std::memset(&spec, 0, sizeof(spec));
+    if (kind == TQEX_SETOP_UNION_ALL && ncols > TQEX_TCR_RA_MAX_KEYS) {
+        std::vector<TcrDeviceTable> parts;
+        parts.push_back(std::move(lhs));
+        parts.push_back(std::move(rhs));
+        auto out = ConcatTcrTablesOnGpu(state, parts, node.output_types, node.output_bindings);
+        state.RecordVariant("setop.tcr_native_gpu", "tcr_setop");
+        return out;
+    }
+    TqexTcrSetOpSpec spec{};
     spec.setop_kind = static_cast<int32_t>(kind);
-    spec.num_cols = static_cast<uint32_t>(ncols);
 
     const uint64_t cap = lhs.row_count + rhs.row_count;
     TcrDeviceBuffer d_out_side(cap, state.device_id);
@@ -1662,12 +1549,35 @@ TcrDeviceTable ExecuteSetOpNode(TcrExecRuntimeState &state, const TcrExecNode &n
     EnsureTableFlatOnGpu(lhs, state.device_id);
     EnsureTableFlatOnGpu(rhs, state.device_id);
 
-    std::vector<TqexTcrColumnView> lhs_views;
-    std::vector<TqexTcrColumnView> rhs_views;
-    const TqexTcrTableDesc lhs_desc = lhs.BuildTableDesc(lhs_views);
-    const TqexTcrTableDesc rhs_desc = rhs.BuildTableDesc(rhs_views);
-
-    DispatchTcrSetOp(lhs_desc, rhs_desc, spec, res, state.device_id);
+    {
+        // Compare derived keys, then gather original values (including interval
+        // components) by side and row ID. Never rank two domains separately.
+        auto lk = ShareTcrTable(lhs);
+        auto rk = ShareTcrTable(rhs);
+        for (size_t c = 0; c < ncols; ++c) {
+            if (kind != TQEX_SETOP_UNION_ALL && node.output_types[c].id() == LogicalTypeId::INTERVAL) {
+                lk.columns[c] = TcrTemporalComparisonKey(state, lhs.columns[c]);
+                rk.columns[c] = TcrTemporalComparisonKey(state, rhs.columns[c]);
+            }
+        }
+        if (ncols > TQEX_TCR_RA_MAX_KEYS) {
+            std::vector<TcrDeviceTable> parts;
+            parts.push_back(std::move(lk));
+            parts.push_back(std::move(rk));
+            auto all = ConcatTcrTablesOnGpu(state, parts, node.output_types, node.output_bindings);
+            TcrDeviceTable codes;
+            codes.row_count = cap;
+            codes.device_id = state.device_id;
+            codes.columns.push_back(RankCompositeKeys(state, all.columns, {}));
+            lk = SliceTcrTable(codes, 0, lhs.row_count, state.device_id);
+            rk = SliceTcrTable(codes, lhs.row_count, rhs.row_count, state.device_id);
+        }
+        spec.num_cols = static_cast<uint32_t>(lk.columns.size());
+        std::vector<TqexTcrColumnView> lv, rv;
+        const auto left = lk.BuildTableDesc(lv);
+        const auto right = rk.BuildTableDesc(rv);
+        DispatchTcrSetOp(left, right, spec, res, state.device_id);
+    }
     state.RecordVariant("setop.tcr_native_gpu", "tcr_setop");
     state.RecordKernelLaunch(1ULL);
 

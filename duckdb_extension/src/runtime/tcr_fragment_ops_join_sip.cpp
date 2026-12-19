@@ -10,6 +10,7 @@
 #include "planner/fragment_tpch_ops.hpp"
 #include "runtime/c_abi_bridge.hpp"
 #include "runtime/exec_agg_join_sort_tcr.hpp"
+#include "runtime/fragment_subtree_multi_agg_internal.hpp"
 #include "runtime/table_cache_invalidation.hpp"
 #include "runtime/tcr_primitives_api.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
@@ -31,6 +32,7 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
@@ -99,30 +101,6 @@ struct ScopedSipBloomFilter {
     ScopedSipBloomFilter(const ScopedSipBloomFilter &) = delete;
     ScopedSipBloomFilter &operator=(const ScopedSipBloomFilter &) = delete;
 };
-
-const char *SipJoinVariantToId(int32_t v) {
-    switch (v) {
-    case TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST: return "join.j1_smem_broadcast";
-    case TQEX_JOIN_VARIANT_J2_CHAINED_PROBE: return "join.j2_chained_probe";
-    case TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED: return "join.j3_radix_partitioned";
-    case TQEX_JOIN_VARIANT_J4_SEMI_BLOOM: return "join.j4_semi_bloom";
-    case TQEX_JOIN_VARIANT_J5_RANGE_NLJ: return "join.j5_range_nlj";
-    case TQEX_JOIN_VARIANT_J6_SKEW_COOP: return "join.j6_skew_coop";
-    default: return "join.j2_chained_probe";
-    }
-}
-
-const char *SipJoinVariantToFamily(int32_t v) {
-    switch (v) {
-    case TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST: return "hash_join_smem_broadcast";
-    case TQEX_JOIN_VARIANT_J2_CHAINED_PROBE: return "hash_join_chained_probe";
-    case TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED: return "hash_join_radix_partitioned";
-    case TQEX_JOIN_VARIANT_J4_SEMI_BLOOM: return "hash_join_semi_bloom";
-    case TQEX_JOIN_VARIANT_J5_RANGE_NLJ: return "hash_join_range_nlj";
-    case TQEX_JOIN_VARIANT_J6_SKEW_COOP: return "hash_join_skew_coop";
-    default: return "hash_join_chained_probe";
-    }
-}
 
 bool NodeSubtreeContainsErrorFunc(const TcrExecNode &node) {
     for (size_t i = 0u; i < node.expressions.size(); ++i) {
@@ -883,7 +861,7 @@ bool InlineProjIntoExprSip(unique_ptr<Expression> &expr_ptr, const TcrExecNode &
 bool IsEligibleStarInnerEquiJoin(const TcrExecNode &node) {
     if (node.kind != TcrExecNodeKind::COMPARISON_JOIN || node.join_type != JoinType::INNER ||
         node.children.size() != 2u || !node.children[0] || !node.children[1] ||
-        node.join_conditions.empty() || node.join_conditions.size() > TQEX_HASH_JOIN_MAX_KEYS) {
+        node.join_conditions.empty() || node.join_conditions.size() > UINT32_MAX) {
         return false;
     }
     if (node.join_predicate != nullptr) {
@@ -906,6 +884,23 @@ bool IsEligibleStarInnerEquiJoin(const TcrExecNode &node) {
         }
     }
     return true;
+}
+
+// Widening integer keys preserve equality, NULLs and error behavior, including
+// when a lazy mask skips part of the input. Keep the original payload binding.
+const BoundColumnRefExpression *StarKeyInput(const Expression &key, bool allow_widening) {
+    const Expression *src = &key;
+    if (allow_widening && key.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        const auto &cast = key.Cast<BoundCastExpression>();
+        const auto dst = key.return_type.id();
+        if (cast.try_cast || !cast.child || dst == LogicalTypeId::HUGEINT ||
+            dst == LogicalTypeId::UHUGEINT || !subtree_multi_agg_detail::IsLosslessWideningIntCast(
+                cast.child->return_type.id(), dst)) return nullptr;
+        src = cast.child.get();
+    }
+    if (src->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) return nullptr;
+    const auto &ref = src->Cast<BoundColumnRefExpression>();
+    return ref.depth == 0 ? &ref : nullptr;
 }
 
 bool CanLowerStarAggExpr(const Expression &expr, ExprLoweringSite site) {
@@ -1136,11 +1131,6 @@ bool TryExecuteSipHashJoin(TcrExecRuntimeState &state, const TcrExecNode &node,
                 AddStorageRgPruned(static_cast<int64_t>(active_tz->tz->rg_count()));
             }
         }
-        if (node.join_type == JoinType::SEMI || node.join_type == JoinType::RIGHT_SEMI) {
-            state.RecordVariant("join.j4_semi_bloom", "hash_join_semi_bloom");
-        } else {
-            state.RecordVariant("join.j1_smem_broadcast", "hash_join_smem_broadcast");
-        }
         out_table = MakeEmptySipTable(node.output_types, node.output_bindings, state.device_id);
         return true;
     };
@@ -1361,8 +1351,30 @@ bool TryExecuteSipHashJoin(TcrExecRuntimeState &state, const TcrExecNode &node,
         return finish_empty_sip(false);
     }
 
-    // 5. Probe-side SIP Blocked Bloom bitmask filtering (`tqex_hash_join_v2_probe_bloom_bitmask_v1`).
-    if (bloom.active && probe_table.row_count > 0ULL &&
+    // SEMI keeps the same build input. Both stages use the same ordered equi-key
+    // subsequence and NULL flags. Restrict borrowing to stable column reads.
+    const TqexJoinBloomFilterHandle *semi_bloom = nullptr;
+    if (bloom.active && node.join_type != JoinType::INNER) {
+        bool stable = true;
+        for (size_t e = 0u; e < equi_cond_idxs.size(); ++e) {
+            const TcrExecJoinCondSpec &cond = node.join_conditions[equi_cond_idxs[e]];
+            if (cond.left->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+                cond.right->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+                build_key_cols[e].dtype == TQEX_TCR_VARCHAR) {
+                stable = false;
+                break;
+            }
+        }
+        if (stable) semi_bloom = &bloom.handle;
+    }
+    // A narrow integer domain relative to build rows suggests a dense filter.
+    // Fuse its check into the exact probe, avoiding a separate mask + gather.
+    // Sparse domains, table-level pruning and residuals retain early pruning.
+    const bool fuse_bloom = semi_bloom && !active_tz && !node.join_predicate &&
+        node.join_conditions.size() == 1u && semi_bloom->has_i64_zonemap &&
+        (static_cast<uint64_t>(semi_bloom->max_i64) -
+         static_cast<uint64_t>(semi_bloom->min_i64)) / 2u < build_table.row_count;
+    if (bloom.active && !fuse_bloom && probe_table.row_count > 0ULL &&
         (probe_table.row_count >= build_table.row_count || probe_table.has_filter_bitmask)) {
         std::vector<TcrDeviceColumn> probe_key_cols;
         probe_key_cols.reserve(equi_cond_idxs.size());
@@ -1469,12 +1481,12 @@ bool TryExecuteSipHashJoin(TcrExecRuntimeState &state, const TcrExecNode &node,
                     ov.orig_lhs = &probe_table;
                     ov.d_lhs_orig_ids = &d_surv_ids;
                     ov.lhs_compacted_rows = surviving;
-                    out_table = ExecuteJoinOnTables(state, node, thin_probe, build_table, &ov);
+                    out_table = ExecuteJoinOnTables(state, node, thin_probe, build_table, &ov, semi_bloom);
                 } else {
                     ov.orig_rhs = &probe_table;
                     ov.d_rhs_orig_ids = &d_surv_ids;
                     ov.rhs_compacted_rows = surviving;
-                    out_table = ExecuteJoinOnTables(state, node, build_table, thin_probe, &ov);
+                    out_table = ExecuteJoinOnTables(state, node, build_table, thin_probe, &ov, semi_bloom);
                 }
                 return true;
             }
@@ -1485,9 +1497,9 @@ bool TryExecuteSipHashJoin(TcrExecRuntimeState &state, const TcrExecNode &node,
 
     EnsureCompactedOnGpu(probe_table, state.device_id);
     if (probe_side == 0u) {
-        out_table = ExecuteJoinOnTables(state, node, probe_table, build_table);
+        out_table = ExecuteJoinOnTables(state, node, probe_table, build_table, nullptr, semi_bloom);
     } else {
-        out_table = ExecuteJoinOnTables(state, node, build_table, probe_table);
+        out_table = ExecuteJoinOnTables(state, node, build_table, probe_table, nullptr, semi_bloom);
     }
     return true;
 }
@@ -1512,11 +1524,10 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
     // Check forced variant compatibility cleanly.
     int32_t join_variant_hint = TQEX_JOIN_VARIANT_AUTO;
     if (!state.forced_variant.empty()) {
-        if (state.forced_variant == "join.j1_smem_broadcast") join_variant_hint = TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST;
-        else if (state.forced_variant == "join.j2_chained_probe") join_variant_hint = TQEX_JOIN_VARIANT_J2_CHAINED_PROBE;
-        else if (state.forced_variant == "join.j3_radix_partitioned") join_variant_hint = TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED;
-        else if (!(state.forced_variant == "agg.a0_tree_rle" && agg_node.groups.empty()) &&
-                 !(state.forced_variant == "agg.a4_global_hash" && !agg_node.groups.empty())) {
+        if (TryParseForcedJoinVariant(state.forced_variant, join_variant_hint)) {
+            if (!IsCoreJoinVariant(join_variant_hint)) return false;
+        } else if (!(state.forced_variant == "agg.a0_tree_rle" && agg_node.groups.empty()) &&
+                   !(state.forced_variant == "agg.a4_global_hash" && !agg_node.groups.empty())) {
             return false;
         }
     }
@@ -1629,7 +1640,7 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
             item.agg_op = TQEX_GAGG_OP_COUNT;
             item.kernel_out_dtype = TQEX_TCR_I64;
             item.has_value_expr = true;
-        } else if ((lname == "sum" || lname == "sum_no_overflow" || lname == "fsum") &&
+        } else if ((lname == "sum" || lname == "sum_no_overflow") &&
                    ba.children.size() == 1u) {
             item.has_value_expr = true;
             if (ba.return_type.id() == LogicalTypeId::DOUBLE ||
@@ -1668,9 +1679,11 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
             if (!TryMapLogicalTypeToBridgeDType(vcp->return_type, in_dt)) {
                 return false;
             }
-            // Match PrepareZeroMatHost exact input-type constraints in join_build_probe_core.hip.
+            // I128 inputs need the general aggregate's checked wider accumulator.
+            // The fused two-limb sum only covers products of row counts and <=64-bit values.
             if (item.agg_op == TQEX_GAGG_OP_SUM_I128 &&
-                (in_dt == TQEX_TCR_VARCHAR || in_dt == TQEX_TCR_F32 || in_dt == TQEX_TCR_F64)) {
+                (in_dt == TQEX_TCR_I128 || in_dt == TQEX_TCR_VARCHAR ||
+                 in_dt == TQEX_TCR_F32 || in_dt == TQEX_TCR_F64)) {
                 return false;
             }
             if (item.agg_op >= TQEX_GAGG_OP_SUM_F64 &&
@@ -1698,14 +1711,10 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
         agg_items.push_back(std::move(item));
     }
 
-    // Verify every join condition across all stages is a bare BoundColumnRefExpression.
-    for (uint32_t s = 0u; s < S; ++s) {
-        const TcrExecNode &jn = *stages[s].join_node;
-        for (size_t k = 0u; k < jn.join_conditions.size(); ++k) {
-            if (jn.join_conditions[k].left->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
-                jn.join_conditions[k].right->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-                return false;
-            }
+    // Check eligibility before executing either child.
+    for (const auto &stage : stages) {
+        for (const auto &cond : stage.join_node->join_conditions) {
+            if (!StarKeyInput(*cond.left, S == 1u) || !StarKeyInput(*cond.right, S == 1u)) return false;
         }
     }
 
@@ -1728,7 +1737,6 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
     // Ungrouped -> 1 row (COUNT=0, SUM/AVG/MIN/MAX=NULL); Grouped -> 0 rows!
     if (any_empty_build && state.forced_variant.empty() &&
         !NodeSubtreeContainsErrorFunc(*probe_node)) {
-        state.RecordVariant("join.j2_chained_probe", "hash_join_chained_probe");
         if (inlined_groups.empty()) {
             state.RecordVariant("agg.a0_tree_rle", "ungrouped_fixed_aggregate");
             out_table = MakeEmptyStarUngroupedRow(state, agg_node, agg_items);
@@ -1756,24 +1764,34 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
     //   Combined columns: [build_tables[0..S-1].cols, probe_table.cols]
     //   Stage probe_col_idx: < P -> probe_table.cols[c]; >= P -> earlier build at (idx - P).
     std::vector<uint32_t> bbase(S + 1u, 0u);
-    std::unordered_map<uint64_t, uint32_t> combined_bind_map;
     std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t> > bind_to_owner; // (table_id, col)
 
+    size_t combined = probe_table.columns.size();
+    if (combined > UINT32_MAX || probe_table.bindings.size() > combined) return false;
     for (uint32_t s = 0u; s < S; ++s) {
-        bbase[s + 1u] = bbase[s] + static_cast<uint32_t>(build_tables[s].columns.size());
+        if (build_tables[s].columns.size() > UINT32_MAX - combined ||
+            build_tables[s].bindings.size() > build_tables[s].columns.size()) return false;
+        combined += build_tables[s].columns.size();
         for (size_t c = 0u; c < build_tables[s].bindings.size(); ++c) {
             const uint64_t bk = PackSipBindingKey(build_tables[s].bindings[c]);
-            combined_bind_map[bk] = bbase[s] + static_cast<uint32_t>(c);
             bind_to_owner[bk] = std::make_pair(s, static_cast<uint32_t>(c));
         }
     }
-    const uint32_t P = static_cast<uint32_t>(probe_table.columns.size());
-    const uint32_t total_combined_cols = bbase[S] + P;
     for (size_t c = 0u; c < probe_table.bindings.size(); ++c) {
         const uint64_t bk = PackSipBindingKey(probe_table.bindings[c]);
-        combined_bind_map[bk] = bbase[S] + static_cast<uint32_t>(c);
         bind_to_owner[bk] = std::make_pair(S, static_cast<uint32_t>(c));
     }
+    // Only a single stage can project widened keys, at most one per side and condition.
+    if (S == 1u && stages[0].join_node->join_conditions.size() > (UINT32_MAX - combined) / 2u) return false;
+    auto prepare_key = [&](TcrDeviceTable &table, uint32_t idx, const Expression &key) {
+        if (key.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+            table.columns.push_back(CastColumnOnGpu(state, table.columns[idx], key.return_type));
+            idx = static_cast<uint32_t>(table.columns.size() - 1u);
+        }
+        auto &col = table.columns[idx];
+        if (JoinNeedsFlatKey(col, state.device_id, false)) EnsureFlatOnGpu(col, state.device_id);
+        return idx;
+    };
 
     // Build per-stage `TqexJoinPlanDesc` & `TqexJoinKeySpec`s.
     std::vector<std::vector<TqexJoinKeySpec> > stage_keys(S);
@@ -1788,65 +1806,45 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
 
         for (size_t k = 0u; k < jn.join_conditions.size(); ++k) {
             const TcrExecJoinCondSpec &cond = jn.join_conditions[k];
-            const BoundColumnRefExpression &bref =
-                (stages[s].build_is_left ? *cond.left : *cond.right)
-                    .Cast<BoundColumnRefExpression>();
-            const BoundColumnRefExpression &pref =
-                (stages[s].build_is_left ? *cond.right : *cond.left)
-                    .Cast<BoundColumnRefExpression>();
-
-            std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t> >::const_iterator bit =
-                bind_to_owner.find(PackSipBindingKey(bref.binding));
-            std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t> >::const_iterator pit =
-                bind_to_owner.find(PackSipBindingKey(pref.binding));
+            const Expression &bexpr = stages[s].build_is_left ? *cond.left : *cond.right;
+            const Expression &pexpr = stages[s].build_is_left ? *cond.right : *cond.left;
+            const auto bit = bind_to_owner.find(PackSipBindingKey(StarKeyInput(bexpr, S == 1u)->binding));
+            const auto pit = bind_to_owner.find(PackSipBindingKey(StarKeyInput(pexpr, S == 1u)->binding));
             if (bit == bind_to_owner.end() || pit == bind_to_owner.end() ||
                 bit->second.first != s) {
                 return false;
             }
             const uint32_t p_owner = pit->second.first;
-            uint32_t p_col_idx = 0u;
-            if (p_owner == S) {
-                p_col_idx = pit->second.second; // fact/probe column (< P)
-            } else if (p_owner < s) {
-                p_col_idx = P + bbase[p_owner] + pit->second.second; // earlier build col (>= P)
-            } else {
-                return false;
-            }
-
-            // Ensure FIXED_COMP_REF join key columns are flattened (width-safe for core join).
-            if (build_tables[s].columns[bit->second.second].storage_kind ==
-                    TQEX_TCR_STORAGE_FIXED_COMP_REF ||
-                (state.device_id != 0 &&
-                 build_tables[s].columns[bit->second.second].IsStoreRef())) {
-                EnsureFlatOnGpu(build_tables[s].columns[bit->second.second], state.device_id);
-            }
-            TcrDeviceColumn &pcol_ref = (p_owner == S)
-                                            ? probe_table.columns[pit->second.second]
-                                            : build_tables[p_owner].columns[pit->second.second];
-            if (pcol_ref.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF ||
-                (state.device_id != 0 && pcol_ref.IsStoreRef())) {
-                EnsureFlatOnGpu(pcol_ref, state.device_id);
-            }
-            if (build_tables[s].columns[bit->second.second].dtype != pcol_ref.dtype) {
-                return false;
-            }
+            if (p_owner != S && p_owner >= s) return false;
+            TcrDeviceTable &pt = p_owner == S ? probe_table : build_tables[p_owner];
+            const uint32_t bi = prepare_key(build_tables[s], bit->second.second, bexpr);
+            const uint32_t pi = prepare_key(pt, pit->second.second, pexpr);
+            if (build_tables[s].columns[bi].dtype != pt.columns[pi].dtype) return false;
 
             TqexJoinKeySpec &ks = stage_keys[s][k];
             std::memset(&ks, 0, sizeof(ks));
-            ks.build_col_idx = bit->second.second;
-            ks.probe_col_idx = p_col_idx;
+            ks.build_col_idx = bi;
+            ks.probe_col_idx = p_owner == S ? pi :
+                static_cast<uint32_t>(probe_table.columns.size()) + bbase[p_owner] + pi;
             ks.cmp_op = static_cast<uint8_t>(TQEX_JOIN_CMP_EQ);
             if (cond.comparison == ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
                 ks.is_not_distinct_from = 1u;
-                ndf_mask |= (1u << static_cast<uint32_t>(k));
+                ndf_mask |= JoinNullSafeBit(k);
             }
         }
+        bbase[s + 1u] = bbase[s] + static_cast<uint32_t>(build_tables[s].columns.size());
         stage_plans[s].num_keys = static_cast<uint32_t>(stage_keys[s].size());
         stage_plans[s].is_not_distinct_from_mask = ndf_mask;
         stage_plans[s].keys = &stage_keys[s][0];
     }
 
     // Build `TqexGroupAggPlanDesc` over the combined column space [build_tables..., probe_table].
+    // Compute offsets after key projection so payloads keep their original column types.
+    const uint32_t total_combined_cols = bbase[S] + static_cast<uint32_t>(probe_table.columns.size());
+    std::unordered_map<uint64_t, uint32_t> combined_bind_map;
+    for (const auto &kv : bind_to_owner) {
+        combined_bind_map[kv.first] = bbase[kv.second.first] + kv.second.second;
+    }
     const uint32_t nk = static_cast<uint32_t>(inlined_groups.size());
     const uint32_t na = static_cast<uint32_t>(agg_items.size());
     std::vector<TqexGroupKeySpec> agg_key_specs(nk);
@@ -2033,8 +2031,7 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
         return false;
     }
 
-    state.RecordVariant(SipJoinVariantToId(join_res.executed_variant),
-                        SipJoinVariantToFamily(join_res.executed_variant));
+    RecordExecutedJoinVariant(state, join_res.executed_variant);
     if (nk == 0u) {
         state.RecordVariant("agg.a0_tree_rle", "ungrouped_fixed_aggregate");
     } else {
@@ -2152,7 +2149,8 @@ bool TryExecuteScalarSubqueryJoinRhs(TcrExecRuntimeState &state, const TcrExecNo
         return false;
     }
     // Honor forced join variants honestly via standard ExecuteJoinOnTables.
-    if (!state.forced_variant.empty() && state.forced_variant.rfind("join.", 0u) == 0u) {
+    int32_t forced_join = TQEX_JOIN_VARIANT_AUTO;
+    if (TryParseForcedJoinVariant(state.forced_variant, forced_join)) {
         return false;
     }
 

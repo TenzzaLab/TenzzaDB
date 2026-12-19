@@ -29,6 +29,7 @@ enum ColLayout : int32_t {
     COL_VARCHAR_DICT = 4,
     COL_VARCHAR_NATIVE_COMP = 5,
     COL_FIXED_COMP = 6,
+    COL_FIXED_128 = 7, // immutable wide base values exposed only by a read lease
 };
 
 enum TqexValidityKind : int32_t {

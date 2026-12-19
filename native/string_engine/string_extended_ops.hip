@@ -6,9 +6,30 @@
 //   - tqex_string_case_when_v1:     Generic multi-branch VARCHAR CASE WHEN (1..32+ branches, mixed encodings)
 
 #include "string_engine/string_extended_ops_common.hpp"
+#include "string_engine/string_literal_replace.hpp"
 
 namespace tqex_string_ext {
 namespace {
+
+// Keep the two status words and the exact 64-bit allocation size in one transfer.
+struct StringMeasureMeta {
+    uint32_t flags[2]; // Any NULL, then the operator's error flags.
+    unsigned long long total_bytes;
+};
+static_assert(sizeof(StringMeasureMeta) == 16u, "unexpected string metadata layout");
+
+// The measure kernel writes offsets[0] and each length once. The scan fills offsets[1..rows]
+// directly. A wrapped prefix is never consumed: the exact total and error flags are checked
+// before the copy kernel can run or the output buffers can be released to the caller.
+inline bool FinishStringMeasure(hipStream_t stream, void *temp, size_t temp_bytes,
+                                const uint32_t *lengths, uint32_t *offsets, size_t rows,
+                                const StringMeasureMeta *device, StringMeasureMeta *host) {
+    return !HipFail(hipGetLastError()) &&
+           !HipFail(tqex_tcr_prim::InclusiveSum(temp, temp_bytes, lengths, offsets + 1, rows,
+                                                stream)) &&
+           !HipFail(hipMemcpyAsync(host, device, sizeof(*host), hipMemcpyDeviceToHost, stream)) &&
+           !HipFail(hipStreamSynchronize(stream));
+}
 
 // ---------------------------------------------------------------------------
 // 1. CONCAT / || / CONCAT_WS Kernels
@@ -17,14 +38,14 @@ namespace {
 __global__ void ConcatMeasureKernel(const ExtStrInputDev *__restrict__ d_inputs,
                                     uint32_t num_inputs, uint8_t mode, uint32_t sep_len,
                                     uint64_t row_count, uint32_t *__restrict__ d_row_len,
-                                    uint32_t *__restrict__ dst_lengths,
+                                    uint32_t *__restrict__ dst_offsets,
                                     uint64_t *__restrict__ dst_valid,
                                     uint32_t *__restrict__ d_flags,
                                     unsigned long long *__restrict__ d_total_bytes) {
     __shared__ uint8_t s_valid[kBlockThreads];
     __shared__ uint64_t s_bytes[kBlockThreads];
     const uint32_t tid = threadIdx.x;
-    if (blockIdx.x == 0u && tid == 0u) d_row_len[row_count] = 0u;
+    if (blockIdx.x == 0u && tid == 0u) dst_offsets[0] = 0u;
 
     uint32_t l_null = 0u;
     uint32_t l_ovf = 0u;
@@ -121,7 +142,6 @@ __global__ void ConcatMeasureKernel(const ExtStrInputDev *__restrict__ d_inputs,
                 }
             }
             d_row_len[row] = out_len;
-            dst_lengths[row] = out_len;
             tbytes += static_cast<uint64_t>(out_len);
         }
         PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
@@ -160,18 +180,29 @@ __global__ void ConcatCopyKernel(const ExtStrInputDev *__restrict__ d_inputs, ui
 // 2. REPLACE and SPLIT_PART Kernels (Raw + Inline Streaming FSST)
 // ---------------------------------------------------------------------------
 
-template <bool AllowLargeBuf>
+struct LiteralCursor {
+    ExtStrRowRawOrFsst src;
+    ExtFsstCursor pos;
+    __device__ __forceinline__ bool Next(uint8_t &byte) {
+        if (src.is_fsst) return pos.NextByte(src.ptr, src.len, src.fsst_syms, src.fsst_slens, byte);
+        if (pos.ci >= src.len) return false;
+        byte = src.ptr[pos.ci++];
+        return true;
+    }
+};
+
+template <bool AllowLargeBuf, bool Literal = false>
 __global__ void ReplaceMeasureKernel(ExtStrInputDev src, const uint8_t *__restrict__ d_from,
-                                     uint32_t from_len, uint32_t to_len, uint64_t row_count,
+                                     uint32_t from_len, uint32_t to_len, uint8_t mode, uint64_t row_count,
                                      uint32_t *__restrict__ d_row_len,
-                                     uint32_t *__restrict__ dst_lengths,
+                                     uint32_t *__restrict__ dst_offsets,
                                      uint64_t *__restrict__ dst_valid,
                                      uint32_t *__restrict__ d_flags,
                                      unsigned long long *__restrict__ d_total_bytes) {
     __shared__ uint8_t s_valid[kBlockThreads];
     __shared__ uint64_t s_bytes[kBlockThreads];
     const uint32_t tid = threadIdx.x;
-    if (blockIdx.x == 0u && tid == 0u) d_row_len[row_count] = 0u;
+    if (blockIdx.x == 0u && tid == 0u) dst_offsets[0] = 0u;
 
     uint32_t l_null = 0u, l_ovf = 0u, l_unsup = 0u;
     uint64_t tbytes = 0ULL;
@@ -188,8 +219,19 @@ __global__ void ReplaceMeasureKernel(ExtStrInputDev src, const uint8_t *__restri
             } else {
                 vf = 1u;
                 bool unsup = false;
-                if (!MeasureReplaceRowDev<AllowLargeBuf>(sp, d_from, from_len, to_len, out_len,
-                                                         unsup)) {
+                bool fits;
+                if (!sp.is_fsst && from_len == to_len) {
+                    // Equal-width substitutions preserve raw byte length in every literal mode.
+                    out_len = sp.len;
+                    fits = true;
+                } else if constexpr (Literal) {
+                    fits = ReplaceLiteral<false>(LiteralCursor{sp, {}}, mode, d_from, from_len,
+                                                  nullptr, to_len, nullptr, out_len);
+                } else {
+                    fits = MeasureReplaceRowDev<AllowLargeBuf>(sp, d_from, from_len, to_len,
+                                                              out_len, unsup);
+                }
+                if (!fits) {
                     l_ovf = 1u;
                     out_len = 0u;
                 } else if (unsup) {
@@ -198,7 +240,6 @@ __global__ void ReplaceMeasureKernel(ExtStrInputDev src, const uint8_t *__restri
                 }
             }
             d_row_len[row] = out_len;
-            dst_lengths[row] = out_len;
             tbytes += static_cast<uint64_t>(out_len);
         }
         PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
@@ -209,10 +250,10 @@ __global__ void ReplaceMeasureKernel(ExtStrInputDev src, const uint8_t *__restri
     if (l_unsup) atomicOr(&d_flags[1], kExtFlagUnsup);
 }
 
-template <bool AllowLargeBuf>
+template <bool AllowLargeBuf, bool Literal = false>
 __global__ void ReplaceCopyKernel(ExtStrInputDev src, const uint8_t *__restrict__ d_from,
                                   uint32_t from_len, const uint8_t *__restrict__ d_to,
-                                  uint32_t to_len, const uint32_t *__restrict__ dst_offsets,
+                                  uint32_t to_len, uint8_t mode, const uint32_t *__restrict__ dst_offsets,
                                   const uint32_t *__restrict__ d_row_len, uint64_t row_count,
                                   uint8_t *__restrict__ dst_chars) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
@@ -221,8 +262,14 @@ __global__ void ReplaceCopyKernel(ExtStrInputDev src, const uint8_t *__restrict_
         if (d_row_len[row] == 0u) continue;
         ExtStrRowRawOrFsst sp{};
         if (!ReadExtStrRowSpanDev(src, row, sp)) continue;
-        CopyReplaceRowDev<AllowLargeBuf>(dst_chars + dst_offsets[row], sp, d_from, from_len, d_to,
-                                         to_len);
+        if constexpr (Literal) {
+            uint32_t len = 0u;
+            ReplaceLiteral<true>(LiteralCursor{sp, {}}, mode, d_from, from_len, d_to, to_len,
+                                 dst_chars + dst_offsets[row], len);
+        } else {
+            CopyReplaceRowDev<AllowLargeBuf>(dst_chars + dst_offsets[row], sp, d_from, from_len,
+                                             d_to, to_len);
+        }
     }
 }
 
@@ -231,14 +278,14 @@ __global__ void SplitPartMeasureKernel(ExtStrInputDev src, const uint8_t *__rest
                                        uint32_t delim_len, int64_t part_idx, uint64_t row_count,
                                        uint32_t *__restrict__ d_rel_off,
                                        uint32_t *__restrict__ d_row_len,
-                                       uint32_t *__restrict__ dst_lengths,
+                                       uint32_t *__restrict__ dst_offsets,
                                        uint64_t *__restrict__ dst_valid,
                                        uint32_t *__restrict__ d_flags,
                                        unsigned long long *__restrict__ d_total_bytes) {
     __shared__ uint8_t s_valid[kBlockThreads];
     __shared__ uint64_t s_bytes[kBlockThreads];
     const uint32_t tid = threadIdx.x;
-    if (blockIdx.x == 0u && tid == 0u) d_row_len[row_count] = 0u;
+    if (blockIdx.x == 0u && tid == 0u) dst_offsets[0] = 0u;
 
     uint32_t l_null = 0u, l_ovf = 0u, l_unsup = 0u;
     uint64_t tbytes = 0ULL;
@@ -270,7 +317,6 @@ __global__ void SplitPartMeasureKernel(ExtStrInputDev src, const uint8_t *__rest
             }
             d_rel_off[row] = rel;
             d_row_len[row] = out_len;
-            dst_lengths[row] = out_len;
             tbytes += static_cast<uint64_t>(out_len);
         }
         PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
@@ -1437,7 +1483,7 @@ __global__ void RegexExtractMeasureKernel(ExtStrInputDev src,
                                           uint8_t empty_group_fast, uint64_t row_count,
                                           uint32_t *__restrict__ d_rel_off,
                                           uint32_t *__restrict__ d_row_len,
-                                          uint32_t *__restrict__ dst_lengths,
+                                          uint32_t *__restrict__ dst_offsets,
                                           uint64_t *__restrict__ dst_valid,
                                           uint32_t *__restrict__ d_flags,
                                           unsigned long long *__restrict__ d_total_bytes) {
@@ -1445,7 +1491,7 @@ __global__ void RegexExtractMeasureKernel(ExtStrInputDev src,
     __shared__ uint64_t s_bytes[kBlockThreads];
     __shared__ RegexProgramDev s_prog;
     const uint32_t tid = threadIdx.x;
-    if (blockIdx.x == 0u && tid == 0u) d_row_len[row_count] = 0u;
+    if (blockIdx.x == 0u && tid == 0u) dst_offsets[0] = 0u;
     if (empty_group_fast == 0u) {
         for (size_t off = static_cast<size_t>(tid) * 4u; off < sizeof(RegexProgramDev);
              off += static_cast<size_t>(kBlockThreads) * 4u) {
@@ -1507,7 +1553,6 @@ __global__ void RegexExtractMeasureKernel(ExtStrInputDev src,
             }
             d_rel_off[row] = rel;
             d_row_len[row] = out_len;
-            dst_lengths[row] = out_len;
             tbytes += static_cast<uint64_t>(out_len);
         }
         PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
@@ -1528,14 +1573,14 @@ __global__ void CaseWhenMeasureKernel(const ExtBoolInputDev *__restrict__ d_cond
                                       uint32_t num_branches, uint8_t has_else, uint64_t row_count,
                                       uint16_t *__restrict__ d_win_branch,
                                       uint32_t *__restrict__ d_row_len,
-                                      uint32_t *__restrict__ dst_lengths,
+                                      uint32_t *__restrict__ dst_offsets,
                                       uint64_t *__restrict__ dst_valid,
                                       uint32_t *__restrict__ d_flags,
                                       unsigned long long *__restrict__ d_total_bytes) {
     __shared__ uint8_t s_valid[kBlockThreads];
     __shared__ uint64_t s_bytes[kBlockThreads];
     const uint32_t tid = threadIdx.x;
-    if (blockIdx.x == 0u && tid == 0u) d_row_len[row_count] = 0u;
+    if (blockIdx.x == 0u && tid == 0u) dst_offsets[0] = 0u;
 
     uint32_t l_null = 0u, l_ovf = 0u;
     uint64_t tbytes = 0ULL;
@@ -1571,7 +1616,6 @@ __global__ void CaseWhenMeasureKernel(const ExtBoolInputDev *__restrict__ d_cond
                 }
             }
             d_row_len[row] = out_len;
-            dst_lengths[row] = out_len;
             tbytes += static_cast<uint64_t>(out_len);
         }
         PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
@@ -1634,7 +1678,7 @@ int32_t tqex_string_concat_v1(const TqexTcrColumnView *inputs, uint32_t num_inpu
             return TQEX_STRING_ERR_INVALID_ARG;
         }
     }
-    if (total_rows >= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+    if (total_rows >= std::numeric_limits<size_t>::max() / sizeof(uint32_t)) {
         return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
     }
 
@@ -1681,19 +1725,19 @@ int32_t tqex_string_concat_v1(const TqexTcrColumnView *inputs, uint32_t num_inpu
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
 
-    const size_t scan_count = static_cast<size_t>(total_rows) + 1u;
+    const size_t scan_count = static_cast<size_t>(total_rows);
     size_t scan_temp = 0u;
-    if (HipFail(tqex_tcr_prim::ExclusiveSum(nullptr, scan_temp,
+    if (HipFail(tqex_tcr_prim::InclusiveSum(nullptr, scan_temp,
                                             static_cast<const uint32_t *>(nullptr),
                                             static_cast<uint32_t *>(nullptr), scan_count,
                                             nullptr))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
 
-    size_t need = kScratchAlign * 2u;
+    size_t need = kScratchAlign;
     if (!AddAligned(need, num_inputs, sizeof(ExtStrInputDev)) ||
         (mode == 2u && sep_len > 0u && !AddAligned(need, sep_len, 1u)) ||
-        !AddAligned(need, scan_count, sizeof(uint32_t)) || !AddAligned(need, scan_temp, 1u)) {
+        !AddAligned(need, scan_temp, 1u)) {
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
 
@@ -1705,21 +1749,20 @@ int32_t tqex_string_concat_v1(const TqexTcrColumnView *inputs, uint32_t num_inpu
     if (!fence.Wait(stream)) return TQEX_STRING_ERR_KERNEL_LAUNCH;
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
-    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
-    auto *d_total_bytes = ba.Alloc<unsigned long long>(1u);
+    auto *d_meta = ba.Alloc<StringMeasureMeta>(1u);
     ExtStrInputDev *d_inputs = ba.Alloc<ExtStrInputDev>(num_inputs);
     uint8_t *d_sep = (mode == 2u && sep_len > 0u) ? ba.Alloc<uint8_t>(sep_len) : nullptr;
-    uint32_t *d_row_len = ba.Alloc<uint32_t>(scan_count);
+    auto *d_row_len = static_cast<uint32_t *>(b_lengths.ptr);
+    auto *d_offsets = static_cast<uint32_t *>(b_offsets.ptr);
     const size_t temp_alloc = AlignUp(scan_temp == 0u ? kScratchAlign : scan_temp);
     void *d_temp = ba.AllocBytes(temp_alloc);
-    if (!d_flags || !d_total_bytes || !d_inputs || (mode == 2u && sep_len > 0u && !d_sep) ||
-        !d_row_len || !d_temp) {
+    if (!d_meta || !d_inputs || (mode == 2u && sep_len > 0u && !d_sep) ||
+        !d_temp) {
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
 
     guard.dirty = true;
-    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
-        HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream)) ||
+    if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(*d_meta), stream)) ||
         HipFail(hipMemcpyAsync(d_inputs, h_inputs.data(), num_inputs * sizeof(ExtStrInputDev),
                                hipMemcpyHostToDevice, stream)) ||
         (mode == 2u && sep_len > 0u &&
@@ -1730,50 +1773,34 @@ int32_t tqex_string_concat_v1(const TqexTcrColumnView *inputs, uint32_t num_inpu
     const uint32_t grid = GridBlocksFor(total_rows);
     ConcatMeasureKernel<<<grid, kBlockThreads, 0, stream>>>(
         d_inputs, num_inputs, mode, (mode == 2u) ? sep_len : 0u, total_rows, d_row_len,
-        static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr), d_flags,
-        d_total_bytes);
-    if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
-
-    struct HostMeta {
-        uint32_t any_null;
-        uint32_t ovf;
-        unsigned long long total_bytes;
-    };
-    auto *hm = reinterpret_cast<HostMeta *>(sc.h_meta());
-    if (HipFail(hipMemcpyAsync(&hm->any_null, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
-                               stream)) ||
-        HipFail(hipMemcpyAsync(&hm->total_bytes, d_total_bytes, sizeof(unsigned long long),
-                               hipMemcpyDeviceToHost, stream)) ||
-        HipFail(hipStreamSynchronize(stream))) {
+        d_offsets, static_cast<uint64_t *>(b_valid.ptr), d_meta->flags, &d_meta->total_bytes);
+    auto *hm = reinterpret_cast<StringMeasureMeta *>(sc.h_meta());
+    if (!FinishStringMeasure(stream, d_temp, temp_alloc, d_row_len, d_offsets, scan_count,
+                             d_meta, hm)) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
     guard.dirty = false;
 
     const uint64_t total_bytes = static_cast<uint64_t>(hm->total_bytes);
-    if (hm->ovf != 0u || total_bytes > kMaxExtOutBytes) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
+    if (hm->flags[1] != 0u || total_bytes > kMaxExtOutBytes) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
     if (total_bytes > 0ULL && !b_data.Alloc(total_bytes)) return TQEX_STRING_ERR_DEVICE_ALLOC;
 
-    guard.dirty = true;
-    size_t exec_temp = temp_alloc;
-    if (HipFail(tqex_tcr_prim::ExclusiveSum(d_temp, exec_temp, d_row_len,
-                                            static_cast<uint32_t *>(b_offsets.ptr), scan_count,
-                                            stream))) {
-        return TQEX_STRING_ERR_KERNEL_LAUNCH;
-    }
     if (total_bytes > 0ULL) {
+        guard.dirty = true;
         ConcatCopyKernel<<<grid, kBlockThreads, 0, stream>>>(
             d_inputs, num_inputs, mode, d_sep, (mode == 2u) ? sep_len : 0u,
-            static_cast<const uint32_t *>(b_offsets.ptr), d_row_len, total_rows,
+            d_offsets, d_row_len, total_rows,
             static_cast<uint8_t *>(b_data.ptr));
-        if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+        if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+            return TQEX_STRING_ERR_KERNEL_LAUNCH;
+        }
+        guard.dirty = false;
     }
-    if (HipFail(hipStreamSynchronize(stream))) return TQEX_STRING_ERR_KERNEL_LAUNCH;
-    guard.dirty = false;
 
     dst_out->data = b_data.Release();
     dst_out->offsets = static_cast<uint32_t *>(b_offsets.Release());
     dst_out->lengths = static_cast<uint32_t *>(b_lengths.Release());
-    if (mode == 1u && hm->any_null != 0u) {
+    if (mode == 1u && hm->flags[0] != 0u) {
         dst_out->valid_bits = static_cast<uint64_t *>(b_valid.Release());
         dst_out->has_nulls = 1u;
     } else {
@@ -1794,9 +1821,10 @@ int32_t tqex_string_replace_split_v1(const TqexTcrColumnView *src_col, uint8_t o
     if (!dst_out) return TQEX_STRING_ERR_INVALID_ARG;
     ResetOutView(dst_out, TQEX_TCR_VARCHAR);
     if (!src_col) return TQEX_STRING_ERR_INVALID_ARG;
-    if (op_mode > 1u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
+    if (op_mode > TQEX_REPLACE_LITERAL_WHOLE) return TQEX_STRING_ERR_UNSUPPORTED_OP;
+    const bool replace = op_mode != TQEX_SPLIT_PART;
     if (arg1_len > 0u && !h_arg1) return TQEX_STRING_ERR_INVALID_ARG;
-    if (op_mode == 0u && arg2_len > 0u && !h_arg2_or_null) return TQEX_STRING_ERR_INVALID_ARG;
+    if (replace && arg2_len > 0u && !h_arg2_or_null) return TQEX_STRING_ERR_INVALID_ARG;
     if (op_mode == 1u && split_part_index == 0) return TQEX_STRING_ERR_UNSUPPORTED_OP;
 
     const int32_t drc = ValidateDevice(device_id);
@@ -1809,7 +1837,7 @@ int32_t tqex_string_replace_split_v1(const TqexTcrColumnView *src_col, uint8_t o
 
     const uint64_t rows = src_dev.row_count;
     if (rows == 0ULL) return TQEX_STRING_OK;
-    if (rows >= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+    if (rows >= std::numeric_limits<size_t>::max() / sizeof(uint32_t)) {
         return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
     }
 
@@ -1824,20 +1852,20 @@ int32_t tqex_string_replace_split_v1(const TqexTcrColumnView *src_col, uint8_t o
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
 
-    const size_t scan_count = static_cast<size_t>(rows) + 1u;
+    const size_t scan_count = static_cast<size_t>(rows);
     size_t scan_temp = 0u;
-    if (HipFail(tqex_tcr_prim::ExclusiveSum(nullptr, scan_temp,
+    if (HipFail(tqex_tcr_prim::InclusiveSum(nullptr, scan_temp,
                                             static_cast<const uint32_t *>(nullptr),
                                             static_cast<uint32_t *>(nullptr), scan_count,
                                             nullptr))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
 
-    size_t need = kScratchAlign * 2u;
+    size_t need = kScratchAlign;
     if ((arg1_len > 0u && !AddAligned(need, arg1_len, 1u)) ||
-        (op_mode == 0u && arg2_len > 0u && !AddAligned(need, arg2_len, 1u)) ||
+        (replace && arg2_len > 0u && !AddAligned(need, arg2_len, 1u)) ||
         (op_mode == 1u && !AddAligned(need, static_cast<size_t>(rows), sizeof(uint32_t))) ||
-        !AddAligned(need, scan_count, sizeof(uint32_t)) || !AddAligned(need, scan_temp, 1u)) {
+        !AddAligned(need, scan_temp, 1u)) {
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
 
@@ -1849,26 +1877,25 @@ int32_t tqex_string_replace_split_v1(const TqexTcrColumnView *src_col, uint8_t o
     if (!fence.Wait(stream)) return TQEX_STRING_ERR_KERNEL_LAUNCH;
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
-    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
-    auto *d_total_bytes = ba.Alloc<unsigned long long>(1u);
+    auto *d_meta = ba.Alloc<StringMeasureMeta>(1u);
     uint8_t *d_arg1 = (arg1_len > 0u) ? ba.Alloc<uint8_t>(arg1_len) : nullptr;
-    uint8_t *d_arg2 = (op_mode == 0u && arg2_len > 0u) ? ba.Alloc<uint8_t>(arg2_len) : nullptr;
+    uint8_t *d_arg2 = (replace && arg2_len > 0u) ? ba.Alloc<uint8_t>(arg2_len) : nullptr;
     uint32_t *d_rel_off = (op_mode == 1u) ? ba.Alloc<uint32_t>(static_cast<size_t>(rows)) : nullptr;
-    uint32_t *d_row_len = ba.Alloc<uint32_t>(scan_count);
+    auto *d_row_len = static_cast<uint32_t *>(b_lengths.ptr);
+    auto *d_offsets = static_cast<uint32_t *>(b_offsets.ptr);
     const size_t temp_alloc = AlignUp(scan_temp == 0u ? kScratchAlign : scan_temp);
     void *d_temp = ba.AllocBytes(temp_alloc);
-    if (!d_flags || !d_total_bytes || (arg1_len > 0u && !d_arg1) ||
-        (op_mode == 0u && arg2_len > 0u && !d_arg2) || (op_mode == 1u && !d_rel_off) ||
-        !d_row_len || !d_temp) {
+    if (!d_meta || (arg1_len > 0u && !d_arg1) ||
+        (replace && arg2_len > 0u && !d_arg2) || (op_mode == 1u && !d_rel_off) ||
+        !d_temp) {
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
 
     guard.dirty = true;
-    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
-        HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream)) ||
+    if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(*d_meta), stream)) ||
         (arg1_len > 0u &&
          HipFail(hipMemcpyAsync(d_arg1, h_arg1, arg1_len, hipMemcpyHostToDevice, stream))) ||
-        (op_mode == 0u && arg2_len > 0u &&
+        (replace && arg2_len > 0u &&
          HipFail(hipMemcpyAsync(d_arg2, h_arg2_or_null, arg2_len, hipMemcpyHostToDevice,
                                 stream)))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
@@ -1876,89 +1903,79 @@ int32_t tqex_string_replace_split_v1(const TqexTcrColumnView *src_col, uint8_t o
 
     const uint32_t grid = GridBlocksFor(rows);
     const bool allow_large_buf = (src_dev.kind == kInVNativeFsst && arg1_len > kFsstStreamMatchMax);
-    if (op_mode == 0u) {
-        if (allow_large_buf) {
+    if (replace) {
+        if (op_mode != TQEX_REPLACE_ALL) {
+            ReplaceMeasureKernel<false, true><<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, d_arg1, arg1_len, arg2_len, op_mode, rows, d_row_len,
+                d_offsets, static_cast<uint64_t *>(b_valid.ptr), d_meta->flags, &d_meta->total_bytes);
+        } else if (allow_large_buf) {
             ReplaceMeasureKernel<true><<<grid, kBlockThreads, 0, stream>>>(
-                src_dev, d_arg1, arg1_len, arg2_len, rows, d_row_len,
-                static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr),
-                d_flags, d_total_bytes);
+                src_dev, d_arg1, arg1_len, arg2_len, op_mode, rows, d_row_len,
+                d_offsets, static_cast<uint64_t *>(b_valid.ptr), d_meta->flags, &d_meta->total_bytes);
         } else {
             ReplaceMeasureKernel<false><<<grid, kBlockThreads, 0, stream>>>(
-                src_dev, d_arg1, arg1_len, arg2_len, rows, d_row_len,
-                static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr),
-                d_flags, d_total_bytes);
+                src_dev, d_arg1, arg1_len, arg2_len, op_mode, rows, d_row_len,
+                d_offsets, static_cast<uint64_t *>(b_valid.ptr), d_meta->flags, &d_meta->total_bytes);
         }
     } else {
         if (allow_large_buf) {
             SplitPartMeasureKernel<true><<<grid, kBlockThreads, 0, stream>>>(
                 src_dev, d_arg1, arg1_len, split_part_index, rows, d_rel_off, d_row_len,
-                static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr),
-                d_flags, d_total_bytes);
+                d_offsets, static_cast<uint64_t *>(b_valid.ptr), d_meta->flags, &d_meta->total_bytes);
         } else {
             SplitPartMeasureKernel<false><<<grid, kBlockThreads, 0, stream>>>(
                 src_dev, d_arg1, arg1_len, split_part_index, rows, d_rel_off, d_row_len,
-                static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr),
-                d_flags, d_total_bytes);
+                d_offsets, static_cast<uint64_t *>(b_valid.ptr), d_meta->flags, &d_meta->total_bytes);
         }
     }
-    if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
-
-    struct HostMeta {
-        uint32_t any_null;
-        uint32_t err_flags;
-        unsigned long long total_bytes;
-    };
-    auto *hm = reinterpret_cast<HostMeta *>(sc.h_meta());
-    if (HipFail(hipMemcpyAsync(&hm->any_null, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
-                               stream)) ||
-        HipFail(hipMemcpyAsync(&hm->total_bytes, d_total_bytes, sizeof(unsigned long long),
-                               hipMemcpyDeviceToHost, stream)) ||
-        HipFail(hipStreamSynchronize(stream))) {
+    auto *hm = reinterpret_cast<StringMeasureMeta *>(sc.h_meta());
+    if (!FinishStringMeasure(stream, d_temp, temp_alloc, d_row_len, d_offsets, scan_count,
+                             d_meta, hm)) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
     guard.dirty = false;
 
-    if ((hm->err_flags & kExtFlagUnsup) != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
+    if ((hm->flags[1] & kExtFlagUnsup) != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
     const uint64_t total_bytes = static_cast<uint64_t>(hm->total_bytes);
-    if ((hm->err_flags & kExtFlagOvf) != 0u || total_bytes > kMaxExtOutBytes) {
+    if ((hm->flags[1] & kExtFlagOvf) != 0u || total_bytes > kMaxExtOutBytes) {
         return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
     }
     if (total_bytes > 0ULL && !b_data.Alloc(total_bytes)) return TQEX_STRING_ERR_DEVICE_ALLOC;
 
-    guard.dirty = true;
-    size_t exec_temp = temp_alloc;
-    if (HipFail(tqex_tcr_prim::ExclusiveSum(d_temp, exec_temp, d_row_len,
-                                            static_cast<uint32_t *>(b_offsets.ptr), scan_count,
-                                            stream))) {
-        return TQEX_STRING_ERR_KERNEL_LAUNCH;
-    }
     if (total_bytes > 0ULL) {
-        if (op_mode == 0u) {
-            if (allow_large_buf) {
+        guard.dirty = true;
+        if (replace) {
+            if (op_mode != TQEX_REPLACE_ALL) {
+                ReplaceCopyKernel<false, true><<<grid, kBlockThreads, 0, stream>>>(
+                    src_dev, d_arg1, arg1_len, d_arg2, arg2_len, op_mode,
+                    d_offsets, d_row_len, rows,
+                    static_cast<uint8_t *>(b_data.ptr));
+            } else if (allow_large_buf) {
                 ReplaceCopyKernel<true><<<grid, kBlockThreads, 0, stream>>>(
-                    src_dev, d_arg1, arg1_len, d_arg2, arg2_len,
-                    static_cast<const uint32_t *>(b_offsets.ptr), d_row_len, rows,
+                    src_dev, d_arg1, arg1_len, d_arg2, arg2_len, op_mode,
+                    d_offsets, d_row_len, rows,
                     static_cast<uint8_t *>(b_data.ptr));
             } else {
                 ReplaceCopyKernel<false><<<grid, kBlockThreads, 0, stream>>>(
-                    src_dev, d_arg1, arg1_len, d_arg2, arg2_len,
-                    static_cast<const uint32_t *>(b_offsets.ptr), d_row_len, rows,
+                    src_dev, d_arg1, arg1_len, d_arg2, arg2_len, op_mode,
+                    d_offsets, d_row_len, rows,
                     static_cast<uint8_t *>(b_data.ptr));
             }
         } else {
             SliceCopyFromInputKernel<<<grid, kBlockThreads, 0, stream>>>(
-                src_dev, d_rel_off, static_cast<const uint32_t *>(b_offsets.ptr), d_row_len, rows,
+                src_dev, d_rel_off, d_offsets, d_row_len, rows,
                 static_cast<uint8_t *>(b_data.ptr));
         }
-        if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+        if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+            return TQEX_STRING_ERR_KERNEL_LAUNCH;
+        }
+        guard.dirty = false;
     }
-    if (HipFail(hipStreamSynchronize(stream))) return TQEX_STRING_ERR_KERNEL_LAUNCH;
-    guard.dirty = false;
 
     dst_out->data = b_data.Release();
     dst_out->offsets = static_cast<uint32_t *>(b_offsets.Release());
     dst_out->lengths = static_cast<uint32_t *>(b_lengths.Release());
-    if (hm->any_null != 0u) {
+    if (hm->flags[0] != 0u) {
         dst_out->valid_bits = static_cast<uint64_t *>(b_valid.Release());
         dst_out->has_nulls = 1u;
     } else {
@@ -2016,7 +2033,7 @@ int32_t tqex_string_regexp_v1(const TqexTcrColumnView *src_col, uint8_t op_mode,
 
     const uint64_t rows = src_dev.row_count;
     if (rows == 0ULL) return TQEX_STRING_OK;
-    if (rows >= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+    if (rows >= std::numeric_limits<size_t>::max() / sizeof(uint32_t)) {
         return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
     }
 
@@ -2119,19 +2136,19 @@ int32_t tqex_string_regexp_v1(const TqexTcrColumnView *src_col, uint8_t op_mode,
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
 
-    const size_t scan_count = static_cast<size_t>(rows) + 1u;
+    const size_t scan_count = static_cast<size_t>(rows);
     size_t scan_temp = 0u;
-    if (HipFail(tqex_tcr_prim::ExclusiveSum(nullptr, scan_temp,
+    if (HipFail(tqex_tcr_prim::InclusiveSum(nullptr, scan_temp,
                                             static_cast<const uint32_t *>(nullptr),
                                             static_cast<uint32_t *>(nullptr), scan_count,
                                             nullptr))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
 
-    size_t need = kScratchAlign * 2u;
+    size_t need = kScratchAlign;
     if (!AddAligned(need, 1u, sizeof(RegexProgramDev)) ||
         !AddAligned(need, static_cast<size_t>(rows), sizeof(uint32_t)) ||
-        !AddAligned(need, scan_count, sizeof(uint32_t)) || !AddAligned(need, scan_temp, 1u)) {
+        !AddAligned(need, scan_temp, 1u)) {
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
 
@@ -2143,20 +2160,19 @@ int32_t tqex_string_regexp_v1(const TqexTcrColumnView *src_col, uint8_t op_mode,
     if (!fence.Wait(stream)) return TQEX_STRING_ERR_KERNEL_LAUNCH;
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
-    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
-    auto *d_total_bytes = ba.Alloc<unsigned long long>(1u);
+    auto *d_meta = ba.Alloc<StringMeasureMeta>(1u);
     RegexProgramDev *d_prog = ba.Alloc<RegexProgramDev>(1u);
     uint32_t *d_rel_off = ba.Alloc<uint32_t>(static_cast<size_t>(rows));
-    uint32_t *d_row_len = ba.Alloc<uint32_t>(scan_count);
+    auto *d_row_len = static_cast<uint32_t *>(b_lengths.ptr);
+    auto *d_offsets = static_cast<uint32_t *>(b_offsets.ptr);
     const size_t temp_alloc = AlignUp(scan_temp == 0u ? kScratchAlign : scan_temp);
     void *d_temp = ba.AllocBytes(temp_alloc);
-    if (!d_flags || !d_total_bytes || !d_prog || !d_rel_off || !d_row_len || !d_temp) {
+    if (!d_meta || !d_prog || !d_rel_off || !d_temp) {
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
 
     guard.dirty = true;
-    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
-        HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream)) ||
+    if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(*d_meta), stream)) ||
         (empty_group_fast == 0u &&
          HipFail(hipMemcpyAsync(d_prog, &h_prog, sizeof(RegexProgramDev), hipMemcpyHostToDevice,
                                 stream)))) {
@@ -2166,56 +2182,39 @@ int32_t tqex_string_regexp_v1(const TqexTcrColumnView *src_col, uint8_t op_mode,
     if (src_dev.kind == kInVNativeFsst) {
         RegexExtractMeasureKernel<true><<<grid, kBlockThreads, 0, stream>>>(
             src_dev, d_prog, empty_group_fast, rows, d_rel_off, d_row_len,
-            static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr), d_flags,
-            d_total_bytes);
+            d_offsets, static_cast<uint64_t *>(b_valid.ptr), d_meta->flags, &d_meta->total_bytes);
     } else {
         RegexExtractMeasureKernel<false><<<grid, kBlockThreads, 0, stream>>>(
             src_dev, d_prog, empty_group_fast, rows, d_rel_off, d_row_len,
-            static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr), d_flags,
-            d_total_bytes);
+            d_offsets, static_cast<uint64_t *>(b_valid.ptr), d_meta->flags, &d_meta->total_bytes);
     }
-    if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
-
-    struct HostMeta {
-        uint32_t any_null;
-        uint32_t unsup;
-        unsigned long long total_bytes;
-    };
-    auto *hm = reinterpret_cast<HostMeta *>(sc.h_meta());
-    if (HipFail(hipMemcpyAsync(&hm->any_null, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
-                               stream)) ||
-        HipFail(hipMemcpyAsync(&hm->total_bytes, d_total_bytes, sizeof(unsigned long long),
-                               hipMemcpyDeviceToHost, stream)) ||
-        HipFail(hipStreamSynchronize(stream))) {
+    auto *hm = reinterpret_cast<StringMeasureMeta *>(sc.h_meta());
+    if (!FinishStringMeasure(stream, d_temp, temp_alloc, d_row_len, d_offsets, scan_count,
+                             d_meta, hm)) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
     guard.dirty = false;
 
-    if (hm->unsup != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
+    if (hm->flags[1] != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
     const uint64_t total_bytes = static_cast<uint64_t>(hm->total_bytes);
     if (total_bytes > kMaxExtOutBytes) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
     if (total_bytes > 0ULL && !b_data.Alloc(total_bytes)) return TQEX_STRING_ERR_DEVICE_ALLOC;
 
-    guard.dirty = true;
-    size_t exec_temp = temp_alloc;
-    if (HipFail(tqex_tcr_prim::ExclusiveSum(d_temp, exec_temp, d_row_len,
-                                            static_cast<uint32_t *>(b_offsets.ptr), scan_count,
-                                            stream))) {
-        return TQEX_STRING_ERR_KERNEL_LAUNCH;
-    }
     if (total_bytes > 0ULL) {
+        guard.dirty = true;
         SliceCopyFromInputKernel<<<grid, kBlockThreads, 0, stream>>>(
-            src_dev, d_rel_off, static_cast<const uint32_t *>(b_offsets.ptr), d_row_len, rows,
+            src_dev, d_rel_off, d_offsets, d_row_len, rows,
             static_cast<uint8_t *>(b_data.ptr));
-        if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+        if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+            return TQEX_STRING_ERR_KERNEL_LAUNCH;
+        }
+        guard.dirty = false;
     }
-    if (HipFail(hipStreamSynchronize(stream))) return TQEX_STRING_ERR_KERNEL_LAUNCH;
-    guard.dirty = false;
 
     dst_out->data = b_data.Release();
     dst_out->offsets = static_cast<uint32_t *>(b_offsets.Release());
     dst_out->lengths = static_cast<uint32_t *>(b_lengths.Release());
-    if (hm->any_null != 0u) {
+    if (hm->flags[0] != 0u) {
         dst_out->valid_bits = static_cast<uint64_t *>(b_valid.Release());
         dst_out->has_nulls = 1u;
     } else {
@@ -2241,7 +2240,7 @@ int32_t tqex_string_case_when_v1(const TqexTcrColumnView *conds, const TqexTcrCo
     if (drc != TQEX_STRING_OK) return drc;
 
     if (row_count == 0ULL) return TQEX_STRING_OK;
-    if (row_count >= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+    if (row_count >= std::numeric_limits<size_t>::max() / sizeof(uint32_t)) {
         return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
     }
 
@@ -2296,20 +2295,20 @@ int32_t tqex_string_case_when_v1(const TqexTcrColumnView *conds, const TqexTcrCo
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
 
-    const size_t scan_count = static_cast<size_t>(row_count) + 1u;
+    const size_t scan_count = static_cast<size_t>(row_count);
     size_t scan_temp = 0u;
-    if (HipFail(tqex_tcr_prim::ExclusiveSum(nullptr, scan_temp,
+    if (HipFail(tqex_tcr_prim::InclusiveSum(nullptr, scan_temp,
                                             static_cast<const uint32_t *>(nullptr),
                                             static_cast<uint32_t *>(nullptr), scan_count,
                                             nullptr))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
 
-    size_t need = kScratchAlign * 2u;
+    size_t need = kScratchAlign;
     if (!AddAligned(need, num_branches, sizeof(ExtBoolInputDev)) ||
         !AddAligned(need, num_vals, sizeof(ExtStrInputDev)) ||
         !AddAligned(need, static_cast<size_t>(row_count), sizeof(uint16_t)) ||
-        !AddAligned(need, scan_count, sizeof(uint32_t)) || !AddAligned(need, scan_temp, 1u)) {
+        !AddAligned(need, scan_temp, 1u)) {
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
 
@@ -2321,22 +2320,20 @@ int32_t tqex_string_case_when_v1(const TqexTcrColumnView *conds, const TqexTcrCo
     if (!fence.Wait(stream)) return TQEX_STRING_ERR_KERNEL_LAUNCH;
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
-    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
-    auto *d_total_bytes = ba.Alloc<unsigned long long>(1u);
+    auto *d_meta = ba.Alloc<StringMeasureMeta>(1u);
     ExtBoolInputDev *d_conds = ba.Alloc<ExtBoolInputDev>(num_branches);
     ExtStrInputDev *d_vals = ba.Alloc<ExtStrInputDev>(num_vals);
     uint16_t *d_win_branch = ba.Alloc<uint16_t>(static_cast<size_t>(row_count));
-    uint32_t *d_row_len = ba.Alloc<uint32_t>(scan_count);
+    auto *d_row_len = static_cast<uint32_t *>(b_lengths.ptr);
+    auto *d_offsets = static_cast<uint32_t *>(b_offsets.ptr);
     const size_t temp_alloc = AlignUp(scan_temp == 0u ? kScratchAlign : scan_temp);
     void *d_temp = ba.AllocBytes(temp_alloc);
-    if (!d_flags || !d_total_bytes || !d_conds || !d_vals || !d_win_branch || !d_row_len ||
-        !d_temp) {
+    if (!d_meta || !d_conds || !d_vals || !d_win_branch || !d_temp) {
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
 
     guard.dirty = true;
-    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
-        HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream)) ||
+    if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(*d_meta), stream)) ||
         HipFail(hipMemcpyAsync(d_conds, h_conds.data(), num_branches * sizeof(ExtBoolInputDev),
                                hipMemcpyHostToDevice, stream)) ||
         HipFail(hipMemcpyAsync(d_vals, h_vals.data(), num_vals * sizeof(ExtStrInputDev),
@@ -2347,49 +2344,33 @@ int32_t tqex_string_case_when_v1(const TqexTcrColumnView *conds, const TqexTcrCo
     const uint32_t grid = GridBlocksFor(row_count);
     CaseWhenMeasureKernel<<<grid, kBlockThreads, 0, stream>>>(
         d_conds, d_vals, num_branches, has_else, row_count, d_win_branch, d_row_len,
-        static_cast<uint32_t *>(b_lengths.ptr), static_cast<uint64_t *>(b_valid.ptr), d_flags,
-        d_total_bytes);
-    if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
-
-    struct HostMeta {
-        uint32_t any_null;
-        uint32_t ovf;
-        unsigned long long total_bytes;
-    };
-    auto *hm = reinterpret_cast<HostMeta *>(sc.h_meta());
-    if (HipFail(hipMemcpyAsync(&hm->any_null, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
-                               stream)) ||
-        HipFail(hipMemcpyAsync(&hm->total_bytes, d_total_bytes, sizeof(unsigned long long),
-                               hipMemcpyDeviceToHost, stream)) ||
-        HipFail(hipStreamSynchronize(stream))) {
+        d_offsets, static_cast<uint64_t *>(b_valid.ptr), d_meta->flags, &d_meta->total_bytes);
+    auto *hm = reinterpret_cast<StringMeasureMeta *>(sc.h_meta());
+    if (!FinishStringMeasure(stream, d_temp, temp_alloc, d_row_len, d_offsets, scan_count,
+                             d_meta, hm)) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
     guard.dirty = false;
 
     const uint64_t total_bytes = static_cast<uint64_t>(hm->total_bytes);
-    if (hm->ovf != 0u || total_bytes > kMaxExtOutBytes) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
+    if (hm->flags[1] != 0u || total_bytes > kMaxExtOutBytes) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
     if (total_bytes > 0ULL && !b_data.Alloc(total_bytes)) return TQEX_STRING_ERR_DEVICE_ALLOC;
 
-    guard.dirty = true;
-    size_t exec_temp = temp_alloc;
-    if (HipFail(tqex_tcr_prim::ExclusiveSum(d_temp, exec_temp, d_row_len,
-                                            static_cast<uint32_t *>(b_offsets.ptr), scan_count,
-                                            stream))) {
-        return TQEX_STRING_ERR_KERNEL_LAUNCH;
-    }
     if (total_bytes > 0ULL) {
+        guard.dirty = true;
         CaseWhenCopyKernel<<<grid, kBlockThreads, 0, stream>>>(
-            d_vals, d_win_branch, static_cast<const uint32_t *>(b_offsets.ptr), d_row_len,
+            d_vals, d_win_branch, d_offsets, d_row_len,
             row_count, static_cast<uint8_t *>(b_data.ptr));
-        if (HipFail(hipGetLastError())) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+        if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+            return TQEX_STRING_ERR_KERNEL_LAUNCH;
+        }
+        guard.dirty = false;
     }
-    if (HipFail(hipStreamSynchronize(stream))) return TQEX_STRING_ERR_KERNEL_LAUNCH;
-    guard.dirty = false;
 
     dst_out->data = b_data.Release();
     dst_out->offsets = static_cast<uint32_t *>(b_offsets.Release());
     dst_out->lengths = static_cast<uint32_t *>(b_lengths.Release());
-    if (hm->any_null != 0u) {
+    if (hm->flags[0] != 0u) {
         dst_out->valid_bits = static_cast<uint64_t *>(b_valid.Release());
         dst_out->has_nulls = 1u;
     } else {

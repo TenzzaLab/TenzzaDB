@@ -8,7 +8,9 @@
 #include "runtime/tcr_fragment_ops_window_ext.hpp"
 
 #include "planner/fragment_tpch_ops.hpp"
+#include "planner/tcr_value.hpp"
 #include "runtime/exec_agg_join_sort_tcr.hpp"
+#include "runtime/tcr_composite_keys.hpp"
 #include "runtime/tcr_primitives_api.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -127,49 +129,9 @@ bool TryExtractWindowDefaultBitsExt(const Expression &expr, const LogicalType &v
     if (v.type() != val_type) {
         v = v.DefaultCastAs(val_type);
     }
-    switch (val_dtype) {
-    case TQEX_TCR_BOOL:
-        out_bits = BooleanValue::Get(v) ? 1LL : 0LL;
-        return true;
-    case TQEX_TCR_I8:
-        out_bits = static_cast<int64_t>(TinyIntValue::Get(v));
-        return true;
-    case TQEX_TCR_I16:
-        out_bits = static_cast<int64_t>(SmallIntValue::Get(v));
-        return true;
-    case TQEX_TCR_I32:
-        out_bits = (val_type.id() == LogicalTypeId::DATE)
-                       ? static_cast<int64_t>(DateValue::Get(v).days)
-                       : static_cast<int64_t>(IntegerValue::Get(v));
-        return true;
-    case TQEX_TCR_I64:
-        if (val_type.id() == LogicalTypeId::DECIMAL) {
-            if (val_type.InternalType() == PhysicalType::INT16) {
-                out_bits = static_cast<int64_t>(SmallIntValue::Get(v));
-            } else if (val_type.InternalType() == PhysicalType::INT32) {
-                out_bits = static_cast<int64_t>(IntegerValue::Get(v));
-            } else {
-                out_bits = BigIntValue::Get(v);
-            }
-            return true;
-        }
-        out_bits = BigIntValue::Get(v);
-        return true;
-    case TQEX_TCR_F32: {
-        const float f = FloatValue::Get(v);
-        uint32_t b = 0u;
-        std::memcpy(&b, &f, sizeof(b));
-        out_bits = static_cast<int64_t>(b);
-        return true;
-    }
-    case TQEX_TCR_F64: {
-        const double d = DoubleValue::Get(v);
-        std::memcpy(&out_bits, &d, sizeof(d));
-        return true;
-    }
-    default:
-        return false;
-    }
+    uint64_t hi = 0;
+    return val_dtype != TQEX_TCR_I128 && val_dtype != TQEX_TCR_VARCHAR &&
+           TcrFixedConstant(v, out_bits, hi);
 }
 
 uint32_t EncodeWindowOrderFlag(const BoundOrderByNode &ord) {
@@ -186,19 +148,27 @@ uint32_t EncodeWindowOrderFlag(const BoundOrderByNode &ord) {
 void PopulateWindowKeyColumns(TcrExecRuntimeState &state, const TcrDeviceTable &input,
                               const BoundWindowExpression &wexpr, TcrDeviceTable &work,
                               TqexTcrWindowSpec &spec) {
-    spec.num_partition_keys = static_cast<uint32_t>(wexpr.partitions.size());
-    spec.num_order_keys = static_cast<uint32_t>(wexpr.orders.size());
-    for (size_t p = 0u; p < wexpr.partitions.size(); ++p) {
-        spec.partition_col_idxs[p] = static_cast<uint32_t>(work.columns.size());
-        work.columns.push_back(
-            EvaluateExprOnGpu(state, input, *wexpr.partitions[p], ExprLoweringSite::PROJECTION));
-    }
-    for (size_t o = 0u; o < wexpr.orders.size(); ++o) {
-        spec.order_col_idxs[o] = static_cast<uint32_t>(work.columns.size());
-        spec.order_flags[o] = EncodeWindowOrderFlag(wexpr.orders[o]);
-        work.columns.push_back(EvaluateExprOnGpu(state, input, *wexpr.orders[o].expression,
-                                                 ExprLoweringSite::PROJECTION));
-    }
+    // Rank only the runs wider than one column. Native window sorting is
+    // the final lexicographic pass over the projected keys.
+    auto bind_keys = [&](bool ordered) -> uint32_t {
+        const CompositeKeyLayout layout(ordered ? wexpr.orders.size() : wexpr.partitions.size());
+        auto *slots = ordered ? spec.order_col_idxs : spec.partition_col_idxs;
+        auto column_at = [&](size_t i) -> TcrDeviceColumn {
+            const auto &expr = ordered ? *wexpr.orders[i].expression : *wexpr.partitions[i];
+            return EvaluateExprOnGpu(state, input, expr, ExprLoweringSite::PROJECTION);
+        };
+        auto flags_at = [&](size_t i) -> uint32_t {
+            return ordered ? EncodeWindowOrderFlag(wexpr.orders[i]) : 0u;
+        };
+        for (size_t i = 0; i < layout.Size(); ++i) {
+            slots[i] = static_cast<uint32_t>(work.columns.size());
+            if (ordered) spec.order_flags[i] = layout.Flags(i, flags_at(layout.Begin(i)));
+            work.columns.push_back(ProjectCompositeKey(state, input.row_count, layout, i, column_at, flags_at));
+        }
+        return static_cast<uint32_t>(layout.Size());
+    };
+    spec.num_partition_keys = bind_keys(false);
+    spec.num_order_keys = bind_keys(true);
 }
 
 // Ensures any column unsupported as a compressed store-ref by `tcr_window_bounded.hip` is
@@ -377,6 +347,171 @@ bool TryDetectVacuousQualifyTopK(const TcrExecNode &filter_node, const TcrExecNo
     return false;
 }
 
+// Reuse is local to consecutive outputs over one already compacted child.
+// Require equality of every ordered field, including NULL placement. The frame
+// belongs to each evaluator and need not match the other frames.
+bool SameWindowInput(const Expression &a, const Expression &b) {
+    return a.return_type == b.return_type && !a.IsVolatile() && !b.IsVolatile() &&
+           !a.HasParameter() && !b.HasParameter() && !a.HasSubquery() && !b.HasSubquery() &&
+           !ExprContainsErrorFunction(a) && !ExprContainsErrorFunction(b) && a.Equals(b);
+}
+
+bool SameWindowKeys(const BoundWindowExpression &a, const BoundWindowExpression &b) {
+    if (a.partitions.size() != b.partitions.size() || a.orders.size() != b.orders.size())
+        return false;
+    for (size_t i = 0; i < a.partitions.size(); ++i) {
+        if (!SameWindowInput(*a.partitions[i], *b.partitions[i])) return false;
+    }
+    for (size_t i = 0; i < a.orders.size(); ++i) {
+        if (EncodeWindowOrderFlag(a.orders[i]) != EncodeWindowOrderFlag(b.orders[i]) ||
+            !SameWindowInput(*a.orders[i].expression, *b.orders[i].expression)) return false;
+    }
+    return true;
+}
+
+void AppendWindowOutput(TcrExecRuntimeState &state, TcrDeviceTable &out, TcrDeviceColumn dst,
+                        const LogicalType &result_type, uint8_t decimal_post_scale) {
+    if (decimal_post_scale > 0u) {
+        dst = ScaleDecimalF64OnGpu(state, dst, decimal_post_scale);
+    }
+    TqexTcrDType expected_dt = dst.dtype;
+    if (!TryMapLogicalTypeToBridgeDType(result_type, expected_dt))
+        throw NotImplementedException("Unsupported GPU window result type: " + result_type.ToString());
+    if (dst.dtype != expected_dt) {
+        dst = CastColumnOnGpu(state, dst, result_type);
+        if (dst.dtype != expected_dt)
+            throw InternalException("GPU window output has incompatible storage for " + result_type.ToString());
+    }
+    dst.logical_type = result_type;
+    out.columns.push_back(std::move(dst));
+}
+
+bool WindowUsesValueColumn(int32_t fn) {
+    return fn != TQEX_WIN_ROW_NUMBER && fn != TQEX_WIN_RANK && fn != TQEX_WIN_DENSE_RANK &&
+           fn != TQEX_WIN_PERCENT_RANK && fn != TQEX_WIN_CUME_DIST && fn != TQEX_WIN_COUNT_STAR;
+}
+
+struct WindowBatch {
+    TcrDeviceTable work;
+    std::vector<TqexTcrWindowSpec> specs;
+    std::vector<TqexTcrWindowBoundedFrameSpec> bounds;
+    std::vector<TcrDeviceColumn> outputs;
+    std::vector<const BoundWindowExpression *> exprs;
+    std::vector<uint8_t> scales;
+    uint64_t value_bytes_per_row = 0;
+    bool use_frames = false;
+
+    const TcrDeviceColumn *SharedValue(const Expression &expr) const {
+        for (size_t i = 0; i < specs.size(); ++i) {
+            if (!WindowUsesValueColumn(specs[i].func_kind)) continue;
+            const auto &col = work.columns[specs[i].value_col_idx];
+            if (col.logical_type == expr.return_type && SameWindowInput(expr, *exprs[i]->children[0]))
+                return &col;
+        }
+        return nullptr;
+    }
+
+    bool CanAppend(const BoundWindowExpression &expr) const {
+        // Limit retained value columns to the width of one pair of 64-bit
+        // sort buffers. Subsequent batches use the identical scalar evaluator.
+        if (exprs.empty() || !GetNativeAnalyticalApi().tcr_window_eval_batch) return false;
+        if (!expr.children.empty()) {
+            TqexTcrDType dt = TQEX_TCR_I64;
+            if (!expr.children[0] ||
+                !TryMapLogicalTypeToBridgeDType(expr.children[0]->return_type, dt) ||
+                (value_bytes_per_row + TcrDTypeElementBytes(dt) > 2u * sizeof(uint64_t) &&
+                 !SharedValue(*expr.children[0])))
+                return false;
+        }
+        return SameWindowKeys(*exprs.front(), expr);
+    }
+
+    void ShareKeys(TcrDeviceTable &target, TqexTcrWindowSpec &spec) const {
+        const auto &src = specs.front();
+        spec.num_partition_keys = src.num_partition_keys;
+        spec.num_order_keys = src.num_order_keys;
+        for (uint32_t i = 0; i < src.num_partition_keys; ++i)
+            spec.partition_col_idxs[i] = src.partition_col_idxs[i];
+        for (uint32_t i = 0; i < src.num_order_keys; ++i) {
+            spec.order_col_idxs[i] = src.order_col_idxs[i];
+            spec.order_flags[i] = src.order_flags[i];
+        }
+        for (uint32_t i = 0; i < src.num_partition_keys + src.num_order_keys; ++i)
+            target.columns.push_back(ShareTcrColumn(work.columns[i]));
+    }
+
+    void Append(TcrDeviceTable &source, TqexTcrWindowSpec spec, bool needs_val,
+                TcrDeviceColumn output, const BoundWindowExpression &expr, uint8_t scale,
+                const TqexTcrWindowBoundedFrameSpec &frame, bool extended) {
+        if (specs.empty()) {
+            work = std::move(source);
+            if (needs_val)
+                value_bytes_per_row = TcrDTypeElementBytes(work.columns[spec.value_col_idx].dtype);
+        } else if (needs_val) {
+            auto &val = source.columns[spec.value_col_idx];
+            size_t idx = work.columns.size();
+            for (size_t i = 0; i < specs.size(); ++i) {
+                const int32_t fn = specs[i].func_kind;
+                if (!WindowUsesValueColumn(fn)) continue;
+                const auto &prior = work.columns[specs[i].value_col_idx];
+                if (prior.dtype == val.dtype && prior.logical_type == val.logical_type &&
+                    SameWindowInput(*expr.children[0], *exprs[i]->children[0])) {
+                    idx = specs[i].value_col_idx;
+                    break;
+                }
+            }
+            if (idx == work.columns.size()) {
+                value_bytes_per_row += TcrDTypeElementBytes(val.dtype);
+                work.columns.push_back(std::move(val));
+            }
+            spec.value_col_idx = static_cast<uint32_t>(idx);
+        }
+        specs.push_back(spec);
+        bounds.push_back(frame);
+        use_frames = use_frames || extended;
+        outputs.push_back(std::move(output));
+        exprs.push_back(&expr);
+        scales.push_back(scale);
+    }
+
+    void Flush(TcrExecRuntimeState &state, TcrDeviceTable &out) {
+        if (specs.empty()) return;
+        EnsureWindowWorkTableReady(work, state.device_id, /*require_all_flat=*/!use_frames);
+        std::vector<TqexTcrColumnView> inputs;
+        const auto desc = work.BuildTableDesc(inputs);
+        std::vector<TqexTcrColumnView> dest;
+        dest.reserve(outputs.size());
+        for (auto &col : outputs) dest.push_back(col.MakeMutableView());
+        if (use_frames) {
+            const auto api = GetNativeAnalyticalApi().tcr_window_eval_frames;
+            const int32_t rc = api(&desc, specs.data(), bounds.data(), static_cast<uint32_t>(specs.size()),
+                                   dest.data(), state.device_id);
+            ThrowOnTcrRaStatus(rc);
+        } else if (specs.size() == 1u) {
+            DispatchTcrWindow(desc, specs[0], dest[0], state.device_id);
+        } else {
+            const int32_t rc = GetNativeAnalyticalApi().tcr_window_eval_batch(
+                &desc, specs.data(), static_cast<uint32_t>(specs.size()), dest.data(), state.device_id);
+            ThrowOnTcrRaStatus(rc);
+        }
+        state.RecordVariant("window.tcr_native_gpu", "tcr_window");
+        state.RecordKernelLaunch(1ULL);
+        for (size_t i = 0; i < outputs.size(); ++i) {
+            outputs[i].row_count = dest[i].row_count;
+            outputs[i].has_nulls = dest[i].has_nulls != 0;
+            AppendWindowOutput(state, out, std::move(outputs[i]), exprs[i]->return_type, scales[i]);
+        }
+        work = TcrDeviceTable();
+        specs.clear();
+        bounds.clear();
+        outputs.clear();
+        exprs.clear();
+        scales.clear();
+        value_bytes_per_row = 0;
+        use_frames = false;
+    }
+};
+
 } // namespace
 
 TcrDeviceTable ExecuteWindowExtNode(TcrExecRuntimeState &state, const TcrExecNode &node) {
@@ -398,7 +533,9 @@ TcrDeviceTable ExecuteWindowExtNode(TcrExecRuntimeState &state, const TcrExecNod
          node.window_lowering.bounded_frame_specs.size() == node.expressions.size() &&
          node.window_lowering.has_bounded_frames.size() == node.expressions.size());
     const bool has_bounded_api = GetNativeAnalyticalApi().HasTcrWindowBounded();
+    const bool has_frame_batch = GetNativeAnalyticalApi().tcr_window_eval_frames != nullptr;
 
+    WindowBatch batch;
     for (size_t w = 0u; w < node.expressions.size(); ++w) {
         if (!node.expressions[w] ||
             node.expressions[w]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
@@ -428,11 +565,6 @@ TcrDeviceTable ExecuteWindowExtNode(TcrExecRuntimeState &state, const TcrExecNod
         if (!TryMapWindowFunctionKind(wexpr, func_kind, fail_reason)) {
             throw NotImplementedException("Unsupported GPU window function: " + fail_reason);
         }
-        if (wexpr.partitions.size() > TQEX_TCR_RA_MAX_KEYS ||
-            wexpr.orders.size() > TQEX_TCR_RA_MAX_KEYS) {
-            throw NotImplementedException("GPU window exceeds 16 partition/order keys");
-        }
-
         if (input.row_count == 0ULL) {
             TqexTcrDType out_dt = TQEX_TCR_I64;
             if (!TryMapLogicalTypeToBridgeDType(wexpr.return_type, out_dt)) {
@@ -452,30 +584,35 @@ TcrDeviceTable ExecuteWindowExtNode(TcrExecRuntimeState &state, const TcrExecNod
         std::memset(&spec, 0, sizeof(spec));
         spec.func_kind = static_cast<int32_t>(func_kind);
         spec.frame_kind = static_cast<int32_t>(frame_kind);
-        PopulateWindowKeyColumns(state, input, wexpr, work, spec);
+        if (batch.CanAppend(wexpr)) {
+            batch.ShareKeys(work, spec);
+        } else {
+            batch.Flush(state, out);
+            PopulateWindowKeyColumns(state, input, wexpr, work, spec);
+        }
 
-        const bool needs_val =
-            (func_kind != TQEX_WIN_ROW_NUMBER && func_kind != TQEX_WIN_RANK &&
-             func_kind != TQEX_WIN_DENSE_RANK && func_kind != TQEX_WIN_COUNT_STAR);
+        const bool needs_val = WindowUsesValueColumn(func_kind);
         uint8_t decimal_post_scale = 0u;
         TqexTcrDType val_dtype = TQEX_TCR_I64;
         LogicalType val_ltype = LogicalType::BIGINT;
         uint64_t init_varchar_cap = 0ULL;
-        TcrDeviceColumn indirect_lag_val_col;
-        bool use_indirect_lag_lead = false;
+        TcrDeviceColumn indirect_payload;
+        bool select_source_rows = false;
 
         if (needs_val) {
             if (wexpr.children.empty() || !wexpr.children[0]) {
                 throw InternalException("Window function missing required input child");
             }
-            TcrDeviceColumn vcol =
-                EvaluateExprOnGpu(state, input, *wexpr.children[0], ExprLoweringSite::AGG_INPUT);
+            const auto *shared = batch.SharedValue(*wexpr.children[0]);
+            TcrDeviceColumn vcol = shared ? ShareTcrColumn(*shared)
+                : EvaluateExprOnGpu(state, input, *wexpr.children[0], ExprLoweringSite::AGG_INPUT);
             val_ltype = wexpr.children[0]->return_type;
             if (val_ltype.id() == LogicalTypeId::SQLNULL &&
                 (func_kind == TQEX_WIN_FIRST_VALUE || func_kind == TQEX_WIN_LAST_VALUE ||
                  func_kind == TQEX_WIN_MIN || func_kind == TQEX_WIN_MAX ||
                  func_kind == TQEX_WIN_SUM_I128 || func_kind == TQEX_WIN_SUM_F64 ||
                  func_kind == TQEX_WIN_AVG)) {
+                batch.Flush(state, out);
                 state.RecordVariant("window.tcr_native_gpu", "tcr_window");
                 out.columns.push_back(
                     MakeAllNullColumnOnGpu(wexpr.return_type, input.row_count, state.device_id));
@@ -497,60 +634,65 @@ TcrDeviceTable ExecuteWindowExtNode(TcrExecRuntimeState &state, const TcrExecNod
                                   : std::max<uint64_t>(256ULL, input.row_count * 16ULL);
             }
 
-            if (func_kind == TQEX_WIN_LAG || func_kind == TQEX_WIN_LEAD) {
+            if (func_kind == TQEX_WIN_NTH_ROW_ID) {
+                select_source_rows = true;
+                indirect_payload = std::move(vcol);
+                vcol = EvaluateExprOnGpu(state, input, *wexpr.children[1], ExprLoweringSite::PROJECTION);
+            } else if (func_kind == TQEX_WIN_LAG || func_kind == TQEX_WIN_LEAD) {
                 spec.lag_lead_offset = 1LL;
-                if (wexpr.offset_expr) {
-                    if (wexpr.offset_expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-                        wexpr.offset_expr->Cast<BoundConstantExpression>().value.IsNull()) {
-                        state.RecordVariant("window.tcr_native_gpu", "tcr_window");
-                        out.columns.push_back(MakeAllNullColumnOnGpu(
-                            wexpr.return_type, input.row_count, state.device_id));
-                        continue;
-                    }
-                    int64_t off_v = 1LL;
-                    if (!TryExtractConstInt64Win(*wexpr.offset_expr, off_v)) {
-                        throw NotImplementedException("Non-constant LAG/LEAD offset unsupported");
-                    }
-                    spec.lag_lead_offset = off_v;
+                if (wexpr.offset_expr &&
+                    wexpr.offset_expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                    wexpr.offset_expr->Cast<BoundConstantExpression>().value.IsNull()) {
+                    batch.Flush(state, out);
+                    state.RecordVariant("window.tcr_native_gpu", "tcr_window");
+                    out.columns.push_back(MakeAllNullColumnOnGpu(
+                        wexpr.return_type, input.row_count, state.device_id));
+                    continue;
                 }
-                const bool def_is_const_null =
-                    !wexpr.default_expr ||
+                const bool dynamic = wexpr.offset_expr &&
+                                     !TryExtractConstInt64Win(*wexpr.offset_expr, spec.lag_lead_offset);
+                const bool null_default = !wexpr.default_expr ||
                     (wexpr.default_expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
                      wexpr.default_expr->Cast<BoundConstantExpression>().value.IsNull());
-                int64_t def_bits = 0LL;
-                const bool direct_fixed_ok =
-                    (val_dtype != TQEX_TCR_VARCHAR) &&
-                    (def_is_const_null ||
-                     (val_dtype != TQEX_TCR_I128 &&
-                      TryExtractWindowDefaultBitsExt(*wexpr.default_expr, val_ltype, val_dtype,
-                                                     def_bits)));
-                if (direct_fixed_ok) {
-                    if (!def_is_const_null) {
-                        spec.has_default_value = 1u;
-                        spec.default_i64_or_bits = def_bits;
-                    }
-                    spec.value_col_idx = static_cast<uint32_t>(work.columns.size());
-                    work.columns.push_back(std::move(vcol));
+                int64_t bits = 0;
+                if (dynamic) {
+                    auto offsets = EvaluateExprOnGpu(state, input, *wexpr.offset_expr,
+                                                     ExprLoweringSite::PROJECTION);
+                    if (offsets.logical_type != LogicalType::BIGINT)
+                        offsets = CastColumnOnGpu(state, offsets, LogicalType::BIGINT);
+                    spec.func_kind = func_kind == TQEX_WIN_LAG ? TQEX_WIN_LAG_ROW_ID : TQEX_WIN_LEAD_ROW_ID;
+                    select_source_rows = true;
+                    indirect_payload = std::move(vcol);
+                    vcol = std::move(offsets);
+                } else if (val_dtype != TQEX_TCR_VARCHAR &&
+                           (null_default || TryExtractWindowDefaultBitsExt(*wexpr.default_expr,
+                                                                           val_ltype, val_dtype, bits))) {
+                    spec.has_default_value = null_default ? 0u : 1u;
+                    spec.default_i64_or_bits = bits;
                 } else {
-                    use_indirect_lag_lead = true;
-                    indirect_lag_val_col = std::move(vcol);
-                    TcrDeviceColumn orig_rid_col;
-                    orig_rid_col.logical_type = LogicalType::INTEGER;
-                    orig_rid_col.dtype = TQEX_TCR_I32;
-                    orig_rid_col.row_count = input.row_count;
-                    orig_rid_col.has_nulls = false;
-                    orig_rid_col.device_id = state.device_id;
-                    orig_rid_col.data = MakeArangeI32OnGpu(0LL, input.row_count, state.device_id);
+                    select_source_rows = true;
+                    indirect_payload = std::move(vcol);
+                    vcol = TcrDeviceColumn();
+                    vcol.logical_type = LogicalType::INTEGER;
+                    vcol.dtype = TQEX_TCR_I32;
+                    vcol.row_count = input.row_count;
+                    vcol.device_id = state.device_id;
+                    vcol.data = MakeArangeI32OnGpu(0LL, input.row_count, state.device_id);
                     state.RecordKernelLaunch(1ULL);
                     spec.has_default_value = 1u;
                     spec.default_i64_or_bits = -1LL;
-                    spec.value_col_idx = static_cast<uint32_t>(work.columns.size());
-                    work.columns.push_back(std::move(orig_rid_col));
                 }
-            } else {
-                spec.value_col_idx = static_cast<uint32_t>(work.columns.size());
-                work.columns.push_back(std::move(vcol));
+            } else if ((func_kind == TQEX_WIN_MIN || func_kind == TQEX_WIN_MAX) &&
+                       val_ltype.id() == LogicalTypeId::INTERVAL) {
+                // Calendar intervals compare by their normalized key. The
+                // winner's original month, day and time components are returned.
+                select_source_rows = true;
+                indirect_payload = std::move(vcol);
+                vcol = TcrTemporalComparisonKey(state, indirect_payload);
+                spec.func_kind = func_kind == TQEX_WIN_MIN ? TQEX_WIN_MIN_ROW_ID : TQEX_WIN_MAX_ROW_ID;
             }
+            spec.value_col_idx = static_cast<uint32_t>(work.columns.size());
+            work.columns.push_back(std::move(vcol));
         }
 
         if (work.columns.empty()) {
@@ -558,16 +700,18 @@ TcrDeviceTable ExecuteWindowExtNode(TcrExecRuntimeState &state, const TcrExecNod
                 Value::TINYINT(0), LogicalType::TINYINT, input.row_count, state.device_id));
         }
 
-        if (use_indirect_lag_lead) {
+        if (select_source_rows) {
+            batch.Flush(state, out);
             EnsureTableFlatOnGpu(work, state.device_id);
             TcrDeviceColumn src_rids = AllocateDeviceColumn(
                 LogicalType::INTEGER, TQEX_TCR_I32, input.row_count, 0ULL, true, state.device_id);
             std::vector<TqexTcrColumnView> work_views;
             const TqexTcrTableDesc work_desc = work.BuildTableDesc(work_views);
             TqexTcrColumnView rids_view = src_rids.MakeMutableView();
-            if (frame_kind == TQEX_WIN_FRAME_ROWS_BOUNDED && has_bounded_api) {
-                DispatchTcrWindowBounded(work_desc, spec, &bounds_spec, rids_view,
-                                         state.device_id);
+            if (frame_kind == TQEX_WIN_FRAME_ROWS_BOUNDED || spec.func_kind != func_kind ||
+                func_kind == TQEX_WIN_NTH_ROW_ID) {
+                const auto *bounds = frame_kind == TQEX_WIN_FRAME_ROWS_BOUNDED ? &bounds_spec : nullptr;
+                DispatchTcrWindowBounded(work_desc, spec, bounds, rids_view, state.device_id);
             } else {
                 DispatchTcrWindow(work_desc, spec, rids_view, state.device_id);
             }
@@ -577,7 +721,7 @@ TcrDeviceTable ExecuteWindowExtNode(TcrExecRuntimeState &state, const TcrExecNod
             src_rids.has_nulls = (rids_view.has_nulls != 0u);
 
             TcrDeviceColumn gathered = GatherTcrColumn(
-                indirect_lag_val_col, src_rids.data.As<int32_t>(), input.row_count, true,
+                indirect_payload, src_rids.data.As<int32_t>(), input.row_count, true,
                 state.device_id);
             state.RecordKernelLaunch(1ULL);
 
@@ -610,9 +754,11 @@ TcrDeviceTable ExecuteWindowExtNode(TcrExecRuntimeState &state, const TcrExecNod
                 inb_prog.max_live_regs = 3u;
                 SetWinExprInstr(inb_prog.instructions[0], TQEX_EOP_COLUMN, 0, 0, 0, 0,
                                 TQEX_TCR_I32);
+                // Only -1 means out of bounds. A NULL offset (-2) or a selected
+                // NULL payload must remain NULL even if a default was supplied.
                 SetWinExprInstr(inb_prog.instructions[1], TQEX_EOP_CONSTANT, 1, 0, 0, 0,
-                                TQEX_TCR_I32, 0LL);
-                SetWinExprInstr(inb_prog.instructions[2], TQEX_EOP_GREATER_THAN_OR_EQUAL, 2, 0, 1,
+                                TQEX_TCR_I32, -1LL);
+                SetWinExprInstr(inb_prog.instructions[2], TQEX_EOP_NOT_EQUAL, 2, 0, 1,
                                 0, TQEX_TCR_BOOL);
                 std::vector<const TcrDeviceColumn *> inb_ins(1u, &src_rids);
                 TcrDeviceColumn in_bounds =
@@ -646,14 +792,7 @@ TcrDeviceTable ExecuteWindowExtNode(TcrExecRuntimeState &state, const TcrExecNod
                 dst = RunCompiledProgramOnGpu(state, mux_prog, mux_ins, gathered.logical_type);
             }
 
-            TqexTcrDType expected_dt = dst.dtype;
-            TryMapLogicalTypeToBridgeDType(wexpr.return_type, expected_dt);
-            if (dst.dtype != expected_dt) {
-                dst = CastColumnOnGpu(state, dst, wexpr.return_type);
-            } else {
-                dst.logical_type = wexpr.return_type;
-            }
-            out.columns.push_back(std::move(dst));
+            AppendWindowOutput(state, out, std::move(dst), wexpr.return_type, 0u);
             continue;
         }
 
@@ -662,6 +801,7 @@ TcrDeviceTable ExecuteWindowExtNode(TcrExecRuntimeState &state, const TcrExecNod
         case TQEX_WIN_ROW_NUMBER:
         case TQEX_WIN_RANK:
         case TQEX_WIN_DENSE_RANK:
+        case TQEX_WIN_NTILE:
         case TQEX_WIN_COUNT:
         case TQEX_WIN_COUNT_STAR:
             kernel_out_dtype = TQEX_TCR_I64;
@@ -669,12 +809,21 @@ TcrDeviceTable ExecuteWindowExtNode(TcrExecRuntimeState &state, const TcrExecNod
         case TQEX_WIN_SUM_I128:
             kernel_out_dtype = TQEX_TCR_I128;
             break;
+        case TQEX_WIN_PERCENT_RANK:
+        case TQEX_WIN_CUME_DIST:
+            kernel_out_dtype = TQEX_TCR_F64;
+            break;
         case TQEX_WIN_SUM_F64:
         case TQEX_WIN_AVG:
-            kernel_out_dtype = TQEX_TCR_F64;
+            kernel_out_dtype = (wexpr.return_type.id() == LogicalTypeId::TIME ||
+                                wexpr.return_type.id() == LogicalTypeId::TIMESTAMP ||
+                                wexpr.return_type.id() == LogicalTypeId::TIMESTAMP_TZ)
+                                   ? TQEX_TCR_I64 : TQEX_TCR_F64;
             break;
         case TQEX_WIN_LAG:
         case TQEX_WIN_LEAD:
+        case TQEX_WIN_AVG_TIME_TZ:
+        case TQEX_WIN_AVG_INTERVAL:
         case TQEX_WIN_MIN:
         case TQEX_WIN_MAX:
         case TQEX_WIN_FIRST_VALUE:
@@ -688,52 +837,34 @@ TcrDeviceTable ExecuteWindowExtNode(TcrExecRuntimeState &state, const TcrExecNod
         // Route bounded ROWS frames, FIRST_VALUE/LAST_VALUE, and VARCHAR MIN/MAX/COUNT through
         // `tqex_tcr_window_eval_bounded_v1` (which handles all 14 functions & all 4 frame modes,
         // including exact peer-tie RANGE framing and 2-pass VARCHAR gather).
+        const bool needs_extended_kernel =
+            frame_kind == TQEX_WIN_FRAME_ROWS_BOUNDED || has_bounded ||
+            func_kind == TQEX_WIN_FIRST_VALUE || func_kind == TQEX_WIN_LAST_VALUE ||
+            func_kind == TQEX_WIN_AVG_TIME_TZ || func_kind == TQEX_WIN_AVG_INTERVAL;
         const bool use_bounded_kernel =
-            has_bounded_api &&
-            (frame_kind == TQEX_WIN_FRAME_ROWS_BOUNDED || has_bounded ||
-             func_kind == TQEX_WIN_FIRST_VALUE || func_kind == TQEX_WIN_LAST_VALUE ||
-             ((func_kind == TQEX_WIN_MIN || func_kind == TQEX_WIN_MAX ||
-               func_kind == TQEX_WIN_COUNT) &&
-              val_dtype == TQEX_TCR_VARCHAR));
+            has_bounded_api && (needs_extended_kernel ||
+                ((func_kind == TQEX_WIN_MIN || func_kind == TQEX_WIN_MAX ||
+                  func_kind == TQEX_WIN_COUNT) && val_dtype == TQEX_TCR_VARCHAR));
 
         TcrDeviceColumn dst;
-        if (use_bounded_kernel) {
+        if (use_bounded_kernel && (!has_frame_batch || kernel_out_dtype == TQEX_TCR_VARCHAR)) {
+            batch.Flush(state, out);
             EnsureWindowWorkTableReady(work, state.device_id, /*require_all_flat=*/false);
             const TqexTcrWindowBoundedFrameSpec *bounds_ptr =
                 (frame_kind == TQEX_WIN_FRAME_ROWS_BOUNDED) ? &bounds_spec : nullptr;
             dst = RunBoundedWindowEvalOnGpu(state, work, spec, bounds_ptr, wexpr.return_type,
                                             kernel_out_dtype, init_varchar_cap);
+            AppendWindowOutput(state, out, std::move(dst), wexpr.return_type, decimal_post_scale);
         } else {
-            if (frame_kind == TQEX_WIN_FRAME_ROWS_BOUNDED ||
-                func_kind == TQEX_WIN_FIRST_VALUE || func_kind == TQEX_WIN_LAST_VALUE) {
-                throw NotImplementedException(
-                    "Native GPU bounded window symbol unavailable for bounded frame / FIRST_VALUE / LAST_VALUE");
-            }
-            EnsureWindowWorkTableReady(work, state.device_id, /*require_all_flat=*/true);
+            if (needs_extended_kernel && !has_frame_batch)
+                throw NotImplementedException("Extended native GPU window evaluator is unavailable");
             dst = AllocateDeviceColumn(wexpr.return_type, kernel_out_dtype, input.row_count, 0ULL,
                                        true, state.device_id);
-            std::vector<TqexTcrColumnView> work_views;
-            const TqexTcrTableDesc work_desc = work.BuildTableDesc(work_views);
-            TqexTcrColumnView dst_view = dst.MakeMutableView();
-            DispatchTcrWindow(work_desc, spec, dst_view, state.device_id);
-            state.RecordVariant("window.tcr_native_gpu", "tcr_window");
-            state.RecordKernelLaunch(1ULL);
-            dst.row_count = dst_view.row_count;
-            dst.has_nulls = (dst_view.has_nulls != 0u);
+            batch.Append(work, spec, needs_val, std::move(dst), wexpr, decimal_post_scale,
+                         bounds_spec, use_bounded_kernel || needs_extended_kernel);
         }
-
-        if (decimal_post_scale > 0u) {
-            dst = ScaleDecimalF64OnGpu(state, dst, decimal_post_scale);
-        }
-        TqexTcrDType expected_dt = dst.dtype;
-        TryMapLogicalTypeToBridgeDType(wexpr.return_type, expected_dt);
-        if (dst.dtype != expected_dt) {
-            dst = CastColumnOnGpu(state, dst, wexpr.return_type);
-        } else {
-            dst.logical_type = wexpr.return_type;
-        }
-        out.columns.push_back(std::move(dst));
     }
+    batch.Flush(state, out);
 
     return out;
 }
@@ -781,10 +912,6 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
 
     const BoundWindowExpression &wexpr =
         win_node.expressions[qualify_widx]->Cast<BoundWindowExpression>();
-    if (wexpr.partitions.size() > TQEX_TCR_RA_MAX_KEYS ||
-        wexpr.orders.size() > TQEX_TCR_RA_MAX_KEYS) {
-        return false;
-    }
     if (qualify_fn != TQEX_WIN_ROW_NUMBER && qualify_fn != TQEX_WIN_RANK &&
         qualify_fn != TQEX_WIN_DENSE_RANK) {
         return false;
@@ -823,8 +950,8 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
         }
     }
 
-    // If any sibling window expression in `win_node` is referenced or might throw, decline so
-    // standard ExecuteWindowNode computes full-partition window outputs accurately.
+    // Some binders materialize a projected rank and a second copy referenced only
+    // by QUALIFY. Only exact, deterministic copies may share the compacted rank.
     std::vector<uint8_t> win_col_needed(n_win_exprs, 0u);
     if (filter_node.projection_map.empty()) {
         for (size_t w = 0u; w < n_win_exprs; ++w) {
@@ -838,6 +965,7 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
             }
         }
     }
+    bool need_rank_col = false;
     for (size_t w = 0u; w < n_win_exprs; ++w) {
         const size_t slot = base_col_count + w;
         if (residual_refs.find(static_cast<idx_t>(slot)) != residual_refs.end() ||
@@ -846,15 +974,17 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
             win_col_needed[w] = 1u;
         }
         if (w != static_cast<size_t>(qualify_widx)) {
-            if (win_col_needed[w] != 0u) {
+            const auto &sibling = win_node.expressions[w];
+            if (!sibling || sibling->IsVolatile() || ExprContainsErrorFunction(*sibling))
                 return false;
-            }
-            if (win_node.expressions[w] && ExprContainsErrorFunction(*win_node.expressions[w])) {
+            if (win_col_needed[w] &&
+                (sibling->GetExpressionClass() != ExpressionClass::BOUND_WINDOW ||
+                 !SameWindowInput(*sibling, wexpr) ||
+                 !SameWindowKeys(sibling->Cast<BoundWindowExpression>(), wexpr)))
                 return false;
-            }
         }
+        need_rank_col = need_rank_col || win_col_needed[w] != 0u;
     }
-    const bool need_rank_col = (win_col_needed[qualify_widx] != 0u);
 
     // Execute the window's input child on GPU.
     TcrDeviceTable base_in = ExecuteTcrExecNode(state, *win_node.children[0]);
@@ -947,8 +1077,8 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
                     base_in.columns[c], d_out_row_ids.As<int32_t>(), surviving, false,
                     state.device_id));
             }
-            // Only 1 window col can be present when projection_map is empty & no sibling needed.
-            res.columns.push_back(std::move(rank_col));
+            for (size_t w = 0; w < n_win_exprs; ++w)
+                res.columns.push_back(ShareTcrColumn(rank_col));
         } else {
             res.columns.reserve(filter_node.projection_map.size());
             for (size_t i = 0u; i < filter_node.projection_map.size(); ++i) {
@@ -957,7 +1087,8 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
                     res.columns.push_back(GatherTcrColumn(
                         base_in.columns[slot], d_out_row_ids.As<int32_t>(), surviving, false,
                         state.device_id));
-                } else if (slot == base_col_count + qualify_widx) {
+                } else if (slot - base_col_count < n_win_exprs &&
+                           win_col_needed[slot - base_col_count]) {
                     res.columns.push_back(ShareTcrColumn(rank_col));
                 } else {
                     throw InternalException(
@@ -981,8 +1112,8 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
                                                    surviving, false, state.device_id));
     }
     for (size_t w = 0u; w < n_win_exprs; ++w) {
-        if (w == static_cast<size_t>(qualify_widx) && need_rank_col) {
-            win_surv.columns.push_back(std::move(rank_col));
+        if (win_col_needed[w]) {
+            win_surv.columns.push_back(ShareTcrColumn(rank_col));
         } else {
             win_surv.columns.push_back(
                 MakeAllNullColumnOnGpu(win_node.output_types[base_col_count + w], surviving,

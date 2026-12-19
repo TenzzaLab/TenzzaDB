@@ -5,6 +5,7 @@
 // Strict -std=c++11.
 
 #include "planner/expr_program_lowerer.hpp"
+#include "planner/expr_cast_policy.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -61,28 +62,12 @@ bool IsFixedInt64LogicalTypeExt(const LogicalType &t) {
 }
 
 bool IsFixedScalar64LogicalTypeExt(const LogicalType &t) {
-    const LogicalTypeId id = t.id();
-    if (id == LogicalTypeId::BOOLEAN || IsFixedInt64LogicalTypeExt(t) ||
-        IsFloatLogicalTypeExt(t) || id == LogicalTypeId::DATE ||
-        id == LogicalTypeId::TIMESTAMP || id == LogicalTypeId::TIMESTAMP_TZ) {
-        return true;
-    }
-    if (id == LogicalTypeId::DECIMAL) {
-        return DecimalType::GetWidth(t) <= 18u;
-    }
-    return false;
+    return ResolveTcrType(t).InlineFixed64();
 }
 
 bool IsDistinctFromSupportedTypeExt(const LogicalType &t) {
-    return IsFixedScalar64LogicalTypeExt(t) ||
-           t.id() == LogicalTypeId::HUGEINT ||
-           t.id() == LogicalTypeId::DECIMAL;
-}
-
-bool IsPureNumericOrBoolTypeExt(const LogicalType &t) {
-    const LogicalTypeId id = t.id();
-    return id == LogicalTypeId::BOOLEAN || IsFixedInt64LogicalTypeExt(t) ||
-           IsFloatLogicalTypeExt(t) || id == LogicalTypeId::HUGEINT;
+    const auto info = ResolveTcrType(t);
+    return info.Supported() && info.dtype != TQEX_TCR_VARCHAR;
 }
 
 bool TryExtractConstBoolExt(const Expression &expr, bool &out_val) {
@@ -720,8 +705,8 @@ bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &f
               sid == LogicalTypeId::TIMESTAMP_TZ) &&
              (rid == LogicalTypeId::DOUBLE || rid == LogicalTypeId::FLOAT);
     } else {
-        ok = (sid == LogicalTypeId::DATE || sid == LogicalTypeId::TIMESTAMP ||
-              sid == LogicalTypeId::TIMESTAMP_TZ) &&
+        // Calendar extraction from TIMESTAMPTZ uses the session's time zone.
+        ok = (sid == LogicalTypeId::DATE || sid == LogicalTypeId::TIMESTAMP) &&
              (rid == LogicalTypeId::BIGINT || rid == LogicalTypeId::INTEGER);
     }
     if (!ok) {
@@ -929,6 +914,21 @@ bool ExprLoweringBuilder::LowerDecimalRoundTrunc(const BoundFunctionExpression &
 
 bool ExprLoweringBuilder::LowerFunction(const BoundFunctionExpression &fn, uint8_t &out_reg) {
     const std::string lname = StringUtil::Lower(fn.function.name);
+    uint64_t key = 0u;
+    if (fn.children.size() == 1u && fn.children[0] &&
+        PlanTemporalKey(lname, fn.children[0]->return_type.id(), fn.return_type.id(), key)) {
+        uint8_t src = 0u;
+        if (!LowerNode(*fn.children[0], src)) return false;
+        const TqexTcrDType dt = fn.return_type.id() == LogicalTypeId::INTERVAL
+                                    ? TQEX_TCR_I128 : TQEX_TCR_U64;
+        if (dt == TQEX_TCR_I128) out.uses_int128 = true;
+        return EmitInstr(MakeExprInstr(TQEX_EOP_CAST, dt, src, 0u, 0u,
+                                       tqex_expr_cast::kLogicalCast, 0u, 0LL, key), out_reg);
+    }
+    if (ResolveTcrType(fn.return_type).UsesKeyEncoding()) {
+        return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
+                    "function result requires a typed payload");
+    }
     bool handled = false;
     if (!LowerStringFunction(fn, lname, out_reg, handled)) return false;
     if (handled) return true;
@@ -1062,7 +1062,7 @@ bool ExprLoweringBuilder::LowerFunction(const BoundFunctionExpression &fn, uint8
             TqexTcrDType cdt = TQEX_TCR_I64;
             uint8_t cw = 0u, cs = 0u;
             if (!ExprProgramLowerer::TryMapLogicalTypeToTcrDType(ct, cdt, cw, cs) ||
-                cdt != dst_dt ||
+                cdt != dst_dt || ct.id() != fn.return_type.id() ||
                 (fn.return_type.id() == LogicalTypeId::DECIMAL &&
                  (ct.id() != LogicalTypeId::DECIMAL || cs != dec_s))) {
                 all_compat = false;
@@ -1181,79 +1181,42 @@ bool ExprLoweringBuilder::LowerCast(const BoundCastExpression &ce, uint8_t &out_
     if (!ce.child) {
         return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED), "CAST missing child");
     }
-    if (ce.try_cast) {
-        const LogicalType &src_t = ce.child->return_type;
-        const LogicalType &dst_t = ce.return_type;
-        if (src_t.id() == LogicalTypeId::VARCHAR || dst_t.id() == LogicalTypeId::VARCHAR ||
-            src_t.id() == LogicalTypeId::SQLNULL || dst_t.id() == LogicalTypeId::SQLNULL ||
-            src_t.id() == LogicalTypeId::DECIMAL || dst_t.id() == LogicalTypeId::DECIMAL ||
-            src_t.id() == LogicalTypeId::TIMESTAMP_TZ || dst_t.id() == LogicalTypeId::TIMESTAMP_TZ) {
-            return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
-                        "TRY_CAST requires dedicated runtime evaluation for " +
-                            src_t.ToString() + " -> " + dst_t.ToString());
-        }
-        TqexTcrDType dst_dt = TQEX_TCR_I64, src_dt = TQEX_TCR_I64;
-        uint8_t dw = 0, ds = 0, sw = 0, ss = 0;
-        if (!MapTypeOrFail(dst_t, dst_dt, dw, ds, "TRY_CAST target") ||
-            !MapTypeOrFail(src_t, src_dt, sw, ss, "TRY_CAST source")) {
-            return false;
-        }
-        uint8_t mode_aux = 0u;
-        if (src_t.id() == LogicalTypeId::DATE && dst_t.id() == LogicalTypeId::TIMESTAMP) {
-            mode_aux = 1u;
-        } else if (src_t.id() == LogicalTypeId::TIMESTAMP && dst_t.id() == LogicalTypeId::DATE) {
-            mode_aux = 2u;
-        } else if (src_t == dst_t) {
-            mode_aux = 0u;
-        } else if (IsPureNumericOrBoolTypeExt(src_t) && IsPureNumericOrBoolTypeExt(dst_t)) {
-            mode_aux = 0u;
-        } else {
-            return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
-                        "unsupported TRY_CAST pair: " + src_t.ToString() + " -> " +
-                            dst_t.ToString());
-        }
-        uint8_t creg = 0u;
-        if (!LowerNode(*ce.child, creg)) {
-            return false;
-        }
-        if (src_t == dst_t) {
-            out_reg = creg;
-            return true;
-        }
-        // TRY_CAST never sets overflow flag (invalid conversions emit SQL NULL).
-        return EmitInstr(
-            MakeExprInstr(TQEX_EOP_TRY_CAST, dst_dt, creg, 0u, 0u, 0u, mode_aux, 0LL, 0ULL),
-            out_reg);
+    const LogicalType &src = ce.child->return_type;
+    const LogicalType &dst = ce.return_type;
+    if (src == dst) return LowerNode(*ce.child, out_reg);
+    if (src.id() == LogicalTypeId::SQLNULL && IsNullConstExpr(*ce.child) &&
+        ResolveTcrType(dst).Supported()) return EmitNullConst(dst, out_reg);
+    uint64_t metadata = 0u;
+    if (!PlanGpuCast(src, dst, metadata)) {
+        return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
+                    "CAST requires dedicated evaluation for " + src.ToString() + " -> " +
+                        dst.ToString());
     }
-
-    TqexTcrDType dst_dt = TQEX_TCR_I64, src_dt = TQEX_TCR_I64;
-    uint8_t dw = 0, ds = 0, sw = 0, ss = 0;
-    if (!MapTypeOrFail(ce.return_type, dst_dt, dw, ds, "CAST target") ||
-        !MapTypeOrFail(ce.child->return_type, src_dt, sw, ss, "CAST source")) {
+    TqexTcrDType dst_dt = TQEX_TCR_I64;
+    uint8_t dw = 0u, ds = 0u, creg = 0u;
+    if (!MapTypeOrFail(dst, dst_dt, dw, ds, "CAST target") || !LowerNode(*ce.child, creg)) {
         return false;
     }
-    uint8_t creg = 0;
-    if (!LowerNode(*ce.child, creg)) return false;
-    if (ce.return_type == ce.child->return_type) {
-        out_reg = creg;
-        return true;
+    if (!ce.try_cast && src.id() == LogicalTypeId::TIMESTAMP && dst.id() == LogicalTypeId::DATE) {
+        return EmitInstr(MakeExprInstr(TQEX_EOP_TIMESTAMP_TO_DATE, TQEX_TCR_I32, creg, 0u, 0u,
+                                       0u, static_cast<uint8_t>(TQEX_TCR_I64)), out_reg);
     }
-    if (ce.child->return_type.id() == LogicalTypeId::TIMESTAMP &&
-        ce.return_type.id() == LogicalTypeId::DATE) {
-        return EmitInstr(
-            MakeExprInstr(TQEX_EOP_TIMESTAMP_TO_DATE, TQEX_TCR_I32, creg, 0u, 0u, 0u,
-                          static_cast<uint8_t>(TQEX_TCR_I64)),
-            out_reg);
+    uint8_t flags = metadata ? tqex_expr_cast::kLogicalCast : 0u;
+    uint8_t aux = 0u;
+    if (ce.try_cast) {
+        // Preserve the two existing DATE/TIMESTAMP selector values on the C ABI.
+        if (src.id() == LogicalTypeId::DATE && dst.id() == LogicalTypeId::TIMESTAMP) aux = 1u;
+        if (src.id() == LogicalTypeId::TIMESTAMP && dst.id() == LogicalTypeId::DATE) aux = 2u;
+    } else {
+        aux = static_cast<uint8_t>(ResolveTcrType(src).dtype);
     }
-    if (dst_dt == TQEX_TCR_VARCHAR) out.produces_varchar = true;
-    const uint8_t fl = IsAnyIntOrDecExt(ce.return_type)
-                           ? static_cast<uint8_t>(TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW)
-                           : 0u;
-    if (fl != 0u) out.has_checked_overflow = true;
-    const uint64_t meta = (static_cast<uint64_t>(dw) << 32u) | static_cast<uint64_t>(ds);
-    return EmitInstr(MakeExprInstr(TQEX_EOP_CAST, dst_dt, creg, 0u, 0u, fl,
-                                   static_cast<uint8_t>(src_dt), ss, meta),
-                     out_reg);
+    if (!ce.try_cast && (metadata || IsAnyIntOrDecExt(dst) ||
+        (src.id() == LogicalTypeId::DOUBLE && dst.id() == LogicalTypeId::FLOAT))) {
+        flags |= TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW;
+        out.has_checked_overflow = true;
+    }
+    return EmitInstr(MakeExprInstr(ce.try_cast ? TQEX_EOP_TRY_CAST : TQEX_EOP_CAST,
+                                   dst_dt, creg, 0u, 0u, flags, aux, 0LL, metadata), out_reg);
 }
 
 bool ExprLoweringBuilder::LowerDistinctOrBoolTest(const BoundComparisonExpression &cmp,
@@ -1300,7 +1263,7 @@ bool ExprLoweringBuilder::LowerDistinctOrBoolTest(const BoundComparisonExpressio
         uint8_t lw = 0u, ls = 0u, rw = 0u, rs = 0u;
         if (!ExprProgramLowerer::TryMapLogicalTypeToTcrDType(lt, ldt, lw, ls) ||
             !ExprProgramLowerer::TryMapLogicalTypeToTcrDType(rt, rdt, rw, rs) ||
-            ldt != rdt ||
+            ldt != rdt || lt.id() != rt.id() ||
             (lt.id() == LogicalTypeId::DECIMAL &&
              (rt.id() != LogicalTypeId::DECIMAL || ls != rs))) {
             return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),

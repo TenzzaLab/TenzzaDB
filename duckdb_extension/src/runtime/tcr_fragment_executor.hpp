@@ -250,6 +250,11 @@ struct TcrExecutionStats {
     std::string primary_operator_family;
     std::vector<std::string> executed_variants;
     uint64_t gpu_kernel_launches;
+    // Rows processed by host operators, distinct from source decoding and
+    // final result transfer. A query can invoke more than one such operator.
+    uint64_t host_scalar_rows = 0;
+    uint64_t host_projection_rows = 0;
+    uint64_t host_sort_rows = 0;
     bool executed_on_gpu;
     StorageBackendKind storage_backend;
 

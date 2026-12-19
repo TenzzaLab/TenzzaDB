@@ -5,6 +5,7 @@
 #pragma once
 
 #include "include/tqex_expr_engine_c_api.h"
+#include "expr_engine/expr_cast_spec.hpp"
 #include "runtime/duckdb_semantics.hpp"
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
@@ -117,6 +118,14 @@ TQEX_SEM_HD inline double RoundHalfAwayF64(double x) {
     return round(x);
 #else
     return std::round(x);
+#endif
+}
+
+TQEX_SEM_HD inline double RoundHalfEvenF64(double x) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return rint(x);
+#else
+    return std::nearbyint(x);
 #endif
 }
 
@@ -495,26 +504,33 @@ TQEX_SEM_HD inline void EvalCast64(uint8_t src_dt, uint8_t dst_dt, uint64_t src_
     }
     if (dst_dt == TQEX_TCR_F64) { dst_val = tqex_semantics::DoubleToBits(Scalar64ToDouble(src_dt, src_val)); return; }
     if (dst_dt == TQEX_TCR_F32) {
-        dst_val = tqex_semantics::FloatToBits(static_cast<float>(Scalar64ToDouble(src_dt, src_val)));
+        const double d = Scalar64ToDouble(src_dt, src_val);
+        const float f = IsSignedIntDType(src_dt) ? static_cast<float>(static_cast<int64_t>(src_val))
+                     : IsUnsignedIntDType(src_dt) ? static_cast<float>(src_val) : static_cast<float>(d);
+        if (IsFiniteF64(d) && !IsFiniteF64(static_cast<double>(f))) {
+            overflow = true;
+            dst_val = 0ULL;
+            return;
+        }
+        dst_val = tqex_semantics::FloatToBits(f);
         return;
     }
     if (IsFloatDType(src_dt)) {
         const double d = Scalar64ToDouble(src_dt, src_val);
-        if (!IsFiniteF64(d)) { overflow = true; dst_val = 0ULL; return; }
-        const double r = RoundHalfAwayF64(d);
+        // DuckDB 1.3 checks the input against a half-open interval *before*
+        // nearbyint. Explicitly implement the narrow upper-edge wrap without
+        // converting an out-of-range floating value to a C++ integer.
         if (IsSignedIntDType(dst_dt)) {
-            if (dst_dt == TQEX_TCR_I64) {
-                if (r < -9223372036854775808.0 || r >= 9223372036854775808.0) { overflow = true; dst_val = 0ULL; return; }
-            } else if (r < static_cast<double>(SignedMinFor(dst_dt)) || r > static_cast<double>(SignedMaxFor(dst_dt))) {
-                overflow = true; dst_val = 0ULL; return;
-            }
-            dst_val = static_cast<uint64_t>(static_cast<int64_t>(r));
+            const double lo = static_cast<double>(SignedMinFor(dst_dt));
+            if (!(d >= lo && d < -lo)) { overflow = true; dst_val = 0ULL; return; }
+            const double r = RoundHalfEvenF64(d);
+            dst_val = static_cast<uint64_t>(r == -lo ? SignedMinFor(dst_dt) : static_cast<int64_t>(r));
             return;
         }
-        if (r < 0.0 || r >= 18446744073709551616.0 || static_cast<uint64_t>(r) > UnsignedMaxFor(dst_dt)) {
-            overflow = true; dst_val = 0ULL; return;
-        }
-        dst_val = static_cast<uint64_t>(r);
+        const double hi = static_cast<double>(UnsignedMaxFor(dst_dt)) + 1.0;
+        if (!(d >= 0.0 && d < hi)) { overflow = true; dst_val = 0ULL; return; }
+        const double r = RoundHalfEvenF64(d);
+        dst_val = r == hi ? 0ULL : static_cast<uint64_t>(r);
         return;
     }
     const bool src_signed = IsSignedIntDType(src_dt);
@@ -1200,7 +1216,13 @@ TQEX_SEM_HD inline void EvalMathOp64Common(uint8_t op, uint8_t dst_dt, uint8_t s
 
 TQEX_SEM_HD inline void EvalTryCast64(uint8_t src_dt, uint8_t dst_dt, uint8_t mode_aux,
                                       uint64_t src_val, uint64_t &dst_val, bool &valid_out) {
-    valid_out = tqex_semantics::TryCastNumeric64(src_dt, dst_dt, src_val, dst_val, mode_aux);
+    if (mode_aux == 0u) {
+        bool overflow = false;
+        EvalCast64(src_dt, dst_dt, src_val, dst_val, overflow);
+        valid_out = !overflow;
+    } else {
+        valid_out = tqex_semantics::TryCastNumeric64(src_dt, dst_dt, src_val, dst_val, mode_aux);
+    }
     if (!valid_out) dst_val = 0ULL;
 }
 
@@ -1595,6 +1617,10 @@ inline int32_t ValidateAndAnalyzeProgram(const TqexExprProgramDesc *prog,
             if (!has_reg(ins.src0_reg)) return TQEX_EXPR_ERR_INVALID_ARG;
             const uint8_t sdt = reg_dtype[ins.src0_reg];
             if (sdt == TQEX_TCR_VARCHAR || ins.result_type == TQEX_TCR_VARCHAR) return TQEX_EXPR_ERR_UNSUPPORTED;
+            if ((ins.flags & tqex_expr_cast::kLogicalCast) &&
+                !tqex_expr_cast::ValidSpec(ins.imm_u64, sdt, ins.result_type)) {
+                return TQEX_EXPR_ERR_INVALID_ARG;
+            }
             if (ins.opcode == TQEX_EOP_TRY_CAST) {
                 if (ins.aux_u8 == 1u) {
                     if (sdt != TQEX_TCR_I32 || ins.result_type != TQEX_TCR_I64) {

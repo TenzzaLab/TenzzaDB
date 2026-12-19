@@ -3,6 +3,7 @@
 // COL_FIXED_COMP resident sharing, ScopedGpuUploadStripes, and fail-safe CPU fallback.
 // Schema-agnostic, strict -std=c++11, zero LibTorch dependency.
 #include "runtime/fragment_subtree_multi_agg_internal.hpp"
+#include "tqex/execution/storage_workers.hpp"
 #include "runtime/table_cache_invalidation.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 
@@ -239,9 +240,9 @@ bool EnsureSubtreeColumnsLoaded(ClientContext &ctx, DuckTableEntry &dt,
         const size_t nload = to_load.size();
         std::atomic<size_t> next_col(0u);
         std::atomic<bool> failed(false);
-        const size_t comp_workers = std::min<size_t>(4u, nload);
+        const storage_workers::Team team(storage_workers::ForRows(ctx, total_rows), nload);
         tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
-        auto tz_worker_fn = [&]() {
+        auto tz_worker_fn = [&](size_t) {
             tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
             for (;;) {
                 if (failed.load(std::memory_order_relaxed)) return;
@@ -334,29 +335,16 @@ bool EnsureSubtreeColumnsLoaded(ClientContext &ctx, DuckTableEntry &dt,
                 }
             }
         };
-        if (comp_workers <= 1u) {
-            tz_worker_fn();
-        } else {
-            vector<std::thread> comp_threads;
-            comp_threads.reserve(comp_workers - 1u);
-            for (size_t w = 1u; w < comp_workers; ++w) {
-                comp_threads.emplace_back(tz_worker_fn);
-            }
-            tz_worker_fn();
-            for (size_t w = 0u; w < comp_threads.size(); ++w) {
-                comp_threads[w].join();
-            }
-        }
-        return !failed.load(std::memory_order_acquire);
+        return storage_workers::Run(team, failed, tz_worker_fn);
     }
 #ifdef TQEX_PACKED_VARCHAR_130
     if (store->upload_fixed_comp && tqex::IsReadOnlyCheckpointedTableForSegments(ctx, dt)) {
         const size_t nload = to_load.size();
         std::vector<uint8_t> comp_ok(nload, 0u);
-        const size_t comp_workers = std::min<size_t>(4u, nload);
+        const storage_workers::Team team(storage_workers::ForRows(ctx, total_rows), nload);
         std::atomic<size_t> next_col(0u);
         tqex::TqexStorageStatsState *parent_stats = tqex::CurrentStorageStatsState();
-        auto comp_worker_fn = [&]() {
+        auto comp_worker_fn = [&](size_t) {
             tqex::ScopedStorageStatsContext worker_stats_guard(parent_stats);
             for (;;) {
                 const size_t idx = next_col.fetch_add(1u, std::memory_order_relaxed);
@@ -386,19 +374,8 @@ bool EnsureSubtreeColumnsLoaded(ClientContext &ctx, DuckTableEntry &dt,
                 }
             }
         };
-        if (comp_workers <= 1u) {
-            comp_worker_fn();
-        } else {
-            vector<std::thread> comp_threads;
-            comp_threads.reserve(comp_workers - 1u);
-            for (size_t w = 1u; w < comp_workers; ++w) {
-                comp_threads.emplace_back(comp_worker_fn);
-            }
-            comp_worker_fn();
-            for (size_t w = 0u; w < comp_threads.size(); ++w) {
-                comp_threads[w].join();
-            }
-        }
+        std::atomic<bool> launch_failed(false);
+        if (!storage_workers::Run(team, launch_failed, comp_worker_fn)) return false;
         for (size_t idx = 0; idx < nload; ++idx) {
             if (!comp_ok[idx]) {
                 tqex::AddStorageRgScanFallback(1);
@@ -534,20 +511,8 @@ bool EnsureSubtreeColumnsLoaded(ClientContext &ctx, DuckTableEntry &dt,
         }
     };
 
-    const idx_t hw = idx_t(TaskScheduler::GetScheduler(ctx).NumberOfThreads());
-    const idx_t capped_rows = static_cast<idx_t>(total_rows / 131072ULL + 1ULL);
-    const unsigned nw = static_cast<unsigned>(
-        std::max<idx_t>(1, std::min<idx_t>(12, std::min<idx_t>(hw, capped_rows))));
-    vector<std::thread> threads;
-    threads.reserve(nw > 1u ? static_cast<size_t>(nw - 1u) : 0u);
-    for (unsigned w = 1; w < nw; ++w) {
-        threads.emplace_back(worker_fn);
-    }
-    worker_fn();
-    for (size_t w = 0; w < threads.size(); ++w) {
-        threads[w].join();
-    }
-    if (failed.load()) {
+    const size_t nw = storage_workers::ForRows(ctx, total_rows);
+    if (!storage_workers::Run(nw, failed, [&](size_t) { worker_fn(); })) {
         return false;
     }
 
@@ -2057,7 +2022,7 @@ void ExecuteCpuFallbackIntoCollection(ClientContext &ctx, DuckTableEntry &dt,
         }
     }
 
-    const idx_t hw = idx_t(TaskScheduler::GetScheduler(ctx).NumberOfThreads());
+    const idx_t hw = storage_workers::SessionLimit(ctx);
     const uint64_t est_rows =
         tz_cpu ? tz_cpu->total_rows() : std::max<uint64_t>(1ULL, spec.expected_row_count);
     const uint64_t row_cap = std::max<uint64_t>(1ULL, est_rows / 16384ULL);

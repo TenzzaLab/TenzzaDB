@@ -27,6 +27,10 @@ typedef enum TqexTcrRaStatus {
     TQEX_TCR_RA_ERR_DEVICE_ALLOC = -5,
     TQEX_TCR_RA_ERR_KERNEL_LAUNCH = -6,
     TQEX_TCR_RA_ERR_BUFFER_TOO_SMALL = -7,
+    TQEX_TCR_RA_ERR_OVERFLOW = -8, /* Signed 128-bit SUM or AVG accumulator overflow. */
+    TQEX_TCR_RA_ERR_OFFSET_OVERFLOW = -9, /* Signed BIGINT LAG/LEAD position overflow. */
+    TQEX_TCR_RA_ERR_INTERVAL_OVERFLOW = -10,
+    TQEX_TCR_RA_ERR_BUCKET_COUNT = -11,
 } TqexTcrRaStatus;
 
 typedef enum TqexTcrWindowFunc {
@@ -37,13 +41,27 @@ typedef enum TqexTcrWindowFunc {
     TQEX_WIN_LEAD = 4,
     TQEX_WIN_SUM_I128 = 5,
     TQEX_WIN_SUM_F64 = 6,
-    TQEX_WIN_AVG = 7,
+    TQEX_WIN_AVG = 7,  /* I64 -> I64 requests the discrete temporal mean; numeric results are floating point. */
     TQEX_WIN_MIN = 8,
     TQEX_WIN_MAX = 9,
     TQEX_WIN_COUNT = 10,
     TQEX_WIN_COUNT_STAR = 11,
     TQEX_WIN_FIRST_VALUE = 12,
     TQEX_WIN_LAST_VALUE = 13,
+    /* Physical row selectors for eval_bounded_v1. The output is a zero-based
+     * I32 input row ID. Missing rows use -1, a NULL dynamic offset uses -2.
+     * value_col_idx names the signed I64 offsets or the extremum comparison key.
+     * The caller gathers the original value and applies any default only to -1. */
+    TQEX_WIN_LAG_ROW_ID = 14,
+    TQEX_WIN_LEAD_ROW_ID = 15,
+    TQEX_WIN_MIN_ROW_ID = 16,
+    TQEX_WIN_MAX_ROW_ID = 17,
+    TQEX_WIN_AVG_TIME_TZ = 18,  /* Packed I64 local time and offset -> UTC time with offset zero. */
+    TQEX_WIN_AVG_INTERVAL = 19, /* I128 calendar payload with independent month/day/microsecond sums. */
+    TQEX_WIN_PERCENT_RANK = 20, /* No value column; non-null F64 output. */
+    TQEX_WIN_CUME_DIST = 21,    /* No value column; non-null F64 output. */
+    TQEX_WIN_NTILE = 22,        /* Positive I64 bucket count per row, nullable I64 output. */
+    TQEX_WIN_NTH_ROW_ID = 23,   /* One-based I64 position in each frame; I32 source ID or -1. */
 } TqexTcrWindowFunc;
 
 /* Explicitly distinguishes SQL window framing semantics and fails closed on unsupported frames. */
@@ -126,6 +144,22 @@ int32_t tqex_tcr_window_eval_v1(const TqexTcrTableDesc *input_table,
                                 const TqexTcrWindowSpec *spec,
                                 TqexTcrColumnView *dst_out,
                                 int32_t device_id);
+
+/* Evaluates count > 0 fixed-width, non-bounded window outputs in input order. All specs
+ * must reference the same partition and order columns and flags in the same input table.
+ * specs and dst_out each contain count entries. Work buffers live only for this call. */
+int32_t tqex_tcr_window_eval_batch_v1(const TqexTcrTableDesc *input_table,
+                                      const TqexTcrWindowSpec *specs, uint32_t count,
+                                      TqexTcrColumnView *dst_out, int32_t device_id);
+
+/* Same-order windows with independent frame bounds. All arrays contain count
+ * entries; bounds[i] is read only for ROWS_BOUNDED. The caller owns immutable
+ * inputs and disjoint, fixed-width outputs. No state persists across calls. */
+int32_t tqex_tcr_window_eval_frames_v1(const TqexTcrTableDesc *input_table,
+                                       const TqexTcrWindowSpec *specs,
+                                       const TqexTcrWindowBoundedFrameSpec *bounds,
+                                       uint32_t count, TqexTcrColumnView *dst_out,
+                                       int32_t device_id);
 
 /* Evaluates window functions with explicit bounded ROWS frame bounds, FIRST_VALUE, LAST_VALUE. */
 int32_t tqex_tcr_window_eval_bounded_v1(const TqexTcrTableDesc *input_table,
