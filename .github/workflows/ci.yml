@@ -39,6 +39,20 @@ jobs:
             test/test_cpu_thread_contract.py \
             test/test_ci_guards.py \
             test/test_ci_workflow.py
+      - name: Check seeded SQL generators and independent CPU references
+        env:
+          TQEX_TEST_DUCKDB_NATIVE_DEVICE: cpu
+        run: |
+          python -m pip install -r verification/gpu_sql/requirements-extra.txt
+          python -m pytest -q -rs test/test_gpu_sql*.py
+          python -m verification.gpu_sql --device cpu --sqlglot --suite full --mutations 8 --guided 2 --seeds "${{ github.run_number }}" --out "$RUNNER_TEMP/tqex-sql"
+      - name: Retain SQL and input recipes on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: generated-sql-report
+          path: ${{ runner.temp }}/tqex-sql
+          if-no-files-found: ignore
 
   native-cpu:
     runs-on: ubuntu-24.04
