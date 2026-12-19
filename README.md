@@ -15,7 +15,7 @@ Runs standard DuckDB SQL on NVIDIA CUDA and AMD ROCm GPUs, with automatic CPU fa
 [![GPU](https://img.shields.io/badge/GPU-CUDA%20%7C%20ROCm-10b981.svg)](docs/architecture.md)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3b82f6.svg)](pyproject.toml)
 
-[Website](https://tenzzalab.github.io/tenzzadb-website/) · [Quickstart](#quickstart) · [Benchmarks](#benchmarks) · [SQL Support](#sql--operator-support) · [Architecture](#architecture) · [Self-Evolution](#self-evolving-kernel-optimization) · [Roadmap](#current-scope--roadmap) · [简体中文](README.zh-CN.md)
+[Website](https://tenzzalab.github.io/tenzzadb-website/) · [Quickstart](#quickstart) · [SQL Support](#sql--operator-support) · [Architecture](#architecture) · [Self-Evolution](#self-evolving-kernel-optimization) · [Roadmap](#current-scope--roadmap) · [简体中文](README.zh-CN.md)
 
 </div>
 
@@ -37,74 +37,6 @@ TenzzaDB hooks into DuckDB's optimizer to execute analytical SQL natively on an 
 - **Portable CUDA & ROCm**: One engine for NVIDIA (`sm_75`–`sm_90`) and AMD (`gfx90a`/`gfx942`/`gfx1100`) GPUs, with automatic VRAM OOM-to-CPU fallback under `mode="auto"`.
 - **Full & partial GPU offload**: Runs supported queries end-to-end on GPU, offloads heavy leaf aggregations/Top-N subtrees in complex plans, and preserves MVCC cache coherence on writable tables with cooperative `con.interrupt()` cancellation.
 - **Self-evolving agent skill (`tenzza-evolve`)**: Ships with [`.agents/skills/tenzza-evolve/SKILL.md`](.agents/skills/tenzza-evolve/SKILL.md) so coding agents can profile your SQL workload, synthesize faster kernels, and verify exact DuckDB parity.
-
-## Benchmarks
-
-### ClickBench 100M (43 queries)
-
-On the official 99,997,497-row ClickBench dataset (`mode="auto"`, untuned, standard ZoneMaps only with `emit_agg_stats=false` by default, 43/43 verified against DuckDB 1.3.0), a single **AMD MI325X** with default `.tzdb` v2 columnar compression (`7.84 GB` on disk, column-indexed lazy footer), cost-based compressed-domain parallel CPU execution for small/pruned queries, and deferred HIP module loading with bounded streaming overlap completes all 43 queries in **0.196 s** hot and **10.47 s** cold (`11.94 s` incl. `43×` startup, genuine `drop_caches=3`) with **13.99 s** load time, **0.034 s** cold startup, and **452.8 QPS** (10-connection sustained, `0.000` errors) — ranking **#1 on ClickBench Combined (`1.265×` All-Categories untuned vs #2 `elosdb 2.177×`; `1.180×` Default view vs #2 `ClickHouse Cloud 3.196×`), #1 Hot (`1.064×` Default / `1.113×` All), #1 Concurrent QPS, and #2 Cold (`1.551×` Default / `1.707×` All, #1 among all `startup_time`-measured systems)** simultaneously. On hot queries, a single GPU runs **2.65× faster** than the fastest 192-vCPU engine (`intent-gizmosql`), **2.98× faster** than `elosdb`, **5.48× faster** than `Sirius` GH200, **7.88× faster** than 192-vCPU ClickHouse, and **15.4× faster** than 192-vCPU DuckDB.
-
-<div align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/clickbench-hot-comparison-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/clickbench-hot-comparison-light.svg">
-  <img alt="ClickBench 100M hot run total latency comparison" src="docs/assets/clickbench-hot-comparison-light.svg" width="900">
-</picture>
-</div>
-
-| System | Hardware | Hot (43Q) | Shifted Geomean | Cold (43Q) | Load Time |
-|---|---|---:|---:|---:|---:|
-| **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.196 s** | **4.36 ms** | **10.47 s** | **13.99 s** |
-| **TenzzaDB** | 1× NVIDIA H100 SXM5 80 GB (CUDA 13.0) | **0.291 s** | **6.38 ms** | **20.39 s** | **19.31 s** |
-| intent-gizmosql *(tuned #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.519 s | 8.55 ms | 26.40 s | — |
-| elosdb *(untuned #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.584 s | 9.73 ms | 25.75 s | 28 s |
-| Sirius *(GPU #1)* | Lambda GH200 96 GB | 1.075 s | 14.21 ms | 216.62 s | 22 s |
-| ClickHouse | AWS c8g.metal-48xl (192 vCPU) | 1.545 s | 24.21 ms | 77.26 s | 109 s |
-| DuckDB | AWS c8g.metal-48xl (192 vCPU) | 3.011 s | 35.05 ms | 195.45 s | 95 s |
-
-*TenzzaDB rows above use the durable protocol (`BENCH_DURABLE=yes`, `drop_caches=3` before every query, `0` fallbacks); non-TenzzaDB rows are official ClickBench leaderboard results.*
-
-<details>
-<summary>More GPUs (RTX 4090 / MI300X / H20), extended leaderboard, raw JSONs &amp; reproduction</summary>
-
-| System | Hardware | Hot (43Q) | Shifted Geomean | Cold (43Q) | Load Time | Artifact |
-|---|---|---:|---:|---:|---:|---|
-| **TenzzaDB** | 1× NVIDIA RTX 4090 24 GB (CUDA 13.1, WSL2) | **0.197 s** | **4.24 ms** | 8.10 s* | — | [JSON](benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json) |
-| **TenzzaDB** | 1× AMD Instinct MI300X 192 GB (ROCm 7.2) | **0.158 s** | **3.39 ms** | 18.67 s† | 83.88 s | [JSON](benchmarks/clickbench/results/20261206/digitalocean-mi300x-192gb.json) |
-| **TenzzaDB** | 1× NVIDIA H20 96 GB (CUDA 12.8, pre-comp) | **0.219 s** | **4.29 ms** | 101.76 s | 154.89 s | [JSON](benchmarks/clickbench/results/20261206/autodl-h20-96gb.json) |
-| StarRocks | AWS c8g.metal-48xl (192 vCPU) | 5.309 s | 75.95 ms | 78.80 s | 297 s | Official |
-| Apache Doris | AWS c7a.metal-48xl (192 vCPU) | 5.650 s | 73.35 ms | 35.61 s | 152 s | Official |
-| Polars (Parquet) | AWS c8g.metal-48xl (192 vCPU) | 5.910 s | 84.48 ms | 177.52 s | 6 s | Official |
-| Apache DataFusion (Parquet) | AWS c8g.metal-48xl (192 vCPU) | 8.497 s | 129.70 ms | 173.66 s | 4 s | Official |
-| DuckDB (standard cloud) | AWS c6a.4xlarge (16 vCPU) | 25.354 s | 219.11 ms | 115.08 s | 111 s | Official |
-
-- **Flagship durable JSONs**: [MI325X 256 GB (2026-12-14, 7.84 GB `.tzdb` v2)](benchmarks/clickbench/results/20261214/digitalocean-mi325x-256gb.json) · [H100 80 GB (2026-12-15, 7.84 GB `.tzdb` v2)](benchmarks/clickbench/results/20261215/digitalocean-h100-80gb.json).
-- `*` RTX 4090 cold run used warm WSL2 OS page cache (still faster cold and 34.5× faster hot than same-machine 32-core ClickHouse). `†` MI300X compressed-domain cold run (`drop_caches=3`, `0.283 s` hot in that run); `0.158 s` hot is from the `2026-12-06` baseline JSON.
-
-```bash
-make bench-clickbench                       # bounded ClickBench smoke benchmark
-make bench-clickbench DB=/path/to/hits.db   # full 100M ClickBench run
-```
-
-</details>
-
-### Generalization (Unseen Queries, TPC-H & Fuzzing)
-
-To verify performance generalizes beyond the 43 ClickBench queries, we evaluate upstream `ClickBench/random/` (30 unseen LLM-generated queries × 3 repeats, 4 concurrent workers on 100M rows) against 32-core ClickHouse on the same workstation:
-
-<div align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/random-speedup-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/random-speedup-light.svg">
-  <img alt="Per-query speedup across 30 unseen ClickBench/random queries" src="docs/assets/random-speedup-light.svg" width="900">
-</picture>
-</div>
-
-- **`ClickBench/random/` (30 unseen queries, RTX 4090)**: **31.05 s** vs **49.38 s** on 32-core ClickHouse (**1.59×** wall time, **2.37×** shifted geomean, faster on **23/30** queries up to **24.7×**, Production PASS · [JSON](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json)).
-- **TPC-H SF1 & SF10**: **22 / 22** queries execute natively on GPU with exact DuckDB parity.
-- **Random schema, SQL fuzzer & MVCC suite**: `0` mismatches against DuckDB across arbitrary schemas, NULLs, UTF-8, concurrent DML, cancellation, and OOM fallback.
-
-Full methodology and reports: [docs/benchmarks.md](docs/benchmarks.md) · [benchmarks/clickbench/README.md](benchmarks/clickbench/README.md).
 
 ## Quickstart
 

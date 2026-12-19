@@ -15,7 +15,7 @@
 [![GPU](https://img.shields.io/badge/GPU-CUDA%20%7C%20ROCm-10b981.svg)](docs/architecture.md)
 [![Python](https://img.shields.io/badge/python-3.11%2B-3b82f6.svg)](pyproject.toml)
 
-[官网](https://tenzzalab.github.io/tenzzadb-website/) · [快速开始](#快速开始) · [基准测试](#基准测试) · [SQL 支持](#sql-与算子支持) · [系统架构](#系统架构) · [自进化](#自进化算子优化) · [路线图](#适用范围与路线图) · [English](README.md)
+[官网](https://tenzzalab.github.io/tenzzadb-website/) · [快速开始](#快速开始) · [SQL 支持](#sql-与算子支持) · [系统架构](#系统架构) · [自进化](#自进化算子优化) · [路线图](#适用范围与路线图) · [English](README.md)
 
 <sub>本文档为英文版 [README.md](README.md) 的简体中文译文。</sub>
 
@@ -39,74 +39,6 @@ TenzzaDB 通过扩展钩子接入 DuckDB 优化器，在零 LibTorch 生产运�
 - **NVIDIA 与 AMD 双平台**：同一套可移植引擎覆盖 CUDA（`sm_75`–`sm_90`）与 ROCm（`gfx90a`/`gfx942`/`gfx1100`），在 `mode="auto"` 下显存 OOM 自动优雅回退 CPU。
 - **整句执行与子树卸载**：支持整句 GPU 执行与复杂查询的重算叶子聚合/Top-N 子树卸载，支持可写表增量 MVCC 缓存失效与协作式 `con.interrupt()` 中断。
 - **自进化 Agent Skill（`tenzza-evolve`）**：内置 [`.agents/skills/tenzza-evolve/SKILL.md`](.agents/skills/tenzza-evolve/SKILL.md)，让编程 Agent 针对你的业务 SQL 自动剖析热点、合成更快算子并通过 DuckDB 正确性校验。
-
-## 基准测试
-
-### ClickBench 1 亿行（43 条查询）
-
-在官方 99,997,497 行 ClickBench 数据集上（`mode="auto"`，未做专项调优，默认仅使用标准 ZoneMap、`emit_agg_stats=false` 零预聚合，全部 43 条结果与 DuckDB 1.3.0 逐条比对一致），单卡 **AMD MI325X** 在默认 `.tzdb` v2 列式压缩存储（磁盘仅 **7.84 GB**、按列懒加载 Footer）、小查询/裁剪查询压缩域并行 CPU 路由与 HIP 延迟加载 + 有界流式冷启动重叠下，完成全部 43 条查询仅需 **0.196 s**（热查询）与 **10.47 s**（真冷盘 `drop_caches=3`，含 `43×` 冷启动合计 **11.94 s**），导入耗时 **13.99 s**，冷启动 **0.034 s**，10 并发持续吞吐 **452.8 QPS**（`0.000` 错误率），同时位列 **ClickBench 综合榜（全类别未调优 `1.265×` vs 第二名 `elosdb 2.177×`；默认榜单 `1.180×` vs 第二名 `ClickHouse Cloud 3.196×`）、热查询（`1.064×` / `1.113×`）与并发 QPS 三项第一**，冷查询升至全榜 **#2**（`1.551×` / `1.707×`，所有测得 `startup_time` 系统中第一）。热查询单卡速度比 192 核最快引擎（`intent-gizmosql`）**快 2.65×**，比 `elosdb` **快 2.98×**，比 `Sirius` GH200 **快 5.48×**，比 192 核 ClickHouse **快 7.88×**，比 192 核 DuckDB **快 15.4×**。
-
-<div align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/clickbench-hot-comparison-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/clickbench-hot-comparison-light.svg">
-  <img alt="ClickBench 1 亿行热查询总耗时对比" src="docs/assets/clickbench-hot-comparison-light.svg" width="900">
-</picture>
-</div>
-
-| 系统 | 硬件配置 | 热查询 (43 条) | 平移几何均值 | 冷查询 (43 条) | 导入耗时 |
-|---|---|---:|---:|---:|---:|
-| **TenzzaDB** | 1× AMD Instinct MI325X 256 GB (ROCm 10.0) | **0.196 s** | **4.36 ms** | **10.47 s** | **13.99 s** |
-| **TenzzaDB** | 1× NVIDIA H100 SXM5 80 GB (CUDA 13.0) | **0.291 s** | **6.38 ms** | **20.39 s** | **19.31 s** |
-| intent-gizmosql *(调优榜 #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.519 s | 8.55 ms | 26.40 s | — |
-| elosdb *(未调优榜 #1)* | AWS c8g.metal-48xl (192 vCPU) | 0.584 s | 9.73 ms | 25.75 s | 28 s |
-| Sirius *(GPU 榜 #1)* | Lambda GH200 96 GB | 1.075 s | 14.21 ms | 216.62 s | 22 s |
-| ClickHouse | AWS c8g.metal-48xl (192 vCPU) | 1.545 s | 24.21 ms | 77.26 s | 109 s |
-| DuckDB | AWS c8g.metal-48xl (192 vCPU) | 3.011 s | 35.05 ms | 195.45 s | 95 s |
-
-*上表 TenzzaDB 行均遵循官方持久化规范（`BENCH_DURABLE=yes`，每条查询前执行 `drop_caches=3`，0 次回退）；其余行均为 ClickBench 官方榜成绩。*
-
-<details>
-<summary>更多 GPU（RTX 4090 / MI300X / H20）、扩展榜单、原始 JSON 与复现命令</summary>
-
-| 系统 | 硬件配置 | 热查询 (43 条) | 平移几何均值 | 冷查询 (43 条) | 导入耗时 | 数据文件 |
-|---|---|---:|---:|---:|---:|---|
-| **TenzzaDB** | 1× NVIDIA RTX 4090 24 GB (CUDA 13.1, WSL2) | **0.197 s** | **4.24 ms** | 8.10 s* | — | [JSON](benchmarks/clickbench/results/20261206/local-rtx4090-24gb.json) |
-| **TenzzaDB** | 1× AMD Instinct MI300X 192 GB (ROCm 7.2) | **0.158 s** | **3.39 ms** | 18.67 s† | 83.88 s | [JSON](benchmarks/clickbench/results/20261206/digitalocean-mi300x-192gb.json) |
-| **TenzzaDB** | 1× NVIDIA H20 96 GB (CUDA 12.8, 压缩前基线) | **0.219 s** | **4.29 ms** | 101.76 s | 154.89 s | [JSON](benchmarks/clickbench/results/20261206/autodl-h20-96gb.json) |
-| StarRocks | AWS c8g.metal-48xl (192 vCPU) | 5.309 s | 75.95 ms | 78.80 s | 297 s | 官方榜 |
-| Apache Doris | AWS c7a.metal-48xl (192 vCPU) | 5.650 s | 73.35 ms | 35.61 s | 152 s | 官方榜 |
-| Polars (Parquet) | AWS c8g.metal-48xl (192 vCPU) | 5.910 s | 84.48 ms | 177.52 s | 6 s | 官方榜 |
-| Apache DataFusion (Parquet) | AWS c8g.metal-48xl (192 vCPU) | 8.497 s | 129.70 ms | 173.66 s | 4 s | 官方榜 |
-| DuckDB (标准云主机) | AWS c6a.4xlarge (16 vCPU) | 25.354 s | 219.11 ms | 115.08 s | 111 s | 官方榜 |
-
-- **旗舰真冷盘原始 JSON**：[MI325X 256 GB (2026-12-14, 7.84 GB `.tzdb` v2)](benchmarks/clickbench/results/20261214/digitalocean-mi325x-256gb.json) · [H100 80 GB (2026-12-15, 7.84 GB `.tzdb` v2)](benchmarks/clickbench/results/20261215/digitalocean-h100-80gb.json)。
-- `*` RTX 4090 冷查询在 WSL2 温 OS 页缓存下测得（冷/热查询均快于同机 32 核 ClickHouse，热查询快 34.5×）。`†` MI300X 压缩域真冷盘（`drop_caches=3`，同次热查询 `0.283 s`）；`0.158 s` 热查询来自 `2026-12-06` 基线 JSON。
-
-```bash
-make bench-clickbench                       # 有界 ClickBench 冒烟基准测试
-make bench-clickbench DB=/path/to/hits.db   # 完整 1 亿行 ClickBench 评测
-```
-
-</details>
-
-### 泛化验证（未见随机查询、TPC-H 与模糊测试）
-
-为验证加速能力不局限于 ClickBench 的 43 条查询，我们在同一工作站上运行上游 `ClickBench/random/`（30 条未见 LLM 生成查询 × 3 次重复，4 并发，1 亿行）并与 32 核 ClickHouse 正面对比：
-
-<div align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/random-speedup-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/random-speedup-light.svg">
-  <img alt="30 条未见 ClickBench/random 查询逐条加速比" src="docs/assets/random-speedup-light.svg" width="900">
-</picture>
-</div>
-
-- **`ClickBench/random/`（30 条未见查询，RTX 4090）**：总耗时 **31.05 s** vs 32 核 ClickHouse **49.38 s**（总墙钟 **1.59×**，平移几何均值 **2.37×**，**23/30** 条领先、最高 **24.7×**，Production 级通过 · [JSON](benchmarks/clickbench/results/20261206/random-vs-clickhouse-local-rtx4090.json)）。
-- **TPC-H SF1 & SF10**：全部 **22 / 22** 条查询原生运行于 GPU，与 DuckDB 结果完全一致。
-- **随机 Schema、SQL 模糊测试与 MVCC 套件**：覆盖任意表结构、NULL、UTF-8、并发 DML、查询中断与 OOM 回退，与 DuckDB 比对 `0` 偏差。
-
-完整方法论与报告：[docs/benchmarks.md](docs/benchmarks.md) · [benchmarks/clickbench/README.md](benchmarks/clickbench/README.md)。
 
 ## 快速开始
 
