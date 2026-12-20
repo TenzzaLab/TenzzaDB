@@ -24,8 +24,11 @@
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/exception/conversion_exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table/table_scan.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -459,13 +462,334 @@ bool IsBareColRefExpr(const Expression &expr) {
     return cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF;
 }
 
-bool IsGuaranteedNonThrowingProjExpr(const Expression &expr) {
+bool IsSafeWideningNonThrowingCast(const LogicalType &src, const LogicalType &dst) {
+    if (src == dst) {
+        return true;
+    }
+    const LogicalTypeId sid = src.id();
+    const LogicalTypeId did = dst.id();
+    const bool src_signed = (sid == LogicalTypeId::TINYINT || sid == LogicalTypeId::SMALLINT ||
+                             sid == LogicalTypeId::INTEGER || sid == LogicalTypeId::BIGINT ||
+                             sid == LogicalTypeId::HUGEINT);
+    const bool src_unsigned = (sid == LogicalTypeId::UTINYINT || sid == LogicalTypeId::USMALLINT ||
+                               sid == LogicalTypeId::UINTEGER || sid == LogicalTypeId::UBIGINT ||
+                               sid == LogicalTypeId::UHUGEINT);
+    const bool src_float = (sid == LogicalTypeId::FLOAT || sid == LogicalTypeId::DOUBLE);
+    const bool src_numeric = src_signed || src_unsigned || src_float ||
+                             sid == LogicalTypeId::DECIMAL || sid == LogicalTypeId::BOOLEAN;
+    if (did == LogicalTypeId::VARCHAR) {
+        return src_numeric || sid == LogicalTypeId::DATE || sid == LogicalTypeId::TIMESTAMP ||
+               sid == LogicalTypeId::TIMESTAMP_SEC || sid == LogicalTypeId::TIMESTAMP_MS ||
+               sid == LogicalTypeId::TIMESTAMP_NS || sid == LogicalTypeId::VARCHAR;
+    }
+    if (did == LogicalTypeId::BOOLEAN) {
+        return src_numeric;
+    }
+    if (did == LogicalTypeId::DOUBLE) {
+        return src_numeric;
+    }
+    if (did == LogicalTypeId::FLOAT) {
+        return src_signed || src_unsigned || sid == LogicalTypeId::FLOAT ||
+               sid == LogicalTypeId::BOOLEAN;
+    }
+    if (sid == LogicalTypeId::TINYINT) {
+        return did == LogicalTypeId::SMALLINT || did == LogicalTypeId::INTEGER ||
+               did == LogicalTypeId::BIGINT || did == LogicalTypeId::HUGEINT;
+    }
+    if (sid == LogicalTypeId::SMALLINT) {
+        return did == LogicalTypeId::INTEGER || did == LogicalTypeId::BIGINT ||
+               did == LogicalTypeId::HUGEINT;
+    }
+    if (sid == LogicalTypeId::INTEGER) {
+        return did == LogicalTypeId::BIGINT || did == LogicalTypeId::HUGEINT;
+    }
+    if (sid == LogicalTypeId::BIGINT) {
+        return did == LogicalTypeId::HUGEINT;
+    }
+    if (sid == LogicalTypeId::UTINYINT) {
+        return did == LogicalTypeId::USMALLINT || did == LogicalTypeId::UINTEGER ||
+               did == LogicalTypeId::UBIGINT || did == LogicalTypeId::UHUGEINT ||
+               did == LogicalTypeId::SMALLINT || did == LogicalTypeId::INTEGER ||
+               did == LogicalTypeId::BIGINT || did == LogicalTypeId::HUGEINT;
+    }
+    if (sid == LogicalTypeId::USMALLINT) {
+        return did == LogicalTypeId::UINTEGER || did == LogicalTypeId::UBIGINT ||
+               did == LogicalTypeId::UHUGEINT || did == LogicalTypeId::INTEGER ||
+               did == LogicalTypeId::BIGINT || did == LogicalTypeId::HUGEINT;
+    }
+    if (sid == LogicalTypeId::UINTEGER) {
+        return did == LogicalTypeId::UBIGINT || did == LogicalTypeId::UHUGEINT ||
+               did == LogicalTypeId::BIGINT || did == LogicalTypeId::HUGEINT;
+    }
+    if (sid == LogicalTypeId::UBIGINT) {
+        return did == LogicalTypeId::UHUGEINT || did == LogicalTypeId::HUGEINT;
+    }
+    if (sid == LogicalTypeId::DATE && did == LogicalTypeId::TIMESTAMP) {
+        return true;
+    }
+    if (sid == LogicalTypeId::TIMESTAMP && did == LogicalTypeId::DATE) {
+        return true;
+    }
+    return false;
+}
+
+bool IsGuaranteedNonThrowingProjExprRec(const Expression &expr, int depth) {
+    if (depth > 32 || expr.IsVolatile() || expr.HasSubquery() || ExprContainsErrorFunction(expr)) {
+        return false;
+    }
     const ExpressionClass cls = expr.GetExpressionClass();
     if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF ||
         cls == ExpressionClass::BOUND_CONSTANT) {
         return true;
     }
+    if (cls == ExpressionClass::BOUND_CONJUNCTION) {
+        const BoundConjunctionExpression &cj = expr.Cast<BoundConjunctionExpression>();
+        for (size_t i = 0u; i < cj.children.size(); ++i) {
+            if (!cj.children[i] || !IsGuaranteedNonThrowingProjExprRec(*cj.children[i], depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (cls == ExpressionClass::BOUND_COMPARISON) {
+        const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
+        return cmp.left && cmp.right &&
+               IsGuaranteedNonThrowingProjExprRec(*cmp.left, depth + 1) &&
+               IsGuaranteedNonThrowingProjExprRec(*cmp.right, depth + 1);
+    }
+    if (cls == ExpressionClass::BOUND_BETWEEN) {
+        const BoundBetweenExpression &bt = expr.Cast<BoundBetweenExpression>();
+        return bt.input && bt.lower && bt.upper &&
+               IsGuaranteedNonThrowingProjExprRec(*bt.input, depth + 1) &&
+               IsGuaranteedNonThrowingProjExprRec(*bt.lower, depth + 1) &&
+               IsGuaranteedNonThrowingProjExprRec(*bt.upper, depth + 1);
+    }
+    if (cls == ExpressionClass::BOUND_CASE) {
+        const BoundCaseExpression &cs = expr.Cast<BoundCaseExpression>();
+        for (size_t i = 0u; i < cs.case_checks.size(); ++i) {
+            if (!cs.case_checks[i].when_expr || !cs.case_checks[i].then_expr ||
+                !IsGuaranteedNonThrowingProjExprRec(*cs.case_checks[i].when_expr, depth + 1) ||
+                !IsGuaranteedNonThrowingProjExprRec(*cs.case_checks[i].then_expr, depth + 1)) {
+                return false;
+            }
+        }
+        return !cs.else_expr || IsGuaranteedNonThrowingProjExprRec(*cs.else_expr, depth + 1);
+    }
+    if (cls == ExpressionClass::BOUND_OPERATOR) {
+        const BoundOperatorExpression &op = expr.Cast<BoundOperatorExpression>();
+        const ExpressionType et = op.GetExpressionType();
+        if (et != ExpressionType::OPERATOR_NOT && et != ExpressionType::OPERATOR_IS_NULL &&
+            et != ExpressionType::OPERATOR_IS_NOT_NULL && et != ExpressionType::OPERATOR_COALESCE &&
+            et != ExpressionType::COMPARE_IN && et != ExpressionType::COMPARE_NOT_IN) {
+            return false;
+        }
+        for (size_t i = 0u; i < op.children.size(); ++i) {
+            if (!op.children[i] || !IsGuaranteedNonThrowingProjExprRec(*op.children[i], depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (cls == ExpressionClass::BOUND_CAST) {
+        const BoundCastExpression &ce = expr.Cast<BoundCastExpression>();
+        if (!ce.child || !IsGuaranteedNonThrowingProjExprRec(*ce.child, depth + 1)) {
+            return false;
+        }
+        if (ce.try_cast) {
+            return true;
+        }
+        return IsSafeWideningNonThrowingCast(ce.child->return_type, ce.return_type);
+    }
+    if (cls == ExpressionClass::BOUND_FUNCTION) {
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        for (size_t i = 0u; i < fn.children.size(); ++i) {
+            if (!fn.children[i] || !IsGuaranteedNonThrowingProjExprRec(*fn.children[i], depth + 1)) {
+                return false;
+            }
+        }
+        const std::string ln = StringUtil::Lower(fn.function.name);
+        const LogicalTypeId ret_id = fn.return_type.id();
+        const bool ret_float = (ret_id == LogicalTypeId::FLOAT || ret_id == LogicalTypeId::DOUBLE);
+        if (ret_float && (ln == "+" || ln == "-" || ln == "*" || ln == "/" || ln == "abs" ||
+                          ln == "sign" || ln == "floor" || ln == "ceil" || ln == "ceiling" ||
+                          ln == "trunc")) {
+            return true;
+        }
+        if (ln == "&" || ln == "|" || ln == "xor" || ln == "~" || ln == ">>" || ln == "greatest" ||
+            ln == "least" || ln == "coalesce" || ln == "nullif" || ln == "isnull" ||
+            ln == "isnotnull" || ln == "not" || ln == "hash" || ln == "md5" || ln == "sha256") {
+            return true;
+        }
+        if (ln == "length" || ln == "strlen" || ln == "octet_length" || ln == "bit_length" ||
+            ln == "char_length" || ln == "character_length" || ln == "ascii" || ln == "unicode" ||
+            ln == "lower" || ln == "lcase" || ln == "upper" || ln == "ucase" || ln == "trim" ||
+            ln == "ltrim" || ln == "rtrim" || ln == "btrim" || ln == "substr" ||
+            ln == "substring" || ln == "left" || ln == "right" || ln == "prefix" ||
+            ln == "suffix" || ln == "contains" || ln == "strpos" || ln == "instr" ||
+            ln == "position" || ln == "concat" || ln == "concat_ws" || ln == "||" ||
+            ln == "replace" || ln == "reverse" || ln == "~~" || ln == "!~~" || ln == "~~*" ||
+            ln == "!~~*" || ln == "like_escape" || ln == "ilike_escape" || ln == "glob") {
+            return true;
+        }
+        if ((ln == "regexp_replace" || ln == "regexp_matches" || ln == "regexp_extract") &&
+            fn.children.size() >= 2u && fn.children[1] &&
+            fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+            return true;
+        }
+        if (ln == "year" || ln == "month" || ln == "day" || ln == "hour" || ln == "minute" ||
+            ln == "second" || ln == "dayofweek" || ln == "dow" || ln == "dayofyear" ||
+            ln == "doy" || ln == "week" || ln == "quarter" || ln == "epoch") {
+            return true;
+        }
+        if ((ln == "date_trunc" || ln == "datetrunc" || ln == "date_part" || ln == "datepart" ||
+             ln == "extract") &&
+            !fn.children.empty() && fn.children[0] &&
+            fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+            return true;
+        }
+        return false;
+    }
     return false;
+}
+
+bool IsGuaranteedNonThrowingProjExpr(const Expression &expr) {
+    return IsGuaranteedNonThrowingProjExprRec(expr, 0);
+}
+
+bool IsWarmResidentOrNonTzdbScan(TcrExecRuntimeState &state, const TcrExecNode &scan_node) {
+    if (scan_node.kind != TcrExecNodeKind::SEQ_SCAN || !scan_node.bind_data) {
+        return true;
+    }
+    std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(scan_node.bind_data.get());
+    if (!tz && scan_node.table_function.name == "seq_scan") {
+        TableScanBindData &bind = scan_node.bind_data->Cast<TableScanBindData>();
+        if (bind.table.IsDuckTable()) {
+            DuckTableEntry &dt = bind.table.Cast<DuckTableEntry>();
+            if (IsTableReadOnlyCheckpointed(state.exec_ctx.client, dt)) {
+                tz = FindTzdbForDuckTable(state.exec_ctx.client, dt);
+            }
+        }
+    }
+    if (!tz) {
+        return true;
+    }
+    const tqex_gpu_store::GpuColumnStoreAPI *store =
+        NativeAggregateBackend::FastGpuColumnStoreAPI();
+    if (state.device_id != 0 || store == nullptr || store->has_col == nullptr) {
+        return false;
+    }
+    const bool use_proj_ids = !scan_node.projection_ids.empty();
+    for (size_t i = 0u; i < scan_node.output_bindings.size(); ++i) {
+        const idx_t rel_col = use_proj_ids ? scan_node.projection_ids[i] : static_cast<idx_t>(i);
+        if (rel_col >= scan_node.column_ids.size()) {
+            return false;
+        }
+        const ColumnIndex &ci = scan_node.column_ids[rel_col];
+        if (ci.IsRowIdColumn()) {
+            continue;
+        }
+        if (ci.IsVirtualColumn()) {
+            return false;
+        }
+        const tqex_gpu_store::ColKey ck{
+            tz->table_hash(), tz->total_rows(), static_cast<uint32_t>(ci.GetPrimaryIndex()), 0u};
+        if (store->has_col(ck) == tqex_gpu_store::COL_ABSENT) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Evaluates a FILTER node beneath Top-N into a lazy 1-bit/row `filter_bitmask` table without
+// eagerly compacting wide payload columns (e.g. compressed VARCHAR store-refs).
+bool TryExecuteLazyFilterForTopN(TcrExecRuntimeState &state, const TcrExecNode &flt_node,
+                                 TcrDeviceTable &out_table) {
+    if (flt_node.kind != TcrExecNodeKind::FILTER || flt_node.children.size() != 1u ||
+        !flt_node.children[0] || flt_node.expressions.empty()) {
+        return false;
+    }
+    for (size_t i = 0u; i < flt_node.expressions.size(); ++i) {
+        if (flt_node.expressions[i] && ExprContainsErrorFunction(*flt_node.expressions[i])) {
+            return false;
+        }
+    }
+    const TcrExecNode &flt_child = *flt_node.children[0];
+    if (flt_child.kind != TcrExecNodeKind::SEQ_SCAN ||
+        !IsWarmResidentOrNonTzdbScan(state, flt_child)) {
+        return false;
+    }
+
+    TcrDeviceTable scan_tbl = ExecuteTcrExecNode(state, flt_child);
+    if (IsHostBackedTcrTable(scan_tbl)) {
+        EnsureHostTableUploadedToGpu(state, scan_tbl);
+    }
+    if (scan_tbl.row_count == 0ULL) {
+        out_table =
+            MakeEmptyScanLimitTable(flt_node.output_types, flt_node.output_bindings, state.device_id);
+        return true;
+    }
+
+    TcrDeviceColumn pred_col;
+    if (scan_tbl.has_filter_bitmask) {
+        try {
+            pred_col = EvaluateConjunctionOnGpu(state, scan_tbl, flt_node.expressions,
+                                                ExprLoweringSite::WHERE_FILTER);
+        } catch (const OutOfRangeException &) {
+            EnsureCompactedOnGpu(scan_tbl, state.device_id);
+            if (scan_tbl.row_count == 0ULL) {
+                out_table = MakeEmptyScanLimitTable(flt_node.output_types, flt_node.output_bindings,
+                                                    state.device_id);
+                return true;
+            }
+            pred_col = EvaluateConjunctionOnGpu(state, scan_tbl, flt_node.expressions,
+                                                ExprLoweringSite::WHERE_FILTER);
+        } catch (const ConversionException &) {
+            EnsureCompactedOnGpu(scan_tbl, state.device_id);
+            if (scan_tbl.row_count == 0ULL) {
+                out_table = MakeEmptyScanLimitTable(flt_node.output_types, flt_node.output_bindings,
+                                                    state.device_id);
+                return true;
+            }
+            pred_col = EvaluateConjunctionOnGpu(state, scan_tbl, flt_node.expressions,
+                                                ExprLoweringSite::WHERE_FILTER);
+        }
+    } else {
+        pred_col = EvaluateConjunctionOnGpu(state, scan_tbl, flt_node.expressions,
+                                            ExprLoweringSite::WHERE_FILTER);
+    }
+    if (pred_col.IsStoreRef()) {
+        EnsureFlatOnGpu(pred_col, state.device_id);
+    }
+    if (pred_col.dtype != TQEX_TCR_BOOL) {
+        pred_col = CastColumnOnGpu(state, pred_col, LogicalType::BOOLEAN);
+    }
+    TcrDeviceBuffer fbits = PackBoolColumnToBitmaskOnGpu(pred_col, state.device_id);
+    state.RecordKernelLaunch(1ULL);
+    if (scan_tbl.has_filter_bitmask) {
+        fbits = IntersectBitmasksOnGpu(scan_tbl.filter_bitmask, fbits, scan_tbl.row_count,
+                                       state.device_id);
+        state.RecordKernelLaunch(1ULL);
+    }
+
+    if (flt_node.projection_map.empty()) {
+        out_table = std::move(scan_tbl);
+        out_table.bindings = flt_node.output_bindings;
+    } else {
+        out_table = TcrDeviceTable();
+        out_table.row_count = scan_tbl.row_count;
+        out_table.device_id = state.device_id;
+        out_table.bindings = flt_node.output_bindings;
+        out_table.columns.reserve(flt_node.projection_map.size());
+        for (size_t i = 0u; i < flt_node.projection_map.size(); ++i) {
+            out_table.columns.push_back(std::move(scan_tbl.columns[flt_node.projection_map[i]]));
+        }
+    }
+    out_table.has_filter_bitmask = true;
+    out_table.filter_bitmask = std::move(fbits);
+    out_table.has_filter_surviving_count = false;
+    out_table.filter_surviving_count = 0ULL;
+    out_table.filter_surviving_row_ids.Reset();
+    return true;
 }
 
 bool InlineSingleProjLayer(unique_ptr<Expression> &expr_ptr, const TcrExecNode &proj_node) {
@@ -596,7 +920,8 @@ bool TryLowerOrderExprToCompactProgram(const Expression &expr, const TcrDeviceTa
 bool ExecuteFusedExprSortCore(TcrExecRuntimeState &state, const TcrExecNode &node,
                               const TcrDeviceTable &base_table,
                               const std::vector<const Expression *> &order_exprs,
-                              const TcrExecNode *peeled_proj_or_null, TcrDeviceTable &out_table) {
+                              const TcrExecNode *peeled_proj_or_null, TcrDeviceTable &out_table,
+                              bool allow_all_plain_topn = false) {
     if (order_exprs.empty() || order_exprs.size() != node.orders.size() ||
         order_exprs.size() > TQEX_SORT_V2_MAX_KEYS) {
         return false;
@@ -693,7 +1018,10 @@ bool ExecuteFusedExprSortCore(TcrExecRuntimeState &state, const TcrExecNode &nod
         }
     }
 
-    if (!any_expr_key) {
+    if (!any_expr_key && !(allow_all_plain_topn && is_topn)) {
+        return false;
+    }
+    if (compact_base_slots.empty() && !any_expr_key) {
         return false;
     }
 
@@ -1317,6 +1645,49 @@ bool TryExecuteFusedExprSortTopN(TcrExecRuntimeState &state, const TcrExecNode &
     }
 
     const TcrExecNode &child = *node.children[0];
+    const bool is_topn = (node.kind == TcrExecNodeKind::TOP_N);
+    const bool sort_variant_ok =
+        state.forced_variant.empty() || state.forced_variant == "sort.v2_topn_gpu" ||
+        state.forced_variant == "sort.v2_multi_key_gpu";
+
+    // Direct `TOP_N -> FILTER -> ...` without intervening PROJECTION: evaluate FILTER lazily into
+    // a 1-bit/row bitmask to avoid eager compaction of wide payload columns before Top-N!
+    if (child.kind == TcrExecNodeKind::FILTER && is_topn && sort_variant_ok) {
+        std::vector<const Expression *> order_ptrs;
+        order_ptrs.reserve(node.orders.size());
+        for (size_t k = 0u; k < node.orders.size(); ++k) {
+            if (!node.orders[k].expression || ExprContainsErrorFunction(*node.orders[k].expression)) {
+                return false;
+            }
+            const Expression &oe = *node.orders[k].expression;
+            if (!IsBareColRefExpr(oe)) {
+                ExprLoweringOptions opts;
+                opts.site = ExprLoweringSite::PROJECTION;
+                const LoweredExprProgram probe = ExprProgramLowerer::LowerExpression(oe, opts);
+                if (!probe.ok || probe.uses_int128 || probe.produces_varchar ||
+                    !probe.string_ops.empty() || probe.program.collation_is_non_binary != 0u ||
+                    probe.program.output_dtype == TQEX_TCR_I128 ||
+                    probe.program.output_dtype == TQEX_TCR_VARCHAR) {
+                    return false;
+                }
+            }
+            order_ptrs.push_back(&oe);
+        }
+        TcrDeviceTable lazy_filtered;
+        if (!TryExecuteLazyFilterForTopN(state, child, lazy_filtered)) {
+            return false;
+        }
+        if (ExecuteFusedExprSortCore(state, node, lazy_filtered, order_ptrs, nullptr, out_table,
+                                     true)) {
+            return true;
+        }
+        if (fallback_child_table_out != nullptr && has_fallback_child_out != nullptr) {
+            *fallback_child_table_out = std::move(lazy_filtered);
+            *has_fallback_child_out = true;
+        }
+        return false;
+    }
+
     if (child.kind != TcrExecNodeKind::PROJECTION || child.children.size() != 1u ||
         !child.children[0]) {
         return false;
@@ -1375,26 +1746,40 @@ bool TryExecuteFusedExprSortTopN(TcrExecRuntimeState &state, const TcrExecNode &
         inlined_storage.push_back(std::move(cp));
     }
 
-    if (!any_non_bare) {
-        return false;
-    }
-
-    // Preserve exact DuckDB error parity: only peel `child` PROJECTION if every non-sort-key
-    // expression in `child` is guaranteed non-throwing (bare column ref or constant).
+    // Preserve exact DuckDB error parity: peel `child` PROJECTION whenever every non-sort-key
+    // payload expression in `child` is provably non-throwing (allowing late materialization of
+    // non-throwing computed payload expressions ONLY on the K + M winning rows!).
+    bool any_computed_payload = false;
     for (size_t p = 0u; p < child.expressions.size(); ++p) {
         if (!child.expressions[p]) {
             return false;
         }
+        CheckNonBinaryCollationOrThrow(*child.expressions[p]);
         if (proj_slot_is_order_key[p] != 0u) {
             continue;
         }
         if (!IsGuaranteedNonThrowingProjExpr(*child.expressions[p])) {
             return false;
         }
+        if (!IsBareColRefExpr(*child.expressions[p])) {
+            any_computed_payload = true;
+        }
     }
 
-    // Execute the child beneath PROJECTION (preserving any lazy filter bitmask!).
-    TcrDeviceTable base_table = ExecuteTcrExecNode(state, *child.children[0]);
+    const TcrExecNode &under_proj = *child.children[0];
+    const bool allow_all_plain_topn =
+        is_topn && sort_variant_ok &&
+        (any_computed_payload || under_proj.kind == TcrExecNodeKind::FILTER);
+    if (!any_non_bare && !allow_all_plain_topn) {
+        return false;
+    }
+
+    // Execute the child beneath PROJECTION (evaluating FILTER lazily into a 1-bit/row bitmask
+    // when Top-N is active so wide payload columns are NEVER eagerly compacted before Top-N!).
+    TcrDeviceTable base_table;
+    if (!(is_topn && TryExecuteLazyFilterForTopN(state, under_proj, base_table))) {
+        base_table = ExecuteTcrExecNode(state, under_proj);
+    }
     if (IsHostBackedTcrTable(base_table)) {
         if (fallback_child_table_out != nullptr && has_fallback_child_out != nullptr) {
             *fallback_child_table_out =
@@ -1404,7 +1789,8 @@ bool TryExecuteFusedExprSortTopN(TcrExecRuntimeState &state, const TcrExecNode &
         return false;
     }
 
-    if (ExecuteFusedExprSortCore(state, node, base_table, inlined_ptrs, &child, out_table)) {
+    if (ExecuteFusedExprSortCore(state, node, base_table, inlined_ptrs, &child, out_table,
+                                 allow_all_plain_topn)) {
         return true;
     }
 

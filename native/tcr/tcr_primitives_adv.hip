@@ -897,6 +897,72 @@ __global__ void ValidityBitwiseKernel(int32_t op_kind, const uint64_t *lhs_v, co
     }
 }
 
+template <bool kHasInMask, bool kIntersect>
+__global__ __launch_bounds__(kBlockThreads) void PackBoolToBitmaskKernel(
+    const uint8_t *__restrict__ d_bool_data, const uint64_t *__restrict__ d_valid_bits,
+    const uint64_t *__restrict__ d_in_mask, uint64_t row_count,
+    uint64_t *__restrict__ d_dst_bits) {
+    __shared__ uint8_t s_bits[kBlockThreads];
+    __shared__ uint64_t s_in_w[4];
+    if constexpr (!kHasInMask) {
+        (void)s_in_w;
+        (void)d_in_mask;
+    }
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
+         block_row < row_count; block_row += block_stride) {
+        const uint64_t w_base = block_row >> 6u;
+        if constexpr (kHasInMask) {
+            if (tid < 4u) {
+                const uint64_t w = w_base + static_cast<uint64_t>(tid);
+                s_in_w[tid] = ((w << 6u) < row_count) ? d_in_mask[w] : 0ULL;
+            }
+            __syncthreads();
+            if ((s_in_w[0] | s_in_w[1] | s_in_w[2] | s_in_w[3]) == 0ULL) {
+                if (tid < 4u && d_dst_bits != d_in_mask) {
+                    const uint64_t w = w_base + static_cast<uint64_t>(tid);
+                    if ((w << 6u) < row_count) d_dst_bits[w] = 0ULL;
+                }
+                __syncthreads();
+                continue;
+            }
+        }
+        const uint64_t row = block_row + static_cast<uint64_t>(tid);
+        uint8_t bit = 0u;
+        if (row < row_count) {
+            bool active = true;
+            if constexpr (kHasInMask) {
+                active = ((s_in_w[tid >> 6u] >> (tid & 63u)) & 1ULL) != 0ULL;
+            }
+            if (active && d_bool_data[row] != 0u) {
+                if (d_valid_bits == nullptr ||
+                    ((d_valid_bits[row >> 6u] >> (row & 63u)) & 1ULL) != 0ULL) {
+                    bit = 1u;
+                }
+            }
+        }
+        s_bits[tid] = bit;
+        __syncthreads();
+        if (tid < 4u) {
+            const uint64_t w = w_base + static_cast<uint64_t>(tid);
+            if ((w << 6u) < row_count) {
+                uint64_t word = 0ULL;
+                const uint32_t base = tid * 64u;
+                for (uint32_t b = 0u; b < 64u; ++b) {
+                    if (s_bits[base + b] != 0u) word |= (1ULL << b);
+                }
+                if constexpr (kIntersect) {
+                    d_dst_bits[w] &= word;
+                } else {
+                    d_dst_bits[w] = word;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Host Orchestration Helpers
 // ---------------------------------------------------------------------------
@@ -1927,6 +1993,44 @@ int32_t tqex_tcr_scatter_bool_v1(const TqexTcrColumnView *src_bool,
     dst_out->row_count = dst_rows;
     dst_out->has_nulls = 0u;
     return TQEX_TCR_OK;
+}
+
+int32_t tqex_tcr_pack_bool_to_bitmask_v1(const uint8_t *d_bool_data,
+                                         const uint64_t *d_valid_bits_or_null,
+                                         const uint64_t *d_in_mask_or_null,
+                                         uint64_t row_count,
+                                         uint64_t *d_dst_bits,
+                                         uint8_t intersect_in_place,
+                                         int32_t device_id) {
+    using namespace tqex_tcr_adv;
+    const int32_t dev_rc = ValidateDeviceAdv(device_id);
+    if (dev_rc != TQEX_TCR_OK) return dev_rc;
+    if (row_count == 0u) return TQEX_TCR_OK;
+    if (!d_bool_data || !d_dst_bits) return TQEX_TCR_ERR_INVALID_ARG;
+
+    DefaultStreamFenceAdv fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 0u, device_id);
+    if (!sc) return TQEX_TCR_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+
+    const uint32_t grid = GridBlocks(row_count);
+    const bool has_in = (d_in_mask_or_null != nullptr);
+    const bool inter = (intersect_in_place != 0u);
+    if (has_in && inter) {
+        PackBoolToBitmaskKernel<true, true><<<grid, kBlockThreads, 0, stream>>>(
+            d_bool_data, d_valid_bits_or_null, d_in_mask_or_null, row_count, d_dst_bits);
+    } else if (has_in) {
+        PackBoolToBitmaskKernel<true, false><<<grid, kBlockThreads, 0, stream>>>(
+            d_bool_data, d_valid_bits_or_null, d_in_mask_or_null, row_count, d_dst_bits);
+    } else if (inter) {
+        PackBoolToBitmaskKernel<false, true><<<grid, kBlockThreads, 0, stream>>>(
+            d_bool_data, d_valid_bits_or_null, nullptr, row_count, d_dst_bits);
+    } else {
+        PackBoolToBitmaskKernel<false, false><<<grid, kBlockThreads, 0, stream>>>(
+            d_bool_data, d_valid_bits_or_null, nullptr, row_count, d_dst_bits);
+    }
+    return SyncAndCheck(stream);
 }
 
 } // extern "C"

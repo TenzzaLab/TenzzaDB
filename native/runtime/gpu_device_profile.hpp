@@ -36,11 +36,11 @@ struct GpuDeviceProfile {
                        ? std::min<uint64_t>(512ULL << 20, free_vram_bytes / 2ULL)
                        : (256ULL << 20);
         }
-        const uint64_t free_term = std::min<uint64_t>(4ULL << 30, free_vram_bytes / 3ULL);
-        uint64_t cap = std::min<uint64_t>(total_vram_bytes / 6ULL,
-                                          std::max<uint64_t>(512ULL << 20, free_term));
+        const uint64_t free_term = std::min<uint64_t>(2ULL << 30, free_vram_bytes / 4ULL);
+        uint64_t cap = std::min<uint64_t>(total_vram_bytes / 20ULL,
+                                          std::max<uint64_t>(384ULL << 20, free_term));
         if (total_vram_bytes >= (4ULL << 30)) cap = std::max<uint64_t>(256ULL << 20, cap);
-        return std::min<uint64_t>(cap, free_vram_bytes / 2ULL);
+        return std::min<uint64_t>(cap, free_vram_bytes / 3ULL);
     }
     // Minimum safety VRAM reserve kept free for driver and concurrent launches.
     uint64_t ScratchReserveBytes() const noexcept {

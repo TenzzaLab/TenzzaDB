@@ -485,6 +485,31 @@ int32_t tqex_string_fused_chain_v1(const TqexTcrColumnView *src_col,
                                    TqexTcrColumnView *dst_out,
                                    int32_t device_id);
 
+#define TQEX_STRING_MASK_PRED_MAX_OPS 8u
+
+/* Single predicate op entry for fused multi-predicate bitmask evaluation. */
+typedef struct TqexStringOpDesc {
+    int32_t op_kind; /* TqexStringOpKind: TQEX_STR_OP_EQ .. TQEX_STR_OP_LIKE_MULTI_PERCENT */
+    uint32_t _pad;
+    const TqexLikePatternDesc *pattern;
+} TqexStringOpDesc;
+
+/* Evaluates 1..TQEX_STRING_MASK_PRED_MAX_OPS conjunction predicates directly to an LSB-first
+ * uint64_t bitmask over COL_VARCHAR_NATIVE_COMP (LocalDict/FSST/Uncomp), COL_VARCHAR_DICT,
+ * or flat TQEX_TCR_VARCHAR columns without materializing byte-per-row BOOL/validity buffers.
+ * - `d_in_mask_or_null`: optional active-row input bitmask; zero 64-bit words and inactive rows
+ *   are skipped before decode/matching. May alias `d_out_mask` safely.
+ * - `d_out_mask`: caller-allocated uint64_t[(row_count + 63) / 64] output bitmask.
+ * - `intersect`: if non-zero, updates `d_out_mask[w] &= match_w`; else `d_out_mask[w] = match_w`.
+ *   Trailing bits >= row_count are guaranteed zero. */
+int32_t tqex_string_eval_pred_bitmask_v1(const TqexTcrColumnView *str_col,
+                                         const TqexStringOpDesc *ops,
+                                         uint32_t num_ops,
+                                         const uint64_t *d_in_mask_or_null,
+                                         uint64_t *d_out_mask,
+                                         uint8_t intersect,
+                                         int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif

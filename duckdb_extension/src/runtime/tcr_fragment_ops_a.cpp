@@ -18,6 +18,7 @@
 #include "runtime/tcr_fragment_ops_join_sip.hpp"
 #include "runtime/tcr_fragment_ops_scan_limit.hpp"
 #include "runtime/tcr_fragment_ops_window_ext.hpp"
+#include "runtime/tcr_ops_pruner_helpers.hpp"
 #include "runtime/tcr_primitives_api.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
@@ -702,77 +703,37 @@ bool TryCountBitmaskSetBitsOnGpu(TcrExecRuntimeState &state, const TcrDeviceBuff
     return true;
 }
 
-// Fuses packing a non-null flat BOOL column and intersecting it with an existing row bitmask into
-// a single EW_WHERE launch (`out[r] = (bool_col[r] != 0) ? existing_bits[r] : 0`), avoiding an
-// intermediate bitmask allocation and a second ValidityBitwiseKernel launch/sync.
+// Fuses packing a flat BOOL column (nullable or non-null) and intersecting it with an existing
+// row bitmask into a single portable `tqex_tcr_pack_bool_to_bitmask_v1` launch (zero dummy
+// byte-array copy, zero memset, zero intermediate bitmask).
 TcrDeviceBuffer PackAndIntersectBoolWithBitmaskOnGpu(TcrExecRuntimeState &state,
                                                      const TcrDeviceColumn &bool_col,
                                                      const TcrDeviceBuffer &existing_bits) {
     const uint64_t n = bool_col.row_count;
-    if (n == 0ULL || existing_bits.Empty()) {
-        const uint64_t words = BitmaskWordCount(n);
+    const uint64_t words = BitmaskWordCount(n);
+    if (n == 0ULL || existing_bits.Empty() || bool_col.data.Empty()) {
         TcrDeviceBuffer empty_bits(words * sizeof(uint64_t), state.device_id);
         if (words > 0ULL) {
             empty_bits.Memset(0, words * sizeof(uint64_t));
         }
         return empty_bits;
     }
-    if (bool_col.has_nulls || bool_col.dtype != TQEX_TCR_BOOL || !bool_col.IsFlat()) {
-        TcrDeviceBuffer u_bits = PackBoolColumnToBitmaskOnGpu(bool_col, state.device_id);
-        TcrDeviceBuffer out_bits =
-            IntersectBitmasksOnGpu(existing_bits, u_bits, n, state.device_id);
-        state.RecordKernelLaunch(2ULL);
-        return out_bits;
-    }
-
-    const uint64_t words = BitmaskWordCount(n);
-    TcrDeviceBuffer out_bits(words * sizeof(uint64_t), state.device_id);
-    out_bits.Memset(0, words * sizeof(uint64_t));
-    if (bool_col.data.Empty()) {
-        return out_bits;
-    }
-
-    TcrDeviceBuffer tmp_u8;
-    void *scratch_data = nullptr;
-    if (bool_col.data.IsUnique()) {
-        scratch_data = bool_col.data.Data();
-    } else {
-        tmp_u8.Allocate(n, state.device_id);
-        scratch_data = tmp_u8.Data();
-    }
-
-    TqexTcrColumnView lhs_v;
-    std::memset(&lhs_v, 0, sizeof(lhs_v));
-    lhs_v.data = bool_col.data.Data();
-    lhs_v.valid_bits = existing_bits.As<uint64_t>();
-    lhs_v.row_count = n;
-    lhs_v.dtype = TQEX_TCR_U8;
-    lhs_v.storage_kind = TQEX_TCR_STORAGE_FLAT;
-    lhs_v.has_nulls = 1u;
-
-    TqexTcrColumnView rhs_v;
-    std::memset(&rhs_v, 0, sizeof(rhs_v));
-    rhs_v.data = bool_col.data.Data();
-    rhs_v.valid_bits = out_bits.As<uint64_t>();
-    rhs_v.row_count = n;
-    rhs_v.dtype = TQEX_TCR_U8;
-    rhs_v.storage_kind = TQEX_TCR_STORAGE_FLAT;
-    rhs_v.has_nulls = 1u;
-
-    TqexTcrColumnView dst_v;
-    std::memset(&dst_v, 0, sizeof(dst_v));
-    dst_v.data = scratch_data;
-    dst_v.valid_bits = out_bits.As<uint64_t>();
-    dst_v.row_count = n;
-    dst_v.dtype = TQEX_TCR_U8;
-    dst_v.storage_kind = TQEX_TCR_STORAGE_FLAT;
-    dst_v.has_nulls = 1u;
-
     const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
-    CheckTcrStatus(papi.elementwise_where(TQEX_TCR_EW_WHERE, bool_col.data.As<uint8_t>(), &lhs_v,
-                                          &rhs_v, 0LL, 0LL, &dst_v, state.device_id),
-                   "PackAndIntersectBoolWithBitmaskOnGpu:WHERE");
-    state.RecordKernelLaunch(1ULL);
+    if (papi.pack_bool_to_bitmask != nullptr && bool_col.dtype == TQEX_TCR_BOOL &&
+        bool_col.IsFlat()) {
+        TcrDeviceBuffer out_bits(words * sizeof(uint64_t), state.device_id);
+        CheckTcrStatus(papi.pack_bool_to_bitmask(
+                           bool_col.data.As<uint8_t>(),
+                           bool_col.has_nulls ? bool_col.valid_bits.As<uint64_t>() : nullptr,
+                           existing_bits.As<uint64_t>(), n, out_bits.As<uint64_t>(), 0u,
+                           state.device_id),
+                       "PackAndIntersectBoolWithBitmaskOnGpu:pack_bool_to_bitmask");
+        state.RecordKernelLaunch(1ULL);
+        return out_bits;
+    }
+    TcrDeviceBuffer u_bits = PackBoolColumnToBitmaskOnGpu(bool_col, state.device_id);
+    TcrDeviceBuffer out_bits = IntersectBitmasksOnGpu(existing_bits, u_bits, n, state.device_id);
+    state.RecordKernelLaunch(2ULL);
     return out_bits;
 }
 
@@ -2349,9 +2310,6 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
     if (flat_preds.empty()) {
         return result;
     }
-    if (flat_preds.size() < 2u && !has_init_ids && !has_init_bits) {
-        return result;
-    }
 
     std::unordered_map<uint64_t, size_t> bind_to_slot;
     bind_to_slot.reserve(input.bindings.size());
@@ -2425,10 +2383,19 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
         int sub_rank;
         bool touches_varchar;
         bool has_compressed_varchar;
+        bool has_fused_str_ops;
+        size_t str_slot;
+        std::vector<LoweredStringOp> str_ops;
         std::vector<const Expression *> preds;
         std::vector<size_t> ref_slots;
 
-        StageUnit() : tier(2), sub_rank(0), touches_varchar(false), has_compressed_varchar(false) {}
+        StageUnit()
+            : tier(2),
+              sub_rank(0),
+              touches_varchar(false),
+              has_compressed_varchar(false),
+              has_fused_str_ops(false),
+              str_slot(0u) {}
     };
 
     auto merge_slots = [](std::vector<size_t> &dst, const std::vector<size_t> &src_slots) {
@@ -2442,60 +2409,85 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
     std::vector<StageUnit> units;
     size_t idx = 0u;
 
-    // Split Tier-0 selective fixed equalities into leading stage units whenever subsequent
-    // predicates touch additional columns or VARCHAR columns.
-    while (idx < ranked.size() && ranked[idx].tier == 0) {
-        bool rest_has_extra_col = false;
-        for (size_t j = idx + 1u; j < ranked.size() && !rest_has_extra_col; ++j) {
-            if (ranked[j].touches_varchar) {
-                rest_has_extra_col = true;
-                break;
+    // Fuse sibling cheap fixed-width predicates (=, <, <=, >, >=, BETWEEN, AND, OR, IS [NOT] NULL,
+    // small IN) across fixed columns into ONE combined direct-to-bitmask E3 bytecode program
+    // (1 kernel launch, zero 100 MB BOOL alloc, zero GatherTcrColumn). Keep non-cheap fixed
+    // predicates in a trailing fixed stage unit so expensive fixed UDFs still benefit from staging.
+    {
+        StageUnit cheap_fixed_u;
+        cheap_fixed_u.tier = 2;
+        cheap_fixed_u.touches_varchar = false;
+        cheap_fixed_u.has_compressed_varchar = false;
+        StageUnit extra_fixed_u;
+        extra_fixed_u.tier = 2;
+        extra_fixed_u.touches_varchar = false;
+        extra_fixed_u.has_compressed_varchar = false;
+        while (idx < ranked.size() && !ranked[idx].touches_varchar) {
+            const bool is_cheap = pruner_helpers::IsCheapFusableFixedPred(*ranked[idx].expr);
+            StageUnit &dst_u = is_cheap ? cheap_fixed_u : extra_fixed_u;
+            if (ranked[idx].tier < dst_u.tier) {
+                dst_u.tier = ranked[idx].tier;
             }
-            for (size_t s = 0u; s < ranked[j].ref_slots.size(); ++s) {
-                const size_t sl = ranked[j].ref_slots[s];
-                if (std::find(ranked[idx].ref_slots.begin(), ranked[idx].ref_slots.end(), sl) ==
-                    ranked[idx].ref_slots.end()) {
-                    rest_has_extra_col = true;
+            dst_u.preds.push_back(ranked[idx].expr);
+            merge_slots(dst_u.ref_slots, ranked[idx].ref_slots);
+            ++idx;
+        }
+        if (!cheap_fixed_u.preds.empty()) {
+            units.push_back(std::move(cheap_fixed_u));
+        }
+        if (!extra_fixed_u.preds.empty()) {
+            units.push_back(std::move(extra_fixed_u));
+        }
+    }
+
+    // Fuse 1..8 direct string predicates targeting the SAME column into ONE masked multi-predicate
+    // bitmask unit (evaluating all K predicates in O(|dict|) on LocalDict/GlobalDict and pushing
+    // `cur_bits` directly into `d_in_mask` at any selectivity). Keep non-extractable VARCHAR
+    // predicates (e.g. regex / multi-column) in cost-ordered units.
+    while (idx < ranked.size()) {
+        size_t s_slot = 0u;
+        LoweredStringOp s_op;
+        if (pruner_helpers::TryExtractDirectStringPredOp(*ranked[idx].expr, input, bind_to_slot,
+                                                         s_slot, s_op)) {
+            size_t merge_u_idx = units.size();
+            for (size_t ui = 0u; ui < units.size(); ++ui) {
+                if (units[ui].has_fused_str_ops && units[ui].str_slot == s_slot &&
+                    units[ui].str_ops.size() < TQEX_STRING_MASK_PRED_MAX_OPS) {
+                    merge_u_idx = ui;
                     break;
                 }
             }
-        }
-        if (!rest_has_extra_col) {
-            break;
-        }
-        StageUnit u;
-        u.tier = 0;
-        u.sub_rank = ranked[idx].sub_rank;
-        u.touches_varchar = false;
-        u.has_compressed_varchar = false;
-        u.preds.push_back(ranked[idx].expr);
-        u.ref_slots = ranked[idx].ref_slots;
-        units.push_back(std::move(u));
-        ++idx;
-    }
-
-    // Fuse remaining fixed predicates (Tiers 0..2) into a single vectorized fixed stage unit.
-    {
-        StageUnit fixed_u;
-        fixed_u.tier = 2;
-        fixed_u.touches_varchar = false;
-        fixed_u.has_compressed_varchar = false;
-        while (idx < ranked.size() && !ranked[idx].touches_varchar) {
-            if (ranked[idx].tier < fixed_u.tier) {
-                fixed_u.tier = ranked[idx].tier;
+            if (merge_u_idx < units.size()) {
+                StageUnit &mu = units[merge_u_idx];
+                mu.preds.push_back(ranked[idx].expr);
+                merge_slots(mu.ref_slots, ranked[idx].ref_slots);
+                const bool new_pos =
+                    (s_op.op_kind != TQEX_STR_OP_NEQ && s_op.like_desc.negated == 0u);
+                const bool front_neg =
+                    !mu.str_ops.empty() &&
+                    (mu.str_ops[0].op_kind == TQEX_STR_OP_NEQ ||
+                     mu.str_ops[0].like_desc.negated != 0u);
+                mu.str_ops.push_back(std::move(s_op));
+                if (new_pos && front_neg) {
+                    std::swap(mu.str_ops[0], mu.str_ops.back());
+                }
+                ++idx;
+                continue;
             }
-            fixed_u.preds.push_back(ranked[idx].expr);
-            merge_slots(fixed_u.ref_slots, ranked[idx].ref_slots);
+            StageUnit vu;
+            vu.tier = ranked[idx].tier;
+            vu.sub_rank = ranked[idx].sub_rank;
+            vu.touches_varchar = true;
+            vu.has_compressed_varchar = ranked[idx].has_compressed_varchar;
+            vu.has_fused_str_ops = true;
+            vu.str_slot = s_slot;
+            vu.str_ops.push_back(std::move(s_op));
+            vu.preds.push_back(ranked[idx].expr);
+            vu.ref_slots = ranked[idx].ref_slots;
+            units.push_back(std::move(vu));
             ++idx;
+            continue;
         }
-        if (!fixed_u.preds.empty()) {
-            units.push_back(std::move(fixed_u));
-        }
-    }
-
-    // Keep each VARCHAR predicate (Tier 3 / Tier 4) as its own cost-ordered unit so selectivity
-    // drops between predicates can short-circuit later expensive pattern/substring scans.
-    while (idx < ranked.size()) {
         StageUnit vu;
         vu.tier = ranked[idx].tier;
         vu.sub_rank = ranked[idx].sub_rank;
@@ -2507,7 +2499,23 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
         ++idx;
     }
 
-    if (units.empty() || (!has_init_ids && !has_init_bits && units.size() < 2u)) {
+    bool single_direct_ok = false;
+    if (units.size() == 1u) {
+        if (units[0].has_fused_str_ops) {
+            single_direct_ok = true;
+        } else if (!units[0].touches_varchar && !units[0].preds.empty()) {
+            single_direct_ok = true;
+            for (size_t i = 0u; i < units[0].preds.size(); ++i) {
+                if (!units[0].preds[i] ||
+                    !pruner_helpers::IsSafeDirectBitmaskFixedExpr(*units[0].preds[i])) {
+                    single_direct_ok = false;
+                    break;
+                }
+            }
+        }
+    }
+    if (units.empty() ||
+        (!has_init_ids && !has_init_bits && units.size() < 2u && !single_direct_ok)) {
         return result;
     }
 
@@ -2743,6 +2751,15 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
             TcrDeviceBuffer direct_bits;
             if (try_eval_unit_empty_bitmask(u, direct_bits)) {
                 cur_bits = std::move(direct_bits);
+            } else if (u.has_fused_str_ops &&
+                       pruner_helpers::TryEvalMaskedStringPredsOnGpu(
+                           state, input.columns[u.str_slot], u.str_ops, nullptr, direct_bits,
+                           false)) {
+                cur_bits = std::move(direct_bits);
+            } else if (!u.touches_varchar &&
+                       pruner_helpers::TryEvalFixedPredsDirectToBitmaskOnGpu(
+                           state, input, u.preds, site, direct_bits)) {
+                cur_bits = std::move(direct_bits);
             } else {
                 TcrDeviceColumn mask = eval_unit_on_table(input, u);
                 // For a leading Tier-0 selective equality followed by further stages, count true
@@ -2850,6 +2867,39 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
 
         bool tried_svz = false;
         if (cur_mode == MODE_BITMASK) {
+            // Early input bitmask pushdown into fused 1..8 string predicate bitmask kernel at ANY
+            // selectivity (skips dead 64-bit words in 1 instruction, eliminates < 2% cliff,
+            // GatherTcrColumn, and 100 MB BOOL allocations).
+            if (u.has_fused_str_ops &&
+                pruner_helpers::TryEvalMaskedStringPredsOnGpu(
+                    state, input.columns[u.str_slot], u.str_ops, &cur_bits, cur_bits, true)) {
+                avail_cached_ids = nullptr;
+                if (is_last && skip_final_popcnt) {
+                    have_cur_surv = false;
+                    break;
+                }
+                if (TryCountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv)) {
+                    have_cur_surv = true;
+                    if (cur_surv == 0ULL) {
+                        result.handled = true;
+                        result.is_row_ids = true;
+                        result.has_surviving = true;
+                        result.surviving = 0ULL;
+                        return result;
+                    }
+                } else {
+                    have_cur_surv = false;
+                    transition_bitmask_to_ids();
+                    if (cur_surv == 0ULL) {
+                        result.handled = true;
+                        result.is_row_ids = true;
+                        result.has_surviving = true;
+                        result.surviving = 0ULL;
+                        return result;
+                    }
+                }
+                continue;
+            }
             StoreVarcharZeroLenPredSpec svz;
             const bool allow_indexed_svz =
                 have_cur_surv && can_indexed_svz(u, cur_surv, svz) &&
@@ -2931,6 +2981,60 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
                     }
                     continue;
                 }
+                if (!u.touches_varchar) {
+                    TcrDeviceBuffer fixed_bits;
+                    bool fixed_direct_ok = false;
+                    bool fixed_threw = false;
+                    try {
+                        fixed_direct_ok = pruner_helpers::TryEvalFixedPredsDirectToBitmaskOnGpu(
+                            state, input, u.preds, site, fixed_bits);
+                    } catch (const OutOfRangeException &) {
+                        fixed_threw = true;
+                    } catch (const ConversionException &) {
+                        fixed_threw = true;
+                    }
+                    if (fixed_direct_ok) {
+                        cur_bits = IntersectBitmasksOnGpu(cur_bits, fixed_bits, n, state.device_id);
+                        state.RecordKernelLaunch(1ULL);
+                        avail_cached_ids = nullptr;
+                        if (is_last && skip_final_popcnt) {
+                            have_cur_surv = false;
+                            break;
+                        }
+                        if (TryCountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv)) {
+                            have_cur_surv = true;
+                            if (cur_surv == 0ULL) {
+                                result.handled = true;
+                                result.is_row_ids = true;
+                                result.has_surviving = true;
+                                result.surviving = 0ULL;
+                                return result;
+                            }
+                        } else {
+                            have_cur_surv = false;
+                            transition_bitmask_to_ids();
+                            if (cur_surv == 0ULL) {
+                                result.handled = true;
+                                result.is_row_ids = true;
+                                result.has_surviving = true;
+                                result.surviving = 0ULL;
+                                return result;
+                            }
+                        }
+                        continue;
+                    }
+                    if (fixed_threw) {
+                        transition_bitmask_to_ids();
+                        if (cur_surv == 0ULL) {
+                            result.handled = true;
+                            result.is_row_ids = true;
+                            result.has_surviving = true;
+                            result.surviving = 0ULL;
+                            return result;
+                        }
+                        goto mode_row_ids_eval;
+                    }
+                }
                 TcrDeviceColumn mask;
                 bool direct_ok = false;
                 try {
@@ -2985,6 +3089,7 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
 
         // MODE_ROW_IDS: evaluate zero-length/NULL store-ref VARCHAR predicates directly on `cur_ids`
         // via metadata-only gather; otherwise choose full compressed eval vs subset gather.
+    mode_row_ids_eval:
         if (!tried_svz) {
             StoreVarcharZeroLenPredSpec svz;
             if (can_indexed_svz(u, cur_surv, svz) &&
@@ -3900,19 +4005,6 @@ bool MaterializeSelectedStoreColsOnGpu(
     return true;
 }
 
-struct TzdbGpuPredPruneItem {
-    enum Kind { CMP = 0, IS_NULL = 1, IS_NOT_NULL = 2, IN_LIST = 3 };
-    Kind kind;
-    uint32_t cidx;
-    LogicalType col_type;
-    ExpressionType cmp_type;
-    Value cmp_val;
-    std::vector<Value> in_vals;
-
-    TzdbGpuPredPruneItem()
-        : kind(CMP), cidx(0u), col_type(LogicalType::INVALID), cmp_type(ExpressionType::INVALID) {}
-};
-
 ExpressionType FlipGpuComparisonType(ExpressionType et) {
     switch (et) {
     case ExpressionType::COMPARE_LESSTHAN:
@@ -3942,327 +4034,21 @@ void FlattenAndExprsForPrune(const Expression &expr, std::vector<const Expressio
     out.push_back(&expr);
 }
 
-// Evaluates exact per-RG `.tzdb` ZoneMaps across all flattened scan/filter conjunction predicates
-// (zero data reads). Returns false if no pruneable predicate exists or pruning must be skipped.
+// Evaluates exact per-RG `.tzdb` ZoneMaps recursively across AND/OR/BETWEEN/IN/IS [NOT] NULL
+// predicates (zero data reads). Returns false if no pruneable predicate exists or must skip.
 bool TryPruneTzdbRowGroupsFromGpuPreds(const TzdbTableHandle &tz,
                                        const std::vector<StoreColSpec> &filter_specs,
                                        const vector<ColumnBinding> &filter_bindings,
                                        const vector<unique_ptr<Expression>> &all_preds,
                                        RowGroupPruneResult &pr_out) {
-    pr_out.Clear();
-    if (tz.rg_count() == 0u || all_preds.empty()) {
-        return false;
+    std::vector<pruner_helpers::TzdbPruneColMeta> cols(filter_specs.size());
+    for (size_t i = 0u; i < filter_specs.size(); ++i) {
+        cols[i].cidx = filter_specs[i].cidx;
+        cols[i].logical_type = filter_specs[i].logical_type;
+        cols[i].is_row_id = filter_specs[i].is_row_id;
     }
-
-    std::vector<const Expression *> flat;
-    flat.reserve(all_preds.size());
-    for (size_t i = 0u; i < all_preds.size(); ++i) {
-        if (all_preds[i]) {
-            FlattenAndExprsForPrune(*all_preds[i], flat);
-        }
-    }
-    if (flat.empty()) {
-        return false;
-    }
-
-    std::unordered_map<uint64_t, size_t> bind_to_fslot;
-    bind_to_fslot.reserve(filter_bindings.size());
-    for (size_t i = 0u; i < filter_bindings.size() && i < filter_specs.size(); ++i) {
-        bind_to_fslot[PackBindingKey(filter_bindings[i])] = i;
-    }
-
-    auto is_lossless_int_widening = [](const LogicalType &src_t, const LogicalType &dst_t) -> bool {
-        switch (src_t.id()) {
-        case LogicalTypeId::TINYINT:
-            return dst_t.id() == LogicalTypeId::SMALLINT || dst_t.id() == LogicalTypeId::INTEGER ||
-                   dst_t.id() == LogicalTypeId::BIGINT;
-        case LogicalTypeId::SMALLINT:
-            return dst_t.id() == LogicalTypeId::INTEGER || dst_t.id() == LogicalTypeId::BIGINT;
-        case LogicalTypeId::INTEGER:
-            return dst_t.id() == LogicalTypeId::BIGINT;
-        case LogicalTypeId::UTINYINT:
-            return dst_t.id() == LogicalTypeId::USMALLINT ||
-                   dst_t.id() == LogicalTypeId::UINTEGER || dst_t.id() == LogicalTypeId::UBIGINT ||
-                   dst_t.id() == LogicalTypeId::SMALLINT || dst_t.id() == LogicalTypeId::INTEGER ||
-                   dst_t.id() == LogicalTypeId::BIGINT;
-        case LogicalTypeId::USMALLINT:
-            return dst_t.id() == LogicalTypeId::UINTEGER || dst_t.id() == LogicalTypeId::UBIGINT ||
-                   dst_t.id() == LogicalTypeId::INTEGER || dst_t.id() == LogicalTypeId::BIGINT;
-        case LogicalTypeId::UINTEGER:
-            return dst_t.id() == LogicalTypeId::UBIGINT || dst_t.id() == LogicalTypeId::BIGINT;
-        default:
-            return false;
-        }
-    };
-
-    auto try_narrow_const_value = [](const Value &in_val, const LogicalType &dst_type,
-                                     Value &out_val) -> bool {
-        if (in_val.IsNull()) {
-            return false;
-        }
-        if (in_val.type() == dst_type) {
-            out_val = in_val;
-            return true;
-        }
-        try {
-            Value narrowed = in_val.DefaultCastAs(dst_type);
-            Value roundtrip = narrowed.DefaultCastAs(in_val.type());
-            if (!narrowed.IsNull() && !roundtrip.IsNull() && roundtrip == in_val) {
-                out_val = std::move(narrowed);
-                return true;
-            }
-        } catch (...) {
-            return false;
-        }
-        return false;
-    };
-
-    auto resolve_direct_col = [&](const Expression &e, size_t &fslot_out,
-                                  bool &was_widened_cast) -> bool {
-        was_widened_cast = false;
-        const Expression *cur = &e;
-        if (cur->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
-            const BoundCastExpression &ce = cur->Cast<BoundCastExpression>();
-            if (!ce.try_cast && ce.child &&
-                is_lossless_int_widening(ce.child->return_type, ce.return_type)) {
-                cur = ce.child.get();
-                was_widened_cast = true;
-            }
-        }
-        const ExpressionClass cls = cur->GetExpressionClass();
-        if (cls == ExpressionClass::BOUND_REF) {
-            const BoundReferenceExpression &br = cur->Cast<BoundReferenceExpression>();
-            if (br.index < filter_specs.size() && !filter_specs[br.index].is_row_id &&
-                filter_specs[br.index].cidx < tz.num_cols()) {
-                fslot_out = static_cast<size_t>(br.index);
-                return true;
-            }
-            return false;
-        }
-        if (cls == ExpressionClass::BOUND_COLUMN_REF) {
-            const BoundColumnRefExpression &cr = cur->Cast<BoundColumnRefExpression>();
-            if (cr.depth != 0) {
-                return false;
-            }
-            std::unordered_map<uint64_t, size_t>::const_iterator it =
-                bind_to_fslot.find(PackBindingKey(cr.binding));
-            if (it != bind_to_fslot.end() && !filter_specs[it->second].is_row_id &&
-                filter_specs[it->second].cidx < tz.num_cols()) {
-                fslot_out = it->second;
-                return true;
-            }
-        }
-        return false;
-    };
-
-    std::vector<TzdbGpuPredPruneItem> items;
-    items.reserve(flat.size());
-    for (size_t i = 0u; i < flat.size(); ++i) {
-        const Expression *e = flat[i];
-        if (!e || e->IsVolatile() || e->HasSubquery() || ExprContainsErrorFunction(*e)) {
-            return false;
-        }
-        const ExpressionClass cls = e->GetExpressionClass();
-        if (cls == ExpressionClass::BOUND_COMPARISON) {
-            const BoundComparisonExpression &cmp = e->Cast<BoundComparisonExpression>();
-            const ExpressionType et = cmp.GetExpressionType();
-            if (et != ExpressionType::COMPARE_EQUAL && et != ExpressionType::COMPARE_NOTEQUAL &&
-                et != ExpressionType::COMPARE_LESSTHAN &&
-                et != ExpressionType::COMPARE_LESSTHANOREQUALTO &&
-                et != ExpressionType::COMPARE_GREATERTHAN &&
-                et != ExpressionType::COMPARE_GREATERTHANOREQUALTO) {
-                continue;
-            }
-            if (!cmp.left || !cmp.right) {
-                continue;
-            }
-            size_t fslot = 0u;
-            bool was_widened = false;
-            ExpressionType eff_op = et;
-            const Value *cval = nullptr;
-            if (resolve_direct_col(*cmp.left, fslot, was_widened) &&
-                cmp.right->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-                cval = &cmp.right->Cast<BoundConstantExpression>().value;
-            } else if (resolve_direct_col(*cmp.right, fslot, was_widened) &&
-                       cmp.left->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-                eff_op = FlipGpuComparisonType(et);
-                cval = &cmp.left->Cast<BoundConstantExpression>().value;
-            }
-            if (cval != nullptr && !cval->IsNull()) {
-                Value eff_val = *cval;
-                if (!was_widened ||
-                    try_narrow_const_value(*cval, filter_specs[fslot].logical_type, eff_val)) {
-                    TzdbGpuPredPruneItem it;
-                    it.kind = TzdbGpuPredPruneItem::CMP;
-                    it.cidx = filter_specs[fslot].cidx;
-                    it.col_type = filter_specs[fslot].logical_type;
-                    it.cmp_type = eff_op;
-                    it.cmp_val = std::move(eff_val);
-                    items.push_back(std::move(it));
-                }
-            }
-        } else if (cls == ExpressionClass::BOUND_BETWEEN) {
-            const BoundBetweenExpression &bt = e->Cast<BoundBetweenExpression>();
-            size_t fslot = 0u;
-            bool was_widened = false;
-            if (bt.input && bt.lower && bt.upper &&
-                resolve_direct_col(*bt.input, fslot, was_widened) &&
-                bt.lower->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
-                bt.upper->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-                const Value &lv = bt.lower->Cast<BoundConstantExpression>().value;
-                const Value &uv = bt.upper->Cast<BoundConstantExpression>().value;
-                if (!lv.IsNull()) {
-                    Value eff_lv = lv;
-                    if (!was_widened ||
-                        try_narrow_const_value(lv, filter_specs[fslot].logical_type, eff_lv)) {
-                        TzdbGpuPredPruneItem lo_it;
-                        lo_it.kind = TzdbGpuPredPruneItem::CMP;
-                        lo_it.cidx = filter_specs[fslot].cidx;
-                        lo_it.col_type = filter_specs[fslot].logical_type;
-                        lo_it.cmp_type = bt.lower_inclusive
-                                             ? ExpressionType::COMPARE_GREATERTHANOREQUALTO
-                                             : ExpressionType::COMPARE_GREATERTHAN;
-                        lo_it.cmp_val = std::move(eff_lv);
-                        items.push_back(std::move(lo_it));
-                    }
-                }
-                if (!uv.IsNull()) {
-                    Value eff_uv = uv;
-                    if (!was_widened ||
-                        try_narrow_const_value(uv, filter_specs[fslot].logical_type, eff_uv)) {
-                        TzdbGpuPredPruneItem hi_it;
-                        hi_it.kind = TzdbGpuPredPruneItem::CMP;
-                        hi_it.cidx = filter_specs[fslot].cidx;
-                        hi_it.col_type = filter_specs[fslot].logical_type;
-                        hi_it.cmp_type = bt.upper_inclusive
-                                             ? ExpressionType::COMPARE_LESSTHANOREQUALTO
-                                             : ExpressionType::COMPARE_LESSTHAN;
-                        hi_it.cmp_val = std::move(eff_uv);
-                        items.push_back(std::move(hi_it));
-                    }
-                }
-            }
-        } else if (cls == ExpressionClass::BOUND_OPERATOR) {
-            const BoundOperatorExpression &op = e->Cast<BoundOperatorExpression>();
-            const ExpressionType et = op.GetExpressionType();
-            if ((et == ExpressionType::OPERATOR_IS_NULL ||
-                 et == ExpressionType::OPERATOR_IS_NOT_NULL) &&
-                op.children.size() == 1u && op.children[0]) {
-                size_t fslot = 0u;
-                bool was_widened = false;
-                if (resolve_direct_col(*op.children[0], fslot, was_widened)) {
-                    TzdbGpuPredPruneItem it;
-                    it.kind = (et == ExpressionType::OPERATOR_IS_NULL)
-                                  ? TzdbGpuPredPruneItem::IS_NULL
-                                  : TzdbGpuPredPruneItem::IS_NOT_NULL;
-                    it.cidx = filter_specs[fslot].cidx;
-                    it.col_type = filter_specs[fslot].logical_type;
-                    items.push_back(std::move(it));
-                }
-            } else if (et == ExpressionType::COMPARE_IN && op.children.size() >= 2u &&
-                       op.children[0]) {
-                size_t fslot = 0u;
-                bool was_widened = false;
-                if (resolve_direct_col(*op.children[0], fslot, was_widened)) {
-                    bool all_nonnull_const = true;
-                    std::vector<Value> vals;
-                    vals.reserve(op.children.size() - 1u);
-                    for (size_t c = 1u; c < op.children.size(); ++c) {
-                        if (!op.children[c] ||
-                            op.children[c]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
-                            all_nonnull_const = false;
-                            break;
-                        }
-                        const Value &cv = op.children[c]->Cast<BoundConstantExpression>().value;
-                        if (cv.IsNull()) {
-                            all_nonnull_const = false;
-                            break;
-                        }
-                        Value eff_cv = cv;
-                        if (was_widened &&
-                            !try_narrow_const_value(cv, filter_specs[fslot].logical_type, eff_cv)) {
-                            all_nonnull_const = false;
-                            break;
-                        }
-                        vals.push_back(std::move(eff_cv));
-                    }
-                    if (all_nonnull_const && !vals.empty()) {
-                        TzdbGpuPredPruneItem it;
-                        it.kind = TzdbGpuPredPruneItem::IN_LIST;
-                        it.cidx = filter_specs[fslot].cidx;
-                        it.col_type = filter_specs[fslot].logical_type;
-                        it.in_vals = std::move(vals);
-                        items.push_back(std::move(it));
-                    }
-                }
-            }
-        }
-    }
-
-    if (items.empty()) {
-        return false;
-    }
-
-    const uint32_t num_rgs = tz.rg_count();
-    pr_out.total_rgs = num_rgs;
-    pr_out.total_rows = tz.total_rows();
-    pr_out.surviving.reserve(num_rgs);
-
-    for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
-        const uint32_t rc = tz.row_count(rg);
-        if (rc == 0u) {
-            pr_out.pruned_rgs += 1u;
-            continue;
-        }
-        bool keep = true;
-        for (size_t k = 0u; k < items.size(); ++k) {
-            const TzdbGpuPredPruneItem &it = items[k];
-            const TzdbChunkDesc &cd = tz.chunk(it.cidx, rg);
-            const TzdbColSchema &sc = tz.col_schema(it.cidx);
-            if (it.kind == TzdbGpuPredPruneItem::CMP) {
-                if (!RowGroupPruner::EvalTzdbComparisonValue(sc, cd, it.cmp_type, it.cmp_val,
-                                                             it.col_type)) {
-                    keep = false;
-                    break;
-                }
-            } else if (it.kind == TzdbGpuPredPruneItem::IS_NULL) {
-                if (cd.zone_map.null_count == 0ULL) {
-                    keep = false;
-                    break;
-                }
-            } else if (it.kind == TzdbGpuPredPruneItem::IS_NOT_NULL) {
-                if (cd.row_count == 0u || cd.validity_mode == TZDB_VAL_ALL_NULL ||
-                    cd.zone_map.null_count >= cd.row_count) {
-                    keep = false;
-                    break;
-                }
-            } else {
-                bool any_match = false;
-                for (size_t j = 0u; j < it.in_vals.size(); ++j) {
-                    if (RowGroupPruner::EvalTzdbComparisonValue(
-                            sc, cd, ExpressionType::COMPARE_EQUAL, it.in_vals[j], it.col_type)) {
-                        any_match = true;
-                        break;
-                    }
-                }
-                if (!any_match) {
-                    keep = false;
-                    break;
-                }
-            }
-        }
-        if (keep) {
-            RowGroupInfo info;
-            info.rg_idx = rg;
-            info.row_start = tz.row_start(rg);
-            info.row_count = rc;
-            pr_out.surviving.push_back(info);
-            pr_out.surviving_rows += static_cast<uint64_t>(rc);
-        } else {
-            pr_out.pruned_rgs += 1u;
-        }
-    }
-    return true;
+    return pruner_helpers::TryPruneTzdbRowGroupsRecursive(tz, cols, filter_bindings, all_preds,
+                                                          pr_out);
 }
 
 // Eliminates top-level WHERE conjuncts provably tautologically TRUE across every RowGroup of a
@@ -4615,22 +4401,19 @@ void PruneTautologicalTzdbPreds(const TzdbTableHandle &tz,
     preds_io = std::move(rebuilt);
 }
 
-// Evaluates all pushed table_filters, scan residual expressions, and optional stacked FILTER node
-// over ONLY the filter-referenced GpuColumnStore columns, producing a compact selection vector.
-bool TryEvalStoreScanFiltersToSelection(
-    TcrExecRuntimeState &state, const StoreScanSource &src, const TcrExecNode &scan_node,
-    const TcrExecNode *extra_filter_or_null,
-    const std::vector<StoreColSpec> &scan_out_specs,
-    std::unordered_map<uint32_t, TcrDeviceColumn> &resident_refs,
-    bool &has_selection_out, TcrDeviceBuffer &d_surv_ids_out, uint64_t &surviving_out,
-    TcrDeviceColumn *pred_out_or_null = nullptr, bool skip_select_nonzero = false,
-    bool allow_varchar_lazy_mask = true, bool defer_select_nonzero_for_lazy_mask = false,
-    TcrDeviceBuffer *bitmask_out_or_null = nullptr) {
-    has_selection_out = false;
-    surviving_out = src.total_rows;
-    if (bitmask_out_or_null != nullptr) {
-        bitmask_out_or_null->Reset();
-    }
+// Collects minimal filter column specs/bindings and normalized predicate expressions from a
+// StoreScan (table_filters + scan expressions + optional stacked FILTER node).
+bool CollectStoreScanFilterSpecsAndPreds(const StoreScanSource &src, const TcrExecNode &scan_node,
+                                         const TcrExecNode *extra_filter_or_null,
+                                         const std::vector<StoreColSpec> &scan_out_specs,
+                                         std::vector<StoreColSpec> &filter_specs,
+                                         vector<ColumnBinding> &filter_bindings,
+                                         vector<unique_ptr<Expression>> &all_preds,
+                                         std::vector<uint8_t> &filter_slot_used) {
+    filter_specs.clear();
+    filter_bindings.clear();
+    all_preds.clear();
+    filter_slot_used.clear();
 
     const bool has_tf = (scan_node.table_filters && !scan_node.table_filters->filters.empty());
     const bool has_scan_exprs = !scan_node.expressions.empty();
@@ -4643,8 +4426,6 @@ bool TryEvalStoreScanFiltersToSelection(
     const bool pushdown_proj = scan_node.table_function.projection_pushdown;
 
     // Build a minimal filter_table containing ONLY the columns referenced by predicates.
-    std::vector<StoreColSpec> filter_specs;
-    vector<ColumnBinding> filter_bindings;
     std::unordered_map<idx_t, idx_t> scan_out_ref_to_fslot;
     std::unordered_map<idx_t, idx_t> tf_rel_to_fslot;
 
@@ -4656,7 +4437,6 @@ bool TryEvalStoreScanFiltersToSelection(
     };
 
     const idx_t kDummyTableIdx = std::numeric_limits<idx_t>::max();
-    vector<unique_ptr<Expression>> all_preds;
 
     // 1. Convert DuckDB TableFilterSet entries into GPU predicate expressions.
     if (has_tf) {
@@ -4825,16 +4605,13 @@ bool TryEvalStoreScanFiltersToSelection(
             PruneTautologicalTzdbPreds(*src.tz, filter_specs, filter_bindings, all_preds);
         }
         if (all_preds.empty()) {
-            has_selection_out = false;
-            surviving_out = src.total_rows;
-            d_surv_ids_out.Reset();
             return true;
         }
     }
 
     // Track which `filter_specs` slots are still referenced by surviving predicates after
     // IS-NOT-NULL & ZoneMap tautology pruning so eliminated filter columns are never loaded.
-    std::vector<uint8_t> filter_slot_used(filter_specs.size(), 1u);
+    filter_slot_used.assign(filter_specs.size(), 1u);
     {
         std::unordered_map<uint64_t, size_t> fbind_to_slot;
         fbind_to_slot.reserve(filter_bindings.size());
@@ -4875,12 +4652,49 @@ bool TryEvalStoreScanFiltersToSelection(
             }
         }
     }
+    return true;
+}
+
+// Evaluates all pushed table_filters, scan residual expressions, and optional stacked FILTER node
+// over ONLY the filter-referenced GpuColumnStore columns, producing a compact selection vector.
+bool TryEvalStoreScanFiltersToSelection(
+    TcrExecRuntimeState &state, const StoreScanSource &src, const TcrExecNode &scan_node,
+    const TcrExecNode *extra_filter_or_null,
+    const std::vector<StoreColSpec> &scan_out_specs,
+    std::unordered_map<uint32_t, TcrDeviceColumn> &resident_refs,
+    bool &has_selection_out, TcrDeviceBuffer &d_surv_ids_out, uint64_t &surviving_out,
+    TcrDeviceColumn *pred_out_or_null = nullptr, bool skip_select_nonzero = false,
+    bool allow_varchar_lazy_mask = true, bool defer_select_nonzero_for_lazy_mask = false,
+    TcrDeviceBuffer *bitmask_out_or_null = nullptr) {
+    has_selection_out = false;
+    surviving_out = src.total_rows;
+    if (bitmask_out_or_null != nullptr) {
+        bitmask_out_or_null->Reset();
+    }
+
+    std::vector<StoreColSpec> filter_specs;
+    vector<ColumnBinding> filter_bindings;
+    vector<unique_ptr<Expression>> all_preds;
+    std::vector<uint8_t> filter_slot_used;
+    if (!CollectStoreScanFilterSpecsAndPreds(src, scan_node, extra_filter_or_null, scan_out_specs,
+                                             filter_specs, filter_bindings, all_preds,
+                                             filter_slot_used)) {
+        return false;
+    }
+    if (all_preds.empty()) {
+        has_selection_out = false;
+        surviving_out = src.total_rows;
+        d_surv_ids_out.Reset();
+        return true;
+    }
 
     // Per-RG `.tzdb` ZoneMap pruning before loading any GPU columns: proves empty tables in O(1)
-    // and clamps selective scans to ONLY surviving RowGroup row spans!
+    // and clamps selective scans to ONLY surviving RowGroup row spans (row-IDs or span bitmask)!
     TcrDeviceBuffer d_zm_row_ids;
+    TcrDeviceBuffer d_zm_bitmask;
     uint64_t zm_surviving_rows = 0ULL;
     bool has_zm_ids = false;
+    bool has_zm_bits = false;
     if (src.tz) {
         RowGroupPruneResult zm_pr;
         if (TryPruneTzdbRowGroupsFromGpuPreds(*src.tz, filter_specs, filter_bindings, all_preds,
@@ -4913,14 +4727,22 @@ bool TryEvalStoreScanFiltersToSelection(
                         spans.push_back(std::make_pair(rs, rc));
                     }
                 }
-                if (spans.size() == 1u && zm_pr.surviving_rows * 2ULL < src.total_rows) {
+                const bool compact_span_eligible =
+                    (!spans.empty() && spans.size() <= 4u &&
+                     zm_pr.surviving_rows * 4ULL < src.total_rows * 3ULL);
+                const bool multi_span_ids_eligible =
+                    (spans.size() > 4u && zm_pr.surviving_rows * 4ULL < src.total_rows &&
+                     zm_pr.surviving_rows <= 16000000ULL);
+                if (spans.size() == 1u &&
+                    (zm_pr.surviving_rows * 2ULL < src.total_rows ||
+                     zm_pr.surviving_rows <= 16000000ULL)) {
                     d_zm_row_ids = MakeArangeI32OnGpu(static_cast<int64_t>(spans[0].first),
                                                       spans[0].second, state.device_id);
                     state.RecordKernelLaunch(1ULL);
                     zm_surviving_rows = spans[0].second;
                     has_zm_ids = true;
-                } else if (spans.size() > 1u && zm_pr.surviving_rows * 4ULL < src.total_rows &&
-                           zm_pr.surviving_rows <= 16000000ULL) {
+                } else if ((compact_span_eligible && zm_pr.surviving_rows <= 16000000ULL) ||
+                           multi_span_ids_eligible) {
                     const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
                     if (papi.fill_spans_u32 != nullptr &&
                         spans.size() <= static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
@@ -4966,6 +4788,11 @@ bool TryEvalStoreScanFiltersToSelection(
                             has_zm_ids = true;
                         }
                     }
+                } else if (compact_span_eligible) {
+                    d_zm_bitmask = pruner_helpers::BuildCompactSpanBitmaskOnGpu(
+                        spans, src.total_rows, state.device_id);
+                    zm_surviving_rows = zm_pr.surviving_rows;
+                    has_zm_bits = !d_zm_bitmask.Empty();
                 }
             }
         }
@@ -5335,8 +5162,9 @@ bool TryEvalStoreScanFiltersToSelection(
         const bool skip_final_pop = (skip_select_nonzero && bitmask_out_or_null != nullptr);
         CostOrderedConjResult co = TryEvalCostOrderedConjunctionOnGpu(
             state, filter_table, all_preds, ExprLoweringSite::WHERE_FILTER, col_est_bytes,
-            has_zm_ids ? &d_zm_row_ids : nullptr, zm_surviving_rows, nullptr, false, 0ULL, nullptr,
-            skip_final_pop);
+            has_zm_ids ? &d_zm_row_ids : nullptr, zm_surviving_rows,
+            has_zm_bits ? &d_zm_bitmask : nullptr, has_zm_bits,
+            has_zm_bits ? zm_surviving_rows : 0ULL, nullptr, skip_final_pop);
         if (co.handled) {
             if (co.is_row_ids) {
                 return emit_direct_row_ids(std::move(co.d_row_ids), co.surviving);
@@ -7322,8 +7150,9 @@ TcrDeviceTable ExecuteProjectionNodeWithInput(TcrExecRuntimeState &state, const 
                 have_surv = true;
             }
             if (have_surv) {
+                const bool under_35pct = (surv * 100ULL < input.row_count * 35ULL);
                 if (has_computed_varchar) {
-                    if (surv <= 16777216ULL && surv * 4ULL < input.row_count) {
+                    if (surv <= 16777216ULL && under_35pct) {
                         need_compact = true;
                     }
                 } else if (has_computed_fixed) {
@@ -7335,11 +7164,10 @@ TcrDeviceTable ExecuteProjectionNodeWithInput(TcrExecRuntimeState &state, const 
                         }
                     }
                     if (!any_varchar_col) {
-                        if (surv <= 2000000ULL && surv * 16ULL < input.row_count) {
+                        if (under_35pct) {
                             need_compact = true;
                         }
-                    } else if (surv <= kLazyVarcharBitmaskMinRows &&
-                               surv * 16ULL < input.row_count) {
+                    } else if (surv <= kLazyVarcharBitmaskMinRows && under_35pct) {
                         need_compact = true;
                     }
                 }
@@ -19291,7 +19119,7 @@ bool TryExecuteTopNOverStoreScan(TcrExecRuntimeState &state, const TcrExecNode &
     std::vector<const TcrExecNode *> mid_projs;
     const TcrExecNode *mid_filter = nullptr;
     const TcrExecNode *cur_child = topn_node.children[0].get();
-    while (cur_child && cur_child->kind == TcrExecNodeKind::PROJECTION && mid_projs.size() < 2u) {
+    while (cur_child && cur_child->kind == TcrExecNodeKind::PROJECTION && mid_projs.size() < 4u) {
         if (cur_child->children.size() != 1u || !cur_child->children[0] ||
             cur_child->expressions.size() != cur_child->output_bindings.size()) {
             return false;
@@ -19321,26 +19149,33 @@ bool TryExecuteTopNOverStoreScan(TcrExecRuntimeState &state, const TcrExecNode &
         return false;
     }
 
-    // Build base schema below optional pure column-passthrough PROJECTION stack.
-    std::vector<StoreColSpec> pre_specs;
+    // Build base schema below optional PROJECTION stack (allowing non-throwing computed payload
+    // expressions to be evaluated late ONLY on the `<= limit_k` winning base rows!).
+    std::vector<StoreColSpec> base_specs;
     const vector<ColumnBinding> *cur_bindings_ptr =
         mid_filter ? &mid_filter->output_bindings : &scan_node->output_bindings;
     if (mid_filter && !mid_filter->projection_map.empty()) {
-        pre_specs.reserve(mid_filter->projection_map.size());
+        base_specs.reserve(mid_filter->projection_map.size());
         for (size_t i = 0; i < mid_filter->projection_map.size(); ++i) {
             const idx_t idx = mid_filter->projection_map[i];
             if (idx >= scan_out_specs.size()) {
                 return false;
             }
-            pre_specs.push_back(scan_out_specs[idx]);
+            base_specs.push_back(scan_out_specs[idx]);
         }
     } else {
-        pre_specs = scan_out_specs;
+        base_specs = scan_out_specs;
     }
-    if (pre_specs.size() != cur_bindings_ptr->size()) {
+    if (base_specs.size() != cur_bindings_ptr->size()) {
         return false;
     }
+    const vector<ColumnBinding> base_bindings = *cur_bindings_ptr;
 
+    std::vector<int> cur_base_slot(base_specs.size(), -1);
+    for (size_t i = 0u; i < base_specs.size(); ++i) {
+        cur_base_slot[i] = static_cast<int>(i);
+    }
+    bool has_late_mid_projs = false;
     for (size_t p = mid_projs.size(); p > 0u; --p) {
         const TcrExecNode *mp = mid_projs[p - 1u];
         std::unordered_map<uint64_t, size_t> prev_bind_to_slot;
@@ -19348,49 +19183,54 @@ bool TryExecuteTopNOverStoreScan(TcrExecRuntimeState &state, const TcrExecNode &
         for (size_t i = 0u; i < cur_bindings_ptr->size(); ++i) {
             prev_bind_to_slot[PackBindingKey((*cur_bindings_ptr)[i])] = i;
         }
-        std::vector<StoreColSpec> next_specs;
-        next_specs.reserve(mp->expressions.size());
+        std::vector<int> next_base_slot(mp->expressions.size(), -1);
         for (size_t i = 0u; i < mp->expressions.size(); ++i) {
             if (!mp->expressions[i]) {
                 return false;
             }
             const Expression &pe = *mp->expressions[i];
             CheckNonBinaryCollationOrThrow(pe);
+            bool is_pass = false;
             size_t slot = 0u;
             if (pe.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
                 const BoundColumnRefExpression &cr = pe.Cast<BoundColumnRefExpression>();
-                if (cr.depth != 0) {
-                    return false;
+                if (cr.depth == 0) {
+                    std::unordered_map<uint64_t, size_t>::const_iterator bit =
+                        prev_bind_to_slot.find(PackBindingKey(cr.binding));
+                    if (bit != prev_bind_to_slot.end()) {
+                        slot = bit->second;
+                        is_pass = true;
+                    }
                 }
-                std::unordered_map<uint64_t, size_t>::const_iterator bit =
-                    prev_bind_to_slot.find(PackBindingKey(cr.binding));
-                if (bit == prev_bind_to_slot.end()) {
-                    return false;
-                }
-                slot = bit->second;
             } else if (pe.GetExpressionClass() == ExpressionClass::BOUND_REF) {
                 const idx_t idx = pe.Cast<BoundReferenceExpression>().index;
-                if (idx >= pre_specs.size()) {
+                if (idx < cur_base_slot.size()) {
+                    slot = static_cast<size_t>(idx);
+                    is_pass = true;
+                }
+            }
+            if (is_pass && cur_base_slot[slot] >= 0 &&
+                base_specs[static_cast<size_t>(cur_base_slot[slot])].logical_type ==
+                    pe.return_type) {
+                next_base_slot[i] = cur_base_slot[slot];
+            } else {
+                if (!pruner_helpers::IsNonThrowingPayloadExpr(pe)) {
                     return false;
                 }
-                slot = static_cast<size_t>(idx);
-            } else {
-                return false;
+                next_base_slot[i] = -1;
+                has_late_mid_projs = true;
             }
-            if (pre_specs[slot].logical_type != pe.return_type) {
-                return false;
-            }
-            next_specs.push_back(pre_specs[slot]);
         }
-        pre_specs = std::move(next_specs);
+        cur_base_slot = std::move(next_base_slot);
         cur_bindings_ptr = &mp->output_bindings;
-        if (pre_specs.size() != cur_bindings_ptr->size()) {
+        if (cur_base_slot.size() != cur_bindings_ptr->size()) {
             return false;
         }
     }
     const vector<ColumnBinding> &pre_bindings = *cur_bindings_ptr;
 
-    // Identify ONLY the pre-TopN columns referenced by ORDER BY expressions.
+    // Identify ONLY the base columns referenced by ORDER BY expressions (must map to passthrough
+    // base slots so Top-K executes directly on base sort keys before late payload evaluation).
     std::unordered_map<uint64_t, size_t> pre_bind_to_slot;
     for (size_t i = 0; i < pre_bindings.size(); ++i) {
         pre_bind_to_slot[PackBindingKey(pre_bindings[i])] = i;
@@ -19406,6 +19246,7 @@ bool TryExecuteTopNOverStoreScan(TcrExecRuntimeState &state, const TcrExecNode &
             bad_ref || !ord_refs.empty()) {
             return false;
         }
+        CheckNonBinaryCollationOrThrow(*topn_node.orders[i].expression);
         if (ExprContainsErrorFunction(*topn_node.orders[i].expression)) {
             orders_have_error_fn = true;
         }
@@ -19418,28 +19259,40 @@ bool TryExecuteTopNOverStoreScan(TcrExecRuntimeState &state, const TcrExecNode &
     for (std::unordered_set<uint64_t>::const_iterator it = ord_binds.begin(); it != ord_binds.end();
          ++it) {
         std::unordered_map<uint64_t, size_t>::const_iterator pit = pre_bind_to_slot.find(*it);
-        if (pit == pre_bind_to_slot.end()) {
+        if (pit == pre_bind_to_slot.end() || cur_base_slot[pit->second] < 0) {
             return false;
         }
-        if (pre_specs[pit->second].is_row_id) {
+        const StoreColSpec &bsp = base_specs[static_cast<size_t>(cur_base_slot[pit->second])];
+        if (bsp.is_row_id) {
             any_ord_rowid = true;
         }
-        ord_col_specs.push_back(pre_specs[pit->second]);
+        ord_col_specs.push_back(bsp);
         ord_col_bindings.push_back(pre_bindings[pit->second]);
     }
 
-    // Determine final output specs of TOP_N (applying topn_node.projection_map if present).
+    // Determine direct passthrough final output specs (used when !has_late_mid_projs).
     std::vector<StoreColSpec> final_specs;
-    if (topn_node.projection_map.empty()) {
-        final_specs = pre_specs;
-    } else {
-        final_specs.reserve(topn_node.projection_map.size());
+    if (!has_late_mid_projs) {
+        if (topn_node.projection_map.empty()) {
+            final_specs.reserve(cur_base_slot.size());
+            for (size_t i = 0u; i < cur_base_slot.size(); ++i) {
+                final_specs.push_back(base_specs[static_cast<size_t>(cur_base_slot[i])]);
+            }
+        } else {
+            final_specs.reserve(topn_node.projection_map.size());
+            for (size_t i = 0; i < topn_node.projection_map.size(); ++i) {
+                const idx_t src_c = topn_node.projection_map[i];
+                if (src_c >= cur_base_slot.size() || cur_base_slot[src_c] < 0) {
+                    return false;
+                }
+                final_specs.push_back(base_specs[static_cast<size_t>(cur_base_slot[src_c])]);
+            }
+        }
+    } else if (!topn_node.projection_map.empty()) {
         for (size_t i = 0; i < topn_node.projection_map.size(); ++i) {
-            const idx_t src_c = topn_node.projection_map[i];
-            if (src_c >= pre_specs.size()) {
+            if (topn_node.projection_map[i] >= cur_base_slot.size()) {
                 return false;
             }
-            final_specs.push_back(pre_specs[src_c]);
         }
     }
 
@@ -19463,6 +19316,559 @@ bool TryExecuteTopNOverStoreScan(TcrExecRuntimeState &state, const TcrExecNode &
         (scan_node->table_filters && !scan_node->table_filters->filters.empty()) ||
         !scan_node->expressions.empty() ||
         (mid_filter != nullptr && !mid_filter->expressions.empty());
+
+    std::unordered_map<uint32_t, TcrDeviceColumn> resident_refs;
+
+    // Unified late materialization of `<= limit_k` winning base row IDs (supports both direct
+    // passthrough payload fetch and late evaluation of non-throwing computed `mid_projs`).
+    auto materialize_winning_rows = [&](const int32_t *rid_ptr, const TcrDeviceBuffer *rid_buf,
+                                        uint64_t out_count, const char *host_tag,
+                                        TcrDeviceTable &dst_out) -> bool {
+        if (out_count == 0ULL) {
+            dst_out = MakeEmptyTableFromSchema(topn_node.output_types, topn_node.output_bindings,
+                                               state.device_id);
+            return true;
+        }
+        if (!has_late_mid_projs) {
+            if (TryMaterializeTinyTzdbRowsToHostTable(state, src, final_specs,
+                                                      topn_node.output_types,
+                                                      topn_node.output_bindings, rid_ptr, out_count,
+                                                      host_tag, dst_out)) {
+                return true;
+            }
+            std::vector<TcrDeviceColumn> final_cols;
+            if (!MaterializeSelectedStoreColsOnGpu(state, src, final_specs, rid_ptr, out_count,
+                                                   resident_refs, final_cols, rid_buf)) {
+                return false;
+            }
+            dst_out = TcrDeviceTable();
+            dst_out.row_count = out_count;
+            dst_out.device_id = state.device_id;
+            dst_out.bindings = topn_node.output_bindings;
+            dst_out.columns = std::move(final_cols);
+            return true;
+        }
+        std::vector<TcrDeviceColumn> base_cols;
+        if (!MaterializeSelectedStoreColsOnGpu(state, src, base_specs, rid_ptr, out_count,
+                                               resident_refs, base_cols, rid_buf)) {
+            return false;
+        }
+        TcrDeviceTable stage;
+        stage.row_count = out_count;
+        stage.device_id = state.device_id;
+        stage.bindings = base_bindings;
+        stage.columns = std::move(base_cols);
+        for (size_t p = mid_projs.size(); p > 0u; --p) {
+            stage = ExecuteProjectionNodeWithInput(state, *mid_projs[p - 1u], std::move(stage));
+        }
+        if (!topn_node.projection_map.empty()) {
+            TcrDeviceTable mapped;
+            mapped.row_count = stage.row_count;
+            mapped.device_id = state.device_id;
+            mapped.bindings = topn_node.output_bindings;
+            mapped.columns.reserve(topn_node.projection_map.size());
+            for (size_t i = 0u; i < topn_node.projection_map.size(); ++i) {
+                mapped.columns.push_back(
+                    ShareTcrColumn(stage.columns[topn_node.projection_map[i]]));
+            }
+            dst_out = std::move(mapped);
+            return true;
+        }
+        stage.bindings = topn_node.output_bindings;
+        dst_out = std::move(stage);
+        return true;
+    };
+
+    // F9: RG Zone-Map Top-K Pruning (best-first RowGroup ordering + metadata horizon pruning +
+    // tie-safe progressive early termination on monotonic primary sort key `key0`).
+    const uint64_t target_window =
+        (limit_k <= 65536ULL && offset_m <= 65536ULL - limit_k) ? (offset_m + limit_k) : 0ULL;
+    if (target_window >= 1ULL && target_window <= 65536ULL && !orders_have_error_fn &&
+        !any_ord_rowid &&
+        (state.forced_variant.empty() || state.forced_variant == "sort.v2_topn_gpu") &&
+        src.total_rows <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
+        topn_node.orders[0].expression->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &ord0_cr =
+            topn_node.orders[0].expression->Cast<BoundColumnRefExpression>();
+        std::unordered_map<uint64_t, size_t>::const_iterator o0_it =
+            (ord0_cr.depth == 0) ? pre_bind_to_slot.find(PackBindingKey(ord0_cr.binding))
+                                 : pre_bind_to_slot.end();
+        if (o0_it != pre_bind_to_slot.end() && cur_base_slot[o0_it->second] >= 0) {
+            const StoreColSpec &ord0_spec =
+                base_specs[static_cast<size_t>(cur_base_slot[o0_it->second])];
+            const PhysicalType o0_phys = ord0_spec.logical_type.InternalType();
+            const bool o0_zm_type_ok =
+                !ord0_spec.is_row_id && !ord0_spec.is_varchar &&
+                (o0_phys == PhysicalType::BOOL || o0_phys == PhysicalType::INT8 ||
+                 o0_phys == PhysicalType::INT16 || o0_phys == PhysicalType::INT32 ||
+                 o0_phys == PhysicalType::INT64 || o0_phys == PhysicalType::UINT8 ||
+                 o0_phys == PhysicalType::UINT16 || o0_phys == PhysicalType::UINT32 ||
+                 o0_phys == PhysicalType::UINT64);
+            if (o0_zm_type_ok && ((src.tz && src.tz->rg_count() >= 2u) || (!has_any_filter && src.dt))) {
+                const bool ord0_desc = (topn_node.orders[0].type == OrderType::DESCENDING);
+                const bool ord0_nulls_first =
+                    (topn_node.orders[0].null_order == OrderByNullType::NULLS_FIRST);
+                std::vector<RowGroupInfo> rgs;
+                size_t pre_pruned = 0u;
+                bool rgs_ready = false;
+                bool filter_eval_needed = false;
+                std::vector<StoreColSpec> rg_fspecs;
+                vector<ColumnBinding> rg_fbindings;
+                vector<unique_ptr<Expression>> rg_fpreds;
+                std::vector<uint8_t> rg_fslot_used;
+
+                if (!has_any_filter) {
+                    if (src.tz) {
+                        rgs.reserve(src.tz->rg_count());
+                        for (uint32_t rg = 0u; rg < src.tz->rg_count(); ++rg) {
+                            const uint32_t rc = src.tz->row_count(rg);
+                            if (rc == 0u) continue;
+                            RowGroupInfo info;
+                            info.rg_idx = rg;
+                            info.row_start = src.tz->row_start(rg);
+                            info.row_count = rc;
+                            rgs.push_back(info);
+                        }
+                        rgs_ready =
+                            (rgs.size() >= 2u) &&
+                            RowGroupPruner::OrderRowGroupsForTopKTzdb(
+                                *src.tz, ord0_spec.cidx, ord0_spec.logical_type, ord0_desc,
+                                ord0_nulls_first, rgs);
+                    } else if (src.dt != nullptr) {
+                        RowGroupCollectionView rg_view;
+                        std::vector<StorageIndex> empty_cols;
+                        vector<StorageIndex> empty_sids;
+                        vector<LogicalType> empty_stypes;
+                        RowGroupPruneResult all_pr;
+                        if (rg_view.Init(state.exec_ctx.client, *src.dt, empty_cols) &&
+                            RowGroupPruner::PruneRowGroupsFromTableFiltersView(
+                                rg_view, nullptr, empty_sids, empty_stypes, all_pr) &&
+                            all_pr.surviving.size() >= 2u &&
+                            RowGroupPruner::OrderRowGroupsForTopKView(
+                                rg_view, ord0_spec.cidx, ord0_spec.logical_type, ord0_desc,
+                                ord0_nulls_first, all_pr.surviving)) {
+                            rgs = std::move(all_pr.surviving);
+                            rgs_ready = true;
+                        }
+                    }
+                    if (rgs_ready) {
+                        pre_pruned = pruner_helpers::PruneUnfilteredTopKRowGroupsByZoneMap(
+                            src.tz.get(), ord0_spec.cidx, target_window, ord0_desc,
+                            ord0_nulls_first, rgs);
+                    }
+                } else if (src.tz &&
+                           CollectStoreScanFilterSpecsAndPreds(
+                               src, *scan_node, mid_filter, scan_out_specs, rg_fspecs,
+                               rg_fbindings, rg_fpreds, rg_fslot_used)) {
+                    for (size_t i = 0u; i < rg_fpreds.size(); ++i) {
+                        if (rg_fpreds[i]) {
+                            CheckNonBinaryCollationOrThrow(*rg_fpreds[i]);
+                        }
+                    }
+                    if (rg_fpreds.empty()) {
+                        rgs.reserve(src.tz->rg_count());
+                        for (uint32_t rg = 0u; rg < src.tz->rg_count(); ++rg) {
+                            const uint32_t rc = src.tz->row_count(rg);
+                            if (rc == 0u) continue;
+                            RowGroupInfo info;
+                            info.rg_idx = rg;
+                            info.row_start = src.tz->row_start(rg);
+                            info.row_count = rc;
+                            rgs.push_back(info);
+                        }
+                        if (rgs.size() >= 2u &&
+                            RowGroupPruner::OrderRowGroupsForTopKTzdb(
+                                *src.tz, ord0_spec.cidx, ord0_spec.logical_type, ord0_desc,
+                                ord0_nulls_first, rgs)) {
+                            pre_pruned = pruner_helpers::PruneUnfilteredTopKRowGroupsByZoneMap(
+                                src.tz.get(), ord0_spec.cidx, target_window, ord0_desc,
+                                ord0_nulls_first, rgs);
+                            rgs_ready = true;
+                        }
+                    } else {
+                        RowGroupPruneResult zm_pr;
+                        if (TryPruneTzdbRowGroupsFromGpuPreds(*src.tz, rg_fspecs, rg_fbindings,
+                                                              rg_fpreds, zm_pr)) {
+                            if (zm_pr.surviving.empty()) {
+                                if (zm_pr.pruned_rgs > 0u) {
+                                    AddStorageRgPruned(static_cast<int64_t>(zm_pr.pruned_rgs));
+                                }
+                                SetStorageBackend("tzdb");
+                                SetStorageIoTransport(
+                                    IoTransportKindToName(src.tz->transport_kind()));
+                                state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
+                                out_table = MakeEmptyTableFromSchema(
+                                    topn_node.output_types, topn_node.output_bindings,
+                                    state.device_id);
+                                return true;
+                            }
+                            rgs = std::move(zm_pr.surviving);
+                            pre_pruned = zm_pr.pruned_rgs;
+                        } else {
+                            rgs.reserve(src.tz->rg_count());
+                            for (uint32_t rg = 0u; rg < src.tz->rg_count(); ++rg) {
+                                const uint32_t rc = src.tz->row_count(rg);
+                                if (rc == 0u) continue;
+                                RowGroupInfo info;
+                                info.rg_idx = rg;
+                                info.row_start = src.tz->row_start(rg);
+                                info.row_count = rc;
+                                rgs.push_back(info);
+                            }
+                        }
+                        rgs_ready =
+                            (rgs.size() >= 2u) &&
+                            RowGroupPruner::OrderRowGroupsForTopKTzdb(
+                                *src.tz, ord0_spec.cidx, ord0_spec.logical_type, ord0_desc,
+                                ord0_nulls_first, rgs);
+                        filter_eval_needed = true;
+                    }
+                }
+
+                bool zm_separated = false;
+                if (rgs_ready && rgs.size() >= 2u && rgs[0].has_order_minmax &&
+                    rgs.back().has_order_minmax) {
+                    if (!filter_eval_needed) {
+                        zm_separated = ord0_desc ? (rgs.back().order_max < rgs[0].order_max)
+                                                 : (rgs.back().order_min > rgs[0].order_min);
+                    } else {
+                        // Filtered progressive RG Top-K only pays off if early RGs have strictly
+                        // disjoint bounds from a substantial tail of RGs (so early stop triggers).
+                        const size_t early_i = std::min<size_t>(rgs.size() / 8u, 7u);
+                        const size_t tail_i = (rgs.size() * 3u) / 4u;
+                        if (rgs[early_i].has_order_minmax && rgs[tail_i].has_order_minmax) {
+                            zm_separated =
+                                ord0_desc ? (rgs[tail_i].order_max < rgs[early_i].order_min)
+                                          : (rgs[tail_i].order_min > rgs[early_i].order_max);
+                        }
+                    }
+                }
+                const bool zm_informative =
+                    rgs_ready && !rgs.empty() && (pre_pruned > 0u || zm_separated);
+
+                if (zm_informative) {
+                    const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
+                    auto run_topk_on_rids = [&](const TcrDeviceBuffer &cand_rids, uint64_t cand_cnt,
+                                                TcrDeviceBuffer &win_rids_out, uint64_t &win_cnt_out,
+                                                bool &have_kth_out, bool &kth_null_out,
+                                                int64_t &kth_val_out) -> bool {
+                        have_kth_out = false;
+                        kth_null_out = false;
+                        kth_val_out = 0LL;
+                        if (cand_cnt == 0ULL) {
+                            win_rids_out.Reset();
+                            win_cnt_out = 0ULL;
+                            return true;
+                        }
+                        std::vector<TcrDeviceColumn> ocols;
+                        if (!MaterializeSelectedStoreColsOnGpu(
+                                state, src, ord_col_specs, cand_rids.As<int32_t>(), cand_cnt,
+                                resident_refs, ocols, &cand_rids)) {
+                            return false;
+                        }
+                        TcrDeviceTable oin;
+                        oin.row_count = cand_cnt;
+                        oin.device_id = state.device_id;
+                        oin.bindings = ord_col_bindings;
+                        oin.columns = std::move(ocols);
+
+                        TcrDeviceTable ktbl;
+                        ktbl.row_count = cand_cnt;
+                        ktbl.device_id = state.device_id;
+                        std::vector<TqexSortKeySpec> kspecs;
+                        kspecs.reserve(topn_node.orders.size());
+                        for (size_t i = 0u; i < topn_node.orders.size(); ++i) {
+                            const TcrExecOrderSpec &ord = topn_node.orders[i];
+                            TcrDeviceColumn kcol = EvaluateExprOnGpu(
+                                state, oin, *ord.expression, ExprLoweringSite::PROJECTION);
+                            TqexSortKeySpec ks;
+                            std::memset(&ks, 0, sizeof(ks));
+                            ks.col_idx = static_cast<uint32_t>(ktbl.columns.size());
+                            uint32_t fl = (ord.type == OrderType::DESCENDING) ? TQEX_TCR_ORDER_DESC
+                                                                              : TQEX_TCR_ORDER_ASC;
+                            fl |= (ord.null_order == OrderByNullType::NULLS_FIRST)
+                                      ? TQEX_TCR_ORDER_NULLS_FIRST
+                                      : TQEX_TCR_ORDER_NULLS_LAST;
+                            ks.order_flags = fl;
+                            ktbl.columns.push_back(std::move(kcol));
+                            kspecs.push_back(ks);
+                        }
+                        std::vector<TqexTcrColumnView> kviews;
+                        const TqexTcrTableDesc kdesc = ktbl.BuildTableDesc(kviews);
+                        const uint64_t want = std::min<uint64_t>(target_window, cand_cnt);
+                        TqexSortPlanDesc plan;
+                        std::memset(&plan, 0, sizeof(plan));
+                        plan.num_keys = static_cast<uint32_t>(kspecs.size());
+                        plan.stable_tiebreak = 1u;
+                        plan.has_limit = 1u;
+                        plan.limit_k = want;
+                        plan.offset_m = 0ULL;
+                        plan.keys = &kspecs[0];
+
+                        TcrDeviceBuffer d_pos(want * sizeof(uint32_t), state.device_id);
+                        uint64_t out_c = 0ULL;
+                        DispatchSortV2MultiKey(kdesc, plan, d_pos.As<uint32_t>(), &out_c,
+                                               state.device_id);
+                        state.RecordKernelLaunch(1ULL);
+                        if (out_c == 0ULL) {
+                            win_rids_out.Reset();
+                            win_cnt_out = 0ULL;
+                            return true;
+                        }
+                        win_rids_out.Allocate(out_c * sizeof(uint32_t), state.device_id);
+                        TqexTcrColumnView sv;
+                        std::memset(&sv, 0, sizeof(sv));
+                        sv.data = cand_rids.Data();
+                        sv.row_count = cand_cnt;
+                        sv.dtype = TQEX_TCR_U32;
+                        sv.storage_kind = TQEX_TCR_STORAGE_FLAT;
+                        TqexTcrColumnView mv;
+                        std::memset(&mv, 0, sizeof(mv));
+                        mv.data = win_rids_out.Data();
+                        mv.row_count = out_c;
+                        mv.dtype = TQEX_TCR_U32;
+                        mv.storage_kind = TQEX_TCR_STORAGE_FLAT;
+                        CheckTcrStatus(papi.gather(&sv, d_pos.As<int32_t>(), out_c, 0u, &mv,
+                                                   state.device_id),
+                                       "TopNZoneMap:map_win_rids");
+                        state.RecordKernelLaunch(1ULL);
+                        win_cnt_out = out_c;
+                        if (out_c >= target_window) {
+                            TcrDeviceColumn kth_col = GatherTcrColumn(
+                                ktbl.columns[0], d_pos.As<int32_t>() + (target_window - 1ULL),
+                                1ULL, false, state.device_id);
+                            Vector one_vec(kth_col.logical_type, 1);
+                            DownloadTcrColumnToVector(kth_col, 0ULL, 1ULL, state.device_id,
+                                                      one_vec);
+                            have_kth_out = pruner_helpers::ExtractTopKKeyInt64(
+                                one_vec.GetValue(0), kth_col.logical_type, kth_null_out,
+                                kth_val_out);
+                        }
+                        return true;
+                    };
+
+                    size_t loaded_end = 0u;
+                    size_t upper_bound_end = rgs.size();
+                    size_t batch_sz = 1u;
+                    TcrDeviceBuffer carry_rids;
+                    uint64_t carry_cnt = 0ULL;
+                    bool rg_ok = true;
+                    const size_t bail_limit = filter_eval_needed ? 16u : 32u;
+
+                    while (loaded_end < upper_bound_end) {
+                        if (pre_pruned == 0u && loaded_end >= bail_limit &&
+                            (upper_bound_end - loaded_end) > bail_limit) {
+                            rg_ok = false;
+                            break;
+                        }
+                        const size_t next_end = std::min<size_t>(upper_bound_end, loaded_end + batch_sz);
+                        std::vector<RowGroupInfo> batch_rgs(rgs.begin() + loaded_end,
+                                                            rgs.begin() + next_end);
+                        TcrDeviceBuffer d_batch_rids;
+                        uint64_t batch_cnt = 0ULL;
+                        if (!pruner_helpers::BuildRowIdsFromRowGroupsOnGpu(
+                                state, batch_rgs, d_batch_rids, batch_cnt)) {
+                            rg_ok = false;
+                            break;
+                        }
+                        if (filter_eval_needed && batch_cnt > 0ULL) {
+                            std::vector<StoreColSpec> active_fspecs;
+                            std::vector<size_t> active_fslots;
+                            for (size_t fi = 0u; fi < rg_fspecs.size(); ++fi) {
+                                if (fi < rg_fslot_used.size() && rg_fslot_used[fi] == 0u) continue;
+                                active_fspecs.push_back(rg_fspecs[fi]);
+                                active_fslots.push_back(fi);
+                            }
+                            std::vector<TcrDeviceColumn> fcols;
+                            if (!MaterializeSelectedStoreColsOnGpu(
+                                    state, src, active_fspecs, d_batch_rids.As<int32_t>(),
+                                    batch_cnt, resident_refs, fcols, &d_batch_rids)) {
+                                rg_ok = false;
+                                break;
+                            }
+                            TcrDeviceTable ftbl;
+                            ftbl.row_count = batch_cnt;
+                            ftbl.device_id = state.device_id;
+                            ftbl.bindings = rg_fbindings;
+                            ftbl.columns.resize(rg_fspecs.size());
+                            for (size_t fi = 0u; fi < rg_fspecs.size(); ++fi) {
+                                ftbl.columns[fi].logical_type = rg_fspecs[fi].logical_type;
+                                ftbl.columns[fi].dtype = rg_fspecs[fi].dtype;
+                                ftbl.columns[fi].row_count = batch_cnt;
+                                ftbl.columns[fi].device_id = state.device_id;
+                            }
+                            for (size_t ai = 0u; ai < active_fslots.size(); ++ai) {
+                                ftbl.columns[active_fslots[ai]] = std::move(fcols[ai]);
+                            }
+                            TcrDeviceColumn fpred;
+                            try {
+                                fpred = EvaluateConjunctionOnGpu(state, ftbl, rg_fpreds,
+                                                                 ExprLoweringSite::WHERE_FILTER);
+                            } catch (const OutOfRangeException &) {
+                                rg_ok = false;
+                                break;
+                            } catch (const ConversionException &) {
+                                rg_ok = false;
+                                break;
+                            }
+                            if (fpred.IsStoreRef()) EnsureFlatOnGpu(fpred, state.device_id);
+                            if (fpred.dtype != TQEX_TCR_BOOL) {
+                                fpred = CastColumnOnGpu(state, fpred, LogicalType::BOOLEAN);
+                            }
+                            TcrDeviceBuffer d_sub_pos(batch_cnt * sizeof(uint32_t), state.device_id);
+                            uint64_t sub_surv = 0ULL;
+                            CheckTcrStatus(
+                                papi.select_nonzero(
+                                    fpred.data.As<uint8_t>(),
+                                    fpred.has_nulls ? fpred.valid_bits.As<uint64_t>() : nullptr,
+                                    batch_cnt, d_sub_pos.As<uint32_t>(), &sub_surv,
+                                    state.device_id),
+                                "TopNZoneMap:batch_filter_select");
+                            state.RecordKernelLaunch(1ULL);
+                            if (sub_surv == 0ULL) {
+                                batch_cnt = 0ULL;
+                                d_batch_rids.Reset();
+                            } else if (sub_surv < batch_cnt) {
+                                TcrDeviceBuffer d_mapped(sub_surv * sizeof(uint32_t),
+                                                         state.device_id);
+                                TqexTcrColumnView sv, mv;
+                                std::memset(&sv, 0, sizeof(sv));
+                                sv.data = d_batch_rids.Data();
+                                sv.row_count = batch_cnt;
+                                sv.dtype = TQEX_TCR_U32;
+                                sv.storage_kind = TQEX_TCR_STORAGE_FLAT;
+                                std::memset(&mv, 0, sizeof(mv));
+                                mv.data = d_mapped.Data();
+                                mv.row_count = sub_surv;
+                                mv.dtype = TQEX_TCR_U32;
+                                mv.storage_kind = TQEX_TCR_STORAGE_FLAT;
+                                CheckTcrStatus(papi.gather(&sv, d_sub_pos.As<int32_t>(), sub_surv,
+                                                           0u, &mv, state.device_id),
+                                               "TopNZoneMap:batch_filter_map");
+                                state.RecordKernelLaunch(1ULL);
+                                d_batch_rids = std::move(d_mapped);
+                                batch_cnt = sub_surv;
+                            }
+                        }
+
+                        bool have_kth = false;
+                        bool kth_null = false;
+                        int64_t kth_val = 0LL;
+                        if (batch_cnt > 0ULL) {
+                            TcrDeviceBuffer cand_rids;
+                            uint64_t cand_cnt = 0ULL;
+                            if (carry_cnt == 0ULL) {
+                                cand_rids = std::move(d_batch_rids);
+                                cand_cnt = batch_cnt;
+                            } else {
+                                cand_cnt = carry_cnt + batch_cnt;
+                                cand_rids.Allocate(cand_cnt * sizeof(uint32_t), state.device_id);
+                                std::vector<uint32_t> h_carry(static_cast<size_t>(carry_cnt));
+                                carry_rids.CopyToHost(&h_carry[0], carry_cnt * sizeof(uint32_t));
+                                CheckTcrStatus(
+                                    papi.memcpy_h2d(cand_rids.Data(), &h_carry[0],
+                                                    carry_cnt * sizeof(uint32_t), state.device_id),
+                                    "TopNZoneMap:copy_carry");
+                                TcrDeviceBuffer d_seq =
+                                    MakeArangeI32OnGpu(0LL, batch_cnt, state.device_id);
+                                TqexTcrColumnView sv, dv;
+                                std::memset(&sv, 0, sizeof(sv));
+                                sv.data = d_batch_rids.Data();
+                                sv.row_count = batch_cnt;
+                                sv.dtype = TQEX_TCR_U32;
+                                sv.storage_kind = TQEX_TCR_STORAGE_FLAT;
+                                std::memset(&dv, 0, sizeof(dv));
+                                dv.data = cand_rids.As<uint32_t>() + carry_cnt;
+                                dv.row_count = batch_cnt;
+                                dv.dtype = TQEX_TCR_U32;
+                                dv.storage_kind = TQEX_TCR_STORAGE_FLAT;
+                                CheckTcrStatus(papi.gather(&sv, d_seq.As<int32_t>(), batch_cnt, 0u,
+                                                           &dv, state.device_id),
+                                               "TopNZoneMap:append_batch_rids");
+                                state.RecordKernelLaunch(2ULL);
+                            }
+                            TcrDeviceBuffer next_carry;
+                            uint64_t next_cnt = 0ULL;
+                            try {
+                                if (!run_topk_on_rids(cand_rids, cand_cnt, next_carry, next_cnt,
+                                                      have_kth, kth_null, kth_val)) {
+                                    rg_ok = false;
+                                    break;
+                                }
+                            } catch (const OutOfRangeException &) {
+                                rg_ok = false;
+                                break;
+                            } catch (const ConversionException &) {
+                                rg_ok = false;
+                                break;
+                            }
+                            carry_rids = std::move(next_carry);
+                            carry_cnt = next_cnt;
+                        }
+
+                        loaded_end = next_end;
+                        batch_sz = std::min<size_t>(batch_sz * 2u, 16u);
+                        if (have_kth) {
+                            while (upper_bound_end > loaded_end &&
+                                   RowGroupPruner::CanTerminateTopKBeforeRowGroup(
+                                       carry_cnt, target_window, kth_null, kth_val,
+                                       rgs[upper_bound_end - 1u], ord0_desc, ord0_nulls_first)) {
+                                --upper_bound_end;
+                            }
+                        }
+                    }
+
+                    if (rg_ok) {
+                        const size_t total_pruned = pre_pruned + (rgs.size() - loaded_end);
+                        if (total_pruned > 0u) {
+                            AddStorageRgPruned(static_cast<int64_t>(total_pruned));
+                        }
+                        if (src.tz) {
+                            SetStorageBackend("tzdb");
+                            SetStorageIoTransport(IoTransportKindToName(src.tz->transport_kind()));
+                        }
+                        state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
+                        if (carry_cnt <= offset_m) {
+                            out_table = MakeEmptyTableFromSchema(
+                                topn_node.output_types, topn_node.output_bindings, state.device_id);
+                            return true;
+                        }
+                        const uint64_t final_cnt =
+                            std::min<uint64_t>(limit_k, carry_cnt - offset_m);
+                        TcrDeviceBuffer d_sliced;
+                        const TcrDeviceBuffer *final_buf = &carry_rids;
+                        if (offset_m > 0ULL) {
+                            d_sliced.Allocate(final_cnt * sizeof(uint32_t), state.device_id);
+                            TcrDeviceBuffer d_seq = MakeArangeI32OnGpu(
+                                static_cast<int64_t>(offset_m), final_cnt, state.device_id);
+                            TqexTcrColumnView sv, dv;
+                            std::memset(&sv, 0, sizeof(sv));
+                            sv.data = carry_rids.Data();
+                            sv.row_count = carry_cnt;
+                            sv.dtype = TQEX_TCR_U32;
+                            sv.storage_kind = TQEX_TCR_STORAGE_FLAT;
+                            std::memset(&dv, 0, sizeof(dv));
+                            dv.data = d_sliced.Data();
+                            dv.row_count = final_cnt;
+                            dv.dtype = TQEX_TCR_U32;
+                            dv.storage_kind = TQEX_TCR_STORAGE_FLAT;
+                            CheckTcrStatus(papi.gather(&sv, d_seq.As<int32_t>(), final_cnt, 0u, &dv,
+                                                       state.device_id),
+                                           "TopNZoneMap:slice_offset_rids");
+                            state.RecordKernelLaunch(2ULL);
+                            final_buf = &d_sliced;
+                        }
+                        if (materialize_winning_rows(final_buf->As<int32_t>(), final_buf, final_cnt,
+                                                     "TryExecuteTopNOverStoreScan:rg_topk_d2h",
+                                                     out_table)) {
+                            return true;
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+    }
 
     bool ord_has_varchar = false;
     bool ord_cold_exceeds_budget = false;
@@ -19517,7 +19923,6 @@ bool TryExecuteTopNOverStoreScan(TcrExecRuntimeState &state, const TcrExecNode &
          bounded_hot_topk);
 
     // Step 1: Evaluate filter predicates on ONLY filter columns.
-    std::unordered_map<uint32_t, TcrDeviceColumn> resident_refs;
     bool has_sel = false;
     TcrDeviceBuffer d_surv_ids;
     uint64_t surviving = src.total_rows;
@@ -19613,26 +20018,9 @@ bool TryExecuteTopNOverStoreScan(TcrExecRuntimeState &state, const TcrExecNode &
                             topn_node.output_types, topn_node.output_bindings, state.device_id);
                         return true;
                     }
-                    // Host-direct wide point fetch for tiny Top-N over `.tzdb`: avoids hundreds of
-                    // per-column GPU H2D uploads followed immediately by D2H downloads at root.
-                    if (TryMaterializeTinyTzdbRowsToHostTable(
-                            state, src, final_specs, topn_node.output_types,
-                            topn_node.output_bindings, d_topn_rids.Data(), out_count,
-                            "TryExecuteTopNOverStoreScan:host_direct_rids_d2h", out_table)) {
-                        return true;
-                    }
-                    std::vector<TcrDeviceColumn> final_cols;
-                    if (!MaterializeSelectedStoreColsOnGpu(
-                            state, src, final_specs, d_topn_rids.As<int32_t>(), out_count,
-                            resident_refs, final_cols, &d_topn_rids)) {
-                        return false;
-                    }
-                    out_table = TcrDeviceTable();
-                    out_table.row_count = out_count;
-                    out_table.device_id = state.device_id;
-                    out_table.bindings = topn_node.output_bindings;
-                    out_table.columns = std::move(final_cols);
-                    return true;
+                    return materialize_winning_rows(
+                        d_topn_rids.As<int32_t>(), &d_topn_rids, out_count,
+                        "TryExecuteTopNOverStoreScan:host_direct_rids_d2h", out_table);
                 }
             }
         }
@@ -19835,27 +20223,12 @@ bool TryExecuteTopNOverStoreScan(TcrExecRuntimeState &state, const TcrExecNode &
         final_rid_ptr = d_final_rids.As<int32_t>();
     }
 
-    // Step 4: Decode/fetch ALL output payload columns ONLY for the `out_count` winning rows!
+    // Step 4: Decode/fetch ALL output payload columns (and evaluate late `mid_projs` if any)
+    // ONLY for the `out_count` winning rows!
     const TcrDeviceBuffer *final_rid_buf =
         (has_sel && !use_zero_copy_masked_sort && out_count > 0ULL) ? &d_final_rids : &d_topn_pos;
-    if (TryMaterializeTinyTzdbRowsToHostTable(
-            state, src, final_specs, topn_node.output_types, topn_node.output_bindings,
-            final_rid_ptr, out_count, "TryExecuteTopNOverStoreScan:host_direct_rids2_d2h",
-            out_table)) {
-        return true;
-    }
-    std::vector<TcrDeviceColumn> final_cols;
-    if (!MaterializeSelectedStoreColsOnGpu(state, src, final_specs, final_rid_ptr, out_count,
-                                           resident_refs, final_cols, final_rid_buf)) {
-        return false;
-    }
-
-    out_table = TcrDeviceTable();
-    out_table.row_count = out_count;
-    out_table.device_id = state.device_id;
-    out_table.bindings = topn_node.output_bindings;
-    out_table.columns = std::move(final_cols);
-    return true;
+    return materialize_winning_rows(final_rid_ptr, final_rid_buf, out_count,
+                                    "TryExecuteTopNOverStoreScan:host_direct_rids2_d2h", out_table);
 }
 #endif // TQEX_PACKED_VARCHAR_130
 
@@ -20578,11 +20951,94 @@ TcrDeviceTable ExecuteSortOrTopNNode(TcrExecRuntimeState &state, const TcrExecNo
     return ExecuteSortOrTopNOnTable(state, node, std::move(input));
 }
 
+// Fuses `LIMIT [OFFSET] -> [0..4 non-throwing PROJECTION] -> ORDER_BY` into `TOP_N`,
+// unlocking bounded Top-K (including RG ZoneMap Top-K + late payload materialization)
+// instead of full-table sorting!
+static bool TryExecuteLimitOverOrderBy(TcrExecRuntimeState &state, const TcrExecNode &limit_node,
+                                       TcrDeviceTable &out_table) {
+    if (limit_node.kind != TcrExecNodeKind::LIMIT || !limit_node.has_limit ||
+        limit_node.limit_val < 0LL ||
+        (limit_node.has_offset && limit_node.offset_val < 0LL) ||
+        limit_node.children.size() != 1u || !limit_node.children[0]) {
+        return false;
+    }
+    if (!state.forced_variant.empty() && state.forced_variant != "sort.v2_topn_gpu") {
+        return false;
+    }
+    std::vector<const TcrExecNode *> proj_chain;
+    const TcrExecNode *cur = limit_node.children[0].get();
+    while (cur != nullptr && cur->kind == TcrExecNodeKind::PROJECTION && proj_chain.size() < 4u) {
+        if (cur->children.size() != 1u || !cur->children[0] ||
+            cur->expressions.size() != cur->output_bindings.size()) {
+            return false;
+        }
+        for (size_t i = 0u; i < cur->expressions.size(); ++i) {
+            if (!cur->expressions[i]) {
+                return false;
+            }
+            CheckNonBinaryCollationOrThrow(*cur->expressions[i]);
+            if (!pruner_helpers::IsNonThrowingPayloadExpr(*cur->expressions[i])) {
+                return false;
+            }
+        }
+        proj_chain.push_back(cur);
+        cur = cur->children[0].get();
+    }
+    if (cur == nullptr || cur->kind != TcrExecNodeKind::ORDER_BY || cur->orders.empty() ||
+        cur->children.size() != 1u || !cur->children[0]) {
+        return false;
+    }
+
+    TcrExecNode synth_topn;
+    synth_topn.kind = TcrExecNodeKind::TOP_N;
+    synth_topn.original_type = LogicalOperatorType::LOGICAL_TOP_N;
+    synth_topn.output_bindings = cur->output_bindings;
+    synth_topn.output_types = cur->output_types;
+    synth_topn.projection_map = cur->projection_map;
+    synth_topn.children = cur->children;
+    synth_topn.has_limit = true;
+    synth_topn.limit_val = limit_node.limit_val;
+    synth_topn.has_offset = limit_node.has_offset;
+    synth_topn.offset_val = limit_node.has_offset ? limit_node.offset_val : 0LL;
+    synth_topn.orders.reserve(cur->orders.size());
+    for (size_t i = 0u; i < cur->orders.size(); ++i) {
+        if (!cur->orders[i].expression) {
+            return false;
+        }
+        TcrExecOrderSpec os;
+        os.type = cur->orders[i].type;
+        os.null_order = cur->orders[i].null_order;
+        os.expression = cur->orders[i].expression->Copy();
+        synth_topn.orders.push_back(std::move(os));
+    }
+
+    TcrDeviceTable stage = ExecuteSortOrTopNNode(state, synth_topn);
+    for (size_t p = proj_chain.size(); p > 0u; --p) {
+        if (stage.row_count == 0ULL) {
+            stage = MakeEmptyTableFromSchema(proj_chain[p - 1u]->output_types,
+                                             proj_chain[p - 1u]->output_bindings, state.device_id);
+        } else {
+            EnsureHostTableUploadedToGpu(state, stage);
+            stage = ExecuteProjectionNodeWithInput(state, *proj_chain[p - 1u], std::move(stage));
+        }
+    }
+    stage.bindings = limit_node.output_bindings;
+    out_table = std::move(stage);
+    return true;
+}
+
 TcrDeviceTable ExecuteLimitNode(TcrExecRuntimeState &state, const TcrExecNode &node) {
     {
         TcrDeviceTable fused_out;
-        if (TryExecuteLimitOverAggregate(state, node, fused_out)) {
+        if (TryExecuteLimitOverOrderBy(state, node, fused_out)) {
             return fused_out;
+        }
+        try {
+            if (TryExecuteLimitOverAggregate(state, node, fused_out)) {
+                return fused_out;
+            }
+        } catch (const TcrFlatVarcharOverflowException &) {
+            // Fall through cleanly to chunked aggregate execution followed by LIMIT slice.
         }
         if (TryExecuteEarlyStopScanLimit(state, node, fused_out)) {
             return fused_out;

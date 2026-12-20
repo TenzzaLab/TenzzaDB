@@ -161,12 +161,14 @@ struct ApiLoaderState {
     StringExprEngineApiTable table;
     TqexStringRegexpReplaceV1Fn string_regexp_replace;
     TqexStringFusedChainV1Fn string_fused_chain;
+    TqexStringEvalPredBitmaskV1Fn string_eval_pred_bitmask;
 
     ApiLoaderState()
         : initialized(false),
           handle(nullptr),
           string_regexp_replace(nullptr),
-          string_fused_chain(nullptr) {}
+          string_fused_chain(nullptr),
+          string_eval_pred_bitmask(nullptr) {}
 };
 
 ApiLoaderState &GetApiLoaderState() {
@@ -248,6 +250,7 @@ void LoadApiLocked(ApiLoaderState &state) {
     state.table = StringExprEngineApiTable();
     state.string_regexp_replace = nullptr;
     state.string_fused_chain = nullptr;
+    state.string_eval_pred_bitmask = nullptr;
     state.initialized = true;
 
 #if !defined(_WIN32)
@@ -308,6 +311,8 @@ void LoadApiLocked(ApiLoaderState &state) {
         ResolveSym<TqexStringRegexpReplaceV1Fn>(loaded, "tqex_string_regexp_replace_v1");
     state.string_fused_chain =
         ResolveSym<TqexStringFusedChainV1Fn>(loaded, "tqex_string_fused_chain_v1");
+    state.string_eval_pred_bitmask =
+        ResolveSym<TqexStringEvalPredBitmaskV1Fn>(loaded, "tqex_string_eval_pred_bitmask_v1");
 
     if (state.table.string_abi_version_fn != nullptr) {
         state.table.string_abi_version = state.table.string_abi_version_fn();
@@ -436,6 +441,15 @@ TqexStringFusedChainV1Fn GetStringFusedChainV1Fn() {
         LoadApiLocked(state);
     }
     return state.string_fused_chain;
+}
+
+TqexStringEvalPredBitmaskV1Fn GetStringEvalPredBitmaskV1Fn() {
+    ApiLoaderState &state = GetApiLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.initialized) {
+        LoadApiLocked(state);
+    }
+    return state.string_eval_pred_bitmask;
 }
 
 void ReloadStringExprEngineApiForTesting() {

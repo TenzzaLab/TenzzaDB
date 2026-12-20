@@ -281,6 +281,21 @@ int32_t tqex_tcr_fill_spans_u32_v1(const uint32_t *h_starts, const uint32_t *h_o
                                    const uint32_t *h_lens, uint32_t num_spans, uint64_t total_rows,
                                    uint32_t *d_out, int32_t device_id);
 
+/* Single-pass portable packing of a FLAT BOOL/U8 buffer (`d_bool_data` + optional
+ * `d_valid_bits_or_null`) into an LSB-first uint64_t truth bitmask `d_dst_bits`
+ * (bit r = 1 iff row r is valid and `d_bool_data[r] != 0`).
+ * - If `d_in_mask_or_null` is non-NULL, writes `d_dst_bits[w] = d_in_mask_or_null[w] & packed_w`.
+ * - Else if `intersect_in_place` is non-zero, updates `d_dst_bits[w] &= packed_w` in place.
+ * - Else writes `d_dst_bits[w] = packed_w` directly (no prior memset required).
+ * Trailing bits >= `row_count` are guaranteed zero. */
+int32_t tqex_tcr_pack_bool_to_bitmask_v1(const uint8_t *d_bool_data,
+                                         const uint64_t *d_valid_bits_or_null,
+                                         const uint64_t *d_in_mask_or_null,
+                                         uint64_t row_count,
+                                         uint64_t *d_dst_bits,
+                                         uint8_t intersect_in_place,
+                                         int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif

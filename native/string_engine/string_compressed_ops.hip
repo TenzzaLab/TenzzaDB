@@ -1228,39 +1228,59 @@ __device__ __forceinline__ uint32_t FsstEvalStrpos(
     const uint8_t *seg_bytes, uint32_t coff, uint32_t clen, const uint64_t *s_sym,
     const uint8_t *s_slen, const uint8_t *s_utf8, const CompiledPatternDev &cp,
     const uint64_t *s_cm) {
+    (void)s_utf8;
     const uint32_t L = cp.seg_lengths[0];
     if (L == 0u) return 1u;
     if (clen == 0u) return 0u;
     const uint8_t *p = seg_bytes + coff;
-    FsstCursor cur{};
-    if (!FsstFindEarliestSeg(cur, p, clen, s_sym, s_slen, cp, 0u, s_cm)) return 0u;
-    const uint32_t match_start = cur.byte_pos - L;
-    if (match_start == 0u) return 1u;
-    uint32_t cp_cnt = 0u, bpos = 0u;
-    for (uint32_t i = 0u; i < clen && bpos < match_start;) {
-        const uint8_t c = p[i];
-        if (c == 255u) {
-            if (i + 1u < clen) {
-                if ((p[i + 1u] & 0xC0u) != 0x80u) ++cp_cnt;
-                ++bpos;
-            }
-            i += 2u;
-        } else {
-            const uint32_t sl = static_cast<uint32_t>(s_slen[c]);
-            if (bpos + sl <= match_start) {
-                cp_cnt += static_cast<uint32_t>(s_utf8[c]);
-                bpos += sl;
-            } else {
-                uint64_t w = s_sym[c];
-                for (uint32_t k = 0u; k < sl && bpos < match_start; ++k, w >>= 8u) {
-                    if ((static_cast<uint8_t>(w & 0xFFu) & 0xC0u) != 0x80u) ++cp_cnt;
-                    ++bpos;
-                }
-            }
-            ++i;
+    const uint32_t off = cp.seg_offsets[0];
+    const uint8_t *seg_pat = cp.d_pat + off;
+    auto count_needle_cp = [&]() -> uint32_t {
+        uint32_t ncp = 0u;
+        for (uint32_t j = 0u; j < L; ++j) {
+            if ((seg_pat[j] & 0xC0u) != 0x80u) ++ncp;
         }
+        return ncp;
+    };
+    FsstCursor cur{};
+    if (cp.use_shift_and && s_cm) {
+        const uint32_t bbase = static_cast<uint32_t>(cp.seg_bit_base[0]);
+        const uint64_t accept = 1ULL << (L - 1u);
+        uint64_t state = 0ULL;
+        uint32_t cp_total = 0u;
+        uint8_t b = 0u;
+        while (cur.NextByte(p, clen, s_sym, s_slen, b)) {
+            cp_total += static_cast<uint32_t>((b & 0xC0u) != 0x80u);
+            state = ((state << 1u) | 1ULL) & (s_cm[b] >> bbase);
+            if (state & accept) return 1u + (cp_total - count_needle_cp());
+        }
+        return 0u;
     }
-    return 1u + cp_cnt;
+    if (!cp.has_wildcard && cp.d_kmp_pi) {
+        const uint32_t *pi = cp.d_kmp_pi + cp.seg_pi_base[0];
+        uint32_t q = 0u, cp_total = 0u;
+        uint8_t b = 0u;
+        while (cur.NextByte(p, clen, s_sym, s_slen, b)) {
+            cp_total += static_cast<uint32_t>((b & 0xC0u) != 0x80u);
+            const uint8_t mb = cp.case_insensitive ? AsciiToLower(b) : b;
+            while (q > 0u && seg_pat[q] != mb) q = pi[q - 1u];
+            if (seg_pat[q] == mb) ++q;
+            if (q == L) return 1u + (cp_total - count_needle_cp());
+        }
+        return 0u;
+    }
+    const uint8_t *seg_wm = cp.d_wmask ? (cp.d_wmask + off) : nullptr;
+    uint32_t cp_start = 0u;
+    while (true) {
+        FsstCursor probe = cur;
+        if (FsstMatchExact(probe, p, clen, s_sym, s_slen, seg_pat, seg_wm, L,
+                           cp.case_insensitive)) {
+            return 1u + cp_start;
+        }
+        uint8_t dummy = 0u;
+        if (!cur.NextByte(p, clen, s_sym, s_slen, dummy)) return 0u;
+        cp_start += static_cast<uint32_t>((dummy & 0xC0u) != 0x80u);
+    }
 }
 
 __device__ __forceinline__ void FsstFindTrimSlice(
@@ -6520,6 +6540,8 @@ int32_t EvalLocalDictSliceGroupAgg(const GpuVarcharNativeCompCol &col,
     return TQEX_STRING_OK;
 }
 
+#include "string_engine/string_mask_pred.hpp"
+
 } // namespace
 } // namespace tqex_string_s1
 
@@ -6722,6 +6744,14 @@ int32_t tqex_string_s1_local_dict_slice_group_agg_v1(
     return EvalLocalDictSliceGroupAgg(col, elig, spec, sp_desc, has_pred, hp, h_out_num_groups,
                                       out_key_col, d_out_counts_u64, d_out_sum_len_u64_or_null,
                                       out_min_col_or_null, out_max_col_or_null, device_id);
+}
+
+int32_t tqex_string_eval_pred_bitmask_v1(const TqexTcrColumnView *str_col,
+                                         const TqexStringOpDesc *ops, uint32_t num_ops,
+                                         const uint64_t *d_in_mask_or_null, uint64_t *d_out_mask,
+                                         uint8_t intersect, int32_t device_id) {
+    return tqex_string_s1::DispatchStringEvalPredBitmask(
+        str_col, ops, num_ops, d_in_mask_or_null, d_out_mask, intersect, device_id);
 }
 
 } // extern "C"

@@ -49,6 +49,28 @@ __global__ void GatherFixedByRowIdsKernel(GaggDeviceCol src, const uint32_t *row
     }
 }
 
+__global__ void DecodeInlineKeyColKernel(GaggDeviceCol src, InlineKeyPackPlan kp, uint32_t kidx,
+                                         const uint64_t *d_k0, const uint64_t *d_k1_or_null,
+                                         uint64_t out_count, void *dst_data, uint64_t *dst_valid,
+                                         uint32_t *d_any_null) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
+         block_row < out_count; block_row += block_stride) {
+        const uint64_t i = block_row + tid;
+        uint8_t vf = 0u;
+        if (i < out_count) {
+            const uint64_t key0 = d_k0[i];
+            const uint64_t key1 = d_k1_or_null ? d_k1_or_null[i] : 0ULL;
+            vf = DecodeInlineKeyColValue(src, kp, kidx, key0, key1, dst_data,
+                                         static_cast<uint32_t>(i));
+        }
+        PackBlockValidBits(s_valid, vf, block_row, out_count, dst_valid, d_any_null);
+    }
+}
+
 __global__ void GatherVarcharMetaKernel(GaggDeviceCol src, const uint32_t *row_ids,
                                         uint64_t out_count, uint32_t *d_lens, uint32_t *dst_lengths,
                                         uint64_t *dst_valid, uint32_t *d_any_null,
@@ -4024,7 +4046,8 @@ int32_t RunA3CompressedPreAgg(const GaggResolvedContext &ctx, const TqexGroupAgg
                                   /*use_smem_replicated=*/false);
 }
 
-int32_t SelectAutoVariant(const GaggResolvedContext &ctx, const TqexGroupAggPlanDesc *plan) {
+int32_t SelectAutoVariant(const GaggResolvedContext &ctx, const TqexGroupAggPlanDesc *plan,
+                          int32_t device_id) {
     if (plan->num_keys == 0u) return TQEX_GAGG_VARIANT_A0_TREE_RLE;
     if (plan->has_limit != 0u) {
         if (plan->order_by_agg_idx != UINT32_MAX) return TQEX_GAGG_VARIANT_A7_BLOOM_TOPK;
@@ -4058,6 +4081,16 @@ int32_t SelectAutoVariant(const GaggResolvedContext &ctx, const TqexGroupAggPlan
     }
     if (plan->ndv_hint > 0ULL && plan->ndv_hint <= 192ULL && !ctx.has_any_distinct) {
         return TQEX_GAGG_VARIANT_A2_SMEM_SPILL;
+    }
+    if (!ctx.has_any_distinct && plan->ndv_hint >= 4000000ULL &&
+        ctx.active_row_count >= 16000000ULL &&
+        (BuildInlineKeyPackPlan(ctx.keys).mode != 0u)) {
+        const auto &prof = tqex_hw::GetGpuDeviceProfile(device_id);
+        const uint64_t est_ndv = std::min<uint64_t>(plan->ndv_hint, ctx.active_row_count);
+        const uint64_t est_ht_cap = NextPow2(std::max<uint64_t>(64ULL, est_ndv * 2ULL));
+        if (EstimateSingleTableGroupByBytes(ctx, est_ht_cap) > prof.L2PartitionTargetBytes() * 4ULL) {
+            return TQEX_GAGG_VARIANT_A5_RADIX_PARTITIONED;
+        }
     }
     return TQEX_GAGG_VARIANT_A4_GLOBAL_HASH;
 }
@@ -4291,7 +4324,8 @@ int32_t MaterializeFinalOutputs(hipStream_t stream, uint8_t *h_meta,
                                 const uint32_t *d_rep_rows, const AggSoaSet &soa,
                                 const uint32_t *d_selected_gids_or_null, bool use_welford_soa,
                                 TqexGroupAggResultDesc *result, ScratchBudgetTracker &tracker,
-                                const uint32_t *d_extra_overflow_or_null) {
+                                const uint32_t *d_extra_overflow_or_null,
+                                const InlineKeyMaterializeView *inline_keys_or_null) {
     if (out_groups > result->capacity_groups) {
         result->out_num_groups = out_groups;
         return TQEX_GAGG_ERR_BUFFER_TOO_SMALL;
@@ -4350,6 +4384,19 @@ int32_t MaterializeFinalOutputs(hipStream_t stream, uint8_t *h_meta,
                 continue;
             }
             if (!kdst->data) return TQEX_GAGG_ERR_INVALID_ARG;
+            const bool can_decode_inline =
+                (inline_keys_or_null != nullptr && inline_keys_or_null->d_k0 != nullptr &&
+                 (inline_keys_or_null->plan.mode == 1u ||
+                  (inline_keys_or_null->plan.mode == 2u && inline_keys_or_null->d_k1 != nullptr)));
+            if (can_decode_inline) {
+                DecodeInlineKeyColKernel<<<grid, kBlockThreads, 0, stream>>>(
+                    ksrc, inline_keys_or_null->plan, k, inline_keys_or_null->d_k0,
+                    inline_keys_or_null->d_k1, out_groups, kdst->data, kdst->valid_bits,
+                    &d_flags[k * 2u]);
+                if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                any_batched_flag = true;
+                continue;
+            }
             auto launch_key = [&](auto tag) {
                 using T = decltype(tag);
                 GatherFixedByRowIdsKernel<T><<<grid, kBlockThreads, 0, stream>>>(
@@ -4473,7 +4520,7 @@ int32_t DispatchResolvedVariant(const GaggResolvedContext &ctx, const TqexGroupA
                                 ScratchBudgetTracker &tracker) {
     int32_t variant = plan->variant_hint;
     if (variant == TQEX_GAGG_VARIANT_AUTO) {
-        variant = SelectAutoVariant(ctx, plan);
+        variant = SelectAutoVariant(ctx, plan, device_id);
     }
     if (variant == TQEX_GAGG_VARIANT_A0_TREE_RLE && plan->num_keys != 0u) {
         return TQEX_GAGG_ERR_INVALID_ARG;

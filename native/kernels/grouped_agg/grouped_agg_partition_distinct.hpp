@@ -1,142 +1,128 @@
 // SPDX-License-Identifier: Apache-2.0
-// Exact cardinalities with a bounded table, including more than 16 bits of group ID.
+// Partitioned COUNT(DISTINCT) entrypoint + Tier 2/3 portable block-prefix compaction and
+// block-reduced sorted distinct counting helpers.
 #pragma once
-#include "kernels/grouped_agg/grouped_agg_internal.hpp"
+
+#include "kernels/grouped_agg/grouped_agg_distinct_fast.hpp"
 #include "runtime/tcr_workspace_policy.hpp"
 
 namespace tqex_gagg {
 namespace {
 
-// Publish one complete slot with CAS. For wide values the low word identifies
-// an immutable source row. No thread waits for another thread to write a value.
-// Equality always checks both the group and the canonical value.
-template <bool PackValue>
-__global__ void DistinctPartitionKernel(GaggDeviceCol col, const uint64_t *global_filter,
-                                        const uint64_t *local_filter, const uint32_t *row_ids,
-                                        const uint32_t *gids, uint64_t n, uint32_t groups,
-                                        uint64_t *entries, uint32_t mask, uint32_t part_mask,
-                                        uint32_t part, uint64_t *counts, uint32_t *overflow) {
-    const uint64_t step = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n; i += step) {
-        const uint32_t gid = gids ? gids[i] : 0u;
-        if (gid >= groups) continue;
-        const uint32_t row = row_ids ? row_ids[i] : static_cast<uint32_t>(i);
-        if (!RowPassesFilter(global_filter, local_filter, row) || !ColRowValidFixed(col, row)) continue;
-        const uint64_t val = EncodeTotalOrderKey64Fixed(col, row);
-        const uint64_t prefix = static_cast<uint64_t>(gid) << 32u;
-        const uint64_t slot = prefix | (PackValue ? static_cast<uint32_t>(val) : row);
-        const uint64_t h = PackValue ? SplitMix64(slot) : CombineHash64(SplitMix64(gid), val);
-        if ((static_cast<uint32_t>(h >> 32u) & part_mask) != part) continue;
-
-        // Probe four slots in one cache sector, then take a triangular step
-        // over the power-of-two number of sectors. Equal keys follow the same path.
-        const uint32_t start = static_cast<uint32_t>(h);
-        uint32_t bucket = (start & mask) & ~3u;
-        bool matched = false;
-        for (uint32_t b = 1u; b <= 32u && !matched; ++b) {
-#pragma unroll
-            for (uint32_t j = 0u; j < 4u; ++j) {
-                uint64_t *pos = entries + (bucket | ((start + j) & 3u));
-                uint64_t cur = AtomicLoadU64(pos);
-                if (cur == kEmptyEntryU64) {
-                    cur = AtomicCasU64(pos, kEmptyEntryU64, slot);
-                    if (cur == kEmptyEntryU64) {
-                        AtomicAddU64(counts + gid, 1ULL);
-                        matched = true;
-                        break;
-                    }
-                }
-                if (PackValue ? cur == slot :
-                    (static_cast<uint32_t>(cur >> 32u) == gid &&
-                     EncodeTotalOrderKey64Fixed(col, static_cast<uint32_t>(cur)) == val)) {
-                    matched = true;
-                    break;
-                }
-            }
-            bucket = (bucket + b * 4u) & mask;
-        }
-        if (!matched) {
-            atomicOr(overflow, 1u);
-            return;
-        }
-    }
-}
-
-// Counts enter zeroed. A failed attempt leaves no partial result for a retry or
-// for the unchanged sort-dedup path. The allocation never exceeds one pool slab.
 inline int32_t TryPartitionedDistinct(hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &ad,
                                       const uint64_t *global, const uint32_t *rows,
                                       const uint32_t *gids, uint64_t n, uint64_t groups,
                                       uint64_t *counts, ScratchBudgetTracker &tracker, bool &done) {
-    done = false;
-    const auto &col = ad.val_col;
-    if (ad.distinct_tier_hint != TQEX_GAGG_DISTINCT_AUTO || groups <= 1u ||
-        groups > kInvalidGroupId || n >= kInvalidGroupId || n < 65536u ||
-        ad.val_transform != TQEX_GAGG_VAL_IDENTITY || col.val_transform != TQEX_GAGG_VAL_IDENTITY ||
-        !col.data || col.is_flex_varchar || !IsFixed64EncodableDType(col.dtype)) return TQEX_GAGG_OK;
+    return TryRunFastPartitionedDistinct(stream, h_meta, ad, global, rows, gids, n, groups, counts,
+                                         tracker, done);
+}
 
-    const auto limits = tqex_workspace::DeviceLimits(CachedDeviceTotalVramBytes(), 0u, 0u);
-    const uint64_t wanted = (n * 4u + 2u) / 3u;
-    // Keep the workspace bounded by the caller and current hardware. A hash
-    // partition can be recomputed, so it should not evict a resident column.
-    uint64_t budget = std::min(limits.block, limits.cache / 2u);
-    if (tracker.budget_bytes) {
-        const uint64_t left = tqex_workspace::Available(tracker.budget_bytes, tracker.current_bytes);
-        budget = std::min(budget, tqex_workspace::Available(left, kScratchAlign));
-    }
-    if (NextPow2(wanted) * sizeof(uint64_t) >= (64ULL << 20)) {
-        tqex_gpu_store::TqexArenaPoolStats stats{};
-        tqex_arena_pool::ArenaPool().GetStats(&stats);
-        const auto active = std::max(1u, stats.active_fast_slots + stats.active_heavy_slots);
-        size_t free_bytes = 0, total = 0;
-        if (!HipFail(hipMemGetInfo(&free_bytes, &total))) {
-            const auto room = tqex_workspace::Available(free_bytes, limits.reserve);
-            if (room) budget = std::min<uint64_t>(budget, room / active);
-        }
-    }
-    const uint64_t cap = tqex_workspace::DistinctTableSlots(NextPow2(wanted), budget);
-    if (cap < 4096u || wanted > cap * 16u) return TQEX_GAGG_OK;
-
-    DeviceBuf table, status;
-    if (!table.Alloc(cap * sizeof(uint64_t), &tracker) || !status.Alloc(sizeof(uint32_t), &tracker))
-        return TQEX_GAGG_OK;
-
-    const uint32_t grid = std::min(kInsertMaxBlocks, GridBlocksFor(n));
-    const bool packed = CanPackDistinctValAsU32(col);
-    const uint64_t *filter = ad.has_filter ? ad.filter_bits : nullptr;
-    const uint32_t parts = static_cast<uint32_t>(NextPow2((wanted + cap - 1u) / cap));
-    StreamSyncGuard guard;
-    guard.Arm(stream);
-    for (uint32_t np = parts; np <= std::min(16u, 2u * parts); np *= 2u) {
-        if (HipFail(hipMemsetAsync(status.ptr, 0, sizeof(uint32_t), stream)))
-            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        for (uint32_t p = 0u; p < np; ++p) {
-            if (HipFail(hipMemsetAsync(table.ptr, 0xff, table.bytes, stream)))
-                return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-            if (packed) {
-                DistinctPartitionKernel<true><<<grid, kBlockThreads, 0, stream>>>(
-                    col, global, filter, rows, gids, n, static_cast<uint32_t>(groups), table.As<uint64_t>(),
-                    static_cast<uint32_t>(cap - 1u), np - 1u, p, counts, status.As<uint32_t>());
-            } else {
-                DistinctPartitionKernel<false><<<grid, kBlockThreads, 0, stream>>>(
-                    col, global, filter, rows, gids, n, static_cast<uint32_t>(groups), table.As<uint64_t>(),
-                    static_cast<uint32_t>(cap - 1u), np - 1u, p, counts, status.As<uint32_t>());
+__global__ void DistinctCompactValidKernel(GaggAggDesc ad, const uint64_t *global_filter,
+                                           const uint32_t *d_row_ids_or_null,
+                                           const uint32_t *d_row_gids_or_null, uint64_t num_rows,
+                                           uint32_t *d_out_rows, uint32_t *d_out_gids,
+                                           uint32_t *d_out_cnt) {
+    __shared__ uint32_t s_scan[kBlockThreads];
+    __shared__ uint32_t s_chunk[17];
+    __shared__ uint32_t s_base;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    const uint64_t *lfilt = ad.has_filter ? ad.filter_bits : nullptr;
+    for (uint64_t base = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; base < num_rows;
+         base += block_stride) {
+        const uint64_t i = base + tid;
+        uint32_t r = 0u;
+        uint32_t gid = kInvalidGroupId;
+        bool active = false;
+        if (i < num_rows) {
+            gid = d_row_gids_or_null ? d_row_gids_or_null[i] : 0u;
+            if (gid != kInvalidGroupId) {
+                r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
+                active = RowPassesFilter(global_filter, lfilt, r) && ColRowValid(ad.val_col, r);
             }
-            if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
-        if (HipFail(hipMemcpyAsync(h_meta, status.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost, stream)) ||
-            HipFail(hipStreamSynchronize(stream))) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        uint32_t failed = 0u;
-        std::memcpy(&failed, h_meta, sizeof(failed));
-        if (!failed) {
-            done = true;
-            guard.Disarm();
-            return TQEX_GAGG_OK;
+        const uint32_t pos =
+            BlockCompactAlloc256(active ? 1u : 0u, d_out_cnt, s_scan, s_chunk, s_base);
+        if (active) {
+            d_out_rows[pos] = r;
+            d_out_gids[pos] = gid;
         }
-        if (HipFail(hipMemsetAsync(counts, 0, groups * sizeof(uint64_t), stream)))
-            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
     }
-    return TQEX_GAGG_OK;
+}
+
+__global__ void DistinctCountSortedKernel(GaggDeviceCol col, const uint32_t *d_val_rows,
+                                          const uint32_t *d_val_gids, const uint32_t *d_sorted_idx,
+                                          uint64_t n, uint64_t num_groups, uint64_t *d_counts_out) {
+    __shared__ uint64_t s_cnt[kBlockThreads];
+    __shared__ uint32_t s_gid[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    const bool single_g = (num_groups == 1ULL);
+    const bool direct_smem = !single_g && (num_groups <= kBlockThreads);
+    s_cnt[tid] = 0ULL;
+    s_gid[tid] = kInvalidGroupId;
+    __syncthreads();
+
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(n, row_begin, row_end);
+    uint64_t local_single = 0ULL;
+    uint32_t prev_gid = kInvalidGroupId;
+    uint64_t prev_cnt = 0ULL;
+    auto flush_gid = [&](uint32_t g, uint64_t c) {
+        if (c == 0ULL) return;
+        if (direct_smem) {
+            AtomicAddU64(&s_cnt[g], c);
+        } else {
+            const uint32_t cs = (g ^ (g >> 8u)) & (kBlockThreads - 1u);
+            uint32_t cg = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cs]);
+            if (cg == kInvalidGroupId) {
+                const uint32_t pg = atomicCAS(&s_gid[cs], kInvalidGroupId, g);
+                cg = (pg == kInvalidGroupId) ? g : pg;
+            }
+            if (cg == g) AtomicAddU64(&s_cnt[cs], c);
+            else AtomicAddU64(&d_counts_out[g], c);
+        }
+    };
+
+    for (uint64_t i = row_begin + tid; i < row_end; i += kBlockThreads) {
+        const uint32_t cur_i = d_sorted_idx[i];
+        const uint32_t gid = single_g ? 0u : d_val_gids[cur_i];
+        bool is_new = (i == 0ULL);
+        if (!is_new) {
+            const uint32_t prev_i = d_sorted_idx[i - 1ULL];
+            if ((!single_g && d_val_gids[prev_i] != gid) ||
+                !SingleValuesEqual(col, d_val_rows[prev_i], d_val_rows[cur_i])) {
+                is_new = true;
+            }
+        }
+        if (is_new) {
+            if (single_g) {
+                ++local_single;
+            } else if (gid == prev_gid) {
+                ++prev_cnt;
+            } else {
+                flush_gid(prev_gid, prev_cnt);
+                prev_gid = gid;
+                prev_cnt = 1ULL;
+            }
+        }
+    }
+    if (single_g) s_cnt[tid] = local_single;
+    else flush_gid(prev_gid, prev_cnt);
+    __syncthreads();
+
+    if (single_g) {
+        for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+            if (tid < s) s_cnt[tid] += s_cnt[tid + s];
+            __syncthreads();
+        }
+        if (tid == 0u && s_cnt[0] != 0ULL) AtomicAddU64(&d_counts_out[0], s_cnt[0]);
+    } else if (direct_smem) {
+        if (tid < num_groups && s_cnt[tid] != 0ULL) AtomicAddU64(&d_counts_out[tid], s_cnt[tid]);
+    } else {
+        const uint32_t g = s_gid[tid];
+        if (g != kInvalidGroupId && s_cnt[tid] != 0ULL) AtomicAddU64(&d_counts_out[g], s_cnt[tid]);
+    }
 }
 
 } // namespace

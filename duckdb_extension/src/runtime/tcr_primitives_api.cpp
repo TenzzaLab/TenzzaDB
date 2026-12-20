@@ -164,6 +164,8 @@ void LoadPrimitivesApiLocked(TcrPrimitivesLoaderState &state) {
         ResolveSym<TqexTcrDeviceVramStatsFn>(loaded, "tqex_tcr_device_vram_stats_v1");
     state.table.fill_spans_u32 =
         ResolveSym<TqexTcrFillSpansU32Fn>(loaded, "tqex_tcr_fill_spans_u32_v1");
+    state.table.pack_bool_to_bitmask =
+        ResolveSym<TqexTcrPackBoolToBitmaskFn>(loaded, "tqex_tcr_pack_bool_to_bitmask_v1");
     state.table.acquire_base128 = ResolveSym<decltype(state.table.acquire_base128)>(
         loaded, "tqex_tcr_acquire_base128_v1");
     state.table.retire_base128 = ResolveSym<decltype(state.table.retire_base128)>(

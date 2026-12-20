@@ -1850,20 +1850,26 @@ TcrDeviceBuffer PackBoolColumnToBitmaskOnGpu(const TcrDeviceColumn &bool_col, in
         return out_bits;
     }
 
-    // Direct GPU bitmask packing via TQEX_TCR_EW_WHERE (WhereValidKernel):
-    //   out_bit[i] = (data[i] != 0) ? valid[i] : 0
-    // Eliminates the slow E3 bytecode VM (EvalVmFixedKernel) and avoids allocating
-    // a 1-byte/row temporary buffer whenever `bool_col.data` is uniquely owned.
-    out_bits.Memset(0, words * sizeof(uint64_t));
     if (bool_col.data.Empty()) {
+        out_bits.Memset(0, words * sizeof(uint64_t));
         return out_bits;
     }
 
+    const TcrPrimitivesApiTable &api = RequireTcrPrimitivesApi();
+    if (api.pack_bool_to_bitmask != nullptr) {
+        const uint64_t *vbits =
+            bool_col.has_nulls ? bool_col.valid_bits.As<uint64_t>() : nullptr;
+        CheckTcrStatus(api.pack_bool_to_bitmask(bool_col.data.As<uint8_t>(), vbits, nullptr, n,
+                                                out_bits.As<uint64_t>(), 0u, device_id),
+                       "PackBoolColumnToBitmaskOnGpu:pack_bool_to_bitmask");
+        return out_bits;
+    }
+
+    // Legacy fallback if native library lacks `tqex_tcr_pack_bool_to_bitmask_v1`.
+    out_bits.Memset(0, words * sizeof(uint64_t));
     TcrDeviceBuffer tmp_u8;
     void *scratch_data = nullptr;
     if (bool_col.data.IsUnique()) {
-        // WhereDataKernel writes `d[i] = (d[i] != 0) ? d[i] : d[i]`, a bit-exact identity
-        // on uniquely owned predicate buffers, avoiding a full-column temporary allocation.
         scratch_data = bool_col.data.Data();
     } else {
         tmp_u8.Allocate(n, device_id);
@@ -1882,7 +1888,7 @@ TcrDeviceBuffer PackBoolColumnToBitmaskOnGpu(const TcrDeviceColumn &bool_col, in
     TqexTcrColumnView rhs_v;
     std::memset(&rhs_v, 0, sizeof(rhs_v));
     rhs_v.data = bool_col.data.Data();
-    rhs_v.valid_bits = out_bits.As<uint64_t>(); // Pre-zeroed: false rows map to 0 bit.
+    rhs_v.valid_bits = out_bits.As<uint64_t>();
     rhs_v.row_count = n;
     rhs_v.dtype = TQEX_TCR_U8;
     rhs_v.storage_kind = TQEX_TCR_STORAGE_FLAT;
@@ -1897,7 +1903,6 @@ TcrDeviceBuffer PackBoolColumnToBitmaskOnGpu(const TcrDeviceColumn &bool_col, in
     dst_v.storage_kind = TQEX_TCR_STORAGE_FLAT;
     dst_v.has_nulls = 1u;
 
-    const TcrPrimitivesApiTable &api = RequireTcrPrimitivesApi();
     CheckTcrStatus(api.elementwise_where(TQEX_TCR_EW_WHERE, bool_col.data.As<uint8_t>(), &lhs_v,
                                          &rhs_v, 0LL, 0LL, &dst_v, device_id),
                    "PackBoolColumnToBitmaskOnGpu:WHERE");

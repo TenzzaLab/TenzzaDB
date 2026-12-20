@@ -9,6 +9,7 @@
 #include "include/tqex_tcr_primitives_c_api.h"
 #include "kernels/grouped_agg/grouped_agg_variance.hpp"
 #include "runtime/duckdb_semantics.hpp"
+#include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
 #include "src/tqex_gpu_column_store_internal.hpp"
@@ -826,7 +827,6 @@ inline bool CanUseFusedInlineMultiAgg(const GaggAggSet &aggs, bool &has_varchar_
         const GaggAggDesc &ad = aggs.aggs[a];
         if (ad.agg_op == TQEX_GAGG_OP_COUNT_DISTINCT) continue;
         any_non_distinct = true;
-        if (IsVarOrStdOp(ad.agg_op)) return false;
         if (ad.val_transform != TQEX_GAGG_VAL_IDENTITY && ad.val_xform_leaf_ok == 0u) {
             return false;
         }
@@ -841,6 +841,10 @@ inline bool CanUseFusedInlineMultiAgg(const GaggAggSet &aggs, bool &has_varchar_
         case TQEX_GAGG_OP_SUM_I128:
         case TQEX_GAGG_OP_SUM_F64:
         case TQEX_GAGG_OP_AVG:
+        case TQEX_GAGG_OP_VAR_SAMP:
+        case TQEX_GAGG_OP_VAR_POP:
+        case TQEX_GAGG_OP_STDDEV_SAMP:
+        case TQEX_GAGG_OP_STDDEV_POP:
             break;
         case TQEX_GAGG_OP_MIN:
         case TQEX_GAGG_OP_MAX:
@@ -2246,8 +2250,10 @@ __host__ __device__ inline int CompareSingleValuesNonNull(const GaggDeviceCol &c
     return (ka < kb) ? -1 : ((ka > kb) ? 1 : 0);
 }
 
-// Inline fixed-width 64-bit key eligibility & packing helpers (100% injective across all
-// non-null bit patterns, including signed/unsigned extremes, narrowed storage widths, -0.0, NaN).
+// Inline fixed-width / dictionary-code 64-bit & 128-bit key packing helpers.
+// 100% injective across all bit patterns (including signed/unsigned extremes, narrowed storage
+// widths, -0.0, NaN, nullable columns via explicit validity bits, COL_VARCHAR_DICT uint32_t global
+// dictionary codes, and 3-4 narrow fixed columns packed into 64 or 128 bits).
 __host__ __device__ inline bool CanPackDistinctValAsU32(const GaggDeviceCol &col) {
     if (col.is_flex_varchar != 0u || col.data == nullptr) return false;
     if (Is32BitOrNarrowerDType(col.dtype)) return true;
@@ -2262,36 +2268,197 @@ __host__ __device__ inline bool CanPackKeyAsU32(const GaggDeviceCol &col) {
     return col.has_nulls == 0u && CanPackDistinctValAsU32(col);
 }
 
-__host__ __device__ inline bool CanUseInlineFixed64Key(const GaggKeySet &keys,
-                                                       bool &is_pair32_out) {
+__host__ __device__ inline uint32_t InlineKeyColValBits(const GaggDeviceCol &col) {
+    if (col.is_flex_varchar == 2u) {
+        return (col.d_flex != nullptr && col.byte_count < 0xFFFFFFFFULL) ? 32u : 0u;
+    }
+    if (col.is_flex_varchar != 0u || col.data == nullptr || !IsFixed64EncodableDType(col.dtype)) {
+        return 0u;
+    }
+    if (col.dtype == TQEX_TCR_BOOL) return 1u;
+    if (col.dtype == TQEX_TCR_I8 || col.dtype == TQEX_TCR_U8) return 8u;
+    if (col.dtype == TQEX_TCR_I16 || col.dtype == TQEX_TCR_U16) return 16u;
+    if (col.dtype == TQEX_TCR_I32 || col.dtype == TQEX_TCR_U32 || col.dtype == TQEX_TCR_F32) {
+        return 32u;
+    }
+    if (col.dtype == TQEX_TCR_I64 || col.dtype == TQEX_TCR_U64) {
+        if (col.fixed_width == 1u) return 8u;
+        if (col.fixed_width == 2u) return 16u;
+        if (col.fixed_width == 4u) return 32u;
+        return 64u;
+    }
+    if (col.dtype == TQEX_TCR_F64) return 64u;
+    return 0u;
+}
+
+struct InlineKeyPackPlan {
+    uint8_t mode = 0u;      // 0 = unsupported, 1 = inline64, 2 = inline128
+    uint8_t num_keys = 0u;
+    uint8_t fast_kind = 0u; // 1 = 1x non-null fixed64, 2 = 2x non-null fixed<=32b, 3 = 2x non-null fixed64 (128b), 0 = general
+    uint8_t has_vdict = 0u;
+    uint8_t word_idx[TQEX_GROUPED_AGG_MAX_KEYS]{};
+    uint8_t val_shift[TQEX_GROUPED_AGG_MAX_KEYS]{};
+    uint8_t val_bits[TQEX_GROUPED_AGG_MAX_KEYS]{};
+    uint8_t valid_word[TQEX_GROUPED_AGG_MAX_KEYS]{};
+    uint8_t valid_bit[TQEX_GROUPED_AGG_MAX_KEYS]{};
+};
+
+struct InlineKeyMaterializeView {
+    InlineKeyPackPlan plan{};
+    const uint64_t *d_k0 = nullptr;
+    const uint64_t *d_k1 = nullptr;
+};
+
+__host__ __device__ inline InlineKeyPackPlan BuildInlineKeyPackPlan(const GaggKeySet &keys) {
+    InlineKeyPackPlan p{};
+    if (keys.num_keys == 0u || keys.num_keys > TQEX_GROUPED_AGG_MAX_KEYS) return p;
+    p.num_keys = static_cast<uint8_t>(keys.num_keys);
+    for (uint32_t k = 0u; k < TQEX_GROUPED_AGG_MAX_KEYS; ++k) p.valid_word[k] = 0xFFu;
+
+    // Fast path 1: single non-null fixed-width <= 64-bit column.
+    if (keys.num_keys == 1u) {
+        const GaggDeviceCol &c0 = keys.cols[0];
+        if (c0.has_nulls == 0u && c0.is_flex_varchar == 0u && c0.data != nullptr &&
+            IsFixed64EncodableDType(c0.dtype)) {
+            p.mode = 1u;
+            p.fast_kind = 1u;
+            p.word_idx[0] = 0u;
+            p.val_shift[0] = 0u;
+            p.val_bits[0] = 64u;
+            return p;
+        }
+    }
+    // Fast path 2: two non-null fixed-width <= 32-bit columns.
+    if (keys.num_keys == 2u && CanPackKeyAsU32(keys.cols[0]) && CanPackKeyAsU32(keys.cols[1])) {
+        p.mode = 1u;
+        p.fast_kind = 2u;
+        p.word_idx[0] = 0u;
+        p.val_shift[0] = 32u;
+        p.val_bits[0] = 32u;
+        p.word_idx[1] = 0u;
+        p.val_shift[1] = 0u;
+        p.val_bits[1] = 32u;
+        return p;
+    }
+
+    uint32_t vbits[TQEX_GROUPED_AGG_MAX_KEYS]{};
+    uint8_t needs_vb[TQEX_GROUPED_AGG_MAX_KEYS]{};
+    uint32_t total_bits = 0u;
+    uint8_t any_vdict = 0u;
+    for (uint32_t k = 0u; k < keys.num_keys; ++k) {
+        const GaggDeviceCol &c = keys.cols[k];
+        const uint32_t vb = InlineKeyColValBits(c);
+        if (vb == 0u) return p;
+        if (c.is_flex_varchar == 2u) any_vdict = 1u;
+        const uint8_t nv = (c.is_flex_varchar == 0u && c.has_nulls != 0u) ? 1u : 0u;
+        vbits[k] = vb;
+        needs_vb[k] = nv;
+        total_bits += vb + static_cast<uint32_t>(nv);
+    }
+    p.has_vdict = any_vdict;
+
+    // General 64-bit inline packing (supports nullable keys, COL_VARCHAR_DICT, 3-4+ narrow keys).
+    if (total_bits <= 64u) {
+        uint32_t bit = 0u;
+        for (uint32_t k = 0u; k < keys.num_keys; ++k) {
+            p.word_idx[k] = 0u;
+            p.val_shift[k] = static_cast<uint8_t>(bit);
+            p.val_bits[k] = static_cast<uint8_t>(vbits[k]);
+            bit += vbits[k];
+            if (needs_vb[k] != 0u) {
+                p.valid_word[k] = 0u;
+                p.valid_bit[k] = static_cast<uint8_t>(bit);
+                ++bit;
+            }
+        }
+        p.mode = 1u;
+        p.fast_kind = 0u;
+        return p;
+    }
+
+    // Fast path 3: two non-null fixed-width 64-bit columns -> 128-bit inline key.
+    if (keys.num_keys == 2u && any_vdict == 0u && needs_vb[0] == 0u && needs_vb[1] == 0u) {
+        p.mode = 2u;
+        p.fast_kind = 3u;
+        p.word_idx[0] = 0u;
+        p.val_shift[0] = 0u;
+        p.val_bits[0] = 64u;
+        p.word_idx[1] = 1u;
+        p.val_shift[1] = 0u;
+        p.val_bits[1] = 64u;
+        return p;
+    }
+
+    // General 128-bit inline packing: First-Fit Decreasing over power-of-two value widths into
+    // two 64-bit words, then pack any 1-bit validity flags into remaining bits.
+    if (total_bits <= 128u) {
+        uint32_t used[2] = {0u, 0u};
+        const uint32_t sizes[5] = {64u, 32u, 16u, 8u, 1u};
+        for (uint32_t si = 0u; si < 5u; ++si) {
+            const uint32_t sz = sizes[si];
+            for (uint32_t k = 0u; k < keys.num_keys; ++k) {
+                if (vbits[k] != sz) continue;
+                uint8_t w = (used[0] + sz <= 64u) ? 0u : ((used[1] + sz <= 64u) ? 1u : 0xFFu);
+                if (w == 0xFFu) return p;
+                p.word_idx[k] = w;
+                p.val_shift[k] = static_cast<uint8_t>(used[w]);
+                p.val_bits[k] = static_cast<uint8_t>(sz);
+                used[w] += sz;
+            }
+        }
+        for (uint32_t k = 0u; k < keys.num_keys; ++k) {
+            if (needs_vb[k] == 0u) continue;
+            uint8_t w = (used[0] < 64u) ? 0u : ((used[1] < 64u) ? 1u : 0xFFu);
+            if (w == 0xFFu) return p;
+            p.valid_word[k] = w;
+            p.valid_bit[k] = static_cast<uint8_t>(used[w]);
+            ++used[w];
+        }
+        p.mode = 2u;
+        p.fast_kind = 0u;
+        return p;
+    }
+    return p;
+}
+
+__host__ __device__ inline uint64_t EncodeInlineKeyFieldRaw(const GaggDeviceCol &col, uint64_t row,
+                                                            uint32_t val_bits, bool &valid_out) {
+    if (col.is_flex_varchar == 2u) {
+        valid_out = true;
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        const uint32_t code = NormFlexDictCode(col.d_flex->flex, row);
+        return static_cast<uint64_t>(code);
+#else
+        (void)row;
+        (void)val_bits;
+        return 0ULL;
+#endif
+    }
+    valid_out = ColRowValidFixed(col, row);
+    if (!valid_out) return 0ULL;
+    const uint64_t ord = EncodeTotalOrderKey64Fixed(col, row);
+    if (val_bits >= 64u) return ord;
+    return ord & ((1ULL << val_bits) - 1ULL);
+}
+
+// Strict non-null 1-key / 2-key fixed inline checks (used by specialized CMS/Bloom kernels
+// that read s_kcol0 / s_kcol1 directly without null bitmasks or dict-code indirection).
+__host__ __device__ inline bool CanUseSimpleFixedInline64Key(const GaggKeySet &keys,
+                                                             bool &is_pair32_out) {
     is_pair32_out = false;
     if (keys.num_keys == 1u) {
         const GaggDeviceCol &c0 = keys.cols[0];
         return c0.has_nulls == 0u && c0.is_flex_varchar == 0u && c0.data != nullptr &&
                IsFixed64EncodableDType(c0.dtype);
     }
-    if (keys.num_keys == 2u) {
-        if (CanPackKeyAsU32(keys.cols[0]) && CanPackKeyAsU32(keys.cols[1])) {
-            is_pair32_out = true;
-            return true;
-        }
+    if (keys.num_keys == 2u && CanPackKeyAsU32(keys.cols[0]) && CanPackKeyAsU32(keys.cols[1])) {
+        is_pair32_out = true;
+        return true;
     }
     return false;
 }
 
-__host__ __device__ inline uint64_t LoadInlineFixed64Key(const GaggKeySet &keys, uint64_t row,
-                                                         bool is_pair32) {
-    if (!is_pair32) {
-        return EncodeTotalOrderKey64Fixed(keys.cols[0], row);
-    }
-    const uint64_t hi =
-        static_cast<uint64_t>(static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(keys.cols[0], row)));
-    const uint64_t lo =
-        static_cast<uint64_t>(static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(keys.cols[1], row)));
-    return (hi << 32u) | lo;
-}
-
-__host__ __device__ inline bool CanUseInlineFixed2Key128(const GaggKeySet &keys) {
+__host__ __device__ inline bool CanUseSimpleFixed2Key128(const GaggKeySet &keys) {
     if (keys.num_keys != 2u) return false;
     for (uint32_t k = 0u; k < 2u; ++k) {
         const GaggDeviceCol &c = keys.cols[k];
@@ -2303,11 +2470,155 @@ __host__ __device__ inline bool CanUseInlineFixed2Key128(const GaggKeySet &keys)
     return true;
 }
 
+__host__ __device__ inline bool CanUseInlineFixed64Key(const GaggKeySet &keys,
+                                                       bool &is_pair32_out) {
+    const InlineKeyPackPlan plan = BuildInlineKeyPackPlan(keys);
+    is_pair32_out = (plan.mode == 1u && plan.fast_kind != 1u);
+    return plan.mode == 1u;
+}
+
+__host__ __device__ inline uint64_t LoadInlineFixed64KeyWithPlan(const GaggKeySet &keys,
+                                                                 const InlineKeyPackPlan &plan,
+                                                                 uint64_t row) {
+    if (plan.fast_kind == 1u) return EncodeTotalOrderKey64Fixed(keys.cols[0], row);
+    if (plan.fast_kind == 2u) {
+        const uint64_t hi = static_cast<uint64_t>(
+            static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(keys.cols[0], row)));
+        const uint64_t lo = static_cast<uint64_t>(
+            static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(keys.cols[1], row)));
+        return (hi << 32u) | lo;
+    }
+    uint64_t packed = 0ULL;
+    for (uint32_t k = 0u; k < plan.num_keys; ++k) {
+        bool valid = true;
+        const uint64_t raw = EncodeInlineKeyFieldRaw(keys.cols[k], row, plan.val_bits[k], valid);
+        packed |= (raw << plan.val_shift[k]);
+        if (plan.valid_word[k] != 0xFFu && valid) {
+            packed |= (1ULL << plan.valid_bit[k]);
+        }
+    }
+    return packed;
+}
+
+__host__ __device__ inline uint64_t LoadInlineFixed64Key(const GaggKeySet &keys, uint64_t row,
+                                                         bool is_pair32) {
+    if (!is_pair32) {
+        return EncodeTotalOrderKey64Fixed(keys.cols[0], row);
+    }
+    if (keys.num_keys == 2u && keys.cols[0].has_nulls == 0u && keys.cols[1].has_nulls == 0u &&
+        keys.cols[0].is_flex_varchar == 0u && keys.cols[1].is_flex_varchar == 0u) {
+        const uint64_t hi = static_cast<uint64_t>(
+            static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(keys.cols[0], row)));
+        const uint64_t lo = static_cast<uint64_t>(
+            static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(keys.cols[1], row)));
+        return (hi << 32u) | lo;
+    }
+    uint64_t packed = 0ULL;
+    uint32_t bit = 0u;
+    for (uint32_t k = 0u; k < keys.num_keys; ++k) {
+        const GaggDeviceCol &c = keys.cols[k];
+        const uint32_t vb = InlineKeyColValBits(c);
+        bool valid = true;
+        const uint64_t raw = EncodeInlineKeyFieldRaw(c, row, vb, valid);
+        packed |= (raw << bit);
+        bit += vb;
+        if (c.is_flex_varchar == 0u && c.has_nulls != 0u) {
+            if (valid) packed |= (1ULL << bit);
+            ++bit;
+        }
+    }
+    return packed;
+}
+
+__host__ __device__ inline bool CanUseInlineFixed2Key128(const GaggKeySet &keys) {
+    return BuildInlineKeyPackPlan(keys).mode == 2u;
+}
+
+__host__ __device__ inline void LoadInlineFixed128KeyWithPlan(const GaggKeySet &keys,
+                                                              const InlineKeyPackPlan &plan,
+                                                              uint64_t row, uint64_t &k0_out,
+                                                              uint64_t &k1_out) {
+    if (plan.fast_kind == 3u) {
+        k0_out = EncodeTotalOrderKey64Fixed(keys.cols[0], row);
+        k1_out = EncodeTotalOrderKey64Fixed(keys.cols[1], row);
+        return;
+    }
+    uint64_t w[2] = {0ULL, 0ULL};
+    for (uint32_t k = 0u; k < plan.num_keys; ++k) {
+        bool valid = true;
+        const uint64_t raw = EncodeInlineKeyFieldRaw(keys.cols[k], row, plan.val_bits[k], valid);
+        w[plan.word_idx[k]] |= (raw << plan.val_shift[k]);
+        if (plan.valid_word[k] != 0xFFu && valid) {
+            w[plan.valid_word[k]] |= (1ULL << plan.valid_bit[k]);
+        }
+    }
+    k0_out = w[0];
+    k1_out = w[1];
+}
+
+__host__ __device__ inline void LoadInlineFixed128Key(const GaggKeySet &keys, uint64_t row,
+                                                      uint64_t &k0_out, uint64_t &k1_out) {
+    if (keys.num_keys == 2u && keys.cols[0].has_nulls == 0u && keys.cols[1].has_nulls == 0u &&
+        keys.cols[0].is_flex_varchar == 0u && keys.cols[1].is_flex_varchar == 0u) {
+        k0_out = EncodeTotalOrderKey64Fixed(keys.cols[0], row);
+        k1_out = EncodeTotalOrderKey64Fixed(keys.cols[1], row);
+        return;
+    }
+    const InlineKeyPackPlan plan = BuildInlineKeyPackPlan(keys);
+    LoadInlineFixed128KeyWithPlan(keys, plan, row, k0_out, k1_out);
+}
+
 __host__ __device__ inline uint64_t HashInlineFixed2Key128(const GaggKeySet &keys, uint64_t row) {
+    uint64_t k0 = 0ULL;
+    uint64_t k1 = 0ULL;
+    LoadInlineFixed128Key(keys, row, k0, k1);
     uint64_t h = 0x243F6A8885A308D3ULL;
-    h = CombineHash64(h, SplitMix64(EncodeTotalOrderKey64Fixed(keys.cols[0], row)));
-    h = CombineHash64(h, SplitMix64(EncodeTotalOrderKey64Fixed(keys.cols[1], row)));
+    h = CombineHash64(h, SplitMix64(k0));
+    h = CombineHash64(h, SplitMix64(k1));
     return (h == 0ULL) ? 1ULL : h;
+}
+
+__host__ __device__ inline uint8_t DecodeInlineKeyColValue(const GaggDeviceCol &col,
+                                                           const InlineKeyPackPlan &plan,
+                                                           uint32_t key_idx, uint64_t k0,
+                                                           uint64_t k1, void *dst_data,
+                                                           uint64_t dst_idx) {
+    bool valid = true;
+    if (plan.valid_word[key_idx] != 0xFFu) {
+        const uint64_t vw = (plan.valid_word[key_idx] == 0u) ? k0 : k1;
+        valid = ((vw >> plan.valid_bit[key_idx]) & 1ULL) != 0ULL;
+    }
+    if (!valid) {
+        switch (col.dtype) {
+        case TQEX_TCR_I8:   static_cast<int8_t *>(dst_data)[dst_idx] = 0; break;
+        case TQEX_TCR_I16:  static_cast<int16_t *>(dst_data)[dst_idx] = 0; break;
+        case TQEX_TCR_I32:  static_cast<int32_t *>(dst_data)[dst_idx] = 0; break;
+        case TQEX_TCR_I64:  static_cast<int64_t *>(dst_data)[dst_idx] = 0; break;
+        case TQEX_TCR_U8:
+        case TQEX_TCR_BOOL: static_cast<uint8_t *>(dst_data)[dst_idx] = 0u; break;
+        case TQEX_TCR_U16:  static_cast<uint16_t *>(dst_data)[dst_idx] = 0u; break;
+        case TQEX_TCR_U32:  static_cast<uint32_t *>(dst_data)[dst_idx] = 0u; break;
+        case TQEX_TCR_U64:  static_cast<uint64_t *>(dst_data)[dst_idx] = 0ULL; break;
+        case TQEX_TCR_F32:  static_cast<float *>(dst_data)[dst_idx] = 0.0f; break;
+        case TQEX_TCR_F64:  static_cast<double *>(dst_data)[dst_idx] = 0.0; break;
+        default: break;
+        }
+        return 0u;
+    }
+    const uint64_t w = (plan.word_idx[key_idx] == 0u) ? k0 : k1;
+    const uint32_t vb = plan.val_bits[key_idx];
+    const uint64_t raw = (vb >= 64u) ? w : ((w >> plan.val_shift[key_idx]) & ((1ULL << vb) - 1ULL));
+    if ((col.dtype == TQEX_TCR_I64 || col.dtype == TQEX_TCR_U64) && vb < 64u) {
+        int64_t sv = 0LL;
+        if (vb == 8u) sv = static_cast<int64_t>(static_cast<int8_t>(raw));
+        else if (vb == 16u) sv = static_cast<int64_t>(static_cast<int16_t>(raw));
+        else sv = static_cast<int64_t>(static_cast<int32_t>(raw));
+        if (col.dtype == TQEX_TCR_I64) static_cast<int64_t *>(dst_data)[dst_idx] = sv;
+        else static_cast<uint64_t *>(dst_data)[dst_idx] = static_cast<uint64_t>(sv);
+        return 1u;
+    }
+    DecodeTotalOrderKey64(dst_data, col.dtype, dst_idx, raw);
+    return 1u;
 }
 
 static __host__ __device__ __noinline__ uint64_t HashKeyTuple(const GaggKeySet &keys, uint64_t row) {
@@ -2771,6 +3082,10 @@ __device__ inline uint64_t AtomicLoadU64(const uint64_t *ptr) {
     return __hip_atomic_load(ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
 }
 
+__device__ inline uint64_t AtomicLoadAcquireU64(const uint64_t *ptr) {
+    return __hip_atomic_load(ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+}
+
 __device__ inline void AtomicStoreReleaseU64(uint64_t *ptr, uint64_t val) {
 #if defined(TQEX_GPU_BACKEND_CUDA) && defined(__CUDACC__)
     cuda::atomic_ref<uint64_t, cuda::thread_scope_device> ref(*ptr);
@@ -2778,6 +3093,52 @@ __device__ inline void AtomicStoreReleaseU64(uint64_t *ptr, uint64_t val) {
 #else
     __hip_atomic_store(ptr, val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
 #endif
+}
+
+// Portable wave32/wave64-safe block-level prefix compaction allocator (kBlockThreads = 256).
+// MUST be called uniformly by all threads in the block. Issues at most 1 global atomicAdd per block.
+// s_chunk must have at least 17 entries.
+__device__ inline uint32_t BlockCompactAlloc256(uint32_t flag, uint32_t *d_cursor,
+                                                uint32_t *s_scan, uint32_t *s_chunk,
+                                                uint32_t &s_base, uint32_t &block_total_out) {
+    const uint32_t tid = threadIdx.x;
+    s_scan[tid] = flag;
+    __syncthreads();
+    if (tid < 16u) {
+        const uint32_t off = tid * 16u;
+        uint32_t sum = 0u;
+#pragma unroll
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const uint32_t v = s_scan[off + j];
+            s_scan[off + j] = sum;
+            sum += v;
+        }
+        s_chunk[tid] = sum;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        uint32_t total = 0u;
+#pragma unroll
+        for (uint32_t c = 0u; c < 16u; ++c) {
+            const uint32_t v = s_chunk[c];
+            s_chunk[c] = total;
+            total += v;
+        }
+        s_chunk[16] = total;
+        s_base = (total != 0u) ? atomicAdd(d_cursor, total) : 0u;
+    }
+    __syncthreads();
+    block_total_out = s_chunk[16];
+    const uint32_t out = s_base + s_chunk[tid >> 4u] + s_scan[tid];
+    __syncthreads();
+    return out;
+}
+
+__device__ inline uint32_t BlockCompactAlloc256(uint32_t flag, uint32_t *d_cursor,
+                                                uint32_t *s_scan, uint32_t *s_chunk,
+                                                uint32_t &s_base) {
+    uint32_t unused_total = 0u;
+    return BlockCompactAlloc256(flag, d_cursor, s_scan, s_chunk, s_base, unused_total);
 }
 
 __device__ inline uint64_t AtomicAddU64(uint64_t *addr, uint64_t val) {
@@ -2788,6 +3149,35 @@ __device__ inline uint64_t AtomicAddU64(uint64_t *addr, uint64_t val) {
 __device__ inline uint64_t AtomicOrU64(uint64_t *addr, uint64_t val) {
     return static_cast<uint64_t>(atomicOr(reinterpret_cast<unsigned long long *>(addr),
                                           static_cast<unsigned long long>(val)));
+}
+
+// Portable wave32/wave64-safe validity bitmask OR over a contiguous block allocation [s_base, s_base + block_total).
+// dst_valid must be pre-zeroed; issues at most 5 global AtomicOrU64 per 256 output rows.
+__device__ inline void BlockOrValidBits(uint8_t vf, bool active, uint32_t g, uint32_t s_base,
+                                        uint32_t block_total, uint64_t capacity_groups,
+                                        uint64_t *dst_valid, uint32_t *d_any_null,
+                                        uint64_t *s_vmask) {
+    if (block_total == 0u) return;
+    const uint32_t tid = threadIdx.x;
+    if (active && static_cast<uint64_t>(g) < capacity_groups && vf == 0u && d_any_null != nullptr) {
+        atomicOr(d_any_null, 1u);
+    }
+    if (dst_valid == nullptr || static_cast<uint64_t>(s_base) >= capacity_groups) return;
+    const uint64_t first_word = static_cast<uint64_t>(s_base) >> 6u;
+    const uint64_t max_g = static_cast<uint64_t>(s_base) + static_cast<uint64_t>(block_total) - 1ULL;
+    const uint64_t capped_g = (max_g >= capacity_groups) ? (capacity_groups - 1ULL) : max_g;
+    const uint32_t num_w = static_cast<uint32_t>((capped_g >> 6u) - first_word + 1ULL);
+    if (tid < 5u) s_vmask[tid] = 0ULL;
+    __syncthreads();
+    if (active && static_cast<uint64_t>(g) < capacity_groups && vf != 0u) {
+        const uint32_t widx = static_cast<uint32_t>((static_cast<uint64_t>(g) >> 6u) - first_word);
+        AtomicOrU64(&s_vmask[widx], 1ULL << (g & 63u));
+    }
+    __syncthreads();
+    if (tid < num_w && s_vmask[tid] != 0ULL) {
+        AtomicOrU64(&dst_valid[first_word + tid], s_vmask[tid]);
+    }
+    __syncthreads();
 }
 
 __device__ inline uint64_t AtomicCasU64(uint64_t *addr, uint64_t expected, uint64_t desired) {
@@ -3722,7 +4112,8 @@ __device__ inline RegCoalPlan MakeRegCoalPlan(const GaggAggSet &aggs, uint8_t ma
               (ad.val_col.is_flex_varchar == 0u || ad.val_transform != TQEX_GAGG_VAL_IDENTITY)) ||
              (ad.agg_op == TQEX_GAGG_OP_SUM_I128 && ad.val_col.dtype != TQEX_TCR_I128) ||
              (ad.agg_op == TQEX_GAGG_OP_SUM_F64) ||
-             (ad.agg_op == TQEX_GAGG_OP_AVG && ad.val_col.dtype != TQEX_TCR_I128));
+             (ad.agg_op == TQEX_GAGG_OP_AVG && ad.val_col.dtype != TQEX_TCR_I128) ||
+             IsVarOrStdOp(ad.agg_op));
         if (can_coal) {
             p.coal_idx[p.num_coal++] = static_cast<uint8_t>(a);
         } else {
@@ -4119,6 +4510,21 @@ __device__ inline void FusedMultiCombAccumDirectMask(
             }
             break;
         }
+        case TQEX_GAGG_OP_VAR_SAMP:
+        case TQEX_GAGG_OP_VAR_POP:
+        case TQEX_GAGG_OP_STDDEV_SAMP:
+        case TQEX_GAGG_OP_STDDEV_POP: {
+            const double x =
+                has_vlen ? static_cast<double>(vlen) : LoadNumericAsDoubleFixed(ad.val_col, row);
+            if (hit) {
+                AtomicAddF64(&s_pool[base + cs].d, x);
+                AtomicAddU64(&s_pool[base + kCombSlots + cs].u, 1ULL);
+            } else {
+                AtomicAddF64(&p.f64_a[slot], x);
+                AtomicAddU64(&p.u64_b[slot], 1ULL);
+            }
+            break;
+        }
         case TQEX_GAGG_OP_AVG:
             if (ad.is_int_avg != 0u) {
                 const auto v = has_vlen ? tqex_semantics::MakeI128FromI64(vlen)
@@ -4358,7 +4764,11 @@ __device__ inline void FusedMultiCombFlushToSoa(const GaggAggSet &aggs, const Ag
             }
             break;
         }
-        case TQEX_GAGG_OP_SUM_F64: {
+        case TQEX_GAGG_OP_SUM_F64:
+        case TQEX_GAGG_OP_VAR_SAMP:
+        case TQEX_GAGG_OP_VAR_POP:
+        case TQEX_GAGG_OP_STDDEV_SAMP:
+        case TQEX_GAGG_OP_STDDEV_POP: {
             const uint64_t cnt = s_pool[base + kCombSlots + cs].u;
             if (cnt != 0ULL) {
                 AtomicAddF64(&p.f64_a[sl], s_pool[base + cs].d);
@@ -4458,7 +4868,8 @@ __host__ __device__ inline uint8_t LocalCombModeForAgg(const GaggAggDesc &ad, bo
     }
     if (always_non_null && first_cstar >= 0 &&
         (ad.agg_op == TQEX_GAGG_OP_SUM_F64 ||
-         (ad.agg_op == TQEX_GAGG_OP_AVG && ad.is_int_avg == 0u))) {
+         (ad.agg_op == TQEX_GAGG_OP_AVG && ad.is_int_avg == 0u) ||
+         IsVarOrStdOp(ad.agg_op))) {
         return kLocalCombF64ShareCstar;
     }
     return kLocalCombFull;
@@ -4736,6 +5147,23 @@ __device__ inline void LocalMultiCombAccumDirectMask(
             }
             break;
         }
+        case TQEX_GAGG_OP_VAR_SAMP:
+        case TQEX_GAGG_OP_VAR_POP:
+        case TQEX_GAGG_OP_STDDEV_SAMP:
+        case TQEX_GAGG_OP_STDDEV_POP: {
+            const double x =
+                has_vlen ? static_cast<double>(vlen) : LoadNumericAsDoubleFixed(ad.val_col, row);
+            if (hit) {
+                AtomicAddF64(&s_pool[base + cs].d, x);
+                if (mode != kLocalCombF64ShareCstar) {
+                    AtomicAddU64(&s_pool[base + kCombSlots + cs].u, 1ULL);
+                }
+            } else {
+                AtomicAddF64(&p.f64_a[slot], x);
+                AtomicAddU64(&p.u64_b[slot], 1ULL);
+            }
+            break;
+        }
         case TQEX_GAGG_OP_AVG:
             if (ad.is_int_avg != 0u) {
                 const auto v = has_vlen ? tqex_semantics::MakeI128FromI64(vlen)
@@ -4868,7 +5296,11 @@ __device__ inline void LocalMultiCombFlushToSoa(const GaggAggSet &aggs, const Ag
                 }
                 break;
             }
-            case TQEX_GAGG_OP_SUM_F64: {
+            case TQEX_GAGG_OP_SUM_F64:
+            case TQEX_GAGG_OP_VAR_SAMP:
+            case TQEX_GAGG_OP_VAR_POP:
+            case TQEX_GAGG_OP_STDDEV_SAMP:
+            case TQEX_GAGG_OP_STDDEV_POP: {
                 const uint64_t cnt = s_pool[base + kCombSlots + cs].u;
                 if (cnt != 0ULL) {
                     AtomicAddF64(&p.f64_a[sl], s_pool[base + cs].d);
@@ -4939,6 +5371,15 @@ __device__ inline void CopySoaSlotToGroup(const GaggAggSet &aggs, const AggSoaSe
         case TQEX_GAGG_OP_SUM_F64:
             dp.f64_a[g] = sp.f64_a[sl];
             dp.u64_b[g] = sp.u64_b[sl];
+            break;
+        case TQEX_GAGG_OP_VAR_SAMP:
+        case TQEX_GAGG_OP_VAR_POP:
+        case TQEX_GAGG_OP_STDDEV_SAMP:
+        case TQEX_GAGG_OP_STDDEV_POP:
+            dp.u64_b[g] = sp.u64_b[sl];
+            dp.f64_a[g] = sp.f64_a[sl];
+            dp.f64_b[g] = sp.f64_b[sl];
+            dp.f64_c[g] = sp.f64_c[sl];
             break;
         case TQEX_GAGG_OP_AVG:
             if (ad.is_int_avg != 0u) {
@@ -5598,7 +6039,8 @@ int32_t MaterializeFinalOutputs(hipStream_t stream, uint8_t *h_meta,
                                 const uint32_t *d_rep_rows, const AggSoaSet &soa,
                                 const uint32_t *d_selected_gids_or_null, bool use_welford_soa,
                                 TqexGroupAggResultDesc *result, ScratchBudgetTracker &tracker,
-                                const uint32_t *d_extra_overflow_or_null = nullptr);
+                                const uint32_t *d_extra_overflow_or_null = nullptr,
+                                const InlineKeyMaterializeView *inline_keys_or_null = nullptr);
 
 int32_t GatherSingleColumnByRowIds(hipStream_t stream, uint8_t *h_meta, const GaggDeviceCol &src,
                                    const uint32_t *d_row_ids, uint64_t out_count,
@@ -5644,6 +6086,31 @@ int32_t RunA4FromSpill(const GaggResolvedContext &ctx, const TqexGroupAggPlanDes
 int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TqexGroupAggPlanDesc *plan,
                               TqexGroupAggResultDesc *result, int32_t device_id,
                               ScratchBudgetTracker &tracker);
+
+int32_t LaunchInline64VarPass2(hipStream_t stream, const GaggKeySet &keys, const GaggAggSet &aggs,
+                               const uint64_t *global_filter_or_null,
+                               const uint32_t *d_row_ids_or_null, uint64_t num_rows,
+                               const uint64_t *d_inline_keys, uint64_t ht_cap,
+                               const AggSoaSet &slot_soa);
+
+int32_t LaunchInline128VarPass2(hipStream_t stream, const GaggKeySet &keys, const GaggAggSet &aggs,
+                                const uint64_t *global_filter_or_null,
+                                const uint32_t *d_row_ids_or_null, uint64_t num_rows,
+                                const uint64_t *d_entries, const uint64_t *d_k0,
+                                const uint64_t *d_k1, uint64_t ht_cap,
+                                const AggSoaSet &slot_soa);
+
+// Estimate total HT + SoA working-set bytes for a single-table hash aggregation of `ht_cap` slots.
+inline uint64_t EstimateSingleTableGroupByBytes(const GaggResolvedContext &ctx, uint64_t ht_cap) {
+    const InlineKeyPackPlan kp = BuildInlineKeyPackPlan(ctx.keys);
+    const uint64_t ht_slot_bytes =
+        (kp.mode == 1u) ? (sizeof(uint64_t) + sizeof(uint32_t))
+                        : ((kp.mode == 2u) ? (3u * sizeof(uint64_t)) : sizeof(uint64_t));
+    const uint64_t soa_bytes =
+        static_cast<uint64_t>(EstimateAggSoaBytes(ctx.aggs, ht_cap, /*alloc_welford=*/false,
+                                                  /*skip_distinct=*/true));
+    return ht_cap * ht_slot_bytes + soa_bytes;
+}
 
 // Provided by grouped_agg_sort_bloom_special.hip:
 int32_t RunA6SortRadix257(const GaggResolvedContext &ctx, const TqexGroupAggPlanDesc *plan,

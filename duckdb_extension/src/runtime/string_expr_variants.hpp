@@ -19,8 +19,15 @@ typedef int32_t (*TqexStringFusedChainV1Fn)(const TqexTcrColumnView *src_col,
                                             const TqexFusedStringChainDesc *desc,
                                             TqexTcrColumnView *dst_out, int32_t device_id);
 
+typedef int32_t (*TqexStringEvalPredBitmaskV1Fn)(const TqexTcrColumnView *str_col,
+                                                 const TqexStringOpDesc *ops, uint32_t num_ops,
+                                                 const uint64_t *d_in_mask_or_null,
+                                                 uint64_t *d_out_mask, uint8_t intersect,
+                                                 int32_t device_id);
+
 TqexStringRegexpReplaceV1Fn GetStringRegexpReplaceV1Fn();
 TqexStringFusedChainV1Fn GetStringFusedChainV1Fn();
+TqexStringEvalPredBitmaskV1Fn GetStringEvalPredBitmaskV1Fn();
 
 } // namespace tqex
 } // namespace duckdb
