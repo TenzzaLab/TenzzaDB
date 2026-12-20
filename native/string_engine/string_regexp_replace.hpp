@@ -64,7 +64,10 @@ struct RegexProgramDev {
     uint8_t fast_class_idx = 0u;        // class index for fast_class_plus
     uint8_t has_first_mask = 0u;        // 1 iff 128-bit ASCII first-byte skip mask valid
     uint8_t first_match_non_ascii = 0u; // 1 iff first token can match non-ASCII
-    uint32_t _pad_fast = 0u;
+    uint8_t req_lit_len = 0u;           // 3..16 iff mandatory ASCII literal pre-filter valid
+    uint8_t req_lit_ci = 0u;            // 1 iff ASCII case-insensitive pre-filter
+    uint8_t _pad_req[2]{};
+    uint8_t req_lit[16]{};
     uint64_t first_mask_lo = 0ULL;
     uint64_t first_mask_hi = 0ULL;
     RegexInst insts[kRegexMaxStates]{};
@@ -378,6 +381,44 @@ public:
             prog_.first_mask_lo = f_lo;
             prog_.first_mask_hi = f_hi;
         }
+
+        // Fast-path 3: mandatory contiguous ASCII literal substring (dominator of accept_pc).
+        auto reaches_accept = [&](uint32_t skip_pc) -> bool {
+            uint64_t v0 = 0ULL, v1 = 0ULL;
+            uint8_t st[kRegexMaxStates];
+            uint32_t sp = 0u;
+            auto push = [&](uint8_t pc) {
+                if (pc >= prog_.num_insts || pc == skip_pc) return;
+                uint64_t &w = (pc < 64u) ? v0 : v1;
+                const uint64_t bit = 1ULL << (pc & 63u);
+                if ((w & bit) == 0ULL) { w |= bit; st[sp++] = pc; }
+            };
+            push(static_cast<uint8_t>(prog_.start_pc));
+            while (sp > 0u) {
+                const uint8_t pc = st[--sp];
+                if (pc == prog_.accept_pc) return true;
+                const RegexInst &ins = prog_.insts[pc];
+                if (ins.op == RX_SPLIT) { push(ins.out1); push(ins.out2); }
+                else if (ins.op != RX_MATCH) { push(ins.out1); }
+            }
+            return false;
+        };
+        if (reaches_accept(kRegexMaxStates)) {
+            for (uint32_t s = 0u; s < prog_.num_insts; ++s) {
+                if (prog_.insts[s].op != RX_CHAR || reaches_accept(s)) continue;
+                uint8_t run[16];
+                uint32_t rlen = 0u, cur = s;
+                while (rlen < 16u && cur < prog_.num_insts && prog_.insts[cur].op == RX_CHAR) {
+                    run[rlen++] = static_cast<uint8_t>(prog_.insts[cur].arg);
+                    cur = skip_eps(prog_.insts[cur].out1);
+                }
+                if (rlen >= 3u && rlen >= prog_.req_lit_len) {
+                    prog_.req_lit_len = static_cast<uint8_t>(rlen);
+                    prog_.req_lit_ci = prog_.case_insensitive;
+                    std::memcpy(prog_.req_lit, run, rlen);
+                }
+            }
+        }
         return true;
     }
 
@@ -562,43 +603,18 @@ private:
                 return false;
             }
             uint8_t sp = 0u;
-            if (q == static_cast<uint8_t>('*')) {
-                if (!Emit(RegexInst{RX_SPLIT, 0u, 0u, 0u, 0u}, sp)) return false;
-                Patch(atom.outs, sp);
-                if (!lazy) {
-                    prog_.insts[sp].out1 = atom.start;
-                    out = MakeSingleFrag(sp, atom.inst_lo, prog_.num_insts, sp, 1u);
-                } else {
-                    prog_.insts[sp].out2 = atom.start;
-                    out = MakeSingleFrag(sp, atom.inst_lo, prog_.num_insts, sp, 0u);
-                }
-                return true;
-            }
-            if (q == static_cast<uint8_t>('+')) {
-                if (!Emit(RegexInst{RX_SPLIT, 0u, 0u, 0u, 0u}, sp)) return false;
-                Patch(atom.outs, sp);
-                if (!lazy) {
-                    prog_.insts[sp].out1 = atom.start;
-                    out = MakeSingleFrag(atom.start, atom.inst_lo, prog_.num_insts, sp, 1u);
-                } else {
-                    prog_.insts[sp].out2 = atom.start;
-                    out = MakeSingleFrag(atom.start, atom.inst_lo, prog_.num_insts, sp, 0u);
-                }
-                return true;
-            }
             if (!Emit(RegexInst{RX_SPLIT, 0u, 0u, 0u, 0u}, sp)) return false;
-            out.start = sp;
-            out.inst_lo = atom.inst_lo;
-            out.inst_hi = prog_.num_insts;
-            out.outs = atom.outs;
-            if (!lazy) {
-                prog_.insts[sp].out1 = atom.start;
-                if (!out.outs.Push(sp, 1u)) return false;
-            } else {
-                prog_.insts[sp].out2 = atom.start;
-                if (!out.outs.Push(sp, 0u)) return false;
+            if (!lazy) prog_.insts[sp].out1 = atom.start;
+            else prog_.insts[sp].out2 = atom.start;
+            const uint8_t exit_slot = lazy ? 0u : 1u;
+            if (q == static_cast<uint8_t>('*') || q == static_cast<uint8_t>('+')) {
+                Patch(atom.outs, sp);
+                out = MakeSingleFrag(q == static_cast<uint8_t>('+') ? atom.start : sp,
+                                     atom.inst_lo, prog_.num_insts, sp, exit_slot);
+                return true;
             }
-            return true;
+            out = Frag{sp, atom.inst_lo, prog_.num_insts, atom.outs};
+            return out.outs.Push(sp, exit_slot);
         }
         if (q == static_cast<uint8_t>('{')) {
             ++pos_;
@@ -666,6 +682,7 @@ private:
                     append_frag(c);
                 }
             }
+            const uint8_t exit_slot = lazy ? 0u : 1u;
             if (has_comma && !has_n) {
                 Frag tail{};
                 if (m == 0u) tail = atom;
@@ -673,15 +690,9 @@ private:
                 uint8_t sp = 0u;
                 if (!Emit(RegexInst{RX_SPLIT, 0u, 0u, 0u, 0u}, sp)) return false;
                 Patch(tail.outs, sp);
-                Frag star{};
-                if (!lazy) {
-                    prog_.insts[sp].out1 = tail.start;
-                    star = MakeSingleFrag(sp, tail.inst_lo, prog_.num_insts, sp, 1u);
-                } else {
-                    prog_.insts[sp].out2 = tail.start;
-                    star = MakeSingleFrag(sp, tail.inst_lo, prog_.num_insts, sp, 0u);
-                }
-                append_frag(star);
+                if (!lazy) prog_.insts[sp].out1 = tail.start;
+                else prog_.insts[sp].out2 = tail.start;
+                append_frag(MakeSingleFrag(sp, tail.inst_lo, prog_.num_insts, sp, exit_slot));
             } else if (has_comma && has_n) {
                 for (uint32_t i = m; i < n; ++i) {
                     Frag opt_body{};
@@ -689,18 +700,10 @@ private:
                     else if (!CloneFrag(proto, opt_body)) return false;
                     uint8_t sp = 0u;
                     if (!Emit(RegexInst{RX_SPLIT, 0u, 0u, 0u, 0u}, sp)) return false;
-                    Frag opt{};
-                    opt.start = sp;
-                    opt.inst_lo = opt_body.inst_lo;
-                    opt.inst_hi = prog_.num_insts;
-                    opt.outs = opt_body.outs;
-                    if (!lazy) {
-                        prog_.insts[sp].out1 = opt_body.start;
-                        if (!opt.outs.Push(sp, 1u)) return false;
-                    } else {
-                        prog_.insts[sp].out2 = opt_body.start;
-                        if (!opt.outs.Push(sp, 0u)) return false;
-                    }
+                    if (!lazy) prog_.insts[sp].out1 = opt_body.start;
+                    else prog_.insts[sp].out2 = opt_body.start;
+                    Frag opt{sp, opt_body.inst_lo, prog_.num_insts, opt_body.outs};
+                    if (!opt.outs.Push(sp, exit_slot)) return false;
                     append_frag(opt);
                 }
             }
@@ -763,24 +766,11 @@ private:
             return true;
         }
         if (ch == static_cast<uint8_t>('[')) return ParseCharClass(out);
-        if (ch == static_cast<uint8_t>('^')) {
+        if (ch == '^' || ch == '$' || ch == '.') {
             ++pos_;
+            const uint8_t op = (ch == '^') ? RX_ANCHOR_START : ((ch == '$') ? RX_ANCHOR_END : RX_ANY);
             uint8_t pc = 0u;
-            if (!Emit(RegexInst{RX_ANCHOR_START, 0u, 0u, 0u, 0u}, pc)) return false;
-            out = MakeSingleFrag(pc, lo, prog_.num_insts, pc, 0u);
-            return true;
-        }
-        if (ch == static_cast<uint8_t>('$')) {
-            ++pos_;
-            uint8_t pc = 0u;
-            if (!Emit(RegexInst{RX_ANCHOR_END, 0u, 0u, 0u, 0u}, pc)) return false;
-            out = MakeSingleFrag(pc, lo, prog_.num_insts, pc, 0u);
-            return true;
-        }
-        if (ch == static_cast<uint8_t>('.')) {
-            ++pos_;
-            uint8_t pc = 0u;
-            if (!Emit(RegexInst{RX_ANY, 0u, 0u, 0u, 0u}, pc)) return false;
+            if (!Emit(RegexInst{op, 0u, 0u, 0u, 0u}, pc)) return false;
             out = MakeSingleFrag(pc, lo, prog_.num_insts, pc, 0u);
             return true;
         }
@@ -1018,9 +1008,49 @@ __device__ __forceinline__ uint32_t FirstMaskSkipPosDev(const RegexProgramDev &p
     return pos;
 }
 
+__device__ __forceinline__ bool HasReqLitDev(const RegexProgramDev &prog, const uint8_t *p,
+                                             uint32_t len) {
+    const uint32_t rlen = static_cast<uint32_t>(prog.req_lit_len);
+    if (rlen < 3u) return true;
+    if (len < rlen) {
+        if (prog.req_lit_ci != 0u) {
+            for (uint32_t k = 0u; k < len; ++k) {
+                if (p[k] == 0xC5u || p[k] == 0xE2u) return true;
+            }
+        }
+        return false;
+    }
+    const uint8_t f = prog.req_lit[0], l = prog.req_lit[rlen - 1u];
+    const uint32_t last_off = rlen - 1u, limit = len - rlen;
+    if (prog.req_lit_ci == 0u) {
+        for (uint32_t i = 0u; i <= limit; ++i) {
+            if (p[i] == f && p[i + last_off] == l) {
+                uint32_t k = 1u;
+                while (k < last_off && p[i + k] == prog.req_lit[k]) ++k;
+                if (k == last_off) return true;
+            }
+        }
+        return false;
+    }
+    for (uint32_t i = 0u; i <= limit; ++i) {
+        const uint8_t b0 = p[i];
+        if (b0 == 0xC5u || b0 == 0xE2u) return true;
+        if (RxAsciiLower(b0) == f && RxAsciiLower(p[i + last_off]) == l) {
+            uint32_t k = 1u;
+            while (k < last_off && RxAsciiLower(p[i + k]) == prog.req_lit[k]) ++k;
+            if (k == last_off) return true;
+        }
+    }
+    for (uint32_t i = limit + 1u; i < len; ++i) {
+        if (p[i] == 0xC5u || p[i] == 0xE2u) return true;
+    }
+    return false;
+}
+
 __device__ __forceinline__ bool EvalRegexBoolDev(const RegexProgramDev &prog, const uint8_t *p,
                                                  uint32_t len, bool &unsup_out) {
     unsup_out = false;
+    if (prog.req_lit_len >= 3u && !HasReqLitDev(prog, p, len)) return false;
     uint64_t cur_lo = 0ULL, cur_hi = 0ULL;
     BitsetSet(cur_lo, cur_hi, prog.start_pc);
     const bool allow_restart = (prog.full_match == 0u) && (prog.anchored_start == 0u);
@@ -1107,47 +1137,21 @@ __device__ __forceinline__ void PikeAddThread(const RegexProgramDev &prog, uint3
         BitsetSet(vis_lo, vis_hi, pc);
 
         const RegexInst &inst = prog.insts[pc];
+        auto push_f = [&](uint8_t npc) {
+            if (sp < 256u) { stk_pc[sp] = npc; stk_s[sp] = cs; stk_e[sp] = ce; ++sp; }
+        };
         if (inst.op == RX_JMP) {
-            if (sp < 256u) {
-                stk_pc[sp] = inst.out1;
-                stk_s[sp] = cs;
-                stk_e[sp] = ce;
-                ++sp;
-            }
+            push_f(inst.out1);
         } else if (inst.op == RX_SPLIT) {
-            if (sp + 1u < 256u) {
-                stk_pc[sp] = inst.out2;
-                stk_s[sp] = cs;
-                stk_e[sp] = ce;
-                ++sp;
-                stk_pc[sp] = inst.out1;
-                stk_s[sp] = cs;
-                stk_e[sp] = ce;
-                ++sp;
-            }
+            if (sp + 1u < 256u) { push_f(inst.out2); push_f(inst.out1); }
         } else if (inst.op == RX_SAVE) {
             if (inst.slot == 0u) cs = pos;
             else ce = pos;
-            if (sp < 256u) {
-                stk_pc[sp] = inst.out1;
-                stk_s[sp] = cs;
-                stk_e[sp] = ce;
-                ++sp;
-            }
+            push_f(inst.out1);
         } else if (inst.op == RX_ANCHOR_START) {
-            if (pos == 0u && sp < 256u) {
-                stk_pc[sp] = inst.out1;
-                stk_s[sp] = cs;
-                stk_e[sp] = ce;
-                ++sp;
-            }
+            if (pos == 0u) push_f(inst.out1);
         } else if (inst.op == RX_ANCHOR_END) {
-            if (pos == len && sp < 256u) {
-                stk_pc[sp] = inst.out1;
-                stk_s[sp] = cs;
-                stk_e[sp] = ce;
-                ++sp;
-            }
+            if (pos == len) push_f(inst.out1);
         } else if (list_n < kRegexMaxPikeThreads) {
             list[list_n++] = PikeThread{pc, cs, ce};
         }
@@ -1160,6 +1164,7 @@ __device__ __forceinline__ void EvalRegexExtractDev(const RegexProgramDev &prog,
     rel_off = 0u;
     out_len = 0u;
     unsup_out = false;
+    if (prog.req_lit_len >= 3u && !HasReqLitDev(prog, p, len)) return;
 
     const bool allow_restart = (prog.anchored_start == 0u);
     uint32_t pos = 0u;
@@ -1418,6 +1423,9 @@ __device__ __forceinline__ bool EvalRegexFindNextMatchDev(const RegexProgramDev 
                                                           uint32_t best_caps[MaxSlots],
                                                           bool &unsup_out) {
     if (prog.anchored_start != 0u && search_pos > 0u) return false;
+    if (prog.req_lit_len >= 3u && !HasReqLitDev(prog, p + search_pos, len - search_pos)) {
+        return false;
+    }
 
     const bool allow_restart = (prog.anchored_start == 0u);
     uint32_t pos = search_pos;

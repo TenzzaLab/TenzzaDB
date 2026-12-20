@@ -284,23 +284,14 @@ __device__ __forceinline__ bool FsstDecompressBoundedDev(const uint8_t *cptr, ui
     return true;
 }
 
-__device__ __forceinline__ bool ReadHybridLdEntryDev(const ExtStrInputDev &src,
-                                                     const HybridSegSlice *d_ld,
-                                                     const uint32_t *d_ld_entry_base,
-                                                     const uint32_t *d_local_weights,
-                                                     uint32_t num_ld, uint32_t eid,
-                                                     const uint8_t *&ptr_out, uint32_t &len_out) {
+__device__ __forceinline__ bool ReadHybridLdEntryWithSegDev(const ExtStrInputDev &src,
+                                                            const VarcharNativeSegDesc &seg,
+                                                            const uint32_t *d_local_weights,
+                                                            uint32_t code,
+                                                            const uint8_t *&ptr_out,
+                                                            uint32_t &len_out) {
     ptr_out = nullptr;
     len_out = 0u;
-    uint32_t lo = 0u;
-    uint32_t hi = num_ld;
-    while (lo + 1u < hi) {
-        const uint32_t mid = lo + ((hi - lo) >> 1u);
-        if (d_ld_entry_base[mid] <= eid) lo = mid;
-        else hi = mid;
-    }
-    const uint32_t code = eid - d_ld_entry_base[lo];
-    const VarcharNativeSegDesc seg = src.d_segs[d_ld[lo].seg_idx];
     if (seg.valid_kind == TQEX_VALID_ALL_NULL || code == 0u || code >= seg.num_entries) {
         return false;
     }
@@ -315,6 +306,24 @@ __device__ __forceinline__ bool ReadHybridLdEntryDev(const ExtStrInputDev &src,
     ptr_out = sp.ptr;
     len_out = sp.len;
     return true;
+}
+
+__device__ __forceinline__ bool ReadHybridLdEntryDev(const ExtStrInputDev &src,
+                                                     const HybridSegSlice *d_ld,
+                                                     const uint32_t *d_ld_entry_base,
+                                                     const uint32_t *d_local_weights,
+                                                     uint32_t num_ld, uint32_t eid,
+                                                     const uint8_t *&ptr_out, uint32_t &len_out) {
+    uint32_t lo = 0u;
+    uint32_t hi = num_ld;
+    while (lo + 1u < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (d_ld_entry_base[mid] <= eid) lo = mid;
+        else hi = mid;
+    }
+    const uint32_t code = eid - d_ld_entry_base[lo];
+    const VarcharNativeSegDesc seg = src.d_segs[d_ld[lo].seg_idx];
+    return ReadHybridLdEntryWithSegDev(src, seg, d_local_weights, code, ptr_out, len_out);
 }
 
 template <typename T>
@@ -349,18 +358,50 @@ __global__ void HybridLdEvalI64Kernel(ExtStrInputDev src,
                                       typename EvalOp::HostArgs args,
                                       int64_t *__restrict__ d_entry_res) {
     __shared__ typename EvalOp::Shared s_op;
+    __shared__ VarcharNativeSegDesc s_seg;
+    __shared__ uint32_t s_ebase;
+    __shared__ uint32_t s_same_seg;
     EvalOp::LoadShared(args, s_op);
-    for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < total_entries;
-         eid += gridDim.x * kBlockThreads) {
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
-        if (ReadHybridLdEntryDev(src, d_ld, d_ld_entry_base, d_local_weights, num_ld, eid, ptr,
-                                 len)) {
-            bool u = false;
-            const int64_t v = EvalOp::EvalI64(s_op, ptr, len, u);
-            d_entry_res[eid] = u ? kHybridEntryUnsupI64 : v;
-        } else {
-            d_entry_res[eid] = 0LL;
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t base = blockIdx.x * kBlockThreads; base < total_entries;
+         base += gridDim.x * kBlockThreads) {
+        __syncthreads();
+        if (tid == 0u) {
+            uint32_t lo = 0u;
+            uint32_t hi = num_ld;
+            while (lo + 1u < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1u);
+                if (d_ld_entry_base[mid] <= base) lo = mid;
+                else hi = mid;
+            }
+            const uint32_t end_e =
+                (total_entries - base < kBlockThreads) ? total_entries : (base + kBlockThreads);
+            if (end_e <= d_ld_entry_base[lo + 1u]) {
+                s_same_seg = 1u;
+                s_ebase = d_ld_entry_base[lo];
+                s_seg = src.d_segs[d_ld[lo].seg_idx];
+            } else {
+                s_same_seg = 0u;
+            }
+        }
+        __syncthreads();
+        const uint32_t eid = base + tid;
+        if (eid < total_entries) {
+            const uint8_t *ptr = nullptr;
+            uint32_t len = 0u;
+            const bool ok =
+                (s_same_seg != 0u)
+                    ? ReadHybridLdEntryWithSegDev(src, s_seg, d_local_weights, eid - s_ebase, ptr,
+                                                  len)
+                    : ReadHybridLdEntryDev(src, d_ld, d_ld_entry_base, d_local_weights, num_ld, eid,
+                                           ptr, len);
+            if (ok) {
+                bool u = false;
+                const int64_t v = EvalOp::EvalI64(s_op, ptr, len, u);
+                d_entry_res[eid] = u ? kHybridEntryUnsupI64 : v;
+            } else {
+                d_entry_res[eid] = 0LL;
+            }
         }
     }
 }
@@ -578,18 +619,50 @@ __global__ void HybridLdEvalBoolKernel(ExtStrInputDev src,
                                        typename EvalOp::HostArgs args,
                                        uint8_t *__restrict__ d_entry_res) {
     __shared__ typename EvalOp::Shared s_op;
+    __shared__ VarcharNativeSegDesc s_seg;
+    __shared__ uint32_t s_ebase;
+    __shared__ uint32_t s_same_seg;
     EvalOp::LoadShared(args, s_op);
-    for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < total_entries;
-         eid += gridDim.x * kBlockThreads) {
-        const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
-        if (ReadHybridLdEntryDev(src, d_ld, d_ld_entry_base, d_local_weights, num_ld, eid, ptr,
-                                 len)) {
-            bool u = false;
-            const bool hit = EvalOp::EvalBool(s_op, ptr, len, u);
-            d_entry_res[eid] = u ? kHybridEntryUnsupBool : (hit ? 1u : 0u);
-        } else {
-            d_entry_res[eid] = 0u;
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t base = blockIdx.x * kBlockThreads; base < total_entries;
+         base += gridDim.x * kBlockThreads) {
+        __syncthreads();
+        if (tid == 0u) {
+            uint32_t lo = 0u;
+            uint32_t hi = num_ld;
+            while (lo + 1u < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1u);
+                if (d_ld_entry_base[mid] <= base) lo = mid;
+                else hi = mid;
+            }
+            const uint32_t end_e =
+                (total_entries - base < kBlockThreads) ? total_entries : (base + kBlockThreads);
+            if (end_e <= d_ld_entry_base[lo + 1u]) {
+                s_same_seg = 1u;
+                s_ebase = d_ld_entry_base[lo];
+                s_seg = src.d_segs[d_ld[lo].seg_idx];
+            } else {
+                s_same_seg = 0u;
+            }
+        }
+        __syncthreads();
+        const uint32_t eid = base + tid;
+        if (eid < total_entries) {
+            const uint8_t *ptr = nullptr;
+            uint32_t len = 0u;
+            const bool ok =
+                (s_same_seg != 0u)
+                    ? ReadHybridLdEntryWithSegDev(src, s_seg, d_local_weights, eid - s_ebase, ptr,
+                                                  len)
+                    : ReadHybridLdEntryDev(src, d_ld, d_ld_entry_base, d_local_weights, num_ld, eid,
+                                           ptr, len);
+            if (ok) {
+                bool u = false;
+                const bool hit = EvalOp::EvalBool(s_op, ptr, len, u);
+                d_entry_res[eid] = u ? kHybridEntryUnsupBool : (hit ? 1u : 0u);
+            } else {
+                d_entry_res[eid] = 0u;
+            }
         }
     }
 }

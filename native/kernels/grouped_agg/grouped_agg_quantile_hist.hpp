@@ -14,6 +14,7 @@ constexpr uint32_t kGroupedQHistMaxGroups = 64u;
 constexpr uint32_t kGroupedQHistSmemMaxGroups = 24u;
 constexpr uint32_t kGroupedQHistMaxLiveBkts = 256u;
 constexpr uint32_t kGroupedQHistMaxZoomSlots = 128u;
+constexpr uint32_t kGroupedQHistSmemMaxZoom = 32u;
 constexpr uint32_t kGroupedQHistZoomSingleThresh = 1048576u;
 constexpr uint32_t kGroupedQHistZoomTotalThresh = 4194304u;
 constexpr uint32_t kGroupedQHistMaxCandRows = 8388608u;
@@ -149,6 +150,7 @@ __global__ void ExtQuantileGroupedHistPass1Kernel(GaggDeviceCol val_col,
     }
 }
 
+template <bool kUseSmem>
 __global__ void ExtQuantileGroupedZoomKernel(GaggDeviceCol val_col, const uint64_t *agg_filter,
                                              const uint32_t *d_row_gids, uint64_t num_rows,
                                              uint32_t num_groups, const uint16_t *d_grp_z_begin,
@@ -156,6 +158,7 @@ __global__ void ExtQuantileGroupedZoomKernel(GaggDeviceCol val_col, const uint64
                                              const GroupedQHistZoomDesc *d_zdesc,
                                              uint32_t num_zoom, uint32_t *d_zhist,
                                              uint64_t *d_zmin, uint64_t *d_zmax) {
+    extern __shared__ uint32_t s_zhist_dyn[];
     __shared__ uint16_t s_zbegin[kGroupedQHistMaxGroups];
     __shared__ uint16_t s_zend[kGroupedQHistMaxGroups];
     __shared__ uint64_t s_zmask[kGroupedQHistMaxZoomSlots];
@@ -165,6 +168,10 @@ __global__ void ExtQuantileGroupedZoomKernel(GaggDeviceCol val_col, const uint64
     __shared__ uint64_t s_zmax[kGroupedQHistMaxZoomSlots];
 
     const uint32_t tid = threadIdx.x;
+    if constexpr (kUseSmem) {
+        const uint32_t total_bins = num_zoom * 256u;
+        for (uint32_t i = tid; i < total_bins; i += kBlockThreads) s_zhist_dyn[i] = 0u;
+    }
     for (uint32_t g = tid; g < num_groups; g += kBlockThreads) {
         s_zbegin[g] = d_grp_z_begin[g];
         s_zend[g] = d_grp_z_end[g];
@@ -187,7 +194,11 @@ __global__ void ExtQuantileGroupedZoomKernel(GaggDeviceCol val_col, const uint64
 
     auto flush_bin = [&]() {
         if (run_cnt == 0u) return;
-        atomicAdd(&d_zhist[run_key], run_cnt);
+        if constexpr (kUseSmem) {
+            atomicAdd(&s_zhist_dyn[run_key], run_cnt);
+        } else {
+            atomicAdd(&d_zhist[run_key], run_cnt);
+        }
         run_cnt = 0u;
     };
     auto flush_mm = [&]() {
@@ -242,6 +253,13 @@ __global__ void ExtQuantileGroupedZoomKernel(GaggDeviceCol val_col, const uint64
     flush_mm();
     __syncthreads();
 
+    if constexpr (kUseSmem) {
+        const uint32_t total_bins = num_zoom * 256u;
+        for (uint32_t i = tid; i < total_bins; i += kBlockThreads) {
+            const uint32_t c = s_zhist_dyn[i];
+            if (c != 0u) atomicAdd(&d_zhist[i], c);
+        }
+    }
     for (uint32_t z = tid; z < num_zoom; z += kBlockThreads) {
         if (s_zmin[z] <= s_zmax[z]) {
             AtomicMinU64(&d_zmin[z], s_zmin[z]);
@@ -531,13 +549,20 @@ inline int32_t EvalGroupedSmallGNumericQuantilesHistSelect(
     for (uint32_t pass = 0u; pass < 3u; ++pass) {
         uint64_t total_live = 0ULL;
         uint32_t max_live = 0u;
+        uint32_t unresolved_cnt = 0u;
+        bool all_terminal_8 = true;
         for (const auto &lb : bkts) {
             if (!lb.resolved && lb.shift > 0u) {
                 total_live += lb.count;
                 if (lb.count > max_live) max_live = lb.count;
+                ++unresolved_cnt;
+                if (lb.shift != 8u) all_terminal_8 = false;
             }
         }
-        if (max_live <= kGroupedQHistZoomSingleThresh &&
+        const bool do_terminal_smem =
+            (unresolved_cnt > 0u && unresolved_cnt <= kGroupedQHistSmemMaxZoom &&
+             all_terminal_8 && total_live > 65536u);
+        if (!do_terminal_smem && max_live <= kGroupedQHistZoomSingleThresh &&
             total_live <= kGroupedQHistZoomTotalThresh) {
             break;
         }
@@ -551,7 +576,13 @@ inline int32_t EvalGroupedSmallGNumericQuantilesHistSelect(
             for (size_t bi = 0; bi < bkts.size(); ++bi) {
                 const auto &lb = bkts[bi];
                 if (lb.gid != g || lb.resolved || lb.shift == 0u) continue;
+                // For terminal 1-byte remaining buckets (e.g. 16-bit ints after Pass 1), a single
+                // SMEM zoom pass resolves targets directly with zero candidate compaction/sort.
+                const bool terminal_smem_zoom =
+                    (lb.shift == 8u && total_live > 65536u &&
+                     h_zdesc.size() < kGroupedQHistSmemMaxZoom);
                 const bool need_zoom =
+                    terminal_smem_zoom ||
                     (lb.count > kGroupedQHistZoomSingleThresh) ||
                     (total_live > kGroupedQHistZoomTotalThresh && lb.count > 65536u);
                 if (!need_zoom) continue;
@@ -602,10 +633,18 @@ inline int32_t EvalGroupedSmallGNumericQuantilesHistSelect(
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
 
-        ExtQuantileGroupedZoomKernel<<<rgrid, kBlockThreads, 0, stream>>>(
-            ad.val_col, agg_filter, d_row_gids, num_rows, ng, d_zbeg.As<uint16_t>(),
-            d_zend.As<uint16_t>(), d_zdesc.As<GroupedQHistZoomDesc>(), num_zoom,
-            d_zhist.As<uint32_t>(), d_zmin.As<uint64_t>(), d_zmax.As<uint64_t>());
+        if (num_zoom <= kGroupedQHistSmemMaxZoom) {
+            const size_t zsmem = static_cast<size_t>(num_zoom) * 256u * sizeof(uint32_t);
+            ExtQuantileGroupedZoomKernel<true><<<rgrid, kBlockThreads, zsmem, stream>>>(
+                ad.val_col, agg_filter, d_row_gids, num_rows, ng, d_zbeg.As<uint16_t>(),
+                d_zend.As<uint16_t>(), d_zdesc.As<GroupedQHistZoomDesc>(), num_zoom,
+                d_zhist.As<uint32_t>(), d_zmin.As<uint64_t>(), d_zmax.As<uint64_t>());
+        } else {
+            ExtQuantileGroupedZoomKernel<false><<<rgrid, kBlockThreads, 0, stream>>>(
+                ad.val_col, agg_filter, d_row_gids, num_rows, ng, d_zbeg.As<uint16_t>(),
+                d_zend.As<uint16_t>(), d_zdesc.As<GroupedQHistZoomDesc>(), num_zoom,
+                d_zhist.As<uint32_t>(), d_zmin.As<uint64_t>(), d_zmax.As<uint64_t>());
+        }
         if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
 
         std::vector<uint32_t> h_zhist(static_cast<size_t>(num_zoom) * 256u, 0u);

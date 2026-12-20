@@ -317,6 +317,22 @@ TQEX_UTF8_HD uint32_t LookupUnicodeCase(uint32_t cp) {
                        : cp;
         }
     }
+    // O(1) register-only fast paths for Cyrillic core and verified uncased BMP blocks.
+    if (cp >= 0x0400u && cp <= 0x045Fu) {
+        if constexpr (ToUpper) {
+            if (cp >= 0x0430u && cp <= 0x044Fu) return cp - 32u;
+            if (cp >= 0x0450u) return cp - 80u;
+            return cp;
+        } else {
+            if (cp >= 0x0410u && cp <= 0x042Fu) return cp + 32u;
+            if (cp <= 0x040Fu) return cp + 80u;
+            return cp;
+        }
+    }
+    if ((cp >= 0x2000u && cp <= 0x20FFu) || (cp >= 0x2E00u && cp <= 0xA63Fu) ||
+        (cp >= 0xAC00u && cp <= 0xFEFFu)) {
+        return cp;
+    }
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     const UnicodeCaseRun *table = ToUpper ? kUnicodeUpperDev : kUnicodeLowerDev;
 #else
@@ -373,24 +389,84 @@ TQEX_UTF8_HD uint32_t WriteUtf8Codepoint(uint8_t *__restrict__ dp, uint32_t cp) 
     return 4u;
 }
 
+// Register-only UTF-8 validator and codepoint counter for LENGTH(LOWER/UPPER(...)).
+// Every valid Unicode codepoint U+0000..U+10FFFF maps 1-to-1 under utf8proc LOWER/UPPER, so
+// codepoint length equals validated UTF-8 codepoint count with zero global-memory LUT reads.
+template <bool ToUpper>
+TQEX_UTF8_HD bool MeasureUtf8CaseCpsFastDev(const uint8_t *p, uint32_t len, uint32_t &cps_out) {
+    uint32_t i = 0u;
+    uint32_t cnt = 0u;
+    while (i < len) {
+        const uint8_t b0 = p[i];
+        if (b0 < 0x80u) {
+            if (i + 8u <= len) {
+                uint64_t w = 0ULL;
+                __builtin_memcpy(&w, p + i, 8u);
+                if ((w & 0x8080808080808080ULL) == 0ULL) {
+                    i += 8u;
+                    cnt += 8u;
+                    continue;
+                }
+            }
+            ++i;
+            ++cnt;
+            continue;
+        }
+        if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1u >= len || (p[i + 1u] & 0xC0u) != 0x80u) return false;
+            i += 2u;
+            ++cnt;
+            continue;
+        }
+        if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2u >= len) return false;
+            const uint8_t b1 = p[i + 1u];
+            const uint8_t b2 = p[i + 2u];
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
+            if ((b0 == 0xE0u && b1 < 0xA0u) || (b0 == 0xEDu && b1 >= 0xA0u)) return false;
+            i += 3u;
+            ++cnt;
+            continue;
+        }
+        if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3u >= len) return false;
+            const uint8_t b1 = p[i + 1u];
+            const uint8_t b2 = p[i + 2u];
+            const uint8_t b3 = p[i + 3u];
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) {
+                return false;
+            }
+            if ((b0 == 0xF0u && b1 < 0x90u) || (b0 == 0xF4u && b1 >= 0x90u)) return false;
+            i += 4u;
+            ++cnt;
+            continue;
+        }
+        return false;
+    }
+    cps_out = cnt;
+    return true;
+}
+
 // Validates valid UTF-8 and computes exact output byte length for full-Unicode LOWER/UPPER.
 // Returns true on valid UTF-8; returns false ONLY on malformed/overlong/surrogate byte sequences.
+// Uses O(1) register checks for all invariant UTF-8 byte-length ranges (zero LUT reads on ASCII,
+// Cyrillic, Greek, Latin-1, CJK, Hangul, Kana, punctuation, and all 4-byte supplementary planes).
 template <bool ToUpper>
 TQEX_UTF8_HD bool MeasureUtf8CaseSpan(const uint8_t *p, uint32_t len, uint32_t &out_len) {
     uint32_t i = 0u;
     uint32_t acc = 0u;
     while (i < len) {
-        if (i + 8u <= len) {
-            uint64_t w = 0ULL;
-            __builtin_memcpy(&w, p + i, 8u);
-            if ((w & 0x8080808080808080ULL) == 0ULL) {
-                i += 8u;
-                acc += 8u;
-                continue;
-            }
-        }
         const uint8_t b0 = p[i];
         if (b0 < 0x80u) {
+            if (i + 8u <= len) {
+                uint64_t w = 0ULL;
+                __builtin_memcpy(&w, p + i, 8u);
+                if ((w & 0x8080808080808080ULL) == 0ULL) {
+                    i += 8u;
+                    acc += 8u;
+                    continue;
+                }
+            }
             ++i;
             ++acc;
             continue;
@@ -399,9 +475,25 @@ TQEX_UTF8_HD bool MeasureUtf8CaseSpan(const uint8_t *p, uint32_t len, uint32_t &
             if (i + 1u >= len) return false;
             const uint8_t b1 = p[i + 1u];
             if ((b1 & 0xC0u) != 0x80u) return false;
-            const uint32_t cp =
-                (static_cast<uint32_t>(b0 & 0x1Fu) << 6u) | static_cast<uint32_t>(b1 & 0x3Fu);
-            acc += Utf8CodepointBytes(LookupUnicodeCase<ToUpper>(cp));
+            if constexpr (!ToUpper) {
+                // Only U+0130 (C4 B0 -> 1B) and U+023A/U+023E (C8 BA/BE -> 3B) change byte length.
+                if (b0 == 0xC4u && b1 == 0xB0u) acc += 1u;
+                else if (b0 == 0xC8u && (b1 == 0xBAu || b1 == 0xBEu)) acc += 3u;
+                else acc += 2u;
+            } else {
+                if (b0 > 0xCAu) {
+                    acc += 2u;
+                } else {
+                    const uint32_t cp = (static_cast<uint32_t>(b0 & 0x1Fu) << 6u) |
+                                        static_cast<uint32_t>(b1 & 0x3Fu);
+                    if (cp == 0x00DFu || cp == 0x0131u || cp == 0x017Fu ||
+                        (cp >= 0x023Fu && cp <= 0x029Eu)) {
+                        acc += Utf8CodepointBytes(LookupUnicodeCase<true>(cp));
+                    } else {
+                        acc += 2u;
+                    }
+                }
+            }
             i += 2u;
             continue;
         }
@@ -412,10 +504,33 @@ TQEX_UTF8_HD bool MeasureUtf8CaseSpan(const uint8_t *p, uint32_t len, uint32_t &
             if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return false;
             if (b0 == 0xE0u && b1 < 0xA0u) return false;
             if (b0 == 0xEDu && b1 >= 0xA0u) return false;
-            const uint32_t cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12u) |
-                                (static_cast<uint32_t>(b1 & 0x3Fu) << 6u) |
-                                static_cast<uint32_t>(b2 & 0x3Fu);
-            acc += Utf8CodepointBytes(LookupUnicodeCase<ToUpper>(cp));
+            if constexpr (!ToUpper) {
+                if (b0 != 0xE1u && b0 != 0xE2u && b0 != 0xEAu) {
+                    acc += 3u;
+                } else {
+                    const uint32_t cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12u) |
+                                        (static_cast<uint32_t>(b1 & 0x3Fu) << 6u) |
+                                        static_cast<uint32_t>(b2 & 0x3Fu);
+                    if (cp == 0x1E9Eu || (cp >= 0x2126u && cp <= 0x212Bu) ||
+                        (cp >= 0x2C62u && cp <= 0x2C7Fu) || (cp >= 0xA78Du && cp <= 0xA7C5u)) {
+                        acc += Utf8CodepointBytes(LookupUnicodeCase<false>(cp));
+                    } else {
+                        acc += 3u;
+                    }
+                }
+            } else {
+                if (b0 != 0xE1u && b0 != 0xE2u) {
+                    acc += 3u;
+                } else {
+                    const uint32_t cp = (static_cast<uint32_t>(b0 & 0x0Fu) << 12u) |
+                                        (static_cast<uint32_t>(b1 & 0x3Fu) << 6u) |
+                                        static_cast<uint32_t>(b2 & 0x3Fu);
+                    acc += ((cp >= 0x1C80u && cp <= 0x1C87u) || cp == 0x1FBEu || cp == 0x2C65u ||
+                            cp == 0x2C66u)
+                               ? 2u
+                               : 3u;
+                }
+            }
             i += 3u;
             continue;
         }
@@ -429,11 +544,7 @@ TQEX_UTF8_HD bool MeasureUtf8CaseSpan(const uint8_t *p, uint32_t len, uint32_t &
             }
             if (b0 == 0xF0u && b1 < 0x90u) return false;
             if (b0 == 0xF4u && b1 >= 0x90u) return false;
-            const uint32_t cp = (static_cast<uint32_t>(b0 & 0x07u) << 18u) |
-                                (static_cast<uint32_t>(b1 & 0x3Fu) << 12u) |
-                                (static_cast<uint32_t>(b2 & 0x3Fu) << 6u) |
-                                static_cast<uint32_t>(b3 & 0x3Fu);
-            acc += Utf8CodepointBytes(LookupUnicodeCase<ToUpper>(cp));
+            acc += 4u;
             i += 4u;
             continue;
         }

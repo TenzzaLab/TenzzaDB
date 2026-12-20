@@ -5,10 +5,27 @@
 #pragma once
 
 struct ZeroMatAggSlot { uint64_t val_lo; int64_t val_hi; uint64_t count; };
-struct alignas(64) ZeroMatGroupSlot { uint64_t hash64; uint32_t state, group_id; int32_t rep_rows[kMaxTablesInChain]; };
+struct alignas(64) ZeroMatGroupSlot {
+    uint64_t hash64;
+    uint64_t inline_key0;
+    uint32_t state, group_id;
+    int32_t rep_rows[kMaxTablesInChain];
+    uint8_t inline_key0_null, _pad[3];
+};
+static_assert(sizeof(ZeroMatGroupSlot) == 64u, "ZeroMatGroupSlot must remain 64 bytes");
 struct ZeroMatKeySpecDev { uint32_t col_idx; uint8_t is_expr, dtype, _pad[2]; const InlineExprBundle *expr; };
+enum ZeroMatFastExprKind : uint8_t {
+    kZmFastExprNone = 0u,
+    kZmFastExprCoalesceColConst = 1u,
+    kZmFastExprWidenCastCol = 2u,
+    kZmFastExprConst = 3u,
+    kZmFastExprCaseNullConst = 4u,
+};
 struct ZeroMatAggSpecDev {
     int32_t agg_op; uint32_t col_idx; uint8_t in_dt, out_dt, has_expr, has_fmask;
+    uint8_t fast_expr_kind, fast_const_valid, fast_const2_valid, fast_negate_null;
+    uint64_t fast_const_val;
+    uint64_t fast_const2_val;
     const uint64_t *fmask; const InlineExprBundle *expr;
 };
 struct ZeroMatAggCtxDev {
@@ -76,7 +93,7 @@ __device__ __forceinline__ uint64_t ReadCanonicalFixedKey64(const JoinKeyColumnD
     }
 }
 
-__device__ inline uint64_t HashZeroMatRow(const ZeroMatAggCtxDev &c, const int32_t *rids) {
+__device__ __noinline__ uint64_t HashZeroMatRow(const ZeroMatAggCtxDev &c, const int32_t *rids) {
     uint64_t h = 0x517CC1B727220A95ULL;
     for (uint32_t k = 0u; k < c.num_keys; ++k) {
         const auto &ks = c.keys[k];
@@ -111,7 +128,7 @@ __device__ inline uint64_t HashZeroMatRow(const ZeroMatAggCtxDev &c, const int32
     return (h == 0ULL) ? 1ULL : h;
 }
 
-__device__ inline bool ZeroMatRowsEq(const ZeroMatAggCtxDev &c, const int32_t *ra, const int32_t *rb) {
+__device__ __noinline__ bool ZeroMatRowsEq(const ZeroMatAggCtxDev &c, const int32_t *ra, const int32_t *rb) {
     for (uint32_t k = 0u; k < c.num_keys; ++k) {
         const auto &ks = c.keys[k];
         if (ks.is_expr) {
@@ -156,6 +173,71 @@ __device__ inline bool ZeroMatRowsEq(const ZeroMatAggCtxDev &c, const int32_t *r
     return true;
 }
 
+__device__ __forceinline__ void LoadFastZeroMatAggValue(
+    const ZeroMatAggSpecDev &as, const MultiTableColDev &mc,
+    const int32_t *rids, uint64_t &sv, bool &ok) {
+    sv = 0ULL;
+    ok = false;
+    if (as.fast_expr_kind == kZmFastExprConst) {
+        sv = as.fast_const_val;
+        ok = (as.fast_const_valid != 0u);
+        return;
+    }
+    const int32_t r = rids[mc.table_idx];
+    if (as.fast_expr_kind == kZmFastExprCaseNullConst) {
+        const bool col_valid = (r >= 0) && tqex_expr::ColRowValid(mc.col, static_cast<uint64_t>(r));
+        const bool cond = (as.fast_negate_null != 0u) ? col_valid : !col_valid;
+        sv = cond ? as.fast_const_val : as.fast_const2_val;
+        ok = cond ? (as.fast_const_valid != 0u) : (as.fast_const2_valid != 0u);
+        return;
+    }
+    if (r >= 0) {
+        const uint64_t ur = static_cast<uint64_t>(r);
+        if (as.agg_op == TQEX_GAGG_OP_COUNT &&
+            (as.fast_expr_kind == kZmFastExprNone || as.fast_expr_kind == kZmFastExprWidenCastCol)) {
+            ok = tqex_expr::ColRowValid(mc.col, ur);
+            return;
+        }
+        tqex_expr::LoadScalar64FromCol(mc.col, ur, sv, ok);
+    }
+    if (as.fast_expr_kind == kZmFastExprCoalesceColConst && !ok) {
+        sv = as.fast_const_val;
+        ok = (as.fast_const_valid != 0u);
+    }
+}
+
+__device__ __forceinline__ void AccumZeroMatFastOne(const ZeroMatAggSpecDev &as,
+                                                    const MultiTableColDev &mc,
+                                                    const int32_t *rids,
+                                                    ZeroMatAggSlot &acc) {
+    if (as.agg_op == TQEX_GAGG_OP_COUNT_STAR) {
+        ++acc.count;
+        return;
+    }
+    uint64_t sv = 0ULL;
+    bool ok = false;
+    LoadFastZeroMatAggValue(as, mc, rids, sv, ok);
+    if (!ok) return;
+    ++acc.count;
+    if (as.agg_op == TQEX_GAGG_OP_SUM_I128) {
+        const int64_t ahi =
+            (tqex_expr::IsSignedIntDType(as.in_dt) && static_cast<int64_t>(sv) < 0LL) ? -1LL : 0LL;
+        const uint64_t nlo = acc.val_lo + sv;
+        acc.val_hi += ahi + ((nlo < acc.val_lo) ? 1LL : 0LL);
+        acc.val_lo = nlo;
+    } else if (as.agg_op == TQEX_GAGG_OP_SUM_F64 || as.agg_op == TQEX_GAGG_OP_AVG) {
+        const double cur = tqex_semantics::BitsToDouble(acc.val_lo);
+        const double add = tqex_expr::Scalar64ToDouble(as.in_dt, sv);
+        acc.val_lo = tqex_semantics::DoubleToBits(tqex_semantics::CanonicalizeF64(cur + add));
+    } else if (as.agg_op == TQEX_GAGG_OP_MIN) {
+        const uint64_t k = ScalarToOrderKey(as.in_dt, sv);
+        if (k < acc.val_lo) acc.val_lo = k;
+    } else if (as.agg_op == TQEX_GAGG_OP_MAX) {
+        const uint64_t k = ScalarToOrderKey(as.in_dt, sv);
+        if (k > acc.val_lo) acc.val_lo = k;
+    }
+}
+
 __device__ inline void LoadZeroMatAggValue(const ZeroMatAggCtxDev &c, const ZeroMatAggSpecDev &as,
                                            const int32_t *rids, uint64_t &sv, TqexTcrI128 &v128,
                                            bool &ok) {
@@ -163,8 +245,15 @@ __device__ inline void LoadZeroMatAggValue(const ZeroMatAggCtxDev &c, const Zero
     v128 = {0ULL, 0LL};
     ok = false;
     if (as.has_expr && as.expr) {
-        tqex_expr::ExprStrSlice sl{};
-        EvalExprBundle(*as.expr, c.cols, rids, sv, sl, ok, c.ovf_flag);
+        if (as.fast_expr_kind == kZmFastExprConst) {
+            sv = as.fast_const_val;
+            ok = (as.fast_const_valid != 0u);
+        } else if (as.fast_expr_kind != kZmFastExprNone) {
+            LoadFastZeroMatAggValue(as, c.cols[as.col_idx], rids, sv, ok);
+        } else {
+            tqex_expr::ExprStrSlice sl{};
+            EvalExprBundle(*as.expr, c.cols, rids, sv, sl, ok, c.ovf_flag);
+        }
     } else {
         const auto &mc = c.cols[as.col_idx];
         const int32_t r = rids[mc.table_idx];
@@ -462,6 +551,51 @@ struct ZeroMatBlockPreAgg {
     }
 };
 
+__device__ __forceinline__ bool LookupOrInsertZeroMatInlineKey0(
+    const ZeroMatAggCtxDev &c, uint64_t k0_raw, bool k0_is_null,
+    const int32_t *rids, uint32_t &gid_out) {
+    uint64_t h = CombineHash64(0x517CC1B727220A95ULL,
+                               k0_is_null ? 0xD1B54A32D192ED03ULL : SplitMix64(k0_raw));
+    if (h == 0ULL) h = 1ULL;
+    const uint8_t knull = k0_is_null ? 1u : 0u;
+    uint64_t pos = h & c.ht_mask;
+    uint64_t probes = 0ULL;
+    while (probes <= c.ht_mask) {
+        const uint32_t st = AtomicLoadAcqU32(&c.gslots[pos].state);
+        if (st == 0u) {
+            if (AtomicCasAcqRelU32(&c.gslots[pos].state, 0u, 1u)) {
+                const uint32_t ng = atomicAdd(c.num_groups, 1u);
+                c.gslots[pos].hash64 = h;
+                c.gslots[pos].inline_key0 = k0_raw;
+                c.gslots[pos].inline_key0_null = knull;
+                c.gslots[pos].group_id = ng;
+                for (uint32_t t = 0u; t < c.num_tables; ++t) c.gslots[pos].rep_rows[t] = rids[t];
+                if (ng < c.group_cap) {
+                    int32_t *dst = c.greps + static_cast<size_t>(ng) * kMaxTablesInChain;
+                    for (uint32_t t = 0u; t < c.num_tables; ++t) dst[t] = rids[t];
+                } else {
+                    atomicOr(c.cap_err, 1u);
+                }
+                (void)AtomicCasAcqRelU32(&c.gslots[pos].state, 1u, 2u);
+                gid_out = ng;
+                return ng < c.group_cap;
+            }
+            continue;
+        }
+        if (st == 1u) continue;
+        if (c.gslots[pos].hash64 == h &&
+            c.gslots[pos].inline_key0_null == knull &&
+            (k0_is_null || c.gslots[pos].inline_key0 == k0_raw)) {
+            gid_out = c.gslots[pos].group_id;
+            return gid_out < c.group_cap;
+        }
+        pos = (pos + 1ULL) & c.ht_mask;
+        ++probes;
+    }
+    atomicOr(c.cap_err, 1u);
+    return false;
+}
+
 __device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int32_t *rids,
                                             ZeroMatBlockPreAgg *pre = nullptr) {
     const int32_t prow = rids[c.num_tables - 1u];
@@ -477,7 +611,8 @@ __device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int
     const bool inline_k0 = IsZeroMatInlineFixedKey(c);
     bool k0_is_null = false;
     uint64_t k0_raw = 0ULL;
-    uint64_t h = 0ULL;
+    uint32_t gid = 0u;
+    bool found = false;
     if (inline_k0) {
         const auto &kc = c.raw_kcols[0];
         const int32_t r0 = rids[c.raw_ktbl[0]];
@@ -492,39 +627,38 @@ __device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int
             AccumulateZeroMatRowLocal(c, rids, pre->reg_acc);
             return;
         }
-        h = CombineHash64(0x517CC1B727220A95ULL,
-                          k0_is_null ? 0xD1B54A32D192ED03ULL : SplitMix64(k0_raw));
-        if (h == 0ULL) h = 1ULL;
+        found = LookupOrInsertZeroMatInlineKey0(c, k0_raw, k0_is_null, rids, gid);
     } else {
-        h = HashZeroMatRow(c, rids);
-    }
-
-    uint32_t gid = 0u;
-    uint64_t pos = h & c.ht_mask, probes = 0ULL; bool found = false;
-    while (!found && probes <= c.ht_mask) {
-        uint32_t st = c.gslots[pos].state;
-        if (st != 2u) {
-            st = AtomicLoadAcqU32(&c.gslots[pos].state);
-        }
-        if (st == 0u) {
-            if (AtomicCasAcqRelU32(&c.gslots[pos].state, 0u, 1u)) {
-                const uint32_t ng = atomicAdd(c.num_groups, 1u);
-                c.gslots[pos].hash64 = h; c.gslots[pos].group_id = ng;
-                for (uint32_t t = 0u; t < c.num_tables; ++t) c.gslots[pos].rep_rows[t] = rids[t];
-                if (ng < c.group_cap) {
-                    int32_t *dst = c.greps + static_cast<size_t>(ng) * kMaxTablesInChain;
-                    for (uint32_t t = 0u; t < c.num_tables; ++t) dst[t] = rids[t];
-                } else { atomicOr(c.cap_err, 1u); }
-                (void)AtomicCasAcqRelU32(&c.gslots[pos].state, 1u, 2u);
-                gid = ng; found = true; break;
+        const uint64_t h = HashZeroMatRow(c, rids);
+        uint64_t pos = h & c.ht_mask, probes = 0ULL;
+        while (!found && probes <= c.ht_mask) {
+            uint32_t st = c.gslots[pos].state;
+            if (st != 2u) {
+                st = AtomicLoadAcqU32(&c.gslots[pos].state);
             }
-            continue;
+            if (st == 0u) {
+                if (AtomicCasAcqRelU32(&c.gslots[pos].state, 0u, 1u)) {
+                    const uint32_t ng = atomicAdd(c.num_groups, 1u);
+                    c.gslots[pos].hash64 = h;
+                    c.gslots[pos].inline_key0 = 0ULL;
+                    c.gslots[pos].inline_key0_null = 0u;
+                    c.gslots[pos].group_id = ng;
+                    for (uint32_t t = 0u; t < c.num_tables; ++t) c.gslots[pos].rep_rows[t] = rids[t];
+                    if (ng < c.group_cap) {
+                        int32_t *dst = c.greps + static_cast<size_t>(ng) * kMaxTablesInChain;
+                        for (uint32_t t = 0u; t < c.num_tables; ++t) dst[t] = rids[t];
+                    } else { atomicOr(c.cap_err, 1u); }
+                    (void)AtomicCasAcqRelU32(&c.gslots[pos].state, 1u, 2u);
+                    gid = ng; found = true; break;
+                }
+                continue;
+            }
+            if (st == 1u) continue;
+            if (c.gslots[pos].hash64 == h && ZeroMatRowsEq(c, rids, c.gslots[pos].rep_rows)) {
+                gid = c.gslots[pos].group_id; found = true; break;
+            }
+            pos = (pos + 1ULL) & c.ht_mask; ++probes;
         }
-        if (st == 1u) continue;
-        if (c.gslots[pos].hash64 == h && ZeroMatRowsEq(c, rids, c.gslots[pos].rep_rows)) {
-            gid = c.gslots[pos].group_id; found = true; break;
-        }
-        pos = (pos + 1ULL) & c.ht_mask; ++probes;
     }
     if (!found || gid >= c.group_cap) { atomicOr(c.cap_err, 1u); return; }
 
@@ -707,6 +841,185 @@ struct PreparedZeroMatHost {
     const uint64_t *gfmask = nullptr;
 };
 
+inline bool IsNoopWidenCast64(uint8_t src_dt, uint8_t dst_dt, uint8_t flags) {
+    if ((flags & tqex_expr_cast::kLogicalCast) != 0u) return false;
+    if (src_dt == dst_dt) return src_dt != TQEX_TCR_VARCHAR && src_dt != TQEX_TCR_I128;
+    if (tqex_expr::IsSignedIntDType(src_dt) && tqex_expr::IsSignedIntDType(dst_dt)) {
+        return FixedWidth(dst_dt) >= FixedWidth(src_dt);
+    }
+    if (tqex_expr::IsUnsignedIntDType(src_dt) && tqex_expr::IsUnsignedIntDType(dst_dt)) {
+        return FixedWidth(dst_dt) >= FixedWidth(src_dt);
+    }
+    if (tqex_expr::IsUnsignedIntDType(src_dt) && tqex_expr::IsSignedIntDType(dst_dt)) {
+        return FixedWidth(dst_dt) > FixedWidth(src_dt);
+    }
+    return false;
+}
+
+inline void TryClassifyFastZeroMatExpr(const InlineExprBundle &b,
+                                       const std::vector<TqexTcrColumnView> &cflat,
+                                       ZeroMatAggSpecDev &d) {
+    const TqexExprProgramDesc &p = b.prog;
+    if (b.meta.uses_varchar || b.meta.uses_int128 || p.output_dtype == TQEX_TCR_VARCHAR ||
+        p.output_dtype == TQEX_TCR_I128 || p.num_instructions == 0u || p.num_instructions > 8u ||
+        p.output_reg >= 16u) {
+        return;
+    }
+    enum ZmRegKind : uint8_t {
+        kZmRegUnk = 0u,
+        kZmRegCol = 1u,
+        kZmRegConst = 2u,
+        kZmRegIsNull = 3u,
+        kZmRegCoalesce = 4u,
+        kZmRegCaseNull = 5u
+    };
+    struct ZmRegState {
+        ZmRegKind kind = kZmRegUnk;
+        uint32_t col = 0u;
+        uint8_t dt = 0u;
+        uint8_t negate = 0u;
+        uint8_t v1 = 0u;
+        uint8_t v2 = 0u;
+        uint64_t c1 = 0ULL;
+        uint64_t c2 = 0ULL;
+    };
+    ZmRegState regs[16]{};
+    for (uint16_t pc = 0u; pc < p.num_instructions; ++pc) {
+        const auto &ins = p.instructions[pc];
+        if (ins.dst_reg >= 16u) return;
+        ZmRegState next{};
+        switch (ins.opcode) {
+        case TQEX_EOP_COLUMN: {
+            if (ins.src0_reg >= cflat.size()) return;
+            const uint8_t cdt = static_cast<uint8_t>(cflat[ins.src0_reg].dtype);
+            if (cdt == TQEX_TCR_VARCHAR || cdt == TQEX_TCR_I128) return;
+            next.kind = kZmRegCol;
+            next.col = ins.src0_reg;
+            next.dt = cdt;
+            break;
+        }
+        case TQEX_EOP_CONSTANT: {
+            uint64_t cv = 0ULL;
+            bool cok = false;
+            tqex_expr::EvalConstScalar64(ins, cv, cok);
+            next.kind = kZmRegConst;
+            next.dt = ins.result_type;
+            next.c1 = cv;
+            next.v1 = cok ? 1u : 0u;
+            break;
+        }
+        case TQEX_EOP_REFERENCE: {
+            if (ins.src0_reg >= 16u) return;
+            next = regs[ins.src0_reg];
+            break;
+        }
+        case TQEX_EOP_CAST: {
+            if (ins.src0_reg >= 16u) return;
+            const ZmRegState &src = regs[ins.src0_reg];
+            if ((src.kind == kZmRegCol || src.kind == kZmRegConst ||
+                 src.kind == kZmRegCoalesce || src.kind == kZmRegCaseNull) &&
+                IsNoopWidenCast64(src.dt, ins.result_type, ins.flags)) {
+                next = src;
+                next.dt = ins.result_type;
+            } else {
+                return;
+            }
+            break;
+        }
+        case TQEX_EOP_IS_NULL:
+        case TQEX_EOP_IS_NOT_NULL: {
+            if (ins.src0_reg >= 16u) return;
+            const ZmRegState &src = regs[ins.src0_reg];
+            if (src.kind != kZmRegCol) return;
+            next.kind = kZmRegIsNull;
+            next.col = src.col;
+            next.dt = TQEX_TCR_BOOL;
+            next.negate = (ins.opcode == TQEX_EOP_IS_NOT_NULL) ? 1u : 0u;
+            break;
+        }
+        case TQEX_EOP_COALESCE: {
+            if (ins.src0_reg >= 16u || ins.src1_reg >= 16u) return;
+            const ZmRegState &lhs = regs[ins.src0_reg];
+            const ZmRegState &rhs = regs[ins.src1_reg];
+            if (lhs.kind == kZmRegCol && rhs.kind == kZmRegConst &&
+                lhs.dt == ins.result_type && rhs.dt == ins.result_type) {
+                next.kind = kZmRegCoalesce;
+                next.col = lhs.col;
+                next.dt = ins.result_type;
+                next.c1 = rhs.c1;
+                next.v1 = rhs.v1;
+            } else {
+                return;
+            }
+            break;
+        }
+        case TQEX_EOP_CASE_WHEN: {
+            if (ins.src0_reg >= 16u || ins.src1_reg >= 16u || ins.src2_reg >= 16u) return;
+            const ZmRegState &cond = regs[ins.src0_reg];
+            const ZmRegState &tv = regs[ins.src1_reg];
+            const ZmRegState &ev = regs[ins.src2_reg];
+            if (cond.kind != kZmRegIsNull) return;
+            if (tv.kind == kZmRegConst && ev.kind == kZmRegConst &&
+                tv.dt == ins.result_type && ev.dt == ins.result_type) {
+                next.kind = kZmRegCaseNull;
+                next.col = cond.col;
+                next.dt = ins.result_type;
+                next.negate = cond.negate;
+                next.c1 = tv.c1;
+                next.v1 = tv.v1;
+                next.c2 = ev.c1;
+                next.v2 = ev.v1;
+            } else if (cond.negate != 0u && tv.kind == kZmRegCol && tv.col == cond.col &&
+                       ev.kind == kZmRegConst && tv.dt == ins.result_type &&
+                       ev.dt == ins.result_type) {
+                next.kind = kZmRegCoalesce;
+                next.col = tv.col;
+                next.dt = ins.result_type;
+                next.c1 = ev.c1;
+                next.v1 = ev.v1;
+            } else if (cond.negate == 0u && ev.kind == kZmRegCol && ev.col == cond.col &&
+                       tv.kind == kZmRegConst && ev.dt == ins.result_type &&
+                       tv.dt == ins.result_type) {
+                next.kind = kZmRegCoalesce;
+                next.col = ev.col;
+                next.dt = ins.result_type;
+                next.c1 = tv.c1;
+                next.v1 = tv.v1;
+            } else {
+                return;
+            }
+            break;
+        }
+        default:
+            return;
+        }
+        regs[ins.dst_reg] = next;
+    }
+    const ZmRegState &out = regs[p.output_reg];
+    if (out.dt != p.output_dtype) return;
+    if (out.kind == kZmRegConst) {
+        d.fast_expr_kind = kZmFastExprConst;
+        d.fast_const_val = out.c1;
+        d.fast_const_valid = out.v1;
+    } else if (out.kind == kZmRegCol) {
+        d.col_idx = out.col;
+        d.fast_expr_kind = kZmFastExprWidenCastCol;
+    } else if (out.kind == kZmRegCoalesce) {
+        d.col_idx = out.col;
+        d.fast_expr_kind = kZmFastExprCoalesceColConst;
+        d.fast_const_val = out.c1;
+        d.fast_const_valid = out.v1;
+    } else if (out.kind == kZmRegCaseNull) {
+        d.col_idx = out.col;
+        d.fast_expr_kind = kZmFastExprCaseNullConst;
+        d.fast_negate_null = out.negate;
+        d.fast_const_val = out.c1;
+        d.fast_const_valid = out.v1;
+        d.fast_const2_val = out.c2;
+        d.fast_const2_valid = out.v2;
+    }
+}
+
 int32_t PrepareZeroMatHost(const TqexJoinPlanDesc *plan, TqexJoinResultDesc *res,
                            const std::vector<TqexTcrColumnView> &cflat,
                            const std::vector<uint8_t> &ctbl, uint32_t ntables, OwnedTempPool &pool,
@@ -751,8 +1064,11 @@ int32_t PrepareZeroMatHost(const TqexJoinPlanDesc *plan, TqexJoinResultDesc *res
         TQEX_HJ_CHK(as.val_transform != TQEX_GAGG_VAL_IDENTITY, TQEX_JOIN_ERR_UNSUPPORTED);
         TQEX_HJ_CHK(as.agg_op < TQEX_GAGG_OP_COUNT_STAR || as.agg_op > TQEX_GAGG_OP_MAX, TQEX_JOIN_ERR_UNSUPPORTED);
         const int32_t out_dt = ar->out_agg_cols[a].dtype;
-        ZeroMatAggSpecDev d{as.agg_op, 0u, 0u, static_cast<uint8_t>(out_dt), 0u,
-                            as.has_filter_mask ? uint8_t(1u) : uint8_t(0u), as.d_filter_bitmask_or_null, nullptr};
+        ZeroMatAggSpecDev d{};
+        d.agg_op = as.agg_op;
+        d.out_dt = static_cast<uint8_t>(out_dt);
+        d.has_fmask = as.has_filter_mask ? uint8_t(1u) : uint8_t(0u);
+        d.fmask = as.d_filter_bitmask_or_null;
         if (as.agg_op != TQEX_GAGG_OP_COUNT_STAR) {
             if (as.has_expr_input) {
                 TQEX_HJ_CHK(!as.expr_input_or_null, TQEX_JOIN_ERR_INVALID_ARG);
@@ -760,6 +1076,7 @@ int32_t PrepareZeroMatHost(const TqexJoinPlanDesc *plan, TqexJoinResultDesc *res
                 const int32_t rc = ValidateMultiTableExpr(as.expr_input_or_null, cflat, -1, b.meta);
                 if (rc != TQEX_JOIN_OK) return rc;
                 d.has_expr = 1u; d.in_dt = b.prog.output_dtype;
+                TryClassifyFastZeroMatExpr(b, cflat, d);
                 o.aexpr_idx[a] = static_cast<int32_t>(o.aexprs.size()); o.aexprs.push_back(b);
             } else {
                 TQEX_HJ_CHK(as.value_col_idx >= cflat.size(), TQEX_JOIN_ERR_INVALID_ARG);

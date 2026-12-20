@@ -3,6 +3,7 @@
 // Streaming GPU Global Dictionary Builder + Core Resident TileLang TCR GPU Operators.
 // Zero LibTorch dependency; compiles identically for NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 #include "tqex_gpu_column_store_internal.hpp"
+#include "runtime/tcr_workspace_policy.hpp"
 #include "tqex_fast_pool.hpp"
 #include "tqex_gpu_codec_c_api.h"
 #include "runtime/tcr_prim_compat.hpp"
@@ -95,7 +96,7 @@ namespace tqex_gpu_store_internal {
 
 static void DrainLocalDictScratchPool();
 
-static void TryTrimOptionalTcrPool(int device_id) {
+static void TryTrimOptionalTcrPool(int device_id, size_t keep_bytes = 0u) {
     (void)device_id;
 #if !defined(_WIN32)
     typedef void (*TcrPoolTrimFn)(size_t);
@@ -116,8 +117,10 @@ static void TryTrimOptionalTcrPool(int device_id) {
         return fn;
     }();
     if (s_trim_fn) {
-        s_trim_fn(0u);
+        s_trim_fn(keep_bytes);
     }
+#else
+    (void)keep_bytes;
 #endif
 }
 
@@ -224,6 +227,27 @@ static void EnsureVramHeadroomOutsideLock(size_t incoming_bytes, uint64_t raw_re
     const uint64_t total_u64 = static_cast<uint64_t>(total_b);
     const uint64_t reserve = std::min<uint64_t>(raw_reserve, total_u64 / 3ULL);
     const uint64_t inc_u64 = static_cast<uint64_t>(incoming_bytes);
+    const uint64_t soft_reserve = tqex_workspace::SoftHeadroomBytes(total_u64, reserve);
+    const uint64_t soft_need =
+        (inc_u64 <= std::numeric_limits<uint64_t>::max() - soft_reserve)
+            ? (inc_u64 + soft_reserve)
+            : inc_u64;
+    if (static_cast<uint64_t>(free_b) < soft_need) {
+        DrainNonTcrIdleScratchPools();
+        if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
+            (void)hipGetLastError();
+            return;
+        }
+        if (static_cast<uint64_t>(free_b) < soft_need) {
+            const size_t soft_keep = static_cast<size_t>(
+                std::min<uint64_t>(1024ULL << 20, total_u64 / 24ULL));
+            TryTrimOptionalTcrPool(0, soft_keep);
+            if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
+                (void)hipGetLastError();
+                return;
+            }
+        }
+    }
     const uint64_t need =
         (inc_u64 <= std::numeric_limits<uint64_t>::max() - reserve) ? (inc_u64 + reserve) : inc_u64;
     if (static_cast<uint64_t>(free_b) >= need) {

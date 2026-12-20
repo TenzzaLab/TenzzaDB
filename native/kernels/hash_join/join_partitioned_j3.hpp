@@ -43,6 +43,46 @@ __device__ __forceinline__ uint32_t J3Hash32FromHash64(uint64_t h) {
     return (h32 == 0u) ? 1u : h32;
 }
 
+inline uint64_t J3PartSlotsFor(uint64_t bc) {
+    return (bc == 0ULL) ? 0ULL : NextPow2(std::max<uint64_t>(64ULL, bc + (bc >> 1u) + 1ULL));
+}
+
+inline bool J3ProbeCanHaveInactive(const TqexJoinPlanDesc *plan,
+                                   const std::vector<JoinKeyColumnDevice> &hp,
+                                   uint32_t equi_nk, uint32_t tail_count) {
+    const bool jk_needs =
+        (plan->join_kind == TQEX_JOIN_LEFT || plan->join_kind == TQEX_JOIN_FULL ||
+         plan->join_kind == TQEX_JOIN_ANTI || plan->join_kind == TQEX_JOIN_MARK ||
+         plan->join_kind == TQEX_JOIN_SINGLE);
+    if (!jk_needs) return false;
+    if (MakeBloomDev(plan->bloom_pushdown_or_null).enabled) return true;
+    const uint32_t ndfm = tail_count ? 0u : plan->is_not_distinct_from_mask;
+    for (uint32_t k = 0u; k < equi_nk; ++k) {
+        const bool ndf = (hp[k].is_not_distinct_from != 0u) || IsNotDistinctFromBit(ndfm, k);
+        if (!ndf && hp[k].has_nulls != 0u) return true;
+    }
+    return false;
+}
+
+inline bool J3ShouldCacheHashes(const TqexJoinPlanDesc *plan,
+                                const std::vector<JoinKeyColumnDevice> &hb,
+                                const std::vector<JoinKeyColumnDevice> &hp,
+                                uint32_t equi_nk, uint64_t brows, uint64_t prows) {
+    bool has_varchar = false;
+    for (uint32_t k = 0u; k < equi_nk; ++k) {
+        if (hb[k].dtype == TQEX_TCR_VARCHAR || hp[k].dtype == TQEX_TCR_VARCHAR) {
+            has_varchar = true;
+            break;
+        }
+    }
+    if (equi_nk <= 1u && !has_varchar) return false;
+    const uint64_t max_rows = std::max(brows, prows);
+    const uint64_t hash_bytes = max_rows * sizeof(uint64_t);
+    if (hash_bytes > (512ULL << 20)) return false;
+    if (plan->vram_budget_bytes > 0ULL && hash_bytes * 2ULL > plan->vram_budget_bytes) return false;
+    return true;
+}
+
 inline uint32_t ChooseJ3PartBits(const TqexJoinPlanDesc *p, uint64_t brows, bool dedup_build,
                                  int32_t dev) {
     const auto &prof = tqex_hw::GetGpuDeviceProfile(dev);
@@ -55,7 +95,7 @@ inline uint32_t ChooseJ3PartBits(const TqexJoinPlanDesc *p, uint64_t brows, bool
     uint32_t bits = std::min<uint32_t>(max_bits, 6u);
     while (bits < max_bits) {
         const uint64_t p_rows = (brows + (1ULL << bits) - 1ULL) >> bits;
-        const uint64_t p_ht = NextPow2(std::max<uint64_t>(64ULL, p_rows * 2ULL)) * sizeof(J3ChainSlot8) +
+        const uint64_t p_ht = J3PartSlotsFor(p_rows) * sizeof(J3ChainSlot8) +
                               (dedup_build ? 0ULL : p_rows * sizeof(uint32_t));
         const bool fits_l2 = (p_ht <= l2_target);
         const bool fits_vram = (vram_part_cap == 0ULL || p_ht <= vram_part_cap);
@@ -77,9 +117,11 @@ inline uint32_t ChooseJ3HistBlocks(uint64_t rows, int32_t dev) {
 __global__ void J3BlockHistKernel(const JoinKeyColumnDevice *keys, uint32_t nk, uint32_t ndfm,
                                   uint64_t rows, uint32_t pbits, JoinBloomDev bl,
                                   const uint64_t *d_probe_fmask, bool is_build, uint8_t *d_st,
-                                  uint32_t *d_blk_hist, uint32_t *d_has_nr, U64 *d_pruned) {
+                                  uint64_t *d_tmp_hash, uint32_t *d_blk_hist, uint32_t *d_has_nr,
+                                  uint32_t *d_has_inact, U64 *d_pruned) {
     __shared__ uint32_t s_hist[kJ3MaxParts];
     __shared__ uint64_t s_pruned[kBlockThreads];
+    __shared__ uint32_t s_has_inact;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t nparts = 1u << pbits;
@@ -89,34 +131,76 @@ __global__ void J3BlockHistKernel(const JoinKeyColumnDevice *keys, uint32_t nk, 
     const uint32_t total_bins = nparts * copies;
     const uint32_t sub_off = (tid & (copies - 1u)) * nparts;
     for (uint32_t b = tid; b < total_bins; b += kBlockThreads) s_hist[b] = 0u;
+    if (tid == 0u) s_has_inact = 0u;
     __syncthreads();
+
+    const bool single_fixed =
+        (nk == 1u && IsFixed64JoinKeyDType(keys[0].dtype) && ndfm == 0u &&
+         keys[0].is_not_distinct_from == 0u);
+    const JoinFixedKeyView k0 = single_fixed ? MakeJoinFixedKeyView(keys[0]) : JoinFixedKeyView{};
+    const bool bloom_zm_signed =
+        !is_build && bl.enabled && bl.has_zonemap && single_fixed &&
+        (k0.dtype == TQEX_TCR_I8 || k0.dtype == TQEX_TCR_I16 ||
+         k0.dtype == TQEX_TCR_I32 || k0.dtype == TQEX_TCR_I64);
 
     const uint64_t rows_per_blk = (rows + gridDim.x - 1ULL) / gridDim.x;
     const uint64_t r_beg = static_cast<uint64_t>(blockIdx.x) * rows_per_blk;
     const uint64_t r_end = (r_beg + rows_per_blk < rows) ? (r_beg + rows_per_blk) : rows;
 
     uint64_t my_pruned = 0ULL;
+    uint32_t my_inact = 0u;
     for (uint64_t r = r_beg + tid; r < r_end; r += kBlockThreads) {
         if (!is_build && d_probe_fmask != nullptr && !RowIsValid(d_probe_fmask, r)) {
             if (d_st != nullptr) d_st[r] = 3u;
+            if (d_tmp_hash != nullptr) d_tmp_hash[r] = 0ULL;
             continue;
         }
         bool nr = false;
-        const uint64_t h = HashMultiKeyRow(keys, nk, ndfm, r, nr);
+        uint64_t k0_val = 0ULL;
+        uint64_t h = 0ULL;
+        if (single_fixed) {
+            k0_val = ReadCanonicalFixedKey64Fast(k0, r, nr);
+            if (!nr) h = HashSingleFixedKey(k0_val);
+        } else {
+            h = HashMultiKeyRowCold(keys, nk, ndfm, r, nr);
+        }
         if (nr) {
             if (is_build && d_has_nr != nullptr) atomicOr(d_has_nr, 1u);
+            if (!is_build) my_inact = 1u;
             if (d_st != nullptr) d_st[r] = 1u;
+            if (d_tmp_hash != nullptr) d_tmp_hash[r] = 0ULL;
             continue;
         }
-        if (!is_build && !BloomPass(bl, keys, nk, r, h)) {
-            if (d_st != nullptr) d_st[r] = 2u;
-            ++my_pruned;
-            continue;
+        if (!is_build && bl.enabled) {
+            bool bpass = true;
+            if (single_fixed) {
+                if (bl.has_zonemap && bl.build_row_count == 0ULL) {
+                    bpass = false;
+                } else if (bloom_zm_signed &&
+                           (static_cast<int64_t>(k0_val) < bl.min_i64 ||
+                            static_cast<int64_t>(k0_val) > bl.max_i64)) {
+                    bpass = false;
+                } else if (bl.d_words && bl.num_blocks > 0ULL &&
+                           !BloomBlockTest(bl.d_words, bl.num_blocks, h)) {
+                    bpass = false;
+                }
+            } else {
+                bpass = BloomPass(bl, keys, nk, r, h);
+            }
+            if (!bpass) {
+                my_inact = 1u;
+                if (d_st != nullptr) d_st[r] = 2u;
+                if (d_tmp_hash != nullptr) d_tmp_hash[r] = 0ULL;
+                ++my_pruned;
+                continue;
+            }
         }
         if (d_st != nullptr) d_st[r] = 0u;
+        if (d_tmp_hash != nullptr) d_tmp_hash[r] = h;
         const uint32_t part = static_cast<uint32_t>((h >> sh) & pm);
         atomicAdd(&s_hist[sub_off + part], 1u);
     }
+    if (!is_build && my_inact != 0u) s_has_inact = 1u;
     __syncthreads();
 
     const uint32_t g = gridDim.x;
@@ -127,6 +211,9 @@ __global__ void J3BlockHistKernel(const JoinKeyColumnDevice *keys, uint32_t nk, 
     }
     if (blockIdx.x == 0u && tid == 0u) {
         d_blk_hist[static_cast<size_t>(nparts) * g] = 0u;
+    }
+    if (!is_build && tid == 0u && s_has_inact != 0u && d_has_inact != nullptr) {
+        atomicOr(d_has_inact, 1u);
     }
     if (!is_build && bl.enabled && d_pruned != nullptr) {
         const uint64_t bp = BlockReduceSum256U64(my_pruned, s_pruned);
@@ -145,8 +232,8 @@ __global__ void J3ExtractPartOffsKernel(const uint32_t *d_blk_off, uint32_t npar
 __global__ void J3BlockScatterKernel(const JoinKeyColumnDevice *keys, uint32_t nk, uint32_t ndfm,
                                      uint64_t rows, uint32_t pbits, JoinBloomDev bl,
                                      const uint64_t *d_probe_fmask, bool is_build,
-                                     const uint8_t *d_st, const uint32_t *d_blk_off,
-                                     J3PartEntry *d_entries) {
+                                     const uint8_t *d_st, const uint64_t *d_tmp_hash,
+                                     const uint32_t *d_blk_off, J3PartEntry *d_entries) {
     __shared__ uint32_t s_cur[kJ3MaxParts];
 
     const uint32_t tid = threadIdx.x;
@@ -163,6 +250,26 @@ __global__ void J3BlockScatterKernel(const JoinKeyColumnDevice *keys, uint32_t n
     const uint64_t r_beg = static_cast<uint64_t>(blockIdx.x) * rows_per_blk;
     const uint64_t r_end = (r_beg + rows_per_blk < rows) ? (r_beg + rows_per_blk) : rows;
 
+    if (d_tmp_hash != nullptr) {
+        for (uint64_t r = r_beg + tid; r < r_end; r += kBlockThreads) {
+            const uint64_t h = d_tmp_hash[r];
+            if (h == 0ULL) continue;
+            const uint32_t part = static_cast<uint32_t>((h >> sh) & pm);
+            const uint32_t dst = atomicAdd(&s_cur[part], 1u);
+            d_entries[dst] = {J3Hash32FromHash64(h), static_cast<uint32_t>(r)};
+        }
+        return;
+    }
+
+    const bool single_fixed =
+        (nk == 1u && IsFixed64JoinKeyDType(keys[0].dtype) && ndfm == 0u &&
+         keys[0].is_not_distinct_from == 0u);
+    const JoinFixedKeyView k0 = single_fixed ? MakeJoinFixedKeyView(keys[0]) : JoinFixedKeyView{};
+    const bool bloom_zm_signed =
+        !is_build && d_st == nullptr && bl.enabled && bl.has_zonemap && single_fixed &&
+        (k0.dtype == TQEX_TCR_I8 || k0.dtype == TQEX_TCR_I16 ||
+         k0.dtype == TQEX_TCR_I32 || k0.dtype == TQEX_TCR_I64);
+
     for (uint64_t r = r_beg + tid; r < r_end; r += kBlockThreads) {
         if (d_st != nullptr) {
             if (d_st[r] != 0u) continue;
@@ -170,9 +277,32 @@ __global__ void J3BlockScatterKernel(const JoinKeyColumnDevice *keys, uint32_t n
             continue;
         }
         bool nr = false;
-        const uint64_t h = HashMultiKeyRow(keys, nk, ndfm, r, nr);
-        if (nr) continue;
-        if (d_st == nullptr && !is_build && !BloomPass(bl, keys, nk, r, h)) continue;
+        uint64_t k0_val = 0ULL;
+        uint64_t h = 0ULL;
+        if (single_fixed) {
+            k0_val = ReadCanonicalFixedKey64Fast(k0, r, nr);
+            if (nr) continue;
+            h = HashSingleFixedKey(k0_val);
+        } else {
+            h = HashMultiKeyRowCold(keys, nk, ndfm, r, nr);
+            if (nr) continue;
+        }
+        if (d_st == nullptr && !is_build && bl.enabled) {
+            if (single_fixed) {
+                if (bl.has_zonemap && bl.build_row_count == 0ULL) continue;
+                if (bloom_zm_signed &&
+                    (static_cast<int64_t>(k0_val) < bl.min_i64 ||
+                     static_cast<int64_t>(k0_val) > bl.max_i64)) {
+                    continue;
+                }
+                if (bl.d_words && bl.num_blocks > 0ULL &&
+                    !BloomBlockTest(bl.d_words, bl.num_blocks, h)) {
+                    continue;
+                }
+            } else if (!BloomPass(bl, keys, nk, r, h)) {
+                continue;
+            }
+        }
         const uint32_t part = static_cast<uint32_t>((h >> sh) & pm);
         const uint32_t dst = atomicAdd(&s_cur[part], 1u);
         d_entries[dst] = {J3Hash32FromHash64(h), static_cast<uint32_t>(r)};
@@ -265,8 +395,14 @@ __global__ void J3BatchedBuildKernel(const J3WavePartDesc *parts, uint32_t num_p
     }
 }
 
-__device__ inline int J3CheckCandidate(const CoreProbeParams &pm, uint64_t bo, uint64_t prow) {
-    if (!VerifyJoinRowPairExact(pm.bkeys, bo, pm.pkeys, prow, pm.nk, pm.ndf_mask)) return 0;
+__device__ inline int J3CheckCandidate(const CoreProbeParams &pm, uint64_t bo, uint64_t prow,
+                                       bool single_fixed, const JoinFixedKeyView &bkey0,
+                                       uint64_t probe_k0) {
+    if (single_fixed) {
+        if (LoadCanonicalFixedKey64Fast(bkey0, bo) != probe_k0) return 0;
+    } else if (!VerifyJoinRowPairExactCold(pm.bkeys, bo, pm.pkeys, prow, pm.nk, pm.ndf_mask)) {
+        return 0;
+    }
     if (pm.tail_count && !MatchJoinKeyTail(pm, bo, prow)) return 0;
     const int32_t rids[2] = {static_cast<int32_t>(bo), static_cast<int32_t>(prow)};
     return EvalResidual3Valued(pm.res_expr, pm.cols, rids, pm.ovf_flag);
@@ -279,8 +415,8 @@ __global__ void J3BatchedProbeKernel(const J3WavePartDesc *parts, uint32_t num_p
                                      const uint32_t *d_batch_dup, CoreProbeParams pm,
                                      uint32_t *d_max_chain) {
     __shared__ uint32_t s_pidx;
-    __shared__ uint32_t s_scan[kBlockThreads];
-    __shared__ uint64_t s_red[kBlockThreads];
+    __shared__ uint32_t s_scan[(!kZeroMat && !kBitmaskOut) ? kBlockScanSmemLen : 1u];
+    __shared__ uint64_t s_red[(kZeroMat || kBitmaskOut) ? kBlockThreads : 1u];
     __shared__ uint64_t s_base;
     __shared__ alignas(16) uint8_t s_zm_raw[kZeroMat ? kZeroMatSmemCacheBytesJ2 : 16u];
 
@@ -306,6 +442,14 @@ __global__ void J3BatchedProbeKernel(const J3WavePartDesc *parts, uint32_t num_p
         zm_pre.Init(pm.agg, s_zm_raw, kZeroMatSmemCacheBytesJ2);
     }
 
+    const bool single_fixed =
+        (pm.nk == 1u && IsFixed64JoinKeyDType(pm.pkeys[0].dtype) && pm.ndf_mask == 0u &&
+         pm.pkeys[0].is_not_distinct_from == 0u && pm.bkeys[0].is_not_distinct_from == 0u);
+    const JoinFixedKeyView pkey0 =
+        single_fixed ? MakeJoinFixedKeyView(pm.pkeys[0]) : JoinFixedKeyView{};
+    const JoinFixedKeyView bkey0 =
+        single_fixed ? MakeJoinFixedKeyView(pm.bkeys[0]) : JoinFixedKeyView{};
+
     const bool b_null = pm.b_has_null && (*pm.b_has_null != 0u);
     uint32_t *u32_out_mask = kBitmaskOut ? reinterpret_cast<uint32_t *>(pm.bitmask_out) : nullptr;
     uint32_t l_max_chain = 0u;
@@ -320,6 +464,7 @@ __global__ void J3BatchedProbeKernel(const J3WavePartDesc *parts, uint32_t num_p
         const uint32_t li = base + threadIdx.x;
         const bool act = (li < slice_end);
         uint64_t prow = 0ULL;
+        uint64_t probe_k0 = 0ULL;
         uint32_t emit = 0u, head = kEmptyRowId;
         int32_t first_b = -1;
 
@@ -331,13 +476,17 @@ __global__ void J3BatchedProbeKernel(const J3WavePartDesc *parts, uint32_t num_p
             bool saw_rnull = false;
 
             if (pt.b_count > 0u) {
+                if (single_fixed) probe_k0 = LoadCanonicalFixedKey64Fast(pkey0, prow);
                 if constexpr (kDedup) {
                     for (uint32_t pos = ph32 & pt.ht_mask;; pos = (pos + 1u) & pt.ht_mask) {
                         const uint64_t w = ht_dedup[pos];
                         if (w == 0ULL) break;
                         if (static_cast<uint32_t>(w >> 32u) == ph32) {
                             const uint64_t bo = static_cast<uint64_t>(static_cast<uint32_t>(w) - 1u);
-                            if (VerifyJoinRowPairExact(pm.bkeys, bo, pm.pkeys, prow, pm.nk, pm.ndf_mask)) {
+                            const bool eq = single_fixed
+                                ? (LoadCanonicalFixedKey64Fast(bkey0, bo) == probe_k0)
+                                : VerifyJoinRowPairExactCold(pm.bkeys, bo, pm.pkeys, prow, pm.nk, pm.ndf_mask);
+                            if (eq) {
                                 first_b = static_cast<int32_t>(bo);
                                 mcnt = 1u;
                                 if constexpr (kZeroMat) {
@@ -363,7 +512,7 @@ __global__ void J3BatchedProbeKernel(const J3WavePartDesc *parts, uint32_t num_p
                     for (uint32_t cur = head; cur != kEmptyRowId; cur = dn[cur]) {
                         ++clen;
                         const uint64_t bo = static_cast<uint64_t>(b_part[cur].row_id);
-                        const int rv = J3CheckCandidate(pm, bo, prow);
+                        const int rv = J3CheckCandidate(pm, bo, prow, single_fixed, bkey0, probe_k0);
                         if (rv == 1) {
                             if (mcnt == 0u) first_b = static_cast<int32_t>(bo);
                             ++mcnt;
@@ -436,7 +585,7 @@ __global__ void J3BatchedProbeKernel(const J3WavePartDesc *parts, uint32_t num_p
                         uint64_t d = s_base + mo;
                         for (uint32_t cur = head; cur != kEmptyRowId; cur = dn[cur]) {
                             const uint64_t bo = static_cast<uint64_t>(b_part[cur].row_id);
-                            if (J3CheckCandidate(pm, bo, prow) == 1) {
+                            if (J3CheckCandidate(pm, bo, prow, single_fixed, bkey0, probe_k0) == 1) {
                                 if (d < pm.max_out_cap) {
                                     pm.p_out[d] = static_cast<int32_t>(prow);
                                     if (pm.b_out) pm.b_out[d] = static_cast<int32_t>(bo);
@@ -463,9 +612,10 @@ __global__ void J3BatchedProbeKernel(const J3WavePartDesc *parts, uint32_t num_p
 
 template <bool kBitmaskOut, bool kZeroMat>
 __global__ void J3InactiveProbesKernel(const uint8_t *pst, CoreProbeParams pm) {
-    __shared__ uint32_t s_scan[kBlockThreads];
-    __shared__ uint64_t s_red[kBlockThreads];
+    __shared__ uint32_t s_scan[(!kZeroMat && !kBitmaskOut) ? kBlockScanSmemLen : 1u];
+    __shared__ uint64_t s_red[(kZeroMat || kBitmaskOut) ? kBlockThreads : 1u];
     __shared__ uint64_t s_base;
+    __shared__ uint32_t s_any;
     __shared__ alignas(16) uint8_t s_zm_raw[kZeroMat ? kZeroMatSmemCacheBytesJ2 : 16u];
 
     ZeroMatBlockPreAgg zm_pre{};
@@ -502,6 +652,11 @@ __global__ void J3InactiveProbesKernel(const uint8_t *pst, CoreProbeParams pm) {
                 ++my_cnt;
             }
         } else if (pm.join_kind != TQEX_JOIN_MARK && emits) {
+            if (threadIdx.x == 0u) s_any = 0u;
+            __syncthreads();
+            if (inact) s_any = 1u;
+            __syncthreads();
+            if (s_any == 0u) continue;
             uint32_t bt = 0u;
             const uint32_t mo = BlockExclScan256(inact ? 1u : 0u, s_scan, bt);
             if (threadIdx.x == 0u) s_base = bt ? static_cast<uint64_t>(atomicAdd(pm.write_pos, bt)) : 0ULL;
@@ -524,6 +679,7 @@ __global__ void J3InactiveProbesKernel(const uint8_t *pst, CoreProbeParams pm) {
 
 inline int32_t ExecuteCoreJ3Partitioned(const TqexJoinPlanDesc *plan, uint64_t brows, uint64_t prows,
                                         bool dedup_build, bool bitmask_out, bool zero_mat,
+                                        bool need_inactive, bool cache_hashes,
                                         uint32_t pbits, uint32_t b_hist_blks, uint32_t p_hist_blks,
                                         size_t scan_tb, const PreparedZeroMatHost &za,
                                         CoreProbeParams &pm, uint32_t *d_u32, U64 *d_u64,
@@ -532,62 +688,90 @@ inline int32_t ExecuteCoreJ3Partitioned(const TqexJoinPlanDesc *plan, uint64_t b
     const uint32_t nparts = 1u << pbits;
     const size_t b_hist_n = static_cast<size_t>(nparts) * b_hist_blks + 1u;
     const size_t p_hist_n = static_cast<size_t>(nparts) * p_hist_blks + 1u;
-    const bool need_inactive =
-        (plan->join_kind == TQEX_JOIN_LEFT || plan->join_kind == TQEX_JOIN_FULL ||
-         plan->join_kind == TQEX_JOIN_ANTI || plan->join_kind == TQEX_JOIN_MARK ||
-         plan->join_kind == TQEX_JOIN_SINGLE);
+    const size_t max_hist_n = std::max(b_hist_n, p_hist_n);
+    const uint64_t max_rows = std::max(brows, prows);
 
     auto *d_b_entries = ba.Alloc<J3PartEntry>(brows);
     auto *d_p_entries = ba.Alloc<J3PartEntry>(prows);
     auto *d_ps = need_inactive ? ba.Alloc<uint8_t>(prows) : nullptr;
-    auto *d_b_bhist = ba.Alloc<uint32_t>(b_hist_n);
-    auto *d_b_boff = ba.Alloc<uint32_t>(b_hist_n);
-    auto *d_p_bhist = ba.Alloc<uint32_t>(p_hist_n);
-    auto *d_p_boff = ba.Alloc<uint32_t>(p_hist_n);
+    auto *d_wparts = ba.Alloc<J3WavePartDesc>(nparts);
+    auto *d_has_inact = need_inactive ? ba.Alloc<uint32_t>(1u) : nullptr;
+    TQEX_HJ_CHK(!d_b_entries || !d_p_entries || (need_inactive && (!d_ps || !d_has_inact)) ||
+                !d_wparts, TQEX_JOIN_ERR_DEVICE_ALLOC);
+
+    // Phase-1 scratch (hist/offsets/tmp_hash) is reclaimed immediately after Phase-1 sync
+    // so batched HT waves reuse the same ArenaPool memory without increasing peak VRAM.
+    const size_t phase1_mark = ba.off;
+    auto *d_bhist = ba.Alloc<uint32_t>(max_hist_n);
+    auto *d_boff = ba.Alloc<uint32_t>(max_hist_n);
     auto *d_bof = ba.Alloc<uint32_t>(nparts + 1u);
     auto *d_pof = ba.Alloc<uint32_t>(nparts + 1u);
-    auto *d_wparts = ba.Alloc<J3WavePartDesc>(nparts);
     void *d_scan_tmp = ba.AllocBytes(scan_tb);
-    TQEX_HJ_CHK(!d_b_entries || !d_p_entries || (need_inactive && !d_ps) || !d_b_bhist || !d_b_boff ||
-                !d_p_bhist || !d_p_boff || !d_bof || !d_pof || !d_wparts || !d_scan_tmp,
-                TQEX_JOIN_ERR_DEVICE_ALLOC);
+    auto *d_tmp_hash = cache_hashes ? ba.Alloc<uint64_t>(static_cast<size_t>(max_rows)) : nullptr;
+    TQEX_HJ_CHK(!d_bhist || !d_boff || !d_bof || !d_pof || !d_scan_tmp ||
+                (cache_hashes && !d_tmp_hash), TQEX_JOIN_ERR_DEVICE_ALLOC);
+
+    if (need_inactive) {
+        TQEX_HJ_CHK(!ZeroAsync(d_has_inact, 1u, st), TQEX_JOIN_ERR_KERNEL_LAUNCH);
+    }
 
     const JoinBloomDev no_bl{};
     const uint64_t *eff_probe_fmask =
         pm.probe_fmask ? pm.probe_fmask : (zero_mat ? pm.agg.global_fmask : nullptr);
+
+    // Phase 1a: Partition build table (reuses d_bhist/d_boff/d_tmp_hash).
     J3BlockHistKernel<<<b_hist_blks, kBlockThreads, 0, st>>>(
-        pm.bkeys, pm.nk, pm.ndf_mask, brows, pbits, no_bl, nullptr, true, nullptr, d_b_bhist, d_u32, nullptr);
-    J3BlockHistKernel<<<p_hist_blks, kBlockThreads, 0, st>>>(
-        pm.pkeys, pm.nk, pm.ndf_mask, prows, pbits, pm.bloom, eff_probe_fmask, false, d_ps, d_p_bhist,
-        nullptr, d_u64 + 1u);
+        pm.bkeys, pm.nk, pm.ndf_mask, brows, pbits, no_bl, nullptr, true, nullptr, d_tmp_hash,
+        d_bhist, d_u32, nullptr, nullptr);
     size_t tb = scan_tb;
     TQEX_HJ_CHK(HipFail(hipGetLastError()) ||
-                HipFail(tqex_tcr_prim::ExclusiveSum(d_scan_tmp, tb, d_b_bhist, d_b_boff, b_hist_n, st)) ||
-                HipFail(tqex_tcr_prim::ExclusiveSum(d_scan_tmp, tb, d_p_bhist, d_p_boff, p_hist_n, st)),
+                HipFail(tqex_tcr_prim::ExclusiveSum(d_scan_tmp, tb, d_bhist, d_boff, b_hist_n, st)),
                 TQEX_JOIN_ERR_KERNEL_LAUNCH);
-    J3ExtractPartOffsKernel<<<GridFor(nparts + 1u), kBlockThreads, 0, st>>>(d_b_boff, nparts, b_hist_blks, d_bof);
-    J3ExtractPartOffsKernel<<<GridFor(nparts + 1u), kBlockThreads, 0, st>>>(d_p_boff, nparts, p_hist_blks, d_pof);
+    J3ExtractPartOffsKernel<<<GridFor(nparts + 1u), kBlockThreads, 0, st>>>(
+        d_boff, nparts, b_hist_blks, d_bof);
     J3BlockScatterKernel<<<b_hist_blks, kBlockThreads, 0, st>>>(
-        pm.bkeys, pm.nk, pm.ndf_mask, brows, pbits, no_bl, nullptr, true, nullptr, d_b_boff, d_b_entries);
+        pm.bkeys, pm.nk, pm.ndf_mask, brows, pbits, no_bl, nullptr, true, nullptr, d_tmp_hash,
+        d_boff, d_b_entries);
+
+    // Phase 1b: Partition probe table (reuses d_bhist/d_boff/d_tmp_hash).
+    J3BlockHistKernel<<<p_hist_blks, kBlockThreads, 0, st>>>(
+        pm.pkeys, pm.nk, pm.ndf_mask, prows, pbits, pm.bloom, eff_probe_fmask, false, d_ps,
+        d_tmp_hash, d_bhist, nullptr, d_has_inact, d_u64 + 1u);
+    tb = scan_tb;
+    TQEX_HJ_CHK(HipFail(hipGetLastError()) ||
+                HipFail(tqex_tcr_prim::ExclusiveSum(d_scan_tmp, tb, d_bhist, d_boff, p_hist_n, st)),
+                TQEX_JOIN_ERR_KERNEL_LAUNCH);
+    J3ExtractPartOffsKernel<<<GridFor(nparts + 1u), kBlockThreads, 0, st>>>(
+        d_boff, nparts, p_hist_blks, d_pof);
     J3BlockScatterKernel<<<p_hist_blks, kBlockThreads, 0, st>>>(
-        pm.pkeys, pm.nk, pm.ndf_mask, prows, pbits, pm.bloom, eff_probe_fmask, false, d_ps, d_p_boff, d_p_entries);
+        pm.pkeys, pm.nk, pm.ndf_mask, prows, pbits, pm.bloom, eff_probe_fmask, false, d_ps,
+        d_tmp_hash, d_boff, d_p_entries);
 
     // When emitting a 1-bit/row mask, zero d_out_mask AFTER J3BlockHist/Scatter read probe_fmask!
     if (bitmask_out && pm.bitmask_out != nullptr && prows > 0ULL) {
         TQEX_HJ_CHK(!ZeroAsync(pm.bitmask_out, BitWords(prows), st), TQEX_JOIN_ERR_KERNEL_LAUNCH);
     }
-    if (need_inactive) {
-        if (zero_mat) J3InactiveProbesKernel<false, true><<<GridFor(prows), kBlockThreads, 0, st>>>(d_ps, pm);
-        else if (bitmask_out) J3InactiveProbesKernel<true, false><<<GridFor(prows), kBlockThreads, 0, st>>>(d_ps, pm);
-        else J3InactiveProbesKernel<false, false><<<GridFor(prows), kBlockThreads, 0, st>>>(d_ps, pm);
-    }
 
     std::vector<uint32_t> hbo(nparts + 1u), hpo(nparts + 1u);
+    uint32_t h_has_inact = 0u;
     TQEX_HJ_CHK(HipFail(hipGetLastError()) ||
                 HipFail(hipMemcpyAsync(hbo.data(), d_bof, (nparts + 1u) * sizeof(uint32_t), hipMemcpyDeviceToHost, st)) ||
                 HipFail(hipMemcpyAsync(hpo.data(), d_pof, (nparts + 1u) * sizeof(uint32_t), hipMemcpyDeviceToHost, st)) ||
+                (need_inactive && HipFail(hipMemcpyAsync(&h_has_inact, d_has_inact, sizeof(uint32_t), hipMemcpyDeviceToHost, st))) ||
                 HipFail(hipStreamSynchronize(st)),
                 TQEX_JOIN_ERR_KERNEL_LAUNCH);
+
+    // Phase-1 kernels are synchronized; reclaim Phase-1 scratch for Phase-2 waves & finalize.
+    ba.off = phase1_mark;
+
+    // Launch J3InactiveProbesKernel ONLY when at least one probe row was actually null-rejected
+    // or bloom-pruned (eliminating 100% of wasted full-table scans on clean high-NDV joins!).
+    if (need_inactive && h_has_inact != 0u) {
+        if (zero_mat) J3InactiveProbesKernel<false, true><<<GridFor(prows), kBlockThreads, 0, st>>>(d_ps, pm);
+        else if (bitmask_out) J3InactiveProbesKernel<true, false><<<GridFor(prows), kBlockThreads, 0, st>>>(d_ps, pm);
+        else J3InactiveProbesKernel<false, false><<<GridFor(prows), kBlockThreads, 0, st>>>(d_ps, pm);
+        TQEX_HJ_CHK(HipFail(hipGetLastError()), TQEX_JOIN_ERR_KERNEL_LAUNCH);
+    }
 
     // Collect active partitions and size batched HT waves using GpuDeviceProfile.
     std::vector<uint32_t> act_parts;
@@ -602,7 +786,7 @@ inline int32_t ExecuteCoreJ3Partitioned(const TqexJoinPlanDesc *plan, uint64_t b
         }
         act_parts.push_back(k);
         if (bc > 0u) {
-            const uint64_t ck = NextPow2(std::max<uint64_t>(64ULL, static_cast<uint64_t>(bc) * 2ULL));
+            const uint64_t ck = J3PartSlotsFor(bc);
             total_ht_slots += ck;
             if (ck > max_part_slots) max_part_slots = ck;
             if (bc > max_part_brows) max_part_brows = bc;
@@ -639,7 +823,7 @@ inline int32_t ExecuteCoreJ3Partitioned(const TqexJoinPlanDesc *plan, uint64_t b
         uint32_t cur_dup = 0u;
         for (uint32_t k : act_parts) {
             const uint32_t bc = hbo[k + 1u] - hbo[k];
-            const uint64_t ck = bc ? NextPow2(std::max<uint64_t>(64ULL, static_cast<uint64_t>(bc) * 2ULL)) : 0ULL;
+            const uint64_t ck = J3PartSlotsFor(bc);
             const uint32_t dadd = dedup_build ? 0u : bc;
             const uint64_t next_bytes = (cur_slots + ck) * sizeof(J3ChainSlot8) +
                                         static_cast<uint64_t>(cur_dup + dadd) * sizeof(uint32_t);
@@ -697,7 +881,7 @@ inline int32_t ExecuteCoreJ3Partitioned(const TqexJoinPlanDesc *plan, uint64_t b
         for (uint32_t k : wave) {
             const uint32_t bs = hbo[k], bc = hbo[k + 1u] - bs;
             const uint32_t ps = hpo[k], pc = hpo[k + 1u] - ps;
-            const uint64_t ck = bc ? NextPow2(std::max<uint64_t>(64ULL, static_cast<uint64_t>(bc) * 2ULL)) : 0ULL;
+            const uint64_t ck = J3PartSlotsFor(bc);
             const uint32_t b_blks = bc ? static_cast<uint32_t>(std::max<uint64_t>(1ULL, (bc + b_per_blk - 1ULL) / b_per_blk)) : 0u;
             const uint32_t p_blks = pc ? static_cast<uint32_t>(std::max<uint64_t>(1ULL, (pc + p_per_blk - 1ULL) / p_per_blk)) : 0u;
             J3WavePartDesc wd{};

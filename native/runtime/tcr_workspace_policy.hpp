@@ -28,17 +28,35 @@ struct Limits {
     uint64_t reserve;
 };
 
-// Keep the existing cache ceilings and overrides. A device with little
-// memory should never dedicate a full gigabyte to idle temporary storage.
+// Scale pool cache, max pooled block, and headroom margin smoothly with physical VRAM.
 inline Limits DeviceLimits(uint64_t physical, uint64_t cache_override, uint64_t live_limit) {
-    const bool large = physical >= (40ULL << 30);
-    const uint64_t ceiling = (large ? 8192u : 1024u) * MiB;
-    uint64_t cache = cache_override ? cache_override :
-        (physical ? std::min(ceiling, physical / 8u) : ceiling);
+    constexpr uint64_t ceiling = 16384ULL * MiB;
+    const uint64_t default_cache =
+        physical
+            ? std::min<uint64_t>(
+                  ceiling,
+                  std::max<uint64_t>(std::min<uint64_t>(512ULL * MiB, physical / 2u),
+                                     physical / 8u))
+            : (2048ULL * MiB);
+    uint64_t cache = cache_override ? cache_override : default_cache;
     if (live_limit) cache = std::min(cache, live_limit / 4u);
-    const uint64_t block = std::min(cache, (large ? 2048u : 1024u) * MiB);
-    const uint64_t margin = std::min(physical / 4u, (large ? 512u : 384u) * MiB);
+    const uint64_t block_cap =
+        physical ? std::max<uint64_t>(512ULL * MiB, physical / 10u) : (1024ULL * MiB);
+    const uint64_t block = std::min<uint64_t>(cache, block_cap);
+    const uint64_t margin =
+        physical
+            ? std::min<uint64_t>(
+                  physical / 4u,
+                  std::min<uint64_t>(512ULL * MiB, std::max<uint64_t>(128ULL * MiB, physical / 48u)))
+            : (256ULL * MiB);
     return {cache, block, margin};
+}
+
+// Target free-VRAM floor before retaining large idle scratch slabs; scales smoothly with VRAM
+// so cold resident column loads and warm scratch reuse coexist without hitting OS headroom limits.
+inline uint64_t SoftHeadroomBytes(uint64_t physical, uint64_t reserve) {
+    if (!physical) return reserve;
+    return std::min<uint64_t>(3328ULL * MiB, std::max<uint64_t>(reserve, physical / 8u));
 }
 
 // Small allocations share a slab. Round larger requests to the next quarter

@@ -554,10 +554,16 @@ __device__ __noinline__ bool MatchJoinKeyTail(const CoreProbeParams &pm, uint64_
 
 template <bool kDirBkt>
 __device__ inline int CheckCandidate(const CoreProbeParams &pm, uint32_t cur, uint64_t ph,
-                                     uint64_t prow, uint64_t &bo) {
+                                     uint64_t prow, bool single_fixed,
+                                     const JoinFixedKeyView &bkey0, uint64_t probe_k0,
+                                     uint64_t &bo) {
     if constexpr (kDirBkt) if (pm.dir_hashes[cur] != ph) return 0;
     bo = pm.brow_map ? static_cast<uint64_t>(pm.brow_map[cur]) : static_cast<uint64_t>(cur);
-    if (!VerifyJoinRowPairExact(pm.bkeys, bo, pm.pkeys, prow, pm.nk, pm.ndf_mask)) return 0;
+    if (single_fixed) {
+        if (LoadCanonicalFixedKey64Fast(bkey0, bo) != probe_k0) return 0;
+    } else if (!VerifyJoinRowPairExactCold(pm.bkeys, bo, pm.pkeys, prow, pm.nk, pm.ndf_mask)) {
+        return 0;
+    }
     if (pm.tail_count && !MatchJoinKeyTail(pm, bo, prow)) return 0;
     const int32_t rids[2] = {static_cast<int32_t>(bo), static_cast<int32_t>(prow)};
     return EvalResidual3Valued(pm.res_expr, pm.cols, rids, pm.ovf_flag);
@@ -565,13 +571,13 @@ __device__ inline int CheckCandidate(const CoreProbeParams &pm, uint32_t cur, ui
 
 template <bool kSmem, bool kDirBkt, bool kDedup, bool kBitmaskOut, bool kZeroMat>
 __global__ void CoreProbeKernel(CoreProbeParams pm) {
-    __shared__ JoinHashSlot16 s_slots[kSmem ? kJ1SmemSlots : 1u];
-    __shared__ uint32_t s_scan[(!kZeroMat && !kBitmaskOut) ? kBlockThreads : 1u];
+    extern __shared__ uint4 s_dyn_raw[];
+    __shared__ uint32_t s_scan[(!kZeroMat && !kBitmaskOut) ? kBlockScanSmemLen : 1u];
     __shared__ uint8_t s_pass[kBitmaskOut ? kBlockThreads : 1u];
     __shared__ uint8_t s_packed[kBitmaskOut ? 32u : 1u];
     __shared__ uint64_t s_pruned[kBlockThreads];
     __shared__ uint64_t s_base;
-    __shared__ alignas(16) uint8_t s_zm_raw[kZeroMat ? (kSmem ? kZeroMatSmemCacheBytesJ1 : kZeroMatSmemCacheBytesJ2) : 16u];
+    JoinHashSlot16 *s_slots = kSmem ? reinterpret_cast<JoinHashSlot16 *>(s_dyn_raw) : nullptr;
     if constexpr (kSmem) {
         const uint32_t cap = static_cast<uint32_t>(pm.cap_mask + 1ULL);
         for (uint32_t i = threadIdx.x; i < cap; i += kBlockThreads) s_slots[i] = pm.slots[i];
@@ -579,8 +585,22 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
     }
     ZeroMatBlockPreAgg zm_pre{};
     if constexpr (kZeroMat) {
+        uint8_t *s_zm_raw =
+            reinterpret_cast<uint8_t *>(s_dyn_raw) +
+            (kSmem ? static_cast<size_t>(pm.cap_mask + 1ULL) * sizeof(JoinHashSlot16) : 0u);
         zm_pre.Init(pm.agg, s_zm_raw, kSmem ? kZeroMatSmemCacheBytesJ1 : kZeroMatSmemCacheBytesJ2);
     }
+    const bool single_fixed =
+        (pm.nk == 1u && IsFixed64JoinKeyDType(pm.pkeys[0].dtype) && pm.ndf_mask == 0u &&
+         pm.pkeys[0].is_not_distinct_from == 0u && pm.bkeys[0].is_not_distinct_from == 0u);
+    const JoinFixedKeyView pkey0 =
+        single_fixed ? MakeJoinFixedKeyView(pm.pkeys[0]) : JoinFixedKeyView{};
+    const JoinFixedKeyView bkey0 =
+        single_fixed ? MakeJoinFixedKeyView(pm.bkeys[0]) : JoinFixedKeyView{};
+    const bool bloom_zm_signed =
+        pm.bloom.enabled && pm.bloom.has_zonemap && single_fixed &&
+        (pkey0.dtype == TQEX_TCR_I8 || pkey0.dtype == TQEX_TCR_I16 ||
+         pkey0.dtype == TQEX_TCR_I32 || pkey0.dtype == TQEX_TCR_I64);
     const JoinHashSlot16 *ht = kSmem ? s_slots : pm.slots;
     const bool b_null = pm.b_has_null && (*pm.b_has_null != 0u);
     const uint64_t *eff_fmask = kZeroMat ? pm.agg.global_fmask : pm.probe_fmask;
@@ -594,17 +614,40 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
         const uint64_t prow = act ? (pm.prow_map ? static_cast<uint64_t>(pm.prow_map[idx]) : idx) : 0ULL;
         const bool row_alive = act && (eff_fmask == nullptr || RowIsValid(eff_fmask, prow));
         uint32_t emit = 0u, head = kEmptyRowId, snext = kNoNextDup;
-        int32_t first_b = -1; uint64_t ph = 0ULL;
+        int32_t first_b = -1; uint64_t ph = 0ULL, probe_k0 = 0ULL;
         bool keep = false;
 
         if (row_alive) {
             bool nr = false, saw_rnull = false; uint32_t mcnt = 0u;
             bool skip = (pm.build_rows == 0ULL);
             if (!skip) {
-                ph = HashMultiKeyRow(pm.pkeys, pm.nk, pm.ndf_mask, prow, nr);
-                if (nr) skip = true;
+                if (single_fixed) {
+                    probe_k0 = ReadCanonicalFixedKey64Fast(pkey0, prow, nr);
+                    if (nr) skip = true;
+                    else ph = HashSingleFixedKey(probe_k0);
+                } else {
+                    ph = HashMultiKeyRowCold(pm.pkeys, pm.nk, pm.ndf_mask, prow, nr);
+                    if (nr) skip = true;
+                }
             }
-            if (!skip && !BloomPass(pm.bloom, pm.pkeys, pm.nk, prow, ph)) { skip = true; ++my_pruned_cnt; }
+            if (!skip && pm.bloom.enabled) {
+                bool bpass = true;
+                if (single_fixed) {
+                    if (pm.bloom.has_zonemap && pm.bloom.build_row_count == 0ULL) {
+                        bpass = false;
+                    } else if (bloom_zm_signed &&
+                               (static_cast<int64_t>(probe_k0) < pm.bloom.min_i64 ||
+                                static_cast<int64_t>(probe_k0) > pm.bloom.max_i64)) {
+                        bpass = false;
+                    } else if (pm.bloom.d_words && pm.bloom.num_blocks > 0ULL &&
+                               !BloomBlockTest(pm.bloom.d_words, pm.bloom.num_blocks, ph)) {
+                        bpass = false;
+                    }
+                } else {
+                    bpass = BloomPass(pm.bloom, pm.pkeys, pm.nk, prow, ph);
+                }
+                if (!bpass) { skip = true; ++my_pruned_cnt; }
+            }
             if (!skip) {
                 if constexpr (kDedup) {
                     for (uint64_t pos = ph & pm.cap_mask;; pos = (pos + 1ULL) & pm.cap_mask) {
@@ -612,7 +655,10 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
                         if (sl.hash64 == 0ULL) break;
                         if (sl.hash64 == ph) {
                             const uint64_t bo = static_cast<uint64_t>(sl.build_row_id);
-                            if (VerifyJoinRowPairExact(pm.bkeys, bo, pm.pkeys, prow, pm.nk, pm.ndf_mask)) {
+                            const bool eq = single_fixed
+                                ? (LoadCanonicalFixedKey64Fast(bkey0, bo) == probe_k0)
+                                : VerifyJoinRowPairExactCold(pm.bkeys, bo, pm.pkeys, prow, pm.nk, pm.ndf_mask);
+                            if (eq) {
                                 first_b = static_cast<int32_t>(bo);
                                 mcnt = 1u;
                                 if constexpr (kZeroMat) {
@@ -635,7 +681,7 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
                     } else head = LookupOpenAddr(ht, pm.cap_mask, ph, snext);
                     for (uint32_t cur = head; cur != kEmptyRowId; cur = (cur == head) ? snext : pm.dup_next[cur]) {
                         uint64_t bo = 0ULL;
-                        const int rv = CheckCandidate<kDirBkt>(pm, cur, ph, prow, bo);
+                        const int rv = CheckCandidate<kDirBkt>(pm, cur, ph, prow, single_fixed, bkey0, probe_k0, bo);
                         if (rv == 1) {
                             if (mcnt == 0u) first_b = static_cast<int32_t>(bo);
                             ++mcnt;
@@ -716,7 +762,7 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
                     uint64_t d = s_base + mo;
                     for (uint32_t cur = head; cur != kEmptyRowId; cur = (cur == head) ? snext : pm.dup_next[cur]) {
                         uint64_t bo = 0ULL;
-                        if (CheckCandidate<kDirBkt>(pm, cur, ph, prow, bo) == 1) {
+                        if (CheckCandidate<kDirBkt>(pm, cur, ph, prow, single_fixed, bkey0, probe_k0, bo) == 1) {
                             if (d < pm.max_out_cap) {
                                 pm.p_out[d] = static_cast<int32_t>(prow);
                                 if (pm.b_out) pm.b_out[d] = static_cast<int32_t>(bo);
@@ -742,11 +788,471 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
     }
 }
 
+__host__ __device__ __forceinline__ uint32_t Align16U32(uint32_t n) { return (n + 15u) & ~15u; }
+
+__host__ __device__ __forceinline__ uint32_t ZeroMatFastSmemBytes(uint32_t slots, uint32_t na) {
+    if (slots == 0u) return 0u;
+    const uint32_t total = slots + 2u;
+    uint32_t off = Align16U32(slots * static_cast<uint32_t>(sizeof(uint64_t)));
+    off += Align16U32(total * static_cast<uint32_t>(sizeof(int32_t)));
+    off += Align16U32(total * static_cast<uint32_t>(sizeof(int32_t)));
+    off += 16u;
+    off += Align16U32(total * na * static_cast<uint32_t>(sizeof(ZeroMatAggSlot)));
+    return off;
+}
+
+// Low-register specialized probe + zero-mat agg kernel for single fixed-width equi-join keys
+// (INNER/SEMI/ANTI/LEFT, ungrouped or single fixed group key, 1..4 fixed/fast-expr aggs).
+// Uses dynamic SMEM sized to actual HT capacity + wait-free SMEM key-indexed group table +
+// true register accumulators + contiguous per-block tiles (wave32/wave64 safe).
+template <bool kSmem, bool kDirBkt, bool kDedup, bool kGrouped, uint32_t kMaxAggs>
+__global__ void CoreProbeFastZeroMatKernel(CoreProbeParams pm, JoinFixedKeyView bkey0,
+                                           JoinFixedKeyView pkey0, JoinFixedKeyView gkey0,
+                                           uint8_t gkey0_tbl, uint8_t gkey0_same_as_probe,
+                                           uint32_t zm_smem_slots, uint32_t zm_smem_off) {
+    extern __shared__ uint4 s_dyn_raw[];
+    constexpr uint64_t kSmemEmptyKey = 0xFFFFFFFFFFFFFFFFULL;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t na = pm.agg.num_aggs;
+
+    JoinHashSlot16 *s_ht = kSmem ? reinterpret_cast<JoinHashSlot16 *>(s_dyn_raw) : nullptr;
+    if constexpr (kSmem) {
+        const uint32_t cap = static_cast<uint32_t>(pm.cap_mask + 1ULL);
+        for (uint32_t i = tid; i < cap; i += kBlockThreads) s_ht[i] = pm.slots[i];
+    }
+
+    ZeroMatAggSpecDev agg_spec[kMaxAggs];
+    MultiTableColDev agg_col[kMaxAggs];
+    ZeroMatAggSlot reg_acc[kMaxAggs];
+    #pragma unroll
+    for (uint32_t a = 0u; a < kMaxAggs; ++a) {
+        if (a < na) {
+            agg_spec[a] = pm.agg.aggs[a];
+            if (agg_spec[a].agg_op != TQEX_GAGG_OP_COUNT_STAR &&
+                agg_spec[a].fast_expr_kind != kZmFastExprConst) {
+                agg_col[a] = pm.agg.cols[agg_spec[a].col_idx];
+            } else {
+                agg_col[a] = MultiTableColDev{};
+            }
+            reg_acc[a] = {
+                (agg_spec[a].agg_op == TQEX_GAGG_OP_MIN) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL, 0LL, 0ULL};
+        } else {
+            agg_spec[a] = ZeroMatAggSpecDev{};
+            agg_col[a] = MultiTableColDev{};
+            reg_acc[a] = {0ULL, 0LL, 0ULL};
+        }
+    }
+
+    uint64_t *s_keys = nullptr;
+    int32_t *s_rep0 = nullptr;
+    int32_t *s_rep1 = nullptr;
+    uint32_t *s_spec_claim = nullptr;
+    ZeroMatAggSlot *s_agg = nullptr;
+    if constexpr (kGrouped) {
+        if (zm_smem_slots > 0u) {
+            const uint32_t total = zm_smem_slots + 2u;
+            uint8_t *p = reinterpret_cast<uint8_t *>(s_dyn_raw) + zm_smem_off;
+            s_keys = reinterpret_cast<uint64_t *>(p);
+            p += Align16U32(zm_smem_slots * static_cast<uint32_t>(sizeof(uint64_t)));
+            s_rep0 = reinterpret_cast<int32_t *>(p);
+            p += Align16U32(total * static_cast<uint32_t>(sizeof(int32_t)));
+            s_rep1 = reinterpret_cast<int32_t *>(p);
+            p += Align16U32(total * static_cast<uint32_t>(sizeof(int32_t)));
+            s_spec_claim = reinterpret_cast<uint32_t *>(p);
+            p += 16u;
+            s_agg = reinterpret_cast<ZeroMatAggSlot *>(p);
+            for (uint32_t i = tid; i < zm_smem_slots; i += kBlockThreads) s_keys[i] = kSmemEmptyKey;
+            if (tid < 2u) s_spec_claim[tid] = 0u;
+            const uint32_t tot_a = total * na;
+            for (uint32_t i = tid; i < tot_a; i += kBlockThreads) {
+                const uint32_t a = i % na;
+                s_agg[i] = {
+                    (pm.agg.aggs[a].agg_op == TQEX_GAGG_OP_MIN) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL,
+                    0LL, 0ULL};
+            }
+        }
+    }
+    if constexpr (kSmem || kGrouped) {
+        __syncthreads();
+    }
+
+    const JoinHashSlot16 *ht = kSmem ? s_ht : pm.slots;
+    const uint64_t *eff_fmask = pm.agg.global_fmask;
+    const bool bloom_zm_signed =
+        pm.bloom.enabled && pm.bloom.has_zonemap &&
+        (pkey0.dtype == TQEX_TCR_I8 || pkey0.dtype == TQEX_TCR_I16 ||
+         pkey0.dtype == TQEX_TCR_I32 || pkey0.dtype == TQEX_TCR_I64);
+
+    uint8_t has_last = 0u;
+    uint8_t last_null = 0u;
+    uint8_t last_is_smem = 0u;
+    uint32_t last_slot = 0u;
+    uint64_t last_key = 0ULL;
+
+    auto flush_reg_group = [&]() {
+        if constexpr (kGrouped) {
+            if (has_last == 0u) return;
+            has_last = 0u;
+            ZeroMatAggSlot *dst =
+                (last_is_smem != 0u)
+                    ? (s_agg + static_cast<size_t>(last_slot) * na)
+                    : (pm.agg.states + static_cast<size_t>(last_slot) * na);
+            #pragma unroll
+            for (uint32_t a = 0u; a < kMaxAggs; ++a) {
+                if (a < na) {
+                    MergeOneZeroMatSlotToGlobal(agg_spec[a], reg_acc[a], dst[a]);
+                    reg_acc[a] = {
+                        (agg_spec[a].agg_op == TQEX_GAGG_OP_MIN) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL,
+                        0LL, 0ULL};
+                }
+            }
+        }
+    };
+
+    auto emit_row = [&](int32_t bo, int32_t po, uint64_t probe_k0, bool probe_is_null) {
+        const int32_t rids[2] = {bo, po};
+        if constexpr (!kGrouped) {
+            #pragma unroll
+            for (uint32_t a = 0u; a < kMaxAggs; ++a) {
+                if (a < na) AccumZeroMatFastOne(agg_spec[a], agg_col[a], rids, reg_acc[a]);
+            }
+            return;
+        } else {
+            bool k0_is_null = false;
+            uint64_t k0_raw = 0ULL;
+            if (gkey0_same_as_probe != 0u) {
+                k0_is_null = probe_is_null;
+                k0_raw = probe_k0;
+            } else {
+                const int32_t r0 = (gkey0_tbl == 0u) ? bo : po;
+                if (r0 < 0) k0_is_null = true;
+                else k0_raw = ReadCanonicalFixedKey64Fast(gkey0, static_cast<uint64_t>(r0), k0_is_null);
+            }
+            const uint8_t knull = k0_is_null ? 1u : 0u;
+            if (has_last != 0u && last_null == knull && (k0_is_null || last_key == k0_raw)) {
+                #pragma unroll
+                for (uint32_t a = 0u; a < kMaxAggs; ++a) {
+                    if (a < na) AccumZeroMatFastOne(agg_spec[a], agg_col[a], rids, reg_acc[a]);
+                }
+                return;
+            }
+            flush_reg_group();
+
+            uint32_t smem_slot = 0xFFFFFFFFu;
+            if (zm_smem_slots > 0u) {
+                if (k0_is_null) {
+                    smem_slot = zm_smem_slots + 1u;
+                    if (AtomicLoadRelWgU32(&s_spec_claim[1]) == 0u &&
+                        atomicCAS(&s_spec_claim[1], 0u, 1u) == 0u) {
+                        s_rep0[smem_slot] = bo;
+                        s_rep1[smem_slot] = po;
+                    }
+                } else if (k0_raw == kSmemEmptyKey) {
+                    smem_slot = zm_smem_slots;
+                    if (AtomicLoadRelWgU32(&s_spec_claim[0]) == 0u &&
+                        atomicCAS(&s_spec_claim[0], 0u, 1u) == 0u) {
+                        s_rep0[smem_slot] = bo;
+                        s_rep1[smem_slot] = po;
+                    }
+                } else {
+                    const uint32_t smask = zm_smem_slots - 1u;
+                    uint32_t pos = static_cast<uint32_t>(SplitMix64(k0_raw)) & smask;
+                    #pragma unroll
+                    for (uint32_t step = 0u; step < 4u; ++step) {
+                        const uint64_t cur = AtomicLoadRelWgU64(&s_keys[pos]);
+                        if (cur == k0_raw) {
+                            smem_slot = pos;
+                            break;
+                        }
+                        if (cur == kSmemEmptyKey) {
+                            const U64 prev = atomicCAS(reinterpret_cast<U64 *>(&s_keys[pos]),
+                                                       static_cast<U64>(kSmemEmptyKey),
+                                                       static_cast<U64>(k0_raw));
+                            if (prev == static_cast<U64>(kSmemEmptyKey)) {
+                                s_rep0[pos] = bo;
+                                s_rep1[pos] = po;
+                                smem_slot = pos;
+                                break;
+                            }
+                            if (prev == static_cast<U64>(k0_raw)) {
+                                smem_slot = pos;
+                                break;
+                            }
+                        }
+                        pos = (pos + 1u) & smask;
+                    }
+                }
+            }
+
+            if (smem_slot != 0xFFFFFFFFu) {
+                last_is_smem = 1u;
+                last_slot = smem_slot;
+            } else {
+                uint32_t gid = 0u;
+                if (!LookupOrInsertZeroMatInlineKey0(pm.agg, k0_raw, k0_is_null, rids, gid)) {
+                    return;
+                }
+                last_is_smem = 0u;
+                last_slot = gid;
+            }
+            has_last = 1u;
+            last_null = knull;
+            last_key = k0_raw;
+            #pragma unroll
+            for (uint32_t a = 0u; a < kMaxAggs; ++a) {
+                if (a < na) AccumZeroMatFastOne(agg_spec[a], agg_col[a], rids, reg_acc[a]);
+            }
+        }
+    };
+
+    const uint64_t total_tiles = (pm.probe_rows + kBlockThreads - 1ULL) / kBlockThreads;
+    const uint64_t tiles_per_blk = (total_tiles + gridDim.x - 1ULL) / gridDim.x;
+    const uint64_t t_beg = static_cast<uint64_t>(blockIdx.x) * tiles_per_blk;
+    const uint64_t t_end =
+        (t_beg + tiles_per_blk < total_tiles) ? (t_beg + tiles_per_blk) : total_tiles;
+
+    uint64_t my_out_cnt = 0ULL;
+    uint64_t my_pruned_cnt = 0ULL;
+
+    for (uint64_t ti = t_beg; ti < t_end; ++ti) {
+        const uint64_t idx = ti * kBlockThreads + tid;
+        if (idx >= pm.probe_rows) break;
+        const uint64_t prow = pm.prow_map ? static_cast<uint64_t>(pm.prow_map[idx]) : idx;
+        if (eff_fmask != nullptr && !RowIsValid(eff_fmask, prow)) continue;
+
+        bool p_null = false;
+        const uint64_t probe_k0 = ReadCanonicalFixedKey64Fast(pkey0, prow, p_null);
+        uint32_t mcnt = 0u;
+        bool skip = p_null;
+        uint64_t ph = 0ULL;
+        if (!skip) {
+            ph = HashSingleFixedKey(probe_k0);
+            if (pm.bloom.enabled) {
+                if ((pm.bloom.has_zonemap && pm.bloom.build_row_count == 0ULL) ||
+                    (bloom_zm_signed && (static_cast<int64_t>(probe_k0) < pm.bloom.min_i64 ||
+                                         static_cast<int64_t>(probe_k0) > pm.bloom.max_i64)) ||
+                    (pm.bloom.d_words && pm.bloom.num_blocks > 0ULL &&
+                     !BloomBlockTest(pm.bloom.d_words, pm.bloom.num_blocks, ph))) {
+                    skip = true;
+                    ++my_pruned_cnt;
+                }
+            }
+        }
+        if (!skip) {
+            if constexpr (kDedup) {
+                for (uint64_t pos = ph & pm.cap_mask;; pos = (pos + 1ULL) & pm.cap_mask) {
+                    const JoinHashSlot16 sl = ht[pos];
+                    if (sl.hash64 == 0ULL) break;
+                    if (sl.hash64 == ph) {
+                        const uint64_t bo = static_cast<uint64_t>(sl.build_row_id);
+                        if (LoadCanonicalFixedKey64Fast(bkey0, bo) == probe_k0) {
+                            mcnt = 1u;
+                            if (pm.join_kind != TQEX_JOIN_ANTI) {
+                                emit_row(static_cast<int32_t>(bo), static_cast<int32_t>(prow),
+                                         probe_k0, false);
+                                ++my_out_cnt;
+                            }
+                            break;
+                        }
+                    }
+                }
+            } else {
+                uint32_t head = kEmptyRowId, snext = kNoNextDup;
+                if constexpr (kDirBkt) {
+                    const JoinHashSlot16 sl = ht[ph & pm.cap_mask];
+                    head = sl.build_row_id;
+                    snext = sl.next_dup;
+                    if (head != kEmptyRowId && snext == kNoNextDup && sl.hash64 != ph) {
+                        head = kEmptyRowId;
+                    }
+                } else {
+                    head = LookupOpenAddr(ht, pm.cap_mask, ph, snext);
+                }
+                for (uint32_t cur = head; cur != kEmptyRowId;
+                     cur = (cur == head) ? snext : pm.dup_next[cur]) {
+                    if constexpr (kDirBkt) {
+                        if (pm.dir_hashes[cur] != ph) continue;
+                    }
+                    const uint64_t bo = pm.brow_map ? static_cast<uint64_t>(pm.brow_map[cur])
+                                                    : static_cast<uint64_t>(cur);
+                    if (LoadCanonicalFixedKey64Fast(bkey0, bo) != probe_k0) continue;
+                    ++mcnt;
+                    if (pm.join_kind != TQEX_JOIN_ANTI) {
+                        emit_row(static_cast<int32_t>(bo), static_cast<int32_t>(prow),
+                                 probe_k0, false);
+                        ++my_out_cnt;
+                    }
+                    if (pm.join_kind == TQEX_JOIN_SEMI || pm.join_kind == TQEX_JOIN_ANTI) break;
+                }
+            }
+        }
+        if (mcnt == 0u && (pm.join_kind == TQEX_JOIN_LEFT || pm.join_kind == TQEX_JOIN_ANTI)) {
+            emit_row(-1, static_cast<int32_t>(prow), probe_k0, p_null);
+            ++my_out_cnt;
+        }
+    }
+
+    if constexpr (!kGrouped) {
+        (void)gkey0; (void)gkey0_tbl; (void)gkey0_same_as_probe;
+        (void)zm_smem_slots; (void)zm_smem_off;
+        (void)s_keys; (void)s_rep0; (void)s_rep1; (void)s_spec_claim; (void)s_agg;
+        (void)has_last; (void)last_null; (void)last_is_smem; (void)last_slot; (void)last_key;
+        (void)flush_reg_group;
+        __syncthreads();
+        auto *s_red_lo = reinterpret_cast<uint64_t *>(s_dyn_raw);
+        auto *s_red_hi = reinterpret_cast<int64_t *>(s_red_lo + kBlockThreads);
+        #pragma unroll
+        for (uint32_t a = 0u; a < kMaxAggs; ++a) {
+            if (a >= na) break;
+            const auto &as = agg_spec[a];
+            s_red_lo[tid] = reg_acc[a].count;
+            __syncthreads();
+            for (uint32_t st = kBlockThreads >> 1u; st > 0u; st >>= 1u) {
+                if (tid < st) s_red_lo[tid] += s_red_lo[tid + st];
+                __syncthreads();
+            }
+            const uint64_t tot_cnt = s_red_lo[0];
+            __syncthreads();
+            if (tot_cnt == 0ULL) continue;
+            if (as.agg_op == TQEX_GAGG_OP_COUNT_STAR || as.agg_op == TQEX_GAGG_OP_COUNT) {
+                if (tid == 0u) {
+                    atomicAdd(reinterpret_cast<U64 *>(&pm.agg.states[a].count),
+                              static_cast<U64>(tot_cnt));
+                }
+                continue;
+            }
+            if (as.agg_op == TQEX_GAGG_OP_SUM_I128) {
+                s_red_lo[tid] = reg_acc[a].val_lo;
+                s_red_hi[tid] = reg_acc[a].val_hi;
+                __syncthreads();
+                for (uint32_t st = kBlockThreads >> 1u; st > 0u; st >>= 1u) {
+                    if (tid < st) {
+                        const uint64_t nlo = s_red_lo[tid] + s_red_lo[tid + st];
+                        s_red_hi[tid] += s_red_hi[tid + st] + ((nlo < s_red_lo[tid]) ? 1LL : 0LL);
+                        s_red_lo[tid] = nlo;
+                    }
+                    __syncthreads();
+                }
+                if (tid == 0u) {
+                    ZeroMatAggSlot merged{s_red_lo[0], s_red_hi[0], tot_cnt};
+                    MergeOneZeroMatSlotToGlobal(as, merged, pm.agg.states[a]);
+                }
+                __syncthreads();
+            } else if (as.agg_op == TQEX_GAGG_OP_SUM_F64 || as.agg_op == TQEX_GAGG_OP_AVG) {
+                s_red_lo[tid] = reg_acc[a].val_lo;
+                s_red_hi[tid] = (reg_acc[a].count > 0ULL) ? 1LL : 0LL;
+                __syncthreads();
+                for (uint32_t st = kBlockThreads >> 1u; st > 0u; st >>= 1u) {
+                    if (tid < st && s_red_hi[tid + st] != 0LL) {
+                        if (s_red_hi[tid] == 0LL) {
+                            s_red_lo[tid] = s_red_lo[tid + st];
+                            s_red_hi[tid] = 1LL;
+                        } else {
+                            const double d = tqex_semantics::CanonicalizeF64(
+                                tqex_semantics::BitsToDouble(s_red_lo[tid]) +
+                                tqex_semantics::BitsToDouble(s_red_lo[tid + st]));
+                            s_red_lo[tid] = tqex_semantics::DoubleToBits(d);
+                        }
+                    }
+                    __syncthreads();
+                }
+                if (tid == 0u && s_red_hi[0] != 0LL) {
+                    ZeroMatAggSlot merged{s_red_lo[0], 0LL, tot_cnt};
+                    MergeOneZeroMatSlotToGlobal(as, merged, pm.agg.states[a]);
+                }
+                __syncthreads();
+            } else {
+                const bool is_min = (as.agg_op == TQEX_GAGG_OP_MIN);
+                s_red_lo[tid] = reg_acc[a].val_lo;
+                s_red_hi[tid] = (reg_acc[a].count > 0ULL) ? 1LL : 0LL;
+                __syncthreads();
+                for (uint32_t st = kBlockThreads >> 1u; st > 0u; st >>= 1u) {
+                    if (tid < st && s_red_hi[tid + st] != 0LL) {
+                        if (s_red_hi[tid] == 0LL ||
+                            (is_min ? (s_red_lo[tid + st] < s_red_lo[tid])
+                                    : (s_red_lo[tid + st] > s_red_lo[tid]))) {
+                            s_red_lo[tid] = s_red_lo[tid + st];
+                            s_red_hi[tid] = 1LL;
+                        }
+                    }
+                    __syncthreads();
+                }
+                if (tid == 0u && s_red_hi[0] != 0LL) {
+                    ZeroMatAggSlot merged{s_red_lo[0], 0LL, tot_cnt};
+                    MergeOneZeroMatSlotToGlobal(as, merged, pm.agg.states[a]);
+                }
+                __syncthreads();
+            }
+        }
+    } else {
+        flush_reg_group();
+        __syncthreads();
+        if (zm_smem_slots > 0u) {
+            const uint32_t total = zm_smem_slots + 2u;
+            for (uint32_t slot = tid; slot < total; slot += kBlockThreads) {
+                bool occ = false;
+                bool is_null = false;
+                uint64_t k0 = 0ULL;
+                if (slot < zm_smem_slots) {
+                    k0 = s_keys[slot];
+                    occ = (k0 != kSmemEmptyKey);
+                } else if (slot == zm_smem_slots) {
+                    occ = (s_spec_claim[0] != 0u);
+                    k0 = kSmemEmptyKey;
+                } else {
+                    occ = (s_spec_claim[1] != 0u);
+                    is_null = true;
+                }
+                if (!occ) continue;
+                const int32_t rids[2] = {s_rep0[slot], s_rep1[slot]};
+                uint32_t gid = 0u;
+                if (!LookupOrInsertZeroMatInlineKey0(pm.agg, k0, is_null, rids, gid)) continue;
+                ZeroMatAggSlot *dst = pm.agg.states + static_cast<size_t>(gid) * na;
+                const ZeroMatAggSlot *src = s_agg + static_cast<size_t>(slot) * na;
+                #pragma unroll
+                for (uint32_t a = 0u; a < kMaxAggs; ++a) {
+                    if (a < na) MergeOneZeroMatSlotToGlobal(agg_spec[a], src[a], dst[a]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    auto *s_red = reinterpret_cast<uint64_t *>(s_dyn_raw);
+    const uint64_t bm = BlockReduceSum256U64(my_out_cnt, s_red);
+    if (tid == 0u && bm > 0ULL) atomicAdd(pm.write_pos, static_cast<U64>(bm));
+    if (pm.bloom.enabled && pm.bloom_pruned) {
+        const uint64_t bp = BlockReduceSum256U64(my_pruned_cnt, s_red);
+        if (tid == 0u && bp > 0ULL) atomicAdd(pm.bloom_pruned, static_cast<U64>(bp));
+    }
+}
+
+template <bool kSmem, bool kDirBkt, bool kDedup, bool kGrouped>
+inline void LaunchCoreProbeFastZeroMatByAggs(
+    uint32_t pg, size_t dyn_smem, hipStream_t st, const CoreProbeParams &pm,
+    const JoinFixedKeyView &bkey0, const JoinFixedKeyView &pkey0,
+    const JoinFixedKeyView &gkey0, uint8_t gkey0_tbl, uint8_t gkey0_same_as_probe,
+    uint32_t zm_smem_slots, uint32_t zm_smem_off) {
+    if (pm.agg.num_aggs <= 1u) {
+        CoreProbeFastZeroMatKernel<kSmem, kDirBkt, kDedup, kGrouped, 1u>
+            <<<pg, kBlockThreads, dyn_smem, st>>>(pm, bkey0, pkey0, gkey0, gkey0_tbl,
+                                                  gkey0_same_as_probe, zm_smem_slots, zm_smem_off);
+    } else if (pm.agg.num_aggs <= 2u) {
+        CoreProbeFastZeroMatKernel<kSmem, kDirBkt, kDedup, kGrouped, 2u>
+            <<<pg, kBlockThreads, dyn_smem, st>>>(pm, bkey0, pkey0, gkey0, gkey0_tbl,
+                                                  gkey0_same_as_probe, zm_smem_slots, zm_smem_off);
+    } else {
+        CoreProbeFastZeroMatKernel<kSmem, kDirBkt, kDedup, kGrouped, 4u>
+            <<<pg, kBlockThreads, dyn_smem, st>>>(pm, bkey0, pkey0, gkey0, gkey0_tbl,
+                                                  gkey0_same_as_probe, zm_smem_slots, zm_smem_off);
+    }
+}
+
 template <bool kZeroMat>
 __global__ void UnmatchedBuildKernel(const uint32_t *bm, uint64_t brows, uint64_t cap,
                                      int32_t *po, int32_t *bo, U64 *wp, ZeroMatAggCtxDev agg) {
-    __shared__ uint32_t s_scan[kBlockThreads]; __shared__ uint64_t s_base;
-    __shared__ uint64_t s_red[kBlockThreads];
+    __shared__ uint32_t s_scan[kZeroMat ? 1u : kBlockScanSmemLen]; __shared__ uint64_t s_base;
+    __shared__ uint64_t s_red[kZeroMat ? kBlockThreads : 1u];
     __shared__ alignas(16) uint8_t s_zm_raw[kZeroMat ? kZeroMatSmemCacheBytesJ2 : 16u];
     ZeroMatBlockPreAgg zm_pre{};
     if constexpr (kZeroMat) zm_pre.Init(agg, s_zm_raw, kZeroMatSmemCacheBytesJ2);
@@ -777,7 +1283,7 @@ template <bool kZeroMat>
 __global__ void AllUnmatchedSideKernel(uint64_t n, bool is_probe, const uint64_t *fmask,
                                        uint64_t max_cap, int32_t *po, int32_t *bo, U64 *wp,
                                        ZeroMatAggCtxDev agg) {
-    __shared__ uint32_t s_scan[kZeroMat ? 1u : kBlockThreads];
+    __shared__ uint32_t s_scan[kZeroMat ? 1u : kBlockScanSmemLen];
     __shared__ uint64_t s_red[kZeroMat ? kBlockThreads : 1u];
     __shared__ uint64_t s_base;
     __shared__ alignas(16) uint8_t s_zm_raw[kZeroMat ? kZeroMatSmemCacheBytesJ2 : 16u];
@@ -1158,9 +1664,11 @@ inline int32_t SelectCoreVariant(const TqexJoinPlanDesc *p, uint64_t brows, bool
     const auto &limits = JoinLimitsForDevice(dev);
     const auto &prof = tqex_hw::GetGpuDeviceProfile(dev);
     if (limits.block_threads && limits.block_threads < kBlockThreads) return TQEX_JOIN_ERR_UNSUPPORTED;
+    const uint64_t j1_cap =
+        (brows > kJ1OpenAddrMaxRows) ? static_cast<uint64_t>(kJ1SmemSlots) : NextPow2(brows * 2ULL);
     const size_t shared = AlignUp(
-        kJ1SmemSlots * sizeof(JoinHashSlot16) +
-        kBlockThreads * (sizeof(uint32_t) + sizeof(uint64_t)) + sizeof(uint64_t) + 64u +
+        static_cast<size_t>(j1_cap) * sizeof(JoinHashSlot16) +
+        kBlockScanSmemLen * sizeof(uint32_t) + kBlockThreads * sizeof(uint64_t) + 64u +
         (p->enable_zero_mat_agg_sink ? kZeroMatSmemCacheBytesJ1 : 16u),
         alignof(JoinHashSlot16));
     const bool broadcast = brows <= kJ1MaxBuildRows && shared <= limits.shared_per_block;
@@ -1327,11 +1835,12 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TqexJoinPlanDesc *plan, uint64_
     const uint32_t nparts = is_j3 ? (1u << pbits) : 0u;
     const uint32_t b_hist_blks = is_j3 ? ChooseJ3HistBlocks(brows, dev) : 0u;
     const uint32_t p_hist_blks = is_j3 ? ChooseJ3HistBlocks(prows, dev) : 0u;
+    const uint32_t equi_nk = plan->num_keys - tail_count;
     const size_t b_hist_n = is_j3 ? (static_cast<size_t>(nparts) * b_hist_blks + 1u) : 0u;
     const size_t p_hist_n = is_j3 ? (static_cast<size_t>(nparts) * p_hist_blks + 1u) : 0u;
-    const bool j3_need_inactive = is_j3 && (plan->join_kind == TQEX_JOIN_LEFT || plan->join_kind == TQEX_JOIN_FULL ||
-                                            plan->join_kind == TQEX_JOIN_ANTI || plan->join_kind == TQEX_JOIN_MARK ||
-                                            plan->join_kind == TQEX_JOIN_SINGLE);
+    const size_t max_hist_n = std::max(b_hist_n, p_hist_n);
+    const bool j3_need_inactive = is_j3 && J3ProbeCanHaveInactive(plan, hp, equi_nk, tail_count);
+    const bool j3_cache_hashes = is_j3 && J3ShouldCacheHashes(plan, hb, hp, equi_nk, brows, prows);
     const uint64_t ht_cap = is_j3 ? 0ULL : (dir_bkt ? static_cast<uint64_t>(kJ1SmemSlots) : NextPow2(brows * 2ULL));
     size_t scan_tb = 0u;
     if (is_j3) {
@@ -1358,23 +1867,25 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TqexJoinPlanDesc *plan, uint64_
                     TQEX_JOIN_ERR_DEVICE_ALLOC);
     } else {
         const auto &prof = tqex_hw::GetGpuDeviceProfile(dev);
-        const uint64_t avg_part_slots =
-            NextPow2(std::max<uint64_t>(64ULL, ((brows + nparts - 1ULL) / nparts) * 2ULL));
+        const uint64_t avg_part_slots = J3PartSlotsFor((brows + nparts - 1ULL) / nparts);
         const size_t wave_hint = static_cast<size_t>(std::min<uint64_t>(
             std::max<uint64_t>(avg_part_slots * sizeof(J3ChainSlot8) * 4ULL, prof.L2PartitionTargetBytes()),
             static_cast<uint64_t>(brows) * 16ULL + (16ULL << 20)));
+        size_t phase1_tmp = 0u;
+        TQEX_HJ_CHK(!AddAligned(phase1_tmp, max_hist_n, sizeof(uint32_t)) ||
+                    !AddAligned(phase1_tmp, max_hist_n, sizeof(uint32_t)) ||
+                    !AddAligned(phase1_tmp, nparts + 1u, sizeof(uint32_t)) ||
+                    !AddAligned(phase1_tmp, nparts + 1u, sizeof(uint32_t)) ||
+                    !AddAligned(phase1_tmp, scan_tb, 1u) ||
+                    (j3_cache_hashes &&
+                     !AddAligned(phase1_tmp, static_cast<size_t>(std::max(brows, prows)), sizeof(uint64_t))),
+                    TQEX_JOIN_ERR_DEVICE_ALLOC);
         TQEX_HJ_CHK(!AddAligned(need, brows, sizeof(J3PartEntry)) ||
                     !AddAligned(need, prows, sizeof(J3PartEntry)) ||
                     (j3_need_inactive && !AddAligned(need, prows, 1u)) ||
-                    !AddAligned(need, b_hist_n, sizeof(uint32_t)) ||
-                    !AddAligned(need, b_hist_n, sizeof(uint32_t)) ||
-                    !AddAligned(need, p_hist_n, sizeof(uint32_t)) ||
-                    !AddAligned(need, p_hist_n, sizeof(uint32_t)) ||
-                    !AddAligned(need, nparts + 1u, sizeof(uint32_t)) ||
-                    !AddAligned(need, nparts + 1u, sizeof(uint32_t)) ||
                     !AddAligned(need, nparts, sizeof(J3WavePartDesc)) ||
-                    !AddAligned(need, scan_tb, 1u) ||
-                    !AddAligned(need, wave_hint, 1u),
+                    (j3_need_inactive && !AddAligned(need, 1u, sizeof(uint32_t))) ||
+                    !AddAligned(need, std::max(phase1_tmp, wave_hint), 1u),
                     TQEX_JOIN_ERR_DEVICE_ALLOC);
     }
 
@@ -1440,38 +1951,122 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TqexJoinPlanDesc *plan, uint64_
         }
         pm.slots = d_sl; pm.cap_mask = ht_cap - 1ULL; pm.dup_next = d_dn; pm.dir_hashes = d_dh;
         const auto &core_prof = tqex_hw::GetGpuDeviceProfile(dev);
+        const auto &core_lim = JoinLimitsForDevice(dev);
         const uint32_t persist_grid = std::max<uint32_t>(1u, core_prof.multiprocessor_count * 4u);
         const uint32_t pg = za.enabled ? std::min<uint32_t>(GridFor(prows), persist_grid) : GridFor(prows);
+        const size_t ht_smem_bytes = use_smem ? static_cast<size_t>(ht_cap) * sizeof(JoinHashSlot16) : 0u;
+        const size_t core_dyn_smem =
+            ht_smem_bytes + (za.enabled ? static_cast<size_t>(use_smem ? kZeroMatSmemCacheBytesJ1 : kZeroMatSmemCacheBytesJ2) : 0u);
+
+        bool can_fast_zm = false;
+        if (!reduction.stripes && za.enabled && pm.nk == 1u && tail_count == 0u && !hres &&
+            pm.ndf_mask == 0u && hb[0].is_not_distinct_from == 0u && hp[0].is_not_distinct_from == 0u &&
+            IsFixed64JoinKeyDType(hb[0].dtype) && IsFixed64JoinKeyDType(hp[0].dtype) &&
+            (plan->join_kind == TQEX_JOIN_INNER || plan->join_kind == TQEX_JOIN_SEMI ||
+             plan->join_kind == TQEX_JOIN_ANTI || plan->join_kind == TQEX_JOIN_LEFT) &&
+            za.nk <= 1u && za.na >= 1u && za.na <= 4u &&
+            (za.nk == 0u || (za.keys[0].is_expr == 0u && IsFixed64JoinKeyDType(za.rkcols[0].dtype)))) {
+            can_fast_zm = true;
+            for (uint32_t a = 0u; a < za.na; ++a) {
+                const auto &as = za.aggs[a];
+                if (as.has_fmask != 0u) { can_fast_zm = false; break; }
+                if (as.agg_op != TQEX_GAGG_OP_COUNT_STAR) {
+                    if (as.in_dt == TQEX_TCR_I128 || as.in_dt == TQEX_TCR_VARCHAR) {
+                        can_fast_zm = false; break;
+                    }
+                    if (as.has_expr != 0u && as.fast_expr_kind == kZmFastExprNone) {
+                        can_fast_zm = false; break;
+                    }
+                }
+            }
+        }
+
         if (reduction.stripes) {
             const int32_t rc = RunProbeReduction(pm, reduction, use_smem, ba, st);
             if (rc != TQEX_JOIN_OK) return rc;
+        } else if (can_fast_zm) {
+            const JoinFixedKeyView bkey0 = MakeJoinFixedKeyView(hb[0]);
+            const JoinFixedKeyView pkey0 = MakeJoinFixedKeyView(hp[0]);
+            const JoinFixedKeyView gkey0 =
+                (za.nk == 1u) ? MakeJoinFixedKeyView(za.rkcols[0]) : JoinFixedKeyView{};
+            const uint8_t gkey0_tbl = (za.nk == 1u) ? za.rktbl[0] : 0u;
+            const uint8_t gkey0_same_as_probe =
+                (za.nk == 1u && gkey0_tbl == 1u &&
+                 za.rkcols[0].data == hp[0].data && za.rkcols[0].dtype == hp[0].dtype &&
+                 za.rkcols[0].fixed_width == hp[0].fixed_width &&
+                 za.rkcols[0].valid_bits == hp[0].valid_bits &&
+                 za.rkcols[0].valid_u8 == hp[0].valid_u8 &&
+                 za.rkcols[0].valid_is_u8 == hp[0].valid_is_u8) ? 1u : 0u;
+            const uint32_t smem_cap = core_lim.shared_per_block ? core_lim.shared_per_block : 49152u;
+            const uint32_t zm_off = Align16U32(static_cast<uint32_t>(ht_smem_bytes));
+            uint32_t zm_slots = 0u;
+            size_t fast_dyn_smem = 0u;
+            if (za.nk == 1u) {
+                const uint32_t max_avail = (smem_cap > zm_off + 256u) ? (smem_cap - zm_off - 256u) : 0u;
+                const uint32_t pref_cap = use_smem ? 8192u : 12288u;
+                const uint32_t budget = std::min(max_avail, pref_cap);
+                for (uint32_t s = 128u; s >= 16u; s >>= 1u) {
+                    if (ZeroMatFastSmemBytes(s, za.na) <= budget) { zm_slots = s; break; }
+                }
+                fast_dyn_smem = std::max<size_t>(
+                    static_cast<size_t>(zm_off) + ZeroMatFastSmemBytes(zm_slots, za.na),
+                    kBlockThreads * sizeof(uint64_t));
+            } else {
+                fast_dyn_smem = std::max<size_t>(ht_smem_bytes, kBlockThreads * 2u * sizeof(uint64_t));
+            }
+            const uint32_t fast_grid =
+                std::min<uint32_t>(GridFor(prows), std::max<uint32_t>(1u, core_prof.multiprocessor_count * 8u));
+            if (za.nk == 1u) {
+                if (dedup_build) {
+                    if (use_smem) LaunchCoreProbeFastZeroMatByAggs<true, false, true, true>(fast_grid, fast_dyn_smem, st, pm, bkey0, pkey0, gkey0, gkey0_tbl, gkey0_same_as_probe, zm_slots, zm_off);
+                    else LaunchCoreProbeFastZeroMatByAggs<false, false, true, true>(fast_grid, fast_dyn_smem, st, pm, bkey0, pkey0, gkey0, gkey0_tbl, gkey0_same_as_probe, zm_slots, zm_off);
+                } else if (use_smem && dir_bkt) {
+                    LaunchCoreProbeFastZeroMatByAggs<true, true, false, true>(fast_grid, fast_dyn_smem, st, pm, bkey0, pkey0, gkey0, gkey0_tbl, gkey0_same_as_probe, zm_slots, zm_off);
+                } else if (use_smem) {
+                    LaunchCoreProbeFastZeroMatByAggs<true, false, false, true>(fast_grid, fast_dyn_smem, st, pm, bkey0, pkey0, gkey0, gkey0_tbl, gkey0_same_as_probe, zm_slots, zm_off);
+                } else {
+                    LaunchCoreProbeFastZeroMatByAggs<false, false, false, true>(fast_grid, fast_dyn_smem, st, pm, bkey0, pkey0, gkey0, gkey0_tbl, gkey0_same_as_probe, zm_slots, zm_off);
+                }
+            } else {
+                if (dedup_build) {
+                    if (use_smem) LaunchCoreProbeFastZeroMatByAggs<true, false, true, false>(fast_grid, fast_dyn_smem, st, pm, bkey0, pkey0, gkey0, 0u, 0u, 0u, zm_off);
+                    else LaunchCoreProbeFastZeroMatByAggs<false, false, true, false>(fast_grid, fast_dyn_smem, st, pm, bkey0, pkey0, gkey0, 0u, 0u, 0u, zm_off);
+                } else if (use_smem && dir_bkt) {
+                    LaunchCoreProbeFastZeroMatByAggs<true, true, false, false>(fast_grid, fast_dyn_smem, st, pm, bkey0, pkey0, gkey0, 0u, 0u, 0u, zm_off);
+                } else if (use_smem) {
+                    LaunchCoreProbeFastZeroMatByAggs<true, false, false, false>(fast_grid, fast_dyn_smem, st, pm, bkey0, pkey0, gkey0, 0u, 0u, 0u, zm_off);
+                } else {
+                    LaunchCoreProbeFastZeroMatByAggs<false, false, false, false>(fast_grid, fast_dyn_smem, st, pm, bkey0, pkey0, gkey0, 0u, 0u, 0u, zm_off);
+                }
+            }
         } else if (dedup_build) {
             if (use_smem) {
-                if (za.enabled) CoreProbeKernel<true, false, true, false, true><<<pg, kBlockThreads, 0, st>>>(pm);
-                else if (bitmask_out) CoreProbeKernel<true, false, true, true, false><<<pg, kBlockThreads, 0, st>>>(pm);
-                else CoreProbeKernel<true, false, true, false, false><<<pg, kBlockThreads, 0, st>>>(pm);
+                if (za.enabled) CoreProbeKernel<true, false, true, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
+                else if (bitmask_out) CoreProbeKernel<true, false, true, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
+                else CoreProbeKernel<true, false, true, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
             } else {
-                if (za.enabled) CoreProbeKernel<false, false, true, false, true><<<pg, kBlockThreads, 0, st>>>(pm);
-                else if (bitmask_out) CoreProbeKernel<false, false, true, true, false><<<pg, kBlockThreads, 0, st>>>(pm);
-                else CoreProbeKernel<false, false, true, false, false><<<pg, kBlockThreads, 0, st>>>(pm);
+                if (za.enabled) CoreProbeKernel<false, false, true, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
+                else if (bitmask_out) CoreProbeKernel<false, false, true, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
+                else CoreProbeKernel<false, false, true, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
             }
         } else if (use_smem && dir_bkt) {
-            if (za.enabled) CoreProbeKernel<true, true, false, false, true><<<pg, kBlockThreads, 0, st>>>(pm);
-            else if (bitmask_out) CoreProbeKernel<true, true, false, true, false><<<pg, kBlockThreads, 0, st>>>(pm);
-            else CoreProbeKernel<true, true, false, false, false><<<pg, kBlockThreads, 0, st>>>(pm);
+            if (za.enabled) CoreProbeKernel<true, true, false, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
+            else if (bitmask_out) CoreProbeKernel<true, true, false, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
+            else CoreProbeKernel<true, true, false, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
         } else if (use_smem) {
-            if (za.enabled) CoreProbeKernel<true, false, false, false, true><<<pg, kBlockThreads, 0, st>>>(pm);
-            else if (bitmask_out) CoreProbeKernel<true, false, false, true, false><<<pg, kBlockThreads, 0, st>>>(pm);
-            else CoreProbeKernel<true, false, false, false, false><<<pg, kBlockThreads, 0, st>>>(pm);
+            if (za.enabled) CoreProbeKernel<true, false, false, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
+            else if (bitmask_out) CoreProbeKernel<true, false, false, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
+            else CoreProbeKernel<true, false, false, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
         } else {
-            if (za.enabled) CoreProbeKernel<false, false, false, false, true><<<pg, kBlockThreads, 0, st>>>(pm);
-            else if (bitmask_out) CoreProbeKernel<false, false, false, true, false><<<pg, kBlockThreads, 0, st>>>(pm);
-            else CoreProbeKernel<false, false, false, false, false><<<pg, kBlockThreads, 0, st>>>(pm);
+            if (za.enabled) CoreProbeKernel<false, false, false, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
+            else if (bitmask_out) CoreProbeKernel<false, false, false, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
+            else CoreProbeKernel<false, false, false, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
         }
     } else {
         const int32_t j3rc = ExecuteCoreJ3Partitioned(
-            plan, brows, prows, dedup_build, bitmask_out, za.enabled, pbits,
-            b_hist_blks, p_hist_blks, scan_tb, za, pm, d_u32, d_u64, ba, fb, st, dev);
+            plan, brows, prows, dedup_build, bitmask_out, za.enabled, j3_need_inactive,
+            j3_cache_hashes, pbits, b_hist_blks, p_hist_blks, scan_tb, za, pm, d_u32, d_u64,
+            ba, fb, st, dev);
         if (j3rc != TQEX_JOIN_OK) return j3rc;
     }
     const int32_t frc = FinishCorePostProbe(plan, brows, prows, max_cap, track_b, need_mvb, d_bm, d_mvb, d_u32, d_u64, za, agg, res, ba, st);

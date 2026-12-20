@@ -9942,21 +9942,21 @@ bool TryStoreFilteredCountStar(TcrExecRuntimeState &state, const TcrExecNode &no
 // Estimates grouped-aggregation distinct group count from DuckDB optimizer cardinality and
 // `.tzdb` per-RG ZoneMap `distinct_count` / integer range bounds to size attempt-0 hash tables
 // accurately without multi-pass 100M-row retries.
-uint64_t EstimateGroupedAggNdv(TcrExecRuntimeState &state, const TcrExecNode &agg_node,
-                               uint64_t input_row_count) {
-    if (agg_node.groups.empty() || input_row_count == 0ULL) {
+uint64_t EstimateKeyExprsNdv(TcrExecRuntimeState &state, const TcrExecNode *child_node,
+                             const std::vector<const Expression *> &key_exprs,
+                             uint64_t input_row_count, uint64_t opt_card_hint) {
+    if (key_exprs.empty() || input_row_count == 0ULL) {
         return 1ULL;
     }
     uint64_t est = 0ULL;
-    if (agg_node.has_estimated_cardinality && agg_node.estimated_cardinality > 0ULL) {
-        est = std::min<uint64_t>(input_row_count, agg_node.estimated_cardinality);
+    if (opt_card_hint > 0ULL) {
+        est = std::min<uint64_t>(input_row_count, opt_card_hint);
     }
 
-    // Refine 1..2-key estimates using `.tzdb` ZoneMap distinct_count, integer range span,
+    // Refine 1..N-key estimates using `.tzdb` ZoneMap distinct_count, integer range span,
     // integral compression width caps, and DATE_TRUNC bucket bounds.
-    if ((agg_node.groups.size() == 1u || agg_node.groups.size() == 2u) &&
-        !agg_node.children.empty() && agg_node.children[0]) {
-        const TcrExecNode *cur = agg_node.children[0].get();
+    if (child_node != nullptr) {
+        const TcrExecNode *cur = child_node;
         bool has_intervening_filter = false;
         std::vector<const TcrExecNode *> proj_chain;
         while (cur != nullptr) {
@@ -10170,33 +10170,61 @@ uint64_t EstimateGroupedAggNdv(TcrExecRuntimeState &state, const TcrExecNode &ag
                     }
                 };
 
-                if (agg_node.groups.size() == 1u && agg_node.groups[0]) {
-                    uint64_t zm_est = 0ULL;
-                    uint64_t upper = 0ULL;
-                    estimate_single_key(agg_node.groups[0].get(), zm_est, upper);
-                    if (zm_est > 0ULL) {
-                        est = std::max<uint64_t>(est, zm_est);
+                uint64_t max_zm = 0ULL;
+                uint64_t prod_upper = 1ULL;
+                bool all_have_upper = true;
+                bool upper_overflow = false;
+                for (size_t k = 0u; k < key_exprs.size(); ++k) {
+                    if (!key_exprs[k]) {
+                        all_have_upper = false;
+                        continue;
                     }
-                    if (upper > 0ULL && (est == 0ULL || upper < est)) {
-                        est = std::min<uint64_t>(input_row_count, upper);
+                    uint64_t zm_k = 0ULL;
+                    uint64_t up_k = 0ULL;
+                    estimate_single_key(key_exprs[k], zm_k, up_k);
+                    if (zm_k > max_zm) {
+                        max_zm = zm_k;
                     }
-                } else if (agg_node.groups.size() == 2u && agg_node.groups[0] &&
-                           agg_node.groups[1]) {
-                    uint64_t zm0 = 0ULL, up0 = 0ULL, zm1 = 0ULL, up1 = 0ULL;
-                    estimate_single_key(agg_node.groups[0].get(), zm0, up0);
-                    estimate_single_key(agg_node.groups[1].get(), zm1, up1);
-                    if (up0 > 0ULL && up1 > 0ULL &&
-                        up0 <= std::numeric_limits<uint64_t>::max() / up1) {
-                        const uint64_t prod = up0 * up1;
-                        if (est == 0ULL || prod < est) {
-                            est = std::min<uint64_t>(input_row_count, prod);
+                    if (up_k == 0ULL) {
+                        all_have_upper = false;
+                    } else if (!upper_overflow) {
+                        if (prod_upper > std::numeric_limits<uint64_t>::max() / up_k) {
+                            upper_overflow = true;
+                        } else {
+                            prod_upper *= up_k;
                         }
                     }
+                }
+                if (max_zm > 0ULL) {
+                    est = std::max<uint64_t>(est, std::min<uint64_t>(input_row_count, max_zm));
+                }
+                if (all_have_upper && !upper_overflow && prod_upper > 0ULL &&
+                    (est == 0ULL || prod_upper < est)) {
+                    est = std::min<uint64_t>(input_row_count, prod_upper);
                 }
             }
         }
     }
     return est;
+}
+
+uint64_t EstimateGroupedAggNdv(TcrExecRuntimeState &state, const TcrExecNode &agg_node,
+                               uint64_t input_row_count) {
+    if (agg_node.groups.empty() || input_row_count == 0ULL) {
+        return 1ULL;
+    }
+    std::vector<const Expression *> key_exprs;
+    key_exprs.reserve(agg_node.groups.size());
+    for (size_t k = 0u; k < agg_node.groups.size(); ++k) {
+        key_exprs.push_back(agg_node.groups[k].get());
+    }
+    const TcrExecNode *child =
+        (!agg_node.children.empty() && agg_node.children[0]) ? agg_node.children[0].get() : nullptr;
+    const uint64_t opt_hint =
+        (agg_node.has_estimated_cardinality && agg_node.estimated_cardinality > 0ULL)
+            ? agg_node.estimated_cardinality
+            : 0ULL;
+    return EstimateKeyExprsNdv(state, child, key_exprs, input_row_count, opt_hint);
 }
 
 namespace {
@@ -17123,12 +17151,24 @@ bool TryExecuteCompositeCountDistinctAgg(TcrExecRuntimeState &state, const TcrEx
         std::vector<TqexTcrDType> adtypes(1u, TQEX_TCR_I64);
         std::vector<uint64_t> avcaps(1u, 0ULL);
 
+        GroupedAggExecOptions fp1_opts;
+        const TcrExecNode *fp1_child =
+            (comp_via_proj && peeled_proj != nullptr)
+                ? peeled_proj->children[0].get()
+                : ((!node.children.empty() && node.children[0]) ? node.children[0].get() : nullptr);
+        const uint64_t fp1_rows =
+            (work.has_filter_bitmask && work.has_filter_surviving_count &&
+             work.filter_surviving_count <= work.row_count)
+                ? work.filter_surviving_count
+                : work.row_count;
+        fp1_opts.estimated_ndv = EstimateKeyExprsNdv(state, fp1_child, comp_fields, fp1_rows, 0ULL);
+
         TcrDeviceBuffer d_rep;
         std::vector<TcrDeviceColumn> out_k, out_a;
         TqexGroupAggResultDesc res_desc;
         std::memset(&res_desc, 0, sizeof(res_desc));
         RunGroupedAggWithRetry(state, work, kspecs, aspecs, atypes, adtypes, avcaps,
-                               TQEX_GAGG_VARIANT_AUTO, /*materialize_keys=*/false, nullptr, d_rep,
+                               TQEX_GAGG_VARIANT_AUTO, /*materialize_keys=*/false, &fp1_opts, d_rep,
                                out_k, out_a, res_desc);
         out_table = TcrDeviceTable();
         out_table.row_count = 1ULL;
@@ -17244,12 +17284,27 @@ bool TryExecuteCompositeCountDistinctAgg(TcrExecRuntimeState &state, const TcrEx
         s1_avcaps.push_back(0ULL);
     }
 
+    GroupedAggExecOptions s1_opts;
+    const uint64_t s1_rows =
+        (s1_work.has_filter_bitmask && s1_work.has_filter_surviving_count &&
+         s1_work.filter_surviving_count <= s1_work.row_count)
+            ? s1_work.filter_surviving_count
+            : s1_work.row_count;
+    const TcrExecNode *s1_fchild =
+        (comp_via_proj && peeled_proj != nullptr)
+            ? peeled_proj->children[0].get()
+            : ((!node.children.empty() && node.children[0]) ? node.children[0].get() : nullptr);
+    const uint64_t est_comp_ndv = EstimateKeyExprsNdv(state, s1_fchild, comp_fields, s1_rows, 0ULL);
+    const uint64_t est_grp_ndv =
+        (num_keys > 0u) ? EstimateGroupedAggNdv(state, node, s1_rows) : 1ULL;
+    s1_opts.estimated_ndv = std::max<uint64_t>(est_comp_ndv, est_grp_ndv);
+
     TcrDeviceBuffer s1_rep;
     std::vector<TcrDeviceColumn> s1_out_k, s1_out_a;
     TqexGroupAggResultDesc s1_res;
     std::memset(&s1_res, 0, sizeof(s1_res));
     RunGroupedAggWithRetry(state, s1_work, s1_kspecs, s1_aspecs, s1_atypes, s1_adtypes, s1_avcaps,
-                           TQEX_GAGG_VARIANT_AUTO, /*materialize_keys=*/(num_keys > 0u), nullptr,
+                           TQEX_GAGG_VARIANT_AUTO, /*materialize_keys=*/(num_keys > 0u), &s1_opts,
                            s1_rep, s1_out_k, s1_out_a, s1_res);
 
     const uint64_t s1_groups = s1_res.out_num_groups;
@@ -17317,12 +17372,16 @@ bool TryExecuteCompositeCountDistinctAgg(TcrExecRuntimeState &state, const TcrEx
         }
     }
 
+    GroupedAggExecOptions s2_opts;
+    s2_opts.estimated_ndv =
+        std::min<uint64_t>(s1_groups, EstimateGroupedAggNdv(state, node, s1_groups));
+
     TcrDeviceBuffer s2_rep;
     std::vector<TcrDeviceColumn> s2_out_k, s2_out_a;
     TqexGroupAggResultDesc s2_res;
     std::memset(&s2_res, 0, sizeof(s2_res));
     RunGroupedAggWithRetry(state, s2_work, s2_kspecs, s2_aspecs, s2_atypes, s2_adtypes, s2_avcaps,
-                           TQEX_GAGG_VARIANT_AUTO, /*materialize_keys=*/true, nullptr, s2_rep,
+                           TQEX_GAGG_VARIANT_AUTO, /*materialize_keys=*/true, &s2_opts, s2_rep,
                            s2_out_k, s2_out_a, s2_res);
 
     out_table = TcrDeviceTable();
@@ -18010,7 +18069,38 @@ TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExe
                                 throw InternalException(
                                     "Aggregate missing required input child expression");
                             }
-                            const Expression &val_expr = *agg.children[0];
+                            const Expression *raw_val_expr = agg.children[0].get();
+                            if (item.agg_op == TQEX_GAGG_OP_VAR_SAMP ||
+                                item.agg_op == TQEX_GAGG_OP_VAR_POP ||
+                                item.agg_op == TQEX_GAGG_OP_STDDEV_SAMP ||
+                                item.agg_op == TQEX_GAGG_OP_STDDEV_POP) {
+                                while (raw_val_expr->GetExpressionClass() ==
+                                       ExpressionClass::BOUND_CAST) {
+                                    const BoundCastExpression &bc =
+                                        raw_val_expr->Cast<BoundCastExpression>();
+                                    if (bc.try_cast || !bc.child) break;
+                                    const LogicalTypeId dst_id = bc.return_type.id();
+                                    const LogicalTypeId src_id = bc.child->return_type.id();
+                                    const bool ok_f64 =
+                                        (dst_id == LogicalTypeId::DOUBLE) &&
+                                        (src_id == LogicalTypeId::TINYINT ||
+                                         src_id == LogicalTypeId::SMALLINT ||
+                                         src_id == LogicalTypeId::INTEGER ||
+                                         src_id == LogicalTypeId::UTINYINT ||
+                                         src_id == LogicalTypeId::USMALLINT ||
+                                         src_id == LogicalTypeId::UINTEGER ||
+                                         src_id == LogicalTypeId::FLOAT);
+                                    const bool ok_f32 =
+                                        (dst_id == LogicalTypeId::FLOAT) &&
+                                        (src_id == LogicalTypeId::TINYINT ||
+                                         src_id == LogicalTypeId::SMALLINT ||
+                                         src_id == LogicalTypeId::UTINYINT ||
+                                         src_id == LogicalTypeId::USMALLINT);
+                                    if (!ok_f64 && !ok_f32) break;
+                                    raw_val_expr = bc.child.get();
+                                }
+                            }
+                            const Expression &val_expr = *raw_val_expr;
                             const LogicalType &val_ltype = val_expr.return_type;
                             bool need_dec_f64_cast = false;
                             if (val_ltype.id() == LogicalTypeId::DECIMAL) {

@@ -10,6 +10,7 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "kernels/grouped_agg/grouped_agg_internal.hpp"
+#include "kernels/grouped_agg/grouped_agg_fast16_inline.hpp"
 
 namespace tqex_gagg {
 namespace {
@@ -175,6 +176,7 @@ __global__ void GatherInlineKeyExprByRowIdsKernel(
     tqex_expr_inline::LoadInlineProgramToShared(kref, s_kp.prog, s_kp.meta, s_kp.inputs);
 
     const uint32_t tid = threadIdx.x;
+    const uint8_t fast_mode = ClassifyFastInlineProgram(s_kp.prog);
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     const uint8_t dt = kref.output_dtype;
 
@@ -187,8 +189,8 @@ __global__ void GatherInlineKeyExprByRowIdsKernel(
             if (r == kEmptyRowId) {
                 tqex_expr::StoreScalar64ToCol(dst_data, dt, i, 0ULL);
             } else {
-                const auto res = tqex_expr_inline::EvalFixedExprRow64Call(
-                    &s_kp.prog, &s_kp.meta, s_kp.inputs, r);
+                const auto res =
+                    EvalInlineProgFastDispatch(fast_mode, s_kp.prog, s_kp.meta, s_kp.inputs, r);
                 if (res.overflow != 0u) {
                     atomicOr(d_overflow, 1u);
                     tqex_expr::StoreScalar64ToCol(dst_data, dt, i, 0ULL);
@@ -212,209 +214,7 @@ __global__ void GatherInlineKeyExprByRowIdsKernel(
     }
 }
 
-// Fast 8-register inline evaluator for common fixed boolean filter programs (AND/OR/NOT/
-// comparisons/IS NULL/simple arithmetic/non-logical casts). Avoids __noinline__ ABI calls and
-// 128-byte local-memory register spills on hot 100M-row fused filter+aggregate scans.
-__device__ __forceinline__ bool IsFastFilterOp(uint8_t op, uint8_t flags) {
-    switch (op) {
-    case TQEX_EOP_COLUMN:
-    case TQEX_EOP_CONSTANT:
-    case TQEX_EOP_REFERENCE:
-    case TQEX_EOP_EQUAL:
-    case TQEX_EOP_NOT_EQUAL:
-    case TQEX_EOP_LESS_THAN:
-    case TQEX_EOP_LESS_THAN_OR_EQUAL:
-    case TQEX_EOP_GREATER_THAN:
-    case TQEX_EOP_GREATER_THAN_OR_EQUAL:
-    case TQEX_EOP_IS_DISTINCT_FROM:
-    case TQEX_EOP_IS_NOT_DISTINCT_FROM:
-    case TQEX_EOP_AND:
-    case TQEX_EOP_OR:
-    case TQEX_EOP_NOT:
-    case TQEX_EOP_IS_NULL:
-    case TQEX_EOP_IS_NOT_NULL:
-    case TQEX_EOP_IS_TRUE:
-    case TQEX_EOP_IS_FALSE:
-    case TQEX_EOP_IS_NOT_TRUE:
-    case TQEX_EOP_IS_NOT_FALSE:
-        return true;
-    case TQEX_EOP_CAST:
-        return (flags & tqex_expr_cast::kLogicalCast) == 0u;
-    default:
-        return false;
-    }
-}
-
-__device__ __forceinline__ bool CanUseFastInlineFilter8(const TqexExprProgramDesc &prog) {
-    if (prog.max_live_regs > 8u || prog.output_reg >= 8u) return false;
-    for (uint16_t pc = 0u; pc < prog.num_instructions; ++pc) {
-        if (!IsFastFilterOp(prog.instructions[pc].opcode, prog.instructions[pc].flags)) return false;
-    }
-    return true;
-}
-
-__device__ __forceinline__ tqex_expr_inline::InlineEvalResult64 EvalFastInlineFilter8Row(
-    const TqexExprProgramDesc &prog, const tqex_expr::ExprProgramMeta &meta,
-    const tqex_expr::ExprDeviceCol *inputs, uint64_t row) {
-    uint64_t r0 = 0ULL, r1 = 0ULL, r2 = 0ULL, r3 = 0ULL;
-    uint64_t r4 = 0ULL, r5 = 0ULL, r6 = 0ULL, r7 = 0ULL;
-    uint32_t vmask = 0u;
-    uint32_t err_mask = 0u;
-
-    auto get_r = [&](uint8_t idx) -> uint64_t {
-        switch (idx) {
-        case 0u: return r0;
-        case 1u: return r1;
-        case 2u: return r2;
-        case 3u: return r3;
-        case 4u: return r4;
-        case 5u: return r5;
-        case 6u: return r6;
-        default: return r7;
-        }
-    };
-    auto set_r = [&](uint8_t idx, uint64_t v) {
-        switch (idx) {
-        case 0u: r0 = v; break;
-        case 1u: r1 = v; break;
-        case 2u: r2 = v; break;
-        case 3u: r3 = v; break;
-        case 4u: r4 = v; break;
-        case 5u: r5 = v; break;
-        case 6u: r6 = v; break;
-        default: r7 = v; break;
-        }
-    };
-    auto get_v = [&](uint8_t idx) -> bool { return ((vmask >> idx) & 1u) != 0u; };
-    auto set_v = [&](uint8_t idx, bool v) {
-        if (v) vmask |= (1u << idx);
-        else vmask &= ~(1u << idx);
-    };
-
-    for (uint16_t pc = 0u; pc < prog.num_instructions; ++pc) {
-        const TqexExprInstr &ins = prog.instructions[pc];
-        const uint8_t op = ins.opcode;
-        const uint8_t dst = ins.dst_reg;
-        const uint8_t s0 = ins.src0_reg;
-        const uint8_t s1 = ins.src1_reg;
-        const uint8_t s0_dt = meta.src0_dtype[pc];
-        bool step_ovf = false;
-
-        switch (op) {
-        case TQEX_EOP_COLUMN: {
-            uint64_t val = 0ULL;
-            bool v = false;
-            tqex_expr::LoadScalar64FromCol(inputs[s0], row, val, v);
-            set_r(dst, val);
-            set_v(dst, v);
-            break;
-        }
-        case TQEX_EOP_CONSTANT: {
-            uint64_t val = 0ULL;
-            bool v = false;
-            tqex_expr::EvalConstScalar64(ins, val, v);
-            set_r(dst, val);
-            set_v(dst, v);
-            break;
-        }
-        case TQEX_EOP_REFERENCE:
-            set_r(dst, get_r(s0));
-            set_v(dst, get_v(s0));
-            break;
-        case TQEX_EOP_EQUAL:
-        case TQEX_EOP_NOT_EQUAL:
-        case TQEX_EOP_LESS_THAN:
-        case TQEX_EOP_LESS_THAN_OR_EQUAL:
-        case TQEX_EOP_GREATER_THAN:
-        case TQEX_EOP_GREATER_THAN_OR_EQUAL: {
-            if (!get_v(s0) || !get_v(s1)) {
-                set_r(dst, 0ULL);
-                set_v(dst, false);
-            } else {
-                const bool res = tqex_expr::EvalCompare64(op, s0_dt, get_r(s0), get_r(s1));
-                set_r(dst, res ? 1ULL : 0ULL);
-                set_v(dst, true);
-            }
-            break;
-        }
-        case TQEX_EOP_IS_DISTINCT_FROM:
-        case TQEX_EOP_IS_NOT_DISTINCT_FROM: {
-            const bool v0 = get_v(s0);
-            const bool v1 = get_v(s1);
-            bool eq = (!v0 && !v1);
-            if (v0 && v1) {
-                eq = tqex_expr::EvalCompare64(TQEX_EOP_EQUAL, s0_dt, get_r(s0), get_r(s1));
-            }
-            set_r(dst, ((op == TQEX_EOP_IS_DISTINCT_FROM) ? !eq : eq) ? 1ULL : 0ULL);
-            set_v(dst, true);
-            break;
-        }
-        case TQEX_EOP_AND: {
-            bool ov = false;
-            bool oval = false;
-            tqex_semantics::SqlAnd(get_r(s0) != 0ULL, get_v(s0), get_r(s1) != 0ULL, get_v(s1), ov,
-                                   oval);
-            set_r(dst, ov ? 1ULL : 0ULL);
-            set_v(dst, oval);
-            break;
-        }
-        case TQEX_EOP_OR: {
-            bool ov = false;
-            bool oval = false;
-            tqex_semantics::SqlOr(get_r(s0) != 0ULL, get_v(s0), get_r(s1) != 0ULL, get_v(s1), ov,
-                                  oval);
-            set_r(dst, ov ? 1ULL : 0ULL);
-            set_v(dst, oval);
-            break;
-        }
-        case TQEX_EOP_NOT: {
-            const bool av = get_v(s0);
-            set_r(dst, (av && get_r(s0) == 0ULL) ? 1ULL : 0ULL);
-            set_v(dst, av);
-            break;
-        }
-        case TQEX_EOP_IS_NULL:
-            set_r(dst, get_v(s0) ? 0ULL : 1ULL);
-            set_v(dst, true);
-            break;
-        case TQEX_EOP_IS_NOT_NULL:
-            set_r(dst, get_v(s0) ? 1ULL : 0ULL);
-            set_v(dst, true);
-            break;
-        case TQEX_EOP_IS_TRUE:
-        case TQEX_EOP_IS_FALSE:
-        case TQEX_EOP_IS_NOT_TRUE:
-        case TQEX_EOP_IS_NOT_FALSE:
-            set_r(dst, tqex_expr::EvalIsBoolTest(op, get_r(s0), get_v(s0)));
-            set_v(dst, true);
-            break;
-        case TQEX_EOP_CAST: {
-            if (!get_v(s0)) {
-                set_r(dst, 0ULL);
-                set_v(dst, false);
-            } else {
-                uint64_t out_v = 0ULL;
-                tqex_expr::EvalCast64(s0_dt, ins.result_type, get_r(s0), out_v, step_ovf);
-                set_r(dst, out_v);
-                set_v(dst, true);
-            }
-            break;
-        }
-        default:
-            break;
-        }
-        const bool checked = (ins.flags & tqex_expr::kInstrFlagChecked) != 0u;
-        err_mask = tqex_expr::PropagateRowError(err_mask, checked && step_ovf, op, dst, s0, s1,
-                                                ins.src2_reg, 0u, 0u);
-    }
-    tqex_expr_inline::InlineEvalResult64 out{};
-    out.val = get_r(prog.output_reg);
-    out.valid = get_v(prog.output_reg) ? 1u : 0u;
-    out.overflow = (((err_mask >> prog.output_reg) & 1u) != 0u) ? 1u : 0u;
-    return out;
-}
-
-__launch_bounds__(256, 4)
+__launch_bounds__(256, 2)
 __global__ void EvalInlineFilterToBitmaskKernel(
     tqex_expr_inline::ExprInlineProgramRef fref, const uint64_t *existing_filter_or_null,
     uint64_t num_rows, uint64_t *dst_bitmask, uint64_t *d_pass_cnt, uint32_t *d_overflow) {
@@ -425,7 +225,7 @@ __global__ void EvalInlineFilterToBitmaskKernel(
     tqex_expr_inline::LoadInlineProgramToShared(fref, s_fp.prog, s_fp.meta, s_fp.inputs);
 
     const uint32_t tid = threadIdx.x;
-    const bool fast8 = CanUseFastInlineFilter8(s_fp.prog);
+    const uint8_t fast_mode = ClassifyFastInlineProgram(s_fp.prog);
     const uint64_t num_words = NumBitmaskWords(num_rows);
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     uint64_t local_pass = 0ULL;
@@ -437,10 +237,8 @@ __global__ void EvalInlineFilterToBitmaskKernel(
         uint8_t p = 0u;
         if (r < num_rows && !local_ovf) {
             if (existing_filter_or_null == nullptr || RowIsValid(existing_filter_or_null, r)) {
-                const auto res = fast8
-                                     ? EvalFastInlineFilter8Row(s_fp.prog, s_fp.meta, s_fp.inputs, r)
-                                     : tqex_expr_inline::EvalFixedExprRow64Call(
-                                           &s_fp.prog, &s_fp.meta, s_fp.inputs, r);
+                const auto res =
+                    EvalInlineProgFastDispatch(fast_mode, s_fp.prog, s_fp.meta, s_fp.inputs, r);
                 if (res.overflow != 0u) {
                     local_ovf = true;
                 } else if (res.valid != 0u && res.val != 0ULL) {
@@ -620,13 +418,15 @@ __device__ inline void AccumulatePlainColToPartial(const GaggAggDesc &ad, uint64
 }
 
 template <bool kInlineFilter, bool kInlineAggExpr>
-__launch_bounds__(256)
+__launch_bounds__(256, 2)
 __global__ void A0FusedMultiAggBlockReduceKernel(
     GaggAggSet aggs, GaggInlineAggExprSet inline_exprs, const uint32_t *d_active_rows_or_null,
     uint64_t num_rows, GaggPartialAggState *block_out, uint32_t *d_overflow) {
     constexpr uint32_t kMaxFusedA0 = 4u;
     __shared__ GaggPartialAggState s_part[kBlockThreads];
     __shared__ std::conditional_t<kInlineFilter, FilterProgSmemFast, EmptyFilterSmemFast> s_filt;
+    __shared__ std::conditional_t<kInlineAggExpr, CompactInlineProgSmem, EmptyCompactProgSmem>
+        s_agg[kInlineAggExpr ? kMaxFusedA0 : 1u];
     if constexpr (kInlineFilter) {
         tqex_expr_inline::LoadInlineProgramToShared(inline_exprs.filter_prog, s_filt.prog,
                                                     s_filt.meta, s_filt.inputs);
@@ -634,9 +434,16 @@ __global__ void A0FusedMultiAggBlockReduceKernel(
 
     const uint32_t tid = threadIdx.x;
     const uint32_t na = aggs.num_aggs;
-    bool fast_filt8 = false;
+    uint8_t fast_filt_mode = 0u;
     if constexpr (kInlineFilter) {
-        fast_filt8 = CanUseFastInlineFilter8(s_filt.prog);
+        fast_filt_mode = ClassifyFastInlineProgram(s_filt.prog);
+    }
+    if constexpr (kInlineAggExpr) {
+        for (uint32_t a = 0u; a < na && a < kMaxFusedA0; ++a) {
+            if ((inline_exprs.inline_agg_mask & (1u << a)) != 0u) {
+                LoadCompactInlineProgToShared(inline_exprs.agg_progs[a], s_agg[a]);
+            }
+        }
     }
     GaggPartialAggState acc[kMaxFusedA0];
     for (uint32_t a = 0u; a < na; ++a) acc[a] = IdentityPartial(aggs.aggs[a]);
@@ -649,10 +456,8 @@ __global__ void A0FusedMultiAggBlockReduceKernel(
             d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
         if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) continue;
         if constexpr (kInlineFilter) {
-            const auto fres =
-                fast_filt8 ? EvalFastInlineFilter8Row(s_filt.prog, s_filt.meta, s_filt.inputs, r)
-                           : tqex_expr_inline::EvalFixedExprRow64Call(
-                                 &s_filt.prog, &s_filt.meta, s_filt.inputs, r);
+            const auto fres = EvalInlineProgFastDispatch(fast_filt_mode, s_filt.prog, s_filt.meta,
+                                                         s_filt.inputs, r);
             if (fres.overflow != 0u) {
                 atomicOr(d_overflow, 1u);
                 aborted = true;
@@ -666,8 +471,7 @@ __global__ void A0FusedMultiAggBlockReduceKernel(
             if constexpr (kInlineAggExpr) {
                 if ((inline_exprs.inline_agg_mask & (1u << a)) != 0u) {
                     const auto &aref = inline_exprs.agg_progs[a];
-                    const auto ares = tqex_expr_inline::EvalFixedExprRow64Call(
-                        aref.d_prog, aref.d_meta, aref.d_inputs, r);
+                    const auto ares = EvalCompactInlineProg(s_agg[a], aref, r);
                     if (ares.overflow != 0u) {
                         atomicOr(d_overflow, 1u);
                         aborted = true;
@@ -700,21 +504,25 @@ __global__ void A0FusedMultiAggBlockReduceKernel(
 }
 
 template <bool kInlineFilter, bool kInlineAggExpr>
-__launch_bounds__(256)
+__launch_bounds__(256, 2)
 __global__ void A0FusedSingleAggBlockReduceKernel(
     GaggAggDesc ad, const uint64_t *global_filter, tqex_expr_inline::ExprInlineProgramRef fref,
     tqex_expr_inline::ExprInlineProgramRef aref, const uint32_t *d_active_rows_or_null,
     uint64_t num_rows, GaggPartialAggState *block_out, uint32_t *d_overflow) {
     __shared__ GaggPartialAggState s_part[kBlockThreads];
     __shared__ std::conditional_t<kInlineFilter, FilterProgSmemFast, EmptyFilterSmemFast> s_filt;
+    __shared__ std::conditional_t<kInlineAggExpr, CompactInlineProgSmem, EmptyCompactProgSmem> s_agg;
     if constexpr (kInlineFilter) {
         tqex_expr_inline::LoadInlineProgramToShared(fref, s_filt.prog, s_filt.meta, s_filt.inputs);
     }
+    if constexpr (kInlineAggExpr) {
+        LoadCompactInlineProgToShared(aref, s_agg);
+    }
 
     const uint32_t tid = threadIdx.x;
-    bool fast_filt8 = false;
+    uint8_t fast_filt_mode = 0u;
     if constexpr (kInlineFilter) {
-        fast_filt8 = CanUseFastInlineFilter8(s_filt.prog);
+        fast_filt_mode = ClassifyFastInlineProgram(s_filt.prog);
     }
     GaggPartialAggState acc = IdentityPartial(ad);
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
@@ -725,10 +533,8 @@ __global__ void A0FusedSingleAggBlockReduceKernel(
             d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
         if (!RowPassesFilter(global_filter, ad.has_filter ? ad.filter_bits : nullptr, r)) continue;
         if constexpr (kInlineFilter) {
-            const auto fres =
-                fast_filt8 ? EvalFastInlineFilter8Row(s_filt.prog, s_filt.meta, s_filt.inputs, r)
-                           : tqex_expr_inline::EvalFixedExprRow64Call(
-                                 &s_filt.prog, &s_filt.meta, s_filt.inputs, r);
+            const auto fres = EvalInlineProgFastDispatch(fast_filt_mode, s_filt.prog, s_filt.meta,
+                                                         s_filt.inputs, r);
             if (fres.overflow != 0u) {
                 atomicOr(d_overflow, 1u);
                 break;
@@ -737,8 +543,7 @@ __global__ void A0FusedSingleAggBlockReduceKernel(
         }
         if constexpr (kInlineAggExpr) {
             if (aref.active != 0u) {
-                const auto ares = tqex_expr_inline::EvalFixedExprRow64Call(
-                    aref.d_prog, aref.d_meta, aref.d_inputs, r);
+                const auto ares = EvalCompactInlineProg(s_agg, aref, r);
                 if (ares.overflow != 0u) {
                     atomicOr(d_overflow, 1u);
                     break;
@@ -4437,11 +4242,13 @@ int32_t SelectAutoVariant(const GaggResolvedContext &ctx, const TqexGroupAggPlan
         pure_count_star) {
         return TQEX_GAGG_VARIANT_A2_SMEM_SPILL;
     }
-    if (!ctx.has_any_distinct && plan->ndv_hint >= 4000000ULL &&
-        ctx.active_row_count >= 16000000ULL &&
+    if (!ctx.has_any_distinct && ctx.active_row_count >= 16000000ULL &&
+        (plan->ndv_hint >= 4000000ULL || plan->ndv_hint == 0ULL) &&
         (BuildInlineKeyPackPlan(ctx.keys).mode != 0u)) {
         const auto &prof = tqex_hw::GetGpuDeviceProfile(device_id);
-        const uint64_t est_ndv = std::min<uint64_t>(plan->ndv_hint, ctx.active_row_count);
+        const uint64_t est_ndv = (plan->ndv_hint > 0ULL)
+                                     ? std::min<uint64_t>(plan->ndv_hint, ctx.active_row_count)
+                                     : std::min<uint64_t>(ctx.active_row_count, 16777216ULL);
         const uint64_t est_ht_cap = NextPow2(std::max<uint64_t>(64ULL, est_ndv * 2ULL));
         if (EstimateSingleTableGroupByBytes(ctx, est_ht_cap) > prof.L2PartitionTargetBytes() * 4ULL &&
             ConfirmHighNdvViaSample64K(ctx, device_id)) {
@@ -5357,6 +5164,31 @@ extern "C" int32_t tqex_grouped_agg_v2_eval_fused_v1(
             (f2_ctx.has_inline_filter || f2_ctx.has_inline_key_expr || f2_ctx.has_inline_agg_expr)) {
             const int32_t crc = CommitInlineStageItems(stage_items, f2_ctx, tracker);
             if (crc != TQEX_GAGG_OK) return crc;
+            bool all_fast16 = true;
+            if (f2_ctx.has_inline_filter &&
+                (fprog == nullptr || ClassifyFastInlineProgram(*fprog) == 0u)) {
+                all_fast16 = false;
+            }
+            for (uint32_t k = 0u; k < plan->num_keys && all_fast16; ++k) {
+                if ((f2_ctx.inline_exprs.inline_key_mask & (1u << k)) != 0u &&
+                    (kprogs[k] == nullptr || ClassifyFastInlineProgram(*kprogs[k]) == 0u)) {
+                    all_fast16 = false;
+                }
+            }
+            for (uint32_t a = 0u; a < plan->num_aggs && all_fast16; ++a) {
+                if ((f2_ctx.inline_exprs.inline_agg_mask & (1u << a)) != 0u &&
+                    (aprogs[a] == nullptr || ClassifyFastInlineProgram(*aprogs[a]) == 0u)) {
+                    all_fast16 = false;
+                }
+            }
+            if (all_fast16) {
+                const int32_t fast16_rc = TryRunA4Inline64MultiAggFusedFast16(
+                    f2_ctx, plan, result_inout, device_id, tracker, all_fast16);
+                if (fast16_rc != TQEX_GAGG_ERR_UNSUPPORTED) {
+                    result_inout->peak_scratch_bytes = tracker.peak_bytes;
+                    return fast16_rc;
+                }
+            }
             const int32_t f2rc =
                 RunA4GlobalHashFused(f2_ctx, plan, result_inout, device_id, tracker);
             if (f2rc != TQEX_GAGG_ERR_UNSUPPORTED) {

@@ -2499,6 +2499,7 @@ struct TcrLiveAllocMeta {
 struct TcrPoolConfig {
     uint64_t max_cache_bytes = 0ULL;
     uint64_t max_block_bytes = 0ULL;
+    uint64_t reserve_bytes = 0ULL;
     uint64_t force_oom_bytes = 0ULL;
     uint64_t vram_limit_bytes = 0ULL;
 };
@@ -2607,6 +2608,7 @@ TcrPoolConfig GetTcrPoolConfig(int32_t device_id) {
         cfg.vram_limit_bytes);
     cfg.max_cache_bytes = limits.cache;
     cfg.max_block_bytes = limits.block;
+    cfg.reserve_bytes = limits.reserve;
     return cfg;
 }
 
@@ -2990,9 +2992,23 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
         size_t free_b = 0u, total_b = 0u;
         if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0u) {
             const uint64_t reserve = DeviceLimits(total_b, 0u, 0u).reserve;
-            if (slab_sz > need_bytes && free_b < WithMargin(alloc_bytes, reserve)) {
+            const uint64_t soft_reserve = SoftHeadroomBytes(static_cast<uint64_t>(total_b), reserve);
+            if (slab_sz > need_bytes &&
+                static_cast<uint64_t>(free_b) < WithMargin(alloc_bytes, soft_reserve)) {
                 slab_sz = need_bytes;
                 alloc_bytes = need_bytes;
+            }
+            const uint64_t soft_need = WithMargin(alloc_bytes, soft_reserve);
+            if (static_cast<uint64_t>(free_b) < soft_need) {
+                const uint64_t soft_deficit = soft_need - static_cast<uint64_t>(free_b);
+                const uint64_t soft_trimmed =
+                    TrimTcrPoolForDeviceByBytes(tr, device_id, soft_deficit);
+                if (soft_trimmed > 0ULL) {
+                    (void)ValidateDeviceFast(device_id, /*ensure_current=*/true);
+                    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
+                        (void)hipGetLastError();
+                    }
+                }
             }
             const uint64_t need = WithMargin(alloc_bytes, reserve);
             if (static_cast<uint64_t>(free_b) < need) {
@@ -3116,6 +3132,7 @@ extern "C" int32_t tqex_tcr_device_free_v1(void *d_ptr, int32_t device_id) {
     auto &tr = DeviceAllocTracker();
     const TcrPoolConfig cfg = GetTcrPoolConfig(device_id);
     bool returned_to_pool = false;
+    bool large_slab_idle = false;
     std::vector<std::pair<int32_t, void *>> evicted_to_free;
     {
         std::lock_guard<std::mutex> lk(tr.mu);
@@ -3134,6 +3151,8 @@ extern "C" int32_t tqex_tcr_device_free_v1(void *d_ptr, int32_t device_id) {
                         ArenaFreeExtentLocked(slab, meta.slab_off, meta.alloc_bytes);
                         slab.last_use_seq = ++tr.use_seq;
                         returned_to_pool = true;
+                        large_slab_idle =
+                            (slab.used_bytes == 0ULL && slab.bytes >= kTcrPoolHeadroomCheckMinBytes);
                         break;
                     }
                 }
@@ -3146,7 +3165,25 @@ extern "C" int32_t tqex_tcr_device_free_v1(void *d_ptr, int32_t device_id) {
     }
 
     FreeDevicePtrList(evicted_to_free);
-    if (returned_to_pool) return TQEX_TCR_OK;
+    if (returned_to_pool) {
+        if (large_slab_idle && cfg.reserve_bytes > 0ULL) {
+            int cur_dev = -1;
+            if (hipGetDevice(&cur_dev) == hipSuccess && cur_dev == device_id) {
+                size_t free_b = 0u, total_b = 0u;
+                if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
+                    (void)hipGetLastError();
+                } else {
+                    const uint64_t trim_floor = tqex_workspace::SoftHeadroomBytes(
+                        static_cast<uint64_t>(total_b), cfg.reserve_bytes);
+                    if (static_cast<uint64_t>(free_b) < trim_floor) {
+                        (void)TrimTcrPoolForDeviceByBytes(
+                            tr, device_id, trim_floor - static_cast<uint64_t>(free_b));
+                    }
+                }
+            }
+        }
+        return TQEX_TCR_OK;
+    }
     if (ValidateDeviceFast(device_id, /*ensure_current=*/true) != TQEX_TCR_OK) {
         return TQEX_TCR_ERR_INVALID_ARG;
     }

@@ -18,6 +18,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 
@@ -37,6 +38,36 @@ uint64_t EstimateGroupedAggNdv(TcrExecRuntimeState &state, const TcrExecNode &ag
                                uint64_t input_row_count);
 
 namespace {
+
+// Unwraps non-try lossless widening casts into DOUBLE (from I8/I16/I32/U8/U16/U32/F32)
+// or FLOAT (from I8/I16/U8/U16) so extended numeric aggregates read narrow source columns
+// natively without materializing widened float buffers.
+const Expression &PeelLosslessFloatCast(const Expression &expr) {
+    const Expression *cur = &expr;
+    while (cur->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        const BoundCastExpression &cast = cur->Cast<BoundCastExpression>();
+        if (cast.try_cast || !cast.child) {
+            break;
+        }
+        const LogicalTypeId dst_id = cast.return_type.id();
+        const LogicalTypeId src_id = cast.child->return_type.id();
+        const bool lossless_to_f64 =
+            (dst_id == LogicalTypeId::DOUBLE) &&
+            (src_id == LogicalTypeId::TINYINT || src_id == LogicalTypeId::SMALLINT ||
+             src_id == LogicalTypeId::INTEGER || src_id == LogicalTypeId::UTINYINT ||
+             src_id == LogicalTypeId::USMALLINT || src_id == LogicalTypeId::UINTEGER ||
+             src_id == LogicalTypeId::FLOAT);
+        const bool lossless_to_f32 =
+            (dst_id == LogicalTypeId::FLOAT) &&
+            (src_id == LogicalTypeId::TINYINT || src_id == LogicalTypeId::SMALLINT ||
+             src_id == LogicalTypeId::UTINYINT || src_id == LogicalTypeId::USMALLINT);
+        if (!lossless_to_f64 && !lossless_to_f32) {
+            break;
+        }
+        cur = cast.child.get();
+    }
+    return *cur;
+}
 
 inline void SetExtExprInstr(TqexExprInstr &ins, uint8_t opcode, uint8_t dst, uint8_t s0,
                             uint8_t s1, uint8_t s2, uint8_t dtype, int64_t imm_i64 = 0LL) {
@@ -1875,12 +1906,24 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
                         if (ba.children.empty() || !ba.children[0]) {
                             throw InternalException("Aggregate missing required value child");
                         }
+                        const bool peel_val_cast =
+                            !need_dec_f64_cast && !need_date_to_ts_cast && !cast_val_to_return &&
+                            !item.decimal_cont_quantile_trunc &&
+                            (is_bivariate_op || item.agg_op == TQEX_GAGG_OP_VAR_SAMP ||
+                             item.agg_op == TQEX_GAGG_OP_VAR_POP ||
+                             item.agg_op == TQEX_GAGG_OP_STDDEV_SAMP ||
+                             item.agg_op == TQEX_GAGG_OP_STDDEV_POP ||
+                             item.agg_op == TQEX_GAGG_OP_QUANTILE_CONT ||
+                             item.agg_op == TQEX_GAGG_OP_QUANTILE_DISC);
+                        const Expression &eff_val_expr =
+                            peel_val_cast ? PeelLosslessFloatCast(*ba.children[0])
+                                          : *ba.children[0];
                         TcrDeviceColumn val_col;
                         if (item.agg_op != TQEX_GAGG_OP_COUNT_DISTINCT ||
-                            !TryEvalCompositeDistinctArgOnGpu(state, input, *ba.children[0],
+                            !TryEvalCompositeDistinctArgOnGpu(state, input, eff_val_expr,
                                                               val_col)) {
                             val_col = expr_cache.EvalExprCached(
-                                state, input, *ba.children[0], ExprLoweringSite::AGG_INPUT);
+                                state, input, eff_val_expr, ExprLoweringSite::AGG_INPUT);
                         }
                         if (need_dec_f64_cast ||
                             (is_bivariate_op &&
@@ -1922,8 +1965,12 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
                             throw InternalException("Binary aggregate missing second child");
                         }
                         CheckNonBinaryCollationOrThrow(*ba.children[1]);
+                        const Expression &eff_ord_expr =
+                            (is_bivariate_op && !need_ord_dec_f64_cast)
+                                ? PeelLosslessFloatCast(*ba.children[1])
+                                : *ba.children[1];
                         TcrDeviceColumn ord_col = expr_cache.EvalExprCached(
-                            state, input, *ba.children[1], ExprLoweringSite::AGG_INPUT);
+                            state, input, eff_ord_expr, ExprLoweringSite::AGG_INPUT);
                         if (need_ord_dec_f64_cast ||
                             (is_bivariate_op &&
                              ord_col.logical_type.id() == LogicalTypeId::DECIMAL)) {

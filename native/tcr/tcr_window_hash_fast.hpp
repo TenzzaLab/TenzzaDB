@@ -198,11 +198,10 @@ __device__ __forceinline__ uint32_t InsertWinPartSlot(const WinPartKeySpec &pk, 
     return InsertWinPartKeyVal(valid, key, d_ht_keys, ht_cap, max_probe, d_overflow);
 }
 
-__device__ __forceinline__ uint32_t ProbeWinPartSlot(const WinPartKeySpec &pk, uint64_t row,
-                                                     const uint64_t *d_ht_keys, uint64_t ht_cap,
-                                                     uint64_t max_probe) {
-    uint64_t key = 0ULL;
-    if (!ExtractWinPartKey(pk, row, key)) return static_cast<uint32_t>(ht_cap + 1ULL);
+__device__ __forceinline__ uint32_t ProbeWinPartKeyVal(bool valid, uint64_t key,
+                                                       const uint64_t *d_ht_keys, uint64_t ht_cap,
+                                                       uint64_t max_probe) {
+    if (!valid) return static_cast<uint32_t>(ht_cap + 1ULL);
     if (key == kWinHashEmptyKey) return static_cast<uint32_t>(ht_cap);
     const uint64_t mask = ht_cap - 1ULL;
     uint64_t sl = WinSplitMix64(key) & mask;
@@ -211,6 +210,24 @@ __device__ __forceinline__ uint32_t ProbeWinPartSlot(const WinPartKeySpec &pk, u
         sl = (sl + 1ULL) & mask;
     }
     return 0xFFFFFFFFu;
+}
+
+__device__ __forceinline__ uint32_t ProbeWinPartSlot(const WinPartKeySpec &pk, uint64_t row,
+                                                     const uint64_t *d_ht_keys, uint64_t ht_cap,
+                                                     uint64_t max_probe) {
+    uint64_t key = 0ULL;
+    const bool valid = ExtractWinPartKey(pk, row, key);
+    return ProbeWinPartKeyVal(valid, key, d_ht_keys, ht_cap, max_probe);
+}
+
+__device__ __forceinline__ void ComputeWinBlockTileRange(uint64_t n, uint64_t &t_beg,
+                                                         uint64_t &t_end) {
+    const uint64_t total_tiles = (n + kBlockThreads - 1ULL) / kBlockThreads;
+    const uint64_t tiles_per_blk =
+        (total_tiles + static_cast<uint64_t>(gridDim.x) - 1ULL) / static_cast<uint64_t>(gridDim.x);
+    t_beg = static_cast<uint64_t>(blockIdx.x) * tiles_per_blk;
+    const uint64_t t_lim = t_beg + tiles_per_blk;
+    t_end = (t_lim < total_tiles) ? t_lim : total_tiles;
 }
 
 // ---------------------------------------------------------------------------
@@ -651,8 +668,12 @@ __global__ void WinHashBuildSingleKernel(WinPartKeySpec pk, WinHashAggItem it, u
         has_last_key = false;
     };
 
+    uint64_t t_beg = 0ULL, t_end = 0ULL;
+    ComputeWinBlockTileRange(n, t_beg, t_end);
     uint32_t iter = 0u;
-    TQEX_WIN_GRID_STRIDE(r, n) {
+    for (uint64_t ti = t_beg; ti < t_end; ++ti) {
+        const uint64_t r = ti * kBlockThreads + tid;
+        if (r >= n) break;
         if (((iter++ & 255u) == 0u) && WinAtomicLoadU32(d_overflow) != 0u) break;
         uint64_t key = 0ULL;
         const bool valid = ExtractWinPartKey(pk, r, key);
@@ -735,8 +756,12 @@ __global__ void WinHashBuildMultiKernel(WinPartKeySpec pk, const WinHashAggItem 
         has_last_key = false;
     };
 
+    uint64_t t_beg = 0ULL, t_end = 0ULL;
+    ComputeWinBlockTileRange(n, t_beg, t_end);
     uint32_t iter = 0u;
-    TQEX_WIN_GRID_STRIDE(r, n) {
+    for (uint64_t ti = t_beg; ti < t_end; ++ti) {
+        const uint64_t r = ti * kBlockThreads + tid;
+        if (r >= n) break;
         if (((iter++ & 255u) == 0u) && WinAtomicLoadU32(d_overflow) != 0u) break;
         uint64_t key = 0ULL;
         const bool valid = ExtractWinPartKey(pk, r, key);
@@ -782,15 +807,34 @@ __global__ void WinHashProbeEmitFusedKernel(WinPartKeySpec pk, const WinHashAggI
     const uint32_t tid = threadIdx.x;
     const uint32_t count = out_desc.count;
     const uint64_t nw = ((n + 63ULL) >> 6u);
-    const uint64_t alim = ((n + kBlockThreads - 1ULL) / kBlockThreads) * kBlockThreads;
+    uint64_t t_beg = 0ULL, t_end = 0ULL;
+    ComputeWinBlockTileRange(n, t_beg, t_end);
+    bool has_last_key = false;
+    bool last_key_valid = false;
+    uint64_t last_key = 0ULL;
+    uint32_t last_sl = 0xFFFFFFFFu;
 
     uint32_t my_any_null[kWinHashMaxBatch]{};
-    for (uint64_t bb = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; bb < alim;
-         bb += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
+    for (uint64_t ti = t_beg; ti < t_end; ++ti) {
+        const uint64_t bb = ti * kBlockThreads;
         const uint64_t r = bb + tid;
         const bool act = (r < n);
-        const uint32_t sl =
-            act ? ProbeWinPartSlot(pk, r, d_ht_keys, ht_cap, max_probe) : 0xFFFFFFFFu;
+        uint32_t sl = 0xFFFFFFFFu;
+        if (act) {
+            uint64_t key = 0ULL;
+            const bool valid = ExtractWinPartKey(pk, r, key);
+            if (has_last_key && valid == last_key_valid && (!valid || key == last_key)) {
+                sl = last_sl;
+            } else {
+                sl = ProbeWinPartKeyVal(valid, key, d_ht_keys, ht_cap, max_probe);
+                if (sl != 0xFFFFFFFFu) {
+                    has_last_key = true;
+                    last_key_valid = valid;
+                    last_key = key;
+                    last_sl = sl;
+                }
+            }
+        }
 
         for (uint32_t i = 0u; i < count; ++i) {
             const WinHashAggItem &it = d_items[i];
@@ -1085,21 +1129,57 @@ __global__ void QualifyTop1Packed32HashKernel(WinPartKeySpec pk, WinFixedColLigh
                                               uint64_t *d_ht_keys, uint64_t ht_cap,
                                               uint64_t max_probe, uint64_t *d_winner,
                                               uint32_t *d_overflow) {
+    uint64_t t_beg = 0ULL, t_end = 0ULL;
+    ComputeWinBlockTileRange(n, t_beg, t_end);
+    const uint32_t tid = threadIdx.x;
+    bool has_last = false;
+    bool last_valid = false;
+    bool has_best = false;
+    uint64_t last_key = 0ULL;
+    uint32_t last_sl = 0xFFFFFFFFu;
+    uint64_t best_packed = 0xFFFFFFFFFFFFFFFFULL;
+
+    auto flush_best = [&]() {
+        if (has_best && last_sl != 0xFFFFFFFFu) {
+            if (best_packed < WinAtomicLoadU64(&d_winner[last_sl])) {
+                WinAtomicMinU64(&d_winner[last_sl], best_packed);
+            }
+            has_best = false;
+            best_packed = 0xFFFFFFFFFFFFFFFFULL;
+        }
+    };
+
     uint32_t iter = 0u;
-    TQEX_WIN_GRID_STRIDE(r, n) {
+    for (uint64_t ti = t_beg; ti < t_end; ++ti) {
+        const uint64_t r = ti * kBlockThreads + tid;
+        if (r >= n) break;
         if (((iter++ & 255u) == 0u) && WinAtomicLoadU32(d_overflow) != 0u) return;
-        const uint32_t sl = InsertWinPartSlot(pk, r, d_ht_keys, ht_cap, max_probe, d_overflow);
-        if (sl == 0xFFFFFFFFu) return;
+        uint64_t key = 0ULL;
+        const bool valid = ExtractWinPartKey(pk, r, key);
+        if (!(has_last && valid == last_valid && (!valid || key == last_key))) {
+            const uint32_t sl =
+                InsertWinPartKeyVal(valid, key, d_ht_keys, ht_cap, max_probe, d_overflow);
+            if (sl == 0xFFFFFFFFu) return;
+            if (sl != last_sl) {
+                flush_best();
+                last_sl = sl;
+            }
+            has_last = true;
+            last_valid = valid;
+            last_key = key;
+        }
         uint32_t ord32 = 0u;
         if (has_order) {
             ord32 = static_cast<uint32_t>(EncodeWinFixedColOrderU64(ord_col, r));
             if (ord_desc) ord32 = ~ord32;
         }
         const uint64_t packed = (static_cast<uint64_t>(ord32) << 32u) | static_cast<uint64_t>(r);
-        if (packed < WinAtomicLoadU64(&d_winner[sl])) {
-            WinAtomicMinU64(&d_winner[sl], packed);
+        if (!has_best || packed < best_packed) {
+            best_packed = packed;
+            has_best = true;
         }
     }
+    flush_best();
 }
 
 // 64-bit single-order fast path: updates d_best_bound[sl] FIRST via atomicMin, skipping
@@ -1109,11 +1189,29 @@ __global__ void QualifyTop1Single64HashKernel(WinPartKeySpec pk, WinFixedColLigh
                                               uint64_t *d_ht_keys, uint64_t ht_cap,
                                               uint64_t max_probe, uint32_t *d_best_row,
                                               uint64_t *d_best_bound, uint32_t *d_overflow) {
+    uint64_t t_beg = 0ULL, t_end = 0ULL;
+    ComputeWinBlockTileRange(n, t_beg, t_end);
+    const uint32_t tid = threadIdx.x;
+    bool has_last = false;
+    bool last_valid = false;
+    uint64_t last_key = 0ULL;
+    uint32_t last_sl = 0xFFFFFFFFu;
     uint32_t iter = 0u;
-    TQEX_WIN_GRID_STRIDE(r, n) {
+    for (uint64_t ti = t_beg; ti < t_end; ++ti) {
+        const uint64_t r = ti * kBlockThreads + tid;
+        if (r >= n) break;
         if (((iter++ & 255u) == 0u) && WinAtomicLoadU32(d_overflow) != 0u) return;
-        const uint32_t sl = InsertWinPartSlot(pk, r, d_ht_keys, ht_cap, max_probe, d_overflow);
-        if (sl == 0xFFFFFFFFu) return;
+        uint64_t key = 0ULL;
+        const bool valid = ExtractWinPartKey(pk, r, key);
+        uint32_t sl = last_sl;
+        if (!(has_last && valid == last_valid && (!valid || key == last_key))) {
+            sl = InsertWinPartKeyVal(valid, key, d_ht_keys, ht_cap, max_probe, d_overflow);
+            if (sl == 0xFFFFFFFFu) return;
+            has_last = true;
+            last_valid = valid;
+            last_key = key;
+            last_sl = sl;
+        }
 
         const uint64_t cand_b = ComputeWinFixedOrderBound64(ord0, r, nullable0, desc0, nl0);
         const uint64_t cur_b = WinAtomicLoadU64(&d_best_bound[sl]);
@@ -1162,11 +1260,29 @@ __global__ void QualifyTop1GeneralHashKernel(WinPartKeySpec pk, const WinDeviceC
                                              uint64_t *d_best_bound, uint32_t *d_overflow) {
     const bool desc0 = (ord_flags[0] & TQEX_TCR_ORDER_DESC) != 0u;
     const bool nl0 = (ord_flags[0] & TQEX_TCR_ORDER_NULLS_LAST) != 0u;
+    uint64_t t_beg = 0ULL, t_end = 0ULL;
+    ComputeWinBlockTileRange(n, t_beg, t_end);
+    const uint32_t tid = threadIdx.x;
+    bool has_last = false;
+    bool last_valid = false;
+    uint64_t last_key = 0ULL;
+    uint32_t last_sl = 0xFFFFFFFFu;
     uint32_t iter = 0u;
-    TQEX_WIN_GRID_STRIDE(r, n) {
+    for (uint64_t ti = t_beg; ti < t_end; ++ti) {
+        const uint64_t r = ti * kBlockThreads + tid;
+        if (r >= n) break;
         if (((iter++ & 255u) == 0u) && WinAtomicLoadU32(d_overflow) != 0u) return;
-        const uint32_t sl = InsertWinPartSlot(pk, r, d_ht_keys, ht_cap, max_probe, d_overflow);
-        if (sl == 0xFFFFFFFFu) return;
+        uint64_t key = 0ULL;
+        const bool valid = ExtractWinPartKey(pk, r, key);
+        uint32_t sl = last_sl;
+        if (!(has_last && valid == last_valid && (!valid || key == last_key))) {
+            sl = InsertWinPartKeyVal(valid, key, d_ht_keys, ht_cap, max_probe, d_overflow);
+            if (sl == 0xFFFFFFFFu) return;
+            has_last = true;
+            last_valid = valid;
+            last_key = key;
+            last_sl = sl;
+        }
         const uint64_t cand_b = ComputeWinOrderBound64(ord_cols[0], r, desc0, nl0);
         const uint64_t cur_b = WinAtomicLoadU64(&d_best_bound[sl]);
         if (cand_b > cur_b) continue;

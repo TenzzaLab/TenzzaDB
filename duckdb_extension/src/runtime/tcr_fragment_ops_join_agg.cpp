@@ -877,8 +877,16 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
         uint64_t comp_cap = 0ULL;
         const bool is_unwrapped_comp =
             TryUnwrapBijectiveCompressIntegral(*inlined_groups[k], unwrapped_cr, comp_cap);
+        const BoundColumnRefExpression *widened_cr = nullptr;
+        if (!is_unwrapped_comp &&
+            inlined_groups[k]->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+            widened_cr = StarKeyInput(*inlined_groups[k], true);
+        }
         const LogicalType &eff_ltype =
-            is_unwrapped_comp ? unwrapped_cr->return_type : inlined_groups[k]->return_type;
+            is_unwrapped_comp
+                ? unwrapped_cr->return_type
+                : ((widened_cr != nullptr) ? widened_cr->return_type
+                                           : inlined_groups[k]->return_type);
         if (!TryMapLogicalTypeToBridgeDType(eff_ltype, out_key_dtypes[k])) {
             return false;
         }
@@ -901,6 +909,8 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
         const BoundColumnRefExpression *raw_cr = nullptr;
         if (is_unwrapped_comp) {
             raw_cr = unwrapped_cr;
+        } else if (widened_cr != nullptr) {
+            raw_cr = widened_cr;
         } else if (inlined_groups[k]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
             raw_cr = &inlined_groups[k]->Cast<BoundColumnRefExpression>();
         }

@@ -249,6 +249,138 @@ __global__ void DistinctBitsetPopcountKernel(const uint32_t *d_bitset, uint64_t 
     }
 }
 
+template <bool kFixedDirect>
+__launch_bounds__(256, 4)
+__global__ void DistinctBitmask64SetKernel(GaggAggDesc ad, const uint64_t *global_filter,
+                                           const uint32_t *d_row_ids_or_null,
+                                           const uint32_t *d_row_gids_or_null, uint64_t num_rows,
+                                           uint32_t num_groups, uint64_t min_ord,
+                                           uint64_t *d_mask) {
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+
+    const uint64_t *lfilt = ad.has_filter ? ad.filter_bits : nullptr;
+    uint32_t prev_gid = kInvalidGroupId;
+    uint64_t reg_mask = 0ULL;
+
+    auto flush_prev = [&]() {
+        if (prev_gid != kInvalidGroupId && reg_mask != 0ULL) {
+            const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(&d_mask[prev_gid]);
+            if ((cur & reg_mask) != reg_mask) {
+                AtomicOrU64(&d_mask[prev_gid], reg_mask);
+            }
+            reg_mask = 0ULL;
+        }
+    };
+
+    for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads) {
+        const uint32_t gid =
+            d_row_gids_or_null ? StreamLoadU32(&d_row_gids_or_null[i]) : 0u;
+        if (gid >= num_groups) continue;
+        const uint32_t r =
+            d_row_ids_or_null ? StreamLoadU32(&d_row_ids_or_null[i]) : static_cast<uint32_t>(i);
+        if (!RowPassesFilter(global_filter, lfilt, r)) continue;
+        uint64_t ord = 0ULL;
+        if constexpr (kFixedDirect) {
+            if (!ColRowValidFixed(ad.val_col, r)) continue;
+            ord = EncodeTotalOrderKey64Fixed(ad.val_col, r);
+        } else {
+            if (!ColRowValid(ad.val_col, r)) continue;
+            ord = EncodeTotalOrderKey64(ad.val_col, r);
+        }
+        const uint32_t bit = static_cast<uint32_t>(ord - min_ord);
+        const uint64_t bmask = 1ULL << bit;
+        if (gid == prev_gid) {
+            reg_mask |= bmask;
+        } else {
+            flush_prev();
+            prev_gid = gid;
+            reg_mask = bmask;
+        }
+    }
+    flush_prev();
+}
+
+__global__ void DistinctBitmask64PopcountKernel(const uint64_t *d_mask, uint64_t num_groups,
+                                                uint64_t *d_counts_out) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t g = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; g < num_groups;
+         g += stride) {
+        d_counts_out[g] =
+            static_cast<uint64_t>(__popcll(static_cast<unsigned long long>(d_mask[g])));
+    }
+}
+
+template <bool kFixedDirect>
+__launch_bounds__(256, 4)
+__global__ void DistinctBitmask256SetKernel(GaggAggDesc ad, const uint64_t *global_filter,
+                                            const uint32_t *d_row_ids_or_null,
+                                            const uint32_t *d_row_gids_or_null, uint64_t num_rows,
+                                            uint32_t num_groups, uint64_t min_ord,
+                                            uint64_t *d_mask) {
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+
+    const uint64_t *lfilt = ad.has_filter ? ad.filter_bits : nullptr;
+    uint64_t prev_idx = 0xFFFFFFFFFFFFFFFFULL;
+    uint64_t reg_mask = 0ULL;
+
+    auto flush_prev = [&]() {
+        if (prev_idx != 0xFFFFFFFFFFFFFFFFULL && reg_mask != 0ULL) {
+            const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(&d_mask[prev_idx]);
+            if ((cur & reg_mask) != reg_mask) {
+                AtomicOrU64(&d_mask[prev_idx], reg_mask);
+            }
+            reg_mask = 0ULL;
+        }
+    };
+
+    for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads) {
+        const uint32_t gid =
+            d_row_gids_or_null ? StreamLoadU32(&d_row_gids_or_null[i]) : 0u;
+        if (gid >= num_groups) continue;
+        const uint32_t r =
+            d_row_ids_or_null ? StreamLoadU32(&d_row_ids_or_null[i]) : static_cast<uint32_t>(i);
+        if (!RowPassesFilter(global_filter, lfilt, r)) continue;
+        uint64_t ord = 0ULL;
+        if constexpr (kFixedDirect) {
+            if (!ColRowValidFixed(ad.val_col, r)) continue;
+            ord = EncodeTotalOrderKey64Fixed(ad.val_col, r);
+        } else {
+            if (!ColRowValid(ad.val_col, r)) continue;
+            ord = EncodeTotalOrderKey64(ad.val_col, r);
+        }
+        const uint32_t bit = static_cast<uint32_t>(ord - min_ord);
+        const uint64_t widx = static_cast<uint64_t>(gid) * 4ULL + static_cast<uint64_t>(bit >> 6u);
+        const uint64_t bmask = 1ULL << (bit & 63u);
+        if (widx == prev_idx) {
+            reg_mask |= bmask;
+        } else {
+            flush_prev();
+            prev_idx = widx;
+            reg_mask = bmask;
+        }
+    }
+    flush_prev();
+}
+
+__global__ void DistinctBitmask256PopcountKernel(const uint64_t *d_mask, uint64_t num_groups,
+                                                 uint64_t *d_counts_out) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t g = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; g < num_groups;
+         g += stride) {
+        const uint64_t *p = d_mask + g * 4ULL;
+        const uint64_t cnt =
+            static_cast<uint64_t>(__popcll(static_cast<unsigned long long>(p[0]))) +
+            static_cast<uint64_t>(__popcll(static_cast<unsigned long long>(p[1]))) +
+            static_cast<uint64_t>(__popcll(static_cast<unsigned long long>(p[2]))) +
+            static_cast<uint64_t>(__popcll(static_cast<unsigned long long>(p[3])));
+        d_counts_out[g] = cnt;
+    }
+}
+
 // Leaf 1-pass inline 64-bit hash-set for single-group COUNT(DISTINCT) on fixed <= 64-bit values:
 // converged warp-level deduplication + 2-entry thread cache + 2048-slot (16 KiB) persistent
 // read-only SMEM pre-filter (zero barriers after warmup; d_ctrl[0] = overflow, d_ctrl[1] = sentinel).
@@ -7405,16 +7537,12 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         if (ld_rc != TQEX_GAGG_OK || ld_done) return ld_rc;
     }
 
-    // Tier 1: Dense Bitset (BITSET)
-    // Skip wasted domain scan in AUTO mode on full 8-byte integer columns (fixed_width == 8 is
-    // already proven wider than 32-bit by the column store; multi-group flat I64/U64 cannot use
-    // per-group dense bitsets across large 64-bit domains).
+    // Tier 1: Universal Small-Domain Bitmask (64-bit / 256-bit) & General Dense Bitset
+    // Skip wasted domain scan in AUTO mode only on compressed 8-byte integer columns
+    // (fixed_width == 8 is already proven wider than 32-bit by the column store).
     const bool skip_auto_bitset_domain =
         (hint == TQEX_GAGG_DISTINCT_AUTO) && (num_rows >= 65536ULL) &&
-        ((agg.val_col.fixed_width == 8u) ||
-         (num_groups > 1ULL &&
-          (agg.val_col.dtype == TQEX_TCR_I64 || agg.val_col.dtype == TQEX_TCR_U64) &&
-          agg.val_col.fixed_width == 0u));
+        (agg.val_col.fixed_width == 8u);
     if (is_int_or_bool && !skip_auto_bitset_domain &&
         (hint == TQEX_GAGG_DISTINCT_BITSET || hint == TQEX_GAGG_DISTINCT_AUTO)) {
         DeviceBuf d_dom;
@@ -7428,7 +7556,7 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
             HipFail(hipMemsetAsync(d_max, 0x00, sizeof(uint64_t) + sizeof(uint32_t), stream))) {
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
-        const uint32_t grid = std::min<uint32_t>(256u, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
+        const uint32_t grid = std::min<uint32_t>(1024u, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
         DistinctFindIntDomainKernel<<<grid, kBlockThreads, 0, stream>>>(
             agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows, d_min, d_max, d_any);
         struct DomOut {
@@ -7447,8 +7575,97 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         std::memcpy(&h_dom.max_ord, h_meta + sizeof(uint64_t), sizeof(uint64_t));
         std::memcpy(&h_dom.has_any, h_meta + sizeof(uint64_t) * 2u, sizeof(uint32_t));
         if (h_dom.has_any == 0u) return TQEX_GAGG_OK;
+        d_dom.Reset();
 
         const uint64_t diff = h_dom.max_ord - h_dom.min_ord;
+        // Universal 64-bit (span <= 63) & 256-bit (span <= 255) coalesced atomicOr bitmask paths:
+        // handles arbitrary group counts (including tens of millions of groups) in 1 coalesced scan
+        // + 1 __popcll finalize without radix partitioning or hash tables.
+        if (diff <= 255ULL && num_groups <= static_cast<uint64_t>(kInvalidGroupId)) {
+            const auto &prof = tqex_hw::GetGpuDeviceProfile(-1);
+            size_t free_b = 0u;
+            size_t total_b = 0u;
+            uint64_t scratch_cap =
+                (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL) : (2ULL << 30);
+            if (!HipFail(hipMemGetInfo(&free_b, &total_b)) && free_b > 0u) {
+                scratch_cap = prof.ScratchSoftCapBytes(static_cast<uint64_t>(free_b));
+            }
+            if (tracker.budget_bytes > 0ULL) {
+                const uint64_t rem = (tracker.budget_bytes > tracker.current_bytes)
+                                         ? (tracker.budget_bytes - tracker.current_bytes)
+                                         : 0ULL;
+                scratch_cap = std::min<uint64_t>(scratch_cap, rem);
+            }
+            const uint64_t bitmask_budget = std::min<uint64_t>(scratch_cap / 2ULL, 512ULL << 20);
+            const bool fixed_direct =
+                (agg.val_transform == TQEX_GAGG_VAL_IDENTITY &&
+                 agg.val_col.val_transform == TQEX_GAGG_VAL_IDENTITY &&
+                 agg.val_col.is_flex_varchar == 0u);
+            const uint32_t ng32 = static_cast<uint32_t>(num_groups);
+            const uint32_t sgrid = std::min<uint32_t>(
+                kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
+            const uint32_t pgrid = std::max<uint32_t>(1u, GridBlocksFor(num_groups));
+            if (diff <= 63ULL) {
+                size_t mask_bytes = 0u;
+                if (CheckedMul(static_cast<size_t>(num_groups), sizeof(uint64_t), mask_bytes) &&
+                    mask_bytes <= bitmask_budget && tracker.CanReserve(mask_bytes)) {
+                    DeviceBuf d_mask;
+                    StreamSyncGuard dmask_guard;
+                    if (d_mask.Alloc(mask_bytes, &tracker)) {
+                        dmask_guard.Arm(stream);
+                        if (HipFail(hipMemsetAsync(d_mask.ptr, 0, mask_bytes, stream))) {
+                            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                        }
+                        if (fixed_direct) {
+                            DistinctBitmask64SetKernel<true><<<sgrid, kBlockThreads, 0, stream>>>(
+                                agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows, ng32,
+                                h_dom.min_ord, d_mask.As<uint64_t>());
+                        } else {
+                            DistinctBitmask64SetKernel<false><<<sgrid, kBlockThreads, 0, stream>>>(
+                                agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows, ng32,
+                                h_dom.min_ord, d_mask.As<uint64_t>());
+                        }
+                        DistinctBitmask64PopcountKernel<<<pgrid, kBlockThreads, 0, stream>>>(
+                            d_mask.As<uint64_t>(), num_groups, d_distinct_counts_out);
+                        if (HipFail(hipGetLastError()) || !SyncStream(stream)) {
+                            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                        }
+                        dmask_guard.Disarm();
+                        return TQEX_GAGG_OK;
+                    }
+                }
+            } else {
+                size_t mask_bytes = 0u;
+                if (CheckedMul(static_cast<size_t>(num_groups), 4u * sizeof(uint64_t), mask_bytes) &&
+                    mask_bytes <= bitmask_budget && tracker.CanReserve(mask_bytes)) {
+                    DeviceBuf d_mask;
+                    StreamSyncGuard dmask_guard;
+                    if (d_mask.Alloc(mask_bytes, &tracker)) {
+                        dmask_guard.Arm(stream);
+                        if (HipFail(hipMemsetAsync(d_mask.ptr, 0, mask_bytes, stream))) {
+                            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                        }
+                        if (fixed_direct) {
+                            DistinctBitmask256SetKernel<true><<<sgrid, kBlockThreads, 0, stream>>>(
+                                agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows, ng32,
+                                h_dom.min_ord, d_mask.As<uint64_t>());
+                        } else {
+                            DistinctBitmask256SetKernel<false><<<sgrid, kBlockThreads, 0, stream>>>(
+                                agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows, ng32,
+                                h_dom.min_ord, d_mask.As<uint64_t>());
+                        }
+                        DistinctBitmask256PopcountKernel<<<pgrid, kBlockThreads, 0, stream>>>(
+                            d_mask.As<uint64_t>(), num_groups, d_distinct_counts_out);
+                        if (HipFail(hipGetLastError()) || !SyncStream(stream)) {
+                            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                        }
+                        dmask_guard.Disarm();
+                        return TQEX_GAGG_OK;
+                    }
+                }
+            }
+        }
+
         const uint64_t max_dom = (hint == TQEX_GAGG_DISTINCT_BITSET) ? 262144ULL : 16384ULL;
         const uint64_t max_bytes =
             (hint == TQEX_GAGG_DISTINCT_BITSET) ? (64ULL << 20) : (8ULL << 20);

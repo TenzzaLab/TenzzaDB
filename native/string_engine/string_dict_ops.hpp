@@ -993,26 +993,7 @@ __device__ __forceinline__ uint32_t CountUtf8CpsDev(const uint8_t *p, uint32_t l
 
 __device__ __forceinline__ bool ValidateAndCountUtf8CpsDev(const uint8_t *p, uint32_t len,
                                                            uint32_t &cp_out) {
-    uint32_t i = 0u;
-    uint32_t cnt = 0u;
-    while (i < len) {
-        if (i + 8u <= len) {
-            uint64_t w = 0ULL;
-            __builtin_memcpy(&w, p + i, 8u);
-            if ((w & 0x8080808080808080ULL) == 0ULL) {
-                i += 8u;
-                cnt += 8u;
-                continue;
-            }
-        }
-        uint32_t cp = 0u;
-        const uint32_t step = tqex_utf8_case::DecodeUtf8CodepointForward(p + i, len - i, cp);
-        if (step == 0u) return false;
-        i += step;
-        ++cnt;
-    }
-    cp_out = cnt;
-    return true;
+    return tqex_utf8_case::MeasureUtf8CaseCpsFastDev<false>(p, len, cp_out);
 }
 
 __device__ __forceinline__ void ComputeSubstrSliceUtf8Dev(const uint8_t *p, uint32_t len,
@@ -1296,19 +1277,12 @@ __device__ __forceinline__ int64_t EvalFusedChainI64SpanDev(const FusedChainDevP
         uint32_t ro = 0u, rl = 0u;
         tqex_utf8_case::ComputeTrimWsSpan(p, len, t_left, t_right, ro, rl);
         uint32_t cps = 0u;
-        if (!ValidateAndCountUtf8CpsDev(p + ro, rl, cps)) {
+        const bool ok = to_up
+                            ? tqex_utf8_case::MeasureUtf8CaseCpsFastDev<true>(p + ro, rl, cps)
+                            : tqex_utf8_case::MeasureUtf8CaseCpsFastDev<false>(p + ro, rl, cps);
+        if (!ok) {
             unsup_out = true;
             return 0LL;
-        }
-        if (cps != rl) {
-            uint32_t dummy_bytes = 0u;
-            const bool ok = to_up
-                                ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, dummy_bytes)
-                                : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, dummy_bytes);
-            if (!ok) {
-                unsup_out = true;
-                return 0LL;
-            }
         }
         return static_cast<int64_t>(cps);
     }
@@ -1335,19 +1309,12 @@ __device__ __forceinline__ int64_t EvalFusedChainI64SpanDev(const FusedChainDevP
         uint32_t ro = 0u, rl = 0u;
         tqex_utf8_case::ComputeTrimCharsSpan(p, len, pr.trim_spec, t_left, t_right, ro, rl);
         uint32_t cps = 0u;
-        if (!ValidateAndCountUtf8CpsDev(p + ro, rl, cps)) {
+        const bool ok = to_up
+                            ? tqex_utf8_case::MeasureUtf8CaseCpsFastDev<true>(p + ro, rl, cps)
+                            : tqex_utf8_case::MeasureUtf8CaseCpsFastDev<false>(p + ro, rl, cps);
+        if (!ok) {
             unsup_out = true;
             return 0LL;
-        }
-        if (cps != rl) {
-            uint32_t dummy_bytes = 0u;
-            const bool ok = to_up
-                                ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, dummy_bytes)
-                                : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, dummy_bytes);
-            if (!ok) {
-                unsup_out = true;
-                return 0LL;
-            }
         }
         return static_cast<int64_t>(cps);
     }
@@ -1377,19 +1344,12 @@ __device__ __forceinline__ int64_t EvalFusedChainI64SpanDev(const FusedChainDevP
             return 0LL;
         }
         uint32_t cps = 0u;
-        if (!ValidateAndCountUtf8CpsDev(p + ro, rl, cps)) {
+        const bool ok = to_up
+                            ? tqex_utf8_case::MeasureUtf8CaseCpsFastDev<true>(p + ro, rl, cps)
+                            : tqex_utf8_case::MeasureUtf8CaseCpsFastDev<false>(p + ro, rl, cps);
+        if (!ok) {
             unsup_out = true;
             return 0LL;
-        }
-        if (cps != rl) {
-            uint32_t dummy_bytes = 0u;
-            const bool ok = to_up
-                                ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, dummy_bytes)
-                                : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, dummy_bytes);
-            if (!ok) {
-                unsup_out = true;
-                return 0LL;
-            }
         }
         return static_cast<int64_t>(cps);
     }

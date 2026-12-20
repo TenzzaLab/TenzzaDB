@@ -716,7 +716,10 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
             : probe_rows;
     uint64_t cap_pairs = use_bitmask_out ? 0ULL : eff_probe_rows;
     if (!use_bitmask_out && !is_mark && !is_semi_anti && join_kind != TQEX_JOIN_SINGLE) {
-        cap_pairs = std::max<uint64_t>(64ULL, 2ULL * std::max(eff_probe_rows, build_rows));
+        const uint64_t base_rows = std::max(eff_probe_rows, build_rows);
+        const uint64_t headroom = (base_rows >= 33554432ULL) ? (base_rows >> 4u) : 16777216ULL;
+        cap_pairs = std::max<uint64_t>(
+            64ULL, std::min<uint64_t>(2ULL * base_rows, base_rows + headroom));
     }
 
     TcrDeviceBuffer d_probe_ids;

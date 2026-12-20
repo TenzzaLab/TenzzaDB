@@ -1687,6 +1687,250 @@ inline int32_t EvalUngroupedNumericQuantilesHistSelect(
 }
 
 // ---------------------------------------------------------------------------
+// Fast Single-Sort Packed Composite-Key Quantiles for Multi-Group (G > 64)
+// ---------------------------------------------------------------------------
+
+template <typename KeyT>
+inline hipError_t QuantileRadixSortKeysBits(void *d_temp, size_t &temp_bytes,
+                                            const KeyT *d_keys_in, KeyT *d_keys_out,
+                                            size_t num_items, unsigned int end_bit,
+                                            hipStream_t stream) {
+#if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+    return rocprim::radix_sort_keys(d_temp, temp_bytes, d_keys_in, d_keys_out, num_items, 0u,
+                                    end_bit, stream);
+#else
+    return cub::DeviceRadixSort::SortKeys(d_temp, temp_bytes, d_keys_in, d_keys_out, num_items, 0,
+                                          static_cast<int>(end_bit), stream);
+#endif
+}
+
+template <typename PackedT, uint32_t kValShift>
+__launch_bounds__(256, 4)
+__global__ void ExtPackCompositeQuantileKeysKernel(GaggDeviceCol val_col,
+                                                   const uint64_t *agg_filter,
+                                                   const uint32_t *d_row_gids, uint64_t num_rows,
+                                                   uint32_t num_groups, PackedT *d_out,
+                                                   uint32_t *d_cnt) {
+    constexpr uint64_t kValMask = (kValShift == 16u) ? 0xFFFFULL : 0xFFFFFFFFULL;
+    __shared__ uint32_t s_scan[kBlockThreads];
+    __shared__ uint32_t s_chunk[17];
+    __shared__ uint32_t s_base;
+
+    const uint32_t tid = threadIdx.x;
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+
+    for (uint64_t base = row_begin; base < row_end; base += kBlockThreads) {
+        const uint64_t r = base + tid;
+        uint32_t keep = 0u;
+        PackedT pk = 0;
+        if (r < row_end) {
+            const uint32_t gid = StreamLoadU32(&d_row_gids[r]);
+            if (gid < num_groups && (agg_filter == nullptr || RowIsValid(agg_filter, r)) &&
+                ColRowValidFixed(val_col, r)) {
+                const uint64_t ord = EncodeTotalOrderKey64Fixed(val_col, r) & kValMask;
+                pk = (static_cast<PackedT>(gid) << kValShift) | static_cast<PackedT>(ord);
+                keep = 1u;
+            }
+        }
+        const uint32_t pos = BlockCompactAlloc256(keep, d_cnt, s_scan, s_chunk, s_base);
+        if (keep != 0u) d_out[pos] = pk;
+    }
+}
+
+template <typename PackedT, uint32_t kValShift>
+__global__ void ExtFindPackedGroupRangesKernel(const PackedT *d_sorted, uint32_t vcnt,
+                                               uint32_t *d_grp_start, uint32_t *d_grp_end) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < static_cast<uint64_t>(vcnt); i += stride) {
+        const uint32_t g = static_cast<uint32_t>(d_sorted[i] >> kValShift);
+        if (i == 0ULL || g != static_cast<uint32_t>(d_sorted[i - 1ULL] >> kValShift)) {
+            d_grp_start[g] = static_cast<uint32_t>(i);
+        }
+        if (i + 1ULL == static_cast<uint64_t>(vcnt) ||
+            g != static_cast<uint32_t>(d_sorted[i + 1ULL] >> kValShift)) {
+            d_grp_end[g] = static_cast<uint32_t>(i + 1ULL);
+        }
+    }
+}
+
+template <typename PackedT, uint32_t kValShift>
+__global__ void ExtFinalizeQuantilePackedKernel(const PackedT *d_sorted,
+                                                const uint32_t *d_grp_start,
+                                                const uint32_t *d_grp_end, uint64_t out_groups,
+                                                int32_t src_dtype, uint8_t is_cont, double q,
+                                                uint8_t desc, void *dst_data, int32_t dst_dtype,
+                                                uint64_t *dst_valid, uint32_t *d_any_null) {
+    constexpr uint64_t kValMask = (kValShift == 16u) ? 0xFFFFULL : 0xFFFFFFFFULL;
+    __shared__ uint8_t s_valid[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
+         block_row < out_groups; block_row += block_stride) {
+        const uint64_t g = block_row + tid;
+        uint8_t vf = 0u;
+        if (g < out_groups) {
+            const uint32_t start = d_grp_start[g];
+            const uint32_t end = d_grp_end[g];
+            const uint32_t n = (end > start) ? (end - start) : 0u;
+            if (n == 0u) {
+                ZeroSingleDstSlot(dst_data, dst_dtype, g);
+            } else if (is_cont == 0u) {
+                const uint32_t idx = ComputeQuantileDiscIndex(n, q, desc);
+                const uint64_t k = static_cast<uint64_t>(d_sorted[start + idx]) & kValMask;
+                WriteDecodedValueConverted(dst_data, dst_dtype, g, src_dtype, k);
+                vf = 1u;
+            } else {
+                uint32_t lo_i = 0u, hi_i = 0u;
+                double frac = 0.0;
+                ComputeQuantileContBounds(n, q, desc, lo_i, hi_i, frac);
+                const uint64_t k_lo = static_cast<uint64_t>(d_sorted[start + lo_i]) & kValMask;
+                const uint64_t k_hi = static_cast<uint64_t>(d_sorted[start + hi_i]) & kValMask;
+                WriteQuantileCont64(dst_data, dst_dtype, g, src_dtype, k_lo, k_hi, frac);
+                vf = 1u;
+            }
+        }
+        PackBlockValidBits(s_valid, vf, block_row, out_groups, dst_valid, d_any_null);
+    }
+}
+
+template <typename PackedT, uint32_t kValShift>
+inline int32_t TryEvalGroupedQuantilesPackedSort(
+    hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &ad,
+    const TqexGroupAggExtSpec *ext_specs, const uint32_t *q_indices, uint32_t q_count,
+    const GaggAggSet &aggs, const uint32_t *d_row_gids, uint64_t num_rows, uint64_t out_groups,
+    TqexTcrColumnView *destinations, bool *finished, ScratchBudgetTracker &tracker,
+    bool &handled_out) {
+    handled_out = false;
+    if (num_rows == 0ULL || num_rows > 0xFFFFFFFFULL || out_groups <= 64ULL) return TQEX_GAGG_OK;
+    const unsigned int end_bit = std::min<unsigned int>(
+        static_cast<unsigned int>(sizeof(PackedT) * 8u),
+        kValShift + static_cast<unsigned int>(QuantileBitsForCount(out_groups)));
+
+    size_t rtmp_est = 0u;
+    if (HipFail(QuantileRadixSortKeysBits<PackedT>(
+            nullptr, rtmp_est, static_cast<const PackedT *>(nullptr),
+            static_cast<PackedT *>(nullptr), static_cast<size_t>(num_rows), end_bit, nullptr))) {
+        return TQEX_GAGG_OK;
+    }
+    const uint64_t need_bytes = static_cast<uint64_t>(num_rows) * sizeof(PackedT) * 2ULL +
+                                static_cast<uint64_t>(rtmp_est) +
+                                out_groups * 2ULL * sizeof(uint32_t) + (16ULL << 20);
+    const auto &prof = tqex_hw::GetGpuDeviceProfile(-1);
+    size_t free_b = 0u, total_b = 0u;
+    uint64_t soft_cap = (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL) : (2ULL << 30);
+    if (!HipFail(hipMemGetInfo(&free_b, &total_b)) && free_b > 0u) {
+        soft_cap = prof.ScratchSoftCapBytes(static_cast<uint64_t>(free_b));
+    }
+    if (need_bytes > soft_cap || (tracker.budget_bytes > 0ULL && !tracker.CanReserve(need_bytes))) {
+        return TQEX_GAGG_OK;
+    }
+
+    DeviceBuf d_in, d_cnt, d_out, d_rtmp, d_grp_start, d_grp_end, d_any_nulls;
+    StreamSyncGuard sync_guard;
+    if (!d_in.Alloc(static_cast<size_t>(num_rows) * sizeof(PackedT), &tracker) ||
+        !d_cnt.Alloc(sizeof(uint32_t), &tracker)) {
+        return TQEX_GAGG_OK;
+    }
+    sync_guard.Arm(stream);
+
+    if (HipFail(hipMemsetAsync(d_cnt.ptr, 0, sizeof(uint32_t), stream))) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    const uint64_t *agg_filter = ad.has_filter ? ad.filter_bits : nullptr;
+    const uint32_t rgrid =
+        std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
+    ExtPackCompositeQuantileKeysKernel<PackedT, kValShift><<<rgrid, kBlockThreads, 0, stream>>>(
+        ad.val_col, agg_filter, d_row_gids, num_rows, static_cast<uint32_t>(out_groups),
+        d_in.As<PackedT>(), d_cnt.As<uint32_t>());
+    uint32_t vcnt = 0u;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(hipMemcpyAsync(h_meta, d_cnt.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                               stream)) ||
+        !SyncExtStream(stream)) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    std::memcpy(&vcnt, h_meta, sizeof(uint32_t));
+    d_cnt.Reset();
+
+    if (vcnt == 0u) {
+        sync_guard.Disarm();
+        for (uint32_t qi = 0u; qi < q_count; ++qi) {
+            const uint32_t orig = q_indices[qi];
+            const int32_t wrc =
+                WriteAllNullColumn(stream, h_meta, out_groups, &destinations[orig], tracker);
+            if (wrc != TQEX_GAGG_OK) return wrc;
+            finished[orig] = true;
+        }
+        handled_out = true;
+        return TQEX_GAGG_OK;
+    }
+
+    size_t rtmp_bytes = 0u;
+    if (HipFail(QuantileRadixSortKeysBits<PackedT>(
+            nullptr, rtmp_bytes, d_in.As<PackedT>(), static_cast<PackedT *>(nullptr),
+            static_cast<size_t>(vcnt), end_bit, nullptr))) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    const size_t g = static_cast<size_t>(out_groups);
+    if (!d_out.Alloc(static_cast<size_t>(vcnt) * sizeof(PackedT), &tracker) ||
+        !d_rtmp.Alloc(std::max<size_t>(kScratchAlign, rtmp_bytes), &tracker) ||
+        !d_grp_start.Alloc(g * sizeof(uint32_t), &tracker) ||
+        !d_grp_end.Alloc(g * sizeof(uint32_t), &tracker) ||
+        !d_any_nulls.Alloc(static_cast<size_t>(q_count) * sizeof(uint32_t), &tracker)) {
+        return TQEX_GAGG_OK;
+    }
+    size_t run_rtmp = d_rtmp.bytes;
+    if (HipFail(QuantileRadixSortKeysBits<PackedT>(d_rtmp.ptr, run_rtmp, d_in.As<PackedT>(),
+                                                   d_out.As<PackedT>(), static_cast<size_t>(vcnt),
+                                                   end_bit, stream))) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    if (HipFail(hipMemsetAsync(d_grp_start.ptr, 0, g * sizeof(uint32_t), stream)) ||
+        HipFail(hipMemsetAsync(d_grp_end.ptr, 0, g * sizeof(uint32_t), stream)) ||
+        HipFail(hipMemsetAsync(d_any_nulls.ptr, 0, static_cast<size_t>(q_count) * sizeof(uint32_t),
+                               stream))) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    const uint32_t fgrid = std::max<uint32_t>(1u, GridBlocksFor(vcnt));
+    ExtFindPackedGroupRangesKernel<PackedT, kValShift><<<fgrid, kBlockThreads, 0, stream>>>(
+        d_out.As<PackedT>(), vcnt, d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>());
+    if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+
+    const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
+    for (uint32_t qi = 0u; qi < q_count; ++qi) {
+        const uint32_t orig = q_indices[qi];
+        const auto &es = ext_specs[orig];
+        TqexTcrColumnView &dst = destinations[orig];
+        const uint8_t is_cont = (aggs.aggs[orig].agg_op == TQEX_GAGG_OP_QUANTILE_CONT) ? 1u : 0u;
+        ExtFinalizeQuantilePackedKernel<PackedT, kValShift><<<ggrid, kBlockThreads, 0, stream>>>(
+            d_out.As<PackedT>(), d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>(), out_groups,
+            ad.val_col.dtype, is_cont, es.quantile_q, es.quantile_desc, dst.data, dst.dtype,
+            dst.valid_bits, d_any_nulls.As<uint32_t>() + qi);
+        if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    uint32_t h_nulls[TQEX_GROUPED_AGG_MAX_AGGS]{};
+    if (HipFail(hipMemcpyAsync(h_meta, d_any_nulls.ptr,
+                               static_cast<size_t>(q_count) * sizeof(uint32_t),
+                               hipMemcpyDeviceToHost, stream)) ||
+        !SyncExtStream(stream)) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    sync_guard.Disarm();
+    std::memcpy(h_nulls, h_meta, static_cast<size_t>(q_count) * sizeof(uint32_t));
+    for (uint32_t qi = 0u; qi < q_count; ++qi) {
+        const uint32_t orig = q_indices[qi];
+        destinations[orig].row_count = out_groups;
+        destinations[orig].has_nulls = (h_nulls[qi] != 0u) ? 1u : 0u;
+        finished[orig] = true;
+    }
+    handled_out = true;
+    return TQEX_GAGG_OK;
+}
+
+// ---------------------------------------------------------------------------
 // Grouped (G > 1) 1-Pass Counting-Scatter + SMEM Bitonic / Async Radix Driver
 // ---------------------------------------------------------------------------
 
@@ -1696,6 +1940,25 @@ inline int32_t EvalGroupedNumericQuantilesCountingScatter(
     const TqexGroupAggExtSpec *ext_specs, const uint32_t *q_indices, uint32_t q_count,
     const GaggAggSet &aggs, const uint32_t *d_row_gids, uint64_t num_rows, uint64_t out_groups,
     TqexTcrColumnView *destinations, bool *finished, ScratchBudgetTracker &tracker) {
+    if (d_row_gids != nullptr && out_groups > 64ULL && num_rows > 0ULL &&
+        num_rows <= 0xFFFFFFFFULL) {
+        const int32_t vdt = ad.val_col.dtype;
+        const bool fits_u16 = (vdt == TQEX_TCR_BOOL || vdt == TQEX_TCR_I8 || vdt == TQEX_TCR_U8 ||
+                               vdt == TQEX_TCR_I16 || vdt == TQEX_TCR_U16);
+        bool packed_handled = false;
+        int32_t prc = TQEX_GAGG_OK;
+        if (fits_u16 && out_groups <= 65536ULL) {
+            prc = TryEvalGroupedQuantilesPackedSort<uint32_t, 16u>(
+                stream, h_meta, ad, ext_specs, q_indices, q_count, aggs, d_row_gids, num_rows,
+                out_groups, destinations, finished, tracker, packed_handled);
+        } else if (Is32BitOrNarrowerDType(vdt) && out_groups <= 0xFFFFFFULL) {
+            prc = TryEvalGroupedQuantilesPackedSort<uint64_t, 32u>(
+                stream, h_meta, ad, ext_specs, q_indices, q_count, aggs, d_row_gids, num_rows,
+                out_groups, destinations, finished, tracker, packed_handled);
+        }
+        if (prc != TQEX_GAGG_OK || packed_handled) return prc;
+    }
+
     const uint64_t *agg_filter = ad.has_filter ? ad.filter_bits : nullptr;
     const uint32_t rgrid =
         std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));

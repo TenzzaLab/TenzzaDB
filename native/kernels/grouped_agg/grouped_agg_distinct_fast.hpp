@@ -133,43 +133,55 @@ __device__ inline bool HashVarcharRow128Dev(const GaggDeviceCol &col, uint32_t r
 // byte length). Reuses precomputed d_ephemeral_dict_h64 on LocalDict segments in O(1) without
 // reading string bytes, and computes the bit-exact FastHashBytes64Exact / FsstHashBytes64WithLen
 // hash on FSST / flat segments of the same column.
+template <bool kNeedLen>
 __device__ inline bool HashVarcharRowFastMode3Dev(const GaggDeviceCol &col, uint32_t row,
+                                                  const uint32_t *d_ld_prefix,
+                                                  const uint64_t *d_ld_canon_len,
                                                   uint64_t &k0_out, uint64_t &k1_out,
                                                   uint32_t &seg_hint) {
     if (col.is_flex_varchar == 1u && col.d_flex != nullptr &&
-        col.d_flex->flex.d_row_ids == nullptr &&
-        col.d_flex->d_ephemeral_dict_h64 != nullptr) {
+        (col.d_flex->d_ephemeral_dict_h64 != nullptr || d_ld_canon_len != nullptr)) {
         const auto &fref = *col.d_flex;
         const auto &vn = fref.flex.vn;
+        const uint32_t er = (fref.flex.d_row_ids != nullptr) ? fref.flex.d_row_ids[row] : row;
         uint32_t r_in_seg = 0u;
         uint32_t seg_idx = seg_hint;
-        if (seg_idx < vn.num_segs) {
-            const auto &hs = vn.d_segs[seg_idx];
-            if (static_cast<uint64_t>(row) >= hs.row_start &&
-                static_cast<uint64_t>(row) < hs.row_start + static_cast<uint64_t>(hs.row_count)) {
-                r_in_seg = static_cast<uint32_t>(static_cast<uint64_t>(row) - hs.row_start);
-            } else {
-                seg_idx = tqex_gpu_store_internal::FindVNativeSegDev(vn, row, r_in_seg);
-                seg_hint = seg_idx;
-            }
+        if (seg_idx < vn.num_segs &&
+            static_cast<uint64_t>(er) >= vn.d_segs[seg_idx].row_start &&
+            static_cast<uint64_t>(er) <
+                vn.d_segs[seg_idx].row_start + static_cast<uint64_t>(vn.d_segs[seg_idx].row_count)) {
+            r_in_seg = static_cast<uint32_t>(static_cast<uint64_t>(er) - vn.d_segs[seg_idx].row_start);
         } else {
-            seg_idx = tqex_gpu_store_internal::FindVNativeSegDev(vn, row, r_in_seg);
+            seg_idx = tqex_gpu_store_internal::FindVNativeSegDev(vn, er, r_in_seg);
             seg_hint = seg_idx;
         }
         if (seg_idx == 0xFFFFFFFFu) return false;
-        if (seg_idx < fref.ephemeral_num_segs) {
-            const uint32_t seg_base = fref.d_ephemeral_seg_dict_base[seg_idx];
-            if (seg_base != 0xFFFFFFFFu) {
-                uint32_t code = 0u;
-                bool is_null = true;
-                if (TryReadVNativeLocalDictFromSeg(vn, seg_idx, r_in_seg, code, is_null)) {
-                    if (is_null) return false;
-                    k0_out = fref.d_ephemeral_dict_h64[seg_base + code];
-                    const auto sp = ReadVNativeLocalDictSpanByCode(vn, seg_idx, code);
-                    k1_out = static_cast<uint64_t>(sp.len);
-                    return true;
+        uint32_t code = 0u;
+        bool is_null = true;
+        if (TryReadVNativeLocalDictFromSeg(vn, seg_idx, r_in_seg, code, is_null)) {
+            if (is_null) return false;
+            const bool has_eph =
+                (fref.d_ephemeral_dict_h64 != nullptr && seg_idx < fref.ephemeral_num_segs &&
+                 fref.d_ephemeral_seg_dict_base[seg_idx] != 0xFFFFFFFFu);
+            if (has_eph) {
+                k0_out = fref.d_ephemeral_dict_h64[fref.d_ephemeral_seg_dict_base[seg_idx] + code];
+                if constexpr (kNeedLen) {
+                    k1_out = (d_ld_canon_len != nullptr && d_ld_prefix != nullptr)
+                                 ? d_ld_canon_len[d_ld_prefix[seg_idx] + code]
+                                 : static_cast<uint64_t>(
+                                       ReadVNativeLocalDictSpanByCode(vn, seg_idx, code).len);
                 }
+                return true;
             }
+            const auto sp = ReadVNativeLocalDictSpanByCode(vn, seg_idx, code);
+            if (sp.is_null != 0u) return false;
+            k0_out = (sp.len == 0u) ? 0xBF58476D1CE4E5B9ULL : FastHashBytes64Exact(sp.ptr, sp.len);
+            if constexpr (kNeedLen) {
+                k1_out = (d_ld_canon_len != nullptr && d_ld_prefix != nullptr)
+                             ? d_ld_canon_len[d_ld_prefix[seg_idx] + code]
+                             : static_cast<uint64_t>(sp.len);
+            }
+            return true;
         }
         const uint64_t *sym = nullptr;
         const uint8_t *slen = nullptr;
@@ -517,7 +529,7 @@ __global__ void DistinctAccumGmaskCountsKernel(const uint64_t *d_slot_gmask, uin
             if (g < num_groups) AtomicAddU64(&s_cnt[g], 1ULL);
         }
     }
-    if (blockIdx.x == 0u && tid == 0u) {
+    if (d_empty_gmask != nullptr && blockIdx.x == 0u && tid == 0u) {
         uint64_t em = *d_empty_gmask;
         while (em != 0ULL) {
             const uint32_t g = static_cast<uint32_t>(__ffsll(static_cast<long long>(em)) - 1);
@@ -724,6 +736,519 @@ __global__ void DistinctInsertNonLdRowsKernel(
     }
 }
 
+// ---------------------------------------------------------------------------
+// L2-Resident Batched LocalDict Entry Dedup & Exact Canonical-ID Builder
+// ---------------------------------------------------------------------------
+// Mode 0: G==1 active bits; Mode 1: 2<=G<=64 64-bit gmask; Mode 2: wait-free canon IDs
+constexpr uint32_t kLdPartMaxParts = 128u;
+
+__global__ void FastDistExtractPartOffsetsKernel(const uint32_t *d_block_off, uint32_t num_parts,
+                                                 uint32_t num_blocks, uint32_t *d_part_off);
+
+struct LdPartSegCur {
+    uint32_t s = 0xFFFFFFFFu, base = 0u, end = 0u, num = 0u, empty = 0xFFFFFFFFu, blen = 0u;
+    uint32_t eph_base = 0xFFFFFFFFu;
+    const uint32_t *idx = nullptr;
+    const uint8_t *bytes = nullptr;
+
+    __device__ inline bool ReadHash(const tqex_gpu_store_internal::VNativeColView &vn,
+                                    const uint32_t *d_ld_prefix, uint32_t num_segs,
+                                    const uint64_t *d_eph_h64, const uint32_t *d_eph_seg_base,
+                                    uint32_t eph_num_segs, uint32_t eid, bool need_len,
+                                    uint64_t &h64_out, uint32_t &len_out, bool &is_empty_out) {
+        is_empty_out = false;
+        len_out = 0u;
+        if (s == 0xFFFFFFFFu || eid < base || eid >= end) {
+            s = (s != 0xFFFFFFFFu && s + 1u < num_segs && eid >= end && eid < d_ld_prefix[s + 2u])
+                    ? (s + 1u) : FindLocalDictSegForEid(d_ld_prefix, num_segs, eid);
+            base = d_ld_prefix[s]; end = d_ld_prefix[s + 1u];
+            const auto &seg = vn.d_segs[s];
+            num = seg.num_entries; empty = seg.empty_code; blen = seg.bytes_len;
+            idx = vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr;
+            bytes = vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr;
+            eph_base = (d_eph_h64 != nullptr && s < eph_num_segs) ? d_eph_seg_base[s] : 0xFFFFFFFFu;
+        }
+        const uint32_t code = eid - base;
+        if (code == 0u || code >= num) return false;
+        if (code == empty) { is_empty_out = true; return true; }
+        if (eph_base != 0xFFFFFFFFu && !need_len) { h64_out = d_eph_h64[eph_base + code]; return true; }
+        const auto sp = tqex_tl::VarcharNativeReadLocalDictEntry(code, num, empty, blen, idx, bytes);
+        if (sp.is_null != 0u) return false;
+        if (sp.len == 0u) { is_empty_out = true; return true; }
+        len_out = sp.len;
+        h64_out = (eph_base != 0xFFFFFFFFu) ? d_eph_h64[eph_base + code] : FastHashBytes64Exact(sp.ptr, sp.len);
+        return true;
+    }
+};
+
+__device__ inline bool LdPartEntriesEqual(const tqex_gpu_store_internal::VNativeColView &vn,
+                                          const uint32_t *d_ld_prefix, uint32_t num_segs,
+                                          uint32_t ea, uint32_t eb) {
+    if (ea == eb) return true;
+    const bool an = ((ea & kLocalDictNonLdFlag) != 0u);
+    const bool bn = ((eb & kLocalDictNonLdFlag) != 0u);
+    if (!an && !bn) {
+        const uint32_t sa = FindLocalDictSegForEid(d_ld_prefix, num_segs, ea);
+        const uint32_t sb = FindLocalDictSegForEid(d_ld_prefix, num_segs, eb);
+        const auto spa = ReadVNativeLocalDictSpanByCode(vn, sa, ea - d_ld_prefix[sa]);
+        const auto spb = ReadVNativeLocalDictSpanByCode(vn, sb, eb - d_ld_prefix[sb]);
+        return spa.is_null == 0u && spb.is_null == 0u && spa.len == spb.len &&
+               (spa.len == 0u || tqex_gpu_store_internal::BytesEqUnaligned(spa.ptr, spb.ptr, spa.len));
+    }
+    const uint64_t *syma = nullptr, *symb = nullptr;
+    const uint8_t *slena = nullptr, *slenb = nullptr;
+    auto load_one = [&](uint32_t e, bool is_nld, const uint64_t *&sym, const uint8_t *&sl) {
+        if (!is_nld) {
+            const uint32_t s = FindLocalDictSegForEid(d_ld_prefix, num_segs, e);
+            return ReadVNativeLocalDictSpanByCode(vn, s, e - d_ld_prefix[s]);
+        }
+        uint32_t rseg = 0u;
+        const uint32_t s =
+            tqex_gpu_store_internal::FindVNativeSegDev(vn, e & ~kLocalDictNonLdFlag, rseg);
+        if (s == 0xFFFFFFFFu) {
+            tqex_tl::VarcharNativeRowSpan z{}; z.is_null = 1u; return z;
+        }
+        return tqex_gpu_store_internal::ReadVNativeSegRowDev(vn, s, rseg, sym, sl);
+    };
+    const auto spa = load_one(ea, an, syma, slena);
+    const auto spb = load_one(eb, bn, symb, slenb);
+    if (spa.is_null != 0u || spb.is_null != 0u) return false;
+    if (spa.is_fsst == 0u && spb.is_fsst == 0u) {
+        return spa.len == spb.len &&
+               (spa.len == 0u || tqex_gpu_store_internal::BytesEqUnaligned(spa.ptr, spb.ptr, spa.len));
+    }
+    const uint32_t la = (spa.is_fsst != 0u) ? tqex_tl::FsstMeasureLen(spa.ptr, 0u, spa.len, slena) : spa.len;
+    const uint32_t lb = (spb.is_fsst != 0u) ? tqex_tl::FsstMeasureLen(spb.ptr, 0u, spb.len, slenb) : spb.len;
+    return la == lb && (la == 0u || tqex_tl::FsstCompareRow(spa, syma, slena, spb, symb, slenb) == 0);
+}
+
+template <int kMode, bool kIsScatter>
+__global__ void LdPartHistScatterKernel(
+    tqex_gpu_store_internal::VNativeColView vn, const uint32_t *d_ld_prefix, uint32_t num_segs,
+    uint32_t total_entries, const uint32_t *d_active_bits, const uint64_t *d_entry_gmask,
+    const GaggFlexVarcharRef *d_flex, uint32_t num_parts, uint32_t total_hist_cols,
+    uint32_t *d_block_hist, const uint32_t *d_block_off, uint64_t *d_out_h0, uint32_t *d_out_eid,
+    uint64_t *d_out_gmask, uint32_t *d_out_len, uint64_t *d_empty_gmask, uint32_t *d_ctrl,
+    uint64_t *d_ld_canon_len) {
+    (void)d_active_bits; (void)d_entry_gmask; (void)d_out_gmask; (void)d_out_len;
+    (void)d_empty_gmask; (void)d_ctrl; (void)d_ld_canon_len; (void)d_block_hist; (void)d_block_off;
+    const uint64_t *d_eph_h64 = (d_flex != nullptr) ? d_flex->d_ephemeral_dict_h64 : nullptr;
+    const uint32_t *d_eph_seg_base = (d_eph_h64 != nullptr) ? d_flex->d_ephemeral_seg_dict_base : nullptr;
+    const uint32_t eph_num_segs = (d_eph_h64 != nullptr) ? d_flex->ephemeral_num_segs : 0u;
+    constexpr uint32_t kItems = 2u;
+    constexpr uint32_t kTile = kBlockThreads * kItems;
+    __shared__ uint32_t s_cur[kLdPartMaxParts];
+    __shared__ uint32_t s_cnt[kIsScatter ? kLdPartMaxParts : 1u];
+    __shared__ uint32_t s_off[kIsScatter ? (kLdPartMaxParts + 1u) : 1u];
+    __shared__ uint32_t s_gbase[kIsScatter ? kLdPartMaxParts : 1u];
+    __shared__ uint64_t s_h0[kIsScatter ? kTile : 1u];
+    __shared__ uint32_t s_eid[kIsScatter ? kTile : 1u];
+    __shared__ uint64_t s_gm[(kIsScatter && kMode == 1) ? kTile : 1u];
+    __shared__ uint32_t s_len[(kIsScatter && kMode == 2) ? kTile : 1u];
+    __shared__ uint8_t s_part[kIsScatter ? kTile : 1u];
+    const uint32_t tid = threadIdx.x, p_mask = num_parts - 1u;
+    if (tid < num_parts) {
+        s_cur[tid] = kIsScatter ? d_block_off[static_cast<uint64_t>(tid) * total_hist_cols + blockIdx.x] : 0u;
+    }
+    __syncthreads();
+    uint64_t eb = 0ULL, ee = 0ULL;
+    ComputeBlockRowChunk(static_cast<uint64_t>(total_entries), eb, ee);
+    LdPartSegCur cur{};
+    if constexpr (!kIsScatter) {
+        for (uint64_t e64 = eb + tid; e64 < ee; e64 += kBlockThreads) {
+            const uint32_t eid = static_cast<uint32_t>(e64);
+            uint64_t gmask = 0ULL;
+            if constexpr (kMode == 1) { gmask = d_entry_gmask[eid]; if (gmask == 0ULL) continue; }
+            else if constexpr (kMode == 0) { if (((d_active_bits[eid >> 5u] >> (eid & 31u)) & 1u) == 0u) continue; }
+            uint64_t h64 = 0ULL; uint32_t slen = 0u; bool is_emp = false;
+            if (!cur.ReadHash(vn, d_ld_prefix, num_segs, d_eph_h64, d_eph_seg_base, eph_num_segs,
+                              eid, false, h64, slen, is_emp)) continue;
+            if (is_emp) {
+                if constexpr (kMode == 1) AtomicOrU64(d_empty_gmask, gmask);
+                else if constexpr (kMode == 0) atomicOr(&d_ctrl[1], 1u);
+                else d_ld_canon_len[eid] = (1ULL << 32u);
+                continue;
+            }
+            atomicAdd(&s_cur[static_cast<uint32_t>((h64 >> 56u) & p_mask)], 1u);
+        }
+        __syncthreads();
+        if (tid < num_parts) d_block_hist[static_cast<uint64_t>(tid) * total_hist_cols + blockIdx.x] = s_cur[tid];
+        return;
+    } else {
+        for (uint64_t base = eb; base < ee; base += kTile) {
+            if (tid < num_parts) s_cnt[tid] = 0u;
+            __syncthreads();
+            uint64_t rh0[kItems], rgm[kItems];
+            uint32_t reid[kItems], rlen[kItems], rloc[kItems];
+            uint8_t rpart[kItems], rval[kItems];
+#pragma unroll
+            for (uint32_t t = 0u; t < kItems; ++t) {
+                rval[t] = 0u;
+                const uint64_t e64 = base + static_cast<uint64_t>(t) * kBlockThreads + tid;
+                if (e64 >= ee) continue;
+                const uint32_t eid = static_cast<uint32_t>(e64);
+                uint64_t gmask = 0ULL;
+                if constexpr (kMode == 1) { gmask = d_entry_gmask[eid]; if (gmask == 0ULL) continue; }
+                else if constexpr (kMode == 0) { if (((d_active_bits[eid >> 5u] >> (eid & 31u)) & 1u) == 0u) continue; }
+                uint64_t h64 = 0ULL; uint32_t slen = 0u; bool is_emp = false;
+                if (!cur.ReadHash(vn, d_ld_prefix, num_segs, d_eph_h64, d_eph_seg_base, eph_num_segs,
+                                  eid, (kMode == 2), h64, slen, is_emp) || is_emp) continue;
+                const uint32_t p = static_cast<uint32_t>((h64 >> 56u) & p_mask);
+                rh0[t] = h64; reid[t] = eid; rgm[t] = gmask; rlen[t] = slen;
+                rpart[t] = static_cast<uint8_t>(p);
+                rloc[t] = atomicAdd(&s_cnt[p], 1u);
+                rval[t] = 1u;
+            }
+            __syncthreads();
+        if (tid == 0u) {
+            uint32_t off = 0u;
+            for (uint32_t p = 0u; p < num_parts; ++p) {
+                const uint32_t c = s_cnt[p];
+                s_off[p] = off; s_gbase[p] = s_cur[p]; s_cur[p] += c; off += c;
+            }
+            s_off[num_parts] = off;
+        }
+        __syncthreads();
+        const uint32_t tv = s_off[num_parts];
+        if (tv == 0u) continue;
+#pragma unroll
+        for (uint32_t t = 0u; t < kItems; ++t) {
+            if (rval[t] == 0u) continue;
+            const uint32_t pos = s_off[rpart[t]] + rloc[t];
+            s_h0[pos] = rh0[t]; s_eid[pos] = reid[t]; s_part[pos] = rpart[t];
+            if constexpr (kMode == 1) s_gm[pos] = rgm[t];
+            if constexpr (kMode == 2) s_len[pos] = rlen[t];
+        }
+        __syncthreads();
+        for (uint32_t j = tid; j < tv; j += kBlockThreads) {
+            const uint32_t p = s_part[j], dst = s_gbase[p] + (j - s_off[p]);
+            d_out_h0[dst] = s_h0[j]; d_out_eid[dst] = s_eid[j];
+            if constexpr (kMode == 1) d_out_gmask[dst] = s_gm[j];
+            if constexpr (kMode == 2) d_out_len[dst] = s_len[j];
+        }
+        __syncthreads();
+        }
+    }
+}
+
+template <bool kMultiGroup>
+__global__ void LdNonLdPartHistScatterKernel(
+    tqex_gpu_store_internal::VNativeColView vn, const uint64_t *global_filter,
+    const uint64_t *local_filter, const uint32_t *d_row_ids_or_null,
+    const uint32_t *d_row_gids_or_null, uint64_t num_rows, uint32_t num_groups, uint32_t num_parts,
+    uint32_t hist_col_off, uint32_t total_hist_cols, uint32_t is_scatter, uint32_t *d_block_hist,
+    const uint32_t *d_block_off, uint64_t *d_out_h0, uint32_t *d_out_eid, uint64_t *d_out_gmask,
+    uint64_t *d_empty_gmask, uint32_t *d_ctrl) {
+    (void)d_out_gmask; (void)d_empty_gmask; (void)d_ctrl;
+    __shared__ uint32_t s_arr[kLdPartMaxParts];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t p_mask = num_parts - 1u;
+    if (tid < num_parts) {
+        s_arr[tid] = is_scatter ? d_block_off[static_cast<uint64_t>(tid) * total_hist_cols +
+                                              hist_col_off + blockIdx.x]
+                                : 0u;
+    }
+    __syncthreads();
+    uint64_t rb = 0ULL, re = 0ULL;
+    ComputeBlockRowChunk(num_rows, rb, re);
+    for (uint64_t i = rb + tid; i < re; i += kBlockThreads) {
+        const uint32_t gid =
+            kMultiGroup ? (d_row_gids_or_null ? StreamLoadU32(&d_row_gids_or_null[i]) : 0u) : 0u;
+        if constexpr (kMultiGroup) { if (gid >= num_groups) continue; }
+        else if (d_row_gids_or_null != nullptr && StreamLoadU32(&d_row_gids_or_null[i]) == kInvalidGroupId) continue;
+        const uint32_t r = d_row_ids_or_null ? StreamLoadU32(&d_row_ids_or_null[i]) : static_cast<uint32_t>(i);
+        if (!RowPassesFilter(global_filter, local_filter, r)) continue;
+        uint32_t r_in_seg = 0u;
+        const uint32_t seg_idx = tqex_gpu_store_internal::FindVNativeSegDev(vn, r, r_in_seg);
+        if (seg_idx == 0xFFFFFFFFu ||
+            vn.d_segs[seg_idx].encoding == tqex_gpu_store::TQEX_VNATIVE_SEG_LOCAL_DICT) continue;
+        const uint64_t *sym = nullptr; const uint8_t *slen = nullptr;
+        const auto sp = tqex_gpu_store_internal::ReadVNativeSegRowDev(vn, seg_idx, r_in_seg, sym, slen);
+        if (sp.is_null != 0u) continue;
+        const uint32_t dlen =
+            (sp.is_fsst != 0u) ? tqex_tl::FsstMeasureLen(sp.ptr, 0u, sp.len, slen) : sp.len;
+        if (dlen == 0u) {
+            if (!is_scatter) {
+                if constexpr (kMultiGroup) AtomicOrU64(d_empty_gmask, 1ULL << gid);
+                else atomicOr(&d_ctrl[1], 1u);
+            }
+            continue;
+        }
+        const uint64_t h64 = (sp.is_fsst != 0u)
+                                 ? tqex_tl::FsstHashBytes64WithLen(sp.ptr, 0u, sp.len, sym, slen, dlen)
+                                 : FastHashBytes64Exact(sp.ptr, sp.len);
+        const uint32_t p = static_cast<uint32_t>((h64 >> 56u) & p_mask);
+        if (!is_scatter) { atomicAdd(&s_arr[p], 1u); }
+        else {
+            const uint32_t dst = atomicAdd(&s_arr[p], 1u);
+            d_out_h0[dst] = h64;
+            d_out_eid[dst] = kLocalDictNonLdFlag | r;
+            if constexpr (kMultiGroup) d_out_gmask[dst] = 1ULL << gid;
+        }
+    }
+    __syncthreads();
+    if (d_block_hist != nullptr && !is_scatter && tid < num_parts) {
+        d_block_hist[static_cast<uint64_t>(tid) * total_hist_cols + hist_col_off + blockIdx.x] = s_arr[tid];
+    }
+}
+
+template <int kMode>
+__launch_bounds__(256, 4)
+__global__ void LdPartBatchDedupKernel(
+    tqex_gpu_store_internal::VNativeColView vn, const uint32_t *d_ld_prefix, uint32_t num_segs,
+    const uint64_t *d_part_h0, const uint32_t *d_part_eid, const uint64_t *d_part_gmask,
+    const uint32_t *d_part_len, const uint32_t *d_part_off, uint32_t part_start,
+    uint64_t *d_batch_main, uint64_t *d_batch_gmask, uint64_t part_ht_cap, uint64_t max_probe,
+    uint64_t *d_counts_out, uint64_t *d_ld_canon_len, uint32_t *d_ctrl) {
+    (void)d_part_gmask; (void)d_part_len; (void)d_batch_gmask;
+    (void)d_counts_out; (void)d_ld_canon_len;
+    const uint32_t b = blockIdx.y, p = part_start + b;
+    const uint32_t pb = d_part_off[p], pe = d_part_off[p + 1u];
+    const uint64_t np = static_cast<uint64_t>(pe - pb);
+    if (np == 0ULL) return;
+    __shared__ uint64_t s_cnt[(kMode == 0) ? kBlockThreads : 1u];
+    const uint32_t tid = threadIdx.x;
+    uint64_t *d_main = d_batch_main + static_cast<uint64_t>(b) * part_ht_cap;
+    uint64_t *d_gm = (kMode == 1) ? (d_batch_gmask + static_cast<uint64_t>(b) * part_ht_cap) : nullptr;
+    const uint64_t cap_mask = part_ht_cap - 1ULL;
+    uint64_t rb = 0ULL, re = 0ULL;
+    ComputeBlockRowChunk(np, rb, re);
+    uint64_t local_new = 0ULL;
+    for (uint64_t li = rb + tid, iter = 0ULL; li < re; li += kBlockThreads, ++iter) {
+        if ((iter & 15ULL) == 0ULL &&
+            *reinterpret_cast<const volatile uint32_t *>(&d_ctrl[0]) != 0u) break;
+        const uint64_t gi = static_cast<uint64_t>(pb) + li, h64 = StreamLoadU64(&d_part_h0[gi]);
+        const uint32_t eid = StreamLoadU32(&d_part_eid[gi]), tag32 = static_cast<uint32_t>(h64 >> 32u);
+        const uint64_t gmask = (kMode == 1) ? StreamLoadU64(&d_part_gmask[gi]) : 0ULL;
+        const uint32_t my_len = (kMode == 2) ? StreamLoadU32(&d_part_len[gi]) : 0u;
+        const uint64_t desired = (static_cast<uint64_t>(tag32) << 32u) | static_cast<uint64_t>(eid);
+        uint64_t sl = h64 & cap_mask;
+        bool ok = false;
+        for (uint64_t step = 0ULL; step < max_probe; ++step) {
+            uint64_t cur = AtomicLoadAcquireU64(&d_main[sl]);
+            if (cur == kEmptyEntryU64) {
+                const uint64_t prev = AtomicCasU64(&d_main[sl], kEmptyEntryU64, desired);
+                if (prev == kEmptyEntryU64) {
+                    if constexpr (kMode == 0) ++local_new;
+                    else if constexpr (kMode == 1) AtomicOrU64(&d_gm[sl], gmask);
+                    else d_ld_canon_len[eid] = (static_cast<uint64_t>(eid + 2u) << 32u) | my_len;
+                    ok = true; break;
+                }
+                cur = prev;
+            }
+            if (static_cast<uint32_t>(cur >> 32u) == tag32) {
+                const uint32_t ceid = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+                if (LdPartEntriesEqual(vn, d_ld_prefix, num_segs, ceid, eid)) {
+                    if constexpr (kMode == 1) {
+                        if ((*reinterpret_cast<const volatile uint64_t *>(&d_gm[sl]) & gmask) != gmask) {
+                            AtomicOrU64(&d_gm[sl], gmask);
+                        }
+                    } else if constexpr (kMode == 2) {
+                        d_ld_canon_len[eid] = (static_cast<uint64_t>(ceid + 2u) << 32u) | my_len;
+                    }
+                    ok = true; break;
+                }
+            }
+            sl = (sl + 1ULL) & cap_mask;
+        }
+        if (!ok) { atomicOr(&d_ctrl[0], 1u); break; }
+    }
+    if constexpr (kMode == 0) {
+        s_cnt[tid] = local_new;
+        __syncthreads();
+        for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+            if (tid < s) s_cnt[tid] += s_cnt[tid + s];
+            __syncthreads();
+        }
+        if (tid == 0u && s_cnt[0] != 0ULL &&
+            *reinterpret_cast<const volatile uint32_t *>(&d_ctrl[0]) == 0u) {
+            AtomicAddU64(&d_counts_out[0], s_cnt[0]);
+        }
+    }
+}
+
+template <int kMode>
+inline int32_t RunLdPartitionedDedupImpl(
+    hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &agg,
+    const tqex_gpu_store_internal::VNativeColView &vn_view, const uint32_t *d_ld_prefix,
+    uint32_t num_segs, uint32_t total_entries, const uint32_t *d_active_bits,
+    const uint64_t *d_entry_gmask, const uint64_t *d_global_filter, const uint64_t *lfilt,
+    const uint32_t *d_row_ids_or_null, const uint32_t *d_row_gids, uint32_t num_non_ld_segs,
+    uint64_t num_rows, uint64_t num_groups, uint64_t scratch_cap, uint64_t *d_counts_out,
+    uint64_t *d_empty_gmask, uint32_t *d_ctrl, uint64_t *d_ld_canon_len,
+    ScratchBudgetTracker &tracker, bool &ok_out) {
+    ok_out = false;
+    const auto &prof = tqex_hw::GetGpuDeviceProfile(-1);
+    const uint64_t l2_target = prof.L2PartitionTargetBytes();
+    const uint32_t sm_cnt = std::max<uint32_t>(1u, prof.multiprocessor_count);
+    const uint32_t num_parts = (total_entries >= 4000000u) ? 128u : 64u;
+    const uint32_t ld_blocks = std::min<uint32_t>(
+        256u, std::min<uint32_t>(sm_cnt * 4u, std::max<uint32_t>(1u, GridBlocksFor(total_entries))));
+    const bool has_nld = (kMode != 2 && num_non_ld_segs > 0u);
+    const uint32_t nld_blocks =
+        has_nld ? std::min<uint32_t>(256u, std::max<uint32_t>(1u, GridBlocksFor(num_rows))) : 0u;
+    const uint32_t total_hcols = ld_blocks + nld_blocks;
+    const size_t hist_len = static_cast<size_t>(num_parts) * total_hcols;
+    const GaggFlexVarcharRef *d_flex = agg.val_col.d_flex;
+
+    size_t scan_tmp = 0u;
+    if (HipFail(tqex_tcr_prim::ExclusiveSum(nullptr, scan_tmp, static_cast<const uint32_t *>(nullptr),
+                                            static_cast<uint32_t *>(nullptr), hist_len + 1u, nullptr)))
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    DeviceBuf d_hist, d_boff, d_scan_tmp, d_part_off;
+    if (!d_hist.Alloc((hist_len + 1u) * sizeof(uint32_t), &tracker) ||
+        !d_boff.Alloc((hist_len + 1u) * sizeof(uint32_t), &tracker) ||
+        !d_scan_tmp.Alloc(std::max<size_t>(kScratchAlign, scan_tmp), &tracker) ||
+        !d_part_off.Alloc((num_parts + 1u) * sizeof(uint32_t), &tracker)) return TQEX_GAGG_OK;
+    if (HipFail(hipMemsetAsync(d_hist.As<uint32_t>() + hist_len, 0, sizeof(uint32_t), stream)) ||
+        HipFail(hipMemsetAsync(d_ctrl, 0, sizeof(uint32_t) * 2u, stream)) ||
+        (kMode == 1 && HipFail(hipMemsetAsync(d_empty_gmask, 0, sizeof(uint64_t), stream))))
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+
+    LdPartHistScatterKernel<kMode, false><<<ld_blocks, kBlockThreads, 0, stream>>>(
+        vn_view, d_ld_prefix, num_segs, total_entries, d_active_bits, d_entry_gmask, d_flex,
+        num_parts, total_hcols, d_hist.As<uint32_t>(), nullptr, nullptr, nullptr, nullptr, nullptr,
+        d_empty_gmask, d_ctrl, d_ld_canon_len);
+    if (has_nld) {
+        LdNonLdPartHistScatterKernel<(kMode == 1)><<<nld_blocks, kBlockThreads, 0, stream>>>(
+            vn_view, d_global_filter, lfilt, d_row_ids_or_null, d_row_gids, num_rows,
+            static_cast<uint32_t>(num_groups), num_parts, ld_blocks, total_hcols, 0u,
+            d_hist.As<uint32_t>(), nullptr, nullptr, nullptr, nullptr, d_empty_gmask, d_ctrl);
+    }
+    size_t st = d_scan_tmp.bytes;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(tqex_tcr_prim::ExclusiveSum(d_scan_tmp.ptr, st, d_hist.As<uint32_t>(),
+                                            d_boff.As<uint32_t>(), hist_len + 1u, stream)))
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    FastDistExtractPartOffsetsKernel<<<1u, 256u, 0, stream>>>(
+        d_boff.As<uint32_t>(), num_parts, total_hcols, d_part_off.As<uint32_t>());
+    std::vector<uint32_t> h_poff(num_parts + 1u, 0u);
+    uint32_t h_ctrl0[2] = {0u, 0u};
+    const size_t poff_bytes = (num_parts + 1u) * sizeof(uint32_t);
+    if (HipFail(hipGetLastError()) ||
+        HipFail(hipMemcpyAsync(h_meta, d_part_off.ptr, poff_bytes, hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipMemcpyAsync(h_meta + poff_bytes, d_ctrl, sizeof(h_ctrl0), hipMemcpyDeviceToHost, stream)) ||
+        !FastDistSyncStream(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    std::memcpy(h_poff.data(), h_meta, poff_bytes);
+    std::memcpy(h_ctrl0, h_meta + poff_bytes, sizeof(h_ctrl0));
+    const uint32_t total_active = h_poff[num_parts];
+    d_hist.Reset(); d_scan_tmp.Reset();
+
+    if (total_active == 0u) {
+        if constexpr (kMode == 0) {
+            if (h_ctrl0[1] != 0u) {
+                const uint64_t one = 1ULL;
+                if (!StageH2DAsync(d_counts_out, &one, sizeof(uint64_t), stream) || !FastDistSyncStream(stream))
+                    return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            }
+        } else if constexpr (kMode == 1) {
+            DistinctAccumGmaskCountsKernel<<<1u, kBlockThreads, 0, stream>>>(
+                d_empty_gmask, 0ULL, d_empty_gmask, static_cast<uint32_t>(num_groups), d_counts_out);
+            if (HipFail(hipGetLastError()) || !FastDistSyncStream(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        }
+        ok_out = true; return TQEX_GAGG_OK;
+    }
+
+    const size_t ta = static_cast<size_t>(total_active);
+    const size_t item_b = sizeof(uint64_t) + sizeof(uint32_t) +
+                          ((kMode == 1) ? sizeof(uint64_t) : ((kMode == 2) ? sizeof(uint32_t) : 0u));
+    if (static_cast<uint64_t>(ta) * item_b + (8ULL << 20) > scratch_cap ||
+        (tracker.budget_bytes > 0ULL && !tracker.CanReserve(static_cast<uint64_t>(ta) * item_b + (8ULL << 20))))
+        return TQEX_GAGG_OK;
+    DeviceBuf d_ph0, d_peid, d_pgm, d_plen, d_bmain, d_bgm;
+    StreamSyncGuard ld_guard;
+    if (!d_ph0.Alloc(ta * sizeof(uint64_t), &tracker) || !d_peid.Alloc(ta * sizeof(uint32_t), &tracker) ||
+        (kMode == 1 && !d_pgm.Alloc(ta * sizeof(uint64_t), &tracker)) ||
+        (kMode == 2 && !d_plen.Alloc(ta * sizeof(uint32_t), &tracker))) return TQEX_GAGG_OK;
+    ld_guard.Arm(stream);
+
+    LdPartHistScatterKernel<kMode, true><<<ld_blocks, kBlockThreads, 0, stream>>>(
+        vn_view, d_ld_prefix, num_segs, total_entries, d_active_bits, d_entry_gmask, d_flex,
+        num_parts, total_hcols, nullptr, d_boff.As<uint32_t>(), d_ph0.As<uint64_t>(),
+        d_peid.As<uint32_t>(), d_pgm.ptr ? d_pgm.As<uint64_t>() : nullptr,
+        d_plen.ptr ? d_plen.As<uint32_t>() : nullptr, nullptr, d_ctrl, d_ld_canon_len);
+    if (has_nld) {
+        LdNonLdPartHistScatterKernel<(kMode == 1)><<<nld_blocks, kBlockThreads, 0, stream>>>(
+            vn_view, d_global_filter, lfilt, d_row_ids_or_null, d_row_gids, num_rows,
+            static_cast<uint32_t>(num_groups), num_parts, ld_blocks, total_hcols, 1u, nullptr,
+            d_boff.As<uint32_t>(), d_ph0.As<uint64_t>(), d_peid.As<uint32_t>(),
+            d_pgm.ptr ? d_pgm.As<uint64_t>() : nullptr, nullptr, d_ctrl);
+    }
+    if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+
+    uint32_t max_np = 0u;
+    for (uint32_t p = 0u; p < num_parts; ++p) max_np = std::max<uint32_t>(max_np, h_poff[p + 1u] - h_poff[p]);
+    const uint64_t slot_b = (kMode == 1) ? (2ULL * sizeof(uint64_t)) : sizeof(uint64_t);
+    const uint64_t max_cap = NextPow2(std::max<uint64_t>(256ULL, static_cast<uint64_t>(max_np) * 2ULL));
+    const uint64_t avg_np = std::max<uint64_t>(128ULL, static_cast<uint64_t>(total_active) / num_parts);
+    const uint64_t l2_quad = std::max<uint64_t>(l2_target / 4ULL, 512ULL << 10);
+    uint64_t l2_cap = 256ULL;
+    while ((l2_cap << 1u) * slot_b <= l2_quad && l2_cap < max_cap) l2_cap <<= 1u;
+    uint64_t part_cap = std::max<uint64_t>(256ULL, std::min<uint64_t>(max_cap, std::min<uint64_t>(NextPow2(avg_np), l2_cap)));
+
+    for (uint32_t attempt = 0u; attempt < 4u; ++attempt) {
+        const uint64_t per_part_ws = part_cap * slot_b;
+        uint32_t batch_cnt = 1u;
+        while ((batch_cnt << 1u) <= num_parts && static_cast<uint64_t>(batch_cnt << 1u) * per_part_ws <= l2_target) batch_cnt <<= 1u;
+        while (batch_cnt > 1u &&
+               (static_cast<uint64_t>(batch_cnt) * per_part_ws > scratch_cap / 2ULL ||
+                (tracker.budget_bytes > 0ULL && !tracker.CanReserve(static_cast<uint64_t>(batch_cnt) * per_part_ws + 4096ULL))))
+            batch_cnt >>= 1u;
+        const uint64_t total_slots = static_cast<uint64_t>(batch_cnt) * part_cap;
+        d_bmain.Reset(); d_bgm.Reset();
+        if (!d_bmain.Alloc(static_cast<size_t>(total_slots) * sizeof(uint64_t), &tracker) ||
+            (kMode == 1 && !d_bgm.Alloc(static_cast<size_t>(total_slots) * sizeof(uint64_t), &tracker))) break;
+        if (HipFail(hipMemsetAsync(d_ctrl, 0, sizeof(uint32_t), stream)) ||
+            (kMode != 2 && HipFail(hipMemsetAsync(d_counts_out, 0, static_cast<size_t>(num_groups) * sizeof(uint64_t), stream))))
+            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        const uint64_t max_probe = (part_cap >= max_cap) ? part_cap : std::min<uint64_t>(part_cap, 256ULL);
+        const uint32_t bpp = std::max<uint32_t>(
+            1u, std::min<uint32_t>((sm_cnt * 4u + batch_cnt - 1u) / batch_cnt,
+                                   std::max<uint32_t>(1u, GridBlocksFor(std::max<uint32_t>(1u, max_np)))));
+        for (uint32_t ps = 0u; ps < num_parts; ps += batch_cnt) {
+            const uint32_t cur_b = std::min<uint32_t>(batch_cnt, num_parts - ps);
+            const uint64_t cur_slots = static_cast<uint64_t>(cur_b) * part_cap;
+            if (HipFail(hipMemsetAsync(d_bmain.ptr, 0xFF, static_cast<size_t>(cur_slots) * sizeof(uint64_t), stream)) ||
+                (kMode == 1 && HipFail(hipMemsetAsync(d_bgm.ptr, 0, static_cast<size_t>(cur_slots) * sizeof(uint64_t), stream))))
+                return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+            LdPartBatchDedupKernel<kMode><<<dim3(bpp, cur_b, 1u), kBlockThreads, 0, stream>>>(
+                vn_view, d_ld_prefix, num_segs, d_ph0.As<uint64_t>(), d_peid.As<uint32_t>(),
+                d_pgm.ptr ? d_pgm.As<uint64_t>() : nullptr, d_plen.ptr ? d_plen.As<uint32_t>() : nullptr,
+                d_part_off.As<uint32_t>(), ps, d_bmain.As<uint64_t>(),
+                d_bgm.ptr ? d_bgm.As<uint64_t>() : nullptr, part_cap, max_probe, d_counts_out,
+                d_ld_canon_len, d_ctrl);
+            if constexpr (kMode == 1) {
+                const uint32_t agrid = std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(cur_slots)));
+                DistinctAccumGmaskCountsKernel<<<agrid, kBlockThreads, 0, stream>>>(
+                    d_bgm.As<uint64_t>(), cur_slots, (ps == 0u) ? d_empty_gmask : nullptr,
+                    static_cast<uint32_t>(num_groups), d_counts_out);
+            }
+            if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        }
+        uint32_t ovf = 0u;
+        if (HipFail(hipMemcpyAsync(h_meta, d_ctrl, sizeof(uint32_t), hipMemcpyDeviceToHost, stream)) ||
+            !FastDistSyncStream(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        std::memcpy(&ovf, h_meta, sizeof(uint32_t));
+        if (ovf == 0u) {
+            if constexpr (kMode == 0) {
+                if (h_ctrl0[1] != 0u) {
+                    uint64_t c0 = 0ULL;
+                    if (HipFail(hipMemcpyAsync(h_meta, d_counts_out, sizeof(uint64_t), hipMemcpyDeviceToHost, stream)) ||
+                        !FastDistSyncStream(stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                    std::memcpy(&c0, h_meta, sizeof(uint64_t));
+                    ++c0;
+                    if (!StageH2DAsync(d_counts_out, &c0, sizeof(uint64_t), stream) || !FastDistSyncStream(stream))
+                        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                }
+            }
+            ld_guard.Disarm(); ok_out = true; return TQEX_GAGG_OK;
+        }
+        if (part_cap >= max_cap) break;
+        part_cap = (attempt >= 2u) ? max_cap : std::min<uint64_t>(max_cap, part_cap << 1u);
+    }
+    return TQEX_GAGG_OK;
+}
+
 inline int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta,
                                              const GaggAggDesc &agg,
                                              const uint64_t *d_global_filter,
@@ -846,6 +1371,24 @@ inline int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta
     }
     if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
 
+    if (ht_cap * slot_bytes > prof.L2PartitionTargetBytes() * 2ULL && total_entries >= 262144ULL) {
+        bool part_ok = false;
+        const uint32_t te32 = static_cast<uint32_t>(total_entries);
+        const uint32_t nld_n = static_cast<uint32_t>(h_non_ld_segs.size());
+        const int32_t prc = multi_g
+            ? RunLdPartitionedDedupImpl<1>(stream, h_meta, agg, vn_view, d_ld_prefix.As<uint32_t>(),
+                vn->num_segs, te32, nullptr, d_mark.As<uint64_t>(), d_global_filter, lfilt,
+                d_row_ids_or_null, d_row_gids, nld_n, num_rows, num_groups, scratch_cap,
+                d_distinct_counts_out, d_empty_gmask.As<uint64_t>(), d_ctrl.As<uint32_t>(), nullptr,
+                tracker, part_ok)
+            : RunLdPartitionedDedupImpl<0>(stream, h_meta, agg, vn_view, d_ld_prefix.As<uint32_t>(),
+                vn->num_segs, te32, d_mark.As<uint32_t>(), nullptr, d_global_filter, lfilt,
+                d_row_ids_or_null, d_row_gids, nld_n, num_rows, 1ULL, scratch_cap,
+                d_distinct_counts_out, nullptr, d_ctrl.As<uint32_t>(), nullptr, tracker, part_ok);
+        if (prc != TQEX_GAGG_OK) return prc;
+        if (part_ok) { done_out = true; return TQEX_GAGG_OK; }
+    }
+
     const uint32_t dgrid =
         std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(total_entries)));
     const uint32_t nld_grid = std::min<uint32_t>(
@@ -949,13 +1492,52 @@ inline int32_t TryRunLocalDictBitsetDistinct(hipStream_t stream, uint8_t *h_meta
 // Mode 1: G > 1 64-bit fixed (I64/U64/F64)
 // Mode 2: I128 (G == 1 or G > 1)
 // Mode 3: General VARCHAR (flat/FSST/VNative, G == 1 or G > 1) via 128-bit fingerprint + verify
-template <int kMode, bool kSingleGroup>
+__device__ inline bool FastDistMode3Equal(const GaggDeviceCol &col, uint8_t has_ld_canon,
+                                          uint64_t sv1, uint64_t k1, uint32_t srow, uint32_t r) {
+    if (has_ld_canon != 0u) {
+        if (static_cast<uint32_t>(sv1) != static_cast<uint32_t>(k1)) return false;
+        const uint32_t cs = static_cast<uint32_t>(sv1 >> 32u);
+        const uint32_t cr = static_cast<uint32_t>(k1 >> 32u);
+        if (cs != 0u && cr != 0u) return cs == cr;
+        return srow == r || FastDistVarcharRowsEqual(col, srow, r);
+    }
+    return sv1 == k1 && (srow == r || FastDistVarcharRowsEqual(col, srow, r));
+}
+
+template <int kMode, bool kSingleGroup, bool kNeedLen = true>
 __device__ inline bool ExtractFastDistinctItem(const GaggAggDesc &ad, uint32_t r, uint32_t gid,
-                                               uint64_t &k0_out, uint64_t &k1_out,
-                                               uint64_t &h64_out, uint32_t &seg_hint) {
+                                               const uint32_t *d_ld_prefix,
+                                               const uint64_t *d_ld_canon_len, uint64_t &k0_out,
+                                               uint64_t &k1_out, uint64_t &h64_out,
+                                               uint32_t &seg_hint) {
     const GaggDeviceCol &col = ad.val_col;
     k1_out = 0ULL;
     if constexpr (kMode == 0) {
+        if (d_ld_canon_len != nullptr && d_ld_prefix != nullptr && col.is_flex_varchar == 1u &&
+            col.d_flex != nullptr) {
+            const auto &fref = *col.d_flex;
+            const auto &vn = fref.flex.vn;
+            const uint32_t er = (fref.flex.d_row_ids != nullptr) ? fref.flex.d_row_ids[r] : r;
+            uint32_t r_in_seg = 0u, seg_idx = seg_hint;
+            if (seg_idx < vn.num_segs &&
+                static_cast<uint64_t>(er) >= vn.d_segs[seg_idx].row_start &&
+                static_cast<uint64_t>(er) <
+                    vn.d_segs[seg_idx].row_start + static_cast<uint64_t>(vn.d_segs[seg_idx].row_count)) {
+                r_in_seg = static_cast<uint32_t>(static_cast<uint64_t>(er) - vn.d_segs[seg_idx].row_start);
+            } else {
+                seg_idx = tqex_gpu_store_internal::FindVNativeSegDev(vn, er, r_in_seg);
+                seg_hint = seg_idx;
+            }
+            if (seg_idx == 0xFFFFFFFFu) return false;
+            uint32_t code = 0u; bool is_null = true;
+            if (!TryReadVNativeLocalDictFromSeg(vn, seg_idx, r_in_seg, code, is_null) || is_null) return false;
+            const uint32_t cid = static_cast<uint32_t>(d_ld_canon_len[d_ld_prefix[seg_idx] + code] >> 32u);
+            if (cid == 0u) return false;
+            k0_out = kSingleGroup ? static_cast<uint64_t>(cid)
+                                  : ((static_cast<uint64_t>(gid) << 32u) | static_cast<uint64_t>(cid));
+            h64_out = SplitMix64(k0_out);
+            return true;
+        }
         if (ad.val_transform != TQEX_GAGG_VAL_IDENTITY) {
             const int64_t vlen = LoadVarcharTransformedLenDevWithHint(col, r, seg_hint);
             if (vlen < 0LL) return false;
@@ -994,7 +1576,7 @@ __device__ inline bool ExtractFastDistinctItem(const GaggAggDesc &ad, uint32_t r
     } else {
         uint64_t ha = 0ULL;
         uint64_t hb = 0ULL;
-        if (!HashVarcharRowFastMode3Dev(col, r, ha, hb, seg_hint)) return false;
+        if (!HashVarcharRowFastMode3Dev<kNeedLen>(col, r, d_ld_prefix, d_ld_canon_len, ha, hb, seg_hint)) return false;
         k0_out = ha;
         k1_out = hb;
         uint64_t h = ha;
@@ -1008,7 +1590,9 @@ __device__ inline bool ExtractFastDistinctItem(const GaggAggDesc &ad, uint32_t r
 template <int kMode, bool kSingleGroup>
 __global__ void FastDistHistogramKernel(GaggAggDesc ad, const uint64_t *global_filter,
                                         const uint32_t *d_row_ids_or_null,
-                                        const uint32_t *d_row_gids_or_null, uint64_t num_rows,
+                                        const uint32_t *d_row_gids_or_null,
+                                        const uint32_t *d_ld_prefix, const uint64_t *d_ld_canon_len,
+                                        uint64_t num_rows,
                                         uint32_t num_groups, uint32_t num_parts,
                                         uint32_t super_mask, uint32_t super_id,
                                         uint32_t *d_block_hist) {
@@ -1039,7 +1623,7 @@ __global__ void FastDistHistogramKernel(GaggAggDesc ad, const uint64_t *global_f
         uint64_t k0 = 0ULL;
         uint64_t k1 = 0ULL;
         uint64_t h64 = 0ULL;
-        if (!ExtractFastDistinctItem<kMode, kSingleGroup>(ad, r, gid, k0, k1, h64, seg_hint)) {
+        if (!ExtractFastDistinctItem<kMode, kSingleGroup, false>(ad, r, gid, d_ld_prefix, d_ld_canon_len, k0, k1, h64, seg_hint)) {
             continue;
         }
         if (super_mask != 0u && (static_cast<uint32_t>(h64 >> 48u) & super_mask) != super_id) {
@@ -1066,7 +1650,9 @@ __global__ void FastDistExtractPartOffsetsKernel(const uint32_t *d_block_off, ui
 template <int kMode, bool kSingleGroup>
 __global__ void FastDistScatterKernel(GaggAggDesc ad, const uint64_t *global_filter,
                                       const uint32_t *d_row_ids_or_null,
-                                      const uint32_t *d_row_gids_or_null, uint64_t num_rows,
+                                      const uint32_t *d_row_gids_or_null,
+                                      const uint32_t *d_ld_prefix, const uint64_t *d_ld_canon_len,
+                                      uint64_t num_rows,
                                       uint32_t num_groups, uint32_t num_parts, uint32_t super_mask,
                                       uint32_t super_id, const uint32_t *d_block_off,
                                       uint64_t *d_out_k0, uint64_t *d_out_k1, uint32_t *d_out_gid,
@@ -1138,8 +1724,8 @@ __global__ void FastDistScatterKernel(GaggAggDesc ad, const uint64_t *global_fil
                         uint64_t k0 = 0ULL;
                         uint64_t k1 = 0ULL;
                         uint64_t h64 = 0ULL;
-                        if (ExtractFastDistinctItem<kMode, kSingleGroup>(ad, r, gid, k0, k1, h64,
-                                                                         seg_hint)) {
+                        if (ExtractFastDistinctItem<kMode, kSingleGroup, true>(
+                                ad, r, gid, d_ld_prefix, d_ld_canon_len, k0, k1, h64, seg_hint)) {
                             if (super_mask == 0u ||
                                 (static_cast<uint32_t>(h64 >> 48u) & super_mask) == super_id) {
                                 const uint32_t p = static_cast<uint32_t>((h64 >> 55u) & p_mask);
@@ -1205,7 +1791,7 @@ __launch_bounds__(256, 4)
 __global__ void FastDistBatchDedupKernel(
     GaggDeviceCol col, const uint64_t *d_part_k0, const uint64_t *d_part_k1,
     const uint32_t *d_part_gid, const uint32_t *d_part_row, const uint32_t *d_part_off,
-    uint32_t part_start, uint32_t num_groups, uint64_t *d_batch_main, uint64_t *d_batch_v0,
+    uint32_t part_start, uint32_t num_groups, uint8_t has_ld_canon, uint64_t *d_batch_main, uint64_t *d_batch_v0,
     uint64_t *d_batch_v1, uint32_t *d_batch_srow, uint32_t *d_batch_sent, uint64_t part_ht_cap,
     uint64_t max_probe, uint64_t *d_counts_out, uint32_t *d_overflow) {
     (void)col;
@@ -1297,13 +1883,10 @@ __global__ void FastDistBatchDedupKernel(
                                          : StreamLoadU32(&d_part_gid[gi]));
         const uint32_t r = (kMode == 3) ? StreamLoadU32(&d_part_row[gi]) : 0u;
 
-        if (has_prev && k0 == prev_k0 && (kMode < 2 || k1 == prev_k1) &&
-            (kSingleGroup || kMode == 0 || gid == prev_gid)) {
-            if constexpr (kMode != 3) {
-                continue;
-            } else if (r == prev_row || FastDistVarcharRowsEqual(col, prev_row, r)) {
-                continue;
-            }
+        if (has_prev && k0 == prev_k0 && (kSingleGroup || kMode == 0 || gid == prev_gid)) {
+            if constexpr (kMode < 2) continue;
+            else if constexpr (kMode == 2) { if (k1 == prev_k1) continue; }
+            else if (FastDistMode3Equal(col, has_ld_canon, prev_k1, k1, prev_row, r)) continue;
         }
         has_prev = true;
         prev_k0 = k0;
@@ -1408,16 +1991,10 @@ __global__ void FastDistBatchDedupKernel(
                             }
                         } else {
                             if ((kSingleGroup || clow == gid) &&
-                                *reinterpret_cast<const volatile uint64_t *>(&d_v0[sl]) == k0 &&
-                                *reinterpret_cast<const volatile uint64_t *>(&d_v1[sl]) == k1) {
-                                const uint32_t srow =
-                                    kSingleGroup
-                                        ? clow
-                                        : *reinterpret_cast<const volatile uint32_t *>(&d_srow[sl]);
-                                if (srow == r || FastDistVarcharRowsEqual(col, srow, r)) {
-                                    ok = true;
-                                    break;
-                                }
+                                *reinterpret_cast<const volatile uint64_t *>(&d_v0[sl]) == k0) {
+                                const uint64_t sv1 = *reinterpret_cast<const volatile uint64_t *>(&d_v1[sl]);
+                                const uint32_t srow = kSingleGroup ? clow : *reinterpret_cast<const volatile uint32_t *>(&d_srow[sl]);
+                                if (FastDistMode3Equal(col, has_ld_canon, sv1, k1, srow, r)) { ok = true; break; }
                             }
                         }
                     } else {
@@ -1434,13 +2011,9 @@ __global__ void FastDistBatchDedupKernel(
                                 break;
                             }
                         } else {
-                            if ((kSingleGroup || d_part_gid[cgi] == gid) &&
-                                d_part_k0[cgi] == k0 && d_part_k1[cgi] == k1) {
-                                const uint32_t srow = d_part_row[cgi];
-                                if (srow == r || FastDistVarcharRowsEqual(col, srow, r)) {
-                                    ok = true;
-                                    break;
-                                }
+                            if ((kSingleGroup || d_part_gid[cgi] == gid) && d_part_k0[cgi] == k0 &&
+                                FastDistMode3Equal(col, has_ld_canon, d_part_k1[cgi], k1, d_part_row[cgi], r)) {
+                                ok = true; break;
                             }
                         }
                     }
@@ -1531,6 +2104,58 @@ inline int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta
         scratch_cap = std::min<uint64_t>(scratch_cap, rem);
     }
 
+    // Build wait-free LocalDict canonical IDs once over compact dictionary entries:
+    // all-LocalDict downgrades Mode-3 -> Mode-0 (8B/row, 0 string compares); mixed LD+FSST
+    // short-circuits all LD-LD comparisons in 1 register instruction in Mode-3.
+    DeviceBuf d_ld_prefix_buf, d_ld_canon_buf, d_ld_ctrl_buf;
+    uint8_t has_ld_canon = 0u;
+    if (mode == 3 && col.is_flex_varchar == 1u && col.d_flex != nullptr &&
+        ad.host_vnative != nullptr && ad.host_vnative->num_segs > 0u &&
+        ad.host_vnative->h_segs.size() == ad.host_vnative->num_segs) {
+        const auto *vn = ad.host_vnative;
+        uint64_t total_ld = 0ULL, non_ld_rows = 0ULL;
+        std::vector<uint32_t> h_pfx;
+        h_pfx.reserve(static_cast<size_t>(vn->num_segs) + 1u);
+        h_pfx.push_back(0u);
+        bool ld_ok = true;
+        for (uint32_t s = 0u; s < vn->num_segs; ++s) {
+            const auto &seg = vn->h_segs[s];
+            if (seg.encoding == tqex_gpu_store::TQEX_VNATIVE_SEG_LOCAL_DICT) {
+                if (total_ld > 0x7FFFFFFFULL - static_cast<uint64_t>(seg.num_entries)) { ld_ok = false; break; }
+                total_ld += static_cast<uint64_t>(seg.num_entries);
+            } else non_ld_rows += static_cast<uint64_t>(seg.row_count);
+            h_pfx.push_back(static_cast<uint32_t>(total_ld));
+        }
+        const bool all_ld_fast = ld_ok && total_ld > 0ULL && total_ld <= 33554432ULL &&
+                                 non_ld_rows == 0ULL && (total_ld * 2ULL < num_rows || num_rows < 262144ULL);
+        const bool mixed_ld_fast = ld_ok && !all_ld_fast && total_ld > 0ULL && total_ld <= 33554432ULL &&
+                                   non_ld_rows * 2ULL < num_rows && total_ld * 2ULL < num_rows;
+        if (all_ld_fast || mixed_ld_fast) {
+            const size_t pfx_b = h_pfx.size() * sizeof(uint32_t), can_b = static_cast<size_t>(total_ld) * sizeof(uint64_t);
+            if (static_cast<uint64_t>(can_b) + pfx_b + (32ULL << 20) <= scratch_cap &&
+                d_ld_prefix_buf.Alloc(pfx_b, &tracker) && d_ld_canon_buf.Alloc(can_b, &tracker) &&
+                d_ld_ctrl_buf.Alloc(sizeof(uint32_t) * 2u, &tracker)) {
+                if (StageH2DAsync(d_ld_prefix_buf.ptr, h_pfx.data(), pfx_b, stream) &&
+                    !HipFail(hipMemsetAsync(d_ld_canon_buf.ptr, 0, can_b, stream))) {
+                    bool canon_ok = false;
+                    const int32_t crc = RunLdPartitionedDedupImpl<2>(
+                        stream, h_meta, ad, tqex_gpu_store_internal::MakeVNativeColView(*vn),
+                        d_ld_prefix_buf.As<uint32_t>(), vn->num_segs, static_cast<uint32_t>(total_ld),
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0u, num_rows, 1ULL,
+                        (scratch_cap > can_b) ? (scratch_cap - can_b) : 0ULL, nullptr, nullptr,
+                        d_ld_ctrl_buf.As<uint32_t>(), d_ld_canon_buf.As<uint64_t>(), tracker, canon_ok);
+                    if (crc != TQEX_GAGG_OK) return crc;
+                    if (canon_ok) { has_ld_canon = 1u; if (all_ld_fast) mode = 0; }
+                }
+                if (has_ld_canon == 0u) { (void)FastDistSyncStream(stream); }
+                d_ld_ctrl_buf.Reset();
+            }
+            if (has_ld_canon == 0u) { d_ld_prefix_buf.Reset(); d_ld_canon_buf.Reset(); }
+        }
+    }
+    const uint32_t *d_ld_pfx_ptr = (has_ld_canon != 0u) ? d_ld_prefix_buf.As<uint32_t>() : nullptr;
+    const uint64_t *d_ld_can_ptr = (has_ld_canon != 0u) ? d_ld_canon_buf.As<uint64_t>() : nullptr;
+
     const bool has_k1 = (mode == 2 || mode == 3);
     const bool has_gid = (!single_g && mode != 0);
     const bool has_row = (mode == 3);
@@ -1613,8 +2238,8 @@ inline int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta
         dispatch_ms([&](auto mt, auto st) {
             FastDistHistogramKernel<decltype(mt)::value, decltype(st)::value>
                 <<<hist_blocks, kBlockThreads, 0, stream>>>(
-                    ad, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows,
-                    static_cast<uint32_t>(num_groups), num_parts, super_mask, super_id, d_hist);
+                    ad, d_global_filter, d_row_ids_or_null, d_row_gids, d_ld_pfx_ptr, d_ld_can_ptr,
+                    num_rows, static_cast<uint32_t>(num_groups), num_parts, super_mask, super_id, d_hist);
         });
     };
     auto dispatch_scatter = [&](uint32_t super_mask, uint32_t super_id, const uint32_t *d_boff,
@@ -1622,9 +2247,9 @@ inline int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta
         dispatch_ms([&](auto mt, auto st) {
             FastDistScatterKernel<decltype(mt)::value, decltype(st)::value>
                 <<<hist_blocks, kBlockThreads, 0, stream>>>(
-                    ad, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows,
-                    static_cast<uint32_t>(num_groups), num_parts, super_mask, super_id, d_boff,
-                    pk0, pk1, pgid, prow);
+                    ad, d_global_filter, d_row_ids_or_null, d_row_gids, d_ld_pfx_ptr, d_ld_can_ptr,
+                    num_rows, static_cast<uint32_t>(num_groups), num_parts, super_mask, super_id,
+                    d_boff, pk0, pk1, pgid, prow);
         });
     };
     auto dispatch_dedup = [&](dim3 bgrid, const uint64_t *pk0, const uint64_t *pk1,
@@ -1635,8 +2260,8 @@ inline int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta
             FastDistBatchDedupKernel<decltype(mt)::value, decltype(st)::value>
                 <<<bgrid, kBlockThreads, 0, stream>>>(
                     col, pk0, pk1, pgid, prow, d_part_off.As<uint32_t>(), p_start,
-                    static_cast<uint32_t>(num_groups), bmain, bv0, bv1, bsrow, bsent, part_ht_cap,
-                    max_probe, d_counts_out, d_overflow.As<uint32_t>());
+                    static_cast<uint32_t>(num_groups), has_ld_canon, bmain, bv0, bv1, bsrow, bsent,
+                    part_ht_cap, max_probe, d_counts_out, d_overflow.As<uint32_t>());
         });
     };
 

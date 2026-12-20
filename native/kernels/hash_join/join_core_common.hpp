@@ -33,6 +33,7 @@ using namespace tqex_join_codec;
 using U64 = unsigned long long;
 
 constexpr uint32_t kBlockThreads = 256u;
+constexpr uint32_t kBlockScanSmemLen = kBlockThreads + 17u;
 constexpr uint32_t kMaxGridBlocks = 65535u;
 constexpr size_t kScratchAlign = 256u;
 constexpr uint64_t kJ1MaxBuildRows = 4096ULL;
@@ -200,13 +201,33 @@ __device__ inline void RecordDevOverflow(uint32_t *d_flag) {
 }
 __device__ inline uint32_t BlockExclScan256(uint32_t v, uint32_t *s, uint32_t &tot) {
     const uint32_t t = threadIdx.x;
-    s[t] = v; __syncthreads();
-    for (uint32_t o = 1u; o < kBlockThreads; o <<= 1u) {
-        const uint32_t x = (t >= o) ? s[t - o] : 0u;
-        __syncthreads(); s[t] += x; __syncthreads();
+    s[t] = v;
+    __syncthreads();
+    if (t < 16u) {
+        const uint32_t base = t << 4u;
+        uint32_t sum = 0u;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 16u; ++k) {
+            const uint32_t x = s[base + k];
+            s[base + k] = sum;
+            sum += x;
+        }
+        s[kBlockThreads + t] = sum;
     }
-    tot = s[kBlockThreads - 1u];
-    const uint32_t ex = (t > 0u) ? s[t - 1u] : 0u;
+    __syncthreads();
+    if (t == 0u) {
+        uint32_t gsum = 0u;
+        #pragma unroll
+        for (uint32_t g = 0u; g < 16u; ++g) {
+            const uint32_t x = s[kBlockThreads + g];
+            s[kBlockThreads + g] = gsum;
+            gsum += x;
+        }
+        s[kBlockThreads + 16u] = gsum;
+    }
+    __syncthreads();
+    tot = s[kBlockThreads + 16u];
+    const uint32_t ex = s[t] + s[kBlockThreads + (t >> 4u)];
     __syncthreads();
     return ex;
 }
@@ -245,6 +266,14 @@ __device__ inline void AtomicExtremumU64(uint64_t *bits, uint64_t v) {
 }
 __device__ inline uint32_t AtomicLoadAcqU32(const uint32_t *p) {
     return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+}
+__device__ inline uint32_t AtomicLoadRelWgU32(const uint32_t *p) {
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+}
+__device__ inline uint64_t AtomicLoadRelWgU64(const uint64_t *p) {
+    return static_cast<uint64_t>(
+        __hip_atomic_load(reinterpret_cast<const U64 *>(p), __ATOMIC_RELAXED,
+                          __HIP_MEMORY_SCOPE_AGENT));
 }
 __device__ inline bool AtomicCasAcqRelU32(uint32_t *p, uint32_t exp, uint32_t des) {
     return __hip_atomic_compare_exchange_strong(p, &exp, des, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE,
@@ -613,6 +642,130 @@ static __device__ __noinline__ void EvalJoinExpr(const TqexExprProgramDesc &prog
     valid = result.valid != 0u;
     failed = result.overflow != 0u;
     text = {};
+}
+
+// ---------------------------------------------------------------------------
+// Register-Resident Single Fixed-Key View, Canonical Hash, & Cold Fallbacks
+// ---------------------------------------------------------------------------
+
+struct JoinFixedKeyView {
+    const void *data;
+    const uint64_t *valid_bits;
+    const uint8_t *valid_u8;
+    int32_t dtype;
+    uint8_t has_nulls;
+    uint8_t fixed_width;
+    uint8_t valid_is_u8;
+    uint8_t kind; // 0..3: i8/i16/i32/i64, 4..8: u8/u16/u32/u64/bool, 9: f32, 10: f64, 11: narrow_u
+};
+
+__host__ __device__ __forceinline__ bool IsFixed64JoinKeyDType(int32_t dt) {
+    return dt != TQEX_TCR_VARCHAR && dt != TQEX_TCR_I128;
+}
+
+__host__ __device__ __forceinline__ JoinFixedKeyView MakeJoinFixedKeyView(
+    const JoinKeyColumnDevice &col) {
+    JoinFixedKeyView v{};
+    v.data = col.data;
+    v.valid_bits = col.valid_bits;
+    v.valid_u8 = col.valid_u8;
+    v.dtype = col.dtype;
+    v.has_nulls = col.has_nulls;
+    v.fixed_width = col.fixed_width;
+    v.valid_is_u8 = col.valid_is_u8;
+    if (col.dtype == TQEX_TCR_I8 || col.dtype == TQEX_TCR_I16 ||
+        col.dtype == TQEX_TCR_I32 || col.dtype == TQEX_TCR_I64) {
+        const uint8_t w = (col.fixed_width != 0u)
+                              ? col.fixed_width
+                              : (col.dtype == TQEX_TCR_I8 ? 1u
+                                 : (col.dtype == TQEX_TCR_I16 ? 2u
+                                    : (col.dtype == TQEX_TCR_I32 ? 4u : 8u)));
+        v.kind = (w == 1u) ? 0u : ((w == 2u) ? 1u : ((w == 4u) ? 2u : 3u));
+    } else if (col.dtype == TQEX_TCR_F32) {
+        v.kind = 9u;
+    } else if (col.dtype == TQEX_TCR_F64) {
+        v.kind = 10u;
+    } else if (col.fixed_width != 0u) {
+        v.kind = 11u;
+    } else {
+        switch (col.dtype) {
+        case TQEX_TCR_U8:   v.kind = 4u; break;
+        case TQEX_TCR_U16:  v.kind = 5u; break;
+        case TQEX_TCR_U32:  v.kind = 6u; break;
+        case TQEX_TCR_U64:  v.kind = 7u; break;
+        case TQEX_TCR_BOOL: v.kind = 8u; break;
+        default:            v.kind = 7u; break;
+        }
+    }
+    return v;
+}
+
+__device__ __forceinline__ uint64_t LoadCanonicalFixedKey64Fast(const JoinFixedKeyView &v,
+                                                                uint64_t row) {
+    switch (v.kind) {
+    case 0u: return static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int8_t *>(v.data)[row]));
+    case 1u: return static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int16_t *>(v.data)[row]));
+    case 2u: return static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int32_t *>(v.data)[row]));
+    case 3u: return static_cast<uint64_t>(static_cast<const int64_t *>(v.data)[row]);
+    case 4u: return static_cast<uint64_t>(static_cast<const uint8_t *>(v.data)[row]);
+    case 5u: return static_cast<uint64_t>(static_cast<const uint16_t *>(v.data)[row]);
+    case 6u: return static_cast<uint64_t>(static_cast<const uint32_t *>(v.data)[row]);
+    case 7u: return static_cast<const uint64_t *>(v.data)[row];
+    case 8u: return (static_cast<const uint8_t *>(v.data)[row] != 0u) ? 1ULL : 0ULL;
+    case 9u:
+        return static_cast<uint64_t>(
+            tqex_semantics::FloatTotalOrderKey(static_cast<const float *>(v.data)[row]));
+    case 10u:
+        return tqex_semantics::DoubleTotalOrderKey(static_cast<const double *>(v.data)[row]);
+    default: {
+        const int64_t sv = ReadSignedNarrowI64(v.data, v.fixed_width, row);
+        switch (v.dtype) {
+        case TQEX_TCR_U8:   return static_cast<uint64_t>(sv) & 0xFFULL;
+        case TQEX_TCR_U16:  return static_cast<uint64_t>(sv) & 0xFFFFULL;
+        case TQEX_TCR_U32:  return static_cast<uint64_t>(sv) & 0xFFFFFFFFULL;
+        case TQEX_TCR_BOOL: return (sv != 0LL) ? 1ULL : 0ULL;
+        default:            return static_cast<uint64_t>(sv);
+        }
+    }
+    }
+}
+
+__device__ __forceinline__ bool FixedKeyRowValidFast(const JoinFixedKeyView &v, uint64_t row) {
+    if (v.has_nulls == 0u) return true;
+    if (v.valid_is_u8 != 0u) {
+        return (v.valid_u8 == nullptr) || (v.valid_u8[row] != 0u);
+    }
+    return RowIsValid(v.valid_bits, row);
+}
+
+__device__ __forceinline__ uint64_t ReadCanonicalFixedKey64Fast(const JoinFixedKeyView &v,
+                                                                uint64_t row,
+                                                                bool &is_null_out) {
+    if (v.has_nulls != 0u && !FixedKeyRowValidFast(v, row)) {
+        is_null_out = true;
+        return 0ULL;
+    }
+    is_null_out = false;
+    return LoadCanonicalFixedKey64Fast(v, row);
+}
+
+__device__ __forceinline__ uint64_t HashSingleFixedKey(uint64_t canon_k0) {
+    const uint64_t h = CombineHash64(0x243F6A8885A308D3ULL, SplitMix64(canon_k0));
+    return (h == 0ULL) ? 1ULL : h;
+}
+
+static __device__ __noinline__ uint64_t HashMultiKeyRowCold(const JoinKeyColumnDevice *keys,
+                                                            uint32_t nk, uint32_t ndfm,
+                                                            uint64_t row, bool &nr) {
+    return HashMultiKeyRow(keys, nk, ndfm, row, nr);
+}
+
+static __device__ __noinline__ bool VerifyJoinRowPairExactCold(const JoinKeyColumnDevice *bkeys,
+                                                               uint64_t brow,
+                                                               const JoinKeyColumnDevice *pkeys,
+                                                               uint64_t prow, uint32_t nk,
+                                                               uint32_t ndfm) {
+    return VerifyJoinRowPairExact(bkeys, brow, pkeys, prow, nk, ndfm);
 }
 
 }  // namespace tqex_hash_join_core
