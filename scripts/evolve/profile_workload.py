@@ -3,7 +3,7 @@
 """Workload hotspot profiler for autonomous kernel evolution.
 
 Profiles a general SQL workload (or structured execution trace JSON) via
-``tqex_hook_status()`` and ``tqex_storage_stats()``, aggregates latency by
+``tenzza_status()`` and ``tenzza_storage_stats()``, aggregates latency by
 ``(logical_op_class, physical_variant, operator_family, fallback_reason)``,
 and emits a sanitized machine-readable JSON hotspot dossier with zero raw
 table/column/query-literal leakage.
@@ -27,10 +27,12 @@ from typing import Any, Sequence
 import duckdb
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
+PYTHON_SRC = PROJECT_ROOT / "python"
+for _p in (str(PYTHON_SRC), str(PROJECT_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-import tqex  # noqa: E402
+import tenzza  # noqa: E402
 
 VALID_LOGICAL_OP_CLASSES: tuple[str, ...] = (
     "SCAN_FILTER",
@@ -63,11 +65,11 @@ _FAMILY_TO_OP_CLASS: dict[str, str] = {
     "point_select_fixed": "SCAN_FILTER",
     "streaming_sparse_filtered_scan": "SCAN_FILTER",
     "storage_pruned_empty": "SCAN_FILTER",
-    "tcr_filtered_scan": "SCAN_FILTER",
-    "tcr_empty_result": "SCAN_FILTER",
-    "tcr_linear_aggregate_scan": "EXPR_EVAL",
-    "tcr_constant_row": "EXPR_EVAL",
-    "tcr_expression_get": "EXPR_EVAL",
+    "filtered_scan": "SCAN_FILTER",
+    "empty_result": "SCAN_FILTER",
+    "linear_aggregate_scan": "EXPR_EVAL",
+    "constant_row": "EXPR_EVAL",
+    "expression_get": "EXPR_EVAL",
     "filtered_string_contains_count": "STRING_OP",
     "streaming_text_min": "STRING_OP",
     "filtered_string_contains_grouped_agg": "STRING_OP",
@@ -81,11 +83,11 @@ _FAMILY_TO_OP_CLASS: dict[str, str] = {
     "storage_minmax": "UNGROUPED_AGG",
     "ungrouped_fixed_distinct": "UNGROUPED_AGG",
     "streaming_fixed_integer_sum": "UNGROUPED_AGG",
-    "tcr_ungrouped_aggregate_scan": "UNGROUPED_AGG",
+    "ungrouped_aggregate_scan": "UNGROUPED_AGG",
     "grouped_fixed_count_topn": "GROUPED_AGG",
     "subtree_grouped_fixed_multi_agg": "GROUPED_AGG",
     "selective_grouped_topn": "GROUPED_AGG",
-    "tcr_grouped_aggregate_scan": "GROUPED_AGG",
+    "grouped_aggregate_scan": "GROUPED_AGG",
     "grouped_pair_heavy_agg": "GROUPED_AGG",
     "grouped_fixed_distinct_topn": "GROUPED_AGG",
     "grouped_composite_string_count_topn": "GROUPED_AGG",
@@ -96,15 +98,15 @@ _FAMILY_TO_OP_CLASS: dict[str, str] = {
     "streaming_sparse_fixed_count": "GROUPED_AGG",
     "streaming_compact_count": "GROUPED_AGG",
     "streaming_compact_case": "GROUPED_AGG",
-    "tcr_join_ungrouped_aggregate": "HASH_JOIN",
-    "tcr_stage_graph": "HASH_JOIN",
-    "tcr_persistent_join_decimal_agg": "HASH_JOIN",
+    "join_ungrouped_aggregate": "HASH_JOIN",
+    "stage_graph": "HASH_JOIN",
+    "persistent_join_decimal_agg": "HASH_JOIN",
     "filtered_order_topn": "SORT_TOPN",
-    "tcr_ordered_filtered_scan": "SORT_TOPN",
-    "tcr_window": "WINDOW",
-    "tcr_set_op": "SET_OP",
+    "ordered_filtered_scan": "SORT_TOPN",
+    "window": "WINDOW",
+    "set_op": "SET_OP",
     "limit_unordered_fast": "LIMIT_OFFSET",
-    "limit_tcr_slice": "LIMIT_OFFSET",
+    "limit_slice": "LIMIT_OFFSET",
 }
 
 
@@ -143,7 +145,7 @@ def derive_fallback_reason(status: dict[str, Any]) -> str:
     operator_family = str(status.get("operator_family", "")).strip().lower()
     support_code = str(status.get("support_code", "")).strip()
 
-    if selected_engine == "tqex" and kernel_tier not in ("duckdb_fallback", "none"):
+    if selected_engine == "tenzza" and kernel_tier not in ("duckdb_fallback", "none"):
         return ""
     if operator_family == "subtree_cpu_fallback":
         return "subtree_cpu_fallback"
@@ -269,7 +271,7 @@ def aggregate_hotspots(
         lead = ranked[0]
         if lead["fallback_reason"]:
             gap_kind = "fallback_gap"
-        elif "tcr_pipeline" in lead["kernel_tiers"] and "fused" not in lead["kernel_tiers"]:
+        elif "tier1" in lead["kernel_tiers"] and "tier2" not in lead["kernel_tiers"]:
             gap_kind = "tier_upgrade_opportunity"
         else:
             gap_kind = "fused_kernel_optimization"
@@ -455,9 +457,9 @@ def profile_live_workload(
     disable_execution_cache: bool = False,
     top_k: int = 10,
 ) -> dict[str, Any]:
-    """Execute SQL statements via tqex.connect and aggregate status/storage hotspots."""
+    """Execute SQL statements via tenzza.connect and aggregate status/storage hotspots."""
     samples: list[TraceSample] = []
-    with tqex.connect(
+    with tenzza.connect(
         os.fspath(database),
         mode=mode,
         device=device,
@@ -465,11 +467,7 @@ def profile_live_workload(
         cpu_threads=cpu_threads,
         extension_path=extension_path,
     ) as conn:
-        if disable_execution_cache:
-            try:
-                conn.execute("SET tqex_execution_cache=false")
-            except Exception:
-                pass
+        _ = disable_execution_cache
 
         for idx, item in enumerate(queries):
             sql = str(item["sql"])
@@ -485,9 +483,9 @@ def profile_live_workload(
                 t0 = time.perf_counter()
                 rows = conn.execute(sql).fetchall()
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                status = conn.status()
+                status = conn.status() if callable(getattr(conn, "status", None)) else tenzza.status(conn)
                 try:
-                    storage = conn.storage_stats()
+                    storage = conn.storage_stats() if callable(getattr(conn, "storage_stats", None)) else tenzza.storage_stats(conn)
                 except Exception:
                     storage = {}
                 variant = str(status.get("physical_variant", "") or "")
@@ -540,8 +538,8 @@ def profile_live_workload(
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Profile SQL workloads or structured execution traces via tqex_hook_status() "
-            "and tqex_storage_stats(), emitting a sanitized JSON hotspot dossier."
+            "Profile SQL workloads or structured execution traces via tenzza_status() "
+            "and tenzza_storage_stats(), emitting a sanitized JSON hotspot dossier."
         )
     )
     source = parser.add_mutually_exclusive_group(required=True)
@@ -572,14 +570,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=("auto", "tqex-gpu", "tqex-hybrid", "duckdb"),
+        choices=("auto", "gpu", "duckdb"),
         default="auto",
         help="Execution mode (default: auto).",
     )
     parser.add_argument(
         "--device",
         default="auto",
-        help="Target device: auto, cpu, or cuda:N (default: auto).",
+        help="Target device: auto, cpu, gpu, cuda:N, or gpu:N (default: auto).",
     )
     parser.add_argument(
         "--read-only",
@@ -590,7 +588,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--cpu-threads",
         type=int,
         default=4,
-        help="DuckDB CPU thread cap in 1..8 (default: 4).",
+        help="DuckDB CPU thread cap (1..host cores; default: 4).",
     )
     parser.add_argument(
         "--warmup",
@@ -619,7 +617,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--extension",
         type=Path,
         default=None,
-        help="Optional explicit path to tqex_planner.duckdb_extension.",
+        help="Optional explicit path to tenzza.duckdb_extension.",
     )
     parser.add_argument(
         "--top-k",
@@ -640,8 +638,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    if not 1 <= args.cpu_threads <= 8:
-        print("ERROR: --cpu-threads must be between 1 and 8.", file=sys.stderr)
+    max_threads = max(1, int(os.environ.get("TENZZA_MAX_CPU_THREADS", "0") or 0) or (os.cpu_count() or 1))
+    if not 1 <= args.cpu_threads <= max_threads:
+        print(f"ERROR: --cpu-threads must be between 1 and {max_threads}.", file=sys.stderr)
         return 2
 
     if args.trace_json is not None:

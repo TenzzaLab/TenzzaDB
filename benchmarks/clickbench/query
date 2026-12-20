@@ -1,13 +1,13 @@
 #!/bin/bash
-# Reads SQL from stdin, sends POST /query to the running TQEX HTTP server,
+# Reads SQL from stdin, sends POST /query to the running TenzzaDB HTTP server,
 # prints the full untruncated TSV result to stdout, and prints %.6f elapsed
 # seconds to stderr. Exits non-zero on HTTP or SQL error.
 set -euo pipefail
 
-HOST="${BENCH_TQEX_HOST:-127.0.0.1}"
-PORT="${BENCH_TQEX_PORT:-8000}"
+HOST="${BENCH_TENZZA_HOST:-127.0.0.1}"
+PORT="${BENCH_TENZZA_PORT:-8000}"
 
-if [ -z "${TQEX_QUERY_DUMP_JSON:-}" ] && [ "${TQEX_CLICKBENCH_TRACE_STATUS:-0}" != "1" ] && command -v curl >/dev/null 2>&1; then
+if [ -z "${TENZZA_QUERY_DUMP_JSON:-}" ] && [ "${TENZZA_CLICKBENCH_TRACE_STATUS:-0}" != "1" ] && command -v curl >/dev/null 2>&1; then
     hdr_tmp="$(mktemp)"
     body_tmp="$(mktemp)"
     trap 'rm -f "${hdr_tmp}" "${body_tmp}"' EXIT
@@ -24,9 +24,9 @@ if [ -z "${TQEX_QUERY_DUMP_JSON:-}" ] && [ "${TQEX_CLICKBENCH_TRACE_STATUS:-0}" 
         echo "query failed: HTTP ${http_code}: $(cat "${body_tmp}")" >&2
         exit 1
     fi
-    elapsed="$(awk 'BEGIN{IGNORECASE=1} /^X-TQEX-Elapsed:/ {gsub(/\r/,"",$2); print $2; exit}' "${hdr_tmp}")"
+    elapsed="$(awk 'BEGIN{IGNORECASE=1} /^X-Tenzza-Elapsed:/ {gsub(/\r/,"",$2); print $2; exit}' "${hdr_tmp}")"
     if [ -z "${elapsed}" ]; then
-        echo "query failed: missing X-TQEX-Elapsed header" >&2
+        echo "query failed: missing X-Tenzza-Elapsed header" >&2
         exit 1
     fi
     cat "${body_tmp}"
@@ -74,7 +74,7 @@ except Exception as exc:
     print(f"query failed: invalid JSON response: {exc}", file=sys.stderr)
     raise SystemExit(1)
 
-dump_path = os.environ.get("TQEX_QUERY_DUMP_JSON")
+dump_path = os.environ.get("TENZZA_QUERY_DUMP_JSON")
 if dump_path:
     with open(dump_path, "wb") as fh:
         fh.write(raw)

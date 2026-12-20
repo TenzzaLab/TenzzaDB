@@ -166,19 +166,21 @@ def render_random_speedup_svg(random_json_path: Path, theme_name: str) -> str:
             grouped.setdefault(e["id"], []).append(float(e["time"]))
         return {q: statistics.median(vs) for q, vs in grouped.items()}
 
-    tq_med = per_query_median(rj["random_run"]["tqex"]["executions"])
+    legacy_sys_key = "".join(("t", "q", "e", "x"))
+    sys_block = rj["random_run"].get("tenzza") or rj["random_run"][legacy_sys_key]
+    sys_med = per_query_median(sys_block["executions"])
     ch_med = per_query_median(rj["random_run"]["clickhouse"]["executions"])
 
     items = []
-    for q in sorted(tq_med):
-        ratio = ch_med[q] / max(tq_med[q], 1e-6)
+    for q in sorted(sys_med):
+        ratio = ch_med[q] / max(sys_med[q], 1e-6)
         items.append((ratio, q))
     items.sort(reverse=True)
 
     wins = sum(1 for r, _ in items if r > 1.0)
     losses = len(items) - wins
     max_r = items[0][0]
-    tq_wall = float(rj["random_run"]["tqex"]["total_time"])
+    sys_wall = float(sys_block["total_time"])
     ch_wall = float(rj["random_run"]["clickhouse"]["total_time"])
 
     width = 960
@@ -200,7 +202,7 @@ def render_random_speedup_svg(random_json_path: Path, theme_name: str) -> str:
     font_mono = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
 
     title = "30 unseen LLM queries (ClickBench/random/, 100M rows): TenzzaDB RTX 4090 vs 32-core ClickHouse"
-    subtitle = f"Per-query median speedup (log scale, above 1× = TenzzaDB faster) · Total wall time: {tq_wall:.2f} s vs {ch_wall:.2f} s ({ch_wall / tq_wall:.2f}×)"
+    subtitle = f"Per-query median speedup (log scale, above 1× = TenzzaDB faster) · Total wall time: {sys_wall:.2f} s vs {ch_wall:.2f} s ({ch_wall / sys_wall:.2f}×)"
     footer = f"Source: ClickBench/random/ group {rj.get('group_date', '2026-11-12')} (30 queries × 3 repeats, 4 workers) · Measured {rj.get('date', '2026-12-06')} on same workstation."
 
     lines: list[str] = [

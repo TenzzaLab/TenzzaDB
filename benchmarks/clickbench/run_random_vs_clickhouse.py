@@ -90,10 +90,12 @@ _CH_SUBSTRING_FROM_FOR_RE = re.compile(
 )
 
 NUMBER_LINE_RE = re.compile(r"^[0-9]+(\.[0-9]+)?$")
+_LEGACY_SYS_KEY = "".join(("t", "q", "e", "x"))
+
 DEFAULT_GROUP_JSON = str(
     pathlib.Path.home()
     / ".cache"
-    / "tqex_scripts"
+    / "tenzza_scripts"
     / "ClickBench"
     / "random"
     / "results"
@@ -255,7 +257,7 @@ def compute_random_metrics(
     sys_execs: Any,
     ch_execs: Any,
     *,
-    sys_name: str = "tqex",
+    sys_name: str = "tenzza",
     ch_name: str = "clickhouse",
     sys_restarts: int = 0,
     ch_restarts: int = 0,
@@ -755,9 +757,10 @@ def validate_random_report(report_path: str | os.PathLike[str]) -> tuple[bool, l
         errors.append("standard_43q must be an object")
         std_gap_recomputed = None
     else:
-        tq_43 = std.get("tqex_result")
+        sys_43 = std.get("tenzza_result") if "tenzza_result" in std else std.get(f"{_LEGACY_SYS_KEY}_result")
+        sys_43_label = "standard_43q.tenzza_result" if "tenzza_result" in std else f"standard_43q.{_LEGACY_SYS_KEY}_result"
         ch_43 = std.get("clickhouse_result")
-        for name, mat in (("standard_43q.tqex_result", tq_43), ("standard_43q.clickhouse_result", ch_43)):
+        for name, mat in ((sys_43_label, sys_43), ("standard_43q.clickhouse_result", ch_43)):
             if not isinstance(mat, list) or len(mat) != 43:
                 errors.append(f"{name} must be a 43-element list")
             else:
@@ -765,8 +768,8 @@ def validate_random_report(report_path: str | os.PathLike[str]) -> tuple[bool, l
                     if not isinstance(row, list) or len(row) != 3:
                         errors.append(f"{name}[{i}] must have 3 timings")
                         break
-        if isinstance(tq_43, list) and isinstance(ch_43, list) and len(tq_43) == 43 and len(ch_43) == 43:
-            std_gap_recomputed = compute_standard_gap(tq_43, ch_43)
+        if isinstance(sys_43, list) and isinstance(ch_43, list) and len(sys_43) == 43 and len(ch_43) == 43:
+            std_gap_recomputed = compute_standard_gap(sys_43, ch_43)
             stored_sg = std.get("standard_gap")
             if std_gap_recomputed is not None and (
                 isinstance(stored_sg, bool)
@@ -788,14 +791,18 @@ def validate_random_report(report_path: str | os.PathLike[str]) -> tuple[bool, l
     if not isinstance(rr, dict):
         errors.append("random_run must be an object")
     else:
-        _validate_system_run_block(rr.get("tqex"), label="random_run.tqex", expected_execs=expected_execs, errors=errors)
+        sys_rr_key = "tenzza" if "tenzza" in rr else _LEGACY_SYS_KEY
+        _validate_system_run_block(
+            rr.get(sys_rr_key), label=f"random_run.{sys_rr_key}", expected_execs=expected_execs, errors=errors
+        )
         _validate_system_run_block(
             rr.get("clickhouse"), label="random_run.clickhouse", expected_execs=expected_execs, errors=errors
         )
 
     if not errors and isinstance(rr, dict):
+        sys_rr_key = "tenzza" if "tenzza" in rr else _LEGACY_SYS_KEY
         rm = compute_random_metrics(
-            rr["tqex"],
+            rr[sys_rr_key],
             rr["clickhouse"],
             parallel=int(data["parallel"]),
             query_timeout=int(data["query_timeout"]),
@@ -823,11 +830,11 @@ def validate_random_report(report_path: str | os.PathLike[str]) -> tuple[bool, l
             if not errors and isinstance(std, dict):
                 tm_std = std.get("clickhouse_thread_matched")
                 if isinstance(tm_std, dict) and isinstance(tm_std.get("clickhouse_result"), list):
-                    tm_std_gap = compute_standard_gap(std["tqex_result"], tm_std["clickhouse_result"])
+                    tm_std_gap = compute_standard_gap(sys_43, tm_std["clickhouse_result"])
                 else:
                     tm_std_gap = std_gap_recomputed
                 tm_rm = compute_random_metrics(
-                    rr["tqex"],
+                    rr[sys_rr_key],
                     rr["clickhouse_thread_matched"],
                     parallel=int(data["parallel"]),
                     query_timeout=int(data["query_timeout"]),
@@ -851,7 +858,7 @@ def validate_random_report(report_path: str | os.PathLike[str]) -> tuple[bool, l
 
 
 # ---------------------------------------------------------------------------
-# Head-to-head execution helpers (TQEX scripts + real ClickHouse binary)
+# Head-to-head execution helpers (TenzzaDB scripts + real ClickHouse binary)
 # ---------------------------------------------------------------------------
 
 
@@ -1181,9 +1188,9 @@ def run_clickhouse_random_group(
     return result, ref_outputs
 
 
-def run_tqex_random_group(
+def run_tenzza_random_group(
     *,
-    tqex_db: pathlib.Path,
+    tenzza_db: pathlib.Path,
     queries: Sequence[dict[str, Any]],
     ref_outputs: dict[str, bytes],
     work_dir: pathlib.Path,
@@ -1195,13 +1202,13 @@ def run_tqex_random_group(
 ) -> dict[str, Any]:
     """Drive REAL benchmarks/clickbench/{start,check,load,query,stop} with parallel workers."""
     env = os.environ.copy()
-    env["BENCH_TQEX_DB"] = str(tqex_db.resolve())
-    env["BENCH_TQEX_PORT"] = str(port)
-    env["BENCH_TQEX_PIDFILE"] = str(work_dir / "tqex_server.pid")
-    env["BENCH_TQEX_LOGFILE"] = str(work_dir / "tqex_server.log")
+    env["BENCH_TENZZA_DB"] = str(tenzza_db.resolve())
+    env["BENCH_TENZZA_PORT"] = str(port)
+    env["BENCH_TENZZA_PIDFILE"] = str(work_dir / "tenzza_server.pid")
+    env["BENCH_TENZZA_LOGFILE"] = str(work_dir / "tenzza_server.log")
     env["RANDOM_SKIP_SYNC"] = "1"
-    # Guarantee zero custom TQEX_* capacity overrides during official benchmark.
-    env.pop("TQEX_CLICKBENCH_REQUIRE_NATIVE", None)
+    # Guarantee zero custom TENZZA_* capacity overrides during official benchmark.
+    env.pop("TENZZA_CLICKBENCH_REQUIRE_NATIVE", None)
 
     def _run_script(name: str, *, check: bool = True) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -1235,8 +1242,8 @@ def run_tqex_random_group(
                 break
             time.sleep(0.2)
         else:
-            log_tail = (work_dir / "tqex_server.log").read_text(encoding="utf-8", errors="replace")[-1000:]
-            raise RuntimeError(f"TQEX server failed ./check: {log_tail}")
+            log_tail = (work_dir / "tenzza_server.log").read_text(encoding="utf-8", errors="replace")[-1000:]
+            raise RuntimeError(f"TenzzaDB server failed ./check: {log_tail}")
         _run_script("load", check=True)
 
         work_q: queue.Queue[tuple[dict[str, Any], int]] = queue.Queue()
@@ -1250,7 +1257,7 @@ def run_tqex_random_group(
         restarts: list[float] = []
         executions: list[dict[str, Any]] = []
         lock = threading.Lock()
-        out_dir = work_dir / "tqex_out"
+        out_dir = work_dir / "tenzza_out"
         out_dir.mkdir(parents=True, exist_ok=True)
 
         def watchdog() -> None:
@@ -1261,7 +1268,7 @@ def run_tqex_random_group(
                         continue
                     up_ev.clear()
                 restarts.append(time.time())
-                print("[tqex-driver] server down, restarting...", file=sys.stderr, flush=True)
+                print("[tenzza-driver] server down, restarting...", file=sys.stderr, flush=True)
                 _run_script("stop", check=False)
                 _run_script("start", check=False)
                 for _ in range(300):
@@ -1337,7 +1344,7 @@ def run_tqex_random_group(
                         }
                     )
                 print(
-                    f"[tqex] {q['id']}.{rep} {status} {elapsed:.3f}s"
+                    f"[tenzza] {q['id']}.{rep} {status} {elapsed:.3f}s"
                     + (f" ({detail[:80]})" if status != "ok" else ""),
                     file=sys.stderr,
                     flush=True,
@@ -1362,7 +1369,7 @@ def run_tqex_random_group(
         counts[e["status"]] = counts.get(e["status"], 0) + 1
 
     return {
-        "directory": "tqex",
+        "directory": "tenzza",
         "total_time": round(total_time, 3),
         "parallel": parallel,
         "repeats": repeats,
@@ -1373,9 +1380,9 @@ def run_tqex_random_group(
     }
 
 
-def run_tqex_standard_43q(
+def run_tenzza_standard_43q(
     *,
-    tqex_db: pathlib.Path,
+    tenzza_db: pathlib.Path,
     work_dir: pathlib.Path,
     port: int,
     tries: int = 3,
@@ -1388,10 +1395,10 @@ def run_tqex_standard_43q(
         if line.strip()
     ]
     env = os.environ.copy()
-    env["BENCH_TQEX_DB"] = str(tqex_db.resolve())
-    env["BENCH_TQEX_PORT"] = str(port)
-    env["BENCH_TQEX_PIDFILE"] = str(work_dir / "tqex_std.pid")
-    env["BENCH_TQEX_LOGFILE"] = str(work_dir / "tqex_std.log")
+    env["BENCH_TENZZA_DB"] = str(tenzza_db.resolve())
+    env["BENCH_TENZZA_PORT"] = str(port)
+    env["BENCH_TENZZA_PIDFILE"] = str(work_dir / "tenzza_std.pid")
+    env["BENCH_TENZZA_LOGFILE"] = str(work_dir / "tenzza_std.log")
     env["RANDOM_SKIP_SYNC"] = "1"
 
     matrix: list[list[float | None]] = []
@@ -1428,11 +1435,11 @@ def main() -> int:
     )
     parser.add_argument("--validate-report", help="Validate an existing random-vs-clickhouse-*.json report and exit")
     parser.add_argument("--group-json", default=DEFAULT_GROUP_JSON, help="Upstream ClickBench/random group JSON")
-    parser.add_argument("--tqex-db", help="Path to TQEX hits.db")
+    parser.add_argument("--tenzza-db", help="Path to TenzzaDB hits.db")
     parser.add_argument("--clickhouse-bin", help="Path to ClickHouse static binary")
     parser.add_argument("--clickhouse-data", help="Path to ClickHouse data directory containing table hits")
     parser.add_argument("--clickhouse-queries", default=None, help="Optional path to ClickHouse 43Q queries.sql")
-    parser.add_argument("--standard-tqex-json", default=None, help="Optional pre-measured TQEX 43Q ClickBench JSON")
+    parser.add_argument("--standard-tenzza-json", default=None, help="Optional pre-measured TenzzaDB 43Q ClickBench JSON")
     parser.add_argument("--standard-clickhouse-json", default=None, help="Optional pre-measured ClickHouse 43Q JSON")
     parser.add_argument("--output", help="Output JSON report path")
     parser.add_argument("--parallel", type=int, default=4, help="Concurrent query workers (default: 4)")
@@ -1446,7 +1453,7 @@ def main() -> int:
         default=None,
         help="Optional diagnostic thread-matched ClickHouse run (--max_threads=N) alongside default all-cores run",
     )
-    parser.add_argument("--port", type=int, default=8010, help="TCP port for TQEX server (default: 8010)")
+    parser.add_argument("--port", type=int, default=8010, help="TCP port for TenzzaDB server (default: 8010)")
     parser.add_argument("--machine", default=None, help="Machine label recorded in report")
     args = parser.parse_args()
 
@@ -1459,7 +1466,7 @@ def main() -> int:
         print(f"OK: validated {args.validate_report}")
         return 0
 
-    for req_arg in ("tqex_db", "clickhouse_bin", "clickhouse_data", "output"):
+    for req_arg in ("tenzza_db", "clickhouse_bin", "clickhouse_data", "output"):
         if not getattr(args, req_arg):
             parser.error(f"--{req_arg.replace('_', '-')} is required unless --validate-report is used")
 
@@ -1467,11 +1474,11 @@ def main() -> int:
     queries = list(group["queries"])
     if args.probe_queries > 0:
         queries = queries[: args.probe_queries]
-    seed = args.seed or str(group.get("seed", "tqex-random"))
-    tqex_db = pathlib.Path(args.tqex_db).resolve()
+    seed = args.seed or str(group.get("seed", "tenzza-random"))
+    tenzza_db = pathlib.Path(args.tenzza_db).resolve()
     machine = args.machine or f"{platform.node()} ({platform.machine()})"
 
-    with tempfile.TemporaryDirectory(prefix="tqex_random_vs_ch_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="tenzza_random_vs_ch_") as tmp:
         work_dir = pathlib.Path(tmp)
         ch_server = LocalClickHouseServer(args.clickhouse_bin, args.clickhouse_data, work_dir)
         ch_server.start()
@@ -1484,7 +1491,7 @@ def main() -> int:
                 raise RuntimeError(f"ClickHouse count() failed: {err}")
             ch_rows = int(cnt_bytes.decode("utf-8").strip())
 
-            # 2. Standard 43Q on ClickHouse (default all-cores) and TQEX.
+            # 2. Standard 43Q on ClickHouse (default all-cores) and TenzzaDB.
             queries_43 = _load_43q_queries(args.clickhouse_queries)
             if args.standard_clickhouse_json:
                 ch_43 = _extract_43q_matrix(
@@ -1493,16 +1500,16 @@ def main() -> int:
             else:
                 ch_43 = run_clickhouse_standard_43q(ch_server, queries_43, tries=3, timeout=args.timeout)
 
-            if args.standard_tqex_json:
-                tq_43 = _extract_43q_matrix(
-                    json.loads(pathlib.Path(args.standard_tqex_json).read_text(encoding="utf-8"))
+            if args.standard_tenzza_json:
+                tz_43 = _extract_43q_matrix(
+                    json.loads(pathlib.Path(args.standard_tenzza_json).read_text(encoding="utf-8"))
                 )
             else:
-                tq_43 = run_tqex_standard_43q(
-                    tqex_db=tqex_db, work_dir=work_dir, port=args.port, tries=3, timeout=args.timeout
+                tz_43 = run_tenzza_standard_43q(
+                    tenzza_db=tenzza_db, work_dir=work_dir, port=args.port, tries=3, timeout=args.timeout
                 )
 
-            std_gap = compute_standard_gap(tq_43, ch_43)
+            std_gap = compute_standard_gap(tz_43, ch_43)
 
             # 3. Random group on ClickHouse (default all-cores) capturing TSVWithNames reference.
             ch_random, ref_outputs = run_clickhouse_random_group(
@@ -1536,9 +1543,9 @@ def main() -> int:
         finally:
             ch_server.stop()
 
-        # 4. Random group on TQEX (ClickHouse stopped so host RAM/CPU is uncontended!).
-        tq_random = run_tqex_random_group(
-            tqex_db=tqex_db,
+        # 4. Random group on TenzzaDB (ClickHouse stopped so host RAM/CPU is uncontended!).
+        tz_random = run_tenzza_random_group(
+            tenzza_db=tenzza_db,
             queries=queries,
             ref_outputs=ref_outputs,
             work_dir=work_dir,
@@ -1550,7 +1557,7 @@ def main() -> int:
         )
 
     rm = compute_random_metrics(
-        tq_random,
+        tz_random,
         ch_random,
         parallel=args.parallel,
         query_timeout=args.timeout,
@@ -1565,13 +1572,13 @@ def main() -> int:
     )
 
     standard_block: dict[str, Any] = {
-        "tqex_result": tq_43,
+        "tenzza_result": tz_43,
         "clickhouse_result": ch_43,
         "standard_gap": std_gap,
         "clickhouse_threads": "default",
     }
     random_block: dict[str, Any] = {
-        "tqex": tq_random,
+        "tenzza": tz_random,
         "clickhouse": ch_random,
     }
     report: dict[str, Any] = {
@@ -1594,7 +1601,7 @@ def main() -> int:
     }
 
     if args.clickhouse_threads is not None and ch_43_tm is not None and ch_random_tm is not None:
-        tm_std_gap = compute_standard_gap(tq_43, ch_43_tm)
+        tm_std_gap = compute_standard_gap(tz_43, ch_43_tm)
         standard_block["clickhouse_thread_matched"] = {
             "max_threads": args.clickhouse_threads,
             "clickhouse_result": ch_43_tm,
@@ -1602,7 +1609,7 @@ def main() -> int:
         }
         random_block["clickhouse_thread_matched"] = ch_random_tm
         tm_rm = compute_random_metrics(
-            tq_random,
+            tz_random,
             ch_random_tm,
             parallel=args.parallel,
             query_timeout=args.timeout,

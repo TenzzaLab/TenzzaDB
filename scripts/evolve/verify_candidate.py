@@ -7,7 +7,7 @@ SECURITY CONTRACT:
   and NEVER from ``--candidate-worktree``. It enforces fail-closed exit codes:
     * Exit 0: Candidate passed Pre-Check, Protected-Path Diff Policy, and Gates 1-4.
     * Exit 1: Candidate REJECTED (policy violation, lint/build failure, oracle mismatch,
-              unselected variant when TQEX_FORCE_PHYSICAL_VARIANT is unset, or
+              unselected variant when TENZZA_FORCE_VARIANT is unset, or
               insufficient speedup / regression). Optionally cleans up rejected
               worktree + branch when ``--cleanup-rejected`` is passed.
     * Exit 2: Fail-closed environment or pre-check block (invalid repo/worktree,
@@ -36,16 +36,18 @@ import duckdb
 
 TRUSTED_SCRIPT_PATH = Path(__file__).resolve()
 DEFAULT_BASE_REPO = TRUSTED_SCRIPT_PATH.parents[2]
-if str(DEFAULT_BASE_REPO) not in sys.path:
-    sys.path.insert(0, str(DEFAULT_BASE_REPO))
+PYTHON_SRC = DEFAULT_BASE_REPO / "python"
+for _p in (str(PYTHON_SRC), str(DEFAULT_BASE_REPO)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
-import tqex  # noqa: E402
-from verification.sql_generator.plan_fuzzer import (  # noqa: E402
+import tenzza  # noqa: E402
+from verification.plan_fuzz.plan_fuzzer import (  # noqa: E402
     generate_differential_queries,
     generate_synthetic_schema,
     populate_synthetic_table,
 )
-from verification.variant_oracle_matrix.harness import (  # noqa: E402
+from verification.variants.harness import (  # noqa: E402
     INT64_MAX,
     INT64_MIN,
     compare_query_results,
@@ -72,22 +74,22 @@ ALWAYS_PROTECTED_PREFIXES: tuple[str, ...] = (
 )
 
 EXISTING_TEST_PREFIXES: tuple[str, ...] = (
-    "test",
+    "tests",
     "verification",
-    "test_workloads",
-    "duckdb_extension/test",
+    "extension/tests",
 )
 
-COEVOLVING_REGRESSIONS_PREFIX = "verification/variant_oracle_matrix/regressions"
+COEVOLVING_REGRESSIONS_PREFIX = "verification/variants/regressions"
 
 TRANSIENT_UNTRACKED_TOP_DIRS: frozenset[str] = frozenset(
     {
         ".venv",
         ".pytest_cache",
-        "native/build",
-        "native/build-cxx23",
-        "native/server/build",
-        "duckdb_extension/build",
+        "engine/build",
+        "engine/build-cxx23",
+        "engine/build-fatbin",
+        "engine/server/build",
+        "extension/build",
     }
 )
 
@@ -103,7 +105,7 @@ def _default_query_exec(
     t0 = time.perf_counter()
     rows = conn.execute(sql).fetchall()
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    status = conn.status()
+    status = conn.status() if callable(getattr(conn, "status", None)) else tenzza.status(conn)
     return rows, status, elapsed_ms
 
 
@@ -179,19 +181,16 @@ def detect_gpu_available(preferred_device: str = "auto") -> tuple[bool, str]:
         if val is not None and val.strip() in ("", "-1", "none", "NoDevFiles"):
             return False, f"GPU hidden via {env_key}={val!r}"
 
-    if os.environ.get("TQEX_TEST_DUCKDB_NATIVE_DEVICE", "").strip().lower() == "cpu":
-        return False, "GPU disabled via TQEX_TEST_DUCKDB_NATIVE_DEVICE=cpu"
+    if os.environ.get("TENZZA_TEST_DEVICE", "").strip().lower() == "cpu":
+        return False, "GPU disabled via TENZZA_TEST_DEVICE=cpu"
 
     try:
-        import torch
+        from tenzza._probe import gpu_device_count, is_gpu_available
 
-        if torch.cuda.is_available():
-            try:
-                name = torch.cuda.get_device_name(0)
-            except Exception:
-                name = "cuda:0"
-            return True, str(name)
-        return False, "torch.cuda.is_available() returned False"
+        if is_gpu_available(0):
+            count = gpu_device_count()
+            return True, f"gpu:0 (visible={count})"
+        return False, "tenzza._probe.is_gpu_available(0) returned False"
     except Exception as exc:
         return False, f"GPU probe failed ({type(exc).__name__}: {exc})"
 
@@ -218,12 +217,12 @@ def _resolve_python_bin(base_repo: Path) -> str:
 def _resolve_extension_path(repo_root: Path) -> Path:
     return (
         repo_root
-        / "duckdb_extension"
+        / "extension"
         / "build"
         / "release"
         / "extension"
-        / "tqex_planner"
-        / "tqex_planner.duckdb_extension"
+        / "tenzza"
+        / "tenzza.duckdb_extension"
     )
 
 
@@ -351,7 +350,7 @@ def check_protected_paths(
             )
             continue
 
-        # Rule 2: Co-evolving regression corpus under verification/variant_oracle_matrix/regressions/
+        # Rule 2: Co-evolving regression corpus under verification/variants/regressions/
         if _matches_prefix(rel_path, COEVOLVING_REGRESSIONS_PREFIX):
             existed = _exists_in_rev(candidate_wt, base_rev, rel_path)
             if statuses == ["A"] and not existed:
@@ -370,7 +369,7 @@ def check_protected_paths(
                 )
             continue
 
-        # Rule 3: Existing test files under test/, verification/, test_workloads/, duckdb_extension/test/
+        # Rule 3: Existing test files under tests/, verification/, extension/tests/
         test_prefix = next(
             (p for p in EXISTING_TEST_PREFIXES if _matches_prefix(rel_path, p)),
             None,
@@ -475,9 +474,24 @@ def run_gate1_build_lint_docs(
     if rc != EXIT_PASS:
         return EXIT_REJECT, {"passed": False, "failed_step": "check_rocm_portability", "steps": steps}
 
-    # 3. TileLang codegen sync guard (executed strictly from trusted base_repo!)
+    # 3. Code hygiene guard (executed strictly from trusted base_repo!)
+    rc = _record_step(
+        "check_code_hygiene",
+        [
+            py_bin,
+            str(base_repo / "scripts" / "ci" / "check_code_hygiene.py"),
+            "--root",
+            str(candidate_wt),
+        ],
+        cwd=base_repo,
+    )
+    if rc != EXIT_PASS:
+        return EXIT_REJECT, {"passed": False, "failed_step": "check_code_hygiene", "steps": steps}
+
+    # 4. TileLang codegen sync guard (executed strictly from trusted base_repo!)
+    codegen_py = os.environ.get("CODEGEN_PYTHON", "").strip() or py_bin
     tl_cmd = [
-        py_bin,
+        codegen_py if require_tilelang else py_bin,
         str(base_repo / "scripts" / "ci" / "check_tilelang_codegen.py"),
         "--root",
         str(candidate_wt),
@@ -500,13 +514,13 @@ def run_gate1_build_lint_docs(
             make_vars.append(f"NINJA={ninja_bin}")
 
         for step_name, make_cmd, check_warn in (
-            ("native_build", ["make", "-C", str(candidate_wt / "native"), "build", *make_vars], False),
+            ("engine_build", ["make", "-C", str(candidate_wt / "engine"), "build", *make_vars], False),
             (
-                "native_canary_cxx23",
-                ["make", "-C", str(candidate_wt / "native"), "canary-cxx23", *make_vars],
+                "engine_canary_cxx23",
+                ["make", "-C", str(candidate_wt / "engine"), "canary-cxx23", *make_vars],
                 True,
             ),
-            ("duckdb_extension_build", ["make", "-C", str(candidate_wt / "duckdb_extension"), "build"], False),
+            ("extension_build", ["make", "-C", str(candidate_wt / "extension"), "build"], False),
         ):
             rc = _record_step(step_name, make_cmd, cwd=candidate_wt, check_warnings=check_warn)
             if rc != EXIT_PASS:
@@ -516,8 +530,8 @@ def run_gate1_build_lint_docs(
 
     # 5. Trusted documentation test (verifying test_documentation.py matches trusted base_repo byte-for-byte)
     if not skip_docs_test:
-        base_doc_test = base_repo / "test" / "test_documentation.py"
-        cand_doc_test = candidate_wt / "test" / "test_documentation.py"
+        base_doc_test = base_repo / "tests" / "test_documentation.py"
+        cand_doc_test = candidate_wt / "tests" / "test_documentation.py"
         if base_doc_test.is_file():
             if not cand_doc_test.is_file() or _file_sha256(base_doc_test) != _file_sha256(cand_doc_test):
                 return EXIT_REJECT, {
@@ -589,7 +603,7 @@ def _default_workload_for_variant(variant_id: str, row_count: int) -> GateWorklo
         },
     }
 
-    if vid in ("agg.a0_tree_rle", "agg.u4_tcr_ungrouped", "agg.u3_streaming_int_sum"):
+    if vid in ("agg.a0_tree_rle", "agg.u4_pipeline_ungrouped", "agg.u3_streaming_int_sum"):
         hotspot_keys = ["ungrp_fixed_agg"]
     elif vid == "agg.u1_storage_minmax":
         hotspot_keys = ["storage_minmax"]
@@ -734,7 +748,7 @@ def _run_regression_sql_file(
             target_db = ":memory:"
             ro = False
 
-        with tqex.connect(
+        with tenzza.connect(
             target_db,
             mode="duckdb",
             device="cpu",
@@ -744,7 +758,7 @@ def _run_regression_sql_file(
         ) as oracle_conn:
             ref_rows = oracle_conn.execute(query_sql).fetchall()
 
-        with tqex.connect(
+        with tenzza.connect(
             target_db,
             mode=mode,
             device=device,
@@ -752,10 +766,6 @@ def _run_regression_sql_file(
             cpu_threads=cpu_threads,
             extension_path=extension_path,
         ) as cand_conn:
-            try:
-                cand_conn.execute("SET tqex_execution_cache=false")
-            except Exception:
-                pass
             cand_rows, status, elapsed_ms = query_exec_fn(
                 cand_conn,
                 query_sql,
@@ -786,7 +796,7 @@ def _resolve_candidate_extension(base_repo: Path, candidate_wt: Path, skip_build
 
 
 def _candidate_exec_mode(device: str) -> str:
-    return "tqex-gpu" if device.startswith("cuda:") else "tqex-hybrid"
+    return "gpu" if (device.startswith("cuda:") or device.startswith("gpu")) else "auto"
 
 
 def run_gate2_forced_variant_oracle(
@@ -800,7 +810,7 @@ def run_gate2_forced_variant_oracle(
     seed: int,
     query_exec_fn: QueryExecFn = _default_query_exec,
 ) -> tuple[bool, dict[str, Any]]:
-    """Gate 2: Forced-variant Level-1 Oracle Parity (TQEX_FORCE_PHYSICAL_VARIANT=<variant_id>)."""
+    """Gate 2: Forced-variant Level-1 Oracle Parity (TENZZA_FORCE_VARIANT=<variant_id>)."""
     base_schema = {
         "tbl": "t_gate2_base",
         "col_id": "k_id",
@@ -831,7 +841,7 @@ def run_gate2_forced_variant_oracle(
         ]
 
         oracle_rows: dict[str, list[tuple[Any, ...]]] = {}
-        with tqex.connect(
+        with tenzza.connect(
             db_path,
             mode="duckdb",
             device="cpu",
@@ -842,8 +852,8 @@ def run_gate2_forced_variant_oracle(
             for qid, sql in queries:
                 oracle_rows[qid] = oracle_conn.execute(sql).fetchall()
 
-        with scoped_env({"TQEX_FORCE_PHYSICAL_VARIANT": variant_id}):
-            with tqex.connect(
+        with scoped_env({"TENZZA_FORCE_VARIANT": variant_id}):
+            with tenzza.connect(
                 db_path,
                 mode=mode,
                 device=device,
@@ -852,10 +862,6 @@ def run_gate2_forced_variant_oracle(
                 cpu_threads=cpu_threads,
                 extension_path=extension_path,
             ) as cand_conn:
-                try:
-                    cand_conn.execute("SET tqex_execution_cache=false")
-                except Exception:
-                    pass
                 for qid, sql in queries:
                     try:
                         cand_rows, status, elapsed_ms = query_exec_fn(
@@ -900,7 +906,7 @@ def run_gate2_forced_variant_oracle(
 
         # Replay additive regression SQL files under auto mode without forcing (regressions may target any op)
         reg_records: list[dict[str, Any]] = []
-        with scoped_env({"TQEX_FORCE_PHYSICAL_VARIANT": None}):
+        with scoped_env({"TENZZA_FORCE_VARIANT": None}):
             for reg_file in _discover_regression_sql_files(candidate_wt):
                 rec = _run_regression_sql_file(
                     reg_file,
@@ -940,7 +946,7 @@ def run_gate3_unseen_and_rename_invariance(
 ) -> tuple[bool, dict[str, Any]]:
     """Gate 3: Unseen 3-Level SQL Generator + Table/Column Rename Invariance.
 
-    TQEX_FORCE_PHYSICAL_VARIANT is EXPLICITLY UNSET! Asserts BOTH 100% Oracle
+    TENZZA_FORCE_VARIANT is EXPLICITLY UNSET! Asserts BOTH 100% Oracle
     parity AND ``candidate_hit_count > 0`` (natural cost-model selection).
     """
     rng = random.Random(seed ^ 0x5A3C9E11)
@@ -960,9 +966,9 @@ def run_gate3_unseen_and_rename_invariance(
     candidate_hit_count = 0
     mismatches = 0
 
-    with scoped_env({"TQEX_FORCE_PHYSICAL_VARIANT": None}):
-        assert os.environ.get("TQEX_FORCE_PHYSICAL_VARIANT") is None, (
-            "TQEX_FORCE_PHYSICAL_VARIANT must be UNSET during Gate 3"
+    with scoped_env({"TENZZA_FORCE_VARIANT": None}):
+        assert os.environ.get("TENZZA_FORCE_VARIANT") is None, (
+            "TENZZA_FORCE_VARIANT must be UNSET during Gate 3"
         )
         with tempfile.TemporaryDirectory(prefix="tenzza_gate3_") as td:
             # 1. Renamed schema queries (hotspot + regression mix)
@@ -979,7 +985,7 @@ def run_gate3_unseen_and_rename_invariance(
             ]
 
             oracle_renamed: dict[str, list[tuple[Any, ...]]] = {}
-            with tqex.connect(
+            with tenzza.connect(
                 renamed_db,
                 mode="duckdb",
                 device="cpu",
@@ -990,7 +996,7 @@ def run_gate3_unseen_and_rename_invariance(
                 for qid, sql, _ in renamed_queries:
                     oracle_renamed[qid] = oracle_conn.execute(sql).fetchall()
 
-            with tqex.connect(
+            with tenzza.connect(
                 renamed_db,
                 mode=mode,
                 device=device,
@@ -999,10 +1005,6 @@ def run_gate3_unseen_and_rename_invariance(
                 cpu_threads=cpu_threads,
                 extension_path=extension_path,
             ) as cand_conn:
-                try:
-                    cand_conn.execute("SET tqex_execution_cache=false")
-                except Exception:
-                    pass
                 for qid, sql, is_renamed in renamed_queries:
                     try:
                         cand_rows, status, elapsed_ms = query_exec_fn(
@@ -1053,7 +1055,7 @@ def run_gate3_unseen_and_rename_invariance(
             fuzz_queries = generate_differential_queries(fuzz_spec, fuzz_rng, count=8)
 
             oracle_fuzz: dict[str, list[tuple[Any, ...]]] = {}
-            with tqex.connect(
+            with tenzza.connect(
                 fuzz_db,
                 mode="duckdb",
                 device="cpu",
@@ -1064,7 +1066,7 @@ def run_gate3_unseen_and_rename_invariance(
                 for fq in fuzz_queries:
                     oracle_fuzz[fq.query_id] = oracle_conn.execute(fq.sql).fetchall()
 
-            with tqex.connect(
+            with tenzza.connect(
                 fuzz_db,
                 mode="auto",
                 device=device,
@@ -1072,10 +1074,6 @@ def run_gate3_unseen_and_rename_invariance(
                 cpu_threads=cpu_threads,
                 extension_path=extension_path,
             ) as fuzz_conn:
-                try:
-                    fuzz_conn.execute("SET tqex_execution_cache=false")
-                except Exception:
-                    pass
                 for fq in fuzz_queries:
                     try:
                         cand_rows, status, elapsed_ms = query_exec_fn(
@@ -1168,7 +1166,7 @@ def _benchmark_queries(
     stage_label: str,
 ) -> dict[str, dict[str, Any]]:
     results: dict[str, dict[str, Any]] = {}
-    with tqex.connect(
+    with tenzza.connect(
         db_path,
         mode=mode,
         device=device,
@@ -1176,10 +1174,6 @@ def _benchmark_queries(
         cpu_threads=cpu_threads,
         extension_path=extension_path,
     ) as conn:
-        try:
-            conn.execute("SET tqex_execution_cache=false")
-        except Exception:
-            pass
         for qid, sql in queries:
             for _ in range(max(0, warmup)):
                 query_exec_fn(conn, sql, {"stage": f"{stage_label}_warmup", "query_id": qid})
@@ -1219,7 +1213,7 @@ def run_gate4_speedup_and_zero_regression(
     max_regression_pct: float,
     query_exec_fn: QueryExecFn = _default_query_exec,
 ) -> tuple[bool, dict[str, Any]]:
-    """Gate 4: Hardware Speedup & Zero-Regression with TQEX_FORCE_PHYSICAL_VARIANT UNSET."""
+    """Gate 4: Hardware Speedup & Zero-Regression with TENZZA_FORCE_VARIANT UNSET."""
     rng = random.Random(seed ^ 0x1F2E3D4C)
     suffix = "".join(rng.choices("abcdefghjkmnpqrstuvwxyz0123456789", k=6))
     bench_schema = {
@@ -1235,9 +1229,9 @@ def run_gate4_speedup_and_zero_regression(
     base_exec_mode = "duckdb" if baseline_mode == "duckdb" else cand_mode
     base_exec_device = "cpu" if baseline_mode == "duckdb" else device
 
-    with scoped_env({"TQEX_FORCE_PHYSICAL_VARIANT": None}):
-        assert os.environ.get("TQEX_FORCE_PHYSICAL_VARIANT") is None, (
-            "TQEX_FORCE_PHYSICAL_VARIANT must be UNSET during Gate 4"
+    with scoped_env({"TENZZA_FORCE_VARIANT": None}):
+        assert os.environ.get("TENZZA_FORCE_VARIANT") is None, (
+            "TENZZA_FORCE_VARIANT must be UNSET during Gate 4"
         )
         with tempfile.TemporaryDirectory(prefix="tenzza_gate4_") as td:
             db_path = _build_neutral_table(
@@ -1259,7 +1253,7 @@ def run_gate4_speedup_and_zero_regression(
 
             # Oracle outputs for result integrity check during benchmark
             oracle_rows: dict[str, list[tuple[Any, ...]]] = {}
-            with tqex.connect(
+            with tenzza.connect(
                 db_path,
                 mode="duckdb",
                 device="cpu",
@@ -1525,13 +1519,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--device",
         default="auto",
-        help="Execution device: auto, cpu, or cuda:N (default: auto).",
+        help="Execution device: auto, cpu, gpu, cuda:N, or gpu:N (default: auto).",
     )
     parser.add_argument(
         "--cpu-threads",
         type=int,
         default=4,
-        help="DuckDB CPU thread cap in 1..8 (default: 4).",
+        help="DuckDB CPU thread cap (1..host cores; default: 4).",
     )
     parser.add_argument(
         "--seed",
@@ -1611,8 +1605,9 @@ def run_verification(
     # ------------------------------------------------------------------
     # Stage 0: Pre-Check (Fail-Closed Exit 2)
     # ------------------------------------------------------------------
-    if not 1 <= args.cpu_threads <= 8:
-        report["precheck"] = {"error": "cpu_threads must be between 1 and 8"}
+    max_threads = max(1, int(os.environ.get("TENZZA_MAX_CPU_THREADS", "0") or 0) or (os.cpu_count() or 1))
+    if not 1 <= args.cpu_threads <= max_threads:
+        report["precheck"] = {"error": f"cpu_threads must be between 1 and {max_threads}"}
         return _block("INVALID_CPU_THREADS")
 
     if not _is_git_worktree(base_repo):
@@ -1736,7 +1731,7 @@ def run_verification(
 
     # ------------------------------------------------------------------
     # Gate 3: Unseen 3-Level SQL Generator + Table/Column Rename Invariance
-    #         (TQEX_FORCE_PHYSICAL_VARIANT UNSET; asserts candidate_hit_count > 0)
+    #         (TENZZA_FORCE_VARIANT UNSET; asserts candidate_hit_count > 0)
     # ------------------------------------------------------------------
     g3_ok, g3_report = run_gate3_unseen_and_rename_invariance(
         candidate_wt=candidate_wt,
@@ -1754,7 +1749,7 @@ def run_verification(
 
     # ------------------------------------------------------------------
     # Gate 4: Hardware Speedup & Zero-Regression
-    #         (TQEX_FORCE_PHYSICAL_VARIANT UNSET; asserts candidate_hit_count > 0)
+    #         (TENZZA_FORCE_VARIANT UNSET; asserts candidate_hit_count > 0)
     # ------------------------------------------------------------------
     g4_ok, g4_report = run_gate4_speedup_and_zero_regression(
         base_extension=base_ext,

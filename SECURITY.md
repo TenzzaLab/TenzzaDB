@@ -1,13 +1,13 @@
 # Security
 
-TQEX is a research project with a small native surface area, but the DuckDB extension and the native shared library still deserve careful reporting.
+TenzzaDB is a research project with a small native surface area, but the DuckDB extension and the native shared library still deserve careful reporting.
 
 ## What to report
 
 - crashes in the DuckDB extension
 - memory corruption or undefined behavior in the native backend
 - plan-shape bugs that could silently return wrong results
-- whole-query mode violations that execute an undeclared DuckDB/TQEX mix
+- whole-query mode violations that execute an undeclared DuckDB/TenzzaDB mix
 - issues that expose credentials, local files, or generated benchmark data
 
 ## How to report
@@ -18,9 +18,9 @@ Include:
 
 - the exact command you ran
 - the relevant dataset or query id
-- the DuckDB and PyTorch versions you used
-- whether the problem reproduces with `tqex_required=true`
-- `tqex_execution_mode`, `tqex_required`, and the observer-safe status snapshot
+- the DuckDB and CUDA/ROCm versions you used
+- whether the problem reproduces with `tenzza_required=true`
+- `tenzza_execution_mode`, `tenzza_required`, and the observer-safe status snapshot
 
 ## Safe defaults
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Python stdlib ThreadingHTTPServer wrapper for ClickBench TQEX runs.
+"""Python stdlib ThreadingHTTPServer wrapper for ClickBench TenzzaDB runs.
 
 Conforms strictly to ClickHouse/ClickBench/lib/benchmark-common.sh and
 ClickBench/random/ participation contracts:
 - Zero third-party web server dependencies (stdlib http.server only).
-- Zero custom TQEX_* capacity tuning env vars (true "tuned": "no").
+- Zero custom TENZZA_* capacity tuning env vars (true "tuned": "no").
 - Two-state GET /health readiness: returns HTTP 200 immediately for :memory:
   or before hits.db exists as a non-empty regular file; when a non-empty
   durable DB file exists on disk, eagerly opens DuckDB read-only catalog,
@@ -36,33 +36,40 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 
-def _bootstrap_tqex_import() -> None:
+def _bootstrap_tenzza_import() -> None:
     here = pathlib.Path(__file__).resolve()
     candidates: list[pathlib.Path] = []
-    configured_root = os.environ.get("TENZZA_PROJECT_ROOT") or os.environ.get("TQEX_PROJECT_ROOT")
+    configured_root = os.environ.get("TENZZA_PROJECT_ROOT")
     if configured_root:
         candidates.append(pathlib.Path(configured_root).expanduser())
     if len(here.parents) >= 3:
         candidates.append(here.parents[2])
     candidates.append(here.parent / "tenzzadb_repo")
-    candidates.append(here.parent / "tqex_repo")
     for root in candidates:
-        if (root / "tqex" / "__init__.py").is_file():
-            root_str = str(root)
-            if root_str not in sys.path:
-                sys.path.insert(0, root_str)
+        py_src = root / "python"
+        if (py_src / "tenzza" / "__init__.py").is_file():
+            for entry in (str(py_src), str(root)):
+                if entry not in sys.path:
+                    sys.path.insert(0, entry)
             break
 
 
-_bootstrap_tqex_import()
-import tqex  # noqa: E402
+_bootstrap_tenzza_import()
+import tenzza  # noqa: E402
 
 
 MEMORY_LIMIT_RE = re.compile(r"^[1-9]\d*(?:KB|MB|GB|TB)$")
 
 
-def detect_cuda_available() -> bool:
-    """Detect whether at least one CUDA or AMD ROCm HIP GPU is available without importing PyTorch."""
+def detect_gpu_available() -> bool:
+    """Detect whether at least one CUDA or AMD ROCm HIP GPU is available without heavy ML runtimes."""
+    try:
+        from tenzza._probe import is_gpu_available
+
+        if is_gpu_available(0):
+            return True
+    except Exception:
+        pass
     for lib_name in ("libcuda.so.1", "libcuda.so"):
         try:
             lib = ctypes.CDLL(lib_name)
@@ -93,7 +100,7 @@ def detect_cuda_available() -> bool:
 
 def compute_default_memory_limit() -> str:
     """Return integer ~75% of host physical RAM (min 6GB) formatted as '<N>GB'."""
-    override = os.environ.get("BENCH_TQEX_MEMORY_LIMIT", "").strip().upper()
+    override = os.environ.get("BENCH_TENZZA_MEMORY_LIMIT", "").strip().upper()
     if override and MEMORY_LIMIT_RE.fullmatch(override):
         return override
 
@@ -120,44 +127,54 @@ def compute_default_memory_limit() -> str:
     return f"{gb}GB"
 
 
-_WARMED_FAST_GPU_LIBS: dict[str, ctypes.CDLL] = {}
+_WARMED_ENGINE_LIBS: dict[str, ctypes.CDLL] = {}
 
 
-def _find_fast_gpu_library() -> pathlib.Path | None:
-    """Resolve libtqex_rocm_fast.so using the same search order as the DuckDB extension."""
+def _engine_lib_filename() -> str:
+    if sys.platform == "darwin":
+        return "libtenzza_engine.dylib"
+    if os.name == "nt":
+        return "tenzza_engine.dll"
+    return "libtenzza_engine.so"
+
+
+def _find_engine_library() -> pathlib.Path | None:
+    """Resolve libtenzza_engine.{so,dylib} using the same search order as the DuckDB extension."""
+    try:
+        from tenzza._probe import find_engine_library
+
+        found = find_engine_library()
+        if found is not None and found.is_file():
+            return found
+    except Exception:
+        pass
+
+    lib_name = _engine_lib_filename()
     candidates: list[pathlib.Path] = []
-    override = os.environ.get("TQEX_LIBTORCH_LIBRARY", "").strip()
+    override = os.environ.get("TENZZA_ENGINE_LIBRARY", "").strip()
     if override:
-        ov_path = pathlib.Path(override).expanduser()
-        if ov_path.name == "libtqex_libtorch.so":
-            candidates.append(ov_path.with_name("libtqex_rocm_fast.so"))
-        elif ov_path.name == "libtqex_rocm_fast.so":
-            candidates.append(ov_path)
+        candidates.append(pathlib.Path(override).expanduser())
 
-    ext_env = os.environ.get("TQEX_DUCKDB_EXTENSION", "").strip()
+    ext_env = os.environ.get("TENZZA_EXTENSION_PATH", "").strip()
     if ext_env:
         ext_dir = pathlib.Path(ext_env).expanduser().resolve().parent
-        candidates.append(ext_dir / "libtqex_rocm_fast.so")
+        candidates.append(ext_dir / lib_name)
         if len(ext_dir.parents) >= 5:
-            candidates.append(ext_dir.parents[4] / "native" / "build" / "libtqex_rocm_fast.so")
+            candidates.append(ext_dir.parents[4] / "engine" / "build" / lib_name)
         if len(ext_dir.parents) >= 3:
-            candidates.append(ext_dir.parents[2] / "native" / "build" / "libtqex_rocm_fast.so")
+            candidates.append(ext_dir.parents[2] / "engine" / "build" / lib_name)
 
     here = pathlib.Path(__file__).resolve()
     roots: list[pathlib.Path] = []
-    configured_root = (
-        os.environ.get("TENZZA_PROJECT_ROOT", "").strip()
-        or os.environ.get("TQEX_PROJECT_ROOT", "").strip()
-    )
+    configured_root = os.environ.get("TENZZA_PROJECT_ROOT", "").strip()
     if configured_root:
         roots.append(pathlib.Path(configured_root).expanduser())
     if len(here.parents) >= 3:
         roots.append(here.parents[2])
     roots.append(here.parent / "tenzzadb_repo")
-    roots.append(here.parent / "tqex_repo")
     roots.append(pathlib.Path.cwd())
     for root in roots:
-        candidates.append(root / "native" / "build" / "libtqex_rocm_fast.so")
+        candidates.append(root / "engine" / "build" / lib_name)
 
     for cand in candidates:
         try:
@@ -169,44 +186,41 @@ def _find_fast_gpu_library() -> pathlib.Path | None:
     return None
 
 
-def _warm_fast_gpu_runtime(device: str) -> ctypes.CDLL | None:
-    """Pre-warm CUDA/HIP runtime and libtqex_rocm_fast.so pinned ring pool without opening any DB.
-
-    Never loads libtqex_libtorch.so (keeps runtime_mode == FAST_ONLY).
-    """
+def _warm_engine_runtime(device: str) -> ctypes.CDLL | None:
+    """Pre-warm CUDA/HIP runtime and libtenzza_engine pinned ring pool without opening any DB."""
     dev_idx: int | None = None
-    if device.startswith("cuda:"):
+    if device.startswith(("cuda:", "gpu:")):
         try:
             dev_idx = int(device.split(":", 1)[1])
         except ValueError:
             return None
-    elif device == "auto":
-        if detect_cuda_available():
+    elif device in ("auto", "gpu"):
+        if detect_gpu_available():
             dev_idx = 0
     if dev_idx is None or dev_idx < 0:
         return None
 
-    lib_path = _find_fast_gpu_library()
+    lib_path = _find_engine_library()
     if lib_path is None:
         return None
     key = str(lib_path)
     try:
-        lib = _WARMED_FAST_GPU_LIBS.get(key)
+        lib = _WARMED_ENGINE_LIBS.get(key)
         if lib is None:
             lib = ctypes.CDLL(key)
-            _WARMED_FAST_GPU_LIBS[key] = lib
-        probe = getattr(lib, "tqex_rocm_fast_device_available", None)
+            _WARMED_ENGINE_LIBS[key] = lib
+        probe = getattr(lib, "tenzza_device_available", None)
         if probe is not None:
             probe.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_size_t]
             probe.restype = ctypes.c_int
             err_buf = ctypes.create_string_buffer(256)
             probe(dev_idx, err_buf, len(err_buf))
-        get_store = getattr(lib, "tqex_gpu_column_store_v1", None)
+        get_store = getattr(lib, "tenzza_storage_column_store_api", None)
         if get_store is not None:
             get_store.argtypes = []
             get_store.restype = ctypes.c_void_p
             get_store()
-        warmup_rt = getattr(lib, "tqex_gpu_store_warmup_runtime_v1", None)
+        warmup_rt = getattr(lib, "tenzza_warmup_runtime", None)
         if warmup_rt is not None:
             warmup_rt.argtypes = []
             warmup_rt.restype = ctypes.c_int
@@ -217,12 +231,27 @@ def _warm_fast_gpu_runtime(device: str) -> ctypes.CDLL | None:
 
 
 def detect_runtime_mode() -> str:
-    """Inspect /proc/self/maps to report whether libtqex_libtorch.so was loaded."""
+    """Report active native runtime mode (pure native C++ engine)."""
     try:
         maps = pathlib.Path("/proc/self/maps").read_text(encoding="utf-8", errors="ignore")
     except OSError:
-        return "FAST_ONLY"
-    return "LIBTORCH" if "libtqex_libtorch.so" in maps else "FAST_ONLY"
+        return "NATIVE_ONLY"
+    return "NATIVE_ONLY" if "libtenzza_engine" in maps else "CPU_ONLY"
+
+
+def _resolve_cpu_threads() -> int:
+    raw = (
+        os.environ.get("BENCH_TENZZA_THREADS", "").strip()
+        or os.environ.get("TENZZA_MAX_CPU_THREADS", "").strip()
+    )
+    if raw:
+        try:
+            parsed = int(raw)
+            if parsed >= 1:
+                return parsed
+        except ValueError:
+            pass
+    return max(1, os.cpu_count() or 1)
 
 
 def _escape_tsv_text(text: str) -> str:
@@ -285,8 +314,8 @@ def serialize_json_cell(value: Any) -> Any:
     return str(value)
 
 
-class TqexServerState:
-    """Manages lazy read-only TQEX DB open and a thread-safe reusable cursor pool."""
+class TenzzaServerState:
+    """Manages lazy read-only TenzzaDB open and a thread-safe reusable cursor pool."""
 
     def __init__(
         self,
@@ -303,7 +332,7 @@ class TqexServerState:
         self._is_memory = raw_db_path == ":memory:"
         self.db_path: str | pathlib.Path = ":memory:" if self._is_memory else pathlib.Path(raw_db_path)
         self._explicit_device = bool(device)
-        self.device = device.strip().lower() if device else ("cuda:0" if detect_cuda_available() else "cpu")
+        self.device = device.strip().lower() if device else ("gpu:0" if detect_gpu_available() else "cpu")
         self.mode = mode.strip().lower()
         self.require_native = bool(require_native)
         self.memory_limit = memory_limit or compute_default_memory_limit()
@@ -313,25 +342,25 @@ class TqexServerState:
             self.temp_directory = None
         else:
             assert isinstance(self.db_path, pathlib.Path)
-            self.temp_directory = self.db_path.resolve().parent / ".tqex-tmp"
+            self.temp_directory = self.db_path.resolve().parent / ".tenzza-tmp"
         self.trace_status = bool(trace_status)
 
         self._init_lock = threading.Lock()
         self._cursor_create_lock = threading.Lock()
-        self._conn: tqex.TqexConnection | None = None
+        self._conn: Any = None
         self._primary_cursor: Any = None
         self._cursor_pool: queue.LifoQueue[Any] = queue.LifoQueue()
         self._extra_cursors: set[Any] = set()
         self._closed = False
-        self._fast_gpu_lib: ctypes.CDLL | None = None
+        self._engine_lib: ctypes.CDLL | None = None
         if self.mode != "duckdb" and self.device != "cpu":
-            self._fast_gpu_lib = _warm_fast_gpu_runtime(self.device)
+            self._engine_lib = _warm_engine_runtime(self.device)
 
     def _configure_cursor(self, cursor: Any) -> None:
-        cursor.execute(f"SET tqex_execution_mode='{self.mode}'")
-        cursor.execute(f"SET tqex_device='{self.device}'")
-        cursor.execute(f"SET tqex_required={'true' if self.require_native else 'false'}")
-        cursor.execute("SET tqex_expression_fusion='auto'")
+        cursor.execute(f"SET tenzza_execution_mode='{self.mode}'")
+        cursor.execute(f"SET tenzza_device='{self.device}'")
+        cursor.execute(f"SET tenzza_required={'true' if self.require_native else 'false'}")
+        cursor.execute("SET tenzza_expression_fusion='auto'")
 
     def _has_nonempty_db_file(self) -> bool:
         if self._is_memory or not isinstance(self.db_path, pathlib.Path):
@@ -341,22 +370,23 @@ class TqexServerState:
         except OSError:
             return False
 
-    def _open_with_device(self, chosen_device: str, *, read_only: bool) -> tqex.TqexConnection:
-        conn = tqex.connect(
+    def _open_with_device(self, chosen_device: str, *, read_only: bool) -> Any:
+        conn = tenzza.connect(
             self.db_path,
             mode=self.mode,
             device=chosen_device,
             read_only=read_only,
             require_native=self.require_native,
-            cpu_threads=8,
+            cpu_threads=_resolve_cpu_threads(),
             memory_limit=self.memory_limit,
             temp_directory=self.temp_directory,
         )
+        raw_conn = getattr(conn, "_connection", conn)
         try:
-            conn._connection.execute("SELECT 1").fetchall()
+            raw_conn.execute("SELECT 1").fetchall()
             if self.mode != "duckdb" and chosen_device != "cpu":
                 try:
-                    conn._connection.execute("SELECT tqex_warmup_runtime()").fetchall()
+                    raw_conn.execute("SELECT tenzza_warmup()").fetchall()
                 except Exception:
                     pass
         except Exception:
@@ -374,7 +404,7 @@ class TqexServerState:
             if self._conn is not None:
                 return
             if self._closed:
-                raise RuntimeError("TQEX server is shutting down")
+                raise RuntimeError("TenzzaDB server is shutting down")
             if not self._is_memory:
                 assert isinstance(self.db_path, pathlib.Path)
                 if not self.db_path.is_file():
@@ -391,7 +421,7 @@ class TqexServerState:
                 conn = self._open_with_device(chosen_device, read_only=read_only)
 
             self.device = chosen_device
-            self._primary_cursor = conn._connection
+            self._primary_cursor = getattr(conn, "_connection", conn)
             self._cursor_pool.put(self._primary_cursor)
             self._conn = conn
 
@@ -471,7 +501,7 @@ class TqexServerState:
                 payload["columns"] = [str(item[0]) for item in description]
                 payload["rows"] = [[serialize_json_cell(cell) for cell in row] for row in raw_rows]
             if self.trace_status:
-                srow = cur.execute("SELECT * FROM tqex_hook_status()").fetchone()
+                srow = cur.execute("SELECT * FROM tenzza_status()").fetchone()
                 scols = [str(item[0]) for item in (cur.description or ())]
                 status_map = dict(zip(scols, srow)) if srow is not None else {}
                 payload["status"] = {k: serialize_json_cell(v) for k, v in status_map.items()}
@@ -561,14 +591,14 @@ class ClickBenchHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, server_address: tuple[str, int], state: TqexServerState) -> None:
+    def __init__(self, server_address: tuple[str, int], state: TenzzaServerState) -> None:
         self.state = state
         super().__init__(server_address, ClickBenchRequestHandler)
 
 
 class ClickBenchRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    _log_http = os.environ.get("BENCH_TQEX_HTTP_LOG", "0").strip() == "1"
+    _log_http = os.environ.get("BENCH_TENZZA_HTTP_LOG", "0").strip() == "1"
 
     def log_message(self, format: str, *args: Any) -> None:
         if self._log_http:
@@ -589,7 +619,7 @@ class ClickBenchRequestHandler(BaseHTTPRequestHandler):
         body = text.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "text/tab-separated-values; charset=utf-8")
-        self.send_header("X-TQEX-Elapsed", f"{elapsed:.6f}")
+        self.send_header("X-Tenzza-Elapsed", f"{elapsed:.6f}")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
@@ -617,7 +647,7 @@ class ClickBenchRequestHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         path = self.path.split("?", 1)[0]
-        state: TqexServerState = self.server.state  # type: ignore[attr-defined]
+        state: TenzzaServerState = self.server.state  # type: ignore[attr-defined]
         if path == "/health":
             try:
                 state.ensure_ready_for_health()
@@ -636,7 +666,7 @@ class ClickBenchRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
-        state: TqexServerState = self.server.state  # type: ignore[attr-defined]
+        state: TenzzaServerState = self.server.state  # type: ignore[attr-defined]
         if path == "/load":
             try:
                 _ = self._read_body()
@@ -668,16 +698,16 @@ class ClickBenchRequestHandler(BaseHTTPRequestHandler):
 
 
 def create_server() -> ClickBenchHTTPServer:
-    host = os.environ.get("BENCH_TQEX_HOST", "127.0.0.1")
-    port = int(os.environ.get("BENCH_TQEX_PORT", "8000"))
-    db_path = os.environ.get("BENCH_TQEX_DB", "hits.db")
-    device = os.environ.get("BENCH_TQEX_DEVICE") or None
-    mode = os.environ.get("BENCH_TQEX_MODE", "auto")
-    require_native = os.environ.get("TQEX_CLICKBENCH_REQUIRE_NATIVE", "0").strip() == "1"
-    trace_status = os.environ.get("TQEX_CLICKBENCH_TRACE_STATUS", "0").strip() == "1"
-    temp_dir = os.environ.get("BENCH_TQEX_TEMP_DIR") or None
+    host = os.environ.get("BENCH_TENZZA_HOST", "127.0.0.1")
+    port = int(os.environ.get("BENCH_TENZZA_PORT", "8000"))
+    db_path = os.environ.get("BENCH_TENZZA_DB", "hits.db")
+    device = os.environ.get("BENCH_TENZZA_DEVICE") or None
+    mode = os.environ.get("BENCH_TENZZA_MODE", "auto")
+    require_native = os.environ.get("TENZZA_CLICKBENCH_REQUIRE_NATIVE", "0").strip() == "1"
+    trace_status = os.environ.get("TENZZA_CLICKBENCH_TRACE_STATUS", "0").strip() == "1"
+    temp_dir = os.environ.get("BENCH_TENZZA_TEMP_DIR") or None
 
-    state = TqexServerState(
+    state = TenzzaServerState(
         db_path=db_path,
         device=device,
         mode=mode,

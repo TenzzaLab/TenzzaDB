@@ -1,8 +1,8 @@
 #!/bin/bash
-# Cleanly stop the TQEX ClickBench HTTP server.
+# Cleanly stop the TenzzaDB ClickBench HTTP server.
 set -euo pipefail
 
-PIDFILE="${BENCH_TQEX_PIDFILE:-server.pid}"
+PIDFILE="${BENCH_TENZZA_PIDFILE:-server.pid}"
 
 if [ -f "${PIDFILE}" ]; then
     pid="$(cat "${PIDFILE}" 2>/dev/null || true)"

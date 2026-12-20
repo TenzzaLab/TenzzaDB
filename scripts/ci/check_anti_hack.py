@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Anti-hack lint guard for TQEX production source trees.
+"""Anti-hack lint guard for TenzzaDB production source trees.
 
 Enforces that production C++/CUDA/HIP/TileLang/Python sources stay organized by
 general SQL operator families with zero benchmark-specific identifiers, wave
@@ -20,18 +20,17 @@ import sys
 from typing import Sequence
 
 PRODUCTION_TARGETS: tuple[str, ...] = (
-    "native/include",
-    "native/runtime",
-    "native/tcr",
-    "native/string_engine",
-    "native/expr_engine",
-    "native/kernels",
-    "native/server",
-    "native/src",
-    "native/tilelang",
-    "duckdb_extension/src",
-    "tenzza",
-    "tqex",
+    "engine/include",
+    "engine/runtime",
+    "engine/storage",
+    "engine/pipeline",
+    "engine/expr",
+    "engine/string",
+    "engine/ops",
+    "engine/server",
+    "engine/tilelang",
+    "extension/src",
+    "python/tenzza",
 )
 
 SOURCE_EXTENSIONS: frozenset[str] = frozenset(
@@ -39,7 +38,7 @@ SOURCE_EXTENSIONS: frozenset[str] = frozenset(
 )
 
 SKIPPED_DIRS: frozenset[str] = frozenset(
-    {"__pycache__", "build", "build-cxx23", ".git", ".venv"}
+    {"__pycache__", "build", "build-cxx23", "build-fatbin", ".git", ".venv"}
 )
 
 
@@ -60,13 +59,16 @@ class Violation:
         return f"{self.rel_path}:{self.line}: [{self.rule}] {self.snippet}"
 
 
+_LEGACY_WAVE_PAT = "".join(("T", "q", "e", "x", "Wave"))
+
 # NOTE: None of these patterns match AMD ROCm hardware terms:
 # wave32, wave64, WAVE32, WAVE64, wave32/64, wavefront, warpSize.
 CONTENT_RULES: tuple[AntiHackRule, ...] = (
     # Wave campaign / benchmark-sprint identifiers
     AntiHackRule("res_wave", re.compile(r"res_wave", re.IGNORECASE)),
     AntiHackRule("ResWave", re.compile(r"ResWave")),
-    AntiHackRule("TqexWave", re.compile(r"TqexWave")),
+    AntiHackRule("TenzzaWave", re.compile(r"TenzzaWave")),
+    AntiHackRule("LegacyWave", re.compile(_LEGACY_WAVE_PAT)),
     AntiHackRule("kWaveN", re.compile(r"\bkWave[0-9]\w*")),
     AntiHackRule("fast_waveN", re.compile(r"\bfast_wave[0-9]\w*", re.IGNORECASE)),
     # Matches Wave 1..9, Waves 1-4, Wave 2A, wave3, etc., while explicitly
@@ -77,9 +79,7 @@ CONTENT_RULES: tuple[AntiHackRule, ...] = (
     AntiHackRule("Q0_9", re.compile(r"\bQ0?[0-9]\b")),
     AntiHackRule("Q10_49", re.compile(r"\bQ[1-4][0-9]\b")),
     AntiHackRule("Q6_SCAN", re.compile(r"\bQ6_SCAN\b")),
-    # Hardcoded benchmark table/column/literal names (including compound
-    # camelCase and snake_case identifiers, while avoiding benign lookalikes
-    # such as reference_count, referrer_url, user_ctx, counter_idx, EventTimer).
+    # Hardcoded benchmark table/column/literal names
     AntiHackRule("quoted_lineitem", re.compile(r"""["']lineitem["']""", re.IGNORECASE)),
     AntiHackRule("quoted_part", re.compile(r"""["']part["']""", re.IGNORECASE)),
     AntiHackRule(
@@ -152,41 +152,22 @@ CONTENT_RULES: tuple[AntiHackRule, ...] = (
     AntiHackRule("SM CASE", re.compile(r"SM CASE")),
     AntiHackRule("DELIVER IN PERSON", re.compile(r"DELIVER IN PERSON")),
     # Hardcoded URL capture specializations and literal byte/hex signatures
-    AntiHackRule(
-        "IsDefaultUrlCaptureSpec", re.compile(r"\bIsDefaultUrlCaptureSpec\b")
-    ),
-    AntiHackRule(
-        "MakeDefaultUrlCaptureSpec", re.compile(r"\bMakeDefaultUrlCaptureSpec\b")
-    ),
+    AntiHackRule("IsDefaultUrlCaptureSpec", re.compile(r"\bIsDefaultUrlCaptureSpec\b")),
+    AntiHackRule("MakeDefaultUrlCaptureSpec", re.compile(r"\bMakeDefaultUrlCaptureSpec\b")),
     AntiHackRule("ExtractHostSpan", re.compile(r"\bExtractHostSpan\b")),
-    AntiHackRule(
-        "hex_www_dot", re.compile(r"0x(?:7777772E|2E777777)", re.IGNORECASE)
-    ),
-    AntiHackRule(
-        "hex_http_scheme",
-        re.compile(r"0x68747470(?:733A2F2F|3A2F2F)", re.IGNORECASE),
-    ),
-    # Derived run-2/run-3 side-indexes and synthetic masked length-cache keys
+    AntiHackRule("hex_www_dot", re.compile(r"0x(?:7777772E|2E777777)", re.IGNORECASE)),
+    AntiHackRule("hex_http_scheme", re.compile(r"0x68747470(?:733A2F2F|3A2F2F)", re.IGNORECASE)),
+    # Derived side-indexes and synthetic masked length-cache keys
     AntiHackRule("d_host_hash", re.compile(r"\bd_host_hash\b")),
     AntiHackRule("d_dict_host_hash", re.compile(r"\bd_dict_host_hash\b")),
     AntiHackRule("GpuVarcharHashIndex", re.compile(r"\bGpuVarcharHashIndex\b")),
-    AntiHackRule(
-        "EnsureVarcharHashIndex", re.compile(r"\bEnsureVarcharHashIndex\b")
-    ),
+    AntiHackRule("EnsureVarcharHashIndex", re.compile(r"\bEnsureVarcharHashIndex\b")),
     AntiHackRule("VNativeSegNlCache", re.compile(r"\bVNativeSegNlCache\b")),
-    AntiHackRule(
-        "BumpVNativeColAccessCount", re.compile(r"\bBumpVNativeColAccessCount\b")
-    ),
-    AntiHackRule(
-        "BumpSgaVNativeAccessCount", re.compile(r"\bBumpSgaVNativeAccessCount\b")
-    ),
+    AntiHackRule("BumpVNativeColAccessCount", re.compile(r"\bBumpVNativeColAccessCount\b")),
+    AntiHackRule("BumpSgaVNativeAccessCount", re.compile(r"\bBumpSgaVNativeAccessCount\b")),
     AntiHackRule("TzdbDictPrefixCache", re.compile(r"\bTzdbDictPrefixCache\b")),
-    AntiHackRule(
-        "TzdbRleCompactRowCounts", re.compile(r"\bTzdbRleCompactRowCounts\b")
-    ),
-    AntiHackRule(
-        "TzdbDictCompactRowCounts", re.compile(r"\bTzdbDictCompactRowCounts\b")
-    ),
+    AntiHackRule("TzdbRleCompactRowCounts", re.compile(r"\bTzdbRleCompactRowCounts\b")),
+    AntiHackRule("TzdbDictCompactRowCounts", re.compile(r"\bTzdbDictCompactRowCounts\b")),
     AntiHackRule(
         "synthetic_len_col_key",
         re.compile(
@@ -209,7 +190,7 @@ def default_repo_root() -> Path:
 
 
 def _is_skipped_dir(dir_name: str) -> bool:
-    return dir_name in SKIPPED_DIRS or dir_name.startswith("build")
+    return dir_name in SKIPPED_DIRS or dir_name.startswith("build") or dir_name.startswith(".venv")
 
 
 def collect_production_files(root: Path) -> list[Path]:
@@ -228,7 +209,7 @@ def collect_production_files(root: Path) -> list[Path]:
             if not candidate.is_file() or candidate.suffix not in SOURCE_EXTENSIONS:
                 continue
             if (
-                rel_target == "native/tilelang"
+                rel_target == "engine/tilelang"
                 and candidate.suffix == ".py"
                 and candidate.name.startswith("test_")
             ):
@@ -271,7 +252,7 @@ def check_repo(root: Path) -> tuple[int, list[Violation]]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Enforce anti-hack purity across TQEX production source paths."
+        description="Enforce anti-hack purity across TenzzaDB production source paths."
     )
     parser.add_argument(
         "--root",

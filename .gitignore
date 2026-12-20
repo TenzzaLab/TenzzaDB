@@ -1,22 +1,29 @@
-/test/profile_string/lineitem.pkl
+# Third-party and website checkouts
 /third_party/duckdb/
 /third_party/extension-ci-tools/
 /website/
-/test_workloads/clickbench/storage/
-/test_workloads/clickbench/metadata/CLICKBENCH_*/
-/test_workloads/clickbench/metadata/TPCH_LEGACY_*/
-/test_workloads/clickbench/metadata/TPCH_SMOKE_REVIEW/
-/test_workloads/clickbench/generate_data/*.csv
-/test_workloads/clickbench/generate_data/*.csv.gz
-/test_workloads/clickbench/generate_data/*.duckdb
-/test_workloads/tpch/*.duckdb
-/duckdb_extension/build/
-/native/build/
-/native/build-cxx23/
-/native/server/build/
+
+# Build outputs
+/engine/build*/
+/engine/server/build*/
+/extension/build*/
 /build/
-/.duckdb-tmp/
 /*.egg-info/
+/python/*.egg-info/
+
+# Datasets and database artifacts
+*.duckdb
+*.duckdb.wal
+*.tzdb
+*.parquet
+*.csv.gz
+/verification/workloads/clickbench/generate_data/*.csv
+
+# Local environments, caches, and temp dirs
 .venv/
+.venv*/
+.pytest_cache/
+.tenzza-tmp/
 __pycache__/
+*.py[cod]
 .vscode/

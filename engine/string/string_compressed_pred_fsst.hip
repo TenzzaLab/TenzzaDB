@@ -1,0 +1,1428 @@
+// SPDX-License-Identifier: Apache-2.0
+// Resident Native Compressed (LocalDict SWAR/Entry/Broadcast, SMEM-FSST,
+// Uncompressed) kernels, S1 LocalDict weighted predicate counter, and
+// multi-predicate bitmask evaluation.
+// Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
+
+#include "string/string_compressed_fsst_dev.hpp"
+
+namespace tenzza::string::s1 {
+namespace {
+
+__global__ void PackValidBytesToBitmaskKernel(const uint8_t *__restrict__ d_vb, uint64_t n,
+                                              uint64_t *__restrict__ dst_valid,
+                                              uint32_t *__restrict__ d_any_null) {
+    const uint64_t nw = (n + 63ULL) >> 6u;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    uint32_t l_null = 0u;
+    for (uint64_t w = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; w < nw; w += stride) {
+        const uint64_t base = w << 6u, lim = (n - base < 64ULL) ? (n - base) : 64ULL;
+        uint64_t word = 0ULL;
+        for (uint64_t b = 0u; b < lim; ++b) {
+            if (d_vb[base + b]) word |= (1ULL << b);
+            else l_null = 1u;
+        }
+        dst_valid[w] = word;
+    }
+    if (l_null) atomicOr(d_any_null, 1u);
+}
+
+struct SwarSegCtx {
+    const uint8_t *seg_bytes;
+    const uint32_t *idx_buf;
+    uint8_t *d_epred;
+    uint64_t weights_off;
+    uint32_t bytes_len;
+    uint32_t num_entries;
+    uint32_t empty_code;
+};
+
+template <bool CaseInsensitive>
+static __device__ __noinline__ void SwarVerifyAndMarkHit(
+    const SwarSegCtx *s_seg, const uint8_t *s_pat, uint32_t gpos, uint32_t packed_meta) {
+    const uint32_t m = packed_meta & 0xFFu;
+    const uint8_t bL = static_cast<uint8_t>((packed_meta >> 8u) & 0xFFu);
+    const uint8_t match_val = static_cast<uint8_t>((packed_meta >> 16u) & 0xFFu);
+    const uint8_t *seg_bytes = s_seg->seg_bytes;
+    if (m > 1u) {
+        const uint8_t last_ch =
+            CaseInsensitive ? AsciiToLower(seg_bytes[gpos + m - 1u]) : seg_bytes[gpos + m - 1u];
+        if (last_ch != bL) return;
+        for (uint32_t j = 1u; j + 1u < m; ++j) {
+            const uint8_t ch =
+                CaseInsensitive ? AsciiToLower(seg_bytes[gpos + j]) : seg_bytes[gpos + j];
+            if (ch != s_pat[j]) return;
+        }
+    }
+    const uint32_t bytes_len = s_seg->bytes_len;
+    const uint32_t num_entries = s_seg->num_entries;
+    const uint32_t *idx_buf = s_seg->idx_buf;
+    const uint32_t rev = bytes_len - gpos;
+    uint32_t lo = 1u;
+    uint32_t hi = num_entries;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (idx_buf[mid] < rev) lo = mid + 1u;
+        else hi = mid;
+    }
+    if (lo < num_entries && lo != s_seg->empty_code) {
+        const uint32_t end_off = idx_buf[lo];
+        const uint32_t prev_off = idx_buf[lo - 1u];
+        if (end_off <= bytes_len && end_off >= rev && rev >= prev_off && (rev - prev_off) >= m) {
+            uint8_t *d_epred = s_seg->d_epred;
+            const uint64_t slot = s_seg->weights_off + static_cast<uint64_t>(lo);
+            if (d_epred[slot] != match_val) {
+                d_epred[slot] = match_val;
+            }
+        }
+    }
+}
+
+template <bool CaseInsensitive>
+__device__ __forceinline__ uint64_t SwarByteEqMask64(uint64_t w, uint64_t splat,
+                                                     uint32_t alpha_mask, uint32_t bit_idx) {
+    if constexpr (CaseInsensitive) {
+        const uint64_t folded =
+            ((alpha_mask & (1u << bit_idx)) != 0u) ? (w | 0x2020202020202020ULL) : w;
+        return SwarEqZeroMask(folded ^ splat);
+    } else {
+        (void)alpha_mask;
+        (void)bit_idx;
+        return SwarEqZeroMask(w ^ splat);
+    }
+}
+
+template <bool CaseInsensitive>
+__device__ __forceinline__ void SwarScanVec16(
+    uint4 vec, uint32_t next_x, bool has_next, int64_t vec_seg_byte, uint32_t tile_start,
+    uint32_t tile_end_start, const SwarSegCtx *s_seg, const uint8_t *s_pat, uint32_t m,
+    uint32_t packed_meta, uint64_t splat0, uint64_t splat1, uint64_t splat2, uint64_t splat3,
+    uint32_t alpha_mask) {
+    const uint64_t wa = (static_cast<uint64_t>(vec.y) << 32u) | static_cast<uint64_t>(vec.x);
+    const uint64_t wb = (static_cast<uint64_t>(vec.w) << 32u) | static_cast<uint64_t>(vec.z);
+
+    uint64_t ha = SwarByteEqMask64<CaseInsensitive>(wa, splat0, alpha_mask, 0u);
+    uint64_t hb = SwarByteEqMask64<CaseInsensitive>(wb, splat0, alpha_mask, 0u);
+
+    if (m >= 2u) {
+        const uint64_t wa1 = (wa >> 8u) | (wb << 56u);
+        ha &= SwarByteEqMask64<CaseInsensitive>(wa1, splat1, alpha_mask, 1u);
+
+        const uint64_t wb1 =
+            has_next ? ((wb >> 8u) | (static_cast<uint64_t>(next_x) << 56u)) : (wb >> 8u);
+        uint64_t mb1 = SwarByteEqMask64<CaseInsensitive>(wb1, splat1, alpha_mask, 1u);
+        if (!has_next) mb1 |= 0x8000000000000000ULL;
+        hb &= mb1;
+    }
+
+    if (ha != 0ULL) {
+        if (m >= 3u) {
+            const uint64_t wa2 = (wa >> 16u) | (wb << 48u);
+            ha &= SwarByteEqMask64<CaseInsensitive>(wa2, splat2, alpha_mask, 2u);
+        }
+        if (ha != 0ULL && m >= 4u) {
+            const uint64_t wa3 = (wa >> 24u) | (wb << 40u);
+            ha &= SwarByteEqMask64<CaseInsensitive>(wa3, splat3, alpha_mask, 3u);
+        }
+        while (ha != 0ULL) {
+            const uint32_t bit = static_cast<uint32_t>(__ffsll(static_cast<long long>(ha)) - 1);
+            ha &= (ha - 1ULL);
+            const int64_t rel_pos = vec_seg_byte + static_cast<int64_t>(bit >> 3u);
+            if (rel_pos < static_cast<int64_t>(tile_start) ||
+                rel_pos >= static_cast<int64_t>(tile_end_start)) {
+                continue;
+            }
+            SwarVerifyAndMarkHit<CaseInsensitive>(s_seg, s_pat, static_cast<uint32_t>(rel_pos),
+                                                  packed_meta);
+        }
+    }
+
+    if (hb != 0ULL) {
+        if (m >= 3u) {
+            const uint64_t wb2 =
+                has_next ? ((wb >> 16u) | (static_cast<uint64_t>(next_x) << 48u)) : (wb >> 16u);
+            uint64_t mb2 = SwarByteEqMask64<CaseInsensitive>(wb2, splat2, alpha_mask, 2u);
+            if (!has_next) mb2 |= 0x8080000000000000ULL;
+            hb &= mb2;
+        }
+        if (hb != 0ULL && m >= 4u) {
+            const uint64_t wb3 =
+                has_next ? ((wb >> 24u) | (static_cast<uint64_t>(next_x) << 40u)) : (wb >> 24u);
+            uint64_t mb3 = SwarByteEqMask64<CaseInsensitive>(wb3, splat3, alpha_mask, 3u);
+            if (!has_next) mb3 |= 0x8080800000000000ULL;
+            hb &= mb3;
+        }
+        while (hb != 0ULL) {
+            const uint32_t bit = static_cast<uint32_t>(__ffsll(static_cast<long long>(hb)) - 1);
+            hb &= (hb - 1ULL);
+            const int64_t rel_pos = vec_seg_byte + 8LL + static_cast<int64_t>(bit >> 3u);
+            if (rel_pos < static_cast<int64_t>(tile_start) ||
+                rel_pos >= static_cast<int64_t>(tile_end_start)) {
+                continue;
+            }
+            SwarVerifyAndMarkHit<CaseInsensitive>(s_seg, s_pat, static_cast<uint32_t>(rel_pos),
+                                                  packed_meta);
+        }
+    }
+}
+
+// High-bandwidth streaming uint4 (__ldcs) + 4-byte 64-bit SWAR literal substring scanner for
+// LOCAL_DICT. Uses converged warp shuffle (__shfl_down_sync) to pass the next 4 bytes across
+// lane boundaries (eliminating 96.9% of cross-vector boundary false positives), precomputes
+// needle[0..3] SWAR masks once per block, keeps segment metadata in SMEM, and keeps cold hit
+// verification __noinline__ for 100% occupancy (0 spills).
+template <bool CaseInsensitive>
+__launch_bounds__(256, 6)
+__global__ void LocalDictSwarContainsKernel(NativeS1View v, const SegTile *__restrict__ tiles,
+                                            uint32_t num_tiles, const uint8_t *__restrict__ d_needle,
+                                            uint32_t needle_len, uint8_t negated,
+                                            uint8_t *__restrict__ d_epred) {
+    __shared__ uint8_t s_pat[kSwarMaxNeedle];
+    __shared__ SwarSegCtx s_seg;
+    const uint32_t tid = threadIdx.x;
+    if (tid < needle_len && tid < kSwarMaxNeedle) {
+        s_pat[tid] = d_needle[tid];
+    }
+    __syncthreads();
+
+    const uint32_t m = needle_len;
+    if (m == 0u || m > kSwarMaxNeedle || !v.d_bytes || !v.d_idx) return;
+
+    const uint8_t b0 = s_pat[0];
+    const uint8_t b1 = (m >= 2u) ? s_pat[1] : 0u;
+    const uint8_t b2 = (m >= 3u) ? s_pat[2] : 0u;
+    const uint8_t b3 = (m >= 4u) ? s_pat[3] : 0u;
+    const uint8_t bL = s_pat[m - 1u];
+    const uint64_t splat0 = static_cast<uint64_t>(b0) * 0x0101010101010101ULL;
+    const uint64_t splat1 = static_cast<uint64_t>(b1) * 0x0101010101010101ULL;
+    const uint64_t splat2 = static_cast<uint64_t>(b2) * 0x0101010101010101ULL;
+    const uint64_t splat3 = static_cast<uint64_t>(b3) * 0x0101010101010101ULL;
+    uint32_t alpha_mask = 0u;
+    if constexpr (CaseInsensitive) {
+        if (b0 >= static_cast<uint8_t>('a') && b0 <= static_cast<uint8_t>('z')) alpha_mask |= 1u;
+        if (m >= 2u && b1 >= static_cast<uint8_t>('a') && b1 <= static_cast<uint8_t>('z')) {
+            alpha_mask |= 2u;
+        }
+        if (m >= 3u && b2 >= static_cast<uint8_t>('a') && b2 <= static_cast<uint8_t>('z')) {
+            alpha_mask |= 4u;
+        }
+        if (m >= 4u && b3 >= static_cast<uint8_t>('a') && b3 <= static_cast<uint8_t>('z')) {
+            alpha_mask |= 8u;
+        }
+    }
+    const uint8_t match_val = negated ? 0u : 1u;
+    const uint32_t packed_meta =
+        m | (static_cast<uint32_t>(bL) << 8u) | (static_cast<uint32_t>(match_val) << 16u);
+    const uint8_t *__restrict__ g_bytes = v.d_bytes;
+    const bool base_aligned16 = ((reinterpret_cast<uintptr_t>(g_bytes) & 15u) == 0u);
+
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const SegTile tile = tiles[t];
+        if (tile.count == 0u) continue;
+        const auto seg = v.d_segs[tile.seg_idx];
+        if (seg.num_entries <= 1u || seg.bytes_len < m) continue;
+        const uint32_t max_valid_start = seg.bytes_len - m + 1u;
+        if (tile.start >= max_valid_start) continue;
+        const uint32_t tile_end_start = (tile.count < max_valid_start - tile.start)
+                                            ? (tile.start + tile.count)
+                                            : max_valid_start;
+
+        const uint8_t *__restrict__ seg_bytes = g_bytes + seg.bytes_off;
+        __syncthreads();
+        if (tid == 0u) {
+            s_seg.seg_bytes = seg_bytes;
+            s_seg.idx_buf = v.d_idx + seg.idx_off;
+            s_seg.d_epred = d_epred;
+            s_seg.weights_off = seg.weights_off;
+            s_seg.bytes_len = seg.bytes_len;
+            s_seg.num_entries = seg.num_entries;
+            s_seg.empty_code = seg.empty_code;
+        }
+        __syncthreads();
+
+        const uint64_t abs_start = seg.bytes_off + static_cast<uint64_t>(tile.start);
+        const uint64_t abs_end_start = seg.bytes_off + static_cast<uint64_t>(tile_end_start);
+        const uint64_t abs_seg_end = seg.bytes_off + static_cast<uint64_t>(seg.bytes_len);
+
+        uint64_t tail_start = abs_start;
+        if (base_aligned16) {
+            const uint64_t vec_start_byte = abs_start & ~15ULL;
+            const uint64_t vec_safe_end = abs_seg_end & ~15ULL;
+            const uint64_t vec_stop_byte =
+                (abs_end_start <= vec_safe_end) ? ((abs_end_start + 15ULL) & ~15ULL) : vec_safe_end;
+            if (vec_stop_byte > vec_start_byte) {
+                const uint32_t n_vecs =
+                    static_cast<uint32_t>((vec_stop_byte - vec_start_byte) >> 4u);
+                const uint4 *__restrict__ src_v =
+                    reinterpret_cast<const uint4 *>(g_bytes + vec_start_byte);
+                const int64_t vec_seg_base =
+                    static_cast<int64_t>(vec_start_byte) - static_cast<int64_t>(seg.bytes_off);
+                const uint32_t n_iters = (n_vecs + kBlockThreads - 1u) / kBlockThreads;
+                uint32_t it = 0u;
+#pragma unroll 1
+                for (; it + 1u < n_iters; it += 2u) {
+                    const uint32_t vi0 = it * kBlockThreads + tid;
+                    const uint32_t vi1 = vi0 + kBlockThreads;
+                    const bool in0 = (vi0 < n_vecs);
+                    const bool in1 = (vi1 < n_vecs);
+                    const uint4 v0 = in0 ? StreamLoadU4(&src_v[vi0]) : uint4{0u, 0u, 0u, 0u};
+                    const uint4 v1 = in1 ? StreamLoadU4(&src_v[vi1]) : uint4{0u, 0u, 0u, 0u};
+                    uint32_t next_x0 = 0u;
+                    uint32_t next_x1 = 0u;
+                    bool has_next0 = false;
+                    bool has_next1 = false;
+#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                    next_x0 = __shfl_down_sync(0xFFFFFFFFu, v0.x, 1);
+                    next_x1 = __shfl_down_sync(0xFFFFFFFFu, v1.x, 1);
+                    has_next0 = ((tid & 31u) != 31u) && (vi0 + 1u < n_vecs);
+                    has_next1 = ((tid & 31u) != 31u) && (vi1 + 1u < n_vecs);
+#endif
+                    if (in0) {
+                        SwarScanVec16<CaseInsensitive>(
+                            v0, next_x0, has_next0,
+                            vec_seg_base + (static_cast<int64_t>(vi0) << 4u), tile.start,
+                            tile_end_start, &s_seg, s_pat, m, packed_meta, splat0, splat1, splat2,
+                            splat3, alpha_mask);
+                    }
+                    if (in1) {
+                        SwarScanVec16<CaseInsensitive>(
+                            v1, next_x1, has_next1,
+                            vec_seg_base + (static_cast<int64_t>(vi1) << 4u), tile.start,
+                            tile_end_start, &s_seg, s_pat, m, packed_meta, splat0, splat1, splat2,
+                            splat3, alpha_mask);
+                    }
+                }
+                if (it < n_iters) {
+                    const uint32_t vi0 = it * kBlockThreads + tid;
+                    const bool in0 = (vi0 < n_vecs);
+                    const uint4 v0 = in0 ? StreamLoadU4(&src_v[vi0]) : uint4{0u, 0u, 0u, 0u};
+                    uint32_t next_x0 = 0u;
+                    bool has_next0 = false;
+#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                    next_x0 = __shfl_down_sync(0xFFFFFFFFu, v0.x, 1);
+                    has_next0 = ((tid & 31u) != 31u) && (vi0 + 1u < n_vecs);
+#endif
+                    if (in0) {
+                        SwarScanVec16<CaseInsensitive>(
+                            v0, next_x0, has_next0,
+                            vec_seg_base + (static_cast<int64_t>(vi0) << 4u), tile.start,
+                            tile_end_start, &s_seg, s_pat, m, packed_meta, splat0, splat1, splat2,
+                            splat3, alpha_mask);
+                    }
+                }
+                tail_start = (vec_stop_byte > abs_start) ? vec_stop_byte : abs_start;
+            }
+        }
+        for (uint64_t abs_pos = tail_start + tid; abs_pos < abs_end_start;
+             abs_pos += kBlockThreads) {
+            const uint32_t gpos = static_cast<uint32_t>(abs_pos - seg.bytes_off);
+            const uint8_t ch0 = CaseInsensitive ? AsciiToLower(seg_bytes[gpos]) : seg_bytes[gpos];
+            if (ch0 == b0) {
+                SwarVerifyAndMarkHit<CaseInsensitive>(&s_seg, s_pat, gpos, packed_meta);
+            }
+        }
+    }
+}
+
+// LocalDict O(|dict|) entry evaluator (Mode 0=Pred, 1=Len/Strpos, 2=Xform)
+template <int Mode>
+__global__ void LocalDictEntryKernel(NativeS1View v, const SegTile *__restrict__ tiles,
+                                     uint32_t num_tiles, int32_t op_kind, CompiledPatternDev cp,
+                                     SliceParamsDev sp_desc, uint8_t *__restrict__ d_epred,
+                                     uint32_t *__restrict__ d_eoff, uint32_t *__restrict__ d_elen,
+                                     uint32_t *__restrict__ d_non_ascii) {
+    using ExtraSmem = std::conditional_t<Mode == kModeXform, EmptySmem, FlatSmemPred>;
+    __shared__ ExtraSmem smem;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t *cm_ptr = nullptr;
+    const bool is_empty_order_pred =
+        (Mode == kModePred) && (cp.total_len == 0u) &&
+        (op_kind >= TENZZA_STR_OP_EQ && op_kind <= TENZZA_STR_OP_GE);
+    if constexpr (Mode == kModePred || Mode == kModeLen) {
+        if (((Mode == kModePred && !is_empty_order_pred) ||
+             (Mode == kModeLen && op_kind == TENZZA_STR_OP_STRPOS)) &&
+            cp.use_shift_and && cp.d_char_mask) {
+            smem.cm[tid] = cp.d_char_mask[tid];
+            cm_ptr = smem.cm;
+        }
+        __syncthreads();
+    }
+    const bool check_case = (Mode == kModeXform) &&
+                            (op_kind == TENZZA_STR_OP_LOWER_ASCII ||
+                             op_kind == TENZZA_STR_OP_UPPER_ASCII ||
+                             op_kind == TENZZA_STR_OP_LOWER_UTF8_BMP ||
+                             op_kind == TENZZA_STR_OP_UPPER_UTF8_BMP);
+    uint32_t l_non_ascii = 0u;
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const SegTile tile = tiles[t];
+        const auto seg = v.d_segs[tile.seg_idx];
+        const uint32_t *idx = v.d_idx + seg.idx_off;
+        const uint8_t *bytes = v.d_bytes + seg.bytes_off;
+        const uint32_t *weights = v.d_local_weights ? (v.d_local_weights + seg.weights_off) : nullptr;
+        const bool seg_all_null = (seg.valid_kind == TENZZA_VALID_ALL_NULL);
+        if constexpr (Mode == kModePred) {
+            if (is_empty_order_pred) {
+                const bool has_unique_empty = (seg.empty_code != 0xFFFFFFFFu);
+                const bool want_empty =
+                    (op_kind == TENZZA_STR_OP_EQ || op_kind == TENZZA_STR_OP_LE);
+                for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
+                    const uint32_t code = tile.start + k;
+                    uint8_t res = 0u;
+                    if (code != 0u && code < seg.num_entries) {
+                        if (op_kind == TENZZA_STR_OP_LT) {
+                            res = 0u;
+                        } else if (op_kind == TENZZA_STR_OP_GE) {
+                            res = 1u;
+                        } else {
+                            const bool is_empty = has_unique_empty
+                                                      ? (code == seg.empty_code)
+                                                      : (idx[code] <= idx[code - 1u]);
+                            res = (want_empty ? is_empty : !is_empty) ? 1u : 0u;
+                        }
+                    }
+                    d_epred[seg.weights_off + code] = res;
+                }
+                continue;
+            }
+        }
+        for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
+            const uint32_t code = tile.start + k;
+            if constexpr (Mode == kModeXform) {
+                if (code == 0u || code >= seg.num_entries || code == seg.empty_code || seg_all_null) {
+                    d_eoff[seg.weights_off + code] = 0u;
+                    d_elen[seg.weights_off + code] = 0u;
+                    continue;
+                }
+            }
+            const auto sp = VarcharNativeReadLocalDictEntry(code, seg.num_entries, seg.empty_code,
+                                                            seg.bytes_len, idx, bytes);
+            if constexpr (Mode == kModePred) {
+                d_epred[seg.weights_off + code] =
+                    (!sp.is_null && FlatEvalPredicate(op_kind, sp.ptr, sp.len, cp, cm_ptr)) ? 1u : 0u;
+            } else if constexpr (Mode == kModeLen) {
+                uint32_t res = 0u;
+                if (!sp.is_null) {
+                    if (op_kind == TENZZA_STR_OP_STRPOS) {
+                        res = FlatEvalStrpos(sp.ptr, sp.len, cp, cm_ptr);
+                    } else if (op_kind == TENZZA_STR_OP_LENGTH_UTF8 && sp.len > 0u) {
+                        res = CountUtf8Swar(sp.ptr, sp.len);
+                    } else {
+                        res = sp.len;
+                    }
+                }
+                d_elen[seg.weights_off + code] = res;
+            } else {
+                uint32_t rel = 0u, ol = 0u;
+                if (!sp.is_null && sp.len > 0u) {
+                    if (check_case) {
+                        const bool active = (!weights) || (weights[code] > 0u);
+                        rel = 0u;
+                        if (active) {
+                            if (MeasureCaseFoldFlat(op_kind, sp.ptr, sp.len, ol)) {
+                                l_non_ascii = 1u;
+                                ol = 0u;
+                            }
+                        } else {
+                            ol = 0u;
+                        }
+                    } else {
+                        FlatTransformSlice(op_kind, sp.ptr, sp.len, sp_desc, rel, ol);
+                    }
+                }
+                d_eoff[seg.weights_off + code] = (ol > 0u) ? (static_cast<uint32_t>(sp.ptr - bytes) + rel) : 0u;
+                d_elen[seg.weights_off + code] = ol;
+            }
+        }
+    }
+    if constexpr (Mode == kModeXform) {
+        if (l_non_ascii && d_non_ascii) atomicOr(d_non_ascii, 1u);
+    }
+}
+
+// LocalDict O(N) row broadcast by bitpacked code lookup
+template <int Mode>
+__launch_bounds__(256)
+__global__ void LocalDictBroadcastKernel(NativeS1View v, const SegTile *__restrict__ tiles,
+                                         uint32_t num_tiles, int32_t out_dtype,
+                                         const uint8_t *__restrict__ d_epred,
+                                         const uint32_t *__restrict__ d_eoff,
+                                         const uint32_t *__restrict__ d_elen,
+                                         void *__restrict__ dst_data,
+                                         uint32_t *__restrict__ d_row_off,
+                                         uint32_t *__restrict__ d_row_len,
+                                         uint32_t *__restrict__ dst_lens,
+                                         uint8_t *__restrict__ d_row_valid,
+                                         uint32_t *__restrict__ d_any_null,
+                                         unsigned long long *__restrict__ d_total_bytes) {
+    using ExtraSmem = std::conditional_t<Mode == kModeXform, FlatSmemXform, EmptySmem>;
+    __shared__ ExtraSmem smem;
+    const uint32_t tid = threadIdx.x;
+    uint32_t l_null = 0u;
+    uint64_t tbytes = 0ULL;
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const SegTile tile = tiles[t];
+        const auto seg = v.d_segs[tile.seg_idx];
+        const uint64_t w_off = seg.weights_off;
+        const uint32_t empty_code = seg.empty_code;
+        for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
+            const uint32_t r = tile.start + k;
+            const uint64_t abs_row = seg.row_start + static_cast<uint64_t>(r);
+            uint32_t code = 0u;
+            const bool valid = ReadLocalDictCode(v, seg, r, code);
+            if (!valid) l_null = 1u;
+            if (d_row_valid) d_row_valid[abs_row] = valid ? 1u : 0u;
+            if constexpr (Mode == kModePred) {
+                static_cast<uint8_t *>(dst_data)[abs_row] =
+                    valid ? d_epred[w_off + code] : 0u;
+            } else if constexpr (Mode == kModeLen) {
+                const uint32_t len_v = valid ? d_elen[w_off + code] : 0u;
+                WriteLenTyped(dst_data, out_dtype, abs_row, len_v);
+            } else {
+                const bool non_empty = valid && (code != empty_code);
+                const uint32_t so = non_empty ? d_eoff[w_off + code] : 0u;
+                const uint32_t sl = non_empty ? d_elen[w_off + code] : 0u;
+                d_row_off[abs_row] = so;
+                d_row_len[abs_row] = sl;
+                if (dst_lens) dst_lens[abs_row] = sl;
+                tbytes += static_cast<uint64_t>(sl);
+            }
+        }
+    }
+    if constexpr (Mode == kModeXform) BlockAccumBytes(smem.bytes, tbytes, d_total_bytes);
+    if (l_null) atomicOr(d_any_null, 1u);
+}
+
+struct FsstSmemPred { uint64_t sym[256], cm[256]; uint8_t slen[256]; };
+struct FsstSmemLen { uint64_t sym[256], cm[256]; uint8_t lut[256], utf8[256]; };
+struct FsstSmemXform {
+    uint64_t sym[256], has_nl[4], bytes[kBlockThreads];
+    uint8_t slen[256], utf8[256], non_ascii[256];
+};
+
+// FSST segment evaluator (shared symbol table, zero global scratch per row)
+template <int Mode>
+__global__ void FsstEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles, uint32_t num_tiles,
+                               int32_t op_kind, int32_t out_dtype, CompiledPatternDev cp,
+                               SliceParamsDev sp_desc, void *__restrict__ dst_data,
+                               uint32_t *__restrict__ d_row_off, uint32_t *__restrict__ d_row_len,
+                               uint32_t *__restrict__ dst_lens, uint8_t *__restrict__ d_row_valid,
+                               uint32_t *__restrict__ d_any_null,
+                               uint32_t *__restrict__ d_non_ascii,
+                               unsigned long long *__restrict__ d_total_bytes) {
+    using SmemT = std::conditional_t<Mode == kModePred, FsstSmemPred,
+                  std::conditional_t<Mode == kModeLen, FsstSmemLen, FsstSmemXform>>;
+    __shared__ SmemT smem;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t *cm_ptr = nullptr;
+    const bool is_strpos = (Mode == kModeLen) && (op_kind == TENZZA_STR_OP_STRPOS);
+    const bool check_ascii = (Mode == kModeXform) &&
+                             (op_kind == TENZZA_STR_OP_LOWER_ASCII || op_kind == TENZZA_STR_OP_UPPER_ASCII);
+    const bool check_utf8_bmp =
+        (Mode == kModeXform) &&
+        (op_kind == TENZZA_STR_OP_LOWER_UTF8_BMP || op_kind == TENZZA_STR_OP_UPPER_UTF8_BMP);
+    if constexpr (Mode == kModePred || Mode == kModeLen) {
+        if ((Mode == kModePred || is_strpos) && cp.use_shift_and && cp.d_char_mask) {
+            smem.cm[tid] = cp.d_char_mask[tid];
+            cm_ptr = smem.cm;
+        }
+        __syncthreads();
+    }
+    const bool is_utf8 = (op_kind == TENZZA_STR_OP_LENGTH_UTF8);
+    uint32_t l_null = 0u, l_non_ascii = 0u;
+    uint64_t tbytes = 0ULL;
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const SegTile tile = tiles[t];
+        const auto seg = v.d_segs[tile.seg_idx];
+        if (seg.has_symtable) {
+            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+            if constexpr (Mode == kModePred) {
+                smem.sym[tid] = v.d_fsst_syms[fbase + tid];
+                smem.slen[tid] = v.d_fsst_slens[fbase + tid];
+            } else if constexpr (Mode == kModeLen) {
+                if (is_strpos) {
+                    smem.sym[tid] = v.d_fsst_syms[fbase + tid];
+                    smem.lut[tid] = v.d_fsst_slens[fbase + tid];
+                    smem.utf8[tid] = v.d_fsst_utf8_lens[fbase + tid];
+                } else {
+                    smem.lut[tid] = is_utf8 ? v.d_fsst_utf8_lens[fbase + tid]
+                                            : v.d_fsst_slens[fbase + tid];
+                }
+            } else {
+                const uint64_t sw = v.d_fsst_syms[fbase + tid];
+                const uint8_t sl = v.d_fsst_slens[fbase + tid];
+                smem.sym[tid] = sw;
+                smem.slen[tid] = sl;
+                smem.utf8[tid] = v.d_fsst_utf8_lens[fbase + tid];
+                if (check_ascii || check_utf8_bmp) {
+                    const uint32_t sl32 = static_cast<uint32_t>(sl);
+                    const uint64_t lmask =
+                        (sl32 >= 8u) ? ~0ULL : ((sl32 == 0u) ? 0ULL : ((1ULL << (sl32 << 3u)) - 1ULL));
+                    smem.non_ascii[tid] =
+                        ((sw & lmask & 0x8080808080808080ULL) != 0ULL) ? 1u : 0u;
+                }
+                if (tid < 4u) {
+                    smem.has_nl[tid] = v.d_fsst_has_nl[static_cast<size_t>(seg.fsst_seg_id) * 4u + tid];
+                }
+            }
+        }
+        __syncthreads();
+        const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
+        const uint32_t *coffs = v.d_fsst_coffs + seg.fsst_row_off;
+        const uint32_t *clens = v.d_fsst_clens + seg.fsst_row_off;
+        const uint64_t *vwords = SegValidPtr(v, seg);
+        for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
+            const uint32_t r = tile.start + k;
+            const uint64_t abs_row = seg.row_start + static_cast<uint64_t>(r);
+            const bool valid = ValidityBitIsValid(seg.valid_kind, vwords, r);
+            if (!valid) l_null = 1u;
+            if (d_row_valid) d_row_valid[abs_row] = valid ? 1u : 0u;
+            const uint32_t cl = (valid && seg.has_symtable) ? clens[r] : 0u;
+            const uint32_t co = (cl > 0u) ? coffs[r] : 0u;
+            if constexpr (Mode == kModePred) {
+                static_cast<uint8_t *>(dst_data)[abs_row] =
+                    (valid && FsstEvalPredicate(op_kind, seg_bytes, co, cl, smem.sym, smem.slen,
+                                                cp, cm_ptr))
+                        ? 1u
+                        : 0u;
+            } else if constexpr (Mode == kModeLen) {
+                uint32_t res = 0u;
+                if (valid) {
+                    if (is_strpos) {
+                        res = FsstEvalStrpos(seg_bytes, co, cl, smem.sym, smem.lut, smem.utf8,
+                                             cp, cm_ptr);
+                    } else if (cl > 0u) {
+                        res = is_utf8 ? FsstMeasureUtf8Len(seg_bytes, co, cl, smem.lut)
+                                      : FsstMeasureLen(seg_bytes, co, cl, smem.lut);
+                    }
+                }
+                WriteLenTyped(dst_data, out_dtype, abs_row, res);
+            } else {
+                uint32_t so = 0u, sl = 0u;
+                if (cl > 0u) {
+                    if (op_kind == TENZZA_STR_OP_HOST_EXTRACT) {
+                        uint32_t dec_bytes_unused = 0u;
+                        (void)tenzza::tl::FsstFindDelimitedCaptureSlice(
+                            seg_bytes, co, cl, smem.sym, smem.slen, smem.has_nl,
+                            sp_desc.capture, so, sl, dec_bytes_unused);
+                    } else if (op_kind == TENZZA_STR_OP_TRIM_WS || op_kind == TENZZA_STR_OP_LTRIM_WS ||
+                               op_kind == TENZZA_STR_OP_RTRIM_WS) {
+                        FsstFindTrimSlice(seg_bytes, co, cl, smem.sym, smem.slen, op_kind, so, sl);
+                    } else if (op_kind == TENZZA_STR_OP_TRIM_CHARS ||
+                               op_kind == TENZZA_STR_OP_LTRIM_CHARS ||
+                               op_kind == TENZZA_STR_OP_RTRIM_CHARS) {
+                        FsstFindTrimCharsSlice(seg_bytes, co, cl, smem.sym, smem.slen, op_kind,
+                                               sp_desc.trim_chars, so, sl);
+                    } else if (op_kind == TENZZA_STR_OP_LEFT_UTF8 ||
+                               op_kind == TENZZA_STR_OP_RIGHT_UTF8) {
+                        FsstFindLeftRightSlice(seg_bytes, co, cl, smem.sym, smem.slen, smem.utf8,
+                                               sp_desc.slice_len,
+                                               op_kind == TENZZA_STR_OP_RIGHT_UTF8, so, sl);
+                    } else if (check_ascii) {
+                        bool na = false;
+                        sl = FsstMeasureLenAndCheckAscii(seg_bytes, co, cl, smem.slen,
+                                                         smem.non_ascii, na);
+                        if (na) l_non_ascii = 1u;
+                        so = 0u;
+                    } else if (check_utf8_bmp) {
+                        bool unsup = false;
+                        sl = (op_kind == TENZZA_STR_OP_UPPER_UTF8_BMP)
+                                 ? FsstMeasureLenAndCheckUtf8Bmp<true>(
+                                       seg_bytes, co, cl, smem.sym, smem.slen, smem.non_ascii, unsup)
+                                 : FsstMeasureLenAndCheckUtf8Bmp<false>(
+                                       seg_bytes, co, cl, smem.sym, smem.slen, smem.non_ascii, unsup);
+                        if (unsup) l_non_ascii = 1u;
+                        so = 0u;
+                    } else {
+                        FsstFindSubstrSlice(seg_bytes, co, cl, smem.sym, smem.slen, smem.utf8,
+                                            sp_desc, so, sl);
+                    }
+                    tbytes += static_cast<uint64_t>(sl);
+                }
+                d_row_off[abs_row] = so;
+                d_row_len[abs_row] = sl;
+                if (dst_lens) dst_lens[abs_row] = sl;
+            }
+        }
+        __syncthreads();
+    }
+    if constexpr (Mode == kModeXform) {
+        BlockAccumBytes(smem.bytes, tbytes, d_total_bytes);
+        if (l_non_ascii && d_non_ascii) atomicOr(d_non_ascii, 1u);
+    }
+    if (l_null) atomicOr(d_any_null, 1u);
+}
+
+// UNCOMPRESSED_INBLOCK & FALLBACK_FLAT segment evaluator
+template <int Mode>
+__global__ void UncompFlatEvalKernel(NativeS1View v, const SegTile *__restrict__ tiles,
+                                     uint32_t num_tiles, int32_t op_kind, int32_t out_dtype,
+                                     CompiledPatternDev cp, SliceParamsDev sp_desc,
+                                     void *__restrict__ dst_data, uint32_t *__restrict__ d_row_off,
+                                     uint32_t *__restrict__ d_row_len,
+                                     uint32_t *__restrict__ dst_lens,
+                                     uint8_t *__restrict__ d_row_valid,
+                                     uint32_t *__restrict__ d_any_null,
+                                     uint32_t *__restrict__ d_non_ascii,
+                                     unsigned long long *__restrict__ d_total_bytes) {
+    using ExtraSmem = std::conditional_t<Mode == kModeXform, FlatSmemXform, FlatSmemPred>;
+    __shared__ ExtraSmem smem;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t *cm_ptr = nullptr;
+    if constexpr (Mode == kModePred || Mode == kModeLen) {
+        if ((Mode == kModePred || op_kind == TENZZA_STR_OP_STRPOS) &&
+            cp.use_shift_and && cp.d_char_mask) {
+            smem.cm[tid] = cp.d_char_mask[tid];
+            cm_ptr = smem.cm;
+        }
+        __syncthreads();
+    }
+    const bool check_case = (Mode == kModeXform) &&
+                            (op_kind == TENZZA_STR_OP_LOWER_ASCII ||
+                             op_kind == TENZZA_STR_OP_UPPER_ASCII ||
+                             op_kind == TENZZA_STR_OP_LOWER_UTF8_BMP ||
+                             op_kind == TENZZA_STR_OP_UPPER_UTF8_BMP);
+    uint32_t l_null = 0u, l_non_ascii = 0u;
+    uint64_t tbytes = 0ULL;
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const SegTile tile = tiles[t];
+        const auto seg = v.d_segs[tile.seg_idx];
+        const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
+        for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
+            const uint32_t r = tile.start + k;
+            const uint64_t abs_row = seg.row_start + static_cast<uint64_t>(r);
+            const auto sp = ReadUncompRow(v, seg, r);
+            if (sp.is_null) l_null = 1u;
+            if (d_row_valid) d_row_valid[abs_row] = sp.is_null ? 0u : 1u;
+            if constexpr (Mode == kModePred) {
+                static_cast<uint8_t *>(dst_data)[abs_row] =
+                    (!sp.is_null && FlatEvalPredicate(op_kind, sp.ptr, sp.len, cp, cm_ptr)) ? 1u : 0u;
+            } else if constexpr (Mode == kModeLen) {
+                uint32_t res = 0u;
+                if (!sp.is_null) {
+                    if (op_kind == TENZZA_STR_OP_STRPOS) {
+                        res = FlatEvalStrpos(sp.ptr, sp.len, cp, cm_ptr);
+                    } else if (op_kind == TENZZA_STR_OP_LENGTH_UTF8 && sp.len > 0u) {
+                        res = CountUtf8Swar(sp.ptr, sp.len);
+                    } else {
+                        res = sp.len;
+                    }
+                }
+                WriteLenTyped(dst_data, out_dtype, abs_row, res);
+            } else {
+                uint32_t rel = 0u, sl = 0u;
+                if (!sp.is_null && sp.len > 0u) {
+                    if (check_case) {
+                        rel = 0u;
+                        if (MeasureCaseFoldFlat(op_kind, sp.ptr, sp.len, sl)) {
+                            l_non_ascii = 1u;
+                            sl = 0u;
+                        }
+                    } else {
+                        FlatTransformSlice(op_kind, sp.ptr, sp.len, sp_desc, rel, sl);
+                    }
+                    tbytes += static_cast<uint64_t>(sl);
+                }
+                d_row_off[abs_row] = (sl > 0u) ? (static_cast<uint32_t>(sp.ptr - seg_bytes) + rel) : 0u;
+                d_row_len[abs_row] = sl;
+                if (dst_lens) dst_lens[abs_row] = sl;
+            }
+        }
+    }
+    if constexpr (Mode == kModeXform) {
+        BlockAccumBytes(smem.bytes, tbytes, d_total_bytes);
+        if (l_non_ascii && d_non_ascii) atomicOr(d_non_ascii, 1u);
+    }
+    if (l_null) atomicOr(d_any_null, 1u);
+}
+
+template <int CaseMode = 0>
+__launch_bounds__(256)
+__global__ void SegSliceCopyKernel(NativeS1View v, const SegTile *__restrict__ tiles,
+                                   uint32_t num_tiles, const uint32_t *__restrict__ d_row_off,
+                                   const uint32_t *__restrict__ d_row_len,
+                                   const uint32_t *__restrict__ dst_offsets,
+                                   uint8_t *__restrict__ dst_chars) {
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const SegTile tile = tiles[t];
+        const auto seg = v.d_segs[tile.seg_idx];
+        const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
+        const uint64_t base_row = seg.row_start + static_cast<uint64_t>(tile.start);
+        for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
+            const uint64_t abs_row = base_row + static_cast<uint64_t>(k);
+            const uint32_t len = d_row_len[abs_row];
+            if (len == 0u) continue;
+            const uint8_t *sp = seg_bytes + d_row_off[abs_row];
+            uint8_t *dp = dst_chars + dst_offsets[abs_row];
+            CopyBytesBulk<CaseMode>(dp, sp, len, v.d_bytes);
+        }
+    }
+}
+
+template <int CaseMode = 0>
+__global__ void FsstTransformCopyKernel(NativeS1View v, const SegTile *__restrict__ tiles,
+                                        uint32_t num_tiles, const uint32_t *__restrict__ d_row_off,
+                                        const uint32_t *__restrict__ d_row_len,
+                                        const uint32_t *__restrict__ dst_offsets,
+                                        uint8_t *__restrict__ dst_chars) {
+    __shared__ uint64_t s_sym[256];
+    __shared__ uint8_t s_slen[256];
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const SegTile tile = tiles[t];
+        const auto seg = v.d_segs[tile.seg_idx];
+        if (seg.has_symtable) {
+            const size_t fbase = static_cast<size_t>(seg.fsst_seg_id) * 256u;
+            s_sym[tid] = v.d_fsst_syms[fbase + tid];
+            s_slen[tid] = v.d_fsst_slens[fbase + tid];
+        }
+        __syncthreads();
+        const uint8_t *seg_bytes = v.d_bytes + seg.bytes_off;
+        const uint32_t *coffs = v.d_fsst_coffs + seg.fsst_row_off;
+        const uint32_t *clens = v.d_fsst_clens + seg.fsst_row_off;
+        for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
+            const uint32_t r = tile.start + k;
+            const uint64_t abs_row = seg.row_start + static_cast<uint64_t>(r);
+            const uint32_t sl = d_row_len[abs_row];
+            if (sl == 0u || !seg.has_symtable) continue;
+            FsstDecodeSliceTo<CaseMode>(seg_bytes, coffs[r], clens[r], s_sym, s_slen,
+                                        d_row_off[abs_row], sl, dst_chars + dst_offsets[abs_row]);
+        }
+        __syncthreads();
+    }
+}
+
+__launch_bounds__(256)
+__global__ void ZeroLocalDictNullPredKernel(const VarcharNativeSegDesc *__restrict__ d_segs,
+                                            uint32_t num_segs,
+                                            uint8_t *__restrict__ d_epred) {
+    const uint32_t stride = gridDim.x * kBlockThreads;
+    for (uint32_t s = blockIdx.x * kBlockThreads + threadIdx.x; s < num_segs; s += stride) {
+        const auto seg = d_segs[s];
+        if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT || seg.num_entries == 0u) continue;
+        d_epred[seg.weights_off] = 0u;
+        if (seg.valid_kind == TENZZA_VALID_ALL_NULL) {
+            for (uint32_t c = 1u; c < seg.num_entries; ++c) {
+                d_epred[seg.weights_off + c] = 0u;
+            }
+        }
+    }
+}
+
+__launch_bounds__(256)
+__global__ void SumMatchingLocalDictWeightsKernel(const uint8_t *__restrict__ d_epred,
+                                                  const uint32_t *__restrict__ d_local_weights,
+                                                  uint64_t total_dict,
+                                                  unsigned long long *__restrict__ d_total) {
+    __shared__ uint64_t s_sum[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint64_t local = 0ULL;
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(d_epred) & 3u) == 0u) &&
+                           ((reinterpret_cast<uintptr_t>(d_local_weights) & 15u) == 0u);
+    if (aligned16) {
+        const uint64_t vec_n = total_dict >> 2u;
+        const auto *ep4 = reinterpret_cast<const uchar4 *>(d_epred);
+        const auto *wt4 = reinterpret_cast<const uint4 *>(d_local_weights);
+        for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + tid; i < vec_n;
+             i += stride) {
+            const uchar4 p = ep4[i];
+            if ((p.x | p.y | p.z | p.w) != 0u) {
+                const uint4 w = wt4[i];
+                if (p.x) local += static_cast<uint64_t>(w.x);
+                if (p.y) local += static_cast<uint64_t>(w.y);
+                if (p.z) local += static_cast<uint64_t>(w.z);
+                if (p.w) local += static_cast<uint64_t>(w.w);
+            }
+        }
+        for (uint64_t e = (vec_n << 2u) + static_cast<uint64_t>(blockIdx.x) * kBlockThreads + tid;
+             e < total_dict; e += stride) {
+            if (d_epred[e] != 0u) local += static_cast<uint64_t>(d_local_weights[e]);
+        }
+    } else {
+        for (uint64_t e = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + tid; e < total_dict;
+             e += stride) {
+            if (d_epred[e] != 0u) local += static_cast<uint64_t>(d_local_weights[e]);
+        }
+    }
+    BlockAccumBytes(s_sum, local, d_total);
+}
+
+__launch_bounds__(256)
+__global__ void SumMatchingLocalDictWeightsTiledKernel(
+    NativeS1View v, const SegTile *__restrict__ tiles, uint32_t num_tiles,
+    const uint8_t *__restrict__ d_epred, unsigned long long *__restrict__ d_total) {
+    __shared__ uint64_t s_sum[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    uint64_t local = 0ULL;
+    for (uint32_t t = blockIdx.x; t < num_tiles; t += gridDim.x) {
+        const SegTile tile = tiles[t];
+        const auto seg = v.d_segs[tile.seg_idx];
+        if (seg.valid_kind == TENZZA_VALID_ALL_NULL) continue;
+        const uint8_t *ep = d_epred + seg.weights_off;
+        const uint32_t *wt = v.d_local_weights + seg.weights_off;
+        for (uint32_t k = tid; k < tile.count; k += kBlockThreads) {
+            const uint32_t code = tile.start + k;
+            if (code != 0u && ep[code] != 0u) {
+                local += static_cast<uint64_t>(wt[code]);
+            }
+        }
+    }
+    BlockAccumBytes(s_sum, local, d_total);
+}
+
+int32_t EvalLocalDictCountPred(const GpuVarcharNativeCompCol &col,
+                               const LocalDictEligibility &elig, int32_t op_kind,
+                               HostPreparedPattern &hp, uint64_t *h_count_out,
+                               int32_t device_id) {
+    if (col.total_rows == 0ULL || !elig.has_any_local_dict || col.total_local_entries == 0ULL) {
+        *h_count_out = 0ULL;
+        return TENZZA_STRING_OK;
+    }
+    const size_t total_dict = static_cast<size_t>(col.total_local_entries);
+    LocalDictPredPlan plan;
+    BuildLocalDictPredPlan(col, op_kind, hp, plan);
+
+    std::vector<SegTile> red_tiles;
+    if (!elig.weights_dense) {
+        for (uint32_t s = 0u; s < col.num_segs; ++s) {
+            const auto &seg = col.h_segs[s];
+            if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT ||
+                seg.valid_kind == TENZZA_VALID_ALL_NULL) {
+                continue;
+            }
+            for (uint32_t o = 0u; o < seg.num_entries; o += kSliceAggEntryTile) {
+                red_tiles.push_back(
+                    {s, o, std::min(kSliceAggEntryTile, seg.num_entries - o), 0u});
+            }
+        }
+    }
+
+    size_t need = kScratchAlign * 2u;
+    if (!AddPatternScratch(need, hp) || !AddAligned(need, total_dict, 1u) ||
+        (!plan.dict_swar_t.empty() && !AddAligned(need, plan.dict_swar_t.size(), sizeof(SegTile))) ||
+        (!plan.dict_et.empty() && !AddAligned(need, plan.dict_et.size(), sizeof(SegTile))) ||
+        (!red_tiles.empty() && !AddAligned(need, red_tiles.size(), sizeof(SegTile)))) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+
+    DefaultStreamFence fence;
+    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need), need, device_id);
+    if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    StreamSyncGuard guard(stream);
+    if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
+    auto *d_total = ba.Alloc<unsigned long long>(1u);
+    uint8_t *d_epred = ba.Alloc<uint8_t>(total_dict);
+    if (!d_total || !d_epred) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+
+    guard.dirty = true;
+    if (HipFail(hipMemsetAsync(d_total, 0, sizeof(unsigned long long), stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+
+    const NativeS1View nv = MakeNativeS1View(col);
+    const int32_t prc = LaunchLocalDictPredEval(col, nv, op_kind, hp, plan,
+                                                elig.has_all_null_local_dict, ba, stream, d_epred);
+    if (prc != TENZZA_STRING_OK) return prc;
+
+    if (elig.weights_dense) {
+        const uint32_t red_grid =
+            std::max<uint32_t>(1u, std::min<uint32_t>(256u, GridBlocksFor((total_dict + 3u) >> 2u)));
+        SumMatchingLocalDictWeightsKernel<<<red_grid, kBlockThreads, 0, stream>>>(
+            d_epred, nv.d_local_weights, static_cast<uint64_t>(total_dict), d_total);
+    } else if (!red_tiles.empty()) {
+        SegTile *d_rt = ba.Alloc<SegTile>(red_tiles.size());
+        if (!d_rt ||
+            HipFail(hipMemcpyAsync(d_rt, red_tiles.data(), red_tiles.size() * sizeof(SegTile),
+                                   hipMemcpyHostToDevice, stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        SumMatchingLocalDictWeightsTiledKernel<<<TileGrid(red_tiles.size()), kBlockThreads, 0, stream>>>(
+            nv, d_rt, static_cast<uint32_t>(red_tiles.size()), d_epred, d_total);
+    }
+
+    auto *h_total = reinterpret_cast<unsigned long long *>(sc.h_meta());
+    *h_total = 0ULL;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(hipMemcpyAsync(h_total, d_total, sizeof(unsigned long long), hipMemcpyDeviceToHost,
+                               stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    guard.dirty = false;
+    *h_count_out = static_cast<uint64_t>(*h_total);
+    return TENZZA_STRING_OK;
+}
+
+#include "string/string_mask_pred.hpp"
+
+} // namespace
+
+int32_t EvalNativeCompCol(const GpuVarcharNativeCompCol &col, int32_t op_kind,
+                          HostPreparedPattern &hp, const SliceParamsDev &sp_desc,
+                          TenzzaColumnView *dst_out, int32_t device_id) {
+    const uint64_t n = col.total_rows;
+    if (n == 0u) return HandleEmptyOutput(op_kind, dst_out, device_id);
+    const bool is_pred = IsPredOp(op_kind), is_len = IsLenOp(op_kind), is_xform = IsXformOp(op_kind);
+    const bool needs_pat = NeedsPatternOp(op_kind);
+    const int case_mode = CaseFoldModeForOp(op_kind);
+    const bool is_empty_pred =
+        is_pred && (hp.dev.total_len == 0u) &&
+        (op_kind == TENZZA_STR_OP_EQ || op_kind == TENZZA_STR_OP_NEQ || op_kind == TENZZA_STR_OP_LE ||
+         op_kind == TENZZA_STR_OP_GT);
+    const bool direct_bitmask_mode =
+        is_empty_pred && (dst_out->dtype == TENZZA_DTYPE_BOOL) && (dst_out->d_data == nullptr) &&
+        (dst_out->d_valid_bits != nullptr);
+    if (!is_xform && !direct_bitmask_mode && !dst_out->d_data) return TENZZA_STRING_ERR_INVALID_ARG;
+    if (is_xform && !dst_out->d_offs) return TENZZA_STRING_ERR_INVALID_ARG;
+    if (is_empty_pred) {
+        const bool want_non_empty = (op_kind == TENZZA_STR_OP_NEQ || op_kind == TENZZA_STR_OP_GT);
+        return EvalNativeCompEmptyPred(col, want_non_empty, direct_bitmask_mode, dst_out,
+                                       device_id);
+    }
+
+    const bool is_pure_literal_contains =
+        is_pred && (hp.dev.has_wildcard == 0u) && (hp.dev.num_segments == 1u) &&
+        (hp.dev.seg_lengths[0] >= 1u) && (hp.dev.seg_lengths[0] <= kSwarMaxNeedle) &&
+        ((op_kind == TENZZA_STR_OP_CONTAINS) ||
+         (op_kind == TENZZA_STR_OP_LIKE_MULTI_PERCENT && hp.dev.anchored_start == 0u &&
+          hp.dev.anchored_end == 0u));
+    const size_t total_dict = static_cast<size_t>(col.total_local_entries);
+    const bool use_local_dict_swar = is_pure_literal_contains && (total_dict > 0u);
+
+    uint64_t total_local_dict_bytes = 0ULL;
+    if (use_local_dict_swar) {
+        for (uint32_t s = 0u; s < col.num_segs; ++s) {
+            const auto &seg = col.h_segs[s];
+            if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT && seg.num_entries > 1u) {
+                total_local_dict_bytes += static_cast<uint64_t>(seg.bytes_len);
+            }
+        }
+    }
+    const uint32_t swar_tile_bytes =
+        (total_local_dict_bytes > (256ULL << 20u))   ? (kSwarChunkBytes * 64u)
+        : (total_local_dict_bytes > (64ULL << 20u))  ? (kSwarChunkBytes * 16u)
+                                                     : kSwarChunkBytes;
+    const uint32_t swar_needle_len = use_local_dict_swar ? hp.dev.seg_lengths[0] : 0u;
+
+    std::vector<SegTile> dict_et, dict_swar_t, dict_rt, fsst_rt, uncomp_rt;
+    if (use_local_dict_swar) {
+        dict_swar_t.reserve(static_cast<size_t>(total_local_dict_bytes / swar_tile_bytes) +
+                            col.num_segs + 16u);
+    }
+    if (total_dict > 0u) {
+        dict_rt.reserve(static_cast<size_t>(n / kLocalDictRowTile) + col.num_segs + 16u);
+    }
+    for (uint32_t s = 0u; s < col.num_segs; ++s) {
+        const auto &seg = col.h_segs[s];
+        auto push_rows = [&](std::vector<SegTile> &dst, uint32_t tile_rows) {
+            for (uint32_t o = 0u; o < seg.row_count; o += tile_rows) {
+                dst.push_back({s, o, std::min(tile_rows, seg.row_count - o), 0u});
+            }
+        };
+        if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+            if (use_local_dict_swar) {
+                if (seg.num_entries > 1u && seg.bytes_len >= swar_needle_len) {
+                    for (uint32_t o = 0u; o < seg.bytes_len; o += swar_tile_bytes) {
+                        if (seg.bytes_len - o < swar_needle_len) break;
+                        dict_swar_t.push_back(
+                            {s, o, std::min(swar_tile_bytes, seg.bytes_len - o), 0u});
+                    }
+                }
+            } else {
+                for (uint32_t o = 0u; o < seg.num_entries; o += kDictEntryTile) {
+                    dict_et.push_back({s, o, std::min(kDictEntryTile, seg.num_entries - o), 0u});
+                }
+            }
+            push_rows(dict_rt, kLocalDictRowTile);
+        } else if (seg.encoding == TENZZA_VNATIVE_SEG_FSST) {
+            push_rows(fsst_rt, kNativeRowTile);
+        } else {
+            push_rows(uncomp_rt, kNativeRowTile);
+        }
+    }
+
+    const bool need_vbytes = (dst_out->d_valid_bits != nullptr);
+    size_t scan_count = 0u, scan_temp = 0u;
+    if (is_xform) {
+        if (n >= static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
+        }
+        scan_count = static_cast<size_t>(n) + 1u;
+        if (HipFail(tenzza::runtime::prim::ExclusiveSum(nullptr, scan_temp,
+                                                static_cast<const uint32_t *>(nullptr),
+                                                static_cast<uint32_t *>(nullptr), scan_count,
+                                                nullptr))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+    }
+
+    size_t need = kScratchAlign * 2u;
+    if ((needs_pat && !AddPatternScratch(need, hp)) ||
+        (!dict_et.empty() && !AddAligned(need, dict_et.size(), sizeof(SegTile))) ||
+        (!dict_swar_t.empty() && !AddAligned(need, dict_swar_t.size(), sizeof(SegTile))) ||
+        (!dict_rt.empty() && !AddAligned(need, dict_rt.size(), sizeof(SegTile))) ||
+        (!fsst_rt.empty() && !AddAligned(need, fsst_rt.size(), sizeof(SegTile))) ||
+        (!uncomp_rt.empty() && !AddAligned(need, uncomp_rt.size(), sizeof(SegTile))) ||
+        (need_vbytes && !AddAligned(need, static_cast<size_t>(n), 1u)) ||
+        (total_dict > 0u && is_pred && !AddAligned(need, total_dict, 1u)) ||
+        (total_dict > 0u && is_len && !AddAligned(need, total_dict, sizeof(uint32_t))) ||
+        (total_dict > 0u && is_xform &&
+         (!AddAligned(need, total_dict, sizeof(uint32_t)) ||
+          !AddAligned(need, total_dict, sizeof(uint32_t)))) ||
+        (is_xform && (!AddAligned(need, static_cast<size_t>(n), sizeof(uint32_t)) ||
+                      !AddAligned(need, scan_count, sizeof(uint32_t)) ||
+                      !AddAligned(need, scan_temp, 1u)))) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+
+    DefaultStreamFence fence;
+    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need), need, device_id);
+    if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    StreamSyncGuard guard(stream);
+    if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
+    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
+    uint32_t *d_any_null = d_flags;
+    uint32_t *d_non_ascii = d_flags ? (d_flags + 1u) : nullptr;
+    auto *d_total_bytes = is_xform ? ba.Alloc<unsigned long long>(1u) : nullptr;
+    uint32_t *d_row_off = is_xform ? ba.Alloc<uint32_t>(static_cast<size_t>(n)) : nullptr;
+    uint32_t *d_row_len = is_xform ? ba.Alloc<uint32_t>(scan_count) : nullptr;
+    const size_t temp_alloc = is_xform ? AlignUp(scan_temp == 0u ? kScratchAlign : scan_temp) : 0u;
+    void *d_temp = is_xform ? ba.AllocBytes(temp_alloc) : nullptr;
+    uint8_t *d_row_valid = need_vbytes ? ba.Alloc<uint8_t>(static_cast<size_t>(n)) : nullptr;
+    if (!d_flags || (need_vbytes && !d_row_valid) ||
+        (is_xform && (!d_total_bytes || !d_row_off || !d_row_len || !d_temp))) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+
+    guard.dirty = true;
+    if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
+        (is_xform &&
+         (HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream)) ||
+          HipFail(hipMemsetAsync(d_row_len + n, 0, sizeof(uint32_t), stream))))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    if (needs_pat) {
+        const int32_t prc = UploadPattern(hp, ba, stream);
+        if (prc != TENZZA_STRING_OK) return prc;
+    }
+
+    auto up_tiles = [&](const std::vector<SegTile> &ht, SegTile *&dt) -> bool {
+        dt = nullptr;
+        if (ht.empty()) return true;
+        dt = ba.Alloc<SegTile>(ht.size());
+        return dt && !HipFail(hipMemcpyAsync(dt, ht.data(), ht.size() * sizeof(SegTile),
+                                             hipMemcpyHostToDevice, stream));
+    };
+    SegTile *d_det = nullptr, *d_dswar = nullptr, *d_drt = nullptr, *d_frt = nullptr, *d_urt = nullptr;
+    if (!up_tiles(dict_et, d_det) || !up_tiles(dict_swar_t, d_dswar) || !up_tiles(dict_rt, d_drt) ||
+        !up_tiles(fsst_rt, d_frt) || !up_tiles(uncomp_rt, d_urt)) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+
+    const NativeS1View nv = MakeNativeS1View(col);
+    const bool has_local_dict = (total_dict > 0u) && (!dict_et.empty() || !dict_rt.empty() || !dict_swar_t.empty());
+    auto dispatch_mode = [&](auto mode_tag) -> int32_t {
+        constexpr int M = decltype(mode_tag)::value;
+        if (has_local_dict) {
+            uint8_t *d_ep = (M == kModePred) ? ba.Alloc<uint8_t>(total_dict) : nullptr;
+            uint32_t *d_eo = (M == kModeXform) ? ba.Alloc<uint32_t>(total_dict) : nullptr;
+            uint32_t *d_el = (M != kModePred) ? ba.Alloc<uint32_t>(total_dict) : nullptr;
+            if ((M == kModePred && !d_ep) || (M == kModeXform && !d_eo) || (M != kModePred && !d_el)) {
+                return TENZZA_STRING_ERR_DEVICE_ALLOC;
+            }
+            if constexpr (M == kModePred) {
+                if (use_local_dict_swar) {
+                    const int init_byte = (hp.dev.negated != 0u) ? 1 : 0;
+                    if (HipFail(hipMemsetAsync(d_ep, init_byte, total_dict, stream))) {
+                        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+                    }
+                    if (!dict_swar_t.empty()) {
+                        const uint8_t *d_needle = hp.dev.d_pat + hp.dev.seg_offsets[0];
+                        const uint32_t swar_grid =
+                            std::min<uint32_t>(TileGrid(dict_swar_t.size()), 2048u);
+                        if (hp.dev.case_insensitive != 0u) {
+                            LocalDictSwarContainsKernel<true><<<swar_grid, kBlockThreads, 0, stream>>>(
+                                nv, d_dswar, static_cast<uint32_t>(dict_swar_t.size()), d_needle,
+                                swar_needle_len, hp.dev.negated, d_ep);
+                        } else {
+                            LocalDictSwarContainsKernel<false><<<swar_grid, kBlockThreads, 0, stream>>>(
+                                nv, d_dswar, static_cast<uint32_t>(dict_swar_t.size()), d_needle,
+                                swar_needle_len, hp.dev.negated, d_ep);
+                        }
+                    }
+                } else if (!dict_et.empty()) {
+                    LocalDictEntryKernel<M><<<TileGrid(dict_et.size()), kBlockThreads, 0, stream>>>(
+                        nv, d_det, static_cast<uint32_t>(dict_et.size()), op_kind, hp.dev, sp_desc,
+                        d_ep, d_eo, d_el, d_non_ascii);
+                }
+            } else if (!dict_et.empty()) {
+                LocalDictEntryKernel<M><<<TileGrid(dict_et.size()), kBlockThreads, 0, stream>>>(
+                    nv, d_det, static_cast<uint32_t>(dict_et.size()), op_kind, hp.dev, sp_desc, d_ep,
+                    d_eo, d_el, d_non_ascii);
+            }
+            if (!dict_rt.empty()) {
+                LocalDictBroadcastKernel<M><<<TileGrid(dict_rt.size()), kBlockThreads, 0, stream>>>(
+                    nv, d_drt, static_cast<uint32_t>(dict_rt.size()), dst_out->dtype, d_ep, d_eo,
+                    d_el, dst_out->d_data, d_row_off, d_row_len, dst_out->d_lens, d_row_valid,
+                    d_any_null, d_total_bytes);
+            }
+        }
+        if (!fsst_rt.empty()) {
+            FsstEvalKernel<M><<<TileGrid(fsst_rt.size()), kBlockThreads, 0, stream>>>(
+                nv, d_frt, static_cast<uint32_t>(fsst_rt.size()), op_kind, dst_out->dtype, hp.dev,
+                sp_desc, dst_out->d_data, d_row_off, d_row_len, dst_out->d_lens, d_row_valid,
+                d_any_null, d_non_ascii, d_total_bytes);
+        }
+        if (!uncomp_rt.empty()) {
+            UncompFlatEvalKernel<M><<<TileGrid(uncomp_rt.size()), kBlockThreads, 0, stream>>>(
+                nv, d_urt, static_cast<uint32_t>(uncomp_rt.size()), op_kind, dst_out->dtype, hp.dev,
+                sp_desc, dst_out->d_data, d_row_off, d_row_len, dst_out->d_lens, d_row_valid,
+                d_any_null, d_non_ascii, d_total_bytes);
+        }
+        return TENZZA_STRING_OK;
+    };
+
+    const int32_t mrc = is_pred ? dispatch_mode(std::integral_constant<int, kModePred>{})
+                      : is_len  ? dispatch_mode(std::integral_constant<int, kModeLen>{})
+                                : dispatch_mode(std::integral_constant<int, kModeXform>{});
+    if (mrc != TENZZA_STRING_OK) return mrc;
+
+    if (need_vbytes) {
+        PackValidBytesToBitmaskKernel<<<GridBlocksFor((n + 63ULL) >> 6u), kBlockThreads, 0, stream>>>(
+            d_row_valid, n, dst_out->d_valid_bits, d_any_null);
+    }
+
+    struct XMeta { uint32_t any_null, non_ascii; unsigned long long total_bytes; };
+    auto *hm = reinterpret_cast<XMeta *>(sc.h_meta());
+    hm->total_bytes = 0ULL;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(hipMemcpyAsync(&hm->any_null, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
+                               stream)) ||
+        (is_xform && HipFail(hipMemcpyAsync(&hm->total_bytes, d_total_bytes,
+                                            sizeof(unsigned long long), hipMemcpyDeviceToHost,
+                                            stream))) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    guard.dirty = false;
+    if (case_mode != 0 && hm->non_ascii != 0u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+
+    if (is_xform) {
+        const uint64_t total_bytes = static_cast<uint64_t>(hm->total_bytes);
+        const int32_t crc = CheckOutCap(total_bytes, n, dst_out);
+        if (crc != TENZZA_STRING_OK) return crc;
+        guard.dirty = true;
+        size_t exec_temp = temp_alloc;
+        if (HipFail(tenzza::runtime::prim::ExclusiveSum(d_temp, exec_temp, d_row_len, dst_out->d_offs,
+                                                scan_count, stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        if (total_bytes > 0u) {
+            auto *d_chars = static_cast<uint8_t *>(dst_out->d_data);
+            auto launch_copy = [&](auto cm_tag) {
+                constexpr int CM = decltype(cm_tag)::value;
+                if (!dict_rt.empty()) {
+                    SegSliceCopyKernel<CM><<<TileGrid(dict_rt.size()), kBlockThreads, 0, stream>>>(
+                        nv, d_drt, static_cast<uint32_t>(dict_rt.size()), d_row_off, d_row_len,
+                        dst_out->d_offs, d_chars);
+                }
+                if (!fsst_rt.empty()) {
+                    FsstTransformCopyKernel<CM><<<TileGrid(fsst_rt.size()), kBlockThreads, 0, stream>>>(
+                        nv, d_frt, static_cast<uint32_t>(fsst_rt.size()), d_row_off, d_row_len,
+                        dst_out->d_offs, d_chars);
+                }
+                if (!uncomp_rt.empty()) {
+                    SegSliceCopyKernel<CM><<<TileGrid(uncomp_rt.size()), kBlockThreads, 0, stream>>>(
+                        nv, d_urt, static_cast<uint32_t>(uncomp_rt.size()), d_row_off, d_row_len,
+                        dst_out->d_offs, d_chars);
+                }
+            };
+            if (case_mode == 1) launch_copy(std::integral_constant<int, 1>{});
+            else if (case_mode == 2) launch_copy(std::integral_constant<int, 2>{});
+            else if (case_mode == 3) launch_copy(std::integral_constant<int, 3>{});
+            else if (case_mode == 4) launch_copy(std::integral_constant<int, 4>{});
+            else launch_copy(std::integral_constant<int, 0>{});
+            if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        if (HipFail(hipStreamSynchronize(stream))) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        guard.dirty = false;
+        dst_out->byte_count = total_bytes;
+    }
+
+    dst_out->row_count = n;
+    dst_out->has_nulls = (hm->any_null != 0u) ? 1u : 0u;
+    return TENZZA_STRING_OK;
+}
+
+void BuildLocalDictPredPlan(const GpuVarcharNativeCompCol &col, int32_t op_kind,
+                            const HostPreparedPattern &hp, LocalDictPredPlan &plan) {
+    plan = LocalDictPredPlan{};
+    const bool is_pure_literal_contains =
+        (hp.dev.has_wildcard == 0u) && (hp.dev.num_segments == 1u) &&
+        (hp.dev.seg_lengths[0] >= 1u) && (hp.dev.seg_lengths[0] <= kSwarMaxNeedle) &&
+        ((op_kind == TENZZA_STR_OP_CONTAINS) ||
+         (op_kind == TENZZA_STR_OP_LIKE_MULTI_PERCENT && hp.dev.anchored_start == 0u &&
+          hp.dev.anchored_end == 0u));
+    plan.use_swar = is_pure_literal_contains && (col.total_local_entries > 0ULL);
+    uint64_t total_local_dict_bytes = 0ULL;
+    if (plan.use_swar) {
+        for (uint32_t s = 0u; s < col.num_segs; ++s) {
+            const auto &seg = col.h_segs[s];
+            if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT &&
+                seg.valid_kind != TENZZA_VALID_ALL_NULL && seg.num_entries > 1u) {
+                total_local_dict_bytes += static_cast<uint64_t>(seg.bytes_len);
+            }
+        }
+    }
+    const uint32_t swar_tile_bytes =
+        (total_local_dict_bytes > (256ULL << 20u))   ? (kSwarChunkBytes * 64u)
+        : (total_local_dict_bytes > (64ULL << 20u))  ? (kSwarChunkBytes * 16u)
+                                                     : kSwarChunkBytes;
+    plan.swar_needle_len = plan.use_swar ? hp.dev.seg_lengths[0] : 0u;
+    if (plan.use_swar) {
+        plan.dict_swar_t.reserve(static_cast<size_t>(total_local_dict_bytes / swar_tile_bytes) +
+                                 col.num_segs + 16u);
+    }
+    for (uint32_t s = 0u; s < col.num_segs; ++s) {
+        const auto &seg = col.h_segs[s];
+        if (seg.encoding != TENZZA_VNATIVE_SEG_LOCAL_DICT) continue;
+        if (plan.use_swar) {
+            if (seg.valid_kind != TENZZA_VALID_ALL_NULL && seg.num_entries > 1u &&
+                seg.bytes_len >= plan.swar_needle_len) {
+                for (uint32_t o = 0u; o < seg.bytes_len; o += swar_tile_bytes) {
+                    if (seg.bytes_len - o < plan.swar_needle_len) break;
+                    plan.dict_swar_t.push_back(
+                        {s, o, std::min(swar_tile_bytes, seg.bytes_len - o), 0u});
+                }
+            }
+        } else {
+            for (uint32_t o = 0u; o < seg.num_entries; o += kDictEntryTile) {
+                plan.dict_et.push_back({s, o, std::min(kDictEntryTile, seg.num_entries - o), 0u});
+            }
+        }
+    }
+}
+
+int32_t LaunchLocalDictPredEval(const GpuVarcharNativeCompCol &col, const NativeS1View &nv,
+                                int32_t op_kind, HostPreparedPattern &hp,
+                                const LocalDictPredPlan &plan, bool has_all_null_local_dict,
+                                BumpAlloc &ba, hipStream_t stream, uint8_t *d_epred) {
+    const int32_t prc = UploadPattern(hp, ba, stream);
+    if (prc != TENZZA_STRING_OK) return prc;
+
+    const size_t total_dict = static_cast<size_t>(col.total_local_entries);
+    if (plan.use_swar) {
+        const int init_byte = (hp.dev.negated != 0u) ? 1 : 0;
+        if (HipFail(hipMemsetAsync(d_epred, init_byte, total_dict, stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        if (!plan.dict_swar_t.empty()) {
+            SegTile *d_dswar = ba.Alloc<SegTile>(plan.dict_swar_t.size());
+            if (!d_dswar ||
+                HipFail(hipMemcpyAsync(d_dswar, plan.dict_swar_t.data(),
+                                       plan.dict_swar_t.size() * sizeof(SegTile),
+                                       hipMemcpyHostToDevice, stream))) {
+                return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            }
+            const uint8_t *d_needle = hp.dev.d_pat + hp.dev.seg_offsets[0];
+            const uint32_t swar_grid =
+                std::min<uint32_t>(TileGrid(plan.dict_swar_t.size()), 2048u);
+            if (hp.dev.case_insensitive != 0u) {
+                LocalDictSwarContainsKernel<true>
+                    <<<swar_grid, kBlockThreads, 0, stream>>>(
+                        nv, d_dswar, static_cast<uint32_t>(plan.dict_swar_t.size()), d_needle,
+                        plan.swar_needle_len, hp.dev.negated, d_epred);
+            } else {
+                LocalDictSwarContainsKernel<false>
+                    <<<swar_grid, kBlockThreads, 0, stream>>>(
+                        nv, d_dswar, static_cast<uint32_t>(plan.dict_swar_t.size()), d_needle,
+                        plan.swar_needle_len, hp.dev.negated, d_epred);
+            }
+        }
+        if (hp.dev.negated != 0u || has_all_null_local_dict) {
+            ZeroLocalDictNullPredKernel<<<GridBlocksFor(col.num_segs), kBlockThreads, 0, stream>>>(
+                nv.d_segs, col.num_segs, d_epred);
+        }
+    } else {
+        if (!plan.dict_et.empty()) {
+            SegTile *d_det = ba.Alloc<SegTile>(plan.dict_et.size());
+            if (!d_det ||
+                HipFail(hipMemcpyAsync(d_det, plan.dict_et.data(),
+                                       plan.dict_et.size() * sizeof(SegTile),
+                                       hipMemcpyHostToDevice, stream))) {
+                return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            }
+            const SliceParamsDev empty_sp{};
+            LocalDictEntryKernel<kModePred>
+                <<<TileGrid(plan.dict_et.size()), kBlockThreads, 0, stream>>>(
+                    nv, d_det, static_cast<uint32_t>(plan.dict_et.size()), op_kind, hp.dev,
+                    empty_sp, d_epred, nullptr, nullptr, nullptr);
+        }
+        if (has_all_null_local_dict) {
+            ZeroLocalDictNullPredKernel<<<GridBlocksFor(col.num_segs), kBlockThreads, 0, stream>>>(
+                nv.d_segs, col.num_segs, d_epred);
+        }
+    }
+    return HipFail(hipGetLastError()) ? TENZZA_STRING_ERR_KERNEL_LAUNCH : TENZZA_STRING_OK;
+}
+
+} // namespace tenzza::string::s1
+
+extern "C" {
+
+int32_t tenzza_string_local_dict_count_pred(const TenzzaColumnView *str_col, int32_t op_kind,
+                                                const TenzzaLikePatternDesc *pattern_or_null,
+                                                uint64_t *h_count_out, int32_t device_id) {
+    using namespace tenzza::string::s1;
+    if (!str_col || !h_count_out) return TENZZA_STRING_ERR_INVALID_ARG;
+    *h_count_out = 0ULL;
+    if (str_col->dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_STRING_ERR_INVALID_ARG;
+    if (!IsPredOp(op_kind)) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+    if (!pattern_or_null) return TENZZA_STRING_ERR_INVALID_ARG;
+    if (pattern_or_null->collation_is_non_binary != 0u) {
+        return TENZZA_STRING_ERR_NON_BINARY_COLLATION;
+    }
+    if (str_col->storage_kind != TENZZA_STORAGE_VARCHAR_NATIVE_REF) {
+        return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+    }
+    const int32_t drc = ValidateDevice(device_id);
+    if (drc != TENZZA_STRING_OK) return drc;
+    if (device_id != 0) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+
+    HostPreparedPattern hp;
+    const int32_t prc = PreparePatternHost(op_kind, pattern_or_null, hp);
+    if (prc != TENZZA_STRING_OK) return prc;
+
+    TenzzaColKey key{str_col->store_table_hash,
+               (str_col->store_table_rows != 0u) ? str_col->store_table_rows : str_col->row_count,
+               str_col->store_col_idx, 0u};
+    auto entry = tenzza::storage::internal::Store().Find(key);
+    if (!entry || entry->layout != TENZZA_COL_VARCHAR_NATIVE_COMP || !entry->vnative) {
+        return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+    }
+    const GpuVarcharNativeCompCol &col = *entry->vnative;
+    if (str_col->row_count != 0u && str_col->row_count != col.total_rows) {
+        return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+    }
+    const LocalDictEligibility elig = CheckAllLocalDictEligibility(col);
+    if (!elig.eligible) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+
+    return EvalLocalDictCountPred(col, elig, op_kind, hp, h_count_out, device_id);
+}
+
+int32_t tenzza_string_eval_pred_bitmask(const TenzzaColumnView *str_col,
+                                         const TenzzaStringOpDesc *ops, uint32_t num_ops,
+                                         const uint64_t *d_in_mask_or_null, uint64_t *d_out_mask,
+                                         uint8_t intersect, int32_t device_id) {
+    return tenzza::string::s1::DispatchStringEvalPredBitmask(
+        str_col, ops, num_ops, d_in_mask_or_null, d_out_mask, intersect, device_id);
+}
+
+} // extern "C"

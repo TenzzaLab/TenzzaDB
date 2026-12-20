@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: Apache-2.0
+// Pure C++23 Host ABI Canary: compiles all 12 pure-C11 TenzzaDB ABI headers under
+// -std=c++23 -Wall -Wextra -Werror and statically verifies wire/ABI layout invariants.
+
+#include "tenzza_agg_api.h"
+#include "tenzza_expr_api.h"
+#include "tenzza_join_api.h"
+#include "tenzza_primitives_api.h"
+#include "tenzza_setop_api.h"
+#include "tenzza_sort_api.h"
+#include "tenzza_storage_api.h"
+#include "tenzza_string_api.h"
+#include "tenzza_types.h"
+#include "tenzza_tzdb_format.h"
+#include "tenzza_version.h"
+#include "tenzza_window_api.h"
+
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+
+namespace tenzza::canary {
+
+// Exercise C++23 language/library features (uz literal, std::to_underlying, std::byteswap, if consteval).
+consteval bool VerifyCoreAbiLayout() {
+    constexpr auto kExpectedColumnViewBytes = 104uz;
+    constexpr auto kExpectedVtableSlots = 27uz;
+    if consteval {
+        static_assert(TENZZA_ABI_VERSION == 1u);
+        static_assert(std::to_underlying(TENZZA_BACKEND_UNKNOWN) == 0);
+        static_assert(std::to_underlying(TENZZA_BACKEND_CUDA) == 1);
+        static_assert(std::to_underlying(TENZZA_BACKEND_ROCM) == 2);
+        static_assert(std::to_underlying(TENZZA_BACKEND_METAL) == 3);
+
+        static_assert(sizeof(TenzzaDeviceInfo::unified_memory) == 1uz);
+        static_assert(offsetof(TenzzaDeviceInfo, unified_memory) < sizeof(TenzzaDeviceInfo));
+        static_assert(sizeof(TenzzaDeviceInfo::name) == 128uz);
+
+        static_assert(std::is_same_v<TenzzaStream, void *>);
+        static_assert(sizeof(TenzzaColumnView) == kExpectedColumnViewBytes);
+        static_assert(offsetof(TenzzaColumnView, d_data) == 0uz);
+        static_assert(offsetof(TenzzaColumnView, d_offs) == 8uz);
+        static_assert(offsetof(TenzzaColumnView, d_lens) == 16uz);
+        static_assert(offsetof(TenzzaColumnView, d_valid_bits) == 24uz);
+        static_assert(offsetof(TenzzaColumnView, store_table_hash) == 64uz);
+        static_assert(offsetof(TenzzaColumnView, store_table_rows) == 72uz);
+        static_assert(offsetof(TenzzaColumnView, store_col_idx) == 80uz);
+        static_assert(offsetof(TenzzaColumnView, d_indexed_row_ids) == 88uz);
+
+        static_assert(std::to_underlying(TENZZA_PRED_EQ) == 0);
+        static_assert(std::to_underlying(TENZZA_PRED_NE) == 1);
+        static_assert(std::to_underlying(TENZZA_PRED_IN) == 6);
+
+        static_assert(sizeof(TenzzaColumnStoreAPI) == kExpectedVtableSlots * sizeof(void (*)(void)));
+        static_assert(sizeof(TenzzaExprProgramDesc) <= TENZZA_EXPR_MAX_PROGRAM_BYTES);
+        static_assert(TENZZA_AGG_ABI_VERSION == TENZZA_ABI_VERSION);
+        static_assert(TENZZA_JOIN_ABI_VERSION == TENZZA_ABI_VERSION);
+        static_assert(TENZZA_SORT_ABI_VERSION == TENZZA_ABI_VERSION);
+        static_assert(TENZZA_WINDOW_ABI_VERSION == TENZZA_ABI_VERSION);
+        static_assert(TENZZA_SETOP_ABI_VERSION == TENZZA_ABI_VERSION);
+        static_assert(TENZZA_STRING_ABI_VERSION == TENZZA_ABI_VERSION);
+        static_assert(TENZZA_EXPR_ABI_VERSION == TENZZA_ABI_VERSION);
+        static_assert(TENZZA_PRIMITIVES_ABI_VERSION == TENZZA_ABI_VERSION);
+
+        // Byte-exact TZDB0001 / TZMB / TZFT wire format invariants.
+        constexpr std::string_view kMagic{TZDB_MAGIC_STR, TZDB_MAGIC_BYTES};
+        static_assert(kMagic == "TZDB0001");
+        static_assert(TZDB_OUTER_FRAME_MAGIC == 0x424D5A54u);
+        static_assert(TZDB_FOOTER_MAGIC == 0x54465A54u);
+        static_assert(std::byteswap(TZDB_OUTER_FRAME_MAGIC) == 0x545A4D42u);
+        static_assert(std::byteswap(TZDB_FOOTER_MAGIC) == 0x545A4654u);
+        static_assert(TZDB_SUPERBLOCK_BYTES == 4096u);
+        static_assert(TZDB_MICROBLOCK_BYTES == 131072u);
+    }
+    return true;
+}
+
+static_assert(VerifyCoreAbiLayout());
+
+uint32_t CanaryVersionStamp() noexcept {
+    TenzzaDeviceInfo info{};
+    info.backend_kind = TENZZA_BACKEND_METAL;
+    info.unified_memory = 1u;
+    TenzzaColumnView view{};
+    view.store_table_hash = TENZZA_RXREP_OUT_MODE_MAGIC;
+    view.store_col_idx = TENZZA_RXREP_OUT_LENGTH_UTF8;
+    return static_cast<uint32_t>(info.backend_kind) +
+           static_cast<uint32_t>(info.unified_memory) +
+           static_cast<uint32_t>(view.store_col_idx) + TENZZA_ABI_VERSION;
+}
+
+} // namespace tenzza::canary

@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: Apache-2.0
+// Extended dlsym accessors for GPU String Engine symbols resolved by string_expr_loader.cpp
+// (`tenzza_string_regexp_replace`, `tenzza_string_fused_chain`, `tenzza_string_eval_pred_bitmask`).
+// Strict -std=c++11.
+#pragma once
+
+#include "tenzza_string_api.h"
+
+namespace duckdb {
+namespace tenzza {
+
+typedef int32_t (*TenzzaStringRegexpReplaceFn)(
+    const TenzzaColumnView *src_col, const char *h_pattern, uint32_t pattern_len,
+    const char *h_rewrite, uint32_t rewrite_len, const char *h_options_or_null,
+    uint32_t options_len, uint64_t slice_row_offset, uint64_t slice_row_count,
+    TenzzaColumnView *dst_out, int32_t device_id);
+
+typedef int32_t (*TenzzaStringFusedChainFn)(const TenzzaColumnView *src_col,
+                                            const TenzzaFusedStringChainDesc *desc,
+                                            TenzzaColumnView *dst_out, int32_t device_id);
+
+typedef int32_t (*TenzzaStringEvalPredBitmaskFn)(const TenzzaColumnView *str_col,
+                                                 const TenzzaStringOpDesc *ops, uint32_t num_ops,
+                                                 const uint64_t *d_in_mask_or_null,
+                                                 uint64_t *d_out_mask, uint8_t intersect,
+                                                 int32_t device_id);
+
+// Lock-free atomic check: true iff libtenzza_engine was already loaded via this loader.
+// NEVER triggers dlopen.
+bool IsStringExprEngineLoadedNow();
+
+TenzzaStringRegexpReplaceFn GetStringRegexpReplaceFn();
+TenzzaStringFusedChainFn GetStringFusedChainFn();
+TenzzaStringEvalPredBitmaskFn GetStringEvalPredBitmaskFn();
+
+} // namespace tenzza
+} // namespace duckdb

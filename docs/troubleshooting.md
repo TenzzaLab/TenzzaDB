@@ -1,145 +1,110 @@
 # Troubleshooting
 
-Troubleshooting guide for **TenzzaDB *(formerly TQEX)***. *(Internal package, DuckDB extension, and environment variable names retain the `tqex` prefix.)*
+Troubleshooting guide for **TenzzaDB**.
 
-## TQEX DuckDB extension is missing
+## `tenzza.duckdb_extension` is missing
 
-TenzzaDB is distributed as a source-only package (`tqex`) and does not bundle `tqex_planner.duckdb_extension` or the native GPU/CPU libraries. If you see:
-
-```text
-TQEX DuckDB extension (tqex_planner.duckdb_extension) is missing.
-```
-
-Build both native layers from the repository root:
+TenzzaDB is currently built from source (`python/tenzza/` does not bundle precompiled `.duckdb_extension` or `libtenzza_engine.so` binaries yet). Build all native layers from the repo root:
 
 ```bash
 make setup
 make build
-# Or rebuild just the DuckDB extension:
-env PATH="$PWD/.venv/bin:$PATH" make -C duckdb_extension
+# Or rebuild only the DuckDB extension:
+env PATH="$PWD/.venv/bin:$PATH" GEN=ninja make -C extension
 ```
 
-The build writes `duckdb_extension/build/release/extension/tqex_planner/tqex_planner.duckdb_extension`. If you run `tenzza` / `tqex` from outside the repository checkout, either use the editable install created by `make setup` or set `TQEX_DUCKDB_EXTENSION=/path/to/tqex_planner.duckdb_extension`.
+The build writes `extension/build/release/extension/tenzza/tenzza.duckdb_extension` and `engine/build/libtenzza_engine.so`. If running outside the checkout, use the editable install from `make setup` or set `TENZZA_EXTENSION_PATH` / `TENZZA_ENGINE_LIBRARY`.
 
 ---
 
-## DuckDB extension build fails (`third_party/` missing or ABI mismatch)
+## Extension build fails (`third_party/` missing or ABI mismatch)
 
-`make setup` clones the exact pinned DuckDB v1.3.0 sources into `third_party/duckdb` and `third_party/extension-ci-tools`. If either directory is missing or out of sync:
+`make setup` clones stock DuckDB `v1.3.0` into `third_party/duckdb` and `third_party/extension-ci-tools`. If either directory is missing or out of sync:
 
 ```bash
 make setup
 make build
 ```
 
-Or clone them manually at tag `v1.3.0`:
-
-```bash
-git clone --depth 1 --branch v1.3.0 https://github.com/duckdb/duckdb.git third_party/duckdb
-git clone --depth 1 --branch v1.3.0 https://github.com/duckdb/extension-ci-tools.git third_party/extension-ci-tools
-env PATH="$PWD/.venv/bin:$PATH" make -C duckdb_extension
-```
-
-The extension is built strictly against `duckdb==1.3.0` and resolves DuckDB symbols from the host Python wheel (`RTLD_GLOBAL` on Linux). Mixing a different `duckdb` Python package version will cause ABI/symbol errors.
+The extension compiles strictly against `duckdb==1.3.0` (`-std=c++11`, zero patches to `third_party/duckdb`) and resolves symbols from the host DuckDB wheel (`RTLD_GLOBAL` on Linux). Mixing a different `duckdb` Python package version will cause ABI/symbol errors.
 
 ---
 
 ## CUDA SM architecture auto-detection & `CUDA_ARCH_LIST`
 
-`native/Makefile` and `native/CMakeLists.txt` automatically detect the active GPU compute capability via `torch.cuda.get_device_capability(0)` (falling back to `nvidia-smi --query-gpu=compute_cap`, and to multi-arch `75;80;86;89;90` if no GPU is attached at build time).
+`engine/Makefile` and `engine/CMakeLists.txt` detect the local GPU natively via `nvidia-smi --query-gpu=compute_cap` / `nvcc` / `hipconfig` with **zero `torch` dependency**.
 
-- **Cross-compiling or building for a specific GPU** (e.g., A100 SM 8.0, RTX 4090 SM 8.9, H100 SM 9.0, T4 SM 7.5):
-
-```bash
-make build CUDA_ARCH_LIST=8.0
-# Or multiple architectures:
-make -C native CUDA_ARCH_LIST="8.0;8.9;9.0"
-```
-
-- **CPU-only build (skipping CUDA kernels)**:
-
-```bash
-make setup CPU=1
-make -C native CUDA_ARCH_LIST=""
-env PATH="$PWD/.venv/bin:$PATH" make -C duckdb_extension
-```
-
-- **Stale CMake cache after switching GPU or PyTorch wheel**: run `make clean && make build`.
+- **Build for a specific GPU SM** (e.g., A100 `8.0`, RTX 4090 `8.9`, H100 `9.0`, T4 `7.5`):
+  ```bash
+  make build CUDA_ARCH_LIST=8.9
+  # Multi-architecture release fatbin:
+  make build-release-fatbin
+  ```
+- **Stale CMake cache after switching GPU or toolkit**: run `make clean && make build`.
 
 ---
 
 ## AMD ROCm HIP builds
 
-On Linux with ROCm-enabled PyTorch and the HIP toolchain (CMake 3.21+), `make -C native` automatically enables `TQEX_ROCM_STRING_KERNELS=ON` and builds both `libtqex_rocm_fast.so` (zero LibTorch) and `libtqex_libtorch.so` inside `native/build/`.
+On Linux with an AMD ROCm HIP toolchain (`hipconfig` / `/opt/rocm`), `make -C engine` automatically configures `TENZZA_GPU_BACKEND_ROCM` and builds `engine/build/libtenzza_engine.so` linking only `hip::host` + standard system libraries (zero LibTorch).
 
-- PyTorch on ROCm still addresses AMD GPUs as `cuda:0` (`--device cuda:0`).
-- To disable query-local GPU kernels for an A/B reference build, pass `TQEX_ROCM_STRING_KERNELS=OFF` to `make -C native`. A subsequent ordinary `make -C native` re-enables them automatically.
+- Address AMD GPUs with `--device auto`, `--device gpu:0`, or `--device cuda:0`.
 - Before committing any `.hip` or GPU header changes, run `.venv/bin/python scripts/ci/check_rocm_portability.py` (included in `make lint`).
 
 ---
 
-## `--mode tqex-gpu` fails on CPU-only host or unavailable GPU
+## Offline TileLang Codegen (`CODEGEN_PYTHON`)
 
-`--mode tqex-gpu` never silently downgrades to CPU. If no CUDA/ROCm GPU is visible (`CUDA_VISIBLE_DEVICES=""`, invalid `--device cuda:99`, or CPU-only wheel), `tenzza sql` / `tqex sql` exits with code `1` and suggests:
+The runtime `.venv` is intentionally **100% zero-`torch`**. To run byte-exact TileLang codegen verification (`--verify-codegen`) or regenerate `engine/tilelang/generated_kernels.{hpp,cu,hip}`, point `CODEGEN_PYTHON` to an isolated virtualenv that has `tilelang` installed:
 
-- Native CPU execution: `--mode tqex-hybrid --device cpu`
-- Automatic whole-query engine selection with DuckDB fallback: `--mode auto`
+```bash
+make lint REQUIRE_CODEGEN=0                                          # pure CPU AST sync in .venv
+make lint REQUIRE_CODEGEN=1 CODEGEN_PYTHON=.venv-codegen/bin/python  # byte-exact 5/5 TileLang verify
+```
 
-Verify GPU visibility before running GPU workloads:
+---
+
+## `--mode gpu` fails on CPU-only host or unavailable GPU
+
+`--mode gpu` never silently downgrades to CPU. If no CUDA/ROCm GPU is visible (`CUDA_VISIBLE_DEVICES=""` or invalid `--device gpu:99`), `tenzza sql` exits with code `1`. Use `--mode auto` (allows DuckDB CPU fallback) or `--mode duckdb --device cpu`.
+
+Verify GPU visibility with TenzzaDB's built-in zero-`torch` probe:
 
 ```bash
 nvidia-smi
-.venv/bin/python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_capability(0) if torch.cuda.is_available() else None)"
+.venv/bin/python -c "from tenzza._probe import gpu_device_count, is_gpu_available; print(gpu_device_count(), is_gpu_available())"
 ```
 
 ---
 
-## `NATIVE_PLAN_UNAVAILABLE` under `--require-native`
+## Unsupported SQL under `--require-native`
 
-When `--require-native` is set, any SQL shape without a complete native lowering (for example, window functions, recursive CTEs, or unbounded `ORDER BY` without `LIMIT`) fails closed at prepare time instead of falling back. Inspect the exact support reason and path:
+When `--require-native` (`SET tenzza_required=true`) is set, unsupported shapes fail closed at prepare time instead of falling back. Inspect diagnostics:
 
 ```sql
-SELECT requested_mode, selected_engine, support_code, support_message, support_plan_path, kernel_tier, operator_family
-FROM tqex_hook_status();
+SELECT execution_mode, selected_engine, support_code, support_message, kernel_tier, operator_family, physical_variant
+FROM tenzza_status();
 ```
 
-Use `--mode auto` (without `--require-native`) to allow unsupported queries to fall back cleanly to DuckDB 1.3.0 (`kernel_tier = "duckdb_fallback"`), or consult [docs/operator-support-matrix.md](operator-support-matrix.md) to check supported shapes.
+Switch to `SET tenzza_execution_mode='auto'; SET tenzza_required=false;` to allow clean DuckDB 1.3.0 fallback.
 
 ---
 
-## Persistent GPU column store not activating (`--read-only` residency)
+## Dynamic CPU Threads, Memory Limit & Concurrent Connections
 
-Persistent GPU column-store residency (`COL_FIXED`, `COL_VARCHAR_DICT`, `COL_VARCHAR_COMP`, 64K-row ZoneMaps) and storage metadata fast paths (`storage_minmax`, `storage_pruned_empty`) activate **only on `--read-only` checkpointed DuckDB tables**.
-
-If repeated GPU queries on your database run in `tcr_pipeline` instead of `fused`:
-
-1. Run `CHECKPOINT;` once after loading data into the `.duckdb` file so row groups are persisted to disk.
-2. Open the database with `--read-only` (`tqex.connect(db, mode="tqex-gpu", device="cuda:0", read_only=True)`).
-3. Verify `TQEX_GPU_COLUMN_STORE` is not set to `0`.
-4. Confirm with `--show-status` that `kernel_tier` reports `"fused"` and `operator_family` matches the expected entry in [docs/operator-support-matrix.md](operator-support-matrix.md).
-
----
-
-## DuckDB CPU thread cap, memory limit & spill directory
-
-- `--cpu-threads` accepts `1..8` (default `8`). Values outside `1..8` are rejected before opening DuckDB.
-- `--memory-limit` defaults to `6GB` (format `<positive int>(KB|MB|GB|TB)`, e.g., `--memory-limit 16GB`). For large analytical queries or concurrent fallback workloads, pass a larger `--memory-limit` together with `--temp-directory /tmp/tqex-spill`.
-- DuckDB disallows two simultaneous connections with different thread configurations to the same database file in the same process; close any oracle/loader connection before opening `tqex.connect()` on the same file.
+- CPU threads default dynamically to host cores (`os.cpu_count()` / `std::thread::hardware_concurrency()`); override with `--cpu-threads` or `TENZZA_MAX_CPU_THREADS`.
+- `--memory-limit` defaults to `6GB` (e.g., `--memory-limit 16GB` with `--temp-directory /tmp/tenzza-spill`).
+- DuckDB disallows two simultaneous connections with different thread configurations to the same database file in the same process; close any loader/oracle connection before opening a new connection with different `threads`.
 
 ---
 
 ## WSL2 GPU bridge errors
 
-Errors such as `dxgkio_create_allocation`, `WSL Relay: write failed`, `GPU access blocked by the operating system`, or sudden `Out of memory: Killed process` usually indicate a Windows/WSL GPU bridge or host RAM issue. From Windows PowerShell:
+Errors such as `dxgkio_create_allocation`, `WSL Relay: write failed`, or `GPU access blocked by the operating system` indicate a Windows/WSL GPU bridge issue. From Windows PowerShell:
 
 ```powershell
 wsl --shutdown
 wsl --update
 ```
 
-Re-enter WSL and run a minimal probe before launching large workloads:
-
-```bash
-nvidia-smi
-.venv/bin/python -c "import torch; x = torch.arange(1024, device='cuda:0'); print((x * x).sum().item())"
-```
+Re-enter WSL and verify GPU visibility via `nvidia-smi` and `.venv/bin/python -c "from tenzza._probe import is_gpu_available; print(is_gpu_available())"`.

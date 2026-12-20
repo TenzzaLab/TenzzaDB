@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "tenzza_execution_mode.hpp"
+#include "tenzza_optimizer_hook.hpp"
+
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/database.hpp"
+
+#include <cctype>
+#include <stdexcept>
+
+namespace duckdb {
+namespace tenzza {
+
+namespace {
+
+void ValidateExecutionMode(ClientContext &context, SetScope scope, Value &parameter) {
+    (void)scope;
+    ParseTenzzaExecutionMode(parameter.ToString());
+    GetOrCreateTenzzaState(context)->MarkHookOptIn();
+}
+
+void ValidateRequired(ClientContext &context, SetScope scope, Value &parameter) {
+    (void)scope;
+    (void)parameter;
+    GetOrCreateTenzzaState(context)->MarkHookOptIn();
+}
+
+void ValidateDevice(ClientContext &context, SetScope scope, Value &parameter) {
+    (void)scope;
+    NormalizeTenzzaDevice(parameter.ToString());
+    GetOrCreateTenzzaState(context)->MarkHookOptIn();
+}
+
+void ValidateFusionPolicy(ClientContext &context, SetScope scope, Value &parameter) {
+    (void)scope;
+    ParseTenzzaFusionPolicy(parameter.ToString());
+    GetOrCreateTenzzaState(context)->MarkHookOptIn();
+}
+
+string ParseIndexedDevice(const string &raw, const string &normalized, const string &prefix) {
+    const string suffix = normalized.substr(prefix.size());
+    if (suffix.empty()) {
+        throw InvalidInputException(
+            "invalid tenzza_device '%s'; expected auto, cpu, gpu, cuda:N, or gpu:N", raw);
+    }
+    for (size_t i = 0; i < suffix.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(suffix[i]))) {
+            throw InvalidInputException(
+                "invalid tenzza_device '%s'; expected auto, cpu, gpu, cuda:N, or gpu:N", raw);
+        }
+    }
+    try {
+        size_t pos = 0;
+        const long long parsed = std::stoll(suffix, &pos, 10);
+        if (pos != suffix.size() || parsed < 0 || parsed > NumericLimits<int32_t>::Maximum()) {
+            throw std::out_of_range("GPU device index out of range");
+        }
+        return prefix + std::to_string(parsed);
+    } catch (const std::exception &exception) {
+        throw InvalidInputException("invalid tenzza_device '%s': %s", raw, exception.what());
+    }
+}
+
+} // namespace
+
+TenzzaExecutionMode ParseTenzzaExecutionMode(const string &value) {
+    const auto normalized = StringUtil::Lower(value);
+    if (normalized == "duckdb") {
+        return TenzzaExecutionMode::DUCKDB;
+    }
+    if (normalized == "gpu") {
+        return TenzzaExecutionMode::GPU;
+    }
+    if (normalized == "auto") {
+        return TenzzaExecutionMode::AUTO;
+    }
+    throw InvalidInputException(
+        "invalid tenzza_execution_mode '%s'; expected auto, duckdb, or gpu", value);
+}
+
+const char *TenzzaExecutionModeName(TenzzaExecutionMode mode) {
+    switch (mode) {
+    case TenzzaExecutionMode::DUCKDB:
+        return "duckdb";
+    case TenzzaExecutionMode::GPU:
+        return "gpu";
+    case TenzzaExecutionMode::AUTO:
+        return "auto";
+    }
+    throw InternalException("unknown Tenzza execution mode");
+}
+
+TenzzaExecutionMode GetTenzzaExecutionMode(ClientContext &context) {
+    Value value;
+    if (!context.TryGetCurrentSetting("tenzza_execution_mode", value) || value.IsNull()) {
+        return TenzzaExecutionMode::AUTO;
+    }
+    return ParseTenzzaExecutionMode(value.ToString());
+}
+
+string NormalizeTenzzaDevice(const string &value) {
+    const auto normalized = StringUtil::Lower(value);
+    if (normalized == "auto" || normalized == "cpu" || normalized == "gpu") {
+        return normalized;
+    }
+    if (StringUtil::StartsWith(normalized, "cuda:")) {
+        return ParseIndexedDevice(value, normalized, "cuda:");
+    }
+    if (StringUtil::StartsWith(normalized, "gpu:")) {
+        return ParseIndexedDevice(value, normalized, "gpu:");
+    }
+    throw InvalidInputException(
+        "invalid tenzza_device '%s'; expected auto, cpu, gpu, cuda:N, or gpu:N", value);
+}
+
+string GetTenzzaDevice(ClientContext &context) {
+    Value value;
+    if (!context.TryGetCurrentSetting("tenzza_device", value) || value.IsNull()) {
+        return "auto";
+    }
+    return NormalizeTenzzaDevice(value.ToString());
+}
+
+bool IsTenzzaRequired(ClientContext &context) {
+    Value value;
+    return context.TryGetCurrentSetting("tenzza_required", value) && !value.IsNull() &&
+           BooleanValue::Get(value);
+}
+
+TenzzaFusionPolicy ParseTenzzaFusionPolicy(const string &value) {
+    const auto normalized = StringUtil::Lower(value);
+    if (normalized == "off") {
+        return TenzzaFusionPolicy::OFF;
+    }
+    if (normalized == "auto") {
+        return TenzzaFusionPolicy::AUTO;
+    }
+    if (normalized == "on") {
+        return TenzzaFusionPolicy::ON;
+    }
+    throw InvalidInputException(
+        "invalid tenzza_expression_fusion '%s'; expected auto, on, or off", value);
+}
+
+const char *TenzzaFusionPolicyName(TenzzaFusionPolicy policy) {
+    switch (policy) {
+    case TenzzaFusionPolicy::OFF:
+        return "off";
+    case TenzzaFusionPolicy::AUTO:
+        return "auto";
+    case TenzzaFusionPolicy::ON:
+        return "on";
+    }
+    throw InternalException("unknown Tenzza expression fusion policy");
+}
+
+TenzzaFusionPolicy GetTenzzaFusionPolicy(ClientContext &context) {
+    Value value;
+    if (!context.TryGetCurrentSetting("tenzza_expression_fusion", value) || value.IsNull()) {
+        return TenzzaFusionPolicy::AUTO;
+    }
+    return ParseTenzzaFusionPolicy(value.ToString());
+}
+
+void RegisterTenzzaExecutionOptions(DatabaseInstance &database) {
+    auto &config = DBConfig::GetConfig(database);
+    config.AddExtensionOption("tenzza_execution_mode",
+                              "Whole-query engine: auto, duckdb, or gpu",
+                              LogicalType::VARCHAR, Value("auto"), ValidateExecutionMode);
+    config.AddExtensionOption("tenzza_required",
+                              "Fail at prepare time when the complete query cannot run in Tenzza",
+                              LogicalType::BOOLEAN, Value::BOOLEAN(false), ValidateRequired);
+    config.AddExtensionOption("tenzza_device",
+                              "Native execution device: auto, cpu, gpu, cuda:N, or gpu:N",
+                              LogicalType::VARCHAR, Value("auto"), ValidateDevice);
+    config.AddExtensionOption("tenzza_expression_fusion",
+                              "Expression fusion policy: auto, on, or off",
+                              LogicalType::VARCHAR, Value("auto"), ValidateFusionPolicy);
+}
+
+} // namespace tenzza
+} // namespace duckdb

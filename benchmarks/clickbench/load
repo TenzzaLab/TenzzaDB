@@ -1,10 +1,10 @@
 #!/bin/bash
-# Idempotent ClickBench load script for TQEX (BENCH_DURABLE=yes).
-# - Default storage mode is `tenzza` (durable `.tzdb` v1 columnar file + DuckDB
-#   schema shell `hits.db`); set BENCH_TQEX_STORAGE_MODE=duckdb to build a
-#   standalone DuckDB file instead.
+# Idempotent ClickBench load script for TenzzaDB (BENCH_DURABLE=yes).
+# - Default storage mode is `tenzza` (durable `.tzdb` v2 columnar file with
+#   flags=0x0 & emit_agg_stats=false + DuckDB schema shell `hits.db`); set
+#   BENCH_TENZZA_STORAGE_MODE=duckdb to build a standalone DuckDB file instead.
 # - If hits.db / hits.tzdb do NOT exist yet: stops any running server, builds
-#   durable storage from BENCH_TQEX_PARQUET (default hits.parquet) via
+#   durable storage from BENCH_TENZZA_PARQUET (default hits.parquet) via
 #   create.sql + load.sql, restarts server + waits for ./check, then calls POST /load.
 # - If durable files ALREADY exist (e.g. idempotent rerun under BENCH_DURABLE=yes):
 #   does NOT stop the server or rebuild files — only calls POST /load.
@@ -12,15 +12,15 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-HOST="${BENCH_TQEX_HOST:-127.0.0.1}"
-PORT="${BENCH_TQEX_PORT:-8000}"
-DB_PATH="${BENCH_TQEX_DB:-hits.db}"
-PARQUET_PATH="${BENCH_TQEX_PARQUET:-hits.parquet}"
+HOST="${BENCH_TENZZA_HOST:-127.0.0.1}"
+PORT="${BENCH_TENZZA_PORT:-8000}"
+DB_PATH="${BENCH_TENZZA_DB:-hits.db}"
+PARQUET_PATH="${BENCH_TENZZA_PARQUET:-hits.parquet}"
 CHECK_TIMEOUT="${BENCH_CHECK_TIMEOUT:-60}"
-STORAGE_MODE="${BENCH_TQEX_STORAGE_MODE:-tenzza}"
-TZDB_CODEC="${BENCH_TQEX_TZDB_CODEC:-auto}"
+STORAGE_MODE="${BENCH_TENZZA_STORAGE_MODE:-tenzza}"
+TZDB_CODEC="${BENCH_TENZZA_TZDB_CODEC:-auto}"
 ZERO_INGEST_PARQUET=0
-if [ "${STORAGE_MODE}" = "parquet" ] || [ "${BENCH_TQEX_ZERO_INGEST_PARQUET:-0}" = "1" ]; then
+if [ "${STORAGE_MODE}" = "parquet" ] || [ "${BENCH_TENZZA_ZERO_INGEST_PARQUET:-0}" = "1" ]; then
     ZERO_INGEST_PARQUET=1
 fi
 TENZZA_TZDB_MODE=0
@@ -37,22 +37,18 @@ else
 fi
 TZDB_PATH="${DB_DIR}/${DB_STEM}.tzdb"
 
-if [ -n "${TENZZA_PROJECT_ROOT:-}" ] && [ -f "${TENZZA_PROJECT_ROOT}/tenzza/__init__.py" ]; then
+if [ -n "${TENZZA_PROJECT_ROOT:-}" ] && [ -f "${TENZZA_PROJECT_ROOT}/python/tenzza/__init__.py" ]; then
     REPO_ROOT="$(cd "${TENZZA_PROJECT_ROOT}" && pwd)"
-elif [ -n "${TQEX_PROJECT_ROOT:-}" ] && [ -f "${TQEX_PROJECT_ROOT}/tqex/__init__.py" ]; then
-    REPO_ROOT="$(cd "${TQEX_PROJECT_ROOT}" && pwd)"
-elif [ -f "${SCRIPT_DIR}/../../tenzza/__init__.py" ] || [ -f "${SCRIPT_DIR}/../../tqex/__init__.py" ]; then
+elif [ -f "${SCRIPT_DIR}/../../python/tenzza/__init__.py" ]; then
     REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-elif [ -f "${SCRIPT_DIR}/tenzzadb_repo/tenzza/__init__.py" ] || [ -f "${SCRIPT_DIR}/tenzzadb_repo/tqex/__init__.py" ]; then
+elif [ -f "${SCRIPT_DIR}/tenzzadb_repo/python/tenzza/__init__.py" ]; then
     REPO_ROOT="$(cd "${SCRIPT_DIR}/tenzzadb_repo" && pwd)"
-elif [ -f "${SCRIPT_DIR}/tqex_repo/tqex/__init__.py" ]; then
-    REPO_ROOT="$(cd "${SCRIPT_DIR}/tqex_repo" && pwd)"
 else
     REPO_ROOT=""
 fi
 
-if [ -n "${TQEX_PYTHON:-}" ]; then
-    PY="${TQEX_PYTHON}"
+if [ -n "${TENZZA_PYTHON:-}" ]; then
+    PY="${TENZZA_PYTHON}"
 elif [ -n "${REPO_ROOT}" ] && [ -x "${REPO_ROOT}/.venv/bin/python" ]; then
     PY="${REPO_ROOT}/.venv/bin/python"
 elif [ -x "${SCRIPT_DIR}/.venv/bin/python" ]; then
@@ -98,19 +94,13 @@ for p in (tmp_db, pathlib.Path(str(tmp_db) + ".wal"), tmp_tzdb):
         p.unlink()
 
 ext_candidates = []
-for env_name in (
-    "TENZZA_EXTENSION_PATH",
-    "TENZZA_DUCKDB_EXTENSION",
-    "TQEX_EXTENSION_PATH",
-    "TQEX_DUCKDB_EXTENSION",
-):
-    val = os.environ.get(env_name, "").strip()
-    if val:
-        ext_candidates.append(pathlib.Path(val).expanduser())
+val = os.environ.get("TENZZA_EXTENSION_PATH", "").strip()
+if val:
+    ext_candidates.append(pathlib.Path(val).expanduser())
 if repo_root:
     rr = pathlib.Path(repo_root)
-    ext_candidates.append(rr / "duckdb_extension/build/release/extension/tqex_planner/tqex_planner.duckdb_extension")
-    ext_candidates.append(rr / "duckdb_extension/build/reldebug/extension/tqex_planner/tqex_planner.duckdb_extension")
+    ext_candidates.append(rr / "extension/build/release/extension/tenzza/tenzza.duckdb_extension")
+    ext_candidates.append(rr / "extension/build/reldebug/extension/tenzza/tenzza.duckdb_extension")
 ext_path = None
 for cand in ext_candidates:
     try:
@@ -122,7 +112,7 @@ for cand in ext_candidates:
         break
 if ext_path is None:
     raise FileNotFoundError(
-        "tqex_planner.duckdb_extension not found; build extension or set TENZZA_EXTENSION_PATH"
+        "tenzza.duckdb_extension not found; build extension or set TENZZA_EXTENSION_PATH"
     )
 
 # Export DuckDB Python wheel symbols globally before LOAD on Linux.
@@ -144,7 +134,7 @@ else:
     table_name = m_crt.group(1).strip().strip('"') if m_crt else db_file.stem
     select_sql = load_sql_sub.rstrip(";").strip()
 
-load_threads = os.environ.get("BENCH_TQEX_LOAD_THREADS") or str(min(32, os.cpu_count() or 8))
+load_threads = os.environ.get("BENCH_TENZZA_LOAD_THREADS") or str(min(32, os.cpu_count() or 4))
 mem_gib = 8
 try:
     pages = os.sysconf("SC_PHYS_PAGES")
@@ -169,7 +159,7 @@ try:
     ext_sql = str(ext_path).replace("'", "''")
     conn.execute(f"LOAD '{ext_sql}'")
     conn.execute(
-        "SELECT * FROM tqex_write_tzdb(?, ?, ?, ?)",
+        "SELECT * FROM tenzza_write_tzdb(?, ?, ?, ?)",
         [os.fspath(tmp_tzdb), table_name, select_sql, outer_codec],
     ).fetchall()
 except Exception:
@@ -208,7 +198,7 @@ view_sql = pathlib.Path(load_parquet_sql_path).read_text(encoding="utf-8")
 resolved_parquet = str(pathlib.Path(parquet_path).resolve()).replace("'", "''")
 view_sql = view_sql.replace("'hits.parquet'", f"'{resolved_parquet}'")
 
-conn = duckdb.connect(os.fspath(tmp_db), config={"threads": "4"})
+conn = duckdb.connect(os.fspath(tmp_db), config={"threads": str(min(8, os.cpu_count() or 4))})
 try:
     conn.execute(view_sql)
     conn.execute("CHECKPOINT")
@@ -244,7 +234,7 @@ load_sql = pathlib.Path(load_sql_path).read_text(encoding="utf-8")
 resolved_parquet = str(pathlib.Path(parquet_path).resolve()).replace("'", "''")
 load_sql = load_sql.replace("'hits.parquet'", f"'{resolved_parquet}'")
 
-load_threads = os.environ.get("BENCH_TQEX_LOAD_THREADS") or str(os.cpu_count() or 8)
+load_threads = os.environ.get("BENCH_TENZZA_LOAD_THREADS") or str(os.cpu_count() or 4)
 conn = duckdb.connect(
     os.fspath(tmp_db),
     config={
@@ -285,8 +275,8 @@ PY
         done
         if [ "${ready}" -ne 1 ]; then
             echo "load: server did not pass ./check within ${CHECK_TIMEOUT}s" >&2
-            if [ -f "${BENCH_TQEX_LOGFILE:-server.log}" ]; then
-                tail -n 40 "${BENCH_TQEX_LOGFILE:-server.log}" >&2 || true
+            if [ -f "${BENCH_TENZZA_LOGFILE:-server.log}" ]; then
+                tail -n 40 "${BENCH_TENZZA_LOGFILE:-server.log}" >&2 || true
             fi
             exit 1
         fi
@@ -304,8 +294,8 @@ elif ! "${SCRIPT_DIR}/check" >/dev/null 2>&1; then
     done
     if [ "${ready}" -ne 1 ]; then
         echo "load: server did not pass ./check within ${CHECK_TIMEOUT}s" >&2
-        if [ -f "${BENCH_TQEX_LOGFILE:-server.log}" ]; then
-            tail -n 40 "${BENCH_TQEX_LOGFILE:-server.log}" >&2 || true
+        if [ -f "${BENCH_TENZZA_LOGFILE:-server.log}" ]; then
+            tail -n 40 "${BENCH_TENZZA_LOGFILE:-server.log}" >&2 || true
         fi
         exit 1
     fi

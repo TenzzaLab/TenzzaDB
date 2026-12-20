@@ -1,0 +1,1112 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "tenzza_optimizer_hook.hpp"
+
+#include "abi/native_backend.hpp"
+#include "abi/ops_dispatch.hpp"
+#include "executor/direct_storage_gpu_scan.hpp"
+#include "executor/physical_gpu_fragment.hpp"
+#include "executor/table_cache_invalidation.hpp"
+#include "planner/expr_program_lowerer.hpp"
+#include "planner/fragment_pushdown.hpp"
+#include "planner/kernel_registry.hpp"
+#include "planner/semantic_filter_provenance.hpp"
+#include "storage/gpu_column_store_loader.hpp"
+#include "storage/tzdb_cpu_exec.hpp"
+#include "storage/tzdb_cpu_plan.hpp"
+#include "storage/tzdb_duck_bridge.hpp"
+#include "storage/tzdb_table_function.hpp"
+#include "tenzza_execution_mode.hpp"
+
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <unordered_set>
+
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/execution/operator/helper/physical_execute.hpp"
+#include "duckdb/execution/operator/helper/physical_prepare.hpp"
+#include "duckdb/execution/operator/projection/physical_projection.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
+#include "duckdb/execution/physical_operator.hpp"
+#include "duckdb/execution/physical_plan_generator.hpp"
+#include "duckdb/function/table/table_scan.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/prepared_statement_data.hpp"
+#include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/operator/logical_aggregate.hpp"
+#include "duckdb/planner/operator/logical_execute.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_prepare.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/storage/data_table.hpp"
+
+#if __has_include("duckdb/main/extension_callback_manager.hpp")
+#define TENZZA_DUCKDB_HAS_EXTENSION_CALLBACK_MANAGER 1
+#endif
+
+namespace duckdb {
+namespace tenzza {
+
+namespace {
+
+constexpr const char *TENZZA_STATE_KEY = "tenzza_optimizer_hook";
+constexpr const char *TENZZA_STATUS_FUNCTION = "tenzza_status";
+constexpr const char *TENZZA_STORAGE_STATS_FUNCTION = "tenzza_storage_stats";
+constexpr const char *TENZZA_WARMUP_FUNCTION = "tenzza_warmup";
+constexpr const char *TENZZA_PIN_FUNCTION = "tenzza_pin";
+constexpr const char *TENZZA_UNPIN_FUNCTION = "tenzza_unpin";
+constexpr const char *TENZZA_WRITE_TZDB_FUNCTION = "tenzza_write_tzdb";
+constexpr const char *TENZZA_APPEND_TZDB_FUNCTION = "tenzza_append_tzdb";
+constexpr const char *TENZZA_TZDB_INFO_FUNCTION = "tenzza_tzdb_info";
+constexpr const char *TENZZA_TZDB_SUBSTREAM_STATS_FUNCTION = "tenzza_tzdb_substream_stats";
+constexpr const char *TENZZA_SCAN_TZDB_FUNCTION = "tenzza_scan_tzdb";
+constexpr const char *TENZZA_PLAN_JSON_FUNCTION = "tenzza_plan_json";
+
+bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op);
+
+bool TenzzaHookEnabledForConnection(ClientContext &context) {
+    auto state = context.registered_state->Get<TenzzaClientContextState>(TENZZA_STATE_KEY);
+    return state && state->IsHookOptedIn();
+}
+
+bool IsPreparedPolicyBarrier(StatementType type) {
+    return type != StatementType::SELECT_STATEMENT && type != StatementType::PREPARE_STATEMENT &&
+           type != StatementType::EXECUTE_STATEMENT && type != StatementType::EXPLAIN_STATEMENT;
+}
+
+bool ExpressionContainsStatusFunction(const Expression &expr) {
+    const auto cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    if (cls == ExpressionClass::BOUND_FUNCTION) {
+        const auto &fn = expr.Cast<BoundFunctionExpression>();
+        if (fn.function.name == TENZZA_WARMUP_FUNCTION) {
+            return true;
+        }
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!found && ExpressionContainsStatusFunction(child)) {
+            found = true;
+        }
+    });
+    return found;
+}
+
+bool PlanContainsStatusFunction(const LogicalOperator &op) {
+    if (op.type == LogicalOperatorType::LOGICAL_EXECUTE) {
+        auto &execute = op.Cast<LogicalExecute>();
+        if (execute.prepared && execute.prepared->physical_plan &&
+            PhysicalPlanContainsStatusFunction(execute.prepared->physical_plan->Root())) {
+            return true;
+        }
+    }
+    if (op.type == LogicalOperatorType::LOGICAL_GET) {
+        auto &get = op.Cast<LogicalGet>();
+        if (get.function.name == TENZZA_STATUS_FUNCTION ||
+            get.function.name == TENZZA_STORAGE_STATS_FUNCTION ||
+            get.function.name == TENZZA_PIN_FUNCTION ||
+            get.function.name == TENZZA_UNPIN_FUNCTION ||
+            get.function.name == TENZZA_WRITE_TZDB_FUNCTION ||
+            get.function.name == TENZZA_APPEND_TZDB_FUNCTION ||
+            get.function.name == TENZZA_TZDB_INFO_FUNCTION ||
+            get.function.name == TENZZA_TZDB_SUBSTREAM_STATS_FUNCTION ||
+            get.function.name == TENZZA_SCAN_TZDB_FUNCTION ||
+            get.function.name == TENZZA_PLAN_JSON_FUNCTION) {
+            return true;
+        }
+    }
+    for (size_t i = 0; i < op.expressions.size(); ++i) {
+        if (op.expressions[i] && ExpressionContainsStatusFunction(*op.expressions[i])) {
+            return true;
+        }
+    }
+    for (auto &child : op.children) {
+        if (PlanContainsStatusFunction(*child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op) {
+    if (op.type == PhysicalOperatorType::PREPARE) {
+        auto &prepare = op.Cast<PhysicalPrepare>();
+        if (prepare.prepared && prepare.prepared->physical_plan &&
+            PhysicalPlanContainsStatusFunction(prepare.prepared->physical_plan->Root())) {
+            return true;
+        }
+    }
+    if (op.type == PhysicalOperatorType::EXECUTE) {
+        auto &execute = op.Cast<PhysicalExecute>();
+        if (PhysicalPlanContainsStatusFunction(execute.plan)) {
+            return true;
+        }
+    }
+    if (op.type == PhysicalOperatorType::TABLE_SCAN) {
+        auto &scan = op.Cast<PhysicalTableScan>();
+        if (scan.function.name == TENZZA_STATUS_FUNCTION ||
+            scan.function.name == TENZZA_STORAGE_STATS_FUNCTION ||
+            scan.function.name == TENZZA_PIN_FUNCTION ||
+            scan.function.name == TENZZA_UNPIN_FUNCTION ||
+            scan.function.name == TENZZA_WRITE_TZDB_FUNCTION ||
+            scan.function.name == TENZZA_APPEND_TZDB_FUNCTION ||
+            scan.function.name == TENZZA_TZDB_INFO_FUNCTION ||
+            scan.function.name == TENZZA_TZDB_SUBSTREAM_STATS_FUNCTION ||
+            scan.function.name == TENZZA_PLAN_JSON_FUNCTION ||
+            (scan.function.name == TENZZA_SCAN_TZDB_FUNCTION &&
+             !IsCompanionFallbackTzdbBindData(scan.bind_data.get()))) {
+            return true;
+        }
+    }
+    if (op.type == PhysicalOperatorType::PROJECTION) {
+        const auto &proj = op.Cast<PhysicalProjection>();
+        for (size_t i = 0; i < proj.select_list.size(); ++i) {
+            if (proj.select_list[i] && ExpressionContainsStatusFunction(*proj.select_list[i])) {
+                return true;
+            }
+        }
+    }
+    for (auto &child : op.GetChildren()) {
+        if (PhysicalPlanContainsStatusFunction(child.get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::atomic<bool> g_any_status_observed(false);
+
+std::mutex &StatusObservedMutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_set<const TenzzaClientContextState *> &StatusObservedStates() {
+    static std::unordered_set<const TenzzaClientContextState *> states;
+    return states;
+}
+
+void MarkStatusObserved(const TenzzaClientContextState *state_ptr) {
+    if (!state_ptr) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(StatusObservedMutex());
+    StatusObservedStates().insert(state_ptr);
+    g_any_status_observed.store(true, std::memory_order_release);
+}
+
+bool HasObservedStatus(const TenzzaClientContextState *state_ptr) {
+    if (!state_ptr || !g_any_status_observed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(StatusObservedMutex());
+    return StatusObservedStates().find(state_ptr) != StatusObservedStates().end();
+}
+
+bool IsTruthyHookEnv(const char *raw) {
+    if (!raw || !raw[0]) {
+        return false;
+    }
+    if (raw[0] == '1' && raw[1] == '\0') {
+        return true;
+    }
+    const string low = StringUtil::Lower(string(raw));
+    return low == "true" || low == "yes" || low == "on";
+}
+
+bool PlanJsonCaptureEnvEnabled() {
+    return IsTruthyHookEnv(std::getenv("TENZZA_CAPTURE_PLAN_JSON")) ||
+           IsTruthyHookEnv(std::getenv("TENZZA_TRACE_STATUS")) ||
+           IsTruthyHookEnv(std::getenv("BENCH_TENZZA_TRACE_STATUS"));
+}
+
+bool PhysicalPlanContainsStatusCall(const PhysicalOperator &op);
+
+bool PlanContainsStatusCall(const LogicalOperator &op) {
+    if (op.type == LogicalOperatorType::LOGICAL_EXECUTE) {
+        auto &execute = op.Cast<LogicalExecute>();
+        if (execute.prepared && execute.prepared->physical_plan &&
+            PhysicalPlanContainsStatusCall(execute.prepared->physical_plan->Root())) {
+            return true;
+        }
+    }
+    if (op.type == LogicalOperatorType::LOGICAL_GET &&
+        op.Cast<LogicalGet>().function.name == TENZZA_STATUS_FUNCTION) {
+        return true;
+    }
+    for (const auto &child : op.children) {
+        if (child && PlanContainsStatusCall(*child)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PhysicalPlanContainsStatusCall(const PhysicalOperator &op) {
+    if (op.type == PhysicalOperatorType::PREPARE) {
+        auto &prepare = op.Cast<PhysicalPrepare>();
+        if (prepare.prepared && prepare.prepared->physical_plan &&
+            PhysicalPlanContainsStatusCall(prepare.prepared->physical_plan->Root())) {
+            return true;
+        }
+    }
+    if (op.type == PhysicalOperatorType::EXECUTE) {
+        return PhysicalPlanContainsStatusCall(op.Cast<PhysicalExecute>().plan);
+    }
+    if (op.type == PhysicalOperatorType::TABLE_SCAN &&
+        op.Cast<PhysicalTableScan>().function.name == TENZZA_STATUS_FUNCTION) {
+        return true;
+    }
+    for (const auto &child : op.GetChildren()) {
+        if (PhysicalPlanContainsStatusCall(child.get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ShouldCapturePlanJson(const LogicalOperator &active_plan, bool is_explain,
+                           const TenzzaClientContextState *state_ptr) {
+    return is_explain || active_plan.type == LogicalOperatorType::LOGICAL_PREPARE ||
+           PlanJsonCaptureEnvEnabled() || HasObservedStatus(state_ptr);
+}
+
+bool CanBeCleanStorageMetadataOnlyShape(const LogicalOperator &op) {
+    const LogicalOperator *root = &op;
+    if (root->type == LogicalOperatorType::LOGICAL_PREPARE && root->children.size() == 1 &&
+        root->children[0]) {
+        root = root->children[0].get();
+    }
+    while (root->type == LogicalOperatorType::LOGICAL_PROJECTION && root->children.size() == 1 &&
+           root->children[0]) {
+        root = root->children[0].get();
+    }
+    if (root->type == LogicalOperatorType::LOGICAL_EMPTY_RESULT ||
+        root->type == LogicalOperatorType::LOGICAL_DUMMY_SCAN ||
+        root->type == LogicalOperatorType::LOGICAL_EXPRESSION_GET) {
+        return true;
+    }
+    if (root->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY) {
+        return root->Cast<LogicalAggregate>().groups.empty();
+    }
+    return false;
+}
+
+bool IsGpuUngroupedFixedAggType(const LogicalType &lt) {
+    const LogicalTypeId id = lt.id();
+    return id == LogicalTypeId::TINYINT || id == LogicalTypeId::SMALLINT ||
+           id == LogicalTypeId::INTEGER || id == LogicalTypeId::BIGINT ||
+           id == LogicalTypeId::DATE || id == LogicalTypeId::TIMESTAMP ||
+           id == LogicalTypeId::TIMESTAMP_TZ;
+}
+
+bool ShouldPreferGpuUngroupedFixedAgg(ClientContext &context, const TzdbCpuPlan &plan) {
+    const char *cpu_env = std::getenv("TENZZA_TZDB_CPU_FAST_PATH");
+    if (cpu_env && std::strcmp(cpu_env, "force") == 0) {
+        return false;
+    }
+    const char *force_env = std::getenv("TENZZA_CPU_EXEC_FORCE");
+    if (force_env && force_env[0] == '1' && force_env[1] == '\0') {
+        return false;
+    }
+    if (!NativeEngineBackend::HasFastGpuDeviceNode() || !TenzzaGpuStoreEnabled()) {
+        return false;
+    }
+    if (plan.kind != TzdbCpuPlanKind::UNGROUPED_AGGREGATE_SCAN &&
+        plan.kind != TzdbCpuPlanKind::LINEAR_AGGREGATE_SCAN) {
+        return false;
+    }
+    if (!plan.scan || !plan.scan->bind_data || plan.scan->function.name != "seq_scan") {
+        return false;
+    }
+    if (!plan.filter_clauses.empty() || plan.filter_root_index >= 0 ||
+        (plan.scan->table_filters && !plan.scan->table_filters->filters.empty()) ||
+        !plan.string_filters.empty() || plan.string_case || plan.temporal_key_expr.active) {
+        return false;
+    }
+    bool has_value_agg = false;
+    if (plan.kind == TzdbCpuPlanKind::LINEAR_AGGREGATE_SCAN) {
+        has_value_agg = !plan.linear_aggregate_specs.empty();
+    } else {
+        for (size_t i = 0u; i < plan.aggregates.size(); ++i) {
+            const TzdbCpuAggregateSpec &agg = plan.aggregates[i];
+            if (agg.kind == TzdbCpuAggKind::COUNT_STAR) {
+                continue;
+            }
+            if (agg.kind != TzdbCpuAggKind::SUM && agg.kind != TzdbCpuAggKind::AVG &&
+                agg.kind != TzdbCpuAggKind::MIN && agg.kind != TzdbCpuAggKind::MAX &&
+                agg.kind != TzdbCpuAggKind::COUNT_VALUE) {
+                return false;
+            }
+            if (agg.input_index < 0 ||
+                static_cast<idx_t>(agg.input_index) >= plan.scan->output_types.size() ||
+                !IsGpuUngroupedFixedAggType(
+                    plan.scan->output_types[static_cast<idx_t>(agg.input_index)])) {
+                return false;
+            }
+            has_value_agg = true;
+        }
+    }
+    if (!has_value_agg) {
+        return false;
+    }
+    auto &tbl = plan.scan->bind_data->Cast<TableScanBindData>().table;
+    if (!tbl.IsDuckTable()) {
+        return false;
+    }
+    std::shared_ptr<TzdbTableHandle> tz =
+        FindTzdbForDuckTable(context, tbl.Cast<DuckTableEntry>());
+    return tz && tz->total_rows() >= 1000000ULL;
+}
+
+unique_ptr<NodeStatistics> TzdbShellScanCardinality(ClientContext &context,
+                                                    const FunctionData *bind_data_p) {
+    if (bind_data_p) {
+        auto &tbl = bind_data_p->Cast<TableScanBindData>().table;
+        if (tbl.IsDuckTable()) {
+            auto &dt = tbl.Cast<DuckTableEntry>();
+            if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(context, dt)) {
+                const idx_t rows = static_cast<idx_t>(tz->total_rows());
+                return make_uniq<NodeStatistics>(rows, rows);
+            }
+        }
+    }
+    return make_uniq<NodeStatistics>();
+}
+
+void SanitizeTzdbShellScanStatistics(ClientContext &ctx, LogicalOperator &op) {
+    if (op.type == LogicalOperatorType::LOGICAL_GET) {
+        auto &get = op.Cast<LogicalGet>();
+        if (get.function.name == "seq_scan" && get.bind_data) {
+            auto &tbl = get.bind_data->Cast<TableScanBindData>().table;
+            if (tbl.IsDuckTable()) {
+                auto &dt = tbl.Cast<DuckTableEntry>();
+                if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt)) {
+                    get.function.statistics =
+                        [](ClientContext &context, const FunctionData *bind_data_p,
+                           column_t column_index) -> unique_ptr<BaseStatistics> {
+                        if (!bind_data_p) {
+                            return nullptr;
+                        }
+                        auto &t = bind_data_p->Cast<TableScanBindData>().table;
+                        if (!t.IsDuckTable()) {
+                            return nullptr;
+                        }
+                        auto &d = t.Cast<DuckTableEntry>();
+                        std::shared_ptr<TzdbTableHandle> h = FindTzdbForDuckTable(context, d);
+                        if (!h || column_index == COLUMN_IDENTIFIER_ROW_ID ||
+                            column_index == COLUMN_IDENTIFIER_EMPTY ||
+                            column_index >= h->num_cols()) {
+                            return nullptr;
+                        }
+                        return BuildTzdbColumnStatistics(*h, static_cast<uint32_t>(column_index));
+                    };
+                    get.function.cardinality = TzdbShellScanCardinality;
+                    get.estimated_cardinality = static_cast<idx_t>(tz->total_rows());
+                    get.has_estimated_cardinality = true;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < op.children.size(); ++i) {
+        if (op.children[i]) {
+            SanitizeTzdbShellScanStatistics(ctx, *op.children[i]);
+        }
+    }
+}
+
+void CapturePreOptimizedSemanticFilters(OptimizerExtensionInput &input,
+                                        unique_ptr<LogicalOperator> &plan) {
+    if (!plan) {
+        return;
+    }
+    LogicalOperator &target =
+        (plan->type == LogicalOperatorType::LOGICAL_EXPLAIN &&
+         plan->children.size() == 1 && plan->children[0])
+            ? *plan->children[0]
+            : *plan;
+    if (target.type != LogicalOperatorType::LOGICAL_DELETE &&
+        target.type != LogicalOperatorType::LOGICAL_UPDATE) {
+        SanitizeTzdbShellScanStatistics(input.context, target);
+    }
+    if (!TenzzaHookEnabledForConnection(input.context)) {
+        return;
+    }
+    auto state = GetOrCreateTenzzaState(input.context);
+    if (state->IsInternalPlanningActive()) {
+        return;
+    }
+    const auto epoch = state->BeginOptimizerPlanning();
+    if (GetTenzzaExecutionMode(input.context) == TenzzaExecutionMode::DUCKDB ||
+        PlanContainsStatusFunction(target)) {
+        if (PlanContainsStatusCall(target)) {
+            MarkStatusObserved(state.get());
+        }
+        state->AbandonOptimizerPlanning(epoch);
+        return;
+    }
+    if (!state->CaptureSemanticFilters(
+            epoch, CaptureSemanticFilters(input.context, target))) {
+        state->AbandonOptimizerPlanning(epoch);
+    }
+}
+
+void RewriteRemainingTzdbScans(ClientContext &ctx, unique_ptr<LogicalOperator> &op) {
+    if (!op) {
+        return;
+    }
+    if (op->type == LogicalOperatorType::LOGICAL_DELETE ||
+        op->type == LogicalOperatorType::LOGICAL_UPDATE) {
+        return;
+    }
+    if (op->type == LogicalOperatorType::LOGICAL_GET) {
+        auto &get = op->Cast<LogicalGet>();
+        if (get.function.name == "seq_scan" && get.bind_data) {
+            auto &tbl = get.bind_data->Cast<TableScanBindData>().table;
+            if (tbl.IsDuckTable()) {
+                auto &dt = tbl.Cast<DuckTableEntry>();
+                if (std::shared_ptr<TzdbTableHandle> tz = FindTzdbForDuckTable(ctx, dt)) {
+                    get.function = MakeTzdbScanTableFunction(!get.projection_ids.empty());
+                    get.bind_data = MakeTzdbScanBindData(tz);
+                    get.estimated_cardinality = static_cast<idx_t>(tz->total_rows());
+                    get.has_estimated_cardinality = true;
+                }
+            }
+        }
+    }
+    for (size_t i = 0; i < op->children.size(); ++i) {
+        RewriteRemainingTzdbScans(ctx, op->children[i]);
+    }
+}
+
+bool TryParseValidGpuDeviceId(const string &norm_device, int32_t &dev_id_out) {
+    dev_id_out = 0;
+    if (norm_device == "cpu") {
+        return false;
+    }
+    if (norm_device == "auto" || norm_device == "gpu") {
+        int32_t count = 0;
+        const auto &api = GetNativeAnalyticalApi();
+        if (!api.device_count || api.device_count(&count) != 0 || count <= 0) {
+            return false;
+        }
+        dev_id_out = 0;
+        return true;
+    }
+    const size_t colon = norm_device.find(':');
+    if (colon == string::npos || colon + 1 >= norm_device.size()) {
+        return false;
+    }
+    char *end = nullptr;
+    const long parsed = std::strtol(norm_device.c_str() + colon + 1, &end, 10);
+    if (!end || *end != '\0' || parsed < 0 || parsed > 1024) {
+        return false;
+    }
+    int32_t count = 0;
+    const auto &api = GetNativeAnalyticalApi();
+    if (!api.device_count || api.device_count(&count) != 0 || parsed >= count) {
+        return false;
+    }
+    dev_id_out = static_cast<int32_t>(parsed);
+    return true;
+}
+
+KernelRegistry &EnsureAllKernelVariantsRegisteredOnce() {
+    KernelRegistry &registry = KernelRegistry::Instance();
+    static const bool registered = [&]() {
+        registry.EnsureBuiltinRegistered();
+        RegisterStringExprEngineVariants();
+        EnsureAnalyticalKernelVariantsRegistered(registry);
+        return true;
+    }();
+    (void)registered;
+    return registry;
+}
+
+void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+    if (plan && PlanContainsDml(*plan)) {
+        HandleDmlOrDdlCacheBarrier(input.context, plan.get(), StatementType::INSERT_STATEMENT);
+    }
+    const bool is_explain = plan && plan->type == LogicalOperatorType::LOGICAL_EXPLAIN &&
+                            plan->children.size() == 1 && plan->children[0];
+    unique_ptr<LogicalOperator> &active_plan = is_explain ? plan->children[0] : plan;
+    struct TzdbFallbackRewriteGuard {
+        ClientContext &ctx;
+        unique_ptr<LogicalOperator> &root;
+        ~TzdbFallbackRewriteGuard() {
+            if (root) {
+                RewriteRemainingTzdbScans(ctx, root);
+            }
+        }
+    } tzdb_rewrite_guard{input.context, active_plan};
+
+    if (!TenzzaHookEnabledForConnection(input.context)) {
+        return;
+    }
+    auto state = GetOrCreateTenzzaState(input.context);
+    if (state->IsInternalPlanningActive()) {
+        return;
+    }
+    const auto exec_mode = GetTenzzaExecutionMode(input.context);
+    if (exec_mode == TenzzaExecutionMode::DUCKDB ||
+        active_plan->type == LogicalOperatorType::LOGICAL_SET ||
+        active_plan->type == LogicalOperatorType::LOGICAL_RESET ||
+        active_plan->type == LogicalOperatorType::LOGICAL_PRAGMA ||
+        active_plan->type == LogicalOperatorType::LOGICAL_TRANSACTION ||
+        PlanContainsStatusFunction(*active_plan)) {
+        if (PlanContainsStatusCall(*active_plan)) {
+            MarkStatusObserved(state.get());
+        }
+        state->InvalidateOptimizerPlanning();
+        return;
+    }
+    TenzzaOptimizerEpoch epoch;
+    TenzzaSemanticFilterCapture semantic_filters;
+    if (!state->TakeSemanticFiltersForPost(epoch, semantic_filters)) {
+        state->InvalidateOptimizerPlanning();
+        return;
+    }
+
+    KernelRegistry &registry = EnsureAllKernelVariantsRegisteredOnce();
+
+    const string norm_device = NormalizeTenzzaDevice(GetTenzzaDevice(input.context));
+    int32_t gpu_dev_id = 0;
+    bool fast_gpu_checked = false;
+    bool fast_gpu_cached = false;
+    auto get_fast_gpu_ready = [&]() -> bool {
+        if (!fast_gpu_checked) {
+            fast_gpu_checked = true;
+            fast_gpu_cached = (norm_device != "cpu") && IsEngineRuntimeReady() &&
+                              ((norm_device == "auto" || norm_device == "gpu")
+                                   ? (gpu_dev_id = 0, true)
+                                   : TryParseValidGpuDeviceId(norm_device, gpu_dev_id));
+        }
+        return fast_gpu_cached;
+    };
+    const bool require_native = IsTenzzaRequired(input.context);
+    const auto fusion_policy = GetTenzzaFusionPolicy(input.context);
+    const std::string forced_variant = KernelSelector::ActiveForcedVariantEnv();
+
+    bool forced_unknown = false;
+    bool forced_known = false;
+    PhysicalKernelDescriptor forced_desc;
+    if (!forced_variant.empty()) {
+        if (registry.FindById(forced_variant, forced_desc)) {
+            forced_known = true;
+        } else {
+            forced_unknown = true;
+        }
+    }
+
+    unique_ptr<LogicalOperator> &frag_target =
+        (active_plan->type == LogicalOperatorType::LOGICAL_PREPARE &&
+         active_plan->children.size() == 1 && active_plan->children[0])
+            ? active_plan->children[0]
+            : active_plan;
+
+    bool whole_query_claimed = false;
+    bool provenance_rejected = false;
+    bool plan_json_captured = false;
+    auto capture_plan_json_once = [&]() {
+        if (!plan_json_captured && ShouldCapturePlanJson(*active_plan, is_explain, state.get())) {
+            state->CapturePlan(*active_plan);
+            plan_json_captured = true;
+        }
+    };
+
+    if (!is_explain) {
+        try {
+            PreserveSemanticFilters(*active_plan, semantic_filters);
+            if (active_plan->type == LogicalOperatorType::LOGICAL_PREPARE &&
+                !VerifyIncompleteSemanticFiltersSurvive(input.context, active_plan,
+                                                        semantic_filters)) {
+                const bool force_fail_closed =
+                    require_native || exec_mode != TenzzaExecutionMode::AUTO ||
+                    active_plan->type == LogicalOperatorType::LOGICAL_PREPARE;
+                state->CapturePlanDecision(
+                    epoch,
+                    TenzzaSupportDecision(
+                        false, TenzzaSupportCode::UNSUPPORTED_EXPRESSION,
+                        "optimizer provenance cannot safely preserve an ambiguous integral predicate"),
+                    force_fail_closed);
+                provenance_rejected = true;
+            } else {
+                if (semantic_filters.complete) {
+                    MarkOptimizerDerivedJoinRangeFilters(*active_plan, semantic_filters);
+                }
+                if (!forced_unknown) {
+                    const bool gpu_ready_now = NativeEngineBackend::IsFastScanReadyNow();
+                    const bool is_meta_shape = CanBeCleanStorageMetadataOnlyShape(*active_plan);
+                    if (is_meta_shape || (forced_variant.empty() && !gpu_ready_now)) {
+                        frag_target->ResolveOperatorTypes();
+                        unique_ptr<TzdbCpuPlan> cpu_plan =
+                            LowerLogicalPlanToTzdbCpuPlan(input.context, *frag_target);
+                        if (cpu_plan) {
+                            bool claim_cpu_plan = false;
+                            vector<Value> meta_values;
+                            if (IsCleanStorageMetadataOnlyTzdbCpuPlan(input.context, *cpu_plan,
+                                                                      meta_values)) {
+                                const bool is_const_or_empty =
+                                    cpu_plan->kind == TzdbCpuPlanKind::CONSTANT_ROW ||
+                                    cpu_plan->kind == TzdbCpuPlanKind::EMPTY_RESULT;
+                                if (forced_variant.empty()) {
+                                    if (!is_const_or_empty) {
+                                        cpu_plan->storage_metadata_only = true;
+                                        cpu_plan->constant_values = std::move(meta_values);
+                                    }
+                                    claim_cpu_plan = true;
+                                } else if (forced_known) {
+                                    const bool device_ok =
+                                        (norm_device != "cpu" || forced_desc.supports_cpu);
+                                    if (cpu_plan->kind == TzdbCpuPlanKind::CONSTANT_ROW &&
+                                        forced_desc.op_class == LogicalOpClass::EXPR_EVAL &&
+                                        device_ok) {
+                                        cpu_plan->forced_variant = forced_variant;
+                                        claim_cpu_plan = true;
+                                    } else if (cpu_plan->kind == TzdbCpuPlanKind::EMPTY_RESULT &&
+                                               forced_variant == "scan.empty" && device_ok) {
+                                        cpu_plan->forced_variant = forced_variant;
+                                        claim_cpu_plan = true;
+                                    } else if (!is_const_or_empty &&
+                                               forced_variant == "agg.u1_storage_minmax" &&
+                                               device_ok) {
+                                        cpu_plan->storage_metadata_only = true;
+                                        cpu_plan->constant_values = std::move(meta_values);
+                                        cpu_plan->forced_variant = forced_variant;
+                                        claim_cpu_plan = true;
+                                    }
+                                }
+                            } else if (forced_variant.empty() && !gpu_ready_now &&
+                                       semantic_filters.complete &&
+                                       exec_mode == TenzzaExecutionMode::AUTO && !require_native &&
+                                       !ShouldPreferGpuUngroupedFixedAgg(input.context,
+                                                                         *cpu_plan) &&
+                                       IsSmallTzdbCpuPlanEligible(input.context, *cpu_plan,
+                                                                  exec_mode)) {
+                                cpu_plan->cpu_small_tzdb_eligible = true;
+                                claim_cpu_plan = true;
+                            }
+                            if (claim_cpu_plan) {
+                                capture_plan_json_once();
+                                const vector<ColumnBinding> bindings =
+                                    frag_target->GetColumnBindings();
+                                const vector<LogicalType> out_types = frag_target->types;
+                                const idx_t est_rows =
+                                    frag_target->has_estimated_cardinality
+                                        ? frag_target->estimated_cardinality
+                                        : frag_target->EstimateCardinality(input.context);
+                                shared_ptr<TzdbCpuPlan> shared_cpu_plan(cpu_plan.release());
+                                frag_target = make_uniq<LogicalTzdbCpuSource>(
+                                    bindings, out_types, est_rows, std::move(shared_cpu_plan),
+                                    state);
+                                whole_query_claimed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (...) {
+        }
+    }
+
+    capture_plan_json_once();
+
+    if (whole_query_claimed || provenance_rejected || forced_unknown) {
+        return;
+    }
+
+    if (!get_fast_gpu_ready()) {
+        if (!is_explain) {
+            if (forced_known && !forced_variant.empty() && norm_device == "cpu") {
+                state->CapturePlanDecision(
+                    epoch,
+                    TenzzaSupportDecision(false, TenzzaSupportCode::UNSUPPORTED_EXPRESSION,
+                                          "INELIGIBLE_FORCED_VARIANT: " + forced_variant));
+            } else if (exec_mode == TenzzaExecutionMode::GPU || require_native) {
+                state->CapturePlanDecision(
+                    epoch,
+                    TenzzaSupportDecision(false, TenzzaSupportCode::BACKEND_UNAVAILABLE,
+                                          "requested GPU device is unavailable (" + norm_device +
+                                              ")"));
+            }
+        }
+        return;
+    }
+
+    FragmentPushdownOptions frag_opts;
+    frag_opts.mode = exec_mode;
+    frag_opts.require_native = require_native;
+    frag_opts.device = norm_device;
+    frag_opts.fusion_policy = fusion_policy;
+    frag_opts.allow_leaf_source = true;
+    frag_opts.allow_streaming_operator = false;
+    frag_opts.leaf_min_rows = FragmentPushdown::LeafMinRowsFromEnv();
+    frag_opts.allow_gpu_fragment_executor = true;
+    frag_opts.require_gpu_runtime_ready = true;
+    frag_opts.prefer_resident_multi_agg_only = true;
+    frag_opts.gpu_device_id = gpu_dev_id;
+    frag_opts.forced_variant = forced_variant;
+
+    FragmentPushdownResult frag_res =
+        FragmentPushdown::Run(input.context, frag_target, frag_opts, state);
+
+    if (!frag_res.pushed_down && !is_explain) {
+        state->CapturePlanDecision(epoch, frag_res.decision);
+    }
+}
+
+} // namespace
+
+RebindQueryInfo TenzzaClientContextState::GuardPreparedPolicy(
+    ClientContext &context, PreparedStatementData &prepared, RebindQueryInfo current_rebind) {
+    if (!prepared.physical_plan) {
+        return current_rebind;
+    }
+    const PhysicalOperator &root = prepared.physical_plan->Root();
+    if (PhysicalPlanContainsGpuFragment(root) || PhysicalPlanContainsTzdbCpuSource(root)) {
+        if (GetTenzzaExecutionMode(context) == TenzzaExecutionMode::DUCKDB ||
+            !TenzzaHookEnabledForConnection(context)) {
+            return RebindQueryInfo::ATTEMPT_TO_REBIND;
+        }
+        return current_rebind;
+    }
+    return current_rebind;
+}
+
+RebindQueryInfo TenzzaClientContextState::OnRebindPreparedStatement(
+    ClientContext &context, BindPreparedStatementCallbackInfo &info,
+    RebindQueryInfo current_rebind) {
+    return GuardPreparedPolicy(context, info.prepared_statement, current_rebind);
+}
+
+RebindQueryInfo TenzzaClientContextState::OnExecutePrepared(
+    ClientContext &context, PreparedStatementCallbackInfo &info,
+    RebindQueryInfo current_rebind) {
+    if (info.prepared_statement.physical_plan) {
+        HandlePreparedDmlCacheBarrier(context, info.prepared_statement.physical_plan->Root(),
+                                      info.prepared_statement.statement_type);
+    }
+    const auto rebind = GuardPreparedPolicy(context, info.prepared_statement, current_rebind);
+    if (rebind == RebindQueryInfo::DO_NOT_REBIND && !IsInternalPlanningActive() &&
+        TenzzaHookEnabledForConnection(context) && info.prepared_statement.physical_plan) {
+        const auto &root = info.prepared_statement.physical_plan->Root();
+        const bool executes_select =
+            info.prepared_statement.statement_type == StatementType::SELECT_STATEMENT ||
+            (info.prepared_statement.statement_type == StatementType::EXECUTE_STATEMENT &&
+             info.prepared_statement.properties.return_type == StatementReturnType::QUERY_RESULT &&
+             root.type == PhysicalOperatorType::EXECUTE);
+        if (executes_select && !PhysicalPlanContainsStatusFunction(root)) {
+            if (!PhysicalPlanContainsGpuFragment(root) &&
+                !PhysicalPlanContainsTzdbCpuSource(root)) {
+                RecordPreparedDuckDbFallback();
+            }
+        }
+    }
+    return rebind;
+}
+
+RebindQueryInfo TenzzaClientContextState::OnFinalizePrepare(
+    ClientContext &context, PreparedStatementData &prepared_statement,
+    PreparedStatementMode prepare_mode) {
+    bool trigger_broad_cache_barrier = false;
+    {
+        lock_guard<mutex> guard(state_lock);
+        if (internal_planning_depth == 0 &&
+            IsPreparedPolicyBarrier(prepared_statement.statement_type)) {
+            if (prepared_policy_epoch == std::numeric_limits<uint64_t>::max()) {
+                throw OutOfRangeException("Tenzza prepared policy epoch exhausted");
+            }
+            ++prepared_policy_epoch;
+            prepared_policy_proof = TenzzaPreparedPolicyProof();
+            const StatementType st = prepared_statement.statement_type;
+            trigger_broad_cache_barrier =
+                (st == StatementType::ALTER_STATEMENT || st == StatementType::DROP_STATEMENT ||
+                 st == StatementType::COPY_STATEMENT ||
+                 st == StatementType::COPY_DATABASE_STATEMENT ||
+                 st == StatementType::VACUUM_STATEMENT || st == StatementType::DETACH_STATEMENT);
+        }
+    }
+    if (trigger_broad_cache_barrier) {
+        HandleDmlOrDdlCacheBarrier(context, nullptr, prepared_statement.statement_type);
+    }
+    if (IsInternalPlanningActive()) {
+        return RebindQueryInfo::DO_NOT_REBIND;
+    }
+    if (!TenzzaHookEnabledForConnection(context)) {
+        InvalidateOptimizerPlanning();
+        return RebindQueryInfo::DO_NOT_REBIND;
+    }
+    if (!prepared_statement.physical_plan) {
+        InvalidateOptimizerPlanning();
+        return RebindQueryInfo::DO_NOT_REBIND;
+    }
+    if (PhysicalPlanContainsStatusFunction(prepared_statement.physical_plan->Root())) {
+        if (PhysicalPlanContainsStatusCall(prepared_statement.physical_plan->Root())) {
+            MarkStatusObserved(this);
+        }
+        InvalidateOptimizerPlanning();
+        return RebindQueryInfo::DO_NOT_REBIND;
+    }
+    const auto execution_mode = GetTenzzaExecutionMode(context);
+    const auto fusion_policy = GetTenzzaFusionPolicy(context);
+    if (execution_mode == TenzzaExecutionMode::DUCKDB) {
+        InvalidateOptimizerPlanning();
+        RecordFusionDecision(fusion_policy, false);
+        RecordSupportDecision(execution_mode, "duckdb",
+                              TenzzaSupportDecision(false, TenzzaSupportCode::MODE_DUCKDB,
+                                                    "duckdb mode bypasses Tenzza"),
+                              0);
+        const auto &root = prepared_statement.physical_plan->Root();
+        const bool is_prepare_only = prepare_mode == PreparedStatementMode::PREPARE_ONLY ||
+                                     root.type == PhysicalOperatorType::PREPARE;
+        const bool executes_query =
+            prepared_statement.statement_type == StatementType::SELECT_STATEMENT ||
+            (prepared_statement.statement_type == StatementType::EXECUTE_STATEMENT &&
+             prepared_statement.properties.return_type == StatementReturnType::QUERY_RESULT);
+        if (!is_prepare_only && executes_query) {
+            RecordExecutionPath("duckdb_fallback", "duckdb");
+        } else {
+            RecordExecutionPath("none", "");
+        }
+        return RebindQueryInfo::DO_NOT_REBIND;
+    }
+    auto &outer_plan = *prepared_statement.physical_plan;
+    auto &outer_root = outer_plan.Root();
+    bool prepares_select = prepared_statement.statement_type == StatementType::SELECT_STATEMENT;
+    PhysicalPlan *select_plan = prepares_select ? &outer_plan : nullptr;
+    if (outer_root.type == PhysicalOperatorType::PREPARE) {
+        auto &prepare = outer_root.Cast<PhysicalPrepare>();
+        prepares_select = prepare.prepared &&
+                          prepare.prepared->statement_type == StatementType::SELECT_STATEMENT;
+        if (prepares_select && prepare.prepared->physical_plan) {
+            select_plan = prepare.prepared->physical_plan.get();
+        }
+    }
+
+    TenzzaSupportDecision decision;
+    bool reject_duckdb_fallback = false;
+    bool decision_epoch_matched = false;
+    if (prepares_select) {
+        decision = TakePlanDecision(reject_duckdb_fallback, decision_epoch_matched);
+    } else {
+        InvalidateOptimizerPlanning();
+    }
+    const bool has_captured_decision =
+        decision_epoch_matched && decision.code != TenzzaSupportCode::NOT_EVALUATED;
+
+    const std::string forced_variant = KernelSelector::ActiveForcedVariantEnv();
+    if (prepares_select && !forced_variant.empty()) {
+        KernelRegistry &registry = EnsureAllKernelVariantsRegisteredOnce();
+        PhysicalKernelDescriptor forced_desc;
+        const bool forced_known = registry.FindById(forced_variant, forced_desc);
+        const bool is_cpu_device = NormalizeTenzzaDevice(GetTenzzaDevice(context)) == "cpu";
+        string forced_fail_detail;
+        if (!forced_known) {
+            forced_fail_detail = "UNKNOWN_PHYSICAL_VARIANT: " + forced_variant;
+        } else if (is_cpu_device && !forced_desc.supports_cpu) {
+            forced_fail_detail = "INELIGIBLE_FORCED_VARIANT: " + forced_variant;
+        } else if (decision.message.find("INELIGIBLE_FORCED_VARIANT") != string::npos) {
+            forced_fail_detail = decision.message;
+        }
+        if (!forced_fail_detail.empty()) {
+            const bool complete_native_required_forced =
+                execution_mode == TenzzaExecutionMode::GPU ||
+                IsTenzzaRequired(context) || reject_duckdb_fallback;
+            const bool is_prepare_only =
+                prepare_mode == PreparedStatementMode::PREPARE_ONLY ||
+                outer_root.type == PhysicalOperatorType::PREPARE;
+            {
+                lock_guard<mutex> guard(state_lock);
+                state.requested_mode = TenzzaExecutionModeName(execution_mode);
+                state.selected_engine = complete_native_required_forced ? "none" : "duckdb";
+                state.support_code = "UNSUPPORTED_OPERATION";
+                state.support_message = forced_fail_detail;
+                state.native_physical_children = 0;
+                state.last_error = forced_fail_detail;
+            }
+            if (complete_native_required_forced) {
+                RecordExecutionPath("none", "");
+                throw NotImplementedException(forced_fail_detail);
+            }
+            if (is_prepare_only) {
+                RecordExecutionPath("none", "");
+            } else {
+                RecordExecutionPath("duckdb_fallback", "duckdb");
+            }
+            return RebindQueryInfo::DO_NOT_REBIND;
+        }
+    }
+
+    if (has_captured_decision) {
+        RecordFusionDecision(fusion_policy, false);
+    }
+
+    if (select_plan && PhysicalPlanContainsTzdbCpuSource(select_plan->Root())) {
+        RecordSupportDecision(
+            execution_mode, "tenzza",
+            TenzzaSupportDecision(true, TenzzaSupportCode::SUPPORTED,
+                                  "zero-GPU-load storage metadata / .tzdb CPU execution"),
+            0);
+        RecordExecutionPath("none", "");
+        ClearLastError();
+        return RebindQueryInfo::DO_NOT_REBIND;
+    }
+
+    if (select_plan && PhysicalPlanContainsGpuFragment(select_plan->Root())) {
+        const auto *frag_root =
+            dynamic_cast<const PhysicalGpuFragmentSource *>(&select_plan->Root());
+        const bool is_whole_query_native =
+            frag_root && frag_root->GetFragmentPlan() &&
+            frag_root->GetFragmentPlan()->exec_root != nullptr;
+        const bool is_prepare_only = prepare_mode == PreparedStatementMode::PREPARE_ONLY ||
+                                     outer_root.type == PhysicalOperatorType::PREPARE;
+        if (is_whole_query_native) {
+            RecordSupportDecision(
+                execution_mode, "tenzza",
+                TenzzaSupportDecision(true, TenzzaSupportCode::SUPPORTED,
+                                      "native GPU fragment execution"),
+                0);
+            RecordExecutionPath("none", "");
+            ClearLastError();
+            return RebindQueryInfo::DO_NOT_REBIND;
+        }
+        const bool complete_native_required_mixed =
+            execution_mode == TenzzaExecutionMode::GPU ||
+            IsTenzzaRequired(context) || reject_duckdb_fallback;
+        if (!complete_native_required_mixed) {
+            RecordSupportDecision(
+                execution_mode, "tenzza",
+                TenzzaSupportDecision(true, TenzzaSupportCode::SUPPORTED,
+                                      "GPU fragment leaf pushdown"),
+                CountGpuFragmentPhysicalChildren(select_plan->Root()));
+            if (is_prepare_only) {
+                RecordExecutionPath("none", "");
+            } else {
+                RecordExecutionPath("fused", "subtree_grouped_fixed_multi_agg");
+            }
+            return RebindQueryInfo::DO_NOT_REBIND;
+        }
+    }
+
+    const bool complete_native_required =
+        execution_mode == TenzzaExecutionMode::GPU ||
+        IsTenzzaRequired(context) || reject_duckdb_fallback;
+    if (prepares_select && complete_native_required) {
+        const auto support_code = decision.code == TenzzaSupportCode::NOT_EVALUATED
+                                      ? TenzzaSupportCode::NATIVE_PLAN_UNAVAILABLE
+                                      : decision.code;
+        const string npu_prefix = "NATIVE_PLAN_UNAVAILABLE: ";
+        string detail =
+            decision.message.empty()
+                ? "complete childless Tenzza plan lowering is not available for this query"
+                : decision.message;
+        while (detail.compare(0, npu_prefix.size(), npu_prefix) == 0) {
+            detail.erase(0, npu_prefix.size());
+        }
+        if (detail.empty()) {
+            detail = "complete childless Tenzza plan lowering is not available for this query";
+        }
+        const string message =
+            (support_code == TenzzaSupportCode::NATIVE_PLAN_UNAVAILABLE)
+                ? (npu_prefix + detail)
+                : (npu_prefix + string(TenzzaSupportCodeName(support_code)) + ": " + detail);
+        RecordSupportDecision(execution_mode, "none",
+                              TenzzaSupportDecision(false, support_code, message,
+                                                    decision.plan_path),
+                              0);
+        RecordExecutionPath("none", "");
+        RecordNativeError(message);
+        throw NotImplementedException(message);
+    }
+
+    if (select_plan) {
+        auto fallback_code = decision.code == TenzzaSupportCode::NOT_EVALUATED
+                                 ? TenzzaSupportCode::NATIVE_PLAN_UNAVAILABLE
+                                 : decision.code;
+        string fallback_message = decision.message.empty()
+                                      ? "complete childless Tenzza plan lowering is not available"
+                                      : decision.message;
+        if (!decision.supported && decision.code != TenzzaSupportCode::NOT_EVALUATED) {
+            fallback_code = decision.code;
+            if (!decision.message.empty()) {
+                fallback_message = decision.message;
+            }
+        }
+        RecordSupportDecision(execution_mode, "duckdb",
+                              TenzzaSupportDecision(false, fallback_code, fallback_message,
+                                                    decision.plan_path),
+                              0);
+        const bool is_prepare_only = prepare_mode == PreparedStatementMode::PREPARE_ONLY ||
+                                     outer_root.type == PhysicalOperatorType::PREPARE;
+        if (is_prepare_only) {
+            RecordExecutionPath("none", "");
+        } else {
+            RecordExecutionPath("duckdb_fallback", "duckdb");
+        }
+    } else if (prepare_mode != PreparedStatementMode::PREPARE_ONLY &&
+               prepared_statement.statement_type == StatementType::EXECUTE_STATEMENT &&
+               prepared_statement.properties.return_type == StatementReturnType::QUERY_RESULT &&
+               outer_root.type == PhysicalOperatorType::EXECUTE) {
+        if (!PhysicalPlanContainsGpuFragment(outer_root) &&
+            !PhysicalPlanContainsTzdbCpuSource(outer_root)) {
+            RecordPreparedDuckDbFallback();
+        }
+    }
+    return RebindQueryInfo::DO_NOT_REBIND;
+}
+
+void TenzzaClientContextState::RecordTzdbCpuExecution(const string &operator_family_p,
+                                                      const string &forced_variant_p) {
+    string resolved_variant =
+        !forced_variant_p.empty()
+            ? forced_variant_p
+            : KernelRegistry::Instance().DefaultVariantForLegacyFamily(operator_family_p);
+    if (resolved_variant.empty()) {
+        resolved_variant = operator_family_p;
+    }
+    string kernel_tier = "native_pipeline";
+    PhysicalKernelDescriptor desc;
+    if (KernelRegistry::Instance().FindById(resolved_variant, desc)) {
+        kernel_tier = KernelTierKindToName(desc.tier);
+    } else if (operator_family_p == "storage_minmax" ||
+               operator_family_p.compare(0, 9, "tzdb_cpu_") == 0) {
+        kernel_tier = "fused";
+    }
+    lock_guard<mutex> guard(state_lock);
+    state.native_query_executions++;
+    state.selected_engine = "tenzza";
+    state.support_code = "SUPPORTED";
+    state.native_physical_children = 0;
+    state.kernel_tier = std::move(kernel_tier);
+    state.operator_family = operator_family_p;
+    state.physical_variant = std::move(resolved_variant);
+    state.last_error.clear();
+    state.native_scan_time_ns = 0;
+    state.native_append_time_ns = 0;
+    state.native_compute_time_ns = 0;
+}
+
+shared_ptr<TenzzaClientContextState> GetOrCreateTenzzaState(ClientContext &context) {
+    return context.registered_state->GetOrCreate<TenzzaClientContextState>(TENZZA_STATE_KEY);
+}
+
+void RegisterTenzzaOptimizerHook(const Connection &connection) {
+    OptimizerExtension extension;
+    extension.pre_optimize_function = CapturePreOptimizedSemanticFilters;
+    extension.optimize_function = CaptureOptimizedPlan;
+#if defined(TENZZA_DUCKDB_HAS_EXTENSION_CALLBACK_MANAGER)
+    OptimizerExtension::Register(DBConfig::GetConfig(*connection.context), std::move(extension));
+#else
+    DBConfig::GetConfig(*connection.context).optimizer_extensions.push_back(std::move(extension));
+#endif
+}
+
+} // namespace tenzza
+} // namespace duckdb

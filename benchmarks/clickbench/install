@@ -5,19 +5,13 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if [ -n "${TENZZA_PROJECT_ROOT:-}" ] && [ -f "${TENZZA_PROJECT_ROOT}/tenzza/__init__.py" ]; then
+if [ -n "${TENZZA_PROJECT_ROOT:-}" ] && [ -f "${TENZZA_PROJECT_ROOT}/python/tenzza/__init__.py" ]; then
     REPO_ROOT="$(cd "${TENZZA_PROJECT_ROOT}" && pwd)"
-elif [ -n "${TQEX_PROJECT_ROOT:-}" ] && [ -f "${TQEX_PROJECT_ROOT}/tqex/__init__.py" ]; then
-    REPO_ROOT="$(cd "${TQEX_PROJECT_ROOT}" && pwd)"
-elif [ -f "${SCRIPT_DIR}/../../tenzza/__init__.py" ] || [ -f "${SCRIPT_DIR}/../../tqex/__init__.py" ]; then
+elif [ -f "${SCRIPT_DIR}/../../python/tenzza/__init__.py" ]; then
     REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 else
-    if [ -d "${SCRIPT_DIR}/tqex_repo" ] && [ ! -d "${SCRIPT_DIR}/tenzzadb_repo" ]; then
-        REPO_ROOT="${SCRIPT_DIR}/tqex_repo"
-    else
-        REPO_ROOT="${SCRIPT_DIR}/tenzzadb_repo"
-    fi
-    TQEX_REPO_URL="${TQEX_REPO_URL:-https://github.com/TenzzaLab/TenzzaDB.git}"
+    REPO_ROOT="${SCRIPT_DIR}/tenzzadb_repo"
+    TENZZA_REPO_URL="${TENZZA_REPO_URL:-https://github.com/TenzzaLab/TenzzaDB.git}"
     if command -v apt-get >/dev/null 2>&1; then
         if [ "$(id -u)" -eq 0 ]; then
             DEBIAN_FRONTEND=noninteractive apt-get update -y
@@ -28,16 +22,16 @@ else
         fi
     fi
     if [ ! -d "${REPO_ROOT}" ]; then
-        git clone "${TQEX_REPO_URL}" "${REPO_ROOT}"
+        git clone "${TENZZA_REPO_URL}" "${REPO_ROOT}"
     fi
-    if [ -n "${TQEX_REPO_REF:-}" ]; then
-        git -C "${REPO_ROOT}" checkout "${TQEX_REPO_REF}"
+    if [ -n "${TENZZA_REPO_REF:-}" ]; then
+        git -C "${REPO_ROOT}" checkout "${TENZZA_REPO_REF}"
     fi
 fi
 
 cd "${REPO_ROOT}"
 if [ -z "${CMAKE_BUILD_PARALLEL_LEVEL:-}" ]; then
-    export CMAKE_BUILD_PARALLEL_LEVEL="$(nproc 2>/dev/null || echo 8)"
+    export CMAKE_BUILD_PARALLEL_LEVEL="$(nproc 2>/dev/null || echo 4)"
 fi
 if [ -f Makefile ] && grep -q '^setup:' Makefile && grep -q '^build:' Makefile; then
     make setup
@@ -49,6 +43,7 @@ else
         .venv/bin/pip install -r requirements.txt cmake ninja pytest
         .venv/bin/pip install --no-deps --no-build-isolation -e .
     fi
-    make -C native
-    PATH="${REPO_ROOT}/.venv/bin:${PATH}" make -C duckdb_extension
+    make -C engine
+    PATH="${REPO_ROOT}/.venv/bin:${PATH}" GEN=ninja make -C extension
+    make build-server
 fi

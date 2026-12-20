@@ -1,13 +1,13 @@
 #!/bin/bash
-# Prints integer byte size of hits.db to stdout.
+# Prints integer byte size of hits.db (+ companion .tzdb) to stdout.
 set -euo pipefail
 
-HOST="${BENCH_TQEX_HOST:-127.0.0.1}"
-PORT="${BENCH_TQEX_PORT:-8000}"
-DB_PATH="${BENCH_TQEX_DB:-hits.db}"
-PARQUET_PATH="${BENCH_TQEX_PARQUET:-hits.parquet}"
-STORAGE_MODE="${BENCH_TQEX_STORAGE_MODE:-}"
-ZERO_INGEST="${BENCH_TQEX_ZERO_INGEST_PARQUET:-0}"
+HOST="${BENCH_TENZZA_HOST:-127.0.0.1}"
+PORT="${BENCH_TENZZA_PORT:-8000}"
+DB_PATH="${BENCH_TENZZA_DB:-hits.db}"
+PARQUET_PATH="${BENCH_TENZZA_PARQUET:-hits.parquet}"
+STORAGE_MODE="${BENCH_TENZZA_STORAGE_MODE:-}"
+ZERO_INGEST="${BENCH_TENZZA_ZERO_INGEST_PARQUET:-0}"
 
 if body="$(curl -sf --noproxy '*' --max-time 5 "http://${HOST}:${PORT}/data-size" 2>/dev/null)"; then
     if bytes="$(printf '%s' "${body}" | python3 -c 'import json,sys; print(int(json.load(sys.stdin)["bytes"]))' 2>/dev/null)"; then
@@ -17,7 +17,6 @@ if body="$(curl -sf --noproxy '*' --max-time 5 "http://${HOST}:${PORT}/data-size
 fi
 
 python3 - "${DB_PATH}" "${PARQUET_PATH}" "${STORAGE_MODE}" "${ZERO_INGEST}" <<'PY'
-import os
 import pathlib
 import sys
 
@@ -25,11 +24,13 @@ db_path_str, parquet_path_str, storage_mode, zero_ingest = sys.argv[1:5]
 db_path = pathlib.Path(db_path_str)
 pq_path = pathlib.Path(parquet_path_str)
 
+
 def file_size(p: pathlib.Path) -> int:
     try:
         return int(p.stat().st_size) if p.is_file() else 0
     except OSError:
         return 0
+
 
 def companion_tzdb_bytes(dbp: pathlib.Path) -> int:
     parent = dbp.parent if str(dbp.parent) else pathlib.Path(".")
@@ -63,6 +64,7 @@ def companion_tzdb_bytes(dbp: pathlib.Path) -> int:
         seen.add(key)
         total += int(st.st_size)
     return total
+
 
 db_b = file_size(db_path)
 tzdb_b = companion_tzdb_bytes(db_path)

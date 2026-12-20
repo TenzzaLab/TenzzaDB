@@ -1,0 +1,1524 @@
+// SPDX-License-Identifier: Apache-2.0
+// Variant A5 bounded-VRAM streaming tile radix-partitioned group-by kernels and host orchestrator.
+
+#include "ops/agg/grouped_agg_internal.hpp"
+
+namespace tenzza::agg {
+namespace {
+
+// ---------------------------------------------------------------------------
+// Variant A5: Bounded-VRAM Streaming Tile Radix-Partitioned Kernels
+// ---------------------------------------------------------------------------
+
+__global__ void A5GlobalHistogramKernel(GaggKeySet keys, const uint64_t *global_filter,
+                                        const uint32_t *d_src_rows_or_null, uint64_t num_rows,
+                                        uint32_t bit_shift, uint32_t num_parts,
+                                        uint16_t *d_row_part_or_null, uint32_t *d_part_counts) {
+    __shared__ uint32_t s_hist[1024u];
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t p = tid; p < num_parts; p += kBlockThreads) s_hist[p] = 0u;
+    __syncthreads();
+
+    const uint32_t part_mask = num_parts - 1u;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; i < num_rows;
+         i += stride) {
+        const uint32_t r = d_src_rows_or_null ? d_src_rows_or_null[i] : static_cast<uint32_t>(i);
+        if (global_filter != nullptr && !RowIsValid(global_filter, r)) {
+            if (d_row_part_or_null != nullptr) d_row_part_or_null[i] = 0xFFFFu;
+            continue;
+        }
+        const uint64_t h64 = HashKeyTuple(keys, r);
+        const uint32_t p = static_cast<uint32_t>((h64 >> bit_shift) & part_mask);
+        if (d_row_part_or_null != nullptr) d_row_part_or_null[i] = static_cast<uint16_t>(p);
+        atomicAdd(&s_hist[p], 1u);
+    }
+    __syncthreads();
+
+    for (uint32_t p = tid; p < num_parts; p += kBlockThreads) {
+        const uint32_t c = s_hist[p];
+        if (c != 0u) atomicAdd(&d_part_counts[p], c);
+    }
+}
+
+__global__ void A5GlobalScatterKernel(GaggKeySet keys, const uint64_t *global_filter,
+                                      const uint32_t *d_src_rows_or_null, uint64_t num_rows,
+                                      uint32_t bit_shift, uint32_t part_mask,
+                                      const uint16_t *d_row_part_or_null,
+                                      uint32_t *d_part_cursors, uint32_t *d_out_rows) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < num_rows;
+         i += stride) {
+        const uint32_t r = d_src_rows_or_null ? d_src_rows_or_null[i] : static_cast<uint32_t>(i);
+        uint32_t p = 0u;
+        if (d_row_part_or_null != nullptr) {
+            const uint16_t pp = d_row_part_or_null[i];
+            if (pp == 0xFFFFu) continue;
+            p = static_cast<uint32_t>(pp);
+        } else {
+            if (global_filter != nullptr && !RowIsValid(global_filter, r)) continue;
+            const uint64_t h64 = HashKeyTuple(keys, r);
+            p = static_cast<uint32_t>((h64 >> bit_shift) & part_mask);
+        }
+        const uint32_t pos = atomicAdd(&d_part_cursors[p], 1u);
+        d_out_rows[pos] = r;
+    }
+}
+
+__global__ void A5PackValidSliceKernel(const uint8_t *d_val_u8, uint64_t out_offset,
+                                       uint64_t part_groups, uint64_t *dst_valid,
+                                       uint32_t *d_any_null) {
+    if (part_groups == 0ULL) return;
+    const uint64_t out_end = out_offset + part_groups;
+    const uint64_t w_start = out_offset >> 6u;
+    const uint64_t w_end = (out_end - 1ULL) >> 6u;
+    const uint64_t num_words = w_end - w_start + 1ULL;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t k = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; k < num_words;
+         k += stride) {
+        const uint64_t w = w_start + k;
+        const uint64_t w_base = w << 6u;
+        uint64_t mask = 0ULL;
+        uint32_t local_null = 0u;
+        for (uint32_t b = 0u; b < 64u; ++b) {
+            const uint64_t gi = w_base + b;
+            if (gi >= out_offset && gi < out_end) {
+                if (d_val_u8[gi - out_offset] != 0u) {
+                    mask |= (1ULL << b);
+                } else {
+                    local_null = 1u;
+                }
+            }
+        }
+        if (dst_valid != nullptr && mask != 0ULL) {
+            atomicOr(reinterpret_cast<unsigned long long *>(&dst_valid[w]),
+                     static_cast<unsigned long long>(mask));
+        }
+        if (local_null != 0u && d_any_null != nullptr) {
+            atomicOr(d_any_null, 1u);
+        }
+    }
+}
+
+__global__ void A5TileHistogramKernel(GaggKeySet keys, const uint64_t *global_filter,
+                                      const uint32_t *d_src_rows_or_null, uint64_t base_row,
+                                      uint64_t tile_len, uint32_t bit_shift, uint32_t part_mask,
+                                      uint16_t *d_tile_part, uint32_t *d_part_counts) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < tile_len;
+         i += stride) {
+        const uint32_t r =
+            d_src_rows_or_null ? d_src_rows_or_null[i] : static_cast<uint32_t>(base_row + i);
+        if (global_filter != nullptr && !RowIsValid(global_filter, r)) {
+            d_tile_part[i] = 0xFFFFu;
+            continue;
+        }
+        const uint64_t h64 = HashKeyTuple(keys, r);
+        const uint32_t p = static_cast<uint32_t>((h64 >> bit_shift) & part_mask);
+        d_tile_part[i] = static_cast<uint16_t>(p);
+        atomicAdd(&d_part_counts[p], 1u);
+    }
+}
+
+__global__ void A5SmallExclusiveSumKernel(const uint32_t *d_counts, uint32_t num_parts,
+                                          uint32_t *d_offsets, uint32_t *d_cursors) {
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        uint32_t acc = 0u;
+        for (uint32_t p = 0u; p < num_parts; ++p) {
+            d_offsets[p] = acc;
+            d_cursors[p] = acc;
+            acc += d_counts[p];
+        }
+        d_offsets[num_parts] = acc;
+    }
+}
+
+__global__ void A5TileScatterKernel(const uint32_t *d_src_rows_or_null, uint64_t base_row,
+                                    uint64_t tile_len, const uint16_t *d_tile_part,
+                                    uint32_t *d_cursors, uint32_t *d_sorted_rows) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < tile_len;
+         i += stride) {
+        const uint16_t p = d_tile_part[i];
+        if (p == 0xFFFFu) continue;
+        const uint32_t pos = atomicAdd(&d_cursors[p], 1u);
+        d_sorted_rows[pos] =
+            d_src_rows_or_null ? d_src_rows_or_null[i] : static_cast<uint32_t>(base_row + i);
+    }
+}
+
+__global__ void A5WritePartitionAggSliceKernel(GaggAggDesc ad, AggSoaPtrs p, uint64_t part_groups,
+                                               uint64_t out_offset, void *dst_data,
+                                               int32_t dst_dtype, uint8_t *d_valid_u8_out,
+                                               uint32_t *d_overflow) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t g = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; g < part_groups;
+         g += stride) {
+        d_valid_u8_out[g] = FinalizeSingleAggToDst(ad, p, static_cast<uint32_t>(g), out_offset + g,
+                                                   0u, dst_data, dst_dtype, d_overflow);
+    }
+}
+
+template <typename T>
+__global__ void A5GatherFixedSliceKernel(GaggDeviceCol src, const uint32_t *row_ids,
+                                         uint64_t count, uint64_t out_offset, T *dst_data,
+                                         uint8_t *d_valid_u8_out) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += stride) {
+        const uint32_t r = row_ids[i];
+        const uint64_t dst_i = out_offset + i;
+        if (r == kEmptyRowId || !ColRowValid(src, r)) {
+            dst_data[dst_i] = T{};
+            d_valid_u8_out[i] = 0u;
+        } else {
+            T val = ReadFixedTyped<T>(src, r);
+            if constexpr (std::is_same_v<T, float>) {
+                val = tenzza::runtime::semantics::CanonicalizeF32(val);
+            } else if constexpr (std::is_same_v<T, double>) {
+                val = tenzza::runtime::semantics::CanonicalizeF64(val);
+            }
+            dst_data[dst_i] = val;
+            d_valid_u8_out[i] = 1u;
+        }
+    }
+}
+
+__global__ void A5VarcharLensChunkKernel(GaggDeviceCol src, const uint32_t *row_ids, uint64_t count,
+                                         uint32_t *d_lens_out, uint8_t *d_valid_out) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += stride) {
+        const uint32_t r = row_ids[i];
+        uint32_t len = 0u;
+        if (r == kEmptyRowId || !GetVarcharRowLenAndValid(src, r, len)) {
+            d_lens_out[i] = 0u;
+            d_valid_out[i] = 0u;
+        } else {
+            d_lens_out[i] = len;
+            d_valid_out[i] = 1u;
+        }
+    }
+}
+
+__global__ void A5VarcharCopyChunkKernel(GaggDeviceCol src, const uint32_t *row_ids,
+                                         const uint32_t *d_chunk_offsets,
+                                         const uint32_t *d_chunk_lens, uint64_t count,
+                                         uint8_t *dst_chars) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += stride) {
+        const uint32_t len = d_chunk_lens[i];
+        if (len == 0u) continue;
+        const uint32_t r = row_ids[i];
+        CopyVarcharRowBytes(src, r, dst_chars, d_chunk_offsets[i], len);
+    }
+}
+
+// Packs a host vector of 0/1 validity flags into LSB-first uint64 words and uploads to dst_valid.
+
+int32_t UploadPackedValidityMask(hipStream_t stream, const std::vector<uint8_t> &valid_flags,
+                                 uint64_t *dst_valid, uint8_t &has_nulls_out) {
+    const uint64_t n = valid_flags.size();
+    const uint64_t nwords = NumBitmaskWords(n);
+    std::vector<uint64_t> words(static_cast<size_t>(nwords), 0ULL);
+    bool any_null = false;
+    for (uint64_t i = 0ULL; i < n; ++i) {
+        if (valid_flags[static_cast<size_t>(i)] != 0u) {
+            words[static_cast<size_t>(i >> 6u)] |= (1ULL << (i & 63u));
+        } else {
+            any_null = true;
+        }
+    }
+    has_nulls_out = any_null ? 1u : 0u;
+    if (dst_valid != nullptr && nwords > 0ULL) {
+        if (HipFail(hipMemcpyAsync(dst_valid, words.data(),
+                                   static_cast<size_t>(nwords) * sizeof(uint64_t),
+                                   hipMemcpyHostToDevice, stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+    }
+    return TENZZA_AGG_OK;
+}
+
+// Bounded-scratch streaming VARCHAR gather for A5 (uses <= ~256 KiB device scratch regardless of G).
+int32_t A5StreamGatherVarchar(hipStream_t stream, const GaggDeviceCol &src,
+                              const std::vector<uint32_t> &h_row_ids, TenzzaColumnView *dst_out,
+                              ScratchBudgetTracker &tracker) {
+    const uint64_t n = h_row_ids.size();
+    if (!dst_out->d_offs) return TENZZA_AGG_ERR_INVALID_ARG;
+    if (n == 0ULL) {
+        dst_out->row_count = 0ULL;
+        dst_out->byte_count = 0ULL;
+        dst_out->has_nulls = 0u;
+        return HipFail(hipMemsetAsync(dst_out->d_offs, 0, sizeof(uint32_t), stream))
+                   ? TENZZA_AGG_ERR_KERNEL_LAUNCH
+                   : TENZZA_AGG_OK;
+    }
+
+    const uint64_t chunk_cap = std::min<uint64_t>(n, 16384ULL);
+    DeviceBuf d_rids;
+    DeviceBuf d_lens;
+    DeviceBuf d_offs;
+    DeviceBuf d_val;
+    if (!d_rids.Alloc(static_cast<size_t>(chunk_cap) * sizeof(uint32_t), &tracker) ||
+        !d_lens.Alloc(static_cast<size_t>(chunk_cap) * sizeof(uint32_t), &tracker) ||
+        !d_offs.Alloc(static_cast<size_t>(chunk_cap) * sizeof(uint32_t), &tracker) ||
+        !d_val.Alloc(static_cast<size_t>(chunk_cap), &tracker)) {
+        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    }
+
+    std::vector<uint32_t> h_lens(static_cast<size_t>(chunk_cap));
+    std::vector<uint32_t> h_offs(static_cast<size_t>(chunk_cap));
+    std::vector<uint8_t> h_chunk_val(static_cast<size_t>(chunk_cap));
+    std::vector<uint8_t> h_all_val(static_cast<size_t>(n), 0u);
+    uint64_t running_bytes = 0ULL;
+
+    for (uint64_t off = 0ULL; off < n; off += chunk_cap) {
+        const uint64_t m = std::min<uint64_t>(chunk_cap, n - off);
+        if (HipFail(hipMemcpyAsync(d_rids.ptr, h_row_ids.data() + off,
+                                   static_cast<size_t>(m) * sizeof(uint32_t),
+                                   hipMemcpyHostToDevice, stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        A5VarcharLensChunkKernel<<<std::max<uint32_t>(1u, GridBlocksFor(m)), kBlockThreads, 0,
+                                   stream>>>(src, d_rids.As<uint32_t>(), m, d_lens.As<uint32_t>(),
+                                             d_val.As<uint8_t>());
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(h_lens.data(), d_lens.ptr,
+                                   static_cast<size_t>(m) * sizeof(uint32_t),
+                                   hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipMemcpyAsync(h_chunk_val.data(), d_val.ptr, static_cast<size_t>(m),
+                                   hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        for (uint64_t i = 0ULL; i < m; ++i) {
+            h_offs[static_cast<size_t>(i)] = static_cast<uint32_t>(running_bytes);
+            running_bytes += static_cast<uint64_t>(h_lens[static_cast<size_t>(i)]);
+            h_all_val[static_cast<size_t>(off + i)] = h_chunk_val[static_cast<size_t>(i)];
+        }
+        if (running_bytes > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+            return TENZZA_AGG_ERR_OVERFLOW;
+        }
+        if (dst_out->byte_count > 0ULL && running_bytes > dst_out->byte_count) {
+            return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
+        }
+        if (HipFail(hipMemcpyAsync(d_offs.ptr, h_offs.data(),
+                                   static_cast<size_t>(m) * sizeof(uint32_t),
+                                   hipMemcpyHostToDevice, stream)) ||
+            HipFail(hipMemcpyAsync(dst_out->d_offs + off, h_offs.data(),
+                                   static_cast<size_t>(m) * sizeof(uint32_t),
+                                   hipMemcpyHostToDevice, stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        if (dst_out->d_lens != nullptr) {
+            if (HipFail(hipMemcpyAsync(dst_out->d_lens + off, h_lens.data(),
+                                       static_cast<size_t>(m) * sizeof(uint32_t),
+                                       hipMemcpyHostToDevice, stream))) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+        }
+        if (running_bytes > 0ULL) {
+            if (!dst_out->d_data) {
+                dst_out->byte_count = running_bytes;
+                return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
+            }
+            A5VarcharCopyChunkKernel<<<std::max<uint32_t>(1u, GridBlocksFor(m)), kBlockThreads, 0,
+                                       stream>>>(src, d_rids.As<uint32_t>(), d_offs.As<uint32_t>(),
+                                                 d_lens.As<uint32_t>(), m,
+                                                 static_cast<uint8_t *>(dst_out->d_data));
+            if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+    }
+    const uint32_t final_off = static_cast<uint32_t>(running_bytes);
+    if (HipFail(hipMemcpyAsync(dst_out->d_offs + n, &final_off, sizeof(uint32_t),
+                               hipMemcpyHostToDevice, stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    uint8_t has_nulls = 0u;
+    const int32_t vrc = UploadPackedValidityMask(stream, h_all_val, dst_out->d_valid_bits, has_nulls);
+    if (vrc != TENZZA_AGG_OK) return vrc;
+    dst_out->row_count = n;
+    dst_out->byte_count = running_bytes;
+    dst_out->has_nulls = has_nulls;
+    return TENZZA_AGG_OK;
+}
+
+// Bounded-scratch streaming fixed-width key gather for A5.
+int32_t A5StreamGatherFixed(hipStream_t stream, const GaggDeviceCol &src,
+                            const std::vector<uint32_t> &h_row_ids, TenzzaColumnView *dst_out,
+                            ScratchBudgetTracker &tracker) {
+    const uint64_t n = h_row_ids.size();
+    if (!dst_out->d_data) return TENZZA_AGG_ERR_INVALID_ARG;
+    const uint64_t chunk_cap = std::min<uint64_t>(n, 16384ULL);
+    DeviceBuf d_rids;
+    DeviceBuf d_val;
+    if (!d_rids.Alloc(static_cast<size_t>(chunk_cap) * sizeof(uint32_t), &tracker) ||
+        !d_val.Alloc(static_cast<size_t>(chunk_cap), &tracker)) {
+        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    }
+    std::vector<uint8_t> h_all_val(static_cast<size_t>(n), 0u);
+    for (uint64_t off = 0ULL; off < n; off += chunk_cap) {
+        const uint64_t m = std::min<uint64_t>(chunk_cap, n - off);
+        if (HipFail(hipMemcpyAsync(d_rids.ptr, h_row_ids.data() + off,
+                                   static_cast<size_t>(m) * sizeof(uint32_t),
+                                   hipMemcpyHostToDevice, stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        const uint32_t grid = std::max<uint32_t>(1u, GridBlocksFor(m));
+        auto launch = [&](auto tag) {
+            using T = decltype(tag);
+            A5GatherFixedSliceKernel<T><<<grid, kBlockThreads, 0, stream>>>(
+                src, d_rids.As<uint32_t>(), m, off, static_cast<T *>(dst_out->d_data),
+                d_val.As<uint8_t>());
+        };
+        switch (src.dtype) {
+        case TENZZA_DTYPE_I8:   launch(int8_t{}); break;
+        case TENZZA_DTYPE_I16:  launch(int16_t{}); break;
+        case TENZZA_DTYPE_I32:  launch(int32_t{}); break;
+        case TENZZA_DTYPE_I64:  launch(int64_t{}); break;
+        case TENZZA_DTYPE_U8:
+        case TENZZA_DTYPE_BOOL: launch(uint8_t{}); break;
+        case TENZZA_DTYPE_U16:  launch(uint16_t{}); break;
+        case TENZZA_DTYPE_U32:  launch(uint32_t{}); break;
+        case TENZZA_DTYPE_U64:  launch(uint64_t{}); break;
+        case TENZZA_DTYPE_F32:  launch(float{}); break;
+        case TENZZA_DTYPE_F64:  launch(double{}); break;
+        case TENZZA_DTYPE_I128: launch(TenzzaI128{}); break;
+        default: return TENZZA_AGG_ERR_UNSUPPORTED;
+        }
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(h_all_val.data() + off, d_val.ptr, static_cast<size_t>(m),
+                                   hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+    }
+    uint8_t has_nulls = 0u;
+    const int32_t vrc = UploadPackedValidityMask(stream, h_all_val, dst_out->d_valid_bits, has_nulls);
+    if (vrc != TENZZA_AGG_OK) return vrc;
+    dst_out->row_count = n;
+    dst_out->has_nulls = has_nulls;
+    return TENZZA_AGG_OK;
+}
+
+// Pure-GPU sub-partitioning of a skewed device partition slice (zero host row-ID bounce).
+int32_t SubPartitionGpuOnDevice(hipStream_t stream, uint8_t *h_meta,
+                                const GaggResolvedContext &ctx, const uint32_t *d_bucket_rows,
+                                uint64_t np, uint32_t bit_shift, uint32_t sub_bits,
+                                DeviceBuf &d_sub_rows_out, std::vector<uint32_t> &h_sub_off_out,
+                                ScratchBudgetTracker &tracker) {
+    const uint32_t sub_p = 1u << sub_bits;
+    h_sub_off_out.assign(sub_p + 1u, 0u);
+    if (np == 0ULL) return TENZZA_AGG_OK;
+
+    DeviceBuf d_cnt;
+    DeviceBuf d_off;
+    DeviceBuf d_cur;
+    if (!d_cnt.Alloc(static_cast<size_t>(sub_p) * sizeof(uint32_t), &tracker) ||
+        !d_off.Alloc(static_cast<size_t>(sub_p + 1u) * sizeof(uint32_t), &tracker) ||
+        !d_cur.Alloc(static_cast<size_t>(sub_p) * sizeof(uint32_t), &tracker) ||
+        !d_sub_rows_out.Alloc(static_cast<size_t>(np) * sizeof(uint32_t), &tracker)) {
+        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    }
+    if (HipFail(hipMemsetAsync(d_cnt.ptr, 0, static_cast<size_t>(sub_p) * sizeof(uint32_t),
+                               stream))) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    const uint32_t grid = std::max<uint32_t>(1u, GridBlocksFor(np));
+    A5GlobalHistogramKernel<<<grid, kBlockThreads, 0, stream>>>(
+        ctx.keys, nullptr, d_bucket_rows, np, bit_shift, sub_p, nullptr, d_cnt.As<uint32_t>());
+    A5SmallExclusiveSumKernel<<<1u, 1u, 0, stream>>>(
+        d_cnt.As<uint32_t>(), sub_p, d_off.As<uint32_t>(), d_cur.As<uint32_t>());
+    A5GlobalScatterKernel<<<grid, kBlockThreads, 0, stream>>>(
+        ctx.keys, nullptr, d_bucket_rows, np, bit_shift, sub_p - 1u, nullptr,
+        d_cur.As<uint32_t>(), d_sub_rows_out.As<uint32_t>());
+    if (HipFail(hipGetLastError()) ||
+        HipFail(hipMemcpyAsync(h_meta, d_off.ptr,
+                               static_cast<size_t>(sub_p + 1u) * sizeof(uint32_t),
+                               hipMemcpyDeviceToHost, stream)) ||
+        !SyncStream(stream)) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    std::memcpy(h_sub_off_out.data(), h_meta,
+                static_cast<size_t>(sub_p + 1u) * sizeof(uint32_t));
+    return TENZZA_AGG_OK;
+}
+
+// Reduces one contiguous GPU partition slice `d_part_rows[0..np)` entirely on device (zero H2D/D2H
+// row bounce; packs output validity directly into GPU bitmasks when `d_agg_any_null != nullptr`).
+int32_t ReduceOnePartitionDevice(
+    hipStream_t stream, uint8_t *h_meta, const GaggResolvedContext &ctx,
+    const uint32_t *d_part_rows, uint64_t np, uint64_t &total_out_groups,
+    TenzzaAggResultDesc *result, uint32_t *d_all_rep_rows_or_null,
+    std::vector<uint32_t> *h_all_rep_rows_or_null, uint32_t *d_agg_any_null_or_null,
+    std::vector<std::vector<uint8_t>> *h_agg_valid_or_null,
+    const std::vector<uint32_t *> &d_varchar_best_ptrs,
+    std::vector<std::vector<uint32_t>> *h_varchar_best_or_null, ScratchBudgetTracker &tracker) {
+    if (np == 0ULL) return TENZZA_AGG_OK;
+
+    bool use_fused_cstar = IsPureFusedCountStar(ctx.aggs);
+    bool fused_ma_has_vmm = false;
+    bool use_fused_multi_agg =
+        !use_fused_cstar && CanUseFusedInlineMultiAgg(ctx.aggs, fused_ma_has_vmm);
+    GaggAggSet part_aggs = ctx.aggs;
+    part_aggs.global_filter = nullptr;
+    DeviceBuf d_row_slots;
+    DeviceBuf d_flags;
+    if (!d_flags.Alloc(sizeof(uint32_t) * 3u, &tracker)) {
+        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    }
+    if (!use_fused_cstar && (!use_fused_multi_agg || ctx.has_any_distinct)) {
+        if (!d_row_slots.Alloc(static_cast<size_t>(np) * sizeof(uint32_t), &tracker)) {
+            return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        }
+    }
+
+    uint64_t ht_cap = NextPow2(std::max<uint64_t>(64ULL, np * 2ULL));
+    const uint64_t max_ht = NextPow2(std::max<uint64_t>(128ULL, np * 4ULL));
+    bool inline_pair32 = false;
+    bool use_inline64 = CanUseInlineFixed64Key(ctx.keys, inline_pair32);
+    bool use_inline128 = !use_inline64 && CanUseInlineFixed2Key128(ctx.keys);
+    DeviceBuf d_entries;
+    DeviceBuf d_k0;
+    DeviceBuf d_k1;
+    DeviceBuf d_inline_keys;
+    DeviceBuf d_inline_rep;
+    DeviceBuf d_slot_cnt;
+    DeviceBuf d_slot_soa_buf;
+    AggSoaSet slot_soa{};
+    uint32_t part_groups = 0u;
+    for (;;) {
+        if (use_inline64) {
+            const size_t per_slot = sizeof(uint64_t) + sizeof(uint32_t) +
+                                    (use_fused_cstar ? sizeof(uint64_t) : sizeof(uint32_t));
+            if (ht_cap >= 0xFFFFFFFFULL) {
+                use_inline64 = false;
+            } else if (tracker.budget_bytes > 0ULL) {
+                size_t need_inline = 0u;
+                if (!CheckedMul(static_cast<size_t>(ht_cap), per_slot, need_inline) ||
+                    !tracker.CanReserve(need_inline + 65536u)) {
+                    use_inline64 = false;
+                }
+            }
+            if (use_inline64) {
+                if (!d_inline_keys.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker) ||
+                    !d_inline_rep.Alloc(static_cast<size_t>(ht_cap + 1ULL) * sizeof(uint32_t),
+                                        &tracker)) {
+                    d_inline_keys.Reset();
+                    d_inline_rep.Reset();
+                    use_inline64 = false;
+                }
+            }
+        }
+        if (!use_inline64 && use_inline128) {
+            const size_t per_slot = 3u * sizeof(uint64_t) +
+                                    (use_fused_cstar ? sizeof(uint64_t) : sizeof(uint32_t));
+            if (ht_cap >= 0xFFFFFFFFULL) {
+                use_inline128 = false;
+            } else if (tracker.budget_bytes > 0ULL) {
+                size_t need_128 = 0u;
+                if (!CheckedMul(static_cast<size_t>(ht_cap), per_slot, need_128) ||
+                    !tracker.CanReserve(need_128 + 65536u)) {
+                    use_inline128 = false;
+                }
+            }
+            if (use_inline128) {
+                if (!d_entries.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker) ||
+                    !d_k0.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker) ||
+                    !d_k1.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker)) {
+                    d_entries.Reset();
+                    d_k0.Reset();
+                    d_k1.Reset();
+                    use_inline128 = false;
+                }
+            }
+        }
+        if (!use_inline64 && !use_inline128) {
+            if (!d_entries.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker)) {
+                return TENZZA_AGG_ERR_DEVICE_ALLOC;
+            }
+        }
+        if (use_fused_multi_agg) {
+            bool ma_ok = (use_inline64 || (use_inline128 && !fused_ma_has_vmm)) &&
+                         (ht_cap <= kFusedMultiAggMaxCap);
+            const uint64_t slot_soa_slots = use_inline64 ? (ht_cap + 1ULL) : ht_cap;
+            const size_t slot_soa_bytes =
+                ma_ok ? EstimateAggSoaBytes(part_aggs, slot_soa_slots, /*alloc_welford=*/false,
+                                            /*skip_distinct=*/true)
+                      : 0u;
+            if (ma_ok && static_cast<uint64_t>(slot_soa_bytes) > kFusedMultiAggMaxSoaBytes) {
+                ma_ok = false;
+            }
+            if (ma_ok && tracker.budget_bytes > 0ULL) {
+                if (!tracker.CanReserve(static_cast<uint64_t>(slot_soa_bytes) + 65536ULL)) {
+                    ma_ok = false;
+                }
+            } else if (ma_ok && slot_soa_bytes > (64ULL << 20)) {
+                const uint64_t total_b = tenzza::runtime::hw::GetGpuDeviceProfile(-1).total_vram_bytes;
+                if (total_b > 0ULL && static_cast<uint64_t>(slot_soa_bytes) > total_b / 16ULL) {
+                    ma_ok = false;
+                }
+            }
+            if (ma_ok && d_slot_soa_buf.Alloc(slot_soa_bytes, &tracker)) {
+                BumpAlloc sba(d_slot_soa_buf.As<uint8_t>(), d_slot_soa_buf.bytes);
+                if (!AllocAndInitAggSoa(part_aggs, slot_soa_slots, sba, stream, slot_soa,
+                                        /*alloc_welford=*/false, /*skip_distinct=*/true)) {
+                    d_slot_soa_buf.Reset();
+                    ma_ok = false;
+                }
+            } else {
+                d_slot_soa_buf.Reset();
+                ma_ok = false;
+            }
+            if (!ma_ok) {
+                use_fused_multi_agg = false;
+                if (!d_row_slots.ptr &&
+                    !d_row_slots.Alloc(static_cast<size_t>(np) * sizeof(uint32_t), &tracker)) {
+                    return TENZZA_AGG_ERR_DEVICE_ALLOC;
+                }
+            }
+        }
+        if (use_fused_cstar) {
+            const size_t cnt_slots = static_cast<size_t>(use_inline64 ? (ht_cap + 1ULL) : ht_cap);
+            if (!d_slot_cnt.Alloc(cnt_slots * sizeof(uint64_t), &tracker)) {
+                use_fused_cstar = false;
+                if (!d_row_slots.ptr &&
+                    !d_row_slots.Alloc(static_cast<size_t>(np) * sizeof(uint32_t), &tracker)) {
+                    return TENZZA_AGG_ERR_DEVICE_ALLOC;
+                }
+            }
+        }
+        auto *flags = d_flags.As<uint32_t>();
+        const uint64_t max_probe = (ht_cap >= max_ht) ? ht_cap : std::min<uint64_t>(ht_cap, 256ULL);
+        const uint32_t igrid = std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(np)));
+        if (use_fused_cstar) {
+            const size_t cnt_slots = static_cast<size_t>(use_inline64 ? (ht_cap + 1ULL) : ht_cap);
+            if (HipFail(hipMemsetAsync(d_slot_cnt.ptr, 0, cnt_slots * sizeof(uint64_t), stream))) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+        }
+        uint32_t *ma_row_slots = ctx.has_any_distinct ? d_row_slots.As<uint32_t>() : nullptr;
+        if (use_inline64) {
+            if (HipFail(hipMemsetAsync(d_inline_keys.ptr, 0xFF,
+                                       static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
+                HipFail(hipMemsetAsync(d_inline_rep.As<uint32_t>() + ht_cap, 0xFF, sizeof(uint32_t),
+                                       stream)) ||
+                HipFail(hipMemsetAsync(d_flags.ptr, 0, sizeof(uint32_t) * 3u, stream))) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            if (!LaunchA4InsertInline64(
+                    stream, igrid, ctx.keys, part_aggs, nullptr, d_part_rows, np,
+                    d_inline_keys.As<uint64_t>(), d_inline_rep.As<uint32_t>(),
+                    use_fused_cstar ? d_slot_cnt.As<uint64_t>() : nullptr,
+                    use_fused_multi_agg ? &slot_soa : nullptr, ht_cap, max_probe,
+                    use_fused_multi_agg ? ma_row_slots
+                                        : (use_fused_cstar ? nullptr : d_row_slots.As<uint32_t>()),
+                    &flags[0], inline_pair32, use_fused_cstar, use_fused_multi_agg,
+                    fused_ma_has_vmm) ||
+                !LaunchA4CountOccupiedInline64(stream, std::max<uint32_t>(1u, GridBlocksFor(ht_cap)),
+                                               d_inline_keys.As<uint64_t>(),
+                                               d_inline_rep.As<uint32_t>(), ht_cap, &flags[1])) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+        } else if (use_inline128) {
+            if (HipFail(hipMemsetAsync(d_entries.ptr, 0xFF,
+                                       static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
+                HipFail(hipMemsetAsync(d_flags.ptr, 0, sizeof(uint32_t) * 3u, stream))) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            if (!LaunchA4InsertInline128(
+                    stream, igrid, ctx.keys, part_aggs, nullptr, d_part_rows, np,
+                    d_entries.As<uint64_t>(), d_k0.As<uint64_t>(), d_k1.As<uint64_t>(),
+                    use_fused_cstar ? d_slot_cnt.As<uint64_t>() : nullptr,
+                    use_fused_multi_agg ? &slot_soa : nullptr, ht_cap - 1ULL, max_probe,
+                    use_fused_multi_agg ? ma_row_slots
+                                        : (use_fused_cstar ? nullptr : d_row_slots.As<uint32_t>()),
+                    &flags[0], use_fused_cstar, use_fused_multi_agg) ||
+                !LaunchA4CountOccupiedSlots(stream, std::max<uint32_t>(1u, GridBlocksFor(ht_cap)),
+                                            d_entries.As<uint64_t>(), ht_cap, &flags[1])) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+        } else {
+            if (HipFail(hipMemsetAsync(d_entries.ptr, 0xFF,
+                                       static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
+                HipFail(hipMemsetAsync(d_flags.ptr, 0, sizeof(uint32_t) * 3u, stream))) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            if (!LaunchA4InsertRows(stream, igrid, ctx.keys, nullptr, d_part_rows, np,
+                                    d_entries.As<uint64_t>(),
+                                    use_fused_cstar ? d_slot_cnt.As<uint64_t>() : nullptr,
+                                    ht_cap - 1ULL, max_probe,
+                                    use_fused_cstar ? nullptr : d_row_slots.As<uint32_t>(),
+                                    &flags[0], use_fused_cstar) ||
+                !LaunchA4CountOccupiedSlots(stream, std::max<uint32_t>(1u, GridBlocksFor(ht_cap)),
+                                            d_entries.As<uint64_t>(), ht_cap, &flags[1])) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+        }
+        uint32_t h_f[2] = {0u, 0u};
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(h_meta, flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
+                                   stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        std::memcpy(h_f, h_meta, sizeof(h_f));
+        if (h_f[0] != 0u) {
+            d_entries.Reset();
+            d_k0.Reset();
+            d_k1.Reset();
+            d_inline_keys.Reset();
+            d_inline_rep.Reset();
+            d_slot_cnt.Reset();
+            d_slot_soa_buf.Reset();
+            ht_cap <<= 1u;
+            if (ht_cap > max_ht) return TENZZA_AGG_ERR_OVERFLOW;
+            continue;
+        }
+        part_groups = h_f[1];
+        break;
+    }
+
+    if (part_groups == 0u) return TENZZA_AGG_OK;
+    if (total_out_groups + static_cast<uint64_t>(part_groups) > result->capacity_groups) {
+        result->out_num_groups = total_out_groups + static_cast<uint64_t>(part_groups);
+        return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
+    }
+
+    DeviceBuf d_rep_rows;
+    if (!d_rep_rows.Alloc(static_cast<size_t>(part_groups) * sizeof(uint32_t), &tracker)) {
+        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    }
+    const size_t soa_bytes = EstimateAggSoaBytes(ctx.aggs, part_groups, /*alloc_welford=*/false);
+    DeviceBuf d_soa_buf;
+    if (!d_soa_buf.Alloc(soa_bytes, &tracker)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    BumpAlloc ba(d_soa_buf.As<uint8_t>(), d_soa_buf.bytes);
+    AggSoaSet soa{};
+    if (!AllocAndInitAggSoa(ctx.aggs, part_groups, ba, stream, soa, /*alloc_welford=*/false)) {
+        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    }
+
+    DeviceBuf d_slot_gid;
+    StreamSyncGuard part_guard;
+    const bool eager_free = (tracker.budget_bytes > 0ULL);
+    auto *flags = d_flags.As<uint32_t>();
+    if (HipFail(hipMemsetAsync(flags, 0, sizeof(uint32_t) * 3u, stream))) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    part_guard.Arm(stream);
+    if (use_fused_cstar) {
+        const uint32_t cgrid = std::max<uint32_t>(1u, GridBlocksFor(ht_cap));
+        const bool ok_c =
+            use_inline64
+                ? LaunchA4CompactInline64WithCount(
+                      stream, cgrid, d_inline_keys.As<uint64_t>(), d_inline_rep.As<uint32_t>(),
+                      d_slot_cnt.As<uint64_t>(), ht_cap, d_rep_rows.As<uint32_t>(),
+                      soa.ptrs[0].u64_a, &flags[1])
+                : LaunchA4CompactSlotsWithCount(stream, cgrid, d_entries.As<uint64_t>(),
+                                                d_slot_cnt.As<uint64_t>(), ht_cap,
+                                                d_rep_rows.As<uint32_t>(), soa.ptrs[0].u64_a,
+                                                &flags[1]);
+        if (!ok_c) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        if (eager_free) {
+            if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            part_guard.Disarm();
+            d_inline_keys.Reset();
+            d_inline_rep.Reset();
+            d_entries.Reset();
+            d_k0.Reset();
+            d_k1.Reset();
+            d_slot_cnt.Reset();
+        }
+    } else if (use_fused_multi_agg) {
+        if (ctx.has_any_var) {
+            const int32_t vrc =
+                use_inline64
+                    ? LaunchInline64VarPass2(stream, ctx.keys, part_aggs, nullptr, d_part_rows, np,
+                                             d_inline_keys.As<uint64_t>(), ht_cap, slot_soa)
+                    : LaunchInline128VarPass2(stream, ctx.keys, part_aggs, nullptr, d_part_rows, np,
+                                              d_entries.As<uint64_t>(), d_k0.As<uint64_t>(),
+                                              d_k1.As<uint64_t>(), ht_cap, slot_soa);
+            if (vrc != TENZZA_AGG_OK) return vrc;
+        }
+        if (ctx.has_any_distinct) {
+            const size_t slot_gid_count =
+                static_cast<size_t>(use_inline64 ? (ht_cap + 1ULL) : ht_cap);
+            if (!d_slot_gid.Alloc(slot_gid_count * sizeof(uint32_t), &tracker)) {
+                return TENZZA_AGG_ERR_DEVICE_ALLOC;
+            }
+        }
+        const uint32_t cgrid = std::max<uint32_t>(1u, GridBlocksFor(ht_cap));
+        const bool ok_m =
+            use_inline64
+                ? LaunchA4CompactInline64MultiAgg(
+                      stream, cgrid, part_aggs, d_inline_keys.As<uint64_t>(),
+                      d_inline_rep.As<uint32_t>(), slot_soa, ht_cap,
+                      ctx.has_any_distinct ? d_slot_gid.As<uint32_t>() : nullptr,
+                      d_rep_rows.As<uint32_t>(), soa, &flags[1])
+                : LaunchA4CompactSlotsMultiAgg(
+                      stream, cgrid, part_aggs, d_entries.As<uint64_t>(), slot_soa, ht_cap,
+                      ctx.has_any_distinct ? d_slot_gid.As<uint32_t>() : nullptr,
+                      d_rep_rows.As<uint32_t>(), soa, &flags[1]);
+        if (!ok_m) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        if (eager_free) {
+            if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            part_guard.Disarm();
+            d_inline_keys.Reset();
+            d_inline_rep.Reset();
+            d_entries.Reset();
+            d_k0.Reset();
+            d_k1.Reset();
+            d_slot_soa_buf.Reset();
+        }
+        if (ctx.has_any_distinct) {
+            const uint32_t rgrid = std::max<uint32_t>(1u, GridBlocksFor(np));
+            if (!LaunchMapSlotsToGids(stream, rgrid, d_row_slots.As<uint32_t>(),
+                                      d_slot_gid.As<uint32_t>(), np, d_row_slots.As<uint32_t>())) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            part_guard.Arm(stream);
+            if (eager_free) {
+                if (!SyncAndReset(stream, d_slot_gid)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                part_guard.Disarm();
+            }
+            for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+                if (ctx.aggs.aggs[a].agg_op != TENZZA_AGG_OP_COUNT_DISTINCT) continue;
+                const int32_t drc = ComputeCountDistinctForGroups(
+                    stream, h_meta, ctx.aggs.aggs[a], nullptr, d_part_rows,
+                    d_row_slots.As<uint32_t>(), np, part_groups, soa.ptrs[a].u64_a, tracker);
+                if (drc != TENZZA_AGG_OK) return drc;
+            }
+            if (eager_free) {
+                if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                part_guard.Disarm();
+                d_row_slots.Reset();
+            }
+        }
+    } else {
+        const size_t slot_gid_count = static_cast<size_t>(use_inline64 ? (ht_cap + 1ULL) : ht_cap);
+        if (!d_slot_gid.Alloc(slot_gid_count * sizeof(uint32_t), &tracker)) {
+            return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        }
+        if (use_inline64) {
+            if (!LaunchA4CompactInline64Slots(stream, std::max<uint32_t>(1u, GridBlocksFor(ht_cap)),
+                                              d_inline_keys.As<uint64_t>(),
+                                              d_inline_rep.As<uint32_t>(), ht_cap,
+                                              d_slot_gid.As<uint32_t>(), d_rep_rows.As<uint32_t>(),
+                                              &flags[1])) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            if (eager_free) {
+                if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                part_guard.Disarm();
+                d_inline_keys.Reset();
+                d_inline_rep.Reset();
+            }
+        } else {
+            if (!LaunchA4CompactSlots(stream, std::max<uint32_t>(1u, GridBlocksFor(ht_cap)),
+                                      d_entries.As<uint64_t>(), ht_cap, d_slot_gid.As<uint32_t>(),
+                                      d_rep_rows.As<uint32_t>(), &flags[1])) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            if (eager_free) {
+                if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                part_guard.Disarm();
+                d_entries.Reset();
+                d_k0.Reset();
+                d_k1.Reset();
+            }
+        }
+
+        const uint32_t rgrid = std::max<uint32_t>(1u, GridBlocksFor(np));
+        const uint32_t agrid = std::min<uint32_t>(kAggCombMaxBlocks, rgrid);
+        if (HasAnyNonDistinctAgg(part_aggs)) {
+            if (!LaunchA4AggregateRows(stream, agrid, part_aggs, d_part_rows,
+                                       d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), np,
+                                       part_groups, soa)) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            part_guard.Arm(stream);
+        }
+
+        if (ctx.has_any_var) {
+            if (!LaunchA4VariancePass2(stream, agrid, part_aggs, d_part_rows,
+                                       d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), np,
+                                       soa)) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            part_guard.Arm(stream);
+        }
+
+        if (ctx.has_any_distinct) {
+            // Reuse d_row_slots in-place to hold compact partition-local group IDs!
+            if (!LaunchMapSlotsToGids(stream, rgrid, d_row_slots.As<uint32_t>(),
+                                      d_slot_gid.As<uint32_t>(), np, d_row_slots.As<uint32_t>())) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            part_guard.Arm(stream);
+            if (eager_free) {
+                if (!SyncAndReset(stream, d_slot_gid)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                part_guard.Disarm();
+            }
+            for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+                if (ctx.aggs.aggs[a].agg_op != TENZZA_AGG_OP_COUNT_DISTINCT) continue;
+                const int32_t drc = ComputeCountDistinctForGroups(
+                    stream, h_meta, ctx.aggs.aggs[a], nullptr, d_part_rows,
+                    d_row_slots.As<uint32_t>(), np, part_groups, soa.ptrs[a].u64_a, tracker);
+                if (drc != TENZZA_AGG_OK) return drc;
+            }
+            if (eager_free) {
+                if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                part_guard.Disarm();
+                d_row_slots.Reset();
+            }
+        } else if (eager_free) {
+            if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            part_guard.Disarm();
+            d_slot_gid.Reset();
+            d_row_slots.Reset();
+        }
+    }
+
+    // Persist partition representative row IDs directly on GPU (or host fallback if budget-bound).
+    if (d_all_rep_rows_or_null != nullptr) {
+        if (HipFail(hipMemcpyAsync(d_all_rep_rows_or_null + total_out_groups, d_rep_rows.ptr,
+                                   static_cast<size_t>(part_groups) * sizeof(uint32_t),
+                                   hipMemcpyDeviceToDevice, stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        part_guard.Arm(stream);
+    } else if (h_all_rep_rows_or_null != nullptr) {
+        const size_t prev_sz = h_all_rep_rows_or_null->size();
+        h_all_rep_rows_or_null->resize(prev_sz + part_groups);
+        if (HipFail(hipMemcpyAsync(h_all_rep_rows_or_null->data() + prev_sz, d_rep_rows.ptr,
+                                   static_cast<size_t>(part_groups) * sizeof(uint32_t),
+                                   hipMemcpyDeviceToHost, stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        part_guard.Arm(stream);
+    }
+    if (result->d_rep_row_ids_out != nullptr &&
+        result->d_rep_row_ids_out != d_all_rep_rows_or_null) {
+        if (HipFail(hipMemcpyAsync(result->d_rep_row_ids_out + total_out_groups, d_rep_rows.ptr,
+                                   static_cast<size_t>(part_groups) * sizeof(uint32_t),
+                                   hipMemcpyDeviceToDevice, stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        part_guard.Arm(stream);
+    }
+    if (eager_free) {
+        if (!SyncAndReset(stream, d_rep_rows)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        part_guard.Disarm();
+    }
+
+    // Write each aggregate's partition slice directly into result->out_agg_cols[a] at total_out_groups.
+    DeviceBuf d_val_u8;
+    if (!d_val_u8.Alloc(static_cast<size_t>(part_groups), &tracker)) {
+        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    }
+    if (HipFail(hipMemsetAsync(&flags[2], 0, sizeof(uint32_t), stream))) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    part_guard.Arm(stream);
+    const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(part_groups));
+    const uint64_t w_start = total_out_groups >> 6u;
+    const uint64_t w_end = (total_out_groups + static_cast<uint64_t>(part_groups) - 1ULL) >> 6u;
+    const uint32_t vgrid = std::max<uint32_t>(1u, GridBlocksFor(w_end - w_start + 1ULL));
+
+    for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+        const GaggAggDesc &ad = ctx.aggs.aggs[a];
+        if (IsVarcharMinMaxAgg(ad)) {
+            if (d_varchar_best_ptrs[a] != nullptr) {
+                if (HipFail(hipMemcpyAsync(d_varchar_best_ptrs[a] + total_out_groups,
+                                           soa.ptrs[a].row_id,
+                                           static_cast<size_t>(part_groups) * sizeof(uint32_t),
+                                           hipMemcpyDeviceToDevice, stream))) {
+                    return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                }
+            } else if (h_varchar_best_or_null != nullptr) {
+                const size_t vsz = (*h_varchar_best_or_null)[a].size();
+                (*h_varchar_best_or_null)[a].resize(vsz + part_groups);
+                if (HipFail(hipMemcpyAsync((*h_varchar_best_or_null)[a].data() + vsz,
+                                           soa.ptrs[a].row_id,
+                                           static_cast<size_t>(part_groups) * sizeof(uint32_t),
+                                           hipMemcpyDeviceToHost, stream))) {
+                    return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                }
+            }
+            continue;
+        }
+        TenzzaColumnView *dst = &result->out_agg_cols[a];
+        if (!dst->d_data) return TENZZA_AGG_ERR_INVALID_ARG;
+        A5WritePartitionAggSliceKernel<<<ggrid, kBlockThreads, 0, stream>>>(
+            ad, soa.ptrs[a], part_groups, total_out_groups, dst->d_data, dst->dtype,
+            d_val_u8.As<uint8_t>(), &flags[2]);
+        if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        if (d_agg_any_null_or_null != nullptr) {
+            A5PackValidSliceKernel<<<vgrid, kBlockThreads, 0, stream>>>(
+                d_val_u8.As<uint8_t>(), total_out_groups, part_groups, dst->d_valid_bits,
+                &d_agg_any_null_or_null[a]);
+            if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        } else if (h_agg_valid_or_null != nullptr) {
+            const size_t asz = (*h_agg_valid_or_null)[a].size();
+            (*h_agg_valid_or_null)[a].resize(asz + part_groups);
+            if (HipFail(hipMemcpyAsync((*h_agg_valid_or_null)[a].data() + asz, d_val_u8.ptr,
+                                       static_cast<size_t>(part_groups), hipMemcpyDeviceToHost,
+                                       stream)) ||
+                !SyncStream(stream)) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+        }
+    }
+
+    uint32_t h_ovf = 0u;
+    if (HipFail(hipMemcpyAsync(h_meta, &flags[2], sizeof(uint32_t), hipMemcpyDeviceToHost,
+                               stream)) ||
+        !SyncStream(stream)) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    part_guard.Disarm();
+    std::memcpy(&h_ovf, h_meta, sizeof(uint32_t));
+    if (h_ovf != 0u) return TENZZA_AGG_ERR_OVERFLOW;
+
+    total_out_groups += static_cast<uint64_t>(part_groups);
+    return TENZZA_AGG_OK;
+}
+
+// Host-spilled fallback wrapper for extreme tight VRAM budgets where N*4B exceeds VRAM budget/2.
+int32_t ReduceOnePartitionHostFallback(
+    hipStream_t stream, uint8_t *h_meta, const GaggResolvedContext &ctx,
+    const std::vector<uint32_t> &part_rows, uint64_t &total_out_groups,
+    TenzzaAggResultDesc *result, std::vector<uint32_t> &h_all_rep_rows,
+    std::vector<std::vector<uint8_t>> &h_agg_valid,
+    std::vector<std::vector<uint32_t>> &h_varchar_best, ScratchBudgetTracker &tracker) {
+    const uint64_t np = part_rows.size();
+    if (np == 0ULL) return TENZZA_AGG_OK;
+    DeviceBuf d_part_rows;
+    if (!d_part_rows.Alloc(static_cast<size_t>(np) * sizeof(uint32_t), &tracker)) {
+        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    }
+    if (HipFail(hipMemcpyAsync(d_part_rows.ptr, part_rows.data(),
+                               static_cast<size_t>(np) * sizeof(uint32_t), hipMemcpyHostToDevice,
+                               stream))) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    std::vector<uint32_t *> no_gpu_vbest(ctx.aggs.num_aggs, nullptr);
+    const int32_t rc = ReduceOnePartitionDevice(
+        stream, h_meta, ctx, d_part_rows.As<uint32_t>(), np, total_out_groups, result, nullptr,
+        &h_all_rep_rows, nullptr, &h_agg_valid, no_gpu_vbest, &h_varchar_best, tracker);
+    if (!SyncStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    return rc;
+}
+
+// Helper: repartitions a single skewed host row-ID bucket using higher hash bits if needed.
+int32_t SubPartitionBucketOnDevice(hipStream_t stream, uint8_t *h_meta,
+                                   const GaggResolvedContext &ctx,
+                                   const std::vector<uint32_t> &bucket_rows, uint32_t bit_shift,
+                                   uint32_t sub_bits, uint32_t tile_rows,
+                                   std::vector<std::vector<uint32_t>> &sub_out,
+                                   ScratchBudgetTracker &tracker) {
+    const uint32_t sub_p = 1u << sub_bits;
+    sub_out.assign(sub_p, {});
+    const uint64_t n = bucket_rows.size();
+    if (n == 0ULL) return TENZZA_AGG_OK;
+
+    const uint64_t t_cap = std::min<uint64_t>(n, static_cast<uint64_t>(tile_rows));
+    DeviceBuf d_src;
+    DeviceBuf d_part;
+    DeviceBuf d_cnt;
+    DeviceBuf d_off;
+    DeviceBuf d_cur;
+    DeviceBuf d_dst;
+    if (!d_src.Alloc(static_cast<size_t>(t_cap) * sizeof(uint32_t), &tracker) ||
+        !d_part.Alloc(static_cast<size_t>(t_cap) * sizeof(uint16_t), &tracker) ||
+        !d_cnt.Alloc(static_cast<size_t>(sub_p) * sizeof(uint32_t), &tracker) ||
+        !d_off.Alloc(static_cast<size_t>(sub_p + 1u) * sizeof(uint32_t), &tracker) ||
+        !d_cur.Alloc(static_cast<size_t>(sub_p) * sizeof(uint32_t), &tracker) ||
+        !d_dst.Alloc(static_cast<size_t>(t_cap) * sizeof(uint32_t), &tracker)) {
+        return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    }
+
+    std::vector<uint32_t> h_off(sub_p + 1u);
+    std::vector<uint32_t> h_dst(static_cast<size_t>(t_cap));
+    (void)h_meta;
+    for (uint64_t start = 0ULL; start < n; start += t_cap) {
+        const uint64_t m = std::min<uint64_t>(t_cap, n - start);
+        if (HipFail(hipMemcpyAsync(d_src.ptr, bucket_rows.data() + start,
+                                   static_cast<size_t>(m) * sizeof(uint32_t),
+                                   hipMemcpyHostToDevice, stream)) ||
+            HipFail(hipMemsetAsync(d_cnt.ptr, 0, static_cast<size_t>(sub_p) * sizeof(uint32_t),
+                                   stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        const uint32_t grid = std::max<uint32_t>(1u, GridBlocksFor(m));
+        A5TileHistogramKernel<<<grid, kBlockThreads, 0, stream>>>(
+            ctx.keys, nullptr, d_src.As<uint32_t>(), 0ULL, m, bit_shift, sub_p - 1u,
+            d_part.As<uint16_t>(), d_cnt.As<uint32_t>());
+        A5SmallExclusiveSumKernel<<<1u, 1u, 0, stream>>>(
+            d_cnt.As<uint32_t>(), sub_p, d_off.As<uint32_t>(), d_cur.As<uint32_t>());
+        A5TileScatterKernel<<<grid, kBlockThreads, 0, stream>>>(
+            d_src.As<uint32_t>(), 0ULL, m, d_part.As<uint16_t>(), d_cur.As<uint32_t>(),
+            d_dst.As<uint32_t>());
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(h_off.data(), d_off.ptr,
+                                   static_cast<size_t>(sub_p + 1u) * sizeof(uint32_t),
+                                   hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipMemcpyAsync(h_dst.data(), d_dst.ptr,
+                                   static_cast<size_t>(m) * sizeof(uint32_t),
+                                   hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        for (uint32_t p = 0u; p < sub_p; ++p) {
+            const uint32_t b = h_off[p];
+            const uint32_t e = h_off[p + 1u];
+            if (e > b) {
+                sub_out[p].insert(sub_out[p].end(), h_dst.begin() + b, h_dst.begin() + e);
+            }
+        }
+    }
+    return TENZZA_AGG_OK;
+}
+
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// Variant A5: Bounded-VRAM Streaming Tile Radix-Partitioned GroupBy
+// ---------------------------------------------------------------------------
+
+int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *plan,
+                              TenzzaAggResultDesc *result, int32_t device_id,
+                              ScratchBudgetTracker &tracker) {
+    if (ctx.active_row_count > 0ULL && !ctx.has_any_distinct) {
+        bool l2_handled = false;
+        const int32_t l2_rc = RunL2RadixGroupBy(ctx, plan, result, device_id, tracker,
+                                                   plan->ndv_hint, l2_handled);
+        if (l2_rc != TENZZA_AGG_OK || l2_handled) return l2_rc;
+    }
+
+    DefaultStreamFence fence;
+    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 4096u,
+                                                   device_id);
+    if (!sc || !sc.Ensure(4096u, 8192u, device_id)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream, ctx.caller_stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+
+    if (ctx.active_row_count == 0ULL) {
+        return FinalizeEmptyResult(stream, ctx, TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED, result);
+    }
+
+    uint8_t *h_meta = sc.h_meta();
+
+    const uint64_t n = ctx.active_row_count;
+    const uint32_t *d_act_rows = ctx.d_active_rows;
+    uint64_t eff_budget = plan->vram_budget_bytes;
+    if (eff_budget == 0ULL) {
+        const uint64_t total_b = tenzza::runtime::hw::GetGpuDeviceProfile(device_id).total_vram_bytes;
+        if (total_b > 0ULL) {
+            eff_budget = std::max<uint64_t>(256ULL << 20, total_b / 8ULL);
+        } else {
+            eff_budget = 256ULL << 20;
+        }
+    }
+
+    // Choose partition_bits (6..10 -> 64..1024 partitions) so each partition fits L2 & VRAM budget.
+    uint32_t pbits = plan->partition_bits;
+    if (pbits == 0u) {
+        if (n <= 500000ULL) pbits = 6u;
+        else if (n <= 2000000ULL) pbits = 7u;
+        else pbits = 8u;
+        while (pbits < 10u) {
+            const uint64_t est_np = (n + (1ULL << pbits) - 1ULL) >> pbits;
+            const uint64_t est_part_bytes =
+                est_np * 12ULL + NextPow2(std::max<uint64_t>(64ULL, est_np * 2ULL)) * 12ULL +
+                EstimateAggSoaBytes(ctx.aggs, est_np, false) + 65536ULL;
+            if (est_part_bytes * 2ULL <= eff_budget && est_part_bytes <= (4ULL << 20)) break;
+            ++pbits;
+        }
+    } else {
+        pbits = std::max<uint32_t>(2u, std::min<uint32_t>(10u, pbits));
+    }
+    const uint32_t num_parts = 1u << pbits;
+
+    // Phase 1: Pure-GPU global histogram + exclusive scan + contiguous VRAM scatter (zero CPU
+    // tile/partition D2H/H2D round-trips whenever partitioned row IDs fit inside budget/2).
+    std::vector<uint32_t> h_part_offsets(num_parts + 1u, 0u);
+    DeviceBuf d_all_part_rows;
+    bool pure_gpu_mode = false;
+    {
+        DeviceBuf d_counts;
+        DeviceBuf d_offsets;
+        DeviceBuf d_cursors;
+        if (!d_counts.Alloc(static_cast<size_t>(num_parts) * sizeof(uint32_t), &tracker) ||
+            !d_offsets.Alloc(static_cast<size_t>(num_parts + 1u) * sizeof(uint32_t), &tracker) ||
+            !d_cursors.Alloc(static_cast<size_t>(num_parts) * sizeof(uint32_t), &tracker)) {
+            return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        }
+        if (HipFail(hipMemsetAsync(d_counts.ptr, 0,
+                                   static_cast<size_t>(num_parts) * sizeof(uint32_t), stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        DeviceBuf d_row_part;
+        const size_t rp_bytes = AlignUp(static_cast<size_t>(n) * sizeof(uint16_t));
+        if (static_cast<uint64_t>(rp_bytes) <= eff_budget / 8ULL && tracker.CanReserve(rp_bytes)) {
+            (void)d_row_part.Alloc(static_cast<size_t>(n) * sizeof(uint16_t), &tracker);
+        }
+
+        const uint32_t ngrid = std::max<uint32_t>(1u, GridBlocksFor(n));
+        A5GlobalHistogramKernel<<<ngrid, kBlockThreads, 0, stream>>>(
+            ctx.keys, ctx.aggs.global_filter, d_act_rows, n, 0u, num_parts,
+            d_row_part.ptr ? d_row_part.As<uint16_t>() : nullptr, d_counts.As<uint32_t>());
+        A5SmallExclusiveSumKernel<<<1u, 1u, 0, stream>>>(
+            d_counts.As<uint32_t>(), num_parts, d_offsets.As<uint32_t>(), d_cursors.As<uint32_t>());
+        const size_t part_off_bytes = static_cast<size_t>(num_parts + 1u) * sizeof(uint32_t);
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(h_meta, d_offsets.ptr, part_off_bytes,
+                                   hipMemcpyDeviceToHost, stream)) ||
+            !SyncStream(stream)) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        std::memcpy(h_part_offsets.data(), h_meta, part_off_bytes);
+        ctx.pending_default_stream_work = false;
+
+        const uint32_t total_passing = h_part_offsets[num_parts];
+        if (total_passing == 0u) {
+            return FinalizeEmptyResult(stream, ctx, TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED, result);
+        }
+
+        const uint64_t part_rows_bytes =
+            static_cast<uint64_t>(AlignUp(static_cast<size_t>(total_passing) * sizeof(uint32_t)));
+        if (part_rows_bytes <= eff_budget / 2ULL &&
+            tracker.CanReserve(part_rows_bytes + 65536ULL) &&
+            d_all_part_rows.Alloc(static_cast<size_t>(total_passing) * sizeof(uint32_t), &tracker)) {
+            A5GlobalScatterKernel<<<ngrid, kBlockThreads, 0, stream>>>(
+                ctx.keys, ctx.aggs.global_filter, d_act_rows, n, 0u, num_parts - 1u,
+                d_row_part.ptr ? d_row_part.As<uint16_t>() : nullptr, d_cursors.As<uint32_t>(),
+                d_all_part_rows.As<uint32_t>());
+            if (HipFail(hipGetLastError()) || !SyncStream(stream)) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            pure_gpu_mode = true;
+        }
+    } // Temporary histogram/cursor/row_part buffers released immediately here.
+
+    uint64_t total_out_groups = 0ULL;
+    uint32_t partitions_processed = 0u;
+
+    if (pure_gpu_mode) {
+        // Pure-GPU Phase 2: reduce contiguous VRAM partitions directly with zero CPU round-trips.
+        DeviceBuf d_agg_any_null;
+        if (!d_agg_any_null.Alloc(static_cast<size_t>(ctx.aggs.num_aggs) * sizeof(uint32_t),
+                                  &tracker) ||
+            HipFail(hipMemsetAsync(d_agg_any_null.ptr, 0,
+                                   static_cast<size_t>(ctx.aggs.num_aggs) * sizeof(uint32_t),
+                                   stream))) {
+            return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        }
+        const uint64_t cap_words = NumBitmaskWords(result->capacity_groups);
+        for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+            const GaggAggDesc &ad = ctx.aggs.aggs[a];
+            if (IsVarcharMinMaxAgg(ad)) continue;
+            if (result->out_agg_cols[a].d_valid_bits != nullptr && cap_words > 0ULL) {
+                if (HipFail(hipMemsetAsync(result->out_agg_cols[a].d_valid_bits, 0,
+                                           static_cast<size_t>(cap_words) * sizeof(uint64_t),
+                                           stream))) {
+                    return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                }
+            }
+        }
+
+        DeviceBuf d_owned_rep_rows;
+        uint32_t *d_rep_gpu = result->d_rep_row_ids_out;
+        std::vector<uint32_t> h_all_rep_rows;
+        if (result->out_key_cols != nullptr && d_rep_gpu == nullptr && result->capacity_groups > 0ULL) {
+            const uint64_t rep_bytes =
+                static_cast<uint64_t>(AlignUp(static_cast<size_t>(result->capacity_groups) * sizeof(uint32_t)));
+            if (rep_bytes <= eff_budget / 8ULL && tracker.CanReserve(rep_bytes) &&
+                d_owned_rep_rows.Alloc(static_cast<size_t>(result->capacity_groups) * sizeof(uint32_t),
+                                       &tracker)) {
+                d_rep_gpu = d_owned_rep_rows.As<uint32_t>();
+            }
+        }
+
+        std::vector<DeviceBuf> d_owned_vbest(ctx.aggs.num_aggs);
+        std::vector<uint32_t *> d_vbest_ptrs(ctx.aggs.num_aggs, nullptr);
+        std::vector<std::vector<uint32_t>> h_varchar_best(ctx.aggs.num_aggs);
+        for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+            if (!IsVarcharMinMaxAgg(ctx.aggs.aggs[a])) {
+                continue;
+            }
+            if (result->capacity_groups > 0ULL) {
+                const uint64_t vb_bytes = static_cast<uint64_t>(
+                    AlignUp(static_cast<size_t>(result->capacity_groups) * sizeof(uint32_t)));
+                if (vb_bytes <= eff_budget / 16ULL && tracker.CanReserve(vb_bytes) &&
+                    d_owned_vbest[a].Alloc(
+                        static_cast<size_t>(result->capacity_groups) * sizeof(uint32_t), &tracker)) {
+                    d_vbest_ptrs[a] = d_owned_vbest[a].As<uint32_t>();
+                }
+            }
+        }
+
+        for (uint32_t p = 0u; p < num_parts; ++p) {
+            const uint32_t b = h_part_offsets[p];
+            const uint32_t e = h_part_offsets[p + 1u];
+            if (e <= b) continue;
+            const uint64_t np = static_cast<uint64_t>(e - b);
+            const uint32_t *d_prows = d_all_part_rows.As<uint32_t>() + b;
+
+            const uint64_t est_need =
+                np * 12ULL + NextPow2(std::max<uint64_t>(64ULL, np * 2ULL)) * 12ULL +
+                EstimateAggSoaBytes(ctx.aggs, np, false) + 65536ULL;
+            if (plan->vram_budget_bytes > 0ULL && est_need > (eff_budget * 3ULL) / 4ULL &&
+                pbits + 4u <= 60u &&
+                tracker.CanReserve(static_cast<uint64_t>(AlignUp(static_cast<size_t>(np) * sizeof(uint32_t))) +
+                                   4096ULL)) {
+                DeviceBuf d_sub_rows;
+                std::vector<uint32_t> h_sub_off;
+                const int32_t src = SubPartitionGpuOnDevice(
+                    stream, h_meta, ctx, d_prows, np, pbits, 4u, d_sub_rows, h_sub_off, tracker);
+                if (src != TENZZA_AGG_OK) return src;
+                for (uint32_t sp = 0u; sp < 16u; ++sp) {
+                    const uint32_t sb = h_sub_off[sp];
+                    const uint32_t se = h_sub_off[sp + 1u];
+                    if (se <= sb) continue;
+                    const int32_t rrc = ReduceOnePartitionDevice(
+                        stream, h_meta, ctx, d_sub_rows.As<uint32_t>() + sb,
+                        static_cast<uint64_t>(se - sb), total_out_groups, result, d_rep_gpu,
+                        (result->out_key_cols != nullptr && d_rep_gpu == nullptr) ? &h_all_rep_rows
+                                                                                  : nullptr,
+                        d_agg_any_null.As<uint32_t>(), nullptr, d_vbest_ptrs, &h_varchar_best,
+                        tracker);
+                    if (rrc != TENZZA_AGG_OK) return rrc;
+                    ++partitions_processed;
+                }
+            } else {
+                const int32_t rrc = ReduceOnePartitionDevice(
+                    stream, h_meta, ctx, d_prows, np, total_out_groups, result, d_rep_gpu,
+                    (result->out_key_cols != nullptr && d_rep_gpu == nullptr) ? &h_all_rep_rows
+                                                                              : nullptr,
+                    d_agg_any_null.As<uint32_t>(), nullptr, d_vbest_ptrs, &h_varchar_best, tracker);
+                if (rrc != TENZZA_AGG_OK) return rrc;
+                ++partitions_processed;
+            }
+        }
+
+        if (partitions_processed == 0u) {
+            if (!SyncAndReset(stream, d_all_part_rows)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        } else {
+            d_all_part_rows.Reset();
+        }
+        if (total_out_groups == 0ULL) {
+            return FinalizeEmptyResult(stream, ctx, TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED, result);
+        }
+
+        std::vector<uint32_t> h_any_null(ctx.aggs.num_aggs, 0u);
+        if (HipFail(hipMemcpyAsync(h_meta, d_agg_any_null.ptr,
+                                   static_cast<size_t>(ctx.aggs.num_aggs) * sizeof(uint32_t),
+                                   hipMemcpyDeviceToHost, stream)) ||
+            !SyncStream(stream)) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        std::memcpy(h_any_null.data(), h_meta,
+                    static_cast<size_t>(ctx.aggs.num_aggs) * sizeof(uint32_t));
+        d_agg_any_null.Reset();
+
+        for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+            const GaggAggDesc &ad = ctx.aggs.aggs[a];
+            TenzzaColumnView *dst = &result->out_agg_cols[a];
+            if (IsVarcharMinMaxAgg(ad)) {
+                const int32_t vrc =
+                    (d_vbest_ptrs[a] != nullptr)
+                        ? GatherSingleColumnByRowIds(stream, h_meta, ad.val_col, d_vbest_ptrs[a],
+                                                     total_out_groups, dst, tracker)
+                        : A5StreamGatherVarchar(stream, ad.val_col, h_varchar_best[a], dst, tracker);
+                if (vrc != TENZZA_AGG_OK) return vrc;
+                d_owned_vbest[a].Reset();
+            } else {
+                dst->row_count = total_out_groups;
+                dst->has_nulls = (h_any_null[a] != 0u) ? 1u : 0u;
+            }
+        }
+
+        if (result->out_key_cols != nullptr) {
+            for (uint32_t k = 0u; k < ctx.keys.num_keys; ++k) {
+                int32_t krc = TENZZA_AGG_OK;
+                if (d_rep_gpu != nullptr) {
+                    krc = GatherSingleColumnByRowIds(stream, h_meta, ctx.keys.cols[k], d_rep_gpu,
+                                                     total_out_groups, &result->out_key_cols[k],
+                                                     tracker);
+                } else {
+                    krc = (ctx.keys.cols[k].dtype == TENZZA_DTYPE_VARCHAR)
+                              ? A5StreamGatherVarchar(stream, ctx.keys.cols[k], h_all_rep_rows,
+                                                      &result->out_key_cols[k], tracker)
+                              : A5StreamGatherFixed(stream, ctx.keys.cols[k], h_all_rep_rows,
+                                                    &result->out_key_cols[k], tracker);
+                }
+                if (krc != TENZZA_AGG_OK) return krc;
+            }
+        }
+
+        result->out_num_groups = total_out_groups;
+        result->executed_variant = TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED;
+        result->spill_triggered = 0u;
+        result->partitions_processed = partitions_processed;
+        return TENZZA_AGG_OK;
+    }
+
+    // Ultra-tight VRAM budget fallback: tiled host-spilled buckets when N*4B > vram_budget_bytes/2.
+    uint32_t tile_rows = (plan->tile_rows > 0u) ? plan->tile_rows : 32768u;
+    const uint64_t max_tile_by_budget = std::max<uint64_t>(1024ULL, (eff_budget / 8ULL) / 8ULL);
+    if (static_cast<uint64_t>(tile_rows) > max_tile_by_budget) {
+        tile_rows = static_cast<uint32_t>(max_tile_by_budget);
+    }
+    if (static_cast<uint64_t>(tile_rows) > n) tile_rows = static_cast<uint32_t>(n);
+
+    std::vector<std::vector<uint32_t>> h_buckets(num_parts);
+    {
+        DeviceBuf d_tile_part;
+        DeviceBuf d_counts;
+        DeviceBuf d_offsets;
+        DeviceBuf d_cursors;
+        DeviceBuf d_sorted;
+        if (!d_tile_part.Alloc(static_cast<size_t>(tile_rows) * sizeof(uint16_t), &tracker) ||
+            !d_counts.Alloc(static_cast<size_t>(num_parts) * sizeof(uint32_t), &tracker) ||
+            !d_offsets.Alloc(static_cast<size_t>(num_parts + 1u) * sizeof(uint32_t), &tracker) ||
+            !d_cursors.Alloc(static_cast<size_t>(num_parts) * sizeof(uint32_t), &tracker) ||
+            !d_sorted.Alloc(static_cast<size_t>(tile_rows) * sizeof(uint32_t), &tracker)) {
+            return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        }
+        PinnedHostBuf h_off_pin;
+        PinnedHostBuf h_sorted_pin;
+        if (!h_off_pin.Alloc(static_cast<size_t>(num_parts + 1u) * sizeof(uint32_t)) ||
+            !h_sorted_pin.Alloc(static_cast<size_t>(tile_rows) * sizeof(uint32_t))) {
+            return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        }
+        auto *h_off = h_off_pin.As<uint32_t>();
+        auto *h_sorted = h_sorted_pin.As<uint32_t>();
+
+        for (uint64_t start = 0ULL; start < n; start += tile_rows) {
+            const uint64_t m = std::min<uint64_t>(static_cast<uint64_t>(tile_rows), n - start);
+            if (HipFail(hipMemsetAsync(d_counts.ptr, 0,
+                                       static_cast<size_t>(num_parts) * sizeof(uint32_t), stream))) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            const uint32_t grid = std::max<uint32_t>(1u, GridBlocksFor(m));
+            const uint32_t *tile_src = d_act_rows ? (d_act_rows + start) : nullptr;
+            A5TileHistogramKernel<<<grid, kBlockThreads, 0, stream>>>(
+                ctx.keys, ctx.aggs.global_filter, tile_src, start, m, 0u, num_parts - 1u,
+                d_tile_part.As<uint16_t>(), d_counts.As<uint32_t>());
+            A5SmallExclusiveSumKernel<<<1u, 1u, 0, stream>>>(
+                d_counts.As<uint32_t>(), num_parts, d_offsets.As<uint32_t>(),
+                d_cursors.As<uint32_t>());
+            A5TileScatterKernel<<<grid, kBlockThreads, 0, stream>>>(
+                tile_src, start, m, d_tile_part.As<uint16_t>(), d_cursors.As<uint32_t>(),
+                d_sorted.As<uint32_t>());
+            if (HipFail(hipGetLastError()) ||
+                HipFail(hipMemcpyAsync(h_off, d_offsets.ptr,
+                                       static_cast<size_t>(num_parts + 1u) * sizeof(uint32_t),
+                                       hipMemcpyDeviceToHost, stream)) ||
+                HipFail(hipStreamSynchronize(stream))) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            const uint32_t passing = h_off[num_parts];
+            if (passing == 0u) continue;
+            if (HipFail(hipMemcpyAsync(h_sorted, d_sorted.ptr,
+                                       static_cast<size_t>(passing) * sizeof(uint32_t),
+                                       hipMemcpyDeviceToHost, stream)) ||
+                HipFail(hipStreamSynchronize(stream))) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            for (uint32_t p = 0u; p < num_parts; ++p) {
+                const uint32_t b = h_off[p];
+                const uint32_t e = h_off[p + 1u];
+                if (e > b) {
+                    h_buckets[p].insert(h_buckets[p].end(), h_sorted + b, h_sorted + e);
+                }
+            }
+        }
+    }
+
+    std::vector<uint32_t> h_all_rep_rows;
+    std::vector<std::vector<uint8_t>> h_agg_valid(ctx.aggs.num_aggs);
+    std::vector<std::vector<uint32_t>> h_varchar_best(ctx.aggs.num_aggs);
+
+    for (uint32_t p = 0u; p < num_parts; ++p) {
+        if (h_buckets[p].empty()) continue;
+
+        const uint64_t np = h_buckets[p].size();
+        const uint64_t est_need =
+            np * 12ULL + NextPow2(std::max<uint64_t>(64ULL, np * 2ULL)) * 12ULL +
+            EstimateAggSoaBytes(ctx.aggs, np, false) + 65536ULL;
+        if (plan->vram_budget_bytes > 0ULL && est_need > (eff_budget * 3ULL) / 4ULL &&
+            pbits + 4u <= 60u) {
+            std::vector<std::vector<uint32_t>> sub_buckets;
+            const int32_t src = SubPartitionBucketOnDevice(stream, h_meta, ctx, h_buckets[p], pbits,
+                                                           4u, tile_rows, sub_buckets, tracker);
+            if (src != TENZZA_AGG_OK) return src;
+            h_buckets[p].clear();
+            h_buckets[p].shrink_to_fit();
+            for (auto &sb : sub_buckets) {
+                if (sb.empty()) continue;
+                const int32_t rrc = ReduceOnePartitionHostFallback(
+                    stream, h_meta, ctx, sb, total_out_groups, result, h_all_rep_rows, h_agg_valid,
+                    h_varchar_best, tracker);
+                if (rrc != TENZZA_AGG_OK) return rrc;
+                ++partitions_processed;
+            }
+        } else {
+            const int32_t rrc = ReduceOnePartitionHostFallback(
+                stream, h_meta, ctx, h_buckets[p], total_out_groups, result, h_all_rep_rows,
+                h_agg_valid, h_varchar_best, tracker);
+            if (rrc != TENZZA_AGG_OK) return rrc;
+            h_buckets[p].clear();
+            h_buckets[p].shrink_to_fit();
+            ++partitions_processed;
+        }
+    }
+
+    if (total_out_groups == 0ULL) {
+        return FinalizeEmptyResult(stream, ctx, TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED, result);
+    }
+
+    for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+        const GaggAggDesc &ad = ctx.aggs.aggs[a];
+        TenzzaColumnView *dst = &result->out_agg_cols[a];
+        if (IsVarcharMinMaxAgg(ad)) {
+            const int32_t vrc =
+                A5StreamGatherVarchar(stream, ad.val_col, h_varchar_best[a], dst, tracker);
+            if (vrc != TENZZA_AGG_OK) return vrc;
+        } else {
+            uint8_t has_nulls = 0u;
+            const int32_t vrc =
+                UploadPackedValidityMask(stream, h_agg_valid[a], dst->d_valid_bits, has_nulls);
+            if (vrc != TENZZA_AGG_OK) return vrc;
+            dst->row_count = total_out_groups;
+            dst->has_nulls = has_nulls;
+        }
+    }
+
+    if (result->out_key_cols != nullptr) {
+        for (uint32_t k = 0u; k < ctx.keys.num_keys; ++k) {
+            const int32_t krc =
+                (ctx.keys.cols[k].dtype == TENZZA_DTYPE_VARCHAR)
+                    ? A5StreamGatherVarchar(stream, ctx.keys.cols[k], h_all_rep_rows,
+                                            &result->out_key_cols[k], tracker)
+                    : A5StreamGatherFixed(stream, ctx.keys.cols[k], h_all_rep_rows,
+                                          &result->out_key_cols[k], tracker);
+            if (krc != TENZZA_AGG_OK) return krc;
+        }
+    }
+
+    result->out_num_groups = total_out_groups;
+    result->executed_variant = TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED;
+    result->spill_triggered = 0u;
+    result->partitions_processed = partitions_processed;
+    return TENZZA_AGG_OK;
+}
+
+
+} // namespace tenzza::agg

@@ -1,1 +1,0 @@
-from .table_parser import parse_column_data

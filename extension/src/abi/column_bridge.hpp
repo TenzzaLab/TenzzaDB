@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: Apache-2.0
+// Native GPU VRAM column bridge between DuckDB ColumnDataCollection / Vector
+// and native TenzzaColumnView / TenzzaTableDesc managed via libtenzza_engine.so.
+// Strict -std=c++11.
+#pragma once
+
+#include "abi/primitives_loader.hpp"
+#include "tenzza_primitives_api.h"
+
+#include "duckdb/common/types.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
+#include "duckdb/common/types/value.hpp"
+#include "duckdb/common/types/vector.hpp"
+#include "duckdb/common/vector.hpp"
+#include "duckdb/planner/column_binding.hpp"
+#include "duckdb/storage/storage_index.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace duckdb {
+
+class ClientContext;
+class DuckTableEntry;
+
+namespace tenzza {
+
+// RAII ref-counted wrapper for device VRAM allocated exclusively via tenzza_device_alloc.
+// Immutable buffers can be shared zero-copy across columns/operators via Share().
+class DeviceBuffer {
+public:
+    DeviceBuffer();
+    DeviceBuffer(uint64_t bytes, int32_t device_id);
+    ~DeviceBuffer();
+
+    DeviceBuffer(DeviceBuffer &&other) noexcept;
+    DeviceBuffer &operator=(DeviceBuffer &&other) noexcept;
+
+    DeviceBuffer(const DeviceBuffer &) = delete;
+    DeviceBuffer &operator=(const DeviceBuffer &) = delete;
+
+    // Returns a zero-copy ref-counted view sharing the same underlying GPU allocation.
+    DeviceBuffer Share() const;
+    bool IsReadOnly() const;
+    bool IsUnique() const { return !block_ || (!IsReadOnly() && block_.use_count() == 1); }
+    static DeviceBuffer Borrow(const void *ptr, uint64_t bytes, int32_t device_id,
+                                  const std::shared_ptr<void> &owner);
+
+    // Adopts ownership of a raw pointer allocated via tenzza_device_alloc (O(1) zero-copy).
+    static DeviceBuffer Adopt(void *raw_ptr, uint64_t bytes, int32_t device_id);
+
+    void Allocate(uint64_t bytes, int32_t device_id);
+    void Reset();
+
+    void CopyFromHost(const void *host_src, uint64_t copy_bytes) const;
+    void CopyToHost(void *host_dst, uint64_t copy_bytes) const;
+    void Memset(int32_t byte_value, uint64_t set_bytes) const;
+
+    void *Data() const;
+    template <typename T>
+    T *As() const {
+        return reinterpret_cast<T *>(Data());
+    }
+    uint64_t SizeBytes() const;
+    int32_t DeviceId() const;
+    bool Empty() const;
+
+private:
+    struct Block;
+    explicit DeviceBuffer(std::shared_ptr<Block> block);
+    std::shared_ptr<Block> block_;
+    int32_t device_id_;
+};
+
+// Device-resident column (flat materialized or zero-copy GpuColumnStore compressed ref)
+// preserving exact DuckDB LogicalType (e.g., DECIMAL(w,s), DATE).
+struct DeviceColumn {
+    LogicalType logical_type;
+    TenzzaDType dtype;
+    uint64_t row_count;
+    uint64_t byte_count;
+    bool has_nulls;
+    int32_t device_id;
+
+    // Optional resident GpuColumnStore reference metadata (FLAT when storage_kind == FLAT).
+    TenzzaColumnStorageKind storage_kind;
+    uint64_t ref_table_hash;
+    uint64_t ref_table_rows;
+    uint32_t ref_col_idx;
+
+    // Tiny host results keep their owner alive across projections. ref_col_idx
+    // is the physical source ordinal, independent of SQL ColumnBinding.
+    shared_ptr<ColumnDataCollection> host_source;
+    DeviceBuffer data;
+    DeviceBuffer offsets;    // VARCHAR: uint32_t[row_count + 1]
+    DeviceBuffer lengths;    // VARCHAR: uint32_t[row_count]
+    DeviceBuffer valid_bits; // LSB-first uint64_t[(row_count + 63) / 64]
+    DeviceBuffer indexed_row_ids; // Optional deferred gather int32_t[row_count] over StoreRef
+    bool indexed_allow_null_sentinel;
+
+    DeviceColumn();
+    DeviceColumn(DeviceColumn &&other) noexcept;
+    DeviceColumn &operator=(DeviceColumn &&other) noexcept;
+
+    DeviceColumn(const DeviceColumn &) = delete;
+    DeviceColumn &operator=(const DeviceColumn &) = delete;
+
+    bool IsFlat() const { return !host_source && storage_kind == TENZZA_STORAGE_FLAT; }
+    bool IsStoreRef() const { return storage_kind != TENZZA_STORAGE_FLAT; }
+    bool IsIndexedStoreRef() const { return IsStoreRef() && indexed_row_ids.SizeBytes() > 0ULL; }
+    bool IsDirectStoreRef() const { return IsStoreRef() && indexed_row_ids.SizeBytes() == 0ULL; }
+    bool CanUseIndexedFlexStr() const {
+        return IsIndexedStoreRef() && storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF;
+    }
+
+    TenzzaColumnView MakeBaseStoreView() const;
+    TenzzaColumnView MakeViewAllowIndexed() const;
+    TenzzaColumnView MakeView() const;
+    TenzzaColumnView MakeMutableView();
+};
+
+// Device-resident table carrying DuckDB column bindings alongside GPU columns
+// and an optional lazy filter bitmask (1 bit/row, LSB-first) to avoid eager >4 GiB
+// materialization of compressed VARCHAR store-ref columns on high-selectivity filters.
+struct DeviceTable {
+    uint64_t row_count;
+    int32_t device_id;
+    std::vector<DeviceColumn> columns;
+    vector<ColumnBinding> bindings;
+    bool has_filter_bitmask;
+    DeviceBuffer filter_bitmask;
+    bool has_filter_surviving_count;
+    uint64_t filter_surviving_count;
+    DeviceBuffer filter_surviving_row_ids;
+
+    DeviceTable();
+    DeviceTable(DeviceTable &&other) noexcept;
+    DeviceTable &operator=(DeviceTable &&other) noexcept;
+
+    DeviceTable(const DeviceTable &) = delete;
+    DeviceTable &operator=(const DeviceTable &) = delete;
+
+    bool FindColumnByBinding(const ColumnBinding &binding, idx_t &out_idx) const;
+    TenzzaTableDesc BuildTableDesc(std::vector<TenzzaColumnView> &views_out) const;
+};
+
+// Raised when a single flat VARCHAR column materialization exceeds 32-bit offset capacity
+// (0xF0000000 bytes). Inherits from NotImplementedException so uncaught paths fail closed
+// cleanly under `tenzza_required=true`, while chunked GPU operators can catch and morsel-split.
+class FlatVarcharOverflowException : public NotImplementedException {
+public:
+    explicit FlatVarcharOverflowException(const std::string &msg)
+        : NotImplementedException(msg) {}
+};
+
+// Throws on non-OK status from native primitives C ABI.
+void CheckPrimStatus(int32_t status, const char *op_name);
+
+// Throws InterruptException immediately when the DuckDB ClientContext has been cancelled.
+void CheckQueryCancelled(const ClientContext &client);
+
+// Type mapping & sizing helpers.
+bool TryMapLogicalTypeToBridgeDType(const LogicalType &type, TenzzaDType &out_dtype);
+uint64_t DTypeElementBytes(TenzzaDType dtype);
+uint64_t BitmaskWordCount(uint64_t row_count);
+
+// Allocates a flat DeviceColumn on GPU VRAM with initialized metadata.
+DeviceColumn AllocateDeviceColumn(const LogicalType &logical_type, TenzzaDType dtype,
+                                     uint64_t row_count, uint64_t varchar_bytes,
+                                     bool alloc_valid_bits, int32_t device_id);
+
+// Sets all validity bits of a device column to 1 (valid) on GPU, zeroing tail bits.
+void FillAllValidBitmaskOnGpu(DeviceColumn &col, int32_t device_id);
+
+// Ensures a VARCHAR device column has its `lengths[row_count]` buffer populated on GPU.
+void EnsureVarcharLengthsOnGpu(DeviceColumn &col, int32_t device_id);
+
+// Creates a constant or all-NULL GPU column of length `row_count`.
+DeviceColumn MakeConstantColumnOnGpu(const Value &val, const LogicalType &target_type,
+                                        uint64_t row_count, int32_t device_id);
+DeviceColumn MakeAllNullColumnOnGpu(const LogicalType &logical_type, uint64_t row_count,
+                                       int32_t device_id);
+
+// Produces an I32 sequence [start, start + 1, ..., start + count - 1] on GPU.
+DeviceBuffer MakeArangeI32OnGpu(int64_t start, uint64_t count, int32_t device_id);
+
+shared_ptr<ColumnDataCollection> TryProjectHostCollectionByMap(
+    ClientContext &client, const shared_ptr<ColumnDataCollection> &in_coll,
+    const vector<idx_t> &proj_map, const vector<LogicalType> &expected_types);
+
+// Bidirectional DuckDB <-> GPU VRAM converters.
+DeviceTable UploadCollectionToTable(const ColumnDataCollection &src,
+                                          const vector<ColumnBinding> &bindings,
+                                          int32_t device_id);
+
+DeviceColumn UploadVectorToDeviceColumn(Vector &src_vec, uint64_t count,
+                                        const LogicalType &logical_type, int32_t device_id);
+
+// Only checkpointed physical DuckDB columns in original row order may be
+// published. Selected rows are a query-local result and are never retained.
+bool TryLoadWideBaseColumn(ClientContext &ctx, DuckTableEntry &table, uint64_t table_hash,
+                           uint64_t rows, const StorageIndex &index, const LogicalType &type,
+                           int32_t device_id, DeviceColumn &out,
+                           const int32_t *selected_ids = nullptr, uint64_t selected_rows = 0);
+
+struct HostColumnSlab {
+    LogicalType logical_type;
+    TenzzaDType dtype;
+    uint64_t row_count;
+    uint64_t slab_base_row;
+    uint64_t first_valid_word;
+    bool check_valid;
+    bool is_sqlnull;
+    bool is_varchar;
+    uint32_t varchar_base_off;
+    std::vector<uint64_t> valid_bits;
+    std::vector<uint8_t> raw_bytes;
+    std::vector<uint32_t> varchar_offsets;
+    std::vector<char> varchar_chars;
+
+    HostColumnSlab()
+        : logical_type(LogicalType::BIGINT),
+          dtype(TENZZA_DTYPE_I64),
+          row_count(0ULL),
+          slab_base_row(0ULL),
+          first_valid_word(0ULL),
+          check_valid(false),
+          is_sqlnull(false),
+          is_varchar(false),
+          varchar_base_off(0u) {}
+};
+
+void DownloadColumnSlabToHost(const DeviceColumn &col, uint64_t row_offset, uint64_t count,
+                                 int32_t device_id, HostColumnSlab &out_slab);
+void CopyHostSlabToVector(const HostColumnSlab &slab, uint64_t local_offset, uint64_t count,
+                          Vector &dst_vec);
+void DownloadColumnToVector(const DeviceColumn &col, uint64_t row_offset, uint64_t count,
+                               int32_t device_id, Vector &dst_vec);
+
+void DownloadTableToCollection(ClientContext &ctx, const DeviceTable &src,
+                                  int32_t device_id, ColumnDataCollection &dst);
+
+// Creates a zero-copy handle referencing a resident GpuColumnStore column in VRAM.
+DeviceColumn MakeStoreRefColumn(const LogicalType &logical_type, TenzzaDType dtype,
+                                   TenzzaColumnStorageKind storage_kind, uint64_t ref_table_hash,
+                                   uint64_t ref_table_rows, uint32_t ref_col_idx,
+                                   bool has_nulls, int32_t device_id);
+
+// Materializes a GpuColumnStore ref column into a flat GPU column purely on GPU (no-op share if flat).
+DeviceColumn MaterializeStoreRefToFlatOnGpu(const DeviceColumn &src, int32_t device_id);
+void EnsureFlatOnGpu(DeviceColumn &col, int32_t device_id);
+void EnsureTableFlatOnGpu(DeviceTable &tbl, int32_t device_id);
+
+// GPU Gather, Zero-Copy Share, Clone, Slice, and Bool-to-Bitmask conversion.
+DeviceColumn GatherColumn(const DeviceColumn &src, const int32_t *d_row_ids,
+                                uint64_t out_rows, bool allow_null_sentinel, int32_t device_id);
+
+DeviceTable GatherTable(const DeviceTable &src, const int32_t *d_row_ids,
+                              uint64_t out_rows, bool allow_null_sentinel, int32_t device_id);
+
+// Zero-copy ref-counted column / table views (shares immutable device buffers).
+DeviceColumn ShareColumn(const DeviceColumn &src);
+DeviceTable ShareTable(const DeviceTable &src);
+
+DeviceColumn CloneDeviceColumn(const DeviceColumn &src, int32_t device_id);
+DeviceTable CloneDeviceTable(const DeviceTable &src, int32_t device_id);
+
+DeviceTable SliceTable(const DeviceTable &src, uint64_t offset, uint64_t count,
+                             int32_t device_id);
+
+// Packs a BOOL device column into an LSB-first uint64_t truth bitmask (1 iff valid && true).
+DeviceBuffer PackBoolColumnToBitmaskOnGpu(const DeviceColumn &bool_col, int32_t device_id);
+
+// Computes bitwise AND of two LSB-first uint64_t row bitmasks on GPU (zeroing tail bits).
+DeviceBuffer IntersectBitmasksOnGpu(const DeviceBuffer &lhs, const DeviceBuffer &rhs,
+                                       uint64_t row_count, int32_t device_id);
+
+// Compacts a masked DeviceTable on demand via select_nonzero + GatherTable
+// (zero-copy share if unmasked or all rows survive).
+DeviceTable CompactFilteredTableOnGpu(const DeviceTable &src, int32_t device_id);
+void EnsureCompactedOnGpu(DeviceTable &tbl, int32_t device_id);
+
+// Bit-exact GPU string-to-unsigned-integer compression (__internal_compress_string_*).
+// Operates directly on FLAT, VARCHAR_NATIVE_REF, and VARCHAR_DICT_REF inputs without unpacking.
+// Returns false cleanly when the native symbol is unavailable or any string overflows target width.
+bool TryCompressStringColumnOnGpu(const DeviceColumn &src, const LogicalType &target_type,
+                                  TenzzaDType target_dtype, int32_t device_id,
+                                  DeviceColumn &dst_out);
+
+// Scatters valid-and-true BOOL values from `src_bool` (length `src_count`) into an initially-zero
+// all-valid BOOL column `dst_out` (length `dst_rows`) at `d_row_ids`. Returns false if unavailable.
+bool TryScatterBoolMaskOnGpu(const DeviceColumn &src_bool, const uint32_t *d_row_ids,
+                             uint64_t src_count, uint64_t dst_rows, int32_t device_id,
+                             DeviceColumn &dst_out);
+
+} // namespace tenzza
+} // namespace duckdb

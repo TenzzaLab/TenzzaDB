@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""ROCm/HIP portability lint guard for TQEX GPU sources and headers.
+"""ROCm/HIP portability lint guard for TenzzaDB GPU sources and headers.
 
-Scans HIP implementation files and GPU/TCR headers to prevent unguarded
+Scans HIP implementation files and GPU/device headers to prevent unguarded
 CUDA-only runtime APIs, CUDA-only warp-sync intrinsics, direct CUDA headers,
 and hardcoded 32-bit warp masks (``0xffffffffu``) on shuffle/ballot calls that
 would break AMD ROCm HIP wave32/wave64 portability.
@@ -18,10 +18,10 @@ import sys
 from typing import Sequence
 
 SCAN_GLOBS: tuple[str, ...] = (
-    "native/**/*.hip",
-    "native/**/*.hpp",
-    "native/**/*.cuh",
-    "native/include/**/*.h",
+    "engine/**/*.hip",
+    "engine/**/*.hpp",
+    "engine/**/*.cuh",
+    "engine/include/**/*.h",
 )
 
 SKIPPED_DIRS: frozenset[str] = frozenset({".git", "__pycache__"})
@@ -29,10 +29,10 @@ SKIPPED_DIRS: frozenset[str] = frozenset({".git", "__pycache__"})
 # Intentional CUDA<->HIP compatibility shims and CUDA-only TileLang lowering.
 EXCLUDED_REL_PATHS: frozenset[str] = frozenset(
     {
-        "native/src/tqex_gpu_compat.hpp",
-        "native/runtime/gpu_compat.hpp",
-        "native/runtime/tcr_prim_compat.hpp",
-        "native/src/tqex_tl_tcr_generated_cuda.cu",
+        "engine/runtime/gpu_compat.hpp",
+        "engine/runtime/prim_compat.hpp",
+        "engine/tilelang/tl_runtime.hpp",
+        "engine/tilelang/generated_kernels.cu",
     }
 )
 
@@ -82,8 +82,8 @@ WARP32_MASK_RE = re.compile(
 
 # Preprocessor directive matchers for tracking explicit ROCm/CUDA backend guards.
 _PP_DIRECTIVE_RE = re.compile(r"^\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
-_ROCM_POS_MACROS = ("TQEX_GPU_BACKEND_ROCM", "__HIP_PLATFORM_AMD__", "__HIPCC__")
-_CUDA_ONLY_MACROS = ("TQEX_GPU_BACKEND_CUDA",)
+_ROCM_POS_MACROS = ("TENZZA_GPU_BACKEND_ROCM", "__HIP_PLATFORM_AMD__", "__HIPCC__")
+_CUDA_ONLY_MACROS = ("TENZZA_GPU_BACKEND_CUDA",)
 
 
 def default_repo_root() -> Path:
@@ -95,7 +95,7 @@ def strip_cpp_comments(source: str) -> str:
     out: list[str] = []
     i = 0
     n = len(source)
-    state = "code"  # code | line_comment | block_comment | string | char
+    state = "code"
 
     while i < n:
         ch = source[i]
@@ -163,14 +163,7 @@ def strip_cpp_comments(source: str) -> str:
 
 
 def _classify_guard(directive: str, expr: str) -> str:
-    """Classify a preprocessor guard relative to AMD ROCm compilation.
-
-    Returns:
-      - ``"rocm"``: active on ROCm; its ``#else`` branch is CUDA/non-ROCm only.
-      - ``"cuda_only"``: inactive on ROCm (explicit ``!defined(__HIP_PLATFORM_AMD__)``,
-        ``!defined(TQEX_GPU_BACKEND_ROCM)``, or ``defined(TQEX_GPU_BACKEND_CUDA)``).
-      - ``"neutral"``: unrelated guard.
-    """
+    """Classify a preprocessor guard relative to AMD ROCm compilation."""
     cond = expr.strip()
     if directive == "ifdef":
         token = cond.split()[0] if cond else ""
@@ -186,7 +179,6 @@ def _classify_guard(directive: str, expr: str) -> str:
             return "cuda_only"
         return "neutral"
 
-    # #if / #elif
     has_neg_rocm = any(
         re.search(rf"!\s*defined\s*\(?\s*{macro}\b", cond)
         for macro in _ROCM_POS_MACROS
@@ -213,8 +205,6 @@ def _classify_guard(directive: str, expr: str) -> str:
 
 def compute_cuda_only_lines(stripped_lines: list[str]) -> list[bool]:
     """Return per-line boolean indicating whether the line is excluded on ROCm."""
-    # Stack entries: (kind, in_cuda_only_branch)
-    # kind in {"rocm", "cuda_only", "neutral"}
     stack: list[tuple[str, bool]] = []
     cuda_only_flags: list[bool] = []
 
@@ -230,7 +220,6 @@ def compute_cuda_only_lines(stripped_lines: list[str]) -> list[bool]:
                     prev_kind, _ = stack.pop()
                     kind = _classify_guard("if", expr)
                     if kind == "neutral" and prev_kind == "rocm":
-                        # #if defined(ROCM) ... #elif <other> -> ROCm already matched.
                         stack.append(("rocm", True))
                     else:
                         stack.append((kind, kind == "cuda_only"))
@@ -255,7 +244,7 @@ def compute_cuda_only_lines(stripped_lines: list[str]) -> list[bool]:
 
 
 def _is_skipped_dir(dir_name: str) -> bool:
-    return dir_name in SKIPPED_DIRS or dir_name.startswith("build")
+    return dir_name in SKIPPED_DIRS or dir_name.startswith("build") or dir_name.startswith(".venv")
 
 
 def collect_target_files(root: Path) -> list[Path]:
@@ -294,7 +283,6 @@ def scan_file(path: Path, root: Path) -> list[Violation]:
             if rule.pattern.search(line):
                 violations.append(Violation(rel_posix, lineno, rule.name, snippet))
 
-    # Multi-line aware hardcoded 32-bit warp mask check on shuffle/ballot calls.
     for match in WARP32_MASK_RE.finditer(stripped_text):
         lineno = stripped_text.count("\n", 0, match.start()) + 1
         idx = lineno - 1
@@ -319,7 +307,7 @@ def check_repo(root: Path) -> tuple[int, list[Violation]]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Enforce AMD ROCm/HIP portability across TQEX GPU source and header files."
+        description="Enforce AMD ROCm/HIP portability across TenzzaDB GPU source and header files."
     )
     parser.add_argument(
         "--root",

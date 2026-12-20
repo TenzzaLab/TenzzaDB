@@ -1,0 +1,725 @@
+// SPDX-License-Identifier: Apache-2.0
+// Zero-materialization Probe -> Expr -> Agg sink (ungrouped & grouped) with
+// portable block-level register + shared-memory pre-aggregation (__syncthreads(),
+// wave32/wave64 safe). Included inside namespace tenzza::join::core.
+#pragma once
+
+struct ZeroMatAggSlot { uint64_t val_lo; int64_t val_hi; uint64_t count; };
+struct alignas(64) ZeroMatGroupSlot {
+    uint64_t hash64;
+    uint64_t inline_key0;
+    uint32_t state, group_id;
+    int32_t rep_rows[kMaxTablesInChain];
+    uint8_t inline_key0_null, _pad[3];
+};
+static_assert(sizeof(ZeroMatGroupSlot) == 64u, "ZeroMatGroupSlot must remain 64 bytes");
+struct ZeroMatKeySpecDev { uint32_t col_idx; uint8_t is_expr, dtype, _pad[2]; const InlineExprBundle *expr; };
+enum ZeroMatFastExprKind : uint8_t {
+    kZmFastExprNone = 0u,
+    kZmFastExprCoalesceColConst = 1u,
+    kZmFastExprWidenCastCol = 2u,
+    kZmFastExprConst = 3u,
+    kZmFastExprCaseNullConst = 4u,
+};
+struct ZeroMatAggSpecDev {
+    int32_t agg_op; uint32_t col_idx; uint8_t in_dt, out_dt, has_expr, has_fmask;
+    uint8_t fast_expr_kind, fast_const_valid, fast_const2_valid, fast_negate_null;
+    uint64_t fast_const_val;
+    uint64_t fast_const2_val;
+    const uint64_t *fmask; const InlineExprBundle *expr;
+};
+struct ZeroMatAggCtxDev {
+    uint32_t num_tables, num_keys, num_aggs;
+    uint64_t group_cap, ht_mask;
+    const MultiTableColDev *cols;
+    const JoinKeyColumnDevice *raw_kcols;
+    const uint8_t *raw_ktbl;
+    const ZeroMatKeySpecDev *keys;
+    const ZeroMatAggSpecDev *aggs;
+    const uint64_t *global_fmask;
+    ZeroMatGroupSlot *gslots;
+    int32_t *greps;
+    ZeroMatAggSlot *states;
+    uint32_t *num_groups, *cap_err, *ovf_flag;
+};
+
+constexpr uint32_t kZeroMatMaxRegAggs = 8u;
+
+__device__ inline uint64_t ScalarToOrderKey(uint8_t dt, uint64_t r) {
+    if (tenzza::expr::IsSignedIntDType(dt)) return r ^ 0x8000000000000000ULL;
+    if (dt == TENZZA_DTYPE_F32) return tenzza::runtime::semantics::FloatTotalOrderKey(tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(r)));
+    if (dt == TENZZA_DTYPE_F64) return tenzza::runtime::semantics::DoubleTotalOrderKey(tenzza::runtime::semantics::BitsToDouble(r));
+    return r;
+}
+__device__ inline uint64_t OrderKeyToScalar(uint8_t dt, uint64_t k) {
+    if (tenzza::expr::IsSignedIntDType(dt)) return k ^ 0x8000000000000000ULL;
+    if (dt == TENZZA_DTYPE_F32) return tenzza::runtime::semantics::FloatToBits(tenzza::runtime::prim::CanonicalOrderKeyToFloat(static_cast<uint32_t>(k)));
+    if (dt == TENZZA_DTYPE_F64) return tenzza::runtime::semantics::DoubleToBits(tenzza::runtime::prim::CanonicalOrderKeyToDouble(k));
+    return k;
+}
+__device__ inline uint64_t HashStrSlice(const tenzza::expr::ExprStrSlice &sl) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    for (uint32_t i = 0u; i < sl.len; ++i) { h ^= sl.ptr[i]; h *= 0x100000001B3ULL; }
+    return SplitMix64(h ^ (static_cast<uint64_t>(sl.len) << 32u));
+}
+
+__device__ __forceinline__ bool IsZeroMatInlineFixedKey(const ZeroMatAggCtxDev &c) {
+    if (c.num_keys != 1u) return false;
+    if (c.keys[0].is_expr != 0u) {
+        return c.keys[0].expr != nullptr && c.keys[0].dtype != TENZZA_DTYPE_VARCHAR &&
+               c.keys[0].dtype != TENZZA_DTYPE_I128;
+    }
+    const int32_t dt = c.raw_kcols[0].dtype;
+    return dt != TENZZA_DTYPE_VARCHAR && dt != TENZZA_DTYPE_I128;
+}
+
+__device__ __forceinline__ uint64_t ReadCanonicalFixedKey64(const JoinKeyColumnDevice &kc,
+                                                            uint64_t r) {
+    switch (kc.dtype) {
+    case TENZZA_DTYPE_I8:
+    case TENZZA_DTYPE_I16:
+    case TENZZA_DTYPE_I32:
+    case TENZZA_DTYPE_I64:
+        return static_cast<uint64_t>(LoadSignedI64(kc, r));
+    case TENZZA_DTYPE_U8:
+    case TENZZA_DTYPE_U16:
+    case TENZZA_DTYPE_U32:
+    case TENZZA_DTYPE_U64:
+    case TENZZA_DTYPE_BOOL:
+        return LoadUnsignedU64(kc, r);
+    case TENZZA_DTYPE_F32:
+        return static_cast<uint64_t>(
+            tenzza::runtime::semantics::FloatTotalOrderKey(static_cast<const float *>(kc.data)[r]));
+    case TENZZA_DTYPE_F64:
+        return tenzza::runtime::semantics::DoubleTotalOrderKey(static_cast<const double *>(kc.data)[r]);
+    default:
+        return 0ULL;
+    }
+}
+
+static __device__ __noinline__ uint64_t HashZeroMatRow(const ZeroMatAggCtxDev &c, const int32_t *rids) {
+    uint64_t h = 0x517CC1B727220A95ULL;
+    for (uint32_t k = 0u; k < c.num_keys; ++k) {
+        const auto &ks = c.keys[k];
+        if (ks.is_expr) {
+            uint64_t v = 0ULL; tenzza::expr::ExprStrSlice sl{}; bool ok = false;
+            EvalExprBundle(*ks.expr, c.cols, rids, v, sl, ok, c.ovf_flag);
+            h = CombineHash64(h, !ok ? (0xD1B54A32D192ED03ULL ^ k)
+                                     : (ks.dtype == TENZZA_DTYPE_VARCHAR ? HashStrSlice(sl)
+                                                                     : SplitMix64(ScalarToOrderKey(ks.dtype, v))));
+        } else {
+            const auto &kc = c.raw_kcols[k];
+            const int32_t r = rids[c.raw_ktbl[k]];
+            if (r < 0) {
+                h = CombineHash64(h, 0xD1B54A32D192ED03ULL ^ k);
+            } else if (kc.dtype == TENZZA_DTYPE_VARCHAR && kc.str.encoding_kind == 4u) {
+                const uint8_t *ptr = nullptr; uint32_t len = 0u;
+                const uint64_t *sym = nullptr; const uint8_t *slen = nullptr;
+                bool is_fsst = false, is_null = false;
+                ResolveJoinStringSpan(kc.str, static_cast<uint64_t>(r), ptr, len, sym, slen, is_fsst, is_null);
+                if (is_null) {
+                    h = CombineHash64(h, 0xD1B54A32D192ED03ULL ^ k);
+                } else {
+                    uint32_t dlen = 0u; uint64_t pref = 0ULL;
+                    h = CombineHash64(h, HashAndPrefixStringSpan(ptr, len, sym, slen, is_fsst, dlen, pref));
+                }
+            } else {
+                const bool ok = KeyRowIsValid(kc, static_cast<uint64_t>(r));
+                h = CombineHash64(h, !ok ? (0xD1B54A32D192ED03ULL ^ k) : HashSingleKeyValue(kc, static_cast<uint64_t>(r)));
+            }
+        }
+    }
+    return (h == 0ULL) ? 1ULL : h;
+}
+
+static __device__ __noinline__ bool ZeroMatRowsEq(const ZeroMatAggCtxDev &c, const int32_t *ra, const int32_t *rb) {
+    for (uint32_t k = 0u; k < c.num_keys; ++k) {
+        const auto &ks = c.keys[k];
+        if (ks.is_expr) {
+            uint64_t va = 0ULL, vb = 0ULL; tenzza::expr::ExprStrSlice sa{}, sb{}; bool oka = false, okb = false;
+            EvalExprBundle(*ks.expr, c.cols, ra, va, sa, oka, nullptr);
+            EvalExprBundle(*ks.expr, c.cols, rb, vb, sb, okb, nullptr);
+            if (oka != okb) return false;
+            if (!oka) continue;
+            if (ks.dtype == TENZZA_DTYPE_VARCHAR ? !tenzza::expr::EvalCompareStr(TENZZA_EOP_EQUAL, sa, sb)
+                                             : !tenzza::expr::EvalCompare64(TENZZA_EOP_EQUAL, ks.dtype, va, vb)) return false;
+        } else {
+            const auto &kc = c.raw_kcols[k];
+            const int32_t ia = ra[c.raw_ktbl[k]], ib = rb[c.raw_ktbl[k]];
+            if (ia < 0 || ib < 0) {
+                if (ia < 0 && ib < 0) continue;
+                const int32_t valid_r = (ia >= 0) ? ia : ib;
+                if (KeyRowIsValid(kc, static_cast<uint64_t>(valid_r))) return false;
+                continue;
+            }
+            if (kc.dtype == TENZZA_DTYPE_VARCHAR && kc.str.encoding_kind == 4u) {
+                const uint8_t *pa = nullptr, *pb = nullptr;
+                uint32_t la = 0u, lb = 0u;
+                const uint64_t *syma = nullptr, *symb = nullptr;
+                const uint8_t *sla = nullptr, *slb = nullptr;
+                bool fa = false, fb = false, na = false, nb = false;
+                ResolveJoinStringSpan(kc.str, static_cast<uint64_t>(ia), pa, la, syma, sla, fa, na);
+                ResolveJoinStringSpan(kc.str, static_cast<uint64_t>(ib), pb, lb, symb, slb, fb, nb);
+                if (na != nb) return false;
+                if (na) continue;
+                if (!StringSpansEqualExact(pa, la, syma, sla, fa, pb, lb, symb, slb, fb)) return false;
+            } else {
+                const bool oka = KeyRowIsValid(kc, static_cast<uint64_t>(ia));
+                const bool okb = KeyRowIsValid(kc, static_cast<uint64_t>(ib));
+                if (oka != okb) return false;
+                if (!oka) continue;
+                if (kc.dtype == TENZZA_DTYPE_VARCHAR
+                        ? !StringsEqualExact(kc.str, static_cast<uint64_t>(ia), kc.str, static_cast<uint64_t>(ib))
+                        : !FixedKeyValuesEqual(kc, static_cast<uint64_t>(ia), kc, static_cast<uint64_t>(ib))) return false;
+            }
+        }
+    }
+    return true;
+}
+
+__device__ __forceinline__ void LoadFastZeroMatAggValue(
+    const ZeroMatAggSpecDev &as, const MultiTableColDev &mc,
+    const int32_t *rids, uint64_t &sv, bool &ok) {
+    sv = 0ULL;
+    ok = false;
+    if (as.fast_expr_kind == kZmFastExprConst) {
+        sv = as.fast_const_val;
+        ok = (as.fast_const_valid != 0u);
+        return;
+    }
+    const int32_t r = rids[mc.table_idx];
+    if (as.fast_expr_kind == kZmFastExprCaseNullConst) {
+        const bool col_valid = (r >= 0) && tenzza::expr::ColRowValid(mc.col, static_cast<uint64_t>(r));
+        const bool cond = (as.fast_negate_null != 0u) ? col_valid : !col_valid;
+        sv = cond ? as.fast_const_val : as.fast_const2_val;
+        ok = cond ? (as.fast_const_valid != 0u) : (as.fast_const2_valid != 0u);
+        return;
+    }
+    if (r >= 0) {
+        const uint64_t ur = static_cast<uint64_t>(r);
+        if (as.agg_op == TENZZA_AGG_OP_COUNT &&
+            (as.fast_expr_kind == kZmFastExprNone || as.fast_expr_kind == kZmFastExprWidenCastCol)) {
+            ok = tenzza::expr::ColRowValid(mc.col, ur);
+            return;
+        }
+        tenzza::expr::LoadScalar64FromCol(mc.col, ur, sv, ok);
+    }
+    if (as.fast_expr_kind == kZmFastExprCoalesceColConst && !ok) {
+        sv = as.fast_const_val;
+        ok = (as.fast_const_valid != 0u);
+    }
+}
+
+__device__ __forceinline__ void AccumZeroMatFastOne(const ZeroMatAggSpecDev &as,
+                                                    const MultiTableColDev &mc,
+                                                    const int32_t *rids,
+                                                    ZeroMatAggSlot &acc) {
+    if (as.agg_op == TENZZA_AGG_OP_COUNT_STAR) {
+        ++acc.count;
+        return;
+    }
+    uint64_t sv = 0ULL;
+    bool ok = false;
+    LoadFastZeroMatAggValue(as, mc, rids, sv, ok);
+    if (!ok) return;
+    ++acc.count;
+    if (as.agg_op == TENZZA_AGG_OP_SUM_I128) {
+        const int64_t ahi =
+            (tenzza::expr::IsSignedIntDType(as.in_dt) && static_cast<int64_t>(sv) < 0LL) ? -1LL : 0LL;
+        const uint64_t nlo = acc.val_lo + sv;
+        acc.val_hi += ahi + ((nlo < acc.val_lo) ? 1LL : 0LL);
+        acc.val_lo = nlo;
+    } else if (as.agg_op == TENZZA_AGG_OP_SUM_F64 || as.agg_op == TENZZA_AGG_OP_AVG) {
+        const double cur = tenzza::runtime::semantics::BitsToDouble(acc.val_lo);
+        const double add = tenzza::expr::Scalar64ToDouble(as.in_dt, sv);
+        acc.val_lo = tenzza::runtime::semantics::DoubleToBits(tenzza::runtime::semantics::CanonicalizeF64(cur + add));
+    } else if (as.agg_op == TENZZA_AGG_OP_MIN) {
+        const uint64_t k = ScalarToOrderKey(as.in_dt, sv);
+        if (k < acc.val_lo) acc.val_lo = k;
+    } else if (as.agg_op == TENZZA_AGG_OP_MAX) {
+        const uint64_t k = ScalarToOrderKey(as.in_dt, sv);
+        if (k > acc.val_lo) acc.val_lo = k;
+    }
+}
+
+__device__ inline void LoadZeroMatAggValue(const ZeroMatAggCtxDev &c, const ZeroMatAggSpecDev &as,
+                                           const int32_t *rids, uint64_t &sv, TenzzaI128 &v128,
+                                           bool &ok) {
+    sv = 0ULL;
+    v128 = {0ULL, 0LL};
+    ok = false;
+    if (as.has_expr && as.expr) {
+        if (as.fast_expr_kind == kZmFastExprConst) {
+            sv = as.fast_const_val;
+            ok = (as.fast_const_valid != 0u);
+        } else if (as.fast_expr_kind != kZmFastExprNone) {
+            LoadFastZeroMatAggValue(as, c.cols[as.col_idx], rids, sv, ok);
+        } else {
+            tenzza::expr::ExprStrSlice sl{};
+            EvalExprBundle(*as.expr, c.cols, rids, sv, sl, ok, c.ovf_flag);
+        }
+    } else {
+        const auto &mc = c.cols[as.col_idx];
+        const int32_t r = rids[mc.table_idx];
+        if (r >= 0) {
+            const uint64_t ur = static_cast<uint64_t>(r);
+            ok = tenzza::expr::ColRowValid(mc.col, ur);
+            if (ok && mc.col.dtype == TENZZA_DTYPE_I128) v128 = static_cast<const TenzzaI128 *>(mc.col.data)[ur];
+            else if (ok && mc.col.dtype != TENZZA_DTYPE_VARCHAR) tenzza::expr::LoadScalar64FromCol(mc.col, ur, sv, ok);
+        }
+    }
+}
+
+__device__ inline void AccumulateZeroMatRowToSlot(const ZeroMatAggCtxDev &c, const int32_t *rids,
+                                                  ZeroMatAggSlot *ga) {
+    const int32_t prow = rids[c.num_tables - 1u];
+    for (uint32_t a = 0u; a < c.num_aggs; ++a) {
+        const auto &as = c.aggs[a];
+        if (as.has_fmask && as.fmask && prow >= 0 && !RowIsValid(as.fmask, static_cast<uint64_t>(prow))) continue;
+        if (as.agg_op == TENZZA_AGG_OP_COUNT_STAR) { atomicAdd(reinterpret_cast<U64 *>(&ga[a].count), 1ULL); continue; }
+        uint64_t sv = 0ULL; TenzzaI128 v128{0ULL, 0LL}; bool ok = false;
+        LoadZeroMatAggValue(c, as, rids, sv, v128, ok);
+        if (!ok) continue;
+        atomicAdd(reinterpret_cast<U64 *>(&ga[a].count), 1ULL);
+        if (as.agg_op == TENZZA_AGG_OP_SUM_I128) {
+            if (as.in_dt == TENZZA_DTYPE_I128) AtomicAddSignedI128(&ga[a].val_lo, &ga[a].val_hi, v128.lo, v128.hi);
+            else AtomicAddSignedI128(&ga[a].val_lo, &ga[a].val_hi, sv,
+                                     (tenzza::expr::IsSignedIntDType(as.in_dt) && static_cast<int64_t>(sv) < 0LL) ? -1LL : 0LL);
+        } else if (as.agg_op == TENZZA_AGG_OP_SUM_F64 || as.agg_op == TENZZA_AGG_OP_AVG) {
+            AtomicAddF64(&ga[a].val_lo, tenzza::expr::Scalar64ToDouble(as.in_dt, sv));
+        } else if (as.agg_op == TENZZA_AGG_OP_MIN) AtomicExtremumU64<true>(&ga[a].val_lo, ScalarToOrderKey(as.in_dt, sv));
+        else if (as.agg_op == TENZZA_AGG_OP_MAX) AtomicExtremumU64<false>(&ga[a].val_lo, ScalarToOrderKey(as.in_dt, sv));
+    }
+}
+
+__device__ inline void AccumulateZeroMatRowLocal(const ZeroMatAggCtxDev &c, const int32_t *rids,
+                                                 ZeroMatAggSlot *reg_acc) {
+    const int32_t prow = rids[c.num_tables - 1u];
+    for (uint32_t a = 0u; a < c.num_aggs; ++a) {
+        const auto &as = c.aggs[a];
+        if (as.has_fmask && as.fmask && prow >= 0 && !RowIsValid(as.fmask, static_cast<uint64_t>(prow))) continue;
+        if (as.agg_op == TENZZA_AGG_OP_COUNT_STAR) { ++reg_acc[a].count; continue; }
+        uint64_t sv = 0ULL; TenzzaI128 v128{0ULL, 0LL}; bool ok = false;
+        LoadZeroMatAggValue(c, as, rids, sv, v128, ok);
+        if (!ok) continue;
+        ++reg_acc[a].count;
+        if (as.agg_op == TENZZA_AGG_OP_SUM_I128) {
+            const uint64_t alo = (as.in_dt == TENZZA_DTYPE_I128) ? v128.lo : sv;
+            const int64_t ahi = (as.in_dt == TENZZA_DTYPE_I128)
+                                    ? v128.hi
+                                    : ((tenzza::expr::IsSignedIntDType(as.in_dt) && static_cast<int64_t>(sv) < 0LL) ? -1LL : 0LL);
+            const uint64_t nlo = reg_acc[a].val_lo + alo;
+            reg_acc[a].val_hi += ahi + ((nlo < reg_acc[a].val_lo) ? 1LL : 0LL);
+            reg_acc[a].val_lo = nlo;
+        } else if (as.agg_op == TENZZA_AGG_OP_SUM_F64 || as.agg_op == TENZZA_AGG_OP_AVG) {
+            const double cur = tenzza::runtime::semantics::BitsToDouble(reg_acc[a].val_lo);
+            const double add = tenzza::expr::Scalar64ToDouble(as.in_dt, sv);
+            reg_acc[a].val_lo = tenzza::runtime::semantics::DoubleToBits(tenzza::runtime::semantics::CanonicalizeF64(cur + add));
+        } else if (as.agg_op == TENZZA_AGG_OP_MIN) {
+            const uint64_t k = ScalarToOrderKey(as.in_dt, sv);
+            if (k < reg_acc[a].val_lo) reg_acc[a].val_lo = k;
+        } else if (as.agg_op == TENZZA_AGG_OP_MAX) {
+            const uint64_t k = ScalarToOrderKey(as.in_dt, sv);
+            if (k > reg_acc[a].val_lo) reg_acc[a].val_lo = k;
+        }
+    }
+}
+
+__device__ inline void MergeOneZeroMatSlotToGlobal(const ZeroMatAggSpecDev &as,
+                                                   const ZeroMatAggSlot &s, ZeroMatAggSlot &g) {
+    if (s.count == 0ULL) return;
+    atomicAdd(reinterpret_cast<U64 *>(&g.count), static_cast<U64>(s.count));
+    if (as.agg_op == TENZZA_AGG_OP_SUM_I128) {
+        AtomicAddSignedI128(&g.val_lo, &g.val_hi, s.val_lo, s.val_hi);
+    } else if (as.agg_op == TENZZA_AGG_OP_SUM_F64 || as.agg_op == TENZZA_AGG_OP_AVG) {
+        AtomicAddF64(&g.val_lo, tenzza::runtime::semantics::BitsToDouble(s.val_lo));
+    } else if (as.agg_op == TENZZA_AGG_OP_MIN) {
+        AtomicExtremumU64<true>(&g.val_lo, s.val_lo);
+    } else if (as.agg_op == TENZZA_AGG_OP_MAX) {
+        AtomicExtremumU64<false>(&g.val_lo, s.val_lo);
+    }
+}
+
+// Portable block-level pre-aggregation state (register-local for ungrouped <= 8 aggs,
+// shared-memory ungrouped for > 8 aggs, or lock-free direct-mapped SMEM group cache
+// for grouped queries). Uses only __syncthreads(), 100% wave32/wave64 portable.
+struct ZeroMatBlockPreAgg {
+    uint32_t mode;
+    uint32_t cache_slots;
+    uint32_t last_gid;
+    uint8_t has_last_gid;
+    uint8_t has_last_key0;
+    uint8_t last_key0_null;
+    uint8_t can_reg_grp;
+    uint64_t last_raw_key0;
+    uint32_t *s_tags;
+    ZeroMatAggSlot *s_slots;
+    uint64_t *s_red_lo;
+    int64_t *s_red_hi;
+    ZeroMatAggSlot reg_acc[kZeroMatMaxRegAggs];
+
+    __device__ inline void ResetRegAcc(const ZeroMatAggCtxDev &c) {
+        for (uint32_t a = 0u; a < c.num_aggs; ++a) {
+            reg_acc[a] = {(c.aggs[a].agg_op == TENZZA_AGG_OP_MIN) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL, 0LL, 0ULL};
+        }
+    }
+
+    __device__ inline void FlushHotGroup(const ZeroMatAggCtxDev &c) {
+        if (!has_last_gid) return;
+        const uint32_t gid = last_gid;
+        has_last_gid = 0u;
+        has_last_key0 = 0u;
+        if (gid >= c.group_cap) return;
+        ZeroMatAggSlot *dst = nullptr;
+        if (mode == 3u) {
+            const uint32_t slot = gid & (cache_slots - 1u);
+            uint32_t cur = static_cast<const volatile uint32_t *>(s_tags)[slot];
+            if (cur == 0xFFFFFFFFu) {
+                const uint32_t old = atomicCAS(&s_tags[slot], 0xFFFFFFFFu, gid);
+                cur = (old == 0xFFFFFFFFu) ? gid : old;
+            }
+            if (cur == gid) {
+                dst = s_slots + static_cast<size_t>(slot) * c.num_aggs;
+            }
+        }
+        if (dst == nullptr) {
+            dst = c.states + static_cast<size_t>(gid) * c.num_aggs;
+        }
+        for (uint32_t a = 0u; a < c.num_aggs; ++a) {
+            MergeOneZeroMatSlotToGlobal(c.aggs[a], reg_acc[a], dst[a]);
+        }
+    }
+
+    __device__ inline void Init(const ZeroMatAggCtxDev &c, uint8_t *smem_raw, uint32_t smem_bytes) {
+        mode = 0u;
+        cache_slots = 0u;
+        last_gid = 0u;
+        has_last_gid = 0u;
+        has_last_key0 = 0u;
+        last_key0_null = 0u;
+        can_reg_grp = (c.num_keys > 0u && c.num_aggs <= kZeroMatMaxRegAggs) ? 1u : 0u;
+        last_raw_key0 = 0ULL;
+        s_tags = nullptr;
+        s_slots = nullptr;
+        s_red_lo = nullptr;
+        s_red_hi = nullptr;
+        const uint32_t tid = threadIdx.x;
+        if (c.num_keys == 0u) {
+            if (c.num_aggs <= kZeroMatMaxRegAggs && smem_bytes >= (kBlockThreads * 16u)) {
+                mode = 1u;
+                s_red_lo = reinterpret_cast<uint64_t *>(smem_raw);
+                s_red_hi = reinterpret_cast<int64_t *>(smem_raw + kBlockThreads * sizeof(uint64_t));
+                for (uint32_t a = 0u; a < c.num_aggs; ++a) {
+                    reg_acc[a] = {(c.aggs[a].agg_op == TENZZA_AGG_OP_MIN) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL, 0LL, 0ULL};
+                }
+            } else if (smem_bytes >= c.num_aggs * sizeof(ZeroMatAggSlot)) {
+                mode = 2u;
+                s_slots = reinterpret_cast<ZeroMatAggSlot *>(smem_raw);
+                if (tid < c.num_aggs) {
+                    s_slots[tid] = {(c.aggs[tid].agg_op == TENZZA_AGG_OP_MIN) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL, 0LL, 0ULL};
+                }
+                __syncthreads();
+            }
+            return;
+        }
+        // Grouped: pick largest power-of-2 cache_slots in [4, 128] fitting smem_bytes.
+        uint32_t best = 0u;
+        const uint32_t na = c.num_aggs;
+        for (uint32_t s = 128u; s >= 4u; s >>= 1u) {
+            const uint32_t tag_bytes = (s * sizeof(uint32_t) + 15u) & ~15u;
+            const uint32_t agg_bytes = s * na * static_cast<uint32_t>(sizeof(ZeroMatAggSlot));
+            if (tag_bytes + agg_bytes <= smem_bytes) {
+                best = s;
+                break;
+            }
+        }
+        if (best >= 4u) {
+            mode = 3u;
+            cache_slots = best;
+            const uint32_t tag_bytes = (best * sizeof(uint32_t) + 15u) & ~15u;
+            s_tags = reinterpret_cast<uint32_t *>(smem_raw);
+            s_slots = reinterpret_cast<ZeroMatAggSlot *>(smem_raw + tag_bytes);
+            for (uint32_t i = tid; i < best; i += kBlockThreads) s_tags[i] = 0xFFFFFFFFu;
+            const uint32_t tot_slots = best * na;
+            for (uint32_t i = tid; i < tot_slots; i += kBlockThreads) {
+                s_slots[i] = {(c.aggs[i % na].agg_op == TENZZA_AGG_OP_MIN) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL, 0LL, 0ULL};
+            }
+            __syncthreads();
+        }
+    }
+
+    __device__ inline void Flush(const ZeroMatAggCtxDev &c) {
+        const uint32_t tid = threadIdx.x;
+        if (mode == 1u) {
+            for (uint32_t a = 0u; a < c.num_aggs; ++a) {
+                const auto &as = c.aggs[a];
+                s_red_lo[tid] = reg_acc[a].count;
+                __syncthreads();
+                for (uint32_t st = kBlockThreads >> 1u; st > 0u; st >>= 1u) {
+                    if (tid < st) s_red_lo[tid] += s_red_lo[tid + st];
+                    __syncthreads();
+                }
+                const uint64_t tot_cnt = s_red_lo[0];
+                __syncthreads();
+                if (tot_cnt == 0ULL) continue;
+                if (as.agg_op == TENZZA_AGG_OP_COUNT_STAR || as.agg_op == TENZZA_AGG_OP_COUNT) {
+                    if (tid == 0u) atomicAdd(reinterpret_cast<U64 *>(&c.states[a].count), static_cast<U64>(tot_cnt));
+                    continue;
+                }
+                if (as.agg_op == TENZZA_AGG_OP_SUM_I128) {
+                    s_red_lo[tid] = reg_acc[a].val_lo;
+                    s_red_hi[tid] = reg_acc[a].val_hi;
+                    __syncthreads();
+                    for (uint32_t st = kBlockThreads >> 1u; st > 0u; st >>= 1u) {
+                        if (tid < st) {
+                            const uint64_t nlo = s_red_lo[tid] + s_red_lo[tid + st];
+                            s_red_hi[tid] += s_red_hi[tid + st] + ((nlo < s_red_lo[tid]) ? 1LL : 0LL);
+                            s_red_lo[tid] = nlo;
+                        }
+                        __syncthreads();
+                    }
+                    if (tid == 0u) {
+                        ZeroMatAggSlot merged{s_red_lo[0], s_red_hi[0], tot_cnt};
+                        MergeOneZeroMatSlotToGlobal(as, merged, c.states[a]);
+                    }
+                    __syncthreads();
+                } else if (as.agg_op == TENZZA_AGG_OP_SUM_F64 || as.agg_op == TENZZA_AGG_OP_AVG) {
+                    s_red_lo[tid] = reg_acc[a].val_lo;
+                    s_red_hi[tid] = (reg_acc[a].count > 0ULL) ? 1LL : 0LL;
+                    __syncthreads();
+                    for (uint32_t st = kBlockThreads >> 1u; st > 0u; st >>= 1u) {
+                        if (tid < st && s_red_hi[tid + st] != 0LL) {
+                            if (s_red_hi[tid] == 0LL) {
+                                s_red_lo[tid] = s_red_lo[tid + st];
+                                s_red_hi[tid] = 1LL;
+                            } else {
+                                const double d = tenzza::runtime::semantics::CanonicalizeF64(
+                                    tenzza::runtime::semantics::BitsToDouble(s_red_lo[tid]) +
+                                    tenzza::runtime::semantics::BitsToDouble(s_red_lo[tid + st]));
+                                s_red_lo[tid] = tenzza::runtime::semantics::DoubleToBits(d);
+                            }
+                        }
+                        __syncthreads();
+                    }
+                    if (tid == 0u && s_red_hi[0] != 0LL) {
+                        ZeroMatAggSlot merged{s_red_lo[0], 0LL, tot_cnt};
+                        MergeOneZeroMatSlotToGlobal(as, merged, c.states[a]);
+                    }
+                    __syncthreads();
+                } else {
+                    const bool is_min = (as.agg_op == TENZZA_AGG_OP_MIN);
+                    s_red_lo[tid] = reg_acc[a].val_lo;
+                    s_red_hi[tid] = (reg_acc[a].count > 0ULL) ? 1LL : 0LL;
+                    __syncthreads();
+                    for (uint32_t st = kBlockThreads >> 1u; st > 0u; st >>= 1u) {
+                        if (tid < st && s_red_hi[tid + st] != 0LL) {
+                            if (s_red_hi[tid] == 0LL ||
+                                (is_min ? (s_red_lo[tid + st] < s_red_lo[tid]) : (s_red_lo[tid + st] > s_red_lo[tid]))) {
+                                s_red_lo[tid] = s_red_lo[tid + st];
+                                s_red_hi[tid] = 1LL;
+                            }
+                        }
+                        __syncthreads();
+                    }
+                    if (tid == 0u && s_red_hi[0] != 0LL) {
+                        ZeroMatAggSlot merged{s_red_lo[0], 0LL, tot_cnt};
+                        MergeOneZeroMatSlotToGlobal(as, merged, c.states[a]);
+                    }
+                    __syncthreads();
+                }
+            }
+        } else if (mode == 2u) {
+            __syncthreads();
+            if (tid < c.num_aggs) {
+                MergeOneZeroMatSlotToGlobal(c.aggs[tid], s_slots[tid], c.states[tid]);
+            }
+        } else {
+            if (can_reg_grp != 0u) {
+                FlushHotGroup(c);
+            }
+            if (mode == 3u) {
+                __syncthreads();
+                const uint32_t na = c.num_aggs;
+                const uint32_t tot = cache_slots * na;
+                for (uint32_t idx = tid; idx < tot; idx += kBlockThreads) {
+                    const uint32_t slot = idx / na;
+                    const uint32_t gid = s_tags[slot];
+                    if (gid != 0xFFFFFFFFu && gid < c.group_cap) {
+                        const uint32_t a = idx - slot * na;
+                        MergeOneZeroMatSlotToGlobal(c.aggs[a], s_slots[idx],
+                                                    c.states[static_cast<size_t>(gid) * na + a]);
+                    }
+                }
+            }
+        }
+    }
+};
+
+__device__ __forceinline__ bool LookupOrInsertZeroMatInlineKey0(
+    const ZeroMatAggCtxDev &c, uint64_t k0_raw, bool k0_is_null,
+    const int32_t *rids, uint32_t &gid_out) {
+    uint64_t h = CombineHash64(0x517CC1B727220A95ULL,
+                               k0_is_null ? 0xD1B54A32D192ED03ULL : SplitMix64(k0_raw));
+    if (h == 0ULL) h = 1ULL;
+    const uint8_t knull = k0_is_null ? 1u : 0u;
+    uint64_t pos = h & c.ht_mask;
+    uint64_t probes = 0ULL;
+    while (probes <= c.ht_mask) {
+        const uint32_t st = AtomicLoadAcqU32(&c.gslots[pos].state);
+        if (st == 0u) {
+            if (AtomicCasAcqRelU32(&c.gslots[pos].state, 0u, 1u)) {
+                const uint32_t ng = atomicAdd(c.num_groups, 1u);
+                c.gslots[pos].hash64 = h;
+                c.gslots[pos].inline_key0 = k0_raw;
+                c.gslots[pos].inline_key0_null = knull;
+                c.gslots[pos].group_id = ng;
+                for (uint32_t t = 0u; t < c.num_tables; ++t) c.gslots[pos].rep_rows[t] = rids[t];
+                if (ng < c.group_cap) {
+                    int32_t *dst = c.greps + static_cast<size_t>(ng) * kMaxTablesInChain;
+                    for (uint32_t t = 0u; t < c.num_tables; ++t) dst[t] = rids[t];
+                } else {
+                    atomicOr(c.cap_err, 1u);
+                }
+                (void)AtomicCasAcqRelU32(&c.gslots[pos].state, 1u, 2u);
+                gid_out = ng;
+                return ng < c.group_cap;
+            }
+            continue;
+        }
+        if (st == 1u) continue;
+        if (c.gslots[pos].hash64 == h &&
+            c.gslots[pos].inline_key0_null == knull &&
+            (k0_is_null || c.gslots[pos].inline_key0 == k0_raw)) {
+            gid_out = c.gslots[pos].group_id;
+            return gid_out < c.group_cap;
+        }
+        pos = (pos + 1ULL) & c.ht_mask;
+        ++probes;
+    }
+    atomicOr(c.cap_err, 1u);
+    return false;
+}
+
+__device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int32_t *rids,
+                                            ZeroMatBlockPreAgg *pre = nullptr) {
+    const int32_t prow = rids[c.num_tables - 1u];
+    if (c.global_fmask && prow >= 0 && !RowIsValid(c.global_fmask, static_cast<uint64_t>(prow))) return;
+    if (c.num_keys == 0u) {
+        if (pre != nullptr) {
+            if (pre->mode == 1u) { AccumulateZeroMatRowLocal(c, rids, pre->reg_acc); return; }
+            if (pre->mode == 2u) { AccumulateZeroMatRowToSlot(c, rids, pre->s_slots); return; }
+        }
+        AccumulateZeroMatRowToSlot(c, rids, c.states);
+        return;
+    }
+    const bool inline_k0 = IsZeroMatInlineFixedKey(c);
+    bool k0_is_null = false;
+    uint64_t k0_raw = 0ULL;
+    uint32_t gid = 0u;
+    bool found = false;
+    if (inline_k0) {
+        if (c.keys[0].is_expr != 0u) {
+            uint64_t v = 0ULL;
+            tenzza::expr::ExprStrSlice sl{};
+            bool ok = false;
+            EvalExprBundle(*c.keys[0].expr, c.cols, rids, v, sl, ok, c.ovf_flag);
+            if (!ok) {
+                k0_is_null = true;
+            } else {
+                k0_raw = ScalarToOrderKey(c.keys[0].dtype, v);
+            }
+        } else {
+            const auto &kc = c.raw_kcols[0];
+            const int32_t r0 = rids[c.raw_ktbl[0]];
+            if (r0 < 0 || !KeyRowIsValid(kc, static_cast<uint64_t>(r0))) {
+                k0_is_null = true;
+            } else {
+                k0_raw = ReadCanonicalFixedKey64(kc, static_cast<uint64_t>(r0));
+            }
+        }
+        if (pre != nullptr && pre->can_reg_grp != 0u && pre->has_last_key0 != 0u &&
+            pre->last_key0_null == (k0_is_null ? 1u : 0u) &&
+            (k0_is_null || pre->last_raw_key0 == k0_raw)) {
+            AccumulateZeroMatRowLocal(c, rids, pre->reg_acc);
+            return;
+        }
+        found = LookupOrInsertZeroMatInlineKey0(c, k0_raw, k0_is_null, rids, gid);
+    } else {
+        const uint64_t h = HashZeroMatRow(c, rids);
+        uint64_t pos = h & c.ht_mask, probes = 0ULL;
+        while (!found && probes <= c.ht_mask) {
+            uint32_t st = c.gslots[pos].state;
+            if (st != 2u) {
+                st = AtomicLoadAcqU32(&c.gslots[pos].state);
+            }
+            if (st == 0u) {
+                if (AtomicCasAcqRelU32(&c.gslots[pos].state, 0u, 1u)) {
+                    const uint32_t ng = atomicAdd(c.num_groups, 1u);
+                    c.gslots[pos].hash64 = h;
+                    c.gslots[pos].inline_key0 = 0ULL;
+                    c.gslots[pos].inline_key0_null = 0u;
+                    c.gslots[pos].group_id = ng;
+                    for (uint32_t t = 0u; t < c.num_tables; ++t) c.gslots[pos].rep_rows[t] = rids[t];
+                    if (ng < c.group_cap) {
+                        int32_t *dst = c.greps + static_cast<size_t>(ng) * kMaxTablesInChain;
+                        for (uint32_t t = 0u; t < c.num_tables; ++t) dst[t] = rids[t];
+                    } else { atomicOr(c.cap_err, 1u); }
+                    (void)AtomicCasAcqRelU32(&c.gslots[pos].state, 1u, 2u);
+                    gid = ng; found = true; break;
+                }
+                continue;
+            }
+            if (st == 1u) continue;
+            if (c.gslots[pos].hash64 == h && ZeroMatRowsEq(c, rids, c.gslots[pos].rep_rows)) {
+                gid = c.gslots[pos].group_id; found = true; break;
+            }
+            pos = (pos + 1ULL) & c.ht_mask; ++probes;
+        }
+    }
+    if (!found || gid >= c.group_cap) { atomicOr(c.cap_err, 1u); return; }
+
+    if (pre != nullptr && pre->can_reg_grp != 0u) {
+        if (pre->has_last_gid == 0u || pre->last_gid != gid) {
+            pre->FlushHotGroup(c);
+            pre->ResetRegAcc(c);
+            pre->has_last_gid = 1u;
+            pre->last_gid = gid;
+        }
+        if (inline_k0) {
+            pre->has_last_key0 = 1u;
+            pre->last_key0_null = k0_is_null ? 1u : 0u;
+            pre->last_raw_key0 = k0_raw;
+        }
+        AccumulateZeroMatRowLocal(c, rids, pre->reg_acc);
+        return;
+    }
+
+    if (pre != nullptr && pre->mode == 3u) {
+        const uint32_t slot = gid & (pre->cache_slots - 1u);
+        uint32_t cur = static_cast<const volatile uint32_t *>(pre->s_tags)[slot];
+        if (cur == 0xFFFFFFFFu) {
+            const uint32_t old = atomicCAS(&pre->s_tags[slot], 0xFFFFFFFFu, gid);
+            cur = (old == 0xFFFFFFFFu) ? gid : old;
+        }
+        if (cur == gid) {
+            AccumulateZeroMatRowToSlot(c, rids, pre->s_slots + static_cast<size_t>(slot) * c.num_aggs);
+            return;
+        }
+    }
+    AccumulateZeroMatRowToSlot(c, rids, c.states + static_cast<size_t>(gid) * c.num_aggs);
+}
+
+
+struct PreparedZeroMatHost {
+    bool enabled = false;
+    uint32_t num_tables = 2u, nk = 0u, na = 0u;
+    uint64_t gcap = 1ULL, ht_cap = 1ULL;
+    std::vector<ZeroMatKeySpecDev> keys;
+    std::vector<JoinKeyColumnDevice> rkcols;
+    std::vector<uint8_t> rktbl;
+    std::vector<InlineExprBundle> kexprs, aexprs;
+    std::vector<int32_t> kexpr_idx, aexpr_idx;
+    std::vector<ZeroMatAggSpecDev> aggs;
+    const uint64_t *gfmask = nullptr;
+};
+

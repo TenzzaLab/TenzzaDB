@@ -1,0 +1,425 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Pure-C11 ABI for General 5-Layer GPU String Engine (S1..S5, Extended Ops & Fused Chains).
+ * Host-safe header: zero vendor GPU runtime, LibTorch, or DuckDB C++ types.
+ */
+#ifndef TENZZA_STRING_API_H
+#define TENZZA_STRING_API_H
+
+#include "tenzza_types.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TENZZA_STRING_ABI_VERSION 1u
+#define TENZZA_STRING_LIKE_MAX_SEGMENTS 16u
+#define TENZZA_STRING_MASK_PRED_MAX_OPS 8u
+
+typedef enum TenzzaStringStatus {
+    TENZZA_STRING_OK = 0,
+    TENZZA_STRING_ERR_INVALID_ARG = -1,
+    TENZZA_STRING_ERR_UNSUPPORTED_OP = -2,
+    TENZZA_STRING_ERR_NON_BINARY_COLLATION = -3,
+    TENZZA_STRING_ERR_DEVICE_ALLOC = -4,
+    TENZZA_STRING_ERR_KERNEL_LAUNCH = -5,
+    TENZZA_STRING_ERR_BUFFER_TOO_SMALL = -6
+} TenzzaStringStatus;
+
+typedef enum TenzzaStringVariantHint {
+    TENZZA_STR_VARIANT_AUTO = 0,
+    TENZZA_STR_VARIANT_S1_COMPRESSED = 1,
+    TENZZA_STR_VARIANT_S2_FLAT = 2,
+    TENZZA_STR_VARIANT_S3_RADIX257 = 3,
+    TENZZA_STR_VARIANT_S4_LEX_DICT_LUT = 4,
+    TENZZA_STR_VARIANT_S5_BLOOM_TOPK = 5
+} TenzzaStringVariantHint;
+
+typedef enum TenzzaStringOpKind {
+    TENZZA_STR_OP_EQ = 0,
+    TENZZA_STR_OP_NEQ = 1,
+    TENZZA_STR_OP_LT = 2,
+    TENZZA_STR_OP_LE = 3,
+    TENZZA_STR_OP_GT = 4,
+    TENZZA_STR_OP_GE = 5,
+    TENZZA_STR_OP_CONTAINS = 6,
+    TENZZA_STR_OP_PREFIX = 7,
+    TENZZA_STR_OP_SUFFIX = 8,
+    TENZZA_STR_OP_LIKE_MULTI_PERCENT = 9,
+    TENZZA_STR_OP_STRLEN_BYTES = 10,
+    TENZZA_STR_OP_LENGTH_UTF8 = 11,
+    TENZZA_STR_OP_SUBSTRING_UTF8 = 12,
+    TENZZA_STR_OP_HOST_EXTRACT = 13,
+    TENZZA_STR_OP_RADIX257_KEY = 14,
+    TENZZA_STR_OP_PREFIX64_KEY = 15,
+    TENZZA_STR_OP_HASH64 = 16,
+    TENZZA_STR_OP_BLOOM_TOPK_GROUP = 17,
+    TENZZA_STR_OP_LOWER_ASCII = 18,
+    TENZZA_STR_OP_UPPER_ASCII = 19,
+    TENZZA_STR_OP_TRIM_WS = 20,
+    TENZZA_STR_OP_LTRIM_WS = 21,
+    TENZZA_STR_OP_RTRIM_WS = 22,
+    TENZZA_STR_OP_STRPOS = 23,
+    TENZZA_STR_OP_LOWER_UTF8_BMP = 24,
+    TENZZA_STR_OP_UPPER_UTF8_BMP = 25,
+    TENZZA_STR_OP_TRIM_CHARS = 26,
+    TENZZA_STR_OP_LTRIM_CHARS = 27,
+    TENZZA_STR_OP_RTRIM_CHARS = 28,
+    TENZZA_STR_OP_LEFT_UTF8 = 29,
+    TENZZA_STR_OP_RIGHT_UTF8 = 30,
+    TENZZA_STR_OP_CONCAT = 31,
+    TENZZA_STR_OP_REPLACE = 32
+} TenzzaStringOpKind;
+
+/* Multi-% ordered LIKE pattern with optional '_' single-byte wildcard masks per segment. */
+typedef struct TenzzaLikePatternDesc {
+    const uint8_t *pattern_bytes;
+    uint32_t total_pattern_bytes;
+    uint32_t num_segments;
+    uint32_t seg_offsets[TENZZA_STRING_LIKE_MAX_SEGMENTS];
+    uint32_t seg_lengths[TENZZA_STRING_LIKE_MAX_SEGMENTS];
+    const uint8_t *wildcard_mask;
+    uint8_t anchored_start;
+    uint8_t anchored_end;
+    uint8_t negated;
+    uint8_t collation_is_non_binary; /* non-zero = fail closed */
+    uint8_t case_insensitive;        /* 1 = ASCII case-insensitive ILIKE / NOT ILIKE */
+    uint8_t _pad[3];
+} TenzzaLikePatternDesc;
+
+typedef struct TenzzaStringSliceDesc {
+    int64_t start_pos;               /* 1-indexed SQL start */
+    int64_t slice_len;               /* SUBSTRING: <0 to end; LEFT/RIGHT_UTF8: signed count n */
+    uint8_t is_utf8;                 /* 1 = UTF-8 codepoints, 0 = raw byte offsets */
+    uint8_t collation_is_non_binary; /* non-zero = fail closed */
+    uint8_t _pad[6];
+} TenzzaStringSliceDesc;
+
+#define TENZZA_CAPTURE_FLAG_STOP_SET_IN_PREFIX3 1u
+#define TENZZA_CAPTURE_FLAG_DELIM_OPTIONAL      2u
+
+typedef struct TenzzaDelimitedCaptureSpec {
+    uint8_t num_prefixes;      /* 1..4 (1..3 when STOP_SET_IN_PREFIX3 set) */
+    uint8_t prefix_lens[4];    /* each 0..32 (slot 3 = stop_set_len when flag set) */
+    uint8_t prefixes[4][32];
+    uint8_t opt_prefix_len;    /* 0..16 */
+    uint8_t opt_prefix[16];
+    uint8_t stop_char;         /* ASCII 0x01..0x7F, != '\n' */
+    uint8_t flags;             /* bitmask of TENZZA_CAPTURE_FLAG_* */
+} TenzzaDelimitedCaptureSpec;
+
+typedef struct TenzzaStringBloomTopKResult {
+    uint32_t *h_winner_row_ids;
+    uint64_t *h_winner_counts;
+    uint32_t capacity;
+    uint32_t out_count;
+    uint32_t limit_k;
+    uint32_t offset_m;
+} TenzzaStringBloomTopKResult;
+
+#define TENZZA_LD_AGG_FLAG_SUM_LEN_UTF8     1u
+#define TENZZA_LD_AGG_FLAG_SUM_LEN_BYTES    2u
+#define TENZZA_LD_AGG_FLAG_MIN_SRC          4u
+#define TENZZA_LD_AGG_FLAG_MAX_SRC          8u
+#define TENZZA_LD_AGG_FLAG_FILTER_NEQ_EMPTY 16u
+
+typedef struct TenzzaLocalDictSliceAggSpec {
+    int32_t xform_op_kind;    /* HOST_EXTRACT, SUBSTRING_UTF8, TRIM_WS, LTRIM_WS, RTRIM_WS */
+    uint32_t agg_flags;       /* bitmask of TENZZA_LD_AGG_FLAG_* */
+    uint64_t min_group_count; /* optional HAVING COUNT(*) >= min_group_count */
+    const TenzzaDelimitedCaptureSpec *capture_or_null;
+    const TenzzaStringSliceDesc *slice_or_null;
+    int32_t pred_op_kind;     /* optional extra S1 predicate (-1 = none) */
+    uint32_t _pad;
+    const TenzzaLikePatternDesc *pred_pattern_or_null;
+    uint8_t collation_is_non_binary;
+    uint8_t _pad2[7];
+} TenzzaLocalDictSliceAggSpec;
+
+typedef enum TenzzaStringReplaceMode {
+    TENZZA_REPLACE_ALL = 0,
+    TENZZA_SPLIT_PART = 1,
+    TENZZA_REPLACE_LITERAL_FIRST = 2,
+    TENZZA_REPLACE_LITERAL_GLOBAL = 3,
+    TENZZA_REPLACE_LITERAL_PREFIX = 4,
+    TENZZA_REPLACE_LITERAL_SUFFIX = 5,
+    TENZZA_REPLACE_LITERAL_WHOLE = 6
+} TenzzaStringReplaceMode;
+
+typedef enum TenzzaTextDomain {
+    TENZZA_TEXT_INT_OR_BOOL = 0,
+    TENZZA_TEXT_DECIMAL = 1,
+    TENZZA_TEXT_HUGEINT = 2,
+    TENZZA_TEXT_BIASED_UHUGEINT = 3,
+    TENZZA_TEXT_UUID = 4,
+    TENZZA_TEXT_DATE_DAYS = 5,
+    TENZZA_TEXT_TIME_US = 6,
+    TENZZA_TEXT_TIMESTAMP_S = 7,
+    TENZZA_TEXT_TIMESTAMP_MS = 8,
+    TENZZA_TEXT_TIMESTAMP_US = 9,
+    TENZZA_TEXT_TIMESTAMP_NS = 10,
+    TENZZA_TEXT_BLOB = 11
+} TenzzaTextDomain;
+
+typedef struct TenzzaTextFormat {
+    uint8_t domain;    /* TenzzaTextDomain */
+    uint8_t precision; /* DECIMAL only, 1..38 */
+    uint8_t scale;     /* DECIMAL only, 0..precision */
+    uint8_t reserved;  /* must be zero */
+} TenzzaTextFormat;
+
+#define TENZZA_RXREP_OUT_MODE_MAGIC 0x52584C454E315631ULL
+
+typedef enum TenzzaRegexpReplaceOutMode {
+    TENZZA_RXREP_OUT_VARCHAR = 0,
+    TENZZA_RXREP_OUT_LENGTH_UTF8 = 1,
+    TENZZA_RXREP_OUT_LENGTH_BYTES = 2
+} TenzzaRegexpReplaceOutMode;
+
+typedef enum TenzzaFusedStringChainKind {
+    TENZZA_STR_CHAIN_LENGTH_TRIM_WS = 1,
+    TENZZA_STR_CHAIN_STRLEN_TRIM_WS = 2,
+    TENZZA_STR_CHAIN_LENGTH_TRIM_CHARS = 3,
+    TENZZA_STR_CHAIN_STRLEN_TRIM_CHARS = 4,
+    TENZZA_STR_CHAIN_LENGTH_REPLACE = 5,
+    TENZZA_STR_CHAIN_STRLEN_REPLACE = 6,
+    TENZZA_STR_CHAIN_LENGTH_SUBSTR = 7,
+    TENZZA_STR_CHAIN_STRLEN_SUBSTR = 8,
+    TENZZA_STR_CHAIN_LENGTH_LOWER = 9,
+    TENZZA_STR_CHAIN_LENGTH_UPPER = 10,
+    TENZZA_STR_CHAIN_STRLEN_LOWER = 11,
+    TENZZA_STR_CHAIN_STRLEN_UPPER = 12,
+    TENZZA_STR_CHAIN_LOWER_TRIM_WS = 13,
+    TENZZA_STR_CHAIN_UPPER_TRIM_WS = 14,
+    TENZZA_STR_CHAIN_LOWER_TRIM_CHARS = 15,
+    TENZZA_STR_CHAIN_UPPER_TRIM_CHARS = 16,
+    TENZZA_STR_CHAIN_TRIM_CHARS_LOWER = 17,
+    TENZZA_STR_CHAIN_TRIM_CHARS_UPPER = 18,
+    TENZZA_STR_CHAIN_LEFT_TRIM_WS = 19,
+    TENZZA_STR_CHAIN_LEFT_TRIM_CHARS = 20,
+    TENZZA_STR_CHAIN_LOWER_LIKE = 21,
+    TENZZA_STR_CHAIN_UPPER_LIKE = 22,
+    TENZZA_STR_CHAIN_SLICE_LOWER = 23,
+    TENZZA_STR_CHAIN_SLICE_UPPER = 24,
+    TENZZA_STR_CHAIN_SLICE_TRIM_WS = 25,
+    TENZZA_STR_CHAIN_SLICE_TRIM_CHARS = 26,
+    TENZZA_STR_CHAIN_SLICE_SUBSTR = 27,
+    TENZZA_STR_CHAIN_SLICE_REPLACE = 28,
+    TENZZA_STR_CHAIN_SLICE_SPLIT_PART = 29,
+    TENZZA_STR_CHAIN_LENGTH_LOWER_TRIM_WS = 30,
+    TENZZA_STR_CHAIN_LENGTH_UPPER_TRIM_WS = 31,
+    TENZZA_STR_CHAIN_STRLEN_LOWER_TRIM_WS = 32,
+    TENZZA_STR_CHAIN_STRLEN_UPPER_TRIM_WS = 33,
+    TENZZA_STR_CHAIN_LENGTH_LOWER_TRIM_CHARS = 34,
+    TENZZA_STR_CHAIN_LENGTH_UPPER_TRIM_CHARS = 35,
+    TENZZA_STR_CHAIN_STRLEN_LOWER_TRIM_CHARS = 36,
+    TENZZA_STR_CHAIN_STRLEN_UPPER_TRIM_CHARS = 37,
+    TENZZA_STR_CHAIN_LENGTH_TRIM_WS_LOWER = 38,
+    TENZZA_STR_CHAIN_LENGTH_TRIM_WS_UPPER = 39,
+    TENZZA_STR_CHAIN_STRLEN_TRIM_WS_LOWER = 40,
+    TENZZA_STR_CHAIN_STRLEN_TRIM_WS_UPPER = 41,
+    TENZZA_STR_CHAIN_LENGTH_TRIM_CHARS_LOWER = 42,
+    TENZZA_STR_CHAIN_LENGTH_TRIM_CHARS_UPPER = 43,
+    TENZZA_STR_CHAIN_STRLEN_TRIM_CHARS_LOWER = 44,
+    TENZZA_STR_CHAIN_STRLEN_TRIM_CHARS_UPPER = 45
+} TenzzaFusedStringChainKind;
+
+typedef struct TenzzaFusedStringChainDesc {
+    int32_t chain_kind;              /* TenzzaFusedStringChainKind */
+    uint32_t trim_side_flags;        /* bit 0: trim_left, bit 1: trim_right */
+    const uint8_t *arg0_bytes;
+    uint32_t arg0_len;
+    uint32_t _pad0;
+    const uint8_t *arg1_bytes;
+    uint32_t arg1_len;
+    uint8_t slice_mode;              /* 0=SUBSTR, 1=LEFT, 2=RIGHT */
+    uint8_t negated;
+    uint8_t collation_is_non_binary;
+    uint8_t _pad1;
+    int64_t start_pos;
+    int64_t slice_len;
+    uint64_t slice_row_offset;
+    uint64_t slice_row_count;
+} TenzzaFusedStringChainDesc;
+
+typedef struct TenzzaStringOpDesc {
+    int32_t op_kind; /* TenzzaStringOpKind: TENZZA_STR_OP_EQ .. LIKE_MULTI_PERCENT */
+    uint32_t _pad;
+    const TenzzaLikePatternDesc *pattern;
+} TenzzaStringOpDesc;
+
+/* Returns TENZZA_STRING_ABI_VERSION (1). */
+uint32_t tenzza_string_abi_version(void);
+
+/* S1: Compressed LocalDict / FSST / flat evaluation. */
+int32_t tenzza_string_eval_compressed(const TenzzaColumnView *str_col,
+                                      int32_t op_kind,
+                                      const TenzzaLikePatternDesc *pattern_or_null,
+                                      const TenzzaStringSliceDesc *slice_or_null,
+                                      TenzzaColumnView *dst_out,
+                                      int32_t device_id);
+
+int32_t tenzza_string_eval_compressed_capture(const TenzzaColumnView *str_col,
+                                              int32_t op_kind,
+                                              const TenzzaLikePatternDesc *pattern_or_null,
+                                              const TenzzaStringSliceDesc *slice_or_null,
+                                              const TenzzaDelimitedCaptureSpec *capture_spec,
+                                              TenzzaColumnView *dst_out,
+                                              int32_t device_id);
+
+/* S2: Contiguous flat byte-stream ops. */
+int32_t tenzza_string_eval_flat(const TenzzaColumnView *str_col,
+                                int32_t op_kind,
+                                const TenzzaLikePatternDesc *pattern_or_null,
+                                const TenzzaStringSliceDesc *slice_or_null,
+                                TenzzaColumnView *dst_out,
+                                int32_t device_id);
+
+int32_t tenzza_string_eval_flat_capture(const TenzzaColumnView *str_col,
+                                        int32_t op_kind,
+                                        const TenzzaLikePatternDesc *pattern_or_null,
+                                        const TenzzaStringSliceDesc *slice_or_null,
+                                        const TenzzaDelimitedCaptureSpec *capture_spec,
+                                        TenzzaColumnView *dst_out,
+                                        int32_t device_id);
+
+/* S3: Base-257 7-byte exact radix key & 8-byte big-endian Prefix64 sentinel + exact tie compare. */
+int32_t tenzza_string_radix257_keys(const TenzzaColumnView *str_col,
+                                    uint8_t collation_is_non_binary,
+                                    uint64_t *d_radix257_out,
+                                    uint64_t *d_prefix64_out_or_null,
+                                    uint8_t *h_all_exact_7byte_out,
+                                    int32_t device_id);
+
+int32_t tenzza_string_radix257_compare(const TenzzaColumnView *str_col,
+                                       const uint32_t *d_row_ids_a,
+                                       const uint32_t *d_row_ids_b,
+                                       uint64_t pair_count,
+                                       uint8_t collation_is_non_binary,
+                                       int8_t *d_cmp_out,
+                                       int32_t device_id);
+
+/* S4: Exact-lex dictionary codes + LUT evaluation. */
+int32_t tenzza_string_lex_dict_eval(const uint32_t *d_row_codes,
+                                    uint64_t row_count,
+                                    const TenzzaColumnView *dict_strings,
+                                    int32_t op_kind,
+                                    const TenzzaLikePatternDesc *pattern_or_null,
+                                    const TenzzaStringSliceDesc *slice_or_null,
+                                    TenzzaColumnView *dst_out,
+                                    int32_t device_id);
+
+int32_t tenzza_string_lex_dict_eval_capture(const uint32_t *d_row_codes,
+                                            uint64_t row_count,
+                                            const TenzzaColumnView *dict_strings,
+                                            int32_t op_kind,
+                                            const TenzzaLikePatternDesc *pattern_or_null,
+                                            const TenzzaStringSliceDesc *slice_or_null,
+                                            const TenzzaDelimitedCaptureSpec *capture_spec,
+                                            TenzzaColumnView *dst_out,
+                                            int32_t device_id);
+
+/* S5: 2-level L2 Blocked Bloom Top-K + exact hash verification + late LIMIT+OFFSET RowID emit. */
+int32_t tenzza_string_bloom_topk(const TenzzaColumnView *str_col,
+                                 const uint64_t *d_filter_bitmask_or_null,
+                                 uint8_t collation_is_non_binary,
+                                 TenzzaStringBloomTopKResult *result_inout,
+                                 int32_t device_id);
+
+/* S1 fast weighted COUNT(*) over an all-LOCAL_DICT VARCHAR_NATIVE_REF column. */
+int32_t tenzza_string_local_dict_count_pred(const TenzzaColumnView *str_col,
+                                            int32_t op_kind,
+                                            const TenzzaLikePatternDesc *pattern_or_null,
+                                            uint64_t *h_count_out,
+                                            int32_t device_id);
+
+/* Single-pass zero-copy weighted grouped agg over all-LOCAL_DICT slice transform. */
+int32_t tenzza_string_local_dict_slice_group_agg(const TenzzaColumnView *str_col,
+                                                 const TenzzaLocalDictSliceAggSpec *spec,
+                                                 uint64_t *h_out_num_groups,
+                                                 TenzzaColumnView *out_key_col,
+                                                 uint64_t **d_out_counts_u64,
+                                                 uint64_t **d_out_sum_len_u64_or_null,
+                                                 TenzzaColumnView *out_min_col_or_null,
+                                                 TenzzaColumnView *out_max_col_or_null,
+                                                 int32_t device_id);
+
+/* Extended GPU String Operators (caller frees output buffers via tenzza_device_free). */
+int32_t tenzza_string_concat(const TenzzaColumnView *inputs,
+                             uint32_t num_inputs,
+                             uint8_t mode,
+                             const char *h_sep_or_null,
+                             uint32_t sep_len,
+                             uint8_t sep_is_null,
+                             TenzzaColumnView *dst_out,
+                             int32_t device_id);
+
+int32_t tenzza_string_replace_split(const TenzzaColumnView *src_col,
+                                    uint8_t op_mode,
+                                    const char *h_arg1,
+                                    uint32_t arg1_len,
+                                    const char *h_arg2_or_null,
+                                    uint32_t arg2_len,
+                                    int64_t split_part_index,
+                                    TenzzaColumnView *dst_out,
+                                    int32_t device_id);
+
+int32_t tenzza_string_regexp(const TenzzaColumnView *src_col,
+                             uint8_t op_mode,
+                             const char *h_pattern,
+                             uint32_t pattern_len,
+                             const char *h_options_or_null,
+                             uint32_t options_len,
+                             int32_t group_idx,
+                             TenzzaColumnView *dst_out,
+                             int32_t device_id);
+
+int32_t tenzza_string_case_when(const TenzzaColumnView *conds,
+                                const TenzzaColumnView *thens,
+                                uint32_t num_branches,
+                                const TenzzaColumnView *else_col_or_null,
+                                uint64_t row_count,
+                                TenzzaColumnView *dst_out,
+                                int32_t device_id);
+
+int32_t tenzza_string_cast_int_to_varchar(const TenzzaColumnView *src_col,
+                                          TenzzaColumnView *dst_out,
+                                          int32_t device_id);
+
+int32_t tenzza_string_cast_typed_to_varchar(const TenzzaColumnView *src_col,
+                                            const TenzzaTextFormat *format,
+                                            TenzzaColumnView *dst_out,
+                                            int32_t device_id);
+
+int32_t tenzza_string_regexp_replace(const TenzzaColumnView *src_col,
+                                     const char *h_pattern,
+                                     uint32_t pattern_len,
+                                     const char *h_rewrite,
+                                     uint32_t rewrite_len,
+                                     const char *h_options_or_null,
+                                     uint32_t options_len,
+                                     uint64_t slice_row_offset,
+                                     uint64_t slice_row_count,
+                                     TenzzaColumnView *dst_out,
+                                     int32_t device_id);
+
+int32_t tenzza_string_fused_chain(const TenzzaColumnView *src_col,
+                                  const TenzzaFusedStringChainDesc *desc,
+                                  TenzzaColumnView *dst_out,
+                                  int32_t device_id);
+
+int32_t tenzza_string_eval_pred_bitmask(const TenzzaColumnView *str_col,
+                                        const TenzzaStringOpDesc *ops,
+                                        uint32_t num_ops,
+                                        const uint64_t *d_in_mask_or_null,
+                                        uint64_t *d_out_mask,
+                                        uint8_t intersect,
+                                        int32_t device_id);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* TENZZA_STRING_API_H */

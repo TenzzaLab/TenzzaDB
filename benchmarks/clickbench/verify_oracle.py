@@ -3,8 +3,8 @@
 
 Used across:
 - ClickBench official 43Q verification (RTX 4090 & Colab A100),
-- Random schema/SQL differential fuzzing (test/test_random_sql_fuzz.py),
-- ClickBench suite unit tests (test/test_clickbench_suite.py).
+- Random schema/SQL differential fuzzing (tests/test_random_sql_fuzz.py),
+- ClickBench suite unit tests (tests/test_clickbench_suite.py).
 
 Verification stages:
   Stage 1: Exact ordered row-by-row match (NULL != "", bool != int, exact
@@ -919,7 +919,7 @@ def validate_clickbench_43q_json(
 
     When clickbench_base is supplied (path to ClickHouse/ClickBench containing
     validate-results.py), stages ONLY template.json + the 43Q JSON into a clean
-    temp <tmp>/tqex/results/<YYYYMMDD>/ tree and runs upstream validate-results.py
+    temp <tmp>/tenzzadb/results/<YYYYMMDD>/ tree and runs upstream validate-results.py
     with --base <clickbench_base>.
     """
     errors: list[str] = []
@@ -1007,9 +1007,9 @@ def validate_clickbench_43q_json(
             return False, [f"upstream validate-results.py not found at {validator}"]
         parent_name = res_file.parent.name
         date_dir = parent_name if DATE_DIR_RE.match(parent_name) else str(data["date"]).replace("-", "")
-        with tempfile.TemporaryDirectory(prefix="tqex_cb_validate_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="tenzza_cb_validate_") as tmp:
             stage_root = pathlib.Path(tmp)
-            sys_dir = stage_root / "tqex"
+            sys_dir = stage_root / "tenzzadb"
             res_dir = sys_dir / "results" / date_dir
             res_dir.mkdir(parents=True, exist_ok=True)
             shutil.copy2(tpl_file, sys_dir / "template.json")

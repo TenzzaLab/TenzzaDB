@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""TileLang AOT codegen synchronization guard for TQEX.
+"""TileLang AOT codegen synchronization guard for TenzzaDB.
 
 Two modes:
 1. Default / CPU CI mode (ZERO ``tilelang`` import at module load or runtime):
-   - AST-parses ``ALL_KERNELS`` in ``native/tilelang/tcr_fused_ops.py``.
+   - AST-parses ``ALL_KERNELS`` in ``engine/tilelang/fused_ops.py``.
    - Validates exact 1-to-1 kernel name parity, ``kSmem_<name>`` value parity,
      parameter signature parity, cross-backend signature parity, and
      auto-generated header banners across:
-       * ``native/src/tqex_tl_tcr_generated.hpp``
-       * ``native/src/tqex_tl_tcr_generated_cuda.cu``
-       * ``native/src/tqex_tl_tcr_generated_hip.hip``
+       * ``engine/tilelang/generated_kernels.hpp``
+       * ``engine/tilelang/generated_kernels.cu``
+       * ``engine/tilelang/generated_kernels.hip``
 2. ``--verify-codegen`` mode:
    - Requires ``tilelang`` (exits with code 2 and a clear stderr message if
      unavailable; never skips silently).
-   - Runs ``native/tilelang/generate_kernels.py`` in an isolated temporary
+   - Runs ``engine/tilelang/generate_kernels.py`` in an isolated temporary
      directory and asserts byte-exact equality against all three committed
      generated files.
 """
@@ -32,11 +32,12 @@ import sys
 import tempfile
 from typing import Sequence
 
-OPS_REL = "native/tilelang/tcr_fused_ops.py"
-GEN_REL = "native/tilelang/generate_kernels.py"
-HPP_REL = "native/src/tqex_tl_tcr_generated.hpp"
-CU_REL = "native/src/tqex_tl_tcr_generated_cuda.cu"
-HIP_REL = "native/src/tqex_tl_tcr_generated_hip.hip"
+OPS_REL = "engine/tilelang/fused_ops.py"
+GEN_REL = "engine/tilelang/generate_kernels.py"
+HPP_REL = "engine/tilelang/generated_kernels.hpp"
+CU_REL = "engine/tilelang/generated_kernels.cu"
+HIP_REL = "engine/tilelang/generated_kernels.hip"
+RT_REL = "engine/tilelang/tl_runtime.hpp"
 
 _KSMEM_RE = re.compile(
     r"^\s*constexpr\s+size_t\s+kSmem_([A-Za-z0-9_]+)\s*=\s*(\d+)\s*;\s*$",
@@ -56,7 +57,7 @@ _DEF_RE = re.compile(
 )
 
 _HPP_BACKEND_BLOCK_RE = re.compile(
-    r"^\s*#ifdef\s+TQEX_GPU_BACKEND_ROCM\b(?P<hip>.*?)^\s*#else\b(?P<cuda>.*?)^\s*#endif\b",
+    r"^\s*#ifdef\s+TENZZA_GPU_BACKEND_ROCM\b(?P<hip>.*?)^\s*#else\b(?P<cuda>.*?)^\s*#endif\b",
     re.MULTILINE | re.DOTALL,
 )
 
@@ -77,7 +78,7 @@ def strip_const_qualifiers(normalized_params: str) -> str:
 
 
 def parse_all_kernels_ast(ops_path: Path) -> tuple[dict[str, int], list[str]]:
-    """AST-parse ``ALL_KERNELS`` from ``tcr_fused_ops.py`` without importing it."""
+    """AST-parse ``ALL_KERNELS`` from ``fused_ops.py`` without importing it."""
     errors: list[str] = []
     source = ops_path.read_text(encoding="utf-8")
     try:
@@ -250,14 +251,14 @@ def check_structural_sync(root: Path) -> tuple[int, list[str]]:
                 f"ALL_KERNELS smem_bytes {all_kernels[op_name]}"
             )
 
-    # 3. #ifdef TQEX_GPU_BACKEND_ROCM / #else declarations in .hpp.
+    # 3. #ifdef TENZZA_GPU_BACKEND_ROCM / #else declarations in .hpp.
     expected_symbols = {f"{name}_kernel" for name in all_kernels}
     backend_match = _HPP_BACKEND_BLOCK_RE.search(hpp_text)
     hpp_hip_decls: dict[str, str] = {}
     hpp_cuda_decls: dict[str, str] = {}
     if not backend_match:
         errors.append(
-            f"{HPP_REL}: missing '#ifdef TQEX_GPU_BACKEND_ROCM ... #else ... #endif' declaration block"
+            f"{HPP_REL}: missing '#ifdef TENZZA_GPU_BACKEND_ROCM ... #else ... #endif' declaration block"
         )
     else:
         hpp_hip_decls, hip_decl_errs = _extract_signatures(
@@ -269,11 +270,10 @@ def check_structural_sync(root: Path) -> tuple[int, list[str]]:
         errors.extend(hip_decl_errs)
         errors.extend(cuda_decl_errs)
 
-        # Ensure no stray __global__ declarations exist outside the backend block.
         outside = hpp_text[: backend_match.start()] + hpp_text[backend_match.end() :]
         for stray in _DECL_RE.finditer(outside):
             errors.append(
-                f"{HPP_REL}: stray declaration '{stray.group(1)}' outside TQEX_GPU_BACKEND_ROCM guard"
+                f"{HPP_REL}: stray declaration '{stray.group(1)}' outside TENZZA_GPU_BACKEND_ROCM guard"
             )
 
         errors.extend(
@@ -296,7 +296,6 @@ def check_structural_sync(root: Path) -> tuple[int, list[str]]:
     errors.extend(_check_name_set_parity(expected_symbols, set(cu_defs), f"{CU_REL} (__global__ defs)"))
     errors.extend(_check_name_set_parity(expected_symbols, set(hip_defs), f"{HIP_REL} (__global__ defs)"))
 
-    # Forward declarations inside .cu (if present) must also match .cu definitions.
     cu_fwd_decls, cu_fwd_errs = _extract_signatures(CU_REL, cu_text, _DECL_RE, "forward declaration")
     errors.extend(cu_fwd_errs)
     for kname, fwd_sig in sorted(cu_fwd_decls.items()):
@@ -337,11 +336,7 @@ def check_structural_sync(root: Path) -> tuple[int, list[str]]:
 
 
 def verify_live_codegen(root: Path) -> tuple[int, list[str]]:
-    """Lower all TileLang kernels into a temp directory and assert byte-exact match.
-
-    Returns ``(exit_code, messages)`` where ``exit_code == 2`` when ``tilelang``
-    is unavailable.
-    """
+    """Lower all TileLang kernels into a temp directory and assert byte-exact match."""
     try:
         import tilelang  # noqa: F401
         from tilelang.engine import lower  # noqa: F401
@@ -358,18 +353,19 @@ def verify_live_codegen(root: Path) -> tuple[int, list[str]]:
     if not gen_src.is_file():
         return 1, [f"{GEN_REL}: generator script does not exist"]
 
-    tl_dir = root / "native" / "tilelang"
-    with tempfile.TemporaryDirectory(prefix="tqex_tl_verify_") as tmp:
+    tl_dir = root / "engine" / "tilelang"
+    with tempfile.TemporaryDirectory(prefix="tenzza_tl_verify_") as tmp:
         tmp_root = Path(tmp)
-        tmp_tl = tmp_root / "native" / "tilelang"
-        tmp_src = tmp_root / "native" / "src"
+        tmp_tl = tmp_root / "engine" / "tilelang"
         tmp_tl.mkdir(parents=True)
-        tmp_src.mkdir(parents=True)
 
         for py_file in sorted(tl_dir.glob("*.py")):
             if py_file.name.startswith("test_"):
                 continue
             shutil.copy2(py_file, tmp_tl / py_file.name)
+        rt_src = root / RT_REL
+        if rt_src.is_file():
+            shutil.copy2(rt_src, tmp_tl / rt_src.name)
 
         proc = subprocess.run(
             [sys.executable, str(tmp_tl / "generate_kernels.py")],
@@ -439,7 +435,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     if args.verify_codegen:
-        # Check tilelang availability upfront so missing tilelang always exits 2.
         try:
             import tilelang  # noqa: F401
             from tilelang.engine import lower  # noqa: F401

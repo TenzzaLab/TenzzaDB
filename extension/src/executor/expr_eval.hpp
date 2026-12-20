@@ -1,0 +1,109 @@
+// SPDX-License-Identifier: Apache-2.0
+// Native GPU expression evaluator (E1..E4 + S1..S5) and shared internal
+// runtime state / operator dispatch declarations for FragmentExecutor.
+// Strict -std=c++11.
+#pragma once
+
+#include "planner/expr_program_lowerer.hpp"
+#include "abi/column_bridge.hpp"
+#include "executor/fragment_executor.hpp"
+
+#include "duckdb/common/types.hpp"
+#include "duckdb/common/unique_ptr.hpp"
+#include "duckdb/common/vector.hpp"
+#include "duckdb/execution/execution_context.hpp"
+#include "duckdb/planner/expression.hpp"
+
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace duckdb {
+namespace tenzza {
+
+// Shared per-execution runtime context passed across modular operator executors.
+struct ExecRuntimeState {
+    ExecutionContext &exec_ctx;
+    int32_t device_id;
+    std::string forced_variant;
+    ExecutionStats &stats;
+    TenzzaClientContextState *hook_state;
+    std::vector<const DeviceTable *> delim_stack;
+    std::unordered_map<idx_t, DeviceTable> cte_tables;
+
+    ExecRuntimeState(ExecutionContext &ctx, int32_t dev_id, const std::string &forced,
+                        ExecutionStats &st, TenzzaClientContextState *hs)
+        : exec_ctx(ctx),
+          device_id(dev_id),
+          forced_variant(forced),
+          stats(st),
+          hook_state(hs) {}
+
+    void RecordVariant(const std::string &variant_id, const std::string &operator_family);
+    void RecordKernelLaunch(uint64_t count = 1ULL);
+};
+
+// Mandatory fail-closed non-binary VARCHAR collation guards.
+void CheckNonBinaryCollationInTypeOrThrow(const LogicalType &type);
+void CheckNonBinaryCollationOrThrow(const Expression &expr);
+
+// Returns true iff `expr` contains a DuckDB scalar `error(...)` call anywhere in its subtree.
+bool ExprContainsErrorFunction(const Expression &expr);
+
+// Evaluates a single DuckDB bound expression on a GPU DeviceTable, returning a GPU column.
+DeviceColumn EvaluateExprOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                  const Expression &expr,
+                                  ExprLoweringSite site = ExprLoweringSite::PROJECTION);
+
+// Evaluates a conjunction of predicates (empty list -> all-true BOOL column) on GPU.
+DeviceColumn EvaluateConjunctionOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                         const vector<unique_ptr<Expression>> &predicates,
+                                         ExprLoweringSite site = ExprLoweringSite::WHERE_FILTER);
+
+// Casts a GPU column to `target_type` (including exact DECIMAL scale rescaling on GPU).
+DeviceColumn CastColumnOnGpu(ExecRuntimeState &state, const DeviceColumn &src,
+                                const LogicalType &target_type);
+
+// Divides a GPU F64 column by 10.0^scale (used for DECIMAL AVG/SUM_F64 outputs).
+DeviceColumn ScaleDecimalF64OnGpu(ExecRuntimeState &state, const DeviceColumn &src_f64,
+                                     uint8_t scale);
+
+// Executes a pre-built TenzzaExprProgramDesc on GPU via E3 (VM) or E4 (Microtile).
+DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
+                                        const TenzzaExprProgramDesc &prog,
+                                        const std::vector<const DeviceColumn *> &inputs,
+                                        const LogicalType &out_logical_type,
+                                        TenzzaExprVariantHint hint = TENZZA_EXPR_VARIANT_AUTO);
+
+// Attempts to lower a join residual predicate into an inline TenzzaExprProgramDesc over
+// combined inputs [0..B-1] = build_table, [B..B+P-1] = probe_table.
+bool TryLowerJoinResidualProgram(const Expression &predicate, const DeviceTable &build_table,
+                                 const DeviceTable &probe_table,
+                                 TenzzaExprProgramDesc &prog_out);
+
+// Recursive tree entrypoint (implemented in fragment_executor.cpp).
+DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node);
+
+// Core unary/scan/agg/sort operators (implemented in ops_agg.cpp).
+DeviceTable ExecuteScanNode(ExecRuntimeState &state, const ExecNode &node);
+DeviceTable ExecuteFilterNode(ExecRuntimeState &state, const ExecNode &node);
+DeviceTable ExecuteProjectionNode(ExecRuntimeState &state, const ExecNode &node);
+DeviceTable ExecuteAggregateNode(ExecRuntimeState &state, const ExecNode &node);
+DeviceTable ExecuteSortOrTopNNode(ExecRuntimeState &state, const ExecNode &node);
+DeviceTable ExecuteLimitNode(ExecRuntimeState &state, const ExecNode &node);
+DeviceTable ExecuteDistinctNode(ExecRuntimeState &state, const ExecNode &node);
+DeviceTable DeduplicateTableOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                     const std::vector<idx_t> &key_col_indices);
+
+// Join, correlated delim, CTE, window, and set-op operators (implemented in ops_join_sort.cpp).
+DeviceTable ExecuteJoinNode(ExecRuntimeState &state, const ExecNode &node);
+DeviceTable ExecuteDelimJoinNode(ExecRuntimeState &state, const ExecNode &node);
+DeviceTable ExecuteDelimGetNode(ExecRuntimeState &state, const ExecNode &node);
+DeviceTable ExecuteMaterializedCteNode(ExecRuntimeState &state, const ExecNode &node);
+DeviceTable ExecuteCteRefNode(ExecRuntimeState &state, const ExecNode &node);
+DeviceTable ExecuteWindowNode(ExecRuntimeState &state, const ExecNode &node);
+DeviceTable ExecuteSetOpNode(ExecRuntimeState &state, const ExecNode &node);
+
+} // namespace tenzza
+} // namespace duckdb
