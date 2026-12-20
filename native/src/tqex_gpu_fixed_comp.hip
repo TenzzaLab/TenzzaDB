@@ -835,6 +835,8 @@ static std::shared_ptr<GpuFixedCompCol> BuildFixedCompCol(
     bool any_seg_has_null = (has_null_i != 0);
     bool any_nonnull_seg = false;
     bool all_nonnull_have_minmax = true;
+    bool all_bp_supported = true;
+    bool any_delta_for = false;
     int64_t gmin = std::numeric_limits<int64_t>::max();
     int64_t gmax = std::numeric_limits<int64_t>::min();
 
@@ -920,6 +922,27 @@ static std::shared_ptr<GpuFixedCompCol> BuildFixedCompCol(
             d.aux_off = in.aux_off;
             d.entry_count = groups;
             payload_cursor += Align256(static_cast<size_t>(in.payload_bytes));
+            const auto *bp_base = static_cast<const uint8_t *>(in.payload_ptr);
+            for (uint32_t g = 0u; g < groups; ++g) {
+                const uint32_t need_off = (g + 1u) * 4u;
+                if (d.aux_off < need_off || d.aux_off > d.payload_bytes) {
+                    all_bp_supported = false;
+                    break;
+                }
+                const uint8_t *mp = bp_base + (d.aux_off - need_off);
+                const uint32_t enc = static_cast<uint32_t>(mp[0]) |
+                                     (static_cast<uint32_t>(mp[1]) << 8u) |
+                                     (static_cast<uint32_t>(mp[2]) << 16u) |
+                                     (static_cast<uint32_t>(mp[3]) << 24u);
+                const uint8_t mode = static_cast<uint8_t>(enc >> 24u);
+                if (mode == TQEX_BP_DELTA_FOR) {
+                    any_delta_for = true;
+                }
+                if (mode != TQEX_BP_CONSTANT && mode != TQEX_BP_CONSTANT_DELTA &&
+                    mode != TQEX_BP_FOR) {
+                    all_bp_supported = false;
+                }
+            }
         } else if (d.encoding == TQEX_FIXED_SEG_UNCOMPRESSED) {
             if (!in.payload_ptr ||
                 static_cast<uint64_t>(d.row_count) * static_cast<uint64_t>(w) >
@@ -987,6 +1010,9 @@ static std::shared_ptr<GpuFixedCompCol> BuildFixedCompCol(
     }
     col->rle_row_fraction =
         static_cast<float>(static_cast<double>(rle_nonnull_rows) / static_cast<double>(total_rows));
+    col->bp_supported_checked = true;
+    col->bp_supported = all_bp_supported;
+    col->has_delta_for = any_delta_for;
 
     const size_t alloc_payload = std::max<size_t>(256u, static_cast<size_t>(payload_cursor));
     const size_t alloc_valid = (valid_cursor > 0ULL) ? Align256(static_cast<size_t>(valid_cursor)) : 0u;
@@ -1410,6 +1436,9 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColImpl(
     col->has_null = any_seg_has_null;
     col->rle_row_fraction =
         static_cast<float>(static_cast<double>(rle_nonnull_rows) / static_cast<double>(total_rows));
+    col->bp_supported_checked = true;
+    col->bp_supported = true;
+    col->has_delta_for = false;
 
     const size_t alloc_payload = std::max<size_t>(
         256u, Align256(static_cast<size_t>(slot_row_off) * static_cast<size_t>(src_width)));
@@ -5944,6 +5973,9 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
     col->has_null = any_seg_has_null;
     col->rle_row_fraction =
         static_cast<float>(static_cast<double>(rle_nonnull_rows) / static_cast<double>(total_rows));
+    col->bp_supported_checked = true;
+    col->bp_supported = true;
+    col->has_delta_for = false;
 
     const size_t flat_payload_bytes =
         (slot_row_off > 0ULL)
@@ -7815,6 +7847,9 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const ColKey &key,
             promoted_comp->min_val = flat->min_val;
             promoted_comp->max_val = flat->max_val;
             promoted_comp->rle_row_fraction = 0.0f;
+            promoted_comp->bp_supported_checked = true;
+            promoted_comp->bp_supported = true;
+            promoted_comp->has_delta_for = false;
             promoted_comp->num_segs = fc.num_segs;
             promoted_comp->h_segs = fc.h_segs;
             promoted_comp->h_seg_min = fc.h_seg_min;

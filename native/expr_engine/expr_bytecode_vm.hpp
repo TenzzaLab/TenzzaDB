@@ -365,6 +365,53 @@ TQEX_SEM_HD inline void EvalArith64(uint8_t opcode, uint8_t dt, uint8_t src0_dt,
         EvalIntDivMod64(opcode, dt, a, b, out, out_valid, overflow);
         return;
     }
+    if (opcode == TQEX_EOP_DECIMAL_DIV) {
+        const int64_t sa = static_cast<int64_t>(a), sb = static_cast<int64_t>(b);
+        if (sb == 0LL) { out = 0ULL; out_valid = false; return; }
+        const bool neg = (sa < 0LL) != (sb < 0LL);
+        const uint64_t ua = (sa < 0LL) ? (0ULL - static_cast<uint64_t>(sa)) : static_cast<uint64_t>(sa);
+        const uint64_t ub = (sb < 0LL) ? (0ULL - static_cast<uint64_t>(sb)) : static_cast<uint64_t>(sb);
+        tqex_semantics::SignedI128 num{ua, 0LL};
+        tqex_semantics::SignedI128 den{ub, 0LL};
+        if (imm_i64 > 0LL) {
+            if (imm_i64 > 38LL) {
+                if (ua != 0ULL) { overflow = true; out = 0ULL; out_valid = false; return; }
+                out = 0ULL; return;
+            }
+            uint64_t p_lo = 0ULL, p_hi = 0ULL;
+            tqex_semantics::Pow10U128(static_cast<uint32_t>(imm_i64), p_lo, p_hi);
+            tqex_semantics::SignedI128 scaled{0ULL, 0LL};
+            if (!tqex_semantics::CheckedMulI128(num, tqex_semantics::SignedI128{p_lo, static_cast<int64_t>(p_hi)}, scaled)) {
+                overflow = true; out = 0ULL; out_valid = false; return;
+            }
+            num = scaled;
+        } else if (imm_i64 < 0LL) {
+            const int64_t drop = -imm_i64;
+            if (drop > 38LL) { out = 0ULL; return; }
+            uint64_t p_lo = 0ULL, p_hi = 0ULL;
+            tqex_semantics::Pow10U128(static_cast<uint32_t>(drop), p_lo, p_hi);
+            tqex_semantics::SignedI128 scaled{0ULL, 0LL};
+            if (!tqex_semantics::CheckedMulI128(den, tqex_semantics::SignedI128{p_lo, static_cast<int64_t>(p_hi)}, scaled)) {
+                out = 0ULL; return;
+            }
+            den = scaled;
+        }
+        uint64_t q_lo = 0ULL, q_hi = 0ULL, r_lo = 0ULL, r_hi = 0ULL;
+        tqex_semantics::DivModU128(num.lo, static_cast<uint64_t>(num.hi), den.lo,
+                                   static_cast<uint64_t>(den.hi), q_lo, q_hi, r_lo, r_hi);
+        if (q_hi != 0ULL || q_lo > static_cast<uint64_t>(INT64_MAX)) {
+            overflow = true; out = 0ULL; out_valid = false; return;
+        }
+        const int64_t res = neg ? -static_cast<int64_t>(q_lo) : static_cast<int64_t>(q_lo);
+        const uint32_t w = (aux_u8 != 0u && aux_u8 <= 18u) ? static_cast<uint32_t>(aux_u8)
+                                                           : ((dt == TQEX_TCR_I32) ? 9u : 18u);
+        if (!Decimal64FitsWidth(res, w) ||
+            (dt == TQEX_TCR_I32 && (res < INT32_MIN || res > INT32_MAX))) {
+            overflow = true; out = 0ULL; out_valid = false; return;
+        }
+        out = static_cast<uint64_t>(res);
+        return;
+    }
     if (opcode == TQEX_EOP_DECIMAL_ADD || opcode == TQEX_EOP_DECIMAL_SUBTRACT ||
         opcode == TQEX_EOP_DECIMAL_MULTIPLY) {
         int64_t res = 0LL;
@@ -1531,6 +1578,7 @@ inline int32_t ValidateAndAnalyzeProgram(const TqexExprProgramDesc *prog,
         case TQEX_EOP_DECIMAL_ADD:
         case TQEX_EOP_DECIMAL_SUBTRACT:
         case TQEX_EOP_DECIMAL_MULTIPLY:
+        case TQEX_EOP_DECIMAL_DIV:
             if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg) ||
                 reg_dtype[ins.src0_reg] != ins.result_type || reg_dtype[ins.src1_reg] != ins.result_type) {
                 return TQEX_EXPR_ERR_INVALID_ARG;
@@ -1547,7 +1595,8 @@ inline int32_t ValidateAndAnalyzeProgram(const TqexExprProgramDesc *prog,
             break;
         case TQEX_EOP_DECIMAL128_ADD:
         case TQEX_EOP_DECIMAL128_SUB:
-        case TQEX_EOP_DECIMAL128_MUL: {
+        case TQEX_EOP_DECIMAL128_MUL:
+        case TQEX_EOP_DECIMAL128_DIV: {
             meta.uses_int128 = 1u;
             if (!allow_int128) return TQEX_EXPR_ERR_UNSUPPORTED;
             if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg) ||

@@ -1065,7 +1065,8 @@ __global__ void DistinctDirectLowGHashKernel(GaggAggDesc ad, const uint64_t *glo
                 is_flex_dict = true;
                 val_hash = SplitMix64(static_cast<uint64_t>(dict_code_r));
             } else if (fc.kind == 1) {
-                const uint64_t r64 = static_cast<uint64_t>(r);
+                uint64_t r64 = static_cast<uint64_t>(r);
+                if (!RemapFlexStrRow(fc, r64)) continue;
                 if (vn_seg_idx == 0xFFFFFFFFu || r64 < vn_row_start || r64 >= vn_row_end) {
                     uint32_t r_in_seg_tmp = 0u;
                     const uint32_t sidx =
@@ -1671,6 +1672,7 @@ __device__ inline void InitSharedVNativeSegPod(const GaggKeySet *d_keys,
             const GaggDeviceCol &col = d_keys->cols[k];
             if (col.is_flex_varchar != 0u) {
                 if (vn_idx != 0xFFu || col.d_flex == nullptr || col.d_flex->flex.kind != 1 ||
+                    col.d_flex->flex.d_row_ids != nullptr ||
                     col.d_flex->d_ephemeral_dict_h64 == nullptr) {
                     ok = false;
                     break;
@@ -6554,7 +6556,54 @@ int32_t TryComputeDistinctDirectFixed64InlineKey(
         }
         std::memcpy(&grow, h_meta, sizeof(uint32_t));
         if (grow == 0u) return TQEX_GAGG_OK;
-        if (is_last_try) break;
+        if (is_last_try) {
+            for (uint32_t num_parts : {2u, 4u}) {
+                if (HipFail(hipMemsetAsync(d_distinct_counts_out, 0,
+                                           static_cast<size_t>(num_groups) * sizeof(uint64_t),
+                                           stream))) {
+                    return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                }
+                bool parts_ok = true;
+                for (uint32_t pid = 0u; pid < num_parts; ++pid) {
+                    if (HipFail(hipMemsetAsync(d_entries.ptr, 0xFF,
+                                               static_cast<size_t>(ht_cap) * kSlotBytes, stream)) ||
+                        HipFail(hipMemsetAsync(d_ctrl.ptr, 0, sizeof(uint32_t) * 2u, stream))) {
+                        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                    }
+                    if (direct_u64) {
+                        DistinctDirectFixed64HashKernel<true, true, true>
+                            <<<dgrid, kBlockThreads, 0, stream>>>(
+                                agg, d_global_filter, d_row_ids_or_null, nullptr, num_rows,
+                                static_cast<uint32_t>(num_groups), d_entries.As<DistinctSlot128>(),
+                                ht_cap - 1ULL, std::min<uint64_t>(ht_cap, 512ULL),
+                                d_distinct_counts_out, d_ctrl.As<uint32_t>(), num_parts - 1u, pid,
+                                inline_lk);
+                    } else {
+                        DistinctDirectFixed64HashKernel<false, true, true>
+                            <<<dgrid, kBlockThreads, 0, stream>>>(
+                                agg, d_global_filter, d_row_ids_or_null, nullptr, num_rows,
+                                static_cast<uint32_t>(num_groups), d_entries.As<DistinctSlot128>(),
+                                ht_cap - 1ULL, std::min<uint64_t>(ht_cap, 512ULL),
+                                d_distinct_counts_out, d_ctrl.As<uint32_t>(), num_parts - 1u, pid,
+                                inline_lk);
+                    }
+                    uint32_t pgrow = 0u;
+                    if (HipFail(hipGetLastError()) ||
+                        HipFail(hipMemcpyAsync(h_meta, d_ctrl.ptr, sizeof(uint32_t),
+                                               hipMemcpyDeviceToHost, stream)) ||
+                        !SyncStream(stream)) {
+                        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                    }
+                    std::memcpy(&pgrow, h_meta, sizeof(uint32_t));
+                    if (pgrow != 0u) {
+                        parts_ok = false;
+                        break;
+                    }
+                }
+                if (parts_ok) return TQEX_GAGG_OK;
+            }
+            break;
+        }
         d_entries.Reset();
         const uint64_t next_cap = ht_cap << 1u;
         if (next_cap <= ht_cap) break;
@@ -7499,11 +7548,20 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         const uint64_t max_needed_cap =
             std::min<uint64_t>(kMaxDirectDistinctCap,
                                NextPow2(std::max<uint64_t>(4096ULL, num_rows * 2ULL)));
+        // Skip doomed tiny 1-pass direct hash scan on large VARCHAR columns that already
+        // declined Tier 0/0b (high-NDV / large dict) and route directly to Mode-3 partitioned.
+        const bool skip_direct_varchar_scan =
+            !is_fixed64_val && (num_rows >= 1000000ULL) &&
+            ((agg.val_col.is_flex_varchar == 1u && agg.host_vnative != nullptr &&
+              num_groups <= 64ULL) ||
+             (capped_ht_bytes < (1ULL << 20)));
+        const uint64_t vc_cap_floor =
+            (num_rows >= 1000000ULL) ? std::min<uint64_t>(num_rows / 8ULL, 2097152ULL) : 4096ULL;
         const uint64_t init_target =
             is_fixed64_val
                 ? std::max<uint64_t>(std::max<uint64_t>(4096ULL, num_rows / 4ULL), num_groups * 2ULL)
                 : std::min<uint64_t>(capped_ht_bytes / slot_bytes,
-                                     std::max<uint64_t>(4096ULL, num_groups * 64ULL));
+                                     std::max<uint64_t>(vc_cap_floor, num_groups * 64ULL));
         uint64_t ht_cap = NextPow2(std::min<uint64_t>(init_target, 33554432ULL));
         while (ht_cap > 4096ULL &&
                (ht_cap * slot_bytes > capped_ht_bytes ||
@@ -7512,7 +7570,7 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         }
 
         DeviceBuf d_ctrl;
-        if (capped_ht_bytes >= ht_cap * slot_bytes &&
+        if (!skip_direct_varchar_scan && capped_ht_bytes >= ht_cap * slot_bytes &&
             tracker.CanReserve(ht_cap * slot_bytes + 4096ULL) &&
             d_ctrl.Alloc(sizeof(uint32_t) * 2u, &tracker)) {
             DeviceBuf d_entries;
@@ -7593,8 +7651,64 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
                 }
                 std::memcpy(&grow, h_meta, sizeof(uint32_t));
                 if (grow == 0u) return TQEX_GAGG_OK;
+                if (is_last_try) {
+                    // For direct fixed64, reuse the pooled buffer across 2 (or 4) independent
+                    // hash-bit partitions instead of spilling or allocating > pool cap.
+                    if (use_direct_fixed64 && d_entries.ptr != nullptr) {
+                        for (uint32_t num_parts : {2u, 4u}) {
+                            if (HipFail(hipMemsetAsync(
+                                    d_distinct_counts_out, 0,
+                                    static_cast<size_t>(num_groups) * sizeof(uint64_t), stream))) {
+                                return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                            }
+                            bool parts_ok = true;
+                            for (uint32_t pid = 0u; pid < num_parts; ++pid) {
+                                if (HipFail(hipMemsetAsync(d_entries.ptr, 0xFF,
+                                                           static_cast<size_t>(ht_cap) * slot_bytes,
+                                                           stream)) ||
+                                    HipFail(hipMemsetAsync(d_ctrl.ptr, 0, sizeof(uint32_t) * 2u,
+                                                           stream))) {
+                                    return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                                }
+                                if (direct_u64) {
+                                    DistinctDirectFixed64HashKernel<true, true>
+                                        <<<dgrid, kBlockThreads, 0, stream>>>(
+                                            agg, d_global_filter, d_row_ids_or_null, d_row_gids,
+                                            num_rows, static_cast<uint32_t>(num_groups),
+                                            d_entries.As<DistinctSlot128>(), ht_cap - 1ULL,
+                                            std::min<uint64_t>(ht_cap, 512ULL),
+                                            d_distinct_counts_out, d_ctrl.As<uint32_t>(),
+                                            num_parts - 1u, pid);
+                                } else {
+                                    DistinctDirectFixed64HashKernel<false, true>
+                                        <<<dgrid, kBlockThreads, 0, stream>>>(
+                                            agg, d_global_filter, d_row_ids_or_null, d_row_gids,
+                                            num_rows, static_cast<uint32_t>(num_groups),
+                                            d_entries.As<DistinctSlot128>(), ht_cap - 1ULL,
+                                            std::min<uint64_t>(ht_cap, 512ULL),
+                                            d_distinct_counts_out, d_ctrl.As<uint32_t>(),
+                                            num_parts - 1u, pid);
+                                }
+                                uint32_t pgrow = 0u;
+                                if (HipFail(hipGetLastError()) ||
+                                    HipFail(hipMemcpyAsync(h_meta, d_ctrl.ptr, sizeof(uint32_t),
+                                                           hipMemcpyDeviceToHost, stream)) ||
+                                    !SyncStream(stream)) {
+                                    return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                                }
+                                std::memcpy(&pgrow, h_meta, sizeof(uint32_t));
+                                if (pgrow != 0u) {
+                                    parts_ok = false;
+                                    break;
+                                }
+                            }
+                            if (parts_ok) return TQEX_GAGG_OK;
+                        }
+                    }
+                    d_entries.Reset();
+                    break;
+                }
                 d_entries.Reset();
-                if (is_last_try) break;
                 const uint64_t next_cap = ht_cap << 1u;
                 if (next_cap <= ht_cap) break;
                 ht_cap = next_cap;

@@ -6,6 +6,7 @@
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "tqex_gpu_column_store_c_api.h"
+#include "tqex_tcr_primitives_c_api.h"
 #include "tqex_tl_tcr_generated.hpp"
 
 #include <algorithm>
@@ -346,6 +347,9 @@ struct GpuFixedCompCol {
     int64_t min_val = 0;
     int64_t max_val = 0;
     float rle_row_fraction = 0.0f;
+    bool bp_supported_checked = false;
+    bool bp_supported = false;
+    bool has_delta_for = false;
 
     uint32_t num_segs = 0;
     uint8_t *d_payload = nullptr;
@@ -1541,9 +1545,13 @@ struct FlexStrColDev {
     const uint8_t *d_dict_bytes = nullptr;
     const uint32_t *d_dict_off = nullptr;
     const uint32_t *d_dict_len = nullptr;
+    const int32_t *d_row_ids = nullptr;
+    uint8_t allow_null_sentinel = 0u;
+    uint8_t _pad_idx[7]{};
 };
 
-inline FlexStrColDev MakeFlexStrColDev(const GpuColEntry *e) {
+inline FlexStrColDev MakeFlexStrColDev(const GpuColEntry *e,
+                                       const TqexTcrColumnView *view = nullptr) {
     FlexStrColDev f{};
     if (!e) return f;
     if (e->layout == COL_VARCHAR_NATIVE_COMP && e->vnative) {
@@ -1557,14 +1565,23 @@ inline FlexStrColDev MakeFlexStrColDev(const GpuColEntry *e) {
         f.d_dict_off = e->vdict->d_dict_off;
         f.d_dict_len = e->vdict->d_dict_len;
     }
+    if (view != nullptr) {
+        f.d_row_ids = view->indexed_row_ids;
+        f.allow_null_sentinel = view->indexed_allow_null_sentinel;
+    }
     return f;
 }
 
-inline FlexStrColDev MakeFlexStrColFromVNative(const GpuVarcharNativeCompCol *vn) {
+inline FlexStrColDev MakeFlexStrColFromVNative(const GpuVarcharNativeCompCol *vn,
+                                               const TqexTcrColumnView *view = nullptr) {
     FlexStrColDev f{};
     if (vn) {
         f.kind = 1;
         f.vn = MakeVNativeColView(*vn);
+    }
+    if (view != nullptr) {
+        f.d_row_ids = view->indexed_row_ids;
+        f.allow_null_sentinel = view->indexed_allow_null_sentinel;
     }
     return f;
 }
@@ -1574,6 +1591,15 @@ __device__ __forceinline__ VarcharNativeRowSpan ReadFlexStrRowDev(
     const uint64_t *&sym_out, const uint8_t *&slen_out) {
     sym_out = nullptr;
     slen_out = nullptr;
+    if (col.d_row_ids != nullptr) {
+        const int32_t mapped = col.d_row_ids[row_id];
+        if (mapped < 0) {
+            VarcharNativeRowSpan out{};
+            out.is_null = 1u;
+            return out;
+        }
+        row_id = static_cast<uint64_t>(mapped);
+    }
     if (col.kind == 1) {
         return ReadVNativeAbsRowDev(col.vn, row_id, sym_out, slen_out);
     }

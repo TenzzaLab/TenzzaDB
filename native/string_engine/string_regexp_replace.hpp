@@ -60,6 +60,13 @@ struct RegexProgramDev {
     uint8_t dotall = 0u;
     uint8_t anchored_start = 0u;
     uint8_t full_match = 0u;
+    uint8_t fast_class_plus = 0u;       // 1 iff pure greedy <RX_CLASS>+
+    uint8_t fast_class_idx = 0u;        // class index for fast_class_plus
+    uint8_t has_first_mask = 0u;        // 1 iff 128-bit ASCII first-byte skip mask valid
+    uint8_t first_match_non_ascii = 0u; // 1 iff first token can match non-ASCII
+    uint32_t _pad_fast = 0u;
+    uint64_t first_mask_lo = 0ULL;
+    uint64_t first_mask_hi = 0ULL;
     RegexInst insts[kRegexMaxStates]{};
     RegexCharClass classes[kRegexMaxClasses]{};
 };
@@ -69,14 +76,17 @@ struct RegexRewriteToken {
     uint8_t slot_pair = 0u;
     uint16_t lit_off = 0u;
     uint16_t lit_len = 0u;
-    uint16_t _pad = 0u;
+    uint16_t lit_cp_len = 0u;
 };
 
 struct RegexRewriteDev {
     uint32_t num_tokens = 0u;
     uint32_t num_cap_pairs = 1u; // always includes group 0 at pair 0
     uint8_t global_replace = 0u;
-    uint8_t _pad[3]{};
+    uint8_t has_group_ref = 0u;
+    uint8_t _pad[2]{};
+    uint32_t lit_total_bytes = 0u;
+    uint32_t lit_total_cps = 0u;
     RegexRewriteToken tokens[kRegexMaxRewriteTokens]{};
     uint8_t lit_buf[kRegexMaxRewriteLitBytes]{};
 };
@@ -149,11 +159,18 @@ inline bool ParseRegexRewriteHost(const uint8_t *rew, uint32_t rew_len, bool glo
     auto flush_lit = [&]() -> bool {
         if (cur_lit_len == 0u) return true;
         if (out_rew.num_tokens >= kRegexMaxRewriteTokens) return false;
+        uint32_t cps = 0u;
+        for (uint32_t k = 0u; k < cur_lit_len; ++k) {
+            if ((out_rew.lit_buf[cur_lit_start + k] & 0xC0u) != 0x80u) ++cps;
+        }
         RegexRewriteToken tok{};
         tok.is_group = 0u;
         tok.lit_off = static_cast<uint16_t>(cur_lit_start);
         tok.lit_len = static_cast<uint16_t>(cur_lit_len);
+        tok.lit_cp_len = static_cast<uint16_t>(cps);
         out_rew.tokens[out_rew.num_tokens++] = tok;
+        out_rew.lit_total_bytes += cur_lit_len;
+        out_rew.lit_total_cps += cps;
         cur_lit_start = lit_pos;
         cur_lit_len = 0u;
         return true;
@@ -186,6 +203,7 @@ inline bool ParseRegexRewriteHost(const uint8_t *rew, uint32_t rew_len, bool glo
                 tok.is_group = 1u;
                 tok.slot_pair = sp;
                 out_rew.tokens[out_rew.num_tokens++] = tok;
+                out_rew.has_group_ref = 1u;
                 i += 2u;
                 continue;
             }
@@ -282,6 +300,84 @@ public:
 
         // Detect top-level unconditional start anchor '^' for unanchored fast path.
         prog_.anchored_start = (prog_.insts[body.start].op == RX_ANCHOR_START) ? 1u : 0u;
+
+        // Fast-path 1: single greedy char-class '+' (e.g. [0-9]+, \d+, \s+, \w+, [a-z]+).
+        auto skip_eps = [&](uint8_t pc) -> uint8_t {
+            for (uint32_t steps = 0u; steps < prog_.num_insts && pc < prog_.num_insts; ++steps) {
+                const uint8_t op = prog_.insts[pc].op;
+                if (op == RX_SAVE || op == RX_JMP) {
+                    pc = prog_.insts[pc].out1;
+                } else {
+                    break;
+                }
+            }
+            return pc;
+        };
+        const uint8_t c_pc = skip_eps(static_cast<uint8_t>(prog_.start_pc));
+        if (c_pc < prog_.num_insts && prog_.insts[c_pc].op == RX_CLASS &&
+            prog_.insts[c_pc].arg < prog_.num_classes) {
+            const uint8_t s_pc = prog_.insts[c_pc].out1;
+            if (s_pc < prog_.num_insts && prog_.insts[s_pc].op == RX_SPLIT &&
+                prog_.insts[s_pc].out1 == c_pc) {
+                const uint8_t e_pc = skip_eps(prog_.insts[s_pc].out2);
+                if (e_pc < prog_.num_insts && prog_.insts[e_pc].op == RX_MATCH) {
+                    prog_.fast_class_plus = 1u;
+                    prog_.fast_class_idx = static_cast<uint8_t>(prog_.insts[c_pc].arg);
+                }
+            }
+        }
+
+        // Fast-path 2: 128-bit ASCII first-byte mask for quick-skipping non-matching positions.
+        bool vis[kRegexMaxStates]{};
+        uint8_t q[kRegexMaxStates]{};
+        uint32_t qh = 0u, qt = 0u;
+        if (prog_.start_pc < prog_.num_insts) {
+            vis[prog_.start_pc] = true;
+            q[qt++] = static_cast<uint8_t>(prog_.start_pc);
+        }
+        bool can_empty = false;
+        uint64_t f_lo = 0ULL, f_hi = 0ULL;
+        uint8_t f_non_ascii = 0u;
+        auto q_push = [&](uint8_t npc) {
+            if (npc < prog_.num_insts && !vis[npc] && qt < kRegexMaxStates) {
+                vis[npc] = true;
+                q[qt++] = npc;
+            }
+        };
+        while (qh < qt) {
+            const RegexInst &ins = prog_.insts[q[qh++]];
+            if (ins.op == RX_JMP || ins.op == RX_SAVE || ins.op == RX_ANCHOR_START) {
+                q_push(ins.out1);
+            } else if (ins.op == RX_SPLIT) {
+                q_push(ins.out1);
+                q_push(ins.out2);
+            } else if (ins.op == RX_MATCH || ins.op == RX_ANCHOR_END) {
+                can_empty = true;
+                break;
+            } else if (ins.op == RX_CHAR) {
+                RegexCharClass tmp{};
+                ClassSetBit(tmp, static_cast<uint8_t>(ins.arg), ci_);
+                f_lo |= tmp.lo;
+                f_hi |= tmp.hi;
+            } else if (ins.op == RX_UTF8_LIT) {
+                f_non_ascii = 1u;
+            } else if (ins.op == RX_ANY) {
+                f_lo |= dotall_ ? ~0ULL : (~(1ULL << static_cast<uint32_t>('\n')));
+                f_hi = ~0ULL;
+                f_non_ascii = 1u;
+            } else if (ins.op == RX_CLASS && ins.arg < prog_.num_classes) {
+                const RegexCharClass &cc = prog_.classes[ins.arg];
+                f_lo |= cc.lo;
+                f_hi |= cc.hi;
+                f_non_ascii |= cc.match_non_ascii;
+            }
+        }
+        if (!can_empty && !(f_lo == ~0ULL && f_hi == ~0ULL && f_non_ascii != 0u)) {
+            prog_.has_first_mask = 1u;
+            prog_.first_match_non_ascii = f_non_ascii;
+            prog_.first_mask_lo = f_lo;
+            prog_.first_mask_hi = f_hi;
+        }
         return true;
     }
 
@@ -902,6 +998,26 @@ __device__ __forceinline__ void EpsilonClosureBool(const RegexProgramDev &prog, 
     }
 }
 
+__device__ __forceinline__ uint32_t FirstMaskSkipPosDev(const RegexProgramDev &prog,
+                                                        const uint8_t *p, uint32_t len,
+                                                        uint32_t pos) {
+    const bool skip_non_ascii = (prog.first_match_non_ascii == 0u && prog.case_insensitive == 0u);
+    while (pos < len) {
+        const uint8_t b = p[pos];
+        if (b < 0x80u) {
+            const bool hit = (b < 64u) ? (((prog.first_mask_lo >> b) & 1ULL) != 0ULL)
+                                       : (((prog.first_mask_hi >> (b - 64u)) & 1ULL) != 0ULL);
+            if (hit) break;
+            ++pos;
+        } else if (skip_non_ascii) {
+            ++pos;
+        } else {
+            break;
+        }
+    }
+    return pos;
+}
+
 __device__ __forceinline__ bool EvalRegexBoolDev(const RegexProgramDev &prog, const uint8_t *p,
                                                  uint32_t len, bool &unsup_out) {
     unsup_out = false;
@@ -910,6 +1026,10 @@ __device__ __forceinline__ bool EvalRegexBoolDev(const RegexProgramDev &prog, co
     const bool allow_restart = (prog.full_match == 0u) && (prog.anchored_start == 0u);
 
     uint32_t pos = 0u;
+    if (prog.has_first_mask != 0u && allow_restart) {
+        pos = FirstMaskSkipPosDev(prog, p, len, 0u);
+        if (pos >= len) return false;
+    }
     for (;;) {
         EpsilonClosureBool(prog, pos, len, cur_lo, cur_hi);
         if (BitsetTest(cur_lo, cur_hi, prog.accept_pc)) {
@@ -946,7 +1066,13 @@ __device__ __forceinline__ bool EvalRegexBoolDev(const RegexProgramDev &prog, co
             }
         }
         pos += step;
-        if (allow_restart) BitsetSet(nxt_lo, nxt_hi, prog.start_pc);
+        if (allow_restart) {
+            if (nxt_lo == 0ULL && nxt_hi == 0ULL && prog.has_first_mask != 0u) {
+                pos = FirstMaskSkipPosDev(prog, p, len, pos);
+                if (pos >= len) return false;
+            }
+            BitsetSet(nxt_lo, nxt_hi, prog.start_pc);
+        }
         if (nxt_lo == 0ULL && nxt_hi == 0ULL) return false;
         cur_lo = nxt_lo;
         cur_hi = nxt_hi;
@@ -1035,19 +1161,22 @@ __device__ __forceinline__ void EvalRegexExtractDev(const RegexProgramDev &prog,
     out_len = 0u;
     unsup_out = false;
 
+    const bool allow_restart = (prog.anchored_start == 0u);
+    uint32_t pos = 0u;
+    if (prog.has_first_mask != 0u && allow_restart) {
+        pos = FirstMaskSkipPosDev(prog, p, len, 0u);
+        if (pos >= len) return;
+    }
     PikeThread cur[kRegexMaxPikeThreads];
     PikeThread nxt[kRegexMaxPikeThreads];
     uint32_t cur_n = 0u;
     uint64_t vis_lo = 0ULL, vis_hi = 0ULL;
-    PikeAddThread(prog, 0u, len, static_cast<uint8_t>(prog.start_pc), kRegexNoCap, kRegexNoCap,
+    PikeAddThread(prog, pos, len, static_cast<uint8_t>(prog.start_pc), kRegexNoCap, kRegexNoCap,
                   vis_lo, vis_hi, cur, cur_n);
 
     bool matched = false;
     uint32_t best_s = kRegexNoCap;
     uint32_t best_e = kRegexNoCap;
-    const bool allow_restart = (prog.anchored_start == 0u);
-
-    uint32_t pos = 0u;
     for (;;) {
         uint32_t cp = 0u;
         uint32_t step = 0u;
@@ -1084,15 +1213,20 @@ __device__ __forceinline__ void EvalRegexExtractDev(const RegexProgramDev &prog,
         }
 
         if (pos >= len) break;
+        uint32_t adv_pos = next_pos;
         if (!matched && allow_restart) {
-            PikeAddThread(prog, next_pos, len, static_cast<uint8_t>(prog.start_pc), kRegexNoCap,
+            if (nxt_n == 0u && prog.has_first_mask != 0u) {
+                adv_pos = FirstMaskSkipPosDev(prog, p, len, adv_pos);
+                if (adv_pos >= len) break;
+            }
+            PikeAddThread(prog, adv_pos, len, static_cast<uint8_t>(prog.start_pc), kRegexNoCap,
                           kRegexNoCap, nvis_lo, nvis_hi, nxt, nxt_n);
         } else if (nxt_n == 0u) {
             break;
         }
         for (uint32_t i = 0u; i < nxt_n; ++i) cur[i] = nxt[i];
         cur_n = nxt_n;
-        pos = next_pos;
+        pos = adv_pos;
     }
 
     if (matched && best_s != kRegexNoCap && best_e != kRegexNoCap && best_e >= best_s &&
@@ -1126,13 +1260,23 @@ __device__ __forceinline__ void LoadRegexProgToShared(const RegexProgramDev *__r
     __syncthreads();
 }
 
+struct RegexBoolHybridOp {
+    using HostArgs = const RegexProgramDev *;
+    struct Shared { RegexProgramDev prog; };
+    static __device__ __forceinline__ void LoadShared(HostArgs d_prog, Shared &s) {
+        LoadRegexProgToShared(d_prog, s.prog);
+    }
+    static __device__ __forceinline__ bool EvalBool(const Shared &s, const uint8_t *p,
+                                                    uint32_t len, bool &unsup) {
+        return EvalRegexBoolDev(s.prog, p, len, unsup);
+    }
+};
+
 __global__ void RegexBoolDictEntryKernel(DictPushdownDev dp,
                                          const RegexProgramDev *__restrict__ d_prog,
-                                         uint8_t *__restrict__ d_entry_match,
-                                         uint32_t *__restrict__ d_unsup) {
+                                         uint8_t *__restrict__ d_entry_match) {
     __shared__ RegexProgramDev s_prog;
     LoadRegexProgToShared(d_prog, s_prog);
-    uint32_t l_unsup = 0u;
     const uint32_t n = dp.total_entries;
     for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n;
          eid += gridDim.x * kBlockThreads) {
@@ -1140,28 +1284,26 @@ __global__ void RegexBoolDictEntryKernel(DictPushdownDev dp,
         uint32_t len = 0u;
         if (ReadDictEntryDev(dp, eid, ptr, len)) {
             bool u = false;
-            d_entry_match[eid] = EvalRegexBoolDev(s_prog, ptr, len, u) ? 1u : 0u;
-            if (u) l_unsup = 1u;
+            const bool hit = EvalRegexBoolDev(s_prog, ptr, len, u);
+            d_entry_match[eid] = u ? kHybridEntryUnsupBool : (hit ? 1u : 0u);
         } else {
             d_entry_match[eid] = 0u;
         }
     }
-    if (l_unsup != 0u) atomicOr(d_unsup, 1u);
 }
 
 __global__ void RegexExtractDictMeasureKernel(DictPushdownDev dp,
                                               const RegexProgramDev *__restrict__ d_prog,
                                               uint32_t *__restrict__ d_entry_rel,
                                               uint32_t *__restrict__ d_entry_len,
+                                              uint8_t *__restrict__ d_entry_err,
                                               uint32_t *__restrict__ d_entry_off,
-                                              uint32_t *__restrict__ d_flags,
                                               unsigned long long *__restrict__ d_total_bytes) {
     __shared__ RegexProgramDev s_prog;
     __shared__ uint64_t s_bytes[kBlockThreads];
     LoadRegexProgToShared(d_prog, s_prog);
     const uint32_t tid = threadIdx.x;
     if (blockIdx.x == 0u && tid == 0u) d_entry_off[0] = 0u;
-    uint32_t l_unsup = 0u;
     uint64_t l_bytes = 0ULL;
     const uint32_t n = dp.total_entries;
     for (uint32_t eid = blockIdx.x * kBlockThreads + tid; eid < n;
@@ -1170,16 +1312,20 @@ __global__ void RegexExtractDictMeasureKernel(DictPushdownDev dp,
         uint32_t len = 0u;
         uint32_t rel = 0u;
         uint32_t olen = 0u;
+        uint8_t err = 0u;
         if (ReadDictEntryDev(dp, eid, ptr, len)) {
             bool u = false;
             EvalRegexExtractDev(s_prog, ptr, len, rel, olen, u);
-            if (u) l_unsup = 1u;
+            if (u) {
+                err = kHybridErrUnsup;
+                olen = 0u;
+            }
         }
         d_entry_rel[eid] = rel;
         d_entry_len[eid] = olen;
+        d_entry_err[eid] = err;
         l_bytes += olen;
     }
-    if (l_unsup != 0u) atomicOr(&d_flags[1], 1u);
     BlockAccumBytes(s_bytes, l_bytes, d_total_bytes);
 }
 
@@ -1273,6 +1419,13 @@ __device__ __forceinline__ bool EvalRegexFindNextMatchDev(const RegexProgramDev 
                                                           bool &unsup_out) {
     if (prog.anchored_start != 0u && search_pos > 0u) return false;
 
+    const bool allow_restart = (prog.anchored_start == 0u);
+    uint32_t pos = search_pos;
+    if (prog.has_first_mask != 0u && allow_restart) {
+        pos = FirstMaskSkipPosDev(prog, p, len, pos);
+        if (pos >= len) return false;
+    }
+
     uint32_t empty_caps[MaxSlots];
     for (uint32_t k = 0u; k < MaxSlots; ++k) empty_caps[k] = kRegexNoCap;
 
@@ -1280,13 +1433,11 @@ __device__ __forceinline__ bool EvalRegexFindNextMatchDev(const RegexProgramDev 
     PikeRepThread<MaxSlots> nxt[kRegexMaxPikeThreads];
     uint32_t cur_n = 0u;
     uint64_t vis_lo = 0ULL, vis_hi = 0ULL;
-    PikeRepAddThread<MaxSlots>(prog, search_pos, len, static_cast<uint8_t>(prog.start_pc),
+    PikeRepAddThread<MaxSlots>(prog, pos, len, static_cast<uint8_t>(prog.start_pc),
                                empty_caps, vis_lo, vis_hi, cur, cur_n, unsup_out);
     if (unsup_out) return false;
 
     bool matched = false;
-    const bool allow_restart = (prog.anchored_start == 0u);
-    uint32_t pos = search_pos;
     for (;;) {
         uint32_t cp = 0u;
         uint32_t step = 0u;
@@ -1323,8 +1474,13 @@ __device__ __forceinline__ bool EvalRegexFindNextMatchDev(const RegexProgramDev 
         }
 
         if (pos >= len) break;
+        uint32_t adv_pos = next_pos;
         if (!matched && allow_restart) {
-            PikeRepAddThread<MaxSlots>(prog, next_pos, len, static_cast<uint8_t>(prog.start_pc),
+            if (nxt_n == 0u && prog.has_first_mask != 0u) {
+                adv_pos = FirstMaskSkipPosDev(prog, p, len, adv_pos);
+                if (adv_pos >= len) break;
+            }
+            PikeRepAddThread<MaxSlots>(prog, adv_pos, len, static_cast<uint8_t>(prog.start_pc),
                                        empty_caps, nvis_lo, nvis_hi, nxt, nxt_n, unsup_out);
             if (unsup_out) return false;
         } else if (nxt_n == 0u) {
@@ -1332,33 +1488,148 @@ __device__ __forceinline__ bool EvalRegexFindNextMatchDev(const RegexProgramDev 
         }
         for (uint32_t i = 0u; i < nxt_n; ++i) cur[i] = nxt[i];
         cur_n = nxt_n;
-        pos = next_pos;
+        pos = adv_pos;
     }
 
     return matched && best_caps[0] != kRegexNoCap && best_caps[1] != kRegexNoCap &&
            best_caps[1] >= best_caps[0] && best_caps[1] <= len;
 }
 
-template <bool Write, uint32_t MaxSlots>
-__device__ __forceinline__ bool EvalRegexReplaceSpanDev(const RegexProgramDev &prog,
+__device__ __forceinline__ bool FastClassMatchesAtDev(const RegexCharClass &cc,
+                                                      uint8_t case_insensitive,
+                                                      const uint8_t *p, uint32_t len,
+                                                      uint32_t pos, uint32_t &step_out,
+                                                      bool &unsup_out) {
+    const uint8_t b = p[pos];
+    if (b < 0x80u) {
+        step_out = 1u;
+        return (b < 64u) ? (((cc.lo >> b) & 1ULL) != 0ULL)
+                         : (((cc.hi >> (b - 64u)) & 1ULL) != 0ULL);
+    }
+    if (cc.match_non_ascii == 0u && case_insensitive == 0u) {
+        step_out = 1u;
+        return false;
+    }
+    uint32_t cp = 0u;
+    const uint32_t adv = tqex_utf8_case::DecodeUtf8CodepointForward(p + pos, len - pos, cp);
+    if (adv == 0u) {
+        step_out = 1u;
+        return false;
+    }
+    if (case_insensitive != 0u && (cp == 0x017Fu || cp == 0x212Au)) {
+        unsup_out = true;
+        step_out = adv;
+        return false;
+    }
+    step_out = adv;
+    return cc.match_non_ascii != 0u;
+}
+
+enum RegexRepMode : uint8_t {
+    kRepMeasure = 0u,
+    kRepWrite = 1u,
+    kRepLenBytes = 2u,
+    kRepLenUtf8 = 3u,
+};
+
+template <RegexRepMode Mode>
+__device__ __forceinline__ bool EvalFastClassPlusCoreDev(
+    const RegexProgramDev &prog, const RegexRewriteDev &rew, const uint8_t *p, uint32_t len,
+    uint8_t *dst, uint64_t &acc_out, bool &unsup_out, bool &ovf_out) {
+    acc_out = 0ULL;
+    unsup_out = false;
+    ovf_out = false;
+    const RegexCharClass cc = prog.classes[prog.fast_class_idx];
+    (void)dst;
+    const uint32_t rlen = rew.lit_total_bytes;
+    const bool global = (rew.global_replace != 0u);
+    uint64_t acc = 0ULL;
+    uint32_t i = 0u;
+    while (i < len) {
+        uint32_t step = 1u;
+        const bool hit = FastClassMatchesAtDev(cc, prog.case_insensitive, p, len, i, step, unsup_out);
+        if (unsup_out) return false;
+        if (!hit) {
+            if constexpr (Mode == kRepLenUtf8) {
+                acc += (step > 1u || (p[i] & 0xC0u) != 0x80u) ? 1ULL : 0ULL;
+            } else if constexpr (Mode == kRepLenBytes) {
+                acc += step;
+            } else {
+                if (acc + step > kMaxU32) { ovf_out = true; return false; }
+                if constexpr (Mode == kRepWrite) {
+                    for (uint32_t k = 0u; k < step; ++k) dst[acc + k] = p[i + k];
+                }
+                acc += step;
+            }
+            i += step;
+            continue;
+        }
+        i += step;
+        while (i < len) {
+            uint32_t s2 = 1u;
+            const bool h2 = FastClassMatchesAtDev(cc, prog.case_insensitive, p, len, i, s2, unsup_out);
+            if (unsup_out) return false;
+            if (!h2) break;
+            i += s2;
+        }
+        if constexpr (Mode == kRepLenUtf8) {
+            acc += static_cast<uint64_t>(rew.lit_total_cps);
+        } else if constexpr (Mode == kRepLenBytes) {
+            acc += static_cast<uint64_t>(rlen);
+        } else if (rlen > 0u) {
+            if (acc + rlen > kMaxU32) { ovf_out = true; return false; }
+            if constexpr (Mode == kRepWrite) CopyBytesSimple(dst + acc, rew.lit_buf, rlen);
+            acc += rlen;
+        }
+        if (!global) {
+            const uint32_t rem = len - i;
+            if (rem > 0u) {
+                if constexpr (Mode == kRepLenUtf8) {
+                    acc += static_cast<uint64_t>(CountUtf8CpsDev(p + i, rem));
+                } else if constexpr (Mode == kRepLenBytes) {
+                    acc += rem;
+                } else {
+                    if (acc + rem > kMaxU32) { ovf_out = true; return false; }
+                    if constexpr (Mode == kRepWrite) CopyBytesSimple(dst + acc, p + i, rem);
+                    acc += rem;
+                }
+            }
+            break;
+        }
+    }
+    acc_out = acc;
+    return true;
+}
+
+template <RegexRepMode Mode, uint32_t MaxSlots>
+__device__ __forceinline__ bool EvalRegexReplaceCoreDev(const RegexProgramDev &prog,
                                                         const RegexRewriteDev &rew,
                                                         const uint8_t *p, uint32_t len,
-                                                        uint8_t *dst, uint32_t &out_len,
+                                                        uint8_t *dst, uint64_t &acc_out,
                                                         bool &unsup_out, bool &ovf_out) {
-    out_len = 0u;
+    if (prog.fast_class_plus != 0u && rew.has_group_ref == 0u) {
+        return EvalFastClassPlusCoreDev<Mode>(prog, rew, p, len, dst, acc_out, unsup_out, ovf_out);
+    }
+    (void)dst;
+    acc_out = 0ULL;
     unsup_out = false;
     ovf_out = false;
     uint64_t acc = 0ULL;
 
-    auto emit_bytes = [&](const uint8_t *src_b, uint32_t nbytes) -> bool {
+    auto emit_span = [&](const uint8_t *src_b, uint32_t nbytes) -> bool {
         if (nbytes == 0u) return true;
-        if (acc + nbytes > kMaxU32) {
-            ovf_out = true;
-            return false;
+        if constexpr (Mode == kRepLenUtf8) {
+            acc += static_cast<uint64_t>(CountUtf8CpsDev(src_b, nbytes));
+            return true;
+        } else if constexpr (Mode == kRepLenBytes) {
+            acc += static_cast<uint64_t>(nbytes);
+            return true;
+        } else {
+            if (acc + nbytes > kMaxU32) { ovf_out = true; return false; }
+            if constexpr (Mode == kRepWrite) CopyBytesSimple(dst + acc, src_b, nbytes);
+            acc += nbytes;
+            return true;
         }
-        if constexpr (Write) CopyBytesSimple(dst + acc, src_b, nbytes);
-        acc += nbytes;
-        return true;
     };
 
     uint32_t search_pos = 0u;
@@ -1381,24 +1652,29 @@ __device__ __forceinline__ bool EvalRegexReplaceSpanDev(const RegexProgramDev &p
             uint32_t cp_dummy = 0u;
             uint32_t adv = tqex_utf8_case::DecodeUtf8CodepointForward(
                 p + search_pos, len - search_pos, cp_dummy);
-            if (adv == 0u) adv = 1u;
-            search_pos += adv;
+            search_pos += (adv == 0u) ? 1u : adv;
             continue;
         }
 
-        if (m0 > last_emit && !emit_bytes(p + last_emit, m0 - last_emit)) return false;
+        if (m0 > last_emit && !emit_span(p + last_emit, m0 - last_emit)) return false;
 
         for (uint32_t ti = 0u; ti < rew.num_tokens; ++ti) {
             const RegexRewriteToken &tok = rew.tokens[ti];
             if (tok.is_group == 0u) {
-                if (!emit_bytes(rew.lit_buf + tok.lit_off, tok.lit_len)) return false;
+                if constexpr (Mode == kRepLenUtf8) {
+                    acc += static_cast<uint64_t>(tok.lit_cp_len);
+                } else if constexpr (Mode == kRepLenBytes) {
+                    acc += static_cast<uint64_t>(tok.lit_len);
+                } else if (!emit_span(rew.lit_buf + tok.lit_off, tok.lit_len)) {
+                    return false;
+                }
             } else {
                 const uint32_t si = static_cast<uint32_t>(tok.slot_pair) * 2u;
                 if (si + 1u < MaxSlots) {
                     const uint32_t cs = caps[si];
                     const uint32_t ce = caps[si + 1u];
                     if (cs != kRegexNoCap && ce != kRegexNoCap && ce >= cs && ce <= len) {
-                        if (!emit_bytes(p + cs, ce - cs)) return false;
+                        if (!emit_span(p + cs, ce - cs)) return false;
                     }
                 }
             }
@@ -1411,16 +1687,165 @@ __device__ __forceinline__ bool EvalRegexReplaceSpanDev(const RegexProgramDev &p
             if (m1 >= len) break;
             uint32_t cp_dummy = 0u;
             uint32_t adv = tqex_utf8_case::DecodeUtf8CodepointForward(p + m1, len - m1, cp_dummy);
-            if (adv == 0u) adv = 1u;
-            search_pos = m1 + adv;
+            search_pos = m1 + ((adv == 0u) ? 1u : adv);
         } else {
             search_pos = m1;
         }
     }
 
-    if (last_emit < len && !emit_bytes(p + last_emit, len - last_emit)) return false;
-    out_len = static_cast<uint32_t>(acc);
+    if (last_emit < len && !emit_span(p + last_emit, len - last_emit)) return false;
+    acc_out = acc;
     return true;
+}
+
+template <bool CountUtf8, uint32_t MaxSlots>
+__device__ __forceinline__ int64_t EvalRegexReplaceLenDev(const RegexProgramDev &prog,
+                                                          const RegexRewriteDev &rew,
+                                                          const uint8_t *p, uint32_t len,
+                                                          bool &unsup_out) {
+    uint64_t acc = 0ULL;
+    bool ovf_dummy = false;
+    constexpr RegexRepMode kMode = CountUtf8 ? kRepLenUtf8 : kRepLenBytes;
+    (void)EvalRegexReplaceCoreDev<kMode, MaxSlots>(prog, rew, p, len, nullptr, acc, unsup_out,
+                                                   ovf_dummy);
+    return static_cast<int64_t>(acc);
+}
+
+template <bool Write, uint32_t MaxSlots>
+__device__ __forceinline__ bool EvalRegexReplaceSpanDev(const RegexProgramDev &prog,
+                                                        const RegexRewriteDev &rew,
+                                                        const uint8_t *p, uint32_t len,
+                                                        uint8_t *dst, uint32_t &out_len,
+                                                        bool &unsup_out, bool &ovf_out) {
+    uint64_t acc = 0ULL;
+    constexpr RegexRepMode kMode = Write ? kRepWrite : kRepMeasure;
+    const bool ok =
+        EvalRegexReplaceCoreDev<kMode, MaxSlots>(prog, rew, p, len, dst, acc, unsup_out, ovf_out);
+    out_len = ok ? static_cast<uint32_t>(acc) : 0u;
+    return ok;
+}
+
+struct RegexReplaceDevArgs {
+    const RegexProgramDev *d_prog = nullptr;
+    const RegexRewriteDev *d_rew = nullptr;
+};
+
+__device__ __forceinline__ void LoadRegexProgAndRew(const RegexProgramDev *__restrict__ d_prog,
+                                                    const RegexRewriteDev *__restrict__ d_rew,
+                                                    RegexProgramDev &s_prog,
+                                                    RegexRewriteDev &s_rew) {
+    LoadRegexProgToShared(d_prog, s_prog);
+    if (threadIdx.x == 0u) s_rew = *d_rew;
+    __syncthreads();
+}
+
+template <bool AllowFsst, typename Fn>
+__device__ __forceinline__ void WithExtStrBytesDev(const ExtStrRowRawOrFsst &sp, Fn &&fn,
+                                                   bool &unsup_out) {
+    if (!sp.is_fsst) {
+        fn(sp.ptr, sp.len);
+    } else if constexpr (AllowFsst) {
+        uint8_t dec[kFsstStackBufBytes];
+        uint32_t dl = 0u;
+        if (FsstDecompressBoundedDev(sp.ptr, sp.len, sp.fsst_syms, sp.fsst_slens, dec,
+                                     kFsstStackBufBytes, dl)) {
+            fn(dec, dl);
+        } else {
+            unsup_out = true;
+        }
+    } else {
+        unsup_out = true;
+    }
+}
+
+template <uint32_t MaxSlots, bool CountUtf8>
+struct RegexReplaceHybridOp {
+    using HostArgs = RegexReplaceDevArgs;
+    struct Shared {
+        RegexProgramDev prog;
+        RegexRewriteDev rew;
+    };
+    static __device__ __forceinline__ void LoadShared(HostArgs args, Shared &s) {
+        LoadRegexProgAndRew(args.d_prog, args.d_rew, s.prog, s.rew);
+    }
+    static __device__ __forceinline__ int64_t EvalI64(const Shared &s, const uint8_t *p,
+                                                      uint32_t len, bool &unsup) {
+        return EvalRegexReplaceLenDev<CountUtf8, MaxSlots>(s.prog, s.rew, p, len, unsup);
+    }
+    static __device__ __forceinline__ void EvalVarcharMeasure(const Shared &s, const uint8_t *p,
+                                                              uint32_t len, uint32_t &out_len,
+                                                              bool &unsup, bool &ovf) {
+        (void)EvalRegexReplaceSpanDev<false, MaxSlots>(s.prog, s.rew, p, len, nullptr, out_len,
+                                                       unsup, ovf);
+    }
+    static __device__ __forceinline__ void EvalVarcharWrite(const Shared &s, const uint8_t *p,
+                                                            uint32_t len, uint8_t *dst) {
+        uint32_t olen = 0u;
+        bool unsup = false, ovf = false;
+        (void)EvalRegexReplaceSpanDev<true, MaxSlots>(s.prog, s.rew, p, len, dst, olen, unsup, ovf);
+    }
+};
+
+template <bool CountUtf8, uint32_t MaxSlots>
+__global__ void RegexReplaceDictI64Kernel(DictPushdownDev dp,
+                                          const RegexProgramDev *__restrict__ d_prog,
+                                          const RegexRewriteDev *__restrict__ d_rew,
+                                          int64_t *__restrict__ d_entry_res) {
+    __shared__ RegexProgramDev s_prog;
+    __shared__ RegexRewriteDev s_rew;
+    LoadRegexProgAndRew(d_prog, d_rew, s_prog, s_rew);
+    for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < dp.total_entries;
+         eid += gridDim.x * kBlockThreads) {
+        const uint8_t *ptr = nullptr;
+        uint32_t len = 0u;
+        if (ReadDictEntryDev(dp, eid, ptr, len)) {
+            bool u = false;
+            const int64_t v = EvalRegexReplaceLenDev<CountUtf8, MaxSlots>(s_prog, s_rew, ptr, len, u);
+            d_entry_res[eid] = u ? kHybridEntryUnsupI64 : v;
+        } else {
+            d_entry_res[eid] = 0LL;
+        }
+    }
+}
+
+template <bool AllowFsst, bool CountUtf8, uint32_t MaxSlots>
+__global__ void RegexReplaceRowI64Kernel(ExtStrInputDev src,
+                                         const RegexProgramDev *__restrict__ d_prog,
+                                         const RegexRewriteDev *__restrict__ d_rew,
+                                         uint64_t row_count, int64_t *__restrict__ dst_i64,
+                                         uint64_t *__restrict__ dst_valid,
+                                         uint32_t *__restrict__ d_flags) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ RegexProgramDev s_prog;
+    __shared__ RegexRewriteDev s_rew;
+    __shared__ BlockVNativeSegCache s_cache;
+    LoadRegexProgAndRew(d_prog, d_rew, s_prog, s_rew);
+    const uint32_t tid = threadIdx.x;
+    uint32_t l_null = 0u, l_unsup = 0u;
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
+         br += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
+        LoadBlockVNativeSegCache(src, br, row_count, s_cache);
+        const uint64_t row = br + tid;
+        uint8_t vf = 0u;
+        if (row < row_count) {
+            ExtStrRowRawOrFsst sp{};
+            int64_t val = 0LL;
+            if (ReadExtStrRowSpanCachedDev(src, row, &s_cache, sp)) {
+                vf = 1u;
+                bool u = false;
+                WithExtStrBytesDev<AllowFsst>(sp, [&](const uint8_t *bp, uint32_t bl) {
+                    val = EvalRegexReplaceLenDev<CountUtf8, MaxSlots>(s_prog, s_rew, bp, bl, u);
+                }, u);
+                if (u) l_unsup = 1u;
+            } else {
+                l_null = 1u;
+            }
+            dst_i64[row] = val;
+        }
+        PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
+    }
+    if (l_null != 0u) atomicOr(&d_flags[0], 1u);
+    if (l_unsup != 0u) atomicOr(&d_flags[1], 1u);
 }
 
 template <uint32_t MaxSlots>
@@ -1428,39 +1853,32 @@ __global__ void RegexReplaceDictMeasureKernel(DictPushdownDev dp,
                                               const RegexProgramDev *__restrict__ d_prog,
                                               const RegexRewriteDev *__restrict__ d_rew,
                                               uint32_t *__restrict__ d_entry_len,
+                                              uint8_t *__restrict__ d_entry_err,
                                               uint32_t *__restrict__ d_entry_off,
-                                              uint32_t *__restrict__ d_flags,
                                               unsigned long long *__restrict__ d_total_bytes) {
     __shared__ RegexProgramDev s_prog;
     __shared__ RegexRewriteDev s_rew;
     __shared__ uint64_t s_bytes[kBlockThreads];
-    LoadRegexProgToShared(d_prog, s_prog);
-    if (threadIdx.x == 0u) s_rew = *d_rew;
-    __syncthreads();
+    LoadRegexProgAndRew(d_prog, d_rew, s_prog, s_rew);
     const uint32_t tid = threadIdx.x;
     if (blockIdx.x == 0u && tid == 0u) d_entry_off[0] = 0u;
-    uint32_t l_err = 0u;
     uint64_t l_bytes = 0ULL;
-    const uint32_t n = dp.total_entries;
-    for (uint32_t eid = blockIdx.x * kBlockThreads + tid; eid < n;
+    for (uint32_t eid = blockIdx.x * kBlockThreads + tid; eid < dp.total_entries;
          eid += gridDim.x * kBlockThreads) {
         const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
+        uint32_t len = 0u, olen = 0u;
+        uint8_t err = 0u;
         if (ReadDictEntryDev(dp, eid, ptr, len)) {
-            uint32_t olen = 0u;
-            bool unsup = false;
-            bool ovf = false;
+            bool unsup = false, ovf = false;
             (void)EvalRegexReplaceSpanDev<false, MaxSlots>(s_prog, s_rew, ptr, len, nullptr, olen,
                                                            unsup, ovf);
-            if (unsup) l_err |= 1u;
-            if (ovf) l_err |= 2u;
-            d_entry_len[eid] = olen;
-            l_bytes += olen;
-        } else {
-            d_entry_len[eid] = 0u;
+            err = (unsup ? kHybridErrUnsup : 0u) | (ovf ? kHybridErrOvf : 0u);
+            if (err != 0u) olen = 0u;
         }
+        d_entry_err[eid] = err;
+        d_entry_len[eid] = olen;
+        l_bytes += olen;
     }
-    if (l_err != 0u) atomicOr(&d_flags[1], l_err);
     BlockAccumBytes(s_bytes, l_bytes, d_total_bytes);
 }
 
@@ -1468,22 +1886,19 @@ template <uint32_t MaxSlots>
 __global__ void RegexReplaceDictWriteKernel(DictPushdownDev dp,
                                             const RegexProgramDev *__restrict__ d_prog,
                                             const RegexRewriteDev *__restrict__ d_rew,
+                                            const uint8_t *__restrict__ d_entry_err,
                                             const uint32_t *__restrict__ d_entry_off,
                                             uint8_t *__restrict__ d_entry_bytes) {
     __shared__ RegexProgramDev s_prog;
     __shared__ RegexRewriteDev s_rew;
-    LoadRegexProgToShared(d_prog, s_prog);
-    if (threadIdx.x == 0u) s_rew = *d_rew;
-    __syncthreads();
-    const uint32_t n = dp.total_entries;
-    for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n;
+    LoadRegexProgAndRew(d_prog, d_rew, s_prog, s_rew);
+    for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < dp.total_entries;
          eid += gridDim.x * kBlockThreads) {
+        if (d_entry_err != nullptr && d_entry_err[eid] != 0u) continue;
         const uint8_t *ptr = nullptr;
-        uint32_t len = 0u;
+        uint32_t len = 0u, olen = 0u;
         if (!ReadDictEntryDev(dp, eid, ptr, len)) continue;
-        uint32_t olen = 0u;
-        bool unsup = false;
-        bool ovf = false;
+        bool unsup = false, ovf = false;
         (void)EvalRegexReplaceSpanDev<true, MaxSlots>(
             s_prog, s_rew, ptr, len, d_entry_bytes + d_entry_off[eid], olen, unsup, ovf);
     }
@@ -1504,14 +1919,10 @@ __global__ void RegexReplaceRowMeasureKernel(ExtStrInputDev src,
     __shared__ RegexProgramDev s_prog;
     __shared__ RegexRewriteDev s_rew;
     __shared__ BlockVNativeSegCache s_cache;
-    LoadRegexProgToShared(d_prog, s_prog);
-    if (threadIdx.x == 0u) s_rew = *d_rew;
-    __syncthreads();
-
+    LoadRegexProgAndRew(d_prog, d_rew, s_prog, s_rew);
     const uint32_t tid = threadIdx.x;
     if (blockIdx.x == 0u && tid == 0u) dst_offsets[0] = 0u;
-    uint32_t l_null = 0u;
-    uint32_t l_err = 0u;
+    uint32_t l_null = 0u, l_err = 0u;
     uint64_t l_bytes = 0ULL;
     for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
          br += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
@@ -1520,36 +1931,21 @@ __global__ void RegexReplaceRowMeasureKernel(ExtStrInputDev src,
         uint8_t vf = 0u;
         if (row < row_count) {
             ExtStrRowRawOrFsst sp{};
+            uint32_t olen = 0u;
             if (ReadExtStrRowSpanCachedDev(src, row, &s_cache, sp)) {
                 vf = 1u;
-                uint32_t olen = 0u;
-                bool unsup = false;
-                bool ovf = false;
-                if (!sp.is_fsst) {
+                bool unsup = false, ovf = false;
+                WithExtStrBytesDev<AllowFsst>(sp, [&](const uint8_t *bp, uint32_t bl) {
                     (void)EvalRegexReplaceSpanDev<false, MaxSlots>(
-                        s_prog, s_rew, sp.ptr, sp.len, nullptr, olen, unsup, ovf);
-                } else if constexpr (AllowFsst) {
-                    const uint64_t dlen = ExtFsstMeasureLen64(sp.ptr, sp.len, sp.fsst_slens);
-                    if (dlen <= kFsstStackBufBytes) {
-                        uint8_t dec[kFsstStackBufBytes];
-                        const uint32_t dl = tqex_tl::FsstDecompressTo(
-                            sp.ptr, 0u, sp.len, sp.fsst_syms, sp.fsst_slens, dec, 0u);
-                        (void)EvalRegexReplaceSpanDev<false, MaxSlots>(
-                            s_prog, s_rew, dec, dl, nullptr, olen, unsup, ovf);
-                    } else {
-                        unsup = true;
-                    }
-                } else {
-                    unsup = true;
-                }
+                        s_prog, s_rew, bp, bl, nullptr, olen, unsup, ovf);
+                }, unsup);
                 if (unsup) l_err |= 1u;
                 if (ovf) l_err |= 2u;
-                d_row_len[row] = olen;
                 l_bytes += olen;
             } else {
-                d_row_len[row] = 0u;
                 l_null = 1u;
             }
+            d_row_len[row] = olen;
         }
         PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
     }
@@ -1568,10 +1964,7 @@ __global__ void RegexReplaceRowWriteKernel(ExtStrInputDev src,
     __shared__ RegexProgramDev s_prog;
     __shared__ RegexRewriteDev s_rew;
     __shared__ BlockVNativeSegCache s_cache;
-    LoadRegexProgToShared(d_prog, s_prog);
-    if (threadIdx.x == 0u) s_rew = *d_rew;
-    __syncthreads();
-
+    LoadRegexProgAndRew(d_prog, d_rew, s_prog, s_rew);
     const uint32_t tid = threadIdx.x;
     for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
          br += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
@@ -1582,155 +1975,210 @@ __global__ void RegexReplaceRowWriteKernel(ExtStrInputDev src,
         if (!ReadExtStrRowSpanCachedDev(src, row, &s_cache, sp)) continue;
         uint8_t *dst = dst_bytes + dst_offsets[row];
         uint32_t olen = 0u;
-        bool unsup = false;
-        bool ovf = false;
-        if (!sp.is_fsst) {
-            (void)EvalRegexReplaceSpanDev<true, MaxSlots>(s_prog, s_rew, sp.ptr, sp.len, dst, olen,
-                                                          unsup, ovf);
-        } else if constexpr (AllowFsst) {
-            const uint64_t dlen = ExtFsstMeasureLen64(sp.ptr, sp.len, sp.fsst_slens);
-            if (dlen <= kFsstStackBufBytes) {
-                uint8_t dec[kFsstStackBufBytes];
-                const uint32_t dl = tqex_tl::FsstDecompressTo(sp.ptr, 0u, sp.len, sp.fsst_syms,
-                                                              sp.fsst_slens, dec, 0u);
-                (void)EvalRegexReplaceSpanDev<true, MaxSlots>(s_prog, s_rew, dec, dl, dst, olen,
-                                                              unsup, ovf);
-            }
-        }
+        bool unsup = false, ovf = false;
+        WithExtStrBytesDev<AllowFsst>(sp, [&](const uint8_t *bp, uint32_t bl) {
+            (void)EvalRegexReplaceSpanDev<true, MaxSlots>(s_prog, s_rew, bp, bl, dst, olen, unsup, ovf);
+        }, unsup);
     }
 }
 
-template <uint32_t MaxSlots>
-inline int32_t LaunchRegexReplaceTyped(const ExtStrInputDev &src, const DictPushdownHost &dph,
-                                       bool use_dict, const RegexProgramDev *d_prog,
-                                       const RegexRewriteDev *d_rew, uint64_t row_count,
-                                       TqexTcrColumnView *dst_out, int32_t device_id,
-                                       hipStream_t stream) {
+template <bool CountUtf8, uint32_t MaxSlots>
+inline int32_t LaunchRegexReplaceLenTyped(
+    const ExtStrInputDev &src, const std::shared_ptr<GpuVarcharNativeCompCol> &vnative,
+    const DictPushdownHost &dph, bool use_dict, const RegexProgramDev *d_prog,
+    const RegexRewriteDev *d_rew, uint64_t row_count, TqexTcrColumnView *dst_out, int32_t device_id,
+    hipStream_t stream) {
+    if ((src.kind == kInVNativeNoFsst || src.kind == kInVNativeFsst) && vnative) {
+        const int32_t hrc = RunHybridVNativeI64Host<RegexReplaceHybridOp<MaxSlots, CountUtf8>>(
+            src, vnative, RegexReplaceDevArgs{d_prog, d_rew}, row_count, dst_out, device_id,
+            stream);
+        if (hrc != 1) return hrc;
+    }
+
+    const uint64_t valid_words = (row_count + 63ULL) / 64ULL;
+    ScopedTcrBuf b_data(device_id), b_val(device_id), b_flags(device_id), b_eres(device_id);
+    uint32_t h_flags[2]{0u, 0u};
+    StreamSyncGuard guard(stream);
+    if (!b_data.Alloc(row_count * sizeof(int64_t)) ||
+        !b_val.Alloc(valid_words * sizeof(uint64_t)) || !b_flags.Alloc(8u)) {
+        return TQEX_STRING_ERR_DEVICE_ALLOC;
+    }
+    guard.dirty = true;
+    if (HipFail(hipMemsetAsync(b_flags.ptr, 0, 8u, stream))) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+    auto *d_flags = b_flags.As<uint32_t>();
+
     if (use_dict) {
-        const uint32_t n_ent = dph.dev.total_entries;
-        ScopedTcrBuf b_elen(device_id), b_eoff(device_id), b_emeta(device_id),
-            b_escan(device_id), b_ebytes(device_id);
-        if (b_elen.Alloc(static_cast<uint64_t>(n_ent) * sizeof(uint32_t)) &&
-            b_eoff.Alloc((static_cast<uint64_t>(n_ent) + 1ULL) * sizeof(uint32_t)) &&
-            b_emeta.Alloc(16u) &&
-            !HipFail(hipMemsetAsync(b_emeta.ptr, 0, 16u, stream))) {
-            auto *d_eflags = b_emeta.As<uint32_t>();
-            auto *d_etotal = reinterpret_cast<unsigned long long *>(d_eflags + 2);
-            size_t escan_bytes = 0u;
-            if (!HipFail(tqex_tcr_prim::InclusiveSum(nullptr, escan_bytes, b_elen.As<uint32_t>(),
-                                                     b_eoff.As<uint32_t>() + 1, n_ent, stream)) &&
-                b_escan.Alloc(escan_bytes)) {
-                const uint32_t egrid = GridBlocksFor(n_ent);
-                RegexReplaceDictMeasureKernel<MaxSlots><<<egrid, kBlockThreads, 0, stream>>>(
-                    dph.dev, d_prog, d_rew, b_elen.As<uint32_t>(), b_eoff.As<uint32_t>(), d_eflags,
-                    d_etotal);
-                struct MetaPod {
-                    uint32_t flags[2];
-                    unsigned long long total_bytes;
-                } h_emeta{};
-                if (!HipFail(hipGetLastError()) &&
-                    !HipFail(tqex_tcr_prim::InclusiveSum(b_escan.ptr, escan_bytes,
-                                                         b_elen.As<uint32_t>(),
-                                                         b_eoff.As<uint32_t>() + 1, n_ent,
-                                                         stream)) &&
-                    !HipFail(hipMemcpyAsync(&h_emeta, b_emeta.ptr, sizeof(h_emeta),
-                                            hipMemcpyDeviceToHost, stream)) &&
-                    !HipFail(hipStreamSynchronize(stream))) {
-                    if ((h_emeta.flags[1] & 1u) != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
-                    if ((h_emeta.flags[1] & 2u) != 0u) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
-                    const uint64_t dict_bytes = static_cast<uint64_t>(h_emeta.total_bytes);
-                    if (dict_bytes <= MaxDictMaterializeBytes(device_id) &&
-                        dict_bytes <= kMaxExtOutBytes) {
-                        bool dict_ok = true;
-                        if (dict_bytes > 0ULL) {
-                            if (!b_ebytes.Alloc(dict_bytes)) {
-                                dict_ok = false;
-                            } else {
-                                RegexReplaceDictWriteKernel<MaxSlots>
-                                    <<<egrid, kBlockThreads, 0, stream>>>(
-                                        dph.dev, d_prog, d_rew, b_eoff.As<uint32_t>(),
-                                        b_ebytes.As<uint8_t>());
-                                if (HipFail(hipGetLastError()) ||
-                                    HipFail(hipStreamSynchronize(stream))) {
-                                    return TQEX_STRING_ERR_KERNEL_LAUNCH;
-                                }
-                            }
-                        }
-                        if (dict_ok) {
-                            return BroadcastDictVarcharOutput(
-                                dph.dev, b_ebytes.As<uint8_t>(), b_eoff.As<uint32_t>(),
-                                b_elen.As<uint32_t>(), row_count, dst_out, device_id, stream);
-                        }
-                    }
-                }
-            }
+        if (!b_eres.Alloc(static_cast<uint64_t>(dph.dev.total_entries) * sizeof(int64_t))) {
+            return TQEX_STRING_ERR_DEVICE_ALLOC;
         }
+        RegexReplaceDictI64Kernel<CountUtf8, MaxSlots>
+            <<<GridBlocksFor(dph.dev.total_entries), kBlockThreads, 0, stream>>>(
+                dph.dev, d_prog, d_rew, b_eres.As<int64_t>());
+        DictBroadcastI64Kernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
+            dph.dev, b_eres.As<int64_t>(), row_count, b_data.As<int64_t>(), b_val.As<uint64_t>(),
+            d_flags);
+    } else {
+        const uint32_t grid = GridBlocksFor(row_count);
+        if (src.kind == kInVNativeFsst)
+            RegexReplaceRowI64Kernel<true, CountUtf8, MaxSlots><<<grid, kBlockThreads, 0, stream>>>(
+                src, d_prog, d_rew, row_count, b_data.As<int64_t>(), b_val.As<uint64_t>(), d_flags);
+        else
+            RegexReplaceRowI64Kernel<false, CountUtf8, MaxSlots><<<grid, kBlockThreads, 0, stream>>>(
+                src, d_prog, d_rew, row_count, b_data.As<int64_t>(), b_val.As<uint64_t>(), d_flags);
+    }
+    if (HipFail(hipGetLastError()) ||
+        HipFail(hipMemcpyAsync(h_flags, d_flags, 8u, hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TQEX_STRING_ERR_KERNEL_LAUNCH;
+    }
+    guard.dirty = false;
+    if (h_flags[1] != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
+    dst_out->dtype = TQEX_TCR_I64;
+    dst_out->storage_kind = TQEX_TCR_STORAGE_FLAT;
+    dst_out->row_count = row_count;
+    dst_out->byte_count = row_count * sizeof(int64_t);
+    dst_out->data = b_data.Release();
+    dst_out->valid_bits = (h_flags[0] != 0u) ? static_cast<uint64_t *>(b_val.Release()) : nullptr;
+    dst_out->has_nulls = (h_flags[0] != 0u) ? 1u : 0u;
+    return TQEX_STRING_OK;
+}
+
+template <uint32_t MaxSlots>
+inline int32_t TryDictRegexReplaceTyped(const DictPushdownHost &dph,
+                                        const RegexProgramDev *d_prog,
+                                        const RegexRewriteDev *d_rew, uint64_t row_count,
+                                        TqexTcrColumnView *dst_out, int32_t device_id,
+                                        hipStream_t stream) {
+    const uint32_t n_ent = dph.dev.total_entries;
+    ScopedTcrBuf b_elen(device_id), b_eerr(device_id), b_eoff(device_id), b_etotal(device_id),
+        b_escan(device_id), b_ebytes(device_id);
+    unsigned long long h_etotal = 0ULL;
+    StreamSyncGuard guard(stream);
+    if (!b_elen.Alloc(static_cast<uint64_t>(n_ent) * sizeof(uint32_t)) ||
+        !b_eerr.Alloc(static_cast<uint64_t>(n_ent)) ||
+        !b_eoff.Alloc((static_cast<uint64_t>(n_ent) + 1ULL) * sizeof(uint32_t)) ||
+        !b_etotal.Alloc(sizeof(unsigned long long))) {
+        return kDictPushdownFallback;
+    }
+    guard.dirty = true;
+    size_t escan_bytes = 0u;
+    if (HipFail(hipMemsetAsync(b_etotal.ptr, 0, sizeof(unsigned long long), stream)) ||
+        HipFail(tqex_tcr_prim::InclusiveSum(nullptr, escan_bytes, b_elen.As<uint32_t>(),
+                                            b_eoff.As<uint32_t>() + 1, n_ent, stream)) ||
+        !b_escan.Alloc(escan_bytes)) {
+        return kDictPushdownFallback;
+    }
+    const uint32_t egrid = GridBlocksFor(n_ent);
+    auto *d_etotal = b_etotal.As<unsigned long long>();
+    RegexReplaceDictMeasureKernel<MaxSlots><<<egrid, kBlockThreads, 0, stream>>>(
+        dph.dev, d_prog, d_rew, b_elen.As<uint32_t>(), b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(),
+        d_etotal);
+    if (HipFail(hipGetLastError()) ||
+        HipFail(tqex_tcr_prim::InclusiveSum(b_escan.ptr, escan_bytes, b_elen.As<uint32_t>(),
+                                            b_eoff.As<uint32_t>() + 1, n_ent, stream)) ||
+        HipFail(hipMemcpyAsync(&h_etotal, d_etotal, sizeof(unsigned long long),
+                               hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return kDictPushdownFallback;
+    }
+    guard.dirty = false;
+    const uint64_t dict_bytes = static_cast<uint64_t>(h_etotal);
+    if (dict_bytes > MaxDictMaterializeBytes(device_id) || dict_bytes > kMaxExtOutBytes) {
+        return kDictPushdownFallback;
+    }
+    if (dict_bytes > 0ULL) {
+        if (!b_ebytes.Alloc(dict_bytes)) return kDictPushdownFallback;
+        guard.dirty = true;
+        RegexReplaceDictWriteKernel<MaxSlots><<<egrid, kBlockThreads, 0, stream>>>(
+            dph.dev, d_prog, d_rew, b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(),
+            b_ebytes.As<uint8_t>());
+        if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+            return TQEX_STRING_ERR_KERNEL_LAUNCH;
+        }
+        guard.dirty = false;
+    }
+    return BroadcastDictVarcharOutput(dph.dev, b_ebytes.As<uint8_t>(), b_eoff.As<uint32_t>(),
+                                      b_elen.As<uint32_t>(), row_count, dst_out, device_id, stream,
+                                      b_eerr.As<uint8_t>());
+}
+
+template <uint32_t MaxSlots>
+inline int32_t LaunchRegexReplaceTyped(
+    const ExtStrInputDev &src, const std::shared_ptr<GpuVarcharNativeCompCol> &vnative,
+    const DictPushdownHost &dph, bool use_dict, const RegexProgramDev *d_prog,
+    const RegexRewriteDev *d_rew, uint64_t row_count, TqexTcrColumnView *dst_out, int32_t device_id,
+    hipStream_t stream) {
+    if ((src.kind == kInVNativeNoFsst || src.kind == kInVNativeFsst) && vnative) {
+        const int32_t hrc = RunHybridVNativeVarcharHost<RegexReplaceHybridOp<MaxSlots, false>>(
+            src, vnative, RegexReplaceDevArgs{d_prog, d_rew}, row_count, dst_out, device_id,
+            stream);
+        if (hrc != 1) return hrc;
+    }
+    if (use_dict) {
+        const int32_t drc =
+            TryDictRegexReplaceTyped<MaxSlots>(dph, d_prog, d_rew, row_count, dst_out, device_id, stream);
+        if (drc != kDictPushdownFallback) return drc;
     }
 
     const uint64_t valid_words = (row_count + 63ULL) / 64ULL;
     ScopedTcrBuf b_off(device_id), b_len(device_id), b_val(device_id), b_data(device_id),
         b_scan_tmp(device_id), b_meta(device_id);
+    struct MetaPod { uint32_t flags[2]; unsigned long long total_bytes; } h_meta{};
+    StreamSyncGuard guard(stream);
     if (!b_off.Alloc((row_count + 1ULL) * sizeof(uint32_t)) ||
         !b_len.Alloc(row_count * sizeof(uint32_t)) ||
-        !b_val.Alloc(valid_words * sizeof(uint64_t)) ||
-        !b_meta.Alloc(16u)) {
+        !b_val.Alloc(valid_words * sizeof(uint64_t)) || !b_meta.Alloc(16u)) {
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
+    guard.dirty = true;
     if (HipFail(hipMemsetAsync(b_meta.ptr, 0, 16u, stream))) return TQEX_STRING_ERR_KERNEL_LAUNCH;
     auto *d_flags = b_meta.As<uint32_t>();
     auto *d_total = reinterpret_cast<unsigned long long *>(d_flags + 2);
 
     size_t scan_tmp_bytes = 0u;
     if (HipFail(tqex_tcr_prim::InclusiveSum(nullptr, scan_tmp_bytes, b_len.As<uint32_t>(),
-                                            b_off.As<uint32_t>() + 1, static_cast<size_t>(row_count),
-                                            stream))) {
+                                            b_off.As<uint32_t>() + 1,
+                                            static_cast<size_t>(row_count), stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
     if (!b_scan_tmp.Alloc(scan_tmp_bytes)) return TQEX_STRING_ERR_DEVICE_ALLOC;
 
     const uint32_t grid = GridBlocksFor(row_count);
-    if (src.kind == kInVNativeFsst) {
+    if (src.kind == kInVNativeFsst)
         RegexReplaceRowMeasureKernel<true, MaxSlots><<<grid, kBlockThreads, 0, stream>>>(
             src, d_prog, d_rew, row_count, b_len.As<uint32_t>(), b_off.As<uint32_t>(),
             b_val.As<uint64_t>(), d_flags, d_total);
-    } else {
+    else
         RegexReplaceRowMeasureKernel<false, MaxSlots><<<grid, kBlockThreads, 0, stream>>>(
             src, d_prog, d_rew, row_count, b_len.As<uint32_t>(), b_off.As<uint32_t>(),
             b_val.As<uint64_t>(), d_flags, d_total);
-    }
-
-    struct MetaPod {
-        uint32_t flags[2];
-        unsigned long long total_bytes;
-    } h_meta{};
     if (HipFail(hipGetLastError()) ||
         HipFail(tqex_tcr_prim::InclusiveSum(b_scan_tmp.ptr, scan_tmp_bytes, b_len.As<uint32_t>(),
-                                            b_off.As<uint32_t>() + 1, static_cast<size_t>(row_count),
-                                            stream)) ||
-        HipFail(hipMemcpyAsync(&h_meta, b_meta.ptr, sizeof(h_meta), hipMemcpyDeviceToHost,
-                               stream)) ||
+                                            b_off.As<uint32_t>() + 1,
+                                            static_cast<size_t>(row_count), stream)) ||
+        HipFail(hipMemcpyAsync(&h_meta, b_meta.ptr, sizeof(h_meta), hipMemcpyDeviceToHost, stream)) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
+    guard.dirty = false;
     if ((h_meta.flags[1] & 1u) != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
     if ((h_meta.flags[1] & 2u) != 0u) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
     const uint64_t total_bytes = static_cast<uint64_t>(h_meta.total_bytes);
     if (total_bytes > kMaxExtOutBytes) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
 
     if (total_bytes > 0ULL) {
-        if (!b_data.Alloc(total_bytes)) {
-            return TQEX_STRING_ERR_DEVICE_ALLOC;
-        }
-        if (src.kind == kInVNativeFsst) {
+        if (!b_data.Alloc(total_bytes)) return TQEX_STRING_ERR_DEVICE_ALLOC;
+        guard.dirty = true;
+        if (src.kind == kInVNativeFsst)
             RegexReplaceRowWriteKernel<true, MaxSlots><<<grid, kBlockThreads, 0, stream>>>(
                 src, d_prog, d_rew, row_count, b_off.As<uint32_t>(), b_data.As<uint8_t>());
-        } else {
+        else
             RegexReplaceRowWriteKernel<false, MaxSlots><<<grid, kBlockThreads, 0, stream>>>(
                 src, d_prog, d_rew, row_count, b_off.As<uint32_t>(), b_data.As<uint8_t>());
-        }
         if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
             return TQEX_STRING_ERR_KERNEL_LAUNCH;
         }
+        guard.dirty = false;
     }
 
     dst_out->dtype = TQEX_TCR_VARCHAR;
@@ -1740,14 +2188,27 @@ inline int32_t LaunchRegexReplaceTyped(const ExtStrInputDev &src, const DictPush
     dst_out->data = b_data.Release();
     dst_out->offsets = static_cast<uint32_t *>(b_off.Release());
     dst_out->lengths = static_cast<uint32_t *>(b_len.Release());
-    if (h_meta.flags[0] != 0u) {
-        dst_out->valid_bits = static_cast<uint64_t *>(b_val.Release());
-        dst_out->has_nulls = 1u;
-    } else {
-        dst_out->valid_bits = nullptr;
-        dst_out->has_nulls = 0u;
-    }
+    dst_out->valid_bits = (h_meta.flags[0] != 0u) ? static_cast<uint64_t *>(b_val.Release()) : nullptr;
+    dst_out->has_nulls = (h_meta.flags[0] != 0u) ? 1u : 0u;
     return TQEX_STRING_OK;
+}
+
+template <uint32_t MaxSlots>
+inline int32_t DispatchRegexReplaceMode(
+    uint32_t out_mode, const ExtStrInputDev &src,
+    const std::shared_ptr<GpuVarcharNativeCompCol> &vnative, const DictPushdownHost &dph,
+    bool use_dict, const RegexProgramDev *d_prog, const RegexRewriteDev *d_rew, uint64_t row_count,
+    TqexTcrColumnView *dst_out, int32_t device_id, hipStream_t stream) {
+    if (out_mode == TQEX_RXREP_OUT_LENGTH_UTF8) {
+        return LaunchRegexReplaceLenTyped<true, MaxSlots>(
+            src, vnative, dph, use_dict, d_prog, d_rew, row_count, dst_out, device_id, stream);
+    }
+    if (out_mode == TQEX_RXREP_OUT_LENGTH_BYTES) {
+        return LaunchRegexReplaceLenTyped<false, MaxSlots>(
+            src, vnative, dph, use_dict, d_prog, d_rew, row_count, dst_out, device_id, stream);
+    }
+    return LaunchRegexReplaceTyped<MaxSlots>(
+        src, vnative, dph, use_dict, d_prog, d_rew, row_count, dst_out, device_id, stream);
 }
 
 inline int32_t EvalRegexReplaceHost(const TqexTcrColumnView *src_col, const char *h_pattern,
@@ -1761,9 +2222,14 @@ inline int32_t EvalRegexReplaceHost(const TqexTcrColumnView *src_col, const char
     if (rewrite_len > 0u && !h_rewrite) return TQEX_STRING_ERR_INVALID_ARG;
     if (options_len > 0u && !h_options_or_null) return TQEX_STRING_ERR_INVALID_ARG;
 
-    bool ci = false;
-    bool dotall = false;
-    bool global = false;
+    uint32_t out_mode = TQEX_RXREP_OUT_VARCHAR;
+    if (dst_out->dtype == TQEX_TCR_I64 && dst_out->ref_table_hash == TQEX_RXREP_OUT_MODE_MAGIC &&
+        (dst_out->ref_col_idx == TQEX_RXREP_OUT_LENGTH_UTF8 ||
+         dst_out->ref_col_idx == TQEX_RXREP_OUT_LENGTH_BYTES)) {
+        out_mode = dst_out->ref_col_idx;
+    }
+
+    bool ci = false, dotall = false, global = false;
     for (uint32_t i = 0u; i < options_len; ++i) {
         const char o = h_options_or_null[i];
         if (o == 'i') ci = true;
@@ -1785,8 +2251,9 @@ inline int32_t EvalRegexReplaceHost(const TqexTcrColumnView *src_col, const char
     RegexProgramDev h_prog{};
     RegexHostCompiler comp(reinterpret_cast<const uint8_t *>(h_pattern), pattern_len, ci, dotall,
                            group_slot_map, h_prog);
-    if (!comp.Compile()) return TQEX_STRING_ERR_UNSUPPORTED_OP;
-    if (max_group_ref > h_prog.num_groups) return TQEX_STRING_ERR_UNSUPPORTED_OP;
+    if (!comp.Compile() || max_group_ref > h_prog.num_groups) {
+        return TQEX_STRING_ERR_UNSUPPORTED_OP;
+    }
 
     const int32_t dev_rc = ValidateDevice(device_id);
     if (dev_rc != TQEX_STRING_OK) return dev_rc;
@@ -1799,22 +2266,30 @@ inline int32_t EvalRegexReplaceHost(const TqexTcrColumnView *src_col, const char
     if (res_rc != TQEX_STRING_OK) return res_rc;
 
     uint64_t row_count = 0ULL;
-    const int32_t sl_rc =
-        ApplySliceToExtStrInput(src, slice_row_offset, slice_row_count, row_count);
+    const int32_t sl_rc = ApplySliceToExtStrInput(src, slice_row_offset, slice_row_count, row_count);
     if (sl_rc != TQEX_STRING_OK) return sl_rc;
 
     std::memset(dst_out, 0, sizeof(*dst_out));
     if (row_count == 0ULL) {
-        dst_out->dtype = TQEX_TCR_VARCHAR;
+        dst_out->dtype = (out_mode == TQEX_RXREP_OUT_VARCHAR) ? TQEX_TCR_VARCHAR : TQEX_TCR_I64;
         dst_out->storage_kind = TQEX_TCR_STORAGE_FLAT;
         return TQEX_STRING_OK;
     }
 
-    hipStream_t stream = nullptr;
+    DefaultStreamFence fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, kScratchAlign, device_id);
+    if (!sc || !sc.Ensure(kScratchAlign, kScratchAlign, device_id)) return TQEX_STRING_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+
     ScopedTcrBuf b_prog(device_id), b_rew(device_id);
+    DictPushdownHost dph(device_id);
+    StreamSyncGuard guard(stream);
+
     if (!b_prog.Alloc(sizeof(RegexProgramDev)) || !b_rew.Alloc(sizeof(RegexRewriteDev))) {
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
+    guard.dirty = true;
     if (HipFail(hipMemcpyAsync(b_prog.ptr, &h_prog, sizeof(RegexProgramDev), hipMemcpyHostToDevice,
                                stream)) ||
         HipFail(hipMemcpyAsync(b_rew.ptr, &h_rew, sizeof(RegexRewriteDev), hipMemcpyHostToDevice,
@@ -1822,70 +2297,92 @@ inline int32_t EvalRegexReplaceHost(const TqexTcrColumnView *src_col, const char
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
 
-    DictPushdownHost dph(device_id);
-    const bool use_dict = PrepareDictPushdownHost(src, vnative, vdict, row_count, true, device_id,
-                                                  stream, dph);
+    const bool use_dict =
+        (src.kind == kInGlobalDict)
+            ? PrepareDictPushdownHost(src, vnative, vdict, row_count,
+                                      out_mode == TQEX_RXREP_OUT_VARCHAR, device_id, stream, dph)
+            : false;
 
+    const auto *d_prog = b_prog.As<RegexProgramDev>();
+    const auto *d_rew = b_rew.As<RegexRewriteDev>();
+    int32_t rc = TQEX_STRING_ERR_UNSUPPORTED_OP;
     if (h_rew.num_cap_pairs <= 1u) {
-        return LaunchRegexReplaceTyped<2u>(src, dph, use_dict, b_prog.As<RegexProgramDev>(),
-                                           b_rew.As<RegexRewriteDev>(), row_count, dst_out,
-                                           device_id, stream);
+        rc = DispatchRegexReplaceMode<2u>(out_mode, src, vnative, dph, use_dict, d_prog, d_rew,
+                                          row_count, dst_out, device_id, stream);
+    } else if (h_rew.num_cap_pairs <= 3u) {
+        rc = DispatchRegexReplaceMode<6u>(out_mode, src, vnative, dph, use_dict, d_prog, d_rew,
+                                          row_count, dst_out, device_id, stream);
+    } else {
+        rc = DispatchRegexReplaceMode<20u>(out_mode, src, vnative, dph, use_dict, d_prog, d_rew,
+                                           row_count, dst_out, device_id, stream);
     }
-    if (h_rew.num_cap_pairs <= 3u) {
-        return LaunchRegexReplaceTyped<6u>(src, dph, use_dict, b_prog.As<RegexProgramDev>(),
-                                           b_rew.As<RegexRewriteDev>(), row_count, dst_out,
-                                           device_id, stream);
-    }
-    return LaunchRegexReplaceTyped<20u>(src, dph, use_dict, b_prog.As<RegexProgramDev>(),
-                                        b_rew.As<RegexRewriteDev>(), row_count, dst_out, device_id,
-                                        stream);
+    if (rc == TQEX_STRING_OK) guard.dirty = false;
+    return rc;
 }
 
-// O(|dict|) LocalDict + GlobalDict pushdown for REGEXP_MATCHES / REGEXP_FULL_MATCH.
+// Hybrid VNative (LocalDict + SMEM FSST + Uncomp) + GlobalDict pushdown for REGEXP_MATCHES/FULL_MATCH.
 inline int32_t TryRunDictRegexpBoolHost(const ExtStrInputDev &src,
                                         const std::shared_ptr<GpuVarcharNativeCompCol> &vnative,
                                         const std::shared_ptr<GpuVarcharDictCol> &vdict,
                                         const RegexProgramDev &h_prog, uint64_t rows,
                                         TqexTcrColumnView *dst_out, int32_t device_id) {
-    hipStream_t stream = nullptr;
+    const bool is_vnative =
+        (src.kind == kInVNativeNoFsst || src.kind == kInVNativeFsst) && vnative;
+    if (!is_vnative && src.kind != kInGlobalDict) return kDictPushdownFallback;
+
+    DefaultStreamFence fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, kScratchAlign, device_id);
+    if (!sc || !sc.Ensure(kScratchAlign, kScratchAlign, device_id)) return kDictPushdownFallback;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+
+    ScopedTcrBuf b_prog(device_id), b_data(device_id), b_valid(device_id), b_epred(device_id),
+        b_flags(device_id);
     DictPushdownHost dph(device_id);
+    uint32_t h_flags[2]{0u, 0u};
+    StreamSyncGuard guard(stream);
+
+    if (!b_prog.Alloc(sizeof(RegexProgramDev))) return kDictPushdownFallback;
+    guard.dirty = true;
+    if (HipFail(hipMemcpyAsync(b_prog.ptr, &h_prog, sizeof(RegexProgramDev), hipMemcpyHostToDevice,
+                               stream))) {
+        return TQEX_STRING_ERR_KERNEL_LAUNCH;
+    }
+
+    if (is_vnative) {
+        const int32_t hrc = RunHybridVNativeBoolHost<RegexBoolHybridOp>(
+            src, vnative, b_prog.As<RegexProgramDev>(), rows, dst_out, device_id, stream);
+        if (hrc != 1) {
+            if (hrc == TQEX_STRING_OK) guard.dirty = false;
+            return hrc;
+        }
+    }
+
     if (!PrepareDictPushdownHost(src, vnative, vdict, rows, false, device_id, stream, dph)) {
         return kDictPushdownFallback;
     }
     const uint64_t valid_words = NumBitmaskWords(rows);
-    ScopedTcrBuf b_data(device_id), b_valid(device_id), b_prog(device_id), b_epred(device_id),
-        b_flags(device_id);
     if (!b_data.Alloc(rows) || !b_valid.Alloc(valid_words * sizeof(uint64_t)) ||
-        !b_prog.Alloc(sizeof(RegexProgramDev)) ||
         !b_epred.Alloc(static_cast<uint64_t>(dph.dev.total_entries)) || !b_flags.Alloc(8u)) {
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
-    if (HipFail(hipMemsetAsync(b_flags.ptr, 0, 8u, stream)) ||
-        HipFail(hipMemcpyAsync(b_prog.ptr, &h_prog, sizeof(RegexProgramDev), hipMemcpyHostToDevice,
-                               stream))) {
-        return TQEX_STRING_ERR_KERNEL_LAUNCH;
-    }
+    if (HipFail(hipMemsetAsync(b_flags.ptr, 0, 8u, stream))) return TQEX_STRING_ERR_KERNEL_LAUNCH;
     auto *d_flags = b_flags.As<uint32_t>();
     RegexBoolDictEntryKernel<<<GridBlocksFor(dph.dev.total_entries), kBlockThreads, 0, stream>>>(
-        dph.dev, b_prog.As<RegexProgramDev>(), b_epred.As<uint8_t>(), d_flags + 1);
+        dph.dev, b_prog.As<RegexProgramDev>(), b_epred.As<uint8_t>());
     DictBroadcastBoolKernel<<<GridBlocksFor(rows), kBlockThreads, 0, stream>>>(
         dph.dev, b_epred.As<uint8_t>(), rows, b_data.As<uint8_t>(), b_valid.As<uint64_t>(),
         d_flags);
-    uint32_t h_flags[2]{0u, 0u};
     if (HipFail(hipGetLastError()) ||
         HipFail(hipMemcpyAsync(h_flags, d_flags, 8u, hipMemcpyDeviceToHost, stream)) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
+    guard.dirty = false;
     if (h_flags[1] != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
     dst_out->data = b_data.Release();
-    if (h_flags[0] != 0u) {
-        dst_out->valid_bits = static_cast<uint64_t *>(b_valid.Release());
-        dst_out->has_nulls = 1u;
-    } else {
-        dst_out->valid_bits = nullptr;
-        dst_out->has_nulls = 0u;
-    }
+    dst_out->valid_bits = (h_flags[0] != 0u) ? static_cast<uint64_t *>(b_valid.Release()) : nullptr;
+    dst_out->has_nulls = (h_flags[0] != 0u) ? 1u : 0u;
     dst_out->row_count = rows;
     dst_out->byte_count = rows;
     return TQEX_STRING_OK;
@@ -1897,28 +2394,35 @@ inline int32_t TryRunDictRegexpExtractHost(const ExtStrInputDev &src,
                                            const std::shared_ptr<GpuVarcharDictCol> &vdict,
                                            const RegexProgramDev &h_prog, uint64_t rows,
                                            TqexTcrColumnView *dst_out, int32_t device_id) {
-    hipStream_t stream = nullptr;
+    DefaultStreamFence fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, kScratchAlign, device_id);
+    if (!sc || !sc.Ensure(kScratchAlign, kScratchAlign, device_id)) return kDictPushdownFallback;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+
     DictPushdownHost dph(device_id);
+    ScopedTcrBuf b_prog(device_id), b_erel(device_id), b_elen(device_id), b_eerr(device_id),
+        b_eoff(device_id), b_etotal(device_id), b_escan(device_id), b_ebytes(device_id);
+    unsigned long long h_etotal = 0ULL;
+    StreamSyncGuard guard(stream);
+
     if (!PrepareDictPushdownHost(src, vnative, vdict, rows, true, device_id, stream, dph)) {
         return kDictPushdownFallback;
     }
+    guard.dirty = true;
     const uint32_t n_ent = dph.dev.total_entries;
-    ScopedTcrBuf b_prog(device_id), b_erel(device_id), b_elen(device_id), b_eoff(device_id),
-        b_emeta(device_id), b_escan(device_id), b_ebytes(device_id);
-    if (!b_prog.Alloc(sizeof(RegexProgramDev)) ||
-        !b_erel.Alloc(static_cast<uint64_t>(n_ent) * sizeof(uint32_t)) ||
-        !b_elen.Alloc(static_cast<uint64_t>(n_ent) * sizeof(uint32_t)) ||
-        !b_eoff.Alloc((static_cast<uint64_t>(n_ent) + 1ULL) * sizeof(uint32_t)) ||
-        !b_emeta.Alloc(16u)) {
+    const uint64_t n64 = static_cast<uint64_t>(n_ent);
+    if (!b_prog.Alloc(sizeof(RegexProgramDev)) || !b_erel.Alloc(n64 * sizeof(uint32_t)) ||
+        !b_elen.Alloc(n64 * sizeof(uint32_t)) || !b_eerr.Alloc(n64) ||
+        !b_eoff.Alloc((n64 + 1ULL) * sizeof(uint32_t)) || !b_etotal.Alloc(sizeof(unsigned long long))) {
         return kDictPushdownFallback;
     }
-    if (HipFail(hipMemsetAsync(b_emeta.ptr, 0, 16u, stream)) ||
+    if (HipFail(hipMemsetAsync(b_etotal.ptr, 0, sizeof(unsigned long long), stream)) ||
         HipFail(hipMemcpyAsync(b_prog.ptr, &h_prog, sizeof(RegexProgramDev), hipMemcpyHostToDevice,
                                stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
-    auto *d_eflags = b_emeta.As<uint32_t>();
-    auto *d_etotal = reinterpret_cast<unsigned long long *>(d_eflags + 2);
+    auto *d_etotal = b_etotal.As<unsigned long long>();
     size_t escan_bytes = 0u;
     if (HipFail(tqex_tcr_prim::InclusiveSum(nullptr, escan_bytes, b_elen.As<uint32_t>(),
                                             b_eoff.As<uint32_t>() + 1, n_ent, stream)) ||
@@ -1928,35 +2432,34 @@ inline int32_t TryRunDictRegexpExtractHost(const ExtStrInputDev &src,
     const uint32_t egrid = GridBlocksFor(n_ent);
     RegexExtractDictMeasureKernel<<<egrid, kBlockThreads, 0, stream>>>(
         dph.dev, b_prog.As<RegexProgramDev>(), b_erel.As<uint32_t>(), b_elen.As<uint32_t>(),
-        b_eoff.As<uint32_t>(), d_eflags, d_etotal);
-    struct MetaPod {
-        uint32_t flags[2];
-        unsigned long long total_bytes;
-    } h_emeta{};
+        b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(), d_etotal);
     if (HipFail(hipGetLastError()) ||
         HipFail(tqex_tcr_prim::InclusiveSum(b_escan.ptr, escan_bytes, b_elen.As<uint32_t>(),
                                             b_eoff.As<uint32_t>() + 1, n_ent, stream)) ||
-        HipFail(hipMemcpyAsync(&h_emeta, b_emeta.ptr, sizeof(h_emeta), hipMemcpyDeviceToHost,
-                               stream)) ||
+        HipFail(hipMemcpyAsync(&h_etotal, d_etotal, sizeof(unsigned long long),
+                               hipMemcpyDeviceToHost, stream)) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
-    if (h_emeta.flags[1] != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
-    const uint64_t dict_bytes = static_cast<uint64_t>(h_emeta.total_bytes);
+    guard.dirty = false;
+    const uint64_t dict_bytes = static_cast<uint64_t>(h_etotal);
     if (dict_bytes > MaxDictMaterializeBytes(device_id) || dict_bytes > kMaxExtOutBytes) {
         return kDictPushdownFallback;
     }
     if (dict_bytes > 0ULL) {
         if (!b_ebytes.Alloc(dict_bytes)) return kDictPushdownFallback;
+        guard.dirty = true;
         RegexExtractDictWriteKernel<<<egrid, kBlockThreads, 0, stream>>>(
             dph.dev, b_erel.As<uint32_t>(), b_elen.As<uint32_t>(), b_eoff.As<uint32_t>(),
             b_ebytes.As<uint8_t>());
         if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
             return TQEX_STRING_ERR_KERNEL_LAUNCH;
         }
+        guard.dirty = false;
     }
     return BroadcastDictVarcharOutput(dph.dev, b_ebytes.As<uint8_t>(), b_eoff.As<uint32_t>(),
-                                      b_elen.As<uint32_t>(), rows, dst_out, device_id, stream);
+                                      b_elen.As<uint32_t>(), rows, dst_out, device_id, stream,
+                                      b_eerr.As<uint8_t>());
 }
 
 } // namespace tqex_string_ext

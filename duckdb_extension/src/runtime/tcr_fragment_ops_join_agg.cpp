@@ -25,6 +25,7 @@
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 
@@ -45,6 +46,80 @@ namespace tqex {
 void EnsureHostTableUploadedToGpu(TcrExecRuntimeState &state, TcrDeviceTable &tbl);
 
 namespace {
+
+bool TryUnwrapBijectiveCompressIntegral(const Expression &expr,
+                                        const BoundColumnRefExpression *&inner_ref_out,
+                                        uint64_t &domain_cap_out) {
+    inner_ref_out = nullptr;
+    domain_cap_out = 0ULL;
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
+        return false;
+    }
+    const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+    if (fn.children.size() != 2u || !fn.children[0] || !fn.children[1] ||
+        fn.children[0]->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+        fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+        return false;
+    }
+    const std::string lname = StringUtil::Lower(fn.function.name);
+    uint64_t cap = 0ULL;
+    if (lname == "__internal_compress_integral_utinyint" &&
+        fn.return_type.id() == LogicalTypeId::UTINYINT) {
+        cap = 257ULL;
+    } else if (lname == "__internal_compress_integral_usmallint" &&
+               fn.return_type.id() == LogicalTypeId::USMALLINT) {
+        cap = 65537ULL;
+    } else if (lname == "__internal_compress_integral_uinteger" &&
+               fn.return_type.id() == LogicalTypeId::UINTEGER) {
+        cap = 0ULL;
+    } else if (lname == "__internal_compress_integral_ubigint" &&
+               fn.return_type.id() == LogicalTypeId::UBIGINT) {
+        cap = 0ULL;
+    } else {
+        return false;
+    }
+    const BoundColumnRefExpression &cr = fn.children[0]->Cast<BoundColumnRefExpression>();
+    const Value &min_val = fn.children[1]->Cast<BoundConstantExpression>().value;
+    if (cr.depth != 0 || !cr.return_type.IsIntegral() || min_val.IsNull() ||
+        min_val.type() != cr.return_type ||
+        GetTypeIdSize(fn.return_type.InternalType()) >=
+            GetTypeIdSize(cr.return_type.InternalType())) {
+        return false;
+    }
+    inner_ref_out = &cr;
+    domain_cap_out = cap;
+    return true;
+}
+
+uint64_t IntegralTypeDomainCap(const LogicalType &lt) {
+    switch (lt.id()) {
+    case LogicalTypeId::BOOLEAN:
+        return 3ULL;
+    case LogicalTypeId::TINYINT:
+    case LogicalTypeId::UTINYINT:
+        return 257ULL;
+    case LogicalTypeId::SMALLINT:
+    case LogicalTypeId::USMALLINT:
+        return 65537ULL;
+    default:
+        return 0ULL;
+    }
+}
+
+TqexTcrTableDesc BuildTableDescAllowIndexedJoinAgg(const TcrDeviceTable &tbl,
+                                                   std::vector<TqexTcrColumnView> &views_out) {
+    views_out.clear();
+    views_out.reserve(tbl.columns.size());
+    for (size_t c = 0u; c < tbl.columns.size(); ++c) {
+        views_out.push_back(tbl.columns[c].MakeViewAllowIndexed());
+    }
+    TqexTcrTableDesc desc;
+    std::memset(&desc, 0, sizeof(desc));
+    desc.num_cols = static_cast<uint32_t>(views_out.size());
+    desc.row_count = tbl.row_count;
+    desc.cols = views_out.empty() ? nullptr : &views_out[0];
+    return desc;
+}
 
 struct StarJoinStageInfo {
     const TcrExecNode *join_node;
@@ -789,22 +864,76 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
     std::vector<TqexGroupKeySpec> agg_key_specs(nk);
     std::vector<LoweredExprProgram> agg_key_progs(nk);
     std::vector<TqexTcrDType> out_key_dtypes(nk, TQEX_TCR_I64);
+    std::vector<LogicalType> out_key_ltypes(nk, LogicalType::BIGINT);
+    std::vector<unique_ptr<Expression> > deferred_compress_exprs(nk);
+    uint64_t key_domain_cap = (nk > 0u) ? 1ULL : 0ULL;
+    bool domain_cap_known = (nk > 0u);
+    bool all_keys_from_builds = (nk > 0u);
+    uint64_t build_key_domain_cap = (nk > 0u) ? 1ULL : 0ULL;
+
     for (uint32_t k = 0u; k < nk; ++k) {
         std::memset(&agg_key_specs[k], 0, sizeof(TqexGroupKeySpec));
-        if (!TryMapLogicalTypeToBridgeDType(inlined_groups[k]->return_type, out_key_dtypes[k])) {
+        const BoundColumnRefExpression *unwrapped_cr = nullptr;
+        uint64_t comp_cap = 0ULL;
+        const bool is_unwrapped_comp =
+            TryUnwrapBijectiveCompressIntegral(*inlined_groups[k], unwrapped_cr, comp_cap);
+        const LogicalType &eff_ltype =
+            is_unwrapped_comp ? unwrapped_cr->return_type : inlined_groups[k]->return_type;
+        if (!TryMapLogicalTypeToBridgeDType(eff_ltype, out_key_dtypes[k])) {
             return false;
         }
-        if (inlined_groups[k]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-            const BoundColumnRefExpression &cr =
-                inlined_groups[k]->Cast<BoundColumnRefExpression>();
+        out_key_ltypes[k] = eff_ltype;
+
+        uint64_t k_dom = is_unwrapped_comp ? comp_cap : IntegralTypeDomainCap(eff_ltype);
+        if (k_dom == 0ULL) {
+            k_dom = IntegralTypeDomainCap(inlined_groups[k]->return_type);
+        }
+        if (k_dom == 0ULL) {
+            domain_cap_known = false;
+        } else if (domain_cap_known) {
+            if (key_domain_cap > 1048576ULL / k_dom) {
+                domain_cap_known = false;
+            } else {
+                key_domain_cap *= k_dom;
+            }
+        }
+
+        const BoundColumnRefExpression *raw_cr = nullptr;
+        if (is_unwrapped_comp) {
+            raw_cr = unwrapped_cr;
+        } else if (inlined_groups[k]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+            raw_cr = &inlined_groups[k]->Cast<BoundColumnRefExpression>();
+        }
+
+        if (raw_cr != nullptr) {
             std::unordered_map<uint64_t, uint32_t>::const_iterator it =
-                combined_bind_map.find(PackSipBindingKey(cr.binding));
+                combined_bind_map.find(PackSipBindingKey(raw_cr->binding));
             if (it == combined_bind_map.end()) {
                 return false;
             }
             agg_key_specs[k].col_idx = it->second;
             agg_key_specs[k].is_expr = 0u;
+            if (is_unwrapped_comp) {
+                unique_ptr<Expression> def_cp = inlined_groups[k]->Copy();
+                BoundFunctionExpression &dfn = def_cp->Cast<BoundFunctionExpression>();
+                dfn.children[0] = make_uniq<BoundColumnRefExpression>(
+                    raw_cr->return_type, ColumnBinding(0, 0));
+                deferred_compress_exprs[k] = std::move(def_cp);
+            }
+            std::unordered_map<uint64_t, std::pair<uint32_t, uint32_t> >::const_iterator oit =
+                bind_to_owner.find(PackSipBindingKey(raw_cr->binding));
+            if (oit != bind_to_owner.end() && oit->second.first < S) {
+                const uint64_t bcap = build_tables[oit->second.first].row_count + 1ULL;
+                if (bcap > 0ULL && build_key_domain_cap <= 1048576ULL / bcap) {
+                    build_key_domain_cap *= bcap;
+                } else {
+                    all_keys_from_builds = false;
+                }
+            } else {
+                all_keys_from_builds = false;
+            }
         } else {
+            all_keys_from_builds = false;
             if (!LowerExprToCombinedMultiTableProg(*inlined_groups[k], combined_bind_map,
                                                    total_combined_cols,
                                                    ExprLoweringSite::GROUP_BY_KEY,
@@ -851,15 +980,30 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
             EnsureTableFlatOnGpu(build_tables[s], state.device_id);
         }
         EnsureTableFlatOnGpu(probe_table, state.device_id);
+    } else {
+        for (uint32_t s = 0u; s < S; ++s) {
+            for (size_t c = 0u; c < build_tables[s].columns.size(); ++c) {
+                TcrDeviceColumn &col = build_tables[s].columns[c];
+                if (col.IsIndexedStoreRef() && !col.CanUseIndexedFlexStr()) {
+                    EnsureFlatOnGpu(col, state.device_id);
+                }
+            }
+        }
+        for (size_t c = 0u; c < probe_table.columns.size(); ++c) {
+            TcrDeviceColumn &col = probe_table.columns[c];
+            if (col.IsIndexedStoreRef() && !col.CanUseIndexedFlexStr()) {
+                EnsureFlatOnGpu(col, state.device_id);
+            }
+        }
     }
 
     std::vector<std::vector<TqexTcrColumnView> > build_views_vec(S);
     std::vector<TqexTcrTableDesc> build_descs(S);
     for (uint32_t s = 0u; s < S; ++s) {
-        build_descs[s] = build_tables[s].BuildTableDesc(build_views_vec[s]);
+        build_descs[s] = BuildTableDescAllowIndexedJoinAgg(build_tables[s], build_views_vec[s]);
     }
     std::vector<TqexTcrColumnView> probe_views;
-    const TqexTcrTableDesc probe_desc = probe_table.BuildTableDesc(probe_views);
+    const TqexTcrTableDesc probe_desc = BuildTableDescAllowIndexedJoinAgg(probe_table, probe_views);
 
     // Optional L2-bounded SIP Bloom pushdown inside Star Join->Agg (gated by FP <= 50%).
     // Preserve PlanProbeReduction on S == 1 small/medium INNER joins by only attaching Bloom
@@ -871,6 +1015,9 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
             const uint64_t brows = build_tables[s].row_count;
             if (brows == 0ULL || stage_plans[s].num_keys == 0u ||
                 stage_plans[s].num_keys > TQEX_HASH_JOIN_MAX_KEYS) {
+                continue;
+            }
+            if (brows <= 4096ULL) {
                 continue;
             }
             const bool is_s1_small_inner =
@@ -914,13 +1061,26 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
     stage_plans[S - 1u].enable_zero_mat_agg_sink = 1u;
     stage_plans[S - 1u].chained_agg_plan_or_null = &agg_plan;
 
-    uint64_t gcap = (nk == 0u)
-                        ? 1ULL
-                        : std::min<uint64_t>(
-                              1048576ULL,
-                              std::max<uint64_t>(
-                                  1024ULL,
-                                  (agg_plan.ndv_hint > 0ULL ? agg_plan.ndv_hint * 2ULL : 4096ULL)));
+    uint64_t gcap = 1ULL;
+    if (nk > 0u) {
+        const uint64_t hint_cap =
+            (agg_plan.ndv_hint > 0ULL) ? std::min<uint64_t>(1048576ULL, agg_plan.ndv_hint * 2ULL)
+                                       : 4096ULL;
+        uint64_t upper_bound = 1048576ULL;
+        if (domain_cap_known && key_domain_cap > 0ULL) {
+            upper_bound = std::min<uint64_t>(upper_bound, key_domain_cap);
+        }
+        if (all_keys_from_builds && build_key_domain_cap > 0ULL) {
+            upper_bound = std::min<uint64_t>(upper_bound, build_key_domain_cap);
+        }
+        if (S == 1u && build_tables[0].row_count <= 4096ULL) {
+            upper_bound = std::min<uint64_t>(upper_bound, 65536ULL);
+        }
+        const uint64_t floor_cap = std::min<uint64_t>(upper_bound, 1024ULL);
+        gcap = std::max<uint64_t>(std::max<uint64_t>(64ULL, floor_cap),
+                                  std::min<uint64_t>(upper_bound, hint_cap));
+        agg_plan.ndv_hint = std::min<uint64_t>(agg_plan.ndv_hint, gcap);
+    }
     std::vector<uint64_t> key_vcaps(nk, 4096ULL);
 
     std::vector<TcrDeviceColumn> out_key_cols;
@@ -937,7 +1097,7 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
         std::vector<TqexTcrColumnView> out_key_views(nk);
         for (uint32_t k = 0u; k < nk; ++k) {
             const uint64_t vc = (out_key_dtypes[k] == TQEX_TCR_VARCHAR) ? key_vcaps[k] : 0ULL;
-            out_key_cols.push_back(AllocateDeviceColumn(inlined_groups[k]->return_type,
+            out_key_cols.push_back(AllocateDeviceColumn(out_key_ltypes[k],
                                                         out_key_dtypes[k], gcap, vc, true,
                                                         state.device_id));
             out_key_views[k] = out_key_cols[k].MakeMutableView();
@@ -1018,6 +1178,22 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
     res.columns.reserve(nk + na);
 
     for (uint32_t k = 0u; k < nk; ++k) {
+        if (deferred_compress_exprs[k]) {
+            if (res.row_count == 0ULL) {
+                TqexTcrDType cdt = TQEX_TCR_U8;
+                TryMapLogicalTypeToBridgeDType(deferred_compress_exprs[k]->return_type, cdt);
+                out_key_cols[k] = AllocateDeviceColumn(deferred_compress_exprs[k]->return_type,
+                                                       cdt, 0ULL, 0ULL, true, state.device_id);
+            } else {
+                TcrDeviceTable single_tbl;
+                single_tbl.row_count = res.row_count;
+                single_tbl.device_id = state.device_id;
+                single_tbl.bindings.push_back(ColumnBinding(0, 0));
+                single_tbl.columns.push_back(std::move(out_key_cols[k]));
+                out_key_cols[k] = EvaluateExprOnGpu(state, single_tbl, *deferred_compress_exprs[k],
+                                                    ExprLoweringSite::GROUP_BY_KEY);
+            }
+        }
         if (k < agg_node.output_types.size() &&
             out_key_cols[k].logical_type != agg_node.output_types[k]) {
             out_key_cols[k] = CastColumnOnGpu(state, out_key_cols[k], agg_node.output_types[k]);

@@ -286,7 +286,8 @@ inline int32_t ResolveCompressedOrFlatCol(const TqexTcrColumnView &v, uint64_t r
     out = CompressedFixedColDev{};
     used_comp_out = false;
 
-    if (v.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF && row_count > 0ULL && device_id == 0 &&
+    if (v.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF && v.indexed_row_ids == nullptr &&
+        row_count > 0ULL && device_id == 0 &&
         v.dtype != TQEX_TCR_VARCHAR && v.dtype != TQEX_TCR_I128) {
         const uint8_t dt = static_cast<uint8_t>(v.dtype);
         const uint8_t want_w = FixedDTypeByteWidth(dt);
@@ -295,8 +296,9 @@ inline int32_t ResolveCompressedOrFlatCol(const TqexTcrColumnView &v, uint64_t r
         auto entry = tqex_gpu_store_internal::Store().Find(ck);
         if (entry && entry->layout == tqex_gpu_store::COL_FIXED_COMP && entry->fixed_comp) {
             const auto &fc = *entry->fixed_comp;
-            // If lazy_flat is already cached in VRAM, read flat directly (zero extra work).
-            if (!fc.lazy_flat && fc.total_rows >= row_count && fc.num_segs > 0u &&
+            // If lazy_flat is already cached in VRAM, or the column contains DELTA_FOR groups
+            // (which require flat unpack), skip direct compressed scanning upfront.
+            if (!fc.lazy_flat && !fc.has_delta_for && fc.total_rows >= row_count && fc.num_segs > 0u &&
                 fc.d_segs != nullptr && fc.src_width == want_w &&
                 !IsFloatDType(dt) &&
                 (dt == TQEX_TCR_BOOL || fc.is_signed == IsSignedIntDType(dt))) {

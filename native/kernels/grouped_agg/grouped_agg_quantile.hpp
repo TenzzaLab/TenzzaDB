@@ -694,42 +694,77 @@ __global__ void ExtQuantileCountByGidKernel(GaggDeviceCol val_col, const uint64_
 
     const uint32_t tid = threadIdx.x;
     const bool direct_smem = (out_groups <= static_cast<uint64_t>(kQuantileGroupCombSlots));
-    const uint32_t init_slots =
-        direct_smem ? static_cast<uint32_t>(out_groups) : kQuantileGroupCombSlots;
+    uint32_t ng = direct_smem ? static_cast<uint32_t>(out_groups) : 0u;
+    uint32_t num_reps = 1u;
+    if (direct_smem) {
+        if (ng <= 32u) num_reps = 8u;
+        else if (ng <= 64u) num_reps = 4u;
+        else if (ng <= 128u) num_reps = 2u;
+    }
+    const uint32_t init_slots = direct_smem ? (num_reps * ng) : kQuantileGroupCombSlots;
     for (uint32_t i = tid; i < init_slots; i += kBlockThreads) {
-        s_gid[i] = direct_smem ? i : kInvalidGroupId;
+        if (!direct_smem) s_gid[i] = kInvalidGroupId;
         s_cnt[i] = 0u;
     }
     __syncthreads();
 
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; r < num_rows;
-         r += stride) {
+    uint32_t rep = 0u;
+    if (num_reps == 8u) rep = (tid >> 5u) & 7u;
+    else if (num_reps == 4u) rep = (tid >> 6u) & 3u;
+    else if (num_reps == 2u) rep = (tid >> 7u) & 1u;
+    const uint32_t rep_base = rep * ng;
+
+    uint32_t run_gid = kInvalidGroupId;
+    uint32_t run_cnt = 0u;
+    auto flush_run = [&]() {
+        if (run_cnt == 0u) return;
+        if (direct_smem) {
+            atomicAdd(&s_cnt[rep_base + run_gid], run_cnt);
+        } else {
+            const uint32_t cs = (run_gid ^ (run_gid >> 8u)) & (kQuantileGroupCombSlots - 1u);
+            uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cs]);
+            if (owner == kInvalidGroupId) {
+                const uint32_t prev = atomicCAS(&s_gid[cs], kInvalidGroupId, run_gid);
+                owner = (prev == kInvalidGroupId) ? run_gid : prev;
+            }
+            if (owner == run_gid) atomicAdd(&s_cnt[cs], run_cnt);
+            else atomicAdd(&d_grp_cnt[run_gid], run_cnt);
+        }
+        run_cnt = 0u;
+    };
+
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+    for (uint64_t r = row_begin + tid; r < row_end; r += kBlockThreads) {
         const uint32_t gid = d_row_gids[r];
         if (gid == kInvalidGroupId || static_cast<uint64_t>(gid) >= out_groups) continue;
         if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
         if (!ColRowValidFixed(val_col, r)) continue;
-
-        if (direct_smem) {
-            atomicAdd(&s_cnt[gid], 1u);
+        if (gid == run_gid) {
+            ++run_cnt;
         } else {
-            const uint32_t cs = (gid ^ (gid >> 8u)) & (kQuantileGroupCombSlots - 1u);
-            uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cs]);
-            if (owner == kInvalidGroupId) {
-                const uint32_t prev = atomicCAS(&s_gid[cs], kInvalidGroupId, gid);
-                owner = (prev == kInvalidGroupId) ? gid : prev;
-            }
-            if (owner == gid) atomicAdd(&s_cnt[cs], 1u);
-            else atomicAdd(&d_grp_cnt[gid], 1u);
+            flush_run();
+            run_gid = gid;
+            run_cnt = 1u;
         }
     }
+    flush_run();
     __syncthreads();
 
-    for (uint32_t i = tid; i < init_slots; i += kBlockThreads) {
-        const uint32_t c = s_cnt[i];
-        if (c != 0u) {
-            const uint32_t gid = s_gid[i];
-            if (gid != kInvalidGroupId) atomicAdd(&d_grp_cnt[gid], c);
+    if (direct_smem) {
+        for (uint32_t g = tid; g < ng; g += kBlockThreads) {
+            uint32_t sum = 0u;
+            for (uint32_t rp = 0u; rp < num_reps; ++rp) sum += s_cnt[rp * ng + g];
+            if (sum != 0u) atomicAdd(&d_grp_cnt[g], sum);
+        }
+    } else {
+        for (uint32_t i = tid; i < kQuantileGroupCombSlots; i += kBlockThreads) {
+            const uint32_t c = s_cnt[i];
+            if (c != 0u) {
+                const uint32_t gid = s_gid[i];
+                if (gid != kInvalidGroupId) atomicAdd(&d_grp_cnt[gid], c);
+            }
         }
     }
 }
@@ -1905,6 +1940,14 @@ inline int32_t EvalGroupedNumericQuantilesCountingScatter(
     return TQEX_GAGG_OK;
 }
 
+} // namespace
+} // namespace tqex_gagg
+
+#include "kernels/grouped_agg/grouped_agg_quantile_hist.hpp"
+
+namespace tqex_gagg {
+namespace {
+
 // ---------------------------------------------------------------------------
 // Unified Multi-Quantile Batch Entrypoint (Numeric Fixed, I128, VARCHAR)
 // ---------------------------------------------------------------------------
@@ -1969,6 +2012,17 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
                 num_rows, destinations, finished, tracker);
         }
         if (d_row_gids_or_null == nullptr) return TQEX_GAGG_ERR_INVALID_ARG;
+        if (out_groups >= 2ULL && out_groups <= static_cast<uint64_t>(kGroupedQHistMaxGroups)) {
+            const int32_t hrc =
+                Is32BitOrNarrowerDType(ad.val_col.dtype)
+                    ? EvalGroupedSmallGNumericQuantilesHistSelect<uint32_t>(
+                          stream, h_meta, ad, ext_specs, q_indices, q_count, aggs,
+                          d_row_gids_or_null, num_rows, out_groups, destinations, finished, tracker)
+                    : EvalGroupedSmallGNumericQuantilesHistSelect<uint64_t>(
+                          stream, h_meta, ad, ext_specs, q_indices, q_count, aggs,
+                          d_row_gids_or_null, num_rows, out_groups, destinations, finished, tracker);
+            if (hrc != kQuantileHistFallback) return hrc;
+        }
         if (Is32BitOrNarrowerDType(ad.val_col.dtype)) {
             return EvalGroupedNumericQuantilesCountingScatter<uint32_t, kQuantileSmemLimitU32>(
                 stream, h_meta, ad, ext_specs, q_indices, q_count, aggs, d_row_gids_or_null,

@@ -280,9 +280,6 @@ bool RequiresRecursiveGpuEval(const Expression &expr) {
                 return true;
             }
         }
-        if (fn.return_type.id() == LogicalTypeId::DECIMAL && lname == "/") {
-            return true;
-        }
         if (fn.return_type.id() == LogicalTypeId::HUGEINT &&
             lname != "__internal_decompress_integral_hugeint") {
             const bool unary_i128_ok =
@@ -403,10 +400,42 @@ bool RequiresRecursiveGpuEval(const Expression &expr) {
     }
     case ExpressionClass::BOUND_CASE: {
         const BoundCaseExpression &ce = expr.Cast<BoundCaseExpression>();
-        // Route VARCHAR CASE through recursive evaluator so store-ref VARCHAR branches
-        // use selective gather (avoiding >4 GiB full-column unpack) and inline string literals.
+        // Route VARCHAR CASE with column/computed branches through recursive evaluator so
+        // store-ref VARCHAR branches use selective gather. When all THEN/ELSE arms are short
+        // constant literals (or NULL), let E4 lower the entire CASE into one fused GPU pass.
         if (ce.return_type.id() == LogicalTypeId::VARCHAR) {
-            return true;
+            bool all_const_lits = !ce.IsVolatile();
+            size_t lit_count = 0u;
+            size_t lit_bytes = 0u;
+            auto check_const_str_arm = [&](const Expression &arm) -> bool {
+                if (arm.GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+                    return false;
+                }
+                const Value &v = arm.Cast<BoundConstantExpression>().value;
+                if (v.IsNull()) {
+                    return true;
+                }
+                if (v.type().id() != LogicalTypeId::VARCHAR) {
+                    return false;
+                }
+                const std::string &s = StringValue::Get(v);
+                ++lit_count;
+                lit_bytes += s.size();
+                return lit_count <= TQEX_EXPR_MAX_CONST_STRINGS &&
+                       lit_bytes <= TQEX_EXPR_CONST_STRING_POOL_BYTES;
+            };
+            for (size_t i = 0; all_const_lits && i < ce.case_checks.size(); ++i) {
+                if (!ce.case_checks[i].then_expr ||
+                    !check_const_str_arm(*ce.case_checks[i].then_expr)) {
+                    all_const_lits = false;
+                }
+            }
+            if (all_const_lits && ce.else_expr && !check_const_str_arm(*ce.else_expr)) {
+                all_const_lits = false;
+            }
+            if (!all_const_lits) {
+                return true;
+            }
         }
         for (size_t i = 0; i < ce.case_checks.size(); ++i) {
             if ((ce.case_checks[i].when_expr &&
@@ -462,12 +491,13 @@ TcrDeviceColumn EvaluateStringOpOnGpu(TcrExecRuntimeState &state, const LoweredS
     const TcrDeviceColumn *eff_src = &src_col;
     TcrDeviceColumn flat_holder;
     const bool force_flat_str = (state.forced_variant == "str.s2_tcr_flat");
-    if (force_flat_str && src_col.IsStoreRef()) {
+    if ((force_flat_str && src_col.IsStoreRef()) || src_col.IsIndexedStoreRef()) {
         flat_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
         eff_src = &flat_holder;
     }
 
     const bool is_compressed_src =
+        eff_src->IsDirectStoreRef() &&
         (eff_src->storage_kind == TQEX_TCR_STORAGE_VARCHAR_NATIVE_REF ||
          eff_src->storage_kind == TQEX_TCR_STORAGE_VARCHAR_DICT_REF);
     uint64_t varchar_cap = 0ULL;
@@ -602,12 +632,13 @@ bool TryEvaluateExtendedStringOpOnGpu(TcrExecRuntimeState &state, int32_t op_cod
     const TcrDeviceColumn *eff_src = &src_col;
     TcrDeviceColumn flat_holder;
     const bool force_flat_str = (state.forced_variant == "str.s2_tcr_flat");
-    if (force_flat_str && src_col.IsStoreRef()) {
+    if ((force_flat_str && src_col.IsStoreRef()) || src_col.IsIndexedStoreRef()) {
         flat_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
         eff_src = &flat_holder;
     }
 
     const bool is_compressed_src =
+        eff_src->IsDirectStoreRef() &&
         (eff_src->storage_kind == TQEX_TCR_STORAGE_VARCHAR_NATIVE_REF ||
          eff_src->storage_kind == TQEX_TCR_STORAGE_VARCHAR_DICT_REF);
     if (is_compressed_src && !force_flat_str && state.forced_variant.empty() &&
@@ -783,7 +814,8 @@ TcrDeviceColumn EvaluateLeafNodeViaDuckDB(TcrExecRuntimeState &state, const Expr
 TcrDeviceColumn EvalBinaryVmOp(TcrExecRuntimeState &state, TqexExprOp op,
                                const TcrDeviceColumn &lhs, const TcrDeviceColumn &rhs,
                                const LogicalType &out_ltype, TqexTcrDType out_dtype,
-                               uint8_t flags = 0u, uint8_t aux_u8 = 0u, uint64_t imm_u64 = 0ULL) {
+                               uint8_t flags = 0u, uint8_t aux_u8 = 0u, uint64_t imm_u64 = 0ULL,
+                               int64_t imm_i64 = 0LL) {
     TqexExprProgramDesc prog;
     std::memset(&prog, 0, sizeof(prog));
     prog.num_instructions = 3;
@@ -800,7 +832,7 @@ TcrDeviceColumn EvalBinaryVmOp(TcrExecRuntimeState &state, TqexExprOp op,
     SetInstr(prog.instructions[0], TQEX_EOP_COLUMN, 0, 0, 0, 0, static_cast<uint8_t>(lhs.dtype));
     SetInstr(prog.instructions[1], TQEX_EOP_COLUMN, 1, 1, 0, 0, static_cast<uint8_t>(rhs.dtype));
     SetInstr(prog.instructions[2], static_cast<uint8_t>(op), 2, 0, 1, 0,
-             static_cast<uint8_t>(out_dtype), flags, aux_u8, 0LL, imm_u64);
+             static_cast<uint8_t>(out_dtype), flags, aux_u8, imm_i64, imm_u64);
 
     std::vector<const TcrDeviceColumn *> ins;
     ins.push_back(&lhs);
@@ -1629,6 +1661,9 @@ TcrDeviceColumn EvaluateFunctionRecursiveOnGpu(TcrExecRuntimeState &state,
                 throw NotImplementedException("NON_BINARY_COLLATION: " + in_coll);
             }
             TcrDeviceColumn src = EvaluateExprOnGpu(state, input, *fn.children[0], site);
+            if (src.IsIndexedStoreRef()) {
+                src = MaterializeStoreRefToFlatOnGpu(src, state.device_id);
+            }
             TcrDeviceColumn compressed;
             if (TryCompressStringColumnOnGpu(src, fn.return_type, comp_dst_dt, state.device_id,
                                              compressed)) {
@@ -1893,8 +1928,8 @@ TcrDeviceColumn EvaluateFunctionRecursiveOnGpu(TcrExecRuntimeState &state,
     if (out_dt_ok && fn.children.size() == 2) {
         const bool is_dec = (fn.return_type.id() == LogicalTypeId::DECIMAL);
         const bool is_num_op =
-            (lname == "+" || lname == "-" || lname == "*" ||
-             (!is_dec && (lname == "/" || lname == "//" || lname == "%" || lname == "mod")));
+            (lname == "+" || lname == "-" || lname == "*" || lname == "/" ||
+             (!is_dec && (lname == "//" || lname == "%" || lname == "mod")));
         if (is_num_op) {
             TcrDeviceColumn l = EvaluateExprOnGpu(state, input, *fn.children[0], site);
             TcrDeviceColumn r = EvaluateExprOnGpu(state, input, *fn.children[1], site);
@@ -1902,18 +1937,29 @@ TcrDeviceColumn EvaluateFunctionRecursiveOnGpu(TcrExecRuntimeState &state,
                 const uint8_t dw = DecimalType::GetWidth(fn.return_type);
                 const uint8_t ds = DecimalType::GetScale(fn.return_type);
                 const bool i128 = (dw > 18u);
+                int64_t div_shift = 0LL;
                 TqexExprOp op = i128 ? TQEX_EOP_DECIMAL128_ADD : TQEX_EOP_DECIMAL_ADD;
                 if (lname == "-") {
                     op = i128 ? TQEX_EOP_DECIMAL128_SUB : TQEX_EOP_DECIMAL_SUBTRACT;
                 } else if (lname == "*") {
                     op = i128 ? TQEX_EOP_DECIMAL128_MUL : TQEX_EOP_DECIMAL_MULTIPLY;
+                } else if (lname == "/") {
+                    op = i128 ? TQEX_EOP_DECIMAL128_DIV : TQEX_EOP_DECIMAL_DIV;
+                    const uint8_t ls = (fn.children[0]->return_type.id() == LogicalTypeId::DECIMAL)
+                                           ? DecimalType::GetScale(fn.children[0]->return_type)
+                                           : 0u;
+                    const uint8_t rs = (fn.children[1]->return_type.id() == LogicalTypeId::DECIMAL)
+                                           ? DecimalType::GetScale(fn.children[1]->return_type)
+                                           : 0u;
+                    div_shift = static_cast<int64_t>(ds) + static_cast<int64_t>(rs) -
+                                static_cast<int64_t>(ls);
                 }
                 if ((i128 && (l.dtype == TQEX_TCR_I64 || l.dtype == TQEX_TCR_I128) &&
                      (r.dtype == TQEX_TCR_I64 || r.dtype == TQEX_TCR_I128)) ||
                     (!i128 && l.dtype == TQEX_TCR_I64 && r.dtype == TQEX_TCR_I64)) {
                     return EvalBinaryVmOp(state, op, l, r, fn.return_type, out_dt,
                                           TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW, dw,
-                                          static_cast<uint64_t>(ds));
+                                          static_cast<uint64_t>(ds), div_shift);
                 }
             } else if (l.dtype == out_dt && r.dtype == out_dt && out_dt != TQEX_TCR_VARCHAR &&
                        (out_dt != TQEX_TCR_I128 || lname == "+" || lname == "-" || lname == "*")) {
@@ -2323,8 +2369,29 @@ TcrDeviceColumn EvaluateExprRecursiveOnGpu(TcrExecRuntimeState &state, const Tcr
             }
         }
 
-        if (has_error_branch || ce.CanThrow() || ce.IsVolatile() ||
-            ce.return_type.id() != LogicalTypeId::VARCHAR) {
+        // Only force per-branch EvaluateSelectedBranch when an untaken branch contains
+        // error(), is volatile, or genuinely can throw without E3/E4 deferred error tracking.
+        // Note: lowerable CASE expressions (including short-literal VARCHAR CASE) already
+        // run via E3/E4 with exact per-register deferred error propagation (expr_row_errors.hpp).
+        bool needs_selected_branch = has_error_branch || ce.IsVolatile();
+        if (!needs_selected_branch) {
+            for (size_t i = 0; i < ce.case_checks.size(); ++i) {
+                const auto &chk = ce.case_checks[i];
+                if ((i > 0u || input.has_filter_bitmask) && chk.when_expr &&
+                    chk.when_expr->CanThrow()) {
+                    needs_selected_branch = true;
+                    break;
+                }
+                if (chk.then_expr && chk.then_expr->CanThrow()) {
+                    needs_selected_branch = true;
+                    break;
+                }
+            }
+            if (!needs_selected_branch && ce.else_expr && ce.else_expr->CanThrow()) {
+                needs_selected_branch = true;
+            }
+        }
+        if (needs_selected_branch) {
             TcrDeviceColumn remaining = MakeConstantColumnOnGpu(
                 Value::BOOLEAN(true), LogicalType::BOOLEAN, input.row_count, state.device_id);
             TcrDeviceColumn acc = MakeAllNullColumnOnGpu(ce.return_type, input.row_count,
@@ -2878,7 +2945,8 @@ TcrDeviceColumn RunCompiledProgramOnGpu(TcrExecRuntimeState &state,
         }
         remap[i] = static_cast<uint8_t>(compact_inputs.size());
         const bool direct_fixed_ref =
-            (inputs[i]->storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF &&
+            (inputs[i]->IsDirectStoreRef() &&
+             inputs[i]->storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF &&
              inputs[i]->dtype != TQEX_TCR_VARCHAR && inputs[i]->dtype != TQEX_TCR_I128);
         if (direct_fixed_ref) {
             any_fixed_store_ref = true;

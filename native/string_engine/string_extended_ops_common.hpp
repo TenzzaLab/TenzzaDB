@@ -313,6 +313,7 @@ __device__ __forceinline__ void LoadBlockVNativeSegCache(const ExtStrInputDev &i
                                                          uint64_t block_row,
                                                          uint64_t total_rows,
                                                          BlockVNativeSegCache &s_cache) {
+    __syncthreads();
     if ((in.kind == kInVNativeNoFsst || in.kind == kInVNativeFsst) &&
         in.num_segs_or_unique > 0u && block_row < total_rows) {
         if (threadIdx.x == 0u) {

@@ -137,6 +137,8 @@ typedef enum TqexExprOp {
     TQEX_EOP_ADD_MONTHS_INTERVAL = 83,
     TQEX_EOP_DECIMAL_ROUND = 84,
     TQEX_EOP_DECIMAL_TRUNC = 85,
+    TQEX_EOP_DECIMAL_DIV = 86,
+    TQEX_EOP_DECIMAL128_DIV = 87,
 } TqexExprOp;
 
 /* Compact 24-byte register-based instruction (64 * 24 = 1,536 bytes). */

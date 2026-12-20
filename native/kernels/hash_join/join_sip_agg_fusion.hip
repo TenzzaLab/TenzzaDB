@@ -452,7 +452,7 @@ int32_t ResolveSipProbeKeyCol(const TqexTcrColumnView &v, uint64_t probe_rows, u
     }
 
     if (v.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF) {
-        if (v.dtype == TQEX_TCR_VARCHAR || v.dtype == TQEX_TCR_I128) {
+        if (v.indexed_row_ids != nullptr || v.dtype == TQEX_TCR_VARCHAR || v.dtype == TQEX_TCR_I128) {
             return TQEX_JOIN_ERR_UNSUPPORTED;
         }
         if (probe_rows == 0ULL) return TQEX_JOIN_OK;
@@ -490,19 +490,21 @@ int32_t ResolveSipProbeKeyCol(const TqexTcrColumnView &v, uint64_t probe_rows, u
         tqex_gpu_store::ColKey ck{v.ref_table_hash, ref_rows, v.ref_col_idx, 0u};
         auto entry = tqex_gpu_store_internal::Store().Find(ck);
         if (!entry) return TQEX_JOIN_ERR_INVALID_ARG;
-        const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get());
+        const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get(), &v);
         if (flex.kind != 1 && flex.kind != 2) return TQEX_JOIN_ERR_UNSUPPORTED;
         if (flex.kind == 1) {
-            if (!entry->vnative || entry->vnative->total_rows < probe_rows) {
+            if (!entry->vnative || (v.indexed_row_ids == nullptr && entry->vnative->total_rows < probe_rows)) {
                 return TQEX_JOIN_ERR_INVALID_ARG;
             }
             out.has_nulls =
-                (entry->vnative->has_null || entry->vnative->null_rows > 0ULL) ? 1u : 0u;
+                (entry->vnative->has_null || entry->vnative->null_rows > 0ULL ||
+                 v.indexed_allow_null_sentinel != 0u) ? 1u : 0u;
         } else {
-            if (!entry->vdict || entry->vdict->total_rows < probe_rows) {
+            if (!entry->vdict || (v.indexed_row_ids == nullptr && entry->vdict->total_rows < probe_rows)) {
                 return TQEX_JOIN_ERR_INVALID_ARG;
             }
-            out.has_nulls = (entry->vdict->null_rows > 0ULL) ? 1u : 0u;
+            out.has_nulls =
+                (entry->vdict->null_rows > 0ULL || v.indexed_allow_null_sentinel != 0u) ? 1u : 0u;
         }
         pins.push_back(std::move(entry));
         out.flex_str = flex;

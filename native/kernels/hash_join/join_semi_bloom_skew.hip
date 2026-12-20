@@ -272,7 +272,7 @@ inline int32_t ResolveSpecKeyCol(const TqexTcrColumnView &v, uint64_t expected_r
     if (!entry) return TQEX_JOIN_ERR_INVALID_ARG;
 
     if (v.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF &&
-        v.dtype != TQEX_TCR_VARCHAR && v.dtype != TQEX_TCR_I128) {
+        v.indexed_row_ids == nullptr && v.dtype != TQEX_TCR_VARCHAR && v.dtype != TQEX_TCR_I128) {
         auto ff = tqex_gpu_store_internal::ResolveFixedColView(ck, entry, nullptr);
         if (!ff || !ff->d_data || ff->rows != expected_rows) return TQEX_JOIN_ERR_INVALID_ARG;
         if (ff->width != 1u && ff->width != 2u && ff->width != 4u && ff->width != 8u) {
@@ -293,24 +293,24 @@ inline int32_t ResolveSpecKeyCol(const TqexTcrColumnView &v, uint64_t expected_r
     }
     if ((v.storage_kind == TQEX_TCR_STORAGE_VARCHAR_NATIVE_REF ||
          v.storage_kind == TQEX_TCR_STORAGE_VARCHAR_DICT_REF) && v.dtype == TQEX_TCR_VARCHAR) {
-        const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get());
+        const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get(), &v);
         if (flex.kind != 1 && flex.kind != 2) return TQEX_JOIN_ERR_UNSUPPORTED;
-        bool any_null = false;
+        bool any_null = (v.indexed_allow_null_sentinel != 0u);
         if (flex.kind == 1) {
-            if (!entry->vnative || entry->vnative->total_rows != expected_rows) {
+            if (!entry->vnative || (v.indexed_row_ids == nullptr && entry->vnative->total_rows != expected_rows)) {
                 return TQEX_JOIN_ERR_INVALID_ARG;
             }
-            any_null = (entry->vnative->has_null != 0u || entry->vnative->null_rows > 0ULL);
+            any_null = any_null || (entry->vnative->has_null != 0u || entry->vnative->null_rows > 0ULL);
             for (uint32_t s = 0u; !any_null && s < entry->vnative->num_segs; ++s) {
                 if (entry->vnative->h_segs[s].valid_kind != tqex_gpu_store::TQEX_VALID_ALL_VALID) {
                     any_null = true;
                 }
             }
         } else {
-            if (!entry->vdict || entry->vdict->total_rows != expected_rows) {
+            if (!entry->vdict || (v.indexed_row_ids == nullptr && entry->vdict->total_rows != expected_rows)) {
                 return TQEX_JOIN_ERR_INVALID_ARG;
             }
-            any_null = (entry->vdict->null_rows > 0ULL);
+            any_null = any_null || (entry->vdict->null_rows > 0ULL);
         }
         pins.push_back(std::move(entry));
         out.str.encoding_kind = 4u;
@@ -871,7 +871,7 @@ inline int32_t ResolveBloomBuildKeyCol(const TqexTcrColumnView &v, uint64_t buil
     }
 
     if (v.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF) {
-        if (v.dtype == TQEX_TCR_VARCHAR || v.dtype == TQEX_TCR_I128) {
+        if (v.indexed_row_ids != nullptr || v.dtype == TQEX_TCR_VARCHAR || v.dtype == TQEX_TCR_I128) {
             return TQEX_JOIN_ERR_UNSUPPORTED;
         }
         if (build_rows == 0ULL) return TQEX_JOIN_OK;
@@ -909,19 +909,21 @@ inline int32_t ResolveBloomBuildKeyCol(const TqexTcrColumnView &v, uint64_t buil
         tqex_gpu_store::ColKey ck{v.ref_table_hash, ref_rows, v.ref_col_idx, 0u};
         auto entry = tqex_gpu_store_internal::Store().Find(ck);
         if (!entry) return TQEX_JOIN_ERR_INVALID_ARG;
-        const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get());
+        const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get(), &v);
         if (flex.kind != 1 && flex.kind != 2) return TQEX_JOIN_ERR_UNSUPPORTED;
         if (flex.kind == 1) {
-            if (!entry->vnative || entry->vnative->total_rows < build_rows) {
+            if (!entry->vnative || (v.indexed_row_ids == nullptr && entry->vnative->total_rows < build_rows)) {
                 return TQEX_JOIN_ERR_INVALID_ARG;
             }
             out.has_nulls =
-                (entry->vnative->has_null || entry->vnative->null_rows > 0ULL) ? 1u : 0u;
+                (entry->vnative->has_null || entry->vnative->null_rows > 0ULL ||
+                 v.indexed_allow_null_sentinel != 0u) ? 1u : 0u;
         } else {
-            if (!entry->vdict || entry->vdict->total_rows < build_rows) {
+            if (!entry->vdict || (v.indexed_row_ids == nullptr && entry->vdict->total_rows < build_rows)) {
                 return TQEX_JOIN_ERR_INVALID_ARG;
             }
-            out.has_nulls = (entry->vdict->null_rows > 0ULL) ? 1u : 0u;
+            out.has_nulls =
+                (entry->vdict->null_rows > 0ULL || v.indexed_allow_null_sentinel != 0u) ? 1u : 0u;
         }
         pins.push_back(std::move(entry));
         out.flex_str = flex;

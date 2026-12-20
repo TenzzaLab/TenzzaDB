@@ -95,6 +95,10 @@ typedef struct TqexTcrColumnView {
     uint64_t ref_table_rows;
     uint32_t ref_col_idx;
     uint32_t _pad2;
+    /* Optional deferred-gather row-ID indirection for IndexedStoreRef columns. */
+    const int32_t *indexed_row_ids;
+    uint8_t indexed_allow_null_sentinel;
+    uint8_t _pad3[7];
 } TqexTcrColumnView;
 
 typedef struct TqexTcrTableDesc {
@@ -295,6 +299,15 @@ int32_t tqex_tcr_pack_bool_to_bitmask_v1(const uint8_t *d_bool_data,
                                          uint64_t *d_dst_bits,
                                          uint8_t intersect_in_place,
                                          int32_t device_id);
+
+/* Composes deferred row-ID maps on GPU:
+ *   out_ids[i] = (allow_null_sentinel && gather_ids[i] < 0) ? -1
+ *              : (base_ids ? base_ids[gather_ids[i]] : gather_ids[i]).
+ * Returns TQEX_TCR_ERR_EMPTY_OR_BOUNDS if any non-sentinel gather_ids[i] is out of [0, base_n). */
+int32_t tqex_tcr_compose_row_ids_v1(const int32_t *base_ids, uint64_t base_n,
+                                    const int32_t *gather_ids, uint64_t out_n,
+                                    uint8_t allow_null_sentinel, int32_t *out_ids,
+                                    int32_t device_id);
 
 #ifdef __cplusplus
 }

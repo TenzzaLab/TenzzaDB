@@ -5,7 +5,7 @@
 #pragma once
 
 struct ZeroMatAggSlot { uint64_t val_lo; int64_t val_hi; uint64_t count; };
-struct ZeroMatGroupSlot { uint64_t hash64; uint32_t state, group_id; int32_t rep_rows[kMaxTablesInChain]; };
+struct alignas(64) ZeroMatGroupSlot { uint64_t hash64; uint32_t state, group_id; int32_t rep_rows[kMaxTablesInChain]; };
 struct ZeroMatKeySpecDev { uint32_t col_idx; uint8_t is_expr, dtype, _pad[2]; const InlineExprBundle *expr; };
 struct ZeroMatAggSpecDev {
     int32_t agg_op; uint32_t col_idx; uint8_t in_dt, out_dt, has_expr, has_fmask;
@@ -44,6 +44,36 @@ __device__ inline uint64_t HashStrSlice(const tqex_expr::ExprStrSlice &sl) {
     uint64_t h = 0xCBF29CE484222325ULL;
     for (uint32_t i = 0u; i < sl.len; ++i) { h ^= sl.ptr[i]; h *= 0x100000001B3ULL; }
     return SplitMix64(h ^ (static_cast<uint64_t>(sl.len) << 32u));
+}
+
+__device__ __forceinline__ bool IsZeroMatInlineFixedKey(const ZeroMatAggCtxDev &c) {
+    if (c.num_keys != 1u || c.keys[0].is_expr != 0u) return false;
+    const int32_t dt = c.raw_kcols[0].dtype;
+    return dt != TQEX_TCR_VARCHAR && dt != TQEX_TCR_I128;
+}
+
+__device__ __forceinline__ uint64_t ReadCanonicalFixedKey64(const JoinKeyColumnDevice &kc,
+                                                            uint64_t r) {
+    switch (kc.dtype) {
+    case TQEX_TCR_I8:
+    case TQEX_TCR_I16:
+    case TQEX_TCR_I32:
+    case TQEX_TCR_I64:
+        return static_cast<uint64_t>(LoadSignedI64(kc, r));
+    case TQEX_TCR_U8:
+    case TQEX_TCR_U16:
+    case TQEX_TCR_U32:
+    case TQEX_TCR_U64:
+    case TQEX_TCR_BOOL:
+        return LoadUnsignedU64(kc, r);
+    case TQEX_TCR_F32:
+        return static_cast<uint64_t>(
+            tqex_semantics::FloatTotalOrderKey(static_cast<const float *>(kc.data)[r]));
+    case TQEX_TCR_F64:
+        return tqex_semantics::DoubleTotalOrderKey(static_cast<const double *>(kc.data)[r]);
+    default:
+        return 0ULL;
+    }
 }
 
 __device__ inline uint64_t HashZeroMatRow(const ZeroMatAggCtxDev &c, const int32_t *rids) {
@@ -223,15 +253,59 @@ __device__ inline void MergeOneZeroMatSlotToGlobal(const ZeroMatAggSpecDev &as,
 struct ZeroMatBlockPreAgg {
     uint32_t mode;
     uint32_t cache_slots;
+    uint32_t last_gid;
+    uint8_t has_last_gid;
+    uint8_t has_last_key0;
+    uint8_t last_key0_null;
+    uint8_t can_reg_grp;
+    uint64_t last_raw_key0;
     uint32_t *s_tags;
     ZeroMatAggSlot *s_slots;
     uint64_t *s_red_lo;
     int64_t *s_red_hi;
     ZeroMatAggSlot reg_acc[kZeroMatMaxRegAggs];
 
+    __device__ inline void ResetRegAcc(const ZeroMatAggCtxDev &c) {
+        for (uint32_t a = 0u; a < c.num_aggs; ++a) {
+            reg_acc[a] = {(c.aggs[a].agg_op == TQEX_GAGG_OP_MIN) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL, 0LL, 0ULL};
+        }
+    }
+
+    __device__ inline void FlushHotGroup(const ZeroMatAggCtxDev &c) {
+        if (!has_last_gid) return;
+        const uint32_t gid = last_gid;
+        has_last_gid = 0u;
+        has_last_key0 = 0u;
+        if (gid >= c.group_cap) return;
+        ZeroMatAggSlot *dst = nullptr;
+        if (mode == 3u) {
+            const uint32_t slot = gid & (cache_slots - 1u);
+            uint32_t cur = static_cast<const volatile uint32_t *>(s_tags)[slot];
+            if (cur == 0xFFFFFFFFu) {
+                const uint32_t old = atomicCAS(&s_tags[slot], 0xFFFFFFFFu, gid);
+                cur = (old == 0xFFFFFFFFu) ? gid : old;
+            }
+            if (cur == gid) {
+                dst = s_slots + static_cast<size_t>(slot) * c.num_aggs;
+            }
+        }
+        if (dst == nullptr) {
+            dst = c.states + static_cast<size_t>(gid) * c.num_aggs;
+        }
+        for (uint32_t a = 0u; a < c.num_aggs; ++a) {
+            MergeOneZeroMatSlotToGlobal(c.aggs[a], reg_acc[a], dst[a]);
+        }
+    }
+
     __device__ inline void Init(const ZeroMatAggCtxDev &c, uint8_t *smem_raw, uint32_t smem_bytes) {
         mode = 0u;
         cache_slots = 0u;
+        last_gid = 0u;
+        has_last_gid = 0u;
+        has_last_key0 = 0u;
+        last_key0_null = 0u;
+        can_reg_grp = (c.num_keys > 0u && c.num_aggs <= kZeroMatMaxRegAggs) ? 1u : 0u;
+        last_raw_key0 = 0ULL;
         s_tags = nullptr;
         s_slots = nullptr;
         s_red_lo = nullptr;
@@ -366,17 +440,22 @@ struct ZeroMatBlockPreAgg {
             if (tid < c.num_aggs) {
                 MergeOneZeroMatSlotToGlobal(c.aggs[tid], s_slots[tid], c.states[tid]);
             }
-        } else if (mode == 3u) {
-            __syncthreads();
-            const uint32_t na = c.num_aggs;
-            const uint32_t tot = cache_slots * na;
-            for (uint32_t idx = tid; idx < tot; idx += kBlockThreads) {
-                const uint32_t slot = idx / na;
-                const uint32_t gid = s_tags[slot];
-                if (gid != 0xFFFFFFFFu && gid < c.group_cap) {
-                    const uint32_t a = idx - slot * na;
-                    MergeOneZeroMatSlotToGlobal(c.aggs[a], s_slots[idx],
-                                                c.states[static_cast<size_t>(gid) * na + a]);
+        } else {
+            if (can_reg_grp != 0u) {
+                FlushHotGroup(c);
+            }
+            if (mode == 3u) {
+                __syncthreads();
+                const uint32_t na = c.num_aggs;
+                const uint32_t tot = cache_slots * na;
+                for (uint32_t idx = tid; idx < tot; idx += kBlockThreads) {
+                    const uint32_t slot = idx / na;
+                    const uint32_t gid = s_tags[slot];
+                    if (gid != 0xFFFFFFFFu && gid < c.group_cap) {
+                        const uint32_t a = idx - slot * na;
+                        MergeOneZeroMatSlotToGlobal(c.aggs[a], s_slots[idx],
+                                                    c.states[static_cast<size_t>(gid) * na + a]);
+                    }
                 }
             }
         }
@@ -395,11 +474,38 @@ __device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int
         AccumulateZeroMatRowToSlot(c, rids, c.states);
         return;
     }
+    const bool inline_k0 = IsZeroMatInlineFixedKey(c);
+    bool k0_is_null = false;
+    uint64_t k0_raw = 0ULL;
+    uint64_t h = 0ULL;
+    if (inline_k0) {
+        const auto &kc = c.raw_kcols[0];
+        const int32_t r0 = rids[c.raw_ktbl[0]];
+        if (r0 < 0 || !KeyRowIsValid(kc, static_cast<uint64_t>(r0))) {
+            k0_is_null = true;
+        } else {
+            k0_raw = ReadCanonicalFixedKey64(kc, static_cast<uint64_t>(r0));
+        }
+        if (pre != nullptr && pre->can_reg_grp != 0u && pre->has_last_key0 != 0u &&
+            pre->last_key0_null == (k0_is_null ? 1u : 0u) &&
+            (k0_is_null || pre->last_raw_key0 == k0_raw)) {
+            AccumulateZeroMatRowLocal(c, rids, pre->reg_acc);
+            return;
+        }
+        h = CombineHash64(0x517CC1B727220A95ULL,
+                          k0_is_null ? 0xD1B54A32D192ED03ULL : SplitMix64(k0_raw));
+        if (h == 0ULL) h = 1ULL;
+    } else {
+        h = HashZeroMatRow(c, rids);
+    }
+
     uint32_t gid = 0u;
-    const uint64_t h = HashZeroMatRow(c, rids);
     uint64_t pos = h & c.ht_mask, probes = 0ULL; bool found = false;
     while (!found && probes <= c.ht_mask) {
-        const uint32_t st = AtomicLoadAcqU32(&c.gslots[pos].state);
+        uint32_t st = c.gslots[pos].state;
+        if (st != 2u) {
+            st = AtomicLoadAcqU32(&c.gslots[pos].state);
+        }
         if (st == 0u) {
             if (AtomicCasAcqRelU32(&c.gslots[pos].state, 0u, 1u)) {
                 const uint32_t ng = atomicAdd(c.num_groups, 1u);
@@ -421,6 +527,23 @@ __device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int
         pos = (pos + 1ULL) & c.ht_mask; ++probes;
     }
     if (!found || gid >= c.group_cap) { atomicOr(c.cap_err, 1u); return; }
+
+    if (pre != nullptr && pre->can_reg_grp != 0u) {
+        if (pre->has_last_gid == 0u || pre->last_gid != gid) {
+            pre->FlushHotGroup(c);
+            pre->ResetRegAcc(c);
+            pre->has_last_gid = 1u;
+            pre->last_gid = gid;
+        }
+        if (inline_k0) {
+            pre->has_last_key0 = 1u;
+            pre->last_key0_null = k0_is_null ? 1u : 0u;
+            pre->last_raw_key0 = k0_raw;
+        }
+        AccumulateZeroMatRowLocal(c, rids, pre->reg_acc);
+        return;
+    }
+
     if (pre != nullptr && pre->mode == 3u) {
         const uint32_t slot = gid & (pre->cache_slots - 1u);
         uint32_t cur = static_cast<const volatile uint32_t *>(pre->s_tags)[slot];
@@ -598,7 +721,7 @@ int32_t PrepareZeroMatHost(const TqexJoinPlanDesc *plan, TqexJoinResultDesc *res
     o.enabled = true; o.num_tables = ntables; o.nk = ap->num_keys; o.na = ap->num_aggs;
     o.gfmask = ap->d_global_filter_bitmask_or_null;
     o.gcap = o.nk ? std::max<uint64_t>(1ULL, ar->capacity_groups) : 1ULL;
-    o.ht_cap = o.nk ? NextPow2(std::max<uint64_t>(128ULL, std::max(o.gcap, ap->ndv_hint) * 2ULL)) : 1ULL;
+    o.ht_cap = o.nk ? NextPow2(std::max<uint64_t>(128ULL, o.gcap * 2ULL)) : 1ULL;
     o.keys.resize(o.nk); o.rkcols.resize(o.nk); o.rktbl.assign(o.nk, 0u); o.kexpr_idx.assign(o.nk, -1);
 
     for (uint32_t k = 0u; k < o.nk; ++k) {

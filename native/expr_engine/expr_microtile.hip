@@ -6,6 +6,7 @@
 // Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "expr_engine/expr_bytecode_vm.hpp"
+#include "expr_engine/expr_compressed_reader.hpp"
 #include "expr_engine/expr_wide_cast.hpp"
 #include "expr_engine/expr_row_errors.hpp"
 #include "runtime/gpu_device_profile.hpp"
@@ -159,6 +160,84 @@ __device__ inline void LoadI128FromCol(const tqex_expr::ExprDeviceCol &col, uint
 __device__ inline bool EvalCompareI128(uint8_t opcode, tqex_semantics::SignedI128 a,
                                        tqex_semantics::SignedI128 b) {
     return tqex_expr::ApplyCmpResult(opcode, tqex_semantics::CmpI128(a, b));
+}
+
+__device__ inline void EvalDecimalDivI128(uint8_t aux_u8, int64_t scale_shift,
+                                          tqex_semantics::SignedI128 a,
+                                          tqex_semantics::SignedI128 b,
+                                          tqex_semantics::SignedI128 &out, bool &out_valid,
+                                          bool &overflow) {
+    if (b.lo == 0ULL && b.hi == 0LL) {
+        out = tqex_semantics::SignedI128{0ULL, 0LL};
+        out_valid = false;
+        return;
+    }
+    const bool neg = (a.hi < 0LL) != (b.hi < 0LL);
+    uint64_t n_lo = a.lo;
+    uint64_t n_hi = static_cast<uint64_t>(a.hi);
+    if (a.hi < 0LL) {
+        n_lo = 0ULL - a.lo;
+        n_hi = ~static_cast<uint64_t>(a.hi) + ((n_lo == 0ULL) ? 1ULL : 0ULL);
+    }
+    uint64_t d_lo = b.lo;
+    uint64_t d_hi = static_cast<uint64_t>(b.hi);
+    if (b.hi < 0LL) {
+        d_lo = 0ULL - b.lo;
+        d_hi = ~static_cast<uint64_t>(b.hi) + ((d_lo == 0ULL) ? 1ULL : 0ULL);
+    }
+    if (scale_shift > 0LL) {
+        if (scale_shift > 38LL) {
+            if (n_lo != 0ULL || n_hi != 0ULL) {
+                overflow = true; out = tqex_semantics::SignedI128{0ULL, 0LL}; out_valid = false; return;
+            }
+            out = tqex_semantics::SignedI128{0ULL, 0LL}; out_valid = true; return;
+        }
+        if ((n_hi >> 63u) != 0ULL) {
+            overflow = true; out = tqex_semantics::SignedI128{0ULL, 0LL}; out_valid = false; return;
+        }
+        uint64_t p_lo = 0ULL, p_hi = 0ULL;
+        tqex_semantics::Pow10U128(static_cast<uint32_t>(scale_shift), p_lo, p_hi);
+        tqex_semantics::SignedI128 scaled{0ULL, 0LL};
+        if (!tqex_semantics::CheckedMulI128(
+                tqex_semantics::SignedI128{n_lo, static_cast<int64_t>(n_hi)},
+                tqex_semantics::SignedI128{p_lo, static_cast<int64_t>(p_hi)}, scaled)) {
+            overflow = true; out = tqex_semantics::SignedI128{0ULL, 0LL}; out_valid = false; return;
+        }
+        n_lo = scaled.lo;
+        n_hi = static_cast<uint64_t>(scaled.hi);
+    } else if (scale_shift < 0LL) {
+        const int64_t drop = -scale_shift;
+        if (drop > 38LL || (d_hi >> 63u) != 0ULL) {
+            out = tqex_semantics::SignedI128{0ULL, 0LL}; out_valid = true; return;
+        }
+        uint64_t p_lo = 0ULL, p_hi = 0ULL;
+        tqex_semantics::Pow10U128(static_cast<uint32_t>(drop), p_lo, p_hi);
+        tqex_semantics::SignedI128 scaled{0ULL, 0LL};
+        if (!tqex_semantics::CheckedMulI128(
+                tqex_semantics::SignedI128{d_lo, static_cast<int64_t>(d_hi)},
+                tqex_semantics::SignedI128{p_lo, static_cast<int64_t>(p_hi)}, scaled)) {
+            out = tqex_semantics::SignedI128{0ULL, 0LL}; out_valid = true; return;
+        }
+        d_lo = scaled.lo;
+        d_hi = static_cast<uint64_t>(scaled.hi);
+    }
+    uint64_t q_lo = 0ULL, q_hi = 0ULL, r_lo = 0ULL, r_hi = 0ULL;
+    tqex_semantics::DivModU128(n_lo, n_hi, d_lo, d_hi, q_lo, q_hi, r_lo, r_hi);
+    if ((q_hi >> 63u) != 0ULL) {
+        overflow = true; out = tqex_semantics::SignedI128{0ULL, 0LL}; out_valid = false; return;
+    }
+    tqex_semantics::SignedI128 res{q_lo, static_cast<int64_t>(q_hi)};
+    if (neg && (q_lo != 0ULL || q_hi != 0ULL)) {
+        if (!tqex_semantics::CheckedNegI128(res, res)) {
+            overflow = true; out = tqex_semantics::SignedI128{0ULL, 0LL}; out_valid = false; return;
+        }
+    }
+    const uint32_t width = (aux_u8 != 0u) ? static_cast<uint32_t>(aux_u8) : 38u;
+    if (!tqex_semantics::Decimal128FitsWidth(res, width)) {
+        overflow = true; out = tqex_semantics::SignedI128{0ULL, 0LL}; out_valid = false; return;
+    }
+    out = res;
+    out_valid = true;
 }
 
 __device__ inline void EvalArithI128(uint8_t opcode, uint8_t aux_u8, tqex_semantics::SignedI128 a,
@@ -372,11 +451,15 @@ __device__ inline const tqex_expr::ExprDeviceCol *LoadTileProgramToShared(
 // Single grid-stride launch across all `total_rows`:
 //   - LocalRegPath == true  (<=16 8B slots && <=8 16B slots): thread-private registers, ZERO global bank!
 //   - LocalRegPath == false (wide DAG >16 slots): CTA-bounded global bank indexed by persistent thread id.
-template <bool LocalRegPath>
+// BankMode: 0 = scalar registers (<=8 8B, <=2 16B, zero local-mem spill),
+//           1 = medium local regs (<=16 8B, <=8 16B), 2 = CTA-bounded global bank.
+template <uint32_t BankMode, bool HasCompInputs>
 __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
                                     const tqex_expr::ExprProgramMeta *d_meta,
                                     const TileBankPlan *d_plan,
-                                    const tqex_expr::ExprDeviceCol *d_inputs, uint32_t num_inputs,
+                                    const tqex_expr::ExprDeviceCol *d_inputs,
+                                    const tqex_expr::CompressedFixedColDev *d_comp_inputs,
+                                    uint32_t num_inputs,
                                     const uint8_t *d_string_preds, uint64_t total_rows,
                                     uint32_t bank_stride_threads, uint8_t pass_mode,
                                     uint64_t *d_bank8, TileSlot16 *d_bank16, void *dst_data,
@@ -387,6 +470,9 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
     __shared__ tqex_expr::ExprProgramMeta s_meta;
     __shared__ TileBankPlan s_plan;
     __shared__ tqex_expr::ExprDeviceCol s_inputs[tqex_expr::kExprMaxInputsInline];
+    __shared__ tqex_expr::CompressedFixedColDev
+        s_comp[HasCompInputs ? tqex_expr::kCompFixedMaxInputs : 1u];
+    __shared__ tqex_expr::BlockFixedSegCache s_seg_cache;
     __shared__ uint8_t s_valid[kBlockThreads];
     __shared__ uint64_t s_bytes[kBlockThreads];
 
@@ -394,6 +480,19 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
         d_prog, d_meta, d_plan, d_inputs, num_inputs, s_prog, s_meta, s_plan, s_inputs);
 
     const uint32_t tid = threadIdx.x;
+    const uint32_t comp_n =
+        (num_inputs < tqex_expr::kCompFixedMaxInputs) ? num_inputs : tqex_expr::kCompFixedMaxInputs;
+    if constexpr (HasCompInputs) {
+        if (comp_n > 0u && d_comp_inputs != nullptr) {
+            const uint32_t comp_words =
+                comp_n * static_cast<uint32_t>(sizeof(tqex_expr::CompressedFixedColDev) / 4u);
+            auto *sc_u = reinterpret_cast<uint32_t *>(s_comp);
+            const auto *dc_u = reinterpret_cast<const uint32_t *>(d_comp_inputs);
+            for (uint32_t i = tid; i < comp_words; i += kBlockThreads) sc_u[i] = dc_u[i];
+        }
+        __syncthreads();
+    }
+
     if (pass_mode == 1u && blockIdx.x == 0u && tid == 0u) {
         d_all_lens[total_rows] = 0u;
     }
@@ -405,16 +504,26 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
 
     uint32_t local_overflow = 0u;
     uint32_t local_null = 0u;
+    bool local_comp_fb = false;
     uint64_t thread_bytes = 0ULL;
 
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
          block_row < total_rows; block_row += block_stride) {
+        if constexpr (HasCompInputs) {
+            const uint64_t block_last = (block_row + kBlockThreads - 1ULL < total_rows)
+                                            ? (block_row + kBlockThreads - 1ULL)
+                                            : (total_rows - 1ULL);
+            tqex_expr::LoadBlockFixedSegCache(s_comp, comp_n, block_row, block_last, s_seg_cache);
+        }
         const uint64_t row = block_row + static_cast<uint64_t>(tid);
         uint8_t valid_flag = 0u;
 
         if (row < total_rows) {
-            uint64_t l_bank8[LocalRegPath ? 16u : 1u]{};
-            TileSlot16 l_bank16[LocalRegPath ? 8u : 1u]{};
+            uint64_t r8_0 = 0ULL, r8_1 = 0ULL, r8_2 = 0ULL, r8_3 = 0ULL;
+            uint64_t r8_4 = 0ULL, r8_5 = 0ULL, r8_6 = 0ULL, r8_7 = 0ULL;
+            TileSlot16 r16_0{0ULL, 0ULL}, r16_1{0ULL, 0ULL};
+            uint64_t l_bank8[(BankMode == 1u) ? 16u : 1u]{};
+            TileSlot16 l_bank16[(BankMode == 1u) ? 8u : 1u]{};
             uint64_t valid_mask = 0ULL;
             uint64_t pending = 0ULL;
             bool overflow = false;
@@ -426,7 +535,19 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
             };
             auto read_u64 = [&](uint8_t r) -> uint64_t {
                 const uint8_t sl = s_plan.reg_slot[r];
-                if constexpr (LocalRegPath) {
+                if constexpr (BankMode == 0u) {
+                    if (s_plan.reg_is_wide[r] != 0u) return (sl == 0u) ? r16_0.lo : r16_1.lo;
+                    switch (sl) {
+                    case 0u: return r8_0;
+                    case 1u: return r8_1;
+                    case 2u: return r8_2;
+                    case 3u: return r8_3;
+                    case 4u: return r8_4;
+                    case 5u: return r8_5;
+                    case 6u: return r8_6;
+                    default: return r8_7;
+                    }
+                } else if constexpr (BankMode == 1u) {
                     return (s_plan.reg_is_wide[r] != 0u) ? l_bank16[sl].lo : l_bank8[sl];
                 } else {
                     const size_t idx = static_cast<size_t>(sl) * stride_elems + bank_tid;
@@ -435,7 +556,23 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
             };
             auto write_u64 = [&](uint8_t r, uint64_t v) {
                 const uint8_t sl = s_plan.reg_slot[r];
-                if constexpr (LocalRegPath) {
+                if constexpr (BankMode == 0u) {
+                    if (s_plan.reg_is_wide[r] != 0u) {
+                        if (sl == 0u) r16_0.lo = v;
+                        else r16_1.lo = v;
+                        return;
+                    }
+                    switch (sl) {
+                    case 0u: r8_0 = v; break;
+                    case 1u: r8_1 = v; break;
+                    case 2u: r8_2 = v; break;
+                    case 3u: r8_3 = v; break;
+                    case 4u: r8_4 = v; break;
+                    case 5u: r8_5 = v; break;
+                    case 6u: r8_6 = v; break;
+                    default: r8_7 = v; break;
+                    }
+                } else if constexpr (BankMode == 1u) {
                     if (s_plan.reg_is_wide[r] != 0u) l_bank16[sl].lo = v;
                     else l_bank8[sl] = v;
                 } else {
@@ -446,7 +583,9 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
             };
             auto read_slot16 = [&](uint8_t r) -> TileSlot16 {
                 const uint8_t sl = s_plan.reg_slot[r];
-                if constexpr (LocalRegPath) {
+                if constexpr (BankMode == 0u) {
+                    return (sl == 0u) ? r16_0 : r16_1;
+                } else if constexpr (BankMode == 1u) {
                     return l_bank16[sl];
                 } else {
                     return d_bank16[static_cast<size_t>(sl) * stride_elems + bank_tid];
@@ -454,7 +593,10 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
             };
             auto write_slot16 = [&](uint8_t r, const TileSlot16 &t) {
                 const uint8_t sl = s_plan.reg_slot[r];
-                if constexpr (LocalRegPath) {
+                if constexpr (BankMode == 0u) {
+                    if (sl == 0u) r16_0 = t;
+                    else r16_1 = t;
+                } else if constexpr (BankMode == 1u) {
                     l_bank16[sl] = t;
                 } else {
                     d_bank16[static_cast<size_t>(sl) * stride_elems + bank_tid] = t;
@@ -490,7 +632,16 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
                         write_slot16(dst, PackStrSlice(sl));
                     } else {
                         uint64_t val = 0ULL;
-                        tqex_expr::LoadScalar64FromCol(inputs[s0], row, val, v);
+                        if constexpr (HasCompInputs) {
+                            if (s0 < comp_n && s_comp[s0].is_compressed != 0u) {
+                                tqex_expr::LoadCompressedFixedScalar64Dev(
+                                    s_comp[s0], s0, row, &s_seg_cache, val, v, local_comp_fb);
+                            } else {
+                                tqex_expr::LoadScalar64FromCol(inputs[s0], row, val, v);
+                            }
+                        } else {
+                            tqex_expr::LoadScalar64FromCol(inputs[s0], row, val, v);
+                        }
                         write_u64(dst, val);
                     }
                     set_valid(dst, v);
@@ -569,6 +720,35 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
                             write_u64(dst, res);
                             set_valid(dst, rv);
                         }
+                    }
+                    break;
+                }
+                case TQEX_EOP_DECIMAL_DIV:
+                case TQEX_EOP_DECIMAL128_DIV: {
+                    if (ins.result_type == TQEX_TCR_I128) {
+                        if (!get_valid(s0) || !get_valid(s1)) {
+                            write_slot16(dst, TileSlot16{0ULL, 0ULL});
+                            set_valid(dst, false);
+                        } else {
+                            const auto a = read_i128_any(s0, s0_dt);
+                            const auto b = read_i128_any(s1, s1_dt);
+                            tqex_semantics::SignedI128 res{0ULL, 0LL};
+                            bool rv = true;
+                            EvalDecimalDivI128(ins.aux_u8, ins.imm_i64, a, b, res, rv, overflow);
+                            write_slot16(dst, PackI128(res));
+                            set_valid(dst, rv);
+                        }
+                    } else if (!get_valid(s0) || !get_valid(s1)) {
+                        write_u64(dst, 0ULL);
+                        set_valid(dst, false);
+                    } else {
+                        uint64_t res = 0ULL;
+                        bool rv = true;
+                        tqex_expr::EvalArith64(TQEX_EOP_DECIMAL_DIV, ins.result_type, s0_dt, s1_dt,
+                                               ins.aux_u8, ins.imm_i64, read_u64(s0), read_u64(s1),
+                                               res, rv, overflow);
+                        write_u64(dst, res);
+                        set_valid(dst, rv);
                     }
                     break;
                 }
@@ -1152,6 +1332,9 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
     if (pass_mode != 2u) {
         if (local_overflow != 0u) RecordDeviceOverflow(&d_flags[0]);
         if (local_null != 0u) atomicOr(&d_flags[1], 1u);
+        if constexpr (HasCompInputs) {
+            if (local_comp_fb) atomicOr(&d_flags[2], 1u);
+        }
     }
 }
 
@@ -1215,22 +1398,31 @@ int32_t ComputeMicroTileWorkspace(const TileBankPlan &plan, uint32_t num_inputs,
     }
 }
 
-int32_t DispatchMicroTile(const TqexExprProgramDesc *prog, const tqex_expr::ExprProgramMeta &meta,
-                          const TqexTcrColumnView *inputs, uint32_t num_inputs,
-                          const uint8_t *d_string_preds, uint64_t row_count,
-                          TqexTcrColumnView *dst_out, int32_t device_id) {
+int32_t DispatchMicroTileImpl(const TqexExprProgramDesc *prog,
+                              const tqex_expr::ExprProgramMeta &meta,
+                              const TqexTcrColumnView *inputs, uint32_t num_inputs,
+                              const uint8_t *d_string_preds, uint64_t row_count,
+                              TqexTcrColumnView *dst_out, int32_t device_id, bool allow_comp,
+                              bool &comp_fallback_out) {
+    comp_fallback_out = false;
     TileBankPlan plan{};
     BuildTileBankPlan(*prog, meta, plan);
 
     const bool produces_varchar = (meta.produces_varchar != 0u);
+    const bool use_small_regs = (plan.num_slots_8 <= 8u && plan.num_slots_16 <= 2u);
     const bool use_local_regs = (plan.num_slots_8 <= 16u && plan.num_slots_16 <= 8u);
 
+    const uint32_t comp_n = (allow_comp && num_inputs > 0u)
+                                ? std::min<uint32_t>(num_inputs, tqex_expr::kCompFixedMaxInputs)
+                                : 0u;
     const size_t inputs_bytes =
         static_cast<size_t>(num_inputs) * sizeof(tqex_expr::ExprDeviceCol);
+    const size_t comp_bytes =
+        static_cast<size_t>(comp_n) * sizeof(tqex_expr::CompressedFixedColDev);
     const size_t fixed_dev = AlignUp(sizeof(TqexExprProgramDesc)) +
                              AlignUp(sizeof(tqex_expr::ExprProgramMeta)) +
                              AlignUp(sizeof(TileBankPlan)) + AlignUp(inputs_bytes) +
-                             kScratchAlign * 2u;
+                             AlignUp(comp_bytes) + kScratchAlign * 2u;
 
     uint32_t grid = GridBlocksFor(row_count);
     uint32_t bank_stride_threads = 0u;
@@ -1284,8 +1476,8 @@ int32_t DispatchMicroTile(const TqexExprProgramDesc *prog, const tqex_expr::Expr
         }
     }
 
-    const size_t need_host =
-        AlignUp(sizeof(MicroTileStageHeader), 64u) + AlignUp(inputs_bytes, 64u) + 64u;
+    const size_t need_host = AlignUp(sizeof(MicroTileStageHeader), 64u) +
+                             AlignUp(inputs_bytes, 64u) + AlignUp(comp_bytes, 64u) + 64u;
 
     std::vector<std::shared_ptr<void>> pins;
     DefaultStreamFence fence;
@@ -1301,7 +1493,9 @@ int32_t DispatchMicroTile(const TqexExprProgramDesc *prog, const tqex_expr::Expr
     auto *d_plan = ba.Alloc<TileBankPlan>(1u);
     tqex_expr::ExprDeviceCol *d_in =
         (num_inputs > 0u) ? ba.Alloc<tqex_expr::ExprDeviceCol>(num_inputs) : nullptr;
-    uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
+    tqex_expr::CompressedFixedColDev *d_comp =
+        (comp_n > 0u) ? ba.Alloc<tqex_expr::CompressedFixedColDev>(comp_n) : nullptr;
+    uint32_t *d_flags = ba.Alloc<uint32_t>(3u);
     auto *d_total_bytes = ba.Alloc<unsigned long long>(1u);
     uint64_t *d_bank8 =
         (!use_local_regs && plan.num_slots_8 > 0u)
@@ -1315,7 +1509,8 @@ int32_t DispatchMicroTile(const TqexExprProgramDesc *prog, const tqex_expr::Expr
     void *d_scan_temp = produces_varchar ? ba.AllocBytes(scan_temp_alloc) : nullptr;
 
     if (!d_prog || !d_meta || !d_plan || !d_flags || !d_total_bytes ||
-        (num_inputs > 0u && !d_in) || (!use_local_regs && plan.num_slots_8 > 0u && !d_bank8) ||
+        (num_inputs > 0u && !d_in) || (comp_n > 0u && !d_comp) ||
+        (!use_local_regs && plan.num_slots_8 > 0u && !d_bank8) ||
         (!use_local_regs && plan.num_slots_16 > 0u && !d_bank16) ||
         (produces_varchar && (!d_all_lens || !d_scan_temp))) {
         return TQEX_EXPR_ERR_DEVICE_ALLOC;
@@ -1332,14 +1527,44 @@ int32_t DispatchMicroTile(const TqexExprProgramDesc *prog, const tqex_expr::Expr
                                hipMemcpyHostToDevice, stream)) ||
         HipFail(hipMemcpyAsync(d_plan, &h_hdr->plan, sizeof(TileBankPlan), hipMemcpyHostToDevice,
                                stream)) ||
-        HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream))) {
+        HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 3u, stream))) {
         return TQEX_EXPR_ERR_KERNEL_LAUNCH;
     }
 
+    bool any_comp = false;
+    const size_t in_off = AlignUp(sizeof(MicroTileStageHeader), 64u);
+    const size_t comp_off = in_off + AlignUp(inputs_bytes, 64u);
     if (num_inputs > 0u) {
-        const size_t in_off = AlignUp(sizeof(MicroTileStageHeader), 64u);
         auto *h_in = reinterpret_cast<tqex_expr::ExprDeviceCol *>(sc.h_meta() + in_off);
+        auto *h_comp = (comp_n > 0u)
+                           ? reinterpret_cast<tqex_expr::CompressedFixedColDev *>(sc.h_meta() + comp_off)
+                           : nullptr;
         for (uint32_t i = 0u; i < num_inputs; ++i) {
+            h_in[i] = tqex_expr::ExprDeviceCol{};
+            if (i < comp_n) {
+                h_comp[i] = tqex_expr::CompressedFixedColDev{};
+                if (inputs[i].storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF &&
+                    inputs[i].indexed_row_ids == nullptr &&
+                    inputs[i].dtype != TQEX_TCR_VARCHAR && inputs[i].dtype != TQEX_TCR_I128) {
+                    bool used_comp = false;
+                    const int32_t crc = tqex_expr::ResolveCompressedOrFlatCol(
+                        inputs[i], row_count, device_id, pins, h_comp[i], used_comp);
+                    if (crc != TQEX_EXPR_OK) return crc;
+                    if (used_comp) {
+                        any_comp = true;
+                        continue;
+                    }
+                    h_in[i].dtype = h_comp[i].dtype;
+                    h_in[i].has_nulls = h_comp[i].has_nulls;
+                    h_in[i].fixed_width = h_comp[i].fixed_width;
+                    h_in[i].valid_is_u8 = h_comp[i].valid_is_u8;
+                    h_in[i].data = h_comp[i].data;
+                    h_in[i].valid_bits = h_comp[i].valid_bits;
+                    h_in[i].valid_u8 = h_comp[i].valid_u8;
+                    h_comp[i].is_compressed = 0u;
+                    continue;
+                }
+            }
             const int32_t rrc =
                 tqex_expr::ResolveDeviceCol(inputs[i], row_count, device_id, pins, h_in[i]);
             if (rrc != TQEX_EXPR_OK) return rrc;
@@ -1347,30 +1572,59 @@ int32_t DispatchMicroTile(const TqexExprProgramDesc *prog, const tqex_expr::Expr
         if (HipFail(hipMemcpyAsync(d_in, h_in, inputs_bytes, hipMemcpyHostToDevice, stream))) {
             return TQEX_EXPR_ERR_KERNEL_LAUNCH;
         }
+        if (any_comp &&
+            HipFail(hipMemcpyAsync(d_comp, h_comp, comp_bytes, hipMemcpyHostToDevice, stream))) {
+            return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+        }
     }
 
     struct TileHostStatus {
         uint32_t overflow;
         uint32_t any_null;
+        uint32_t comp_fallback;
+        uint32_t _pad;
         unsigned long long total_bytes;
     };
-    const size_t status_off =
-        AlignUp(sizeof(MicroTileStageHeader), 64u) + AlignUp(inputs_bytes, 64u);
+    const size_t status_off = comp_off + AlignUp(comp_bytes, 64u);
     auto *h_status = reinterpret_cast<TileHostStatus *>(sc.h_meta() + status_off);
 
     auto launch_single = [&](uint8_t pass_mode, void *out_data_p, const uint32_t *out_off_p,
                              uint32_t *all_lens_p, uint32_t *out_len_p, uint64_t *out_val_p,
                              uint32_t *flags_p, unsigned long long *total_b_p) {
-        if (use_local_regs) {
-            EvalMicroTileKernel<true><<<grid, kBlockThreads, 0, stream>>>(
-                d_prog, d_meta, d_plan, d_in, num_inputs, d_string_preds, row_count, 0u, pass_mode,
-                nullptr, nullptr, out_data_p, out_off_p, all_lens_p, out_len_p, out_val_p, flags_p,
-                total_b_p);
+        if (any_comp) {
+            if (use_small_regs) {
+                EvalMicroTileKernel<0u, true><<<grid, kBlockThreads, 0, stream>>>(
+                    d_prog, d_meta, d_plan, d_in, d_comp, num_inputs, d_string_preds, row_count, 0u,
+                    pass_mode, nullptr, nullptr, out_data_p, out_off_p, all_lens_p, out_len_p,
+                    out_val_p, flags_p, total_b_p);
+            } else if (use_local_regs) {
+                EvalMicroTileKernel<1u, true><<<grid, kBlockThreads, 0, stream>>>(
+                    d_prog, d_meta, d_plan, d_in, d_comp, num_inputs, d_string_preds, row_count, 0u,
+                    pass_mode, nullptr, nullptr, out_data_p, out_off_p, all_lens_p, out_len_p,
+                    out_val_p, flags_p, total_b_p);
+            } else {
+                EvalMicroTileKernel<2u, true><<<grid, kBlockThreads, 0, stream>>>(
+                    d_prog, d_meta, d_plan, d_in, d_comp, num_inputs, d_string_preds, row_count,
+                    bank_stride_threads, pass_mode, d_bank8, d_bank16, out_data_p, out_off_p,
+                    all_lens_p, out_len_p, out_val_p, flags_p, total_b_p);
+            }
         } else {
-            EvalMicroTileKernel<false><<<grid, kBlockThreads, 0, stream>>>(
-                d_prog, d_meta, d_plan, d_in, num_inputs, d_string_preds, row_count,
-                bank_stride_threads, pass_mode, d_bank8, d_bank16, out_data_p, out_off_p,
-                all_lens_p, out_len_p, out_val_p, flags_p, total_b_p);
+            if (use_small_regs) {
+                EvalMicroTileKernel<0u, false><<<grid, kBlockThreads, 0, stream>>>(
+                    d_prog, d_meta, d_plan, d_in, nullptr, num_inputs, d_string_preds, row_count, 0u,
+                    pass_mode, nullptr, nullptr, out_data_p, out_off_p, all_lens_p, out_len_p,
+                    out_val_p, flags_p, total_b_p);
+            } else if (use_local_regs) {
+                EvalMicroTileKernel<1u, false><<<grid, kBlockThreads, 0, stream>>>(
+                    d_prog, d_meta, d_plan, d_in, nullptr, num_inputs, d_string_preds, row_count, 0u,
+                    pass_mode, nullptr, nullptr, out_data_p, out_off_p, all_lens_p, out_len_p,
+                    out_val_p, flags_p, total_b_p);
+            } else {
+                EvalMicroTileKernel<2u, false><<<grid, kBlockThreads, 0, stream>>>(
+                    d_prog, d_meta, d_plan, d_in, nullptr, num_inputs, d_string_preds, row_count,
+                    bank_stride_threads, pass_mode, d_bank8, d_bank16, out_data_p, out_off_p,
+                    all_lens_p, out_len_p, out_val_p, flags_p, total_b_p);
+            }
         }
     };
 
@@ -1384,12 +1638,16 @@ int32_t DispatchMicroTile(const TqexExprProgramDesc *prog, const tqex_expr::Expr
                       dst_out->valid_bits, d_flags, d_total_bytes);
         if (HipFail(hipGetLastError())) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
 
-        if (HipFail(hipMemcpyAsync(&h_status->overflow, d_flags, sizeof(uint32_t) * 2u,
+        if (HipFail(hipMemcpyAsync(&h_status->overflow, d_flags, sizeof(uint32_t) * 3u,
                                    hipMemcpyDeviceToHost, stream)) ||
             HipFail(hipMemcpyAsync(&h_status->total_bytes, d_total_bytes,
                                    sizeof(unsigned long long), hipMemcpyDeviceToHost, stream)) ||
             HipFail(hipStreamSynchronize(stream))) {
             return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+        }
+        if (any_comp && h_status->comp_fallback != 0u) {
+            comp_fallback_out = true;
+            return TQEX_EXPR_OK;
         }
         if (h_status->overflow != 0u) return TQEX_EXPR_OVERFLOW_OUT_OF_RANGE;
 
@@ -1422,10 +1680,14 @@ int32_t DispatchMicroTile(const TqexExprProgramDesc *prog, const tqex_expr::Expr
                   dst_out->valid_bits, d_flags, nullptr);
     if (HipFail(hipGetLastError())) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
 
-    if (HipFail(hipMemcpyAsync(&h_status->overflow, d_flags, sizeof(uint32_t) * 2u,
+    if (HipFail(hipMemcpyAsync(&h_status->overflow, d_flags, sizeof(uint32_t) * 3u,
                                hipMemcpyDeviceToHost, stream)) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+    }
+    if (any_comp && h_status->comp_fallback != 0u) {
+        comp_fallback_out = true;
+        return TQEX_EXPR_OK;
     }
     if (h_status->overflow != 0u) return TQEX_EXPR_OVERFLOW_OUT_OF_RANGE;
     dst_out->row_count = row_count;
@@ -1433,6 +1695,21 @@ int32_t DispatchMicroTile(const TqexExprProgramDesc *prog, const tqex_expr::Expr
     return TQEX_EXPR_OK;
 }
 
+int32_t DispatchMicroTile(const TqexExprProgramDesc *prog, const tqex_expr::ExprProgramMeta &meta,
+                          const TqexTcrColumnView *inputs, uint32_t num_inputs,
+                          const uint8_t *d_string_preds, uint64_t row_count,
+                          TqexTcrColumnView *dst_out, int32_t device_id) {
+    bool comp_fallback = false;
+    const int32_t rc = DispatchMicroTileImpl(prog, meta, inputs, num_inputs, d_string_preds,
+                                             row_count, dst_out, device_id, /*allow_comp=*/true,
+                                             comp_fallback);
+    if (rc == TQEX_EXPR_OK && comp_fallback) {
+        bool unused_fb = false;
+        return DispatchMicroTileImpl(prog, meta, inputs, num_inputs, d_string_preds, row_count,
+                                     dst_out, device_id, /*allow_comp=*/false, unused_fb);
+    }
+    return rc;
+}
 } // namespace
 } // namespace tqex_expr_microtile
 

@@ -53,6 +53,9 @@ void RecordExecutedJoinVariant(TcrExecRuntimeState &state, int32_t executed_vari
 inline bool JoinNeedsFlatKey(const TcrDeviceColumn &column, int32_t device, bool /*specialized*/) {
     if (!column.IsStoreRef()) return false;
     if (device != 0) return true;
+    if (column.IsIndexedStoreRef()) {
+        return !column.CanUseIndexedFlexStr();
+    }
     if (column.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF) {
         return column.dtype == TQEX_TCR_I128 ||
                (column.ref_table_rows && column.ref_table_rows != column.row_count);

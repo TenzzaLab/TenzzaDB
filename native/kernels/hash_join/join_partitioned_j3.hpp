@@ -52,7 +52,7 @@ inline uint32_t ChooseJ3PartBits(const TqexJoinPlanDesc *p, uint64_t brows, bool
     }
     const uint64_t l2_target = prof.L2PartitionTargetBytes();
     const uint64_t vram_part_cap = (p->vram_budget_bytes > 0ULL) ? (p->vram_budget_bytes / 4ULL) : 0ULL;
-    uint32_t bits = 4u;
+    uint32_t bits = std::min<uint32_t>(max_bits, 6u);
     while (bits < max_bits) {
         const uint64_t p_rows = (brows + (1ULL << bits) - 1ULL) >> bits;
         const uint64_t p_ht = NextPow2(std::max<uint64_t>(64ULL, p_rows * 2ULL)) * sizeof(J3ChainSlot8) +
@@ -85,7 +85,10 @@ __global__ void J3BlockHistKernel(const JoinKeyColumnDevice *keys, uint32_t nk, 
     const uint32_t nparts = 1u << pbits;
     const uint32_t sh = 64u - pbits;
     const uint32_t pm = nparts - 1u;
-    for (uint32_t p = tid; p < nparts; p += kBlockThreads) s_hist[p] = 0u;
+    const uint32_t copies = (nparts <= 256u) ? 4u : ((nparts <= 512u) ? 2u : 1u);
+    const uint32_t total_bins = nparts * copies;
+    const uint32_t sub_off = (tid & (copies - 1u)) * nparts;
+    for (uint32_t b = tid; b < total_bins; b += kBlockThreads) s_hist[b] = 0u;
     __syncthreads();
 
     const uint64_t rows_per_blk = (rows + gridDim.x - 1ULL) / gridDim.x;
@@ -112,13 +115,15 @@ __global__ void J3BlockHistKernel(const JoinKeyColumnDevice *keys, uint32_t nk, 
         }
         if (d_st != nullptr) d_st[r] = 0u;
         const uint32_t part = static_cast<uint32_t>((h >> sh) & pm);
-        atomicAdd(&s_hist[part], 1u);
+        atomicAdd(&s_hist[sub_off + part], 1u);
     }
     __syncthreads();
 
     const uint32_t g = gridDim.x;
     for (uint32_t p = tid; p < nparts; p += kBlockThreads) {
-        d_blk_hist[static_cast<size_t>(p) * g + blockIdx.x] = s_hist[p];
+        uint32_t sum = s_hist[p];
+        for (uint32_t c = 1u; c < copies; ++c) sum += s_hist[c * nparts + p];
+        d_blk_hist[static_cast<size_t>(p) * g + blockIdx.x] = sum;
     }
     if (blockIdx.x == 0u && tid == 0u) {
         d_blk_hist[static_cast<size_t>(nparts) * g] = 0u;
@@ -616,13 +621,13 @@ inline int32_t ExecuteCoreJ3Partitioned(const TqexJoinPlanDesc *plan, uint64_t b
     const uint64_t min_wave_dup = dedup_build ? 0ULL : static_cast<uint64_t>(max_part_brows);
     const uint64_t total_ht_bytes = total_ht_slots * sizeof(J3ChainSlot8) +
                                     static_cast<uint64_t>(total_dup_rows) * sizeof(uint32_t);
+    const uint64_t min_wave_bytes =
+        min_wave_slots * sizeof(J3ChainSlot8) + min_wave_dup * sizeof(uint32_t);
+    const uint64_t l2_wave_cap = std::min<uint64_t>(
+        prof.L2PartitionTargetBytes(),
+        std::max<uint64_t>(min_wave_bytes, soft_cap / 3ULL));
     const uint64_t wave_cap_bytes = std::max<uint64_t>(
-        min_wave_slots * sizeof(J3ChainSlot8) + min_wave_dup * sizeof(uint32_t),
-        std::min<uint64_t>(total_ht_bytes,
-                           std::max<uint64_t>(avail_ba,
-                                              std::min<uint64_t>(soft_cap / 3ULL,
-                                                                 std::max<uint64_t>(256ULL << 20,
-                                                                                    prof.L2PartitionTargetBytes() * 8ULL)))));
+        min_wave_bytes, std::min<uint64_t>(total_ht_bytes, l2_wave_cap));
 
     // Determine max wave slot/dup requirements across waves.
     uint64_t alloc_slots = 0ULL;

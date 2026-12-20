@@ -148,14 +148,69 @@ struct CastResult {
 };
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
-static __device__ __noinline__
+TQEX_SEM_HD static __noinline__
 #else
 inline
 #endif
-CastResult CastLogical64(uint64_t metadata, uint8_t src_dt, uint8_t dst_dt, uint64_t raw, bool is_try) {
+CastResult CastLogical64Slow(uint64_t metadata, uint8_t src_dt, uint8_t dst_dt, uint64_t raw, bool is_try) {
     const Spec spec = Decode(metadata);
     uint64_t out = 0ULL;
     const bool ok = Convert64(spec, src_dt, dst_dt, raw, out);
     return CastResult{ok ? out : 0ULL, ok ? 1u : 0u, !ok && ThrowsOnFailure(spec, is_try) ? 1u : 0u};
+}
+
+// Inline hot-path logical conversions (DECIMAL <-> DOUBLE/FLOAT, INT -> DECIMAL,
+// same/up-scale DECIMAL -> DECIMAL) to avoid per-row __noinline__ call overhead.
+TQEX_SEM_HD inline CastResult CastLogical64(uint64_t metadata, uint8_t src_dt, uint8_t dst_dt,
+                                            uint64_t raw, bool is_try) {
+    const Spec s = Decode(metadata);
+    if (s.src < DATE && s.dst < DATE) {
+        // DECIMAL -> DOUBLE / FLOAT (e.g., DECIMAL / DECIMAL operands promoted to DOUBLE).
+        if (s.src == DECIMAL && (dst_dt == TQEX_TCR_F64 || dst_dt == TQEX_TCR_F32)) {
+            const int64_t v = static_cast<int64_t>(raw);
+            const uint64_t out =
+                (dst_dt == TQEX_TCR_F64)
+                    ? tqex_semantics::DoubleToBits(DecimalToFloat<double>(v, s.src_scale))
+                    : tqex_semantics::FloatToBits(DecimalToFloat<float>(v, s.src_scale));
+            return CastResult{out, 1u, 0u};
+        }
+        // INT -> DECIMAL or same/up-scale DECIMAL -> DECIMAL (common widening/scaling casts).
+        if (s.dst == DECIMAL && !tqex_expr::IsFloatDType(src_dt) && src_dt != TQEX_TCR_BOOL &&
+            s.src_scale <= s.dst_scale &&
+            (!tqex_expr::IsUnsignedIntDType(src_dt) || raw <= uint64_t(INT64_MAX))) {
+            const int64_t v = static_cast<int64_t>(raw);
+            int64_t scaled = v;
+            bool ok = true;
+            if (s.dst_scale > s.src_scale) {
+                const uint32_t diff = static_cast<uint32_t>(s.dst_scale - s.src_scale);
+                if (diff > 18u) {
+                    ok = (v == 0LL);
+                } else {
+                    const int64_t fac = static_cast<int64_t>(tqex_semantics::Pow10U64(diff));
+                    ok = tqex_semantics::CheckedMulI64(v, fac, scaled);
+                }
+            }
+            if (ok) {
+                const int64_t limit = static_cast<int64_t>(tqex_semantics::Pow10U64(s.dst_width));
+                if (scaled > -limit && scaled < limit) {
+                    return CastResult{static_cast<uint64_t>(scaled), 1u, 0u};
+                }
+            }
+            return CastResult{0ULL, 0u, is_try ? 0u : 1u};
+        }
+        // FLOAT/DOUBLE -> DECIMAL.
+        if (s.dst == DECIMAL && tqex_expr::IsFloatDType(src_dt)) {
+            double scaled = 0.0;
+            if (FloatToDecimal(s, src_dt, raw, scaled)) {
+                return CastResult{static_cast<uint64_t>(static_cast<int64_t>(scaled)), 1u, 0u};
+            }
+            return CastResult{0ULL, 0u, is_try ? 0u : 1u};
+        }
+        // DECIMAL(scale=0) -> I64 identity.
+        if (s.src == DECIMAL && s.dst == NUMBER && dst_dt == TQEX_TCR_I64 && s.src_scale == 0u) {
+            return CastResult{raw, 1u, 0u};
+        }
+    }
+    return CastLogical64Slow(metadata, src_dt, dst_dt, raw, is_try);
 }
 } // namespace tqex_expr_cast

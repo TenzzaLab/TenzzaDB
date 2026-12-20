@@ -452,7 +452,8 @@ TcrDeviceColumn::TcrDeviceColumn()
       storage_kind(TQEX_TCR_STORAGE_FLAT),
       ref_table_hash(0),
       ref_table_rows(0),
-      ref_col_idx(0) {}
+      ref_col_idx(0),
+      indexed_allow_null_sentinel(false) {}
 
 TcrDeviceColumn::TcrDeviceColumn(TcrDeviceColumn &&other) noexcept
     : logical_type(std::move(other.logical_type)),
@@ -469,7 +470,9 @@ TcrDeviceColumn::TcrDeviceColumn(TcrDeviceColumn &&other) noexcept
       data(std::move(other.data)),
       offsets(std::move(other.offsets)),
       lengths(std::move(other.lengths)),
-      valid_bits(std::move(other.valid_bits)) {
+      valid_bits(std::move(other.valid_bits)),
+      indexed_row_ids(std::move(other.indexed_row_ids)),
+      indexed_allow_null_sentinel(other.indexed_allow_null_sentinel) {
     other.row_count = 0;
     other.byte_count = 0;
     other.has_nulls = false;
@@ -477,6 +480,7 @@ TcrDeviceColumn::TcrDeviceColumn(TcrDeviceColumn &&other) noexcept
     other.ref_table_hash = 0;
     other.ref_table_rows = 0;
     other.ref_col_idx = 0;
+    other.indexed_allow_null_sentinel = false;
 }
 
 TcrDeviceColumn &TcrDeviceColumn::operator=(TcrDeviceColumn &&other) noexcept {
@@ -496,6 +500,8 @@ TcrDeviceColumn &TcrDeviceColumn::operator=(TcrDeviceColumn &&other) noexcept {
         offsets = std::move(other.offsets);
         lengths = std::move(other.lengths);
         valid_bits = std::move(other.valid_bits);
+        indexed_row_ids = std::move(other.indexed_row_ids);
+        indexed_allow_null_sentinel = other.indexed_allow_null_sentinel;
         other.row_count = 0;
         other.byte_count = 0;
         other.has_nulls = false;
@@ -503,11 +509,32 @@ TcrDeviceColumn &TcrDeviceColumn::operator=(TcrDeviceColumn &&other) noexcept {
         other.ref_table_hash = 0;
         other.ref_table_rows = 0;
         other.ref_col_idx = 0;
+        other.indexed_allow_null_sentinel = false;
     }
     return *this;
 }
 
-TqexTcrColumnView TcrDeviceColumn::MakeView() const {
+TqexTcrColumnView TcrDeviceColumn::MakeBaseStoreView() const {
+    if (host_source) throw InternalException("Host column must be materialized before GPU dispatch");
+    if (!IsStoreRef()) {
+        throw InternalException("MakeBaseStoreView called on non-StoreRef column");
+    }
+    TqexTcrColumnView v;
+    std::memset(&v, 0, sizeof(v));
+    v.row_count = ref_table_rows;
+    v.byte_count = 0ULL;
+    v.dtype = static_cast<int32_t>(dtype);
+    v.storage_kind = static_cast<int32_t>(storage_kind);
+    v.has_nulls = has_nulls ? 1u : 0u;
+    v.ref_table_hash = ref_table_hash;
+    v.ref_table_rows = ref_table_rows;
+    v.ref_col_idx = ref_col_idx;
+    v.indexed_row_ids = nullptr;
+    v.indexed_allow_null_sentinel = 0u;
+    return v;
+}
+
+TqexTcrColumnView TcrDeviceColumn::MakeViewAllowIndexed() const {
     if (host_source) throw InternalException("Host column must be materialized before GPU dispatch");
     TqexTcrColumnView v;
     std::memset(&v, 0, sizeof(v));
@@ -523,10 +550,24 @@ TqexTcrColumnView TcrDeviceColumn::MakeView() const {
     v.ref_table_hash = ref_table_hash;
     v.ref_table_rows = ref_table_rows;
     v.ref_col_idx = ref_col_idx;
+    if (IsIndexedStoreRef()) {
+        v.indexed_row_ids = indexed_row_ids.As<int32_t>();
+        v.indexed_allow_null_sentinel = indexed_allow_null_sentinel ? 1u : 0u;
+    }
     return v;
 }
 
+TqexTcrColumnView TcrDeviceColumn::MakeView() const {
+    if (IsIndexedStoreRef()) {
+        throw InternalException("MakeView called on unmaterialized IndexedStoreRef");
+    }
+    return MakeViewAllowIndexed();
+}
+
 TqexTcrColumnView TcrDeviceColumn::MakeMutableView() {
+    if (IsIndexedStoreRef()) {
+        throw InternalException("MakeView called on unmaterialized IndexedStoreRef");
+    }
     if (data.IsReadOnly() || valid_bits.IsReadOnly())
         throw InternalException("A leased base column cannot be an output");
     return MakeView();
@@ -1107,6 +1148,12 @@ struct FixedSlabReadback {
     }
 };
 
+TcrDeviceColumn GatherOrUnpackStoreRefVarcharOnGpu(const LogicalType &logical_type,
+                                                   const TqexTcrColumnView &src_view,
+                                                   const int32_t *d_row_ids_or_null,
+                                                   uint64_t out_rows, bool allow_null_sentinel,
+                                                   int32_t device_id);
+
 void ReadColumnSlab(const TcrDeviceColumn &col, uint64_t row_offset, uint64_t count,
                     int32_t device_id, TcrHostColumnSlab &out_slab, FixedSlabReadback *batch) {
     out_slab.logical_type = col.logical_type;
@@ -1137,11 +1184,23 @@ void ReadColumnSlab(const TcrDeviceColumn &col, uint64_t row_offset, uint64_t co
         batch->Flush();
         batch = nullptr;
     }
-    if (col.IsStoreRef()) {
+    if (col.IsIndexedStoreRef()) {
+        TcrDeviceColumn flat_slice = GatherOrUnpackStoreRefVarcharOnGpu(
+            col.logical_type, col.MakeBaseStoreView(),
+            col.indexed_row_ids.As<int32_t>() + row_offset, count,
+            col.indexed_allow_null_sentinel, device_id);
+        DownloadTcrColumnSlabToHost(flat_slice, 0ULL, count, device_id, out_slab);
+        return;
+    }
+    if (col.IsDirectStoreRef()) {
         TcrDeviceBuffer batch_ids =
             MakeArangeI32OnGpu(static_cast<int64_t>(row_offset), count, device_id);
         TcrDeviceColumn flat_slice =
-            GatherTcrColumn(col, batch_ids.As<int32_t>(), count, false, device_id);
+            (col.dtype == TQEX_TCR_VARCHAR)
+                ? GatherOrUnpackStoreRefVarcharOnGpu(col.logical_type, col.MakeBaseStoreView(),
+                                                     batch_ids.As<int32_t>(), count, false,
+                                                     device_id)
+                : GatherTcrColumn(col, batch_ids.As<int32_t>(), count, false, device_id);
         DownloadTcrColumnSlabToHost(flat_slice, 0ULL, count, device_id, out_slab);
         return;
     }
@@ -1446,13 +1505,14 @@ TcrDeviceColumn MakeStoreRefColumn(const LogicalType &logical_type, TqexTcrDType
 
 namespace {
 
-TcrDeviceColumn GatherOrUnpackStoreRefVarcharOnGpu(const TcrDeviceColumn &src,
+TcrDeviceColumn GatherOrUnpackStoreRefVarcharOnGpu(const LogicalType &logical_type,
+                                                   const TqexTcrColumnView &src_view,
                                                    const int32_t *d_row_ids_or_null,
                                                    uint64_t out_rows, bool allow_null_sentinel,
                                                    int32_t device_id) {
     const TcrPrimitivesApiTable &api = RequireTcrPrimitivesApi();
     TcrDeviceColumn dst;
-    dst.logical_type = src.logical_type;
+    dst.logical_type = logical_type;
     dst.dtype = TQEX_TCR_VARCHAR;
     dst.row_count = out_rows;
     dst.byte_count = 0ULL;
@@ -1464,8 +1524,6 @@ TcrDeviceColumn GatherOrUnpackStoreRefVarcharOnGpu(const TcrDeviceColumn &src,
     dst.lengths.Allocate(out_rows * sizeof(uint32_t), device_id);
     const uint64_t words = BitmaskWordCount(out_rows);
     dst.valid_bits.Allocate(words * sizeof(uint64_t), device_id);
-
-    const TqexTcrColumnView src_view = src.MakeView();
     // Mode A probe: data == nullptr computes exact total_bytes (and fills offsets/lengths/valid_bits).
     TqexTcrColumnView probe_view = dst.MakeMutableView();
     probe_view.data = nullptr;
@@ -1508,8 +1566,15 @@ TcrDeviceColumn MaterializeStoreRefToFlatOnGpu(const TcrDeviceColumn &src, int32
     if (src.row_count == 0ULL) {
         return AllocateDeviceColumn(src.logical_type, src.dtype, 0ULL, 0ULL, true, device_id);
     }
+    if (src.IsIndexedStoreRef()) {
+        return GatherOrUnpackStoreRefVarcharOnGpu(src.logical_type, src.MakeBaseStoreView(),
+                                                  src.indexed_row_ids.As<int32_t>(),
+                                                  src.row_count, src.indexed_allow_null_sentinel,
+                                                  device_id);
+    }
     if (src.dtype == TQEX_TCR_VARCHAR) {
-        return GatherOrUnpackStoreRefVarcharOnGpu(src, nullptr, src.row_count, false, device_id);
+        return GatherOrUnpackStoreRefVarcharOnGpu(src.logical_type, src.MakeBaseStoreView(),
+                                                  nullptr, src.row_count, false, device_id);
     }
     const TcrPrimitivesApiTable &api = RequireTcrPrimitivesApi();
     TcrDeviceColumn dst =
@@ -1552,7 +1617,44 @@ TcrDeviceColumn GatherTcrColumn(const TcrDeviceColumn &src, const int32_t *d_row
     const TcrPrimitivesApiTable &api = RequireTcrPrimitivesApi();
 
     if (src.IsStoreRef() && src.dtype == TQEX_TCR_VARCHAR) {
-        return GatherOrUnpackStoreRefVarcharOnGpu(src, d_row_ids, out_rows, allow_null_sentinel,
+        if (d_row_ids != nullptr && src.device_id == device_id &&
+            api.compose_row_ids_v1 != nullptr) {
+            TcrDeviceColumn out;
+            out.logical_type = src.logical_type;
+            out.dtype = src.dtype;
+            out.row_count = out_rows;
+            out.byte_count = 0ULL;
+            out.has_nulls = src.has_nulls || allow_null_sentinel;
+            out.device_id = device_id;
+            out.storage_kind = src.storage_kind;
+            out.ref_table_hash = src.ref_table_hash;
+            out.ref_table_rows = src.ref_table_rows;
+            out.ref_col_idx = src.ref_col_idx;
+            out.indexed_row_ids.Allocate(out_rows * sizeof(int32_t), device_id);
+            if (src.IsDirectStoreRef()) {
+                out.indexed_allow_null_sentinel = allow_null_sentinel;
+                CheckTcrStatus(api.compose_row_ids_v1(nullptr, src.ref_table_rows, d_row_ids,
+                                                      out_rows, allow_null_sentinel ? 1u : 0u,
+                                                      out.indexed_row_ids.As<int32_t>(),
+                                                      device_id),
+                               "GatherTcrColumn(IndexedStoreRef:direct)");
+            } else {
+                out.indexed_allow_null_sentinel =
+                    src.indexed_allow_null_sentinel || allow_null_sentinel;
+                CheckTcrStatus(
+                    api.compose_row_ids_v1(src.indexed_row_ids.As<int32_t>(), src.row_count,
+                                           d_row_ids, out_rows, allow_null_sentinel ? 1u : 0u,
+                                           out.indexed_row_ids.As<int32_t>(), device_id),
+                    "GatherTcrColumn(IndexedStoreRef:compose)");
+            }
+            return out;
+        }
+        if (src.IsIndexedStoreRef()) {
+            TcrDeviceColumn flat = MaterializeStoreRefToFlatOnGpu(src, device_id);
+            return GatherTcrColumn(flat, d_row_ids, out_rows, allow_null_sentinel, device_id);
+        }
+        return GatherOrUnpackStoreRefVarcharOnGpu(src.logical_type, src.MakeBaseStoreView(),
+                                                  d_row_ids, out_rows, allow_null_sentinel,
                                                   device_id);
     }
 
@@ -1716,6 +1818,8 @@ TcrDeviceColumn ShareTcrColumn(const TcrDeviceColumn &src) {
     dst.offsets = src.offsets.Share();
     dst.lengths = src.lengths.Share();
     dst.valid_bits = src.valid_bits.Share();
+    dst.indexed_row_ids = src.indexed_row_ids.Share();
+    dst.indexed_allow_null_sentinel = src.indexed_allow_null_sentinel;
     return dst;
 }
 
@@ -1741,6 +1845,35 @@ TcrDeviceTable ShareTcrTable(const TcrDeviceTable &src) {
 }
 
 TcrDeviceColumn CloneTcrColumn(const TcrDeviceColumn &src, int32_t device_id) {
+    if (src.IsIndexedStoreRef()) {
+        TcrDeviceColumn dst;
+        dst.logical_type = src.logical_type;
+        dst.dtype = src.dtype;
+        dst.row_count = src.row_count;
+        dst.byte_count = 0ULL;
+        dst.has_nulls = src.has_nulls;
+        dst.device_id = device_id;
+        dst.storage_kind = src.storage_kind;
+        dst.ref_table_hash = src.ref_table_hash;
+        dst.ref_table_rows = src.ref_table_rows;
+        dst.ref_col_idx = src.ref_col_idx;
+        dst.indexed_allow_null_sentinel = src.indexed_allow_null_sentinel;
+        const uint64_t nbytes = src.row_count * sizeof(int32_t);
+        dst.indexed_row_ids.Allocate(nbytes, device_id);
+        const TcrPrimitivesApiTable &api = RequireTcrPrimitivesApi();
+        if (src.device_id == device_id && api.compose_row_ids_v1 != nullptr) {
+            CheckTcrStatus(api.compose_row_ids_v1(
+                               nullptr, src.ref_table_rows, src.indexed_row_ids.As<int32_t>(),
+                               src.row_count, src.indexed_allow_null_sentinel ? 1u : 0u,
+                               dst.indexed_row_ids.As<int32_t>(), device_id),
+                           "CloneTcrColumn(IndexedStoreRef)");
+        } else if (nbytes > 0ULL) {
+            std::vector<int32_t> host_ids(static_cast<size_t>(src.row_count));
+            src.indexed_row_ids.CopyToHost(host_ids.data(), nbytes);
+            dst.indexed_row_ids.CopyFromHost(host_ids.data(), nbytes);
+        }
+        return dst;
+    }
     if (src.device_id == device_id || src.IsStoreRef()) {
         return ShareTcrColumn(src);
     }
@@ -1830,9 +1963,48 @@ TcrDeviceTable SliceTcrTable(const TcrDeviceTable &src, uint64_t offset, uint64_
         return make_empty();
     }
     const uint64_t clamped = std::min<uint64_t>(count, src.row_count - offset);
-    TcrDeviceBuffer arange =
-        MakeArangeI32OnGpu(static_cast<int64_t>(offset), clamped, device_id);
-    return GatherTcrTable(src, arange.As<int32_t>(), clamped, false, device_id);
+    const TcrPrimitivesApiTable &api = RequireTcrPrimitivesApi();
+    TcrDeviceTable dst;
+    dst.row_count = clamped;
+    dst.device_id = device_id;
+    dst.bindings = src.bindings;
+    dst.columns.reserve(src.columns.size());
+    TcrDeviceBuffer arange;
+    bool have_arange = false;
+    for (size_t c = 0; c < src.columns.size(); ++c) {
+        const TcrDeviceColumn &scol = src.columns[c];
+        if (scol.IsIndexedStoreRef() && scol.device_id == device_id &&
+            api.compose_row_ids_v1 != nullptr) {
+            TcrDeviceColumn out;
+            out.logical_type = scol.logical_type;
+            out.dtype = scol.dtype;
+            out.row_count = clamped;
+            out.byte_count = 0ULL;
+            out.has_nulls = scol.has_nulls;
+            out.device_id = device_id;
+            out.storage_kind = scol.storage_kind;
+            out.ref_table_hash = scol.ref_table_hash;
+            out.ref_table_rows = scol.ref_table_rows;
+            out.ref_col_idx = scol.ref_col_idx;
+            out.indexed_allow_null_sentinel = scol.indexed_allow_null_sentinel;
+            out.indexed_row_ids.Allocate(clamped * sizeof(int32_t), device_id);
+            CheckTcrStatus(api.compose_row_ids_v1(
+                               nullptr, scol.ref_table_rows,
+                               scol.indexed_row_ids.As<int32_t>() + offset, clamped,
+                               scol.indexed_allow_null_sentinel ? 1u : 0u,
+                               out.indexed_row_ids.As<int32_t>(), device_id),
+                           "SliceTcrTable(IndexedStoreRef)");
+            dst.columns.push_back(std::move(out));
+            continue;
+        }
+        if (!have_arange) {
+            arange = MakeArangeI32OnGpu(static_cast<int64_t>(offset), clamped, device_id);
+            have_arange = true;
+        }
+        dst.columns.push_back(
+            GatherTcrColumn(scol, arange.As<int32_t>(), clamped, false, device_id));
+    }
+    return dst;
 }
 
 TcrDeviceBuffer PackBoolColumnToBitmaskOnGpu(const TcrDeviceColumn &bool_col, int32_t device_id) {
@@ -2031,6 +2203,10 @@ bool TryCompressStringColumnOnGpu(const TcrDeviceColumn &src, const LogicalType 
         return false;
     }
 
+    if (src.IsIndexedStoreRef()) {
+        TcrDeviceColumn flat = MaterializeStoreRefToFlatOnGpu(src, device_id);
+        return TryCompressStringColumnOnGpu(flat, target_type, target_dtype, device_id, dst_out);
+    }
     TcrDeviceColumn dst =
         AllocateDeviceColumn(target_type, target_dtype, src.row_count, 0ULL, true, device_id);
     const TqexTcrColumnView src_view = src.MakeView();
@@ -2087,7 +2263,7 @@ bool TryScatterBoolMaskOnGpu(const TcrDeviceColumn &src_bool, const uint32_t *d_
 
 bool TryEvalVNativeEmptyPredToBitmaskOnGpu(const TcrDeviceColumn &col, bool want_non_empty,
                                            int32_t device_id, TcrDeviceBuffer &bitmask_out) {
-    if (col.dtype != TQEX_TCR_VARCHAR ||
+    if (col.dtype != TQEX_TCR_VARCHAR || !col.IsDirectStoreRef() ||
         col.storage_kind != TQEX_TCR_STORAGE_VARCHAR_NATIVE_REF) {
         return false;
     }

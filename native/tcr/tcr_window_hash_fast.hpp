@@ -2,10 +2,11 @@
 // Included by tcr_window_bounded.hip before tcr_window_frames.hpp.
 // Zero-sort fast paths for:
 //   1. Global unordered FULL_PARTITION windows: OVER ()
-//   2. Partitioned unordered FULL_PARTITION windows: OVER (PARTITION BY p) via L2-resident
-//      hash-aggregate + portable SMEM pre-aggregation + O(1) broadcast probe
-//   3. Partitioned QUALIFY ROW_NUMBER() OVER (PARTITION BY p ORDER BY o...) = 1 via single-pass
-//      lock-free hash ARG_MIN/ARG_MAX (zero full-table sort, zero spin-locks)
+//   2. Partitioned unordered FULL_PARTITION windows: OVER (PARTITION BY p) via ArenaPool-backed
+//      hash-aggregate + Chao1 sample NDV pre-check + register/SMEM pre-aggregation +
+//      single-pass fused multi-agg probe emit with direct bit-packed validity
+//   3. Partitioned QUALIFY ROW_NUMBER() OVER (PARTITION BY p ORDER BY o...) = 1 via ArenaPool-
+//      backed single-pass lock-free hash ARG_MIN/ARG_MAX (zero full-table sort, zero spin-locks)
 // 100% portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 #pragma once
 
@@ -14,10 +15,12 @@ namespace {
 
 constexpr uint64_t kWinHashEmptyKey = 0xFFFFFFFFFFFFFFFFULL;
 constexpr uint32_t kWinHashCombSlots = 256u;
-constexpr uint32_t kWinHashMultiCombSlots = 64u;
 constexpr uint32_t kWinHashMaxBatch = 8u;
 constexpr uint64_t kWinHashMaxProbe = 128ULL;
 constexpr uint32_t kWinHashMaxBlocks = 2048u;
+constexpr uint32_t kWinHashMultiSmemBytes = 24576u;
+constexpr uint64_t kWinSampleMaxRows = 65536ULL;
+constexpr uint64_t kWinSampleTableCap = 131072ULL;
 
 inline uint64_t WinNextPow2(uint64_t v) {
     if (v <= 1ULL) return 1ULL;
@@ -29,6 +32,12 @@ inline uint64_t WinNextPow2(uint64_t v) {
     v |= v >> 16u;
     v |= v >> 32u;
     return v + 1ULL;
+}
+
+inline uint64_t WinFloorPow2(uint64_t v) {
+    if (v <= 1ULL) return v;
+    const uint64_t up = WinNextPow2(v);
+    return (up == v) ? v : (up >> 1u);
 }
 
 __device__ __forceinline__ uint64_t WinSplitMix64(uint64_t x) {
@@ -56,6 +65,11 @@ __device__ __forceinline__ uint64_t WinAtomicLoadU64(const uint64_t *addr) {
 
 __device__ __forceinline__ uint32_t WinAtomicLoadU32(const uint32_t *addr) {
     return *reinterpret_cast<const volatile uint32_t *>(addr);
+}
+
+__device__ __forceinline__ uint64_t WinAtomicMinRetU64(uint64_t *addr, uint64_t val) {
+    auto *uaddr = reinterpret_cast<unsigned long long *>(addr);
+    return static_cast<uint64_t>(atomicMin(uaddr, static_cast<unsigned long long>(val)));
 }
 
 __device__ __forceinline__ void WinAtomicMinU64(uint64_t *addr, uint64_t val) {
@@ -110,13 +124,14 @@ inline bool WinColMaybeNullable(const WinDeviceCol &col) {
 }
 
 // ---------------------------------------------------------------------------
-// Unified Partition Key Hash Extractor (1 fixed <=64b key or 2 non-null <=32b keys)
+// Compact Partition Key Hash Extractor (1 fixed <=64b key or 2 non-null <=32b keys)
 // ---------------------------------------------------------------------------
 
 struct WinPartKeySpec {
-    WinDeviceCol c0;
-    WinDeviceCol c1;
+    WinFixedColLight c0;
+    WinFixedColLight c1;
     uint8_t mode; // 0 = single non-null, 1 = single nullable, 2 = pair32 non-null
+    uint8_t _pad[7];
 };
 
 inline bool TryBuildWinPartKeySpec(const WinDeviceCol *keys, uint32_t num_part_keys,
@@ -124,15 +139,15 @@ inline bool TryBuildWinPartKeySpec(const WinDeviceCol *keys, uint32_t num_part_k
     out = WinPartKeySpec{};
     if (num_part_keys == 1u) {
         if (!IsFixed64WinDType(keys[0].dtype)) return false;
-        out.c0 = keys[0];
+        out.c0 = MakeWinFixedColLight(keys[0]);
         out.mode = WinColMaybeNullable(keys[0]) ? 1u : 0u;
         return true;
     }
     if (num_part_keys == 2u) {
         if (!IsFixed32WinDType(keys[0].dtype) || !IsFixed32WinDType(keys[1].dtype)) return false;
         if (WinColMaybeNullable(keys[0]) || WinColMaybeNullable(keys[1])) return false;
-        out.c0 = keys[0];
-        out.c1 = keys[1];
+        out.c0 = MakeWinFixedColLight(keys[0]);
+        out.c1 = MakeWinFixedColLight(keys[1]);
         out.mode = 2u;
         return true;
     }
@@ -141,25 +156,24 @@ inline bool TryBuildWinPartKeySpec(const WinDeviceCol *keys, uint32_t num_part_k
 
 __device__ __forceinline__ bool ExtractWinPartKey(const WinPartKeySpec &pk, uint64_t row,
                                                   uint64_t &key_out) {
-    if (pk.mode == 1u && !WinColRowValid(pk.c0, row)) {
+    if (pk.mode == 1u && !WinFixedColRowValid(pk.c0, row)) {
         key_out = 0ULL;
         return false; // NULL -> dedicated slot (ht_cap + 1)
     }
     if (pk.mode == 2u) {
-        const uint64_t hi = EncodeWinColOrderU64(pk.c0, row) & 0xFFFFFFFFULL;
-        const uint64_t lo = EncodeWinColOrderU64(pk.c1, row) & 0xFFFFFFFFULL;
+        const uint64_t hi = EncodeWinFixedColOrderU64(pk.c0, row) & 0xFFFFFFFFULL;
+        const uint64_t lo = EncodeWinFixedColOrderU64(pk.c1, row) & 0xFFFFFFFFULL;
         key_out = (hi << 32u) | lo;
         return true;
     }
-    key_out = EncodeWinColOrderU64(pk.c0, row);
+    key_out = EncodeWinFixedColOrderU64(pk.c0, row);
     return true;
 }
 
-__device__ __forceinline__ uint32_t InsertWinPartSlot(const WinPartKeySpec &pk, uint64_t row,
-                                                      uint64_t *d_ht_keys, uint64_t ht_cap,
-                                                      uint64_t max_probe, uint32_t *d_overflow) {
-    uint64_t key = 0ULL;
-    if (!ExtractWinPartKey(pk, row, key)) return static_cast<uint32_t>(ht_cap + 1ULL);
+__device__ __forceinline__ uint32_t InsertWinPartKeyVal(bool valid, uint64_t key,
+                                                        uint64_t *d_ht_keys, uint64_t ht_cap,
+                                                        uint64_t max_probe, uint32_t *d_overflow) {
+    if (!valid) return static_cast<uint32_t>(ht_cap + 1ULL);
     if (key == kWinHashEmptyKey) return static_cast<uint32_t>(ht_cap);
     const uint64_t mask = ht_cap - 1ULL;
     uint64_t sl = WinSplitMix64(key) & mask;
@@ -176,6 +190,14 @@ __device__ __forceinline__ uint32_t InsertWinPartSlot(const WinPartKeySpec &pk, 
     return 0xFFFFFFFFu;
 }
 
+__device__ __forceinline__ uint32_t InsertWinPartSlot(const WinPartKeySpec &pk, uint64_t row,
+                                                      uint64_t *d_ht_keys, uint64_t ht_cap,
+                                                      uint64_t max_probe, uint32_t *d_overflow) {
+    uint64_t key = 0ULL;
+    const bool valid = ExtractWinPartKey(pk, row, key);
+    return InsertWinPartKeyVal(valid, key, d_ht_keys, ht_cap, max_probe, d_overflow);
+}
+
 __device__ __forceinline__ uint32_t ProbeWinPartSlot(const WinPartKeySpec &pk, uint64_t row,
                                                      const uint64_t *d_ht_keys, uint64_t ht_cap,
                                                      uint64_t max_probe) {
@@ -189,6 +211,134 @@ __device__ __forceinline__ uint32_t ProbeWinPartSlot(const WinPartKeySpec &pk, u
         sl = (sl + 1ULL) & mask;
     }
     return 0xFFFFFFFFu;
+}
+
+// ---------------------------------------------------------------------------
+// 64K-Row Strided Chao1 Sample NDV Pre-Check (ArenaPool FAST lane, <0.2ms)
+// ---------------------------------------------------------------------------
+
+__global__ void WinPartSampleInsertKernel(WinPartKeySpec pk, uint64_t n, uint64_t sample_n,
+                                          uint64_t *d_samp_keys, uint32_t *d_samp_cnt,
+                                          uint64_t samp_cap, uint32_t *d_ovf) {
+    TQEX_WIN_GRID_STRIDE(i, sample_n) {
+        const uint64_t r = (i * n) / sample_n;
+        const uint32_t sl = InsertWinPartSlot(pk, r, d_samp_keys, samp_cap, kWinHashMaxProbe, d_ovf);
+        if (sl != 0xFFFFFFFFu) atomicAdd(&d_samp_cnt[sl], 1u);
+    }
+}
+
+__global__ void WinPartSampleSummarizeKernel(const uint32_t *d_samp_cnt, uint64_t total_slots,
+                                             uint32_t *d_stats) {
+    __shared__ uint32_t s_u[kBlockThreads];
+    __shared__ uint32_t s_f1[kBlockThreads];
+    __shared__ uint32_t s_f2[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    uint32_t lu = 0u, lf1 = 0u, lf2 = 0u;
+    TQEX_WIN_GRID_STRIDE(i, total_slots) {
+        const uint32_t c = d_samp_cnt[i];
+        if (c > 0u) {
+            ++lu;
+            if (c == 1u) ++lf1;
+            else if (c == 2u) ++lf2;
+        }
+    }
+    s_u[tid] = lu;
+    s_f1[tid] = lf1;
+    s_f2[tid] = lf2;
+    __syncthreads();
+    for (uint32_t step = kBlockThreads >> 1u; step > 0u; step >>= 1u) {
+        if (tid < step) {
+            s_u[tid] += s_u[tid + step];
+            s_f1[tid] += s_f1[tid + step];
+            s_f2[tid] += s_f2[tid + step];
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        if (s_u[0] != 0u) atomicAdd(&d_stats[1], s_u[0]);
+        if (s_f1[0] != 0u) atomicAdd(&d_stats[2], s_f1[0]);
+        if (s_f2[0] != 0u) atomicAdd(&d_stats[3], s_f2[0]);
+    }
+}
+
+// Reuses a single caller ExecSlotLease (`sc`, already fenced) to run a 64K-row sample NDV check.
+inline bool EstimateWinPartNdvViaSample(const WinPartKeySpec &pk, uint64_t n, int32_t device_id,
+                                        tqex_arena_pool::ExecSlotLease &sc, uint64_t &est_ndv_out) {
+    est_ndv_out = n;
+    const uint64_t sample_n = std::min<uint64_t>(n, kWinSampleMaxRows);
+    const uint64_t samp_cap = kWinSampleTableCap;
+    const uint64_t samp_total = samp_cap + 2ULL;
+    const size_t need = AlignUp(4u * sizeof(uint32_t)) +
+                        AlignUp(static_cast<size_t>(samp_cap) * sizeof(uint64_t)) +
+                        AlignUp(static_cast<size_t>(samp_total) * sizeof(uint32_t));
+    if (!sc.Ensure(need, 256u, device_id)) return false;
+    hipStream_t stream = sc.stream();
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
+    auto *d_stats = ba.Alloc<uint32_t>(4u);
+    auto *d_samp_keys = ba.Alloc<uint64_t>(static_cast<size_t>(samp_cap));
+    auto *d_samp_cnt = ba.Alloc<uint32_t>(static_cast<size_t>(samp_total));
+    if (!d_stats || !d_samp_keys || !d_samp_cnt) return false;
+    if (HipFail(hipMemsetAsync(d_stats, 0, 4u * sizeof(uint32_t), stream)) ||
+        HipFail(hipMemsetAsync(d_samp_keys, 0xFF, static_cast<size_t>(samp_cap) * sizeof(uint64_t),
+                               stream)) ||
+        HipFail(hipMemsetAsync(d_samp_cnt, 0, static_cast<size_t>(samp_total) * sizeof(uint32_t),
+                               stream))) {
+        return false;
+    }
+    WinPartSampleInsertKernel<<<GridBlocksFor(sample_n), kBlockThreads, 0, stream>>>(
+        pk, n, sample_n, d_samp_keys, d_samp_cnt, samp_cap, d_stats);
+    WinPartSampleSummarizeKernel<<<std::min<uint32_t>(256u, GridBlocksFor(samp_total)),
+                                   kBlockThreads, 0, stream>>>(d_samp_cnt, samp_total, d_stats);
+    if (HipFail(hipGetLastError())) return false;
+    auto *h_st = reinterpret_cast<uint32_t *>(sc.h_meta());
+    if (HipFail(hipMemcpyAsync(h_st, d_stats, 4u * sizeof(uint32_t), hipMemcpyDeviceToHost,
+                               stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return false;
+    }
+    const uint32_t ovf = h_st[0];
+    const uint32_t u = h_st[1];
+    const uint32_t f1 = h_st[2];
+    const uint32_t f2 = h_st[3];
+    if (ovf != 0u || static_cast<uint64_t>(u) >= sample_n) {
+        est_ndv_out = n;
+        return true;
+    }
+    if (f1 == 0u) {
+        est_ndv_out = static_cast<uint64_t>(u);
+        return true;
+    }
+    const uint64_t chao1 = static_cast<uint64_t>(u) +
+                           (static_cast<uint64_t>(f1) * static_cast<uint64_t>(f1 - 1u)) /
+                               (2ULL * (static_cast<uint64_t>(f2) + 1ULL));
+    est_ndv_out = std::min<uint64_t>(n, std::max<uint64_t>(static_cast<uint64_t>(u), chao1));
+    return true;
+}
+
+// Acquires/grows a single ExecSlotLease cleanly without ever holding 2 slots simultaneously.
+inline bool AcquireOrGrowWinSlot(tqex_arena_pool::ExecSlotLease &sc, size_t need_dev,
+                                 size_t need_host, int32_t device_id, hipStream_t &stream_out) {
+    const auto want_lane = LaneForBytes(need_dev);
+    if (sc && need_dev <= sc.d_cap() && sc.Ensure(need_dev, need_host, device_id)) {
+        stream_out = sc.stream();
+        return true;
+    }
+    if (sc && want_lane == tqex_arena_pool::ExecLane::FAST &&
+        sc.Ensure(need_dev, need_host, device_id)) {
+        stream_out = sc.stream();
+        return true;
+    }
+    if (sc) {
+        (void)hipStreamSynchronize(sc.stream());
+        sc.Release();
+    }
+    sc = tqex_arena_pool::ArenaPool().Acquire(want_lane, need_dev, device_id);
+    if (!sc || !sc.Ensure(need_dev, need_host, device_id)) {
+        sc.Release();
+        return false;
+    }
+    stream_out = sc.stream();
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -216,6 +366,14 @@ struct WinHashAggItem {
     uint8_t is_float_sum;
     uint8_t is_minmax;
     uint8_t _pad;
+};
+
+struct WinHashEmitOutDesc {
+    void *dst_data[kWinHashMaxBatch];
+    uint64_t *dst_valid[kWinHashMaxBatch];
+    uint32_t *d_any_nulls;
+    uint32_t count;
+    uint32_t _pad;
 };
 
 inline bool CanUseUnorderedAggFast(const TqexTcrWindowSpec &spec, const WinDeviceCol &val_col,
@@ -262,37 +420,44 @@ __device__ __forceinline__ void InitWinHashSlot(WinHashAggSlot &s, int32_t fn) {
     s._pad = 0u;
 }
 
-__device__ __forceinline__ void AccumWinRowAtomic(const WinHashAggItem &it, uint64_t row,
-                                                  WinHashAggSlot &dst) {
+__device__ __forceinline__ void AccumWinRowLocal(const WinHashAggItem &it, uint64_t row,
+                                                 WinHashAggSlot &dst) {
     if (it.fn == TQEX_WIN_COUNT_STAR) {
-        WinAtomicAddU64(&dst.u0, 1ULL);
+        ++dst.u0;
         return;
     }
     if (!WinColRowValid(it.val_col, row)) return;
     if (it.fn == TQEX_WIN_COUNT) {
-        WinAtomicAddU64(&dst.u0, 1ULL);
+        ++dst.u0;
         return;
     }
     if (it.use_int_sum) {
         const TqexTcrI128 v = LoadWinColAsI128(it.val_col, row);
-        WinAtomicAddI128(&dst.u0, &dst.u1, v);
-        WinAtomicAddU64(&dst.cnt, 1ULL);
+        const TqexTcrI128 next = AddI128Vals(TqexTcrI128{dst.u0, static_cast<int64_t>(dst.u1)}, v);
+        dst.u0 = next.lo;
+        dst.u1 = static_cast<uint64_t>(next.hi);
+        ++dst.cnt;
         return;
     }
     if (it.is_float_sum) {
         const double v = LoadWinColAsDouble(it.val_col, row);
-        if (tqex_semantics::IsNaNF64(v)) atomicOr(&dst.special, kWinF64NaN);
-        else if (IsPosInfF64(v)) atomicOr(&dst.special, kWinF64PInf);
-        else if (IsNegInfF64(v)) atomicOr(&dst.special, kWinF64NInf);
-        else WinAtomicAddF64(&dst.f0, v);
-        WinAtomicAddU64(&dst.cnt, 1ULL);
+        if (tqex_semantics::IsNaNF64(v)) dst.special |= kWinF64NaN;
+        else if (IsPosInfF64(v)) dst.special |= kWinF64PInf;
+        else if (IsNegInfF64(v)) dst.special |= kWinF64NInf;
+        else dst.f0 += v;
+        ++dst.cnt;
         return;
     }
     if (it.is_minmax) {
         const uint64_t k = EncodeWinColOrderU64(it.val_col, row);
-        if (it.fn == TQEX_WIN_MIN) WinAtomicMinU64(&dst.u0, k);
-        else WinAtomicMaxU64(&dst.u0, k);
-        if (WinAtomicLoadU64(&dst.cnt) == 0ULL) WinAtomicAddU64(&dst.cnt, 1ULL);
+        if (dst.cnt == 0ULL) {
+            dst.u0 = k;
+            dst.cnt = 1ULL;
+        } else if (it.fn == TQEX_WIN_MIN) {
+            if (k < dst.u0) dst.u0 = k;
+        } else {
+            if (k > dst.u0) dst.u0 = k;
+        }
     }
 }
 
@@ -377,40 +542,7 @@ __global__ void GlobalUnorderedReduceKernel(WinHashAggItem it, uint64_t n,
     WinHashAggSlot loc{};
     InitWinHashSlot(loc, it.fn);
 
-    TQEX_WIN_GRID_STRIDE(r, n) {
-        if (it.fn == TQEX_WIN_COUNT_STAR) {
-            ++loc.u0;
-            continue;
-        }
-        if (!WinColRowValid(it.val_col, r)) continue;
-        if (it.fn == TQEX_WIN_COUNT) {
-            ++loc.u0;
-        } else if (it.use_int_sum) {
-            const TqexTcrI128 v = LoadWinColAsI128(it.val_col, r);
-            const TqexTcrI128 next =
-                AddI128Vals(TqexTcrI128{loc.u0, static_cast<int64_t>(loc.u1)}, v);
-            loc.u0 = next.lo;
-            loc.u1 = static_cast<uint64_t>(next.hi);
-            ++loc.cnt;
-        } else if (it.is_float_sum) {
-            const double v = LoadWinColAsDouble(it.val_col, r);
-            if (tqex_semantics::IsNaNF64(v)) loc.special |= kWinF64NaN;
-            else if (IsPosInfF64(v)) loc.special |= kWinF64PInf;
-            else if (IsNegInfF64(v)) loc.special |= kWinF64NInf;
-            else loc.f0 += v;
-            ++loc.cnt;
-        } else if (it.is_minmax) {
-            const uint64_t k = EncodeWinColOrderU64(it.val_col, r);
-            if (loc.cnt == 0ULL) {
-                loc.u0 = k;
-                loc.cnt = 1ULL;
-            } else if (it.fn == TQEX_WIN_MIN) {
-                if (k < loc.u0) loc.u0 = k;
-            } else {
-                if (k > loc.u0) loc.u0 = k;
-            }
-        }
-    }
+    TQEX_WIN_GRID_STRIDE(r, n) { AccumWinRowLocal(it, r, loc); }
 
     s_blk[tid] = loc;
     __syncthreads();
@@ -497,22 +629,50 @@ __global__ void WinHashBuildSingleKernel(WinPartKeySpec pk, WinHashAggItem it, u
     }
     __syncthreads();
 
-    TQEX_WIN_GRID_STRIDE(r, n) {
-        if (WinAtomicLoadU32(d_overflow) != 0u) break;
-        const uint32_t sl = InsertWinPartSlot(pk, r, d_ht_keys, ht_cap, max_probe, d_overflow);
-        if (sl == 0xFFFFFFFFu) break;
-        const uint32_t cs = sl & (kWinHashCombSlots - 1u);
+    uint32_t last_sl = 0xFFFFFFFFu;
+    uint64_t last_key = 0ULL;
+    bool has_last_key = false;
+    bool last_key_valid = false;
+    WinHashAggSlot reg_acc{};
+    InitWinHashSlot(reg_acc, it.fn);
+
+    auto flush_reg = [&]() {
+        if (last_sl == 0xFFFFFFFFu) return;
+        const uint32_t cs = last_sl & (kWinHashCombSlots - 1u);
         uint32_t owner = WinAtomicLoadU32(&s_slot[cs]);
         if (owner == 0xFFFFFFFFu) {
-            const uint32_t prev = atomicCAS(&s_slot[cs], 0xFFFFFFFFu, sl);
-            owner = (prev == 0xFFFFFFFFu) ? sl : prev;
+            const uint32_t prev = atomicCAS(&s_slot[cs], 0xFFFFFFFFu, last_sl);
+            owner = (prev == 0xFFFFFFFFu) ? last_sl : prev;
         }
-        if (owner == sl) {
-            AccumWinRowAtomic(it, r, s_acc[cs]);
-        } else {
-            AccumWinRowAtomic(it, r, d_states[sl]);
+        if (owner == last_sl) FlushWinHashSlotAtomic(it, reg_acc, s_acc[cs]);
+        else FlushWinHashSlotAtomic(it, reg_acc, d_states[last_sl]);
+        InitWinHashSlot(reg_acc, it.fn);
+        last_sl = 0xFFFFFFFFu;
+        has_last_key = false;
+    };
+
+    uint32_t iter = 0u;
+    TQEX_WIN_GRID_STRIDE(r, n) {
+        if (((iter++ & 255u) == 0u) && WinAtomicLoadU32(d_overflow) != 0u) break;
+        uint64_t key = 0ULL;
+        const bool valid = ExtractWinPartKey(pk, r, key);
+        if (has_last_key && valid == last_key_valid && (!valid || key == last_key)) {
+            AccumWinRowLocal(it, r, reg_acc);
+            continue;
         }
+        const uint32_t sl = InsertWinPartKeyVal(valid, key, d_ht_keys, ht_cap, max_probe, d_overflow);
+        if (sl == 0xFFFFFFFFu) break;
+        if (sl != last_sl) {
+            flush_reg();
+            last_sl = sl;
+        }
+        has_last_key = true;
+        last_key_valid = valid;
+        last_key = key;
+        AccumWinRowLocal(it, r, reg_acc);
     }
+    flush_reg();
+
     __syncthreads();
     if (tid < kWinHashCombSlots && WinAtomicLoadU32(d_overflow) == 0u) {
         const uint32_t sl = s_slot[tid];
@@ -520,83 +680,172 @@ __global__ void WinHashBuildSingleKernel(WinPartKeySpec pk, WinHashAggItem it, u
     }
 }
 
-struct WinHashMultiBatch {
-    WinHashAggItem items[kWinHashMaxBatch];
-    uint32_t count;
-};
-
-__global__ void WinHashBuildMultiKernel(WinPartKeySpec pk, WinHashMultiBatch batch, uint64_t n,
-                                        uint64_t *d_ht_keys, uint64_t ht_cap, uint64_t total_slots,
-                                        uint64_t max_probe, WinHashAggSlot *d_states,
-                                        uint32_t *d_overflow) {
-    __shared__ uint32_t s_slot[kWinHashMultiCombSlots];
-    __shared__ WinHashAggSlot s_acc[4u * kWinHashMultiCombSlots];
-    const bool use_smem = (batch.count <= 4u);
+template <uint32_t kMaxReg>
+__global__ void WinHashBuildMultiKernel(WinPartKeySpec pk, const WinHashAggItem *d_items,
+                                        uint32_t count, uint64_t n, uint64_t *d_ht_keys,
+                                        uint64_t ht_cap, uint64_t total_slots, uint64_t max_probe,
+                                        WinHashAggSlot *d_states, uint32_t *d_overflow) {
+    __shared__ alignas(16) uint8_t s_raw[kWinHashMultiSmemBytes];
     const uint32_t tid = threadIdx.x;
-    if (use_smem) {
-        if (tid < kWinHashMultiCombSlots) s_slot[tid] = 0xFFFFFFFFu;
-        for (uint32_t idx = tid; idx < batch.count * kWinHashMultiCombSlots; idx += kBlockThreads) {
-            const uint32_t a = idx / kWinHashMultiCombSlots;
-            InitWinHashSlot(s_acc[idx], batch.items[a].fn);
-        }
-        __syncthreads();
-    }
+    const uint32_t comb_slots = (count <= 2u) ? 256u : ((count <= 4u) ? 128u : 64u);
+    const uint32_t tag_bytes = (comb_slots * sizeof(uint32_t) + 15u) & ~15u;
+    auto *s_slot = reinterpret_cast<uint32_t *>(s_raw);
+    auto *s_acc = reinterpret_cast<WinHashAggSlot *>(s_raw + tag_bytes);
 
+    WinHashAggItem items[kMaxReg];
+    WinHashAggSlot reg_acc[kMaxReg];
+    for (uint32_t a = 0u; a < count; ++a) {
+        items[a] = d_items[a];
+        InitWinHashSlot(reg_acc[a], items[a].fn);
+    }
+    for (uint32_t i = tid; i < comb_slots; i += kBlockThreads) s_slot[i] = 0xFFFFFFFFu;
+    const uint32_t tot_comb = count * comb_slots;
+    for (uint32_t idx = tid; idx < tot_comb; idx += kBlockThreads) {
+        const uint32_t a = idx / comb_slots;
+        InitWinHashSlot(s_acc[idx], items[a].fn);
+    }
+    __syncthreads();
+
+    uint32_t last_sl = 0xFFFFFFFFu;
+    uint64_t last_key = 0ULL;
+    bool has_last_key = false;
+    bool last_key_valid = false;
+
+    auto flush_reg = [&]() {
+        if (last_sl == 0xFFFFFFFFu) return;
+        const uint32_t cs = last_sl & (comb_slots - 1u);
+        uint32_t owner = WinAtomicLoadU32(&s_slot[cs]);
+        if (owner == 0xFFFFFFFFu) {
+            const uint32_t prev = atomicCAS(&s_slot[cs], 0xFFFFFFFFu, last_sl);
+            owner = (prev == 0xFFFFFFFFu) ? last_sl : prev;
+        }
+        if (owner == last_sl) {
+            for (uint32_t a = 0u; a < count; ++a) {
+                FlushWinHashSlotAtomic(items[a], reg_acc[a], s_acc[a * comb_slots + cs]);
+                InitWinHashSlot(reg_acc[a], items[a].fn);
+            }
+        } else {
+            for (uint32_t a = 0u; a < count; ++a) {
+                FlushWinHashSlotAtomic(items[a], reg_acc[a],
+                                       d_states[static_cast<uint64_t>(a) * total_slots + last_sl]);
+                InitWinHashSlot(reg_acc[a], items[a].fn);
+            }
+        }
+        last_sl = 0xFFFFFFFFu;
+        has_last_key = false;
+    };
+
+    uint32_t iter = 0u;
     TQEX_WIN_GRID_STRIDE(r, n) {
-        if (WinAtomicLoadU32(d_overflow) != 0u) break;
-        const uint32_t sl = InsertWinPartSlot(pk, r, d_ht_keys, ht_cap, max_probe, d_overflow);
+        if (((iter++ & 255u) == 0u) && WinAtomicLoadU32(d_overflow) != 0u) break;
+        uint64_t key = 0ULL;
+        const bool valid = ExtractWinPartKey(pk, r, key);
+        if (has_last_key && valid == last_key_valid && (!valid || key == last_key)) {
+            for (uint32_t a = 0u; a < count; ++a) AccumWinRowLocal(items[a], r, reg_acc[a]);
+            continue;
+        }
+        const uint32_t sl = InsertWinPartKeyVal(valid, key, d_ht_keys, ht_cap, max_probe, d_overflow);
         if (sl == 0xFFFFFFFFu) break;
-        if (use_smem) {
-            const uint32_t cs = sl & (kWinHashMultiCombSlots - 1u);
-            uint32_t owner = WinAtomicLoadU32(&s_slot[cs]);
-            if (owner == 0xFFFFFFFFu) {
-                const uint32_t prev = atomicCAS(&s_slot[cs], 0xFFFFFFFFu, sl);
-                owner = (prev == 0xFFFFFFFFu) ? sl : prev;
-            }
-            if (owner == sl) {
-                for (uint32_t a = 0u; a < batch.count; ++a) {
-                    AccumWinRowAtomic(batch.items[a], r, s_acc[a * kWinHashMultiCombSlots + cs]);
-                }
-                continue;
-            }
+        if (sl != last_sl) {
+            flush_reg();
+            last_sl = sl;
         }
-        for (uint32_t a = 0u; a < batch.count; ++a) {
-            AccumWinRowAtomic(batch.items[a], r,
-                              d_states[static_cast<uint64_t>(a) * total_slots + sl]);
-        }
+        has_last_key = true;
+        last_key_valid = valid;
+        last_key = key;
+        for (uint32_t a = 0u; a < count; ++a) AccumWinRowLocal(items[a], r, reg_acc[a]);
     }
+    flush_reg();
 
-    if (use_smem) {
-        __syncthreads();
-        if (WinAtomicLoadU32(d_overflow) == 0u) {
-            for (uint32_t idx = tid; idx < batch.count * kWinHashMultiCombSlots;
-                 idx += kBlockThreads) {
-                const uint32_t a = idx / kWinHashMultiCombSlots;
-                const uint32_t cs = idx - a * kWinHashMultiCombSlots;
-                const uint32_t sl = s_slot[cs];
-                if (sl != 0xFFFFFFFFu) {
-                    FlushWinHashSlotAtomic(
-                        batch.items[a], s_acc[idx],
-                        d_states[static_cast<uint64_t>(a) * total_slots + sl]);
-                }
+    __syncthreads();
+    if (WinAtomicLoadU32(d_overflow) == 0u) {
+        for (uint32_t idx = tid; idx < tot_comb; idx += kBlockThreads) {
+            const uint32_t a = idx / comb_slots;
+            const uint32_t cs = idx - a * comb_slots;
+            const uint32_t sl = s_slot[cs];
+            if (sl != 0xFFFFFFFFu) {
+                FlushWinHashSlotAtomic(items[a], s_acc[idx],
+                                       d_states[static_cast<uint64_t>(a) * total_slots + sl]);
             }
         }
     }
 }
 
-__global__ void WinHashProbeEmitKernel(WinPartKeySpec pk, WinHashAggItem it, uint64_t n,
-                                       const uint64_t *d_ht_keys, uint64_t ht_cap,
-                                       uint64_t max_probe, const WinHashAggSlot *d_states,
-                                       void *dst_data, uint8_t *d_valid_flags_or_null) {
-    TQEX_WIN_GRID_STRIDE(r, n) {
-        const uint32_t sl = ProbeWinPartSlot(pk, r, d_ht_keys, ht_cap, max_probe);
-        if (sl == 0xFFFFFFFFu) {
-            WriteZeroFixed(dst_data, it.out_dtype, r);
-            if (d_valid_flags_or_null != nullptr) d_valid_flags_or_null[r] = 0u;
-            continue;
+// Single-pass fused probe + emit for 1..8 aggs with direct portable 32-thread SMEM bitpacking.
+__global__ void WinHashProbeEmitFusedKernel(WinPartKeySpec pk, const WinHashAggItem *d_items,
+                                            WinHashEmitOutDesc out_desc, uint64_t n,
+                                            const uint64_t *d_ht_keys, uint64_t ht_cap,
+                                            uint64_t total_slots, uint64_t max_probe,
+                                            const WinHashAggSlot *d_states) {
+    __shared__ uint8_t s_ok[kBlockThreads];
+    __shared__ uint8_t s_packed[32u];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t count = out_desc.count;
+    const uint64_t nw = ((n + 63ULL) >> 6u);
+    const uint64_t alim = ((n + kBlockThreads - 1ULL) / kBlockThreads) * kBlockThreads;
+
+    uint32_t my_any_null[kWinHashMaxBatch]{};
+    for (uint64_t bb = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; bb < alim;
+         bb += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
+        const uint64_t r = bb + tid;
+        const bool act = (r < n);
+        const uint32_t sl =
+            act ? ProbeWinPartSlot(pk, r, d_ht_keys, ht_cap, max_probe) : 0xFFFFFFFFu;
+
+        for (uint32_t i = 0u; i < count; ++i) {
+            const WinHashAggItem &it = d_items[i];
+            const bool is_cnt = (it.fn == TQEX_WIN_COUNT_STAR || it.fn == TQEX_WIN_COUNT);
+            uint8_t ok = 0u;
+            if (act) {
+                if (sl == 0xFFFFFFFFu) {
+                    WriteZeroFixed(out_desc.dst_data[i], it.out_dtype, r);
+                    ok = 0u;
+                } else {
+                    ok = WriteWinHashAggOutput(
+                        it, d_states[static_cast<uint64_t>(i) * total_slots + sl], r,
+                        out_desc.dst_data[i]);
+                }
+            }
+            uint64_t *vb = out_desc.dst_valid[i];
+            if (is_cnt) {
+                if (vb != nullptr && tid < 4u) {
+                    const uint64_t w_idx = (bb >> 6u) + static_cast<uint64_t>(tid);
+                    if (w_idx < nw) vb[w_idx] = WordTailMask(w_idx, nw, n);
+                }
+            } else if (vb != nullptr) {
+                s_ok[tid] = ok;
+                __syncthreads();
+                if (tid < 32u) {
+                    const uint32_t base_t = tid << 3u;
+                    uint32_t b = 0u;
+                    #pragma unroll
+                    for (uint32_t k = 0u; k < 8u; ++k) {
+                        b |= static_cast<uint32_t>(s_ok[base_t + k]) << k;
+                    }
+                    s_packed[tid] = static_cast<uint8_t>(b);
+                }
+                __syncthreads();
+                if (tid < 4u) {
+                    const uint64_t w_idx = (bb >> 6u) + static_cast<uint64_t>(tid);
+                    if (w_idx < nw) {
+                        const uint32_t base_b = tid << 3u;
+                        uint64_t word = 0ULL;
+                        #pragma unroll
+                        for (uint32_t k = 0u; k < 8u; ++k) {
+                            word |= static_cast<uint64_t>(s_packed[base_b + k]) << (k << 3u);
+                        }
+                        vb[w_idx] = word;
+                        if (word != WordTailMask(w_idx, nw, n)) my_any_null[i] = 1u;
+                    }
+                }
+                __syncthreads();
+            } else if (act && ok == 0u) {
+                my_any_null[i] = 1u;
+            }
         }
-        const uint8_t ok = WriteWinHashAggOutput(it, d_states[sl], r, dst_data);
-        if (d_valid_flags_or_null != nullptr) d_valid_flags_or_null[r] = ok;
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (my_any_null[i] != 0u) atomicOr(&out_desc.d_any_nulls[i], 1u);
     }
 }
 
@@ -664,79 +913,102 @@ int32_t TryEvalUnorderedFullPartitionFast(const TqexTcrWindowSpec *specs,
         return TQEX_TCR_RA_OK;
     }
 
-    // Case B: Partitioned OVER (PARTITION BY p) hash-aggregate + O(1) broadcast probe.
+    // Case B: Partitioned OVER (PARTITION BY p) via ArenaPool + Chao1 NDV pre-check.
     if (n < 4096ULL) return TQEX_TCR_RA_OK;
     WinPartKeySpec pk{};
     if (!TryBuildWinPartKeySpec(key_cols, part_keys, pk)) return TQEX_TCR_RA_OK;
 
     const auto &prof = tqex_hw::GetGpuDeviceProfile(device_id);
-    size_t free_b = 0u, total_b = 0u;
-    if (HipFail(hipMemGetInfo(&free_b, &total_b))) return TQEX_TCR_RA_OK;
-    const uint64_t soft_cap = prof.ScratchSoftCapBytes(static_cast<uint64_t>(free_b));
+    const uint64_t soft_cap = prof.ScratchSoftCapBytes(prof.total_vram_bytes);
     const uint64_t bytes_per_slot =
         sizeof(uint64_t) + static_cast<uint64_t>(count) * sizeof(WinHashAggSlot);
-    const uint64_t valid_flag_bytes = static_cast<uint64_t>(n) * sizeof(uint8_t);
-    if (soft_cap <= valid_flag_bytes + (4ULL << 20)) return TQEX_TCR_RA_OK;
-    const uint64_t ht_budget = (soft_cap - valid_flag_bytes) / 2ULL;
-    const uint64_t max_ht_cap = std::min<uint64_t>(
+    if (soft_cap <= (4ULL << 20)) return TQEX_TCR_RA_OK;
+    const uint64_t max_ht_cap = WinFloorPow2(std::min<uint64_t>(
         WinNextPow2(std::min<uint64_t>(n, 16ULL << 20)),
-        std::min<uint64_t>(16ULL << 20, ht_budget / bytes_per_slot));
-    if (max_ht_cap < 4096ULL) return TQEX_TCR_RA_OK;
-
-    const uint64_t l2_target = prof.L2PartitionTargetBytes();
-    uint64_t ht_cap = WinNextPow2(std::min<uint64_t>(
-        max_ht_cap, std::max<uint64_t>(4096ULL, std::min<uint64_t>(262144ULL,
-                                                                   l2_target / bytes_per_slot))));
+        std::min<uint64_t>(16ULL << 20, (soft_cap / 2ULL) / bytes_per_slot)));
+    if (max_ht_cap < 256ULL) return TQEX_TCR_RA_OK;
 
     DefaultStreamFence fence;
-    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 4096u,
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 2ULL << 20,
                                                    device_id);
-    if (!sc || !sc.Ensure(4096u, 4096u, device_id)) return TQEX_TCR_RA_OK;
+    if (!sc) return TQEX_TCR_RA_OK;
     hipStream_t stream = sc.stream();
     if (!fence.Wait(stream)) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
 
-    auto *d_meta_flags = reinterpret_cast<uint32_t *>(sc.d_base());
-    WinHashMultiBatch batch{};
-    batch.count = count;
+    uint64_t est_ndv = n;
+    if (!EstimateWinPartNdvViaSample(pk, n, device_id, sc, est_ndv)) return TQEX_TCR_RA_OK;
+    if (est_ndv > max_ht_cap / 2ULL) {
+        return TQEX_TCR_RA_OK; // High NDV: bail immediately to radix sort with zero 100M overflow storm!
+    }
+    uint64_t ht_cap = WinNextPow2(
+        std::min<uint64_t>(max_ht_cap, std::max<uint64_t>(256ULL, est_ndv * 3ULL)));
+
+    WinHashAggItem h_items[kWinHashMaxBatch]{};
+    WinHashEmitOutDesc out_desc{};
+    out_desc.count = count;
     for (uint32_t i = 0u; i < count; ++i) {
-        batch.items[i] = MakeWinHashAggItem(specs[i], val_cols[i], outputs[i]);
+        h_items[i] = MakeWinHashAggItem(specs[i], val_cols[i], outputs[i]);
+        out_desc.dst_data[i] = outputs[i].data;
+        out_desc.dst_valid[i] = outputs[i].valid_bits;
     }
 
-    const uint32_t bgrid = std::min<uint32_t>(kWinHashMaxBlocks, GridBlocksFor(n));
-    WinStreamSyncGuard guard;
-    guard.Arm(stream);
-    ScopedDeviceRaw d_ht_keys_buf, d_states_buf, d_vflags_buf;
+    const uint32_t persist_grid = std::max<uint32_t>(1u, prof.multiprocessor_count * 4u);
+    const uint32_t bgrid = std::min<uint32_t>(GridBlocksFor(n), persist_grid);
+    const size_t items_bytes = AlignUp(count * sizeof(WinHashAggItem));
+    const size_t meta_host_bytes = std::max<size_t>(256u, items_bytes + 128u);
+
+    uint32_t *d_meta_flags = nullptr;
+    WinHashAggItem *d_items = nullptr;
+    uint64_t *d_ht_keys = nullptr;
+    WinHashAggSlot *d_states = nullptr;
     bool built = false;
 
-    for (int attempt = 0; attempt < 6; ++attempt) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
         const uint64_t total_slots = ht_cap + 2ULL;
         const size_t key_bytes = static_cast<size_t>(ht_cap) * sizeof(uint64_t);
         const size_t st_bytes =
             static_cast<size_t>(total_slots) * static_cast<size_t>(count) * sizeof(WinHashAggSlot);
-        if (!AllocRaw(d_ht_keys_buf, key_bytes) || !AllocRaw(d_states_buf, st_bytes)) {
-            guard.Disarm();
-            return TQEX_TCR_RA_OK; // fall back to sort path cleanly
+        const size_t need_dev = AlignUp((count + 1u) * sizeof(uint32_t)) + items_bytes +
+                                AlignUp(key_bytes) + AlignUp(st_bytes);
+        if (!AcquireOrGrowWinSlot(sc, need_dev, meta_host_bytes, device_id, stream)) {
+            return TQEX_TCR_RA_OK;
         }
-        if (HipFail(hipMemsetAsync(d_ht_keys_buf.ptr, 0xFF, key_bytes, stream)) ||
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
+        d_meta_flags = ba.Alloc<uint32_t>(count + 1u);
+        d_items = ba.Alloc<WinHashAggItem>(count);
+        d_ht_keys = ba.Alloc<uint64_t>(static_cast<size_t>(ht_cap));
+        d_states = ba.Alloc<WinHashAggSlot>(static_cast<size_t>(total_slots) * count);
+        if (!d_meta_flags || !d_items || !d_ht_keys || !d_states || !sc.h_meta()) return TQEX_TCR_RA_OK;
+
+        std::memcpy(sc.h_meta() + 64u, h_items, count * sizeof(WinHashAggItem));
+        if (HipFail(hipMemcpyAsync(d_items, sc.h_meta() + 64u, count * sizeof(WinHashAggItem),
+                                   hipMemcpyHostToDevice, stream)) ||
+            HipFail(hipMemsetAsync(d_ht_keys, 0xFF, key_bytes, stream)) ||
             HipFail(hipMemsetAsync(d_meta_flags, 0, (count + 1u) * sizeof(uint32_t), stream))) {
             return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
         }
-        auto *d_states = static_cast<WinHashAggSlot *>(d_states_buf.ptr);
         for (uint32_t i = 0u; i < count; ++i) {
             InitWinHashSlotsKernel<<<GridBlocksFor(total_slots), kBlockThreads, 0, stream>>>(
-                d_states + static_cast<uint64_t>(i) * total_slots, total_slots, batch.items[i].fn);
+                d_states + static_cast<uint64_t>(i) * total_slots, total_slots, h_items[i].fn);
         }
         if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
 
         const uint64_t max_probe = std::min<uint64_t>(ht_cap, kWinHashMaxProbe);
         if (count == 1u) {
             WinHashBuildSingleKernel<<<bgrid, kBlockThreads, 0, stream>>>(
-                pk, batch.items[0], n, static_cast<uint64_t *>(d_ht_keys_buf.ptr), ht_cap,
-                max_probe, d_states, d_meta_flags);
+                pk, h_items[0], n, d_ht_keys, ht_cap, max_probe, d_states, d_meta_flags);
+        } else if (count <= 2u) {
+            WinHashBuildMultiKernel<2u><<<bgrid, kBlockThreads, 0, stream>>>(
+                pk, d_items, count, n, d_ht_keys, ht_cap, total_slots, max_probe, d_states,
+                d_meta_flags);
+        } else if (count <= 4u) {
+            WinHashBuildMultiKernel<4u><<<bgrid, kBlockThreads, 0, stream>>>(
+                pk, d_items, count, n, d_ht_keys, ht_cap, total_slots, max_probe, d_states,
+                d_meta_flags);
         } else {
-            WinHashBuildMultiKernel<<<bgrid, kBlockThreads, 0, stream>>>(
-                pk, batch, n, static_cast<uint64_t *>(d_ht_keys_buf.ptr), ht_cap, total_slots,
-                max_probe, d_states, d_meta_flags);
+            WinHashBuildMultiKernel<kWinHashMaxBatch><<<bgrid, kBlockThreads, 0, stream>>>(
+                pk, d_items, count, n, d_ht_keys, ht_cap, total_slots, max_probe, d_states,
+                d_meta_flags);
         }
         uint32_t h_ovf = 0u;
         if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
@@ -750,57 +1022,22 @@ int32_t TryEvalUnorderedFullPartitionFast(const TqexTcrWindowSpec *specs,
         ht_cap = std::min<uint64_t>(max_ht_cap, ht_cap * 4ULL);
     }
 
-    if (!built) {
-        guard.Disarm();
-        return TQEX_TCR_RA_OK; // seamless fallback to multi-pass LSD radix sort
-    }
-
-    bool any_nullable_out = false;
-    for (uint32_t i = 0u; i < count; ++i) {
-        if (batch.items[i].fn != TQEX_WIN_COUNT_STAR && batch.items[i].fn != TQEX_WIN_COUNT) {
-            any_nullable_out = true;
-            break;
-        }
-    }
-    if (any_nullable_out && !AllocRaw(d_vflags_buf, static_cast<size_t>(n) * sizeof(uint8_t))) {
-        guard.Disarm();
-        return TQEX_TCR_RA_OK;
-    }
+    if (!built) return TQEX_TCR_RA_OK; // fallback cleanly to radix sort
 
     const uint64_t total_slots = ht_cap + 2ULL;
     const uint64_t max_probe = std::min<uint64_t>(ht_cap, kWinHashMaxProbe);
-    const uint32_t pgrid = GridBlocksFor(n);
-    const uint32_t wgrid = GridBlocksFor(NumBitmaskWords(n));
-    auto *d_states = static_cast<const WinHashAggSlot *>(d_states_buf.ptr);
-    auto *d_any_nulls = d_meta_flags + 1u;
+    const uint32_t pgrid =
+        std::min<uint32_t>(GridBlocksFor(n), std::max<uint32_t>(1u, prof.multiprocessor_count * 8u));
+    out_desc.d_any_nulls = d_meta_flags + 1u;
 
-    for (uint32_t i = 0u; i < count; ++i) {
-        const bool is_cnt =
-            (batch.items[i].fn == TQEX_WIN_COUNT_STAR || batch.items[i].fn == TQEX_WIN_COUNT);
-        WinHashProbeEmitKernel<<<pgrid, kBlockThreads, 0, stream>>>(
-            pk, batch.items[i], n, static_cast<const uint64_t *>(d_ht_keys_buf.ptr), ht_cap,
-            max_probe, d_states + static_cast<uint64_t>(i) * total_slots, outputs[i].data,
-            is_cnt ? nullptr : static_cast<uint8_t *>(d_vflags_buf.ptr));
-        if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-        if (is_cnt) {
-            if (outputs[i].valid_bits != nullptr) {
-                FillAllValidBitmaskKernel<<<wgrid, kBlockThreads, 0, stream>>>(
-                    outputs[i].valid_bits, n);
-            }
-        } else {
-            PackFlagsToBitmaskKernel<<<wgrid, kBlockThreads, 0, stream>>>(
-                static_cast<const uint8_t *>(d_vflags_buf.ptr), n, outputs[i].valid_bits,
-                d_any_nulls + i);
-        }
-        if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-    }
-
-    if (HipFail(hipMemcpyAsync(sc.h_meta(), d_any_nulls, count * sizeof(uint32_t),
+    WinHashProbeEmitFusedKernel<<<pgrid, kBlockThreads, 0, stream>>>(
+        pk, d_items, out_desc, n, d_ht_keys, ht_cap, total_slots, max_probe, d_states);
+    if (HipFail(hipGetLastError()) ||
+        HipFail(hipMemcpyAsync(sc.h_meta(), out_desc.d_any_nulls, count * sizeof(uint32_t),
                                hipMemcpyDeviceToHost, stream)) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
     }
-    guard.Disarm();
 
     const auto *h_nulls = reinterpret_cast<const uint32_t *>(sc.h_meta());
     for (uint32_t i = 0u; i < count; ++i) {
@@ -833,23 +1070,87 @@ __device__ __forceinline__ uint64_t ComputeWinOrderBound64(const WinDeviceCol &c
     return desc ? ~k : k;
 }
 
-__global__ void QualifyTop1Packed32HashKernel(WinPartKeySpec pk, WinDeviceCol ord_col,
+__device__ __forceinline__ uint64_t ComputeWinFixedOrderBound64(const WinFixedColLight &col,
+                                                                uint64_t row, bool nullable,
+                                                                bool desc, bool nulls_last) {
+    if (nullable && !WinFixedColRowValid(col, row)) {
+        return nulls_last ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
+    }
+    const uint64_t k = EncodeWinFixedColOrderU64(col, row);
+    return desc ? ~k : k;
+}
+
+__global__ void QualifyTop1Packed32HashKernel(WinPartKeySpec pk, WinFixedColLight ord_col,
                                               bool has_order, bool ord_desc, uint64_t n,
                                               uint64_t *d_ht_keys, uint64_t ht_cap,
                                               uint64_t max_probe, uint64_t *d_winner,
                                               uint32_t *d_overflow) {
+    uint32_t iter = 0u;
     TQEX_WIN_GRID_STRIDE(r, n) {
-        if (WinAtomicLoadU32(d_overflow) != 0u) return;
+        if (((iter++ & 255u) == 0u) && WinAtomicLoadU32(d_overflow) != 0u) return;
         const uint32_t sl = InsertWinPartSlot(pk, r, d_ht_keys, ht_cap, max_probe, d_overflow);
         if (sl == 0xFFFFFFFFu) return;
         uint32_t ord32 = 0u;
         if (has_order) {
-            ord32 = static_cast<uint32_t>(EncodeWinColOrderU64(ord_col, r));
+            ord32 = static_cast<uint32_t>(EncodeWinFixedColOrderU64(ord_col, r));
             if (ord_desc) ord32 = ~ord32;
         }
         const uint64_t packed = (static_cast<uint64_t>(ord32) << 32u) | static_cast<uint64_t>(r);
         if (packed < WinAtomicLoadU64(&d_winner[sl])) {
             WinAtomicMinU64(&d_winner[sl], packed);
+        }
+    }
+}
+
+// 64-bit single-order fast path: updates d_best_bound[sl] FIRST via atomicMin, skipping
+// CAS spin-loops completely on non-improving and tied rows.
+__global__ void QualifyTop1Single64HashKernel(WinPartKeySpec pk, WinFixedColLight ord0,
+                                              bool nullable0, bool desc0, bool nl0, uint64_t n,
+                                              uint64_t *d_ht_keys, uint64_t ht_cap,
+                                              uint64_t max_probe, uint32_t *d_best_row,
+                                              uint64_t *d_best_bound, uint32_t *d_overflow) {
+    uint32_t iter = 0u;
+    TQEX_WIN_GRID_STRIDE(r, n) {
+        if (((iter++ & 255u) == 0u) && WinAtomicLoadU32(d_overflow) != 0u) return;
+        const uint32_t sl = InsertWinPartSlot(pk, r, d_ht_keys, ht_cap, max_probe, d_overflow);
+        if (sl == 0xFFFFFFFFu) return;
+
+        const uint64_t cand_b = ComputeWinFixedOrderBound64(ord0, r, nullable0, desc0, nl0);
+        const uint64_t cur_b = WinAtomicLoadU64(&d_best_bound[sl]);
+        if (cand_b > cur_b) continue;
+        if (cand_b < cur_b) {
+            const uint64_t prev_b = WinAtomicMinRetU64(&d_best_bound[sl], cand_b);
+            if (cand_b > prev_b) continue;
+        }
+
+        const uint32_t cand_row = static_cast<uint32_t>(r);
+        uint32_t cur = WinAtomicLoadU32(&d_best_row[sl]);
+
+        const bool cand_valid = !nullable0 || WinFixedColRowValid(ord0, cand_row);
+        for (;;) {
+            if (cur != kNullRowSentinel) {
+                if (cur == cand_row) break;
+                if (cand_b > WinAtomicLoadU64(&d_best_bound[sl])) break;
+                const uint64_t cur_row_b =
+                    ComputeWinFixedOrderBound64(ord0, cur, nullable0, desc0, nl0);
+                if (cand_b > cur_row_b) break;
+                if (cand_b == cur_row_b) {
+                    if (nullable0) {
+                        const bool cur_valid = WinFixedColRowValid(ord0, cur);
+                        if (cand_valid != cur_valid) {
+                            const bool cand_wins = nl0 ? cand_valid : !cand_valid;
+                            if (!cand_wins) break;
+                        } else if (cand_row > cur) {
+                            break;
+                        }
+                    } else if (cand_row > cur) {
+                        break;
+                    }
+                }
+            }
+            const uint32_t prev = atomicCAS(&d_best_row[sl], cur, cand_row);
+            if (prev == cur) break;
+            cur = prev;
         }
     }
 }
@@ -861,12 +1162,18 @@ __global__ void QualifyTop1GeneralHashKernel(WinPartKeySpec pk, const WinDeviceC
                                              uint64_t *d_best_bound, uint32_t *d_overflow) {
     const bool desc0 = (ord_flags[0] & TQEX_TCR_ORDER_DESC) != 0u;
     const bool nl0 = (ord_flags[0] & TQEX_TCR_ORDER_NULLS_LAST) != 0u;
+    uint32_t iter = 0u;
     TQEX_WIN_GRID_STRIDE(r, n) {
-        if (WinAtomicLoadU32(d_overflow) != 0u) return;
+        if (((iter++ & 255u) == 0u) && WinAtomicLoadU32(d_overflow) != 0u) return;
         const uint32_t sl = InsertWinPartSlot(pk, r, d_ht_keys, ht_cap, max_probe, d_overflow);
         if (sl == 0xFFFFFFFFu) return;
         const uint64_t cand_b = ComputeWinOrderBound64(ord_cols[0], r, desc0, nl0);
-        if (cand_b > WinAtomicLoadU64(&d_best_bound[sl])) continue;
+        const uint64_t cur_b = WinAtomicLoadU64(&d_best_bound[sl]);
+        if (cand_b > cur_b) continue;
+        if (cand_b < cur_b) {
+            const uint64_t prev_b = WinAtomicMinRetU64(&d_best_bound[sl], cand_b);
+            if (cand_b > prev_b) continue;
+        }
 
         const uint32_t cand_row = static_cast<uint32_t>(r);
         uint32_t cur = WinAtomicLoadU32(&d_best_row[sl]);
@@ -885,10 +1192,7 @@ __global__ void QualifyTop1GeneralHashKernel(WinPartKeySpec pk, const WinDeviceC
                 if (cmp > 0 || (cmp == 0 && cand_row > cur)) break;
             }
             const uint32_t prev = atomicCAS(&d_best_row[sl], cur, cand_row);
-            if (prev == cur) {
-                WinAtomicMinU64(&d_best_bound[sl], cand_b);
-                break;
-            }
+            if (prev == cur) break;
             cur = prev;
         }
     }
@@ -915,27 +1219,30 @@ __global__ void CompactQualifyWinnersKernel(const void *d_winners, uint64_t tota
                 win_row = static_cast<const uint32_t *>(d_winners)[idx];
             }
         }
-        const uint32_t keep = (win_row != kNullRowSentinel) ? 1u : 0u;
-        s_scan[tid] = keep;
+        const uint32_t has = (win_row != kNullRowSentinel) ? 1u : 0u;
+        s_scan[tid] = has;
         __syncthreads();
-        for (uint32_t offset = 1u; offset < kBlockThreads; offset <<= 1u) {
-            const uint32_t val = (tid >= offset) ? s_scan[tid - offset] : 0u;
+        for (uint32_t off = 1u; off < kBlockThreads; off <<= 1u) {
+            const uint32_t v = (tid >= off) ? s_scan[tid - off] : 0u;
             __syncthreads();
-            s_scan[tid] += val;
+            s_scan[tid] += v;
             __syncthreads();
         }
-        const uint32_t blk_total = s_scan[kBlockThreads - 1u];
-        if (tid == 0u && blk_total != 0u) {
-            s_base = static_cast<uint32_t>(
-                WinAtomicAddU64(d_out_count, static_cast<uint64_t>(blk_total)));
+        if (tid == kBlockThreads - 1u) {
+            const uint32_t cnt = s_scan[tid];
+            s_base = (cnt > 0u) ? static_cast<uint32_t>(WinAtomicAddU64(d_out_count, cnt)) : 0u;
         }
         __syncthreads();
-        if (keep != 0u) {
-            const uint32_t local_off = s_scan[tid] - 1u;
-            d_out_rows[s_base + local_off] = win_row;
+        if (has != 0u) {
+            const uint32_t pos = s_base + s_scan[tid] - 1u;
+            d_out_rows[pos] = win_row;
         }
         __syncthreads();
     }
+}
+
+__global__ void WinHashFillConstRankKernel(void *dst, int32_t dtype, uint64_t n, uint64_t val) {
+    TQEX_WIN_GRID_STRIDE(i, n) { WriteIntValue(dst, dtype, i, val); }
 }
 
 int32_t TryQualifyPartitionedTop1Hash(const TqexTcrWindowSpec *spec, const WinDeviceCol *h_key_cols,
@@ -948,6 +1255,7 @@ int32_t TryQualifyPartitionedTop1Hash(const TqexTcrWindowSpec *spec, const WinDe
         spec->num_partition_keys == 0u || n < 4096ULL) {
         return TQEX_TCR_RA_OK;
     }
+
     WinPartKeySpec pk{};
     if (!TryBuildWinPartKeySpec(h_key_cols, spec->num_partition_keys, pk)) return TQEX_TCR_RA_OK;
 
@@ -956,113 +1264,124 @@ int32_t TryQualifyPartitionedTop1Hash(const TqexTcrWindowSpec *spec, const WinDe
         (spec->num_order_keys == 1u &&
          IsFixed32WinDType(h_key_cols[spec->num_partition_keys].dtype) &&
          !WinColMaybeNullable(h_key_cols[spec->num_partition_keys]));
+    const bool single64_ord =
+        !packed32_ord && spec->num_order_keys == 1u &&
+        IsFixed64WinDType(h_key_cols[spec->num_partition_keys].dtype);
 
     const auto &prof = tqex_hw::GetGpuDeviceProfile(device_id);
-    size_t free_b = 0u, total_b = 0u;
-    if (HipFail(hipMemGetInfo(&free_b, &total_b))) return TQEX_TCR_RA_OK;
-    const uint64_t soft_cap = prof.ScratchSoftCapBytes(static_cast<uint64_t>(free_b));
+    const uint64_t soft_cap = prof.ScratchSoftCapBytes(prof.total_vram_bytes);
     const uint64_t bytes_per_slot = packed32_ord ? 16ULL : 20ULL;
     if (soft_cap <= (4ULL << 20)) return TQEX_TCR_RA_OK;
-    const uint64_t max_ht_cap = std::min<uint64_t>(
+    const uint64_t max_ht_cap = WinFloorPow2(std::min<uint64_t>(
         WinNextPow2(std::min<uint64_t>(n, 16ULL << 20)),
-        std::min<uint64_t>(16ULL << 20, (soft_cap / 2ULL) / bytes_per_slot));
-    if (max_ht_cap < 4096ULL) return TQEX_TCR_RA_OK;
-
-    const uint64_t l2_target = prof.L2PartitionTargetBytes();
-    uint64_t ht_cap = WinNextPow2(std::min<uint64_t>(
-        max_ht_cap, std::max<uint64_t>(4096ULL, std::min<uint64_t>(262144ULL,
-                                                                   l2_target / bytes_per_slot))));
-
-    const size_t ord_cols_bytes =
-        packed32_ord ? 0u : AlignUp(spec->num_order_keys * sizeof(WinDeviceCol));
-    const size_t ord_flags_bytes =
-        packed32_ord ? 0u : AlignUp(spec->num_order_keys * sizeof(uint32_t));
-    const size_t meta_bytes = AlignUp(64u) + ord_cols_bytes + ord_flags_bytes;
+        std::min<uint64_t>(16ULL << 20, (soft_cap / 2ULL) / bytes_per_slot)));
+    if (max_ht_cap < 256ULL) return TQEX_TCR_RA_OK;
 
     DefaultStreamFence fence;
-    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, meta_bytes,
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 2ULL << 20,
                                                    device_id);
-    if (!sc || !sc.Ensure(meta_bytes, meta_bytes + 64u, device_id)) return TQEX_TCR_RA_OK;
+    if (!sc) return TQEX_TCR_RA_OK;
     hipStream_t stream = sc.stream();
     if (!fence.Wait(stream)) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
 
-    auto *d_ovf = reinterpret_cast<uint32_t *>(sc.d_base());
-    auto *d_out_cnt = reinterpret_cast<uint64_t *>(sc.d_base() + 16u);
-    WinDeviceCol *d_ord_cols = nullptr;
-    uint32_t *d_ord_flags = nullptr;
-    if (!packed32_ord) {
-        d_ord_cols = reinterpret_cast<WinDeviceCol *>(sc.d_base() + AlignUp(64u));
-        d_ord_flags =
-            reinterpret_cast<uint32_t *>(sc.d_base() + AlignUp(64u) + ord_cols_bytes);
-        uint8_t *h_stage = sc.h_meta() + 64u;
-        std::memcpy(h_stage, h_key_cols + spec->num_partition_keys,
-                    spec->num_order_keys * sizeof(WinDeviceCol));
-        std::memcpy(h_stage + ord_cols_bytes, spec->order_flags,
-                    spec->num_order_keys * sizeof(uint32_t));
-        if (HipFail(hipMemcpyAsync(d_ord_cols, h_stage,
-                                   spec->num_order_keys * sizeof(WinDeviceCol),
-                                   hipMemcpyHostToDevice, stream)) ||
-            HipFail(hipMemcpyAsync(d_ord_flags, h_stage + ord_cols_bytes,
-                                   spec->num_order_keys * sizeof(uint32_t), hipMemcpyHostToDevice,
-                                   stream))) {
-            return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-        }
+    uint64_t est_ndv = n;
+    if (!EstimateWinPartNdvViaSample(pk, n, device_id, sc, est_ndv)) return TQEX_TCR_RA_OK;
+    if (est_ndv > max_ht_cap / 2ULL) {
+        return TQEX_TCR_RA_OK; // High NDV: bail directly to multi-pass LSD radix sort!
     }
+    uint64_t ht_cap = WinNextPow2(
+        std::min<uint64_t>(max_ht_cap, std::max<uint64_t>(256ULL, est_ndv * 3ULL)));
 
-    const uint32_t bgrid = std::min<uint32_t>(kWinHashMaxBlocks, GridBlocksFor(n));
-    WinStreamSyncGuard guard;
-    guard.Arm(stream);
-    ScopedDeviceRaw d_ht_keys_buf, d_win_buf, d_bound_buf;
+    const bool need_gen_ord = (!packed32_ord && !single64_ord);
+    const size_t ord_cols_bytes =
+        need_gen_ord ? AlignUp(spec->num_order_keys * sizeof(WinDeviceCol)) : 0u;
+    const size_t ord_flags_bytes =
+        need_gen_ord ? AlignUp(spec->num_order_keys * sizeof(uint32_t)) : 0u;
+    const size_t meta_bytes = AlignUp(64u) + ord_cols_bytes + ord_flags_bytes;
+    const size_t meta_host_bytes = std::max<size_t>(256u, 64u + ord_cols_bytes + ord_flags_bytes);
+
+    const uint32_t persist_grid = std::max<uint32_t>(1u, prof.multiprocessor_count * 8u);
+    const uint32_t bgrid = std::min<uint32_t>(GridBlocksFor(n), persist_grid);
+
+    uint32_t *d_ovf = nullptr;
+    uint64_t *d_out_cnt = nullptr;
+    void *d_win_ptr = nullptr;
     bool built = false;
 
-    for (int attempt = 0; attempt < 6; ++attempt) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
         const uint64_t total_slots = ht_cap + 2ULL;
         const size_t key_bytes = static_cast<size_t>(ht_cap) * sizeof(uint64_t);
-        if (!AllocRaw(d_ht_keys_buf, key_bytes)) {
-            guard.Disarm();
+        const size_t win_bytes =
+            static_cast<size_t>(total_slots) * (packed32_ord ? sizeof(uint64_t) : sizeof(uint32_t));
+        const size_t bound_bytes =
+            packed32_ord ? 0u : (static_cast<size_t>(total_slots) * sizeof(uint64_t));
+        const size_t need_dev =
+            meta_bytes + AlignUp(key_bytes) + AlignUp(win_bytes) + AlignUp(bound_bytes);
+        if (!AcquireOrGrowWinSlot(sc, need_dev, meta_host_bytes, device_id, stream)) {
             return TQEX_TCR_RA_OK;
         }
-        if (packed32_ord) {
-            if (!AllocRaw(d_win_buf, static_cast<size_t>(total_slots) * sizeof(uint64_t))) {
-                guard.Disarm();
-                return TQEX_TCR_RA_OK;
-            }
-            if (HipFail(hipMemsetAsync(d_ht_keys_buf.ptr, 0xFF, key_bytes, stream)) ||
-                HipFail(hipMemsetAsync(d_win_buf.ptr, 0xFF,
-                                       static_cast<size_t>(total_slots) * sizeof(uint64_t),
-                                       stream)) ||
-                HipFail(hipMemsetAsync(d_ovf, 0, 32u, stream))) {
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
+        auto *d_ctrl = ba.AllocBytes(64u);
+        d_ovf = reinterpret_cast<uint32_t *>(d_ctrl);
+        d_out_cnt = reinterpret_cast<uint64_t *>(static_cast<uint8_t *>(d_ctrl) + 16u);
+        WinDeviceCol *d_ord_cols =
+            need_gen_ord ? ba.Alloc<WinDeviceCol>(spec->num_order_keys) : nullptr;
+        uint32_t *d_ord_flags = need_gen_ord ? ba.Alloc<uint32_t>(spec->num_order_keys) : nullptr;
+        auto *d_ht_keys = ba.Alloc<uint64_t>(static_cast<size_t>(ht_cap));
+        d_win_ptr = ba.AllocBytes(win_bytes);
+        auto *d_bound =
+            packed32_ord ? nullptr : ba.Alloc<uint64_t>(static_cast<size_t>(total_slots));
+        if (!d_ctrl || !d_ht_keys || !d_win_ptr || (need_gen_ord && (!d_ord_cols || !d_ord_flags)) ||
+            (!packed32_ord && !d_bound)) {
+            return TQEX_TCR_RA_OK;
+        }
+
+        if (need_gen_ord) {
+            uint8_t *h_stage = sc.h_meta() + 64u;
+            std::memcpy(h_stage, h_key_cols + spec->num_partition_keys,
+                        spec->num_order_keys * sizeof(WinDeviceCol));
+            std::memcpy(h_stage + ord_cols_bytes, spec->order_flags,
+                        spec->num_order_keys * sizeof(uint32_t));
+            if (HipFail(hipMemcpyAsync(d_ord_cols, h_stage,
+                                       spec->num_order_keys * sizeof(WinDeviceCol),
+                                       hipMemcpyHostToDevice, stream)) ||
+                HipFail(hipMemcpyAsync(d_ord_flags, h_stage + ord_cols_bytes,
+                                       spec->num_order_keys * sizeof(uint32_t),
+                                       hipMemcpyHostToDevice, stream))) {
                 return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
             }
+        }
+
+        if (HipFail(hipMemsetAsync(d_ht_keys, 0xFF, key_bytes, stream)) ||
+            HipFail(hipMemsetAsync(d_win_ptr, 0xFF, win_bytes, stream)) ||
+            (!packed32_ord && HipFail(hipMemsetAsync(d_bound, 0xFF, bound_bytes, stream))) ||
+            HipFail(hipMemsetAsync(d_ovf, 0, 32u, stream))) {
+            return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+        }
+
+        const uint64_t max_probe = std::min<uint64_t>(ht_cap, kWinHashMaxProbe);
+        if (packed32_ord) {
             const bool has_ord = (spec->num_order_keys > 0u);
-            const WinDeviceCol ord0 = has_ord ? h_key_cols[spec->num_partition_keys] : WinDeviceCol{};
+            const WinFixedColLight ord0 =
+                has_ord ? MakeWinFixedColLight(h_key_cols[spec->num_partition_keys])
+                        : WinFixedColLight{};
             const bool ord_desc = has_ord && ((spec->order_flags[0] & TQEX_TCR_ORDER_DESC) != 0u);
             QualifyTop1Packed32HashKernel<<<bgrid, kBlockThreads, 0, stream>>>(
-                pk, ord0, has_ord, ord_desc, n, static_cast<uint64_t *>(d_ht_keys_buf.ptr), ht_cap,
-                std::min<uint64_t>(ht_cap, kWinHashMaxProbe),
-                static_cast<uint64_t *>(d_win_buf.ptr), d_ovf);
+                pk, ord0, has_ord, ord_desc, n, d_ht_keys, ht_cap, max_probe,
+                static_cast<uint64_t *>(d_win_ptr), d_ovf);
+        } else if (single64_ord) {
+            const WinDeviceCol &oc = h_key_cols[spec->num_partition_keys];
+            const WinFixedColLight ord0 = MakeWinFixedColLight(oc);
+            const bool nullable0 = WinColMaybeNullable(oc);
+            const bool desc0 = (spec->order_flags[0] & TQEX_TCR_ORDER_DESC) != 0u;
+            const bool nl0 = (spec->order_flags[0] & TQEX_TCR_ORDER_NULLS_LAST) != 0u;
+            QualifyTop1Single64HashKernel<<<bgrid, kBlockThreads, 0, stream>>>(
+                pk, ord0, nullable0, desc0, nl0, n, d_ht_keys, ht_cap, max_probe,
+                static_cast<uint32_t *>(d_win_ptr), d_bound, d_ovf);
         } else {
-            if (!AllocRaw(d_win_buf, static_cast<size_t>(total_slots) * sizeof(uint32_t)) ||
-                !AllocRaw(d_bound_buf, static_cast<size_t>(total_slots) * sizeof(uint64_t))) {
-                guard.Disarm();
-                return TQEX_TCR_RA_OK;
-            }
-            if (HipFail(hipMemsetAsync(d_ht_keys_buf.ptr, 0xFF, key_bytes, stream)) ||
-                HipFail(hipMemsetAsync(d_win_buf.ptr, 0xFF,
-                                       static_cast<size_t>(total_slots) * sizeof(uint32_t),
-                                       stream)) ||
-                HipFail(hipMemsetAsync(d_bound_buf.ptr, 0xFF,
-                                       static_cast<size_t>(total_slots) * sizeof(uint64_t),
-                                       stream)) ||
-                HipFail(hipMemsetAsync(d_ovf, 0, 32u, stream))) {
-                return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-            }
             QualifyTop1GeneralHashKernel<<<bgrid, kBlockThreads, 0, stream>>>(
-                pk, d_ord_cols, d_ord_flags, spec->num_order_keys, n,
-                static_cast<uint64_t *>(d_ht_keys_buf.ptr), ht_cap,
-                std::min<uint64_t>(ht_cap, kWinHashMaxProbe),
-                static_cast<uint32_t *>(d_win_buf.ptr), static_cast<uint64_t *>(d_bound_buf.ptr),
-                d_ovf);
+                pk, d_ord_cols, d_ord_flags, spec->num_order_keys, n, d_ht_keys, ht_cap, max_probe,
+                static_cast<uint32_t *>(d_win_ptr), d_bound, d_ovf);
         }
         uint32_t h_ovf = 0u;
         if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
@@ -1076,19 +1395,16 @@ int32_t TryQualifyPartitionedTop1Hash(const TqexTcrWindowSpec *spec, const WinDe
         ht_cap = std::min<uint64_t>(max_ht_cap, ht_cap * 4ULL);
     }
 
-    if (!built) {
-        guard.Disarm();
-        return TQEX_TCR_RA_OK; // fall back to multi-pass LSD radix sort
-    }
+    if (!built) return TQEX_TCR_RA_OK; // fall back to multi-pass LSD radix sort
 
     const uint64_t total_slots = ht_cap + 2ULL;
     const uint32_t cgrid = std::min<uint32_t>(kWinHashMaxBlocks, GridBlocksFor(total_slots));
     if (packed32_ord) {
         CompactQualifyWinnersKernel<true><<<cgrid, kBlockThreads, 0, stream>>>(
-            d_win_buf.ptr, total_slots, d_out_row_ids, d_out_cnt);
+            d_win_ptr, total_slots, d_out_row_ids, d_out_cnt);
     } else {
         CompactQualifyWinnersKernel<false><<<cgrid, kBlockThreads, 0, stream>>>(
-            d_win_buf.ptr, total_slots, d_out_row_ids, d_out_cnt);
+            d_win_ptr, total_slots, d_out_row_ids, d_out_cnt);
     }
     if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
     uint64_t surviving = 0ULL;
@@ -1098,12 +1414,11 @@ int32_t TryQualifyPartitionedTop1Hash(const TqexTcrWindowSpec *spec, const WinDe
     *h_out_count = surviving;
     if (out_rank_col_or_null != nullptr) {
         if (rank_cap != 0ULL && rank_cap < surviving) {
-            guard.Disarm();
             used_fast = true;
             return TQEX_TCR_RA_ERR_BUFFER_TOO_SMALL;
         }
         if (surviving > 0ULL) {
-            FillConstRankKernel<<<GridBlocksFor(surviving), kBlockThreads, 0, stream>>>(
+            WinHashFillConstRankKernel<<<GridBlocksFor(surviving), kBlockThreads, 0, stream>>>(
                 out_rank_col_or_null->data, out_rank_col_or_null->dtype, surviving, 1ULL);
             if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
             if (out_rank_col_or_null->valid_bits != nullptr) {
@@ -1117,7 +1432,6 @@ int32_t TryQualifyPartitionedTop1Hash(const TqexTcrWindowSpec *spec, const WinDe
         out_rank_col_or_null->row_count = surviving;
         out_rank_col_or_null->has_nulls = 0u;
     }
-    guard.Disarm();
     used_fast = true;
     return TQEX_TCR_RA_OK;
 }

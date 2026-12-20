@@ -166,6 +166,8 @@ void LoadPrimitivesApiLocked(TcrPrimitivesLoaderState &state) {
         ResolveSym<TqexTcrFillSpansU32Fn>(loaded, "tqex_tcr_fill_spans_u32_v1");
     state.table.pack_bool_to_bitmask =
         ResolveSym<TqexTcrPackBoolToBitmaskFn>(loaded, "tqex_tcr_pack_bool_to_bitmask_v1");
+    state.table.compose_row_ids_v1 =
+        ResolveSym<TqexTcrComposeRowIdsFn>(loaded, "tqex_tcr_compose_row_ids_v1");
     state.table.acquire_base128 = ResolveSym<decltype(state.table.acquire_base128)>(
         loaded, "tqex_tcr_acquire_base128_v1");
     state.table.retire_base128 = ResolveSym<decltype(state.table.retire_base128)>(

@@ -383,22 +383,394 @@ __global__ void ExtRowIdMinMaxUngroupedKernel(GaggAggDesc ad, const uint64_t *gl
     }
 }
 
-// Grouped (G > 1): fused multi-agg accumulation with 256-slot portable SMEM combiner.
+// Helper: check if an aggregate can use compact 64-bit register run-length coalescing.
+__device__ inline bool ExtStdAggCanRegCoal(const GaggAggDesc &ad) {
+    switch (ad.agg_op) {
+    case TQEX_GAGG_OP_COUNT_STAR:
+    case TQEX_GAGG_OP_COUNT:
+    case TQEX_GAGG_OP_SUM_F64:
+    case TQEX_GAGG_OP_VAR_SAMP:
+    case TQEX_GAGG_OP_VAR_POP:
+    case TQEX_GAGG_OP_STDDEV_SAMP:
+    case TQEX_GAGG_OP_STDDEV_POP:
+        return true;
+    case TQEX_GAGG_OP_AVG:
+        return ad.is_int_avg == 0u;
+    case TQEX_GAGG_OP_MIN:
+    case TQEX_GAGG_OP_MAX:
+        return !IsRowIdMinMaxCol(ad.val_col);
+    default:
+        return false;
+    }
+}
+
+__device__ inline void ExtStdFlushRegRunToSlot(const GaggAggSet &aggs, SmemWord64 *s_pool,
+                                               const uint16_t *s_agg_off, uint32_t slot_stride,
+                                               uint32_t slot, const uint64_t *r_u0,
+                                               const uint64_t *r_u1, const double *r_d0) {
+    for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+        const GaggAggDesc &ad = aggs.aggs[a];
+        const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * slot_stride;
+        switch (ad.agg_op) {
+        case TQEX_GAGG_OP_COUNT_STAR:
+        case TQEX_GAGG_OP_COUNT:
+            if (r_u0[a] != 0ULL) AtomicAddU64(&s_pool[base + slot].u, r_u0[a]);
+            break;
+        case TQEX_GAGG_OP_SUM_F64:
+        case TQEX_GAGG_OP_VAR_SAMP:
+        case TQEX_GAGG_OP_VAR_POP:
+        case TQEX_GAGG_OP_STDDEV_SAMP:
+        case TQEX_GAGG_OP_STDDEV_POP:
+        case TQEX_GAGG_OP_AVG:
+            if (r_u1[a] != 0ULL) {
+                AtomicAddF64(&s_pool[base + slot].d, r_d0[a]);
+                AtomicAddU64(&s_pool[base + slot_stride + slot].u, r_u1[a]);
+            }
+            break;
+        case TQEX_GAGG_OP_MIN:
+            if (r_u1[a] != 0ULL) {
+                const uint64_t cur =
+                    *reinterpret_cast<const volatile uint64_t *>(&s_pool[base + slot].u);
+                if (r_u0[a] < cur) AtomicMinU64(&s_pool[base + slot].u, r_u0[a]);
+                if (*reinterpret_cast<const volatile uint64_t *>(
+                        &s_pool[base + slot_stride + slot].u) == 0ULL) {
+                    AtomicAddU64(&s_pool[base + slot_stride + slot].u, 1ULL);
+                }
+            }
+            break;
+        case TQEX_GAGG_OP_MAX:
+            if (r_u1[a] != 0ULL) {
+                const uint64_t cur =
+                    *reinterpret_cast<const volatile uint64_t *>(&s_pool[base + slot].u);
+                if (r_u0[a] > cur) AtomicMaxU64(&s_pool[base + slot].u, r_u0[a]);
+                if (*reinterpret_cast<const volatile uint64_t *>(
+                        &s_pool[base + slot_stride + slot].u) == 0ULL) {
+                    AtomicAddU64(&s_pool[base + slot_stride + slot].u, 1ULL);
+                }
+            }
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+__device__ inline void ExtStdFlushRegRunToGlobal(const GaggAggSet &aggs, const AggSoaSet &soa,
+                                                 uint32_t gid, const uint64_t *r_u0,
+                                                 const uint64_t *r_u1, const double *r_d0) {
+    for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+        const GaggAggDesc &ad = aggs.aggs[a];
+        const AggSoaPtrs &p = soa.ptrs[a];
+        switch (ad.agg_op) {
+        case TQEX_GAGG_OP_COUNT_STAR:
+        case TQEX_GAGG_OP_COUNT:
+            if (r_u0[a] != 0ULL) AtomicAddU64(&p.u64_a[gid], r_u0[a]);
+            break;
+        case TQEX_GAGG_OP_SUM_F64:
+        case TQEX_GAGG_OP_VAR_SAMP:
+        case TQEX_GAGG_OP_VAR_POP:
+        case TQEX_GAGG_OP_STDDEV_SAMP:
+        case TQEX_GAGG_OP_STDDEV_POP:
+        case TQEX_GAGG_OP_AVG:
+            if (r_u1[a] != 0ULL) {
+                AtomicAddF64(&p.f64_a[gid], r_d0[a]);
+                AtomicAddU64(&p.u64_b[gid], r_u1[a]);
+            }
+            break;
+        case TQEX_GAGG_OP_MIN:
+            if (r_u1[a] != 0ULL) {
+                AtomicMinU64(&p.u64_a[gid], r_u0[a]);
+                if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[gid]) == 0ULL) {
+                    AtomicAddU64(&p.u64_b[gid], 1ULL);
+                }
+            }
+            break;
+        case TQEX_GAGG_OP_MAX:
+            if (r_u1[a] != 0ULL) {
+                AtomicMaxU64(&p.u64_a[gid], r_u0[a]);
+                if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[gid]) == 0ULL) {
+                    AtomicAddU64(&p.u64_b[gid], 1ULL);
+                }
+            }
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+__device__ inline void ExtStdAccumRowIntoRegs(const GaggAggSet &aggs, uint32_t row,
+                                              uint64_t *r_u0, uint64_t *r_u1, double *r_d0) {
+    for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+        const GaggAggDesc &ad = aggs.aggs[a];
+        if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, row)) continue;
+        if (ad.agg_op == TQEX_GAGG_OP_COUNT_STAR) {
+            r_u0[a] += 1ULL;
+            continue;
+        }
+        bool has_vlen = false;
+        int64_t vlen = 0LL;
+        if (ad.val_transform != TQEX_GAGG_VAL_IDENTITY) {
+            uint32_t seg_hint = 0xFFFFFFFFu;
+            vlen = LoadVarcharTransformedLenDevWithHint(ad.val_col, row, seg_hint);
+            if (vlen < 0LL) continue;
+            has_vlen = true;
+        } else if (!ColRowValid(ad.val_col, row)) {
+            continue;
+        }
+        switch (ad.agg_op) {
+        case TQEX_GAGG_OP_COUNT:
+            r_u0[a] += 1ULL;
+            break;
+        case TQEX_GAGG_OP_SUM_F64:
+        case TQEX_GAGG_OP_VAR_SAMP:
+        case TQEX_GAGG_OP_VAR_POP:
+        case TQEX_GAGG_OP_STDDEV_SAMP:
+        case TQEX_GAGG_OP_STDDEV_POP:
+        case TQEX_GAGG_OP_AVG: {
+            const double xv =
+                has_vlen ? static_cast<double>(vlen) : LoadNumericAsDouble(ad.val_col, row);
+            r_d0[a] = (r_u1[a] == 0ULL) ? xv : (r_d0[a] + xv);
+            r_u1[a] += 1ULL;
+            break;
+        }
+        case TQEX_GAGG_OP_MIN: {
+            const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
+                                         : EncodeTotalOrderKey64(ad.val_col, row);
+            if (r_u1[a] == 0ULL || ok < r_u0[a]) r_u0[a] = ok;
+            r_u1[a] = 1ULL;
+            break;
+        }
+        case TQEX_GAGG_OP_MAX: {
+            const uint64_t ok = has_vlen ? (static_cast<uint64_t>(vlen) ^ 0x8000000000000000ULL)
+                                         : EncodeTotalOrderKey64(ad.val_col, row);
+            if (r_u1[a] == 0ULL || ok > r_u0[a]) r_u0[a] = ok;
+            r_u1[a] = 1ULL;
+            break;
+        }
+        default:
+            break;
+        }
+    }
+}
+
+// Grouped (G > 1): fused multi-agg accumulation with register run-length coalescing
+// and dynamic sub-block SMEM replication (up to 8-way for small G, wave32/wave64 safe).
 __global__ void ExtAccumStdMultiSmemKernel(GaggAggSet aggs, AggSoaSet soa,
-                                           const uint32_t *d_row_gids, uint64_t num_rows) {
+                                           const uint32_t *d_row_gids, uint64_t num_rows,
+                                           uint64_t out_groups) {
     __shared__ uint32_t s_gid[kAggCombMaxSlots];
     __shared__ SmemWord64 s_pool[kAggCombPoolWords];
     __shared__ uint16_t s_agg_off[TQEX_GROUPED_AGG_MAX_AGGS];
 
+    const uint32_t tid = threadIdx.x;
+    uint32_t words_per_slot = 0u;
+    bool all_reg_coal = (aggs.num_aggs <= 4u);
+    for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+        const uint32_t w = AggCombWordsPerSlot(aggs.aggs[a], /*bypass_varchar_mm=*/true);
+        words_per_slot += w;
+        if (w == 0u || !ExtStdAggCanRegCoal(aggs.aggs[a])) all_reg_coal = false;
+    }
+
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+
+    // Direct-indexed replicated SMEM fast path when all groups fit cleanly in s_pool
+    // and every agg is 64-bit register-coalesceable (eliminates SMEM atomic storms on skew).
+    if (all_reg_coal && words_per_slot > 0u && out_groups > 0ULL &&
+        out_groups <= static_cast<uint64_t>(kAggCombMaxSlots) &&
+        (out_groups * static_cast<uint64_t>(words_per_slot)) <=
+            static_cast<uint64_t>(kAggCombPoolWords)) {
+        const uint32_t ng = static_cast<uint32_t>(out_groups);
+        uint32_t num_reps = 1u;
+        if (8u * ng * words_per_slot <= kAggCombPoolWords) num_reps = 8u;
+        else if (4u * ng * words_per_slot <= kAggCombPoolWords) num_reps = 4u;
+        else if (2u * ng * words_per_slot <= kAggCombPoolWords) num_reps = 2u;
+        const uint32_t total_slots = num_reps * ng;
+
+        if (tid == 0u) {
+            uint32_t off = 0u;
+            for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+                s_agg_off[a] = static_cast<uint16_t>(off);
+                off += AggCombWordsPerSlot(aggs.aggs[a], /*bypass_varchar_mm=*/true);
+            }
+        }
+        const uint32_t total_words = total_slots * words_per_slot;
+        for (uint32_t i = tid; i < total_words; i += kBlockThreads) s_pool[i].u = 0ULL;
+        __syncthreads();
+        for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+            if (aggs.aggs[a].agg_op == TQEX_GAGG_OP_MIN) {
+                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * total_slots;
+                for (uint32_t sl = tid; sl < total_slots; sl += kBlockThreads) {
+                    s_pool[base + sl].u = 0xFFFFFFFFFFFFFFFFULL;
+                }
+            }
+        }
+        __syncthreads();
+
+        uint32_t rep = 0u;
+        if (num_reps == 8u) rep = (tid >> 5u) & 7u;
+        else if (num_reps == 4u) rep = (tid >> 6u) & 3u;
+        else if (num_reps == 2u) rep = (tid >> 7u) & 1u;
+        const uint32_t rep_base = rep * ng;
+
+        uint32_t run_gid = kInvalidGroupId;
+        uint64_t r_u0[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+        uint64_t r_u1[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+        double r_d0[4] = {0.0, 0.0, 0.0, 0.0};
+
+        for (uint64_t r = row_begin + tid; r < row_end; r += kBlockThreads) {
+            const uint32_t gid = d_row_gids[r];
+            if (gid == kInvalidGroupId || gid >= ng) continue;
+            if (gid != run_gid) {
+                if (run_gid != kInvalidGroupId) {
+                    ExtStdFlushRegRunToSlot(aggs, s_pool, s_agg_off, total_slots,
+                                            rep_base + run_gid, r_u0, r_u1, r_d0);
+                    for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+                        r_u0[a] = 0ULL;
+                        r_u1[a] = 0ULL;
+                        r_d0[a] = 0.0;
+                    }
+                }
+                run_gid = gid;
+            }
+            ExtStdAccumRowIntoRegs(aggs, static_cast<uint32_t>(r), r_u0, r_u1, r_d0);
+        }
+        if (run_gid != kInvalidGroupId) {
+            ExtStdFlushRegRunToSlot(aggs, s_pool, s_agg_off, total_slots, rep_base + run_gid, r_u0,
+                                    r_u1, r_d0);
+        }
+        __syncthreads();
+
+        // Reduce replicas once per group per block into global SoA.
+        for (uint32_t g = tid; g < ng; g += kBlockThreads) {
+            for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+                const GaggAggDesc &ad = aggs.aggs[a];
+                const AggSoaPtrs &p = soa.ptrs[a];
+                const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * total_slots;
+                switch (ad.agg_op) {
+                case TQEX_GAGG_OP_COUNT_STAR:
+                case TQEX_GAGG_OP_COUNT: {
+                    uint64_t acc = 0ULL;
+                    for (uint32_t rp = 0u; rp < num_reps; ++rp) acc += s_pool[base + rp * ng + g].u;
+                    if (acc != 0ULL) AtomicAddU64(&p.u64_a[g], acc);
+                    break;
+                }
+                case TQEX_GAGG_OP_SUM_F64:
+                case TQEX_GAGG_OP_VAR_SAMP:
+                case TQEX_GAGG_OP_VAR_POP:
+                case TQEX_GAGG_OP_STDDEV_SAMP:
+                case TQEX_GAGG_OP_STDDEV_POP:
+                case TQEX_GAGG_OP_AVG: {
+                    double acc_d = 0.0;
+                    uint64_t acc_c = 0ULL;
+                    for (uint32_t rp = 0u; rp < num_reps; ++rp) {
+                        const uint32_t sl = rp * ng + g;
+                        const uint64_t c = s_pool[base + total_slots + sl].u;
+                        if (c != 0ULL) {
+                            acc_d = (acc_c == 0ULL) ? s_pool[base + sl].d : (acc_d + s_pool[base + sl].d);
+                            acc_c += c;
+                        }
+                    }
+                    if (acc_c != 0ULL) {
+                        AtomicAddF64(&p.f64_a[g], acc_d);
+                        AtomicAddU64(&p.u64_b[g], acc_c);
+                    }
+                    break;
+                }
+                case TQEX_GAGG_OP_MIN: {
+                    uint64_t best = 0xFFFFFFFFFFFFFFFFULL;
+                    bool seen = false;
+                    for (uint32_t rp = 0u; rp < num_reps; ++rp) {
+                        const uint32_t sl = rp * ng + g;
+                        if (s_pool[base + total_slots + sl].u != 0ULL) {
+                            const uint64_t v = s_pool[base + sl].u;
+                            if (!seen || v < best) best = v;
+                            seen = true;
+                        }
+                    }
+                    if (seen) {
+                        AtomicMinU64(&p.u64_a[g], best);
+                        if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[g]) == 0ULL) {
+                            AtomicAddU64(&p.u64_b[g], 1ULL);
+                        }
+                    }
+                    break;
+                }
+                case TQEX_GAGG_OP_MAX: {
+                    uint64_t best = 0ULL;
+                    bool seen = false;
+                    for (uint32_t rp = 0u; rp < num_reps; ++rp) {
+                        const uint32_t sl = rp * ng + g;
+                        if (s_pool[base + total_slots + sl].u != 0ULL) {
+                            const uint64_t v = s_pool[base + sl].u;
+                            if (!seen || v > best) best = v;
+                            seen = true;
+                        }
+                    }
+                    if (seen) {
+                        AtomicMaxU64(&p.u64_a[g], best);
+                        if (*reinterpret_cast<const volatile uint64_t *>(&p.u64_b[g]) == 0ULL) {
+                            AtomicAddU64(&p.u64_b[g], 1ULL);
+                        }
+                    }
+                    break;
+                }
+                default:
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
     const uint32_t comb_slots = SmemCombSetup(aggs, s_gid, s_pool, s_agg_off,
                                               /*bypass_varchar_mm=*/true);
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < num_rows;
-         r += stride) {
-        const uint32_t gid = d_row_gids[r];
-        if (gid == kInvalidGroupId) continue;
-        SmemCombAccumulateRow(aggs, soa, s_gid, s_pool, s_agg_off, comb_slots, gid,
-                              static_cast<uint32_t>(r), /*bypass_varchar_mm=*/true);
+    if (all_reg_coal && comb_slots > 0u) {
+        const uint32_t comb_mask = comb_slots - 1u;
+        uint32_t run_gid = kInvalidGroupId;
+        uint64_t r_u0[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+        uint64_t r_u1[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+        double r_d0[4] = {0.0, 0.0, 0.0, 0.0};
+
+        auto flush_comb_run = [&]() {
+            if (run_gid == kInvalidGroupId) return;
+            const uint32_t cs = (run_gid ^ (run_gid >> 8u)) & comb_mask;
+            uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cs]);
+            if (owner == kInvalidGroupId) {
+                const uint32_t prev = atomicCAS(&s_gid[cs], kInvalidGroupId, run_gid);
+                owner = (prev == kInvalidGroupId) ? run_gid : prev;
+            }
+            if (owner == run_gid) {
+                ExtStdFlushRegRunToSlot(aggs, s_pool, s_agg_off, comb_slots, cs, r_u0, r_u1, r_d0);
+            } else {
+                ExtStdFlushRegRunToGlobal(aggs, soa, run_gid, r_u0, r_u1, r_d0);
+            }
+            for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+                r_u0[a] = 0ULL;
+                r_u1[a] = 0ULL;
+                r_d0[a] = 0.0;
+            }
+        };
+
+        for (uint64_t r = row_begin + tid; r < row_end; r += kBlockThreads) {
+            const uint32_t gid = d_row_gids[r];
+            if (gid == kInvalidGroupId) continue;
+            if (gid != run_gid) {
+                flush_comb_run();
+                run_gid = gid;
+            }
+            ExtStdAccumRowIntoRegs(aggs, static_cast<uint32_t>(r), r_u0, r_u1, r_d0);
+        }
+        flush_comb_run();
+    } else {
+        for (uint64_t r = row_begin + tid; r < row_end; r += kBlockThreads) {
+            const uint32_t gid = d_row_gids[r];
+            if (gid == kInvalidGroupId) continue;
+            SmemCombAccumulateRow(aggs, soa, s_gid, s_pool, s_agg_off, comb_slots, gid,
+                                  static_cast<uint32_t>(r), /*bypass_varchar_mm=*/true);
+        }
     }
     SmemCombFlushToSoa(aggs, soa, s_gid, s_pool, s_agg_off, comb_slots,
                        /*bypass_varchar_mm=*/true);
@@ -508,18 +880,242 @@ __global__ void ExtVarPass2GroupedSmemKernel(ExtVarPass2Batch batch, const uint3
     while (comb_slots > 16u && (comb_slots * words_per_slot) > kAggCombPoolWords) {
         comb_slots >>= 1u;
     }
-    if (out_groups <= comb_slots) {
-        // Direct-indexed SMEM path (zero collisions when G <= comb_slots).
+
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+    const bool use_reg_coal = (batch.num_lanes <= 4u);
+
+    if (out_groups <= static_cast<uint64_t>(kAggCombMaxSlots) &&
+        (out_groups * static_cast<uint64_t>(words_per_slot)) <=
+            static_cast<uint64_t>(kAggCombPoolWords)) {
+        // Direct-indexed replicated SMEM path (up to 8-way for small G, wave32/wave64 safe).
         const uint32_t ng = static_cast<uint32_t>(out_groups);
-        const uint32_t total_words = ng * words_per_slot;
+        uint32_t num_reps = 1u;
+        if (8u * ng * words_per_slot <= kAggCombPoolWords) num_reps = 8u;
+        else if (4u * ng * words_per_slot <= kAggCombPoolWords) num_reps = 4u;
+        else if (2u * ng * words_per_slot <= kAggCombPoolWords) num_reps = 2u;
+        const uint32_t total_slots = num_reps * ng;
+        const uint32_t total_words = total_slots * words_per_slot;
         for (uint32_t i = tid; i < total_words; i += kBlockThreads) s_pool[i].u = 0ULL;
         __syncthreads();
 
-        const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-        for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; r < num_rows;
-             r += stride) {
+        uint32_t rep = 0u;
+        if (num_reps == 8u) rep = (tid >> 5u) & 7u;
+        else if (num_reps == 4u) rep = (tid >> 6u) & 3u;
+        else if (num_reps == 2u) rep = (tid >> 7u) & 1u;
+        const uint32_t rep_base = rep * ng;
+
+        if (use_reg_coal) {
+            uint32_t run_gid = kInvalidGroupId;
+            double run_mean[4] = {0.0, 0.0, 0.0, 0.0};
+            uint8_t run_ok[4] = {0u, 0u, 0u, 0u};
+            double r_m2[4] = {0.0, 0.0, 0.0, 0.0};
+            double r_c[4] = {0.0, 0.0, 0.0, 0.0};
+            uint8_t r_seen[4] = {0u, 0u, 0u, 0u};
+
+            auto flush_run = [&]() {
+                if (run_gid == kInvalidGroupId) return;
+                const uint32_t sl = rep_base + run_gid;
+                for (uint32_t l = 0u; l < batch.num_lanes; ++l) {
+                    if (r_seen[l] != 0u) {
+                        const uint32_t base = (l * 2u) * total_slots;
+                        AtomicAddF64(&s_pool[base + sl].d, r_m2[l]);
+                        AtomicAddF64(&s_pool[base + total_slots + sl].d, r_c[l]);
+                        r_seen[l] = 0u;
+                    }
+                }
+            };
+
+            for (uint64_t r = row_begin + tid; r < row_end; r += kBlockThreads) {
+                const uint32_t gid = d_row_gids[r];
+                if (gid == kInvalidGroupId || gid >= ng) continue;
+                if (gid != run_gid) {
+                    flush_run();
+                    run_gid = gid;
+                    for (uint32_t l = 0u; l < batch.num_lanes; ++l) {
+                        const uint8_t ok = (batch.soa[l].u64_b[gid] >= 2ULL) ? 1u : 0u;
+                        run_ok[l] = ok;
+                        run_mean[l] = ok ? batch.d_mean[l][gid] : 0.0;
+                    }
+                }
+                for (uint32_t l = 0u; l < batch.num_lanes; ++l) {
+                    if (run_ok[l] == 0u) continue;
+                    const GaggAggDesc &ad = batch.ad[l];
+                    if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, r)) continue;
+                    double xv = 0.0;
+                    if (ad.val_transform != TQEX_GAGG_VAL_IDENTITY) {
+                        uint32_t seg_hint = 0xFFFFFFFFu;
+                        const int64_t vlen =
+                            LoadVarcharTransformedLenDevWithHint(ad.val_col, r, seg_hint);
+                        if (vlen < 0LL) continue;
+                        xv = static_cast<double>(vlen);
+                    } else {
+                        if (!ColRowValid(ad.val_col, r)) continue;
+                        xv = LoadNumericAsDouble(ad.val_col, r);
+                    }
+                    const double mean = run_mean[l];
+                    if (ObserveVarianceAnchor(batch.soa[l], gid, mean, xv)) continue;
+                    const double d = xv - mean;
+                    if (r_seen[l] == 0u) {
+                        r_m2[l] = d * d;
+                        r_c[l] = d;
+                        r_seen[l] = 1u;
+                    } else {
+                        r_m2[l] += d * d;
+                        r_c[l] += d;
+                    }
+                }
+            }
+            flush_run();
+        } else {
+            for (uint64_t r = row_begin + tid; r < row_end; r += kBlockThreads) {
+                const uint32_t gid = d_row_gids[r];
+                if (gid == kInvalidGroupId || gid >= ng) continue;
+                const uint32_t sl = rep_base + gid;
+                for (uint32_t l = 0u; l < batch.num_lanes; ++l) {
+                    const GaggAggDesc &ad = batch.ad[l];
+                    if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, r)) continue;
+                    const AggSoaPtrs &p = batch.soa[l];
+                    if (p.u64_b[gid] < 2ULL) continue;
+                    double xv = 0.0;
+                    if (ad.val_transform != TQEX_GAGG_VAL_IDENTITY) {
+                        uint32_t seg_hint = 0xFFFFFFFFu;
+                        const int64_t vlen =
+                            LoadVarcharTransformedLenDevWithHint(ad.val_col, r, seg_hint);
+                        if (vlen < 0LL) continue;
+                        xv = static_cast<double>(vlen);
+                    } else {
+                        if (!ColRowValid(ad.val_col, r)) continue;
+                        xv = LoadNumericAsDouble(ad.val_col, r);
+                    }
+                    const double mean = batch.d_mean[l][gid];
+                    if (ObserveVarianceAnchor(p, gid, mean, xv)) continue;
+                    const double d = xv - mean;
+                    const uint32_t base = (l * 2u) * total_slots;
+                    AtomicAddF64(&s_pool[base + sl].d, d * d);
+                    AtomicAddF64(&s_pool[base + total_slots + sl].d, d);
+                }
+            }
+        }
+        __syncthreads();
+        for (uint32_t g = tid; g < ng; g += kBlockThreads) {
+            for (uint32_t l = 0u; l < batch.num_lanes; ++l) {
+                const uint32_t base = (l * 2u) * total_slots;
+                double sum_b = 0.0;
+                double sum_c = 0.0;
+                bool any_b = false;
+                bool any_c = false;
+                for (uint32_t rp = 0u; rp < num_reps; ++rp) {
+                    const uint32_t sl = rp * ng + g;
+                    const SmemWord64 sb = s_pool[base + sl];
+                    const SmemWord64 sc = s_pool[base + total_slots + sl];
+                    if (sb.u != 0ULL) {
+                        sum_b = any_b ? (sum_b + sb.d) : sb.d;
+                        any_b = true;
+                    }
+                    if (sc.u != 0ULL) {
+                        sum_c = any_c ? (sum_c + sc.d) : sc.d;
+                        any_c = true;
+                    }
+                }
+                if (any_b) AtomicAddF64(&batch.soa[l].f64_b[g], sum_b);
+                if (any_c) AtomicAddF64(&batch.soa[l].f64_c[g], sum_c);
+            }
+        }
+        return;
+    }
+
+    const uint32_t total_words = comb_slots * words_per_slot;
+    for (uint32_t i = tid; i < total_words; i += kBlockThreads) s_pool[i].u = 0ULL;
+    for (uint32_t sl = tid; sl < comb_slots; sl += kBlockThreads) s_gid[sl] = kInvalidGroupId;
+    __syncthreads();
+
+    const uint32_t comb_mask = comb_slots - 1u;
+    if (use_reg_coal) {
+        uint32_t run_gid = kInvalidGroupId;
+        double run_mean[4] = {0.0, 0.0, 0.0, 0.0};
+        uint8_t run_ok[4] = {0u, 0u, 0u, 0u};
+        double r_m2[4] = {0.0, 0.0, 0.0, 0.0};
+        double r_c[4] = {0.0, 0.0, 0.0, 0.0};
+        uint8_t r_seen[4] = {0u, 0u, 0u, 0u};
+
+        auto flush_comb_run = [&]() {
+            if (run_gid == kInvalidGroupId) return;
+            const uint32_t gid = run_gid;
+            const uint32_t cs = (gid ^ (gid >> 8u)) & comb_mask;
+            uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cs]);
+            if (owner == kInvalidGroupId) {
+                const uint32_t prev = atomicCAS(&s_gid[cs], kInvalidGroupId, gid);
+                owner = (prev == kInvalidGroupId) ? gid : prev;
+            }
+            const bool hit_smem = (owner == gid);
+            for (uint32_t l = 0u; l < batch.num_lanes; ++l) {
+                if (r_seen[l] == 0u) continue;
+                if (hit_smem) {
+                    const uint32_t base = (l * 2u) * comb_slots;
+                    AtomicAddF64(&s_pool[base + cs].d, r_m2[l]);
+                    AtomicAddF64(&s_pool[base + comb_slots + cs].d, r_c[l]);
+                } else {
+                    AtomicAddF64(&batch.soa[l].f64_b[gid], r_m2[l]);
+                    AtomicAddF64(&batch.soa[l].f64_c[gid], r_c[l]);
+                }
+                r_seen[l] = 0u;
+            }
+        };
+
+        for (uint64_t r = row_begin + tid; r < row_end; r += kBlockThreads) {
             const uint32_t gid = d_row_gids[r];
-            if (gid == kInvalidGroupId || gid >= ng) continue;
+            if (gid == kInvalidGroupId || static_cast<uint64_t>(gid) >= out_groups) continue;
+            if (gid != run_gid) {
+                flush_comb_run();
+                run_gid = gid;
+                for (uint32_t l = 0u; l < batch.num_lanes; ++l) {
+                    const uint8_t ok = (batch.soa[l].u64_b[gid] >= 2ULL) ? 1u : 0u;
+                    run_ok[l] = ok;
+                    run_mean[l] = ok ? batch.d_mean[l][gid] : 0.0;
+                }
+            }
+            for (uint32_t l = 0u; l < batch.num_lanes; ++l) {
+                if (run_ok[l] == 0u) continue;
+                const GaggAggDesc &ad = batch.ad[l];
+                if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, r)) continue;
+                double xv = 0.0;
+                if (ad.val_transform != TQEX_GAGG_VAL_IDENTITY) {
+                    uint32_t seg_hint = 0xFFFFFFFFu;
+                    const int64_t vlen =
+                        LoadVarcharTransformedLenDevWithHint(ad.val_col, r, seg_hint);
+                    if (vlen < 0LL) continue;
+                    xv = static_cast<double>(vlen);
+                } else {
+                    if (!ColRowValid(ad.val_col, r)) continue;
+                    xv = LoadNumericAsDouble(ad.val_col, r);
+                }
+                const double mean = run_mean[l];
+                if (ObserveVarianceAnchor(batch.soa[l], gid, mean, xv)) continue;
+                const double d = xv - mean;
+                if (r_seen[l] == 0u) {
+                    r_m2[l] = d * d;
+                    r_c[l] = d;
+                    r_seen[l] = 1u;
+                } else {
+                    r_m2[l] += d * d;
+                    r_c[l] += d;
+                }
+            }
+        }
+        flush_comb_run();
+    } else {
+        for (uint64_t r = row_begin + tid; r < row_end; r += kBlockThreads) {
+            const uint32_t gid = d_row_gids[r];
+            if (gid == kInvalidGroupId || static_cast<uint64_t>(gid) >= out_groups) continue;
+            const uint32_t cs = (gid ^ (gid >> 8u)) & comb_mask;
+            uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cs]);
+            if (owner == kInvalidGroupId) {
+                const uint32_t prev = atomicCAS(&s_gid[cs], kInvalidGroupId, gid);
+                owner = (prev == kInvalidGroupId) ? gid : prev;
+            }
+            const bool hit_smem = (owner == gid);
             for (uint32_t l = 0u; l < batch.num_lanes; ++l) {
                 const GaggAggDesc &ad = batch.ad[l];
                 if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, r)) continue;
@@ -539,67 +1135,14 @@ __global__ void ExtVarPass2GroupedSmemKernel(ExtVarPass2Batch batch, const uint3
                 const double mean = batch.d_mean[l][gid];
                 if (ObserveVarianceAnchor(p, gid, mean, xv)) continue;
                 const double d = xv - mean;
-                const uint32_t base = (l * 2u) * ng;
-                AtomicAddF64(&s_pool[base + gid].d, d * d);
-                AtomicAddF64(&s_pool[base + ng + gid].d, d);
-            }
-        }
-        __syncthreads();
-        for (uint32_t g = tid; g < ng; g += kBlockThreads) {
-            for (uint32_t l = 0u; l < batch.num_lanes; ++l) {
-                const uint32_t base = (l * 2u) * ng;
-                const SmemWord64 sb = s_pool[base + g];
-                const SmemWord64 sc = s_pool[base + ng + g];
-                if (sb.u != 0ULL) AtomicAddF64(&batch.soa[l].f64_b[g], sb.d);
-                if (sc.u != 0ULL) AtomicAddF64(&batch.soa[l].f64_c[g], sc.d);
-            }
-        }
-        return;
-    }
-
-    const uint32_t total_words = comb_slots * words_per_slot;
-    for (uint32_t i = tid; i < total_words; i += kBlockThreads) s_pool[i].u = 0ULL;
-    for (uint32_t sl = tid; sl < comb_slots; sl += kBlockThreads) s_gid[sl] = kInvalidGroupId;
-    __syncthreads();
-
-    const uint32_t comb_mask = comb_slots - 1u;
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; r < num_rows;
-         r += stride) {
-        const uint32_t gid = d_row_gids[r];
-        if (gid == kInvalidGroupId || static_cast<uint64_t>(gid) >= out_groups) continue;
-        const uint32_t cs = (gid ^ (gid >> 8u)) & comb_mask;
-        uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cs]);
-        if (owner == kInvalidGroupId) {
-            const uint32_t prev = atomicCAS(&s_gid[cs], kInvalidGroupId, gid);
-            owner = (prev == kInvalidGroupId) ? gid : prev;
-        }
-        const bool hit_smem = (owner == gid);
-        for (uint32_t l = 0u; l < batch.num_lanes; ++l) {
-            const GaggAggDesc &ad = batch.ad[l];
-            if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, r)) continue;
-            const AggSoaPtrs &p = batch.soa[l];
-            if (p.u64_b[gid] < 2ULL) continue;
-            double xv = 0.0;
-            if (ad.val_transform != TQEX_GAGG_VAL_IDENTITY) {
-                uint32_t seg_hint = 0xFFFFFFFFu;
-                const int64_t vlen = LoadVarcharTransformedLenDevWithHint(ad.val_col, r, seg_hint);
-                if (vlen < 0LL) continue;
-                xv = static_cast<double>(vlen);
-            } else {
-                if (!ColRowValid(ad.val_col, r)) continue;
-                xv = LoadNumericAsDouble(ad.val_col, r);
-            }
-            const double mean = batch.d_mean[l][gid];
-            if (ObserveVarianceAnchor(p, gid, mean, xv)) continue;
-            const double d = xv - mean;
-            if (hit_smem) {
-                const uint32_t base = (l * 2u) * comb_slots;
-                AtomicAddF64(&s_pool[base + cs].d, d * d);
-                AtomicAddF64(&s_pool[base + comb_slots + cs].d, d);
-            } else {
-                AtomicAddF64(&p.f64_b[gid], d * d);
-                AtomicAddF64(&p.f64_c[gid], d);
+                if (hit_smem) {
+                    const uint32_t base = (l * 2u) * comb_slots;
+                    AtomicAddF64(&s_pool[base + cs].d, d * d);
+                    AtomicAddF64(&s_pool[base + comb_slots + cs].d, d);
+                } else {
+                    AtomicAddF64(&p.f64_b[gid], d * d);
+                    AtomicAddF64(&p.f64_c[gid], d);
+                }
             }
         }
     }
@@ -1596,7 +2139,7 @@ inline int32_t EvalExtAlgebraicBatch(hipStream_t stream, uint8_t *h_meta, const 
             } else {
                 if (d_row_gids_or_null == nullptr) return TQEX_GAGG_ERR_INVALID_ARG;
                 ExtAccumStdMultiSmemKernel<<<rgrid, kBlockThreads, 0, stream>>>(
-                    std_set, soa, d_row_gids_or_null, num_rows);
+                    std_set, soa, d_row_gids_or_null, num_rows, out_groups);
                 if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
             }
         }

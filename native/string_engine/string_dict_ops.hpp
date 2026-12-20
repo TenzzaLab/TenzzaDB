@@ -12,6 +12,7 @@
 
 #include "runtime/gpu_device_profile.hpp"
 #include "string_engine/string_extended_ops_common.hpp"
+#include "string_engine/string_hybrid_seg_dispatch.hpp"
 #include "string_engine/string_literal_replace.hpp"
 
 #include <algorithm>
@@ -42,6 +43,7 @@ struct DictPushdownDev {
     const uint8_t *d_bytes = nullptr;
     const uint8_t *d_packed = nullptr;
     const uint64_t *d_valid_bits = nullptr;
+    const uint32_t *d_local_weights = nullptr;
     uint64_t row_offset = 0ULL;
 };
 
@@ -154,6 +156,7 @@ inline bool PrepareDictPushdownHost(const ExtStrInputDev &src,
         out.dev.d_bytes = vnative->d_bytes;
         out.dev.d_packed = vnative->d_packed;
         out.dev.d_valid_bits = vnative->d_valid_bits;
+        out.dev.d_local_weights = vnative->d_local_weights;
         out.dev.row_offset = src.row_offset;
         out.eligible = true;
         return true;
@@ -185,7 +188,8 @@ __device__ __forceinline__ bool ReadDictEntryDev(const DictPushdownDev &dp, uint
     }
     const uint32_t code = eid - dp.d_seg_entry_base[lo];
     const VarcharNativeSegDesc seg = dp.d_segs[dp.seg_lo + lo];
-    if (code == 0u || code >= seg.num_entries) return false;
+    if (seg.valid_kind == TQEX_VALID_ALL_NULL || code == 0u || code >= seg.num_entries) return false;
+    if (dp.d_local_weights != nullptr && dp.d_local_weights[seg.weights_off + code] == 0u) return false;
     const uint8_t *seg_bytes = dp.d_bytes ? (dp.d_bytes + seg.bytes_off) : nullptr;
     const uint32_t *seg_idx_buf = dp.d_idx ? (dp.d_idx + seg.idx_off) : nullptr;
     const auto sp = tqex_tl::VarcharNativeReadLocalDictEntry(
@@ -235,6 +239,7 @@ __device__ __forceinline__ bool LookupRowDictEntryDev(const DictPushdownDev &dp,
 __device__ __forceinline__ void LoadDictBlockSegCache(const DictPushdownDev &dp,
                                                       uint64_t block_row, uint64_t total_rows,
                                                       BlockVNativeSegCache &s_cache) {
+    __syncthreads();
     if (dp.is_global_dict == 0u && block_row < total_rows) {
         if (threadIdx.x == 0u) {
             const uint64_t r0 = dp.row_offset + block_row;
@@ -274,11 +279,12 @@ __global__ void DictBroadcastBoolKernel(DictPushdownDev dp,
                                         const uint8_t *__restrict__ d_entry_res,
                                         uint64_t row_count, uint8_t *__restrict__ dst_bool,
                                         uint64_t *__restrict__ dst_valid,
-                                        uint32_t *__restrict__ d_has_null) {
+                                        uint32_t *__restrict__ d_flags) {
     __shared__ uint8_t s_valid[kBlockThreads];
     __shared__ BlockVNativeSegCache s_cache;
     const uint32_t tid = threadIdx.x;
     uint32_t l_null = 0u;
+    uint32_t l_unsup = 0u;
     for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
          br += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
         LoadDictBlockSegCache(dp, br, row_count, s_cache);
@@ -288,7 +294,13 @@ __global__ void DictBroadcastBoolKernel(DictPushdownDev dp,
             uint32_t eid = 0u;
             if (LookupRowDictEntryDev(dp, row, &s_cache, eid)) {
                 vf = 1u;
-                dst_bool[row] = d_entry_res[eid];
+                const uint8_t v = d_entry_res[eid];
+                if (v > 1u) {
+                    l_unsup = 1u;
+                    dst_bool[row] = 0u;
+                } else {
+                    dst_bool[row] = v;
+                }
             } else {
                 dst_bool[row] = 0u;
                 l_null = 1u;
@@ -296,18 +308,20 @@ __global__ void DictBroadcastBoolKernel(DictPushdownDev dp,
         }
         PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
     }
-    if (l_null != 0u) atomicOr(d_has_null, 1u);
+    if (l_null != 0u) atomicOr(&d_flags[0], 1u);
+    if (l_unsup != 0u) atomicOr(&d_flags[1], 1u);
 }
 
 __global__ void DictBroadcastI64Kernel(DictPushdownDev dp,
                                        const int64_t *__restrict__ d_entry_res,
                                        uint64_t row_count, int64_t *__restrict__ dst_i64,
                                        uint64_t *__restrict__ dst_valid,
-                                       uint32_t *__restrict__ d_has_null) {
+                                       uint32_t *__restrict__ d_flags) {
     __shared__ uint8_t s_valid[kBlockThreads];
     __shared__ BlockVNativeSegCache s_cache;
     const uint32_t tid = threadIdx.x;
     uint32_t l_null = 0u;
+    uint32_t l_unsup = 0u;
     for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
          br += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
         LoadDictBlockSegCache(dp, br, row_count, s_cache);
@@ -317,7 +331,13 @@ __global__ void DictBroadcastI64Kernel(DictPushdownDev dp,
             uint32_t eid = 0u;
             if (LookupRowDictEntryDev(dp, row, &s_cache, eid)) {
                 vf = 1u;
-                dst_i64[row] = d_entry_res[eid];
+                const int64_t v = d_entry_res[eid];
+                if (v < 0LL) {
+                    l_unsup = 1u;
+                    dst_i64[row] = 0LL;
+                } else {
+                    dst_i64[row] = v;
+                }
             } else {
                 dst_i64[row] = 0LL;
                 l_null = 1u;
@@ -325,11 +345,13 @@ __global__ void DictBroadcastI64Kernel(DictPushdownDev dp,
         }
         PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
     }
-    if (l_null != 0u) atomicOr(d_has_null, 1u);
+    if (l_null != 0u) atomicOr(&d_flags[0], 1u);
+    if (l_unsup != 0u) atomicOr(&d_flags[1], 1u);
 }
 
 __global__ void DictBroadcastVarcharMeasureKernel(DictPushdownDev dp,
                                                   const uint32_t *__restrict__ d_entry_len,
+                                                  const uint8_t *__restrict__ d_entry_err,
                                                   uint64_t row_count,
                                                   uint32_t *__restrict__ d_row_len,
                                                   uint32_t *__restrict__ dst_offsets,
@@ -342,6 +364,7 @@ __global__ void DictBroadcastVarcharMeasureKernel(DictPushdownDev dp,
     const uint32_t tid = threadIdx.x;
     if (blockIdx.x == 0u && tid == 0u) dst_offsets[0] = 0u;
     uint32_t l_null = 0u;
+    uint32_t l_err = 0u;
     uint64_t l_bytes = 0ULL;
     for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
          br += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
@@ -352,6 +375,10 @@ __global__ void DictBroadcastVarcharMeasureKernel(DictPushdownDev dp,
             uint32_t eid = 0u;
             if (LookupRowDictEntryDev(dp, row, &s_cache, eid)) {
                 vf = 1u;
+                if (d_entry_err != nullptr) {
+                    const uint8_t e = d_entry_err[eid];
+                    if (e != 0u) l_err |= e;
+                }
                 const uint32_t rlen = d_entry_len[eid];
                 d_row_len[row] = rlen;
                 l_bytes += rlen;
@@ -363,6 +390,7 @@ __global__ void DictBroadcastVarcharMeasureKernel(DictPushdownDev dp,
         PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
     }
     if (l_null != 0u) atomicOr(&d_flags[0], 1u);
+    if (l_err != 0u) atomicOr(&d_flags[1], l_err);
     BlockAccumBytes(s_bytes, l_bytes, d_total_bytes);
 }
 
@@ -396,13 +424,12 @@ __global__ void DictReplaceMeasureKernel(DictPushdownDev dp, uint8_t mode,
                                          const uint8_t *__restrict__ d_from, uint32_t from_len,
                                          const uint8_t *__restrict__ d_to, uint32_t to_len,
                                          uint32_t *__restrict__ d_entry_len,
+                                         uint8_t *__restrict__ d_entry_err,
                                          uint32_t *__restrict__ d_entry_off,
-                                         uint32_t *__restrict__ d_flags,
                                          unsigned long long *__restrict__ d_total_bytes) {
     __shared__ uint64_t s_bytes[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     if (blockIdx.x == 0u && tid == 0u) d_entry_off[0] = 0u;
-    uint32_t l_ovf = 0u;
     uint64_t l_bytes = 0ULL;
     const uint32_t n = dp.total_entries;
     for (uint32_t eid = blockIdx.x * kBlockThreads + tid; eid < n;
@@ -442,28 +469,31 @@ __global__ void DictReplaceMeasureKernel(DictPushdownDev dp, uint8_t mode,
                                            out_len);
             }
             if (!ok) {
-                l_ovf = 1u;
+                d_entry_err[eid] = kHybridErrOvf;
                 d_entry_len[eid] = 0u;
             } else {
+                d_entry_err[eid] = 0u;
                 d_entry_len[eid] = out_len;
                 l_bytes += out_len;
             }
         } else {
+            d_entry_err[eid] = 0u;
             d_entry_len[eid] = 0u;
         }
     }
-    if (l_ovf != 0u) atomicOr(&d_flags[1], 1u);
     BlockAccumBytes(s_bytes, l_bytes, d_total_bytes);
 }
 
 __global__ void DictReplaceWriteKernel(DictPushdownDev dp, uint8_t mode,
                                        const uint8_t *__restrict__ d_from, uint32_t from_len,
                                        const uint8_t *__restrict__ d_to, uint32_t to_len,
+                                       const uint8_t *__restrict__ d_entry_err,
                                        const uint32_t *__restrict__ d_entry_off,
                                        uint8_t *__restrict__ d_entry_bytes) {
     const uint32_t n = dp.total_entries;
     for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n;
          eid += gridDim.x * kBlockThreads) {
+        if (d_entry_err != nullptr && d_entry_err[eid] != 0u) continue;
         const uint8_t *ptr = nullptr;
         uint32_t len = 0u;
         if (!ReadDictEntryDev(dp, eid, ptr, len)) continue;
@@ -543,13 +573,12 @@ __global__ void DictSplitPartWriteKernel(DictPushdownDev dp,
 __global__ void DictConstConcatMeasureKernel(DictPushdownDev dp, uint32_t pfx_len, uint32_t sfx_len,
                                              uint8_t null_propagates,
                                              uint32_t *__restrict__ d_entry_len,
+                                             uint8_t *__restrict__ d_entry_err,
                                              uint32_t *__restrict__ d_entry_off,
-                                             uint32_t *__restrict__ d_flags,
                                              unsigned long long *__restrict__ d_total_bytes) {
     __shared__ uint64_t s_bytes[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     if (blockIdx.x == 0u && tid == 0u) d_entry_off[0] = 0u;
-    uint32_t l_ovf = 0u;
     uint64_t l_bytes = 0ULL;
     const uint32_t n = dp.total_entries;
     for (uint32_t eid = blockIdx.x * kBlockThreads + tid; eid < n;
@@ -559,29 +588,32 @@ __global__ void DictConstConcatMeasureKernel(DictPushdownDev dp, uint32_t pfx_le
         if (ReadDictEntryDev(dp, eid, ptr, len)) {
             const uint64_t acc = static_cast<uint64_t>(pfx_len) + len + sfx_len;
             if (acc > kMaxU32) {
-                l_ovf = 1u;
+                d_entry_err[eid] = kHybridErrOvf;
                 d_entry_len[eid] = 0u;
             } else {
+                d_entry_err[eid] = 0u;
                 d_entry_len[eid] = static_cast<uint32_t>(acc);
                 l_bytes += acc;
             }
         } else {
+            d_entry_err[eid] = 0u;
             d_entry_len[eid] = 0u;
         }
     }
     (void)null_propagates;
-    if (l_ovf != 0u) atomicOr(&d_flags[1], 1u);
     BlockAccumBytes(s_bytes, l_bytes, d_total_bytes);
 }
 
 __global__ void DictConstConcatWriteKernel(DictPushdownDev dp,
                                            const uint8_t *__restrict__ d_pfx, uint32_t pfx_len,
                                            const uint8_t *__restrict__ d_sfx, uint32_t sfx_len,
+                                           const uint8_t *__restrict__ d_entry_err,
                                            const uint32_t *__restrict__ d_entry_off,
                                            uint8_t *__restrict__ d_entry_bytes) {
     const uint32_t n = dp.total_entries;
     for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n;
          eid += gridDim.x * kBlockThreads) {
+        if (d_entry_err != nullptr && d_entry_err[eid] != 0u) continue;
         const uint8_t *ptr = nullptr;
         uint32_t len = 0u;
         if (!ReadDictEntryDev(dp, eid, ptr, len)) continue;
@@ -608,16 +640,23 @@ inline int32_t BroadcastDictVarcharOutput(const DictPushdownDev &dp,
                                           const uint32_t *d_entry_off,
                                           const uint32_t *d_entry_len,
                                           uint64_t row_count, TqexTcrColumnView *dst_out,
-                                          int32_t device_id, hipStream_t stream) {
+                                          int32_t device_id, hipStream_t stream,
+                                          const uint8_t *d_entry_err = nullptr) {
     const uint64_t valid_words = (row_count + 63ULL) / 64ULL;
     ScopedTcrBuf b_off(device_id), b_len(device_id), b_val(device_id), b_data(device_id),
         b_scan_tmp(device_id), b_meta(device_id);
+    struct MetaPod {
+        uint32_t flags[2];
+        unsigned long long total_bytes;
+    } h_meta{};
+    StreamSyncGuard guard(stream);
     if (!b_off.Alloc((row_count + 1ULL) * sizeof(uint32_t)) ||
         !b_len.Alloc(row_count * sizeof(uint32_t)) ||
         !b_val.Alloc(valid_words * sizeof(uint64_t)) ||
         !b_meta.Alloc(16u)) {
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
+    guard.dirty = true;
     if (HipFail(hipMemsetAsync(b_meta.ptr, 0, 16u, stream))) return TQEX_STRING_ERR_KERNEL_LAUNCH;
 
     auto *d_flags = b_meta.As<uint32_t>();
@@ -633,13 +672,9 @@ inline int32_t BroadcastDictVarcharOutput(const DictPushdownDev &dp,
 
     const uint32_t grid = GridBlocksFor(row_count);
     DictBroadcastVarcharMeasureKernel<<<grid, kBlockThreads, 0, stream>>>(
-        dp, d_entry_len, row_count, b_len.As<uint32_t>(), b_off.As<uint32_t>(),
+        dp, d_entry_len, d_entry_err, row_count, b_len.As<uint32_t>(), b_off.As<uint32_t>(),
         b_val.As<uint64_t>(), d_flags, d_total);
 
-    struct MetaPod {
-        uint32_t flags[2];
-        unsigned long long total_bytes;
-    } h_meta{};
     if (HipFail(hipGetLastError()) ||
         HipFail(tqex_tcr_prim::InclusiveSum(b_scan_tmp.ptr, scan_tmp_bytes, b_len.As<uint32_t>(),
                                             b_off.As<uint32_t>() + 1, static_cast<size_t>(row_count),
@@ -649,6 +684,9 @@ inline int32_t BroadcastDictVarcharOutput(const DictPushdownDev &dp,
         HipFail(hipStreamSynchronize(stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
+    guard.dirty = false;
+    if ((h_meta.flags[1] & kHybridErrUnsup) != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
+    if ((h_meta.flags[1] & kHybridErrOvf) != 0u) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
     const uint64_t total_bytes = static_cast<uint64_t>(h_meta.total_bytes);
     if (total_bytes > kMaxExtOutBytes) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
 
@@ -656,12 +694,14 @@ inline int32_t BroadcastDictVarcharOutput(const DictPushdownDev &dp,
         if (!b_data.Alloc(total_bytes)) {
             return TQEX_STRING_ERR_DEVICE_ALLOC;
         }
+        guard.dirty = true;
         DictBroadcastVarcharCopyKernel<<<grid, kBlockThreads, 0, stream>>>(
             dp, d_entry_bytes, d_entry_off, d_entry_len, row_count, b_off.As<uint32_t>(),
             b_data.As<uint8_t>());
         if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
             return TQEX_STRING_ERR_KERNEL_LAUNCH;
         }
+        guard.dirty = false;
     }
 
     dst_out->dtype = TQEX_TCR_VARCHAR;
@@ -690,24 +730,38 @@ inline int32_t TryRunDictReplaceSplitHost(const ExtStrInputDev &src,
                                           const char *h_arg2_or_null, uint32_t arg2_len,
                                           int64_t split_part_index, uint64_t rows,
                                           TqexTcrColumnView *dst_out, int32_t device_id) {
-    hipStream_t stream = nullptr;
+    DefaultStreamFence fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST,
+                                                   kScratchAlign, device_id);
+    if (!sc || !sc.Ensure(kScratchAlign, kScratchAlign, device_id)) {
+        return kDictPushdownFallback;
+    }
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+
     DictPushdownHost dph(device_id);
+    ScopedTcrBuf b_arg1(device_id), b_arg2(device_id), b_elen(device_id), b_eerr(device_id),
+        b_eoff(device_id), b_erel(device_id), b_etotal(device_id), b_escan(device_id),
+        b_ebytes(device_id);
+    unsigned long long h_etotal = 0ULL;
+    StreamSyncGuard guard(stream);
+
     if (!PrepareDictPushdownHost(src, vnative, vdict, rows, true, device_id, stream, dph)) {
         return kDictPushdownFallback;
     }
+    guard.dirty = true;
     const bool replace = (op_mode != TQEX_SPLIT_PART);
     const uint32_t n_ent = dph.dev.total_entries;
-    ScopedTcrBuf b_arg1(device_id), b_arg2(device_id), b_elen(device_id), b_eoff(device_id),
-        b_erel(device_id), b_emeta(device_id), b_escan(device_id), b_ebytes(device_id);
     if ((arg1_len > 0u && !b_arg1.Alloc(arg1_len)) ||
         (replace && arg2_len > 0u && !b_arg2.Alloc(arg2_len)) ||
         !b_elen.Alloc(static_cast<uint64_t>(n_ent) * sizeof(uint32_t)) ||
+        (replace && !b_eerr.Alloc(static_cast<uint64_t>(n_ent))) ||
         !b_eoff.Alloc((static_cast<uint64_t>(n_ent) + 1ULL) * sizeof(uint32_t)) ||
         (!replace && !b_erel.Alloc(static_cast<uint64_t>(n_ent) * sizeof(uint32_t))) ||
-        !b_emeta.Alloc(16u)) {
+        !b_etotal.Alloc(sizeof(unsigned long long))) {
         return kDictPushdownFallback;
     }
-    if (HipFail(hipMemsetAsync(b_emeta.ptr, 0, 16u, stream)) ||
+    if (HipFail(hipMemsetAsync(b_etotal.ptr, 0, sizeof(unsigned long long), stream)) ||
         (arg1_len > 0u &&
          HipFail(hipMemcpyAsync(b_arg1.ptr, h_arg1, arg1_len, hipMemcpyHostToDevice, stream))) ||
         (replace && arg2_len > 0u &&
@@ -715,8 +769,7 @@ inline int32_t TryRunDictReplaceSplitHost(const ExtStrInputDev &src,
                                 stream)))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
-    auto *d_eflags = b_emeta.As<uint32_t>();
-    auto *d_etotal = reinterpret_cast<unsigned long long *>(d_eflags + 2);
+    auto *d_etotal = b_etotal.As<unsigned long long>();
     size_t escan_bytes = 0u;
     if (HipFail(tqex_tcr_prim::InclusiveSum(nullptr, escan_bytes, b_elen.As<uint32_t>(),
                                             b_eoff.As<uint32_t>() + 1, n_ent, stream)) ||
@@ -727,35 +780,32 @@ inline int32_t TryRunDictReplaceSplitHost(const ExtStrInputDev &src,
     if (replace) {
         DictReplaceMeasureKernel<<<egrid, kBlockThreads, 0, stream>>>(
             dph.dev, op_mode, b_arg1.As<uint8_t>(), arg1_len, b_arg2.As<uint8_t>(), arg2_len,
-            b_elen.As<uint32_t>(), b_eoff.As<uint32_t>(), d_eflags, d_etotal);
+            b_elen.As<uint32_t>(), b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(), d_etotal);
     } else {
         DictSplitPartMeasureKernel<<<egrid, kBlockThreads, 0, stream>>>(
             dph.dev, b_arg1.As<uint8_t>(), arg1_len, split_part_index, b_elen.As<uint32_t>(),
             b_eoff.As<uint32_t>(), b_erel.As<uint32_t>(), d_etotal);
     }
-    struct MetaPod {
-        uint32_t flags[2];
-        unsigned long long total_bytes;
-    } h_emeta{};
     if (HipFail(hipGetLastError()) ||
         HipFail(tqex_tcr_prim::InclusiveSum(b_escan.ptr, escan_bytes, b_elen.As<uint32_t>(),
                                             b_eoff.As<uint32_t>() + 1, n_ent, stream)) ||
-        HipFail(hipMemcpyAsync(&h_emeta, b_emeta.ptr, sizeof(h_emeta), hipMemcpyDeviceToHost,
-                               stream)) ||
+        HipFail(hipMemcpyAsync(&h_etotal, d_etotal, sizeof(unsigned long long),
+                               hipMemcpyDeviceToHost, stream)) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
-    if (h_emeta.flags[1] != 0u) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
-    const uint64_t dict_bytes = static_cast<uint64_t>(h_emeta.total_bytes);
+    guard.dirty = false;
+    const uint64_t dict_bytes = static_cast<uint64_t>(h_etotal);
     if (dict_bytes > MaxDictMaterializeBytes(device_id) || dict_bytes > kMaxExtOutBytes) {
         return kDictPushdownFallback;
     }
     if (dict_bytes > 0ULL) {
         if (!b_ebytes.Alloc(dict_bytes)) return kDictPushdownFallback;
+        guard.dirty = true;
         if (replace) {
             DictReplaceWriteKernel<<<egrid, kBlockThreads, 0, stream>>>(
                 dph.dev, op_mode, b_arg1.As<uint8_t>(), arg1_len, b_arg2.As<uint8_t>(), arg2_len,
-                b_eoff.As<uint32_t>(), b_ebytes.As<uint8_t>());
+                b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(), b_ebytes.As<uint8_t>());
         } else {
             DictSplitPartWriteKernel<<<egrid, kBlockThreads, 0, stream>>>(
                 dph.dev, b_erel.As<uint32_t>(), b_elen.As<uint32_t>(), b_eoff.As<uint32_t>(),
@@ -764,9 +814,11 @@ inline int32_t TryRunDictReplaceSplitHost(const ExtStrInputDev &src,
         if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
             return TQEX_STRING_ERR_KERNEL_LAUNCH;
         }
+        guard.dirty = false;
     }
     return BroadcastDictVarcharOutput(dph.dev, b_ebytes.As<uint8_t>(), b_eoff.As<uint32_t>(),
-                                      b_elen.As<uint32_t>(), rows, dst_out, device_id, stream);
+                                      b_elen.As<uint32_t>(), rows, dst_out, device_id, stream,
+                                      replace ? b_eerr.As<uint8_t>() : nullptr);
 }
 
 // Tries O(|dict|) pushdown for single dict/LocalDict column concatenated with constant prefix/suffix
@@ -790,35 +842,56 @@ inline int32_t TryRunDictSingleColConcatHost(
     }
     if (dict_arg < 0) return kDictPushdownFallback;
     const uint32_t di = static_cast<uint32_t>(dict_arg);
-    hipStream_t stream = nullptr;
+    DefaultStreamFence fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST,
+                                                   kScratchAlign, device_id);
+    if (!sc || !sc.Ensure(kScratchAlign, kScratchAlign, device_id)) {
+        return kDictPushdownFallback;
+    }
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+
     DictPushdownHost dph(device_id);
+    std::vector<uint8_t> h_pfx;
+    std::vector<uint8_t> h_sfx;
+    ScopedTcrBuf b_pfx(device_id), b_sfx(device_id), b_elen(device_id), b_eerr(device_id),
+        b_eoff(device_id), b_etotal(device_id), b_escan(device_id), b_ebytes(device_id);
+    unsigned long long h_etotal = 0ULL;
+    uint64_t h_vw = 0ULL;
+    uint32_t h_offs[2]{0u, 0u};
+    StreamSyncGuard guard(stream);
+
     if (!PrepareDictPushdownHost(h_inputs[di], vnatives[di], vdicts[di], total_rows, true,
                                  device_id, stream, dph)) {
         return kDictPushdownFallback;
     }
+    guard.dirty = true;
 
-    // Download tiny 1-row prefix/suffix constants once (total <= a few KB).
-    std::vector<uint8_t> h_pfx;
-    std::vector<uint8_t> h_sfx;
     auto read_const1 = [&](const ExtStrInputDev &in, std::vector<uint8_t> &dst) -> bool {
         if (in.d_valid_bits) {
-            uint64_t vw = 0ULL;
-            if (HipFail(hipMemcpy(&vw, in.d_valid_bits, sizeof(uint64_t), hipMemcpyDeviceToHost))) {
+            h_vw = 0ULL;
+            if (HipFail(hipMemcpyAsync(&h_vw, in.d_valid_bits, sizeof(uint64_t),
+                                       hipMemcpyDeviceToHost, stream)) ||
+                HipFail(hipStreamSynchronize(stream))) {
                 return false;
             }
-            if ((vw & 1ULL) == 0ULL) return false; // constant NULL -> let normal kernel handle
+            if ((h_vw & 1ULL) == 0ULL) return false;
         }
-        uint32_t offs[2]{0u, 0u};
-        if (HipFail(hipMemcpy(offs, in.d_offsets, sizeof(offs), hipMemcpyDeviceToHost))) {
+        h_offs[0] = 0u;
+        h_offs[1] = 0u;
+        if (HipFail(hipMemcpyAsync(h_offs, in.d_offsets, sizeof(h_offs), hipMemcpyDeviceToHost,
+                                   stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
             return false;
         }
-        const uint32_t clen = (offs[1] >= offs[0]) ? (offs[1] - offs[0]) : 0u;
+        const uint32_t clen = (h_offs[1] >= h_offs[0]) ? (h_offs[1] - h_offs[0]) : 0u;
         if (clen > 4096u) return false;
         if (clen > 0u) {
             const size_t old_sz = dst.size();
             dst.resize(old_sz + clen);
-            if (HipFail(hipMemcpy(dst.data() + old_sz, in.d_bytes + offs[0], clen,
-                                  hipMemcpyDeviceToHost))) {
+            if (HipFail(hipMemcpyAsync(dst.data() + old_sz, in.d_bytes + h_offs[0], clen,
+                                       hipMemcpyDeviceToHost, stream)) ||
+                HipFail(hipStreamSynchronize(stream))) {
                 return false;
             }
         }
@@ -834,15 +907,14 @@ inline int32_t TryRunDictSingleColConcatHost(
     const uint32_t n_ent = dph.dev.total_entries;
     const uint32_t pfx_len = static_cast<uint32_t>(h_pfx.size());
     const uint32_t sfx_len = static_cast<uint32_t>(h_sfx.size());
-    ScopedTcrBuf b_pfx(device_id), b_sfx(device_id), b_elen(device_id), b_eoff(device_id),
-        b_emeta(device_id), b_escan(device_id), b_ebytes(device_id);
     if ((pfx_len > 0u && !b_pfx.Alloc(pfx_len)) || (sfx_len > 0u && !b_sfx.Alloc(sfx_len)) ||
         !b_elen.Alloc(static_cast<uint64_t>(n_ent) * sizeof(uint32_t)) ||
+        !b_eerr.Alloc(static_cast<uint64_t>(n_ent)) ||
         !b_eoff.Alloc((static_cast<uint64_t>(n_ent) + 1ULL) * sizeof(uint32_t)) ||
-        !b_emeta.Alloc(16u)) {
+        !b_etotal.Alloc(sizeof(unsigned long long))) {
         return kDictPushdownFallback;
     }
-    if (HipFail(hipMemsetAsync(b_emeta.ptr, 0, 16u, stream)) ||
+    if (HipFail(hipMemsetAsync(b_etotal.ptr, 0, sizeof(unsigned long long), stream)) ||
         (pfx_len > 0u &&
          HipFail(hipMemcpyAsync(b_pfx.ptr, h_pfx.data(), pfx_len, hipMemcpyHostToDevice,
                                 stream))) ||
@@ -851,8 +923,7 @@ inline int32_t TryRunDictSingleColConcatHost(
                                 stream)))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
-    auto *d_eflags = b_emeta.As<uint32_t>();
-    auto *d_etotal = reinterpret_cast<unsigned long long *>(d_eflags + 2);
+    auto *d_etotal = b_etotal.As<unsigned long long>();
     size_t escan_bytes = 0u;
     if (HipFail(tqex_tcr_prim::InclusiveSum(nullptr, escan_bytes, b_elen.As<uint32_t>(),
                                             b_eoff.As<uint32_t>() + 1, n_ent, stream)) ||
@@ -861,37 +932,35 @@ inline int32_t TryRunDictSingleColConcatHost(
     }
     const uint32_t egrid = GridBlocksFor(n_ent);
     DictConstConcatMeasureKernel<<<egrid, kBlockThreads, 0, stream>>>(
-        dph.dev, pfx_len, sfx_len, 1u, b_elen.As<uint32_t>(), b_eoff.As<uint32_t>(), d_eflags,
-        d_etotal);
-    struct MetaPod {
-        uint32_t flags[2];
-        unsigned long long total_bytes;
-    } h_emeta{};
+        dph.dev, pfx_len, sfx_len, 1u, b_elen.As<uint32_t>(), b_eerr.As<uint8_t>(),
+        b_eoff.As<uint32_t>(), d_etotal);
     if (HipFail(hipGetLastError()) ||
         HipFail(tqex_tcr_prim::InclusiveSum(b_escan.ptr, escan_bytes, b_elen.As<uint32_t>(),
                                             b_eoff.As<uint32_t>() + 1, n_ent, stream)) ||
-        HipFail(hipMemcpyAsync(&h_emeta, b_emeta.ptr, sizeof(h_emeta), hipMemcpyDeviceToHost,
-                               stream)) ||
+        HipFail(hipMemcpyAsync(&h_etotal, d_etotal, sizeof(unsigned long long),
+                               hipMemcpyDeviceToHost, stream)) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
-    if (h_emeta.flags[1] != 0u) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
-    const uint64_t dict_bytes = static_cast<uint64_t>(h_emeta.total_bytes);
+    guard.dirty = false;
+    const uint64_t dict_bytes = static_cast<uint64_t>(h_etotal);
     if (dict_bytes > MaxDictMaterializeBytes(device_id) || dict_bytes > kMaxExtOutBytes) {
         return kDictPushdownFallback;
     }
     if (dict_bytes > 0ULL) {
         if (!b_ebytes.Alloc(dict_bytes)) return kDictPushdownFallback;
+        guard.dirty = true;
         DictConstConcatWriteKernel<<<egrid, kBlockThreads, 0, stream>>>(
             dph.dev, b_pfx.As<uint8_t>(), pfx_len, b_sfx.As<uint8_t>(), sfx_len,
-            b_eoff.As<uint32_t>(), b_ebytes.As<uint8_t>());
+            b_eerr.As<uint8_t>(), b_eoff.As<uint32_t>(), b_ebytes.As<uint8_t>());
         if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
             return TQEX_STRING_ERR_KERNEL_LAUNCH;
         }
+        guard.dirty = false;
     }
     return BroadcastDictVarcharOutput(dph.dev, b_ebytes.As<uint8_t>(), b_eoff.As<uint32_t>(),
                                       b_elen.As<uint32_t>(), total_rows, dst_out, device_id,
-                                      stream);
+                                      stream, b_eerr.As<uint8_t>());
 }
 
 // ---------------------------------------------------------------------------
@@ -1218,6 +1287,132 @@ __device__ __forceinline__ int64_t EvalFusedChainI64SpanDev(const FusedChainDevP
         }
         return static_cast<int64_t>(out_bytes);
     }
+    case TQEX_STR_CHAIN_LENGTH_LOWER_TRIM_WS:
+    case TQEX_STR_CHAIN_LENGTH_UPPER_TRIM_WS:
+    case TQEX_STR_CHAIN_LENGTH_TRIM_WS_LOWER:
+    case TQEX_STR_CHAIN_LENGTH_TRIM_WS_UPPER: {
+        const bool to_up = (pr.chain_kind == TQEX_STR_CHAIN_LENGTH_UPPER_TRIM_WS ||
+                            pr.chain_kind == TQEX_STR_CHAIN_LENGTH_TRIM_WS_UPPER);
+        uint32_t ro = 0u, rl = 0u;
+        tqex_utf8_case::ComputeTrimWsSpan(p, len, t_left, t_right, ro, rl);
+        uint32_t cps = 0u;
+        if (!ValidateAndCountUtf8CpsDev(p + ro, rl, cps)) {
+            unsup_out = true;
+            return 0LL;
+        }
+        if (cps != rl) {
+            uint32_t dummy_bytes = 0u;
+            const bool ok = to_up
+                                ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, dummy_bytes)
+                                : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, dummy_bytes);
+            if (!ok) {
+                unsup_out = true;
+                return 0LL;
+            }
+        }
+        return static_cast<int64_t>(cps);
+    }
+    case TQEX_STR_CHAIN_STRLEN_LOWER_TRIM_WS:
+    case TQEX_STR_CHAIN_STRLEN_UPPER_TRIM_WS:
+    case TQEX_STR_CHAIN_STRLEN_TRIM_WS_LOWER:
+    case TQEX_STR_CHAIN_STRLEN_TRIM_WS_UPPER: {
+        const bool to_up = (pr.chain_kind == TQEX_STR_CHAIN_STRLEN_UPPER_TRIM_WS ||
+                            pr.chain_kind == TQEX_STR_CHAIN_STRLEN_TRIM_WS_UPPER);
+        uint32_t ro = 0u, rl = 0u;
+        tqex_utf8_case::ComputeTrimWsSpan(p, len, t_left, t_right, ro, rl);
+        uint32_t out_bytes = 0u;
+        const bool ok = to_up ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, out_bytes)
+                              : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, out_bytes);
+        if (!ok) {
+            unsup_out = true;
+            return 0LL;
+        }
+        return static_cast<int64_t>(out_bytes);
+    }
+    case TQEX_STR_CHAIN_LENGTH_LOWER_TRIM_CHARS:
+    case TQEX_STR_CHAIN_LENGTH_UPPER_TRIM_CHARS: {
+        const bool to_up = (pr.chain_kind == TQEX_STR_CHAIN_LENGTH_UPPER_TRIM_CHARS);
+        uint32_t ro = 0u, rl = 0u;
+        tqex_utf8_case::ComputeTrimCharsSpan(p, len, pr.trim_spec, t_left, t_right, ro, rl);
+        uint32_t cps = 0u;
+        if (!ValidateAndCountUtf8CpsDev(p + ro, rl, cps)) {
+            unsup_out = true;
+            return 0LL;
+        }
+        if (cps != rl) {
+            uint32_t dummy_bytes = 0u;
+            const bool ok = to_up
+                                ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, dummy_bytes)
+                                : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, dummy_bytes);
+            if (!ok) {
+                unsup_out = true;
+                return 0LL;
+            }
+        }
+        return static_cast<int64_t>(cps);
+    }
+    case TQEX_STR_CHAIN_STRLEN_LOWER_TRIM_CHARS:
+    case TQEX_STR_CHAIN_STRLEN_UPPER_TRIM_CHARS: {
+        const bool to_up = (pr.chain_kind == TQEX_STR_CHAIN_STRLEN_UPPER_TRIM_CHARS);
+        uint32_t ro = 0u, rl = 0u;
+        tqex_utf8_case::ComputeTrimCharsSpan(p, len, pr.trim_spec, t_left, t_right, ro, rl);
+        uint32_t out_bytes = 0u;
+        const bool ok = to_up ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, out_bytes)
+                              : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, out_bytes);
+        if (!ok) {
+            unsup_out = true;
+            return 0LL;
+        }
+        return static_cast<int64_t>(out_bytes);
+    }
+    case TQEX_STR_CHAIN_LENGTH_TRIM_CHARS_LOWER:
+    case TQEX_STR_CHAIN_LENGTH_TRIM_CHARS_UPPER: {
+        const bool to_up = (pr.chain_kind == TQEX_STR_CHAIN_LENGTH_TRIM_CHARS_UPPER);
+        uint32_t ro = 0u, rl = 0u;
+        bool valid_u8 = true;
+        ComputeTrimCharsAfterCaseSpanDev(p, len, pr.trim_spec, to_up, t_left, t_right, ro, rl,
+                                         valid_u8);
+        if (!valid_u8) {
+            unsup_out = true;
+            return 0LL;
+        }
+        uint32_t cps = 0u;
+        if (!ValidateAndCountUtf8CpsDev(p + ro, rl, cps)) {
+            unsup_out = true;
+            return 0LL;
+        }
+        if (cps != rl) {
+            uint32_t dummy_bytes = 0u;
+            const bool ok = to_up
+                                ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, dummy_bytes)
+                                : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, dummy_bytes);
+            if (!ok) {
+                unsup_out = true;
+                return 0LL;
+            }
+        }
+        return static_cast<int64_t>(cps);
+    }
+    case TQEX_STR_CHAIN_STRLEN_TRIM_CHARS_LOWER:
+    case TQEX_STR_CHAIN_STRLEN_TRIM_CHARS_UPPER: {
+        const bool to_up = (pr.chain_kind == TQEX_STR_CHAIN_STRLEN_TRIM_CHARS_UPPER);
+        uint32_t ro = 0u, rl = 0u;
+        bool valid_u8 = true;
+        ComputeTrimCharsAfterCaseSpanDev(p, len, pr.trim_spec, to_up, t_left, t_right, ro, rl,
+                                         valid_u8);
+        if (!valid_u8) {
+            unsup_out = true;
+            return 0LL;
+        }
+        uint32_t out_bytes = 0u;
+        const bool ok = to_up ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, out_bytes)
+                              : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, out_bytes);
+        if (!ok) {
+            unsup_out = true;
+            return 0LL;
+        }
+        return static_cast<int64_t>(out_bytes);
+    }
     default:
         unsup_out = true;
         return 0LL;
@@ -1439,10 +1634,36 @@ __device__ __forceinline__ bool EvalFusedChainVarcharSpanDev(const FusedChainDev
 // Fused Chain Dict & Row Kernels (I64 / BOOL / VARCHAR)
 // ---------------------------------------------------------------------------
 
+struct FusedChainHybridOp {
+    using HostArgs = FusedChainDevParams;
+    struct Shared { FusedChainDevParams pr; };
+    static __device__ __forceinline__ void LoadShared(const HostArgs &args, Shared &s) {
+        if (threadIdx.x == 0u) s.pr = args;
+        __syncthreads();
+    }
+    static __device__ __forceinline__ int64_t EvalI64(const Shared &s, const uint8_t *p,
+                                                      uint32_t len, bool &unsup) {
+        return EvalFusedChainI64SpanDev(s.pr, p, len, unsup);
+    }
+    static __device__ __forceinline__ bool EvalBool(const Shared &s, const uint8_t *p,
+                                                    uint32_t len, bool &unsup) {
+        return EvalFusedChainBoolSpanDev(s.pr, p, len, unsup);
+    }
+    static __device__ __forceinline__ void EvalVarcharMeasure(const Shared &s, const uint8_t *p,
+                                                              uint32_t len, uint32_t &out_len,
+                                                              bool &unsup, bool &ovf) {
+        (void)EvalFusedChainVarcharSpanDev<false>(s.pr, p, len, nullptr, out_len, unsup, ovf);
+    }
+    static __device__ __forceinline__ void EvalVarcharWrite(const Shared &s, const uint8_t *p,
+                                                            uint32_t len, uint8_t *dst) {
+        uint32_t olen = 0u;
+        bool unsup = false, ovf = false;
+        (void)EvalFusedChainVarcharSpanDev<true>(s.pr, p, len, dst, olen, unsup, ovf);
+    }
+};
+
 __global__ void FusedChainDictI64Kernel(DictPushdownDev dp, FusedChainDevParams pr,
-                                        int64_t *__restrict__ d_entry_res,
-                                        uint32_t *__restrict__ d_unsup) {
-    uint32_t l_unsup = 0u;
+                                        int64_t *__restrict__ d_entry_res) {
     const uint32_t n = dp.total_entries;
     for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n;
          eid += gridDim.x * kBlockThreads) {
@@ -1450,19 +1671,16 @@ __global__ void FusedChainDictI64Kernel(DictPushdownDev dp, FusedChainDevParams 
         uint32_t len = 0u;
         if (ReadDictEntryDev(dp, eid, ptr, len)) {
             bool u = false;
-            d_entry_res[eid] = EvalFusedChainI64SpanDev(pr, ptr, len, u);
-            if (u) l_unsup = 1u;
+            const int64_t v = EvalFusedChainI64SpanDev(pr, ptr, len, u);
+            d_entry_res[eid] = u ? kHybridEntryUnsupI64 : v;
         } else {
             d_entry_res[eid] = 0LL;
         }
     }
-    if (l_unsup != 0u) atomicOr(d_unsup, 1u);
 }
 
 __global__ void FusedChainDictBoolKernel(DictPushdownDev dp, FusedChainDevParams pr,
-                                         uint8_t *__restrict__ d_entry_res,
-                                         uint32_t *__restrict__ d_unsup) {
-    uint32_t l_unsup = 0u;
+                                         uint8_t *__restrict__ d_entry_res) {
     const uint32_t n = dp.total_entries;
     for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n;
          eid += gridDim.x * kBlockThreads) {
@@ -1470,24 +1688,22 @@ __global__ void FusedChainDictBoolKernel(DictPushdownDev dp, FusedChainDevParams
         uint32_t len = 0u;
         if (ReadDictEntryDev(dp, eid, ptr, len)) {
             bool u = false;
-            d_entry_res[eid] = EvalFusedChainBoolSpanDev(pr, ptr, len, u) ? 1u : 0u;
-            if (u) l_unsup = 1u;
+            const bool hit = EvalFusedChainBoolSpanDev(pr, ptr, len, u);
+            d_entry_res[eid] = u ? kHybridEntryUnsupBool : (hit ? 1u : 0u);
         } else {
             d_entry_res[eid] = 0u;
         }
     }
-    if (l_unsup != 0u) atomicOr(d_unsup, 1u);
 }
 
 __global__ void FusedChainDictVarcharMeasureKernel(DictPushdownDev dp, FusedChainDevParams pr,
                                                    uint32_t *__restrict__ d_entry_len,
+                                                   uint8_t *__restrict__ d_entry_err,
                                                    uint32_t *__restrict__ d_entry_off,
-                                                   uint32_t *__restrict__ d_flags,
                                                    unsigned long long *__restrict__ d_total_bytes) {
     __shared__ uint64_t s_bytes[kBlockThreads];
     const uint32_t tid = threadIdx.x;
     if (blockIdx.x == 0u && tid == 0u) d_entry_off[0] = 0u;
-    uint32_t l_err = 0u;
     uint64_t l_bytes = 0ULL;
     const uint32_t n = dp.total_entries;
     for (uint32_t eid = blockIdx.x * kBlockThreads + tid; eid < n;
@@ -1499,24 +1715,26 @@ __global__ void FusedChainDictVarcharMeasureKernel(DictPushdownDev dp, FusedChai
             bool unsup = false;
             bool ovf = false;
             (void)EvalFusedChainVarcharSpanDev<false>(pr, ptr, len, nullptr, olen, unsup, ovf);
-            if (unsup) l_err |= 1u;
-            if (ovf) l_err |= 2u;
-            d_entry_len[eid] = olen;
-            l_bytes += olen;
+            const uint8_t err = (unsup ? kHybridErrUnsup : 0u) | (ovf ? kHybridErrOvf : 0u);
+            d_entry_err[eid] = err;
+            d_entry_len[eid] = (err == 0u) ? olen : 0u;
+            if (err == 0u) l_bytes += olen;
         } else {
+            d_entry_err[eid] = 0u;
             d_entry_len[eid] = 0u;
         }
     }
-    if (l_err != 0u) atomicOr(&d_flags[1], l_err);
     BlockAccumBytes(s_bytes, l_bytes, d_total_bytes);
 }
 
 __global__ void FusedChainDictVarcharWriteKernel(DictPushdownDev dp, FusedChainDevParams pr,
+                                                 const uint8_t *__restrict__ d_entry_err,
                                                  const uint32_t *__restrict__ d_entry_off,
                                                  uint8_t *__restrict__ d_entry_bytes) {
     const uint32_t n = dp.total_entries;
     for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n;
          eid += gridDim.x * kBlockThreads) {
+        if (d_entry_err != nullptr && d_entry_err[eid] != 0u) continue;
         const uint8_t *ptr = nullptr;
         uint32_t len = 0u;
         if (!ReadDictEntryDev(dp, eid, ptr, len)) continue;
@@ -1724,7 +1942,9 @@ __global__ void FusedChainRowVarcharWriteKernel(ExtStrInputDev src, FusedChainDe
 // ---------------------------------------------------------------------------
 
 inline bool IsFusedChainI64Kind(int32_t k) {
-    return k >= TQEX_STR_CHAIN_LENGTH_TRIM_WS && k <= TQEX_STR_CHAIN_STRLEN_UPPER;
+    return (k >= TQEX_STR_CHAIN_LENGTH_TRIM_WS && k <= TQEX_STR_CHAIN_STRLEN_UPPER) ||
+           (k >= TQEX_STR_CHAIN_LENGTH_LOWER_TRIM_WS &&
+            k <= TQEX_STR_CHAIN_STRLEN_TRIM_CHARS_UPPER);
 }
 
 inline bool IsFusedChainBoolKind(int32_t k) {
@@ -1778,7 +1998,11 @@ inline int32_t EvalFusedStringChainHost(const TqexTcrColumnView *src_col,
         (kind == TQEX_STR_CHAIN_LENGTH_TRIM_CHARS || kind == TQEX_STR_CHAIN_STRLEN_TRIM_CHARS ||
          kind == TQEX_STR_CHAIN_LOWER_TRIM_CHARS || kind == TQEX_STR_CHAIN_UPPER_TRIM_CHARS ||
          kind == TQEX_STR_CHAIN_TRIM_CHARS_LOWER || kind == TQEX_STR_CHAIN_TRIM_CHARS_UPPER ||
-         kind == TQEX_STR_CHAIN_LEFT_TRIM_CHARS || kind == TQEX_STR_CHAIN_SLICE_TRIM_CHARS);
+         kind == TQEX_STR_CHAIN_LEFT_TRIM_CHARS || kind == TQEX_STR_CHAIN_SLICE_TRIM_CHARS ||
+         (kind >= TQEX_STR_CHAIN_LENGTH_LOWER_TRIM_CHARS &&
+          kind <= TQEX_STR_CHAIN_STRLEN_LOWER_TRIM_CHARS + 1) ||
+         (kind >= TQEX_STR_CHAIN_LENGTH_TRIM_CHARS_LOWER &&
+          kind <= TQEX_STR_CHAIN_STRLEN_TRIM_CHARS_UPPER));
     if (needs_trim_chars) {
         if (!tqex_utf8_case::PrepareTrimCharsHost(desc->arg0_bytes, desc->arg0_len, pr.trim_spec)) {
             return TQEX_STRING_ERR_UNSUPPORTED_OP;
@@ -1800,10 +2024,22 @@ inline int32_t EvalFusedStringChainHost(const TqexTcrColumnView *src_col,
         return TQEX_STRING_OK;
     }
 
-    hipStream_t stream = nullptr;
+    DefaultStreamFence fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST,
+                                                   kScratchAlign, device_id);
+    if (!sc || !sc.Ensure(kScratchAlign, kScratchAlign, device_id)) {
+        return TQEX_STRING_ERR_DEVICE_ALLOC;
+    }
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream)) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+
     ScopedTcrBuf b_arg0(device_id), b_arg1(device_id);
+    DictPushdownHost dph(device_id);
+    StreamSyncGuard outer_guard(stream);
+
     if (!needs_trim_chars && desc->arg0_len > 0u) {
         if (!b_arg0.Alloc(desc->arg0_len)) return TQEX_STRING_ERR_DEVICE_ALLOC;
+        outer_guard.dirty = true;
         if (HipFail(hipMemcpyAsync(b_arg0.ptr, desc->arg0_bytes, desc->arg0_len,
                                    hipMemcpyHostToDevice, stream))) {
             return TQEX_STRING_ERR_KERNEL_LAUNCH;
@@ -1812,6 +2048,7 @@ inline int32_t EvalFusedStringChainHost(const TqexTcrColumnView *src_col,
     }
     if (desc->arg1_len > 0u) {
         if (!b_arg1.Alloc(desc->arg1_len)) return TQEX_STRING_ERR_DEVICE_ALLOC;
+        outer_guard.dirty = true;
         if (HipFail(hipMemcpyAsync(b_arg1.ptr, desc->arg1_bytes, desc->arg1_len,
                                    hipMemcpyHostToDevice, stream))) {
             return TQEX_STRING_ERR_KERNEL_LAUNCH;
@@ -1819,29 +2056,49 @@ inline int32_t EvalFusedStringChainHost(const TqexTcrColumnView *src_col,
         pr.d_arg1 = b_arg1.As<uint8_t>();
     }
 
-    DictPushdownHost dph(device_id);
+    // Per-segment hybrid LocalDict + SMEM FSST + Uncompressed + All-Null path on VNative columns.
+    if ((src.kind == kInVNativeNoFsst || src.kind == kInVNativeFsst) && vnative) {
+        int32_t hrc = 1;
+        if (out_i64) {
+            hrc = RunHybridVNativeI64Host<FusedChainHybridOp>(src, vnative, pr, row_count, dst_out,
+                                                              device_id, stream);
+        } else if (out_bool) {
+            hrc = RunHybridVNativeBoolHost<FusedChainHybridOp>(src, vnative, pr, row_count, dst_out,
+                                                               device_id, stream);
+        } else {
+            hrc = RunHybridVNativeVarcharHost<FusedChainHybridOp>(src, vnative, pr, row_count,
+                                                                  dst_out, device_id, stream);
+        }
+        if (hrc != 1) {
+            if (hrc == TQEX_STRING_OK) outer_guard.dirty = false;
+            return hrc;
+        }
+    }
+
     const bool use_dict = PrepareDictPushdownHost(src, vnative, vdict, row_count, out_vc, device_id,
                                                   stream, dph);
+    if (use_dict) outer_guard.dirty = true;
 
     if (out_i64) {
         const uint64_t valid_words = (row_count + 63ULL) / 64ULL;
-        ScopedTcrBuf b_data(device_id), b_val(device_id), b_flags(device_id);
+        ScopedTcrBuf b_data(device_id), b_val(device_id), b_flags(device_id), b_eres(device_id);
+        uint32_t h_flags[2]{0u, 0u};
+        StreamSyncGuard guard(stream);
         if (!b_data.Alloc(row_count * sizeof(int64_t)) ||
-            !b_val.Alloc(valid_words * sizeof(uint64_t)) ||
-            !b_flags.Alloc(8u)) {
+            !b_val.Alloc(valid_words * sizeof(uint64_t)) || !b_flags.Alloc(8u)) {
             return TQEX_STRING_ERR_DEVICE_ALLOC;
         }
+        guard.dirty = true;
         if (HipFail(hipMemsetAsync(b_flags.ptr, 0, 8u, stream))) {
             return TQEX_STRING_ERR_KERNEL_LAUNCH;
         }
         auto *d_flags = b_flags.As<uint32_t>();
         if (use_dict) {
-            ScopedTcrBuf b_eres(device_id);
             if (!b_eres.Alloc(static_cast<uint64_t>(dph.dev.total_entries) * sizeof(int64_t))) {
                 return TQEX_STRING_ERR_DEVICE_ALLOC;
             }
             FusedChainDictI64Kernel<<<GridBlocksFor(dph.dev.total_entries), kBlockThreads, 0,
-                                      stream>>>(dph.dev, pr, b_eres.As<int64_t>(), d_flags + 1);
+                                      stream>>>(dph.dev, pr, b_eres.As<int64_t>());
             DictBroadcastI64Kernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
                 dph.dev, b_eres.As<int64_t>(), row_count, b_data.As<int64_t>(),
                 b_val.As<uint64_t>(), d_flags);
@@ -1855,12 +2112,13 @@ inline int32_t EvalFusedStringChainHost(const TqexTcrColumnView *src_col,
                     src, pr, row_count, b_data.As<int64_t>(), b_val.As<uint64_t>(), d_flags);
             }
         }
-        uint32_t h_flags[2]{0u, 0u};
         if (HipFail(hipGetLastError()) ||
             HipFail(hipMemcpyAsync(h_flags, d_flags, 8u, hipMemcpyDeviceToHost, stream)) ||
             HipFail(hipStreamSynchronize(stream))) {
             return TQEX_STRING_ERR_KERNEL_LAUNCH;
         }
+        guard.dirty = false;
+        outer_guard.dirty = false;
         if (h_flags[1] != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
         dst_out->dtype = TQEX_TCR_I64;
         dst_out->storage_kind = TQEX_TCR_STORAGE_FLAT;
@@ -1879,23 +2137,24 @@ inline int32_t EvalFusedStringChainHost(const TqexTcrColumnView *src_col,
 
     if (out_bool) {
         const uint64_t valid_words = (row_count + 63ULL) / 64ULL;
-        ScopedTcrBuf b_data(device_id), b_val(device_id), b_flags(device_id);
-        if (!b_data.Alloc(row_count) ||
-            !b_val.Alloc(valid_words * sizeof(uint64_t)) ||
+        ScopedTcrBuf b_data(device_id), b_val(device_id), b_flags(device_id), b_eres(device_id);
+        uint32_t h_flags[2]{0u, 0u};
+        StreamSyncGuard guard(stream);
+        if (!b_data.Alloc(row_count) || !b_val.Alloc(valid_words * sizeof(uint64_t)) ||
             !b_flags.Alloc(8u)) {
             return TQEX_STRING_ERR_DEVICE_ALLOC;
         }
+        guard.dirty = true;
         if (HipFail(hipMemsetAsync(b_flags.ptr, 0, 8u, stream))) {
             return TQEX_STRING_ERR_KERNEL_LAUNCH;
         }
         auto *d_flags = b_flags.As<uint32_t>();
         if (use_dict) {
-            ScopedTcrBuf b_eres(device_id);
             if (!b_eres.Alloc(static_cast<uint64_t>(dph.dev.total_entries))) {
                 return TQEX_STRING_ERR_DEVICE_ALLOC;
             }
             FusedChainDictBoolKernel<<<GridBlocksFor(dph.dev.total_entries), kBlockThreads, 0,
-                                       stream>>>(dph.dev, pr, b_eres.As<uint8_t>(), d_flags + 1);
+                                       stream>>>(dph.dev, pr, b_eres.As<uint8_t>());
             DictBroadcastBoolKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
                 dph.dev, b_eres.As<uint8_t>(), row_count, b_data.As<uint8_t>(),
                 b_val.As<uint64_t>(), d_flags);
@@ -1909,12 +2168,13 @@ inline int32_t EvalFusedStringChainHost(const TqexTcrColumnView *src_col,
                     src, pr, row_count, b_data.As<uint8_t>(), b_val.As<uint64_t>(), d_flags);
             }
         }
-        uint32_t h_flags[2]{0u, 0u};
         if (HipFail(hipGetLastError()) ||
             HipFail(hipMemcpyAsync(h_flags, d_flags, 8u, hipMemcpyDeviceToHost, stream)) ||
             HipFail(hipStreamSynchronize(stream))) {
             return TQEX_STRING_ERR_KERNEL_LAUNCH;
         }
+        guard.dirty = false;
+        outer_guard.dirty = false;
         if (h_flags[1] != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
         dst_out->dtype = TQEX_TCR_BOOL;
         dst_out->storage_kind = TQEX_TCR_STORAGE_FLAT;
@@ -1931,59 +2191,67 @@ inline int32_t EvalFusedStringChainHost(const TqexTcrColumnView *src_col,
         return TQEX_STRING_OK;
     }
 
-    // VARCHAR output: try O(|dict|) materialization + broadcast first.
+    // VARCHAR output: try O(|dict|) materialization + broadcast first (GlobalDict).
     if (use_dict) {
         const uint32_t n_ent = dph.dev.total_entries;
-        ScopedTcrBuf b_elen(device_id), b_eoff(device_id), b_emeta(device_id),
+        ScopedTcrBuf b_elen(device_id), b_eerr(device_id), b_eoff(device_id), b_etotal(device_id),
             b_escan(device_id), b_ebytes(device_id);
+        unsigned long long h_etotal = 0ULL;
+        StreamSyncGuard guard(stream);
         if (b_elen.Alloc(static_cast<uint64_t>(n_ent) * sizeof(uint32_t)) &&
+            b_eerr.Alloc(static_cast<uint64_t>(n_ent)) &&
             b_eoff.Alloc((static_cast<uint64_t>(n_ent) + 1ULL) * sizeof(uint32_t)) &&
-            b_emeta.Alloc(16u) &&
-            !HipFail(hipMemsetAsync(b_emeta.ptr, 0, 16u, stream))) {
-            auto *d_eflags = b_emeta.As<uint32_t>();
-            auto *d_etotal = reinterpret_cast<unsigned long long *>(d_eflags + 2);
-            size_t escan_bytes = 0u;
-            if (!HipFail(tqex_tcr_prim::InclusiveSum(nullptr, escan_bytes, b_elen.As<uint32_t>(),
-                                                     b_eoff.As<uint32_t>() + 1, n_ent, stream)) &&
-                b_escan.Alloc(escan_bytes)) {
-                const uint32_t egrid = GridBlocksFor(n_ent);
-                FusedChainDictVarcharMeasureKernel<<<egrid, kBlockThreads, 0, stream>>>(
-                    dph.dev, pr, b_elen.As<uint32_t>(), b_eoff.As<uint32_t>(), d_eflags, d_etotal);
-                struct MetaPod {
-                    uint32_t flags[2];
-                    unsigned long long total_bytes;
-                } h_emeta{};
-                if (!HipFail(hipGetLastError()) &&
-                    !HipFail(tqex_tcr_prim::InclusiveSum(b_escan.ptr, escan_bytes,
+            b_etotal.Alloc(sizeof(unsigned long long))) {
+            guard.dirty = true;
+            if (!HipFail(hipMemsetAsync(b_etotal.ptr, 0, sizeof(unsigned long long), stream))) {
+                auto *d_etotal = b_etotal.As<unsigned long long>();
+                size_t escan_bytes = 0u;
+                if (!HipFail(tqex_tcr_prim::InclusiveSum(nullptr, escan_bytes,
                                                          b_elen.As<uint32_t>(),
                                                          b_eoff.As<uint32_t>() + 1, n_ent,
                                                          stream)) &&
-                    !HipFail(hipMemcpyAsync(&h_emeta, b_emeta.ptr, sizeof(h_emeta),
-                                            hipMemcpyDeviceToHost, stream)) &&
-                    !HipFail(hipStreamSynchronize(stream))) {
-                    if ((h_emeta.flags[1] & 1u) != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
-                    if ((h_emeta.flags[1] & 2u) != 0u) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
-                    const uint64_t dict_bytes = static_cast<uint64_t>(h_emeta.total_bytes);
-                    if (dict_bytes <= MaxDictMaterializeBytes(device_id) &&
-                        dict_bytes <= kMaxExtOutBytes) {
-                        bool dict_ok = true;
-                        if (dict_bytes > 0ULL) {
-                            if (!b_ebytes.Alloc(dict_bytes)) {
-                                dict_ok = false;
-                            } else {
-                                FusedChainDictVarcharWriteKernel<<<egrid, kBlockThreads, 0,
-                                                                   stream>>>(
-                                    dph.dev, pr, b_eoff.As<uint32_t>(), b_ebytes.As<uint8_t>());
-                                if (HipFail(hipGetLastError()) ||
-                                    HipFail(hipStreamSynchronize(stream))) {
-                                    return TQEX_STRING_ERR_KERNEL_LAUNCH;
+                    b_escan.Alloc(escan_bytes)) {
+                    const uint32_t egrid = GridBlocksFor(n_ent);
+                    FusedChainDictVarcharMeasureKernel<<<egrid, kBlockThreads, 0, stream>>>(
+                        dph.dev, pr, b_elen.As<uint32_t>(), b_eerr.As<uint8_t>(),
+                        b_eoff.As<uint32_t>(), d_etotal);
+                    if (!HipFail(hipGetLastError()) &&
+                        !HipFail(tqex_tcr_prim::InclusiveSum(b_escan.ptr, escan_bytes,
+                                                             b_elen.As<uint32_t>(),
+                                                             b_eoff.As<uint32_t>() + 1, n_ent,
+                                                             stream)) &&
+                        !HipFail(hipMemcpyAsync(&h_etotal, d_etotal, sizeof(unsigned long long),
+                                                hipMemcpyDeviceToHost, stream)) &&
+                        !HipFail(hipStreamSynchronize(stream))) {
+                        guard.dirty = false;
+                        const uint64_t dict_bytes = static_cast<uint64_t>(h_etotal);
+                        if (dict_bytes <= MaxDictMaterializeBytes(device_id) &&
+                            dict_bytes <= kMaxExtOutBytes) {
+                            bool dict_ok = true;
+                            if (dict_bytes > 0ULL) {
+                                if (!b_ebytes.Alloc(dict_bytes)) {
+                                    dict_ok = false;
+                                } else {
+                                    guard.dirty = true;
+                                    FusedChainDictVarcharWriteKernel
+                                        <<<egrid, kBlockThreads, 0, stream>>>(
+                                            dph.dev, pr, b_eerr.As<uint8_t>(),
+                                            b_eoff.As<uint32_t>(), b_ebytes.As<uint8_t>());
+                                    if (HipFail(hipGetLastError()) ||
+                                        HipFail(hipStreamSynchronize(stream))) {
+                                        return TQEX_STRING_ERR_KERNEL_LAUNCH;
+                                    }
+                                    guard.dirty = false;
                                 }
                             }
-                        }
-                        if (dict_ok) {
-                            return BroadcastDictVarcharOutput(
-                                dph.dev, b_ebytes.As<uint8_t>(), b_eoff.As<uint32_t>(),
-                                b_elen.As<uint32_t>(), row_count, dst_out, device_id, stream);
+                            if (dict_ok) {
+                                const int32_t brc = BroadcastDictVarcharOutput(
+                                    dph.dev, b_ebytes.As<uint8_t>(), b_eoff.As<uint32_t>(),
+                                    b_elen.As<uint32_t>(), row_count, dst_out, device_id, stream,
+                                    b_eerr.As<uint8_t>());
+                                if (brc == TQEX_STRING_OK) outer_guard.dirty = false;
+                                return brc;
+                            }
                         }
                     }
                 }
@@ -1991,24 +2259,29 @@ inline int32_t EvalFusedStringChainHost(const TqexTcrColumnView *src_col,
         }
     }
 
-    // Direct 2-pass exact-sizing row path (block-cached segment lookup).
+    // Direct 2-pass exact-sizing row path (FLAT VARCHAR or dict-budget fallback).
     const uint64_t valid_words = (row_count + 63ULL) / 64ULL;
     ScopedTcrBuf b_off(device_id), b_len(device_id), b_val(device_id), b_data(device_id),
         b_scan_tmp(device_id), b_meta(device_id);
+    struct MetaPod {
+        uint32_t flags[2];
+        unsigned long long total_bytes;
+    } h_meta{};
+    StreamSyncGuard guard(stream);
     if (!b_off.Alloc((row_count + 1ULL) * sizeof(uint32_t)) ||
         !b_len.Alloc(row_count * sizeof(uint32_t)) ||
-        !b_val.Alloc(valid_words * sizeof(uint64_t)) ||
-        !b_meta.Alloc(16u)) {
+        !b_val.Alloc(valid_words * sizeof(uint64_t)) || !b_meta.Alloc(16u)) {
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
+    guard.dirty = true;
     if (HipFail(hipMemsetAsync(b_meta.ptr, 0, 16u, stream))) return TQEX_STRING_ERR_KERNEL_LAUNCH;
     auto *d_flags = b_meta.As<uint32_t>();
     auto *d_total = reinterpret_cast<unsigned long long *>(d_flags + 2);
 
     size_t scan_tmp_bytes = 0u;
     if (HipFail(tqex_tcr_prim::InclusiveSum(nullptr, scan_tmp_bytes, b_len.As<uint32_t>(),
-                                            b_off.As<uint32_t>() + 1, static_cast<size_t>(row_count),
-                                            stream))) {
+                                            b_off.As<uint32_t>() + 1,
+                                            static_cast<size_t>(row_count), stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
     if (!b_scan_tmp.Alloc(scan_tmp_bytes)) return TQEX_STRING_ERR_DEVICE_ALLOC;
@@ -2023,28 +2296,24 @@ inline int32_t EvalFusedStringChainHost(const TqexTcrColumnView *src_col,
             src, pr, row_count, b_len.As<uint32_t>(), b_off.As<uint32_t>(), b_val.As<uint64_t>(),
             d_flags, d_total);
     }
-    struct MetaPod {
-        uint32_t flags[2];
-        unsigned long long total_bytes;
-    } h_meta{};
     if (HipFail(hipGetLastError()) ||
         HipFail(tqex_tcr_prim::InclusiveSum(b_scan_tmp.ptr, scan_tmp_bytes, b_len.As<uint32_t>(),
-                                            b_off.As<uint32_t>() + 1, static_cast<size_t>(row_count),
-                                            stream)) ||
+                                            b_off.As<uint32_t>() + 1,
+                                            static_cast<size_t>(row_count), stream)) ||
         HipFail(hipMemcpyAsync(&h_meta, b_meta.ptr, sizeof(h_meta), hipMemcpyDeviceToHost,
                                stream)) ||
         HipFail(hipStreamSynchronize(stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
+    guard.dirty = false;
     if ((h_meta.flags[1] & 1u) != 0u) return TQEX_STRING_ERR_UNSUPPORTED_OP;
     if ((h_meta.flags[1] & 2u) != 0u) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
     const uint64_t total_bytes = static_cast<uint64_t>(h_meta.total_bytes);
     if (total_bytes > kMaxExtOutBytes) return TQEX_STRING_ERR_BUFFER_TOO_SMALL;
 
     if (total_bytes > 0ULL) {
-        if (!b_data.Alloc(total_bytes)) {
-            return TQEX_STRING_ERR_DEVICE_ALLOC;
-        }
+        if (!b_data.Alloc(total_bytes)) return TQEX_STRING_ERR_DEVICE_ALLOC;
+        guard.dirty = true;
         if (src.kind == kInVNativeFsst) {
             FusedChainRowVarcharWriteKernel<true><<<grid, kBlockThreads, 0, stream>>>(
                 src, pr, row_count, b_off.As<uint32_t>(), b_data.As<uint8_t>());
@@ -2055,7 +2324,9 @@ inline int32_t EvalFusedStringChainHost(const TqexTcrColumnView *src_col,
         if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
             return TQEX_STRING_ERR_KERNEL_LAUNCH;
         }
+        guard.dirty = false;
     }
+    outer_guard.dirty = false;
 
     dst_out->dtype = TQEX_TCR_VARCHAR;
     dst_out->storage_kind = TQEX_TCR_STORAGE_FLAT;

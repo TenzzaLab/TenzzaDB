@@ -154,6 +154,15 @@ struct DefaultStreamFence {
     }
 };
 
+struct StreamSyncGuard {
+    hipStream_t stream = nullptr;
+    bool dirty = false;
+    explicit StreamSyncGuard(hipStream_t s) : stream(s) {}
+    ~StreamSyncGuard() {
+        if (dirty) (void)hipStreamSynchronize(stream);
+    }
+};
+
 struct BumpAlloc {
     uint8_t *base = nullptr;
     size_t cap = 0u;
@@ -1813,6 +1822,7 @@ int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_ki
     if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) return TQEX_STRING_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
     if (!fence.Wait(stream)) return TQEX_STRING_ERR_KERNEL_LAUNCH;
+    StreamSyncGuard guard(stream);
 
     uint64_t src_bytes = 0ULL;
     const int32_t brc = ResolveScanBytes(str_col, stream, sc.h_meta(), src_bytes);
@@ -1831,6 +1841,7 @@ int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_ki
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
 
+    guard.dirty = true;
     if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
         HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
@@ -1896,6 +1907,7 @@ int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_ki
         HipFail(hipStreamSynchronize(stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
     }
+    guard.dirty = false;
     if (is_utf8_bmp_case && h_p1->unsupported != 0u) {
         return TQEX_STRING_ERR_UNSUPPORTED_OP;
     }
@@ -1916,6 +1928,7 @@ int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_ki
 
     // Pass 1.5: ExclusiveSum to build exact dst_out->offsets[0..row_count].
     size_t exec_temp = temp_alloc;
+    guard.dirty = true;
     if (HipFail(tqex_tcr_prim::ExclusiveSum(d_temp, exec_temp, d_span_len, dst_out->offsets,
                                             scan_count, stream))) {
         return TQEX_STRING_ERR_KERNEL_LAUNCH;
@@ -1941,6 +1954,7 @@ int32_t DispatchVarcharTransform(const TqexTcrColumnView *str_col, int32_t op_ki
 
     const int32_t vrc = FinalizeValidBitsAndSync(str_col, dst_out, d_any_null, sc.h_meta(), stream);
     if (vrc != TQEX_STRING_OK) return vrc;
+    guard.dirty = false;
     dst_out->row_count = rows;
     dst_out->byte_count = total_out_bytes;
     return TQEX_STRING_OK;

@@ -232,7 +232,8 @@ __device__ __forceinline__ void EvalVmRowFastCore(
         case TQEX_EOP_MOD:
         case TQEX_EOP_DECIMAL_ADD:
         case TQEX_EOP_DECIMAL_SUBTRACT:
-        case TQEX_EOP_DECIMAL_MULTIPLY: {
+        case TQEX_EOP_DECIMAL_MULTIPLY:
+        case TQEX_EOP_DECIMAL_DIV: {
             if (!get_v(s0) || !get_v(s1)) {
                 set_r(dst, 0ULL);
                 set_v(dst, false);

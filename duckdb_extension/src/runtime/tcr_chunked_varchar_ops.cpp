@@ -92,14 +92,49 @@ bool ExprRefsAnyVarcharStoreRef(const TcrDeviceTable &input, const Expression &e
     return found;
 }
 
+bool ExprRefsAnyIndexedVarcharStoreRef(const TcrDeviceTable &input, const Expression &expr) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr.Cast<BoundColumnRefExpression>();
+        idx_t col_idx = 0;
+        if (input.FindColumnByBinding(cr.binding, col_idx) && col_idx < input.columns.size()) {
+            const TcrDeviceColumn &c = input.columns[col_idx];
+            return c.dtype == TQEX_TCR_VARCHAR && c.IsIndexedStoreRef();
+        }
+        return false;
+    }
+    if (cls == ExpressionClass::BOUND_REF) {
+        const BoundReferenceExpression &br = expr.Cast<BoundReferenceExpression>();
+        if (br.index < input.columns.size()) {
+            const TcrDeviceColumn &c = input.columns[br.index];
+            return c.dtype == TQEX_TCR_VARCHAR && c.IsIndexedStoreRef();
+        }
+        return false;
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!found && ExprRefsAnyIndexedVarcharStoreRef(input, child)) {
+            found = true;
+        }
+    });
+    return found;
+}
+
 // Returns true iff `expr` outputs an unshrunk full-width VARCHAR derived from a base VARCHAR
 // column, while setting `any_xform` if any computed VARCHAR transform exists and
-// `needs_proactive_chunk` if any non-shrinking transform operates directly on an unshrunk VARCHAR.
+// `needs_proactive_chunk` if any non-shrinking transform operates directly on an unshrunk VARCHAR
+// (or any referenced input column is a large IndexedStoreRef requiring bounded chunk materialization).
 bool AnalyzeVarcharTransformShape(const Expression &expr, bool &any_xform,
-                                  bool &needs_proactive_chunk) {
-    // Fused zero-intermediate string chains (LENGTH/STRLEN of TRIM/REPLACE/SUBSTR/LOWER/UPPER,
-    // LOWER/UPPER LIKE, or shrinking LEFT(TRIM(s), k)) never allocate a full-width intermediate
-    // VARCHAR buffer and run directly in O(|dict|) on compressed StoreRef without chunking.
+                                  bool &needs_proactive_chunk,
+                                  const TcrDeviceTable *input_opt = nullptr) {
+    if (input_opt != nullptr && input_opt->row_count > kProactiveChunkThreshold &&
+        ExprRefsAnyIndexedVarcharStoreRef(*input_opt, expr)) {
+        any_xform = true;
+        needs_proactive_chunk = true;
+    }
+    // Fused zero-intermediate string chains (LENGTH/STRLEN of TRIM/REPLACE/SUBSTR/LOWER/UPPER/
+    // REGEXP_REPLACE, LOWER/UPPER LIKE, or shrinking LEFT(TRIM(s), k)) never allocate a full-width
+    // intermediate VARCHAR buffer and run directly on compressed StoreRef without chunking.
     if (IsZeroIntermediateFusedVarcharExpr(expr)) {
         if (expr.return_type.id() == LogicalTypeId::VARCHAR) {
             any_xform = true;
@@ -208,8 +243,12 @@ TcrDeviceTable SliceChunkTableOnGpu(const TcrDeviceTable &src,
             chunk.columns.reserve(src.columns.size());
             for (size_t c = 0u; c < src.columns.size(); ++c) {
                 if (c < used_cols.size() && used_cols[c] != 0u) {
-                    chunk.columns.push_back(
-                        GatherTcrColumn(src.columns[c], d_ids, cur_n, false, device_id));
+                    TcrDeviceColumn col_chunk =
+                        GatherTcrColumn(src.columns[c], d_ids, cur_n, false, device_id);
+                    if (col_chunk.IsIndexedStoreRef()) {
+                        EnsureFlatOnGpu(col_chunk, device_id);
+                    }
+                    chunk.columns.push_back(std::move(col_chunk));
                 } else {
                     chunk.columns.push_back(AllocateDeviceColumn(
                         src.columns[c].logical_type, src.columns[c].dtype, 0ULL, 0ULL, false,
@@ -287,7 +326,7 @@ bool ResolveDirectStoreVarcharColLocal(const TcrDeviceTable &table, const Expres
     }
     if (ci >= table.columns.size()) return false;
     const TcrDeviceColumn &col = table.columns[ci];
-    if (col.dtype != TQEX_TCR_VARCHAR || !col.IsStoreRef()) return false;
+    if (col.dtype != TQEX_TCR_VARCHAR || !col.IsDirectStoreRef()) return false;
     col_idx_out = static_cast<size_t>(ci);
     return true;
 }
@@ -783,7 +822,10 @@ bool TryEvalChunkedFixedExprOnGpu(TcrExecRuntimeState &state, const TcrDeviceTab
     if (!ExprRefsAnyVarcharStoreRef(input, expr)) {
         return false;
     }
-    if (!ExprHasComputedVarcharTransform(expr, /*require_non_shrinking_or_nested=*/true)) {
+    bool any_xform = false;
+    bool needs_proactive = false;
+    (void)AnalyzeVarcharTransformShape(expr, any_xform, needs_proactive, &input);
+    if (!needs_proactive) {
         return false;
     }
     return EvalChunkedFixedExprCore(state, input, expr, site, out_col);

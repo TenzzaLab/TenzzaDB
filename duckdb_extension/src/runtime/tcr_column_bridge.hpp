@@ -97,6 +97,8 @@ struct TcrDeviceColumn {
     TcrDeviceBuffer offsets;    // VARCHAR: uint32_t[row_count + 1]
     TcrDeviceBuffer lengths;    // VARCHAR: uint32_t[row_count]
     TcrDeviceBuffer valid_bits; // LSB-first uint64_t[(row_count + 63) / 64]
+    TcrDeviceBuffer indexed_row_ids; // Optional deferred gather int32_t[row_count] over StoreRef
+    bool indexed_allow_null_sentinel;
 
     TcrDeviceColumn();
     TcrDeviceColumn(TcrDeviceColumn &&other) noexcept;
@@ -107,7 +109,14 @@ struct TcrDeviceColumn {
 
     bool IsFlat() const { return !host_source && storage_kind == TQEX_TCR_STORAGE_FLAT; }
     bool IsStoreRef() const { return storage_kind != TQEX_TCR_STORAGE_FLAT; }
+    bool IsIndexedStoreRef() const { return IsStoreRef() && indexed_row_ids.SizeBytes() > 0ULL; }
+    bool IsDirectStoreRef() const { return IsStoreRef() && indexed_row_ids.SizeBytes() == 0ULL; }
+    bool CanUseIndexedFlexStr() const {
+        return IsIndexedStoreRef() && storage_kind == TQEX_TCR_STORAGE_VARCHAR_NATIVE_REF;
+    }
 
+    TqexTcrColumnView MakeBaseStoreView() const;
+    TqexTcrColumnView MakeViewAllowIndexed() const;
     TqexTcrColumnView MakeView() const;
     TqexTcrColumnView MakeMutableView();
 };

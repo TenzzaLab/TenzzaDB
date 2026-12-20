@@ -28,6 +28,11 @@
 #include <memory>
 #include <vector>
 
+namespace tqex_gpu_store_internal {
+std::shared_ptr<GpuFixedCol> LookupFixedCompMruFlat(
+    const std::shared_ptr<GpuFixedCompCol> &owner_sp);
+}
+
 namespace tqex_sort_v2 {
 namespace {
 
@@ -43,7 +48,7 @@ constexpr uint64_t kFlexNullSentinel = (1ULL << 63u);
 constexpr uint64_t kTopKMaxTargetK = 65536ULL;
 constexpr uint64_t kTopKMinRows = 65536ULL;
 constexpr uint64_t kTopKMaxCompactCap = 1048576ULL;
-constexpr int kTopKHistBits = 11;
+constexpr int kTopKHistBits = 16;
 constexpr uint32_t kTopKHistBins = 1u << kTopKHistBits;
 
 // ---------------------------------------------------------------------------
@@ -359,6 +364,7 @@ __global__ void BuildRadix257FlexKernel(tqex_gpu_store_internal::FlexStrColDev f
                                         const uint32_t *compact_to_row, uint64_t n,
                                         uint64_t *d_radix257_out, uint32_t *d_has_long_str) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    TopKKeyCursor cur{};
     uint32_t local_long = 0u;
     for (uint64_t slot = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; slot < n;
          slot += stride) {
@@ -366,7 +372,7 @@ __global__ void BuildRadix257FlexKernel(tqex_gpu_store_internal::FlexStrColDev f
             (compact_to_row != nullptr) ? static_cast<uint64_t>(compact_to_row[slot]) : slot;
         const uint64_t *sym = nullptr;
         const uint8_t *slen = nullptr;
-        const auto sp = tqex_gpu_store_internal::ReadFlexStrRowDev(flex, row, sym, slen);
+        const auto sp = ReadFlexStrRowWithCursor(flex, row, &cur, sym, slen);
         if (sp.is_null) {
             d_radix257_out[slot] = kFlexNullSentinel;
             continue;
@@ -395,14 +401,15 @@ __global__ void ExtractRadixKey62Kernel(SortKeyColDev col, const uint32_t *d_slo
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     const uint64_t null_key = (col.nulls_last != 0u) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
     const bool desc = (col.descending != 0u);
+    TopKKeyCursor cur{};
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; i < n;
          i += stride) {
         const uint32_t slot = d_slots[i];
         const uint32_t row = ResolveSlotRow(col, slot);
-        if (!RowValidCol(col, slot, row)) {
+        if (!RowValidCol(col, slot, row, &cur)) {
             d_keys_out[i] = null_key;
         } else {
-            const uint64_t v = CanonicalOrderU64(col, slot, row);
+            const uint64_t v = CanonicalOrderU64(col, slot, row, &cur);
             const uint64_t ordered = desc ? (kValMask62 - v) : v;
             d_keys_out[i] = kValidTag62 | ordered;
         }
@@ -413,14 +420,15 @@ __global__ void ExtractRadixKeyFull64Kernel(SortKeyColDev col, const uint32_t *d
                                             uint64_t *d_keys_out) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     const bool desc = (col.descending != 0u);
+    TopKKeyCursor cur{};
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; i < n;
          i += stride) {
         const uint32_t slot = d_slots[i];
         const uint32_t row = ResolveSlotRow(col, slot);
-        if (!RowValidCol(col, slot, row)) {
+        if (!RowValidCol(col, slot, row, &cur)) {
             d_keys_out[i] = 0ULL;
         } else {
-            const uint64_t v = CanonicalOrderU64(col, slot, row);
+            const uint64_t v = CanonicalOrderU64(col, slot, row, &cur);
             d_keys_out[i] = desc ? ~v : v;
         }
     }
@@ -431,11 +439,12 @@ __global__ void ExtractNullRankKernel(SortKeyColDev col, const uint32_t *d_slots
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     const uint8_t null_rank = (col.nulls_last != 0u) ? 1u : 0u;
     const uint8_t valid_rank = (col.nulls_last != 0u) ? 0u : 1u;
+    TopKKeyCursor cur{};
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; i < n;
          i += stride) {
         const uint32_t slot = d_slots[i];
         const uint32_t row = ResolveSlotRow(col, slot);
-        d_null_keys_out[i] = RowValidCol(col, slot, row) ? valid_rank : null_rank;
+        d_null_keys_out[i] = RowValidCol(col, slot, row, &cur) ? valid_rank : null_rank;
     }
 }
 
@@ -1155,6 +1164,7 @@ int32_t ResolvePlainSortKeyCol(const TqexTcrTableDesc *input_table, const TqexSo
     kc.use_exact_lex_dict = is_dict ? 1u : 0u;
 
     if (v.storage_kind == TQEX_TCR_STORAGE_FLAT) {
+        if (v.indexed_row_ids != nullptr) return TQEX_SORT_ERR_UNSUPPORTED;
         if (is_dict) {
             if (v.dtype != TQEX_TCR_VARCHAR && v.dtype != TQEX_TCR_U32 && v.dtype != TQEX_TCR_I32) {
                 return TQEX_SORT_ERR_INVALID_ARG;
@@ -1175,7 +1185,8 @@ int32_t ResolvePlainSortKeyCol(const TqexTcrTableDesc *input_table, const TqexSo
         kc.byte_count = v.byte_count;
         kc.has_nulls = (v.valid_bits != nullptr) ? 1u : 0u;
     } else if (v.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF) {
-        if (is_dict || v.dtype == TQEX_TCR_VARCHAR || v.dtype == TQEX_TCR_I128) {
+        if (is_dict || v.dtype == TQEX_TCR_VARCHAR || v.dtype == TQEX_TCR_I128 ||
+            v.indexed_row_ids != nullptr) {
             return TQEX_SORT_ERR_UNSUPPORTED;
         }
         if (n > 0ULL) {
@@ -1190,6 +1201,7 @@ int32_t ResolvePlainSortKeyCol(const TqexTcrTableDesc *input_table, const TqexSo
                 ff = entry->fixed;
             } else if (entry->layout == tqex_gpu_store::COL_FIXED_COMP && entry->fixed_comp) {
                 ff = tqex_gpu_store_internal::Store().GetLazyFlat(entry);
+                if (!ff) ff = tqex_gpu_store_internal::LookupFixedCompMruFlat(entry->fixed_comp);
                 if (!ff && allow_direct_fixed_comp &&
                     TryBuildFixedCompDirectView(entry->fixed_comp, v.dtype, n, device_id,
                                                 kc.fixed_comp, kc.has_nulls)) {
@@ -1228,19 +1240,25 @@ int32_t ResolvePlainSortKeyCol(const TqexTcrTableDesc *input_table, const TqexSo
             tqex_gpu_store::ColKey ck{v.ref_table_hash, ref_rows, v.ref_col_idx, 0u};
             auto entry = tqex_gpu_store_internal::Store().Find(ck);
             if (!entry) return TQEX_SORT_ERR_INVALID_ARG;
-            const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get());
+            const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get(), &v);
             if (flex.kind != 1 && flex.kind != 2) return TQEX_SORT_ERR_UNSUPPORTED;
             if (flex.kind == 1) {
-                if (!entry->vnative || entry->vnative->total_rows < n) {
+                if (!entry->vnative ||
+                    (v.indexed_row_ids == nullptr && entry->vnative->total_rows < n)) {
                     return TQEX_SORT_ERR_INVALID_ARG;
                 }
                 kc.has_nulls =
-                    (entry->vnative->has_null || entry->vnative->null_rows > 0ULL) ? 1u : 0u;
+                    (entry->vnative->has_null || entry->vnative->null_rows > 0ULL ||
+                     v.indexed_allow_null_sentinel != 0u)
+                        ? 1u
+                        : 0u;
             } else {
-                if (!entry->vdict || entry->vdict->total_rows < n) {
+                if (!entry->vdict ||
+                    (v.indexed_row_ids == nullptr && entry->vdict->total_rows < n)) {
                     return TQEX_SORT_ERR_INVALID_ARG;
                 }
-                kc.has_nulls = (entry->vdict->null_rows > 0ULL) ? 1u : 0u;
+                kc.has_nulls =
+                    (entry->vdict->null_rows > 0ULL || v.indexed_allow_null_sentinel != 0u) ? 1u : 0u;
             }
             pins.push_back(std::move(entry));
             kc.flex_str = flex;
@@ -1295,6 +1313,9 @@ int32_t PrepareInlineSortExprKey(const TqexExprProgramDesc *src_prog,
         }
         if (dense == num_used) {
             if (num_used >= tqex_expr_inline::kInlineMaxInputs) return TQEX_SORT_ERR_UNSUPPORTED;
+            if (input_table->cols[orig_c].indexed_row_ids != nullptr) {
+                return TQEX_SORT_ERR_UNSUPPORTED;
+            }
             used_orig_cols[num_used] = orig_c;
             used_views[num_used] = input_table->cols[orig_c];
             ++num_used;

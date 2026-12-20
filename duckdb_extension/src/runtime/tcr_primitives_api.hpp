@@ -51,6 +51,8 @@ typedef int32_t (*TqexTcrFillSpansU32Fn)(const uint32_t *, const uint32_t *, con
                                          uint32_t, uint64_t, uint32_t *, int32_t);
 typedef int32_t (*TqexTcrPackBoolToBitmaskFn)(const uint8_t *, const uint64_t *, const uint64_t *,
                                               uint64_t, uint64_t *, uint8_t, int32_t);
+typedef int32_t (*TqexTcrComposeRowIdsFn)(const int32_t *, uint64_t, const int32_t *, uint64_t,
+                                          uint8_t, int32_t *, int32_t);
 
 typedef uint32_t (*TqexGpuCodecProbeFn)(void);
 typedef int32_t (*TqexGpuDecompressBatchFn)(const TqexGpuCodecPageDesc *, uint32_t,
@@ -85,6 +87,7 @@ struct TcrPrimitivesApiTable {
     TqexTcrDeviceVramStatsFn device_vram_stats;
     TqexTcrFillSpansU32Fn fill_spans_u32;
     TqexTcrPackBoolToBitmaskFn pack_bool_to_bitmask;
+    TqexTcrComposeRowIdsFn compose_row_ids_v1;
     decltype(&tqex_tcr_acquire_base128_v1) acquire_base128;
     decltype(&tqex_tcr_retire_base128_v1) retire_base128;
 
@@ -116,6 +119,7 @@ struct TcrPrimitivesApiTable {
           device_vram_stats(nullptr),
           fill_spans_u32(nullptr),
           pack_bool_to_bitmask(nullptr),
+          compose_row_ids_v1(nullptr),
           acquire_base128(nullptr),
           retire_base128(nullptr),
           gpu_codec_probe(nullptr),

@@ -891,8 +891,18 @@ __host__ __device__ inline T ReadFixedTyped(const GaggDeviceCol &col, uint64_t r
     }
 }
 
+__host__ __device__ inline bool RemapFlexStrRow(
+    const tqex_gpu_store_internal::FlexStrColDev &fc, uint64_t &row) {
+    if (fc.d_row_ids == nullptr) return true;
+    const int32_t mapped = fc.d_row_ids[row];
+    if (mapped < 0) return false;
+    row = static_cast<uint64_t>(mapped);
+    return true;
+}
+
 __host__ __device__ inline uint32_t NormFlexDictCode(
     const tqex_gpu_store_internal::FlexStrColDev &fc, uint64_t row) {
+    if (!RemapFlexStrRow(fc, row)) return 0xFFFFFFFFu;
     const uint32_t c = fc.d_dict_codes[row];
     return (c == 0xFFFFFFFFu || c <= fc.dict_num_unique) ? c : 0u;
 }
@@ -937,6 +947,7 @@ __device__ inline tqex_tl::VarcharNativeRowSpan ReadVNativeLocalDictSpanByCode(
 #if defined(__CUDACC__) || defined(__HIPCC__)
 static __device__ __noinline__ bool ColRowValidFlexDev(const GaggDeviceCol &col, uint64_t row) {
     const auto &fc = col.d_flex->flex;
+    if (!RemapFlexStrRow(fc, row)) return false;
     if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
         return fc.d_dict_codes[row] != 0xFFFFFFFFu;
     }
@@ -1153,7 +1164,7 @@ static __device__ __noinline__ bool ReadVarcharBe64PrefixFlexDev(const GaggDevic
                                                                  uint64_t row,
                                                                  uint64_t &pref_out) {
     const auto &fc = col.d_flex->flex;
-    if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
+    if (fc.kind == 2 && fc.d_dict_codes != nullptr && fc.d_row_ids == nullptr) {
         const uint32_t code = fc.d_dict_codes[row];
         if (code == 0xFFFFFFFFu) {
             pref_out = 0ULL;
@@ -1183,7 +1194,7 @@ static __device__ __noinline__ bool ReadVarcharBe128PrefixFlexDev(const GaggDevi
                                                                   uint64_t row, uint64_t &p0_out,
                                                                   uint64_t &p1_out) {
     const auto &fc = col.d_flex->flex;
-    if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
+    if (fc.kind == 2 && fc.d_dict_codes != nullptr && fc.d_row_ids == nullptr) {
         const uint32_t code = fc.d_dict_codes[row];
         if (code == 0xFFFFFFFFu) {
             p0_out = 0ULL;
@@ -1436,7 +1447,7 @@ static __host__ __device__ __noinline__ uint64_t HashVarcharRow(const GaggDevice
         if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
             return SplitMix64(static_cast<uint64_t>(NormFlexDictCode(fc, row)));
         }
-        if (fc.kind == 1) {
+        if (fc.kind == 1 && fc.d_row_ids == nullptr) {
             uint32_t r_in_seg = 0u;
             const uint32_t seg_idx = tqex_gpu_store_internal::FindVNativeSegDev(fc.vn, row, r_in_seg);
             if (seg_idx == 0xFFFFFFFFu) return 0x9E3779B97F4A7C15ULL;
@@ -1481,7 +1492,7 @@ static __host__ __device__ __noinline__ int CompareVarcharRows(const GaggDeviceC
         if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
             if (NormFlexDictCode(fc, row_a) == NormFlexDictCode(fc, row_b)) return 0;
         }
-        if (fc.kind == 1) {
+        if (fc.kind == 1 && fc.d_row_ids == nullptr) {
             uint32_t ra = 0u;
             uint32_t rb = 0u;
             const uint32_t seg_a = tqex_gpu_store_internal::FindVNativeSegDev(fc.vn, row_a, ra);
@@ -1552,7 +1563,7 @@ static __host__ __device__ __noinline__ bool VarcharRowsEqual(const GaggDeviceCo
         if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
             return NormFlexDictCode(fc, row_a) == NormFlexDictCode(fc, row_b);
         }
-        if (fc.kind == 1) {
+        if (fc.kind == 1 && fc.d_row_ids == nullptr) {
             uint32_t ra = 0u;
             uint32_t rb = 0u;
             const uint32_t seg_a = tqex_gpu_store_internal::FindVNativeSegDev(fc.vn, row_a, ra);
@@ -1810,7 +1821,7 @@ static __device__ __noinline__ int64_t LoadVarcharTransformedLenFlexSlowScalarDe
     const GaggFlexVarcharRef *d_flex, uint64_t row, uint8_t val_transform) {
     if (d_flex == nullptr) return -1LL;
     const auto &fc = d_flex->flex;
-    if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
+    if (fc.kind == 2 && fc.d_dict_codes != nullptr && fc.d_row_ids == nullptr) {
         const uint32_t code = fc.d_dict_codes[row];
         if (code == 0xFFFFFFFFu) return -1LL;
         if (code == 0u || code > fc.dict_num_unique) return 0LL;
@@ -1907,7 +1918,7 @@ __device__ inline int64_t LoadVarcharTransformedLenDevWithHint(const GaggDeviceC
         const GaggFlexVarcharRef *fref_ptr = col.d_flex;
         if (fref_ptr == nullptr) return -1LL;
         const auto &fref = *fref_ptr;
-        if (fref.flex.kind == 1) {
+        if (fref.flex.kind == 1 && fref.flex.d_row_ids == nullptr) {
             const auto &vn = fref.flex.vn;
             uint32_t sidx = seg_hint;
             bool seg_ok = false;
@@ -2636,7 +2647,7 @@ static __host__ __device__ __noinline__ uint64_t HashKeyTuple(const GaggKeySet &
                 } else {
                     h = CombineHash64(h, SplitMix64(static_cast<uint64_t>(code)));
                 }
-            } else if (fc.kind == 1) {
+            } else if (fc.kind == 1 && fc.d_row_ids == nullptr) {
                 uint32_t r_in_seg = 0u;
                 const uint32_t seg_idx =
                     tqex_gpu_store_internal::FindVNativeSegDev(fc.vn, row, r_in_seg);
@@ -2737,7 +2748,7 @@ static __host__ __device__ __noinline__ int CompareKeyTuples(const GaggKeySet &k
                 if (ca == 0xFFFFFFFFu) return -1;
                 if (cb == 0xFFFFFFFFu) return 1;
             }
-            if (fc.kind == 1) {
+            if (fc.kind == 1 && fc.d_row_ids == nullptr) {
                 uint32_t ra = 0u;
                 uint32_t rb = 0u;
                 const uint32_t seg_a = tqex_gpu_store_internal::FindVNativeSegDev(fc.vn, row_a, ra);
@@ -2889,6 +2900,9 @@ __device__ inline bool ReloadVNativeSegSlotDev(const GaggFlexVarcharRef &fref,
 
 __device__ inline uint64_t HashVNativeKeyWithSlot(const GaggFlexVarcharRef &fref, uint32_t key_k,
                                                   uint64_t row, VNativeSegSlot &slot) {
+    if (!RemapFlexStrRow(fref.flex, row)) {
+        return 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(key_k);
+    }
     if (slot.seg_idx == 0xFFFFFFFFu || row < slot.row_start || row >= slot.row_end) {
         if (!ReloadVNativeSegSlotDev(fref, row, slot)) {
             return 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(key_k);
@@ -2921,6 +2935,10 @@ __device__ inline uint64_t FastHashKeyWithCursor(const GaggKeySet &keys, uint64_
                     break;
                 }
                 const auto &fref = *col.d_flex;
+                if (fref.flex.d_row_ids != nullptr) {
+                    eligible = false;
+                    break;
+                }
                 if (fref.flex.kind == 2 && fref.flex.d_dict_codes != nullptr) {
                     continue;
                 }

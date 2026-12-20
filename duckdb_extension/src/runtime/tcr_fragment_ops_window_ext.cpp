@@ -186,11 +186,32 @@ void EnsureWindowWorkTableReady(TcrDeviceTable &work, int32_t device_id,
         if (!col.IsStoreRef()) {
             continue;
         }
+        if (col.IsIndexedStoreRef()) {
+            if (!col.CanUseIndexedFlexStr()) {
+                EnsureFlatOnGpu(col, device_id);
+            }
+            continue;
+        }
         if (col.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF &&
             (col.dtype == TQEX_TCR_I128 || col.dtype == TQEX_TCR_VARCHAR)) {
             EnsureFlatOnGpu(col, device_id);
         }
     }
+}
+
+TqexTcrTableDesc BuildWindowTableDescAllowIndexed(const TcrDeviceTable &work,
+                                                  std::vector<TqexTcrColumnView> &views_out) {
+    views_out.clear();
+    views_out.reserve(work.columns.size());
+    for (size_t c = 0u; c < work.columns.size(); ++c) {
+        views_out.push_back(work.columns[c].MakeViewAllowIndexed());
+    }
+    TqexTcrTableDesc desc;
+    std::memset(&desc, 0, sizeof(desc));
+    desc.num_cols = static_cast<uint32_t>(views_out.size());
+    desc.row_count = work.row_count;
+    desc.cols = views_out.empty() ? nullptr : &views_out[0];
+    return desc;
 }
 
 // Executes `tqex_tcr_window_eval_bounded_v1` with automatic 2-pass VARCHAR buffer sizing on
@@ -209,7 +230,7 @@ TcrDeviceColumn RunBoundedWindowEvalOnGpu(TcrExecRuntimeState &state,
     }
 
     std::vector<TqexTcrColumnView> work_views;
-    const TqexTcrTableDesc work_desc = work.BuildTableDesc(work_views);
+    const TqexTcrTableDesc work_desc = BuildWindowTableDescAllowIndexed(work, work_views);
 
     if (kernel_out_dtype != TQEX_TCR_VARCHAR) {
         TcrDeviceColumn dst = AllocateDeviceColumn(return_type, kernel_out_dtype, work.row_count,
@@ -304,7 +325,8 @@ bool QualifyPredicateFullySatisfiedByTopK(const Expression &expr, int64_t qualif
     return false;
 }
 
-bool TryDetectVacuousQualifyTopK(const TcrExecNode &filter_node, const TcrExecNode &win_node,
+bool TryDetectVacuousQualifyTopK(const TcrExecNode &filter_node,
+                                 const TcrExecNode *peeled_proj, const TcrExecNode &win_node,
                                  idx_t &widx_out, idx_t &fidx_out, TqexTcrWindowFunc &func_out,
                                  int64_t &k_out, bool &strict_lt_out) {
     for (size_t fi = 0u; fi < filter_node.expressions.size(); ++fi) {
@@ -344,11 +366,33 @@ bool TryDetectVacuousQualifyTopK(const TcrExecNode &filter_node, const TcrExecNo
             continue;
         }
         const BoundColumnRefExpression &cr = col_side->Cast<BoundColumnRefExpression>();
-        if (cr.binding.table_index != win_node.window_index ||
-            cr.binding.column_index >= win_node.expressions.size()) {
-            continue;
+        idx_t widx = 0;
+        if (peeled_proj != nullptr) {
+            bool resolved = false;
+            for (size_t pi = 0u;
+                 pi < peeled_proj->output_bindings.size() && pi < peeled_proj->expressions.size();
+                 ++pi) {
+                if (peeled_proj->output_bindings[pi] == cr.binding && peeled_proj->expressions[pi] &&
+                    peeled_proj->expressions[pi]->GetExpressionClass() ==
+                        ExpressionClass::BOUND_COLUMN_REF) {
+                    const BoundColumnRefExpression &inner =
+                        peeled_proj->expressions[pi]->Cast<BoundColumnRefExpression>();
+                    if (inner.binding.table_index == win_node.window_index &&
+                        inner.binding.column_index < win_node.expressions.size()) {
+                        widx = inner.binding.column_index;
+                        resolved = true;
+                    }
+                    break;
+                }
+            }
+            if (!resolved) continue;
+        } else {
+            if (cr.binding.table_index != win_node.window_index ||
+                cr.binding.column_index >= win_node.expressions.size()) {
+                continue;
+            }
+            widx = cr.binding.column_index;
         }
-        const idx_t widx = cr.binding.column_index;
         if (!win_node.expressions[widx] ||
             win_node.expressions[widx]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
             continue;
@@ -513,7 +557,8 @@ struct WindowBatch {
         if (specs.empty()) return;
         EnsureWindowWorkTableReady(work, state.device_id, /*require_all_flat=*/!use_frames);
         std::vector<TqexTcrColumnView> inputs;
-        const auto desc = work.BuildTableDesc(inputs);
+        const auto desc = use_frames ? BuildWindowTableDescAllowIndexed(work, inputs)
+                                     : work.BuildTableDesc(inputs);
         std::vector<TqexTcrColumnView> dest;
         dest.reserve(outputs.size());
         for (auto &col : outputs) dest.push_back(col.MakeMutableView());
@@ -901,8 +946,13 @@ TcrDeviceTable ExecuteWindowExtNode(TcrExecRuntimeState &state, const TcrExecNod
                 throw NotImplementedException("Extended native GPU window evaluator is unavailable");
             dst = AllocateDeviceColumn(wexpr.return_type, kernel_out_dtype, input.row_count, 0ULL,
                                        true, state.device_id);
+            const bool route_rank_to_frames =
+                has_frame_batch &&
+                (func_kind == TQEX_WIN_ROW_NUMBER || func_kind == TQEX_WIN_RANK ||
+                 func_kind == TQEX_WIN_DENSE_RANK);
             batch.Append(work, spec, needs_val, std::move(dst), wexpr, decimal_post_scale,
-                         bounds_spec, use_bounded_kernel || needs_extended_kernel);
+                         bounds_spec,
+                         use_bounded_kernel || needs_extended_kernel || route_rank_to_frames);
         }
     }
     batch.Flush(state, out);
@@ -913,8 +963,34 @@ TcrDeviceTable ExecuteWindowExtNode(TcrExecRuntimeState &state, const TcrExecNod
 bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &filter_node,
                                  TcrDeviceTable &out_table) {
     if (filter_node.kind != TcrExecNodeKind::FILTER || filter_node.children.size() != 1u ||
-        !filter_node.children[0] ||
-        filter_node.children[0]->kind != TcrExecNodeKind::WINDOW) {
+        !filter_node.children[0]) {
+        return false;
+    }
+    const TcrExecNode *peeled_proj = nullptr;
+    const TcrExecNode *win_ptr = nullptr;
+    if (filter_node.children[0]->kind == TcrExecNodeKind::WINDOW) {
+        win_ptr = filter_node.children[0].get();
+    } else if (filter_node.children[0]->kind == TcrExecNodeKind::PROJECTION) {
+        const TcrExecNode &proj = *filter_node.children[0];
+        if (proj.children.size() == 1u && proj.children[0] &&
+            proj.children[0]->kind == TcrExecNodeKind::WINDOW &&
+            proj.expressions.size() == proj.output_bindings.size()) {
+            bool proj_safe = true;
+            for (size_t pi = 0u; pi < proj.expressions.size(); ++pi) {
+                if (!proj.expressions[pi] || proj.expressions[pi]->IsVolatile() ||
+                    proj.expressions[pi]->HasSubquery() ||
+                    ExprContainsErrorFunction(*proj.expressions[pi])) {
+                    proj_safe = false;
+                    break;
+                }
+            }
+            if (proj_safe) {
+                peeled_proj = &proj;
+                win_ptr = proj.children[0].get();
+            }
+        }
+    }
+    if (!win_ptr) {
         return false;
     }
     if (!GetNativeAnalyticalApi().HasTcrWindowQualifyTopK()) {
@@ -926,7 +1002,7 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
         return false;
     }
 
-    const TcrExecNode &win_node = *filter_node.children[0];
+    const TcrExecNode &win_node = *win_ptr;
     if (win_node.children.size() != 1u || !win_node.children[0] || win_node.expressions.empty()) {
         return false;
     }
@@ -938,8 +1014,8 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
     bool qualify_strict_lt = filter_node.qualify_strict_lt;
 
     if (!filter_node.has_qualify_topk) {
-        if (!TryDetectVacuousQualifyTopK(filter_node, win_node, qualify_widx, qualify_fidx,
-                                         qualify_fn, qualify_k, qualify_strict_lt)) {
+        if (!TryDetectVacuousQualifyTopK(filter_node, peeled_proj, win_node, qualify_widx,
+                                         qualify_fidx, qualify_fn, qualify_k, qualify_strict_lt)) {
             return false;
         }
     }
@@ -998,27 +1074,79 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
 
     // Some binders materialize a projected rank and a second copy referenced only
     // by QUALIFY. Only exact, deterministic copies may share the compacted rank.
+    std::vector<uint8_t> proj_col_needed;
+    std::vector<uint8_t> base_col_needed(base_col_count, 1u);
     std::vector<uint8_t> win_col_needed(n_win_exprs, 0u);
-    if (filter_node.projection_map.empty()) {
+    if (peeled_proj != nullptr) {
+        const size_t n_proj = peeled_proj->expressions.size();
+        proj_col_needed.assign(n_proj, 0u);
+        if (filter_node.projection_map.empty()) {
+            for (size_t pi = 0u; pi < n_proj; ++pi) {
+                proj_col_needed[pi] = 1u;
+            }
+        } else {
+            for (size_t i = 0u; i < filter_node.projection_map.size(); ++i) {
+                const idx_t slot = filter_node.projection_map[i];
+                if (slot >= n_proj) {
+                    return false;
+                }
+                proj_col_needed[slot] = 1u;
+            }
+        }
+        for (size_t pi = 0u; pi < n_proj; ++pi) {
+            if (residual_refs.find(static_cast<idx_t>(pi)) != residual_refs.end() ||
+                residual_binds.find(PackWindowBindingKey(peeled_proj->output_bindings[pi])) !=
+                    residual_binds.end()) {
+                proj_col_needed[pi] = 1u;
+            }
+        }
+        std::unordered_set<uint64_t> win_ref_binds;
+        std::unordered_set<idx_t> win_ref_idxs;
+        for (size_t pi = 0u; pi < n_proj; ++pi) {
+            if (proj_col_needed[pi] != 0u) {
+                CollectExprBindingsWin(*peeled_proj->expressions[pi], win_ref_binds, win_ref_idxs);
+            }
+        }
+        base_col_needed.assign(base_col_count, 0u);
+        for (size_t c = 0u; c < base_col_count; ++c) {
+            if (win_ref_idxs.find(static_cast<idx_t>(c)) != win_ref_idxs.end() ||
+                win_ref_binds.find(PackWindowBindingKey(win_node.output_bindings[c])) !=
+                    win_ref_binds.end()) {
+                base_col_needed[c] = 1u;
+            }
+        }
         for (size_t w = 0u; w < n_win_exprs; ++w) {
-            win_col_needed[w] = 1u;
+            const size_t slot = base_col_count + w;
+            if (win_ref_idxs.find(static_cast<idx_t>(slot)) != win_ref_idxs.end() ||
+                win_ref_binds.find(PackWindowBindingKey(win_node.output_bindings[slot])) !=
+                    win_ref_binds.end()) {
+                win_col_needed[w] = 1u;
+            }
         }
     } else {
-        for (size_t i = 0u; i < filter_node.projection_map.size(); ++i) {
-            const idx_t slot = filter_node.projection_map[i];
-            if (slot >= base_col_count && (slot - base_col_count) < n_win_exprs) {
-                win_col_needed[slot - base_col_count] = 1u;
+        if (filter_node.projection_map.empty()) {
+            for (size_t w = 0u; w < n_win_exprs; ++w) {
+                win_col_needed[w] = 1u;
+            }
+        } else {
+            for (size_t i = 0u; i < filter_node.projection_map.size(); ++i) {
+                const idx_t slot = filter_node.projection_map[i];
+                if (slot >= base_col_count && (slot - base_col_count) < n_win_exprs) {
+                    win_col_needed[slot - base_col_count] = 1u;
+                }
+            }
+        }
+        for (size_t w = 0u; w < n_win_exprs; ++w) {
+            const size_t slot = base_col_count + w;
+            if (residual_refs.find(static_cast<idx_t>(slot)) != residual_refs.end() ||
+                residual_binds.find(PackWindowBindingKey(win_node.output_bindings[slot])) !=
+                    residual_binds.end()) {
+                win_col_needed[w] = 1u;
             }
         }
     }
     bool need_rank_col = false;
     for (size_t w = 0u; w < n_win_exprs; ++w) {
-        const size_t slot = base_col_count + w;
-        if (residual_refs.find(static_cast<idx_t>(slot)) != residual_refs.end() ||
-            residual_binds.find(PackWindowBindingKey(win_node.output_bindings[slot])) !=
-                residual_binds.end()) {
-            win_col_needed[w] = 1u;
-        }
         if (w != static_cast<size_t>(qualify_widx)) {
             const auto &sibling = win_node.expressions[w];
             if (!sibling || sibling->IsVolatile() || ExprContainsErrorFunction(*sibling))
@@ -1148,7 +1276,7 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
     EnsureWindowWorkTableReady(work, state.device_id, /*require_all_flat=*/false);
 
     std::vector<TqexTcrColumnView> work_views;
-    const TqexTcrTableDesc work_desc = work.BuildTableDesc(work_views);
+    const TqexTcrTableDesc work_desc = BuildWindowTableDescAllowIndexed(work, work_views);
 
     TcrDeviceBuffer d_out_row_ids(active_rows * sizeof(uint32_t), state.device_id);
     uint64_t surviving = 0ULL;
@@ -1218,6 +1346,133 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
         } else {
             rank_col.logical_type = wexpr.return_type;
         }
+    }
+
+    // When an intermediate PROJECTION was peeled above WINDOW, materialize ONLY the referenced
+    // columns of `win_node` on the `surviving` Top-K rows, evaluate `peeled_proj` ONLY on those
+    // rows, then apply `filter_node` (residual preds + projection_map).
+    if (peeled_proj != nullptr) {
+        TcrDeviceTable win_surv;
+        win_surv.row_count = surviving;
+        win_surv.device_id = state.device_id;
+        win_surv.bindings = win_node.output_bindings;
+        win_surv.columns.reserve(win_node.output_bindings.size());
+        for (size_t c = 0u; c < base_col_count; ++c) {
+            if (base_col_needed[c] != 0u) {
+                win_surv.columns.push_back(GatherTcrColumn(
+                    base_in.columns[c], d_out_row_ids.As<int32_t>(), surviving, false,
+                    state.device_id));
+            } else {
+                win_surv.columns.push_back(MakeAllNullColumnOnGpu(
+                    base_in.columns[c].logical_type, surviving, state.device_id));
+            }
+        }
+        for (size_t w = 0u; w < n_win_exprs; ++w) {
+            if (win_col_needed[w] != 0u) {
+                win_surv.columns.push_back(ShareTcrColumn(rank_col));
+            } else {
+                const LogicalType &wt = (base_col_count + w < win_node.output_types.size())
+                                            ? win_node.output_types[base_col_count + w]
+                                            : win_node.expressions[w]->return_type;
+                win_surv.columns.push_back(
+                    MakeAllNullColumnOnGpu(wt, surviving, state.device_id));
+            }
+        }
+
+        TcrDeviceTable proj_surv;
+        proj_surv.row_count = surviving;
+        proj_surv.device_id = state.device_id;
+        proj_surv.bindings = peeled_proj->output_bindings;
+        proj_surv.columns.reserve(peeled_proj->expressions.size());
+        for (size_t pi = 0u; pi < peeled_proj->expressions.size(); ++pi) {
+            if (proj_col_needed[pi] == 0u) {
+                const LogicalType &pt = (pi < peeled_proj->output_types.size())
+                                            ? peeled_proj->output_types[pi]
+                                            : peeled_proj->expressions[pi]->return_type;
+                proj_surv.columns.push_back(
+                    MakeAllNullColumnOnGpu(pt, surviving, state.device_id));
+                continue;
+            }
+            CheckNonBinaryCollationOrThrow(*peeled_proj->expressions[pi]);
+            TcrDeviceColumn ec = EvaluateExprOnGpu(
+                state, win_surv, *peeled_proj->expressions[pi], ExprLoweringSite::PROJECTION);
+            if (pi < peeled_proj->output_types.size() &&
+                ec.logical_type != peeled_proj->output_types[pi]) {
+                ec = CastColumnOnGpu(state, ec, peeled_proj->output_types[pi]);
+            }
+            proj_surv.columns.push_back(std::move(ec));
+        }
+
+        if (!has_residual_preds) {
+            TcrDeviceTable res;
+            res.row_count = surviving;
+            res.device_id = state.device_id;
+            res.bindings = filter_node.output_bindings;
+            if (filter_node.projection_map.empty()) {
+                res.columns = std::move(proj_surv.columns);
+            } else {
+                res.columns.reserve(filter_node.projection_map.size());
+                for (size_t i = 0u; i < filter_node.projection_map.size(); ++i) {
+                    res.columns.push_back(
+                        ShareTcrColumn(proj_surv.columns[filter_node.projection_map[i]]));
+                }
+            }
+            out_table = std::move(res);
+            return true;
+        }
+
+        vector<unique_ptr<Expression>> residual_exprs;
+        for (size_t fi = 0u; fi < filter_node.expressions.size(); ++fi) {
+            if ((pred_fully_satisfied && fi == static_cast<size_t>(qualify_fidx)) ||
+                !filter_node.expressions[fi]) {
+                continue;
+            }
+            residual_exprs.push_back(filter_node.expressions[fi]->Copy());
+        }
+        TcrDeviceColumn pred = EvaluateConjunctionOnGpu(state, proj_surv, residual_exprs,
+                                                        ExprLoweringSite::WHERE_FILTER);
+        if (pred.dtype != TQEX_TCR_BOOL) {
+            pred = CastColumnOnGpu(state, pred, LogicalType::BOOLEAN);
+        }
+        if (pred.IsStoreRef()) {
+            EnsureFlatOnGpu(pred, state.device_id);
+        }
+        TcrDeviceBuffer d_final_ids(surviving * sizeof(uint32_t), state.device_id);
+        uint64_t final_n = 0ULL;
+        const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
+        CheckTcrStatus(
+            papi.select_nonzero(pred.data.As<uint8_t>(),
+                                pred.has_nulls ? pred.valid_bits.As<uint64_t>() : nullptr,
+                                surviving, d_final_ids.As<uint32_t>(), &final_n, state.device_id),
+            "TryExecuteQualifyTopKFilter:peeled_proj_residual_select");
+        state.RecordKernelLaunch(1ULL);
+        if (final_n == 0ULL) {
+            out_table = MakeEmptyWindowSchemaTable(filter_node.output_types,
+                                                   filter_node.output_bindings, state.device_id);
+            return true;
+        }
+        TcrDeviceTable final_tbl;
+        final_tbl.row_count = final_n;
+        final_tbl.device_id = state.device_id;
+        final_tbl.bindings = filter_node.output_bindings;
+        if (filter_node.projection_map.empty()) {
+            final_tbl.columns.reserve(proj_surv.columns.size());
+            for (size_t c = 0u; c < proj_surv.columns.size(); ++c) {
+                final_tbl.columns.push_back(GatherTcrColumn(
+                    proj_surv.columns[c], d_final_ids.As<int32_t>(), final_n, false,
+                    state.device_id));
+            }
+        } else {
+            final_tbl.columns.reserve(filter_node.projection_map.size());
+            for (size_t i = 0u; i < filter_node.projection_map.size(); ++i) {
+                const idx_t slot = filter_node.projection_map[i];
+                final_tbl.columns.push_back(GatherTcrColumn(
+                    proj_surv.columns[slot], d_final_ids.As<int32_t>(), final_n, false,
+                    state.device_id));
+            }
+        }
+        out_table = std::move(final_tbl);
+        return true;
     }
 
     // Fast path when there are NO residual predicates: gather ONLY the columns projected out

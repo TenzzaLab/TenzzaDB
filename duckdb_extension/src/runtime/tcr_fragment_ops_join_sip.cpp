@@ -237,7 +237,7 @@ bool ExtractBuildKeyMinMaxOnGpu(TcrExecRuntimeState &state, const TcrDeviceColum
     tbl.device_id = state.device_id;
     TcrDeviceColumn work_col = ShareTcrColumn(key_col);
     if (work_col.IsStoreRef() &&
-        (state.device_id != 0 || work_col.dtype == TQEX_TCR_I128)) {
+        (state.device_id != 0 || work_col.dtype == TQEX_TCR_I128 || work_col.IsIndexedStoreRef())) {
         EnsureFlatOnGpu(work_col, state.device_id);
     }
     const TqexTcrDType kdt = work_col.dtype;
@@ -1446,12 +1446,15 @@ bool TryExecuteSipHashJoin(TcrExecRuntimeState &state, const TcrExecNode &node,
     std::vector<TqexJoinKeySpec> bloom_keys;
     bloom_keys.reserve(equi_cond_idxs.size());
 
+    const bool base_direct_probe_mask =
+        CanDirectCoreProbeFilterMask(node, probe_side, state.forced_variant);
+
     for (size_t e = 0u; e < equi_cond_idxs.size(); ++e) {
         const TcrExecJoinCondSpec &cond = node.join_conditions[equi_cond_idxs[e]];
         const Expression &bexpr = (build_side == 0u) ? *cond.left : *cond.right;
         TcrDeviceColumn bk =
             EvaluateExprOnGpu(state, build_table, bexpr, ExprLoweringSite::JOIN_RESIDUAL);
-        if (bk.IsStoreRef() && (state.device_id != 0 || bk.dtype == TQEX_TCR_I128)) {
+        if (JoinNeedsFlatKey(bk, state.device_id, false)) {
             EnsureFlatOnGpu(bk, state.device_id);
         }
         TqexJoinKeySpec ks;
@@ -1462,7 +1465,7 @@ bool TryExecuteSipHashJoin(TcrExecRuntimeState &state, const TcrExecNode &node,
             (cond.comparison == ExpressionType::COMPARE_NOT_DISTINCT_FROM) ? 1u : 0u;
         ks.cmp_op = static_cast<uint8_t>(TQEX_JOIN_CMP_EQ);
         bloom_keys.push_back(ks);
-        build_key_views.push_back(bk.MakeView());
+        build_key_views.push_back(bk.MakeViewAllowIndexed());
         build_key_cols.push_back(std::move(bk));
     }
 
@@ -1472,13 +1475,19 @@ bool TryExecuteSipHashJoin(TcrExecRuntimeState &state, const TcrExecNode &node,
     build_key_desc.row_count = build_table.row_count;
     build_key_desc.cols = &build_key_views[0];
 
+    // Skip building Bloom on tiny J1 SMEM broadcast builds (brows <= 4096) when Core runs
+    // directly without separate probe compaction (J1 SMEM probes directly with zero Bloom cost).
+    const bool build_bloom_filter =
+        (build_table.row_count > 4096ULL) || (!base_direct_probe_mask && can_prune_probe_rows);
     ScopedSipBloomFilter bloom;
-    const int32_t brc = api.hash_join_v2_build_bloom(
-        &build_key_desc, &bloom_keys[0], static_cast<uint32_t>(bloom_keys.size()), &bloom.handle,
-        state.device_id);
-    if (brc == TQEX_JOIN_OK) {
-        bloom.active = true;
-        state.RecordKernelLaunch(1ULL);
+    if (build_bloom_filter) {
+        const int32_t brc = api.hash_join_v2_build_bloom(
+            &build_key_desc, &bloom_keys[0], static_cast<uint32_t>(bloom_keys.size()), &bloom.handle,
+            state.device_id);
+        if (brc == TQEX_JOIN_OK) {
+            bloom.active = true;
+            state.RecordKernelLaunch(1ULL);
+        }
     }
     // Gate Bloom probing empirically: skip saturated Bloom filters (FP rate > 50%).
     const bool bloom_useful = bloom.active && (bloom.handle.bloom_fp_pct <= 50u);
@@ -1553,9 +1562,17 @@ bool TryExecuteSipHashJoin(TcrExecRuntimeState &state, const TcrExecNode &node,
             break;
         }
     }
-    const bool direct_probe_mask = CanDirectCoreProbeFilterMask(node, probe_side, state.forced_variant);
+    // Compact sparse masked probe tables (< 25% surviving) or whenever J3 would run
+    // instead of probing/partitioning 100M mostly-dead rows.
+    const bool sparse_masked_probe =
+        probe_table.has_filter_bitmask &&
+        ((probe_table.has_filter_surviving_count &&
+          probe_table.filter_surviving_count * 4ULL < probe_table.row_count) ||
+         build_table.row_count >= 2000000ULL);
+    const bool direct_probe_mask = base_direct_probe_mask && !sparse_masked_probe;
     const TqexJoinBloomFilterHandle *pass_bloom =
-        (bloom_useful && bloom_keys_stable) ? &bloom.handle : nullptr;
+        (bloom_useful && bloom_keys_stable && build_table.row_count > 4096ULL) ? &bloom.handle
+                                                                               : nullptr;
 
     // For Core direct-bitmask joins (pure-equi INNER/SEMI/RIGHT_SEMI with direct key refs),
     // CoreProbeKernel & J3BlockHistKernel test Bloom inline in the EXACT same pass as hashing,
@@ -1583,10 +1600,10 @@ bool TryExecuteSipHashJoin(TcrExecRuntimeState &state, const TcrExecNode &node,
                 sip_probe_keys_ok = false;
                 break;
             }
-            if (pk.IsStoreRef() && (state.device_id != 0 || pk.dtype == TQEX_TCR_I128)) {
+            if (JoinNeedsFlatKey(pk, state.device_id, false)) {
                 EnsureFlatOnGpu(pk, state.device_id);
             }
-            probe_key_views.push_back(pk.MakeView());
+            probe_key_views.push_back(pk.MakeViewAllowIndexed());
             probe_key_cols.push_back(std::move(pk));
         }
 
@@ -1662,14 +1679,26 @@ bool TryExecuteSipHashJoin(TcrExecRuntimeState &state, const TcrExecNode &node,
             }
         }
         if (binds_ok && !key_col_idxs.empty() && key_col_idxs.size() < probe_table.columns.size()) {
-            const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
-            TcrDeviceBuffer d_surv_ids(probe_table.row_count * sizeof(uint32_t), state.device_id);
             uint64_t surviving = 0ULL;
-            CheckTcrStatus(papi.select_nonzero(nullptr, probe_table.filter_bitmask.As<uint64_t>(),
-                                               probe_table.row_count, d_surv_ids.As<uint32_t>(),
-                                               &surviving, state.device_id),
-                           "TryExecuteSipHashJoin:late_probe_select");
-            state.RecordKernelLaunch(1ULL);
+            TcrDeviceBuffer d_surv_ids;
+            if (probe_table.has_filter_surviving_count && probe_table.filter_surviving_count == 0ULL) {
+                return finish_no_probe_matches(build_table, false);
+            }
+            if (probe_table.has_filter_surviving_count && !probe_table.filter_surviving_row_ids.Empty()) {
+                surviving = probe_table.filter_surviving_count;
+                d_surv_ids = probe_table.filter_surviving_row_ids.Share();
+            } else {
+                const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
+                const uint64_t alloc_n = probe_table.has_filter_surviving_count
+                                             ? std::max<uint64_t>(1ULL, probe_table.filter_surviving_count)
+                                             : probe_table.row_count;
+                d_surv_ids.Allocate(alloc_n * sizeof(uint32_t), state.device_id);
+                CheckTcrStatus(papi.select_nonzero(nullptr, probe_table.filter_bitmask.As<uint64_t>(),
+                                                   probe_table.row_count, d_surv_ids.As<uint32_t>(),
+                                                   &surviving, state.device_id),
+                               "TryExecuteSipHashJoin:late_probe_select");
+                state.RecordKernelLaunch(1ULL);
+            }
             if (surviving == 0ULL) {
                 return finish_no_probe_matches(build_table, false);
             }

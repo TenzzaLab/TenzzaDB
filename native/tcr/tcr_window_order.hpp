@@ -13,6 +13,7 @@ constexpr uint32_t kMaxOrderPasses = kPackedFields * 3u;
 constexpr uint32_t kNullSeen = 1u;
 constexpr uint32_t kNotIncreasing = 2u;
 constexpr uint32_t kNotDecreasing = 4u;
+constexpr uint32_t kNotMult1M = 8u;
 constexpr size_t kVarcharRefineCutoff = 65536u;
 constexpr uint32_t kVarcharMaxSuffixRounds = 3u;
 
@@ -46,6 +47,8 @@ enum OrderFieldKind : uint8_t {
     kFieldI128LoRaw64 = 4u,
     kFieldI128Hi = 5u,
     kFieldI128HiRaw64 = 6u,
+    kFieldFixedDiv1M = 7u,
+    kFieldFixedDiv1MBias1 = 8u,
 };
 
 struct OrderField {
@@ -71,11 +74,13 @@ struct OrderPass {
 struct WindowOrderPlan {
     OrderPass passes[kMaxOrderPasses];
     uint64_t partition_mask;
+    uint64_t last_pass_part_mask;
     uint32_t pass_count;
     uint32_t max_bits;
     bool unique_order;
     bool reverse;
     bool single_packed;
+    bool last_pass_exact_parts;
     bool enabled;
 };
 
@@ -88,39 +93,67 @@ inline uint32_t BitWidthU64(uint64_t v) {
     return w;
 }
 
-__device__ __forceinline__ void WindowRangeBlock(const WinDeviceCol &col, uint64_t n,
+template <bool kIsI128>
+__device__ __forceinline__ void WindowRangeBlock(const WinFixedColLight &col, uint64_t n,
                                                  bool check_order, OrderRange *range) {
     if (col.dtype == TQEX_TCR_VARCHAR) return;
     uint64_t inverted_min = 0ULL;
     uint64_t max_key = 0ULL;
     uint64_t lo_inv_min = 0ULL;
     uint64_t lo_max = 0ULL;
-    uint32_t flags = 0u;
-    if (col.dtype == TQEX_TCR_I128) {
-        const auto *vals = static_cast<const TqexTcrI128 *>(col.data);
-        TQEX_WIN_GRID_STRIDE(i, n) {
-            if (!WinColRowValid(col, i)) {
-                flags |= kNullSeen;
-                continue;
+    uint32_t flags = (col.dtype == TQEX_TCR_I64) ? 0u : kNotMult1M;
+    if constexpr (kIsI128) {
+        if (col.dtype == TQEX_TCR_I128) {
+            const auto *vals = static_cast<const TqexTcrI128 *>(col.data);
+            TQEX_WIN_GRID_STRIDE(i, n) {
+                if (!WinFixedColRowValid(col, i)) {
+                    flags |= kNullSeen;
+                    continue;
+                }
+                const TqexTcrI128 v = vals[i];
+                const uint64_t hi_ord = static_cast<uint64_t>(v.hi) ^ 0x8000000000000000ULL;
+                if (~hi_ord > inverted_min) inverted_min = ~hi_ord;
+                if (hi_ord > max_key) max_key = hi_ord;
+                if (~v.lo > lo_inv_min) lo_inv_min = ~v.lo;
+                if (v.lo > lo_max) lo_max = v.lo;
             }
-            const TqexTcrI128 v = vals[i];
-            const uint64_t hi_ord = static_cast<uint64_t>(v.hi) ^ 0x8000000000000000ULL;
-            if (~hi_ord > inverted_min) inverted_min = ~hi_ord;
-            if (hi_ord > max_key) max_key = hi_ord;
-            if (~v.lo > lo_inv_min) lo_inv_min = ~v.lo;
-            if (v.lo > lo_max) lo_max = v.lo;
+        } else {
+            const bool check_div1m = (col.dtype == TQEX_TCR_I64);
+            TQEX_WIN_GRID_STRIDE(i, n) {
+                if (!WinFixedColRowValid(col, i)) {
+                    flags |= kNullSeen;
+                    continue;
+                }
+                const uint64_t key = EncodeWinFixedColOrderU64(col, i);
+                if (~key > inverted_min) inverted_min = ~key;
+                if (key > max_key) max_key = key;
+                if (check_div1m && (flags & kNotMult1M) == 0u) {
+                    const int64_t sv = static_cast<int64_t>(key ^ 0x8000000000000000ULL);
+                    if ((sv % 1000000LL) != 0LL) flags |= kNotMult1M;
+                }
+                if (check_order && i && WinFixedColRowValid(col, i - 1ULL)) {
+                    const uint64_t prev = EncodeWinFixedColOrderU64(col, i - 1ULL);
+                    if (key <= prev) flags |= kNotIncreasing;
+                    if (key >= prev) flags |= kNotDecreasing;
+                }
+            }
         }
     } else {
+        const bool check_div1m = (col.dtype == TQEX_TCR_I64);
         TQEX_WIN_GRID_STRIDE(i, n) {
-            if (!WinColRowValid(col, i)) {
+            if (!WinFixedColRowValid(col, i)) {
                 flags |= kNullSeen;
                 continue;
             }
-            const uint64_t key = EncodeWinColOrderU64(col, i);
+            const uint64_t key = EncodeWinFixedColOrderU64(col, i);
             if (~key > inverted_min) inverted_min = ~key;
             if (key > max_key) max_key = key;
-            if (check_order && i && WinColRowValid(col, i - 1ULL)) {
-                const uint64_t prev = EncodeWinColOrderU64(col, i - 1ULL);
+            if (check_div1m && (flags & kNotMult1M) == 0u) {
+                const int64_t sv = static_cast<int64_t>(key ^ 0x8000000000000000ULL);
+                if ((sv % 1000000LL) != 0LL) flags |= kNotMult1M;
+            }
+            if (check_order && i && WinFixedColRowValid(col, i - 1ULL)) {
+                const uint64_t prev = EncodeWinFixedColOrderU64(col, i - 1ULL);
                 if (key <= prev) flags |= kNotIncreasing;
                 if (key >= prev) flags |= kNotDecreasing;
             }
@@ -128,21 +161,26 @@ __device__ __forceinline__ void WindowRangeBlock(const WinDeviceCol &col, uint64
     }
 
     __shared__ uint64_t lows[kBlockThreads], highs[kBlockThreads];
-    __shared__ uint64_t lo_lows[kBlockThreads], lo_highs[kBlockThreads];
+    __shared__ uint64_t lo_lows[kIsI128 ? kBlockThreads : 1u];
+    __shared__ uint64_t lo_highs[kIsI128 ? kBlockThreads : 1u];
     __shared__ uint32_t tags[kBlockThreads];
     const uint32_t t = threadIdx.x;
     lows[t] = inverted_min;
     highs[t] = max_key;
-    lo_lows[t] = lo_inv_min;
-    lo_highs[t] = lo_max;
+    if constexpr (kIsI128) {
+        lo_lows[t] = lo_inv_min;
+        lo_highs[t] = lo_max;
+    }
     tags[t] = flags;
     __syncthreads();
     for (uint32_t step = kBlockThreads / 2u; step; step >>= 1u) {
         if (t < step) {
             if (lows[t + step] > lows[t]) lows[t] = lows[t + step];
             if (highs[t + step] > highs[t]) highs[t] = highs[t + step];
-            if (lo_lows[t + step] > lo_lows[t]) lo_lows[t] = lo_lows[t + step];
-            if (lo_highs[t + step] > lo_highs[t]) lo_highs[t] = lo_highs[t + step];
+            if constexpr (kIsI128) {
+                if (lo_lows[t + step] > lo_lows[t]) lo_lows[t] = lo_lows[t + step];
+                if (lo_highs[t + step] > lo_highs[t]) lo_highs[t] = lo_highs[t + step];
+            }
             tags[t] |= tags[t + step];
         }
         __syncthreads();
@@ -150,21 +188,25 @@ __device__ __forceinline__ void WindowRangeBlock(const WinDeviceCol &col, uint64
     if (t == 0u) {
         atomicMax(&range->inverted_min, static_cast<unsigned long long>(lows[0]));
         atomicMax(&range->max_key, static_cast<unsigned long long>(highs[0]));
-        atomicMax(&range->i128_lo_inv_min, static_cast<unsigned long long>(lo_lows[0]));
-        atomicMax(&range->i128_lo_max, static_cast<unsigned long long>(lo_highs[0]));
+        if constexpr (kIsI128) {
+            atomicMax(&range->i128_lo_inv_min, static_cast<unsigned long long>(lo_lows[0]));
+            atomicMax(&range->i128_lo_max, static_cast<unsigned long long>(lo_highs[0]));
+        }
         atomicOr(&range->flags, tags[0]);
     }
 }
 
-__global__ void WindowRangeKernel(WinDeviceCol col, uint64_t n, bool check_order,
+template <bool kIsI128>
+__global__ void WindowRangeKernel(WinFixedColLight col, uint64_t n, bool check_order,
                                   OrderRange *range) {
-    WindowRangeBlock(col, n, check_order, range);
+    WindowRangeBlock<kIsI128>(col, n, check_order, range);
 }
 
-__global__ void WindowColumnRangesKernel(const WinDeviceCol *cols, uint64_t n, bool has_order,
+template <bool kIsI128>
+__global__ void WindowColumnRangesKernel(const WinFixedColLight *cols, uint64_t n, bool has_order,
                                          OrderRange *ranges) {
     const uint32_t k = blockIdx.y;
-    WindowRangeBlock(cols[k], n, has_order && k + 1u == gridDim.y, ranges + k);
+    WindowRangeBlock<kIsI128>(cols[k], n, has_order && k + 1u == gridDim.y, ranges + k);
 }
 
 // Plans single-pass packed (<= 64-bit) or multi-pass narrow-bit LSD radix sort across
@@ -173,17 +215,20 @@ int32_t PlanWindowOrder(const WinDeviceCol *cols, const uint32_t *flags, uint32_
                         uint32_t count, uint64_t n, int32_t device_id, WindowOrderPlan &plan) {
     if (!count || count > kPackedFields || n < 8u * kBlockThreads) return TQEX_TCR_RA_OK;
     bool any_non_varchar = false;
+    bool any_i128 = false;
+    WinFixedColLight light_cols[kPackedFields]{};
     for (uint32_t k = 0u; k < count; ++k) {
+        light_cols[k] = MakeWinFixedColLight(cols[k]);
         if (cols[k].dtype != TQEX_TCR_VARCHAR) {
             any_non_varchar = true;
-            break;
+            if (cols[k].dtype == TQEX_TCR_I128) any_i128 = true;
         }
     }
 
     OrderRange h_ranges[kPackedFields]{};
     if (any_non_varchar) {
         const size_t bytes = count * sizeof(OrderRange);
-        const size_t col_bytes = count > 2u ? count * sizeof(WinDeviceCol) : 0u;
+        const size_t col_bytes = count > 2u ? count * sizeof(WinFixedColLight) : 0u;
         const size_t scratch = AlignUp(bytes) + col_bytes;
         DefaultStreamFence fence;
         auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, scratch,
@@ -195,19 +240,30 @@ int32_t PlanWindowOrder(const WinDeviceCol *cols, const uint32_t *flags, uint32_
             return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
         const uint32_t blocks = std::min(GridBlocksFor(n), 2048u);
         if (col_bytes) {
-            auto *d_cols = reinterpret_cast<WinDeviceCol *>(sc.d_base() + AlignUp(bytes));
+            auto *d_cols = reinterpret_cast<WinFixedColLight *>(sc.d_base() + AlignUp(bytes));
             auto *h_cols = sc.h_meta() + AlignUp(bytes);
-            std::memcpy(h_cols, cols, col_bytes);
+            std::memcpy(h_cols, light_cols, col_bytes);
             if (HipFail(hipMemcpyAsync(d_cols, h_cols, col_bytes, hipMemcpyHostToDevice, stream)))
                 return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
-            WindowColumnRangesKernel<<<dim3(blocks, count), kBlockThreads, 0, stream>>>(
-                d_cols, n, count > part_count, d_ranges);
+            if (any_i128) {
+                WindowColumnRangesKernel<true><<<dim3(blocks, count), kBlockThreads, 0, stream>>>(
+                    d_cols, n, count > part_count, d_ranges);
+            } else {
+                WindowColumnRangesKernel<false><<<dim3(blocks, count), kBlockThreads, 0, stream>>>(
+                    d_cols, n, count > part_count, d_ranges);
+            }
             if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
         } else {
             for (uint32_t k = 0u; k < count; ++k) {
                 if (cols[k].dtype == TQEX_TCR_VARCHAR) continue;
-                WindowRangeKernel<<<blocks, kBlockThreads, 0, stream>>>(
-                    cols[k], n, k >= part_count && k + 1u == count, d_ranges + k);
+                const bool chk_ord = (k >= part_count && k + 1u == count);
+                if (cols[k].dtype == TQEX_TCR_I128) {
+                    WindowRangeKernel<true><<<blocks, kBlockThreads, 0, stream>>>(
+                        light_cols[k], n, chk_ord, d_ranges + k);
+                } else {
+                    WindowRangeKernel<false><<<blocks, kBlockThreads, 0, stream>>>(
+                        light_cols[k], n, chk_ord, d_ranges + k);
+                }
                 if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
             }
         }
@@ -222,6 +278,11 @@ int32_t PlanWindowOrder(const WinDeviceCol *cols, const uint32_t *flags, uint32_
     uint32_t order_bits = 0u;
     bool split_any = false;
     bool has_varchar = false;
+    bool part_has_varchar = false;
+    bool part_split_across_passes = false;
+    uint32_t first_part_pass = UINT32_MAX;
+    uint32_t last_pass_ord_bits = 0u;
+    uint32_t num_part_fields = 0u;
 
     auto flush_cur = [&]() -> bool {
         if (!cur_active || cur.field_count == 0u || cur.bits == 0u) {
@@ -242,6 +303,16 @@ int32_t PlanWindowOrder(const WinDeviceCol *cols, const uint32_t *flags, uint32_
         if (cur_active && (cur.bits + width > 64u || cur.field_count >= kPackedFields)) {
             if (!flush_cur()) return false;
         }
+        if (!is_order_key) {
+            const uint32_t pidx = plan.pass_count;
+            if (num_part_fields == 0u) {
+                first_part_pass = pidx;
+                last_pass_ord_bits = cur.bits;
+            } else if (pidx != first_part_pass) {
+                part_split_across_passes = true;
+            }
+            ++num_part_fields;
+        }
         OrderField f = fld;
         f.shift = static_cast<uint8_t>(cur.bits);
         cur.fields[cur.field_count++] = f;
@@ -259,6 +330,7 @@ int32_t PlanWindowOrder(const WinDeviceCol *cols, const uint32_t *flags, uint32_
 
         if (cols[k].dtype == TQEX_TCR_VARCHAR) {
             has_varchar = true;
+            if (!is_order) part_has_varchar = true;
             if (!flush_cur()) return TQEX_TCR_RA_OK;
             if (plan.pass_count >= kMaxOrderPasses) return TQEX_TCR_RA_OK;
             OrderPass vp{};
@@ -348,6 +420,20 @@ int32_t PlanWindowOrder(const WinDeviceCol *cols, const uint32_t *flags, uint32_
             continue;
         }
         const uint64_t span = hi - lo;
+        if (cols[k].dtype == TQEX_TCR_I64 && (r.flags & kNotMult1M) == 0u && span >= 1000000ULL) {
+            const uint64_t qspan = span / 1000000ULL;
+            const uint64_t last = qspan + static_cast<uint64_t>(nullable);
+            if (last == 0ULL) continue;
+            const uint32_t width = BitWidthU64(last);
+            const uint8_t fkind =
+                (nullable && !nulls_last) ? kFieldFixedDiv1MBias1 : kFieldFixedDiv1M;
+            if (!push_field(OrderField{desc ? hi : lo, nulls_last ? last : 0ULL,
+                                       static_cast<uint8_t>(k), 0u, fkind, desc, nulls_last},
+                            width, is_order)) {
+                return TQEX_TCR_RA_OK;
+            }
+            continue;
+        }
         if (span == UINT64_MAX && nullable) {
             split_any = true;
             if (!push_field(OrderField{0ULL, 0ULL, static_cast<uint8_t>(k), 0u, kFieldFixedRaw64,
@@ -377,6 +463,16 @@ int32_t PlanWindowOrder(const WinDeviceCol *cols, const uint32_t *flags, uint32_
         !has_varchar && !split_any && (plan.pass_count == 0u || plan.pass_count == 1u);
     if (plan.single_packed) {
         plan.partition_mask = (order_bits == 64u) ? 0ULL : (UINT64_MAX << order_bits);
+    }
+    if (!part_has_varchar && (part_count == 0u || num_part_fields == 0u)) {
+        plan.last_pass_exact_parts = true;
+        plan.last_pass_part_mask = 0ULL;
+    } else if (!part_has_varchar && !part_split_across_passes && num_part_fields > 0u &&
+               plan.pass_count > 0u && first_part_pass == plan.pass_count - 1u &&
+               !plan.passes[plan.pass_count - 1u].is_varchar) {
+        plan.last_pass_exact_parts = true;
+        plan.last_pass_part_mask =
+            (last_pass_ord_bits >= 64u) ? 0ULL : (UINT64_MAX << last_pass_ord_bits);
     }
     plan.enabled = true;
     return TQEX_TCR_RA_OK;
@@ -422,27 +518,70 @@ __device__ __forceinline__ uint64_t EncodeOrderField(const WinDeviceCol &col, co
             0x8000000000000000ULL;
         return f.descending ? ~v : v;
     }
+    case kFieldFixedDiv1M: {
+        if (!valid) return f.null_code;
+        const uint64_t v = EncodeWinColOrderU64(col, row);
+        const uint64_t d = f.descending ? (f.base - v) : (v - f.base);
+        return d / 1000000ULL;
+    }
+    case kFieldFixedDiv1MBias1: {
+        if (!valid) return f.null_code;
+        const uint64_t v = EncodeWinColOrderU64(col, row);
+        const uint64_t d = f.descending ? (f.base - v) : (v - f.base);
+        return 1ULL + (d / 1000000ULL);
+    }
     default:
         return 0ULL;
     }
 }
 
+__global__ void SeedRowsOnlyKernel(bool reverse_seed, uint64_t n, uint32_t *out_rows) {
+    TQEX_WIN_GRID_STRIDE(i, n) {
+        out_rows[i] = static_cast<uint32_t>(reverse_seed ? (n - i - 1ULL) : i);
+    }
+}
+
 template <typename Key>
-__global__ void EncodeOrderPassKernel(const WinDeviceCol *cols, OrderPass pass, bool seed_rows,
-                                      bool reverse_seed, const uint32_t *rows_in, uint64_t n,
-                                      Key *out_keys, uint32_t *out_rows) {
+__global__ void EncodeOrderPass1Kernel(const WinDeviceCol *cols, OrderField f0, bool seed_rows,
+                                       bool reverse_seed, const uint32_t *rows_in, uint64_t n,
+                                       Key *out_keys, uint32_t *out_rows) {
     TQEX_WIN_GRID_STRIDE(i, n) {
         const uint32_t row = seed_rows ? static_cast<uint32_t>(reverse_seed ? (n - i - 1ULL) : i)
                                        : rows_in[i];
         if (seed_rows && out_rows != nullptr) out_rows[i] = row;
-        if (out_keys != nullptr) {
-            uint64_t encoded = 0ULL;
-            for (uint32_t f = 0u; f < pass.field_count; ++f) {
-                const auto &fld = pass.fields[f];
-                encoded |= EncodeOrderField(cols[fld.key], fld, row) << fld.shift;
-            }
-            out_keys[i] = static_cast<Key>(encoded);
+        out_keys[i] = static_cast<Key>(EncodeOrderField(cols[f0.key], f0, row) << f0.shift);
+    }
+}
+
+template <typename Key>
+__global__ void EncodeOrderPass2Kernel(const WinDeviceCol *cols, OrderField f0, OrderField f1,
+                                       bool seed_rows, bool reverse_seed, const uint32_t *rows_in,
+                                       uint64_t n, Key *out_keys, uint32_t *out_rows) {
+    TQEX_WIN_GRID_STRIDE(i, n) {
+        const uint32_t row = seed_rows ? static_cast<uint32_t>(reverse_seed ? (n - i - 1ULL) : i)
+                                       : rows_in[i];
+        if (seed_rows && out_rows != nullptr) out_rows[i] = row;
+        const uint64_t e0 = EncodeOrderField(cols[f0.key], f0, row) << f0.shift;
+        const uint64_t e1 = EncodeOrderField(cols[f1.key], f1, row) << f1.shift;
+        out_keys[i] = static_cast<Key>(e0 | e1);
+    }
+}
+
+template <typename Key>
+__global__ void EncodeOrderPassNKernel(const WinDeviceCol *cols, const OrderPass *d_pass,
+                                       bool seed_rows, bool reverse_seed, const uint32_t *rows_in,
+                                       uint64_t n, Key *out_keys, uint32_t *out_rows) {
+    const uint32_t fc = d_pass->field_count;
+    TQEX_WIN_GRID_STRIDE(i, n) {
+        const uint32_t row = seed_rows ? static_cast<uint32_t>(reverse_seed ? (n - i - 1ULL) : i)
+                                       : rows_in[i];
+        if (seed_rows && out_rows != nullptr) out_rows[i] = row;
+        uint64_t encoded = 0ULL;
+        for (uint32_t f = 0u; f < fc; ++f) {
+            const auto &fld = d_pass->fields[f];
+            encoded |= EncodeOrderField(cols[fld.key], fld, row) << fld.shift;
         }
+        out_keys[i] = static_cast<Key>(encoded);
     }
 }
 
@@ -924,7 +1063,9 @@ int32_t MultiPassSortBytes(const WindowOrderPlan &plan, size_t n, size_t &total)
         temp = std::max(temp, t64);
     }
     const size_t key_elem = need64 ? sizeof(uint64_t) : sizeof(uint32_t);
-    if (!AddRegion(total, 1u, sizeof(uint32_t)) || !AddRegion(total, n, sizeof(uint32_t)) ||
+    if (!AddRegion(total, 1u, sizeof(uint32_t)) ||
+        !AddRegion(total, std::max<size_t>(1u, plan.pass_count), sizeof(OrderPass)) ||
+        !AddRegion(total, n, sizeof(uint32_t)) ||
         !AddRegion(total, n, key_elem) || !AddRegion(total, n, key_elem) ||
         !AddRegion(total, temp + kTempHeadroomBytes, 1u)) {
         return TQEX_TCR_RA_ERR_DEVICE_ALLOC;
@@ -937,9 +1078,7 @@ int32_t SortWindowMultiPass(const WindowOrderPlan &plan, const WinDeviceCol *h_c
                             hipStream_t stream) {
     const uint32_t grid = GridBlocksFor(n);
     if (plan.pass_count == 0u) {
-        OrderPass empty{};
-        EncodeOrderPassKernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
-            d_cols, empty, true, plan.reverse, nullptr, n, nullptr, order.rows);
+        SeedRowsOnlyKernel<<<grid, kBlockThreads, 0, stream>>>(plan.reverse, n, order.rows);
         if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
         if (order.parts || order.peers) {
             MarkPackedWindowKernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
@@ -951,18 +1090,71 @@ int32_t SortWindowMultiPass(const WindowOrderPlan &plan, const WinDeviceCol *h_c
 
     const size_t key_elem = (plan.max_bits > 32u) ? sizeof(uint64_t) : sizeof(uint32_t);
     auto *d_tie_flag = ba.Alloc<uint32_t>(1u);
+    auto *d_passes_dev = ba.Alloc<OrderPass>(plan.pass_count);
     auto *d_aux_rows = ba.Alloc<uint32_t>(n);
     void *d_k_in = ba.AllocBytes(n * key_elem);
     void *d_k_out = ba.AllocBytes(n * key_elem);
-    if (!d_tie_flag || !d_aux_rows || !d_k_in || !d_k_out || ba.cap <= ba.off) {
+    if (!d_tie_flag || !d_passes_dev || !d_aux_rows || !d_k_in || !d_k_out || ba.cap <= ba.off) {
         return TQEX_TCR_RA_ERR_DEVICE_ALLOC;
     }
     void *d_rad_tmp = ba.base + ba.off;
     const size_t rad_cap = ba.cap - ba.off;
 
+    bool any_wide_pass = false;
+    for (uint32_t p = 0u; p < plan.pass_count; ++p) {
+        if (!plan.passes[p].is_varchar && plan.passes[p].field_count > 2u) {
+            any_wide_pass = true;
+            break;
+        }
+    }
+    if (any_wide_pass) {
+        uint8_t *h_pass_stage = reinterpret_cast<uint8_t *>(order.host_scalar) + 128u;
+        const size_t pbytes = static_cast<size_t>(plan.pass_count) * sizeof(OrderPass);
+        std::memcpy(h_pass_stage, plan.passes, pbytes);
+        if (HipFail(hipMemcpyAsync(d_passes_dev, h_pass_stage, pbytes,
+                                   hipMemcpyHostToDevice, stream))) {
+            return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+        }
+    }
+
     // Parity targeting: land the final pass directly in `order.rows` with zero extra copy.
     uint32_t *rows_src = ((plan.pass_count & 1u) != 0u) ? d_aux_rows : order.rows;
     uint32_t *rows_dst = ((plan.pass_count & 1u) != 0u) ? order.rows : d_aux_rows;
+
+    auto launch_encode = [&](uint32_t pass_idx, const OrderPass &pass, bool seed, bool use32) -> int32_t {
+        if (pass.field_count == 1u) {
+            if (use32) {
+                EncodeOrderPass1Kernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
+                    d_cols, pass.fields[0], seed, plan.reverse, rows_src, n,
+                    static_cast<uint32_t *>(d_k_in), seed ? rows_src : nullptr);
+            } else {
+                EncodeOrderPass1Kernel<uint64_t><<<grid, kBlockThreads, 0, stream>>>(
+                    d_cols, pass.fields[0], seed, plan.reverse, rows_src, n,
+                    static_cast<uint64_t *>(d_k_in), seed ? rows_src : nullptr);
+            }
+        } else if (pass.field_count == 2u) {
+            if (use32) {
+                EncodeOrderPass2Kernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
+                    d_cols, pass.fields[0], pass.fields[1], seed, plan.reverse, rows_src, n,
+                    static_cast<uint32_t *>(d_k_in), seed ? rows_src : nullptr);
+            } else {
+                EncodeOrderPass2Kernel<uint64_t><<<grid, kBlockThreads, 0, stream>>>(
+                    d_cols, pass.fields[0], pass.fields[1], seed, plan.reverse, rows_src, n,
+                    static_cast<uint64_t *>(d_k_in), seed ? rows_src : nullptr);
+            }
+        } else {
+            if (use32) {
+                EncodeOrderPassNKernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
+                    d_cols, d_passes_dev + pass_idx, seed, plan.reverse, rows_src, n,
+                    static_cast<uint32_t *>(d_k_in), seed ? rows_src : nullptr);
+            } else {
+                EncodeOrderPassNKernel<uint64_t><<<grid, kBlockThreads, 0, stream>>>(
+                    d_cols, d_passes_dev + pass_idx, seed, plan.reverse, rows_src, n,
+                    static_cast<uint64_t *>(d_k_in), seed ? rows_src : nullptr);
+            }
+        }
+        return HipFail(hipGetLastError()) ? TQEX_TCR_RA_ERR_KERNEL_LAUNCH : TQEX_TCR_RA_OK;
+    };
 
     for (uint32_t p = 0u; p < plan.pass_count; ++p) {
         const OrderPass &pass = plan.passes[p];
@@ -1001,10 +1193,9 @@ int32_t SortWindowMultiPass(const WindowOrderPlan &plan, const WinDeviceCol *h_c
         } else if (pass.bits <= 32u) {
             auto *kin32 = static_cast<uint32_t *>(d_k_in);
             auto *kout32 = static_cast<uint32_t *>(d_k_out);
-            EncodeOrderPassKernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
-                d_cols, pass, seed, plan.reverse, rows_src, n, kin32, seed ? rows_src : nullptr);
-            if (HipFail(hipGetLastError()) ||
-                HipFail(tqex_tcr_prim::RadixSortPairsBits(d_rad_tmp, avail, kin32, kout32,
+            const int32_t erc = launch_encode(p, pass, seed, true);
+            if (erc != TQEX_TCR_RA_OK) return erc;
+            if (HipFail(tqex_tcr_prim::RadixSortPairsBits(d_rad_tmp, avail, kin32, kout32,
                                                           rows_src, rows_dst, n, false, pass.bits,
                                                           stream))) {
                 return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
@@ -1012,10 +1203,9 @@ int32_t SortWindowMultiPass(const WindowOrderPlan &plan, const WinDeviceCol *h_c
         } else {
             auto *kin64 = static_cast<uint64_t *>(d_k_in);
             auto *kout64 = static_cast<uint64_t *>(d_k_out);
-            EncodeOrderPassKernel<uint64_t><<<grid, kBlockThreads, 0, stream>>>(
-                d_cols, pass, seed, plan.reverse, rows_src, n, kin64, seed ? rows_src : nullptr);
-            if (HipFail(hipGetLastError()) ||
-                HipFail(tqex_tcr_prim::RadixSortPairsBits(d_rad_tmp, avail, kin64, kout64,
+            const int32_t erc = launch_encode(p, pass, seed, false);
+            if (erc != TQEX_TCR_RA_OK) return erc;
+            if (HipFail(tqex_tcr_prim::RadixSortPairsBits(d_rad_tmp, avail, kin64, kout64,
                                                           rows_src, rows_dst, n, false, pass.bits,
                                                           stream))) {
                 return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
@@ -1024,8 +1214,9 @@ int32_t SortWindowMultiPass(const WindowOrderPlan &plan, const WinDeviceCol *h_c
         std::swap(rows_src, rows_dst);
     }
 
+    const OrderPass &last_pass = plan.passes[plan.pass_count - 1u];
     if (plan.single_packed && (order.parts || order.peers)) {
-        if (plan.max_bits <= 32u) {
+        if (last_pass.bits <= 32u) {
             MarkPackedWindowKernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
                 static_cast<const uint32_t *>(d_k_out), plan.partition_mask, plan.unique_order, n,
                 order.parts, order.peers);
@@ -1033,6 +1224,22 @@ int32_t SortWindowMultiPass(const WindowOrderPlan &plan, const WinDeviceCol *h_c
             MarkPackedWindowKernel<uint64_t><<<grid, kBlockThreads, 0, stream>>>(
                 static_cast<const uint64_t *>(d_k_out), plan.partition_mask, plan.unique_order, n,
                 order.parts, order.peers);
+        }
+        return HipFail(hipGetLastError()) ? TQEX_TCR_RA_ERR_KERNEL_LAUNCH : TQEX_TCR_RA_OK;
+    }
+    if (!plan.single_packed && plan.last_pass_exact_parts && order.parts != nullptr) {
+        if (plan.last_pass_part_mask == 0ULL) {
+            if (HipFail(hipMemsetAsync(order.parts, 0, n * sizeof(uint32_t), stream))) {
+                return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+            }
+        } else if (last_pass.bits <= 32u) {
+            MarkPackedWindowKernel<uint32_t><<<grid, kBlockThreads, 0, stream>>>(
+                static_cast<const uint32_t *>(d_k_out), plan.last_pass_part_mask, false, n,
+                order.parts, nullptr);
+        } else {
+            MarkPackedWindowKernel<uint64_t><<<grid, kBlockThreads, 0, stream>>>(
+                static_cast<const uint64_t *>(d_k_out), plan.last_pass_part_mask, false, n,
+                order.parts, nullptr);
         }
         return HipFail(hipGetLastError()) ? TQEX_TCR_RA_ERR_KERNEL_LAUNCH : TQEX_TCR_RA_OK;
     }
@@ -1108,7 +1315,7 @@ int32_t WindowOrder::Build(const TqexTcrTableDesc *input, const TqexTcrWindowSpe
     const size_t scalar_offset = flag_offset + AlignUp(sizeof(flags));
     DefaultStreamFence fence;
     lease = tqex_arena_pool::ArenaPool().Acquire(LaneForBytes(need), need, device_id);
-    if (!lease || !lease.Ensure(need, scalar_offset + 128u, device_id))
+    if (!lease || !lease.Ensure(need, scalar_offset + 128u + AlignUp(kMaxOrderPasses * sizeof(OrderPass)), device_id))
         return TQEX_TCR_RA_ERR_DEVICE_ALLOC;
     hipStream_t stream = lease.stream();
     if (!fence.Wait(stream)) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
@@ -1142,9 +1349,18 @@ int32_t WindowOrder::Build(const TqexTcrTableDesc *input, const TqexTcrWindowSpe
         rc = SortWindowMultiPass(plan, keys, d_keys, n, sort, *this, stream);
         if (rc != TQEX_TCR_RA_OK) return rc;
         if (!plan.single_packed && count) {
-            MarkWinBoundariesKernel<<<grid, kBlockThreads, 0, stream>>>(
-                rows, d_keys, spec->num_partition_keys, spec->num_order_keys, n, parts, peers);
-            if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+            if (plan.last_pass_exact_parts) {
+                if (peers != nullptr) {
+                    MarkPeerBoundariesGivenPartsKernel<<<grid, kBlockThreads, 0, stream>>>(
+                        rows, d_keys, spec->num_partition_keys, spec->num_order_keys, n, parts,
+                        peers);
+                    if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+                }
+            } else {
+                MarkWinBoundariesKernel<<<grid, kBlockThreads, 0, stream>>>(
+                    rows, d_keys, spec->num_partition_keys, spec->num_order_keys, n, parts, peers);
+                if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+            }
         }
     } else {
         if (!external) {

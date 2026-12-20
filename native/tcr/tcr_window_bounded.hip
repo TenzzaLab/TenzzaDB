@@ -88,6 +88,32 @@ __global__ void MarkWinBoundariesKernel(const uint32_t *sorted_rows, const WinDe
     }
 }
 
+__global__ void MarkPeerBoundariesGivenPartsKernel(const uint32_t *sorted_rows,
+                                                   const WinDeviceCol *cols,
+                                                   uint32_t num_part_keys, uint32_t num_order_keys,
+                                                   uint64_t n, const uint32_t *part_heads,
+                                                   uint32_t *peer_heads) {
+    TQEX_WIN_GRID_STRIDE(s, n) {
+        if (s == 0ULL) {
+            peer_heads[0] = 0u;
+            continue;
+        }
+        uint32_t diff_peer = (part_heads != nullptr) ? part_heads[s] : 0u;
+        if (diff_peer == 0u && num_order_keys > 0u) {
+            const uint32_t prev_r = sorted_rows[s - 1ULL];
+            const uint32_t curr_r = sorted_rows[s];
+            for (uint32_t k = 0u; k < num_order_keys; ++k) {
+                const uint32_t idx = num_part_keys + k;
+                if (CompareWinColPair(cols[idx], prev_r, cols[idx], curr_r, false, false) != 0) {
+                    diff_peer = 1u;
+                    break;
+                }
+            }
+        }
+        peer_heads[s] = diff_peer;
+    }
+}
+
 __global__ void EvalRankWindowKernel(int32_t func_kind, const uint32_t *sorted_rows,
                                      const uint32_t *part_ids, const uint32_t *peer_ids,
                                      const uint32_t *part_starts, const uint32_t *peer_starts,
@@ -971,7 +997,7 @@ inline int32_t ResolveWinCol(const TqexTcrColumnView &v, uint64_t expected_rows,
     }
 
     if (v.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF) {
-        if (v.dtype == TQEX_TCR_VARCHAR || v.dtype == TQEX_TCR_I128) {
+        if (v.indexed_row_ids != nullptr || v.dtype == TQEX_TCR_VARCHAR || v.dtype == TQEX_TCR_I128) {
             return TQEX_TCR_RA_ERR_UNSUPPORTED_OP;
         }
         if (expected_rows == 0ULL) return TQEX_TCR_RA_OK;
@@ -1007,12 +1033,14 @@ inline int32_t ResolveWinCol(const TqexTcrColumnView &v, uint64_t expected_rows,
         tqex_gpu_store::ColKey ck{v.ref_table_hash, ref_rows, v.ref_col_idx, 0u};
         auto entry = tqex_gpu_store_internal::Store().Find(ck);
         if (!entry) return TQEX_TCR_RA_ERR_INVALID_ARG;
-        const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get());
+        const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get(), &v);
         if (flex.kind != 1 && flex.kind != 2) return TQEX_TCR_RA_ERR_UNSUPPORTED_OP;
-        if (flex.kind == 1 && (!entry->vnative || entry->vnative->total_rows < expected_rows)) {
+        if (flex.kind == 1 &&
+            (!entry->vnative || (v.indexed_row_ids == nullptr && entry->vnative->total_rows < expected_rows))) {
             return TQEX_TCR_RA_ERR_INVALID_ARG;
         }
-        if (flex.kind == 2 && (!entry->vdict || entry->vdict->total_rows < expected_rows)) {
+        if (flex.kind == 2 &&
+            (!entry->vdict || (v.indexed_row_ids == nullptr && entry->vdict->total_rows < expected_rows))) {
             return TQEX_TCR_RA_ERR_INVALID_ARG;
         }
         pins.push_back(std::move(entry));

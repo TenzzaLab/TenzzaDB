@@ -1163,6 +1163,7 @@ bool ExprLoweringBuilder::LowerFunction(const BoundFunctionExpression &fn, uint8
 
         TqexExprOp op = TQEX_EOP_ADD;
         bool matched = false, checked = false;
+        int64_t dec_div_shift = 0LL;
         if (fn.return_type.id() == LogicalTypeId::DECIMAL) {
             const bool i128 = (dec_w > 18u);
             if (lname == "+") {
@@ -1171,6 +1172,17 @@ bool ExprLoweringBuilder::LowerFunction(const BoundFunctionExpression &fn, uint8
                 op = i128 ? TQEX_EOP_DECIMAL128_SUB : TQEX_EOP_DECIMAL_SUBTRACT; matched = checked = true;
             } else if (lname == "*") {
                 op = i128 ? TQEX_EOP_DECIMAL128_MUL : TQEX_EOP_DECIMAL_MULTIPLY; matched = checked = true;
+            } else if (lname == "/" && fn.children[0] && fn.children[1]) {
+                op = i128 ? TQEX_EOP_DECIMAL128_DIV : TQEX_EOP_DECIMAL_DIV;
+                matched = checked = true;
+                const uint8_t ls = (fn.children[0]->return_type.id() == LogicalTypeId::DECIMAL)
+                                       ? DecimalType::GetScale(fn.children[0]->return_type)
+                                       : 0u;
+                const uint8_t rs = (fn.children[1]->return_type.id() == LogicalTypeId::DECIMAL)
+                                       ? DecimalType::GetScale(fn.children[1]->return_type)
+                                       : 0u;
+                dec_div_shift = static_cast<int64_t>(dec_s) + static_cast<int64_t>(rs) -
+                                static_cast<int64_t>(ls);
             }
         } else if (lname == "+") {
             op = TQEX_EOP_ADD; matched = true; checked = IsAnyIntOrDecExt(fn.return_type);
@@ -1193,7 +1205,8 @@ bool ExprLoweringBuilder::LowerFunction(const BoundFunctionExpression &fn, uint8
             const uint8_t fl = checked ? static_cast<uint8_t>(TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW) : 0u;
             if (checked) out.has_checked_overflow = true;
             return EmitInstr(
-                MakeExprInstr(op, dst_dt, lreg, rreg, 0u, fl, dec_w, 0LL, dec_s), out_reg);
+                MakeExprInstr(op, dst_dt, lreg, rreg, 0u, fl, dec_w, dec_div_shift, dec_s),
+                out_reg);
         }
     }
     return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),

@@ -87,6 +87,7 @@ int32_t MaterializeColToFlat(const TqexTcrColumnView &src, uint64_t rows, OwnedT
     pool.pins.push_back(entry);
 
     if (src.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF) {
+        TQEX_HJ_CHK(src.indexed_row_ids != nullptr, TQEX_JOIN_ERR_UNSUPPORTED);
         const size_t expected_w = FixedWidth(src.dtype);
         TQEX_HJ_CHK(expected_w == 0u || expected_w > 8u, TQEX_JOIN_ERR_UNSUPPORTED);
         auto ff = tqex_gpu_store_internal::ResolveFixedColView(ck, entry, nullptr);
@@ -133,7 +134,7 @@ int32_t MaterializeColToFlat(const TqexTcrColumnView &src, uint64_t rows, OwnedT
         return TQEX_JOIN_OK;
     }
     TQEX_HJ_CHK(src.dtype != TQEX_TCR_VARCHAR, TQEX_JOIN_ERR_INVALID_ARG);
-    const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get());
+    const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get(), &src);
     TQEX_HJ_CHK(flex.kind == 0, TQEX_JOIN_ERR_UNSUPPORTED);
     if (rows == 0ULL) {
         out = {}; out.dtype = TQEX_TCR_VARCHAR; out.storage_kind = TQEX_TCR_STORAGE_FLAT;
@@ -190,6 +191,7 @@ int32_t BuildJoinKeyColumnDev(const TqexTcrColumnView &col, uint64_t rows, uint8
 
     if (col.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF &&
         col.dtype != TQEX_TCR_VARCHAR && col.dtype != TQEX_TCR_I128) {
+        TQEX_HJ_CHK(col.indexed_row_ids != nullptr, TQEX_JOIN_ERR_UNSUPPORTED);
         const size_t expected_w = FixedWidth(col.dtype);
         TQEX_HJ_CHK(expected_w == 0u || expected_w > 8u, TQEX_JOIN_ERR_UNSUPPORTED);
         auto ff = tqex_gpu_store_internal::ResolveFixedColView(ck, entry, nullptr);
@@ -212,11 +214,11 @@ int32_t BuildJoinKeyColumnDev(const TqexTcrColumnView &col, uint64_t rows, uint8
     if (col.storage_kind == TQEX_TCR_STORAGE_VARCHAR_DICT_REF && col.dtype == TQEX_TCR_VARCHAR &&
         entry->layout == tqex_gpu_store::COL_VARCHAR_DICT && entry->vdict) {
         const auto &vd = *entry->vdict;
-        TQEX_HJ_CHK(vd.total_rows != rows, TQEX_JOIN_ERR_INVALID_ARG);
-        if (rows > 0ULL && vd.null_rows > 0ULL) {
+        TQEX_HJ_CHK(col.indexed_row_ids == nullptr && vd.total_rows != rows, TQEX_JOIN_ERR_INVALID_ARG);
+        if (col.indexed_row_ids != nullptr || (rows > 0ULL && vd.null_rows > 0ULL)) {
             out.str.encoding_kind = 4u;
-            out.str.flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get());
-            out.has_nulls = 1u;
+            out.str.flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get(), &col);
+            out.has_nulls = (vd.null_rows > 0ULL || col.indexed_allow_null_sentinel != 0u) ? 1u : 0u;
         } else {
             out.str = {vd.d_dict_bytes, vd.d_dict_off, vd.d_dict_len, vd.d_row_codes, nullptr, nullptr, 1u, {}};
         }
@@ -226,12 +228,12 @@ int32_t BuildJoinKeyColumnDev(const TqexTcrColumnView &col, uint64_t rows, uint8
     if (col.storage_kind == TQEX_TCR_STORAGE_VARCHAR_NATIVE_REF && col.dtype == TQEX_TCR_VARCHAR &&
         entry->layout == tqex_gpu_store::COL_VARCHAR_NATIVE_COMP && entry->vnative) {
         const auto &vn = *entry->vnative;
-        TQEX_HJ_CHK(vn.total_rows != rows, TQEX_JOIN_ERR_INVALID_ARG);
+        TQEX_HJ_CHK(col.indexed_row_ids == nullptr && vn.total_rows != rows, TQEX_JOIN_ERR_INVALID_ARG);
         if (rows == 0ULL) {
             out.str.encoding_kind = 0u;
             return TQEX_JOIN_OK;
         }
-        if (vn.num_segs == 1u) {
+        if (col.indexed_row_ids == nullptr && vn.num_segs == 1u) {
             const auto &seg = vn.h_segs[0];
             if (seg.encoding == tqex_gpu_store::TQEX_VNATIVE_SEG_FSST && seg.has_symtable &&
                 seg.valid_kind != tqex_gpu_store::TQEX_VALID_ALL_NULL) {
@@ -245,9 +247,9 @@ int32_t BuildJoinKeyColumnDev(const TqexTcrColumnView &col, uint64_t rows, uint8
                 return TQEX_JOIN_OK;
             }
         }
-        const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get());
+        const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get(), &col);
         if (flex.kind != 0) {
-            bool any_null = (vn.has_null != 0u || vn.null_rows > 0ULL);
+            bool any_null = (vn.has_null != 0u || vn.null_rows > 0ULL || col.indexed_allow_null_sentinel != 0u);
             for (uint32_t s = 0u; !any_null && s < vn.num_segs; ++s) {
                 if (vn.h_segs[s].valid_kind != tqex_gpu_store::TQEX_VALID_ALL_VALID) any_null = true;
             }
@@ -566,6 +568,7 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
     __shared__ JoinHashSlot16 s_slots[kSmem ? kJ1SmemSlots : 1u];
     __shared__ uint32_t s_scan[(!kZeroMat && !kBitmaskOut) ? kBlockThreads : 1u];
     __shared__ uint8_t s_pass[kBitmaskOut ? kBlockThreads : 1u];
+    __shared__ uint8_t s_packed[kBitmaskOut ? 32u : 1u];
     __shared__ uint64_t s_pruned[kBlockThreads];
     __shared__ uint64_t s_base;
     __shared__ alignas(16) uint8_t s_zm_raw[kZeroMat ? (kSmem ? kZeroMatSmemCacheBytesJ1 : kZeroMatSmemCacheBytesJ2) : 16u];
@@ -583,6 +586,7 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
     const uint64_t *eff_fmask = kZeroMat ? pm.agg.global_fmask : pm.probe_fmask;
     const uint64_t alim = ((pm.probe_rows + kBlockThreads - 1ULL) / kBlockThreads) * kBlockThreads;
     uint64_t my_out_cnt = 0ULL;
+    uint64_t my_pruned_cnt = 0ULL;
     for (uint64_t bb = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; bb < alim;
          bb += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
         const uint64_t idx = bb + threadIdx.x;
@@ -590,7 +594,7 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
         const uint64_t prow = act ? (pm.prow_map ? static_cast<uint64_t>(pm.prow_map[idx]) : idx) : 0ULL;
         const bool row_alive = act && (eff_fmask == nullptr || RowIsValid(eff_fmask, prow));
         uint32_t emit = 0u, head = kEmptyRowId, snext = kNoNextDup;
-        int32_t first_b = -1; uint64_t ph = 0ULL, my_p = 0ULL;
+        int32_t first_b = -1; uint64_t ph = 0ULL;
         bool keep = false;
 
         if (row_alive) {
@@ -600,7 +604,7 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
                 ph = HashMultiKeyRow(pm.pkeys, pm.nk, pm.ndf_mask, prow, nr);
                 if (nr) skip = true;
             }
-            if (!skip && !BloomPass(pm.bloom, pm.pkeys, pm.nk, prow, ph)) { skip = true; my_p = 1ULL; }
+            if (!skip && !BloomPass(pm.bloom, pm.pkeys, pm.nk, prow, ph)) { skip = true; ++my_pruned_cnt; }
             if (!skip) {
                 if constexpr (kDedup) {
                     for (uint64_t pos = ph & pm.cap_mask;; pos = (pos + 1ULL) & pm.cap_mask) {
@@ -672,20 +676,27 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
                                                                                             : ((mcnt <= 1u) ? 1u : 0u);
             }
         }
-        if (pm.bloom.enabled && pm.bloom_pruned) {
-            const uint64_t bp = BlockReduceSum256U64(my_p, s_pruned);
-            if (threadIdx.x == 0u && bp > 0ULL) atomicAdd(pm.bloom_pruned, bp);
-        }
         if constexpr (kBitmaskOut) {
             s_pass[threadIdx.x] = keep ? 1u : 0u;
+            __syncthreads();
+            if (threadIdx.x < 32u) {
+                const uint32_t base_t = threadIdx.x << 3u;
+                uint32_t b = 0u;
+                #pragma unroll
+                for (uint32_t k = 0u; k < 8u; ++k) {
+                    b |= static_cast<uint32_t>(s_pass[base_t + k]) << k;
+                }
+                s_packed[threadIdx.x] = static_cast<uint8_t>(b);
+            }
             __syncthreads();
             if (threadIdx.x < 4u) {
                 const uint64_t w_idx = (bb >> 6u) + static_cast<uint64_t>(threadIdx.x);
                 if (w_idx < BitWords(pm.probe_rows)) {
+                    const uint32_t base_b = threadIdx.x << 3u;
                     uint64_t word = 0ULL;
-                    const uint32_t base_t = threadIdx.x << 6u;
-                    for (uint32_t bit = 0u; bit < 64u; ++bit) {
-                        if (s_pass[base_t + bit]) word |= (1ULL << bit);
+                    #pragma unroll
+                    for (uint32_t k = 0u; k < 8u; ++k) {
+                        word |= static_cast<uint64_t>(s_packed[base_b + k]) << (k << 3u);
                     }
                     pm.bitmask_out[w_idx] = word;
                     my_out_cnt += static_cast<uint64_t>(__popcll(static_cast<U64>(word)));
@@ -724,6 +735,10 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
     if constexpr (kZeroMat || kBitmaskOut) {
         const uint64_t bm = BlockReduceSum256U64(my_out_cnt, s_pruned);
         if (threadIdx.x == 0u && bm > 0ULL) atomicAdd(pm.write_pos, static_cast<U64>(bm));
+    }
+    if (pm.bloom.enabled && pm.bloom_pruned) {
+        const uint64_t bp = BlockReduceSum256U64(my_pruned_cnt, s_pruned);
+        if (threadIdx.x == 0u && bp > 0ULL) atomicAdd(pm.bloom_pruned, static_cast<U64>(bp));
     }
 }
 
@@ -887,9 +902,10 @@ __global__ void ChainedStarProbeKernel(const ChainedStageDev *stages, uint32_t n
     }
     const uint64_t alim = ((probe_rows + kBlockThreads - 1ULL) / kBlockThreads) * kBlockThreads;
     uint64_t my_zm_matches = 0ULL;
+    uint64_t my_pruned_cnt = 0ULL;
     for (uint64_t bb = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; bb < alim;
          bb += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
-        const uint64_t prow = bb + threadIdx.x; uint64_t mp = 0ULL;
+        const uint64_t prow = bb + threadIdx.x;
         bool row_active = (prow < probe_rows);
         if constexpr (kZeroMat) {
             if (row_active && agg.global_fmask != nullptr && !RowIsValid(agg.global_fmask, prow)) {
@@ -920,7 +936,7 @@ __global__ void ChainedStarProbeKernel(const ChainedStageDev *stages, uint32_t n
                     const uint64_t h = HashChainedStage(st, rids, nr);
                     if (!nr && st.build_rows > 0ULL) {
                         const int32_t pr0 = rids[st.ptbl_idx[0]];
-                        if (st.bloom.enabled && pr0 >= 0 && !BloomPass(st.bloom, st.pkeys, st.nk, static_cast<uint64_t>(pr0), h)) ++mp;
+                        if (st.bloom.enabled && pr0 >= 0 && !BloomPass(st.bloom, st.pkeys, st.nk, static_cast<uint64_t>(pr0), h)) ++my_pruned_cnt;
                         else hd[s] = LookupOpenAddr(st.slots, st.cap_mask, h, sn[s]);
                     }
                     cu[s] = hd[s];
@@ -950,15 +966,15 @@ __global__ void ChainedStarProbeKernel(const ChainedStageDev *stages, uint32_t n
                 rids[s] = -1; ent[s] = 0u; --s;
             }
         }
-        if (bpruned) {
-            const uint64_t bp = BlockReduceSum256U64(mp, s_p);
-            if (threadIdx.x == 0u && bp > 0ULL) atomicAdd(bpruned, bp);
-        }
     }
     if constexpr (kZeroMat) {
         zm_pre.Flush(agg);
         const uint64_t bm = BlockReduceSum256U64(my_zm_matches, s_p);
         if (threadIdx.x == 0u && bm > 0ULL) atomicAdd(wp, static_cast<U64>(bm));
+    }
+    if (bpruned) {
+        const uint64_t bp = BlockReduceSum256U64(my_pruned_cnt, s_p);
+        if (threadIdx.x == 0u && bp > 0ULL) atomicAdd(bpruned, static_cast<U64>(bp));
     }
 }
 
@@ -1144,11 +1160,10 @@ inline int32_t SelectCoreVariant(const TqexJoinPlanDesc *p, uint64_t brows, bool
     if (limits.block_threads && limits.block_threads < kBlockThreads) return TQEX_JOIN_ERR_UNSUPPORTED;
     const size_t shared = AlignUp(
         kJ1SmemSlots * sizeof(JoinHashSlot16) +
-        kBlockThreads * (sizeof(uint32_t) + sizeof(uint64_t)) + sizeof(uint64_t) +
+        kBlockThreads * (sizeof(uint32_t) + sizeof(uint64_t)) + sizeof(uint64_t) + 64u +
         (p->enable_zero_mat_agg_sink ? kZeroMatSmemCacheBytesJ1 : 16u),
         alignof(JoinHashSlot16));
     const bool broadcast = brows <= kJ1MaxBuildRows && shared <= limits.shared_per_block;
-    const bool auto_broadcast = broadcast && (!dedup_build || brows <= kJ1OpenAddrMaxRows);
     switch (p->variant_hint) {
     case TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST:
         return broadcast ? TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST : TQEX_JOIN_VARIANT_J2_CHAINED_PROBE;
@@ -1157,12 +1172,12 @@ inline int32_t SelectCoreVariant(const TqexJoinPlanDesc *p, uint64_t brows, bool
     case TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED:
         return TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED;
     case TQEX_JOIN_VARIANT_AUTO: {
-        if (auto_broadcast) return TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST;
+        if (broadcast) return TQEX_JOIN_VARIANT_J1_SMEM_BROADCAST;
         const uint64_t est = NextPow2(brows * 2ULL) * sizeof(JoinHashSlot16) +
                              (dedup_build ? 0ULL : brows * 4ULL);
-        const uint64_t l2_j2_cap = std::max<uint64_t>(prof.L2PartitionTargetBytes(), 2ULL << 20);
+        const uint64_t l2_j2_cap = std::max<uint64_t>(prof.l2_cache_bytes * 2ULL, 4ULL << 20);
         const bool exceeds_budget = (p->vram_budget_bytes > 0ULL && est * 2ULL > p->vram_budget_bytes);
-        const bool exceeds_l2 = (est > l2_j2_cap && brows >= 262144ULL);
+        const bool exceeds_l2 = (est > l2_j2_cap && brows >= 2000000ULL);
         return (exceeds_budget || exceeds_l2) ? TQEX_JOIN_VARIANT_J3_RADIX_PARTITIONED
                                               : TQEX_JOIN_VARIANT_J2_CHAINED_PROBE;
     }
@@ -1424,7 +1439,9 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TqexJoinPlanDesc *plan, uint64_
             FinalizeHTSlotsKernel<<<GridFor(ht_cap), kBlockThreads, 0, st>>>(d_sl, ht_cap, d_dn, d_dh, d_u32 + 1u);
         }
         pm.slots = d_sl; pm.cap_mask = ht_cap - 1ULL; pm.dup_next = d_dn; pm.dir_hashes = d_dh;
-        const uint32_t pg = GridFor(prows);
+        const auto &core_prof = tqex_hw::GetGpuDeviceProfile(dev);
+        const uint32_t persist_grid = std::max<uint32_t>(1u, core_prof.multiprocessor_count * 4u);
+        const uint32_t pg = za.enabled ? std::min<uint32_t>(GridFor(prows), persist_grid) : GridFor(prows);
         if (reduction.stripes) {
             const int32_t rc = RunProbeReduction(pm, reduction, use_smem, ba, st);
             if (rc != TQEX_JOIN_OK) return rc;
@@ -1712,7 +1729,11 @@ int32_t tqex_hash_join_v2_chained_probe_v1(const TqexTcrTableDesc *build_tables,
     }
     TQEX_HJ_CHK(!H2DAsync(d_st, hst.data(), num_build_tables, st), TQEX_JOIN_ERR_KERNEL_LAUNCH);
     if (probe_table->row_count > 0ULL) {
-        const uint32_t pg = GridFor(probe_table->row_count);
+        const auto &chain_prof = tqex_hw::GetGpuDeviceProfile(device_id);
+        const uint32_t persist_grid = std::max<uint32_t>(1u, chain_prof.multiprocessor_count * 4u);
+        const uint32_t pg = za.enabled
+                                ? std::min<uint32_t>(GridFor(probe_table->row_count), persist_grid)
+                                : GridFor(probe_table->row_count);
         if (za.enabled) {
             ChainedStarProbeKernel<true><<<pg, kBlockThreads, 0, st>>>(
                 d_st, num_build_tables, probe_table->row_count, d_cols, max_cap, nullptr, nullptr, d_u64, d_u64 + 1u, d_u32 + 2u, d_u32 + 3u, agg);

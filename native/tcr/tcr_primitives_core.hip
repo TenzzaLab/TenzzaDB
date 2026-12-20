@@ -392,6 +392,29 @@ __global__ void FillSpansU32Kernel(const TcrRowSpanU32 *__restrict__ spans, uint
     }
 }
 
+__launch_bounds__(256)
+__global__ void ComposeRowIdsKernel(const int32_t *__restrict__ base_ids, uint64_t base_n,
+                                    const int32_t *__restrict__ gather_ids, uint64_t out_n,
+                                    uint8_t allow_null_sentinel, int32_t *__restrict__ out_ids,
+                                    uint32_t *__restrict__ d_oob) {
+    uint32_t local_oob = 0u;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         row < out_n; row += stride) {
+        const int32_t g = gather_ids[row];
+        if (allow_null_sentinel != 0u && g < 0) {
+            out_ids[row] = -1;
+        } else if (g >= 0 && static_cast<uint64_t>(g) < base_n) {
+            out_ids[row] =
+                (base_ids != nullptr) ? base_ids[static_cast<uint64_t>(g)] : g;
+        } else {
+            out_ids[row] = -1;
+            local_oob = 1u;
+        }
+    }
+    if (local_oob != 0u) atomicOr(d_oob, 1u);
+}
+
 __global__ void FillValidRangeBitmaskKernel(uint64_t *valid_bits, uint64_t total_rows,
                                             uint64_t valid_begin, uint64_t valid_end) {
     const uint64_t num_words = (total_rows + 63ULL) >> 6u;
@@ -3269,5 +3292,41 @@ extern "C" TQEX_TCR_INTERNAL_EXPORT int32_t tqex_tcr_fill_spans_u32_v1(
     if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
         return TQEX_TCR_ERR_KERNEL_LAUNCH;
     }
+    return TQEX_TCR_OK;
+}
+
+extern "C" TQEX_TCR_INTERNAL_EXPORT int32_t tqex_tcr_compose_row_ids_v1(
+    const int32_t *base_ids, uint64_t base_n, const int32_t *gather_ids, uint64_t out_n,
+    uint8_t allow_null_sentinel, int32_t *out_ids, int32_t device_id) {
+    using namespace tqex_tcr_core;
+    const int32_t dev_rc = ValidateDevice(device_id);
+    if (dev_rc != TQEX_TCR_OK) return dev_rc;
+    if (out_n == 0ULL) return TQEX_TCR_OK;
+    if (!gather_ids || !out_ids) return TQEX_TCR_ERR_INVALID_ARG;
+
+    DefaultStreamFence fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST,
+                                                   kScratchAlign, device_id);
+    if (!sc || !sc.Ensure(kScratchAlign, 64u, device_id)) return TQEX_TCR_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream, device_id)) return TQEX_TCR_ERR_KERNEL_LAUNCH;
+
+    auto *d_oob = reinterpret_cast<uint32_t *>(sc.d_base());
+    auto *h_oob = reinterpret_cast<uint32_t *>(sc.h_meta());
+    *h_oob = 0u;
+    if (HipFail(hipMemsetAsync(d_oob, 0, sizeof(uint32_t), stream))) {
+        (void)hipStreamSynchronize(stream);
+        return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    }
+    ComposeRowIdsKernel<<<GridBlocksFor(out_n), kBlockThreads, 0, stream>>>(
+        base_ids, base_n, gather_ids, out_n, allow_null_sentinel, out_ids, d_oob);
+    if (HipFail(hipGetLastError()) ||
+        HipFail(hipMemcpyAsync(h_oob, d_oob, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                               stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        (void)hipStreamSynchronize(stream);
+        return TQEX_TCR_ERR_KERNEL_LAUNCH;
+    }
+    if (*h_oob != 0u) return TQEX_TCR_ERR_EMPTY_OR_BOUNDS;
     return TQEX_TCR_OK;
 }

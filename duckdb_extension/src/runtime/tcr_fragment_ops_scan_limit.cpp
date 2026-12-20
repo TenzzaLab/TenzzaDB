@@ -702,6 +702,73 @@ bool IsWarmResidentOrNonTzdbScan(TcrExecRuntimeState &state, const TcrExecNode &
 
 // Evaluates a FILTER node beneath Top-N into a lazy 1-bit/row `filter_bitmask` table without
 // eagerly compacting wide payload columns (e.g. compressed VARCHAR store-refs).
+bool TryCountBitmaskSetBitsScanLimitOnGpu(TcrExecRuntimeState &state,
+                                          const TcrDeviceBuffer &bitmask, uint64_t row_count,
+                                          uint64_t &count_out) {
+    count_out = 0ULL;
+    if (row_count == 0ULL || bitmask.Empty()) {
+        return true;
+    }
+    if (row_count >= static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
+        return false;
+    }
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasGroupedAggV2()) {
+        return false;
+    }
+
+    TqexTcrColumnView in_view;
+    std::memset(&in_view, 0, sizeof(in_view));
+    in_view.data = bitmask.Data();
+    in_view.valid_bits = bitmask.As<uint64_t>();
+    in_view.row_count = row_count;
+    in_view.dtype = TQEX_TCR_U8;
+    in_view.storage_kind = TQEX_TCR_STORAGE_FLAT;
+    in_view.has_nulls = 1u;
+
+    TqexTcrTableDesc in_desc;
+    std::memset(&in_desc, 0, sizeof(in_desc));
+    in_desc.num_cols = 1u;
+    in_desc.row_count = row_count;
+    in_desc.cols = &in_view;
+
+    TqexGroupAggSpec agg_spec;
+    std::memset(&agg_spec, 0, sizeof(agg_spec));
+    agg_spec.agg_op = TQEX_GAGG_OP_COUNT;
+    agg_spec.value_col_idx = 0u;
+    agg_spec.distinct_tier_hint = TQEX_GAGG_DISTINCT_AUTO;
+
+    TqexGroupAggPlanDesc plan;
+    std::memset(&plan, 0, sizeof(plan));
+    plan.variant_hint = TQEX_GAGG_VARIANT_A0_TREE_RLE;
+    plan.num_keys = 0u;
+    plan.num_aggs = 1u;
+    plan.order_by_agg_idx = std::numeric_limits<uint32_t>::max();
+    plan.aggs = &agg_spec;
+
+    TcrDeviceColumn out_cnt =
+        AllocateDeviceColumn(LogicalType::BIGINT, TQEX_TCR_I64, 1ULL, 0ULL, true, state.device_id);
+    TqexTcrColumnView out_view = out_cnt.MakeMutableView();
+    TcrDeviceBuffer d_rep(sizeof(uint32_t), state.device_id);
+
+    TqexGroupAggResultDesc res_desc;
+    std::memset(&res_desc, 0, sizeof(res_desc));
+    res_desc.capacity_groups = 1ULL;
+    res_desc.d_rep_row_ids_out = d_rep.As<uint32_t>();
+    res_desc.out_agg_cols = &out_view;
+
+    const int32_t rc = api.grouped_agg_v2_eval(&in_desc, &plan, &res_desc, state.device_id);
+    if (rc != TQEX_GAGG_OK || res_desc.out_num_groups != 1ULL) {
+        return false;
+    }
+    state.RecordKernelLaunch(1ULL);
+
+    int64_t cnt_val = 0LL;
+    out_cnt.data.CopyToHost(&cnt_val, sizeof(int64_t));
+    count_out = (cnt_val > 0LL) ? static_cast<uint64_t>(cnt_val) : 0ULL;
+    return true;
+}
+
 bool TryExecuteLazyFilterForTopN(TcrExecRuntimeState &state, const TcrExecNode &flt_node,
                                  TcrDeviceTable &out_table) {
     if (flt_node.kind != TcrExecNodeKind::FILTER || flt_node.children.size() != 1u ||
@@ -784,10 +851,14 @@ bool TryExecuteLazyFilterForTopN(TcrExecRuntimeState &state, const TcrExecNode &
             out_table.columns.push_back(std::move(scan_tbl.columns[flt_node.projection_map[i]]));
         }
     }
+    uint64_t surv_cnt = 0ULL;
+    const bool counted =
+        (out_table.row_count >= 65536ULL) &&
+        TryCountBitmaskSetBitsScanLimitOnGpu(state, fbits, out_table.row_count, surv_cnt);
     out_table.has_filter_bitmask = true;
     out_table.filter_bitmask = std::move(fbits);
-    out_table.has_filter_surviving_count = false;
-    out_table.filter_surviving_count = 0ULL;
+    out_table.has_filter_surviving_count = counted;
+    out_table.filter_surviving_count = counted ? surv_cnt : 0ULL;
     out_table.filter_surviving_row_ids.Reset();
     return true;
 }
@@ -1025,31 +1096,118 @@ bool ExecuteFusedExprSortCore(TcrExecRuntimeState &state, const TcrExecNode &nod
         return false;
     }
 
-    // Build compact zero-copy GPU table view containing ONLY referenced key/expr input columns.
+    // When a lazy filter bitmask is highly selective (< 12.5% surviving), compact ONLY the
+    // surviving row IDs and referenced key/expr-input columns so Top-K never starves sampling or
+    // rescans millions of filtered-out rows.
+    bool used_compacted_filter = false;
+    TcrDeviceBuffer d_surv_ids;
+    uint64_t eff_rows = base_table.row_count;
+    const uint64_t *d_filter =
+        base_table.has_filter_bitmask ? base_table.filter_bitmask.As<uint64_t>() : nullptr;
+
+    if (base_table.has_filter_bitmask && base_table.row_count > 0ULL) {
+        bool has_surv_cnt = base_table.has_filter_surviving_count;
+        uint64_t surv_cnt = base_table.filter_surviving_count;
+        if (!has_surv_cnt && base_table.row_count >= 65536ULL) {
+            has_surv_cnt = TryCountBitmaskSetBitsScanLimitOnGpu(
+                state, base_table.filter_bitmask, base_table.row_count, surv_cnt);
+        }
+        if (has_surv_cnt && surv_cnt == 0ULL) {
+            record_sort_variant();
+            out_table =
+                MakeEmptyScanLimitTable(node.output_types, node.output_bindings, state.device_id);
+            return true;
+        }
+        if (has_surv_cnt && surv_cnt * 8ULL < base_table.row_count) {
+            uint64_t actual_surv = 0ULL;
+            const bool reuse_cached_ids =
+                base_table.device_id == state.device_id &&
+                !base_table.filter_surviving_row_ids.Empty() &&
+                surv_cnt <= base_table.row_count &&
+                surv_cnt * sizeof(uint32_t) <= base_table.filter_surviving_row_ids.SizeBytes();
+            if (reuse_cached_ids) {
+                d_surv_ids = base_table.filter_surviving_row_ids.Share();
+                actual_surv = surv_cnt;
+            } else {
+                d_surv_ids.Allocate(std::max<uint64_t>(1ULL, surv_cnt) * sizeof(uint32_t),
+                                    state.device_id);
+                const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
+                CheckTcrStatus(
+                    papi.select_nonzero(nullptr, base_table.filter_bitmask.As<uint64_t>(),
+                                        base_table.row_count, d_surv_ids.As<uint32_t>(),
+                                        &actual_surv, state.device_id),
+                    "ExecuteFusedExprSortCore:compact_selective_filter");
+                state.RecordKernelLaunch(1ULL);
+            }
+            if (actual_surv == 0ULL) {
+                record_sort_variant();
+                out_table = MakeEmptyScanLimitTable(node.output_types, node.output_bindings,
+                                                    state.device_id);
+                return true;
+            }
+            eff_rows = actual_surv;
+            d_filter = nullptr;
+            used_compacted_filter = true;
+        }
+    }
+
+    // Build compact GPU table view containing ONLY referenced key/expr input columns.
     TcrDeviceTable compact_table;
-    compact_table.row_count = base_table.row_count;
+    compact_table.row_count = eff_rows;
     compact_table.device_id = state.device_id;
     compact_table.columns.reserve(compact_base_slots.size());
     for (size_t i = 0u; i < compact_base_slots.size(); ++i) {
-        compact_table.columns.push_back(ShareTcrColumn(base_table.columns[compact_base_slots[i]]));
+        if (used_compacted_filter) {
+            compact_table.columns.push_back(
+                GatherTcrColumn(base_table.columns[compact_base_slots[i]],
+                                d_surv_ids.As<int32_t>(), eff_rows, false, state.device_id));
+        } else {
+            compact_table.columns.push_back(
+                ShareTcrColumn(base_table.columns[compact_base_slots[i]]));
+        }
     }
 
-    // Sync `num_inputs` on every lowered program to `compact_table.columns.size()`.
+    // Sync `num_inputs` on every lowered program to `compact_table.columns.size()`, and track
+    // which compact columns feed inline E3 expressions (which require non-indexed inputs).
+    std::vector<uint8_t> compact_used_by_expr(compact_table.columns.size(), 0u);
     std::vector<const TqexExprProgramDesc *> prog_ptrs(order_exprs.size(), nullptr);
     for (size_t k = 0u; k < order_exprs.size(); ++k) {
         if (is_expr_key[k] != 0u) {
             lowered_progs[k].program.num_inputs =
                 static_cast<uint8_t>(compact_table.columns.size());
             prog_ptrs[k] = &lowered_progs[k].program;
+            for (uint16_t pc = 0u; pc < lowered_progs[k].program.num_instructions; ++pc) {
+                const TqexExprInstr &ins = lowered_progs[k].program.instructions[pc];
+                if (ins.opcode == TQEX_EOP_COLUMN &&
+                    ins.src0_reg < compact_used_by_expr.size()) {
+                    compact_used_by_expr[ins.src0_reg] = 1u;
+                }
+            }
+        }
+    }
+
+    for (size_t c = 0u; c < compact_table.columns.size(); ++c) {
+        TcrDeviceColumn &col = compact_table.columns[c];
+        if (col.IsIndexedStoreRef() &&
+            (compact_used_by_expr[c] != 0u || !col.CanUseIndexedFlexStr())) {
+            EnsureFlatOnGpu(col, state.device_id);
         }
     }
 
     std::vector<TqexTcrColumnView> compact_views;
-    const TqexTcrTableDesc compact_desc = compact_table.BuildTableDesc(compact_views);
+    compact_views.reserve(compact_table.columns.size());
+    for (size_t c = 0u; c < compact_table.columns.size(); ++c) {
+        compact_views.push_back(compact_table.columns[c].MakeViewAllowIndexed());
+    }
+    TqexTcrTableDesc compact_desc;
+    std::memset(&compact_desc, 0, sizeof(compact_desc));
+    compact_desc.num_cols = static_cast<uint32_t>(compact_views.size());
+    compact_desc.row_count = compact_table.row_count;
+    compact_desc.cols = compact_views.empty() ? nullptr : &compact_views[0];
 
     const uint64_t out_cap =
-        use_topn_mode ? std::min<uint64_t>(limit_k, base_table.row_count - offset_m)
-                      : base_table.row_count;
+        use_topn_mode ? ((offset_m >= eff_rows) ? 0ULL : std::min<uint64_t>(limit_k, eff_rows - offset_m))
+                      : eff_rows;
 
     TqexSortPlanDesc plan;
     std::memset(&plan, 0, sizeof(plan));
@@ -1063,8 +1221,6 @@ bool ExecuteFusedExprSortCore(TcrExecRuntimeState &state, const TcrExecNode &nod
     TcrDeviceBuffer d_out_ids(std::max<uint64_t>(1ULL, out_cap) * sizeof(uint32_t),
                               state.device_id);
     uint64_t out_count = 0ULL;
-    const uint64_t *d_filter =
-        base_table.has_filter_bitmask ? base_table.filter_bitmask.As<uint64_t>() : nullptr;
 
     const int32_t rc = TryDispatchSortV2MultiKeyExprFiltered(
         compact_desc, plan, &prog_ptrs[0], d_filter, d_out_ids.As<uint32_t>(), &out_count,
@@ -1083,6 +1239,20 @@ bool ExecuteFusedExprSortCore(TcrExecRuntimeState &state, const TcrExecNode &nod
         out_table =
             MakeEmptyScanLimitTable(node.output_types, node.output_bindings, state.device_id);
         return true;
+    }
+
+    if (used_compacted_filter) {
+        TcrDeviceColumn surv_id_col;
+        surv_id_col.logical_type = LogicalType::UINTEGER;
+        surv_id_col.dtype = TQEX_TCR_U32;
+        surv_id_col.row_count = eff_rows;
+        surv_id_col.has_nulls = false;
+        surv_id_col.device_id = state.device_id;
+        surv_id_col.data = d_surv_ids.Share();
+        TcrDeviceColumn mapped_ids = GatherTcrColumn(
+            surv_id_col, d_out_ids.As<int32_t>(), out_count, false, state.device_id);
+        state.RecordKernelLaunch(1ULL);
+        d_out_ids = std::move(mapped_ids.data);
     }
 
     if (peeled_proj_or_null != nullptr) {

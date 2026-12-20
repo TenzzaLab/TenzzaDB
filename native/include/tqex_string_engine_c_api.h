@@ -412,6 +412,18 @@ int32_t tqex_string_cast_typed_to_varchar_v1(const TqexTcrColumnView *src_col,
  * slice_row_count == 0, evaluates all src_col->row_count rows.
  * Allocates dst_out buffers on device (caller releases via tqex_string_free_buffer_v1).
  * Strictly fails closed with TQEX_STRING_ERR_UNSUPPORTED_OP on unsupported regex/options/rewrite. */
+#define TQEX_RXREP_OUT_MODE_MAGIC 0x52584C454E315631ULL
+
+typedef enum TqexRegexpReplaceOutMode {
+    TQEX_RXREP_OUT_VARCHAR = 0,       /* Default: FLAT VARCHAR */
+    TQEX_RXREP_OUT_LENGTH_UTF8 = 1,   /* 1-pass I64 UTF-8 codepoint LENGTH(REGEXP_REPLACE) */
+    TQEX_RXREP_OUT_LENGTH_BYTES = 2   /* 1-pass I64 byte STRLEN(REGEXP_REPLACE) */
+} TqexRegexpReplaceOutMode;
+
+/* To request 1-pass I64 length-only output (ZERO InclusiveSum, ZERO flat VARCHAR buffer,
+ * ZERO Pass-2 write), caller sets dst_out->dtype = TQEX_TCR_I64,
+ * dst_out->ref_table_hash = TQEX_RXREP_OUT_MODE_MAGIC, and
+ * dst_out->ref_col_idx = TQEX_RXREP_OUT_LENGTH_UTF8 or TQEX_RXREP_OUT_LENGTH_BYTES. */
 int32_t tqex_string_regexp_replace_v1(const TqexTcrColumnView *src_col,
                                       const char *h_pattern,
                                       uint32_t pattern_len,
@@ -456,7 +468,24 @@ typedef enum TqexFusedStringChainKind {
     TQEX_STR_CHAIN_SLICE_TRIM_CHARS = 26,  /* TRIM(s[off..off+n), chars) -> VARCHAR */
     TQEX_STR_CHAIN_SLICE_SUBSTR = 27,      /* SUBSTR/LEFT/RIGHT(s[off..off+n), ...) -> VARCHAR */
     TQEX_STR_CHAIN_SLICE_REPLACE = 28,     /* REPLACE(s[off..off+n), a, b) -> VARCHAR */
-    TQEX_STR_CHAIN_SLICE_SPLIT_PART = 29   /* SPLIT_PART(s[off..off+n), delim, idx) -> VARCHAR */
+    TQEX_STR_CHAIN_SLICE_SPLIT_PART = 29,  /* SPLIT_PART(s[off..off+n), delim, idx) -> VARCHAR */
+    /* 3-deep fused I64 chains: LENGTH/STRLEN(CASE(TRIM(s))) and LENGTH/STRLEN(TRIM(CASE(s))) */
+    TQEX_STR_CHAIN_LENGTH_LOWER_TRIM_WS = 30,
+    TQEX_STR_CHAIN_LENGTH_UPPER_TRIM_WS = 31,
+    TQEX_STR_CHAIN_STRLEN_LOWER_TRIM_WS = 32,
+    TQEX_STR_CHAIN_STRLEN_UPPER_TRIM_WS = 33,
+    TQEX_STR_CHAIN_LENGTH_LOWER_TRIM_CHARS = 34,
+    TQEX_STR_CHAIN_LENGTH_UPPER_TRIM_CHARS = 35,
+    TQEX_STR_CHAIN_STRLEN_LOWER_TRIM_CHARS = 36,
+    TQEX_STR_CHAIN_STRLEN_UPPER_TRIM_CHARS = 37,
+    TQEX_STR_CHAIN_LENGTH_TRIM_WS_LOWER = 38,
+    TQEX_STR_CHAIN_LENGTH_TRIM_WS_UPPER = 39,
+    TQEX_STR_CHAIN_STRLEN_TRIM_WS_LOWER = 40,
+    TQEX_STR_CHAIN_STRLEN_TRIM_WS_UPPER = 41,
+    TQEX_STR_CHAIN_LENGTH_TRIM_CHARS_LOWER = 42,
+    TQEX_STR_CHAIN_LENGTH_TRIM_CHARS_UPPER = 43,
+    TQEX_STR_CHAIN_STRLEN_TRIM_CHARS_LOWER = 44,
+    TQEX_STR_CHAIN_STRLEN_TRIM_CHARS_UPPER = 45
 } TqexFusedStringChainKind;
 
 typedef struct TqexFusedStringChainDesc {

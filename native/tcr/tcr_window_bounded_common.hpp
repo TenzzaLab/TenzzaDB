@@ -60,6 +60,22 @@ struct WinDeviceCol {
     tqex_gpu_store_internal::FlexStrColDev flex_str;
 };
 
+// Compact 32-byte fixed-column descriptor (omits FlexStrColDev for non-VARCHAR kernels).
+struct WinFixedColLight {
+    const void *data;
+    const uint64_t *valid_bits;
+    const uint8_t *valid_u8;
+    int32_t dtype;
+    uint8_t fixed_width;
+    uint8_t valid_is_u8;
+    uint8_t _pad[2];
+};
+
+inline WinFixedColLight MakeWinFixedColLight(const WinDeviceCol &c) {
+    return WinFixedColLight{c.data, c.valid_bits, c.valid_u8, c.dtype,
+                            c.fixed_width, c.valid_is_u8, {0u, 0u}};
+}
+
 inline bool SameWindowOrder(const TqexTcrWindowSpec &a, const TqexTcrWindowSpec &b) {
     if (a.num_partition_keys != b.num_partition_keys || a.num_order_keys != b.num_order_keys)
         return false;
@@ -275,6 +291,83 @@ __host__ __device__ __forceinline__ bool WinColRowValid(const WinDeviceCol &col,
 
 __host__ __device__ __forceinline__ uint64_t EncodeWinColOrderU64(const WinDeviceCol &col,
                                                                   uint64_t row) {
+    if (col.fixed_width != 0u) {
+        if (col.dtype == TQEX_TCR_F32) {
+            return static_cast<uint64_t>(
+                tqex_tcr_prim::FloatToCanonicalOrderKey(static_cast<const float *>(col.data)[row]));
+        }
+        if (col.dtype == TQEX_TCR_F64) {
+            return tqex_tcr_prim::DoubleToCanonicalOrderKey(
+                static_cast<const double *>(col.data)[row]);
+        }
+        const int64_t sv = LoadNarrowSignedI64(col.data, col.fixed_width, row);
+        switch (col.dtype) {
+        case TQEX_TCR_I8:
+            return static_cast<uint64_t>(static_cast<uint8_t>(static_cast<int8_t>(sv)) ^ 0x80u);
+        case TQEX_TCR_I16:
+            return static_cast<uint64_t>(static_cast<uint16_t>(static_cast<int16_t>(sv)) ^ 0x8000u);
+        case TQEX_TCR_I32:
+            return static_cast<uint64_t>(
+                static_cast<uint32_t>(static_cast<int32_t>(sv)) ^ 0x80000000u);
+        case TQEX_TCR_I64:
+            return static_cast<uint64_t>(sv) ^ 0x8000000000000000ULL;
+        case TQEX_TCR_U8:
+            return static_cast<uint64_t>(sv) & 0xFFULL;
+        case TQEX_TCR_U16:
+            return static_cast<uint64_t>(sv) & 0xFFFFULL;
+        case TQEX_TCR_U32:
+            return static_cast<uint64_t>(sv) & 0xFFFFFFFFULL;
+        case TQEX_TCR_U64:
+            return static_cast<uint64_t>(sv);
+        case TQEX_TCR_BOOL:
+            return (sv != 0LL) ? 1ULL : 0ULL;
+        default:
+            return 0ULL;
+        }
+    }
+    switch (col.dtype) {
+    case TQEX_TCR_I8:
+        return static_cast<uint64_t>(
+            static_cast<uint8_t>(static_cast<const int8_t *>(col.data)[row]) ^ 0x80u);
+    case TQEX_TCR_I16:
+        return static_cast<uint64_t>(
+            static_cast<uint16_t>(static_cast<const int16_t *>(col.data)[row]) ^ 0x8000u);
+    case TQEX_TCR_I32:
+        return static_cast<uint64_t>(
+            static_cast<uint32_t>(static_cast<const int32_t *>(col.data)[row]) ^ 0x80000000u);
+    case TQEX_TCR_I64:
+        return static_cast<uint64_t>(static_cast<const int64_t *>(col.data)[row]) ^
+               0x8000000000000000ULL;
+    case TQEX_TCR_U8:
+        return static_cast<const uint8_t *>(col.data)[row];
+    case TQEX_TCR_BOOL:
+        return (static_cast<const uint8_t *>(col.data)[row] != 0u) ? 1ULL : 0ULL;
+    case TQEX_TCR_U16:
+        return static_cast<const uint16_t *>(col.data)[row];
+    case TQEX_TCR_U32:
+        return static_cast<const uint32_t *>(col.data)[row];
+    case TQEX_TCR_U64:
+        return static_cast<const uint64_t *>(col.data)[row];
+    case TQEX_TCR_F32:
+        return static_cast<uint64_t>(
+            tqex_tcr_prim::FloatToCanonicalOrderKey(static_cast<const float *>(col.data)[row]));
+    case TQEX_TCR_F64:
+        return tqex_tcr_prim::DoubleToCanonicalOrderKey(static_cast<const double *>(col.data)[row]);
+    default:
+        return 0ULL;
+    }
+}
+
+__host__ __device__ __forceinline__ bool WinFixedColRowValid(const WinFixedColLight &col,
+                                                             uint64_t row) {
+    if (col.valid_is_u8 != 0u) {
+        return (col.valid_u8 == nullptr) || (col.valid_u8[row] != 0u);
+    }
+    return tqex_tcr_prim::BitmaskRowValid(col.valid_bits, row);
+}
+
+__host__ __device__ __forceinline__ uint64_t EncodeWinFixedColOrderU64(const WinFixedColLight &col,
+                                                                       uint64_t row) {
     if (col.fixed_width != 0u) {
         if (col.dtype == TQEX_TCR_F32) {
             return static_cast<uint64_t>(

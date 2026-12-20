@@ -509,7 +509,8 @@ __device__ inline void EvalVmRow(const ProgT &prog, const MetaT &meta, const Col
         case TQEX_EOP_MOD:
         case TQEX_EOP_DECIMAL_ADD:
         case TQEX_EOP_DECIMAL_SUBTRACT:
-        case TQEX_EOP_DECIMAL_MULTIPLY: {
+        case TQEX_EOP_DECIMAL_MULTIPLY:
+        case TQEX_EOP_DECIMAL_DIV: {
             if (!get_valid(s0) || !get_valid(s1)) {
                 vm.reg[dst] = 0ULL;
                 set_valid(dst, false);
@@ -1867,6 +1868,10 @@ bool TryBuildInlineFixedBundle(const TqexExprProgramDesc *prog,
         case TQEX_EOP_DECIMAL_SUBTRACT:
         case TQEX_EOP_DECIMAL_MULTIPLY:
             reg_may_null[dst] = (reg_may_null[s0] != 0u || reg_may_null[s1] != 0u) ? 1u : 0u;
+            can_overflow = true;
+            break;
+        case TQEX_EOP_DECIMAL_DIV:
+            reg_may_null[dst] = 1u;
             can_overflow = true;
             break;
         case TQEX_EOP_NEG:
