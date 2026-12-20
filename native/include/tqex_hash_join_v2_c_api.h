@@ -83,12 +83,18 @@ typedef struct TqexJoinBloomFilterHandle {
     uint64_t num_blocks;
     uint64_t build_row_count;
     uint8_t has_i64_zonemap;
-    uint8_t _pad[7];
+    uint8_t bloom_fp_pct;            /* Empirical Bloom FP rate 0..100 (0 = low/unknown) */
+    uint8_t _pad[6];
     int64_t min_i64;
     int64_t max_i64;
     int32_t device_id;
     uint32_t _pad2;
 } TqexJoinBloomFilterHandle;
+
+/* Optional TqexJoinPlanDesc::plan_flags bits (zero-initialized by legacy callers). */
+#define TQEX_JOIN_PLAN_FLAG_BITMASK_OUT 0x01u        /* SEMI/ANTI: emit 1-bit/row mask in d_mark_valid_bits_out */
+#define TQEX_JOIN_PLAN_FLAG_PROBE_FILTER_MASK 0x02u  /* Input probe bitmask in d_mark_valid_bits_out */
+#define TQEX_JOIN_PLAN_FLAG_BUILD_DEDUP 0x04u        /* Hint: build keys may be deduplicated */
 
 typedef struct TqexJoinPlanDesc {
     int32_t join_kind;               /* TqexJoinKind */
@@ -104,9 +110,10 @@ typedef struct TqexJoinPlanDesc {
     const TqexExprProgramDesc *residual_expr_or_null;
     /* Optional build-side Blocked Bloom & ZoneMap filter pushed down to probe side. */
     const TqexJoinBloomFilterHandle *bloom_pushdown_or_null;
-    /* When non-zero (J2), streams surviving matches straight into chained_agg_plan_or_null. */
+    /* When non-zero (J1/J2/J3), streams surviving matches straight into chained_agg_plan_or_null. */
     uint8_t enable_zero_mat_agg_sink;
-    uint8_t _pad[7];
+    uint8_t plan_flags;              /* Optional TQEX_JOIN_PLAN_FLAG_* bits (0 = default) */
+    uint8_t _pad[6];
     const TqexGroupAggPlanDesc *chained_agg_plan_or_null;
 } TqexJoinPlanDesc;
 
@@ -119,7 +126,9 @@ typedef struct TqexJoinResultDesc {
     /* Row ID pairs (-1 sentinel for unmatched side in LEFT/RIGHT/FULL/SINGLE). */
     int32_t *d_probe_row_ids_out;
     int32_t *d_build_row_ids_out;
-    /* MARK join output arrays [probe_rows] (3-valued SQL logic: false / true / NULL). */
+    /* MARK join output arrays [probe_rows] (3-valued SQL logic: false / true / NULL).
+     * When plan_flags sets TQEX_JOIN_PLAN_FLAG_BITMASK_OUT or TQEX_JOIN_PLAN_FLAG_PROBE_FILTER_MASK
+     * on non-MARK joins, d_mark_valid_bits_out carries the 1-bit/row probe bitmask [BitWords(probe_rows)]. */
     uint8_t *d_mark_values_out;
     uint64_t *d_mark_valid_bits_out;
     /* Optional zero-materialization Probe->Expr->Agg sink output (when enabled in plan). */

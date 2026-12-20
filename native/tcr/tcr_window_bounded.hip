@@ -1240,6 +1240,7 @@ int32_t EvalIntegralWindow(const WindowOrder &order, const TqexTcrWindowSpec &sp
 // Pure-C ABI Exports
 // ============================================================================
 
+#include "tcr/tcr_window_hash_fast.hpp"
 #include "tcr/tcr_window_frames.hpp"
 
 extern "C" int32_t tqex_tcr_window_qualify_topk_v1(
@@ -1408,6 +1409,15 @@ extern "C" int32_t tqex_tcr_window_qualify_topk_v1(
             return TQEX_TCR_RA_OK;
         }
         if (src != TQEX_SORT_ERR_UNSUPPORTED) return MapSortV2StatusToRa(src);
+    }
+
+    // 4b. Single-pass hash ARG_MIN/ARG_MAX fast path for partitioned QUALIFY ROW_NUMBER() = 1.
+    if (spec->num_partition_keys > 0u && fn == TQEX_WIN_ROW_NUMBER && max_rank_incl == 1ULL) {
+        bool used_hash_top1 = false;
+        const int32_t hrc = TryQualifyPartitionedTop1Hash(
+            spec, h_key_cols, n, max_rank_incl, d_out_row_ids, h_out_count,
+            out_rank_col_or_null, rank_cap, device_id, used_hash_top1);
+        if (used_hash_top1 || hrc != TQEX_TCR_RA_OK) return hrc;
     }
 
     // 5. Shared order and exact partition/peer boundaries.

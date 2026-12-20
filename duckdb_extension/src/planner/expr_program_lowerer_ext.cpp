@@ -695,7 +695,7 @@ bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &f
                  (rid == LogicalTypeId::TIMESTAMP);
         } else if (op == TQEX_EOP_DATE_TRUNC_DAY) {
             ok = (sid == LogicalTypeId::TIMESTAMP || sid == LogicalTypeId::DATE) &&
-                 (rid == LogicalTypeId::DATE);
+                 (rid == LogicalTypeId::DATE || rid == LogicalTypeId::TIMESTAMP);
         } else {
             ok = (sid == LogicalTypeId::TIMESTAMP || sid == LogicalTypeId::DATE) &&
                  (rid == LogicalTypeId::DATE || rid == LogicalTypeId::TIMESTAMP);
@@ -719,6 +719,29 @@ bool ExprLoweringBuilder::LowerTemporalFunction(const BoundFunctionExpression &f
     TqexTcrDType src_dt = TQEX_TCR_I64, dst_dt = TQEX_TCR_I64;
     uint8_t dw = 0, ds = 0;
     ExprProgramLowerer::TryMapLogicalTypeToTcrDType(arg->return_type, src_dt, dw, ds);
+    if (is_date_trunc && op == TQEX_EOP_DATE_TRUNC_DAY && rid == LogicalTypeId::TIMESTAMP) {
+        // TQEX_EOP_DATE_TRUNC_DAY always returns days (used by date_diff('day', ...)),
+        // so fuse DATE_TRUNC('day', TIMESTAMP|DATE) -> TIMESTAMP as DATE_TRUNC_DAY -> I32 +
+        // logical cast DATE -> TIMESTAMP (preserving +/-infinity sentinels).
+        uint64_t cast_meta = 0u;
+        if (!PlanGpuCast(LogicalType::DATE, LogicalType::TIMESTAMP, cast_meta)) {
+            return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_UNSUPPORTED),
+                        "DATE->TIMESTAMP cast metadata unavailable");
+        }
+        uint8_t days_reg = creg;
+        if (sid == LogicalTypeId::TIMESTAMP) {
+            if (!EmitInstr(MakeExprInstr(TQEX_EOP_DATE_TRUNC_DAY, TQEX_TCR_I32, creg, 0u, 0u, 0u,
+                                         static_cast<uint8_t>(TQEX_TCR_I64)),
+                           days_reg)) {
+                return false;
+            }
+        }
+        const uint8_t cflags =
+            static_cast<uint8_t>(tqex_expr_cast::kLogicalCast | TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+        return EmitInstr(MakeExprInstr(TQEX_EOP_CAST, TQEX_TCR_I64, days_reg, 0u, 0u, cflags, 0u,
+                                       0LL, cast_meta),
+                         out_reg);
+    }
     if (is_date_trunc) {
         dst_dt = (rid == LogicalTypeId::DATE) ? TQEX_TCR_I32 : TQEX_TCR_I64;
     } else {

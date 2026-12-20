@@ -8,4 +8,5 @@ list(
   APPEND
   EXTENSION_SOURCES
   src/runtime/tcr_fragment_ops_join_sip.cpp
+  src/runtime/tcr_fragment_ops_join_agg.cpp
   src/runtime/tcr_fragment_ops_window_ext.cpp)

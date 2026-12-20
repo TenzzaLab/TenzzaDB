@@ -13,6 +13,7 @@
 #include "kernels/hash_join/join_core_common.hpp"
 #include "kernels/hash_join/join_key_codec.hpp"
 #include "runtime/duckdb_semantics.hpp"
+#include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
 #include "src/tqex_gpu_column_store_internal.hpp"
@@ -38,7 +39,6 @@ constexpr uint32_t kBlockThreads = 256u;
 constexpr uint32_t kMaxGridBlocks = 65535u;
 constexpr size_t kScratchAlign = 256u;
 constexpr uint32_t kDefaultSkewThreshold = 64u;
-constexpr uint64_t kMaxBloomBlocks = 1ULL << 22u;
 constexpr uint32_t kMaxCombinedExprCols = 32u;
 
 using tqex_join_codec::JoinHashSlot16;
@@ -244,6 +244,81 @@ inline JoinKeyColumnDevice MakeKeyColDevice(const TqexTcrColumnView &v, uint8_t 
     c.str.offsets = v.offsets;
     c.str.lengths = v.lengths;
     return c;
+}
+
+inline int32_t ResolveSpecKeyCol(const TqexTcrColumnView &v, uint64_t expected_rows,
+                                 uint8_t is_ndf, int32_t device_id,
+                                 std::vector<std::shared_ptr<void>> &pins,
+                                 JoinKeyColumnDevice &out) {
+    out = JoinKeyColumnDevice{};
+    if (v.storage_kind == TQEX_TCR_STORAGE_FLAT) {
+        const int32_t rc = ValidateFlatColView(v, expected_rows);
+        if (rc != TQEX_JOIN_OK) return rc;
+        out = MakeKeyColDevice(v, is_ndf);
+        return TQEX_JOIN_OK;
+    }
+    if (!IsValidDType(v.dtype) ||
+        (expected_rows > 0ULL && v.row_count != 0ULL && v.row_count != expected_rows)) {
+        return TQEX_JOIN_ERR_INVALID_ARG;
+    }
+    out.row_count = expected_rows;
+    out.dtype = v.dtype;
+    out.is_not_distinct_from = is_ndf ? 1u : 0u;
+    if (expected_rows == 0ULL) return TQEX_JOIN_OK;
+    if (device_id != 0) return TQEX_JOIN_ERR_UNSUPPORTED;
+    const uint64_t ref_rows = (v.ref_table_rows != 0ULL) ? v.ref_table_rows : expected_rows;
+    tqex_gpu_store::ColKey ck{v.ref_table_hash, ref_rows, v.ref_col_idx, 0u};
+    auto entry = tqex_gpu_store_internal::Store().Find(ck);
+    if (!entry) return TQEX_JOIN_ERR_INVALID_ARG;
+
+    if (v.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF &&
+        v.dtype != TQEX_TCR_VARCHAR && v.dtype != TQEX_TCR_I128) {
+        auto ff = tqex_gpu_store_internal::ResolveFixedColView(ck, entry, nullptr);
+        if (!ff || !ff->d_data || ff->rows != expected_rows) return TQEX_JOIN_ERR_INVALID_ARG;
+        if (ff->width != 1u && ff->width != 2u && ff->width != 4u && ff->width != 8u) {
+            return TQEX_JOIN_ERR_UNSUPPORTED;
+        }
+        if ((v.dtype == TQEX_TCR_F32 && ff->width != 4u) ||
+            (v.dtype == TQEX_TCR_F64 && ff->width != 8u)) {
+            return TQEX_JOIN_ERR_UNSUPPORTED;
+        }
+        pins.push_back(std::move(entry));
+        pins.push_back(ff);
+        out.data = ff->d_data;
+        out.valid_u8 = (ff->d_valid != nullptr) ? ff->d_valid : nullptr;
+        out.has_nulls = (out.valid_u8 != nullptr) ? 1u : 0u;
+        out.valid_is_u8 = out.has_nulls;
+        out.fixed_width = ff->width;
+        return TQEX_JOIN_OK;
+    }
+    if ((v.storage_kind == TQEX_TCR_STORAGE_VARCHAR_NATIVE_REF ||
+         v.storage_kind == TQEX_TCR_STORAGE_VARCHAR_DICT_REF) && v.dtype == TQEX_TCR_VARCHAR) {
+        const auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get());
+        if (flex.kind != 1 && flex.kind != 2) return TQEX_JOIN_ERR_UNSUPPORTED;
+        bool any_null = false;
+        if (flex.kind == 1) {
+            if (!entry->vnative || entry->vnative->total_rows != expected_rows) {
+                return TQEX_JOIN_ERR_INVALID_ARG;
+            }
+            any_null = (entry->vnative->has_null != 0u || entry->vnative->null_rows > 0ULL);
+            for (uint32_t s = 0u; !any_null && s < entry->vnative->num_segs; ++s) {
+                if (entry->vnative->h_segs[s].valid_kind != tqex_gpu_store::TQEX_VALID_ALL_VALID) {
+                    any_null = true;
+                }
+            }
+        } else {
+            if (!entry->vdict || entry->vdict->total_rows != expected_rows) {
+                return TQEX_JOIN_ERR_INVALID_ARG;
+            }
+            any_null = (entry->vdict->null_rows > 0ULL);
+        }
+        pins.push_back(std::move(entry));
+        out.str.encoding_kind = 4u;
+        out.str.flex = flex;
+        out.has_nulls = any_null ? 1u : 0u;
+        return TQEX_JOIN_OK;
+    }
+    return TQEX_JOIN_ERR_UNSUPPORTED;
 }
 
 using tqex_join_codec::CompareKeyPair3Val;
@@ -921,6 +996,30 @@ __global__ void BuildBloomAndZoneMapKernel(const BloomBuildMetaDev *meta, uint64
     }
 }
 
+__global__ void SampleBloomFillKernel(const uint32_t *d_bloom, uint64_t num_blocks,
+                                      uint32_t *d_pop_out) {
+    __shared__ uint32_t s_pop[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t sample_blocks = (num_blocks < 256ULL) ? num_blocks : 256ULL;
+    uint32_t my_pop = 0u;
+    if (tid < sample_blocks) {
+        const uint64_t bidx = (static_cast<uint64_t>(tid) * num_blocks) / sample_blocks;
+        const uint64_t *w64 = reinterpret_cast<const uint64_t *>(
+            d_bloom + bidx * static_cast<uint64_t>(tqex_join_codec::kBloomBlockWords));
+        constexpr uint32_t kU64PerBlock = tqex_join_codec::kBloomBlockWords / 2u;
+        for (uint32_t i = 0u; i < kU64PerBlock; ++i) {
+            my_pop += static_cast<uint32_t>(__popcll(static_cast<unsigned long long>(w64[i])));
+        }
+    }
+    s_pop[tid] = my_pop;
+    __syncthreads();
+    for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) s_pop[tid] += s_pop[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0u) *d_pop_out = s_pop[0];
+}
+
 // ---------------------------------------------------------------------------
 // Key Bundles, Bloom Pushdown & CSR Hash Table Build Kernels (J4 / J6)
 // ---------------------------------------------------------------------------
@@ -989,7 +1088,7 @@ __host__ __device__ inline bool UsesGlobalMarkNull(const JoinKeysBundleDev &kb, 
 
 __device__ inline bool HasAnyNullEqui(const JoinKeyColumnDevice *keys, uint32_t count, uint64_t row) {
     for (uint32_t k = 0u; k < count; ++k) {
-        if (keys[k].has_nulls && !tqex_join_codec::RowIsValid(keys[k].valid_bits, row)) {
+        if (keys[k].has_nulls && !tqex_join_codec::KeyRowIsValid(keys[k], row)) {
             return true;
         }
     }
@@ -1419,7 +1518,7 @@ __global__ void ExtractValidRangeBuildKernel(const JoinKeysBundleDev *kb, uint32
          b < build_rows; b += stride) {
         if (global_null && HasAnyNullEqui(kb->equi_build, kb->num_equi, b)) {
             atomicOr(d_ncnt, 1u);
-        } else if (!bc.has_nulls || tqex_join_codec::RowIsValid(bc.valid_bits, b)) {
+        } else if (tqex_join_codec::KeyRowIsValid(bc, b)) {
             const uint32_t pos = atomicAdd(d_vcnt, 1u);
             d_keys[pos] = EncodeSortableU64(bc, b);
             d_rows[pos] = static_cast<uint32_t>(b);
@@ -1485,7 +1584,7 @@ __global__ void RangeOrNljKernel(const JoinKeysBundleDev *kb, const ResidualBund
 
         if (use_range) {
             const JoinKeyColumnDevice &pc = kb->all_probe[pkey];
-            if ((!pc.has_nulls || tqex_join_codec::RowIsValid(pc.valid_bits, p)) && n_vb > 0u) {
+            if (tqex_join_codec::KeyRowIsValid(pc, p) && n_vb > 0u) {
                 uint32_t lo0, hi0, lo1, hi1;
                 ComputeRangeBounds(d_sbk, n_vb, EncodeSortableU64(pc, p), kb->all_ops[pkey],
                                    lo0, hi0, lo1, hi1);
@@ -1581,7 +1680,7 @@ __global__ void RangeOrNljMarkKernel(const JoinKeysBundleDev *kb, const Residual
                     if (uncond) matched = true; else scan_all_build();
                 } else {
                     const JoinKeyColumnDevice &pc = kb->all_probe[pkey];
-                    if (pc.has_nulls && !tqex_join_codec::RowIsValid(pc.valid_bits, p)) {
+                    if (pc.has_nulls && !tqex_join_codec::KeyRowIsValid(pc, p)) {
                         if (simple1) saw_unk = true; else scan_all_build();
                     } else {
                         if (n_vb > 0u) {
@@ -2194,10 +2293,14 @@ int32_t tqex_hash_join_v2_build_bloom_v1(const TqexTcrTableDesc *build_table,
         (build_rows > 0ULL && equi_cnt == 1u && IsSignedIntDType(meta_h.keys[0].dtype)) ? 1u : 0u;
 
     std::memset(bloom_out, 0, sizeof(*bloom_out));
-    const uint64_t num_blocks = std::min<uint64_t>(std::max<uint64_t>(16ULL, (build_rows + 15ULL) / 16ULL), kMaxBloomBlocks);
+    const auto &prof = tqex_hw::GetGpuDeviceProfile(device_id);
+    const uint64_t block_bytes =
+        static_cast<uint64_t>(tqex_join_codec::kBloomBlockWords) * sizeof(uint32_t);
+    const uint64_t max_l2_blocks = std::max<uint64_t>(16ULL, prof.SipBloomMaxBytes() / block_bytes);
+    const uint64_t num_blocks =
+        std::min<uint64_t>(std::max<uint64_t>(16ULL, (build_rows + 15ULL) / 16ULL), max_l2_blocks);
     size_t bloom_bytes = 0u;
-    if (MulOverflow(static_cast<size_t>(num_blocks),
-                    static_cast<size_t>(tqex_join_codec::kBloomBlockWords) * sizeof(uint32_t), &bloom_bytes)) {
+    if (MulOverflow(static_cast<size_t>(num_blocks), static_cast<size_t>(block_bytes), &bloom_bytes)) {
         return TQEX_JOIN_ERR_DEVICE_ALLOC;
     }
     uint32_t *d_bloom = nullptr;
@@ -2222,30 +2325,36 @@ int32_t tqex_hash_join_v2_build_bloom_v1(const TqexTcrTableDesc *build_table,
     BumpAlloc ba(sc.d_base(), sc.d_cap());
     auto *d_meta = ba.Alloc<BloomBuildMetaDev>(1u);
     auto *d_minmax = ba.Alloc<int64_t>(2u);
-    auto *d_has_zm = ba.Alloc<uint32_t>(1u);
-    if (!d_meta || !d_minmax || !d_has_zm) return fail_free(TQEX_JOIN_ERR_DEVICE_ALLOC);
+    auto *d_ctrl = ba.Alloc<uint32_t>(2u); // [0]=has_zm, [1]=sample_pop
+    if (!d_meta || !d_minmax || !d_ctrl) return fail_free(TQEX_JOIN_ERR_DEVICE_ALLOC);
 
     uint8_t *h_ptr = sc.h_meta();
     std::memcpy(h_ptr, &meta_h, sizeof(BloomBuildMetaDev));
     auto *h_zm = reinterpret_cast<int64_t *>(h_ptr + AlignUp(sizeof(BloomBuildMetaDev), 64u));
-    auto *h_has = reinterpret_cast<uint32_t *>(h_zm + 2);
-    h_zm[0] = INT64_MAX; h_zm[1] = INT64_MIN; *h_has = 0u;
+    auto *h_ctrl = reinterpret_cast<uint32_t *>(h_zm + 2);
+    h_zm[0] = INT64_MAX; h_zm[1] = INT64_MIN; h_ctrl[0] = 0u; h_ctrl[1] = 0u;
     if (HipFail(hipMemcpyAsync(d_meta, h_ptr, sizeof(BloomBuildMetaDev), hipMemcpyHostToDevice, stream)) ||
         HipFail(hipMemcpyAsync(d_minmax, h_zm, sizeof(int64_t) * 2u, hipMemcpyHostToDevice, stream)) ||
-        HipFail(hipMemsetAsync(d_has_zm, 0, sizeof(uint32_t), stream))) {
+        HipFail(hipMemsetAsync(d_ctrl, 0, sizeof(uint32_t) * 2u, stream))) {
         return fail_free(TQEX_JOIN_ERR_KERNEL_LAUNCH);
     }
     BuildBloomAndZoneMapKernel<<<GridBlocksFor(build_rows), kBlockThreads, 0, stream>>>(
-        d_meta, build_rows, d_bloom, num_blocks, d_minmax, d_has_zm);
+        d_meta, build_rows, d_bloom, num_blocks, d_minmax, d_ctrl);
+    SampleBloomFillKernel<<<1u, kBlockThreads, 0, stream>>>(d_bloom, num_blocks, d_ctrl + 1u);
     if (HipFail(hipGetLastError()) ||
         HipFail(hipMemcpyAsync(h_zm, d_minmax, sizeof(int64_t) * 2u, hipMemcpyDeviceToHost, stream)) ||
-        HipFail(hipMemcpyAsync(h_has, d_has_zm, sizeof(uint32_t), hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipMemcpyAsync(h_ctrl, d_ctrl, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost, stream)) ||
         HipFail(hipStreamSynchronize(stream))) {
         return fail_free(TQEX_JOIN_ERR_KERNEL_LAUNCH);
     }
-    if (meta_h.track_zonemap != 0u && *h_has != 0u) {
+    if (meta_h.track_zonemap != 0u && h_ctrl[0] != 0u) {
         bloom_out->has_i64_zonemap = 1u; bloom_out->min_i64 = h_zm[0]; bloom_out->max_i64 = h_zm[1];
     }
+    const uint64_t sample_blocks = std::min<uint64_t>(num_blocks, 256ULL);
+    const double fill = static_cast<double>(h_ctrl[1]) /
+                        static_cast<double>(sample_blocks * static_cast<uint64_t>(tqex_join_codec::kBloomBlockWords) * 32ULL);
+    const double fp = fill * fill * fill * fill;
+    bloom_out->bloom_fp_pct = static_cast<uint8_t>(std::min<double>(100.0, fp * 100.0 + 0.5));
     return TQEX_JOIN_OK;
 }
 
@@ -2277,6 +2386,7 @@ int32_t tqex_hash_join_v2_spec_eval_v1(const TqexTcrTableDesc *build_table,
     }
     if (plan->enable_zero_mat_agg_sink != 0u) return TQEX_JOIN_ERR_UNSUPPORTED;
 
+    std::vector<std::shared_ptr<void>> key_pins;
     JoinKeysBundleDev kb{};
     for (uint32_t k = 0u; k < plan->num_keys; ++k) {
         const TqexJoinKeySpec &ks = plan->keys[k];
@@ -2286,15 +2396,14 @@ int32_t tqex_hash_join_v2_spec_eval_v1(const TqexTcrTableDesc *build_table,
             ks.probe_col_idx >= probe_table->num_cols) return TQEX_JOIN_ERR_INVALID_ARG;
         const TqexTcrColumnView &bv = build_table->cols[ks.build_col_idx];
         const TqexTcrColumnView &pv = probe_table->cols[ks.probe_col_idx];
-        int32_t vrc = ValidateFlatColView(bv, build_table->row_count);
-        if (vrc != TQEX_JOIN_OK) return vrc;
-        vrc = ValidateFlatColView(pv, probe_table->row_count);
-        if (vrc != TQEX_JOIN_OK) return vrc;
         if (bv.dtype != pv.dtype) return TQEX_JOIN_ERR_INVALID_ARG;
-
         const uint8_t ndf = (ks.is_not_distinct_from != 0u ||
                              tqex_join_codec::IsNotDistinctFromBit(plan->is_not_distinct_from_mask, k)) ? 1u : 0u;
-        const JoinKeyColumnDevice bcol = MakeKeyColDevice(bv, ndf), pcol = MakeKeyColDevice(pv, ndf);
+        JoinKeyColumnDevice bcol{}, pcol{};
+        int32_t vrc = ResolveSpecKeyCol(bv, build_table->row_count, ndf, device_id, key_pins, bcol);
+        if (vrc != TQEX_JOIN_OK) return vrc;
+        vrc = ResolveSpecKeyCol(pv, probe_table->row_count, ndf, device_id, key_pins, pcol);
+        if (vrc != TQEX_JOIN_OK) return vrc;
         kb.all_build[kb.num_all] = bcol; kb.all_probe[kb.num_all] = pcol;
         kb.all_ops[kb.num_all] = ks.cmp_op; kb.all_ndf[kb.num_all] = ndf; ++kb.num_all;
         if (ks.cmp_op == TQEX_JOIN_CMP_EQ) {

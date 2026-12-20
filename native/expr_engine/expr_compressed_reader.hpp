@@ -1,0 +1,350 @@
+// SPDX-License-Identifier: Apache-2.0
+// Direct in-register compressed COL_FIXED_COMP reader for E3 bytecode VM kernels.
+// Reads CONST_VAL, CONST_ALL_NULL, UNCOMPRESSED, RLE, and BITPACKING (CONSTANT,
+// CONSTANT_DELTA, FOR) segments directly on-device without forcing EnsureFixedCompFlat
+// 400-800 MB unpacks. Cleanly signals fallback on DELTA_FOR or unsupported encodings.
+// Portable across NVIDIA CUDA & AMD ROCm HIP (wave32/wave64 safe).
+#pragma once
+
+#include "expr_engine/expr_bytecode_vm.hpp"
+#include "src/tqex_gpu_column_store_internal.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace tqex_expr {
+
+constexpr uint32_t kCompFixedMaxInputs = 8u;
+constexpr uint32_t kCompBpGroupSize = 2048u;
+
+struct CompressedFixedColDev {
+    uint8_t is_compressed = 0u;
+    uint8_t dtype = TQEX_TCR_I64;
+    uint8_t has_nulls = 0u;
+    uint8_t fixed_width = 0u;
+    uint8_t valid_is_u8 = 0u;
+    uint8_t src_width = 0u;
+    uint8_t is_signed = 0u;
+    uint8_t _pad = 0u;
+    uint32_t num_segs = 0u;
+    uint32_t _pad2 = 0u;
+    // Flat view fields (when is_compressed == 0)
+    const void *data = nullptr;
+    const uint64_t *valid_bits = nullptr;
+    const uint8_t *valid_u8 = nullptr;
+    // Direct COL_FIXED_COMP fields (when is_compressed == 1)
+    const tqex_gpu_store_internal::FixedCompSegDesc *d_segs = nullptr;
+    const uint8_t *d_payload = nullptr;
+    const uint64_t *d_comp_valid = nullptr;
+    const uint32_t *d_rle_prefix = nullptr;
+};
+
+struct BlockFixedSegCache {
+    tqex_gpu_store_internal::FixedCompSegDesc segs[kCompFixedMaxInputs]{};
+    uint8_t uniform[kCompFixedMaxInputs]{};
+};
+
+__device__ __forceinline__ uint16_t CompReadU16(const uint8_t *p) {
+    return static_cast<uint16_t>(p[0]) | static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8u);
+}
+
+__device__ __forceinline__ uint32_t CompReadU32(const uint8_t *p) {
+    return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8u) |
+           (static_cast<uint32_t>(p[2]) << 16u) | (static_cast<uint32_t>(p[3]) << 24u);
+}
+
+__device__ __forceinline__ uint64_t CompReadU64(const uint8_t *p) {
+    return static_cast<uint64_t>(CompReadU32(p)) |
+           (static_cast<uint64_t>(CompReadU32(p + 4u)) << 32u);
+}
+
+__device__ __forceinline__ uint64_t CompReadRawU(const uint8_t *p, uint8_t w) {
+    if (w == 1u) return static_cast<uint64_t>(p[0]);
+    if (w == 2u) return static_cast<uint64_t>(CompReadU16(p));
+    if (w == 4u) return static_cast<uint64_t>(CompReadU32(p));
+    return CompReadU64(p);
+}
+
+__device__ __forceinline__ uint64_t CompExtendRaw(uint64_t raw, uint8_t w, uint8_t is_signed) {
+    if (w == 1u) {
+        return is_signed ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int8_t>(raw)))
+                         : (raw & 0xFFULL);
+    }
+    if (w == 2u) {
+        return is_signed ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int16_t>(raw)))
+                         : (raw & 0xFFFFULL);
+    }
+    if (w == 4u) {
+        return is_signed ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(raw)))
+                         : (raw & 0xFFFFFFFFULL);
+    }
+    return raw;
+}
+
+__device__ __forceinline__ bool CompSegRowValid(
+    const tqex_gpu_store_internal::FixedCompSegDesc &seg,
+    const uint64_t *__restrict__ d_comp_valid, uint32_t local_row) {
+    if (seg.valid_kind == tqex_gpu_store::TQEX_VALID_ALL_VALID) return true;
+    if (seg.valid_kind == tqex_gpu_store::TQEX_VALID_ALL_NULL) return false;
+    if (!d_comp_valid) return true;
+    const uint64_t *words = d_comp_valid + (seg.valid_off >> 3u);
+    return ((words[local_row >> 6u] >> (local_row & 63u)) & 1ULL) != 0ULL;
+}
+
+__device__ __forceinline__ uint32_t CompFindSegForRow(
+    const tqex_gpu_store_internal::FixedCompSegDesc *__restrict__ d_segs, uint32_t num_segs,
+    uint64_t row) {
+    uint32_t lo = 0u;
+    uint32_t hi = num_segs;
+    while (lo + 1u < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (d_segs[mid].row_start <= row) lo = mid;
+        else hi = mid;
+    }
+    return lo;
+}
+
+__device__ __forceinline__ uint32_t CompFindRleRun(const uint32_t *__restrict__ prefix,
+                                                   uint32_t entry_count, uint32_t local_row) {
+    uint32_t lo = 1u;
+    uint32_t hi = entry_count;
+    while (lo < hi) {
+        const uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (prefix[mid] <= local_row) lo = mid + 1u;
+        else hi = mid;
+    }
+    return (lo > 0u) ? (lo - 1u) : 0u;
+}
+
+__device__ __forceinline__ uint64_t CompExtractBpU64(const uint8_t *__restrict__ packed,
+                                                     uint32_t gi, uint32_t bw) {
+    if (bw == 0u) return 0ULL;
+    const uint32_t sub = gi >> 5u;
+    const uint32_t lane = gi & 31u;
+    const uint8_t *sb_ptr = packed + static_cast<size_t>(sub) * 4u * bw;
+    const uint32_t bit_pos = lane * bw;
+    const uint32_t widx = bit_pos >> 5u;
+    const uint32_t shift = bit_pos & 31u;
+    uint64_t val = static_cast<uint64_t>(CompReadU32(sb_ptr + widx * 4u)) >> shift;
+    if (shift + bw > 32u) {
+        val |= static_cast<uint64_t>(CompReadU32(sb_ptr + (widx + 1u) * 4u)) << (32u - shift);
+    }
+    if (shift + bw > 64u) {
+        val |= static_cast<uint64_t>(CompReadU32(sb_ptr + (widx + 2u) * 4u)) << (64u - shift);
+    }
+    if (bw < 64u) val &= (1ULL << bw) - 1ULL;
+    return val;
+}
+
+__device__ __forceinline__ void LoadBlockFixedSegCache(const CompressedFixedColDev *cols,
+                                                       uint32_t num_cols, uint64_t block_row0,
+                                                       uint64_t block_row_last,
+                                                       BlockFixedSegCache &s_cache) {
+    const uint32_t tid = threadIdx.x;
+    if (tid < num_cols && tid < kCompFixedMaxInputs) {
+        const CompressedFixedColDev &c = cols[tid];
+        if (c.is_compressed != 0u && c.num_segs > 0u) {
+            const uint32_t si = CompFindSegForRow(c.d_segs, c.num_segs, block_row0);
+            const auto seg = c.d_segs[si];
+            if (block_row0 >= seg.row_start &&
+                block_row_last < seg.row_start + static_cast<uint64_t>(seg.row_count)) {
+                s_cache.segs[tid] = seg;
+                s_cache.uniform[tid] = 1u;
+            } else {
+                s_cache.uniform[tid] = 0u;
+            }
+        } else {
+            s_cache.uniform[tid] = 0u;
+        }
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void LoadCompressedFixedScalar64Dev(
+    const CompressedFixedColDev &col, uint32_t col_idx, uint64_t row,
+    const BlockFixedSegCache *cache_opt, uint64_t &val_out, bool &valid_out,
+    bool &need_fallback_out) {
+    if (col.is_compressed == 0u) {
+        ExprDeviceCol flat{};
+        flat.dtype = col.dtype;
+        flat.has_nulls = col.has_nulls;
+        flat.fixed_width = col.fixed_width;
+        flat.valid_is_u8 = col.valid_is_u8;
+        flat.data = col.data;
+        flat.valid_bits = col.valid_bits;
+        flat.valid_u8 = col.valid_u8;
+        LoadScalar64FromCol(flat, row, val_out, valid_out);
+        return;
+    }
+
+    tqex_gpu_store_internal::FixedCompSegDesc seg{};
+    if (cache_opt != nullptr && col_idx < kCompFixedMaxInputs &&
+        cache_opt->uniform[col_idx] != 0u) {
+        seg = cache_opt->segs[col_idx];
+    } else {
+        const uint32_t si = CompFindSegForRow(col.d_segs, col.num_segs, row);
+        seg = col.d_segs[si];
+    }
+
+    if (seg.encoding == tqex_gpu_store::TQEX_FIXED_SEG_CONST_ALL_NULL ||
+        seg.valid_kind == tqex_gpu_store::TQEX_VALID_ALL_NULL) {
+        valid_out = false;
+        val_out = 0ULL;
+        return;
+    }
+    const uint32_t lr = static_cast<uint32_t>(row - seg.row_start);
+    if (!CompSegRowValid(seg, col.d_comp_valid, lr)) {
+        valid_out = false;
+        val_out = 0ULL;
+        return;
+    }
+
+    uint64_t raw = 0ULL;
+    const uint8_t w = seg.src_width;
+    const uint8_t sgn = seg.is_signed;
+
+    if (seg.encoding == tqex_gpu_store::TQEX_FIXED_SEG_CONST_VAL) {
+        raw = static_cast<uint64_t>(seg.const_val);
+    } else if (seg.encoding == tqex_gpu_store::TQEX_FIXED_SEG_UNCOMPRESSED) {
+        const uint8_t *base = col.d_payload + seg.payload_off;
+        raw = CompExtendRaw(CompReadRawU(base + static_cast<size_t>(lr) * w, w), w, sgn);
+    } else if (seg.encoding == tqex_gpu_store::TQEX_FIXED_SEG_RLE) {
+        const uint32_t *prefix = col.d_rle_prefix + seg.rle_prefix_off;
+        const uint8_t *vals = col.d_payload + seg.payload_off + 8u;
+        const uint32_t rk = CompFindRleRun(prefix, seg.entry_count, lr);
+        raw = CompExtendRaw(CompReadRawU(vals + static_cast<size_t>(rk) * w, w), w, sgn);
+    } else if (seg.encoding == tqex_gpu_store::TQEX_FIXED_SEG_BITPACKING) {
+        const uint8_t *seg_base = col.d_payload + seg.payload_off;
+        const uint32_t g = lr / kCompBpGroupSize;
+        const uint32_t gi = lr - g * kCompBpGroupSize;
+        const uint32_t meta_pos = seg.aux_off - (g + 1u) * 4u;
+        const uint32_t enc = CompReadU32(seg_base + meta_pos);
+        const uint8_t mode = static_cast<uint8_t>(enc >> 24u);
+        const uint32_t off = enc & 0x00FFFFFFu;
+        const uint8_t *gptr = seg_base + off;
+        if (mode == tqex_gpu_store::TQEX_BP_CONSTANT) {
+            raw = CompExtendRaw(CompReadRawU(gptr, w), w, sgn);
+        } else if (mode == tqex_gpu_store::TQEX_BP_CONSTANT_DELTA) {
+            const uint64_t frame_raw = CompReadRawU(gptr, w);
+            const uint64_t const_raw = CompReadRawU(gptr + w, w);
+            raw = CompExtendRaw(const_raw * static_cast<uint64_t>(gi) + frame_raw, w, sgn);
+        } else if (mode == tqex_gpu_store::TQEX_BP_FOR) {
+            const uint64_t frame_raw = CompReadRawU(gptr, w);
+            uint32_t bw = static_cast<uint32_t>(CompReadRawU(gptr + w, w));
+            const uint32_t max_bits = static_cast<uint32_t>(w) * 8u;
+            if (bw > max_bits) bw = max_bits;
+            const uint64_t u = CompExtractBpU64(seg_base + off + 2u * w, gi, bw);
+            raw = CompExtendRaw(u + frame_raw, w, sgn);
+        } else {
+            // TQEX_BP_DELTA_FOR or unknown mode -> clean host fallback to lazy flat view.
+            need_fallback_out = true;
+            valid_out = false;
+            val_out = 0ULL;
+            return;
+        }
+    } else {
+        need_fallback_out = true;
+        valid_out = false;
+        val_out = 0ULL;
+        return;
+    }
+
+    if (col.dtype == TQEX_TCR_BOOL) raw = (raw != 0ULL) ? 1ULL : 0ULL;
+    val_out = raw;
+    valid_out = true;
+}
+
+inline uint8_t FixedDTypeByteWidth(uint8_t dt) {
+    switch (dt) {
+    case TQEX_TCR_BOOL:
+    case TQEX_TCR_I8:
+    case TQEX_TCR_U8:
+        return 1u;
+    case TQEX_TCR_I16:
+    case TQEX_TCR_U16:
+        return 2u;
+    case TQEX_TCR_I32:
+    case TQEX_TCR_U32:
+    case TQEX_TCR_F32:
+        return 4u;
+    case TQEX_TCR_I64:
+    case TQEX_TCR_U64:
+    case TQEX_TCR_F64:
+        return 8u;
+    default:
+        return 0u;
+    }
+}
+
+// Host resolver: builds direct compressed COL_FIXED_COMP descriptor when eligible (ZERO unpack!),
+// otherwise falls back cleanly to ResolveDeviceCol (flat or cached lazy_flat).
+inline int32_t ResolveCompressedOrFlatCol(const TqexTcrColumnView &v, uint64_t row_count,
+                                          int32_t device_id,
+                                          std::vector<std::shared_ptr<void>> &pins,
+                                          CompressedFixedColDev &out, bool &used_comp_out) {
+    out = CompressedFixedColDev{};
+    used_comp_out = false;
+
+    if (v.storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF && row_count > 0ULL && device_id == 0 &&
+        v.dtype != TQEX_TCR_VARCHAR && v.dtype != TQEX_TCR_I128) {
+        const uint8_t dt = static_cast<uint8_t>(v.dtype);
+        const uint8_t want_w = FixedDTypeByteWidth(dt);
+        const uint64_t ref_rows = (v.ref_table_rows != 0ULL) ? v.ref_table_rows : row_count;
+        tqex_gpu_store::ColKey ck{v.ref_table_hash, ref_rows, v.ref_col_idx, 0u};
+        auto entry = tqex_gpu_store_internal::Store().Find(ck);
+        if (entry && entry->layout == tqex_gpu_store::COL_FIXED_COMP && entry->fixed_comp) {
+            const auto &fc = *entry->fixed_comp;
+            // If lazy_flat is already cached in VRAM, read flat directly (zero extra work).
+            if (!fc.lazy_flat && fc.total_rows >= row_count && fc.num_segs > 0u &&
+                fc.d_segs != nullptr && fc.src_width == want_w &&
+                !IsFloatDType(dt) &&
+                (dt == TQEX_TCR_BOOL || fc.is_signed == IsSignedIntDType(dt))) {
+                bool all_supported = (fc.h_segs.size() == fc.num_segs);
+                for (uint32_t s = 0u; all_supported && s < fc.num_segs; ++s) {
+                    const uint8_t enc = fc.h_segs[s].encoding;
+                    if (enc == tqex_gpu_store::TQEX_FIXED_SEG_CONST_VAL ||
+                        enc == tqex_gpu_store::TQEX_FIXED_SEG_CONST_ALL_NULL ||
+                        enc == tqex_gpu_store::TQEX_FIXED_SEG_UNCOMPRESSED ||
+                        enc == tqex_gpu_store::TQEX_FIXED_SEG_BITPACKING) {
+                        continue;
+                    }
+                    if (enc == tqex_gpu_store::TQEX_FIXED_SEG_RLE && fc.d_rle_prefix != nullptr) {
+                        continue;
+                    }
+                    all_supported = false;
+                }
+                if (all_supported) {
+                    pins.push_back(std::move(entry));
+                    out.is_compressed = 1u;
+                    out.dtype = dt;
+                    out.has_nulls = fc.has_null ? 1u : 0u;
+                    out.src_width = fc.src_width;
+                    out.is_signed = fc.is_signed ? 1u : 0u;
+                    out.num_segs = fc.num_segs;
+                    out.d_segs = fc.d_segs;
+                    out.d_payload = fc.d_payload;
+                    out.d_comp_valid = fc.d_valid_bits;
+                    out.d_rle_prefix = fc.d_rle_prefix;
+                    used_comp_out = true;
+                    return TQEX_EXPR_OK;
+                }
+            }
+        }
+    }
+
+    ExprDeviceCol flat{};
+    const int32_t rc = ResolveDeviceCol(v, row_count, device_id, pins, flat);
+    if (rc != TQEX_EXPR_OK) return rc;
+    out.is_compressed = 0u;
+    out.dtype = flat.dtype;
+    out.has_nulls = flat.has_nulls;
+    out.fixed_width = flat.fixed_width;
+    out.valid_is_u8 = flat.valid_is_u8;
+    out.data = flat.data;
+    out.valid_bits = flat.valid_bits;
+    out.valid_u8 = flat.valid_u8;
+    return TQEX_EXPR_OK;
+}
+
+} // namespace tqex_expr

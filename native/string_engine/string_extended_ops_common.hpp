@@ -160,6 +160,10 @@ struct ScopedTcrBuf {
         ptr = nullptr;
         return p;
     }
+    template <typename T>
+    T *As() const {
+        return static_cast<T *>(ptr);
+    }
     ~ScopedTcrBuf() { Reset(); }
 };
 
@@ -204,6 +208,14 @@ struct ExtStrInputDev {
     const uint8_t *d_fsst_slens = nullptr;
     const uint32_t *d_fsst_coffs = nullptr;
     const uint32_t *d_fsst_clens = nullptr;
+    // Contiguous row-range slice base offset (0 for full column).
+    uint64_t row_offset = 0ULL;
+};
+
+struct BlockVNativeSegCache {
+    VarcharNativeSegDesc seg{};
+    uint32_t seg_idx = 0xFFFFFFFFu;
+    uint32_t uniform = 0u;
 };
 
 struct ExtStrRowRawOrFsst {
@@ -248,33 +260,11 @@ __device__ __forceinline__ uint32_t FindVNativeSegDev(const VarcharNativeSegDesc
     return 0xFFFFFFFFu;
 }
 
-__device__ __forceinline__ bool ReadExtStrRowSpanDev(const ExtStrInputDev &in, uint64_t row,
-                                                     ExtStrRowRawOrFsst &out) {
-    out = ExtStrRowRawOrFsst{};
-    if (in.kind == kInConstNull || in.row_count == 0ULL) return false;
-    const uint64_t r = (in.row_count == 1ULL) ? 0ULL : row;
-    if (in.kind == kInFlat) {
-        if (!tqex_tcr_prim::BitmaskRowValid(in.d_valid_bits, r)) return false;
-        const uint32_t off = in.d_offsets[r];
-        const uint32_t len = in.d_lengths ? in.d_lengths[r] : (in.d_offsets[r + 1ULL] - off);
-        out.ptr = (len > 0u) ? (in.d_bytes + off) : nullptr;
-        out.len = len;
-        return true;
-    }
-    if (in.kind == kInGlobalDict) {
-        const uint32_t code = in.d_codes[r];
-        if (code == 0xFFFFFFFFu) return false;
-        if (code == 0u || code > in.num_segs_or_unique) return true;
-        const uint32_t len = in.d_lengths[code];
-        out.ptr = (len > 0u) ? (in.d_bytes + in.d_offsets[code]) : nullptr;
-        out.len = len;
-        return true;
-    }
-    // kInVNativeNoFsst or kInVNativeFsst (handles mixed FSST and non-FSST segments seamlessly)
-    const uint32_t seg_idx = FindVNativeSegDev(in.d_segs, in.num_segs_or_unique, r);
-    if (seg_idx == 0xFFFFFFFFu) return false;
-    const VarcharNativeSegDesc seg = in.d_segs[seg_idx];
-    const uint32_t local_r = static_cast<uint32_t>(r - seg.row_start);
+__device__ __forceinline__ bool ReadVNativeRowWithSegDev(const ExtStrInputDev &in,
+                                                         const VarcharNativeSegDesc &seg,
+                                                         uint64_t abs_row,
+                                                         ExtStrRowRawOrFsst &out) {
+    const uint32_t local_r = static_cast<uint32_t>(abs_row - seg.row_start);
     const uint64_t *vwords = (seg.valid_kind == TQEX_VALID_BITMASK && in.d_valid_bits)
                                  ? (in.d_valid_bits + (seg.valid_off >> 3u))
                                  : nullptr;
@@ -317,6 +307,76 @@ __device__ __forceinline__ bool ReadExtStrRowSpanDev(const ExtStrInputDev &in, u
     out.ptr = sp.ptr;
     out.len = sp.len;
     return true;
+}
+
+__device__ __forceinline__ void LoadBlockVNativeSegCache(const ExtStrInputDev &in,
+                                                         uint64_t block_row,
+                                                         uint64_t total_rows,
+                                                         BlockVNativeSegCache &s_cache) {
+    if ((in.kind == kInVNativeNoFsst || in.kind == kInVNativeFsst) &&
+        in.num_segs_or_unique > 0u && block_row < total_rows) {
+        if (threadIdx.x == 0u) {
+            const uint64_t r0 = in.row_offset + block_row;
+            const uint64_t block_end =
+                (block_row + kBlockThreads < total_rows) ? (block_row + kBlockThreads) : total_rows;
+            const uint64_t r_last = in.row_offset + block_end - 1ULL;
+            const uint32_t si = FindVNativeSegDev(in.d_segs, in.num_segs_or_unique, r0);
+            if (si != 0xFFFFFFFFu) {
+                const VarcharNativeSegDesc seg = in.d_segs[si];
+                if (r_last < seg.row_start + static_cast<uint64_t>(seg.row_count)) {
+                    s_cache.seg = seg;
+                    s_cache.seg_idx = si;
+                    s_cache.uniform = 1u;
+                } else {
+                    s_cache.seg_idx = 0xFFFFFFFFu;
+                    s_cache.uniform = 0u;
+                }
+            } else {
+                s_cache.seg_idx = 0xFFFFFFFFu;
+                s_cache.uniform = 0u;
+            }
+        }
+    } else if (threadIdx.x == 0u) {
+        s_cache.seg_idx = 0xFFFFFFFFu;
+        s_cache.uniform = 0u;
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ bool ReadExtStrRowSpanCachedDev(const ExtStrInputDev &in, uint64_t row,
+                                                           const BlockVNativeSegCache *cache_opt,
+                                                           ExtStrRowRawOrFsst &out) {
+    out = ExtStrRowRawOrFsst{};
+    if (in.kind == kInConstNull || in.row_count == 0ULL) return false;
+    const uint64_t r = (in.row_count == 1ULL && in.row_offset == 0ULL) ? 0ULL : (in.row_offset + row);
+    if (in.kind == kInFlat) {
+        if (!tqex_tcr_prim::BitmaskRowValid(in.d_valid_bits, r)) return false;
+        const uint32_t off = in.d_offsets[r];
+        const uint32_t len = in.d_lengths ? in.d_lengths[r] : (in.d_offsets[r + 1ULL] - off);
+        out.ptr = (len > 0u) ? (in.d_bytes + off) : nullptr;
+        out.len = len;
+        return true;
+    }
+    if (in.kind == kInGlobalDict) {
+        const uint32_t code = in.d_codes[r];
+        if (code == 0xFFFFFFFFu) return false;
+        if (code == 0u || code > in.num_segs_or_unique) return true;
+        const uint32_t len = in.d_lengths[code];
+        out.ptr = (len > 0u) ? (in.d_bytes + in.d_offsets[code]) : nullptr;
+        out.len = len;
+        return true;
+    }
+    if (cache_opt != nullptr && cache_opt->uniform != 0u) {
+        return ReadVNativeRowWithSegDev(in, cache_opt->seg, r, out);
+    }
+    const uint32_t seg_idx = FindVNativeSegDev(in.d_segs, in.num_segs_or_unique, r);
+    if (seg_idx == 0xFFFFFFFFu) return false;
+    return ReadVNativeRowWithSegDev(in, in.d_segs[seg_idx], r, out);
+}
+
+__device__ __forceinline__ bool ReadExtStrRowSpanDev(const ExtStrInputDev &in, uint64_t row,
+                                                     ExtStrRowRawOrFsst &out) {
+    return ReadExtStrRowSpanCachedDev(in, row, nullptr, out);
 }
 
 __device__ __forceinline__ void PackBlockValidBits(uint8_t *s_valid, uint8_t vf, uint64_t block_row,
@@ -1188,6 +1248,22 @@ inline int32_t ResolveStringInput(const TqexTcrColumnView &col, ExtStrInputDev &
         return TQEX_STRING_ERR_INVALID_ARG;
     }
     return TQEX_STRING_ERR_INVALID_ARG;
+}
+
+inline int32_t ApplySliceToExtStrInput(ExtStrInputDev &dev, uint64_t slice_row_offset,
+                                       uint64_t slice_row_count, uint64_t &eff_rows_out) {
+    if (slice_row_count == 0ULL) {
+        if (slice_row_offset != 0ULL) return TQEX_STRING_ERR_INVALID_ARG;
+        dev.row_offset = 0ULL;
+        eff_rows_out = dev.row_count;
+        return TQEX_STRING_OK;
+    }
+    if (slice_row_offset > dev.row_count || slice_row_count > dev.row_count - slice_row_offset) {
+        return TQEX_STRING_ERR_INVALID_ARG;
+    }
+    dev.row_offset = slice_row_offset;
+    eff_rows_out = slice_row_count;
+    return TQEX_STRING_OK;
 }
 
 }  // namespace tqex_string_ext

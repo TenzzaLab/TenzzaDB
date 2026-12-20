@@ -278,6 +278,19 @@ bool ExprLoweringBuilder::MapTypeOrFail(const LogicalType &type, TqexTcrDType &d
 }
 
 bool ExprLoweringBuilder::EmitInstr(const TqexExprInstr &raw, uint8_t &out_ssa_reg) {
+    // Intra-expression CSE: deduplicate identical pure SSA instructions (columns, constants,
+    // casts, arithmetic, comparisons, predicates) so deep CASE/predicate DAGs fit inside E3.
+    for (uint16_t i = 0u; i < out.program.num_instructions; ++i) {
+        const TqexExprInstr &ex = out.program.instructions[i];
+        if (ex.opcode == raw.opcode && ex.result_type == raw.result_type &&
+            ex.src0_reg == raw.src0_reg && ex.src1_reg == raw.src1_reg &&
+            ex.src2_reg == raw.src2_reg && ex.flags == raw.flags &&
+            ex.aux_u8 == raw.aux_u8 && ex.imm_i64 == raw.imm_i64 &&
+            ex.imm_u64 == raw.imm_u64) {
+            out_ssa_reg = static_cast<uint8_t>(i);
+            return true;
+        }
+    }
     if (out.program.num_instructions >= TQEX_EXPR_MAX_INSTRUCTIONS) {
         return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_PROGRAM_TOO_LARGE),
                     "expression program exceeds TQEX_EXPR_MAX_INSTRUCTIONS (64)");
@@ -420,6 +433,50 @@ bool ExprLoweringBuilder::LowerConstant(const BoundConstantExpression &cexpr, ui
 
 bool ExprLoweringBuilder::EmitStringOpRef(const LoweredStringOp &op_in, TqexTcrDType rtype,
                                           uint8_t extra_flags, uint8_t &out_reg) {
+    // Intra-expression CSE for identical extracted string ops (reuses same S1/S2 output slot).
+    for (size_t i = 0u; i < out.string_ops.size(); ++i) {
+        const LoweredStringOp &ex = out.string_ops[i];
+        if (ex.op_kind != op_in.op_kind || ex.input_col_index != op_in.input_col_index ||
+            ex.has_like_desc != op_in.has_like_desc || ex.has_slice_desc != op_in.has_slice_desc ||
+            ex.has_wildcard != op_in.has_wildcard || ex.has_capture_spec != op_in.has_capture_spec ||
+            ex.pattern_storage != op_in.pattern_storage ||
+            ex.wildcard_storage != op_in.wildcard_storage) {
+            continue;
+        }
+        if (ex.has_like_desc) {
+            if (ex.like_desc.num_segments != op_in.like_desc.num_segments ||
+                ex.like_desc.anchored_start != op_in.like_desc.anchored_start ||
+                ex.like_desc.anchored_end != op_in.like_desc.anchored_end ||
+                ex.like_desc.negated != op_in.like_desc.negated ||
+                ex.like_desc.case_insensitive != op_in.like_desc.case_insensitive ||
+                ex.like_desc.collation_is_non_binary != op_in.like_desc.collation_is_non_binary) {
+                continue;
+            }
+            bool seg_eq = true;
+            for (uint32_t s = 0u; s < ex.like_desc.num_segments && seg_eq; ++s) {
+                if (ex.like_desc.seg_offsets[s] != op_in.like_desc.seg_offsets[s] ||
+                    ex.like_desc.seg_lengths[s] != op_in.like_desc.seg_lengths[s]) {
+                    seg_eq = false;
+                }
+            }
+            if (!seg_eq) continue;
+        }
+        if (ex.has_slice_desc) {
+            if (ex.slice_desc.start_pos != op_in.slice_desc.start_pos ||
+                ex.slice_desc.slice_len != op_in.slice_desc.slice_len ||
+                ex.slice_desc.is_utf8 != op_in.slice_desc.is_utf8 ||
+                ex.slice_desc.collation_is_non_binary != op_in.slice_desc.collation_is_non_binary) {
+                continue;
+            }
+        }
+        if (ex.has_capture_spec &&
+            !DelimitedCaptureSpecEquals(ex.capture_spec, op_in.capture_spec)) {
+            continue;
+        }
+        return EmitInstr(MakeExprInstr(TQEX_EOP_STRING_PRED_REF, rtype, static_cast<uint8_t>(i),
+                                       0u, 0u, extra_flags, static_cast<uint8_t>(ex.op_kind)),
+                         out_reg);
+    }
     if (out.string_ops.size() >= 255u) {
         return Fail(static_cast<int32_t>(TQEX_EXPR_ERR_PROGRAM_TOO_LARGE),
                     "too many extracted string operations in one expression");

@@ -8,6 +8,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/function/aggregate_function.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -24,6 +25,7 @@
 #include "duckdb/planner/operator/logical_dummy_scan.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_materialized_cte.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 
 #include <cstring>
 #include <limits>
@@ -826,18 +828,139 @@ bool TryMapWindowFunctionKind(const BoundWindowExpression &expr,
 bool TryMatchWindowQualifyTopK(const LogicalFilter &filter,
                                WindowQualifyTopKMatch &out_match) {
     out_match = WindowQualifyTopKMatch();
-    if (filter.children.size() != 1u || !filter.children[0] ||
-        filter.children[0]->type != LogicalOperatorType::LOGICAL_WINDOW) {
-        return false;
-    }
-    const auto &win = filter.children[0]->Cast<LogicalWindow>();
-    if (win.expressions.empty()) {
+    if (filter.children.size() != 1u || !filter.children[0]) {
         return false;
     }
 
+    const LogicalWindow *win_ptr = nullptr;
+    const LogicalProjection *proj_ptr = nullptr;
+    if (filter.children[0]->type == LogicalOperatorType::LOGICAL_WINDOW) {
+        win_ptr = &filter.children[0]->Cast<LogicalWindow>();
+    } else if (filter.children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        const auto &proj = filter.children[0]->Cast<LogicalProjection>();
+        if (proj.children.size() == 1u && proj.children[0] &&
+            proj.children[0]->type == LogicalOperatorType::LOGICAL_WINDOW) {
+            proj_ptr = &proj;
+            win_ptr = &proj.children[0]->Cast<LogicalWindow>();
+        }
+    }
+    if (!win_ptr || win_ptr->expressions.empty()) {
+        return false;
+    }
+    const LogicalWindow &win = *win_ptr;
+
+    auto resolve_window_col = [&](const Expression &col_expr, idx_t &widx_out) -> bool {
+        if (col_expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+            return false;
+        }
+        const auto &colref = col_expr.Cast<BoundColumnRefExpression>();
+        if (proj_ptr != nullptr) {
+            if (colref.binding.table_index != proj_ptr->table_index ||
+                colref.binding.column_index >= proj_ptr->expressions.size()) {
+                return false;
+            }
+            const auto &pexpr = proj_ptr->expressions[colref.binding.column_index];
+            if (!pexpr || pexpr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+                return false;
+            }
+            const auto &inner = pexpr->Cast<BoundColumnRefExpression>();
+            if (inner.binding.table_index != win.window_index ||
+                inner.binding.column_index >= win.expressions.size()) {
+                return false;
+            }
+            widx_out = inner.binding.column_index;
+            return true;
+        }
+        if (colref.binding.table_index != win.window_index ||
+            colref.binding.column_index >= win.expressions.size()) {
+            return false;
+        }
+        widx_out = colref.binding.column_index;
+        return true;
+    };
+
+    auto try_finish_match = [&](size_t fi, idx_t widx, int64_t k_val, bool strict_lt) -> bool {
+        if (k_val <= 0 || (strict_lt && k_val <= 1)) {
+            return false;
+        }
+        if (!win.expressions[widx] ||
+            win.expressions[widx]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
+            return false;
+        }
+        const auto &wexpr = win.expressions[widx]->Cast<BoundWindowExpression>();
+        TqexTcrWindowFunc func_kind = TQEX_WIN_ROW_NUMBER;
+        std::string ignored_fail;
+        if (!TryMapWindowFunctionKind(wexpr, func_kind, ignored_fail)) {
+            return false;
+        }
+        if (func_kind != TQEX_WIN_ROW_NUMBER && func_kind != TQEX_WIN_RANK &&
+            func_kind != TQEX_WIN_DENSE_RANK) {
+            return false;
+        }
+        if (ClassifyWindowFrame(wexpr, ignored_fail) == TQEX_WIN_FRAME_UNSUPPORTED) {
+            return false;
+        }
+        out_match.matched = true;
+        out_match.window_op = &win;
+        out_match.window_expr_idx = widx;
+        out_match.filter_expr_idx = static_cast<idx_t>(fi);
+        out_match.func_kind = func_kind;
+        out_match.qualify_k = k_val;
+        out_match.strict_lt = strict_lt;
+        return true;
+    };
+
     for (size_t fi = 0; fi < filter.expressions.size(); ++fi) {
-        if (!filter.expressions[fi] ||
-            filter.expressions[fi]->GetExpressionClass() != ExpressionClass::BOUND_COMPARISON) {
+        if (!filter.expressions[fi]) {
+            continue;
+        }
+        const ExpressionClass cls = filter.expressions[fi]->GetExpressionClass();
+
+        // Match `rank BETWEEN lo AND hi` (including BETWEEN 1 AND K).
+        if (cls == ExpressionClass::BOUND_BETWEEN) {
+            const auto &bet = filter.expressions[fi]->Cast<BoundBetweenExpression>();
+            if (!bet.input || !bet.lower || !bet.upper) {
+                continue;
+            }
+            idx_t widx = 0;
+            if (!resolve_window_col(*bet.input, widx)) {
+                continue;
+            }
+            const Expression *lo_expr = bet.lower.get();
+            while (lo_expr && lo_expr->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+                const auto &cast = lo_expr->Cast<BoundCastExpression>();
+                if (cast.try_cast || !cast.child || !lo_expr->return_type.IsIntegral() ||
+                    !cast.child->return_type.IsIntegral()) {
+                    lo_expr = nullptr;
+                    break;
+                }
+                lo_expr = cast.child.get();
+            }
+            if (!lo_expr || !lo_expr->return_type.IsIntegral()) {
+                continue;
+            }
+            int64_t lo_val = 0;
+            int64_t hi_val = 0;
+            std::string ignored_fail;
+            if (!TryExtractConstantInt64(*lo_expr, lo_val) ||
+                !TryExtractNonNegativeConstRowsOffset(*bet.upper, hi_val, ignored_fail)) {
+                continue;
+            }
+            if (!bet.lower_inclusive && lo_val == std::numeric_limits<int64_t>::max()) {
+                continue;
+            }
+            const int64_t eff_lo = bet.lower_inclusive ? lo_val : (lo_val + 1);
+            const int64_t eff_hi = bet.upper_inclusive ? hi_val : (hi_val - 1);
+            if (eff_lo > eff_hi) {
+                continue;
+            }
+            if (try_finish_match(fi, widx, hi_val, !bet.upper_inclusive)) {
+                return true;
+            }
+            continue;
+        }
+
+        if (cls != ExpressionClass::BOUND_COMPARISON) {
             continue;
         }
         const auto &cmp = filter.expressions[fi]->Cast<BoundComparisonExpression>();
@@ -870,48 +993,18 @@ bool TryMatchWindowQualifyTopK(const LogicalFilter &filter,
             continue;
         }
 
-        const auto &colref = col_side->Cast<BoundColumnRefExpression>();
-        if (colref.binding.table_index != win.window_index ||
-            colref.binding.column_index >= win.expressions.size()) {
-            continue;
-        }
-        const idx_t widx = colref.binding.column_index;
-        if (!win.expressions[widx] ||
-            win.expressions[widx]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
-            continue;
-        }
-        const auto &wexpr = win.expressions[widx]->Cast<BoundWindowExpression>();
-        TqexTcrWindowFunc func_kind = TQEX_WIN_ROW_NUMBER;
-        std::string ignored_fail;
-        if (!TryMapWindowFunctionKind(wexpr, func_kind, ignored_fail)) {
-            continue;
-        }
-        if (func_kind != TQEX_WIN_ROW_NUMBER && func_kind != TQEX_WIN_RANK &&
-            func_kind != TQEX_WIN_DENSE_RANK) {
-            continue;
-        }
-        if (ClassifyWindowFrame(wexpr, ignored_fail) == TQEX_WIN_FRAME_UNSUPPORTED) {
+        idx_t widx = 0;
+        if (!resolve_window_col(*col_side, widx)) {
             continue;
         }
         int64_t k_val = 0;
+        std::string ignored_fail;
         if (!TryExtractNonNegativeConstRowsOffset(*const_side, k_val, ignored_fail)) {
             continue;
         }
-        if (normalized_cmp == ExpressionType::COMPARE_EQUAL && k_val != 1) {
-            continue;
+        if (try_finish_match(fi, widx, k_val, normalized_cmp == ExpressionType::COMPARE_LESSTHAN)) {
+            return true;
         }
-        if (k_val <= 0) {
-            continue;
-        }
-
-        out_match.matched = true;
-        out_match.window_op = &win;
-        out_match.window_expr_idx = widx;
-        out_match.filter_expr_idx = static_cast<idx_t>(fi);
-        out_match.func_kind = func_kind;
-        out_match.qualify_k = k_val;
-        out_match.strict_lt = (normalized_cmp == ExpressionType::COMPARE_LESSTHAN);
-        return true;
     }
     return false;
 }

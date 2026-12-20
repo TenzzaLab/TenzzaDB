@@ -13,6 +13,8 @@
 
 #include "runtime/tcr_expr_eval.hpp"
 
+#include "duckdb/common/types/interval.hpp"
+
 #include <string>
 
 namespace duckdb {
@@ -108,6 +110,54 @@ bool TryEvalStringRegexpOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &
 bool TryEvalVarcharCaseWhenOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
                                  const BoundCaseExpression &ce, ExprLoweringSite site,
                                  TcrDeviceColumn &out_col);
+
+// Evaluates general GPU Thompson-NFA `REGEXP_REPLACE(s, pat, rew[, opts])` via
+// `tqex_string_regexp_replace_v1` with O(|dict|) pushdown and \0..\9 capture rewrites.
+bool TryEvalGeneralRegexpReplaceOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
+                                      const BoundFunctionExpression &fn, ExprLoweringSite site,
+                                      TcrDeviceColumn &out_col);
+
+// Evaluates fused zero-intermediate string chains (`LENGTH/STRLEN(TRIM/REPLACE/SUBSTR/LOWER/UPPER)`,
+// `LOWER/UPPER(TRIM)`, `TRIM(LOWER/UPPER)`, `LEFT(TRIM)`, `LOWER/UPPER [NOT] LIKE`) in 1 pass
+// via `tqex_string_fused_chain_v1` (with O(|dict|) LocalDict/GlobalDict pushdown).
+bool TryEvalFusedStringChainOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
+                                  const BoundFunctionExpression &fn, ExprLoweringSite site,
+                                  TcrDeviceColumn &out_col);
+
+// Returns true iff `expr` is a fused zero-intermediate string chain (I64/BOOL output or shrinking
+// LEFT(TRIM(s), k)) that needs zero full-width VARCHAR intermediate and should not trigger chunking.
+bool IsZeroIntermediateFusedVarcharExpr(const Expression &expr);
+
+// Low-level zero-copy StoreRef slice runners (used by tcr_chunked_varchar_ops.cpp & tcr_expr_eval.cpp).
+bool TryRunFusedChainDescOnGpu(TcrExecRuntimeState &state, const TcrDeviceColumn &src_col,
+                               const TqexFusedStringChainDesc &desc, const LogicalType &out_ltype,
+                               TqexTcrDType out_dtype, const char *variant_tag,
+                               TcrDeviceColumn &out_col);
+bool TryRunGeneralRegexpReplaceSliceOnGpu(TcrExecRuntimeState &state,
+                                          const TcrDeviceColumn &src_col,
+                                          const std::string &pat, const std::string &rew,
+                                          const std::string &opts, uint64_t row_offset,
+                                          uint64_t row_count, const LogicalType &out_ltype,
+                                          TcrDeviceColumn &out_col);
+bool TryEvalFusedStringChainSliceOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &base_table,
+                                       const BoundFunctionExpression &fn, uint64_t row_offset,
+                                       uint64_t row_count, TcrDeviceColumn &out_col);
+bool CanEvalFusedStringChainOnStoreRef(const TcrDeviceTable &base_table,
+                                       const BoundFunctionExpression &fn,
+                                       size_t &src_col_idx_out);
+
+// Single-pass E3 VM helpers eliminating multi-pass 400-800 MB constant-column allocations.
+TcrDeviceColumn EvalFusedScaleDecimalF64OnGpu(TcrExecRuntimeState &state,
+                                              const TcrDeviceColumn &src_f64, uint8_t scale);
+TcrDeviceColumn EvalFusedDateTruncDayToTsOnGpu(TcrExecRuntimeState &state,
+                                               const TcrDeviceColumn &child,
+                                               const LogicalType &out_type);
+TcrDeviceColumn EvalFusedDateIntervalOnGpu(TcrExecRuntimeState &state,
+                                           const TcrDeviceColumn &tcol, const interval_t &iv,
+                                           bool is_add, const LogicalType &out_type);
+TcrDeviceColumn EvalFusedSelectedBranchIndexOnGpu(TcrExecRuntimeState &state,
+                                                  const TcrDeviceColumn &mask,
+                                                  const TcrDeviceColumn &rank);
 
 } // namespace tqex
 } // namespace duckdb

@@ -6,21 +6,30 @@
 
 #include "runtime/tcr_chunked_varchar_ops.hpp"
 
+#include "planner/expr_cast_policy.hpp"
+#include "planner/regexp_literal.hpp"
+#include "runtime/string_expr_variants.hpp"
+#include "runtime/tcr_expr_eval_ext.hpp"
 #include "runtime/tcr_fragment_ops_agg_ext.hpp"
 #include "runtime/tcr_primitives_api.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/interval.hpp"
+#include "duckdb/common/types/string_type.hpp"
+#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -88,6 +97,15 @@ bool ExprRefsAnyVarcharStoreRef(const TcrDeviceTable &input, const Expression &e
 // `needs_proactive_chunk` if any non-shrinking transform operates directly on an unshrunk VARCHAR.
 bool AnalyzeVarcharTransformShape(const Expression &expr, bool &any_xform,
                                   bool &needs_proactive_chunk) {
+    // Fused zero-intermediate string chains (LENGTH/STRLEN of TRIM/REPLACE/SUBSTR/LOWER/UPPER,
+    // LOWER/UPPER LIKE, or shrinking LEFT(TRIM(s), k)) never allocate a full-width intermediate
+    // VARCHAR buffer and run directly in O(|dict|) on compressed StoreRef without chunking.
+    if (IsZeroIntermediateFusedVarcharExpr(expr)) {
+        if (expr.return_type.id() == LogicalTypeId::VARCHAR) {
+            any_xform = true;
+        }
+        return false;
+    }
     const ExpressionClass cls = expr.GetExpressionClass();
     if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF) {
         return expr.return_type.id() == LogicalTypeId::VARCHAR;
@@ -208,6 +226,315 @@ TcrDeviceTable SliceChunkTableOnGpu(const TcrDeviceTable &src,
     }
 }
 
+bool HasBinaryVarcharCollationLocal(const LogicalType &t) {
+    return t.id() != LogicalTypeId::VARCHAR || StringType::GetCollation(t).empty();
+}
+
+bool TryExtractConstStrChunkLocal(ClientContext *client_opt, const Expression &e, bool &is_null,
+                                  std::string &out_val) {
+    if (expr_lower_detail::TryExtractConstVarchar(e, is_null, out_val)) return true;
+    if (client_opt == nullptr || !e.IsFoldable() || !e.IsScalar() || e.IsVolatile()) return false;
+    Value v;
+    if (!ExpressionExecutor::TryEvaluateScalar(*client_opt, e, v)) return false;
+    if (v.IsNull()) {
+        is_null = true;
+        out_val.clear();
+        return true;
+    }
+    if (v.type().id() != LogicalTypeId::VARCHAR) return false;
+    is_null = false;
+    out_val = StringValue::Get(v);
+    return true;
+}
+
+bool TryExtractConstI64ChunkLocal(ClientContext *client_opt, const Expression &e, bool &is_null,
+                                  int64_t &out_val) {
+    if (expr_lower_detail::IsNullConstExpr(e)) {
+        is_null = true;
+        out_val = 0LL;
+        return true;
+    }
+    is_null = false;
+    if (expr_lower_detail::TryExtractConstInt64(e, out_val)) return true;
+    if (client_opt == nullptr || !e.IsFoldable() || !e.IsScalar() || e.IsVolatile()) return false;
+    Value v;
+    if (!ExpressionExecutor::TryEvaluateScalar(*client_opt, e, v)) return false;
+    if (v.IsNull()) {
+        is_null = true;
+        out_val = 0LL;
+        return true;
+    }
+    if (!v.type().IsIntegral()) return false;
+    try {
+        out_val = v.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ResolveDirectStoreVarcharColLocal(const TcrDeviceTable &table, const Expression &expr,
+                                       size_t &col_idx_out) {
+    idx_t ci = 0;
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        if (!table.FindColumnByBinding(expr.Cast<BoundColumnRefExpression>().binding, ci)) {
+            return false;
+        }
+    } else if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        ci = expr.Cast<BoundReferenceExpression>().index;
+    } else {
+        return false;
+    }
+    if (ci >= table.columns.size()) return false;
+    const TcrDeviceColumn &col = table.columns[ci];
+    if (col.dtype != TQEX_TCR_VARCHAR || !col.IsStoreRef()) return false;
+    col_idx_out = static_cast<size_t>(ci);
+    return true;
+}
+
+struct SingleOpSliceSpec {
+    TqexFusedStringChainDesc desc;
+    std::string arg0;
+    std::string arg1;
+    bool const_null;
+    SingleOpSliceSpec() : const_null(false) { std::memset(&desc, 0, sizeof(desc)); }
+    void Sync() {
+        desc.arg0_bytes = arg0.empty() ? nullptr : reinterpret_cast<const uint8_t *>(arg0.data());
+        desc.arg0_len = static_cast<uint32_t>(arg0.size());
+        desc.arg1_bytes = arg1.empty() ? nullptr : reinterpret_cast<const uint8_t *>(arg1.data());
+        desc.arg1_len = static_cast<uint32_t>(arg1.size());
+    }
+};
+
+bool MatchSingleOpDirectSlice(ClientContext *client_opt, const BoundFunctionExpression &fn,
+                              SingleOpSliceSpec &out) {
+    out = SingleOpSliceSpec();
+    if (fn.return_type.id() != LogicalTypeId::VARCHAR ||
+        !HasBinaryVarcharCollationLocal(fn.return_type) || fn.children.empty() || !fn.children[0] ||
+        fn.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
+        !HasBinaryVarcharCollationLocal(fn.children[0]->return_type)) {
+        return false;
+    }
+    const std::string lname = StringUtil::Lower(fn.function.name);
+    if ((lname == "lower" || lname == "lcase" || lname == "upper" || lname == "ucase") &&
+        fn.children.size() == 1u) {
+        out.desc.chain_kind = (lname == "upper" || lname == "ucase") ? TQEX_STR_CHAIN_SLICE_UPPER
+                                                                     : TQEX_STR_CHAIN_SLICE_LOWER;
+        return true;
+    }
+    if ((lname == "trim" || lname == "btrim" || lname == "ltrim" || lname == "rtrim") &&
+        (fn.children.size() == 1u || fn.children.size() == 2u)) {
+        out.desc.trim_side_flags = (lname == "ltrim") ? 1u : ((lname == "rtrim") ? 2u : 3u);
+        if (fn.children.size() == 1u) {
+            out.desc.chain_kind = TQEX_STR_CHAIN_SLICE_TRIM_WS;
+            return true;
+        }
+        if (fn.children[1] && fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
+            HasBinaryVarcharCollationLocal(fn.children[1]->return_type)) {
+            bool cn = false;
+            if (TryExtractConstStrChunkLocal(client_opt, *fn.children[1], cn, out.arg0)) {
+                out.const_null = cn;
+                out.desc.chain_kind = TQEX_STR_CHAIN_SLICE_TRIM_CHARS;
+                out.Sync();
+                return true;
+            }
+        }
+        return false;
+    }
+    if ((lname == "substring" || lname == "substr") &&
+        (fn.children.size() == 2u || fn.children.size() == 3u) && fn.children[1]) {
+        bool sn = false, ln = false;
+        int64_t sp = 1LL, sl = -1LL;
+        const bool ok_s = TryExtractConstI64ChunkLocal(client_opt, *fn.children[1], sn, sp);
+        const bool ok_l = (fn.children.size() == 2u) ||
+                          (fn.children[2] &&
+                           TryExtractConstI64ChunkLocal(client_opt, *fn.children[2], ln, sl));
+        if (ok_s && ok_l) {
+            out.const_null = sn || ln;
+            out.desc.chain_kind = TQEX_STR_CHAIN_SLICE_SUBSTR;
+            out.desc.slice_mode = 0u;
+            out.desc.start_pos = sp;
+            out.desc.slice_len = (fn.children.size() == 2u) ? -1LL : (sl < 0LL ? 0LL : sl);
+            return true;
+        }
+        return false;
+    }
+    if ((lname == "left" || lname == "right") && fn.children.size() == 2u && fn.children[1]) {
+        bool nn = false;
+        int64_t nv = 0LL;
+        if (TryExtractConstI64ChunkLocal(client_opt, *fn.children[1], nn, nv)) {
+            out.const_null = nn;
+            out.desc.chain_kind = TQEX_STR_CHAIN_SLICE_SUBSTR;
+            out.desc.slice_mode = (lname == "left") ? 1u : 2u;
+            out.desc.slice_len = nv;
+            return true;
+        }
+        return false;
+    }
+    if (lname == "replace" && fn.children.size() == 3u && fn.children[1] && fn.children[2] &&
+        fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
+        fn.children[2]->return_type.id() == LogicalTypeId::VARCHAR) {
+        bool fn_null = false, tn_null = false;
+        if (TryExtractConstStrChunkLocal(client_opt, *fn.children[1], fn_null, out.arg0) &&
+            TryExtractConstStrChunkLocal(client_opt, *fn.children[2], tn_null, out.arg1)) {
+            out.const_null = fn_null || tn_null;
+            out.desc.chain_kind = TQEX_STR_CHAIN_SLICE_REPLACE;
+            out.Sync();
+            return true;
+        }
+        return false;
+    }
+    if (lname == "split_part" && fn.children.size() == 3u && fn.children[1] && fn.children[2] &&
+        fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR) {
+        bool dn = false, in = false;
+        int64_t iv = 0LL;
+        if (TryExtractConstStrChunkLocal(client_opt, *fn.children[1], dn, out.arg0) &&
+            TryExtractConstI64ChunkLocal(client_opt, *fn.children[2], in, iv) &&
+            (dn || in || iv != 0LL)) {
+            out.const_null = dn || in;
+            out.desc.chain_kind = TQEX_STR_CHAIN_SLICE_SPLIT_PART;
+            out.desc.start_pos = iv;
+            out.Sync();
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
+bool MatchRegexpReplaceDirectSlice(ClientContext *client_opt, const BoundFunctionExpression &fn,
+                                   std::string &pat, std::string &rew, std::string &opts,
+                                   bool &null_res) {
+    if (!StringUtil::CIEquals(fn.function.name, "regexp_replace") ||
+        (fn.children.size() != 3u && fn.children.size() != 4u) ||
+        fn.return_type.id() != LogicalTypeId::VARCHAR ||
+        !HasBinaryVarcharCollationLocal(fn.return_type)) {
+        return false;
+    }
+    opts.clear();
+    null_res = false;
+    for (size_t i = 0u; i < fn.children.size(); ++i) {
+        if (!fn.children[i] || fn.children[i]->return_type.id() != LogicalTypeId::VARCHAR ||
+            !HasBinaryVarcharCollationLocal(fn.children[i]->return_type)) {
+            return false;
+        }
+        if (i == 0u) continue;
+        bool is_n = false;
+        std::string &val = (i == 1u) ? pat : ((i == 2u) ? rew : opts);
+        if (!TryExtractConstStrChunkLocal(client_opt, *fn.children[i], is_n, val)) return false;
+        null_res = null_res || is_n;
+    }
+    if (null_res) return true;
+    std::string fail_reason;
+    return ValidateGeneralRegexpReplace(pat, rew, opts, fail_reason);
+}
+
+bool CanDirectSliceExprLocal(const TcrDeviceTable &base_table, const Expression &expr) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
+    const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+    size_t col_idx = 0u;
+    if (CanEvalFusedStringChainOnStoreRef(base_table, fn, col_idx)) return true;
+    if (GetStringFusedChainV1Fn() != nullptr) {
+        SingleOpSliceSpec sp;
+        if (MatchSingleOpDirectSlice(nullptr, fn, sp) &&
+            ResolveDirectStoreVarcharColLocal(base_table, *fn.children[0], col_idx)) {
+            return true;
+        }
+    }
+    if (GetStringRegexpReplaceV1Fn() != nullptr && !fn.children.empty() && fn.children[0]) {
+        std::string pat, rew, opts;
+        bool null_res = false;
+        if (MatchRegexpReplaceDirectSlice(nullptr, fn, pat, rew, opts, null_res) &&
+            ResolveDirectStoreVarcharColLocal(base_table, *fn.children[0], col_idx)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool TryEvalDirectSliceExprLocal(TcrExecRuntimeState &state, const TcrDeviceTable &base_table,
+                                 const Expression &expr, uint64_t row_offset, uint64_t row_count,
+                                 TcrDeviceColumn &out_col) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
+    const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+    if (TryEvalFusedStringChainSliceOnGpu(state, base_table, fn, row_offset, row_count, out_col)) {
+        return true;
+    }
+    size_t col_idx = 0u;
+    SingleOpSliceSpec sp;
+    if (GetStringFusedChainV1Fn() != nullptr &&
+        MatchSingleOpDirectSlice(&state.exec_ctx.client, fn, sp) &&
+        ResolveDirectStoreVarcharColLocal(base_table, *fn.children[0], col_idx)) {
+        if (sp.const_null) {
+            out_col = MakeAllNullColumnOnGpu(fn.return_type, row_count, state.device_id);
+            return true;
+        }
+        sp.desc.slice_row_offset = row_offset;
+        sp.desc.slice_row_count = row_count;
+        return TryRunFusedChainDescOnGpu(state, base_table.columns[col_idx], sp.desc, fn.return_type,
+                                         TQEX_TCR_VARCHAR, "str.slice_stream", out_col);
+    }
+    std::string pat, rew, opts;
+    bool null_res = false;
+    if (GetStringRegexpReplaceV1Fn() != nullptr && !fn.children.empty() && fn.children[0] &&
+        MatchRegexpReplaceDirectSlice(&state.exec_ctx.client, fn, pat, rew, opts, null_res) &&
+        ResolveDirectStoreVarcharColLocal(base_table, *fn.children[0], col_idx)) {
+        if (null_res) {
+            out_col = MakeAllNullColumnOnGpu(fn.return_type, row_count, state.device_id);
+            return true;
+        }
+        return TryRunGeneralRegexpReplaceSliceOnGpu(state, base_table.columns[col_idx], pat, rew,
+                                                    opts, row_offset, row_count, fn.return_type,
+                                                    out_col);
+    }
+    return false;
+}
+
+// Evaluates bottom projection `bottom_proj` directly over contiguous rows [pos, pos + want) of
+// `base_table`: direct-slice StoreRef VARCHAR transforms stream straight from compressed StoreRef
+// (ZERO GatherTcrColumn raw unpack!), while any remaining columns are gathered once.
+bool EvalBottomProjDirectSliceChunk(TcrExecRuntimeState &state, const TcrDeviceTable &base_table,
+                                    const TcrExecNode &bottom_proj,
+                                    const std::vector<uint8_t> &direct_expr_mask,
+                                    const std::vector<uint8_t> &fallback_used_cols,
+                                    bool any_non_direct, uint64_t pos, uint64_t &want_inout,
+                                    TcrDeviceTable &proj_out) {
+    TcrDeviceTable slice_tbl;
+    if (any_non_direct) {
+        slice_tbl = SliceChunkTableOnGpu(base_table, fallback_used_cols, nullptr, pos, want_inout,
+                                         state.device_id);
+    }
+    const uint64_t cur_n = want_inout;
+    proj_out = TcrDeviceTable();
+    proj_out.row_count = cur_n;
+    proj_out.device_id = state.device_id;
+    proj_out.bindings = bottom_proj.output_bindings;
+    proj_out.columns.reserve(bottom_proj.expressions.size());
+    for (size_t i = 0u; i < bottom_proj.expressions.size(); ++i) {
+        const Expression &e = *bottom_proj.expressions[i];
+        if (i < direct_expr_mask.size() && direct_expr_mask[i] != 0u) {
+            TcrDeviceColumn col;
+            if (TryEvalDirectSliceExprLocal(state, base_table, e, pos, cur_n, col)) {
+                proj_out.columns.push_back(std::move(col));
+                continue;
+            }
+            // Rare fallback (e.g. invalid UTF-8 on case op): gather ONLY this expr's columns.
+            std::vector<uint8_t> one_used(base_table.columns.size(), 0u);
+            CollectUsedColsInExpr(base_table, e, one_used);
+            uint64_t tmp_n = cur_n;
+            TcrDeviceTable one_slice =
+                SliceChunkTableOnGpu(base_table, one_used, nullptr, pos, tmp_n, state.device_id);
+            if (tmp_n != cur_n) return false;
+            proj_out.columns.push_back(
+                EvaluateExprOnGpu(state, one_slice, e, ExprLoweringSite::PROJECTION));
+        } else {
+            proj_out.columns.push_back(
+                EvaluateExprOnGpu(state, slice_tbl, e, ExprLoweringSite::PROJECTION));
+        }
+    }
+    return true;
+}
+
 uint64_t TableVarcharBytes(const TcrDeviceTable &tbl) {
     uint64_t total = 0ULL;
     for (size_t c = 0u; c < tbl.columns.size(); ++c) {
@@ -242,6 +569,7 @@ bool EvalChunkedFixedExprCore(TcrExecRuntimeState &state, const TcrDeviceTable &
         return false;
     }
 
+    const bool direct_expr_slice = CanDirectSliceExprLocal(input, expr);
     std::vector<TcrDeviceTable> chunk_outputs;
     uint64_t pos = 0ULL;
     uint64_t adaptive_chunk = std::min<uint64_t>(kDefaultChunkRows, input.row_count);
@@ -249,10 +577,14 @@ bool EvalChunkedFixedExprCore(TcrExecRuntimeState &state, const TcrDeviceTable &
         CheckQueryCancelled(state.exec_ctx.client);
         uint64_t want = std::min<uint64_t>(adaptive_chunk, input.row_count - pos);
         while (true) {
-            TcrDeviceTable chunk_in =
-                SliceChunkTableOnGpu(input, used_cols, nullptr, pos, want, state.device_id);
             try {
-                TcrDeviceColumn chunk_col = EvaluateExprOnGpu(state, chunk_in, expr, site);
+                TcrDeviceColumn chunk_col;
+                if (!direct_expr_slice ||
+                    !TryEvalDirectSliceExprLocal(state, input, expr, pos, want, chunk_col)) {
+                    TcrDeviceTable chunk_in =
+                        SliceChunkTableOnGpu(input, used_cols, nullptr, pos, want, state.device_id);
+                    chunk_col = EvaluateExprOnGpu(state, chunk_in, expr, site);
+                }
                 TcrDeviceTable one_col;
                 one_col.row_count = chunk_col.row_count;
                 one_col.device_id = state.device_id;
@@ -695,6 +1027,29 @@ bool TryExecuteChunkedVarcharAggregateOnBase(TcrExecRuntimeState &state,
         return true;
     }
 
+    // Identify bottom-projection expressions that can stream directly from compressed StoreRef
+    // when rows are contiguous (`d_active_ids == nullptr`), eliminating GatherTcrColumn raw unpack.
+    bool use_direct_bottom_proj = false;
+    bool any_non_direct_bottom = false;
+    std::vector<uint8_t> direct_bottom_mask;
+    std::vector<uint8_t> non_direct_used_cols(base_table.columns.size(), 0u);
+    if (d_active_ids == nullptr && !proj_chain.empty() && proj_chain.back() != nullptr &&
+        state.forced_variant.empty()) {
+        const TcrExecNode &bp = *proj_chain.back();
+        direct_bottom_mask.assign(bp.expressions.size(), 0u);
+        for (size_t i = 0u; i < bp.expressions.size(); ++i) {
+            if (bp.expressions[i] && CanDirectSliceExprLocal(base_table, *bp.expressions[i])) {
+                direct_bottom_mask[i] = 1u;
+                use_direct_bottom_proj = true;
+            } else {
+                any_non_direct_bottom = true;
+                if (bp.expressions[i]) {
+                    CollectUsedColsInExpr(base_table, *bp.expressions[i], non_direct_used_cols);
+                }
+            }
+        }
+    }
+
     std::vector<TcrDeviceTable> partials;
     uint64_t partials_vbytes = 0ULL;
     uint64_t pos = 0ULL;
@@ -704,11 +1059,19 @@ bool TryExecuteChunkedVarcharAggregateOnBase(TcrExecRuntimeState &state,
         CheckQueryCancelled(state.exec_ctx.client);
         uint64_t want = std::min<uint64_t>(adaptive_chunk, active_rows - pos);
         while (true) {
-            TcrDeviceTable chunk =
-                SliceChunkTableOnGpu(base_table, used_cols, d_active_ids, pos, want,
-                                     state.device_id);
             try {
-                for (size_t p = proj_chain.size(); p > 0u; --p) {
+                TcrDeviceTable chunk;
+                size_t start_proj = proj_chain.size();
+                if (use_direct_bottom_proj &&
+                    EvalBottomProjDirectSliceChunk(state, base_table, *proj_chain.back(),
+                                                   direct_bottom_mask, non_direct_used_cols,
+                                                   any_non_direct_bottom, pos, want, chunk)) {
+                    start_proj = proj_chain.size() - 1u;
+                } else {
+                    chunk = SliceChunkTableOnGpu(base_table, used_cols, d_active_ids, pos, want,
+                                                 state.device_id);
+                }
+                for (size_t p = start_proj; p > 0u; --p) {
                     chunk = ExecuteProjectionNodeWithInput(state, *proj_chain[p - 1u],
                                                            std::move(chunk));
                 }
@@ -856,6 +1219,27 @@ bool TryExecuteChunkedVarcharTopNOnBase(TcrExecRuntimeState &state, const TcrExe
         return true;
     }
 
+    bool use_direct_bottom_proj = false;
+    bool any_non_direct_bottom = false;
+    std::vector<uint8_t> direct_bottom_mask;
+    std::vector<uint8_t> non_direct_used_cols(base_table.columns.size(), 0u);
+    if (d_active_ids == nullptr && !proj_chain.empty() && proj_chain.back() != nullptr &&
+        state.forced_variant.empty()) {
+        const TcrExecNode &bp = *proj_chain.back();
+        direct_bottom_mask.assign(bp.expressions.size(), 0u);
+        for (size_t i = 0u; i < bp.expressions.size(); ++i) {
+            if (bp.expressions[i] && CanDirectSliceExprLocal(base_table, *bp.expressions[i])) {
+                direct_bottom_mask[i] = 1u;
+                use_direct_bottom_proj = true;
+            } else {
+                any_non_direct_bottom = true;
+                if (bp.expressions[i]) {
+                    CollectUsedColsInExpr(base_table, *bp.expressions[i], non_direct_used_cols);
+                }
+            }
+        }
+    }
+
     std::vector<TcrDeviceTable> partials;
     uint64_t pos = 0ULL;
     uint64_t adaptive_chunk = std::min<uint64_t>(kDefaultChunkRows, active_rows);
@@ -863,11 +1247,19 @@ bool TryExecuteChunkedVarcharTopNOnBase(TcrExecRuntimeState &state, const TcrExe
         CheckQueryCancelled(state.exec_ctx.client);
         uint64_t want = std::min<uint64_t>(adaptive_chunk, active_rows - pos);
         while (true) {
-            TcrDeviceTable chunk =
-                SliceChunkTableOnGpu(base_table, used_cols, d_active_ids, pos, want,
-                                     state.device_id);
             try {
-                for (size_t p = proj_chain.size(); p > 0u; --p) {
+                TcrDeviceTable chunk;
+                size_t start_proj = proj_chain.size();
+                if (use_direct_bottom_proj &&
+                    EvalBottomProjDirectSliceChunk(state, base_table, *proj_chain.back(),
+                                                   direct_bottom_mask, non_direct_used_cols,
+                                                   any_non_direct_bottom, pos, want, chunk)) {
+                    start_proj = proj_chain.size() - 1u;
+                } else {
+                    chunk = SliceChunkTableOnGpu(base_table, used_cols, d_active_ids, pos, want,
+                                                 state.device_id);
+                }
+                for (size_t p = start_proj; p > 0u; --p) {
                     chunk = ExecuteProjectionNodeWithInput(state, *proj_chain[p - 1u],
                                                            std::move(chunk));
                 }
@@ -898,6 +1290,195 @@ bool TryExecuteChunkedVarcharTopNOnBase(TcrExecRuntimeState &state, const TcrExe
                                               topn_node.output_bindings);
     out_table = ExecuteSortOrTopNNodeOnTable(state, topn_node, std::move(cat));
     return true;
+}
+
+// ============================================================================
+// Single-Pass E3 VM Helpers (Zero Constant-Column Allocation)
+// ============================================================================
+
+TcrDeviceColumn EvalFusedScaleDecimalF64OnGpu(TcrExecRuntimeState &state,
+                                              const TcrDeviceColumn &src_f64, uint8_t scale) {
+    if (scale == 0u || src_f64.row_count == 0ULL) return ShareTcrColumn(src_f64);
+    const double divisor = std::pow(10.0, static_cast<double>(scale));
+    TqexExprProgramDesc prog;
+    std::memset(&prog, 0, sizeof(prog));
+    prog.num_instructions = 3u;
+    prog.output_reg = 2u;
+    prog.output_dtype = TQEX_TCR_F64;
+    prog.num_inputs = 1u;
+    prog.max_live_regs = 3u;
+    prog.instructions[0].opcode = TQEX_EOP_COLUMN;
+    prog.instructions[0].dst_reg = 0u;
+    prog.instructions[0].src0_reg = 0u;
+    prog.instructions[0].result_type = TQEX_TCR_F64;
+    prog.instructions[1].opcode = TQEX_EOP_CONSTANT;
+    prog.instructions[1].dst_reg = 1u;
+    prog.instructions[1].result_type = TQEX_TCR_F64;
+    std::memcpy(&prog.instructions[1].imm_i64, &divisor, sizeof(divisor));
+    prog.instructions[2].opcode = TQEX_EOP_DIVIDE;
+    prog.instructions[2].dst_reg = 2u;
+    prog.instructions[2].src0_reg = 0u;
+    prog.instructions[2].src1_reg = 1u;
+    prog.instructions[2].result_type = TQEX_TCR_F64;
+    std::vector<const TcrDeviceColumn *> ins(1u, &src_f64);
+    return RunCompiledProgramOnGpu(state, prog, ins, LogicalType::DOUBLE);
+}
+
+TcrDeviceColumn EvalFusedDateTruncDayToTsOnGpu(TcrExecRuntimeState &state,
+                                               const TcrDeviceColumn &child,
+                                               const LogicalType &out_type) {
+    uint64_t cast_meta = 0u;
+    if (!PlanGpuCast(LogicalType::DATE, LogicalType::TIMESTAMP, cast_meta)) {
+        return CastColumnOnGpu(state, child, out_type);
+    }
+    TqexExprProgramDesc prog;
+    std::memset(&prog, 0, sizeof(prog));
+    prog.num_instructions = 3u;
+    prog.output_reg = 2u;
+    prog.output_dtype = TQEX_TCR_I64;
+    prog.num_inputs = 1u;
+    prog.max_live_regs = 3u;
+    prog.instructions[0].opcode = TQEX_EOP_COLUMN;
+    prog.instructions[0].dst_reg = 0u;
+    prog.instructions[0].src0_reg = 0u;
+    prog.instructions[0].result_type = static_cast<uint8_t>(child.dtype);
+    prog.instructions[1].opcode = TQEX_EOP_DATE_TRUNC_DAY;
+    prog.instructions[1].dst_reg = 1u;
+    prog.instructions[1].src0_reg = 0u;
+    prog.instructions[1].result_type = TQEX_TCR_I32;
+    prog.instructions[1].aux_u8 = static_cast<uint8_t>(child.dtype);
+    prog.instructions[2].opcode = TQEX_EOP_CAST;
+    prog.instructions[2].dst_reg = 2u;
+    prog.instructions[2].src0_reg = 1u;
+    prog.instructions[2].result_type = TQEX_TCR_I64;
+    prog.instructions[2].flags = static_cast<uint8_t>(tqex_expr_cast::kLogicalCast |
+                                                      TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW);
+    prog.instructions[2].imm_u64 = cast_meta;
+    std::vector<const TcrDeviceColumn *> ins(1u, &child);
+    return RunCompiledProgramOnGpu(state, prog, ins, out_type);
+}
+
+TcrDeviceColumn EvalFusedDateIntervalOnGpu(TcrExecRuntimeState &state,
+                                           const TcrDeviceColumn &tcol, const interval_t &iv,
+                                           bool is_add, const LogicalType &out_type) {
+    const TqexTcrDType out_tdt =
+        (out_type.id() == LogicalTypeId::DATE) ? TQEX_TCR_I32 : TQEX_TCR_I64;
+    const TqexExprOp aop = is_add ? TQEX_EOP_ADD : TQEX_EOP_SUBTRACT;
+    const int64_t eff_months =
+        is_add ? static_cast<int64_t>(iv.months) : -static_cast<int64_t>(iv.months);
+
+    TqexExprProgramDesc prog;
+    std::memset(&prog, 0, sizeof(prog));
+    uint16_t pc = 0u;
+    prog.instructions[pc].opcode = TQEX_EOP_COLUMN;
+    prog.instructions[pc].dst_reg = 0u;
+    prog.instructions[pc].src0_reg = 0u;
+    prog.instructions[pc].result_type = static_cast<uint8_t>(tcol.dtype);
+    uint8_t cur_reg = 0u;
+    ++pc;
+
+    if (eff_months != 0LL) {
+        prog.instructions[pc].opcode = TQEX_EOP_ADD_MONTHS_INTERVAL;
+        prog.instructions[pc].dst_reg = static_cast<uint8_t>(pc);
+        prog.instructions[pc].src0_reg = cur_reg;
+        prog.instructions[pc].src1_reg = 0xFFu;
+        prog.instructions[pc].result_type = static_cast<uint8_t>(out_tdt);
+        prog.instructions[pc].flags = TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW;
+        prog.instructions[pc].imm_i64 = eff_months;
+        cur_reg = static_cast<uint8_t>(pc++);
+    } else if (tcol.dtype != out_tdt) {
+        uint64_t cast_meta = 0u;
+        if (PlanGpuCast(tcol.logical_type, out_type, cast_meta)) {
+            prog.instructions[pc].opcode = TQEX_EOP_CAST;
+            prog.instructions[pc].dst_reg = static_cast<uint8_t>(pc);
+            prog.instructions[pc].src0_reg = cur_reg;
+            prog.instructions[pc].result_type = static_cast<uint8_t>(out_tdt);
+            prog.instructions[pc].flags = static_cast<uint8_t>(
+                TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW |
+                (cast_meta ? tqex_expr_cast::kLogicalCast : 0u));
+            prog.instructions[pc].imm_u64 = cast_meta;
+            cur_reg = static_cast<uint8_t>(pc++);
+        }
+    }
+
+    if (out_tdt == TQEX_TCR_I32 && iv.days != 0) {
+        const uint8_t creg = static_cast<uint8_t>(pc);
+        prog.instructions[pc].opcode = TQEX_EOP_CONSTANT;
+        prog.instructions[pc].dst_reg = creg;
+        prog.instructions[pc].result_type = TQEX_TCR_I32;
+        prog.instructions[pc].imm_i64 = static_cast<int64_t>(iv.days);
+        ++pc;
+        prog.instructions[pc].opcode = static_cast<uint8_t>(aop);
+        prog.instructions[pc].dst_reg = static_cast<uint8_t>(pc);
+        prog.instructions[pc].src0_reg = cur_reg;
+        prog.instructions[pc].src1_reg = creg;
+        prog.instructions[pc].result_type = TQEX_TCR_I32;
+        prog.instructions[pc].flags = TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW;
+        cur_reg = static_cast<uint8_t>(pc++);
+    } else if (out_tdt == TQEX_TCR_I64 && (iv.days != 0 || iv.micros != 0LL)) {
+        const int64_t total_us =
+            static_cast<int64_t>(iv.days) * Interval::MICROS_PER_DAY + iv.micros;
+        const uint8_t creg = static_cast<uint8_t>(pc);
+        prog.instructions[pc].opcode = TQEX_EOP_CONSTANT;
+        prog.instructions[pc].dst_reg = creg;
+        prog.instructions[pc].result_type = TQEX_TCR_I64;
+        prog.instructions[pc].imm_i64 = total_us;
+        ++pc;
+        prog.instructions[pc].opcode = static_cast<uint8_t>(aop);
+        prog.instructions[pc].dst_reg = static_cast<uint8_t>(pc);
+        prog.instructions[pc].src0_reg = cur_reg;
+        prog.instructions[pc].src1_reg = creg;
+        prog.instructions[pc].result_type = TQEX_TCR_I64;
+        prog.instructions[pc].flags = TQEX_EXPR_INSTR_FLAG_CHECKED_OVERFLOW;
+        cur_reg = static_cast<uint8_t>(pc++);
+    }
+
+    if (pc == 1u) {
+        TcrDeviceColumn out = ShareTcrColumn(tcol);
+        out.logical_type = out_type;
+        return out;
+    }
+    prog.num_instructions = pc;
+    prog.output_reg = cur_reg;
+    prog.output_dtype = static_cast<uint8_t>(out_tdt);
+    prog.num_inputs = 1u;
+    prog.max_live_regs = static_cast<uint8_t>(pc);
+    std::vector<const TcrDeviceColumn *> ins(1u, &tcol);
+    return RunCompiledProgramOnGpu(state, prog, ins, out_type);
+}
+
+TcrDeviceColumn EvalFusedSelectedBranchIndexOnGpu(TcrExecRuntimeState &state,
+                                                  const TcrDeviceColumn &mask,
+                                                  const TcrDeviceColumn &rank) {
+    TqexExprProgramDesc prog;
+    std::memset(&prog, 0, sizeof(prog));
+    prog.num_instructions = 4u;
+    prog.output_reg = 3u;
+    prog.output_dtype = TQEX_TCR_I32;
+    prog.num_inputs = 2u;
+    prog.max_live_regs = 4u;
+    prog.instructions[0].opcode = TQEX_EOP_COLUMN;
+    prog.instructions[0].dst_reg = 0u;
+    prog.instructions[0].src0_reg = 0u;
+    prog.instructions[0].result_type = TQEX_TCR_BOOL;
+    prog.instructions[1].opcode = TQEX_EOP_COLUMN;
+    prog.instructions[1].dst_reg = 1u;
+    prog.instructions[1].src0_reg = 1u;
+    prog.instructions[1].result_type = TQEX_TCR_I32;
+    prog.instructions[2].opcode = TQEX_EOP_CONSTANT;
+    prog.instructions[2].dst_reg = 2u;
+    prog.instructions[2].result_type = TQEX_TCR_I32;
+    prog.instructions[2].imm_i64 = -1LL;
+    prog.instructions[3].opcode = TQEX_EOP_CASE_WHEN;
+    prog.instructions[3].dst_reg = 3u;
+    prog.instructions[3].src0_reg = 0u;
+    prog.instructions[3].src1_reg = 1u;
+    prog.instructions[3].src2_reg = 2u;
+    prog.instructions[3].result_type = TQEX_TCR_I32;
+    std::vector<const TcrDeviceColumn *> ins;
+    ins.push_back(&mask);
+    ins.push_back(&rank);
+    return RunCompiledProgramOnGpu(state, prog, ins, LogicalType::INTEGER);
 }
 
 } // namespace tqex

@@ -270,13 +270,18 @@ template <ExtFoldMode mode>
 __global__ void ExtFoldIntegralKernel(ExtFoldLane lane, const uint64_t *global_filter,
                                        const uint32_t *gids, uint64_t rows, uint32_t groups,
                                        uint64_t safe_high, ExtFoldState *out, uint32_t *need_order) {
-    __shared__ ExtFoldState block[mode == ExtFoldMode::Direct ? 1u : kBlockThreads];
+    __shared__ ExtFoldState block[kBlockThreads];
+    __shared__ uint32_t s_gid[mode == ExtFoldMode::Direct ? kBlockThreads : 1u];
     const uint32_t tid = threadIdx.x;
     const uint32_t fields = lane.fields;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     ExtFoldState part{};
     if constexpr (mode == ExtFoldMode::Shared) {
         if (tid < groups) block[tid] = ExtFoldState{};
+        __syncthreads();
+    } else if constexpr (mode == ExtFoldMode::Direct) {
+        s_gid[tid] = kInvalidGroupId;
+        block[tid] = ExtFoldState{};
         __syncthreads();
     }
     for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; r < rows; r += stride) {
@@ -303,9 +308,20 @@ __global__ void ExtFoldIntegralKernel(ExtFoldLane lane, const uint64_t *global_f
                 item.parity = v.lo;
             }
         }
-        if constexpr (mode == ExtFoldMode::Scalar) MergeExtFold(part, item, fields);
-        else if constexpr (mode == ExtFoldMode::Shared) PublishExtFold(block[g], item, fields);
-        else PublishExtFold(out[g], item, fields);
+        if constexpr (mode == ExtFoldMode::Scalar) {
+            MergeExtFold(part, item, fields);
+        } else if constexpr (mode == ExtFoldMode::Shared) {
+            PublishExtFold(block[g], item, fields);
+        } else {
+            const uint32_t cs = (g ^ (g >> 8u)) & (kBlockThreads - 1u);
+            uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cs]);
+            if (owner == kInvalidGroupId) {
+                const uint32_t prev = atomicCAS(&s_gid[cs], kInvalidGroupId, g);
+                owner = (prev == kInvalidGroupId) ? g : prev;
+            }
+            if (owner == g) PublishExtFold(block[cs], item, fields);
+            else PublishExtFold(out[g], item, fields);
+        }
     }
     if constexpr (mode == ExtFoldMode::Scalar) {
         block[tid] = part;
@@ -318,6 +334,10 @@ __global__ void ExtFoldIntegralKernel(ExtFoldLane lane, const uint64_t *global_f
     } else if constexpr (mode == ExtFoldMode::Shared) {
         __syncthreads();
         if (tid < groups) PublishExtFold(out[tid], block[tid], fields);
+    } else {
+        __syncthreads();
+        const uint32_t g = s_gid[tid];
+        if (g != kInvalidGroupId) PublishExtFold(out[g], block[tid], fields);
     }
 }
 

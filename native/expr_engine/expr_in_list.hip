@@ -11,6 +11,9 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "expr_engine/expr_bytecode_vm.hpp"
+#define TQEX_EXPR_FAST_ONLY_STRFTIME 1
+#include "expr_engine/expr_fast_kernels.hpp"
+#undef TQEX_EXPR_FAST_ONLY_STRFTIME
 #include "include/tqex_expr_engine_c_api.h"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
@@ -172,9 +175,18 @@ struct VarcharSrcDev {
     tqex_gpu_store_internal::FlexStrColDev flex{};
 };
 
+struct VarcharDictInMeta {
+    bool eligible = false;
+    uint8_t is_global_dict = 0u;
+    uint32_t total_entries = 0u;
+    std::vector<uint32_t> h_seg_entry_base;
+};
+
 inline int32_t ResolveVarcharSrc(const TqexTcrColumnView &v, int32_t device_id,
-                                 std::vector<std::shared_ptr<void>> &pins, VarcharSrcDev &out) {
+                                 std::vector<std::shared_ptr<void>> &pins, VarcharSrcDev &out,
+                                 VarcharDictInMeta *dict_meta = nullptr) {
     out = VarcharSrcDev{};
+    if (dict_meta != nullptr) *dict_meta = VarcharDictInMeta{};
     if (v.dtype != TQEX_TCR_VARCHAR) return TQEX_EXPR_ERR_INVALID_ARG;
     if (v.storage_kind == TQEX_TCR_STORAGE_FLAT) {
         if (v.row_count > 0ULL && (!v.offsets || (v.byte_count > 0ULL && !v.data))) {
@@ -201,6 +213,43 @@ inline int32_t ResolveVarcharSrc(const TqexTcrColumnView &v, int32_t device_id,
         if (!entry) return TQEX_EXPR_ERR_INVALID_ARG;
         auto flex = tqex_gpu_store_internal::MakeFlexStrColDev(entry.get());
         if (flex.kind == 0) return TQEX_EXPR_ERR_UNSUPPORTED;
+        if (dict_meta != nullptr) {
+            if (flex.kind == 2 && entry->vdict) {
+                const uint64_t ents = static_cast<uint64_t>(entry->vdict->num_unique) + 1ULL;
+                if (ents > 0ULL && ents < v.row_count && ents <= (1ULL << 24)) {
+                    dict_meta->eligible = true;
+                    dict_meta->is_global_dict = 1u;
+                    dict_meta->total_entries = static_cast<uint32_t>(ents);
+                }
+            } else if (flex.kind == 1 && entry->vnative && entry->vnative->num_segs > 0u &&
+                       entry->vnative->h_segs.size() == entry->vnative->num_segs) {
+                uint64_t total_ents = 0ULL;
+                bool all_ld = true;
+                for (const auto &seg : entry->vnative->h_segs) {
+                    if (seg.encoding != tqex_gpu_store::TQEX_VNATIVE_SEG_LOCAL_DICT) {
+                        all_ld = false;
+                        break;
+                    }
+                    total_ents += static_cast<uint64_t>(seg.num_entries);
+                    if (total_ents > (1ULL << 24)) {
+                        all_ld = false;
+                        break;
+                    }
+                }
+                if (all_ld && total_ents > 0ULL && total_ents < v.row_count) {
+                    dict_meta->h_seg_entry_base.resize(entry->vnative->num_segs + 1u, 0u);
+                    uint32_t acc = 0u;
+                    for (uint32_t i = 0u; i < entry->vnative->num_segs; ++i) {
+                        dict_meta->h_seg_entry_base[i] = acc;
+                        acc += entry->vnative->h_segs[i].num_entries;
+                    }
+                    dict_meta->h_seg_entry_base[entry->vnative->num_segs] = acc;
+                    dict_meta->eligible = true;
+                    dict_meta->is_global_dict = 0u;
+                    dict_meta->total_entries = acc;
+                }
+            }
+        }
         pins.push_back(std::move(entry));
         out.is_flex = 1;
         out.flex = flex;
@@ -486,6 +535,162 @@ __global__ __launch_bounds__(kBlockThreads) void BuildVarcharInHashKernel(
     }
 }
 
+__device__ __forceinline__ bool ProbeVarcharInHashDev(
+    const VarcharNativeRowSpan &sp, const uint64_t *sym, const uint8_t *slen,
+    const uint8_t *list_data, const uint32_t *list_offsets, const uint32_t *list_lengths,
+    const uint32_t *d_ht_idx, const uint64_t *d_ht_hash, size_t cap_mask) {
+    const uint64_t h = tqex_gpu_store_internal::VNativeRowHash64Dev(sp, sym, slen);
+    size_t slot = static_cast<size_t>(h) & cap_mask;
+    for (;;) {
+        const uint32_t tag = d_ht_idx[slot];
+        if (tag == 0u) return false;
+        if (d_ht_hash[slot] == h) {
+            const uint32_t lidx = tag - 1u;
+            const uint32_t loff = list_offsets[lidx];
+            const uint32_t llen = (list_lengths != nullptr)
+                                      ? list_lengths[lidx]
+                                      : ((list_offsets[lidx + 1u] >= loff)
+                                             ? (list_offsets[lidx + 1u] - loff)
+                                             : 0u);
+            const uint8_t *lptr =
+                (llen > 0u && list_data != nullptr) ? (list_data + loff) : nullptr;
+            const bool eq =
+                (sp.is_fsst != 0u)
+                    ? FsstEqualsFlat(sp.ptr, 0u, sp.len, sym, slen, lptr, llen)
+                    : ((sp.len == llen) &&
+                       (llen == 0u ||
+                        tqex_gpu_store_internal::BytesEqUnaligned(sp.ptr, lptr, llen)));
+            if (eq) return true;
+        }
+        slot = (slot + 1u) & cap_mask;
+    }
+}
+
+__global__ __launch_bounds__(kBlockThreads) void EvalDictEntriesInListKernel(
+    tqex_gpu_store_internal::FlexStrColDev flex, uint32_t total_entries,
+    const uint32_t *d_seg_entry_base, const uint8_t *list_data, const uint32_t *list_offsets,
+    const uint32_t *list_lengths, const uint32_t *d_ht_idx, const uint64_t *d_ht_hash,
+    size_t cap_mask, uint8_t *d_entry_res) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t eid64 = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
+         eid64 < static_cast<uint64_t>(total_entries); eid64 += stride) {
+        const uint32_t eid = static_cast<uint32_t>(eid64);
+        VarcharNativeRowSpan sp{};
+        if (flex.kind == 2) {
+            if (eid > 0u && eid <= flex.dict_num_unique) {
+                sp.len = flex.d_dict_len[eid];
+                sp.ptr = (sp.len > 0u) ? (flex.d_dict_bytes + flex.d_dict_off[eid]) : nullptr;
+            }
+        } else {
+            uint32_t lo = 0u, hi = flex.vn.num_segs;
+            while (lo + 1u < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1u);
+                if (d_seg_entry_base[mid] <= eid) lo = mid;
+                else hi = mid;
+            }
+            const tqex_gpu_store_internal::VarcharNativeSegDesc seg = flex.vn.d_segs[lo];
+            const uint32_t code = eid - d_seg_entry_base[lo];
+            sp = tqex_tl::VarcharNativeReadLocalDictEntry(
+                code, seg.num_entries, seg.empty_code, seg.bytes_len,
+                flex.vn.d_idx ? (flex.vn.d_idx + seg.idx_off) : nullptr,
+                flex.vn.d_bytes ? (flex.vn.d_bytes + seg.bytes_off) : nullptr);
+        }
+        if (sp.is_null != 0u) {
+            d_entry_res[eid] = 2u;
+        } else {
+            d_entry_res[eid] = ProbeVarcharInHashDev(sp, nullptr, nullptr, list_data, list_offsets,
+                                                     list_lengths, d_ht_idx, d_ht_hash, cap_mask)
+                                   ? 1u
+                                   : 0u;
+        }
+    }
+}
+
+__global__ __launch_bounds__(kBlockThreads) void BroadcastDictInListKernel(
+    tqex_gpu_store_internal::FlexStrColDev flex, uint32_t total_entries,
+    const uint32_t *d_seg_entry_base, const uint8_t *d_entry_res, uint64_t row_count,
+    uint8_t eff_list_has_null, uint8_t is_not_in, uint8_t *dst_bool, uint64_t *dst_valid,
+    uint32_t *d_any_null) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint32_t s_seg_idx;
+    __shared__ uint8_t s_seg_uniform;
+    __shared__ tqex_gpu_store_internal::VarcharNativeSegDesc s_seg;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t local_null = 0u;
+
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
+         block_row < row_count; block_row += block_stride) {
+        if (flex.kind == 1) {
+            if (tid == 0u) {
+                s_seg_uniform = 0u;
+                uint32_t r_in = 0u;
+                const uint32_t s0 = tqex_gpu_store_internal::FindVNativeSegDev(flex.vn, block_row, r_in);
+                if (s0 != 0xFFFFFFFFu) {
+                    const tqex_gpu_store_internal::VarcharNativeSegDesc seg0 = flex.vn.d_segs[s0];
+                    const uint64_t bend = (block_row + kBlockThreads < row_count)
+                                              ? (block_row + kBlockThreads)
+                                              : row_count;
+                    if (bend <= seg0.row_start + static_cast<uint64_t>(seg0.row_count)) {
+                        s_seg_idx = s0;
+                        s_seg = seg0;
+                        s_seg_uniform = 1u;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        const uint64_t row = block_row + tid;
+        uint8_t vf = 0u;
+        if (row < row_count) {
+            uint8_t res = 2u; // 2 = NULL, 1 = found, 0 = not found
+            if (flex.kind == 2) {
+                const uint32_t code = flex.d_dict_codes[row];
+                if (code != 0xFFFFFFFFu) res = d_entry_res[(code < total_entries) ? code : 0u];
+            } else {
+                uint32_t sidx = 0xFFFFFFFFu, r_in = 0u;
+                tqex_gpu_store_internal::VarcharNativeSegDesc seg{};
+                if (s_seg_uniform != 0u) {
+                    sidx = s_seg_idx;
+                    seg = s_seg;
+                    r_in = static_cast<uint32_t>(row - seg.row_start);
+                } else {
+                    sidx = tqex_gpu_store_internal::FindVNativeSegDev(flex.vn, row, r_in);
+                    if (sidx != 0xFFFFFFFFu) seg = flex.vn.d_segs[sidx];
+                }
+                if (sidx != 0xFFFFFFFFu) {
+                    const uint64_t *vw = (seg.valid_kind == tqex_gpu_store::TQEX_VALID_BITMASK && flex.vn.d_valid_bits)
+                                             ? (flex.vn.d_valid_bits + (seg.valid_off >> 3u))
+                                             : nullptr;
+                    if (tqex_tl::ValidityBitIsValid(seg.valid_kind, vw, r_in)) {
+                        const uint32_t code = tqex_tl::UnpackBitpackedU32(
+                            flex.vn.d_packed ? (flex.vn.d_packed + seg.packed_off) : nullptr, r_in,
+                            seg.bit_width);
+                        if (code > 0u && code < seg.num_entries) {
+                            res = d_entry_res[d_seg_entry_base[sidx] + code];
+                        }
+                    }
+                }
+            }
+            if (res == 2u) {
+                dst_bool[row] = 0u;
+                local_null = 1u;
+            } else if (res == 1u) {
+                dst_bool[row] = (is_not_in != 0u) ? 0u : 1u;
+                vf = 1u;
+            } else if (eff_list_has_null != 0u) {
+                dst_bool[row] = 0u;
+                local_null = 1u;
+            } else {
+                dst_bool[row] = (is_not_in != 0u) ? 1u : 0u;
+                vf = 1u;
+            }
+        }
+        PackBlockValidBits(s_valid, vf, block_row, row_count, dst_valid);
+    }
+    if (local_null != 0u) atomicOr(d_any_null, 1u);
+}
+
 __global__ __launch_bounds__(kBlockThreads) void EvalVarcharInListKernel(
     VarcharSrcDev col, uint64_t row_count, const uint8_t *list_data, const uint32_t *list_offsets,
     const uint32_t *list_lengths, const uint32_t *d_ht_idx, const uint64_t *d_ht_hash,
@@ -509,37 +714,8 @@ __global__ __launch_bounds__(kBlockThreads) void EvalVarcharInListKernel(
                 vf = 0u;
                 local_null = 1u;
             } else {
-                const uint64_t h = tqex_gpu_store_internal::VNativeRowHash64Dev(sp, sym, slen);
-                size_t slot = static_cast<size_t>(h) & cap_mask;
-                bool found = false;
-                for (;;) {
-                    const uint32_t tag = d_ht_idx[slot];
-                    if (tag == 0u) break;
-                    if (d_ht_hash[slot] == h) {
-                        const uint32_t lidx = tag - 1u;
-                        const uint32_t loff = list_offsets[lidx];
-                        const uint32_t llen = (list_lengths != nullptr)
-                                                  ? list_lengths[lidx]
-                                                  : ((list_offsets[lidx + 1u] >= loff)
-                                                         ? (list_offsets[lidx + 1u] - loff)
-                                                         : 0u);
-                        const uint8_t *lptr =
-                            (llen > 0u && list_data != nullptr) ? (list_data + loff) : nullptr;
-                        bool eq = false;
-                        if (sp.is_fsst != 0u) {
-                            eq = FsstEqualsFlat(sp.ptr, 0u, sp.len, sym, slen, lptr, llen);
-                        } else {
-                            eq = (sp.len == llen) &&
-                                 (llen == 0u ||
-                                  tqex_gpu_store_internal::BytesEqUnaligned(sp.ptr, lptr, llen));
-                        }
-                        if (eq) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    slot = (slot + 1u) & cap_mask;
-                }
+                const bool found = ProbeVarcharInHashDev(sp, sym, slen, list_data, list_offsets,
+                                                         list_lengths, d_ht_idx, d_ht_hash, cap_mask);
                 if (found) {
                     dst_bool[row] = (is_not_in != 0u) ? 0u : 1u;
                     vf = 1u;
@@ -579,400 +755,13 @@ int32_t DispatchEmptyInList(uint64_t row_count, uint8_t eff_list_has_null, uint8
 }
 
 // ===========================================================================
-// 2. 2-Pass GPU Byte-Synthesizing `STRFTIME(DATE|TIMESTAMP, fmt_utf8)`
+// 2. GPU `STRFTIME(DATE|TIMESTAMP, fmt_utf8)` (kernels in expr_fast_kernels.hpp)
 // ===========================================================================
-
-enum StrftimeTokKind : uint8_t {
-    kFmtLit = 0u,
-    kFmtYear = 1u,      // %Y
-    kFmtMonth = 2u,     // %m
-    kFmtDay = 3u,       // %d
-    kFmtHour = 4u,      // %H
-    kFmtMinute = 5u,    // %M
-    kFmtSecond = 6u,    // %S
-    kFmtDoy = 7u,       // %j
-    kFmtDowSun0 = 8u,   // %w
-    kFmtDowMon1 = 9u,   // %u
-    kFmtIsoWeek = 10u,  // %V
-    kFmtWdayAbbr = 11u, // %a
-    kFmtWdayFull = 12u, // %A
-    kFmtMonAbbr = 13u,  // %b
-    kFmtMonFull = 14u,  // %B
-};
-
-constexpr uint32_t kMaxFmtBytes = 256u;
-constexpr uint32_t kMaxFmtTokens = 256u;
-
-struct StrftimeToken {
-    uint8_t kind;
-    uint8_t lit_off;
-    uint8_t lit_len;
-};
-
-struct StrftimeProg {
-    uint16_t num_tokens;
-    uint8_t needs_hms;
-    uint8_t needs_iso_week;
-    uint8_t lit_pool[kMaxFmtBytes];
-    StrftimeToken tokens[kMaxFmtTokens];
-};
-
-inline bool CompileStrftimeFormat(const char *fmt, uint32_t fmt_len, StrftimeProg &out) {
-    std::memset(&out, 0, sizeof(out));
-    if (fmt_len > kMaxFmtBytes) return false;
-    if (fmt_len > 0u && fmt == nullptr) return false;
-
-    uint32_t lit_pos = 0u;
-    uint32_t tok_cnt = 0u;
-    auto push_lit_byte = [&](uint8_t b) -> bool {
-        if (tok_cnt > 0u && out.tokens[tok_cnt - 1u].kind == kFmtLit &&
-            out.tokens[tok_cnt - 1u].lit_len < 255u) {
-            out.lit_pool[lit_pos++] = b;
-            out.tokens[tok_cnt - 1u].lit_len += 1u;
-            return true;
-        }
-        if (tok_cnt >= kMaxFmtTokens) return false;
-        out.tokens[tok_cnt].kind = kFmtLit;
-        out.tokens[tok_cnt].lit_off = static_cast<uint8_t>(lit_pos);
-        out.tokens[tok_cnt].lit_len = 1u;
-        out.lit_pool[lit_pos++] = b;
-        ++tok_cnt;
-        return true;
-    };
-
-    for (uint32_t i = 0u; i < fmt_len; ++i) {
-        const uint8_t c = static_cast<uint8_t>(fmt[i]);
-        if (c != static_cast<uint8_t>('%')) {
-            if (!push_lit_byte(c)) return false;
-            continue;
-        }
-        if (i + 1u >= fmt_len) return false; // Fail closed on trailing bare '%'
-        const char spec = fmt[++i];
-        if (spec == '%') {
-            if (!push_lit_byte(static_cast<uint8_t>('%'))) return false;
-            continue;
-        }
-        uint8_t kind = 0u;
-        switch (spec) {
-        case 'Y': kind = kFmtYear; break;
-        case 'm': kind = kFmtMonth; break;
-        case 'd': kind = kFmtDay; break;
-        case 'H': kind = kFmtHour; out.needs_hms = 1u; break;
-        case 'M': kind = kFmtMinute; out.needs_hms = 1u; break;
-        case 'S': kind = kFmtSecond; out.needs_hms = 1u; break;
-        case 'j': kind = kFmtDoy; break;
-        case 'w': kind = kFmtDowSun0; break;
-        case 'u': kind = kFmtDowMon1; break;
-        case 'V': kind = kFmtIsoWeek; out.needs_iso_week = 1u; break;
-        case 'a': kind = kFmtWdayAbbr; break;
-        case 'A': kind = kFmtWdayFull; break;
-        case 'b': kind = kFmtMonAbbr; break;
-        case 'B': kind = kFmtMonFull; break;
-        default:
-            return false; // Fail closed on any unsupported specifier
-        }
-        if (tok_cnt >= kMaxFmtTokens) return false;
-        out.tokens[tok_cnt++] = StrftimeToken{kind, 0u, 0u};
-    }
-    out.num_tokens = static_cast<uint16_t>(tok_cnt);
-    return true;
-}
-
-__device__ __forceinline__ void CopyLitDev(uint8_t *dst, uint32_t &pos, const char *s,
-                                           uint32_t n) {
-    for (uint32_t i = 0u; i < n; ++i) dst[pos++] = static_cast<uint8_t>(s[i]);
-}
-
-__device__ __forceinline__ void Write2DigitsDev(uint8_t *dst, uint32_t &pos, uint32_t v) {
-    dst[pos++] = static_cast<uint8_t>('0' + (v / 10u));
-    dst[pos++] = static_cast<uint8_t>('0' + (v % 10u));
-}
-
-__device__ __forceinline__ void Write3DigitsDev(uint8_t *dst, uint32_t &pos, uint32_t v) {
-    dst[pos++] = static_cast<uint8_t>('0' + (v / 100u));
-    const uint32_t rem = v % 100u;
-    dst[pos++] = static_cast<uint8_t>('0' + (rem / 10u));
-    dst[pos++] = static_cast<uint8_t>('0' + (rem % 10u));
-}
-
-__device__ __forceinline__ uint32_t YearStrLenDev(int64_t year) {
-    if (year >= 0LL && year < 10000LL) return 4u;
-    uint32_t n = 0u;
-    uint64_t mag = 0ULL;
-    if (year < 0LL) {
-        n = 1u; // '-'
-        mag = static_cast<uint64_t>(-(year + 1LL)) + 1ULL;
-    } else {
-        mag = static_cast<uint64_t>(year);
-    }
-    do {
-        ++n;
-        mag /= 10ULL;
-    } while (mag > 0ULL);
-    return n;
-}
-
-__device__ __forceinline__ void WriteYearDev(uint8_t *dst, uint32_t &pos, int64_t year) {
-    if (year >= 0LL && year < 10000LL) {
-        const uint32_t y = static_cast<uint32_t>(year);
-        dst[pos++] = static_cast<uint8_t>('0' + (y / 1000u));
-        dst[pos++] = static_cast<uint8_t>('0' + ((y / 100u) % 10u));
-        dst[pos++] = static_cast<uint8_t>('0' + ((y / 10u) % 10u));
-        dst[pos++] = static_cast<uint8_t>('0' + (y % 10u));
-        return;
-    }
-    uint64_t mag = 0ULL;
-    if (year < 0LL) {
-        dst[pos++] = static_cast<uint8_t>('-');
-        mag = static_cast<uint64_t>(-(year + 1LL)) + 1ULL;
-    } else {
-        mag = static_cast<uint64_t>(year);
-    }
-    uint8_t tmp[24];
-    uint32_t k = 0u;
-    do {
-        tmp[k++] = static_cast<uint8_t>('0' + (mag % 10ULL));
-        mag /= 10ULL;
-    } while (mag > 0ULL);
-    while (k > 0u) dst[pos++] = tmp[--k];
-}
-
-__device__ __forceinline__ const char *WdayAbbrName(int32_t dow, uint32_t &len_out) {
-    static constexpr const char *kNames[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
-    len_out = 3u;
-    return kNames[(dow >= 0 && dow < 7) ? dow : 0];
-}
-
-__device__ __forceinline__ const char *WdayFullName(int32_t dow, uint32_t &len_out) {
-    static constexpr const char *kNames[7] = {"Sunday",   "Monday", "Tuesday", "Wednesday",
-                                              "Thursday", "Friday", "Saturday"};
-    static constexpr uint8_t kLens[7] = {6u, 6u, 7u, 9u, 8u, 6u, 8u};
-    const int32_t idx = (dow >= 0 && dow < 7) ? dow : 0;
-    len_out = kLens[idx];
-    return kNames[idx];
-}
-
-__device__ __forceinline__ const char *MonthAbbrName(int32_t m, uint32_t &len_out) {
-    static constexpr const char *kNames[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                                               "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-    len_out = 3u;
-    return kNames[(m >= 1 && m <= 12) ? (m - 1) : 0];
-}
-
-__device__ __forceinline__ const char *MonthFullName(int32_t m, uint32_t &len_out) {
-    static constexpr const char *kNames[12] = {"January",   "February", "March",    "April",
-                                               "May",       "June",     "July",     "August",
-                                               "September", "October",  "November", "December"};
-    static constexpr uint8_t kLens[12] = {7u, 8u, 5u, 5u, 3u, 4u, 4u, 6u, 9u, 7u, 8u, 8u};
-    const int32_t idx = (m >= 1 && m <= 12) ? (m - 1) : 0;
-    len_out = kLens[idx];
-    return kNames[idx];
-}
-
-template <bool kWrite>
-__device__ inline uint32_t FormatTemporalRowDev(const StrftimeProg &prog, bool is_date,
-                                                uint64_t raw_u64, uint8_t *dst_ptr) {
-    int inf_kind = 0;
-    const int64_t raw_i64 = static_cast<int64_t>(raw_u64);
-    const int32_t raw_i32 = static_cast<int32_t>(raw_i64);
-    if (is_date) {
-        if (raw_i32 == INT32_MAX) inf_kind = 1;
-        else if (raw_i32 == -INT32_MAX || raw_i32 == INT32_MIN) inf_kind = -1;
-    } else {
-        if (raw_i64 == INT64_MAX) inf_kind = 1;
-        else if (raw_i64 == -INT64_MAX || raw_i64 == INT64_MIN) inf_kind = -1;
-    }
-    if (inf_kind != 0) {
-        if constexpr (kWrite) {
-            uint32_t pos = 0u;
-            if (inf_kind < 0) CopyLitDev(dst_ptr, pos, "-infinity", 9u);
-            else CopyLitDev(dst_ptr, pos, "infinity", 8u);
-        }
-        return (inf_kind < 0) ? 9u : 8u;
-    }
-
-    const int64_t days = is_date ? static_cast<int64_t>(raw_i32)
-                                 : tqex_semantics::FloorDivI64(raw_i64, tqex_semantics::kMicrosPerDay);
-    const tqex_semantics::CivilDateYMD c = tqex_semantics::CivilFromDays(days);
-    const int32_t dow_sun0 = static_cast<int32_t>(tqex_semantics::FloorModI64(days + 4LL, 7LL));
-    const int32_t dow_mon1 = (dow_sun0 == 0) ? 7 : dow_sun0;
-    const uint32_t doy =
-        static_cast<uint32_t>(days - tqex_semantics::DaysFromCivil(c.year, 1, 1) + 1LL);
-
-    uint32_t hour = 0u;
-    uint32_t minute = 0u;
-    uint32_t second = 0u;
-    if (!is_date && prog.needs_hms != 0u) {
-        const int64_t tod_sec =
-            tqex_semantics::FloorModI64(raw_i64, tqex_semantics::kMicrosPerDay) / 1000000LL;
-        hour = static_cast<uint32_t>(tod_sec / 3600LL);
-        const uint32_t rem = static_cast<uint32_t>(tod_sec % 3600LL);
-        minute = rem / 60u;
-        second = rem % 60u;
-    }
-
-    uint32_t iso_week = 1u;
-    if (prog.needs_iso_week != 0u) {
-        const int64_t mon0 = tqex_semantics::FloorModI64(days + 3LL, 7LL);
-        const int64_t thu_days = days - mon0 + 3LL;
-        const int64_t iso_year = tqex_semantics::CivilFromDays(thu_days).year;
-        iso_week =
-            static_cast<uint32_t>((thu_days - tqex_semantics::DaysFromCivil(iso_year, 1, 1)) / 7LL +
-                                  1LL);
-    }
-
-    uint32_t pos = 0u;
-    for (uint16_t t = 0u; t < prog.num_tokens; ++t) {
-        const StrftimeToken tok = prog.tokens[t];
-        switch (tok.kind) {
-        case kFmtLit:
-            if constexpr (kWrite) {
-                for (uint32_t j = 0u; j < tok.lit_len; ++j) {
-                    dst_ptr[pos++] = prog.lit_pool[tok.lit_off + j];
-                }
-            } else {
-                pos += tok.lit_len;
-            }
-            break;
-        case kFmtYear:
-            if constexpr (kWrite) WriteYearDev(dst_ptr, pos, c.year);
-            else pos += YearStrLenDev(c.year);
-            break;
-        case kFmtMonth:
-            if constexpr (kWrite) Write2DigitsDev(dst_ptr, pos, static_cast<uint32_t>(c.month));
-            else pos += 2u;
-            break;
-        case kFmtDay:
-            if constexpr (kWrite) Write2DigitsDev(dst_ptr, pos, static_cast<uint32_t>(c.day));
-            else pos += 2u;
-            break;
-        case kFmtHour:
-            if constexpr (kWrite) Write2DigitsDev(dst_ptr, pos, hour);
-            else pos += 2u;
-            break;
-        case kFmtMinute:
-            if constexpr (kWrite) Write2DigitsDev(dst_ptr, pos, minute);
-            else pos += 2u;
-            break;
-        case kFmtSecond:
-            if constexpr (kWrite) Write2DigitsDev(dst_ptr, pos, second);
-            else pos += 2u;
-            break;
-        case kFmtDoy:
-            if constexpr (kWrite) Write3DigitsDev(dst_ptr, pos, doy);
-            else pos += 3u;
-            break;
-        case kFmtDowSun0:
-            if constexpr (kWrite) dst_ptr[pos++] = static_cast<uint8_t>('0' + dow_sun0);
-            else pos += 1u;
-            break;
-        case kFmtDowMon1:
-            if constexpr (kWrite) dst_ptr[pos++] = static_cast<uint8_t>('0' + dow_mon1);
-            else pos += 1u;
-            break;
-        case kFmtIsoWeek:
-            if constexpr (kWrite) Write2DigitsDev(dst_ptr, pos, iso_week);
-            else pos += 2u;
-            break;
-        case kFmtWdayAbbr: {
-            uint32_t n = 0u;
-            const char *s = WdayAbbrName(dow_sun0, n);
-            if constexpr (kWrite) CopyLitDev(dst_ptr, pos, s, n);
-            else pos += n;
-            break;
-        }
-        case kFmtWdayFull: {
-            uint32_t n = 0u;
-            const char *s = WdayFullName(dow_sun0, n);
-            if constexpr (kWrite) CopyLitDev(dst_ptr, pos, s, n);
-            else pos += n;
-            break;
-        }
-        case kFmtMonAbbr: {
-            uint32_t n = 0u;
-            const char *s = MonthAbbrName(c.month, n);
-            if constexpr (kWrite) CopyLitDev(dst_ptr, pos, s, n);
-            else pos += n;
-            break;
-        }
-        case kFmtMonFull: {
-            uint32_t n = 0u;
-            const char *s = MonthFullName(c.month, n);
-            if constexpr (kWrite) CopyLitDev(dst_ptr, pos, s, n);
-            else pos += n;
-            break;
-        }
-        default:
-            break;
-        }
-    }
-    return pos;
-}
-
-__global__ __launch_bounds__(kBlockThreads) void StrftimePass1Kernel(
-    tqex_expr::ExprDeviceCol col, StrftimeProg prog, uint64_t row_count, uint32_t *d_len_scratch,
-    uint32_t *dst_lengths, uint64_t *dst_valid, uint32_t *d_any_null,
-    unsigned long long *d_total_bytes) {
-    __shared__ uint8_t s_valid[kBlockThreads];
-    __shared__ uint64_t s_bytes[kBlockThreads];
-
-    const uint32_t tid = threadIdx.x;
-    if (blockIdx.x == 0u && tid == 0u) d_len_scratch[row_count] = 0u;
-
-    const bool is_date = (col.dtype == TQEX_TCR_I32);
-    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
-    uint32_t local_null = 0u;
-    uint64_t thread_bytes = 0ULL;
-
-    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
-         block_row < row_count; block_row += block_stride) {
-        const uint64_t row = block_row + tid;
-        uint8_t vf = 0u;
-        uint32_t len = 0u;
-        if (row < row_count) {
-            uint64_t raw = 0ULL;
-            bool in_valid = false;
-            tqex_expr::LoadScalar64FromCol(col, row, raw, in_valid);
-            if (in_valid) {
-                len = FormatTemporalRowDev<false>(prog, is_date, raw, nullptr);
-                vf = 1u;
-                thread_bytes += static_cast<uint64_t>(len);
-            } else {
-                local_null = 1u;
-            }
-            d_len_scratch[row] = len;
-            if (dst_lengths != nullptr) dst_lengths[row] = len;
-        }
-        PackBlockValidBits(s_valid, vf, block_row, row_count, dst_valid);
-    }
-
-    s_bytes[tid] = thread_bytes;
-    __syncthreads();
-    for (uint32_t stride = kBlockThreads >> 1u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) s_bytes[tid] += s_bytes[tid + stride];
-        __syncthreads();
-    }
-    if (tid == 0u && s_bytes[0] > 0ULL) {
-        atomicAdd(d_total_bytes, static_cast<unsigned long long>(s_bytes[0]));
-    }
-    if (local_null != 0u) atomicOr(d_any_null, 1u);
-}
-
-__global__ __launch_bounds__(kBlockThreads) void StrftimePass2Kernel(
-    tqex_expr::ExprDeviceCol col, StrftimeProg prog, uint64_t row_count,
-    const uint32_t *dst_offsets, uint8_t *dst_chars) {
-    const bool is_date = (col.dtype == TQEX_TCR_I32);
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
-    for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
-         row < row_count; row += stride) {
-        uint64_t raw = 0ULL;
-        bool in_valid = false;
-        tqex_expr::LoadScalar64FromCol(col, row, raw, in_valid);
-        if (in_valid) {
-            (void)FormatTemporalRowDev<true>(prog, is_date, raw, dst_chars + dst_offsets[row]);
-        }
-    }
-}
+using tqex_expr_strftime::CompileStrftimeFormat;
+using tqex_expr_strftime::StrftimeConstWidthKernel;
+using tqex_expr_strftime::StrftimePass1Kernel;
+using tqex_expr_strftime::StrftimePass2Kernel;
+using tqex_expr_strftime::StrftimeProg;
 
 // ===========================================================================
 // 3. GPU `TRY_CAST(VARCHAR AS target)` (DuckDB 1.3.0 Parsing Semantics)
@@ -1835,7 +1624,8 @@ extern "C" int32_t tqex_expr_eval_in_list_v1(const TqexTcrColumnView *col,
     if (col->dtype == TQEX_TCR_VARCHAR) {
         std::vector<std::shared_ptr<void>> pins;
         VarcharSrcDev col_src{};
-        const int32_t rrc = ResolveVarcharSrc(*col, device_id, pins, col_src);
+        VarcharDictInMeta dict_meta{};
+        const int32_t rrc = ResolveVarcharSrc(*col, device_id, pins, col_src, &dict_meta);
         if (rrc != TQEX_EXPR_OK) return rrc;
 
         size_t cap_min = 0u;
@@ -1846,7 +1636,11 @@ extern "C" int32_t tqex_expr_eval_in_list_v1(const TqexTcrColumnView *col,
         size_t need = 0u;
         if (!AddAlignedCount(need, cap, sizeof(uint32_t)) ||
             !AddAlignedCount(need, cap, sizeof(uint64_t)) ||
-            !AddAlignedBytes(need, sizeof(uint32_t) * 4u)) {
+            !AddAlignedBytes(need, sizeof(uint32_t) * 4u) ||
+            (dict_meta.eligible &&
+             (!AddAlignedCount(need, dict_meta.total_entries, sizeof(uint8_t)) ||
+              (!dict_meta.is_global_dict &&
+               !AddAlignedCount(need, dict_meta.h_seg_entry_base.size(), sizeof(uint32_t)))))) {
             return TQEX_EXPR_ERR_DEVICE_ALLOC;
         }
 
@@ -1860,7 +1654,14 @@ extern "C" int32_t tqex_expr_eval_in_list_v1(const TqexTcrColumnView *col,
         uint32_t *d_ht_idx = ba.Alloc<uint32_t>(cap);
         uint64_t *d_ht_hash = ba.Alloc<uint64_t>(cap);
         uint32_t *d_meta = ba.Alloc<uint32_t>(4u);
-        if (!d_ht_idx || !d_ht_hash || !d_meta) return TQEX_EXPR_ERR_DEVICE_ALLOC;
+        uint8_t *d_entry_res = dict_meta.eligible ? ba.Alloc<uint8_t>(dict_meta.total_entries) : nullptr;
+        uint32_t *d_seg_base = (dict_meta.eligible && !dict_meta.is_global_dict)
+                                   ? ba.Alloc<uint32_t>(dict_meta.h_seg_entry_base.size())
+                                   : nullptr;
+        if (!d_ht_idx || !d_ht_hash || !d_meta || (dict_meta.eligible && !d_entry_res) ||
+            (dict_meta.eligible && !dict_meta.is_global_dict && !d_seg_base)) {
+            return TQEX_EXPR_ERR_DEVICE_ALLOC;
+        }
 
         if (HipFail(hipMemsetAsync(d_ht_idx, 0, cap * sizeof(uint32_t), stream)) ||
             HipFail(hipMemsetAsync(d_meta, 0, sizeof(uint32_t) * 4u, stream))) {
@@ -1893,10 +1694,27 @@ extern "C" int32_t tqex_expr_eval_in_list_v1(const TqexTcrColumnView *col,
             return TQEX_EXPR_OK;
         }
 
-        EvalVarcharInListKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
-            col_src, row_count, static_cast<const uint8_t *>(list_col->data), list_col->offsets,
-            list_col->lengths, d_ht_idx, d_ht_hash, cap - 1u, eff_null, is_not_in,
-            static_cast<uint8_t *>(dst_out->data), dst_out->valid_bits, &d_meta[2]);
+        if (dict_meta.eligible) {
+            if (d_seg_base != nullptr &&
+                HipFail(hipMemcpyAsync(d_seg_base, dict_meta.h_seg_entry_base.data(),
+                                       dict_meta.h_seg_entry_base.size() * sizeof(uint32_t),
+                                       hipMemcpyHostToDevice, stream))) {
+                return TQEX_EXPR_ERR_KERNEL_LAUNCH;
+            }
+            EvalDictEntriesInListKernel<<<GridBlocksFor(dict_meta.total_entries), kBlockThreads, 0,
+                                          stream>>>(
+                col_src.flex, dict_meta.total_entries, d_seg_base,
+                static_cast<const uint8_t *>(list_col->data), list_col->offsets, list_col->lengths,
+                d_ht_idx, d_ht_hash, cap - 1u, d_entry_res);
+            BroadcastDictInListKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
+                col_src.flex, dict_meta.total_entries, d_seg_base, d_entry_res, row_count, eff_null,
+                is_not_in, static_cast<uint8_t *>(dst_out->data), dst_out->valid_bits, &d_meta[2]);
+        } else {
+            EvalVarcharInListKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
+                col_src, row_count, static_cast<const uint8_t *>(list_col->data), list_col->offsets,
+                list_col->lengths, d_ht_idx, d_ht_hash, cap - 1u, eff_null, is_not_in,
+                static_cast<uint8_t *>(dst_out->data), dst_out->valid_bits, &d_meta[2]);
+        }
         if (HipFail(hipGetLastError())) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
 
         if (HipFail(hipMemcpyAsync(&h_meta[2], &d_meta[2], sizeof(uint32_t), hipMemcpyDeviceToHost,
@@ -2123,6 +1941,39 @@ extern "C" int32_t tqex_expr_eval_strftime_v1(const TqexTcrColumnView *temporal_
         return TQEX_EXPR_ERR_INVALID_ARG;
     }
 
+    const uint32_t grid = GridBlocksFor(rows);
+    if (fmt_prog.const_width > 0u && dst_out->data != nullptr &&
+        rows <= kMaxU32 / static_cast<uint64_t>(fmt_prog.const_width)) {
+        const uint64_t fixed_bytes = rows * static_cast<uint64_t>(fmt_prog.const_width);
+        if (fixed_bytes <= dst_out->byte_count) {
+            DefaultStreamFence fence_cw;
+            auto sc_cw = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST,
+                                                              kScratchAlign, device_id);
+            if (sc_cw && sc_cw.Ensure(kScratchAlign, 64u, device_id)) {
+                hipStream_t stream_cw = sc_cw.stream();
+                if (fence_cw.Wait(stream_cw)) {
+                    BumpAlloc ba_cw(sc_cw.d_base(), sc_cw.d_cap());
+                    uint32_t *d_fb = ba_cw.Alloc<uint32_t>(2u);
+                    if (d_fb && !HipFail(hipMemsetAsync(d_fb, 0, sizeof(uint32_t), stream_cw))) {
+                        StrftimeConstWidthKernel<<<grid, kBlockThreads, 0, stream_cw>>>(
+                            col_dc, fmt_prog, rows, dst_out->offsets, dst_out->lengths,
+                            dst_out->valid_bits, static_cast<uint8_t *>(dst_out->data), d_fb);
+                        auto *h_fb = reinterpret_cast<uint32_t *>(sc_cw.h_meta());
+                        if (!HipFail(hipGetLastError()) &&
+                            !HipFail(hipMemcpyAsync(h_fb, d_fb, sizeof(uint32_t),
+                                                    hipMemcpyDeviceToHost, stream_cw)) &&
+                            !HipFail(hipStreamSynchronize(stream_cw)) && *h_fb == 0u) {
+                            dst_out->row_count = rows;
+                            dst_out->byte_count = fixed_bytes;
+                            dst_out->has_nulls = 0u;
+                            return TQEX_EXPR_OK;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     const size_t scan_count = static_cast<size_t>(rows) + 1u;
     size_t scan_temp = 0u;
     if (HipFail(tqex_tcr_prim::ExclusiveSum(nullptr, scan_temp,
@@ -2160,7 +2011,6 @@ extern "C" int32_t tqex_expr_eval_strftime_v1(const TqexTcrColumnView *temporal_
         return TQEX_EXPR_ERR_KERNEL_LAUNCH;
     }
 
-    const uint32_t grid = GridBlocksFor(rows);
     StrftimePass1Kernel<<<grid, kBlockThreads, 0, stream>>>(
         col_dc, fmt_prog, rows, d_lens, dst_out->lengths, dst_out->valid_bits, d_any_null,
         d_total_bytes);

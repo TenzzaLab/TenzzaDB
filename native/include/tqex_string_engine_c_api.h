@@ -402,6 +402,89 @@ int32_t tqex_string_cast_typed_to_varchar_v1(const TqexTcrColumnView *src_col,
                                              TqexTcrColumnView *dst_out,
                                              int32_t device_id);
 
+/* Bounded Thompson-NFA / PikeVM GPU REGEXP_REPLACE (exact RE2 leftmost-first DuckDB 1.3.0):
+ *   REGEXP_REPLACE(src, pattern, rewrite[, options]) -> FLAT VARCHAR
+ * Supports the validated RE2 subset (literals, '.', [...], [^...], *, +, ?, |, ^, $,
+ * \d/\w/\s/\D/\W/\S, {m,n}, non-capturing (?:...), capturing (...) with \0..\9 and \\
+ * rewrite substitutions, options 'c'/'g'/'i'/'s'/'p').
+ * When slice_row_count > 0, evaluates contiguous rows [slice_row_offset, slice_row_offset +
+ * slice_row_count) directly from compressed StoreRef without raw Gather unpack; when
+ * slice_row_count == 0, evaluates all src_col->row_count rows.
+ * Allocates dst_out buffers on device (caller releases via tqex_string_free_buffer_v1).
+ * Strictly fails closed with TQEX_STRING_ERR_UNSUPPORTED_OP on unsupported regex/options/rewrite. */
+int32_t tqex_string_regexp_replace_v1(const TqexTcrColumnView *src_col,
+                                      const char *h_pattern,
+                                      uint32_t pattern_len,
+                                      const char *h_rewrite,
+                                      uint32_t rewrite_len,
+                                      const char *h_options_or_null,
+                                      uint32_t options_len,
+                                      uint64_t slice_row_offset,
+                                      uint64_t slice_row_count,
+                                      TqexTcrColumnView *dst_out,
+                                      int32_t device_id);
+
+/* Fused zero-intermediate string chains and direct slice transforms over FLAT,
+ * VARCHAR_NATIVE_REF (LocalDict/FSST/Uncomp), and VARCHAR_DICT_REF columns. */
+typedef enum TqexFusedStringChainKind {
+    TQEX_STR_CHAIN_LENGTH_TRIM_WS = 1,     /* UTF-8 LENGTH(TRIM/LTRIM/RTRIM(s)) -> I64 */
+    TQEX_STR_CHAIN_STRLEN_TRIM_WS = 2,     /* Byte STRLEN(TRIM/LTRIM/RTRIM(s)) -> I64 */
+    TQEX_STR_CHAIN_LENGTH_TRIM_CHARS = 3,  /* UTF-8 LENGTH(TRIM(s, chars)) -> I64 */
+    TQEX_STR_CHAIN_STRLEN_TRIM_CHARS = 4,  /* Byte STRLEN(TRIM(s, chars)) -> I64 */
+    TQEX_STR_CHAIN_LENGTH_REPLACE = 5,     /* UTF-8 LENGTH(REPLACE(s, a, b)) -> I64 */
+    TQEX_STR_CHAIN_STRLEN_REPLACE = 6,     /* Byte STRLEN(REPLACE(s, a, b)) -> I64 */
+    TQEX_STR_CHAIN_LENGTH_SUBSTR = 7,      /* UTF-8 LENGTH(SUBSTR/LEFT/RIGHT(s, ...)) -> I64 */
+    TQEX_STR_CHAIN_STRLEN_SUBSTR = 8,      /* Byte STRLEN(SUBSTR/LEFT/RIGHT(s, ...)) -> I64 */
+    TQEX_STR_CHAIN_LENGTH_LOWER = 9,       /* UTF-8 LENGTH(LOWER(s)) -> I64 */
+    TQEX_STR_CHAIN_LENGTH_UPPER = 10,      /* UTF-8 LENGTH(UPPER(s)) -> I64 */
+    TQEX_STR_CHAIN_STRLEN_LOWER = 11,      /* Byte STRLEN(LOWER(s)) -> I64 */
+    TQEX_STR_CHAIN_STRLEN_UPPER = 12,      /* Byte STRLEN(UPPER(s)) -> I64 */
+    TQEX_STR_CHAIN_LOWER_TRIM_WS = 13,     /* LOWER(TRIM/LTRIM/RTRIM(s)) -> VARCHAR */
+    TQEX_STR_CHAIN_UPPER_TRIM_WS = 14,     /* UPPER(TRIM/LTRIM/RTRIM(s)) -> VARCHAR */
+    TQEX_STR_CHAIN_LOWER_TRIM_CHARS = 15,  /* LOWER(TRIM(s, chars)) -> VARCHAR */
+    TQEX_STR_CHAIN_UPPER_TRIM_CHARS = 16,  /* UPPER(TRIM(s, chars)) -> VARCHAR */
+    TQEX_STR_CHAIN_TRIM_CHARS_LOWER = 17,  /* TRIM(LOWER(s), chars) -> VARCHAR */
+    TQEX_STR_CHAIN_TRIM_CHARS_UPPER = 18,  /* TRIM(UPPER(s), chars) -> VARCHAR */
+    TQEX_STR_CHAIN_LEFT_TRIM_WS = 19,      /* LEFT(TRIM/LTRIM/RTRIM(s), k) -> VARCHAR */
+    TQEX_STR_CHAIN_LEFT_TRIM_CHARS = 20,   /* LEFT(TRIM(s, chars), k) -> VARCHAR */
+    TQEX_STR_CHAIN_LOWER_LIKE = 21,        /* LOWER(s) [NOT] LIKE pat -> BOOL */
+    TQEX_STR_CHAIN_UPPER_LIKE = 22,        /* UPPER(s) [NOT] LIKE pat -> BOOL */
+    /* Single-op slice transforms for zero-Gather contiguous chunk streaming from StoreRef: */
+    TQEX_STR_CHAIN_SLICE_LOWER = 23,       /* LOWER(s[off..off+n)) -> VARCHAR */
+    TQEX_STR_CHAIN_SLICE_UPPER = 24,       /* UPPER(s[off..off+n)) -> VARCHAR */
+    TQEX_STR_CHAIN_SLICE_TRIM_WS = 25,     /* TRIM/LTRIM/RTRIM(s[off..off+n)) -> VARCHAR */
+    TQEX_STR_CHAIN_SLICE_TRIM_CHARS = 26,  /* TRIM(s[off..off+n), chars) -> VARCHAR */
+    TQEX_STR_CHAIN_SLICE_SUBSTR = 27,      /* SUBSTR/LEFT/RIGHT(s[off..off+n), ...) -> VARCHAR */
+    TQEX_STR_CHAIN_SLICE_REPLACE = 28,     /* REPLACE(s[off..off+n), a, b) -> VARCHAR */
+    TQEX_STR_CHAIN_SLICE_SPLIT_PART = 29   /* SPLIT_PART(s[off..off+n), delim, idx) -> VARCHAR */
+} TqexFusedStringChainKind;
+
+typedef struct TqexFusedStringChainDesc {
+    int32_t chain_kind;              /* TqexFusedStringChainKind */
+    uint32_t trim_side_flags;        /* bit 0: trim_left, bit 1: trim_right */
+    const uint8_t *arg0_bytes;       /* trim_chars, replace_from, split_delim, or LIKE pattern */
+    uint32_t arg0_len;
+    uint32_t _pad0;
+    const uint8_t *arg1_bytes;       /* replace_to */
+    uint32_t arg1_len;
+    uint8_t slice_mode;              /* 0=SUBSTR, 1=LEFT, 2=RIGHT */
+    uint8_t negated;                 /* For LOWER_LIKE / UPPER_LIKE: 1 if NOT LIKE */
+    uint8_t collation_is_non_binary; /* Non-zero => fail closed */
+    uint8_t _pad1;
+    int64_t start_pos;               /* SUBSTR 1-based start, or SPLIT_PART 1-based part_idx */
+    int64_t slice_len;               /* SUBSTR len (<0 to end) or LEFT/RIGHT signed n */
+    uint64_t slice_row_offset;       /* Contiguous StoreRef slice start row (0 for full col) */
+    uint64_t slice_row_count;        /* Contiguous StoreRef slice row count (0 => full col) */
+} TqexFusedStringChainDesc;
+
+/* Evaluates a fused zero-intermediate string chain or direct StoreRef slice transform on GPU.
+ * Uses O(|dict|) dictionary pushdown for COL_VARCHAR_DICT and all-LOCAL_DICT columns.
+ * Allocates dst_out buffers on device (caller releases via tqex_string_free_buffer_v1). */
+int32_t tqex_string_fused_chain_v1(const TqexTcrColumnView *src_col,
+                                   const TqexFusedStringChainDesc *desc,
+                                   TqexTcrColumnView *dst_out,
+                                   int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif

@@ -594,6 +594,14 @@ int32_t EvalFrames(const TqexTcrTableDesc *input, const TqexTcrWindowSpec *specs
         peers = peers || plans[i].need_peer;
     }
     if (!input->row_count) return TQEX_TCR_RA_OK;
+    if (specs[0].num_order_keys == 0u && count <= kWinHashMaxBatch) {
+        WinDeviceCol val_cols[kWinHashMaxBatch]{};
+        for (uint32_t i = 0u; i < count; ++i) val_cols[i] = plans[i].val_col;
+        bool used_fast = false;
+        const int32_t frc = TryEvalUnorderedFullPartitionFast(
+            specs, keys, val_cols, count, input->row_count, outputs, device_id, used_fast);
+        if (used_fast || frc != TQEX_TCR_RA_OK) return frc;
+    }
     WindowOrder order;
     const auto rc = order.Build(input, specs, keys, device_id, peers, false, bytes);
     if (rc != TQEX_TCR_RA_OK) return rc;

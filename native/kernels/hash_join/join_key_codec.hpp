@@ -7,6 +7,10 @@
 #include "include/tqex_hash_join_v2_c_api.h"
 #include "runtime/duckdb_semantics.hpp"
 
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#include "src/tqex_gpu_column_store_internal.hpp"
+#endif
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -44,9 +48,9 @@ struct JoinHashTableDesc {
     uint64_t build_rows;
 };
 
-// Lightweight encoding-agnostic string accessor supporting Flat, Dictionary, and FSST encodings
-// so heterogeneous VARCHAR columns (e.g. FSST vs LocalDict vs Flat vs GlobalDict) hash and
-// compare byte-identically without forcing full-column decompression.
+// Lightweight encoding-agnostic string accessor supporting Flat, Dictionary, FSST, and
+// multi-segment resident GpuColumnStore FlexStrColDev encodings so heterogeneous VARCHAR columns
+// hash and compare byte-identically without forcing full-column decompression.
 struct JoinStringAccessor {
     const uint8_t *char_arr;
     const uint32_t *offsets;
@@ -54,19 +58,24 @@ struct JoinStringAccessor {
     const uint32_t *dict_codes;     // non-null when storage is dict-encoded (row -> dict entry)
     const uint64_t *fsst_symbols;   // non-null when char_arr holds FSST byte codes (<= 255)
     const uint8_t *fsst_sym_lens;   // 256-entry symbol byte lengths for FSST
-    uint8_t encoding_kind;          // 0 = flat, 1 = dict_flat, 2 = fsst_flat, 3 = dict_fsst
+    uint8_t encoding_kind;          // 0 = flat, 1 = dict_flat, 2 = fsst_flat, 3 = dict_fsst, 4 = flex_store_ref
     uint8_t _pad[7];
+#if defined(__CUDACC__) || defined(__HIPCC__)
+    tqex_gpu_store_internal::FlexStrColDev flex; // active when encoding_kind == 4u
+#endif
 };
 
-// Device-copyable single key column view.
+// Device-copyable single key column view (supports flat, zero-copy narrow GpuFixedCol, and FlexStr).
 struct JoinKeyColumnDevice {
     const void *data;
     const uint64_t *valid_bits;
+    const uint8_t *valid_u8;        // non-null when valid_is_u8 == 1u (zero-copy GpuFixedCol)
     uint64_t row_count;
     int32_t dtype;
     uint8_t has_nulls;
     uint8_t is_not_distinct_from;
-    uint8_t _pad[2];
+    uint8_t fixed_width;            // 0 = native flat dtype width, else 1/2/4/8 for GpuFixedCol
+    uint8_t valid_is_u8;            // 1 iff valid_u8 is used instead of valid_bits
     JoinStringAccessor str;
 };
 
@@ -79,6 +88,23 @@ TQEX_JCODEC_HD inline bool RowIsValid(const uint64_t *valid_bits, uint64_t row) 
         return true;
     }
     return ((valid_bits[row >> 6u] >> (row & 63u)) & 1ULL) != 0ULL;
+}
+
+TQEX_JCODEC_HD inline bool KeyRowIsValid(const JoinKeyColumnDevice &col, uint64_t row) {
+    if (!col.has_nulls) {
+        return true;
+    }
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    if (col.dtype == TQEX_TCR_VARCHAR && col.str.encoding_kind == 4u) {
+        const uint64_t *sym = nullptr;
+        const uint8_t *slen = nullptr;
+        return tqex_gpu_store_internal::ReadFlexStrRowDev(col.str.flex, row, sym, slen).is_null == 0u;
+    }
+#endif
+    if (col.valid_is_u8 != 0u) {
+        return (col.valid_u8 == nullptr) || (col.valid_u8[row] != 0u);
+    }
+    return RowIsValid(col.valid_bits, row);
 }
 
 TQEX_JCODEC_HD inline bool IsNotDistinctFromBit(uint32_t mask, uint32_t key_idx) {
@@ -148,6 +174,41 @@ TQEX_JCODEC_HD inline void GetEncodedStringSpan(const JoinStringAccessor &acc, u
     len_out = len;
 }
 
+TQEX_JCODEC_HD inline void ResolveJoinStringSpan(const JoinStringAccessor &acc, uint64_t row,
+                                                 const uint8_t *&ptr_out, uint32_t &len_out,
+                                                 const uint64_t *&fsst_syms_out,
+                                                 const uint8_t *&fsst_lens_out,
+                                                 bool &is_fsst_out, bool &is_null_out) {
+    if (acc.encoding_kind == 4u) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+        fsst_syms_out = nullptr;
+        fsst_lens_out = nullptr;
+        const auto sp =
+            tqex_gpu_store_internal::ReadFlexStrRowDev(acc.flex, row, fsst_syms_out, fsst_lens_out);
+        is_null_out = (sp.is_null != 0u);
+        ptr_out = is_null_out ? nullptr : sp.ptr;
+        len_out = is_null_out ? 0u : sp.len;
+        is_fsst_out = !is_null_out && (sp.is_fsst != 0u) &&
+                      (fsst_syms_out != nullptr) && (fsst_lens_out != nullptr);
+#else
+        (void)row;
+        ptr_out = nullptr;
+        len_out = 0u;
+        fsst_syms_out = nullptr;
+        fsst_lens_out = nullptr;
+        is_fsst_out = false;
+        is_null_out = true;
+#endif
+        return;
+    }
+    is_null_out = false;
+    GetEncodedStringSpan(acc, row, ptr_out, len_out);
+    fsst_syms_out = acc.fsst_symbols;
+    fsst_lens_out = acc.fsst_sym_lens;
+    is_fsst_out = (acc.encoding_kind == 2u || acc.encoding_kind == 3u) &&
+                  (fsst_syms_out != nullptr) && (fsst_lens_out != nullptr);
+}
+
 // Streaming byte iterator over either flat bytes or FSST-compressed bytes.
 struct JoinStringByteCursor {
     const uint8_t *src;
@@ -160,16 +221,29 @@ struct JoinStringByteCursor {
     uint8_t cur_sym_idx;
     bool is_fsst;
 
-    TQEX_JCODEC_HD inline void Init(const JoinStringAccessor &acc, uint64_t row) {
-        GetEncodedStringSpan(acc, row, src, src_len);
+    TQEX_JCODEC_HD inline void InitFromSpan(const uint8_t *ptr, uint32_t len,
+                                            const uint64_t *syms, const uint8_t *lens,
+                                            bool fsst) {
+        src = ptr;
+        src_len = len;
         src_pos = 0u;
-        fsst_syms = acc.fsst_symbols;
-        fsst_lens = acc.fsst_sym_lens;
+        fsst_syms = syms;
+        fsst_lens = lens;
         cur_sym_word = 0ULL;
         cur_sym_rem = 0u;
         cur_sym_idx = 0u;
-        is_fsst = (acc.encoding_kind == 2u || acc.encoding_kind == 3u) &&
-                  (fsst_syms != nullptr) && (fsst_lens != nullptr);
+        is_fsst = fsst && (syms != nullptr) && (lens != nullptr);
+    }
+
+    TQEX_JCODEC_HD inline void Init(const JoinStringAccessor &acc, uint64_t row) {
+        const uint8_t *ptr = nullptr;
+        uint32_t len = 0u;
+        const uint64_t *syms = nullptr;
+        const uint8_t *lens = nullptr;
+        bool fsst = false;
+        bool is_null = false;
+        ResolveJoinStringSpan(acc, row, ptr, len, syms, lens, fsst, is_null);
+        InitFromSpan(is_null ? nullptr : ptr, is_null ? 0u : len, syms, lens, fsst);
     }
 
     TQEX_JCODEC_HD inline bool NextByte(uint8_t &byte_out) {
@@ -209,42 +283,88 @@ struct JoinStringByteCursor {
     }
 };
 
-// Computes exact decoded byte length, 8-byte big-endian Prefix64, and canonical 64-bit hash
-// identically across Flat, LocalDict, GlobalDict, and FSST string encodings.
-TQEX_JCODEC_HD inline uint64_t HashAndPrefixString(const JoinStringAccessor &acc, uint64_t row,
-                                                   uint32_t &decoded_len_out,
-                                                   uint64_t &prefix64_out) {
-    JoinStringByteCursor cur;
-    cur.Init(acc, row);
+TQEX_JCODEC_HD inline uint64_t HashAndPrefixStringSpan(const uint8_t *ptr, uint32_t len,
+                                                       const uint64_t *fsst_syms,
+                                                       const uint8_t *fsst_lens, bool is_fsst,
+                                                       uint32_t &decoded_len_out,
+                                                       uint64_t &prefix64_out) {
     uint64_t h = 0xCBF29CE484222325ULL;
     uint64_t prefix = 0ULL;
-    uint32_t n = 0u;
-    uint8_t b = 0u;
-    while (cur.NextByte(b)) {
-        h ^= static_cast<uint64_t>(b);
-        h *= 0x100000001B3ULL;
-        if (n < 8u) {
-            prefix |= static_cast<uint64_t>(b) << ((7u - n) * 8u);
+    if (!is_fsst) {
+        for (uint32_t i = 0u; i < len; ++i) {
+            const uint8_t b = ptr[i];
+            h ^= static_cast<uint64_t>(b);
+            h *= 0x100000001B3ULL;
+            if (i < 8u) {
+                prefix |= static_cast<uint64_t>(b) << ((7u - i) * 8u);
+            }
         }
-        ++n;
+        decoded_len_out = len;
+        prefix64_out = prefix;
+        return SplitMix64(h ^ (static_cast<uint64_t>(len) << 32u));
+    }
+    uint32_t n = 0u;
+    for (uint32_t i = 0u; i < len;) {
+        const uint8_t code = ptr[i++];
+        if (code == 255u) {
+            if (i < len) {
+                const uint8_t b = ptr[i++];
+                h ^= static_cast<uint64_t>(b);
+                h *= 0x100000001B3ULL;
+                if (n < 8u) {
+                    prefix |= static_cast<uint64_t>(b) << ((7u - n) * 8u);
+                }
+                ++n;
+            }
+        } else {
+            const uint8_t slen = fsst_lens[code];
+            if (slen == 0u) {
+                break;
+            }
+            uint64_t w = fsst_syms[code];
+            for (uint8_t j = 0u; j < slen; ++j) {
+                const uint8_t b = static_cast<uint8_t>(w & 0xFFu);
+                h ^= static_cast<uint64_t>(b);
+                h *= 0x100000001B3ULL;
+                if (n < 8u) {
+                    prefix |= static_cast<uint64_t>(b) << ((7u - n) * 8u);
+                }
+                w >>= 8u;
+                ++n;
+            }
+        }
     }
     decoded_len_out = n;
     prefix64_out = prefix;
     return SplitMix64(h ^ (static_cast<uint64_t>(n) << 32u));
 }
 
-// Fast 3-stage string equality: (len + Prefix64) short-circuit -> exact byte verification.
-TQEX_JCODEC_HD inline bool StringsEqualExact(const JoinStringAccessor &lhs, uint64_t lhs_row,
-                                             const JoinStringAccessor &rhs, uint64_t rhs_row) {
-    const bool lhs_flat = (lhs.encoding_kind <= 1u) || !lhs.fsst_symbols;
-    const bool rhs_flat = (rhs.encoding_kind <= 1u) || !rhs.fsst_symbols;
-    if (lhs_flat && rhs_flat) {
-        const uint8_t *lp = nullptr;
-        const uint8_t *rp = nullptr;
-        uint32_t ll = 0u;
-        uint32_t rl = 0u;
-        GetEncodedStringSpan(lhs, lhs_row, lp, ll);
-        GetEncodedStringSpan(rhs, rhs_row, rp, rl);
+// Computes exact decoded byte length, 8-byte big-endian Prefix64, and canonical 64-bit hash
+// identically across Flat, LocalDict, GlobalDict, FSST, and multi-segment VNative encodings.
+TQEX_JCODEC_HD inline uint64_t HashAndPrefixString(const JoinStringAccessor &acc, uint64_t row,
+                                                   uint32_t &decoded_len_out,
+                                                   uint64_t &prefix64_out) {
+    const uint8_t *ptr = nullptr;
+    uint32_t len = 0u;
+    const uint64_t *syms = nullptr;
+    const uint8_t *lens = nullptr;
+    bool is_fsst = false;
+    bool is_null = false;
+    ResolveJoinStringSpan(acc, row, ptr, len, syms, lens, is_fsst, is_null);
+    if (is_null) {
+        decoded_len_out = 0u;
+        prefix64_out = 0ULL;
+        return SplitMix64(0xCBF29CE484222325ULL);
+    }
+    return HashAndPrefixStringSpan(ptr, len, syms, lens, is_fsst, decoded_len_out, prefix64_out);
+}
+
+TQEX_JCODEC_HD inline bool StringSpansEqualExact(const uint8_t *lp, uint32_t ll,
+                                                 const uint64_t *lsym, const uint8_t *llen,
+                                                 bool l_fsst, const uint8_t *rp, uint32_t rl,
+                                                 const uint64_t *rsym, const uint8_t *rlen,
+                                                 bool r_fsst) {
+    if (!l_fsst && !r_fsst) {
         if (ll != rl) {
             return false;
         }
@@ -267,8 +387,8 @@ TQEX_JCODEC_HD inline bool StringsEqualExact(const JoinStringAccessor &lhs, uint
     }
     JoinStringByteCursor lc;
     JoinStringByteCursor rc;
-    lc.Init(lhs, lhs_row);
-    rc.Init(rhs, rhs_row);
+    lc.InitFromSpan(lp, ll, lsym, llen, l_fsst);
+    rc.InitFromSpan(rp, rl, rsym, rlen, r_fsst);
     uint8_t lb = 0u;
     uint8_t rb = 0u;
     for (;;) {
@@ -286,36 +406,91 @@ TQEX_JCODEC_HD inline bool StringsEqualExact(const JoinStringAccessor &lhs, uint
     }
 }
 
+// Fast 3-stage string equality: (len + Prefix64) short-circuit -> exact byte verification.
+TQEX_JCODEC_HD inline bool StringsEqualExact(const JoinStringAccessor &lhs, uint64_t lhs_row,
+                                             const JoinStringAccessor &rhs, uint64_t rhs_row) {
+    const uint8_t *lp = nullptr;
+    const uint8_t *rp = nullptr;
+    uint32_t ll = 0u;
+    uint32_t rl = 0u;
+    const uint64_t *lsym = nullptr;
+    const uint64_t *rsym = nullptr;
+    const uint8_t *llen = nullptr;
+    const uint8_t *rlen = nullptr;
+    bool l_fsst = false;
+    bool r_fsst = false;
+    bool l_null = false;
+    bool r_null = false;
+    ResolveJoinStringSpan(lhs, lhs_row, lp, ll, lsym, llen, l_fsst, l_null);
+    ResolveJoinStringSpan(rhs, rhs_row, rp, rl, rsym, rlen, r_fsst, r_null);
+    if (l_null || r_null) {
+        return l_null && r_null;
+    }
+    return StringSpansEqualExact(lp, ll, lsym, llen, l_fsst, rp, rl, rsym, rlen, r_fsst);
+}
+
 // ---------------------------------------------------------------------------
-// Canonical Multi-Key Hash Encoder & 3-Stage Exact Row Pair Verifier
+// Narrow/Flat Fixed-Width Loaders, Canonical Multi-Key Hash Encoder & Exact Verifier
 //   - Canonical float/double hashing: NaN == NaN, -0.0 == +0.0
 //   - IS NOT DISTINCT FROM: NULL hashes to fixed sentinel & matches NULL
 //   - Standard equi-join: any NULL key marks row non-matchable (has_null_reject=true)
 // ---------------------------------------------------------------------------
 
+TQEX_JCODEC_HD inline int64_t ReadSignedNarrowI64(const void *data, uint8_t width, uint64_t row) {
+    if (width == 1u) return static_cast<int64_t>(static_cast<const int8_t *>(data)[row]);
+    if (width == 2u) return static_cast<int64_t>(static_cast<const int16_t *>(data)[row]);
+    if (width == 4u) return static_cast<int64_t>(static_cast<const int32_t *>(data)[row]);
+    return static_cast<const int64_t *>(data)[row];
+}
+
+TQEX_JCODEC_HD inline int64_t LoadSignedI64(const JoinKeyColumnDevice &col, uint64_t row) {
+    if (col.fixed_width != 0u) {
+        return ReadSignedNarrowI64(col.data, col.fixed_width, row);
+    }
+    switch (col.dtype) {
+    case TQEX_TCR_I8:  return static_cast<int64_t>(static_cast<const int8_t *>(col.data)[row]);
+    case TQEX_TCR_I16: return static_cast<int64_t>(static_cast<const int16_t *>(col.data)[row]);
+    case TQEX_TCR_I32: return static_cast<int64_t>(static_cast<const int32_t *>(col.data)[row]);
+    case TQEX_TCR_I64: return static_cast<const int64_t *>(col.data)[row];
+    default: return 0LL;
+    }
+}
+
+TQEX_JCODEC_HD inline uint64_t LoadUnsignedU64(const JoinKeyColumnDevice &col, uint64_t row) {
+    if (col.fixed_width != 0u) {
+        const int64_t sv = ReadSignedNarrowI64(col.data, col.fixed_width, row);
+        switch (col.dtype) {
+        case TQEX_TCR_U8:   return static_cast<uint64_t>(sv) & 0xFFULL;
+        case TQEX_TCR_U16:  return static_cast<uint64_t>(sv) & 0xFFFFULL;
+        case TQEX_TCR_U32:  return static_cast<uint64_t>(sv) & 0xFFFFFFFFULL;
+        case TQEX_TCR_U64:  return static_cast<uint64_t>(sv);
+        case TQEX_TCR_BOOL: return (sv != 0LL) ? 1ULL : 0ULL;
+        default: return static_cast<uint64_t>(sv);
+        }
+    }
+    switch (col.dtype) {
+    case TQEX_TCR_U8:   return static_cast<uint64_t>(static_cast<const uint8_t *>(col.data)[row]);
+    case TQEX_TCR_U16:  return static_cast<uint64_t>(static_cast<const uint16_t *>(col.data)[row]);
+    case TQEX_TCR_U32:  return static_cast<uint64_t>(static_cast<const uint32_t *>(col.data)[row]);
+    case TQEX_TCR_U64:  return static_cast<const uint64_t *>(col.data)[row];
+    case TQEX_TCR_BOOL: return (static_cast<const uint8_t *>(col.data)[row] != 0u) ? 1ULL : 0ULL;
+    default: return 0ULL;
+    }
+}
+
 TQEX_JCODEC_HD inline uint64_t HashSingleKeyValue(const JoinKeyColumnDevice &col, uint64_t row) {
     switch (col.dtype) {
     case TQEX_TCR_I8:
-        return SplitMix64(
-            static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int8_t *>(col.data)[row])));
     case TQEX_TCR_I16:
-        return SplitMix64(static_cast<uint64_t>(
-            static_cast<int64_t>(static_cast<const int16_t *>(col.data)[row])));
     case TQEX_TCR_I32:
-        return SplitMix64(static_cast<uint64_t>(
-            static_cast<int64_t>(static_cast<const int32_t *>(col.data)[row])));
     case TQEX_TCR_I64:
-        return SplitMix64(static_cast<uint64_t>(static_cast<const int64_t *>(col.data)[row]));
+        return SplitMix64(static_cast<uint64_t>(LoadSignedI64(col, row)));
     case TQEX_TCR_U8:
-        return SplitMix64(static_cast<uint64_t>(static_cast<const uint8_t *>(col.data)[row]));
     case TQEX_TCR_U16:
-        return SplitMix64(static_cast<uint64_t>(static_cast<const uint16_t *>(col.data)[row]));
     case TQEX_TCR_U32:
-        return SplitMix64(static_cast<uint64_t>(static_cast<const uint32_t *>(col.data)[row]));
     case TQEX_TCR_U64:
-        return SplitMix64(static_cast<const uint64_t *>(col.data)[row]);
     case TQEX_TCR_BOOL:
-        return SplitMix64(static_cast<uint64_t>(static_cast<const uint8_t *>(col.data)[row] != 0u));
+        return SplitMix64(LoadUnsignedU64(col, row));
     case TQEX_TCR_F32:
         return SplitMix64(static_cast<uint64_t>(
             tqex_semantics::FloatTotalOrderKey(static_cast<const float *>(col.data)[row])));
@@ -342,8 +517,30 @@ TQEX_JCODEC_HD inline uint64_t HashMultiKeyRow(const JoinKeyColumnDevice *keys, 
     uint64_t h = 0x243F6A8885A308D3ULL;
     has_null_reject_out = false;
     for (uint32_t k = 0u; k < num_keys; ++k) {
-        const bool valid = !keys[k].has_nulls || RowIsValid(keys[k].valid_bits, row);
         const bool ndf = keys[k].is_not_distinct_from != 0u || IsNotDistinctFromBit(is_ndf_mask, k);
+        if (keys[k].dtype == TQEX_TCR_VARCHAR && keys[k].str.encoding_kind == 4u) {
+            const uint8_t *ptr = nullptr;
+            uint32_t len = 0u;
+            const uint64_t *syms = nullptr;
+            const uint8_t *lens = nullptr;
+            bool is_fsst = false;
+            bool is_null = false;
+            ResolveJoinStringSpan(keys[k].str, row, ptr, len, syms, lens, is_fsst, is_null);
+            if (is_null) {
+                if (!ndf) {
+                    has_null_reject_out = true;
+                    return 0ULL;
+                }
+                h = CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
+            } else {
+                uint32_t dlen = 0u;
+                uint64_t pref = 0ULL;
+                h = CombineHash64(
+                    h, HashAndPrefixStringSpan(ptr, len, syms, lens, is_fsst, dlen, pref));
+            }
+            continue;
+        }
+        const bool valid = KeyRowIsValid(keys[k], row);
         if (!valid) {
             if (!ndf) {
                 has_null_reject_out = true;
@@ -364,32 +561,16 @@ TQEX_JCODEC_HD inline bool FixedKeyValuesEqual(const JoinKeyColumnDevice &bcol, 
     }
     switch (bcol.dtype) {
     case TQEX_TCR_I8:
-        return static_cast<const int8_t *>(bcol.data)[brow] ==
-               static_cast<const int8_t *>(pcol.data)[prow];
     case TQEX_TCR_I16:
-        return static_cast<const int16_t *>(bcol.data)[brow] ==
-               static_cast<const int16_t *>(pcol.data)[prow];
     case TQEX_TCR_I32:
-        return static_cast<const int32_t *>(bcol.data)[brow] ==
-               static_cast<const int32_t *>(pcol.data)[prow];
     case TQEX_TCR_I64:
-        return static_cast<const int64_t *>(bcol.data)[brow] ==
-               static_cast<const int64_t *>(pcol.data)[prow];
+        return LoadSignedI64(bcol, brow) == LoadSignedI64(pcol, prow);
     case TQEX_TCR_U8:
-        return static_cast<const uint8_t *>(bcol.data)[brow] ==
-               static_cast<const uint8_t *>(pcol.data)[prow];
     case TQEX_TCR_U16:
-        return static_cast<const uint16_t *>(bcol.data)[brow] ==
-               static_cast<const uint16_t *>(pcol.data)[prow];
     case TQEX_TCR_U32:
-        return static_cast<const uint32_t *>(bcol.data)[brow] ==
-               static_cast<const uint32_t *>(pcol.data)[prow];
     case TQEX_TCR_U64:
-        return static_cast<const uint64_t *>(bcol.data)[brow] ==
-               static_cast<const uint64_t *>(pcol.data)[prow];
     case TQEX_TCR_BOOL:
-        return (static_cast<const uint8_t *>(bcol.data)[brow] != 0u) ==
-               (static_cast<const uint8_t *>(pcol.data)[prow] != 0u);
+        return LoadUnsignedU64(bcol, brow) == LoadUnsignedU64(pcol, prow);
     case TQEX_TCR_F32:
         return tqex_semantics::FloatEqDuckDB(static_cast<const float *>(bcol.data)[brow],
                                              static_cast<const float *>(pcol.data)[prow]);
@@ -407,20 +588,22 @@ TQEX_JCODEC_HD inline bool FixedKeyValuesEqual(const JoinKeyColumnDevice &bcol, 
 }
 
 // 3-Stage Exact Row Verification:
-//   Stage 1: caller already verified hash64 match
+//   Stage 1: caller already verified hash match
 //   Stage 2: check NULL/IS NOT DISTINCT FROM and fixed-width keys first (cheap register ops)
-//   Stage 3: check VARCHAR keys via len+Prefix64 short-circuit -> exact byte verification
+//   Stage 3: check VARCHAR keys via single span resolve + (len + Prefix64 -> exact byte eq)
 TQEX_JCODEC_HD inline bool VerifyJoinRowPairExact(const JoinKeyColumnDevice *build_keys,
                                                   uint64_t build_row,
                                                   const JoinKeyColumnDevice *probe_keys,
                                                   uint64_t probe_row, uint32_t num_keys,
                                                   uint32_t is_ndf_mask) {
-    // Stage 2: NULL checks & fixed-width keys.
+    // Stage 2: NULL checks & fixed-width keys (defer flex_store_ref VARCHAR to Stage 3).
     for (uint32_t k = 0u; k < num_keys; ++k) {
-        const bool b_valid =
-            !build_keys[k].has_nulls || RowIsValid(build_keys[k].valid_bits, build_row);
-        const bool p_valid =
-            !probe_keys[k].has_nulls || RowIsValid(probe_keys[k].valid_bits, probe_row);
+        if (build_keys[k].dtype == TQEX_TCR_VARCHAR &&
+            (build_keys[k].str.encoding_kind == 4u || probe_keys[k].str.encoding_kind == 4u)) {
+            continue;
+        }
+        const bool b_valid = KeyRowIsValid(build_keys[k], build_row);
+        const bool p_valid = KeyRowIsValid(probe_keys[k], probe_row);
         const bool ndf = build_keys[k].is_not_distinct_from != 0u ||
                          probe_keys[k].is_not_distinct_from != 0u ||
                          IsNotDistinctFromBit(is_ndf_mask, k);
@@ -436,15 +619,50 @@ TQEX_JCODEC_HD inline bool VerifyJoinRowPairExact(const JoinKeyColumnDevice *bui
             }
         }
     }
-    // Stage 3: variable-length VARCHAR keys (len + Prefix64 -> exact byte eq).
+    // Stage 3: variable-length VARCHAR keys (single span decode for flex + Prefix64 -> exact eq).
     for (uint32_t k = 0u; k < num_keys; ++k) {
         if (build_keys[k].dtype != TQEX_TCR_VARCHAR) {
             continue;
         }
-        const bool b_valid =
-            !build_keys[k].has_nulls || RowIsValid(build_keys[k].valid_bits, build_row);
-        const bool p_valid =
-            !probe_keys[k].has_nulls || RowIsValid(probe_keys[k].valid_bits, probe_row);
+        const bool ndf = build_keys[k].is_not_distinct_from != 0u ||
+                         probe_keys[k].is_not_distinct_from != 0u ||
+                         IsNotDistinctFromBit(is_ndf_mask, k);
+        const bool b_flex = (build_keys[k].str.encoding_kind == 4u);
+        const bool p_flex = (probe_keys[k].str.encoding_kind == 4u);
+        if (b_flex || p_flex) {
+            const uint8_t *bp = nullptr;
+            const uint8_t *pp = nullptr;
+            uint32_t bl = 0u;
+            uint32_t pl = 0u;
+            const uint64_t *bsym = nullptr;
+            const uint64_t *psym = nullptr;
+            const uint8_t *blen = nullptr;
+            const uint8_t *plen = nullptr;
+            bool b_fsst = false;
+            bool p_fsst = false;
+            bool b_null = b_flex ? false : !KeyRowIsValid(build_keys[k], build_row);
+            bool p_null = p_flex ? false : !KeyRowIsValid(probe_keys[k], probe_row);
+            if (!b_null) {
+                ResolveJoinStringSpan(build_keys[k].str, build_row, bp, bl, bsym, blen, b_fsst,
+                                      b_null);
+            }
+            if (!p_null) {
+                ResolveJoinStringSpan(probe_keys[k].str, probe_row, pp, pl, psym, plen, p_fsst,
+                                      p_null);
+            }
+            if (b_null || p_null) {
+                if (ndf && b_null && p_null) {
+                    continue;
+                }
+                return false;
+            }
+            if (!StringSpansEqualExact(bp, bl, bsym, blen, b_fsst, pp, pl, psym, plen, p_fsst)) {
+                return false;
+            }
+            continue;
+        }
+        const bool b_valid = KeyRowIsValid(build_keys[k], build_row);
+        const bool p_valid = KeyRowIsValid(probe_keys[k], probe_row);
         if (!b_valid && !p_valid) {
             continue; // Already validated as ndf in Stage 2.
         }
@@ -459,16 +677,6 @@ TQEX_JCODEC_HD inline bool VerifyJoinRowPairExact(const JoinKeyColumnDevice *bui
 // Key-Level 3-Valued Comparisons & Canonical Sort-Range Encoders
 // ---------------------------------------------------------------------------
 
-TQEX_JCODEC_HD inline int64_t LoadSignedI64(const JoinKeyColumnDevice &col, uint64_t row) {
-    switch (col.dtype) {
-    case TQEX_TCR_I8:  return static_cast<int64_t>(static_cast<const int8_t *>(col.data)[row]);
-    case TQEX_TCR_I16: return static_cast<int64_t>(static_cast<const int16_t *>(col.data)[row]);
-    case TQEX_TCR_I32: return static_cast<int64_t>(static_cast<const int32_t *>(col.data)[row]);
-    case TQEX_TCR_I64: return static_cast<const int64_t *>(col.data)[row];
-    default: return 0LL;
-    }
-}
-
 TQEX_JCODEC_HD inline uint64_t EncodeSortableU64(const JoinKeyColumnDevice &col, uint64_t row) {
     switch (col.dtype) {
     case TQEX_TCR_I8:
@@ -476,11 +684,12 @@ TQEX_JCODEC_HD inline uint64_t EncodeSortableU64(const JoinKeyColumnDevice &col,
     case TQEX_TCR_I32:
     case TQEX_TCR_I64:
         return static_cast<uint64_t>(LoadSignedI64(col, row)) ^ 0x8000000000000000ULL;
-    case TQEX_TCR_U8:   return static_cast<const uint8_t *>(col.data)[row];
-    case TQEX_TCR_U16:  return static_cast<const uint16_t *>(col.data)[row];
-    case TQEX_TCR_U32:  return static_cast<const uint32_t *>(col.data)[row];
-    case TQEX_TCR_U64:  return static_cast<const uint64_t *>(col.data)[row];
-    case TQEX_TCR_BOOL: return (static_cast<const uint8_t *>(col.data)[row] != 0u) ? 1ULL : 0ULL;
+    case TQEX_TCR_U8:
+    case TQEX_TCR_U16:
+    case TQEX_TCR_U32:
+    case TQEX_TCR_U64:
+    case TQEX_TCR_BOOL:
+        return LoadUnsignedU64(col, row);
     case TQEX_TCR_F32:
         return tqex_semantics::FloatTotalOrderKey(static_cast<const float *>(col.data)[row]);
     case TQEX_TCR_F64:
@@ -494,8 +703,8 @@ TQEX_JCODEC_HD inline uint64_t EncodeSortableU64(const JoinKeyColumnDevice &col,
 TQEX_JCODEC_HD inline int8_t CompareKeyPair3Val(const JoinKeyColumnDevice &bcol, uint64_t brow,
                                                      const JoinKeyColumnDevice &pcol, uint64_t prow,
                                                      uint8_t cmp_op, bool is_ndf) {
-    const bool bv = !bcol.has_nulls || tqex_join_codec::RowIsValid(bcol.valid_bits, brow);
-    const bool pv = !pcol.has_nulls || tqex_join_codec::RowIsValid(pcol.valid_bits, prow);
+    const bool bv = KeyRowIsValid(bcol, brow);
+    const bool pv = KeyRowIsValid(pcol, prow);
     if (!bv || !pv) {
         if (is_ndf && cmp_op == TQEX_JOIN_CMP_EQ) return (!bv && !pv) ? int8_t{1} : int8_t{0};
         if (is_ndf && cmp_op == TQEX_JOIN_CMP_NEQ) return (!bv && !pv) ? int8_t{0} : int8_t{1};

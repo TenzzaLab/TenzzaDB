@@ -2,13 +2,16 @@
 // Zero-LibTorch Extended GPU Grouped & Ungrouped Aggregation Engine:
 //   - Public C ABI entrypoint: tqex_grouped_agg_v2_eval_ext_v1
 //   - Mixed standard and extended aggregate batches with checked, ordered,
-//     discrete, statistical and per-group payload operations.
+//     discrete, statistical, quantile, bivariate, and per-group payload ops.
 //   - Full global + per-aggregate FILTER bitmask parity (DuckDB 1.3.0 semantics)
 // Portable across NVIDIA CUDA (CUB) and AMD ROCm HIP (rocPRIM), wave32/wave64 safe.
 
+#include "runtime/gpu_device_profile.hpp"
 #include "kernels/grouped_agg/grouped_agg_internal.hpp"
 #include "kernels/grouped_agg/grouped_agg_bivariate.hpp"
 #include "kernels/grouped_agg/grouped_agg_scalar_reduce.hpp"
+#include "kernels/grouped_agg/grouped_agg_ext_fused.hpp"
+#include "kernels/grouped_agg/grouped_agg_quantile.hpp"
 #include "kernels/grouped_agg/grouped_agg_ordered.hpp"
 
 namespace tqex_gagg {
@@ -41,129 +44,6 @@ inline bool IsBitwiseIntDType(int32_t dt) {
 
 inline bool IsNumericFixedDType(int32_t dt) {
     return IsIntegerDType(dt) || IsFloatDType(dt) || dt == TQEX_TCR_I128 || dt == TQEX_TCR_BOOL;
-}
-
-// ---------------------------------------------------------------------------
-// Portable Device Numeric Helpers
-// ---------------------------------------------------------------------------
-
-__device__ inline bool LoadAsBoolNonZero(const GaggDeviceCol &col, uint64_t row) {
-    if (col.dtype == TQEX_TCR_I128) {
-        const auto v = LoadNumericAsI128Fixed(col, row);
-        return (v.lo != 0ULL) || (v.hi != 0LL);
-    }
-    return LoadIntKeyAsI64(col, row) != 0LL;
-}
-
-__device__ inline tqex_semantics::SignedI128 DecodeOrderKey64AsI128(int32_t src_dtype,
-                                                                    uint64_t key) {
-    switch (src_dtype) {
-    case TQEX_TCR_I8:
-        return tqex_semantics::MakeI128FromI64(
-            static_cast<int64_t>(static_cast<int8_t>(static_cast<uint8_t>(key) ^ 0x80u)));
-    case TQEX_TCR_I16:
-        return tqex_semantics::MakeI128FromI64(
-            static_cast<int64_t>(static_cast<int16_t>(static_cast<uint16_t>(key) ^ 0x8000u)));
-    case TQEX_TCR_I32:
-        return tqex_semantics::MakeI128FromI64(
-            static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(key) ^ 0x80000000u)));
-    case TQEX_TCR_I64:
-        return tqex_semantics::MakeI128FromI64(static_cast<int64_t>(key ^ 0x8000000000000000ULL));
-    case TQEX_TCR_U8:   return tqex_semantics::SignedI128{static_cast<uint64_t>(static_cast<uint8_t>(key)), 0LL};
-    case TQEX_TCR_U16:  return tqex_semantics::SignedI128{static_cast<uint64_t>(static_cast<uint16_t>(key)), 0LL};
-    case TQEX_TCR_U32:  return tqex_semantics::SignedI128{static_cast<uint64_t>(static_cast<uint32_t>(key)), 0LL};
-    case TQEX_TCR_U64:  return tqex_semantics::SignedI128{key, 0LL};
-    case TQEX_TCR_BOOL: return tqex_semantics::SignedI128{(key != 0ULL) ? 1ULL : 0ULL, 0LL};
-    default:            return tqex_semantics::SignedI128{0ULL, 0LL};
-    }
-}
-
-__device__ inline double DecodeOrderKey64AsDouble(int32_t src_dtype, uint64_t key) {
-    switch (src_dtype) {
-    case TQEX_TCR_I8:
-        return static_cast<double>(static_cast<int8_t>(static_cast<uint8_t>(key) ^ 0x80u));
-    case TQEX_TCR_I16:
-        return static_cast<double>(static_cast<int16_t>(static_cast<uint16_t>(key) ^ 0x8000u));
-    case TQEX_TCR_I32:
-        return static_cast<double>(static_cast<int32_t>(static_cast<uint32_t>(key) ^ 0x80000000u));
-    case TQEX_TCR_I64:
-        return static_cast<double>(static_cast<int64_t>(key ^ 0x8000000000000000ULL));
-    case TQEX_TCR_U8:   return static_cast<double>(static_cast<uint8_t>(key));
-    case TQEX_TCR_U16:  return static_cast<double>(static_cast<uint16_t>(key));
-    case TQEX_TCR_U32:  return static_cast<double>(static_cast<uint32_t>(key));
-    case TQEX_TCR_U64:  return static_cast<double>(key);
-    case TQEX_TCR_BOOL: return (key != 0ULL) ? 1.0 : 0.0;
-    case TQEX_TCR_F32:
-        return static_cast<double>(
-            tqex_tcr_prim::CanonicalOrderKeyToFloat(static_cast<uint32_t>(key)));
-    case TQEX_TCR_F64:
-        return tqex_tcr_prim::CanonicalOrderKeyToDouble(key);
-    default:
-        return 0.0;
-    }
-}
-
-__device__ inline double SignedI192ToDouble(uint64_t lo, uint64_t hi_u, uint64_t ext_u) {
-    constexpr double kTwo64 = 18446744073709551616.0;
-    constexpr double kTwo128 = 340282366920938463463374607431768211456.0;
-    const int64_t ext_s = static_cast<int64_t>(ext_u);
-    if (ext_s < 0) {
-        const uint64_t inv_lo = ~lo + 1ULL;
-        const uint64_t c0 = (inv_lo == 0ULL) ? 1ULL : 0ULL;
-        const uint64_t inv_hi = ~hi_u + c0;
-        const uint64_t c1 = (c0 != 0ULL && inv_hi == 0ULL) ? 1ULL : 0ULL;
-        const uint64_t inv_ext = ~ext_u + c1;
-        return -(static_cast<double>(inv_ext) * kTwo128 +
-                 static_cast<double>(inv_hi) * kTwo64 + static_cast<double>(inv_lo));
-    }
-    return static_cast<double>(ext_u) * kTwo128 +
-           static_cast<double>(hi_u) * kTwo64 + static_cast<double>(lo);
-}
-
-__device__ inline tqex_semantics::SignedI128 DoubleTruncToSignedI128(double x) {
-    constexpr double kTwo64 = 18446744073709551616.0;
-    const bool neg = (x < 0.0);
-    const double ax = neg ? -x : x;
-    const double hi_d = floor(ax / kTwo64);
-    const uint64_t hi_u = static_cast<uint64_t>(hi_d);
-    const double rem = ax - static_cast<double>(hi_u) * kTwo64;
-    const uint64_t lo_u = (rem >= 0.0) ? static_cast<uint64_t>(rem) : 0ULL;
-    tqex_semantics::SignedI128 mag{lo_u, static_cast<int64_t>(hi_u)};
-    if (neg) {
-        tqex_semantics::SignedI128 out{};
-        (void)tqex_semantics::CheckedNegI128(mag, out);
-        return out;
-    }
-    return mag;
-}
-
-__device__ inline tqex_semantics::SignedI128 InterpolateI128Trunc(tqex_semantics::SignedI128 s_lo,
-                                                                  tqex_semantics::SignedI128 s_hi,
-                                                                  double frac) {
-    if (frac <= 0.0 || (s_lo.lo == s_hi.lo && s_lo.hi == s_hi.hi)) return s_lo;
-    if (frac >= 1.0) return s_hi;
-    // Exact 128-bit delta = s_hi - s_lo computed safely via double for fractional step, then
-    // added back to s_lo in 128-bit integer arithmetic with truncation toward zero.
-    const double diff_d = SignedI128ToDouble(s_hi) - SignedI128ToDouble(s_lo);
-    const double step_d = frac * diff_d;
-    const double step_int_d = trunc(step_d);
-    const double step_rem = step_d - step_int_d;
-    const auto step_i = DoubleTruncToSignedI128(step_int_d);
-    tqex_semantics::SignedI128 sum{};
-    (void)tqex_semantics::CheckedAddI128(s_lo, step_i, sum);
-    const bool sum_neg = (sum.hi < 0LL);
-    const bool sum_pos = (sum.hi > 0LL) || (sum.hi == 0LL && sum.lo > 0ULL);
-    if (sum_neg && step_rem > 0.0) {
-        tqex_semantics::SignedI128 adj{};
-        (void)tqex_semantics::CheckedAddI128(sum, tqex_semantics::SignedI128{1ULL, 0LL}, adj);
-        return adj;
-    }
-    if (sum_pos && step_rem < 0.0) {
-        tqex_semantics::SignedI128 adj{};
-        (void)tqex_semantics::CheckedAddI128(sum, tqex_semantics::MakeI128FromI64(-1LL), adj);
-        return adj;
-    }
-    return sum;
 }
 
 // ---------------------------------------------------------------------------
@@ -247,29 +127,6 @@ __global__ void ExtCountInline64Kernel(const uint64_t *d_inline_keys, const uint
     if (tid == 0u && s_cnt[0] != 0u) atomicAdd(d_num_groups, s_cnt[0]);
 }
 
-__global__ void ExtCompactInline64Kernel(const uint64_t *d_inline_keys,
-                                         const uint32_t *d_inline_rep, uint64_t cap,
-                                         uint32_t *d_slot_gid, uint32_t *d_rep_rows,
-                                         uint32_t *d_cursor) {
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t sl = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; sl < cap;
-         sl += stride) {
-        if (d_inline_keys[sl] != kEmptyInlineKey) {
-            const uint32_t g = atomicAdd(d_cursor, 1u);
-            d_slot_gid[sl] = g;
-            d_rep_rows[g] = d_inline_rep[sl];
-        }
-    }
-    if (blockIdx.x == 0u && threadIdx.x == 0u) {
-        const uint32_t srep = d_inline_rep[cap];
-        if (srep != kEmptyRowId) {
-            const uint32_t g = atomicAdd(d_cursor, 1u);
-            d_slot_gid[cap] = g;
-            d_rep_rows[g] = srep;
-        }
-    }
-}
-
 __global__ void ExtInsertGenericKernel(GaggKeySet keys, const uint64_t *global_filter,
                                        uint64_t num_rows, uint64_t *d_entries, uint64_t cap_mask,
                                        uint64_t max_probe, uint32_t *d_row_slots,
@@ -331,21 +188,6 @@ __global__ void ExtCountGenericKernel(const uint64_t *d_entries, uint64_t cap,
     if (tid == 0u && s_cnt[0] != 0u) atomicAdd(d_num_groups, s_cnt[0]);
 }
 
-__global__ void ExtCompactGenericKernel(const uint64_t *d_entries, uint64_t cap,
-                                        uint32_t *d_slot_gid, uint32_t *d_rep_rows,
-                                        uint32_t *d_cursor) {
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t sl = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; sl < cap;
-         sl += stride) {
-        const uint64_t ent = d_entries[sl];
-        if (ent != kEmptyEntryU64) {
-            const uint32_t g = atomicAdd(d_cursor, 1u);
-            d_slot_gid[sl] = g;
-            d_rep_rows[g] = static_cast<uint32_t>(ent & 0xFFFFFFFFULL);
-        }
-    }
-}
-
 __global__ void ExtMapSlotsToGidsKernel(const uint32_t *d_row_slots, const uint32_t *d_slot_gid,
                                         uint64_t num_rows, uint32_t *d_row_gids) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
@@ -357,81 +199,8 @@ __global__ void ExtMapSlotsToGidsKernel(const uint32_t *d_row_slots, const uint3
 }
 
 // ---------------------------------------------------------------------------
-// Standard Aggregate Evaluation Kernels (0..11, when mixed with 12..22)
+// Remaining Non-Batched Standard Ops: COUNT(DISTINCT) & VARCHAR MIN/MAX
 // ---------------------------------------------------------------------------
-
-__global__ void ExtAccumStdAggKernel(GaggAggDesc ad, const uint64_t *global_filter,
-                                     const uint32_t *d_row_gids_or_null, uint64_t num_rows,
-                                     AggSoaPtrs dst) {
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < num_rows;
-         r += stride) {
-        uint32_t gid = 0u;
-        if (d_row_gids_or_null != nullptr) {
-            gid = d_row_gids_or_null[r];
-            if (gid == kInvalidGroupId) continue;
-        } else if (global_filter != nullptr && !RowIsValid(global_filter, r)) {
-            continue;
-        }
-        AtomicAccumulateSingleAggToSoa(ad, dst, gid, static_cast<uint32_t>(r));
-    }
-}
-
-__global__ void ExtVarPass2Kernel(GaggAggDesc ad, const uint64_t *global_filter,
-                                  const uint32_t *d_row_gids_or_null, uint64_t num_rows,
-                                  AggSoaPtrs dst) {
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < num_rows;
-         r += stride) {
-        uint32_t gid = 0u;
-        if (d_row_gids_or_null != nullptr) {
-            gid = d_row_gids_or_null[r];
-            if (gid == kInvalidGroupId) continue;
-        } else if (global_filter != nullptr && !RowIsValid(global_filter, r)) {
-            continue;
-        }
-        if (ad.has_filter != 0u && !RowIsValid(ad.filter_bits, r)) continue;
-        double xv = 0.0;
-        if (ad.val_transform != TQEX_GAGG_VAL_IDENTITY) {
-            uint32_t seg_hint = 0xFFFFFFFFu;
-            const int64_t vlen = LoadVarcharTransformedLenDevWithHint(ad.val_col, r, seg_hint);
-            if (vlen < 0LL) continue;
-            xv = static_cast<double>(vlen);
-        } else {
-            if (!ColRowValid(ad.val_col, r)) continue;
-            xv = LoadNumericAsDouble(ad.val_col, r);
-        }
-        const uint64_t cnt = dst.u64_b[gid];
-        if (cnt < 2ULL) continue;
-        const double mean = dst.f64_a[gid] / static_cast<double>(cnt);
-        if (ObserveVarianceAnchor(dst, gid, mean, xv)) continue;
-        const double d = xv - mean;
-        AtomicAddF64(&dst.f64_b[gid], d * d);
-        AtomicAddF64(&dst.f64_c[gid], d);
-    }
-}
-
-__global__ void ExtFinalizeStdAggKernel(GaggAggDesc ad, AggSoaPtrs p, uint64_t out_groups,
-                                        void *dst_data, int32_t dst_dtype, uint64_t *dst_valid,
-                                        uint32_t *d_any_null, uint32_t *d_overflow) {
-    __shared__ uint8_t s_valid[kBlockThreads];
-    const uint32_t tid = threadIdx.x;
-    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
-    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
-         block_row < out_groups; block_row += block_stride) {
-        const uint64_t i = block_row + tid;
-        uint8_t vf = 0u;
-        if (i < out_groups && ad.agg_op == TQEX_GAGG_OP_AVG && ad.is_int_avg && dst_dtype == TQEX_TCR_I64) {
-            const uint64_t n = p.u64_d[i];
-            static_cast<int64_t *>(dst_data)[i] = n ? tqex_temporal::AverageTicks(p.u64_a[i], p.u64_b[i], n) : 0;
-            vf = n ? 1u : 0u;
-        } else if (i < out_groups) {
-            vf = FinalizeSingleAggToDst(ad, p, static_cast<uint32_t>(i), i, 0u, dst_data,
-                                        dst_dtype, d_overflow);
-        }
-        PackBlockValidBits(s_valid, vf, block_row, out_groups, dst_valid, d_any_null);
-    }
-}
 
 __global__ void ExtWriteCountDistinctKernel(const uint64_t *d_counts, uint64_t out_groups,
                                             void *dst_data, int32_t dst_dtype,
@@ -451,105 +220,15 @@ __global__ void ExtWriteCountDistinctKernel(const uint64_t *d_counts, uint64_t o
     }
 }
 
-// ---------------------------------------------------------------------------
-// Extended Ops 12 & 13: ARG_MIN / ARG_MAX (DuckDB 1.3.0: skip if val OR ord is NULL)
-// ---------------------------------------------------------------------------
+__global__ void ExtAccumVarcharMmSmemKernel(GaggAggSet one_set, AggSoaSet soa,
+                                            const uint64_t *global_filter,
+                                            const uint32_t *d_row_gids_or_null, uint64_t num_rows) {
+    __shared__ uint32_t s_gid[kAggCombMaxSlots];
+    __shared__ SmemWord64 s_pool[kAggCombPoolWords];
+    __shared__ uint16_t s_agg_off[TQEX_GROUPED_AGG_MAX_AGGS];
 
-// Non-inlined wrappers prevent CUB MergeSort / CAS loops from exploding LLVM IR during cicc.
-__host__ __device__ __noinline__ int CompareVarcharRowsNoInline(const GaggDeviceCol &col,
-                                                                uint32_t row_a, uint32_t row_b) {
-    return CompareVarcharRows(col, row_a, row_b);
-}
-
-__host__ __device__ __noinline__ int CompareSingleValuesNonNullNoInline(const GaggDeviceCol &col,
-                                                                        uint32_t row_a,
-                                                                        uint32_t row_b) {
-    return CompareSingleValuesNonNull(col, row_a, row_b);
-}
-
-// Lock-free wait-free CAS loop with monotone prefix/key fast-reject and deterministic min row_id
-// tie-breaking across all order dtypes (fixed <= 64-bit, I128, VARCHAR flat/VNative/VDict).
-__device__ inline void AtomicArgMinMaxRowId(uint32_t *best_row_ptr, uint64_t *best_bound_or_null,
-                                            uint32_t cand_row, uint64_t cand_bound,
-                                            const GaggDeviceCol &ord_col, bool is_min,
-                                            bool use_bound) {
-    if (use_bound && best_bound_or_null != nullptr) {
-        const uint64_t cur_b = *reinterpret_cast<const volatile uint64_t *>(best_bound_or_null);
-        if (is_min ? (cand_bound > cur_b) : (cand_bound < cur_b)) return;
-    }
-    uint32_t cur = AtomicLoadU32(best_row_ptr);
-    for (;;) {
-        if (cur != kEmptyRowId) {
-            if (cur == cand_row) break;
-            if (use_bound && best_bound_or_null != nullptr) {
-                const uint64_t cur_b =
-                    *reinterpret_cast<const volatile uint64_t *>(best_bound_or_null);
-                if (is_min ? (cand_bound > cur_b) : (cand_bound < cur_b)) return;
-            }
-            const int cmp = CompareSingleValuesNonNullNoInline(ord_col, cand_row, cur);
-            if (is_min) {
-                if (cmp > 0 || (cmp == 0 && cand_row > cur)) break;
-            } else {
-                if (cmp < 0 || (cmp == 0 && cand_row > cur)) break;
-            }
-        }
-        const uint32_t prev = atomicCAS(best_row_ptr, cur, cand_row);
-        if (prev == cur) {
-            if (use_bound && best_bound_or_null != nullptr) {
-                if (is_min) AtomicMinU64(best_bound_or_null, cand_bound);
-                else AtomicMaxU64(best_bound_or_null, cand_bound);
-            }
-            break;
-        }
-        cur = prev;
-    }
-}
-
-__global__ void ExtArgMinMaxKernel(GaggDeviceCol val_col, GaggDeviceCol ord_col,
-                                   const uint64_t *global_filter, const uint64_t *agg_filter,
-                                   const uint32_t *d_row_gids_or_null, uint64_t num_rows,
-                                   uint8_t is_min, uint8_t use_bound, bool skip_null_value,
-                                   uint32_t *d_best_row,
-                                   uint64_t *d_best_bound_or_null) {
-    const bool min_mode = (is_min != 0u);
-    const bool bound_on = (use_bound != 0u && d_best_bound_or_null != nullptr);
-    const bool ord_is_varchar = (ord_col.dtype == TQEX_TCR_VARCHAR);
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < num_rows;
-         r += stride) {
-        uint32_t gid = 0u;
-        if (d_row_gids_or_null != nullptr) {
-            gid = d_row_gids_or_null[r];
-            if (gid == kInvalidGroupId) continue;
-        } else if (global_filter != nullptr && !RowIsValid(global_filter, r)) {
-            continue;
-        }
-        if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
-
-        // ARG_MIN_NULL/ARG_MAX_NULL retain a NULL payload at the winning key.
-        if (skip_null_value && !ColRowValid(val_col, r)) continue;
-        uint64_t cand_bound = 0ULL;
-        if (ord_is_varchar) {
-            if (!ReadVarcharBe64PrefixAndValid(ord_col, r, cand_bound)) continue;
-        } else {
-            if (!ColRowValid(ord_col, r)) continue;
-            if (bound_on) cand_bound = EncodeTotalOrderKey64Fixed(ord_col, r);
-        }
-
-        AtomicArgMinMaxRowId(&d_best_row[gid],
-                             bound_on ? &d_best_bound_or_null[gid] : nullptr,
-                             static_cast<uint32_t>(r), cand_bound, ord_col, min_mode, bound_on);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Extended Ops 14 & 15: BOOL_AND / BOOL_OR
-// ---------------------------------------------------------------------------
-
-__global__ void ExtBoolAggKernel(GaggDeviceCol val_col, const uint64_t *global_filter,
-                                 const uint64_t *agg_filter, const uint32_t *d_row_gids_or_null,
-                                 uint64_t num_rows, uint32_t *d_state) {
+    const uint32_t comb_slots =
+        SmemCombSetup(one_set, s_gid, s_pool, s_agg_off, /*bypass_varchar_mm=*/false);
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < num_rows;
          r += stride) {
@@ -560,243 +239,62 @@ __global__ void ExtBoolAggKernel(GaggDeviceCol val_col, const uint64_t *global_f
         } else if (global_filter != nullptr && !RowIsValid(global_filter, r)) {
             continue;
         }
-        if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
-        if (!ColRowValid(val_col, r)) continue;
-        const bool v = LoadAsBoolNonZero(val_col, r);
-        const uint32_t bits = 1u | (v ? 4u : 2u);
-        const uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&d_state[gid]);
-        if ((cur & bits) != bits) {
-            atomicOr(&d_state[gid], bits);
-        }
+        SmemCombAccumulateRow(one_set, soa, s_gid, s_pool, s_agg_off, comb_slots, gid,
+                              static_cast<uint32_t>(r), /*bypass_varchar_mm=*/false);
     }
+    SmemCombFlushToSoa(one_set, soa, s_gid, s_pool, s_agg_off, comb_slots,
+                       /*bypass_varchar_mm=*/false);
 }
 
-__global__ void ExtFinalizeBoolAggKernel(const uint32_t *d_state, uint64_t out_groups,
-                                         uint8_t is_and, void *dst_data, int32_t dst_dtype,
-                                         uint64_t *dst_valid, uint32_t *d_any_null) {
-    __shared__ uint8_t s_valid[kBlockThreads];
-    const uint32_t tid = threadIdx.x;
-    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
-    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
-         block_row < out_groups; block_row += block_stride) {
-        const uint64_t i = block_row + tid;
-        uint8_t vf = 0u;
-        if (i < out_groups) {
-            const uint32_t st = d_state[i];
-            if ((st & 1u) != 0u) {
-                const uint64_t res = (is_and != 0u) ? (((st & 2u) == 0u) ? 1ULL : 0ULL)
-                                                    : (((st & 4u) != 0u) ? 1ULL : 0ULL);
-                WriteRawBitsIntDst(dst_data, dst_dtype, i, res);
-                vf = 1u;
-            } else {
-                ZeroSingleDstSlot(dst_data, dst_dtype, i);
-            }
+int32_t EvalNonBatchedStandardAggExt(hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &ad,
+                                     const uint64_t *d_global_filter,
+                                     const uint32_t *d_row_gids_or_null, uint64_t num_rows,
+                                     uint64_t out_groups, TqexTcrColumnView *dst,
+                                     ScratchBudgetTracker &tracker) {
+    if (ad.agg_op == TQEX_GAGG_OP_COUNT_DISTINCT) {
+        if (!dst->data) return TQEX_GAGG_ERR_INVALID_ARG;
+        DeviceBuf d_counts;
+        if (!d_counts.Alloc(static_cast<size_t>(out_groups) * sizeof(uint64_t), &tracker)) {
+            return TQEX_GAGG_ERR_DEVICE_ALLOC;
         }
-        PackBlockValidBits(s_valid, vf, block_row, out_groups, dst_valid, d_any_null);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Extended Ops 16, 17, 18: BIT_AND / BIT_OR / BIT_XOR (I8..I64, U8..U64, I128)
-// ---------------------------------------------------------------------------
-
-__global__ void ExtBitAgg64Kernel(GaggDeviceCol val_col, const uint64_t *global_filter,
-                                  const uint64_t *agg_filter, const uint32_t *d_row_gids_or_null,
-                                  uint64_t num_rows, int32_t agg_op, uint64_t *d_acc,
-                                  uint32_t *d_seen) {
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < num_rows;
-         r += stride) {
-        uint32_t gid = 0u;
-        if (d_row_gids_or_null != nullptr) {
-            gid = d_row_gids_or_null[r];
-            if (gid == kInvalidGroupId) continue;
-        } else if (global_filter != nullptr && !RowIsValid(global_filter, r)) {
-            continue;
+        const int32_t drc = ComputeCountDistinctForGroups(
+            stream, h_meta, ad, d_global_filter, nullptr, d_row_gids_or_null, num_rows, out_groups,
+            d_counts.As<uint64_t>(), tracker);
+        if (drc != TQEX_GAGG_OK) return drc;
+        const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
+        ExtWriteCountDistinctKernel<<<ggrid, kBlockThreads, 0, stream>>>(
+            d_counts.As<uint64_t>(), out_groups, dst->data, dst->dtype, dst->valid_bits);
+        if (HipFail(hipGetLastError()) || !SyncExtStream(stream)) {
+            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
-        if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
-        if (!ColRowValid(val_col, r)) continue;
-        const uint64_t bits = LoadIntRawBits64(val_col, r);
-        if (agg_op == TQEX_GAGG_OP_BIT_AND) {
-            const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(&d_acc[gid]);
-            if ((cur & bits) != cur) AtomicAndU64(&d_acc[gid], bits);
-        } else if (agg_op == TQEX_GAGG_OP_BIT_OR) {
-            const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(&d_acc[gid]);
-            if ((cur | bits) != cur) AtomicOrU64(&d_acc[gid], bits);
-        } else {
-            if (bits != 0ULL) AtomicXorU64(&d_acc[gid], bits);
-        }
-        if (*reinterpret_cast<const volatile uint32_t *>(&d_seen[gid]) == 0u) {
-            atomicOr(&d_seen[gid], 1u);
-        }
+        dst->row_count = out_groups;
+        dst->has_nulls = 0u;
+        return TQEX_GAGG_OK;
     }
-}
 
-__global__ void ExtFinalizeBitAgg64Kernel(const uint64_t *d_acc, const uint32_t *d_seen,
-                                          uint64_t out_groups, void *dst_data, int32_t dst_dtype,
-                                          uint64_t *dst_valid, uint32_t *d_any_null) {
-    __shared__ uint8_t s_valid[kBlockThreads];
-    const uint32_t tid = threadIdx.x;
-    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
-    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
-         block_row < out_groups; block_row += block_stride) {
-        const uint64_t i = block_row + tid;
-        uint8_t vf = 0u;
-        if (i < out_groups) {
-            if (d_seen[i] != 0u) {
-                WriteRawBitsIntDst(dst_data, dst_dtype, i, d_acc[i]);
-                vf = 1u;
-            } else {
-                ZeroSingleDstSlot(dst_data, dst_dtype, i);
-            }
-        }
-        PackBlockValidBits(s_valid, vf, block_row, out_groups, dst_valid, d_any_null);
+    if (!IsVarcharMinMaxAgg(ad)) return TQEX_GAGG_ERR_UNSUPPORTED;
+    GaggAggSet one_set{};
+    one_set.num_aggs = 1u;
+    one_set.global_filter = d_global_filter;
+    one_set.aggs[0] = ad;
+
+    const size_t soa_bytes = EstimateAggSoaBytes(one_set, out_groups, /*alloc_welford=*/false);
+    DeviceBuf d_soa;
+    if (!d_soa.Alloc(soa_bytes, &tracker)) return TQEX_GAGG_ERR_DEVICE_ALLOC;
+    BumpAlloc ba(d_soa.As<uint8_t>(), d_soa.bytes);
+    AggSoaSet soa{};
+    if (!AllocAndInitAggSoa(one_set, out_groups, ba, stream, soa, /*alloc_welford=*/false)) {
+        return TQEX_GAGG_ERR_DEVICE_ALLOC;
     }
-}
-
-__global__ void ExtBitAgg128Kernel(GaggDeviceCol val_col, const uint64_t *global_filter,
-                                   const uint64_t *agg_filter, const uint32_t *d_row_gids_or_null,
-                                   uint64_t num_rows, int32_t agg_op, uint64_t *d_lo,
-                                   uint64_t *d_hi, uint32_t *d_seen) {
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < num_rows;
-         r += stride) {
-        uint32_t gid = 0u;
-        if (d_row_gids_or_null != nullptr) {
-            gid = d_row_gids_or_null[r];
-            if (gid == kInvalidGroupId) continue;
-        } else if (global_filter != nullptr && !RowIsValid(global_filter, r)) {
-            continue;
-        }
-        if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
-        if (!ColRowValid(val_col, r)) continue;
-        const auto v = LoadNumericAsI128Fixed(val_col, r);
-        const uint64_t v_hi = static_cast<uint64_t>(v.hi);
-        if (agg_op == TQEX_GAGG_OP_BIT_AND) {
-            AtomicAndU64(&d_lo[gid], v.lo);
-            AtomicAndU64(&d_hi[gid], v_hi);
-        } else if (agg_op == TQEX_GAGG_OP_BIT_OR) {
-            AtomicOrU64(&d_lo[gid], v.lo);
-            AtomicOrU64(&d_hi[gid], v_hi);
-        } else {
-            if (v.lo != 0ULL) AtomicXorU64(&d_lo[gid], v.lo);
-            if (v_hi != 0ULL) AtomicXorU64(&d_hi[gid], v_hi);
-        }
-        if (*reinterpret_cast<const volatile uint32_t *>(&d_seen[gid]) == 0u) {
-            atomicOr(&d_seen[gid], 1u);
-        }
+    if (num_rows > 0ULL) {
+        const uint32_t rgrid =
+            std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
+        ExtAccumVarcharMmSmemKernel<<<rgrid, kBlockThreads, 0, stream>>>(
+            one_set, soa, d_global_filter, d_row_gids_or_null, num_rows);
+        if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
     }
-}
-
-__global__ void ExtFinalizeBitAgg128Kernel(const uint64_t *d_lo, const uint64_t *d_hi,
-                                           const uint32_t *d_seen, uint64_t out_groups,
-                                           TqexTcrI128 *dst_data, uint64_t *dst_valid,
-                                           uint32_t *d_any_null) {
-    __shared__ uint8_t s_valid[kBlockThreads];
-    const uint32_t tid = threadIdx.x;
-    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
-    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
-         block_row < out_groups; block_row += block_stride) {
-        const uint64_t i = block_row + tid;
-        uint8_t vf = 0u;
-        if (i < out_groups) {
-            if (d_seen[i] != 0u) {
-                dst_data[i] = TqexTcrI128{d_lo[i], static_cast<int64_t>(d_hi[i])};
-                vf = 1u;
-            } else {
-                dst_data[i] = TqexTcrI128{0ULL, 0LL};
-            }
-        }
-        PackBlockValidBits(s_valid, vf, block_row, out_groups, dst_valid, d_any_null);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Shared Sort-Compaction Helpers for SUM/AVG_DISTINCT & QUANTILE_CONT/DISC
-// ---------------------------------------------------------------------------
-
-__global__ void ExtCompactValidRows64Kernel(GaggDeviceCol val_col, const uint64_t *global_filter,
-                                            const uint64_t *agg_filter,
-                                            const uint32_t *d_row_gids_or_null, uint64_t num_rows,
-                                            uint32_t *d_out_gids, uint64_t *d_out_keys,
-                                            uint32_t *d_cnt) {
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < num_rows;
-         r += stride) {
-        uint32_t gid = 0u;
-        if (d_row_gids_or_null != nullptr) {
-            gid = d_row_gids_or_null[r];
-            if (gid == kInvalidGroupId) continue;
-        } else if (global_filter != nullptr && !RowIsValid(global_filter, r)) {
-            continue;
-        }
-        if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
-        if (!ColRowValid(val_col, r)) continue;
-        const uint32_t pos = atomicAdd(d_cnt, 1u);
-        d_out_gids[pos] = gid;
-        d_out_keys[pos] = EncodeTotalOrderKey64Fixed(val_col, r);
-    }
-}
-
-__global__ void ExtCompactValidRowsIdKernel(GaggDeviceCol val_col, const uint64_t *global_filter,
-                                            const uint64_t *agg_filter,
-                                            const uint32_t *d_row_gids_or_null, uint64_t num_rows,
-                                            uint32_t *d_out_gids, uint32_t *d_out_rows,
-                                            uint32_t *d_cnt) {
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < num_rows;
-         r += stride) {
-        uint32_t gid = 0u;
-        if (d_row_gids_or_null != nullptr) {
-            gid = d_row_gids_or_null[r];
-            if (gid == kInvalidGroupId) continue;
-        } else if (global_filter != nullptr && !RowIsValid(global_filter, r)) {
-            continue;
-        }
-        if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
-        if (!ColRowValid(val_col, r)) continue;
-        const uint32_t pos = atomicAdd(d_cnt, 1u);
-        d_out_gids[pos] = gid;
-        d_out_rows[pos] = static_cast<uint32_t>(r);
-    }
-}
-
-__global__ void ExtExtractI128LoKernel(GaggDeviceCol val_col, const uint32_t *d_rows, uint32_t n,
-                                       uint64_t *d_lo_out, uint32_t *d_idx_out) {
-    const uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
-        const auto v = LoadNumericAsI128Fixed(val_col, d_rows[i]);
-        d_lo_out[i] = v.lo;
-        d_idx_out[i] = i;
-    }
-}
-
-__global__ void ExtExtractI128HiOrdKernel(GaggDeviceCol val_col, const uint32_t *d_rows,
-                                          const uint32_t *d_idx, uint32_t n,
-                                          uint64_t *d_hi_ord_out) {
-    const uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
-        const auto v = LoadNumericAsI128Fixed(val_col, d_rows[d_idx[i]]);
-        d_hi_ord_out[i] = static_cast<uint64_t>(v.hi) ^ 0x8000000000000000ULL;
-    }
-}
-
-__global__ void ExtGatherU32ByIdxKernel(const uint32_t *d_src, const uint32_t *d_idx, uint32_t n,
-                                        uint32_t *d_dst) {
-    const uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
-        d_dst[i] = d_src[d_idx[i]];
-    }
-}
-
-__global__ void ExtFindGroupRangesKernel(const uint32_t *d_sorted_gids, uint32_t n,
-                                         uint32_t *d_grp_start, uint32_t *d_grp_end) {
-    const uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
-        const uint32_t g = d_sorted_gids[i];
-        if (i == 0u || d_sorted_gids[i - 1u] != g) d_grp_start[g] = i;
-        if (i + 1u == n || d_sorted_gids[i + 1u] != g) d_grp_end[g] = i + 1u;
-    }
+    return GatherSingleColumnByRowIds(stream, h_meta, ad.val_col, soa.ptrs[0].row_id, out_groups,
+                                      dst, tracker);
 }
 
 // ---------------------------------------------------------------------------
@@ -866,13 +364,17 @@ __global__ void ExtFinalizeSumAvgDistinctKernel(uint64_t out_groups, uint8_t is_
             if (cnt == 0ULL) {
                 ZeroSingleDstSlot(dst_data, dst_dtype, i);
             } else if (is_avg != 0u) {
-                if (!is_float_in && d_ext[i] != ((static_cast<int64_t>(d_hi[i]) < 0) ? ~0ULL : 0ULL))
+                if (!is_float_in &&
+                    d_ext[i] != ((static_cast<int64_t>(d_hi[i]) < 0) ? ~0ULL : 0ULL)) {
                     atomicOr(d_overflow, 1u);
+                }
                 if (!is_float_in && dst_dtype == TQEX_TCR_I64) {
-                    static_cast<int64_t *>(dst_data)[i] = tqex_temporal::AverageTicks(d_lo[i], d_hi[i], cnt);
+                    static_cast<int64_t *>(dst_data)[i] =
+                        tqex_temporal::AverageTicks(d_lo[i], d_hi[i], cnt);
                 } else {
-                    const double sum_d = is_float_in ? d_fsum[i]
-                                                     : SignedI192ToDouble(d_lo[i], d_hi[i], d_ext[i]);
+                    const double sum_d = is_float_in
+                                             ? d_fsum[i]
+                                             : SignedI192ToDouble(d_lo[i], d_hi[i], d_ext[i]);
                     WriteF64Dst(dst_data, dst_dtype, i, sum_d / static_cast<double>(cnt));
                 }
                 vf = 1u;
@@ -905,724 +407,12 @@ __global__ void ExtFinalizeSumAvgDistinctKernel(uint64_t out_groups, uint8_t is_
     }
 }
 
-// ---------------------------------------------------------------------------
-// Extended Ops 21 & 22: QUANTILE_CONT / QUANTILE_DISC (MEDIAN = q 0.5)
-// ---------------------------------------------------------------------------
-
-struct GidRowKey {
-    uint32_t gid;
-    uint32_t row;
-};
-
-struct GidVarcharLess {
-    GaggDeviceCol col;
-    __host__ __device__ inline bool operator()(const GidRowKey &a, const GidRowKey &b) const {
-        if (a.gid != b.gid) return a.gid < b.gid;
-        const int cmp = CompareVarcharRowsNoInline(col, a.row, b.row);
-        return (cmp != 0) ? (cmp < 0) : (a.row < b.row);
-    }
-};
-
-__global__ void ExtPackGidRowKernel(const uint32_t *d_gids, const uint32_t *d_rows, uint32_t n,
-                                    GidRowKey *d_keys, uint32_t *d_dummy_vals) {
-    const uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
-        d_keys[i] = GidRowKey{d_gids[i], d_rows[i]};
-        d_dummy_vals[i] = i;
-    }
-}
-
-__global__ void ExtUnpackGidRowKernel(const GidRowKey *d_keys, uint32_t n, uint32_t *d_gids,
-                                      uint32_t *d_rows) {
-    const uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
-        d_gids[i] = d_keys[i].gid;
-        d_rows[i] = d_keys[i].row;
-    }
-}
-
-__device__ inline uint32_t ComputeQuantileDiscIndex(uint32_t n, double q, uint8_t desc) {
-    uint32_t idx = 0u;
-    if (q <= 0.0) {
-        idx = 0u;
-    } else if (q >= 1.0) {
-        idx = n - 1u;
-    } else {
-        const double qn = q * static_cast<double>(n);
-        const int64_t raw = static_cast<int64_t>(ceil(qn)) - 1LL;
-        if (raw <= 0LL) idx = 0u;
-        else if (raw >= static_cast<int64_t>(n)) idx = n - 1u;
-        else idx = static_cast<uint32_t>(raw);
-    }
-    return (desc != 0u) ? ((n - 1u) - idx) : idx;
-}
-
-__device__ inline void ComputeQuantileContBounds(uint32_t n, double q, uint8_t desc,
-                                                 uint32_t &lo_out, uint32_t &hi_out,
-                                                 double &frac_out) {
-    const double pos = q * static_cast<double>(n - 1u);
-    const double lo_f = floor(pos);
-    const double hi_f = ceil(pos);
-    uint32_t lo_i = (lo_f <= 0.0)
-                        ? 0u
-                        : ((lo_f >= static_cast<double>(n - 1u)) ? (n - 1u)
-                                                                 : static_cast<uint32_t>(lo_f));
-    uint32_t hi_i = (hi_f <= 0.0)
-                        ? 0u
-                        : ((hi_f >= static_cast<double>(n - 1u)) ? (n - 1u)
-                                                                 : static_cast<uint32_t>(hi_f));
-    frac_out = pos - static_cast<double>(lo_i);
-    if (desc != 0u) {
-        lo_i = (n - 1u) - lo_i;
-        hi_i = (n - 1u) - hi_i;
-    }
-    lo_out = lo_i;
-    hi_out = hi_i;
-}
-
-__device__ inline void WriteDecodedValueConverted(void *dst, int32_t dst_dtype, uint64_t idx,
-                                                  int32_t src_dtype, uint64_t ord_key) {
-    if (dst_dtype == src_dtype) {
-        DecodeTotalOrderKey64(dst, dst_dtype, idx, ord_key);
-        return;
-    }
-    if (dst_dtype == TQEX_TCR_F64 || dst_dtype == TQEX_TCR_F32) {
-        WriteF64Dst(dst, dst_dtype, idx, DecodeOrderKey64AsDouble(src_dtype, ord_key));
-        return;
-    }
-    if (dst_dtype == TQEX_TCR_I128) {
-        const auto v = DecodeOrderKey64AsI128(src_dtype, ord_key);
-        static_cast<TqexTcrI128 *>(dst)[idx] = TqexTcrI128{v.lo, v.hi};
-        return;
-    }
-    const auto v = DecodeOrderKey64AsI128(src_dtype, ord_key);
-    WriteRawBitsIntDst(dst, dst_dtype, idx, v.lo);
-}
-
-__device__ inline void WriteQuantileCont64(void *dst, int32_t dst_dtype, uint64_t idx,
-                                           int32_t src_dtype, uint64_t k_lo, uint64_t k_hi,
-                                           double frac) {
-    if (k_lo == k_hi || frac <= 0.0) {
-        WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_lo);
-        return;
-    }
-    if (frac >= 1.0) {
-        WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_hi);
-        return;
-    }
-    if (dst_dtype == TQEX_TCR_F64 || dst_dtype == TQEX_TCR_F32) {
-        const double d_lo = DecodeOrderKey64AsDouble(src_dtype, k_lo);
-        const double d_hi = DecodeOrderKey64AsDouble(src_dtype, k_hi);
-        const double res = (d_lo == d_hi) ? d_lo : (d_lo + frac * (d_hi - d_lo));
-        WriteF64Dst(dst, dst_dtype, idx, res);
-        return;
-    }
-    if (dst_dtype == TQEX_TCR_I128) {
-        const auto s_lo = DecodeOrderKey64AsI128(src_dtype, k_lo);
-        const auto s_hi = DecodeOrderKey64AsI128(src_dtype, k_hi);
-        const auto res = InterpolateI128Trunc(s_lo, s_hi, frac);
-        static_cast<TqexTcrI128 *>(dst)[idx] = TqexTcrI128{res.lo, res.hi};
-        return;
-    }
-    if (IsSignedIntDType(src_dtype) && IsSignedIntDType(dst_dtype)) {
-        const int64_t v_lo = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_lo).lo);
-        const int64_t v_hi = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_hi).lo);
-        const double diff_d =
-            static_cast<double>(v_hi) - static_cast<double>(v_lo);
-        const int64_t res = v_lo + static_cast<int64_t>(llround(frac * diff_d));
-        WriteRawBitsIntDst(dst, dst_dtype, idx, static_cast<uint64_t>(res));
-        return;
-    }
-    const double d_lo = DecodeOrderKey64AsDouble(src_dtype, k_lo);
-    const double d_hi = DecodeOrderKey64AsDouble(src_dtype, k_hi);
-    const double interp = d_lo + frac * (d_hi - d_lo);
-    if (IsUnsignedIntDType(dst_dtype)) {
-        const uint64_t ures = (interp <= 0.0) ? 0ULL : static_cast<uint64_t>(llround(interp));
-        WriteRawBitsIntDst(dst, dst_dtype, idx, ures);
-    } else {
-        WriteRawBitsIntDst(dst, dst_dtype, idx, static_cast<uint64_t>(llround(interp)));
-    }
-}
-
-__global__ void ExtFinalizeQuantile64Kernel(const uint64_t *d_sorted_keys,
-                                            const uint32_t *d_grp_start_or_null,
-                                            const uint32_t *d_grp_end_or_null,
-                                            uint32_t single_group_n, uint64_t out_groups,
-                                            int32_t src_dtype, uint8_t is_cont, double q,
-                                            uint8_t desc, void *dst_data, int32_t dst_dtype,
-                                            uint64_t *dst_valid, uint32_t *d_any_null) {
-    __shared__ uint8_t s_valid[kBlockThreads];
-    const uint32_t tid = threadIdx.x;
-    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
-    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
-         block_row < out_groups; block_row += block_stride) {
-        const uint64_t g = block_row + tid;
-        uint8_t vf = 0u;
-        if (g < out_groups) {
-            const uint32_t start = d_grp_start_or_null ? d_grp_start_or_null[g] : 0u;
-            const uint32_t end = d_grp_end_or_null ? d_grp_end_or_null[g] : single_group_n;
-            const uint32_t n = (end > start) ? (end - start) : 0u;
-            if (n == 0u) {
-                ZeroSingleDstSlot(dst_data, dst_dtype, g);
-            } else if (is_cont == 0u) {
-                const uint32_t idx = ComputeQuantileDiscIndex(n, q, desc);
-                WriteDecodedValueConverted(dst_data, dst_dtype, g, src_dtype,
-                                           d_sorted_keys[start + idx]);
-                vf = 1u;
-            } else {
-                uint32_t lo_i = 0u;
-                uint32_t hi_i = 0u;
-                double frac = 0.0;
-                ComputeQuantileContBounds(n, q, desc, lo_i, hi_i, frac);
-                WriteQuantileCont64(dst_data, dst_dtype, g, src_dtype,
-                                    d_sorted_keys[start + lo_i], d_sorted_keys[start + hi_i], frac);
-                vf = 1u;
-            }
-        }
-        PackBlockValidBits(s_valid, vf, block_row, out_groups, dst_valid, d_any_null);
-    }
-}
-
-__global__ void ExtFinalizeQuantile128Kernel(GaggDeviceCol val_col, const uint32_t *d_sorted_rows,
-                                             const uint32_t *d_grp_start_or_null,
-                                             const uint32_t *d_grp_end_or_null,
-                                             uint32_t single_group_n, uint64_t out_groups,
-                                             uint8_t is_cont, double q, uint8_t desc,
-                                             void *dst_data, int32_t dst_dtype,
-                                             uint64_t *dst_valid, uint32_t *d_any_null) {
-    __shared__ uint8_t s_valid[kBlockThreads];
-    const uint32_t tid = threadIdx.x;
-    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
-    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
-         block_row < out_groups; block_row += block_stride) {
-        const uint64_t g = block_row + tid;
-        uint8_t vf = 0u;
-        if (g < out_groups) {
-            const uint32_t start = d_grp_start_or_null ? d_grp_start_or_null[g] : 0u;
-            const uint32_t end = d_grp_end_or_null ? d_grp_end_or_null[g] : single_group_n;
-            const uint32_t n = (end > start) ? (end - start) : 0u;
-            if (n == 0u) {
-                ZeroSingleDstSlot(dst_data, dst_dtype, g);
-            } else if (is_cont == 0u) {
-                const uint32_t idx = ComputeQuantileDiscIndex(n, q, desc);
-                const auto v = LoadNumericAsI128Fixed(val_col, d_sorted_rows[start + idx]);
-                if (dst_dtype == TQEX_TCR_I128) {
-                    static_cast<TqexTcrI128 *>(dst_data)[g] = TqexTcrI128{v.lo, v.hi};
-                } else if (dst_dtype == TQEX_TCR_F64 || dst_dtype == TQEX_TCR_F32) {
-                    WriteF64Dst(dst_data, dst_dtype, g, SignedI128ToDouble(v));
-                } else {
-                    WriteRawBitsIntDst(dst_data, dst_dtype, g, v.lo);
-                }
-                vf = 1u;
-            } else {
-                uint32_t lo_i = 0u;
-                uint32_t hi_i = 0u;
-                double frac = 0.0;
-                ComputeQuantileContBounds(n, q, desc, lo_i, hi_i, frac);
-                const auto v_lo = LoadNumericAsI128Fixed(val_col, d_sorted_rows[start + lo_i]);
-                const auto v_hi = LoadNumericAsI128Fixed(val_col, d_sorted_rows[start + hi_i]);
-                if (dst_dtype == TQEX_TCR_F64 || dst_dtype == TQEX_TCR_F32) {
-                    const double d_lo = SignedI128ToDouble(v_lo);
-                    const double d_hi = SignedI128ToDouble(v_hi);
-                    const double res =
-                        (lo_i == hi_i || frac <= 0.0) ? d_lo : (d_lo + frac * (d_hi - d_lo));
-                    WriteF64Dst(dst_data, dst_dtype, g, res);
-                } else {
-                    const auto res = InterpolateI128Trunc(v_lo, v_hi, frac);
-                    if (dst_dtype == TQEX_TCR_I128) {
-                        static_cast<TqexTcrI128 *>(dst_data)[g] = TqexTcrI128{res.lo, res.hi};
-                    } else {
-                        WriteRawBitsIntDst(dst_data, dst_dtype, g, res.lo);
-                    }
-                }
-                vf = 1u;
-            }
-        }
-        PackBlockValidBits(s_valid, vf, block_row, out_groups, dst_valid, d_any_null);
-    }
-}
-
-__global__ void ExtSelectQuantileVarcharRowKernel(const uint32_t *d_sorted_rows,
-                                                  const uint32_t *d_grp_start_or_null,
-                                                  const uint32_t *d_grp_end_or_null,
-                                                  uint32_t single_group_n, uint64_t out_groups,
-                                                  double q, uint8_t desc, uint32_t *d_out_rows) {
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t g = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; g < out_groups;
-         g += stride) {
-        const uint32_t start = d_grp_start_or_null ? d_grp_start_or_null[g] : 0u;
-        const uint32_t end = d_grp_end_or_null ? d_grp_end_or_null[g] : single_group_n;
-        const uint32_t n = (end > start) ? (end - start) : 0u;
-        if (n == 0u) {
-            d_out_rows[g] = kEmptyRowId;
-        } else {
-            const uint32_t idx = ComputeQuantileDiscIndex(n, q, desc);
-            d_out_rows[g] = d_sorted_rows[start + idx];
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Host Sort Helpers (Portable CUB / rocPRIM Radix & Merge Sort)
-// ---------------------------------------------------------------------------
-
-int32_t SortPairsByGidAndKey64(hipStream_t stream, uint32_t vcnt, uint64_t out_groups,
-                               const uint32_t *d_in_gids, const uint64_t *d_in_keys,
-                               DeviceBuf &d_sorted_gids_out, DeviceBuf &d_sorted_keys_out,
-                               ScratchBudgetTracker &tracker) {
-    const size_t vn = static_cast<size_t>(vcnt);
-    if (out_groups <= 1ULL) {
-        size_t tmp_bytes = 0u;
-        if (HipFail(tqex_tcr_prim::RadixSortKeys(nullptr, tmp_bytes, d_in_keys,
-                                                 static_cast<uint64_t *>(nullptr), vn, false,
-                                                 nullptr))) {
-            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        }
-        DeviceBuf d_tmp;
-        if (!d_sorted_keys_out.Alloc(vn * sizeof(uint64_t), &tracker) ||
-            !d_tmp.Alloc(std::max<size_t>(kScratchAlign, tmp_bytes), &tracker)) {
-            return TQEX_GAGG_ERR_DEVICE_ALLOC;
-        }
-        size_t run_tmp = d_tmp.bytes;
-        if (HipFail(tqex_tcr_prim::RadixSortKeys(d_tmp.ptr, run_tmp, d_in_keys,
-                                                 d_sorted_keys_out.As<uint64_t>(), vn, false,
-                                                 stream)) ||
-            !SyncExtStream(stream)) {
-            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        }
-        return TQEX_GAGG_OK;
-    }
-
-    size_t t1 = 0u;
-    size_t t2 = 0u;
-    if (HipFail(tqex_tcr_prim::RadixSortPairs(
-            nullptr, t1, static_cast<const uint64_t *>(nullptr), static_cast<uint64_t *>(nullptr),
-            static_cast<const uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr), vn, false,
-            nullptr)) ||
-        HipFail(tqex_tcr_prim::RadixSortPairs(
-            nullptr, t2, static_cast<const uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr),
-            static_cast<const uint64_t *>(nullptr), static_cast<uint64_t *>(nullptr), vn, false,
-            nullptr))) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    DeviceBuf d_key_mid;
-    DeviceBuf d_gid_mid;
-    DeviceBuf d_tmp;
-    if (!d_key_mid.Alloc(vn * sizeof(uint64_t), &tracker) ||
-        !d_gid_mid.Alloc(vn * sizeof(uint32_t), &tracker) ||
-        !d_sorted_gids_out.Alloc(vn * sizeof(uint32_t), &tracker) ||
-        !d_sorted_keys_out.Alloc(vn * sizeof(uint64_t), &tracker) ||
-        !d_tmp.Alloc(std::max<size_t>(kScratchAlign, std::max(t1, t2)), &tracker)) {
-        return TQEX_GAGG_ERR_DEVICE_ALLOC;
-    }
-    size_t s1 = d_tmp.bytes;
-    if (HipFail(tqex_tcr_prim::RadixSortPairs(d_tmp.ptr, s1, d_in_keys, d_key_mid.As<uint64_t>(),
-                                              d_in_gids, d_gid_mid.As<uint32_t>(), vn, false,
-                                              stream))) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    size_t s2 = d_tmp.bytes;
-    if (HipFail(tqex_tcr_prim::RadixSortPairs(
-            d_tmp.ptr, s2, d_gid_mid.As<uint32_t>(), d_sorted_gids_out.As<uint32_t>(),
-            d_key_mid.As<uint64_t>(), d_sorted_keys_out.As<uint64_t>(), vn, false, stream)) ||
-        !SyncExtStream(stream)) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    return TQEX_GAGG_OK;
-}
-
-int32_t SortRowsByGidAndI128(hipStream_t stream, const GaggDeviceCol &val_col, uint32_t vcnt,
-                             uint64_t out_groups, const uint32_t *d_in_gids,
-                             const uint32_t *d_in_rows, DeviceBuf &d_sorted_gids_out,
-                             DeviceBuf &d_sorted_rows_out, ScratchBudgetTracker &tracker) {
-    const size_t vn = static_cast<size_t>(vcnt);
-    size_t t64 = 0u;
-    size_t t32 = 0u;
-    if (HipFail(tqex_tcr_prim::RadixSortPairs(
-            nullptr, t64, static_cast<const uint64_t *>(nullptr), static_cast<uint64_t *>(nullptr),
-            static_cast<const uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr), vn, false,
-            nullptr)) ||
-        HipFail(tqex_tcr_prim::RadixSortPairs(
-            nullptr, t32, static_cast<const uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr),
-            static_cast<const uint32_t *>(nullptr), static_cast<uint32_t *>(nullptr), vn, false,
-            nullptr))) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    DeviceBuf d_k64_a;
-    DeviceBuf d_k64_b;
-    DeviceBuf d_idx_a;
-    DeviceBuf d_idx_b;
-    DeviceBuf d_tmp;
-    if (!d_k64_a.Alloc(vn * sizeof(uint64_t), &tracker) ||
-        !d_k64_b.Alloc(vn * sizeof(uint64_t), &tracker) ||
-        !d_idx_a.Alloc(vn * sizeof(uint32_t), &tracker) ||
-        !d_idx_b.Alloc(vn * sizeof(uint32_t), &tracker) ||
-        !d_tmp.Alloc(std::max<size_t>(kScratchAlign, std::max(t64, t32)), &tracker)) {
-        return TQEX_GAGG_ERR_DEVICE_ALLOC;
-    }
-
-    const uint32_t grid = std::max<uint32_t>(1u, GridBlocksFor(vn));
-    // Pass 1: stable sort by unsigned low 64 bits.
-    ExtExtractI128LoKernel<<<grid, kBlockThreads, 0, stream>>>(
-        val_col, d_in_rows, vcnt, d_k64_a.As<uint64_t>(), d_idx_a.As<uint32_t>());
-    size_t s1 = d_tmp.bytes;
-    if (HipFail(hipGetLastError()) ||
-        HipFail(tqex_tcr_prim::RadixSortPairs(d_tmp.ptr, s1, d_k64_a.As<uint64_t>(),
-                                              d_k64_b.As<uint64_t>(), d_idx_a.As<uint32_t>(),
-                                              d_idx_b.As<uint32_t>(), vn, false, stream))) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    // Pass 2: stable sort by sign-flipped high 64 bits -> total ascending signed I128 order.
-    ExtExtractI128HiOrdKernel<<<grid, kBlockThreads, 0, stream>>>(
-        val_col, d_in_rows, d_idx_b.As<uint32_t>(), vcnt, d_k64_a.As<uint64_t>());
-    size_t s2 = d_tmp.bytes;
-    if (HipFail(hipGetLastError()) ||
-        HipFail(tqex_tcr_prim::RadixSortPairs(d_tmp.ptr, s2, d_k64_a.As<uint64_t>(),
-                                              d_k64_b.As<uint64_t>(), d_idx_b.As<uint32_t>(),
-                                              d_idx_a.As<uint32_t>(), vn, false, stream))) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-
-    const uint32_t *d_final_idx = d_idx_a.As<uint32_t>();
-    DeviceBuf d_gid_in;
-    if (out_groups > 1ULL) {
-        if (!d_gid_in.Alloc(vn * sizeof(uint32_t), &tracker) ||
-            !d_sorted_gids_out.Alloc(vn * sizeof(uint32_t), &tracker)) {
-            return TQEX_GAGG_ERR_DEVICE_ALLOC;
-        }
-        ExtGatherU32ByIdxKernel<<<grid, kBlockThreads, 0, stream>>>(
-            d_in_gids, d_idx_a.As<uint32_t>(), vcnt, d_gid_in.As<uint32_t>());
-        size_t s3 = d_tmp.bytes;
-        if (HipFail(hipGetLastError()) ||
-            HipFail(tqex_tcr_prim::RadixSortPairs(
-                d_tmp.ptr, s3, d_gid_in.As<uint32_t>(), d_sorted_gids_out.As<uint32_t>(),
-                d_idx_a.As<uint32_t>(), d_idx_b.As<uint32_t>(), vn, false, stream))) {
-            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        }
-        d_final_idx = d_idx_b.As<uint32_t>();
-    }
-
-    if (!d_sorted_rows_out.Alloc(vn * sizeof(uint32_t), &tracker)) {
-        return TQEX_GAGG_ERR_DEVICE_ALLOC;
-    }
-    ExtGatherU32ByIdxKernel<<<grid, kBlockThreads, 0, stream>>>(
-        d_in_rows, d_final_idx, vcnt, d_sorted_rows_out.As<uint32_t>());
-    if (HipFail(hipGetLastError()) || !SyncExtStream(stream)) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    return TQEX_GAGG_OK;
-}
-
-int32_t SortRowsByGidAndVarchar(hipStream_t stream, const GaggDeviceCol &val_col, uint32_t vcnt,
-                                const uint32_t *d_in_gids, const uint32_t *d_in_rows,
-                                DeviceBuf &d_sorted_gids_out, DeviceBuf &d_sorted_rows_out,
-                                ScratchBudgetTracker &tracker) {
-    const size_t vn = static_cast<size_t>(vcnt);
-    GidVarcharLess cmp{val_col};
-    size_t tmp_bytes = 0u;
-    if (HipFail(tqex_tcr_prim::MergeSortPairs(
-            nullptr, tmp_bytes, static_cast<GidRowKey *>(nullptr), static_cast<uint32_t *>(nullptr),
-            vn, cmp, nullptr))) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    DeviceBuf d_pairs;
-    DeviceBuf d_vals;
-    DeviceBuf d_tmp;
-    if (!d_pairs.Alloc(vn * sizeof(GidRowKey), &tracker) ||
-        !d_vals.Alloc(vn * sizeof(uint32_t), &tracker) ||
-        !d_tmp.Alloc(std::max<size_t>(kScratchAlign, tmp_bytes), &tracker) ||
-        !d_sorted_gids_out.Alloc(vn * sizeof(uint32_t), &tracker) ||
-        !d_sorted_rows_out.Alloc(vn * sizeof(uint32_t), &tracker)) {
-        return TQEX_GAGG_ERR_DEVICE_ALLOC;
-    }
-    const uint32_t grid = std::max<uint32_t>(1u, GridBlocksFor(vn));
-    ExtPackGidRowKernel<<<grid, kBlockThreads, 0, stream>>>(
-        d_in_gids, d_in_rows, vcnt, d_pairs.As<GidRowKey>(), d_vals.As<uint32_t>());
-    size_t run_tmp = d_tmp.bytes;
-    if (HipFail(hipGetLastError()) ||
-        HipFail(tqex_tcr_prim::MergeSortPairs(d_tmp.ptr, run_tmp, d_pairs.As<GidRowKey>(),
-                                              d_vals.As<uint32_t>(), vn, cmp, stream))) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    ExtUnpackGidRowKernel<<<grid, kBlockThreads, 0, stream>>>(
-        d_pairs.As<GidRowKey>(), vcnt, d_sorted_gids_out.As<uint32_t>(),
-        d_sorted_rows_out.As<uint32_t>());
-    if (HipFail(hipGetLastError()) || !SyncExtStream(stream)) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    return TQEX_GAGG_OK;
-}
-
-// ---------------------------------------------------------------------------
-// Per-Aggregate Dispatch Helpers
-// ---------------------------------------------------------------------------
-
-int32_t EvalStandardAggExt(hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &ad,
-                           const uint64_t *d_global_filter, const uint32_t *d_row_gids_or_null,
-                           uint64_t num_rows, uint64_t out_groups, TqexTcrColumnView *dst,
-                           ScratchBudgetTracker &tracker) {
-    if (ad.agg_op == TQEX_GAGG_OP_COUNT_DISTINCT) {
-        if (!dst->data) return TQEX_GAGG_ERR_INVALID_ARG;
-        DeviceBuf d_counts;
-        if (!d_counts.Alloc(static_cast<size_t>(out_groups) * sizeof(uint64_t), &tracker)) {
-            return TQEX_GAGG_ERR_DEVICE_ALLOC;
-        }
-        const int32_t drc = ComputeCountDistinctForGroups(
-            stream, h_meta, ad, d_global_filter, nullptr, d_row_gids_or_null, num_rows, out_groups,
-            d_counts.As<uint64_t>(), tracker);
-        if (drc != TQEX_GAGG_OK) return drc;
-        const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
-        ExtWriteCountDistinctKernel<<<ggrid, kBlockThreads, 0, stream>>>(
-            d_counts.As<uint64_t>(), out_groups, dst->data, dst->dtype, dst->valid_bits);
-        if (HipFail(hipGetLastError()) || !SyncExtStream(stream)) {
-            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        }
-        dst->row_count = out_groups;
-        dst->has_nulls = 0u;
-        return TQEX_GAGG_OK;
-    }
-
-    GaggAggSet one_set{};
-    one_set.num_aggs = 1u;
-    one_set.global_filter = d_global_filter;
-    one_set.aggs[0] = ad;
-
-    const size_t soa_bytes = EstimateAggSoaBytes(one_set, out_groups, /*alloc_welford=*/false);
-    DeviceBuf d_soa;
-    if (!d_soa.Alloc(soa_bytes, &tracker)) return TQEX_GAGG_ERR_DEVICE_ALLOC;
-    BumpAlloc ba(d_soa.As<uint8_t>(), d_soa.bytes);
-    AggSoaSet soa{};
-    if (!AllocAndInitAggSoa(one_set, out_groups, ba, stream, soa, /*alloc_welford=*/false)) {
-        return TQEX_GAGG_ERR_DEVICE_ALLOC;
-    }
-
-    if (num_rows > 0ULL) {
-        const uint32_t rgrid =
-            std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
-        if (out_groups == 1ULL && CanReduceScalarIntegral(ad)) {
-            ExtScalarIntegralKernel<<<rgrid, kBlockThreads, 0, stream>>>(
-                ad, d_global_filter, d_row_gids_or_null, num_rows, soa.ptrs[0]);
-        } else {
-            ExtAccumStdAggKernel<<<rgrid, kBlockThreads, 0, stream>>>(
-                ad, d_global_filter, d_row_gids_or_null, num_rows, soa.ptrs[0]);
-        }
-        if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        if (IsVarOrStdOp(ad.agg_op)) {
-            ExtVarPass2Kernel<<<rgrid, kBlockThreads, 0, stream>>>(
-                ad, d_global_filter, d_row_gids_or_null, num_rows, soa.ptrs[0]);
-            if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        }
-    }
-
-    if (IsVarcharMinMaxAgg(ad)) {
-        return GatherSingleColumnByRowIds(stream, h_meta, ad.val_col, soa.ptrs[0].row_id,
-                                          out_groups, dst, tracker);
-    }
-    if (!dst->data) return TQEX_GAGG_ERR_INVALID_ARG;
-    DeviceBuf d_flags;
-    if (!d_flags.Alloc(sizeof(uint32_t) * 2u, &tracker) ||
-        HipFail(hipMemsetAsync(d_flags.ptr, 0, sizeof(uint32_t) * 2u, stream))) {
-        return TQEX_GAGG_ERR_DEVICE_ALLOC;
-    }
-    auto *fl = d_flags.As<uint32_t>();
-    const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
-    ExtFinalizeStdAggKernel<<<ggrid, kBlockThreads, 0, stream>>>(
-        ad, soa.ptrs[0], out_groups, dst->data, dst->dtype, dst->valid_bits, &fl[0], &fl[1]);
-    uint32_t h_fl[2] = {0u, 0u};
-    if (HipFail(hipGetLastError()) ||
-        HipFail(hipMemcpyAsync(h_meta, fl, sizeof(h_fl), hipMemcpyDeviceToHost, stream)) ||
-        !SyncExtStream(stream)) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    std::memcpy(h_fl, h_meta, sizeof(h_fl));
-    if (h_fl[1] != 0u) return TQEX_GAGG_ERR_OVERFLOW;
-    dst->row_count = out_groups;
-    dst->has_nulls = (h_fl[0] != 0u) ? 1u : 0u;
-    return TQEX_GAGG_OK;
-}
-
-int32_t EvalArgMinMaxAgg(hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &ad,
-                         const GaggDeviceCol &ord_col, const uint64_t *d_global_filter,
-                         const uint32_t *d_row_gids_or_null, uint64_t num_rows, uint64_t out_groups,
-                         TqexTcrColumnView *dst, ScratchBudgetTracker &tracker) {
-    const bool is_min = ad.agg_op == TQEX_GAGG_OP_ARG_MIN || ad.agg_op == TQEX_GAGG_OP_ARG_MIN_NULL;
-    const bool skip_null = ad.agg_op == TQEX_GAGG_OP_ARG_MIN || ad.agg_op == TQEX_GAGG_OP_ARG_MAX;
-    const bool use_bound =
-        IsFixed64EncodableDType(ord_col.dtype) || (ord_col.dtype == TQEX_TCR_VARCHAR);
-    DeviceBuf d_best_row;
-    DeviceBuf d_best_bound;
-    if (!d_best_row.Alloc(static_cast<size_t>(out_groups) * sizeof(uint32_t), &tracker)) {
-        return TQEX_GAGG_ERR_DEVICE_ALLOC;
-    }
-    if (HipFail(hipMemsetAsync(d_best_row.ptr, 0xFF,
-                               static_cast<size_t>(out_groups) * sizeof(uint32_t), stream))) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    if (use_bound) {
-        if (!d_best_bound.Alloc(static_cast<size_t>(out_groups) * sizeof(uint64_t), &tracker)) {
-            return TQEX_GAGG_ERR_DEVICE_ALLOC;
-        }
-        if (HipFail(hipMemsetAsync(d_best_bound.ptr, is_min ? 0xFF : 0x00,
-                                   static_cast<size_t>(out_groups) * sizeof(uint64_t), stream))) {
-            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        }
-    }
-
-    if (num_rows > 0ULL) {
-        const uint32_t rgrid =
-            std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
-        ExtArgMinMaxKernel<<<rgrid, kBlockThreads, 0, stream>>>(
-            ad.val_col, ord_col, d_global_filter, ad.has_filter ? ad.filter_bits : nullptr,
-            d_row_gids_or_null, num_rows, is_min ? 1u : 0u, use_bound ? 1u : 0u, skip_null,
-            d_best_row.As<uint32_t>(), use_bound ? d_best_bound.As<uint64_t>() : nullptr);
-        if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-
-    return GatherSingleColumnByRowIds(stream, h_meta, ad.val_col, d_best_row.As<uint32_t>(),
-                                      out_groups, dst, tracker);
-}
-
-int32_t EvalBoolAgg(hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &ad,
-                    const uint64_t *d_global_filter, const uint32_t *d_row_gids_or_null,
-                    uint64_t num_rows, uint64_t out_groups, TqexTcrColumnView *dst,
-                    ScratchBudgetTracker &tracker) {
-    if (!dst->data) return TQEX_GAGG_ERR_INVALID_ARG;
-    DeviceBuf d_state;
-    DeviceBuf d_any_null;
-    if (!d_state.Alloc(static_cast<size_t>(out_groups) * sizeof(uint32_t), &tracker) ||
-        !d_any_null.Alloc(sizeof(uint32_t), &tracker)) {
-        return TQEX_GAGG_ERR_DEVICE_ALLOC;
-    }
-    if (HipFail(hipMemsetAsync(d_state.ptr, 0,
-                               static_cast<size_t>(out_groups) * sizeof(uint32_t), stream)) ||
-        HipFail(hipMemsetAsync(d_any_null.ptr, 0, sizeof(uint32_t), stream))) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    if (num_rows > 0ULL) {
-        const uint32_t rgrid =
-            std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
-        ExtBoolAggKernel<<<rgrid, kBlockThreads, 0, stream>>>(
-            ad.val_col, d_global_filter, ad.has_filter ? ad.filter_bits : nullptr,
-            d_row_gids_or_null, num_rows, d_state.As<uint32_t>());
-        if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
-    ExtFinalizeBoolAggKernel<<<ggrid, kBlockThreads, 0, stream>>>(
-        d_state.As<uint32_t>(), out_groups, (ad.agg_op == TQEX_GAGG_OP_BOOL_AND) ? 1u : 0u,
-        dst->data, dst->dtype, dst->valid_bits, d_any_null.As<uint32_t>());
-    uint32_t h_null = 0u;
-    if (HipFail(hipGetLastError()) ||
-        HipFail(hipMemcpyAsync(h_meta, d_any_null.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
-                               stream)) ||
-        !SyncExtStream(stream)) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    std::memcpy(&h_null, h_meta, sizeof(uint32_t));
-    dst->row_count = out_groups;
-    dst->has_nulls = (h_null != 0u) ? 1u : 0u;
-    return TQEX_GAGG_OK;
-}
-
-int32_t EvalBitAgg(hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &ad,
-                   const uint64_t *d_global_filter, const uint32_t *d_row_gids_or_null,
-                   uint64_t num_rows, uint64_t out_groups, TqexTcrColumnView *dst,
-                   ScratchBudgetTracker &tracker) {
-    if (!dst->data) return TQEX_GAGG_ERR_INVALID_ARG;
-    const int init_byte = (ad.agg_op == TQEX_GAGG_OP_BIT_AND) ? 0xFF : 0x00;
-    DeviceBuf d_seen;
-    DeviceBuf d_any_null;
-    if (!d_seen.Alloc(static_cast<size_t>(out_groups) * sizeof(uint32_t), &tracker) ||
-        !d_any_null.Alloc(sizeof(uint32_t), &tracker)) {
-        return TQEX_GAGG_ERR_DEVICE_ALLOC;
-    }
-    if (HipFail(hipMemsetAsync(d_seen.ptr, 0,
-                               static_cast<size_t>(out_groups) * sizeof(uint32_t), stream)) ||
-        HipFail(hipMemsetAsync(d_any_null.ptr, 0, sizeof(uint32_t), stream))) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-
-    const uint32_t rgrid =
-        std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
-    const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
-
-    if (ad.val_col.dtype == TQEX_TCR_I128) {
-        if (dst->dtype != TQEX_TCR_I128) return TQEX_GAGG_ERR_INVALID_ARG;
-        DeviceBuf d_lo;
-        DeviceBuf d_hi;
-        if (!d_lo.Alloc(static_cast<size_t>(out_groups) * sizeof(uint64_t), &tracker) ||
-            !d_hi.Alloc(static_cast<size_t>(out_groups) * sizeof(uint64_t), &tracker)) {
-            return TQEX_GAGG_ERR_DEVICE_ALLOC;
-        }
-        if (HipFail(hipMemsetAsync(d_lo.ptr, init_byte,
-                                   static_cast<size_t>(out_groups) * sizeof(uint64_t), stream)) ||
-            HipFail(hipMemsetAsync(d_hi.ptr, init_byte,
-                                   static_cast<size_t>(out_groups) * sizeof(uint64_t), stream))) {
-            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        }
-        if (num_rows > 0ULL) {
-            if (out_groups == 1ULL) {
-                ExtScalarBitKernel<true><<<rgrid, kBlockThreads, 0, stream>>>(
-                    ad, d_global_filter, d_row_gids_or_null, num_rows, d_lo.As<uint64_t>(),
-                    d_hi.As<uint64_t>(), d_seen.As<uint32_t>());
-            } else {
-                ExtBitAgg128Kernel<<<rgrid, kBlockThreads, 0, stream>>>(
-                    ad.val_col, d_global_filter, ad.has_filter ? ad.filter_bits : nullptr,
-                    d_row_gids_or_null, num_rows, ad.agg_op, d_lo.As<uint64_t>(), d_hi.As<uint64_t>(),
-                    d_seen.As<uint32_t>());
-            }
-            if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        }
-        ExtFinalizeBitAgg128Kernel<<<ggrid, kBlockThreads, 0, stream>>>(
-            d_lo.As<uint64_t>(), d_hi.As<uint64_t>(), d_seen.As<uint32_t>(), out_groups,
-            static_cast<TqexTcrI128 *>(dst->data), dst->valid_bits, d_any_null.As<uint32_t>());
-    } else {
-        DeviceBuf d_acc;
-        if (!d_acc.Alloc(static_cast<size_t>(out_groups) * sizeof(uint64_t), &tracker)) {
-            return TQEX_GAGG_ERR_DEVICE_ALLOC;
-        }
-        if (HipFail(hipMemsetAsync(d_acc.ptr, init_byte,
-                                   static_cast<size_t>(out_groups) * sizeof(uint64_t), stream))) {
-            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        }
-        if (num_rows > 0ULL) {
-            if (out_groups == 1ULL) {
-                ExtScalarBitKernel<false><<<rgrid, kBlockThreads, 0, stream>>>(
-                    ad, d_global_filter, d_row_gids_or_null, num_rows, d_acc.As<uint64_t>(),
-                    nullptr, d_seen.As<uint32_t>());
-            } else {
-                ExtBitAgg64Kernel<<<rgrid, kBlockThreads, 0, stream>>>(
-                    ad.val_col, d_global_filter, ad.has_filter ? ad.filter_bits : nullptr,
-                    d_row_gids_or_null, num_rows, ad.agg_op, d_acc.As<uint64_t>(),
-                    d_seen.As<uint32_t>());
-            }
-            if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        }
-        ExtFinalizeBitAgg64Kernel<<<ggrid, kBlockThreads, 0, stream>>>(
-            d_acc.As<uint64_t>(), d_seen.As<uint32_t>(), out_groups, dst->data, dst->dtype,
-            dst->valid_bits, d_any_null.As<uint32_t>());
-    }
-
-    uint32_t h_null = 0u;
-    if (HipFail(hipGetLastError()) ||
-        HipFail(hipMemcpyAsync(h_meta, d_any_null.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
-                               stream)) ||
-        !SyncExtStream(stream)) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    std::memcpy(&h_null, h_meta, sizeof(uint32_t));
-    dst->row_count = out_groups;
-    dst->has_nulls = (h_null != 0u) ? 1u : 0u;
-    return TQEX_GAGG_OK;
-}
-
 int32_t EvalSumAvgDistinctAgg(hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &ad,
                               const uint64_t *d_global_filter, const uint32_t *d_row_gids_or_null,
                               uint64_t num_rows, uint64_t out_groups, TqexTcrColumnView *dst,
                               ScratchBudgetTracker &tracker) {
     if (!dst->data) return TQEX_GAGG_ERR_INVALID_ARG;
-    if (num_rows == 0ULL) {
-        return WriteAllNullColumn(stream, h_meta, out_groups, dst, tracker);
-    }
+    if (num_rows == 0ULL) return WriteAllNullColumn(stream, h_meta, out_groups, dst, tracker);
 
     const bool is_avg = (ad.agg_op == TQEX_GAGG_OP_AVG_DISTINCT);
     const bool is_float = IsFloatDType(ad.val_col.dtype);
@@ -1689,12 +479,7 @@ int32_t EvalSumAvgDistinctAgg(hipStream_t stream, uint8_t *h_meta, const GaggAgg
         if (src != TQEX_GAGG_OK) return src;
     }
 
-    DeviceBuf d_lo;
-    DeviceBuf d_hi;
-    DeviceBuf d_ext;
-    DeviceBuf d_fsum;
-    DeviceBuf d_gcnt;
-    DeviceBuf d_flags;
+    DeviceBuf d_lo, d_hi, d_ext, d_fsum, d_gcnt, d_flags;
     if (!d_gcnt.Alloc(static_cast<size_t>(out_groups) * sizeof(uint64_t), &tracker) ||
         !d_flags.Alloc(sizeof(uint32_t) * 2u, &tracker)) {
         return TQEX_GAGG_ERR_DEVICE_ALLOC;
@@ -1757,148 +542,122 @@ int32_t EvalSumAvgDistinctAgg(hipStream_t stream, uint8_t *h_meta, const GaggAgg
     return TQEX_GAGG_OK;
 }
 
-int32_t EvalQuantileAgg(hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &ad,
-                        const TqexGroupAggExtSpec &ext, const uint64_t *d_global_filter,
-                        const uint32_t *d_row_gids_or_null, uint64_t num_rows, uint64_t out_groups,
-                        TqexTcrColumnView *dst, ScratchBudgetTracker &tracker) {
-    const bool is_cont = (ad.agg_op == TQEX_GAGG_OP_QUANTILE_CONT);
-    const bool is_varchar = (ad.val_col.dtype == TQEX_TCR_VARCHAR);
-    const bool is_i128 = (ad.val_col.dtype == TQEX_TCR_I128);
-    if (!is_varchar && !dst->data) return TQEX_GAGG_ERR_INVALID_ARG;
-    if (num_rows == 0ULL) {
-        return WriteAllNullColumn(stream, h_meta, out_groups, dst, tracker);
+// Prepares ephemeral per-query LocalDict hash tables for VNative VARCHAR grouping keys
+// using hardware-agnostic scratch caps from tqex_hw::GetGpuDeviceProfile.
+void PrepareEphemeralKeyLocalDictHashes(
+    int32_t device_id, uint32_t num_keys, const int32_t *key_flex_idx,
+    std::vector<GaggFlexVarcharRef> &h_flex,
+    const std::vector<const tqex_gpu_store_internal::GpuVarcharNativeCompCol *> &h_vnative_ptrs,
+    const std::vector<uint8_t> &h_need_eh, GaggResolvedContext &ctx,
+    ScratchBudgetTracker &tracker) {
+    if (h_flex.empty() || num_keys == 0u || ctx.row_count == 0ULL) return;
+    const auto &prof = tqex_hw::GetGpuDeviceProfile(device_id);
+    size_t free_vram = 0u;
+    size_t total_vram = 0u;
+    (void)hipMemGetInfo(&free_vram, &total_vram);
+    uint64_t max_eph_bytes =
+        std::min<uint64_t>(256ULL << 20u, prof.ScratchSoftCapBytes(free_vram) / 8ULL);
+    if (tracker.budget_bytes > 0ULL) {
+        max_eph_bytes = std::min<uint64_t>(max_eph_bytes, tracker.budget_bytes / 8ULL);
     }
+    if (max_eph_bytes == 0ULL) return;
 
-    const uint32_t rgrid =
-        std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
-    DeviceBuf d_cnt_dev;
-    if (!d_cnt_dev.Alloc(sizeof(uint32_t), &tracker) ||
-        HipFail(hipMemsetAsync(d_cnt_dev.ptr, 0, sizeof(uint32_t), stream))) {
-        return TQEX_GAGG_ERR_DEVICE_ALLOC;
-    }
+    for (uint32_t k = 0u; k < num_keys; ++k) {
+        const int32_t fi_s = key_flex_idx[k];
+        if (fi_s < 0) continue;
+        const size_t fi = static_cast<size_t>(fi_s);
+        if (fi >= h_need_eh.size() || h_need_eh[fi] == 0u) continue;
+        const auto *vn = h_vnative_ptrs[fi];
+        if (!vn || vn->num_segs == 0u || vn->h_segs.size() < vn->num_segs) continue;
 
-    DeviceBuf d_sorted_gids;
-    DeviceBuf d_sorted_keys;
-    DeviceBuf d_sorted_rows;
-    uint32_t vcnt = 0u;
+        bool reused = false;
+        for (uint32_t prev_k = 0u; prev_k < k; ++prev_k) {
+            if (ctx.key_host_vnative[prev_k] == vn &&
+                ctx.key_ephemeral_dict_h64[prev_k] != nullptr) {
+                const size_t pfi = static_cast<size_t>(key_flex_idx[prev_k]);
+                h_flex[fi].d_ephemeral_dict_h64 = h_flex[pfi].d_ephemeral_dict_h64;
+                h_flex[fi].d_ephemeral_seg_dict_base = h_flex[pfi].d_ephemeral_seg_dict_base;
+                h_flex[fi].ephemeral_num_segs = h_flex[pfi].ephemeral_num_segs;
+                ctx.key_host_vnative[k] = vn;
+                ctx.key_ephemeral_dict_h64[k] = ctx.key_ephemeral_dict_h64[prev_k];
+                ctx.key_ephemeral_dict_h64_mut[k] = ctx.key_ephemeral_dict_h64_mut[prev_k];
+                ctx.key_ephemeral_ld_seg_ids[k] = ctx.key_ephemeral_ld_seg_ids[prev_k];
+                ctx.key_ephemeral_ld_prefix[k] = ctx.key_ephemeral_ld_prefix[prev_k];
+                ctx.key_ephemeral_num_ld_segs[k] = ctx.key_ephemeral_num_ld_segs[prev_k];
+                ctx.key_ephemeral_total_entries[k] = ctx.key_ephemeral_total_entries[prev_k];
+                ctx.key_ephemeral_hashes_deferred[k] = false; // materialized via prev_k
+                reused = true;
+                break;
+            }
+        }
+        if (reused) continue;
 
-    if (!is_i128 && !is_varchar) {
-        DeviceBuf d_in_gids;
-        DeviceBuf d_in_keys;
-        if (!d_in_gids.Alloc(static_cast<size_t>(num_rows) * sizeof(uint32_t), &tracker) ||
-            !d_in_keys.Alloc(static_cast<size_t>(num_rows) * sizeof(uint64_t), &tracker)) {
-            return TQEX_GAGG_ERR_DEVICE_ALLOC;
+        std::vector<uint32_t> h_seg_meta(vn->num_segs, 0xFFFFFFFFu);
+        std::vector<uint32_t> h_ld_seg_ids;
+        std::vector<uint32_t> h_ld_prefix;
+        h_ld_seg_ids.reserve(vn->num_segs);
+        h_ld_prefix.reserve(static_cast<size_t>(vn->num_segs) + 1u);
+        h_ld_prefix.push_back(0u);
+        uint32_t local_dict_segs = 0u;
+        uint64_t total_entries = 0ULL;
+        for (uint32_t s = 0u; s < vn->num_segs; ++s) {
+            const auto &seg = vn->h_segs[s];
+            if (seg.encoding == tqex_gpu_store::TQEX_VNATIVE_SEG_LOCAL_DICT &&
+                seg.num_entries > 0u) {
+                if (total_entries > 0x7FFFFFFFULL - static_cast<uint64_t>(seg.num_entries)) {
+                    total_entries = 0ULL;
+                    local_dict_segs = 0u;
+                    break;
+                }
+                h_seg_meta[s] = static_cast<uint32_t>(total_entries);
+                h_ld_seg_ids.push_back(s);
+                total_entries += static_cast<uint64_t>(seg.num_entries);
+                h_ld_prefix.push_back(static_cast<uint32_t>(total_entries));
+                ++local_dict_segs;
+            }
         }
-        ExtCompactValidRows64Kernel<<<rgrid, kBlockThreads, 0, stream>>>(
-            ad.val_col, d_global_filter, ad.has_filter ? ad.filter_bits : nullptr,
-            d_row_gids_or_null, num_rows, d_in_gids.As<uint32_t>(), d_in_keys.As<uint64_t>(),
-            d_cnt_dev.As<uint32_t>());
-        if (HipFail(hipGetLastError()) ||
-            HipFail(hipMemcpyAsync(h_meta, d_cnt_dev.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
-                                   stream)) ||
-            !SyncExtStream(stream)) {
-            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        if (local_dict_segs == 0u || total_entries == 0ULL || total_entries > 67108864ULL ||
+            total_entries > ctx.row_count) {
+            continue;
         }
-        std::memcpy(&vcnt, h_meta, sizeof(uint32_t));
-        if (vcnt == 0u) return WriteAllNullColumn(stream, h_meta, out_groups, dst, tracker);
-        const int32_t src = SortPairsByGidAndKey64(
-            stream, vcnt, out_groups, d_in_gids.As<uint32_t>(), d_in_keys.As<uint64_t>(),
-            d_sorted_gids, d_sorted_keys, tracker);
-        if (src != TQEX_GAGG_OK) return src;
-    } else {
-        DeviceBuf d_in_gids;
-        DeviceBuf d_in_rows;
-        if (!d_in_gids.Alloc(static_cast<size_t>(num_rows) * sizeof(uint32_t), &tracker) ||
-            !d_in_rows.Alloc(static_cast<size_t>(num_rows) * sizeof(uint32_t), &tracker)) {
-            return TQEX_GAGG_ERR_DEVICE_ALLOC;
-        }
-        ExtCompactValidRowsIdKernel<<<rgrid, kBlockThreads, 0, stream>>>(
-            ad.val_col, d_global_filter, ad.has_filter ? ad.filter_bits : nullptr,
-            d_row_gids_or_null, num_rows, d_in_gids.As<uint32_t>(), d_in_rows.As<uint32_t>(),
-            d_cnt_dev.As<uint32_t>());
-        if (HipFail(hipGetLastError()) ||
-            HipFail(hipMemcpyAsync(h_meta, d_cnt_dev.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
-                                   stream)) ||
-            !SyncExtStream(stream)) {
-            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        }
-        std::memcpy(&vcnt, h_meta, sizeof(uint32_t));
-        if (vcnt == 0u) return WriteAllNullColumn(stream, h_meta, out_groups, dst, tracker);
-        if (is_i128) {
-            const int32_t src = SortRowsByGidAndI128(
-                stream, ad.val_col, vcnt, out_groups, d_in_gids.As<uint32_t>(),
-                d_in_rows.As<uint32_t>(), d_sorted_gids, d_sorted_rows, tracker);
-            if (src != TQEX_GAGG_OK) return src;
-        } else {
-            const int32_t src = SortRowsByGidAndVarchar(
-                stream, ad.val_col, vcnt, d_in_gids.As<uint32_t>(), d_in_rows.As<uint32_t>(),
-                d_sorted_gids, d_sorted_rows, tracker);
-            if (src != TQEX_GAGG_OK) return src;
-        }
-    }
+        h_seg_meta.insert(h_seg_meta.end(), h_ld_seg_ids.begin(), h_ld_seg_ids.end());
+        h_seg_meta.insert(h_seg_meta.end(), h_ld_prefix.begin(), h_ld_prefix.end());
+        const size_t seg_meta_bytes = h_seg_meta.size() * sizeof(uint32_t);
+        const size_t hash_bytes = static_cast<size_t>(total_entries) * sizeof(uint64_t);
+        const uint64_t need_bytes =
+            static_cast<uint64_t>(AlignUp(seg_meta_bytes) + AlignUp(hash_bytes));
+        if (need_bytes > max_eph_bytes || !tracker.CanReserve(need_bytes)) continue;
 
-    DeviceBuf d_grp_start;
-    DeviceBuf d_grp_end;
-    if (out_groups > 1ULL) {
-        if (!d_grp_start.Alloc(static_cast<size_t>(out_groups) * sizeof(uint32_t), &tracker) ||
-            !d_grp_end.Alloc(static_cast<size_t>(out_groups) * sizeof(uint32_t), &tracker) ||
-            HipFail(hipMemsetAsync(d_grp_start.ptr, 0,
-                                   static_cast<size_t>(out_groups) * sizeof(uint32_t), stream)) ||
-            HipFail(hipMemsetAsync(d_grp_end.ptr, 0,
-                                   static_cast<size_t>(out_groups) * sizeof(uint32_t), stream))) {
-            return TQEX_GAGG_ERR_DEVICE_ALLOC;
+        DeviceBuf d_seg_base_buf;
+        DeviceBuf d_dict_h64_buf;
+        if (!d_seg_base_buf.Alloc(seg_meta_bytes, &tracker) ||
+            !d_dict_h64_buf.Alloc(hash_bytes, &tracker)) {
+            continue;
         }
-        ExtFindGroupRangesKernel<<<std::max<uint32_t>(1u, GridBlocksFor(vcnt)), kBlockThreads, 0,
-                                   stream>>>(
-            d_sorted_gids.As<uint32_t>(), vcnt, d_grp_start.As<uint32_t>(),
-            d_grp_end.As<uint32_t>());
-        if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-
-    const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
-    const uint32_t *d_gs = (out_groups > 1ULL) ? d_grp_start.As<uint32_t>() : nullptr;
-    const uint32_t *d_ge = (out_groups > 1ULL) ? d_grp_end.As<uint32_t>() : nullptr;
-
-    if (is_varchar) {
-        DeviceBuf d_pick_rows;
-        if (!d_pick_rows.Alloc(static_cast<size_t>(out_groups) * sizeof(uint32_t), &tracker)) {
-            return TQEX_GAGG_ERR_DEVICE_ALLOC;
+        if (!StageH2DAsync(d_seg_base_buf.ptr, h_seg_meta.data(), seg_meta_bytes, nullptr)) {
+            continue;
         }
-        ExtSelectQuantileVarcharRowKernel<<<ggrid, kBlockThreads, 0, stream>>>(
-            d_sorted_rows.As<uint32_t>(), d_gs, d_ge, vcnt, out_groups, ext.quantile_q,
-            ext.quantile_desc, d_pick_rows.As<uint32_t>());
-        if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-        return GatherSingleColumnByRowIds(stream, h_meta, ad.val_col, d_pick_rows.As<uint32_t>(),
-                                          out_groups, dst, tracker);
-    }
+        ctx.pending_default_stream_work = true;
+        const uint32_t *d_seg_base_ptr = d_seg_base_buf.As<uint32_t>();
+        const uint32_t *d_ld_seg_ids = d_seg_base_ptr + vn->num_segs;
+        const uint32_t *d_ld_prefix = d_ld_seg_ids + local_dict_segs;
 
-    DeviceBuf d_any_null;
-    if (!d_any_null.Alloc(sizeof(uint32_t), &tracker) ||
-        HipFail(hipMemsetAsync(d_any_null.ptr, 0, sizeof(uint32_t), stream))) {
-        return TQEX_GAGG_ERR_DEVICE_ALLOC;
+        h_flex[fi].d_ephemeral_dict_h64 = d_dict_h64_buf.As<uint64_t>();
+        h_flex[fi].d_ephemeral_seg_dict_base = d_seg_base_ptr;
+        h_flex[fi].ephemeral_num_segs = vn->num_segs;
+
+        ctx.key_host_vnative[k] = vn;
+        ctx.key_ephemeral_dict_h64[k] = d_dict_h64_buf.As<uint64_t>();
+        ctx.key_ephemeral_dict_h64_mut[k] = d_dict_h64_buf.As<uint64_t>();
+        ctx.key_ephemeral_ld_seg_ids[k] = d_ld_seg_ids;
+        ctx.key_ephemeral_ld_prefix[k] = d_ld_prefix;
+        ctx.key_ephemeral_num_ld_segs[k] = local_dict_segs;
+        ctx.key_ephemeral_total_entries[k] = static_cast<uint32_t>(total_entries);
+        ctx.key_ephemeral_hashes_deferred[k] = true;
+
+        ctx.owned_expr_bufs.push_back(std::move(d_seg_base_buf));
+        ctx.owned_expr_bufs.push_back(std::move(d_dict_h64_buf));
     }
-    if (is_i128) {
-        ExtFinalizeQuantile128Kernel<<<ggrid, kBlockThreads, 0, stream>>>(
-            ad.val_col, d_sorted_rows.As<uint32_t>(), d_gs, d_ge, vcnt, out_groups,
-            is_cont ? 1u : 0u, ext.quantile_q, ext.quantile_desc, dst->data, dst->dtype,
-            dst->valid_bits, d_any_null.As<uint32_t>());
-    } else {
-        ExtFinalizeQuantile64Kernel<<<ggrid, kBlockThreads, 0, stream>>>(
-            d_sorted_keys.As<uint64_t>(), d_gs, d_ge, vcnt, out_groups, ad.val_col.dtype,
-            is_cont ? 1u : 0u, ext.quantile_q, ext.quantile_desc, dst->data, dst->dtype,
-            dst->valid_bits, d_any_null.As<uint32_t>());
-    }
-    uint32_t h_null = 0u;
-    if (HipFail(hipGetLastError()) ||
-        HipFail(hipMemcpyAsync(h_meta, d_any_null.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
-                               stream)) ||
-        !SyncExtStream(stream)) {
-        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
-    }
-    std::memcpy(&h_null, h_meta, sizeof(uint32_t));
-    dst->row_count = out_groups;
-    dst->has_nulls = (h_null != 0u) ? 1u : 0u;
-    return TQEX_GAGG_OK;
 }
 
 } // namespace
@@ -2032,7 +791,7 @@ extern "C" int32_t tqex_grouped_agg_v2_eval_ext_v1(const TqexTcrTableDesc *input
             ctx.key_views[k] = input_table->cols[ks.col_idx];
             const int32_t rc = ResolveExtColumnView(
                 ctx.key_views[k], ctx.row_count, device_id, ctx, h_flex, h_vnative_ptrs, h_need_eh,
-                /*need_ephemeral_hash=*/false, key_flex_idx[k], ctx.keys.cols[k]);
+                /*need_ephemeral_hash=*/true, key_flex_idx[k], ctx.keys.cols[k]);
             if (rc != TQEX_GAGG_OK) return rc;
         }
     }
@@ -2044,7 +803,8 @@ extern "C" int32_t tqex_grouped_agg_v2_eval_ext_v1(const TqexTcrTableDesc *input
         ad.agg_op = as.agg_op;
         ad.distinct_tier_hint = as.distinct_tier_hint;
         ad.val_transform = as.val_transform;
-        ad.has_filter = (as.has_filter_mask != 0u && as.d_filter_bitmask_or_null != nullptr) ? 1u : 0u;
+        ad.has_filter =
+            (as.has_filter_mask != 0u && as.d_filter_bitmask_or_null != nullptr) ? 1u : 0u;
         ad.filter_bits = ad.has_filter ? as.d_filter_bitmask_or_null : nullptr;
 
         if (as.agg_op != TQEX_GAGG_OP_COUNT_STAR) {
@@ -2068,7 +828,6 @@ extern "C" int32_t tqex_grouped_agg_v2_eval_ext_v1(const TqexTcrTableDesc *input
                 if (ad.val_col.dtype != TQEX_TCR_VARCHAR) return TQEX_GAGG_ERR_INVALID_ARG;
                 ad.val_col.val_transform = as.val_transform;
             }
-            // Per-op dtype compatibility checks.
             const int32_t vdt = ad.val_col.dtype;
             switch (as.agg_op) {
             case TQEX_GAGG_OP_FSUM:
@@ -2085,8 +844,9 @@ extern "C" int32_t tqex_grouped_agg_v2_eval_ext_v1(const TqexTcrTableDesc *input
                 break;
             case TQEX_GAGG_OP_AVG_DISCRETE:
             case TQEX_GAGG_OP_AVG_DISTINCT_DISCRETE:
-                if (vdt != TQEX_TCR_I64 || result_inout->out_agg_cols[a].dtype != TQEX_TCR_I64)
+                if (vdt != TQEX_TCR_I64 || result_inout->out_agg_cols[a].dtype != TQEX_TCR_I64) {
                     return TQEX_GAGG_ERR_UNSUPPORTED;
+                }
                 ad.agg_op = as.agg_op == TQEX_GAGG_OP_AVG_DISCRETE ? TQEX_GAGG_OP_AVG
                                                                    : TQEX_GAGG_OP_AVG_DISTINCT;
                 ad.is_int_avg = 1u;
@@ -2164,6 +924,8 @@ extern "C" int32_t tqex_grouped_agg_v2_eval_ext_v1(const TqexTcrTableDesc *input
     }
 
     if (!h_flex.empty()) {
+        PrepareEphemeralKeyLocalDictHashes(device_id, plan->num_keys, key_flex_idx, h_flex,
+                                           h_vnative_ptrs, h_need_eh, ctx, tracker);
         DeviceBuf flex_buf;
         const size_t nbytes = h_flex.size() * sizeof(GaggFlexVarcharRef);
         if (!flex_buf.Alloc(nbytes, &tracker)) return TQEX_GAGG_ERR_DEVICE_ALLOC;
@@ -2216,6 +978,15 @@ extern "C" int32_t tqex_grouped_agg_v2_eval_ext_v1(const TqexTcrTableDesc *input
             const int32_t erc = FinalizeEmptyResult(stream, ctx, executed_variant, result_inout);
             result_inout->peak_scratch_bytes = tracker.peak_bytes;
             return erc;
+        }
+
+        // Materialize ephemeral LocalDict 64-bit hashes for VNative VARCHAR grouping keys on stream.
+        for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+            if (ctx.key_ephemeral_hashes_deferred[k]) {
+                if (!MaterializeDeferredLocalDictHashes(stream, ctx, k)) {
+                    return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+                }
+            }
         }
 
         const uint64_t est_ndv = (plan->ndv_hint > 0ULL)
@@ -2338,14 +1109,14 @@ extern "C" int32_t tqex_grouped_agg_v2_eval_ext_v1(const TqexTcrTableDesc *input
         if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream))) {
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
+        const uint32_t cgrid =
+            std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(ht_cap)));
         if (use_inline64) {
-            ExtCompactInline64Kernel<<<std::max<uint32_t>(1u, GridBlocksFor(ht_cap)), kBlockThreads,
-                                       0, stream>>>(
+            ExtCompactInline64Kernel<<<cgrid, kBlockThreads, 0, stream>>>(
                 d_inline_keys.As<uint64_t>(), d_inline_rep.As<uint32_t>(), ht_cap,
                 d_slot_gid.As<uint32_t>(), d_rep_rows.As<uint32_t>(), &d_flags[1]);
         } else {
-            ExtCompactGenericKernel<<<std::max<uint32_t>(1u, GridBlocksFor(ht_cap)), kBlockThreads,
-                                      0, stream>>>(
+            ExtCompactGenericKernel<<<cgrid, kBlockThreads, 0, stream>>>(
                 d_entries.As<uint64_t>(), ht_cap, d_slot_gid.As<uint32_t>(),
                 d_rep_rows.As<uint32_t>(), &d_flags[1]);
         }
@@ -2385,30 +1156,33 @@ extern "C" int32_t tqex_grouped_agg_v2_eval_ext_v1(const TqexTcrTableDesc *input
     const uint32_t *d_gids_ptr = (plan->num_keys > 0u) ? d_row_gids.As<uint32_t>() : nullptr;
     DeviceBuf ordered_rows;
     bool finished[TQEX_GROUPED_AGG_MAX_AGGS]{};
+
+    // Pass 1: Fused integral + checked I128 batch (shares same-column COUNT/SUM/AVG/BIT/BOOL).
     const int32_t folded = EvalExtIntegralBatch(stream, h_meta, ctx.aggs, d_gids_ptr, num_rows,
-                                                out_groups, result_inout->out_agg_cols,
-                                                finished, tracker);
+                                                out_groups, result_inout->out_agg_cols, finished,
+                                                tracker);
     if (folded != TQEX_GAGG_OK) return folded;
+
+    // Pass 2: Pipelined stall-free SMEM-accelerated batch for ALL remaining fixed algebraic ops
+    // (COUNT*, COUNT, SUM_I128, SUM_F64, AVG, fixed/I128 MIN/MAX, VAR/STDDEV, BIT_*, BOOL_*).
+    const int32_t alg_rc = EvalExtAlgebraicBatch(stream, h_meta, ctx.aggs, d_gids_ptr, num_rows,
+                                                 out_groups, result_inout->out_agg_cols, finished,
+                                                 tracker);
+    if (alg_rc != TQEX_GAGG_OK) return alg_rc;
+
+    // Pass 3: Remaining specialized aggregates (COUNT_DISTINCT, VARCHAR MIN/MAX, ARG_MIN/MAX,
+    // FIRST/LAST/ANY_VALUE, ordered ops, SUM/AVG_DISTINCT, batched QUANTILE, batched BIVARIATE).
     for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
         if (finished[a]) continue;
         const GaggAggDesc &ad = ctx.aggs.aggs[a];
         TqexTcrColumnView *dst = &result_inout->out_agg_cols[a];
         int32_t arc = TQEX_GAGG_ERR_UNSUPPORTED;
         switch (ad.agg_op) {
-        case TQEX_GAGG_OP_COUNT_STAR:
-        case TQEX_GAGG_OP_COUNT:
-        case TQEX_GAGG_OP_SUM_I128:
-        case TQEX_GAGG_OP_SUM_F64:
-        case TQEX_GAGG_OP_AVG:
+        case TQEX_GAGG_OP_COUNT_DISTINCT:
         case TQEX_GAGG_OP_MIN:
         case TQEX_GAGG_OP_MAX:
-        case TQEX_GAGG_OP_COUNT_DISTINCT:
-        case TQEX_GAGG_OP_VAR_SAMP:
-        case TQEX_GAGG_OP_VAR_POP:
-        case TQEX_GAGG_OP_STDDEV_SAMP:
-        case TQEX_GAGG_OP_STDDEV_POP:
-            arc = EvalStandardAggExt(stream, h_meta, ad, ctx.aggs.global_filter, d_gids_ptr,
-                                     num_rows, out_groups, dst, tracker);
+            arc = EvalNonBatchedStandardAggExt(stream, h_meta, ad, ctx.aggs.global_filter,
+                                               d_gids_ptr, num_rows, out_groups, dst, tracker);
             break;
         case TQEX_GAGG_OP_ARG_MIN:
         case TQEX_GAGG_OP_ARG_MAX:
@@ -2420,8 +1194,8 @@ extern "C" int32_t tqex_grouped_agg_v2_eval_ext_v1(const TqexTcrTableDesc *input
         case TQEX_GAGG_OP_FIRST:
         case TQEX_GAGG_OP_ANY_VALUE:
         case TQEX_GAGG_OP_LAST:
-            arc = EvalOrdinalAgg(stream, h_meta, ad, ctx.aggs.global_filter, d_gids_ptr,
-                                 num_rows, out_groups, dst, tracker);
+            arc = EvalOrdinalAgg(stream, h_meta, ad, ctx.aggs.global_filter, d_gids_ptr, num_rows,
+                                 out_groups, dst, tracker);
             break;
         case TQEX_GAGG_OP_FSUM:
         case TQEX_GAGG_OP_FAVG:
@@ -2432,17 +1206,6 @@ extern "C" int32_t tqex_grouped_agg_v2_eval_ext_v1(const TqexTcrTableDesc *input
             arc = EvalOrderedAgg(stream, h_meta, ctx.aggs, a, d_gids_ptr, num_rows, out_groups,
                                  result_inout->out_agg_cols, finished, ordered_rows, tracker);
             break;
-        case TQEX_GAGG_OP_BOOL_AND:
-        case TQEX_GAGG_OP_BOOL_OR:
-            arc = EvalBoolAgg(stream, h_meta, ad, ctx.aggs.global_filter, d_gids_ptr, num_rows,
-                              out_groups, dst, tracker);
-            break;
-        case TQEX_GAGG_OP_BIT_AND:
-        case TQEX_GAGG_OP_BIT_OR:
-        case TQEX_GAGG_OP_BIT_XOR:
-            arc = EvalBitAgg(stream, h_meta, ad, ctx.aggs.global_filter, d_gids_ptr, num_rows,
-                             out_groups, dst, tracker);
-            break;
         case TQEX_GAGG_OP_SUM_DISTINCT:
         case TQEX_GAGG_OP_AVG_DISTINCT:
             arc = EvalSumAvgDistinctAgg(stream, h_meta, ad, ctx.aggs.global_filter, d_gids_ptr,
@@ -2450,15 +1213,16 @@ extern "C" int32_t tqex_grouped_agg_v2_eval_ext_v1(const TqexTcrTableDesc *input
             break;
         case TQEX_GAGG_OP_QUANTILE_CONT:
         case TQEX_GAGG_OP_QUANTILE_DISC:
-            arc = EvalQuantileAgg(stream, h_meta, ad, ext_specs_or_null[a], ctx.aggs.global_filter,
-                                  d_gids_ptr, num_rows, out_groups, dst, tracker);
+            arc = EvalQuantileBatch(stream, h_meta, ctx.aggs, ext_specs_or_null, a, d_gids_ptr,
+                                    num_rows, out_groups, result_inout->out_agg_cols, finished,
+                                    tracker);
             break;
         case TQEX_GAGG_OP_CORR:
         case TQEX_GAGG_OP_COVAR_POP:
         case TQEX_GAGG_OP_COVAR_SAMP:
             arc = EvalBivariateAgg(stream, h_meta, ctx.aggs, ext_order_cols, a, d_gids_ptr,
-                                   num_rows, out_groups, result_inout->out_agg_cols,
-                                   finished, tracker);
+                                   num_rows, out_groups, result_inout->out_agg_cols, finished,
+                                   tracker);
             break;
         default:
             arc = TQEX_GAGG_ERR_INVALID_ARG;

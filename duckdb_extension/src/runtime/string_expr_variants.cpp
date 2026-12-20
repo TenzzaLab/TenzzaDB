@@ -5,6 +5,7 @@
 
 #include "planner/expr_program_lowerer.hpp"
 #include "runtime/kernel_registry.hpp"
+#include "runtime/string_expr_variants.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -158,8 +159,14 @@ struct ApiLoaderState {
     bool initialized;
     void *handle;
     StringExprEngineApiTable table;
+    TqexStringRegexpReplaceV1Fn string_regexp_replace;
+    TqexStringFusedChainV1Fn string_fused_chain;
 
-    ApiLoaderState() : initialized(false), handle(nullptr) {}
+    ApiLoaderState()
+        : initialized(false),
+          handle(nullptr),
+          string_regexp_replace(nullptr),
+          string_fused_chain(nullptr) {}
 };
 
 ApiLoaderState &GetApiLoaderState() {
@@ -239,6 +246,8 @@ FnPtr ResolveSym(void *handle, const char *name) {
 
 void LoadApiLocked(ApiLoaderState &state) {
     state.table = StringExprEngineApiTable();
+    state.string_regexp_replace = nullptr;
+    state.string_fused_chain = nullptr;
     state.initialized = true;
 
 #if !defined(_WIN32)
@@ -295,6 +304,10 @@ void LoadApiLocked(ApiLoaderState &state) {
         ResolveSym<TqexStringCastIntToVarcharFn>(loaded, "tqex_string_cast_int_to_varchar_v1");
     state.table.string_cast_typed_to_varchar =
         ResolveSym<TqexStringCastTypedToVarcharFn>(loaded, "tqex_string_cast_typed_to_varchar_v1");
+    state.string_regexp_replace =
+        ResolveSym<TqexStringRegexpReplaceV1Fn>(loaded, "tqex_string_regexp_replace_v1");
+    state.string_fused_chain =
+        ResolveSym<TqexStringFusedChainV1Fn>(loaded, "tqex_string_fused_chain_v1");
 
     if (state.table.string_abi_version_fn != nullptr) {
         state.table.string_abi_version = state.table.string_abi_version_fn();
@@ -405,6 +418,24 @@ const StringExprEngineApiTable &GetStringExprEngineApi() {
         LoadApiLocked(state);
     }
     return state.table;
+}
+
+TqexStringRegexpReplaceV1Fn GetStringRegexpReplaceV1Fn() {
+    ApiLoaderState &state = GetApiLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.initialized) {
+        LoadApiLocked(state);
+    }
+    return state.string_regexp_replace;
+}
+
+TqexStringFusedChainV1Fn GetStringFusedChainV1Fn() {
+    ApiLoaderState &state = GetApiLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.initialized) {
+        LoadApiLocked(state);
+    }
+    return state.string_fused_chain;
 }
 
 void ReloadStringExprEngineApiForTesting() {

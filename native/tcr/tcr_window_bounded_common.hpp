@@ -5,6 +5,7 @@
 #include "include/tqex_sort_v2_c_api.h"
 #include "include/tqex_tcr_ra_c_api.h"
 #include "runtime/duckdb_semantics.hpp"
+#include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
 #include "src/tqex_gpu_column_store_internal.hpp"
@@ -628,6 +629,91 @@ struct WinRowCompare {
         return a < b;
     }
 };
+
+struct WinVarcharTieItem {
+    uint32_t run_id;
+    uint32_t orig_pos;
+    uint32_t row_id;
+};
+
+struct WinVarcharTieCompare {
+    WinDeviceCol col;
+    uint8_t descending;
+    uint8_t nulls_last;
+    uint8_t _pad[2];
+
+    __host__ __device__ inline bool operator()(const WinVarcharTieItem &a,
+                                               const WinVarcharTieItem &b) const {
+        if (a.run_id != b.run_id) return a.run_id < b.run_id;
+        const int c = CompareWinColPair(col, a.row_id, col, b.row_id, descending != 0u,
+                                        nulls_last != 0u);
+        if (c != 0) return c < 0;
+        return a.orig_pos < b.orig_pos;
+    }
+};
+
+// Order-preserving 7-byte big-endian + length-tag (1..9) encoding for binary-collated VARCHAR.
+// When byte_off == 0: NULLS_FIRST -> 0x0, NULLS_LAST -> 0xFFFFFFFFFFFFFFFFULL; non-null codes lie
+// strictly in [0x01 .. 0xFFFFFFFFFFFFFF09ULL] (ASC) or [0xF6 .. 0xFFFFFFFFFFFFFFFEULL] (DESC).
+// Two non-null strings with equal code can differ ONLY when decoded remaining length >= 8 (tag 9).
+__device__ __forceinline__ uint64_t EncodeWinVarcharSlice64(const WinDeviceCol &col, uint64_t row,
+                                                            uint32_t byte_off, bool descending,
+                                                            bool nulls_last) {
+    const uint64_t *sym = nullptr;
+    const uint8_t *slen = nullptr;
+    const VarcharNativeRowSpan sp = ReadVarcharWinRowDev(col, row, sym, slen);
+    if (sp.is_null != 0u) {
+        return nulls_last ? 0xFFFFFFFFFFFFFFFFULL : 0x0000000000000000ULL;
+    }
+    uint64_t pref = 0ULL;
+    uint32_t out_len = 0u;
+    if (!sp.is_fsst) {
+        const uint32_t rem = (sp.len > byte_off) ? (sp.len - byte_off) : 0u;
+        const uint32_t take = (rem < 7u) ? rem : 7u;
+        for (uint32_t j = 0u; j < take; ++j) {
+            pref |= static_cast<uint64_t>(sp.ptr[byte_off + j]) << (56u - (j << 3u));
+        }
+        out_len = (rem < 8u) ? rem : 8u;
+    } else {
+        uint32_t i = 0u;
+        uint32_t decoded = 0u;
+        const uint32_t target = byte_off + 8u;
+        while (i < sp.len && decoded < target) {
+            const uint8_t c = sp.ptr[i];
+            if (c == 255u) {
+                if (i + 1u < sp.len) {
+                    if (decoded >= byte_off && decoded < byte_off + 7u) {
+                        pref |= static_cast<uint64_t>(sp.ptr[i + 1u])
+                                << (56u - ((decoded - byte_off) << 3u));
+                    }
+                    ++decoded;
+                }
+                i += 2u;
+            } else {
+                uint64_t w = sym[c];
+                const uint32_t L = static_cast<uint32_t>(slen[c]);
+                for (uint32_t k = 0u; k < L && decoded < target; ++k) {
+                    if (decoded >= byte_off && decoded < byte_off + 7u) {
+                        pref |= static_cast<uint64_t>(w & 0xFFULL)
+                                << (56u - ((decoded - byte_off) << 3u));
+                    }
+                    w >>= 8u;
+                    ++decoded;
+                }
+                i += 1u;
+            }
+        }
+        out_len = (decoded > byte_off) ? (decoded - byte_off) : 0u;
+    }
+    const uint64_t asc_code = pref | static_cast<uint64_t>(out_len + 1u);
+    return descending ? ~asc_code : asc_code;
+}
+
+__device__ __forceinline__ bool HasLongVarcharSliceTag(uint64_t code, bool descending) {
+    if (code == 0x0000000000000000ULL || code == 0xFFFFFFFFFFFFFFFFULL) return false;
+    const uint64_t asc = descending ? ~code : code;
+    return (asc & 0xFFULL) == 9ULL;
+}
 
 struct PlusU64Op {
     __host__ __device__ __forceinline__ uint64_t operator()(uint64_t a, uint64_t b) const {

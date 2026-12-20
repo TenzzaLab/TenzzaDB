@@ -6,6 +6,7 @@
 // Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "expr_engine/expr_bytecode_vm.hpp"
+#include "expr_engine/expr_fast_kernels.hpp"
 #include "expr_engine/expr_logical_cast.hpp"
 #include "expr_engine/expr_row_errors.hpp"
 #include "runtime/scratch_arena_pool.hpp"
@@ -1989,6 +1990,32 @@ int32_t DispatchVmFixed(const TqexExprProgramDesc *prog, const tqex_expr::ExprPr
                         const TqexTcrColumnView *inputs, uint32_t num_inputs,
                         const uint8_t *d_string_preds, uint64_t row_count,
                         TqexTcrColumnView *dst_out, int32_t device_id) {
+    const bool direct_bitmask_bool =
+        (dst_out->data == nullptr && prog->output_dtype == TQEX_TCR_BOOL &&
+         dst_out->valid_bits != nullptr);
+    bool any_fixed_comp_ref = false;
+    for (uint32_t i = 0u; i < num_inputs; ++i) {
+        if (inputs[i].storage_kind == TQEX_TCR_STORAGE_FIXED_COMP_REF) {
+            any_fixed_comp_ref = true;
+            break;
+        }
+    }
+    // Direct-to-bitmask BOOL predicate mode or compressed COL_FIXED_COMP inputs:
+    // run 0-spill 8-scalar-register / __shared__-cached VM directly on compressed segments
+    // (avoiding 400-800 MB EnsureFixedCompFlat unpacks). Falls back cleanly if DELTA_FOR hits.
+    if (meta.uses_varchar == 0u && meta.uses_int128 == 0u &&
+        (direct_bitmask_bool || any_fixed_comp_ref)) {
+        const int32_t frc = tqex_expr_fast::DispatchFastVmFixed(
+            prog, meta, inputs, num_inputs, d_string_preds, row_count, dst_out, device_id,
+            /*allow_compressed=*/true);
+        if (frc != 1) return frc;
+        if (direct_bitmask_bool) {
+            return tqex_expr_fast::DispatchFastVmFixed(
+                prog, meta, inputs, num_inputs, d_string_preds, row_count, dst_out, device_id,
+                /*allow_compressed=*/false);
+        }
+    }
+
     uint8_t fast_col_idx = 0u;
     uint8_t fast_op = 0u;
     uint8_t fast_mid_dt = 0u;
@@ -2090,6 +2117,13 @@ int32_t DispatchVmFixed(const TqexExprProgramDesc *prog, const tqex_expr::ExprPr
             dst_out->has_nulls = 0u;
             return TQEX_EXPR_OK;
         }
+    }
+
+    if (meta.uses_varchar == 0u && meta.produces_varchar == 0u && meta.uses_int128 == 0u) {
+        const int32_t frc = tqex_expr_fast::DispatchFastVmFixed(
+            prog, meta, inputs, num_inputs, d_string_preds, row_count, dst_out, device_id,
+            /*allow_compressed=*/false);
+        if (frc != 1) return frc;
     }
 
     if (meta.uses_varchar == 0u && meta.produces_varchar == 0u && prog->num_instructions > 0u &&

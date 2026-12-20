@@ -458,10 +458,7 @@ def test_regexp_capture_writable_in_memory_mode_auto() -> None:
 @pytest.mark.parametrize(
     "case_name,expr_sql",
     [
-        ("port_group", r"REGEXP_REPLACE(s, '^https?://([^/]+):[0-9]+/.*$', '\1')"),
-        ("opt_lit_has_stop", r"REGEXP_REPLACE(s, '^https?://(?:foo/bar)?([^/]+)/.*$', '\1')"),
         ("non_ascii_stop", r"REGEXP_REPLACE(s, '^([^茅]+)茅.*$', '\1')"),
-        ("delim_ne_stop", r"REGEXP_REPLACE(s, '^([^/]+):.*$', '\1')"),
         ("replacement_2", r"REGEXP_REPLACE(s, '^https://([^/]+)/.*$', '\2')"),
         ("non_binary_collation", r"REGEXP_REPLACE(s COLLATE NOCASE, '^https://([^/]+)/.*$', '\1')"),
     ],
@@ -504,3 +501,35 @@ def test_regexp_capture_unsupported_patterns_fail_closed(
     finally:
         oracle.close()
 
+
+
+@pytest.mark.parametrize(
+    "case_name,expr_sql",
+    [
+        ("port_group", r"REGEXP_REPLACE(s, '^https?://([^/]+):[0-9]+/.*$', '\1')"),
+        ("opt_lit_has_stop", r"REGEXP_REPLACE(s, '^https?://(?:foo/bar)?([^/]+)/.*$', '\1')"),
+        ("delim_ne_stop", r"REGEXP_REPLACE(s, '^([^/]+):.*$', '\1')"),
+    ],
+)
+def test_regexp_replace_general_nfa_gpu_parity(
+    regexp_db_path: Path, case_name: str, expr_sql: str
+) -> None:
+    """General RE2 capture patterns execute natively on GPU Thompson-NFA REGEXP_REPLACE with exact parity."""
+    oracle = _open_pure_oracle(regexp_db_path)
+    try:
+        with tqex.connect(
+            regexp_db_path,
+            mode="tqex-gpu",
+            device=_GPU_DEVICE,
+            require_native=True,
+            read_only=True,
+        ) as strict_conn:
+            strict_conn.execute("SET tqex_execution_cache=false")
+            sql = f"SELECT id, {expr_sql} FROM t_dict WHERE id < {len(CORPUS_STRINGS)} ORDER BY id"
+            expected = oracle.execute(sql).fetchall()
+            actual = strict_conn.execute(sql).fetchall()
+            st = strict_conn.status()
+            assert st.get("selected_engine") in ("tqex", "tenzza"), f"Expected native GPU for {case_name}, got {st!r}"
+            _assert_rows_close(actual, expected, f"{case_name}: {sql}")
+    finally:
+        oracle.close()

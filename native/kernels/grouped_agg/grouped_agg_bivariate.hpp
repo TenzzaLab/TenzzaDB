@@ -11,7 +11,8 @@
 namespace tqex_gagg {
 namespace {
 
-constexpr uint32_t kBivarSmallMaxGroups = 64u;
+constexpr uint32_t kBivarSmallMaxGroups = 256u;
+constexpr uint32_t kBivarCombSlots = 256u;
 
 inline bool SyncExtStream(hipStream_t stream) {
     return !HipFail(hipStreamSynchronize(stream));
@@ -189,16 +190,38 @@ __global__ void ExtBivarPass1UngroupedKernel(GaggDeviceCol y_col, GaggDeviceCol 
     }
 }
 
+// Precompute centered means once per group between Pass 1 and Pass 2,
+// overwriting d_sum_x / d_sum_y in-place (neither is read after Pass 2)
+// to eliminate O(N) FP64 divisions and min/max loads in Pass 2.
+__global__ void ExtBivarComputeMeansKernel(uint64_t out_groups, const uint64_t *d_cnt,
+                                           double *d_sum_x_to_mean_x,
+                                           double *d_sum_y_to_mean_y,
+                                           const uint64_t *d_min_x, const uint64_t *d_max_x,
+                                           const uint64_t *d_min_y, const uint64_t *d_max_y) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t g = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; g < out_groups;
+         g += stride) {
+        const uint64_t cnt = d_cnt[g];
+        if (cnt > 0ULL) {
+            d_sum_x_to_mean_x[g] =
+                ComputeBivarCenteredMean(d_sum_x_to_mean_x[g], cnt, d_min_x[g], d_max_x[g]);
+            d_sum_y_to_mean_y[g] =
+                ComputeBivarCenteredMean(d_sum_y_to_mean_y[g], cnt, d_min_y[g], d_max_y[g]);
+        } else {
+            d_sum_x_to_mean_x[g] = 0.0;
+            d_sum_y_to_mean_y[g] = 0.0;
+        }
+    }
+}
+
 // Pass 2 (out_groups == 1): centered second moments + Chan-Golub-LeVeque compensation
-// with block SMEM tree reduction.
+// using precomputed means and portable block SMEM tree reduction.
 __global__ void ExtBivarPass2UngroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_col,
                                              const uint64_t *global_filter,
                                              const uint64_t *agg_filter,
                                              const uint32_t *d_row_gids_or_null, uint64_t num_rows,
-                                             const uint64_t *d_cnt, const double *d_sum_x,
-                                             const double *d_sum_y, const uint64_t *d_min_x,
-                                             const uint64_t *d_max_x, const uint64_t *d_min_y,
-                                             const uint64_t *d_max_y, double *d_m2_x,
+                                             const uint64_t *d_cnt, const double *d_mean_x,
+                                             const double *d_mean_y, double *d_m2_x,
                                              double *d_m2_y, double *d_c_xy, double *d_corr_x,
                                              double *d_corr_y) {
     const uint64_t cnt = d_cnt[0];
@@ -211,8 +234,8 @@ __global__ void ExtBivarPass2UngroupedKernel(GaggDeviceCol y_col, GaggDeviceCol 
     __shared__ double s_cy[kBlockThreads];
     __shared__ uint8_t s_seen[kBlockThreads];
 
-    const double mx = ComputeBivarCenteredMean(d_sum_x[0], cnt, d_min_x[0], d_max_x[0]);
-    const double my = ComputeBivarCenteredMean(d_sum_y[0], cnt, d_min_y[0], d_max_y[0]);
+    const double mx = d_mean_x[0];
+    const double my = d_mean_y[0];
     const uint32_t tid = threadIdx.x;
 
     double l_m2_x = 0.0;
@@ -279,7 +302,7 @@ __global__ void ExtBivarPass2UngroupedKernel(GaggDeviceCol y_col, GaggDeviceCol 
     }
 }
 
-// Pass 1 (1 < out_groups <= 64): block-level SMEM pre-aggregation per group.
+// Pass 1 (1 < out_groups <= 256): block-level SMEM pre-aggregation per group.
 __global__ void ExtBivarPass1SmallGroupKernel(GaggDeviceCol y_col, GaggDeviceCol x_col,
                                               const uint64_t *agg_filter,
                                               const uint32_t *d_row_gids, uint64_t num_rows,
@@ -341,14 +364,12 @@ __global__ void ExtBivarPass1SmallGroupKernel(GaggDeviceCol y_col, GaggDeviceCol
     }
 }
 
-// Pass 2 (1 < out_groups <= 64): SMEM-cached group means + block SMEM accumulation.
+// Pass 2 (1 < out_groups <= 256): SMEM-cached precomputed means + block SMEM accumulation.
 __global__ void ExtBivarPass2SmallGroupKernel(GaggDeviceCol y_col, GaggDeviceCol x_col,
                                               const uint64_t *agg_filter,
                                               const uint32_t *d_row_gids, uint64_t num_rows,
                                               uint32_t num_groups, const uint64_t *d_cnt,
-                                              const double *d_sum_x, const double *d_sum_y,
-                                              const uint64_t *d_min_x, const uint64_t *d_max_x,
-                                              const uint64_t *d_min_y, const uint64_t *d_max_y,
+                                              const double *d_mean_x, const double *d_mean_y,
                                               double *d_m2_x, double *d_m2_y, double *d_c_xy,
                                               double *d_corr_x, double *d_corr_y) {
     __shared__ double s_mx[kBivarSmallMaxGroups];
@@ -364,15 +385,9 @@ __global__ void ExtBivarPass2SmallGroupKernel(GaggDeviceCol y_col, GaggDeviceCol
     const uint32_t tid = threadIdx.x;
     for (uint32_t g = tid; g < num_groups; g += kBlockThreads) {
         const uint64_t cnt = d_cnt[g];
-        if (cnt > 0ULL) {
-            s_valid_g[g] = 1u;
-            s_mx[g] = ComputeBivarCenteredMean(d_sum_x[g], cnt, d_min_x[g], d_max_x[g]);
-            s_my[g] = ComputeBivarCenteredMean(d_sum_y[g], cnt, d_min_y[g], d_max_y[g]);
-        } else {
-            s_valid_g[g] = 0u;
-            s_mx[g] = 0.0;
-            s_my[g] = 0.0;
-        }
+        s_valid_g[g] = (cnt > 0ULL) ? 1u : 0u;
+        s_mx[g] = d_mean_x[g];
+        s_my[g] = d_mean_y[g];
         s_m2_x[g] = 0.0;
         s_m2_y[g] = 0.0;
         s_c_xy[g] = 0.0;
@@ -413,15 +428,38 @@ __global__ void ExtBivarPass2SmallGroupKernel(GaggDeviceCol y_col, GaggDeviceCol
     }
 }
 
-// Pass 1 (out_groups > 64): direct global atomic accumulation per group.
+// Pass 1 (out_groups > 256): portable 256-slot write-once direct-mapped SMEM combiner
+// with end-of-block flush (zero spin-locks, wave32/wave64 safe).
 __global__ void ExtBivarPass1GroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_col,
                                            const uint64_t *agg_filter, const uint32_t *d_row_gids,
                                            uint64_t num_rows, uint64_t out_groups, uint64_t *d_cnt,
                                            double *d_sum_x, double *d_sum_y, uint64_t *d_min_x,
                                            uint64_t *d_max_x, uint64_t *d_min_y,
                                            uint64_t *d_max_y) {
+    __shared__ uint32_t s_gid[kBivarCombSlots];
+    __shared__ uint64_t s_cnt[kBivarCombSlots];
+    __shared__ double s_sx[kBivarCombSlots];
+    __shared__ double s_sy[kBivarCombSlots];
+    __shared__ uint64_t s_min_x[kBivarCombSlots];
+    __shared__ uint64_t s_max_x[kBivarCombSlots];
+    __shared__ uint64_t s_min_y[kBivarCombSlots];
+    __shared__ uint64_t s_max_y[kBivarCombSlots];
+
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t i = tid; i < kBivarCombSlots; i += kBlockThreads) {
+        s_gid[i] = kInvalidGroupId;
+        s_cnt[i] = 0ULL;
+        s_sx[i] = 0.0;
+        s_sy[i] = 0.0;
+        s_min_x[i] = 0xFFFFFFFFFFFFFFFFULL;
+        s_max_x[i] = 0ULL;
+        s_min_y[i] = 0xFFFFFFFFFFFFFFFFULL;
+        s_max_y[i] = 0ULL;
+    }
+    __syncthreads();
+
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < num_rows;
+    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; r < num_rows;
          r += stride) {
         const uint32_t gid = d_row_gids[r];
         if (gid == kInvalidGroupId || static_cast<uint64_t>(gid) >= out_groups) continue;
@@ -431,43 +469,119 @@ __global__ void ExtBivarPass1GroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_
         const double x = LoadNumericAsDouble(x_col, r);
         const uint64_t kx = tqex_semantics::DoubleTotalOrderKey(x);
         const uint64_t ky = tqex_semantics::DoubleTotalOrderKey(y);
-        AtomicAddU64(&d_cnt[gid], 1ULL);
-        AtomicAddF64(&d_sum_x[gid], x);
-        AtomicAddF64(&d_sum_y[gid], y);
-        AtomicMinU64(&d_min_x[gid], kx);
-        AtomicMaxU64(&d_max_x[gid], kx);
-        AtomicMinU64(&d_min_y[gid], ky);
-        AtomicMaxU64(&d_max_y[gid], ky);
+
+        const uint32_t cs = (gid ^ (gid >> 8u)) & (kBivarCombSlots - 1u);
+        uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cs]);
+        if (owner == kInvalidGroupId) {
+            const uint32_t prev = atomicCAS(&s_gid[cs], kInvalidGroupId, gid);
+            owner = (prev == kInvalidGroupId) ? gid : prev;
+        }
+        if (owner == gid) {
+            AtomicAddU64(&s_cnt[cs], 1ULL);
+            AtomicAddF64(&s_sx[cs], x);
+            AtomicAddF64(&s_sy[cs], y);
+            AtomicMinU64(&s_min_x[cs], kx);
+            AtomicMaxU64(&s_max_x[cs], kx);
+            AtomicMinU64(&s_min_y[cs], ky);
+            AtomicMaxU64(&s_max_y[cs], ky);
+        } else {
+            AtomicAddU64(&d_cnt[gid], 1ULL);
+            AtomicAddF64(&d_sum_x[gid], x);
+            AtomicAddF64(&d_sum_y[gid], y);
+            AtomicMinU64(&d_min_x[gid], kx);
+            AtomicMaxU64(&d_max_x[gid], kx);
+            AtomicMinU64(&d_min_y[gid], ky);
+            AtomicMaxU64(&d_max_y[gid], ky);
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t cs = tid; cs < kBivarCombSlots; cs += kBlockThreads) {
+        const uint32_t gid = s_gid[cs];
+        if (gid != kInvalidGroupId && s_cnt[cs] != 0ULL) {
+            AtomicAddU64(&d_cnt[gid], s_cnt[cs]);
+            AtomicAddF64(&d_sum_x[gid], s_sx[cs]);
+            AtomicAddF64(&d_sum_y[gid], s_sy[cs]);
+            AtomicMinU64(&d_min_x[gid], s_min_x[cs]);
+            AtomicMaxU64(&d_max_x[gid], s_max_x[cs]);
+            AtomicMinU64(&d_min_y[gid], s_min_y[cs]);
+            AtomicMaxU64(&d_max_y[gid], s_max_y[cs]);
+        }
     }
 }
 
-// Pass 2 (out_groups > 64): direct global centered second moments + compensation.
+// Pass 2 (out_groups > 256): precomputed means + portable 256-slot write-once SMEM combiner.
 __global__ void ExtBivarPass2GroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_col,
                                            const uint64_t *agg_filter, const uint32_t *d_row_gids,
                                            uint64_t num_rows, uint64_t out_groups,
-                                           const uint64_t *d_cnt, const double *d_sum_x,
-                                           const double *d_sum_y, const uint64_t *d_min_x,
-                                           const uint64_t *d_max_x, const uint64_t *d_min_y,
-                                           const uint64_t *d_max_y, double *d_m2_x, double *d_m2_y,
+                                           const uint64_t *d_cnt, const double *d_mean_x,
+                                           const double *d_mean_y, double *d_m2_x, double *d_m2_y,
                                            double *d_c_xy, double *d_corr_x, double *d_corr_y) {
+    __shared__ uint32_t s_gid[kBivarCombSlots];
+    __shared__ double s_m2_x[kBivarCombSlots];
+    __shared__ double s_m2_y[kBivarCombSlots];
+    __shared__ double s_c_xy[kBivarCombSlots];
+    __shared__ double s_cx[kBivarCombSlots];
+    __shared__ double s_cy[kBivarCombSlots];
+    __shared__ uint32_t s_seen[kBivarCombSlots];
+
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t i = tid; i < kBivarCombSlots; i += kBlockThreads) {
+        s_gid[i] = kInvalidGroupId;
+        s_m2_x[i] = 0.0;
+        s_m2_y[i] = 0.0;
+        s_c_xy[i] = 0.0;
+        s_cx[i] = 0.0;
+        s_cy[i] = 0.0;
+        s_seen[i] = 0u;
+    }
+    __syncthreads();
+
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; r < num_rows;
+    for (uint64_t r = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; r < num_rows;
          r += stride) {
         const uint32_t gid = d_row_gids[r];
         if (gid == kInvalidGroupId || static_cast<uint64_t>(gid) >= out_groups) continue;
         if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
         if (!ColRowValid(y_col, r) || !ColRowValid(x_col, r)) continue;
-        const uint64_t cnt = d_cnt[gid];
-        if (cnt == 0ULL) continue;
-        const double mx = ComputeBivarCenteredMean(d_sum_x[gid], cnt, d_min_x[gid], d_max_x[gid]);
-        const double my = ComputeBivarCenteredMean(d_sum_y[gid], cnt, d_min_y[gid], d_max_y[gid]);
-        const double dx = LoadNumericAsDouble(x_col, r) - mx;
-        const double dy = LoadNumericAsDouble(y_col, r) - my;
-        AtomicAddF64(&d_m2_x[gid], dx * dx);
-        AtomicAddF64(&d_m2_y[gid], dy * dy);
-        AtomicAddF64(&d_c_xy[gid], dx * dy);
-        AtomicAddF64(&d_corr_x[gid], dx);
-        AtomicAddF64(&d_corr_y[gid], dy);
+        if (d_cnt[gid] == 0ULL) continue;
+        const double dx = LoadNumericAsDouble(x_col, r) - d_mean_x[gid];
+        const double dy = LoadNumericAsDouble(y_col, r) - d_mean_y[gid];
+
+        const uint32_t cs = (gid ^ (gid >> 8u)) & (kBivarCombSlots - 1u);
+        uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cs]);
+        if (owner == kInvalidGroupId) {
+            const uint32_t prev = atomicCAS(&s_gid[cs], kInvalidGroupId, gid);
+            owner = (prev == kInvalidGroupId) ? gid : prev;
+        }
+        if (owner == gid) {
+            AtomicAddF64(&s_m2_x[cs], dx * dx);
+            AtomicAddF64(&s_m2_y[cs], dy * dy);
+            AtomicAddF64(&s_c_xy[cs], dx * dy);
+            AtomicAddF64(&s_cx[cs], dx);
+            AtomicAddF64(&s_cy[cs], dy);
+            if (*reinterpret_cast<const volatile uint32_t *>(&s_seen[cs]) == 0u) {
+                atomicOr(&s_seen[cs], 1u);
+            }
+        } else {
+            AtomicAddF64(&d_m2_x[gid], dx * dx);
+            AtomicAddF64(&d_m2_y[gid], dy * dy);
+            AtomicAddF64(&d_c_xy[gid], dx * dy);
+            AtomicAddF64(&d_corr_x[gid], dx);
+            AtomicAddF64(&d_corr_y[gid], dy);
+        }
+    }
+    __syncthreads();
+
+    for (uint32_t cs = tid; cs < kBivarCombSlots; cs += kBlockThreads) {
+        const uint32_t gid = s_gid[cs];
+        if (gid != kInvalidGroupId && s_seen[cs] != 0u) {
+            AtomicAddF64(&d_m2_x[gid], s_m2_x[cs]);
+            AtomicAddF64(&d_m2_y[gid], s_m2_y[cs]);
+            AtomicAddF64(&d_c_xy[gid], s_c_xy[cs]);
+            AtomicAddF64(&d_corr_x[gid], s_cx[cs]);
+            AtomicAddF64(&d_corr_y[gid], s_cy[cs]);
+        }
     }
 }
 
@@ -820,15 +934,18 @@ inline int32_t EvalBivariateAgg(hipStream_t stream, uint8_t *h_meta, const GaggA
     const uint32_t rgrid =
         std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
 
+    const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
     if (out_groups == 1ULL) {
         ExtBivarPass1UngroupedKernel<<<rgrid, kBlockThreads, 0, stream>>>(
             ad.val_col, x_col, d_global_filter, agg_filter, d_row_gids_or_null, num_rows, d_cnt,
             d_sum_x, d_sum_y, d_min_x, d_max_x, d_min_y, d_max_y);
         if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        ExtBivarComputeMeansKernel<<<1u, 32u, 0, stream>>>(
+            1ULL, d_cnt, d_sum_x, d_sum_y, d_min_x, d_max_x, d_min_y, d_max_y);
+        if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         ExtBivarPass2UngroupedKernel<<<rgrid, kBlockThreads, 0, stream>>>(
             ad.val_col, x_col, d_global_filter, agg_filter, d_row_gids_or_null, num_rows, d_cnt,
-            d_sum_x, d_sum_y, d_min_x, d_max_x, d_min_y, d_max_y, d_m2_x, d_m2_y, d_c_xy, d_corr_x,
-            d_corr_y);
+            d_sum_x, d_sum_y, d_m2_x, d_m2_y, d_c_xy, d_corr_x, d_corr_y);
     } else if (out_groups <= static_cast<uint64_t>(kBivarSmallMaxGroups) &&
                d_row_gids_or_null != nullptr) {
         const uint32_t ng = static_cast<uint32_t>(out_groups);
@@ -836,24 +953,27 @@ inline int32_t EvalBivariateAgg(hipStream_t stream, uint8_t *h_meta, const GaggA
             ad.val_col, x_col, agg_filter, d_row_gids_or_null, num_rows, ng, d_cnt, d_sum_x,
             d_sum_y, d_min_x, d_max_x, d_min_y, d_max_y);
         if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        ExtBivarComputeMeansKernel<<<ggrid, kBlockThreads, 0, stream>>>(
+            out_groups, d_cnt, d_sum_x, d_sum_y, d_min_x, d_max_x, d_min_y, d_max_y);
+        if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         ExtBivarPass2SmallGroupKernel<<<rgrid, kBlockThreads, 0, stream>>>(
             ad.val_col, x_col, agg_filter, d_row_gids_or_null, num_rows, ng, d_cnt, d_sum_x,
-            d_sum_y, d_min_x, d_max_x, d_min_y, d_max_y, d_m2_x, d_m2_y, d_c_xy, d_corr_x,
-            d_corr_y);
+            d_sum_y, d_m2_x, d_m2_y, d_c_xy, d_corr_x, d_corr_y);
     } else {
         if (d_row_gids_or_null == nullptr) return TQEX_GAGG_ERR_INVALID_ARG;
         ExtBivarPass1GroupedKernel<<<rgrid, kBlockThreads, 0, stream>>>(
             ad.val_col, x_col, agg_filter, d_row_gids_or_null, num_rows, out_groups, d_cnt, d_sum_x,
             d_sum_y, d_min_x, d_max_x, d_min_y, d_max_y);
         if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        ExtBivarComputeMeansKernel<<<ggrid, kBlockThreads, 0, stream>>>(
+            out_groups, d_cnt, d_sum_x, d_sum_y, d_min_x, d_max_x, d_min_y, d_max_y);
+        if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         ExtBivarPass2GroupedKernel<<<rgrid, kBlockThreads, 0, stream>>>(
             ad.val_col, x_col, agg_filter, d_row_gids_or_null, num_rows, out_groups, d_cnt, d_sum_x,
-            d_sum_y, d_min_x, d_max_x, d_min_y, d_max_y, d_m2_x, d_m2_y, d_c_xy, d_corr_x,
-            d_corr_y);
+            d_sum_y, d_m2_x, d_m2_y, d_c_xy, d_corr_x, d_corr_y);
     }
     if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
 
-    const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
     // After pass 2 the y minimum is dead. Reuse its slice as the work list.
     uint64_t *d_replay_groups = d_min_y;
     const CovarReplayRisk risk{d_m2_x, d_m2_y, d_c_xy, d_max_x, d_max_y};

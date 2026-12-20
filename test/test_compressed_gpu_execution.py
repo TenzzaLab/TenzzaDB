@@ -1286,7 +1286,7 @@ def test_item3_sparse_rg_cache_and_row_group_pruner(tmp_path: Path):
                 "WHERE s_key <> '' ORDER BY ts_sorted DESC LIMIT 10",
                 db_path=db_path,
                 expect_tier="fused",
-                expect_family=("sort_v2_topn", "filtered_order_topn", "hash_join_semi_bloom"),
+                expect_family=("sort_v2_topn", "filtered_order_topn", "hash_join_semi_bloom", "hash_join_smem_broadcast"),
                 expect_zero_fallback=True,
             )
     finally:

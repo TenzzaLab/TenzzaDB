@@ -8,6 +8,7 @@
 #include "expr_engine/expr_bytecode_vm.hpp"
 #include "expr_engine/expr_wide_cast.hpp"
 #include "expr_engine/expr_row_errors.hpp"
+#include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
 
@@ -366,18 +367,21 @@ __device__ inline const tqex_expr::ExprDeviceCol *LoadTileProgramToShared(
     return use_shared_inputs ? s_inputs : d_inputs;
 }
 
-// pass_mode: 0 = fixed output, 1 = varchar pass 1 (measure lengths + valid bits + total bytes),
+// pass_mode: 0 = fixed/I128 output, 1 = varchar pass 1 (measure lengths + valid bits + total bytes),
 //            2 = varchar pass 2 (copy output bytes directly into dst_data + dst_offsets[row]).
+// Single grid-stride launch across all `total_rows`:
+//   - LocalRegPath == true  (<=16 8B slots && <=8 16B slots): thread-private registers, ZERO global bank!
+//   - LocalRegPath == false (wide DAG >16 slots): CTA-bounded global bank indexed by persistent thread id.
+template <bool LocalRegPath>
 __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
                                     const tqex_expr::ExprProgramMeta *d_meta,
                                     const TileBankPlan *d_plan,
                                     const tqex_expr::ExprDeviceCol *d_inputs, uint32_t num_inputs,
                                     const uint8_t *d_string_preds, uint64_t total_rows,
-                                    uint64_t tile_start, uint32_t tile_rows, uint32_t tile_cap_rows,
-                                    uint8_t pass_mode, uint64_t *d_bank8, TileSlot16 *d_bank16,
-                                    void *dst_data, const uint32_t *dst_offsets,
-                                    uint32_t *d_all_lens, uint32_t *dst_lengths,
-                                    uint64_t *dst_valid, uint32_t *d_flags,
+                                    uint32_t bank_stride_threads, uint8_t pass_mode,
+                                    uint64_t *d_bank8, TileSlot16 *d_bank16, void *dst_data,
+                                    const uint32_t *dst_offsets, uint32_t *d_all_lens,
+                                    uint32_t *dst_lengths, uint64_t *dst_valid, uint32_t *d_flags,
                                     unsigned long long *d_total_bytes) {
     __shared__ TqexExprProgramDesc s_prog;
     __shared__ tqex_expr::ExprProgramMeta s_meta;
@@ -390,26 +394,27 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
         d_prog, d_meta, d_plan, d_inputs, num_inputs, s_prog, s_meta, s_plan, s_inputs);
 
     const uint32_t tid = threadIdx.x;
-    if (pass_mode == 1u && tile_start == 0ULL && blockIdx.x == 0u && tid == 0u) {
+    if (pass_mode == 1u && blockIdx.x == 0u && tid == 0u) {
         d_all_lens[total_rows] = 0u;
     }
 
     const uint8_t *const global_str_pool = d_prog->string_pool;
-    const uint64_t tile_global_end = tile_start + static_cast<uint64_t>(tile_rows);
-    const uint32_t block_stride = gridDim.x * kBlockThreads;
-    const size_t stride_elems = static_cast<size_t>(tile_cap_rows);
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    const size_t stride_elems = static_cast<size_t>(bank_stride_threads);
+    const size_t bank_tid = static_cast<size_t>(blockIdx.x) * kBlockThreads + tid;
 
     uint32_t local_overflow = 0u;
     uint32_t local_null = 0u;
     uint64_t thread_bytes = 0ULL;
 
-    for (uint32_t block_local = blockIdx.x * kBlockThreads; block_local < tile_rows;
-         block_local += block_stride) {
-        const uint32_t local_row = block_local + tid;
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
+         block_row < total_rows; block_row += block_stride) {
+        const uint64_t row = block_row + static_cast<uint64_t>(tid);
         uint8_t valid_flag = 0u;
 
-        if (local_row < tile_rows) {
-            const uint64_t row = tile_start + static_cast<uint64_t>(local_row);
+        if (row < total_rows) {
+            uint64_t l_bank8[LocalRegPath ? 16u : 1u]{};
+            TileSlot16 l_bank16[LocalRegPath ? 8u : 1u]{};
             uint64_t valid_mask = 0ULL;
             uint64_t pending = 0ULL;
             bool overflow = false;
@@ -420,23 +425,40 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
                 else valid_mask &= ~(1ULL << r);
             };
             auto read_u64 = [&](uint8_t r) -> uint64_t {
-                const size_t idx = static_cast<size_t>(s_plan.reg_slot[r]) * stride_elems +
-                                   static_cast<size_t>(local_row);
-                return (s_plan.reg_is_wide[r] != 0u) ? d_bank16[idx].lo : d_bank8[idx];
+                const uint8_t sl = s_plan.reg_slot[r];
+                if constexpr (LocalRegPath) {
+                    return (s_plan.reg_is_wide[r] != 0u) ? l_bank16[sl].lo : l_bank8[sl];
+                } else {
+                    const size_t idx = static_cast<size_t>(sl) * stride_elems + bank_tid;
+                    return (s_plan.reg_is_wide[r] != 0u) ? d_bank16[idx].lo : d_bank8[idx];
+                }
             };
             auto write_u64 = [&](uint8_t r, uint64_t v) {
-                const size_t idx = static_cast<size_t>(s_plan.reg_slot[r]) * stride_elems +
-                                   static_cast<size_t>(local_row);
-                if (s_plan.reg_is_wide[r] != 0u) d_bank16[idx].lo = v;
-                else d_bank8[idx] = v;
+                const uint8_t sl = s_plan.reg_slot[r];
+                if constexpr (LocalRegPath) {
+                    if (s_plan.reg_is_wide[r] != 0u) l_bank16[sl].lo = v;
+                    else l_bank8[sl] = v;
+                } else {
+                    const size_t idx = static_cast<size_t>(sl) * stride_elems + bank_tid;
+                    if (s_plan.reg_is_wide[r] != 0u) d_bank16[idx].lo = v;
+                    else d_bank8[idx] = v;
+                }
             };
             auto read_slot16 = [&](uint8_t r) -> TileSlot16 {
-                return d_bank16[static_cast<size_t>(s_plan.reg_slot[r]) * stride_elems +
-                                static_cast<size_t>(local_row)];
+                const uint8_t sl = s_plan.reg_slot[r];
+                if constexpr (LocalRegPath) {
+                    return l_bank16[sl];
+                } else {
+                    return d_bank16[static_cast<size_t>(sl) * stride_elems + bank_tid];
+                }
             };
             auto write_slot16 = [&](uint8_t r, const TileSlot16 &t) {
-                d_bank16[static_cast<size_t>(s_plan.reg_slot[r]) * stride_elems +
-                         static_cast<size_t>(local_row)] = t;
+                const uint8_t sl = s_plan.reg_slot[r];
+                if constexpr (LocalRegPath) {
+                    l_bank16[sl] = t;
+                } else {
+                    d_bank16[static_cast<size_t>(sl) * stride_elems + bank_tid] = t;
+                }
             };
             auto read_i128_any = [&](uint8_t r, uint8_t dt) -> tqex_semantics::SignedI128 {
                 if (dt == TQEX_TCR_I128) return UnpackI128(read_slot16(r));
@@ -1112,9 +1134,7 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
         }
 
         if (pass_mode != 2u) {
-            PackTileBlockValidBits(s_valid, valid_flag,
-                                   tile_start + static_cast<uint64_t>(block_local), tile_global_end,
-                                   dst_valid);
+            PackTileBlockValidBits(s_valid, valid_flag, block_row, total_rows, dst_valid);
         }
     }
 
@@ -1132,21 +1152,6 @@ __global__ void EvalMicroTileKernel(const TqexExprProgramDesc *d_prog,
     if (pass_mode != 2u) {
         if (local_overflow != 0u) RecordDeviceOverflow(&d_flags[0]);
         if (local_null != 0u) atomicOr(&d_flags[1], 1u);
-    }
-}
-
-__global__ void EmitSingleTileVarcharKernel(const TileSlot16 *d_out_slices,
-                                            const uint32_t *dst_offsets, uint64_t row_count,
-                                            uint8_t *dst_chars) {
-    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
-    for (uint64_t row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
-         row < row_count; row += stride) {
-        const auto sl = UnpackStrSlice(d_out_slices[row]);
-        if (sl.len > 0u && sl.ptr != nullptr && dst_chars != nullptr) {
-            uint8_t *dp = dst_chars + dst_offsets[row];
-            const uint8_t *sp = sl.ptr;
-            for (uint32_t k = 0u; k < sl.len; ++k) dp[k] = sp[k];
-        }
     }
 }
 
@@ -1218,11 +1223,40 @@ int32_t DispatchMicroTile(const TqexExprProgramDesc *prog, const tqex_expr::Expr
     BuildTileBankPlan(*prog, meta, plan);
 
     const bool produces_varchar = (meta.produces_varchar != 0u);
-    uint32_t tile_cap = 0u;
-    size_t base_dev = 0u;
-    const int32_t ws_rc =
-        ComputeMicroTileWorkspace(plan, num_inputs, row_count, tile_cap, base_dev);
-    if (ws_rc != TQEX_EXPR_OK) return ws_rc;
+    const bool use_local_regs = (plan.num_slots_8 <= 16u && plan.num_slots_16 <= 8u);
+
+    const size_t inputs_bytes =
+        static_cast<size_t>(num_inputs) * sizeof(tqex_expr::ExprDeviceCol);
+    const size_t fixed_dev = AlignUp(sizeof(TqexExprProgramDesc)) +
+                             AlignUp(sizeof(tqex_expr::ExprProgramMeta)) +
+                             AlignUp(sizeof(TileBankPlan)) + AlignUp(inputs_bytes) +
+                             kScratchAlign * 2u;
+
+    uint32_t grid = GridBlocksFor(row_count);
+    uint32_t bank_stride_threads = 0u;
+    size_t base_dev = fixed_dev;
+    if (!use_local_regs) {
+        uint32_t tile_cap = 0u;
+        const int32_t ws_rc =
+            ComputeMicroTileWorkspace(plan, num_inputs, row_count, tile_cap, base_dev);
+        if (ws_rc != TQEX_EXPR_OK) return ws_rc;
+        const auto prof = tqex_hw::GetGpuDeviceProfile(device_id);
+        const uint32_t sm_cap_blocks = std::max<uint32_t>(1u, prof.multiprocessor_count * 4u);
+        const uint32_t ws_cap_blocks = std::max<uint32_t>(1u, tile_cap / kBlockThreads);
+        grid = std::min<uint32_t>(grid, std::min<uint32_t>(sm_cap_blocks, ws_cap_blocks));
+        bank_stride_threads = grid * kBlockThreads;
+        const size_t bank8_dev = (plan.num_slots_8 > 0u)
+                                     ? AlignUp(static_cast<size_t>(plan.num_slots_8) *
+                                               static_cast<size_t>(bank_stride_threads) *
+                                               sizeof(uint64_t))
+                                     : 0u;
+        const size_t bank16_dev = (plan.num_slots_16 > 0u)
+                                      ? AlignUp(static_cast<size_t>(plan.num_slots_16) *
+                                                static_cast<size_t>(bank_stride_threads) *
+                                                sizeof(TileSlot16))
+                                      : 0u;
+        base_dev = fixed_dev + bank8_dev + bank16_dev;
+    }
 
     size_t scan_count = 0u;
     size_t scan_temp_alloc = 0u;
@@ -1250,8 +1284,6 @@ int32_t DispatchMicroTile(const TqexExprProgramDesc *prog, const tqex_expr::Expr
         }
     }
 
-    const size_t inputs_bytes =
-        static_cast<size_t>(num_inputs) * sizeof(tqex_expr::ExprDeviceCol);
     const size_t need_host =
         AlignUp(sizeof(MicroTileStageHeader), 64u) + AlignUp(inputs_bytes, 64u) + 64u;
 
@@ -1272,19 +1304,19 @@ int32_t DispatchMicroTile(const TqexExprProgramDesc *prog, const tqex_expr::Expr
     uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
     auto *d_total_bytes = ba.Alloc<unsigned long long>(1u);
     uint64_t *d_bank8 =
-        (plan.num_slots_8 > 0u)
-            ? ba.Alloc<uint64_t>(static_cast<size_t>(plan.num_slots_8) * tile_cap)
+        (!use_local_regs && plan.num_slots_8 > 0u)
+            ? ba.Alloc<uint64_t>(static_cast<size_t>(plan.num_slots_8) * bank_stride_threads)
             : nullptr;
     TileSlot16 *d_bank16 =
-        (plan.num_slots_16 > 0u)
-            ? ba.Alloc<TileSlot16>(static_cast<size_t>(plan.num_slots_16) * tile_cap)
+        (!use_local_regs && plan.num_slots_16 > 0u)
+            ? ba.Alloc<TileSlot16>(static_cast<size_t>(plan.num_slots_16) * bank_stride_threads)
             : nullptr;
     uint32_t *d_all_lens = produces_varchar ? ba.Alloc<uint32_t>(scan_count) : nullptr;
     void *d_scan_temp = produces_varchar ? ba.AllocBytes(scan_temp_alloc) : nullptr;
 
     if (!d_prog || !d_meta || !d_plan || !d_flags || !d_total_bytes ||
-        (num_inputs > 0u && !d_in) || (plan.num_slots_8 > 0u && !d_bank8) ||
-        (plan.num_slots_16 > 0u && !d_bank16) ||
+        (num_inputs > 0u && !d_in) || (!use_local_regs && plan.num_slots_8 > 0u && !d_bank8) ||
+        (!use_local_regs && plan.num_slots_16 > 0u && !d_bank16) ||
         (produces_varchar && (!d_all_lens || !d_scan_temp))) {
         return TQEX_EXPR_ERR_DEVICE_ALLOC;
     }
@@ -1326,30 +1358,31 @@ int32_t DispatchMicroTile(const TqexExprProgramDesc *prog, const tqex_expr::Expr
         AlignUp(sizeof(MicroTileStageHeader), 64u) + AlignUp(inputs_bytes, 64u);
     auto *h_status = reinterpret_cast<TileHostStatus *>(sc.h_meta() + status_off);
 
+    auto launch_single = [&](uint8_t pass_mode, void *out_data_p, const uint32_t *out_off_p,
+                             uint32_t *all_lens_p, uint32_t *out_len_p, uint64_t *out_val_p,
+                             uint32_t *flags_p, unsigned long long *total_b_p) {
+        if (use_local_regs) {
+            EvalMicroTileKernel<true><<<grid, kBlockThreads, 0, stream>>>(
+                d_prog, d_meta, d_plan, d_in, num_inputs, d_string_preds, row_count, 0u, pass_mode,
+                nullptr, nullptr, out_data_p, out_off_p, all_lens_p, out_len_p, out_val_p, flags_p,
+                total_b_p);
+        } else {
+            EvalMicroTileKernel<false><<<grid, kBlockThreads, 0, stream>>>(
+                d_prog, d_meta, d_plan, d_in, num_inputs, d_string_preds, row_count,
+                bank_stride_threads, pass_mode, d_bank8, d_bank16, out_data_p, out_off_p,
+                all_lens_p, out_len_p, out_val_p, flags_p, total_b_p);
+        }
+    };
+
     if (produces_varchar) {
-        // Two-pass zero-per-tile-sync VARCHAR evaluation:
-        //   Pass 1: compute per-row lengths into d_all_lens[0..row_count] & total_bytes across all
-        //           tiles with ZERO host syncs inside the tile loop.
-        //   Scan  : ONE host read for overflow/any_null/total_bytes + ONE GPU ExclusiveSum into
-        //           dst_out->offsets[0..row_count].
-        //   Pass 2: copy output bytes directly into dst_out->data + dst_out->offsets[row] with
-        //           ZERO per-tile syncs (single-tile queries reuse Pass 1 bank16 slices directly).
         if (HipFail(hipMemsetAsync(d_total_bytes, 0, sizeof(unsigned long long), stream)) ||
             HipFail(hipMemsetAsync(d_all_lens + row_count, 0, sizeof(uint32_t), stream))) {
             return TQEX_EXPR_ERR_KERNEL_LAUNCH;
         }
 
-        for (uint64_t tile_start = 0ULL; tile_start < row_count; tile_start += tile_cap) {
-            const uint64_t rem = row_count - tile_start;
-            const uint32_t tile_rows =
-                static_cast<uint32_t>(rem > static_cast<uint64_t>(tile_cap) ? tile_cap : rem);
-            const uint32_t grid = GridBlocksFor(tile_rows);
-            EvalMicroTileKernel<<<grid, kBlockThreads, 0, stream>>>(
-                d_prog, d_meta, d_plan, d_in, num_inputs, d_string_preds, row_count, tile_start,
-                tile_rows, tile_cap, /*pass_mode=*/1u, d_bank8, d_bank16, nullptr, nullptr,
-                d_all_lens, dst_out->lengths, dst_out->valid_bits, d_flags, d_total_bytes);
-            if (HipFail(hipGetLastError())) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
-        }
+        launch_single(/*pass_mode=*/1u, nullptr, nullptr, d_all_lens, dst_out->lengths,
+                      dst_out->valid_bits, d_flags, d_total_bytes);
+        if (HipFail(hipGetLastError())) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
 
         if (HipFail(hipMemcpyAsync(&h_status->overflow, d_flags, sizeof(uint32_t) * 2u,
                                    hipMemcpyDeviceToHost, stream)) ||
@@ -1373,28 +1406,9 @@ int32_t DispatchMicroTile(const TqexExprProgramDesc *prog, const tqex_expr::Expr
         }
 
         if (total_bytes > 0ULL) {
-            if (row_count <= static_cast<uint64_t>(tile_cap)) {
-                const uint8_t out_slot = plan.reg_slot[prog->output_reg];
-                const TileSlot16 *d_out_slices =
-                    d_bank16 + static_cast<size_t>(out_slot) * static_cast<size_t>(tile_cap);
-                EmitSingleTileVarcharKernel<<<GridBlocksFor(row_count), kBlockThreads, 0, stream>>>(
-                    d_out_slices, dst_out->offsets, row_count,
-                    static_cast<uint8_t *>(dst_out->data));
-                if (HipFail(hipGetLastError())) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
-            } else {
-                for (uint64_t tile_start = 0ULL; tile_start < row_count; tile_start += tile_cap) {
-                    const uint64_t rem = row_count - tile_start;
-                    const uint32_t tile_rows = static_cast<uint32_t>(
-                        rem > static_cast<uint64_t>(tile_cap) ? tile_cap : rem);
-                    const uint32_t grid = GridBlocksFor(tile_rows);
-                    EvalMicroTileKernel<<<grid, kBlockThreads, 0, stream>>>(
-                        d_prog, d_meta, d_plan, d_in, num_inputs, d_string_preds, row_count,
-                        tile_start, tile_rows, tile_cap, /*pass_mode=*/2u, d_bank8, d_bank16,
-                        dst_out->data, dst_out->offsets, nullptr, nullptr, nullptr, nullptr,
-                        nullptr);
-                    if (HipFail(hipGetLastError())) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
-                }
-            }
+            launch_single(/*pass_mode=*/2u, dst_out->data, dst_out->offsets, nullptr, nullptr,
+                          nullptr, nullptr, nullptr);
+            if (HipFail(hipGetLastError())) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
         }
 
         if (HipFail(hipStreamSynchronize(stream))) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
@@ -1404,17 +1418,9 @@ int32_t DispatchMicroTile(const TqexExprProgramDesc *prog, const tqex_expr::Expr
         return TQEX_EXPR_OK;
     }
 
-    for (uint64_t tile_start = 0ULL; tile_start < row_count; tile_start += tile_cap) {
-        const uint64_t rem = row_count - tile_start;
-        const uint32_t tile_rows =
-            static_cast<uint32_t>(rem > static_cast<uint64_t>(tile_cap) ? tile_cap : rem);
-        const uint32_t grid = GridBlocksFor(tile_rows);
-        EvalMicroTileKernel<<<grid, kBlockThreads, 0, stream>>>(
-            d_prog, d_meta, d_plan, d_in, num_inputs, d_string_preds, row_count, tile_start,
-            tile_rows, tile_cap, /*pass_mode=*/0u, d_bank8, d_bank16, dst_out->data, nullptr,
-            nullptr, dst_out->lengths, dst_out->valid_bits, d_flags, nullptr);
-        if (HipFail(hipGetLastError())) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
-    }
+    launch_single(/*pass_mode=*/0u, dst_out->data, nullptr, nullptr, dst_out->lengths,
+                  dst_out->valid_bits, d_flags, nullptr);
+    if (HipFail(hipGetLastError())) return TQEX_EXPR_ERR_KERNEL_LAUNCH;
 
     if (HipFail(hipMemcpyAsync(&h_status->overflow, d_flags, sizeof(uint32_t) * 2u,
                                hipMemcpyDeviceToHost, stream)) ||

@@ -1887,7 +1887,11 @@ inline int32_t ValidateAndAnalyzeProgram(const TqexExprProgramDesc *prog,
     if (meta.produces_varchar != 0u) meta.uses_varchar = 1u;
     if (out_row_count > 0ULL) {
         if (meta.produces_varchar != 0u && !dst_out->offsets) return TQEX_EXPR_ERR_INVALID_ARG;
-        if (meta.produces_varchar == 0u && !dst_out->data) return TQEX_EXPR_ERR_INVALID_ARG;
+        if (meta.produces_varchar == 0u && !dst_out->data) {
+            const bool allow_bitmask_bool =
+                (prog->output_dtype == TQEX_TCR_BOOL && dst_out->valid_bits != nullptr);
+            if (!allow_bitmask_bool) return TQEX_EXPR_ERR_INVALID_ARG;
+        }
     }
     return TQEX_EXPR_OK;
 }

@@ -265,7 +265,8 @@ bool TryLowerWideJoinComparison(const Expression &predicate, const TcrDeviceTabl
 
 TcrDeviceBuffer MapCompactedJoinRowIdsOnGpu(TcrExecRuntimeState &state,
                                             const TcrDeviceBuffer &d_orig_ids, uint64_t orig_count,
-                                            const int32_t *d_match_ids, uint64_t match_count) {
+                                            const int32_t *d_match_ids, uint64_t match_count,
+                                            bool allow_null_sentinel = false) {
     TcrDeviceBuffer d_mapped;
     if (match_count == 0ULL) {
         return d_mapped;
@@ -278,19 +279,119 @@ TcrDeviceBuffer MapCompactedJoinRowIdsOnGpu(TcrExecRuntimeState &state,
     src_v.dtype = TQEX_TCR_I32;
     src_v.storage_kind = TQEX_TCR_STORAGE_FLAT;
 
+    TcrDeviceBuffer d_valid;
     TqexTcrColumnView dst_v;
     std::memset(&dst_v, 0, sizeof(dst_v));
     dst_v.data = d_mapped.Data();
     dst_v.row_count = match_count;
     dst_v.dtype = TQEX_TCR_I32;
     dst_v.storage_kind = TQEX_TCR_STORAGE_FLAT;
+    if (allow_null_sentinel) {
+        d_valid.Allocate(BitmaskWordCount(match_count) * sizeof(uint64_t), state.device_id);
+        dst_v.valid_bits = d_valid.As<uint64_t>();
+        dst_v.has_nulls = 1u;
+    }
 
     const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
     CheckTcrStatus(
-        papi.gather(&src_v, d_match_ids, match_count, 0u, &dst_v, state.device_id),
+        papi.gather(&src_v, d_match_ids, match_count, allow_null_sentinel ? 1u : 0u, &dst_v,
+                    state.device_id),
         "ExecuteJoinNode:map_late_probe_ids");
     state.RecordKernelLaunch(1ULL);
-    return d_mapped;
+
+    if (!allow_null_sentinel) {
+        return d_mapped;
+    }
+
+    // Restore -1 sentinel wherever gather produced NULL (from an unmatched -1 join row ID)
+    // so downstream GatherTcrColumn(..., allow_null_sentinel=true) emits SQL NULL cleanly.
+    TcrDeviceColumn tmp_col;
+    tmp_col.logical_type = LogicalType::INTEGER;
+    tmp_col.dtype = TQEX_TCR_I32;
+    tmp_col.row_count = match_count;
+    tmp_col.has_nulls = true;
+    tmp_col.device_id = state.device_id;
+    tmp_col.data = std::move(d_mapped);
+    tmp_col.valid_bits = std::move(d_valid);
+
+    TqexExprProgramDesc coal_prog;
+    std::memset(&coal_prog, 0, sizeof(coal_prog));
+    coal_prog.num_instructions = 3;
+    coal_prog.output_reg = 2;
+    coal_prog.output_dtype = TQEX_TCR_I32;
+    coal_prog.num_inputs = 1;
+    coal_prog.max_live_regs = 3;
+    SetJoinInstr(coal_prog.instructions[0], TQEX_EOP_COLUMN, 0, 0, 0, 0, TQEX_TCR_I32);
+    SetJoinInstr(coal_prog.instructions[1], TQEX_EOP_CONSTANT, 1, 0, 0, 0, TQEX_TCR_I32, -1LL);
+    SetJoinInstr(coal_prog.instructions[2], TQEX_EOP_COALESCE, 2, 0, 1, 0, TQEX_TCR_I32);
+    std::vector<const TcrDeviceColumn *> cin(1u, &tmp_col);
+    TcrDeviceColumn coal_col =
+        RunCompiledProgramOnGpu(state, coal_prog, cin, LogicalType::INTEGER);
+    return std::move(coal_col.data);
+}
+
+// Compacts ONLY columns referenced by `join_conditions` + `join_predicate` into `thin_out`,
+// keeping unreferenced wide VARCHAR payload columns uncompacted for late gather after join.
+bool TryLateCompactMaskedJoinSide(TcrExecRuntimeState &state, const TcrExecNode &node,
+                                  size_t side_idx, TcrDeviceTable &orig_tbl,
+                                  TcrDeviceTable &thin_out, TcrDeviceBuffer &d_surv_ids_out,
+                                  uint64_t &surviving_out) {
+    if (!orig_tbl.has_filter_bitmask || orig_tbl.columns.size() < 2u ||
+        node.join_conditions.empty()) {
+        return false;
+    }
+    std::unordered_set<uint64_t> ref_binds;
+    for (size_t k = 0u; k < node.join_conditions.size(); ++k) {
+        const Expression *ex = (side_idx == 0u) ? node.join_conditions[k].left.get()
+                                                : node.join_conditions[k].right.get();
+        if (!ex || !CollectJoinColRefBindings(*ex, ref_binds)) return false;
+    }
+    if (node.join_predicate != nullptr &&
+        !CollectJoinColRefBindings(*node.join_predicate, ref_binds)) {
+        return false;
+    }
+    if (ref_binds.empty()) return false;
+    std::vector<size_t> ref_cols;
+    for (size_t c = 0u; c < orig_tbl.bindings.size() && c < orig_tbl.columns.size(); ++c) {
+        if (ref_binds.find(PackBindingKeyB(orig_tbl.bindings[c])) != ref_binds.end()) {
+            ref_cols.push_back(c);
+        }
+    }
+    if (ref_cols.empty() || ref_cols.size() >= orig_tbl.columns.size()) {
+        return false;
+    }
+    const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
+    d_surv_ids_out.Allocate(orig_tbl.row_count * sizeof(uint32_t), state.device_id);
+    surviving_out = 0ULL;
+    CheckTcrStatus(papi.select_nonzero(nullptr, orig_tbl.filter_bitmask.As<uint64_t>(),
+                                       orig_tbl.row_count, d_surv_ids_out.As<uint32_t>(),
+                                       &surviving_out, state.device_id),
+                   "ExecuteJoinNode:late_compact_select_nonzero");
+    state.RecordKernelLaunch(1ULL);
+    if (surviving_out == orig_tbl.row_count) {
+        orig_tbl.has_filter_bitmask = false;
+        orig_tbl.filter_bitmask.Reset();
+        orig_tbl.has_filter_surviving_count = false;
+        return false;
+    }
+    thin_out.row_count = surviving_out;
+    thin_out.device_id = state.device_id;
+    thin_out.bindings.reserve(ref_cols.size());
+    thin_out.columns.reserve(ref_cols.size());
+    for (size_t i = 0u; i < ref_cols.size(); ++i) {
+        const size_t c = ref_cols[i];
+        thin_out.bindings.push_back(orig_tbl.bindings[c]);
+        if (surviving_out == 0ULL) {
+            thin_out.columns.push_back(AllocateDeviceColumn(
+                orig_tbl.columns[c].logical_type, orig_tbl.columns[c].dtype, 0ULL, 0ULL, true,
+                state.device_id));
+        } else {
+            thin_out.columns.push_back(GatherTcrColumn(
+                orig_tbl.columns[c], d_surv_ids_out.As<int32_t>(), surviving_out, false,
+                state.device_id));
+        }
+    }
+    return true;
 }
 
 } // namespace
@@ -308,7 +409,8 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
                                    const TcrDeviceTable &lhs_table,
                                    const TcrDeviceTable &rhs_table,
                                    const LateProbePayloadOverride *late_override,
-                                   const TqexJoinBloomFilterHandle *sip_bloom) {
+                                   const TqexJoinBloomFilterHandle *sip_bloom,
+                                   bool sip_bloom_on_lhs) {
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasHashJoinV2()) {
         throw NotImplementedException(
@@ -324,12 +426,16 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
     int32_t forced_join_hint = TQEX_JOIN_VARIANT_AUTO;
     const bool has_forced_join = TryParseForcedJoinVariant(state.forced_variant, forced_join_hint);
 
-    // For INNER joins, prefer putting the smaller relation on the build side (also enables J1
-    // SMEM broadcast whenever either side has <= 4096 rows).
+    // For INNER joins, put the smaller unmasked side on the build side (enables J1 SMEM
+    // broadcast whenever either side has <= 4096 rows), NEVER moving a masked table onto build
+    // and honoring any caller-supplied SIP Bloom's exact build side.
     bool inner_swapped = false;
-    if (join_kind == TQEX_JOIN_INNER && !flipped_sides &&
-        lhs_table.row_count < rhs_table.row_count) {
-        if (!has_forced_join || IsCoreJoinVariant(forced_join_hint)) {
+    if (join_kind == TQEX_JOIN_INNER && !flipped_sides && !lhs_table.has_filter_bitmask) {
+        const bool rhs_masked = rhs_table.has_filter_bitmask;
+        const bool lhs_smaller = lhs_table.row_count < rhs_table.row_count;
+        const bool prefer_lhs_build =
+            rhs_masked || (sip_bloom != nullptr ? sip_bloom_on_lhs : lhs_smaller);
+        if (prefer_lhs_build && (!has_forced_join || IsCoreJoinVariant(forced_join_hint))) {
             inner_swapped = true;
         }
     }
@@ -338,6 +444,9 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
     // Logical probe = LHS (unless swapped -> RHS); logical build = RHS (unless swapped -> LHS).
     const TcrDeviceTable &probe_src = swapped ? rhs_table : lhs_table;
     const TcrDeviceTable &build_src = swapped ? lhs_table : rhs_table;
+    if (build_src.has_filter_bitmask) {
+        throw InternalException("ExecuteJoinOnTables received an uncompacted build filter bitmask");
+    }
 
     const size_t key_count = node.join_conditions.size();
     if (key_count > UINT32_MAX || probe_src.columns.size() > UINT32_MAX - key_count ||
@@ -469,6 +578,9 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
     }
 
     // Decide Core (J1/J2/J3) vs Spec (J4/J5/J6) routing.
+    // Route pure-equi SEMI / ANTI and ordinary-equality no-residual MARK into Core
+    // (getting J1 SMEM broadcast, build dedup, L2-batched J3, direct probe_fmask,
+    // and 12.5 MB 1-bit/row bitmask output without duplicate Bloom builds).
     bool use_spec = false;
     int32_t variant_hint = TQEX_JOIN_VARIANT_AUTO;
     if (has_forced_join) {
@@ -478,11 +590,13 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
         variant_hint = forced_join_hint;
         use_spec = !IsCoreJoinVariant(variant_hint);
     } else {
+        const bool mark_needs_spec =
+            (join_kind == TQEX_JOIN_MARK) && (!ordinary_equality || has_inline_residual);
         use_spec = !wide_keys && (needs_wide_registers || num_equi == 0u || num_non_equi > 0u ||
-                                  join_kind == TQEX_JOIN_SEMI || join_kind == TQEX_JOIN_ANTI || join_kind == TQEX_JOIN_MARK);
+                                  mark_needs_spec);
     }
 
-    // Keep complete resident columns as references for the core key resolver.
+    // Keep complete resident columns as references for both Core and Spec key resolvers.
     for (size_t k = 0; k < extra_probe_keys.size(); ++k) {
         if (JoinNeedsFlatKey(extra_probe_keys[k], state.device_id, use_spec)) {
             EnsureFlatOnGpu(extra_probe_keys[k], state.device_id);
@@ -507,21 +621,25 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
     probe_desc.row_count = probe_src.row_count;
     probe_desc.cols = probe_views.empty() ? nullptr : probe_views.data();
 
-    // Build optional Blocked Bloom & ZoneMap pushdown filter for J4 SEMI/ANTI/MARK or forced J4.
+    // Reuse caller-provided L2-bounded SIP Bloom on Core & Spec without rebuilding!
+    if (sip_bloom &&
+        (sip_bloom->device_id != state.device_id ||
+         sip_bloom->build_row_count != build_src.row_count ||
+         sip_bloom->bloom_fp_pct > 50u ||
+         (sip_bloom_on_lhs != swapped) ||
+         num_equi == 0u || wide_keys)) {
+        sip_bloom = nullptr;
+    }
+
+    // Build optional L2-bounded Blocked Bloom & ZoneMap filter for Spec J4 when not supplied.
     ScopedJoinBloomFilter bloom;
-    const bool want_bloom =
-        use_spec && num_equi > 0u &&
+    const bool want_spec_bloom =
+        use_spec && num_equi > 0u && !wide_keys &&
         (variant_hint == TQEX_JOIN_VARIANT_J4_SEMI_BLOOM ||
          (variant_hint == TQEX_JOIN_VARIANT_AUTO &&
           (join_kind == TQEX_JOIN_SEMI || join_kind == TQEX_JOIN_ANTI ||
            join_kind == TQEX_JOIN_MARK)));
-    // Borrow the SIP filter only for the unchanged SEMI build in this call.
-    // The caller owns its lifetime through the synchronous native evaluation.
-    if (!want_bloom || join_kind != TQEX_JOIN_SEMI || !sip_bloom ||
-        sip_bloom->device_id != state.device_id || sip_bloom->build_row_count != build_src.row_count) {
-        sip_bloom = nullptr;
-    }
-    if (want_bloom && !sip_bloom) {
+    if (want_spec_bloom && !sip_bloom) {
         const int32_t brc = api.hash_join_v2_build_bloom(
             &build_desc, &key_specs[0], static_cast<uint32_t>(key_specs.size()), &bloom.handle,
             state.device_id);
@@ -532,6 +650,29 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
             ThrowOnJoinV2Status(brc);
         }
     }
+    const TqexJoinBloomFilterHandle *active_bloom = nullptr;
+    if (sip_bloom != nullptr) {
+        active_bloom = sip_bloom;
+    } else if (bloom.active &&
+               (variant_hint == TQEX_JOIN_VARIANT_J4_SEMI_BLOOM ||
+                bloom.handle.bloom_fp_pct <= 50u)) {
+        active_bloom = &bloom.handle;
+    }
+
+    const bool is_mark = (join_kind == TQEX_JOIN_MARK);
+    const bool is_semi_anti = (join_kind == TQEX_JOIN_SEMI || join_kind == TQEX_JOIN_ANTI);
+    const bool use_probe_fmask = !use_spec && !is_mark && probe_src.has_filter_bitmask;
+    if (probe_src.has_filter_bitmask && !use_probe_fmask) {
+        throw InternalException("ExecuteJoinOnTables received an unsupported probe filter bitmask");
+    }
+    const bool has_probe_late_ov =
+        (late_override != nullptr) &&
+        (flipped_sides ? (late_override->orig_rhs != nullptr && late_override->d_rhs_orig_ids != nullptr)
+                       : (late_override->orig_lhs != nullptr && late_override->d_lhs_orig_ids != nullptr));
+    // Core pure-equi/inline-residual SEMI/ANTI emits a compact 1-bit/row filter_bitmask
+    // directly over zero-copy StoreRef probe columns (12.5 MB for 100M rows!).
+    const bool use_bitmask_out =
+        !use_spec && is_semi_anti && !has_probe_late_ov && !post_filter_residual;
 
     TqexJoinPlanDesc plan;
     std::memset(&plan, 0, sizeof(plan));
@@ -541,21 +682,24 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
     plan.is_not_distinct_from_mask = ndf_mask;
     plan.keys = key_specs.empty() ? nullptr : &key_specs[0];
     plan.residual_expr_or_null = has_inline_residual ? &residual_prog : nullptr;
-    plan.bloom_pushdown_or_null = bloom.active ? &bloom.handle : sip_bloom;
+    plan.bloom_pushdown_or_null = active_bloom;
+    if (use_probe_fmask) {
+        plan.plan_flags |= TQEX_JOIN_PLAN_FLAG_PROBE_FILTER_MASK;
+    }
+    if (use_bitmask_out) {
+        plan.plan_flags |= TQEX_JOIN_PLAN_FLAG_BITMASK_OUT;
+    }
 
     // Allocate output buffers with automatic resize on TQEX_JOIN_ERR_BUFFER_TOO_SMALL.
-    const bool is_mark = (join_kind == TQEX_JOIN_MARK);
-    const bool is_semi_anti = (join_kind == TQEX_JOIN_SEMI || join_kind == TQEX_JOIN_ANTI);
-    // At most one result per probe. J4 can emit only the side that survives.
-    const bool probe_only = use_spec && is_semi_anti && num_equi > 0u &&
-        (variant_hint == TQEX_JOIN_VARIANT_AUTO || variant_hint == TQEX_JOIN_VARIANT_J4_SEMI_BLOOM);
-    // A cardinality estimate cannot rule out duplicate build keys. Reserve
-    // expansion space unless the join itself guarantees one row per probe.
+    const bool probe_only = is_semi_anti &&
+                            (!use_spec || (num_equi > 0u &&
+                                           (variant_hint == TQEX_JOIN_VARIANT_AUTO ||
+                                            variant_hint == TQEX_JOIN_VARIANT_J4_SEMI_BLOOM)));
     const uint64_t probe_rows = probe_src.row_count, build_rows = build_src.row_count;
     if (probe_rows > INT32_MAX || build_rows > INT32_MAX)
         throw NotImplementedException("Join input exceeds signed row-id capacity");
-    uint64_t cap_pairs = probe_rows;
-    if (!is_mark && !is_semi_anti && join_kind != TQEX_JOIN_SINGLE) {
+    uint64_t cap_pairs = use_bitmask_out ? 0ULL : probe_rows;
+    if (!use_bitmask_out && !is_mark && !is_semi_anti && join_kind != TQEX_JOIN_SINGLE) {
         cap_pairs = std::max<uint64_t>(64ULL, 2ULL * std::max(probe_rows, build_rows));
     }
 
@@ -563,6 +707,17 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
     TcrDeviceBuffer d_build_ids;
     TcrDeviceBuffer d_mark_vals;
     TcrDeviceBuffer d_mark_valid;
+    TcrDeviceBuffer d_semi_bitmask;
+    if (use_bitmask_out && probe_rows > 0ULL) {
+        if (use_probe_fmask) {
+            // Clone input probe filter_bitmask so Core intersects in-place without mutating shared owner.
+            d_semi_bitmask = IntersectBitmasksOnGpu(
+                probe_src.filter_bitmask, probe_src.filter_bitmask, probe_rows, state.device_id);
+        } else {
+            d_semi_bitmask.Allocate(BitmaskWordCount(probe_rows) * sizeof(uint64_t), state.device_id);
+        }
+    }
+
     TqexJoinResultDesc res;
     std::memset(&res, 0, sizeof(res));
 
@@ -577,12 +732,22 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
                 res.d_mark_values_out = d_mark_vals.As<uint8_t>();
                 res.d_mark_valid_bits_out = d_mark_valid.As<uint64_t>();
             }
-        } else if (cap_pairs > 0ULL) {
-            d_probe_ids.Allocate(cap_pairs * sizeof(int32_t), state.device_id);
-            res.d_probe_row_ids_out = d_probe_ids.As<int32_t>();
-            if (!probe_only) {
-                d_build_ids.Allocate(cap_pairs * sizeof(int32_t), state.device_id);
-                res.d_build_row_ids_out = d_build_ids.As<int32_t>();
+        } else if (use_bitmask_out) {
+            if (probe_rows > 0ULL) {
+                res.d_mark_valid_bits_out = d_semi_bitmask.As<uint64_t>();
+            }
+        } else {
+            if (use_probe_fmask && probe_rows > 0ULL) {
+                res.d_mark_valid_bits_out =
+                    const_cast<uint64_t *>(probe_src.filter_bitmask.As<uint64_t>());
+            }
+            if (cap_pairs > 0ULL) {
+                d_probe_ids.Allocate(cap_pairs * sizeof(int32_t), state.device_id);
+                res.d_probe_row_ids_out = d_probe_ids.As<int32_t>();
+                if (!probe_only) {
+                    d_build_ids.Allocate(cap_pairs * sizeof(int32_t), state.device_id);
+                    res.d_build_row_ids_out = d_build_ids.As<int32_t>();
+                }
             }
         }
 
@@ -633,6 +798,26 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
 
     // 2. SEMI / ANTI / RIGHT_SEMI / RIGHT_ANTI output: ONLY surviving probe side!
     if (is_semi_anti) {
+        if (use_bitmask_out) {
+            if (out_n == 0ULL) {
+                return MakeEmptyTableFromSchemaB(node.output_types, node.output_bindings,
+                                                 state.device_id);
+            }
+            TcrDeviceTable out;
+            out.row_count = probe_src.row_count;
+            out.device_id = state.device_id;
+            out.bindings = node.output_bindings;
+            AppendProjectedClonedCols(
+                probe_src, flipped_sides ? node.right_projection_map : node.left_projection_map,
+                state.device_id, out);
+            if (out_n < probe_src.row_count) {
+                out.has_filter_bitmask = true;
+                out.filter_bitmask = std::move(d_semi_bitmask);
+                out.has_filter_surviving_count = true;
+                out.filter_surviving_count = out_n;
+            }
+            return out;
+        }
         TcrDeviceTable out;
         out.row_count = out_n;
         out.device_id = state.device_id;
@@ -642,7 +827,7 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
                 late_override->d_rhs_orig_ids != nullptr) {
                 TcrDeviceBuffer d_mapped = MapCompactedJoinRowIdsOnGpu(
                     state, *late_override->d_rhs_orig_ids, late_override->rhs_compacted_rows,
-                    d_probe_ids.As<int32_t>(), out_n);
+                    d_probe_ids.As<int32_t>(), out_n, false);
                 AppendProjectedGatheredCols(*late_override->orig_rhs, node.right_projection_map,
                                             d_mapped.As<int32_t>(), out_n, false, state.device_id,
                                             out);
@@ -656,7 +841,7 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
                 late_override->d_lhs_orig_ids != nullptr) {
                 TcrDeviceBuffer d_mapped = MapCompactedJoinRowIdsOnGpu(
                     state, *late_override->d_lhs_orig_ids, late_override->lhs_compacted_rows,
-                    d_probe_ids.As<int32_t>(), out_n);
+                    d_probe_ids.As<int32_t>(), out_n, false);
                 AppendProjectedGatheredCols(*late_override->orig_lhs, node.left_projection_map,
                                             d_mapped.As<int32_t>(), out_n, false, state.device_id,
                                             out);
@@ -676,25 +861,61 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
     const bool rhs_nullable = (join_kind == TQEX_JOIN_LEFT || join_kind == TQEX_JOIN_FULL ||
                                join_kind == TQEX_JOIN_SINGLE);
 
-    if (post_filter_residual && out_n > 0ULL) {
-        // Materialize all LHS + RHS columns temporarily so full GPU residual predicate can bind.
-        TcrDeviceTable combined;
-        combined.row_count = out_n;
-        combined.device_id = state.device_id;
-        combined.bindings.reserve(lhs_table.bindings.size() + rhs_table.bindings.size());
-        combined.columns.reserve(lhs_table.columns.size() + rhs_table.columns.size());
-        for (size_t c = 0; c < lhs_table.columns.size(); ++c) {
-            combined.bindings.push_back(lhs_table.bindings[c]);
-            combined.columns.push_back(
-                GatherTcrColumn(lhs_table.columns[c], d_lhs_ids, out_n, false, state.device_id));
+    const TcrDeviceTable *eff_lhs_tbl = &lhs_table;
+    const TcrDeviceTable *eff_rhs_tbl = &rhs_table;
+    TcrDeviceBuffer d_mapped_lhs_buf, d_mapped_rhs_buf;
+    const int32_t *eff_lhs_ids = d_lhs_ids;
+    const int32_t *eff_rhs_ids = d_rhs_ids;
+    if (late_override != nullptr && late_override->orig_lhs != nullptr &&
+        late_override->d_lhs_orig_ids != nullptr) {
+        eff_lhs_tbl = late_override->orig_lhs;
+        if (!(late_override->lhs_compacted_rows == 0ULL && lhs_nullable)) {
+            d_mapped_lhs_buf = MapCompactedJoinRowIdsOnGpu(
+                state, *late_override->d_lhs_orig_ids, late_override->lhs_compacted_rows,
+                d_lhs_ids, out_n, lhs_nullable);
+            eff_lhs_ids = d_mapped_lhs_buf.As<int32_t>();
         }
-        for (size_t c = 0; c < rhs_table.columns.size(); ++c) {
-            combined.bindings.push_back(rhs_table.bindings[c]);
-            combined.columns.push_back(
-                GatherTcrColumn(rhs_table.columns[c], d_rhs_ids, out_n, false, state.device_id));
+    }
+    if (late_override != nullptr && late_override->orig_rhs != nullptr &&
+        late_override->d_rhs_orig_ids != nullptr) {
+        eff_rhs_tbl = late_override->orig_rhs;
+        if (!(late_override->rhs_compacted_rows == 0ULL && rhs_nullable)) {
+            d_mapped_rhs_buf = MapCompactedJoinRowIdsOnGpu(
+                state, *late_override->d_rhs_orig_ids, late_override->rhs_compacted_rows,
+                d_rhs_ids, out_n, rhs_nullable);
+            eff_rhs_ids = d_mapped_rhs_buf.As<int32_t>();
+        }
+    }
+
+    if (post_filter_residual && out_n > 0ULL) {
+        // Late-gather ONLY columns referenced by join_predicate (never wide unreferenced
+        // payload columns!), filter, remap row IDs, then gather projected outputs for final_n!
+        std::unordered_set<uint64_t> pred_used;
+        const bool have_pred_binds = CollectJoinColRefBindings(*node.join_predicate, pred_used);
+
+        TcrDeviceTable combined_pred;
+        combined_pred.row_count = out_n;
+        combined_pred.device_id = state.device_id;
+        for (size_t c = 0u; c < eff_lhs_tbl->columns.size(); ++c) {
+            if (!have_pred_binds ||
+                (c < eff_lhs_tbl->bindings.size() &&
+                 pred_used.count(PackBindingKeyB(eff_lhs_tbl->bindings[c])))) {
+                combined_pred.bindings.push_back(eff_lhs_tbl->bindings[c]);
+                combined_pred.columns.push_back(GatherTcrColumn(
+                    eff_lhs_tbl->columns[c], eff_lhs_ids, out_n, false, state.device_id));
+            }
+        }
+        for (size_t c = 0u; c < eff_rhs_tbl->columns.size(); ++c) {
+            if (!have_pred_binds ||
+                (c < eff_rhs_tbl->bindings.size() &&
+                 pred_used.count(PackBindingKeyB(eff_rhs_tbl->bindings[c])))) {
+                combined_pred.bindings.push_back(eff_rhs_tbl->bindings[c]);
+                combined_pred.columns.push_back(GatherTcrColumn(
+                    eff_rhs_tbl->columns[c], eff_rhs_ids, out_n, false, state.device_id));
+            }
         }
 
-        TcrDeviceColumn pred = EvaluateExprOnGpu(state, combined, *node.join_predicate,
+        TcrDeviceColumn pred = EvaluateExprOnGpu(state, combined_pred, *node.join_predicate,
                                                  ExprLoweringSite::JOIN_RESIDUAL);
         if (pred.IsStoreRef()) {
             EnsureFlatOnGpu(pred, state.device_id);
@@ -708,36 +929,38 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
                        "ExecuteJoinNode:post_filter_select_nonzero");
         state.RecordKernelLaunch(1ULL);
 
+        if (final_n == 0ULL) {
+            return MakeEmptyTableFromSchemaB(node.output_types, node.output_bindings,
+                                             state.device_id);
+        }
+
+        // Remap surviving match IDs through d_sel_ids and gather projected payload columns ONLY
+        // for the final surviving rows!
+        TcrDeviceBuffer d_final_lhs(final_n * sizeof(int32_t), state.device_id);
+        TcrDeviceBuffer d_final_rhs(final_n * sizeof(int32_t), state.device_id);
+        TqexTcrColumnView sv_l, dv_l, sv_r, dv_r;
+        std::memset(&sv_l, 0, sizeof(sv_l));
+        std::memset(&dv_l, 0, sizeof(dv_l));
+        std::memset(&sv_r, 0, sizeof(sv_r));
+        std::memset(&dv_r, 0, sizeof(dv_r));
+        sv_l.data = const_cast<void*>(static_cast<const void*>(eff_lhs_ids)); sv_l.row_count = out_n; sv_l.dtype = TQEX_TCR_I32; sv_l.storage_kind = TQEX_TCR_STORAGE_FLAT;
+        dv_l.data = d_final_lhs.Data(); dv_l.row_count = final_n; dv_l.dtype = TQEX_TCR_I32; dv_l.storage_kind = TQEX_TCR_STORAGE_FLAT;
+        sv_r.data = const_cast<void*>(static_cast<const void*>(eff_rhs_ids)); sv_r.row_count = out_n; sv_r.dtype = TQEX_TCR_I32; sv_r.storage_kind = TQEX_TCR_STORAGE_FLAT;
+        dv_r.data = d_final_rhs.Data(); dv_r.row_count = final_n; dv_r.dtype = TQEX_TCR_I32; dv_r.storage_kind = TQEX_TCR_STORAGE_FLAT;
+        CheckTcrStatus(papi.gather(&sv_l, d_sel_ids.As<int32_t>(), final_n, 0u, &dv_l, state.device_id),
+                       "ExecuteJoinNode:post_filter_remap_lhs");
+        CheckTcrStatus(papi.gather(&sv_r, d_sel_ids.As<int32_t>(), final_n, 0u, &dv_r, state.device_id),
+                       "ExecuteJoinNode:post_filter_remap_rhs");
+        state.RecordKernelLaunch(2ULL);
+
         TcrDeviceTable out;
         out.row_count = final_n;
         out.device_id = state.device_id;
         out.bindings = node.output_bindings;
-        const size_t lhs_cnt = lhs_table.columns.size();
-        if (node.left_projection_map.empty()) {
-            for (size_t c = 0; c < lhs_cnt; ++c) {
-                out.columns.push_back(GatherTcrColumn(combined.columns[c], d_sel_ids.As<int32_t>(),
-                                                      final_n, false, state.device_id));
-            }
-        } else {
-            for (size_t i = 0; i < node.left_projection_map.size(); ++i) {
-                out.columns.push_back(GatherTcrColumn(combined.columns[node.left_projection_map[i]],
-                                                      d_sel_ids.As<int32_t>(), final_n, false,
-                                                      state.device_id));
-            }
-        }
-        if (node.right_projection_map.empty()) {
-            for (size_t c = 0; c < rhs_table.columns.size(); ++c) {
-                out.columns.push_back(GatherTcrColumn(combined.columns[lhs_cnt + c],
-                                                      d_sel_ids.As<int32_t>(), final_n, false,
-                                                      state.device_id));
-            }
-        } else {
-            for (size_t i = 0; i < node.right_projection_map.size(); ++i) {
-                out.columns.push_back(GatherTcrColumn(
-                    combined.columns[lhs_cnt + node.right_projection_map[i]],
-                    d_sel_ids.As<int32_t>(), final_n, false, state.device_id));
-            }
-        }
+        AppendProjectedGatheredCols(*eff_lhs_tbl, node.left_projection_map,
+                                    d_final_lhs.As<int32_t>(), final_n, false, state.device_id, out);
+        AppendProjectedGatheredCols(*eff_rhs_tbl, node.right_projection_map,
+                                    d_final_rhs.As<int32_t>(), final_n, false, state.device_id, out);
         return out;
     }
 
@@ -745,28 +968,10 @@ TcrDeviceTable ExecuteJoinOnTables(TcrExecRuntimeState &state, const TcrExecNode
     out.row_count = out_n;
     out.device_id = state.device_id;
     out.bindings = node.output_bindings;
-    if (late_override != nullptr && late_override->orig_lhs != nullptr &&
-        late_override->d_lhs_orig_ids != nullptr && !lhs_nullable) {
-        TcrDeviceBuffer d_mapped_lhs = MapCompactedJoinRowIdsOnGpu(
-            state, *late_override->d_lhs_orig_ids, late_override->lhs_compacted_rows, d_lhs_ids,
-            out_n);
-        AppendProjectedGatheredCols(*late_override->orig_lhs, node.left_projection_map,
-                                    d_mapped_lhs.As<int32_t>(), out_n, false, state.device_id, out);
-    } else {
-        AppendProjectedGatheredCols(lhs_table, node.left_projection_map, d_lhs_ids, out_n,
-                                    lhs_nullable, state.device_id, out);
-    }
-    if (late_override != nullptr && late_override->orig_rhs != nullptr &&
-        late_override->d_rhs_orig_ids != nullptr && !rhs_nullable) {
-        TcrDeviceBuffer d_mapped_rhs = MapCompactedJoinRowIdsOnGpu(
-            state, *late_override->d_rhs_orig_ids, late_override->rhs_compacted_rows, d_rhs_ids,
-            out_n);
-        AppendProjectedGatheredCols(*late_override->orig_rhs, node.right_projection_map,
-                                    d_mapped_rhs.As<int32_t>(), out_n, false, state.device_id, out);
-    } else {
-        AppendProjectedGatheredCols(rhs_table, node.right_projection_map, d_rhs_ids, out_n,
-                                    rhs_nullable, state.device_id, out);
-    }
+    AppendProjectedGatheredCols(*eff_lhs_tbl, node.left_projection_map, eff_lhs_ids, out_n,
+                                lhs_nullable, state.device_id, out);
+    AppendProjectedGatheredCols(*eff_rhs_tbl, node.right_projection_map, eff_rhs_ids, out_n,
+                                rhs_nullable, state.device_id, out);
     return out;
 }
 
@@ -1270,126 +1475,118 @@ TcrDeviceTable ExecuteJoinNode(TcrExecRuntimeState &state, const TcrExecNode &no
         }
     }
 
-    TcrDeviceTable lhs = ExecuteTcrExecNode(state, *node.children[0]);
-    TcrDeviceTable rhs = ExecuteTcrExecNode(state, *node.children[1]);
-    EnsureHostTableUploadedToGpu(state, lhs);
-    EnsureHostTableUploadedToGpu(state, rhs);
+    // Intra-query Scan/Filter CSE for self-joins & repeated identical scan+filter subplans.
+    TcrDeviceTable lhs;
+    TcrDeviceTable rhs;
+    if (!TryExecuteIdenticalScanFilterPair(state, *node.children[0], *node.children[1], lhs, rhs)) {
+        lhs = ExecuteTcrExecNode(state, *node.children[0]);
+        rhs = ExecuteTcrExecNode(state, *node.children[1]);
+        EnsureHostTableUploadedToGpu(state, lhs);
+        EnsureHostTableUploadedToGpu(state, rhs);
+    }
 
-    // Lazy-bitmask-aware late payload materialization for large SEMI / ANTI / INNER probes:
-    // compact ONLY the join-key columns referenced by `join_conditions`, probe the hash table,
-    // and gather wide unreferenced payload columns ONLY for the surviving matched rows.
-    const bool join_type_late_probe_ok =
-        !node.join_predicate && !node.join_conditions.empty() &&
-        (node.join_type == JoinType::SEMI || node.join_type == JoinType::ANTI ||
-         node.join_type == JoinType::RIGHT_SEMI || node.join_type == JoinType::RIGHT_ANTI ||
-         node.join_type == JoinType::INNER);
-    if (join_type_late_probe_ok) {
-        int late_side = -1;
-        if ((node.join_type == JoinType::SEMI || node.join_type == JoinType::ANTI) &&
-            lhs.has_filter_bitmask && lhs.row_count >= 100000ULL && lhs.columns.size() >= 2u) {
-            late_side = 0;
-        } else if ((node.join_type == JoinType::RIGHT_SEMI ||
-                    node.join_type == JoinType::RIGHT_ANTI) &&
-                   rhs.has_filter_bitmask && rhs.row_count >= 100000ULL &&
-                   rhs.columns.size() >= 2u) {
-            late_side = 1;
-        } else if (node.join_type == JoinType::INNER) {
-            if (lhs.has_filter_bitmask && !rhs.has_filter_bitmask && lhs.row_count >= 100000ULL &&
-                lhs.row_count >= rhs.row_count && lhs.columns.size() >= 2u) {
-                late_side = 0;
-            } else if (rhs.has_filter_bitmask && !lhs.has_filter_bitmask &&
-                       rhs.row_count >= 100000ULL && rhs.row_count > lhs.row_count &&
-                       rhs.columns.size() >= 2u) {
-                late_side = 1;
-            }
+    // Determine which side is logical probe vs build to avoid eager compaction on wide tables.
+    size_t probe_side = 0u;
+    if (node.join_type == JoinType::RIGHT_SEMI || node.join_type == JoinType::RIGHT_ANTI) {
+        probe_side = 1u;
+    } else if (node.join_type == JoinType::INNER) {
+        if (!lhs.has_filter_bitmask && rhs.has_filter_bitmask) {
+            probe_side = 1u;
+        } else if (lhs.has_filter_bitmask && !rhs.has_filter_bitmask) {
+            probe_side = 0u;
+        } else if (lhs.row_count < rhs.row_count) {
+            probe_side = 1u;
         }
+    }
+    const size_t build_side = 1u - probe_side;
+    const bool direct_probe_mask = CanDirectCoreProbeFilterMask(node, probe_side, state.forced_variant);
 
-        if (late_side >= 0) {
-            TcrDeviceTable &probe_orig = (late_side == 0) ? lhs : rhs;
-            TcrDeviceTable &build_tbl = (late_side == 0) ? rhs : lhs;
-            std::unordered_set<uint64_t> key_binds;
-            bool binds_ok = true;
-            for (size_t k = 0u; k < node.join_conditions.size() && binds_ok; ++k) {
-                const Expression *pexpr = (late_side == 0) ? node.join_conditions[k].left.get()
-                                                           : node.join_conditions[k].right.get();
-                if (!pexpr || !CollectJoinColRefBindings(*pexpr, key_binds)) {
-                    binds_ok = false;
-                }
-            }
-            std::vector<size_t> key_col_idxs;
-            if (binds_ok && !key_binds.empty()) {
-                for (size_t c = 0u; c < probe_orig.bindings.size(); ++c) {
-                    if (key_binds.find(PackBindingKeyB(probe_orig.bindings[c])) !=
-                        key_binds.end()) {
-                        key_col_idxs.push_back(c);
-                    }
-                }
-            }
-            if (binds_ok && !key_col_idxs.empty() &&
-                key_col_idxs.size() < probe_orig.columns.size()) {
-                EnsureCompactedOnGpu(build_tbl, state.device_id);
-                const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
-                TcrDeviceBuffer d_surv_ids(probe_orig.row_count * sizeof(uint32_t),
-                                           state.device_id);
-                uint64_t surviving = 0ULL;
-                CheckTcrStatus(papi.select_nonzero(nullptr, probe_orig.filter_bitmask.As<uint64_t>(),
-                                                   probe_orig.row_count, d_surv_ids.As<uint32_t>(),
-                                                   &surviving, state.device_id),
-                               "ExecuteJoinNode:late_probe_select_nonzero");
-                state.RecordKernelLaunch(1ULL);
-                if (surviving == probe_orig.row_count) {
-                    probe_orig.has_filter_bitmask = false;
-                    probe_orig.filter_bitmask.Reset();
-                    return ExecuteJoinOnTables(state, node, lhs, rhs);
-                }
+    TcrDeviceTable thin_lhs, thin_rhs;
+    TcrDeviceBuffer d_lhs_orig_ids, d_rhs_orig_ids;
+    uint64_t lhs_surv = 0ULL, rhs_surv = 0ULL;
+    bool use_thin_lhs = false, use_thin_rhs = false;
+    LateProbePayloadOverride ov;
+    bool have_ov = false;
 
-                TcrDeviceTable thin_probe;
-                thin_probe.row_count = surviving;
-                thin_probe.device_id = state.device_id;
-                thin_probe.bindings.reserve(key_col_idxs.size());
-                thin_probe.columns.reserve(key_col_idxs.size());
-                for (size_t i = 0u; i < key_col_idxs.size(); ++i) {
-                    const size_t c = key_col_idxs[i];
-                    thin_probe.bindings.push_back(probe_orig.bindings[c]);
-                    if (surviving == 0ULL) {
-                        thin_probe.columns.push_back(AllocateDeviceColumn(
-                            probe_orig.columns[c].logical_type, probe_orig.columns[c].dtype, 0ULL,
-                            0ULL, true, state.device_id));
-                    } else {
-                        thin_probe.columns.push_back(GatherTcrColumn(
-                            probe_orig.columns[c], d_surv_ids.As<int32_t>(), surviving, false,
-                            state.device_id));
-                    }
-                }
+    const bool lhs_emits_payloads =
+        (node.join_type != JoinType::RIGHT_SEMI && node.join_type != JoinType::RIGHT_ANTI);
+    const bool rhs_emits_payloads =
+        (node.join_type != JoinType::SEMI && node.join_type != JoinType::ANTI &&
+         node.join_type != JoinType::MARK);
 
-                LateProbePayloadOverride ov;
-                if (late_side == 0) {
+    // Prepare LHS: leave uncompacted if it's the direct-mask Core probe side; otherwise
+    // late-compact ONLY referenced key/residual columns (except MARK LHS which clones all cols).
+    if (lhs.has_filter_bitmask) {
+        const bool keep_lhs_mask = (probe_side == 0u && direct_probe_mask);
+        if (!keep_lhs_mask) {
+            if (node.join_type != JoinType::MARK &&
+                TryLateCompactMaskedJoinSide(state, node, 0u, lhs, thin_lhs, d_lhs_orig_ids,
+                                             lhs_surv)) {
+                use_thin_lhs = true;
+                if (lhs_emits_payloads) {
                     ov.orig_lhs = &lhs;
-                    ov.d_lhs_orig_ids = &d_surv_ids;
-                    ov.lhs_compacted_rows = surviving;
-                    return ExecuteJoinOnTables(state, node, thin_probe, rhs, &ov);
+                    ov.d_lhs_orig_ids = &d_lhs_orig_ids;
+                    ov.lhs_compacted_rows = lhs_surv;
+                    have_ov = true;
                 }
-                ov.orig_rhs = &rhs;
-                ov.d_rhs_orig_ids = &d_surv_ids;
-                ov.rhs_compacted_rows = surviving;
-                return ExecuteJoinOnTables(state, node, lhs, thin_probe, &ov);
+            } else {
+                EnsureCompactedOnGpu(lhs, state.device_id);
             }
         }
     }
 
-    EnsureCompactedOnGpu(lhs, state.device_id);
-    EnsureCompactedOnGpu(rhs, state.device_id);
-    return ExecuteJoinOnTables(state, node, lhs, rhs);
+    // Prepare RHS: leave uncompacted if it's the direct-mask Core probe side; otherwise
+    // late-compact ONLY referenced key/residual columns (never compacting wide dead payloads!).
+    if (rhs.has_filter_bitmask) {
+        const bool keep_rhs_mask = (probe_side == 1u && direct_probe_mask);
+        if (!keep_rhs_mask) {
+            if (TryLateCompactMaskedJoinSide(state, node, 1u, rhs, thin_rhs, d_rhs_orig_ids,
+                                             rhs_surv)) {
+                use_thin_rhs = true;
+                if (rhs_emits_payloads) {
+                    ov.orig_rhs = &rhs;
+                    ov.d_rhs_orig_ids = &d_rhs_orig_ids;
+                    ov.rhs_compacted_rows = rhs_surv;
+                    have_ov = true;
+                }
+            } else {
+                EnsureCompactedOnGpu(rhs, state.device_id);
+            }
+        }
+    }
+    (void)build_side;
+
+    return ExecuteJoinOnTables(state, node, use_thin_lhs ? thin_lhs : lhs,
+                               use_thin_rhs ? thin_rhs : rhs, have_ov ? &ov : nullptr);
 }
 
 TcrDeviceTable ExecuteDelimJoinNode(TcrExecRuntimeState &state, const TcrExecNode &node) {
     const size_t producer_idx = node.delim_flipped ? 1u : 0u;
     const size_t consumer_idx = node.delim_flipped ? 0u : 1u;
 
-    // 1. Evaluate the delim-producing child.
+    // 1. Evaluate the delim-producing child (preserve lazy filter_bitmask when safe!).
     TcrDeviceTable producer_table = ExecuteTcrExecNode(state, *node.children[producer_idx]);
     EnsureHostTableUploadedToGpu(state, producer_table);
-    EnsureCompactedOnGpu(producer_table, state.device_id);
+
+    bool delim_exprs_direct = true;
+    for (size_t i = 0u; i < node.duplicate_eliminated_columns.size(); ++i) {
+        if (!node.duplicate_eliminated_columns[i]) {
+            delim_exprs_direct = false;
+            break;
+        }
+        const ExpressionClass cls = node.duplicate_eliminated_columns[i]->GetExpressionClass();
+        if (cls != ExpressionClass::BOUND_COLUMN_REF && cls != ExpressionClass::BOUND_REF &&
+            cls != ExpressionClass::BOUND_CONSTANT) {
+            delim_exprs_direct = false;
+            break;
+        }
+    }
+    const bool keep_prod_mask =
+        producer_table.has_filter_bitmask && delim_exprs_direct &&
+        CanDirectCoreProbeFilterMask(node, producer_idx, state.forced_variant);
+    if (producer_table.has_filter_bitmask && !keep_prod_mask) {
+        EnsureCompactedOnGpu(producer_table, state.device_id);
+    }
 
     // 2. Evaluate duplicate_eliminated_columns on the producer and deduplicate on GPU.
     TcrDeviceTable raw_delim;
@@ -1407,6 +1604,13 @@ TcrDeviceTable ExecuteDelimJoinNode(TcrExecRuntimeState &state, const TcrExecNod
         raw_delim.bindings.push_back(ColumnBinding(0, i));
         all_delim_cols.push_back(static_cast<idx_t>(i));
     }
+    if (producer_table.has_filter_bitmask) {
+        raw_delim.has_filter_bitmask = true;
+        raw_delim.filter_bitmask = producer_table.filter_bitmask.Share();
+        raw_delim.has_filter_surviving_count = producer_table.has_filter_surviving_count;
+        raw_delim.filter_surviving_count = producer_table.filter_surviving_count;
+        EnsureCompactedOnGpu(raw_delim, state.device_id);
+    }
 
     TcrDeviceTable dedup_delim = DeduplicateTableOnGpu(state, raw_delim, all_delim_cols);
 
@@ -1419,11 +1623,112 @@ TcrDeviceTable ExecuteDelimJoinNode(TcrExecRuntimeState &state, const TcrExecNod
     EnsureHostTableUploadedToGpu(state, consumer_table);
     EnsureCompactedOnGpu(consumer_table, state.device_id);
 
-    // 4. Execute outer join between LHS (child 0) and RHS (child 1).
-    if (node.delim_flipped) {
-        return ExecuteJoinOnTables(state, node, consumer_table, producer_table);
+    // 4. Short-circuit empty consumer when valid (no forced variant).
+    if (consumer_table.row_count == 0ULL && state.forced_variant.empty()) {
+        const bool empty_out =
+            (node.join_type == JoinType::INNER) ||
+            (node.join_type == JoinType::SEMI && !node.delim_flipped) ||
+            (node.join_type == JoinType::RIGHT_SEMI && node.delim_flipped);
+        if (empty_out) {
+            return MakeEmptyTableFromSchemaB(node.output_types, node.output_bindings,
+                                             state.device_id);
+        }
+        const bool pass_producer_anti =
+            (node.join_type == JoinType::ANTI && !node.delim_flipped) ||
+            (node.join_type == JoinType::RIGHT_ANTI && node.delim_flipped);
+        if (pass_producer_anti) {
+            TcrDeviceTable res;
+            res.row_count = producer_table.row_count;
+            res.device_id = state.device_id;
+            res.bindings = node.output_bindings;
+            AppendProjectedClonedCols(
+                producer_table,
+                node.delim_flipped ? node.right_projection_map : node.left_projection_map,
+                state.device_id, res);
+            if (producer_table.has_filter_bitmask) {
+                res.has_filter_bitmask = true;
+                res.filter_bitmask = producer_table.filter_bitmask.Share();
+                res.has_filter_surviving_count = producer_table.has_filter_surviving_count;
+                res.filter_surviving_count = producer_table.filter_surviving_count;
+            }
+            return res;
+        }
     }
-    return ExecuteJoinOnTables(state, node, producer_table, consumer_table);
+
+    // 5. Optional L2-bounded SIP Bloom built on consumer_table for large producer_table.
+    ScopedSipBloomFilter delim_bloom;
+    const TqexJoinBloomFilterHandle *pass_bloom = nullptr;
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    const bool consumer_is_build =
+        (!node.delim_flipped &&
+         (node.join_type == JoinType::INNER || node.join_type == JoinType::SEMI ||
+          node.join_type == JoinType::ANTI || node.join_type == JoinType::LEFT ||
+          node.join_type == JoinType::RIGHT)) ||
+        (node.delim_flipped &&
+         (node.join_type == JoinType::RIGHT_SEMI || node.join_type == JoinType::RIGHT_ANTI));
+    if (state.forced_variant.empty() && api.HasHashJoinV2() && consumer_is_build &&
+        consumer_table.row_count > 0ULL && producer_table.row_count >= consumer_table.row_count &&
+        !node.join_conditions.empty() && node.join_conditions.size() <= TQEX_HASH_JOIN_MAX_KEYS) {
+        std::vector<TcrDeviceColumn> bkeys;
+        std::vector<TqexTcrColumnView> bviews;
+        std::vector<TqexJoinKeySpec> bspecs;
+        bool ok_bloom = true;
+        for (size_t k = 0u; k < node.join_conditions.size(); ++k) {
+            const TcrExecJoinCondSpec &cond = node.join_conditions[k];
+            if (!cond.left || !cond.right) { ok_bloom = false; break; }
+            if (cond.comparison != ExpressionType::COMPARE_EQUAL &&
+                cond.comparison != ExpressionType::COMPARE_NOT_DISTINCT_FROM) {
+                continue;
+            }
+            if (cond.left->return_type != cond.right->return_type ||
+                cond.left->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+                cond.right->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+                ok_bloom = false;
+                break;
+            }
+            const Expression &bexpr = (consumer_idx == 0u) ? *cond.left : *cond.right;
+            TcrDeviceColumn bk =
+                EvaluateExprOnGpu(state, consumer_table, bexpr, ExprLoweringSite::JOIN_RESIDUAL);
+            if (bk.IsStoreRef() && (state.device_id != 0 || bk.dtype == TQEX_TCR_I128)) {
+                EnsureFlatOnGpu(bk, state.device_id);
+            }
+            TqexJoinKeySpec ks;
+            std::memset(&ks, 0, sizeof(ks));
+            ks.build_col_idx = static_cast<uint32_t>(bviews.size());
+            ks.probe_col_idx = ks.build_col_idx;
+            ks.is_not_distinct_from =
+                (cond.comparison == ExpressionType::COMPARE_NOT_DISTINCT_FROM) ? 1u : 0u;
+            ks.cmp_op = static_cast<uint8_t>(TQEX_JOIN_CMP_EQ);
+            bspecs.push_back(ks);
+            bviews.push_back(bk.MakeView());
+            bkeys.push_back(std::move(bk));
+        }
+        if (ok_bloom && !bspecs.empty()) {
+            TqexTcrTableDesc bdesc;
+            std::memset(&bdesc, 0, sizeof(bdesc));
+            bdesc.num_cols = static_cast<uint32_t>(bviews.size());
+            bdesc.row_count = consumer_table.row_count;
+            bdesc.cols = &bviews[0];
+            const int32_t brc = api.hash_join_v2_build_bloom(
+                &bdesc, &bspecs[0], static_cast<uint32_t>(bspecs.size()), &delim_bloom.handle,
+                state.device_id);
+            if (brc == TQEX_JOIN_OK) {
+                delim_bloom.active = true;
+                state.RecordKernelLaunch(1ULL);
+                if (delim_bloom.handle.bloom_fp_pct <= 50u) {
+                    pass_bloom = &delim_bloom.handle;
+                }
+            }
+        }
+    }
+
+    // 6. Execute outer join between LHS (child 0) and RHS (child 1).
+    if (node.delim_flipped) {
+        return ExecuteJoinOnTables(state, node, consumer_table, producer_table, nullptr, pass_bloom,
+                                   true);
+    }
+    return ExecuteJoinOnTables(state, node, producer_table, consumer_table, nullptr, pass_bloom,
+                               false);
 }
 
 TcrDeviceTable ExecuteDelimGetNode(TcrExecRuntimeState &state, const TcrExecNode &node) {

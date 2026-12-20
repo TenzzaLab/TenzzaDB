@@ -5,7 +5,9 @@
 #include "runtime/tcr_expr_eval_ext.hpp"
 
 #include "include/tqex_execution_mode.hpp"
+#include "planner/expr_cast_policy.hpp"
 #include "planner/regexp_literal.hpp"
+#include "runtime/string_expr_variants.hpp"
 #include "runtime/tcr_primitives_api.hpp"
 
 #include "duckdb/common/allocator.hpp"
@@ -19,12 +21,15 @@
 #include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -663,10 +668,68 @@ bool TryEvalExtendedStringTransformOnGpu(TcrExecRuntimeState &state, int32_t op_
     const bool is_compressed_src =
         (eff_src->storage_kind == TQEX_TCR_STORAGE_VARCHAR_NATIVE_REF ||
          eff_src->storage_kind == TQEX_TCR_STORAGE_VARCHAR_DICT_REF);
+
+    // Fast path for compressed StoreRef LOWER/UPPER/TRIM_CHARS/LEFT/RIGHT: route through
+    // `tqex_string_fused_chain_v1` for O(|dict|) LocalDict/GlobalDict pushdown + exact 2-pass
+    // allocation (zero 256 MiB Pass-1 retry!).
+    if (is_compressed_src && !force_flat_str && state.forced_variant.empty()) {
+        TqexStringFusedChainV1Fn chain_fn = GetStringFusedChainV1Fn();
+        if (chain_fn != nullptr) {
+            TqexFusedStringChainDesc desc;
+            std::memset(&desc, 0, sizeof(desc));
+            bool mapped = true;
+            if (op_code == TQEX_STR_OP_LOWER_UTF8_BMP) {
+                desc.chain_kind = TQEX_STR_CHAIN_SLICE_LOWER;
+            } else if (op_code == TQEX_STR_OP_UPPER_UTF8_BMP) {
+                desc.chain_kind = TQEX_STR_CHAIN_SLICE_UPPER;
+            } else if ((op_code == TQEX_STR_OP_TRIM_CHARS || op_code == TQEX_STR_OP_LTRIM_CHARS ||
+                        op_code == TQEX_STR_OP_RTRIM_CHARS) &&
+                       pat_ptr != nullptr) {
+                desc.chain_kind = TQEX_STR_CHAIN_SLICE_TRIM_CHARS;
+                desc.trim_side_flags =
+                    (op_code == TQEX_STR_OP_LTRIM_CHARS)
+                        ? 1u
+                        : ((op_code == TQEX_STR_OP_RTRIM_CHARS) ? 2u : 3u);
+                desc.arg0_bytes = pat_ptr->pattern_bytes;
+                desc.arg0_len = pat_ptr->total_pattern_bytes;
+            } else if ((op_code == TQEX_STR_OP_LEFT_UTF8 || op_code == TQEX_STR_OP_RIGHT_UTF8) &&
+                       slice_ptr != nullptr) {
+                desc.chain_kind = TQEX_STR_CHAIN_SLICE_SUBSTR;
+                desc.slice_mode = (op_code == TQEX_STR_OP_LEFT_UTF8) ? 1u : 2u;
+                desc.slice_len = slice_ptr->slice_len;
+            } else {
+                mapped = false;
+            }
+            if (mapped) {
+                const TqexTcrColumnView sv = eff_src->MakeView();
+                ScopedRawTcrViewGuard raw_guard(state.device_id);
+                const int32_t crc = chain_fn(&sv, &desc, &raw_guard.view, state.device_id);
+                if (crc == TQEX_STRING_OK) {
+                    out_col = AdoptRawViewToOwnedColumnOnGpu(raw_guard, out_ltype, TQEX_TCR_VARCHAR,
+                                                             state.device_id);
+                    state.RecordVariant("str.s1_compressed", "string_fused_chain");
+                    state.RecordKernelLaunch(1ULL);
+                    return true;
+                }
+                if (crc == TQEX_STRING_ERR_BUFFER_TOO_SMALL) {
+                    throw TcrFlatVarcharOverflowException(
+                        std::string("NATIVE_PLAN_UNAVAILABLE: ") +
+                        (op_name != nullptr ? op_name : "string_op") +
+                        ": materialized flat VARCHAR output exceeds 32-bit offset limit");
+                }
+                if (crc == TQEX_STRING_ERR_UNSUPPORTED_OP) {
+                    return HandleExtendedOpUnsupportedOrThrow(
+                        state, op_name,
+                        "input contains characters or options outside native GPU string support");
+                }
+            }
+        }
+    }
+
     uint64_t varchar_cap = 0ULL;
     if (is_compressed_src && eff_src->byte_count == 0ULL) {
         varchar_cap = std::max<uint64_t>(4096ULL, eff_src->row_count * 16ULL);
-        const uint64_t kMaxInitialGuess = 256ULL << 20;
+        const uint64_t kMaxInitialGuess = 1024ULL << 20;
         if (varchar_cap > kMaxInitialGuess) {
             varchar_cap = kMaxInitialGuess;
         }
@@ -929,12 +992,47 @@ bool TryEvalStrftimeOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &inpu
         return true;
     }
 
-    const uint64_t est_per_row =
-        std::max<uint64_t>(16ULL, static_cast<uint64_t>(fmt_str.size()) * 2ULL);
-    uint64_t byte_cap = std::max<uint64_t>(64ULL, temporal_col.row_count * est_per_row);
-    const uint64_t kMaxInitialGuess = 256ULL << 20;
-    if (byte_cap > kMaxInitialGuess) {
-        byte_cap = kMaxInitialGuess;
+    // Compute exact constant byte width (or tight upper bound) from `fmt_str` so constant-width
+    // formats (e.g. %Y-%m-%d, %Y-%m, %Y-%m-%d %H:%M:%S) succeed on attempt 0 in 1 single GPU pass
+    // without hitting a 256 MiB Pass-1 retry!
+    uint64_t const_width = 0ULL;
+    uint64_t max_width = 0ULL;
+    bool all_fixed = true;
+    for (size_t i = 0u; i < fmt_str.size(); ++i) {
+        if (fmt_str[i] != '%') {
+            const_width += 1ULL;
+            max_width += 1ULL;
+            continue;
+        }
+        ++i;
+        if (i >= fmt_str.size()) { all_fixed = false; break; }
+        const char sp = fmt_str[i];
+        if (sp == '%') { const_width += 1ULL; max_width += 1ULL; }
+        else if (sp == 'Y') { const_width += 4ULL; max_width += 4ULL; }
+        else if (sp == 'm' || sp == 'd' || sp == 'H' || sp == 'M' || sp == 'S' || sp == 'V') {
+            const_width += 2ULL; max_width += 2ULL;
+        } else if (sp == 'j' || sp == 'a' || sp == 'b') {
+            const_width += 3ULL; max_width += 3ULL;
+        } else if (sp == 'w' || sp == 'u') {
+            const_width += 1ULL; max_width += 1ULL;
+        } else if (sp == 'A' || sp == 'B') {
+            all_fixed = false; max_width += 9ULL;
+        } else {
+            all_fixed = false; max_width += 16ULL;
+        }
+    }
+    const uint64_t kMaxFlatVarcharCapInit = 0xF0000000ULL;
+    uint64_t byte_cap = 64ULL;
+    if (all_fixed && const_width > 0ULL &&
+        temporal_col.row_count <= kMaxFlatVarcharCapInit / const_width) {
+        byte_cap = std::max<uint64_t>(64ULL, temporal_col.row_count * const_width);
+    } else {
+        const uint64_t est_per_row = std::max<uint64_t>(16ULL, max_width);
+        byte_cap = std::max<uint64_t>(64ULL, temporal_col.row_count * est_per_row);
+        const uint64_t kMaxInitialGuess = 1024ULL << 20;
+        if (byte_cap > kMaxInitialGuess) {
+            byte_cap = kMaxInitialGuess;
+        }
     }
 
     for (int attempt = 0; attempt < 3; ++attempt) {
@@ -1237,13 +1335,43 @@ bool PlanLiteralRegexpReplace(const BoundFunctionExpression &fn, std::string &pa
     return ParseLiteralRegexpReplace(pattern, rewrite, options, mode);
 }
 
+bool PlanGeneralRegexpReplace(const BoundFunctionExpression &fn, std::string &pattern,
+                              std::string &rewrite, std::string &options, bool &null_result) {
+    if (!StringUtil::CIEquals(fn.function.name, "regexp_replace") ||
+        (fn.children.size() != 3u && fn.children.size() != 4u) ||
+        fn.return_type.id() != LogicalTypeId::VARCHAR ||
+        !StringType::GetCollation(fn.return_type).empty()) {
+        return false;
+    }
+    options.clear();
+    null_result = false;
+    for (size_t i = 0u; i < fn.children.size(); ++i) {
+        const auto &arg = fn.children[i];
+        if (!arg || arg->return_type.id() != LogicalTypeId::VARCHAR ||
+            !StringType::GetCollation(arg->return_type).empty()) {
+            return false;
+        }
+        if (i == 0u) continue;
+        bool is_null = false;
+        std::string &val = (i == 1u) ? pattern : ((i == 2u) ? rewrite : options);
+        if (!expr_lower_detail::TryExtractConstVarchar(*arg, is_null, val)) return false;
+        null_result = null_result || is_null;
+    }
+    if (null_result) return true;
+    std::string fail_reason;
+    return ValidateGeneralRegexpReplace(pattern, rewrite, options, fail_reason);
+}
+
 } // namespace
 
 bool CanEvalLiteralRegexpReplace(const BoundFunctionExpression &fn) {
-    std::string pattern, rewrite;
+    std::string pattern, rewrite, options;
     uint8_t mode = 0u;
     bool null_result = false;
-    return PlanLiteralRegexpReplace(fn, pattern, rewrite, mode, null_result);
+    if (PlanLiteralRegexpReplace(fn, pattern, rewrite, mode, null_result)) {
+        return true;
+    }
+    return PlanGeneralRegexpReplace(fn, pattern, rewrite, options, null_result);
 }
 
 bool TryEvalStringReplaceOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
@@ -1744,6 +1872,530 @@ bool TryEvalVarcharCaseWhenOnGpu(TcrExecRuntimeState &state, const TcrDeviceTabl
 
     out_col = std::move(running_else);
     return true;
+}
+
+// ============================================================================
+// General GPU Thompson-NFA REGEXP_REPLACE + Fused Zero-Intermediate String
+// Chains + Direct Contiguous StoreRef Slice Transforms + Single-Pass E3 Helpers
+// ============================================================================
+
+namespace {
+
+uint32_t TrimSideFlagsFromName(const std::string &lname, bool &is_trim_out) {
+    is_trim_out = true;
+    if (lname == "trim" || lname == "btrim") return 3u;
+    if (lname == "ltrim") return 1u;
+    if (lname == "rtrim") return 2u;
+    is_trim_out = false;
+    return 0u;
+}
+
+struct MatchedFusedChainSpec {
+    const Expression *base_src;
+    TqexFusedStringChainDesc desc;
+    std::string arg0_store;
+    std::string arg1_store;
+    TqexTcrDType out_dtype;
+    bool const_null_result;
+
+    MatchedFusedChainSpec()
+        : base_src(nullptr), out_dtype(TQEX_TCR_VARCHAR), const_null_result(false) {
+        std::memset(&desc, 0, sizeof(desc));
+    }
+
+    void SyncPtrs() {
+        desc.arg0_bytes = arg0_store.empty()
+                              ? nullptr
+                              : reinterpret_cast<const uint8_t *>(arg0_store.data());
+        desc.arg0_len = static_cast<uint32_t>(arg0_store.size());
+        desc.arg1_bytes = arg1_store.empty()
+                              ? nullptr
+                              : reinterpret_cast<const uint8_t *>(arg1_store.data());
+        desc.arg1_len = static_cast<uint32_t>(arg1_store.size());
+    }
+};
+
+bool HasBinaryCollation(const LogicalType &t) {
+    return t.id() != LogicalTypeId::VARCHAR || StringType::GetCollation(t).empty();
+}
+
+// Matches fused zero-intermediate string chains (2-op chains). When `client_opt` is non-null,
+// folds constant scalar expressions; when null (plan-time shape check), uses pure AST constants.
+bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunctionExpression &fn,
+                           MatchedFusedChainSpec &out) {
+    out = MatchedFusedChainSpec();
+    const std::string lname = StringUtil::Lower(fn.function.name);
+    auto get_const_str = [&](const Expression &e, bool &is_null, std::string &val) -> bool {
+        if (client_opt != nullptr) {
+            return TryExtractConstVarcharScalar(*client_opt, e, is_null, val);
+        }
+        return expr_lower_detail::TryExtractConstVarchar(e, is_null, val);
+    };
+    auto get_const_i64 = [&](const Expression &e, bool &is_null, int64_t &val) -> bool {
+        if (client_opt != nullptr) {
+            return TryExtractConstInt64Scalar(*client_opt, e, is_null, val);
+        }
+        is_null = false;
+        if (expr_lower_detail::IsNullConstExpr(e)) {
+            is_null = true;
+            val = 0LL;
+            return true;
+        }
+        return expr_lower_detail::TryExtractConstInt64(e, val);
+    };
+
+    // 1. LENGTH / STRLEN wrapping TRIM / REPLACE / SUBSTR / LEFT / RIGHT / LOWER / UPPER
+    if ((lname == "length" || lname == "char_length" || lname == "character_length" ||
+         lname == "strlen" || lname == "octet_length") &&
+        fn.children.size() == 1u && fn.children[0] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+        fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+        if (!HasBinaryCollation(fn.children[0]->return_type)) return false;
+        const bool is_bytes = (lname == "strlen" || lname == "octet_length");
+        const BoundFunctionExpression &inner = fn.children[0]->Cast<BoundFunctionExpression>();
+        const std::string iname = StringUtil::Lower(inner.function.name);
+        out.out_dtype = TQEX_TCR_I64;
+
+        bool is_trim = false;
+        const uint32_t tflags = TrimSideFlagsFromName(iname, is_trim);
+        if (is_trim && (inner.children.size() == 1u || inner.children.size() == 2u) &&
+            inner.children[0] && inner.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+            HasBinaryCollation(inner.children[0]->return_type)) {
+            out.base_src = inner.children[0].get();
+            out.desc.trim_side_flags = tflags;
+            if (inner.children.size() == 1u) {
+                out.desc.chain_kind =
+                    is_bytes ? TQEX_STR_CHAIN_STRLEN_TRIM_WS : TQEX_STR_CHAIN_LENGTH_TRIM_WS;
+                return true;
+            }
+            if (inner.children[1] &&
+                inner.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
+                HasBinaryCollation(inner.children[1]->return_type)) {
+                bool cn = false;
+                if (get_const_str(*inner.children[1], cn, out.arg0_store)) {
+                    out.const_null_result = cn;
+                    out.desc.chain_kind = is_bytes ? TQEX_STR_CHAIN_STRLEN_TRIM_CHARS
+                                                   : TQEX_STR_CHAIN_LENGTH_TRIM_CHARS;
+                    out.SyncPtrs();
+                    return true;
+                }
+            }
+            return false;
+        }
+        if (iname == "replace" && inner.children.size() == 3u && inner.children[0] &&
+            inner.children[1] && inner.children[2] &&
+            inner.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+            inner.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
+            inner.children[2]->return_type.id() == LogicalTypeId::VARCHAR &&
+            HasBinaryCollation(inner.children[0]->return_type)) {
+            bool fn_null = false, tn_null = false;
+            if (get_const_str(*inner.children[1], fn_null, out.arg0_store) &&
+                get_const_str(*inner.children[2], tn_null, out.arg1_store)) {
+                out.base_src = inner.children[0].get();
+                out.const_null_result = fn_null || tn_null;
+                out.desc.chain_kind =
+                    is_bytes ? TQEX_STR_CHAIN_STRLEN_REPLACE : TQEX_STR_CHAIN_LENGTH_REPLACE;
+                out.SyncPtrs();
+                return true;
+            }
+            return false;
+        }
+        if ((iname == "substring" || iname == "substr") &&
+            (inner.children.size() == 2u || inner.children.size() == 3u) &&
+            inner.children[0] && inner.children[1] &&
+            inner.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+            HasBinaryCollation(inner.children[0]->return_type)) {
+            bool sn = false, ln = false;
+            int64_t sp = 1LL, sl = -1LL;
+            const bool ok_s = get_const_i64(*inner.children[1], sn, sp);
+            const bool ok_l = (inner.children.size() == 2u) ||
+                              (inner.children[2] && get_const_i64(*inner.children[2], ln, sl));
+            if (ok_s && ok_l) {
+                out.base_src = inner.children[0].get();
+                out.const_null_result = sn || ln;
+                out.desc.chain_kind =
+                    is_bytes ? TQEX_STR_CHAIN_STRLEN_SUBSTR : TQEX_STR_CHAIN_LENGTH_SUBSTR;
+                out.desc.slice_mode = 0u;
+                out.desc.start_pos = sp;
+                out.desc.slice_len = (inner.children.size() == 2u) ? -1LL : (sl < 0LL ? 0LL : sl);
+                return true;
+            }
+            return false;
+        }
+        if ((iname == "left" || iname == "right") && inner.children.size() == 2u &&
+            inner.children[0] && inner.children[1] &&
+            inner.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+            HasBinaryCollation(inner.children[0]->return_type)) {
+            bool nn = false;
+            int64_t nv = 0LL;
+            if (get_const_i64(*inner.children[1], nn, nv)) {
+                out.base_src = inner.children[0].get();
+                out.const_null_result = nn;
+                out.desc.chain_kind =
+                    is_bytes ? TQEX_STR_CHAIN_STRLEN_SUBSTR : TQEX_STR_CHAIN_LENGTH_SUBSTR;
+                out.desc.slice_mode = (iname == "left") ? 1u : 2u;
+                out.desc.slice_len = nv;
+                return true;
+            }
+            return false;
+        }
+        if ((iname == "lower" || iname == "lcase" || iname == "upper" || iname == "ucase") &&
+            inner.children.size() == 1u && inner.children[0] &&
+            inner.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+            HasBinaryCollation(inner.children[0]->return_type)) {
+            const bool up = (iname == "upper" || iname == "ucase");
+            out.base_src = inner.children[0].get();
+            out.desc.chain_kind =
+                is_bytes ? (up ? TQEX_STR_CHAIN_STRLEN_UPPER : TQEX_STR_CHAIN_STRLEN_LOWER)
+                         : (up ? TQEX_STR_CHAIN_LENGTH_UPPER : TQEX_STR_CHAIN_LENGTH_LOWER);
+            return true;
+        }
+        return false;
+    }
+
+    // 2. LOWER(s) [NOT] LIKE pat / UPPER(s) [NOT] LIKE pat (incl. like_escape with no active esc)
+    if ((lname == "~~" || lname == "!~~" || lname == "like_escape" ||
+         lname == "not_like_escape") &&
+        ((fn.children.size() == 2u && (lname == "~~" || lname == "!~~")) ||
+         (fn.children.size() == 3u && (lname == "like_escape" || lname == "not_like_escape"))) &&
+        fn.children[0] && fn.children[1] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+        fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+        HasBinaryCollation(fn.children[0]->return_type)) {
+        const BoundFunctionExpression &inner = fn.children[0]->Cast<BoundFunctionExpression>();
+        const std::string iname = StringUtil::Lower(inner.function.name);
+        if ((iname == "lower" || iname == "lcase" || iname == "upper" || iname == "ucase") &&
+            inner.children.size() == 1u && inner.children[0] &&
+            inner.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+            HasBinaryCollation(inner.children[0]->return_type)) {
+            bool pat_null = false;
+            if (!get_const_str(*fn.children[1], pat_null, out.arg0_store)) return false;
+            bool esc_null = false;
+            if (fn.children.size() == 3u) {
+                std::string esc_str;
+                if (!fn.children[2] || !get_const_str(*fn.children[2], esc_null, esc_str)) {
+                    return false;
+                }
+                if (!esc_null && !esc_str.empty() &&
+                    !(esc_str.size() == 1u && out.arg0_store.find(esc_str[0]) == std::string::npos)) {
+                    return false;
+                }
+            }
+            const bool up = (iname == "upper" || iname == "ucase");
+            out.base_src = inner.children[0].get();
+            out.out_dtype = TQEX_TCR_BOOL;
+            out.const_null_result = pat_null || esc_null;
+            out.desc.chain_kind = up ? TQEX_STR_CHAIN_UPPER_LIKE : TQEX_STR_CHAIN_LOWER_LIKE;
+            out.desc.negated = (lname == "!~~" || lname == "not_like_escape") ? 1u : 0u;
+            out.SyncPtrs();
+            return true;
+        }
+        return false;
+    }
+
+    if (fn.return_type.id() != LogicalTypeId::VARCHAR || !HasBinaryCollation(fn.return_type)) {
+        return false;
+    }
+
+    // 3. LOWER/UPPER(TRIM/LTRIM/RTRIM(s [, chars]))
+    if ((lname == "lower" || lname == "lcase" || lname == "upper" || lname == "ucase") &&
+        fn.children.size() == 1u && fn.children[0] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+        fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+        HasBinaryCollation(fn.children[0]->return_type)) {
+        const BoundFunctionExpression &inner = fn.children[0]->Cast<BoundFunctionExpression>();
+        bool is_trim = false;
+        const uint32_t tflags =
+            TrimSideFlagsFromName(StringUtil::Lower(inner.function.name), is_trim);
+        if (is_trim && (inner.children.size() == 1u || inner.children.size() == 2u) &&
+            inner.children[0] && inner.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+            HasBinaryCollation(inner.children[0]->return_type)) {
+            const bool up = (lname == "upper" || lname == "ucase");
+            out.base_src = inner.children[0].get();
+            out.desc.trim_side_flags = tflags;
+            if (inner.children.size() == 1u) {
+                out.desc.chain_kind =
+                    up ? TQEX_STR_CHAIN_UPPER_TRIM_WS : TQEX_STR_CHAIN_LOWER_TRIM_WS;
+                return true;
+            }
+            if (inner.children[1] &&
+                inner.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
+                HasBinaryCollation(inner.children[1]->return_type)) {
+                bool cn = false;
+                if (get_const_str(*inner.children[1], cn, out.arg0_store)) {
+                    out.const_null_result = cn;
+                    out.desc.chain_kind =
+                        up ? TQEX_STR_CHAIN_UPPER_TRIM_CHARS : TQEX_STR_CHAIN_LOWER_TRIM_CHARS;
+                    out.SyncPtrs();
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // 4. TRIM/LTRIM/RTRIM(LOWER/UPPER(s) [, chars])
+    bool outer_is_trim = false;
+    const uint32_t outer_tflags = TrimSideFlagsFromName(lname, outer_is_trim);
+    if (outer_is_trim && (fn.children.size() == 1u || fn.children.size() == 2u) &&
+        fn.children[0] && fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+        fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+        HasBinaryCollation(fn.children[0]->return_type)) {
+        const BoundFunctionExpression &inner = fn.children[0]->Cast<BoundFunctionExpression>();
+        const std::string iname = StringUtil::Lower(inner.function.name);
+        if ((iname == "lower" || iname == "lcase" || iname == "upper" || iname == "ucase") &&
+            inner.children.size() == 1u && inner.children[0] &&
+            inner.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+            HasBinaryCollation(inner.children[0]->return_type)) {
+            const bool up = (iname == "upper" || iname == "ucase");
+            out.base_src = inner.children[0].get();
+            out.desc.trim_side_flags = outer_tflags;
+            if (fn.children.size() == 1u) {
+                // Whitespace is invariant under LOWER/UPPER.
+                out.desc.chain_kind =
+                    up ? TQEX_STR_CHAIN_UPPER_TRIM_WS : TQEX_STR_CHAIN_LOWER_TRIM_WS;
+                return true;
+            }
+            if (fn.children[1] && fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
+                HasBinaryCollation(fn.children[1]->return_type)) {
+                bool cn = false;
+                if (get_const_str(*fn.children[1], cn, out.arg0_store)) {
+                    out.const_null_result = cn;
+                    out.desc.chain_kind =
+                        up ? TQEX_STR_CHAIN_TRIM_CHARS_UPPER : TQEX_STR_CHAIN_TRIM_CHARS_LOWER;
+                    out.SyncPtrs();
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // 5. LEFT(TRIM/LTRIM/RTRIM(s [, chars]), const_n)
+    if (lname == "left" && fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
+        fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+        fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+        HasBinaryCollation(fn.children[0]->return_type)) {
+        const BoundFunctionExpression &inner = fn.children[0]->Cast<BoundFunctionExpression>();
+        bool is_trim = false;
+        const uint32_t tflags =
+            TrimSideFlagsFromName(StringUtil::Lower(inner.function.name), is_trim);
+        if (is_trim && (inner.children.size() == 1u || inner.children.size() == 2u) &&
+            inner.children[0] && inner.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+            HasBinaryCollation(inner.children[0]->return_type)) {
+            bool nn = false;
+            int64_t nv = 0LL;
+            if (!get_const_i64(*fn.children[1], nn, nv)) return false;
+            out.base_src = inner.children[0].get();
+            out.desc.trim_side_flags = tflags;
+            out.desc.slice_len = nv;
+            if (inner.children.size() == 1u) {
+                out.const_null_result = nn;
+                out.desc.chain_kind = TQEX_STR_CHAIN_LEFT_TRIM_WS;
+                return true;
+            }
+            if (inner.children[1] &&
+                inner.children[1]->return_type.id() == LogicalTypeId::VARCHAR &&
+                HasBinaryCollation(inner.children[1]->return_type)) {
+                bool cn = false;
+                if (get_const_str(*inner.children[1], cn, out.arg0_store)) {
+                    out.const_null_result = nn || cn;
+                    out.desc.chain_kind = TQEX_STR_CHAIN_LEFT_TRIM_CHARS;
+                    out.SyncPtrs();
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+bool ResolveDirectStoreRefVarcharCol(const TcrDeviceTable &table, const Expression &expr,
+                                     size_t &col_idx_out) {
+    idx_t ci = 0;
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        if (!table.FindColumnByBinding(expr.Cast<BoundColumnRefExpression>().binding, ci)) {
+            return false;
+        }
+    } else if (expr.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        ci = expr.Cast<BoundReferenceExpression>().index;
+    } else {
+        return false;
+    }
+    if (ci >= table.columns.size()) return false;
+    const TcrDeviceColumn &col = table.columns[ci];
+    if (col.dtype != TQEX_TCR_VARCHAR || !col.IsStoreRef()) return false;
+    col_idx_out = static_cast<size_t>(ci);
+    return true;
+}
+
+} // namespace
+
+bool TryRunFusedChainDescOnGpu(TcrExecRuntimeState &state, const TcrDeviceColumn &src_col,
+                               const TqexFusedStringChainDesc &desc, const LogicalType &out_ltype,
+                               TqexTcrDType out_dtype, const char *variant_tag,
+                               TcrDeviceColumn &out_col) {
+    TqexStringFusedChainV1Fn chain_fn = GetStringFusedChainV1Fn();
+    if (chain_fn == nullptr) return false;
+    if (src_col.row_count == 0ULL) {
+        out_col = AllocateDeviceColumn(out_ltype, out_dtype, 0ULL, 0ULL, true, state.device_id);
+        return true;
+    }
+    const TqexTcrColumnView sv = src_col.MakeView();
+    ScopedRawTcrViewGuard raw_guard(state.device_id);
+    const int32_t rc = chain_fn(&sv, &desc, &raw_guard.view, state.device_id);
+    if (rc == TQEX_STRING_ERR_UNSUPPORTED_OP) return false;
+    if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL) {
+        throw TcrFlatVarcharOverflowException(
+            "NATIVE_PLAN_UNAVAILABLE: tqex_string_fused_chain_v1: materialized flat VARCHAR output exceeds 32-bit offset limit");
+    }
+    if (rc != TQEX_STRING_OK) {
+        MapStringEngineStatusToDuckDBException(rc, "tqex_string_fused_chain_v1");
+    }
+    TcrDeviceColumn res = AdoptRawViewToOwnedColumnOnGpu(
+        raw_guard, (out_dtype == TQEX_TCR_I64) ? LogicalType::BIGINT : out_ltype, out_dtype,
+        state.device_id);
+    if (res.logical_type != out_ltype) {
+        res = CastColumnOnGpu(state, res, out_ltype);
+    }
+    state.RecordVariant(variant_tag != nullptr ? variant_tag : "str.fused_chain",
+                        "string_fused_chain");
+    state.RecordKernelLaunch(1ULL);
+    out_col = std::move(res);
+    return true;
+}
+
+bool TryRunGeneralRegexpReplaceSliceOnGpu(TcrExecRuntimeState &state,
+                                          const TcrDeviceColumn &src_col,
+                                          const std::string &pat, const std::string &rew,
+                                          const std::string &opts, uint64_t row_offset,
+                                          uint64_t row_count, const LogicalType &out_ltype,
+                                          TcrDeviceColumn &out_col) {
+    TqexStringRegexpReplaceV1Fn rx_fn = GetStringRegexpReplaceV1Fn();
+    if (rx_fn == nullptr) return false;
+    if (src_col.row_count == 0ULL) {
+        out_col = AllocateDeviceColumn(out_ltype, TQEX_TCR_VARCHAR, 0ULL, 0ULL, true,
+                                       state.device_id);
+        return true;
+    }
+    const TqexTcrColumnView sv = src_col.MakeView();
+    ScopedRawTcrViewGuard raw_guard(state.device_id);
+    const int32_t rc = rx_fn(&sv, pat.empty() ? nullptr : pat.data(),
+                             static_cast<uint32_t>(pat.size()), rew.empty() ? nullptr : rew.data(),
+                             static_cast<uint32_t>(rew.size()), opts.empty() ? nullptr : opts.data(),
+                             static_cast<uint32_t>(opts.size()), row_offset, row_count,
+                             &raw_guard.view, state.device_id);
+    if (rc == TQEX_STRING_ERR_UNSUPPORTED_OP) return false;
+    if (rc == TQEX_STRING_ERR_BUFFER_TOO_SMALL) {
+        throw TcrFlatVarcharOverflowException(
+            "NATIVE_PLAN_UNAVAILABLE: tqex_string_regexp_replace_v1: materialized flat VARCHAR output exceeds 32-bit offset limit");
+    }
+    if (rc != TQEX_STRING_OK) {
+        MapStringEngineStatusToDuckDBException(rc, "tqex_string_regexp_replace_v1");
+    }
+    out_col = AdoptRawViewToOwnedColumnOnGpu(raw_guard, out_ltype, TQEX_TCR_VARCHAR,
+                                             state.device_id);
+    state.RecordVariant("str.regexp_replace", "string_regexp_replace");
+    state.RecordKernelLaunch(1ULL);
+    return true;
+}
+
+bool TryEvalGeneralRegexpReplaceOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
+                                      const BoundFunctionExpression &fn, ExprLoweringSite site,
+                                      TcrDeviceColumn &out_col) {
+    if (!StringUtil::CIEquals(fn.function.name, "regexp_replace") ||
+        (fn.children.size() != 3u && fn.children.size() != 4u) ||
+        fn.return_type.id() != LogicalTypeId::VARCHAR) {
+        return false;
+    }
+    CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
+    for (size_t i = 0u; i < fn.children.size(); ++i) {
+        if (!fn.children[i] || fn.children[i]->return_type.id() != LogicalTypeId::VARCHAR) {
+            return false;
+        }
+        CheckNonBinaryCollationInTypeOrThrow(fn.children[i]->return_type);
+    }
+    if (GetStringRegexpReplaceV1Fn() == nullptr) return false;
+
+    std::string pat, rew, opts;
+    bool p_null = false, r_null = false, o_null = false;
+    if (!TryExtractConstVarcharScalar(state.exec_ctx.client, *fn.children[1], p_null, pat) ||
+        !TryExtractConstVarcharScalar(state.exec_ctx.client, *fn.children[2], r_null, rew)) {
+        return false;
+    }
+    if (fn.children.size() == 4u &&
+        !TryExtractConstVarcharScalar(state.exec_ctx.client, *fn.children[3], o_null, opts)) {
+        return false;
+    }
+    if (p_null || r_null || o_null) {
+        out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+        state.RecordVariant("str.regexp_replace", "string_regexp_replace");
+        state.RecordKernelLaunch(1ULL);
+        return true;
+    }
+    std::string fail_reason;
+    if (!ValidateGeneralRegexpReplace(pat, rew, opts, fail_reason)) return false;
+
+    TcrDeviceColumn src = EvaluateExprOnGpu(state, input, *fn.children[0], site);
+    return TryRunGeneralRegexpReplaceSliceOnGpu(state, src, pat, rew, opts, 0ULL, 0ULL,
+                                                fn.return_type, out_col);
+}
+
+bool TryEvalFusedStringChainOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
+                                  const BoundFunctionExpression &fn, ExprLoweringSite site,
+                                  TcrDeviceColumn &out_col) {
+    if (!state.forced_variant.empty() || GetStringFusedChainV1Fn() == nullptr) return false;
+    MatchedFusedChainSpec spec;
+    if (!MatchFusedStringChain(&state.exec_ctx.client, fn, spec) || spec.base_src == nullptr) {
+        return false;
+    }
+    if (spec.const_null_result) {
+        out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+        state.RecordVariant("str.fused_chain", "string_fused_chain");
+        state.RecordKernelLaunch(1ULL);
+        return true;
+    }
+    TcrDeviceColumn src = EvaluateExprOnGpu(state, input, *spec.base_src, site);
+    return TryRunFusedChainDescOnGpu(state, src, spec.desc, fn.return_type, spec.out_dtype,
+                                     "str.fused_chain", out_col);
+}
+
+bool IsZeroIntermediateFusedVarcharExpr(const Expression &expr) {
+    if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) return false;
+    MatchedFusedChainSpec spec;
+    if (!MatchFusedStringChain(nullptr, expr.Cast<BoundFunctionExpression>(), spec)) return false;
+    return spec.out_dtype != TQEX_TCR_VARCHAR ||
+           spec.desc.chain_kind == TQEX_STR_CHAIN_LEFT_TRIM_WS ||
+           spec.desc.chain_kind == TQEX_STR_CHAIN_LEFT_TRIM_CHARS;
+}
+
+bool CanEvalFusedStringChainOnStoreRef(const TcrDeviceTable &base_table,
+                                       const BoundFunctionExpression &fn,
+                                       size_t &src_col_idx_out) {
+    if (GetStringFusedChainV1Fn() == nullptr) return false;
+    MatchedFusedChainSpec spec;
+    return MatchFusedStringChain(nullptr, fn, spec) && spec.base_src != nullptr &&
+           ResolveDirectStoreRefVarcharCol(base_table, *spec.base_src, src_col_idx_out);
+}
+
+bool TryEvalFusedStringChainSliceOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &base_table,
+                                       const BoundFunctionExpression &fn, uint64_t row_offset,
+                                       uint64_t row_count, TcrDeviceColumn &out_col) {
+    if (GetStringFusedChainV1Fn() == nullptr) return false;
+    MatchedFusedChainSpec spec;
+    size_t src_col_idx = 0u;
+    if (!MatchFusedStringChain(&state.exec_ctx.client, fn, spec) || spec.base_src == nullptr ||
+        !ResolveDirectStoreRefVarcharCol(base_table, *spec.base_src, src_col_idx)) {
+        return false;
+    }
+    if (spec.const_null_result) {
+        out_col = MakeAllNullColumnOnGpu(fn.return_type, row_count, state.device_id);
+        return true;
+    }
+    spec.desc.slice_row_offset = row_offset;
+    spec.desc.slice_row_count = row_count;
+    return TryRunFusedChainDescOnGpu(state, base_table.columns[src_col_idx], spec.desc,
+                                     fn.return_type, spec.out_dtype, "str.slice_stream", out_col);
 }
 
 } // namespace tqex

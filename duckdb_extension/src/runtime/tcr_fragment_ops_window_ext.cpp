@@ -15,6 +15,8 @@
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/decimal.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -267,6 +269,39 @@ void CollectExprBindingsWin(const Expression &expr, std::unordered_set<uint64_t>
     ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
         CollectExprBindingsWin(child, out_binds, out_refs);
     });
+}
+
+bool QualifyPredicateFullySatisfiedByTopK(const Expression &expr, int64_t qualify_k,
+                                          bool strict_lt) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COMPARISON) {
+        const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
+        if (cmp.type == ExpressionType::COMPARE_EQUAL) {
+            return (qualify_k == 1LL && !strict_lt);
+        }
+        return true;
+    }
+    if (cls == ExpressionClass::BOUND_BETWEEN) {
+        const BoundBetweenExpression &bet = expr.Cast<BoundBetweenExpression>();
+        if (!bet.lower) {
+            return false;
+        }
+        const Expression *lo_expr = bet.lower.get();
+        while (lo_expr && lo_expr->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+            const BoundCastExpression &cast = lo_expr->Cast<BoundCastExpression>();
+            if (cast.try_cast || !cast.child || !lo_expr->return_type.IsIntegral() ||
+                !cast.child->return_type.IsIntegral()) {
+                return false;
+            }
+            lo_expr = cast.child.get();
+        }
+        int64_t lo_val = 0LL;
+        if (!lo_expr || !TryExtractConstInt64Win(*lo_expr, lo_val)) {
+            return false;
+        }
+        return (bet.lower_inclusive && lo_val <= 1LL) || (!bet.lower_inclusive && lo_val <= 0LL);
+    }
+    return false;
 }
 
 bool TryDetectVacuousQualifyTopK(const TcrExecNode &filter_node, const TcrExecNode &win_node,
@@ -841,8 +876,14 @@ TcrDeviceTable ExecuteWindowExtNode(TcrExecRuntimeState &state, const TcrExecNod
             frame_kind == TQEX_WIN_FRAME_ROWS_BOUNDED || has_bounded ||
             func_kind == TQEX_WIN_FIRST_VALUE || func_kind == TQEX_WIN_LAST_VALUE ||
             func_kind == TQEX_WIN_AVG_TIME_TZ || func_kind == TQEX_WIN_AVG_INTERVAL;
+        const bool is_unordered_full_part_agg =
+            has_frame_batch && spec.num_order_keys == 0u &&
+            frame_kind == TQEX_WIN_FRAME_FULL_PARTITION &&
+            (func_kind == TQEX_WIN_COUNT_STAR || func_kind == TQEX_WIN_COUNT ||
+             func_kind == TQEX_WIN_SUM_I128 || func_kind == TQEX_WIN_SUM_F64 ||
+             func_kind == TQEX_WIN_AVG || func_kind == TQEX_WIN_MIN || func_kind == TQEX_WIN_MAX);
         const bool use_bounded_kernel =
-            has_bounded_api && (needs_extended_kernel ||
+            has_bounded_api && (needs_extended_kernel || is_unordered_full_part_agg ||
                 ((func_kind == TQEX_WIN_MIN || func_kind == TQEX_WIN_MAX ||
                   func_kind == TQEX_WIN_COUNT) && val_dtype == TQEX_TCR_VARCHAR));
 
@@ -934,11 +975,16 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
         return false;
     }
 
+    const bool pred_fully_satisfied =
+        filter_node.expressions[qualify_fidx] &&
+        QualifyPredicateFullySatisfiedByTopK(*filter_node.expressions[qualify_fidx], qualify_k,
+                                             qualify_strict_lt);
+
     std::unordered_set<uint64_t> residual_binds;
     std::unordered_set<idx_t> residual_refs;
     bool has_residual_preds = false;
     for (size_t fi = 0u; fi < filter_node.expressions.size(); ++fi) {
-        if (fi == static_cast<size_t>(qualify_fidx)) {
+        if (pred_fully_satisfied && fi == static_cast<size_t>(qualify_fidx)) {
             continue;
         }
         if (filter_node.expressions[fi]) {
@@ -986,10 +1032,11 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
         need_rank_col = need_rank_col || win_col_needed[w] != 0u;
     }
 
-    // Execute the window's input child on GPU.
+    // Execute the window's input child on GPU WITHOUT eagerly compacting wide payload columns
+    // when a lazy filter bitmask is active: prune QUALIFY over key columns only, then late-gather
+    // surviving payload columns directly from `base_in`.
     TcrDeviceTable base_in = ExecuteTcrExecNode(state, *win_node.children[0]);
     EnsureHostTableUploadedToGpu(state, base_in);
-    EnsureCompactedOnGpu(base_in, state.device_id);
 
     if (base_in.columns.size() != base_col_count) {
         return false;
@@ -1002,46 +1049,136 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
         return true;
     }
 
+    TcrDeviceBuffer d_active_ids_owned;
+    const uint32_t *d_active_ids_ptr = nullptr;
+    uint64_t active_rows = base_in.row_count;
+    bool used_lazy_mask = false;
+    TcrDeviceTable key_source_storage;
+    const TcrDeviceTable *key_source = &base_in;
+
+    if (base_in.has_filter_bitmask) {
+        if (base_in.has_filter_surviving_count && base_in.filter_surviving_count == 0ULL) {
+            state.RecordVariant("window.tcr_native_gpu", "tcr_window");
+            out_table = MakeEmptyWindowSchemaTable(filter_node.output_types,
+                                                   filter_node.output_bindings, state.device_id);
+            return true;
+        }
+        const bool reuse_cached_ids =
+            base_in.device_id == state.device_id && base_in.has_filter_surviving_count &&
+            !base_in.filter_surviving_row_ids.Empty() &&
+            base_in.filter_surviving_count <= base_in.row_count &&
+            base_in.filter_surviving_count * sizeof(uint32_t) <=
+                base_in.filter_surviving_row_ids.SizeBytes();
+        if (reuse_cached_ids) {
+            d_active_ids_ptr = base_in.filter_surviving_row_ids.As<uint32_t>();
+            active_rows = base_in.filter_surviving_count;
+        } else {
+            const uint64_t cap =
+                (base_in.has_filter_surviving_count &&
+                 base_in.filter_surviving_count <= base_in.row_count)
+                    ? base_in.filter_surviving_count
+                    : base_in.row_count;
+            d_active_ids_owned.Allocate(std::max<uint64_t>(1ULL, cap) * sizeof(uint32_t),
+                                        state.device_id);
+            const TcrPrimitivesApiTable &papi = GetTcrPrimitivesApi();
+            CheckTcrStatus(
+                papi.select_nonzero(nullptr, base_in.filter_bitmask.As<uint64_t>(),
+                                    base_in.row_count, d_active_ids_owned.As<uint32_t>(),
+                                    &active_rows, state.device_id),
+                "TryExecuteQualifyTopKFilter:lazy_mask_select_nonzero");
+            state.RecordKernelLaunch(1ULL);
+            d_active_ids_ptr = d_active_ids_owned.As<uint32_t>();
+        }
+        if (active_rows == 0ULL) {
+            state.RecordVariant("window.tcr_native_gpu", "tcr_window");
+            out_table = MakeEmptyWindowSchemaTable(filter_node.output_types,
+                                                   filter_node.output_bindings, state.device_id);
+            return true;
+        }
+        if (active_rows < base_in.row_count) {
+            std::unordered_set<uint64_t> key_binds;
+            std::unordered_set<idx_t> key_refs;
+            for (size_t p = 0u; p < wexpr.partitions.size(); ++p) {
+                if (wexpr.partitions[p]) {
+                    CollectExprBindingsWin(*wexpr.partitions[p], key_binds, key_refs);
+                }
+            }
+            for (size_t o = 0u; o < wexpr.orders.size(); ++o) {
+                if (wexpr.orders[o].expression) {
+                    CollectExprBindingsWin(*wexpr.orders[o].expression, key_binds, key_refs);
+                }
+            }
+            key_source_storage.row_count = active_rows;
+            key_source_storage.device_id = state.device_id;
+            key_source_storage.bindings = base_in.bindings;
+            key_source_storage.columns.resize(base_in.columns.size());
+            for (size_t c = 0u; c < base_in.columns.size(); ++c) {
+                const bool needed =
+                    key_refs.find(static_cast<idx_t>(c)) != key_refs.end() ||
+                    (c < base_in.bindings.size() &&
+                     key_binds.find(PackWindowBindingKey(base_in.bindings[c])) != key_binds.end());
+                if (needed) {
+                    key_source_storage.columns[c] = GatherTcrColumn(
+                        base_in.columns[c], reinterpret_cast<const int32_t *>(d_active_ids_ptr),
+                        active_rows, false, state.device_id);
+                    state.RecordKernelLaunch(1ULL);
+                }
+            }
+            key_source = &key_source_storage;
+            used_lazy_mask = true;
+        } else {
+            base_in.has_filter_bitmask = false;
+            base_in.filter_bitmask.Reset();
+        }
+    }
+
     // Build key-only work table (zero wide payload materialization before Top-K pruning).
     TcrDeviceTable work;
-    work.row_count = base_in.row_count;
+    work.row_count = active_rows;
     work.device_id = state.device_id;
     TqexTcrWindowSpec spec;
     std::memset(&spec, 0, sizeof(spec));
     spec.func_kind = static_cast<int32_t>(qualify_fn);
     spec.frame_kind = static_cast<int32_t>(fkind);
-    PopulateWindowKeyColumns(state, base_in, wexpr, work, spec);
+    PopulateWindowKeyColumns(state, *key_source, wexpr, work, spec);
     if (work.columns.empty()) {
         work.columns.push_back(MakeConstantColumnOnGpu(
-            Value::TINYINT(0), LogicalType::TINYINT, base_in.row_count, state.device_id));
+            Value::TINYINT(0), LogicalType::TINYINT, active_rows, state.device_id));
     }
     EnsureWindowWorkTableReady(work, state.device_id, /*require_all_flat=*/false);
 
     std::vector<TqexTcrColumnView> work_views;
     const TqexTcrTableDesc work_desc = work.BuildTableDesc(work_views);
 
-    TcrDeviceBuffer d_out_row_ids(base_in.row_count * sizeof(uint32_t), state.device_id);
+    TcrDeviceBuffer d_out_row_ids(active_rows * sizeof(uint32_t), state.device_id);
     uint64_t surviving = 0ULL;
+
+    // When max_rank_incl == 1 (e.g., = 1 / <= 1 / < 2), every survivor has exact rank 1:
+    // skip allocating an N-row rank column and materialize a tiny `surviving`-row constant after.
+    const bool const_rank_one =
+        need_rank_col && ((qualify_k == 1LL && !qualify_strict_lt) ||
+                          (qualify_k == 2LL && qualify_strict_lt));
+    const bool kernel_emit_rank = need_rank_col && !const_rank_one;
 
     TcrDeviceColumn rank_col;
     TqexTcrColumnView rank_view;
     std::memset(&rank_view, 0, sizeof(rank_view));
     TqexTcrDType rank_dt = TQEX_TCR_I64;
-    if (need_rank_col) {
+    if (kernel_emit_rank) {
         TqexTcrDType mapped = TQEX_TCR_I64;
         if (TryMapLogicalTypeToBridgeDType(wexpr.return_type, mapped) &&
             (mapped == TQEX_TCR_I64 || mapped == TQEX_TCR_U64 || mapped == TQEX_TCR_I32 ||
              mapped == TQEX_TCR_U32)) {
             rank_dt = mapped;
         }
-        rank_col = AllocateDeviceColumn(wexpr.return_type, rank_dt, base_in.row_count, 0ULL, false,
+        rank_col = AllocateDeviceColumn(wexpr.return_type, rank_dt, active_rows, 0ULL, false,
                                         state.device_id);
         rank_view = rank_col.MakeMutableView();
     }
 
     DispatchTcrWindowQualifyTopK(work_desc, spec, qualify_k, qualify_strict_lt ? 1u : 0u,
                                  d_out_row_ids.As<uint32_t>(), &surviving,
-                                 need_rank_col ? &rank_view : nullptr, state.device_id);
+                                 kernel_emit_rank ? &rank_view : nullptr, state.device_id);
     state.RecordVariant("window.tcr_native_gpu", "tcr_window");
     state.RecordKernelLaunch(1ULL);
 
@@ -1051,7 +1188,27 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
         return true;
     }
 
-    if (need_rank_col) {
+    // Map local surviving row IDs [0..active_rows-1] back to original `base_in` row IDs.
+    if (used_lazy_mask) {
+        TcrDeviceColumn active_col;
+        active_col.logical_type = LogicalType::UINTEGER;
+        active_col.dtype = TQEX_TCR_U32;
+        active_col.row_count = active_rows;
+        active_col.has_nulls = false;
+        active_col.device_id = state.device_id;
+        active_col.data =
+            d_active_ids_owned.Empty() ? base_in.filter_surviving_row_ids.Share()
+                                       : d_active_ids_owned.Share();
+        TcrDeviceColumn mapped_ids = GatherTcrColumn(
+            active_col, d_out_row_ids.As<int32_t>(), surviving, false, state.device_id);
+        state.RecordKernelLaunch(1ULL);
+        d_out_row_ids = std::move(mapped_ids.data);
+    }
+
+    if (const_rank_one) {
+        rank_col =
+            MakeConstantColumnOnGpu(Value::BIGINT(1), wexpr.return_type, surviving, state.device_id);
+    } else if (kernel_emit_rank) {
         rank_col.row_count = surviving;
         rank_col.has_nulls = false;
         TqexTcrDType expected_dt = rank_col.dtype;
@@ -1123,9 +1280,11 @@ bool TryExecuteQualifyTopKFilter(TcrExecRuntimeState &state, const TcrExecNode &
 
     vector<unique_ptr<Expression>> residual_exprs;
     for (size_t fi = 0u; fi < filter_node.expressions.size(); ++fi) {
-        if (fi != static_cast<size_t>(qualify_fidx) && filter_node.expressions[fi]) {
-            residual_exprs.push_back(filter_node.expressions[fi]->Copy());
+        if ((pred_fully_satisfied && fi == static_cast<size_t>(qualify_fidx)) ||
+            !filter_node.expressions[fi]) {
+            continue;
         }
+        residual_exprs.push_back(filter_node.expressions[fi]->Copy());
     }
 
     TcrDeviceColumn pred =

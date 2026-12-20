@@ -7,6 +7,7 @@
 #include "expr_engine/expr_vm_device_eval.hpp"
 #include "kernels/hash_join/join_key_codec.hpp"
 #include "runtime/duckdb_semantics.hpp"
+#include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/tcr_prim_compat.hpp"
 #include "src/tqex_gpu_column_store_internal.hpp"
@@ -40,6 +41,8 @@ constexpr uint64_t kJ1OpenAddrMaxRows = 1024ULL;
 constexpr uint32_t kMaxChainStages = TQEX_HASH_JOIN_MAX_CHAIN_DEPTH; // 8
 constexpr uint32_t kMaxTablesInChain = kMaxChainStages + 1u;
 constexpr uint32_t kMaxJ3PartBits = 10u;
+constexpr uint32_t kZeroMatSmemCacheBytesJ1 = 4096u;
+constexpr uint32_t kZeroMatSmemCacheBytesJ2 = 8192u;
 
 // ---------------------------------------------------------------------------
 // 1. Utility, Memory, Stream, & Portable Atomic Primitives
@@ -76,21 +79,18 @@ struct JoinDeviceLimits {
 inline const JoinDeviceLimits &JoinLimitsForDevice(int32_t device) {
     static thread_local JoinDeviceLimits limits;
     if (limits.device == device) return limits;
-    auto read = [device](hipDeviceAttribute_t attr) -> uint32_t {
-        int value = 0;
-        return !HipFail(hipDeviceGetAttribute(&value, attr, device)) && value > 0
-                   ? static_cast<uint32_t>(value) : 0u;
-    };
-    limits.l2_bytes = read(hipDeviceAttributeL2CacheSize);
-#if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-    limits.processors = read(hipDeviceAttributeMultiprocessorCount);
-    limits.block_threads = read(hipDeviceAttributeMaxThreadsPerBlock);
-    limits.shared_per_block = read(hipDeviceAttributeMaxSharedMemoryPerBlock);
-#else
-    limits.processors = read(cudaDevAttrMultiProcessorCount);
-    limits.block_threads = read(cudaDevAttrMaxThreadsPerBlock);
-    limits.shared_per_block = read(cudaDevAttrMaxSharedMemoryPerBlock);
-#endif
+    const auto &prof = tqex_hw::GetGpuDeviceProfile(device);
+    limits.l2_bytes = static_cast<uint32_t>(
+        std::min<uint64_t>(prof.l2_cache_bytes, std::numeric_limits<uint32_t>::max()));
+    limits.processors = prof.multiprocessor_count;
+    limits.shared_per_block = prof.max_shared_mem_per_block;
+    int max_threads = 0;
+    if (!HipFail(hipDeviceGetAttribute(&max_threads, hipDeviceAttributeMaxThreadsPerBlock, device)) &&
+        max_threads > 0) {
+        limits.block_threads = static_cast<uint32_t>(max_threads);
+    } else {
+        limits.block_threads = 1024u;
+    }
     limits.device = device;
     return limits;
 }
