@@ -2,6 +2,7 @@
 // Native compressed fixed-width column upload & 2-tier GPU execution engine
 // (Constant, RLE, 4-mode BitPacking, Uncompressed + per-segment validity bitmasks).
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero spin-waits, zero LibTorch).
+#include "runtime/gpu_device_profile.hpp"
 #include "tqex_fast_pool.hpp"
 #include "tqex_gpu_column_store_internal.hpp"
 #include <algorithm>
@@ -426,23 +427,12 @@ static bool EnsureDevice0() {
 }
 
 static uint32_t GetGpuCuCountFixedComp() {
-    static const uint32_t kCached = []() -> uint32_t {
-        int dev = 0, cus = 0;
-        (void)hipGetDevice(&dev);
-#if defined(TQEX_GPU_BACKEND_ROCM) || defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
-        if (hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
-            cus > 0) {
-            return static_cast<uint32_t>(cus);
-        }
-#else
-        if (hipDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev) == hipSuccess &&
-            cus > 0) {
-            return static_cast<uint32_t>(cus);
-        }
-#endif
-        return 64u;
-    }();
-    return kCached;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0) {
+        (void)hipGetLastError();
+        dev = 0;
+    }
+    return tqex_hw::GetGpuDeviceProfile(dev).multiprocessor_count;
 }
 
 static size_t GetDeviceL2BytesFixedComp() {
@@ -7286,9 +7276,6 @@ struct FixedCompMruFlatEntry {
 };
 
 struct FixedCompMruFlatCache {
-    static constexpr size_t kSmallGpuCapBytes = 392ULL << 20;  // 392 MiB on <= 32 GiB GPUs (fits 100M int32 cols)
-    static constexpr size_t kLargeGpuCapBytes = 2048ULL << 20; // 2.0 GiB on >= 40 GiB GPUs
-
     std::mutex mu;
     std::list<FixedCompMruFlatEntry> lru;
     size_t cached_bytes = 0u;
@@ -7298,16 +7285,19 @@ struct FixedCompMruFlatCache {
         return *inst;
     }
 
-    static size_t CapacityBytes() {
-        static const size_t cap = []() -> size_t {
-            size_t free_b = 0u, total_b = 0u;
-            if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b >= (40ULL << 30)) {
-                return kLargeGpuCapBytes;
-            }
+    static size_t CapacityBytes(int device_id, size_t held_bytes, size_t *free_out = nullptr,
+                                size_t *reserve_out = nullptr) {
+        const auto &profile = tqex_hw::GetGpuDeviceProfile(device_id);
+        size_t free_b = 0u, total_b = 0u;
+        if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
             (void)hipGetLastError();
-            return kSmallGpuCapBytes;
-        }();
-        return cap;
+            free_b = static_cast<size_t>(profile.total_vram_bytes / 2ULL);
+        }
+        if (free_out) *free_out = free_b;
+        if (reserve_out) *reserve_out = static_cast<size_t>(profile.ScratchReserveBytes());
+        const uint64_t eff_free =
+            static_cast<uint64_t>(free_b) + static_cast<uint64_t>(held_bytes);
+        return static_cast<size_t>(profile.FixedCompMruCapBytes(eff_free));
     }
 
     std::shared_ptr<GpuFixedCol> Lookup(const std::shared_ptr<GpuFixedCompCol> &owner_sp) {
@@ -7340,7 +7330,14 @@ struct FixedCompMruFlatCache {
                                 size_t &stolen_cap_out) {
         stolen_data_out = nullptr;
         stolen_cap_out = 0u;
-        const size_t cap = CapacityBytes();
+        size_t cur_cached = 0u;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            cur_cached = cached_bytes;
+        }
+        size_t free_b = 0u;
+        size_t reserve_b = 0u;
+        const size_t cap = CapacityBytes(0, cur_cached, &free_b, &reserve_b);
         const size_t incoming_bytes = data_bytes + valid_bytes;
         const size_t max_steal_cap = std::max<size_t>(cap, data_bytes * 2u);
         std::vector<std::shared_ptr<GpuFixedCol>> to_drop;
@@ -7382,17 +7379,25 @@ struct FixedCompMruFlatCache {
                         ++it;
                     }
                 }
-            } else if (incoming_bytes > (512ULL << 20)) {
-                // Only drop idle MRU views preemptively for >512 MiB ephemeral unpacks; smaller
-                // ephemeral unpacks reuse TcrPool slabs directly without churning warm MRU views.
-                for (auto it = lru.begin(); it != lru.end();) {
-                    if (it->flat.use_count() == 1) {
-                        cached_bytes =
-                            (it->vram_bytes <= cached_bytes) ? (cached_bytes - it->vram_bytes) : 0u;
-                        to_drop.push_back(std::move(it->flat));
-                        it = lru.erase(it);
-                    } else {
-                        ++it;
+            } else {
+                // Ephemeral unpack (> cap): only reclaim idle MRU entries when physical free VRAM
+                // is genuinely below `incoming_bytes + reserve_b`, and only for the actual deficit.
+                const uint64_t need_free =
+                    static_cast<uint64_t>(incoming_bytes) + static_cast<uint64_t>(reserve_b);
+                if (static_cast<uint64_t>(free_b) < need_free) {
+                    const uint64_t deficit = need_free - static_cast<uint64_t>(free_b);
+                    uint64_t reclaimed = 0ULL;
+                    for (auto it = lru.begin(); it != lru.end() && reclaimed < deficit;) {
+                        if (it->flat.use_count() == 1) {
+                            reclaimed += static_cast<uint64_t>(it->vram_bytes);
+                            cached_bytes = (it->vram_bytes <= cached_bytes)
+                                               ? (cached_bytes - it->vram_bytes)
+                                               : 0u;
+                            to_drop.push_back(std::move(it->flat));
+                            it = lru.erase(it);
+                        } else {
+                            ++it;
+                        }
                     }
                 }
             }
@@ -7405,9 +7410,21 @@ struct FixedCompMruFlatCache {
                                                std::shared_ptr<GpuFixedCol> flat_sp,
                                                size_t data_cap_bytes, size_t valid_bytes,
                                                bool data_from_tcr) {
-        const size_t cap = CapacityBytes();
         const size_t flat_bytes = data_cap_bytes + valid_bytes;
-        if (!owner_sp || !flat_sp || flat_bytes > cap) return flat_sp;
+        if (!owner_sp || !flat_sp) return flat_sp;
+        size_t cur_cached = 0u;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            cur_cached = cached_bytes;
+        }
+        size_t free_b = 0u;
+        size_t reserve_b = 0u;
+        size_t cap = CapacityBytes(0, cur_cached + flat_bytes, &free_b, &reserve_b);
+        const size_t tight_floor = std::min<size_t>(512ULL << 20, reserve_b / 2u);
+        if (free_b < tight_floor) {
+            cap = std::min<size_t>(cap, free_b / 2u);
+        }
+        if (flat_bytes > cap) return flat_sp;
         std::vector<std::shared_ptr<GpuFixedCol>> to_drop;
         std::shared_ptr<GpuFixedCol> result = flat_sp;
         {
@@ -7506,9 +7523,24 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const ColKey &key,
     // Keep genuinely compressed columns (>= 20% VRAM savings) compressed in Store(); materialize
     // flat views on demand via the bounded TcrPool-backed MRU flat scratch cache instead of
     // permanently attaching lazy_flat or promoting back to dense flat.
-    const bool use_mru_scratch =
+    // Never evict warm resident store columns solely to cache a derived lazy flat view: if
+    // Store().used_bytes + flat_bytes > Store().Budget(), route to MRU/ephemeral scratch.
+    bool use_mru_scratch =
         (!alias_payload && data_bytes > 0u && fc.vram_bytes * 100u < data_bytes * 80u);
     const size_t flat_bytes = alias_payload ? 0u : (data_bytes + valid_bytes);
+    if (!alias_payload && !use_mru_scratch) {
+        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+        std::lock_guard<std::mutex> lk(Store().mu);
+        const size_t limit = Store().Budget();
+        const bool fits_budget =
+            (flat_bytes <= limit / 3u && entry->vram_bytes + flat_bytes <= limit &&
+             flat_bytes <= limit && Store().used_bytes <= limit - flat_bytes);
+        const bool fits_pin =
+            (!entry->pinned || Store().PinnedBytesLocked() + flat_bytes <= Store().PinBudgetLocked());
+        if (!fits_budget || !fits_pin) {
+            use_mru_scratch = true;
+        }
+    }
 
     void *stolen_mru_data = nullptr;
     size_t stolen_mru_cap = 0u;
@@ -7518,30 +7550,6 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const ColKey &key,
         }
         FixedCompMruFlatCache::Instance().PrepareRoomAndTrySteal(
             data_bytes, valid_bytes, stolen_mru_data, stolen_mru_cap);
-    } else if (!alias_payload) {
-        // Proactively evict stale entries (protecting `entry`) when cacheable under budget/3.
-        bool need_trim = false;
-        {
-            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(Store().mu);
-            const size_t limit = Store().Budget();
-            if (flat_bytes <= limit / 3u && entry->vram_bytes + flat_bytes <= limit) {
-                need_trim = (flat_bytes > limit || Store().used_bytes > limit - flat_bytes);
-            }
-        }
-        if (need_trim) {
-            DrainAllIdleScratchPools(0);
-        }
-        std::vector<std::shared_ptr<void>> garbage;
-        {
-            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
-            std::lock_guard<std::mutex> lk(Store().mu);
-            const size_t limit = Store().Budget();
-            if (flat_bytes <= limit / 3u && entry->vram_bytes + flat_bytes <= limit) {
-                Store().EvictForLocked(flat_bytes, garbage, /*protect=*/entry.get());
-            }
-        }
-        garbage.clear();
     }
 
     void *alloc_data = nullptr;
@@ -7780,18 +7788,23 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const ColKey &key,
 
     // When a large non-null uncompressed-sized column (>= 32 MiB and >= 80% of flat size)
     // materializes a flat copy, replace the store entry with a single unified narrowed
-    // COL_FIXED_COMP + zero-copy aliased lazy_flat so both representations never coexist in VRAM.
-    size_t promote_limit = 0u;
+    // COL_FIXED_COMP + zero-copy aliased lazy_flat ONLY if doing so evicts zero warm columns.
+    bool can_promote_without_evict = false;
+    const size_t alloc_segs_est =
+        Align256(static_cast<size_t>(fc.num_segs) * sizeof(FixedCompSegDesc));
     if (!alias_payload && !fc.has_null && fc.has_minmax && fc.num_segs > 0u &&
         fc.vram_bytes >= (32ULL << 20) && fc.vram_bytes * 100u >= flat_bytes * 80u) {
+        const size_t promoted_vram = data_bytes + alloc_segs_est;
         tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
         std::lock_guard<std::mutex> lk(Store().mu);
-        promote_limit = Store().Budget();
+        const size_t limit = Store().Budget();
+        const size_t base_used =
+            (Store().used_bytes >= entry->vram_bytes) ? (Store().used_bytes - entry->vram_bytes) : 0u;
+        can_promote_without_evict =
+            (flat_bytes <= limit / 3u && promoted_vram <= limit && base_used <= limit - promoted_vram);
     }
-    if (!alias_payload && promote_limit > 0u && flat_bytes <= promote_limit / 3u &&
-        Store().Find(key) == entry) {
-        const size_t alloc_segs =
-            Align256(static_cast<size_t>(fc.num_segs) * sizeof(FixedCompSegDesc));
+    if (can_promote_without_evict && Store().Find(key) == entry) {
+        const size_t alloc_segs = alloc_segs_est;
         auto promoted_comp = std::make_shared<GpuFixedCompCol>();
         if (StoreAllocWithEvict(&promoted_comp->d_segs, alloc_segs, /*protect=*/entry.get())) {
             promoted_comp->total_rows = fc.total_rows;
@@ -7862,8 +7875,7 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const ColKey &key,
                     promoted_entry->layout = COL_FIXED_COMP;
                     promoted_entry->vram_bytes = promoted_comp->vram_bytes;
                     promoted_entry->fixed_comp = promoted_comp;
-                    TrimIdlePoolsIfStoreWouldEvict(promoted_entry->vram_bytes);
-                    Store().Insert(key, std::move(promoted_entry), 0ULL);
+                    (void)Store().TryReplaceWithoutEvict(key, entry, std::move(promoted_entry));
                     return WrapAliasedFlatPin(promoted_comp, aliased);
                 }
                 (void)hipGetLastError();

@@ -46,6 +46,13 @@ constexpr hipError_t hipSuccess = cudaSuccess;
 constexpr hipError_t hipErrorOutOfMemory = cudaErrorMemoryAllocation;
 constexpr hipError_t hipErrorNotReady = cudaErrorNotReady;
 constexpr hipDeviceAttribute_t hipDeviceAttributeL2CacheSize = cudaDevAttrL2CacheSize;
+constexpr hipDeviceAttribute_t hipDeviceAttributeMultiprocessorCount =
+    cudaDevAttrMultiProcessorCount;
+constexpr hipDeviceAttribute_t hipDeviceAttributeWarpSize = cudaDevAttrWarpSize;
+constexpr hipDeviceAttribute_t hipDeviceAttributeMaxSharedMemoryPerBlock =
+    cudaDevAttrMaxSharedMemoryPerBlock;
+constexpr hipDeviceAttribute_t hipDeviceAttributeMaxThreadsPerBlock =
+    cudaDevAttrMaxThreadsPerBlock;
 constexpr unsigned int hipStreamNonBlocking = cudaStreamNonBlocking;
 constexpr unsigned int hipEventDisableTiming = cudaEventDisableTiming;
 constexpr cudaMemcpyKind hipMemcpyHostToDevice = cudaMemcpyHostToDevice;

@@ -3,6 +3,7 @@
 // Portable NVIDIA CUDA + AMD ROCm HIP (wave32/wave64 safe, zero LibTorch).
 #pragma once
 
+#include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "tqex_gpu_column_store_c_api.h"
 #include "tqex_tl_tcr_generated.hpp"
@@ -538,15 +539,21 @@ struct GpuStoreManager {
         }
         size_t free_b = 0, total_b = 0;
         if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0) {
-            const size_t reserve = (total_b >= (16ULL << 30)) ? (7ULL << 30) : (total_b / 3u);
-            const size_t total_cap = (total_b > reserve) ? (total_b - reserve) : (total_b / 2u);
-            // Respect actual free VRAM at init time so multi-stream ScratchArenaPool and
-            // concurrent dynamic scratch borrows always retain safe headroom.
-            const size_t free_reserve = (total_b >= (16ULL << 30)) ? (6ULL << 30) : (total_b / 4u);
+            const auto &profile = tqex_hw::GetGpuDeviceProfile(0);
+            const uint64_t total_u64 = static_cast<uint64_t>(total_b);
+            const uint64_t total_gib = total_u64 >> 30;
+            const uint64_t ratio_pct =
+                70ULL + std::clamp<uint64_t>(
+                            (total_gib > 16ULL) ? ((total_gib - 16ULL) * 10ULL) / 48ULL : 0ULL,
+                            0ULL, 10ULL);
+            const size_t total_cap = static_cast<size_t>((total_u64 * ratio_pct) / 100ULL);
+            const size_t free_reserve = static_cast<size_t>(std::max<uint64_t>(
+                profile.ScratchReserveBytes(), std::min<uint64_t>(4ULL << 30, total_u64 / 16ULL)));
             const size_t free_cap =
                 (free_b > free_reserve) ? (free_b - free_reserve) : (free_b / 2u);
             budget_bytes = std::max<size_t>(256ULL << 20, std::min(total_cap, free_cap));
         } else {
+            (void)hipGetLastError();
             budget_bytes = 12ULL << 30;
         }
         return budget_bytes;
@@ -827,7 +834,7 @@ struct GpuStoreManager {
                 if (entry->pinned && PinnedBytesLocked() + flat_bytes > PinBudgetLocked()) {
                     return flat_ptr; // Preserve strict <= 80% VRAM pin cap.
                 }
-                EvictForLocked(flat_bytes, garbage, /*protect=*/entry.get());
+                // Never evict warm resident store columns solely to cache a derived lazy flat view.
                 if (flat_bytes > limit || used_bytes > limit - flat_bytes) {
                     return flat_ptr;
                 }
@@ -840,6 +847,49 @@ struct GpuStoreManager {
         }
         garbage.clear();
         return result;
+    }
+
+    // Atomically replaces an existing resident entry ONLY if doing so requires zero evictions
+    // of other warm resident columns and preserves pin-budget caps.
+    bool TryReplaceWithoutEvict(const ColKey &key, const std::shared_ptr<GpuColEntry> &expected,
+                                std::shared_ptr<GpuColEntry> replacement) {
+        if (!expected || !replacement) return false;
+        std::vector<std::shared_ptr<void>> garbage;
+        bool replaced = false;
+        {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+            std::lock_guard<std::mutex> lk(mu);
+            auto it = cols.find(key);
+            if (it != cols.end() && it->second == expected) {
+                const size_t old_bytes = expected->vram_bytes;
+                const size_t new_bytes = replacement->vram_bytes;
+                const size_t base_used =
+                    (used_bytes >= old_bytes) ? (used_bytes - old_bytes) : 0u;
+                const size_t limit = Budget();
+                const bool fits_budget = (new_bytes <= limit && base_used <= limit - new_bytes);
+                bool preserve_pin = expected->pinned;
+                if (preserve_pin) {
+                    const uint64_t cur_pin = PinnedBytesLocked();
+                    const uint64_t base_pin =
+                        (cur_pin >= old_bytes) ? (cur_pin - old_bytes) : 0ULL;
+                    const uint64_t pin_cap = static_cast<uint64_t>(PinBudgetLocked());
+                    if (new_bytes > pin_cap || base_pin > pin_cap - new_bytes) {
+                        preserve_pin = false;
+                    }
+                }
+                if (fits_budget && (!expected->pinned || preserve_pin)) {
+                    replacement->pinned = preserve_pin;
+                    replacement->last_use = ++tick;
+                    used_bytes = base_used + new_bytes;
+                    last_col_layout = static_cast<int32_t>(replacement->layout);
+                    garbage.push_back(std::move(it->second));
+                    it->second = std::move(replacement);
+                    replaced = true;
+                }
+            }
+        }
+        garbage.clear();
+        return replaced;
     }
 
     void GetStorageStats(TqexGpuStorageStats *out) {
@@ -1069,6 +1119,7 @@ struct GpuStoreManager {
 
 // Shared singleton accessors & primitives implemented in tqex_gpu_column_store.hip
 GpuStoreManager &Store();
+void DrainAllIdleScratchPools(int device_id);
 bool WarmScratchArena(int device_id = 0);
 void LaunchExclusiveScanU32(const uint32_t *d_lens, uint32_t *d_ends,
                             uint32_t *d_tmp, uint32_t n, hipStream_t stream);
@@ -1110,8 +1161,12 @@ struct SparseRgUploadFlightGuard {
 };
 
 // Allocates device memory with lock-free LRU eviction (hipFree runs strictly outside Store().mu).
+// Drains idle scratch/MRU/TCR pools BEFORE touching warm resident store columns on OOM.
 template <class T>
 inline bool StoreAllocWithEvict(T **dst, size_t bytes, const void *protect = nullptr) {
+    if (hipMalloc(dst, bytes) == hipSuccess) return true;
+    (void)hipGetLastError();
+    DrainAllIdleScratchPools(0);
     if (hipMalloc(dst, bytes) == hipSuccess) return true;
     (void)hipGetLastError();
     for (;;) {

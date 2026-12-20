@@ -157,24 +157,8 @@ void EvictStoreForBudgetOutsideLock(size_t incoming_bytes) {
     garbage.clear();
 }
 
-static std::atomic<uint64_t> &Device0TotalVramCache() {
-    static std::atomic<uint64_t> cached{0ULL};
-    return cached;
-}
-
 static uint64_t CachedDevice0TotalVramBytes() {
-    auto &cached = Device0TotalVramCache();
-    uint64_t v = cached.load(std::memory_order_relaxed);
-    if (v == 0ULL) {
-        size_t fb = 0u, tb = 0u;
-        if (hipMemGetInfo(&fb, &tb) == hipSuccess && tb > 0u) {
-            v = static_cast<uint64_t>(tb);
-            cached.store(v, std::memory_order_relaxed);
-        } else {
-            (void)hipGetLastError();
-        }
-    }
-    return v;
+    return tqex_hw::GetGpuDeviceProfile(0).total_vram_bytes;
 }
 
 static size_t ComputeCoordinatedStoreBudget() {
@@ -189,24 +173,18 @@ static size_t ComputeCoordinatedStoreBudget() {
         (void)hipGetLastError();
         return 0u;
     }
+    const auto &profile = tqex_hw::GetGpuDeviceProfile(0);
     const uint64_t total_u64 = static_cast<uint64_t>(total_b);
-    Device0TotalVramCache().store(total_u64, std::memory_order_relaxed);
-    if (total_u64 < (40ULL << 30)) {
-        // On <= 32 GiB GPUs, cap default column store at 71% of total VRAM (~17.04 GiB on 24 GiB)
-        // since TcrPool idle cache is capped at 1024 MiB and DrainAllIdleScratchPools reclaims
-        // idle FixedCompMru/LocalDict/Codec/FastPool/TcrPool slabs before any Store eviction.
-        const size_t total_cap = static_cast<size_t>((total_u64 * 71ULL) / 100ULL);
-        const size_t free_reserve =
-            (total_u64 >= (16ULL << 30)) ? (1536ULL << 20) : (total_b / 4u);
-        const size_t free_cap =
-            (free_b > free_reserve) ? (free_b - free_reserve) : (free_b / 2u);
-        return std::max<size_t>(256ULL << 20, std::min<size_t>(total_cap, free_cap));
-    }
-    // On >= 40 GiB datacenter GPUs, allow up to 80% of total VRAM with 6 GiB init reserve.
-    const size_t total_cap = static_cast<size_t>((total_u64 * 80ULL) / 100ULL);
-    const size_t free_reserve = 6ULL << 30;
-    const size_t free_cap =
-        (free_b > free_reserve) ? (free_b - free_reserve) : (free_b / 2u);
+    const uint64_t total_gib = total_u64 >> 30;
+    // Scale smoothly from 70% on compact GPUs up to 80% on large-VRAM GPUs with no hard cliff.
+    const uint64_t ratio_pct =
+        70ULL + std::clamp<uint64_t>(
+                    (total_gib > 16ULL) ? ((total_gib - 16ULL) * 10ULL) / 48ULL : 0ULL,
+                    0ULL, 10ULL);
+    const size_t total_cap = static_cast<size_t>((total_u64 * ratio_pct) / 100ULL);
+    const size_t free_reserve = static_cast<size_t>(std::max<uint64_t>(
+        profile.ScratchReserveBytes(), std::min<uint64_t>(4ULL << 30, total_u64 / 16ULL)));
+    const size_t free_cap = (free_b > free_reserve) ? (free_b - free_reserve) : (free_b / 2u);
     return std::max<size_t>(256ULL << 20, std::min<size_t>(total_cap, free_cap));
 }
 
@@ -228,8 +206,7 @@ static void EnsureCoordinatedStoreBudget() {
 
 // Proactive OS free-VRAM headroom guard strictly OUTSIDE Store().mu.
 // Called ONLY on cold column uploads and large scratch pool misses (NEVER on hot Find() hits).
-static void EnsureVramHeadroomOutsideLock(size_t incoming_bytes, uint64_t small_gpu_reserve,
-                                          uint64_t large_gpu_reserve,
+static void EnsureVramHeadroomOutsideLock(size_t incoming_bytes, uint64_t raw_reserve,
                                           const void *protect = nullptr) {
     int dev = -1;
     if (hipGetDevice(&dev) != hipSuccess || dev != 0) {
@@ -245,8 +222,6 @@ static void EnsureVramHeadroomOutsideLock(size_t incoming_bytes, uint64_t small_
         return;
     }
     const uint64_t total_u64 = static_cast<uint64_t>(total_b);
-    const uint64_t raw_reserve =
-        (total_u64 < (40ULL << 30)) ? small_gpu_reserve : large_gpu_reserve;
     const uint64_t reserve = std::min<uint64_t>(raw_reserve, total_u64 / 3ULL);
     const uint64_t inc_u64 = static_cast<uint64_t>(incoming_bytes);
     const uint64_t need =
@@ -293,57 +268,105 @@ static void EnsureVramHeadroomOutsideLock(size_t incoming_bytes, uint64_t small_
 }
 
 static void EnsureColdUploadVramHeadroom(size_t incoming_bytes) {
-    // Keep >= 1.0 GiB real OS free VRAM on <= 32 GiB GPUs (4.0 GiB on >= 40 GiB GPUs)
-    // after draining idle scratch slabs so WDDM never spills allocations to shared memory
-    // while avoiding spurious Store() evictions on desktop GPUs with compositor overhead.
-    EnsureVramHeadroomOutsideLock(incoming_bytes, 1024ULL << 20, 4096ULL << 20, nullptr);
+    const uint64_t total_u64 = CachedDevice0TotalVramBytes();
+    const uint64_t reserve =
+        (total_u64 > 0ULL)
+            ? std::clamp<uint64_t>(total_u64 / 24ULL, 512ULL << 20, 4096ULL << 20)
+            : (1024ULL << 20);
+    EnsureVramHeadroomOutsideLock(incoming_bytes, reserve, nullptr);
 }
 
-// Proactively reclaims idle fast-pool device staging buffers and unpinned MRU flat views on
-// <= 32 GiB GPUs once resident column storage crosses 14.5 GiB (or real OS free VRAM drops below
-// 2.2 GiB after 12 GiB). Early/mid cold uploads keep the full 4-slot 128 MiB / 64 MiB staging
-// ring hot for peak PCIe DMA throughput, while late cold uploads recover 256+ MiB before the
-// final resident columns push Store to steady-state peak (leaving hot queries untouched).
+// Reclaims idle fast-pool device staging buffers after cold uploads when resident store
+// approaches its budget and physical free VRAM dips near the safety reserve window.
 static void MaybeDrainIdleFastPoolAfterColdUpload() {
-    const uint64_t total_u64 = CachedDevice0TotalVramBytes();
-    if (total_u64 == 0ULL || total_u64 >= (40ULL << 30)) {
+    if (!tqex_fast_pool::HasIdleDeviceStaging()) {
         return;
     }
+    const auto &profile = tqex_hw::GetGpuDeviceProfile(0);
     size_t used_now = 0u;
+    size_t budget_now = 0u;
     {
         tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
         std::lock_guard<std::mutex> lk(Store().mu);
         used_now = Store().used_bytes;
+        budget_now = Store().Budget();
     }
-    if (used_now >= (14848ULL << 20)) {
-        tqex_fast_pool::DrainIdleDeviceStaging();
-        DrainFixedCompMruFlatCache();
+    if (budget_now == 0u || used_now < (budget_now * 70u) / 100u) {
         return;
     }
-    if (used_now >= (12ULL << 30) && tqex_fast_pool::HasIdleDeviceStaging()) {
-        size_t free_b = 0u, total_b = 0u;
-        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess &&
-            static_cast<uint64_t>(free_b) < (2240ULL << 20)) {
-            tqex_fast_pool::DrainIdleDeviceStaging();
-        } else {
-            (void)hipGetLastError();
-        }
+    size_t free_b = 0u, total_b = 0u;
+    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
+        (void)hipGetLastError();
+        return;
+    }
+    const uint64_t low_watermark =
+        std::max<uint64_t>(profile.ScratchReserveBytes() * 2ULL, 2240ULL << 20);
+    if (static_cast<uint64_t>(free_b) < low_watermark) {
+        tqex_fast_pool::DrainIdleDeviceStaging();
     }
 }
 
-static void StoreBudgetEvictForArena(size_t bytes_needed) {
-    DrainAllIdleScratchPools(0);
-    std::vector<std::shared_ptr<void>> garbage;
-    {
-        tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
-        std::lock_guard<std::mutex> lk(Store().mu);
-        if (bytes_needed == 0u) {
-            (void)Store().EvictOneOldestLocked(garbage);
-        } else {
-            Store().EvictForLocked(bytes_needed, garbage);
+static void StoreBudgetEvictForArena(size_t target_free_bytes) {
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess || dev != 0) {
+        if (hipSetDevice(0) != hipSuccess) {
+            (void)hipGetLastError();
+            return;
         }
     }
-    garbage.clear();
+    if (target_free_bytes == 0u) {
+        // Genuine hipMalloc OOM recovery: drain idle scratch pools (FixedCompMru, LocalDict,
+        // TzdbCodec, FastPool, TcrPool) FIRST; evict a warm resident store column only if idle
+        // reclamation yielded no additional free VRAM.
+        size_t free_before = 0u, total_b = 0u;
+        const bool had_before =
+            (hipMemGetInfo(&free_before, &total_b) == hipSuccess && total_b > 0u);
+        if (!had_before) {
+            (void)hipGetLastError();
+        }
+        DrainAllIdleScratchPools(0);
+        if (had_before) {
+            size_t free_after = 0u;
+            if (hipMemGetInfo(&free_after, &total_b) == hipSuccess && free_after > free_before) {
+                return;
+            }
+            (void)hipGetLastError();
+        }
+        std::vector<std::shared_ptr<void>> garbage;
+        {
+            tqex_lock_order::ScopedLockLevel lock_guard(tqex_lock_order::kStoreMu);
+            std::lock_guard<std::mutex> lk(Store().mu);
+            (void)Store().EvictOneOldestLocked(garbage);
+        }
+        garbage.clear();
+        return;
+    }
+
+    // Proactive physical free-VRAM headroom request for a transient scratch borrow:
+    // NEVER evict resident store columns simply because store_used + B > store_budget when
+    // physical free VRAM is already sufficient. Drain idle MRU/scratch/TCR pools first,
+    // and evict only the remaining physical free-VRAM deficit if still insufficient.
+    size_t free_b = 0u, total_b = 0u;
+    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b >= target_free_bytes) {
+        return;
+    }
+    (void)hipGetLastError();
+
+    DrainNonTcrIdleScratchPools();
+    if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b >= target_free_bytes) {
+        return;
+    }
+    (void)hipGetLastError();
+
+    TryTrimOptionalTcrPool(0);
+    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
+        (void)hipGetLastError();
+        return;
+    }
+    if (free_b < target_free_bytes) {
+        const uint64_t deficit = static_cast<uint64_t>(target_free_bytes - free_b);
+        (void)Store().EvictToFree(deficit);
+    }
 }
 
 GpuStoreManager &Store() {
@@ -777,13 +800,10 @@ static int WarmupRuntimeOnce() {
         // full-speed overlapped PCIe DMA cold-upload pipeline (reclaimed automatically once
         // resident storage crosses 14.5 GiB on <= 32 GiB GPUs). On < 20 GiB GPUs, warm 2 slots.
         const uint64_t warm_total_b = CachedDevice0TotalVramBytes();
-        const bool large_gpu = (warm_total_b >= (40ULL << 30));
         const unsigned kRingSlots =
-            large_gpu
+            (warm_total_b >= (20ULL << 30) || full_slot_bytes >= (128ULL << 20))
                 ? std::min<unsigned>(tqex_fast_pool::kPinnedRingSlots, 4u)
-                : ((full_slot_bytes >= (128ULL << 20))
-                       ? std::min<unsigned>(tqex_fast_pool::kPinnedRingSlots, 4u)
-                       : std::min<unsigned>(tqex_fast_pool::kPinnedRingSlots, 2u));
+                : std::min<unsigned>(tqex_fast_pool::kPinnedRingSlots, 2u);
         std::mutex b_mu;
         std::condition_variable b_cv;
         unsigned expected = 1u;
@@ -5368,7 +5388,9 @@ public:
 
         // Pool miss: enforce proactive VRAM headroom outside mu_ before OS hipMalloc.
         if (alloc_bytes >= kLdPoolHeadroomCheckMinBytes) {
-            EnsureVramHeadroomOutsideLock(alloc_bytes, 1280ULL << 20, 512ULL << 20, protect);
+            const uint64_t ld_reserve =
+                std::min<uint64_t>(1280ULL << 20, tqex_hw::GetGpuDeviceProfile(0).ScratchReserveBytes());
+            EnsureVramHeadroomOutsideLock(alloc_bytes, ld_reserve, protect);
         }
         void *p = nullptr;
         if (hipMalloc(&p, alloc_bytes) != hipSuccess || p == nullptr) {

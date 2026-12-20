@@ -74,6 +74,7 @@ set(EXTENSION_SOURCES
     src/tqex/physical_tqex_execution.cpp
     src/runtime/legacy_scans/inc_batch1_shim.cpp
     src/runtime/legacy_scans/inc_batch2_shim.cpp
+    src/planner/tqex_semantic_filter_provenance.cpp
     src/tqex_plan_generator.cpp
     src/tqex_optimizer_hook.cpp)
 

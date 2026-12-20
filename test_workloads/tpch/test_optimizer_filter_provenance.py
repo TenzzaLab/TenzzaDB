@@ -590,9 +590,14 @@ def test_elided_or_is_not_confused_with_another_required_filter_on_same_column()
 
 
 def test_optimizer_provenance_source_does_not_use_workload_identity_or_sql_text():
-    source = (
-        PROJECT_ROOT / "duckdb_extension" / "src" / "tqex_optimizer_hook.cpp"
-    ).read_text(encoding="utf-8")
+    source = "\n".join(
+        (PROJECT_ROOT / rel).read_text(encoding="utf-8")
+        for rel in (
+            "duckdb_extension/src/tqex_optimizer_hook.cpp",
+            "duckdb_extension/src/planner/tqex_semantic_filter_provenance.hpp",
+            "duckdb_extension/src/planner/tqex_semantic_filter_provenance.cpp",
+        )
+    )
     for forbidden in (
         '"customer"',
         '"orders"',
