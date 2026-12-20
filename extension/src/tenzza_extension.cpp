@@ -4,8 +4,12 @@
 #include "tenzza_extension.hpp"
 #include "tenzza_execution_mode.hpp"
 #include "tenzza_optimizer_hook.hpp"
+#include "abi/engine_loader.hpp"
 #include "abi/native_backend.hpp"
+#include "abi/ops_dispatch.hpp"
+#include "abi/primitives_loader.hpp"
 #include "executor/explain_analyze.hpp"
+#include "tenzza_primitives_api.h"
 #include "executor/tenzza_pin_functions.hpp"
 #include "planner/plan_json_serializer.hpp"
 #include "storage/duckdb_storage_stats.hpp"
@@ -28,6 +32,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 
 #ifndef DUCKDB_AMALGAMATION
@@ -154,6 +159,98 @@ static void RegisterTenzzaPlanFunctions(const Connection &con) {
 	catalog.CreateTableFunction(*con.context, info);
 }
 
+static void ValidateMorselRows(ClientContext &context, SetScope scope, Value &parameter) {
+	(void)scope;
+	if (!parameter.IsNull() && parameter.GetValue<int64_t>() < 0LL) {
+		throw InvalidInputException("tenzza_morsel_rows must be >= 0 (0 = auto)");
+	}
+	tenzza::GetOrCreateTenzzaState(context)->MarkHookOptIn();
+}
+
+struct TenzzaAdmissionStatsBindData : public TableFunctionData {
+	unique_ptr<FunctionData> Copy() const override {
+		return make_uniq<TenzzaAdmissionStatsBindData>();
+	}
+	bool Equals(const FunctionData & /*other*/) const override {
+		return true;
+	}
+};
+
+struct TenzzaAdmissionStatsGlobalState : public GlobalTableFunctionState {
+	bool finished = false;
+};
+
+static unique_ptr<FunctionData> TenzzaAdmissionStatsBind(ClientContext & /*context*/,
+                                                         TableFunctionBindInput & /*input*/,
+                                                         vector<LogicalType> &return_types,
+                                                         vector<string> &names) {
+	// Exact 8-column TenzzaAdmissionStats schema.
+	return_types = {
+	    LogicalType::UBIGINT,
+	    LogicalType::UBIGINT,
+	    LogicalType::UBIGINT,
+	    LogicalType::UBIGINT,
+	    LogicalType::UBIGINT,
+	    LogicalType::UBIGINT,
+	    LogicalType::UBIGINT,
+	    LogicalType::UBIGINT,
+	};
+	names = {
+	    "fast_lane_admitted",
+	    "heavy_lane_admitted",
+	    "morsel_spill_admitted",
+	    "queued_waiters",
+	    "total_wait_events",
+	    "cancelled_while_waiting",
+	    "active_grants",
+	    "reserved_vram_bytes",
+	};
+	return make_uniq<TenzzaAdmissionStatsBindData>();
+}
+
+static unique_ptr<GlobalTableFunctionState> TenzzaAdmissionStatsInit(
+    ClientContext & /*context*/, TableFunctionInitInput & /*input*/) {
+	return make_uniq<TenzzaAdmissionStatsGlobalState>();
+}
+
+static void TenzzaAdmissionStatsFunction(ClientContext & /*context*/, TableFunctionInput &input,
+                                         DataChunk &output) {
+	auto &gstate = input.global_state->Cast<TenzzaAdmissionStatsGlobalState>();
+	if (gstate.finished) {
+		return;
+	}
+	TenzzaAdmissionStats st;
+	std::memset(&st, 0, sizeof(st));
+	// Strictly observer-safe: never triggers dlopen when libtenzza_engine is not yet loaded.
+	const bool any_loaded = tenzza::NativeEngineBackend::IsEngineLoadedNow() ||
+	                        tenzza::IsPrimitivesEngineLoadedNow() ||
+	                        tenzza::IsAnalyticalEngineLoadedNow();
+	if (any_loaded) {
+		const tenzza::PrimitivesApiTable &papi = tenzza::GetPrimitivesApi();
+		if (papi.admission_stats != nullptr) {
+			(void)papi.admission_stats(0, &st);
+		}
+	}
+	output.SetCardinality(1);
+	output.SetValue(0, 0, Value::UBIGINT(st.fast_lane_admitted));
+	output.SetValue(1, 0, Value::UBIGINT(st.heavy_lane_admitted));
+	output.SetValue(2, 0, Value::UBIGINT(st.morsel_spill_admitted));
+	output.SetValue(3, 0, Value::UBIGINT(st.queued_waiters));
+	output.SetValue(4, 0, Value::UBIGINT(st.total_wait_events));
+	output.SetValue(5, 0, Value::UBIGINT(st.cancelled_while_waiting));
+	output.SetValue(6, 0, Value::UBIGINT(st.active_grants));
+	output.SetValue(7, 0, Value::UBIGINT(st.reserved_vram_bytes));
+	gstate.finished = true;
+}
+
+static void RegisterTenzzaAdmissionStatsFunction(const Connection &con) {
+	auto &catalog = Catalog::GetSystemCatalog(*con.context);
+	TableFunction fn("tenzza_admission_stats", {}, TenzzaAdmissionStatsFunction,
+	                 TenzzaAdmissionStatsBind, TenzzaAdmissionStatsInit);
+	CreateTableFunctionInfo info(fn);
+	catalog.CreateTableFunction(*con.context, info);
+}
+
 } // namespace
 
 static void LoadTenzza(DatabaseInstance &database) {
@@ -163,6 +260,10 @@ static void LoadTenzza(DatabaseInstance &database) {
         return;
     }
     tenzza::RegisterTenzzaExecutionOptions(database);
+    DBConfig::GetConfig(database).AddExtensionOption(
+        "tenzza_morsel_rows",
+        "Morsel row batch size for streaming GPU execution (0 = auto/adaptive resident fast path)",
+        LogicalType::BIGINT, Value::BIGINT(0), ValidateMorselRows);
     Connection con(database);
     tenzza::RegisterTenzzaOptimizerHook(con);
     con.BeginTransaction();
@@ -170,6 +271,7 @@ static void LoadTenzza(DatabaseInstance &database) {
     tenzza::RegisterTenzzaStatusFunction(con);
     tenzza::RegisterTenzzaStorageStatsFunction(con);
     tenzza::RegisterTenzzaExplainAnalyzeFunctions(con);
+    RegisterTenzzaAdmissionStatsFunction(con);
     tenzza::RegisterTenzzaPinFunctions(con);
     tenzza::RegisterReadVortexTableFunction(con);
     tenzza::RegisterTzdbTableFunctions(con);

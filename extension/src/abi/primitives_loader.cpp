@@ -183,6 +183,51 @@ void LoadPrimitivesApiLocked(PrimitivesLoaderState &state) {
         loaded, "tenzza_prim_nested_encode_sort_key");
     state.table.hash_nested_column = ResolveSym<decltype(state.table.hash_nested_column)>(
         loaded, "tenzza_prim_hash_nested_column");
+
+    // M3 Cooperative CancellationToken (6 symbols)
+    state.table.cancel_token_create = ResolveSym<decltype(state.table.cancel_token_create)>(
+        loaded, "tenzza_cancel_token_create");
+    state.table.cancel_token_trigger = ResolveSym<decltype(state.table.cancel_token_trigger)>(
+        loaded, "tenzza_cancel_token_trigger");
+    state.table.cancel_token_is_cancelled =
+        ResolveSym<decltype(state.table.cancel_token_is_cancelled)>(
+            loaded, "tenzza_cancel_token_is_cancelled");
+    state.table.cancel_token_device_flag =
+        ResolveSym<decltype(state.table.cancel_token_device_flag)>(
+            loaded, "tenzza_cancel_token_device_flag");
+    state.table.cancel_token_bind_thread =
+        ResolveSym<decltype(state.table.cancel_token_bind_thread)>(
+            loaded, "tenzza_cancel_token_bind_thread");
+    state.table.cancel_token_destroy = ResolveSym<decltype(state.table.cancel_token_destroy)>(
+        loaded, "tenzza_cancel_token_destroy");
+
+    // M3 VRAM-Aware GpuAdmissionGate (3 symbols)
+    state.table.admission_acquire = ResolveSym<decltype(state.table.admission_acquire)>(
+        loaded, "tenzza_admission_acquire");
+    state.table.admission_release = ResolveSym<decltype(state.table.admission_release)>(
+        loaded, "tenzza_admission_release");
+    state.table.admission_stats = ResolveSym<decltype(state.table.admission_stats)>(
+        loaded, "tenzza_admission_stats");
+
+    // M3 MorselPipeline & Multi-Stream StreamRing (6 symbols)
+    state.table.morsel_plan_compute = ResolveSym<decltype(state.table.morsel_plan_compute)>(
+        loaded, "tenzza_morsel_plan_compute");
+    state.table.stream_ring_create = ResolveSym<decltype(state.table.stream_ring_create)>(
+        loaded, "tenzza_stream_ring_create");
+    state.table.stream_ring_get_stream = ResolveSym<decltype(state.table.stream_ring_get_stream)>(
+        loaded, "tenzza_stream_ring_get_stream");
+    state.table.stream_ring_record_and_wait =
+        ResolveSym<decltype(state.table.stream_ring_record_and_wait)>(
+            loaded, "tenzza_stream_ring_record_and_wait");
+    state.table.stream_ring_sync_all = ResolveSym<decltype(state.table.stream_ring_sync_all)>(
+        loaded, "tenzza_stream_ring_sync_all");
+    state.table.stream_ring_destroy = ResolveSym<decltype(state.table.stream_ring_destroy)>(
+        loaded, "tenzza_stream_ring_destroy");
+
+    // M3 Fast Pinned D2H Batch Transfer (1 symbol)
+    state.table.memcpy_d2h_pinned_batch =
+        ResolveSym<decltype(state.table.memcpy_d2h_pinned_batch)>(
+            loaded, "tenzza_memcpy_d2h_pinned_batch");
 #endif
 }
 

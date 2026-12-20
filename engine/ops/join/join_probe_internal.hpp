@@ -4,6 +4,7 @@
 #pragma once
 
 #include "ops/join/join_build_probe_internal.hpp"
+#include "runtime/cancellation.hpp"
 
 namespace tenzza::join::core {
 
@@ -32,6 +33,7 @@ struct CoreProbeParams {
     uint32_t tail_count;
     const uint64_t *probe_fmask;
     uint64_t *bitmask_out;
+    const volatile uint32_t *d_abort_flag;
 };
 
 __device__ inline uint32_t LookupOpenAddr(const JoinHashSlot16 *sl, uint64_t mask, uint64_t h,

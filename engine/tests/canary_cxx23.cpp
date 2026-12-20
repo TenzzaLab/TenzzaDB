@@ -81,6 +81,14 @@ consteval bool VerifyCoreAbiLayout() {
         static_assert(TENZZA_STRING_ABI_VERSION == TENZZA_ABI_VERSION);
         static_assert(TENZZA_EXPR_ABI_VERSION == TENZZA_ABI_VERSION);
         static_assert(TENZZA_PRIMITIVES_ABI_VERSION == TENZZA_ABI_VERSION);
+        static_assert(TENZZA_ABI_MINOR >= 2u);
+        static_assert(static_cast<int32_t>(TENZZA_ERR_CANCELLED) == -11);
+        static_assert(static_cast<int32_t>(TENZZA_PRIM_ERR_CANCELLED) == -7);
+        static_assert(sizeof(TenzzaAdmissionRequest) == 32u);
+        static_assert(sizeof(TenzzaAdmissionGrant) == 32u);
+        static_assert(sizeof(TenzzaAdmissionStats) == 64u);
+        static_assert(sizeof(TenzzaMorselPlan) == 40u);
+        static_assert(sizeof(TenzzaMorselRange) == 24u);
 
         // Byte-exact TZDB0001 / TZMB / TZFT wire format invariants.
         constexpr std::string_view kMagic{TZDB_MAGIC_STR, TZDB_MAGIC_BYTES};

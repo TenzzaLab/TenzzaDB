@@ -12,6 +12,7 @@
 #include "executor/composite_keys.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
+#include "executor/morsel_executor.hpp"
 #include "executor/case_enum_key.hpp"
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/ops_agg_ext.hpp"
@@ -651,6 +652,29 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                                         const GroupedAggExecOptions *override_opts,
                                         CapturedAggWorkTable *captured_work_out,
                                         DeviceTable *precomputed_input_or_null) {
+    CheckQueryCancelled(state.exec_ctx.client);
+    if (node.opt_prefer_zeromat_star && precomputed_input_or_null == nullptr &&
+        !node.has_extended_aggs && !node.has_grouping_sets &&
+        (override_opts == nullptr ||
+         (!override_opts->has_limit && override_opts->min_group_count <= 1ULL))) {
+        DeviceTable star_agg_out;
+        if (TryExecuteStarJoinAggFusion(state, node, star_agg_out)) {
+            if (captured_work_out != nullptr) {
+                captured_work_out->valid = false;
+            }
+            return star_agg_out;
+        }
+    }
+    if (state.use_morsel_pipeline && precomputed_input_or_null == nullptr &&
+        !node.has_extended_aggs && !node.has_grouping_sets) {
+        DeviceTable morsel_agg_out;
+        if (TryExecuteMorselAggregatePipeline(state, node, morsel_agg_out, override_opts)) {
+            if (captured_work_out != nullptr) {
+                captured_work_out->valid = false;
+            }
+            return morsel_agg_out;
+        }
+    }
     if (state.forced_variant.empty()) {
         ExecNode case_enum_agg;
         std::vector<CaseEnumKeyDict> case_enum_dicts;
@@ -1585,6 +1609,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
         if (num_keys == 0u && agg_specs.size() > TENZZA_AGG_MAX_AGGS) {
             out_agg_cols.reserve(agg_specs.size());
             for (size_t off = 0u; off < agg_specs.size(); off += TENZZA_AGG_MAX_AGGS) {
+                CheckQueryCancelled(state.exec_ctx.client);
                 const size_t end = std::min(off + static_cast<size_t>(TENZZA_AGG_MAX_AGGS),
                                             agg_specs.size());
                 std::vector<TenzzaAggSpec> sub_specs(agg_specs.begin() + off,
@@ -1638,6 +1663,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
             out_agg_cols.reserve(agg_specs.size());
             uint64_t expected_groups = 0ULL;
             for (size_t off = 0u; off < agg_specs.size(); off += TENZZA_AGG_MAX_AGGS) {
+                CheckQueryCancelled(state.exec_ctx.client);
                 const size_t end = std::min(off + static_cast<size_t>(TENZZA_AGG_MAX_AGGS),
                                             agg_specs.size());
                 std::vector<TenzzaAggSpec> sub_specs(agg_specs.begin() + off,

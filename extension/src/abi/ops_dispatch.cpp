@@ -659,6 +659,9 @@ bool IsEngineRuntimeReady() {
 }
 
 void ThrowOnJoinStatus(int32_t status) {
+    if (status == TENZZA_ERR_CANCELLED) {
+        throw InterruptException();
+    }
     switch (static_cast<TenzzaJoinStatus>(status)) {
     case TENZZA_JOIN_OK:
         return;
@@ -693,6 +696,9 @@ void ThrowOnJoinStatus(int32_t status) {
 }
 
 void ThrowOnAggStatus(int32_t status) {
+    if (status == TENZZA_ERR_CANCELLED) {
+        throw InterruptException();
+    }
     switch (static_cast<TenzzaAggStatus>(status)) {
     case TENZZA_AGG_OK:
         return;
@@ -724,6 +730,9 @@ void ThrowOnAggStatus(int32_t status) {
 }
 
 void ThrowOnSortStatus(int32_t status) {
+    if (status == TENZZA_ERR_CANCELLED) {
+        throw InterruptException();
+    }
     switch (static_cast<TenzzaSortStatus>(status)) {
     case TENZZA_SORT_OK:
         return;
@@ -748,6 +757,9 @@ void ThrowOnSortStatus(int32_t status) {
 }
 
 void ThrowOnWindowStatus(int32_t status) {
+    if (status == TENZZA_ERR_CANCELLED) {
+        throw InterruptException();
+    }
     switch (static_cast<TenzzaWindowStatus>(status)) {
     case TENZZA_WIN_OK:
         return;
@@ -787,6 +799,9 @@ void ThrowOnWindowStatus(int32_t status) {
 }
 
 void ThrowOnSetOpStatus(int32_t status) {
+    if (status == TENZZA_ERR_CANCELLED) {
+        throw InterruptException();
+    }
     switch (static_cast<TenzzaSetOpStatus>(status)) {
     case TENZZA_SETOP_OK:
         return;

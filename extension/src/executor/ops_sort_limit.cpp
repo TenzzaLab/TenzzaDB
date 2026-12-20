@@ -588,6 +588,9 @@ DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &no
                             d_out_ids.As<uint32_t>(), &out_count, state.device_id);
                     }
                 }
+                if (rc == TENZZA_ERR_CANCELLED) {
+                    throw InterruptException();
+                }
                 if (rc == TENZZA_SORT_OK) {
                     if (use_topn_mode) {
                         state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");

@@ -23,6 +23,7 @@ namespace duckdb {
 namespace tenzza {
 
 class GpuProfileCollector;
+class DagCteCache;
 
 // Shared per-execution runtime context passed across modular operator executors.
 struct ExecRuntimeState {
@@ -32,6 +33,10 @@ struct ExecRuntimeState {
     ExecutionStats &stats;
     TenzzaClientContextState *hook_state;
     GpuProfileCollector *profiler;
+    DagCteCache *dag_cte_cache;
+    uint64_t cancel_token_handle;
+    uint64_t morsel_rows;
+    bool use_morsel_pipeline;
     std::vector<const DeviceTable *> delim_stack;
     std::unordered_map<idx_t, DeviceTable> cte_tables;
 
@@ -42,7 +47,11 @@ struct ExecRuntimeState {
           forced_variant(forced),
           stats(st),
           hook_state(hs),
-          profiler(nullptr) {}
+          profiler(nullptr),
+          dag_cte_cache(nullptr),
+          cancel_token_handle(0ULL),
+          morsel_rows(0ULL),
+          use_morsel_pipeline(false) {}
 
     void RecordVariant(const std::string &variant_id, const std::string &operator_family);
     void RecordKernelLaunch(uint64_t count = 1ULL);

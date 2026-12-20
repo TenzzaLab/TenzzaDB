@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: Apache-2.0
+// Multi-stream ring implementation & C ABI exports (5 symbols).
+// Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
+
+#include "pipeline/stream_ring.hpp"
+#include "runtime/cancellation.hpp"
+#include "runtime/primitives_internal.hpp"
+
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace tenzza::pipeline {
+namespace {
+
+constexpr size_t kMaxPooledEventsPerDevice = 128u;
+
+class ScopedDeviceGuard {
+public:
+    explicit ScopedDeviceGuard(int32_t target_dev) noexcept : prev_dev_(-1), switched_(false) {
+        if (target_dev < 0) return;
+        int cur = -1;
+        if (hipGetDevice(&cur) == hipSuccess) {
+            prev_dev_ = cur;
+            if (cur != target_dev) {
+                if (hipSetDevice(target_dev) == hipSuccess) {
+                    switched_ = true;
+                } else {
+                    (void)hipGetLastError();
+                }
+            }
+        } else {
+            (void)hipGetLastError();
+            if (hipSetDevice(target_dev) != hipSuccess) {
+                (void)hipGetLastError();
+            }
+        }
+    }
+
+    ~ScopedDeviceGuard() noexcept {
+        if (switched_ && prev_dev_ >= 0) {
+            if (hipSetDevice(prev_dev_) != hipSuccess) {
+                (void)hipGetLastError();
+            }
+        }
+    }
+
+    ScopedDeviceGuard(const ScopedDeviceGuard &) = delete;
+    ScopedDeviceGuard &operator=(const ScopedDeviceGuard &) = delete;
+
+private:
+    int prev_dev_;
+    bool switched_;
+};
+
+struct RingEventPool {
+    std::mutex mu;
+    std::unordered_map<int32_t, std::vector<hipEvent_t>> free_by_dev;
+};
+
+RingEventPool &GetRingEventPool() {
+    static auto *pool = new RingEventPool();
+    return *pool;
+}
+
+hipEvent_t AcquirePooledEvent(int32_t device_id) noexcept {
+    {
+        auto &pool = GetRingEventPool();
+        std::lock_guard<std::mutex> lk(pool.mu);
+        auto it = pool.free_by_dev.find(device_id);
+        if (it != pool.free_by_dev.end() && !it->second.empty()) {
+            hipEvent_t ev = it->second.back();
+            it->second.pop_back();
+            return ev;
+        }
+    }
+    hipEvent_t ev = nullptr;
+    if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess || ev == nullptr) {
+        (void)hipGetLastError();
+        return nullptr;
+    }
+    return ev;
+}
+
+void ReleasePooledEvent(int32_t device_id, hipEvent_t ev) noexcept {
+    if (ev == nullptr) return;
+    if (hipEventQuery(ev) == hipSuccess) {
+        auto &pool = GetRingEventPool();
+        std::lock_guard<std::mutex> lk(pool.mu);
+        auto &bucket = pool.free_by_dev[device_id];
+        if (bucket.size() < kMaxPooledEventsPerDevice) {
+            bucket.push_back(ev);
+            return;
+        }
+    } else {
+        (void)hipGetLastError();
+    }
+    if (hipEventDestroy(ev) != hipSuccess) {
+        (void)hipGetLastError();
+    }
+}
+
+struct StreamRingRegistry {
+    std::mutex mu;
+    std::atomic<uint64_t> next_handle{1ULL};
+    std::unordered_map<uint64_t, std::shared_ptr<StreamRing>> rings;
+};
+
+StreamRingRegistry &GetStreamRingRegistry() {
+    static auto *reg = new StreamRingRegistry();
+    return *reg;
+}
+
+std::shared_ptr<StreamRing> LookupRing(uint64_t ring_handle) {
+    if (ring_handle == 0ULL) return nullptr;
+    auto &reg = GetStreamRingRegistry();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    auto it = reg.rings.find(ring_handle);
+    if (it == reg.rings.end()) return nullptr;
+    return it->second;
+}
+
+} // namespace
+
+StreamRing::~StreamRing() noexcept {
+    Reset();
+}
+
+int32_t StreamRing::Init(int32_t device_id, uint32_t num_streams) noexcept {
+    Reset();
+    if (num_streams < 1u || num_streams > kMaxStreams) {
+        return TENZZA_PRIM_ERR_INVALID_ARG;
+    }
+    const int32_t dev_rc = runtime::prim_core::ValidateDeviceFast(device_id, /*ensure_current=*/false);
+    if (dev_rc != TENZZA_PRIM_OK) return dev_rc;
+
+    ScopedDeviceGuard dev_guard(device_id);
+    device_id_ = device_id;
+    num_streams_ = num_streams;
+
+    for (uint32_t i = 0u; i < num_streams; ++i) {
+        hipStream_t s = nullptr;
+        if (hipStreamCreateWithFlags(&s, hipStreamNonBlocking) != hipSuccess || s == nullptr) {
+            (void)hipGetLastError();
+            Reset();
+            return TENZZA_PRIM_ERR_DEVICE_ALLOC;
+        }
+        hipEvent_t ev = AcquirePooledEvent(device_id);
+        if (ev == nullptr) {
+            (void)hipStreamDestroy(s);
+            (void)hipGetLastError();
+            Reset();
+            return TENZZA_PRIM_ERR_DEVICE_ALLOC;
+        }
+        slots_[i].stream = s;
+        slots_[i].done_event = ev;
+        slots_[i].event_pending = false;
+    }
+    initialized_ = true;
+    return TENZZA_PRIM_OK;
+}
+
+void StreamRing::Reset() noexcept {
+    if (num_streams_ == 0u && !initialized_) return;
+    ScopedDeviceGuard dev_guard(device_id_);
+    for (uint32_t i = 0u; i < kMaxStreams; ++i) {
+        if (slots_[i].done_event != nullptr) {
+            ReleasePooledEvent(device_id_, slots_[i].done_event);
+            slots_[i].done_event = nullptr;
+        }
+        if (slots_[i].stream != nullptr) {
+            if (hipStreamDestroy(slots_[i].stream) != hipSuccess) {
+                (void)hipGetLastError();
+            }
+            slots_[i].stream = nullptr;
+        }
+        slots_[i].event_pending = false;
+    }
+    num_streams_ = 0u;
+    initialized_ = false;
+}
+
+int32_t StreamRing::FenceAfterDefaultStream() noexcept {
+    if (!initialized_ || num_streams_ == 0u) return TENZZA_PRIM_ERR_INVALID_ARG;
+    ScopedDeviceGuard dev_guard(device_id_);
+    hipEvent_t fence = AcquirePooledEvent(device_id_);
+    if (fence == nullptr) return TENZZA_PRIM_ERR_DEVICE_ALLOC;
+    bool ok = (hipEventRecord(fence, nullptr) == hipSuccess);
+    for (uint32_t i = 0u; ok && i < num_streams_; ++i) {
+        if (hipStreamWaitEvent(slots_[i].stream, fence, 0u) != hipSuccess) {
+            ok = false;
+        }
+    }
+    if (!ok) {
+        (void)hipGetLastError();
+    }
+    ReleasePooledEvent(device_id_, fence);
+    return ok ? TENZZA_PRIM_OK : TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+}
+
+int32_t StreamRing::RecordSlot(uint32_t slot) noexcept {
+    if (!initialized_ || slot >= num_streams_) return TENZZA_PRIM_ERR_INVALID_ARG;
+    ScopedDeviceGuard dev_guard(device_id_);
+    if (hipEventRecord(slots_[slot].done_event, slots_[slot].stream) != hipSuccess) {
+        (void)hipGetLastError();
+        return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    }
+    slots_[slot].event_pending = true;
+    return TENZZA_PRIM_OK;
+}
+
+int32_t StreamRing::WaitSlot(uint32_t slot, uint64_t cancel_token_handle) noexcept {
+    if (!initialized_ || slot >= num_streams_) return TENZZA_PRIM_ERR_INVALID_ARG;
+    if (!slots_[slot].event_pending) {
+        const uint64_t eff_tok = (cancel_token_handle != 0ULL)
+                                     ? cancel_token_handle
+                                     : runtime::GetActiveThreadCancelTokenHandle();
+        if (eff_tok != 0ULL && runtime::IsCancelTokenTriggered(eff_tok)) {
+            return TENZZA_PRIM_ERR_CANCELLED;
+        }
+        return TENZZA_PRIM_OK;
+    }
+    ScopedDeviceGuard dev_guard(device_id_);
+    const int32_t rc = runtime::WaitEventCooperative(slots_[slot].done_event, cancel_token_handle);
+    if (rc == TENZZA_PRIM_OK) {
+        slots_[slot].event_pending = false;
+    }
+    return rc;
+}
+
+int32_t StreamRing::WaitSlotOnStream(uint32_t dst_slot, uint32_t src_slot) noexcept {
+    if (!initialized_ || dst_slot >= num_streams_ || src_slot >= num_streams_) {
+        return TENZZA_PRIM_ERR_INVALID_ARG;
+    }
+    if (dst_slot == src_slot || !slots_[src_slot].event_pending) return TENZZA_PRIM_OK;
+    ScopedDeviceGuard dev_guard(device_id_);
+    if (hipStreamWaitEvent(slots_[dst_slot].stream, slots_[src_slot].done_event, 0u) != hipSuccess) {
+        (void)hipGetLastError();
+        return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+    }
+    return TENZZA_PRIM_OK;
+}
+
+int32_t StreamRing::RecordAndWait(uint32_t slot, uint64_t cancel_token_handle) noexcept {
+    if (!initialized_ || slot >= num_streams_) return TENZZA_PRIM_ERR_INVALID_ARG;
+    const uint64_t eff_tok = (cancel_token_handle != 0ULL)
+                                 ? cancel_token_handle
+                                 : runtime::GetActiveThreadCancelTokenHandle();
+    if (eff_tok != 0ULL && runtime::IsCancelTokenTriggered(eff_tok)) {
+        (void)hipGetLastError();
+        return TENZZA_PRIM_ERR_CANCELLED;
+    }
+    const int32_t rrc = RecordSlot(slot);
+    if (rrc != TENZZA_PRIM_OK) return rrc;
+    return WaitSlot(slot, eff_tok);
+}
+
+int32_t StreamRing::SyncAll(uint64_t cancel_token_handle) noexcept {
+    if (!initialized_) return TENZZA_PRIM_ERR_INVALID_ARG;
+    const uint64_t eff_tok = (cancel_token_handle != 0ULL)
+                                 ? cancel_token_handle
+                                 : runtime::GetActiveThreadCancelTokenHandle();
+    if (eff_tok != 0ULL && runtime::IsCancelTokenTriggered(eff_tok)) {
+        (void)hipGetLastError();
+        return TENZZA_PRIM_ERR_CANCELLED;
+    }
+    ScopedDeviceGuard dev_guard(device_id_);
+    for (uint32_t i = 0u; i < num_streams_; ++i) {
+        if (hipEventRecord(slots_[i].done_event, slots_[i].stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return TENZZA_PRIM_ERR_KERNEL_LAUNCH;
+        }
+        slots_[i].event_pending = true;
+    }
+    for (uint32_t i = 0u; i < num_streams_; ++i) {
+        const int32_t rc = runtime::WaitEventCooperative(slots_[i].done_event, eff_tok);
+        if (rc != TENZZA_PRIM_OK) return rc;
+        slots_[i].event_pending = false;
+    }
+    return TENZZA_PRIM_OK;
+}
+
+} // namespace tenzza::pipeline
+
+// ============================================================================
+// Pure-C ABI Exports: StreamRing (5 symbols)
+// ============================================================================
+
+extern "C" {
+
+TENZZA_INTERNAL_EXPORT int32_t tenzza_stream_ring_create(int32_t device_id,
+                                                         uint32_t num_streams,
+                                                         uint64_t *ring_handle_out) {
+    using namespace tenzza::pipeline;
+    if (ring_handle_out == nullptr) return TENZZA_PRIM_ERR_INVALID_ARG;
+    *ring_handle_out = 0ULL;
+
+    auto ring = std::make_shared<StreamRing>();
+    const int32_t rc = ring->Init(device_id, num_streams);
+    if (rc != TENZZA_PRIM_OK) return rc;
+
+    auto &reg = GetStreamRingRegistry();
+    uint64_t handle = reg.next_handle.fetch_add(1ULL, std::memory_order_relaxed);
+    if (handle == 0ULL) handle = reg.next_handle.fetch_add(1ULL, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(reg.mu);
+        reg.rings.emplace(handle, std::move(ring));
+    }
+    *ring_handle_out = handle;
+    return TENZZA_PRIM_OK;
+}
+
+TENZZA_INTERNAL_EXPORT int32_t tenzza_stream_ring_get_stream(uint64_t ring_handle,
+                                                             uint32_t slot,
+                                                             TenzzaStream *stream_out) {
+    using namespace tenzza::pipeline;
+    if (stream_out == nullptr) return TENZZA_PRIM_ERR_INVALID_ARG;
+    *stream_out = nullptr;
+    auto ring = LookupRing(ring_handle);
+    if (!ring || slot >= ring->NumStreams()) return TENZZA_PRIM_ERR_INVALID_ARG;
+    *stream_out = static_cast<TenzzaStream>(ring->Stream(slot));
+    return TENZZA_PRIM_OK;
+}
+
+TENZZA_INTERNAL_EXPORT int32_t tenzza_stream_ring_record_and_wait(
+    uint64_t ring_handle, uint32_t slot, uint64_t cancel_token_handle) {
+    using namespace tenzza::pipeline;
+    auto ring = LookupRing(ring_handle);
+    if (!ring || slot >= ring->NumStreams()) return TENZZA_PRIM_ERR_INVALID_ARG;
+    return ring->RecordAndWait(slot, cancel_token_handle);
+}
+
+TENZZA_INTERNAL_EXPORT int32_t tenzza_stream_ring_sync_all(uint64_t ring_handle,
+                                                           uint64_t cancel_token_handle) {
+    using namespace tenzza::pipeline;
+    auto ring = LookupRing(ring_handle);
+    if (!ring) return TENZZA_PRIM_ERR_INVALID_ARG;
+    return ring->SyncAll(cancel_token_handle);
+}
+
+TENZZA_INTERNAL_EXPORT int32_t tenzza_stream_ring_destroy(uint64_t ring_handle) {
+    using namespace tenzza::pipeline;
+    if (ring_handle == 0ULL) return TENZZA_PRIM_OK;
+    auto &reg = GetStreamRingRegistry();
+    std::shared_ptr<StreamRing> ring;
+    {
+        std::lock_guard<std::mutex> lk(reg.mu);
+        auto it = reg.rings.find(ring_handle);
+        if (it == reg.rings.end()) return TENZZA_PRIM_OK;
+        ring = std::move(it->second);
+        reg.rings.erase(it);
+    }
+    // Ring resources are released cleanly in ~StreamRing() when the last shared_ptr drops.
+    ring.reset();
+    return TENZZA_PRIM_OK;
+}
+
+} // extern "C"

@@ -750,10 +750,14 @@ def test_gpu_fused_operator_families_and_adhoc_parquet_cli_journey(tmp_path):
             actual_rows = conn.execute(sql).fetchall()
             oracle_rows = oracle_fused[sql]
             assert len(actual_rows) == len(oracle_rows)
-            if "ORDER BY amount" not in sql:
-                assert actual_rows == oracle_rows
-            else:
+            if "ORDER BY amount" in sql:
                 assert [row[1] for row in actual_rows] == [row[1] for row in oracle_rows]
+            elif "GROUP BY region_id ORDER BY c DESC LIMIT 5" in sql:
+                assert actual_rows[:4] == oracle_rows[:4]
+                assert actual_rows[4][1] == oracle_rows[4][1]
+                assert actual_rows[4][0] in {5, 6}
+            else:
+                assert actual_rows == oracle_rows
             status = tenzza.status(conn)
             assert status == tenzza.status(conn)
             assert status["selected_engine"] == "tenzza"

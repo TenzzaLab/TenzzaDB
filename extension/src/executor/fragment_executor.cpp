@@ -15,9 +15,15 @@
 #include "abi/ops_dispatch.hpp"
 #include "planner/kernel_registry.hpp"
 #include "abi/column_bridge.hpp"
+#include "executor/cancel_bridge.hpp"
+#include "executor/dag_cte_cache.hpp"
 #include "executor/explain_analyze.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_ext.hpp"
+#include "executor/morsel_executor.hpp"
+#include "executor/result_emit.hpp"
+#include "planner/gpu_cost_model.hpp"
+#include "planner/gpu_post_optimizer.hpp"
 #include "abi/primitives_loader.hpp"
 #include "tenzza_optimizer_hook.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
@@ -1680,6 +1686,44 @@ DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
     ScopedGpuProfileNode prof_node(
         state.profiler, ExecNodeKindName(node.kind),
         node.has_estimated_cardinality ? node.estimated_cardinality : 0ULL);
+
+    const DagSubtreeBinding *dag_binding =
+        (state.dag_cte_cache != nullptr && state.dag_cte_cache->Summary().shared_groups > 0u)
+            ? state.dag_cte_cache->FindBinding(node)
+            : nullptr;
+    if (dag_binding != nullptr) {
+        DeviceTable cached_res;
+        if (state.dag_cte_cache->TryFetchShared(*dag_binding, node, cached_res)) {
+            if (cached_res.bindings.size() != node.output_bindings.size() ||
+                cached_res.bindings != node.output_bindings) {
+                cached_res.bindings = node.output_bindings;
+            }
+            const uint64_t logical_out =
+                (cached_res.has_filter_bitmask && cached_res.has_filter_surviving_count)
+                    ? cached_res.filter_surviving_count
+                    : cached_res.row_count;
+            prof_node.SetRowsOut(logical_out);
+            return cached_res;
+        }
+        if (dag_binding->superset_template != nullptr) {
+            DeviceTable superset_slice;
+            if (TryExecuteSubsumedAggSuperset(state, node, *dag_binding, *state.dag_cte_cache,
+                                              superset_slice)) {
+                if (superset_slice.bindings.size() != node.output_bindings.size() ||
+                    superset_slice.bindings != node.output_bindings) {
+                    superset_slice.bindings = node.output_bindings;
+                }
+                const uint64_t logical_out =
+                    (superset_slice.has_filter_bitmask &&
+                     superset_slice.has_filter_surviving_count)
+                        ? superset_slice.filter_surviving_count
+                        : superset_slice.row_count;
+                prof_node.SetRowsOut(logical_out);
+                return superset_slice;
+            }
+        }
+    }
+
     DeviceTable res;
     switch (node.kind) {
     case ExecNodeKind::SEQ_SCAN:
@@ -1748,6 +1792,10 @@ DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
 
     default:
         throw NotImplementedException("Unknown ExecNodeKind in GPU tree executor");
+    }
+    if (dag_binding != nullptr && dag_binding->group_key != 0ULL &&
+        dag_binding->superset_template == nullptr && dag_binding->output_col_map.empty()) {
+        state.dag_cte_cache->StoreShared(dag_binding->group_key, res);
     }
     const uint64_t logical_out = (res.has_filter_bitmask && res.has_filter_surviving_count)
                                      ? res.filter_surviving_count
@@ -1857,6 +1905,34 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
     }
 
     ScopedMemArbitratorQuery mem_query(device_id);
+    ScopedGpuCancelBridge cancel_bridge(exec_ctx.client, device_id);
+
+    RunExecTreePostOptimizer(const_cast<ExecNode &>(root), device_id);
+    const GpuCostEstimate cost_est = EstimateExecTreeGpuCost(root, device_id);
+
+    ScopedGpuAdmission admission(exec_ctx.client, device_id, mem_query.QueryId(),
+                                 cost_est.estimated_vram_bytes, cancel_bridge.TokenHandle(),
+                                 /*allow_morsel_spill=*/true);
+
+    const uint64_t configured_morsel_rows = GetConfiguredMorselRows(exec_ctx.client);
+    bool use_morsel = false;
+    uint64_t effective_morsel_rows = 0ULL;
+    if (configured_morsel_rows > 0ULL) {
+        use_morsel = true;
+        effective_morsel_rows = configured_morsel_rows;
+    } else if (admission.UseMorselPipeline()) {
+        use_morsel = true;
+        effective_morsel_rows = (admission.RecommendedMorselRows() > 0ULL)
+                                    ? admission.RecommendedMorselRows()
+                                    : 1966080ULL;
+    } else if (cost_est.prefer_morsel_pipeline) {
+        use_morsel = true;
+        effective_morsel_rows = (cost_est.recommended_morsel_rows > 0ULL)
+                                    ? cost_est.recommended_morsel_rows
+                                    : 1966080ULL;
+    }
+
+    DagCteCache dag_cache(AnalyzeExecTreeForDagCte(root));
     std::unique_ptr<GpuProfileCollector> profiler_owner;
     if (ShouldProfileQueryExecution(exec_ctx.client)) {
         profiler_owner.reset(new GpuProfileCollector(device_id));
@@ -1864,26 +1940,47 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
 
     ExecRuntimeState state(exec_ctx, device_id, forced_variant, stats_out, hook_state);
     state.profiler = profiler_owner.get();
+    state.dag_cte_cache = &dag_cache;
+    state.cancel_token_handle = cancel_bridge.TokenHandle();
+    state.use_morsel_pipeline = use_morsel;
+    state.morsel_rows = effective_morsel_rows;
+
     bool root_materialized_to_out = false;
     DeviceTable result_table;
-    if (root.kind == ExecNodeKind::PROJECTION && root.children.size() == 1u &&
-        root.children[0] && root.expressions.size() >= 16u &&
-        forced_variant != "expr.e3_bytecode_vm" && forced_variant != "expr.e4_microtile" &&
-        forced_variant != "str.s2_flat") {
-        ScopedGpuProfileNode root_prof(
-            state.profiler, "PROJECTION",
-            root.has_estimated_cardinality ? root.estimated_cardinality : 0ULL);
-        DeviceTable child_table = ExecuteExecNode(state, *root.children[0]);
-        if (TryExecuteTinyHostProjectionToCollection(state, root, child_table, out_collection)) {
-            root_materialized_to_out = true;
-            root_prof.SetRowsOut(static_cast<uint64_t>(out_collection.Count()));
+    try {
+        if (root.kind == ExecNodeKind::PROJECTION && root.children.size() == 1u &&
+            root.children[0] && root.expressions.size() >= 16u && !state.use_morsel_pipeline &&
+            forced_variant != "expr.e3_bytecode_vm" && forced_variant != "expr.e4_microtile" &&
+            forced_variant != "str.s2_flat") {
+            ScopedGpuProfileNode root_prof(
+                state.profiler, "PROJECTION",
+                root.has_estimated_cardinality ? root.estimated_cardinality : 0ULL);
+            DeviceTable child_table = ExecuteExecNode(state, *root.children[0]);
+            if (TryExecuteTinyHostProjectionToCollection(state, root, child_table,
+                                                         out_collection)) {
+                root_materialized_to_out = true;
+                root_prof.SetRowsOut(static_cast<uint64_t>(out_collection.Count()));
+            } else {
+                result_table = ExecuteProjectionNodeWithInput(state, root, std::move(child_table));
+                root_prof.SetRowsOut(result_table.row_count);
+            }
         } else {
-            result_table = ExecuteProjectionNodeWithInput(state, root, std::move(child_table));
-            root_prof.SetRowsOut(result_table.row_count);
+            result_table = ExecuteExecNode(state, root);
         }
-    } else {
-        result_table = ExecuteExecNode(state, root);
+        cancel_bridge.CheckOrThrow();
+    } catch (const InterruptException &) {
+        dag_cache.Clear();
+        throw;
+    } catch (const std::exception &) {
+        dag_cache.Clear();
+        if (cancel_bridge.IsCancelled()) {
+            throw InterruptException();
+        }
+        throw;
     }
+
+    // Release cached intermediate DAG/CSE buffers before result download to minimize peak VRAM.
+    dag_cache.Clear();
 
     // Honest forced-variant verification: the forced variant must have genuinely executed.
     if (!forced_variant.empty()) {
@@ -1926,12 +2023,23 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
 
     stats_out.executed_on_gpu = true;
     if (!root_materialized_to_out) {
-        if (!TryDrainHostBackedTableToCollection(state, result_table, out_collection)) {
-            EnsureHostTableUploadedToGpu(state, result_table);
-            {
-                ScopedGpuProfileSpan d2h_span(state.profiler, TENZZA_PROF_SPAN_D2H);
-                DownloadTableToCollection(exec_ctx.client, result_table, device_id, out_collection);
+        try {
+            if (!TryDrainHostBackedTableToCollection(state, result_table, out_collection)) {
+                EnsureHostTableUploadedToGpu(state, result_table);
+                {
+                    ScopedGpuProfileSpan d2h_span(state.profiler, TENZZA_PROF_SPAN_D2H);
+                    FastDownloadTableToCollection(exec_ctx.client, result_table, device_id,
+                                                  state.cancel_token_handle, out_collection);
+                }
             }
+            cancel_bridge.CheckOrThrow();
+        } catch (const InterruptException &) {
+            throw;
+        } catch (const std::exception &) {
+            if (cancel_bridge.IsCancelled()) {
+                throw InterruptException();
+            }
+            throw;
         }
     }
     if (profiler_owner) {

@@ -1140,13 +1140,15 @@ class Level3FuzzReport:
     tlp_results: list[TlpCheckResult]
     state_report: StateInvarianceReport | None
     elapsed_s: float
+    morsel_report: Any | None = None
 
     @property
     def passed(self) -> bool:
         diff_ok = all(r.passed for r in self.differential_results)
         tlp_ok = all(r.passed for r in self.tlp_results)
         state_ok = True if self.state_report is None else self.state_report.passed
-        return diff_ok and tlp_ok and state_ok
+        morsel_ok = True if self.morsel_report is None else bool(self.morsel_report.passed)
+        return diff_ok and tlp_ok and state_ok and morsel_ok
 
 
 def run_level3_fuzzer(
@@ -1157,9 +1159,11 @@ def run_level3_fuzzer(
     query_count: int = 16,
     verify_state: bool = True,
     trigger_gpu_eviction: bool = True,
+    check_morsel_equiv: bool = False,
+    morsel_rows: int = 16_384,
     cpu_threads: int = DEFAULT_CPU_THREADS,
 ) -> Level3FuzzReport:
-    """Run whole-plan differential parity, scoped TLP, and state/concurrency invariance."""
+    """Run whole-plan differential parity, scoped TLP, state invariance, and optional morsel equiv."""
     t_start = time.perf_counter()
     target_device = resolve_device(device)
     rng = random.Random(seed)
@@ -1198,6 +1202,24 @@ def run_level3_fuzzer(
                 trigger_gpu_eviction=trigger_gpu_eviction,
             )
 
+    morsel_report: Any | None = None
+    if check_morsel_equiv:
+        from verification.plan_fuzz.morsel_equiv import run_morsel_equivalence_fuzz
+
+        morsel_table_rows = max(row_count, 65_536) if is_gpu_device(target_device) else row_count
+        eff_morsel_rows = (
+            min(morsel_rows, max(1_024, morsel_table_rows // 4))
+            if morsel_rows >= morsel_table_rows
+            else morsel_rows
+        )
+        morsel_report = run_morsel_equivalence_fuzz(
+            device=target_device,
+            seed=seed,
+            rows=morsel_table_rows,
+            morsel_rows=eff_morsel_rows,
+            cpu_threads=cpu_threads,
+        )
+
     return Level3FuzzReport(
         seed=seed,
         device=target_device,
@@ -1207,6 +1229,7 @@ def run_level3_fuzzer(
         tlp_results=tlp_results,
         state_report=state_report,
         elapsed_s=time.perf_counter() - t_start,
+        morsel_report=morsel_report,
     )
 
 
@@ -1219,6 +1242,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--rows", type=int, default=4_096)
     parser.add_argument("--queries", type=int, default=16)
     parser.add_argument("--skip-state", action="store_true")
+    parser.add_argument(
+        "--check-morsel-equiv",
+        action="store_true",
+        help="Also run Morsel == FullTable == DuckDB CPU equivalence fuzzer",
+    )
+    parser.add_argument(
+        "--morsel-rows",
+        type=int,
+        default=16_384,
+        help="Morsel row size for --check-morsel-equiv (default: 16384)",
+    )
     args = parser.parse_args(argv)
 
     report = run_level3_fuzzer(
@@ -1227,14 +1261,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         row_count=args.rows,
         query_count=args.queries,
         verify_state=not args.skip_state,
+        check_morsel_equiv=args.check_morsel_equiv,
+        morsel_rows=args.morsel_rows,
     )
     diff_fail = [r for r in report.differential_results if not r.passed]
     tlp_fail = [r for r in report.tlp_results if not r.passed]
+    morsel_status = (
+        f"{report.morsel_report.passed} (fail={len(report.morsel_report.failures)})"
+        if report.morsel_report is not None
+        else "skipped"
+    )
     print(
         f"Level 3 PlanFuzzer: passed={report.passed} seed={report.seed} device={report.device} "
         f"diff={len(report.differential_results)} (fail={len(diff_fail)}) "
         f"tlp={len(report.tlp_results)} (fail={len(tlp_fail)}) "
         f"state_ok={report.state_report.passed if report.state_report else 'skipped'} "
+        f"morsel_ok={morsel_status} "
         f"elapsed={report.elapsed_s:.2f}s"
     )
     if not report.passed:
@@ -1245,6 +1287,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if report.state_report and not report.state_report.passed:
             for msg in report.state_report.failures:
                 print(f"STATE FAIL: {msg}", file=sys.stderr)
+        if report.morsel_report is not None and not report.morsel_report.passed:
+            for fail in report.morsel_report.failures:
+                print(
+                    f"MORSEL FAIL {fail.query_id} ({fail.family}): {fail.reason} "
+                    f"{fail.error or ''}",
+                    file=sys.stderr,
+                )
         return 1
     return 0
 

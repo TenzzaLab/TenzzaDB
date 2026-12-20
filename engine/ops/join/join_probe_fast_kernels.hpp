@@ -26,6 +26,7 @@ __global__ void CoreProbeFastPairsKernel(CoreProbeParams pm, JoinFixedKeyView bk
     __shared__ uint64_t s_pruned[kBlockThreads];
     __shared__ uint64_t s_base;
     __shared__ uint32_t s_multi;
+    __shared__ uint32_t s_aborted;
     constexpr uint32_t kSuper = 8u;
     const uint32_t tid = threadIdx.x;
     JoinHashSlot16 *s_slots = kSmem ? reinterpret_cast<JoinHashSlot16 *>(s_dyn_raw) : nullptr;
@@ -46,8 +47,17 @@ __global__ void CoreProbeFastPairsKernel(CoreProbeParams pm, JoinFixedKeyView bk
     const uint64_t r_beg = static_cast<uint64_t>(blockIdx.x) * rows_per_blk;
     const uint64_t r_end = (r_beg + rows_per_blk < pm.probe_rows) ? (r_beg + rows_per_blk) : pm.probe_rows;
     uint64_t my_pruned = 0ULL;
+    uint32_t cancel_iter = 0u;
 
-    for (uint64_t sb = r_beg; sb < r_end; sb += static_cast<uint64_t>(kSuper) * kBlockThreads) {
+    for (uint64_t sb = r_beg; sb < r_end;
+         sb += static_cast<uint64_t>(kSuper) * kBlockThreads, ++cancel_iter) {
+        if (pm.d_abort_flag != nullptr && cancel_iter > 0u && (cancel_iter & 127u) == 0u) {
+            if (tid == 0u) {
+                s_aborted = tenzza::runtime::DeviceCancelFlagTripped(pm.d_abort_flag) ? 1u : 0u;
+            }
+            __syncthreads();
+            if (s_aborted != 0u) return;
+        }
         int32_t r_b[kSuper];
         uint32_t mask_one = 0u, mask_multi = 0u, my_sum = 0u;
         #pragma unroll
@@ -352,6 +362,10 @@ __global__ void CoreProbeFastZeroMatKernel(CoreProbeParams pm, JoinFixedKeyView 
     uint64_t my_pruned_cnt = 0ULL;
 
     for (uint64_t ti = t_beg; ti < t_end; ++ti) {
+        if (ti > t_beg && ((ti - t_beg) & 1023u) == 0u &&
+            tenzza::runtime::DeviceCancelFlagTripped(pm.d_abort_flag)) {
+            break;
+        }
         const uint64_t idx = ti * kBlockThreads + tid;
         if (idx >= pm.probe_rows) break;
         const uint64_t prow = pm.prow_map ? static_cast<uint64_t>(pm.prow_map[idx]) : idx;

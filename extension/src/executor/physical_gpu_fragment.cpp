@@ -1430,16 +1430,26 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                         try {
                             run_exec_once();
                         } catch (const OutOfMemoryException &) {
+                            if (context.client.interrupted) {
+                                throw InterruptException();
+                            }
                             // Evict unpinned resident GPU cache entries once before failing over.
                             const uint64_t freed =
                                 EvictGpuResidentCacheForOom(256ULL * 1024ULL * 1024ULL);
                             if (freed > 0ULL && !context.client.interrupted) {
                                 run_exec_once();
+                            } else if (context.client.interrupted) {
+                                throw InterruptException();
                             } else {
                                 throw;
                             }
                         }
+                    } catch (const InterruptException &) {
+                        throw;
                     } catch (const OutOfMemoryException &oom_ex) {
+                        if (context.client.interrupted) {
+                            throw InterruptException();
+                        }
                         const TenzzaExecutionMode cur_mode = GetTenzzaExecutionMode(context.client);
                         const bool allow_cpu_fallback =
                             (cur_mode == TenzzaExecutionMode::AUTO &&
@@ -1483,9 +1493,10 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                             }
                             throw;
                         }
-                    } catch (const InterruptException &) {
-                        throw;
                     } catch (const std::exception &ex) {
+                        if (context.client.interrupted) {
+                            throw InterruptException();
+                        }
                         if (hook_state) {
                             const string err_msg(ex.what());
                             if (err_msg.find("INELIGIBLE_FORCED_VARIANT") != string::npos ||
@@ -1721,6 +1732,9 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
     if (gstate.init_error) {
         std::rethrow_exception(gstate.init_error);
     }
+    if (context.client.interrupted) {
+        throw InterruptException();
+    }
 
     if (!gstate.output.Scan(gstate.scan_state, chunk) || chunk.size() == 0) {
         chunk.SetCardinality(0);
@@ -1808,8 +1822,11 @@ SinkResultType PhysicalGpuFragmentOperator::Sink(ExecutionContext &context, Data
     return SinkResultType::NEED_MORE_INPUT;
 }
 
-SinkCombineResultType PhysicalGpuFragmentOperator::Combine(ExecutionContext & /*context*/,
+SinkCombineResultType PhysicalGpuFragmentOperator::Combine(ExecutionContext &context,
                                                            OperatorSinkCombineInput &input) const {
+    if (context.client.interrupted) {
+        throw InterruptException();
+    }
     auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
                                   : shared_ptr<TenzzaStorageStatsState>();
     ScopedStorageStatsContext stats_guard(stats_state.get());
@@ -1900,9 +1917,12 @@ PhysicalGpuFragmentOperator::GetGlobalSourceState(ClientContext & /*context*/) c
     return make_uniq<GpuFragmentOperatorGlobalSourceState>();
 }
 
-SourceResultType PhysicalGpuFragmentOperator::GetData(ExecutionContext & /*context*/,
+SourceResultType PhysicalGpuFragmentOperator::GetData(ExecutionContext &context,
                                                       DataChunk &chunk,
                                                       OperatorSourceInput &input) const {
+    if (context.client.interrupted) {
+        throw InterruptException();
+    }
     auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
                                   : shared_ptr<TenzzaStorageStatsState>();
     ScopedStorageStatsContext stats_guard(stats_state.get());

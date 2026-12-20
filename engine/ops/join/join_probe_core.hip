@@ -19,6 +19,7 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
     __shared__ uint8_t s_packed[kBitmaskOut ? 32u : 1u];
     __shared__ uint64_t s_pruned[kBlockThreads];
     __shared__ uint64_t s_base;
+    __shared__ uint32_t s_aborted;
     JoinHashSlot16 *s_slots = kSmem ? reinterpret_cast<JoinHashSlot16 *>(s_dyn_raw) : nullptr;
     if constexpr (kSmem) {
         const uint32_t cap = static_cast<uint32_t>(pm.cap_mask + 1ULL);
@@ -49,8 +50,16 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
     const uint64_t alim = ((pm.probe_rows + kBlockThreads - 1ULL) / kBlockThreads) * kBlockThreads;
     uint64_t my_out_cnt = 0ULL;
     uint64_t my_pruned_cnt = 0ULL;
+    uint32_t cancel_iter = 0u;
     for (uint64_t bb = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; bb < alim;
-         bb += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
+         bb += static_cast<uint64_t>(gridDim.x) * kBlockThreads, ++cancel_iter) {
+        if (pm.d_abort_flag != nullptr && cancel_iter > 0u && (cancel_iter & 255u) == 0u) {
+            if (threadIdx.x == 0u) {
+                s_aborted = tenzza::runtime::DeviceCancelFlagTripped(pm.d_abort_flag) ? 1u : 0u;
+            }
+            __syncthreads();
+            if (s_aborted != 0u) return;
+        }
         const uint64_t idx = bb + threadIdx.x;
         const bool act = (idx < pm.probe_rows);
         const uint64_t prow = act ? (pm.prow_map ? static_cast<uint64_t>(pm.prow_map[idx]) : idx) : 0ULL;
@@ -378,8 +387,10 @@ template <bool kZeroMat>
 __global__ void ChainedStarProbeKernel(const ChainedStageDev *stages, uint32_t nstages,
                                        uint64_t probe_rows, const MultiTableColDev *cols,
                                        uint64_t max_cap, int32_t *po, int32_t *bo, U64 *wp,
-                                       U64 *bpruned, uint32_t *serr, uint32_t *ovf, ZeroMatAggCtxDev agg) {
+                                       U64 *bpruned, uint32_t *serr, uint32_t *ovf, ZeroMatAggCtxDev agg,
+                                       const volatile uint32_t *d_abort_flag = nullptr) {
     __shared__ uint64_t s_p[kBlockThreads];
+    __shared__ uint32_t s_aborted;
     __shared__ alignas(16) uint8_t s_zm_raw[kZeroMat ? kZeroMatSmemCacheBytesJ2 : 16u];
     ZeroMatBlockPreAgg zm_pre{};
     if constexpr (kZeroMat) {
@@ -388,8 +399,16 @@ __global__ void ChainedStarProbeKernel(const ChainedStageDev *stages, uint32_t n
     const uint64_t alim = ((probe_rows + kBlockThreads - 1ULL) / kBlockThreads) * kBlockThreads;
     uint64_t my_zm_matches = 0ULL;
     uint64_t my_pruned_cnt = 0ULL;
+    uint32_t cancel_iter = 0u;
     for (uint64_t bb = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; bb < alim;
-         bb += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
+         bb += static_cast<uint64_t>(gridDim.x) * kBlockThreads, ++cancel_iter) {
+        if (d_abort_flag != nullptr && cancel_iter > 0u && (cancel_iter & 255u) == 0u) {
+            if (threadIdx.x == 0u) {
+                s_aborted = tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag) ? 1u : 0u;
+            }
+            __syncthreads();
+            if (s_aborted != 0u) return;
+        }
         const uint64_t prow = bb + threadIdx.x;
         bool row_active = (prow < probe_rows);
         if constexpr (kZeroMat) {
@@ -476,6 +495,7 @@ int32_t FinishCorePostProbe(const TenzzaJoinPlanDesc *plan, uint64_t brows, uint
     TENZZA_HJ_CHK(HipFail(hipGetLastError()) || HipFail(hipMemcpyAsync(hf, d_u32, sizeof(hf), hipMemcpyDeviceToHost, st)) ||
                 HipFail(hipMemcpyAsync(hc, d_u64, sizeof(hc), hipMemcpyDeviceToHost, st)) || HipFail(hipStreamSynchronize(st)),
                 TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+    if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
     const bool bitmask_out = (plan->plan_flags & TENZZA_JOIN_PLAN_FLAG_BITMASK_OUT) != 0u;
     res->max_chain_len_observed = hf[1];
     res->bloom_pruned_rows = static_cast<uint64_t>(hc[1]);
@@ -585,6 +605,7 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
                           const std::vector<MultiTableColDev> &hcols, PreparedZeroMatHost &za,
                           TenzzaJoinResultDesc *res, int32_t dev) {
     res->executed_variant = variant;
+    if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
     TENZZA_HJ_CHK(tail_ops.size() >= plan->num_keys, TENZZA_JOIN_ERR_INVALID_ARG);
     const uint32_t tail_count = static_cast<uint32_t>(tail_ops.size());
     const bool is_j3 = (variant == TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED);
@@ -703,7 +724,7 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
                        MakeBloomDev(plan->bloom_pushdown_or_null), d_re, d_cols, nullptr, nullptr,
                        res->d_probe_row_ids_out, res->d_build_row_ids_out, res->d_mark_values_out,
                        d_mvb, d_u64, d_u64 + 1u, d_u32 + 2u, d_u32 + 3u, agg, d_tail_ops, tail_count,
-                       probe_fmask, out_bitmask};
+                       probe_fmask, out_bitmask, tenzza::runtime::GetActiveThreadCancelFlag()};
     if (!is_j3) {
         auto *d_sl = ba.Alloc<JoinHashSlot16>(ht_cap);
         auto *d_dn = dedup_build ? nullptr : ba.Alloc<uint32_t>(brows);
@@ -882,6 +903,7 @@ int32_t tenzza_join_core_eval(const TenzzaTableDesc *build_table,
     TENZZA_HJ_CHK(build_table->row_count > static_cast<uint64_t>(INT32_MAX) ||
                 probe_table->row_count > static_cast<uint64_t>(INT32_MAX), TENZZA_JOIN_ERR_UNSUPPORTED);
     result_inout->out_match_count = 0ULL; result_inout->max_chain_len_observed = 0u; result_inout->bloom_pruned_rows = 0ULL;
+    if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
     const int32_t drc = ValidateDevice(device_id);
     if (drc != TENZZA_JOIN_OK) return drc;
 
@@ -951,6 +973,7 @@ int32_t tenzza_join_chained_probe(const TenzzaTableDesc *build_tables,
     TENZZA_HJ_CHK(probe_table->row_count > static_cast<uint64_t>(INT32_MAX), TENZZA_JOIN_ERR_UNSUPPORTED);
     result_inout->out_match_count = 0ULL; result_inout->max_chain_len_observed = 0u;
     result_inout->bloom_pruned_rows = 0ULL; result_inout->executed_variant = TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE;
+    if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
     const int32_t drc = ValidateDevice(device_id);
     if (drc != TENZZA_JOIN_OK) return drc;
 
@@ -1076,6 +1099,7 @@ int32_t tenzza_join_chained_probe(const TenzzaTableDesc *build_tables,
 
     std::vector<ChainedStageDev> hst(num_build_tables);
     for (uint32_t s = 0u; s < num_build_tables; ++s) {
+        if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
         const uint64_t br = build_tables[s].row_count; const uint32_t nk = stage_plans[s].num_keys;
         auto *dbk = ba.Alloc<JoinKeyColumnDevice>(nk), *dpk = ba.Alloc<JoinKeyColumnDevice>(nk);
         auto *dpt = ba.Alloc<uint8_t>(nk); auto *dsl = ba.Alloc<JoinHashSlot16>(hcaps[s]);
@@ -1098,12 +1122,13 @@ int32_t tenzza_join_chained_probe(const TenzzaTableDesc *build_tables,
         const uint32_t pg = za.enabled
                                 ? std::min<uint32_t>(GridFor(probe_table->row_count), persist_grid)
                                 : GridFor(probe_table->row_count);
+        const volatile uint32_t *d_cancel_flag = tenzza::runtime::GetActiveThreadCancelFlag();
         if (za.enabled) {
             ChainedStarProbeKernel<true><<<pg, kBlockThreads, 0, st>>>(
-                d_st, num_build_tables, probe_table->row_count, d_cols, max_cap, nullptr, nullptr, d_u64, d_u64 + 1u, d_u32 + 2u, d_u32 + 3u, agg);
+                d_st, num_build_tables, probe_table->row_count, d_cols, max_cap, nullptr, nullptr, d_u64, d_u64 + 1u, d_u32 + 2u, d_u32 + 3u, agg, d_cancel_flag);
         } else {
             ChainedStarProbeKernel<false><<<pg, kBlockThreads, 0, st>>>(
-                d_st, num_build_tables, probe_table->row_count, d_cols, max_cap, result_inout->d_probe_row_ids_out, result_inout->d_build_row_ids_out, d_u64, d_u64 + 1u, d_u32 + 2u, d_u32 + 3u, agg);
+                d_st, num_build_tables, probe_table->row_count, d_cols, max_cap, result_inout->d_probe_row_ids_out, result_inout->d_build_row_ids_out, d_u64, d_u64 + 1u, d_u32 + 2u, d_u32 + 3u, agg, d_cancel_flag);
         }
     }
     const int32_t frc = FinishCorePostProbe(agg_sp, 0ULL, probe_table->row_count, max_cap, false, false,

@@ -208,6 +208,12 @@ struct ExecNode {
     uint64_t estimated_cardinality;
     bool has_estimated_cardinality;
 
+    // M3 GpuPostOptimizer / GpuCostModel / DagCteCache metadata hints (zero-cost defaults)
+    uint64_t opt_dag_cte_key;
+    uint64_t opt_estimated_vram_bytes;
+    bool opt_prefer_zeromat_star;
+    bool opt_prefer_sip_pushdown;
+
     ExecNode()
         : kind(ExecNodeKind::EMPTY_RESULT),
           original_type(LogicalOperatorType::LOGICAL_EMPTY_RESULT),
@@ -243,7 +249,11 @@ struct ExecNode {
           has_offset(false),
           setop_all(false),
           estimated_cardinality(0ULL),
-          has_estimated_cardinality(false) {}
+          has_estimated_cardinality(false),
+          opt_dag_cte_key(0ULL),
+          opt_estimated_vram_bytes(0ULL),
+          opt_prefer_zeromat_star(false),
+          opt_prefer_sip_pushdown(false) {}
 };
 
 struct ExecutionStats {

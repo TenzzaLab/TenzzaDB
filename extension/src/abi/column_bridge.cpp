@@ -24,6 +24,7 @@
 #include "duckdb/function/create_sort_key.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -287,13 +288,20 @@ void UploadSingleVarcharChunk(Vector &vec, uint64_t count, uint64_t row_offset,
 // DeviceBuffer (Ref-Counted Zero-Copy Device Allocation)
 // ============================================================================
 
+inline uint64_t NextDeviceBufferAllocId() {
+    static std::atomic<uint64_t> counter(1ULL);
+    return counter.fetch_add(1ULL, std::memory_order_relaxed);
+}
+
 struct DeviceBuffer::Block {
     void *ptr;
     uint64_t bytes;
+    uint64_t allocation_id;
     int32_t device_id;
     std::shared_ptr<void> read_lease;
 
-    Block(void *p, uint64_t b, int32_t d) : ptr(p), bytes(b), device_id(d) {}
+    Block(void *p, uint64_t b, int32_t d)
+        : ptr(p), bytes(b), allocation_id(NextDeviceBufferAllocId()), device_id(d) {}
     ~Block() {
         if (ptr != nullptr && !read_lease) {
             const PrimitivesApiTable &api = GetPrimitivesApi();
@@ -382,6 +390,10 @@ void *DeviceBuffer::Data() const {
 
 uint64_t DeviceBuffer::SizeBytes() const {
     return block_ ? block_->bytes : 0ULL;
+}
+
+uint64_t DeviceBuffer::AllocId() const {
+    return block_ ? block_->allocation_id : 0ULL;
 }
 
 int32_t DeviceBuffer::DeviceId() const {
@@ -677,6 +689,9 @@ void CheckPrimStatus(int32_t status, const char *op_name) {
         throw OutOfRangeException("Overflow in GPU primitive " + tag);
     case TENZZA_PRIM_ERR_UNSUPPORTED_DTYPE:
         throw NotImplementedException("Unsupported dtype in GPU primitive " + tag);
+    case TENZZA_PRIM_ERR_CANCELLED:
+    case TENZZA_ERR_CANCELLED:
+        throw InterruptException();
     case TENZZA_PRIM_ERR_DEVICE_ALLOC:
         throw OutOfMemoryException("GPU_VRAM_OOM: GPU VRAM allocation failed in " + tag);
     default:

@@ -1,6 +1,6 @@
 # Operator Support Matrix
 
-This matrix is the 1-to-1 reference for every execution tier, DuckDB 1.3.0 / `.tzdb` / Parquet / Vortex storage encoding, all **12 pure-C11 ABI headers** (`engine/include/tenzza_*.h`) and **106 exported `tenzza_*` C ABI symbols**, the **27-slot** pure storage vtable (`TenzzaColumnStoreAPI`), the **5 active TileLang AOT kernels** (`engine/tilelang/`), **26-column** `tenzza_status()`, **9-column** `tenzza_storage_stats()`, and `--require-native` fail-closed support codes in **TenzzaDB**.
+This matrix is the 1-to-1 reference for every execution tier, DuckDB 1.3.0 / `.tzdb` / Parquet / Vortex storage encoding, all **12 pure-C11 ABI headers** (`engine/include/tenzza_*.h`) and **148 exported `tenzza_*` C ABI symbols**, the **27-slot** pure storage vtable (`TenzzaColumnStoreAPI`), the **5 active TileLang AOT kernels** (`engine/tilelang/`), **26-column** `tenzza_status()`, **9-column** `tenzza_storage_stats()`, **8-column** `tenzza_admission_stats()`, `SET tenzza_morsel_rows`, and `--require-native` fail-closed support codes in **TenzzaDB**.
 
 For architectural context, see [Architecture](architecture.md). For CLI/Python API usage, see [SQL Interface](sql-interface.md).
 
@@ -18,11 +18,13 @@ TenzzaDB executes SQL across a **4-Tier Performance Architecture** compiled clea
 | **Tier 4** | `jit` *(M7)* | Runtime pure-C++ async Whole-Stage JIT (`dlopen` `libnvrtc`/`libhiprtc`, 0 ms cold fallback, literal-free structural signature). |
 | **Fallback** | `duckdb_fallback` | Unmodified DuckDB 1.3.0 CPU execution (`selected_engine = "duckdb"`, `physical_variant = "duckdb"`). |
 
-### 26-Column `tenzza_status()` & 9-Column `tenzza_storage_stats()`
+### 26-Column `tenzza_status()`, 9-Column `tenzza_storage_stats()`, 8-Column `tenzza_admission_stats()` & `tenzza_morsel_rows`
 
-Both table functions are strictly **read-only / non-mutating**:
+All inspection table functions are strictly **read-only / non-mutating**:
 - **`tenzza_status()` (26 columns)**: `extension_version`, `execution_mode`, `required`, `device`, `engine_loaded`, `gpu_available`, `gpu_device_count`, `active_cpu_threads`, `max_cpu_cores` (dynamic `std::thread::hardware_concurrency()`, respecting `TENZZA_MAX_CPU_THREADS`), `native_query_executions`, `cpu_fallback_executions`, `native_physical_children`, `selected_engine` (`"tenzza"` or `"duckdb"`), `physical_variant`, `kernel_tier`, `operator_family`, `support_code`, `support_message`, `expression_fusion_policy`, `expression_fusion_selected`, `captured_plans`, `last_plan_json`, `native_scan_time_ns`, `native_append_time_ns`, `native_compute_time_ns`, `last_error`.
 - **`tenzza_storage_stats()` (9 columns)**: `rg_pruned`, `rg_loaded`, `col_layout`, `compressed_segs_loaded`, `rg_scan_fallback_count`, `eviction_count`, `resident_bytes`, `storage_backend` (`duckdb`/`tzdb`/`parquet`/`vortex`), `io_transport` (`gds`/`io_uring`/`pread`).
+- **`tenzza_admission_stats()` (8 columns)**: `fast_lane_admitted`, `heavy_lane_admitted`, `morsel_spill_admitted`, `queued_waiters`, `total_wait_events`, `cancelled_while_waiting`, `active_grants`, `reserved_vram_bytes` (live per-device VRAM-aware `GpuAdmissionGate` telemetry).
+- **`SET tenzza_morsel_rows = <N>`**: Controls adaptive vs explicit MorselPipeline streaming (`0` = automatic adaptive VRAM-resident whole-table fast path when the working set fits in VRAM, `> 0` = explicit morsel row size override for multi-stream MorselPipeline execution).
 
 ---
 
@@ -38,12 +40,12 @@ Both table functions are strictly **read-only / non-mutating**:
 
 ---
 
-## 3. Exactly 12 Pure-C11 ABI Headers (`engine/include/tenzza_*.h`) — 106 Exports
+## 3. Exactly 12 Pure-C11 ABI Headers (`engine/include/tenzza_*.h`) — 148 Exports
 
 All 12 headers compile cleanly under `gcc -std=c11 -Wall -Wextra -Werror -Wstrict-prototypes -Wpedantic`, `g++ -std=c++11`, `g++ -std=c++20`, and `g++ -std=c++23`, with zero vendor CUDA/HIP/CUB/rocPRIM/DuckDB C++ types (`typedef void *TenzzaStream;`).
 
 ### 3.1 `tenzza_version.h` (4 exports)
-- Types: `TENZZA_ABI_VERSION`, `TenzzaStatus`, `TenzzaBackendKind` (`TENZZA_BACKEND_UNKNOWN=0`, `TENZZA_BACKEND_CUDA=1`, `TENZZA_BACKEND_ROCM=2`, `TENZZA_BACKEND_METAL=3`), `TenzzaDeviceInfo` (incl. `uint8_t unified_memory`).
+- Types: `TENZZA_ABI_VERSION` (`1u`), `TENZZA_ABI_MINOR` (`2u`), `TenzzaStatus` (incl. `TENZZA_ERR_CANCELLED = -11`), `TenzzaBackendKind` (`TENZZA_BACKEND_UNKNOWN=0`, `TENZZA_BACKEND_CUDA=1`, `TENZZA_BACKEND_ROCM=2`, `TENZZA_BACKEND_METAL=3`), `TenzzaDeviceInfo` (incl. `uint8_t unified_memory`).
 - Exports: `tenzza_device_count`, `tenzza_device_available`, `tenzza_device_info`, `tenzza_warmup_runtime`.
 
 ### 3.2 `tenzza_types.h` (core pure-C data model)
@@ -52,13 +54,17 @@ All 12 headers compile cleanly under `gcc -std=c11 -Wall -Wextra -Werror -Wstric
 ### 3.3 `tenzza_tzdb_format.h` (byte-exact `.tzdb` wire layout)
 - Guard `TENZZA_TZDB_FORMAT_H`; byte-exact `TZDB0001`/`TZMB`/`TZFT` header, stripe, footer, and substream structures with compile-time C11/C++11 size assertions.
 
-### 3.4 `tenzza_primitives_api.h` (52 exports)
+### 3.4 `tenzza_primitives_api.h` (68 exports)
 - Tensor primitives (17): `tenzza_prim_abi_version`, `tenzza_prim_gather`, `tenzza_prim_select_nonzero`, `tenzza_prim_prefix_sum`, `tenzza_prim_radix_sort`, `tenzza_prim_merge_sort`, `tenzza_prim_rle_unique`, `tenzza_prim_binary_search`, `tenzza_prim_repeat_interleave`, `tenzza_prim_reduce_by_key`, `tenzza_prim_histogram_scatter`, `tenzza_prim_elementwise_where`, `tenzza_prim_compress_string`, `tenzza_prim_scatter_bool`, `tenzza_prim_fill_spans_u32`, `tenzza_prim_pack_bool_to_bitmask`, `tenzza_prim_compose_row_ids`.
 - Device & memory pool helpers (10): `tenzza_device_alloc`, `tenzza_device_free`, `tenzza_memcpy_h2d`, `tenzza_memcpy_d2h`, `tenzza_memcpy_d2h_batch`, `tenzza_device_memset`, `tenzza_device_sync`, `tenzza_device_vram_stats`, `tenzza_pool_trim`, `tenzza_pool_idle_bytes`.
 - Base128 leases (2): `tenzza_base128_acquire`, `tenzza_base128_retire`.
 - M2 MemoryArbitrator & HostSpillManager (10): `tenzza_mem_begin_query`, `tenzza_mem_end_query`, `tenzza_mem_alloc_for_query`, `tenzza_mem_free_for_query`, `tenzza_mem_arbitrator_stats`, `tenzza_mem_set_budget`, `tenzza_mem_reclaim`, `tenzza_host_spill_out`, `tenzza_host_spill_in`, `tenzza_host_spill_release`.
 - M2 GpuProfiler (9): `tenzza_profiler_set_enabled`, `tenzza_profiler_is_enabled`, `tenzza_profiler_begin_query`, `tenzza_profiler_end_query`, `tenzza_profiler_record_node`, `tenzza_profiler_begin_gpu_span`, `tenzza_profiler_end_gpu_span`, `tenzza_profiler_get_nodes`, `tenzza_profiler_destroy`.
 - M2 Native Nested & Fixed-Vector primitives (4): `tenzza_prim_gather_nested_column`, `tenzza_prim_free_nested_column`, `tenzza_prim_nested_encode_sort_key`, `tenzza_prim_hash_nested_column`.
+- M3 Cooperative CancellationToken (6; `TENZZA_PRIM_ERR_CANCELLED = -7`): `tenzza_cancel_token_create`, `tenzza_cancel_token_trigger`, `tenzza_cancel_token_is_cancelled`, `tenzza_cancel_token_device_flag`, `tenzza_cancel_token_bind_thread`, `tenzza_cancel_token_destroy`.
+- M3 VRAM-Aware GpuAdmissionGate (3; `TenzzaAdmissionRequest`, `TenzzaAdmissionGrant`, `TenzzaAdmissionStats`): `tenzza_admission_acquire`, `tenzza_admission_release`, `tenzza_admission_stats`.
+- M3 MorselPipeline & Multi-Stream StreamRing (6; `TenzzaMorselPlan`, `TenzzaMorselRange`): `tenzza_morsel_plan_compute`, `tenzza_stream_ring_create`, `tenzza_stream_ring_get_stream`, `tenzza_stream_ring_record_and_wait`, `tenzza_stream_ring_sync_all`, `tenzza_stream_ring_destroy`.
+- M3 Fast Pinned D2H Batch Transfer (1): `tenzza_memcpy_d2h_pinned_batch`.
 
 ### 3.5 `tenzza_storage_api.h` (17 exports + exact 27-slot `TenzzaColumnStoreAPI`)
 - **Pure storage/cache/codec vtable ONLY — 0 operator/scan slots!**

@@ -14,6 +14,7 @@
 
 
 #include "ops/sort/sort_internal.hpp"
+#include "runtime/cancellation.hpp"
 
 namespace tenzza::sort {
 namespace {
@@ -104,7 +105,8 @@ __global__ void EvalExprSortKeyFilteredKernel(tenzza::expr::inlined::ExprInlineP
                                               const uint32_t *d_surv_row_ids_or_null,
                                               uint64_t num_slots, void *d_out_data,
                                               uint8_t *d_out_valid_u8, uint32_t *d_any_null,
-                                              uint32_t *d_overflow_flag) {
+                                              uint32_t *d_overflow_flag,
+                                              const volatile uint32_t *d_abort_flag = nullptr) {
     __shared__ TenzzaExprProgramDesc s_prog;
     __shared__ tenzza::expr::ExprProgramMeta s_meta;
     __shared__ tenzza::expr::ExprDeviceCol s_inputs[tenzza::expr::inlined::kInlineMaxInputs];
@@ -114,8 +116,12 @@ __global__ void EvalExprSortKeyFilteredKernel(tenzza::expr::inlined::ExprInlineP
     uint32_t local_null = 0u;
     uint32_t local_ovf = 0u;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t cancel_iter = 0u;
     for (uint64_t slot = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x;
-         slot < num_slots; slot += stride) {
+         slot < num_slots; slot += stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 1023u) == 0u && tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag)) {
+            return;
+        }
         const uint64_t row = (d_surv_row_ids_or_null != nullptr)
                                  ? static_cast<uint64_t>(d_surv_row_ids_or_null[slot])
                                  : slot;
@@ -137,11 +143,16 @@ __global__ void EvalExprSortKeyFilteredKernel(tenzza::expr::inlined::ExprInlineP
 __global__ void BuildRadix257Kernel(const uint8_t *chars, const uint32_t *offsets,
                                     const uint32_t *lengths, const uint64_t *valid_bits,
                                     uint8_t has_nulls, const uint32_t *compact_to_row, uint64_t n,
-                                    uint64_t *d_radix257_out, uint32_t *d_has_long_str) {
+                                    uint64_t *d_radix257_out, uint32_t *d_has_long_str,
+                                    const volatile uint32_t *d_abort_flag = nullptr) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     uint32_t local_long = 0u;
+    uint32_t cancel_iter = 0u;
     for (uint64_t slot = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; slot < n;
-         slot += stride) {
+         slot += stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 1023u) == 0u && tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag)) {
+            return;
+        }
         const uint64_t row =
             (compact_to_row != nullptr) ? static_cast<uint64_t>(compact_to_row[slot]) : slot;
         if (!RowValidFlat(valid_bits, has_nulls, row)) {
@@ -160,11 +171,16 @@ __global__ void BuildRadix257Kernel(const uint8_t *chars, const uint32_t *offset
 
 __global__ void BuildRadix257TransientDictKernel(SortKeyColDev col, const uint32_t *compact_to_row,
                                                  uint64_t n, uint64_t *d_radix257_out,
-                                                 uint32_t *d_has_long_str) {
+                                                 uint32_t *d_has_long_str,
+                                                 const volatile uint32_t *d_abort_flag = nullptr) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     uint32_t local_long = 0u;
+    uint32_t cancel_iter = 0u;
     for (uint64_t slot = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; slot < n;
-         slot += stride) {
+         slot += stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 1023u) == 0u && tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag)) {
+            return;
+        }
         const uint64_t row =
             (compact_to_row != nullptr) ? static_cast<uint64_t>(compact_to_row[slot]) : slot;
         uint32_t code = 0u;
@@ -186,12 +202,17 @@ __global__ void BuildRadix257TransientDictKernel(SortKeyColDev col, const uint32
 
 __global__ void BuildRadix257FlexKernel(tenzza::storage::internal::FlexStrColDev flex,
                                         const uint32_t *compact_to_row, uint64_t n,
-                                        uint64_t *d_radix257_out, uint32_t *d_has_long_str) {
+                                        uint64_t *d_radix257_out, uint32_t *d_has_long_str,
+                                        const volatile uint32_t *d_abort_flag = nullptr) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     TopKKeyCursor cur{};
     uint32_t local_long = 0u;
+    uint32_t cancel_iter = 0u;
     for (uint64_t slot = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; slot < n;
-         slot += stride) {
+         slot += stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 1023u) == 0u && tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag)) {
+            return;
+        }
         const uint64_t row =
             (compact_to_row != nullptr) ? static_cast<uint64_t>(compact_to_row[slot]) : slot;
         const uint64_t *sym = nullptr;
@@ -221,13 +242,18 @@ __global__ void BuildRadix257FlexKernel(tenzza::storage::internal::FlexStrColDev
 }
 
 __global__ void ExtractRadixKey62Kernel(SortKeyColDev col, const uint32_t *d_slots, uint64_t n,
-                                        uint64_t *d_keys_out) {
+                                        uint64_t *d_keys_out,
+                                        const volatile uint32_t *d_abort_flag = nullptr) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     const uint64_t null_key = (col.nulls_last != 0u) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
     const bool desc = (col.descending != 0u);
     TopKKeyCursor cur{};
+    uint32_t cancel_iter = 0u;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; i < n;
-         i += stride) {
+         i += stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 1023u) == 0u && tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag)) {
+            return;
+        }
         const uint32_t slot = d_slots[i];
         const uint32_t row = ResolveSlotRow(col, slot);
         if (!RowValidCol(col, slot, row, &cur)) {
@@ -241,12 +267,17 @@ __global__ void ExtractRadixKey62Kernel(SortKeyColDev col, const uint32_t *d_slo
 }
 
 __global__ void ExtractRadixKeyFull64Kernel(SortKeyColDev col, const uint32_t *d_slots, uint64_t n,
-                                            uint64_t *d_keys_out) {
+                                            uint64_t *d_keys_out,
+                                            const volatile uint32_t *d_abort_flag = nullptr) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     const bool desc = (col.descending != 0u);
     TopKKeyCursor cur{};
+    uint32_t cancel_iter = 0u;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; i < n;
-         i += stride) {
+         i += stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 1023u) == 0u && tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag)) {
+            return;
+        }
         const uint32_t slot = d_slots[i];
         const uint32_t row = ResolveSlotRow(col, slot);
         if (!RowValidCol(col, slot, row, &cur)) {
@@ -259,13 +290,18 @@ __global__ void ExtractRadixKeyFull64Kernel(SortKeyColDev col, const uint32_t *d
 }
 
 __global__ void ExtractNullRankKernel(SortKeyColDev col, const uint32_t *d_slots, uint64_t n,
-                                      uint8_t *d_null_keys_out) {
+                                      uint8_t *d_null_keys_out,
+                                      const volatile uint32_t *d_abort_flag = nullptr) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     const uint8_t null_rank = (col.nulls_last != 0u) ? 1u : 0u;
     const uint8_t valid_rank = (col.nulls_last != 0u) ? 0u : 1u;
     TopKKeyCursor cur{};
+    uint32_t cancel_iter = 0u;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; i < n;
-         i += stride) {
+         i += stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 1023u) == 0u && tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag)) {
+            return;
+        }
         const uint32_t slot = d_slots[i];
         const uint32_t row = ResolveSlotRow(col, slot);
         d_null_keys_out[i] = RowValidCol(col, slot, row, &cur) ? valid_rank : null_rank;
@@ -317,6 +353,10 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
                         const uint32_t *d_external_out_map_or_null = nullptr,
                         tenzza::runtime::arena_pool::ExecSlotLease *reuse_sc_or_null = nullptr,
                         size_t reuse_prefix_bytes = 0u) {
+    if (tenzza::runtime::IsActiveThreadCancelled()) {
+        return TENZZA_ERR_CANCELLED;
+    }
+    const volatile uint32_t *d_cancel_flag = tenzza::runtime::GetActiveThreadCancelFlag();
     const size_t n_sz = static_cast<size_t>(sort_n);
     const bool use_dev_compact = (d_device_compact_rows_or_null != nullptr);
     const bool use_filter_compact = (!use_dev_compact && d_filter_mask_or_null != nullptr);
@@ -515,6 +555,9 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
                 return TENZZA_SORT_ERR_KERNEL_LAUNCH;
             }
             for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+                if (tenzza::runtime::IsActiveThreadCancelled()) {
+                    return TENZZA_ERR_CANCELLED;
+                }
                 if (keys_host[k].dtype == TENZZA_DTYPE_VARCHAR &&
                     keys_host[k].use_exact_lex_dict == 0u) {
                     uint64_t *d_r257 = ba.Alloc<uint64_t>(n_sz);
@@ -523,16 +566,17 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
                     if (keys_host[k].is_flex_str != 0u) {
                         BuildRadix257FlexKernel<<<grid, kBlockThreads, 0, stream>>>(
                             keys_host[k].flex_str, keys_host[k].compact_to_row, sort_n, d_r257,
-                            d_long_per_key + k);
+                            d_long_per_key + k, d_cancel_flag);
                     } else if (keys_host[k].is_transient_dict != 0u) {
                         BuildRadix257TransientDictKernel<<<grid, kBlockThreads, 0, stream>>>(
                             keys_host[k], keys_host[k].compact_to_row, sort_n, d_r257,
-                            d_long_per_key + k);
+                            d_long_per_key + k, d_cancel_flag);
                     } else {
                         BuildRadix257Kernel<<<grid, kBlockThreads, 0, stream>>>(
                             static_cast<const uint8_t *>(keys_host[k].data), keys_host[k].offsets,
                             keys_host[k].lengths, keys_host[k].valid_bits, keys_host[k].has_nulls,
-                            keys_host[k].compact_to_row, sort_n, d_r257, d_long_per_key + k);
+                            keys_host[k].compact_to_row, sort_n, d_r257, d_long_per_key + k,
+                            d_cancel_flag);
                     }
                     if (HipFail(hipGetLastError())) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
                 }
@@ -544,6 +588,9 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
                 HipFail(hipStreamSynchronize(stream))) {
                 return TENZZA_SORT_ERR_KERNEL_LAUNCH;
             }
+            if (tenzza::runtime::IsActiveThreadCancelled()) {
+                return TENZZA_ERR_CANCELLED;
+            }
             for (uint32_t k = 0u; k < plan->num_keys; ++k) {
                 h_has_long_per_key[k] = h_lp[k];
                 if (h_lp[k] != 0u) any_long_varchar = true;
@@ -554,10 +601,13 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
             uint32_t *d_cur = d_rows_a;
             uint32_t *d_nxt = d_rows_b;
             for (int32_t k = static_cast<int32_t>(plan->num_keys) - 1; k >= 0; --k) {
+                if (tenzza::runtime::IsActiveThreadCancelled()) {
+                    return TENZZA_ERR_CANCELLED;
+                }
                 const SortKeyColDev &col = keys_host[k];
                 if (FitsIn62Bits(col.dtype, col.use_exact_lex_dict)) {
-                    ExtractRadixKey62Kernel<<<grid, kBlockThreads, 0, stream>>>(col, d_cur, sort_n,
-                                                                                d_rad_in);
+                    ExtractRadixKey62Kernel<<<grid, kBlockThreads, 0, stream>>>(
+                        col, d_cur, sort_n, d_rad_in, d_cancel_flag);
                     if (HipFail(hipGetLastError())) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
                     size_t exec_temp = temp_alloc;
                     if (HipFail(tenzza::runtime::prim::RadixSortPairs(d_temp, exec_temp, d_rad_in,
@@ -567,9 +617,8 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
                     }
                     std::swap(d_cur, d_nxt);
                 } else {
-                    ExtractRadixKeyFull64Kernel<<<grid, kBlockThreads, 0, stream>>>(col, d_cur,
-                                                                                    sort_n,
-                                                                                    d_rad_in);
+                    ExtractRadixKeyFull64Kernel<<<grid, kBlockThreads, 0, stream>>>(
+                        col, d_cur, sort_n, d_rad_in, d_cancel_flag);
                     if (HipFail(hipGetLastError())) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
                     size_t exec_temp = temp_alloc;
                     if (HipFail(tenzza::runtime::prim::RadixSortPairs(d_temp, exec_temp, d_rad_in,
@@ -580,9 +629,11 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
                     std::swap(d_cur, d_nxt);
 
                     if (col.has_nulls != 0u) {
-                        ExtractNullRankKernel<<<grid, kBlockThreads, 0, stream>>>(col, d_cur,
-                                                                                  sort_n,
-                                                                                  d_null_in);
+                        if (tenzza::runtime::IsActiveThreadCancelled()) {
+                            return TENZZA_ERR_CANCELLED;
+                        }
+                        ExtractNullRankKernel<<<grid, kBlockThreads, 0, stream>>>(
+                            col, d_cur, sort_n, d_null_in, d_cancel_flag);
                         if (HipFail(hipGetLastError())) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
                         size_t exec_null = temp_alloc;
                         if (HipFail(tenzza::runtime::prim::RadixSortPairs(d_temp, exec_null, d_null_in,
@@ -594,6 +645,9 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
                     }
                 }
             }
+            if (tenzza::runtime::IsActiveThreadCancelled()) {
+                return TENZZA_ERR_CANCELLED;
+            }
             if (any_long_varchar) {
                 const MultiKeyRowCompare cmp{d_keys_desc, plan->num_keys, plan->stable_tiebreak};
                 const int32_t lrc = ResolveLongVarcharFullSort(
@@ -604,6 +658,9 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
             }
             d_sorted_slots = d_cur;
         } else {
+            if (tenzza::runtime::IsActiveThreadCancelled()) {
+                return TENZZA_ERR_CANCELLED;
+            }
             std::memcpy(h_meta, keys_host, keys_desc_bytes);
             if (HipFail(hipMemcpyAsync(d_keys_desc, h_meta, keys_desc_bytes, hipMemcpyHostToDevice,
                                        stream))) {
@@ -638,6 +695,9 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
         }
     }
     guard.dirty = false;
+    if (tenzza::runtime::IsActiveThreadCancelled()) {
+        return TENZZA_ERR_CANCELLED;
+    }
     return TENZZA_SORT_OK;
 }
 
@@ -953,7 +1013,11 @@ int32_t EvaluateExprKeysOnRows(const std::vector<PreparedSortExprKey> &expr_keys
     uint32_t *d_ovf_flag = d_flags + num_expr;
     const uint32_t eval_grid = GridBlocksFor(num_slots);
 
+    const volatile uint32_t *d_cancel_flag = tenzza::runtime::GetActiveThreadCancelFlag();
     for (size_t e = 0u; e < num_expr; ++e) {
+        if (tenzza::runtime::IsActiveThreadCancelled()) {
+            return TENZZA_ERR_CANCELLED;
+        }
         const PreparedSortExprKey &pk = expr_keys[e];
         auto *d_prog = ba.Alloc<TenzzaExprProgramDesc>(1u);
         auto *d_meta = ba.Alloc<tenzza::expr::ExprProgramMeta>(1u);
@@ -983,7 +1047,7 @@ int32_t EvaluateExprKeysOnRows(const std::vector<PreparedSortExprKey> &expr_keys
 
         EvalExprSortKeyFilteredKernel<<<eval_grid, kBlockThreads, 0, stream>>>(
             ref, d_row_ids_or_null, num_slots, d_expr_data[e], d_expr_valid[e], d_flags + e,
-            d_ovf_flag);
+            d_ovf_flag, d_cancel_flag);
         if (HipFail(hipGetLastError())) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
     }
 
@@ -994,6 +1058,9 @@ int32_t EvaluateExprKeysOnRows(const std::vector<PreparedSortExprKey> &expr_keys
         return TENZZA_SORT_ERR_KERNEL_LAUNCH;
     }
     guard.dirty = false;
+    if (tenzza::runtime::IsActiveThreadCancelled()) {
+        return TENZZA_ERR_CANCELLED;
+    }
     for (size_t e = 0u; e < num_expr; ++e) h_any_null_out[e] = h_flags[e];
     h_overflow_out = h_flags[num_expr];
     return TENZZA_SORT_OK;
@@ -1031,6 +1098,7 @@ int32_t tenzza_sort_multi_key_filtered(const TenzzaTableDesc *input_table,
         return TENZZA_SORT_ERR_UNSUPPORTED;
     }
 
+    if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
     const int32_t drc = ValidateDevice(device_id);
     if (drc != TENZZA_SORT_OK) return drc;
 
@@ -1179,6 +1247,7 @@ int32_t tenzza_sort_multi_key_expr_filtered(
     if (n > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
         return TENZZA_SORT_ERR_UNSUPPORTED;
     }
+    if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
     const int32_t drc = ValidateDevice(device_id);
     if (drc != TENZZA_SORT_OK) return drc;
 

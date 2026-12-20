@@ -64,6 +64,7 @@ public:
         return reinterpret_cast<T *>(Data());
     }
     uint64_t SizeBytes() const;
+    uint64_t AllocId() const;
     int32_t DeviceId() const;
     bool Empty() const;
 

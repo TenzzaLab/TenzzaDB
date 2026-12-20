@@ -9,10 +9,12 @@
 #include "abi/ops_dispatch.hpp"
 #include "storage/gpu_column_store_loader_internal.hpp"
 #include "abi/column_bridge.hpp"
+#include "executor/dag_cte_cache.hpp"
 #include "executor/explain_analyze.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
+#include "executor/morsel_executor.hpp"
 #include "executor/case_enum_key.hpp"
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/ops_agg_ext.hpp"
@@ -395,6 +397,12 @@ DeviceTable ExecuteScanNode(ExecRuntimeState &state, const ExecNode &node) {
         if (!node.table_function.function) {
             throw NotImplementedException("TableFunction without scan function is unsupported");
         }
+        if (state.use_morsel_pipeline) {
+            DeviceTable morsel_out;
+            if (TryExecuteMorselScanFilterProjPipeline(state, node, morsel_out)) {
+                return morsel_out;
+            }
+        }
 
 #ifdef TENZZA_PACKED_VARCHAR_130
         {
@@ -537,10 +545,19 @@ DeviceTable ExecuteScanNode(ExecRuntimeState &state, const ExecNode &node) {
 // ============================================================================
 
 DeviceTable ExecuteFilterNode(ExecRuntimeState &state, const ExecNode &node) {
+    CheckQueryCancelled(state.exec_ctx.client);
+    if (state.use_morsel_pipeline) {
+        DeviceTable morsel_out;
+        if (TryExecuteMorselScanFilterProjPipeline(state, node, morsel_out)) {
+            return morsel_out;
+        }
+    }
     // F9: Fused QUALIFY ROW_NUMBER() / RANK() / DENSE_RANK() <= K Top-K directly over
     // the WINDOW child's input without materializing wide non-surviving rows.
     if (node.children.size() == 1u && node.children[0] &&
-        node.children[0]->kind == ExecNodeKind::WINDOW) {
+        node.children[0]->kind == ExecNodeKind::WINDOW &&
+        !(state.dag_cte_cache != nullptr &&
+          state.dag_cte_cache->FindBinding(*node.children[0]) != nullptr)) {
         DeviceTable qualify_out;
         if (TryExecuteQualifyTopKFilter(state, node, qualify_out)) {
             return qualify_out;
@@ -1464,6 +1481,44 @@ DeviceTable ExecuteProjectionNodeWithInput(ExecRuntimeState &state, const ExecNo
         }
     }
 
+    auto compute_table_scope_key = [](const DeviceTable &tbl) -> uint64_t {
+        uint64_t h = 0xCBF29CE484222325ULL;
+        auto mix = [&](uint64_t v) {
+            h ^= v;
+            h *= 0x100000001B3ULL;
+        };
+        mix(tbl.row_count);
+        mix(static_cast<uint64_t>(tbl.columns.size()));
+        mix(tbl.has_filter_bitmask ? 1ULL : 0ULL);
+        if (tbl.has_filter_bitmask) {
+            mix(tbl.filter_bitmask.AllocId());
+            mix(tbl.has_filter_surviving_count ? tbl.filter_surviving_count : 0ULL);
+        }
+        for (size_t c = 0u; c < tbl.columns.size(); ++c) {
+            const DeviceColumn &col = tbl.columns[c];
+            mix(static_cast<uint64_t>(col.storage_kind));
+            if (col.IsStoreRef()) {
+                mix(col.ref_table_hash);
+                mix(static_cast<uint64_t>(col.ref_col_idx));
+                mix(col.indexed_row_ids.AllocId());
+                mix(col.dict_codes.AllocId());
+            } else {
+                mix(col.data.AllocId());
+                mix(col.offsets.AllocId());
+                mix(col.lengths.AllocId());
+                mix(col.dict_codes.AllocId());
+            }
+            mix(col.valid_bits.AllocId());
+            if (col.valid_bits.Empty() && col.borrowed_valid_bits != nullptr) {
+                mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(col.borrowed_valid_bits)));
+            }
+            if (c < tbl.bindings.size()) {
+                mix(PackBindingKey(tbl.bindings[c]));
+            }
+        }
+        return (h == 0ULL) ? 1ULL : h;
+    };
+
     auto eval_proj = [&]() -> DeviceTable {
         DeviceTable out;
         out.row_count = input.row_count;
@@ -1473,6 +1528,8 @@ DeviceTable ExecuteProjectionNodeWithInput(ExecRuntimeState &state, const ExecNo
         out.columns.reserve(node.expressions.size());
         std::unordered_map<const Expression *, size_t, CseExprKeyHash, CseExprKeyEqual> cse_cache;
         cse_cache.reserve(node.expressions.size());
+        const uint64_t plan_table_scope =
+            (state.dag_cte_cache != nullptr) ? compute_table_scope_key(input) : 0ULL;
         for (size_t i = 0; i < node.expressions.size(); ++i) {
             const Expression &e = *node.expressions[i];
             const ExpressionClass ecls = e.GetExpressionClass();
@@ -1500,6 +1557,7 @@ DeviceTable ExecuteProjectionNodeWithInput(ExecRuntimeState &state, const ExecNo
                 }
             }
             const bool cse_ok = IsExprEligibleForCse(e);
+            uint64_t plan_cse_key = 0ULL;
             if (cse_ok) {
                 std::unordered_map<const Expression *, size_t, CseExprKeyHash,
                                    CseExprKeyEqual>::const_iterator cit = cse_cache.find(&e);
@@ -1507,12 +1565,32 @@ DeviceTable ExecuteProjectionNodeWithInput(ExecRuntimeState &state, const ExecNo
                     out.columns.push_back(ShareColumn(out.columns[cit->second]));
                     continue;
                 }
+                if (state.dag_cte_cache != nullptr && plan_table_scope != 0ULL) {
+                    plan_cse_key = ComputePlanScopedExprCseKey(e);
+                    if (plan_cse_key != 0ULL) {
+                        DeviceColumn cached_col;
+                        if (state.dag_cte_cache->TryFetchCseColumn(plan_table_scope, plan_cse_key,
+                                                                   cached_col, &e) &&
+                            cached_col.row_count == input.row_count &&
+                            cached_col.logical_type == e.return_type) {
+                            const size_t hit_idx = out.columns.size();
+                            out.columns.push_back(std::move(cached_col));
+                            cse_cache[&e] = hit_idx;
+                            continue;
+                        }
+                    }
+                }
             }
             const size_t out_idx = out.columns.size();
             out.columns.push_back(
                 EvaluateExprOnGpu(state, input, e, ExprLoweringSite::PROJECTION));
             if (cse_ok) {
                 cse_cache[&e] = out_idx;
+                if (state.dag_cte_cache != nullptr && plan_table_scope != 0ULL &&
+                    plan_cse_key != 0ULL) {
+                    state.dag_cte_cache->StoreCseColumn(plan_table_scope, plan_cse_key,
+                                                        out.columns[out_idx], &e);
+                }
             }
         }
         return out;
@@ -1986,6 +2064,13 @@ bool TryExecuteHostCompressSortDecompressBypass(ExecRuntimeState &state,
 } // namespace
 
 DeviceTable ExecuteProjectionNode(ExecRuntimeState &state, const ExecNode &node) {
+    CheckQueryCancelled(state.exec_ctx.client);
+    if (state.use_morsel_pipeline) {
+        DeviceTable morsel_out;
+        if (TryExecuteMorselScanFilterProjPipeline(state, node, morsel_out)) {
+            return morsel_out;
+        }
+    }
     if (node.is_scalar_subquery_error_guard) {
         DeviceTable guard_out;
         if (TryExecuteScalarSubqueryErrorGuardProjection(state, node, guard_out)) {

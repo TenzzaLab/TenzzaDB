@@ -2,6 +2,7 @@
 // Variant A5 bounded-VRAM streaming tile radix-partitioned group-by kernels and host orchestrator.
 
 #include "ops/agg/grouped_agg_internal.hpp"
+#include "runtime/cancellation.hpp"
 
 namespace tenzza::agg {
 namespace {
@@ -13,7 +14,8 @@ namespace {
 __global__ void A5GlobalHistogramKernel(GaggKeySet keys, const uint64_t *global_filter,
                                         const uint32_t *d_src_rows_or_null, uint64_t num_rows,
                                         uint32_t bit_shift, uint32_t num_parts,
-                                        uint16_t *d_row_part_or_null, uint32_t *d_part_counts) {
+                                        uint16_t *d_row_part_or_null, uint32_t *d_part_counts,
+                                        const volatile uint32_t *d_abort_flag = nullptr) {
     __shared__ uint32_t s_hist[1024u];
     const uint32_t tid = threadIdx.x;
     for (uint32_t p = tid; p < num_parts; p += kBlockThreads) s_hist[p] = 0u;
@@ -21,8 +23,12 @@ __global__ void A5GlobalHistogramKernel(GaggKeySet keys, const uint64_t *global_
 
     const uint32_t part_mask = num_parts - 1u;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    uint32_t cancel_iter = 0u;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid; i < num_rows;
-         i += stride) {
+         i += stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 1023u) == 0u && tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag)) {
+            break;
+        }
         const uint32_t r = d_src_rows_or_null ? d_src_rows_or_null[i] : static_cast<uint32_t>(i);
         if (global_filter != nullptr && !RowIsValid(global_filter, r)) {
             if (d_row_part_or_null != nullptr) d_row_part_or_null[i] = 0xFFFFu;
@@ -45,10 +51,15 @@ __global__ void A5GlobalScatterKernel(GaggKeySet keys, const uint64_t *global_fi
                                       const uint32_t *d_src_rows_or_null, uint64_t num_rows,
                                       uint32_t bit_shift, uint32_t part_mask,
                                       const uint16_t *d_row_part_or_null,
-                                      uint32_t *d_part_cursors, uint32_t *d_out_rows) {
+                                      uint32_t *d_part_cursors, uint32_t *d_out_rows,
+                                      const volatile uint32_t *d_abort_flag = nullptr) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    uint32_t cancel_iter = 0u;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < num_rows;
-         i += stride) {
+         i += stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 1023u) == 0u && tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag)) {
+            return;
+        }
         const uint32_t r = d_src_rows_or_null ? d_src_rows_or_null[i] : static_cast<uint32_t>(i);
         uint32_t p = 0u;
         if (d_row_part_or_null != nullptr) {
@@ -103,10 +114,15 @@ __global__ void A5PackValidSliceKernel(const uint8_t *d_val_u8, uint64_t out_off
 __global__ void A5TileHistogramKernel(GaggKeySet keys, const uint64_t *global_filter,
                                       const uint32_t *d_src_rows_or_null, uint64_t base_row,
                                       uint64_t tile_len, uint32_t bit_shift, uint32_t part_mask,
-                                      uint16_t *d_tile_part, uint32_t *d_part_counts) {
+                                      uint16_t *d_tile_part, uint32_t *d_part_counts,
+                                      const volatile uint32_t *d_abort_flag = nullptr) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    uint32_t cancel_iter = 0u;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < tile_len;
-         i += stride) {
+         i += stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 1023u) == 0u && tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag)) {
+            return;
+        }
         const uint32_t r =
             d_src_rows_or_null ? d_src_rows_or_null[i] : static_cast<uint32_t>(base_row + i);
         if (global_filter != nullptr && !RowIsValid(global_filter, r)) {
@@ -135,10 +151,15 @@ __global__ void A5SmallExclusiveSumKernel(const uint32_t *d_counts, uint32_t num
 
 __global__ void A5TileScatterKernel(const uint32_t *d_src_rows_or_null, uint64_t base_row,
                                     uint64_t tile_len, const uint16_t *d_tile_part,
-                                    uint32_t *d_cursors, uint32_t *d_sorted_rows) {
+                                    uint32_t *d_cursors, uint32_t *d_sorted_rows,
+                                    const volatile uint32_t *d_abort_flag = nullptr) {
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    uint32_t cancel_iter = 0u;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < tile_len;
-         i += stride) {
+         i += stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 1023u) == 0u && tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag)) {
+            return;
+        }
         const uint16_t p = d_tile_part[i];
         if (p == 0xFFFFu) continue;
         const uint32_t pos = atomicAdd(&d_cursors[p], 1u);
@@ -1094,6 +1115,11 @@ int32_t SubPartitionBucketOnDevice(hipStream_t stream, uint8_t *h_meta,
 int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *plan,
                               TenzzaAggResultDesc *result, int32_t device_id,
                               ScratchBudgetTracker &tracker) {
+    if (tenzza::runtime::IsActiveThreadCancelled()) {
+        return TENZZA_ERR_CANCELLED;
+    }
+    const volatile uint32_t *d_cancel_flag = tenzza::runtime::GetActiveThreadCancelFlag();
+
     if (ctx.active_row_count > 0ULL && !ctx.has_any_distinct) {
         bool l2_handled = false;
         const int32_t l2_rc = RunL2RadixGroupBy(ctx, plan, result, device_id, tracker,
@@ -1172,7 +1198,8 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
         const uint32_t ngrid = std::max<uint32_t>(1u, GridBlocksFor(n));
         A5GlobalHistogramKernel<<<ngrid, kBlockThreads, 0, stream>>>(
             ctx.keys, ctx.aggs.global_filter, d_act_rows, n, 0u, num_parts,
-            d_row_part.ptr ? d_row_part.As<uint16_t>() : nullptr, d_counts.As<uint32_t>());
+            d_row_part.ptr ? d_row_part.As<uint16_t>() : nullptr, d_counts.As<uint32_t>(),
+            d_cancel_flag);
         A5SmallExclusiveSumKernel<<<1u, 1u, 0, stream>>>(
             d_counts.As<uint32_t>(), num_parts, d_offsets.As<uint32_t>(), d_cursors.As<uint32_t>());
         const size_t part_off_bytes = static_cast<size_t>(num_parts + 1u) * sizeof(uint32_t);
@@ -1181,6 +1208,9 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
                                    hipMemcpyDeviceToHost, stream)) ||
             !SyncStream(stream)) {
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        if (tenzza::runtime::IsActiveThreadCancelled()) {
+            return TENZZA_ERR_CANCELLED;
         }
         std::memcpy(h_part_offsets.data(), h_meta, part_off_bytes);
         ctx.pending_default_stream_work = false;
@@ -1198,9 +1228,12 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
             A5GlobalScatterKernel<<<ngrid, kBlockThreads, 0, stream>>>(
                 ctx.keys, ctx.aggs.global_filter, d_act_rows, n, 0u, num_parts - 1u,
                 d_row_part.ptr ? d_row_part.As<uint16_t>() : nullptr, d_cursors.As<uint32_t>(),
-                d_all_part_rows.As<uint32_t>());
+                d_all_part_rows.As<uint32_t>(), d_cancel_flag);
             if (HipFail(hipGetLastError()) || !SyncStream(stream)) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            if (tenzza::runtime::IsActiveThreadCancelled()) {
+                return TENZZA_ERR_CANCELLED;
             }
             pure_gpu_mode = true;
         }
@@ -1264,6 +1297,9 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
         }
 
         for (uint32_t p = 0u; p < num_parts; ++p) {
+            if (tenzza::runtime::IsActiveThreadCancelled()) {
+                return TENZZA_ERR_CANCELLED;
+            }
             const uint32_t b = h_part_offsets[p];
             const uint32_t e = h_part_offsets[p + 1u];
             if (e <= b) continue;
@@ -1283,6 +1319,9 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
                     stream, h_meta, ctx, d_prows, np, pbits, 4u, d_sub_rows, h_sub_off, tracker);
                 if (src != TENZZA_AGG_OK) return src;
                 for (uint32_t sp = 0u; sp < 16u; ++sp) {
+                    if (tenzza::runtime::IsActiveThreadCancelled()) {
+                        return TENZZA_ERR_CANCELLED;
+                    }
                     const uint32_t sb = h_sub_off[sp];
                     const uint32_t se = h_sub_off[sp + 1u];
                     if (se <= sb) continue;
@@ -1401,6 +1440,9 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
         auto *h_sorted = h_sorted_pin.As<uint32_t>();
 
         for (uint64_t start = 0ULL; start < n; start += tile_rows) {
+            if (tenzza::runtime::IsActiveThreadCancelled()) {
+                return TENZZA_ERR_CANCELLED;
+            }
             const uint64_t m = std::min<uint64_t>(static_cast<uint64_t>(tile_rows), n - start);
             if (HipFail(hipMemsetAsync(d_counts.ptr, 0,
                                        static_cast<size_t>(num_parts) * sizeof(uint32_t), stream))) {
@@ -1410,19 +1452,22 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
             const uint32_t *tile_src = d_act_rows ? (d_act_rows + start) : nullptr;
             A5TileHistogramKernel<<<grid, kBlockThreads, 0, stream>>>(
                 ctx.keys, ctx.aggs.global_filter, tile_src, start, m, 0u, num_parts - 1u,
-                d_tile_part.As<uint16_t>(), d_counts.As<uint32_t>());
+                d_tile_part.As<uint16_t>(), d_counts.As<uint32_t>(), d_cancel_flag);
             A5SmallExclusiveSumKernel<<<1u, 1u, 0, stream>>>(
                 d_counts.As<uint32_t>(), num_parts, d_offsets.As<uint32_t>(),
                 d_cursors.As<uint32_t>());
             A5TileScatterKernel<<<grid, kBlockThreads, 0, stream>>>(
                 tile_src, start, m, d_tile_part.As<uint16_t>(), d_cursors.As<uint32_t>(),
-                d_sorted.As<uint32_t>());
+                d_sorted.As<uint32_t>(), d_cancel_flag);
             if (HipFail(hipGetLastError()) ||
                 HipFail(hipMemcpyAsync(h_off, d_offsets.ptr,
                                        static_cast<size_t>(num_parts + 1u) * sizeof(uint32_t),
                                        hipMemcpyDeviceToHost, stream)) ||
                 HipFail(hipStreamSynchronize(stream))) {
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            if (tenzza::runtime::IsActiveThreadCancelled()) {
+                return TENZZA_ERR_CANCELLED;
             }
             const uint32_t passing = h_off[num_parts];
             if (passing == 0u) continue;
@@ -1447,6 +1492,9 @@ int32_t RunA5RadixPartitioned(const GaggResolvedContext &ctx, const TenzzaAggPla
     std::vector<std::vector<uint32_t>> h_varchar_best(ctx.aggs.num_aggs);
 
     for (uint32_t p = 0u; p < num_parts; ++p) {
+        if (tenzza::runtime::IsActiveThreadCancelled()) {
+            return TENZZA_ERR_CANCELLED;
+        }
         if (h_buckets[p].empty()) continue;
 
         const uint64_t np = h_buckets[p].size();

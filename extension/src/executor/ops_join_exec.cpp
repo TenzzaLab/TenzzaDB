@@ -464,6 +464,7 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
                                    const LateProbePayloadOverride *late_override,
                                    const TenzzaJoinBloomFilterHandle *sip_bloom,
                                    bool sip_bloom_on_lhs) {
+    CheckQueryCancelled(state.exec_ctx.client);
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasHashJoin()) {
         throw NotImplementedException(
@@ -710,7 +711,8 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
         sip_bloom = nullptr;
     }
 
-    // Build optional L2-bounded Blocked Bloom & ZoneMap filter for Spec J4 when not supplied.
+    // Build optional L2-bounded Blocked Bloom & ZoneMap filter for Spec J4 or when
+    // GpuPostOptimizer marked `node.opt_prefer_sip_pushdown` on an HBM-scale probe join.
     ScopedJoinBloomFilter bloom;
     const bool want_spec_bloom =
         use_spec && num_equi > 0u && !wide_keys &&
@@ -718,7 +720,14 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
          (variant_hint == TENZZA_JOIN_VARIANT_AUTO &&
           (join_kind == TENZZA_JOIN_SEMI || join_kind == TENZZA_JOIN_ANTI ||
            join_kind == TENZZA_JOIN_MARK)));
-    if (want_spec_bloom && !sip_bloom) {
+    const bool want_opt_sip_bloom =
+        node.opt_prefer_sip_pushdown && num_equi > 0u && !wide_keys &&
+        variant_hint == TENZZA_JOIN_VARIANT_AUTO && api.join_bloom_build != nullptr &&
+        build_src.row_count > 4096ULL && probe_src.row_count >= build_src.row_count * 4ULL &&
+        (join_kind == TENZZA_JOIN_INNER || join_kind == TENZZA_JOIN_SEMI ||
+         join_kind == TENZZA_JOIN_ANTI || join_kind == TENZZA_JOIN_LEFT);
+    if ((want_spec_bloom || want_opt_sip_bloom) && !sip_bloom) {
+        CheckQueryCancelled(state.exec_ctx.client);
         const int32_t brc = api.join_bloom_build(
             &build_desc, &key_specs[0], static_cast<uint32_t>(key_specs.size()), &bloom.handle,
             state.device_id);
@@ -812,6 +821,7 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
     std::memset(&res, 0, sizeof(res));
 
     for (int attempt = 0; attempt < 8; ++attempt) {
+        CheckQueryCancelled(state.exec_ctx.client);
         std::memset(&res, 0, sizeof(res));
         res.capacity_pairs = cap_pairs;
         if (is_mark) {
@@ -994,6 +1004,7 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
     }
 
     if (post_filter_residual && out_n > 0ULL) {
+        CheckQueryCancelled(state.exec_ctx.client);
         // Late-gather ONLY columns referenced by join_predicate (never wide unreferenced
         // payload columns!), filter, remap row IDs, then gather projected outputs for final_n!
         std::unordered_set<uint64_t> pred_used;
@@ -1108,6 +1119,7 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
 // payload columns + replays peeled projections on ONLY the K surviving output rows.
 bool TryExecuteTopNOverJoin(ExecRuntimeState &state, const ExecNode &topn_node,
                             DeviceTable &out_table) {
+    CheckQueryCancelled(state.exec_ctx.client);
     if (topn_node.kind != ExecNodeKind::TOP_N || !state.forced_variant.empty() ||
         !topn_node.has_limit || topn_node.limit_val <= 0LL || topn_node.orders.empty() ||
         topn_node.children.size() != 1u || !topn_node.children[0]) {

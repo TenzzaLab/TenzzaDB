@@ -13,7 +13,7 @@ extern "C" {
 #endif
 
 #define TENZZA_ABI_VERSION 1u
-#define TENZZA_ABI_MINOR 1u
+#define TENZZA_ABI_MINOR 2u
 
 typedef enum TenzzaStatus {
     TENZZA_OK = 0,
@@ -26,7 +26,8 @@ typedef enum TenzzaStatus {
     TENZZA_ERR_BUFFER_TOO_SMALL = -7,
     TENZZA_ERR_NON_BINARY_COLLATION = -8,
     TENZZA_ERR_CORRUPT_INPUT = -9,
-    TENZZA_ERR_DEVICE = -10
+    TENZZA_ERR_DEVICE = -10,
+    TENZZA_ERR_CANCELLED = -11
 } TenzzaStatus;
 
 /* GPU compute backend identifier (reserves Metal for Apple Silicon UMA). */

@@ -435,6 +435,9 @@ inline bool TryAssignChunkGroupIdsHash(ExecRuntimeState &state,
 
     const int32_t jrc =
         api.join_core_eval(&build_desc, &work_desc, &jplan, &jres, state.device_id);
+    if (jrc == TENZZA_ERR_CANCELLED) {
+        throw InterruptException();
+    }
     if (jrc != TENZZA_JOIN_OK || jres.out_match_count != rows) {
         return false;
     }

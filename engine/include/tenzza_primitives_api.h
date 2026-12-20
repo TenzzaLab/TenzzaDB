@@ -24,7 +24,8 @@ typedef enum TenzzaPrimStatus {
     TENZZA_PRIM_ERR_DEVICE_ALLOC = -3,
     TENZZA_PRIM_ERR_KERNEL_LAUNCH = -4,
     TENZZA_PRIM_ERR_OVERFLOW = -5,
-    TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS = -6
+    TENZZA_PRIM_ERR_EMPTY_OR_BOUNDS = -6,
+    TENZZA_PRIM_ERR_CANCELLED = -7
 } TenzzaPrimStatus;
 
 typedef enum TenzzaPrimAggKind {
@@ -424,6 +425,136 @@ int32_t tenzza_prim_nested_encode_sort_key(const TenzzaColumnView *src_nested,
 int32_t tenzza_prim_hash_nested_column(const TenzzaColumnView *src_nested,
                                        uint64_t *d_hashes_out,
                                        int32_t device_id);
+
+/* --- M3 Cooperative GPU CancellationToken C ABI (Host Atomic + Mapped Device Flag) --- */
+
+/* Allocates a host+mapped-device cancellation token for device_id (zero-copy visible to kernels). */
+int32_t tenzza_cancel_token_create(int32_t device_id, uint64_t *token_handle_out);
+
+/* Triggers cancellation asynchronously (lock-free, no GPU sync; aborts kernels/morsels/waits <2ms). */
+int32_t tenzza_cancel_token_trigger(uint64_t token_handle);
+
+/* Returns 1 if token_handle has been triggered, 0 otherwise (safe on 0 handle). */
+int32_t tenzza_cancel_token_is_cancelled(uint64_t token_handle);
+
+/* Returns the device-mapped volatile uint32_t abort flag pointer for kernel/morsel polling. */
+int32_t tenzza_cancel_token_device_flag(uint64_t token_handle,
+                                        const volatile uint32_t **d_flag_out);
+
+/* Binds (or unbinds when 0) token_handle to the current host thread for implicit operator lookup. */
+int32_t tenzza_cancel_token_bind_thread(uint64_t token_handle);
+
+/* Destroys token_handle and releases its mapped pinned flag (safe no-op on 0 handle). */
+int32_t tenzza_cancel_token_destroy(uint64_t token_handle);
+
+/* --- M3 VRAM-Aware GpuAdmissionGate C ABI --- */
+
+typedef enum TenzzaAdmissionLane {
+    TENZZA_ADMISSION_LANE_FAST = 0,
+    TENZZA_ADMISSION_LANE_HEAVY = 1,
+    TENZZA_ADMISSION_LANE_MORSEL_SPILL = 2
+} TenzzaAdmissionLane;
+
+typedef struct TenzzaAdmissionRequest {
+    uint64_t query_id;
+    uint64_t estimated_vram_bytes;
+    uint64_t cancel_token_handle;
+    uint32_t timeout_ms;
+    uint8_t allow_morsel_spill;
+    uint8_t _pad[3];
+} TenzzaAdmissionRequest;
+
+typedef struct TenzzaAdmissionGrant {
+    uint64_t grant_id;
+    uint64_t granted_vram_bytes;
+    uint64_t recommended_morsel_rows;
+    uint8_t lane;                /* TenzzaAdmissionLane */
+    uint8_t use_morsel_pipeline; /* 1 when admission recommends morsel streaming */
+    uint8_t _pad[6];
+} TenzzaAdmissionGrant;
+
+typedef struct TenzzaAdmissionStats {
+    uint64_t fast_lane_admitted;
+    uint64_t heavy_lane_admitted;
+    uint64_t morsel_spill_admitted;
+    uint64_t queued_waiters;
+    uint64_t total_wait_events;
+    uint64_t cancelled_while_waiting;
+    uint64_t active_grants;
+    uint64_t reserved_vram_bytes;
+} TenzzaAdmissionStats;
+
+/* Acquires a VRAM-aware admission grant; queues heavy queries interruptibly via cancel_token_handle. */
+int32_t tenzza_admission_acquire(int32_t device_id,
+                                 const TenzzaAdmissionRequest *req,
+                                 TenzzaAdmissionGrant *grant_out);
+
+/* Releases a previously acquired admission grant (safe no-op on grant_id == 0). */
+int32_t tenzza_admission_release(int32_t device_id, uint64_t grant_id);
+
+/* Queries live GpuAdmissionGate counters for device_id. */
+int32_t tenzza_admission_stats(int32_t device_id, TenzzaAdmissionStats *stats_out);
+
+/* --- M3 MorselPipeline & Multi-Stream StreamRing C ABI --- */
+
+typedef struct TenzzaMorselPlan {
+    uint64_t total_rows;
+    uint64_t morsel_rows;                /* RowGroup-aligned 1M..4M target (or total_rows on fast path) */
+    uint32_t num_streams;                /* 2..3 overlapped streams in StreamRing */
+    uint8_t adaptive_resident_fast_path; /* 1 = VRAM-resident whole-table zero-overhead path */
+    uint8_t force_morsel_mode;
+    uint8_t _pad[2];
+    uint64_t estimated_vram_bytes;
+    uint64_t available_vram_bytes;
+} TenzzaMorselPlan;
+
+typedef struct TenzzaMorselRange {
+    uint32_t morsel_idx;
+    uint32_t stream_slot;
+    uint64_t row_offset;
+    uint64_t row_count;
+} TenzzaMorselRange;
+
+/* Computes RowGroup-aligned morsel sizing and adaptive whole-table resident fast-path eligibility. */
+int32_t tenzza_morsel_plan_compute(int32_t device_id,
+                                   uint64_t total_rows,
+                                   uint32_t bytes_per_row,
+                                   uint8_t is_vram_resident,
+                                   uint8_t force_morsel,
+                                   TenzzaMorselPlan *plan_out);
+
+/* Creates a 2..3 stream ring with pooled synchronization events for overlapped morsel execution. */
+int32_t tenzza_stream_ring_create(int32_t device_id,
+                                  uint32_t num_streams,
+                                  uint64_t *ring_handle_out);
+
+/* Returns opaque TenzzaStream handle for slot (0 <= slot < num_streams). */
+int32_t tenzza_stream_ring_get_stream(uint64_t ring_handle,
+                                      uint32_t slot,
+                                      TenzzaStream *stream_out);
+
+/* Records completion event on slot and waits cooperatively (polling cancel_token_handle <2ms). */
+int32_t tenzza_stream_ring_record_and_wait(uint64_t ring_handle,
+                                           uint32_t slot,
+                                           uint64_t cancel_token_handle);
+
+/* Waits cooperatively for all active streams in ring_handle (aborts <2ms on cancellation). */
+int32_t tenzza_stream_ring_sync_all(uint64_t ring_handle, uint64_t cancel_token_handle);
+
+/* Destroys stream ring and releases streams/events (safe no-op on 0 handle). */
+int32_t tenzza_stream_ring_destroy(uint64_t ring_handle);
+
+/* --- M3 Fast Pinned D2H Batch Transfer C ABI (Arrow/ADBC/Polars DataChunk acceleration) --- */
+
+/* Copies num_bufs device buffers into pageable host destinations via a reusable double-buffered
+ * pinned host ring (or direct UMA memcpy when DeviceProfile.unified_memory == 1), checking
+ * cancel_token_handle between chunks. Returns TENZZA_PRIM_ERR_CANCELLED if aborted. */
+int32_t tenzza_memcpy_d2h_pinned_batch(int32_t device_id,
+                                       void *const *h_dsts,
+                                       const void *const *d_srcs,
+                                       const uint64_t *bytes_arr,
+                                       uint32_t num_bufs,
+                                       uint64_t cancel_token_handle);
 
 #ifdef __cplusplus
 }

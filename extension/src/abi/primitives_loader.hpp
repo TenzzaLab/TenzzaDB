@@ -124,6 +124,30 @@ struct PrimitivesApiTable {
     decltype(&tenzza_prim_nested_encode_sort_key) nested_encode_sort_key;
     decltype(&tenzza_prim_hash_nested_column) hash_nested_column;
 
+    // M3 Cooperative CancellationToken (6 symbols)
+    decltype(&tenzza_cancel_token_create) cancel_token_create;
+    decltype(&tenzza_cancel_token_trigger) cancel_token_trigger;
+    decltype(&tenzza_cancel_token_is_cancelled) cancel_token_is_cancelled;
+    decltype(&tenzza_cancel_token_device_flag) cancel_token_device_flag;
+    decltype(&tenzza_cancel_token_bind_thread) cancel_token_bind_thread;
+    decltype(&tenzza_cancel_token_destroy) cancel_token_destroy;
+
+    // M3 VRAM-Aware GpuAdmissionGate (3 symbols)
+    decltype(&tenzza_admission_acquire) admission_acquire;
+    decltype(&tenzza_admission_release) admission_release;
+    decltype(&tenzza_admission_stats) admission_stats;
+
+    // M3 MorselPipeline & Multi-Stream StreamRing (6 symbols)
+    decltype(&tenzza_morsel_plan_compute) morsel_plan_compute;
+    decltype(&tenzza_stream_ring_create) stream_ring_create;
+    decltype(&tenzza_stream_ring_get_stream) stream_ring_get_stream;
+    decltype(&tenzza_stream_ring_record_and_wait) stream_ring_record_and_wait;
+    decltype(&tenzza_stream_ring_sync_all) stream_ring_sync_all;
+    decltype(&tenzza_stream_ring_destroy) stream_ring_destroy;
+
+    // M3 Fast Pinned D2H Batch Transfer (1 symbol)
+    decltype(&tenzza_memcpy_d2h_pinned_batch) memcpy_d2h_pinned_batch;
+
     PrimitivesApiTable()
         : library_loaded(false),
           abi_version(0),
@@ -176,7 +200,23 @@ struct PrimitivesApiTable {
           gather_nested_column(nullptr),
           free_nested_column(nullptr),
           nested_encode_sort_key(nullptr),
-          hash_nested_column(nullptr) {}
+          hash_nested_column(nullptr),
+          cancel_token_create(nullptr),
+          cancel_token_trigger(nullptr),
+          cancel_token_is_cancelled(nullptr),
+          cancel_token_device_flag(nullptr),
+          cancel_token_bind_thread(nullptr),
+          cancel_token_destroy(nullptr),
+          admission_acquire(nullptr),
+          admission_release(nullptr),
+          admission_stats(nullptr),
+          morsel_plan_compute(nullptr),
+          stream_ring_create(nullptr),
+          stream_ring_get_stream(nullptr),
+          stream_ring_record_and_wait(nullptr),
+          stream_ring_sync_all(nullptr),
+          stream_ring_destroy(nullptr),
+          memcpy_d2h_pinned_batch(nullptr) {}
 
     bool HasDeviceMemoryApi() const {
         return library_loaded && device_alloc != nullptr && device_free != nullptr &&
@@ -220,6 +260,29 @@ struct PrimitivesApiTable {
         return library_loaded && gather_nested_column != nullptr &&
                free_nested_column != nullptr && nested_encode_sort_key != nullptr &&
                hash_nested_column != nullptr;
+    }
+
+    bool HasCancelTokenApi() const {
+        return library_loaded && cancel_token_create != nullptr &&
+               cancel_token_trigger != nullptr && cancel_token_is_cancelled != nullptr &&
+               cancel_token_device_flag != nullptr && cancel_token_bind_thread != nullptr &&
+               cancel_token_destroy != nullptr;
+    }
+
+    bool HasAdmissionApi() const {
+        return library_loaded && admission_acquire != nullptr &&
+               admission_release != nullptr && admission_stats != nullptr;
+    }
+
+    bool HasMorselPipelineApi() const {
+        return library_loaded && morsel_plan_compute != nullptr &&
+               stream_ring_create != nullptr && stream_ring_get_stream != nullptr &&
+               stream_ring_record_and_wait != nullptr && stream_ring_sync_all != nullptr &&
+               stream_ring_destroy != nullptr;
+    }
+
+    bool HasPinnedD2HBatchApi() const {
+        return library_loaded && memcpy_d2h_pinned_batch != nullptr;
     }
 };
 

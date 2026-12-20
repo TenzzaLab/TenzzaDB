@@ -6,9 +6,10 @@
      on libtenzza_engine.so, tenzza.duckdb_extension, and tenzza_server.
      (Note: CUDA builds use CUDA_RUNTIME_LIBRARY Static, so libcudart.so is NOT
       required in DT_NEEDED.)
-  3. Complete exported C ABI surface (>= 100 tenzza_* exports covering version,
-     primitives, storage, expr, string, agg incl. 3 resident fixed-agg fast
-     paths, join, sort, window, and setop).
+  3. Complete exported C ABI surface (>= 148 tenzza_* exports covering version,
+     primitives incl. M3 cancellation/admission/morsel/stream-ring/pinned-D2H,
+     storage, expr, string, agg incl. 3 resident fixed-agg fast paths, join,
+     sort, window, and setop).
   4. Optional multi-SM / multi-GFX release fatbin verification (--require-fatbin).
 """
 
@@ -38,7 +39,7 @@ DEFAULT_EXTENSION = (
 )
 DEFAULT_SERVER = REPO_ROOT / "engine" / "server" / "build" / "tenzza_server"
 
-MIN_EXPORTED_TENZZA_SYMBOLS = 100
+MIN_EXPORTED_TENZZA_SYMBOLS = 148
 
 REQUIRED_TENZZA_SYMBOLS: tuple[str, ...] = (
     # Version & device probe (tenzza_version.h)
@@ -55,6 +56,26 @@ REQUIRED_TENZZA_SYMBOLS: tuple[str, ...] = (
     "tenzza_device_alloc",
     "tenzza_device_free",
     "tenzza_device_vram_stats",
+    # M3 CancellationToken (tenzza_primitives_api.h)
+    "tenzza_cancel_token_create",
+    "tenzza_cancel_token_trigger",
+    "tenzza_cancel_token_is_cancelled",
+    "tenzza_cancel_token_device_flag",
+    "tenzza_cancel_token_bind_thread",
+    "tenzza_cancel_token_destroy",
+    # M3 GpuAdmissionGate (tenzza_primitives_api.h)
+    "tenzza_admission_acquire",
+    "tenzza_admission_release",
+    "tenzza_admission_stats",
+    # M3 MorselPipeline & StreamRing (tenzza_primitives_api.h)
+    "tenzza_morsel_plan_compute",
+    "tenzza_stream_ring_create",
+    "tenzza_stream_ring_get_stream",
+    "tenzza_stream_ring_record_and_wait",
+    "tenzza_stream_ring_sync_all",
+    "tenzza_stream_ring_destroy",
+    # M3 Fast Pinned D2H Batch Transfer (tenzza_primitives_api.h)
+    "tenzza_memcpy_d2h_pinned_batch",
     # Pure storage & codecs (tenzza_storage_api.h)
     "tenzza_storage_column_store_api",
     "tenzza_storage_arena_pool_stats",

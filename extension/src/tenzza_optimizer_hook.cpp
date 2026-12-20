@@ -8,6 +8,7 @@
 #include "executor/table_cache_invalidation.hpp"
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_pushdown.hpp"
+#include "planner/gpu_post_optimizer.hpp"
 #include "planner/kernel_registry.hpp"
 #include "planner/semantic_filter_provenance.hpp"
 #include "storage/gpu_column_store_loader.hpp"
@@ -40,6 +41,7 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_execute.hpp"
+#include "duckdb/planner/operator/logical_explain.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_prepare.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
@@ -69,6 +71,7 @@ constexpr const char *TENZZA_PLAN_JSON_FUNCTION = "tenzza_plan_json";
 constexpr const char *TENZZA_LAST_PROFILE_JSON_FUNCTION = "tenzza_last_profile_json";
 constexpr const char *TENZZA_LAST_PROFILE_TEXT_FUNCTION = "tenzza_last_profile_text";
 constexpr const char *TENZZA_MEMORY_STATS_FUNCTION = "tenzza_memory_stats";
+constexpr const char *TENZZA_ADMISSION_STATS_FUNCTION = "tenzza_admission_stats";
 
 bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op);
 
@@ -124,7 +127,7 @@ bool PlanContainsStatusFunction(const LogicalOperator &op) {
             get.function.name == TENZZA_TZDB_SUBSTREAM_STATS_FUNCTION ||
             get.function.name == TENZZA_SCAN_TZDB_FUNCTION ||
             get.function.name == TENZZA_PLAN_JSON_FUNCTION ||
-            get.function.name == TENZZA_MEMORY_STATS_FUNCTION) {
+            get.function.name == TENZZA_MEMORY_STATS_FUNCTION || get.function.name == TENZZA_ADMISSION_STATS_FUNCTION) {
             return true;
         }
     }
@@ -166,7 +169,7 @@ bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op) {
             scan.function.name == TENZZA_TZDB_INFO_FUNCTION ||
             scan.function.name == TENZZA_TZDB_SUBSTREAM_STATS_FUNCTION ||
             scan.function.name == TENZZA_PLAN_JSON_FUNCTION ||
-            scan.function.name == TENZZA_MEMORY_STATS_FUNCTION ||
+            scan.function.name == TENZZA_MEMORY_STATS_FUNCTION || scan.function.name == TENZZA_ADMISSION_STATS_FUNCTION ||
             (scan.function.name == TENZZA_SCAN_TZDB_FUNCTION &&
              !IsCompanionFallbackTzdbBindData(scan.bind_data.get()))) {
             return true;
@@ -745,6 +748,18 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
             }
         }
         return;
+    }
+
+    const bool is_explain_standard =
+        is_explain &&
+        plan->Cast<LogicalExplain>().explain_type != ExplainType::EXPLAIN_ANALYZE;
+    if (!is_explain_standard && frag_target) {
+        try {
+            GpuPostOptStats post_opt_stats;
+            RunGpuPostOptimizer(input.context, frag_target, gpu_dev_id, &post_opt_stats);
+            frag_target->ResolveOperatorTypes();
+        } catch (...) {
+        }
     }
 
     FragmentPushdownOptions frag_opts;
