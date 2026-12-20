@@ -31,6 +31,8 @@ bool IsTenzzaRequired(ClientContext &context);
 TenzzaFusionPolicy ParseTenzzaFusionPolicy(const string &value);
 const char *TenzzaFusionPolicyName(TenzzaFusionPolicy policy);
 TenzzaFusionPolicy GetTenzzaFusionPolicy(ClientContext &context);
+bool IsTenzzaProfileEnvEnabled();
+bool IsTenzzaProfileEnabled(ClientContext &context);
 void RegisterTenzzaExecutionOptions(DatabaseInstance &database);
 
 } // namespace tenzza

@@ -2005,6 +2005,60 @@ inline int32_t ResolveDeviceCol(const TenzzaColumnView &v, uint64_t row_count, i
     }
     return TENZZA_EXPR_ERR_UNSUPPORTED;
 }
+
+// Materializes any TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT inputs to FLAT before
+// acquiring any ArenaPool lease (respects lock-order invariant).
+struct TransientDictInputGuard {
+    std::vector<TenzzaColumnView> local_inputs;
+    std::vector<TenzzaColumnView> owned_flats;
+    int32_t device_id = 0;
+
+    explicit TransientDictInputGuard(int32_t dev) : device_id(dev) {}
+    TransientDictInputGuard(const TransientDictInputGuard &) = delete;
+    TransientDictInputGuard &operator=(const TransientDictInputGuard &) = delete;
+
+    ~TransientDictInputGuard() {
+        for (auto &v : owned_flats) {
+            if (v.d_data) (void)tenzza_device_free(v.d_data, device_id);
+            if (v.d_offs) (void)tenzza_device_free(v.d_offs, device_id);
+            if (v.d_lens) (void)tenzza_device_free(v.d_lens, device_id);
+            if (v.d_valid_bits) (void)tenzza_device_free(v.d_valid_bits, device_id);
+        }
+    }
+
+    int32_t Prepare(const TenzzaColumnView *inputs, uint32_t num_inputs,
+                    const TenzzaColumnView *&out_inputs) {
+        out_inputs = inputs;
+        if (!inputs || num_inputs == 0u) return TENZZA_EXPR_OK;
+        bool any_tdict = false;
+        for (uint32_t i = 0u; i < num_inputs; ++i) {
+            if (inputs[i].storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+                any_tdict = true;
+                break;
+            }
+        }
+        if (!any_tdict) return TENZZA_EXPR_OK;
+        local_inputs.assign(inputs, inputs + num_inputs);
+        for (uint32_t i = 0u; i < num_inputs; ++i) {
+            if (local_inputs[i].storage_kind != TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) continue;
+            if (local_inputs[i].dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_EXPR_ERR_INVALID_ARG;
+            if (local_inputs[i].row_count == 0ULL) {
+                TenzzaColumnView empty_v{};
+                empty_v.dtype = TENZZA_DTYPE_VARCHAR;
+                empty_v.storage_kind = TENZZA_STORAGE_FLAT;
+                local_inputs[i] = empty_v;
+                continue;
+            }
+            TenzzaColumnView flat_v{};
+            const int32_t mrc = tenzza_dict_materialize_flat(&inputs[i], &flat_v, device_id);
+            if (mrc != TENZZA_EXPR_OK) return mrc;
+            owned_flats.push_back(flat_v);
+            local_inputs[i] = flat_v;
+        }
+        out_inputs = local_inputs.data();
+        return TENZZA_EXPR_OK;
+    }
+};
 #endif
 
 } // namespace tenzza::expr

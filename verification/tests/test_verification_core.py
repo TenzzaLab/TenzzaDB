@@ -37,7 +37,13 @@ from verification.core.oracle import (
 )
 from verification.differential import physical
 from verification.perf_gate.common import geomean, smooth_geomean_s
-from verification.perf_gate.gate_check import evaluate_gates
+from verification.perf_gate.gate_check import (
+    DEFAULT_M2_43Q_MAX_VRAM_GIB,
+    build_parser as build_gate_parser,
+    detect_variant_drift,
+    evaluate_gates,
+    resolve_milestone_thresholds,
+)
 
 
 def test_status_and_storage_schemas_match_v2_freeze() -> None:
@@ -168,6 +174,116 @@ def test_perf_gate_math_and_threshold_evaluator() -> None:
     )
     assert fail_verdict["passed"] is False
     assert fail_verdict["verdict"] == "FAIL"
+
+
+def test_perf_gate_m2_milestone_preset_and_variant_drift_detector() -> None:
+    assert DEFAULT_M2_43Q_MAX_VRAM_GIB == 19.5
+    m2_limits = resolve_milestone_thresholds("M2")
+    assert m2_limits["max_vram_gib"] == 19.5
+    m2_override = resolve_milestone_thresholds("M2", max_vram_gib=18.0)
+    assert m2_override["max_vram_gib"] == 18.0
+
+    parsed_cli = build_gate_parser().parse_args(["--milestone", "M2"])
+    assert parsed_cli.milestone == "M2"
+    assert parsed_cli.max_vram_gib is None
+
+    base_report = {
+        "benchmark": "clickbench_43q",
+        "queries_total": 43,
+        "queries_passed": 43,
+        "gpu_cases_executed": 43,
+        "cold_sum_s": 2.4,
+        "hot_sum_ms": 215.0,
+        "peak_vram_gib": 19.2,
+        "evictions_before": 0,
+        "evictions_after": 0,
+        "queries": [
+            {
+                "qid": 1,
+                "physical_variant": "agg.ungrouped_a0",
+                "profile": {
+                    "nodes": [
+                        {"op_name": "GPU_SCAN", "chosen_variant": "scan.fixed_comp_cursor"},
+                        {"op_name": "GPU_AGG", "chosen_variant": "agg.ungrouped_a0"},
+                    ]
+                },
+            },
+            {
+                "qid": 23,
+                "physical_variant": "agg.l2_radix",
+                "profile": {
+                    "nodes": [
+                        {"op_name": "GPU_HASH_GROUP_BY", "chosen_variant": "agg.l2_radix"},
+                    ]
+                },
+            },
+        ],
+    }
+
+    # M2 passes at 19.2 GiB VRAM and identical variants.
+    pass_verdict = evaluate_gates(
+        report_43q=base_report,
+        baseline_variants=base_report,
+        milestone="M2",
+    )
+    assert pass_verdict["passed"] is True
+    assert pass_verdict["thresholds"]["max_vram_gib"] == 19.5
+
+    # M2 fails at 20.0 GiB VRAM (which would have passed M1's 21.0 GiB threshold).
+    high_vram_report = dict(base_report, peak_vram_gib=20.0)
+    assert evaluate_gates(report_43q=high_vram_report, milestone="M1")["passed"] is True
+    assert evaluate_gates(report_43q=high_vram_report, milestone="M2")["passed"] is False
+
+    # Injected physical_variant drift must be caught cleanly.
+    drifted_phys = {
+        **base_report,
+        "queries": [
+            base_report["queries"][0],
+            {
+                "qid": 23,
+                "physical_variant": "agg.global_hash_a4",
+                "profile": base_report["queries"][1]["profile"],
+            },
+        ],
+    }
+    drift_res = detect_variant_drift(base_report, drifted_phys)
+    assert drift_res["passed"] is False
+    assert drift_res["drift_count"] == 1
+    assert drift_res["drifts"][0]["query"] == "23"
+    assert drift_res["drifts"][0]["scope"] == "physical_variant"
+    assert drift_res["drifts"][0]["baseline"] == "agg.l2_radix"
+    assert drift_res["drifts"][0]["current"] == "agg.global_hash_a4"
+
+    # Injected profiler per-node chosen_variant drift must also be caught cleanly.
+    drifted_node = {
+        **base_report,
+        "queries": [
+            {
+                "qid": 1,
+                "physical_variant": "agg.ungrouped_a0",
+                "profile": {
+                    "nodes": [
+                        {"op_name": "GPU_SCAN", "chosen_variant": "scan.flat_fallback"},
+                        {"op_name": "GPU_AGG", "chosen_variant": "agg.ungrouped_a0"},
+                    ]
+                },
+            },
+            base_report["queries"][1],
+        ],
+    }
+    node_drift_res = detect_variant_drift(base_report, drifted_node)
+    assert node_drift_res["passed"] is False
+    assert node_drift_res["drift_count"] == 1
+    assert node_drift_res["drifts"][0]["query"] == "1"
+    assert node_drift_res["drifts"][0]["scope"] == "profile_nodes"
+
+    gate_fail = evaluate_gates(
+        report_43q=drifted_node,
+        baseline_variants=base_report,
+        milestone="M2",
+    )
+    assert gate_fail["passed"] is False
+    assert gate_fail["verdict"] == "FAIL"
 
 
 def test_tenzza_device_memory_pure_c_abi_binding() -> None:

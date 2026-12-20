@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tenzza_execution_mode.hpp"
 #include "tenzza_optimizer_hook.hpp"
+#include "abi/primitives_loader.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -8,6 +9,7 @@
 #include "duckdb/main/database.hpp"
 
 #include <cctype>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace duckdb {
@@ -37,6 +39,19 @@ void ValidateFusionPolicy(ClientContext &context, SetScope scope, Value &paramet
     (void)scope;
     ParseTenzzaFusionPolicy(parameter.ToString());
     GetOrCreateTenzzaState(context)->MarkHookOptIn();
+}
+
+void ValidateProfile(ClientContext &context, SetScope scope, Value &parameter) {
+    (void)scope;
+    const bool enable = !parameter.IsNull() && BooleanValue::Get(parameter);
+    GetOrCreateTenzzaState(context)->MarkHookOptIn();
+    // Preserve strict lazy GPU init: only sync engine switch if engine is already loaded.
+    if (IsPrimitivesEngineLoadedNow()) {
+        const PrimitivesApiTable &papi = GetPrimitivesApi();
+        if (papi.profiler_set_enabled != nullptr) {
+            (void)papi.profiler_set_enabled((enable || IsTenzzaProfileEnvEnabled()) ? 1 : 0);
+        }
+    }
 }
 
 string ParseIndexedDevice(const string &raw, const string &normalized, const string &prefix) {
@@ -164,6 +179,27 @@ TenzzaFusionPolicy GetTenzzaFusionPolicy(ClientContext &context) {
     return ParseTenzzaFusionPolicy(value.ToString());
 }
 
+bool IsTenzzaProfileEnvEnabled() {
+    const char *raw = std::getenv("TENZZA_PROFILE");
+    if (raw == nullptr || raw[0] == '\0') {
+        return false;
+    }
+    if (raw[0] == '1' && raw[1] == '\0') {
+        return true;
+    }
+    const string lowered = StringUtil::Lower(string(raw));
+    return lowered == "true" || lowered == "yes" || lowered == "on";
+}
+
+bool IsTenzzaProfileEnabled(ClientContext &context) {
+    if (IsTenzzaProfileEnvEnabled()) {
+        return true;
+    }
+    Value value;
+    return context.TryGetCurrentSetting("tenzza_profile", value) && !value.IsNull() &&
+           BooleanValue::Get(value);
+}
+
 void RegisterTenzzaExecutionOptions(DatabaseInstance &database) {
     auto &config = DBConfig::GetConfig(database);
     config.AddExtensionOption("tenzza_execution_mode",
@@ -178,6 +214,9 @@ void RegisterTenzzaExecutionOptions(DatabaseInstance &database) {
     config.AddExtensionOption("tenzza_expression_fusion",
                               "Expression fusion policy: auto, on, or off",
                               LogicalType::VARCHAR, Value("auto"), ValidateFusionPolicy);
+    config.AddExtensionOption("tenzza_profile",
+                              "Enable per-operator GPU execution profiling (EXPLAIN ANALYZE / JSON)",
+                              LogicalType::BOOLEAN, Value::BOOLEAN(false), ValidateProfile);
 }
 
 } // namespace tenzza

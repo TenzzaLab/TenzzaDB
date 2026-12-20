@@ -128,6 +128,9 @@ inline hipError_t hipEventRecord(hipEvent_t event, hipStream_t stream = nullptr)
 }
 inline hipError_t hipEventSynchronize(hipEvent_t event) { return cudaEventSynchronize(event); }
 inline hipError_t hipEventQuery(hipEvent_t event) { return cudaEventQuery(event); }
+inline hipError_t hipEventElapsedTime(float *ms, hipEvent_t start, hipEvent_t end) {
+    return cudaEventElapsedTime(ms, start, end);
+}
 template <class Fn>
 inline void tenzzaPreferMaxSharedCarveout(Fn fn) {
     (void)cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout,

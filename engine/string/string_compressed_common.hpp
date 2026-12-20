@@ -5,6 +5,7 @@
 #pragma once
 
 #include "tenzza_string_api.h"
+#include "tenzza_expr_api.h"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
@@ -28,6 +29,38 @@ using tenzza::storage::internal::VarcharNativeSegDesc;
 constexpr uint32_t kBlockThreads = 256u;
 constexpr uint32_t kMaxGridBlocks = 65535u;
 constexpr uint32_t kNativeRowTile = 1024u;
+
+struct ScopedMaterializedFlatS1 {
+    TenzzaColumnView view{};
+    int32_t device_id = 0;
+    bool owned = false;
+    explicit ScopedMaterializedFlatS1(int32_t dev) : device_id(dev) {}
+    ScopedMaterializedFlatS1(const ScopedMaterializedFlatS1 &) = delete;
+    ScopedMaterializedFlatS1 &operator=(const ScopedMaterializedFlatS1 &) = delete;
+    ~ScopedMaterializedFlatS1() {
+        if (!owned) return;
+        if (view.d_data) (void)tenzza_device_free(view.d_data, device_id);
+        if (view.d_offs) (void)tenzza_device_free(view.d_offs, device_id);
+        if (view.d_lens) (void)tenzza_device_free(view.d_lens, device_id);
+        if (view.d_valid_bits) (void)tenzza_device_free(view.d_valid_bits, device_id);
+    }
+    int32_t Materialize(const TenzzaColumnView *src) {
+        if (!src || src->dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_STRING_ERR_INVALID_ARG;
+        if (src->row_count == 0ULL) {
+            view = TenzzaColumnView{};
+            view.dtype = TENZZA_DTYPE_VARCHAR;
+            view.storage_kind = TENZZA_STORAGE_FLAT;
+            return TENZZA_STRING_OK;
+        }
+        const int32_t mrc = tenzza_dict_materialize_flat(src, &view, device_id);
+        if (mrc != TENZZA_EXPR_OK) {
+            return (mrc == TENZZA_EXPR_ERR_DEVICE_ALLOC) ? TENZZA_STRING_ERR_DEVICE_ALLOC
+                                                         : TENZZA_STRING_ERR_INVALID_ARG;
+        }
+        owned = true;
+        return TENZZA_STRING_OK;
+    }
+};
 constexpr uint32_t kLocalDictRowTile = 16384u;
 constexpr uint32_t kDictEntryTile = 256u;
 constexpr uint32_t kSwarChunkBytes = 8192u;

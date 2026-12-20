@@ -3,6 +3,7 @@
 // Runtime Warmup, and TenzzaColumnStoreAPI vtable export.
 // Pure native GPU dependency; compiles identically for NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 #include "storage/column_store_internal.hpp"
+#include "runtime/device_context.hpp"
 #include "runtime/workspace_policy.hpp"
 #include "runtime/fast_pool.hpp"
 #include "tenzza_storage_api.h"
@@ -24,7 +25,6 @@ bool HasIdleDeviceStaging();
 namespace tenzza::storage::internal {
 void WarmupTzdbCodecModule(hipStream_t stream);
 void DrainIdleTzdbCodecWorkspaces();
-void DrainFixedCompMruFlatCache();
 void WarmupFixedCompModule(hipStream_t stream);
 void WarmupVarcharNativeModule(hipStream_t stream);
 void WarmupGroupedMultiAggModule(hipStream_t stream);
@@ -118,10 +118,10 @@ static void TryTrimOptionalDevicePool(int device_id, size_t keep_bytes = 0u) {
 }
 
 void DrainIdleScratchPools() {
-    DrainFixedCompMruFlatCache();
     DrainLocalDictScratchPool();
     DrainIdleTzdbCodecWorkspaces();
     tenzza::runtime::fast_pool::DrainIdleDeviceStaging();
+    (void)tenzza::runtime::arena_pool::ArenaPool().TrimIdleHeavySlots(0, /*aggressive=*/false);
 }
 
 void DrainAllIdleScratchPools(int device_id) {
@@ -160,8 +160,17 @@ uint64_t CachedDevice0TotalVramBytes() {
 static size_t ComputeCoordinatedStoreBudget() {
     if (const char *env = std::getenv("TENZZA_GPU_STORE_BUDGET_BYTES")) {
         const uint64_t v = std::strtoull(env, nullptr, 10);
-        if (v >= (256ULL << 20)) {
+        if (v >= (16ULL << 20)) {
             return static_cast<size_t>(v);
+        }
+    }
+    if (const char *env_mb = std::getenv("TENZZA_VRAM_BUDGET_MB")) {
+        const uint64_t mb = std::strtoull(env_mb, nullptr, 10);
+        if (mb > 0ULL) {
+            const uint64_t total_b_lim = mb << 20u;
+            const uint64_t share = (total_b_lim * 75ULL) / 100ULL;
+            return static_cast<size_t>(
+                std::min<uint64_t>(total_b_lim, std::max<uint64_t>(16ULL << 20, share)));
         }
     }
     size_t free_b = 0u, total_b = 0u;
@@ -172,11 +181,11 @@ static size_t ComputeCoordinatedStoreBudget() {
     const auto &profile = tenzza::runtime::hw::GetGpuDeviceProfile(0);
     const uint64_t total_u64 = static_cast<uint64_t>(total_b);
     const uint64_t total_gib = total_u64 >> 30;
-    // Scale smoothly from 70% on compact GPUs up to 80% on large-VRAM GPUs with no hard cliff.
+    // Scale smoothly from 72% on compact GPUs up to 80% on large-VRAM GPUs with no hard cliff.
     const uint64_t ratio_pct =
-        70ULL + std::clamp<uint64_t>(
-                    (total_gib > 16ULL) ? ((total_gib - 16ULL) * 10ULL) / 48ULL : 0ULL,
-                    0ULL, 10ULL);
+        72ULL + std::clamp<uint64_t>(
+                    (total_gib > 16ULL) ? ((total_gib - 16ULL) * 8ULL) / 48ULL : 0ULL,
+                    0ULL, 8ULL);
     const size_t total_cap = static_cast<size_t>((total_u64 * ratio_pct) / 100ULL);
     const size_t free_reserve = static_cast<size_t>(std::max<uint64_t>(
         profile.ScratchReserveBytes(), std::min<uint64_t>(4ULL << 30, total_u64 / 16ULL)));
@@ -220,7 +229,8 @@ void EnsureVramHeadroomOutsideLock(size_t incoming_bytes, uint64_t raw_reserve,
     const uint64_t total_u64 = static_cast<uint64_t>(total_b);
     const uint64_t reserve = std::min<uint64_t>(raw_reserve, total_u64 / 3ULL);
     const uint64_t inc_u64 = static_cast<uint64_t>(incoming_bytes);
-    const uint64_t soft_reserve = tenzza::runtime::workspace::SoftHeadroomBytes(total_u64, reserve);
+    const uint64_t soft_reserve = std::max<uint64_t>(
+        reserve, tenzza::runtime::GetDeviceContext(0).Arbitrator().ColdUploadHeadroomBytes());
     const uint64_t soft_need =
         (inc_u64 <= std::numeric_limits<uint64_t>::max() - soft_reserve)
             ? (inc_u64 + soft_reserve)
@@ -233,7 +243,7 @@ void EnsureVramHeadroomOutsideLock(size_t incoming_bytes, uint64_t raw_reserve,
         }
         if (static_cast<uint64_t>(free_b) < soft_need) {
             const size_t soft_keep = static_cast<size_t>(
-                std::min<uint64_t>(512ULL << 20, total_u64 / 48ULL));
+                std::min<uint64_t>(384ULL << 20, total_u64 / 64ULL));
             TryTrimOptionalDevicePool(0, soft_keep);
             if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
                 (void)hipGetLastError();
@@ -246,8 +256,8 @@ void EnsureVramHeadroomOutsideLock(size_t incoming_bytes, uint64_t raw_reserve,
     if (static_cast<uint64_t>(free_b) >= need) {
         return;
     }
-    // Reclaim non-Tenzza idle scratch pools (FixedCompMru, LocalDict, TzdbCodec, FastPool device
-    // staging) first, and only trim DevicePool slabs if OS free VRAM is still below target headroom.
+    // Reclaim idle scratch pools (LocalDict, TzdbCodec, FastPool device staging, heavy arena
+    // slots) first, and only trim query pool slabs if OS free VRAM is still below target headroom.
     DrainIdleScratchPools();
     if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
         (void)hipGetLastError();
@@ -316,8 +326,9 @@ void MaybeDrainIdleFastPoolAfterColdUpload() {
         (void)hipGetLastError();
         return;
     }
+    const uint64_t total_u64 = static_cast<uint64_t>(total_b);
     const uint64_t low_watermark =
-        std::max<uint64_t>(profile.ScratchReserveBytes() * 2ULL, 2240ULL << 20);
+        std::max<uint64_t>(profile.ScratchReserveBytes() * 2ULL, total_u64 / 4ULL);
     if (static_cast<uint64_t>(free_b) < low_watermark) {
         tenzza::runtime::fast_pool::DrainIdleDeviceStaging();
     }
@@ -332,7 +343,7 @@ static void StoreBudgetEvictForArena(size_t target_free_bytes) {
         }
     }
     if (target_free_bytes == 0u) {
-        // Genuine hipMalloc OOM recovery: drain idle scratch pools (FixedCompMru, LocalDict,
+        // Genuine hipMalloc OOM recovery: drain idle scratch pools (LocalDict,
         // TzdbCodec, FastPool, DevicePool) FIRST; evict a warm resident store column only if idle
         // reclamation yielded no additional free VRAM.
         size_t free_before = 0u, total_b = 0u;
@@ -361,7 +372,7 @@ static void StoreBudgetEvictForArena(size_t target_free_bytes) {
 
     // Proactive physical free-VRAM headroom request for a transient scratch borrow:
     // NEVER evict resident store columns simply because store_used + B > store_budget when
-    // physical free VRAM is already sufficient. Drain idle MRU/scratch/Tenzza pools first,
+    // physical free VRAM is already sufficient. Drain idle scratch/query pools first,
     // and evict only the remaining physical free-VRAM deficit if still insufficient.
     size_t free_b = 0u, total_b = 0u;
     if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b >= target_free_bytes) {

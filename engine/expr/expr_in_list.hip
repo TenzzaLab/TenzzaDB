@@ -166,12 +166,16 @@ __device__ inline void PackBlockValidBits(uint8_t *s_valid, uint8_t valid_flag, 
 
 // Unified device view over FLAT, VARCHAR_NATIVE_REF, and VARCHAR_DICT_REF string columns.
 struct VarcharSrcDev {
-    int32_t is_flex = 0; // 0 = FLAT, 1 = FlexStrColDev
+    int32_t is_flex = 0; // 0 = FLAT, 1 = FlexStrColDev, 2 = VARCHAR_DICT_TRANSIENT
     const uint8_t *flat_data = nullptr;
     const uint32_t *flat_offsets = nullptr;
     const uint32_t *flat_lengths = nullptr;
     const uint64_t *flat_valid_bits = nullptr;
     uint64_t flat_byte_count = 0ULL;
+    const uint32_t *tdict_codes = nullptr;
+    const uint64_t *tdict_valid_bits = nullptr;
+    const int32_t *tdict_indexed_row_ids = nullptr;
+    uint32_t tdict_cardinality = 0u;
     tenzza::storage::internal::FlexStrColDev flex{};
 };
 
@@ -255,6 +259,28 @@ inline int32_t ResolveVarcharSrc(const TenzzaColumnView &v, int32_t device_id,
         out.flex = flex;
         return TENZZA_EXPR_OK;
     }
+    if (v.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+        if (v.row_count == 0ULL) {
+            out.is_flex = 0;
+            return TENZZA_EXPR_OK;
+        }
+        if (!v.d_dict_codes) return TENZZA_EXPR_ERR_INVALID_ARG;
+        if (v.dict_cardinality > 0u &&
+            (!v.d_offs || (v.byte_count > 0ULL && !v.d_data))) {
+            return TENZZA_EXPR_ERR_INVALID_ARG;
+        }
+        out.is_flex = 2;
+        out.flat_data = static_cast<const uint8_t *>(v.d_data);
+        out.flat_offsets = v.d_offs;
+        out.flat_lengths = v.d_lens;
+        out.flat_valid_bits = v.d_valid_bits;
+        out.flat_byte_count = v.byte_count;
+        out.tdict_codes = v.d_dict_codes;
+        out.tdict_valid_bits = v.d_dict_valid_bits;
+        out.tdict_indexed_row_ids = v.d_indexed_row_ids;
+        out.tdict_cardinality = v.dict_cardinality;
+        return TENZZA_EXPR_OK;
+    }
     return TENZZA_EXPR_ERR_UNSUPPORTED;
 }
 
@@ -262,10 +288,40 @@ __device__ __forceinline__ VarcharNativeRowSpan ReadVarcharSrcRowDev(
     const VarcharSrcDev &src, uint64_t row, const uint64_t *&sym_out, const uint8_t *&slen_out) {
     sym_out = nullptr;
     slen_out = nullptr;
-    if (src.is_flex != 0) {
+    if (src.is_flex == 1) {
         return tenzza::storage::internal::ReadFlexStrRowDev(src.flex, row, sym_out, slen_out);
     }
     VarcharNativeRowSpan sp{};
+    if (src.is_flex == 2) {
+        uint64_t src_row = row;
+        if (src.tdict_indexed_row_ids != nullptr) {
+            const int32_t mapped = src.tdict_indexed_row_ids[row];
+            if (mapped < 0) {
+                sp.is_null = 1u;
+                return sp;
+            }
+            src_row = static_cast<uint64_t>(mapped);
+        }
+        if (!tenzza::expr::BitmaskValid(src.flat_valid_bits, src_row)) {
+            sp.is_null = 1u;
+            return sp;
+        }
+        const uint32_t code = src.tdict_codes[src_row];
+        if (code == 0xFFFFFFFFu || code >= src.tdict_cardinality ||
+            !tenzza::expr::BitmaskValid(src.tdict_valid_bits, code)) {
+            sp.is_null = 1u;
+            return sp;
+        }
+        const uint32_t off = src.flat_offsets[code];
+        const uint32_t len = (src.flat_lengths != nullptr)
+                                 ? src.flat_lengths[code]
+                                 : ((src.flat_offsets[code + 1u] >= off)
+                                        ? (src.flat_offsets[code + 1u] - off)
+                                        : 0u);
+        sp.len = len;
+        sp.ptr = (len > 0u && src.flat_data != nullptr) ? (src.flat_data + off) : nullptr;
+        return sp;
+    }
     if (!tenzza::expr::BitmaskValid(src.flat_valid_bits, row)) {
         sp.is_null = 1u;
         return sp;
@@ -1590,7 +1646,37 @@ extern "C" int32_t tenzza_expr_eval_in_list(const TenzzaColumnView *col,
     }
     if (row_count > 0ULL && !dst_out->d_data) return TENZZA_EXPR_ERR_INVALID_ARG;
 
+    TenzzaColumnView list_flat_storage{};
+    std::shared_ptr<TenzzaColumnView> list_flat_pin;
     if (list_col != nullptr) {
+        if (list_col->storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+            if (list_col->dtype != col->dtype || list_col->dtype != TENZZA_DTYPE_VARCHAR) {
+                return TENZZA_EXPR_ERR_INVALID_ARG;
+            }
+            if (list_col->row_count > 0ULL) {
+                const int32_t drc_list = ValidateDevice(device_id);
+                if (drc_list != TENZZA_EXPR_OK) return drc_list;
+                const int32_t mrc =
+                    tenzza_dict_materialize_flat(list_col, &list_flat_storage, device_id);
+                if (mrc != TENZZA_EXPR_OK) return mrc;
+                list_flat_pin.reset(
+                    new TenzzaColumnView(list_flat_storage),
+                    [device_id](TenzzaColumnView *p) {
+                        if (!p) return;
+                        if (p->d_data) (void)tenzza_device_free(p->d_data, device_id);
+                        if (p->d_offs) (void)tenzza_device_free(p->d_offs, device_id);
+                        if (p->d_lens) (void)tenzza_device_free(p->d_lens, device_id);
+                        if (p->d_valid_bits) (void)tenzza_device_free(p->d_valid_bits, device_id);
+                        delete p;
+                    });
+                list_col = list_flat_pin.get();
+            } else {
+                list_flat_storage = TenzzaColumnView{};
+                list_flat_storage.dtype = TENZZA_DTYPE_VARCHAR;
+                list_flat_storage.storage_kind = TENZZA_STORAGE_FLAT;
+                list_col = &list_flat_storage;
+            }
+        }
         if (list_col->storage_kind != TENZZA_STORAGE_FLAT) return TENZZA_EXPR_ERR_UNSUPPORTED;
         if (list_col->dtype != col->dtype) return TENZZA_EXPR_ERR_INVALID_ARG;
         if (list_col->row_count > 0ULL) {

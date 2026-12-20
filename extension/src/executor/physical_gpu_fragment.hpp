@@ -37,9 +37,12 @@ struct GpuFragmentRuntimeTelemetry {
     double gpu_time_ms;
     int64_t rg_pruned;
     int64_t rg_loaded;
+    uint64_t peak_scratch_bytes;
+    uint64_t spill_bytes;
     string executed_variant;
     string executed_family;
     string storage_backend;
+    string profile_compact_tree;
 
     GpuFragmentRuntimeTelemetry()
         : executed(false),
@@ -48,7 +51,9 @@ struct GpuFragmentRuntimeTelemetry {
           gpu_kernels(0ULL),
           gpu_time_ms(0.0),
           rg_pruned(0),
-          rg_loaded(0) {}
+          rg_loaded(0),
+          peak_scratch_bytes(0ULL),
+          spill_bytes(0ULL) {}
 };
 
 enum class StreamingStageKind : uint8_t {

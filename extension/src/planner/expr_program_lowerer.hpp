@@ -410,6 +410,13 @@ typedef int32_t (*TenzzaExprEvalStrftimeFn)(const TenzzaColumnView *,
 typedef int32_t (*TenzzaExprEvalTryCastVarcharFn)(const TenzzaColumnView *,
                                                 int32_t, int32_t, int32_t,
                                                 TenzzaColumnView *, int32_t);
+typedef int32_t (*TenzzaExprEvalTransientDictStringFn)(const TenzzaColumnView *,
+                                                       const TenzzaTransientDictOpDesc *,
+                                                       uint32_t, uint8_t, TenzzaColumnView *,
+                                                       uint8_t *, int32_t);
+typedef int32_t (*TenzzaDictCanonicalizeFn)(const TenzzaColumnView *, TenzzaColumnView *, int32_t);
+typedef int32_t (*TenzzaDictMaterializeFlatFn)(const TenzzaColumnView *, TenzzaColumnView *,
+                                               int32_t);
 
 struct StringExprEngineApiTable {
     bool library_loaded;
@@ -442,6 +449,9 @@ struct StringExprEngineApiTable {
     TenzzaExprEvalStrftimeFn expr_eval_strftime;
     TenzzaExprEvalTryCastVarcharFn expr_eval_try_cast_varchar;
     TenzzaStringCastTypedToVarcharFn string_cast_typed_to_varchar;
+    TenzzaExprEvalTransientDictStringFn expr_eval_transient_dict_string;
+    TenzzaDictCanonicalizeFn dict_canonicalize;
+    TenzzaDictMaterializeFlatFn dict_materialize_flat;
 
     StringExprEngineApiTable()
         : library_loaded(false),
@@ -470,7 +480,15 @@ struct StringExprEngineApiTable {
           expr_eval_in_list(nullptr),
           expr_eval_strftime(nullptr),
           expr_eval_try_cast_varchar(nullptr),
-          string_cast_typed_to_varchar(nullptr) {}
+          string_cast_typed_to_varchar(nullptr),
+          expr_eval_transient_dict_string(nullptr),
+          dict_canonicalize(nullptr),
+          dict_materialize_flat(nullptr) {}
+
+    bool HasTransientDictApi() const {
+        return library_loaded && expr_eval_transient_dict_string != nullptr &&
+               dict_canonicalize != nullptr && dict_materialize_flat != nullptr;
+    }
 };
 
 // Idempotently registers all 5 String variants (S1..S5) under STRING_OP and all 4 Expr

@@ -9,6 +9,7 @@
 #include "abi/ops_dispatch.hpp"
 #include "storage/gpu_column_store_loader_internal.hpp"
 #include "abi/column_bridge.hpp"
+#include "executor/explain_analyze.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
@@ -311,8 +312,11 @@ DeviceTable ExecuteScanNode(ExecRuntimeState &state, const ExecNode &node) {
             return MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
                                             state.device_id);
         }
-        return UploadCollectionToTable(*node.inline_collection, node.output_bindings,
-                                          state.device_id);
+        {
+            ScopedGpuProfileSpan h2d_span(state.profiler, TENZZA_PROF_SPAN_H2D);
+            return UploadCollectionToTable(*node.inline_collection, node.output_bindings,
+                                           state.device_id);
+        }
     }
 
     case ExecNodeKind::EXPRESSION_GET: {
@@ -349,7 +353,10 @@ DeviceTable ExecuteScanNode(ExecRuntimeState &state, const ExecNode &node) {
                 coll.Append(append_state, row_out);
             }
         }
-        return UploadCollectionToTable(coll, node.output_bindings, state.device_id);
+        {
+            ScopedGpuProfileSpan h2d_span(state.profiler, TENZZA_PROF_SPAN_H2D);
+            return UploadCollectionToTable(coll, node.output_bindings, state.device_id);
+        }
     }
 
     case ExecNodeKind::DIRECT_STORAGE_SCAN: {
@@ -378,7 +385,10 @@ DeviceTable ExecuteScanNode(ExecRuntimeState &state, const ExecNode &node) {
             empty_cols_tbl.bindings = node.output_bindings;
             return empty_cols_tbl;
         }
-        return UploadCollectionToTable(scanned, node.output_bindings, state.device_id);
+        {
+            ScopedGpuProfileSpan h2d_span(state.profiler, TENZZA_PROF_SPAN_H2D);
+            return UploadCollectionToTable(scanned, node.output_bindings, state.device_id);
+        }
     }
 
     case ExecNodeKind::SEQ_SCAN: {
@@ -471,7 +481,11 @@ DeviceTable ExecuteScanNode(ExecRuntimeState &state, const ExecNode &node) {
             }
         }
 
-        DeviceTable table = UploadCollectionToTable(scanned, scan_bindings, state.device_id);
+        DeviceTable table;
+        {
+            ScopedGpuProfileSpan h2d_span(state.profiler, TENZZA_PROF_SPAN_H2D);
+            table = UploadCollectionToTable(scanned, scan_bindings, state.device_id);
+        }
 
         // Apply any residual table filters that could not be pushed down into the table function.
         if (!node.expressions.empty() && table.row_count > 0ULL) {

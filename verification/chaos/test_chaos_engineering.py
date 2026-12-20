@@ -1284,8 +1284,8 @@ class TestChaosFaultInjectionAndRecovery:
         )
         nested_queries = [
             (
-                "map_double_scan",
-                "SELECT MAP {'a': CAST(id AS DOUBLE), 'b': CAST(grp_id AS DOUBLE)} "
+                "nested_nonbinary_collation",
+                "SELECT [txt COLLATE NOCASE] "
                 "FROM chaos_fault WHERE id < 3 ORDER BY id ASC",
             ),
             (

@@ -981,7 +981,8 @@ extern "C" int32_t tenzza_agg_eval_fused(
                 }
             } else if (as.agg_op == TENZZA_AGG_OP_COUNT &&
                        (cv.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
-                        cv.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF)) {
+                        cv.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF ||
+                        cv.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT)) {
                 any_flex_count_agg = true;
             }
         }

@@ -248,6 +248,21 @@ inline int32_t ResolveSpecKeyCol(const TenzzaColumnView &v, uint64_t expected_ro
         out = MakeKeyColDevice(v, is_ndf);
         return TENZZA_JOIN_OK;
     }
+    if (v.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+        if (v.dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_JOIN_ERR_UNSUPPORTED;
+        if (expected_rows > 0ULL &&
+            (!v.d_dict_codes || (v.dict_cardinality > 0u && (!v.d_offs || (v.byte_count > 0ULL && !v.d_data))))) {
+            return TENZZA_JOIN_ERR_INVALID_ARG;
+        }
+        out.row_count = expected_rows; out.dtype = v.dtype; out.is_not_distinct_from = is_ndf ? 1u : 0u;
+        out.valid_bits = v.d_valid_bits; out.has_nulls = 1u;
+        out.str.char_arr = static_cast<const uint8_t *>(v.d_data); out.str.offsets = v.d_offs;
+        out.str.lengths = v.d_lens; out.str.dict_codes = v.d_dict_codes;
+        out.str.dict_valid_bits = v.d_dict_valid_bits; out.str.row_valid_bits = v.d_valid_bits;
+        out.str.indexed_row_ids = v.d_indexed_row_ids; out.str.dict_cardinality = v.dict_cardinality;
+        out.str.encoding_kind = 5u;
+        return TENZZA_JOIN_OK;
+    }
     if (!IsValidDType(v.dtype) ||
         (expected_rows > 0ULL && v.row_count != 0ULL && v.row_count != expected_rows)) {
         return TENZZA_JOIN_ERR_INVALID_ARG;
@@ -918,6 +933,17 @@ inline int32_t ResolveBloomBuildKeyCol(const TenzzaColumnView &v, uint64_t build
         }
         pins.push_back(std::move(entry));
         out.flex_str = flex;
+        return TENZZA_JOIN_OK;
+    }
+
+    if (v.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+        if (v.dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_JOIN_ERR_UNSUPPORTED;
+        if (build_rows == 0ULL) return TENZZA_JOIN_OK;
+        TenzzaColumnView flat_v{};
+        if (tenzza_dict_materialize_flat(&v, &flat_v, device_id) != TENZZA_EXPR_OK) return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        pins.push_back(std::shared_ptr<TenzzaColumnView>(new TenzzaColumnView(flat_v), [device_id](TenzzaColumnView *p) { (void)tenzza_device_free(p->d_data, device_id); (void)tenzza_device_free(p->d_offs, device_id); (void)tenzza_device_free(p->d_lens, device_id); (void)tenzza_device_free(p->d_valid_bits, device_id); delete p; }));
+        out.data = flat_v.d_data; out.offsets = flat_v.d_offs; out.lengths = flat_v.d_lens;
+        out.valid_bits = flat_v.d_valid_bits; out.has_nulls = (flat_v.d_valid_bits != nullptr) ? 1u : 0u;
         return TENZZA_JOIN_OK;
     }
 

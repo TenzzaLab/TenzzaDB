@@ -853,7 +853,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                         bp_vram = Align256(static_cast<size_t>(bp_seg_bytes));
                         // Keep FOR BitPacking only for ultra-high-ratio narrow columns (>= 65%
                         // VRAM savings & <= 4B width) so large hot key columns stay zero-unpack
-                        // flat and never thrash FixedCompMruFlatCache on multi-column queries.
+                        // flat and never thrash ephemeral MemoryArbitrator slabs on multi-column queries.
                         bp_eligible = (eff_w <= 4u) && (bp_vram * 100u < chunk_flat_bytes * 35u);
                         bp_bw = static_cast<uint8_t>(bw);
                         bp_groups = ng;

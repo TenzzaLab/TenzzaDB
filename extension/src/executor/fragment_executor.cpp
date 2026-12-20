@@ -15,9 +15,11 @@
 #include "abi/ops_dispatch.hpp"
 #include "planner/kernel_registry.hpp"
 #include "abi/column_bridge.hpp"
+#include "executor/explain_analyze.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_ext.hpp"
 #include "abi/primitives_loader.hpp"
+#include "tenzza_optimizer_hook.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/tzdb_table_function.hpp"
 
@@ -1603,7 +1605,10 @@ void EnsureHostTableUploadedToGpu(ExecRuntimeState &state, DeviceTable &tbl) {
         throw InternalException("Host-backed table projection failed");
     }
     vector<ColumnBinding> saved_bindings = std::move(tbl.bindings);
-    tbl = UploadCollectionToTable(*coll, saved_bindings, state.device_id);
+    {
+        ScopedGpuProfileSpan h2d_span(state.profiler, TENZZA_PROF_SPAN_H2D);
+        tbl = UploadCollectionToTable(*coll, saved_bindings, state.device_id);
+    }
 }
 
 bool TryDrainHostBackedTableToCollection(const ExecRuntimeState &state,
@@ -1642,8 +1647,40 @@ bool TryDrainHostBackedTableToCollection(const ExecRuntimeState &state,
 // Tree Dispatcher & Public Entrypoints
 // ============================================================================
 
+static const char *ExecNodeKindName(ExecNodeKind kind) {
+    switch (kind) {
+    case ExecNodeKind::SEQ_SCAN: return "SEQ_SCAN";
+    case ExecNodeKind::DIRECT_STORAGE_SCAN: return "DIRECT_STORAGE_SCAN";
+    case ExecNodeKind::CHUNK_GET: return "CHUNK_GET";
+    case ExecNodeKind::DUMMY_SCAN: return "DUMMY_SCAN";
+    case ExecNodeKind::EMPTY_RESULT: return "EMPTY_RESULT";
+    case ExecNodeKind::EXPRESSION_GET: return "EXPRESSION_GET";
+    case ExecNodeKind::FILTER: return "FILTER";
+    case ExecNodeKind::PROJECTION: return "PROJECTION";
+    case ExecNodeKind::AGGREGATE: return "AGGREGATE";
+    case ExecNodeKind::COMPARISON_JOIN: return "COMPARISON_JOIN";
+    case ExecNodeKind::ANY_JOIN: return "ANY_JOIN";
+    case ExecNodeKind::CROSS_PRODUCT: return "CROSS_PRODUCT";
+    case ExecNodeKind::DELIM_JOIN: return "DELIM_JOIN";
+    case ExecNodeKind::DELIM_GET: return "DELIM_GET";
+    case ExecNodeKind::MATERIALIZED_CTE: return "MATERIALIZED_CTE";
+    case ExecNodeKind::CTE_REF: return "CTE_REF";
+    case ExecNodeKind::ORDER_BY: return "ORDER_BY";
+    case ExecNodeKind::TOP_N: return "TOP_N";
+    case ExecNodeKind::LIMIT: return "LIMIT";
+    case ExecNodeKind::DISTINCT: return "DISTINCT";
+    case ExecNodeKind::WINDOW: return "WINDOW";
+    case ExecNodeKind::SET_OP: return "SET_OP";
+    default: return "UNKNOWN";
+    }
+}
+
 DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
     CheckQueryCancelled(state.exec_ctx.client);
+    ScopedGpuProfileNode prof_node(
+        state.profiler, ExecNodeKindName(node.kind),
+        node.has_estimated_cardinality ? node.estimated_cardinality : 0ULL);
+    DeviceTable res;
     switch (node.kind) {
     case ExecNodeKind::SEQ_SCAN:
     case ExecNodeKind::DIRECT_STORAGE_SCAN:
@@ -1651,53 +1688,72 @@ DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
     case ExecNodeKind::DUMMY_SCAN:
     case ExecNodeKind::EMPTY_RESULT:
     case ExecNodeKind::EXPRESSION_GET:
-        return ExecuteScanNode(state, node);
+        res = ExecuteScanNode(state, node);
+        break;
 
     case ExecNodeKind::FILTER:
-        return ExecuteFilterNode(state, node);
+        res = ExecuteFilterNode(state, node);
+        break;
 
     case ExecNodeKind::PROJECTION:
-        return ExecuteProjectionNode(state, node);
+        res = ExecuteProjectionNode(state, node);
+        break;
 
     case ExecNodeKind::AGGREGATE:
-        return ExecuteAggregateNode(state, node);
+        res = ExecuteAggregateNode(state, node);
+        break;
 
     case ExecNodeKind::COMPARISON_JOIN:
     case ExecNodeKind::ANY_JOIN:
     case ExecNodeKind::CROSS_PRODUCT:
-        return ExecuteJoinNode(state, node);
+        res = ExecuteJoinNode(state, node);
+        break;
 
     case ExecNodeKind::DELIM_JOIN:
-        return ExecuteDelimJoinNode(state, node);
+        res = ExecuteDelimJoinNode(state, node);
+        break;
 
     case ExecNodeKind::DELIM_GET:
-        return ExecuteDelimGetNode(state, node);
+        res = ExecuteDelimGetNode(state, node);
+        break;
 
     case ExecNodeKind::MATERIALIZED_CTE:
-        return ExecuteMaterializedCteNode(state, node);
+        res = ExecuteMaterializedCteNode(state, node);
+        break;
 
     case ExecNodeKind::CTE_REF:
-        return ExecuteCteRefNode(state, node);
+        res = ExecuteCteRefNode(state, node);
+        break;
 
     case ExecNodeKind::ORDER_BY:
     case ExecNodeKind::TOP_N:
-        return ExecuteSortOrTopNNode(state, node);
+        res = ExecuteSortOrTopNNode(state, node);
+        break;
 
     case ExecNodeKind::LIMIT:
-        return ExecuteLimitNode(state, node);
+        res = ExecuteLimitNode(state, node);
+        break;
 
     case ExecNodeKind::DISTINCT:
-        return ExecuteDistinctNode(state, node);
+        res = ExecuteDistinctNode(state, node);
+        break;
 
     case ExecNodeKind::WINDOW:
-        return ExecuteWindowNode(state, node);
+        res = ExecuteWindowNode(state, node);
+        break;
 
     case ExecNodeKind::SET_OP:
-        return ExecuteSetOpNode(state, node);
+        res = ExecuteSetOpNode(state, node);
+        break;
 
     default:
         throw NotImplementedException("Unknown ExecNodeKind in GPU tree executor");
     }
+    const uint64_t logical_out = (res.has_filter_bitmask && res.has_filter_surviving_count)
+                                     ? res.filter_surviving_count
+                                     : res.row_count;
+    prof_node.SetRowsOut(logical_out);
+    return res;
 }
 
 bool CanLowerLogicalPlanToExec(ClientContext &context, const LogicalOperator &root,
@@ -1800,18 +1856,30 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
             "Native GPU runtime (libtenzza_engine.so) is unavailable");
     }
 
+    ScopedMemArbitratorQuery mem_query(device_id);
+    std::unique_ptr<GpuProfileCollector> profiler_owner;
+    if (ShouldProfileQueryExecution(exec_ctx.client)) {
+        profiler_owner.reset(new GpuProfileCollector(device_id));
+    }
+
     ExecRuntimeState state(exec_ctx, device_id, forced_variant, stats_out, hook_state);
+    state.profiler = profiler_owner.get();
     bool root_materialized_to_out = false;
     DeviceTable result_table;
     if (root.kind == ExecNodeKind::PROJECTION && root.children.size() == 1u &&
         root.children[0] && root.expressions.size() >= 16u &&
         forced_variant != "expr.e3_bytecode_vm" && forced_variant != "expr.e4_microtile" &&
         forced_variant != "str.s2_flat") {
+        ScopedGpuProfileNode root_prof(
+            state.profiler, "PROJECTION",
+            root.has_estimated_cardinality ? root.estimated_cardinality : 0ULL);
         DeviceTable child_table = ExecuteExecNode(state, *root.children[0]);
         if (TryExecuteTinyHostProjectionToCollection(state, root, child_table, out_collection)) {
             root_materialized_to_out = true;
+            root_prof.SetRowsOut(static_cast<uint64_t>(out_collection.Count()));
         } else {
             result_table = ExecuteProjectionNodeWithInput(state, root, std::move(child_table));
+            root_prof.SetRowsOut(result_table.row_count);
         }
     } else {
         result_table = ExecuteExecNode(state, root);
@@ -1860,7 +1928,27 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
     if (!root_materialized_to_out) {
         if (!TryDrainHostBackedTableToCollection(state, result_table, out_collection)) {
             EnsureHostTableUploadedToGpu(state, result_table);
-            DownloadTableToCollection(exec_ctx.client, result_table, device_id, out_collection);
+            {
+                ScopedGpuProfileSpan d2h_span(state.profiler, TENZZA_PROF_SPAN_D2H);
+                DownloadTableToCollection(exec_ctx.client, result_table, device_id, out_collection);
+            }
+        }
+    }
+    if (profiler_owner) {
+        GpuProfileSnapshot snap = profiler_owner->Finalize();
+        stats_out.peak_scratch_bytes = snap.peak_scratch_bytes;
+        stats_out.spill_bytes = snap.spill_bytes;
+        stats_out.profile_json = snap.json;
+        stats_out.profile_text = snap.text;
+        stats_out.profile_compact_tree = snap.compact_tree;
+        if (hook_state != nullptr) {
+            hook_state->SetLastProfile(snap.json, snap.text);
+        } else if (exec_ctx.client.registered_state) {
+            auto hs =
+                exec_ctx.client.registered_state->Get<TenzzaClientContextState>("tenzza_optimizer_hook");
+            if (hs) {
+                hs->SetLastProfile(snap.json, snap.text);
+            }
         }
     }
 }

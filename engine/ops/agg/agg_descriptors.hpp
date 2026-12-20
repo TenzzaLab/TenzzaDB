@@ -18,7 +18,11 @@ struct GaggFlexVarcharRef {
     const uint32_t *d_ephemeral_dict_len = nullptr;
     const uint32_t *d_ephemeral_seg_dict_base = nullptr;
     uint32_t ephemeral_num_segs = 0u;
-    uint32_t _pad = 0u;
+    uint8_t is_transient_dict = 0u;
+    uint8_t dict_is_canonical = 0u;
+    uint8_t _pad_td[2]{};
+    const uint64_t *d_dict_valid_bits = nullptr;
+    const uint64_t *d_row_valid_bits = nullptr;
 };
 
 struct GaggDeviceCol {

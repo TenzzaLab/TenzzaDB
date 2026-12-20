@@ -7,6 +7,7 @@
 
 #include "tenzza_setop_api.h"
 #include "tenzza_window_api.h"
+#include "tenzza_expr_api.h"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 #define TENZZA_RA_GRID_STRIDE(idx, limit)                                                            \
     for (uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;              \
@@ -433,6 +435,44 @@ inline int32_t ValidateColumnView(const TenzzaColumnView &col, uint64_t expected
 inline RaDeviceCol MakeDeviceCol(const TenzzaColumnView &v) {
     return RaDeviceCol{v.d_data, v.d_offs, v.d_lens, v.d_valid_bits, v.byte_count, v.dtype, 0u};
 }
+
+struct OwnedFlatGuard {
+    std::vector<TenzzaColumnView> views;
+    int32_t device_id = 0;
+    explicit OwnedFlatGuard(int32_t dev) : device_id(dev) {}
+    OwnedFlatGuard(const OwnedFlatGuard &) = delete;
+    OwnedFlatGuard &operator=(const OwnedFlatGuard &) = delete;
+    ~OwnedFlatGuard() {
+        for (auto &v : views) {
+            if (v.d_data) (void)tenzza_device_free(v.d_data, device_id);
+            if (v.d_offs) (void)tenzza_device_free(v.d_offs, device_id);
+            if (v.d_lens) (void)tenzza_device_free(v.d_lens, device_id);
+            if (v.d_valid_bits) (void)tenzza_device_free(v.d_valid_bits, device_id);
+        }
+    }
+    int32_t MaterializeView(const TenzzaColumnView &src, TenzzaColumnView &dst,
+                            int32_t err_invalid, int32_t err_alloc) {
+        if (src.storage_kind != TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+            dst = src;
+            return 0;
+        }
+        if (src.dtype != TENZZA_DTYPE_VARCHAR) return err_invalid;
+        if (src.row_count == 0ULL) {
+            dst = TenzzaColumnView{};
+            dst.dtype = TENZZA_DTYPE_VARCHAR;
+            dst.storage_kind = TENZZA_STORAGE_FLAT;
+            return 0;
+        }
+        TenzzaColumnView flat_v{};
+        const int32_t mrc = tenzza_dict_materialize_flat(&src, &flat_v, device_id);
+        if (mrc != TENZZA_EXPR_OK) {
+            return (mrc == TENZZA_EXPR_ERR_DEVICE_ALLOC) ? err_alloc : err_invalid;
+        }
+        views.push_back(flat_v);
+        dst = flat_v;
+        return 0;
+    }
+};
 
 template <typename T>
 inline int32_t CopyScalarToHostSync(hipStream_t stream, const T *d_src, void *h_scratch, T &out) {
@@ -1279,6 +1319,34 @@ extern "C" int32_t tenzza_window_eval_batch(
     TenzzaColumnView *outputs, int32_t device_id) {
     using namespace tenzza::setop::ra;
     if (!count || !input_table || !specs || !outputs) return TENZZA_WIN_ERR_INVALID_ARG;
+    OwnedFlatGuard flat_guard(device_id);
+    std::vector<TenzzaColumnView> mat_cols;
+    TenzzaTableDesc mat_table{};
+    if (input_table->num_cols > 0u && input_table->cols != nullptr) {
+        bool has_tdict = false;
+        for (uint32_t c = 0u; c < input_table->num_cols; ++c) {
+            if (input_table->cols[c].storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+                has_tdict = true;
+                break;
+            }
+        }
+        if (has_tdict) {
+            const int32_t drc = ValidateDevice(device_id);
+            if (drc != TENZZA_WIN_OK) return drc;
+            mat_cols.assign(input_table->cols, input_table->cols + input_table->num_cols);
+            for (uint32_t c = 0u; c < input_table->num_cols; ++c) {
+                if (mat_cols[c].storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+                    const int32_t mrc = flat_guard.MaterializeView(
+                        input_table->cols[c], mat_cols[c], TENZZA_WIN_ERR_INVALID_ARG,
+                        TENZZA_WIN_ERR_DEVICE_ALLOC);
+                    if (mrc != 0) return mrc;
+                }
+            }
+            mat_table = *input_table;
+            mat_table.cols = mat_cols.data();
+            input_table = &mat_table;
+        }
+    }
     WindowBatchPlan plan;
     bool global_dense = specs[0].num_partition_keys == 0u;
     for (uint32_t i = 0; i < count; ++i) {
@@ -1390,6 +1458,10 @@ extern "C" int32_t tenzza_setop_eval(const TenzzaTableDesc *lhs_table,
     const uint32_t num_cols = spec->num_cols;
     const uint64_t lhs_n = lhs_table->row_count;
     const uint64_t rhs_n = rhs_table->row_count;
+    const int32_t dev_rc = ValidateDevice(device_id);
+    if (dev_rc != TENZZA_SETOP_OK) return dev_rc;
+
+    OwnedFlatGuard flat_guard(device_id);
     RaDeviceCol h_lhs_cols[TENZZA_SETOP_MAX_COLS]{};
     RaDeviceCol h_rhs_cols[TENZZA_SETOP_MAX_COLS]{};
 
@@ -1397,16 +1469,50 @@ extern "C" int32_t tenzza_setop_eval(const TenzzaTableDesc *lhs_table,
         if (lhs_table->cols[c].dtype != rhs_table->cols[c].dtype) {
             return TENZZA_SETOP_ERR_UNSUPPORTED_OP;
         }
-        int32_t vrc = ValidateColumnView(lhs_table->cols[c], lhs_n, TENZZA_SETOP_ERR_UNSUPPORTED_OP);
-        if (vrc != TENZZA_SETOP_OK) return vrc;
-        vrc = ValidateColumnView(rhs_table->cols[c], rhs_n, TENZZA_SETOP_ERR_UNSUPPORTED_OP);
-        if (vrc != TENZZA_SETOP_OK) return vrc;
-        h_lhs_cols[c] = MakeDeviceCol(lhs_table->cols[c]);
-        h_rhs_cols[c] = MakeDeviceCol(rhs_table->cols[c]);
+        TenzzaColumnView lhs_v = lhs_table->cols[c];
+        TenzzaColumnView rhs_v = rhs_table->cols[c];
+        if (lhs_v.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+            if (lhs_v.row_count != lhs_n || lhs_v.dtype != TENZZA_DTYPE_VARCHAR) {
+                return TENZZA_SETOP_ERR_INVALID_ARG;
+            }
+            if (spec->setop_kind != TENZZA_SETOP_UNION_ALL) {
+                const int32_t mrc = flat_guard.MaterializeView(
+                    lhs_v, lhs_v, TENZZA_SETOP_ERR_INVALID_ARG, TENZZA_SETOP_ERR_DEVICE_ALLOC);
+                if (mrc != 0) return mrc;
+            } else {
+                lhs_v.storage_kind = TENZZA_STORAGE_FLAT;
+            }
+        }
+        if (rhs_v.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+            if (rhs_v.row_count != rhs_n || rhs_v.dtype != TENZZA_DTYPE_VARCHAR) {
+                return TENZZA_SETOP_ERR_INVALID_ARG;
+            }
+            if (spec->setop_kind != TENZZA_SETOP_UNION_ALL) {
+                const int32_t mrc = flat_guard.MaterializeView(
+                    rhs_v, rhs_v, TENZZA_SETOP_ERR_INVALID_ARG, TENZZA_SETOP_ERR_DEVICE_ALLOC);
+                if (mrc != 0) return mrc;
+            } else {
+                rhs_v.storage_kind = TENZZA_STORAGE_FLAT;
+            }
+        }
+        if (spec->setop_kind != TENZZA_SETOP_UNION_ALL) {
+            int32_t vrc = ValidateColumnView(lhs_v, lhs_n, TENZZA_SETOP_ERR_UNSUPPORTED_OP);
+            if (vrc != TENZZA_SETOP_OK) return vrc;
+            vrc = ValidateColumnView(rhs_v, rhs_n, TENZZA_SETOP_ERR_UNSUPPORTED_OP);
+            if (vrc != TENZZA_SETOP_OK) return vrc;
+        } else {
+            if (lhs_table->cols[c].storage_kind != TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+                const int32_t vrc = ValidateColumnView(lhs_v, lhs_n, TENZZA_SETOP_ERR_UNSUPPORTED_OP);
+                if (vrc != TENZZA_SETOP_OK) return vrc;
+            }
+            if (rhs_table->cols[c].storage_kind != TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+                const int32_t vrc = ValidateColumnView(rhs_v, rhs_n, TENZZA_SETOP_ERR_UNSUPPORTED_OP);
+                if (vrc != TENZZA_SETOP_OK) return vrc;
+            }
+        }
+        h_lhs_cols[c] = MakeDeviceCol(lhs_v);
+        h_rhs_cols[c] = MakeDeviceCol(rhs_v);
     }
-
-    const int32_t dev_rc = ValidateDevice(device_id);
-    if (dev_rc != TENZZA_SETOP_OK) return dev_rc;
 
     const uint64_t max_u32 = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
     if (lhs_n > max_u32 || rhs_n > max_u32 || lhs_n + rhs_n > max_u32) {
@@ -1604,8 +1710,14 @@ extern "C" int32_t tenzza_ra_filter_project(const TenzzaTableDesc *input_table,
     for (uint32_t p = 0u; p < num_project_cols; ++p) {
         const uint32_t ci = project_col_idxs[p];
         if (ci >= input_table->num_cols) return TENZZA_SETOP_ERR_INVALID_ARG;
-        const int32_t vrc =
-            ValidateColumnView(input_table->cols[ci], n, TENZZA_SETOP_ERR_UNSUPPORTED_OP);
+        const auto &pc = input_table->cols[ci];
+        if (pc.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+            if (pc.dtype != TENZZA_DTYPE_VARCHAR || pc.row_count != n) {
+                return TENZZA_SETOP_ERR_INVALID_ARG;
+            }
+            continue;
+        }
+        const int32_t vrc = ValidateColumnView(pc, n, TENZZA_SETOP_ERR_UNSUPPORTED_OP);
         if (vrc != TENZZA_SETOP_OK) return vrc;
     }
 

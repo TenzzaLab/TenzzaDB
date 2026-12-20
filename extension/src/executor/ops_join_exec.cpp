@@ -7,6 +7,7 @@
 #include "planner/fragment_tpch_ops.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/column_bridge.hpp"
+#include "abi/nested_column_bridge.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/expr_eval.hpp"
@@ -650,15 +651,39 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
                                   mark_needs_spec);
     }
 
-    // Keep complete resident columns (including Tier-2 IndexedStoreRef FlexStr keys) as zero-copy refs.
+    // Keep complete resident columns (including Tier-2 IndexedStoreRef FlexStr and canonical
+    // VARCHAR_DICT_TRANSIENT keys) as zero-copy refs; encode native nested join keys for equality/range.
+    bool has_transient_dict_key = false;
     for (size_t k = 0; k < extra_probe_keys.size(); ++k) {
-        if (JoinNeedsFlatKey(extra_probe_keys[k], state.device_id, use_spec)) {
+        if (extra_probe_keys[k].IsNativeNested()) {
+            extra_probe_keys[k] =
+                EncodeNativeNestedSortKeyOnGpu(extra_probe_keys[k], state.device_id);
+        } else if (extra_probe_keys[k].IsTransientDict()) {
+            if (!extra_probe_keys[k].dict_is_canonical) {
+                extra_probe_keys[k] =
+                    CanonicalizeTransientDictOnGpu(extra_probe_keys[k], state.device_id);
+            }
+            if (extra_probe_keys[k].IsTransientDict()) {
+                has_transient_dict_key = true;
+            }
+        } else if (JoinNeedsFlatKey(extra_probe_keys[k], state.device_id, use_spec)) {
             EnsureFlatOnGpu(extra_probe_keys[k], state.device_id);
         }
         probe_views[base_probe_cols + k] = extra_probe_keys[k].MakeViewAllowIndexed();
     }
     for (size_t k = 0; k < extra_build_keys.size(); ++k) {
-        if (JoinNeedsFlatKey(extra_build_keys[k], state.device_id, use_spec)) {
+        if (extra_build_keys[k].IsNativeNested()) {
+            extra_build_keys[k] =
+                EncodeNativeNestedSortKeyOnGpu(extra_build_keys[k], state.device_id);
+        } else if (extra_build_keys[k].IsTransientDict()) {
+            if (!extra_build_keys[k].dict_is_canonical) {
+                extra_build_keys[k] =
+                    CanonicalizeTransientDictOnGpu(extra_build_keys[k], state.device_id);
+            }
+            if (extra_build_keys[k].IsTransientDict()) {
+                has_transient_dict_key = true;
+            }
+        } else if (JoinNeedsFlatKey(extra_build_keys[k], state.device_id, use_spec)) {
             EnsureFlatOnGpu(extra_build_keys[k], state.device_id);
         }
         build_views[base_build_cols + k] = extra_build_keys[k].MakeViewAllowIndexed();
@@ -821,6 +846,22 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
                                                   state.device_id)
                      : api.join_core_eval(&build_desc, &probe_desc, &plan, &res,
                                                   state.device_id);
+        if (rc == TENZZA_JOIN_ERR_UNSUPPORTED && has_transient_dict_key) {
+            for (size_t k = 0; k < extra_probe_keys.size(); ++k) {
+                if (extra_probe_keys[k].IsTransientDict()) {
+                    EnsureFlatOnGpu(extra_probe_keys[k], state.device_id);
+                    probe_views[base_probe_cols + k] = extra_probe_keys[k].MakeView();
+                }
+            }
+            for (size_t k = 0; k < extra_build_keys.size(); ++k) {
+                if (extra_build_keys[k].IsTransientDict()) {
+                    EnsureFlatOnGpu(extra_build_keys[k], state.device_id);
+                    build_views[base_build_cols + k] = extra_build_keys[k].MakeView();
+                }
+            }
+            has_transient_dict_key = false;
+            continue;
+        }
         if (rc == TENZZA_JOIN_ERR_BUFFER_TOO_SMALL) {
             const uint64_t next_cap = res.out_match_count;
             if (next_cap > std::numeric_limits<uint64_t>::max() / sizeof(int32_t)) ThrowOnJoinStatus(rc);

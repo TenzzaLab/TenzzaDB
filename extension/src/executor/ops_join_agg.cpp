@@ -1009,14 +1009,16 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
         for (uint32_t s = 0u; s < S; ++s) {
             for (size_t c = 0u; c < build_tables[s].columns.size(); ++c) {
                 DeviceColumn &col = build_tables[s].columns[c];
-                if (col.IsIndexedStoreRef() && !col.CanUseIndexedFlexStr()) {
+                if (col.IsTransientDict() ||
+                    (col.IsIndexedStoreRef() && !col.CanUseIndexedFlexStr())) {
                     EnsureFlatOnGpu(col, state.device_id);
                 }
             }
         }
         for (size_t c = 0u; c < probe_table.columns.size(); ++c) {
             DeviceColumn &col = probe_table.columns[c];
-            if (col.IsIndexedStoreRef() && !col.CanUseIndexedFlexStr()) {
+            if (col.IsTransientDict() ||
+                (col.IsIndexedStoreRef() && !col.CanUseIndexedFlexStr())) {
                 EnsureFlatOnGpu(col, state.device_id);
             }
         }

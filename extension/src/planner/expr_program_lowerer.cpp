@@ -40,6 +40,25 @@ bool CheckTypeNonBinaryCollation(const LogicalType &type, std::string &found) {
             found = coll;
             return true;
         }
+        return false;
+    }
+    if (type.id() == LogicalTypeId::LIST) {
+        return CheckTypeNonBinaryCollation(ListType::GetChildType(type), found);
+    }
+    if (type.id() == LogicalTypeId::ARRAY) {
+        return CheckTypeNonBinaryCollation(ArrayType::GetChildType(type), found);
+    }
+    if (type.id() == LogicalTypeId::MAP) {
+        return CheckTypeNonBinaryCollation(MapType::KeyType(type), found) ||
+               CheckTypeNonBinaryCollation(MapType::ValueType(type), found);
+    }
+    if (type.id() == LogicalTypeId::STRUCT) {
+        const auto &children = StructType::GetChildTypes(type);
+        for (size_t i = 0u; i < children.size(); ++i) {
+            if (CheckTypeNonBinaryCollation(children[i].second, found)) {
+                return true;
+            }
+        }
     }
     return false;
 }
@@ -272,6 +291,10 @@ bool ExprLoweringBuilder::MapTypeOrFail(const LogicalType &type, TenzzaDType &dt
     if (!ExprProgramLowerer::TryMapLogicalTypeToDType(type, dtype, dec_w, dec_s)) {
         return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
                     std::string("unsupported ") + ctx + " type: " + type.ToString());
+    }
+    if (IsNativeNestedDType(dtype)) {
+        return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                    std::string("native nested ") + ctx + " requires recursive GPU evaluation");
     }
     if (dtype == TENZZA_DTYPE_I128) out.uses_int128 = true;
     return true;

@@ -621,7 +621,8 @@ bool TryResolveSingletonTiePlateau(ExecRuntimeState &state, const ExecNode &topn
     const DeviceTable &work_table = captured_work.work_table;
     for (size_t k = 0; k < num_keys; ++k) {
         if (work_table.columns[k].logical_type != agg_out.columns[k].logical_type ||
-            work_table.columns[k].IsIndexedStoreRef()) {
+            work_table.columns[k].IsIndexedStoreRef() || work_table.columns[k].IsNativeNested() ||
+            work_table.columns[k].IsTransientDict()) {
             return false;
         }
     }

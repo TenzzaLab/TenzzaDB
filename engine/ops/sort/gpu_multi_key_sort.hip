@@ -158,6 +158,32 @@ __global__ void BuildRadix257Kernel(const uint8_t *chars, const uint32_t *offset
     if (local_long != 0u) atomicOr(d_has_long_str, 1u);
 }
 
+__global__ void BuildRadix257TransientDictKernel(SortKeyColDev col, const uint32_t *compact_to_row,
+                                                 uint64_t n, uint64_t *d_radix257_out,
+                                                 uint32_t *d_has_long_str) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t local_long = 0u;
+    for (uint64_t slot = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; slot < n;
+         slot += stride) {
+        const uint64_t row =
+            (compact_to_row != nullptr) ? static_cast<uint64_t>(compact_to_row[slot]) : slot;
+        uint32_t code = 0u;
+        if (!ResolveTransientDictCode(col, row, code)) {
+            d_radix257_out[slot] = 0ULL;
+            continue;
+        }
+        const uint32_t off = col.offsets[code];
+        const uint32_t len = (col.lengths != nullptr) ? col.lengths[code] : (col.offsets[code + 1u] - off);
+        const bool is_long = (len > kRadix257Bytes);
+        if (is_long) local_long = 1u;
+        const uint8_t *ptr = (len > 0u && col.data != nullptr)
+                                 ? (static_cast<const uint8_t *>(col.data) + off)
+                                 : nullptr;
+        d_radix257_out[slot] = EncodeRadix257(ptr, len) | (is_long ? kFlexLongFlag : 0ULL);
+    }
+    if (local_long != 0u) atomicOr(d_has_long_str, 1u);
+}
+
 __global__ void BuildRadix257FlexKernel(tenzza::storage::internal::FlexStrColDev flex,
                                         const uint32_t *compact_to_row, uint64_t n,
                                         uint64_t *d_radix257_out, uint32_t *d_has_long_str) {
@@ -498,6 +524,10 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
                         BuildRadix257FlexKernel<<<grid, kBlockThreads, 0, stream>>>(
                             keys_host[k].flex_str, keys_host[k].compact_to_row, sort_n, d_r257,
                             d_long_per_key + k);
+                    } else if (keys_host[k].is_transient_dict != 0u) {
+                        BuildRadix257TransientDictKernel<<<grid, kBlockThreads, 0, stream>>>(
+                            keys_host[k], keys_host[k].compact_to_row, sort_n, d_r257,
+                            d_long_per_key + k);
                     } else {
                         BuildRadix257Kernel<<<grid, kBlockThreads, 0, stream>>>(
                             static_cast<const uint8_t *>(keys_host[k].data), keys_host[k].offsets,
@@ -667,7 +697,6 @@ int32_t ResolvePlainSortKeyCol(const TenzzaTableDesc *input_table, const TenzzaS
                 ff = entry->fixed;
             } else if (entry->layout == TENZZA_COL_FIXED_COMP && entry->fixed_comp) {
                 ff = tenzza::storage::internal::Store().GetLazyFlat(entry);
-                if (!ff) ff = tenzza::storage::internal::LookupFixedCompMruFlat(entry->fixed_comp);
                 if (!ff && allow_direct_fixed_comp &&
                     TryBuildFixedCompDirectView(entry->fixed_comp, v.dtype, n, device_id,
                                                 kc.fixed_comp, kc.has_nulls)) {
@@ -675,6 +704,11 @@ int32_t ResolvePlainSortKeyCol(const TenzzaTableDesc *input_table, const TenzzaS
                     pins.push_back(std::move(entry));
                 } else if (!ff) {
                     ff = tenzza::storage::internal::ResolveFixedColView(ck, entry, nullptr);
+                    if (!ff && TryBuildFixedCompDirectView(entry->fixed_comp, v.dtype, n,
+                                                           device_id, kc.fixed_comp, kc.has_nulls)) {
+                        kc.is_fixed_comp = 1u;
+                        pins.push_back(std::move(entry));
+                    }
                 }
             }
             if (kc.is_fixed_comp == 0u) {
@@ -728,6 +762,29 @@ int32_t ResolvePlainSortKeyCol(const TenzzaTableDesc *input_table, const TenzzaS
             }
             pins.push_back(std::move(entry));
             kc.flex_str = flex;
+        }
+    } else if (v.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+        if (v.dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_SORT_ERR_UNSUPPORTED;
+        if (n > 0ULL && !v.d_dict_codes) return TENZZA_SORT_ERR_INVALID_ARG;
+        if (v.dict_cardinality > 0u && (!v.d_offs || (v.byte_count > 0ULL && !v.d_data))) {
+            return TENZZA_SORT_ERR_INVALID_ARG;
+        }
+        kc.is_transient_dict = 1u;
+        kc.tdict_cardinality = v.dict_cardinality;
+        kc.tdict_codes = v.d_dict_codes;
+        kc.tdict_valid_bits = v.d_dict_valid_bits;
+        kc.tdict_row_ids = v.d_indexed_row_ids;
+        kc.data = v.d_data;
+        kc.offsets = v.d_offs;
+        kc.lengths = v.d_lens;
+        kc.valid_bits = v.d_valid_bits;
+        kc.byte_count = v.byte_count;
+        kc.has_nulls = 1u;
+        if (v.dict_is_canonical != 0u && v.dict_is_sorted_lex != 0u) {
+            kc.use_exact_lex_dict = 1u;
+        } else {
+            kc.use_exact_lex_dict = 0u;
+            ++num_raw_varchar_inout;
         }
     } else {
         return TENZZA_SORT_ERR_UNSUPPORTED;

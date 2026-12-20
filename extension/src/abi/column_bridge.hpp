@@ -100,6 +100,26 @@ struct DeviceColumn {
     DeviceBuffer indexed_row_ids; // Optional deferred gather int32_t[row_count] over StoreRef
     bool indexed_allow_null_sentinel;
 
+    // M2 VARCHAR_DICT_TRANSIENT fields:
+    // - `dict_codes` holds owned/shared uint32_t[row_count] codes.
+    // - `borrowed_dict_codes` / `borrowed_valid_bits` hold non-owning zero-copy pointers
+    //   into resident store buffers (NEVER freed by DeviceColumn).
+    DeviceBuffer dict_codes;
+    const uint32_t *borrowed_dict_codes;
+    const uint64_t *borrowed_valid_bits;
+    DeviceBuffer dict_valid_bits;
+    uint32_t dict_cardinality;
+    bool dict_is_canonical;
+    bool dict_is_sorted_lex;
+
+    // M2 Native Arrow-style NESTED_{LIST,STRUCT,MAP} & FIXED_VECTOR fields:
+    std::vector<DeviceColumn> nested_children;
+    mutable std::vector<TenzzaColumnView> nested_child_views_cache;
+    uint32_t fixed_vec_dim;
+    TenzzaDType fixed_vec_elem_dtype;
+    uint64_t nested_schema_hash;
+    std::shared_ptr<void> native_nested_owner;
+
     DeviceColumn();
     DeviceColumn(DeviceColumn &&other) noexcept;
     DeviceColumn &operator=(DeviceColumn &&other) noexcept;
@@ -108,11 +128,35 @@ struct DeviceColumn {
     DeviceColumn &operator=(const DeviceColumn &) = delete;
 
     bool IsFlat() const { return !host_source && storage_kind == TENZZA_STORAGE_FLAT; }
-    bool IsStoreRef() const { return storage_kind != TENZZA_STORAGE_FLAT; }
-    bool IsIndexedStoreRef() const { return IsStoreRef() && indexed_row_ids.SizeBytes() > 0ULL; }
-    bool IsDirectStoreRef() const { return IsStoreRef() && indexed_row_ids.SizeBytes() == 0ULL; }
+    bool IsTransientDict() const {
+        return storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
+    }
+    bool IsNativeNested() const {
+        return storage_kind == TENZZA_STORAGE_NESTED_LIST ||
+               storage_kind == TENZZA_STORAGE_NESTED_STRUCT ||
+               storage_kind == TENZZA_STORAGE_NESTED_MAP ||
+               storage_kind == TENZZA_STORAGE_FIXED_VECTOR;
+    }
+    bool IsGpuColumnStoreRef() const {
+        return storage_kind == TENZZA_STORAGE_FIXED_COMP_REF ||
+               storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
+               storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF;
+    }
+    bool IsStoreRef() const { return IsGpuColumnStoreRef() || IsTransientDict(); }
+    bool IsIndexedStoreRef() const {
+        return IsGpuColumnStoreRef() && indexed_row_ids.SizeBytes() > 0ULL;
+    }
+    bool IsDirectStoreRef() const {
+        return IsGpuColumnStoreRef() && indexed_row_ids.SizeBytes() == 0ULL;
+    }
     bool CanUseIndexedFlexStr() const {
         return IsIndexedStoreRef() && storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF;
+    }
+    const uint32_t *DictCodesPtr() const {
+        return !dict_codes.Empty() ? dict_codes.As<uint32_t>() : borrowed_dict_codes;
+    }
+    const uint64_t *ValidBitsPtr() const {
+        return !valid_bits.Empty() ? valid_bits.As<uint64_t>() : borrowed_valid_bits;
     }
 
     TenzzaColumnView MakeBaseStoreView() const;
@@ -214,11 +258,18 @@ struct HostColumnSlab {
     bool check_valid;
     bool is_sqlnull;
     bool is_varchar;
+    bool is_native_nested;
+    TenzzaColumnStorageKind storage_kind;
+    uint32_t fixed_vec_dim;
+    TenzzaDType fixed_vec_elem_dtype;
     uint32_t varchar_base_off;
+    uint32_t nested_base_off;
     std::vector<uint64_t> valid_bits;
     std::vector<uint8_t> raw_bytes;
     std::vector<uint32_t> varchar_offsets;
     std::vector<char> varchar_chars;
+    std::vector<uint32_t> nested_offsets;
+    std::vector<HostColumnSlab> nested_children;
 
     HostColumnSlab()
         : logical_type(LogicalType::BIGINT),
@@ -229,7 +280,12 @@ struct HostColumnSlab {
           check_valid(false),
           is_sqlnull(false),
           is_varchar(false),
-          varchar_base_off(0u) {}
+          is_native_nested(false),
+          storage_kind(TENZZA_STORAGE_FLAT),
+          fixed_vec_dim(0u),
+          fixed_vec_elem_dtype(TENZZA_DTYPE_I64),
+          varchar_base_off(0u),
+          nested_base_off(0u) {}
 };
 
 void DownloadColumnSlabToHost(const DeviceColumn &col, uint64_t row_offset, uint64_t count,

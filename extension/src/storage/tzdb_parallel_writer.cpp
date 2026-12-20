@@ -134,6 +134,14 @@ struct TzdbParallelWriter::Impl {
     uint64_t file_cursor;
     uint64_t rows_written;
     uint32_t rgs_written;
+    uint64_t next_submit_rg_seq;
+    uint64_t next_commit_rg_seq;
+    struct CompletedRgCommit {
+        uint32_t rg_rows;
+        std::vector<EncodedChunkItem> rg_encoded;
+        CompletedRgCommit() : rg_rows(0u) {}
+    };
+    std::map<uint64_t, CompletedRgCommit> reorder_rgs;
     bool emit_agg_stats;
     ActiveStripeBuffer active_stripe;
     std::vector<TzdbStripeDesc> all_stripes;
@@ -148,8 +156,9 @@ struct TzdbParallelWriter::Impl {
         std::unique_ptr<TzdbLocalRgBuffer::Impl> rg_impl;
         uint32_t rg_rows;
         size_t approx_bytes;
+        uint64_t rg_seq;
 
-        PendingRgEncode() : rg_rows(0u), approx_bytes(0u) {}
+        PendingRgEncode() : rg_rows(0u), approx_bytes(0u), rg_seq(0ULL) {}
     };
     std::mutex enc_mu;
     std::condition_variable enc_not_full_cv;
@@ -199,6 +208,8 @@ struct TzdbParallelWriter::Impl {
           file_cursor(0ULL),
           rows_written(0ULL),
           rgs_written(0u),
+          next_submit_rg_seq(0ULL),
+          next_commit_rg_seq(0ULL),
           emit_agg_stats(false),
           enc_queued_bytes(0u),
           max_encode_workers(4u),
@@ -232,6 +243,7 @@ struct TzdbParallelWriter::Impl {
     }
 
     bool EncodeAndCommitRg(std::unique_ptr<TzdbLocalRgBuffer::Impl> rg_impl, uint32_t rg_rows,
+                           uint64_t rg_seq,
                            std::string &err) {
         const uint32_t num_cols = static_cast<uint32_t>(col_schemas.size());
         std::vector<FlattenedColumn> &cols = rg_impl->cols;
@@ -634,42 +646,50 @@ struct TzdbParallelWriter::Impl {
             return false;
         }
 
-        // 3. Assign monotonic row_start & rg_idx under mutex and append into active_stripe.
-        //    When threshold is reached, swap active_stripe out under lock and hand to async
-        //    flusher OUTSIDE mu so all other encode workers keep encoding at 100% CPU!
-        ActiveStripeBuffer stripe_to_flush;
-        bool trigger_flush = false;
+        // 3. Commit encoded RGs in strict input submission order (preserving COPY ORDER BY
+        //    clustering & ZoneMap monotonicity) while keeping encoding 100% parallel.
+        std::vector<ActiveStripeBuffer> stripes_to_flush;
         {
             std::lock_guard<std::mutex> lk(mu);
-            const uint64_t rg_row_start = next_row_start;
-            next_row_start += rg_rows;
-            const uint32_t rg_idx = next_rg_idx++;
+            CompletedRgCommit item;
+            item.rg_rows = rg_rows;
+            item.rg_encoded = std::move(rg_encoded);
+            reorder_rgs[rg_seq] = std::move(item);
 
-            if (active_stripe.num_rgs == 0u) {
-                active_stripe.Reset(next_stripe_idx, rg_row_start, rg_idx, num_cols);
-            }
-            uint64_t rg_comp_bytes = 0ULL;
-            for (uint32_t c = 0u; c < num_cols; ++c) {
-                rg_encoded[c].desc.row_start = rg_row_start;
-                rg_encoded[c].desc.rg_idx = rg_idx;
-                rg_comp_bytes += rg_encoded[c].bytes.size();
-                active_stripe.col_chunks[c].push_back(std::move(rg_encoded[c]));
-            }
-            active_stripe.row_count += rg_rows;
-            active_stripe.num_rgs += 1u;
-            active_stripe.total_compressed_bytes += rg_comp_bytes;
-            rows_written += rg_rows;
-            rgs_written += 1u;
+            while (!reorder_rgs.empty() && reorder_rgs.begin()->first == next_commit_rg_seq) {
+                CompletedRgCommit ready = std::move(reorder_rgs.begin()->second);
+                reorder_rgs.erase(reorder_rgs.begin());
+                ++next_commit_rg_seq;
 
-            if (active_stripe.total_compressed_bytes >= flush_threshold) {
-                stripe_to_flush = std::move(active_stripe);
-                ++next_stripe_idx;
-                active_stripe.Reset(next_stripe_idx, next_row_start, next_rg_idx, num_cols);
-                trigger_flush = true;
+                const uint64_t rg_row_start = next_row_start;
+                next_row_start += ready.rg_rows;
+                const uint32_t rg_idx = next_rg_idx++;
+
+                if (active_stripe.num_rgs == 0u) {
+                    active_stripe.Reset(next_stripe_idx, rg_row_start, rg_idx, num_cols);
+                }
+                uint64_t rg_comp_bytes = 0ULL;
+                for (uint32_t c = 0u; c < num_cols; ++c) {
+                    ready.rg_encoded[c].desc.row_start = rg_row_start;
+                    ready.rg_encoded[c].desc.rg_idx = rg_idx;
+                    rg_comp_bytes += ready.rg_encoded[c].bytes.size();
+                    active_stripe.col_chunks[c].push_back(std::move(ready.rg_encoded[c]));
+                }
+                active_stripe.row_count += ready.rg_rows;
+                active_stripe.num_rgs += 1u;
+                active_stripe.total_compressed_bytes += rg_comp_bytes;
+                rows_written += ready.rg_rows;
+                rgs_written += 1u;
+
+                if (active_stripe.total_compressed_bytes >= flush_threshold) {
+                    stripes_to_flush.push_back(std::move(active_stripe));
+                    ++next_stripe_idx;
+                    active_stripe.Reset(next_stripe_idx, next_row_start, next_rg_idx, num_cols);
+                }
             }
         }
-        if (trigger_flush) {
-            if (!EnqueueStripeFlush(std::move(stripe_to_flush), err)) {
+        for (size_t si = 0u; si < stripes_to_flush.size(); ++si) {
+            if (!EnqueueStripeFlush(std::move(stripes_to_flush[si]), err)) {
                 return false;
             }
         }
@@ -699,7 +719,7 @@ struct TzdbParallelWriter::Impl {
             enc_not_full_cv.notify_one();
 
             std::string lerr;
-            if (!EncodeAndCommitRg(std::move(job.rg_impl), job.rg_rows, lerr)) {
+            if (!EncodeAndCommitRg(std::move(job.rg_impl), job.rg_rows, job.rg_seq, lerr)) {
                 {
                     std::lock_guard<std::mutex> lk(enc_mu);
                     if (!enc_failed) {
@@ -1053,6 +1073,7 @@ bool TzdbParallelWriter::FlushLocalRg(TzdbLocalRgBuffer &local, std::string &err
     bool submit_worker = false;
     bool run_inline = false;
     uint32_t inline_rg_rows = rg_rows;
+    uint64_t inline_rg_seq = 0ULL;
     {
         std::unique_lock<std::mutex> lk(impl_->enc_mu);
         impl_->enc_not_full_cv.wait(lk, [this]() {
@@ -1082,6 +1103,7 @@ bool TzdbParallelWriter::FlushLocalRg(TzdbLocalRgBuffer &local, std::string &err
         job.rg_impl = std::move(filled);
         job.rg_rows = rg_rows;
         job.approx_bytes = approx_bytes;
+        job.rg_seq = impl_->next_submit_rg_seq++;
         impl_->enc_queue.push_back(std::move(job));
         impl_->enc_queued_bytes += approx_bytes;
 
@@ -1107,6 +1129,7 @@ bool TzdbParallelWriter::FlushLocalRg(TzdbLocalRgBuffer &local, std::string &err
                     }
                     filled = std::move(inline_job.rg_impl);
                     inline_rg_rows = inline_job.rg_rows;
+                    inline_rg_seq = inline_job.rg_seq;
                     run_inline = true;
                 }
                 impl_->enc_done_cv.notify_all();
@@ -1120,7 +1143,7 @@ bool TzdbParallelWriter::FlushLocalRg(TzdbLocalRgBuffer &local, std::string &err
             recycled->Init(impl_->col_schemas, local.rg_target_rows_);
         }
         local.impl_ = std::move(recycled);
-        return impl_->EncodeAndCommitRg(std::move(filled), inline_rg_rows, err);
+        return impl_->EncodeAndCommitRg(std::move(filled), inline_rg_rows, inline_rg_seq, err);
     }
 
     if (!recycled) {

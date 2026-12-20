@@ -43,6 +43,24 @@ inline uint64_t ScratchAllocMarginBytes(int device_id) {
     return std::clamp<uint64_t>(total_b / 64ULL, 128ULL << 20, 512ULL << 20);
 }
 
+inline size_t HeavySlotBaseBytes(int device_id) {
+    const uint64_t total_vram_b = CachedDeviceTotalVramBytes(device_id);
+    if (total_vram_b == 0ULL) return 32ULL << 20;
+    return static_cast<size_t>(
+        std::clamp<uint64_t>(total_vram_b / 512ULL, 32ULL << 20, kHeavySlotDefaultBytes));
+}
+
+inline void SubAtomicClamped(std::atomic<uint64_t> &counter, uint64_t delta) {
+    if (delta == 0ULL) return;
+    uint64_t cur = counter.load(std::memory_order_relaxed);
+    while (cur > 0ULL) {
+        const uint64_t next = (cur >= delta) ? (cur - delta) : 0ULL;
+        if (counter.compare_exchange_weak(cur, next, std::memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
 inline uint32_t ParseConfiguredSlots() {
     const char *env = std::getenv("TENZZA_GPU_EXEC_SLOTS");
     if (!env || !env[0]) {
@@ -132,7 +150,8 @@ inline void FreeBorrowToOptionalDevicePool(void *ptr, int device_id) {
 }
 
 inline void FreeBorrowedScratch(ExecContextSlot *slot,
-                                std::atomic<uint64_t> &dynamic_borrow_bytes) {
+                                std::atomic<uint64_t> &dynamic_borrow_bytes,
+                                std::atomic<uint64_t> &direct_borrow_bytes) {
     if (!slot || !slot->d_borrow) {
         return;
     }
@@ -143,9 +162,13 @@ inline void FreeBorrowedScratch(ExecContextSlot *slot,
         (void)hipFree(slot->d_borrow);
     }
     const uint64_t freed = static_cast<uint64_t>(slot->d_borrow_cap);
+    const bool was_from_pool = slot->d_borrow_from_pool;
     slot->d_borrow = nullptr;
     slot->d_borrow_cap = 0u;
     slot->d_borrow_from_pool = false;
+    if (!was_from_pool) {
+        SubAtomicClamped(direct_borrow_bytes, freed);
+    }
     uint64_t cur = dynamic_borrow_bytes.load(std::memory_order_relaxed);
     while (cur > 0u) {
         const uint64_t next = (cur >= freed) ? (cur - freed) : 0u;
@@ -205,7 +228,8 @@ inline bool AllocDeviceWithEvict(uint8_t **out_ptr, size_t alloc_bytes,
 }
 
 inline bool EnsureSlotResourcesInitialized(ExecContextSlot *slot, int device_id,
-                                           BudgetEvictCallback evict_cb) {
+                                           BudgetEvictCallback evict_cb,
+                                           std::atomic<uint64_t> &resident_base_bytes) {
     if (!slot) return false;
     if (!EnsureDevice(device_id)) return false;
     slot->device_id = device_id;
@@ -244,6 +268,7 @@ inline bool EnsureSlotResourcesInitialized(ExecContextSlot *slot, int device_id,
         }
         slot->d_base = db;
         slot->d_cap = base_bytes;
+        resident_base_bytes.fetch_add(static_cast<uint64_t>(base_bytes), std::memory_order_relaxed);
     }
     return true;
 }
@@ -291,10 +316,20 @@ bool ScratchArenaPool::EnsureInitializedLocked(int device_id) {
 }
 
 size_t ScratchArenaPool::EffectiveVramBudgetBytes() const {
+    const uint64_t arb_b = arbitrator_budget_bytes_.load(std::memory_order_acquire);
+    if (arb_b > 0ULL) {
+        return static_cast<size_t>(arb_b);
+    }
     if (const char *env = std::getenv("TENZZA_GPU_STORE_BUDGET_BYTES")) {
         const uint64_t v = std::strtoull(env, nullptr, 10);
-        if (v >= (256ULL << 20)) {
+        if (v >= (16ULL << 20)) {
             return static_cast<size_t>(v);
+        }
+    }
+    if (const char *env = std::getenv("TENZZA_VRAM_BUDGET_MB")) {
+        const uint64_t mb = std::strtoull(env, nullptr, 10);
+        if (mb > 0ULL) {
+            return static_cast<size_t>(mb << 20u);
         }
     }
     const auto &profile = tenzza::runtime::hw::GetGpuDeviceProfile(device_id_ >= 0 ? device_id_ : 0);
@@ -302,9 +337,9 @@ size_t ScratchArenaPool::EffectiveVramBudgetBytes() const {
     if (total_b > 0ULL) {
         const uint64_t total_gib = total_b >> 30;
         const uint64_t ratio_pct =
-            70ULL + std::clamp<uint64_t>(
-                        (total_gib > 16ULL) ? ((total_gib - 16ULL) * 10ULL) / 48ULL : 0ULL,
-                        0ULL, 10ULL);
+            72ULL + std::clamp<uint64_t>(
+                        (total_gib > 16ULL) ? ((total_gib - 16ULL) * 8ULL) / 48ULL : 0ULL,
+                        0ULL, 8ULL);
         return std::max<size_t>(256ULL << 20, static_cast<size_t>((total_b * ratio_pct) / 100ULL));
     }
     return 12ULL << 30;
@@ -327,7 +362,7 @@ bool ScratchArenaPool::Warm(int device_id) {
         slot0->in_use.store(true, std::memory_order_relaxed);
     }
     const BudgetEvictCallback cb = budget_evict_cb_.load(std::memory_order_acquire);
-    const bool ok = EnsureSlotResourcesInitialized(slot0, device_id, cb);
+    const bool ok = EnsureSlotResourcesInitialized(slot0, device_id, cb, resident_base_bytes_);
     {
         std::lock_guard<std::mutex> lk(pool_mu_);
         slot0->in_use.store(false, std::memory_order_relaxed);
@@ -439,7 +474,7 @@ bool ScratchArenaPool::EnsureSlotCapacity(ExecContextSlot *slot, size_t need_byt
                                           size_t need_hmeta, int device_id) {
     if (!slot) return false;
     const BudgetEvictCallback cb = budget_evict_cb_.load(std::memory_order_acquire);
-    if (!EnsureSlotResourcesInitialized(slot, device_id, cb)) {
+    if (!EnsureSlotResourcesInitialized(slot, device_id, cb, resident_base_bytes_)) {
         return false;
     }
 
@@ -473,7 +508,7 @@ bool ScratchArenaPool::EnsureSlotCapacity(ExecContextSlot *slot, size_t need_byt
         if (need_bytes <= slot->d_borrow_cap) {
             return true;
         }
-        FreeBorrowedScratch(slot, dynamic_borrow_bytes_);
+        FreeBorrowedScratch(slot, dynamic_borrow_bytes_, direct_borrow_bytes_);
     } else if (need_bytes <= slot->d_cap) {
         return true;
     }
@@ -524,6 +559,7 @@ bool ScratchArenaPool::EnsureSlotCapacity(ExecContextSlot *slot, size_t need_byt
             (void)hipStreamSynchronize(slot->stream);
         }
         if (slot->d_base) {
+            SubAtomicClamped(resident_base_bytes_, static_cast<uint64_t>(slot->d_cap));
             (void)hipFree(slot->d_base);
             slot->d_base = nullptr;
             slot->d_cap = 0u;
@@ -537,6 +573,7 @@ bool ScratchArenaPool::EnsureSlotCapacity(ExecContextSlot *slot, size_t need_byt
         }
         slot->d_base = new_base;
         slot->d_cap = target;
+        resident_base_bytes_.fetch_add(static_cast<uint64_t>(target), std::memory_order_relaxed);
         return true;
     }
 
@@ -561,6 +598,10 @@ bool ScratchArenaPool::EnsureSlotCapacity(ExecContextSlot *slot, size_t need_byt
     slot->d_borrow = d_ptr;
     slot->d_borrow_cap = alloc_bytes;
     slot->d_borrow_from_pool = from_pool;
+    if (!from_pool) {
+        direct_borrow_bytes_.fetch_add(static_cast<uint64_t>(alloc_bytes),
+                                       std::memory_order_relaxed);
+    }
 
     const uint64_t now_borrow =
         dynamic_borrow_bytes_.fetch_add(static_cast<uint64_t>(alloc_bytes),
@@ -579,9 +620,34 @@ void ScratchArenaPool::ReleaseSlot(ExecContextSlot *slot, bool track_thread_orde
 
     // Strictly outside pool_mu_: drain any pending work on slot->stream and free temporary d_borrow.
     if (slot->d_borrow != nullptr) {
-        FreeBorrowedScratch(slot, dynamic_borrow_bytes_);
+        FreeBorrowedScratch(slot, dynamic_borrow_bytes_, direct_borrow_bytes_);
     } else if (slot->stream) {
         SyncStreamIfBusy(slot->stream);
+    }
+
+    // Trim oversized heavy slots back to base size lazily when VRAM headroom drops below 20%
+    // or an explicit tighter budget is active so large heavy arenas are never pinned indefinitely.
+    if (slot->lane == ExecLane::HEAVY && slot->d_base != nullptr) {
+        const size_t heavy_base = HeavySlotBaseBytes(slot->device_id);
+        if (slot->d_cap > heavy_base) {
+            bool should_trim = (slot->d_cap > EffectiveVramBudgetBytes() / 4u);
+            if (!should_trim && EnsureDevice(slot->device_id)) {
+                size_t free_b = 0u, total_b = 0u;
+                if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0u) {
+                    should_trim = (free_b < total_b / 5u);
+                } else {
+                    (void)hipGetLastError();
+                }
+            }
+            if (should_trim && EnsureDevice(slot->device_id)) {
+                if (slot->stream) SyncStreamIfBusy(slot->stream);
+                SubAtomicClamped(resident_base_bytes_, static_cast<uint64_t>(slot->d_cap));
+                (void)hipFree(slot->d_base);
+                (void)hipGetLastError();
+                slot->d_base = nullptr;
+                slot->d_cap = 0u;
+            }
+        }
     }
 
     {
@@ -603,6 +669,62 @@ void ScratchArenaPool::ReleaseSlot(ExecContextSlot *slot, bool track_thread_orde
 
 void ScratchArenaPool::SetBudgetEvictCallback(BudgetEvictCallback cb) {
     budget_evict_cb_.store(cb, std::memory_order_release);
+}
+
+void ScratchArenaPool::SetArbitratorBudgetBytes(uint64_t budget_bytes) {
+    arbitrator_budget_bytes_.store(budget_bytes, std::memory_order_release);
+    if (budget_bytes > 0ULL) {
+        (void)TrimIdleHeavySlots(device_id_, /*aggressive=*/false);
+    }
+}
+
+uint64_t ScratchArenaPool::ResidentScratchBytes() const noexcept {
+    return resident_base_bytes_.load(std::memory_order_relaxed) +
+           direct_borrow_bytes_.load(std::memory_order_relaxed);
+}
+
+uint64_t ScratchArenaPool::TrimIdleHeavySlots(int device_id, bool aggressive) {
+    const size_t heavy_base = HeavySlotBaseBytes(device_id);
+    std::vector<ExecContextSlot *> claimed;
+    {
+        // Use try_to_lock so VRAM-pressure reclamation from any lock level is deadlock-free.
+        std::unique_lock<std::mutex> lk(pool_mu_, std::try_to_lock);
+        if (!lk.owns_lock()) return 0ULL;
+        for (ExecContextSlot *slot : slots_) {
+            if (!slot || slot->in_use.load(std::memory_order_relaxed)) continue;
+            if (slot->d_base == nullptr || slot->device_id != device_id) continue;
+            if (aggressive || (slot->lane == ExecLane::HEAVY && slot->d_cap > heavy_base)) {
+                slot->in_use.store(true, std::memory_order_relaxed);
+                claimed.push_back(slot);
+            }
+        }
+    }
+    if (claimed.empty()) return 0ULL;
+
+    uint64_t freed_bytes = 0ULL;
+    const bool dev_ok = EnsureDevice(device_id);
+    if (dev_ok) {
+        for (ExecContextSlot *slot : claimed) {
+            if (slot->stream) SyncStreamIfBusy(slot->stream);
+            if (slot->d_base) {
+                const uint64_t cap_b = static_cast<uint64_t>(slot->d_cap);
+                (void)hipFree(slot->d_base);
+                (void)hipGetLastError();
+                slot->d_base = nullptr;
+                slot->d_cap = 0u;
+                SubAtomicClamped(resident_base_bytes_, cap_b);
+                freed_bytes += cap_b;
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(pool_mu_);
+        for (ExecContextSlot *slot : claimed) {
+            slot->in_use.store(false, std::memory_order_relaxed);
+        }
+    }
+    slot_cv_.notify_all();
+    return freed_bytes;
 }
 
 void ScratchArenaPool::RecordSingleFlightCoalesced() {

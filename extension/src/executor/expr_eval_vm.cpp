@@ -5,7 +5,9 @@
 #include "executor/expr_eval_internal.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_ext.hpp"
+#include "executor/explain_analyze.hpp"
 #include "executor/chunked_varchar_ops.hpp"
+#include "abi/nested_column_bridge.hpp"
 
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/expr_cast_policy.hpp"
@@ -67,6 +69,9 @@ void ExecRuntimeState::RecordVariant(const std::string &variant_id,
     if (stats.primary_variant.empty()) {
         stats.primary_variant = variant_id;
         stats.primary_operator_family = operator_family;
+    }
+    if (profiler != nullptr) {
+        profiler->RecordVariantOnActiveNode(variant_id);
     }
 }
 
@@ -217,7 +222,7 @@ bool TryExtractConstInt64Value(const Expression &expr, bool &is_null, int64_t &o
 
 // A cast can fuse only if the same logical conversion can run in the device VM.
 bool RequiresRecursiveGpuEval(const Expression &expr) {
-    if (expr.return_type.id() == LogicalTypeId::SQLNULL) {
+    if (expr.return_type.id() == LogicalTypeId::SQLNULL || expr.return_type.IsNested()) {
         return true;
     }
     switch (expr.GetExpressionClass()) {
@@ -490,7 +495,8 @@ DeviceColumn EvaluateStringOpOnGpu(ExecRuntimeState &state, const LoweredStringO
     const DeviceColumn *eff_src = &src_col;
     DeviceColumn flat_holder;
     const bool force_flat_str = (state.forced_variant == "str.s2_flat");
-    if ((force_flat_str && src_col.IsStoreRef()) || src_col.IsIndexedStoreRef()) {
+    if ((force_flat_str && src_col.IsStoreRef()) || src_col.IsIndexedStoreRef() ||
+        src_col.IsTransientDict()) {
         flat_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
         eff_src = &flat_holder;
     }
@@ -623,7 +629,8 @@ bool TryEvaluateExtendedStringOpOnGpu(ExecRuntimeState &state, int32_t op_code,
     const DeviceColumn *eff_src = &src_col;
     DeviceColumn flat_holder;
     const bool force_flat_str = (state.forced_variant == "str.s2_flat");
-    if ((force_flat_str && src_col.IsStoreRef()) || src_col.IsIndexedStoreRef()) {
+    if ((force_flat_str && src_col.IsStoreRef()) || src_col.IsIndexedStoreRef() ||
+        src_col.IsTransientDict()) {
         flat_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
         eff_src = &flat_holder;
     }
@@ -807,6 +814,21 @@ DeviceColumn EvalBinaryVmOp(ExecRuntimeState &state, TenzzaExprOp op,
                                const LogicalType &out_ltype, TenzzaDType out_dtype,
                                uint8_t flags, uint8_t aux_u8, uint64_t imm_u64,
                                int64_t imm_i64) {
+    if (lhs.IsNativeNested() || rhs.IsNativeNested()) {
+        if (op == TENZZA_EOP_COALESCE) {
+            DeviceColumn l_valid = EvalUnaryVmOp(state, TENZZA_EOP_IS_NOT_NULL, lhs,
+                                                 LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL);
+            return MuxNativeNestedColumnsOnGpu(l_valid, lhs, rhs, state.device_id);
+        }
+        DeviceColumn l_key =
+            lhs.IsNativeNested() ? EncodeNativeNestedSortKeyOnGpu(lhs, state.device_id)
+                                 : ShareColumn(lhs);
+        DeviceColumn r_key =
+            rhs.IsNativeNested() ? EncodeNativeNestedSortKeyOnGpu(rhs, state.device_id)
+                                 : ShareColumn(rhs);
+        return EvalBinaryVmOp(state, op, l_key, r_key, out_ltype, out_dtype, flags, aux_u8,
+                              imm_u64, imm_i64);
+    }
     TenzzaExprProgramDesc prog;
     std::memset(&prog, 0, sizeof(prog));
     prog.num_instructions = 3;
@@ -835,6 +857,18 @@ DeviceColumn EvalUnaryVmOp(ExecRuntimeState &state, TenzzaExprOp op,
                               const DeviceColumn &src, const LogicalType &out_ltype,
                               TenzzaDType out_dtype, uint8_t flags, uint8_t aux_u8,
                               uint64_t imm_u64) {
+    if (src.IsNativeNested() && (op == TENZZA_EOP_IS_NULL || op == TENZZA_EOP_IS_NOT_NULL)) {
+        if (!src.has_nulls || src.ValidBitsPtr() == nullptr) {
+            return MakeConstantColumnOnGpu(Value::BOOLEAN(op == TENZZA_EOP_IS_NOT_NULL), out_ltype,
+                                           src.row_count, state.device_id);
+        }
+        DeviceColumn proxy = AllocateDeviceColumn(LogicalType::UTINYINT, TENZZA_DTYPE_U8,
+                                                  src.row_count, 0ULL, false, state.device_id);
+        proxy.valid_bits = src.valid_bits.Share();
+        proxy.borrowed_valid_bits = src.borrowed_valid_bits;
+        proxy.has_nulls = true;
+        return EvalUnaryVmOp(state, op, proxy, out_ltype, out_dtype, flags, aux_u8, imm_u64);
+    }
     TenzzaExprProgramDesc prog;
     std::memset(&prog, 0, sizeof(prog));
     prog.num_instructions = 2;
@@ -860,6 +894,9 @@ DeviceColumn EvalUnaryVmOp(ExecRuntimeState &state, TenzzaExprOp op,
 DeviceColumn EvalCaseWhenVmOp(ExecRuntimeState &state, const DeviceColumn &cond_col,
                                  const DeviceColumn &then_col, const DeviceColumn &else_col,
                                  const LogicalType &out_ltype) {
+    if (then_col.IsNativeNested() || else_col.IsNativeNested()) {
+        return MuxNativeNestedColumnsOnGpu(cond_col, then_col, else_col, state.device_id);
+    }
     TenzzaExprProgramDesc prog;
     std::memset(&prog, 0, sizeof(prog));
     prog.num_instructions = 4;

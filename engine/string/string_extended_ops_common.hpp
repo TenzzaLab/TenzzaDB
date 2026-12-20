@@ -181,6 +181,7 @@ enum ExtStrKind : uint8_t {
     kInVNativeNoFsst = 2u,
     kInConstNull = 3u,
     kInVNativeFsst = 4u,
+    kInTransientDict = 5u,
 };
 
 struct ExtStrInputDev {
@@ -189,12 +190,14 @@ struct ExtStrInputDev {
     uint32_t num_segs_or_unique = 0u;
     uint64_t row_count = 0ULL;
     uint64_t byte_count = 0ULL;
-    // Flat / GlobalDict / VNative shared pointers
+    // Flat / GlobalDict / VNative / TransientDict shared pointers
     const uint8_t *d_bytes = nullptr;
     const uint32_t *d_offsets = nullptr;   // flat offsets, dict_off, or vnative d_idx
     const uint32_t *d_lengths = nullptr;   // flat lengths, dict_len, or nullptr
-    const uint32_t *d_codes = nullptr;     // global dict d_row_codes
+    const uint32_t *d_codes = nullptr;     // global or transient dict row codes
     const uint64_t *d_valid_bits = nullptr;
+    const uint64_t *d_dict_valid_bits = nullptr;
+    const int32_t *d_indexed_row_ids = nullptr;
     const VarcharNativeSegDesc *d_segs = nullptr;
     const uint8_t *d_packed = nullptr;
     // Inline FSST pointers (populated when kind == kInVNativeFsst)
@@ -358,6 +361,23 @@ __device__ __forceinline__ bool ReadExtStrRowSpanCachedDev(const ExtStrInputDev 
         if (code == 0u || code > in.num_segs_or_unique) return true;
         const uint32_t len = in.d_lengths[code];
         out.ptr = (len > 0u) ? (in.d_bytes + in.d_offsets[code]) : nullptr;
+        out.len = len;
+        return true;
+    }
+    if (in.kind == kInTransientDict) {
+        uint64_t src_r = r;
+        if (in.d_indexed_row_ids != nullptr) {
+            const int32_t mapped = in.d_indexed_row_ids[r];
+            if (mapped < 0) return false;
+            src_r = static_cast<uint64_t>(mapped);
+        }
+        if (!tenzza::runtime::prim::BitmaskRowValid(in.d_valid_bits, src_r)) return false;
+        const uint32_t code = in.d_codes[src_r];
+        if (code == 0xFFFFFFFFu || code >= in.num_segs_or_unique) return false;
+        if (!tenzza::runtime::prim::BitmaskRowValid(in.d_dict_valid_bits, code)) return false;
+        const uint32_t off = in.d_offsets[code];
+        const uint32_t len = in.d_lengths ? in.d_lengths[code] : (in.d_offsets[code + 1u] - off);
+        out.ptr = (len > 0u) ? (in.d_bytes + off) : nullptr;
         out.len = len;
         return true;
     }
@@ -1241,6 +1261,25 @@ inline int32_t ResolveStringInput(const TenzzaColumnView &col, ExtStrInputDev &d
             return TENZZA_STRING_OK;
         }
         return TENZZA_STRING_ERR_INVALID_ARG;
+    }
+    if (col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+        if (col.row_count > 0ULL && !col.d_dict_codes) return TENZZA_STRING_ERR_INVALID_ARG;
+        if (col.dict_cardinality > 0u &&
+            (!col.d_offs || (col.byte_count > 0ULL && !col.d_data))) {
+            return TENZZA_STRING_ERR_INVALID_ARG;
+        }
+        dev_out.kind = kInTransientDict;
+        dev_out.num_segs_or_unique = col.dict_cardinality;
+        dev_out.row_count = col.row_count;
+        dev_out.byte_count = col.byte_count;
+        dev_out.d_bytes = static_cast<const uint8_t *>(col.d_data);
+        dev_out.d_offsets = col.d_offs;
+        dev_out.d_lengths = col.d_lens;
+        dev_out.d_codes = col.d_dict_codes;
+        dev_out.d_valid_bits = col.d_valid_bits;
+        dev_out.d_dict_valid_bits = col.d_dict_valid_bits;
+        dev_out.d_indexed_row_ids = col.d_indexed_row_ids;
+        return TENZZA_STRING_OK;
     }
     return TENZZA_STRING_ERR_INVALID_ARG;
 }

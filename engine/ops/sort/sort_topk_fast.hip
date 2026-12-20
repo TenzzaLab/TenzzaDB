@@ -92,7 +92,7 @@ __device__ __forceinline__ bool EvalTopKPlainKeyDev(const SortKeyColDev &col, ui
             ord_out = (col.descending != 0u) ? (kRadix257Mask57 - raw) : raw;
             return true;
         }
-        if (!RowValidFlat(col.valid_bits, col.has_nulls, row)) return false;
+        if (!RowValidCol(col, slot, row, cur)) return false;
         const uint8_t *ptr = nullptr;
         uint32_t len = 0u;
         ResolveVarcharSpan(col, row, ptr, len);

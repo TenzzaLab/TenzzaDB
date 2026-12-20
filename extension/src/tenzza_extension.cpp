@@ -5,6 +5,7 @@
 #include "tenzza_execution_mode.hpp"
 #include "tenzza_optimizer_hook.hpp"
 #include "abi/native_backend.hpp"
+#include "executor/explain_analyze.hpp"
 #include "executor/tenzza_pin_functions.hpp"
 #include "planner/plan_json_serializer.hpp"
 #include "storage/duckdb_storage_stats.hpp"
@@ -168,6 +169,7 @@ static void LoadTenzza(DatabaseInstance &database) {
     RegisterTenzzaPlanFunctions(con);
     tenzza::RegisterTenzzaStatusFunction(con);
     tenzza::RegisterTenzzaStorageStatsFunction(con);
+    tenzza::RegisterTenzzaExplainAnalyzeFunctions(con);
     tenzza::RegisterTenzzaPinFunctions(con);
     tenzza::RegisterReadVortexTableFunction(con);
     tenzza::RegisterTzdbTableFunctions(con);

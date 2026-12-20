@@ -1018,6 +1018,12 @@ int32_t tenzza_string_eval_compressed_capture(const TenzzaColumnView *str_col, i
     if (str_col->storage_kind == TENZZA_STORAGE_FLAT) {
         return EvalFlatView(str_col, op_kind, hp, sp_desc, dst_out, device_id);
     }
+    if (str_col->storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+        ScopedMaterializedFlatS1 mat(device_id);
+        const int32_t mrc = mat.Materialize(str_col);
+        if (mrc != TENZZA_STRING_OK) return mrc;
+        return EvalFlatView(&mat.view, op_kind, hp, sp_desc, dst_out, device_id);
+    }
     if (str_col->storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
         str_col->storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF) {
         TenzzaColKey key{str_col->store_table_hash,

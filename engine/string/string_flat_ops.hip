@@ -6,6 +6,7 @@
 // DuckDB 1.3.0 UTF-8/byte SUBSTRING, host span extraction, and 64-bit hashing.
 
 #include "tenzza_string_api.h"
+#include "tenzza_expr_api.h"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
@@ -2298,6 +2299,31 @@ extern "C" int32_t tenzza_string_eval_flat_capture(const TenzzaColumnView *str_c
 
     if (str_col == nullptr || dst_out == nullptr) return TENZZA_STRING_ERR_INVALID_ARG;
     if (str_col->dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_STRING_ERR_INVALID_ARG;
+    if (str_col->storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+        const int32_t dev_rc_td = ValidateDevice(device_id);
+        if (dev_rc_td != TENZZA_STRING_OK) return dev_rc_td;
+        TenzzaColumnView flat_v{};
+        flat_v.dtype = TENZZA_DTYPE_VARCHAR;
+        flat_v.storage_kind = TENZZA_STORAGE_FLAT;
+        bool owned = false;
+        if (str_col->row_count > 0ULL) {
+            const int32_t mrc = tenzza_dict_materialize_flat(str_col, &flat_v, device_id);
+            if (mrc != TENZZA_EXPR_OK) {
+                return (mrc == TENZZA_EXPR_ERR_DEVICE_ALLOC) ? TENZZA_STRING_ERR_DEVICE_ALLOC
+                                                             : TENZZA_STRING_ERR_INVALID_ARG;
+            }
+            owned = true;
+        }
+        const int32_t rc = tenzza_string_eval_flat_capture(
+            &flat_v, op_kind, pattern_or_null, slice_or_null, capture_spec, dst_out, device_id);
+        if (owned) {
+            if (flat_v.d_data) (void)tenzza_device_free(flat_v.d_data, device_id);
+            if (flat_v.d_offs) (void)tenzza_device_free(flat_v.d_offs, device_id);
+            if (flat_v.d_lens) (void)tenzza_device_free(flat_v.d_lens, device_id);
+            if (flat_v.d_valid_bits) (void)tenzza_device_free(flat_v.d_valid_bits, device_id);
+        }
+        return rc;
+    }
     if (str_col->storage_kind != TENZZA_STORAGE_FLAT ||
         dst_out->storage_kind != TENZZA_STORAGE_FLAT) {
         return TENZZA_STRING_ERR_INVALID_ARG;

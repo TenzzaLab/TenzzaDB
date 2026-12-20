@@ -269,6 +269,9 @@ public:
     void ReleaseSlot(ExecContextSlot *slot, bool track_thread_order);
 
     void SetBudgetEvictCallback(BudgetEvictCallback cb);
+    void SetArbitratorBudgetBytes(uint64_t budget_bytes);
+    uint64_t ResidentScratchBytes() const noexcept;
+    uint64_t TrimIdleHeavySlots(int device_id, bool aggressive = false);
     void RecordSingleFlightCoalesced();
     void GetStats(TenzzaArenaPoolStats *out) const;
 
@@ -293,6 +296,9 @@ private:
     uint64_t fast_wait_ns_ = 0u;
     uint64_t heavy_wait_ns_ = 0u;
 
+    std::atomic<uint64_t> resident_base_bytes_{0u};
+    std::atomic<uint64_t> direct_borrow_bytes_{0u};
+    std::atomic<uint64_t> arbitrator_budget_bytes_{0u};
     std::atomic<uint64_t> dynamic_borrow_bytes_{0u};
     std::atomic<uint64_t> dynamic_borrow_peak_bytes_{0u};
     std::atomic<uint64_t> single_flight_coalesced_{0u};

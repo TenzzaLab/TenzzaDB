@@ -58,12 +58,20 @@ struct JoinStringAccessor {
     const uint32_t *dict_codes;     // non-null when storage is dict-encoded (row -> dict entry)
     const uint64_t *fsst_symbols;   // non-null when char_arr holds FSST byte codes (<= 255)
     const uint8_t *fsst_sym_lens;   // 256-entry symbol byte lengths for FSST
-    uint8_t encoding_kind;          // 0 = flat, 1 = dict_flat, 2 = fsst_flat, 3 = dict_fsst, 4 = flex_store_ref
-    uint8_t _pad[7];
+    const uint64_t *dict_valid_bits; // optional dict-entry validity bitmask for encoding_kind == 5u
+    const uint64_t *row_valid_bits;  // optional row validity bitmask for encoding_kind == 5u
+    const int32_t *indexed_row_ids;  // optional row-ID indirection for encoding_kind == 5u
+    uint32_t dict_cardinality;       // M for encoding_kind == 5u (0-based codes 0..M-1)
+    uint8_t encoding_kind;          // 0=flat, 1=dict_flat, 2=fsst_flat, 3=dict_fsst, 4=flex_store_ref, 5=transient_dict
+    uint8_t _pad[3];
 #if defined(__CUDACC__) || defined(__HIPCC__)
     tenzza::storage::internal::FlexStrColDev flex; // active when encoding_kind == 4u
 #endif
 };
+
+TENZZA_JCODEC_HD inline bool IsSelfValidatingJoinString(uint8_t encoding_kind) {
+    return encoding_kind == 4u || encoding_kind == 5u;
+}
 
 // Device-copyable single key column view (supports flat, zero-copy narrow GpuFixedCol, and FlexStr).
 struct JoinKeyColumnDevice {
@@ -90,7 +98,28 @@ TENZZA_JCODEC_HD inline bool RowIsValid(const uint64_t *valid_bits, uint64_t row
     return ((valid_bits[row >> 6u] >> (row & 63u)) & 1ULL) != 0ULL;
 }
 
+TENZZA_JCODEC_HD inline bool ResolveTransientDictCodeJoin(const JoinStringAccessor &acc,
+                                                          uint64_t row, uint32_t &code_out) {
+    if (acc.row_valid_bits != nullptr && !RowIsValid(acc.row_valid_bits, row)) return false;
+    uint64_t eff_row = row;
+    if (acc.indexed_row_ids != nullptr) {
+        const int32_t mapped = acc.indexed_row_ids[row];
+        if (mapped < 0) return false;
+        eff_row = static_cast<uint64_t>(mapped);
+    }
+    if (acc.dict_codes == nullptr) return false;
+    const uint32_t code = acc.dict_codes[eff_row];
+    if (code == 0xFFFFFFFFu || code >= acc.dict_cardinality) return false;
+    if (acc.dict_valid_bits != nullptr && !RowIsValid(acc.dict_valid_bits, code)) return false;
+    code_out = code;
+    return true;
+}
+
 TENZZA_JCODEC_HD inline bool KeyRowIsValid(const JoinKeyColumnDevice &col, uint64_t row) {
+    if (col.dtype == TENZZA_DTYPE_VARCHAR && col.str.encoding_kind == 5u) {
+        uint32_t tmp = 0u;
+        return ResolveTransientDictCodeJoin(col.str, row, tmp);
+    }
     if (!col.has_nulls) {
         return true;
     }
@@ -179,6 +208,25 @@ TENZZA_JCODEC_HD inline void ResolveJoinStringSpan(const JoinStringAccessor &acc
                                                  const uint64_t *&fsst_syms_out,
                                                  const uint8_t *&fsst_lens_out,
                                                  bool &is_fsst_out, bool &is_null_out) {
+    if (acc.encoding_kind == 5u) {
+        fsst_syms_out = nullptr;
+        fsst_lens_out = nullptr;
+        is_fsst_out = false;
+        uint32_t code = 0u;
+        if (!ResolveTransientDictCodeJoin(acc, row, code)) {
+            is_null_out = true;
+            ptr_out = nullptr;
+            len_out = 0u;
+            return;
+        }
+        is_null_out = false;
+        const uint32_t off = acc.offsets ? acc.offsets[code] : 0u;
+        const uint32_t len =
+            acc.lengths ? acc.lengths[code] : (acc.offsets ? (acc.offsets[code + 1u] - off) : 0u);
+        ptr_out = (len > 0u && acc.char_arr != nullptr) ? (acc.char_arr + off) : nullptr;
+        len_out = len;
+        return;
+    }
     if (acc.encoding_kind == 4u) {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
         fsst_syms_out = nullptr;
@@ -518,7 +566,8 @@ TENZZA_JCODEC_HD inline uint64_t HashMultiKeyRow(const JoinKeyColumnDevice *keys
     has_null_reject_out = false;
     for (uint32_t k = 0u; k < num_keys; ++k) {
         const bool ndf = keys[k].is_not_distinct_from != 0u || IsNotDistinctFromBit(is_ndf_mask, k);
-        if (keys[k].dtype == TENZZA_DTYPE_VARCHAR && keys[k].str.encoding_kind == 4u) {
+        if (keys[k].dtype == TENZZA_DTYPE_VARCHAR &&
+            IsSelfValidatingJoinString(keys[k].str.encoding_kind)) {
             const uint8_t *ptr = nullptr;
             uint32_t len = 0u;
             const uint64_t *syms = nullptr;
@@ -599,7 +648,8 @@ TENZZA_JCODEC_HD inline bool VerifyJoinRowPairExact(const JoinKeyColumnDevice *b
     // Stage 2: NULL checks & fixed-width keys (defer flex_store_ref VARCHAR to Stage 3).
     for (uint32_t k = 0u; k < num_keys; ++k) {
         if (build_keys[k].dtype == TENZZA_DTYPE_VARCHAR &&
-            (build_keys[k].str.encoding_kind == 4u || probe_keys[k].str.encoding_kind == 4u)) {
+            (IsSelfValidatingJoinString(build_keys[k].str.encoding_kind) ||
+             IsSelfValidatingJoinString(probe_keys[k].str.encoding_kind))) {
             continue;
         }
         const bool b_valid = KeyRowIsValid(build_keys[k], build_row);
@@ -627,8 +677,8 @@ TENZZA_JCODEC_HD inline bool VerifyJoinRowPairExact(const JoinKeyColumnDevice *b
         const bool ndf = build_keys[k].is_not_distinct_from != 0u ||
                          probe_keys[k].is_not_distinct_from != 0u ||
                          IsNotDistinctFromBit(is_ndf_mask, k);
-        const bool b_flex = (build_keys[k].str.encoding_kind == 4u);
-        const bool p_flex = (probe_keys[k].str.encoding_kind == 4u);
+        const bool b_flex = IsSelfValidatingJoinString(build_keys[k].str.encoding_kind);
+        const bool p_flex = IsSelfValidatingJoinString(probe_keys[k].str.encoding_kind);
         if (b_flex || p_flex) {
             const uint8_t *bp = nullptr;
             const uint8_t *pp = nullptr;

@@ -95,6 +95,35 @@ struct PrimitivesApiTable {
     TenzzaCodecProbeFn gpu_codec_probe;
     TenzzaCodecDecompressBatchFn gpu_decompress_batch;
 
+    // M2 Unified MemoryArbitrator & HostSpillManager (10 symbols)
+    decltype(&tenzza_mem_begin_query) mem_begin_query;
+    decltype(&tenzza_mem_end_query) mem_end_query;
+    decltype(&tenzza_mem_alloc_for_query) mem_alloc_for_query;
+    decltype(&tenzza_mem_free_for_query) mem_free_for_query;
+    decltype(&tenzza_mem_arbitrator_stats) mem_arbitrator_stats;
+    decltype(&tenzza_mem_set_budget) mem_set_budget;
+    decltype(&tenzza_mem_reclaim) mem_reclaim;
+    decltype(&tenzza_host_spill_out) host_spill_out;
+    decltype(&tenzza_host_spill_in) host_spill_in;
+    decltype(&tenzza_host_spill_release) host_spill_release;
+
+    // M2 Zero-Overhead-When-Off GpuProfiler (9 symbols)
+    decltype(&tenzza_profiler_set_enabled) profiler_set_enabled;
+    decltype(&tenzza_profiler_is_enabled) profiler_is_enabled;
+    decltype(&tenzza_profiler_begin_query) profiler_begin_query;
+    decltype(&tenzza_profiler_end_query) profiler_end_query;
+    decltype(&tenzza_profiler_record_node) profiler_record_node;
+    decltype(&tenzza_profiler_begin_gpu_span) profiler_begin_gpu_span;
+    decltype(&tenzza_profiler_end_gpu_span) profiler_end_gpu_span;
+    decltype(&tenzza_profiler_get_nodes) profiler_get_nodes;
+    decltype(&tenzza_profiler_destroy) profiler_destroy;
+
+    // M2 Native Arrow-Style Nested Column Primitives (4 symbols)
+    decltype(&tenzza_prim_gather_nested_column) gather_nested_column;
+    decltype(&tenzza_prim_free_nested_column) free_nested_column;
+    decltype(&tenzza_prim_nested_encode_sort_key) nested_encode_sort_key;
+    decltype(&tenzza_prim_hash_nested_column) hash_nested_column;
+
     PrimitivesApiTable()
         : library_loaded(false),
           abi_version(0),
@@ -124,7 +153,30 @@ struct PrimitivesApiTable {
           acquire_base128(nullptr),
           retire_base128(nullptr),
           gpu_codec_probe(nullptr),
-          gpu_decompress_batch(nullptr) {}
+          gpu_decompress_batch(nullptr),
+          mem_begin_query(nullptr),
+          mem_end_query(nullptr),
+          mem_alloc_for_query(nullptr),
+          mem_free_for_query(nullptr),
+          mem_arbitrator_stats(nullptr),
+          mem_set_budget(nullptr),
+          mem_reclaim(nullptr),
+          host_spill_out(nullptr),
+          host_spill_in(nullptr),
+          host_spill_release(nullptr),
+          profiler_set_enabled(nullptr),
+          profiler_is_enabled(nullptr),
+          profiler_begin_query(nullptr),
+          profiler_end_query(nullptr),
+          profiler_record_node(nullptr),
+          profiler_begin_gpu_span(nullptr),
+          profiler_end_gpu_span(nullptr),
+          profiler_get_nodes(nullptr),
+          profiler_destroy(nullptr),
+          gather_nested_column(nullptr),
+          free_nested_column(nullptr),
+          nested_encode_sort_key(nullptr),
+          hash_nested_column(nullptr) {}
 
     bool HasDeviceMemoryApi() const {
         return library_loaded && device_alloc != nullptr && device_free != nullptr &&
@@ -142,6 +194,32 @@ struct PrimitivesApiTable {
 
     bool HasGpuCodecApi() const {
         return library_loaded && gpu_codec_probe != nullptr && gpu_decompress_batch != nullptr;
+    }
+
+    bool HasMemoryArbitratorApi() const {
+        return library_loaded && mem_begin_query != nullptr && mem_end_query != nullptr &&
+               mem_alloc_for_query != nullptr && mem_free_for_query != nullptr &&
+               mem_arbitrator_stats != nullptr && mem_set_budget != nullptr &&
+               mem_reclaim != nullptr;
+    }
+
+    bool HasHostSpillApi() const {
+        return library_loaded && host_spill_out != nullptr && host_spill_in != nullptr &&
+               host_spill_release != nullptr;
+    }
+
+    bool HasProfilerApi() const {
+        return library_loaded && profiler_set_enabled != nullptr &&
+               profiler_is_enabled != nullptr && profiler_begin_query != nullptr &&
+               profiler_end_query != nullptr && profiler_record_node != nullptr &&
+               profiler_begin_gpu_span != nullptr && profiler_end_gpu_span != nullptr &&
+               profiler_get_nodes != nullptr && profiler_destroy != nullptr;
+    }
+
+    bool HasNestedPrimitivesApi() const {
+        return library_loaded && gather_nested_column != nullptr &&
+               free_nested_column != nullptr && nested_encode_sort_key != nullptr &&
+               hash_nested_column != nullptr;
     }
 };
 

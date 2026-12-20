@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -113,12 +114,87 @@ std::vector<RowValue> CollectionToRows(const duckdb::ColumnDataCollection &coll)
     return rows;
 }
 
+bool NestedValuesExactBitMatch(const duckdb::Value &a, const duckdb::Value &b) {
+    if (a.IsNull() && b.IsNull()) {
+        return true;
+    }
+    if (a.IsNull() != b.IsNull()) {
+        return false;
+    }
+    const duckdb::LogicalTypeId ta = a.type().id();
+    const duckdb::LogicalTypeId tb = b.type().id();
+    if (ta != tb) {
+        return false;
+    }
+    if (ta == duckdb::LogicalTypeId::FLOAT) {
+        const float fa = duckdb::FloatValue::Get(a);
+        const float fb = duckdb::FloatValue::Get(b);
+        if (std::isnan(fa) && std::isnan(fb)) {
+            return true;
+        }
+        return std::memcmp(&fa, &fb, sizeof(float)) == 0;
+    }
+    if (ta == duckdb::LogicalTypeId::DOUBLE) {
+        const double da = duckdb::DoubleValue::Get(a);
+        const double db = duckdb::DoubleValue::Get(b);
+        if (std::isnan(da) && std::isnan(db)) {
+            return true;
+        }
+        return std::memcmp(&da, &db, sizeof(double)) == 0;
+    }
+    if (ta == duckdb::LogicalTypeId::LIST || ta == duckdb::LogicalTypeId::MAP) {
+        const auto &ca = (ta == duckdb::LogicalTypeId::MAP) ? duckdb::MapValue::GetChildren(a)
+                                                            : duckdb::ListValue::GetChildren(a);
+        const auto &cb = (tb == duckdb::LogicalTypeId::MAP) ? duckdb::MapValue::GetChildren(b)
+                                                            : duckdb::ListValue::GetChildren(b);
+        if (ca.size() != cb.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < ca.size(); ++i) {
+            if (!NestedValuesExactBitMatch(ca[i], cb[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (ta == duckdb::LogicalTypeId::STRUCT) {
+        const auto &ca = duckdb::StructValue::GetChildren(a);
+        const auto &cb = duckdb::StructValue::GetChildren(b);
+        if (ca.size() != cb.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < ca.size(); ++i) {
+            if (!NestedValuesExactBitMatch(ca[i], cb[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (ta == duckdb::LogicalTypeId::ARRAY) {
+        const auto &ca = duckdb::ArrayValue::GetChildren(a);
+        const auto &cb = duckdb::ArrayValue::GetChildren(b);
+        if (ca.size() != cb.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < ca.size(); ++i) {
+            if (!NestedValuesExactBitMatch(ca[i], cb[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return a == b;
+}
+
 bool ValuesMatch(const duckdb::Value &a, const duckdb::Value &b) {
     if (a.IsNull() && b.IsNull()) {
         return true;
     }
     if (a.IsNull() != b.IsNull()) {
         return false;
+    }
+    if (a.type().IsNested() && b.type().IsNested()) {
+        return NestedValuesExactBitMatch(a, b);
     }
     const duckdb::LogicalTypeId ta = a.type().id();
     const duckdb::LogicalTypeId tb = b.type().id();
@@ -667,12 +743,10 @@ void RunWindowSetOpSingleAndForcedSuite() {
         }
     }
 
-    // 4b. Reversible nested types (MAP(VARCHAR, VARCHAR), VARCHAR[], LIST<INT>) lower to
-    // ColumnValueEncoding::NESTED and execute on GPU with exact Oracle parity, while genuinely
-    // non-reversible nested types failing HasReversibleNestedKey() (LIST<DOUBLE>,
-    // MAP(VARCHAR, DOUBLE), STRUCT(f FLOAT), nested non-binary collation) fail closed during
-    // planning. Wide tables with unreferenced non-reversible columns and SQLNULL constants stay
-    // eligible.
+    // 4b. Native Arrow-style nested types (LIST, MAP, STRUCT, fixed-size ARRAY) including
+    // FLOAT and DOUBLE elements (preserving exact IEEE-754 -0.0, +0.0, NaN, and NULL bit
+    // patterns) execute natively on GPU with exact Oracle parity, while nested non-binary
+    // VARCHAR collation remains fail-closed during planning.
     CHECK_TRUE(
         !con.Query(
             "CREATE TABLE wtab_mixed(id INT, label VARCHAR, meta MAP(VARCHAR, VARCHAR), tags VARCHAR[])")
@@ -685,13 +759,18 @@ void RunWindowSetOpSingleAndForcedSuite() {
     CHECK_TRUE(
         !con.Query(
             "CREATE TABLE wtab_nonrev(id INT, label VARCHAR, dlist DOUBLE[], "
-            "dmap MAP(VARCHAR, DOUBLE), fstruct STRUCT(f FLOAT))")
+            "dmap MAP(VARCHAR, DOUBLE), fstruct STRUCT(f FLOAT), fvec DOUBLE[2])")
              ->HasError(),
         "CREATE TABLE wtab_nonrev failed");
     CHECK_TRUE(
         !con.Query(
             "INSERT INTO wtab_nonrev VALUES "
-            "(1, 'a', [1.5, 2.5], MAP {'k': 3.5}, {'f': CAST(1.25 AS FLOAT)})")
+            "(1, 'a', [1.5, 2.5], MAP {'k': 3.5}, {'f': CAST(1.25 AS FLOAT)}, [1.0, 2.0]), "
+            "(2, 'b', [CAST(-0.0 AS DOUBLE), CAST(0.0 AS DOUBLE), CAST('nan' AS DOUBLE), NULL], "
+            "MAP {'negz': CAST(-0.0 AS DOUBLE), 'nan': CAST('nan' AS DOUBLE), 'nil': NULL}, "
+            "{'f': CAST(-0.0 AS FLOAT)}, [CAST(-0.0 AS DOUBLE), CAST('nan' AS DOUBLE)]), "
+            "(3, 'c', NULL, NULL, {'f': CAST('nan' AS FLOAT)}, NULL), "
+            "(4, 'd', [], MAP {}, NULL, [3.25, -4.5])")
              ->HasError(),
         "INSERT INTO wtab_nonrev failed");
     {
@@ -703,7 +782,7 @@ void RunWindowSetOpSingleAndForcedSuite() {
             bool require_non_empty;
         };
         const TypeGuardCase cases[] = {
-            // 5 reversible nested probes: lower cleanly and match DuckDB Oracle on GPU.
+            // Reversible nested probes: lower cleanly and match DuckDB Oracle on GPU.
             // Note: bare DuckDB(nullptr) has no loaded extension catalog functions, so query
             // built-in DuckDB catalog functions via `list_%` (guaranteed non-empty).
             {"TABLE-FN-MAP-REVERSIBLE-OK",
@@ -721,7 +800,7 @@ void RunWindowSetOpSingleAndForcedSuite() {
             {"INTERMEDIATE-LIST-EXPR-REVERSIBLE-OK",
              "SELECT id, list_extract(list_value(id, id + 1), 1) FROM wtab_mixed",
              true, true, true},
-            // Supported wide-table projections (unreferenced nested/non-reversible cols) & SQLNULL.
+            // Supported wide-table projections & SQLNULL.
             {"WIDE-TABLE-SUPPORTED-PROJ-OK",
              "SELECT id, label FROM wtab_mixed",
              true, true, true},
@@ -731,20 +810,30 @@ void RunWindowSetOpSingleAndForcedSuite() {
             {"WIDE-TABLE-SQLNULL-OK",
              "SELECT id, NULL FROM wtab_mixed",
              true, true, true},
-            // Genuinely non-reversible nested types failing HasReversibleNestedKey().
-            {"NONREV-LIST-DOUBLE-FAIL-CLOSED",
+            // Native Arrow-style GPU execution for FLOAT/DOUBLE nested types (-0.0, +0.0, NaN, NULL).
+            {"NATIVE-LIST-DOUBLE-OK",
              "SELECT id, dlist FROM wtab_nonrev",
-             false, false, false},
-            {"NONREV-MAP-DOUBLE-FAIL-CLOSED",
+             true, true, true},
+            {"NATIVE-MAP-DOUBLE-OK",
              "SELECT id, dmap FROM wtab_nonrev",
-             false, false, false},
-            {"NONREV-STRUCT-FLOAT-FAIL-CLOSED",
+             true, true, true},
+            {"NATIVE-STRUCT-FLOAT-OK",
              "SELECT id, fstruct FROM wtab_nonrev",
-             false, false, false},
-            {"NONREV-INTERMEDIATE-LIST-DOUBLE-FAIL-CLOSED",
+             true, true, true},
+            {"NATIVE-FIXED-VECTOR-DOUBLE-OK",
+             "SELECT id, fvec FROM wtab_nonrev",
+             true, true, true},
+            {"NATIVE-INTERMEDIATE-LIST-DOUBLE-OK",
              "SELECT id, list_extract(list_value(CAST(id AS DOUBLE), CAST(id + 1 AS DOUBLE)), 1) "
              "FROM wtab_nonrev",
-             false, false, false},
+             true, true, true},
+            {"NATIVE-NESTED-FILTER-ORDER-OK",
+             "SELECT id, dlist, fstruct FROM wtab_nonrev WHERE dlist IS NOT NULL ORDER BY id DESC",
+             true, true, true},
+            {"NATIVE-NESTED-GROUP-BY-OK",
+             "SELECT fstruct, COUNT(*) FROM wtab_nonrev GROUP BY fstruct",
+             true, true, true},
+            // Nested non-binary collation remains strictly fail-closed.
             {"NONREV-NESTED-COLLATION-FAIL-CLOSED",
              "SELECT id, list_value(label COLLATE NOCASE) FROM wtab_mixed",
              false, false, false},
@@ -861,6 +950,62 @@ void RunWindowSetOpSingleAndForcedSuite() {
         con, "INELIGIBLE-FORCED-UNKNOWN",
         "SELECT k, sv FROM j_small", "unknown.nonexistent_variant",
         "INELIGIBLE_FORCED_VARIANT");
+
+    // 7. Built-in GPU EXPLAIN ANALYZE Profiler Verification (JSON + Hierarchical Text + Off Zero-Cost)
+    {
+        const duckdb::tenzza::PrimitivesApiTable &papi = duckdb::tenzza::GetPrimitivesApi();
+        CHECK_TRUE(papi.HasProfilerApi(),
+                   "GpuProfiler C ABI symbols must be loaded in libtenzza_engine.so");
+        if (papi.HasProfilerApi()) {
+            const int32_t prev_en = papi.profiler_is_enabled();
+            CHECK_TRUE(papi.profiler_set_enabled(1) == TENZZA_OK,
+                       "tenzza_profiler_set_enabled(1) failed");
+            CHECK_TRUE(papi.profiler_is_enabled() == 1,
+                       "tenzza_profiler_is_enabled() expected 1 after enabling");
+
+            duckdb::tenzza::ExecutionStats prof_stats;
+            const std::string prof_sql =
+                "SELECT g, COUNT(*), SUM(bv) FROM j_big WHERE bv > 10 GROUP BY g ORDER BY g DESC";
+            if (ExecuteGpuAndCompareOracle(con, "EXPLAIN-ANALYZE-GPU-PROFILE", prof_sql,
+                                           std::string(), prof_stats, true)) {
+                const std::string &pj = prof_stats.profile_json;
+                const std::string &pt = prof_stats.profile_text;
+                CHECK_TRUE(!pj.empty(), "EXPLAIN-ANALYZE profile_json must be non-empty");
+                CHECK_TRUE(!pt.empty(), "EXPLAIN-ANALYZE profile_text must be non-empty");
+                CHECK_TRUE(!prof_stats.profile_compact_tree.empty(),
+                           "EXPLAIN-ANALYZE profile_compact_tree must be non-empty");
+                const char *required_keys[] = {
+                    "\"schema_version\":1", "\"total_ms\":", "\"peak_scratch_bytes\":",
+                    "\"spill_bytes\":", "\"nodes\":[", "\"node_id\":", "\"parent_node_id\":",
+                    "\"op_name\":", "\"gpu_kernel_ms\":", "\"h2d_ms\":", "\"d2h_ms\":",
+                    "\"alloc_ms\":", "\"sync_wait_ms\":", "\"host_ms\":", "\"rows_in\":",
+                    "\"rows_out\":", "\"est_ndv\":", "\"actual_ndv\":", "\"rg_pruned\":",
+                    "\"rg_total\":", "\"chosen_variant\":", "\"fallback_or_miss_reason\":"};
+                for (size_t k = 0; k < sizeof(required_keys) / sizeof(required_keys[0]); ++k) {
+                    CHECK_TRUE(pj.find(required_keys[k]) != std::string::npos,
+                               std::string("EXPLAIN-ANALYZE profile_json missing key: ") +
+                                   required_keys[k]);
+                }
+                CHECK_TRUE(pt.find("AGGREGATE") != std::string::npos &&
+                               pt.find("ORDER_BY") != std::string::npos,
+                           "EXPLAIN-ANALYZE profile_text missing operator tree nodes");
+            }
+
+            CHECK_TRUE(papi.profiler_set_enabled(prev_en) == TENZZA_OK,
+                       "tenzza_profiler_set_enabled(restore) failed");
+            if (prev_en == 0) {
+                CHECK_TRUE(papi.profiler_is_enabled() == 0,
+                           "tenzza_profiler_is_enabled() expected 0 after restore");
+                duckdb::tenzza::ExecutionStats off_stats;
+                if (ExecuteGpuAndCompareOracle(con, "EXPLAIN-ANALYZE-OFF-ZERO-OVERHEAD",
+                                               "SELECT k, sv FROM j_small", std::string(),
+                                               off_stats, false)) {
+                    CHECK_TRUE(off_stats.profile_json.empty(),
+                               "profile_json must remain empty when profiler is disabled");
+                }
+            }
+        }
+    }
 }
 
 void VerifyEngineProcessMaps() {

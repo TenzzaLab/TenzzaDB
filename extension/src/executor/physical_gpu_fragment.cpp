@@ -5,6 +5,7 @@
 #include "executor/physical_gpu_fragment.hpp"
 
 #include "abi/ops_dispatch.hpp"
+#include "executor/explain_analyze.hpp"
 #include "executor/fragment_subtree_multi_agg.hpp"
 #include "executor/table_cache_invalidation.hpp"
 #include "executor/fragment_executor.hpp"
@@ -1350,6 +1351,15 @@ InsertionOrderPreservingMap<string> PhysicalGpuFragmentSource::ParamsToString() 
             result["rg_pruned"] = std::to_string(tel.rg_pruned);
             result["rg_loaded"] = std::to_string(tel.rg_loaded);
         }
+        if (tel.peak_scratch_bytes > 0ULL) {
+            result["peak_scratch_bytes"] = std::to_string(tel.peak_scratch_bytes);
+        }
+        if (tel.spill_bytes > 0ULL) {
+            result["spill_bytes"] = std::to_string(tel.spill_bytes);
+        }
+        if (!tel.profile_compact_tree.empty()) {
+            result["gpu_profile"] = tel.profile_compact_tree;
+        }
         if (tel.oom_cpu_fallback) {
             result["oom_cpu_fallback"] = "true";
         }
@@ -1525,12 +1535,42 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                         runtime_telemetry.executed_variant = variant;
                         runtime_telemetry.storage_backend =
                             StorageBackendKindToName(exec_stats.storage_backend);
+                        runtime_telemetry.peak_scratch_bytes = exec_stats.peak_scratch_bytes;
+                        runtime_telemetry.spill_bytes = exec_stats.spill_bytes;
+                        runtime_telemetry.profile_compact_tree = exec_stats.profile_compact_tree;
                         if (stats_state) {
                             runtime_telemetry.rg_pruned =
                                 stats_state->rg_pruned.load(std::memory_order_relaxed);
                             runtime_telemetry.rg_loaded =
                                 stats_state->rg_loaded.load(std::memory_order_relaxed);
                         }
+                    }
+                    if (oom_fallback_executed && ShouldProfileQueryExecution(context.client)) {
+                        GpuProfileSnapshot fb_snap;
+                        fb_snap.valid = true;
+                        fb_snap.total_ms = elapsed_ms;
+                        TenzzaProfilerNodeRecord fb_node;
+                        std::memset(&fb_node, 0, sizeof(fb_node));
+                        fb_node.node_id = 1u;
+                        fb_node.parent_node_id = 0u;
+                        std::snprintf(fb_node.op_name, sizeof(fb_node.op_name), "%s",
+                                      "CPU_FALLBACK");
+                        std::snprintf(fb_node.chosen_variant, sizeof(fb_node.chosen_variant), "%s",
+                                      "cpu_fallback");
+                        std::snprintf(fb_node.fallback_or_miss_reason,
+                                      sizeof(fb_node.fallback_or_miss_reason), "%s",
+                                      "GPU_VRAM_OOM");
+                        fb_node.host_ms = elapsed_ms;
+                        fb_node.rows_out = static_cast<uint64_t>(gstate.output.Count());
+                        fb_snap.nodes.push_back(fb_node);
+                        fb_snap.json = FormatGpuProfileJson(fb_snap);
+                        fb_snap.text = FormatGpuProfileText(fb_snap);
+                        fb_snap.compact_tree = FormatGpuProfileCompactSummary(fb_snap);
+                        if (hook_state) {
+                            hook_state->SetLastProfile(fb_snap.json, fb_snap.text);
+                        }
+                        std::lock_guard<std::mutex> tlk(telemetry_mu);
+                        runtime_telemetry.profile_compact_tree = fb_snap.compact_tree;
                     }
                 } else if (fragment_plan && fragment_plan->subtree_multi_agg_spec) {
                     bool subtree_cpu_fb = false;
@@ -1553,6 +1593,40 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                     runtime_telemetry.executed_variant =
                         subtree_cpu_fb ? string("cpu_fallback") : fragment_plan->selected_variant;
                     runtime_telemetry.storage_backend = "duckdb";
+                    if (ShouldProfileQueryExecution(context.client)) {
+                        GpuProfileSnapshot snap;
+                        snap.valid = true;
+                        snap.total_ms = elapsed_ms;
+                        TenzzaProfilerNodeRecord nrec;
+                        std::memset(&nrec, 0, sizeof(nrec));
+                        nrec.node_id = 1u;
+                        nrec.parent_node_id = 0u;
+                        std::snprintf(nrec.op_name, sizeof(nrec.op_name), "%s", "SUBTREE_MULTI_AGG");
+                        std::snprintf(nrec.chosen_variant, sizeof(nrec.chosen_variant), "%s",
+                                      subtree_cpu_fb ? "cpu_fallback"
+                                                     : fragment_plan->selected_variant.c_str());
+                        if (subtree_cpu_fb) {
+                            std::snprintf(nrec.fallback_or_miss_reason,
+                                          sizeof(nrec.fallback_or_miss_reason), "%s",
+                                          "subtree_cpu_fallback");
+                        }
+                        nrec.host_ms = elapsed_ms;
+                        nrec.rows_out = static_cast<uint64_t>(gstate.output.Count());
+                        if (stats_state) {
+                            const int64_t pr = stats_state->rg_pruned.load(std::memory_order_relaxed);
+                            const int64_t ld = stats_state->rg_loaded.load(std::memory_order_relaxed);
+                            nrec.rg_pruned = pr > 0 ? static_cast<uint32_t>(pr) : 0u;
+                            nrec.rg_total = (pr + ld) > 0 ? static_cast<uint32_t>(pr + ld) : 0u;
+                        }
+                        snap.nodes.push_back(nrec);
+                        snap.json = FormatGpuProfileJson(snap);
+                        snap.text = FormatGpuProfileText(snap);
+                        snap.compact_tree = FormatGpuProfileCompactSummary(snap);
+                        if (hook_state) {
+                            hook_state->SetLastProfile(snap.json, snap.text);
+                        }
+                        runtime_telemetry.profile_compact_tree = snap.compact_tree;
+                    }
                     if (stats_state) {
                         runtime_telemetry.rg_pruned =
                             stats_state->rg_pruned.load(std::memory_order_relaxed);
@@ -1579,6 +1653,29 @@ SourceResultType PhysicalGpuFragmentSource::GetData(ExecutionContext &context, D
                         runtime_telemetry.gpu_time_ms = elapsed_ms;
                         runtime_telemetry.storage_backend =
                             StorageBackendKindToName(leaf_spec->storage_backend);
+                        if (ShouldProfileQueryExecution(context.client)) {
+                            GpuProfileSnapshot snap;
+                            snap.valid = true;
+                            snap.total_ms = elapsed_ms;
+                            TenzzaProfilerNodeRecord nrec;
+                            std::memset(&nrec, 0, sizeof(nrec));
+                            nrec.node_id = 1u;
+                            nrec.parent_node_id = 0u;
+                            std::snprintf(nrec.op_name, sizeof(nrec.op_name), "%s", "LEAF_SOURCE");
+                            std::snprintf(nrec.chosen_variant, sizeof(nrec.chosen_variant), "%s",
+                                          force_cpu ? "cpu_fallback" : "leaf_source");
+                            nrec.host_ms = elapsed_ms;
+                            nrec.rows_in = static_cast<uint64_t>(scanned.Count());
+                            nrec.rows_out = static_cast<uint64_t>(gstate.output.Count());
+                            snap.nodes.push_back(nrec);
+                            snap.json = FormatGpuProfileJson(snap);
+                            snap.text = FormatGpuProfileText(snap);
+                            snap.compact_tree = FormatGpuProfileCompactSummary(snap);
+                            if (hook_state) {
+                                hook_state->SetLastProfile(snap.json, snap.text);
+                            }
+                            runtime_telemetry.profile_compact_tree = snap.compact_tree;
+                        }
                     }
 
                     if (hook_state) {

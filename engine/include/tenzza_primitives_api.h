@@ -257,6 +257,174 @@ int32_t tenzza_base128_acquire(uint64_t table_hash,
 /* Ends an open catalog's residency. Outstanding read leases remain usable. */
 void tenzza_base128_retire(uint64_t open_id);
 
+/* --- M2 Unified MemoryArbitrator, DeviceContext & HostSpillManager --- */
+
+typedef enum TenzzaMemoryPoolClass {
+    TENZZA_MEM_POOL_STORE = 0,
+    TENZZA_MEM_POOL_QUERY = 1,
+    TENZZA_MEM_POOL_SCRATCH = 2,
+    TENZZA_MEM_POOL_SPILL_HOST = 3
+} TenzzaMemoryPoolClass;
+
+typedef enum TenzzaSpillTier {
+    TENZZA_SPILL_TIER_NONE = 0,
+    TENZZA_SPILL_TIER_PINNED_HOST = 1,
+    TENZZA_SPILL_TIER_NVME_TMP = 2
+} TenzzaSpillTier;
+
+typedef struct TenzzaMemoryArbitratorStats {
+    uint64_t total_vram_bytes;
+    uint64_t effective_budget_bytes;
+    uint64_t store_live_bytes;
+    uint64_t store_pinned_bytes;
+    uint64_t query_live_bytes;
+    uint64_t query_peak_bytes;
+    uint64_t query_pool_cached_bytes;
+    uint64_t scratch_live_bytes;
+    uint64_t host_spill_live_bytes;
+    uint64_t host_spill_peak_bytes;
+    uint64_t spill_out_bytes_total;
+    uint64_t spill_in_bytes_total;
+    uint64_t driver_alloc_count;
+    uint64_t slab_reuse_count;
+    uint64_t reclaim_tier1_count;
+    uint64_t reclaim_tier2_count;
+    uint64_t reclaim_tier3_spill_count;
+    uint8_t unified_memory;
+    uint8_t _pad[7];
+} TenzzaMemoryArbitratorStats;
+
+typedef struct TenzzaSpillHandle {
+    uint64_t id;
+    uint64_t bytes;
+    int32_t device_id;
+    uint32_t tier; /* TenzzaSpillTier */
+} TenzzaSpillHandle;
+
+/* Opens a query-scoped memory lease inside the per-device MemoryArbitrator. */
+int32_t tenzza_mem_begin_query(int32_t device_id,
+                               uint64_t soft_quota_bytes,
+                               uint64_t *query_id_out);
+
+/* Closes a query-scoped memory lease and returns its idle slabs to the reusable pool. */
+int32_t tenzza_mem_end_query(uint64_t query_id);
+
+/* Allocates device memory attributed to query_id and pool_class (TenzzaMemoryPoolClass). */
+int32_t tenzza_mem_alloc_for_query(uint64_t query_id,
+                                   uint64_t bytes,
+                                   int32_t pool_class,
+                                   void **d_ptr_out,
+                                   int32_t device_id);
+
+/* Frees device memory allocated via tenzza_mem_alloc_for_query. */
+int32_t tenzza_mem_free_for_query(uint64_t query_id, void *d_ptr, int32_t device_id);
+
+/* Queries unified MemoryArbitrator counters & UMA status for device_id. */
+int32_t tenzza_mem_arbitrator_stats(int32_t device_id, TenzzaMemoryArbitratorStats *out);
+
+/* Sets or clears (0 = auto) an explicit runtime VRAM budget override for device_id. */
+int32_t tenzza_mem_set_budget(int32_t device_id, uint64_t budget_bytes);
+
+/* Runs 3-tier reclamation (Tier 1 idle slabs -> Tier 2 unpinned store -> Tier 3 spill ready). */
+int32_t tenzza_mem_reclaim(int32_t device_id,
+                           uint64_t target_free_bytes,
+                           uint64_t *freed_bytes_out);
+
+/* Spills a device buffer to pinned host memory (or NVMe temp file if host cap is reached). */
+int32_t tenzza_host_spill_out(const void *d_src,
+                              uint64_t bytes,
+                              int32_t device_id,
+                              TenzzaSpillHandle *handle_out);
+
+/* Restores a previously spilled buffer back into caller-provided device memory d_dst. */
+int32_t tenzza_host_spill_in(const TenzzaSpillHandle *handle,
+                             void *d_dst,
+                             int32_t device_id);
+
+/* Releases pinned host memory / NVMe backing associated with handle. */
+int32_t tenzza_host_spill_release(const TenzzaSpillHandle *handle);
+
+/* --- M2 Zero-Overhead-When-Off GpuProfiler C ABI --- */
+
+typedef enum TenzzaProfilerSpanKind {
+    TENZZA_PROF_SPAN_KERNEL = 0,
+    TENZZA_PROF_SPAN_H2D = 1,
+    TENZZA_PROF_SPAN_D2H = 2,
+    TENZZA_PROF_SPAN_ALLOC = 3,
+    TENZZA_PROF_SPAN_SYNC = 4
+} TenzzaProfilerSpanKind;
+
+typedef struct TenzzaProfilerNodeRecord {
+    uint32_t node_id;
+    uint32_t parent_node_id;
+    char op_name[48];
+    char chosen_variant[64];
+    char fallback_or_miss_reason[96];
+    double gpu_kernel_ms;
+    double h2d_ms;
+    double d2h_ms;
+    double alloc_ms;
+    double sync_wait_ms;
+    double host_ms;
+    uint64_t rows_in;
+    uint64_t rows_out;
+    uint64_t est_ndv;
+    uint64_t actual_ndv;
+    uint64_t peak_scratch_bytes;
+    uint64_t spill_bytes;
+    uint32_t rg_pruned;
+    uint32_t rg_total;
+} TenzzaProfilerNodeRecord;
+
+int32_t tenzza_profiler_set_enabled(int32_t enabled);
+int32_t tenzza_profiler_is_enabled(void);
+int32_t tenzza_profiler_begin_query(uint64_t *profile_handle_out);
+int32_t tenzza_profiler_end_query(uint64_t profile_handle, int32_t device_id);
+int32_t tenzza_profiler_record_node(uint64_t profile_handle,
+                                    const TenzzaProfilerNodeRecord *record);
+int32_t tenzza_profiler_begin_gpu_span(uint64_t profile_handle,
+                                       uint32_t node_id,
+                                       int32_t kind,
+                                       TenzzaStream stream,
+                                       uint32_t *span_id_out);
+int32_t tenzza_profiler_end_gpu_span(uint64_t profile_handle,
+                                     uint32_t span_id,
+                                     TenzzaStream stream);
+int32_t tenzza_profiler_get_nodes(uint64_t profile_handle,
+                                  TenzzaProfilerNodeRecord *out_nodes,
+                                  uint32_t max_nodes,
+                                  uint32_t *out_count);
+int32_t tenzza_profiler_destroy(uint64_t profile_handle);
+
+/* --- M2 Native Arrow-Style Nested Column Primitives (LIST / STRUCT / MAP / FIXED_VECTOR) --- */
+
+/* Recursively gathers a native Arrow-style nested or FIXED_VECTOR column on GPU without
+ * lossy sort-key round-tripping (preserving exact IEEE-754 float/double bit patterns).
+ * Caller destroys allocated child buffers in dst_out via tenzza_prim_free_nested_column. */
+int32_t tenzza_prim_gather_nested_column(const TenzzaColumnView *src_nested,
+                                         const int32_t *d_row_ids,
+                                         uint64_t out_rows,
+                                         uint8_t allow_null_sentinel,
+                                         TenzzaColumnView *dst_nested_out,
+                                         int32_t device_id);
+
+/* Frees device buffers & host child descriptors owned by a nested view produced by
+ * tenzza_prim_gather_nested_column (safe no-op on empty/zeroed views). */
+void tenzza_prim_free_nested_column(TenzzaColumnView *nested_view, int32_t device_id);
+
+/* Encodes a native Arrow-style nested (or FIXED_VECTOR) column into canonical binary sort-key
+ * flat VARCHAR (exact DuckDB 1.3.0 total order: -Inf < finite < +Inf < NaN, -0.0 == +0.0,
+ * NULLS LAST per element) strictly for ORDER BY / GROUP BY / JOIN / DISTINCT / Equality
+ * without mutating or losing raw bit precision in the source nested view. */
+int32_t tenzza_prim_nested_encode_sort_key(const TenzzaColumnView *src_nested,
+                                           TenzzaColumnView *dst_key_varchar_out,
+                                           int32_t device_id);
+
+/* Computes deterministic 64-bit canonical hashes per row for a native nested column on GPU. */
+int32_t tenzza_prim_hash_nested_column(const TenzzaColumnView *src_nested,
+                                       uint64_t *d_hashes_out,
+                                       int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif

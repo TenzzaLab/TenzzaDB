@@ -6,6 +6,7 @@
 #include "planner/expr_cast_policy.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "abi/ops_dispatch.hpp"
+#include "abi/nested_column_bridge.hpp"
 #include "executor/expr_eval.hpp"
 #include "abi/primitives_loader.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -92,6 +93,9 @@ DeviceColumn RankCompositeSpan(ExecRuntimeState &state, uint64_t rows,
         auto col = width == 1u ? column_at(from)
                                : RankCompositeSpan(state, rows, from, width, column_at, flags_at);
         CheckNonBinaryCollationInTypeOrThrow(col.logical_type);
+        if (col.IsNativeNested()) {
+            col = EncodeNativeNestedSortKeyOnGpu(col, state.device_id);
+        }
         if (col.row_count != rows) throw InternalException("Composite key row counts do not match");
         block.columns.push_back(std::move(col));
         spec.order_col_idxs[k] = k;
@@ -301,7 +305,13 @@ inline bool TryAssignChunkGroupIdsHash(ExecRuntimeState &state,
     work_views.reserve(K);
     for (size_t k = 0u; k < K; ++k) {
         const DeviceColumn &c = chunk_cols[k];
-        if (c.IsIndexedStoreRef() && !c.CanUseIndexedFlexStr()) {
+        if (c.IsNativeNested()) {
+            mat_holders.push_back(EncodeNativeNestedSortKeyOnGpu(c, state.device_id));
+            work_views.push_back(mat_holders.back().MakeView());
+        } else if (c.IsTransientDict() && !c.dict_is_canonical) {
+            mat_holders.push_back(CanonicalizeTransientDictOnGpu(c, state.device_id));
+            work_views.push_back(mat_holders.back().MakeView());
+        } else if (c.IsIndexedStoreRef() && !c.CanUseIndexedFlexStr()) {
             mat_holders.push_back(MaterializeStoreRefToFlatOnGpu(c, state.device_id));
             work_views.push_back(mat_holders.back().MakeView());
         } else {

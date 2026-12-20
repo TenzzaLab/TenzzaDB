@@ -1718,10 +1718,15 @@ extern "C" int32_t tenzza_expr_eval_microtile(const TenzzaExprProgramDesc *progr
                                                const uint8_t *d_string_preds_or_null,
                                                uint32_t num_string_preds,
                                                TenzzaColumnView *dst_out, int32_t device_id) {
+    tenzza::expr::TransientDictInputGuard tdict_guard(device_id);
+    const TenzzaColumnView *eff_inputs = inputs;
+    const int32_t trc = tdict_guard.Prepare(inputs, num_inputs, eff_inputs);
+    if (trc != TENZZA_EXPR_OK) return trc;
+
     tenzza::expr::ExprProgramMeta meta{};
     uint64_t row_count = 0ULL;
     const int32_t val_rc = tenzza::expr::ValidateAndAnalyzeProgram(
-        program, inputs, num_inputs, d_string_preds_or_null, num_string_preds, dst_out,
+        program, eff_inputs, num_inputs, d_string_preds_or_null, num_string_preds, dst_out,
         tenzza::expr::kExprE4MaxRegs, /*allow_int128=*/true, meta, row_count);
     if (val_rc != TENZZA_EXPR_OK) return val_rc;
 
@@ -1742,7 +1747,7 @@ extern "C" int32_t tenzza_expr_eval_microtile(const TenzzaExprProgramDesc *progr
         return TENZZA_EXPR_OK;
     }
 
-    return tenzza::expr::microtile::DispatchMicroTile(program, meta, inputs, num_inputs,
+    return tenzza::expr::microtile::DispatchMicroTile(program, meta, eff_inputs, num_inputs,
                                                   d_string_preds_or_null, row_count, dst_out,
                                                   device_id);
 }

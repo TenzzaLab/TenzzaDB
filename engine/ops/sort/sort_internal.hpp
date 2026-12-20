@@ -20,11 +20,6 @@
 #include <memory>
 #include <vector>
 
-namespace tenzza::storage::internal {
-std::shared_ptr<GpuFixedCol> LookupFixedCompMruFlat(
-    const std::shared_ptr<GpuFixedCompCol> &owner_sp);
-}
-
 namespace tenzza::sort {
 
 
@@ -481,6 +476,12 @@ struct SortKeyColDev {
     uint8_t valid_is_u8;
     uint8_t is_flex_str;
     uint8_t is_fixed_comp;
+    uint8_t is_transient_dict;
+    uint8_t _pad_td[3];
+    uint32_t tdict_cardinality;
+    const uint32_t *tdict_codes;
+    const uint64_t *tdict_valid_bits;
+    const int32_t *tdict_row_ids;
     tenzza::storage::internal::FlexStrColDev flex_str;
     FixedCompColView fixed_comp;
 };
@@ -499,8 +500,31 @@ __device__ __forceinline__ uint64_t BitmaskTailMask(uint64_t n) {
     return (rem == 0u) ? ~0ULL : ((1ULL << rem) - 1ULL);
 }
 
+__host__ __device__ __forceinline__ bool ResolveTransientDictCode(
+    const SortKeyColDev &col, uint64_t row, uint32_t &code_out) {
+    if (col.valid_bits != nullptr && !RowValidFlat(col.valid_bits, 1u, row)) return false;
+    uint64_t eff_row = row;
+    if (col.tdict_row_ids != nullptr) {
+        const int32_t mapped = col.tdict_row_ids[row];
+        if (mapped < 0) return false;
+        eff_row = static_cast<uint64_t>(mapped);
+    }
+    if (col.tdict_codes == nullptr) return false;
+    const uint32_t code = col.tdict_codes[eff_row];
+    if (code == 0xFFFFFFFFu || code >= col.tdict_cardinality) return false;
+    if (col.tdict_valid_bits != nullptr && !RowValidFlat(col.tdict_valid_bits, 1u, code)) {
+        return false;
+    }
+    code_out = code;
+    return true;
+}
+
 __host__ __device__ __forceinline__ bool RowValidCol(const SortKeyColDev &col, uint32_t slot,
                                                      uint64_t row, TopKKeyCursor *cur = nullptr) {
+    if (col.is_transient_dict != 0u) {
+        uint32_t c_tmp = 0u;
+        return ResolveTransientDictCode(col, row, c_tmp);
+    }
     if (col.is_flex_str != 0u) return (col.radix257_keys == nullptr) || ((col.radix257_keys[slot] & kFlexNullSentinel) == 0ULL);
     if (col.is_fixed_comp != 0u) return (col.has_nulls == 0u) || FixedCompRowValidDev(col.fixed_comp, row, cur);
     if (col.has_nulls == 0u) return true;
@@ -510,8 +534,18 @@ __host__ __device__ __forceinline__ bool RowValidCol(const SortKeyColDev &col, u
 
 __host__ __device__ __forceinline__ void ResolveVarcharSpan(const SortKeyColDev &col, uint64_t row,
                                                             const uint8_t *&ptr_out, uint32_t &len_out) {
-    const uint32_t off = col.offsets[row];
-    const uint32_t len = (col.lengths != nullptr) ? col.lengths[row] : (col.offsets[row + 1u] - off);
+    uint64_t entry_idx = row;
+    if (col.is_transient_dict != 0u) {
+        uint32_t c = 0u;
+        if (!ResolveTransientDictCode(col, row, c)) {
+            ptr_out = nullptr;
+            len_out = 0u;
+            return;
+        }
+        entry_idx = static_cast<uint64_t>(c);
+    }
+    const uint32_t off = col.offsets[entry_idx];
+    const uint32_t len = (col.lengths != nullptr) ? col.lengths[entry_idx] : (col.offsets[entry_idx + 1u] - off);
     ptr_out = (len > 0u && col.data != nullptr) ? (static_cast<const uint8_t *>(col.data) + off) : nullptr;
     len_out = len;
 }
@@ -580,7 +614,13 @@ __device__ __forceinline__ uint64_t EncodeRadix257Fsst(const uint8_t *cbytes, ui
 __host__ __device__ __forceinline__ uint64_t CanonicalOrderU64(const SortKeyColDev &col,
                                                                uint32_t slot, uint64_t row,
                                                                TopKKeyCursor *cur = nullptr) {
-    if (col.use_exact_lex_dict != 0u) return static_cast<uint64_t>(static_cast<const uint32_t *>(col.data)[row]);
+    if (col.use_exact_lex_dict != 0u) {
+        if (col.is_transient_dict != 0u) {
+            uint32_t c = 0u;
+            return ResolveTransientDictCode(col, row, c) ? static_cast<uint64_t>(c) : 0ULL;
+        }
+        return static_cast<uint64_t>(static_cast<const uint32_t *>(col.data)[row]);
+    }
     if (col.dtype == TENZZA_DTYPE_VARCHAR) return col.radix257_keys[slot] & kRadix257Mask57;
     if (col.is_fixed_comp != 0u) {
         uint64_t canon = 0ULL;
@@ -635,8 +675,15 @@ struct MultiKeyRowCompare {
                                                    uint32_t slot_b, uint32_t row_a,
                                                    uint32_t row_b) const {
         if (col.use_exact_lex_dict != 0u) {
-            const uint32_t a = static_cast<const uint32_t *>(col.data)[row_a];
-            const uint32_t b = static_cast<const uint32_t *>(col.data)[row_b];
+            uint32_t a = 0u;
+            uint32_t b = 0u;
+            if (col.is_transient_dict != 0u) {
+                (void)ResolveTransientDictCode(col, row_a, a);
+                (void)ResolveTransientDictCode(col, row_b, b);
+            } else {
+                a = static_cast<const uint32_t *>(col.data)[row_a];
+                b = static_cast<const uint32_t *>(col.data)[row_b];
+            }
             return (a < b) ? -1 : ((a > b) ? 1 : 0);
         }
         if (col.dtype == TENZZA_DTYPE_I128) {

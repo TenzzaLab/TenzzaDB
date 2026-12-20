@@ -12,7 +12,7 @@ namespace tenzza {
 
 enum class ColumnValueEncoding : uint8_t {
     UNSUPPORTED, NATIVE, DECIMAL, NULL_VALUE, TEXT, BINARY, NESTED,
-    UUID, BIASED_U128, INTERVAL_FIELDS, TIME_TZ_BITS
+    UUID, BIASED_U128, INTERVAL_FIELDS, TIME_TZ_BITS, NESTED_NATIVE
 };
 
 enum class ResidentLayout : uint8_t {
@@ -37,10 +37,14 @@ struct ColumnTypeInfo {
         case ColumnValueEncoding::INTERVAL_FIELDS:
         case ColumnValueEncoding::BINARY:
         case ColumnValueEncoding::NESTED:
+        case ColumnValueEncoding::NESTED_NATIVE:
             return true;
         default:
             return false;
         }
+    }
+    bool IsNativeNested() const {
+        return encoding == ColumnValueEncoding::NESTED_NATIVE;
     }
     bool InlineFixed64() const {
         return Supported() && !UsesKeyEncoding() && encoding != ColumnValueEncoding::NULL_VALUE &&
@@ -67,15 +71,21 @@ struct ColumnTypeInfo {
     }
 };
 
-// The reversible binary sort-key bridge requires equality, order and round
-// trip to agree for every nested field. Exclude lossy canonicalizations.
+inline bool IsNativeNestedDType(TenzzaDType dtype) {
+    return dtype == TENZZA_DTYPE_LIST || dtype == TENZZA_DTYPE_STRUCT ||
+           dtype == TENZZA_DTYPE_MAP || dtype == TENZZA_DTYPE_FIXED_VECTOR;
+}
+
+// Native Arrow-style nested columns preserve raw IEEE-754 float/double bit patterns
+// directly in GPU VRAM while keeping non-binary nested VARCHAR collations fail-closed.
 inline bool HasReversibleNestedKey(const LogicalType &type) {
     switch (type.id()) {
     case LogicalTypeId::LIST:
     case LogicalTypeId::MAP:
         return HasReversibleNestedKey(ListType::GetChildType(type));
     case LogicalTypeId::ARRAY:
-        return !ArrayType::IsAnySize(type) && HasReversibleNestedKey(ArrayType::GetChildType(type));
+        return !ArrayType::IsAnySize(type) && ArrayType::GetSize(type) > 0u &&
+               HasReversibleNestedKey(ArrayType::GetChildType(type));
     case LogicalTypeId::STRUCT:
         for (const auto &field : StructType::GetChildTypes(type)) {
             if (!HasReversibleNestedKey(field.second)) return false;
@@ -83,6 +93,9 @@ inline bool HasReversibleNestedKey(const LogicalType &type) {
         return true;
     case LogicalTypeId::VARCHAR:
         return StringType::GetCollation(type).empty();
+    case LogicalTypeId::SQLNULL:
+    case LogicalTypeId::FLOAT:
+    case LogicalTypeId::DOUBLE:
     case LogicalTypeId::BLOB:
     case LogicalTypeId::BOOLEAN:
     case LogicalTypeId::TINYINT:
@@ -143,11 +156,25 @@ inline ColumnTypeInfo ResolveColumnType(const LogicalType &type) {
     case LogicalTypeId::UHUGEINT: return {TENZZA_DTYPE_I128, E::BIASED_U128};
     case LogicalTypeId::TIME_TZ: return {TENZZA_DTYPE_I64, E::TIME_TZ_BITS};
     case LogicalTypeId::INTERVAL: return {TENZZA_DTYPE_I128, E::INTERVAL_FIELDS};
-    case LogicalTypeId::STRUCT:
     case LogicalTypeId::LIST:
-    case LogicalTypeId::ARRAY:
+        if (HasReversibleNestedKey(type)) return {TENZZA_DTYPE_LIST, E::NESTED_NATIVE};
+        break;
+    case LogicalTypeId::STRUCT:
+        if (HasReversibleNestedKey(type)) return {TENZZA_DTYPE_STRUCT, E::NESTED_NATIVE};
+        break;
     case LogicalTypeId::MAP:
-        if (HasReversibleNestedKey(type)) return {TENZZA_DTYPE_VARCHAR, E::NESTED};
+        if (HasReversibleNestedKey(type)) return {TENZZA_DTYPE_MAP, E::NESTED_NATIVE};
+        break;
+    case LogicalTypeId::ARRAY:
+        if (HasReversibleNestedKey(type)) {
+            const LogicalType &child = ArrayType::GetChildType(type);
+            const ColumnTypeInfo cinfo = ResolveColumnType(child);
+            const bool fixed_scalar = cinfo.Supported() && !child.IsNested() &&
+                                      cinfo.dtype != TENZZA_DTYPE_VARCHAR &&
+                                      child.id() != LogicalTypeId::SQLNULL;
+            return {fixed_scalar ? TENZZA_DTYPE_FIXED_VECTOR : TENZZA_DTYPE_LIST,
+                    E::NESTED_NATIVE};
+        }
         break;
     default:
         break;

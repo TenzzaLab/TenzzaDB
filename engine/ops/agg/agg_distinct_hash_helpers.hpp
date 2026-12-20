@@ -83,8 +83,7 @@ __device__ inline bool HashVarcharRow128Dev(const GaggDeviceCol &col, uint32_t r
     if (col.is_flex_varchar != 0u) {
         const uint64_t *sym = nullptr;
         const uint8_t *slen = nullptr;
-        const auto sp =
-            tenzza::storage::internal::ReadFlexStrRowDev(col.d_flex->flex, row, sym, slen);
+        const auto sp = ReadGaggFlexStrRowDev(*col.d_flex, row, sym, slen);
         if (sp.is_null != 0u) return false;
         StreamHash128 h{};
         if (sp.is_fsst == 0u) {

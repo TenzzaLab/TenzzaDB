@@ -66,6 +66,9 @@ constexpr const char *TENZZA_TZDB_INFO_FUNCTION = "tenzza_tzdb_info";
 constexpr const char *TENZZA_TZDB_SUBSTREAM_STATS_FUNCTION = "tenzza_tzdb_substream_stats";
 constexpr const char *TENZZA_SCAN_TZDB_FUNCTION = "tenzza_scan_tzdb";
 constexpr const char *TENZZA_PLAN_JSON_FUNCTION = "tenzza_plan_json";
+constexpr const char *TENZZA_LAST_PROFILE_JSON_FUNCTION = "tenzza_last_profile_json";
+constexpr const char *TENZZA_LAST_PROFILE_TEXT_FUNCTION = "tenzza_last_profile_text";
+constexpr const char *TENZZA_MEMORY_STATS_FUNCTION = "tenzza_memory_stats";
 
 bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op);
 
@@ -86,7 +89,9 @@ bool ExpressionContainsStatusFunction(const Expression &expr) {
     }
     if (cls == ExpressionClass::BOUND_FUNCTION) {
         const auto &fn = expr.Cast<BoundFunctionExpression>();
-        if (fn.function.name == TENZZA_WARMUP_FUNCTION) {
+        if (fn.function.name == TENZZA_WARMUP_FUNCTION ||
+            fn.function.name == TENZZA_LAST_PROFILE_JSON_FUNCTION ||
+            fn.function.name == TENZZA_LAST_PROFILE_TEXT_FUNCTION) {
             return true;
         }
     }
@@ -118,7 +123,8 @@ bool PlanContainsStatusFunction(const LogicalOperator &op) {
             get.function.name == TENZZA_TZDB_INFO_FUNCTION ||
             get.function.name == TENZZA_TZDB_SUBSTREAM_STATS_FUNCTION ||
             get.function.name == TENZZA_SCAN_TZDB_FUNCTION ||
-            get.function.name == TENZZA_PLAN_JSON_FUNCTION) {
+            get.function.name == TENZZA_PLAN_JSON_FUNCTION ||
+            get.function.name == TENZZA_MEMORY_STATS_FUNCTION) {
             return true;
         }
     }
@@ -160,6 +166,7 @@ bool PhysicalPlanContainsStatusFunction(const PhysicalOperator &op) {
             scan.function.name == TENZZA_TZDB_INFO_FUNCTION ||
             scan.function.name == TENZZA_TZDB_SUBSTREAM_STATS_FUNCTION ||
             scan.function.name == TENZZA_PLAN_JSON_FUNCTION ||
+            scan.function.name == TENZZA_MEMORY_STATS_FUNCTION ||
             (scan.function.name == TENZZA_SCAN_TZDB_FUNCTION &&
              !IsCompanionFallbackTzdbBindData(scan.bind_data.get()))) {
             return true;

@@ -10,6 +10,7 @@
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/scalar_value.hpp"
 #include "abi/ops_dispatch.hpp"
+#include "abi/nested_column_bridge.hpp"
 #include "executor/composite_keys.hpp"
 #include "abi/primitives_loader.hpp"
 
@@ -177,6 +178,13 @@ void PopulateWindowKeyColumns(ExecRuntimeState &state, const DeviceTable &input,
 // flattened while preserving zero-copy compressed refs on device 0 when supported.
 void EnsureWindowWorkTableReady(DeviceTable &work, int32_t device_id,
                                 bool require_all_flat) {
+    for (size_t c = 0u; c < work.columns.size(); ++c) {
+        if (work.columns[c].IsNativeNested()) {
+            work.columns[c] = EncodeNativeNestedSortKeyOnGpu(work.columns[c], device_id);
+        } else if (work.columns[c].IsTransientDict()) {
+            EnsureFlatOnGpu(work.columns[c], device_id);
+        }
+    }
     if (require_all_flat || device_id != 0) {
         EnsureTableFlatOnGpu(work, device_id);
         return;
@@ -744,7 +752,7 @@ DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node) 
                     select_source_rows = true;
                     indirect_payload = std::move(vcol);
                     vcol = std::move(offsets);
-                } else if (val_dtype != TENZZA_DTYPE_VARCHAR &&
+                } else if (val_dtype != TENZZA_DTYPE_VARCHAR && !vcol.IsNativeNested() &&
                            (null_default || TryExtractWindowDefaultBitsExt(*wexpr.default_expr,
                                                                            val_ltype, val_dtype, bits))) {
                     spec.has_default_value = null_default ? 0u : 1u;
@@ -770,6 +778,25 @@ DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node) 
                 indirect_payload = std::move(vcol);
                 vcol = MakeTemporalComparisonKey(state, indirect_payload);
                 spec.func_kind = func_kind == TENZZA_WIN_MIN ? TENZZA_WIN_MIN_ROW_ID : TENZZA_WIN_MAX_ROW_ID;
+            } else if ((func_kind == TENZZA_WIN_MIN || func_kind == TENZZA_WIN_MAX) &&
+                       vcol.IsNativeNested()) {
+                select_source_rows = true;
+                indirect_payload = std::move(vcol);
+                vcol = EncodeNativeNestedSortKeyOnGpu(indirect_payload, state.device_id);
+                spec.func_kind = func_kind == TENZZA_WIN_MIN ? TENZZA_WIN_MIN_ROW_ID : TENZZA_WIN_MAX_ROW_ID;
+            } else if ((func_kind == TENZZA_WIN_FIRST_VALUE || func_kind == TENZZA_WIN_LAST_VALUE) &&
+                       vcol.IsNativeNested()) {
+                select_source_rows = true;
+                indirect_payload = std::move(vcol);
+                vcol = DeviceColumn();
+                vcol.logical_type = LogicalType::INTEGER;
+                vcol.dtype = TENZZA_DTYPE_I32;
+                vcol.row_count = input.row_count;
+                vcol.device_id = state.device_id;
+                vcol.data = MakeArangeI32OnGpu(0LL, input.row_count, state.device_id);
+                state.RecordKernelLaunch(1ULL);
+                spec.has_default_value = 1u;
+                spec.default_i64_or_bits = -1LL;
             }
             spec.value_col_idx = static_cast<uint32_t>(work.columns.size());
             work.columns.push_back(std::move(vcol));
@@ -782,7 +809,7 @@ DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node) 
 
         if (select_source_rows) {
             batch.Flush(state, out);
-            EnsureTableFlatOnGpu(work, state.device_id);
+            EnsureWindowWorkTableReady(work, state.device_id, true);
             DeviceColumn src_rids = AllocateDeviceColumn(
                 LogicalType::INTEGER, TENZZA_DTYPE_I32, input.row_count, 0ULL, true, state.device_id);
             std::vector<TenzzaColumnView> work_views;
@@ -800,9 +827,32 @@ DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node) 
             src_rids.row_count = rids_view.row_count;
             src_rids.has_nulls = (rids_view.has_nulls != 0u);
 
+            DeviceColumn eff_rids;
+            const int32_t *d_gather_rids = src_rids.data.As<int32_t>();
+            if (src_rids.has_nulls && !src_rids.valid_bits.Empty()) {
+                DeviceColumn neg1 = MakeConstantColumnOnGpu(
+                    Value::INTEGER(-1), LogicalType::INTEGER, input.row_count, state.device_id);
+                TenzzaExprProgramDesc cprog;
+                std::memset(&cprog, 0, sizeof(cprog));
+                cprog.num_instructions = 3u;
+                cprog.output_reg = 2u;
+                cprog.output_dtype = TENZZA_DTYPE_I32;
+                cprog.num_inputs = 2u;
+                cprog.max_live_regs = 3u;
+                SetWinExprInstr(cprog.instructions[0], TENZZA_EOP_COLUMN, 0, 0, 0, 0,
+                                TENZZA_DTYPE_I32);
+                SetWinExprInstr(cprog.instructions[1], TENZZA_EOP_COLUMN, 1, 1, 0, 0,
+                                TENZZA_DTYPE_I32);
+                SetWinExprInstr(cprog.instructions[2], TENZZA_EOP_COALESCE, 2, 0, 1, 0,
+                                TENZZA_DTYPE_I32);
+                std::vector<const DeviceColumn *> cins;
+                cins.push_back(&src_rids);
+                cins.push_back(&neg1);
+                eff_rids = RunCompiledProgramOnGpu(state, cprog, cins, LogicalType::INTEGER);
+                d_gather_rids = eff_rids.data.As<int32_t>();
+            }
             DeviceColumn gathered = GatherColumn(
-                indirect_payload, src_rids.data.As<int32_t>(), input.row_count, true,
-                state.device_id);
+                indirect_payload, d_gather_rids, input.row_count, true, state.device_id);
             state.RecordKernelLaunch(1ULL);
 
             DeviceColumn dst;
@@ -844,32 +894,37 @@ DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node) 
                 DeviceColumn in_bounds =
                     RunCompiledProgramOnGpu(state, inb_prog, inb_ins, LogicalType::BOOLEAN);
 
-                TenzzaExprProgramDesc mux_prog;
-                std::memset(&mux_prog, 0, sizeof(mux_prog));
-                mux_prog.num_instructions = 4u;
-                mux_prog.output_reg = 3u;
-                mux_prog.output_dtype = static_cast<uint8_t>(gathered.dtype);
-                mux_prog.num_inputs = 3u;
-                mux_prog.max_live_regs = 4u;
-                if (gathered.dtype == TENZZA_DTYPE_I128) {
-                    mux_prog.flags |= TENZZA_EXPR_PROG_FLAG_USES_INT128;
+                if (gathered.IsNativeNested()) {
+                    dst = MuxNativeNestedColumnsOnGpu(in_bounds, gathered, def_col,
+                                                      state.device_id);
+                } else {
+                    TenzzaExprProgramDesc mux_prog;
+                    std::memset(&mux_prog, 0, sizeof(mux_prog));
+                    mux_prog.num_instructions = 4u;
+                    mux_prog.output_reg = 3u;
+                    mux_prog.output_dtype = static_cast<uint8_t>(gathered.dtype);
+                    mux_prog.num_inputs = 3u;
+                    mux_prog.max_live_regs = 4u;
+                    if (gathered.dtype == TENZZA_DTYPE_I128) {
+                        mux_prog.flags |= TENZZA_EXPR_PROG_FLAG_USES_INT128;
+                    }
+                    if (gathered.dtype == TENZZA_DTYPE_VARCHAR) {
+                        mux_prog.flags |= TENZZA_EXPR_PROG_FLAG_PRODUCES_VARCHAR;
+                    }
+                    SetWinExprInstr(mux_prog.instructions[0], TENZZA_EOP_COLUMN, 0, 0, 0, 0,
+                                    TENZZA_DTYPE_BOOL);
+                    SetWinExprInstr(mux_prog.instructions[1], TENZZA_EOP_COLUMN, 1, 1, 0, 0,
+                                    static_cast<uint8_t>(gathered.dtype));
+                    SetWinExprInstr(mux_prog.instructions[2], TENZZA_EOP_COLUMN, 2, 2, 0, 0,
+                                    static_cast<uint8_t>(def_col.dtype));
+                    SetWinExprInstr(mux_prog.instructions[3], TENZZA_EOP_CASE_WHEN, 3, 0, 1, 2,
+                                    static_cast<uint8_t>(gathered.dtype));
+                    std::vector<const DeviceColumn *> mux_ins;
+                    mux_ins.push_back(&in_bounds);
+                    mux_ins.push_back(&gathered);
+                    mux_ins.push_back(&def_col);
+                    dst = RunCompiledProgramOnGpu(state, mux_prog, mux_ins, gathered.logical_type);
                 }
-                if (gathered.dtype == TENZZA_DTYPE_VARCHAR) {
-                    mux_prog.flags |= TENZZA_EXPR_PROG_FLAG_PRODUCES_VARCHAR;
-                }
-                SetWinExprInstr(mux_prog.instructions[0], TENZZA_EOP_COLUMN, 0, 0, 0, 0,
-                                TENZZA_DTYPE_BOOL);
-                SetWinExprInstr(mux_prog.instructions[1], TENZZA_EOP_COLUMN, 1, 1, 0, 0,
-                                static_cast<uint8_t>(gathered.dtype));
-                SetWinExprInstr(mux_prog.instructions[2], TENZZA_EOP_COLUMN, 2, 2, 0, 0,
-                                static_cast<uint8_t>(def_col.dtype));
-                SetWinExprInstr(mux_prog.instructions[3], TENZZA_EOP_CASE_WHEN, 3, 0, 1, 2,
-                                static_cast<uint8_t>(gathered.dtype));
-                std::vector<const DeviceColumn *> mux_ins;
-                mux_ins.push_back(&in_bounds);
-                mux_ins.push_back(&gathered);
-                mux_ins.push_back(&def_col);
-                dst = RunCompiledProgramOnGpu(state, mux_prog, mux_ins, gathered.logical_type);
             }
 
             AppendWindowOutput(state, out, std::move(dst), wexpr.return_type, 0u);

@@ -276,6 +276,13 @@ void LoadApiLocked(ApiLoaderState &state) {
         ResolveSym<TenzzaExprEvalStrftimeFn>(loaded, "tenzza_expr_eval_strftime");
     state.table.expr_eval_try_cast_varchar =
         ResolveSym<TenzzaExprEvalTryCastVarcharFn>(loaded, "tenzza_expr_eval_try_cast_varchar");
+    state.table.expr_eval_transient_dict_string =
+        ResolveSym<TenzzaExprEvalTransientDictStringFn>(
+            loaded, "tenzza_expr_eval_transient_dict_string");
+    state.table.dict_canonicalize =
+        ResolveSym<TenzzaDictCanonicalizeFn>(loaded, "tenzza_dict_canonicalize");
+    state.table.dict_materialize_flat =
+        ResolveSym<TenzzaDictMaterializeFlatFn>(loaded, "tenzza_dict_materialize_flat");
 
     if (state.table.expr_abi_version_fn != nullptr) {
         state.table.expr_abi_version = state.table.expr_abi_version_fn();

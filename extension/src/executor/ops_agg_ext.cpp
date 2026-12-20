@@ -10,6 +10,7 @@
 #include "planner/fragment_pushdown.hpp"
 #include "planner/column_type.hpp"
 #include "abi/ops_dispatch.hpp"
+#include "abi/nested_column_bridge.hpp"
 #include "executor/composite_keys.hpp"
 #include "abi/primitives_loader.hpp"
 
@@ -37,6 +38,21 @@ namespace tenzza {
 void EnsureHostTableUploadedToGpu(ExecRuntimeState &state, DeviceTable &tbl);
 uint64_t EstimateGroupedAggNdv(ExecRuntimeState &state, const ExecNode &agg_node,
                                uint64_t input_row_count);
+
+namespace ops_detail {
+DeviceColumn GatherNestedAggWinnerOnGpu(ExecRuntimeState &state, const DeviceColumn &orig_nested,
+                                        const DeviceColumn &win_ids_col, uint64_t out_n);
+void PrepareNestedExtAggRewrite(ExecRuntimeState &state, const DeviceTable &work_table,
+                                const std::vector<uint8_t> &encoded_nested_col,
+                                std::vector<TenzzaColumnView> &work_views,
+                                std::vector<TenzzaAggSpec> &eff_agg_specs,
+                                std::vector<TenzzaAggExtSpec> &eff_ext_specs,
+                                std::vector<LogicalType> &eff_out_agg_types,
+                                std::vector<TenzzaDType> &eff_out_agg_dtypes,
+                                std::vector<int32_t> &nested_agg_orig_col,
+                                std::vector<DeviceColumn> &nested_row_id_holders,
+                                bool &eff_batch_has_ext);
+} // namespace ops_detail
 
 namespace {
 
@@ -204,6 +220,10 @@ DeviceTable ConcatTwoTablesOnGpu(ExecRuntimeState &state, DeviceTable &lhs,
         if (rc.logical_type != output_types[c]) rc = CastColumnOnGpu(state, rc, output_types[c]);
         if (lc.dtype != rc.dtype) {
             throw InternalException("ConcatTwoTablesOnGpu column dtype mismatch after cast");
+        }
+        if (lc.IsNativeNested()) {
+            out.columns.push_back(ConcatNativeNestedColumnsOnGpu(lc, rc, state.device_id));
+            continue;
         }
 
         if (lc.dtype != TENZZA_DTYPE_VARCHAR) {
@@ -494,19 +514,44 @@ void RunExtendedAggBatchWithRetry(
     for (size_t a = 0u; a < ext_specs.size(); ++a) {
         if (ext_specs[a].order_col_idx < nonkey_col.size()) nonkey_col[ext_specs[a].order_col_idx] = 1u;
     }
-    std::vector<DeviceColumn> mat_holders;
-    mat_holders.reserve(work_table.columns.size());
+    std::vector<DeviceColumn> mat_holders(work_table.columns.size());
+    std::vector<uint8_t> encoded_nested_col(work_table.columns.size(), 0u);
+    std::vector<const DeviceColumn *> eff_cols(work_table.columns.size(), nullptr);
     std::vector<TenzzaColumnView> work_views;
     work_views.reserve(work_table.columns.size());
     for (size_t c = 0u; c < work_table.columns.size(); ++c) {
         const DeviceColumn &col = work_table.columns[c];
-        if (col.IsIndexedStoreRef() && (batch_has_ext || nonkey_col[c] || !col.CanUseIndexedFlexStr())) {
-            mat_holders.push_back(MaterializeStoreRefToFlatOnGpu(col, state.device_id));
-            work_views.push_back(mat_holders.back().MakeView());
+        if (col.IsNativeNested()) {
+            mat_holders[c] = EncodeNativeNestedSortKeyOnGpu(col, state.device_id);
+            encoded_nested_col[c] = 1u;
+            eff_cols[c] = &mat_holders[c];
+            work_views.push_back(mat_holders[c].MakeView());
+        } else if (col.IsTransientDict() && (batch_has_ext || nonkey_col[c] || !col.dict_is_canonical)) {
+            mat_holders[c] = MaterializeTransientDictToFlatOnGpu(col, state.device_id);
+            eff_cols[c] = &mat_holders[c];
+            work_views.push_back(mat_holders[c].MakeView());
+        } else if (col.IsIndexedStoreRef() &&
+                   (batch_has_ext || nonkey_col[c] || !col.CanUseIndexedFlexStr())) {
+            mat_holders[c] = MaterializeStoreRefToFlatOnGpu(col, state.device_id);
+            eff_cols[c] = &mat_holders[c];
+            work_views.push_back(mat_holders[c].MakeView());
         } else {
+            eff_cols[c] = &col;
             work_views.push_back(col.MakeViewAllowIndexed());
         }
     }
+    std::vector<TenzzaAggSpec> eff_agg_specs = agg_specs;
+    std::vector<TenzzaAggExtSpec> eff_ext_specs = ext_specs;
+    std::vector<LogicalType> eff_out_agg_types = out_agg_types;
+    std::vector<TenzzaDType> eff_out_agg_dtypes = out_agg_dtypes;
+    std::vector<int32_t> nested_agg_orig_col;
+    std::vector<DeviceColumn> nested_row_id_holders;
+    bool eff_batch_has_ext = batch_has_ext;
+    ops_detail::PrepareNestedExtAggRewrite(
+        state, work_table, encoded_nested_col, work_views, eff_agg_specs, eff_ext_specs,
+        eff_out_agg_types, eff_out_agg_dtypes, nested_agg_orig_col, nested_row_id_holders,
+        eff_batch_has_ext);
+
     TenzzaTableDesc work_desc;
     std::memset(&work_desc, 0, sizeof(work_desc));
     work_desc.num_cols = static_cast<uint32_t>(work_views.size());
@@ -520,7 +565,7 @@ void RunExtendedAggBatchWithRetry(
     plan.num_aggs = static_cast<uint32_t>(agg_specs.size());
     plan.order_by_agg_idx = std::numeric_limits<uint32_t>::max();
     plan.keys = key_specs.empty() ? nullptr : &key_specs[0];
-    plan.aggs = agg_specs.empty() ? nullptr : &agg_specs[0];
+    plan.aggs = eff_agg_specs.empty() ? nullptr : &eff_agg_specs[0];
     plan.d_global_filter_bitmask_or_null =
         work_table.has_filter_bitmask ? work_table.filter_bitmask.As<uint64_t>() : nullptr;
 
@@ -599,7 +644,7 @@ void RunExtendedAggBatchWithRetry(
             out_key_cols.reserve(plan.num_keys);
             out_key_views.reserve(plan.num_keys);
             for (uint32_t k = 0u; k < plan.num_keys; ++k) {
-                const DeviceColumn &src_k = work_table.columns[key_specs[k].col_idx];
+                const DeviceColumn &src_k = *eff_cols[key_specs[k].col_idx];
                 uint64_t vcap = 0ULL;
                 if (src_k.dtype == TENZZA_DTYPE_VARCHAR) {
                     any_out_varchar = true;
@@ -621,19 +666,19 @@ void RunExtendedAggBatchWithRetry(
         out_agg_views.reserve(plan.num_aggs);
         for (uint32_t a = 0u; a < plan.num_aggs; ++a) {
             uint64_t avcap = 0ULL;
-            if (out_agg_dtypes[a] == TENZZA_DTYPE_VARCHAR) {
+            if (eff_out_agg_dtypes[a] == TENZZA_DTYPE_VARCHAR) {
                 any_out_varchar = true;
                 const DeviceColumn *src_a =
-                    (agg_specs[a].agg_op != TENZZA_AGG_OP_COUNT_STAR &&
-                     agg_specs[a].value_col_idx < work_table.columns.size())
-                        ? &work_table.columns[agg_specs[a].value_col_idx]
+                    (eff_agg_specs[a].agg_op != TENZZA_AGG_OP_COUNT_STAR &&
+                     eff_agg_specs[a].value_col_idx < eff_cols.size())
+                        ? eff_cols[eff_agg_specs[a].value_col_idx]
                         : nullptr;
                 avcap = compute_vcap(src_a, out_agg_vcaps[a]);
                 if (avcap > max_vcap) {
                     max_vcap = avcap;
                 }
             }
-            out_agg_cols.push_back(AllocateDeviceColumn(out_agg_types[a], out_agg_dtypes[a],
+            out_agg_cols.push_back(AllocateDeviceColumn(eff_out_agg_types[a], eff_out_agg_dtypes[a],
                                                         cap_groups, avcap, true, state.device_id));
             out_agg_views.push_back(out_agg_cols.back().MakeMutableView());
         }
@@ -645,10 +690,10 @@ void RunExtendedAggBatchWithRetry(
         final_res.out_agg_cols = out_agg_views.empty() ? nullptr : &out_agg_views[0];
 
         const int32_t rc =
-            batch_has_ext
+            eff_batch_has_ext
                 ? api.agg_eval_ext(&work_desc, &plan,
-                                              ext_specs.empty() ? nullptr : &ext_specs[0],
-                                              &final_res, state.device_id)
+                                   eff_ext_specs.empty() ? nullptr : &eff_ext_specs[0],
+                                   &final_res, state.device_id)
                 : api.agg_eval(&work_desc, &plan, &final_res, state.device_id);
 
         if (rc == TENZZA_AGG_ERR_BUFFER_TOO_SMALL) {
@@ -679,6 +724,13 @@ void RunExtendedAggBatchWithRetry(
 
         const uint64_t out_groups = final_res.out_num_groups;
         for (size_t k = 0u; k < out_key_cols.size(); ++k) {
+            if (k < key_specs.size() && key_specs[k].col_idx < encoded_nested_col.size() &&
+                encoded_nested_col[key_specs[k].col_idx] != 0u) {
+                out_key_cols[k] = GatherColumn(work_table.columns[key_specs[k].col_idx],
+                                               d_rep_row_ids.As<int32_t>(), out_groups, false,
+                                               state.device_id);
+                continue;
+            }
             out_key_cols[k].row_count = out_groups;
             out_key_cols[k].byte_count = out_key_views[k].byte_count;
             out_key_cols[k].has_nulls = (out_key_views[k].has_nulls != 0u);
@@ -687,6 +739,12 @@ void RunExtendedAggBatchWithRetry(
             out_agg_cols[a].row_count = out_groups;
             out_agg_cols[a].byte_count = out_agg_views[a].byte_count;
             out_agg_cols[a].has_nulls = (out_agg_views[a].has_nulls != 0u);
+            if (a < nested_agg_orig_col.size() && nested_agg_orig_col[a] >= 0) {
+                const uint32_t orig_c = static_cast<uint32_t>(nested_agg_orig_col[a]);
+                out_agg_cols[a] = ops_detail::GatherNestedAggWinnerOnGpu(state, work_table.columns[orig_c],
+                                                             out_agg_cols[a], out_groups);
+                continue;
+            }
         }
 
         RecordExecutedAggVariant(state, final_res.executed_variant, plan.num_keys == 0u);

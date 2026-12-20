@@ -32,14 +32,23 @@ typedef enum TenzzaDType {
     TENZZA_DTYPE_F64 = 9,
     TENZZA_DTYPE_BOOL = 10,
     TENZZA_DTYPE_VARCHAR = 11,
-    TENZZA_DTYPE_I128 = 12
+    TENZZA_DTYPE_I128 = 12,
+    TENZZA_DTYPE_LIST = 13,
+    TENZZA_DTYPE_STRUCT = 14,
+    TENZZA_DTYPE_MAP = 15,
+    TENZZA_DTYPE_FIXED_VECTOR = 16
 } TenzzaDType;
 
 typedef enum TenzzaColumnStorageKind {
     TENZZA_STORAGE_FLAT = 0,
     TENZZA_STORAGE_FIXED_COMP_REF = 1,
     TENZZA_STORAGE_VARCHAR_NATIVE_REF = 2,
-    TENZZA_STORAGE_VARCHAR_DICT_REF = 3
+    TENZZA_STORAGE_VARCHAR_DICT_REF = 3,
+    TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT = 4,
+    TENZZA_STORAGE_NESTED_LIST = 5,
+    TENZZA_STORAGE_NESTED_STRUCT = 6,
+    TENZZA_STORAGE_NESTED_MAP = 7,
+    TENZZA_STORAGE_FIXED_VECTOR = 8
 } TenzzaColumnStorageKind;
 
 typedef enum TenzzaOrderFlags {
@@ -70,12 +79,30 @@ typedef struct TenzzaColumnView {
     const int32_t *d_indexed_row_ids;
     uint8_t indexed_allow_null_sentinel;
     uint8_t _pad3[7];
+    /* M2 Unified IR extensions (offsets 104..159):
+     * - VARCHAR_DICT_TRANSIENT: d_dict_codes[row_count] shares codes zero-copy; d_data/d_offs/d_lens
+     *   store the M=dict_cardinality dictionary entries, optional d_dict_valid_bits[M] marks
+     *   transform-induced NULL dict entries, dict_is_canonical=1 guarantees bijective u32 codes.
+     * - NESTED_{LIST,STRUCT,MAP}: d_offs holds Arrow uint32 offsets[row_count+1] (for LIST/MAP),
+     *   nested_children[0..nested_num_children-1] holds child TenzzaColumnView descriptors.
+     * - FIXED_VECTOR: d_data holds row_count * fixed_vec_dim elements of fixed_vec_elem_dtype. */
+    const uint32_t *d_dict_codes;
+    uint32_t dict_cardinality;
+    uint8_t dict_is_canonical;
+    uint8_t dict_is_sorted_lex;
+    uint16_t nested_num_children;
+    const struct TenzzaColumnView *nested_children;
+    const uint64_t *d_dict_valid_bits;
+    uint32_t fixed_vec_dim;
+    int32_t fixed_vec_elem_dtype;
+    uint64_t nested_schema_hash;
+    uint64_t _reserved_m2;
 } TenzzaColumnView;
 
 #if defined(__cplusplus) && (__cplusplus >= 201103L)
-static_assert(sizeof(TenzzaColumnView) == 104u, "TenzzaColumnView must remain 104 bytes");
+static_assert(sizeof(TenzzaColumnView) == 160u, "TenzzaColumnView must remain 160 bytes");
 #elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
-_Static_assert(sizeof(TenzzaColumnView) == 104u, "TenzzaColumnView must remain 104 bytes");
+_Static_assert(sizeof(TenzzaColumnView) == 160u, "TenzzaColumnView must remain 160 bytes");
 #endif
 
 typedef struct TenzzaTableDesc {

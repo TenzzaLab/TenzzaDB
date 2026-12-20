@@ -701,7 +701,8 @@ __global__ void WinHashBuildMultiKernel(WinPartKeySpec pk, const WinHashAggItem 
     auto *s_slot = reinterpret_cast<uint32_t *>(s_raw);
     auto *s_acc = reinterpret_cast<WinHashAggSlot *>(s_raw + tag_bytes);
 
-    WinHashAggItem items[kMaxReg];
+    alignas(WinHashAggItem) unsigned char items_buf[kMaxReg * sizeof(WinHashAggItem)];
+    auto *items = reinterpret_cast<WinHashAggItem *>(items_buf);
     WinHashAggSlot reg_acc[kMaxReg];
     for (uint32_t a = 0u; a < count; ++a) {
         items[a] = d_items[a];

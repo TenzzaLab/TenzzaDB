@@ -80,12 +80,18 @@ def smooth_geomean_s(times_s: Sequence[float], shift_s: float = 0.01) -> float:
     return math.exp(math.fsum(math.log(v + shift_s) for v in vals) / len(vals)) - shift_s
 
 
-def sample_vram_gib(storage_stats: dict[str, Any] | None = None, *, device_id: int = 0) -> float:
-    """Sample current VRAM usage in GiB from nvidia-smi and tenzza_storage_stats()."""
+def sample_vram_gib(
+    storage_stats: dict[str, Any] | None = None,
+    *,
+    device_id: int = 0,
+    baseline_external_mib: float = 0.0,
+) -> float:
+    """Sample current TenzzaDB process VRAM in GiB (subtracting pre-connect external GPU usage)."""
     candidates: list[float] = []
     smi_mib = query_gpu_used_vram_mib(device_id=device_id)
     if smi_mib is not None and math.isfinite(smi_mib):
-        candidates.append(smi_mib / 1024.0)
+        proc_mib = max(0.0, smi_mib - max(0.0, baseline_external_mib))
+        candidates.append(proc_mib / 1024.0)
     if storage_stats:
         res_bytes = int(storage_stats.get("resident_bytes", 0) or 0)
         if res_bytes > 0:
@@ -118,6 +124,42 @@ def connect_tenzza(
     )
 
 
+def _detect_profile_json_sql(con: Any) -> str:
+    """Resolve SELECT form for tenzza_last_profile_json() (table or scalar function)."""
+    try:
+        rows = con.execute(
+            "SELECT function_type FROM duckdb_functions() "
+            "WHERE function_name = 'tenzza_last_profile_json'"
+        ).fetchall()
+        types = {str(r[0]).lower() for r in rows if r and r[0] is not None}
+        if types and "table" not in types:
+            return "SELECT tenzza_last_profile_json()"
+    except Exception:
+        pass
+    return "SELECT * FROM tenzza_last_profile_json()"
+
+
+def capture_query_profile(con: Any, sql: str) -> dict[str, Any] | None:
+    """Capture per-node GPU profiler JSON via EXPLAIN ANALYZE AFTER hot timing completes."""
+    clean_sql = sql.strip().rstrip(";").strip()
+    if not clean_sql:
+        return None
+    profile_sql = _detect_profile_json_sql(con)
+    try:
+        con.execute(f"EXPLAIN ANALYZE {clean_sql}").fetchall()
+        row = con.execute(profile_sql).fetchone()
+        if row is None or not row[0]:
+            return None
+        parsed = json.loads(str(row[0]))
+        if isinstance(parsed, list):
+            return {"nodes": parsed}
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        return None
+    return None
+
+
 def run_query_cold_hot(
     con: Any,
     sql: str,
@@ -125,8 +167,14 @@ def run_query_cold_hot(
     hot_runs: int = 3,
     capture_rows: bool = False,
     device_id: int = 0,
+    profile: bool = False,
+    baseline_external_mib: float = 0.0,
 ) -> tuple[dict[str, Any], list[tuple[Any, ...]] | None]:
-    """Execute 1 cold run + ``hot_runs`` hot runs and collect 26-col status & VRAM."""
+    """Execute 1 cold run + ``hot_runs`` hot runs and collect 26-col status & VRAM.
+
+    When ``profile=True``, profiler JSON is captured via a separate post-timing
+    ``EXPLAIN ANALYZE`` pass so hot timing measurements remain 100% uninstrumented.
+    """
     if hot_runs < 1:
         raise ValueError("hot_runs must be >= 1")
     st_before = read_status(con)
@@ -155,7 +203,7 @@ def run_query_cold_hot(
 
     st_after = read_status(con)
     ss_after = read_storage_stats(con)
-    peak_vram_gib = max(peak_vram_gib, sample_vram_gib(ss_after, device_id=device_id))
+    peak_vram_gib = max(peak_vram_gib, sample_vram_gib(ss_after, device_id=device_id, baseline_external_mib=baseline_external_mib))
 
     native_delta = int(st_after.get("native_query_executions", 0) or 0) - int(
         st_before.get("native_query_executions", 0) or 0
@@ -194,6 +242,15 @@ def run_query_cold_hot(
         "eviction_count": int(ss_after.get("eviction_count", 0) or 0),
         "peak_vram_gib": round(peak_vram_gib, 4),
     }
+    if profile and error is None:
+        prof_payload = capture_query_profile(con, sql)
+        record["profile"] = prof_payload
+        if isinstance(prof_payload, dict) and isinstance(prof_payload.get("nodes"), list):
+            record["profile_variants"] = [
+                str(node.get("chosen_variant", "") or "")
+                for node in prof_payload["nodes"]
+                if isinstance(node, dict) and str(node.get("chosen_variant", "") or "")
+            ]
     return record, rows_out
 
 
@@ -210,6 +267,7 @@ def write_json_report(payload: dict[str, Any], out_path: Path | None) -> None:
 __all__ = [
     "DEFAULT_CLICKBENCH_QUERIES_SQL",
     "PROJECT_ROOT",
+    "capture_query_profile",
     "connect_tenzza",
     "device_details",
     "geomean",

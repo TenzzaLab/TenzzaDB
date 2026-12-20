@@ -6,6 +6,7 @@
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_ext.hpp"
 #include "executor/chunked_varchar_ops.hpp"
+#include "abi/nested_column_bridge.hpp"
 
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/expr_cast_policy.hpp"
@@ -50,6 +51,219 @@ using namespace expr_eval_detail;
 
 DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                            const Expression &expr, ExprLoweringSite site);
+
+// Collapses a chain of 1..8 pure value string transforms (UPPER, LOWER, TRIM, LTRIM, RTRIM,
+// SUBSTRING) over a VARCHAR_DICT_REF / VARCHAR_NATIVE_REF (LOCAL_DICT) / VARCHAR_DICT_TRANSIENT
+// column into a single dictionary-domain GPU call returning TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT
+// with canonical codes (no flat materialization).
+bool TryEvalTransientDictStringChainOnGpu(ExecRuntimeState &state, const DeviceTable &input,
+                                          const BoundFunctionExpression &fn, ExprLoweringSite site,
+                                          DeviceColumn &out_col) {
+    if (state.forced_variant == "str.s2_flat" ||
+        (!state.forced_variant.empty() && state.forced_variant != "str.s4_lex_dict_lut")) {
+        return false;
+    }
+    const StringExprEngineApiTable &sapi = GetStringExprEngineApi();
+    if (!sapi.HasTransientDictApi()) {
+        return false;
+    }
+    if (fn.return_type.id() != LogicalTypeId::VARCHAR ||
+        !StringType::GetCollation(fn.return_type).empty()) {
+        return false;
+    }
+
+    std::vector<TenzzaTransientDictOpDesc> rev_ops;
+    rev_ops.reserve(8u);
+    const Expression *cur = &fn;
+    while (cur != nullptr && cur->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+           rev_ops.size() < 8u) {
+        const BoundFunctionExpression &cfn = cur->Cast<BoundFunctionExpression>();
+        if (cfn.return_type.id() != LogicalTypeId::VARCHAR ||
+            !StringType::GetCollation(cfn.return_type).empty() || cfn.children.empty() ||
+            !cfn.children[0] || cfn.children[0]->return_type.id() != LogicalTypeId::VARCHAR ||
+            !StringType::GetCollation(cfn.children[0]->return_type).empty()) {
+            break;
+        }
+        const std::string cname = StringUtil::Lower(cfn.function.name);
+        TenzzaTransientDictOpDesc desc;
+        std::memset(&desc, 0, sizeof(desc));
+        if ((cname == "upper" || cname == "ucase") && cfn.children.size() == 1u) {
+            desc.op_kind = TENZZA_TDICT_OP_UPPER_ASCII;
+        } else if ((cname == "lower" || cname == "lcase") && cfn.children.size() == 1u) {
+            desc.op_kind = TENZZA_TDICT_OP_LOWER_ASCII;
+        } else if ((cname == "trim" || cname == "btrim") && cfn.children.size() == 1u) {
+            desc.op_kind = TENZZA_TDICT_OP_TRIM_WS;
+        } else if (cname == "ltrim" && cfn.children.size() == 1u) {
+            desc.op_kind = TENZZA_TDICT_OP_LTRIM_WS;
+        } else if (cname == "rtrim" && cfn.children.size() == 1u) {
+            desc.op_kind = TENZZA_TDICT_OP_RTRIM_WS;
+        } else if ((cname == "substring" || cname == "substr") &&
+                   (cfn.children.size() == 2u || cfn.children.size() == 3u) && cfn.children[1]) {
+            bool s_null = false;
+            bool l_null = false;
+            int64_t start_pos = 1LL;
+            int64_t slice_len = -1LL;
+            const bool ok_s = TryExtractConstInt64Value(*cfn.children[1], s_null, start_pos);
+            const bool ok_l = (cfn.children.size() == 2u) ||
+                              (cfn.children[2] &&
+                               TryExtractConstInt64Value(*cfn.children[2], l_null, slice_len));
+            if (!ok_s || !ok_l) {
+                break;
+            }
+            if (s_null || l_null) {
+                out_col = MakeAllNullColumnOnGpu(fn.return_type, input.row_count, state.device_id);
+                return true;
+            }
+            desc.op_kind = TENZZA_TDICT_OP_SUBSTRING_UTF8;
+            desc.param0 = start_pos;
+            desc.param1 = (cfn.children.size() == 2u) ? -1LL : slice_len;
+        } else {
+            break;
+        }
+        rev_ops.push_back(desc);
+        cur = cfn.children[0].get();
+    }
+    if (rev_ops.empty() || cur == nullptr) {
+        return false;
+    }
+
+    const DeviceColumn *base_col = nullptr;
+    DeviceColumn base_holder;
+    if (cur->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = cur->Cast<BoundColumnRefExpression>();
+        idx_t col_idx = 0;
+        if (!input.FindColumnByBinding(cr.binding, col_idx) || col_idx >= input.columns.size()) {
+            return false;
+        }
+        base_col = &input.columns[col_idx];
+    } else if (cur->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        const BoundReferenceExpression &br = cur->Cast<BoundReferenceExpression>();
+        if (br.index >= input.columns.size()) {
+            return false;
+        }
+        base_col = &input.columns[br.index];
+    } else if (rev_ops.size() == 8u && cur->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+        base_holder = EvaluateExprOnGpu(state, input, *cur, site);
+        base_col = &base_holder;
+    } else {
+        return false;
+    }
+
+    if (base_col == nullptr || base_col->dtype != TENZZA_DTYPE_VARCHAR) {
+        return false;
+    }
+    const bool eligible_storage =
+        (base_col->storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF) ||
+        (base_col->storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) ||
+        (base_col->storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF);
+    if (!eligible_storage) {
+        return false;
+    }
+    if (base_col->row_count == 0ULL) {
+        out_col = AllocateDeviceColumn(fn.return_type, TENZZA_DTYPE_VARCHAR, 0ULL, 0ULL, true,
+                                       state.device_id);
+        return true;
+    }
+
+    std::vector<TenzzaTransientDictOpDesc> ops(rev_ops.rbegin(), rev_ops.rend());
+    const TenzzaColumnView src_view = base_col->MakeViewAllowIndexed();
+    TenzzaColumnView dst_view;
+    std::memset(&dst_view, 0, sizeof(dst_view));
+    uint8_t owns_codes = 0u;
+    const int32_t rc = sapi.expr_eval_transient_dict_string(
+        &src_view, ops.data(), static_cast<uint32_t>(ops.size()), /*canonicalize=*/1u, &dst_view,
+        &owns_codes, state.device_id);
+    if (rc == TENZZA_EXPR_ERR_UNSUPPORTED) {
+        return false;
+    }
+    if (rc != TENZZA_EXPR_OK) {
+        MapExprEngineStatusToDuckDBException(rc, "tenzza_expr_eval_transient_dict_string");
+    }
+
+    DeviceColumn dst;
+    dst.logical_type = fn.return_type;
+    dst.dtype = TENZZA_DTYPE_VARCHAR;
+    dst.row_count = (dst_view.row_count > 0ULL) ? dst_view.row_count : base_col->row_count;
+    dst.byte_count = dst_view.byte_count;
+    dst.has_nulls = (dst_view.has_nulls != 0u);
+    dst.device_id = state.device_id;
+    dst.storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
+    dst.dict_cardinality = dst_view.dict_cardinality;
+    dst.dict_is_canonical = (dst_view.dict_is_canonical != 0u);
+    dst.dict_is_sorted_lex = (dst_view.dict_is_sorted_lex != 0u);
+
+    if (dst_view.d_data != nullptr) {
+        dst.data = (dst_view.d_data == src_view.d_data && !base_col->data.Empty())
+                       ? base_col->data.Share()
+                       : DeviceBuffer::Adopt(dst_view.d_data,
+                                             std::max<uint64_t>(16ULL, dst_view.byte_count),
+                                             state.device_id);
+    }
+    if (dst_view.d_offs != nullptr) {
+        dst.offsets =
+            (dst_view.d_offs == src_view.d_offs && !base_col->offsets.Empty())
+                ? base_col->offsets.Share()
+                : DeviceBuffer::Adopt(
+                      dst_view.d_offs,
+                      (static_cast<uint64_t>(dst_view.dict_cardinality) + 1ULL) * sizeof(uint32_t),
+                      state.device_id);
+    }
+    if (dst_view.d_lens != nullptr && dst_view.dict_cardinality > 0u) {
+        dst.lengths = (dst_view.d_lens == src_view.d_lens && !base_col->lengths.Empty())
+                          ? base_col->lengths.Share()
+                          : DeviceBuffer::Adopt(
+                                dst_view.d_lens,
+                                static_cast<uint64_t>(dst_view.dict_cardinality) * sizeof(uint32_t),
+                                state.device_id);
+    }
+    if (dst_view.d_dict_valid_bits != nullptr && dst_view.dict_cardinality > 0u) {
+        dst.dict_valid_bits =
+            (dst_view.d_dict_valid_bits == src_view.d_dict_valid_bits &&
+             !base_col->dict_valid_bits.Empty())
+                ? base_col->dict_valid_bits.Share()
+                : DeviceBuffer::Adopt(
+                      const_cast<uint64_t *>(dst_view.d_dict_valid_bits),
+                      BitmaskWordCount(dst_view.dict_cardinality) * sizeof(uint64_t),
+                      state.device_id);
+    }
+    if (dst_view.d_dict_codes != nullptr) {
+        if (owns_codes != 0u) {
+            if (dst_view.d_dict_codes == src_view.d_dict_codes && !base_col->dict_codes.Empty()) {
+                dst.dict_codes = base_col->dict_codes.Share();
+            } else {
+                dst.dict_codes = DeviceBuffer::Adopt(const_cast<uint32_t *>(dst_view.d_dict_codes),
+                                                     dst.row_count * sizeof(uint32_t),
+                                                     state.device_id);
+            }
+        } else {
+            if (dst_view.d_dict_codes == src_view.d_dict_codes && !base_col->dict_codes.Empty()) {
+                dst.dict_codes = base_col->dict_codes.Share();
+            } else {
+                dst.borrowed_dict_codes = dst_view.d_dict_codes;
+            }
+        }
+    }
+    if (dst_view.d_valid_bits != nullptr) {
+        if (dst_view.d_valid_bits == src_view.d_valid_bits) {
+            if (!base_col->valid_bits.Empty()) {
+                dst.valid_bits = base_col->valid_bits.Share();
+            } else {
+                dst.borrowed_valid_bits = dst_view.d_valid_bits;
+            }
+        } else if (owns_codes != 0u) {
+            dst.valid_bits = DeviceBuffer::Adopt(
+                dst_view.d_valid_bits, BitmaskWordCount(dst.row_count) * sizeof(uint64_t),
+                state.device_id);
+        } else {
+            dst.borrowed_valid_bits = dst_view.d_valid_bits;
+        }
+    }
+
+    state.RecordVariant("str.s4_lex_dict_lut", "string_transient_dict");
+    state.RecordKernelLaunch(1ULL);
+    out_col = std::move(dst);
+    return true;
+}
 
 DeviceColumn EvaluateBoundFunctionLeaf(ExecRuntimeState &state, const DeviceTable &input,
                                          const BoundFunctionExpression &fn, ExprLoweringSite site) {
@@ -103,7 +317,15 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
         return EvaluateBoundFunctionLeaf(state, input, fn, site);
     }
 
-    // 0. Fused zero-intermediate GPU string chains (O(|dict|) + 1 streaming pass).
+    // 0a. TransientDict (VARCHAR_DICT_TRANSIENT) dictionary-domain string transform chains.
+    {
+        DeviceColumn tdict_res;
+        if (TryEvalTransientDictStringChainOnGpu(state, input, fn, site, tdict_res)) {
+            return tdict_res;
+        }
+    }
+
+    // 0b. Fused zero-intermediate GPU string chains (O(|dict|) + 1 streaming pass).
     {
         DeviceColumn fused_res;
         if (TryEvalFusedStringChainOnGpu(state, input, fn, site, fused_res)) {

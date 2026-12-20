@@ -205,6 +205,16 @@ public:
         }
         return storage_stats_state;
     }
+    void SetLastProfile(string json_p, string text_p) {
+        lock_guard<mutex> guard(state_lock);
+        last_profile_json = std::move(json_p);
+        last_profile_text = std::move(text_p);
+    }
+    void GetLastProfile(string &json_out, string &text_out) {
+        lock_guard<mutex> guard(state_lock);
+        json_out = last_profile_json;
+        text_out = last_profile_text;
+    }
     TenzzaHookSnapshot Snapshot();
 
 private:
@@ -234,6 +244,8 @@ private:
     TenzzaSemanticFilterCapture pending_semantic_filters;
     idx_t internal_planning_depth = 0;
     shared_ptr<TenzzaStorageStatsState> storage_stats_state;
+    string last_profile_json;
+    string last_profile_text;
 };
 
 class TenzzaInternalPlanningGuard {

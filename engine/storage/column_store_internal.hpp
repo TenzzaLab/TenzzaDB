@@ -528,16 +528,41 @@ struct GpuStoreManager {
     uint64_t tick = 0;
     size_t used_bytes = 0;
     size_t budget_bytes = 0;
+    size_t arbitrator_budget_override = 0;
     uint64_t eviction_count = 0;
     int32_t last_col_layout = TENZZA_COL_ABSENT;
     uint64_t compressed_segs_loaded = 0;
 
+    uint64_t UsedBytes() {
+        tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
+        std::lock_guard<std::mutex> lk(mu);
+        return static_cast<uint64_t>(used_bytes);
+    }
+
+    void SetArbitratorBudget(size_t store_budget_bytes) {
+        tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
+        std::lock_guard<std::mutex> lk(mu);
+        arbitrator_budget_override = store_budget_bytes;
+        budget_bytes = 0u;
+    }
+
     size_t Budget() {
+        if (arbitrator_budget_override > 0u) return arbitrator_budget_override;
         if (budget_bytes > 0) return budget_bytes;
         if (const char *env = std::getenv("TENZZA_GPU_STORE_BUDGET_BYTES")) {
             const uint64_t v = std::strtoull(env, nullptr, 10);
-            if (v >= (256ULL << 20)) {
+            if (v >= (16ULL << 20)) {
                 budget_bytes = static_cast<size_t>(v);
+                return budget_bytes;
+            }
+        }
+        if (const char *env_mb = std::getenv("TENZZA_VRAM_BUDGET_MB")) {
+            const uint64_t mb = std::strtoull(env_mb, nullptr, 10);
+            if (mb > 0ULL) {
+                const uint64_t total_b_lim = mb << 20u;
+                const uint64_t share = (total_b_lim * 75ULL) / 100ULL;
+                budget_bytes = static_cast<size_t>(
+                    std::min<uint64_t>(total_b_lim, std::max<uint64_t>(16ULL << 20, share)));
                 return budget_bytes;
             }
         }
@@ -547,9 +572,9 @@ struct GpuStoreManager {
             const uint64_t total_u64 = static_cast<uint64_t>(total_b);
             const uint64_t total_gib = total_u64 >> 30;
             const uint64_t ratio_pct =
-                70ULL + std::clamp<uint64_t>(
-                            (total_gib > 16ULL) ? ((total_gib - 16ULL) * 10ULL) / 48ULL : 0ULL,
-                            0ULL, 10ULL);
+                72ULL + std::clamp<uint64_t>(
+                            (total_gib > 16ULL) ? ((total_gib - 16ULL) * 8ULL) / 48ULL : 0ULL,
+                            0ULL, 8ULL);
             const size_t total_cap = static_cast<size_t>((total_u64 * ratio_pct) / 100ULL);
             const size_t free_reserve = static_cast<size_t>(std::max<uint64_t>(
                 profile.ScratchReserveBytes(), std::min<uint64_t>(4ULL << 30, total_u64 / 16ULL)));
@@ -1196,7 +1221,7 @@ struct SparseRgUploadFlightGuard {
 };
 
 // Allocates device memory with lock-free LRU eviction (hipFree runs strictly outside Store().mu).
-// Drains idle scratch/MRU/Tenzza pools BEFORE touching warm resident store columns on OOM.
+// Drains idle scratch/query pools BEFORE touching warm resident store columns on OOM.
 template <class T>
 inline bool StoreAllocWithEvict(T **dst, size_t bytes, const void *protect = nullptr) {
     if (hipMalloc(dst, bytes) == hipSuccess) return true;

@@ -172,6 +172,18 @@ int32_t MaterializeColToFlat(const TenzzaColumnView &src, uint64_t rows, OwnedTe
                              TenzzaColumnView &out) {
     out = src;
     if (src.storage_kind == TENZZA_STORAGE_FLAT) return TENZZA_JOIN_OK;
+    if (src.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+        TENZZA_HJ_CHK(src.dtype != TENZZA_DTYPE_VARCHAR, TENZZA_JOIN_ERR_INVALID_ARG);
+        TenzzaColumnView flat_v{};
+        const int32_t mrc = tenzza_dict_materialize_flat(&src, &flat_v, pool.device);
+        TENZZA_HJ_CHK(mrc != TENZZA_EXPR_OK, TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+        if (flat_v.d_data) pool.bufs.push_back(flat_v.d_data);
+        if (flat_v.d_offs) pool.bufs.push_back(flat_v.d_offs);
+        if (flat_v.d_lens) pool.bufs.push_back(flat_v.d_lens);
+        if (flat_v.d_valid_bits) pool.bufs.push_back(flat_v.d_valid_bits);
+        out = flat_v;
+        return TENZZA_JOIN_OK;
+    }
     TenzzaColKey ck{src.store_table_hash, src.store_table_rows ? src.store_table_rows : rows,
                               src.store_col_idx, 0u};
     auto entry = tenzza::storage::internal::Store().Find(ck);
@@ -276,6 +288,29 @@ int32_t BuildJoinKeyColumnDev(const TenzzaColumnView &col, uint64_t rows, uint8_
             out.str.lengths = col.d_lens;
             out.str.encoding_kind = 0u;
         }
+        return TENZZA_JOIN_OK;
+    }
+
+    if (col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+        TENZZA_HJ_CHK(col.dtype != TENZZA_DTYPE_VARCHAR, TENZZA_JOIN_ERR_UNSUPPORTED);
+        if (rows > 0ULL) {
+            TENZZA_HJ_CHK(!col.d_dict_codes, TENZZA_JOIN_ERR_INVALID_ARG);
+            TENZZA_HJ_CHK(col.dict_cardinality > 0u &&
+                              (!col.d_offs || (col.byte_count > 0ULL && !col.d_data)),
+                          TENZZA_JOIN_ERR_INVALID_ARG);
+        }
+        out.valid_bits = col.d_valid_bits;
+        out.has_nulls = 1u;
+        out.str = JoinStringAccessor{};
+        out.str.char_arr = static_cast<const uint8_t *>(col.d_data);
+        out.str.offsets = col.d_offs;
+        out.str.lengths = col.d_lens;
+        out.str.dict_codes = col.d_dict_codes;
+        out.str.dict_valid_bits = col.d_dict_valid_bits;
+        out.str.row_valid_bits = col.d_valid_bits;
+        out.str.indexed_row_ids = col.d_indexed_row_ids;
+        out.str.dict_cardinality = col.dict_cardinality;
+        out.str.encoding_kind = 5u;
         return TENZZA_JOIN_OK;
     }
 

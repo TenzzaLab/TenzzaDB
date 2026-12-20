@@ -7,6 +7,7 @@
 #include "planner/fragment_tpch_ops.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/column_bridge.hpp"
+#include "abi/nested_column_bridge.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/expr_eval.hpp"
@@ -1029,7 +1030,11 @@ DeviceTable ExecuteSetOpNode(ExecRuntimeState &state, const ExecNode &node) {
         auto lk = ShareTable(lhs);
         auto rk = ShareTable(rhs);
         for (size_t c = 0; c < ncols; ++c) {
-            if (kind != TENZZA_SETOP_UNION_ALL && node.output_types[c].id() == LogicalTypeId::INTERVAL) {
+            if (lhs.columns[c].IsNativeNested()) {
+                lk.columns[c] = EncodeNativeNestedSortKeyOnGpu(lhs.columns[c], state.device_id);
+                rk.columns[c] = EncodeNativeNestedSortKeyOnGpu(rhs.columns[c], state.device_id);
+            } else if (kind != TENZZA_SETOP_UNION_ALL &&
+                       node.output_types[c].id() == LogicalTypeId::INTERVAL) {
                 lk.columns[c] = MakeTemporalComparisonKey(state, lhs.columns[c]);
                 rk.columns[c] = MakeTemporalComparisonKey(state, rhs.columns[c]);
             }
@@ -1126,6 +1131,10 @@ DeviceTable ExecuteSetOpNode(ExecRuntimeState &state, const ExecNode &node) {
                                              true, state.device_id);
         DeviceColumn rg = GatherColumn(rhs.columns[c], rhs_idx_col.data.As<int32_t>(), out_n,
                                              true, state.device_id);
+        if (lg.IsNativeNested()) {
+            out.columns.push_back(MuxNativeNestedColumnsOnGpu(is_lhs_col, lg, rg, state.device_id));
+            continue;
+        }
 
         TenzzaExprProgramDesc mux_prog;
         std::memset(&mux_prog, 0, sizeof(mux_prog));

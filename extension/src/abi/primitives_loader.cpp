@@ -131,6 +131,58 @@ void LoadPrimitivesApiLocked(PrimitivesLoaderState &state) {
         ResolveSym<TenzzaCodecProbeFn>(loaded, "tenzza_codec_probe");
     state.table.gpu_decompress_batch =
         ResolveSym<TenzzaCodecDecompressBatchFn>(loaded, "tenzza_codec_decompress_batch");
+
+    // M2 Unified MemoryArbitrator & HostSpillManager (10 symbols)
+    state.table.mem_begin_query = ResolveSym<decltype(state.table.mem_begin_query)>(
+        loaded, "tenzza_mem_begin_query");
+    state.table.mem_end_query = ResolveSym<decltype(state.table.mem_end_query)>(
+        loaded, "tenzza_mem_end_query");
+    state.table.mem_alloc_for_query = ResolveSym<decltype(state.table.mem_alloc_for_query)>(
+        loaded, "tenzza_mem_alloc_for_query");
+    state.table.mem_free_for_query = ResolveSym<decltype(state.table.mem_free_for_query)>(
+        loaded, "tenzza_mem_free_for_query");
+    state.table.mem_arbitrator_stats = ResolveSym<decltype(state.table.mem_arbitrator_stats)>(
+        loaded, "tenzza_mem_arbitrator_stats");
+    state.table.mem_set_budget = ResolveSym<decltype(state.table.mem_set_budget)>(
+        loaded, "tenzza_mem_set_budget");
+    state.table.mem_reclaim = ResolveSym<decltype(state.table.mem_reclaim)>(
+        loaded, "tenzza_mem_reclaim");
+    state.table.host_spill_out = ResolveSym<decltype(state.table.host_spill_out)>(
+        loaded, "tenzza_host_spill_out");
+    state.table.host_spill_in = ResolveSym<decltype(state.table.host_spill_in)>(
+        loaded, "tenzza_host_spill_in");
+    state.table.host_spill_release = ResolveSym<decltype(state.table.host_spill_release)>(
+        loaded, "tenzza_host_spill_release");
+
+    // M2 Zero-Overhead-When-Off GpuProfiler (9 symbols)
+    state.table.profiler_set_enabled = ResolveSym<decltype(state.table.profiler_set_enabled)>(
+        loaded, "tenzza_profiler_set_enabled");
+    state.table.profiler_is_enabled = ResolveSym<decltype(state.table.profiler_is_enabled)>(
+        loaded, "tenzza_profiler_is_enabled");
+    state.table.profiler_begin_query = ResolveSym<decltype(state.table.profiler_begin_query)>(
+        loaded, "tenzza_profiler_begin_query");
+    state.table.profiler_end_query = ResolveSym<decltype(state.table.profiler_end_query)>(
+        loaded, "tenzza_profiler_end_query");
+    state.table.profiler_record_node = ResolveSym<decltype(state.table.profiler_record_node)>(
+        loaded, "tenzza_profiler_record_node");
+    state.table.profiler_begin_gpu_span = ResolveSym<decltype(state.table.profiler_begin_gpu_span)>(
+        loaded, "tenzza_profiler_begin_gpu_span");
+    state.table.profiler_end_gpu_span = ResolveSym<decltype(state.table.profiler_end_gpu_span)>(
+        loaded, "tenzza_profiler_end_gpu_span");
+    state.table.profiler_get_nodes = ResolveSym<decltype(state.table.profiler_get_nodes)>(
+        loaded, "tenzza_profiler_get_nodes");
+    state.table.profiler_destroy = ResolveSym<decltype(state.table.profiler_destroy)>(
+        loaded, "tenzza_profiler_destroy");
+
+    // M2 Native Arrow-Style Nested Column Primitives (4 symbols)
+    state.table.gather_nested_column = ResolveSym<decltype(state.table.gather_nested_column)>(
+        loaded, "tenzza_prim_gather_nested_column");
+    state.table.free_nested_column = ResolveSym<decltype(state.table.free_nested_column)>(
+        loaded, "tenzza_prim_free_nested_column");
+    state.table.nested_encode_sort_key = ResolveSym<decltype(state.table.nested_encode_sort_key)>(
+        loaded, "tenzza_prim_nested_encode_sort_key");
+    state.table.hash_nested_column = ResolveSym<decltype(state.table.hash_nested_column)>(
+        loaded, "tenzza_prim_hash_nested_column");
 #endif
 }
 

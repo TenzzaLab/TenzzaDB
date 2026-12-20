@@ -26,7 +26,7 @@ namespace tenzza::canary {
 
 // Exercise C++23 language/library features (uz literal, std::to_underlying, std::byteswap, if consteval).
 consteval bool VerifyCoreAbiLayout() {
-    constexpr auto kExpectedColumnViewBytes = 104uz;
+    constexpr auto kExpectedColumnViewBytes = 160uz;
     constexpr auto kExpectedVtableSlots = 27uz;
     if consteval {
         static_assert(TENZZA_ABI_VERSION == 1u);
@@ -49,6 +49,23 @@ consteval bool VerifyCoreAbiLayout() {
         static_assert(offsetof(TenzzaColumnView, store_table_rows) == 72uz);
         static_assert(offsetof(TenzzaColumnView, store_col_idx) == 80uz);
         static_assert(offsetof(TenzzaColumnView, d_indexed_row_ids) == 88uz);
+        static_assert(offsetof(TenzzaColumnView, d_dict_codes) == 104uz);
+        static_assert(offsetof(TenzzaColumnView, dict_cardinality) == 112uz);
+        static_assert(offsetof(TenzzaColumnView, dict_is_canonical) == 116uz);
+        static_assert(offsetof(TenzzaColumnView, nested_num_children) == 118uz);
+        static_assert(offsetof(TenzzaColumnView, nested_children) == 120uz);
+        static_assert(offsetof(TenzzaColumnView, d_dict_valid_bits) == 128uz);
+        static_assert(offsetof(TenzzaColumnView, fixed_vec_dim) == 136uz);
+        static_assert(offsetof(TenzzaColumnView, nested_schema_hash) == 144uz);
+        static_assert(std::to_underlying(TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) == 4);
+        static_assert(std::to_underlying(TENZZA_STORAGE_NESTED_LIST) == 5);
+        static_assert(std::to_underlying(TENZZA_STORAGE_NESTED_STRUCT) == 6);
+        static_assert(std::to_underlying(TENZZA_STORAGE_NESTED_MAP) == 7);
+        static_assert(std::to_underlying(TENZZA_STORAGE_FIXED_VECTOR) == 8);
+        static_assert(sizeof(TenzzaMemoryArbitratorStats) > 0uz);
+        static_assert(sizeof(TenzzaSpillHandle) == 24uz);
+        static_assert(sizeof(TenzzaProfilerNodeRecord) > 0uz);
+        static_assert(sizeof(TenzzaTransientDictOpDesc) == 24uz);
 
         static_assert(std::to_underlying(TENZZA_PRED_EQ) == 0);
         static_assert(std::to_underlying(TENZZA_PRED_NE) == 1);

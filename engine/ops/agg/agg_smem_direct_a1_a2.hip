@@ -64,6 +64,17 @@ __global__ void FindIntKeyDomainKernel(GaggDeviceCol col, const uint64_t *global
 }
 
 // Warp-replicated (sub-block 32-lane slices, wave32/wave64 safe) dense SMEM slot aggregation.
+__device__ __forceinline__ uint32_t DenseDirectKeySlot(const GaggDeviceCol &key_col, uint64_t r,
+                                                       uint64_t min_ord, uint32_t domain_size) {
+    if (key_col.is_flex_varchar == 2u) {
+        const uint32_t code = NormGaggDictCode(*key_col.d_flex, r);
+        return (code != 0xFFFFFFFFu && code < domain_size) ? code : domain_size;
+    }
+    return ColRowValidFixed(key_col, r)
+               ? static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(key_col, r) - min_ord)
+               : domain_size;
+}
+
 __global__ void A1DenseSmemCountAndSlotKernel(GaggDeviceCol key_col, GaggAggSet aggs,
                                               const uint32_t *d_active_rows_or_null,
                                               uint64_t num_rows, uint64_t min_ord,
@@ -92,9 +103,7 @@ __global__ void A1DenseSmemCountAndSlotKernel(GaggDeviceCol key_col, GaggAggSet 
          i += stride) {
         const uint64_t r = d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
         if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) continue;
-        const uint32_t slot = ColRowValidFixed(key_col, r)
-                                  ? static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(key_col, r) - min_ord)
-                                  : domain_size;
+        const uint32_t slot = DenseDirectKeySlot(key_col, r, min_ord, domain_size);
         atomicMin(&s_rep[slot], static_cast<uint32_t>(r));
         if (agg0_is_cstar) {
             AtomicAddU64(&s_cnt0[rep_id][slot], 1ULL);
@@ -132,9 +141,7 @@ __global__ void DenseDirectSlotAggKernel(GaggDeviceCol key_col, GaggAggSet aggs,
     for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads) {
         const uint64_t r = d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
         if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) continue;
-        const uint32_t slot = ColRowValidFixed(key_col, r)
-                                  ? static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(key_col, r) - min_ord)
-                                  : domain_size;
+        const uint32_t slot = DenseDirectKeySlot(key_col, r, min_ord, domain_size);
         const uint32_t r32 = static_cast<uint32_t>(r);
         if (r32 < v_slot_rep[slot]) atomicMin(&d_slot_rep[slot], r32);
         (void)SmemCombAccumulateRow(aggs, soa, s_gid, s_pool, s_agg_off, comb_slots, slot, r32);
@@ -157,9 +164,7 @@ __global__ void DenseVariancePass2Kernel(GaggDeviceCol key_col, GaggAggSet aggs,
     for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads) {
         const uint64_t r = d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
         if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) continue;
-        const uint32_t slot = ColRowValidFixed(key_col, r)
-                                  ? static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(key_col, r) - min_ord)
-                                  : domain_size;
+        const uint32_t slot = DenseDirectKeySlot(key_col, r, min_ord, domain_size);
         SmemVar2AccumulateRow(aggs, soa, s_gid, s_pool, s_var_off, comb_slots, slot,
                               static_cast<uint32_t>(r));
     }
@@ -178,9 +183,7 @@ __global__ void MapDenseSlotToGidKernel(GaggDeviceCol key_col, const uint64_t *g
             d_row_gids[i] = kInvalidGroupId;
             continue;
         }
-        const uint32_t slot = ColRowValidFixed(key_col, r)
-                                  ? static_cast<uint32_t>(EncodeTotalOrderKey64Fixed(key_col, r) - min_ord)
-                                  : domain_size;
+        const uint32_t slot = DenseDirectKeySlot(key_col, r, min_ord, domain_size);
         d_row_gids[i] = d_slot_to_gid[slot];
     }
 }
@@ -613,6 +616,11 @@ int32_t SelectAutoVariant(const GaggResolvedContext &ctx, const TenzzaAggPlanDes
         !ctx.has_any_distinct) {
         return TENZZA_AGG_VARIANT_A3_COMPRESSED_PREAGG;
     }
+    if (plan->num_keys == 1u && ctx.keys.cols[0].is_flex_varchar == 2u &&
+        ctx.key_views[0].storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT &&
+        ctx.keys.cols[0].byte_count <= 65536ULL) {
+        return TENZZA_AGG_VARIANT_A1_SMEM_DIRECT;
+    }
     if (plan->num_keys == 1u && plan->ndv_hint > 0ULL && plan->ndv_hint <= 32ULL &&
         (IsIntegerDType(ctx.keys.cols[0].dtype) || ctx.keys.cols[0].dtype == TENZZA_DTYPE_BOOL)) {
         return TENZZA_AGG_VARIANT_A1_SMEM_DIRECT;
@@ -795,6 +803,73 @@ int32_t ResolveInputColumn(
         col_out.dtype = TENZZA_DTYPE_VARCHAR;
         col_out.has_nulls = has_nulls ? 1u : 0u;
         col_out.is_flex_varchar = static_cast<uint8_t>(flex.kind);
+        return TENZZA_AGG_OK;
+    }
+
+    if (cv.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+        if (cv.dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_AGG_ERR_UNSUPPORTED;
+        if (table_rows == 0ULL) {
+            col_out = GaggDeviceCol{};
+            col_out.dtype = TENZZA_DTYPE_VARCHAR;
+            col_out.row_count = 0ULL;
+            return TENZZA_AGG_OK;
+        }
+        if (!cv.d_dict_codes) return TENZZA_AGG_ERR_INVALID_ARG;
+        if (cv.dict_cardinality > 0u && (!cv.d_offs || (cv.byte_count > 0ULL && !cv.d_data))) {
+            return TENZZA_AGG_ERR_INVALID_ARG;
+        }
+        TenzzaColumnView eff = cv;
+        if (cv.dict_is_canonical == 0u && cv.dict_cardinality > 0u) {
+            TenzzaColumnView canon{};
+            const int32_t crc = tenzza_dict_canonicalize(&cv, &canon, device_id);
+            if (crc != TENZZA_EXPR_OK) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            auto adopt = [&](void *p) {
+                if (p != nullptr) {
+                    DeviceBuf b;
+                    b.ptr = p;
+                    b.bytes = 0u;
+                    b.device_id = device_id;
+                    b.tracker = nullptr;
+                    ctx.owned_expr_bufs.push_back(std::move(b));
+                }
+            };
+            adopt(canon.d_data);
+            adopt(canon.d_offs);
+            adopt(canon.d_lens);
+            adopt(canon.d_valid_bits);
+            adopt(const_cast<uint32_t *>(canon.d_dict_codes));
+            adopt(const_cast<uint64_t *>(canon.d_dict_valid_bits));
+            eff = canon;
+        }
+        flex_idx_out = static_cast<int32_t>(h_flex.size());
+        GaggFlexVarcharRef fref{};
+        fref.flex.kind = 2;
+        fref.flex.dict_num_unique = eff.dict_cardinality;
+        fref.flex.d_dict_codes = eff.d_dict_codes;
+        fref.flex.d_dict_bytes = static_cast<const uint8_t *>(eff.d_data);
+        fref.flex.d_dict_off = eff.d_offs;
+        fref.flex.d_dict_len = eff.d_lens;
+        fref.flex.d_row_ids = eff.d_indexed_row_ids;
+        fref.flex.allow_null_sentinel = eff.indexed_allow_null_sentinel;
+        fref.is_transient_dict = 1u;
+        fref.dict_is_canonical = 1u;
+        fref.d_dict_valid_bits = eff.d_dict_valid_bits;
+        fref.d_row_valid_bits = eff.d_valid_bits;
+        h_flex.push_back(fref);
+        h_vnative_ptrs.push_back(nullptr);
+        h_need_ephemeral_hash.push_back(0u);
+
+        col_out = GaggDeviceCol{};
+        col_out.row_count = table_rows;
+        col_out.byte_count = static_cast<uint64_t>(eff.dict_cardinality);
+        col_out.dtype = TENZZA_DTYPE_VARCHAR;
+        col_out.has_nulls =
+            (eff.has_nulls != 0u || eff.d_valid_bits != nullptr ||
+             eff.d_dict_valid_bits != nullptr || eff.dict_cardinality == 0u ||
+             eff.indexed_allow_null_sentinel != 0u)
+                ? 1u
+                : 0u;
+        col_out.is_flex_varchar = 2u;
         return TENZZA_AGG_OK;
     }
 
@@ -1395,20 +1470,31 @@ int32_t RunDenseDirectSlotPath(const GaggResolvedContext &ctx, const TenzzaAggPl
         return FinalizeEmptyResult(sc.stream(), ctx, variant_tag, result);
     }
 
+    const bool is_tdict_key =
+        (ctx.keys.num_keys == 1u && ctx.keys.cols[0].is_flex_varchar == 2u &&
+         ctx.key_views[0].storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT);
     if (ctx.keys.num_keys != 1u ||
-        (!IsIntegerDType(ctx.keys.cols[0].dtype) && ctx.keys.cols[0].dtype != TENZZA_DTYPE_BOOL)) {
+        (!is_tdict_key && !IsIntegerDType(ctx.keys.cols[0].dtype) &&
+         ctx.keys.cols[0].dtype != TENZZA_DTYPE_BOOL)) {
+        return RunA4GlobalHash(ctx, plan, result, device_id, tracker);
+    }
+    if (is_tdict_key && ctx.keys.cols[0].byte_count > static_cast<uint64_t>(max_domain)) {
         return RunA4GlobalHash(ctx, plan, result, device_id, tracker);
     }
 
     DefaultStreamFence fence;
-    const size_t est_slots = static_cast<size_t>(max_domain) + 1u;
+    const size_t est_slots =
+        is_tdict_key ? (static_cast<size_t>(ctx.keys.cols[0].byte_count) + 1u)
+                     : (static_cast<size_t>(max_domain) + 1u);
     const size_t soa_bytes = EstimateAggSoaBytes(ctx.aggs, est_slots, /*alloc_welford=*/false);
-    const size_t need_dev = soa_bytes + AlignUp(est_slots * sizeof(uint32_t) * 3u) + 4096u;
+    const size_t need_dev = soa_bytes + AlignUp(est_slots * sizeof(uint32_t) * 4u) + 4096u;
     const size_t need_hmeta = AlignUp(est_slots * sizeof(uint64_t) * 2u +
                                       est_slots * sizeof(uint32_t) * 4u + 1024u,
                                       64u);
-    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, need_dev,
-                                                   device_id);
+    const auto lane = (need_dev > tenzza::runtime::arena_pool::kFastSlotMaxResidentBytes)
+                          ? tenzza::runtime::arena_pool::ExecLane::HEAVY
+                          : tenzza::runtime::arena_pool::ExecLane::FAST;
+    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(lane, need_dev, device_id);
     if (!sc || !sc.Ensure(need_dev, need_hmeta, device_id)) {
         return TENZZA_AGG_ERR_DEVICE_ALLOC;
     }
@@ -1425,41 +1511,48 @@ int32_t RunDenseDirectSlotPath(const GaggResolvedContext &ctx, const TenzzaAggPl
     static_assert(sizeof(DomainDev) == 24u, "DomainDev layout");
 
     BumpAlloc ba(sc.d_base(), sc.d_cap());
-    auto *d_dom = ba.Alloc<DomainDev>(1u);
-    if (!d_dom) return TENZZA_AGG_ERR_DEVICE_ALLOC;
-    if (HipFail(hipMemsetAsync(&d_dom->min_ord, 0xFF, sizeof(uint64_t), stream)) ||
-        HipFail(hipMemsetAsync(&d_dom->max_ord, 0x00, sizeof(uint64_t) + sizeof(uint32_t) * 2u,
-                               stream))) {
-        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-    }
-
     const uint32_t grid = std::min<uint32_t>(256u, std::max<uint32_t>(1u, GridBlocksFor(eff_rows)));
-    FindIntKeyDomainKernel<<<grid, kBlockThreads, 0, stream>>>(
-        ctx.keys.cols[0], ctx.aggs.global_filter, ctx.d_active_rows, eff_rows, &d_dom->min_ord,
-        &d_dom->max_ord, &d_dom->has_valid, &d_dom->has_null);
-    if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    uint64_t dom_min_ord = 0ULL;
+    uint32_t domain_size = 0u;
 
-    auto *h_dom = reinterpret_cast<DomainDev *>(sc.h_meta());
-    if (HipFail(hipMemcpyAsync(h_dom, d_dom, sizeof(DomainDev), hipMemcpyDeviceToHost, stream)) ||
-        HipFail(hipStreamSynchronize(stream))) {
-        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-    }
-    const uint64_t dom_min_ord = h_dom->min_ord;
-    const uint64_t dom_max_ord = h_dom->max_ord;
-    const uint32_t dom_has_valid = h_dom->has_valid;
-    const uint32_t dom_has_null = h_dom->has_null;
+    if (is_tdict_key) {
+        domain_size = static_cast<uint32_t>(ctx.keys.cols[0].byte_count);
+    } else {
+        auto *d_dom = ba.Alloc<DomainDev>(1u);
+        if (!d_dom) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+        if (HipFail(hipMemsetAsync(&d_dom->min_ord, 0xFF, sizeof(uint64_t), stream)) ||
+            HipFail(hipMemsetAsync(&d_dom->max_ord, 0x00, sizeof(uint64_t) + sizeof(uint32_t) * 2u,
+                                   stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
 
-    if (dom_has_valid == 0u && dom_has_null == 0u) {
-        return FinalizeEmptyResult(stream, ctx, variant_tag, result);
-    }
-    const uint64_t diff = (dom_has_valid != 0u) ? (dom_max_ord - dom_min_ord) : 0ULL;
-    if (dom_has_valid != 0u && diff >= static_cast<uint64_t>(max_domain)) {
-        sc.Release();
-        return RunA4GlobalHash(ctx, plan, result, device_id, tracker);
-    }
-    const uint64_t span = (dom_has_valid != 0u) ? (diff + 1ULL) : 0ULL;
+        FindIntKeyDomainKernel<<<grid, kBlockThreads, 0, stream>>>(
+            ctx.keys.cols[0], ctx.aggs.global_filter, ctx.d_active_rows, eff_rows, &d_dom->min_ord,
+            &d_dom->max_ord, &d_dom->has_valid, &d_dom->has_null);
+        if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
 
-    const uint32_t domain_size = static_cast<uint32_t>(span);
+        auto *h_dom = reinterpret_cast<DomainDev *>(sc.h_meta());
+        if (HipFail(hipMemcpyAsync(h_dom, d_dom, sizeof(DomainDev), hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        dom_min_ord = h_dom->min_ord;
+        const uint64_t dom_max_ord = h_dom->max_ord;
+        const uint32_t dom_has_valid = h_dom->has_valid;
+        const uint32_t dom_has_null = h_dom->has_null;
+
+        if (dom_has_valid == 0u && dom_has_null == 0u) {
+            return FinalizeEmptyResult(stream, ctx, variant_tag, result);
+        }
+        const uint64_t diff = (dom_has_valid != 0u) ? (dom_max_ord - dom_min_ord) : 0ULL;
+        if (dom_has_valid != 0u && diff >= static_cast<uint64_t>(max_domain)) {
+            sc.Release();
+            return RunA4GlobalHash(ctx, plan, result, device_id, tracker);
+        }
+        const uint64_t span = (dom_has_valid != 0u) ? (diff + 1ULL) : 0ULL;
+        domain_size = static_cast<uint32_t>(span);
+    }
+
     const uint32_t num_slots = domain_size + 1u;
     AggSoaSet soa{};
     if (!AllocAndInitAggSoa(ctx.aggs, num_slots, ba, stream, soa, /*alloc_welford=*/false)) {
@@ -1708,7 +1801,16 @@ int32_t DispatchResolvedVariant(const GaggResolvedContext &ctx, const TenzzaAggP
     int32_t rc = TENZZA_AGG_ERR_UNSUPPORTED;
     switch (variant) {
     case TENZZA_AGG_VARIANT_A0_TREE_RLE:          rc = RunA0Ungrouped(ctx, result_inout, device_id, tracker); break;
-    case TENZZA_AGG_VARIANT_A1_SMEM_DIRECT:       rc = RunDenseDirectSlotPath(ctx, plan, result_inout, device_id, tracker, kA1MaxDomain, TENZZA_AGG_VARIANT_A1_SMEM_DIRECT, true); break;
+    case TENZZA_AGG_VARIANT_A1_SMEM_DIRECT: {
+        const uint32_t a1_max_dom =
+            (ctx.keys.num_keys == 1u && ctx.keys.cols[0].is_flex_varchar == 2u &&
+             ctx.key_views[0].storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT)
+                ? 65536u
+                : kA1MaxDomain;
+        rc = RunDenseDirectSlotPath(ctx, plan, result_inout, device_id, tracker, a1_max_dom,
+                                    TENZZA_AGG_VARIANT_A1_SMEM_DIRECT, true);
+        break;
+    }
     case TENZZA_AGG_VARIANT_A2_SMEM_SPILL:        rc = RunA2SmemSpill(ctx, plan, result_inout, device_id, tracker); break;
     case TENZZA_AGG_VARIANT_A3_COMPRESSED_PREAGG: rc = RunA3CompressedPreAgg(ctx, plan, result_inout, device_id, tracker); break;
     case TENZZA_AGG_VARIANT_A4_GLOBAL_HASH: {

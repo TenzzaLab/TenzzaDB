@@ -241,7 +241,7 @@ __host__ __device__ inline uint64_t EncodeInlineKeyFieldRaw(const GaggDeviceCol 
     if (col.is_flex_varchar == 2u) {
         valid_out = true;
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-        const uint32_t code = NormFlexDictCode(col.d_flex->flex, row);
+        const uint32_t code = NormGaggDictCode(*col.d_flex, row);
         return static_cast<uint64_t>(code);
 #else
         (void)row;
@@ -445,7 +445,7 @@ inline __host__ __device__ __noinline__ uint64_t HashKeyTuple(const GaggKeySet &
             const auto &fref = *col.d_flex;
             const auto &fc = fref.flex;
             if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
-                const uint32_t code = NormFlexDictCode(fc, row);
+                const uint32_t code = NormGaggDictCode(fref, row);
                 if (code == 0xFFFFFFFFu) {
                     h = CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
                 } else {
@@ -492,7 +492,7 @@ inline __host__ __device__ __noinline__ uint64_t HashKeyTuple(const GaggKeySet &
             } else {
                 const uint64_t *sym = nullptr;
                 const uint8_t *slen = nullptr;
-                const auto sp = tenzza::storage::internal::ReadFlexStrRowDev(fc, row, sym, slen);
+                const auto sp = ReadGaggFlexStrRowDev(fref, row, sym, slen);
                 if (sp.is_null != 0u) {
                     h = CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
                 } else {
@@ -544,10 +544,11 @@ inline __host__ __device__ __noinline__ int CompareKeyTuples(const GaggKeySet &k
         const GaggDeviceCol &col = keys.cols[k];
         if (col.is_flex_varchar != 0u) {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-            const auto &fc = col.d_flex->flex;
+            const auto &fref = *col.d_flex;
+            const auto &fc = fref.flex;
             if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
-                const uint32_t ca = NormFlexDictCode(fc, row_a);
-                const uint32_t cb = NormFlexDictCode(fc, row_b);
+                const uint32_t ca = NormGaggDictCode(fref, row_a);
+                const uint32_t cb = NormGaggDictCode(fref, row_b);
                 if (ca == cb) continue;
                 if (ca == 0xFFFFFFFFu) return -1;
                 if (cb == 0xFFFFFFFFu) return 1;
@@ -594,8 +595,8 @@ inline __host__ __device__ __noinline__ int CompareKeyTuples(const GaggKeySet &k
             const uint8_t *slen_a = nullptr;
             const uint64_t *sym_b = nullptr;
             const uint8_t *slen_b = nullptr;
-            const auto sp_a = tenzza::storage::internal::ReadFlexStrRowDev(fc, row_a, sym_a, slen_a);
-            const auto sp_b = tenzza::storage::internal::ReadFlexStrRowDev(fc, row_b, sym_b, slen_b);
+            const auto sp_a = ReadGaggFlexStrRowDev(fref, row_a, sym_a, slen_a);
+            const auto sp_b = ReadGaggFlexStrRowDev(fref, row_b, sym_b, slen_b);
             if (sp_a.is_null != sp_b.is_null) return (sp_a.is_null != 0u) ? -1 : 1;
             if (sp_a.is_null != 0u) continue;
             const int cmp = tenzza::tl::FsstCompareRow(sp_a, sym_a, slen_a, sp_b, sym_b, slen_b);
@@ -768,7 +769,7 @@ __device__ inline uint64_t FastHashKeyWithCursor(const GaggKeySet &keys, uint64_
             if (col.is_flex_varchar != 0u) {
                 const auto &fref = *col.d_flex;
                 if (fref.flex.kind == 2) {
-                    const uint32_t code = NormFlexDictCode(fref.flex, row);
+                    const uint32_t code = NormGaggDictCode(fref, row);
                     const uint64_t term =
                         (code == 0xFFFFFFFFu)
                             ? (0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k))
@@ -841,7 +842,7 @@ __device__ inline bool FastKeyTuplesEqualWithCursor(const GaggKeySet &keys, uint
         } else {
             const auto &fref = *col.d_flex;
             if (fref.flex.kind == 2 && fref.flex.d_dict_codes != nullptr) {
-                if (NormFlexDictCode(fref.flex, row_a) != NormFlexDictCode(fref.flex, row_b)) {
+                if (NormGaggDictCode(fref, row_a) != NormGaggDictCode(fref, row_b)) {
                     return false;
                 }
             } else {
@@ -857,8 +858,7 @@ __device__ inline bool GetVarcharRowLenAndValid(const GaggDeviceCol &col, uint64
     if (col.is_flex_varchar != 0u) {
         const uint64_t *sym = nullptr;
         const uint8_t *slen = nullptr;
-        const auto sp =
-            tenzza::storage::internal::ReadFlexStrRowDev(col.d_flex->flex, row, sym, slen);
+        const auto sp = ReadGaggFlexStrRowDev(*col.d_flex, row, sym, slen);
         if (sp.is_null != 0u) {
             len_out = 0u;
             return false;
@@ -880,8 +880,7 @@ __device__ inline void CopyVarcharRowBytes(const GaggDeviceCol &col, uint64_t ro
     if (col.is_flex_varchar != 0u) {
         const uint64_t *sym = nullptr;
         const uint8_t *slen = nullptr;
-        const auto sp =
-            tenzza::storage::internal::ReadFlexStrRowDev(col.d_flex->flex, row, sym, slen);
+        const auto sp = ReadGaggFlexStrRowDev(*col.d_flex, row, sym, slen);
         (void)tenzza::storage::internal::VNativeRowCopyBytesDev(sp, sym, slen, dst, dst_off);
         return;
     }

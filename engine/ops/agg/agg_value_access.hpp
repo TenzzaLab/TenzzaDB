@@ -52,6 +52,48 @@ __host__ __device__ inline uint32_t NormFlexDictCode(
     return (c == 0xFFFFFFFFu || c <= fc.dict_num_unique) ? c : 0u;
 }
 
+__host__ __device__ inline uint32_t NormGaggDictCode(const GaggFlexVarcharRef &fref, uint64_t row) {
+    if (fref.is_transient_dict != 0u) {
+        if (fref.d_row_valid_bits != nullptr && !RowIsValid(fref.d_row_valid_bits, row)) {
+            return 0xFFFFFFFFu;
+        }
+        if (!RemapFlexStrRow(fref.flex, row)) return 0xFFFFFFFFu;
+        if (fref.flex.d_dict_codes == nullptr) return 0xFFFFFFFFu;
+        const uint32_t c = fref.flex.d_dict_codes[row];
+        if (c == 0xFFFFFFFFu || c >= fref.flex.dict_num_unique) return 0xFFFFFFFFu;
+        if (fref.d_dict_valid_bits != nullptr && !RowIsValid(fref.d_dict_valid_bits, c)) {
+            return 0xFFFFFFFFu;
+        }
+        return c;
+    }
+    return NormFlexDictCode(fref.flex, row);
+}
+
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__device__ inline tenzza::tl::VarcharNativeRowSpan ReadGaggFlexStrRowDev(
+    const GaggFlexVarcharRef &fref, uint64_t row, const uint64_t *&sym_out,
+    const uint8_t *&slen_out) {
+    if (fref.is_transient_dict != 0u) {
+        sym_out = nullptr;
+        slen_out = nullptr;
+        tenzza::tl::VarcharNativeRowSpan out{};
+        const uint32_t c = NormGaggDictCode(fref, row);
+        if (c == 0xFFFFFFFFu) {
+            out.is_null = 1u;
+            return out;
+        }
+        const uint32_t off = fref.flex.d_dict_off ? fref.flex.d_dict_off[c] : 0u;
+        const uint32_t len = fref.flex.d_dict_len
+                                 ? fref.flex.d_dict_len[c]
+                                 : (fref.flex.d_dict_off ? (fref.flex.d_dict_off[c + 1u] - off) : 0u);
+        out.len = len;
+        out.ptr = (len > 0u && fref.flex.d_dict_bytes) ? (fref.flex.d_dict_bytes + off) : nullptr;
+        return out;
+    }
+    return tenzza::storage::internal::ReadFlexStrRowDev(fref.flex, row, sym_out, slen_out);
+}
+#endif
+
 __device__ inline bool TryReadVNativeLocalDictFromSeg(
     const tenzza::storage::internal::VNativeColView &vn, uint32_t seg_idx, uint32_t row_in_seg,
     uint32_t &code_out, bool &is_null_out) {
@@ -91,11 +133,12 @@ __device__ inline tenzza::tl::VarcharNativeRowSpan ReadVNativeLocalDictSpanByCod
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 static __device__ __noinline__ bool ColRowValidFlexDev(const GaggDeviceCol &col, uint64_t row) {
-    const auto &fc = col.d_flex->flex;
-    if (!RemapFlexStrRow(fc, row)) return false;
+    const auto &fref = *col.d_flex;
+    const auto &fc = fref.flex;
     if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
-        return fc.d_dict_codes[row] != 0xFFFFFFFFu;
+        return NormGaggDictCode(fref, row) != 0xFFFFFFFFu;
     }
+    if (!RemapFlexStrRow(fc, row)) return false;
     if (fc.kind == 1) {
         uint32_t r_in_seg = 0u;
         const uint32_t seg_idx = tenzza::storage::internal::FindVNativeSegDev(fc.vn, row, r_in_seg);
@@ -113,7 +156,7 @@ static __device__ __noinline__ bool ColRowValidFlexDev(const GaggDeviceCol &col,
     }
     const uint64_t *sym = nullptr;
     const uint8_t *slen = nullptr;
-    const auto sp = tenzza::storage::internal::ReadFlexStrRowDev(fc, row, sym, slen);
+    const auto sp = ReadGaggFlexStrRowDev(fref, row, sym, slen);
     return sp.is_null == 0u;
 }
 #endif
@@ -308,8 +351,10 @@ __device__ inline void VNativeSpanBe128PrefixDev(const tenzza::tl::VarcharNative
 static __device__ __noinline__ bool ReadVarcharBe64PrefixFlexDev(const GaggDeviceCol &col,
                                                                  uint64_t row,
                                                                  uint64_t &pref_out) {
-    const auto &fc = col.d_flex->flex;
-    if (fc.kind == 2 && fc.d_dict_codes != nullptr && fc.d_row_ids == nullptr) {
+    const auto &fref = *col.d_flex;
+    const auto &fc = fref.flex;
+    if (fc.kind == 2 && fc.d_dict_codes != nullptr && fc.d_row_ids == nullptr &&
+        fref.is_transient_dict == 0u) {
         const uint32_t code = fc.d_dict_codes[row];
         if (code == 0xFFFFFFFFu) {
             pref_out = 0ULL;
@@ -326,7 +371,7 @@ static __device__ __noinline__ bool ReadVarcharBe64PrefixFlexDev(const GaggDevic
     }
     const uint64_t *sym = nullptr;
     const uint8_t *slen = nullptr;
-    const auto sp = tenzza::storage::internal::ReadFlexStrRowDev(fc, row, sym, slen);
+    const auto sp = ReadGaggFlexStrRowDev(fref, row, sym, slen);
     if (sp.is_null != 0u) {
         pref_out = 0ULL;
         return false;
@@ -338,8 +383,10 @@ static __device__ __noinline__ bool ReadVarcharBe64PrefixFlexDev(const GaggDevic
 static __device__ __noinline__ bool ReadVarcharBe128PrefixFlexDev(const GaggDeviceCol &col,
                                                                   uint64_t row, uint64_t &p0_out,
                                                                   uint64_t &p1_out) {
-    const auto &fc = col.d_flex->flex;
-    if (fc.kind == 2 && fc.d_dict_codes != nullptr && fc.d_row_ids == nullptr) {
+    const auto &fref = *col.d_flex;
+    const auto &fc = fref.flex;
+    if (fc.kind == 2 && fc.d_dict_codes != nullptr && fc.d_row_ids == nullptr &&
+        fref.is_transient_dict == 0u) {
         const uint32_t code = fc.d_dict_codes[row];
         if (code == 0xFFFFFFFFu) {
             p0_out = 0ULL;
@@ -358,7 +405,7 @@ static __device__ __noinline__ bool ReadVarcharBe128PrefixFlexDev(const GaggDevi
     }
     const uint64_t *sym = nullptr;
     const uint8_t *slen = nullptr;
-    const auto sp = tenzza::storage::internal::ReadFlexStrRowDev(fc, row, sym, slen);
+    const auto sp = ReadGaggFlexStrRowDev(fref, row, sym, slen);
     if (sp.is_null != 0u) {
         p0_out = 0ULL;
         p1_out = 0ULL;
@@ -590,7 +637,7 @@ inline __host__ __device__ __noinline__ uint64_t HashVarcharRow(const GaggDevice
         const auto &fref = *col.d_flex;
         const auto &fc = fref.flex;
         if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
-            return SplitMix64(static_cast<uint64_t>(NormFlexDictCode(fc, row)));
+            return SplitMix64(static_cast<uint64_t>(NormGaggDictCode(fref, row)));
         }
         if (fc.kind == 1 && fc.d_row_ids == nullptr) {
             uint32_t r_in_seg = 0u;
@@ -615,7 +662,7 @@ inline __host__ __device__ __noinline__ uint64_t HashVarcharRow(const GaggDevice
         }
         const uint64_t *sym = nullptr;
         const uint8_t *slen = nullptr;
-        const auto sp = tenzza::storage::internal::ReadFlexStrRowDev(fc, row, sym, slen);
+        const auto sp = ReadGaggFlexStrRowDev(fref, row, sym, slen);
         return FastVNativeRowHash64Dev(sp, sym, slen);
 #else
         return 0ULL;
@@ -633,9 +680,10 @@ inline __host__ __device__ __noinline__ int CompareVarcharRows(const GaggDeviceC
                                                   uint64_t row_b) {
     if (col.is_flex_varchar != 0u) {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-        const auto &fc = col.d_flex->flex;
+        const auto &fref = *col.d_flex;
+        const auto &fc = fref.flex;
         if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
-            if (NormFlexDictCode(fc, row_a) == NormFlexDictCode(fc, row_b)) return 0;
+            if (NormGaggDictCode(fref, row_a) == NormGaggDictCode(fref, row_b)) return 0;
         }
         if (fc.kind == 1 && fc.d_row_ids == nullptr) {
             uint32_t ra = 0u;
@@ -672,8 +720,8 @@ inline __host__ __device__ __noinline__ int CompareVarcharRows(const GaggDeviceC
         const uint8_t *slen_a = nullptr;
         const uint64_t *sym_b = nullptr;
         const uint8_t *slen_b = nullptr;
-        const auto sp_a = tenzza::storage::internal::ReadFlexStrRowDev(fc, row_a, sym_a, slen_a);
-        const auto sp_b = tenzza::storage::internal::ReadFlexStrRowDev(fc, row_b, sym_b, slen_b);
+        const auto sp_a = ReadGaggFlexStrRowDev(fref, row_a, sym_a, slen_a);
+        const auto sp_b = ReadGaggFlexStrRowDev(fref, row_b, sym_b, slen_b);
         return tenzza::tl::FsstCompareRow(sp_a, sym_a, slen_a, sp_b, sym_b, slen_b);
 #else
         return 0;
@@ -706,7 +754,7 @@ inline __host__ __device__ __noinline__ bool VarcharRowsEqual(const GaggDeviceCo
         const auto &fref = *col.d_flex;
         const auto &fc = fref.flex;
         if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
-            return NormFlexDictCode(fc, row_a) == NormFlexDictCode(fc, row_b);
+            return NormGaggDictCode(fref, row_a) == NormGaggDictCode(fref, row_b);
         }
         if (fc.kind == 1 && fc.d_row_ids == nullptr) {
             uint32_t ra = 0u;
@@ -757,8 +805,8 @@ inline __host__ __device__ __noinline__ bool VarcharRowsEqual(const GaggDeviceCo
         const uint8_t *slen_a = nullptr;
         const uint64_t *sym_b = nullptr;
         const uint8_t *slen_b = nullptr;
-        const auto sp_a = tenzza::storage::internal::ReadFlexStrRowDev(fc, row_a, sym_a, slen_a);
-        const auto sp_b = tenzza::storage::internal::ReadFlexStrRowDev(fc, row_b, sym_b, slen_b);
+        const auto sp_a = ReadGaggFlexStrRowDev(fref, row_a, sym_a, slen_a);
+        const auto sp_b = ReadGaggFlexStrRowDev(fref, row_b, sym_b, slen_b);
         return tenzza::storage::internal::VNativeSpansEqualDev(sp_a, sym_a, slen_a, sp_b, sym_b,
                                                              slen_b);
 #else
@@ -787,7 +835,7 @@ inline __host__ __device__ __noinline__ uint64_t EncodeVarcharBase257Key(const G
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
         const uint64_t *sym = nullptr;
         const uint8_t *slen = nullptr;
-        const auto sp = tenzza::storage::internal::ReadFlexStrRowDev(col.d_flex->flex, row, sym, slen);
+        const auto sp = ReadGaggFlexStrRowDev(*col.d_flex, row, sym, slen);
         if (sp.is_null != 0u) {
             if (len_out) *len_out = 0u;
             return 0ULL;
@@ -966,7 +1014,8 @@ static __device__ __noinline__ int64_t LoadVarcharTransformedLenFlexSlowScalarDe
     const GaggFlexVarcharRef *d_flex, uint64_t row, uint8_t val_transform) {
     if (d_flex == nullptr) return -1LL;
     const auto &fc = d_flex->flex;
-    if (fc.kind == 2 && fc.d_dict_codes != nullptr && fc.d_row_ids == nullptr) {
+    if (fc.kind == 2 && fc.d_dict_codes != nullptr && fc.d_row_ids == nullptr &&
+        d_flex->is_transient_dict == 0u) {
         const uint32_t code = fc.d_dict_codes[row];
         if (code == 0xFFFFFFFFu) return -1LL;
         if (code == 0u || code > fc.dict_num_unique) return 0LL;
@@ -979,7 +1028,7 @@ static __device__ __noinline__ int64_t LoadVarcharTransformedLenFlexSlowScalarDe
     }
     const uint64_t *sym = nullptr;
     const uint8_t *slen = nullptr;
-    const auto sp = tenzza::storage::internal::ReadFlexStrRowDev(fc, row, sym, slen);
+    const auto sp = ReadGaggFlexStrRowDev(*d_flex, row, sym, slen);
     if (sp.is_null != 0u) return -1LL;
     if (val_transform == TENZZA_AGG_VAL_VARCHAR_OCTET_LEN) {
         return static_cast<int64_t>(tenzza::storage::internal::VNativeRowDecodedLenDev(sp, slen));

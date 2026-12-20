@@ -4,6 +4,7 @@
 // Strict -std=c++11.
 
 #include "abi/column_bridge.hpp"
+#include "abi/nested_column_bridge.hpp"
 
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/scalar_value.hpp"
@@ -253,15 +254,6 @@ void UploadSingleVarcharChunk(Vector &vec, uint64_t count, uint64_t row_offset,
                               std::vector<uint32_t> &host_lengths,
                               std::vector<uint8_t> &host_chars,
                               std::vector<uint64_t> &host_valid, bool &has_nulls) {
-    // A binary comparison key is reversible for the admitted nested types.
-    // Outer SQL validity stays separate from all child null markers.
-    if (vec.GetType().IsNested()) {
-        Vector keys(LogicalType::BLOB, count);
-        CreateSortKeyHelpers::CreateSortKeyWithValidity(vec, keys, NestedKeyOrder(), count);
-        UploadSingleVarcharChunk(keys, count, row_offset, host_offsets, host_lengths,
-                                 host_chars, host_valid, has_nulls);
-        return;
-    }
     UnifiedVectorFormat vdata;
     vec.ToUnifiedFormat(static_cast<idx_t>(count), vdata);
     const string_t *src = UnifiedVectorFormat::GetData<string_t>(vdata);
@@ -442,37 +434,7 @@ void DeviceBuffer::Memset(int32_t byte_value, uint64_t set_bytes) const {
 // DeviceColumn & DeviceTable
 // ============================================================================
 
-DeviceColumn::DeviceColumn()
-    : logical_type(LogicalType::INVALID),
-      dtype(TENZZA_DTYPE_I64),
-      row_count(0),
-      byte_count(0),
-      has_nulls(false),
-      device_id(0),
-      storage_kind(TENZZA_STORAGE_FLAT),
-      ref_table_hash(0),
-      ref_table_rows(0),
-      ref_col_idx(0),
-      indexed_allow_null_sentinel(false) {}
-
-DeviceColumn::DeviceColumn(DeviceColumn &&other) noexcept
-    : logical_type(std::move(other.logical_type)),
-      dtype(other.dtype),
-      row_count(other.row_count),
-      byte_count(other.byte_count),
-      has_nulls(other.has_nulls),
-      device_id(other.device_id),
-      storage_kind(other.storage_kind),
-      ref_table_hash(other.ref_table_hash),
-      ref_table_rows(other.ref_table_rows),
-      ref_col_idx(other.ref_col_idx),
-      host_source(std::move(other.host_source)),
-      data(std::move(other.data)),
-      offsets(std::move(other.offsets)),
-      lengths(std::move(other.lengths)),
-      valid_bits(std::move(other.valid_bits)),
-      indexed_row_ids(std::move(other.indexed_row_ids)),
-      indexed_allow_null_sentinel(other.indexed_allow_null_sentinel) {
+static void ResetMovedFromDeviceColumn(DeviceColumn &other) noexcept {
     other.row_count = 0;
     other.byte_count = 0;
     other.has_nulls = false;
@@ -481,6 +443,43 @@ DeviceColumn::DeviceColumn(DeviceColumn &&other) noexcept
     other.ref_table_rows = 0;
     other.ref_col_idx = 0;
     other.indexed_allow_null_sentinel = false;
+    other.borrowed_dict_codes = nullptr;
+    other.borrowed_valid_bits = nullptr;
+    other.dict_cardinality = 0u;
+    other.dict_is_canonical = false;
+    other.dict_is_sorted_lex = false;
+    other.fixed_vec_dim = 0u;
+    other.fixed_vec_elem_dtype = TENZZA_DTYPE_I64;
+    other.nested_schema_hash = 0ULL;
+    other.nested_child_views_cache.clear();
+}
+
+DeviceColumn::DeviceColumn()
+    : logical_type(LogicalType::INVALID), dtype(TENZZA_DTYPE_I64), row_count(0), byte_count(0),
+      has_nulls(false), device_id(0), storage_kind(TENZZA_STORAGE_FLAT), ref_table_hash(0),
+      ref_table_rows(0), ref_col_idx(0), indexed_allow_null_sentinel(false),
+      borrowed_dict_codes(nullptr), borrowed_valid_bits(nullptr), dict_cardinality(0u),
+      dict_is_canonical(false), dict_is_sorted_lex(false), fixed_vec_dim(0u),
+      fixed_vec_elem_dtype(TENZZA_DTYPE_I64), nested_schema_hash(0ULL) {}
+
+DeviceColumn::DeviceColumn(DeviceColumn &&other) noexcept
+    : logical_type(std::move(other.logical_type)), dtype(other.dtype), row_count(other.row_count),
+      byte_count(other.byte_count), has_nulls(other.has_nulls), device_id(other.device_id),
+      storage_kind(other.storage_kind), ref_table_hash(other.ref_table_hash),
+      ref_table_rows(other.ref_table_rows), ref_col_idx(other.ref_col_idx),
+      host_source(std::move(other.host_source)), data(std::move(other.data)),
+      offsets(std::move(other.offsets)), lengths(std::move(other.lengths)),
+      valid_bits(std::move(other.valid_bits)), indexed_row_ids(std::move(other.indexed_row_ids)),
+      indexed_allow_null_sentinel(other.indexed_allow_null_sentinel),
+      dict_codes(std::move(other.dict_codes)), borrowed_dict_codes(other.borrowed_dict_codes),
+      borrowed_valid_bits(other.borrowed_valid_bits),
+      dict_valid_bits(std::move(other.dict_valid_bits)), dict_cardinality(other.dict_cardinality),
+      dict_is_canonical(other.dict_is_canonical), dict_is_sorted_lex(other.dict_is_sorted_lex),
+      nested_children(std::move(other.nested_children)), nested_child_views_cache(),
+      fixed_vec_dim(other.fixed_vec_dim), fixed_vec_elem_dtype(other.fixed_vec_elem_dtype),
+      nested_schema_hash(other.nested_schema_hash),
+      native_nested_owner(std::move(other.native_nested_owner)) {
+    ResetMovedFromDeviceColumn(other);
 }
 
 DeviceColumn &DeviceColumn::operator=(DeviceColumn &&other) noexcept {
@@ -502,22 +501,28 @@ DeviceColumn &DeviceColumn::operator=(DeviceColumn &&other) noexcept {
         valid_bits = std::move(other.valid_bits);
         indexed_row_ids = std::move(other.indexed_row_ids);
         indexed_allow_null_sentinel = other.indexed_allow_null_sentinel;
-        other.row_count = 0;
-        other.byte_count = 0;
-        other.has_nulls = false;
-        other.storage_kind = TENZZA_STORAGE_FLAT;
-        other.ref_table_hash = 0;
-        other.ref_table_rows = 0;
-        other.ref_col_idx = 0;
-        other.indexed_allow_null_sentinel = false;
+        dict_codes = std::move(other.dict_codes);
+        borrowed_dict_codes = other.borrowed_dict_codes;
+        borrowed_valid_bits = other.borrowed_valid_bits;
+        dict_valid_bits = std::move(other.dict_valid_bits);
+        dict_cardinality = other.dict_cardinality;
+        dict_is_canonical = other.dict_is_canonical;
+        dict_is_sorted_lex = other.dict_is_sorted_lex;
+        nested_children = std::move(other.nested_children);
+        nested_child_views_cache.clear();
+        fixed_vec_dim = other.fixed_vec_dim;
+        fixed_vec_elem_dtype = other.fixed_vec_elem_dtype;
+        nested_schema_hash = other.nested_schema_hash;
+        native_nested_owner = std::move(other.native_nested_owner);
+        ResetMovedFromDeviceColumn(other);
     }
     return *this;
 }
 
 TenzzaColumnView DeviceColumn::MakeBaseStoreView() const {
     if (host_source) throw InternalException("Host column must be materialized before GPU dispatch");
-    if (!IsStoreRef()) {
-        throw InternalException("MakeBaseStoreView called on non-StoreRef column");
+    if (!IsGpuColumnStoreRef()) {
+        throw InternalException("MakeBaseStoreView called on non-GpuColumnStoreRef column");
     }
     TenzzaColumnView v;
     std::memset(&v, 0, sizeof(v));
@@ -541,7 +546,7 @@ TenzzaColumnView DeviceColumn::MakeViewAllowIndexed() const {
     v.d_data = data.Data();
     v.d_offs = offsets.As<uint32_t>();
     v.d_lens = lengths.As<uint32_t>();
-    v.d_valid_bits = valid_bits.As<uint64_t>();
+    v.d_valid_bits = const_cast<uint64_t *>(ValidBitsPtr());
     v.row_count = row_count;
     v.byte_count = byte_count;
     v.dtype = static_cast<int32_t>(dtype);
@@ -553,6 +558,25 @@ TenzzaColumnView DeviceColumn::MakeViewAllowIndexed() const {
     if (IsIndexedStoreRef()) {
         v.d_indexed_row_ids = indexed_row_ids.As<int32_t>();
         v.indexed_allow_null_sentinel = indexed_allow_null_sentinel ? 1u : 0u;
+    }
+    if (IsTransientDict()) {
+        v.d_dict_codes = DictCodesPtr();
+        v.dict_cardinality = dict_cardinality;
+        v.dict_is_canonical = dict_is_canonical ? 1u : 0u;
+        v.dict_is_sorted_lex = dict_is_sorted_lex ? 1u : 0u;
+        v.d_dict_valid_bits = dict_valid_bits.As<uint64_t>();
+    } else if (IsNativeNested()) {
+        v.fixed_vec_dim = fixed_vec_dim;
+        v.fixed_vec_elem_dtype = static_cast<int32_t>(fixed_vec_elem_dtype);
+        v.nested_schema_hash = nested_schema_hash;
+        nested_child_views_cache.clear();
+        nested_child_views_cache.reserve(nested_children.size());
+        for (size_t i = 0u; i < nested_children.size(); ++i) {
+            nested_child_views_cache.push_back(nested_children[i].MakeViewAllowIndexed());
+        }
+        v.nested_num_children = static_cast<uint16_t>(nested_child_views_cache.size());
+        v.nested_children =
+            nested_child_views_cache.empty() ? nullptr : nested_child_views_cache.data();
     }
     return v;
 }
@@ -707,6 +731,10 @@ uint64_t BitmaskWordCount(uint64_t row_count) {
 DeviceColumn AllocateDeviceColumn(const LogicalType &logical_type, TenzzaDType dtype,
                                      uint64_t row_count, uint64_t varchar_bytes,
                                      bool alloc_valid_bits, int32_t device_id) {
+    if (IsNativeNestedDType(dtype)) {
+        return AllocateEmptyNativeNestedColumn(logical_type, dtype, row_count, alloc_valid_bits,
+                                               device_id);
+    }
     DeviceColumn col;
     col.logical_type = logical_type;
     col.dtype = dtype;
@@ -809,6 +837,9 @@ void EnsureVarcharLengthsOnGpu(DeviceColumn &col, int32_t device_id) {
 
 DeviceColumn MakeAllNullColumnOnGpu(const LogicalType &logical_type, uint64_t row_count,
                                        int32_t device_id) {
+    if (logical_type.IsNested()) {
+        return MakeAllNullNativeNestedColumnOnGpu(logical_type, row_count, device_id);
+    }
     TenzzaDType dtype = TENZZA_DTYPE_I32;
     if (!TryMapLogicalTypeToBridgeDType(logical_type, dtype)) {
         throw NotImplementedException("Unsupported type for all-NULL GPU column: " +
@@ -843,17 +874,22 @@ DeviceColumn MakeConstantColumnOnGpu(const Value &val, const LogicalType &target
     if (row_count == 0ULL) {
         return AllocateDeviceColumn(target_type, dtype, 0ULL, 0ULL, true, device_id);
     }
+    if (target_type.IsNested()) {
+        const Value converted = val.type() == target_type ? val : val.DefaultCastAs(target_type);
+        Vector single(converted);
+        DeviceColumn one =
+            UploadNativeNestedVectorToDeviceColumn(single, 1ULL, target_type, device_id);
+        if (row_count == 1ULL) {
+            return one;
+        }
+        DeviceBuffer zeros(row_count * sizeof(int32_t), device_id);
+        zeros.Memset(0, row_count * sizeof(int32_t));
+        return GatherNativeNestedColumnOnGpu(one, zeros.As<int32_t>(), row_count, false, device_id);
+    }
 
     if (dtype == TENZZA_DTYPE_VARCHAR) {
         const Value str_val = val.type() == target_type ? val : val.DefaultCastAs(target_type);
-        std::string s;
-        if (target_type.IsNested()) {
-            Vector input(str_val), key(LogicalType::BLOB, 1u);
-            CreateSortKeyHelpers::CreateSortKeyWithValidity(input, key, NestedKeyOrder(), 1u);
-            s = FlatVector::GetData<string_t>(key)[0].GetString();
-        } else {
-            s = StringValue::Get(str_val);
-        }
+        const std::string s = StringValue::Get(str_val);
         DeviceColumn one =
             AllocateDeviceColumn(target_type, TENZZA_DTYPE_VARCHAR, 1ULL, s.size(), true, device_id);
         const uint32_t offs[2] = {0u, static_cast<uint32_t>(s.size())};
@@ -962,6 +998,9 @@ shared_ptr<ColumnDataCollection> TryProjectHostCollectionByMap(
 
 DeviceColumn UploadVectorToDeviceColumn(Vector &src_vec, uint64_t count,
                                         const LogicalType &logical_type, int32_t device_id) {
+    if (logical_type.IsNested()) {
+        return UploadNativeNestedVectorToDeviceColumn(src_vec, count, logical_type, device_id);
+    }
     TenzzaDType dtype = TENZZA_DTYPE_I64;
     if (!TryMapLogicalTypeToBridgeDType(logical_type, dtype)) {
         throw NotImplementedException("Unsupported column type for GPU upload: " +
@@ -1053,7 +1092,12 @@ DeviceTable UploadCollectionToTable(const ColumnDataCollection &src,
     std::vector<std::vector<uint64_t>> valid_bufs(ncols);
     std::vector<uint8_t> has_nulls(ncols, 0u);
 
+    bool has_scalar_cols = false;
     for (size_t c = 0; c < ncols; ++c) {
+        if (IsNativeNestedDType(dtypes[c])) {
+            continue;
+        }
+        has_scalar_cols = true;
         valid_bufs[c].assign(static_cast<size_t>(words), 0ULL);
         if (dtypes[c] == TENZZA_DTYPE_VARCHAR) {
             str_offsets[c].assign(static_cast<size_t>(total_rows + 1ULL), 0u);
@@ -1065,33 +1109,41 @@ DeviceTable UploadCollectionToTable(const ColumnDataCollection &src,
         }
     }
 
-    ColumnDataScanState scan_state;
-    src.InitializeScan(scan_state);
-    DataChunk chunk;
-    src.InitializeScanChunk(chunk);
-    uint64_t row_offset = 0ULL;
-    while (src.Scan(scan_state, chunk)) {
-        const uint64_t cnt = static_cast<uint64_t>(chunk.size());
-        if (cnt == 0ULL) {
-            continue;
-        }
-        for (size_t c = 0; c < ncols; ++c) {
-            bool col_null = (has_nulls[c] != 0u);
-            if (dtypes[c] == TENZZA_DTYPE_VARCHAR) {
-                UploadSingleVarcharChunk(chunk.data[c], cnt, row_offset, str_offsets[c],
-                                         str_lengths[c], str_chars[c], valid_bufs[c], col_null);
-            } else {
-                UploadSingleFixedChunk(chunk.data[c], cnt, row_offset, types[c], dtypes[c],
-                                       fixed_bufs[c], valid_bufs[c], col_null);
+    if (has_scalar_cols) {
+        ColumnDataScanState scan_state;
+        src.InitializeScan(scan_state);
+        DataChunk chunk;
+        src.InitializeScanChunk(chunk);
+        uint64_t row_offset = 0ULL;
+        while (src.Scan(scan_state, chunk)) {
+            const uint64_t cnt = static_cast<uint64_t>(chunk.size());
+            if (cnt == 0ULL) {
+                continue;
             }
-            has_nulls[c] = col_null ? 1u : 0u;
+            for (size_t c = 0; c < ncols; ++c) {
+                if (IsNativeNestedDType(dtypes[c])) {
+                    continue;
+                }
+                bool col_null = (has_nulls[c] != 0u);
+                if (dtypes[c] == TENZZA_DTYPE_VARCHAR) {
+                    UploadSingleVarcharChunk(chunk.data[c], cnt, row_offset, str_offsets[c],
+                                             str_lengths[c], str_chars[c], valid_bufs[c], col_null);
+                } else {
+                    UploadSingleFixedChunk(chunk.data[c], cnt, row_offset, types[c], dtypes[c],
+                                           fixed_bufs[c], valid_bufs[c], col_null);
+                }
+                has_nulls[c] = col_null ? 1u : 0u;
+            }
+            row_offset += cnt;
         }
-        row_offset += cnt;
     }
 
     table.columns.reserve(ncols);
     for (size_t c = 0; c < ncols; ++c) {
-        if (dtypes[c] == TENZZA_DTYPE_VARCHAR) {
+        if (IsNativeNestedDType(dtypes[c])) {
+            table.columns.push_back(
+                UploadNativeNestedColumnFromCollection(src, static_cast<idx_t>(c), types[c], device_id));
+        } else if (dtypes[c] == TENZZA_DTYPE_VARCHAR) {
             str_offsets[c][static_cast<size_t>(total_rows)] =
                 static_cast<uint32_t>(str_chars[c].size());
             DeviceColumn col = AllocateDeviceColumn(types[c], TENZZA_DTYPE_VARCHAR, total_rows,
@@ -1164,14 +1216,21 @@ void ReadColumnSlab(const DeviceColumn &col, uint64_t row_offset, uint64_t count
     out_slab.check_valid = false;
     out_slab.is_sqlnull = (col.logical_type.id() == LogicalTypeId::SQLNULL);
     out_slab.is_varchar = (col.dtype == TENZZA_DTYPE_VARCHAR);
+    out_slab.is_native_nested = false;
+    out_slab.storage_kind = col.storage_kind;
+    out_slab.fixed_vec_dim = 0u;
     out_slab.varchar_base_off = 0u;
+    out_slab.nested_base_off = 0u;
     // Reuse fully overwritten storage across successive slabs. Clearing a
     // fixed-width vector before resize would zero the entire buffer again.
-    if (out_slab.is_varchar || out_slab.is_sqlnull || !count) out_slab.raw_bytes.clear();
-    if (!col.has_nulls || col.valid_bits.Empty() || out_slab.is_sqlnull || !count)
+    if (out_slab.is_varchar || out_slab.is_sqlnull || col.IsNativeNested() || !count)
+        out_slab.raw_bytes.clear();
+    if (!col.has_nulls || col.ValidBitsPtr() == nullptr || out_slab.is_sqlnull || !count)
         out_slab.valid_bits.clear();
     out_slab.varchar_offsets.clear();
     out_slab.varchar_chars.clear();
+    out_slab.nested_offsets.clear();
+    out_slab.nested_children.clear();
     if (count == 0ULL) {
         return;
     }
@@ -1180,9 +1239,26 @@ void ReadColumnSlab(const DeviceColumn &col, uint64_t row_offset, uint64_t count
     }
     // A gathered store reference has temporary ownership. Variable-width
     // transfers first need the returned offsets to determine the data span.
-    if (batch && (col.IsStoreRef() || out_slab.is_varchar)) {
+    if (batch && (col.IsStoreRef() || col.IsNativeNested() || out_slab.is_varchar)) {
         batch->Flush();
         batch = nullptr;
+    }
+    if (col.IsNativeNested()) {
+        DownloadNativeNestedSlabToHost(col, row_offset, count, device_id, out_slab);
+        return;
+    }
+    if (col.IsTransientDict()) {
+        if (row_offset == 0ULL && count == col.row_count) {
+            DeviceColumn flat = MaterializeTransientDictToFlatOnGpu(col, device_id);
+            DownloadColumnSlabToHost(flat, 0ULL, count, device_id, out_slab);
+        } else {
+            DeviceBuffer ids = MakeArangeI32OnGpu(static_cast<int64_t>(row_offset), count, device_id);
+            DeviceColumn sliced =
+                GatherTransientDictColumnOnGpu(col, ids.As<int32_t>(), count, false, device_id);
+            DeviceColumn flat = MaterializeTransientDictToFlatOnGpu(sliced, device_id);
+            DownloadColumnSlabToHost(flat, 0ULL, count, device_id, out_slab);
+        }
+        return;
     }
     if (col.IsIndexedStoreRef()) {
         DeviceColumn flat_slice = GatherOrUnpackStoreRefVarcharOnGpu(
@@ -1288,6 +1364,10 @@ void CopyHostSlabToVector(const HostColumnSlab &slab, uint64_t local_offset, uin
     }
     if (local_offset + count > slab.row_count) {
         throw InternalException("CopyHostSlabToVector out-of-bounds range");
+    }
+    if (slab.is_native_nested) {
+        CopyNativeNestedSlabToVector(slab, local_offset, count, dst_vec);
+        return;
     }
     ValidityMask &dst_valid = FlatVector::Validity(dst_vec);
     if (slab.is_sqlnull) {
@@ -1560,8 +1640,11 @@ DeviceColumn GatherOrUnpackStoreRefVarcharOnGpu(const LogicalType &logical_type,
 } // namespace
 
 DeviceColumn MaterializeStoreRefToFlatOnGpu(const DeviceColumn &src, int32_t device_id) {
-    if (src.IsFlat()) {
+    if (src.IsFlat() || src.IsNativeNested()) {
         return ShareColumn(src);
+    }
+    if (src.IsTransientDict()) {
+        return MaterializeTransientDictToFlatOnGpu(src, device_id);
     }
     if (src.row_count == 0ULL) {
         return AllocateDeviceColumn(src.logical_type, src.dtype, 0ULL, 0ULL, true, device_id);
@@ -1614,9 +1697,18 @@ DeviceColumn GatherColumn(const DeviceColumn &src, const int32_t *d_row_ids,
         throw InternalException("GatherColumn: cannot gather non-empty output from empty source");
     }
 
+    if (src.IsNativeNested()) {
+        return GatherNativeNestedColumnOnGpu(src, d_row_ids, out_rows, allow_null_sentinel,
+                                             device_id);
+    }
+    if (src.IsTransientDict()) {
+        return GatherTransientDictColumnOnGpu(src, d_row_ids, out_rows, allow_null_sentinel,
+                                              device_id);
+    }
+
     const PrimitivesApiTable &api = RequirePrimitivesApi();
 
-    if (src.IsStoreRef() && src.dtype == TENZZA_DTYPE_VARCHAR) {
+    if (src.IsGpuColumnStoreRef() && src.dtype == TENZZA_DTYPE_VARCHAR) {
         if (d_row_ids != nullptr && src.device_id == device_id &&
             api.compose_row_ids != nullptr) {
             DeviceColumn out;
@@ -1820,6 +1912,21 @@ DeviceColumn ShareColumn(const DeviceColumn &src) {
     dst.valid_bits = src.valid_bits.Share();
     dst.indexed_row_ids = src.indexed_row_ids.Share();
     dst.indexed_allow_null_sentinel = src.indexed_allow_null_sentinel;
+    dst.dict_codes = src.dict_codes.Share();
+    dst.borrowed_dict_codes = src.borrowed_dict_codes;
+    dst.borrowed_valid_bits = src.borrowed_valid_bits;
+    dst.dict_valid_bits = src.dict_valid_bits.Share();
+    dst.dict_cardinality = src.dict_cardinality;
+    dst.dict_is_canonical = src.dict_is_canonical;
+    dst.dict_is_sorted_lex = src.dict_is_sorted_lex;
+    dst.fixed_vec_dim = src.fixed_vec_dim;
+    dst.fixed_vec_elem_dtype = src.fixed_vec_elem_dtype;
+    dst.nested_schema_hash = src.nested_schema_hash;
+    dst.native_nested_owner = src.native_nested_owner;
+    dst.nested_children.reserve(src.nested_children.size());
+    for (size_t i = 0u; i < src.nested_children.size(); ++i) {
+        dst.nested_children.push_back(ShareColumn(src.nested_children[i]));
+    }
     return dst;
 }
 
@@ -1874,7 +1981,7 @@ DeviceColumn CloneDeviceColumn(const DeviceColumn &src, int32_t device_id) {
         }
         return dst;
     }
-    if (src.device_id == device_id || src.IsStoreRef()) {
+    if (src.device_id == device_id || src.IsGpuColumnStoreRef()) {
         return ShareColumn(src);
     }
     if (src.row_count == 0ULL) {
@@ -2203,7 +2310,7 @@ bool TryCompressStringColumnOnGpu(const DeviceColumn &src, const LogicalType &ta
         return false;
     }
 
-    if (src.IsIndexedStoreRef()) {
+    if (src.IsIndexedStoreRef() || src.IsTransientDict()) {
         DeviceColumn flat = MaterializeStoreRefToFlatOnGpu(src, device_id);
         return TryCompressStringColumnOnGpu(flat, target_type, target_dtype, device_id, dst_out);
     }

@@ -97,7 +97,8 @@ __global__ void DistinctDictBitsetSetKernel(GaggAggDesc ad, const uint64_t *glob
                                             const uint32_t *d_row_ids_or_null,
                                             const uint32_t *d_row_gids_or_null, uint64_t num_rows,
                                             uint64_t words_per_group, uint32_t *d_bitset) {
-    const auto &fc = ad.val_col.d_flex->flex;
+    const auto &fref = *ad.val_col.d_flex;
+    const auto &fc = fref.flex;
     if (fc.d_dict_codes == nullptr) return;
     const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
     for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < num_rows;
@@ -106,7 +107,7 @@ __global__ void DistinctDictBitsetSetKernel(GaggAggDesc ad, const uint64_t *glob
         if (gid == kInvalidGroupId) continue;
         const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
         if (!RowPassesFilter(global_filter, ad.has_filter ? ad.filter_bits : nullptr, r)) continue;
-        const uint32_t code = NormFlexDictCode(fc, r);
+        const uint32_t code = NormGaggDictCode(fref, r);
         if (code == 0xFFFFFFFFu) continue;
         const uint64_t bit = static_cast<uint64_t>(code);
         const uint64_t word_off = static_cast<uint64_t>(gid) * words_per_group + (bit >> 5u);
@@ -1042,7 +1043,7 @@ __global__ void DistinctDirectLowGHashKernel(GaggAggDesc ad, const uint64_t *glo
             const auto &fref = *col.d_flex;
             const auto &fc = fref.flex;
             if (fc.kind == 2 && fc.d_dict_codes != nullptr) {
-                dict_code_r = NormFlexDictCode(fc, r);
+                dict_code_r = NormGaggDictCode(fref, r);
                 if (dict_code_r == 0xFFFFFFFFu) continue;
                 is_flex_dict = true;
                 val_hash = SplitMix64(static_cast<uint64_t>(dict_code_r));
@@ -1091,7 +1092,7 @@ __global__ void DistinctDirectLowGHashKernel(GaggAggDesc ad, const uint64_t *glo
             } else {
                 const uint64_t *sym_r = nullptr;
                 const uint8_t *slen_r = nullptr;
-                const auto sp_r = tenzza::storage::internal::ReadFlexStrRowDev(fc, r, sym_r, slen_r);
+                const auto sp_r = ReadGaggFlexStrRowDev(fref, r, sym_r, slen_r);
                 if (sp_r.is_null != 0u) continue;
                 val_hash = tenzza::storage::internal::VNativeRowHash64Dev(sp_r, sym_r, slen_r);
             }
@@ -1147,7 +1148,7 @@ __global__ void DistinctDirectLowGHashKernel(GaggAggDesc ad, const uint64_t *glo
                 const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
                 bool eq = false;
                 if (is_flex_dict) {
-                    eq = (NormFlexDictCode(col.d_flex->flex, crow) == dict_code_r);
+                    eq = (NormGaggDictCode(*col.d_flex, crow) == dict_code_r);
                 } else if (col.is_flex_varchar != 0u) {
                     eq = VarcharRowsEqual(col, crow, r);
                 } else {

@@ -18,6 +18,8 @@ struct GpuDeviceProfile {
     uint32_t multiprocessor_count = 32u;
     uint32_t warp_size = 32u;
     uint32_t max_shared_mem_per_block = 48u << 10;
+    uint8_t unified_memory = 0u;
+    uint8_t _pad[3] = {0u, 0u, 0u};
 
     // Target L2-resident partition working set: clamp(55% * L2, 2 MiB, 64 MiB).
     uint64_t L2PartitionTargetBytes() const noexcept {
@@ -28,19 +30,6 @@ struct GpuDeviceProfile {
     // Maximum L2-resident SIP Bloom filter size: clamp(L2 / 2, 1 MiB, 48 MiB).
     uint64_t SipBloomMaxBytes() const noexcept {
         return std::clamp<uint64_t>(l2_cache_bytes / 2ULL, 1ULL << 20, 48ULL << 20);
-    }
-    // Smooth hardware-agnostic MRU flat-unpack cache ceiling across small and large GPUs.
-    uint64_t FixedCompMruCapBytes(uint64_t free_vram_bytes) const noexcept {
-        if (total_vram_bytes == 0ULL) {
-            return (free_vram_bytes > 0ULL)
-                       ? std::min<uint64_t>(512ULL << 20, free_vram_bytes / 2ULL)
-                       : (256ULL << 20);
-        }
-        const uint64_t free_term = std::min<uint64_t>(2ULL << 30, free_vram_bytes / 4ULL);
-        uint64_t cap = std::min<uint64_t>(total_vram_bytes / 20ULL,
-                                          std::max<uint64_t>(384ULL << 20, free_term));
-        if (total_vram_bytes >= (4ULL << 30)) cap = std::max<uint64_t>(256ULL << 20, cap);
-        return std::min<uint64_t>(cap, free_vram_bytes / 3ULL);
     }
     // Minimum safety VRAM reserve kept free for driver and concurrent launches.
     uint64_t ScratchReserveBytes() const noexcept {
@@ -90,6 +79,14 @@ inline bool QueryDeviceProfile(int32_t device_id, GpuDeviceProfile &out) {
     out.warp_size = static_cast<uint32_t>((w == 32 || w == 64) ? w : kDefaultWarp);
     out.max_shared_mem_per_block =
         static_cast<uint32_t>(attr(hipDeviceAttributeMaxSharedMemoryPerBlock, 48 << 10));
+
+    int integrated = 0;
+    if (hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, device_id) == hipSuccess) {
+        out.unified_memory = (integrated != 0) ? 1u : 0u;
+    } else {
+        (void)hipGetLastError();
+        out.unified_memory = 0u;
+    }
 
     if (need_switch && have_cur) {
         (void)hipSetDevice(cur);

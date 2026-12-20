@@ -137,7 +137,10 @@ def _reference_conflict(con: Any, case: dict[str, Any], expected: dict[str, Any]
             return False
         row.update(reference_plan=route, unoptimized_hash=digest(third, case["ordered"]))
         return True
-    return case["family"] == "type_matrix" and (case["name"].startswith(("blob_", "uuid_")) or case["name"] == "list_composite")
+    return case["family"] == "type_matrix" and (
+        case["name"].startswith(("blob_", "uuid_"))
+        or case["name"] in ("list_composite", "list_f64_composite")
+    )
 
 
 def prepare(db: Path, cases, truth: Path, log: Path, *, numeric_checker=None) -> int:

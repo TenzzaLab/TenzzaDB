@@ -86,11 +86,61 @@ def _types() -> list[_Type]:
             "-1 microsecond", "-1 day", "1 day 2 hours", "32 days", "999 hours"),
             "extract(day FROM v)"),
         _Type("list", "INTEGER[]", ("[]", "[1]", "[1,NULL]", "[NULL]", "[0,-1]", "[1,0]"), "v[1]"),
+        _Type(
+            "list_f64",
+            "DOUBLE[]",
+            (
+                "[]",
+                "[0.0::DOUBLE,-1.5::DOUBLE]",
+                "['-0.0'::DOUBLE,0.0::DOUBLE]",
+                "[1.25::DOUBLE,NULL]",
+                "[NULL::DOUBLE]",
+                "['-inf'::DOUBLE,'inf'::DOUBLE,'nan'::DOUBLE]",
+            ),
+            "v[1]",
+        ),
         _Type("array", "INTEGER[2]", ("[1,0]", "[1,1]", "[1,NULL]", "[NULL,NULL]", "[0,-1]"), "v[2]"),
+        _Type(
+            "array_f32",
+            "FLOAT[4]",
+            (
+                "[0.0::FLOAT,1.25::FLOAT,-2.5::FLOAT,3.0::FLOAT]",
+                "['-0.0'::FLOAT,0.0::FLOAT,'nan'::FLOAT,1.5::FLOAT]",
+                "['-inf'::FLOAT,-1.0::FLOAT,1.0::FLOAT,'inf'::FLOAT]",
+                "[0.5::FLOAT,NULL,-1.0::FLOAT,2.0::FLOAT]",
+                "[NULL,NULL,NULL,NULL]",
+            ),
+            "v[2]",
+        ),
         _Type("struct", "STRUCT(a INTEGER,b VARCHAR)",
             ("{'a':1,'b':''}", "{'a':1,'b':NULL}", "{'a':NULL,'b':'é'}", "{'a':0,'b':'x'}"), "v.a"),
+        _Type(
+            "struct_f",
+            "STRUCT(f FLOAT,d DOUBLE)",
+            (
+                "{'f':0.0::FLOAT,'d':0.0::DOUBLE}",
+                "{'f':'-0.0'::FLOAT,'d':'-0.0'::DOUBLE}",
+                "{'f':'nan'::FLOAT,'d':'inf'::DOUBLE}",
+                "{'f':NULL::FLOAT,'d':'-inf'::DOUBLE}",
+                "{'f':1.5::FLOAT,'d':-2.25::DOUBLE}",
+            ),
+            "v.d",
+        ),
         _Type("map", "MAP(VARCHAR,INTEGER)", ("map()", "map(['key'],[1])", "map(['key'],[NULL])",
             "map(['a','b'],[-1,0])"), "map_extract_value(v,'key')"),
+        _Type(
+            "map_f64",
+            "MAP(VARCHAR,DOUBLE)",
+            (
+                "map()",
+                "map(['key'],['-0.0'::DOUBLE])",
+                "map(['key'],[0.0::DOUBLE])",
+                "map(['key'],[NULL::DOUBLE])",
+                "map(['a','b'],['nan'::DOUBLE,'inf'::DOUBLE])",
+                "map(['a','b'],['-inf'::DOUBLE,-1.25::DOUBLE])",
+            ),
+            "map_extract_value(v,'key')",
+        ),
     ])
     return out
 
@@ -102,7 +152,11 @@ def build_types(con, seed: int, rows: int) -> None:
     fields = []
     for t in _types():
         # DuckDB 1.3 cannot execute CASE with a fixed-size ARRAY result.
-        wire = "INTEGER[]" if t.key == "array" else t.sql
+        wire = (
+            "INTEGER[]"
+            if t.key == "array"
+            else ("FLOAT[]" if t.key == "array_f32" else t.sql)
+        )
         arms = " ".join(f"WHEN {i} THEN CAST({t.values[(i-1) % len(t.values)]} AS {wire})"
                         for i in range(1, 11))
         fields.append(f"CAST(CASE slot {arms} ELSE CAST(NULL AS {wire}) END AS {t.sql}) AS v_{t.key}")
@@ -148,6 +202,11 @@ def _pair(t: _Type, name: str, source: str, bound: int, *, left: bool = False,
         # DuckDB 1.3.0 multi-column IS NOT DISTINCT FROM hash-join drops [NULL]
         # rows on INTEGER[]; CAST(... AS VARCHAR) is injective for INTEGER[] equality.
         ref = f"{prefix}CAST(a.v AS VARCHAR) {cmp} CAST(b.v AS VARCHAR){suffix}"
+    elif t.key == "list_f64" and composite and null_equal:
+        # DuckDB 1.3.0 multi-column IS NOT DISTINCT FROM hash-join drops [NULL::DOUBLE]
+        # rows; disabling hash-join via an always-false disjunct (rid >= 0) preserves
+        # exact IEEE-754 (-0.0 == +0.0, NaN == NaN) and [NULL] SQL equality.
+        ref = f"{prefix}(a.v {cmp} b.v{suffix}) OR a.rid < 0"
     else:
         ref = f"{prefix}{_comparison(t,'a.v')} {cmp} {_comparison(t,'b.v')}{suffix}"
     return Case(name, sql, reference=ref if ref != sql else None)
@@ -174,7 +233,7 @@ def _primary(t: _Type, *, rename: bool = False, cut: int = 3, bound: int = 19,
 
     # SQL ARRAY values cannot be CASE results in DuckDB 1.3.0. Exercise its
     # indexed projection with the same predicate instead of generating errors.
-    payload = "v[2]" if t.key == "array" else "v"
+    payload = "v[2]" if t.key in ("array", "array_f32") else "v"
     text = "v" if t.key == "str" else "CAST(v AS VARCHAR)"
     direction = "DESC NULLS LAST" if descending else "ASC NULLS FIRST"
     order_key = _comparison(t, "v")
@@ -204,7 +263,7 @@ def _extra(t: _Type) -> list[Case]:
     k = t.key
     cmp = _comparison(t, "v")
     first = f"CAST({t.values[0]} AS {t.sql})"
-    coalesce = "coalesce(v[1],-1)" if k == "array" else f"coalesce(v,{first})"
+    coalesce = "coalesce(v[1],-1)" if k in ("array", "array_f32") else f"coalesce(v,{first})"
     cases = [
         Case(f"{k}_project", f"SELECT rid,v FROM {src}"),
         Case(f"{k}_equal", f"SELECT rid FROM {src} WHERE v={first}"),
@@ -248,7 +307,7 @@ def _extra(t: _Type) -> list[Case]:
                           strict=False))
     if k == "blob":
         cases.append(Case("blob_octets", f"SELECT rid,octet_length(v) FROM {src}"))
-    if k in ("list", "map", "struct", "array"):
+    if k in ("list", "list_f64", "map", "map_f64", "struct", "struct_f", "array", "array_f32"):
         cases.append(Case(f"{k}_is_null", f"SELECT rid,v IS NULL AS missing FROM {src}"))
     if k == "ts_ns":
         # fetchall() converts timestamps to microsecond datetime objects.
@@ -257,7 +316,7 @@ def _extra(t: _Type) -> list[Case]:
 
 
 def fixed() -> list[Case]:
-    """Compact deterministic panel touching all 33 type variants and 10 classes."""
+    """Compact deterministic panel touching all 37 type variants and 10 classes."""
     focus = {"blob": 7, "uuid": 5, "timetz": 6, "u128": 3, "dec38": 4, "array": 1, "str": 2}
     cases = []
     for index, t in enumerate(_types()):

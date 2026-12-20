@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pure host arithmetic shared by the device pool and workspace consumers.
+// Pure host arithmetic shared by the unified MemoryArbitrator and workspace consumers.
 #pragma once
 
 #include <algorithm>
@@ -22,48 +22,100 @@ constexpr int DistinctBlockHint(int threads, int preferred) {
 #endif
 }
 
-struct Limits {
-    uint64_t cache;
-    uint64_t block;
-    uint64_t reserve;
+struct DynamicPoolLimits {
+    uint64_t max_cache_bytes = 0ULL;      // dynamic ceiling on cached query pool slabs
+    uint64_t warm_floor_bytes = 0ULL;     // minimum warm slabs kept for zero-malloc hot replay
+    uint64_t max_block_bytes = 0ULL;      // max single allocation served from slab pool
+    uint64_t reserve_bytes = 0ULL;        // physical free-VRAM reserve before Tier 2 eviction
+    uint64_t soft_vram_ceiling = 0ULL;    // proactive Tier 1 trim target (tracked VRAM)
+    uint64_t phys_vram_ceiling = 0ULL;    // proactive Tier 1 trim target (driver-reported used VRAM)
+    uint64_t cold_upload_headroom = 0ULL; // free-VRAM floor triggering Tier 1 drain on cold upload
 };
 
-// Scale pool cache, max pooled block, and headroom margin smoothly with physical VRAM.
-inline Limits DeviceLimits(uint64_t physical, uint64_t cache_override, uint64_t live_limit) {
-    constexpr uint64_t ceiling = 16384ULL * MiB;
-    const uint64_t default_cache =
-        physical
-            ? std::min<uint64_t>(
-                  ceiling,
-                  std::max<uint64_t>(std::min<uint64_t>(512ULL * MiB, physical / 2u),
-                                     physical / 6u))
-            : (2048ULL * MiB);
-    uint64_t cache = cache_override ? cache_override : default_cache;
-    if (live_limit) cache = std::min(cache, live_limit / 4u);
-    const uint64_t block_cap =
-        physical ? std::max<uint64_t>(512ULL * MiB, physical / 8u) : (1024ULL * MiB);
-    const uint64_t block = std::min<uint64_t>(cache, block_cap);
-    const uint64_t margin =
-        physical
-            ? std::min<uint64_t>(
-                  physical / 4u,
-                  std::min<uint64_t>(512ULL * MiB, std::max<uint64_t>(128ULL * MiB, physical / 48u)))
-            : (256ULL * MiB);
-    return {cache, block, margin};
-}
+// Headroom-driven dynamic sizing across arbitrary VRAM capacities and explicit budgets.
+// Keeps idle query slabs tightly bounded as resident store grows, preventing peak VRAM overshoot
+// while preserving warm slabs for zero-malloc steady-state hot replays.
+inline DynamicPoolLimits ComputeDynamicPoolLimits(uint64_t total_vram,
+                                                  uint64_t explicit_budget,
+                                                  uint64_t store_live_bytes,
+                                                  uint64_t scratch_live_bytes,
+                                                  uint64_t cache_override,
+                                                  uint64_t vram_limit_bytes) {
+    DynamicPoolLimits lim{};
+    const uint64_t phys = total_vram;
 
-// Target free-VRAM floor before retaining large idle scratch slabs; scales smoothly with VRAM
-// so cold resident column loads and warm scratch reuse coexist without hitting OS headroom limits.
-inline uint64_t SoftHeadroomBytes(uint64_t physical, uint64_t reserve) {
-    if (!physical) return reserve;
-    return std::min<uint64_t>(3584ULL * MiB, std::max<uint64_t>(reserve, physical / 7u));
-}
+    const uint64_t auto_soft_ceiling =
+        phys ? ((phys / 100ULL) * 77ULL + ((phys % 100ULL) * 77ULL) / 100ULL) : (8192ULL * MiB);
+    const uint64_t auto_phys_ceiling =
+        phys ? ((phys / 100ULL) * 79ULL + ((phys % 100ULL) * 79ULL) / 100ULL) : (8192ULL * MiB);
 
-// Soft free-VRAM floor below which warm DevicePool slabs yield headroom on new slab misses or
-// cold store uploads; stays below SoftHeadroomBytes so idle non-Tenzza caches drain first.
-inline uint64_t PoolSoftHeadroomBytes(uint64_t physical, uint64_t reserve) {
-    if (!physical) return reserve;
-    return std::min<uint64_t>(2048ULL * MiB, std::max<uint64_t>(reserve, physical / 12u));
+    uint64_t soft_ceiling = auto_soft_ceiling;
+    uint64_t phys_ceiling = auto_phys_ceiling;
+    if (explicit_budget > 0ULL) {
+        soft_ceiling = std::min<uint64_t>(soft_ceiling, explicit_budget);
+        phys_ceiling = std::min<uint64_t>(phys_ceiling, explicit_budget);
+    }
+    if (vram_limit_bytes > 0ULL) {
+        soft_ceiling = std::min<uint64_t>(soft_ceiling, vram_limit_bytes);
+        phys_ceiling = std::min<uint64_t>(phys_ceiling, vram_limit_bytes);
+    }
+    lim.soft_vram_ceiling = soft_ceiling;
+    lim.phys_vram_ceiling = phys_ceiling;
+
+    lim.reserve_bytes =
+        phys ? std::min<uint64_t>(phys / 4ULL,
+                                  std::clamp<uint64_t>(phys / 48ULL, 128ULL * MiB, 512ULL * MiB))
+             : (256ULL * MiB);
+
+    lim.cold_upload_headroom =
+        phys ? std::min<uint64_t>(2048ULL * MiB,
+                                  std::max<uint64_t>(lim.reserve_bytes * 2ULL, phys / 12ULL))
+             : (512ULL * MiB);
+
+    uint64_t warm_floor =
+        phys ? std::clamp<uint64_t>(phys / 32ULL, 128ULL * MiB, 768ULL * MiB) : (256ULL * MiB);
+    if (explicit_budget > 0ULL) {
+        warm_floor = std::min<uint64_t>(warm_floor, explicit_budget / 4ULL);
+    }
+    if (vram_limit_bytes > 0ULL) {
+        warm_floor = std::min<uint64_t>(warm_floor, vram_limit_bytes / 4ULL);
+    }
+    lim.warm_floor_bytes = warm_floor;
+
+    // Smoothly grant active queries available headroom up to phys/4 (zero hipMalloc on hot
+    // multi-GiB 100M queries when resident store is moderate), tapering cleanly as store grows
+    // toward soft_ceiling so process peak VRAM stays comfortably bounded.
+    const uint64_t max_auto_cache =
+        phys ? std::clamp<uint64_t>(phys / 4ULL, std::min<uint64_t>(512ULL * MiB, phys / 2ULL),
+                                    16384ULL * MiB)
+             : (2048ULL * MiB);
+
+    uint64_t cache = cache_override ? cache_override : max_auto_cache;
+    if (!cache_override) {
+        const uint64_t occupied =
+            (store_live_bytes <= std::numeric_limits<uint64_t>::max() - scratch_live_bytes)
+                ? (store_live_bytes + scratch_live_bytes)
+                : std::numeric_limits<uint64_t>::max();
+        if (occupied < soft_ceiling) {
+            const uint64_t free_headroom = soft_ceiling - occupied;
+            const uint64_t headroom_cap = std::max<uint64_t>(warm_floor, free_headroom);
+            cache = std::min<uint64_t>(cache, headroom_cap);
+        } else {
+            cache = std::min<uint64_t>(cache, warm_floor);
+        }
+    }
+    if (explicit_budget > 0ULL) {
+        cache = std::min<uint64_t>(cache, std::max<uint64_t>(warm_floor, explicit_budget / 2ULL));
+    }
+    if (vram_limit_bytes > 0ULL) {
+        cache = std::min<uint64_t>(cache, std::max<uint64_t>(warm_floor, vram_limit_bytes / 2ULL));
+    }
+    lim.max_cache_bytes = cache;
+
+    const uint64_t base_block =
+        phys ? std::max<uint64_t>(1024ULL * MiB, phys / 8ULL) : (1024ULL * MiB);
+    lim.max_block_bytes = std::min<uint64_t>(cache, base_block);
+    return lim;
 }
 
 // Small allocations share a slab. Round larger requests to the next quarter

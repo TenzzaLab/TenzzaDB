@@ -925,6 +925,13 @@ inline int32_t DispatchStringEvalPredBitmask(const TenzzaColumnView *str_col,
         return EvalPredBitmaskFlat(str_col, hps, op_kinds, num_ops, d_in_mask_or_null, d_out_mask,
                                    inter, device_id);
     }
+    if (str_col->storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+        ScopedMaterializedFlatS1 mat(device_id);
+        const int32_t mrc = mat.Materialize(str_col);
+        if (mrc != TENZZA_STRING_OK) return mrc;
+        return EvalPredBitmaskFlat(&mat.view, hps, op_kinds, num_ops, d_in_mask_or_null,
+                                   d_out_mask, inter, device_id);
+    }
     if (str_col->storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
         str_col->storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF) {
         TenzzaColKey key{str_col->store_table_hash,

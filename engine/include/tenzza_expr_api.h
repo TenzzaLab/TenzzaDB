@@ -281,6 +281,53 @@ int32_t tenzza_expr_eval_try_cast_varchar(const TenzzaColumnView *str_col,
                                           TenzzaColumnView *dst_out,
                                           int32_t device_id);
 
+/* --- M2 TransientDict (VARCHAR_DICT_TRANSIENT) Dictionary-Domain Transform API --- */
+
+typedef enum TenzzaTransientDictOpKind {
+    TENZZA_TDICT_OP_IDENTITY = 0,
+    TENZZA_TDICT_OP_LOWER_ASCII = 1,
+    TENZZA_TDICT_OP_UPPER_ASCII = 2,
+    TENZZA_TDICT_OP_TRIM_WS = 3,
+    TENZZA_TDICT_OP_LTRIM_WS = 4,
+    TENZZA_TDICT_OP_RTRIM_WS = 5,
+    TENZZA_TDICT_OP_SUBSTRING_UTF8 = 6,
+    TENZZA_TDICT_OP_SUBSTRING_ASCII = 7
+} TenzzaTransientDictOpKind;
+
+typedef struct TenzzaTransientDictOpDesc {
+    int32_t op_kind;       /* TenzzaTransientDictOpKind */
+    int32_t flags;         /* reserved (0) */
+    int64_t param0;        /* e.g. SUBSTRING 1-based start_pos */
+    int64_t param1;        /* e.g. SUBSTRING slice_len (<0 = to end) */
+} TenzzaTransientDictOpDesc;
+
+/* Evaluates a chain of 1..8 pure value string transforms directly over the dictionary of a
+ * VARCHAR_DICT_REF, VARCHAR_DICT_TRANSIENT, or LOCAL_DICT VARCHAR_NATIVE_REF column.
+ * On success, populates dst_out with storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT:
+ *   - Shares d_dict_codes zero-copy when input already provides flat uint32 codes (or builds
+ *     compact uint32 codes once from multi-segment LOCAL_DICT, setting *owns_codes_out = 1).
+ *   - If canonicalize != 0, deduplicates collapsed dictionary entries and remaps codes so
+ *     dst_out->dict_is_canonical == 1 (unlocking pure u32 GROUP BY / JOIN / SORT fast paths).
+ * Returns TENZZA_EXPR_OK (0) on success, TENZZA_EXPR_ERR_UNSUPPORTED if ineligible. */
+int32_t tenzza_expr_eval_transient_dict_string(const TenzzaColumnView *src_col,
+                                               const TenzzaTransientDictOpDesc *ops,
+                                               uint32_t num_ops,
+                                               uint8_t canonicalize,
+                                               TenzzaColumnView *dst_out,
+                                               uint8_t *owns_codes_out,
+                                               int32_t device_id);
+
+/* Deduplicates a non-canonical VARCHAR_DICT_TRANSIENT view so identical transformed dictionary
+ * strings map to a single canonical code (setting dst_out->dict_is_canonical = 1). */
+int32_t tenzza_dict_canonicalize(const TenzzaColumnView *src_dict,
+                                 TenzzaColumnView *dst_canon_out,
+                                 int32_t device_id);
+
+/* Materializes a VARCHAR_DICT_TRANSIENT view into a standard FLAT VARCHAR TenzzaColumnView. */
+int32_t tenzza_dict_materialize_flat(const TenzzaColumnView *src_dict,
+                                     TenzzaColumnView *dst_flat_out,
+                                     int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif

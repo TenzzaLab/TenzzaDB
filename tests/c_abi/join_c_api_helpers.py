@@ -124,6 +124,17 @@ class TenzzaColumnView(ctypes.Structure):
         ("d_indexed_row_ids", ctypes.c_void_p),
         ("indexed_allow_null_sentinel", ctypes.c_uint8),
         ("_pad3", ctypes.c_uint8 * 7),
+        ("d_dict_codes", ctypes.c_void_p),
+        ("dict_cardinality", ctypes.c_uint32),
+        ("dict_is_canonical", ctypes.c_uint8),
+        ("dict_is_sorted_lex", ctypes.c_uint8),
+        ("nested_num_children", ctypes.c_uint16),
+        ("nested_children", ctypes.c_void_p),
+        ("d_dict_valid_bits", ctypes.c_void_p),
+        ("fixed_vec_dim", ctypes.c_uint32),
+        ("fixed_vec_elem_dtype", ctypes.c_int32),
+        ("nested_schema_hash", ctypes.c_uint64),
+        ("_reserved_m2", ctypes.c_uint64),
     ]
 
 
@@ -335,7 +346,7 @@ class TenzzaVarcharNativeSegInput(ctypes.Structure):
     ]
 
 
-assert ctypes.sizeof(TenzzaColumnView) == 104
+assert ctypes.sizeof(TenzzaColumnView) == 160
 assert ctypes.sizeof(TenzzaTableDesc) == 24
 assert ctypes.sizeof(TenzzaExprProgramDesc) == 1872
 assert ctypes.sizeof(TenzzaJoinKeySpec) == 32

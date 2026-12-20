@@ -8,6 +8,7 @@
 #include "planner/expr_cast_policy.hpp"
 #include "planner/regexp_literal.hpp"
 #include "abi/string_expr_loader.hpp"
+#include "abi/nested_column_bridge.hpp"
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/expr_eval_fused_chain.hpp"
 #include "abi/primitives_loader.hpp"
@@ -662,7 +663,8 @@ bool TryEvalExtendedStringTransformOnGpu(ExecRuntimeState &state, int32_t op_cod
     const DeviceColumn *eff_src = &src_col;
     DeviceColumn flat_holder;
     const bool force_flat_str = (state.forced_variant == "str.s2_flat");
-    if (src_col.IsIndexedStoreRef() || (force_flat_str && src_col.IsStoreRef())) {
+    if (src_col.IsIndexedStoreRef() || src_col.IsTransientDict() ||
+        (force_flat_str && src_col.IsStoreRef())) {
         flat_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
         eff_src = &flat_holder;
     }
@@ -914,11 +916,16 @@ bool TryEvalInListOnGpu(ExecRuntimeState &state, const DeviceTable &input,
         DeviceTable uploaded =
             UploadCollectionToTable(list_coll, single_binding, state.device_id);
         list_col = std::move(uploaded.columns[0]);
+        if (list_col.IsNativeNested()) {
+            list_col = EncodeNativeNestedSortKeyOnGpu(list_col, state.device_id);
+        }
         list_view = list_col.MakeView();
         list_view_ptr = &list_view;
     }
 
-    if (lhs.IsIndexedStoreRef()) {
+    if (lhs.IsNativeNested()) {
+        lhs = EncodeNativeNestedSortKeyOnGpu(lhs, state.device_id);
+    } else if (lhs.IsIndexedStoreRef() || lhs.IsTransientDict()) {
         EnsureFlatOnGpu(lhs, state.device_id);
     }
     DeviceColumn dst = AllocateDeviceColumn(LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL, lhs.row_count,
@@ -1111,7 +1118,7 @@ bool TryEvalTryCastVarcharOnGpu(ExecRuntimeState &state, const DeviceColumn &src
 
     const DeviceColumn *eff_src = &src_col;
     DeviceColumn flat_src_holder;
-    if (src_col.IsIndexedStoreRef()) {
+    if (src_col.IsIndexedStoreRef() || src_col.IsTransientDict()) {
         flat_src_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
         eff_src = &flat_src_holder;
     }
@@ -1279,7 +1286,8 @@ bool TryEvalStringConcatOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     }
 
     for (size_t i = 0u; i < slots.size(); ++i) {
-        if (!slots[i].is_const_null && slots[i].col.IsIndexedStoreRef()) {
+        if (!slots[i].is_const_null &&
+            (slots[i].col.IsIndexedStoreRef() || slots[i].col.IsTransientDict())) {
             EnsureFlatOnGpu(slots[i].col, state.device_id);
         }
     }
@@ -1434,7 +1442,7 @@ bool TryEvalStringReplaceOnGpu(ExecRuntimeState &state, const DeviceTable &input
         return true;
     }
 
-    if (src.IsIndexedStoreRef()) {
+    if (src.IsIndexedStoreRef() || src.IsTransientDict()) {
         EnsureFlatOnGpu(src, state.device_id);
     }
     const TenzzaColumnView src_view = src.MakeView();
@@ -1558,7 +1566,7 @@ bool EvalSplitPartCoreOnGpu(ExecRuntimeState &state, const DeviceTable &input,
         return true;
     }
 
-    if (src.IsIndexedStoreRef()) {
+    if (src.IsIndexedStoreRef() || src.IsTransientDict()) {
         EnsureFlatOnGpu(src, state.device_id);
     }
     const TenzzaColumnView src_view = src.MakeView();
@@ -1743,7 +1751,7 @@ bool TryEvalStringRegexpOnGpu(ExecRuntimeState &state, const DeviceTable &input,
         return true;
     }
 
-    if (src.IsIndexedStoreRef()) {
+    if (src.IsIndexedStoreRef() || src.IsTransientDict()) {
         EnsureFlatOnGpu(src, state.device_id);
     }
     const TenzzaColumnView src_view = src.MakeView();
@@ -1818,7 +1826,7 @@ bool TryEvalVarcharCaseWhenOnGpu(ExecRuntimeState &state, const DeviceTable &inp
         if (v.logical_type != ce.return_type) {
             v = CastColumnOnGpu(state, v, ce.return_type);
         }
-        if (v.IsIndexedStoreRef()) {
+        if (v.IsIndexedStoreRef() || v.IsTransientDict()) {
             EnsureFlatOnGpu(v, state.device_id);
         }
         slot.col = std::move(v);
@@ -1932,7 +1940,7 @@ bool TryRunGeneralRegexpReplaceLengthOnGpu(ExecRuntimeState &state,
     }
     const DeviceColumn *eff_src = &src_col;
     DeviceColumn flat_holder;
-    if (src_col.IsIndexedStoreRef()) {
+    if (src_col.IsIndexedStoreRef() || src_col.IsTransientDict()) {
         flat_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
         eff_src = &flat_holder;
     }
@@ -1976,7 +1984,7 @@ bool TryRunFusedChainDescOnGpu(ExecRuntimeState &state, const DeviceColumn &src_
     }
     const DeviceColumn *eff_src = &src_col;
     DeviceColumn flat_holder;
-    if (src_col.IsIndexedStoreRef()) {
+    if (src_col.IsIndexedStoreRef() || src_col.IsTransientDict()) {
         flat_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
         eff_src = &flat_holder;
     }
@@ -2019,7 +2027,7 @@ bool TryRunGeneralRegexpReplaceSliceOnGpu(ExecRuntimeState &state,
     }
     const DeviceColumn *eff_src = &src_col;
     DeviceColumn flat_holder;
-    if (src_col.IsIndexedStoreRef()) {
+    if (src_col.IsIndexedStoreRef() || src_col.IsTransientDict()) {
         flat_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
         eff_src = &flat_holder;
     }

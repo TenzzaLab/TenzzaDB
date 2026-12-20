@@ -112,7 +112,8 @@ static __device__ __noinline__ uint64_t HashZeroMatRow(const ZeroMatAggCtxDev &c
             const int32_t r = rids[c.raw_ktbl[k]];
             if (r < 0) {
                 h = CombineHash64(h, 0xD1B54A32D192ED03ULL ^ k);
-            } else if (kc.dtype == TENZZA_DTYPE_VARCHAR && kc.str.encoding_kind == 4u) {
+            } else if (kc.dtype == TENZZA_DTYPE_VARCHAR &&
+                       IsSelfValidatingJoinString(kc.str.encoding_kind)) {
                 const uint8_t *ptr = nullptr; uint32_t len = 0u;
                 const uint64_t *sym = nullptr; const uint8_t *slen = nullptr;
                 bool is_fsst = false, is_null = false;
@@ -152,7 +153,8 @@ static __device__ __noinline__ bool ZeroMatRowsEq(const ZeroMatAggCtxDev &c, con
                 if (KeyRowIsValid(kc, static_cast<uint64_t>(valid_r))) return false;
                 continue;
             }
-            if (kc.dtype == TENZZA_DTYPE_VARCHAR && kc.str.encoding_kind == 4u) {
+            if (kc.dtype == TENZZA_DTYPE_VARCHAR &&
+                IsSelfValidatingJoinString(kc.str.encoding_kind)) {
                 const uint8_t *pa = nullptr, *pb = nullptr;
                 uint32_t la = 0u, lb = 0u;
                 const uint64_t *syma = nullptr, *symb = nullptr;

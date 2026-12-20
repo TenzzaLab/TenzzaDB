@@ -8,6 +8,7 @@
 // tenzza_join_bloom_build (join_semi_bloom_skew.hip).
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
+#include "tenzza_expr_api.h"
 #include "tenzza_join_api.h"
 #include "ops/join/join_key_codec.hpp"
 #include "runtime/duckdb_semantics.hpp"
@@ -508,6 +509,29 @@ int32_t ResolveSipProbeKeyCol(const TenzzaColumnView &v, uint64_t probe_rows, ui
         }
         pins.push_back(std::move(entry));
         out.flex_str = flex;
+        return TENZZA_JOIN_OK;
+    }
+
+    if (v.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+        if (v.dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_JOIN_ERR_UNSUPPORTED;
+        if (probe_rows == 0ULL) return TENZZA_JOIN_OK;
+        TenzzaColumnView flat_v{};
+        if (tenzza_dict_materialize_flat(&v, &flat_v, device_id) != TENZZA_EXPR_OK) {
+            return TENZZA_JOIN_ERR_KERNEL_LAUNCH;
+        }
+        pins.push_back(std::shared_ptr<TenzzaColumnView>(
+            new TenzzaColumnView(flat_v), [device_id](TenzzaColumnView *p) {
+                (void)tenzza_device_free(p->d_data, device_id);
+                (void)tenzza_device_free(p->d_offs, device_id);
+                (void)tenzza_device_free(p->d_lens, device_id);
+                (void)tenzza_device_free(p->d_valid_bits, device_id);
+                delete p;
+            }));
+        out.data = flat_v.d_data;
+        out.offsets = flat_v.d_offs;
+        out.lengths = flat_v.d_lens;
+        out.valid_bits = flat_v.d_valid_bits;
+        out.has_nulls = (flat_v.d_valid_bits != nullptr) ? 1u : 0u;
         return TENZZA_JOIN_OK;
     }
 

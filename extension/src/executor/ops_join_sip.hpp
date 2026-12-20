@@ -52,6 +52,9 @@ void RecordExecutedJoinVariant(ExecRuntimeState &state, int32_t executed_variant
 // VARCHAR_DICT_REF keys zero-copy on device 0 without flattening.
 inline bool JoinNeedsFlatKey(const DeviceColumn &column, int32_t device, bool /*specialized*/) {
     if (!column.IsStoreRef()) return false;
+    if (column.IsTransientDict()) {
+        return !column.dict_is_canonical;
+    }
     if (device != 0) return true;
     if (column.IsIndexedStoreRef()) {
         return !column.CanUseIndexedFlexStr();

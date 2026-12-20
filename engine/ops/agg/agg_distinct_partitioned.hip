@@ -67,7 +67,7 @@ __device__ inline bool ExtractFastDistinctItem(const GaggAggDesc &ad, uint32_t r
             const uint64_t u = static_cast<uint64_t>(vlen);
             k0_out = kSingleGroup ? u : ((static_cast<uint64_t>(gid) << 32u) | (u & 0xFFFFFFFFULL));
         } else if (col.is_flex_varchar == 2u) {
-            const uint32_t code = NormFlexDictCode(col.d_flex->flex, r);
+            const uint32_t code = NormGaggDictCode(*col.d_flex, r);
             if (code == 0xFFFFFFFFu) return false;
             k0_out = kSingleGroup ? static_cast<uint64_t>(code)
                                   : ((static_cast<uint64_t>(gid) << 32u) | static_cast<uint64_t>(code));

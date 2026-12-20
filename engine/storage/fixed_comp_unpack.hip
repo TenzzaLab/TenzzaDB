@@ -624,241 +624,7 @@ struct FixedCompHostZmCache {
     }
 };
 
-// Bounded, drainable LRU cache of unpacked flat views for compressed TENZZA_COL_FIXED_COMP columns.
-// Keeps resident GpuColumnStore compressed while avoiding redundant unpacks across consecutive
-// queries on the same column; drained BEFORE any DevicePool trim or Store eviction under pressure.
-struct FixedCompMruFlatEntry {
-    std::weak_ptr<GpuFixedCompCol> owner;
-    std::shared_ptr<GpuFixedCol> flat;
-    size_t vram_bytes = 0u;
-    size_t data_cap_bytes = 0u;
-    bool data_from_pool = false;
-};
-
-struct FixedCompMruFlatCache {
-    std::mutex mu;
-    std::list<FixedCompMruFlatEntry> lru;
-    size_t cached_bytes = 0u;
-
-    static FixedCompMruFlatCache &Instance() {
-        static auto *inst = new FixedCompMruFlatCache();
-        return *inst;
-    }
-
-    static size_t CapacityBytes(int device_id, size_t held_bytes, size_t *free_out = nullptr,
-                                size_t *reserve_out = nullptr) {
-        const auto &profile = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
-        size_t free_b = 0u, total_b = 0u;
-        if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
-            (void)hipGetLastError();
-            free_b = static_cast<size_t>(profile.total_vram_bytes / 2ULL);
-        }
-        if (free_out) *free_out = free_b;
-        if (reserve_out) *reserve_out = static_cast<size_t>(profile.ScratchReserveBytes());
-        const uint64_t eff_free =
-            static_cast<uint64_t>(free_b) + static_cast<uint64_t>(held_bytes);
-        return static_cast<size_t>(profile.FixedCompMruCapBytes(eff_free));
-    }
-
-    std::shared_ptr<GpuFixedCol> Lookup(const std::shared_ptr<GpuFixedCompCol> &owner_sp) {
-        std::vector<std::shared_ptr<GpuFixedCol>> expired_drops;
-        std::shared_ptr<GpuFixedCol> hit;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            for (auto it = lru.begin(); it != lru.end();) {
-                auto sp = it->owner.lock();
-                if (!sp) {
-                    cached_bytes =
-                        (it->vram_bytes <= cached_bytes) ? (cached_bytes - it->vram_bytes) : 0u;
-                    expired_drops.push_back(std::move(it->flat));
-                    it = lru.erase(it);
-                    continue;
-                }
-                if (sp.get() == owner_sp.get()) {
-                    hit = it->flat;
-                    lru.splice(lru.end(), lru, it);
-                    break;
-                }
-                ++it;
-            }
-        }
-        expired_drops.clear();
-        return hit;
-    }
-
-    void PrepareRoomAndTrySteal(size_t data_bytes, size_t valid_bytes, void *&stolen_data_out,
-                                size_t &stolen_cap_out) {
-        stolen_data_out = nullptr;
-        stolen_cap_out = 0u;
-        size_t cur_cached = 0u;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            cur_cached = cached_bytes;
-        }
-        size_t free_b = 0u;
-        size_t reserve_b = 0u;
-        const size_t cap = CapacityBytes(0, cur_cached, &free_b, &reserve_b);
-        const size_t incoming_bytes = data_bytes + valid_bytes;
-        const size_t max_steal_cap = std::max<size_t>(cap, data_bytes * 2u);
-        std::vector<std::shared_ptr<GpuFixedCol>> to_drop;
-        auto try_steal_from = [&](FixedCompMruFlatEntry &ent) {
-            if (stolen_data_out != nullptr || !ent.data_from_pool || !ent.flat ||
-                ent.flat->d_data == nullptr || ent.flat.use_count() != 1) {
-                return;
-            }
-            if (ent.data_cap_bytes >= data_bytes && ent.data_cap_bytes <= max_steal_cap &&
-                ent.data_cap_bytes + valid_bytes <= cap) {
-                stolen_data_out = ent.flat->d_data;
-                stolen_cap_out = ent.data_cap_bytes;
-                ent.flat->d_data = nullptr;
-            }
-        };
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            for (auto it = lru.begin(); it != lru.end();) {
-                if (it->owner.expired()) {
-                    cached_bytes =
-                        (it->vram_bytes <= cached_bytes) ? (cached_bytes - it->vram_bytes) : 0u;
-                    try_steal_from(*it);
-                    to_drop.push_back(std::move(it->flat));
-                    it = lru.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            if (incoming_bytes <= cap) {
-                for (auto it = lru.begin();
-                     it != lru.end() && cached_bytes + incoming_bytes > cap;) {
-                    if (it->flat.use_count() == 1) {
-                        cached_bytes =
-                            (it->vram_bytes <= cached_bytes) ? (cached_bytes - it->vram_bytes) : 0u;
-                        try_steal_from(*it);
-                        to_drop.push_back(std::move(it->flat));
-                        it = lru.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-            } else {
-                // Ephemeral unpack (> cap): only reclaim idle MRU entries when physical free VRAM
-                // is genuinely below `incoming_bytes + reserve_b`, and only for the actual deficit.
-                const uint64_t need_free =
-                    static_cast<uint64_t>(incoming_bytes) + static_cast<uint64_t>(reserve_b);
-                if (static_cast<uint64_t>(free_b) < need_free) {
-                    const uint64_t deficit = need_free - static_cast<uint64_t>(free_b);
-                    uint64_t reclaimed = 0ULL;
-                    for (auto it = lru.begin(); it != lru.end() && reclaimed < deficit;) {
-                        if (it->flat.use_count() == 1) {
-                            reclaimed += static_cast<uint64_t>(it->vram_bytes);
-                            cached_bytes = (it->vram_bytes <= cached_bytes)
-                                               ? (cached_bytes - it->vram_bytes)
-                                               : 0u;
-                            to_drop.push_back(std::move(it->flat));
-                            it = lru.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
-                }
-            }
-        }
-        // Release slabs strictly outside mu so DevicePool can immediately recycle them.
-        to_drop.clear();
-    }
-
-    std::shared_ptr<GpuFixedCol> InsertOrReuse(const std::shared_ptr<GpuFixedCompCol> &owner_sp,
-                                               std::shared_ptr<GpuFixedCol> flat_sp,
-                                               size_t data_cap_bytes, size_t valid_bytes,
-                                               bool data_from_pool) {
-        const size_t flat_bytes = data_cap_bytes + valid_bytes;
-        if (!owner_sp || !flat_sp) return flat_sp;
-        size_t cur_cached = 0u;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            cur_cached = cached_bytes;
-        }
-        size_t free_b = 0u;
-        size_t reserve_b = 0u;
-        size_t cap = CapacityBytes(0, cur_cached + flat_bytes, &free_b, &reserve_b);
-        const size_t tight_floor = std::min<size_t>(512ULL << 20, reserve_b / 2u);
-        if (free_b < tight_floor) {
-            cap = std::min<size_t>(cap, free_b / 2u);
-        }
-        if (flat_bytes > cap) return flat_sp;
-        std::vector<std::shared_ptr<GpuFixedCol>> to_drop;
-        std::shared_ptr<GpuFixedCol> result = flat_sp;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            for (auto it = lru.begin(); it != lru.end();) {
-                auto sp = it->owner.lock();
-                if (!sp) {
-                    cached_bytes =
-                        (it->vram_bytes <= cached_bytes) ? (cached_bytes - it->vram_bytes) : 0u;
-                    to_drop.push_back(std::move(it->flat));
-                    it = lru.erase(it);
-                    continue;
-                }
-                if (sp.get() == owner_sp.get()) {
-                    result = it->flat;
-                    lru.splice(lru.end(), lru, it);
-                    to_drop.push_back(std::move(flat_sp));
-                    break;
-                }
-                ++it;
-            }
-            if (result.get() == flat_sp.get()) {
-                for (auto it = lru.begin();
-                     it != lru.end() && cached_bytes + flat_bytes > cap;) {
-                    if (it->flat.use_count() == 1) {
-                        cached_bytes =
-                            (it->vram_bytes <= cached_bytes) ? (cached_bytes - it->vram_bytes) : 0u;
-                        to_drop.push_back(std::move(it->flat));
-                        it = lru.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-                if (cached_bytes + flat_bytes <= cap) {
-                    lru.push_back(FixedCompMruFlatEntry{owner_sp, flat_sp, flat_bytes,
-                                                        data_cap_bytes, data_from_pool});
-                    cached_bytes += flat_bytes;
-                }
-            }
-        }
-        to_drop.clear();
-        return result;
-    }
-
-    void DrainUnpinned() {
-        std::vector<std::shared_ptr<GpuFixedCol>> to_drop;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            for (auto it = lru.begin(); it != lru.end();) {
-                if (it->owner.expired() || it->flat.use_count() == 1) {
-                    cached_bytes =
-                        (it->vram_bytes <= cached_bytes) ? (cached_bytes - it->vram_bytes) : 0u;
-                    to_drop.push_back(std::move(it->flat));
-                    it = lru.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-        }
-        to_drop.clear();
-    }
-};
-
 } // namespace
-
-void DrainFixedCompMruFlatCache() {
-    FixedCompMruFlatCache::Instance().DrainUnpinned();
-}
-
-std::shared_ptr<GpuFixedCol> LookupFixedCompMruFlat(
-    const std::shared_ptr<GpuFixedCompCol> &owner_sp) {
-    if (!owner_sp) return nullptr;
-    return FixedCompMruFlatCache::Instance().Lookup(owner_sp);
-}
 
 std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
                                                  const std::shared_ptr<GpuColEntry> &entry,
@@ -880,55 +646,44 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
     const size_t valid_bytes = fc.has_null ? static_cast<size_t>(fc.total_rows) : 0u;
     const size_t zm_bytes = static_cast<size_t>(num_blocks) * sizeof(int64_t);
     const bool alias_payload = IsExactDenseFlatForFixedCol(fc, dst_w);
-    // Keep genuinely compressed columns (>= 20% VRAM savings) compressed in Store(); materialize
-    // flat views on demand via the bounded DevicePool-backed MRU flat scratch cache instead of
-    // permanently attaching lazy_flat or promoting back to dense flat.
-    // Never evict warm resident store columns solely to cache a derived lazy flat view: if
-    // Store().used_bytes + flat_bytes > Store().Budget(), route to MRU/ephemeral scratch.
-    bool use_mru_scratch =
-        (!alias_payload && data_bytes > 0u && fc.vram_bytes * 100u < data_bytes * 80u);
+    // Keep compressed columns compressed in Store(); materialize flat views strictly as ephemeral
+    // MemoryArbitrator-backed buffers (zero persistent MRU flat cache, zero store evictions).
+    // Only non-null near-flat columns (>= 32 MiB and >= 80% of flat size) that fit without
+    // eviction allocate via StoreAllocWithEvict so they can promote in-place to a single narrowed
+    // zero-copy aliased store entry.
     const size_t flat_bytes = alias_payload ? 0u : (data_bytes + valid_bytes);
-    if (!alias_payload && !use_mru_scratch) {
+    bool allow_inplace_promote =
+        (!alias_payload && !fc.has_null && fc.has_minmax && fc.num_segs > 0u &&
+         fc.vram_bytes >= (32ULL << 20) && fc.vram_bytes * 100u >= flat_bytes * 80u);
+    if (allow_inplace_promote) {
+        const size_t alloc_segs_est =
+            Align256(static_cast<size_t>(fc.num_segs) * sizeof(FixedCompSegDesc));
+        const size_t promoted_vram = data_bytes + alloc_segs_est;
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
         std::lock_guard<std::mutex> lk(Store().mu);
         const size_t limit = Store().Budget();
-        const bool fits_budget =
-            (flat_bytes <= limit / 3u && entry->vram_bytes + flat_bytes <= limit &&
-             flat_bytes <= limit && Store().used_bytes <= limit - flat_bytes);
+        const size_t base_used =
+            (Store().used_bytes >= entry->vram_bytes) ? (Store().used_bytes - entry->vram_bytes) : 0u;
+        const bool fits_promote =
+            (flat_bytes <= limit / 3u && promoted_vram <= limit && base_used <= limit - promoted_vram);
         const bool fits_pin =
-            (!entry->pinned || Store().PinnedBytesLocked() + flat_bytes <= Store().PinBudgetLocked());
-        if (!fits_budget || !fits_pin) {
-            use_mru_scratch = true;
+            (!entry->pinned || Store().PinnedBytesLocked() + promoted_vram <= Store().PinBudgetLocked());
+        if (!fits_promote || !fits_pin) {
+            allow_inplace_promote = false;
         }
     }
-
-    void *stolen_mru_data = nullptr;
-    size_t stolen_mru_cap = 0u;
-    if (use_mru_scratch) {
-        if (auto mru_hit = FixedCompMruFlatCache::Instance().Lookup(entry->fixed_comp)) {
-            return mru_hit;
-        }
-        FixedCompMruFlatCache::Instance().PrepareRoomAndTrySteal(
-            data_bytes, valid_bytes, stolen_mru_data, stolen_mru_cap);
-    }
+    const bool use_ephemeral_pool = (!alias_payload && !allow_inplace_promote);
 
     void *alloc_data = nullptr;
     uint8_t *alloc_valid = nullptr;
-    size_t alloc_data_cap = data_bytes;
     bool data_from_pool = false;
     bool valid_from_pool = false;
     if (!alias_payload) {
-        if (use_mru_scratch) {
-            if (stolen_mru_data != nullptr) {
-                alloc_data = stolen_mru_data;
-                alloc_data_cap = stolen_mru_cap;
-                data_from_pool = true;
-            } else {
-                data_from_pool = TryAllocViaOptionalDevicePool(&alloc_data, data_bytes);
-                if (!data_from_pool &&
-                    !StoreAllocWithEvict(&alloc_data, data_bytes, /*protect=*/entry.get())) {
-                    return nullptr;
-                }
+        if (use_ephemeral_pool) {
+            data_from_pool = TryAllocViaOptionalDevicePool(&alloc_data, data_bytes);
+            if (!data_from_pool &&
+                !StoreAllocWithEvict(&alloc_data, data_bytes, /*protect=*/entry.get())) {
+                return nullptr;
             }
             if (fc.has_null) {
                 void *vp = nullptr;
@@ -1138,11 +893,9 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
         }
     }
 
-    if (use_mru_scratch) {
-        if (Store().Find(key) == entry) {
-            return FixedCompMruFlatCache::Instance().InsertOrReuse(
-                entry->fixed_comp, std::move(flat), alloc_data_cap, valid_bytes, data_from_pool);
-        }
+    if (use_ephemeral_pool) {
+        // Ephemeral MemoryArbitrator-backed flat view: released back to reusable query slabs
+        // immediately when the caller's shared_ptr drops (zero persistent flat cache bloat).
         return flat;
     }
 
@@ -1246,9 +999,11 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
         }
     }
 
-    // Publish orphan-free (returns ephemerally without leak if evicted or > Budget()/3).
-    auto attached = Store().AttachLazyFlat(key, entry, std::move(flat));
-    return alias_payload ? WrapAliasedFlatPin(entry->fixed_comp, attached) : attached;
+    if (alias_payload) {
+        auto attached = Store().AttachLazyFlat(key, entry, std::move(flat));
+        return WrapAliasedFlatPin(entry->fixed_comp, attached);
+    }
+    return flat;
 }
 
 void WarmupFixedCompUnpackModule(hipStream_t stream) {

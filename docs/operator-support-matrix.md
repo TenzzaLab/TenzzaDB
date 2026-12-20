@@ -47,24 +47,27 @@ All 12 headers compile cleanly under `gcc -std=c11 -Wall -Wextra -Werror -Wstric
 - Exports: `tenzza_device_count`, `tenzza_device_available`, `tenzza_device_info`, `tenzza_warmup_runtime`.
 
 ### 3.2 `tenzza_types.h` (core pure-C data model)
-- Types: `TenzzaStream` (`void*`), `TenzzaDType` (`TENZZA_DTYPE_*`), `TenzzaColumnStorageKind` (`TENZZA_STORAGE_*`), `TenzzaOrderFlags` (`TENZZA_ORDER_*`), 104-byte `TenzzaColumnView` (`d_data`, `d_offs`, `d_lens`, `d_valid_bits`, `store_table_hash`, `store_table_rows`, `store_col_idx`, `d_indexed_row_ids`), `TenzzaTableDesc`, `TenzzaI128`, `TenzzaColKey`, unified `TenzzaPredOp` (`TENZZA_PRED_EQ=0`..`TENZZA_PRED_IN=6`), `TenzzaIntTransform`, `TenzzaFixedPred`.
+- Types: `TenzzaStream` (`void*`), `TenzzaDType` (`TENZZA_DTYPE_*`), `TenzzaColumnStorageKind` (`TENZZA_STORAGE_*`), `TenzzaOrderFlags` (`TENZZA_ORDER_*`), 160-byte `TenzzaColumnView` (M2 unified IR: `VARCHAR_DICT_TRANSIENT`, `NESTED_{LIST,STRUCT,MAP}`, `FIXED_VECTOR`) (`d_data`, `d_offs`, `d_lens`, `d_valid_bits`, `store_table_hash`, `store_table_rows`, `store_col_idx`, `d_indexed_row_ids`), `TenzzaTableDesc`, `TenzzaI128`, `TenzzaColKey`, unified `TenzzaPredOp` (`TENZZA_PRED_EQ=0`..`TENZZA_PRED_IN=6`), `TenzzaIntTransform`, `TenzzaFixedPred`.
 
 ### 3.3 `tenzza_tzdb_format.h` (byte-exact `.tzdb` wire layout)
 - Guard `TENZZA_TZDB_FORMAT_H`; byte-exact `TZDB0001`/`TZMB`/`TZFT` header, stripe, footer, and substream structures with compile-time C11/C++11 size assertions.
 
-### 3.4 `tenzza_primitives_api.h` (29 exports)
+### 3.4 `tenzza_primitives_api.h` (52 exports)
 - Tensor primitives (17): `tenzza_prim_abi_version`, `tenzza_prim_gather`, `tenzza_prim_select_nonzero`, `tenzza_prim_prefix_sum`, `tenzza_prim_radix_sort`, `tenzza_prim_merge_sort`, `tenzza_prim_rle_unique`, `tenzza_prim_binary_search`, `tenzza_prim_repeat_interleave`, `tenzza_prim_reduce_by_key`, `tenzza_prim_histogram_scatter`, `tenzza_prim_elementwise_where`, `tenzza_prim_compress_string`, `tenzza_prim_scatter_bool`, `tenzza_prim_fill_spans_u32`, `tenzza_prim_pack_bool_to_bitmask`, `tenzza_prim_compose_row_ids`.
 - Device & memory pool helpers (10): `tenzza_device_alloc`, `tenzza_device_free`, `tenzza_memcpy_h2d`, `tenzza_memcpy_d2h`, `tenzza_memcpy_d2h_batch`, `tenzza_device_memset`, `tenzza_device_sync`, `tenzza_device_vram_stats`, `tenzza_pool_trim`, `tenzza_pool_idle_bytes`.
 - Base128 leases (2): `tenzza_base128_acquire`, `tenzza_base128_retire`.
+- M2 MemoryArbitrator & HostSpillManager (10): `tenzza_mem_begin_query`, `tenzza_mem_end_query`, `tenzza_mem_alloc_for_query`, `tenzza_mem_free_for_query`, `tenzza_mem_arbitrator_stats`, `tenzza_mem_set_budget`, `tenzza_mem_reclaim`, `tenzza_host_spill_out`, `tenzza_host_spill_in`, `tenzza_host_spill_release`.
+- M2 GpuProfiler (9): `tenzza_profiler_set_enabled`, `tenzza_profiler_is_enabled`, `tenzza_profiler_begin_query`, `tenzza_profiler_end_query`, `tenzza_profiler_record_node`, `tenzza_profiler_begin_gpu_span`, `tenzza_profiler_end_gpu_span`, `tenzza_profiler_get_nodes`, `tenzza_profiler_destroy`.
+- M2 Native Nested & Fixed-Vector primitives (4): `tenzza_prim_gather_nested_column`, `tenzza_prim_free_nested_column`, `tenzza_prim_nested_encode_sort_key`, `tenzza_prim_hash_nested_column`.
 
 ### 3.5 `tenzza_storage_api.h` (17 exports + exact 27-slot `TenzzaColumnStoreAPI`)
 - **Pure storage/cache/codec vtable ONLY — 0 operator/scan slots!**
 - Exact 27 `TenzzaColumnStoreAPI` slots (`[0..26]`): `has_col`, `upload_fixed`, `upload_varchar_flat`, `upload_varchar_comp`, `clear_all`, `resident_bytes`, `dict_builder_create`, `dict_builder_push_dict_seg`, `dict_builder_push_fsst_seg`, `dict_builder_push_flat_rows`, `dict_builder_mark_nulls`, `dict_builder_finish`, `dict_builder_destroy`, `upload_fixed_comp`, `upload_varchar_native_comp`, `get_storage_stats`, `gpu_decompress_batch`, `arena_pool_stats`, `invalidate_table`, `evict_to_free`, `set_table_pinned`, `pinned_bytes`, `warmup_runtime`, `upload_tzdb_fixed_col`, `upload_tzdb_varchar_col`, `upload_tzdb_fixed_stream`, `upload_tzdb_varchar_stream`.
 - Exports (17): `tenzza_codec_probe`, `tenzza_codec_decompress_batch`, `tenzza_codec_compress_batch`, `tenzza_tzdb_encode_fixed_batch`, `tenzza_tzdb_encode_varchar_rg`, `tenzza_tzdb_decode_fixed_batch`, `tenzza_tzdb_decode_varchar_batch`, `tenzza_tzdb_compress_outer_blob`, `tenzza_cpu_block_decompress`, `tenzza_cpu_tzdb_decompress_outer`, `tenzza_cpu_tzdb_decode_fixed_chunk`, `tenzza_cpu_tzdb_decode_varchar_chunk`, `tenzza_storage_column_store_api`, `tenzza_storage_arena_pool_stats`, `tenzza_storage_local_dict_weights_prepare`, `tenzza_storage_local_dict_weights_materialize`, `tenzza_storage_local_dict_weights_destroy`.
 
-### 3.6 `tenzza_expr_api.h` (8 exports — EXPR Engine `E0`–`E5`)
+### 3.6 `tenzza_expr_api.h` (11 exports — EXPR Engine `E0`–`E5` + TransientDict)
 - 87 opcodes (`TENZZA_EOP_*`), `< 2 KB` `TenzzaExprProgramDesc`.
-- Exports: `tenzza_expr_abi_version`, `tenzza_expr_eval_lift`, `tenzza_expr_eval_aot`, `tenzza_expr_eval_vm`, `tenzza_expr_eval_microtile`, `tenzza_expr_eval_in_list`, `tenzza_expr_eval_strftime`, `tenzza_expr_eval_try_cast_varchar`.
+- Exports: `tenzza_expr_abi_version`, `tenzza_expr_eval_lift`, `tenzza_expr_eval_aot`, `tenzza_expr_eval_vm`, `tenzza_expr_eval_microtile`, `tenzza_expr_eval_in_list`, `tenzza_expr_eval_strftime`, `tenzza_expr_eval_try_cast_varchar`, `tenzza_expr_eval_transient_dict_string`, `tenzza_dict_canonicalize`, `tenzza_dict_materialize_flat`.
 
 ### 3.7 `tenzza_string_api.h` (21 exports — String Engine `S1`–`S5`)
 - Exports: `tenzza_string_abi_version`, `tenzza_string_eval_compressed`, `tenzza_string_eval_compressed_capture`, `tenzza_string_eval_flat`, `tenzza_string_eval_flat_capture`, `tenzza_string_radix257_keys`, `tenzza_string_radix257_compare`, `tenzza_string_lex_dict_eval`, `tenzza_string_lex_dict_eval_capture`, `tenzza_string_bloom_topk`, `tenzza_string_local_dict_count_pred`, `tenzza_string_local_dict_slice_group_agg`, `tenzza_string_concat`, `tenzza_string_replace_split`, `tenzza_string_regexp`, `tenzza_string_case_when`, `tenzza_string_cast_int_to_varchar`, `tenzza_string_cast_typed_to_varchar`, `tenzza_string_regexp_replace`, `tenzza_string_fused_chain`, `tenzza_string_eval_pred_bitmask`.

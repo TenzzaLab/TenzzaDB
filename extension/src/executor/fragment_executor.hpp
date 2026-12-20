@@ -258,11 +258,18 @@ struct ExecutionStats {
     uint64_t host_sort_rows = 0;
     bool executed_on_gpu;
     StorageBackendKind storage_backend;
+    uint64_t peak_scratch_bytes;
+    uint64_t spill_bytes;
+    std::string profile_json;
+    std::string profile_text;
+    std::string profile_compact_tree;
 
     ExecutionStats()
         : gpu_kernel_launches(0),
           executed_on_gpu(false),
-          storage_backend(StorageBackendKind::DUCKDB) {}
+          storage_backend(StorageBackendKind::DUCKDB),
+          peak_scratch_bytes(0ULL),
+          spill_bytes(0ULL) {}
 };
 
 // Returns true iff `root` can be lowered cleanly to an executable native GPU ExecNode.

@@ -7,6 +7,7 @@
 #include "planner/expr_program_lowerer.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "abi/column_bridge.hpp"
+#include "abi/nested_column_bridge.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
 #include "abi/primitives_loader.hpp"
@@ -226,7 +227,11 @@ inline TenzzaTableDesc BuildSortOrKeyTableDescFlexSafe(
     views_out.clear();
     views_out.reserve(tbl.columns.size());
     for (size_t c = 0u; c < tbl.columns.size(); ++c) {
-        if (tbl.columns[c].IsIndexedStoreRef() && !tbl.columns[c].CanUseIndexedFlexStr()) {
+        if (tbl.columns[c].IsNativeNested()) {
+            tbl.columns[c] = EncodeNativeNestedSortKeyOnGpu(tbl.columns[c], device_id);
+        } else if (tbl.columns[c].IsTransientDict() && !tbl.columns[c].dict_is_canonical) {
+            tbl.columns[c] = CanonicalizeTransientDictOnGpu(tbl.columns[c], device_id);
+        } else if (tbl.columns[c].IsIndexedStoreRef() && !tbl.columns[c].CanUseIndexedFlexStr()) {
             EnsureFlatOnGpu(tbl.columns[c], device_id);
         }
         views_out.push_back(tbl.columns[c].MakeViewAllowIndexed());

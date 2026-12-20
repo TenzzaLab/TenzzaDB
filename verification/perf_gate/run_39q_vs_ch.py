@@ -27,6 +27,7 @@ from verification.perf_gate.common import (
     resolve_device,
     resolve_required_path,
     run_query_cold_hot,
+    query_gpu_used_vram_mib,
     sample_vram_gib,
     write_json_report,
 )
@@ -90,6 +91,7 @@ def run_39q_vs_ch(
     cpu_threads: int | None = None,
     require_native: bool = False,
     warmup: bool = True,
+    profile: bool = False,
 ) -> dict[str, Any]:
     """Execute paired queries against a local 32-thread ClickHouse baseline JSON."""
     baseline = _load_baseline_entries(ch_baseline_path)
@@ -109,6 +111,7 @@ def run_39q_vs_ch(
     records: list[dict[str, Any]] = []
     family_speedups: dict[str, list[float]] = defaultdict(list)
     peak_vram_gib = 0.0
+    baseline_external_mib = float(query_gpu_used_vram_mib(device_id=dev_idx) or 0.0)
     evictions_before = 0
     evictions_after = 0
 
@@ -126,13 +129,20 @@ def run_39q_vs_ch(
                 pass
         ss_init = read_storage_stats(con)
         evictions_before = int(ss_init.get("eviction_count", 0) or 0)
-        peak_vram_gib = max(peak_vram_gib, sample_vram_gib(ss_init, device_id=dev_idx))
+        peak_vram_gib = max(peak_vram_gib, sample_vram_gib(ss_init, device_id=dev_idx, baseline_external_mib=baseline_external_mib))
 
         for qid, ch_entry in baseline.items():
             sql = sql_map[qid]
             family = str(ch_entry.get("family", qid.split("_", 1)[0]))
             ch_med = float(ch_entry["median_ms"])
-            rec, _ = run_query_cold_hot(con, sql, hot_runs=hot_runs, device_id=dev_idx)
+            rec, _ = run_query_cold_hot(
+                con,
+                sql,
+                hot_runs=hot_runs,
+                device_id=dev_idx,
+                profile=profile,
+                baseline_external_mib=baseline_external_mib,
+            )
             tz_med = rec["hot_median_ms"]
             speedup = (ch_med / float(tz_med)) if (tz_med is not None and float(tz_med) > 0.0) else None
             rec.update(
@@ -149,7 +159,7 @@ def run_39q_vs_ch(
 
         ss_end = read_storage_stats(con)
         evictions_after = int(ss_end.get("eviction_count", 0) or 0)
-        peak_vram_gib = max(peak_vram_gib, sample_vram_gib(ss_end, device_id=dev_idx))
+        peak_vram_gib = max(peak_vram_gib, sample_vram_gib(ss_end, device_id=dev_idx, baseline_external_mib=baseline_external_mib))
 
     all_speedups = [float(r["speedup_vs_ch"]) for r in records if r["ok"] and r["speedup_vs_ch"]]
     passed = sum(1 for r in records if r["ok"])
@@ -163,6 +173,7 @@ def run_39q_vs_ch(
         "mode": mode,
         "hardware": hw,
         "hot_runs": hot_runs,
+        "profile_enabled": bool(profile),
         "queries_total": len(baseline),
         "queries_passed": passed,
         "gpu_cases_executed": gpu_cases_executed,
@@ -171,6 +182,8 @@ def run_39q_vs_ch(
             fam: round(geomean(vals), 4) for fam, vals in sorted(family_speedups.items()) if vals
         },
         "peak_vram_gib": round(peak_vram_gib, 4),
+        "baseline_external_vram_gib": round(baseline_external_mib / 1024.0, 4),
+        "peak_gpu_total_vram_gib": round(peak_vram_gib + baseline_external_mib / 1024.0, 4),
         "evictions_before": evictions_before,
         "evictions_after": evictions_after,
         "evictions_delta": evictions_after - evictions_before,
@@ -208,6 +221,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--threads", type=int, default=None, help="Optional DuckDB CPU thread cap.")
     p.add_argument("--require-native", action="store_true", help="Fail closed on CPU fallback.")
     p.add_argument("--no-warmup", action="store_true", help="Skip tenzza_warmup() pre-warm.")
+    p.add_argument(
+        "--profile",
+        action="store_true",
+        help="Capture post-timing EXPLAIN ANALYZE profiler JSON via tenzza_last_profile_json() per query.",
+    )
     p.add_argument("--out", type=Path, default=None, help="Output JSON report path (default: stdout).")
     return p
 
@@ -236,6 +254,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cpu_threads=args.threads,
         require_native=args.require_native,
         warmup=not args.no_warmup,
+        profile=args.profile,
     )
     write_json_report(report, args.out)
     return 0 if report["queries_passed"] == report["queries_total"] else 1

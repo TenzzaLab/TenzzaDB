@@ -4,6 +4,7 @@
 #pragma once
 
 #include "ops/window/window_bounded_common.hpp"
+#include "tenzza_expr_api.h"
 
 #include <cmath>
 #include <type_traits>
@@ -200,6 +201,33 @@ inline int32_t ResolveWinCol(const TenzzaColumnView &v, uint64_t expected_rows, 
         pins.push_back(std::move(entry));
         out.is_flex_str = 1u;
         out.flex_str = flex;
+        return TENZZA_WIN_OK;
+    }
+
+    if (v.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+        if (v.dtype != TENZZA_DTYPE_VARCHAR) return TENZZA_WIN_ERR_UNSUPPORTED_OP;
+        if (expected_rows == 0ULL) return TENZZA_WIN_OK;
+        TenzzaColumnView flat_v{};
+        const int32_t mrc = tenzza_dict_materialize_flat(&v, &flat_v, device_id);
+        if (mrc != TENZZA_EXPR_OK) {
+            return (mrc == TENZZA_EXPR_ERR_DEVICE_ALLOC) ? TENZZA_WIN_ERR_DEVICE_ALLOC
+                                                         : TENZZA_WIN_ERR_INVALID_ARG;
+        }
+        std::shared_ptr<TenzzaColumnView> flat_pin(
+            new TenzzaColumnView(flat_v), [device_id](TenzzaColumnView *p) {
+                if (!p) return;
+                if (p->d_data) (void)tenzza_device_free(p->d_data, device_id);
+                if (p->d_offs) (void)tenzza_device_free(p->d_offs, device_id);
+                if (p->d_lens) (void)tenzza_device_free(p->d_lens, device_id);
+                if (p->d_valid_bits) (void)tenzza_device_free(p->d_valid_bits, device_id);
+                delete p;
+            });
+        out.data = flat_pin->d_data;
+        out.offsets = flat_pin->d_offs;
+        out.lengths = flat_pin->d_lens;
+        out.valid_bits = flat_pin->d_valid_bits;
+        out.byte_count = flat_pin->byte_count;
+        pins.push_back(std::move(flat_pin));
         return TENZZA_WIN_OK;
     }
 

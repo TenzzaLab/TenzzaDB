@@ -1188,8 +1188,12 @@ bool ExecuteFusedExprSortCore(ExecRuntimeState &state, const ExecNode &node,
 
     for (size_t c = 0u; c < compact_table.columns.size(); ++c) {
         DeviceColumn &col = compact_table.columns[c];
-        if (col.IsIndexedStoreRef() &&
-            (compact_used_by_expr[c] != 0u || !col.CanUseIndexedFlexStr())) {
+        if (col.IsNativeNested()) {
+            return false;
+        }
+        if (col.IsTransientDict() ||
+            (col.IsIndexedStoreRef() &&
+             (compact_used_by_expr[c] != 0u || !col.CanUseIndexedFlexStr()))) {
             EnsureFlatOnGpu(col, state.device_id);
         }
     }

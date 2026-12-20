@@ -5,6 +5,8 @@
 // Backed by ScratchArenaPool with zero external framework dependency.
 
 #include "tenzza_string_api.h"
+#include "tenzza_primitives_api.h"
+#include "tenzza_expr_api.h"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
 
@@ -268,6 +270,33 @@ extern "C" int32_t tenzza_string_radix257_keys(const TenzzaColumnView *str_col,
     using namespace tenzza::string::s3;
     if (collation_is_non_binary != 0u) return TENZZA_STRING_ERR_NON_BINARY_COLLATION;
     if (!h_all_exact_7byte_out) return TENZZA_STRING_ERR_INVALID_ARG;
+    if (str_col && str_col->dtype == TENZZA_DTYPE_VARCHAR &&
+        str_col->storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+        const int32_t dev_rc_td = ValidateDevice(device_id);
+        if (dev_rc_td != TENZZA_STRING_OK) return dev_rc_td;
+        TenzzaColumnView flat_v{};
+        flat_v.dtype = TENZZA_DTYPE_VARCHAR;
+        flat_v.storage_kind = TENZZA_STORAGE_FLAT;
+        bool owned = false;
+        if (str_col->row_count > 0ULL) {
+            const int32_t mrc = tenzza_dict_materialize_flat(str_col, &flat_v, device_id);
+            if (mrc != TENZZA_EXPR_OK) {
+                return (mrc == TENZZA_EXPR_ERR_DEVICE_ALLOC) ? TENZZA_STRING_ERR_DEVICE_ALLOC
+                                                             : TENZZA_STRING_ERR_INVALID_ARG;
+            }
+            owned = true;
+        }
+        const int32_t rc = tenzza_string_radix257_keys(
+            &flat_v, collation_is_non_binary, d_radix257_out, d_prefix64_out_or_null,
+            h_all_exact_7byte_out, device_id);
+        if (owned) {
+            if (flat_v.d_data) (void)tenzza_device_free(flat_v.d_data, device_id);
+            if (flat_v.d_offs) (void)tenzza_device_free(flat_v.d_offs, device_id);
+            if (flat_v.d_lens) (void)tenzza_device_free(flat_v.d_lens, device_id);
+            if (flat_v.d_valid_bits) (void)tenzza_device_free(flat_v.d_valid_bits, device_id);
+        }
+        return rc;
+    }
     const int32_t col_rc = ValidateVarcharColumn(str_col);
     if (col_rc != TENZZA_STRING_OK) return col_rc;
     const int32_t dev_rc = ValidateDevice(device_id);
@@ -322,6 +351,33 @@ extern "C" int32_t tenzza_string_radix257_compare(const TenzzaColumnView *str_co
                                                    int32_t device_id) {
     using namespace tenzza::string::s3;
     if (collation_is_non_binary != 0u) return TENZZA_STRING_ERR_NON_BINARY_COLLATION;
+    if (str_col && str_col->dtype == TENZZA_DTYPE_VARCHAR &&
+        str_col->storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+        const int32_t dev_rc_td = ValidateDevice(device_id);
+        if (dev_rc_td != TENZZA_STRING_OK) return dev_rc_td;
+        TenzzaColumnView flat_v{};
+        flat_v.dtype = TENZZA_DTYPE_VARCHAR;
+        flat_v.storage_kind = TENZZA_STORAGE_FLAT;
+        bool owned = false;
+        if (str_col->row_count > 0ULL) {
+            const int32_t mrc = tenzza_dict_materialize_flat(str_col, &flat_v, device_id);
+            if (mrc != TENZZA_EXPR_OK) {
+                return (mrc == TENZZA_EXPR_ERR_DEVICE_ALLOC) ? TENZZA_STRING_ERR_DEVICE_ALLOC
+                                                             : TENZZA_STRING_ERR_INVALID_ARG;
+            }
+            owned = true;
+        }
+        const int32_t rc = tenzza_string_radix257_compare(
+            &flat_v, d_row_ids_a, d_row_ids_b, pair_count, collation_is_non_binary, d_cmp_out,
+            device_id);
+        if (owned) {
+            if (flat_v.d_data) (void)tenzza_device_free(flat_v.d_data, device_id);
+            if (flat_v.d_offs) (void)tenzza_device_free(flat_v.d_offs, device_id);
+            if (flat_v.d_lens) (void)tenzza_device_free(flat_v.d_lens, device_id);
+            if (flat_v.d_valid_bits) (void)tenzza_device_free(flat_v.d_valid_bits, device_id);
+        }
+        return rc;
+    }
     const int32_t col_rc = ValidateVarcharColumn(str_col);
     if (col_rc != TENZZA_STRING_OK) return col_rc;
     const int32_t dev_rc = ValidateDevice(device_id);

@@ -569,9 +569,25 @@ DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &no
 
                 DeviceBuffer d_out_ids(out_cap * sizeof(uint32_t), state.device_id);
                 uint64_t out_count = 0ULL;
-                const int32_t rc = filtered_api.multi_key_filtered(
+                int32_t rc = filtered_api.multi_key_filtered(
                     &key_desc, &plan, input.filter_bitmask.As<uint64_t>(),
                     d_out_ids.As<uint32_t>(), &out_count, state.device_id);
+                if (rc == TENZZA_SORT_ERR_UNSUPPORTED) {
+                    bool had_tdict = false;
+                    for (size_t c = 0u; c < key_table.columns.size(); ++c) {
+                        if (key_table.columns[c].IsTransientDict()) {
+                            EnsureFlatOnGpu(key_table.columns[c], state.device_id);
+                            had_tdict = true;
+                        }
+                    }
+                    if (had_tdict) {
+                        const TenzzaTableDesc flat_desc =
+                            BuildSortOrKeyTableDescFlexSafe(key_table, state.device_id, key_views);
+                        rc = filtered_api.multi_key_filtered(
+                            &flat_desc, &plan, input.filter_bitmask.As<uint64_t>(),
+                            d_out_ids.As<uint32_t>(), &out_count, state.device_id);
+                    }
+                }
                 if (rc == TENZZA_SORT_OK) {
                     if (use_topn_mode) {
                         state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
@@ -685,7 +701,36 @@ DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &no
     DeviceBuffer d_out_ids(out_cap * sizeof(uint32_t), state.device_id);
     uint64_t out_count = 0ULL;
 
-    DispatchSortMultiKey(key_desc, plan, d_out_ids.As<uint32_t>(), &out_count, state.device_id);
+    bool any_tdict_key = false;
+    for (size_t c = 0u; c < key_table.columns.size(); ++c) {
+        if (key_table.columns[c].IsTransientDict()) {
+            any_tdict_key = true;
+            break;
+        }
+    }
+    if (any_tdict_key) {
+        const NativeAnalyticalApiTable &sapi = GetNativeAnalyticalApi();
+        if (!sapi.HasSort()) {
+            throw NotImplementedException("Native GPU sort symbol is unavailable in libtenzza_engine");
+        }
+        int32_t src = sapi.sort_multi_key(&key_desc, &plan, d_out_ids.As<uint32_t>(), &out_count,
+                                          state.device_id);
+        if (src == TENZZA_SORT_ERR_UNSUPPORTED) {
+            for (size_t c = 0u; c < key_table.columns.size(); ++c) {
+                if (key_table.columns[c].IsTransientDict()) {
+                    EnsureFlatOnGpu(key_table.columns[c], state.device_id);
+                }
+            }
+            const TenzzaTableDesc flat_desc =
+                BuildSortOrKeyTableDescFlexSafe(key_table, state.device_id, key_views);
+            DispatchSortMultiKey(flat_desc, plan, d_out_ids.As<uint32_t>(), &out_count,
+                                 state.device_id);
+        } else {
+            ThrowOnSortStatus(src);
+        }
+    } else {
+        DispatchSortMultiKey(key_desc, plan, d_out_ids.As<uint32_t>(), &out_count, state.device_id);
+    }
     if (use_topn_mode) {
         state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
     } else {
