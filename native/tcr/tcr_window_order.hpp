@@ -186,6 +186,46 @@ __device__ __forceinline__ void WindowRangeBlock(const WinFixedColLight &col, ui
                 if (~key > inverted_min) inverted_min = ~key;
                 if (key > max_key) max_key = key;
             }
+        } else if (no_null_buf && !check_order && col.dtype == TQEX_TCR_U32 &&
+                   (col.fixed_width == 0u || col.fixed_width == 4u)) {
+            const auto *p = static_cast<const uint32_t *>(col.data);
+            TQEX_WIN_GRID_STRIDE(i, n) {
+                const uint64_t key = static_cast<uint64_t>(p[i]);
+                if (~key > inverted_min) inverted_min = ~key;
+                if (key > max_key) max_key = key;
+            }
+        } else if (no_null_buf && !check_order && col.dtype == TQEX_TCR_I16 &&
+                   (col.fixed_width == 0u || col.fixed_width == 2u)) {
+            const auto *p = static_cast<const int16_t *>(col.data);
+            TQEX_WIN_GRID_STRIDE(i, n) {
+                const uint64_t key = static_cast<uint64_t>(static_cast<uint16_t>(p[i]) ^ 0x8000u);
+                if (~key > inverted_min) inverted_min = ~key;
+                if (key > max_key) max_key = key;
+            }
+        } else if (no_null_buf && !check_order && col.dtype == TQEX_TCR_U16 &&
+                   (col.fixed_width == 0u || col.fixed_width == 2u)) {
+            const auto *p = static_cast<const uint16_t *>(col.data);
+            TQEX_WIN_GRID_STRIDE(i, n) {
+                const uint64_t key = static_cast<uint64_t>(p[i]);
+                if (~key > inverted_min) inverted_min = ~key;
+                if (key > max_key) max_key = key;
+            }
+        } else if (no_null_buf && !check_order && col.dtype == TQEX_TCR_U64 &&
+                   (col.fixed_width == 0u || col.fixed_width == 8u)) {
+            const auto *p = static_cast<const uint64_t *>(col.data);
+            TQEX_WIN_GRID_STRIDE(i, n) {
+                const uint64_t key = p[i];
+                if (~key > inverted_min) inverted_min = ~key;
+                if (key > max_key) max_key = key;
+                if ((flags & kNotMult1K) == 0u) {
+                    if (!IsExactMult1K(key)) {
+                        flags |= (kNotMult1K | kNotMult1M | kNotMult1B);
+                    } else if ((flags & kNotMult1M) == 0u) {
+                        if (!IsExactMult1M(key)) flags |= (kNotMult1M | kNotMult1B);
+                        else if ((flags & kNotMult1B) == 0u && !IsExactMult1B(key)) flags |= kNotMult1B;
+                    }
+                }
+            }
         } else if (no_null_buf && !check_order && col.dtype == TQEX_TCR_I64 &&
                    (col.fixed_width == 0u || col.fixed_width == 8u)) {
             const auto *p = static_cast<const int64_t *>(col.data);
@@ -919,10 +959,74 @@ __global__ void ScatterVarcharTieItemsKernel(const uint32_t *orig_pos,
 template <typename Key>
 __global__ void MarkPackedWindowKernel(const Key *keys, uint64_t partition_mask, bool unique_order,
                                        uint64_t n, uint32_t *parts, uint32_t *peers) {
-    TQEX_WIN_GRID_STRIDE(i, n) {
-        const uint64_t diff = (i && keys) ? static_cast<uint64_t>(keys[i] ^ keys[i - 1ULL]) : 0ULL;
-        if (parts) parts[i] = (diff & partition_mask) != 0ULL;
-        if (peers) peers[i] = i && (unique_order || diff != 0ULL);
+    __shared__ uint64_t s_keys[kBlockThreads + 1u];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    if (keys == nullptr) {
+        TQEX_WIN_GRID_STRIDE(i, n) {
+            if (parts) parts[i] = 0u;
+            if (peers) peers[i] = (i != 0ULL && unique_order) ? 1u : 0u;
+        }
+        return;
+    }
+    for (uint64_t base = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; base < n;
+         base += stride) {
+        const uint64_t i = base + tid;
+        if (i < n) s_keys[tid + 1u] = static_cast<uint64_t>(keys[i]);
+        if (tid == 0u) s_keys[0] = (base > 0ULL) ? static_cast<uint64_t>(keys[base - 1ULL]) : 0ULL;
+        __syncthreads();
+        if (i < n) {
+            const uint64_t diff = (i != 0ULL) ? (s_keys[tid + 1u] ^ s_keys[tid]) : 0ULL;
+            if (parts) parts[i] = ((diff & partition_mask) != 0ULL) ? 1u : 0u;
+            if (peers) peers[i] = (i != 0ULL && (unique_order || diff != 0ULL)) ? 1u : 0u;
+        }
+        __syncthreads();
+    }
+}
+
+// SMEM halo-shared single fixed-key peer boundary detector (2x fewer random global gathers).
+__global__ void MarkPeerBoundariesLight1Kernel(const uint32_t *sorted_rows, WinFixedColLight ord0,
+                                               uint64_t n, const uint32_t *part_heads,
+                                               uint32_t *peer_heads) {
+    __shared__ uint64_t s_ord[kBlockThreads + 1u];
+    __shared__ uint8_t s_val[kBlockThreads + 1u];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t base = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; base < n;
+         base += stride) {
+        const uint64_t s = base + tid;
+        if (s < n) {
+            const uint32_t r = sorted_rows[s];
+            const bool v = WinFixedColRowValid(ord0, r);
+            s_val[tid + 1u] = v ? 1u : 0u;
+            s_ord[tid + 1u] = v ? EncodeWinFixedColOrderU64(ord0, r) : 0ULL;
+        }
+        if (tid == 0u) {
+            if (base > 0ULL) {
+                const uint32_t r0 = sorted_rows[base - 1ULL];
+                const bool v0 = WinFixedColRowValid(ord0, r0);
+                s_val[0] = v0 ? 1u : 0u;
+                s_ord[0] = v0 ? EncodeWinFixedColOrderU64(ord0, r0) : 0ULL;
+            } else {
+                s_val[0] = 0u;
+                s_ord[0] = 0ULL;
+            }
+        }
+        __syncthreads();
+        if (s < n) {
+            if (s == 0ULL) {
+                peer_heads[0] = 0u;
+            } else {
+                uint32_t diff_peer = (part_heads != nullptr) ? part_heads[s] : 0u;
+                if (diff_peer == 0u) {
+                    const uint8_t vc = s_val[tid + 1u];
+                    const uint8_t vp = s_val[tid];
+                    if (vc != vp || (vc != 0u && s_ord[tid + 1u] != s_ord[tid])) diff_peer = 1u;
+                }
+                peer_heads[s] = diff_peer;
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -931,18 +1035,36 @@ __global__ void MarkPackedWindowKernel(const Key *keys, uint64_t partition_mask,
 __global__ void IndexWindowRunsKernel(const uint32_t *parts, const uint32_t *peers, uint64_t n,
                                       uint32_t *part_starts, uint32_t *peer_starts,
                                       uint32_t *peer_parts) {
-    TQEX_WIN_GRID_STRIDE(i, n) {
-        const uint32_t part = parts[i];
-        if (!i || parts[i - 1ULL] != part) part_starts[part] = static_cast<uint32_t>(i);
-        if (i + 1ULL == n) part_starts[part + 1u] = static_cast<uint32_t>(n);
-        if (peers) {
-            const uint32_t peer = peers[i];
-            if (!i || peers[i - 1ULL] != peer) {
-                peer_starts[peer] = static_cast<uint32_t>(i);
-                if (peer_parts) peer_parts[peer] = part;
-            }
-            if (i + 1ULL == n) peer_starts[peer + 1u] = static_cast<uint32_t>(n);
+    __shared__ uint32_t s_part[kBlockThreads + 1u];
+    __shared__ uint32_t s_peer[kBlockThreads + 1u];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t base = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; base < n;
+         base += stride) {
+        const uint64_t i = base + tid;
+        if (i < n) {
+            s_part[tid + 1u] = parts[i];
+            if (peers) s_peer[tid + 1u] = peers[i];
         }
+        if (tid == 0u) {
+            s_part[0] = (base > 0ULL) ? parts[base - 1ULL] : 0u;
+            if (peers) s_peer[0] = (base > 0ULL) ? peers[base - 1ULL] : 0u;
+        }
+        __syncthreads();
+        if (i < n) {
+            const uint32_t part = s_part[tid + 1u];
+            if (!i || s_part[tid] != part) part_starts[part] = static_cast<uint32_t>(i);
+            if (i + 1ULL == n) part_starts[part + 1u] = static_cast<uint32_t>(n);
+            if (peers) {
+                const uint32_t peer = s_peer[tid + 1u];
+                if (!i || s_peer[tid] != peer) {
+                    peer_starts[peer] = static_cast<uint32_t>(i);
+                    if (peer_parts) peer_parts[peer] = part;
+                }
+                if (i + 1ULL == n) peer_starts[peer + 1u] = static_cast<uint32_t>(n);
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -1582,9 +1704,18 @@ int32_t WindowOrder::Build(const TqexTcrTableDesc *input, const TqexTcrWindowSpe
         if (!plan.single_packed && count) {
             if (plan.last_pass_exact_parts) {
                 if (peers != nullptr) {
-                    MarkPeerBoundariesGivenPartsKernel<<<grid, kBlockThreads, 0, stream>>>(
-                        rows, d_keys, spec->num_partition_keys, spec->num_order_keys, n, parts,
-                        peers);
+                    if (spec->num_order_keys == 1u &&
+                        keys[spec->num_partition_keys].dtype != TQEX_TCR_VARCHAR &&
+                        keys[spec->num_partition_keys].dtype != TQEX_TCR_I128) {
+                        const WinFixedColLight ord0 =
+                            MakeWinFixedColLight(keys[spec->num_partition_keys]);
+                        MarkPeerBoundariesLight1Kernel<<<grid, kBlockThreads, 0, stream>>>(
+                            rows, ord0, n, parts, peers);
+                    } else {
+                        MarkPeerBoundariesGivenPartsKernel<<<grid, kBlockThreads, 0, stream>>>(
+                            rows, d_keys, spec->num_partition_keys, spec->num_order_keys, n, parts,
+                            peers);
+                    }
                     if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
                 }
             } else {
@@ -1617,8 +1748,15 @@ int32_t WindowOrder::Build(const TqexTcrTableDesc *input, const TqexTcrWindowSpe
             if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
         }
     }
+    const bool parts_all_zero =
+        (parts != nullptr && count > 0u) &&
+        (spec->num_partition_keys == 0u ||
+         (plan.enabled && plan.single_packed && plan.partition_mask == 0ULL) ||
+         (plan.enabled && !plan.single_packed && plan.last_pass_exact_parts &&
+          plan.last_pass_part_mask == 0ULL));
     for (uint32_t *ids : {parts, peers}) {
         if (!ids) continue;
+        if (ids == parts && parts_all_zero) continue;
         size_t temp = scan_capacity;
         if (count) {
             if (HipFail(tqex_tcr_prim::InclusiveSum(scan_tmp, temp, ids, ids, n, stream)))

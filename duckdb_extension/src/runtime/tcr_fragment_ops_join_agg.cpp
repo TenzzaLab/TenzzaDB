@@ -7,6 +7,7 @@
 // Strict -std=c++11.
 
 #include "runtime/tcr_fragment_ops_join_sip.hpp"
+#include "runtime/tcr_case_enum_key.hpp"
 
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_tpch_ops.hpp"
@@ -522,6 +523,7 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
 
     // Inline peeled PROJECTION layers into copies of group keys and aggregate value expressions.
     std::vector<unique_ptr<Expression> > inlined_groups;
+    std::vector<CaseEnumKeyDict> case_enum_dicts(agg_node.groups.size());
     inlined_groups.reserve(agg_node.groups.size());
     for (size_t k = 0u; k < agg_node.groups.size(); ++k) {
         if (!agg_node.groups[k] || ExprContainsErrorFunction(*agg_node.groups[k])) {
@@ -532,6 +534,17 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
         for (size_t p = 0u; p < peeled_projs.size(); ++p) {
             if (!InlineProjIntoExprAgg(cp, *peeled_projs[p])) {
                 return false;
+            }
+        }
+        if (state.forced_variant.empty() && k < agg_node.output_types.size() &&
+            agg_node.output_types[k].id() == LogicalTypeId::VARCHAR) {
+            unique_ptr<Expression> enum_cp;
+            std::vector<std::string> enum_dict;
+            if (TryRewriteVarcharCaseToInt32Enum(*cp, enum_cp, enum_dict)) {
+                cp = std::move(enum_cp);
+                case_enum_dicts[k].active = true;
+                case_enum_dicts[k].orig_type = agg_node.output_types[k];
+                case_enum_dicts[k].dict_vals = std::move(enum_dict);
             }
         }
         if (!CanLowerStarAggExpr(*cp, ExprLoweringSite::GROUP_BY_KEY)) {
@@ -892,7 +905,9 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
         }
         out_key_ltypes[k] = eff_ltype;
 
-        uint64_t k_dom = is_unwrapped_comp ? comp_cap : IntegralTypeDomainCap(eff_ltype);
+        uint64_t k_dom = case_enum_dicts[k].active
+                             ? (static_cast<uint64_t>(case_enum_dicts[k].dict_vals.size()) + 1ULL)
+                             : (is_unwrapped_comp ? comp_cap : IntegralTypeDomainCap(eff_ltype));
         if (k_dom == 0ULL) {
             k_dom = IntegralTypeDomainCap(inlined_groups[k]->return_type);
         }
@@ -1188,7 +1203,11 @@ bool TryExecuteStarJoinAggFusion(TcrExecRuntimeState &state, const TcrExecNode &
     res.columns.reserve(nk + na);
 
     for (uint32_t k = 0u; k < nk; ++k) {
-        if (deferred_compress_exprs[k]) {
+        if (case_enum_dicts[k].active) {
+            out_key_cols[k] = RemapCaseEnumKeyColumnToVarchar(
+                state, out_key_cols[k], case_enum_dicts[k].dict_vals,
+                case_enum_dicts[k].orig_type);
+        } else if (deferred_compress_exprs[k]) {
             if (res.row_count == 0ULL) {
                 TqexTcrDType cdt = TQEX_TCR_U8;
                 TryMapLogicalTypeToBridgeDType(deferred_compress_exprs[k]->return_type, cdt);

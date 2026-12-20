@@ -23,6 +23,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/planner/expression/bound_case_expression.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -103,25 +104,52 @@ bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOp
     }
     case ExpressionClass::BOUND_CONJUNCTION:
         break;
+    case ExpressionClass::BOUND_BETWEEN: {
+        const auto &bw = expr.Cast<BoundBetweenExpression>();
+        if (!bw.input || !bw.lower || !bw.upper ||
+            !ResolveTcrType(bw.input->return_type).Supported()) return false;
+        break;
+    }
     case ExpressionClass::BOUND_OPERATOR:
         if (expr.GetExpressionType() != ExpressionType::OPERATOR_NOT &&
             expr.GetExpressionType() != ExpressionType::OPERATOR_IS_NULL &&
-            expr.GetExpressionType() != ExpressionType::OPERATOR_IS_NOT_NULL) return false;
+            expr.GetExpressionType() != ExpressionType::OPERATOR_IS_NOT_NULL &&
+            expr.GetExpressionType() != ExpressionType::OPERATOR_COALESCE) return false;
         break;
     case ExpressionClass::BOUND_FUNCTION: {
         const auto &fn = expr.Cast<BoundFunctionExpression>();
         const auto name = StringUtil::Lower(fn.function.name);
+        if (!ResolveTcrType(fn.return_type).Supported()) return false;
+        if (name == "concat" || name == "concat_ws" || name == "nullif" ||
+            name == "least" || name == "greatest" || name == "date_part" ||
+            name == "extract" || name == "date_trunc" || name == "year" ||
+            name == "month" || name == "day" || name == "hour" || name == "minute" ||
+            name == "second" || name == "+" || name == "-" || name == "*" ||
+            name == "/" || name == "%" || name == "&" || name == "|" || name == "^" ||
+            name == "add" || name == "subtract" || name == "multiply" ||
+            name == "divide" || name == "mod" || name == "abs" || name == "ceil" ||
+            name == "ceiling" || name == "floor" || name == "round" || name == "trunc") {
+            break;
+        }
         if (fn.children.empty() || !fn.children[0] ||
             fn.children[0]->return_type.id() != LogicalTypeId::VARCHAR) return false;
         if (fn.children.size() == 1u) {
             if (name != "lower" && name != "lcase" && name != "upper" && name != "ucase" &&
                 name != "trim" && name != "btrim" && name != "ltrim" && name != "rtrim" &&
                 name != "length" && name != "char_length" && name != "character_length" &&
-                name != "strlen" && name != "octet_length") return false;
+                name != "strlen" && name != "octet_length" && name != "reverse") return false;
         } else if (fn.children.size() == 2u && fn.children[1] &&
                    fn.children[1]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
                    fn.children[1]->return_type.id() == LogicalTypeId::VARCHAR) {
-            if (name != "prefix" && name != "suffix" && name != "contains") return false;
+            if (name != "prefix" && name != "suffix" && name != "contains" &&
+                name != "~~" && name != "~~*" && name != "!~~" && name != "!~~*" &&
+                name != "like_escape" && name != "ilike_escape" &&
+                name != "regexp_matches" && name != "regexp_full_match") return false;
+        } else if (name == "left" || name == "right" || name == "substr" || name == "substring" ||
+                   name == "replace" || name == "lpad" || name == "rpad" ||
+                   name == "regexp_replace" || name == "trim" || name == "btrim" ||
+                   name == "ltrim" || name == "rtrim") {
+            break;
         } else {
             return false;
         }

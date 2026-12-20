@@ -559,6 +559,14 @@ shared_ptr<TcrExecNode> LowerNodeRecursive(ClientContext &context, const Logical
                 const LogicalType &col_type =
                     ci.IsVirtualColumn() ? LogicalType::BIGINT
                                          : get.returned_types[ci.GetPrimaryIndex()];
+                {
+                    unique_ptr<Expression> check_ref =
+                        make_uniq<BoundReferenceExpression>(col_type, 0);
+                    unique_ptr<Expression> check_expr = entry.second->ToExpression(*check_ref);
+                    if (check_expr && !ValidateExprCollation(*check_expr, fail_reason)) {
+                        return nullptr;
+                    }
+                }
                 const bool can_push =
                     get.function.filter_pushdown &&
                     (!get.function.supports_pushdown_type ||

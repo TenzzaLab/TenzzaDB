@@ -968,8 +968,8 @@ int32_t TryEvalUnorderedFullPartitionFast(const TqexTcrWindowSpec *specs,
         sizeof(uint64_t) + static_cast<uint64_t>(count) * sizeof(WinHashAggSlot);
     if (soft_cap <= (4ULL << 20)) return TQEX_TCR_RA_OK;
     const uint64_t max_ht_cap = WinFloorPow2(std::min<uint64_t>(
-        WinNextPow2(std::min<uint64_t>(n, 16ULL << 20)),
-        std::min<uint64_t>(16ULL << 20, (soft_cap / 2ULL) / bytes_per_slot)));
+        WinNextPow2(std::min<uint64_t>(n, 64ULL << 20)),
+        std::min<uint64_t>(64ULL << 20, (soft_cap / 2ULL) / bytes_per_slot)));
     if (max_ht_cap < 256ULL) return TQEX_TCR_RA_OK;
 
     DefaultStreamFence fence;
@@ -1007,7 +1007,7 @@ int32_t TryEvalUnorderedFullPartitionFast(const TqexTcrWindowSpec *specs,
     WinHashAggSlot *d_states = nullptr;
     bool built = false;
 
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
         const uint64_t total_slots = ht_cap + 2ULL;
         const size_t key_bytes = static_cast<size_t>(ht_cap) * sizeof(uint64_t);
         const size_t st_bytes =
@@ -1063,7 +1063,7 @@ int32_t TryEvalUnorderedFullPartitionFast(const TqexTcrWindowSpec *specs,
             break;
         }
         if (ht_cap >= max_ht_cap) break;
-        ht_cap = std::min<uint64_t>(max_ht_cap, ht_cap * 4ULL);
+        ht_cap = (attempt == 1) ? max_ht_cap : std::min<uint64_t>(max_ht_cap, ht_cap * 4ULL);
     }
 
     if (!built) return TQEX_TCR_RA_OK; // fallback cleanly to radix sort
@@ -1389,8 +1389,8 @@ int32_t TryQualifyPartitionedTop1Hash(const TqexTcrWindowSpec *spec, const WinDe
     const uint64_t bytes_per_slot = packed32_ord ? 16ULL : 20ULL;
     if (soft_cap <= (4ULL << 20)) return TQEX_TCR_RA_OK;
     const uint64_t max_ht_cap = WinFloorPow2(std::min<uint64_t>(
-        WinNextPow2(std::min<uint64_t>(n, 16ULL << 20)),
-        std::min<uint64_t>(16ULL << 20, (soft_cap / 2ULL) / bytes_per_slot)));
+        WinNextPow2(std::min<uint64_t>(n, 64ULL << 20)),
+        std::min<uint64_t>(64ULL << 20, (soft_cap / 2ULL) / bytes_per_slot)));
     if (max_ht_cap < 256ULL) return TQEX_TCR_RA_OK;
 
     DefaultStreamFence fence;
@@ -1424,7 +1424,7 @@ int32_t TryQualifyPartitionedTop1Hash(const TqexTcrWindowSpec *spec, const WinDe
     void *d_win_ptr = nullptr;
     bool built = false;
 
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    for (int attempt = 0; attempt < 3; ++attempt) {
         const uint64_t total_slots = ht_cap + 2ULL;
         const size_t key_bytes = static_cast<size_t>(ht_cap) * sizeof(uint64_t);
         const size_t win_bytes =
@@ -1508,7 +1508,7 @@ int32_t TryQualifyPartitionedTop1Hash(const TqexTcrWindowSpec *spec, const WinDe
             break;
         }
         if (ht_cap >= max_ht_cap) break;
-        ht_cap = std::min<uint64_t>(max_ht_cap, ht_cap * 4ULL);
+        ht_cap = (attempt == 1) ? max_ht_cap : std::min<uint64_t>(max_ht_cap, ht_cap * 4ULL);
     }
 
     if (!built) return TQEX_TCR_RA_OK; // fall back to multi-pass LSD radix sort

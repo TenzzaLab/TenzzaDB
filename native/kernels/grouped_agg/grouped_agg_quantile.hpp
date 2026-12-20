@@ -7,6 +7,8 @@
 
 #include "kernels/grouped_agg/grouped_agg_internal.hpp"
 #include "kernels/grouped_agg/grouped_agg_bivariate.hpp"
+
+extern "C" uint64_t tqex_tcr_pool_idle_bytes_v1(int32_t device_id);
 #include "kernels/grouped_agg/grouped_agg_scalar_reduce.hpp"
 #include "kernels/grouped_agg/grouped_agg_ext_fused.hpp"
 
@@ -1818,11 +1820,18 @@ inline int32_t TryEvalGroupedQuantilesPackedSort(
     const uint64_t need_bytes = static_cast<uint64_t>(num_rows) * sizeof(PackedT) * 2ULL +
                                 static_cast<uint64_t>(rtmp_est) +
                                 out_groups * 2ULL * sizeof(uint32_t) + (16ULL << 20);
-    const auto &prof = tqex_hw::GetGpuDeviceProfile(-1);
+    int32_t cur_dev = 0;
+    (void)hipGetDevice(&cur_dev);
+    const auto &prof = tqex_hw::GetGpuDeviceProfile(cur_dev);
     size_t free_b = 0u, total_b = 0u;
     uint64_t soft_cap = (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL) : (2ULL << 30);
-    if (!HipFail(hipMemGetInfo(&free_b, &total_b)) && free_b > 0u) {
-        soft_cap = prof.ScratchSoftCapBytes(static_cast<uint64_t>(free_b));
+    if (!HipFail(hipMemGetInfo(&free_b, &total_b))) {
+        const uint64_t eff_free =
+            static_cast<uint64_t>(free_b) + tqex_tcr_pool_idle_bytes_v1(cur_dev);
+        if (eff_free > 0ULL) {
+            const uint64_t min_res = std::min<uint64_t>(prof.ScratchReserveBytes(), 512ULL << 20);
+            soft_cap = (eff_free > min_res) ? (eff_free - min_res) : 0ULL;
+        }
     }
     if (need_bytes > soft_cap || (tracker.budget_bytes > 0ULL && !tracker.CanReserve(need_bytes))) {
         return TQEX_GAGG_OK;
@@ -2290,6 +2299,13 @@ inline int32_t EvalQuantileBatch(hipStream_t stream, uint8_t *h_meta, const Gagg
             return EvalGroupedNumericQuantilesCountingScatter<uint32_t, kQuantileSmemLimitU32>(
                 stream, h_meta, ad, ext_specs, q_indices, q_count, aggs, d_row_gids_or_null,
                 num_rows, out_groups, destinations, finished, tracker);
+        }
+        if (out_groups > 64ULL && out_groups <= 65535ULL) {
+            bool d64_handled = false;
+            const int32_t drc = TryEvalGroupedQuantilesDirect64Sort(
+                stream, h_meta, ad, ext_specs, q_indices, q_count, aggs, d_row_gids_or_null,
+                num_rows, out_groups, destinations, finished, tracker, d64_handled);
+            if (drc != TQEX_GAGG_OK || d64_handled) return drc;
         }
         return EvalGroupedNumericQuantilesCountingScatter<uint64_t, kQuantileSmemLimitU64>(
             stream, h_meta, ad, ext_specs, q_indices, q_count, aggs, d_row_gids_or_null, num_rows,

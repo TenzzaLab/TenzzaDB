@@ -21,6 +21,7 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -39,31 +40,19 @@ uint64_t EstimateGroupedAggNdv(TcrExecRuntimeState &state, const TcrExecNode &ag
 
 namespace {
 
-// Unwraps non-try lossless widening casts into DOUBLE (from I8/I16/I32/U8/U16/U32/F32)
-// or FLOAT (from I8/I16/U8/U16) so extended numeric aggregates read narrow source columns
-// natively without materializing widened float buffers.
+// Unwraps non-try lossless widening casts into DOUBLE/FLOAT so extended numeric aggregates
+// read narrow source columns natively without materializing widened float buffers.
 const Expression &PeelLosslessFloatCast(const Expression &expr) {
     const Expression *cur = &expr;
     while (cur->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
         const BoundCastExpression &cast = cur->Cast<BoundCastExpression>();
-        if (cast.try_cast || !cast.child) {
-            break;
-        }
-        const LogicalTypeId dst_id = cast.return_type.id();
-        const LogicalTypeId src_id = cast.child->return_type.id();
-        const bool lossless_to_f64 =
-            (dst_id == LogicalTypeId::DOUBLE) &&
-            (src_id == LogicalTypeId::TINYINT || src_id == LogicalTypeId::SMALLINT ||
-             src_id == LogicalTypeId::INTEGER || src_id == LogicalTypeId::UTINYINT ||
-             src_id == LogicalTypeId::USMALLINT || src_id == LogicalTypeId::UINTEGER ||
-             src_id == LogicalTypeId::FLOAT);
-        const bool lossless_to_f32 =
-            (dst_id == LogicalTypeId::FLOAT) &&
-            (src_id == LogicalTypeId::TINYINT || src_id == LogicalTypeId::SMALLINT ||
-             src_id == LogicalTypeId::UTINYINT || src_id == LogicalTypeId::USMALLINT);
-        if (!lossless_to_f64 && !lossless_to_f32) {
-            break;
-        }
+        if (cast.try_cast || !cast.child) break;
+        const LogicalTypeId d = cast.return_type.id(), s = cast.child->return_type.id();
+        const bool ok_f32 = (s == LogicalTypeId::TINYINT || s == LogicalTypeId::SMALLINT ||
+                             s == LogicalTypeId::UTINYINT || s == LogicalTypeId::USMALLINT);
+        const bool ok_f64 = ok_f32 || s == LogicalTypeId::INTEGER ||
+                            s == LogicalTypeId::UINTEGER || s == LogicalTypeId::FLOAT;
+        if (!((d == LogicalTypeId::DOUBLE && ok_f64) || (d == LogicalTypeId::FLOAT && ok_f32))) break;
         cur = cast.child.get();
     }
     return *cur;
@@ -72,47 +61,31 @@ const Expression &PeelLosslessFloatCast(const Expression &expr) {
 inline void SetExtExprInstr(TqexExprInstr &ins, uint8_t opcode, uint8_t dst, uint8_t s0,
                             uint8_t s1, uint8_t s2, uint8_t dtype, int64_t imm_i64 = 0LL) {
     std::memset(&ins, 0, sizeof(ins));
-    ins.opcode = opcode;
-    ins.dst_reg = dst;
-    ins.src0_reg = s0;
-    ins.src1_reg = s1;
-    ins.src2_reg = s2;
-    ins.result_type = dtype;
-    ins.imm_i64 = imm_i64;
+    ins.opcode = opcode; ins.dst_reg = dst; ins.src0_reg = s0; ins.src1_reg = s1;
+    ins.src2_reg = s2; ins.result_type = dtype; ins.imm_i64 = imm_i64;
 }
 
 TcrDeviceTable MakeEmptySchemaTable(const vector<LogicalType> &types,
                                     const vector<ColumnBinding> &bindings, int32_t device_id) {
     TcrDeviceTable empty;
-    empty.row_count = 0ULL;
-    empty.device_id = device_id;
-    empty.bindings = bindings;
+    empty.row_count = 0ULL; empty.device_id = device_id; empty.bindings = bindings;
     empty.columns.reserve(types.size());
     for (size_t c = 0u; c < types.size(); ++c) {
         TqexTcrDType dt = TQEX_TCR_I64;
-        if (!TryMapLogicalTypeToBridgeDType(types[c], dt)) {
-            dt = TQEX_TCR_I64;
-        }
-        empty.columns.push_back(
-            AllocateDeviceColumn(types[c], dt, 0ULL, 0ULL, true, device_id));
+        if (!TryMapLogicalTypeToBridgeDType(types[c], dt)) dt = TQEX_TCR_I64;
+        empty.columns.push_back(AllocateDeviceColumn(types[c], dt, 0ULL, 0ULL, true, device_id));
     }
     return empty;
 }
 
 void ShareInputFilterBitmask(const TcrDeviceTable &src, TcrDeviceTable &dst) {
     dst.has_filter_bitmask = src.has_filter_bitmask;
-    if (src.has_filter_bitmask) {
-        dst.filter_bitmask = src.filter_bitmask.Share();
-    } else {
-        dst.filter_bitmask.Reset();
-    }
+    if (src.has_filter_bitmask) dst.filter_bitmask = src.filter_bitmask.Share();
+    else dst.filter_bitmask.Reset();
     dst.has_filter_surviving_count = src.has_filter_surviving_count;
     dst.filter_surviving_count = src.filter_surviving_count;
-    if (!src.filter_surviving_row_ids.Empty()) {
-        dst.filter_surviving_row_ids = src.filter_surviving_row_ids.Share();
-    } else {
-        dst.filter_surviving_row_ids.Reset();
-    }
+    if (!src.filter_surviving_row_ids.Empty()) dst.filter_surviving_row_ids = src.filter_surviving_row_ids.Share();
+    else dst.filter_surviving_row_ids.Reset();
 }
 
 void RecordExecutedAggVariant(TcrExecRuntimeState &state, int32_t executed_variant,
@@ -2250,6 +2223,13 @@ void ExecuteSingleGroupingSetAgg(TcrExecRuntimeState &state, const TcrExecNode &
 }
 
 } // namespace
+} // namespace tqex
+} // namespace duckdb
+
+#include "runtime/tcr_agg_ext_peel.hpp"
+
+namespace duckdb {
+namespace tqex {
 
 TcrDeviceTable ConcatTcrTablesOnGpu(TcrExecRuntimeState &state,
                                     std::vector<TcrDeviceTable> &tables,
@@ -2307,8 +2287,9 @@ bool TryExecuteExtendedOrGroupingSetsAggregate(TcrExecRuntimeState &state,
         return false;
     }
 
-    TcrDeviceTable input = precomputed_input_or_null ? std::move(*precomputed_input_or_null)
-                                                      : ExecuteTcrExecNode(state, *node.children[0]);
+    TcrDeviceTable input;
+    if (precomputed_input_or_null) input = std::move(*precomputed_input_or_null);
+    else if (!TryEvalPeeledProjInput(state, node, input)) input = ExecuteTcrExecNode(state, *node.children[0]);
     EnsureHostTableUploadedToGpu(state, input);
 
     const size_t G = node.groups.size();

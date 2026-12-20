@@ -36,12 +36,12 @@ inline Limits DeviceLimits(uint64_t physical, uint64_t cache_override, uint64_t 
             ? std::min<uint64_t>(
                   ceiling,
                   std::max<uint64_t>(std::min<uint64_t>(512ULL * MiB, physical / 2u),
-                                     physical / 8u))
+                                     physical / 6u))
             : (2048ULL * MiB);
     uint64_t cache = cache_override ? cache_override : default_cache;
     if (live_limit) cache = std::min(cache, live_limit / 4u);
     const uint64_t block_cap =
-        physical ? std::max<uint64_t>(512ULL * MiB, physical / 10u) : (1024ULL * MiB);
+        physical ? std::max<uint64_t>(512ULL * MiB, physical / 8u) : (1024ULL * MiB);
     const uint64_t block = std::min<uint64_t>(cache, block_cap);
     const uint64_t margin =
         physical
@@ -56,7 +56,14 @@ inline Limits DeviceLimits(uint64_t physical, uint64_t cache_override, uint64_t 
 // so cold resident column loads and warm scratch reuse coexist without hitting OS headroom limits.
 inline uint64_t SoftHeadroomBytes(uint64_t physical, uint64_t reserve) {
     if (!physical) return reserve;
-    return std::min<uint64_t>(3328ULL * MiB, std::max<uint64_t>(reserve, physical / 8u));
+    return std::min<uint64_t>(3584ULL * MiB, std::max<uint64_t>(reserve, physical / 7u));
+}
+
+// Soft free-VRAM floor below which warm TcrPool slabs yield headroom on new slab misses or
+// cold store uploads; stays below SoftHeadroomBytes so idle non-TCR caches drain first.
+inline uint64_t TcrSoftHeadroomBytes(uint64_t physical, uint64_t reserve) {
+    if (!physical) return reserve;
+    return std::min<uint64_t>(2048ULL * MiB, std::max<uint64_t>(reserve, physical / 12u));
 }
 
 // Small allocations share a slab. Round larger requests to the next quarter

@@ -240,7 +240,7 @@ static void EnsureVramHeadroomOutsideLock(size_t incoming_bytes, uint64_t raw_re
         }
         if (static_cast<uint64_t>(free_b) < soft_need) {
             const size_t soft_keep = static_cast<size_t>(
-                std::min<uint64_t>(1024ULL << 20, total_u64 / 24ULL));
+                std::min<uint64_t>(512ULL << 20, total_u64 / 48ULL));
             TryTrimOptionalTcrPool(0, soft_keep);
             if (hipMemGetInfo(&free_b, &total_b) != hipSuccess || total_b == 0u) {
                 (void)hipGetLastError();

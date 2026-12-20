@@ -24,7 +24,8 @@ struct PreparedFrame {
     WinDeviceCol val_col{};
     int32_t fn = 0;
     bool offset_rows = false, extreme_rows = false, out_is_varchar = false;
-    bool need_peer = false, use_i128_prefix = false, use_interval_prefix = false;
+    bool need_peer = false, use_i128_prefix = false, use_i64_fast_sum = false;
+    bool use_i64_valid_fast_sum = false, use_interval_prefix = false;
     bool use_float_prefix = false, is_minmax = false, use_rmq = false, count_values = false;
     uint64_t rmq_blocks = 0;
     uint32_t rmq_levels = 0;
@@ -195,7 +196,13 @@ int32_t PreparedFrame::Prepare(const TqexTcrTableDesc *input_table, const TqexTc
     need_peer = fn == TQEX_WIN_RANK || fn == TQEX_WIN_DENSE_RANK || IsRelativeRank(fn) ||
                            (fn >= TQEX_WIN_SUM_I128 && !offset_rows && fn != TQEX_WIN_NTILE &&
                             spec->frame_kind == TQEX_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT);
-    use_i128_prefix = IsIntegralSum(fn, val_col.dtype);
+    const bool fast_i64_sum =
+        IsFastRunningSumI64Eligible(*spec, bounds, val_col, dst_out->dtype, n);
+    const bool col_has_null_buf =
+        (val_col.valid_bits != nullptr) || (val_col.valid_u8 != nullptr);
+    use_i64_fast_sum = fast_i64_sum && !col_has_null_buf;
+    use_i64_valid_fast_sum = fast_i64_sum && col_has_null_buf;
+    use_i128_prefix = IsIntegralSum(fn, val_col.dtype) && !fast_i64_sum;
     use_interval_prefix = fn == TQEX_WIN_AVG_INTERVAL;
     use_float_prefix =
         (fn == TQEX_WIN_SUM_F64 || fn == TQEX_WIN_AVG) && !IsIntLikeDType(val_col.dtype);
@@ -239,6 +246,24 @@ int32_t PreparedFrame::Prepare(const TqexTcrTableDesc *input_table, const TqexTc
                 AddIntervalPrefix{}, n_sz, nullptr)))
             return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
         max_temp = std::max(max_temp, t);
+    } else if (use_i64_fast_sum) {
+        t = 0u;
+        if (HipFail(tqex_tcr_prim::InclusiveScanByKey(
+                nullptr, t, static_cast<const uint32_t *>(nullptr),
+                static_cast<const int64_t *>(nullptr), static_cast<int64_t *>(nullptr),
+                PlusI64Op{}, n_sz, nullptr))) {
+            return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+        }
+        max_temp = std::max(max_temp, t);
+    } else if (use_i64_valid_fast_sum) {
+        t = 0u;
+        if (HipFail(tqex_tcr_prim::InclusiveScanByKey(
+                nullptr, t, static_cast<const uint32_t *>(nullptr),
+                static_cast<const I64SumValidState *>(nullptr),
+                static_cast<I64SumValidState *>(nullptr), PlusI64SumValidOp{}, n_sz, nullptr))) {
+            return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+        }
+        max_temp = std::max(max_temp, t);
     } else if (use_i128_prefix) {
         t = 0u;
         if (HipFail(tqex_tcr_prim::InclusiveScanByKey(
@@ -262,11 +287,13 @@ int32_t PreparedFrame::Prepare(const TqexTcrTableDesc *input_table, const TqexTc
     temp_alloc = AlignUp(max_temp + kTempHeadroomBytes);
     rmq_st_count =
         use_rmq ? (static_cast<size_t>(rmq_levels) * static_cast<size_t>(rmq_blocks)) : 0u;
-    if (!AddRegion(need_dev, n_sz, sizeof(uint8_t)) ||
+    if ((!use_i64_fast_sum && !AddRegion(need_dev, n_sz, sizeof(uint8_t))) ||
         !AddRegion(need_dev, 1u, sizeof(uint32_t)) ||
         !AddRegion(need_dev, temp_alloc, 1u) ||
         (count_values && !AddRegion(need_dev, n_sz, sizeof(uint64_t))) ||
         (use_interval_prefix && !AddRegion(need_dev, n_sz, sizeof(IntervalPrefix))) ||
+        (use_i64_fast_sum && !AddRegion(need_dev, n_sz, sizeof(int64_t))) ||
+        (use_i64_valid_fast_sum && !AddRegion(need_dev, n_sz, sizeof(I64SumValidState))) ||
         (use_i128_prefix && !AddRegion(need_dev, n_sz, sizeof(I128SumState))) ||
         (use_float_prefix && !AddRegion(need_dev, n_sz, sizeof(FloatSumState))) ||
         (use_rmq && (!AddRegion(need_dev, n_sz, rmq_elem_sz) ||
@@ -292,13 +319,15 @@ int32_t PreparedFrame::Evaluate(const TqexTcrWindowSpec *spec, uint64_t n, TqexT
     auto *d_part_starts = order.part_starts;
     auto *d_peer_id = order.peers;
     auto *d_peer_starts = order.peer_starts;
-    auto *d_out_valid_flags = ba.Alloc<uint8_t>(n_sz);
+    auto *d_out_valid_flags = use_i64_fast_sum ? nullptr : ba.Alloc<uint8_t>(n_sz);
     auto *d_any_null = ba.Alloc<uint32_t>(1u);
     void *d_temp = ba.AllocBytes(temp_alloc);
     // Inclusive scans overwrite their prepared values; the original input
     // column remains available for exact non-finite and overflow handling.
     auto *d_cnt_inc = count_values ? ba.Alloc<uint64_t>(n_sz) : nullptr;
     auto *d_interval = use_interval_prefix ? ba.Alloc<IntervalPrefix>(n_sz) : nullptr;
+    auto *d_i64_inc = use_i64_fast_sum ? ba.Alloc<int64_t>(n_sz) : nullptr;
+    auto *d_i64_valid_inc = use_i64_valid_fast_sum ? ba.Alloc<I64SumValidState>(n_sz) : nullptr;
     auto *d_i128_inc = use_i128_prefix ? ba.Alloc<I128SumState>(n_sz) : nullptr;
     auto *d_f64_inc = use_float_prefix ? ba.Alloc<FloatSumState>(n_sz) : nullptr;
     void *d_rmq_vals = use_rmq ? ba.AllocBytes(n_sz * rmq_elem_sz) : nullptr;
@@ -309,8 +338,9 @@ int32_t PreparedFrame::Evaluate(const TqexTcrWindowSpec *spec, uint64_t n, TqexT
     auto *d_vlen = out_is_varchar ? ba.Alloc<uint32_t>(n_sz + 1u) : nullptr;
     auto *d_vmeta = out_is_varchar ? ba.Alloc<VarcharGatherMeta>(1u) : nullptr;
 
-    if (!d_out_valid_flags || !d_any_null || !d_temp ||
+    if ((!use_i64_fast_sum && !d_out_valid_flags) || !d_any_null || !d_temp ||
         (count_values && !d_cnt_inc) || (use_interval_prefix && !d_interval) ||
+        (use_i64_fast_sum && !d_i64_inc) || (use_i64_valid_fast_sum && !d_i64_valid_inc) ||
         (use_i128_prefix && !d_i128_inc) || (use_float_prefix && !d_f64_inc) ||
         (use_rmq && (!d_rmq_vals || !d_rmq_pref || !d_rmq_suff || !d_rmq_st)) ||
         (out_is_varchar && (!d_src_row_ids || !d_vlen || !d_vmeta))) {
@@ -322,7 +352,9 @@ int32_t PreparedFrame::Evaluate(const TqexTcrWindowSpec *spec, uint64_t n, TqexT
 
     // RMQ and variable-width gathers reuse the prefix region. Other
     // read-only operators leave a previously computed prefix intact.
-    if (use_rmq || out_is_varchar) prefix.kind = FramePrefix::NONE;
+    if (use_rmq || out_is_varchar || use_i64_fast_sum || use_i64_valid_fast_sum) {
+        prefix.kind = FramePrefix::NONE;
+    }
     bool all_valid_out = false;
     if (IsRelativeRank(fn) || fn == TQEX_WIN_NTILE) {
         const auto rc = EvalDistributionWindow(order, fn, val_col, n, *dst_out, d_out_valid_flags, d_any_null);
@@ -426,6 +458,15 @@ int32_t PreparedFrame::Evaluate(const TqexTcrWindowSpec *spec, uint64_t n, TqexT
             d_peer_starts, d_interval, n, static_cast<TqexTcrI128 *>(dst_out->data),
             d_out_valid_flags, d_any_null);
         if (HipFail(hipGetLastError())) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+    } else if (use_i64_fast_sum) {
+        const auto rc = EvalRunningSumI64Window(order, val_col, n, d_i64_inc, d_temp, temp_alloc,
+                                                *dst_out);
+        if (rc != TQEX_TCR_RA_OK) return rc;
+        all_valid_out = true;
+    } else if (use_i64_valid_fast_sum) {
+        const auto rc = EvalRunningSumI64ValidWindow(order, val_col, n, d_i64_valid_inc, d_temp,
+                                                     temp_alloc, *dst_out, d_out_valid_flags);
+        if (rc != TQEX_TCR_RA_OK) return rc;
     } else if (use_i128_prefix) {
         const auto kind = fn == TQEX_WIN_AVG_TIME_TZ ? FramePrefix::TIMETZ : FramePrefix::INTEGER;
         const bool reuse = prefix.Reuse(kind, spec->value_col_idx, d_i128_inc);

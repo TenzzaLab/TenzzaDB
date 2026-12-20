@@ -2914,6 +2914,12 @@ extern "C" TQEX_TCR_INTERNAL_EXPORT void tqex_tcr_pool_trim_v1(size_t keep_bytes
     FreeDevicePtrList(to_free);
 }
 
+extern "C" TQEX_TCR_INTERNAL_EXPORT uint64_t tqex_tcr_pool_idle_bytes_v1(int32_t device_id) {
+    auto &tr = DeviceAllocTracker();
+    std::lock_guard<std::mutex> lk(tr.mu);
+    return ArenaIdleBytesLocked(tr, device_id);
+}
+
 extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, int32_t device_id) {
     using namespace tqex_tcr_core;
     if (!d_ptr_out) return TQEX_TCR_ERR_INVALID_ARG;
@@ -2992,32 +2998,41 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
         size_t free_b = 0u, total_b = 0u;
         if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && total_b > 0u) {
             const uint64_t reserve = DeviceLimits(total_b, 0u, 0u).reserve;
-            const uint64_t soft_reserve = SoftHeadroomBytes(static_cast<uint64_t>(total_b), reserve);
+            const uint64_t soft_reserve =
+                SoftHeadroomBytes(static_cast<uint64_t>(total_b), reserve);
             if (slab_sz > need_bytes &&
                 static_cast<uint64_t>(free_b) < WithMargin(alloc_bytes, soft_reserve)) {
                 slab_sz = need_bytes;
                 alloc_bytes = need_bytes;
             }
+            bool drained_non_tcr = false;
             const uint64_t soft_need = WithMargin(alloc_bytes, soft_reserve);
-            if (static_cast<uint64_t>(free_b) < soft_need) {
-                const uint64_t soft_deficit = soft_need - static_cast<uint64_t>(free_b);
-                const uint64_t soft_trimmed =
-                    TrimTcrPoolForDeviceByBytes(tr, device_id, soft_deficit);
-                if (soft_trimmed > 0ULL) {
-                    (void)ValidateDeviceFast(device_id, /*ensure_current=*/true);
-                    if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
-                        (void)hipGetLastError();
+            if (device_id == 0 && static_cast<uint64_t>(free_b) < soft_need) {
+                tqex_gpu_store_internal::DrainNonTcrIdleScratchPools();
+                drained_non_tcr = true;
+                if (use_pool) {
+                    std::lock_guard<std::mutex> lk(tr.mu);
+                    void *reclaimed = ArenaAllocLocked(tr, device_id, bytes, need_bytes);
+                    if (reclaimed != nullptr) {
+                        reservation.ReleaseLocked();
+                        *d_ptr_out = reclaimed;
+                        return TQEX_TCR_OK;
                     }
+                }
+                (void)ValidateDeviceFast(device_id, /*ensure_current=*/true);
+                if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
+                    (void)hipGetLastError();
                 }
             }
             const uint64_t need = WithMargin(alloc_bytes, reserve);
             if (static_cast<uint64_t>(free_b) < need) {
-                if (device_id == 0) {
+                if (device_id == 0 && !drained_non_tcr) {
                     tqex_gpu_store_internal::DrainNonTcrIdleScratchPools();
                     if (use_pool) {
                         std::lock_guard<std::mutex> lk(tr.mu);
                         void *reclaimed = ArenaAllocLocked(tr, device_id, bytes, need_bytes);
                         if (reclaimed != nullptr) {
+                            reservation.ReleaseLocked();
                             *d_ptr_out = reclaimed;
                             return TQEX_TCR_OK;
                         }
@@ -3067,6 +3082,7 @@ extern "C" int32_t tqex_tcr_device_alloc_v1(uint64_t bytes, void **d_ptr_out, in
                 std::lock_guard<std::mutex> lk(tr.mu);
                 void *reclaimed = ArenaAllocLocked(tr, device_id, bytes, need_bytes);
                 if (reclaimed != nullptr) {
+                    reservation.ReleaseLocked();
                     *d_ptr_out = reclaimed;
                     return TQEX_TCR_OK;
                 }
@@ -3172,13 +3188,9 @@ extern "C" int32_t tqex_tcr_device_free_v1(void *d_ptr, int32_t device_id) {
                 size_t free_b = 0u, total_b = 0u;
                 if (hipMemGetInfo(&free_b, &total_b) != hipSuccess) {
                     (void)hipGetLastError();
-                } else {
-                    const uint64_t trim_floor = tqex_workspace::SoftHeadroomBytes(
-                        static_cast<uint64_t>(total_b), cfg.reserve_bytes);
-                    if (static_cast<uint64_t>(free_b) < trim_floor) {
-                        (void)TrimTcrPoolForDeviceByBytes(
-                            tr, device_id, trim_floor - static_cast<uint64_t>(free_b));
-                    }
+                } else if (static_cast<uint64_t>(free_b) < cfg.reserve_bytes) {
+                    (void)TrimTcrPoolForDeviceByBytes(
+                        tr, device_id, cfg.reserve_bytes - static_cast<uint64_t>(free_b));
                 }
             }
         }

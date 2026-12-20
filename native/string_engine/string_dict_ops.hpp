@@ -412,7 +412,7 @@ __global__ void DictBroadcastVarcharCopyKernel(DictPushdownDev dp,
         if (!LookupRowDictEntryDev(dp, row, &s_cache, eid)) continue;
         const uint32_t rlen = d_entry_len[eid];
         if (rlen == 0u) continue;
-        CopyBytesSimple(dst_bytes + dst_offsets[row], d_entry_bytes + d_entry_off[eid], rlen);
+        HybridCopyBytesFastDev(dst_bytes + dst_offsets[row], d_entry_bytes + d_entry_off[eid], rlen);
     }
 }
 
@@ -1382,6 +1382,13 @@ __device__ __forceinline__ int64_t EvalFusedChainI64SpanDev(const FusedChainDevP
 __device__ __forceinline__ bool EvalFusedChainBoolSpanDev(const FusedChainDevParams &pr,
                                                           const uint8_t *p, uint32_t len,
                                                           bool &unsup_out) {
+    if (pr.trim_side_flags != 0u) {
+        uint32_t ro = 0u, rl = 0u;
+        tqex_utf8_case::ComputeTrimWsSpan(p, len, (pr.trim_side_flags & 1u) != 0u,
+                                          (pr.trim_side_flags & 2u) != 0u, ro, rl);
+        p += ro;
+        len = rl;
+    }
     bool hit = false;
     if (pr.chain_kind == TQEX_STR_CHAIN_LOWER_LIKE) {
         hit = EvalCaseFoldLikeSpanDev<false>(p, len, pr.d_arg0, pr.arg0_len, unsup_out);
@@ -1398,7 +1405,8 @@ template <bool Write>
 __device__ __forceinline__ bool EvalFusedChainVarcharSpanDev(const FusedChainDevParams &pr,
                                                              const uint8_t *p, uint32_t len,
                                                              uint8_t *dst, uint32_t &out_len,
-                                                             bool &unsup_out, bool &ovf_out) {
+                                                             bool &unsup_out, bool &ovf_out,
+                                                             uint32_t known_out_len = 0xFFFFFFFFu) {
     out_len = 0u;
     unsup_out = false;
     ovf_out = false;
@@ -1411,12 +1419,15 @@ __device__ __forceinline__ bool EvalFusedChainVarcharSpanDev(const FusedChainDev
         const bool to_up = (pr.chain_kind == TQEX_STR_CHAIN_UPPER_TRIM_WS);
         uint32_t ro = 0u, rl = 0u;
         tqex_utf8_case::ComputeTrimWsSpan(p, len, t_left, t_right, ro, rl);
-        uint32_t ml = 0u;
-        const bool ok = to_up ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, ml)
-                              : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, ml);
-        if (!ok) {
-            unsup_out = true;
-            return false;
+        uint32_t ml = known_out_len;
+        if constexpr (!Write) {
+            const bool ok = to_up ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, ml)
+                                  : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, ml);
+            if (!ok) { unsup_out = true; return false; }
+        } else if (ml == 0xFFFFFFFFu) {
+            const bool ok = to_up ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, ml)
+                                  : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, ml);
+            if (!ok) { unsup_out = true; return false; }
         }
         out_len = ml;
         if constexpr (Write) {
@@ -1432,12 +1443,15 @@ __device__ __forceinline__ bool EvalFusedChainVarcharSpanDev(const FusedChainDev
         const bool to_up = (pr.chain_kind == TQEX_STR_CHAIN_UPPER_TRIM_CHARS);
         uint32_t ro = 0u, rl = 0u;
         tqex_utf8_case::ComputeTrimCharsSpan(p, len, pr.trim_spec, t_left, t_right, ro, rl);
-        uint32_t ml = 0u;
-        const bool ok = to_up ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, ml)
-                              : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, ml);
-        if (!ok) {
-            unsup_out = true;
-            return false;
+        uint32_t ml = known_out_len;
+        if constexpr (!Write) {
+            const bool ok = to_up ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, ml)
+                                  : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, ml);
+            if (!ok) { unsup_out = true; return false; }
+        } else if (ml == 0xFFFFFFFFu) {
+            const bool ok = to_up ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, ml)
+                                  : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, ml);
+            if (!ok) { unsup_out = true; return false; }
         }
         out_len = ml;
         if constexpr (Write) {
@@ -1455,16 +1469,16 @@ __device__ __forceinline__ bool EvalFusedChainVarcharSpanDev(const FusedChainDev
         bool valid_u8 = true;
         ComputeTrimCharsAfterCaseSpanDev(p, len, pr.trim_spec, to_up, t_left, t_right, ro, rl,
                                          valid_u8);
-        if (!valid_u8) {
-            unsup_out = true;
-            return false;
-        }
-        uint32_t ml = 0u;
-        const bool ok = to_up ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, ml)
-                              : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, ml);
-        if (!ok) {
-            unsup_out = true;
-            return false;
+        if (!valid_u8) { unsup_out = true; return false; }
+        uint32_t ml = known_out_len;
+        if constexpr (!Write) {
+            const bool ok = to_up ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, ml)
+                                  : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, ml);
+            if (!ok) { unsup_out = true; return false; }
+        } else if (ml == 0xFFFFFFFFu) {
+            const bool ok = to_up ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p + ro, rl, ml)
+                                  : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p + ro, rl, ml);
+            if (!ok) { unsup_out = true; return false; }
         }
         out_len = ml;
         if constexpr (Write) {
@@ -1487,19 +1501,22 @@ __device__ __forceinline__ bool EvalFusedChainVarcharSpanDev(const FusedChainDev
         tqex_utf8_case::ComputeLeftRightSpanUtf8(p + tro, trl, pr.slice_len, false, lro, lrl);
         out_len = lrl;
         if constexpr (Write) {
-            if (lrl > 0u) CopyBytesSimple(dst, p + tro + lro, lrl);
+            if (lrl > 0u) HybridCopyBytesFastDev(dst, p + tro + lro, lrl);
         }
         return true;
     }
     case TQEX_STR_CHAIN_SLICE_LOWER:
     case TQEX_STR_CHAIN_SLICE_UPPER: {
         const bool to_up = (pr.chain_kind == TQEX_STR_CHAIN_SLICE_UPPER);
-        uint32_t ml = 0u;
-        const bool ok = to_up ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p, len, ml)
-                              : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p, len, ml);
-        if (!ok) {
-            unsup_out = true;
-            return false;
+        uint32_t ml = known_out_len;
+        if constexpr (!Write) {
+            const bool ok = to_up ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p, len, ml)
+                                  : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p, len, ml);
+            if (!ok) { unsup_out = true; return false; }
+        } else if (ml == 0xFFFFFFFFu) {
+            const bool ok = to_up ? tqex_utf8_case::MeasureUtf8CaseSpan<true>(p, len, ml)
+                                  : tqex_utf8_case::MeasureUtf8CaseSpan<false>(p, len, ml);
+            if (!ok) { unsup_out = true; return false; }
         }
         out_len = ml;
         if constexpr (Write) {
@@ -1520,7 +1537,7 @@ __device__ __forceinline__ bool EvalFusedChainVarcharSpanDev(const FusedChainDev
         }
         out_len = rl;
         if constexpr (Write) {
-            if (rl > 0u) CopyBytesSimple(dst, p + ro, rl);
+            if (rl > 0u) HybridCopyBytesFastDev(dst, p + ro, rl);
         }
         return true;
     }
@@ -1535,7 +1552,7 @@ __device__ __forceinline__ bool EvalFusedChainVarcharSpanDev(const FusedChainDev
         }
         out_len = rl;
         if constexpr (Write) {
-            if (rl > 0u) CopyBytesSimple(dst, p + ro, rl);
+            if (rl > 0u) HybridCopyBytesFastDev(dst, p + ro, rl);
         }
         return true;
     }
@@ -1695,14 +1712,17 @@ __global__ void FusedChainDictVarcharWriteKernel(DictPushdownDev dp, FusedChainD
     for (uint32_t eid = blockIdx.x * kBlockThreads + threadIdx.x; eid < n;
          eid += gridDim.x * kBlockThreads) {
         if (d_entry_err != nullptr && d_entry_err[eid] != 0u) continue;
+        const uint32_t e0 = d_entry_off[eid];
+        const uint32_t klen = d_entry_off[eid + 1u] - e0;
+        if (klen == 0u) continue;
         const uint8_t *ptr = nullptr;
         uint32_t len = 0u;
         if (!ReadDictEntryDev(dp, eid, ptr, len)) continue;
         uint32_t olen = 0u;
         bool unsup = false;
         bool ovf = false;
-        (void)EvalFusedChainVarcharSpanDev<true>(pr, ptr, len, d_entry_bytes + d_entry_off[eid],
-                                                 olen, unsup, ovf);
+        (void)EvalFusedChainVarcharSpanDev<true>(pr, ptr, len, d_entry_bytes + e0,
+                                                 olen, unsup, ovf, klen);
     }
 }
 
@@ -1816,18 +1836,19 @@ __global__ void FusedChainRowVarcharMeasureKernel(ExtStrInputDev src, FusedChain
     __shared__ uint64_t s_bytes[kBlockThreads];
     __shared__ BlockVNativeSegCache s_cache;
     const uint32_t tid = threadIdx.x;
+    const bool need_seg_cache = (src.kind == kInVNativeNoFsst || src.kind == kInVNativeFsst);
     if (blockIdx.x == 0u && tid == 0u) dst_offsets[0] = 0u;
     uint32_t l_null = 0u;
     uint32_t l_err = 0u;
     uint64_t l_bytes = 0ULL;
     for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
          br += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
-        LoadBlockVNativeSegCache(src, br, row_count, s_cache);
+        if (need_seg_cache) LoadBlockVNativeSegCache(src, br, row_count, s_cache);
         const uint64_t row = br + tid;
         uint8_t vf = 0u;
         if (row < row_count) {
             ExtStrRowRawOrFsst sp{};
-            if (ReadExtStrRowSpanCachedDev(src, row, &s_cache, sp)) {
+            if (ReadExtStrRowSpanCachedDev(src, row, need_seg_cache ? &s_cache : nullptr, sp)) {
                 vf = 1u;
                 uint32_t olen = 0u;
                 bool unsup = false;
@@ -1858,7 +1879,7 @@ __global__ void FusedChainRowVarcharMeasureKernel(ExtStrInputDev src, FusedChain
                 l_null = 1u;
             }
         }
-        PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
+        if (dst_valid != nullptr) PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
     }
     if (l_null != 0u) atomicOr(&d_flags[0], 1u);
     if (l_err != 0u) atomicOr(&d_flags[1], l_err);
@@ -1872,26 +1893,31 @@ __global__ void FusedChainRowVarcharWriteKernel(ExtStrInputDev src, FusedChainDe
                                                 uint8_t *__restrict__ dst_bytes) {
     __shared__ BlockVNativeSegCache s_cache;
     const uint32_t tid = threadIdx.x;
+    const bool need_seg_cache = (src.kind == kInVNativeNoFsst || src.kind == kInVNativeFsst);
     for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
          br += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
-        LoadBlockVNativeSegCache(src, br, row_count, s_cache);
+        if (need_seg_cache) LoadBlockVNativeSegCache(src, br, row_count, s_cache);
         const uint64_t row = br + tid;
         if (row >= row_count) continue;
+        const uint32_t off0 = dst_offsets[row];
+        const uint32_t klen = dst_offsets[row + 1u] - off0;
+        if (klen == 0u) continue;
         ExtStrRowRawOrFsst sp{};
-        if (!ReadExtStrRowSpanCachedDev(src, row, &s_cache, sp)) continue;
-        uint8_t *dst = dst_bytes + dst_offsets[row];
+        if (!ReadExtStrRowSpanCachedDev(src, row, need_seg_cache ? &s_cache : nullptr, sp)) continue;
+        uint8_t *dst = dst_bytes + off0;
         uint32_t olen = 0u;
         bool unsup = false;
         bool ovf = false;
         if (!sp.is_fsst) {
-            (void)EvalFusedChainVarcharSpanDev<true>(pr, sp.ptr, sp.len, dst, olen, unsup, ovf);
+            (void)EvalFusedChainVarcharSpanDev<true>(pr, sp.ptr, sp.len, dst, olen, unsup, ovf,
+                                                     klen);
         } else if constexpr (AllowFsst) {
             const uint64_t dlen = ExtFsstMeasureLen64(sp.ptr, sp.len, sp.fsst_slens);
             if (dlen <= kFsstStackBufBytes) {
                 uint8_t dec[kFsstStackBufBytes];
                 const uint32_t dl = tqex_tl::FsstDecompressTo(sp.ptr, 0u, sp.len, sp.fsst_syms,
                                                               sp.fsst_slens, dec, 0u);
-                (void)EvalFusedChainVarcharSpanDev<true>(pr, dec, dl, dst, olen, unsup, ovf);
+                (void)EvalFusedChainVarcharSpanDev<true>(pr, dec, dl, dst, olen, unsup, ovf, klen);
             }
         }
     }
@@ -2220,6 +2246,7 @@ inline int32_t EvalFusedStringChainHost(const TqexTcrColumnView *src_col,
     }
 
     // Direct 2-pass exact-sizing row path (FLAT VARCHAR or dict-budget fallback).
+    const bool flat_no_nulls = (src.kind == kInFlat && src.d_valid_bits == nullptr);
     const uint64_t valid_words = (row_count + 63ULL) / 64ULL;
     ScopedTcrBuf b_off(device_id), b_len(device_id), b_val(device_id), b_data(device_id),
         b_scan_tmp(device_id), b_meta(device_id);
@@ -2230,13 +2257,14 @@ inline int32_t EvalFusedStringChainHost(const TqexTcrColumnView *src_col,
     StreamSyncGuard guard(stream);
     if (!b_off.Alloc((row_count + 1ULL) * sizeof(uint32_t)) ||
         !b_len.Alloc(row_count * sizeof(uint32_t)) ||
-        !b_val.Alloc(valid_words * sizeof(uint64_t)) || !b_meta.Alloc(16u)) {
+        (!flat_no_nulls && !b_val.Alloc(valid_words * sizeof(uint64_t))) || !b_meta.Alloc(16u)) {
         return TQEX_STRING_ERR_DEVICE_ALLOC;
     }
     guard.dirty = true;
     if (HipFail(hipMemsetAsync(b_meta.ptr, 0, 16u, stream))) return TQEX_STRING_ERR_KERNEL_LAUNCH;
     auto *d_flags = b_meta.As<uint32_t>();
     auto *d_total = reinterpret_cast<unsigned long long *>(d_flags + 2);
+    auto *d_val = flat_no_nulls ? nullptr : b_val.As<uint64_t>();
 
     size_t scan_tmp_bytes = 0u;
     if (HipFail(tqex_tcr_prim::InclusiveSum(nullptr, scan_tmp_bytes, b_len.As<uint32_t>(),
@@ -2249,11 +2277,11 @@ inline int32_t EvalFusedStringChainHost(const TqexTcrColumnView *src_col,
     const uint32_t grid = GridBlocksFor(row_count);
     if (src.kind == kInVNativeFsst) {
         FusedChainRowVarcharMeasureKernel<true><<<grid, kBlockThreads, 0, stream>>>(
-            src, pr, row_count, b_len.As<uint32_t>(), b_off.As<uint32_t>(), b_val.As<uint64_t>(),
+            src, pr, row_count, b_len.As<uint32_t>(), b_off.As<uint32_t>(), d_val,
             d_flags, d_total);
     } else {
         FusedChainRowVarcharMeasureKernel<false><<<grid, kBlockThreads, 0, stream>>>(
-            src, pr, row_count, b_len.As<uint32_t>(), b_off.As<uint32_t>(), b_val.As<uint64_t>(),
+            src, pr, row_count, b_len.As<uint32_t>(), b_off.As<uint32_t>(), d_val,
             d_flags, d_total);
     }
     if (HipFail(hipGetLastError()) ||
@@ -2295,7 +2323,7 @@ inline int32_t EvalFusedStringChainHost(const TqexTcrColumnView *src_col,
     dst_out->data = b_data.Release();
     dst_out->offsets = static_cast<uint32_t *>(b_off.Release());
     dst_out->lengths = static_cast<uint32_t *>(b_len.Release());
-    if (h_meta.flags[0] != 0u) {
+    if (!flat_no_nulls && h_meta.flags[0] != 0u) {
         dst_out->valid_bits = static_cast<uint64_t *>(b_val.Release());
         dst_out->has_nulls = 1u;
     } else {

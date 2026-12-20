@@ -13,6 +13,7 @@
 #include "runtime/tcr_composite_keys.hpp"
 #include "runtime/tcr_expr_eval.hpp"
 #include "runtime/tcr_fragment_executor.hpp"
+#include "runtime/tcr_case_enum_key.hpp"
 #include "runtime/tcr_chunked_varchar_ops.hpp"
 #include "runtime/tcr_fragment_ops_agg_ext.hpp"
 #include "runtime/tcr_fragment_ops_join_sip.hpp"
@@ -87,6 +88,10 @@ TcrDeviceTable MakeHostBackedTcrTable(TcrExecRuntimeState &state,
                                       shared_ptr<ColumnDataCollection> collection,
                                       const vector<ColumnBinding> &bindings);
 void EnsureHostTableUploadedToGpu(TcrExecRuntimeState &state, TcrDeviceTable &tbl);
+
+// Implemented in tcr_fragment_ops_b.cpp (bounded TOP_N over JOIN late materialization).
+bool TryExecuteTopNOverJoin(TcrExecRuntimeState &state, const TcrExecNode &topn_node,
+                            TcrDeviceTable &out_table);
 
 // Implemented in tcr_expr_eval.cpp (direct selectivity-ordered conjunction -> compacted row IDs).
 bool TryEvaluateConjunctionToRowIdsOnGpu(TcrExecRuntimeState &state, const TcrDeviceTable &input,
@@ -14902,7 +14907,7 @@ bool TryExecuteFusedExprAggregate(TcrExecRuntimeState &state, const TcrExecNode 
                 continue;
             }
         }
-        if (IsAggOpEligibleForVarcharLenTransform(items[a].agg_op)) {
+        if (state.forced_variant.compare(0, 4, "str.") != 0 && IsAggOpEligibleForVarcharLenTransform(items[a].agg_op)) {
             uint32_t vlen_slot = 0u;
             uint8_t vlen_vt = static_cast<uint8_t>(TQEX_GAGG_VAL_IDENTITY);
             if (TryExtractVarcharLenAggInput(ae, empty_vlen_bindings, base_types, vlen_slot,
@@ -17415,6 +17420,28 @@ TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExe
                                         const GroupedAggExecOptions *override_opts,
                                         CapturedAggWorkTable *captured_work_out,
                                         TcrDeviceTable *precomputed_input_or_null) {
+    if (state.forced_variant.empty()) {
+        TcrExecNode case_enum_agg;
+        std::vector<CaseEnumKeyDict> case_enum_dicts;
+        if (TryBuildCaseEnumRewrittenAggNode(node, precomputed_input_or_null != nullptr,
+                                             case_enum_agg, case_enum_dicts,
+                                             &state.exec_ctx.client)) {
+            TcrDeviceTable res = ExecuteAggregateNodeImpl(
+                state, case_enum_agg, override_opts, nullptr, precomputed_input_or_null);
+            EnsureHostTableUploadedToGpu(state, res);
+            for (size_t k = 0u; k < case_enum_dicts.size() && k < res.columns.size(); ++k) {
+                if (case_enum_dicts[k].active) {
+                    res.columns[k] = RemapCaseEnumKeyColumnToVarchar(
+                        state, res.columns[k], case_enum_dicts[k].dict_vals,
+                        case_enum_dicts[k].orig_type);
+                }
+            }
+            if (captured_work_out != nullptr) {
+                captured_work_out->valid = false;
+            }
+            return res;
+        }
+    }
     if (node.has_extended_aggs || node.has_grouping_sets) {
         TcrDeviceTable ext_out;
         if (!TryExecuteExtendedOrGroupingSetsAggregate(state, node, ext_out, precomputed_input_or_null))
@@ -17850,7 +17877,7 @@ TcrDeviceTable ExecuteAggregateNodeImpl(TcrExecRuntimeState &state, const TcrExe
     bool any_narrowed_group_key = false;
 
     for (int vt_attempt = 0; vt_attempt < 2; ++vt_attempt) {
-        const bool allow_inline_vlen = (vt_attempt == 0);
+        const bool allow_inline_vlen = (vt_attempt == 0) && (state.forced_variant.compare(0, 4, "str.") != 0);
         any_val_transform = false;
 
         std::vector<LogicalType> input_col_types;
@@ -21667,6 +21694,13 @@ TcrDeviceTable ExecuteSortOrTopNNode(TcrExecRuntimeState &state, const TcrExecNo
             // Fall through cleanly to chunked Top-N execution.
         }
 #endif
+        try {
+            if (TryExecuteTopNOverJoin(state, node, fused_out)) {
+                return fused_out;
+            }
+        } catch (const TcrFlatVarcharOverflowException &) {
+            // Fall through cleanly to chunked Top-N execution.
+        }
     }
     TcrDeviceTable fallback_child;
     bool has_fallback_child = false;

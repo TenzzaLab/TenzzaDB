@@ -131,9 +131,9 @@ __global__ void ExtBivarPass1UngroupedKernel(GaggDeviceCol y_col, GaggDeviceCol 
             continue;
         }
         if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
-        if (!ColRowValid(y_col, r) || !ColRowValid(x_col, r)) continue;
-        const double y = LoadNumericAsDouble(y_col, r);
-        const double x = LoadNumericAsDouble(x_col, r);
+        if (!ColRowValidFixed(y_col, r) || !ColRowValidFixed(x_col, r)) continue;
+        const double y = LoadNumericAsDoubleFixed(y_col, r);
+        const double x = LoadNumericAsDoubleFixed(x_col, r);
         ++l_cnt;
         l_sx += x;
         l_sy += y;
@@ -254,9 +254,9 @@ __global__ void ExtBivarPass2UngroupedKernel(GaggDeviceCol y_col, GaggDeviceCol 
             continue;
         }
         if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
-        if (!ColRowValid(y_col, r) || !ColRowValid(x_col, r)) continue;
-        const double dx = LoadNumericAsDouble(x_col, r) - mx;
-        const double dy = LoadNumericAsDouble(y_col, r) - my;
+        if (!ColRowValidFixed(y_col, r) || !ColRowValidFixed(x_col, r)) continue;
+        const double dx = LoadNumericAsDoubleFixed(x_col, r) - mx;
+        const double dy = LoadNumericAsDoubleFixed(y_col, r) - my;
         l_m2_x += dx * dx;
         l_m2_y += dy * dy;
         l_c_xy += dx * dy;
@@ -380,9 +380,9 @@ __global__ void ExtBivarPass1SmallGroupKernel(GaggDeviceCol y_col, GaggDeviceCol
         const uint32_t gid = d_row_gids[r];
         if (gid == kInvalidGroupId || gid >= num_groups) continue;
         if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
-        if (!ColRowValid(y_col, r) || !ColRowValid(x_col, r)) continue;
-        const double y = LoadNumericAsDouble(y_col, r);
-        const double x = LoadNumericAsDouble(x_col, r);
+        if (!ColRowValidFixed(y_col, r) || !ColRowValidFixed(x_col, r)) continue;
+        const double y = LoadNumericAsDoubleFixed(y_col, r);
+        const double x = LoadNumericAsDoubleFixed(x_col, r);
         const uint64_t kx = tqex_semantics::DoubleTotalOrderKey(x);
         const uint64_t ky = tqex_semantics::DoubleTotalOrderKey(y);
         if (gid != run_gid) {
@@ -529,14 +529,16 @@ __global__ void ExtBivarPass2SmallGroupKernel(GaggDeviceCol y_col, GaggDeviceCol
         const uint32_t gid = d_row_gids[r];
         if (gid == kInvalidGroupId || gid >= num_groups || s_valid_g[gid] == 0u) continue;
         if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
-        if (!ColRowValid(y_col, r) || !ColRowValid(x_col, r)) continue;
+        if (!ColRowValidFixed(y_col, r) || !ColRowValidFixed(x_col, r)) continue;
+        const double xv = LoadNumericAsDoubleFixed(x_col, r);
+        const double yv = LoadNumericAsDoubleFixed(y_col, r);
         if (gid != run_gid) {
             flush_run();
             run_gid = gid;
             run_mx = s_mx[gid];
             run_my = s_my[gid];
-            const double dx = LoadNumericAsDouble(x_col, r) - run_mx;
-            const double dy = LoadNumericAsDouble(y_col, r) - run_my;
+            const double dx = xv - run_mx;
+            const double dy = yv - run_my;
             r_m2_x = dx * dx;
             r_m2_y = dy * dy;
             r_c_xy = dx * dy;
@@ -544,8 +546,8 @@ __global__ void ExtBivarPass2SmallGroupKernel(GaggDeviceCol y_col, GaggDeviceCol
             r_cy = dy;
             r_seen = 1u;
         } else {
-            const double dx = LoadNumericAsDouble(x_col, r) - run_mx;
-            const double dy = LoadNumericAsDouble(y_col, r) - run_my;
+            const double dx = xv - run_mx;
+            const double dy = yv - run_my;
             r_m2_x += dx * dx;
             r_m2_y += dy * dy;
             r_c_xy += dx * dy;
@@ -592,13 +594,27 @@ __global__ void ExtBivarPass2SmallGroupKernel(GaggDeviceCol y_col, GaggDeviceCol
     }
 }
 
-// Pass 1 (out_groups > 256): register run-length coalescing + portable 256-slot SMEM combiner.
+// Pass 1 (out_groups > 256): register run-length coalescing + lock-free 4-way
+// replicated 8-slot hot heavy-hitter front-tier + 256-slot SMEM combiner (0 CALL, wave32/64 safe).
+__launch_bounds__(256, 4)
 __global__ void ExtBivarPass1GroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_col,
                                            const uint64_t *agg_filter, const uint32_t *d_row_gids,
                                            uint64_t num_rows, uint64_t out_groups, uint64_t *d_cnt,
                                            double *d_sum_x, double *d_sum_y, uint64_t *d_min_x,
                                            uint64_t *d_max_x, uint64_t *d_min_y,
                                            uint64_t *d_max_y) {
+    constexpr uint32_t kHotSlots = 8u;
+    constexpr uint32_t kHotReps = 4u;
+    constexpr uint32_t kHotTotal = kHotSlots * kHotReps;
+    __shared__ uint32_t s_hot_gid[kHotSlots];
+    __shared__ uint64_t s_hot_cnt[kHotTotal];
+    __shared__ double s_hot_sx[kHotTotal];
+    __shared__ double s_hot_sy[kHotTotal];
+    __shared__ uint64_t s_hot_min_x[kHotTotal];
+    __shared__ uint64_t s_hot_max_x[kHotTotal];
+    __shared__ uint64_t s_hot_min_y[kHotTotal];
+    __shared__ uint64_t s_hot_max_y[kHotTotal];
+
     __shared__ uint32_t s_gid[kBivarCombSlots];
     __shared__ uint64_t s_cnt[kBivarCombSlots];
     __shared__ double s_sx[kBivarCombSlots];
@@ -609,6 +625,16 @@ __global__ void ExtBivarPass1GroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_
     __shared__ uint64_t s_max_y[kBivarCombSlots];
 
     const uint32_t tid = threadIdx.x;
+    if (tid < kHotSlots) s_hot_gid[tid] = kInvalidGroupId;
+    if (tid < kHotTotal) {
+        s_hot_cnt[tid] = 0ULL;
+        s_hot_sx[tid] = 0.0;
+        s_hot_sy[tid] = 0.0;
+        s_hot_min_x[tid] = 0xFFFFFFFFFFFFFFFFULL;
+        s_hot_max_x[tid] = 0ULL;
+        s_hot_min_y[tid] = 0xFFFFFFFFFFFFFFFFULL;
+        s_hot_max_y[tid] = 0ULL;
+    }
     for (uint32_t i = tid; i < kBivarCombSlots; i += kBlockThreads) {
         s_gid[i] = kInvalidGroupId;
         s_cnt[i] = 0ULL;
@@ -621,6 +647,7 @@ __global__ void ExtBivarPass1GroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_
     }
     __syncthreads();
 
+    const uint32_t hot_rep_base = ((tid >> 6u) & (kHotReps - 1u)) * kHotSlots;
     uint32_t run_gid = kInvalidGroupId;
     uint64_t r_cnt = 0ULL;
     double r_sx = 0.0;
@@ -633,28 +660,61 @@ __global__ void ExtBivarPass1GroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_
     auto flush_run = [&]() {
         if (r_cnt == 0ULL) return;
         const uint32_t gid = run_gid;
-        const uint32_t cs = (gid ^ (gid >> 8u)) & (kBivarCombSlots - 1u);
-        uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cs]);
-        if (owner == kInvalidGroupId) {
-            const uint32_t prev = atomicCAS(&s_gid[cs], kInvalidGroupId, gid);
-            owner = (prev == kInvalidGroupId) ? gid : prev;
+        const uint32_t hs = gid & (kHotSlots - 1u);
+        uint32_t hown = *reinterpret_cast<const volatile uint32_t *>(&s_hot_gid[hs]);
+        if (hown == kInvalidGroupId) {
+            const uint32_t prev = atomicCAS(&s_hot_gid[hs], kInvalidGroupId, gid);
+            hown = (prev == kInvalidGroupId) ? gid : prev;
         }
-        if (owner == gid) {
-            AtomicAddU64(&s_cnt[cs], r_cnt);
-            AtomicAddF64(&s_sx[cs], r_sx);
-            AtomicAddF64(&s_sy[cs], r_sy);
-            AtomicMinU64(&s_min_x[cs], r_min_x);
-            AtomicMaxU64(&s_max_x[cs], r_max_x);
-            AtomicMinU64(&s_min_y[cs], r_min_y);
-            AtomicMaxU64(&s_max_y[cs], r_max_y);
+        if (hown == gid) {
+            const uint32_t hi = hot_rep_base + hs;
+            AtomicAddU64(&s_hot_cnt[hi], r_cnt);
+            AtomicAddF64(&s_hot_sx[hi], r_sx);
+            AtomicAddF64(&s_hot_sy[hi], r_sy);
+            if (r_min_x < *reinterpret_cast<const volatile uint64_t *>(&s_hot_min_x[hi])) {
+                AtomicMinU64(&s_hot_min_x[hi], r_min_x);
+            }
+            if (r_max_x > *reinterpret_cast<const volatile uint64_t *>(&s_hot_max_x[hi])) {
+                AtomicMaxU64(&s_hot_max_x[hi], r_max_x);
+            }
+            if (r_min_y < *reinterpret_cast<const volatile uint64_t *>(&s_hot_min_y[hi])) {
+                AtomicMinU64(&s_hot_min_y[hi], r_min_y);
+            }
+            if (r_max_y > *reinterpret_cast<const volatile uint64_t *>(&s_hot_max_y[hi])) {
+                AtomicMaxU64(&s_hot_max_y[hi], r_max_y);
+            }
         } else {
-            AtomicAddU64(&d_cnt[gid], r_cnt);
-            AtomicAddF64(&d_sum_x[gid], r_sx);
-            AtomicAddF64(&d_sum_y[gid], r_sy);
-            AtomicMinU64(&d_min_x[gid], r_min_x);
-            AtomicMaxU64(&d_max_x[gid], r_max_x);
-            AtomicMinU64(&d_min_y[gid], r_min_y);
-            AtomicMaxU64(&d_max_y[gid], r_max_y);
+            const uint32_t cs = (gid ^ (gid >> 8u)) & (kBivarCombSlots - 1u);
+            uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cs]);
+            if (owner == kInvalidGroupId) {
+                const uint32_t prev = atomicCAS(&s_gid[cs], kInvalidGroupId, gid);
+                owner = (prev == kInvalidGroupId) ? gid : prev;
+            }
+            if (owner == gid) {
+                AtomicAddU64(&s_cnt[cs], r_cnt);
+                AtomicAddF64(&s_sx[cs], r_sx);
+                AtomicAddF64(&s_sy[cs], r_sy);
+                if (r_min_x < *reinterpret_cast<const volatile uint64_t *>(&s_min_x[cs])) {
+                    AtomicMinU64(&s_min_x[cs], r_min_x);
+                }
+                if (r_max_x > *reinterpret_cast<const volatile uint64_t *>(&s_max_x[cs])) {
+                    AtomicMaxU64(&s_max_x[cs], r_max_x);
+                }
+                if (r_min_y < *reinterpret_cast<const volatile uint64_t *>(&s_min_y[cs])) {
+                    AtomicMinU64(&s_min_y[cs], r_min_y);
+                }
+                if (r_max_y > *reinterpret_cast<const volatile uint64_t *>(&s_max_y[cs])) {
+                    AtomicMaxU64(&s_max_y[cs], r_max_y);
+                }
+            } else {
+                AtomicAddU64(&d_cnt[gid], r_cnt);
+                AtomicAddF64(&d_sum_x[gid], r_sx);
+                AtomicAddF64(&d_sum_y[gid], r_sy);
+                AtomicMinU64(&d_min_x[gid], r_min_x);
+                AtomicMaxU64(&d_max_x[gid], r_max_x);
+                AtomicMinU64(&d_min_y[gid], r_min_y);
+                AtomicMaxU64(&d_max_y[gid], r_max_y);
+            }
         }
         r_cnt = 0ULL;
     };
@@ -663,12 +723,12 @@ __global__ void ExtBivarPass1GroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_
     uint64_t row_end = 0ULL;
     ComputeBlockRowChunk(num_rows, row_begin, row_end);
     for (uint64_t r = row_begin + tid; r < row_end; r += kBlockThreads) {
-        const uint32_t gid = d_row_gids[r];
+        const uint32_t gid = StreamLoadU32(&d_row_gids[r]);
         if (gid == kInvalidGroupId || static_cast<uint64_t>(gid) >= out_groups) continue;
         if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
-        if (!ColRowValid(y_col, r) || !ColRowValid(x_col, r)) continue;
-        const double y = LoadNumericAsDouble(y_col, r);
-        const double x = LoadNumericAsDouble(x_col, r);
+        if (!ColRowValidFixed(y_col, r) || !ColRowValidFixed(x_col, r)) continue;
+        const double y = LoadNumericAsDoubleFixed(y_col, r);
+        const double x = LoadNumericAsDoubleFixed(x_col, r);
         const uint64_t kx = tqex_semantics::DoubleTotalOrderKey(x);
         const uint64_t ky = tqex_semantics::DoubleTotalOrderKey(y);
         if (gid != run_gid) {
@@ -694,6 +754,41 @@ __global__ void ExtBivarPass1GroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_
     flush_run();
     __syncthreads();
 
+    if (tid < kHotSlots) {
+        const uint32_t gid = s_hot_gid[tid];
+        if (gid != kInvalidGroupId) {
+            uint64_t gc = 0ULL, g_min_x = 0xFFFFFFFFFFFFFFFFULL, g_max_x = 0ULL;
+            uint64_t g_min_y = 0xFFFFFFFFFFFFFFFFULL, g_max_y = 0ULL;
+            double g_sx = 0.0, g_sy = 0.0;
+            for (uint32_t rp = 0u; rp < kHotReps; ++rp) {
+                const uint32_t hi = rp * kHotSlots + tid;
+                const uint64_t c = s_hot_cnt[hi];
+                if (c != 0ULL) {
+                    if (gc == 0ULL) {
+                        g_sx = s_hot_sx[hi]; g_sy = s_hot_sy[hi];
+                        g_min_x = s_hot_min_x[hi]; g_max_x = s_hot_max_x[hi];
+                        g_min_y = s_hot_min_y[hi]; g_max_y = s_hot_max_y[hi];
+                    } else {
+                        g_sx += s_hot_sx[hi]; g_sy += s_hot_sy[hi];
+                        if (s_hot_min_x[hi] < g_min_x) g_min_x = s_hot_min_x[hi];
+                        if (s_hot_max_x[hi] > g_max_x) g_max_x = s_hot_max_x[hi];
+                        if (s_hot_min_y[hi] < g_min_y) g_min_y = s_hot_min_y[hi];
+                        if (s_hot_max_y[hi] > g_max_y) g_max_y = s_hot_max_y[hi];
+                    }
+                    gc += c;
+                }
+            }
+            if (gc != 0ULL) {
+                AtomicAddU64(&d_cnt[gid], gc);
+                AtomicAddF64(&d_sum_x[gid], g_sx);
+                AtomicAddF64(&d_sum_y[gid], g_sy);
+                AtomicMinU64(&d_min_x[gid], g_min_x);
+                AtomicMaxU64(&d_max_x[gid], g_max_x);
+                AtomicMinU64(&d_min_y[gid], g_min_y);
+                AtomicMaxU64(&d_max_y[gid], g_max_y);
+            }
+        }
+    }
     for (uint32_t cs = tid; cs < kBivarCombSlots; cs += kBlockThreads) {
         const uint32_t gid = s_gid[cs];
         if (gid != kInvalidGroupId && s_cnt[cs] != 0ULL) {
@@ -708,23 +803,42 @@ __global__ void ExtBivarPass1GroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_
     }
 }
 
-// Pass 2 (out_groups > 256): precomputed means + register run-length coalescing
-// + portable 256-slot write-once SMEM combiner.
+// Pass 2 (out_groups > 256): precomputed means via __ldg + register run-length
+// coalescing + lock-free 4-way replicated 8-slot hot tier + 256-slot SMEM combiner.
+__launch_bounds__(256, 4)
 __global__ void ExtBivarPass2GroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_col,
                                            const uint64_t *agg_filter, const uint32_t *d_row_gids,
                                            uint64_t num_rows, uint64_t out_groups,
                                            const uint64_t *d_cnt, const double *d_mean_x,
                                            const double *d_mean_y, double *d_m2_x, double *d_m2_y,
                                            double *d_c_xy, double *d_corr_x, double *d_corr_y) {
+    (void)d_cnt;
+    constexpr uint32_t kHotSlots = 8u;
+    constexpr uint32_t kHotReps = 4u;
+    constexpr uint32_t kHotTotal = kHotSlots * kHotReps;
+    __shared__ uint32_t s_hot_gid[kHotSlots];
+    __shared__ double s_hot_m2_x[kHotTotal];
+    __shared__ double s_hot_m2_y[kHotTotal];
+    __shared__ double s_hot_c_xy[kHotTotal];
+    __shared__ double s_hot_cx[kHotTotal];
+    __shared__ double s_hot_cy[kHotTotal];
+
     __shared__ uint32_t s_gid[kBivarCombSlots];
     __shared__ double s_m2_x[kBivarCombSlots];
     __shared__ double s_m2_y[kBivarCombSlots];
     __shared__ double s_c_xy[kBivarCombSlots];
     __shared__ double s_cx[kBivarCombSlots];
     __shared__ double s_cy[kBivarCombSlots];
-    __shared__ uint32_t s_seen[kBivarCombSlots];
 
     const uint32_t tid = threadIdx.x;
+    if (tid < kHotSlots) s_hot_gid[tid] = kInvalidGroupId;
+    if (tid < kHotTotal) {
+        s_hot_m2_x[tid] = 0.0;
+        s_hot_m2_y[tid] = 0.0;
+        s_hot_c_xy[tid] = 0.0;
+        s_hot_cx[tid] = 0.0;
+        s_hot_cy[tid] = 0.0;
+    }
     for (uint32_t i = tid; i < kBivarCombSlots; i += kBlockThreads) {
         s_gid[i] = kInvalidGroupId;
         s_m2_x[i] = 0.0;
@@ -732,10 +846,10 @@ __global__ void ExtBivarPass2GroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_
         s_c_xy[i] = 0.0;
         s_cx[i] = 0.0;
         s_cy[i] = 0.0;
-        s_seen[i] = 0u;
     }
     __syncthreads();
 
+    const uint32_t hot_rep_base = ((tid >> 6u) & (kHotReps - 1u)) * kHotSlots;
     uint32_t run_gid = kInvalidGroupId;
     double run_mx = 0.0;
     double run_my = 0.0;
@@ -749,47 +863,62 @@ __global__ void ExtBivarPass2GroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_
     auto flush_run = [&]() {
         if (r_seen == 0u) return;
         const uint32_t gid = run_gid;
-        const uint32_t cs = (gid ^ (gid >> 8u)) & (kBivarCombSlots - 1u);
-        uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cs]);
-        if (owner == kInvalidGroupId) {
-            const uint32_t prev = atomicCAS(&s_gid[cs], kInvalidGroupId, gid);
-            owner = (prev == kInvalidGroupId) ? gid : prev;
+        const uint32_t hs = gid & (kHotSlots - 1u);
+        uint32_t hown = *reinterpret_cast<const volatile uint32_t *>(&s_hot_gid[hs]);
+        if (hown == kInvalidGroupId) {
+            const uint32_t prev = atomicCAS(&s_hot_gid[hs], kInvalidGroupId, gid);
+            hown = (prev == kInvalidGroupId) ? gid : prev;
         }
-        if (owner == gid) {
-            AtomicAddF64(&s_m2_x[cs], r_m2_x);
-            AtomicAddF64(&s_m2_y[cs], r_m2_y);
-            AtomicAddF64(&s_c_xy[cs], r_c_xy);
-            AtomicAddF64(&s_cx[cs], r_cx);
-            AtomicAddF64(&s_cy[cs], r_cy);
-            if (*reinterpret_cast<const volatile uint32_t *>(&s_seen[cs]) == 0u) {
-                atomicOr(&s_seen[cs], 1u);
-            }
+        if (hown == gid) {
+            const uint32_t hi = hot_rep_base + hs;
+            AtomicAddF64(&s_hot_m2_x[hi], r_m2_x);
+            AtomicAddF64(&s_hot_m2_y[hi], r_m2_y);
+            AtomicAddF64(&s_hot_c_xy[hi], r_c_xy);
+            AtomicAddF64(&s_hot_cx[hi], r_cx);
+            AtomicAddF64(&s_hot_cy[hi], r_cy);
         } else {
-            AtomicAddF64(&d_m2_x[gid], r_m2_x);
-            AtomicAddF64(&d_m2_y[gid], r_m2_y);
-            AtomicAddF64(&d_c_xy[gid], r_c_xy);
-            AtomicAddF64(&d_corr_x[gid], r_cx);
-            AtomicAddF64(&d_corr_y[gid], r_cy);
+            const uint32_t cs = (gid ^ (gid >> 8u)) & (kBivarCombSlots - 1u);
+            uint32_t owner = *reinterpret_cast<const volatile uint32_t *>(&s_gid[cs]);
+            if (owner == kInvalidGroupId) {
+                const uint32_t prev = atomicCAS(&s_gid[cs], kInvalidGroupId, gid);
+                owner = (prev == kInvalidGroupId) ? gid : prev;
+            }
+            if (owner == gid) {
+                AtomicAddF64(&s_m2_x[cs], r_m2_x);
+                AtomicAddF64(&s_m2_y[cs], r_m2_y);
+                AtomicAddF64(&s_c_xy[cs], r_c_xy);
+                AtomicAddF64(&s_cx[cs], r_cx);
+                AtomicAddF64(&s_cy[cs], r_cy);
+            } else {
+                AtomicAddF64(&d_m2_x[gid], r_m2_x);
+                AtomicAddF64(&d_m2_y[gid], r_m2_y);
+                AtomicAddF64(&d_c_xy[gid], r_c_xy);
+                AtomicAddF64(&d_corr_x[gid], r_cx);
+                AtomicAddF64(&d_corr_y[gid], r_cy);
+            }
         }
         r_seen = 0u;
     };
 
+    const auto *d_mx_u64 = reinterpret_cast<const uint64_t *>(d_mean_x);
+    const auto *d_my_u64 = reinterpret_cast<const uint64_t *>(d_mean_y);
     uint64_t row_begin = 0ULL;
     uint64_t row_end = 0ULL;
     ComputeBlockRowChunk(num_rows, row_begin, row_end);
     for (uint64_t r = row_begin + tid; r < row_end; r += kBlockThreads) {
-        const uint32_t gid = d_row_gids[r];
+        const uint32_t gid = StreamLoadU32(&d_row_gids[r]);
         if (gid == kInvalidGroupId || static_cast<uint64_t>(gid) >= out_groups) continue;
         if (agg_filter != nullptr && !RowIsValid(agg_filter, r)) continue;
-        if (!ColRowValid(y_col, r) || !ColRowValid(x_col, r)) continue;
+        if (!ColRowValidFixed(y_col, r) || !ColRowValidFixed(x_col, r)) continue;
+        const double xv = LoadNumericAsDoubleFixed(x_col, r);
+        const double yv = LoadNumericAsDoubleFixed(y_col, r);
         if (gid != run_gid) {
-            if (d_cnt[gid] == 0ULL) continue;
             flush_run();
             run_gid = gid;
-            run_mx = d_mean_x[gid];
-            run_my = d_mean_y[gid];
-            const double dx = LoadNumericAsDouble(x_col, r) - run_mx;
-            const double dy = LoadNumericAsDouble(y_col, r) - run_my;
+            run_mx = tqex_semantics::BitsToDouble(ReadOnlyLoadU64(&d_mx_u64[gid]));
+            run_my = tqex_semantics::BitsToDouble(ReadOnlyLoadU64(&d_my_u64[gid]));
+            const double dx = xv - run_mx;
+            const double dy = yv - run_my;
             r_m2_x = dx * dx;
             r_m2_y = dy * dy;
             r_c_xy = dx * dy;
@@ -797,8 +926,8 @@ __global__ void ExtBivarPass2GroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_
             r_cy = dy;
             r_seen = 1u;
         } else {
-            const double dx = LoadNumericAsDouble(x_col, r) - run_mx;
-            const double dy = LoadNumericAsDouble(y_col, r) - run_my;
+            const double dx = xv - run_mx;
+            const double dy = yv - run_my;
             r_m2_x += dx * dx;
             r_m2_y += dy * dy;
             r_c_xy += dx * dy;
@@ -809,9 +938,28 @@ __global__ void ExtBivarPass2GroupedKernel(GaggDeviceCol y_col, GaggDeviceCol x_
     flush_run();
     __syncthreads();
 
+    if (tid < kHotSlots) {
+        const uint32_t gid = s_hot_gid[tid];
+        if (gid != kInvalidGroupId) {
+            double g_m2_x = 0.0, g_m2_y = 0.0, g_c_xy = 0.0, g_cx = 0.0, g_cy = 0.0;
+            for (uint32_t rp = 0u; rp < kHotReps; ++rp) {
+                const uint32_t hi = rp * kHotSlots + tid;
+                g_m2_x += s_hot_m2_x[hi];
+                g_m2_y += s_hot_m2_y[hi];
+                g_c_xy += s_hot_c_xy[hi];
+                g_cx += s_hot_cx[hi];
+                g_cy += s_hot_cy[hi];
+            }
+            AtomicAddF64(&d_m2_x[gid], g_m2_x);
+            AtomicAddF64(&d_m2_y[gid], g_m2_y);
+            AtomicAddF64(&d_c_xy[gid], g_c_xy);
+            AtomicAddF64(&d_corr_x[gid], g_cx);
+            AtomicAddF64(&d_corr_y[gid], g_cy);
+        }
+    }
     for (uint32_t cs = tid; cs < kBivarCombSlots; cs += kBlockThreads) {
         const uint32_t gid = s_gid[cs];
-        if (gid != kInvalidGroupId && s_seen[cs] != 0u) {
+        if (gid != kInvalidGroupId) {
             AtomicAddF64(&d_m2_x[gid], s_m2_x[cs]);
             AtomicAddF64(&d_m2_y[gid], s_m2_y[cs]);
             AtomicAddF64(&d_c_xy[gid], s_c_xy[cs]);

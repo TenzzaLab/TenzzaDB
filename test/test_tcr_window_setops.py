@@ -123,6 +123,9 @@ class TqexTcrColumnView(ctypes.Structure):
         ("ref_table_rows", ctypes.c_uint64),
         ("ref_col_idx", ctypes.c_uint32),
         ("_pad2", ctypes.c_uint32),
+        ("indexed_row_ids", ctypes.c_void_p),
+        ("indexed_allow_null_sentinel", ctypes.c_uint8),
+        ("_pad3", ctypes.c_uint8 * 7),
     ]
 
 
@@ -211,7 +214,7 @@ class TqexExprProgramDesc(ctypes.Structure):
     ]
 
 
-assert ctypes.sizeof(TqexTcrColumnView) == 88
+assert ctypes.sizeof(TqexTcrColumnView) == 104
 assert ctypes.sizeof(TqexTcrTableDesc) == 24
 assert ctypes.sizeof(TqexTcrWindowSpec) == 240
 assert ctypes.sizeof(TqexTcrSetOpSpec) == 16

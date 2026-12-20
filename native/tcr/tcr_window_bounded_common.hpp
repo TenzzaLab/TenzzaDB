@@ -89,9 +89,25 @@ inline bool SameWindowOrder(const TqexTcrWindowSpec &a, const TqexTcrWindowSpec 
 
 struct ScopedDeviceRaw {
     void *ptr = nullptr;
-    ~ScopedDeviceRaw() {
-        if (ptr != nullptr) (void)hipFree(ptr);
+    int32_t device_id = 0;
+    ScopedDeviceRaw() = default;
+    ScopedDeviceRaw(const ScopedDeviceRaw &) = delete;
+    ScopedDeviceRaw &operator=(const ScopedDeviceRaw &) = delete;
+    void Reset() {
+        if (ptr != nullptr) {
+            (void)tqex_tcr_device_free_v1(ptr, device_id);
+            ptr = nullptr;
+        }
     }
+    bool Alloc(size_t bytes, int32_t dev) {
+        Reset();
+        device_id = dev;
+        const size_t req = (bytes == 0u) ? 16u : bytes;
+        return tqex_tcr_device_alloc_v1(static_cast<uint64_t>(req), &ptr, device_id) ==
+                   TQEX_TCR_OK &&
+               ptr != nullptr;
+    }
+    ~ScopedDeviceRaw() { Reset(); }
 };
 
 // A single permutation, valid only for one call on one input. Adjacent starts
@@ -138,7 +154,12 @@ struct alignas(16) FloatSumState {
     uint32_t cnt_ninf;
     double correction;
 };
-static_assert(sizeof(I128SumState) == 32 && sizeof(FloatSumState) == 32, "window prefix state");
+struct alignas(16) I64SumValidState {
+    int64_t sum;
+    uint64_t has_val;
+};
+static_assert(sizeof(I128SumState) == 32 && sizeof(FloatSumState) == 32 &&
+              sizeof(I64SumValidState) == 16, "window prefix state");
 
 constexpr uint32_t kWindowOverflow = 2u;
 constexpr uint32_t kBadBucketCount = 4u;
@@ -163,11 +184,44 @@ inline bool IsDiscreteAverage(int32_t fn, int32_t input, int32_t output) {
     return fn == TQEX_WIN_AVG && input == TQEX_TCR_I64 && output == TQEX_TCR_I64;
 }
 
+inline bool IsFastRunningSumI64Eligible(const TqexTcrWindowSpec &spec,
+                                        const TqexTcrWindowBoundedFrameSpec &bounds,
+                                        const WinDeviceCol &val_col, int32_t dst_dtype,
+                                        uint64_t n) {
+    if (spec.func_kind != TQEX_WIN_SUM_I128 || dst_dtype != TQEX_TCR_I128) return false;
+    if (spec.has_exclude_clause != 0u || spec.ignore_nulls != 0u || spec.has_filter_clause != 0u)
+        return false;
+    const bool is_running_rows =
+        (spec.frame_kind == TQEX_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT) ||
+        (spec.frame_kind == TQEX_WIN_FRAME_ROWS_BOUNDED &&
+         bounds.start_kind == TQEX_WIN_BOUND_UNBOUNDED_PRECEDING &&
+         bounds.end_kind == TQEX_WIN_BOUND_CURRENT_ROW);
+    if (!is_running_rows || n == 0ULL || n > (1ULL << 30u)) return false;
+    switch (val_col.dtype) {
+    case TQEX_TCR_I8:
+    case TQEX_TCR_I16:
+    case TQEX_TCR_I32:
+    case TQEX_TCR_U8:
+    case TQEX_TCR_U16:
+    case TQEX_TCR_U32:
+    case TQEX_TCR_BOOL:
+        return true;
+    default:
+        return false;
+    }
+}
+
 int32_t EvalIntegralWindow(const WindowOrder &order, const TqexTcrWindowSpec &spec,
                           TqexTcrWindowBoundedFrameSpec bounds, const WinDeviceCol &value,
                           uint64_t n, I128SumState *prefix, void *temp, size_t capacity,
                           TqexTcrColumnView &dst, uint8_t *valid, uint32_t *status,
                           bool reuse_prefix = false);
+int32_t EvalRunningSumI64Window(const WindowOrder &order, const WinDeviceCol &value, uint64_t n,
+                                int64_t *prefix, void *temp, size_t capacity,
+                                TqexTcrColumnView &dst);
+int32_t EvalRunningSumI64ValidWindow(const WindowOrder &order, const WinDeviceCol &value,
+                                     uint64_t n, I64SumValidState *prefix, void *temp,
+                                     size_t capacity, TqexTcrColumnView &dst, uint8_t *valid);
 
 struct alignas(16) VarcharGatherMeta {
     unsigned long long total_bytes;
@@ -510,6 +564,30 @@ __host__ __device__ __forceinline__ double LoadWinColAsDouble(const WinDeviceCol
     }
 }
 
+__host__ __device__ __forceinline__ int64_t LoadWinFixedNarrowAsI64(const WinFixedColLight &col,
+                                                                    uint64_t row) {
+    if (col.fixed_width != 0u) {
+        const int64_t sv = LoadNarrowSignedI64(col.data, col.fixed_width, row);
+        switch (col.dtype) {
+        case TQEX_TCR_U8:   return static_cast<int64_t>(static_cast<uint64_t>(sv) & 0xFFULL);
+        case TQEX_TCR_U16:  return static_cast<int64_t>(static_cast<uint64_t>(sv) & 0xFFFFULL);
+        case TQEX_TCR_U32:  return static_cast<int64_t>(static_cast<uint64_t>(sv) & 0xFFFFFFFFULL);
+        case TQEX_TCR_BOOL: return (sv != 0LL) ? 1LL : 0LL;
+        default:            return sv;
+        }
+    }
+    switch (col.dtype) {
+    case TQEX_TCR_I8:   return static_cast<int64_t>(static_cast<const int8_t *>(col.data)[row]);
+    case TQEX_TCR_I16:  return static_cast<int64_t>(static_cast<const int16_t *>(col.data)[row]);
+    case TQEX_TCR_I32:  return static_cast<int64_t>(static_cast<const int32_t *>(col.data)[row]);
+    case TQEX_TCR_U8:   return static_cast<int64_t>(static_cast<const uint8_t *>(col.data)[row]);
+    case TQEX_TCR_U16:  return static_cast<int64_t>(static_cast<const uint16_t *>(col.data)[row]);
+    case TQEX_TCR_U32:  return static_cast<int64_t>(static_cast<const uint32_t *>(col.data)[row]);
+    case TQEX_TCR_BOOL: return (static_cast<const uint8_t *>(col.data)[row] != 0u) ? 1LL : 0LL;
+    default:            return 0LL;
+    }
+}
+
 __host__ __device__ __forceinline__ TqexTcrI128 LoadWinColAsI128(const WinDeviceCol &col,
                                                                  uint64_t row) {
     auto from_i64 = [](int64_t v) {
@@ -811,6 +889,19 @@ __device__ __forceinline__ bool HasLongVarcharSliceTag(uint64_t code, bool desce
 struct PlusU64Op {
     __host__ __device__ __forceinline__ uint64_t operator()(uint64_t a, uint64_t b) const {
         return a + b;
+    }
+};
+
+struct PlusI64Op {
+    __host__ __device__ __forceinline__ int64_t operator()(int64_t a, int64_t b) const {
+        return a + b;
+    }
+};
+
+struct PlusI64SumValidOp {
+    __host__ __device__ __forceinline__ I64SumValidState operator()(
+        const I64SumValidState &a, const I64SumValidState &b) const {
+        return I64SumValidState{a.sum + b.sum, a.has_val | b.has_val};
     }
 };
 

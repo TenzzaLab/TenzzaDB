@@ -324,6 +324,84 @@ __global__ void EvalFirstLastVarcharIdsKernel(
     }
 }
 
+__global__ void PrepI64RunningSumKernel(const uint32_t *sorted_rows, WinFixedColLight col,
+                                        uint64_t n, int64_t *out) {
+    const uint8_t fw = col.fixed_width;
+    const int32_t dt = col.dtype;
+    if ((fw == 0u && dt == TQEX_TCR_I32) || (fw == 4u && dt == TQEX_TCR_I32)) {
+        const auto *p = static_cast<const int32_t *>(col.data);
+        TQEX_WIN_GRID_STRIDE(s, n) { out[s] = static_cast<int64_t>(p[sorted_rows[s]]); }
+        return;
+    }
+    if ((fw == 0u && dt == TQEX_TCR_I16) ||
+        (fw == 2u && (dt == TQEX_TCR_I16 || dt == TQEX_TCR_I32))) {
+        const auto *p = static_cast<const int16_t *>(col.data);
+        TQEX_WIN_GRID_STRIDE(s, n) { out[s] = static_cast<int64_t>(p[sorted_rows[s]]); }
+        return;
+    }
+    if ((fw == 0u && dt == TQEX_TCR_I8) ||
+        (fw == 1u && (dt == TQEX_TCR_I8 || dt == TQEX_TCR_I16 || dt == TQEX_TCR_I32))) {
+        const auto *p = static_cast<const int8_t *>(col.data);
+        TQEX_WIN_GRID_STRIDE(s, n) { out[s] = static_cast<int64_t>(p[sorted_rows[s]]); }
+        return;
+    }
+    if ((fw == 0u || fw == 4u) && dt == TQEX_TCR_U32) {
+        const auto *p = static_cast<const uint32_t *>(col.data);
+        TQEX_WIN_GRID_STRIDE(s, n) { out[s] = static_cast<int64_t>(p[sorted_rows[s]]); }
+        return;
+    }
+    if ((fw == 0u || fw == 2u) && dt == TQEX_TCR_U16) {
+        const auto *p = static_cast<const uint16_t *>(col.data);
+        TQEX_WIN_GRID_STRIDE(s, n) { out[s] = static_cast<int64_t>(p[sorted_rows[s]]); }
+        return;
+    }
+    if ((fw == 0u || fw == 1u) && dt == TQEX_TCR_U8) {
+        const auto *p = static_cast<const uint8_t *>(col.data);
+        TQEX_WIN_GRID_STRIDE(s, n) { out[s] = static_cast<int64_t>(p[sorted_rows[s]]); }
+        return;
+    }
+    TQEX_WIN_GRID_STRIDE(s, n) {
+        out[s] = LoadWinFixedNarrowAsI64(col, sorted_rows[s]);
+    }
+}
+
+__global__ void ScatterI64RunningSumToI128Kernel(const uint32_t *sorted_rows,
+                                                 const int64_t *prefix_i64, uint64_t n,
+                                                 TqexTcrI128 *dst) {
+    TQEX_WIN_GRID_STRIDE(s, n) {
+        const int64_t v = prefix_i64[s];
+        dst[sorted_rows[s]] = TqexTcrI128{static_cast<uint64_t>(v), v < 0LL ? -1LL : 0LL};
+    }
+}
+
+__global__ void PrepI64ValidRunningSumKernel(const uint32_t *sorted_rows, WinFixedColLight col,
+                                             uint64_t n, I64SumValidState *out) {
+    TQEX_WIN_GRID_STRIDE(s, n) {
+        const uint32_t r = sorted_rows[s];
+        if (WinFixedColRowValid(col, r)) {
+            out[s] = I64SumValidState{LoadWinFixedNarrowAsI64(col, r), 1ULL};
+        } else {
+            out[s] = I64SumValidState{0LL, 0ULL};
+        }
+    }
+}
+
+__global__ void ScatterI64ValidRunningSumToI128Kernel(const uint32_t *sorted_rows,
+                                                      const I64SumValidState *prefix, uint64_t n,
+                                                      TqexTcrI128 *dst, uint8_t *out_valid_flags) {
+    TQEX_WIN_GRID_STRIDE(s, n) {
+        const uint32_t orig_row = sorted_rows[s];
+        const I64SumValidState st = prefix[s];
+        if (st.has_val != 0ULL) {
+            dst[orig_row] = TqexTcrI128{static_cast<uint64_t>(st.sum), st.sum < 0LL ? -1LL : 0LL};
+            out_valid_flags[orig_row] = 1u;
+        } else {
+            dst[orig_row] = TqexTcrI128{0ULL, 0LL};
+            out_valid_flags[orig_row] = 0u;
+        }
+    }
+}
+
 __global__ void PrepI128SumKernel(const uint32_t *sorted_rows, WinDeviceCol val_col, uint64_t n,
                                   uint64_t safe_high, bool time_tz, I128SumState *out) {
     TQEX_WIN_GRID_STRIDE(s, n) {
@@ -1207,7 +1285,7 @@ inline int32_t TryPreSortViaSortV2(const TqexTcrTableDesc *input_table,
     plan.has_limit = 0u;
     plan.keys = ks;
 
-    if (HipFail(hipMalloc(&d_presorted_out.ptr, static_cast<size_t>(n) * sizeof(uint32_t)))) {
+    if (!d_presorted_out.Alloc(static_cast<size_t>(n) * sizeof(uint32_t), device_id)) {
         return TQEX_TCR_RA_ERR_DEVICE_ALLOC;
     }
     uint64_t sorted_cnt = 0ULL;
@@ -1217,10 +1295,7 @@ inline int32_t TryPreSortViaSortV2(const TqexTcrTableDesc *input_table,
         used_sort_v2 = true;
         return TQEX_TCR_RA_OK;
     }
-    if (d_presorted_out.ptr != nullptr) {
-        (void)hipFree(d_presorted_out.ptr);
-        d_presorted_out.ptr = nullptr;
-    }
+    d_presorted_out.Reset();
     if (src == TQEX_SORT_OK) return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
     if (src == TQEX_SORT_ERR_UNSUPPORTED) return TQEX_TCR_RA_OK; // fall back to MergeSortPairs
     return MapSortV2StatusToRa(src);
@@ -1233,6 +1308,41 @@ inline int32_t TryPreSortViaSortV2(const TqexTcrTableDesc *input_table,
 #include "tcr/tcr_window_positions.hpp"
 
 namespace tqex_tcr_win_ext {
+
+int32_t EvalRunningSumI64Window(const WindowOrder &order, const WinDeviceCol &value, uint64_t n,
+                                int64_t *prefix, void *temp, size_t capacity,
+                                TqexTcrColumnView &dst) {
+    const uint32_t grid = GridBlocksFor(n);
+    const auto stream = order.lease.stream();
+    const WinFixedColLight light = MakeWinFixedColLight(value);
+    PrepI64RunningSumKernel<<<grid, kBlockThreads, 0, stream>>>(order.rows, light, n, prefix);
+    if (HipFail(hipGetLastError()) ||
+        HipFail(tqex_tcr_prim::InclusiveScanByKey(temp, capacity, order.parts, prefix, prefix,
+                                                  PlusI64Op{}, static_cast<size_t>(n), stream))) {
+        return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+    }
+    ScatterI64RunningSumToI128Kernel<<<grid, kBlockThreads, 0, stream>>>(
+        order.rows, prefix, n, static_cast<TqexTcrI128 *>(dst.data));
+    return HipFail(hipGetLastError()) ? TQEX_TCR_RA_ERR_KERNEL_LAUNCH : TQEX_TCR_RA_OK;
+}
+
+int32_t EvalRunningSumI64ValidWindow(const WindowOrder &order, const WinDeviceCol &value,
+                                     uint64_t n, I64SumValidState *prefix, void *temp,
+                                     size_t capacity, TqexTcrColumnView &dst, uint8_t *valid) {
+    const uint32_t grid = GridBlocksFor(n);
+    const auto stream = order.lease.stream();
+    const WinFixedColLight light = MakeWinFixedColLight(value);
+    PrepI64ValidRunningSumKernel<<<grid, kBlockThreads, 0, stream>>>(order.rows, light, n, prefix);
+    if (HipFail(hipGetLastError()) ||
+        HipFail(tqex_tcr_prim::InclusiveScanByKey(temp, capacity, order.parts, prefix, prefix,
+                                                  PlusI64SumValidOp{}, static_cast<size_t>(n),
+                                                  stream))) {
+        return TQEX_TCR_RA_ERR_KERNEL_LAUNCH;
+    }
+    ScatterI64ValidRunningSumToI128Kernel<<<grid, kBlockThreads, 0, stream>>>(
+        order.rows, prefix, n, static_cast<TqexTcrI128 *>(dst.data), valid);
+    return HipFail(hipGetLastError()) ? TQEX_TCR_RA_ERR_KERNEL_LAUNCH : TQEX_TCR_RA_OK;
+}
 
 int32_t EvalIntegralWindow(const WindowOrder &order, const TqexTcrWindowSpec &spec,
                           TqexTcrWindowBoundedFrameSpec bounds, const WinDeviceCol &value,

@@ -907,5 +907,265 @@ inline int32_t EvalGroupedSmallGNumericQuantilesHistSelect(
     return TQEX_GAGG_OK;
 }
 
+// ---------------------------------------------------------------------------
+// Direct 64-bit Value + uint16_t GID 2-Step Radix Sort for Medium-G (65..65535)
+// Eliminates CountingScatter's random scatter + large-group repack + scatter-back
+// passes while cutting gid sort payload in half (2 bytes vs 4 bytes) and using
+// ~1.2 GB less VRAM than CountingScatter on 100M-row 64-bit inputs.
+// ---------------------------------------------------------------------------
+
+__launch_bounds__(256, 4)
+__global__ void ExtPackValidGid16Key64Kernel(GaggDeviceCol val_col, const uint64_t *agg_filter,
+                                             const uint32_t *d_row_gids, uint64_t num_rows,
+                                             uint32_t num_groups, uint64_t *d_keys_out,
+                                             uint16_t *d_gids_out, uint32_t *d_cnt) {
+    __shared__ uint32_t s_scan[kBlockThreads];
+    __shared__ uint32_t s_chunk[17];
+    __shared__ uint32_t s_base;
+
+    const uint32_t tid = threadIdx.x;
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+
+    for (uint64_t base = row_begin; base < row_end; base += kBlockThreads) {
+        const uint64_t r = base + tid;
+        uint32_t keep = 0u;
+        uint64_t ord = 0ULL;
+        uint16_t g16 = 0u;
+        if (r < row_end) {
+            const uint32_t gid = StreamLoadU32(&d_row_gids[r]);
+            if (gid < num_groups && (agg_filter == nullptr || RowIsValid(agg_filter, r)) &&
+                ColRowValidFixed(val_col, r)) {
+                ord = EncodeTotalOrderKey64Fixed(val_col, r);
+                g16 = static_cast<uint16_t>(gid);
+                keep = 1u;
+            }
+        }
+        const uint32_t pos = BlockCompactAlloc256(keep, d_cnt, s_scan, s_chunk, s_base);
+        if (keep != 0u) {
+            d_keys_out[pos] = ord;
+            d_gids_out[pos] = g16;
+        }
+    }
+}
+
+__global__ void ExtFindU16GroupRangesKernel(const uint16_t *d_sorted_gids, uint32_t vcnt,
+                                            uint32_t *d_grp_start, uint32_t *d_grp_end) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < static_cast<uint64_t>(vcnt); i += stride) {
+        const uint32_t g = static_cast<uint32_t>(d_sorted_gids[i]);
+        if (i == 0ULL || g != static_cast<uint32_t>(d_sorted_gids[i - 1ULL])) {
+            d_grp_start[g] = static_cast<uint32_t>(i);
+        }
+        if (i + 1ULL == static_cast<uint64_t>(vcnt) ||
+            g != static_cast<uint32_t>(d_sorted_gids[i + 1ULL])) {
+            d_grp_end[g] = static_cast<uint32_t>(i + 1ULL);
+        }
+    }
+}
+
+__global__ void ExtFinalizeQuantileSorted64Kernel(const uint64_t *d_sorted_keys,
+                                                  const uint32_t *d_grp_start,
+                                                  const uint32_t *d_grp_end, uint64_t out_groups,
+                                                  int32_t src_dtype, uint8_t is_cont, double q,
+                                                  uint8_t desc, void *dst_data, int32_t dst_dtype,
+                                                  uint64_t *dst_valid, uint32_t *d_any_null) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
+         block_row < out_groups; block_row += block_stride) {
+        const uint64_t g = block_row + tid;
+        uint8_t vf = 0u;
+        if (g < out_groups) {
+            const uint32_t start = d_grp_start[g];
+            const uint32_t end = d_grp_end[g];
+            const uint32_t n = (end > start) ? (end - start) : 0u;
+            if (n == 0u) {
+                ZeroSingleDstSlot(dst_data, dst_dtype, g);
+            } else if (is_cont == 0u) {
+                const uint32_t idx = ComputeQuantileDiscIndex(n, q, desc);
+                WriteDecodedValueConverted(dst_data, dst_dtype, g, src_dtype,
+                                           d_sorted_keys[start + idx]);
+                vf = 1u;
+            } else {
+                uint32_t lo_i = 0u;
+                uint32_t hi_i = 0u;
+                double frac = 0.0;
+                ComputeQuantileContBounds(n, q, desc, lo_i, hi_i, frac);
+                WriteQuantileCont64(dst_data, dst_dtype, g, src_dtype, d_sorted_keys[start + lo_i],
+                                    d_sorted_keys[start + hi_i], frac);
+                vf = 1u;
+            }
+        }
+        PackBlockValidBits(s_valid, vf, block_row, out_groups, dst_valid, d_any_null);
+    }
+}
+
+inline int32_t TryEvalGroupedQuantilesDirect64Sort(
+    hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &ad,
+    const TqexGroupAggExtSpec *ext_specs, const uint32_t *q_indices, uint32_t q_count,
+    const GaggAggSet &aggs, const uint32_t *d_row_gids, uint64_t num_rows, uint64_t out_groups,
+    TqexTcrColumnView *destinations, bool *finished, ScratchBudgetTracker &tracker,
+    bool &handled_out) {
+    handled_out = false;
+    if (d_row_gids == nullptr || num_rows == 0ULL || num_rows > 0xFFFFFFFFULL ||
+        out_groups <= 64ULL || out_groups > 65535ULL || num_rows < out_groups * 512ULL) {
+        return TQEX_GAGG_OK;
+    }
+
+    const unsigned int gid_end_bit = static_cast<unsigned int>(QuantileBitsForCount(out_groups));
+    size_t t1_est = 0u;
+    size_t t2_est = 0u;
+    if (HipFail(tqex_tcr_prim::RadixSortPairs(
+            nullptr, t1_est, static_cast<const uint64_t *>(nullptr),
+            static_cast<uint64_t *>(nullptr), static_cast<const uint16_t *>(nullptr),
+            static_cast<uint16_t *>(nullptr), static_cast<size_t>(num_rows), false, nullptr)) ||
+        HipFail(tqex_tcr_prim::RadixSortPairsBits(
+            nullptr, t2_est, static_cast<const uint16_t *>(nullptr),
+            static_cast<uint16_t *>(nullptr), static_cast<const uint64_t *>(nullptr),
+            static_cast<uint64_t *>(nullptr), static_cast<size_t>(num_rows), false, gid_end_bit,
+            nullptr))) {
+        return TQEX_GAGG_OK;
+    }
+    const uint64_t need_bytes =
+        static_cast<uint64_t>(num_rows) * (sizeof(uint64_t) + sizeof(uint16_t)) * 2ULL +
+        static_cast<uint64_t>(std::max(t1_est, t2_est)) + out_groups * 2ULL * sizeof(uint32_t) +
+        (16ULL << 20);
+    const auto &prof = tqex_hw::GetGpuDeviceProfile(-1);
+    size_t free_b = 0u;
+    size_t total_b = 0u;
+    uint64_t soft_cap = (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL)
+                                                       : (2ULL << 30);
+    if (!HipFail(hipMemGetInfo(&free_b, &total_b)) && free_b > 0u) {
+        const uint64_t min_res = std::min<uint64_t>(prof.ScratchReserveBytes(), 512ULL << 20);
+        soft_cap = (static_cast<uint64_t>(free_b) > min_res)
+                       ? (static_cast<uint64_t>(free_b) - min_res)
+                       : 0ULL;
+    }
+    if (need_bytes > soft_cap || (tracker.budget_bytes > 0ULL && !tracker.CanReserve(need_bytes))) {
+        return TQEX_GAGG_OK;
+    }
+
+    DeviceBuf d_keys_a, d_gids_a, d_cnt, d_keys_b, d_gids_b, d_rtmp, d_grp_start, d_grp_end,
+        d_any_nulls;
+    StreamSyncGuard sync_guard;
+    if (!d_keys_a.Alloc(static_cast<size_t>(num_rows) * sizeof(uint64_t), &tracker) ||
+        !d_gids_a.Alloc(static_cast<size_t>(num_rows) * sizeof(uint16_t), &tracker) ||
+        !d_cnt.Alloc(sizeof(uint32_t), &tracker)) {
+        return TQEX_GAGG_OK;
+    }
+    sync_guard.Arm(stream);
+
+    if (HipFail(hipMemsetAsync(d_cnt.ptr, 0, sizeof(uint32_t), stream))) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    const uint64_t *agg_filter = ad.has_filter ? ad.filter_bits : nullptr;
+    const uint32_t rgrid =
+        std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
+    ExtPackValidGid16Key64Kernel<<<rgrid, kBlockThreads, 0, stream>>>(
+        ad.val_col, agg_filter, d_row_gids, num_rows, static_cast<uint32_t>(out_groups),
+        d_keys_a.As<uint64_t>(), d_gids_a.As<uint16_t>(), d_cnt.As<uint32_t>());
+    uint32_t vcnt = 0u;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(hipMemcpyAsync(h_meta, d_cnt.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                               stream)) ||
+        !SyncExtStream(stream)) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    std::memcpy(&vcnt, h_meta, sizeof(uint32_t));
+    d_cnt.Reset();
+
+    if (vcnt == 0u) {
+        sync_guard.Disarm();
+        for (uint32_t qi = 0u; qi < q_count; ++qi) {
+            const uint32_t orig = q_indices[qi];
+            const int32_t wrc =
+                WriteAllNullColumn(stream, h_meta, out_groups, &destinations[orig], tracker);
+            if (wrc != TQEX_GAGG_OK) return wrc;
+            finished[orig] = true;
+        }
+        handled_out = true;
+        return TQEX_GAGG_OK;
+    }
+
+    const size_t vn = static_cast<size_t>(vcnt);
+    size_t t1 = 0u;
+    size_t t2 = 0u;
+    if (HipFail(tqex_tcr_prim::RadixSortPairs(
+            nullptr, t1, d_keys_a.As<uint64_t>(), static_cast<uint64_t *>(nullptr),
+            d_gids_a.As<uint16_t>(), static_cast<uint16_t *>(nullptr), vn, false, nullptr)) ||
+        HipFail(tqex_tcr_prim::RadixSortPairsBits(
+            nullptr, t2, static_cast<const uint16_t *>(nullptr), static_cast<uint16_t *>(nullptr),
+            static_cast<const uint64_t *>(nullptr), static_cast<uint64_t *>(nullptr), vn, false,
+            gid_end_bit, nullptr))) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    const size_t g = static_cast<size_t>(out_groups);
+    if (!d_keys_b.Alloc(vn * sizeof(uint64_t), &tracker) ||
+        !d_gids_b.Alloc(vn * sizeof(uint16_t), &tracker) ||
+        !d_rtmp.Alloc(std::max<size_t>(kScratchAlign, std::max(t1, t2)), &tracker) ||
+        !d_grp_start.Alloc(g * sizeof(uint32_t), &tracker) ||
+        !d_grp_end.Alloc(g * sizeof(uint32_t), &tracker) ||
+        !d_any_nulls.Alloc(static_cast<size_t>(q_count) * sizeof(uint32_t), &tracker)) {
+        return TQEX_GAGG_OK;
+    }
+
+    size_t s1 = d_rtmp.bytes;
+    if (HipFail(tqex_tcr_prim::RadixSortPairs(
+            d_rtmp.ptr, s1, d_keys_a.As<uint64_t>(), d_keys_b.As<uint64_t>(),
+            d_gids_a.As<uint16_t>(), d_gids_b.As<uint16_t>(), vn, false, stream))) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    size_t s2 = d_rtmp.bytes;
+    if (HipFail(tqex_tcr_prim::RadixSortPairsBits(
+            d_rtmp.ptr, s2, d_gids_b.As<uint16_t>(), d_gids_a.As<uint16_t>(),
+            d_keys_b.As<uint64_t>(), d_keys_a.As<uint64_t>(), vn, false, gid_end_bit, stream))) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    if (HipFail(hipMemsetAsync(d_grp_start.ptr, 0, g * sizeof(uint32_t), stream)) ||
+        HipFail(hipMemsetAsync(d_grp_end.ptr, 0, g * sizeof(uint32_t), stream)) ||
+        HipFail(hipMemsetAsync(d_any_nulls.ptr, 0, static_cast<size_t>(q_count) * sizeof(uint32_t),
+                               stream))) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    const uint32_t fgrid = std::max<uint32_t>(1u, GridBlocksFor(vcnt));
+    ExtFindU16GroupRangesKernel<<<fgrid, kBlockThreads, 0, stream>>>(
+        d_gids_a.As<uint16_t>(), vcnt, d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>());
+    if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+
+    const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
+    for (uint32_t qi = 0u; qi < q_count; ++qi) {
+        const uint32_t orig = q_indices[qi];
+        const auto &es = ext_specs[orig];
+        TqexTcrColumnView &dst = destinations[orig];
+        const uint8_t is_cont = (aggs.aggs[orig].agg_op == TQEX_GAGG_OP_QUANTILE_CONT) ? 1u : 0u;
+        ExtFinalizeQuantileSorted64Kernel<<<ggrid, kBlockThreads, 0, stream>>>(
+            d_keys_a.As<uint64_t>(), d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>(),
+            out_groups, ad.val_col.dtype, is_cont, es.quantile_q, es.quantile_desc, dst.data,
+            dst.dtype, dst.valid_bits, d_any_nulls.As<uint32_t>() + qi);
+        if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    uint32_t h_nulls[TQEX_GROUPED_AGG_MAX_AGGS]{};
+    if (HipFail(hipMemcpyAsync(h_meta, d_any_nulls.ptr,
+                               static_cast<size_t>(q_count) * sizeof(uint32_t),
+                               hipMemcpyDeviceToHost, stream)) ||
+        !SyncExtStream(stream)) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    sync_guard.Disarm();
+    std::memcpy(h_nulls, h_meta, static_cast<size_t>(q_count) * sizeof(uint32_t));
+    for (uint32_t qi = 0u; qi < q_count; ++qi) {
+        const uint32_t orig = q_indices[qi];
+        destinations[orig].row_count = out_groups;
+        destinations[orig].has_nulls = (h_nulls[qi] != 0u) ? 1u : 0u;
+        finished[orig] = true;
+    }
+    handled_out = true;
+    return TQEX_GAGG_OK;
+}
+
 } // namespace
 } // namespace tqex_gagg

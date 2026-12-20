@@ -326,8 +326,9 @@ __global__ void BoolColToBitmaskKernel(const uint8_t *src_bool, const uint64_t *
     if (tid == 0u && s_cnt[0] != 0ULL) AtomicAddU64(d_pass_cnt, s_cnt[0]);
 }
 
-__device__ inline void AccumulatePlainColToPartial(const GaggAggDesc &ad, uint64_t r,
-                                                   GaggPartialAggState &acc, uint32_t *d_overflow) {
+__device__ __forceinline__ void AccumulatePlainColToPartial(const GaggAggDesc &ad, uint64_t r,
+                                                            GaggPartialAggState &acc,
+                                                            uint32_t *d_overflow) {
     if (ad.agg_op == TQEX_GAGG_OP_COUNT_STAR) {
         acc.u0 += 1ULL;
         return;
@@ -1282,6 +1283,7 @@ __global__ void A2SmemHeavyHitterKernel(
 
     __shared__ uint64_t s_entries[kA2SmemCap];
     __shared__ uint64_t s_hashes[kA2SmemCap];
+    __shared__ uint64_t s_cstar[kA2SmemCap];
     __shared__ uint32_t s_distinct_cnt;
     __shared__ uint32_t s_tile_id;
     __shared__ uint32_t s_stop;
@@ -1293,6 +1295,8 @@ __global__ void A2SmemHeavyHitterKernel(
 
     const uint32_t tid = threadIdx.x;
     const uint32_t na = aggs.num_aggs;
+    const bool pure_cstar = (na == 1u && aggs.aggs[0].agg_op == TQEX_GAGG_OP_COUNT_STAR &&
+                             aggs.aggs[0].has_filter == 0u);
     GaggPartialAggState *my_partials = d_block_partials +
                                        static_cast<size_t>(blockIdx.x) * kA2SmemCap * na;
     uint32_t *my_anchors = d_block_var_anchors + static_cast<size_t>(blockIdx.x) * kA2SmemCap * na;
@@ -1300,8 +1304,11 @@ __global__ void A2SmemHeavyHitterKernel(
     for (uint32_t s = tid; s < kA2SmemCap; s += kBlockThreads) {
         s_entries[s] = kEmptyEntryU64;
         s_hashes[s] = 0ULL;
-        InitPartialBlockSlot(aggs, my_partials + static_cast<size_t>(s) * na,
-                             my_anchors + static_cast<size_t>(s) * na);
+        s_cstar[s] = 0ULL;
+        if (!pure_cstar) {
+            InitPartialBlockSlot(aggs, my_partials + static_cast<size_t>(s) * na,
+                                 my_anchors + static_cast<size_t>(s) * na);
+        }
     }
     if (tid == 0u) {
         s_distinct_cnt = 0u;
@@ -1309,8 +1316,7 @@ __global__ void A2SmemHeavyHitterKernel(
     }
     __syncthreads();
 
-    const bool pure_cstar = (na == 1u && aggs.aggs[0].agg_op == TQEX_GAGG_OP_COUNT_STAR &&
-                             aggs.aggs[0].has_filter == 0u);
+    VNativeSegCursor seg_cur{};
 
     for (;;) {
         if (tid == 0u) {
@@ -1340,7 +1346,7 @@ __global__ void A2SmemHeavyHitterKernel(
             const bool active =
                 in_range && (aggs.global_filter == nullptr || RowIsValid(aggs.global_filter, r));
             uint64_t h64 = 0ULL;
-            if (active) h64 = HashKeyTuple(keys, r);
+            if (active) h64 = FastHashKeyWithCursor(keys, r, seg_cur);
 
             s_lane_active[tid] = active ? 1u : 0u;
             s_lane_hash[tid] = h64;
@@ -1352,7 +1358,7 @@ __global__ void A2SmemHeavyHitterKernel(
             bool coalesced_follower = false;
             if (active && (tid & 31u) != 0u && s_lane_active[tid - 1u] != 0u &&
                 s_lane_hash[tid - 1u] == h64 &&
-                KeyTuplesEqual(keys, r, s_lane_row[tid - 1u])) {
+                FastKeyTuplesEqualWithCursor(keys, r, s_lane_row[tid - 1u], seg_cur)) {
                 coalesced_follower = true;
             }
             s_lane_eq_prev[tid] = coalesced_follower ? 1u : 0u;
@@ -1382,7 +1388,7 @@ __global__ void A2SmemHeavyHitterKernel(
                     }
                     const uint32_t ctag = static_cast<uint32_t>(cur >> 32u);
                     const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
-                    if (ctag == tag && KeyTuplesEqual(keys, crow, r)) {
+                    if (ctag == tag && FastKeyTuplesEqualWithCursor(keys, crow, r, seg_cur)) {
                         found_slot = sl;
                         break;
                     }
@@ -1411,7 +1417,7 @@ __global__ void A2SmemHeavyHitterKernel(
                                 ++run_w;
                                 ++nxt;
                             }
-                            AtomicAddU64(&my_partials[static_cast<size_t>(sl) * na].u0, run_w);
+                            AtomicAddU64(&s_cstar[sl], run_w);
                         }
                     } else {
                         AccumulateRowToBlockPartial(aggs, my_partials + static_cast<size_t>(sl) * na,
@@ -1442,6 +1448,12 @@ __global__ void A2SmemHeavyHitterKernel(
         GaggPartialAggState *src_p = my_partials + static_cast<size_t>(sl) * na;
         uint32_t *src_a = my_anchors + static_cast<size_t>(sl) * na;
         GaggPartialAggState *dst_p = d_flushed_aggs + static_cast<size_t>(out_idx) * na;
+        if (pure_cstar) {
+            GaggPartialAggState st{};
+            st.u0 = s_cstar[sl];
+            dst_p[0] = st;
+            continue;
+        }
         for (uint32_t a = 0u; a < na; ++a) {
             GaggPartialAggState st = src_p[a];
             if (IsVarOrStdOp(aggs.aggs[a].agg_op) && st.u3 > 0ULL) {
@@ -3514,8 +3526,302 @@ int32_t RunA0Ungrouped(const GaggResolvedContext &ctx, TqexGroupAggResultDesc *r
     return TQEX_GAGG_OK;
 }
 
+// ---------------------------------------------------------------------------
+// 2-Pass Single-Key 100%-LocalDict Entry-Weight COUNT(*) Fast Path
+// ---------------------------------------------------------------------------
+
+__launch_bounds__(256, 4)
+__global__ void LocalDictCountByEntryKernel(
+    GaggDeviceCol key_col, const uint64_t *global_filter, const uint32_t *d_active_rows_or_null,
+    uint64_t num_rows, uint32_t total_entries, uint64_t *d_entry_cnt, uint32_t *d_entry_rep) {
+    constexpr uint32_t kCombSlots = 256u;
+    constexpr uint32_t kCombMask = kCombSlots - 1u;
+    __shared__ uint32_t s_slot[kCombSlots];
+    __shared__ uint64_t s_cnt[kCombSlots];
+    const uint32_t tid = threadIdx.x;
+    s_slot[tid] = kEmptyRowId;
+    s_cnt[tid] = 0ULL;
+    __syncthreads();
+
+    const GaggFlexVarcharRef &fref = *key_col.d_flex;
+    VNativeSegSlot seg{};
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+
+    auto flush_run = [&](uint32_t eid, uint64_t run) {
+        if (run == 0ULL) return;
+        const uint32_t cs = (eid ^ (eid >> 8u)) & kCombMask;
+        uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&s_slot[cs]);
+        if (cur == kEmptyRowId) {
+            const uint32_t prev = atomicCAS(&s_slot[cs], kEmptyRowId, eid);
+            cur = (prev == kEmptyRowId) ? eid : prev;
+        }
+        if (cur == eid) AtomicAddU64(&s_cnt[cs], run);
+        else AtomicAddU64(&d_entry_cnt[eid], run);
+    };
+
+    uint32_t prev_eid = kEmptyRowId;
+    uint64_t prev_run = 0ULL;
+    for (uint64_t i = row_begin + tid; i < row_end; i += kBlockThreads) {
+        const uint32_t r = d_active_rows_or_null ? d_active_rows_or_null[i] : static_cast<uint32_t>(i);
+        if (global_filter != nullptr && !RowIsValid(global_filter, r)) continue;
+        uint64_t ur = static_cast<uint64_t>(r);
+        uint32_t eid = total_entries;
+        if (RemapFlexStrRow(fref.flex, ur)) {
+            if (seg.seg_idx == 0xFFFFFFFFu || ur < seg.row_start || ur >= seg.row_end) {
+                (void)ReloadVNativeSegSlotDev(fref, ur, seg);
+            }
+            if (seg.seg_idx != 0xFFFFFFFFu && seg.IsLocalDict() != 0u && seg.seg_base != 0xFFFFFFFFu) {
+                const uint32_t r_in_seg = static_cast<uint32_t>(ur - seg.row_start);
+                if (tqex_tl::ValidityBitIsValid(seg.ValidKind(), seg.vwords, r_in_seg)) {
+                    const uint32_t code =
+                        tqex_tl::UnpackBitpackedU32(seg.packed, r_in_seg, seg.BitWidth());
+                    if (code != 0u && code < seg.num_entries) {
+                        eid = seg.seg_base + code;
+                    }
+                }
+            }
+        }
+        if (eid == prev_eid) {
+            ++prev_run;
+        } else {
+            if (prev_run != 0ULL) flush_run(prev_eid, prev_run);
+            if (*reinterpret_cast<const volatile uint32_t *>(&d_entry_rep[eid]) == kEmptyRowId) {
+                (void)atomicCAS(&d_entry_rep[eid], kEmptyRowId, r);
+            }
+            prev_eid = eid;
+            prev_run = 1ULL;
+        }
+    }
+    if (prev_run != 0ULL) flush_run(prev_eid, prev_run);
+    __syncthreads();
+    const uint32_t sl = s_slot[tid];
+    const uint64_t c = s_cnt[tid];
+    if (sl != kEmptyRowId && c != 0ULL) AtomicAddU64(&d_entry_cnt[sl], c);
+}
+
+__global__ void LocalDictMergeWeightedEntriesKernel(
+    GaggKeySet keys, const uint64_t *d_dict_h64, uint32_t total_entries,
+    const uint64_t *d_entry_cnt, const uint32_t *d_entry_rep, uint64_t *d_entries,
+    uint64_t *d_slot_cnt, uint64_t cap_mask, uint64_t max_probe, uint32_t *d_need_grow) {
+    const uint32_t num_slots = total_entries + 1u;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t eid = blockIdx.x * blockDim.x + threadIdx.x; eid < num_slots; eid += stride) {
+        if (*reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u) return;
+        const uint64_t w = d_entry_cnt[eid];
+        if (w == 0ULL) continue;
+        const uint32_t r = d_entry_rep[eid];
+        if (r == kEmptyRowId) continue;
+        uint64_t h64 = 0ULL;
+        if (eid == total_entries) {
+            h64 = CombineHash64(0x243F6A8885A308D3ULL, 0xD1B54A32D192ED03ULL);
+        } else if (d_dict_h64 != nullptr) {
+            h64 = CombineHash64(0x243F6A8885A308D3ULL, ReadOnlyLoadU64(&d_dict_h64[eid]));
+        } else {
+            h64 = HashKeyTuple(keys, r);
+        }
+        if (h64 == 0ULL) h64 = 1ULL;
+        const uint32_t tag = static_cast<uint32_t>(h64 >> 32u);
+        const uint64_t desired = (static_cast<uint64_t>(tag) << 32u) | static_cast<uint64_t>(r);
+        uint32_t matched = kEmptyRowId;
+        for (uint64_t step = 0ULL; step < max_probe; ++step) {
+            const uint64_t sl = (h64 + step) & cap_mask;
+            uint64_t cur = AtomicLoadU64(&d_entries[sl]);
+            if (cur == kEmptyEntryU64) {
+                const uint64_t prev = AtomicCasU64(&d_entries[sl], kEmptyEntryU64, desired);
+                if (prev == kEmptyEntryU64) {
+                    matched = static_cast<uint32_t>(sl);
+                    break;
+                }
+                cur = prev;
+            }
+            const uint32_t ctag = static_cast<uint32_t>(cur >> 32u);
+            const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+            if (ctag == tag && (crow == r || KeyTuplesEqual(keys, crow, r))) {
+                matched = static_cast<uint32_t>(sl);
+                break;
+            }
+        }
+        if (matched == kEmptyRowId) {
+            atomicOr(d_need_grow, 1u);
+            return;
+        }
+        AtomicAddU64(&d_slot_cnt[matched], w);
+    }
+}
+
+__global__ void LocalDictCountAndCompactSlotsKernel(
+    const uint64_t *d_entries, const uint64_t *d_slot_cnt, uint64_t cap,
+    uint32_t *d_rep_rows_or_null, uint64_t *d_counts_out_or_null, uint32_t *d_cursor) {
+    __shared__ uint32_t s_scan[kBlockThreads];
+    __shared__ uint32_t s_chunk[17];
+    __shared__ uint32_t s_base;
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t base = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; base < cap;
+         base += block_stride) {
+        const uint64_t sl = base + tid;
+        const uint64_t ent = (sl < cap) ? d_entries[sl] : kEmptyEntryU64;
+        const bool active = (sl < cap) && (ent != kEmptyEntryU64);
+        const uint32_t g = BlockCompactAlloc256(active ? 1u : 0u, d_cursor, s_scan, s_chunk, s_base);
+        if (active && d_rep_rows_or_null != nullptr) {
+            d_rep_rows_or_null[g] = static_cast<uint32_t>(ent & 0xFFFFFFFFULL);
+            d_counts_out_or_null[g] = d_slot_cnt[sl];
+        }
+    }
+}
+
+inline int32_t TryRunLocalDictPureCountStar(const GaggResolvedContext &ctx,
+                                            const TqexGroupAggPlanDesc *plan,
+                                            TqexGroupAggResultDesc *result, int32_t device_id,
+                                            ScratchBudgetTracker &tracker, int32_t variant_tag,
+                                            bool &handled_out) {
+    handled_out = false;
+    if (ctx.active_row_count == 0ULL || ctx.keys.num_keys != 1u ||
+        !IsPureFusedCountStar(ctx.aggs)) {
+        return TQEX_GAGG_OK;
+    }
+    if (ctx.keys.cols[0].is_flex_varchar != 1u || ctx.keys.cols[0].d_flex == nullptr ||
+        ctx.key_host_vnative[0] == nullptr) {
+        return TQEX_GAGG_OK;
+    }
+    const uint32_t num_segs = ctx.key_host_vnative[0]->num_segs;
+    const uint32_t total_entries = ctx.key_ephemeral_total_entries[0];
+    if (num_segs == 0u || ctx.key_ephemeral_num_ld_segs[0] != num_segs ||
+        total_entries == 0u || total_entries > 2097152u ||
+        ctx.key_ephemeral_hashes_deferred[0] ||
+        static_cast<uint64_t>(total_entries) > ctx.active_row_count * 2ULL) {
+        return TQEX_GAGG_OK;
+    }
+
+    const size_t num_slots = static_cast<size_t>(total_entries) + 1u;
+    DeviceBuf d_entry_cnt, d_entry_rep;
+    StreamSyncGuard p1_guard;
+    if (!d_entry_cnt.Alloc(num_slots * sizeof(uint64_t), &tracker) ||
+        !d_entry_rep.Alloc(num_slots * sizeof(uint32_t), &tracker)) {
+        return TQEX_GAGG_OK;
+    }
+
+    DefaultStreamFence fence;
+    auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, 4096u, device_id);
+    if (!sc || !sc.Ensure(4096u, 4096u, device_id)) return TQEX_GAGG_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream, ctx.caller_stream)) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+
+    p1_guard.Arm(stream);
+    if (HipFail(hipMemsetAsync(d_entry_cnt.ptr, 0, num_slots * sizeof(uint64_t), stream)) ||
+        HipFail(hipMemsetAsync(d_entry_rep.ptr, 0xFF, num_slots * sizeof(uint32_t), stream))) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    const uint32_t p1_grid = std::min<uint32_t>(
+        kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(ctx.active_row_count)));
+    LocalDictCountByEntryKernel<<<p1_grid, kBlockThreads, 0, stream>>>(
+        ctx.keys.cols[0], ctx.aggs.global_filter, ctx.d_active_rows, ctx.active_row_count,
+        total_entries, d_entry_cnt.As<uint64_t>(), d_entry_rep.As<uint32_t>());
+    if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+
+    const uint64_t max_ht = NextPow2(std::max<uint64_t>(64ULL, static_cast<uint64_t>(num_slots) * 2ULL));
+    uint64_t init_ndv =
+        (plan->ndv_hint > 0ULL) ? std::min<uint64_t>(plan->ndv_hint, static_cast<uint64_t>(num_slots))
+                                : std::min<uint64_t>(static_cast<uint64_t>(num_slots), 4096ULL);
+    uint64_t ht_cap = NextPow2(std::max<uint64_t>(64ULL, init_ndv * 2ULL));
+    auto *d_flags = reinterpret_cast<uint32_t *>(sc.d_base());
+
+    DeviceBuf d_entries, d_slot_cnt;
+    StreamSyncGuard merge_guard;
+    uint32_t out_groups = 0u;
+    for (;;) {
+        if (!d_entries.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker) ||
+            !d_slot_cnt.Alloc(static_cast<size_t>(ht_cap) * sizeof(uint64_t), &tracker)) {
+            return TQEX_GAGG_ERR_DEVICE_ALLOC;
+        }
+        merge_guard.Arm(stream);
+        if (HipFail(hipMemsetAsync(d_entries.ptr, 0xFF,
+                                   static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
+            HipFail(hipMemsetAsync(d_slot_cnt.ptr, 0,
+                                   static_cast<size_t>(ht_cap) * sizeof(uint64_t), stream)) ||
+            HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream))) {
+            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        }
+        const uint64_t max_probe = (ht_cap >= max_ht) ? ht_cap : std::min<uint64_t>(ht_cap, 128ULL);
+        const uint32_t mgrid = std::max<uint32_t>(1u, GridBlocksFor(num_slots));
+        LocalDictMergeWeightedEntriesKernel<<<mgrid, kBlockThreads, 0, stream>>>(
+            ctx.keys, ctx.key_ephemeral_dict_h64[0], total_entries, d_entry_cnt.As<uint64_t>(),
+            d_entry_rep.As<uint32_t>(), d_entries.As<uint64_t>(), d_slot_cnt.As<uint64_t>(),
+            ht_cap - 1ULL, max_probe, &d_flags[0]);
+        LocalDictCountAndCompactSlotsKernel<<<std::max<uint32_t>(1u, GridBlocksFor(ht_cap)),
+                                              kBlockThreads, 0, stream>>>(
+            d_entries.As<uint64_t>(), d_slot_cnt.As<uint64_t>(), ht_cap, nullptr, nullptr,
+            &d_flags[1]);
+        uint32_t h_f[2] = {0u, 0u};
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(sc.h_meta(), d_flags, sizeof(h_f), hipMemcpyDeviceToHost,
+                                   stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+        }
+        merge_guard.Disarm();
+        p1_guard.Disarm();
+        std::memcpy(h_f, sc.h_meta(), sizeof(h_f));
+        ctx.pending_default_stream_work = false;
+        if (h_f[0] != 0u) {
+            if (ht_cap >= max_ht) return TQEX_GAGG_ERR_OVERFLOW;
+            d_entries.Reset();
+            d_slot_cnt.Reset();
+            ht_cap = std::min<uint64_t>(max_ht, ht_cap << 2u);
+            continue;
+        }
+        out_groups = h_f[1];
+        break;
+    }
+
+    handled_out = true;
+    if (out_groups == 0u) {
+        return FinalizeEmptyResult(stream, ctx, variant_tag, result);
+    }
+    if (static_cast<uint64_t>(out_groups) > result->capacity_groups) {
+        result->out_num_groups = out_groups;
+        return TQEX_GAGG_ERR_BUFFER_TOO_SMALL;
+    }
+
+    DeviceBuf d_rep_rows, d_soa_buf;
+    const size_t soa_bytes = EstimateAggSoaBytes(ctx.aggs, out_groups, false);
+    if (!d_rep_rows.Alloc(static_cast<size_t>(out_groups) * sizeof(uint32_t), &tracker) ||
+        !d_soa_buf.Alloc(soa_bytes, &tracker)) {
+        return TQEX_GAGG_ERR_DEVICE_ALLOC;
+    }
+    BumpAlloc ba(d_soa_buf.As<uint8_t>(), d_soa_buf.bytes);
+    AggSoaSet soa{};
+    if (!AllocAndInitAggSoa(ctx.aggs, out_groups, ba, stream, soa, false)) {
+        return TQEX_GAGG_ERR_DEVICE_ALLOC;
+    }
+    if (HipFail(hipMemsetAsync(&d_flags[1], 0, sizeof(uint32_t), stream))) {
+        return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+    }
+    StreamSyncGuard compact_guard;
+    compact_guard.Arm(stream);
+    LocalDictCountAndCompactSlotsKernel<<<std::max<uint32_t>(1u, GridBlocksFor(ht_cap)),
+                                          kBlockThreads, 0, stream>>>(
+        d_entries.As<uint64_t>(), d_slot_cnt.As<uint64_t>(), ht_cap, d_rep_rows.As<uint32_t>(),
+        soa.ptrs[0].u64_a, &d_flags[1]);
+    if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
+
+    const int32_t mrc = MaterializeFinalOutputs(stream, sc.h_meta(), ctx, out_groups,
+                                                d_rep_rows.As<uint32_t>(), soa, nullptr, false,
+                                                result, tracker);
+    if (mrc != TQEX_GAGG_OK) return mrc;
+    compact_guard.Disarm();
+    result->executed_variant = variant_tag;
+    result->spill_triggered = 0u;
+    result->partitions_processed = 0u;
+    return TQEX_GAGG_OK;
+}
+
 int32_t RunA0UngroupedFused(const GaggResolvedContext &ctx, TqexGroupAggResultDesc *result,
-                            int32_t device_id, ScratchBudgetTracker &tracker) {
+                            int32_t device_id, ScratchBudgetTracker &tracker,
+                            uint8_t max_fast_mode = 0u,
+                            const TinyAluA0Plan *tiny_a0_or_null = nullptr) {
     if (result->capacity_groups < 1ULL) {
         result->out_num_groups = 1ULL;
         return TQEX_GAGG_ERR_BUFFER_TOO_SMALL;
@@ -3540,7 +3846,10 @@ int32_t RunA0UngroupedFused(const GaggResolvedContext &ctx, TqexGroupAggResultDe
     const size_t part_slots = use_multi ? (static_cast<size_t>(nblocks) * ctx.aggs.num_aggs)
                                         : static_cast<size_t>(nblocks);
     const size_t part_bytes = AlignUp(part_slots * sizeof(GaggPartialAggState));
-    const size_t need_dev = soa_bytes + part_bytes + kScratchAlign * 4u;
+    const size_t fast_stage_bytes = std::max<size_t>(
+        AlignUp(sizeof(GaggAggDesc) * 4u) + AlignUp(sizeof(GaggInlineAggExprSet)),
+        AlignUp(sizeof(TinyAluA0Plan)));
+    const size_t need_dev = soa_bytes + part_bytes + fast_stage_bytes + kScratchAlign * 4u;
 
     auto sc = tqex_arena_pool::ArenaPool().Acquire(tqex_arena_pool::ExecLane::FAST, need_dev,
                                                    device_id);
@@ -3557,7 +3866,8 @@ int32_t RunA0UngroupedFused(const GaggResolvedContext &ctx, TqexGroupAggResultDe
     auto *d_part = ba.Alloc<GaggPartialAggState>(part_slots);
     auto *d_overflow = ba.Alloc<uint32_t>(1u);
     auto *d_rep = ba.Alloc<uint32_t>(1u);
-    if (!d_part || !d_overflow || !d_rep) return TQEX_GAGG_ERR_DEVICE_ALLOC;
+    void *d_fast_stage = ba.AllocBytes(fast_stage_bytes);
+    if (!d_part || !d_overflow || !d_rep || !d_fast_stage) return TQEX_GAGG_ERR_DEVICE_ALLOC;
     if (HipFail(hipMemsetAsync(d_overflow, 0, sizeof(uint32_t), stream)) ||
         HipFail(hipMemsetAsync(d_rep, 0xFF, sizeof(uint32_t), stream))) {
         return TQEX_GAGG_ERR_KERNEL_LAUNCH;
@@ -3567,15 +3877,26 @@ int32_t RunA0UngroupedFused(const GaggResolvedContext &ctx, TqexGroupAggResultDe
         const bool has_filt = ctx.has_inline_filter;
         const bool has_agg = ctx.has_inline_agg_expr;
         if (use_multi) {
-            if (has_filt && has_agg) {
-                A0FusedMultiAggBlockReduceKernel<true, true><<<nblocks, kBlockThreads, 0, stream>>>(
-                    ctx.aggs, ctx.inline_exprs, ctx.d_active_rows, eff_rows, d_part, d_overflow);
-            } else if (has_filt) {
-                A0FusedMultiAggBlockReduceKernel<true, false><<<nblocks, kBlockThreads, 0, stream>>>(
-                    ctx.aggs, ctx.inline_exprs, ctx.d_active_rows, eff_rows, d_part, d_overflow);
-            } else {
-                A0FusedMultiAggBlockReduceKernel<false, true><<<nblocks, kBlockThreads, 0, stream>>>(
-                    ctx.aggs, ctx.inline_exprs, ctx.d_active_rows, eff_rows, d_part, d_overflow);
+            bool launched_fast =
+                (tiny_a0_or_null != nullptr) &&
+                TryLaunchA0TinyAluMultiAgg(stream, ctx, tiny_a0_or_null, nblocks, d_part,
+                                           d_overflow, d_fast_stage, fast_stage_bytes);
+            if (!launched_fast && max_fast_mode != 0u) {
+                launched_fast = TryLaunchA0FusedMultiAggFast(stream, ctx, nblocks, d_part,
+                                                             d_overflow, d_fast_stage,
+                                                             fast_stage_bytes, max_fast_mode);
+            }
+            if (!launched_fast) {
+                if (has_filt && has_agg) {
+                    A0FusedMultiAggBlockReduceKernel<true, true><<<nblocks, kBlockThreads, 0, stream>>>(
+                        ctx.aggs, ctx.inline_exprs, ctx.d_active_rows, eff_rows, d_part, d_overflow);
+                } else if (has_filt) {
+                    A0FusedMultiAggBlockReduceKernel<true, false><<<nblocks, kBlockThreads, 0, stream>>>(
+                        ctx.aggs, ctx.inline_exprs, ctx.d_active_rows, eff_rows, d_part, d_overflow);
+                } else {
+                    A0FusedMultiAggBlockReduceKernel<false, true><<<nblocks, kBlockThreads, 0, stream>>>(
+                        ctx.aggs, ctx.inline_exprs, ctx.d_active_rows, eff_rows, d_part, d_overflow);
+                }
             }
             if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
             for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
@@ -3846,7 +4167,8 @@ int32_t RunA2SmemSpill(const GaggResolvedContext &ctx, const TqexGroupAggPlanDes
     }
 
     const uint64_t num_tiles = (eff_rows + kA2TileRows - 1ULL) / kA2TileRows;
-    const uint32_t blocks = static_cast<uint32_t>(std::min<uint64_t>(128ULL, num_tiles));
+    const uint64_t max_a2_blocks = IsPureFusedCountStar(ctx.aggs) ? 512ULL : 128ULL;
+    const uint32_t blocks = static_cast<uint32_t>(std::min<uint64_t>(max_a2_blocks, num_tiles));
     const size_t max_flushed = static_cast<size_t>(blocks) * kA2SmemCap;
     const size_t na = ctx.aggs.num_aggs;
 
@@ -4238,8 +4560,13 @@ int32_t SelectAutoVariant(const GaggResolvedContext &ctx, const TqexGroupAggPlan
             break;
         }
     }
+    const bool prefer_a4_fast_key =
+        (BuildInlineKeyPackPlan(ctx.keys).mode == 1u) ||
+        (ctx.keys.num_keys == 1u && ctx.keys.cols[0].is_flex_varchar == 1u) ||
+        (ctx.keys.num_keys == 1u && ctx.keys.cols[0].is_flex_varchar == 0u &&
+         ctx.keys.cols[0].data != nullptr && IsFixed64EncodableDType(ctx.keys.cols[0].dtype));
     if (plan->ndv_hint > 0ULL && plan->ndv_hint <= 192ULL && !ctx.has_any_distinct &&
-        pure_count_star) {
+        pure_count_star && !prefer_a4_fast_key) {
         return TQEX_GAGG_VARIANT_A2_SMEM_SPILL;
     }
     if (!ctx.has_any_distinct && ctx.active_row_count >= 16000000ULL &&
@@ -4710,7 +5037,16 @@ int32_t DispatchResolvedVariant(const GaggResolvedContext &ctx, const TqexGroupA
     case TQEX_GAGG_VARIANT_A1_SMEM_DIRECT:       rc = RunDenseDirectSlotPath(ctx, plan, result_inout, device_id, tracker, kA1MaxDomain, TQEX_GAGG_VARIANT_A1_SMEM_DIRECT, true); break;
     case TQEX_GAGG_VARIANT_A2_SMEM_SPILL:        rc = RunA2SmemSpill(ctx, plan, result_inout, device_id, tracker); break;
     case TQEX_GAGG_VARIANT_A3_COMPRESSED_PREAGG: rc = RunA3CompressedPreAgg(ctx, plan, result_inout, device_id, tracker); break;
-    case TQEX_GAGG_VARIANT_A4_GLOBAL_HASH:       rc = RunA4GlobalHash(ctx, plan, result_inout, device_id, tracker); break;
+    case TQEX_GAGG_VARIANT_A4_GLOBAL_HASH: {
+        bool ld_handled = false;
+        const int32_t ld_rc = TryRunLocalDictPureCountStar(
+            ctx, plan, result_inout, device_id, tracker, TQEX_GAGG_VARIANT_A4_GLOBAL_HASH,
+            ld_handled);
+        rc = (ld_rc != TQEX_GAGG_OK || ld_handled)
+                 ? ld_rc
+                 : RunA4GlobalHash(ctx, plan, result_inout, device_id, tracker);
+        break;
+    }
     case TQEX_GAGG_VARIANT_A5_RADIX_PARTITIONED: rc = RunA5RadixPartitioned(ctx, plan, result_inout, device_id, tracker); break;
     case TQEX_GAGG_VARIANT_A6_SORT_RADIX257:     rc = RunA6SortRadix257(ctx, plan, result_inout, device_id, tracker); break;
     case TQEX_GAGG_VARIANT_A7_BLOOM_TOPK:        rc = RunA7BloomTopK(ctx, plan, result_inout, device_id, tracker); break;
@@ -4721,6 +5057,425 @@ int32_t DispatchResolvedVariant(const GaggResolvedContext &ctx, const TqexGroupA
     return rc;
 }
 
+} // namespace tqex_gagg
+
+// ---------------------------------------------------------------------------
+// Host Compiler for Zero-CALL Tiny ALU Inline Evaluator (grouped_agg_tiny_alu.hpp)
+// ---------------------------------------------------------------------------
+namespace tqex_gagg {
+namespace {
+
+TinyMagicDiv64 TinyMakeMagicSigned64(int64_t d) {
+    TinyMagicDiv64 m{};
+    m.d = static_cast<uint64_t>(d);
+    if (d == 1LL) { m.flags = 4u; return m; }
+    const uint64_t ad = static_cast<uint64_t>(d);
+    if ((ad & (ad - 1ULL)) == 0ULL) {
+        for (uint64_t t = ad; t > 1ULL; t >>= 1u) ++m.shift;
+        m.flags = 2u; return m;
+    }
+    constexpr uint64_t kT = 1ULL << 63u;
+    const uint64_t anc = kT - 1ULL - (kT % ad);
+    uint32_t p = 63u;
+    uint64_t q1 = kT / anc, r1 = kT - q1 * anc, q2 = kT / ad, r2 = kT - q2 * ad, delta = 0ULL;
+    do {
+        ++p; q1 <<= 1u; r1 <<= 1u; if (r1 >= anc) { ++q1; r1 -= anc; }
+        q2 <<= 1u; r2 <<= 1u; if (r2 >= ad) { ++q2; r2 -= ad; }
+        delta = ad - r2;
+    } while (q1 < delta || (q1 == delta && r1 == 0ULL));
+    const int64_t M = static_cast<int64_t>(q2 + 1ULL);
+    m.magic = static_cast<uint64_t>(M); m.shift = static_cast<uint8_t>(p - 64u);
+    m.flags = (M < 0LL) ? 1u : 0u;
+    return m;
+}
+
+uint8_t TinyResolveColTag(uint8_t dt, uint8_t fw, uint8_t has_nulls, uint8_t is_u8, const void *vp) {
+    if (dt > TQEX_TCR_BOOL) return 0xFFu;
+    uint8_t eff = dt;
+    if (fw != 0u && dt != TQEX_TCR_F32 && dt != TQEX_TCR_F64) {
+        if (tqex_expr::IsSignedIntDType(dt)) {
+            eff = (fw == 1u) ? TQEX_TCR_I8 : ((fw == 2u) ? TQEX_TCR_I16
+                  : ((fw == 4u) ? TQEX_TCR_I32 : ((fw == 8u) ? TQEX_TCR_I64 : 0xFFu)));
+            if (eff == 0xFFu) return 0xFFu;
+        } else if (dt == TQEX_TCR_BOOL) {
+            if (fw != 1u) return 0xFFu;
+        } else {
+            const uint8_t nw = (dt == TQEX_TCR_U8) ? 1u : ((dt == TQEX_TCR_U16) ? 2u : ((dt == TQEX_TCR_U32) ? 4u : 8u));
+            if (fw != nw) return 0xFFu;
+        }
+    }
+    return (has_nulls == 0u || vp == nullptr) ? eff : static_cast<uint8_t>((is_u8 != 0u ? 32u : 16u) + eff);
+}
+
+bool TinyIsLosslessIntWiden(uint8_t s, uint8_t d) {
+    if (s == d) return true;
+    if (tqex_expr::IsSignedIntDType(s) && tqex_expr::IsSignedIntDType(d)) return d > s;
+    if (tqex_expr::IsUnsignedIntDType(s) && tqex_expr::IsUnsignedIntDType(d)) return d > s;
+    return (s == TQEX_TCR_U8 && (d == TQEX_TCR_I16 || d == TQEX_TCR_I32 || d == TQEX_TCR_I64)) ||
+           (s == TQEX_TCR_U16 && (d == TQEX_TCR_I32 || d == TQEX_TCR_I64)) || (s == TQEX_TCR_U32 && d == TQEX_TCR_I64);
+}
+
+bool TinyIsExactF64DivConst(double b) {
+    if (!std::isfinite(b)) return false;
+    const double ab = std::fabs(b);
+    if (ab < 1e-100 || ab > 1e100) return false;
+    const uint64_t bits = tqex_semantics::DoubleToBits(ab);
+    uint64_t mant = (bits & ((1ULL << 52u) - 1ULL)) | (1ULL << 52u);
+    while ((mant & 1ULL) == 0ULL) mant >>= 1u;
+    return mant < (1ULL << 49u);
+}
+
+bool TryCompileTinyAluProg(const TinyAluSourceProg &src, TinyAluProg &out) {
+    out = TinyAluProg{};
+    if (!src.prog || !src.meta) return false;
+    const TqexExprProgramDesc &p = *src.prog;
+    if (p.num_instructions == 0u || p.num_instructions > kTinyMaxInstrs ||
+        p.max_live_regs > 8u || p.output_reg >= 8u || p.output_dtype > TQEX_TCR_BOOL ||
+        src.num_inputs > kTinyMaxInputs) return false;
+
+    for (uint32_t c = 0u; c < src.num_inputs; ++c) {
+        const auto &in = src.inputs[c];
+        const void *vp = (in.has_nulls == 0u) ? nullptr
+                         : (in.valid_is_u8 != 0u ? static_cast<const void *>(in.valid_u8)
+                                                 : static_cast<const void *>(in.valid_bits));
+        const uint8_t tag = TinyResolveColTag(in.dtype, in.fixed_width, in.has_nulls, in.valid_is_u8, vp);
+        if (tag == 0xFFu) return false;
+        out.cols[c] = TinyColPtr{in.data, vp}; out.col_tag[c] = tag;
+    }
+
+    uint8_t num_divs = 0u;
+    auto add_div = [&](const TinyMagicDiv64 &md, uint8_t &idx_out) -> bool {
+        for (uint8_t i = 0u; i < num_divs; ++i) {
+            if (out.divs[i].d == md.d && out.divs[i].magic == md.magic &&
+                out.divs[i].shift == md.shift && out.divs[i].flags == md.flags) { idx_out = i; return true; }
+        }
+        if (num_divs >= kTinyMaxDivs) return false;
+        idx_out = num_divs; out.divs[num_divs++] = md; return true;
+    };
+
+    bool r_const[8]{}, r_cvalid[8]{};
+    uint64_t r_cval[8]{};
+    uint8_t r_sf64[8]{};
+    for (uint16_t pc = 0u; pc < p.num_instructions; ++pc) {
+        const TqexExprInstr &ins = p.instructions[pc];
+        if (ins.dst_reg >= 8u || ins.result_type > TQEX_TCR_BOOL) return false;
+        const uint8_t dst = ins.dst_reg, s0 = ins.src0_reg, s1 = ins.src1_reg, s2 = ins.src2_reg;
+        const uint8_t s0_dt = src.meta->src0_dtype[pc], s1_dt = src.meta->src1_dtype[pc], dt = ins.result_type;
+        TinyAluInstr ti{}; ti.dst = dst; ti.s0 = s0; ti.s1 = s1; ti.s2 = s2;
+        bool dst_const = false, dst_cvalid = false; uint64_t dst_cval = 0ULL; uint8_t dst_sf64 = 0u;
+
+        switch (ins.opcode) {
+        case TQEX_EOP_COLUMN:
+            if (s0 >= src.num_inputs) return false;
+            ti.op = TINY_COL; ti.s1 = out.col_tag[s0]; break;
+        case TQEX_EOP_CONSTANT:
+            tqex_expr::EvalConstScalar64(ins, dst_cval, dst_cvalid);
+            ti.op = TINY_CONST; ti.imm = dst_cval; ti.aux = dst_cvalid ? 1u : 0u; dst_const = true;
+            if (dt == TQEX_TCR_F64 && dst_cvalid) {
+                const double dv = tqex_semantics::BitsToDouble(dst_cval);
+                if (dv == 0.0 || (std::fabs(dv) >= 1e-100 && std::fabs(dv) <= 1e100)) dst_sf64 = 1u;
+            }
+            break;
+        case TQEX_EOP_REFERENCE:
+            if (s0 >= 8u) return false;
+            ti.op = TINY_MOV; ti.use_mask = 1u;
+            dst_const = r_const[s0]; dst_cval = r_cval[s0]; dst_cvalid = r_cvalid[s0]; dst_sf64 = r_sf64[s0]; break;
+        case TQEX_EOP_ADD: case TQEX_EOP_SUBTRACT: case TQEX_EOP_MULTIPLY:
+            if (s0 >= 8u || s1 >= 8u) return false;
+            ti.use_mask = 3u;
+            if (tqex_expr::IsSignedIntDType(dt)) {
+                ti.op = (ins.opcode == TQEX_EOP_ADD) ? TINY_ADD_S
+                        : ((ins.opcode == TQEX_EOP_SUBTRACT) ? TINY_SUB_S : TINY_MUL_S);
+                ti.aux = (dt == TQEX_TCR_I64) ? 0u : ((dt == TQEX_TCR_I32) ? 1u : ((dt == TQEX_TCR_I16) ? 2u : 3u));
+            } else if (dt == TQEX_TCR_F64) {
+                ti.op = TINY_F64_ARITH; ti.aux = (ins.opcode == TQEX_EOP_ADD) ? 0u : ((ins.opcode == TQEX_EOP_SUBTRACT) ? 1u : 2u);
+                if (r_sf64[s0] == 1u && r_sf64[s1] == 1u) dst_sf64 = 2u;
+            } else return false;
+            break;
+        case TQEX_EOP_DECIMAL_ADD: case TQEX_EOP_DECIMAL_SUBTRACT: case TQEX_EOP_DECIMAL_MULTIPLY: {
+            if (s0 >= 8u || s1 >= 8u) return false;
+            const uint32_t w = tqex_expr::ResolveDecimalWidth(ins.aux_u8, ins.imm_i64, (dt == TQEX_TCR_I32) ? 9u : 18u);
+            if (w == 0u || w > 18u) return false;
+            uint64_t ma = tqex_semantics::Pow10U64(w) - 1ULL;
+            if (dt == TQEX_TCR_I32 && ma > static_cast<uint64_t>(INT32_MAX)) ma = static_cast<uint64_t>(INT32_MAX);
+            ti.op = (ins.opcode == TQEX_EOP_DECIMAL_ADD) ? TINY_ADD_S
+                    : ((ins.opcode == TQEX_EOP_DECIMAL_SUBTRACT) ? TINY_SUB_S : TINY_MUL_S);
+            ti.aux = 4u; ti.imm = ma; ti.use_mask = 3u; break;
+        }
+        case TQEX_EOP_DIVIDE: {
+            if (s0 >= 8u || s1 >= 8u || dt != TQEX_TCR_F64 || s0_dt != TQEX_TCR_F64 || s1_dt != TQEX_TCR_F64 ||
+                !r_const[s1] || !r_cvalid[s1] || r_sf64[s0] == 0u) return false;
+            const double b = tqex_semantics::BitsToDouble(r_cval[s1]);
+            if (!TinyIsExactF64DivConst(b)) return false;
+            TinyMagicDiv64 fd{}; fd.d = r_cval[s1];
+            uint8_t didx = 0u;
+            if (!add_div(fd, didx)) return false;
+            ti.op = TINY_F64_DIV_K; ti.aux = didx; ti.imm = tqex_semantics::DoubleToBits(1.0 / b); ti.use_mask = 3u;
+            if (r_const[s0] && r_cvalid[s0]) {
+                const double q = tqex_semantics::CanonicalizeF64(tqex_semantics::BitsToDouble(r_cval[s0]) / b);
+                dst_const = true; dst_cvalid = true; dst_cval = tqex_semantics::DoubleToBits(q);
+                ti.op = TINY_CONST; ti.imm = dst_cval; ti.aux = 1u; ti.use_mask = 0u;
+            }
+            break;
+        }
+        case TQEX_EOP_INT_DIV: case TQEX_EOP_MOD: {
+            if (s0 >= 8u || s1 >= 8u || !r_const[s1] || !r_cvalid[s1]) return false;
+            const bool ok_u = (dt == TQEX_TCR_U8 || dt == TQEX_TCR_U16 || dt == TQEX_TCR_U32);
+            if (!tqex_expr::IsSignedIntDType(dt) && !ok_u) return false;
+            const int64_t d = static_cast<int64_t>(r_cval[s1]);
+            uint8_t didx = 0u;
+            if (d <= 0LL || !add_div(TinyMakeMagicSigned64(d), didx)) return false;
+            ti.op = (ins.opcode == TQEX_EOP_INT_DIV) ? TINY_SDIV_K : TINY_SMOD_K;
+            ti.aux = didx; ti.use_mask = 3u; break;
+        }
+        case TQEX_EOP_EQUAL: case TQEX_EOP_NOT_EQUAL: case TQEX_EOP_LESS_THAN:
+        case TQEX_EOP_LESS_THAN_OR_EQUAL: case TQEX_EOP_GREATER_THAN: case TQEX_EOP_GREATER_THAN_OR_EQUAL:
+            if (s0 >= 8u || s1 >= 8u) return false;
+            ti.op = tqex_expr::IsSignedIntDType(s0_dt) ? TINY_CMP_S
+                    : ((tqex_expr::IsUnsignedIntDType(s0_dt) || s0_dt == TQEX_TCR_BOOL) ? TINY_CMP_U
+                       : ((s0_dt == TQEX_TCR_F64) ? TINY_CMP_F64 : 0xFFu));
+            if (ti.op == 0xFFu) return false;
+            ti.aux = static_cast<uint8_t>(ins.opcode - TQEX_EOP_EQUAL); ti.use_mask = 3u; break;
+        case TQEX_EOP_AND: case TQEX_EOP_OR:
+            if (s0 >= 8u || s1 >= 8u) return false;
+            ti.op = (ins.opcode == TQEX_EOP_AND) ? TINY_AND : TINY_OR; ti.use_mask = 3u; break;
+        case TQEX_EOP_NOT:
+            if (s0 >= 8u) return false;
+            ti.op = TINY_NOT; ti.use_mask = 1u; break;
+        case TQEX_EOP_IS_NULL: case TQEX_EOP_IS_NOT_NULL: case TQEX_EOP_IS_TRUE:
+        case TQEX_EOP_IS_FALSE: case TQEX_EOP_IS_NOT_TRUE: case TQEX_EOP_IS_NOT_FALSE:
+            if (s0 >= 8u) return false;
+            ti.op = TINY_NULL_TEST; ti.use_mask = 1u;
+            ti.aux = (ins.opcode == TQEX_EOP_IS_NULL) ? 0u : ((ins.opcode == TQEX_EOP_IS_NOT_NULL) ? 1u
+                     : static_cast<uint8_t>(2u + (ins.opcode - TQEX_EOP_IS_TRUE)));
+            break;
+        case TQEX_EOP_CASE_WHEN:
+            if (s0 >= 8u || s1 >= 8u || s2 >= 8u) return false;
+            ti.op = TINY_CASE; ti.use_mask = 0x80u;
+            if (r_sf64[s1] != 0u && r_sf64[s2] != 0u) dst_sf64 = std::max(r_sf64[s1], r_sf64[s2]);
+            break;
+        case TQEX_EOP_COALESCE:
+            if (s0 >= 8u || s1 >= 8u) return false;
+            ti.op = TINY_COALESCE; ti.use_mask = 0x80u;
+            if (r_sf64[s0] != 0u && r_sf64[s1] != 0u) dst_sf64 = std::max(r_sf64[s0], r_sf64[s1]);
+            break;
+        case TQEX_EOP_NEG: case TQEX_EOP_ABS:
+            if (s0 >= 8u) return false;
+            ti.op = TINY_UNARY_S; ti.use_mask = 1u;
+            if (tqex_expr::IsSignedIntDType(dt)) {
+                ti.aux = (ins.opcode == TQEX_EOP_NEG) ? 0u : 1u;
+                ti.imm = static_cast<uint64_t>(tqex_expr::SignedMinFor(dt));
+            } else if (dt == TQEX_TCR_F64) { ti.aux = (ins.opcode == TQEX_EOP_NEG) ? 2u : 3u; dst_sf64 = r_sf64[s0]; }
+            else return false;
+            break;
+        case TQEX_EOP_CAST: case TQEX_EOP_TRY_CAST: {
+            if (s0 >= 8u) return false;
+            const bool is_try = (ins.opcode == TQEX_EOP_TRY_CAST);
+            ti.use_mask = 1u;
+            if ((ins.flags & tqex_expr_cast::kLogicalCast) != 0u) {
+                const auto sp = tqex_expr_cast::Decode(ins.imm_u64);
+                if (sp.src >= tqex_expr_cast::DATE || sp.dst >= tqex_expr_cast::DATE) return false;
+                if (sp.src == tqex_expr_cast::DECIMAL && dt == TQEX_TCR_F64 && sp.src_scale <= 18u) {
+                    const int64_t div_i = static_cast<int64_t>(tqex_semantics::Pow10U64(sp.src_scale));
+                    dst_sf64 = 1u;
+                    if (r_const[s0] && r_cvalid[s0]) {
+                        const int64_t v = static_cast<int64_t>(r_cval[s0]);
+                        const double dv = (sp.src_scale == 0u) ? static_cast<double>(v)
+                                          : (static_cast<double>(v / div_i) + static_cast<double>(v % div_i) / static_cast<double>(div_i));
+                        dst_const = true; dst_cvalid = true; dst_cval = tqex_semantics::DoubleToBits(dv);
+                        ti.op = TINY_CONST; ti.imm = dst_cval; ti.aux = 1u; ti.use_mask = 0u;
+                    } else {
+                        uint8_t didx = 0u;
+                        if (sp.src_scale > 0u && !add_div(TinyMakeMagicSigned64(div_i), didx)) return false;
+                        ti.op = TINY_CAST_DEC_F64; ti.s1 = sp.src_scale > 0u ? 1u : 0u; ti.aux = didx;
+                        ti.imm = tqex_semantics::DoubleToBits(1.0 / static_cast<double>(div_i));
+                    }
+                } else if (sp.dst == tqex_expr_cast::DECIMAL && !tqex_expr::IsFloatDType(s0_dt) &&
+                           s0_dt != TQEX_TCR_BOOL && sp.src_scale <= sp.dst_scale &&
+                           sp.dst_width >= 1u && sp.dst_width <= 18u) {
+                    const uint32_t diff = static_cast<uint32_t>(sp.dst_scale - sp.src_scale);
+                    const uint64_t scale_m = (diff > 18u) ? 0ULL : tqex_semantics::Pow10U64(diff);
+                    const int64_t lim_i = static_cast<int64_t>(tqex_semantics::Pow10U64(sp.dst_width));
+                    bool folded = false;
+                    if (r_const[s0] && r_cvalid[s0]) {
+                        const bool is_u = tqex_expr::IsUnsignedIntDType(s0_dt);
+                        bool ok = (!is_u || r_cval[s0] <= static_cast<uint64_t>(INT64_MAX));
+                        int64_t sc = static_cast<int64_t>(r_cval[s0]);
+                        if (ok && scale_m != 1ULL) {
+                            if (scale_m == 0ULL) { ok = (sc == 0LL); sc = 0LL; }
+                            else ok = tqex_semantics::CheckedMulI64(sc, static_cast<int64_t>(scale_m), sc);
+                        }
+                        if (ok && sc > -lim_i && sc < lim_i) {
+                            dst_const = true; dst_cvalid = true; dst_cval = static_cast<uint64_t>(sc);
+                            ti.op = TINY_CONST; ti.imm = dst_cval; ti.aux = 1u; ti.use_mask = 0u; folded = true;
+                        }
+                    }
+                    if (!folded) {
+                        TinyMagicDiv64 lim{}; lim.d = static_cast<uint64_t>(lim_i);
+                        uint8_t didx = 0u;
+                        if (!add_div(lim, didx)) return false;
+                        ti.op = TINY_CAST_INT_DEC; ti.s1 = tqex_expr::IsUnsignedIntDType(s0_dt) ? 1u : 0u;
+                        ti.s2 = is_try ? 1u : 0u; ti.aux = didx; ti.imm = scale_m;
+                    }
+                } else if (sp.src == tqex_expr_cast::DECIMAL && sp.dst == tqex_expr_cast::NUMBER &&
+                           dt == TQEX_TCR_I64 && sp.src_scale == 0u) {
+                    ti.op = TINY_MOV; dst_const = r_const[s0]; dst_cval = r_cval[s0]; dst_cvalid = r_cvalid[s0];
+                } else return false;
+            } else {
+                if (is_try) return false;
+                if (TinyIsLosslessIntWiden(s0_dt, dt)) {
+                    ti.op = TINY_MOV; dst_const = r_const[s0]; dst_cval = r_cval[s0]; dst_cvalid = r_cvalid[s0];
+                } else if (dt == TQEX_TCR_F64 && s0_dt <= TQEX_TCR_BOOL) {
+                    dst_sf64 = (s0_dt != TQEX_TCR_F64) ? 1u : r_sf64[s0];
+                    ti.op = TINY_CAST_TO_F64;
+                    ti.aux = tqex_expr::IsSignedIntDType(s0_dt) ? 0u
+                             : ((s0_dt == TQEX_TCR_F32) ? 2u : ((s0_dt == TQEX_TCR_F64) ? 3u : 1u));
+                    if (r_const[s0] && r_cvalid[s0]) {
+                        const uint64_t raw = r_cval[s0];
+                        const double dv = (ti.aux == 0u) ? static_cast<double>(static_cast<int64_t>(raw))
+                                          : ((ti.aux == 2u) ? static_cast<double>(tqex_semantics::BitsToFloat(static_cast<uint32_t>(raw)))
+                                             : ((ti.aux == 3u) ? tqex_semantics::BitsToDouble(raw) : static_cast<double>(raw)));
+                        dst_const = true; dst_cvalid = true; dst_cval = tqex_semantics::DoubleToBits(dv);
+                        ti.op = TINY_CONST; ti.imm = dst_cval; ti.aux = 1u; ti.use_mask = 0u;
+                    }
+                } else if (tqex_expr::IsIntegerDType(s0_dt) && tqex_expr::IsIntegerDType(dt)) {
+                    ti.op = TINY_CAST_INT_CHK; ti.s1 = tqex_expr::IsSignedIntDType(s0_dt) ? 1u : 0u; ti.aux = dt;
+                } else return false;
+            }
+            break;
+        }
+        default: return false;
+        }
+        out.instrs[pc] = ti; r_const[dst] = dst_const; r_cval[dst] = dst_cval; r_cvalid[dst] = dst_cvalid; r_sf64[dst] = dst_sf64;
+    }
+    out.num_instrs = p.num_instructions; out.output_reg = p.output_reg;
+    out.output_dtype = p.output_dtype; out.active = 1u;
+    return true;
+}
+
+bool TinyPopulateAggMeta(const GaggAggDesc &ad, bool is_inline, TinyAggColMeta &m) {
+    m = TinyAggColMeta{};
+    if (ad.val_transform != TQEX_GAGG_VAL_IDENTITY || ad.agg_op == TQEX_GAGG_OP_COUNT_DISTINCT ||
+        IsVarOrStdOp(ad.agg_op)) return false;
+    m.agg_op = static_cast<uint8_t>(ad.agg_op); m.is_int_avg = ad.is_int_avg;
+    m.is_inline_expr = is_inline ? 1u : 0u; m.has_filter = ad.has_filter;
+    m.filter_bits = ad.filter_bits; m.col_tag = 0xFFu;
+    if (ad.agg_op == TQEX_GAGG_OP_COUNT_STAR) return true;
+    m.dtype = static_cast<uint8_t>(ad.val_col.dtype);
+    if (is_inline) return m.dtype <= TQEX_TCR_BOOL;
+    if (ad.val_col.is_flex_varchar != 0u || (IsMinMaxOp(ad.agg_op) && IsRowIdMinMaxCol(ad.val_col))) return false;
+    const void *vp = (ad.val_col.has_nulls == 0u) ? nullptr
+                     : (ad.val_col.valid_is_u8 != 0u ? static_cast<const void *>(ad.val_col.valid_u8)
+                                                     : static_cast<const void *>(ad.val_col.valid_bits));
+    m.col_tag = TinyResolveColTag(m.dtype, ad.val_col.fixed_width, ad.val_col.has_nulls, ad.val_col.valid_is_u8, vp);
+    if (m.col_tag == 0xFFu) return false;
+    m.data = ad.val_col.data; m.valid = vp;
+    return true;
+}
+
+bool TryBuildTinyAluA0Plan(const GaggResolvedContext &ctx, const std::vector<InlineStageItem> &items,
+                           TinyAluA0Plan &plan_out) {
+    plan_out = TinyAluA0Plan{};
+    if (ctx.aggs.num_aggs == 0u || ctx.aggs.num_aggs > kTinyMaxAggs) return false;
+    auto find_src = [&](const tqex_expr_inline::ExprInlineProgramRef *ref, TinyAluSourceProg &sp) -> bool {
+        for (const auto &it : items) {
+            if (it.dst_ref == ref) {
+                sp = TinyAluSourceProg{it.prog, &it.meta, it.inputs.empty() ? nullptr : it.inputs.data(),
+                                       static_cast<uint32_t>(it.inputs.size())};
+                return true;
+            }
+        }
+        return false;
+    };
+    if (ctx.has_inline_filter) {
+        TinyAluSourceProg sp{};
+        if (!find_src(&ctx.inline_exprs.filter_prog, sp) || !TryCompileTinyAluProg(sp, plan_out.filter_prog)) return false;
+        plan_out.has_filter = 1u;
+    }
+    for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+        const bool is_ia = ((ctx.inline_exprs.inline_agg_mask & (1u << a)) != 0u);
+        if (!TinyPopulateAggMeta(ctx.aggs.aggs[a], is_ia, plan_out.aggs[a])) return false;
+        if (is_ia) {
+            TinyAluSourceProg sp{};
+            if (!find_src(&ctx.inline_exprs.agg_progs[a], sp) || !TryCompileTinyAluProg(sp, plan_out.agg_progs[a])) return false;
+            plan_out.inline_agg_mask |= (1u << a);
+        }
+    }
+    plan_out.num_aggs = ctx.aggs.num_aggs;
+    return (plan_out.has_filter != 0u) || (plan_out.inline_agg_mask != 0u);
+}
+
+bool TryBuildTinyAluA4Plan(const GaggResolvedContext &ctx, const std::vector<InlineStageItem> &items,
+                           TinyAluA4Plan &h_plan) {
+    h_plan = TinyAluA4Plan{};
+    if (ctx.has_any_distinct || ctx.has_any_var || ctx.keys.num_keys == 0u ||
+        ctx.keys.num_keys > 2u || ctx.aggs.num_aggs == 0u || ctx.aggs.num_aggs > kTinyMaxAggs) return false;
+    auto find_src = [&](const tqex_expr_inline::ExprInlineProgramRef *ref, TinyAluSourceProg &sp) -> bool {
+        for (const auto &it : items) {
+            if (it.dst_ref == ref) {
+                sp = TinyAluSourceProg{it.prog, &it.meta, it.inputs.empty() ? nullptr : it.inputs.data(),
+                                       static_cast<uint32_t>(it.inputs.size())};
+                return true;
+            }
+        }
+        return false;
+    };
+    h_plan.num_aggs = ctx.aggs.num_aggs; h_plan.coal_agg_idx = -1;
+    if (ctx.has_inline_filter) {
+        TinyAluSourceProg sp{};
+        if (!find_src(&ctx.inline_exprs.filter_prog, sp) || !TryCompileTinyAluProg(sp, h_plan.filter_prog)) return false;
+        h_plan.has_filter = 1u;
+    }
+    bool inline_pair32 = false, allow_null_key = false;
+    if (ctx.keys.num_keys == 1u) {
+        if ((ctx.inline_exprs.inline_key_mask & 1u) != 0u) {
+            TinyAluSourceProg sp{};
+            if (!find_src(&ctx.inline_exprs.key_progs[0], sp) || !TryCompileTinyAluProg(sp, h_plan.key_prog) ||
+                !IsFixed64EncodableDType(static_cast<int32_t>(h_plan.key_prog.output_dtype))) return false;
+            h_plan.has_key_expr = 1u; allow_null_key = true;
+        } else {
+            const GaggDeviceCol &c0 = ctx.keys.cols[0];
+            if (c0.is_flex_varchar != 0u || !IsFixed64EncodableDType(c0.dtype)) return false;
+            const void *vp = (c0.has_nulls == 0u) ? nullptr
+                             : (c0.valid_is_u8 != 0u ? static_cast<const void *>(c0.valid_u8)
+                                                     : static_cast<const void *>(c0.valid_bits));
+            h_plan.key0_tag = TinyResolveColTag(static_cast<uint8_t>(c0.dtype), c0.fixed_width, c0.has_nulls, c0.valid_is_u8, vp);
+            if (h_plan.key0_tag == 0xFFu) return false;
+            h_plan.key0_ptr = TinyColPtr{c0.data, vp}; h_plan.key0_dtype = static_cast<uint8_t>(c0.dtype);
+            allow_null_key = (c0.has_nulls != 0u);
+        }
+    } else if (ctx.inline_exprs.inline_key_mask == 0u &&
+               CanUseSimpleFixedInline64Key(ctx.keys, inline_pair32) && inline_pair32) {
+        const GaggDeviceCol &c0 = ctx.keys.cols[0], &c1 = ctx.keys.cols[1];
+        h_plan.key0_tag = TinyResolveColTag(static_cast<uint8_t>(c0.dtype), c0.fixed_width, 0u, 0u, nullptr);
+        h_plan.key1_tag = TinyResolveColTag(static_cast<uint8_t>(c1.dtype), c1.fixed_width, 0u, 0u, nullptr);
+        if (h_plan.key0_tag == 0xFFu || h_plan.key1_tag == 0xFFu) return false;
+        h_plan.key0_ptr = TinyColPtr{c0.data, nullptr}; h_plan.key1_ptr = TinyColPtr{c1.data, nullptr};
+        h_plan.key0_dtype = static_cast<uint8_t>(c0.dtype); h_plan.key1_dtype = static_cast<uint8_t>(c1.dtype);
+        h_plan.is_pair32 = 1u;
+    } else return false;
+    h_plan.allow_null_key = allow_null_key ? 1u : 0u;
+    for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+        const GaggAggDesc &ad = ctx.aggs.aggs[a];
+        if (ad.has_filter != 0u) return false;
+        const bool is_ia = ((ctx.inline_exprs.inline_agg_mask & (1u << a)) != 0u);
+        if (!TinyPopulateAggMeta(ad, is_ia, h_plan.aggs[a])) return false;
+        if (is_ia) {
+            TinyAluSourceProg sp{};
+            if (!find_src(&ctx.inline_exprs.agg_progs[a], sp) || !TryCompileTinyAluProg(sp, h_plan.agg_progs[a])) return false;
+            h_plan.inline_agg_mask |= (1u << a);
+        }
+        if (ad.agg_op == TQEX_GAGG_OP_COUNT_STAR) h_plan.cstar_mask |= static_cast<uint8_t>(1u << a);
+        else if (h_plan.coal_agg_idx < 0 &&
+                 (ad.agg_op == TQEX_GAGG_OP_COUNT || ad.agg_op == TQEX_GAGG_OP_SUM_I128 ||
+                  ad.agg_op == TQEX_GAGG_OP_SUM_F64 || ad.agg_op == TQEX_GAGG_OP_AVG)) {
+            h_plan.coal_agg_idx = static_cast<int8_t>(a);
+        }
+    }
+    return (h_plan.has_filter != 0u) || (h_plan.has_key_expr != 0u) || (h_plan.inline_agg_mask != 0u);
+}
+
+} // namespace
 } // namespace tqex_gagg
 
 // ---------------------------------------------------------------------------
@@ -5044,7 +5799,24 @@ extern "C" int32_t tqex_grouped_agg_v2_eval_fused_v1(
             if (stage_ok && (f1_ctx.has_inline_filter || f1_ctx.has_inline_agg_expr)) {
                 const int32_t crc = CommitInlineStageItems(stage_items, f1_ctx, tracker);
                 if (crc != TQEX_GAGG_OK) return crc;
-                const int32_t a0rc = RunA0UngroupedFused(f1_ctx, result_inout, device_id, tracker);
+                uint8_t max_fast_mode = 1u;
+                if (f1_ctx.has_inline_filter) {
+                    const uint8_t fm = fprog ? ClassifyFastInlineProgram(*fprog) : 0u;
+                    if (fm == 0u) max_fast_mode = 0u;
+                    else if (fm > max_fast_mode) max_fast_mode = fm;
+                }
+                for (uint32_t a = 0u; a < plan->num_aggs && max_fast_mode != 0u; ++a) {
+                    if ((f1_ctx.inline_exprs.inline_agg_mask & (1u << a)) != 0u) {
+                        const uint8_t am = aprogs[a] ? ClassifyFastInlineProgram(*aprogs[a]) : 0u;
+                        if (am == 0u) max_fast_mode = 0u;
+                        else if (am > max_fast_mode) max_fast_mode = am;
+                    }
+                }
+                TinyAluA0Plan tiny_a0{};
+                const bool has_tiny_a0 = TryBuildTinyAluA0Plan(f1_ctx, stage_items, tiny_a0);
+                const int32_t a0rc = RunA0UngroupedFused(
+                    f1_ctx, result_inout, device_id, tracker, max_fast_mode,
+                    has_tiny_a0 ? &tiny_a0 : nullptr);
                 if (a0rc != TQEX_GAGG_ERR_UNSUPPORTED) {
                     result_inout->peak_scratch_bytes = tracker.peak_bytes;
                     return a0rc;
@@ -5164,26 +5936,32 @@ extern "C" int32_t tqex_grouped_agg_v2_eval_fused_v1(
             (f2_ctx.has_inline_filter || f2_ctx.has_inline_key_expr || f2_ctx.has_inline_agg_expr)) {
             const int32_t crc = CommitInlineStageItems(stage_items, f2_ctx, tracker);
             if (crc != TQEX_GAGG_OK) return crc;
-            bool all_fast16 = true;
-            if (f2_ctx.has_inline_filter &&
-                (fprog == nullptr || ClassifyFastInlineProgram(*fprog) == 0u)) {
-                all_fast16 = false;
+            uint8_t max_fast_mode = 1u;
+            if (f2_ctx.has_inline_filter) {
+                const uint8_t fm = fprog ? ClassifyFastInlineProgram(*fprog) : 0u;
+                if (fm == 0u) max_fast_mode = 0u;
+                else if (fm > max_fast_mode) max_fast_mode = fm;
             }
-            for (uint32_t k = 0u; k < plan->num_keys && all_fast16; ++k) {
-                if ((f2_ctx.inline_exprs.inline_key_mask & (1u << k)) != 0u &&
-                    (kprogs[k] == nullptr || ClassifyFastInlineProgram(*kprogs[k]) == 0u)) {
-                    all_fast16 = false;
+            for (uint32_t k = 0u; k < plan->num_keys && max_fast_mode != 0u; ++k) {
+                if ((f2_ctx.inline_exprs.inline_key_mask & (1u << k)) != 0u) {
+                    const uint8_t km = kprogs[k] ? ClassifyFastInlineProgram(*kprogs[k]) : 0u;
+                    if (km == 0u) max_fast_mode = 0u;
+                    else if (km > max_fast_mode) max_fast_mode = km;
                 }
             }
-            for (uint32_t a = 0u; a < plan->num_aggs && all_fast16; ++a) {
-                if ((f2_ctx.inline_exprs.inline_agg_mask & (1u << a)) != 0u &&
-                    (aprogs[a] == nullptr || ClassifyFastInlineProgram(*aprogs[a]) == 0u)) {
-                    all_fast16 = false;
+            for (uint32_t a = 0u; a < plan->num_aggs && max_fast_mode != 0u; ++a) {
+                if ((f2_ctx.inline_exprs.inline_agg_mask & (1u << a)) != 0u) {
+                    const uint8_t am = aprogs[a] ? ClassifyFastInlineProgram(*aprogs[a]) : 0u;
+                    if (am == 0u) max_fast_mode = 0u;
+                    else if (am > max_fast_mode) max_fast_mode = am;
                 }
             }
-            if (all_fast16) {
+            TinyAluA4Plan tiny_a4{};
+            const bool has_tiny_a4 = TryBuildTinyAluA4Plan(f2_ctx, stage_items, tiny_a4);
+            if (has_tiny_a4 || max_fast_mode != 0u) {
                 const int32_t fast16_rc = TryRunA4Inline64MultiAggFusedFast16(
-                    f2_ctx, plan, result_inout, device_id, tracker, all_fast16);
+                    f2_ctx, plan, result_inout, device_id, tracker, max_fast_mode,
+                    has_tiny_a4 ? &tiny_a4 : nullptr);
                 if (fast16_rc != TQEX_GAGG_ERR_UNSUPPORTED) {
                     result_inout->peak_scratch_bytes = tracker.peak_bytes;
                     return fast16_rc;

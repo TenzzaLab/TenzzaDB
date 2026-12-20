@@ -6,6 +6,8 @@
 
 #include "kernels/grouped_agg/grouped_agg_internal.hpp"
 
+extern "C" uint64_t tqex_tcr_pool_idle_bytes_v1(int32_t device_id);
+
 namespace tqex_gagg {
 namespace {
 
@@ -69,7 +71,9 @@ __global__ void InlineVarPass2Kernel(GaggKeySet keys, InlineKeyPackPlan kp, Gagg
 
     const uint64_t cap_mask = ht_cap - 1ULL;
     const uint32_t sentinel_slot = static_cast<uint32_t>(ht_cap);
+    const bool single_null_f64 = (kKeyMode == 1 && kp.mode != 1u);
     bool has_prev = false;
+    bool prev_is_null = false;
     uint64_t prev_k0 = 0ULL;
     uint64_t prev_k1 = 0ULL;
     uint32_t prev_slot = kEmptyRowId;
@@ -77,17 +81,27 @@ __global__ void InlineVarPass2Kernel(GaggKeySet keys, InlineKeyPackPlan kp, Gagg
     for (uint64_t i = row_begin + threadIdx.x; i < row_end; i += kBlockThreads) {
         const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
         if (global_filter != nullptr && !RowIsValid(global_filter, r)) continue;
+        const bool key_is_null = single_null_f64 && !ColRowValidFixed(keys.cols[0], r);
         uint64_t k0 = 0ULL;
         uint64_t k1 = 0ULL;
-        if constexpr (kKeyMode == 1) k0 = LoadInlineFixed64KeyWithPlan(keys, kp, r);
-        else LoadInlineFixed128KeyWithPlan(keys, kp, r, k0, k1);
+        if constexpr (kKeyMode == 1) {
+            if (!key_is_null) {
+                k0 = single_null_f64 ? EncodeTotalOrderKey64Fixed(keys.cols[0], r)
+                                     : LoadInlineFixed64KeyWithPlan(keys, kp, r);
+            }
+        } else {
+            LoadInlineFixed128KeyWithPlan(keys, kp, r, k0, k1);
+        }
 
         uint32_t sl = kEmptyRowId;
-        if (has_prev && k0 == prev_k0 && (kKeyMode == 1 || k1 == prev_k1)) {
+        if (has_prev && key_is_null == prev_is_null &&
+            (key_is_null || (k0 == prev_k0 && (kKeyMode == 1 || k1 == prev_k1)))) {
             sl = prev_slot;
         } else {
             if constexpr (kKeyMode == 1) {
-                if (k0 == kEmptyInlineKey) {
+                if (key_is_null) {
+                    sl = sentinel_slot + 1u;
+                } else if (k0 == kEmptyInlineKey) {
                     sl = sentinel_slot;
                 } else {
                     uint64_t pos = SplitMix64(k0) & cap_mask;
@@ -117,6 +131,7 @@ __global__ void InlineVarPass2Kernel(GaggKeySet keys, InlineKeyPackPlan kp, Gagg
             }
             if (sl == kEmptyRowId) continue;
             has_prev = true;
+            prev_is_null = key_is_null;
             prev_k0 = k0;
             prev_k1 = k1;
             prev_slot = sl;
@@ -405,6 +420,126 @@ __global__ void L2RadixScatterKernel(GaggKeySet keys, InlineKeyPackPlan kp,
     }
 }
 
+template <int kKeyMode>
+__global__ void L2RadixScatterRowOnlyKernel(GaggKeySet keys, InlineKeyPackPlan kp,
+                                            const uint64_t *global_filter,
+                                            const uint32_t *d_row_ids_or_null, uint64_t num_rows,
+                                            uint32_t num_parts, const uint32_t *d_block_off,
+                                            uint32_t *d_out_rows) {
+    constexpr uint32_t kItemsPerThread = 4u;
+    constexpr uint32_t kTileRows = kBlockThreads * kItemsPerThread;
+    (void)kp;
+
+    __shared__ uint32_t s_cur[kL2RadixMaxParts];
+    __shared__ uint32_t s_tile_cnt[kL2RadixMaxParts];
+    __shared__ uint32_t s_tile_off[kL2RadixMaxParts + 1u];
+    __shared__ uint32_t s_gbase[kL2RadixMaxParts];
+    __shared__ uint32_t s_buf_rows[kTileRows];
+    __shared__ uint16_t s_buf_part[kTileRows];
+    __shared__ uint32_t s_chunk_sum[16u];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t p_mask = num_parts - 1u;
+    for (uint32_t p = tid; p < num_parts; p += kBlockThreads) {
+        s_cur[p] =
+            d_block_off[static_cast<uint64_t>(p) * static_cast<uint64_t>(gridDim.x) + blockIdx.x];
+    }
+    __syncthreads();
+
+    uint64_t row_begin = 0ULL;
+    uint64_t row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+
+    for (uint64_t base = row_begin; base < row_end; base += kTileRows) {
+        for (uint32_t p = tid; p < num_parts; p += kBlockThreads) s_tile_cnt[p] = 0u;
+        __syncthreads();
+
+        uint32_t rrow[kItemsPerThread];
+        uint32_t rloc[kItemsPerThread];
+        uint16_t rpart[kItemsPerThread];
+        uint8_t rvalid[kItemsPerThread];
+
+#pragma unroll
+        for (uint32_t t = 0u; t < kItemsPerThread; ++t) {
+            rvalid[t] = 0u;
+            const uint64_t idx = base + static_cast<uint64_t>(t) * kBlockThreads + tid;
+            if (idx < row_end) {
+                const uint32_t r =
+                    d_row_ids_or_null ? d_row_ids_or_null[idx] : static_cast<uint32_t>(idx);
+                if (global_filter == nullptr || RowIsValid(global_filter, r)) {
+                    uint64_t h64 = 0ULL;
+                    if constexpr (kKeyMode == 1) {
+                        h64 = SplitMix64(LoadInlineFixed64KeyWithPlan(keys, kp, r));
+                    } else if constexpr (kKeyMode == 2) {
+                        uint64_t k0 = 0ULL;
+                        uint64_t k1 = 0ULL;
+                        LoadInlineFixed128KeyWithPlan(keys, kp, r, k0, k1);
+                        h64 = CombineHash64(CombineHash64(0x243F6A8885A308D3ULL, SplitMix64(k0)),
+                                            SplitMix64(k1));
+                    }
+                    const uint32_t p = static_cast<uint32_t>((h64 >> 55u) & p_mask);
+                    rrow[t] = r;
+                    rpart[t] = static_cast<uint16_t>(p);
+                    rloc[t] = atomicAdd(&s_tile_cnt[p], 1u);
+                    rvalid[t] = 1u;
+                }
+            }
+        }
+        __syncthreads();
+
+        const uint32_t chunk_len = (num_parts + 15u) >> 4u;
+        if (tid < 16u) {
+            const uint32_t pb = tid * chunk_len;
+            const uint32_t pe = (pb + chunk_len < num_parts) ? (pb + chunk_len) : num_parts;
+            uint32_t sum = 0u;
+            for (uint32_t p = pb; p < pe; ++p) {
+                const uint32_t c = s_tile_cnt[p];
+                s_tile_off[p] = sum;
+                s_gbase[p] = s_cur[p];
+                s_cur[p] += c;
+                sum += c;
+            }
+            s_chunk_sum[tid] = sum;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            uint32_t off = 0u;
+            for (uint32_t c = 0u; c < 16u; ++c) {
+                const uint32_t v = s_chunk_sum[c];
+                s_chunk_sum[c] = off;
+                off += v;
+            }
+            s_tile_off[num_parts] = off;
+        }
+        __syncthreads();
+        for (uint32_t p = tid; p < num_parts; p += kBlockThreads) {
+            s_tile_off[p] += s_chunk_sum[p / chunk_len];
+        }
+        __syncthreads();
+
+        const uint32_t tile_valid = s_tile_off[num_parts];
+        if (tile_valid == 0u) continue;
+
+#pragma unroll
+        for (uint32_t t = 0u; t < kItemsPerThread; ++t) {
+            if (rvalid[t] != 0u) {
+                const uint32_t p = rpart[t];
+                const uint32_t pos = s_tile_off[p] + rloc[t];
+                s_buf_rows[pos] = rrow[t];
+                s_buf_part[pos] = static_cast<uint16_t>(p);
+            }
+        }
+        __syncthreads();
+
+        for (uint32_t j = tid; j < tile_valid; j += kBlockThreads) {
+            const uint32_t p = s_buf_part[j];
+            const uint32_t dst = s_gbase[p] + (j - s_tile_off[p]);
+            d_out_rows[dst] = s_buf_rows[j];
+        }
+        __syncthreads();
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pass 2: Unified Batched Multi-Partition L2-Resident Build + VarPass2 + Finalize
 // ---------------------------------------------------------------------------
@@ -412,12 +547,13 @@ __global__ void L2RadixScatterKernel(GaggKeySet keys, InlineKeyPackPlan kp,
 template <int kKeyMode, bool kFusedCount, bool kHasVarcharMm, bool kValXform>
 __launch_bounds__(256, 2)
 __global__ void L2RadixBatchBuildKernel(
-    GaggKeySet keys, GaggAggSet aggs, const uint64_t *d_part_k0,
+    GaggKeySet keys, InlineKeyPackPlan kp, GaggAggSet aggs, const uint64_t *d_part_k0_or_null,
     const uint64_t *d_part_k1_or_null, const uint32_t *d_part_rows_or_null,
     const uint32_t *d_part_off, uint32_t part_start, uint64_t *d_batch_main,
     uint32_t *d_batch_rep_or_null, uint64_t *d_batch_k0_or_null, uint64_t *d_batch_k1_or_null,
     AggSoaSet batch_soa, uint64_t part_ht_cap, uint64_t max_probe, uint32_t *d_batch_overflow) {
     (void)keys;
+    (void)kp;
     (void)d_part_k1_or_null;
     (void)d_batch_rep_or_null;
     (void)d_batch_k0_or_null;
@@ -482,9 +618,19 @@ __global__ void L2RadixBatchBuildKernel(
             break;
         }
         const uint64_t gi = static_cast<uint64_t>(p_begin) + li;
-        const uint64_t k0 = StreamLoadU64(&d_part_k0[gi]);
-        const uint64_t k1 = (kKeyMode == 2) ? StreamLoadU64(&d_part_k1_or_null[gi]) : 0ULL;
         const uint32_t r = d_part_rows_or_null ? StreamLoadU32(&d_part_rows_or_null[gi]) : 0u;
+        uint64_t k0 = 0ULL;
+        uint64_t k1 = 0ULL;
+        if (d_part_k0_or_null != nullptr) {
+            k0 = StreamLoadU64(&d_part_k0_or_null[gi]);
+            if constexpr (kKeyMode == 2) k1 = StreamLoadU64(&d_part_k1_or_null[gi]);
+        } else {
+            if constexpr (kKeyMode == 1) {
+                k0 = LoadInlineFixed64KeyWithPlan(keys, kp, r);
+            } else if constexpr (kKeyMode == 2) {
+                LoadInlineFixed128KeyWithPlan(keys, kp, r, k0, k1);
+            }
+        }
 
         bool same_as_prev = false;
         if (has_prev) {
@@ -554,9 +700,10 @@ __global__ void L2RadixBatchBuildKernel(
                 h64 = CombineHash64(h64, SplitMix64(k1));
                 if (h64 == 0ULL) h64 = 1ULL;
                 const uint32_t tag31 = static_cast<uint32_t>(h64 >> 33u);
+                const uint32_t pending_ref =
+                    (d_part_k0_or_null != nullptr) ? static_cast<uint32_t>(gi) : r;
                 const uint64_t desired_pending =
-                    (static_cast<uint64_t>(tag31) << 33u) |
-                    static_cast<uint64_t>(static_cast<uint32_t>(gi));
+                    (static_cast<uint64_t>(tag31) << 33u) | static_cast<uint64_t>(pending_ref);
                 const uint64_t desired_ready =
                     (static_cast<uint64_t>(tag31) << 33u) | (1ULL << 32u) | static_cast<uint64_t>(r);
                 uint64_t sl = h64 & cap_mask;
@@ -583,8 +730,16 @@ __global__ void L2RadixBatchBuildKernel(
                                 break;
                             }
                         } else {
-                            const uint32_t cgi = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
-                            if (d_part_k0[cgi] == k0 && d_part_k1_or_null[cgi] == k1) {
+                            const uint32_t cref = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
+                            uint64_t ck0 = 0ULL;
+                            uint64_t ck1 = 0ULL;
+                            if (d_part_k0_or_null != nullptr) {
+                                ck0 = d_part_k0_or_null[cref];
+                                ck1 = d_part_k1_or_null[cref];
+                            } else {
+                                LoadInlineFixed128KeyWithPlan(keys, kp, cref, ck0, ck1);
+                            }
+                            if (ck0 == k0 && ck1 == k1) {
                                 matched = static_cast<uint32_t>(sl);
                                 break;
                             }
@@ -671,11 +826,13 @@ __global__ void L2RadixBatchBuildKernel(
 
 template <int kKeyMode>
 __global__ void L2RadixBatchVarPass2Kernel(
-    GaggKeySet keys, GaggAggSet aggs, const uint64_t *d_part_k0, const uint64_t *d_part_k1,
-    const uint32_t *d_part_rows, const uint32_t *d_part_off, uint32_t part_start,
-    const uint64_t *d_batch_ht_main, const uint64_t *d_batch_k0, const uint64_t *d_batch_k1,
-    AggSoaSet batch_soa, uint64_t part_ht_cap, const uint32_t *d_batch_overflow) {
+    GaggKeySet keys, InlineKeyPackPlan kp, GaggAggSet aggs, const uint64_t *d_part_k0_or_null,
+    const uint64_t *d_part_k1, const uint32_t *d_part_rows, const uint32_t *d_part_off,
+    uint32_t part_start, const uint64_t *d_batch_ht_main, const uint64_t *d_batch_k0,
+    const uint64_t *d_batch_k1, AggSoaSet batch_soa, uint64_t part_ht_cap,
+    const uint32_t *d_batch_overflow) {
     (void)keys;
+    (void)kp;
     (void)d_part_k1;
     (void)d_batch_k0;
     (void)d_batch_k1;
@@ -708,9 +865,16 @@ __global__ void L2RadixBatchVarPass2Kernel(
 
     for (uint64_t li = row_begin + threadIdx.x; li < row_end; li += kBlockThreads) {
         const uint64_t gi = static_cast<uint64_t>(p_begin) + li;
-        const uint64_t k0 = StreamLoadU64(&d_part_k0[gi]);
-        const uint64_t k1 = (kKeyMode == 2) ? StreamLoadU64(&d_part_k1[gi]) : 0ULL;
         const uint32_t r = StreamLoadU32(&d_part_rows[gi]);
+        uint64_t k0 = 0ULL;
+        uint64_t k1 = 0ULL;
+        if (d_part_k0_or_null != nullptr) {
+            k0 = StreamLoadU64(&d_part_k0_or_null[gi]);
+            if constexpr (kKeyMode == 2) k1 = StreamLoadU64(&d_part_k1[gi]);
+        } else {
+            if constexpr (kKeyMode == 1) k0 = LoadInlineFixed64KeyWithPlan(keys, kp, r);
+            else if constexpr (kKeyMode == 2) LoadInlineFixed128KeyWithPlan(keys, kp, r, k0, k1);
+        }
         bool same_prev = false;
         if (has_prev) {
             if constexpr (kKeyMode == 1) same_prev = (k0 == prev_k0);
@@ -795,21 +959,33 @@ struct L2RadixOutDesc {
     uint32_t *d_vbest_out[TQEX_GROUPED_AGG_MAX_AGGS]{};
 };
 
+struct L2CompactArgs {
+    GaggKeySet keys;
+    GaggAggSet aggs;
+    L2RadixOutDesc out;
+    AggSoaSet batch_soa;
+};
+
 // Direct L2-batch compaction + inline fixed-key decoding + aggregate finalization (1 pass).
 // Meta layout in d_meta:
 //   [0] = batch_overflow, [1] = global_group_cursor, [2] = agg_overflow,
 //   [3 .. 3 + K - 1] = key_any_null[k], [3 + K .. 3 + K + A - 1] = agg_any_null[a].
 template <int kKeyMode>
 __global__ void L2RadixBatchCompactFinalizeKernel(
-    GaggKeySet keys, InlineKeyPackPlan kp, GaggAggSet aggs, L2RadixOutDesc out,
-    const uint64_t *d_batch_ht_main, const uint32_t *d_batch_rep_or_null,
-    const uint64_t *d_batch_k0, const uint64_t *d_batch_k1, AggSoaSet batch_soa,
-    uint64_t part_ht_cap, uint32_t *d_meta) {
+    const L2CompactArgs *__restrict__ d_args, InlineKeyPackPlan kp,
+    const uint64_t *__restrict__ d_batch_ht_main, const uint32_t *__restrict__ d_batch_rep_or_null,
+    const uint64_t *__restrict__ d_batch_k0, const uint64_t *__restrict__ d_batch_k1,
+    uint64_t part_ht_cap, uint32_t *__restrict__ d_meta) {
     (void)kp;
     (void)d_batch_rep_or_null;
     (void)d_batch_k0;
     (void)d_batch_k1;
     if (*reinterpret_cast<const volatile uint32_t *>(&d_meta[0]) != 0u) return;
+
+    const GaggKeySet &keys = d_args->keys;
+    const GaggAggSet &aggs = d_args->aggs;
+    const L2RadixOutDesc &out = d_args->out;
+    const AggSoaSet &batch_soa = d_args->batch_soa;
 
     __shared__ uint32_t s_scan[kBlockThreads];
     __shared__ uint32_t s_chunk[17];
@@ -951,17 +1127,17 @@ __global__ void L2RadixBatchCompactFinalizeKernel(
 
 template <int kKeyMode>
 inline void LaunchL2RadixBatchBuild(dim3 bgrid, hipStream_t stream, const GaggKeySet &keys,
-                                    const GaggAggSet &part_aggs, bool use_fused_cstar,
-                                    bool has_vmm, bool has_vx, const uint64_t *d_pk0,
-                                    const uint64_t *d_pk1, const uint32_t *d_prows,
-                                    const uint32_t *d_poff, uint32_t p_start, uint64_t *d_main,
-                                    uint32_t *d_rep, uint64_t *d_k0, uint64_t *d_k1,
-                                    const AggSoaSet &batch_soa, uint64_t part_ht_cap,
-                                    uint64_t max_probe, uint32_t *d_ovf) {
+                                    const InlineKeyPackPlan &kp, const GaggAggSet &part_aggs,
+                                    bool use_fused_cstar, bool has_vmm, bool has_vx,
+                                    const uint64_t *d_pk0, const uint64_t *d_pk1,
+                                    const uint32_t *d_prows, const uint32_t *d_poff,
+                                    uint32_t p_start, uint64_t *d_main, uint32_t *d_rep,
+                                    uint64_t *d_k0, uint64_t *d_k1, const AggSoaSet &batch_soa,
+                                    uint64_t part_ht_cap, uint64_t max_probe, uint32_t *d_ovf) {
     auto run = [&](auto fc_tag, auto vmm_tag, auto vx_tag) {
         L2RadixBatchBuildKernel<kKeyMode, decltype(fc_tag)::value, decltype(vmm_tag)::value,
                                 decltype(vx_tag)::value><<<bgrid, kBlockThreads, 0, stream>>>(
-            keys, part_aggs, d_pk0, d_pk1, d_prows, d_poff, p_start, d_main, d_rep, d_k0, d_k1,
+            keys, kp, part_aggs, d_pk0, d_pk1, d_prows, d_poff, p_start, d_main, d_rep, d_k0, d_k1,
             batch_soa, part_ht_cap, max_probe, d_ovf);
     };
     if (use_fused_cstar) {
@@ -1065,10 +1241,14 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const TqexGr
 
     size_t free_b = 0u;
     size_t total_b = 0u;
+    uint64_t eff_free = 0ULL;
     uint64_t scratch_cap = (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL)
                                                           : (2ULL << 30);
-    if (!HipFail(hipMemGetInfo(&free_b, &total_b)) && free_b > 0u) {
-        scratch_cap = prof.ScratchSoftCapBytes(static_cast<uint64_t>(free_b));
+    if (!HipFail(hipMemGetInfo(&free_b, &total_b))) {
+        eff_free = static_cast<uint64_t>(free_b) + tqex_tcr_pool_idle_bytes_v1(device_id);
+        if (eff_free > 0ULL) {
+            scratch_cap = prof.ScratchSoftCapBytes(eff_free);
+        }
     }
     if (tracker.budget_bytes > 0ULL) {
         const uint64_t rem = (tracker.budget_bytes > tracker.current_bytes)
@@ -1088,9 +1268,28 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const TqexGr
     const bool need_ht_rep = (key_mode == 1) && (need_rep_rows || !use_fused_cstar);
     const bool need_part_rows = !use_fused_cstar || need_rep_rows;
     const uint64_t scatter_est = n * ((key_mode == 2 ? 16ULL : 8ULL) + (need_part_rows ? 4ULL : 0ULL));
-    if (scatter_est + (16ULL << 20) > scratch_cap ||
-        (tracker.budget_bytes > 0ULL && !tracker.CanReserve(scatter_est + (16ULL << 20)))) {
-        return TQEX_GAGG_OK;
+    const uint64_t row_only_est = n * sizeof(uint32_t);
+    const uint64_t min_reserve = std::min<uint64_t>(prof.ScratchReserveBytes(), 512ULL << 20);
+    uint64_t row_only_cap =
+        (eff_free > 0ULL) ? ((eff_free > min_reserve) ? (eff_free - min_reserve) : 0ULL)
+                          : scratch_cap;
+    if (tracker.budget_bytes > 0ULL) {
+        const uint64_t rem = (tracker.budget_bytes > tracker.current_bytes)
+                                 ? (tracker.budget_bytes - tracker.current_bytes)
+                                 : 0ULL;
+        row_only_cap = std::min<uint64_t>(row_only_cap, rem);
+    }
+    bool row_id_only = false;
+    const bool mat_keys_ok =
+        (scatter_est + (16ULL << 20) <= scratch_cap) &&
+        (tracker.budget_bytes == 0ULL || tracker.CanReserve(scatter_est + (16ULL << 20)));
+    if (!mat_keys_ok) {
+        const bool row_only_ok =
+            (key_mode == 1 || key_mode == 2) &&
+            (row_only_est + (16ULL << 20) <= row_only_cap) &&
+            (tracker.budget_bytes == 0ULL || tracker.CanReserve(row_only_est + (16ULL << 20)));
+        if (!row_only_ok) return TQEX_GAGG_OK;
+        row_id_only = true;
     }
 
     DefaultStreamFence fence;
@@ -1102,9 +1301,9 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const TqexGr
 
     uint64_t est_ndv = std::min<uint64_t>(
         n, est_ndv_hint > 0ULL ? est_ndv_hint : (plan->ndv_hint > 0ULL ? plan->ndv_hint : 4194304ULL));
-    // Refine coarse or absent NDV hints via a 64K-row Chao1 sample (~0.15ms) so partition
-    // count and initial per-partition hash table sizes stay accurately L2-resident.
-    if (n >= 1000000ULL && (est_ndv_hint == 0ULL || est_ndv >= n / 2ULL)) {
+    // Refine NDV via a 64K-row Chao1 sample (~0.10 ms) on large tables so partition count and
+    // initial per-partition HT sizes avoid attempt-0 overflow retries.
+    if (n >= 2000000ULL && plan->partition_bits == 0u) {
         const uint64_t sampled = SampleEstimateGroupNdv(stream, h_meta, ctx, tracker);
         if (sampled > 0ULL) {
             est_ndv = std::min<uint64_t>(n, sampled);
@@ -1193,25 +1392,49 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const TqexGr
         d_scan_tmp.Reset();
 
         const size_t tp = static_cast<size_t>(total_passing);
-        if (!d_part_k0.Alloc(tp * sizeof(uint64_t), &tracker) ||
-            (key_mode == 2 && !d_part_k1.Alloc(tp * sizeof(uint64_t), &tracker)) ||
-            (need_part_rows && !d_part_rows.Alloc(tp * sizeof(uint32_t), &tracker))) {
-            return TQEX_GAGG_OK;
-        }
-        uint64_t *d_pk1_ptr = (key_mode == 2) ? d_part_k1.As<uint64_t>() : nullptr;
-        uint32_t *d_pr_ptr = need_part_rows ? d_part_rows.As<uint32_t>() : nullptr;
-        DispatchL2KeyMode(key_mode, [&](auto tag) {
-            constexpr int kM = decltype(tag)::value;
-            if (need_part_rows || kM == 0) {
-                L2RadixScatterKernel<kM, true><<<hist_blocks, kBlockThreads, 0, stream>>>(
-                    ctx.keys, kp, ctx.aggs.global_filter, d_act_rows, n, num_parts,
-                    d_boff.As<uint32_t>(), d_part_k0.As<uint64_t>(), d_pk1_ptr, d_pr_ptr);
-            } else {
-                L2RadixScatterKernel<kM, false><<<hist_blocks, kBlockThreads, 0, stream>>>(
-                    ctx.keys, kp, ctx.aggs.global_filter, d_act_rows, n, num_parts,
-                    d_boff.As<uint32_t>(), d_part_k0.As<uint64_t>(), d_pk1_ptr, nullptr);
+        if (!row_id_only) {
+            if (!d_part_k0.Alloc(tp * sizeof(uint64_t), &tracker) ||
+                (key_mode == 2 && !d_part_k1.Alloc(tp * sizeof(uint64_t), &tracker)) ||
+                (need_part_rows && !d_part_rows.Alloc(tp * sizeof(uint32_t), &tracker))) {
+                d_part_k0.Reset();
+                d_part_k1.Reset();
+                d_part_rows.Reset();
+                if (key_mode == 1 || key_mode == 2) {
+                    row_id_only = true;
+                } else {
+                    return TQEX_GAGG_OK;
+                }
             }
-        });
+        }
+        if (row_id_only) {
+            if (!d_part_rows.Alloc(tp * sizeof(uint32_t), &tracker)) {
+                return TQEX_GAGG_OK;
+            }
+            if (key_mode == 1) {
+                L2RadixScatterRowOnlyKernel<1><<<hist_blocks, kBlockThreads, 0, stream>>>(
+                    ctx.keys, kp, ctx.aggs.global_filter, d_act_rows, n, num_parts,
+                    d_boff.As<uint32_t>(), d_part_rows.As<uint32_t>());
+            } else {
+                L2RadixScatterRowOnlyKernel<2><<<hist_blocks, kBlockThreads, 0, stream>>>(
+                    ctx.keys, kp, ctx.aggs.global_filter, d_act_rows, n, num_parts,
+                    d_boff.As<uint32_t>(), d_part_rows.As<uint32_t>());
+            }
+        } else {
+            uint64_t *d_pk1_ptr = (key_mode == 2) ? d_part_k1.As<uint64_t>() : nullptr;
+            uint32_t *d_pr_ptr = need_part_rows ? d_part_rows.As<uint32_t>() : nullptr;
+            DispatchL2KeyMode(key_mode, [&](auto tag) {
+                constexpr int kM = decltype(tag)::value;
+                if (need_part_rows || kM == 0) {
+                    L2RadixScatterKernel<kM, true><<<hist_blocks, kBlockThreads, 0, stream>>>(
+                        ctx.keys, kp, ctx.aggs.global_filter, d_act_rows, n, num_parts,
+                        d_boff.As<uint32_t>(), d_part_k0.As<uint64_t>(), d_pk1_ptr, d_pr_ptr);
+                } else {
+                    L2RadixScatterKernel<kM, false><<<hist_blocks, kBlockThreads, 0, stream>>>(
+                        ctx.keys, kp, ctx.aggs.global_filter, d_act_rows, n, num_parts,
+                        d_boff.As<uint32_t>(), d_part_k0.As<uint64_t>(), d_pk1_ptr, nullptr);
+                }
+            });
+        }
         if (HipFail(hipGetLastError()) || !L2SyncStream(stream)) {
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
@@ -1280,15 +1503,9 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const TqexGr
                            std::max<uint64_t>(64ULL, (est_ndv + num_parts - 1ULL) / num_parts));
     const uint64_t max_part_ht_cap =
         NextPow2(std::max<uint64_t>(256ULL, static_cast<uint64_t>(max_np) * 2ULL));
-    // Size initial per-partition HT from estimated per-partition NDV (~57% target load)
-    // and cap to <= l2_target / 4 so batch_cnt >= 4..16 (auto-doubles cleanly on overflow).
-    uint64_t part_ht_cap = NextPow2(std::max<uint64_t>(128ULL, (est_p_ndv * 7ULL + 3ULL) / 4ULL));
-    uint64_t l2_quad_cap = 256ULL;
-    while ((l2_quad_cap << 1u) * per_slot_total <= l2_quad_budget &&
-           l2_quad_cap < max_part_ht_cap) {
-        l2_quad_cap <<= 1u;
-    }
-    if (part_ht_cap > l2_quad_cap) part_ht_cap = l2_quad_cap;
+    // Size initial per-partition HT directly from estimated per-partition NDV (~57% target load)
+    // without down-clamping below actual per-partition NDV (avoids wasted attempt-0 retries).
+    uint64_t part_ht_cap = NextPow2(std::max<uint64_t>(256ULL, (est_p_ndv * 7ULL + 3ULL) / 4ULL));
     if (part_ht_cap > max_part_ht_cap) part_ht_cap = max_part_ht_cap;
 
     GaggAggSet part_aggs = ctx.aggs;
@@ -1313,31 +1530,58 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const TqexGr
             static_cast<uint64_t>(EstimateAggSoaBytes(part_aggs, slot_stride, false, true));
         const uint64_t per_part_ws = std::max<uint64_t>(4096ULL, ht_bytes_1 + soa_bytes_1);
 
+        // Batch 8..32 (up to 64 for small partitions) partitions per single 2D grid launch while
+        // sizing blocks_per_part from L2 concurrency so CTA waves stream cleanly through L2 cache.
+        const uint64_t eff_cap_now = row_id_only ? row_only_cap : scratch_cap;
+        const uint64_t used_scatter = row_id_only ? row_only_est : scatter_est;
+        const uint64_t avail_batch_vram =
+            (eff_cap_now > used_scatter + (32ULL << 20))
+                ? (eff_cap_now - used_scatter - (32ULL << 20))
+                : (l2_target * 2ULL);
+        const uint64_t batch_vram_target =
+            std::min<uint64_t>(avail_batch_vram, std::max<uint64_t>(l2_target * 8ULL, 256ULL << 20));
+        const uint32_t max_batch_cap =
+            std::min<uint32_t>(num_parts, (per_part_ws <= (2ULL << 20)) ? 64u : 32u);
         uint32_t batch_cnt = 1u;
-        while ((batch_cnt << 1u) <= num_parts &&
-               static_cast<uint64_t>(batch_cnt << 1u) * per_part_ws <= l2_target) {
+        while ((batch_cnt << 1u) <= max_batch_cap &&
+               static_cast<uint64_t>(batch_cnt << 1u) * per_part_ws <= batch_vram_target) {
             batch_cnt <<= 1u;
         }
-        while (batch_cnt > 1u &&
-               (static_cast<uint64_t>(batch_cnt) * per_part_ws > scratch_cap / 2ULL ||
-                (tracker.budget_bytes > 0ULL &&
-                 !tracker.CanReserve(static_cast<uint64_t>(batch_cnt) * per_part_ws + 65536ULL)))) {
+        while (batch_cnt > 1u && tracker.budget_bytes > 0ULL &&
+               !tracker.CanReserve(static_cast<uint64_t>(batch_cnt) * per_part_ws + 65536ULL)) {
             batch_cnt >>= 1u;
         }
-        const uint64_t total_ht_slots = static_cast<uint64_t>(batch_cnt) * part_ht_cap;
-        const uint64_t total_soa_slots = static_cast<uint64_t>(batch_cnt) * slot_stride;
-        const size_t total_soa_bytes = EstimateAggSoaBytes(part_aggs, total_soa_slots, false, true);
 
         DeviceBuf d_batch_main, d_batch_rep, d_batch_k0, d_batch_k1, d_batch_soa;
-        if (!d_batch_main.Alloc(static_cast<size_t>(total_ht_slots) * sizeof(uint64_t), &tracker) ||
-            (need_ht_rep &&
-             !d_batch_rep.Alloc(static_cast<size_t>(total_soa_slots) * sizeof(uint32_t), &tracker)) ||
-            (key_mode == 2 &&
-             (!d_batch_k0.Alloc(static_cast<size_t>(total_ht_slots) * sizeof(uint64_t), &tracker) ||
-              !d_batch_k1.Alloc(static_cast<size_t>(total_ht_slots) * sizeof(uint64_t), &tracker))) ||
-            !d_batch_soa.Alloc(total_soa_bytes, &tracker)) {
-            break;
+        bool batch_alloc_ok = false;
+        while (batch_cnt >= 1u) {
+            const uint64_t total_ht_slots = static_cast<uint64_t>(batch_cnt) * part_ht_cap;
+            const uint64_t total_soa_slots = static_cast<uint64_t>(batch_cnt) * slot_stride;
+            const size_t total_soa_bytes =
+                EstimateAggSoaBytes(part_aggs, total_soa_slots, false, true);
+            if (d_batch_main.Alloc(static_cast<size_t>(total_ht_slots) * sizeof(uint64_t),
+                                   &tracker) &&
+                (!need_ht_rep ||
+                 d_batch_rep.Alloc(static_cast<size_t>(total_soa_slots) * sizeof(uint32_t),
+                                   &tracker)) &&
+                (key_mode != 2 ||
+                 (d_batch_k0.Alloc(static_cast<size_t>(total_ht_slots) * sizeof(uint64_t),
+                                   &tracker) &&
+                  d_batch_k1.Alloc(static_cast<size_t>(total_ht_slots) * sizeof(uint64_t),
+                                   &tracker))) &&
+                d_batch_soa.Alloc(total_soa_bytes, &tracker)) {
+                batch_alloc_ok = true;
+                break;
+            }
+            d_batch_main.Reset();
+            d_batch_rep.Reset();
+            d_batch_k0.Reset();
+            d_batch_k1.Reset();
+            d_batch_soa.Reset();
+            if (batch_cnt == 1u) break;
+            batch_cnt >>= 1u;
         }
+        if (!batch_alloc_ok) break;
 
         if (HipFail(hipMemsetAsync(d_meta.ptr, 0, meta_count * sizeof(uint32_t), stream))) {
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
@@ -1362,16 +1606,41 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const TqexGr
 
         const uint64_t max_probe =
             (part_ht_cap >= max_part_ht_cap) ? part_ht_cap : std::min<uint64_t>(part_ht_cap, 256ULL);
+        const uint32_t l2_concurrent_parts =
+            std::max<uint32_t>(1u, static_cast<uint32_t>(l2_target / per_part_ws));
+        const uint32_t active_parts = std::max<uint32_t>(
+            1u, std::min<uint32_t>(batch_cnt, l2_concurrent_parts));
         const uint32_t blocks_per_part = std::max<uint32_t>(
             1u, std::min<uint32_t>(
-                    (sm_cnt * 4u + batch_cnt - 1u) / batch_cnt,
+                    (sm_cnt * 2u + active_parts - 1u) / active_parts,
                     std::max<uint32_t>(1u, GridBlocksFor(std::max<uint32_t>(1u, max_np)))));
+        const uint32_t max_compact_blocks = std::max<uint32_t>(1u, GridBlocksFor(part_ht_cap));
         const uint32_t compact_blocks = std::max<uint32_t>(
-            1u, std::min<uint32_t>(
-                    (sm_cnt * 4u + batch_cnt - 1u) / batch_cnt,
-                    std::max<uint32_t>(1u, GridBlocksFor(part_ht_cap))));
+            1u, std::min<uint32_t>((sm_cnt * 4u + active_parts - 1u) / active_parts,
+                                   max_compact_blocks));
+
+        // Stage L2CompactArgs once per attempt using fixed batch_cnt * slot_stride SoA layout
+        // so L2RadixBatchCompactFinalizeKernel uses 0 stack spill and tiny constant param space.
+        const uint64_t total_soa_slots_all = static_cast<uint64_t>(batch_cnt) * slot_stride;
+        DeviceBuf d_compact_args;
+        L2CompactArgs h_compact_args{};
+        h_compact_args.keys = ctx.keys;
+        h_compact_args.aggs = part_aggs;
+        h_compact_args.out = out_desc;
+        {
+            BumpAlloc init_ba(d_batch_soa.As<uint8_t>(), d_batch_soa.bytes);
+            if (!AllocAndInitAggSoa(part_aggs, total_soa_slots_all, init_ba, stream,
+                                    h_compact_args.batch_soa, false, true) ||
+                !d_compact_args.Alloc(sizeof(L2CompactArgs), &tracker) ||
+                HipFail(hipMemcpyAsync(d_compact_args.ptr, &h_compact_args, sizeof(L2CompactArgs),
+                                       hipMemcpyHostToDevice, stream))) {
+                return TQEX_GAGG_ERR_DEVICE_ALLOC;
+            }
+        }
 
         // Launch all partition batches asynchronously on stream (zero per-partition host syncs).
+        StreamSyncGuard batch_guard;
+        batch_guard.Arm(stream);
         for (uint32_t p_start = 0u; p_start < num_parts; p_start += batch_cnt) {
             const uint32_t cur_b = std::min<uint32_t>(batch_cnt, num_parts - p_start);
             const uint64_t cur_ht_slots = static_cast<uint64_t>(cur_b) * part_ht_cap;
@@ -1385,15 +1654,21 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const TqexGr
                                         stream)))) {
                 return TQEX_GAGG_ERR_KERNEL_LAUNCH;
             }
-            BumpAlloc sba(d_batch_soa.As<uint8_t>(), d_batch_soa.bytes);
-            AggSoaSet batch_soa{};
-            if (!AllocAndInitAggSoa(part_aggs, cur_soa_slots, sba, stream, batch_soa, false, true)) {
-                return TQEX_GAGG_ERR_DEVICE_ALLOC;
+            AggSoaSet batch_soa = h_compact_args.batch_soa;
+            if (p_start > 0u) {
+                BumpAlloc sba(d_batch_soa.As<uint8_t>(), d_batch_soa.bytes);
+                if (!AllocAndInitAggSoa(part_aggs, total_soa_slots_all, sba, stream, batch_soa,
+                                        false, true)) {
+                    return TQEX_GAGG_ERR_DEVICE_ALLOC;
+                }
             }
 
+            const uint32_t cur_compact_blocks = std::min<uint32_t>(
+                max_compact_blocks,
+                std::max<uint32_t>(compact_blocks, (sm_cnt * 2u + cur_b - 1u) / cur_b));
             const dim3 bgrid(blocks_per_part, cur_b, 1u);
-            const dim3 cgrid(compact_blocks, cur_b, 1u);
-            const uint64_t *pk0 = d_part_k0.As<uint64_t>();
+            const dim3 cgrid(cur_compact_blocks, cur_b, 1u);
+            const uint64_t *pk0 = d_part_k0.ptr ? d_part_k0.As<uint64_t>() : nullptr;
             const uint64_t *pk1 = d_part_k1.ptr ? d_part_k1.As<uint64_t>() : nullptr;
             const uint32_t *prows = d_part_rows.ptr ? d_part_rows.As<uint32_t>() : nullptr;
             const uint32_t *poff = d_part_off.As<uint32_t>();
@@ -1402,21 +1677,21 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const TqexGr
             uint64_t *bk0 = d_batch_k0.ptr ? d_batch_k0.As<uint64_t>() : nullptr;
             uint64_t *bk1 = d_batch_k1.ptr ? d_batch_k1.As<uint64_t>() : nullptr;
             uint32_t *meta_p = d_meta.As<uint32_t>();
+            const auto *d_cargs = d_compact_args.As<L2CompactArgs>();
 
             DispatchL2KeyMode(key_mode, [&](auto tag) {
                 constexpr int kM = decltype(tag)::value;
-                LaunchL2RadixBatchBuild<kM>(bgrid, stream, ctx.keys, part_aggs, use_fused_cstar,
+                LaunchL2RadixBatchBuild<kM>(bgrid, stream, ctx.keys, kp, part_aggs, use_fused_cstar,
                                             (kM != 2) && fused_ma_has_vmm, has_vx, pk0, pk1, prows,
                                             poff, p_start, bmain, brep, bk0, bk1, batch_soa,
                                             part_ht_cap, max_probe, meta_p);
                 if (ctx.has_any_var) {
                     L2RadixBatchVarPass2Kernel<kM><<<bgrid, kBlockThreads, 0, stream>>>(
-                        ctx.keys, part_aggs, pk0, pk1, prows, poff, p_start, bmain, bk0, bk1,
+                        ctx.keys, kp, part_aggs, pk0, pk1, prows, poff, p_start, bmain, bk0, bk1,
                         batch_soa, part_ht_cap, meta_p);
                 }
                 L2RadixBatchCompactFinalizeKernel<kM><<<cgrid, kBlockThreads, 0, stream>>>(
-                    ctx.keys, kp, part_aggs, out_desc, bmain, brep, bk0, bk1, batch_soa,
-                    part_ht_cap, meta_p);
+                    d_cargs, kp, bmain, brep, bk0, bk1, part_ht_cap, meta_p);
             });
             if (HipFail(hipGetLastError())) return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
@@ -1426,6 +1701,7 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const TqexGr
             !L2SyncStream(stream)) {
             return TQEX_GAGG_ERR_KERNEL_LAUNCH;
         }
+        batch_guard.Disarm();
         std::memcpy(h_meta_vals.data(), h_meta, meta_count * sizeof(uint32_t));
         if (h_meta_vals[0] == 0u) {
             final_groups = h_meta_vals[1];

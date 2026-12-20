@@ -331,7 +331,8 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
         return false;
     }
 
-    // 2. LOWER(s) [NOT] LIKE pat / UPPER(s) [NOT] LIKE pat (incl. like_escape with no active esc)
+    // 2. LOWER/UPPER(s) [NOT] LIKE pat, plus 3-deep CASE(TRIM_WS(s)) / TRIM_WS(CASE(s)) LIKE pat
+    //    (incl. like_escape with no active escape char). Whitespace is invariant under LOWER/UPPER.
     if ((lname == "~~" || lname == "!~~" || lname == "like_escape" ||
          lname == "not_like_escape") &&
         ((fn.children.size() == 2u && (lname == "~~" || lname == "!~~")) ||
@@ -341,11 +342,46 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
         fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
         HasBinaryCollation(fn.children[0]->return_type)) {
         const BoundFunctionExpression &inner = fn.children[0]->Cast<BoundFunctionExpression>();
+        const std::string iname = StringUtil::Lower(inner.function.name);
         bool up = false;
-        if (IsCaseFnName(StringUtil::Lower(inner.function.name), up) &&
-            inner.children.size() == 1u && inner.children[0] &&
+        uint32_t tflags = 0u;
+        const Expression *base_expr = nullptr;
+        if (IsCaseFnName(iname, up) && inner.children.size() == 1u && inner.children[0] &&
             inner.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
             HasBinaryCollation(inner.children[0]->return_type)) {
+            base_expr = inner.children[0].get();
+            if (inner.children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+                const BoundFunctionExpression &mid =
+                    inner.children[0]->Cast<BoundFunctionExpression>();
+                bool mid_trim = false;
+                const uint32_t mf =
+                    TrimSideFlagsFromName(StringUtil::Lower(mid.function.name), mid_trim);
+                if (mid_trim && mid.children.size() == 1u && mid.children[0] &&
+                    mid.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+                    HasBinaryCollation(mid.children[0]->return_type)) {
+                    tflags = mf;
+                    base_expr = mid.children[0].get();
+                }
+            }
+        } else {
+            bool outer_trim = false;
+            const uint32_t mf = TrimSideFlagsFromName(iname, outer_trim);
+            if (outer_trim && inner.children.size() == 1u && inner.children[0] &&
+                inner.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+                inner.children[0]->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION &&
+                HasBinaryCollation(inner.children[0]->return_type)) {
+                const BoundFunctionExpression &mid =
+                    inner.children[0]->Cast<BoundFunctionExpression>();
+                if (IsCaseFnName(StringUtil::Lower(mid.function.name), up) &&
+                    mid.children.size() == 1u && mid.children[0] &&
+                    mid.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
+                    HasBinaryCollation(mid.children[0]->return_type)) {
+                    tflags = mf;
+                    base_expr = mid.children[0].get();
+                }
+            }
+        }
+        if (base_expr != nullptr) {
             bool pat_null = false;
             if (!get_const_str(*fn.children[1], pat_null, out.arg0_store)) return false;
             bool esc_null = false;
@@ -360,10 +396,11 @@ inline bool MatchFusedStringChain(ClientContext *client_opt, const BoundFunction
                     return false;
                 }
             }
-            out.base_src = inner.children[0].get();
+            out.base_src = base_expr;
             out.out_dtype = TQEX_TCR_BOOL;
             out.const_null_result = pat_null || esc_null;
             out.desc.chain_kind = up ? TQEX_STR_CHAIN_UPPER_LIKE : TQEX_STR_CHAIN_LOWER_LIKE;
+            out.desc.trim_side_flags = tflags;
             out.desc.negated = (lname == "!~~" || lname == "not_like_escape") ? 1u : 0u;
             out.SyncPtrs();
             return true;

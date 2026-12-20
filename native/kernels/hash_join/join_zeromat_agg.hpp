@@ -64,7 +64,11 @@ __device__ inline uint64_t HashStrSlice(const tqex_expr::ExprStrSlice &sl) {
 }
 
 __device__ __forceinline__ bool IsZeroMatInlineFixedKey(const ZeroMatAggCtxDev &c) {
-    if (c.num_keys != 1u || c.keys[0].is_expr != 0u) return false;
+    if (c.num_keys != 1u) return false;
+    if (c.keys[0].is_expr != 0u) {
+        return c.keys[0].expr != nullptr && c.keys[0].dtype != TQEX_TCR_VARCHAR &&
+               c.keys[0].dtype != TQEX_TCR_I128;
+    }
     const int32_t dt = c.raw_kcols[0].dtype;
     return dt != TQEX_TCR_VARCHAR && dt != TQEX_TCR_I128;
 }
@@ -614,12 +618,24 @@ __device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int
     uint32_t gid = 0u;
     bool found = false;
     if (inline_k0) {
-        const auto &kc = c.raw_kcols[0];
-        const int32_t r0 = rids[c.raw_ktbl[0]];
-        if (r0 < 0 || !KeyRowIsValid(kc, static_cast<uint64_t>(r0))) {
-            k0_is_null = true;
+        if (c.keys[0].is_expr != 0u) {
+            uint64_t v = 0ULL;
+            tqex_expr::ExprStrSlice sl{};
+            bool ok = false;
+            EvalExprBundle(*c.keys[0].expr, c.cols, rids, v, sl, ok, c.ovf_flag);
+            if (!ok) {
+                k0_is_null = true;
+            } else {
+                k0_raw = ScalarToOrderKey(c.keys[0].dtype, v);
+            }
         } else {
-            k0_raw = ReadCanonicalFixedKey64(kc, static_cast<uint64_t>(r0));
+            const auto &kc = c.raw_kcols[0];
+            const int32_t r0 = rids[c.raw_ktbl[0]];
+            if (r0 < 0 || !KeyRowIsValid(kc, static_cast<uint64_t>(r0))) {
+                k0_is_null = true;
+            } else {
+                k0_raw = ReadCanonicalFixedKey64(kc, static_cast<uint64_t>(r0));
+            }
         }
         if (pre != nullptr && pre->can_reg_grp != 0u && pre->has_last_key0 != 0u &&
             pre->last_key0_null == (k0_is_null ? 1u : 0u) &&
