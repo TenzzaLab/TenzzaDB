@@ -13,6 +13,7 @@
 #include "runtime/prim_compat.hpp"
 #include "runtime/device_table.hpp"
 #include "ops/window/window_bounded_common.hpp"
+#include "ops/setop/ra_hash_setop.hpp"
 
 #include <algorithm>
 #include <climits>
@@ -1548,6 +1549,15 @@ extern "C" int32_t tenzza_setop_eval(const TenzzaTableDesc *lhs_table,
          lhs_n == 0ULL)) {
         result_inout->out_row_count = 0ULL;
         return TENZZA_SETOP_OK;
+    }
+
+    if (spec->setop_kind == TENZZA_SETOP_INTERSECT || spec->setop_kind == TENZZA_SETOP_EXCEPT) {
+        int32_t hash_rc = TENZZA_SETOP_OK;
+        if (tenzza::setop::hash::TryExecuteHashSetOp(
+                lhs_table->cols, lhs_n, rhs_table->cols, rhs_n, num_cols,
+                spec->setop_kind, result_inout, device_id, &hash_rc)) {
+            return hash_rc;
+        }
     }
 
     const size_t total_sz = static_cast<size_t>(total);

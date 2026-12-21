@@ -12,13 +12,12 @@
 #include "tenzza_join_api.h"
 #include "ops/join/join_core_common.hpp"
 #include "ops/join/join_key_codec.hpp"
+#include "ops/join/join_semi_dedup_hashset.hpp"
 #include "runtime/duckdb_semantics.hpp"
 #include "runtime/gpu_device_profile.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 #include "runtime/prim_compat.hpp"
 #include "storage/column_store_internal.hpp"
-
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -80,7 +79,16 @@ __device__ __forceinline__ uint64_t WarpShflU64(uint64_t v, int src) {
 
 __device__ __forceinline__ void BloomInsertDev(uint32_t *words, uint64_t nblocks, uint64_t h) {
 #if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
-    tenzza::join::codec::BloomBlockInsertDevice(words, nblocks, h);
+    if (!words || nblocks == 0ULL) return;
+    uint32_t *base = words + (h % nblocks) * tenzza::join::codec::kBloomBlockWords;
+    const uint64_t h2 = tenzza::join::codec::SplitMix64(h ^ 0xA24BAED4963EE407ULL);
+    const uint32_t bs[4] = {static_cast<uint32_t>(h & 511u), static_cast<uint32_t>((h >> 16u) & 511u),
+                            static_cast<uint32_t>(h2 & 511u), static_cast<uint32_t>((h2 >> 16u) & 511u)};
+    #pragma unroll
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        const uint32_t w = bs[i] >> 5u, m = 1u << (bs[i] & 31u);
+        if ((base[w] & m) != m) atomicOr(&base[w], m);
+    }
 #else
     (void)words; (void)nblocks; (void)h;
 #endif
@@ -1008,9 +1016,9 @@ __global__ void BuildBloomAndZoneMapKernel(const BloomBuildMetaDev *meta, uint64
             __syncthreads();
         }
         if (tid == 0u && s_has[0] != 0u) {
-            AtomicMinMaxI64<true>(&d_minmax_i64[0], s_min[0]);
-            AtomicMinMaxI64<false>(&d_minmax_i64[1], s_max[0]);
-            atomicOr(d_has_valid_zm, 1u);
+            if (s_min[0] < d_minmax_i64[0]) AtomicMinMaxI64<true>(&d_minmax_i64[0], s_min[0]);
+            if (s_max[0] > d_minmax_i64[1]) AtomicMinMaxI64<false>(&d_minmax_i64[1], s_max[0]);
+            if (*d_has_valid_zm == 0u) atomicOr(d_has_valid_zm, 1u);
         }
     }
 }
@@ -2470,6 +2478,11 @@ int32_t tenzza_join_spec_eval(const TenzzaTableDesc *build_table,
             bp.num_blocks = bh.num_blocks; bp.has_bloom = 1u;
         }
         if (bh.has_i64_zonemap != 0u) { bp.min_i64 = bh.min_i64; bp.max_i64 = bh.max_i64; bp.has_zonemap = 1u; }
+    }
+    if (variant == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM && kb.num_non_equi == 0u && !rb.active &&
+        !plan->bloom_pushdown_or_null && build_rows >= 32768ULL) {
+        int32_t dedup_rc = TENZZA_JOIN_OK;
+        if (tenzza::join::dedup::TryExecuteSemiDedupHashSet(plan, variant, build_rows, probe_rows, effective_cap, kb.equi_build, kb.equi_probe, kb.num_equi, nullptr, false, result_inout, device_id, &dedup_rc)) return dedup_rc;
     }
     const uint32_t skew_th = (plan->skew_chain_threshold > 0u) ? plan->skew_chain_threshold : kDefaultSkewThreshold;
     return ExecuteHashSpecJoin(kb, rb, bp, build_rows, probe_rows, plan->join_kind, variant,
