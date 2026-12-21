@@ -141,3 +141,10 @@ static_assert(sizeof(TenzzaExprJitStats) == 64u);
 static_assert(sizeof(TenzzaVectorSearchSpec) == 32u);
 static_assert(sizeof(TenzzaIvfPqParams) == 24u);
 static_assert(static_cast<int>(TENZZA_EXPR_VARIANT_E5_JIT) == 5);
+
+// M5 4-Axis Fusion Contract Lock checks
+static_assert(TENZZA_ABI_MINOR >= 4u);
+static_assert(sizeof(TenzzaBitmaskDistinctHint) == 32u);
+static_assert(static_cast<int>(TENZZA_AGG_VARIANT_L2_RADIX) == 10);
+static_assert(static_cast<int>(TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT) == 11);
+static_assert(TENZZA_JOIN_PLAN_FLAG_PARTITIONED_ZEROMAT == 0x08u);

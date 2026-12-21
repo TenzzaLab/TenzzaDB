@@ -1067,7 +1067,7 @@ void TryRunA7CmsStage0(A7StageContext &st) {
     const bool cms_eligible =
         limit_sum_safe && (needed_window >= 1ULL) &&
         (is_count_distinct_order ? (needed_window <= 256ULL) : (needed_window <= 2048ULL)) &&
-        (plan->order_desc != 0u) && (ord_ad.has_filter == 0u) &&
+        ((plan->order_desc & 0x01u) != 0u) && (ord_ad.has_filter == 0u) &&
         (order_op == TENZZA_AGG_OP_COUNT_STAR || order_op == TENZZA_AGG_OP_COUNT ||
          is_count_distinct_order) &&
         (active_rows >= 262144ULL) &&

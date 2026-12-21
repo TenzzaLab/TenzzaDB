@@ -91,7 +91,8 @@ typedef struct TenzzaJoinBloomFilterHandle {
 
 #define TENZZA_JOIN_PLAN_FLAG_BITMASK_OUT       0x01u
 #define TENZZA_JOIN_PLAN_FLAG_PROBE_FILTER_MASK 0x02u
-#define TENZZA_JOIN_PLAN_FLAG_BUILD_DEDUP       0x04u
+#define TENZZA_JOIN_PLAN_FLAG_BUILD_DEDUP         0x04u
+#define TENZZA_JOIN_PLAN_FLAG_PARTITIONED_ZEROMAT 0x08u
 
 typedef struct TenzzaJoinPlanDesc {
     int32_t join_kind;               /* TenzzaJoinKind */
@@ -208,6 +209,19 @@ int32_t tenzza_join_skew_expand_eval(const uint32_t *d_match_counts,
                                      int32_t *d_out_probe_ids,
                                      int32_t *d_out_build_ids,
                                      int32_t device_id);
+
+/* --- M5 Partitioned Hash Join & Chained Star-Join Zero-Mat Agg Sink C ABI --- */
+
+/* Executes a partitioned hash join (for large build sides) or chained multi-way star-join
+ * probe fused directly into a zero-materialization grouped/ungrouped aggregation sink
+ * (supporting TinyAlu inline key/filter/agg expressions and optional bitmask distinct).
+ * Returns TENZZA_ERR_UNSUPPORTED if plan is ineligible for zero-mat partitioned fusion. */
+int32_t tenzza_join_partitioned_zeromat_eval(const TenzzaTableDesc *build_table,
+                                             const TenzzaTableDesc *probe_table,
+                                             const TenzzaJoinPlanDesc *join_plan,
+                                             const TenzzaAggPlanDesc *agg_plan,
+                                             TenzzaAggResultDesc *agg_result_inout,
+                                             int32_t device_id);
 
 #ifdef __cplusplus
 }

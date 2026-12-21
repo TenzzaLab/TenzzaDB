@@ -93,6 +93,27 @@ bool EvaluateSipPushdownBenefit(const GpuHardwareCostProfile &hw,
                                 uint64_t build_rows,
                                 uint64_t probe_rows);
 
+// M5 Hardware-Parameterized Routing Helpers (strictly driven by DeviceInfo & generic stats):
+// Returns true when estimated groups exceed L2 / (2 * slot_bytes), favoring L2-radix partitioning.
+bool ShouldUseL2RadixAgg(const GpuHardwareCostProfile &hw,
+                         uint64_t estimated_groups,
+                         uint32_t slot_bytes);
+
+// Returns true when build working set exceeds L2 / 2, favoring partitioned zero-mat join-agg.
+bool ShouldUsePartitionedZeroMatJoin(const GpuHardwareCostProfile &hw,
+                                     uint64_t build_rows,
+                                     uint32_t build_row_bytes,
+                                     uint64_t probe_rows);
+
+// Returns true when verified integer/date/bool domain [min_val, max_val] fits in 64b or 256b bitmask.
+bool EvaluateBitmaskDistinctEligibility(int64_t min_val,
+                                        int64_t max_val,
+                                        bool is_signed,
+                                        uint16_t &max_span_out);
+
+// Returns true when column max byte length is verified <= 15 bytes for ShortStrKey128 packing.
+bool IsShortStringKey128Eligible(uint64_t max_str_len, uint64_t row_count);
+
 // Estimates peak query working-set VRAM bytes & morsel recommendation for an ExecNode tree.
 GpuCostEstimate EstimateExecTreeGpuCost(const ExecNode &root, int32_t device_id);
 

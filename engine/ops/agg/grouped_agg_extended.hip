@@ -683,7 +683,7 @@ extern "C" int32_t tenzza_agg_eval_ext(const TenzzaTableDesc *input_table,
     if (input_table->num_cols > 0u && !input_table->cols) return TENZZA_AGG_ERR_INVALID_ARG;
     if (input_table->row_count >= static_cast<uint64_t>(kEmptyRowId)) return TENZZA_AGG_ERR_OVERFLOW;
     if (plan->variant_hint < TENZZA_AGG_VARIANT_AUTO ||
-        plan->variant_hint > TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT) {
+        plan->variant_hint > TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT) {
         return TENZZA_AGG_ERR_INVALID_ARG;
     }
 
@@ -1157,6 +1157,21 @@ extern "C" int32_t tenzza_agg_eval_ext(const TenzzaTableDesc *input_table,
     DeviceBuf ordered_rows;
     bool finished[TENZZA_AGG_MAX_AGGS]{};
 
+    // Pass 0: Run batched BIVARIATE (CORR/COVAR) FIRST so sibling non-nullable VAR/STDDEV
+    // on the same y/x columns fuse into the exact same single-pass AoS scan (zero 2nd pass!).
+    for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
+        if (finished[a]) continue;
+        const int32_t op = ctx.aggs.aggs[a].agg_op;
+        if (op == TENZZA_AGG_OP_CORR || op == TENZZA_AGG_OP_COVAR_POP ||
+            op == TENZZA_AGG_OP_COVAR_SAMP) {
+            const int32_t brc = EvalBivariateAgg(
+                stream, h_meta, ctx.aggs, ext_order_cols, a, d_gids_ptr,
+                (plan->num_keys > 0u) ? d_rep_rows.As<uint32_t>() : nullptr,
+                num_rows, out_groups, result_inout->out_agg_cols, finished, tracker);
+            if (brc != TENZZA_AGG_OK) return brc;
+        }
+    }
+
     // Pass 1: Fused integral + checked I128 batch (shares same-column COUNT/SUM/AVG/BIT/BOOL).
     const int32_t folded = EvalExtIntegralBatch(stream, h_meta, ctx.aggs, d_gids_ptr, num_rows,
                                                 out_groups, result_inout->out_agg_cols, finished,
@@ -1221,6 +1236,7 @@ extern "C" int32_t tenzza_agg_eval_ext(const TenzzaTableDesc *input_table,
         case TENZZA_AGG_OP_COVAR_POP:
         case TENZZA_AGG_OP_COVAR_SAMP:
             arc = EvalBivariateAgg(stream, h_meta, ctx.aggs, ext_order_cols, a, d_gids_ptr,
+                                   (plan->num_keys > 0u) ? d_rep_rows.As<uint32_t>() : nullptr,
                                    num_rows, out_groups, result_inout->out_agg_cols, finished,
                                    tracker);
             break;

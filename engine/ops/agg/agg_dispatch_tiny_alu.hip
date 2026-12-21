@@ -3,6 +3,7 @@
 
 #include "ops/agg/grouped_agg_internal.hpp"
 #include "ops/agg/agg_fast16_eval.hpp"
+#include "ops/agg/agg_tiny_alu_device.hpp"
 
 namespace tenzza::agg {
 namespace {
@@ -229,10 +230,16 @@ int32_t EvalExprColsToTempView(const TenzzaExprProgramDesc *prog, const TenzzaCo
     const bool need_microtile =
         (prog->max_live_regs > TENZZA_EXPR_MAX_REGISTERS) || ((prog->flags & 1u) != 0u) ||
         (out_dt == TENZZA_DTYPE_I128);
-    const int32_t erc =
-        need_microtile
-            ? tenzza_expr_eval_microtile(prog, cols, num_cols, nullptr, 0u, &view_out, device_id)
-            : tenzza_expr_eval_vm(prog, cols, num_cols, nullptr, 0u, &view_out, device_id);
+    int32_t erc = TENZZA_EXPR_ERR_UNSUPPORTED;
+    if (!need_microtile && out_dt <= TENZZA_DTYPE_BOOL) {
+        erc = tenzza_expr_eval_tiny_alu(prog, cols, num_cols, nullptr, &view_out, device_id);
+    }
+    if (erc == TENZZA_EXPR_ERR_UNSUPPORTED) {
+        erc = need_microtile
+                  ? tenzza_expr_eval_microtile(prog, cols, num_cols, nullptr, 0u, &view_out,
+                                               device_id)
+                  : tenzza_expr_eval_vm(prog, cols, num_cols, nullptr, 0u, &view_out, device_id);
+    }
     if (erc != TENZZA_EXPR_OK) return MapExprStatus(erc);
 
     if (data_buf.ptr) ctx.owned_expr_bufs.push_back(std::move(data_buf));
@@ -322,14 +329,146 @@ int32_t CommitInlineStageItems(const std::vector<InlineStageItem> &items, GaggRe
     return TENZZA_AGG_OK;
 }
 
+struct TinyFlatCacheEntry {
+    TenzzaColKey key{};
+    uint8_t dtype = 0u;
+    TinyColPtr ptr{};
+    uint8_t tag = 0xFFu;
+    bool has_nulls = false;
+};
+
+struct TinyCompColTable {
+    tenzza::expr::CompressedFixedColDev cols[kTinyMaxCompCols]{};
+    TenzzaColKey keys[kTinyMaxCompCols]{};
+    uint8_t num_cols = 0u;
+    bool has_comp = false;
+    TinyFlatCacheEntry flat_cache[16]{};
+    uint8_t num_flat_cache = 0u;
+};
+
+struct TinyFilterDevPlan {
+    TinyAluProg prog{};
+    tenzza::expr::CompressedFixedColDev comp_cols[kTinyMaxCompCols]{};
+    uint8_t num_comp_cols = 0u;
+    uint8_t has_compressed = 0u;
+    uint8_t _pad[6]{};
+};
+
+template <bool kHasComp>
+__launch_bounds__(256, 3)
+__global__ void EvalTinyAluFilterToBitmaskKernel(
+    const TinyFilterDevPlan *__restrict__ d_plan,
+    const uint64_t *__restrict__ existing_filter_or_null, uint64_t num_rows,
+    uint64_t *__restrict__ dst_bitmask, uint64_t *__restrict__ d_pass_cnt,
+    uint32_t *__restrict__ d_overflow, uint32_t *__restrict__ d_need_fb) {
+    __shared__ uint8_t s_pass[kBlockThreads];
+    __shared__ uint8_t s_bytes[32u];
+    __shared__ uint64_t s_cnt[kBlockThreads];
+    __shared__ TinyAluProg s_filt;
+    __shared__ std::conditional_t<kHasComp, TinyBlockCompCache, TinyEmptyCompCache> s_comp_cache;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t num_comp = d_plan->num_comp_cols;
+    CopyTinyProgToShared(&d_plan->prog, s_filt);
+    if constexpr (kHasComp) InitTinyBlockCompCache(s_comp_cache);
+    __syncthreads();
+
+    const uint64_t num_words = NumBitmaskWords(num_rows);
+    const uint64_t total_tiles = (num_rows + kBlockThreads - 1ULL) / kBlockThreads;
+    const uint64_t tiles_per_blk = (total_tiles + gridDim.x - 1ULL) / gridDim.x;
+    const uint64_t tile_begin = static_cast<uint64_t>(blockIdx.x) * tiles_per_blk;
+    const uint64_t tile_end = (tile_begin + tiles_per_blk < total_tiles)
+                                  ? (tile_begin + tiles_per_blk)
+                                  : total_tiles;
+    uint64_t local_pass = 0ULL;
+    bool local_ovf = false;
+    bool local_fb = false;
+
+    for (uint64_t t = tile_begin; t < tile_end; ++t) {
+        const uint64_t block_row = t * kBlockThreads;
+        const TinyBlockCompCache *cache_ptr = nullptr;
+        if constexpr (kHasComp) {
+            const uint64_t block_end =
+                (block_row + kBlockThreads < num_rows) ? (block_row + kBlockThreads) : num_rows;
+            RefreshTinyBlockCompCache(d_plan->comp_cols, num_comp, block_row, block_end - 1ULL,
+                                      s_comp_cache);
+            cache_ptr = &s_comp_cache;
+        }
+        const uint64_t r = block_row + tid;
+        uint8_t p = 0u;
+        if (r < num_rows && !local_ovf && !local_fb) {
+            if (existing_filter_or_null == nullptr || RowIsValid(existing_filter_or_null, r)) {
+                const auto res = EvalTinyAluProg<kHasComp>(
+                    s_filt, r, kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, &local_fb);
+                if (!local_fb) {
+                    if (res.overflow != 0u) {
+                        local_ovf = true;
+                    } else if (res.valid != 0u && res.val != 0ULL) {
+                        p = 1u;
+                        ++local_pass;
+                    }
+                }
+            }
+        }
+        s_pass[tid] = p;
+        __syncthreads();
+        if (tid < 32u) {
+            const uint32_t base = tid << 3u;
+            uint32_t bval = 0u;
+            bval |= static_cast<uint32_t>(s_pass[base + 0u]);
+            bval |= static_cast<uint32_t>(s_pass[base + 1u]) << 1u;
+            bval |= static_cast<uint32_t>(s_pass[base + 2u]) << 2u;
+            bval |= static_cast<uint32_t>(s_pass[base + 3u]) << 3u;
+            bval |= static_cast<uint32_t>(s_pass[base + 4u]) << 4u;
+            bval |= static_cast<uint32_t>(s_pass[base + 5u]) << 5u;
+            bval |= static_cast<uint32_t>(s_pass[base + 6u]) << 6u;
+            bval |= static_cast<uint32_t>(s_pass[base + 7u]) << 7u;
+            s_bytes[tid] = static_cast<uint8_t>(bval);
+        }
+        __syncthreads();
+        if (tid < 4u) {
+            const uint64_t w = (block_row >> 6u) + tid;
+            if (w < num_words) {
+                const uint32_t b0 = tid << 3u;
+                const uint64_t word =
+                    static_cast<uint64_t>(s_bytes[b0 + 0u]) |
+                    (static_cast<uint64_t>(s_bytes[b0 + 1u]) << 8u) |
+                    (static_cast<uint64_t>(s_bytes[b0 + 2u]) << 16u) |
+                    (static_cast<uint64_t>(s_bytes[b0 + 3u]) << 24u) |
+                    (static_cast<uint64_t>(s_bytes[b0 + 4u]) << 32u) |
+                    (static_cast<uint64_t>(s_bytes[b0 + 5u]) << 40u) |
+                    (static_cast<uint64_t>(s_bytes[b0 + 6u]) << 48u) |
+                    (static_cast<uint64_t>(s_bytes[b0 + 7u]) << 56u);
+                dst_bitmask[w] = word;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (local_ovf) atomicOr(d_overflow, 1u);
+    if (local_fb && d_need_fb != nullptr) atomicOr(d_need_fb, 1u);
+    s_cnt[tid] = local_pass;
+    __syncthreads();
+    for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) s_cnt[tid] += s_cnt[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0u && s_cnt[0] != 0ULL) AtomicAddU64(d_pass_cnt, s_cnt[0]);
+}
+
 TinyMagicDiv64 TinyMakeMagicSigned64(int64_t d) {
     TinyMagicDiv64 m{};
-    m.d = static_cast<uint64_t>(d);
-    if (d == 1LL) { m.flags = 4u; return m; }
-    const uint64_t ad = static_cast<uint64_t>(d);
+    const bool neg = (d < 0LL);
+    const uint64_t ad = neg ? static_cast<uint64_t>(-d) : static_cast<uint64_t>(d);
+    m.d = ad;
+    if (ad == 1ULL) {
+        m.flags = static_cast<uint8_t>(4u | (neg ? 8u : 0u));
+        return m;
+    }
     if ((ad & (ad - 1ULL)) == 0ULL) {
         for (uint64_t t = ad; t > 1ULL; t >>= 1u) ++m.shift;
-        m.flags = 2u; return m;
+        m.flags = static_cast<uint8_t>(2u | (neg ? 8u : 0u));
+        return m;
     }
     constexpr uint64_t kT = 1ULL << 63u;
     const uint64_t anc = kT - 1ULL - (kT % ad);
@@ -342,7 +481,7 @@ TinyMagicDiv64 TinyMakeMagicSigned64(int64_t d) {
     } while (q1 < delta || (q1 == delta && r1 == 0ULL));
     const int64_t M = static_cast<int64_t>(q2 + 1ULL);
     m.magic = static_cast<uint64_t>(M); m.shift = static_cast<uint8_t>(p - 64u);
-    m.flags = (M < 0LL) ? 1u : 0u;
+    m.flags = static_cast<uint8_t>((M < 0LL ? 1u : 0u) | (neg ? 8u : 0u));
     return m;
 }
 
@@ -384,52 +523,161 @@ bool TinyIsExactF64DivConst(double b) {
     return mant < (1ULL << 49u);
 }
 
-bool TryCompileTinyAluProg(const TinyAluSourceProg &src, TinyAluProg &out) {
-    out = TinyAluProg{};
-    if (!src.prog || !src.meta) return false;
-    const TenzzaExprProgramDesc &p = *src.prog;
-    if (p.num_instructions == 0u || p.num_instructions > kTinyMaxInstrs ||
-        p.max_live_regs > 8u || p.output_reg >= 8u || p.output_dtype > TENZZA_DTYPE_BOOL ||
-        src.num_inputs > kTinyMaxInputs) return false;
-
-    for (uint32_t c = 0u; c < src.num_inputs; ++c) {
-        const auto &in = src.inputs[c];
-        const void *vp = (in.has_nulls == 0u) ? nullptr
-                         : (in.valid_is_u8 != 0u ? static_cast<const void *>(in.valid_u8)
-                                                 : static_cast<const void *>(in.valid_bits));
-        const uint8_t tag = TinyResolveColTag(in.dtype, in.fixed_width, in.has_nulls, in.valid_is_u8, vp);
-        if (tag == 0xFFu) return false;
-        out.cols[c] = TinyColPtr{in.data, vp}; out.col_tag[c] = tag;
+bool ResolveViewForTiny(const TenzzaColumnView &v, uint64_t rows, int32_t device_id,
+                        std::vector<std::shared_ptr<void>> &pins, TinyCompColTable &comp_tbl,
+                        TinyColPtr &ptr_out, uint8_t &tag_out, uint8_t &comp_idx_out,
+                        bool &has_nulls_out) {
+    ptr_out = TinyColPtr{nullptr, nullptr};
+    tag_out = 0xFFu;
+    comp_idx_out = 0xFFu;
+    has_nulls_out = false;
+    if (v.d_indexed_row_ids != nullptr || v.dtype > TENZZA_DTYPE_BOOL) return false;
+    if (v.storage_kind != TENZZA_STORAGE_FLAT && v.storage_kind != TENZZA_STORAGE_FIXED_COMP_REF) {
+        return false;
     }
+    if (rows == 0ULL) {
+        tag_out = static_cast<uint8_t>(v.dtype);
+        has_nulls_out = (v.has_nulls != 0u);
+        return true;
+    }
+    const bool is_store_ref = (v.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF);
+    const uint64_t ref_rows = (v.store_table_rows != 0ULL) ? v.store_table_rows : rows;
+    const TenzzaColKey ck{v.store_table_hash, ref_rows, v.store_col_idx, 0u};
+    if (is_store_ref) {
+        for (uint8_t i = 0u; i < comp_tbl.num_flat_cache; ++i) {
+            const auto &fe = comp_tbl.flat_cache[i];
+            if (fe.key.table_hash == ck.table_hash && fe.key.row_count == ck.row_count &&
+                fe.key.col_idx == ck.col_idx && fe.dtype == static_cast<uint8_t>(v.dtype)) {
+                ptr_out = fe.ptr;
+                tag_out = fe.tag;
+                has_nulls_out = fe.has_nulls;
+                return true;
+            }
+        }
+        for (uint8_t i = 0u; i < comp_tbl.num_cols; ++i) {
+            if (comp_tbl.keys[i].table_hash == ck.table_hash &&
+                comp_tbl.keys[i].row_count == ck.row_count &&
+                comp_tbl.keys[i].col_idx == ck.col_idx &&
+                comp_tbl.cols[i].dtype == static_cast<uint8_t>(v.dtype)) {
+                comp_idx_out = i;
+                tag_out = comp_tbl.cols[i].dtype;
+                has_nulls_out = (comp_tbl.cols[i].has_nulls != 0u);
+                return true;
+            }
+        }
+    }
+    tenzza::expr::CompressedFixedColDev cc{};
+    bool is_comp = false;
+    if (tenzza::expr::ResolveCompressedOrFlatCol(v, rows, device_id, pins, cc, is_comp) !=
+        TENZZA_EXPR_OK) {
+        return false;
+    }
+    has_nulls_out = (cc.has_nulls != 0u);
+    if (is_comp) {
+        uint8_t slot = comp_tbl.num_cols;
+        for (uint8_t i = 0u; i < comp_tbl.num_cols; ++i) {
+            if (comp_tbl.keys[i].table_hash == ck.table_hash &&
+                comp_tbl.keys[i].row_count == ck.row_count &&
+                comp_tbl.keys[i].col_idx == ck.col_idx &&
+                comp_tbl.cols[i].dtype == cc.dtype) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot == comp_tbl.num_cols) {
+            if (comp_tbl.num_cols >= kTinyMaxCompCols) return false;
+            comp_tbl.cols[slot] = cc;
+            comp_tbl.keys[slot] = ck;
+            ++comp_tbl.num_cols;
+        }
+        comp_tbl.has_comp = true;
+        comp_idx_out = slot;
+        tag_out = cc.dtype;
+        return true;
+    }
+    const void *vp = (cc.has_nulls == 0u)
+                         ? nullptr
+                         : (cc.valid_is_u8 != 0u ? static_cast<const void *>(cc.valid_u8)
+                                                 : static_cast<const void *>(cc.valid_bits));
+    tag_out = TinyResolveColTag(cc.dtype, cc.fixed_width, cc.has_nulls, cc.valid_is_u8, vp);
+    if (tag_out == 0xFFu) return false;
+    ptr_out = TinyColPtr{cc.data, vp};
+    if (is_store_ref && comp_tbl.num_flat_cache < 16u) {
+        auto &fe = comp_tbl.flat_cache[comp_tbl.num_flat_cache++];
+        fe.key = ck;
+        fe.dtype = static_cast<uint8_t>(v.dtype);
+        fe.ptr = ptr_out;
+        fe.tag = tag_out;
+        fe.has_nulls = has_nulls_out;
+    }
+    return true;
+}
 
+bool LowerTinyAluInstructions(const TenzzaExprProgramDesc &p,
+                              const tenzza::expr::ExprProgramMeta &meta, uint32_t num_inputs,
+                              TinyAluProg &out) {
     uint8_t num_divs = 0u;
     auto add_div = [&](const TinyMagicDiv64 &md, uint8_t &idx_out) -> bool {
         for (uint8_t i = 0u; i < num_divs; ++i) {
             if (out.divs[i].d == md.d && out.divs[i].magic == md.magic &&
-                out.divs[i].shift == md.shift && out.divs[i].flags == md.flags) { idx_out = i; return true; }
+                out.divs[i].shift == md.shift && out.divs[i].flags == md.flags) {
+                idx_out = i;
+                return true;
+            }
         }
         if (num_divs >= kTinyMaxDivs) return false;
-        idx_out = num_divs; out.divs[num_divs++] = md; return true;
+        idx_out = num_divs;
+        out.divs[num_divs++] = md;
+        return true;
     };
 
     bool r_const[8]{}, r_cvalid[8]{};
     uint64_t r_cval[8]{};
     uint8_t r_sf64[8]{};
+    int8_t r_col[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
     for (uint16_t pc = 0u; pc < p.num_instructions; ++pc) {
         const TenzzaExprInstr &ins = p.instructions[pc];
         if (ins.dst_reg >= 8u || ins.result_type > TENZZA_DTYPE_BOOL) return false;
         const uint8_t dst = ins.dst_reg, s0 = ins.src0_reg, s1 = ins.src1_reg, s2 = ins.src2_reg;
-        const uint8_t s0_dt = src.meta->src0_dtype[pc], s1_dt = src.meta->src1_dtype[pc], dt = ins.result_type;
-        TinyAluInstr ti{}; ti.dst = dst; ti.s0 = s0; ti.s1 = s1; ti.s2 = s2;
-        bool dst_const = false, dst_cvalid = false; uint64_t dst_cval = 0ULL; uint8_t dst_sf64 = 0u;
+        const uint8_t s0_dt = meta.src0_dtype[pc], s1_dt = meta.src1_dtype[pc], dt = ins.result_type;
+        TinyAluInstr ti{};
+        ti.dst = dst;
+        ti.s0 = s0;
+        ti.s1 = s1;
+        ti.s2 = s2;
+        bool dst_const = false, dst_cvalid = false;
+        uint64_t dst_cval = 0ULL;
+        uint8_t dst_sf64 = 0u;
+        int8_t dst_col = -1;
 
         switch (ins.opcode) {
-        case TENZZA_EOP_COLUMN:
-            if (s0 >= src.num_inputs) return false;
-            ti.op = TINY_COL; ti.s1 = out.col_tag[s0]; break;
+        case TENZZA_EOP_COLUMN: {
+            if (s0 >= num_inputs) return false;
+            uint8_t hit_r = 8u;
+            for (uint8_t rr = 0u; rr < 8u; ++rr) {
+                if (r_col[rr] == static_cast<int8_t>(s0)) {
+                    hit_r = rr;
+                    break;
+                }
+            }
+            if (hit_r < 8u) {
+                ti.op = TINY_MOV;
+                ti.s0 = hit_r;
+                ti.s1 = 0u;
+                ti.use_mask = 1u;
+            } else {
+                ti.op = TINY_COL;
+                ti.s1 = out.col_tag[s0];
+            }
+            dst_col = static_cast<int8_t>(s0);
+            break;
+        }
         case TENZZA_EOP_CONSTANT:
             tenzza::expr::EvalConstScalar64(ins, dst_cval, dst_cvalid);
-            ti.op = TINY_CONST; ti.imm = dst_cval; ti.aux = dst_cvalid ? 1u : 0u; dst_const = true;
+            ti.op = TINY_CONST;
+            ti.imm = dst_cval;
+            ti.aux = dst_cvalid ? 1u : 0u;
+            dst_const = true;
             if (dt == TENZZA_DTYPE_F64 && dst_cvalid) {
                 const double dv = tenzza::runtime::semantics::BitsToDouble(dst_cval);
                 if (dv == 0.0 || (std::fabs(dv) >= 1e-100 && std::fabs(dv) <= 1e100)) dst_sf64 = 1u;
@@ -437,198 +685,862 @@ bool TryCompileTinyAluProg(const TinyAluSourceProg &src, TinyAluProg &out) {
             break;
         case TENZZA_EOP_REFERENCE:
             if (s0 >= 8u) return false;
-            ti.op = TINY_MOV; ti.use_mask = 1u;
-            dst_const = r_const[s0]; dst_cval = r_cval[s0]; dst_cvalid = r_cvalid[s0]; dst_sf64 = r_sf64[s0]; break;
-        case TENZZA_EOP_ADD: case TENZZA_EOP_SUBTRACT: case TENZZA_EOP_MULTIPLY:
+            ti.op = TINY_MOV;
+            ti.use_mask = 1u;
+            dst_const = r_const[s0];
+            dst_cval = r_cval[s0];
+            dst_cvalid = r_cvalid[s0];
+            dst_sf64 = r_sf64[s0];
+            dst_col = r_col[s0];
+            break;
+        case TENZZA_EOP_ADD:
+        case TENZZA_EOP_SUBTRACT:
+        case TENZZA_EOP_MULTIPLY:
             if (s0 >= 8u || s1 >= 8u) return false;
             ti.use_mask = 3u;
             if (tenzza::expr::IsSignedIntDType(dt)) {
-                ti.op = (ins.opcode == TENZZA_EOP_ADD) ? TINY_ADD_S
-                        : ((ins.opcode == TENZZA_EOP_SUBTRACT) ? TINY_SUB_S : TINY_MUL_S);
-                ti.aux = (dt == TENZZA_DTYPE_I64) ? 0u : ((dt == TENZZA_DTYPE_I32) ? 1u : ((dt == TENZZA_DTYPE_I16) ? 2u : 3u));
+                ti.op = (ins.opcode == TENZZA_EOP_ADD)
+                            ? TINY_ADD_S
+                            : ((ins.opcode == TENZZA_EOP_SUBTRACT) ? TINY_SUB_S : TINY_MUL_S);
+                ti.aux = (dt == TENZZA_DTYPE_I64)
+                             ? 0u
+                             : ((dt == TENZZA_DTYPE_I32) ? 1u
+                                                         : ((dt == TENZZA_DTYPE_I16) ? 2u : 3u));
+            } else if (tenzza::expr::IsUnsignedIntDType(dt)) {
+                ti.op = (ins.opcode == TENZZA_EOP_ADD)
+                            ? TINY_ADD_U
+                            : ((ins.opcode == TENZZA_EOP_SUBTRACT) ? TINY_SUB_U : TINY_MUL_U);
+                ti.aux = (dt == TENZZA_DTYPE_U64)
+                             ? 0u
+                             : ((dt == TENZZA_DTYPE_U32) ? 1u
+                                                         : ((dt == TENZZA_DTYPE_U16) ? 2u : 3u));
             } else if (dt == TENZZA_DTYPE_F64) {
-                ti.op = TINY_F64_ARITH; ti.aux = (ins.opcode == TENZZA_EOP_ADD) ? 0u : ((ins.opcode == TENZZA_EOP_SUBTRACT) ? 1u : 2u);
+                ti.op = TINY_F64_ARITH;
+                ti.aux = (ins.opcode == TENZZA_EOP_ADD)
+                             ? 0u
+                             : ((ins.opcode == TENZZA_EOP_SUBTRACT) ? 1u : 2u);
                 if (r_sf64[s0] == 1u && r_sf64[s1] == 1u) dst_sf64 = 2u;
-            } else return false;
-            break;
-        case TENZZA_EOP_DECIMAL_ADD: case TENZZA_EOP_DECIMAL_SUBTRACT: case TENZZA_EOP_DECIMAL_MULTIPLY: {
-            if (s0 >= 8u || s1 >= 8u) return false;
-            const uint32_t w = tenzza::expr::ResolveDecimalWidth(ins.aux_u8, ins.imm_i64, (dt == TENZZA_DTYPE_I32) ? 9u : 18u);
-            if (w == 0u || w > 18u) return false;
-            uint64_t ma = tenzza::runtime::semantics::Pow10U64(w) - 1ULL;
-            if (dt == TENZZA_DTYPE_I32 && ma > static_cast<uint64_t>(INT32_MAX)) ma = static_cast<uint64_t>(INT32_MAX);
-            ti.op = (ins.opcode == TENZZA_EOP_DECIMAL_ADD) ? TINY_ADD_S
-                    : ((ins.opcode == TENZZA_EOP_DECIMAL_SUBTRACT) ? TINY_SUB_S : TINY_MUL_S);
-            ti.aux = 4u; ti.imm = ma; ti.use_mask = 3u; break;
-        }
-        case TENZZA_EOP_DIVIDE: {
-            if (s0 >= 8u || s1 >= 8u || dt != TENZZA_DTYPE_F64 || s0_dt != TENZZA_DTYPE_F64 || s1_dt != TENZZA_DTYPE_F64 ||
-                !r_const[s1] || !r_cvalid[s1] || r_sf64[s0] == 0u) return false;
-            const double b = tenzza::runtime::semantics::BitsToDouble(r_cval[s1]);
-            if (!TinyIsExactF64DivConst(b)) return false;
-            TinyMagicDiv64 fd{}; fd.d = r_cval[s1];
-            uint8_t didx = 0u;
-            if (!add_div(fd, didx)) return false;
-            ti.op = TINY_F64_DIV_K; ti.aux = didx; ti.imm = tenzza::runtime::semantics::DoubleToBits(1.0 / b); ti.use_mask = 3u;
-            if (r_const[s0] && r_cvalid[s0]) {
-                const double q = tenzza::runtime::semantics::CanonicalizeF64(tenzza::runtime::semantics::BitsToDouble(r_cval[s0]) / b);
-                dst_const = true; dst_cvalid = true; dst_cval = tenzza::runtime::semantics::DoubleToBits(q);
-                ti.op = TINY_CONST; ti.imm = dst_cval; ti.aux = 1u; ti.use_mask = 0u;
+            } else {
+                return false;
             }
             break;
+        case TENZZA_EOP_DECIMAL_ADD:
+        case TENZZA_EOP_DECIMAL_SUBTRACT:
+        case TENZZA_EOP_DECIMAL_MULTIPLY: {
+            if (s0 >= 8u || s1 >= 8u) return false;
+            const uint32_t w = tenzza::expr::ResolveDecimalWidth(
+                ins.aux_u8, ins.imm_i64, (dt == TENZZA_DTYPE_I32) ? 9u : 18u);
+            if (w == 0u || w > 18u) return false;
+            uint64_t ma = tenzza::runtime::semantics::Pow10U64(w) - 1ULL;
+            if (dt == TENZZA_DTYPE_I32 && ma > static_cast<uint64_t>(INT32_MAX)) {
+                ma = static_cast<uint64_t>(INT32_MAX);
+            }
+            ti.op = (ins.opcode == TENZZA_EOP_DECIMAL_ADD)
+                        ? TINY_ADD_S
+                        : ((ins.opcode == TENZZA_EOP_DECIMAL_SUBTRACT) ? TINY_SUB_S : TINY_MUL_S);
+            ti.aux = 4u;
+            ti.imm = ma;
+            ti.use_mask = 3u;
+            break;
         }
-        case TENZZA_EOP_INT_DIV: case TENZZA_EOP_MOD: {
+        case TENZZA_EOP_DECIMAL_DIV: {
             if (s0 >= 8u || s1 >= 8u || !r_const[s1] || !r_cvalid[s1]) return false;
-            const bool ok_u = (dt == TENZZA_DTYPE_U8 || dt == TENZZA_DTYPE_U16 || dt == TENZZA_DTYPE_U32);
+            if (dt != TENZZA_DTYPE_I32 && dt != TENZZA_DTYPE_I64) return false;
+            if (ins.imm_i64 < 0LL || ins.imm_i64 > 18LL) return false;
+            const int64_t d = static_cast<int64_t>(r_cval[s1]);
+            if (d == 0LL || d == INT64_MIN) return false;
+            const uint32_t def_w = (dt == TENZZA_DTYPE_I32) ? 9u : 18u;
+            const uint32_t w = (ins.aux_u8 != 0u && ins.aux_u8 <= def_w)
+                                   ? static_cast<uint32_t>(ins.aux_u8)
+                                   : def_w;
+            uint64_t ma = tenzza::runtime::semantics::Pow10U64(w) - 1ULL;
+            if (dt == TENZZA_DTYPE_I32 && ma > static_cast<uint64_t>(INT32_MAX)) {
+                ma = static_cast<uint64_t>(INT32_MAX);
+            }
+            uint8_t didx = 0u;
+            if (!add_div(TinyMakeMagicSigned64(d), didx)) return false;
+            ti.op = TINY_DEC64_DIV_K;
+            ti.aux = static_cast<uint8_t>(ins.imm_i64);
+            ti.s1 = didx;
+            ti.imm = ma;
+            ti.use_mask = 1u;
+            break;
+        }
+        case TENZZA_EOP_DIVIDE: {
+            if (s0 >= 8u || s1 >= 8u || dt != TENZZA_DTYPE_F64 || s0_dt != TENZZA_DTYPE_F64 ||
+                s1_dt != TENZZA_DTYPE_F64) {
+                return false;
+            }
+            if (r_const[s1] && r_cvalid[s1] && r_sf64[s0] != 0u) {
+                const double b = tenzza::runtime::semantics::BitsToDouble(r_cval[s1]);
+                if (TinyIsExactF64DivConst(b)) {
+                    if (r_const[s0] && r_cvalid[s0]) {
+                        const double q = tenzza::runtime::semantics::CanonicalizeF64(
+                            tenzza::runtime::semantics::BitsToDouble(r_cval[s0]) / b);
+                        dst_const = true;
+                        dst_cvalid = true;
+                        dst_cval = tenzza::runtime::semantics::DoubleToBits(q);
+                        ti.op = TINY_CONST;
+                        ti.imm = dst_cval;
+                        ti.aux = 1u;
+                        ti.use_mask = 0u;
+                        break;
+                    }
+                    TinyMagicDiv64 fd{};
+                    fd.d = r_cval[s1];
+                    uint8_t didx = 0u;
+                    if (add_div(fd, didx)) {
+                        ti.op = TINY_F64_DIV_K;
+                        ti.aux = didx;
+                        ti.imm = tenzza::runtime::semantics::DoubleToBits(1.0 / b);
+                        ti.use_mask = 3u;
+                        break;
+                    }
+                }
+            }
+            ti.op = TINY_F64_ARITH;
+            ti.aux = 3u;
+            ti.use_mask = 3u;
+            break;
+        }
+        case TENZZA_EOP_INT_DIV:
+        case TENZZA_EOP_MOD: {
+            if (s0 >= 8u || s1 >= 8u || !r_const[s1] || !r_cvalid[s1]) return false;
+            const bool ok_u =
+                (dt == TENZZA_DTYPE_U8 || dt == TENZZA_DTYPE_U16 || dt == TENZZA_DTYPE_U32);
             if (!tenzza::expr::IsSignedIntDType(dt) && !ok_u) return false;
             const int64_t d = static_cast<int64_t>(r_cval[s1]);
+            if (d == 0LL || d == INT64_MIN) return false;
+            if (ok_u && d < 0LL) return false;
             uint8_t didx = 0u;
-            if (d <= 0LL || !add_div(TinyMakeMagicSigned64(d), didx)) return false;
+            if (!add_div(TinyMakeMagicSigned64(d), didx)) return false;
             ti.op = (ins.opcode == TENZZA_EOP_INT_DIV) ? TINY_SDIV_K : TINY_SMOD_K;
-            ti.aux = didx; ti.use_mask = 3u; break;
+            ti.aux = didx;
+            ti.imm = tenzza::expr::IsSignedIntDType(dt)
+                         ? static_cast<uint64_t>(tenzza::expr::SignedMinFor(dt))
+                         : 0ULL;
+            ti.use_mask = 3u;
+            break;
         }
-        case TENZZA_EOP_EQUAL: case TENZZA_EOP_NOT_EQUAL: case TENZZA_EOP_LESS_THAN:
-        case TENZZA_EOP_LESS_THAN_OR_EQUAL: case TENZZA_EOP_GREATER_THAN: case TENZZA_EOP_GREATER_THAN_OR_EQUAL:
+        case TENZZA_EOP_EQUAL:
+        case TENZZA_EOP_NOT_EQUAL:
+        case TENZZA_EOP_LESS_THAN:
+        case TENZZA_EOP_LESS_THAN_OR_EQUAL:
+        case TENZZA_EOP_GREATER_THAN:
+        case TENZZA_EOP_GREATER_THAN_OR_EQUAL:
             if (s0 >= 8u || s1 >= 8u) return false;
-            ti.op = tenzza::expr::IsSignedIntDType(s0_dt) ? static_cast<uint8_t>(TINY_CMP_S)
-                    : ((tenzza::expr::IsUnsignedIntDType(s0_dt) || s0_dt == TENZZA_DTYPE_BOOL) ? static_cast<uint8_t>(TINY_CMP_U)
-                       : ((s0_dt == TENZZA_DTYPE_F64) ? static_cast<uint8_t>(TINY_CMP_F64) : static_cast<uint8_t>(0xFFu)));
+            ti.op = tenzza::expr::IsSignedIntDType(s0_dt)
+                        ? static_cast<uint8_t>(TINY_CMP_S)
+                        : ((tenzza::expr::IsUnsignedIntDType(s0_dt) || s0_dt == TENZZA_DTYPE_BOOL)
+                               ? static_cast<uint8_t>(TINY_CMP_U)
+                               : ((s0_dt == TENZZA_DTYPE_F32)
+                                      ? static_cast<uint8_t>(TINY_CMP_F32)
+                                      : ((s0_dt == TENZZA_DTYPE_F64)
+                                             ? static_cast<uint8_t>(TINY_CMP_F64)
+                                             : static_cast<uint8_t>(0xFFu))));
             if (ti.op == 0xFFu) return false;
-            ti.aux = static_cast<uint8_t>(ins.opcode - TENZZA_EOP_EQUAL); ti.use_mask = 3u; break;
-        case TENZZA_EOP_AND: case TENZZA_EOP_OR:
+            ti.aux = static_cast<uint8_t>(ins.opcode - TENZZA_EOP_EQUAL);
+            ti.use_mask = 3u;
+            break;
+        case TENZZA_EOP_IS_DISTINCT_FROM:
+        case TENZZA_EOP_IS_NOT_DISTINCT_FROM: {
+            if (s0 >= 8u || s1 >= 8u || s0_dt > TENZZA_DTYPE_BOOL) return false;
+            const uint8_t cls = (s0_dt == TENZZA_DTYPE_F64)
+                                    ? 2u
+                                    : ((s0_dt == TENZZA_DTYPE_F32) ? 1u : 0u);
+            const uint8_t neg = (ins.opcode == TENZZA_EOP_IS_NOT_DISTINCT_FROM) ? 1u : 0u;
+            ti.op = TINY_IS_DISTINCT;
+            ti.aux = static_cast<uint8_t>((cls << 1u) | neg);
+            ti.use_mask = 3u;
+            break;
+        }
+        case TENZZA_EOP_AND:
+        case TENZZA_EOP_OR:
             if (s0 >= 8u || s1 >= 8u) return false;
-            ti.op = (ins.opcode == TENZZA_EOP_AND) ? TINY_AND : TINY_OR; ti.use_mask = 3u; break;
+            ti.op = (ins.opcode == TENZZA_EOP_AND) ? TINY_AND : TINY_OR;
+            ti.use_mask = 3u;
+            break;
         case TENZZA_EOP_NOT:
             if (s0 >= 8u) return false;
-            ti.op = TINY_NOT; ti.use_mask = 1u; break;
-        case TENZZA_EOP_IS_NULL: case TENZZA_EOP_IS_NOT_NULL: case TENZZA_EOP_IS_TRUE:
-        case TENZZA_EOP_IS_FALSE: case TENZZA_EOP_IS_NOT_TRUE: case TENZZA_EOP_IS_NOT_FALSE:
+            ti.op = TINY_NOT;
+            ti.use_mask = 1u;
+            break;
+        case TENZZA_EOP_IS_NULL:
+        case TENZZA_EOP_IS_NOT_NULL:
+        case TENZZA_EOP_IS_TRUE:
+        case TENZZA_EOP_IS_FALSE:
+        case TENZZA_EOP_IS_NOT_TRUE:
+        case TENZZA_EOP_IS_NOT_FALSE:
             if (s0 >= 8u) return false;
-            ti.op = TINY_NULL_TEST; ti.use_mask = 1u;
-            ti.aux = (ins.opcode == TENZZA_EOP_IS_NULL) ? 0u : ((ins.opcode == TENZZA_EOP_IS_NOT_NULL) ? 1u
-                     : static_cast<uint8_t>(2u + (ins.opcode - TENZZA_EOP_IS_TRUE)));
+            ti.op = TINY_NULL_TEST;
+            ti.use_mask = 1u;
+            ti.aux = (ins.opcode == TENZZA_EOP_IS_NULL)
+                         ? 0u
+                         : ((ins.opcode == TENZZA_EOP_IS_NOT_NULL)
+                                ? 1u
+                                : static_cast<uint8_t>(2u + (ins.opcode - TENZZA_EOP_IS_TRUE)));
             break;
         case TENZZA_EOP_CASE_WHEN:
             if (s0 >= 8u || s1 >= 8u || s2 >= 8u) return false;
-            ti.op = TINY_CASE; ti.use_mask = 0x80u;
+            ti.op = TINY_CASE;
+            ti.use_mask = 0x80u;
             if (r_sf64[s1] != 0u && r_sf64[s2] != 0u) dst_sf64 = std::max(r_sf64[s1], r_sf64[s2]);
             break;
         case TENZZA_EOP_COALESCE:
             if (s0 >= 8u || s1 >= 8u) return false;
-            ti.op = TINY_COALESCE; ti.use_mask = 0x80u;
+            ti.op = TINY_COALESCE;
+            ti.use_mask = 0x80u;
             if (r_sf64[s0] != 0u && r_sf64[s1] != 0u) dst_sf64 = std::max(r_sf64[s0], r_sf64[s1]);
             break;
-        case TENZZA_EOP_NEG: case TENZZA_EOP_ABS:
+        case TENZZA_EOP_NULLIF:
+            if (s0 >= 8u || s1 >= 8u) return false;
+            ti.op = TINY_NULLIF;
+            ti.aux = (dt == TENZZA_DTYPE_F64) ? 2u : ((dt == TENZZA_DTYPE_F32) ? 1u : 0u);
+            ti.use_mask = 3u;
+            dst_sf64 = r_sf64[s0];
+            break;
+        case TENZZA_EOP_GREATEST:
+        case TENZZA_EOP_LEAST: {
+            if (s0 >= 8u || s1 >= 8u) return false;
+            const uint8_t cls = tenzza::expr::IsSignedIntDType(dt)
+                                    ? 0u
+                                    : ((tenzza::expr::IsUnsignedIntDType(dt) ||
+                                        dt == TENZZA_DTYPE_BOOL)
+                                           ? 1u
+                                           : ((dt == TENZZA_DTYPE_F64) ? 2u : 3u));
+            const uint8_t is_l = (ins.opcode == TENZZA_EOP_LEAST) ? 1u : 0u;
+            ti.op = TINY_MINMAX;
+            ti.aux = static_cast<uint8_t>((cls << 1u) | is_l);
+            ti.use_mask = 3u;
+            if (r_sf64[s0] != 0u && r_sf64[s1] != 0u) dst_sf64 = std::max(r_sf64[s0], r_sf64[s1]);
+            break;
+        }
+        case TENZZA_EOP_BIT_AND:
+        case TENZZA_EOP_BIT_OR:
+        case TENZZA_EOP_BIT_XOR:
+        case TENZZA_EOP_BIT_SHL:
+        case TENZZA_EOP_BIT_SHR:
+            if (s0 >= 8u || s1 >= 8u || !tenzza::expr::IsIntegerDType(dt)) return false;
+            ti.op = TINY_BITWISE;
+            ti.aux = ins.opcode;
+            ti.s2 = dt;
+            ti.use_mask = 3u;
+            break;
+        case TENZZA_EOP_BIT_NOT:
+            if (s0 >= 8u || !tenzza::expr::IsIntegerDType(dt)) return false;
+            ti.op = TINY_BITWISE;
+            ti.aux = TENZZA_EOP_BIT_NOT;
+            ti.s2 = dt;
+            ti.use_mask = 1u;
+            break;
+        case TENZZA_EOP_FLOOR:
+        case TENZZA_EOP_CEIL:
+        case TENZZA_EOP_TRUNC:
+            if (s0 >= 8u || dt != TENZZA_DTYPE_F64) return false;
+            ti.op = TINY_F64_ROUND;
+            ti.aux = (ins.opcode == TENZZA_EOP_FLOOR)
+                         ? 0u
+                         : ((ins.opcode == TENZZA_EOP_CEIL) ? 1u : 2u);
+            ti.use_mask = 1u;
+            dst_sf64 = r_sf64[s0];
+            break;
+        case TENZZA_EOP_ROUND:
+            if (s0 >= 8u || dt != TENZZA_DTYPE_F64 ||
+                ins.src1_reg != tenzza::expr::kExprUnusedReg || ins.imm_i64 != 0LL) {
+                return false;
+            }
+            ti.op = TINY_F64_ROUND;
+            ti.aux = 3u;
+            ti.use_mask = 1u;
+            dst_sf64 = r_sf64[s0];
+            break;
+        case TENZZA_EOP_SIGN:
             if (s0 >= 8u) return false;
-            ti.op = TINY_UNARY_S; ti.use_mask = 1u;
+            ti.op = TINY_UNARY_S;
+            ti.use_mask = 1u;
+            if (tenzza::expr::IsSignedIntDType(s0_dt)) ti.aux = 4u;
+            else if (s0_dt == TENZZA_DTYPE_F64) ti.aux = 5u;
+            else return false;
+            break;
+        case TENZZA_EOP_EPOCH_MS:
+            if (s0 >= 8u || dt != TENZZA_DTYPE_I64 ||
+                (s0_dt != TENZZA_DTYPE_I32 && s0_dt != TENZZA_DTYPE_I64)) {
+                return false;
+            }
+            ti.op = TINY_EPOCH_MS;
+            ti.s1 = s0_dt;
+            ti.use_mask = 1u;
+            break;
+        case TENZZA_EOP_NEG:
+        case TENZZA_EOP_ABS:
+            if (s0 >= 8u) return false;
+            ti.op = TINY_UNARY_S;
+            ti.use_mask = 1u;
             if (tenzza::expr::IsSignedIntDType(dt)) {
                 ti.aux = (ins.opcode == TENZZA_EOP_NEG) ? 0u : 1u;
                 ti.imm = static_cast<uint64_t>(tenzza::expr::SignedMinFor(dt));
-            } else if (dt == TENZZA_DTYPE_F64) { ti.aux = (ins.opcode == TENZZA_EOP_NEG) ? 2u : 3u; dst_sf64 = r_sf64[s0]; }
-            else return false;
+            } else if (dt == TENZZA_DTYPE_F64) {
+                ti.aux = (ins.opcode == TENZZA_EOP_NEG) ? 2u : 3u;
+                dst_sf64 = r_sf64[s0];
+            } else {
+                return false;
+            }
             break;
-        case TENZZA_EOP_CAST: case TENZZA_EOP_TRY_CAST: {
+        case TENZZA_EOP_CAST:
+        case TENZZA_EOP_TRY_CAST: {
             if (s0 >= 8u) return false;
             const bool is_try = (ins.opcode == TENZZA_EOP_TRY_CAST);
+            if (is_try && ins.aux_u8 != 0u) return false;
             ti.use_mask = 1u;
             if ((ins.flags & tenzza::expr::cast::kLogicalCast) != 0u) {
                 const auto sp = tenzza::expr::cast::Decode(ins.imm_u64);
-                if (sp.src >= tenzza::expr::cast::DATE || sp.dst >= tenzza::expr::cast::DATE) return false;
-                if (sp.src == tenzza::expr::cast::DECIMAL && dt == TENZZA_DTYPE_F64 && sp.src_scale <= 18u) {
-                    const int64_t div_i = static_cast<int64_t>(tenzza::runtime::semantics::Pow10U64(sp.src_scale));
+                if (sp.src >= tenzza::expr::cast::DATE || sp.dst >= tenzza::expr::cast::DATE) {
+                    return false;
+                }
+                if (sp.src == tenzza::expr::cast::DECIMAL && dt == TENZZA_DTYPE_F64 &&
+                    sp.src_scale <= 18u) {
+                    const int64_t div_i =
+                        static_cast<int64_t>(tenzza::runtime::semantics::Pow10U64(sp.src_scale));
                     dst_sf64 = 1u;
                     if (r_const[s0] && r_cvalid[s0]) {
                         const int64_t v = static_cast<int64_t>(r_cval[s0]);
-                        const double dv = (sp.src_scale == 0u) ? static_cast<double>(v)
-                                          : (static_cast<double>(v / div_i) + static_cast<double>(v % div_i) / static_cast<double>(div_i));
-                        dst_const = true; dst_cvalid = true; dst_cval = tenzza::runtime::semantics::DoubleToBits(dv);
-                        ti.op = TINY_CONST; ti.imm = dst_cval; ti.aux = 1u; ti.use_mask = 0u;
+                        const double dv =
+                            (sp.src_scale == 0u)
+                                ? static_cast<double>(v)
+                                : (static_cast<double>(v / div_i) +
+                                   static_cast<double>(v % div_i) / static_cast<double>(div_i));
+                        dst_const = true;
+                        dst_cvalid = true;
+                        dst_cval = tenzza::runtime::semantics::DoubleToBits(dv);
+                        ti.op = TINY_CONST;
+                        ti.imm = dst_cval;
+                        ti.aux = 1u;
+                        ti.use_mask = 0u;
                     } else {
                         uint8_t didx = 0u;
-                        if (sp.src_scale > 0u && !add_div(TinyMakeMagicSigned64(div_i), didx)) return false;
-                        ti.op = TINY_CAST_DEC_F64; ti.s1 = sp.src_scale > 0u ? 1u : 0u; ti.aux = didx;
-                        ti.imm = tenzza::runtime::semantics::DoubleToBits(1.0 / static_cast<double>(div_i));
+                        if (sp.src_scale > 0u && !add_div(TinyMakeMagicSigned64(div_i), didx)) {
+                            return false;
+                        }
+                        ti.op = TINY_CAST_DEC_F64;
+                        ti.s1 = sp.src_scale > 0u ? 1u : 0u;
+                        ti.aux = didx;
+                        ti.imm = tenzza::runtime::semantics::DoubleToBits(
+                            1.0 / static_cast<double>(div_i));
                     }
-                } else if (sp.dst == tenzza::expr::cast::DECIMAL && !tenzza::expr::IsFloatDType(s0_dt) &&
-                           s0_dt != TENZZA_DTYPE_BOOL && sp.src_scale <= sp.dst_scale &&
-                           sp.dst_width >= 1u && sp.dst_width <= 18u) {
+                } else if (sp.dst == tenzza::expr::cast::DECIMAL &&
+                           !tenzza::expr::IsFloatDType(s0_dt) && s0_dt != TENZZA_DTYPE_BOOL &&
+                           sp.src_scale <= sp.dst_scale && sp.dst_width >= 1u &&
+                           sp.dst_width <= 18u) {
                     const uint32_t diff = static_cast<uint32_t>(sp.dst_scale - sp.src_scale);
-                    const uint64_t scale_m = (diff > 18u) ? 0ULL : tenzza::runtime::semantics::Pow10U64(diff);
-                    const int64_t lim_i = static_cast<int64_t>(tenzza::runtime::semantics::Pow10U64(sp.dst_width));
+                    const uint64_t scale_m =
+                        (diff > 18u) ? 0ULL : tenzza::runtime::semantics::Pow10U64(diff);
+                    const int64_t lim_i =
+                        static_cast<int64_t>(tenzza::runtime::semantics::Pow10U64(sp.dst_width));
                     bool folded = false;
                     if (r_const[s0] && r_cvalid[s0]) {
                         const bool is_u = tenzza::expr::IsUnsignedIntDType(s0_dt);
                         bool ok = (!is_u || r_cval[s0] <= static_cast<uint64_t>(INT64_MAX));
                         int64_t sc = static_cast<int64_t>(r_cval[s0]);
                         if (ok && scale_m != 1ULL) {
-                            if (scale_m == 0ULL) { ok = (sc == 0LL); sc = 0LL; }
-                            else ok = tenzza::runtime::semantics::CheckedMulI64(sc, static_cast<int64_t>(scale_m), sc);
+                            if (scale_m == 0ULL) {
+                                ok = (sc == 0LL);
+                                sc = 0LL;
+                            } else {
+                                ok = tenzza::runtime::semantics::CheckedMulI64(
+                                    sc, static_cast<int64_t>(scale_m), sc);
+                            }
                         }
                         if (ok && sc > -lim_i && sc < lim_i) {
-                            dst_const = true; dst_cvalid = true; dst_cval = static_cast<uint64_t>(sc);
-                            ti.op = TINY_CONST; ti.imm = dst_cval; ti.aux = 1u; ti.use_mask = 0u; folded = true;
+                            dst_const = true;
+                            dst_cvalid = true;
+                            dst_cval = static_cast<uint64_t>(sc);
+                            ti.op = TINY_CONST;
+                            ti.imm = dst_cval;
+                            ti.aux = 1u;
+                            ti.use_mask = 0u;
+                            folded = true;
                         }
                     }
                     if (!folded) {
-                        TinyMagicDiv64 lim{}; lim.d = static_cast<uint64_t>(lim_i);
+                        TinyMagicDiv64 lim{};
+                        lim.d = static_cast<uint64_t>(lim_i);
                         uint8_t didx = 0u;
                         if (!add_div(lim, didx)) return false;
-                        ti.op = TINY_CAST_INT_DEC; ti.s1 = tenzza::expr::IsUnsignedIntDType(s0_dt) ? 1u : 0u;
-                        ti.s2 = is_try ? 1u : 0u; ti.aux = didx; ti.imm = scale_m;
+                        ti.op = TINY_CAST_INT_DEC;
+                        ti.s1 = tenzza::expr::IsUnsignedIntDType(s0_dt) ? 1u : 0u;
+                        ti.s2 = is_try ? 1u : 0u;
+                        ti.aux = didx;
+                        ti.imm = scale_m;
                     }
-                } else if (sp.src == tenzza::expr::cast::DECIMAL && sp.dst == tenzza::expr::cast::NUMBER &&
-                           dt == TENZZA_DTYPE_I64 && sp.src_scale == 0u) {
-                    ti.op = TINY_MOV; dst_const = r_const[s0]; dst_cval = r_cval[s0]; dst_cvalid = r_cvalid[s0];
-                } else return false;
+                } else if (sp.src == tenzza::expr::cast::DECIMAL &&
+                           sp.dst == tenzza::expr::cast::NUMBER && dt == TENZZA_DTYPE_I64 &&
+                           sp.src_scale == 0u) {
+                    ti.op = TINY_MOV;
+                    dst_const = r_const[s0];
+                    dst_cval = r_cval[s0];
+                    dst_cvalid = r_cvalid[s0];
+                } else {
+                    return false;
+                }
             } else {
-                if (is_try) return false;
                 if (TinyIsLosslessIntWiden(s0_dt, dt)) {
-                    ti.op = TINY_MOV; dst_const = r_const[s0]; dst_cval = r_cval[s0]; dst_cvalid = r_cvalid[s0];
-                } else if (dt == TENZZA_DTYPE_F64 && s0_dt <= TENZZA_DTYPE_BOOL) {
+                    ti.op = TINY_MOV;
+                    dst_const = r_const[s0];
+                    dst_cval = r_cval[s0];
+                    dst_cvalid = r_cvalid[s0];
+                } else if (!is_try && dt == TENZZA_DTYPE_F64 && s0_dt <= TENZZA_DTYPE_BOOL) {
                     dst_sf64 = (s0_dt != TENZZA_DTYPE_F64) ? 1u : r_sf64[s0];
                     ti.op = TINY_CAST_TO_F64;
-                    ti.aux = tenzza::expr::IsSignedIntDType(s0_dt) ? 0u
-                             : ((s0_dt == TENZZA_DTYPE_F32) ? 2u : ((s0_dt == TENZZA_DTYPE_F64) ? 3u : 1u));
+                    ti.aux = tenzza::expr::IsSignedIntDType(s0_dt)
+                                 ? 0u
+                                 : ((s0_dt == TENZZA_DTYPE_F32)
+                                        ? 2u
+                                        : ((s0_dt == TENZZA_DTYPE_F64) ? 3u : 1u));
                     if (r_const[s0] && r_cvalid[s0]) {
                         const uint64_t raw = r_cval[s0];
-                        const double dv = (ti.aux == 0u) ? static_cast<double>(static_cast<int64_t>(raw))
-                                          : ((ti.aux == 2u) ? static_cast<double>(tenzza::runtime::semantics::BitsToFloat(static_cast<uint32_t>(raw)))
-                                             : ((ti.aux == 3u) ? tenzza::runtime::semantics::BitsToDouble(raw) : static_cast<double>(raw)));
-                        dst_const = true; dst_cvalid = true; dst_cval = tenzza::runtime::semantics::DoubleToBits(dv);
-                        ti.op = TINY_CONST; ti.imm = dst_cval; ti.aux = 1u; ti.use_mask = 0u;
+                        const double dv =
+                            (ti.aux == 0u)
+                                ? static_cast<double>(static_cast<int64_t>(raw))
+                                : ((ti.aux == 2u)
+                                       ? static_cast<double>(
+                                             tenzza::runtime::semantics::BitsToFloat(
+                                                 static_cast<uint32_t>(raw)))
+                                       : ((ti.aux == 3u)
+                                              ? tenzza::runtime::semantics::BitsToDouble(raw)
+                                              : static_cast<double>(raw)));
+                        dst_const = true;
+                        dst_cvalid = true;
+                        dst_cval = tenzza::runtime::semantics::DoubleToBits(dv);
+                        ti.op = TINY_CONST;
+                        ti.imm = dst_cval;
+                        ti.aux = 1u;
+                        ti.use_mask = 0u;
                     }
-                } else if (tenzza::expr::IsIntegerDType(s0_dt) && tenzza::expr::IsIntegerDType(dt)) {
-                    ti.op = TINY_CAST_INT_CHK; ti.s1 = tenzza::expr::IsSignedIntDType(s0_dt) ? 1u : 0u; ti.aux = dt;
-                } else return false;
+                } else if (tenzza::expr::IsIntegerDType(s0_dt) &&
+                           tenzza::expr::IsIntegerDType(dt)) {
+                    ti.op = TINY_CAST_INT_CHK;
+                    ti.s1 = tenzza::expr::IsSignedIntDType(s0_dt) ? 1u : 0u;
+                    ti.s2 = is_try ? 1u : 0u;
+                    ti.aux = dt;
+                } else if (s0_dt == TENZZA_DTYPE_F64 && tenzza::expr::IsSignedIntDType(dt)) {
+                    ti.op = TINY_CAST_INT_CHK;
+                    ti.s1 = 0u;
+                    ti.s2 = is_try ? 1u : 0u;
+                    ti.aux = static_cast<uint8_t>(16u + dt);
+                } else {
+                    return false;
+                }
             }
             break;
         }
-        default: return false;
+        default:
+            if (tenzza::expr::IsTemporalOpcode(ins.opcode)) {
+                if (s0 >= 8u) return false;
+                ti.op = TINY_TEMPORAL;
+                ti.aux = ins.opcode;
+                ti.s1 = s0_dt;
+                ti.s2 = dt;
+                ti.use_mask = 1u;
+                break;
+            }
+            return false;
         }
-        out.instrs[pc] = ti; r_const[dst] = dst_const; r_cval[dst] = dst_cval; r_cvalid[dst] = dst_cvalid; r_sf64[dst] = dst_sf64;
+        out.instrs[pc] = ti;
+        r_const[dst] = dst_const;
+        r_cval[dst] = dst_cval;
+        r_cvalid[dst] = dst_cvalid;
+        r_sf64[dst] = dst_sf64;
+        r_col[dst] = dst_col;
     }
-    out.num_instrs = p.num_instructions; out.output_reg = p.output_reg;
-    out.output_dtype = p.output_dtype; out.active = 1u;
+    out.num_instrs = p.num_instructions;
+    out.output_reg = p.output_reg;
+    out.output_dtype = p.output_dtype;
+    out.active = 1u;
     return true;
+}
+
+bool TryCompileTinyAluProg(const TinyAluSourceProg &src, TinyAluProg &out) {
+    out = TinyAluProg{};
+    if (!src.prog || !src.meta) return false;
+    const TenzzaExprProgramDesc &p = *src.prog;
+    if (p.num_instructions == 0u || p.num_instructions > kTinyMaxInstrs || p.max_live_regs > 8u ||
+        p.output_reg >= 8u || p.output_dtype > TENZZA_DTYPE_BOOL ||
+        src.num_inputs > kTinyMaxInputs) {
+        return false;
+    }
+    for (uint32_t c = 0u; c < kTinyMaxInputs; ++c) out.col_comp_idx[c] = 0xFFu;
+    for (uint32_t c = 0u; c < src.num_inputs; ++c) {
+        const auto &in = src.inputs[c];
+        const void *vp = (in.has_nulls == 0u)
+                             ? nullptr
+                             : (in.valid_is_u8 != 0u ? static_cast<const void *>(in.valid_u8)
+                                                     : static_cast<const void *>(in.valid_bits));
+        const uint8_t tag =
+            TinyResolveColTag(in.dtype, in.fixed_width, in.has_nulls, in.valid_is_u8, vp);
+        if (tag == 0xFFu) return false;
+        out.cols[c] = TinyColPtr{in.data, vp};
+        out.col_tag[c] = tag;
+    }
+    return LowerTinyAluInstructions(p, *src.meta, src.num_inputs, out);
+}
+
+bool TryCompileTinyAluProgFromViews(const TenzzaExprProgramDesc *src_prog,
+                                    const TenzzaColumnView *cols, uint32_t num_cols, uint64_t rows,
+                                    int32_t device_id, std::vector<std::shared_ptr<void>> &pins,
+                                    TinyCompColTable &comp_tbl, TinyAluProg &out) {
+    out = TinyAluProg{};
+    if (!src_prog || src_prog->num_instructions == 0u ||
+        src_prog->num_instructions > kTinyMaxInstrs || src_prog->max_live_regs > 8u ||
+        src_prog->output_reg >= 8u || src_prog->output_dtype > TENZZA_DTYPE_BOOL) {
+        return false;
+    }
+    if (num_cols > 0u && !cols) return false;
+
+    // Densely remap referenced TENZZA_EOP_COLUMN indices into 0..num_used-1 (<= kTinyMaxInputs).
+    TenzzaExprProgramDesc remapped = *src_prog;
+    uint32_t used_orig[kTinyMaxInputs]{};
+    TenzzaColumnView used_views[kTinyMaxInputs]{};
+    uint32_t num_used = 0u;
+    const uint32_t max_col =
+        (src_prog->num_inputs > 0u) ? static_cast<uint32_t>(src_prog->num_inputs) : num_cols;
+    for (uint16_t pc = 0u; pc < remapped.num_instructions; ++pc) {
+        TenzzaExprInstr &ins = remapped.instructions[pc];
+        if (ins.opcode != TENZZA_EOP_COLUMN) continue;
+        const uint32_t orig_c = ins.src0_reg;
+        if (orig_c >= max_col || orig_c >= num_cols) return false;
+        uint32_t dense = num_used;
+        for (uint32_t s = 0u; s < num_used; ++s) {
+            if (used_orig[s] == orig_c) {
+                dense = s;
+                break;
+            }
+        }
+        if (dense == num_used) {
+            if (num_used >= kTinyMaxInputs) return false;
+            used_orig[num_used] = orig_c;
+            used_views[num_used] = cols[orig_c];
+            ++num_used;
+        }
+        ins.src0_reg = static_cast<uint8_t>(dense);
+    }
+    remapped.num_inputs = static_cast<uint8_t>(num_used);
+
+    tenzza::expr::ExprProgramMeta meta{};
+    if (!tenzza::expr::inlined::CanInlineEvalFixedProgram(
+            &remapped, (num_used > 0u) ? used_views : nullptr, num_used, rows, meta)) {
+        return false;
+    }
+
+    for (uint32_t c = 0u; c < kTinyMaxInputs; ++c) out.col_comp_idx[c] = 0xFFu;
+    for (uint32_t c = 0u; c < num_used; ++c) {
+        bool hn = false;
+        if (!ResolveViewForTiny(used_views[c], rows, device_id, pins, comp_tbl, out.cols[c],
+                                out.col_tag[c], out.col_comp_idx[c], hn)) {
+            return false;
+        }
+    }
+    return LowerTinyAluInstructions(remapped, meta, num_used, out);
 }
 
 bool TinyPopulateAggMeta(const GaggAggDesc &ad, bool is_inline, TinyAggColMeta &m) {
     m = TinyAggColMeta{};
     if (ad.val_transform != TENZZA_AGG_VAL_IDENTITY || ad.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT ||
-        IsVarOrStdOp(ad.agg_op)) return false;
-    m.agg_op = static_cast<uint8_t>(ad.agg_op); m.is_int_avg = ad.is_int_avg;
-    m.is_inline_expr = is_inline ? 1u : 0u; m.has_filter = ad.has_filter;
-    m.filter_bits = ad.filter_bits; m.col_tag = 0xFFu;
+        IsVarOrStdOp(ad.agg_op)) {
+        return false;
+    }
+    m.agg_op = static_cast<uint8_t>(ad.agg_op);
+    m.is_int_avg = ad.is_int_avg;
+    m.is_inline_expr = is_inline ? 1u : 0u;
+    m.has_filter = ad.has_filter;
+    m.filter_bits = ad.filter_bits;
+    m.col_tag = 0xFFu;
+    m.comp_idx = 0xFFu;
     if (ad.agg_op == TENZZA_AGG_OP_COUNT_STAR) return true;
     m.dtype = static_cast<uint8_t>(ad.val_col.dtype);
     if (is_inline) return m.dtype <= TENZZA_DTYPE_BOOL;
-    if (ad.val_col.is_flex_varchar != 0u || (IsMinMaxOp(ad.agg_op) && IsRowIdMinMaxCol(ad.val_col))) return false;
-    const void *vp = (ad.val_col.has_nulls == 0u) ? nullptr
-                     : (ad.val_col.valid_is_u8 != 0u ? static_cast<const void *>(ad.val_col.valid_u8)
-                                                     : static_cast<const void *>(ad.val_col.valid_bits));
-    m.col_tag = TinyResolveColTag(m.dtype, ad.val_col.fixed_width, ad.val_col.has_nulls, ad.val_col.valid_is_u8, vp);
+    if (ad.val_col.is_flex_varchar != 0u ||
+        (IsMinMaxOp(ad.agg_op) && IsRowIdMinMaxCol(ad.val_col))) {
+        return false;
+    }
+    const void *vp = (ad.val_col.has_nulls == 0u)
+                         ? nullptr
+                         : (ad.val_col.valid_is_u8 != 0u
+                                ? static_cast<const void *>(ad.val_col.valid_u8)
+                                : static_cast<const void *>(ad.val_col.valid_bits));
+    m.col_tag = TinyResolveColTag(m.dtype, ad.val_col.fixed_width, ad.val_col.has_nulls,
+                                  ad.val_col.valid_is_u8, vp);
     if (m.col_tag == 0xFFu) return false;
-    m.data = ad.val_col.data; m.valid = vp;
+    m.data = ad.val_col.data;
+    m.valid = vp;
+    return true;
+}
+
+bool TryBuildTinyAluA0PlanDirect(
+    const TenzzaTableDesc *input_table, const TenzzaAggPlanDesc *plan,
+    const TenzzaExprProgramDesc *fprog, const TenzzaColumnView *fcols, uint32_t fnum_cols,
+    const TenzzaExprProgramDesc *const aprogs[TENZZA_AGG_MAX_AGGS],
+    const TenzzaColumnView *const acols[TENZZA_AGG_MAX_AGGS],
+    const uint32_t anum_cols[TENZZA_AGG_MAX_AGGS], int32_t device_id, GaggResolvedContext &ctx,
+    TinyAluA0Plan &plan_out) {
+    plan_out = TinyAluA0Plan{};
+    if (plan->num_aggs == 0u || plan->num_aggs > kTinyMaxAggs) return false;
+    const uint64_t rows = input_table->row_count;
+    TinyCompColTable comp_tbl{};
+    std::vector<std::shared_ptr<void>> local_pins;
+
+    if (fprog != nullptr) {
+        if (!TryCompileTinyAluProgFromViews(fprog, fcols, fnum_cols, rows, device_id, local_pins,
+                                            comp_tbl, plan_out.filter_prog)) {
+            return false;
+        }
+        plan_out.has_filter = 1u;
+    }
+
+    for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
+        const TenzzaAggSpec &as = plan->aggs[a];
+        if (as.val_transform != TENZZA_AGG_VAL_IDENTITY ||
+            as.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT || IsVarOrStdOp(as.agg_op)) {
+            return false;
+        }
+        GaggAggDesc &ad = ctx.aggs.aggs[a];
+        ad = GaggAggDesc{};
+        ad.agg_op = as.agg_op;
+        ad.distinct_tier_hint = as.distinct_tier_hint;
+        ad.has_filter =
+            (as.has_filter_mask != 0u && as.d_filter_bitmask_or_null != nullptr) ? 1u : 0u;
+        ad.filter_bits = ad.has_filter ? as.d_filter_bitmask_or_null : nullptr;
+
+        TinyAggColMeta &m = plan_out.aggs[a];
+        m = TinyAggColMeta{};
+        m.agg_op = static_cast<uint8_t>(as.agg_op);
+        m.has_filter = ad.has_filter;
+        m.filter_bits = ad.filter_bits;
+        m.col_tag = 0xFFu;
+        m.comp_idx = 0xFFu;
+
+        if (as.agg_op == TENZZA_AGG_OP_COUNT_STAR) continue;
+
+        if (aprogs[a] != nullptr) {
+            if (!TryCompileTinyAluProgFromViews(aprogs[a], acols[a], anum_cols[a], rows, device_id,
+                                                local_pins, comp_tbl, plan_out.agg_progs[a])) {
+                return false;
+            }
+            const int32_t out_dt = static_cast<int32_t>(aprogs[a]->output_dtype);
+            ad.val_col.dtype = out_dt;
+            m.dtype = static_cast<uint8_t>(out_dt);
+            m.is_inline_expr = 1u;
+            plan_out.inline_agg_mask |= (1u << a);
+        } else {
+            if (as.value_col_idx >= input_table->num_cols) return false;
+            const TenzzaColumnView &cv = input_table->cols[as.value_col_idx];
+            if (cv.dtype > TENZZA_DTYPE_BOOL) return false;
+            TinyColPtr ptr{};
+            bool hn = false;
+            if (!ResolveViewForTiny(cv, rows, device_id, local_pins, comp_tbl, ptr, m.col_tag,
+                                    m.comp_idx, hn)) {
+                return false;
+            }
+            ad.val_col.dtype = cv.dtype;
+            m.dtype = static_cast<uint8_t>(cv.dtype);
+            m.data = ptr.data;
+            m.valid = ptr.valid;
+        }
+        if (as.agg_op == TENZZA_AGG_OP_AVG &&
+            (IsIntegerDType(ad.val_col.dtype) || ad.val_col.dtype == TENZZA_DTYPE_BOOL)) {
+            ad.is_int_avg = 1u;
+            m.is_int_avg = 1u;
+        }
+    }
+
+    plan_out.num_aggs = plan->num_aggs;
+    plan_out.num_comp_cols = comp_tbl.num_cols;
+    plan_out.has_compressed = comp_tbl.has_comp ? 1u : 0u;
+    for (uint8_t c = 0u; c < comp_tbl.num_cols; ++c) plan_out.comp_cols[c] = comp_tbl.cols[c];
+    if (plan_out.has_filter == 0u && plan_out.inline_agg_mask == 0u) return false;
+
+    for (auto &p_ref : local_pins) ctx.pinned_store_refs.push_back(std::move(p_ref));
+    ctx.has_inline_filter = (plan_out.has_filter != 0u);
+    ctx.has_inline_agg_expr = (plan_out.inline_agg_mask != 0u);
+    ctx.inline_exprs.inline_agg_mask = plan_out.inline_agg_mask;
+    return true;
+}
+
+bool TryBuildTinyAluA4PlanDirect(
+    const TenzzaTableDesc *input_table, const TenzzaAggPlanDesc *plan,
+    const TenzzaExprProgramDesc *fprog, const TenzzaColumnView *fcols, uint32_t fnum_cols,
+    const TenzzaExprProgramDesc *const kprogs[TENZZA_AGG_MAX_KEYS],
+    const TenzzaColumnView *const kcols[TENZZA_AGG_MAX_KEYS],
+    const uint32_t knum_cols[TENZZA_AGG_MAX_KEYS],
+    const TenzzaExprProgramDesc *const aprogs[TENZZA_AGG_MAX_AGGS],
+    const TenzzaColumnView *const acols[TENZZA_AGG_MAX_AGGS],
+    const uint32_t anum_cols[TENZZA_AGG_MAX_AGGS], int32_t device_id, GaggResolvedContext &ctx,
+    TinyAluA4Plan &h_plan) {
+    h_plan = TinyAluA4Plan{};
+    h_plan.coal_agg_idx = -1;
+    h_plan.key0_comp_idx = 0xFFu;
+    h_plan.key1_comp_idx = 0xFFu;
+    if (plan->num_keys == 0u || plan->num_keys > 2u || plan->num_aggs == 0u ||
+        plan->num_aggs > kTinyMaxAggs) {
+        return false;
+    }
+    const uint64_t rows = input_table->row_count;
+    TinyCompColTable comp_tbl{};
+    std::vector<std::shared_ptr<void>> local_pins;
+
+    if (fprog != nullptr) {
+        if (!TryCompileTinyAluProgFromViews(fprog, fcols, fnum_cols, rows, device_id, local_pins,
+                                            comp_tbl, h_plan.filter_prog)) {
+            return false;
+        }
+        h_plan.has_filter = 1u;
+    }
+
+    bool allow_null_key = false;
+    if (plan->num_keys == 1u) {
+        if (kprogs[0] != nullptr) {
+            if (!TryCompileTinyAluProgFromViews(kprogs[0], kcols[0], knum_cols[0], rows, device_id,
+                                                local_pins, comp_tbl, h_plan.key_prog) ||
+                !IsFixed64EncodableDType(static_cast<int32_t>(h_plan.key_prog.output_dtype))) {
+                return false;
+            }
+            h_plan.has_key_expr = 1u;
+            allow_null_key = true;
+            ctx.keys.cols[0].dtype = static_cast<int32_t>(h_plan.key_prog.output_dtype);
+        } else {
+            if (plan->keys[0].col_idx >= input_table->num_cols) return false;
+            const TenzzaColumnView &cv0 = input_table->cols[plan->keys[0].col_idx];
+            if (!IsFixed64EncodableDType(cv0.dtype)) return false;
+            bool hn0 = false;
+            if (!ResolveViewForTiny(cv0, rows, device_id, local_pins, comp_tbl, h_plan.key0_ptr,
+                                    h_plan.key0_tag, h_plan.key0_comp_idx, hn0)) {
+                return false;
+            }
+            h_plan.key0_dtype = static_cast<uint8_t>(cv0.dtype);
+            allow_null_key = hn0;
+            ctx.keys.cols[0].dtype = cv0.dtype;
+        }
+    } else {
+        if (kprogs[1] != nullptr) return false;
+        if (plan->keys[1].col_idx >= input_table->num_cols) return false;
+        const TenzzaColumnView &cv1 = input_table->cols[plan->keys[1].col_idx];
+        if (!tenzza::expr::IsIntegerDType(static_cast<uint8_t>(cv1.dtype)) &&
+            cv1.dtype != TENZZA_DTYPE_BOOL) {
+            return false;
+        }
+        bool hn1 = false;
+        if (!ResolveViewForTiny(cv1, rows, device_id, local_pins, comp_tbl, h_plan.key1_ptr,
+                                h_plan.key1_tag, h_plan.key1_comp_idx, hn1)) {
+            return false;
+        }
+        (void)hn1;
+        if (kprogs[0] != nullptr) {
+            if (!TryCompileTinyAluProgFromViews(kprogs[0], kcols[0], knum_cols[0], rows, device_id,
+                                                local_pins, comp_tbl, h_plan.key_prog) ||
+                !tenzza::expr::IsIntegerDType(h_plan.key_prog.output_dtype)) {
+                return false;
+            }
+            h_plan.has_key_expr = 1u;
+            h_plan.key0_dtype = h_plan.key_prog.output_dtype;
+            ctx.keys.cols[0].dtype = static_cast<int32_t>(h_plan.key_prog.output_dtype);
+        } else {
+            if (plan->keys[0].col_idx >= input_table->num_cols) return false;
+            const TenzzaColumnView &cv0 = input_table->cols[plan->keys[0].col_idx];
+            if (!tenzza::expr::IsIntegerDType(static_cast<uint8_t>(cv0.dtype)) &&
+                cv0.dtype != TENZZA_DTYPE_BOOL) {
+                return false;
+            }
+            bool hn0 = false;
+            if (!ResolveViewForTiny(cv0, rows, device_id, local_pins, comp_tbl, h_plan.key0_ptr,
+                                    h_plan.key0_tag, h_plan.key0_comp_idx, hn0)) {
+                return false;
+            }
+            (void)hn0;
+            h_plan.key0_dtype = static_cast<uint8_t>(cv0.dtype);
+            ctx.keys.cols[0].dtype = cv0.dtype;
+        }
+        h_plan.key1_dtype = static_cast<uint8_t>(cv1.dtype);
+        h_plan.is_pair32 = 1u;
+        ctx.keys.cols[1].dtype = cv1.dtype;
+    }
+    h_plan.allow_null_key = allow_null_key ? 1u : 0u;
+
+    for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
+        const TenzzaAggSpec &as = plan->aggs[a];
+        if (as.val_transform != TENZZA_AGG_VAL_IDENTITY ||
+            as.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT || IsVarOrStdOp(as.agg_op)) {
+            return false;
+        }
+        GaggAggDesc &ad = ctx.aggs.aggs[a];
+        ad = GaggAggDesc{};
+        ad.agg_op = as.agg_op;
+        ad.distinct_tier_hint = as.distinct_tier_hint;
+        ad.has_filter =
+            (as.has_filter_mask != 0u && as.d_filter_bitmask_or_null != nullptr) ? 1u : 0u;
+        ad.filter_bits = ad.has_filter ? as.d_filter_bitmask_or_null : nullptr;
+
+        TinyAggColMeta &m = h_plan.aggs[a];
+        m = TinyAggColMeta{};
+        m.agg_op = static_cast<uint8_t>(as.agg_op);
+        m.has_filter = ad.has_filter;
+        m.filter_bits = ad.filter_bits;
+        m.col_tag = 0xFFu;
+        m.comp_idx = 0xFFu;
+
+        if (as.agg_op == TENZZA_AGG_OP_COUNT_STAR) {
+            if (ad.has_filter == 0u) h_plan.cstar_mask |= static_cast<uint8_t>(1u << a);
+            continue;
+        }
+        if (aprogs[a] != nullptr) {
+            if (!TryCompileTinyAluProgFromViews(aprogs[a], acols[a], anum_cols[a], rows, device_id,
+                                                local_pins, comp_tbl, h_plan.agg_progs[a])) {
+                return false;
+            }
+            const int32_t out_dt = static_cast<int32_t>(aprogs[a]->output_dtype);
+            ad.val_col.dtype = out_dt;
+            m.dtype = static_cast<uint8_t>(out_dt);
+            m.is_inline_expr = 1u;
+            h_plan.inline_agg_mask |= (1u << a);
+        } else {
+            if (as.value_col_idx >= input_table->num_cols) return false;
+            const TenzzaColumnView &cv = input_table->cols[as.value_col_idx];
+            if (cv.dtype > TENZZA_DTYPE_BOOL) return false;
+            TinyColPtr ptr{};
+            bool hn = false;
+            if (!ResolveViewForTiny(cv, rows, device_id, local_pins, comp_tbl, ptr, m.col_tag,
+                                    m.comp_idx, hn)) {
+                return false;
+            }
+            ad.val_col.dtype = cv.dtype;
+            m.dtype = static_cast<uint8_t>(cv.dtype);
+            m.data = ptr.data;
+            m.valid = ptr.valid;
+        }
+        if (as.agg_op == TENZZA_AGG_OP_AVG &&
+            (IsIntegerDType(ad.val_col.dtype) || ad.val_col.dtype == TENZZA_DTYPE_BOOL)) {
+            ad.is_int_avg = 1u;
+            m.is_int_avg = 1u;
+        }
+        if (ad.has_filter == 0u && h_plan.coal_agg_idx < 0 &&
+            (as.agg_op == TENZZA_AGG_OP_COUNT || as.agg_op == TENZZA_AGG_OP_SUM_I128 ||
+             as.agg_op == TENZZA_AGG_OP_SUM_F64 || as.agg_op == TENZZA_AGG_OP_AVG)) {
+            h_plan.coal_agg_idx = static_cast<int8_t>(a);
+        }
+    }
+
+    h_plan.num_aggs = plan->num_aggs;
+    h_plan.num_comp_cols = comp_tbl.num_cols;
+    h_plan.has_compressed = comp_tbl.has_comp ? 1u : 0u;
+    for (uint8_t c = 0u; c < comp_tbl.num_cols; ++c) h_plan.comp_cols[c] = comp_tbl.cols[c];
+    if (h_plan.has_filter == 0u && h_plan.has_key_expr == 0u && h_plan.inline_agg_mask == 0u) {
+        return false;
+    }
+
+    for (auto &p_ref : local_pins) ctx.pinned_store_refs.push_back(std::move(p_ref));
+    ctx.has_inline_filter = (h_plan.has_filter != 0u);
+    ctx.has_inline_key_expr = (h_plan.has_key_expr != 0u);
+    ctx.has_inline_agg_expr = (h_plan.inline_agg_mask != 0u);
+    if (h_plan.has_key_expr != 0u) ctx.inline_exprs.inline_key_mask = 1u;
+    ctx.inline_exprs.inline_agg_mask = h_plan.inline_agg_mask;
     return true;
 }
 
@@ -667,6 +1579,8 @@ bool TryBuildTinyAluA0Plan(const GaggResolvedContext &ctx, const std::vector<Inl
 bool TryBuildTinyAluA4Plan(const GaggResolvedContext &ctx, const std::vector<InlineStageItem> &items,
                            TinyAluA4Plan &h_plan) {
     h_plan = TinyAluA4Plan{};
+    h_plan.key0_comp_idx = 0xFFu;
+    h_plan.key1_comp_idx = 0xFFu;
     if (ctx.has_any_distinct || ctx.has_any_var || ctx.keys.num_keys == 0u ||
         ctx.keys.num_keys > 2u || ctx.aggs.num_aggs == 0u || ctx.aggs.num_aggs > kTinyMaxAggs) return false;
     auto find_src = [&](const tenzza::expr::inlined::ExprInlineProgramRef *ref, TinyAluSourceProg &sp) -> bool {
@@ -811,7 +1725,7 @@ extern "C" int32_t tenzza_agg_eval_fused(
     if (input_table->num_cols > 0u && !input_table->cols) return TENZZA_AGG_ERR_INVALID_ARG;
     if (input_table->row_count >= static_cast<uint64_t>(kEmptyRowId)) return TENZZA_AGG_ERR_OVERFLOW;
     if (plan->variant_hint < TENZZA_AGG_VARIANT_AUTO ||
-        plan->variant_hint > TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT) {
+        plan->variant_hint > TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT) {
         return TENZZA_AGG_ERR_INVALID_ARG;
     }
 
@@ -996,6 +1910,31 @@ extern "C" int32_t tenzza_agg_eval_fused(
             plan->variant_hint != TENZZA_AGG_VARIANT_A0_TREE_RLE) {
             return TENZZA_AGG_ERR_INVALID_ARG;
         }
+        // Fast Zero-Unpack Direct TinyAlu A0 path (handles wide tables & direct FIXED_COMP).
+        if (!any_distinct && !any_varchar_mm_agg && !any_val_transform && !any_var &&
+            plan->num_aggs <= kTinyMaxAggs && (fprog != nullptr || any_agg_expr)) {
+            GaggResolvedContext direct_ctx{};
+            direct_ctx.row_count = rows;
+            direct_ctx.active_row_count = rows;
+            direct_ctx.keys.num_keys = 0u;
+            direct_ctx.aggs.num_aggs = plan->num_aggs;
+            direct_ctx.aggs.global_filter = plan->d_global_filter_bitmask_or_null;
+            direct_ctx.d_external_overflow_flag =
+                fused_expr_or_null ? fused_expr_or_null->d_overflow_flag_or_null : nullptr;
+            direct_ctx.caller_stream =
+                fused_expr_or_null ? static_cast<hipStream_t>(fused_expr_or_null->stream_or_null)
+                                   : nullptr;
+            TinyAluA0Plan direct_tiny{};
+            if (TryBuildTinyAluA0PlanDirect(input_table, plan, fprog, fcols, fnum_cols, aprogs,
+                                            acols, anum_cols, device_id, direct_ctx, direct_tiny)) {
+                const int32_t drc = RunA0UngroupedFused(direct_ctx, result_inout, device_id,
+                                                        tracker, 0u, &direct_tiny);
+                if (drc != TENZZA_AGG_ERR_UNSUPPORTED) {
+                    result_inout->peak_scratch_bytes = tracker.peak_bytes;
+                    return drc;
+                }
+            }
+        }
         const bool can_f1 = !any_distinct && !any_varchar_mm_agg && !any_val_transform &&
                             (fprog == nullptr || fprog_inline) &&
                             (fprog_inline || any_agg_expr);
@@ -1119,6 +2058,38 @@ extern "C" int32_t tenzza_agg_eval_fused(
          plan->variant_hint == TENZZA_AGG_VARIANT_A1_SMEM_DIRECT ||
          plan->variant_hint == TENZZA_AGG_VARIANT_A2_SMEM_SPILL ||
          plan->variant_hint == TENZZA_AGG_VARIANT_A4_GLOBAL_HASH);
+    // Fast Zero-Unpack Direct TinyAlu A4 path (supports FIXED_COMP direct reads, 4-step SMEM
+    // combiner, computed keys like EXTRACT/DATE_TRUNC, and per-agg FILTER bitmasks).
+    const bool can_f2_direct =
+        variant_f2_ok && plan->num_keys >= 1u && plan->num_keys <= 2u &&
+        plan->num_aggs <= kTinyMaxAggs && !any_var && !any_distinct && !any_varchar_mm_agg &&
+        !any_rowid_mm_agg && !any_flex_count_agg && !any_val_transform &&
+        (fprog != nullptr || any_key_expr || any_agg_expr);
+    if (can_f2_direct) {
+        GaggResolvedContext direct_ctx{};
+        direct_ctx.row_count = rows;
+        direct_ctx.active_row_count = rows;
+        direct_ctx.keys.num_keys = plan->num_keys;
+        direct_ctx.aggs.num_aggs = plan->num_aggs;
+        direct_ctx.aggs.global_filter = plan->d_global_filter_bitmask_or_null;
+        direct_ctx.d_external_overflow_flag =
+            fused_expr_or_null ? fused_expr_or_null->d_overflow_flag_or_null : nullptr;
+        direct_ctx.caller_stream =
+            fused_expr_or_null ? static_cast<hipStream_t>(fused_expr_or_null->stream_or_null)
+                               : nullptr;
+        TinyAluA4Plan direct_a4{};
+        if (TryBuildTinyAluA4PlanDirect(input_table, plan, fprog, fcols, fnum_cols, kprogs, kcols,
+                                        knum_cols, aprogs, acols, anum_cols, device_id, direct_ctx,
+                                        direct_a4)) {
+            const int32_t drc = RunA4TinyAluInline64Direct(direct_ctx, plan, direct_a4,
+                                                           result_inout, device_id, tracker);
+            if (drc != TENZZA_AGG_ERR_UNSUPPORTED) {
+                result_inout->peak_scratch_bytes = tracker.peak_bytes;
+                return drc;
+            }
+        }
+    }
+
     const bool can_f2 = variant_f2_ok && all_keys_f2_ok &&
                         plan->num_aggs <= kFusedMultiAggMaxAggrs && !any_var && !any_agg_filter &&
                         !any_varchar_mm_agg && !any_rowid_mm_agg && !any_flex_count_agg &&
@@ -1327,7 +2298,73 @@ extern "C" int32_t tenzza_agg_eval_fused(
         };
 
         bool filter_done = false;
-        if (fprog_inline) {
+        // Fast Zero-Unpack TinyAlu filter-to-bitmask path (reads FIXED_COMP directly).
+        {
+            TinyCompColTable fcomp_tbl{};
+            TinyFilterDevPlan h_fplan{};
+            std::vector<std::shared_ptr<void>> fpins;
+            if (TryCompileTinyAluProgFromViews(fprog, fcols, fnum_cols, rows, device_id, fpins,
+                                               fcomp_tbl, h_fplan.prog)) {
+                h_fplan.num_comp_cols = fcomp_tbl.num_cols;
+                h_fplan.has_compressed = fcomp_tbl.has_comp ? 1u : 0u;
+                for (uint8_t c = 0u; c < fcomp_tbl.num_cols; ++c) {
+                    h_fplan.comp_cols[c] = fcomp_tbl.cols[c];
+                }
+                struct TinyFiltMeta {
+                    uint64_t pass;
+                    uint32_t ovf;
+                    uint32_t fb;
+                };
+                static_assert(sizeof(TinyFiltMeta) == 16u, "TinyFiltMeta layout");
+                const size_t fstage = AlignUp(sizeof(TinyFilterDevPlan)) + 256u;
+                DefaultStreamFence fence;
+                auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+                    tenzza::runtime::arena_pool::ExecLane::FAST, std::max<size_t>(4096u, fstage),
+                    device_id);
+                if (!sc || !sc.Ensure(std::max<size_t>(4096u, fstage), 256u, device_id)) {
+                    return TENZZA_AGG_ERR_DEVICE_ALLOC;
+                }
+                hipStream_t stream = sc.stream();
+                if (!fence.Wait(stream, fb_ctx.caller_stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                BumpAlloc ba(sc.d_base(), sc.d_cap());
+                auto *d_fplan = ba.Alloc<TinyFilterDevPlan>(1u);
+                auto *d_fmeta = ba.Alloc<TinyFiltMeta>(1u);
+                auto *d_cur = ba.Alloc<uint32_t>(1u);
+                if (!d_fplan || !d_fmeta || !d_cur) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+                if (!StageH2DAsync(d_fplan, &h_fplan, sizeof(TinyFilterDevPlan), stream) ||
+                    HipFail(hipMemsetAsync(d_fmeta, 0, sizeof(TinyFiltMeta), stream))) {
+                    return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                }
+                const uint32_t fgrid =
+                    std::min<uint32_t>(1024u, std::max<uint32_t>(1u, GridBlocksFor(rows)));
+                if (h_fplan.has_compressed != 0u) {
+                    EvalTinyAluFilterToBitmaskKernel<true><<<fgrid, kBlockThreads, 0, stream>>>(
+                        d_fplan, plan->d_global_filter_bitmask_or_null, rows,
+                        d_filt_bitmask.As<uint64_t>(), &d_fmeta->pass, &d_fmeta->ovf, &d_fmeta->fb);
+                } else {
+                    EvalTinyAluFilterToBitmaskKernel<false><<<fgrid, kBlockThreads, 0, stream>>>(
+                        d_fplan, plan->d_global_filter_bitmask_or_null, rows,
+                        d_filt_bitmask.As<uint64_t>(), &d_fmeta->pass, &d_fmeta->ovf, &d_fmeta->fb);
+                }
+                TinyFiltMeta h_fmeta{};
+                if (HipFail(hipGetLastError()) ||
+                    HipFail(hipMemcpyAsync(sc.h_meta(), d_fmeta, sizeof(TinyFiltMeta),
+                                           hipMemcpyDeviceToHost, stream)) ||
+                    HipFail(hipStreamSynchronize(stream))) {
+                    return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                }
+                std::memcpy(&h_fmeta, sc.h_meta(), sizeof(TinyFiltMeta));
+                if (h_fmeta.fb == 0u) {
+                    if (h_fmeta.ovf != 0u) {
+                        PropagateExternalOverflow(stream, fb_ctx);
+                        return TENZZA_AGG_ERR_OVERFLOW;
+                    }
+                    (void)compact_selective_on_stream(stream, d_cur, h_fmeta.pass);
+                    filter_done = true;
+                }
+            }
+        }
+        if (!filter_done && fprog_inline) {
             std::vector<InlineStageItem> fitems;
             tenzza::expr::inlined::ExprInlineProgramRef fref{};
             if (PrepareInlineStageItem(fprog, fcols, fnum_cols, rows, device_id, fb_ctx, &fref,

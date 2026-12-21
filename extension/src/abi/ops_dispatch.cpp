@@ -7,6 +7,7 @@
 #include "abi/engine_loader.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "planner/fragment_tpch_ops.hpp"
+#include "tenzza_execution_mode.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -274,6 +275,18 @@ double CostSortTopNGpu(const KernelCostFeatures &f) {
     return 65.0 + SafeRows(f) * 0.0042;
 }
 
+double CostSortTinyAluTopN(const KernelCostFeatures &f) {
+    return CostSortTopNGpu(f) + 1.0;
+}
+
+double CostAggL2Radix(const KernelCostFeatures &f) {
+    return CostAggA5RadixPartitioned(f) + 1.0;
+}
+
+double CostJoinPartitionedZeroMat(const KernelCostFeatures &f) {
+    return CostJoinJ3RadixPartitioned(f) + 1.0;
+}
+
 double CostWindowNativeGpu(const KernelCostFeatures &f) {
     return 12.0 + SafeRows(f) * 0.0015;
 }
@@ -401,11 +414,13 @@ void LoadAnalyticalApiLocked(AnalyticalApiLoaderState &state) {
         loaded, "tenzza_agg_multi_quantile_mode_eval");
     state.table.agg_free_nested_output =
         ResolveSym<TenzzaAggFreeNestedOutputFn>(loaded, "tenzza_agg_free_nested_output");
+    state.table.agg_l2_radix_bitmask_eval =
+        ResolveSym<TenzzaAggL2RadixBitmaskEvalFn>(loaded, "tenzza_agg_l2_radix_bitmask_eval");
     if (state.table.agg_abi_version_fn != nullptr) {
         state.table.agg_abi_version = state.table.agg_abi_version_fn();
     }
 
-    // 2. Hash / Range / NLJ / ASOF Join C ABI (J1..J8 + SIP Bloom + Skew Expand)
+    // 2. Hash / Range / NLJ / ASOF Join C ABI (J1..J8 + SIP Bloom + Skew Expand + M5 ZeroMat)
     state.table.join_abi_version_fn =
         ResolveSym<TenzzaJoinAbiVersionFn>(loaded, "tenzza_join_abi_version");
     state.table.join_core_eval =
@@ -426,6 +441,8 @@ void LoadAnalyticalApiLocked(AnalyticalApiLoaderState &state) {
         ResolveSym<TenzzaJoinAsofEvalFn>(loaded, "tenzza_join_asof_eval");
     state.table.join_skew_expand_eval =
         ResolveSym<TenzzaJoinSkewExpandEvalFn>(loaded, "tenzza_join_skew_expand_eval");
+    state.table.join_partitioned_zeromat_eval = ResolveSym<TenzzaJoinPartitionedZeroMatEvalFn>(
+        loaded, "tenzza_join_partitioned_zeromat_eval");
     if (state.table.join_abi_version_fn != nullptr) {
         state.table.join_abi_version = state.table.join_abi_version_fn();
     }
@@ -437,6 +454,8 @@ void LoadAnalyticalApiLocked(AnalyticalApiLoaderState &state) {
         ResolveSym<TenzzaSortMultiKeyFn>(loaded, "tenzza_sort_multi_key");
     state.table.sort_multi_key_expr_filtered = ResolveSym<TenzzaSortMultiKeyExprFilteredFn>(
         loaded, "tenzza_sort_multi_key_expr_filtered");
+    state.table.sort_tiny_alu_topn =
+        ResolveSym<TenzzaSortTinyAluTopNFn>(loaded, "tenzza_sort_tiny_alu_topn");
     if (state.table.sort_abi_version_fn != nullptr) {
         state.table.sort_abi_version = state.table.sort_abi_version_fn();
     }
@@ -566,6 +585,18 @@ void EnsureAnalyticalKernelVariantsRegistered(KernelRegistry &registry) {
                  "grouped_agg_multi_quantile_mode", KernelTierKind::NATIVE_PIPELINE, 72,
                  false, false, PredGpuOnlyNative, CostAggA4GlobalHash,
                  "Tier-1 general GPU multi-point QUANTILE(x, [...]) and MODE(x) (M4)"));
+    RegisterIfMissing(
+        registry,
+        MakeDesc("agg.l2_radix", LogicalOpClass::GROUPED_AGG,
+                 "grouped_agg_l2_radix", KernelTierKind::FUSED_AOT, 74,
+                 false, true, PredGpuOnlyNative, CostAggL2Radix,
+                 "L2-cache-sized radix-partitioned high-cardinality grouped aggregation (M5)"));
+    RegisterIfMissing(
+        registry,
+        MakeDesc("agg.l2_radix_bitmask_distinct", LogicalOpClass::GROUPED_AGG,
+                 "grouped_agg_l2_radix_bitmask", KernelTierKind::FUSED_AOT, 75,
+                 false, true, PredGpuOnlyNative, CostAggL2Radix,
+                 "Single-pass L2-radix grouped agg fused with 64b/256b bitmask COUNT(DISTINCT) (M5)"));
 
     // 3. HASH_JOIN (J1..J6)
     RegisterIfMissing(
@@ -632,6 +663,14 @@ void EnsureAnalyticalKernelVariantsRegistered(KernelRegistry &registry) {
                  KernelTierKind::NATIVE_PIPELINE, 82, false, false,
                  PredGpuOnlyNative, CostJoinJ5RangeNlj,
                  "Tier-1 DuckDB-exact GPU ASOF JOIN via radix sort and binary search (J8)"));
+    RegisterIfMissing(
+        registry,
+        MakeDesc("join.partitioned_zeromat",
+                 LogicalOpClass::HASH_JOIN,
+                 "hash_join_partitioned_zeromat",
+                 KernelTierKind::FUSED_AOT, 80, false, false,
+                 PredJoinJ3RadixPartitioned, CostJoinPartitionedZeroMat,
+                 "Partitioned hash join fused into zero-mat grouped/ungrouped agg sink (M5)"));
 
     // 4. SORT_TOPN
     RegisterIfMissing(
@@ -646,6 +685,12 @@ void EnsureAnalyticalKernelVariantsRegistered(KernelRegistry &registry) {
                  KernelTierKind::COMPRESSED_FAST, 92, false, false, PredSortTopNGpu,
                  CostSortTopNGpu,
                  "Bounded multi-key mixed-type GPU Top-N sort with LIMIT/OFFSET"));
+    RegisterIfMissing(
+        registry,
+        MakeDesc("sort.tiny_alu_topn", LogicalOpClass::SORT_TOPN, "sort_tiny_alu_topn",
+                 KernelTierKind::FUSED_AOT, 86, false, true, PredSortTopNGpu,
+                 CostSortTinyAluTopN,
+                 "Zero-mat TinyAlu sort-key + bounded Top-N with multi-key tie-breakers (M5)"));
 
     // 5. WINDOW
     RegisterIfMissing(
@@ -1054,6 +1099,23 @@ int32_t TryDispatchSortMultiKeyExprFiltered(
     const uint64_t *d_filter_bitmask_or_null, uint32_t *d_out_row_ids,
     uint64_t *h_out_count, int32_t device_id) {
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    // M5 Routing Hook D: for bounded Top-N (plan.has_limit != 0 && plan.limit_k > 0), try
+    // `tenzza_sort_tiny_alu_topn` FIRST when specializations are enabled and no other sort
+    // variant is forced; fall back seamlessly to `tenzza_sort_multi_key_expr_filtered` on
+    // TENZZA_SORT_ERR_UNSUPPORTED.
+    const bool spec_disabled = IsTenzzaSpecializationsDisabledEnv();
+    const char *force_env = std::getenv("TENZZA_FORCE_VARIANT");
+    const bool force_other = (force_env != nullptr && force_env[0] != '\0' &&
+                              std::strcmp(force_env, "sort.tiny_alu_topn") != 0);
+    if (!spec_disabled && !force_other && plan.has_limit != 0u && plan.limit_k > 0ULL &&
+        api.HasSortTinyAluTopN()) {
+        const int32_t tiny_rc = api.sort_tiny_alu_topn(
+            &input_table, &plan, key_expr_progs_or_null, d_filter_bitmask_or_null, d_out_row_ids,
+            h_out_count, device_id);
+        if (tiny_rc != TENZZA_SORT_ERR_UNSUPPORTED) {
+            return tiny_rc;
+        }
+    }
     if (!api.HasSortMultiKeyExprFiltered()) {
         return TENZZA_SORT_ERR_UNSUPPORTED;
     }
@@ -1217,6 +1279,48 @@ void DispatchJoinAsof(const TenzzaTableDesc &build_table,
     const int32_t status = api.join_asof_eval(
         &build_table, &probe_table, &plan, &result_inout, device_id);
     ThrowOnJoinStatus(status);
+}
+
+int32_t TryDispatchAggL2RadixBitmask(const TenzzaTableDesc &input_table,
+                                     const TenzzaAggPlanDesc &plan,
+                                     const TenzzaBitmaskDistinctHint *hints,
+                                     uint32_t num_hints,
+                                     TenzzaAggResultDesc &result_inout, int32_t device_id) {
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasAggL2RadixBitmask()) {
+        return TENZZA_AGG_ERR_UNSUPPORTED;
+    }
+    return api.agg_l2_radix_bitmask_eval(&input_table, &plan, hints, num_hints, &result_inout,
+                                         device_id);
+}
+
+int32_t TryDispatchJoinPartitionedZeroMat(const TenzzaTableDesc &build_table,
+                                          const TenzzaTableDesc &probe_table,
+                                          const TenzzaJoinPlanDesc &join_plan,
+                                          const TenzzaAggPlanDesc &agg_plan,
+                                          TenzzaAggResultDesc &agg_result_inout,
+                                          int32_t device_id) {
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasJoinPartitionedZeroMat()) {
+        return TENZZA_JOIN_ERR_UNSUPPORTED;
+    }
+    return api.join_partitioned_zeromat_eval(&build_table, &probe_table, &join_plan, &agg_plan,
+                                             &agg_result_inout, device_id);
+}
+
+int32_t TryDispatchSortTinyAluTopN(const TenzzaTableDesc &input_table,
+                                   const TenzzaSortPlanDesc &plan,
+                                   const TenzzaExprProgramDesc *const *key_expr_progs_or_null,
+                                   const uint64_t *d_filter_bitmask_or_null,
+                                   uint32_t *d_out_row_ids, uint64_t *h_out_count,
+                                   int32_t device_id) {
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasSortTinyAluTopN()) {
+        return TENZZA_SORT_ERR_UNSUPPORTED;
+    }
+    return api.sort_tiny_alu_topn(&input_table, &plan, key_expr_progs_or_null,
+                                  d_filter_bitmask_or_null, d_out_row_ids, h_out_count,
+                                  device_id);
 }
 
 } // namespace tenzza

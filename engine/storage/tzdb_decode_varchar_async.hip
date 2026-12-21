@@ -9,15 +9,82 @@ namespace tenzza::storage::internal {
 // Internal Zero-Per-Wave-Sync Async Batch Decoders (VARCHAR Bitpacked & Fixed)
 // ============================================================================
 
+namespace {
+
+constexpr uint32_t kVarcharAsyncSlots = 4u;
+
+inline tenzza::storage::tzdb::ReusableDevBuf<uint8_t> &
+VarcharAsyncInnerSlotBuf(tenzza::storage::tzdb::TzdbEncodeWorkspaceSlot &ws, uint32_t slot) {
+    switch (slot & 3u) {
+        case 0u: return ws.d_inner;
+        case 1u: return ws.d_outer_cand;
+        case 2u: return ws.d_outer_compact;
+        default: return ws.d_in;
+    }
+}
+
+inline tenzza::storage::tzdb::ReusableDevBuf<uint32_t> &
+VarcharAsyncMetaSlotBuf(tenzza::storage::tzdb::TzdbEncodeWorkspaceSlot &ws, uint32_t slot) {
+    switch (slot & 3u) {
+        case 0u: return ws.d_vbatch_meta;
+        case 1u: return ws.d_fc_a;
+        case 2u: return ws.d_fc_b;
+        default: return ws.d_fc_c;
+    }
+}
+
+} // namespace
+
 struct TzdbVarcharAsyncSession {
     tenzza::storage::tzdb::TzdbEncodeWorkspaceLease lease;
+    hipEvent_t slot_done[kVarcharAsyncSlots]{};
+    bool slot_pending[kVarcharAsyncSlots]{};
     size_t job_stride = 0u;
     size_t job_slot_bytes = 0u;
+    size_t meta_slot_bytes = 0u;
     std::vector<tenzza::storage::tzdb::VarcharBatchJob> sub_jobs;
     std::vector<tenzza::storage::tzdb::VarcharBatchJob> const_jobs;
     std::vector<tenzza::storage::tzdb::VarcharBatchJob> raw_jobs;
     std::vector<tenzza::storage::tzdb::VarcharBatchJob> fc_jobs;
     std::vector<tenzza::storage::tzdb::VarcharBatchJob> all_jobs;
+
+    ~TzdbVarcharAsyncSession() {
+        // Release lease first so any dirty stream work completes before destroying events.
+        lease.Release();
+        for (uint32_t s = 0u; s < kVarcharAsyncSlots; ++s) {
+            if (slot_done[s] != nullptr) {
+                (void)hipEventDestroy(slot_done[s]);
+                slot_done[s] = nullptr;
+            }
+            slot_pending[s] = false;
+        }
+        (void)hipGetLastError();
+    }
+
+    bool WaitSlotIdle(uint32_t slot) {
+        if (!slot_pending[slot] || slot_done[slot] == nullptr) return true;
+        const hipError_t q = hipEventQuery(slot_done[slot]);
+        if (q == hipSuccess) {
+            slot_pending[slot] = false;
+            return true;
+        }
+        if (q == hipErrorNotReady) {
+            if (hipEventSynchronize(slot_done[slot]) != hipSuccess) {
+                (void)hipGetLastError();
+                return false;
+            }
+            slot_pending[slot] = false;
+            return true;
+        }
+        (void)hipGetLastError();
+        return false;
+    }
+
+    void ClearAllPending() {
+        for (uint32_t s = 0u; s < kVarcharAsyncSlots; ++s) {
+            slot_pending[s] = false;
+        }
+    }
 };
 
 void *TzdbVarcharAsyncBegin(uint32_t max_wave_chunks, void *stream_opaque) {
@@ -33,13 +100,27 @@ void *TzdbVarcharAsyncBegin(uint32_t max_wave_chunks, void *stream_opaque) {
     TzdbEncodeWorkspaceSlot &ws = sess->lease.ws();
     const size_t stride = std::max<size_t>(16u, static_cast<size_t>(max_wave_chunks));
     const size_t slot_bytes = AlignUp64(stride * sizeof(VarcharBatchJob));
-    if (!ws.d_varchar_jobs.Ensure(2u * stride) ||
-        !ws.h_pinned.Ensure(2u * slot_bytes) ||
+    const size_t meta_bytes = AlignUp64((4u + stride * 4u) * sizeof(uint32_t));
+    if (!ws.d_varchar_jobs.Ensure(static_cast<size_t>(kVarcharAsyncSlots) * stride) ||
+        !ws.h_pinned_in.Ensure(static_cast<size_t>(kVarcharAsyncSlots) * slot_bytes) ||
         !ws.d_err.Ensure(1u) ||
         hipMemsetAsync(ws.d_err.ptr, 0, sizeof(uint32_t), stream) != hipSuccess) {
         (void)hipGetLastError();
         delete sess;
         return nullptr;
+    }
+    if (static_cast<size_t>(kVarcharAsyncSlots) * meta_bytes <= kMaxPinnedStageBytes) {
+        if (ws.h_pinned_valid.Ensure(static_cast<size_t>(kVarcharAsyncSlots) * meta_bytes)) {
+            sess->meta_slot_bytes = meta_bytes;
+        }
+    }
+    for (uint32_t s = 0u; s < kVarcharAsyncSlots; ++s) {
+        if (hipEventCreateWithFlags(&sess->slot_done[s], hipEventDisableTiming) != hipSuccess) {
+            (void)hipGetLastError();
+            delete sess;
+            return nullptr;
+        }
+        sess->slot_pending[s] = false;
     }
     sess->lease.MarkStreamDirty();
     sess->job_stride = stride;
@@ -61,6 +142,7 @@ uint32_t *TzdbVarcharAsyncErrDevPtr(void *session_opaque) {
 void TzdbVarcharAsyncMarkSynced(void *session_opaque) {
     if (!session_opaque) return;
     auto *sess = static_cast<TzdbVarcharAsyncSession *>(session_opaque);
+    sess->ClearAllPending();
     sess->lease.ClearStreamDirty();
 }
 
@@ -81,7 +163,7 @@ int32_t TzdbVarcharAsyncEnqueueWave(void *session_opaque, int ring_slot,
     using namespace tenzza::storage::tzdb;
     if (out_did_sync) *out_did_sync = false;
     if (!session_opaque || !chunks || !seg_bw || !seg_packed_off || !out_rg_meta ||
-        (ring_slot != 0 && ring_slot != 1)) {
+        ring_slot < 0) {
         return TENZZA_CODEC_ERR_INVALID_ARG;
     }
     if (num_chunks == 0u) return TENZZA_CODEC_OK;
@@ -90,8 +172,14 @@ int32_t TzdbVarcharAsyncEnqueueWave(void *session_opaque, int ring_slot,
     if (static_cast<size_t>(num_chunks) > sess->job_stride) {
         return TENZZA_CODEC_ERR_INVALID_ARG;
     }
+    const uint32_t slot = static_cast<uint32_t>(ring_slot) % kVarcharAsyncSlots;
     hipStream_t stream = sess->lease.stream();
     TzdbEncodeWorkspaceSlot &ws = sess->lease.ws();
+
+    // Wait only on this ring slot's prior wave event before reusing its staging/inner buffers.
+    if (!sess->WaitSlotIdle(slot)) {
+        return TENZZA_CODEC_ERR_DEVICE;
+    }
 
     bool all_outer_none = true;
     for (uint32_t i = 0u; i < num_chunks; ++i) {
@@ -121,6 +209,7 @@ int32_t TzdbVarcharAsyncEnqueueWave(void *session_opaque, int ring_slot,
         inner_dev_base = d_src_buf;
         host_hdr_ready = (h_src_buf != nullptr);
     } else {
+        auto &d_inner_slot = VarcharAsyncInnerSlotBuf(ws, slot);
         std::vector<ChunkOuterMeta> outer_meta(num_chunks);
         for (uint32_t i = 0u; i < num_chunks; ++i) {
             const auto &c = chunks[i];
@@ -128,11 +217,14 @@ int32_t TzdbVarcharAsyncEnqueueWave(void *session_opaque, int ring_slot,
                                            c.outer_codec, c.validity_mode};
         }
         const int32_t outer_rc = DecompressOuterChunksToDevice(
-            outer_meta, d_src_buf, src_total_bytes, /*src_is_device=*/true, stream, ws, ws.d_inner,
-            inner_offsets, /*host_src_hint=*/h_src_buf);
+            outer_meta, d_src_buf, src_total_bytes, /*src_is_device=*/true, stream, ws,
+            d_inner_slot, inner_offsets, /*host_src_hint=*/h_src_buf);
         if (outer_rc != TENZZA_CODEC_OK) return outer_rc;
+        if (h_src_buf == nullptr) {
+            sess->ClearAllPending();
+        }
         sess->lease.MarkStreamDirty();
-        inner_dev_base = ws.d_inner.ptr;
+        inner_dev_base = d_inner_slot.ptr;
         host_hdr_ready = false;
     }
 
@@ -417,11 +509,11 @@ int32_t TzdbVarcharAsyncEnqueueWave(void *session_opaque, int ring_slot,
         const size_t off_fc = append_vgroup(sess->fc_jobs);
 
         VarcharBatchJob *d_slot_jobs =
-            ws.d_varchar_jobs.ptr + static_cast<size_t>(ring_slot) * sess->job_stride;
+            ws.d_varchar_jobs.ptr + static_cast<size_t>(slot) * sess->job_stride;
         if (!sess->all_jobs.empty()) {
             const size_t jobs_bytes = sess->all_jobs.size() * sizeof(VarcharBatchJob);
             uint8_t *h_slot =
-                ws.h_pinned.ptr + static_cast<size_t>(ring_slot) * sess->job_slot_bytes;
+                ws.h_pinned_in.ptr + static_cast<size_t>(slot) * sess->job_slot_bytes;
             std::memcpy(h_slot, sess->all_jobs.data(), jobs_bytes);
             if (hipMemcpyAsync(d_slot_jobs, h_slot, jobs_bytes, hipMemcpyHostToDevice, stream) !=
                 hipSuccess) {
@@ -442,12 +534,20 @@ int32_t TzdbVarcharAsyncEnqueueWave(void *session_opaque, int ring_slot,
     };
 
     if (host_hdr_ready) {
-        // Fast async path: zero per-wave hipStreamSynchronize; errors accumulate into ws.d_err.
-        return launch_wave(/*host_parse=*/true, /*skip_hdr=*/false, nullptr, ws.d_err.ptr, nullptr);
+        // Fast async path: zero per-wave hipStreamSynchronize; track slot completion via event.
+        const int32_t lrc =
+            launch_wave(/*host_parse=*/true, /*skip_hdr=*/false, nullptr, ws.d_err.ptr, nullptr);
+        if (lrc != TENZZA_CODEC_OK) return lrc;
+        if (hipEventRecord(sess->slot_done[slot], stream) != hipSuccess) {
+            (void)hipGetLastError();
+            return TENZZA_CODEC_ERR_DEVICE;
+        }
+        sess->slot_pending[slot] = true;
+        return TENZZA_CODEC_OK;
     }
 
-    // Compressed-outer fallback (e.g., GPU Zstd / LZ4): still uses fused direct bitpacking and
-    // host_src_hint (zero GPU outer-header roundtrip), syncing only to read back per-RG meta.
+    // Compressed-outer path (e.g., GPU Zstd / LZ4): per-slot inner/meta buffers + per-stream event
+    // synchronization (isolated to this non-blocking stream, zero cross-stream stalls).
     bool can_skip_hdr = true;
     for (uint32_t i = 0u; i < num_chunks; ++i) {
         const auto &c = chunks[i];
@@ -480,6 +580,7 @@ int32_t TzdbVarcharAsyncEnqueueWave(void *session_opaque, int ring_slot,
                                        c.outer_codec, c.validity_mode};
     }
 
+    auto &d_vmeta_slot = VarcharAsyncMetaSlotBuf(ws, slot);
     const int max_passes = can_skip_hdr ? 2 : 1;
     std::vector<uint8_t> h_all_hdrs;
     std::vector<uint32_t> h_vmeta_raw;
@@ -491,19 +592,20 @@ int32_t TzdbVarcharAsyncEnqueueWave(void *session_opaque, int ring_slot,
                                        ws, h_all_hdrs)) {
                 return TENZZA_CODEC_ERR_DEVICE;
             }
+            sess->ClearAllPending();
             sess->lease.ClearStreamDirty();
         }
         const size_t meta_u32_count =
             4u + (skip_hdr ? (static_cast<size_t>(num_chunks) * 4u) : 0u);
-        if (!ws.d_vbatch_meta.Ensure(meta_u32_count) ||
-            hipMemsetAsync(ws.d_vbatch_meta.ptr, 0, meta_u32_count * sizeof(uint32_t), stream) !=
+        if (!d_vmeta_slot.Ensure(meta_u32_count) ||
+            hipMemsetAsync(d_vmeta_slot.ptr, 0, meta_u32_count * sizeof(uint32_t), stream) !=
                 hipSuccess) {
             (void)hipGetLastError();
             return TENZZA_CODEC_ERR_DEVICE;
         }
-        uint32_t *d_wave_err = ws.d_vbatch_meta.ptr;
+        uint32_t *d_wave_err = d_vmeta_slot.ptr;
         VarcharBatchMetaOut *d_vmeta_out =
-            skip_hdr ? reinterpret_cast<VarcharBatchMetaOut *>(ws.d_vbatch_meta.ptr + 4u) : nullptr;
+            skip_hdr ? reinterpret_cast<VarcharBatchMetaOut *>(d_vmeta_slot.ptr + 4u) : nullptr;
 
         const int32_t lrc = launch_wave(/*host_parse=*/false, skip_hdr,
                                         skip_hdr ? nullptr : &h_all_hdrs, d_wave_err, d_vmeta_out);
@@ -514,24 +616,35 @@ int32_t TzdbVarcharAsyncEnqueueWave(void *session_opaque, int ring_slot,
 
         const size_t meta_bytes = meta_u32_count * sizeof(uint32_t);
         const uint32_t *h_vmeta_ptr = nullptr;
-        if (meta_bytes <= kMaxPinnedStageBytes && ws.h_pinned_valid.Ensure(meta_bytes)) {
-            if (hipMemcpyAsync(ws.h_pinned_valid.ptr, ws.d_vbatch_meta.ptr, meta_bytes,
-                               hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                hipStreamSynchronize(stream) != hipSuccess) {
+        uint8_t *h_pinned_slot = nullptr;
+        if (sess->meta_slot_bytes >= meta_bytes && ws.h_pinned_valid.ptr != nullptr) {
+            h_pinned_slot =
+                ws.h_pinned_valid.ptr + static_cast<size_t>(slot) * sess->meta_slot_bytes;
+        } else if (meta_bytes <= kMaxPinnedStageBytes && ws.h_pinned_valid.Ensure(meta_bytes)) {
+            h_pinned_slot = ws.h_pinned_valid.ptr;
+        }
+
+        if (h_pinned_slot != nullptr) {
+            if (hipMemcpyAsync(h_pinned_slot, d_vmeta_slot.ptr, meta_bytes, hipMemcpyDeviceToHost,
+                               stream) != hipSuccess ||
+                hipEventRecord(sess->slot_done[slot], stream) != hipSuccess ||
+                hipEventSynchronize(sess->slot_done[slot]) != hipSuccess) {
                 (void)hipGetLastError();
                 return TENZZA_CODEC_ERR_DEVICE;
             }
-            h_vmeta_ptr = reinterpret_cast<const uint32_t *>(ws.h_pinned_valid.ptr);
+            h_vmeta_ptr = reinterpret_cast<const uint32_t *>(h_pinned_slot);
         } else {
             h_vmeta_raw.resize(meta_u32_count);
-            if (hipMemcpyAsync(h_vmeta_raw.data(), ws.d_vbatch_meta.ptr, meta_bytes,
+            if (hipMemcpyAsync(h_vmeta_raw.data(), d_vmeta_slot.ptr, meta_bytes,
                                hipMemcpyDeviceToHost, stream) != hipSuccess ||
-                hipStreamSynchronize(stream) != hipSuccess) {
+                hipEventRecord(sess->slot_done[slot], stream) != hipSuccess ||
+                hipEventSynchronize(sess->slot_done[slot]) != hipSuccess) {
                 (void)hipGetLastError();
                 return TENZZA_CODEC_ERR_DEVICE;
             }
             h_vmeta_ptr = h_vmeta_raw.data();
         }
+        sess->ClearAllPending();
         sess->lease.ClearStreamDirty();
         if (out_did_sync) *out_did_sync = true;
 

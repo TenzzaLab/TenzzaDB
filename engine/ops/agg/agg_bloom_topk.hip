@@ -4,6 +4,108 @@
 #include "ops/agg/agg_bloom_device_helpers.hpp"
 
 namespace tenzza::agg {
+
+// Multi-key A7 comparator supporting primary aggregate order (ASC/DESC, NULLS LAST/FIRST,
+// NaN > +Inf) plus exact secondary group-key tie-breaker(s) (ASC/DESC, NULLS LAST/FIRST).
+// Placed at namespace scope so CUB/rocPRIM MergeSortPairs emits zero internal-linkage warnings.
+struct A7GroupOrderWithTieBreakLess {
+    GaggAggDesc ad;
+    AggSoaPtrs p;
+    GaggKeySet keys;
+    const uint32_t *d_rep_rows;
+    uint8_t primary_desc;
+    uint8_t primary_nulls_first;
+    uint8_t has_sec_tiebreak;
+    uint8_t sec_desc;
+    uint8_t sec_nulls_first;
+    uint8_t sec_cascade_keys;
+    uint8_t sec_key_idx;
+    uint8_t _pad;
+
+    __host__ __device__ __noinline__ bool Compare(uint32_t ga, uint32_t gb) const {
+        int cmp = 0;
+        bool va = true;
+        bool vb = true;
+
+        switch (ad.agg_op) {
+        case TENZZA_AGG_OP_COUNT_STAR:
+        case TENZZA_AGG_OP_COUNT:
+        case TENZZA_AGG_OP_COUNT_DISTINCT: {
+            const uint64_t a = p.u64_a[ga];
+            const uint64_t b = p.u64_a[gb];
+            cmp = (a < b) ? -1 : ((a > b) ? 1 : 0);
+            break;
+        }
+        case TENZZA_AGG_OP_SUM_I128: {
+            va = (p.u64_d[ga] > 0ULL);
+            vb = (p.u64_d[gb] > 0ULL);
+            if (va && vb) {
+                cmp = tenzza::runtime::semantics::CmpI128(
+                    tenzza::runtime::semantics::SignedI128{p.u64_a[ga], static_cast<int64_t>(p.u64_b[ga])},
+                    tenzza::runtime::semantics::SignedI128{p.u64_a[gb], static_cast<int64_t>(p.u64_b[gb])});
+            }
+            break;
+        }
+        case TENZZA_AGG_OP_MIN:
+        case TENZZA_AGG_OP_MAX: {
+            if (IsRowIdMinMaxCol(ad.val_col)) {
+                const uint32_t ra = p.row_id[ga];
+                const uint32_t rb = p.row_id[gb];
+                va = (ra != kEmptyRowId);
+                vb = (rb != kEmptyRowId);
+                if (va && vb) cmp = CompareSingleValuesNonNull(ad.val_col, ra, rb);
+            } else {
+                va = (p.u64_b[ga] > 0ULL);
+                vb = (p.u64_b[gb] > 0ULL);
+                if (va && vb) {
+                    const uint64_t ka = p.u64_a[ga];
+                    const uint64_t kb = p.u64_a[gb];
+                    cmp = (ka < kb) ? -1 : ((ka > kb) ? 1 : 0);
+                }
+            }
+            break;
+        }
+        default: {
+            A7GroupOrderLess eval{ad, p, primary_desc};
+            double da = 0.0;
+            double db = 0.0;
+            va = eval.EvalGroupF64(ga, da);
+            vb = eval.EvalGroupF64(gb, db);
+            if (va && vb) {
+                const uint64_t ka = tenzza::runtime::semantics::DoubleTotalOrderKey(da);
+                const uint64_t kb = tenzza::runtime::semantics::DoubleTotalOrderKey(db);
+                cmp = (ka < kb) ? -1 : ((ka > kb) ? 1 : 0);
+            }
+            break;
+        }
+        }
+
+        if (va != vb) return (primary_nulls_first != 0u) ? !va : va;
+        if (va && cmp != 0) return (primary_desc != 0u) ? (cmp > 0) : (cmp < 0);
+
+        if (has_sec_tiebreak != 0u && d_rep_rows != nullptr && sec_key_idx < keys.num_keys) {
+            const uint32_t ra = d_rep_rows[ga];
+            const uint32_t rb = d_rep_rows[gb];
+            const uint32_t k_end = (sec_cascade_keys != 0u) ? keys.num_keys : (sec_key_idx + 1u);
+            for (uint32_t k = sec_key_idx; k < k_end; ++k) {
+                const GaggDeviceCol &kc = keys.cols[k];
+                const bool kva = ColRowValid(kc, ra);
+                const bool kvb = ColRowValid(kc, rb);
+                if (kva != kvb) return (sec_nulls_first != 0u) ? !kva : kva;
+                if (kva && kvb) {
+                    const int kcmp = CompareSingleValuesNonNull(kc, ra, rb);
+                    if (kcmp != 0) return (sec_desc != 0u) ? (kcmp > 0) : (kcmp < 0);
+                }
+            }
+        }
+        return ga < gb;
+    }
+
+    __host__ __device__ inline bool operator()(uint32_t ga, uint32_t gb) const {
+        return Compare(ga, gb);
+    }
+};
+
 namespace {
 
 __global__ void A7CountGeThreshGroupsKernel(const uint64_t *d_counts, uint64_t num_groups,
@@ -212,14 +314,35 @@ int32_t RunA7BloomTopK(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *
     uint8_t *const d_sc_stage = sc.d_base() + 4096u;
     const size_t d_sc_stage_cap = (sc.d_cap() > 4096u) ? (sc.d_cap() - 4096u) : 0u;
 
+    // Secondary tie-breaker & NULL-ordering flags (100% backward-compatible with zero-initialized plans):
+    //   plan->order_desc bit0 (0x01): primary DESC (1) / ASC (0)
+    //   plan->order_desc bit1 (0x02): primary NULLS FIRST (1) / NULLS LAST (0, default)
+    //   plan->_pad[0]    bit0 (0x01): enable secondary group-key tie-breaker
+    //   plan->_pad[0]    bit1 (0x02): secondary key DESC (1) / ASC (0)
+    //   plan->_pad[0]    bit2 (0x04): secondary key NULLS FIRST (1) / NULLS LAST (0)
+    //   plan->_pad[0]    bit3 (0x08): cascade tie-break across keys[sec_key_idx..num_keys-1]
+    //   plan->_pad[1]               : secondary group key index (0..num_keys-1)
+    const uint8_t primary_desc = static_cast<uint8_t>(plan->order_desc & 0x01u);
+    const uint8_t primary_nulls_first = ((plan->order_desc & 0x02u) != 0u) ? 1u : 0u;
+    const uint8_t sec_flags = plan->_pad[0];
+    const uint8_t sec_key_idx = plan->_pad[1];
+    const bool has_sec_tiebreak =
+        ((sec_flags & 0x01u) != 0u) && (static_cast<uint32_t>(sec_key_idx) < ctx.keys.num_keys);
+    const uint8_t sec_desc = ((sec_flags & 0x02u) != 0u) ? 1u : 0u;
+    const uint8_t sec_nulls_first = ((sec_flags & 0x04u) != 0u) ? 1u : 0u;
+    const uint8_t sec_cascade_keys = ((sec_flags & 0x08u) != 0u) ? 1u : 0u;
+
     const int32_t order_op = ctx.aggs.aggs[order_idx].agg_op;
     const bool limit_sum_safe =
         (plan->has_limit != 0u) &&
         (plan->limit_k <= std::numeric_limits<uint64_t>::max() - plan->offset_m);
     const uint64_t needed_window = limit_sum_safe ? (plan->limit_k + plan->offset_m) : 0ULL;
     const GaggAggDesc &ord_ad = ctx.aggs.aggs[order_idx];
+    const bool order_agg_never_null =
+        (order_op == TENZZA_AGG_OP_COUNT_STAR || order_op == TENZZA_AGG_OP_COUNT ||
+         order_op == TENZZA_AGG_OP_COUNT_DISTINCT);
     const bool singleton_exact_eligible =
-        (ord_ad.has_filter == 0u) &&
+        !has_sec_tiebreak && (ord_ad.has_filter == 0u) &&
         (order_op == TENZZA_AGG_OP_COUNT_STAR ||
          (order_op == TENZZA_AGG_OP_COUNT && ord_ad.val_col.has_nulls == 0u));
     const bool defer_non_order_distinct =
@@ -317,9 +440,11 @@ int32_t RunA7BloomTopK(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *
         deferred_ld_hashes_computed,
     };
 
-    bool ld_handled = false;
-    const int32_t ld_rc = TryRunA7LocalDictTopK(st, ld_handled);
-    if (ld_handled) return ld_rc;
+    if (primary_nulls_first == 0u && !has_sec_tiebreak) {
+        bool ld_handled = false;
+        const int32_t ld_rc = TryRunA7LocalDictTopK(st, ld_handled);
+        if (ld_handled) return ld_rc;
+    }
 
     // Fail-safe: if Stage -1 deferred LocalDict hashing and exited before running the fused
     // Pass 1 kernel (e.g., non-constant sibling key or tight budget), materialize hashes now
@@ -334,8 +459,10 @@ int32_t RunA7BloomTopK(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *
         }
     }
 
-    TryRunA7CmsStage0(st);
-    TryRunA7BloomStage1(st);
+    if (primary_desc != 0u && (primary_nulls_first == 0u || order_agg_never_null)) {
+        TryRunA7CmsStage0(st);
+        TryRunA7BloomStage1(st);
+    }
 
     if (!bloom_verified) {
         sync_and_flush_deferred();
@@ -374,15 +501,31 @@ int32_t RunA7BloomTopK(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *
     const uint64_t out_groups = std::min<uint64_t>(limit, total_groups - offset);
     if (out_groups > result->capacity_groups) return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
 
-    // Stage 2: Exact Top-K ordering by order_idx (DESC/ASC, NULLS LAST, NaN > +Inf) + LIMIT/OFFSET.
+    // Stage 2: Exact Top-K ordering by primary aggregate (+ optional secondary group-key tie-breaker,
+    // exact ASC/DESC and NULLS FIRST/LAST, NaN > +Inf) + LIMIT/OFFSET.
     // For large total_groups (> 65536) and small bounded window (limit + offset <= 4096) on numeric
-    // primary order columns, run GPU MSB radix-select pre-filtering to isolate <= 32768 candidates
-    // before exact MergeSortPairs (avoids O(G log G) full sort over millions of groups!).
-    A7GroupOrderLess cmp{ctx.aggs.aggs[order_idx], soa.ptrs[order_idx], plan->order_desc};
+    // primary order columns with NULLS LAST, run GPU MSB radix-select pre-filtering to isolate
+    // <= 32768 candidates before exact MergeSortPairs (never truncating tie plateaus when a
+    // secondary tie-breaker key is active!).
+    const bool use_tie_cmp = has_sec_tiebreak || (primary_nulls_first != 0u);
+    A7GroupOrderLess base_cmp{ctx.aggs.aggs[order_idx], soa.ptrs[order_idx], primary_desc};
+    A7GroupOrderWithTieBreakLess tie_cmp{
+        ctx.aggs.aggs[order_idx], soa.ptrs[order_idx], ctx.keys, d_rep_rows.As<uint32_t>(),
+        primary_desc, primary_nulls_first, static_cast<uint8_t>(has_sec_tiebreak ? 1u : 0u), sec_desc, sec_nulls_first,
+        sec_cascade_keys, sec_key_idx, 0u};
+    auto merge_sort_gids = [&](void *tmp_ptr, size_t &tmp_bytes, uint32_t *gids, uint8_t *dummy,
+                               size_t count, hipStream_t s) -> hipError_t {
+        if (use_tie_cmp) {
+            return tenzza::runtime::prim::MergeSortPairs(tmp_ptr, tmp_bytes, gids, dummy, count,
+                                                         tie_cmp, s);
+        }
+        return tenzza::runtime::prim::MergeSortPairs(tmp_ptr, tmp_bytes, gids, dummy, count,
+                                                     base_cmp, s);
+    };
     const bool is_varchar_order = IsVarcharMinMaxAgg(ctx.aggs.aggs[order_idx]);
     const bool use_radix_prefilter =
         limit_sum_safe && (needed_window > 0ULL) && (needed_window <= 4096ULL) &&
-        (total_groups > 65536ULL) && !is_varchar_order;
+        (total_groups > 65536ULL) && !is_varchar_order && (primary_nulls_first == 0u);
     bool sorted_ready = false;
 
     if (use_radix_prefilter) {
@@ -422,7 +565,7 @@ int32_t RunA7BloomTopK(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *
                     break;
                 }
                 A7RadixHistPassKernel<<<ggrid, kBlockThreads, 0, stream>>>(
-                    ctx.aggs.aggs[order_idx], soa.ptrs[order_idx], total_groups, plan->order_desc,
+                    ctx.aggs.aggs[order_idx], soa.ptrs[order_idx], total_groups, primary_desc,
                     0u, 0ULL, prefix_mask, prefix_val, shift, bmask, nb, d_hist_ptr);
                 if (HipFail(hipGetLastError()) ||
                     HipFail(hipMemcpyAsync(sc.h_meta(), d_hist_ptr,
@@ -437,6 +580,16 @@ int32_t RunA7BloomTopK(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *
                     uint64_t n_valid = 0ULL;
                     for (uint32_t b = 0u; b < nb; ++b) n_valid += static_cast<uint64_t>(h_hist[b]);
                     if (n_valid < need_k) {
+                        if (has_sec_tiebreak) {
+                            if (total_groups <= kA7RadixMaxCands) {
+                                collect_mode = 0u;
+                                tie_budget = static_cast<uint32_t>(total_groups - n_valid);
+                                early_done = true;
+                            } else {
+                                radix_ok = false;
+                            }
+                            break;
+                        }
                         collect_mode = 0u;
                         tie_budget = static_cast<uint32_t>(need_k - n_valid);
                         early_done = true;
@@ -473,8 +626,14 @@ int32_t RunA7BloomTopK(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *
             if (radix_ok && !early_done) {
                 thresh_k0 = prefix_val;
                 if (!is_i128_order) {
-                    collect_mode = 2u;
-                    tie_budget = static_cast<uint32_t>(need_k - fixed_lt);
+                    if (has_sec_tiebreak) {
+                        // Exact boundary tie plateau exceeds kA7RadixMaxCands: fall through to full
+                        // exact GPU MergeSortPairs so zero tied secondary keys are ever truncated.
+                        radix_ok = false;
+                    } else {
+                        collect_mode = 2u;
+                        tie_budget = static_cast<uint32_t>(need_k - fixed_lt);
+                    }
                 } else {
                     // Refine I128 lower 64 bits among groups tied on upper 64 bits (thresh_k0).
                     uint64_t lo_mask = 0ULL;
@@ -494,7 +653,7 @@ int32_t RunA7BloomTopK(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *
                         }
                         A7RadixHistPassKernel<<<ggrid, kBlockThreads, 0, stream>>>(
                             ctx.aggs.aggs[order_idx], soa.ptrs[order_idx], total_groups,
-                            plan->order_desc, 1u, thresh_k0, lo_mask, lo_val, shift, bmask, nb,
+                            primary_desc, 1u, thresh_k0, lo_mask, lo_val, shift, bmask, nb,
                             d_hist_ptr);
                         if (HipFail(hipGetLastError()) ||
                             HipFail(hipMemcpyAsync(sc.h_meta(), d_hist_ptr,
@@ -531,9 +690,13 @@ int32_t RunA7BloomTopK(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *
                         lo_mask |= (static_cast<uint64_t>(bmask) << shift);
                     }
                     if (radix_ok && !lo_early) {
-                        collect_mode = 4u;
-                        thresh_k1 = lo_val;
-                        tie_budget = static_cast<uint32_t>(need_k - fixed_lt - lo_fixed_lt);
+                        if (has_sec_tiebreak) {
+                            radix_ok = false;
+                        } else {
+                            collect_mode = 4u;
+                            thresh_k1 = lo_val;
+                            tie_budget = static_cast<uint32_t>(need_k - fixed_lt - lo_fixed_lt);
+                        }
                     }
                 }
             }
@@ -545,7 +708,7 @@ int32_t RunA7BloomTopK(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *
                     !HipFail(hipMemsetAsync(d_ctrl_ptr, 0, 2u * sizeof(uint32_t), stream))) {
                     A7CollectTopKCandsKernel<<<ggrid, kBlockThreads, 0, stream>>>(
                         ctx.aggs.aggs[order_idx], soa.ptrs[order_idx], total_groups,
-                        plan->order_desc, collect_mode, thresh_k0, thresh_k1, tie_budget, cand_cap,
+                        primary_desc, collect_mode, thresh_k0, thresh_k1, tie_budget, cand_cap,
                         d_cands.As<uint32_t>(), d_ctrl_ptr);
                     uint32_t cand_n = 0u;
                     if (!HipFail(hipGetLastError()) &&
@@ -557,15 +720,14 @@ int32_t RunA7BloomTopK(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *
                             const size_t cn = static_cast<size_t>(cand_n);
                             size_t stmp = 0u;
                             if (d_sort_dummy.Alloc(cn, &tracker) &&
-                                !HipFail(tenzza::runtime::prim::MergeSortPairs(
-                                    nullptr, stmp, d_cands.As<uint32_t>(),
-                                    d_sort_dummy.As<uint8_t>(), cn, cmp, nullptr))) {
+                                !HipFail(merge_sort_gids(nullptr, stmp, d_cands.As<uint32_t>(),
+                                                         d_sort_dummy.As<uint8_t>(), cn, nullptr))) {
                                 if (d_sort_tmp.Alloc(std::max<size_t>(kScratchAlign, stmp),
                                                      &tracker)) {
                                     size_t ex = d_sort_tmp.bytes;
-                                    if (!HipFail(tenzza::runtime::prim::MergeSortPairs(
+                                    if (!HipFail(merge_sort_gids(
                                             d_sort_tmp.ptr, ex, d_cands.As<uint32_t>(),
-                                            d_sort_dummy.As<uint8_t>(), cn, cmp, stream))) {
+                                            d_sort_dummy.As<uint8_t>(), cn, stream))) {
                                         deferred_sync_guard.Arm(stream);
                                         d_sorted_gids = std::move(d_cands);
                                         sorted_ready = true;
@@ -590,16 +752,16 @@ int32_t RunA7BloomTopK(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
         size_t stmp = 0u;
-        if (HipFail(tenzza::runtime::prim::MergeSortPairs(nullptr, stmp, d_sorted_gids.As<uint32_t>(),
-                                                  d_sort_dummy.As<uint8_t>(), ng, cmp, nullptr))) {
+        if (HipFail(merge_sort_gids(nullptr, stmp, d_sorted_gids.As<uint32_t>(),
+                                    d_sort_dummy.As<uint8_t>(), ng, nullptr))) {
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
         if (!d_sort_tmp.Alloc(std::max<size_t>(kScratchAlign, stmp), &tracker)) {
             return TENZZA_AGG_ERR_DEVICE_ALLOC;
         }
         size_t ex = d_sort_tmp.bytes;
-        if (HipFail(tenzza::runtime::prim::MergeSortPairs(d_sort_tmp.ptr, ex, d_sorted_gids.As<uint32_t>(),
-                                                  d_sort_dummy.As<uint8_t>(), ng, cmp, stream))) {
+        if (HipFail(merge_sort_gids(d_sort_tmp.ptr, ex, d_sorted_gids.As<uint32_t>(),
+                                    d_sort_dummy.As<uint8_t>(), ng, stream))) {
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
         deferred_sync_guard.Arm(stream);

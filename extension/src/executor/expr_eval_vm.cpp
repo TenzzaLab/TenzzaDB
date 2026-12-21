@@ -8,6 +8,7 @@
 #include "executor/explain_analyze.hpp"
 #include "executor/chunked_varchar_ops.hpp"
 #include "abi/nested_column_bridge.hpp"
+#include "abi/string_expr_loader.hpp"
 
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/expr_cast_policy.hpp"
@@ -1447,6 +1448,25 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
                                                true, state.device_id);
     TenzzaColumnView dst_view = dst.MakeMutableView();
 
+    // M5 Routing Hook A: try standalone zero-CALL TinyAlu FIRST (reads FLAT and FIXED_COMP_REF
+    // directly without unpack materialization) whenever specializations are enabled and the
+    // program fits TinyAlu bounds; seamlessly fall back to E3 VM on TENZZA_ERR_UNSUPPORTED.
+    const TenzzaExprEvalTinyAluAccessorFn tiny_fn = GetExprEvalTinyAluFn();
+    const bool forced_tiny_alu = (state.forced_variant == "expr.tiny_alu");
+    bool inputs_tiny_ok = (in_views.size() <= 8u);
+    for (size_t i = 0u; inputs_tiny_ok && i < in_views.size(); ++i) {
+        if (in_views[i].dtype > TENZZA_DTYPE_BOOL) {
+            inputs_tiny_ok = false;
+        }
+    }
+    const bool try_tiny_alu =
+        !state.disable_specializations && !use_e4 && (tiny_fn != nullptr) &&
+        (state.forced_variant.empty() || forced_tiny_alu) &&
+        eff_prog.num_instructions > 0u && eff_prog.num_instructions <= 48u &&
+        eff_prog.max_live_regs <= 8u && eff_prog.output_reg < 8u &&
+        eff_prog.output_dtype <= TENZZA_DTYPE_BOOL && inputs_tiny_ok &&
+        ((eff_prog.flags & 3u) == 0u);
+
     auto invoke_vm = [&]() -> int32_t {
         if (use_e4) {
             return api.expr_eval_microtile(
@@ -1458,23 +1478,36 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
                                 state.device_id);
     };
 
-    int32_t rc = invoke_vm();
-    if (rc == TENZZA_EXPR_ERR_UNSUPPORTED && any_fixed_store_ref) {
-        // Fallback safety net if an older native library does not accept FIXED_COMP_REF directly.
-        std::vector<DeviceColumn> fallback_flat;
-        fallback_flat.reserve(compact_inputs.size());
-        in_views.clear();
-        for (size_t i = 0; i < compact_inputs.size(); ++i) {
-            if (compact_inputs[i]->IsStoreRef()) {
-                fallback_flat.push_back(
-                    MaterializeStoreRefToFlatOnGpu(*compact_inputs[i], state.device_id));
-                in_views.push_back(fallback_flat.back().MakeView());
-            } else {
-                in_views.push_back(compact_inputs[i]->MakeView());
-            }
+    bool used_tiny_alu = false;
+    int32_t rc = TENZZA_EXPR_ERR_UNSUPPORTED;
+    if (try_tiny_alu) {
+        rc = tiny_fn(&eff_prog, in_views.empty() ? nullptr : &in_views[0],
+                     static_cast<uint32_t>(in_views.size()), nullptr, &dst_view, state.device_id);
+        if (rc == TENZZA_EXPR_OK) {
+            used_tiny_alu = true;
+        } else if (rc == TENZZA_EXPR_ERR_UNSUPPORTED) {
+            dst_view = dst.MakeMutableView();
         }
-        dst_view = dst.MakeMutableView();
+    }
+    if (!used_tiny_alu && rc == TENZZA_EXPR_ERR_UNSUPPORTED) {
         rc = invoke_vm();
+        if (rc == TENZZA_EXPR_ERR_UNSUPPORTED && any_fixed_store_ref) {
+            // Fallback safety net if an older native library does not accept FIXED_COMP_REF directly.
+            std::vector<DeviceColumn> fallback_flat;
+            fallback_flat.reserve(compact_inputs.size());
+            in_views.clear();
+            for (size_t i = 0; i < compact_inputs.size(); ++i) {
+                if (compact_inputs[i]->IsStoreRef()) {
+                    fallback_flat.push_back(
+                        MaterializeStoreRefToFlatOnGpu(*compact_inputs[i], state.device_id));
+                    in_views.push_back(fallback_flat.back().MakeView());
+                } else {
+                    in_views.push_back(compact_inputs[i]->MakeView());
+                }
+            }
+            dst_view = dst.MakeMutableView();
+            rc = invoke_vm();
+        }
     }
     if (rc == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) {
         // Older expression ABIs use one error bit for casts and arithmetic.
@@ -1500,10 +1533,13 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
         }
     }
     if (rc != TENZZA_EXPR_OK) {
-        MapExprEngineStatusToDuckDBException(rc, use_e4 ? "expr.e4_microtile"
-                                                        : "expr.e3_bytecode_vm");
+        MapExprEngineStatusToDuckDBException(
+            rc, used_tiny_alu ? "expr.tiny_alu"
+                              : (use_e4 ? "expr.e4_microtile" : "expr.e3_bytecode_vm"));
     }
-    if (use_e4) {
+    if (used_tiny_alu) {
+        state.RecordVariant("expr.tiny_alu", "expression_get");
+    } else if (use_e4) {
         state.RecordVariant("expr.e4_microtile", "expr_microtile");
     } else {
         state.RecordVariant("expr.e3_bytecode_vm", "expr_bytecode_vm");

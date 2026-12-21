@@ -16,6 +16,7 @@
 #include "duckdb/parser/group_by_node.hpp"
 #include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include <cmath>
 #include <cstring>
 #include <string>
@@ -572,6 +573,7 @@ inline bool TryEvalCompositeDistinctArgOnGpu(ExecRuntimeState &state,
     encoded_out = AssignCompositeGroupIdsHash(state, fcols);
     return true;
 }
+
 
 struct TinyHostRollupAggSpec {
     int32_t orig_op;

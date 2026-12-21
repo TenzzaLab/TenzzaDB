@@ -6,6 +6,7 @@
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_cast_policy.hpp"
+#include "planner/gpu_cost_model.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "storage/gpu_column_store_loader_internal.hpp"
 #include "abi/column_bridge.hpp"
@@ -645,9 +646,271 @@ bool TryPrepareNarrowedExtractProjAggInput(ExecRuntimeState &state, const ExecNo
     return true;
 }
 
+// Resolves verified integer/date/bool [min_val, max_val] bounds for a COUNT(DISTINCT col) input
+// using type bounds, .tzdb RG zone maps, or DuckDB column NumericStats (zero hardcoding).
+bool TryExtractVerifiedColMinMaxForBitmask(ExecRuntimeState &state, const ExecNode &agg_node,
+                                           const Expression &val_expr,
+                                           const DeviceColumn &val_col, int64_t &min_out,
+                                           int64_t &max_out, bool &is_signed_out) {
+    min_out = 0LL;
+    max_out = 0LL;
+    is_signed_out = true;
+
+    bool have_type_fallback = false;
+    int64_t fb_min = 0LL;
+    int64_t fb_max = 0LL;
+    switch (val_col.dtype) {
+    case TENZZA_DTYPE_BOOL:
+        min_out = 0LL;
+        max_out = 1LL;
+        is_signed_out = false;
+        return true;
+    case TENZZA_DTYPE_I8:
+        is_signed_out = true;
+        have_type_fallback = true;
+        fb_min = -128LL;
+        fb_max = 127LL;
+        break;
+    case TENZZA_DTYPE_U8:
+        is_signed_out = false;
+        have_type_fallback = true;
+        fb_min = 0LL;
+        fb_max = 255LL;
+        break;
+    case TENZZA_DTYPE_I16:
+    case TENZZA_DTYPE_I32:
+    case TENZZA_DTYPE_I64:
+        is_signed_out = true;
+        break;
+    case TENZZA_DTYPE_U16:
+    case TENZZA_DTYPE_U32:
+    case TENZZA_DTYPE_U64:
+        is_signed_out = false;
+        break;
+    default:
+        return false;
+    }
+
+    // Walk down up to 4 simple PROJECTION/FILTER nodes to SEQ_SCAN to inspect RG/column stats.
+    std::vector<const ExecNode *> proj_chain;
+    const ExecNode *cur = (!agg_node.children.empty() && agg_node.children[0])
+                              ? agg_node.children[0].get()
+                              : nullptr;
+    for (int hop = 0; hop < 6 && cur != nullptr; ++hop) {
+        if (cur->kind == ExecNodeKind::SEQ_SCAN) {
+            break;
+        }
+        if (cur->kind == ExecNodeKind::PROJECTION && cur->children.size() == 1u &&
+            cur->children[0]) {
+            proj_chain.push_back(cur);
+            cur = cur->children[0].get();
+        } else if (cur->kind == ExecNodeKind::FILTER && cur->children.size() == 1u &&
+                   cur->children[0]) {
+            cur = cur->children[0].get();
+        } else {
+            cur = nullptr;
+            break;
+        }
+    }
+
+    const Expression *col_expr = &val_expr;
+    for (size_t p = 0u; p < proj_chain.size() && col_expr != nullptr; ++p) {
+        if (col_expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+            col_expr = nullptr;
+            break;
+        }
+        const BoundColumnRefExpression &cr = col_expr->Cast<BoundColumnRefExpression>();
+        const ExecNode *pn = proj_chain[p];
+        const Expression *next_e = nullptr;
+        for (size_t i = 0u; i < pn->output_bindings.size() && i < pn->expressions.size(); ++i) {
+            if (pn->output_bindings[i] == cr.binding) {
+                next_e = pn->expressions[i].get();
+                break;
+            }
+        }
+        col_expr = next_e;
+    }
+
+    if (cur != nullptr && cur->kind == ExecNodeKind::SEQ_SCAN && cur->bind_data &&
+        col_expr != nullptr &&
+        col_expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = col_expr->Cast<BoundColumnRefExpression>();
+        const bool pushdown_proj = cur->table_function.projection_pushdown;
+        const bool use_proj = (pushdown_proj && !cur->projection_ids.empty());
+        uint32_t cidx = std::numeric_limits<uint32_t>::max();
+        for (size_t i = 0u; i < cur->output_bindings.size(); ++i) {
+            if (cur->output_bindings[i] == cr.binding) {
+                const idx_t rel = use_proj ? cur->projection_ids[i] : i;
+                if (rel < cur->column_ids.size() && !cur->column_ids[rel].IsVirtualColumn()) {
+                    cidx = static_cast<uint32_t>(cur->column_ids[rel].GetPrimaryIndex());
+                }
+                break;
+            }
+        }
+
+        std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(cur->bind_data.get());
+        DuckTableEntry *duck_tbl = nullptr;
+        if (cur->table_function.name == "seq_scan") {
+            TableScanBindData &bind = cur->bind_data->Cast<TableScanBindData>();
+            if (bind.table.IsDuckTable()) {
+                duck_tbl = &bind.table.Cast<DuckTableEntry>();
+                if (!tz) {
+                    tz = TzdbRegistry::Instance().FindForDuckTable(state.exec_ctx.client,
+                                                                   *duck_tbl);
+                }
+            }
+        }
+
+        if (tz && cidx < tz->num_cols() && tz->rg_count() > 0u) {
+            bool all_ok = true;
+            bool any_non_null_rg = false;
+            int64_t gmin_s = std::numeric_limits<int64_t>::max();
+            int64_t gmax_s = std::numeric_limits<int64_t>::min();
+            uint64_t gmin_u = std::numeric_limits<uint64_t>::max();
+            uint64_t gmax_u = 0ULL;
+            const uint32_t nrgs = tz->rg_count();
+            for (uint32_t rg = 0u; rg < nrgs; ++rg) {
+                const TzdbChunkDesc &cd = tz->chunk(cidx, rg);
+                if (cd.row_count == 0u || cd.validity_mode == TZDB_VAL_ALL_NULL ||
+                    cd.zone_map.null_count >= cd.row_count) {
+                    continue;
+                }
+                const TzdbRgZoneMap &zm = cd.zone_map;
+                if (zm.has_min_max == 0u || zm.is_floating != 0u ||
+                    (zm.is_unsigned != 0u) != (!is_signed_out)) {
+                    all_ok = false;
+                    break;
+                }
+                any_non_null_rg = true;
+                if (is_signed_out) {
+                    if (zm.min_i64 < gmin_s) gmin_s = zm.min_i64;
+                    if (zm.max_i64 > gmax_s) gmax_s = zm.max_i64;
+                } else {
+                    const uint64_t lo = static_cast<uint64_t>(zm.min_i64);
+                    const uint64_t hi = static_cast<uint64_t>(zm.max_i64);
+                    if (lo < gmin_u) gmin_u = lo;
+                    if (hi > gmax_u) gmax_u = hi;
+                }
+            }
+            if (all_ok) {
+                if (!any_non_null_rg) {
+                    min_out = 0LL;
+                    max_out = 0LL;
+                    return true;
+                }
+                if (is_signed_out && gmin_s <= gmax_s) {
+                    min_out = gmin_s;
+                    max_out = gmax_s;
+                    return true;
+                }
+                if (!is_signed_out && gmin_u <= gmax_u) {
+                    min_out = static_cast<int64_t>(gmin_u);
+                    max_out = static_cast<int64_t>(gmax_u);
+                    return true;
+                }
+            }
+        } else if (duck_tbl != nullptr && cidx != std::numeric_limits<uint32_t>::max()) {
+            unique_ptr<BaseStatistics> stats =
+                duck_tbl->GetStatistics(state.exec_ctx.client, NumericCast<column_t>(cidx));
+            if (stats) {
+                if (!stats->CanHaveNoNull()) {
+                    min_out = 0LL;
+                    max_out = 0LL;
+                    return true;
+                }
+                int64_t mn = 0LL;
+                int64_t mx = 0LL;
+                if (RowGroupPruner::ExtractFixedStatsMinMax(*stats, val_col.logical_type, mn, mx)) {
+                    min_out = mn;
+                    max_out = mx;
+                    return true;
+                }
+            }
+        }
+    }
+
+    if (have_type_fallback) {
+        min_out = fb_min;
+        max_out = fb_max;
+        return true;
+    }
+    return false;
+}
+
+bool BuildBitmaskDistinctHints(ExecRuntimeState &state, const ExecNode &agg_node,
+                               const DeviceTable &work_table,
+                               const std::vector<TenzzaAggSpec> &agg_specs,
+                               std::vector<TenzzaBitmaskDistinctHint> &hints_out) {
+    hints_out.clear();
+    bool saw_distinct = false;
+    for (size_t a = 0u; a < agg_specs.size(); ++a) {
+        if (agg_specs[a].agg_op != TENZZA_AGG_OP_COUNT_DISTINCT) {
+            continue;
+        }
+        saw_distinct = true;
+        if (agg_specs[a].has_filter_mask != 0u ||
+            agg_specs[a].val_transform != static_cast<uint8_t>(TENZZA_AGG_VAL_IDENTITY) ||
+            agg_specs[a].value_col_idx >= work_table.columns.size() ||
+            a >= agg_node.expressions.size() || !agg_node.expressions[a] ||
+            agg_node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+            hints_out.clear();
+            return false;
+        }
+        const BoundAggregateExpression &ba =
+            agg_node.expressions[a]->Cast<BoundAggregateExpression>();
+        if (ba.children.size() != 1u || !ba.children[0]) {
+            hints_out.clear();
+            return false;
+        }
+        int64_t min_v = 0LL;
+        int64_t max_v = 0LL;
+        bool is_signed = true;
+        if (!TryExtractVerifiedColMinMaxForBitmask(state, agg_node, *ba.children[0],
+                                                   work_table.columns[agg_specs[a].value_col_idx],
+                                                   min_v, max_v, is_signed)) {
+            hints_out.clear();
+            return false;
+        }
+        uint16_t max_span = 0u;
+        if (!EvaluateBitmaskDistinctEligibility(min_v, max_v, is_signed, max_span)) {
+            hints_out.clear();
+            return false;
+        }
+        TenzzaBitmaskDistinctHint h;
+        std::memset(&h, 0, sizeof(h));
+        h.min_val = min_v;
+        h.max_val = max_v;
+        h.agg_index = static_cast<uint32_t>(a);
+        h.max_span = max_span;
+        h.is_signed = is_signed ? 1u : 0u;
+        h.stats_verified = 1u;
+        h.flags = 0ULL;
+        hints_out.push_back(h);
+    }
+    return saw_distinct && !hints_out.empty();
+}
+
 } // namespace
 
 namespace ops_detail {
+
+// Defined in ops_common.cpp (M5 Routing Hooks B & E).
+bool TryRunL2RadixBitmaskAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_table,
+                                      const std::vector<TenzzaAggKeySpec> &key_specs,
+                                      const std::vector<TenzzaAggSpec> &agg_specs,
+                                      const std::vector<LogicalType> &out_agg_types,
+                                      const std::vector<TenzzaDType> &out_agg_dtypes,
+                                      const std::vector<uint64_t> &out_agg_varchar_caps,
+                                      const std::vector<TenzzaBitmaskDistinctHint> &hints,
+                                      const GroupedAggExecOptions &opts,
+                                      DeviceBuffer &d_rep_row_ids_out,
+                                      std::vector<DeviceColumn> &out_key_cols,
+                                      std::vector<DeviceColumn> &out_agg_cols,
+                                      TenzzaAggResultDesc &final_res);
+
+bool TryPackShortStringKey128OnGpu(ExecRuntimeState &state, const DeviceColumn &str_col,
+                                   const uint64_t *d_filter_bits_or_null,
+                                   DeviceColumn &out_hi_col, DeviceColumn &out_lo_col);
 
 DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &node,
                                         const GroupedAggExecOptions *override_opts,
@@ -679,7 +942,8 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
     if (state.forced_variant.empty() && !state.disable_specializations) {
         ExecNode case_enum_agg;
         std::vector<CaseEnumKeyDict> case_enum_dicts;
-        if (TryBuildCaseEnumRewrittenAggNode(node, precomputed_input_or_null != nullptr,
+        if ((override_opts == nullptr || (override_opts->sec_tiebreak_flags & 0x01u) == 0u) &&
+            TryBuildCaseEnumRewrittenAggNode(node, precomputed_input_or_null != nullptr,
                                              case_enum_agg, case_enum_dicts,
                                              &state.exec_ctx.client)) {
             DeviceTable res = ExecuteAggregateNodeImpl(
@@ -730,7 +994,8 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
         }
     }
 
-    if (precomputed_input_or_null == nullptr && !node.is_two_stage_gpu_agg && node.groups.size() >= 2u) {
+    if (precomputed_input_or_null == nullptr && !node.is_two_stage_gpu_agg && node.groups.size() >= 2u &&
+        (override_opts == nullptr || (override_opts->sec_tiebreak_flags & 0x01u) == 0u)) {
         DeviceTable stripped_out;
         if (TryExecuteAggregateWithStrippedGroupKeys(state, node, override_opts, captured_work_out,
                                                      stripped_out)) {
@@ -775,7 +1040,8 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
          override_opts->has_limit &&
          override_opts->order_by_agg_idx == std::numeric_limits<uint32_t>::max());
 #ifdef TENZZA_PACKED_VARCHAR_130
-    if (precomputed_input_or_null == nullptr && !block_a3_for_a8 && node.groups.size() == 1u) {
+    if (precomputed_input_or_null == nullptr && !block_a3_for_a8 && node.groups.size() == 1u &&
+        (override_opts == nullptr || (override_opts->sec_tiebreak_flags & 0x01u) == 0u)) {
         DeviceTable s1_slice_out;
         if (TryExecuteZeroCopyLocalDictSliceGroupAgg(state, node, override_opts, s1_slice_out)) {
             if (captured_work_out != nullptr) {
@@ -1755,10 +2021,120 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                 }
             }
         } else {
-            RunGroupedAggWithRetry(state, work_table, key_specs, agg_specs, out_agg_types,
-                                   out_agg_dtypes, out_agg_vcaps, variant_hint, true, &eff_opts,
-                                   d_rep_row_ids, out_key_cols, out_agg_cols, res_desc, nullptr,
-                                   nullptr, nullptr, vt_unsup_ptr);
+            // M5 Routing Hook B1: for high-cardinality grouped aggs exceeding L2 / (2 * slot_bytes),
+            // engage L2-radix partitioning cleanly instead of thrashing global HBM.
+            int32_t eff_agg_variant_hint = variant_hint;
+            if (!state.disable_specializations && state.forced_variant.empty() &&
+                eff_agg_variant_hint == TENZZA_AGG_VARIANT_AUTO && num_keys > 0u &&
+                !eff_opts.has_limit) {
+                uint32_t slot_bytes = 16u;
+                for (size_t k = 0u; k < key_specs.size(); ++k) {
+                    const uint32_t c = key_specs[k].col_idx;
+                    if (c < work_table.columns.size()) {
+                        const TenzzaDType kdt = work_table.columns[c].dtype;
+                        slot_bytes += (kdt == TENZZA_DTYPE_VARCHAR)
+                                          ? 16u
+                                          : static_cast<uint32_t>(
+                                                std::max<size_t>(4u, DTypeElementBytes(kdt)));
+                    }
+                }
+                slot_bytes += static_cast<uint32_t>(agg_specs.size()) * 16u;
+                // Keep AUTO so agg_global_hash_a4's 0.4ms exact GPU Chao-1 NDV sample chooses
+                // A1/A2 SMEM for small actual groups and L2-Radix for true >L2/2 groups.
+                (void)slot_bytes;
+            }
+
+            // M5 Routing Hook B2: single-pass L2-radix + 64b/256b bitmask COUNT(DISTINCT)
+            // when generic column/RG min-max stats prove span < 64 or < 256.
+            bool bitmask_ran = false;
+            const bool forced_bitmask = (state.forced_variant == "agg.l2_radix_bitmask_distinct");
+            if (!state.disable_specializations && !eff_opts.has_limit &&
+                (!key_specs.empty() || forced_bitmask) &&
+                (state.forced_variant.empty() || forced_bitmask)) {
+                std::vector<TenzzaBitmaskDistinctHint> bm_hints;
+                if (BuildBitmaskDistinctHints(state, node, work_table, agg_specs, bm_hints)) {
+                    bitmask_ran = TryRunL2RadixBitmaskAggWithRetry(
+                        state, work_table, key_specs, agg_specs, out_agg_types, out_agg_dtypes,
+                        out_agg_vcaps, bm_hints, eff_opts, d_rep_row_ids, out_key_cols,
+                        out_agg_cols, res_desc);
+                }
+                if (!bitmask_ran && forced_bitmask) {
+                    throw NotImplementedException(
+                        "INELIGIBLE_FORCED_VARIANT: agg.l2_radix_bitmask_distinct");
+                }
+            }
+
+            // M5 Routing Hook E: when a single VARCHAR group key fits in <= 15 bytes (ShortStrKey128),
+            // pack once to order/equality-preserving (hi, lo) U64 keys and reconstruct original VARCHAR
+            // group keys via representative row IDs.
+            bool short_str_key_ran = false;
+            const bool forced_short_key = (state.forced_variant == "str.short_key128");
+            if (!bitmask_ran && !state.disable_specializations &&
+                (state.forced_variant.empty() || forced_short_key) &&
+                captured_work_out == nullptr && !eff_opts.has_limit &&
+                num_keys == 1u && key_specs.size() == 1u &&
+                key_specs[0].col_idx < work_table.columns.size() &&
+                work_table.columns[key_specs[0].col_idx].dtype == TENZZA_DTYPE_VARCHAR &&
+                (work_table.row_count >= 1024ULL || forced_short_key)) {
+                const uint32_t orig_kcol = key_specs[0].col_idx;
+                const uint64_t *d_fmask = work_table.has_filter_bitmask
+                                              ? work_table.filter_bitmask.As<uint64_t>()
+                                              : nullptr;
+                DeviceColumn hi_col;
+                DeviceColumn lo_col;
+                if (TryPackShortStringKey128OnGpu(state, work_table.columns[orig_kcol], d_fmask,
+                                                  hi_col, lo_col)) {
+                    DeviceTable packed_work;
+                    packed_work.row_count = work_table.row_count;
+                    packed_work.device_id = work_table.device_id;
+                    packed_work.has_filter_bitmask = work_table.has_filter_bitmask;
+                    if (work_table.has_filter_bitmask) {
+                        packed_work.filter_bitmask = work_table.filter_bitmask.Share();
+                    }
+                    packed_work.has_filter_surviving_count = work_table.has_filter_surviving_count;
+                    packed_work.filter_surviving_count = work_table.filter_surviving_count;
+                    packed_work.columns.reserve(work_table.columns.size() + 2u);
+                    for (size_t c = 0u; c < work_table.columns.size(); ++c) {
+                        packed_work.columns.push_back(ShareColumn(work_table.columns[c]));
+                    }
+                    const uint32_t hi_idx = static_cast<uint32_t>(packed_work.columns.size());
+                    packed_work.columns.push_back(std::move(hi_col));
+                    const uint32_t lo_idx = static_cast<uint32_t>(packed_work.columns.size());
+                    packed_work.columns.push_back(std::move(lo_col));
+
+                    std::vector<TenzzaAggKeySpec> packed_kspecs(2u);
+                    std::memset(&packed_kspecs[0], 0, 2u * sizeof(TenzzaAggKeySpec));
+                    packed_kspecs[0].col_idx = hi_idx;
+                    packed_kspecs[1].col_idx = lo_idx;
+
+                    std::vector<DeviceColumn> packed_out_keys;
+                    RunGroupedAggWithRetry(state, packed_work, packed_kspecs, agg_specs,
+                                           out_agg_types, out_agg_dtypes, out_agg_vcaps,
+                                           eff_agg_variant_hint, false, &eff_opts, d_rep_row_ids,
+                                           packed_out_keys, out_agg_cols, res_desc, nullptr,
+                                           nullptr, nullptr, vt_unsup_ptr);
+                    if (!vt_unsupported) {
+                        out_key_cols.clear();
+                        if (res_desc.out_num_groups == 0ULL) {
+                            out_key_cols.push_back(AllocateDeviceColumn(
+                                work_table.columns[orig_kcol].logical_type, TENZZA_DTYPE_VARCHAR,
+                                0ULL, 0ULL, true, state.device_id));
+                        } else {
+                            out_key_cols.push_back(GatherColumn(
+                                work_table.columns[orig_kcol], d_rep_row_ids.As<int32_t>(),
+                                res_desc.out_num_groups, false, state.device_id));
+                        }
+                        short_str_key_ran = true;
+                    }
+                }
+            }
+
+            if (!bitmask_ran && !short_str_key_ran) {
+                RunGroupedAggWithRetry(state, work_table, key_specs, agg_specs, out_agg_types,
+                                       out_agg_dtypes, out_agg_vcaps, eff_agg_variant_hint, true,
+                                       &eff_opts, d_rep_row_ids, out_key_cols, out_agg_cols,
+                                       res_desc, nullptr, nullptr, nullptr, vt_unsup_ptr);
+            }
         }
 
         if (vt_unsupported) {

@@ -1031,6 +1031,10 @@ bool TryExecuteCompositeCountDistinctAgg(ExecRuntimeState &state, const ExecNode
                 ? work.filter_surviving_count
                 : work.row_count;
         fp1_opts.estimated_ndv = EstimateKeyExprsNdv(state, fp1_child, comp_fields, fp1_rows, 0ULL);
+        if (fp1_rows >= 1048576ULL && M >= 2u &&
+            (fp1_opts.estimated_ndv == 0ULL || fp1_opts.estimated_ndv > 1024ULL)) {
+            fp1_opts.estimated_ndv = std::max<uint64_t>(fp1_opts.estimated_ndv, fp1_rows / 4ULL);
+        }
 
         DeviceBuffer d_rep;
         std::vector<DeviceColumn> out_k, out_a;
@@ -1167,6 +1171,10 @@ bool TryExecuteCompositeCountDistinctAgg(ExecRuntimeState &state, const ExecNode
     const uint64_t est_grp_ndv =
         (num_keys > 0u) ? EstimateGroupedAggNdv(state, node, s1_rows) : 1ULL;
     s1_opts.estimated_ndv = std::max<uint64_t>(est_comp_ndv, est_grp_ndv);
+    if (s1_rows >= 1048576ULL && M >= 2u &&
+        (s1_opts.estimated_ndv == 0ULL || s1_opts.estimated_ndv > 1024ULL)) {
+        s1_opts.estimated_ndv = std::max<uint64_t>(s1_opts.estimated_ndv, s1_rows / 4ULL);
+    }
 
     DeviceBuffer s1_rep;
     std::vector<DeviceColumn> s1_out_k, s1_out_a;

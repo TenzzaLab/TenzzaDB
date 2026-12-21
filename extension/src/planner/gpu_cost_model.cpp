@@ -236,6 +236,7 @@ bool IsStarJoinStageKind(const ExecNode &node) {
     case JoinType::RIGHT_ANTI:
     case JoinType::LEFT:
     case JoinType::RIGHT:
+    case JoinType::MARK:
         return true;
     default:
         return false;
@@ -1199,12 +1200,80 @@ bool EvaluateStarZeroMatBenefit(const GpuHardwareCostProfile &hw,
     }
 
     // Eliminating intermediate join row-ID + payload materialization saves ~24 B/row per stage.
+    // M5 partitioned zero-mat keeps probe lookups L2-resident even when build_ht_bytes > L2/2.
     const double saved_bytes = static_cast<double>(ClampRows(probe_rows)) *
                                static_cast<double>(num_dimension_joins) * 24.0;
+    const bool partitioned_zeromat =
+        ShouldUsePartitionedZeroMatJoin(hw, total_build_rows, 40u, probe_rows);
     const double l2_pressure_overhead =
-        (build_ht_bytes > SaturatingMul(l2, 4ULL)) ? static_cast<double>(build_ht_bytes) * 0.25 : 0.0;
+        partitioned_zeromat
+            ? static_cast<double>(build_ht_bytes) * 0.12
+            : ((build_ht_bytes > SaturatingMul(l2, 4ULL))
+                   ? static_cast<double>(build_ht_bytes) * 0.25
+                   : 0.0);
     return saved_bytes > l2_pressure_overhead &&
-           (probe_rows >= 16384ULL || num_dimension_joins >= 2u);
+           (probe_rows >= 4096ULL || num_dimension_joins >= 2u);
+}
+
+bool ShouldUseL2RadixAgg(const GpuHardwareCostProfile &hw,
+                         uint64_t estimated_groups,
+                         uint32_t slot_bytes) {
+    if (estimated_groups == 0ULL) {
+        return false;
+    }
+    const uint64_t l2 =
+        hw.l2_cache_bytes > 0ULL ? hw.l2_cache_bytes : kMinDefaultL2Bytes;
+    const uint64_t eff_slot = static_cast<uint64_t>(std::max<uint32_t>(16u, slot_bytes));
+    const uint64_t l2_half_groups = l2 / (2ULL * eff_slot);
+    return estimated_groups > l2_half_groups;
+}
+
+bool ShouldUsePartitionedZeroMatJoin(const GpuHardwareCostProfile &hw,
+                                     uint64_t build_rows,
+                                     uint32_t build_row_bytes,
+                                     uint64_t probe_rows) {
+    if (build_rows == 0ULL || probe_rows == 0ULL) {
+        return false;
+    }
+    const uint64_t l2 =
+        hw.l2_cache_bytes > 0ULL ? hw.l2_cache_bytes : kMinDefaultL2Bytes;
+    const uint64_t eff_row_bytes = static_cast<uint64_t>(std::max<uint32_t>(8u, build_row_bytes));
+    const uint64_t build_bytes = SaturatingMul(ClampRows(build_rows), eff_row_bytes);
+    return build_bytes > (l2 / 2ULL);
+}
+
+bool EvaluateBitmaskDistinctEligibility(int64_t min_val,
+                                        int64_t max_val,
+                                        bool is_signed,
+                                        uint16_t &max_span_out) {
+    max_span_out = 0u;
+    uint64_t span = 0ULL;
+    if (is_signed) {
+        if (max_val < min_val) {
+            return false;
+        }
+        span = static_cast<uint64_t>(max_val) - static_cast<uint64_t>(min_val);
+    } else {
+        const uint64_t u_min = static_cast<uint64_t>(min_val);
+        const uint64_t u_max = static_cast<uint64_t>(max_val);
+        if (u_max < u_min) {
+            return false;
+        }
+        span = u_max - u_min;
+    }
+    if (span < 64ULL) {
+        max_span_out = 64u;
+        return true;
+    }
+    if (span < 256ULL) {
+        max_span_out = 256u;
+        return true;
+    }
+    return false;
+}
+
+bool IsShortStringKey128Eligible(uint64_t max_str_len, uint64_t row_count) {
+    return row_count > 0ULL && max_str_len <= 15ULL;
 }
 
 bool EvaluateSipPushdownBenefit(const GpuHardwareCostProfile &hw,

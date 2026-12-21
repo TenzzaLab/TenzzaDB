@@ -298,13 +298,32 @@ inline int32_t ResolveCompressedOrFlatCol(const TenzzaColumnView &v, uint64_t ro
             const auto &fc = *entry->fixed_comp;
             // If lazy_flat is already cached in VRAM, or the column contains DELTA_FOR groups
             // (which require flat unpack), skip direct compressed scanning upfront.
+            const bool want_signed = IsSignedIntDType(dt);
+            const bool fc_w_ok =
+                (dt == TENZZA_DTYPE_BOOL)
+                    ? (fc.src_width == 1u)
+                    : (fc.src_width > 0u && fc.src_width <= want_w &&
+                       (fc.is_signed == want_signed ||
+                        (!fc.is_signed && want_signed && fc.src_width < want_w)));
             if (!fc.lazy_flat && !fc.has_delta_for && fc.total_rows >= row_count && fc.num_segs > 0u &&
-                fc.d_segs != nullptr && fc.src_width == want_w &&
-                !IsFloatDType(dt) &&
-                (dt == TENZZA_DTYPE_BOOL || fc.is_signed == IsSignedIntDType(dt))) {
+                fc.d_segs != nullptr && !IsFloatDType(dt) && fc_w_ok) {
                 bool all_supported = (fc.h_segs.size() == fc.num_segs);
+                uint64_t rle_rows = 0ULL;
+                uint64_t rle_runs = 0ULL;
                 for (uint32_t s = 0u; all_supported && s < fc.num_segs; ++s) {
-                    const uint8_t enc = fc.h_segs[s].encoding;
+                    const auto &hs = fc.h_segs[s];
+                    const uint8_t enc = hs.encoding;
+                    const bool seg_w_ok =
+                        (enc == TENZZA_FIXED_SEG_CONST_ALL_NULL) ||
+                        (dt == TENZZA_DTYPE_BOOL
+                             ? (hs.src_width == 1u || enc == TENZZA_FIXED_SEG_CONST_VAL)
+                             : (hs.src_width > 0u && hs.src_width <= want_w &&
+                                ((hs.is_signed != 0u) == want_signed ||
+                                 (hs.is_signed == 0u && want_signed && hs.src_width < want_w))));
+                    if (!seg_w_ok) {
+                        all_supported = false;
+                        break;
+                    }
                     if (enc == TENZZA_FIXED_SEG_CONST_VAL ||
                         enc == TENZZA_FIXED_SEG_CONST_ALL_NULL ||
                         enc == TENZZA_FIXED_SEG_UNCOMPRESSED ||
@@ -312,8 +331,13 @@ inline int32_t ResolveCompressedOrFlatCol(const TenzzaColumnView &v, uint64_t ro
                         continue;
                     }
                     if (enc == TENZZA_FIXED_SEG_RLE && fc.d_rle_prefix != nullptr) {
+                        rle_rows += static_cast<uint64_t>(hs.row_count);
+                        rle_runs += static_cast<uint64_t>(hs.entry_count);
                         continue;
                     }
+                    all_supported = false;
+                }
+                if (all_supported && rle_runs > 0ULL && rle_runs * 8ULL > rle_rows) {
                     all_supported = false;
                 }
                 if (all_supported) {

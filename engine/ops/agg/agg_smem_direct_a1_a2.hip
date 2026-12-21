@@ -890,7 +890,7 @@ int32_t ValidateAndResolvePlan(const TenzzaTableDesc *table, const TenzzaAggPlan
     if (table->num_cols > 0u && !table->cols) return TENZZA_AGG_ERR_INVALID_ARG;
     if (table->row_count >= static_cast<uint64_t>(kEmptyRowId)) return TENZZA_AGG_ERR_OVERFLOW;
     if (plan->variant_hint < TENZZA_AGG_VARIANT_AUTO ||
-        plan->variant_hint > TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT) {
+        plan->variant_hint > TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT) {
         return TENZZA_AGG_ERR_INVALID_ARG;
     }
 
@@ -1141,7 +1141,8 @@ int32_t ValidateAndResolvePlan(const TenzzaTableDesc *table, const TenzzaAggPlan
                 plan->d_global_filter_bitmask_or_null == nullptr &&
                 ctx.aggs.global_filter == nullptr && ctx.d_active_rows == nullptr &&
                 ctx.active_row_count == ctx.row_count && limit_sum_safe &&
-                needed_window >= 1ULL && needed_window <= 2048ULL && plan->order_desc != 0u &&
+                needed_window >= 1ULL && needed_window <= 2048ULL &&
+                ((plan->order_desc & 0x01u) != 0u) &&
                 ctx.row_count >= 262144ULL &&
                 (plan->vram_budget_bytes == 0ULL || plan->vram_budget_bytes >= (64ULL << 20))) {
                 int32_t k_ld_cand = -1;
@@ -1827,6 +1828,9 @@ int32_t DispatchResolvedVariant(const GaggResolvedContext &ctx, const TenzzaAggP
     case TENZZA_AGG_VARIANT_A6_SORT_RADIX257:     rc = RunA6SortRadix257(ctx, plan, result_inout, device_id, tracker); break;
     case TENZZA_AGG_VARIANT_A7_BLOOM_TOPK:        rc = RunA7BloomTopK(ctx, plan, result_inout, device_id, tracker); break;
     case TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT:   rc = RunA8UnorderedLimit(ctx, plan, result_inout, device_id, tracker); break;
+    case TENZZA_AGG_VARIANT_L2_RADIX:
+    case TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT:
+        rc = RunA4GlobalHash(ctx, plan, result_inout, device_id, tracker); break;
     default: return TENZZA_AGG_ERR_INVALID_ARG;
     }
     result_inout->peak_scratch_bytes = tracker.peak_bytes;

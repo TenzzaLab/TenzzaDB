@@ -450,9 +450,229 @@ bool TryExecuteTinyHostSortOrTopN(ExecRuntimeState &state, const ExecNode &node,
     return true;
 }
 
+// M5 Routing Hook D: Zero-materialization TinyAlu Sort-Key + Bounded Top-N with multi-key
+// tie-breakers and direct FIXED_COMP reads. Falls back cleanly on TENZZA_SORT_ERR_UNSUPPORTED.
+bool TryExecuteTinyAluTopNOnTable(ExecRuntimeState &state, const ExecNode &node,
+                                  const DeviceTable &input, DeviceTable &out_table) {
+    if (state.disable_specializations || node.kind != ExecNodeKind::TOP_N ||
+        !node.has_limit || node.limit_val <= 0LL || node.orders.empty() ||
+        node.orders.size() > TENZZA_SORT_MAX_KEYS || input.row_count == 0ULL) {
+        return false;
+    }
+    const bool forced_tiny_topn = (state.forced_variant == "sort.tiny_alu_topn");
+    if (!state.forced_variant.empty() && !forced_tiny_topn) {
+        return false;
+    }
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasSortTinyAluTopN()) {
+        return false;
+    }
+
+    const uint64_t offset_m =
+        (node.has_offset && node.offset_val > 0LL) ? static_cast<uint64_t>(node.offset_val) : 0ULL;
+    const uint64_t limit_k = static_cast<uint64_t>(node.limit_val);
+    if (offset_m >= input.row_count) {
+        state.RecordVariant("sort.tiny_alu_topn", "sort_tiny_alu_topn");
+        out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
+                                             state.device_id);
+        return true;
+    }
+
+    std::vector<idx_t> compact_src_slots;
+    std::unordered_map<idx_t, uint32_t> src_to_compact;
+    auto add_compact_col = [&](idx_t src_c, uint32_t &out_idx) -> bool {
+        if (src_c >= input.columns.size()) {
+            return false;
+        }
+        const DeviceColumn &col = input.columns[src_c];
+        if (col.IsNativeNested() || col.IsTransientDict() || col.IsIndexedStoreRef() ||
+            col.dtype > TENZZA_DTYPE_BOOL) {
+            return false;
+        }
+        std::unordered_map<idx_t, uint32_t>::const_iterator it = src_to_compact.find(src_c);
+        if (it != src_to_compact.end()) {
+            out_idx = it->second;
+            return true;
+        }
+        out_idx = static_cast<uint32_t>(compact_src_slots.size());
+        src_to_compact[src_c] = out_idx;
+        compact_src_slots.push_back(src_c);
+        return true;
+    };
+
+    const size_t nkeys = node.orders.size();
+    std::vector<TenzzaSortKeySpec> key_specs(nkeys);
+    std::vector<LoweredExprProgram> lowered_progs(nkeys);
+    std::vector<uint8_t> is_expr_key(nkeys, 0u);
+    bool any_expr_key = false;
+
+    for (size_t k = 0u; k < nkeys; ++k) {
+        const ExecOrderSpec &ord = node.orders[k];
+        if (!ord.expression || ExprContainsErrorFunction(*ord.expression)) {
+            return false;
+        }
+        CheckNonBinaryCollationOrThrow(*ord.expression);
+
+        std::memset(&key_specs[k], 0, sizeof(TenzzaSortKeySpec));
+        uint32_t fl = (ord.type == OrderType::DESCENDING) ? TENZZA_ORDER_DESC : TENZZA_ORDER_ASC;
+        if (ord.null_order == OrderByNullType::NULLS_LAST ||
+            ord.null_order == OrderByNullType::ORDER_DEFAULT) {
+            fl |= TENZZA_ORDER_NULLS_LAST;
+        } else {
+            fl |= TENZZA_ORDER_NULLS_FIRST;
+        }
+        key_specs[k].order_flags = fl;
+
+        const Expression &oe = *ord.expression;
+        if (oe.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+            idx_t found_c = 0;
+            if (!input.FindColumnByBinding(oe.Cast<BoundColumnRefExpression>().binding, found_c)) {
+                return false;
+            }
+            uint32_t cidx = 0u;
+            if (!add_compact_col(found_c, cidx)) {
+                return false;
+            }
+            key_specs[k].col_idx = cidx;
+        } else if (oe.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+            const idx_t found_c = oe.Cast<BoundReferenceExpression>().index;
+            uint32_t cidx = 0u;
+            if (!add_compact_col(found_c, cidx)) {
+                return false;
+            }
+            key_specs[k].col_idx = cidx;
+        } else {
+            ExprLoweringOptions lopts;
+            lopts.site = ExprLoweringSite::PROJECTION;
+            LoweredExprProgram lowered = ExprProgramLowerer::LowerExpression(oe, lopts);
+            if (!lowered.ok || lowered.uses_int128 || lowered.produces_varchar ||
+                !lowered.string_ops.empty() || lowered.program.collation_is_non_binary != 0u ||
+                lowered.program.num_instructions == 0u ||
+                lowered.program.num_instructions > 48u ||
+                lowered.program.max_live_regs > 8u || lowered.program.output_reg >= 8u ||
+                lowered.program.output_dtype > TENZZA_DTYPE_BOOL ||
+                lowered.inputs.size() > 8u) {
+                return false;
+            }
+            std::vector<uint8_t> remap(lowered.inputs.size(), 0u);
+            for (size_t i = 0u; i < lowered.inputs.size(); ++i) {
+                idx_t src_c = 0;
+                if (lowered.inputs[i].is_bound_ref) {
+                    src_c = lowered.inputs[i].ref_index;
+                } else if (!input.FindColumnByBinding(lowered.inputs[i].binding, src_c)) {
+                    return false;
+                }
+                uint32_t cidx = 0u;
+                if (!add_compact_col(src_c, cidx)) {
+                    return false;
+                }
+                remap[i] = static_cast<uint8_t>(cidx);
+            }
+            for (uint16_t pc = 0u; pc < lowered.program.num_instructions; ++pc) {
+                TenzzaExprInstr &ins = lowered.program.instructions[pc];
+                if (ins.opcode == TENZZA_EOP_STRING_PRED_REF) {
+                    return false;
+                }
+                if (ins.opcode == TENZZA_EOP_COLUMN) {
+                    if (ins.src0_reg >= remap.size()) {
+                        return false;
+                    }
+                    ins.src0_reg = remap[ins.src0_reg];
+                }
+            }
+            lowered_progs[k] = std::move(lowered);
+            is_expr_key[k] = 1u;
+            any_expr_key = true;
+            key_specs[k].col_idx = 0u;
+        }
+    }
+
+    if (compact_src_slots.empty() || compact_src_slots.size() > 16u) {
+        return false;
+    }
+
+    std::vector<TenzzaColumnView> compact_views;
+    compact_views.reserve(compact_src_slots.size());
+    for (size_t i = 0u; i < compact_src_slots.size(); ++i) {
+        compact_views.push_back(input.columns[compact_src_slots[i]].MakeView());
+    }
+
+    std::vector<const TenzzaExprProgramDesc *> prog_ptrs(nkeys, nullptr);
+    for (size_t k = 0u; k < nkeys; ++k) {
+        if (is_expr_key[k] != 0u) {
+            lowered_progs[k].program.num_inputs = static_cast<uint8_t>(compact_views.size());
+            prog_ptrs[k] = &lowered_progs[k].program;
+        }
+    }
+
+    TenzzaTableDesc compact_desc;
+    std::memset(&compact_desc, 0, sizeof(compact_desc));
+    compact_desc.num_cols = static_cast<uint32_t>(compact_views.size());
+    compact_desc.row_count = input.row_count;
+    compact_desc.cols = &compact_views[0];
+
+    const uint64_t out_cap = std::min<uint64_t>(limit_k, input.row_count - offset_m);
+    TenzzaSortPlanDesc plan;
+    std::memset(&plan, 0, sizeof(plan));
+    plan.num_keys = static_cast<uint32_t>(nkeys);
+    plan.stable_tiebreak = 1u;
+    plan.has_limit = 1u;
+    plan.limit_k = out_cap;
+    plan.offset_m = offset_m;
+    plan.keys = &key_specs[0];
+
+    DeviceBuffer d_out_ids(std::max<uint64_t>(1ULL, out_cap) * sizeof(uint32_t), state.device_id);
+    uint64_t out_count = 0ULL;
+    const uint64_t *d_filter =
+        input.has_filter_bitmask ? input.filter_bitmask.As<uint64_t>() : nullptr;
+
+    const int32_t rc = TryDispatchSortTinyAluTopN(
+        compact_desc, plan, any_expr_key ? &prog_ptrs[0] : nullptr, d_filter,
+        d_out_ids.As<uint32_t>(), &out_count, state.device_id);
+    if (rc == TENZZA_SORT_ERR_UNSUPPORTED) {
+        return false;
+    }
+    ThrowOnSortStatus(rc);
+
+    state.RecordVariant("sort.tiny_alu_topn", "sort_tiny_alu_topn");
+    state.RecordKernelLaunch(1ULL);
+
+    if (out_count == 0ULL) {
+        out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
+                                             state.device_id);
+        return true;
+    }
+
+    DeviceTable sorted;
+    sorted.row_count = out_count;
+    sorted.device_id = state.device_id;
+    sorted.bindings = node.output_bindings;
+    if (node.projection_map.empty()) {
+        sorted.columns.reserve(input.columns.size());
+        for (size_t c = 0u; c < input.columns.size(); ++c) {
+            sorted.columns.push_back(GatherColumn(input.columns[c], d_out_ids.As<int32_t>(),
+                                                  out_count, false, state.device_id));
+        }
+    } else {
+        sorted.columns.reserve(node.projection_map.size());
+        for (size_t i = 0u; i < node.projection_map.size(); ++i) {
+            const idx_t src_c = node.projection_map[i];
+            sorted.columns.push_back(GatherColumn(input.columns[src_c], d_out_ids.As<int32_t>(),
+                                                  out_count, false, state.device_id));
+        }
+    }
+    out_table = std::move(sorted);
+    return true;
+}
+
 } // namespace
 
 namespace ops_detail {
+
+// Defined in ops_common.cpp (M5 Routing Hook E).
+bool TryPackShortStringKey128OnGpu(ExecRuntimeState &state, const DeviceColumn &str_col,
+                                   const uint64_t *d_filter_bits_or_null,
+                                   DeviceColumn &out_hi_col, DeviceColumn &out_lo_col);
 
 DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &node,
                                         DeviceTable input) {
@@ -464,8 +684,17 @@ DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &no
         EnsureHostTableUploadedToGpu(state, input);
     }
 
-    // F12: Filter + inline E3 expression sort key + Top-N / Order-By fast path.
+    // M5 Routing Hook D: try TinyAlu Top-N FIRST (zero-mat fixed/expr sort keys + FIXED_COMP),
+    // falling back seamlessly on TENZZA_SORT_ERR_UNSUPPORTED.
     {
+        DeviceTable tiny_sorted;
+        if (TryExecuteTinyAluTopNOnTable(state, node, input, tiny_sorted)) {
+            return tiny_sorted;
+        }
+    }
+
+    // F12: Filter + inline E3 expression sort key + Top-N / Order-By fast path.
+    if (!state.disable_specializations) {
         DeviceTable expr_sorted;
         if (TryExecuteFusedExprSortOnTable(state, node, input, expr_sorted)) {
             return expr_sorted;
@@ -690,6 +919,39 @@ DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &no
     }
 
     CompactWideSortKeys(state, key_table, key_specs);
+
+    // M5 Routing Hook E: for single-key short VARCHAR ORDER BY / TOP-N where NULL placement
+    // matches ShortStrKey128's 0xFF NULL-last sentinel (or column has no NULLs), pack once into
+    // order-preserving (hi, lo) U64 keys for fast fixed-width radix sorting.
+    const bool forced_short_key = (state.forced_variant == "str.short_key128");
+    if (!state.disable_specializations &&
+        (state.forced_variant.empty() || forced_short_key) &&
+        key_specs.size() == 1u && key_table.columns.size() == 1u &&
+        key_table.columns[0].dtype == TENZZA_DTYPE_VARCHAR &&
+        (key_table.row_count >= 1024ULL || forced_short_key)) {
+        const uint32_t fl = key_specs[0].order_flags;
+        const bool is_desc = ((fl & TENZZA_ORDER_DESC) != 0u);
+        const bool nulls_last = ((fl & TENZZA_ORDER_NULLS_LAST) != 0u);
+        const bool null_order_exact =
+            !key_table.columns[0].has_nulls || (!is_desc && nulls_last) || (is_desc && !nulls_last);
+        if (null_order_exact) {
+            DeviceColumn hi_col;
+            DeviceColumn lo_col;
+            if (TryPackShortStringKey128OnGpu(state, key_table.columns[0], nullptr, hi_col,
+                                              lo_col)) {
+                key_table.columns.clear();
+                key_table.columns.push_back(std::move(hi_col));
+                key_table.columns.push_back(std::move(lo_col));
+                key_specs.resize(2u);
+                std::memset(&key_specs[0], 0, 2u * sizeof(TenzzaSortKeySpec));
+                key_specs[0].col_idx = 0u;
+                key_specs[0].order_flags = fl;
+                key_specs[1].col_idx = 1u;
+                key_specs[1].order_flags = fl;
+            }
+        }
+    }
+
     std::vector<TenzzaColumnView> key_views;
     const TenzzaTableDesc key_desc = BuildSortOrKeyTableDescFlexSafe(key_table, state.device_id, key_views);
 
@@ -775,7 +1037,8 @@ DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &no
 } // namespace ops_detail
 
 DeviceTable ExecuteSortOrTopNNode(ExecRuntimeState &state, const ExecNode &node) {
-    if (node.kind == ExecNodeKind::TOP_N) {
+    if (node.kind == ExecNodeKind::TOP_N && state.forced_variant != "sort.tiny_alu_topn" &&
+        state.forced_variant != "str.short_key128") {
         DeviceTable fused_out;
         try {
             if (TryExecuteTopNOverAggregate(state, node, fused_out)) {
@@ -803,7 +1066,7 @@ DeviceTable ExecuteSortOrTopNNode(ExecRuntimeState &state, const ExecNode &node)
     }
     DeviceTable fallback_child;
     bool has_fallback_child = false;
-    {
+    if (!state.disable_specializations && state.forced_variant != "sort.tiny_alu_topn") {
         DeviceTable fused_expr_out;
         try {
             if (TryExecuteFusedExprSortTopN(state, node, fused_expr_out, &fallback_child,

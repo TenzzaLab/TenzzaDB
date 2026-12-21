@@ -191,6 +191,8 @@ struct GroupedAggExecOptions {
     uint32_t order_by_agg_idx;
     bool order_desc;
     uint64_t min_group_count;
+    uint8_t sec_tiebreak_flags;
+    uint8_t sec_tiebreak_key_idx;
 
     GroupedAggExecOptions()
         : estimated_ndv(0ULL),
@@ -199,7 +201,9 @@ struct GroupedAggExecOptions {
           offset_m(0ULL),
           order_by_agg_idx(std::numeric_limits<uint32_t>::max()),
           order_desc(false),
-          min_group_count(0ULL) {}
+          min_group_count(0ULL),
+          sec_tiebreak_flags(0u),
+          sec_tiebreak_key_idx(0u) {}
 };
 
 struct CapturedAggWorkTable {

@@ -11,6 +11,7 @@
 
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_tpch_ops.hpp"
+#include "planner/gpu_cost_model.hpp"
 #include "abi/engine_loader.hpp"
 #include "abi/ops_dispatch.hpp"
 #include "executor/fragment_subtree_multi_agg_internal.hpp"
@@ -236,6 +237,11 @@ bool TryMapStarJoinStage(const ExecNode &node, TenzzaJoinKind &out_kind, bool &o
         out_fixed_dir = true;
         out_build_is_left = true;
         break;
+    case JoinType::MARK:
+        out_kind = TENZZA_JOIN_MARK;
+        out_fixed_dir = true;
+        out_build_is_left = false;
+        break;
     default:
         return false;
     }
@@ -425,11 +431,13 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
     }
 
     int32_t join_variant_hint = TENZZA_JOIN_VARIANT_AUTO;
-    if (!state.forced_variant.empty()) {
+    const bool forced_part_zeromat = (state.forced_variant == "join.partitioned_zeromat");
+    if (!state.forced_variant.empty() && !forced_part_zeromat) {
         if (TryParseForcedJoinVariant(state.forced_variant, join_variant_hint)) {
             if (!IsCoreJoinVariant(join_variant_hint)) return false;
         } else if (!(state.forced_variant == "agg.a0_tree_rle" && agg_node.groups.empty()) &&
-                   !(state.forced_variant == "agg.a4_global_hash" && !agg_node.groups.empty())) {
+                   !(state.forced_variant == "agg.a4_global_hash" && !agg_node.groups.empty()) &&
+                   !(state.forced_variant == "agg.l2_radix" && !agg_node.groups.empty())) {
             return false;
         }
     }
@@ -1120,7 +1128,51 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
     std::memset(&agg_res, 0, sizeof(agg_res));
     std::memset(&join_res, 0, sizeof(join_res));
 
+    // M5 Routing Hook C: for 1-stage INNER/LEFT/SEMI/ANTI/MARK join->agg sinks, try
+    // `tenzza_join_partitioned_zeromat_eval` FIRST (setting TENZZA_JOIN_PLAN_FLAG_PARTITIONED_ZEROMAT
+    // when build working set exceeds L2 / 2, or broadcast zero-mat when smaller), falling back
+    // seamlessly to `join_core_eval` / materialized join+agg on TENZZA_ERR_UNSUPPORTED.
+    const GpuHardwareCostProfile hw_prof = QueryGpuHardwareCostProfile(state.device_id);
+    if (nk > 0u && !state.disable_specializations &&
+        (state.forced_variant.empty() || state.forced_variant == "agg.l2_radix" ||
+         forced_part_zeromat)) {
+        uint32_t slot_bytes = 16u + na * 16u;
+        for (uint32_t k = 0u; k < nk; ++k) {
+            slot_bytes += (out_key_dtypes[k] == TENZZA_DTYPE_VARCHAR)
+                              ? 16u
+                              : static_cast<uint32_t>(
+                                    std::max<size_t>(4u, DTypeElementBytes(out_key_dtypes[k])));
+        }
+        if (state.forced_variant == "agg.l2_radix") {
+            agg_plan.variant_hint = TENZZA_AGG_VARIANT_L2_RADIX;
+        }
+        (void)slot_bytes;
+    }
+    bool try_part_zeromat = false;
+    TenzzaJoinPlanDesc part_zm_plan = stage_plans[0];
+    if ((S == 1u) && !state.disable_specializations && api.HasJoinPartitionedZeroMat() &&
+        (state.forced_variant.empty() || forced_part_zeromat ||
+         state.forced_variant == "agg.l2_radix")) {
+        uint32_t build_row_bytes = 16u;
+        for (size_t c = 0u; c < build_tables[0].columns.size(); ++c) {
+            const TenzzaDType bdt = build_tables[0].columns[c].dtype;
+            build_row_bytes += (bdt == TENZZA_DTYPE_VARCHAR)
+                                   ? 24u
+                                   : static_cast<uint32_t>(
+                                         std::max<size_t>(1u, DTypeElementBytes(bdt)));
+        }
+        const bool need_part = ShouldUsePartitionedZeroMatJoin(
+            hw_prof, build_tables[0].row_count, build_row_bytes, probe_table.row_count);
+        if (forced_part_zeromat || need_part) {
+            part_zm_plan.plan_flags |= TENZZA_JOIN_PLAN_FLAG_PARTITIONED_ZEROMAT;
+            try_part_zeromat = true;
+        } else if (stage_plans[0].join_kind == TENZZA_JOIN_MARK) {
+            try_part_zeromat = true;
+        }
+    }
+
     bool dispatched_ok = false;
+    bool used_part_zeromat = false;
     for (int attempt = 0; attempt < 8; ++attempt) {
         out_key_cols.clear();
         out_key_cols.reserve(nk);
@@ -1151,12 +1203,35 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
         std::memset(&join_res, 0, sizeof(join_res));
         join_res.chained_agg_result_or_null = &agg_res;
 
-        const int32_t rc =
-            (S == 1u)
-                ? api.join_core_eval(&build_descs[0], &probe_desc, &stage_plans[0],
-                                             &join_res, state.device_id)
-                : api.join_chained_probe(&build_descs[0], S, &probe_desc, &stage_plans[0],
-                                                 &join_res, state.device_id);
+        int32_t rc = TENZZA_JOIN_ERR_UNSUPPORTED;
+        if (try_part_zeromat) {
+            rc = api.join_partitioned_zeromat_eval(&build_descs[0], &probe_desc, &part_zm_plan,
+                                                   &agg_plan, &agg_res, state.device_id);
+            if (rc == TENZZA_JOIN_OK) {
+                used_part_zeromat = true;
+            } else if (rc == TENZZA_JOIN_ERR_UNSUPPORTED) {
+                if (forced_part_zeromat) {
+                    return false;
+                }
+                try_part_zeromat = false;
+            }
+        }
+        if (!used_part_zeromat && rc == TENZZA_JOIN_ERR_UNSUPPORTED) {
+            for (uint32_t s = 0u; s < S; ++s) {
+                if (stages[s].join_kind == TENZZA_JOIN_MARK) {
+                    return false;
+                }
+            }
+            if (agg_plan.variant_hint == TENZZA_AGG_VARIANT_L2_RADIX &&
+                state.forced_variant.empty()) {
+                agg_plan.variant_hint = TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
+            }
+            rc = (S == 1u)
+                     ? api.join_core_eval(&build_descs[0], &probe_desc, &stage_plans[0], &join_res,
+                                          state.device_id)
+                     : api.join_chained_probe(&build_descs[0], S, &probe_desc, &stage_plans[0],
+                                              &join_res, state.device_id);
+        }
         if (rc == TENZZA_JOIN_ERR_BUFFER_TOO_SMALL) {
             bool grew = false;
             if (nk > 0u && agg_res.out_num_groups > gcap) {
@@ -1193,9 +1268,17 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
         return false;
     }
 
-    RecordExecutedJoinVariant(state, join_res.executed_variant);
+    if (used_part_zeromat) {
+        state.RecordVariant("join.partitioned_zeromat", "hash_join_partitioned_zeromat");
+    } else {
+        RecordExecutedJoinVariant(state, join_res.executed_variant);
+    }
     if (nk == 0u) {
         state.RecordVariant("agg.a0_tree_rle", "ungrouped_fixed_aggregate");
+    } else if (agg_res.executed_variant == TENZZA_AGG_VARIANT_L2_RADIX) {
+        state.RecordVariant("agg.l2_radix", "grouped_agg_l2_radix");
+    } else if (agg_res.executed_variant == TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT) {
+        state.RecordVariant("agg.l2_radix_bitmask_distinct", "grouped_agg_l2_radix_bitmask");
     } else {
         state.RecordVariant("agg.a4_global_hash", "grouped_aggregate_scan");
     }

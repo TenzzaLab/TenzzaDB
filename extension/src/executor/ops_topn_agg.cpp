@@ -1167,15 +1167,83 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
         return false;
     }
 
+    // Detect exact 2-key `(primary_agg, secondary_group_key)` tie-breaker supported natively by
+    // A7 (`agg_bloom_topk.hip` via `plan._pad[0..1]`), avoiding 4x candidate oversampling and
+    // redundant post-SortV2 / host tie-boundary syncs.
+    bool sec_tiebreak_exact = false;
+    uint8_t sec_tb_flags = 0u;
+    uint8_t sec_tb_key_idx = 0u;
+    if (topn_node.orders.size() == 2u && topn_node.orders[1].expression &&
+        num_keys <= 255u) {
+        const ExecOrderSpec &ord1 = topn_node.orders[1];
+        const Expression *ord1_expr = ord1.expression.get();
+        bool map_ok = true;
+        for (size_t p = 0u; p < proj_chain.size() && map_ok; ++p) {
+            const ExecNode *pn = proj_chain[p];
+            const Expression *mapped = nullptr;
+            if (ord1_expr && ord1_expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                const BoundColumnRefExpression &cr = ord1_expr->Cast<BoundColumnRefExpression>();
+                for (size_t i = 0u; i < pn->output_bindings.size() && i < pn->expressions.size(); ++i) {
+                    if (pn->output_bindings[i] == cr.binding) {
+                        mapped = pn->expressions[i].get();
+                        break;
+                    }
+                }
+            } else if (ord1_expr && ord1_expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+                const BoundReferenceExpression &br = ord1_expr->Cast<BoundReferenceExpression>();
+                if (br.index < pn->expressions.size()) {
+                    mapped = pn->expressions[br.index].get();
+                }
+            }
+            if (!mapped) {
+                map_ok = false;
+                break;
+            }
+            ord1_expr = mapped;
+        }
+        size_t resolved_k = num_keys;
+        if (map_ok && ord1_expr) {
+            if (ord1_expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                const BoundColumnRefExpression &kr = ord1_expr->Cast<BoundColumnRefExpression>();
+                for (size_t k = 0u; k < num_keys && k < agg_node->output_bindings.size(); ++k) {
+                    if (agg_node->output_bindings[k] == kr.binding) {
+                        resolved_k = k;
+                        break;
+                    }
+                }
+            } else if (ord1_expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+                const BoundReferenceExpression &kbr = ord1_expr->Cast<BoundReferenceExpression>();
+                if (kbr.index < num_keys) {
+                    resolved_k = kbr.index;
+                }
+            }
+        }
+        if (resolved_k < num_keys && resolved_k < agg_node->output_types.size() &&
+            ord1.expression->return_type == agg_node->output_types[resolved_k]) {
+            TenzzaDType sec_dt = TENZZA_DTYPE_I64;
+            if (TryMapLogicalTypeToBridgeDType(agg_node->output_types[resolved_k], sec_dt) &&
+                sec_dt <= TENZZA_DTYPE_VARCHAR) {
+                sec_tiebreak_exact = true;
+                sec_tb_key_idx = static_cast<uint8_t>(resolved_k);
+                sec_tb_flags = static_cast<uint8_t>(
+                    0x01u | ((ord1.type == OrderType::DESCENDING) ? 0x02u : 0u) |
+                    ((ord1.null_order == OrderByNullType::NULLS_FIRST) ? 0x04u : 0u));
+            }
+        }
+    }
+
     GroupedAggExecOptions a7_opts;
     a7_opts.has_limit = true;
     a7_opts.order_by_agg_idx = order_agg_idx;
     a7_opts.order_desc = (ord0.type == OrderType::DESCENDING);
     const uint64_t need_top = limit_k + offset_m;
+    const bool use_direct_a7_limit = !multi_key || sec_tiebreak_exact;
     const uint64_t cand_k =
-        multi_key ? std::max<uint64_t>(need_top + 256ULL, need_top * 4ULL) : limit_k;
+        use_direct_a7_limit ? limit_k : std::max<uint64_t>(need_top + 256ULL, need_top * 4ULL);
     a7_opts.limit_k = cand_k;
-    a7_opts.offset_m = multi_key ? 0ULL : offset_m;
+    a7_opts.offset_m = use_direct_a7_limit ? offset_m : 0ULL;
+    a7_opts.sec_tiebreak_flags = sec_tiebreak_exact ? sec_tb_flags : 0u;
+    a7_opts.sec_tiebreak_key_idx = sec_tiebreak_exact ? sec_tb_key_idx : 0u;
 
     // Snapshot variant telemetry so if multi-key tie-boundary check falls back to full A4+SortV2,
     // we do not leave a stale agg.a7_bloom_topk entry in executed_variants.
@@ -1185,7 +1253,8 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
 
     std::vector<SingletonSecOrderTarget> singleton_sec_targets;
     const bool singleton_eligible =
-        multi_key && a7_opts.order_desc && need_top > 0ULL && need_top <= 4096ULL &&
+        !use_direct_a7_limit && multi_key && a7_opts.order_desc && need_top > 0ULL &&
+        need_top <= 4096ULL &&
         TryPrepareSingletonTieBreakPlan(topn_node, proj_chain, *agg_node, order_agg_idx,
                                         singleton_sec_targets);
     CapturedAggWorkTable captured_work;
@@ -1205,7 +1274,7 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
         return stage;
     };
 
-    if (!multi_key) {
+    if (use_direct_a7_limit) {
         DeviceTable stage = apply_proj_chain(std::move(agg_out));
         if (topn_node.projection_map.empty()) {
             stage.bindings = topn_node.output_bindings;

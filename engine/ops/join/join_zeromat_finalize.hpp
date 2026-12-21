@@ -57,7 +57,9 @@ __global__ void FinalizeZeroMatFixedKeyKernel(ZeroMatAggCtxDev c, uint64_t ng, u
             bool ok = false;
             if (ks.is_expr) {
                 uint64_t v = 0ULL; tenzza::expr::ExprStrSlice sl{};
-                EvalExprBundle(*ks.expr, c.cols, rids, v, sl, ok, nullptr);
+                if (!EvalZeroMatTinyExpr64(ks.tiny_expr, ks.tiny_tbl_idx, rids, v, ok, nullptr)) {
+                    EvalExprBundle(*ks.expr, c.cols, rids, v, sl, ok, nullptr);
+                }
                 tenzza::expr::StoreScalar64ToCol(dst, ks.dtype, g, ok ? v : 0ULL);
             } else {
                 const auto &kc = c.raw_kcols[ki]; const int32_t r = rids[c.raw_ktbl[ki]];
@@ -319,6 +321,62 @@ inline void TryClassifyFastZeroMatExpr(const InlineExprBundle &b,
     }
 }
 
+inline bool TryCompileSingleTableZeroMatTinyAlu(const TenzzaExprProgramDesc &prog,
+                                                const std::vector<TenzzaColumnView> &cflat,
+                                                const std::vector<uint8_t> &ctbl,
+                                                int32_t device_id,
+                                                std::vector<std::shared_ptr<void>> &pins,
+                                                tenzza::expr::tiny::TinyAluProgV2 &out,
+                                                uint8_t &tbl_out) {
+    tbl_out = 0u;
+    if (prog.num_instructions == 0u ||
+        prog.num_instructions > tenzza::expr::tiny::kTinyV2MaxInstrs) {
+        return false;
+    }
+    TenzzaExprProgramDesc remapped = prog;
+    std::vector<TenzzaColumnView> local_cols;
+    std::vector<uint32_t> orig_indices;
+    int32_t found_tbl = -1;
+    uint64_t tbl_rows = 0ULL;
+    for (uint16_t pc = 0u; pc < prog.num_instructions; ++pc) {
+        auto &ins = remapped.instructions[pc];
+        if (ins.opcode != TENZZA_EOP_COLUMN) continue;
+        if (ins.src0_reg >= cflat.size()) return false;
+        const int32_t t = static_cast<int32_t>(ctbl[ins.src0_reg]);
+        if (found_tbl < 0) {
+            found_tbl = t;
+            tbl_rows = cflat[ins.src0_reg].row_count;
+        } else if (found_tbl != t) {
+            return false; // Multi-table expression uses general InlineExprBundle fallback
+        }
+        uint32_t mapped_idx = UINT32_MAX;
+        for (uint32_t i = 0u; i < orig_indices.size(); ++i) {
+            if (orig_indices[i] == ins.src0_reg) { mapped_idx = i; break; }
+        }
+        if (mapped_idx == UINT32_MAX) {
+            if (local_cols.size() >= tenzza::expr::tiny::kTinyV2MaxInputs) return false;
+            mapped_idx = static_cast<uint32_t>(local_cols.size());
+            orig_indices.push_back(ins.src0_reg);
+            local_cols.push_back(cflat[ins.src0_reg]);
+        }
+        ins.src0_reg = static_cast<uint8_t>(mapped_idx);
+    }
+    if (found_tbl < 0) {
+        if (cflat.empty()) return false;
+        found_tbl = 0;
+        tbl_rows = cflat[0].row_count;
+    }
+    remapped.num_inputs = static_cast<uint8_t>(local_cols.size());
+    bool used_comp = false;
+    if (!tenzza::expr::tiny::TryCompileTinyAluProgV2(
+            remapped, local_cols.empty() ? nullptr : local_cols.data(),
+            static_cast<uint32_t>(local_cols.size()), tbl_rows, device_id, pins, out, used_comp)) {
+        return false;
+    }
+    tbl_out = static_cast<uint8_t>(found_tbl);
+    return true;
+}
+
 int32_t PrepareZeroMatHost(const TenzzaJoinPlanDesc *plan, TenzzaJoinResultDesc *res,
                            const std::vector<TenzzaColumnView> &cflat,
                            const std::vector<uint8_t> &ctbl, uint32_t ntables, OwnedTempPool &pool,
@@ -334,7 +392,8 @@ int32_t PrepareZeroMatHost(const TenzzaJoinPlanDesc *plan, TenzzaJoinResultDesc 
     o.gfmask = ap->d_global_filter_bitmask_or_null;
     o.gcap = o.nk ? std::max<uint64_t>(1ULL, ar->capacity_groups) : 1ULL;
     o.ht_cap = o.nk ? NextPow2(std::max<uint64_t>(128ULL, o.gcap * 2ULL)) : 1ULL;
-    o.keys.resize(o.nk); o.rkcols.resize(o.nk); o.rktbl.assign(o.nk, 0u); o.kexpr_idx.assign(o.nk, -1);
+    o.keys.resize(o.nk); o.rkcols.resize(o.nk); o.rktbl.assign(o.nk, 0u);
+    o.kexpr_idx.assign(o.nk, -1); o.k_tiny_idx.assign(o.nk, -1);
 
     for (uint32_t k = 0u; k < o.nk; ++k) {
         const auto &ks = ap->keys[k];
@@ -347,6 +406,14 @@ int32_t PrepareZeroMatHost(const TenzzaJoinPlanDesc *plan, TenzzaJoinResultDesc 
             if (rc != TENZZA_JOIN_OK) return rc;
             o.keys[k].is_expr = 1u; o.keys[k].dtype = b.prog.output_dtype;
             o.kexpr_idx[k] = static_cast<int32_t>(o.kexprs.size()); o.kexprs.push_back(b);
+            tenzza::expr::tiny::TinyAluProgV2 tp{};
+            uint8_t ttbl = 0u;
+            if (TryCompileSingleTableZeroMatTinyAlu(*ks.expr_program_or_null, cflat, ctbl,
+                                                    pool.device, pool.fixed_pins, tp, ttbl)) {
+                o.keys[k].tiny_tbl_idx = ttbl;
+                o.k_tiny_idx[k] = static_cast<int32_t>(o.tiny_kexprs.size());
+                o.tiny_kexprs.push_back(tp);
+            }
         } else {
             TENZZA_HJ_CHK(ks.col_idx >= cflat.size(), TENZZA_JOIN_ERR_INVALID_ARG);
             const int32_t rc = BuildJoinKeyColumnDev(cflat[ks.col_idx], cflat[ks.col_idx].row_count, 1u, pool, o.rkcols[k]);
@@ -356,7 +423,10 @@ int32_t PrepareZeroMatHost(const TenzzaJoinPlanDesc *plan, TenzzaJoinResultDesc 
         }
         TENZZA_HJ_CHK(ar->out_key_cols && ar->out_key_cols[k].dtype != static_cast<int32_t>(o.keys[k].dtype), TENZZA_JOIN_ERR_INVALID_ARG);
     }
-    o.aggs.resize(o.na); o.aexpr_idx.assign(o.na, -1);
+    o.use_short_str_key0 =
+        (o.nk == 1u && o.keys[0].is_expr == 0u && o.keys[0].dtype == TENZZA_DTYPE_VARCHAR);
+
+    o.aggs.resize(o.na); o.aexpr_idx.assign(o.na, -1); o.a_tiny_idx.assign(o.na, -1);
     for (uint32_t a = 0u; a < o.na; ++a) {
         const auto &as = ap->aggs[a];
         TENZZA_HJ_CHK(as.collation_is_non_binary != 0u, TENZZA_JOIN_ERR_NON_BINARY_COLLATION);
@@ -377,6 +447,16 @@ int32_t PrepareZeroMatHost(const TenzzaJoinPlanDesc *plan, TenzzaJoinResultDesc 
                 d.has_expr = 1u; d.in_dt = b.prog.output_dtype;
                 TryClassifyFastZeroMatExpr(b, cflat, d);
                 o.aexpr_idx[a] = static_cast<int32_t>(o.aexprs.size()); o.aexprs.push_back(b);
+                if (d.fast_expr_kind == kZmFastExprNone) {
+                    tenzza::expr::tiny::TinyAluProgV2 tp{};
+                    uint8_t ttbl = 0u;
+                    if (TryCompileSingleTableZeroMatTinyAlu(*as.expr_input_or_null, cflat, ctbl,
+                                                            pool.device, pool.fixed_pins, tp, ttbl)) {
+                        d.tiny_tbl_idx = ttbl;
+                        o.a_tiny_idx[a] = static_cast<int32_t>(o.tiny_aexprs.size());
+                        o.tiny_aexprs.push_back(tp);
+                    }
+                }
             } else {
                 TENZZA_HJ_CHK(as.value_col_idx >= cflat.size(), TENZZA_JOIN_ERR_INVALID_ARG);
                 d.col_idx = as.value_col_idx; d.in_dt = static_cast<uint8_t>(cflat[as.value_col_idx].dtype);
@@ -406,8 +486,12 @@ bool AddZeroMatScratch(const PreparedZeroMatHost &z, size_t &need) {
                                       static_cast<uint32_t *>(nullptr), static_cast<size_t>(z.gcap) + 1u, nullptr);
     return AddAligned(need, z.nk, sizeof(ZeroMatKeySpecDev)) && AddAligned(need, z.nk, sizeof(JoinKeyColumnDevice)) &&
            AddAligned(need, z.nk, 1u) && AddAligned(need, z.kexprs.size(), sizeof(InlineExprBundle)) &&
+           AddAligned(need, z.tiny_kexprs.size(), sizeof(tenzza::expr::tiny::TinyAluProgV2)) &&
            AddAligned(need, z.na, sizeof(ZeroMatAggSpecDev)) && AddAligned(need, z.aexprs.size(), sizeof(InlineExprBundle)) &&
-           AddAligned(need, z.ht_cap, sizeof(ZeroMatGroupSlot)) && AddAligned(need, z.gcap * kMaxTablesInChain, sizeof(int32_t)) &&
+           AddAligned(need, z.tiny_aexprs.size(), sizeof(tenzza::expr::tiny::TinyAluProgV2)) &&
+           AddAligned(need, z.ht_cap, sizeof(ZeroMatGroupSlot)) &&
+           AddAligned(need, z.use_short_str_key0 ? z.ht_cap : 0ULL, sizeof(uint64_t)) &&
+           AddAligned(need, z.gcap * kMaxTablesInChain, sizeof(int32_t)) &&
            AddAligned(need, z.gcap * z.na, sizeof(ZeroMatAggSlot)) && AddAligned(need, 4u, sizeof(uint32_t)) &&
            AddAligned(need, z.gcap + 1ULL, sizeof(uint32_t)) && AddAligned(need, std::max<size_t>(4096u, sb), 1u);
 }
@@ -417,27 +501,43 @@ int32_t SetupZeroMatDevice(PreparedZeroMatHost &z, const MultiTableColDev *d_col
     std::memset(&c, 0, sizeof(c));
     if (!z.enabled) return TENZZA_JOIN_OK;
     auto *dk = z.kexprs.empty() ? nullptr : ba.Alloc<InlineExprBundle>(z.kexprs.size());
+    auto *dtk = z.tiny_kexprs.empty() ? nullptr : ba.Alloc<tenzza::expr::tiny::TinyAluProgV2>(z.tiny_kexprs.size());
     auto *da = z.aexprs.empty() ? nullptr : ba.Alloc<InlineExprBundle>(z.aexprs.size());
+    auto *dta = z.tiny_aexprs.empty() ? nullptr : ba.Alloc<tenzza::expr::tiny::TinyAluProgV2>(z.tiny_aexprs.size());
     auto *dkeys = z.nk ? ba.Alloc<ZeroMatKeySpecDev>(z.nk) : nullptr;
     auto *drk = z.nk ? ba.Alloc<JoinKeyColumnDevice>(z.nk) : nullptr;
     auto *drt = z.nk ? ba.Alloc<uint8_t>(z.nk) : nullptr;
     auto *daggs = ba.Alloc<ZeroMatAggSpecDev>(z.na);
     auto *dgsl = z.nk ? ba.Alloc<ZeroMatGroupSlot>(z.ht_cap) : nullptr;
+    auto *dgk1 = (z.nk && z.use_short_str_key0) ? ba.Alloc<uint64_t>(z.ht_cap) : nullptr;
     auto *dgrp = z.nk ? ba.Alloc<int32_t>(z.gcap * kMaxTablesInChain) : nullptr;
     auto *dst = ba.Alloc<ZeroMatAggSlot>(z.gcap * z.na);
     auto *dctrl = ba.Alloc<uint32_t>(4u);
     TENZZA_HJ_CHK(!daggs || !dst || !dctrl || (!z.kexprs.empty() && !dk) || (!z.aexprs.empty() && !da) ||
-                (z.nk && (!dkeys || !drk || !drt || !dgsl || !dgrp)), TENZZA_JOIN_ERR_DEVICE_ALLOC);
-    for (uint32_t k = 0u; k < z.nk; ++k) if (z.kexpr_idx[k] >= 0) z.keys[k].expr = dk + z.kexpr_idx[k];
-    for (uint32_t a = 0u; a < z.na; ++a) if (z.aexpr_idx[a] >= 0) z.aggs[a].expr = da + z.aexpr_idx[a];
-    TENZZA_HJ_CHK(!H2DAsync(dk, z.kexprs.data(), z.kexprs.size(), st) || !H2DAsync(da, z.aexprs.data(), z.aexprs.size(), st) ||
+                (!z.tiny_kexprs.empty() && !dtk) || (!z.tiny_aexprs.empty() && !dta) ||
+                (z.nk && (!dkeys || !drk || !drt || !dgsl || !dgrp || (z.use_short_str_key0 && !dgk1))),
+                TENZZA_JOIN_ERR_DEVICE_ALLOC);
+    for (uint32_t k = 0u; k < z.nk; ++k) {
+        if (z.kexpr_idx[k] >= 0) z.keys[k].expr = dk + z.kexpr_idx[k];
+        if (z.k_tiny_idx[k] >= 0) z.keys[k].tiny_expr = dtk + z.k_tiny_idx[k];
+    }
+    for (uint32_t a = 0u; a < z.na; ++a) {
+        if (z.aexpr_idx[a] >= 0) z.aggs[a].expr = da + z.aexpr_idx[a];
+        if (z.a_tiny_idx[a] >= 0) z.aggs[a].tiny_expr = dta + z.a_tiny_idx[a];
+    }
+    TENZZA_HJ_CHK(!H2DAsync(dk, z.kexprs.data(), z.kexprs.size(), st) ||
+                !H2DAsync(dtk, z.tiny_kexprs.data(), z.tiny_kexprs.size(), st) ||
+                !H2DAsync(da, z.aexprs.data(), z.aexprs.size(), st) ||
+                !H2DAsync(dta, z.tiny_aexprs.data(), z.tiny_aexprs.size(), st) ||
                 !H2DAsync(dkeys, z.keys.data(), z.nk, st) || !H2DAsync(drk, z.rkcols.data(), z.nk, st) ||
                 !H2DAsync(drt, z.rktbl.data(), z.nk, st) || (z.nk && !ZeroAsync(dgsl, z.ht_cap, st)) ||
+                (dgk1 && !ZeroAsync(dgk1, z.ht_cap, st)) ||
                 !H2DAsync(daggs, z.aggs.data(), z.na, st) || !ZeroAsync(dctrl, 4u, st), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
     InitZeroMatStatesKernel<<<GridFor(z.gcap * z.na), kBlockThreads, 0, st>>>(dst, z.gcap, daggs, z.na);
     TENZZA_HJ_CHK(HipFail(hipGetLastError()), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
     c = {z.num_tables, z.nk, z.na, z.gcap, z.ht_cap - 1ULL, d_cols, drk, drt, dkeys, daggs,
-         z.gfmask, dgsl, dgrp, dst, dctrl, dctrl + 1u, d_ovf};
+         z.gfmask, dgsl, dgrp, dst, dctrl, dctrl + 1u, d_ovf, dgk1,
+         z.use_short_str_key0 ? uint8_t(1u) : uint8_t(0u), {0u}};
     return TENZZA_JOIN_OK;
 }
 

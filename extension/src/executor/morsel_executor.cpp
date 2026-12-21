@@ -971,29 +971,44 @@ bool TryExecuteMorselAggregatePipeline(ExecRuntimeState &state,
         }
         if (override_opts->order_by_agg_idx < num_aggs) {
             const size_t ord_col = num_keys + static_cast<size_t>(override_opts->order_by_agg_idx);
+            const bool has_sec_tb =
+                ((override_opts->sec_tiebreak_flags & 0x01u) != 0u) &&
+                (static_cast<size_t>(override_opts->sec_tiebreak_key_idx) < num_keys);
             DeviceTable sort_key_tbl;
             sort_key_tbl.row_count = final_tbl.row_count;
             sort_key_tbl.device_id = state.device_id;
             sort_key_tbl.columns.push_back(ShareColumn(final_tbl.columns[ord_col]));
+            if (has_sec_tb) {
+                sort_key_tbl.columns.push_back(
+                    ShareColumn(final_tbl.columns[override_opts->sec_tiebreak_key_idx]));
+            }
             std::vector<TenzzaColumnView> key_views;
             const TenzzaTableDesc key_desc =
                 BuildSortOrKeyTableDescFlexSafe(sort_key_tbl, state.device_id, key_views);
 
-            TenzzaSortKeySpec ks;
-            std::memset(&ks, 0, sizeof(ks));
-            ks.col_idx = 0u;
-            ks.order_flags =
+            TenzzaSortKeySpec ks[2];
+            std::memset(ks, 0, sizeof(ks));
+            ks[0].col_idx = 0u;
+            ks[0].order_flags =
                 (override_opts->order_desc ? TENZZA_ORDER_DESC : TENZZA_ORDER_ASC) |
                 TENZZA_ORDER_NULLS_LAST;
+            if (has_sec_tb) {
+                ks[1].col_idx = 1u;
+                ks[1].order_flags =
+                    (((override_opts->sec_tiebreak_flags & 0x02u) != 0u) ? TENZZA_ORDER_DESC
+                                                                         : TENZZA_ORDER_ASC) |
+                    (((override_opts->sec_tiebreak_flags & 0x04u) != 0u) ? TENZZA_ORDER_NULLS_FIRST
+                                                                         : TENZZA_ORDER_NULLS_LAST);
+            }
 
             TenzzaSortPlanDesc splan;
             std::memset(&splan, 0, sizeof(splan));
-            splan.num_keys = 1u;
+            splan.num_keys = has_sec_tb ? 2u : 1u;
             splan.stable_tiebreak = 1u;
             splan.has_limit = 1u;
             splan.limit_k = lim_k;
             splan.offset_m = off_m;
-            splan.keys = &ks;
+            splan.keys = ks;
 
             const uint64_t out_cap = std::min<uint64_t>(lim_k, final_tbl.row_count - off_m);
             DeviceBuffer d_order_ids(out_cap * sizeof(uint32_t), state.device_id);

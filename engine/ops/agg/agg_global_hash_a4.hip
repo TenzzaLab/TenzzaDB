@@ -1225,7 +1225,7 @@ __global__ void MapSlotsToGidsKernel(const uint32_t *d_row_slots, const uint32_t
 int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *plan,
                         TenzzaAggResultDesc *result, int32_t device_id,
                         ScratchBudgetTracker &tracker) {
-    const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
+    const auto &prof = tenzza::runtime::GetDeviceContext(device_id).Profile();
     DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 4096u,
                                                    device_id);
@@ -1241,20 +1241,27 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
     const uint32_t *d_act_rows = ctx.d_active_rows;
     uint64_t est_ndv =
         (plan->ndv_hint > 0ULL) ? std::min<uint64_t>(plan->ndv_hint, n) : std::min<uint64_t>(n, 65536ULL);
+    const bool l2_requested = (plan->variant_hint == TENZZA_AGG_VARIANT_L2_RADIX);
     const bool l2_eligible_shape =
-        (plan->variant_hint == TENZZA_AGG_VARIANT_AUTO) && !ctx.has_inline_filter &&
-        !ctx.has_inline_key_expr && !ctx.has_inline_agg_expr &&
-        (BuildInlineKeyPackPlan(ctx.keys).mode != 0u);
-    if (l2_eligible_shape && (plan->ndv_hint == 0ULL || plan->ndv_hint >= 1000000ULL) && n >= 4000000ULL) {
+        (plan->variant_hint == TENZZA_AGG_VARIANT_AUTO || l2_requested) &&
+        !ctx.has_inline_key_expr && !ctx.has_inline_agg_expr;
+    if (l2_eligible_shape && !ctx.has_inline_filter &&
+        ((n >= 1048576ULL) ||
+         (n >= 524288ULL && (plan->ndv_hint == 0ULL || plan->ndv_hint >= 131072ULL || ctx.keys.num_keys >= 2u)))) {
         const uint64_t sampled = SampleEstimateGroupNdv(stream, sc.h_meta(), ctx, tracker);
         if (sampled > 0ULL) {
             est_ndv = std::min<uint64_t>(n, sampled);
         }
     }
-    if (l2_eligible_shape && !ctx.has_any_distinct && n >= 16000000ULL && est_ndv >= 4000000ULL &&
-        result->capacity_groups >= est_ndv) {
+    if (l2_eligible_shape && result->capacity_groups > 0ULL) {
         const uint64_t est_cap = NextPow2(std::max<uint64_t>(64ULL, est_ndv * 2ULL));
-        if (EstimateSingleTableGroupByBytes(ctx, est_cap) > prof.L2PartitionTargetBytes() * 4ULL) {
+        const uint64_t l2_trigger_bytes =
+            std::max<uint64_t>(prof.l2_cache_bytes, prof.L2PartitionTargetBytes() * 2ULL);
+        const bool exceeds_l2 =
+            (n >= 1048576ULL && EstimateSingleTableGroupByBytes(ctx, est_cap) > l2_trigger_bytes);
+        const bool high_card_distinct =
+            (ctx.has_any_distinct && n >= 2000000ULL && est_ndv >= 65536ULL);
+        if (l2_requested || exceeds_l2 || high_card_distinct) {
             sc.Release();
             bool l2_handled = false;
             const int32_t l2_rc = TryRunL2RadixGroupBy(ctx, plan, result, device_id, tracker,

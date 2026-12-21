@@ -7,10 +7,13 @@
 // 100% AMD ROCm HIP + NVIDIA CUDA portable (pure __syncthreads(), wave32/wave64 safe).
 #pragma once
 
+#include "ops/fusion_axes.hpp"
+
 namespace tenzza::agg {
 namespace {
 
-constexpr uint32_t kGroupedQHistMaxGroups = 64u;
+constexpr uint32_t kGroupedQHistSmallGMax = 64u;
+constexpr uint32_t kGroupedQHistMaxGroups = (1u << 24u);
 constexpr uint32_t kGroupedQHistSmemMaxGroups = 24u;
 constexpr uint32_t kGroupedQHistMaxLiveBkts = 256u;
 constexpr uint32_t kGroupedQHistMaxZoomSlots = 128u;
@@ -19,6 +22,61 @@ constexpr uint32_t kGroupedQHistZoomSingleThresh = 1048576u;
 constexpr uint32_t kGroupedQHistZoomTotalThresh = 4194304u;
 constexpr uint32_t kGroupedQHistMaxCandRows = 8388608u;
 constexpr int32_t kQuantileHistFallback = 1;
+
+// DuckDB 1.3.0 FMA-free continuous quantile linear interpolation (volatile intermediates,
+// zero __dmul_rn, 100% NVIDIA CUDA & AMD ROCm HIP portable).
+__device__ __forceinline__ void WriteQuantileCont64NoFma(
+    void *dst, int32_t dst_dtype, uint64_t idx, int32_t src_dtype, uint64_t k_lo, uint64_t k_hi,
+    double frac) {
+    if (k_lo == k_hi || frac <= 0.0) {
+        WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_lo);
+        return;
+    }
+    if (frac >= 1.0) {
+        WriteDecodedValueConverted(dst, dst_dtype, idx, src_dtype, k_hi);
+        return;
+    }
+    if (dst_dtype == TENZZA_DTYPE_F64 || dst_dtype == TENZZA_DTYPE_F32) {
+        const double d_lo = DecodeOrderKey64AsDouble(src_dtype, k_lo);
+        const double d_hi = DecodeOrderKey64AsDouble(src_dtype, k_hi);
+        if (d_lo == d_hi) {
+            WriteF64Dst(dst, dst_dtype, idx, d_lo);
+        } else {
+            const volatile double diff = d_hi - d_lo;
+            const volatile double prod = frac * diff;
+            const double res = d_lo + prod;
+            WriteF64Dst(dst, dst_dtype, idx, res);
+        }
+        return;
+    }
+    if (dst_dtype == TENZZA_DTYPE_I128) {
+        const auto s_lo = DecodeOrderKey64AsI128(src_dtype, k_lo);
+        const auto s_hi = DecodeOrderKey64AsI128(src_dtype, k_hi);
+        const auto res = InterpolateI128Trunc(s_lo, s_hi, frac);
+        static_cast<TenzzaI128 *>(dst)[idx] = TenzzaI128{res.lo, res.hi};
+        return;
+    }
+    if (IsSignedIntDType(src_dtype) && IsSignedIntDType(dst_dtype)) {
+        const int64_t v_lo = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_lo).lo);
+        const int64_t v_hi = static_cast<int64_t>(DecodeOrderKey64AsI128(src_dtype, k_hi).lo);
+        const volatile double diff_d = static_cast<double>(v_hi) - static_cast<double>(v_lo);
+        const volatile double prod_d = frac * diff_d;
+        const int64_t res = v_lo + static_cast<int64_t>(llround(prod_d));
+        WriteRawBitsIntDst(dst, dst_dtype, idx, static_cast<uint64_t>(res));
+        return;
+    }
+    const double d_lo = DecodeOrderKey64AsDouble(src_dtype, k_lo);
+    const double d_hi = DecodeOrderKey64AsDouble(src_dtype, k_hi);
+    const volatile double diff = d_hi - d_lo;
+    const volatile double prod = frac * diff;
+    const double interp = d_lo + prod;
+    if (IsUnsignedIntDType(dst_dtype)) {
+        const uint64_t ures = (interp <= 0.0) ? 0ULL : static_cast<uint64_t>(llround(interp));
+        WriteRawBitsIntDst(dst, dst_dtype, idx, ures);
+    } else {
+        WriteRawBitsIntDst(dst, dst_dtype, idx, static_cast<uint64_t>(llround(interp)));
+    }
+}
 
 struct GroupedQHistZoomDesc {
     uint64_t prefix_mask;
@@ -29,8 +87,8 @@ struct GroupedQHistZoomDesc {
 
 struct GroupedQHistCompactSpec {
     uint32_t num_bkts;
-    uint16_t grp_bkt_begin[kGroupedQHistMaxGroups];
-    uint16_t grp_bkt_end[kGroupedQHistMaxGroups];
+    uint16_t grp_bkt_begin[kGroupedQHistSmallGMax];
+    uint16_t grp_bkt_end[kGroupedQHistSmallGMax];
     uint64_t bkt_mask[kGroupedQHistMaxLiveBkts];
     uint64_t bkt_val[kGroupedQHistMaxLiveBkts];
 };
@@ -61,8 +119,8 @@ __global__ void ExtQuantileGroupedHistPass1Kernel(GaggDeviceCol val_col,
                                                   uint32_t *d_hist, uint64_t *d_gmin,
                                                   uint64_t *d_gmax) {
     __shared__ uint32_t s_hist[kUseSmem ? (kGroupedQHistSmemMaxGroups * 256u) : 1u];
-    __shared__ uint64_t s_gmin[kGroupedQHistMaxGroups];
-    __shared__ uint64_t s_gmax[kGroupedQHistMaxGroups];
+    __shared__ uint64_t s_gmin[kGroupedQHistSmallGMax];
+    __shared__ uint64_t s_gmax[kGroupedQHistSmallGMax];
 
     const uint32_t tid = threadIdx.x;
     if constexpr (kUseSmem) {
@@ -159,8 +217,8 @@ __global__ void ExtQuantileGroupedZoomKernel(GaggDeviceCol val_col, const uint64
                                              uint32_t num_zoom, uint32_t *d_zhist,
                                              uint64_t *d_zmin, uint64_t *d_zmax) {
     extern __shared__ uint32_t s_zhist_dyn[];
-    __shared__ uint16_t s_zbegin[kGroupedQHistMaxGroups];
-    __shared__ uint16_t s_zend[kGroupedQHistMaxGroups];
+    __shared__ uint16_t s_zbegin[kGroupedQHistSmallGMax];
+    __shared__ uint16_t s_zend[kGroupedQHistSmallGMax];
     __shared__ uint64_t s_zmask[kGroupedQHistMaxZoomSlots];
     __shared__ uint64_t s_zval[kGroupedQHistMaxZoomSlots];
     __shared__ uint32_t s_zshift[kGroupedQHistMaxZoomSlots];
@@ -276,8 +334,8 @@ __global__ void ExtQuantileGroupedCompactCandKernel(GaggDeviceCol val_col,
                                                     const GroupedQHistCompactSpec *d_spec,
                                                     uint32_t *d_bkt_cursor, KeyT *d_cand_keys,
                                                     uint32_t *d_cand_bkt) {
-    __shared__ uint16_t s_begin[kGroupedQHistMaxGroups];
-    __shared__ uint16_t s_end[kGroupedQHistMaxGroups];
+    __shared__ uint16_t s_begin[kGroupedQHistSmallGMax];
+    __shared__ uint16_t s_end[kGroupedQHistSmallGMax];
     __shared__ uint64_t s_mask[kGroupedQHistMaxLiveBkts];
     __shared__ uint64_t s_val[kGroupedQHistMaxLiveBkts];
 
@@ -339,12 +397,279 @@ __global__ void ExtQuantileGroupedHistFinalizeKernel(const KeyT *d_sorted_keys,
                 const uint64_t k_hi = it.hi_direct
                                           ? it.hi_key
                                           : static_cast<uint64_t>(d_sorted_keys[it.hi_cand_idx]);
-                WriteQuantileCont64(dst.data, dst.dtype, tid, src_dtype, k_lo, k_hi, it.frac);
+                WriteQuantileCont64NoFma(dst.data, dst.dtype, tid, src_dtype, k_lo, k_hi, it.frac);
             }
             vf = 1u;
         }
     }
     PackBlockValidBits(s_valid, vf, 0ULL, static_cast<uint64_t>(num_groups), dst.valid, d_any_null);
+}
+
+// ---------------------------------------------------------------------------
+// Compact Single-Key Packed Sort for 8/16/32-bit & Narrowed I64/U64 Columns
+// Uses tenzza::fusion::PackBiasI8/I16/I32ToU32 & PackPairU16ToU32 to fuse
+// (gid, order_key) into a single uint32_t (G <= 65536, <=16-bit values) or
+// uint64_t (G <= 2^24, <=32-bit values) RadixSortKeys call (zero pair sort).
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ uint32_t EncodeCompactOrderU32(const GaggDeviceCol &col,
+                                                          int32_t eff_dtype, uint64_t r) {
+    switch (eff_dtype) {
+    case TENZZA_DTYPE_BOOL:
+        return (static_cast<const uint8_t *>(col.data)[r] != 0u) ? 1u : 0u;
+    case TENZZA_DTYPE_I8:
+        return tenzza::fusion::PackBiasI8ToU32(static_cast<const int8_t *>(col.data)[r]);
+    case TENZZA_DTYPE_U8:
+        return static_cast<uint32_t>(static_cast<const uint8_t *>(col.data)[r]);
+    case TENZZA_DTYPE_I16:
+        return tenzza::fusion::PackBiasI16ToU32(static_cast<const int16_t *>(col.data)[r]);
+    case TENZZA_DTYPE_U16:
+        return static_cast<uint32_t>(static_cast<const uint16_t *>(col.data)[r]);
+    case TENZZA_DTYPE_I32:
+        return tenzza::fusion::PackBiasI32ToU32(static_cast<const int32_t *>(col.data)[r]);
+    case TENZZA_DTYPE_U32:
+        return static_cast<const uint32_t *>(col.data)[r];
+    case TENZZA_DTYPE_F32:
+        return tenzza::runtime::prim::FloatToCanonicalOrderKey(
+            static_cast<const float *>(col.data)[r]);
+    default:
+        return 0u;
+    }
+}
+
+template <typename PackedT, uint32_t kValShift>
+__launch_bounds__(256, 4)
+__global__ void ExtPackCompactQuantileKeysKernel(GaggDeviceCol val_col, int32_t eff_dtype,
+                                                 const uint64_t *agg_filter,
+                                                 const uint32_t *d_row_gids, uint64_t num_rows,
+                                                 uint32_t num_groups, PackedT *d_out,
+                                                 uint32_t *d_cnt) {
+    __shared__ uint32_t s_scan[kBlockThreads];
+    __shared__ uint32_t s_chunk[17];
+    __shared__ uint32_t s_base;
+    const uint32_t tid = threadIdx.x;
+    uint64_t row_begin = 0ULL, row_end = 0ULL;
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+
+    for (uint64_t base = row_begin; base < row_end; base += kBlockThreads) {
+        const uint64_t r = base + tid;
+        uint32_t keep = 0u;
+        PackedT packed = 0;
+        if (r < row_end) {
+            const uint32_t gid = StreamLoadU32(&d_row_gids[r]);
+            if (gid < num_groups && (agg_filter == nullptr || RowIsValid(agg_filter, r)) &&
+                ColRowValidFixed(val_col, r)) {
+                const uint32_t ord = EncodeCompactOrderU32(val_col, eff_dtype, r);
+                if constexpr (sizeof(PackedT) == 4u && kValShift == 16u) {
+                    packed = tenzza::fusion::PackPairU16ToU32(static_cast<uint16_t>(gid),
+                                                              static_cast<uint16_t>(ord));
+                } else {
+                    packed = (static_cast<PackedT>(gid) << kValShift) | static_cast<PackedT>(ord);
+                }
+                keep = 1u;
+            }
+        }
+        const uint32_t pos = BlockCompactAlloc256(keep, d_cnt, s_scan, s_chunk, s_base);
+        if (keep != 0u) d_out[pos] = packed;
+    }
+}
+
+template <typename PackedT>
+__global__ void ExtFindShiftedGroupRangesKernel(const PackedT *d_sorted, uint32_t vcnt,
+                                                uint32_t val_shift, uint32_t *d_grp_start,
+                                                uint32_t *d_grp_end) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < static_cast<uint64_t>(vcnt); i += stride) {
+        const uint32_t g = static_cast<uint32_t>(d_sorted[i] >> val_shift);
+        if (i == 0ULL || g != static_cast<uint32_t>(d_sorted[i - 1ULL] >> val_shift)) {
+            d_grp_start[g] = static_cast<uint32_t>(i);
+        }
+        if (i + 1ULL == static_cast<uint64_t>(vcnt) ||
+            g != static_cast<uint32_t>(d_sorted[i + 1ULL] >> val_shift)) {
+            d_grp_end[g] = static_cast<uint32_t>(i + 1ULL);
+        }
+    }
+}
+
+template <typename PackedT>
+__global__ void ExtFinalizeQuantilePackedDeltaKernel(
+    const PackedT *d_sorted, const uint32_t *d_grp_start, const uint32_t *d_grp_end,
+    uint64_t out_groups, uint64_t val_mask, uint64_t min_base, int32_t src_dtype, uint8_t is_cont,
+    double q, uint8_t desc, void *dst_data, int32_t dst_dtype, uint64_t *dst_valid,
+    uint32_t *d_any_null) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
+         block_row < out_groups; block_row += block_stride) {
+        const uint64_t g = block_row + tid;
+        uint8_t vf = 0u;
+        if (g < out_groups) {
+            const uint32_t start = d_grp_start[g];
+            const uint32_t end = d_grp_end[g];
+            const uint32_t n = (end > start) ? (end - start) : 0u;
+            if (n == 0u) {
+                ZeroSingleDstSlot(dst_data, dst_dtype, g);
+            } else if (is_cont == 0u) {
+                const uint32_t idx = ComputeQuantileDiscIndex(n, q, desc);
+                const uint64_t k =
+                    min_base + (static_cast<uint64_t>(d_sorted[start + idx]) & val_mask);
+                WriteDecodedValueConverted(dst_data, dst_dtype, g, src_dtype, k);
+                vf = 1u;
+            } else {
+                uint32_t lo_i = 0u, hi_i = 0u;
+                double frac = 0.0;
+                ComputeQuantileContBounds(n, q, desc, lo_i, hi_i, frac);
+                const uint64_t k_lo =
+                    min_base + (static_cast<uint64_t>(d_sorted[start + lo_i]) & val_mask);
+                const uint64_t k_hi =
+                    min_base + (static_cast<uint64_t>(d_sorted[start + hi_i]) & val_mask);
+                WriteQuantileCont64NoFma(dst_data, dst_dtype, g, src_dtype, k_lo, k_hi, frac);
+                vf = 1u;
+            }
+        }
+        PackBlockValidBits(s_valid, vf, block_row, out_groups, dst_valid, d_any_null);
+    }
+}
+
+template <typename PackedT, uint32_t kValShift>
+inline int32_t TryRunCompactPackedQuantileSort(
+    hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &ad, int32_t eff_dtype,
+    const TenzzaAggExtSpec *ext_specs, const uint32_t *q_indices, uint32_t q_count,
+    const GaggAggSet &aggs, const uint32_t *d_row_gids, uint64_t num_rows, uint64_t out_groups,
+    TenzzaColumnView *destinations, bool *finished, ScratchBudgetTracker &tracker) {
+    if (d_row_gids == nullptr || num_rows == 0ULL || num_rows > 0xFFFFFFFFULL) {
+        return kQuantileHistFallback;
+    }
+    const unsigned int end_bit = std::min<unsigned int>(
+        static_cast<unsigned int>(sizeof(PackedT) * 8u),
+        kValShift + static_cast<unsigned int>(QuantileBitsForCount(out_groups)));
+    size_t rtmp_est = 0u;
+    if (HipFail(QuantileRadixSortKeysBits<PackedT>(
+            nullptr, rtmp_est, static_cast<const PackedT *>(nullptr),
+            static_cast<PackedT *>(nullptr), static_cast<size_t>(num_rows), end_bit, nullptr))) {
+        return kQuantileHistFallback;
+    }
+    const uint64_t need_bytes = static_cast<uint64_t>(num_rows) * sizeof(PackedT) * 2ULL +
+                                static_cast<uint64_t>(rtmp_est) +
+                                out_groups * 2ULL * sizeof(uint32_t) + (16ULL << 20);
+    int32_t cur_dev = 0;
+    (void)hipGetDevice(&cur_dev);
+    const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(cur_dev);
+    size_t free_b = 0u, total_b = 0u;
+    uint64_t soft_cap = (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL)
+                                                       : (2ULL << 30);
+    if (!HipFail(hipMemGetInfo(&free_b, &total_b))) {
+        const uint64_t eff_free =
+            static_cast<uint64_t>(free_b) + tenzza_pool_idle_bytes(cur_dev);
+        if (eff_free > 0ULL) {
+            const uint64_t min_res = std::min<uint64_t>(prof.ScratchReserveBytes(), 512ULL << 20);
+            soft_cap = (eff_free > min_res) ? (eff_free - min_res) : 0ULL;
+        }
+    }
+    if (need_bytes > soft_cap || (tracker.budget_bytes > 0ULL && !tracker.CanReserve(need_bytes))) {
+        return kQuantileHistFallback;
+    }
+
+    DeviceBuf d_in, d_cnt, d_out, d_rtmp, d_grp_start, d_grp_end, d_any_nulls;
+    StreamSyncGuard sync_guard;
+    if (!d_in.Alloc(static_cast<size_t>(num_rows) * sizeof(PackedT), &tracker) ||
+        !d_cnt.Alloc(sizeof(uint32_t), &tracker)) {
+        return kQuantileHistFallback;
+    }
+    sync_guard.Arm(stream);
+    if (HipFail(hipMemsetAsync(d_cnt.ptr, 0, sizeof(uint32_t), stream))) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    const uint64_t *agg_filter = ad.has_filter ? ad.filter_bits : nullptr;
+    const uint32_t rgrid =
+        std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
+    ExtPackCompactQuantileKeysKernel<PackedT, kValShift><<<rgrid, kBlockThreads, 0, stream>>>(
+        ad.val_col, eff_dtype, agg_filter, d_row_gids, num_rows, static_cast<uint32_t>(out_groups),
+        d_in.As<PackedT>(), d_cnt.As<uint32_t>());
+    uint32_t vcnt = 0u;
+    if (HipFail(hipGetLastError()) ||
+        HipFail(hipMemcpyAsync(h_meta, d_cnt.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                               stream)) ||
+        !SyncExtStream(stream)) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    std::memcpy(&vcnt, h_meta, sizeof(uint32_t));
+    d_cnt.Reset();
+
+    if (vcnt == 0u) {
+        sync_guard.Disarm();
+        for (uint32_t qi = 0u; qi < q_count; ++qi) {
+            const uint32_t orig = q_indices[qi];
+            const int32_t wrc =
+                WriteAllNullColumn(stream, h_meta, out_groups, &destinations[orig], tracker);
+            if (wrc != TENZZA_AGG_OK) return wrc;
+            finished[orig] = true;
+        }
+        return TENZZA_AGG_OK;
+    }
+
+    size_t rtmp_bytes = 0u;
+    if (HipFail(QuantileRadixSortKeysBits<PackedT>(
+            nullptr, rtmp_bytes, d_in.As<PackedT>(), static_cast<PackedT *>(nullptr),
+            static_cast<size_t>(vcnt), end_bit, nullptr))) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    const size_t g = static_cast<size_t>(out_groups);
+    if (!d_out.Alloc(static_cast<size_t>(vcnt) * sizeof(PackedT), &tracker) ||
+        !d_rtmp.Alloc(std::max<size_t>(kScratchAlign, rtmp_bytes), &tracker) ||
+        !d_grp_start.Alloc(g * sizeof(uint32_t), &tracker) ||
+        !d_grp_end.Alloc(g * sizeof(uint32_t), &tracker) ||
+        !d_any_nulls.Alloc(static_cast<size_t>(q_count) * sizeof(uint32_t), &tracker)) {
+        return kQuantileHistFallback;
+    }
+    size_t run_rtmp = d_rtmp.bytes;
+    if (HipFail(QuantileRadixSortKeysBits<PackedT>(d_rtmp.ptr, run_rtmp, d_in.As<PackedT>(),
+                                                   d_out.As<PackedT>(), static_cast<size_t>(vcnt),
+                                                   end_bit, stream))) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    if (HipFail(hipMemsetAsync(d_grp_start.ptr, 0, g * sizeof(uint32_t), stream)) ||
+        HipFail(hipMemsetAsync(d_grp_end.ptr, 0, g * sizeof(uint32_t), stream)) ||
+        HipFail(hipMemsetAsync(d_any_nulls.ptr, 0, static_cast<size_t>(q_count) * sizeof(uint32_t),
+                               stream))) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    const uint32_t fgrid = std::max<uint32_t>(1u, GridBlocksFor(vcnt));
+    ExtFindShiftedGroupRangesKernel<PackedT><<<fgrid, kBlockThreads, 0, stream>>>(
+        d_out.As<PackedT>(), vcnt, kValShift, d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>());
+    if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+
+    const uint64_t val_mask = (1ULL << kValShift) - 1ULL;
+    const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
+    for (uint32_t qi = 0u; qi < q_count; ++qi) {
+        const uint32_t orig = q_indices[qi];
+        const auto &es = ext_specs[orig];
+        TenzzaColumnView &dst = destinations[orig];
+        const uint8_t is_cont = (aggs.aggs[orig].agg_op == TENZZA_AGG_OP_QUANTILE_CONT) ? 1u : 0u;
+        ExtFinalizeQuantilePackedDeltaKernel<PackedT><<<ggrid, kBlockThreads, 0, stream>>>(
+            d_out.As<PackedT>(), d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>(), out_groups,
+            val_mask, 0ULL, eff_dtype, is_cont, es.quantile_q, es.quantile_desc, dst.d_data,
+            dst.dtype, dst.d_valid_bits, d_any_nulls.As<uint32_t>() + qi);
+        if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    uint32_t h_nulls[TENZZA_AGG_MAX_AGGS]{};
+    if (HipFail(hipMemcpyAsync(h_meta, d_any_nulls.ptr,
+                               static_cast<size_t>(q_count) * sizeof(uint32_t),
+                               hipMemcpyDeviceToHost, stream)) ||
+        !SyncExtStream(stream)) {
+        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    }
+    sync_guard.Disarm();
+    std::memcpy(h_nulls, h_meta, static_cast<size_t>(q_count) * sizeof(uint32_t));
+    for (uint32_t qi = 0u; qi < q_count; ++qi) {
+        const uint32_t orig = q_indices[qi];
+        destinations[orig].row_count = out_groups;
+        destinations[orig].has_nulls = (h_nulls[qi] != 0u) ? 1u : 0u;
+        finished[orig] = true;
+    }
+    return TENZZA_AGG_OK;
 }
 
 template <typename KeyT>
@@ -353,8 +678,55 @@ inline int32_t EvalGroupedSmallGNumericQuantilesHistSelect(
     const TenzzaAggExtSpec *ext_specs, const uint32_t *q_indices, uint32_t q_count,
     const GaggAggSet &aggs, const uint32_t *d_row_gids, uint64_t num_rows, uint64_t out_groups,
     TenzzaColumnView *destinations, bool *finished, ScratchBudgetTracker &tracker) {
-    if (out_groups < 2ULL || out_groups > static_cast<uint64_t>(kGroupedQHistMaxGroups) ||
-        q_count == 0u) {
+    if (out_groups < 2ULL || q_count == 0u) return kQuantileHistFallback;
+    if (out_groups > static_cast<uint64_t>(kGroupedQHistSmallGMax)) {
+        if (out_groups > static_cast<uint64_t>(kGroupedQHistMaxGroups) ||
+            ad.val_col.data == nullptr || ad.val_col.is_flex_varchar != 0u ||
+            ad.val_transform != TENZZA_AGG_VAL_IDENTITY) {
+            return kQuantileHistFallback;
+        }
+        int32_t eff_dt = ad.val_col.dtype;
+        const uint8_t fw = ad.val_col.fixed_width;
+        if (fw != 0u) {
+            if (IsSignedIntDType(eff_dt)) {
+                if (fw == 1u) eff_dt = TENZZA_DTYPE_I8;
+                else if (fw == 2u) eff_dt = TENZZA_DTYPE_I16;
+                else if (fw == 4u) eff_dt = TENZZA_DTYPE_I32;
+                else if (fw == 8u) eff_dt = TENZZA_DTYPE_I64;
+                else return kQuantileHistFallback;
+            } else if (IsUnsignedIntDType(eff_dt)) {
+                if (fw == 1u) eff_dt = TENZZA_DTYPE_U8;
+                else if (fw == 2u) eff_dt = TENZZA_DTYPE_U16;
+                else if (fw == 4u) eff_dt = TENZZA_DTYPE_U32;
+                else if (fw == 8u) eff_dt = TENZZA_DTYPE_U64;
+                else return kQuantileHistFallback;
+            } else if (eff_dt == TENZZA_DTYPE_F32 && fw != 4u) {
+                return kQuantileHistFallback;
+            } else if (eff_dt == TENZZA_DTYPE_BOOL && fw != 1u) {
+                return kQuantileHistFallback;
+            }
+        }
+        if (eff_dt == TENZZA_DTYPE_BOOL || eff_dt == TENZZA_DTYPE_I8 || eff_dt == TENZZA_DTYPE_U8) {
+            return TryRunCompactPackedQuantileSort<uint32_t, 8u>(
+                stream, h_meta, ad, eff_dt, ext_specs, q_indices, q_count, aggs, d_row_gids,
+                num_rows, out_groups, destinations, finished, tracker);
+        }
+        if (eff_dt == TENZZA_DTYPE_I16 || eff_dt == TENZZA_DTYPE_U16) {
+            if (out_groups <= 65536ULL) {
+                return TryRunCompactPackedQuantileSort<uint32_t, 16u>(
+                    stream, h_meta, ad, eff_dt, ext_specs, q_indices, q_count, aggs, d_row_gids,
+                    num_rows, out_groups, destinations, finished, tracker);
+            }
+            return TryRunCompactPackedQuantileSort<uint64_t, 16u>(
+                stream, h_meta, ad, eff_dt, ext_specs, q_indices, q_count, aggs, d_row_gids,
+                num_rows, out_groups, destinations, finished, tracker);
+        }
+        if (eff_dt == TENZZA_DTYPE_I32 || eff_dt == TENZZA_DTYPE_U32 ||
+            eff_dt == TENZZA_DTYPE_F32) {
+            return TryRunCompactPackedQuantileSort<uint64_t, 32u>(
+                stream, h_meta, ad, eff_dt, ext_specs, q_indices, q_count, aggs, d_row_gids,
+                num_rows, out_groups, destinations, finished, tracker);
+        }
         return kQuantileHistFallback;
     }
     const uint32_t ng = static_cast<uint32_t>(out_groups);
@@ -948,15 +1320,21 @@ __launch_bounds__(256, 4)
 __global__ void ExtPackValidGid16Key64Kernel(GaggDeviceCol val_col, const uint64_t *agg_filter,
                                              const uint32_t *d_row_gids, uint64_t num_rows,
                                              uint32_t num_groups, uint64_t *d_keys_out,
-                                             uint16_t *d_gids_out, uint32_t *d_cnt) {
+                                             uint16_t *d_gids_out, uint32_t *d_cnt,
+                                             uint64_t *d_minmax) {
     __shared__ uint32_t s_scan[kBlockThreads];
     __shared__ uint32_t s_chunk[17];
     __shared__ uint32_t s_base;
+    __shared__ uint64_t s_min[kBlockThreads];
+    __shared__ uint64_t s_max[kBlockThreads];
 
     const uint32_t tid = threadIdx.x;
     uint64_t row_begin = 0ULL;
     uint64_t row_end = 0ULL;
     ComputeBlockRowChunk(num_rows, row_begin, row_end);
+    uint64_t l_min = 0xFFFFFFFFFFFFFFFFULL;
+    uint64_t l_max = 0ULL;
+    bool l_any = false;
 
     for (uint64_t base = row_begin; base < row_end; base += kBlockThreads) {
         const uint64_t r = base + tid;
@@ -970,6 +1348,9 @@ __global__ void ExtPackValidGid16Key64Kernel(GaggDeviceCol val_col, const uint64
                 ord = EncodeTotalOrderKey64Fixed(val_col, r);
                 g16 = static_cast<uint16_t>(gid);
                 keep = 1u;
+                if (!l_any || ord < l_min) l_min = ord;
+                if (!l_any || ord > l_max) l_max = ord;
+                l_any = true;
             }
         }
         const uint32_t pos = BlockCompactAlloc256(keep, d_cnt, s_scan, s_chunk, s_base);
@@ -977,6 +1358,83 @@ __global__ void ExtPackValidGid16Key64Kernel(GaggDeviceCol val_col, const uint64
             d_keys_out[pos] = ord;
             d_gids_out[pos] = g16;
         }
+    }
+
+    s_min[tid] = l_any ? l_min : 0xFFFFFFFFFFFFFFFFULL;
+    s_max[tid] = l_any ? l_max : 0ULL;
+    __syncthreads();
+    for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            if (s_min[tid + s] < s_min[tid]) s_min[tid] = s_min[tid + s];
+            if (s_max[tid + s] > s_max[tid]) s_max[tid] = s_max[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0u && s_min[0] <= s_max[0]) {
+        if (s_min[0] < *reinterpret_cast<const volatile uint64_t *>(&d_minmax[0])) {
+            AtomicMinU64(&d_minmax[0], s_min[0]);
+        }
+        if (s_max[0] > *reinterpret_cast<const volatile uint64_t *>(&d_minmax[1])) {
+            AtomicMaxU64(&d_minmax[1], s_max[0]);
+        }
+    }
+}
+
+__global__ void ExtMarkNonEmptyU16GidsKernel(const uint16_t *d_gids, uint32_t vcnt,
+                                             uint8_t *d_non_empty) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < static_cast<uint64_t>(vcnt); i += stride) {
+        const uint32_t g = static_cast<uint32_t>(d_gids[i]);
+        if (d_non_empty[g] == 0u) d_non_empty[g] = 1u;
+    }
+}
+
+__global__ void ExtFinalizeConstQuantileKernel(const uint8_t *d_non_empty, uint64_t out_groups,
+                                               uint64_t const_key, int32_t src_dtype,
+                                               void *dst_data, int32_t dst_dtype,
+                                               uint64_t *dst_valid, uint32_t *d_any_null) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
+         block_row < out_groups; block_row += block_stride) {
+        const uint64_t g = block_row + tid;
+        uint8_t vf = 0u;
+        if (g < out_groups) {
+            if (d_non_empty[g] == 0u) {
+                ZeroSingleDstSlot(dst_data, dst_dtype, g);
+            } else {
+                WriteDecodedValueConverted(dst_data, dst_dtype, g, src_dtype, const_key);
+                vf = 1u;
+            }
+        }
+        PackBlockValidBits(s_valid, vf, block_row, out_groups, dst_valid, d_any_null);
+    }
+}
+
+template <typename PackedT>
+__global__ void ExtFuseGid16DeltaKeyKernel(const uint64_t *d_keys_in, const uint16_t *d_gids_in,
+                                           uint32_t vcnt, uint64_t min_base, uint32_t val_bits,
+                                           PackedT *d_packed_out) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < static_cast<uint64_t>(vcnt); i += stride) {
+        const PackedT g = static_cast<PackedT>(d_gids_in[i]);
+        const PackedT d = static_cast<PackedT>(d_keys_in[i] - min_base);
+        d_packed_out[i] = (g << val_bits) | d;
+    }
+}
+
+__global__ void ExtFuseGid16DeltaKeyInPlace64Kernel(uint64_t *d_keys_inout,
+                                                    const uint16_t *d_gids_in, uint32_t vcnt,
+                                                    uint64_t min_base, uint32_t val_bits) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < static_cast<uint64_t>(vcnt); i += stride) {
+        const uint64_t g = static_cast<uint64_t>(d_gids_in[i]);
+        const uint64_t d = d_keys_inout[i] - min_base;
+        d_keys_inout[i] = (g << val_bits) | d;
     }
 }
 
@@ -1025,8 +1483,9 @@ __global__ void ExtFinalizeQuantileSorted64Kernel(const uint64_t *d_sorted_keys,
                 uint32_t hi_i = 0u;
                 double frac = 0.0;
                 ComputeQuantileContBounds(n, q, desc, lo_i, hi_i, frac);
-                WriteQuantileCont64(dst_data, dst_dtype, g, src_dtype, d_sorted_keys[start + lo_i],
-                                    d_sorted_keys[start + hi_i], frac);
+                WriteQuantileCont64NoFma(dst_data, dst_dtype, g, src_dtype,
+                                         d_sorted_keys[start + lo_i], d_sorted_keys[start + hi_i],
+                                         frac);
                 vf = 1u;
             }
         }
@@ -1064,32 +1523,41 @@ inline int32_t TryEvalGroupedQuantilesDirect64Sort(
         static_cast<uint64_t>(num_rows) * (sizeof(uint64_t) + sizeof(uint16_t)) * 2ULL +
         static_cast<uint64_t>(std::max(t1_est, t2_est)) + out_groups * 2ULL * sizeof(uint32_t) +
         (16ULL << 20);
-    const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
+    int32_t cur_dev = 0;
+    (void)hipGetDevice(&cur_dev);
+    const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(cur_dev);
     size_t free_b = 0u;
     size_t total_b = 0u;
     uint64_t soft_cap = (prof.total_vram_bytes > 0ULL) ? (prof.total_vram_bytes / 2ULL)
                                                        : (2ULL << 30);
-    if (!HipFail(hipMemGetInfo(&free_b, &total_b)) && free_b > 0u) {
-        const uint64_t min_res = std::min<uint64_t>(prof.ScratchReserveBytes(), 512ULL << 20);
-        soft_cap = (static_cast<uint64_t>(free_b) > min_res)
-                       ? (static_cast<uint64_t>(free_b) - min_res)
-                       : 0ULL;
+    if (!HipFail(hipMemGetInfo(&free_b, &total_b))) {
+        const uint64_t eff_free =
+            static_cast<uint64_t>(free_b) + tenzza_pool_idle_bytes(cur_dev);
+        if (eff_free > 0ULL) {
+            const uint64_t min_res = std::min<uint64_t>(prof.ScratchReserveBytes(), 512ULL << 20);
+            soft_cap = (eff_free > min_res) ? (eff_free - min_res) : 0ULL;
+        }
     }
     if (need_bytes > soft_cap || (tracker.budget_bytes > 0ULL && !tracker.CanReserve(need_bytes))) {
         return TENZZA_AGG_OK;
     }
 
-    DeviceBuf d_keys_a, d_gids_a, d_cnt, d_keys_b, d_gids_b, d_rtmp, d_grp_start, d_grp_end,
-        d_any_nulls;
+    DeviceBuf d_keys_a, d_gids_a, d_cnt, d_minmax, d_keys_b, d_gids_b, d_rtmp, d_grp_start,
+        d_grp_end, d_any_nulls;
     StreamSyncGuard sync_guard;
     if (!d_keys_a.Alloc(static_cast<size_t>(num_rows) * sizeof(uint64_t), &tracker) ||
         !d_gids_a.Alloc(static_cast<size_t>(num_rows) * sizeof(uint16_t), &tracker) ||
-        !d_cnt.Alloc(sizeof(uint32_t), &tracker)) {
+        !d_cnt.Alloc(sizeof(uint32_t), &tracker) ||
+        !d_minmax.Alloc(sizeof(uint64_t) * 2u, &tracker)) {
         return TENZZA_AGG_OK;
     }
     sync_guard.Arm(stream);
 
-    if (HipFail(hipMemsetAsync(d_cnt.ptr, 0, sizeof(uint32_t), stream))) {
+    const uint64_t init_mm[2] = {0xFFFFFFFFFFFFFFFFULL, 0ULL};
+    std::memcpy(h_meta, init_mm, sizeof(init_mm));
+    if (HipFail(hipMemsetAsync(d_cnt.ptr, 0, sizeof(uint32_t), stream)) ||
+        HipFail(hipMemcpyAsync(d_minmax.ptr, h_meta, sizeof(init_mm), hipMemcpyHostToDevice,
+                               stream))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
     const uint64_t *agg_filter = ad.has_filter ? ad.filter_bits : nullptr;
@@ -1097,16 +1565,22 @@ inline int32_t TryEvalGroupedQuantilesDirect64Sort(
         std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
     ExtPackValidGid16Key64Kernel<<<rgrid, kBlockThreads, 0, stream>>>(
         ad.val_col, agg_filter, d_row_gids, num_rows, static_cast<uint32_t>(out_groups),
-        d_keys_a.As<uint64_t>(), d_gids_a.As<uint16_t>(), d_cnt.As<uint32_t>());
+        d_keys_a.As<uint64_t>(), d_gids_a.As<uint16_t>(), d_cnt.As<uint32_t>(),
+        d_minmax.As<uint64_t>());
     uint32_t vcnt = 0u;
+    uint64_t h_mm[2] = {0xFFFFFFFFFFFFFFFFULL, 0ULL};
     if (HipFail(hipGetLastError()) ||
         HipFail(hipMemcpyAsync(h_meta, d_cnt.ptr, sizeof(uint32_t), hipMemcpyDeviceToHost,
+                               stream)) ||
+        HipFail(hipMemcpyAsync(h_meta + 16u, d_minmax.ptr, sizeof(h_mm), hipMemcpyDeviceToHost,
                                stream)) ||
         !SyncExtStream(stream)) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
     std::memcpy(&vcnt, h_meta, sizeof(uint32_t));
+    std::memcpy(h_mm, h_meta + 16u, sizeof(h_mm));
     d_cnt.Reset();
+    d_minmax.Reset();
 
     if (vcnt == 0u) {
         sync_guard.Disarm();
@@ -1121,19 +1595,217 @@ inline int32_t TryEvalGroupedQuantilesDirect64Sort(
         return TENZZA_AGG_OK;
     }
 
+    const size_t g = static_cast<size_t>(out_groups);
+    const uint32_t fgrid = std::max<uint32_t>(1u, GridBlocksFor(vcnt));
+    const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
+
+    // Zero-sort fast path when all valid values are identical.
+    if (h_mm[0] == h_mm[1]) {
+        d_keys_a.Reset();
+        DeviceBuf d_non_empty;
+        if (!d_non_empty.Alloc(g * sizeof(uint8_t), &tracker) ||
+            !d_any_nulls.Alloc(static_cast<size_t>(q_count) * sizeof(uint32_t), &tracker)) {
+            return TENZZA_AGG_OK;
+        }
+        if (HipFail(hipMemsetAsync(d_non_empty.ptr, 0, g * sizeof(uint8_t), stream)) ||
+            HipFail(hipMemsetAsync(d_any_nulls.ptr, 0,
+                                   static_cast<size_t>(q_count) * sizeof(uint32_t), stream))) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        ExtMarkNonEmptyU16GidsKernel<<<fgrid, kBlockThreads, 0, stream>>>(
+            d_gids_a.As<uint16_t>(), vcnt, d_non_empty.As<uint8_t>());
+        if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        for (uint32_t qi = 0u; qi < q_count; ++qi) {
+            const uint32_t orig = q_indices[qi];
+            TenzzaColumnView &dst = destinations[orig];
+            ExtFinalizeConstQuantileKernel<<<ggrid, kBlockThreads, 0, stream>>>(
+                d_non_empty.As<uint8_t>(), out_groups, h_mm[0], ad.val_col.dtype, dst.d_data,
+                dst.dtype, dst.d_valid_bits, d_any_nulls.As<uint32_t>() + qi);
+            if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        uint32_t h_nulls[TENZZA_AGG_MAX_AGGS]{};
+        if (HipFail(hipMemcpyAsync(h_meta, d_any_nulls.ptr,
+                                   static_cast<size_t>(q_count) * sizeof(uint32_t),
+                                   hipMemcpyDeviceToHost, stream)) ||
+            !SyncExtStream(stream)) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        }
+        sync_guard.Disarm();
+        std::memcpy(h_nulls, h_meta, static_cast<size_t>(q_count) * sizeof(uint32_t));
+        for (uint32_t qi = 0u; qi < q_count; ++qi) {
+            const uint32_t orig = q_indices[qi];
+            destinations[orig].row_count = out_groups;
+            destinations[orig].has_nulls = (h_nulls[qi] != 0u) ? 1u : 0u;
+            finished[orig] = true;
+        }
+        handled_out = true;
+        return TENZZA_AGG_OK;
+    }
+
     const size_t vn = static_cast<size_t>(vcnt);
+    const uint64_t val_range = h_mm[1] - h_mm[0];
+    const uint32_t val_bits = QuantileHighestBitPos64(val_range);
+
+    // Subcase 3a: (gid << val_bits) | (ord - min) fits in 32 bits -> single 32-bit RadixSortKeys!
+    if (val_bits > 0u && val_bits + gid_end_bit <= 32u) {
+        const unsigned int end_bit = val_bits + gid_end_bit;
+        size_t t32 = 0u;
+        if (!HipFail(QuantileRadixSortKeysBits<uint32_t>(
+                nullptr, t32, static_cast<const uint32_t *>(nullptr),
+                static_cast<uint32_t *>(nullptr), vn, end_bit, nullptr))) {
+            DeviceBuf d_p32_a, d_p32_b;
+            if (d_p32_a.Alloc(vn * sizeof(uint32_t), &tracker)) {
+                ExtFuseGid16DeltaKeyKernel<uint32_t><<<fgrid, kBlockThreads, 0, stream>>>(
+                    d_keys_a.As<uint64_t>(), d_gids_a.As<uint16_t>(), vcnt, h_mm[0], val_bits,
+                    d_p32_a.As<uint32_t>());
+                if (HipFail(hipGetLastError()) || !SyncExtStream(stream)) {
+                    return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                }
+                d_keys_a.Reset();
+                d_gids_a.Reset();
+                if (d_p32_b.Alloc(vn * sizeof(uint32_t), &tracker) &&
+                    d_rtmp.Alloc(std::max<size_t>(kScratchAlign, t32), &tracker) &&
+                    d_grp_start.Alloc(g * sizeof(uint32_t), &tracker) &&
+                    d_grp_end.Alloc(g * sizeof(uint32_t), &tracker) &&
+                    d_any_nulls.Alloc(static_cast<size_t>(q_count) * sizeof(uint32_t), &tracker)) {
+                    size_t run_t = d_rtmp.bytes;
+                    if (HipFail(QuantileRadixSortKeysBits<uint32_t>(
+                            d_rtmp.ptr, run_t, d_p32_a.As<uint32_t>(), d_p32_b.As<uint32_t>(), vn,
+                            end_bit, stream)) ||
+                        HipFail(hipMemsetAsync(d_grp_start.ptr, 0, g * sizeof(uint32_t), stream)) ||
+                        HipFail(hipMemsetAsync(d_grp_end.ptr, 0, g * sizeof(uint32_t), stream)) ||
+                        HipFail(hipMemsetAsync(d_any_nulls.ptr, 0,
+                                               static_cast<size_t>(q_count) * sizeof(uint32_t),
+                                               stream))) {
+                        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                    }
+                    ExtFindShiftedGroupRangesKernel<uint32_t><<<fgrid, kBlockThreads, 0, stream>>>(
+                        d_p32_b.As<uint32_t>(), vcnt, val_bits, d_grp_start.As<uint32_t>(),
+                        d_grp_end.As<uint32_t>());
+                    if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                    const uint64_t val_mask = (1ULL << val_bits) - 1ULL;
+                    for (uint32_t qi = 0u; qi < q_count; ++qi) {
+                        const uint32_t orig = q_indices[qi];
+                        const auto &es = ext_specs[orig];
+                        TenzzaColumnView &dst = destinations[orig];
+                        const uint8_t is_cont =
+                            (aggs.aggs[orig].agg_op == TENZZA_AGG_OP_QUANTILE_CONT) ? 1u : 0u;
+                        ExtFinalizeQuantilePackedDeltaKernel<uint32_t>
+                            <<<ggrid, kBlockThreads, 0, stream>>>(
+                                d_p32_b.As<uint32_t>(), d_grp_start.As<uint32_t>(),
+                                d_grp_end.As<uint32_t>(), out_groups, val_mask, h_mm[0],
+                                ad.val_col.dtype, is_cont, es.quantile_q, es.quantile_desc,
+                                dst.d_data, dst.dtype, dst.d_valid_bits,
+                                d_any_nulls.As<uint32_t>() + qi);
+                        if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                    }
+                    uint32_t h_nulls[TENZZA_AGG_MAX_AGGS]{};
+                    if (HipFail(hipMemcpyAsync(h_meta, d_any_nulls.ptr,
+                                               static_cast<size_t>(q_count) * sizeof(uint32_t),
+                                               hipMemcpyDeviceToHost, stream)) ||
+                        !SyncExtStream(stream)) {
+                        return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                    }
+                    sync_guard.Disarm();
+                    std::memcpy(h_nulls, h_meta, static_cast<size_t>(q_count) * sizeof(uint32_t));
+                    for (uint32_t qi = 0u; qi < q_count; ++qi) {
+                        const uint32_t orig = q_indices[qi];
+                        destinations[orig].row_count = out_groups;
+                        destinations[orig].has_nulls = (h_nulls[qi] != 0u) ? 1u : 0u;
+                        finished[orig] = true;
+                    }
+                    handled_out = true;
+                    return TENZZA_AGG_OK;
+                }
+                return TENZZA_AGG_OK;
+            }
+        }
+    }
+
+    // Subcase 3b: (gid << val_bits) | (ord - min) fits in 64 bits -> single 64-bit RadixSortKeys!
+    if (val_bits > 0u && val_bits + gid_end_bit <= 64u) {
+        const unsigned int end_bit = val_bits + gid_end_bit;
+        size_t t64 = 0u;
+        if (!HipFail(QuantileRadixSortKeysBits<uint64_t>(
+                nullptr, t64, d_keys_a.As<uint64_t>(), static_cast<uint64_t *>(nullptr), vn,
+                end_bit, nullptr))) {
+            ExtFuseGid16DeltaKeyInPlace64Kernel<<<fgrid, kBlockThreads, 0, stream>>>(
+                d_keys_a.As<uint64_t>(), d_gids_a.As<uint16_t>(), vcnt, h_mm[0], val_bits);
+            if (HipFail(hipGetLastError()) || !SyncExtStream(stream)) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            d_gids_a.Reset();
+            if (!d_keys_b.Alloc(vn * sizeof(uint64_t), &tracker) ||
+                !d_rtmp.Alloc(std::max<size_t>(kScratchAlign, t64), &tracker) ||
+                !d_grp_start.Alloc(g * sizeof(uint32_t), &tracker) ||
+                !d_grp_end.Alloc(g * sizeof(uint32_t), &tracker) ||
+                !d_any_nulls.Alloc(static_cast<size_t>(q_count) * sizeof(uint32_t), &tracker)) {
+                return TENZZA_AGG_OK;
+            }
+            size_t run_t = d_rtmp.bytes;
+            if (HipFail(QuantileRadixSortKeysBits<uint64_t>(d_rtmp.ptr, run_t,
+                                                            d_keys_a.As<uint64_t>(),
+                                                            d_keys_b.As<uint64_t>(), vn, end_bit,
+                                                            stream)) ||
+                HipFail(hipMemsetAsync(d_grp_start.ptr, 0, g * sizeof(uint32_t), stream)) ||
+                HipFail(hipMemsetAsync(d_grp_end.ptr, 0, g * sizeof(uint32_t), stream)) ||
+                HipFail(hipMemsetAsync(d_any_nulls.ptr, 0,
+                                       static_cast<size_t>(q_count) * sizeof(uint32_t), stream))) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            ExtFindShiftedGroupRangesKernel<uint64_t><<<fgrid, kBlockThreads, 0, stream>>>(
+                d_keys_b.As<uint64_t>(), vcnt, val_bits, d_grp_start.As<uint32_t>(),
+                d_grp_end.As<uint32_t>());
+            if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            const uint64_t val_mask = (1ULL << val_bits) - 1ULL;
+            for (uint32_t qi = 0u; qi < q_count; ++qi) {
+                const uint32_t orig = q_indices[qi];
+                const auto &es = ext_specs[orig];
+                TenzzaColumnView &dst = destinations[orig];
+                const uint8_t is_cont =
+                    (aggs.aggs[orig].agg_op == TENZZA_AGG_OP_QUANTILE_CONT) ? 1u : 0u;
+                ExtFinalizeQuantilePackedDeltaKernel<uint64_t><<<ggrid, kBlockThreads, 0, stream>>>(
+                    d_keys_b.As<uint64_t>(), d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>(),
+                    out_groups, val_mask, h_mm[0], ad.val_col.dtype, is_cont, es.quantile_q,
+                    es.quantile_desc, dst.d_data, dst.dtype, dst.d_valid_bits,
+                    d_any_nulls.As<uint32_t>() + qi);
+                if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            uint32_t h_nulls[TENZZA_AGG_MAX_AGGS]{};
+            if (HipFail(hipMemcpyAsync(h_meta, d_any_nulls.ptr,
+                                       static_cast<size_t>(q_count) * sizeof(uint32_t),
+                                       hipMemcpyDeviceToHost, stream)) ||
+                !SyncExtStream(stream)) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            sync_guard.Disarm();
+            std::memcpy(h_nulls, h_meta, static_cast<size_t>(q_count) * sizeof(uint32_t));
+            for (uint32_t qi = 0u; qi < q_count; ++qi) {
+                const uint32_t orig = q_indices[qi];
+                destinations[orig].row_count = out_groups;
+                destinations[orig].has_nulls = (h_nulls[qi] != 0u) ? 1u : 0u;
+                finished[orig] = true;
+            }
+            handled_out = true;
+            return TENZZA_AGG_OK;
+        }
+    }
+
+    // Subcase 3c: Full-width 64-bit values spanning > (64 - gid_bits) -> tight-bit 2-step pair sort.
+    const unsigned int xor_bits =
+        std::max<unsigned int>(1u, static_cast<unsigned int>(QuantileHighestBitPos64(h_mm[0] ^ h_mm[1])));
     size_t t1 = 0u;
     size_t t2 = 0u;
-    if (HipFail(tenzza::runtime::prim::RadixSortPairs(
+    if (HipFail(tenzza::runtime::prim::RadixSortPairsBits(
             nullptr, t1, d_keys_a.As<uint64_t>(), static_cast<uint64_t *>(nullptr),
-            d_gids_a.As<uint16_t>(), static_cast<uint16_t *>(nullptr), vn, false, nullptr)) ||
+            d_gids_a.As<uint16_t>(), static_cast<uint16_t *>(nullptr), vn, false, xor_bits,
+            nullptr)) ||
         HipFail(tenzza::runtime::prim::RadixSortPairsBits(
             nullptr, t2, static_cast<const uint16_t *>(nullptr), static_cast<uint16_t *>(nullptr),
             static_cast<const uint64_t *>(nullptr), static_cast<uint64_t *>(nullptr), vn, false,
             gid_end_bit, nullptr))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
-    const size_t g = static_cast<size_t>(out_groups);
     if (!d_keys_b.Alloc(vn * sizeof(uint64_t), &tracker) ||
         !d_gids_b.Alloc(vn * sizeof(uint16_t), &tracker) ||
         !d_rtmp.Alloc(std::max<size_t>(kScratchAlign, std::max(t1, t2)), &tracker) ||
@@ -1144,9 +1816,9 @@ inline int32_t TryEvalGroupedQuantilesDirect64Sort(
     }
 
     size_t s1 = d_rtmp.bytes;
-    if (HipFail(tenzza::runtime::prim::RadixSortPairs(
+    if (HipFail(tenzza::runtime::prim::RadixSortPairsBits(
             d_rtmp.ptr, s1, d_keys_a.As<uint64_t>(), d_keys_b.As<uint64_t>(),
-            d_gids_a.As<uint16_t>(), d_gids_b.As<uint16_t>(), vn, false, stream))) {
+            d_gids_a.As<uint16_t>(), d_gids_b.As<uint16_t>(), vn, false, xor_bits, stream))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
     size_t s2 = d_rtmp.bytes;
@@ -1161,12 +1833,10 @@ inline int32_t TryEvalGroupedQuantilesDirect64Sort(
                                stream))) {
         return TENZZA_AGG_ERR_KERNEL_LAUNCH;
     }
-    const uint32_t fgrid = std::max<uint32_t>(1u, GridBlocksFor(vcnt));
     ExtFindU16GroupRangesKernel<<<fgrid, kBlockThreads, 0, stream>>>(
         d_gids_a.As<uint16_t>(), vcnt, d_grp_start.As<uint32_t>(), d_grp_end.As<uint32_t>());
     if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
 
-    const uint32_t ggrid = std::max<uint32_t>(1u, GridBlocksFor(out_groups));
     for (uint32_t qi = 0u; qi < q_count; ++qi) {
         const uint32_t orig = q_indices[qi];
         const auto &es = ext_specs[orig];

@@ -40,7 +40,9 @@ typedef enum TenzzaAggVariant {
     TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED = 6,
     TENZZA_AGG_VARIANT_A6_SORT_RADIX257 = 7,
     TENZZA_AGG_VARIANT_A7_BLOOM_TOPK = 8,
-    TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT = 9
+    TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT = 9,
+    TENZZA_AGG_VARIANT_L2_RADIX = 10,
+    TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT = 11
 } TenzzaAggVariant;
 
 typedef enum TenzzaAggOpKind {
@@ -365,6 +367,36 @@ int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantileModeSpec *s
 /* Releases GPU buffers & nested child descriptors allocated by tenzza_agg_string_list_eval
  * or tenzza_agg_multi_quantile_mode_eval. Safe no-op on empty/zeroed views. */
 void tenzza_agg_free_nested_output(TenzzaColumnView *col_view, int32_t device_id);
+
+/* --- M5 Single-Pass L2-Radix + 64b/256b Bitmask Distinct C ABI --- */
+
+typedef struct TenzzaBitmaskDistinctHint {
+    int64_t min_val;            /* Inclusive minimum value of distinct column (from RG stats) */
+    int64_t max_val;            /* Inclusive maximum value of distinct column (from RG stats) */
+    uint32_t agg_index;         /* Index into plan->aggs[] that is COUNT(DISTINCT ...) */
+    uint16_t max_span;          /* 64 (1x u64 word) or 256 (4x u64 words) */
+    uint8_t is_signed;          /* 1 = signed int64/date/int, 0 = unsigned uint64 */
+    uint8_t stats_verified;     /* 1 = min_val..max_val guaranteed valid for all active rows */
+    uint64_t flags;             /* Reserved (0) */
+} TenzzaBitmaskDistinctHint;    /* 32 bytes */
+
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+static_assert(sizeof(TenzzaBitmaskDistinctHint) == 32u,
+              "TenzzaBitmaskDistinctHint must be 32 bytes");
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(TenzzaBitmaskDistinctHint) == 32u,
+               "TenzzaBitmaskDistinctHint must be 32 bytes");
+#endif
+
+/* Single-pass L2-radix partitioned grouped aggregation fused with 64b/256b per-group
+ * bitmask COUNT(DISTINCT ...) when distinct domain span <= 64 or <= 256.
+ * Returns TENZZA_AGG_ERR_UNSUPPORTED if plan or hint is ineligible (caller falls back). */
+int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table,
+                                         const TenzzaAggPlanDesc *plan,
+                                         const TenzzaBitmaskDistinctHint *hints,
+                                         uint32_t num_hints,
+                                         TenzzaAggResultDesc *result_inout,
+                                         int32_t device_id);
 
 #ifdef __cplusplus
 }

@@ -6,7 +6,9 @@
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_cast_policy.hpp"
+#include "planner/gpu_cost_model.hpp"
 #include "abi/ops_dispatch.hpp"
+#include "abi/string_expr_loader.hpp"
 #include "storage/gpu_column_store_loader_internal.hpp"
 #include "abi/column_bridge.hpp"
 #include "abi/nested_column_bridge.hpp"
@@ -229,6 +231,10 @@ const char *AggVariantEnumToId(int32_t variant_enum) {
         return "agg.a7_bloom_topk";
     case TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT:
         return "agg.a8_unordered_limit";
+    case TENZZA_AGG_VARIANT_L2_RADIX:
+        return "agg.l2_radix";
+    case TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT:
+        return "agg.l2_radix_bitmask_distinct";
     default:
         return "agg.a4_global_hash";
     }
@@ -252,6 +258,10 @@ const char *AggVariantEnumToFamily(int32_t variant_enum) {
         return "grouped_agg_bloom_topk";
     case TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT:
         return "grouped_agg_unordered_limit";
+    case TENZZA_AGG_VARIANT_L2_RADIX:
+        return "grouped_agg_l2_radix";
+    case TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT:
+        return "grouped_agg_l2_radix_bitmask";
     default:
         return "grouped_aggregate_scan";
     }
@@ -296,6 +306,14 @@ bool TryParseForcedAggVariant(const std::string &forced, int32_t &out_hint) {
     }
     if (forced == "agg.a8_unordered_limit") {
         out_hint = TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT;
+        return true;
+    }
+    if (forced == "agg.l2_radix") {
+        out_hint = TENZZA_AGG_VARIANT_L2_RADIX;
+        return true;
+    }
+    if (forced == "agg.l2_radix_bitmask_distinct") {
+        out_hint = TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT;
         return true;
     }
     return false;
@@ -855,6 +873,8 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
     plan.order_by_agg_idx = eff_has_limit ? opts.order_by_agg_idx
                                           : std::numeric_limits<uint32_t>::max();
     plan.order_desc = (eff_has_limit && opts.order_desc) ? 1u : 0u;
+    plan._pad[0] = eff_has_limit ? opts.sec_tiebreak_flags : 0u;
+    plan._pad[1] = eff_has_limit ? opts.sec_tiebreak_key_idx : 0u;
     plan.d_global_filter_bitmask_or_null =
         work_table.has_filter_bitmask ? work_table.filter_bitmask.As<uint64_t>() : nullptr;
     plan.keys = eff_key_specs.empty() ? nullptr : &eff_key_specs[0];
@@ -1064,6 +1084,12 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
                 }
             }
             has_transient_dict_key = false;
+            continue;
+        }
+        if (rc == TENZZA_AGG_ERR_UNSUPPORTED &&
+            plan.variant_hint == TENZZA_AGG_VARIANT_L2_RADIX &&
+            state.forced_variant.empty()) {
+            plan.variant_hint = TENZZA_AGG_VARIANT_AUTO;
             continue;
         }
         if (rc == TENZZA_AGG_ERR_UNSUPPORTED && unsupported_out != nullptr) {
@@ -1826,6 +1852,244 @@ DeviceTable ApplyProjectionOnTable(ExecRuntimeState &state, const ExecNode &proj
         }
     }
     return out;
+}
+
+// M5 Routing Hook B helper: attempts single-pass L2-radix + 64b/256b bitmask COUNT(DISTINCT).
+// Returns false on TENZZA_AGG_ERR_UNSUPPORTED (or ineligible inputs) so caller falls back
+// cleanly to standard A4/A5 RunGroupedAggWithRetry.
+bool TryRunL2RadixBitmaskAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_table,
+                                      const std::vector<TenzzaAggKeySpec> &key_specs,
+                                      const std::vector<TenzzaAggSpec> &agg_specs,
+                                      const std::vector<LogicalType> &out_agg_types,
+                                      const std::vector<TenzzaDType> &out_agg_dtypes,
+                                      const std::vector<uint64_t> &out_agg_varchar_caps,
+                                      const std::vector<TenzzaBitmaskDistinctHint> &hints,
+                                      const GroupedAggExecOptions &opts,
+                                      DeviceBuffer &d_rep_row_ids_out,
+                                      std::vector<DeviceColumn> &out_key_cols,
+                                      std::vector<DeviceColumn> &out_agg_cols,
+                                      TenzzaAggResultDesc &final_res) {
+    if (state.disable_specializations || hints.empty() || work_table.columns.empty() ||
+        key_specs.size() > TENZZA_AGG_MAX_KEYS || agg_specs.empty() ||
+        agg_specs.size() > TENZZA_AGG_MAX_AGGS) {
+        return false;
+    }
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasAggL2RadixBitmask()) {
+        return false;
+    }
+
+    std::vector<DeviceColumn> mat_holders(work_table.columns.size());
+    std::vector<const DeviceColumn *> eff_cols(work_table.columns.size(), nullptr);
+    std::vector<TenzzaColumnView> work_views;
+    work_views.reserve(work_table.columns.size());
+    for (size_t c = 0u; c < work_table.columns.size(); ++c) {
+        const DeviceColumn &col = work_table.columns[c];
+        if (col.IsNativeNested()) {
+            return false;
+        }
+        if (col.IsTransientDict()) {
+            mat_holders[c] = MaterializeTransientDictToFlatOnGpu(col, state.device_id);
+            eff_cols[c] = &mat_holders[c];
+            work_views.push_back(mat_holders[c].MakeView());
+        } else if (col.IsIndexedStoreRef() && !col.CanUseIndexedFlexStr()) {
+            mat_holders[c] = MaterializeStoreRefToFlatOnGpu(col, state.device_id);
+            eff_cols[c] = &mat_holders[c];
+            work_views.push_back(mat_holders[c].MakeView());
+        } else {
+            eff_cols[c] = &col;
+            work_views.push_back(col.MakeViewAllowIndexed());
+        }
+    }
+
+    TenzzaTableDesc work_desc;
+    std::memset(&work_desc, 0, sizeof(work_desc));
+    work_desc.num_cols = static_cast<uint32_t>(work_views.size());
+    work_desc.row_count = work_table.row_count;
+    work_desc.cols = &work_views[0];
+
+    TenzzaAggPlanDesc plan;
+    std::memset(&plan, 0, sizeof(plan));
+    plan.variant_hint = TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT;
+    plan.num_keys = static_cast<uint32_t>(key_specs.size());
+    plan.num_aggs = static_cast<uint32_t>(agg_specs.size());
+    plan.order_by_agg_idx = std::numeric_limits<uint32_t>::max();
+    plan.d_global_filter_bitmask_or_null =
+        work_table.has_filter_bitmask ? work_table.filter_bitmask.As<uint64_t>() : nullptr;
+    plan.keys = key_specs.empty() ? nullptr : &key_specs[0];
+    plan.aggs = &agg_specs[0];
+
+    const uint64_t eff_input_rows =
+        (work_table.has_filter_bitmask && work_table.has_filter_surviving_count &&
+         work_table.filter_surviving_count <= work_table.row_count)
+            ? work_table.filter_surviving_count
+            : work_table.row_count;
+    const uint64_t max_possible_groups =
+        (plan.num_keys == 0u) ? 1ULL : std::max<uint64_t>(1ULL, eff_input_rows);
+    uint64_t cap_groups = 1ULL;
+    if (plan.num_keys > 0u) {
+        const uint64_t kMaxInitCap = 33554432ULL;
+        const uint64_t base_est =
+            (opts.estimated_ndv > 0ULL)
+                ? (opts.estimated_ndv + (opts.estimated_ndv >> 2u))
+                : std::min<uint64_t>(eff_input_rows, 1048576ULL);
+        cap_groups = std::min<uint64_t>(
+            max_possible_groups,
+            std::max<uint64_t>(64ULL, std::min<uint64_t>(base_est, kMaxInitCap)));
+    }
+
+    const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;
+    const uint64_t kInitVarcharCap = 256ULL << 20;
+    uint64_t varchar_out_boost = 1ULL;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        plan.ndv_hint = (attempt > 0) ? cap_groups
+                                      : std::min<uint64_t>(max_possible_groups, opts.estimated_ndv);
+        (void)d_rep_row_ids_out;
+
+        bool any_out_varchar = false;
+        uint64_t max_vcap_allocated = 0ULL;
+        out_key_cols.clear();
+        std::vector<TenzzaColumnView> out_key_views;
+        out_key_cols.reserve(plan.num_keys);
+        out_key_views.reserve(plan.num_keys);
+        for (uint32_t k = 0u; k < plan.num_keys; ++k) {
+            const DeviceColumn &src_k = *eff_cols[key_specs[k].col_idx];
+            uint64_t vcap = 0ULL;
+            if (src_k.dtype == TENZZA_DTYPE_VARCHAR) {
+                any_out_varchar = true;
+                const uint64_t est = std::min<uint64_t>(
+                    kMaxFlatVarcharCap,
+                    std::max<uint64_t>(1048576ULL, cap_groups * 128ULL * varchar_out_boost));
+                vcap = (varchar_out_boost == 1ULL) ? std::min<uint64_t>(est, kInitVarcharCap) : est;
+                if (vcap > max_vcap_allocated) max_vcap_allocated = vcap;
+            }
+            out_key_cols.push_back(AllocateDeviceColumn(src_k.logical_type, src_k.dtype, cap_groups,
+                                                        vcap, true, state.device_id));
+            out_key_views.push_back(out_key_cols.back().MakeMutableView());
+        }
+
+        out_agg_cols.clear();
+        std::vector<TenzzaColumnView> out_agg_views;
+        out_agg_cols.reserve(plan.num_aggs);
+        out_agg_views.reserve(plan.num_aggs);
+        for (uint32_t a = 0u; a < plan.num_aggs; ++a) {
+            uint64_t avcap = 0ULL;
+            if (out_agg_dtypes[a] == TENZZA_DTYPE_VARCHAR) {
+                any_out_varchar = true;
+                const uint64_t base_vc =
+                    (out_agg_varchar_caps[a] > 0ULL) ? out_agg_varchar_caps[a] : 1048576ULL;
+                avcap = std::min<uint64_t>(kMaxFlatVarcharCap, base_vc * varchar_out_boost);
+                if (avcap > max_vcap_allocated) max_vcap_allocated = avcap;
+            }
+            out_agg_cols.push_back(AllocateDeviceColumn(out_agg_types[a], out_agg_dtypes[a],
+                                                        cap_groups, avcap, true, state.device_id));
+            out_agg_views.push_back(out_agg_cols.back().MakeMutableView());
+        }
+
+        std::memset(&final_res, 0, sizeof(final_res));
+        final_res.capacity_groups = cap_groups;
+        final_res.d_rep_row_ids_out = nullptr;
+        final_res.out_key_cols = out_key_views.empty() ? nullptr : &out_key_views[0];
+        final_res.out_agg_cols = &out_agg_views[0];
+
+        const int32_t rc = api.agg_l2_radix_bitmask_eval(
+            &work_desc, &plan, &hints[0], static_cast<uint32_t>(hints.size()), &final_res,
+            state.device_id);
+        if (rc == TENZZA_AGG_ERR_UNSUPPORTED) {
+            out_key_cols.clear();
+            out_agg_cols.clear();
+            return false;
+        }
+        if (rc == TENZZA_AGG_ERR_BUFFER_TOO_SMALL) {
+            const bool varchar_shortage =
+                any_out_varchar && final_res.out_num_groups > 0ULL &&
+                final_res.out_num_groups <= cap_groups;
+            if (varchar_shortage && max_vcap_allocated < kMaxFlatVarcharCap &&
+                varchar_out_boost < 4096ULL) {
+                varchar_out_boost *= 4ULL;
+                continue;
+            }
+            uint64_t next_cap = std::max<uint64_t>(cap_groups * 2ULL, final_res.out_num_groups);
+            if (next_cap > max_possible_groups && max_possible_groups > cap_groups) {
+                next_cap = max_possible_groups;
+            }
+            if (next_cap <= cap_groups) {
+                return false;
+            }
+            cap_groups = next_cap;
+            continue;
+        }
+        if (rc != TENZZA_AGG_OK) {
+            ThrowOnAggStatus(rc);
+        }
+
+        const uint64_t out_n = final_res.out_num_groups;
+        for (size_t k = 0u; k < out_key_cols.size(); ++k) {
+            out_key_cols[k].row_count = out_n;
+            out_key_cols[k].byte_count = out_key_views[k].byte_count;
+            out_key_cols[k].has_nulls = (out_key_views[k].has_nulls != 0u);
+            if (out_key_cols[k].dtype == TENZZA_DTYPE_VARCHAR) {
+                EnsureVarcharLengthsOnGpu(out_key_cols[k], state.device_id);
+            }
+        }
+        for (size_t a = 0u; a < out_agg_cols.size(); ++a) {
+            out_agg_cols[a].row_count = out_n;
+            out_agg_cols[a].byte_count = out_agg_views[a].byte_count;
+            out_agg_cols[a].has_nulls = (out_agg_views[a].has_nulls != 0u);
+            if (out_agg_cols[a].dtype == TENZZA_DTYPE_VARCHAR) {
+                EnsureVarcharLengthsOnGpu(out_agg_cols[a], state.device_id);
+            }
+        }
+        if (state.profiler != nullptr) {
+            state.profiler->RecordNdvOnActiveNode(opts.estimated_ndv, out_n);
+        }
+        const int32_t exec_var =
+            (final_res.executed_variant != TENZZA_AGG_VARIANT_AUTO)
+                ? final_res.executed_variant
+                : static_cast<int32_t>(TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT);
+        state.RecordVariant(AggVariantEnumToId(exec_var), AggVariantEnumToFamily(exec_var));
+        state.RecordKernelLaunch(1ULL);
+        return true;
+    }
+    return false;
+}
+
+// M5 Routing Hook E helper: packs a short VARCHAR column (verified max_len <= 15 or runtime
+// h_all_short_out == 1) once into order-preserving 128-bit keys (d_hi, d_lo).
+bool TryPackShortStringKey128OnGpu(ExecRuntimeState &state, const DeviceColumn &str_col,
+                                   const uint64_t *d_filter_bits_or_null,
+                                   DeviceColumn &out_hi_col, DeviceColumn &out_lo_col) {
+    if (state.disable_specializations || str_col.dtype != TENZZA_DTYPE_VARCHAR ||
+        str_col.row_count == 0ULL || str_col.IsIndexedStoreRef() || str_col.IsTransientDict()) {
+        return false;
+    }
+    const TenzzaStringPackShortKey128AccessorFn pack_fn = GetStringPackShortKey128Fn();
+    if (pack_fn == nullptr) {
+        return false;
+    }
+    CheckNonBinaryCollationInTypeOrThrow(str_col.logical_type);
+    if (d_filter_bits_or_null == nullptr && !str_col.IsStoreRef() &&
+        str_col.byte_count > str_col.row_count * 15ULL) {
+        return false;
+    }
+    DeviceColumn hi_col = AllocateDeviceColumn(LogicalType::UBIGINT, TENZZA_DTYPE_U64,
+                                               str_col.row_count, 0ULL, false, state.device_id);
+    DeviceColumn lo_col = AllocateDeviceColumn(LogicalType::UBIGINT, TENZZA_DTYPE_U64,
+                                               str_col.row_count, 0ULL, false, state.device_id);
+    const TenzzaColumnView src_view = str_col.MakeView();
+    uint8_t all_short = 0u;
+    const int32_t rc = pack_fn(&src_view, d_filter_bits_or_null, hi_col.data.As<uint64_t>(),
+                               lo_col.data.As<uint64_t>(), &all_short, state.device_id);
+    if (rc != TENZZA_OK || all_short == 0u) {
+        return false;
+    }
+    hi_col.has_nulls = false;
+    lo_col.has_nulls = false;
+    state.RecordVariant("str.short_key128", "string_short_key128");
+    state.RecordKernelLaunch(1ULL);
+    out_hi_col = std::move(hi_col);
+    out_lo_col = std::move(lo_col);
+    return true;
 }
 
 } // namespace ops_detail

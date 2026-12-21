@@ -446,6 +446,20 @@ int32_t tenzza_expr_jit_eval(const TenzzaExprProgramDesc *program,
 int32_t tenzza_expr_jit_stats(TenzzaExprJitStats *stats_out);
 void tenzza_expr_jit_clear_cache(void);
 
+/* --- M5 Standalone Zero-CALL <=80-reg TinyAlu Expression Evaluator (Flat & FIXED_COMP) --- */
+
+/* Evaluates an eligible TenzzaExprProgramDesc via the zero-CALL <=80-reg TinyAlu kernel,
+ * reading FLAT and TENZZA_COL_FIXED_COMP columns directly without unpack materialization.
+ * When d_filter_bits_or_null != NULL, inactive rows are skipped (BOOL output emits false,
+ * non-BOOL output emits NULL). Returns TENZZA_ERR_UNSUPPORTED if program is outside TinyAlu
+ * coverage so the caller falls back cleanly to E3 VM or E4 Micro-Tile. */
+int32_t tenzza_expr_eval_tiny_alu(const TenzzaExprProgramDesc *program,
+                                  const TenzzaColumnView *inputs,
+                                  uint32_t num_inputs,
+                                  const uint64_t *d_filter_bits_or_null,
+                                  TenzzaColumnView *dst_out,
+                                  int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif

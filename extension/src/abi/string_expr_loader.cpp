@@ -118,6 +118,14 @@ double CostExprE4Microtile(const KernelCostFeatures &f) {
     return 32.0 + rows * 0.0032;
 }
 
+double CostExprTinyAlu(const KernelCostFeatures &f) {
+    return CostExprE3BytecodeVm(f) + 1.0;
+}
+
+double CostStrShortKey128(const KernelCostFeatures &f) {
+    return CostStrS2Flat(f) + 1.0;
+}
+
 PhysicalKernelDescriptor MakeVariantDescriptor(
     const char *variant_id, LogicalOpClass op_class,
     const char *operator_family, KernelTierKind tier, int32_t priority,
@@ -153,13 +161,17 @@ struct ApiLoaderState {
     TenzzaStringRegexpReplaceFn string_regexp_replace;
     TenzzaStringFusedChainFn string_fused_chain;
     TenzzaStringEvalPredBitmaskFn string_eval_pred_bitmask;
+    TenzzaExprEvalTinyAluAccessorFn expr_eval_tiny_alu;
+    TenzzaStringPackShortKey128AccessorFn string_pack_short_key128;
 
     ApiLoaderState()
         : initialized(false),
           handle(nullptr),
           string_regexp_replace(nullptr),
           string_fused_chain(nullptr),
-          string_eval_pred_bitmask(nullptr) {}
+          string_eval_pred_bitmask(nullptr),
+          expr_eval_tiny_alu(nullptr),
+          string_pack_short_key128(nullptr) {}
 };
 
 ApiLoaderState &GetApiLoaderState() {
@@ -187,6 +199,8 @@ void LoadApiLocked(ApiLoaderState &state) {
     state.string_regexp_replace = nullptr;
     state.string_fused_chain = nullptr;
     state.string_eval_pred_bitmask = nullptr;
+    state.expr_eval_tiny_alu = nullptr;
+    state.string_pack_short_key128 = nullptr;
     state.initialized = true;
     g_string_expr_engine_loaded.store(false, std::memory_order_release);
 
@@ -260,6 +274,8 @@ void LoadApiLocked(ApiLoaderState &state) {
         loaded, "tenzza_string_regex_nfa_validate");
     state.table.string_regex_nfa_eval = ResolveSym<TenzzaStringRegexNfaEvalFn>(
         loaded, "tenzza_string_regex_nfa_eval");
+    state.string_pack_short_key128 = ResolveSym<TenzzaStringPackShortKey128AccessorFn>(
+        loaded, "tenzza_string_pack_short_key128");
 
     if (state.table.string_abi_version_fn != nullptr) {
         state.table.string_abi_version = state.table.string_abi_version_fn();
@@ -289,6 +305,8 @@ void LoadApiLocked(ApiLoaderState &state) {
         ResolveSym<TenzzaDictCanonicalizeFn>(loaded, "tenzza_dict_canonicalize");
     state.table.dict_materialize_flat =
         ResolveSym<TenzzaDictMaterializeFlatFn>(loaded, "tenzza_dict_materialize_flat");
+    state.expr_eval_tiny_alu = ResolveSym<TenzzaExprEvalTinyAluAccessorFn>(
+        loaded, "tenzza_expr_eval_tiny_alu");
 
     if (state.table.expr_abi_version_fn != nullptr) {
         state.table.expr_abi_version = state.table.expr_abi_version_fn();
@@ -357,8 +375,14 @@ void RegisterStringExprEngineVariants() {
                  "string_unicode_case", KernelTierKind::NATIVE_PIPELINE, 70, false, false,
                  PredGpuOnlyVariant, CostStrS2Flat,
                  "Tier-1 2-pass variable-length Unicode UPPER/LOWER string transform (M4)"));
+    RegisterIfMissing(
+        reg, MakeVariantDescriptor(
+                 "str.short_key128", LogicalOpClass::STRING_OP,
+                 "string_short_key128", KernelTierKind::FUSED_AOT, 74, false, true,
+                 PredGpuOnlyVariant, CostStrShortKey128,
+                 "Order-preserving 15-byte inline ShortStrKey128 packing (M5)"));
 
-    // All 4 Expr Engine variants (E1..E4) under LogicalOpClass::EXPR_EVAL
+    // All 4 Expr Engine variants (E1..E4) + M5 TinyAlu under LogicalOpClass::EXPR_EVAL
     RegisterIfMissing(
         reg, MakeVariantDescriptor(
                  "expr.e1_lift", LogicalOpClass::EXPR_EVAL,
@@ -383,6 +407,12 @@ void RegisterStringExprEngineVariants() {
                  KernelTierKind::NATIVE_PIPELINE, 72, false, false, PredGpuOnlyVariant,
                  CostExprE4Microtile,
                  "64K-row L2 micro-tile evaluator for INT128/DECIMAL(38,s), wide DAGs, and VARCHAR (E4)"));
+    RegisterIfMissing(
+        reg, MakeVariantDescriptor(
+                 "expr.tiny_alu", LogicalOpClass::EXPR_EVAL, "expression_get",
+                 KernelTierKind::FUSED_AOT, 75, false, true, PredGpuOnlyVariant,
+                 CostExprTinyAlu,
+                 "Standalone zero-CALL TinyAlu expression evaluator with direct FIXED_COMP reads (M5)"));
 }
 
 const StringExprEngineApiTable &GetStringExprEngineApi() {
@@ -431,6 +461,24 @@ TenzzaStringRegexNfaValidateAccessorFn GetStringRegexNfaValidateFn() {
 
 TenzzaStringRegexNfaEvalAccessorFn GetStringRegexNfaEvalFn() {
     return GetStringExprEngineApi().string_regex_nfa_eval;
+}
+
+TenzzaExprEvalTinyAluAccessorFn GetExprEvalTinyAluFn() {
+    ApiLoaderState &state = GetApiLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.initialized) {
+        LoadApiLocked(state);
+    }
+    return state.expr_eval_tiny_alu;
+}
+
+TenzzaStringPackShortKey128AccessorFn GetStringPackShortKey128Fn() {
+    ApiLoaderState &state = GetApiLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.initialized) {
+        LoadApiLocked(state);
+    }
+    return state.string_pack_short_key128;
 }
 
 void ReloadStringExprEngineApiForTesting() {

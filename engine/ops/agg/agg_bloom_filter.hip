@@ -1063,7 +1063,7 @@ void TryRunA7BloomStage1(A7StageContext &st) {
     // 16 MiB L2 (48 MiB total) k=3 Bloom with independent L2 hashing (< 1% FP on nearly-unique).
     const bool bloom_eligible =
         !bloom_verified && !skip_bloom && limit_sum_safe && (needed_window > 0ULL) &&
-        (plan->order_desc != 0u) &&
+        ((plan->order_desc & 0x01u) != 0u) &&
         (order_op == TENZZA_AGG_OP_COUNT_STAR || order_op == TENZZA_AGG_OP_COUNT) &&
         (active_rows >= 256ULL);
     if (bloom_eligible) {

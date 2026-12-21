@@ -681,6 +681,7 @@ bool DecodeFixedRgInnerToI64(const TzdbTableHandle &tz, uint32_t col_idx, uint32
         }
         cd_none.outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
         cd_none.compressed_bytes = static_cast<uint32_t>(inner_ptr->size());
+        cd_none.uncompressed_bytes = static_cast<uint32_t>(inner_ptr->size());
         if (!DecodeTzdbFixedChunkCpu(cd_none, sc, inner_ptr->data(), raw.data(), vp, err)) {
             return false;
         }

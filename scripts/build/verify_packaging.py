@@ -6,12 +6,13 @@
      on libtenzza_engine.so, tenzza.duckdb_extension, and tenzza_server.
      (Note: CUDA builds use CUDA_RUNTIME_LIBRARY Static, so libcudart.so is NOT
       required in DT_NEEDED.)
-  3. Complete exported C ABI surface (>= 158 tenzza_* exports covering version,
+  3. Complete exported C ABI surface (>= 163 tenzza_* exports covering version,
      primitives incl. M3 cancellation/admission/morsel/stream-ring/pinned-D2H,
-     storage, expr, string incl. M4 2-pass Unicode & NFA regex, agg incl. 3
-     resident fixed-agg fast paths & M4 string/list/quantile/mode aggs, join
-     incl. M4 range sort-merge/ASOF/skew-expand, sort, window incl. M4 general
-     standard SQL window, and setop).
+     storage, expr incl. M5 TinyAlu, string incl. M4 2-pass Unicode & NFA regex
+     & M5 ShortStrKey128, agg incl. 3 resident fixed-agg fast paths, M4
+     string/list/quantile/mode aggs & M5 L2-radix bitmask distinct, join incl.
+     M4 range sort-merge/ASOF/skew-expand & M5 partitioned zero-mat, sort incl.
+     M5 TinyAlu Top-N, window incl. M4 general standard SQL window, and setop).
   4. Optional multi-SM / multi-GFX release fatbin verification (--require-fatbin).
 """
 
@@ -41,7 +42,7 @@ DEFAULT_EXTENSION = (
 )
 DEFAULT_SERVER = REPO_ROOT / "engine" / "server" / "build" / "tenzza_server"
 
-MIN_EXPORTED_TENZZA_SYMBOLS = 158
+MIN_EXPORTED_TENZZA_SYMBOLS = 163
 
 REQUIRED_TENZZA_SYMBOLS: tuple[str, ...] = (
     # Version & device probe (tenzza_version.h)
@@ -91,16 +92,18 @@ REQUIRED_TENZZA_SYMBOLS: tuple[str, ...] = (
     "tenzza_expr_eval_aot",
     "tenzza_expr_eval_vm",
     "tenzza_expr_eval_microtile",
+    "tenzza_expr_eval_tiny_alu",
     # String engine (tenzza_string_api.h)
     "tenzza_string_abi_version",
     "tenzza_string_eval_compressed",
     "tenzza_string_eval_flat",
     "tenzza_string_regexp",
-    # M4 2-Pass Unicode Case & Unified NFA Regex (tenzza_string_api.h)
+    # M4 2-Pass Unicode Case & Unified NFA Regex + M5 ShortStrKey128 (tenzza_string_api.h)
     "tenzza_string_unicode_case_2pass",
     "tenzza_string_regex_nfa_validate",
     "tenzza_string_regex_nfa_eval",
-    # Grouped, relocated resident fixed-agg fast paths & M4 Tier-1 general aggs (tenzza_agg_api.h)
+    "tenzza_string_pack_short_key128",
+    # Grouped, relocated resident fixed-agg fast paths, M4 Tier-1 & M5 L2-radix bitmask aggs (tenzza_agg_api.h)
     "tenzza_agg_abi_version",
     "tenzza_agg_eval",
     "tenzza_agg_res_fixed_multi",
@@ -109,15 +112,18 @@ REQUIRED_TENZZA_SYMBOLS: tuple[str, ...] = (
     "tenzza_agg_string_list_eval",
     "tenzza_agg_multi_quantile_mode_eval",
     "tenzza_agg_free_nested_output",
-    # Join, sort, window, setop (incl. M4 Range Sort-Merge, ASOF, Skew Expand, General Window)
+    "tenzza_agg_l2_radix_bitmask_eval",
+    # Join, sort, window, setop (incl. M4 Range/ASOF/Skew/Window & M5 ZeroMat/TinyAlu Top-N)
     "tenzza_join_abi_version",
     "tenzza_join_core_eval",
     "tenzza_join_bloom_build",
     "tenzza_join_range_sort_merge",
     "tenzza_join_asof_eval",
     "tenzza_join_skew_expand_eval",
+    "tenzza_join_partitioned_zeromat_eval",
     "tenzza_sort_abi_version",
     "tenzza_sort_multi_key",
+    "tenzza_sort_tiny_alu_topn",
     "tenzza_window_abi_version",
     "tenzza_window_eval",
     "tenzza_window_qualify_topk",

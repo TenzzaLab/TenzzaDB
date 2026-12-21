@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 // Zero-materialization Probe -> Expr -> Agg sink (ungrouped & grouped) with
 // portable block-level register + shared-memory pre-aggregation (__syncthreads(),
-// wave32/wave64 safe). Included inside namespace tenzza::join::core.
+// wave32/wave64 safe), TinyAlu V2 inline expressions, and ShortStrKey128 group keys.
+// Included inside namespace tenzza::join::core.
 #pragma once
+
+} // namespace tenzza::join::core
+
+#include "expr/tiny_alu_device.hpp"
+#include "ops/fusion_axes.hpp"
+
+namespace tenzza::join::core {
 
 struct ZeroMatAggSlot { uint64_t val_lo; int64_t val_hi; uint64_t count; };
 struct alignas(64) ZeroMatGroupSlot {
@@ -13,7 +21,12 @@ struct alignas(64) ZeroMatGroupSlot {
     uint8_t inline_key0_null, _pad[3];
 };
 static_assert(sizeof(ZeroMatGroupSlot) == 64u, "ZeroMatGroupSlot must remain 64 bytes");
-struct ZeroMatKeySpecDev { uint32_t col_idx; uint8_t is_expr, dtype, _pad[2]; const InlineExprBundle *expr; };
+struct ZeroMatKeySpecDev {
+    uint32_t col_idx;
+    uint8_t is_expr, dtype, tiny_tbl_idx, _pad;
+    const InlineExprBundle *expr;
+    const tenzza::expr::tiny::TinyAluProgV2 *tiny_expr;
+};
 enum ZeroMatFastExprKind : uint8_t {
     kZmFastExprNone = 0u,
     kZmFastExprCoalesceColConst = 1u,
@@ -27,6 +40,8 @@ struct ZeroMatAggSpecDev {
     uint64_t fast_const_val;
     uint64_t fast_const2_val;
     const uint64_t *fmask; const InlineExprBundle *expr;
+    const tenzza::expr::tiny::TinyAluProgV2 *tiny_expr;
+    uint8_t tiny_tbl_idx, _pad_tiny[7];
 };
 struct ZeroMatAggCtxDev {
     uint32_t num_tables, num_keys, num_aggs;
@@ -41,6 +56,9 @@ struct ZeroMatAggCtxDev {
     int32_t *greps;
     ZeroMatAggSlot *states;
     uint32_t *num_groups, *cap_err, *ovf_flag;
+    uint64_t *gslot_key1;
+    uint8_t use_short_str_key0;
+    uint8_t _pad_ss[7];
 };
 
 constexpr uint32_t kZeroMatMaxRegAggs = 8u;
@@ -97,13 +115,46 @@ __device__ __forceinline__ uint64_t ReadCanonicalFixedKey64(const JoinKeyColumnD
     }
 }
 
+__device__ inline bool EvalZeroMatTinyExpr64(const tenzza::expr::tiny::TinyAluProgV2 *tp,
+                                             uint8_t tbl_idx, const int32_t *rids, uint64_t &v_out,
+                                             bool &ok_out, uint32_t *d_ovf) {
+    if (tp == nullptr) return false;
+    const int32_t r = rids[tbl_idx];
+    if (r < 0) return false;
+    bool ovf = false, fb = false;
+    tenzza::expr::tiny::EvalTinyAluProgV2Dev(*tp, static_cast<uint64_t>(r), nullptr, v_out, ok_out,
+                                             ovf, fb);
+    if (ovf && d_ovf != nullptr) RecordDevOverflow(d_ovf);
+    return !fb;
+}
+
+__device__ __forceinline__ bool TryPackJoinKeyStrShort128(const JoinKeyColumnDevice &kc, int32_t r,
+                                                          tenzza::fusion::ShortStrKey128 &out) {
+    if (r < 0 || !KeyRowIsValid(kc, static_cast<uint64_t>(r))) {
+        out = tenzza::fusion::MakeShortStrNull();
+        return true;
+    }
+    JoinStringByteCursor cur;
+    cur.Init(kc.str, static_cast<uint64_t>(r));
+    uint8_t buf[16];
+    uint32_t len = 0u;
+    uint8_t b = 0u;
+    while (cur.NextByte(b)) {
+        if (len >= tenzza::fusion::kShortStrMaxBytes) return false;
+        buf[len++] = b;
+    }
+    return tenzza::fusion::PackShortStrKey128(buf, len, true, out);
+}
+
 static __device__ __noinline__ uint64_t HashZeroMatRow(const ZeroMatAggCtxDev &c, const int32_t *rids) {
     uint64_t h = 0x517CC1B727220A95ULL;
     for (uint32_t k = 0u; k < c.num_keys; ++k) {
         const auto &ks = c.keys[k];
         if (ks.is_expr) {
             uint64_t v = 0ULL; tenzza::expr::ExprStrSlice sl{}; bool ok = false;
-            EvalExprBundle(*ks.expr, c.cols, rids, v, sl, ok, c.ovf_flag);
+            if (!EvalZeroMatTinyExpr64(ks.tiny_expr, ks.tiny_tbl_idx, rids, v, ok, c.ovf_flag)) {
+                EvalExprBundle(*ks.expr, c.cols, rids, v, sl, ok, c.ovf_flag);
+            }
             h = CombineHash64(h, !ok ? (0xD1B54A32D192ED03ULL ^ k)
                                      : (ks.dtype == TENZZA_DTYPE_VARCHAR ? HashStrSlice(sl)
                                                                      : SplitMix64(ScalarToOrderKey(ks.dtype, v))));
@@ -138,8 +189,12 @@ static __device__ __noinline__ bool ZeroMatRowsEq(const ZeroMatAggCtxDev &c, con
         const auto &ks = c.keys[k];
         if (ks.is_expr) {
             uint64_t va = 0ULL, vb = 0ULL; tenzza::expr::ExprStrSlice sa{}, sb{}; bool oka = false, okb = false;
-            EvalExprBundle(*ks.expr, c.cols, ra, va, sa, oka, nullptr);
-            EvalExprBundle(*ks.expr, c.cols, rb, vb, sb, okb, nullptr);
+            if (!EvalZeroMatTinyExpr64(ks.tiny_expr, ks.tiny_tbl_idx, ra, va, oka, nullptr)) {
+                EvalExprBundle(*ks.expr, c.cols, ra, va, sa, oka, nullptr);
+            }
+            if (!EvalZeroMatTinyExpr64(ks.tiny_expr, ks.tiny_tbl_idx, rb, vb, okb, nullptr)) {
+                EvalExprBundle(*ks.expr, c.cols, rb, vb, sb, okb, nullptr);
+            }
             if (oka != okb) return false;
             if (!oka) continue;
             if (ks.dtype == TENZZA_DTYPE_VARCHAR ? !tenzza::expr::EvalCompareStr(TENZZA_EOP_EQUAL, sa, sb)
@@ -250,15 +305,26 @@ __device__ inline void LoadZeroMatAggValue(const ZeroMatAggCtxDev &c, const Zero
     sv = 0ULL;
     v128 = {0ULL, 0LL};
     ok = false;
-    if (as.has_expr && as.expr) {
+    if (as.has_expr && (as.expr || as.tiny_expr)) {
         if (as.fast_expr_kind == kZmFastExprConst) {
             sv = as.fast_const_val;
             ok = (as.fast_const_valid != 0u);
         } else if (as.fast_expr_kind != kZmFastExprNone) {
             LoadFastZeroMatAggValue(as, c.cols[as.col_idx], rids, sv, ok);
-        } else {
+        } else if (EvalZeroMatTinyExpr64(as.tiny_expr, as.tiny_tbl_idx, rids, sv, ok, c.ovf_flag)) {
+            return;
+        } else if (as.expr != nullptr) {
             tenzza::expr::ExprStrSlice sl{};
             EvalExprBundle(*as.expr, c.cols, rids, sv, sl, ok, c.ovf_flag);
+        } else {
+            const auto &mc = c.cols[as.col_idx];
+            const int32_t r = rids[mc.table_idx];
+            if (r >= 0) {
+                const uint64_t ur = static_cast<uint64_t>(r);
+                ok = tenzza::expr::ColRowValid(mc.col, ur);
+                if (ok && mc.col.dtype == TENZZA_DTYPE_I128) v128 = static_cast<const TenzzaI128 *>(mc.col.data)[ur];
+                else if (ok && mc.col.dtype != TENZZA_DTYPE_VARCHAR) tenzza::expr::LoadScalar64FromCol(mc.col, ur, sv, ok);
+            }
         }
     } else {
         const auto &mc = c.cols[as.col_idx];
@@ -624,7 +690,9 @@ __device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int
             uint64_t v = 0ULL;
             tenzza::expr::ExprStrSlice sl{};
             bool ok = false;
-            EvalExprBundle(*c.keys[0].expr, c.cols, rids, v, sl, ok, c.ovf_flag);
+            if (!EvalZeroMatTinyExpr64(c.keys[0].tiny_expr, c.keys[0].tiny_tbl_idx, rids, v, ok, c.ovf_flag)) {
+                EvalExprBundle(*c.keys[0].expr, c.cols, rids, v, sl, ok, c.ovf_flag);
+            }
             if (!ok) {
                 k0_is_null = true;
             } else {
@@ -646,6 +714,42 @@ __device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int
             return;
         }
         found = LookupOrInsertZeroMatInlineKey0(c, k0_raw, k0_is_null, rids, gid);
+    } else if (c.use_short_str_key0 != 0u && c.gslot_key1 != nullptr) {
+        tenzza::fusion::ShortStrKey128 sk{};
+        const bool is_short = TryPackJoinKeyStrShort128(c.raw_kcols[0], rids[c.raw_ktbl[0]], sk);
+        uint64_t h = is_short ? tenzza::fusion::ShortStrKey128Hash(sk) : HashZeroMatRow(c, rids);
+        if (h == 0ULL) h = 1ULL;
+        const uint8_t tag = is_short ? 1u : 2u;
+        uint64_t pos = h & c.ht_mask, probes = 0ULL;
+        // Wave32/Wave64 SIMT-progress-safe protocol: no `continue` or `break` skips the CAS
+        // winner's state=2 publish within the same loop iteration, preventing intra-wave deadlock.
+        while (!found && probes <= c.ht_mask) {
+            uint32_t st = c.gslots[pos].state;
+            if (st != 2u) st = AtomicLoadAcqU32(&c.gslots[pos].state);
+            if (st == 0u && AtomicCasAcqRelU32(&c.gslots[pos].state, 0u, 1u)) {
+                const uint32_t ng = atomicAdd(c.num_groups, 1u);
+                c.gslots[pos].hash64 = h;
+                c.gslots[pos].inline_key0 = is_short ? sk.hi : 0ULL;
+                c.gslot_key1[pos] = is_short ? sk.lo : 0ULL;
+                c.gslots[pos].inline_key0_null = tag;
+                c.gslots[pos].group_id = ng;
+                for (uint32_t t = 0u; t < c.num_tables; ++t) c.gslots[pos].rep_rows[t] = rids[t];
+                if (ng < c.group_cap) {
+                    int32_t *dst = c.greps + static_cast<size_t>(ng) * kMaxTablesInChain;
+                    for (uint32_t t = 0u; t < c.num_tables; ++t) dst[t] = rids[t];
+                } else { atomicOr(c.cap_err, 1u); }
+                (void)AtomicCasAcqRelU32(&c.gslots[pos].state, 1u, 2u);
+                gid = ng; found = true;
+            } else if (st == 2u) {
+                if (c.gslots[pos].hash64 == h && c.gslots[pos].inline_key0_null == tag) {
+                    const bool match = is_short
+                        ? (c.gslots[pos].inline_key0 == sk.hi && c.gslot_key1[pos] == sk.lo)
+                        : ZeroMatRowsEq(c, rids, c.gslots[pos].rep_rows);
+                    if (match) { gid = c.gslots[pos].group_id; found = true; }
+                }
+                if (!found) { pos = (pos + 1ULL) & c.ht_mask; ++probes; }
+            }
+        }
     } else {
         const uint64_t h = HashZeroMatRow(c, rids);
         uint64_t pos = h & c.ht_mask, probes = 0ULL;
@@ -714,6 +818,7 @@ __device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int
 
 struct PreparedZeroMatHost {
     bool enabled = false;
+    bool use_short_str_key0 = false;
     uint32_t num_tables = 2u, nk = 0u, na = 0u;
     uint64_t gcap = 1ULL, ht_cap = 1ULL;
     std::vector<ZeroMatKeySpecDev> keys;
@@ -721,6 +826,8 @@ struct PreparedZeroMatHost {
     std::vector<uint8_t> rktbl;
     std::vector<InlineExprBundle> kexprs, aexprs;
     std::vector<int32_t> kexpr_idx, aexpr_idx;
+    std::vector<tenzza::expr::tiny::TinyAluProgV2> tiny_kexprs, tiny_aexprs;
+    std::vector<int32_t> k_tiny_idx, a_tiny_idx;
     std::vector<ZeroMatAggSpecDev> aggs;
     const uint64_t *gfmask = nullptr;
 };

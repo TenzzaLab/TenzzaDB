@@ -5,10 +5,29 @@
 #pragma once
 
 #include "ops/agg/grouped_agg_internal.hpp"
+#include "runtime/device_context.hpp"
 
 extern "C" uint64_t tenzza_pool_idle_bytes(int32_t device_id);
 
 namespace tenzza::agg {
+
+// Implemented in ops/agg/agg_l2_radix_bitmask.hip:
+bool LaunchL2ShortStrHist(hipStream_t stream, uint32_t blocks, const GaggKeySet &keys,
+                          const uint64_t *global_filter, const uint32_t *d_active_rows, uint64_t n,
+                          uint32_t num_parts, uint32_t *d_hist, uint32_t *d_str_ovf);
+bool LaunchL2ShortStrScatter(hipStream_t stream, uint32_t blocks, const GaggKeySet &keys,
+                             const uint64_t *global_filter, const uint32_t *d_active_rows,
+                             uint64_t n, uint32_t num_parts, uint32_t *d_boff,
+                             uint64_t *d_part_k0, uint64_t *d_part_k1, uint32_t *d_part_rows,
+                             uint32_t *d_str_ovf);
+int32_t CompactL2InlineFilteredRows(hipStream_t stream, const GaggResolvedContext &ctx,
+                                    ScratchBudgetTracker &tracker, DeviceBuf &d_filtered_rows_out,
+                                    uint64_t &filtered_count_out);
+int32_t TryRunL2RadixDistinctGroupBy(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *plan,
+                                     TenzzaAggResultDesc *result, int32_t device_id,
+                                     ScratchBudgetTracker &tracker, uint64_t est_ndv_hint,
+                                     bool &handled_out);
+
 namespace {
 
 constexpr uint32_t kL2RadixMinParts = 16u;
@@ -1214,10 +1233,17 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
                                     ScratchBudgetTracker &tracker, uint64_t est_ndv_hint,
                                     bool &handled_out) {
     handled_out = false;
-    if (ctx.active_row_count == 0ULL || ctx.has_any_distinct) return TENZZA_AGG_OK;
-    if (ctx.has_inline_filter || ctx.has_inline_key_expr || ctx.has_inline_agg_expr) {
+    if (ctx.active_row_count == 0ULL) return TENZZA_AGG_OK;
+    if (ctx.has_inline_key_expr || ctx.has_inline_agg_expr) {
         return TENZZA_AGG_OK;
     }
+    if (ctx.has_any_distinct) {
+        return TENZZA_AGG_OK;
+    }
+
+    const int32_t out_variant = (plan->variant_hint == TENZZA_AGG_VARIANT_L2_RADIX)
+                                    ? TENZZA_AGG_VARIANT_L2_RADIX
+                                    : TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED;
 
     const InlineKeyPackPlan kp = BuildInlineKeyPackPlan(ctx.keys);
     const bool use_fused_cstar = IsPureFusedCountStar(ctx.aggs);
@@ -1226,17 +1252,26 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
         !use_fused_cstar && CanUseFusedInlineMultiAgg(ctx.aggs, fused_ma_has_vmm);
 
     int key_mode = 0;
+    bool use_short_str128 = false;
     if (kp.mode == 1u && (use_fused_cstar || use_fused_multi_agg)) {
         key_mode = 1;
     } else if (kp.mode == 2u && (use_fused_cstar || (use_fused_multi_agg && !fused_ma_has_vmm))) {
         key_mode = 2;
+    } else if (kp.mode == 0u && ctx.keys.num_keys == 1u &&
+               ctx.keys.cols[0].dtype == TENZZA_DTYPE_VARCHAR &&
+               (use_fused_cstar || (use_fused_multi_agg && !fused_ma_has_vmm))) {
+        // Pack <=15-byte VARCHAR group keys as order-preserving ShortStrKey128 (hi, lo)
+        // so Pass-2 L2 hash probes avoid random HBM variable-length memcmp.
+        key_mode = 2;
+        use_short_str128 = true;
     } else if (use_fused_cstar || use_fused_multi_agg) {
         key_mode = 0;
     } else {
         return TENZZA_AGG_OK;
     }
 
-    const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
+    const auto &prof = tenzza::runtime::GetDeviceContext(device_id).Profile();
+    const uint64_t l2_bytes = prof.l2_cache_bytes;
     const uint64_t l2_target = prof.L2PartitionTargetBytes();
 
     size_t free_b = 0u;
@@ -1257,17 +1292,39 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
         scratch_cap = std::min<uint64_t>(scratch_cap, rem);
     }
 
-    const uint64_t n = ctx.active_row_count;
+    DefaultStreamFence fence;
+    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 4096u, device_id);
+    if (!sc || !sc.Ensure(4096u, 8192u, device_id)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
+    hipStream_t stream = sc.stream();
+    if (!fence.Wait(stream, ctx.caller_stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+    uint8_t *h_meta = sc.h_meta();
+
+    DeviceBuf d_inline_filtered;
+    uint64_t n = ctx.active_row_count;
     const uint32_t *d_act_rows = ctx.d_active_rows;
+    const uint64_t *eff_gfilter = ctx.aggs.global_filter;
+    if (ctx.has_inline_filter) {
+        uint64_t fcnt = 0ULL;
+        const int32_t frc = CompactL2InlineFilteredRows(stream, ctx, tracker, d_inline_filtered, fcnt);
+        if (frc != TENZZA_AGG_OK) return frc;
+        if (fcnt == 0ULL) {
+            handled_out = true;
+            return FinalizeEmptyResult(stream, ctx, out_variant, result);
+        }
+        n = fcnt;
+        d_act_rows = d_inline_filtered.As<uint32_t>();
+        eff_gfilter = nullptr;
+    }
+
     bool any_varchar_key = false;
     for (uint32_t k = 0u; k < ctx.keys.num_keys; ++k) {
         if (ctx.keys.cols[k].dtype == TENZZA_DTYPE_VARCHAR) any_varchar_key = true;
     }
-    const bool need_rep_rows =
+    bool need_rep_rows =
         (key_mode == 0) || any_varchar_key || (result->d_rep_row_ids_out != nullptr);
     const bool need_ht_rep = (key_mode == 1) && (need_rep_rows || !use_fused_cstar);
-    const bool need_part_rows = !use_fused_cstar || need_rep_rows;
-    const uint64_t scatter_est = n * ((key_mode == 2 ? 16ULL : 8ULL) + (need_part_rows ? 4ULL : 0ULL));
+    bool need_part_rows = !use_fused_cstar || need_rep_rows;
+    uint64_t scatter_est = n * ((key_mode == 2 ? 16ULL : 8ULL) + (need_part_rows ? 4ULL : 0ULL));
     const uint64_t row_only_est = n * sizeof(uint32_t);
     const uint64_t min_reserve = std::min<uint64_t>(prof.ScratchReserveBytes(), 512ULL << 20);
     uint64_t row_only_cap =
@@ -1280,30 +1337,31 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
         row_only_cap = std::min<uint64_t>(row_only_cap, rem);
     }
     bool row_id_only = false;
-    const bool mat_keys_ok =
+    bool mat_keys_ok =
         (scatter_est + (16ULL << 20) <= scratch_cap) &&
         (tracker.budget_bytes == 0ULL || tracker.CanReserve(scatter_est + (16ULL << 20)));
+    if (!mat_keys_ok && use_short_str128) {
+        use_short_str128 = false;
+        key_mode = 0;
+        need_rep_rows = true;
+        need_part_rows = true;
+        scatter_est = n * (8ULL + 4ULL);
+        mat_keys_ok =
+            (scatter_est + (16ULL << 20) <= scratch_cap) &&
+            (tracker.budget_bytes == 0ULL || tracker.CanReserve(scatter_est + (16ULL << 20)));
+    }
     if (!mat_keys_ok) {
         const bool row_only_ok =
-            (key_mode == 1 || key_mode == 2) &&
+            !use_short_str128 && (key_mode == 1 || key_mode == 2) &&
             (row_only_est + (16ULL << 20) <= row_only_cap) &&
             (tracker.budget_bytes == 0ULL || tracker.CanReserve(row_only_est + (16ULL << 20)));
         if (!row_only_ok) return TENZZA_AGG_OK;
         row_id_only = true;
     }
 
-    DefaultStreamFence fence;
-    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 4096u, device_id);
-    if (!sc || !sc.Ensure(4096u, 8192u, device_id)) return TENZZA_AGG_ERR_DEVICE_ALLOC;
-    hipStream_t stream = sc.stream();
-    if (!fence.Wait(stream, ctx.caller_stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-    uint8_t *h_meta = sc.h_meta();
-
     uint64_t est_ndv = std::min<uint64_t>(
         n, est_ndv_hint > 0ULL ? est_ndv_hint : (plan->ndv_hint > 0ULL ? plan->ndv_hint : 4194304ULL));
-    // Refine NDV via a 64K-row Chao1 sample (~0.10 ms) on large tables so partition count and
-    // initial per-partition HT sizes avoid attempt-0 overflow retries.
-    if (n >= 2000000ULL && plan->partition_bits == 0u) {
+    if (!ctx.has_inline_filter && n >= 1048576ULL && plan->partition_bits == 0u && est_ndv_hint == 0ULL) {
         const uint64_t sampled = SampleEstimateGroupNdv(stream, h_meta, ctx, tracker);
         if (sampled > 0ULL) {
             est_ndv = std::min<uint64_t>(n, sampled);
@@ -1316,10 +1374,12 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
         16ULL, per_slot_ht +
                    static_cast<uint64_t>(EstimateAggSoaBytes(ctx.aggs, 1024ULL, false, true)) / 1024ULL);
 
-    const uint64_t l2_quad_budget = std::max<uint64_t>(l2_target / 4ULL, 512ULL << 10);
+    // Dynamically parameterize partition count P (64..512 for large NDV) strictly from DeviceContext L2 bytes.
+    const uint64_t l2_quad_budget =
+        std::max<uint64_t>(std::min<uint64_t>(l2_bytes / 4ULL, l2_target / 2ULL), 512ULL << 10);
     const uint32_t max_parts_for_n =
-        (n >= 32000000ULL) ? kL2RadixMaxParts : ((n >= 4000000ULL) ? 256u : 128u);
-    uint32_t num_parts = (n >= 32000000ULL) ? 256u : kL2RadixMinParts;
+        (est_ndv >= 262144ULL || n >= 2000000ULL) ? kL2RadixMaxParts : 128u;
+    uint32_t num_parts = (est_ndv >= 2097152ULL) ? 64u : kL2RadixMinParts;
     if (plan->partition_bits >= 4u && plan->partition_bits <= 9u) {
         num_parts = 1u << plan->partition_bits;
     } else {
@@ -1349,43 +1409,64 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
                                                 nullptr))) {
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
-        DeviceBuf d_hist, d_boff, d_scan_tmp;
+        DeviceBuf d_hist, d_boff, d_scan_tmp, d_str_ovf;
         if (!d_hist.Alloc((hist_len + 1u) * sizeof(uint32_t), &tracker) ||
             !d_boff.Alloc((hist_len + 1u) * sizeof(uint32_t), &tracker) ||
             !d_scan_tmp.Alloc(std::max<size_t>(kScratchAlign, scan_tmp), &tracker) ||
-            !d_part_off.Alloc((num_parts + 1u) * sizeof(uint32_t), &tracker)) {
+            !d_part_off.Alloc((num_parts + 1u) * sizeof(uint32_t), &tracker) ||
+            (use_short_str128 && !d_str_ovf.Alloc(sizeof(uint32_t), &tracker))) {
             return TENZZA_AGG_OK;
         }
-        if (HipFail(hipMemsetAsync(d_hist.As<uint32_t>() + hist_len, 0, sizeof(uint32_t), stream))) {
-            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+        for (int htry = 0; htry < 2; ++htry) {
+            if (HipFail(hipMemsetAsync(d_hist.As<uint32_t>() + hist_len, 0, sizeof(uint32_t), stream)) ||
+                (use_short_str128 && HipFail(hipMemsetAsync(d_str_ovf.ptr, 0, sizeof(uint32_t), stream)))) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            if (use_short_str128) {
+                if (!LaunchL2ShortStrHist(stream, hist_blocks, ctx.keys, eff_gfilter, d_act_rows, n,
+                                          num_parts, d_hist.As<uint32_t>(), d_str_ovf.As<uint32_t>())) {
+                    return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                }
+            } else {
+                DispatchL2KeyMode(key_mode, [&](auto tag) {
+                    L2RadixHistogramKernel<decltype(tag)::value><<<hist_blocks, kBlockThreads, 0, stream>>>(
+                        ctx.keys, kp, eff_gfilter, d_act_rows, n, num_parts,
+                        d_hist.As<uint32_t>());
+                });
+            }
+            size_t st = d_scan_tmp.bytes;
+            if (HipFail(hipGetLastError()) ||
+                HipFail(tenzza::runtime::prim::ExclusiveSum(d_scan_tmp.ptr, st, d_hist.As<uint32_t>(),
+                                                    d_boff.As<uint32_t>(), hist_len + 1u, stream))) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            const uint32_t ext_blocks = (num_parts + 256u) / 256u;
+            L2RadixExtractPartOffsetsKernel<<<ext_blocks, 256u, 0, stream>>>(
+                d_boff.As<uint32_t>(), num_parts, hist_blocks, d_part_off.As<uint32_t>());
+            const size_t poff_bytes = (num_parts + 1u) * sizeof(uint32_t);
+            uint32_t h_str_ovf = 0u;
+            if (HipFail(hipGetLastError()) ||
+                HipFail(hipMemcpyAsync(h_meta, d_part_off.ptr, poff_bytes, hipMemcpyDeviceToHost,
+                                       stream)) ||
+                (use_short_str128 &&
+                 HipFail(hipMemcpyAsync(&h_str_ovf, d_str_ovf.ptr, sizeof(uint32_t),
+                                        hipMemcpyDeviceToHost, stream))) ||
+                !L2SyncStream(stream)) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+            }
+            ctx.pending_default_stream_work = false;
+            if (use_short_str128 && h_str_ovf != 0u) {
+                use_short_str128 = false;
+                key_mode = 0;
+                continue;
+            }
+            std::memcpy(h_part_off.data(), h_meta, poff_bytes);
+            total_passing = h_part_off[num_parts];
+            break;
         }
-        DispatchL2KeyMode(key_mode, [&](auto tag) {
-            L2RadixHistogramKernel<decltype(tag)::value><<<hist_blocks, kBlockThreads, 0, stream>>>(
-                ctx.keys, kp, ctx.aggs.global_filter, d_act_rows, n, num_parts,
-                d_hist.As<uint32_t>());
-        });
-        size_t st = d_scan_tmp.bytes;
-        if (HipFail(hipGetLastError()) ||
-            HipFail(tenzza::runtime::prim::ExclusiveSum(d_scan_tmp.ptr, st, d_hist.As<uint32_t>(),
-                                                d_boff.As<uint32_t>(), hist_len + 1u, stream))) {
-            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-        }
-        const uint32_t ext_blocks = (num_parts + 256u) / 256u;
-        L2RadixExtractPartOffsetsKernel<<<ext_blocks, 256u, 0, stream>>>(
-            d_boff.As<uint32_t>(), num_parts, hist_blocks, d_part_off.As<uint32_t>());
-        const size_t poff_bytes = (num_parts + 1u) * sizeof(uint32_t);
-        if (HipFail(hipGetLastError()) ||
-            HipFail(hipMemcpyAsync(h_meta, d_part_off.ptr, poff_bytes, hipMemcpyDeviceToHost,
-                                   stream)) ||
-            !L2SyncStream(stream)) {
-            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
-        }
-        ctx.pending_default_stream_work = false;
-        std::memcpy(h_part_off.data(), h_meta, poff_bytes);
-        total_passing = h_part_off[num_parts];
         if (total_passing == 0u) {
             handled_out = true;
-            return FinalizeEmptyResult(stream, ctx, TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED, result);
+            return FinalizeEmptyResult(stream, ctx, out_variant, result);
         }
 
         d_hist.Reset();
@@ -1399,7 +1480,7 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
                 d_part_k0.Reset();
                 d_part_k1.Reset();
                 d_part_rows.Reset();
-                if (key_mode == 1 || key_mode == 2) {
+                if (!use_short_str128 && (key_mode == 1 || key_mode == 2)) {
                     row_id_only = true;
                 } else {
                     return TENZZA_AGG_OK;
@@ -1412,12 +1493,19 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
             }
             if (key_mode == 1) {
                 L2RadixScatterRowOnlyKernel<1><<<hist_blocks, kBlockThreads, 0, stream>>>(
-                    ctx.keys, kp, ctx.aggs.global_filter, d_act_rows, n, num_parts,
+                    ctx.keys, kp, eff_gfilter, d_act_rows, n, num_parts,
                     d_boff.As<uint32_t>(), d_part_rows.As<uint32_t>());
             } else {
                 L2RadixScatterRowOnlyKernel<2><<<hist_blocks, kBlockThreads, 0, stream>>>(
-                    ctx.keys, kp, ctx.aggs.global_filter, d_act_rows, n, num_parts,
+                    ctx.keys, kp, eff_gfilter, d_act_rows, n, num_parts,
                     d_boff.As<uint32_t>(), d_part_rows.As<uint32_t>());
+            }
+        } else if (use_short_str128) {
+            if (!LaunchL2ShortStrScatter(stream, hist_blocks, ctx.keys, eff_gfilter, d_act_rows, n,
+                                         num_parts, d_boff.As<uint32_t>(), d_part_k0.As<uint64_t>(),
+                                         d_part_k1.As<uint64_t>(), d_part_rows.As<uint32_t>(),
+                                         d_str_ovf.As<uint32_t>())) {
+                return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
         } else {
             uint64_t *d_pk1_ptr = (key_mode == 2) ? d_part_k1.As<uint64_t>() : nullptr;
@@ -1426,11 +1514,11 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
                 constexpr int kM = decltype(tag)::value;
                 if (need_part_rows || kM == 0) {
                     L2RadixScatterKernel<kM, true><<<hist_blocks, kBlockThreads, 0, stream>>>(
-                        ctx.keys, kp, ctx.aggs.global_filter, d_act_rows, n, num_parts,
+                        ctx.keys, kp, eff_gfilter, d_act_rows, n, num_parts,
                         d_boff.As<uint32_t>(), d_part_k0.As<uint64_t>(), d_pk1_ptr, d_pr_ptr);
                 } else {
                     L2RadixScatterKernel<kM, false><<<hist_blocks, kBlockThreads, 0, stream>>>(
-                        ctx.keys, kp, ctx.aggs.global_filter, d_act_rows, n, num_parts,
+                        ctx.keys, kp, eff_gfilter, d_act_rows, n, num_parts,
                         d_boff.As<uint32_t>(), d_part_k0.As<uint64_t>(), d_pk1_ptr, nullptr);
                 }
             });
@@ -1438,6 +1526,7 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
         if (HipFail(hipGetLastError()) || !L2SyncStream(stream)) {
             return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
+        d_inline_filtered.Reset();
     }
 
     uint32_t max_np = 0u;
@@ -1460,7 +1549,7 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
     L2RadixOutDesc out_desc{};
     out_desc.capacity_groups = result->capacity_groups;
     out_desc.d_rep_out = d_rep_out;
-    out_desc.decode_inline_keys = (key_mode == 1 || key_mode == 2) ? 1u : 0u;
+    out_desc.decode_inline_keys = (!use_short_str128 && (key_mode == 1 || key_mode == 2)) ? 1u : 0u;
     out_desc.has_out_keys = (result->out_key_cols != nullptr && ctx.keys.num_keys > 0u) ? 1u : 0u;
     if (out_desc.has_out_keys != 0u) {
         for (uint32_t k = 0u; k < ctx.keys.num_keys; ++k) {
@@ -1725,7 +1814,7 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
     if (h_meta_vals[2] != 0u) return TENZZA_AGG_ERR_OVERFLOW;
     if (final_groups == 0u) {
         handled_out = true;
-        return FinalizeEmptyResult(stream, ctx, TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED, result);
+        return FinalizeEmptyResult(stream, ctx, out_variant, result);
     }
     if (static_cast<uint64_t>(final_groups) > result->capacity_groups) {
         handled_out = true;
@@ -1760,7 +1849,7 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
     }
 
     result->out_num_groups = final_groups;
-    result->executed_variant = TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED;
+    result->executed_variant = out_variant;
     result->spill_triggered = 0u;
     result->partitions_processed = num_parts;
     handled_out = true;

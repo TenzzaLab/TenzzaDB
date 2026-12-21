@@ -542,7 +542,7 @@ int32_t TryRunA7LocalDictTopK(A7StageContext &st, bool &handled_out) {
     if (all_unfiltered_cstar && plan->d_global_filter_bitmask_or_null == nullptr &&
         ctx.aggs.global_filter == nullptr && d_act_rows == nullptr &&
         active_rows == ctx.row_count && limit_sum_safe && needed_window >= 1ULL &&
-        needed_window <= 2048ULL && plan->order_desc != 0u && active_rows >= 262144ULL &&
+        needed_window <= 2048ULL && ((plan->order_desc & 0x01u) != 0u) && active_rows >= 262144ULL &&
         (plan->vram_budget_bytes == 0ULL || plan->vram_budget_bytes >= (64ULL << 20))) {
         int32_t k_ld = -1;
         bool ld_eligible = (ctx.keys.num_keys >= 1u);

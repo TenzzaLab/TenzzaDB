@@ -373,7 +373,7 @@ def test_gpu_physical_variant_telemetry_and_forced_override(tmp_path, monkeypatc
         (
             "SELECT amount FROM metrics WHERE row_id = 42",
             "expression_get",
-            "expr.e3_bytecode_vm",
+            "expr.tiny_alu",
         ),
         (
             "SELECT MIN(amount), MAX(amount) FROM metrics",

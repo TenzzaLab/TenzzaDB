@@ -1019,6 +1019,9 @@ bool TryExecuteLocalDictCompressedPreAgg(ExecRuntimeState &state, const ExecNode
             if (orig_order_agg_idx < agg_maps.size() && !agg_maps[orig_order_agg_idx].is_avg) {
                 eff_opts.order_by_agg_idx = agg_maps[orig_order_agg_idx].slot_primary;
             } else {
+                if ((eff_opts.sec_tiebreak_flags & 0x01u) != 0u) {
+                    return false;
+                }
                 // Ordering by rewritten AVG (sum_w / cnt_w): compute full G groups on M rows,
                 // finalize exact AVG division, then apply bounded SortV2 Top-K on G rows.
                 eff_opts.has_limit = false;

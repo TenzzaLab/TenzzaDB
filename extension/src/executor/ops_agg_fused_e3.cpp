@@ -1382,6 +1382,10 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         has_limit && override_opts->order_by_agg_idx != std::numeric_limits<uint32_t>::max();
     const bool can_f1 = (num_keys == 0u) && !any_distinct && !any_varchar_plain_agg &&
                         (filter_prog.active || any_inline_agg || any_val_transform_agg);
+    if (any_distinct && !has_limit && !filter_prog.active && !any_inline_key &&
+        !state.disable_specializations && state.forced_variant.empty()) {
+        return false;
+    }
     const bool can_f2_shape = (num_keys >= 1u && num_keys <= 2u) && all_keys_f2_fixed64 &&
                               eff_num_aggs <= 8u && !any_var && !any_varchar_plain_agg &&
                               !any_i128_mm_agg && !any_inline_distinct;
@@ -1443,6 +1447,7 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         (pre_est_ndv > 0ULL && pre_est_ndv <= 524288ULL);
     const bool can_f2_topk =
         can_f2_shape && has_limit && state.forced_variant != "agg.a7_bloom_topk" &&
+        (override_opts == nullptr || (override_opts->sec_tiebreak_flags & 0x01u) == 0u) &&
         f2_topk_ndv_ok &&
         (filter_prog.active || any_inline_key || any_inline_agg);
 

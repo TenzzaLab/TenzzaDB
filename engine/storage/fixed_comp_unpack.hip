@@ -648,13 +648,13 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
     const bool alias_payload = IsExactDenseFlatForFixedCol(fc, dst_w);
     // Keep compressed columns compressed in Store(); materialize flat views strictly as ephemeral
     // MemoryArbitrator-backed buffers (zero persistent MRU flat cache, zero store evictions).
-    // Only non-null near-flat columns (>= 32 MiB and >= 80% of flat size) that fit without
-    // eviction allocate via StoreAllocWithEvict so they can promote in-place to a single narrowed
-    // zero-copy aliased store entry.
+    // Non-null low-compression columns (>= 32 MiB and >= 45% of narrowed flat size) that fit
+    // without eviction allocate via StoreAllocWithEvict so they can promote in-place to a single
+    // narrowed zero-copy aliased store entry, avoiding repeated per-query dense-RLE decompression.
     const size_t flat_bytes = alias_payload ? 0u : (data_bytes + valid_bytes);
     bool allow_inplace_promote =
         (!alias_payload && !fc.has_null && fc.has_minmax && fc.num_segs > 0u &&
-         fc.vram_bytes >= (32ULL << 20) && fc.vram_bytes * 100u >= flat_bytes * 80u);
+         fc.vram_bytes >= (32ULL << 20) && fc.vram_bytes * 100u >= flat_bytes * 45u);
     if (allow_inplace_promote) {
         const size_t alloc_segs_est =
             Align256(static_cast<size_t>(fc.num_segs) * sizeof(FixedCompSegDesc));
@@ -899,14 +899,14 @@ std::shared_ptr<GpuFixedCol> EnsureFixedCompFlat(const TenzzaColKey &key,
         return flat;
     }
 
-    // When a large non-null uncompressed-sized column (>= 32 MiB and >= 80% of flat size)
+    // When a large non-null low-compression column (>= 32 MiB and >= 45% of narrowed flat size)
     // materializes a flat copy, replace the store entry with a single unified narrowed
     // TENZZA_COL_FIXED_COMP + zero-copy aliased lazy_flat ONLY if doing so evicts zero warm columns.
     bool can_promote_without_evict = false;
     const size_t alloc_segs_est =
         Align256(static_cast<size_t>(fc.num_segs) * sizeof(FixedCompSegDesc));
     if (!alias_payload && !fc.has_null && fc.has_minmax && fc.num_segs > 0u &&
-        fc.vram_bytes >= (32ULL << 20) && fc.vram_bytes * 100u >= flat_bytes * 80u) {
+        fc.vram_bytes >= (32ULL << 20) && fc.vram_bytes * 100u >= flat_bytes * 45u) {
         const size_t promoted_vram = data_bytes + alloc_segs_est;
         tenzza::runtime::lock_order::ScopedLockLevel lock_guard(tenzza::runtime::lock_order::kStoreMu);
         std::lock_guard<std::mutex> lk(Store().mu);

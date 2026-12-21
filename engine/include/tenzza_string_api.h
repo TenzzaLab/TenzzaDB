@@ -468,6 +468,19 @@ int32_t tenzza_string_regex_nfa_eval(const TenzzaColumnView *src_col,
                                      TenzzaColumnView *dst_out,
                                      int32_t device_id);
 
+/* --- M5 Order-Preserving 15-Byte ShortStrKey128 Inline Packing C ABI --- */
+
+/* Packs VARCHAR column rows (all non-NULL lengths <= 15 bytes) into order-preserving
+ * 128-bit keys (d_out_hi[i], d_out_lo[i]): big-endian 15 bytes zero-padded in hi[63:0]
+ * and lo[63:8], with byte length (0..15) in lo[7:0] (0xFFFFFFFFFFFFFFFF / 0xFF for NULL).
+ * Sets *h_all_short_out = 1 if every active non-NULL string fit in <= 15 bytes, else 0. */
+int32_t tenzza_string_pack_short_key128(const TenzzaColumnView *str_col,
+                                        const uint64_t *d_filter_bits_or_null,
+                                        uint64_t *d_out_hi,
+                                        uint64_t *d_out_lo,
+                                        uint8_t *h_all_short_out,
+                                        int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif

@@ -76,6 +76,19 @@ int32_t tenzza_sort_multi_key_expr_filtered(
     uint64_t *h_out_count,
     int32_t device_id);
 
+/* --- M5 Zero-Materialization TinyAlu Sort-Key + Bounded Top-N C ABI --- */
+
+/* Evaluates eligible key expressions via zero-CALL TinyAlu inline during bounded Top-N
+ * (supporting multi-key tie-breakers and direct FIXED_COMP readers without materializing
+ * intermediate key columns). Returns TENZZA_ERR_UNSUPPORTED if ineligible. */
+int32_t tenzza_sort_tiny_alu_topn(const TenzzaTableDesc *input_table,
+                                  const TenzzaSortPlanDesc *plan,
+                                  const TenzzaExprProgramDesc *const *key_expr_progs_or_null,
+                                  const uint64_t *d_filter_bitmask_or_null,
+                                  uint32_t *d_out_row_ids,
+                                  uint64_t *h_out_count,
+                                  int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif

@@ -1738,47 +1738,115 @@ uint64_t EstimateKeyExprsNdv(ExecRuntimeState &state, const ExecNode *child_node
                                                uint64_t &strict_upper_out) {
                     zm_est_out = 0ULL;
                     strict_upper_out = 0ULL;
+                    auto apply_ret_upper = [&](const Expression *e) {
+                        if (!e) return;
+                        uint64_t u = 0ULL;
+                        const LogicalTypeId rtid = e->return_type.id();
+                        if (rtid == LogicalTypeId::BOOLEAN) u = 3ULL;
+                        else if (rtid == LogicalTypeId::TINYINT || rtid == LogicalTypeId::UTINYINT) {
+                            u = 257ULL;
+                        } else if (rtid == LogicalTypeId::SMALLINT || rtid == LogicalTypeId::USMALLINT) {
+                            u = 65537ULL;
+                        }
+                        if (u > 0ULL) {
+                            strict_upper_out =
+                                (strict_upper_out == 0ULL) ? u : std::min<uint64_t>(strict_upper_out, u);
+                        }
+                    };
+                    apply_ret_upper(orig_key);
                     uint64_t compress_cap = 0ULL;
                     uint64_t trunc_div = 0ULL;
                     const Expression *key_expr = peel_ndv_wrapper(orig_key, compress_cap, trunc_div);
                     for (size_t p = 0; p < proj_chain.size() && key_expr != nullptr; ++p) {
-                        if (key_expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-                            key_expr = nullptr;
-                            break;
-                        }
-                        const BoundColumnRefExpression &cr =
-                            key_expr->Cast<BoundColumnRefExpression>();
                         const ExecNode *pn = proj_chain[p];
                         const Expression *next_e = nullptr;
-                        for (size_t i = 0;
-                             i < pn->output_bindings.size() && i < pn->expressions.size(); ++i) {
-                            if (pn->output_bindings[i] == cr.binding) {
-                                next_e = pn->expressions[i].get();
-                                break;
+                        if (key_expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                            const BoundColumnRefExpression &cr =
+                                key_expr->Cast<BoundColumnRefExpression>();
+                            for (size_t i = 0;
+                                 i < pn->output_bindings.size() && i < pn->expressions.size(); ++i) {
+                                if (pn->output_bindings[i] == cr.binding) {
+                                    next_e = pn->expressions[i].get();
+                                    break;
+                                }
                             }
+                        } else if (key_expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+                            const BoundReferenceExpression &br =
+                                key_expr->Cast<BoundReferenceExpression>();
+                            if (br.index < pn->expressions.size()) {
+                                next_e = pn->expressions[br.index].get();
+                            }
+                        } else {
+                            break;
                         }
+                        apply_ret_upper(next_e);
                         key_expr = peel_ndv_wrapper(next_e, compress_cap, trunc_div);
                     }
-                    if (compress_cap > 0ULL) {
-                        strict_upper_out = compress_cap;
+                    auto apply_upper = [&](uint64_t u) {
+                        if (u > 0ULL) {
+                            strict_upper_out =
+                                (strict_upper_out == 0ULL) ? u : std::min<uint64_t>(strict_upper_out, u);
+                        }
+                    };
+                    apply_upper(compress_cap);
+                    if (key_expr != nullptr) {
+                        const LogicalTypeId rtid = key_expr->return_type.id();
+                        if (rtid == LogicalTypeId::BOOLEAN) apply_upper(3ULL);
+                        else if (rtid == LogicalTypeId::TINYINT || rtid == LogicalTypeId::UTINYINT) {
+                            apply_upper(257ULL);
+                        } else if (rtid == LogicalTypeId::SMALLINT || rtid == LogicalTypeId::USMALLINT) {
+                            apply_upper(65537ULL);
+                        }
+                        if (key_expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+                            const BoundCaseExpression &ce = key_expr->Cast<BoundCaseExpression>();
+                            bool all_const_out =
+                                (ce.else_expr &&
+                                 ce.else_expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT);
+                            for (size_t ci = 0u; all_const_out && ci < ce.case_checks.size(); ++ci) {
+                                if (!ce.case_checks[ci].then_expr ||
+                                    ce.case_checks[ci].then_expr->GetExpressionClass() !=
+                                        ExpressionClass::BOUND_CONSTANT) {
+                                    all_const_out = false;
+                                }
+                            }
+                            if (all_const_out) {
+                                apply_upper(static_cast<uint64_t>(ce.case_checks.size()) + 2ULL);
+                            }
+                        }
                     }
                     if (!key_expr ||
-                        key_expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+                        (key_expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF &&
+                         key_expr->GetExpressionClass() != ExpressionClass::BOUND_REF)) {
                         return;
                     }
-                    const BoundColumnRefExpression &cr =
-                        key_expr->Cast<BoundColumnRefExpression>();
                     const bool pushdown_proj = cur->table_function.projection_pushdown;
                     const bool use_proj = (pushdown_proj && !cur->projection_ids.empty());
                     uint32_t cidx = std::numeric_limits<uint32_t>::max();
-                    for (size_t i = 0; i < cur->output_bindings.size(); ++i) {
-                        if (cur->output_bindings[i] == cr.binding) {
-                            const idx_t rel = use_proj ? cur->projection_ids[i] : i;
+                    if (key_expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                        const BoundColumnRefExpression &cr =
+                            key_expr->Cast<BoundColumnRefExpression>();
+                        for (size_t i = 0; i < cur->output_bindings.size(); ++i) {
+                            if (cur->output_bindings[i] == cr.binding) {
+                                const idx_t rel = use_proj ? cur->projection_ids[i] : i;
+                                if (rel < cur->column_ids.size() &&
+                                    !cur->column_ids[rel].IsVirtualColumn()) {
+                                    cidx = static_cast<uint32_t>(cur->column_ids[rel].GetPrimaryIndex());
+                                }
+                                break;
+                            }
+                        }
+                    } else {
+                        const BoundReferenceExpression &br =
+                            key_expr->Cast<BoundReferenceExpression>();
+                        const idx_t idx = br.index;
+                        const bool ok = use_proj ? (idx < cur->projection_ids.size())
+                                                 : (idx < cur->column_ids.size());
+                        if (ok) {
+                            const idx_t rel = use_proj ? cur->projection_ids[idx] : idx;
                             if (rel < cur->column_ids.size() &&
                                 !cur->column_ids[rel].IsVirtualColumn()) {
                                 cidx = static_cast<uint32_t>(cur->column_ids[rel].GetPrimaryIndex());
                             }
-                            break;
                         }
                     }
                     if (cidx >= tz->num_cols()) {

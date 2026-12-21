@@ -14,6 +14,7 @@
 #include "planner/gpu_cost_model.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
+#include "tenzza_execution_mode.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types.hpp"
@@ -1205,6 +1206,7 @@ bool IsStarEquiJoinNode(const ExecNode &node) {
     case JoinType::RIGHT_ANTI:
     case JoinType::LEFT:
     case JoinType::RIGHT:
+    case JoinType::MARK:
         return true;
     default:
         return false;
@@ -1363,11 +1365,14 @@ void AnnotateExecTreeRecursive(ExecNode &node,
     const GpuCostEstimate est = EstimateExecTreeGpuCost(node, device_id);
     node.opt_estimated_vram_bytes = est.estimated_vram_bytes;
 
-    if (node.kind == ExecNodeKind::AGGREGATE && ShouldMarkStarZeroMatOnAgg(hw, node)) {
+    const bool spec_disabled = IsTenzzaSpecializationsDisabledEnv();
+    if (!spec_disabled && node.kind == ExecNodeKind::AGGREGATE &&
+        ShouldMarkStarZeroMatOnAgg(hw, node)) {
         node.opt_prefer_zeromat_star = true;
         ++stats.star_zeromat_marked;
     }
-    if (node.kind == ExecNodeKind::COMPARISON_JOIN && ShouldMarkSipOnJoin(hw, node)) {
+    if (!spec_disabled && node.kind == ExecNodeKind::COMPARISON_JOIN &&
+        ShouldMarkSipOnJoin(hw, node)) {
         node.opt_prefer_sip_pushdown = true;
         ++stats.sip_pushdowns_marked;
     }

@@ -4,6 +4,7 @@
 // Strict -std=c++11.
 #pragma once
 
+#include "tenzza_expr_api.h"
 #include "tenzza_string_api.h"
 
 namespace duckdb {
@@ -40,6 +41,20 @@ typedef int32_t (*TenzzaStringRegexNfaEvalAccessorFn)(const TenzzaColumnView *sr
                                                       TenzzaColumnView *dst_out,
                                                       int32_t device_id);
 
+typedef int32_t (*TenzzaExprEvalTinyAluAccessorFn)(const TenzzaExprProgramDesc *program,
+                                                   const TenzzaColumnView *inputs,
+                                                   uint32_t num_inputs,
+                                                   const uint64_t *d_filter_bits_or_null,
+                                                   TenzzaColumnView *dst_out,
+                                                   int32_t device_id);
+
+typedef int32_t (*TenzzaStringPackShortKey128AccessorFn)(const TenzzaColumnView *str_col,
+                                                         const uint64_t *d_filter_bits_or_null,
+                                                         uint64_t *d_out_hi,
+                                                         uint64_t *d_out_lo,
+                                                         uint8_t *h_all_short_out,
+                                                         int32_t device_id);
+
 // Lock-free atomic check: true iff libtenzza_engine was already loaded via this loader.
 // NEVER triggers dlopen.
 bool IsStringExprEngineLoadedNow();
@@ -50,6 +65,8 @@ TenzzaStringEvalPredBitmaskFn GetStringEvalPredBitmaskFn();
 TenzzaStringUnicodeCase2PassAccessorFn GetStringUnicodeCase2PassFn();
 TenzzaStringRegexNfaValidateAccessorFn GetStringRegexNfaValidateFn();
 TenzzaStringRegexNfaEvalAccessorFn GetStringRegexNfaEvalFn();
+TenzzaExprEvalTinyAluAccessorFn GetExprEvalTinyAluFn();
+TenzzaStringPackShortKey128AccessorFn GetStringPackShortKey128Fn();
 
 } // namespace tenzza
 } // namespace duckdb
