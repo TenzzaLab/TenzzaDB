@@ -21,9 +21,10 @@ __device__ inline uint64_t Fast16LoadInlineKeyCols(const GaggDeviceCol &c0, cons
     return EncodeTotalOrderKey64Fixed(c0, r);
 }
 
-// Dynamic-slot (64/128/256) write-once SMEM combiner helpers for Fast16 inline multi-agg.
+// Dynamic-slot (32/64/128/256) 4-step open-addressed SMEM combiner helpers for Fast16 inline multi-agg.
 __device__ inline uint32_t Fast16CombSetupDyn(const GaggAggSet &aggs, uint32_t *s_slot,
-                                              SmemWord64 *s_pool, uint16_t *s_agg_off) {
+                                              SmemWord64 *s_pool, uint32_t pool_words,
+                                              uint16_t *s_agg_off) {
     const uint32_t tid = threadIdx.x;
     uint32_t wps = 0u;
     bool has_min_fixed = false;
@@ -38,9 +39,10 @@ __device__ inline uint32_t Fast16CombSetupDyn(const GaggAggSet &aggs, uint32_t *
     }
     uint32_t comb_slots = 0u;
     if (wps > 0u) {
-        if (wps * 256u <= kAggCombPoolWords) comb_slots = 256u;
-        else if (wps * 128u <= kAggCombPoolWords) comb_slots = 128u;
-        else if (wps * 64u <= kAggCombPoolWords) comb_slots = 64u;
+        if (wps * 256u <= pool_words) comb_slots = 256u;
+        else if (wps * 128u <= pool_words) comb_slots = 128u;
+        else if (wps * 64u <= pool_words) comb_slots = 64u;
+        else if (wps * 32u <= pool_words) comb_slots = 32u;
     }
     if (comb_slots == 0u) {
         __syncthreads();
@@ -65,14 +67,22 @@ __device__ inline uint32_t Fast16CombSetupDyn(const GaggAggSet &aggs, uint32_t *
 
 __device__ __forceinline__ uint32_t Fast16CombLookupDyn(uint32_t *s_slot, uint32_t comb_slots,
                                                         uint32_t slot) {
-    const uint32_t shift = (comb_slots >= 256u) ? 8u : ((comb_slots >= 128u) ? 7u : 6u);
-    const uint32_t cs = (slot ^ (slot >> shift)) & (comb_slots - 1u);
-    uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&s_slot[cs]);
-    if (cur == kEmptyRowId) {
-        const uint32_t prev = atomicCAS(&s_slot[cs], kEmptyRowId, slot);
-        cur = (prev == kEmptyRowId) ? slot : prev;
+    const uint32_t mask = comb_slots - 1u;
+    const uint32_t shift = (comb_slots >= 256u) ? 8u
+                                                : ((comb_slots >= 128u) ? 7u
+                                                                        : ((comb_slots >= 64u) ? 6u : 5u));
+    uint32_t cs = (slot ^ (slot >> shift)) & mask;
+    #pragma unroll
+    for (uint32_t probe = 0u; probe < 4u; ++probe) {
+        const uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&s_slot[cs]);
+        if (cur == slot) return cs;
+        if (cur == kEmptyRowId) {
+            const uint32_t prev = atomicCAS(&s_slot[cs], kEmptyRowId, slot);
+            if (prev == kEmptyRowId || prev == slot) return cs;
+        }
+        cs = (cs + 1u) & mask;
     }
-    return (cur == slot) ? cs : comb_slots;
+    return comb_slots;
 }
 
 __device__ inline void Fast16CombAccumInlineScalarDyn(
@@ -487,13 +497,14 @@ __global__ void A4InsertInline64MultiAggFusedFast16Kernel(
     uint8_t allow_null_key, const uint32_t *__restrict__ d_row_ids_or_null, uint64_t num_rows,
     uint64_t *__restrict__ d_inline_keys, uint32_t *__restrict__ d_inline_rep,
     const AggSoaSet *__restrict__ d_slot_soa, uint64_t cap, uint64_t max_probe,
-    uint32_t *__restrict__ d_need_grow, uint32_t *__restrict__ d_overflow) {
+    uint32_t comb_pool_words, uint32_t *__restrict__ d_need_grow,
+    uint32_t *__restrict__ d_overflow) {
     constexpr uint32_t kAggCacheSlots =
         kInlineKeyOrAgg
             ? (kInlineFilter ? kFastAggSmemCacheMaxWithFilt : kFastAggSmemCacheMaxNoFilt)
             : 1u;
+    extern __shared__ SmemWord64 s_comb_pool[];
     __shared__ uint32_t s_comb_slot[kFast16CombMaxSlots];
-    __shared__ SmemWord64 s_comb_pool[kAggCombPoolWords];
     __shared__ uint16_t s_agg_off[TENZZA_AGG_MAX_AGGS];
     __shared__ RegCoalPlan s_rp;
     __shared__ std::conditional_t<kInlineFilter, CompactInlineProgSmem, EmptyCompactProgSmem> s_filt;
@@ -528,7 +539,8 @@ __global__ void A4InsertInline64MultiAggFusedFast16Kernel(
         }
     }
     if (tid == 0u) s_rp = MakeRegCoalPlan(aggs, 1u, inline_agg_mask);
-    const uint32_t comb_slots = Fast16CombSetupDyn(aggs, s_comb_slot, s_comb_pool, s_agg_off);
+    const uint32_t comb_slots =
+        Fast16CombSetupDyn(aggs, s_comb_slot, s_comb_pool, comb_pool_words, s_agg_off);
     const RegCoalPlan &rp = s_rp;
 
     uint64_t row_begin = 0ULL, row_end = 0ULL;
@@ -772,10 +784,32 @@ int32_t TryRunA4Inline64MultiAggFusedFast16(
 
     const uint64_t n = ctx.active_row_count;
     const uint32_t *d_act_rows = ctx.d_active_rows;
-    const uint64_t est_ndv =
+    uint64_t est_ndv =
         (plan->ndv_hint > 0ULL) ? std::min<uint64_t>(plan->ndv_hint, n) : std::min<uint64_t>(n, 65536ULL);
+    if (ctx.has_inline_key_expr) est_ndv = std::min<uint64_t>(est_ndv, 65536ULL);
     uint64_t ht_cap = NextPow2(std::max<uint64_t>(64ULL, est_ndv * 2ULL));
+    while (ht_cap > 64ULL &&
+           (ht_cap > kFusedMultiAggMaxCap ||
+            static_cast<uint64_t>(EstimateAggSoaBytes(ctx.aggs, ht_cap + (allow_null_key ? 2u : 1u),
+                                                      false, true)) > kFusedMultiAggMaxSoaBytes)) {
+        ht_cap >>= 1u;
+    }
     if (ht_cap > kFusedMultiAggMaxCap) return TENZZA_AGG_ERR_UNSUPPORTED;
+
+    uint32_t fast16_wps = 0u;
+    for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+        fast16_wps += AggCombWordsPerSlot(ctx.aggs.aggs[a], /*bypass_varchar_mm=*/true);
+    }
+    constexpr uint32_t kFast16MaxDynPoolWords = 3072u; // 24 KiB dynamic SMEM (total < 42 KiB)
+    uint32_t fast16_comb_slots = 0u;
+    if (fast16_wps > 0u) {
+        if (fast16_wps * 256u <= kFast16MaxDynPoolWords) fast16_comb_slots = 256u;
+        else if (fast16_wps * 128u <= kFast16MaxDynPoolWords) fast16_comb_slots = 128u;
+        else if (fast16_wps * 64u <= kFast16MaxDynPoolWords) fast16_comb_slots = 64u;
+        else if (fast16_wps * 32u <= kFast16MaxDynPoolWords) fast16_comb_slots = 32u;
+    }
+    const uint32_t fast16_pool_words = fast16_comb_slots * fast16_wps;
+    const size_t fast16_dyn_smem = static_cast<size_t>(fast16_pool_words) * sizeof(SmemWord64);
 
     BumpAlloc meta_ba(sc.d_base(), sc.d_cap());
     auto *flags = meta_ba.Alloc<uint32_t>(4u);
@@ -848,10 +882,10 @@ int32_t TryRunA4Inline64MultiAggFusedFast16(
                 A4InsertInline64MultiAggFusedFast16Kernel<decltype(f_tag)::value,
                                                           decltype(ka_tag)::value,
                                                           decltype(r_tag)::value>
-                    <<<igrid, kBlockThreads, 0, stream>>>(
+                    <<<igrid, kBlockThreads, fast16_dyn_smem, stream>>>(
                         key0, key1, d_aggs_dev, ctx.d_inline_exprs, p32, anull, d_act_rows, n,
                         d_inline_keys.As<uint64_t>(), d_inline_rep.As<uint32_t>(), d_slot_soa_dev,
-                        ht_cap, max_probe, &flags[0], &flags[2]);
+                        ht_cap, max_probe, fast16_pool_words, &flags[0], &flags[2]);
             };
             if (has_filt && has_ekey_or_eagg) {
                 if (use16) launch(std::true_type{}, std::true_type{}, std::true_type{});

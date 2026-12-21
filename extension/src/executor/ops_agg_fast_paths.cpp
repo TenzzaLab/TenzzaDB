@@ -1621,325 +1621,449 @@ uint64_t EstimateKeyExprsNdv(ExecRuntimeState &state, const ExecNode *child_node
         est = std::min<uint64_t>(input_row_count, opt_card_hint);
     }
 
-    // Refine 1..N-key estimates using `.tzdb` ZoneMap distinct_count, integer range span,
-    // integral compression width caps, and DATE_TRUNC bucket bounds.
-    if (child_node != nullptr) {
-        const ExecNode *cur = child_node;
-        bool has_intervening_filter = false;
-        std::vector<const ExecNode *> proj_chain;
-        while (cur != nullptr) {
-            if (cur->kind == ExecNodeKind::PROJECTION) {
-                if (cur->children.size() != 1u || !cur->children[0]) {
-                    cur = nullptr;
-                    break;
+    // Refine 1..N-key estimates using static expression domain bounds (works identically after
+    // scans, JOINs, CTEs, and subqueries) and, when a `.tzdb` scan sits below the projection/filter
+    // chain, `.tzdb` ZoneMap distinct_count, integer range span, and DATE_TRUNC bucket bounds.
+    const ExecNode *cur = child_node;
+    bool has_intervening_filter = false;
+    std::vector<const ExecNode *> proj_chain;
+    while (cur != nullptr) {
+        if (cur->kind == ExecNodeKind::PROJECTION) {
+            if (cur->children.size() != 1u || !cur->children[0]) {
+                cur = nullptr;
+                break;
+            }
+            proj_chain.push_back(cur);
+            cur = cur->children[0].get();
+        } else if (cur->kind == ExecNodeKind::FILTER) {
+            if (cur->children.size() != 1u || !cur->children[0]) {
+                cur = nullptr;
+                break;
+            }
+            has_intervening_filter = true;
+            cur = cur->children[0].get();
+        } else {
+            break;
+        }
+    }
+
+    std::shared_ptr<TzdbTableHandle> tz;
+    if (cur && cur->kind == ExecNodeKind::SEQ_SCAN && cur->bind_data) {
+        if ((cur->table_filters && !cur->table_filters->filters.empty()) ||
+            !cur->expressions.empty()) {
+            has_intervening_filter = true;
+        }
+        tz = GetTzdbHandleFromBindData(cur->bind_data.get());
+        if (!tz && cur->table_function.name == "seq_scan") {
+            TableScanBindData &bind = cur->bind_data->Cast<TableScanBindData>();
+            if (bind.table.IsDuckTable()) {
+                tz = TzdbRegistry::Instance().FindForDuckTable(
+                    state.exec_ctx.client, bind.table.Cast<DuckTableEntry>());
+            }
+        }
+        if (tz && tz->rg_count() == 0u) {
+            tz.reset();
+        }
+    }
+
+    auto is_const_branch = [](const Expression *b) -> bool {
+        for (int depth = 0; depth < 8 && b != nullptr; ++depth) {
+            if (b->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+                return true;
+            }
+            if (b->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+                b = b->Cast<BoundCastExpression>().child.get();
+                continue;
+            }
+            break;
+        }
+        return false;
+    };
+
+    auto try_get_small_int_const = [](const Expression *c, int64_t &out_val) -> bool {
+        for (int depth = 0; depth < 4 && c != nullptr; ++depth) {
+            if (c->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+                const Value &v = c->Cast<BoundConstantExpression>().value;
+                if (v.IsNull()) {
+                    return false;
                 }
-                proj_chain.push_back(cur);
-                cur = cur->children[0].get();
-            } else if (cur->kind == ExecNodeKind::FILTER) {
-                if (cur->children.size() != 1u || !cur->children[0]) {
-                    cur = nullptr;
-                    break;
+                const LogicalTypeId vid = v.type().id();
+                if (vid == LogicalTypeId::TINYINT || vid == LogicalTypeId::SMALLINT ||
+                    vid == LogicalTypeId::INTEGER || vid == LogicalTypeId::BIGINT) {
+                    out_val = v.GetValue<int64_t>();
+                    return true;
                 }
-                has_intervening_filter = true;
-                cur = cur->children[0].get();
+                if (vid == LogicalTypeId::UTINYINT || vid == LogicalTypeId::USMALLINT ||
+                    vid == LogicalTypeId::UINTEGER) {
+                    out_val = static_cast<int64_t>(v.GetValue<uint64_t>());
+                    return true;
+                }
+                if (vid == LogicalTypeId::UBIGINT) {
+                    const uint64_t uv = v.GetValue<uint64_t>();
+                    if (uv <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                        out_val = static_cast<int64_t>(uv);
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (c->GetExpressionClass() == ExpressionClass::BOUND_CAST &&
+                c->return_type.IsIntegral()) {
+                c = c->Cast<BoundCastExpression>().child.get();
+                continue;
+            }
+            break;
+        }
+        return false;
+    };
+
+    auto temporal_extract_upper = [](const std::string &unit) -> uint64_t {
+        if (unit == "quarter" || unit == "quarters") return 5ULL;
+        if (unit == "month" || unit == "months") return 13ULL;
+        if (unit == "day" || unit == "days" || unit == "dayofmonth") return 32ULL;
+        if (unit == "hour" || unit == "hours") return 25ULL;
+        if (unit == "minute" || unit == "minutes" || unit == "second" || unit == "seconds") {
+            return 61ULL;
+        }
+        if (unit == "dow" || unit == "dayofweek" || unit == "isodow") return 8ULL;
+        if (unit == "week" || unit == "weeks") return 55ULL;
+        if (unit == "doy" || unit == "dayofyear") return 367ULL;
+        return 0ULL;
+    };
+
+    auto infer_static_expr_upper = [&](const Expression *e) -> uint64_t {
+        uint64_t best = 0ULL;
+        auto upd = [&](uint64_t u) {
+            if (u > 0ULL && (best == 0ULL || u < best)) {
+                best = u;
+            }
+        };
+        for (int depth = 0; depth < 8 && e != nullptr; ++depth) {
+            const LogicalTypeId rtid = e->return_type.id();
+            if (rtid == LogicalTypeId::BOOLEAN) upd(3ULL);
+            else if (rtid == LogicalTypeId::TINYINT || rtid == LogicalTypeId::UTINYINT) {
+                upd(257ULL);
+            } else if (rtid == LogicalTypeId::SMALLINT || rtid == LogicalTypeId::USMALLINT) {
+                upd(65537ULL);
+            }
+            const ExpressionClass ec = e->GetExpressionClass();
+            if (ec == ExpressionClass::BOUND_CONSTANT) {
+                upd(1ULL);
+                break;
+            }
+            if (ec == ExpressionClass::BOUND_CASE) {
+                const BoundCaseExpression *cur_case = &e->Cast<BoundCaseExpression>();
+                uint64_t total_branches = 0ULL;
+                bool all_const_out = true;
+                for (int cdepth = 0; cdepth < 64 && cur_case != nullptr; ++cdepth) {
+                    for (size_t ci = 0u; ci < cur_case->case_checks.size(); ++ci) {
+                        if (!cur_case->case_checks[ci].then_expr ||
+                            !is_const_branch(cur_case->case_checks[ci].then_expr.get())) {
+                            all_const_out = false;
+                            break;
+                        }
+                    }
+                    if (!all_const_out) {
+                        break;
+                    }
+                    total_branches += static_cast<uint64_t>(cur_case->case_checks.size());
+                    if (!cur_case->else_expr || is_const_branch(cur_case->else_expr.get())) {
+                        break;
+                    }
+                    if (cur_case->else_expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
+                        cur_case = &cur_case->else_expr->Cast<BoundCaseExpression>();
+                    } else {
+                        all_const_out = false;
+                        break;
+                    }
+                }
+                if (all_const_out) {
+                    upd(total_branches + 2ULL);
+                }
+                break;
+            }
+            if (ec == ExpressionClass::BOUND_FUNCTION) {
+                const BoundFunctionExpression &fn = e->Cast<BoundFunctionExpression>();
+                const std::string lname = StringUtil::Lower(fn.function.name);
+                if (lname == "__internal_compress_integral_utinyint") {
+                    upd(257ULL);
+                } else if (lname == "__internal_compress_integral_usmallint") {
+                    upd(65537ULL);
+                } else if (fn.children.size() == 1u && fn.children[0]) {
+                    upd(temporal_extract_upper(lname));
+                } else if ((lname == "date_part" || lname == "extract" || lname == "datepart") &&
+                           fn.children.size() == 2u && fn.children[0] && fn.children[1] &&
+                           fn.children[0]->GetExpressionClass() ==
+                               ExpressionClass::BOUND_CONSTANT) {
+                    const Value &uv = fn.children[0]->Cast<BoundConstantExpression>().value;
+                    if (!uv.IsNull() && uv.type().id() == LogicalTypeId::VARCHAR) {
+                        upd(temporal_extract_upper(StringUtil::Lower(StringValue::Get(uv))));
+                    }
+                } else if ((lname == "%" || lname == "mod") && fn.children.size() == 2u &&
+                           fn.children[0] && fn.children[1] && fn.return_type.IsIntegral()) {
+                    int64_t kv = 0LL;
+                    if (try_get_small_int_const(fn.children[1].get(), kv) && kv != 0LL) {
+                        const uint64_t ak =
+                            (kv < 0LL) ? static_cast<uint64_t>(-(kv + 1LL)) + 1ULL
+                                       : static_cast<uint64_t>(kv);
+                        if (ak <= 65536ULL) {
+                            const LogicalTypeId lhs_id = fn.children[0]->return_type.id();
+                            const bool is_u = (lhs_id == LogicalTypeId::UTINYINT ||
+                                               lhs_id == LogicalTypeId::USMALLINT ||
+                                               lhs_id == LogicalTypeId::UINTEGER ||
+                                               lhs_id == LogicalTypeId::UBIGINT);
+                            upd(is_u ? (ak + 1ULL) : (2ULL * ak));
+                        }
+                    }
+                } else if ((lname == "&" || lname == "bit_and") && fn.children.size() == 2u &&
+                           fn.children[0] && fn.children[1] && fn.return_type.IsIntegral()) {
+                    int64_t kv = -1LL;
+                    bool got_k = try_get_small_int_const(fn.children[1].get(), kv);
+                    if (!got_k || kv < 0LL || kv > 65535LL) {
+                        got_k = try_get_small_int_const(fn.children[0].get(), kv);
+                    }
+                    if (got_k && kv >= 0LL && kv <= 65535LL) {
+                        uint32_t m = static_cast<uint32_t>(kv);
+                        uint32_t pc = 0u;
+                        while (m != 0u) {
+                            pc += (m & 1u);
+                            m >>= 1u;
+                        }
+                        upd((1ULL << pc) + 1ULL);
+                    }
+                }
+                break;
+            }
+            if (ec == ExpressionClass::BOUND_CAST) {
+                e = e->Cast<BoundCastExpression>().child.get();
+                continue;
+            }
+            break;
+        }
+        return best;
+    };
+
+    auto peel_ndv_wrapper = [](const Expression *e, uint64_t &compress_cap_out,
+                               uint64_t &trunc_div_out) -> const Expression * {
+        while (e != nullptr && e->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+            const BoundFunctionExpression &fn = e->Cast<BoundFunctionExpression>();
+            const std::string lname = StringUtil::Lower(fn.function.name);
+            if ((lname == "__internal_compress_integral_utinyint" ||
+                 lname == "__internal_compress_integral_usmallint" ||
+                 lname == "__internal_compress_integral_uinteger" ||
+                 lname == "__internal_compress_integral_ubigint") &&
+                fn.children.size() == 2u && fn.children[0]) {
+                if (lname == "__internal_compress_integral_utinyint") {
+                    compress_cap_out = (compress_cap_out == 0ULL)
+                                           ? 257ULL
+                                           : std::min<uint64_t>(compress_cap_out, 257ULL);
+                } else if (lname == "__internal_compress_integral_usmallint") {
+                    compress_cap_out = (compress_cap_out == 0ULL)
+                                           ? 65537ULL
+                                           : std::min<uint64_t>(compress_cap_out, 65537ULL);
+                }
+                e = fn.children[0].get();
+                continue;
+            }
+            if ((lname == "date_trunc" || lname == "datetrunc") && fn.children.size() == 2u &&
+                fn.children[0] && fn.children[1] &&
+                fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+                const Value &uv = fn.children[0]->Cast<BoundConstantExpression>().value;
+                if (!uv.IsNull() && uv.type().id() == LogicalTypeId::VARCHAR) {
+                    const std::string unit = StringUtil::Lower(StringValue::Get(uv));
+                    const LogicalTypeId tid = fn.children[1]->return_type.id();
+                    uint64_t div_u = 0ULL;
+                    if (tid == LogicalTypeId::TIMESTAMP || tid == LogicalTypeId::TIMESTAMP_TZ) {
+                        if (unit == "second" || unit == "seconds" || unit == "s") {
+                            div_u = 1000000ULL;
+                        } else if (unit == "minute" || unit == "minutes" || unit == "min") {
+                            div_u = 60000000ULL;
+                        } else if (unit == "hour" || unit == "hours" || unit == "h") {
+                            div_u = 3600000000ULL;
+                        } else if (unit == "day" || unit == "days" || unit == "d") {
+                            div_u = 86400000000ULL;
+                        } else if (unit == "week" || unit == "weeks") {
+                            div_u = 604800000000ULL;
+                        } else if (unit == "month" || unit == "months") {
+                            div_u = 2419200000000ULL;
+                        } else if (unit == "year" || unit == "years") {
+                            div_u = 31536000000000ULL;
+                        }
+                    } else if (tid == LogicalTypeId::DATE) {
+                        if (unit == "day" || unit == "days" || unit == "d") {
+                            div_u = 1ULL;
+                        } else if (unit == "week" || unit == "weeks") {
+                            div_u = 7ULL;
+                        } else if (unit == "month" || unit == "months") {
+                            div_u = 28ULL;
+                        } else if (unit == "year" || unit == "years") {
+                            div_u = 365ULL;
+                        }
+                    }
+                    if (div_u > 0ULL) {
+                        trunc_div_out = std::max<uint64_t>(trunc_div_out, div_u);
+                        e = fn.children[1].get();
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        return e;
+    };
+
+    auto estimate_single_key = [&](const Expression *orig_key, uint64_t &zm_est_out,
+                                   uint64_t &strict_upper_out) {
+        zm_est_out = 0ULL;
+        strict_upper_out = 0ULL;
+        auto apply_upper = [&](uint64_t u) {
+            if (u > 0ULL) {
+                strict_upper_out =
+                    (strict_upper_out == 0ULL) ? u : std::min<uint64_t>(strict_upper_out, u);
+            }
+        };
+        apply_upper(infer_static_expr_upper(orig_key));
+        uint64_t compress_cap = 0ULL;
+        uint64_t trunc_div = 0ULL;
+        const Expression *key_expr = peel_ndv_wrapper(orig_key, compress_cap, trunc_div);
+        for (size_t p = 0u; p < proj_chain.size() && key_expr != nullptr; ++p) {
+            const ExecNode *pn = proj_chain[p];
+            const Expression *next_e = nullptr;
+            if (key_expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                const BoundColumnRefExpression &cr = key_expr->Cast<BoundColumnRefExpression>();
+                for (size_t i = 0u; i < pn->output_bindings.size() && i < pn->expressions.size();
+                     ++i) {
+                    if (pn->output_bindings[i] == cr.binding) {
+                        next_e = pn->expressions[i].get();
+                        break;
+                    }
+                }
+            } else if (key_expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+                const BoundReferenceExpression &br = key_expr->Cast<BoundReferenceExpression>();
+                if (br.index < pn->expressions.size()) {
+                    next_e = pn->expressions[br.index].get();
+                }
             } else {
                 break;
             }
+            apply_upper(infer_static_expr_upper(next_e));
+            key_expr = peel_ndv_wrapper(next_e, compress_cap, trunc_div);
         }
-        if (cur && cur->kind == ExecNodeKind::SEQ_SCAN && cur->bind_data) {
-            if ((cur->table_filters && !cur->table_filters->filters.empty()) ||
-                !cur->expressions.empty()) {
-                has_intervening_filter = true;
-            }
-            std::shared_ptr<TzdbTableHandle> tz = GetTzdbHandleFromBindData(cur->bind_data.get());
-            if (!tz && cur->table_function.name == "seq_scan") {
-                TableScanBindData &bind = cur->bind_data->Cast<TableScanBindData>();
-                if (bind.table.IsDuckTable()) {
-                    tz = TzdbRegistry::Instance().FindForDuckTable(
-                        state.exec_ctx.client, bind.table.Cast<DuckTableEntry>());
-                }
-            }
-            if (tz && tz->rg_count() > 0u) {
-                auto peel_ndv_wrapper = [](const Expression *e, uint64_t &compress_cap_out,
-                                           uint64_t &trunc_div_out) -> const Expression * {
-                    while (e != nullptr &&
-                           e->GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
-                        const BoundFunctionExpression &fn = e->Cast<BoundFunctionExpression>();
-                        const std::string lname = StringUtil::Lower(fn.function.name);
-                        if ((lname == "__internal_compress_integral_utinyint" ||
-                             lname == "__internal_compress_integral_usmallint" ||
-                             lname == "__internal_compress_integral_uinteger" ||
-                             lname == "__internal_compress_integral_ubigint") &&
-                            fn.children.size() == 2u && fn.children[0]) {
-                            if (lname == "__internal_compress_integral_utinyint") {
-                                compress_cap_out = (compress_cap_out == 0ULL)
-                                                       ? 257ULL
-                                                       : std::min<uint64_t>(compress_cap_out, 257ULL);
-                            } else if (lname == "__internal_compress_integral_usmallint") {
-                                compress_cap_out =
-                                    (compress_cap_out == 0ULL)
-                                        ? 65537ULL
-                                        : std::min<uint64_t>(compress_cap_out, 65537ULL);
-                            }
-                            e = fn.children[0].get();
-                            continue;
-                        }
-                        if (lname == "date_trunc" && fn.children.size() == 2u && fn.children[0] &&
-                            fn.children[1] &&
-                            fn.children[0]->GetExpressionClass() ==
-                                ExpressionClass::BOUND_CONSTANT) {
-                            const Value &uv = fn.children[0]->Cast<BoundConstantExpression>().value;
-                            if (!uv.IsNull() && uv.type().id() == LogicalTypeId::VARCHAR) {
-                                const std::string unit = StringUtil::Lower(StringValue::Get(uv));
-                                const LogicalTypeId tid = fn.children[1]->return_type.id();
-                                uint64_t div_u = 0ULL;
-                                if (tid == LogicalTypeId::TIMESTAMP ||
-                                    tid == LogicalTypeId::TIMESTAMP_TZ) {
-                                    if (unit == "second" || unit == "seconds" || unit == "s") {
-                                        div_u = 1000000ULL;
-                                    } else if (unit == "minute" || unit == "minutes" ||
-                                               unit == "min") {
-                                        div_u = 60000000ULL;
-                                    } else if (unit == "hour" || unit == "hours" || unit == "h") {
-                                        div_u = 3600000000ULL;
-                                    } else if (unit == "day" || unit == "days" || unit == "d") {
-                                        div_u = 86400000000ULL;
-                                    } else if (unit == "week" || unit == "weeks") {
-                                        div_u = 604800000000ULL;
-                                    } else if (unit == "month" || unit == "months") {
-                                        div_u = 2419200000000ULL;
-                                    } else if (unit == "year" || unit == "years") {
-                                        div_u = 31536000000000ULL;
-                                    }
-                                } else if (tid == LogicalTypeId::DATE) {
-                                    if (unit == "day" || unit == "days" || unit == "d") {
-                                        div_u = 1ULL;
-                                    } else if (unit == "week" || unit == "weeks") {
-                                        div_u = 7ULL;
-                                    } else if (unit == "month" || unit == "months") {
-                                        div_u = 28ULL;
-                                    } else if (unit == "year" || unit == "years") {
-                                        div_u = 365ULL;
-                                    }
-                                }
-                                if (div_u > 0ULL) {
-                                    trunc_div_out = std::max<uint64_t>(trunc_div_out, div_u);
-                                    e = fn.children[1].get();
-                                    continue;
-                                }
-                            }
-                        }
-                        break;
-                    }
-                    return e;
-                };
+        apply_upper(compress_cap);
+        apply_upper(infer_static_expr_upper(key_expr));
 
-                auto estimate_single_key = [&](const Expression *orig_key, uint64_t &zm_est_out,
-                                               uint64_t &strict_upper_out) {
-                    zm_est_out = 0ULL;
-                    strict_upper_out = 0ULL;
-                    auto apply_ret_upper = [&](const Expression *e) {
-                        if (!e) return;
-                        uint64_t u = 0ULL;
-                        const LogicalTypeId rtid = e->return_type.id();
-                        if (rtid == LogicalTypeId::BOOLEAN) u = 3ULL;
-                        else if (rtid == LogicalTypeId::TINYINT || rtid == LogicalTypeId::UTINYINT) {
-                            u = 257ULL;
-                        } else if (rtid == LogicalTypeId::SMALLINT || rtid == LogicalTypeId::USMALLINT) {
-                            u = 65537ULL;
-                        }
-                        if (u > 0ULL) {
-                            strict_upper_out =
-                                (strict_upper_out == 0ULL) ? u : std::min<uint64_t>(strict_upper_out, u);
-                        }
-                    };
-                    apply_ret_upper(orig_key);
-                    uint64_t compress_cap = 0ULL;
-                    uint64_t trunc_div = 0ULL;
-                    const Expression *key_expr = peel_ndv_wrapper(orig_key, compress_cap, trunc_div);
-                    for (size_t p = 0; p < proj_chain.size() && key_expr != nullptr; ++p) {
-                        const ExecNode *pn = proj_chain[p];
-                        const Expression *next_e = nullptr;
-                        if (key_expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-                            const BoundColumnRefExpression &cr =
-                                key_expr->Cast<BoundColumnRefExpression>();
-                            for (size_t i = 0;
-                                 i < pn->output_bindings.size() && i < pn->expressions.size(); ++i) {
-                                if (pn->output_bindings[i] == cr.binding) {
-                                    next_e = pn->expressions[i].get();
-                                    break;
-                                }
-                            }
-                        } else if (key_expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
-                            const BoundReferenceExpression &br =
-                                key_expr->Cast<BoundReferenceExpression>();
-                            if (br.index < pn->expressions.size()) {
-                                next_e = pn->expressions[br.index].get();
-                            }
-                        } else {
-                            break;
-                        }
-                        apply_ret_upper(next_e);
-                        key_expr = peel_ndv_wrapper(next_e, compress_cap, trunc_div);
+        if (!tz || !cur || !key_expr ||
+            (key_expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF &&
+             key_expr->GetExpressionClass() != ExpressionClass::BOUND_REF)) {
+            return;
+        }
+        const bool pushdown_proj = cur->table_function.projection_pushdown;
+        const bool use_proj = (pushdown_proj && !cur->projection_ids.empty());
+        uint32_t cidx = std::numeric_limits<uint32_t>::max();
+        if (key_expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+            const BoundColumnRefExpression &cr = key_expr->Cast<BoundColumnRefExpression>();
+            for (size_t i = 0u; i < cur->output_bindings.size(); ++i) {
+                if (cur->output_bindings[i] == cr.binding) {
+                    const idx_t rel = use_proj ? cur->projection_ids[i] : i;
+                    if (rel < cur->column_ids.size() && !cur->column_ids[rel].IsVirtualColumn()) {
+                        cidx = static_cast<uint32_t>(cur->column_ids[rel].GetPrimaryIndex());
                     }
-                    auto apply_upper = [&](uint64_t u) {
-                        if (u > 0ULL) {
-                            strict_upper_out =
-                                (strict_upper_out == 0ULL) ? u : std::min<uint64_t>(strict_upper_out, u);
-                        }
-                    };
-                    apply_upper(compress_cap);
-                    if (key_expr != nullptr) {
-                        const LogicalTypeId rtid = key_expr->return_type.id();
-                        if (rtid == LogicalTypeId::BOOLEAN) apply_upper(3ULL);
-                        else if (rtid == LogicalTypeId::TINYINT || rtid == LogicalTypeId::UTINYINT) {
-                            apply_upper(257ULL);
-                        } else if (rtid == LogicalTypeId::SMALLINT || rtid == LogicalTypeId::USMALLINT) {
-                            apply_upper(65537ULL);
-                        }
-                        if (key_expr->GetExpressionClass() == ExpressionClass::BOUND_CASE) {
-                            const BoundCaseExpression &ce = key_expr->Cast<BoundCaseExpression>();
-                            bool all_const_out =
-                                (ce.else_expr &&
-                                 ce.else_expr->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT);
-                            for (size_t ci = 0u; all_const_out && ci < ce.case_checks.size(); ++ci) {
-                                if (!ce.case_checks[ci].then_expr ||
-                                    ce.case_checks[ci].then_expr->GetExpressionClass() !=
-                                        ExpressionClass::BOUND_CONSTANT) {
-                                    all_const_out = false;
-                                }
-                            }
-                            if (all_const_out) {
-                                apply_upper(static_cast<uint64_t>(ce.case_checks.size()) + 2ULL);
-                            }
-                        }
-                    }
-                    if (!key_expr ||
-                        (key_expr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF &&
-                         key_expr->GetExpressionClass() != ExpressionClass::BOUND_REF)) {
-                        return;
-                    }
-                    const bool pushdown_proj = cur->table_function.projection_pushdown;
-                    const bool use_proj = (pushdown_proj && !cur->projection_ids.empty());
-                    uint32_t cidx = std::numeric_limits<uint32_t>::max();
-                    if (key_expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-                        const BoundColumnRefExpression &cr =
-                            key_expr->Cast<BoundColumnRefExpression>();
-                        for (size_t i = 0; i < cur->output_bindings.size(); ++i) {
-                            if (cur->output_bindings[i] == cr.binding) {
-                                const idx_t rel = use_proj ? cur->projection_ids[i] : i;
-                                if (rel < cur->column_ids.size() &&
-                                    !cur->column_ids[rel].IsVirtualColumn()) {
-                                    cidx = static_cast<uint32_t>(cur->column_ids[rel].GetPrimaryIndex());
-                                }
-                                break;
-                            }
-                        }
-                    } else {
-                        const BoundReferenceExpression &br =
-                            key_expr->Cast<BoundReferenceExpression>();
-                        const idx_t idx = br.index;
-                        const bool ok = use_proj ? (idx < cur->projection_ids.size())
-                                                 : (idx < cur->column_ids.size());
-                        if (ok) {
-                            const idx_t rel = use_proj ? cur->projection_ids[idx] : idx;
-                            if (rel < cur->column_ids.size() &&
-                                !cur->column_ids[rel].IsVirtualColumn()) {
-                                cidx = static_cast<uint32_t>(cur->column_ids[rel].GetPrimaryIndex());
-                            }
-                        }
-                    }
-                    if (cidx >= tz->num_cols()) {
-                        return;
-                    }
-                    uint64_t max_rg_ndv = 0ULL;
-                    uint64_t sum_rg_ndv = 0ULL;
-                    bool all_have_mm = true;
-                    int64_t gmin = std::numeric_limits<int64_t>::max();
-                    int64_t gmax = std::numeric_limits<int64_t>::min();
-                    const uint32_t nrgs = tz->rg_count();
-                    for (uint32_t rg = 0u; rg < nrgs; ++rg) {
-                        const TzdbRgZoneMap &zm = tz->chunk(cidx, rg).zone_map;
-                        if (zm.distinct_count > max_rg_ndv) {
-                            max_rg_ndv = zm.distinct_count;
-                        }
-                        if (sum_rg_ndv <= input_row_count - zm.distinct_count) {
-                            sum_rg_ndv += zm.distinct_count;
-                        } else {
-                            sum_rg_ndv = input_row_count;
-                        }
-                        if (zm.has_min_max != 0u && zm.is_floating == 0u &&
-                            zm.is_unsigned == 0u) {
-                            if (zm.min_i64 < gmin) gmin = zm.min_i64;
-                            if (zm.max_i64 > gmax) gmax = zm.max_i64;
-                        } else {
-                            all_have_mm = false;
-                        }
-                    }
-                    if (max_rg_ndv > 0ULL) {
-                        uint64_t zm_est = sum_rg_ndv;
-                        if (has_intervening_filter && tz->total_rows() > 0ULL) {
-                            const double sel = static_cast<double>(input_row_count) /
-                                               static_cast<double>(tz->total_rows());
-                            const uint64_t scaled = static_cast<uint64_t>(
-                                static_cast<double>(sum_rg_ndv) * std::min(1.0, sel));
-                            zm_est = std::max<uint64_t>(64ULL, scaled);
-                        } else if (sum_rg_ndv > max_rg_ndv * 8ULL && est > max_rg_ndv) {
-                            zm_est = std::max<uint64_t>(est, max_rg_ndv * 2ULL);
-                        }
-                        zm_est_out = std::min<uint64_t>(input_row_count, zm_est);
-                    }
-                    if (all_have_mm && gmin <= gmax) {
-                        const uint64_t span =
-                            static_cast<uint64_t>(gmax) - static_cast<uint64_t>(gmin);
-                        if (trunc_div > 0ULL) {
-                            const uint64_t buckets = (span / trunc_div) + 3ULL;
-                            strict_upper_out = (strict_upper_out == 0ULL)
-                                                   ? buckets
-                                                   : std::min<uint64_t>(strict_upper_out, buckets);
-                        } else if (span < std::numeric_limits<uint64_t>::max() - 2ULL) {
-                            const uint64_t upper = span + 2ULL; // +1 inclusive, +1 for NULL
-                            strict_upper_out = (strict_upper_out == 0ULL)
-                                                   ? upper
-                                                   : std::min<uint64_t>(strict_upper_out, upper);
-                        }
-                    }
-                };
-
-                uint64_t max_zm = 0ULL;
-                uint64_t prod_upper = 1ULL;
-                bool all_have_upper = true;
-                bool upper_overflow = false;
-                for (size_t k = 0u; k < key_exprs.size(); ++k) {
-                    if (!key_exprs[k]) {
-                        all_have_upper = false;
-                        continue;
-                    }
-                    uint64_t zm_k = 0ULL;
-                    uint64_t up_k = 0ULL;
-                    estimate_single_key(key_exprs[k], zm_k, up_k);
-                    if (zm_k > max_zm) {
-                        max_zm = zm_k;
-                    }
-                    if (up_k == 0ULL) {
-                        all_have_upper = false;
-                    } else if (!upper_overflow) {
-                        if (prod_upper > std::numeric_limits<uint64_t>::max() / up_k) {
-                            upper_overflow = true;
-                        } else {
-                            prod_upper *= up_k;
-                        }
-                    }
+                    break;
                 }
-                if (max_zm > 0ULL) {
-                    est = std::max<uint64_t>(est, std::min<uint64_t>(input_row_count, max_zm));
-                }
-                if (all_have_upper && !upper_overflow && prod_upper > 0ULL &&
-                    (est == 0ULL || prod_upper < est)) {
-                    est = std::min<uint64_t>(input_row_count, prod_upper);
+            }
+        } else {
+            const BoundReferenceExpression &br = key_expr->Cast<BoundReferenceExpression>();
+            const idx_t idx = br.index;
+            const bool ok =
+                use_proj ? (idx < cur->projection_ids.size()) : (idx < cur->column_ids.size());
+            if (ok) {
+                const idx_t rel = use_proj ? cur->projection_ids[idx] : idx;
+                if (rel < cur->column_ids.size() && !cur->column_ids[rel].IsVirtualColumn()) {
+                    cidx = static_cast<uint32_t>(cur->column_ids[rel].GetPrimaryIndex());
                 }
             }
         }
+        if (cidx >= tz->num_cols()) {
+            return;
+        }
+        uint64_t max_rg_ndv = 0ULL;
+        uint64_t sum_rg_ndv = 0ULL;
+        bool all_have_mm = true;
+        int64_t gmin = std::numeric_limits<int64_t>::max();
+        int64_t gmax = std::numeric_limits<int64_t>::min();
+        const uint32_t nrgs = tz->rg_count();
+        for (uint32_t rg = 0u; rg < nrgs; ++rg) {
+            const TzdbRgZoneMap &zm = tz->chunk(cidx, rg).zone_map;
+            if (zm.distinct_count > max_rg_ndv) {
+                max_rg_ndv = zm.distinct_count;
+            }
+            if (sum_rg_ndv <= input_row_count - zm.distinct_count) {
+                sum_rg_ndv += zm.distinct_count;
+            } else {
+                sum_rg_ndv = input_row_count;
+            }
+            if (zm.has_min_max != 0u && zm.is_floating == 0u && zm.is_unsigned == 0u) {
+                if (zm.min_i64 < gmin) gmin = zm.min_i64;
+                if (zm.max_i64 > gmax) gmax = zm.max_i64;
+            } else {
+                all_have_mm = false;
+            }
+        }
+        if (max_rg_ndv > 0ULL) {
+            uint64_t zm_est = sum_rg_ndv;
+            if (has_intervening_filter && tz->total_rows() > 0ULL) {
+                const double sel = static_cast<double>(input_row_count) /
+                                   static_cast<double>(tz->total_rows());
+                const uint64_t scaled = static_cast<uint64_t>(
+                    static_cast<double>(sum_rg_ndv) * std::min(1.0, sel));
+                zm_est = std::max<uint64_t>(64ULL, scaled);
+            } else if (sum_rg_ndv > max_rg_ndv * 8ULL && est > max_rg_ndv) {
+                zm_est = std::max<uint64_t>(est, max_rg_ndv * 2ULL);
+            }
+            zm_est_out = std::min<uint64_t>(input_row_count, zm_est);
+        }
+        if (all_have_mm && gmin <= gmax) {
+            const uint64_t span = static_cast<uint64_t>(gmax) - static_cast<uint64_t>(gmin);
+            if (trunc_div > 0ULL) {
+                const uint64_t buckets = (span / trunc_div) + 3ULL;
+                apply_upper(buckets);
+            } else if (span < std::numeric_limits<uint64_t>::max() - 2ULL) {
+                apply_upper(span + 2ULL); // +1 inclusive, +1 for NULL
+            }
+        }
+    };
+
+    uint64_t max_zm = 0ULL;
+    uint64_t prod_upper = 1ULL;
+    bool all_have_upper = !key_exprs.empty();
+    bool upper_overflow = false;
+    for (size_t k = 0u; k < key_exprs.size(); ++k) {
+        if (!key_exprs[k]) {
+            all_have_upper = false;
+            continue;
+        }
+        uint64_t zm_k = 0ULL;
+        uint64_t up_k = 0ULL;
+        estimate_single_key(key_exprs[k], zm_k, up_k);
+        if (zm_k > max_zm) {
+            max_zm = zm_k;
+        }
+        if (up_k == 0ULL) {
+            all_have_upper = false;
+        } else if (!upper_overflow) {
+            if (prod_upper > std::numeric_limits<uint64_t>::max() / up_k) {
+                upper_overflow = true;
+            } else {
+                prod_upper *= up_k;
+            }
+        }
+    }
+    if (max_zm > 0ULL) {
+        est = std::max<uint64_t>(est, std::min<uint64_t>(input_row_count, max_zm));
+    }
+    if (all_have_upper && !upper_overflow && prod_upper > 0ULL &&
+        (est == 0ULL || prod_upper < est)) {
+        est = std::min<uint64_t>(input_row_count, prod_upper);
     }
     return est;
 }

@@ -108,9 +108,9 @@ struct SmallDomainExtractSpec {
           est_max_ndv(0ULL) {}
 };
 
-// Matches bounded non-negative temporal EXTRACT / DATE_PART expressions whose exact value domain
-// fits bijectively in UTINYINT (0..59 / 1..53) or USMALLINT (DOY 1..366), preserving NULL for
-// NULL and +/-infinity inputs.
+// Matches bounded temporal EXTRACT / DATE_PART / DATE_TRUNC / STRFTIME expressions whose exact
+// domain fits bijectively in UTINYINT, USMALLINT, or 32-bit INTEGER/DATE, preserving NULL and
+// +/-infinity semantics and slashing grouped-agg key width by 2x-8x.
 bool TryMatchSmallDomainExtractExpr(const Expression &expr, SmallDomainExtractSpec &spec_out) {
     spec_out = SmallDomainExtractSpec();
     if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
@@ -162,16 +162,56 @@ bool TryMatchSmallDomainExtractExpr(const Expression &expr, SmallDomainExtractSp
         }
         return false;
     }
+    if (rid == LogicalTypeId::TIMESTAMP &&
+        (lname == "date_trunc" || lname == "datetrunc") && fn.children.size() == 2u &&
+        fn.children[0] && fn.children[1] &&
+        fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+        const Value &uv = fn.children[0]->Cast<BoundConstantExpression>().value;
+        const Expression *targ = fn.children[1].get();
+        const LogicalTypeId cid = targ->return_type.id();
+        if (!uv.IsNull() && uv.type().id() == LogicalTypeId::VARCHAR &&
+            (cid == LogicalTypeId::DATE || cid == LogicalTypeId::TIMESTAMP) &&
+            !targ->IsVolatile() && !targ->HasSubquery() && !ExprContainsErrorFunction(*targ)) {
+            const std::string lu = StringUtil::Lower(StringValue::Get(uv));
+            TenzzaExprOp trunc_op = TENZZA_EOP_DATE_TRUNC_DAY;
+            uint64_t est_ndv = 0ULL;
+            bool ok_unit = false;
+            if (lu == "day" || lu == "days" || lu == "d") {
+                trunc_op = TENZZA_EOP_DATE_TRUNC_DAY; est_ndv = 16384ULL; ok_unit = true;
+            } else if (lu == "week" || lu == "weeks") {
+                trunc_op = TENZZA_EOP_DATE_TRUNC_WEEK; est_ndv = 4096ULL; ok_unit = true;
+            } else if (lu == "month" || lu == "months") {
+                trunc_op = TENZZA_EOP_DATE_TRUNC_MONTH; est_ndv = 2048ULL; ok_unit = true;
+            } else if (lu == "quarter" || lu == "quarters") {
+                trunc_op = TENZZA_EOP_DATE_TRUNC_QUARTER; est_ndv = 1024ULL; ok_unit = true;
+            } else if (lu == "year" || lu == "years") {
+                trunc_op = TENZZA_EOP_DATE_TRUNC_YEAR; est_ndv = 256ULL; ok_unit = true;
+            }
+            if (ok_unit) {
+                spec_out.active = true;
+                spec_out.is_strftime = false;
+                spec_out.extract_op = trunc_op;
+                spec_out.arg_expr = targ;
+                spec_out.narrow_type = LogicalType::DATE;
+                spec_out.narrow_dtype = TENZZA_DTYPE_I32;
+                spec_out.est_max_ndv = est_ndv;
+                return true;
+            }
+        }
+        return false;
+    }
     if (rid != LogicalTypeId::BIGINT && rid != LogicalTypeId::INTEGER) {
         return false;
     }
     bool matched = false;
     TenzzaExprOp op = TENZZA_EOP_EXTRACT_MINUTE;
     bool is_doy = false;
+    bool is_year = false;
     const Expression *arg = nullptr;
 
     if (fn.children.size() == 1u && fn.children[0]) {
-        if (lname == "quarter") { matched = true; op = TENZZA_EOP_EXTRACT_QUARTER; }
+        if (lname == "year") { matched = true; op = TENZZA_EOP_EXTRACT_YEAR; is_year = true; }
+        else if (lname == "quarter") { matched = true; op = TENZZA_EOP_EXTRACT_QUARTER; }
         else if (lname == "month") { matched = true; op = TENZZA_EOP_EXTRACT_MONTH; }
         else if (lname == "day" || lname == "dayofmonth") { matched = true; op = TENZZA_EOP_EXTRACT_DAY; }
         else if (lname == "hour") { matched = true; op = TENZZA_EOP_EXTRACT_HOUR; }
@@ -189,7 +229,8 @@ bool TryMatchSmallDomainExtractExpr(const Expression &expr, SmallDomainExtractSp
         const Value &uv = fn.children[0]->Cast<BoundConstantExpression>().value;
         if (!uv.IsNull() && uv.type().id() == LogicalTypeId::VARCHAR) {
             const std::string lu = StringUtil::Lower(StringValue::Get(uv));
-            if (lu == "quarter" || lu == "quarters") { matched = true; op = TENZZA_EOP_EXTRACT_QUARTER; }
+            if (lu == "year" || lu == "years") { matched = true; op = TENZZA_EOP_EXTRACT_YEAR; is_year = true; }
+            else if (lu == "quarter" || lu == "quarters") { matched = true; op = TENZZA_EOP_EXTRACT_QUARTER; }
             else if (lu == "month" || lu == "months") { matched = true; op = TENZZA_EOP_EXTRACT_MONTH; }
             else if (lu == "day" || lu == "days" || lu == "dayofmonth") { matched = true; op = TENZZA_EOP_EXTRACT_DAY; }
             else if (lu == "hour" || lu == "hours") { matched = true; op = TENZZA_EOP_EXTRACT_HOUR; }
@@ -218,7 +259,8 @@ bool TryMatchSmallDomainExtractExpr(const Expression &expr, SmallDomainExtractSp
     if (!TryMapLogicalTypeToBridgeDType(fn.return_type, orig_dt)) {
         return false;
     }
-    const TenzzaDType narrow_dt = is_doy ? TENZZA_DTYPE_U16 : TENZZA_DTYPE_U8;
+    const TenzzaDType narrow_dt =
+        is_year ? TENZZA_DTYPE_I32 : (is_doy ? TENZZA_DTYPE_U16 : TENZZA_DTYPE_U8);
     if (DTypeElementBytes(orig_dt) <= DTypeElementBytes(narrow_dt)) {
         return false;
     }
@@ -226,15 +268,16 @@ bool TryMatchSmallDomainExtractExpr(const Expression &expr, SmallDomainExtractSp
     spec_out.active = true;
     spec_out.extract_op = op;
     spec_out.arg_expr = arg;
-    spec_out.narrow_type = is_doy ? LogicalType::USMALLINT : LogicalType::UTINYINT;
+    spec_out.narrow_type =
+        is_year ? LogicalType::INTEGER : (is_doy ? LogicalType::USMALLINT : LogicalType::UTINYINT);
     spec_out.narrow_dtype = narrow_dt;
-    spec_out.est_max_ndv = is_doy ? 366ULL : 64ULL;
+    spec_out.est_max_ndv = is_year ? 256ULL : (is_doy ? 366ULL : 64ULL);
     return true;
 }
 
-// Evaluates a bounded EXTRACT directly into a 1-byte (UTINYINT) or 2-byte (USMALLINT) column in a
-// single 3-instruction E3 VM kernel (COLUMN -> EXTRACT -> CAST), slashing key write/read memory
-// traffic by 4x-8x prior to grouped aggregation; compact group outputs are widened back after agg.
+// Evaluates a bounded temporal EXTRACT / DATE_TRUNC directly into a 1-byte, 2-byte, or 4-byte
+// key column in a 2- or 3-instruction E3 VM kernel, slashing key memory traffic prior to grouped
+// aggregation; compact group outputs are widened back after agg.
 bool TryEvalNarrowedExtractKeyOnGpu(ExecRuntimeState &state, const DeviceTable &tbl,
                                     const SmallDomainExtractSpec &spec, ExprLoweringSite site,
                                     DeviceColumn &out_col) {
@@ -246,7 +289,7 @@ bool TryEvalNarrowedExtractKeyOnGpu(ExecRuntimeState &state, const DeviceTable &
         return false;
     }
 
-    if (spec.is_strftime) {
+    if (spec.is_strftime || spec.narrow_dtype == TENZZA_DTYPE_I32) {
         if (src.logical_type.id() == LogicalTypeId::DATE &&
             spec.extract_op == TENZZA_EOP_DATE_TRUNC_DAY) {
             out_col = std::move(src);
@@ -917,10 +960,9 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                                         CapturedAggWorkTable *captured_work_out,
                                         DeviceTable *precomputed_input_or_null) {
     CheckQueryCancelled(state.exec_ctx.client);
+    const bool has_limit_opt = (override_opts != nullptr && override_opts->has_limit);
     if (node.opt_prefer_zeromat_star && precomputed_input_or_null == nullptr &&
-        !node.has_extended_aggs && !node.has_grouping_sets &&
-        (override_opts == nullptr ||
-         (!override_opts->has_limit && override_opts->min_group_count <= 1ULL))) {
+        !node.has_extended_aggs && !node.has_grouping_sets && !has_limit_opt) {
         DeviceTable star_agg_out;
         if (TryExecuteStarJoinAggFusion(state, node, star_agg_out)) {
             if (captured_work_out != nullptr) {
@@ -975,7 +1017,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
         if (captured_work_out) captured_work_out->valid = false;
         return ext_out;
     }
-    if (precomputed_input_or_null == nullptr && override_opts == nullptr) {
+    if (precomputed_input_or_null == nullptr && !has_limit_opt) {
         DeviceTable meta_out;
         if (TryTzdbMetadataCountStar(state, node, meta_out)) {
             return meta_out;
@@ -1014,14 +1056,14 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
 
     if (!precomputed_input_or_null) {
         DeviceTable fast;
-        if (!override_opts && !captured_work_out && state.forced_variant.empty() &&
+        if (!has_limit_opt && !captured_work_out && state.forced_variant.empty() &&
             TryExecuteExtendedOrGroupingSetsAggregate(state, node, fast)) return fast;
         if (TryExecuteFusedExprAggregate(state, node, override_opts, captured_work_out, fast))
             return fast;
     }
 
 #ifdef TENZZA_PACKED_VARCHAR_130
-    if (precomputed_input_or_null == nullptr && override_opts == nullptr) {
+    if (precomputed_input_or_null == nullptr && !has_limit_opt) {
         DeviceTable meta_out;
         if (TryStoreFilteredCountStar(state, node, meta_out)) {
             return meta_out;
@@ -1092,7 +1134,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                 : base_input.row_count;
         if (ld_chunk_elig && ld_any_vref && ld_eff_rows > 8388608ULL &&
             IsAggregateEligibleForChunkedVarchar(node, ld_plan.below_projs, true)) {
-            if (override_opts != nullptr) {
+            if (has_limit_opt) {
                 throw FlatVarcharOverflowException(
                     "NATIVE_PLAN_UNAVAILABLE: chunked_varchar_agg: defer TopN-over-Agg fusion");
             }
@@ -1114,7 +1156,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
             EnsureHostTableUploadedToGpu(state, stage);
             input = std::move(stage);
         } catch (const FlatVarcharOverflowException &) {
-            if (!ld_chunk_elig || override_opts != nullptr) {
+            if (!ld_chunk_elig || has_limit_opt) {
                 throw;
             }
             DeviceTable chunked_out;
@@ -1189,7 +1231,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                     any_vref && eff_rows > 8388608ULL &&
                     IsAggregateEligibleForChunkedVarchar(node, peeled_projs, true);
                 if (chunk_proactive) {
-                    if (override_opts != nullptr) {
+                    if (has_limit_opt) {
                         // Let TopN-over-Aggregate cleanly fall back to full chunked agg + SortV2.
                         throw FlatVarcharOverflowException(
                             "NATIVE_PLAN_UNAVAILABLE: chunked_varchar_agg: defer TopN-over-Agg fusion");
@@ -1216,7 +1258,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                     }
                     input = std::move(stage);
                 } catch (const FlatVarcharOverflowException &) {
-                    if (override_opts != nullptr) {
+                    if (has_limit_opt) {
                         throw;
                     }
                     DeviceTable chunked_out;
@@ -1345,7 +1387,6 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
         }
     }
     if (!eff_opts.has_limit && num_keys > 0 && input.row_count >= 2000000ULL) {
-        bool has_computed_key = false;
         bool all_small_temporal = true;
         uint64_t temporal_ndv_prod = 1ULL;
         const ExecNode *child_proj =
@@ -1390,14 +1431,8 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                 continue;
             }
             all_small_temporal = false;
-            if (eff_ke != nullptr && !IsBareColumnOrBoundRef(*eff_ke)) {
-                has_computed_key = true;
-            }
         }
-        if (has_computed_key) {
-            eff_opts.estimated_ndv = std::max<uint64_t>(
-                eff_opts.estimated_ndv, std::min<uint64_t>(input.row_count, 4194304ULL));
-        } else if (all_small_temporal && temporal_ndv_prod > 1ULL) {
+        if (all_small_temporal && temporal_ndv_prod > 1ULL) {
             const uint64_t capped = std::min<uint64_t>(input.row_count, temporal_ndv_prod);
             if (eff_opts.estimated_ndv == 0ULL || eff_opts.estimated_ndv > capped) {
                 eff_opts.estimated_ndv = capped;

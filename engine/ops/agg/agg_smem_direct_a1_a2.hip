@@ -131,6 +131,9 @@ __global__ void DenseDirectSlotAggKernel(GaggDeviceCol key_col, GaggAggSet aggs,
     __shared__ uint32_t s_gid[kAggCombMaxSlots];
     __shared__ SmemWord64 s_pool[kAggCombPoolWords];
     __shared__ uint16_t s_agg_off[TENZZA_AGG_MAX_AGGS];
+    __shared__ uint32_t s_rep[kA1MaxDomain + 1u];
+    const bool use_smem_rep = (domain_size <= kA1MaxDomain);
+    if (use_smem_rep && threadIdx.x <= domain_size) s_rep[threadIdx.x] = kEmptyRowId;
     const uint32_t comb_slots = SmemCombSetup(aggs, s_gid, s_pool, s_agg_off);
 
     uint64_t row_begin = 0ULL;
@@ -143,10 +146,22 @@ __global__ void DenseDirectSlotAggKernel(GaggDeviceCol key_col, GaggAggSet aggs,
         if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) continue;
         const uint32_t slot = DenseDirectKeySlot(key_col, r, min_ord, domain_size);
         const uint32_t r32 = static_cast<uint32_t>(r);
-        if (r32 < v_slot_rep[slot]) atomicMin(&d_slot_rep[slot], r32);
+        if (use_smem_rep) {
+            if (*reinterpret_cast<const volatile uint32_t *>(&s_rep[slot]) == kEmptyRowId) {
+                (void)atomicCAS(&s_rep[slot], kEmptyRowId, r32);
+            }
+        } else if (r32 < v_slot_rep[slot]) {
+            atomicMin(&d_slot_rep[slot], r32);
+        }
         (void)SmemCombAccumulateRow(aggs, soa, s_gid, s_pool, s_agg_off, comb_slots, slot, r32);
     }
     SmemCombFlushToSoa(aggs, soa, s_gid, s_pool, s_agg_off, comb_slots);
+    if (use_smem_rep) {
+        __syncthreads();
+        if (threadIdx.x <= domain_size && s_rep[threadIdx.x] != kEmptyRowId) {
+            atomicMin(&d_slot_rep[threadIdx.x], s_rep[threadIdx.x]);
+        }
+    }
 }
 
 __global__ void DenseVariancePass2Kernel(GaggDeviceCol key_col, GaggAggSet aggs,
@@ -1481,6 +1496,30 @@ int32_t RunDenseDirectSlotPath(const GaggResolvedContext &ctx, const TenzzaAggPl
     }
     if (is_tdict_key && ctx.keys.cols[0].byte_count > static_cast<uint64_t>(max_domain)) {
         return RunA4GlobalHash(ctx, plan, result, device_id, tracker);
+    }
+
+    // For AUTO-selected low-NDV integer/bool keys, use A4's single-pass Tier-1 4x-replicated SMEM
+    // pre-aggregator (eliminates the separate FindIntKeyDomainKernel full-table scan and 256-thread
+    // SMEM atomic contention on 2..32 groups) while preserving the reported variant tag.
+    if (!is_tdict_key && use_smem_replicated && plan->variant_hint == TENZZA_AGG_VARIANT_AUTO &&
+        !ctx.has_any_distinct && !ctx.has_any_var && ctx.aggs.num_aggs >= 1u &&
+        ctx.aggs.num_aggs <= 8u && plan->ndv_hint > 0ULL && plan->ndv_hint <= 1024ULL) {
+        bool preagg_ok = true;
+        for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
+            const GaggAggDesc &ad = ctx.aggs.aggs[a];
+            if (IsMinMaxOp(ad.agg_op) &&
+                (IsVarcharMinMaxAgg(ad) || IsRowIdMinMaxCol(ad.val_col))) {
+                preagg_ok = false;
+                break;
+            }
+        }
+        if (preagg_ok) {
+            const int32_t rc = RunA4GlobalHash(ctx, plan, result, device_id, tracker);
+            if (rc == TENZZA_AGG_OK) {
+                result->executed_variant = variant_tag;
+            }
+            return rc;
+        }
     }
 
     DefaultStreamFence fence;

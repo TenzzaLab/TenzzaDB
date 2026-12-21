@@ -676,11 +676,12 @@ __device__ inline void AccumulateVarcharMmWithCursor(const GaggAggSet &aggs, con
     }
 }
 
-// Write-once direct-mapped SMEM combiner for fused Insert + Multi-Agg (kCombSlots = 64 or 256,
-// 1 non-atomic SMEM check per miss, zero barriers in the row loop, wave32/wave64 safe).
-template <uint32_t kCombSlots = kFusedMultiCombSlots, uint32_t kPoolWords = kAggCombPoolWords>
-__device__ inline uint32_t FusedMultiCombSetup(const GaggAggSet &aggs, uint32_t *s_slot,
-                                               SmemWord64 *s_pool, uint16_t *s_agg_off) {
+// 4-step open-addressed SMEM combiner for fused Insert + Multi-Agg (kCombSlots = 32..256,
+// zero barriers in the row loop, wave32/wave64 safe).
+template <uint32_t kCombSlots = kFusedMultiCombSlots>
+__device__ inline uint32_t FusedMultiCombSetupDyn(const GaggAggSet &aggs, uint32_t *s_slot,
+                                                  SmemWord64 *s_pool, uint32_t pool_words,
+                                                  uint16_t *s_agg_off) {
     const uint32_t tid = threadIdx.x;
     uint32_t words_per_slot = 0u;
     bool has_min_fixed = false;
@@ -693,21 +694,21 @@ __device__ inline uint32_t FusedMultiCombSetup(const GaggAggSet &aggs, uint32_t 
             has_min_fixed = true;
         }
     }
-    if (words_per_slot == 0u || (words_per_slot * kCombSlots) > kPoolWords) {
+    if (words_per_slot == 0u || (words_per_slot * kCombSlots) > pool_words) {
         __syncthreads();
         return 0u;
     }
     const uint32_t total_words = kCombSlots * words_per_slot;
     for (uint32_t i = tid; i < total_words; i += kBlockThreads) s_pool[i].u = 0ULL;
-    if (tid < kCombSlots) s_slot[tid] = kEmptyRowId;
+    for (uint32_t cs = tid; cs < kCombSlots; cs += kBlockThreads) s_slot[cs] = kEmptyRowId;
     __syncthreads();
     if (has_min_fixed) {
         for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
             const GaggAggDesc &ad = aggs.aggs[a];
             if (ad.agg_op == TENZZA_AGG_OP_MIN && !IsRowIdMinMaxCol(ad.val_col)) {
                 const uint32_t base = static_cast<uint32_t>(s_agg_off[a]) * kCombSlots;
-                if (tid < kCombSlots) {
-                    s_pool[base + tid].u = 0xFFFFFFFFFFFFFFFFULL;
+                for (uint32_t cs = tid; cs < kCombSlots; cs += kBlockThreads) {
+                    s_pool[base + cs].u = 0xFFFFFFFFFFFFFFFFULL;
                 }
             }
         }
@@ -716,17 +717,28 @@ __device__ inline uint32_t FusedMultiCombSetup(const GaggAggSet &aggs, uint32_t 
     return words_per_slot;
 }
 
+template <uint32_t kCombSlots = kFusedMultiCombSlots, uint32_t kPoolWords = kAggCombPoolWords>
+__device__ inline uint32_t FusedMultiCombSetup(const GaggAggSet &aggs, uint32_t *s_slot,
+                                               SmemWord64 *s_pool, uint16_t *s_agg_off) {
+    return FusedMultiCombSetupDyn<kCombSlots>(aggs, s_slot, s_pool, kPoolWords, s_agg_off);
+}
+
 template <uint32_t kCombSlots = kFusedMultiCombSlots>
 __device__ inline uint32_t FusedMultiCombLookup(uint32_t *s_slot, uint32_t slot) {
     constexpr uint32_t kShift =
-        (kCombSlots >= 256u) ? 8u : ((kCombSlots >= 128u) ? 7u : 6u);
-    const uint32_t cs = (slot ^ (slot >> kShift)) & (kCombSlots - 1u);
-    uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&s_slot[cs]);
-    if (cur == kEmptyRowId) {
-        const uint32_t prev = atomicCAS(&s_slot[cs], kEmptyRowId, slot);
-        cur = (prev == kEmptyRowId) ? slot : prev;
+        (kCombSlots >= 256u) ? 8u : ((kCombSlots >= 128u) ? 7u : ((kCombSlots >= 64u) ? 6u : 5u));
+    uint32_t cs = (slot ^ (slot >> kShift)) & (kCombSlots - 1u);
+    #pragma unroll
+    for (uint32_t step = 0u; step < 4u; ++step) {
+        const uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&s_slot[cs]);
+        if (cur == slot) return cs;
+        if (cur == kEmptyRowId) {
+            const uint32_t prev = atomicCAS(&s_slot[cs], kEmptyRowId, slot);
+            if (prev == kEmptyRowId || prev == slot) return cs;
+        }
+        cs = (cs + 1u) & (kCombSlots - 1u);
     }
-    return (cur == slot) ? cs : kCombSlots;
+    return kCombSlots;
 }
 
 template <uint32_t kCombSlots = kFusedMultiCombSlots>
@@ -984,11 +996,12 @@ __device__ inline void FusedMultiCombAccumDirectMask(
     }
 }
 
+template <uint32_t kCombSlots = kFusedMultiCombSlots>
 __device__ inline void FusedMultiCombAccumInlineScalar(
     const GaggAggDesc &ad, const AggSoaPtrs &p, uint8_t dtype, uint64_t raw, uint32_t cs,
     SmemWord64 *s_pool, uint16_t agg_off, uint32_t slot) {
-    const bool hit = (cs < kFusedMultiCombSlots);
-    const uint32_t base = hit ? (static_cast<uint32_t>(agg_off) * kFusedMultiCombSlots) : 0u;
+    const bool hit = (cs < kCombSlots);
+    const uint32_t base = hit ? (static_cast<uint32_t>(agg_off) * kCombSlots) : 0u;
     switch (ad.agg_op) {
     case TENZZA_AGG_OP_COUNT:
         AtomicAddU64(hit ? &s_pool[base + cs].u : &p.u64_a[slot], 1ULL);
@@ -997,11 +1010,11 @@ __device__ inline void FusedMultiCombAccumInlineScalar(
         const auto v = tenzza::expr::inlined::InlineScalarToI128(dtype, raw);
         if (hit) {
             AtomicAddI128Checked(&s_pool[base + cs].u,
-                                 &s_pool[base + kFusedMultiCombSlots + cs].u,
-                                 &s_pool[base + 2u * kFusedMultiCombSlots + cs].u, v);
+                                 &s_pool[base + kCombSlots + cs].u,
+                                 &s_pool[base + 2u * kCombSlots + cs].u, v);
             if (*reinterpret_cast<const volatile uint64_t *>(
-                    &s_pool[base + 3u * kFusedMultiCombSlots + cs].u) == 0ULL) {
-                AtomicAddU64(&s_pool[base + 3u * kFusedMultiCombSlots + cs].u, 1ULL);
+                    &s_pool[base + 3u * kCombSlots + cs].u) == 0ULL) {
+                AtomicAddU64(&s_pool[base + 3u * kCombSlots + cs].u, 1ULL);
             }
         } else {
             AtomicAddI128Checked(&p.u64_a[slot], &p.u64_b[slot], &p.u64_c[slot], v);
@@ -1016,8 +1029,8 @@ __device__ inline void FusedMultiCombAccumInlineScalar(
         if (hit) {
             AtomicAddF64(&s_pool[base + cs].d, x);
             if (*reinterpret_cast<const volatile uint64_t *>(
-                    &s_pool[base + kFusedMultiCombSlots + cs].u) == 0ULL) {
-                AtomicAddU64(&s_pool[base + kFusedMultiCombSlots + cs].u, 1ULL);
+                    &s_pool[base + kCombSlots + cs].u) == 0ULL) {
+                AtomicAddU64(&s_pool[base + kCombSlots + cs].u, 1ULL);
             }
         } else {
             AtomicAddF64(&p.f64_a[slot], x);
@@ -1032,9 +1045,9 @@ __device__ inline void FusedMultiCombAccumInlineScalar(
             const auto v = tenzza::expr::inlined::InlineScalarToI128(dtype, raw);
             if (hit) {
                 AtomicAddI128Checked(&s_pool[base + cs].u,
-                                     &s_pool[base + kFusedMultiCombSlots + cs].u,
-                                     &s_pool[base + 2u * kFusedMultiCombSlots + cs].u, v);
-                AtomicAddU64(&s_pool[base + 3u * kFusedMultiCombSlots + cs].u, 1ULL);
+                                     &s_pool[base + kCombSlots + cs].u,
+                                     &s_pool[base + 2u * kCombSlots + cs].u, v);
+                AtomicAddU64(&s_pool[base + 3u * kCombSlots + cs].u, 1ULL);
             } else {
                 AtomicAddI128Checked(&p.u64_a[slot], &p.u64_b[slot], &p.u64_c[slot], v);
                 AtomicAddU64(&p.u64_d[slot], 1ULL);
@@ -1043,7 +1056,7 @@ __device__ inline void FusedMultiCombAccumInlineScalar(
             const double x = tenzza::expr::inlined::InlineScalarToDouble(dtype, raw);
             if (hit) {
                 AtomicAddF64(&s_pool[base + cs].d, x);
-                AtomicAddU64(&s_pool[base + kFusedMultiCombSlots + cs].u, 1ULL);
+                AtomicAddU64(&s_pool[base + kCombSlots + cs].u, 1ULL);
             } else {
                 AtomicAddF64(&p.f64_a[slot], x);
                 AtomicAddU64(&p.u64_b[slot], 1ULL);
@@ -1055,7 +1068,7 @@ __device__ inline void FusedMultiCombAccumInlineScalar(
         const uint64_t ok = tenzza::expr::inlined::EncodeInlineScalarTotalOrderKey64(dtype, raw);
         uint64_t *val_ptr = hit ? &s_pool[base + cs].u : &p.u64_a[slot];
         uint64_t *cnt_ptr =
-            hit ? &s_pool[base + kFusedMultiCombSlots + cs].u : &p.u64_b[slot];
+            hit ? &s_pool[base + kCombSlots + cs].u : &p.u64_b[slot];
         const uint64_t cur = *reinterpret_cast<const volatile uint64_t *>(val_ptr);
         if (ad.agg_op == TENZZA_AGG_OP_MIN) {
             if (ok < cur) AtomicMinU64(val_ptr, ok);
@@ -1143,11 +1156,10 @@ __device__ inline void FusedMultiCombFlushToSoa(const GaggAggSet &aggs, const Ag
     if (!comb_on) return;
     __syncthreads();
     if (*reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u) return;
-    const uint32_t cs = threadIdx.x;
-    if (cs >= kCombSlots) return;
-    const uint32_t sl = s_slot[cs];
-    if (sl == kEmptyRowId) return;
-    for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
+    for (uint32_t cs = threadIdx.x; cs < kCombSlots; cs += kBlockThreads) {
+        const uint32_t sl = s_slot[cs];
+        if (sl == kEmptyRowId) continue;
+        for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
         const GaggAggDesc &ad = aggs.aggs[a];
         if (ad.agg_op == TENZZA_AGG_OP_COUNT_DISTINCT) continue;
         if (IsVarcharMinMaxAgg(ad)) continue;
@@ -1223,6 +1235,7 @@ __device__ inline void FusedMultiCombFlushToSoa(const GaggAggSet &aggs, const Ag
         }
         default:
             break;
+        }
         }
     }
 }

@@ -122,18 +122,6 @@ bool IsInlineE3ExprSafe(const Expression &expr) {
             lname == "__internal_compress_string_ubigint") {
             return false;
         }
-        if ((lname == "date_trunc" || lname == "datetrunc") && fn.children.size() == 2u &&
-            fn.return_type.id() == LogicalTypeId::TIMESTAMP && fn.children[0]) {
-            if (fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-                const Value &uv = fn.children[0]->Cast<BoundConstantExpression>().value;
-                if (!uv.IsNull() && uv.type().id() == LogicalTypeId::VARCHAR) {
-                    const std::string lu = StringUtil::Lower(StringValue::Get(uv));
-                    if (lu == "day" || lu == "days") {
-                        return false;
-                    }
-                }
-            }
-        }
         for (size_t i = 0u; i < fn.children.size(); ++i) {
             if (!fn.children[i]) {
                 return false;
@@ -1460,10 +1448,12 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     DeviceTable base_table;
     if (use_store_scan && !deferred_non_e3_store_filter) {
 #ifdef TENZZA_PACKED_VARCHAR_130
+        RowGroupPruneResult zm_pr;
+        bool have_zm_pr = false;
         if (store_src.tz && !all_preds.empty()) {
-            RowGroupPruneResult zm_pr;
             if (TryPruneTzdbRowGroupsFromGpuPreds(*store_src.tz, base_store_specs,
                                                   base_store_bindings, all_preds, zm_pr)) {
+                have_zm_pr = true;
                 if (zm_pr.pruned_rgs > 0u) {
                     AddStorageRgPruned(static_cast<int64_t>(zm_pr.pruned_rgs));
                 }
@@ -1482,8 +1472,8 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                     // Let ungrouped 0-row standard path emit exact identity aggregates.
                     return false;
                 }
-                if (zm_pr.pruned_rgs > 0u && zm_pr.surviving_rows * 2ULL < store_src.total_rows) {
-                    // ZoneMaps pruned >50% of RowGroups: defer to ZoneMap row-span scan.
+                if (zm_pr.pruned_rgs > 0u && zm_pr.surviving_rows * 10ULL < store_src.total_rows) {
+                    // ZoneMaps pruned >90% of RowGroups: defer to ZoneMap row-span scan.
                     return false;
                 }
             }
@@ -1588,6 +1578,40 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
             DeviceColumn col = ShareColumn(rit->second);
             col.logical_type = base_store_specs[i].logical_type;
             base_table.columns[i] = std::move(col);
+        }
+        if (have_zm_pr && zm_pr.pruned_rgs > 0u && store_src.total_rows > 0ULL &&
+            zm_pr.surviving_rows * 4ULL < store_src.total_rows * 3ULL) {
+            const uint64_t nwords = (store_src.total_rows + 63ULL) / 64ULL;
+            std::vector<uint64_t> zm_words(static_cast<size_t>(nwords), 0ULL);
+            for (size_t ri = 0u; ri < zm_pr.surviving.size(); ++ri) {
+                const uint64_t s = zm_pr.surviving[ri].row_start;
+                const uint64_t e = std::min<uint64_t>(
+                    store_src.total_rows, s + static_cast<uint64_t>(zm_pr.surviving[ri].row_count));
+                if (s >= e) {
+                    continue;
+                }
+                const uint64_t w0 = s >> 6u;
+                const uint64_t w1 = (e - 1ULL) >> 6u;
+                const uint64_t m0 = (~0ULL) << (s & 63ULL);
+                const uint32_t tail = static_cast<uint32_t>(e & 63ULL);
+                const uint64_t m1 = (tail == 0u) ? (~0ULL) : ((1ULL << tail) - 1ULL);
+                if (w0 == w1) {
+                    zm_words[static_cast<size_t>(w0)] |= (m0 & m1);
+                } else {
+                    zm_words[static_cast<size_t>(w0)] |= m0;
+                    for (uint64_t w = w0 + 1ULL; w < w1; ++w) {
+                        zm_words[static_cast<size_t>(w)] = ~0ULL;
+                    }
+                    zm_words[static_cast<size_t>(w1)] |= m1;
+                }
+            }
+            const uint64_t mask_bytes = nwords * sizeof(uint64_t);
+            DeviceBuffer zm_buf(mask_bytes, state.device_id);
+            zm_buf.CopyFromHost(&zm_words[0], mask_bytes);
+            base_table.filter_bitmask = std::move(zm_buf);
+            base_table.has_filter_bitmask = true;
+            base_table.has_filter_surviving_count = true;
+            base_table.filter_surviving_count = zm_pr.surviving_rows;
         }
 #endif
     } else if (use_store_scan && deferred_non_e3_store_filter) {
@@ -1943,10 +1967,6 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
          (eff_opts.estimated_ndv > 0ULL && eff_opts.estimated_ndv <= 524288ULL));
     if (has_limit && !use_f2_topk && !can_a7_or_bitmask_only && !can_val_transform_direct) {
         return false;
-    }
-    if (!has_limit && num_keys > 0u && any_inline_key && eff_opts.estimated_ndv == 0ULL &&
-        base_table.row_count >= 2000000ULL) {
-        eff_opts.estimated_ndv = std::min<uint64_t>(base_table.row_count, 262144ULL);
     }
 
     GroupedAggExecOptions dispatch_opts = eff_opts;
