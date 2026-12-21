@@ -596,6 +596,344 @@ __global__ void FusedBFinalizeFromSlotsKernel(
 }
 
 // ---------------------------------------------------------------------------
+// Single-CTA 0.05ms 4096-Row Strided Key NDV Sampler (FLAT & FIXED_COMP_REF)
+// ---------------------------------------------------------------------------
+
+struct FusedSampleKeyArg {
+    FusedColStorageKind storage_kind;
+    uint8_t dtype;
+    uint8_t has_nulls;
+    uint8_t fixed_width;
+    FusedFlatColArg flat;
+    FusedCompColArg comp;
+};
+
+struct FusedSamplePlan {
+    uint32_t num_keys;
+    uint32_t _pad;
+    FusedSampleKeyArg keys[kFusedMaxGroupedKeys];
+};
+
+__device__ __forceinline__ uint64_t SampleSplitMix64(uint64_t x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31u);
+}
+
+__device__ __forceinline__ uint64_t SampleReadFlatVal(const FusedSampleKeyArg &ka, uint64_t row) {
+    if (ka.fixed_width != 0u && ka.dtype != TENZZA_DTYPE_F32 && ka.dtype != TENZZA_DTYPE_F64) {
+        int64_t sv = 0LL;
+        if (ka.fixed_width == 1u) sv = static_cast<int64_t>(static_cast<const int8_t *>(ka.flat.data)[row]);
+        else if (ka.fixed_width == 2u) sv = static_cast<int64_t>(static_cast<const int16_t *>(ka.flat.data)[row]);
+        else if (ka.fixed_width == 4u) sv = static_cast<int64_t>(static_cast<const int32_t *>(ka.flat.data)[row]);
+        else sv = static_cast<const int64_t *>(ka.flat.data)[row];
+        return (ka.dtype == TENZZA_DTYPE_BOOL) ? ((sv != 0LL) ? 1ULL : 0ULL) : static_cast<uint64_t>(sv);
+    }
+    switch (ka.dtype) {
+    case TENZZA_DTYPE_I8:   return static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int8_t *>(ka.flat.data)[row]));
+    case TENZZA_DTYPE_I16:  return static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int16_t *>(ka.flat.data)[row]));
+    case TENZZA_DTYPE_I32:  return static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int32_t *>(ka.flat.data)[row]));
+    case TENZZA_DTYPE_I64:  return static_cast<uint64_t>(static_cast<const int64_t *>(ka.flat.data)[row]);
+    case TENZZA_DTYPE_U8:   return static_cast<uint64_t>(static_cast<const uint8_t *>(ka.flat.data)[row]);
+    case TENZZA_DTYPE_U16:  return static_cast<uint64_t>(static_cast<const uint16_t *>(ka.flat.data)[row]);
+    case TENZZA_DTYPE_U32:  return static_cast<uint64_t>(static_cast<const uint32_t *>(ka.flat.data)[row]);
+    case TENZZA_DTYPE_U64:  return static_cast<const uint64_t *>(ka.flat.data)[row];
+    case TENZZA_DTYPE_F32:  return static_cast<uint64_t>(tenzza::runtime::prim::FloatToCanonicalOrderKey(static_cast<const float *>(ka.flat.data)[row]));
+    case TENZZA_DTYPE_F64:  return tenzza::runtime::prim::DoubleToCanonicalOrderKey(static_cast<const double *>(ka.flat.data)[row]);
+    case TENZZA_DTYPE_BOOL: return (static_cast<const uint8_t *>(ka.flat.data)[row] != 0u) ? 1ULL : 0ULL;
+    default: return 0ULL;
+    }
+}
+
+__device__ __forceinline__ bool SampleReadKeyDev(const FusedSampleKeyArg &ka, uint64_t row,
+                                                 uint64_t &val_out, bool &ok_out) {
+    if (ka.storage_kind == FusedColStorageKind::CompressedFixed) {
+        const auto *segs = reinterpret_cast<const StoreSegDesc *>(ka.comp.d_segs);
+        if (ka.comp.num_segs == 0u || segs == nullptr) return false;
+        const StoreSegDesc seg = segs[tenzza::expr::CompFindSegForRow(segs, ka.comp.num_segs, row)];
+        if (seg.encoding == TENZZA_FIXED_SEG_CONST_ALL_NULL || seg.valid_kind == TENZZA_VALID_ALL_NULL) {
+            ok_out = false;
+            val_out = 0ULL;
+            return true;
+        }
+        const uint32_t lr = static_cast<uint32_t>(row - seg.row_start);
+        if (!tenzza::expr::CompSegRowValid(seg, ka.comp.d_valid, lr)) {
+            ok_out = false;
+            val_out = 0ULL;
+            return true;
+        }
+        ok_out = true;
+        const uint8_t w = seg.src_width;
+        const uint8_t sgn = seg.is_signed;
+        uint64_t raw = 0ULL;
+        if (seg.encoding == TENZZA_FIXED_SEG_CONST_VAL) {
+            raw = static_cast<uint64_t>(seg.const_val);
+        } else if (seg.encoding == TENZZA_FIXED_SEG_UNCOMPRESSED) {
+            raw = tenzza::expr::CompExtendRaw(
+                tenzza::expr::CompReadRawU(ka.comp.d_payload + seg.payload_off + static_cast<uint64_t>(lr) * w, w),
+                w, sgn);
+        } else if (seg.encoding == TENZZA_FIXED_SEG_RLE) {
+            if (!ka.comp.d_rle_prefix || seg.entry_count == 0u) return false;
+            const uint32_t rk = tenzza::expr::CompFindRleRun(
+                ka.comp.d_rle_prefix + seg.rle_prefix_off, seg.entry_count, lr);
+            const uint8_t *vals = ka.comp.d_payload + seg.payload_off + 8u;
+            raw = tenzza::expr::CompExtendRaw(
+                tenzza::expr::CompReadRawU(vals + static_cast<uint64_t>(rk) * w, w), w, sgn);
+        } else if (seg.encoding == TENZZA_FIXED_SEG_BITPACKING) {
+            const uint8_t *sb = ka.comp.d_payload + seg.payload_off;
+            const uint32_t g = lr / tenzza::expr::kCompBpGroupSize;
+            const uint32_t gi = lr - g * tenzza::expr::kCompBpGroupSize;
+            const uint32_t e = tenzza::expr::CompReadU32(sb + (seg.aux_off - (g + 1u) * 4u));
+            const uint8_t mode = static_cast<uint8_t>(e >> 24u);
+            const uint32_t off = e & 0x00FFFFFFu;
+            const uint8_t *gp = sb + off;
+            if (mode == 2u) {
+                raw = tenzza::expr::CompExtendRaw(tenzza::expr::CompReadRawU(gp, w), w, sgn);
+            } else if (mode == 3u) {
+                raw = tenzza::expr::CompExtendRaw(
+                    tenzza::expr::CompReadRawU(gp + w, w) * static_cast<uint64_t>(gi) +
+                        tenzza::expr::CompReadRawU(gp, w),
+                    w, sgn);
+            } else if (mode == 5u) {
+                uint32_t bw = static_cast<uint32_t>(tenzza::expr::CompReadRawU(gp + w, w));
+                if (bw > static_cast<uint32_t>(w) * 8u) bw = static_cast<uint32_t>(w) * 8u;
+                raw = tenzza::expr::CompExtendRaw(
+                    tenzza::expr::CompExtractBpU64(sb + off + 2u * w, gi, bw) +
+                        tenzza::expr::CompReadRawU(gp, w),
+                    w, sgn);
+            } else if (mode == 4u) {
+                const uint64_t f = tenzza::expr::CompReadRawU(gp, w);
+                const uint64_t d = tenzza::expr::CompReadRawU(gp + 2u * w, w);
+                uint32_t bw = static_cast<uint32_t>(tenzza::expr::CompReadRawU(gp + w, w));
+                if (bw > static_cast<uint32_t>(w) * 8u) bw = static_cast<uint32_t>(w) * 8u;
+                const uint8_t *pk = sb + off + 3u * w;
+                uint64_t acc = d;
+                for (uint32_t k = 0u; k <= gi; ++k) {
+                    acc += f + tenzza::expr::CompExtractBpU64(pk, k, bw);
+                }
+                raw = tenzza::expr::CompExtendRaw(acc, w, sgn);
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        val_out = (ka.dtype == TENZZA_DTYPE_BOOL) ? ((raw != 0ULL) ? 1ULL : 0ULL) : raw;
+        return true;
+    }
+
+    ok_out = true;
+    if (ka.has_nulls != 0u && ka.flat.valid != nullptr) {
+        if (ka.storage_kind == FusedColStorageKind::FlatByteValid) {
+            ok_out = (static_cast<const uint8_t *>(ka.flat.valid)[row] != 0u);
+        } else {
+            const uint64_t wv = static_cast<const uint64_t *>(ka.flat.valid)[row >> 6u];
+            ok_out = (((wv >> (row & 63u)) & 1ULL) != 0ULL);
+        }
+    }
+    val_out = ok_out ? SampleReadFlatVal(ka, row) : 0ULL;
+    return true;
+}
+
+__global__ void FusedSampleKeysNdvKernel(const FusedSamplePlan *__restrict__ d_plan,
+                                         const uint64_t *__restrict__ d_global_filter,
+                                         uint64_t num_rows, uint32_t *__restrict__ d_out) {
+    // 8192-slot 32-bit SMEM table (32 KiB): bits[31:2]=30-bit non-zero tag, bits[1:0]=sat count (1..3).
+    __shared__ uint32_t s_ht[8192u];
+    __shared__ uint32_t s_red[4u][kFusedBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    for (uint32_t i = tid; i < 8192u; i += kFusedBlockThreads) s_ht[i] = 0u;
+    __syncthreads();
+
+    const uint32_t nkeys = d_plan->num_keys;
+    const FusedSampleKeyArg k0_arg = d_plan->keys[0];
+    const FusedSampleKeyArg k1_arg = (nkeys > 1u) ? d_plan->keys[1] : FusedSampleKeyArg{};
+    const uint64_t target = (num_rows < 4096ULL) ? num_rows : 4096ULL;
+    const uint64_t step = (target > 1ULL && num_rows > target) ? ((num_rows - 1ULL) / (target - 1ULL)) : 1ULL;
+
+    uint32_t local_valid = 0u;
+    uint32_t local_ovf = 0u;
+    uint32_t local_fb = 0u;
+
+    for (uint64_t i = tid; i < target; i += kFusedBlockThreads) {
+        uint64_t row = i * step;
+        if (row >= num_rows) row = num_rows - 1ULL;
+        if (d_global_filter != nullptr) {
+            const uint64_t w = d_global_filter[row >> 6u];
+            if (((w >> (row & 63u)) & 1ULL) == 0ULL) {
+                if (w == 0ULL) continue;
+                const uint64_t alt = (row & ~63ULL) + static_cast<uint64_t>(__ffsll(static_cast<long long>(w)) - 1);
+                if (alt >= num_rows) continue;
+                row = alt;
+            }
+        }
+        uint64_t v0 = 0ULL, v1 = 0ULL;
+        bool ok0 = true, ok1 = true;
+        if (!SampleReadKeyDev(k0_arg, row, v0, ok0)) { local_fb = 1u; break; }
+        if (nkeys > 1u && !SampleReadKeyDev(k1_arg, row, v1, ok1)) { local_fb = 1u; break; }
+
+        ++local_valid;
+        uint64_t h = 0x243F6A8885A308D3ULL ^ (ok0 ? 0ULL : 1ULL) ^ (ok1 ? 0ULL : 2ULL);
+        h = SampleSplitMix64(h ^ (ok0 ? v0 : 0ULL));
+        if (nkeys > 1u) h = SampleSplitMix64(h ^ (ok1 ? v1 : 0x9E3779B97F4A7C15ULL));
+
+        const uint32_t tag = (static_cast<uint32_t>(h >> 34u) | 1u) << 2u;
+        uint32_t sl = static_cast<uint32_t>(h) & 8191u;
+        bool placed = false;
+        for (uint32_t st = 0u; st < 64u; ++st) {
+            uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&s_ht[sl]);
+            if (cur == 0u) {
+                const uint32_t prev = atomicCAS(&s_ht[sl], 0u, tag | 1u);
+                if (prev == 0u) { placed = true; break; }
+                cur = prev;
+            }
+            if ((cur & ~3u) == tag) {
+                while ((cur & 3u) < 3u) {
+                    const uint32_t prev = atomicCAS(&s_ht[sl], cur, tag | ((cur & 3u) + 1u));
+                    if (prev == cur) break;
+                    cur = prev;
+                }
+                placed = true;
+                break;
+            }
+            sl = (sl + 1u) & 8191u;
+        }
+        if (!placed) local_ovf = 1u;
+    }
+    __syncthreads();
+
+    uint32_t dist = 0u, f1 = 0u, f2 = 0u;
+    for (uint32_t i = tid; i < 8192u; i += kFusedBlockThreads) {
+        const uint32_t c = s_ht[i] & 3u;
+        if (c != 0u) {
+            ++dist;
+            if (c == 1u) ++f1;
+            else if (c == 2u) ++f2;
+        }
+    }
+    s_red[0][tid] = local_valid;
+    s_red[1][tid] = dist;
+    s_red[2][tid] = f1;
+    s_red[3][tid] = f2;
+    if (local_ovf != 0u) atomicOr(&d_out[4], 1u);
+    if (local_fb != 0u) atomicOr(&d_out[5], 1u);
+    __syncthreads();
+    for (uint32_t s = kFusedBlockThreads >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_red[0][tid] += s_red[0][tid + s];
+            s_red[1][tid] += s_red[1][tid + s];
+            s_red[2][tid] += s_red[2][tid + s];
+            s_red[3][tid] += s_red[3][tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        d_out[0] = s_red[0][0];
+        d_out[1] = s_red[1][0];
+        d_out[2] = s_red[2][0];
+        d_out[3] = s_red[3][0];
+    }
+}
+
+struct SampleNdvOutcome {
+    bool ok = false;
+    bool high_card = false;
+    uint64_t est_ndv = 0ULL;
+};
+
+SampleNdvOutcome SamplePlainKeysNdv(const FusedAggStructuralIR &ir, const FusedKernelCols &h_kcols,
+                                    const uint64_t *d_global_filter, uint64_t rows,
+                                    hipStream_t caller_stream, int32_t device_id) {
+    SampleNdvOutcome out{};
+    FusedSamplePlan h_plan{};
+    h_plan.num_keys = ir.num_keys;
+    for (uint32_t k = 0u; k < ir.num_keys; ++k) {
+        const uint8_t ucol = ir.keys[k].unified_col_idx;
+        if (ucol >= ir.cols.size()) return out;
+        const FusedColDesc &cd = ir.cols[ucol];
+        auto &ka = h_plan.keys[k];
+        ka.storage_kind = cd.storage_kind;
+        ka.dtype = cd.dtype;
+        ka.has_nulls = cd.has_nulls;
+        ka.fixed_width = cd.fixed_width;
+        if (cd.storage_kind == FusedColStorageKind::CompressedFixed) {
+            ka.comp = h_kcols.comp[cd.comp_slot];
+        } else {
+            ka.flat = h_kcols.flat[ucol];
+        }
+    }
+
+    const size_t stage_bytes = AlignUp(sizeof(FusedSamplePlan)) + kAlign;
+    auto lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+        tenzza::runtime::arena_pool::ExecLane::FAST, stage_bytes, device_id);
+    if (!lease || !lease.Ensure(stage_bytes, 4096u, device_id)) return out;
+    hipStream_t stream = lease.stream();
+    StreamFenceGuard fence;
+    if (!fence.Wait(stream, caller_stream, device_id)) return out;
+
+    BumpAlloc ba(lease.d_base(), lease.d_cap());
+    auto *d_plan = ba.Alloc<FusedSamplePlan>(1u);
+    auto *d_out = ba.Alloc<uint32_t>(6u);
+    if (!d_plan || !d_out) return out;
+
+    uint8_t *h_stage = lease.h_meta();
+    const size_t off_out = AlignUp(sizeof(FusedSamplePlan));
+    std::memcpy(h_stage, &h_plan, sizeof(FusedSamplePlan));
+    if (HipFail(hipMemcpyAsync(d_plan, h_stage, sizeof(FusedSamplePlan), hipMemcpyHostToDevice, stream)) ||
+        HipFail(hipMemsetAsync(d_out, 0, 6u * sizeof(uint32_t), stream))) {
+        return out;
+    }
+    FusedSampleKeysNdvKernel<<<1u, kFusedBlockThreads, 0, stream>>>(d_plan, d_global_filter, rows, d_out);
+    uint32_t h_res[6]{};
+    if (HipFail(hipGetLastError()) ||
+        HipFail(hipMemcpyAsync(h_stage + off_out, d_out, sizeof(h_res), hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return out;
+    }
+    std::memcpy(h_res, h_stage + off_out, sizeof(h_res));
+    const uint32_t s_valid = h_res[0], s_dist = h_res[1], s_f1 = h_res[2], s_f2 = h_res[3];
+    const uint32_t s_ovf = h_res[4], s_fb = h_res[5];
+    if (s_fb != 0u) return out;
+    out.ok = true;
+    if (s_ovf != 0u) {
+        out.high_card = true;
+        return out;
+    }
+    if (s_valid == 0u || s_dist == 0u) {
+        out.est_ndv = 64ULL;
+        return out;
+    }
+    uint64_t chao1 = static_cast<uint64_t>(s_dist);
+    if (s_f1 > 0u) {
+        chao1 += (static_cast<uint64_t>(s_f1) * static_cast<uint64_t>(s_f1)) /
+                 (2ULL * std::max<uint64_t>(1ULL, static_cast<uint64_t>(s_f2)));
+    }
+    // High-card guard: >50% unique in 4096 rows -> true NDV is millions unless strong doubleton
+    // evidence proves Chao1 <= 49152 (unlocking uniform medium-card keys up to ~45K groups).
+    if (s_valid >= 64u && static_cast<uint64_t>(s_dist) * 2ULL > static_cast<uint64_t>(s_valid)) {
+        const uint32_t min_f2 = std::max<uint32_t>(8u, s_valid / 48u);
+        const bool uniform_med_ok = (s_f2 >= min_f2) && (chao1 <= 49152ULL);
+        if (!uniform_med_ok) {
+            out.high_card = true;
+            return out;
+        }
+    }
+    uint64_t est = (s_f1 * 4u <= s_dist)
+                       ? chao1
+                       : std::max<uint64_t>(chao1, static_cast<uint64_t>(s_dist) * 4ULL);
+    if (est < 1ULL) est = 1ULL;
+    if (est > 65536ULL) est = 65536ULL;
+    out.est_ndv = est;
+    return out;
+}
+
+struct FusedFilterStatusDev {
+    uint64_t popcount;
+    uint32_t flags[2]; // [0]=ovf, [1]=fb
+};
+
+// ---------------------------------------------------------------------------
 // Host Unified Column Resolver & CSE Deduplicator (ZERO EnsureFixedCompFlat!)
 // ---------------------------------------------------------------------------
 
@@ -655,10 +993,16 @@ struct ResolvedColBuilder {
                         fc.h_segs.size() != fc.num_segs) {
                         return false;
                     }
+                    uint8_t enc_mask = 0u;
+                    bool any_seg_null = false;
                     uint64_t rle_rows = 0ULL, rle_runs = 0ULL;
                     for (uint32_t s = 0u; s < fc.num_segs; ++s) {
                         const auto &hs = fc.h_segs[s];
                         const uint8_t enc = static_cast<uint8_t>(hs.encoding);
+                        if (enc == TENZZA_FIXED_SEG_CONST_ALL_NULL ||
+                            hs.valid_kind != TENZZA_VALID_ALL_VALID) {
+                            any_seg_null = true;
+                        }
                         const bool sw_ok =
                             (enc == TENZZA_FIXED_SEG_CONST_ALL_NULL) ||
                             (want_dtype == TENZZA_DTYPE_BOOL
@@ -669,19 +1013,25 @@ struct ResolvedColBuilder {
                         if (!sw_ok) return false;
                         if (enc == TENZZA_FIXED_SEG_RLE) {
                             if (!fc.d_rle_prefix) return false;
+                            enc_mask |= kFusedCompEncRle;
                             rle_rows += hs.row_count;
                             rle_runs += hs.entry_count;
-                        } else if (enc != TENZZA_FIXED_SEG_CONST_VAL &&
-                                   enc != TENZZA_FIXED_SEG_CONST_ALL_NULL &&
-                                   enc != TENZZA_FIXED_SEG_UNCOMPRESSED &&
-                                   enc != TENZZA_FIXED_SEG_BITPACKING) {
+                        } else if (enc == TENZZA_FIXED_SEG_CONST_VAL ||
+                                   enc == TENZZA_FIXED_SEG_CONST_ALL_NULL) {
+                            enc_mask |= kFusedCompEncConst;
+                        } else if (enc == TENZZA_FIXED_SEG_UNCOMPRESSED) {
+                            enc_mask |= kFusedCompEncUncomp;
+                        } else if (enc == TENZZA_FIXED_SEG_BITPACKING) {
+                            enc_mask |= kFusedCompEncBp;
+                        } else {
                             return false;
                         }
                     }
                     if (rle_runs > 0ULL && rle_runs * 8ULL > rle_rows) return false;
                     cd.storage_kind = FusedColStorageKind::CompressedFixed;
-                    cd.has_nulls = fc.has_null ? 1u : 0u;
+                    cd.has_nulls = (fc.has_null || any_seg_null) ? 1u : 0u;
                     cd.has_delta_for = fc.has_delta_for ? 1u : 0u;
+                    cd.comp_enc_mask = enc_mask;
                     comp_arg.d_segs = fc.d_segs;
                     comp_arg.d_payload = fc.d_payload;
                     comp_arg.d_valid = fc.d_valid_bits;
@@ -913,7 +1263,6 @@ TenzzaAggStatus TryRunE5FusedAgg(
     } else {
         if (plan->num_aggs > kFusedMaxGroupedAggs || !plan->keys) return TENZZA_AGG_OK;
         if (plan->variant_hint != TENZZA_AGG_VARIANT_AUTO) return TENZZA_AGG_OK;
-        if (plan->ndv_hint > 65536ULL) return TENZZA_AGG_OK;
         if (result_inout->d_rep_row_ids_out != nullptr && result_inout->out_key_cols == nullptr) {
             return TENZZA_AGG_OK;
         }
@@ -1126,30 +1475,55 @@ TenzzaAggStatus TryRunE5FusedAgg(
         }
     }
 
-    // Route Mode A0 vs Mode B1/B2/B3 and finalize literal-free structural signature.
+    // Switch device cleanly with RAII restore (before optional GPU NDV sampling & compilation).
+    int prev_dev = -1;
+    (void)hipGetDevice(&prev_dev);
+    if (HipFail(hipSetDevice(device_id))) return TENZZA_AGG_OK;
+    DeviceRestoreGuard restore_dev{prev_dev, prev_dev >= 0 && prev_dev != device_id};
+
+    hipStream_t caller_stream =
+        fused_expr_or_null ? static_cast<hipStream_t>(fused_expr_or_null->stream_or_null) : nullptr;
+    uint32_t *d_ext_ovf =
+        fused_expr_or_null ? fused_expr_or_null->d_overflow_flag_or_null : nullptr;
+
+    // Route Mode A0 vs Mode B1/B2/B3 (with 0.05ms GPU NDV sampler when ndv_hint is inflated/unknown)
+    // and finalize literal-free structural signature.
     uint64_t est_ndv = 0ULL;
     if (plan->num_keys == 0u) {
         ir.mode = FusedAggMode::UngroupedA0;
     } else {
-        if (plan->ndv_hint > 0ULL) {
-            est_ndv = std::min<uint64_t>(plan->ndv_hint, std::max<uint64_t>(1ULL, rows));
-        } else if (plan->num_keys == 1u) {
-            est_ndv = key_static_ndv[0];
+        uint64_t static_ndv = 0ULL;
+        if (plan->num_keys == 1u) {
+            static_ndv = key_static_ndv[0];
         } else if (key_static_ndv[0] > 0ULL && key_static_ndv[1] > 0ULL) {
             const uint64_t prod = key_static_ndv[0] * key_static_ndv[1];
-            if (prod <= 65536ULL) est_ndv = prod;
+            if (prod <= 65536ULL) static_ndv = prod;
+        }
+        bool all_plain_keys = true;
+        for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+            if (ir.keys[k].is_expr != 0u) all_plain_keys = false;
+        }
+        if (static_ndv > 0ULL && static_ndv <= 65536ULL) {
+            est_ndv = (plan->ndv_hint > 0ULL) ? std::min<uint64_t>(static_ndv, plan->ndv_hint) : static_ndv;
+            est_ndv = std::min<uint64_t>(est_ndv, std::max<uint64_t>(1ULL, rows));
+        } else if (plan->ndv_hint > 0ULL && plan->ndv_hint <= 65536ULL) {
+            est_ndv = std::min<uint64_t>(plan->ndv_hint, std::max<uint64_t>(1ULL, rows));
+        } else if (all_plain_keys && rows > 0ULL) {
+            const SampleNdvOutcome samp = SamplePlainKeysNdv(
+                ir, h_kcols, plan->d_global_filter_bitmask_or_null, rows, caller_stream, device_id);
+            if (!samp.ok || samp.high_card) return TENZZA_AGG_OK;
+            est_ndv = std::min<uint64_t>(samp.est_ndv, std::max<uint64_t>(1ULL, rows));
+        } else if (!all_plain_keys) {
+            if (plan->ndv_hint > 524288ULL) return TENZZA_AGG_OK;
+            est_ndv = (plan->ndv_hint > 65536ULL) ? 65536ULL : 0ULL;
+        } else {
+            est_ndv = 1ULL;
         }
         if (est_ndv > 65536ULL) return TENZZA_AGG_OK;
         if (!PlanFusedGroupedLayout(ir, est_ndv)) return TENZZA_AGG_OK;
     }
     ir.num_const_slots = static_cast<uint16_t>(literals.words.size());
     FinalizeFusedAggIRSignature(ir);
-
-    // Switch device cleanly with RAII restore.
-    int prev_dev = -1;
-    (void)hipGetDevice(&prev_dev);
-    if (HipFail(hipSetDevice(device_id))) return TENZZA_AGG_OK;
-    DeviceRestoreGuard restore_dev{prev_dev, prev_dev >= 0 && prev_dev != device_id};
 
     std::string arch;
 #ifdef TENZZA_GPU_BACKEND_ROCM
@@ -1162,10 +1536,6 @@ TenzzaAggStatus TryRunE5FusedAgg(
     auto module = AcquireFusedAggModuleSync(ir, device_id, arch);
     if (!module) return TENZZA_AGG_OK;
 
-    hipStream_t caller_stream =
-        fused_expr_or_null ? static_cast<hipStream_t>(fused_expr_or_null->stream_or_null) : nullptr;
-    uint32_t *d_ext_ovf =
-        fused_expr_or_null ? fused_expr_or_null->d_overflow_flag_or_null : nullptr;
     const uint32_t *d_abort_flag =
         const_cast<const uint32_t *>(tenzza::runtime::GetActiveThreadCancelFlag());
 
@@ -1341,7 +1711,7 @@ TenzzaAggStatus TryRunE5FusedAgg(
     if (ir.mode == FusedAggMode::GroupedB2SmemBlock) {
         ht_cap = (est_ndv > 0ULL) ? std::max<uint64_t>(32768ULL, NextPow2(est_ndv * 4ULL)) : 65536ULL;
     } else if (ir.mode == FusedAggMode::GroupedB3Coalesced) {
-        ht_cap = std::max<uint64_t>(65536ULL, NextPow2(est_ndv * 2ULL));
+        ht_cap = std::max<uint64_t>(65536ULL, NextPow2(est_ndv * 4ULL));
     }
     if (ht_cap > kMaxGlobalHtCap) ht_cap = kMaxGlobalHtCap;
 
@@ -1461,9 +1831,15 @@ TenzzaAggStatus TryRunE5FusedAgg(
         return TENZZA_AGG_OK;
     }
 
-    // Clean zero-risk fallback if out_groups exceeds caller capacity.
+    // Immediately report exact out_num_groups so RunGroupedAggWithRetry resizes without fallback scan.
     if (static_cast<uint64_t>(out_groups) > result_inout->capacity_groups) {
-        return TENZZA_AGG_OK;
+        result_inout->out_num_groups = static_cast<uint64_t>(out_groups);
+        result_inout->executed_variant = TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
+        result_inout->spill_triggered = 0u;
+        result_inout->partitions_processed = 0u;
+        result_inout->peak_scratch_bytes = peak_bytes;
+        *out_handled = true;
+        return TENZZA_AGG_ERR_BUFFER_TOO_SMALL;
     }
 
     FusedDeviceBuf d_occ_buf;
@@ -1540,6 +1916,146 @@ TenzzaAggStatus TryRunE5FusedAgg(
     }
     *out_handled = true;
     return TENZZA_AGG_OK;
+}
+
+TenzzaExprStatus TryRunE5BitmaskFilter(
+    const TenzzaExprProgramDesc *prog,
+    const TenzzaColumnView *cols,
+    uint32_t num_cols,
+    uint64_t row_count,
+    const uint64_t *in_filter_bits_or_null,
+    uint64_t *dst_bits,
+    int32_t device_id,
+    uint64_t *out_popcount_or_null,
+    bool *out_handled) {
+    if (!out_handled) return TENZZA_EXPR_ERR_INVALID_ARG;
+    *out_handled = false;
+
+    if (IsFusedAggJitDisabledByEnv() || !RtcAvailable()) return TENZZA_EXPR_OK;
+    if (!prog || !dst_bits) return TENZZA_EXPR_OK;
+    if (num_cols > 0u && !cols) return TENZZA_EXPR_OK;
+    if (prog->collation_is_non_binary != 0u || prog->output_dtype != TENZZA_DTYPE_BOOL) {
+        return TENZZA_EXPR_OK;
+    }
+    if (row_count < FusedAggMinRowsThreshold() || row_count >= static_cast<uint64_t>(kEmptyRow)) {
+        return TENZZA_EXPR_OK;
+    }
+
+    int dev_count = 0;
+    if (HipFail(hipGetDeviceCount(&dev_count)) || device_id < 0 || device_id >= dev_count) {
+        return TENZZA_EXPR_OK;
+    }
+    if (tenzza::runtime::IsActiveThreadCancelled()) {
+        *out_handled = true;
+        return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+    }
+    if (row_count == 0ULL) {
+        if (out_popcount_or_null != nullptr) *out_popcount_or_null = 0ULL;
+        *out_handled = true;
+        return TENZZA_EXPR_OK;
+    }
+
+    FusedAggStructuralIR ir{};
+    ir.mode = FusedAggMode::BitmaskFilterF0;
+    ir.has_global_filter_bits = (in_filter_bits_or_null != nullptr) ? 1u : 0u;
+    ir.has_filter_prog = 1u;
+
+    FusedKernelCols h_kcols{};
+    FusedAggLiteralPack literals{};
+    std::vector<FusedColBounds> col_bounds;
+    std::vector<std::shared_ptr<void>> pins;
+    ResolvedColBuilder resolver{row_count, device_id, ir, h_kcols, col_bounds, pins};
+    StageColResolveCtx rctx{&resolver, cols, num_cols, true, false};
+    if (!LowerExprToFusedIR(*prog, num_cols, true, &StageColResolveThunk, &rctx,
+                            literals, ir.filter_expr)) {
+        return TENZZA_EXPR_OK;
+    }
+    ir.num_const_slots = static_cast<uint16_t>(literals.words.size());
+    FinalizeFusedAggIRSignature(ir);
+
+    int prev_dev = -1;
+    (void)hipGetDevice(&prev_dev);
+    if (HipFail(hipSetDevice(device_id))) return TENZZA_EXPR_OK;
+    DeviceRestoreGuard restore_dev{prev_dev, prev_dev >= 0 && prev_dev != device_id};
+
+    std::string arch;
+#ifdef TENZZA_GPU_BACKEND_ROCM
+    hipDeviceProp_t prop{};
+    if (HipFail(hipGetDeviceProperties(&prop, device_id))) return TENZZA_EXPR_OK;
+    arch = prop.gcnArchName;
+#endif
+
+    auto module = AcquireFusedAggModuleSync(ir, device_id, arch);
+    if (!module) return TENZZA_EXPR_OK;
+
+    const size_t const_bytes = std::max<size_t>(1u, literals.words.size()) * sizeof(uint64_t);
+    const size_t stage_bytes = AlignUp(sizeof(FusedKernelCols)) + AlignUp(const_bytes) + kAlign;
+    const size_t host_meta_bytes = std::max<size_t>(4096u, stage_bytes + kAlign);
+    auto lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+        tenzza::runtime::arena_pool::ExecLane::FAST, stage_bytes, device_id);
+    if (!lease || !lease.Ensure(stage_bytes, host_meta_bytes, device_id)) {
+        return TENZZA_EXPR_OK;
+    }
+    hipStream_t stream = lease.stream();
+    StreamFenceGuard fence;
+    if (!fence.Wait(stream, nullptr, device_id)) return TENZZA_EXPR_OK;
+
+    BumpAlloc ba(lease.d_base(), lease.d_cap());
+    auto *d_kcols = ba.Alloc<FusedKernelCols>(1u);
+    auto *d_consts = ba.Alloc<uint64_t>(std::max<size_t>(1u, literals.words.size()));
+    auto *d_status = ba.Alloc<FusedFilterStatusDev>(1u);
+    if (!d_kcols || !d_consts || !d_status) return TENZZA_EXPR_OK;
+
+    uint8_t *h_stage = lease.h_meta();
+    const size_t off_consts = AlignUp(sizeof(FusedKernelCols));
+    const size_t off_status = off_consts + AlignUp(const_bytes);
+    std::memcpy(h_stage, &h_kcols, sizeof(FusedKernelCols));
+    if (!literals.words.empty()) {
+        std::memcpy(h_stage + off_consts, literals.words.data(), literals.words.size() * sizeof(uint64_t));
+    } else {
+        std::memset(h_stage + off_consts, 0, sizeof(uint64_t));
+    }
+    if (HipFail(hipMemcpyAsync(d_kcols, h_stage, sizeof(FusedKernelCols), hipMemcpyHostToDevice, stream)) ||
+        HipFail(hipMemcpyAsync(d_consts, h_stage + off_consts, const_bytes, hipMemcpyHostToDevice, stream)) ||
+        HipFail(hipMemsetAsync(d_status, 0, sizeof(FusedFilterStatusDev), stream))) {
+        return TENZZA_EXPR_OK;
+    }
+
+    const uint32_t grid = std::min<uint32_t>(1024u, GridFor(row_count));
+    const uint64_t *d_in_filt = in_filter_bits_or_null;
+    uint64_t num_rows_arg = row_count;
+    uint64_t *d_dst_arg = dst_bits;
+    uint64_t *d_pop_ptr = &d_status->popcount;
+    uint32_t *d_flags_ptr = d_status->flags;
+    const uint32_t *d_abort_flag =
+        const_cast<const uint32_t *>(tenzza::runtime::GetActiveThreadCancelFlag());
+    void *kargs[] = {&d_kcols, &d_consts, &d_in_filt, &num_rows_arg,
+                     &d_dst_arg, &d_pop_ptr, &d_flags_ptr, &d_abort_flag};
+    if (!module->Launch(grid, kFusedBlockThreads, stream, kargs)) {
+        (void)hipStreamSynchronize(stream);
+        return TENZZA_EXPR_OK;
+    }
+
+    FusedFilterStatusDev h_status{};
+    if (HipFail(hipGetLastError()) ||
+        HipFail(hipMemcpyAsync(h_stage + off_status, d_status, sizeof(FusedFilterStatusDev),
+                               hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TENZZA_EXPR_OK;
+    }
+    std::memcpy(&h_status, h_stage + off_status, sizeof(FusedFilterStatusDev));
+    if (h_status.flags[1] != 0u) return TENZZA_EXPR_OK; // Compressed fallback requested
+    if (tenzza::runtime::IsActiveThreadCancelled()) {
+        *out_handled = true;
+        return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+    }
+    if (h_status.flags[0] != 0u) {
+        *out_handled = true;
+        return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
+    }
+    if (out_popcount_or_null != nullptr) *out_popcount_or_null = h_status.popcount;
+    *out_handled = true;
+    return TENZZA_EXPR_OK;
 }
 
 } // namespace tenzza::jit

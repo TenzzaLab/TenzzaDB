@@ -33,6 +33,21 @@ TenzzaAggStatus TryRunE5FusedAgg(
 // Clears the process-lifetime E5 fused-agg JIT module cache (diagnostics/tests).
 void ClearFusedAggJitCache();
 
+// Attempts E5 JIT direct-to-bitmask filter evaluation over FLAT and/or FIXED_COMP_REF cols.
+// Writes 64-bit packed predicate bitmask into dst_bits (1 bit per row, tail bits 0).
+// Optional in_filter_bits_or_null (if non-null, ANDs predicate with it and skips all-zero words).
+// Sets *out_handled=true on completion (or error), *out_handled=false to fall through cleanly.
+TenzzaExprStatus TryRunE5BitmaskFilter(
+    const TenzzaExprProgramDesc *prog,
+    const TenzzaColumnView *cols,
+    uint32_t num_cols,
+    uint64_t row_count,
+    const uint64_t *in_filter_bits_or_null,
+    uint64_t *dst_bits,
+    int32_t device_id,
+    uint64_t *out_popcount_or_null,
+    bool *out_handled);
+
 // ---------------------------------------------------------------------------
 // Internal Host/Device ABI & Structural IR (shared by fused_agg_jit.cpp & fused_agg_api.hip)
 // ---------------------------------------------------------------------------
@@ -50,8 +65,15 @@ enum class FusedAggMode : uint8_t {
     UngroupedA0 = 0,
     GroupedB1SmemRep = 1,
     GroupedB2SmemBlock = 2,
-    GroupedB3Coalesced = 3
+    GroupedB3Coalesced = 3,
+    BitmaskFilterF0 = 4
 };
+
+inline constexpr uint8_t kFusedCompEncConst  = 1u << 0u;
+inline constexpr uint8_t kFusedCompEncRle    = 1u << 1u;
+inline constexpr uint8_t kFusedCompEncBp     = 1u << 2u;
+inline constexpr uint8_t kFusedCompEncUncomp = 1u << 3u;
+inline constexpr uint8_t kFusedCompEncAll    = 0x0Fu;
 
 enum class FusedColStorageKind : uint8_t {
     FlatBitmask = 0,
@@ -109,6 +131,7 @@ struct FusedColDesc {
     uint8_t fixed_width = 0u;    // 0 = native dtype width, else narrowed signed width (1/2/4/8)
     uint8_t has_delta_for = 0u;  // 1 iff compressed col contains DELTA_FOR segments
     uint8_t comp_slot = 0xFFu;   // 0..kFusedMaxCompCols-1 if CompressedFixed
+    uint8_t comp_enc_mask = 0u;  // bitmask of kFusedCompEnc* (0 = all encodings)
     uint8_t is_filter_col = 0u;  // 1 iff referenced by filter_expr
     uint8_t is_payload_col = 0u; // 1 iff referenced by key or aggregate
 };
