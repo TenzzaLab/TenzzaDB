@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-// Mode F0: Whole-Stage E5 JIT Direct-to-Bitmask Filter Kernel Emitter.
-// Supports FLAT and FIXED_COMP_REF columns, 1024-row tiles (when num_dfor==0),
-// RLE/CONST constant-tile fast-path, portable CUDA/ROCm wave-ballot packing,
-// and fused per-CTA popcount accumulation.
+// Mode F0: Whole-Stage E5 JIT Direct-to-Bitmask Filter Kernel Emitter & Shared Expr/Load Codegen.
+// Supports FLAT, FIXED_COMP_REF (SMEM cache <=12 cols + direct L1/global slow path for c >= 12),
+// DictCodeU32, INT128/DECIMAL(38,s), SIP Bloom pushdown, 1024-row tiles, RLE/CONST fast-path,
+// portable CUDA/ROCm wave-ballot packing, and fused per-CTA popcount accumulation.
 
 #include "fused_filter_jit.hpp"
+#include "fused_agg_nkey.hpp"
 
 #include "expr/expr_cast_spec.hpp"
 #include "expr/expr_row_errors.hpp"
@@ -18,11 +19,11 @@ using std::string;
 using std::to_string;
 
 namespace {
-constexpr const char *kScalarCTypes[11] = {
+constexpr const char *kScalarCTypes[13] = {
     "signed char", "short", "int", "Int", "Byte", "unsigned short",
-    "unsigned int", "Word", "float", "double", "Byte"
+    "unsigned int", "Word", "float", "double", "Byte", nullptr, "Wide"
 };
-bool IsFixedScalarDType(uint8_t dt) { return dt <= TENZZA_DTYPE_BOOL; }
+bool IsScalarEmitDType(uint8_t dt) { return dt <= TENZZA_DTYPE_BOOL || dt == TENZZA_DTYPE_I128; }
 } // namespace
 
 bool EmitExprCode(const FusedExprIR &expr, const string &prefix, const string &indent,
@@ -32,7 +33,9 @@ bool EmitExprCode(const FusedExprIR &expr, const string &prefix, const string &i
     for (size_t idx = 0u; idx < expr.instructions.size(); ++idx) {
         const auto &ins = expr.instructions[idx];
         const uint8_t op = ins.opcode, dt = ins.result_type;
-        if (!IsFixedScalarDType(dt) || ins.dst_reg >= kFusedMaxExprRegs) return false;
+        if (!IsScalarEmitDType(dt) || ins.dst_reg >= kFusedMaxExprRegs) return false;
+        const bool is_wide = (dt == TENZZA_DTYPE_I128);
+        if (is_wide) flags.wide = true;
         const string type = kScalarCTypes[dt], code = to_string(op);
         const bool is_flt = (dt == TENZZA_DTYPE_F32 || dt == TENZZA_DTYPE_F64);
         const uint8_t use = expr::RegisterOperands(op, ins.src1_reg, ins.aux_u8);
@@ -65,8 +68,16 @@ bool EmitExprCode(const FusedExprIR &expr, const string &prefix, const string &i
         }
         case TENZZA_EOP_CONSTANT:
             if ((ins.flags & 1u) != 0u) rhs = null_v;
-            else if (is_flt) { flags.float_bits = true; rhs = mk_good((dt == TENZZA_DTYPE_F32 ? "asFloat(" : "asDouble(") + cslot + ")"); }
-            else rhs = mk_good(dt == TENZZA_DTYPE_BOOL ? (cslot + "!=0ULL") : cslot);
+            else if (is_wide) {
+                flags.wide = true;
+                rhs = "good(Wide((Bits(d_consts[" + to_string(uint32_t(ins.const_slot) + 1u) +
+                      "])<<64u)|Bits(" + cslot + ")))";
+            } else if (is_flt) {
+                flags.float_bits = true;
+                rhs = mk_good((dt == TENZZA_DTYPE_F32 ? "asFloat(" : "asDouble(") + cslot + ")");
+            } else {
+                rhs = mk_good(dt == TENZZA_DTYPE_BOOL ? (cslot + "!=0ULL") : cslot);
+            }
             break;
         case TENZZA_EOP_REFERENCE: rhs = first; break;
         case TENZZA_EOP_CASE_WHEN:
@@ -120,22 +131,47 @@ bool EmitExprCode(const FusedExprIR &expr, const string &prefix, const string &i
                 else if (op == TENZZA_EOP_MOD || op == TENZZA_EOP_INT_DIV)
                     rhs = right + "==0 ? " + null_v + " : " + mk_good(string(dt == TENZZA_DTYPE_F32 ? "fmodf(" : "fmod(") + left + "," + right + ")");
                 else rhs = mk_good(left + (op == TENZZA_EOP_ADD ? "+" : op == TENZZA_EOP_SUBTRACT ? "-" : "*") + right);
-            } else { flags.int_arith = true; flags.limits = true; rhs = "arithmetic<" + type + "," + code + ">(" + left + "," + right + ")"; }
+            } else if (is_wide) {
+                flags.decimal = true; flags.wide = true; flags.limits = true;
+                if (op == TENZZA_EOP_ADD || op == TENZZA_EOP_SUBTRACT || op == TENZZA_EOP_MULTIPLY) {
+                    rhs = "fixed<Wide>(" + code + "," + left + "," + right + ",0,0)";
+                } else {
+                    rhs = "int128DivMod(" + left + "," + right + "," +
+                          string(op == TENZZA_EOP_MOD ? "true" : "false") + ")";
+                }
+            } else {
+                flags.int_arith = true; flags.limits = true;
+                rhs = "arithmetic<" + type + "," + code + ">(" + left + "," + right + ")";
+            }
             break;
         case TENZZA_EOP_DECIMAL_ADD: case TENZZA_EOP_DECIMAL_SUBTRACT:
-        case TENZZA_EOP_DECIMAL_MULTIPLY: case TENZZA_EOP_DECIMAL_DIV: {
-            flags.decimal = true; flags.limits = true; const bool is_div = (op == TENZZA_EOP_DECIMAL_DIV);
-            const int act = is_div ? 6 : (3 + int(op - TENZZA_EOP_DECIMAL_ADD));
-            const int w = expr::ResolveDecimalWidth(ins.aux_u8, is_div ? 0LL : ins.meta_i64, dt == TENZZA_DTYPE_I32 ? 9 : 18);
+        case TENZZA_EOP_DECIMAL_MULTIPLY: case TENZZA_EOP_DECIMAL_DIV:
+        case TENZZA_EOP_DECIMAL128_ADD: case TENZZA_EOP_DECIMAL128_SUB:
+        case TENZZA_EOP_DECIMAL128_MUL: case TENZZA_EOP_DECIMAL128_DIV: {
+            flags.decimal = true; flags.wide = true; flags.limits = true;
+            const bool is_div = (op == TENZZA_EOP_DECIMAL_DIV || op == TENZZA_EOP_DECIMAL128_DIV);
+            const bool is_d128_op = (op >= TENZZA_EOP_DECIMAL128_ADD && op <= TENZZA_EOP_DECIMAL128_MUL) ||
+                                    (op == TENZZA_EOP_DECIMAL128_DIV);
+            const int act = is_div ? 6
+                                   : (3 + int(op - (is_d128_op ? TENZZA_EOP_DECIMAL128_ADD
+                                                               : TENZZA_EOP_DECIMAL_ADD)));
+            const int w = is_wide
+                              ? (ins.aux_u8 ? int(ins.aux_u8) : 38)
+                              : expr::ResolveDecimalWidth(ins.aux_u8, is_div ? 0LL : ins.meta_i64,
+                                                          dt == TENZZA_DTYPE_I32 ? 9 : 18);
+            if (w > 38) return false;
             const int64_t sh = is_div ? std::clamp<int64_t>(ins.meta_i64, -39LL, 39LL) : 0LL;
-            rhs = "fixed<" + type + ">(" + to_string(act) + ",Wide(" + left + "),Wide(" + right + ")," + to_string(w) + "," + to_string(sh) + ")";
+            rhs = "fixed<" + type + ">(" + to_string(act) + ",Wide(" + left + "),Wide(" + right +
+                  ")," + to_string(w) + "," + to_string(sh) + ")";
             break;
         }
         case TENZZA_EOP_DECIMAL_ROUND:
         case TENZZA_EOP_DECIMAL_TRUNC: {
-            flags.decimal = true; flags.limits = true;
-            int w = ins.aux_u8 ? int(ins.aux_u8) : (dt == TENZZA_DTYPE_I16 ? 4 : dt == TENZZA_DTYPE_I32 ? 9 : 18);
-            if (w > 18) w = 18;
+            flags.decimal = true; flags.wide = true; flags.limits = true;
+            int w = ins.aux_u8 ? int(ins.aux_u8)
+                               : (is_wide ? 38 : (dt == TENZZA_DTYPE_I16 ? 4 : dt == TENZZA_DTYPE_I32 ? 9 : 18));
+            const int max_w = is_wide ? 38 : 18;
+            if (w > max_w) w = max_w;
             rhs = "quantize<" + type + ">(Wide(" + left + ")," + opt_arg(64) + "," + to_string(w) + "," +
                   to_string(uint32_t(ins.meta_u64)) + "u," + to_string(uint32_t(ins.meta_u64 >> 32u)) + "u," +
                   (op == TENZZA_EOP_DECIMAL_ROUND ? "true" : "false") + ")";
@@ -144,17 +180,39 @@ bool EmitExprCode(const FusedExprIR &expr, const string &prefix, const string &i
         case TENZZA_EOP_CAST:
         case TENZZA_EOP_TRY_CAST:
             if ((ins.flags & expr::cast::kLogicalCast) != 0u) {
+                if (is_wide || sdts[0] == TENZZA_DTYPE_I128) return false;
                 flags.casts = true; flags.logical_casts = true; flags.limits = true;
                 rhs = "convertLogical<" + type + ">(" + left + "," + to_string(ins.meta_u64) + "ULL," +
                       to_string(sdts[0]) + "," + to_string(dt) + "," + (op == TENZZA_EOP_TRY_CAST ? "true" : "false") + ")";
-            } else if (dt == TENZZA_DTYPE_BOOL) rhs = mk_good(left + "!=0");
-            else { flags.casts = true; flags.limits = true; rhs = "convert<" + type + ">(" + left + (op == TENZZA_EOP_CAST ? ",true)" : ",false)"); }
+            } else if (dt == TENZZA_DTYPE_BOOL) {
+                rhs = mk_good(left + "!=0");
+            } else if (is_wide) {
+                if (expr::IsFloatDType(static_cast<uint8_t>(sdts[0]))) return false;
+                flags.wide = true;
+                rhs = mk_good(left);
+            } else if (sdts[0] == TENZZA_DTYPE_I128) {
+                flags.wide = true;
+                if (is_flt) {
+                    rhs = mk_good("wideToDouble(" + left + ")");
+                } else {
+                    flags.limits = true;
+                    rhs = "(" + left + "<lower<" + type + ">() || " + left + ">Wide(upper<" + type + ">())) ? " +
+                          (op == TENZZA_EOP_CAST ? fail_v : null_v) + " : " + mk_good(left);
+                }
+            } else {
+                flags.casts = true; flags.limits = true;
+                rhs = "convert<" + type + ">(" + left + (op == TENZZA_EOP_CAST ? ",true)" : ",false)");
+            }
             break;
         case TENZZA_EOP_NEG:
         case TENZZA_EOP_ABS:
             if (is_flt) rhs = mk_good(op == TENZZA_EOP_NEG ? ("-" + left) : (string(dt == TENZZA_DTYPE_F32 ? "fabsf(" : "fabs(") + left + ")"));
             else if (expr::IsUnsignedIntDType(dt)) { if (op == TENZZA_EOP_NEG) return false; rhs = first; }
-            else {
+            else if (is_wide) {
+                flags.wide = true;
+                rhs = left + "==Wide(Bits(1)<<127) ? " + fail_v + " : " +
+                      mk_good(op == TENZZA_EOP_NEG ? ("-" + left) : ("(" + left + "<0 ? -" + left + ":" + left + ")"));
+            } else {
                 flags.limits = true;
                 rhs = left + "==lower<" + type + ">() ? " + fail_v + " : " +
                       mk_good(op == TENZZA_EOP_NEG ? ("-" + left) : ("(" + left + "<0 ? -" + left + ":" + left + ")"));
@@ -220,8 +278,13 @@ void EmitColumnLoad(const FusedColDesc &cd, uint32_t cid, const string &indent, 
                     bool force_const_tile) {
     const string id = to_string(cid), type = kScalarCTypes[cd.dtype];
     if (cd.storage_kind == FusedColStorageKind::CompressedFixed) {
-        if (force_const_tile) {
-            const string cs = to_string(cd.comp_slot);
+        const string cs = to_string(cd.comp_slot);
+        if (cd.comp_slot >= kFusedSmemCompCap) {
+            // Excess compressed column (c >= 12): direct L1/global read without SMEM CompCache!
+            body += indent + "const CompLoadRes c" + id + "_lr = loadCompScalarSlow(&d_cols->d_comp[" + cs + "]," + cs + "u,r,nullptr);\n" +
+                    indent + "if (c" + id + "_lr.fb) { local_fb = true; local_aborted = true; }\n" +
+                    indent + "const bool c" + id + "_ok = (c" + id + "_lr.ok != 0u); (void)c" + id + "_ok; const Word c" + id + "_raw = c" + id + "_lr.val;\n";
+        } else if (force_const_tile) {
             const uint8_t em = (cd.comp_enc_mask == 0u) ? kFusedCompEncAll : cd.comp_enc_mask;
             const bool has_rle = (em & kFusedCompEncRle) != 0u;
             body += indent + "const FixedCompSegDesc& c" + id + "_sg = s_comp.segs[" + cs + "];\n" +
@@ -230,18 +293,17 @@ void EmitColumnLoad(const FusedColDesc &cd, uint32_t cid, const string &indent, 
                     (has_rle ? ("(c" + id + "_sg.encoding == 0) ? Word(c" + id + "_sg.const_val) : s_comp.rle_single[" + cs + "]")
                              : ("Word(c" + id + "_sg.const_val)")) + ";\n";
         } else {
-            const string cs = to_string(cd.comp_slot);
             const uint8_t em = (cd.comp_enc_mask == 0u) ? kFusedCompEncAll : cd.comp_enc_mask;
             string lcall;
             if (em == kFusedCompEncBp && cd.has_delta_for == 0u) {
-                lcall = "loadCompScalarSlow(&d_cols->comp[" + cs + "]," + cs + "u,r,&s_comp)";
+                lcall = "loadCompScalarSlow(&d_cols->d_comp[" + cs + "]," + cs + "u,r,&s_comp)";
             } else if ((em & ~(kFusedCompEncConst | kFusedCompEncRle)) == 0u && (em & kFusedCompEncRle) != 0u) {
-                lcall = "loadCompRleFast(d_cols->comp[" + cs + "]," + cs + "u,r,s_comp)";
+                lcall = "loadCompRleFast(d_cols->d_comp[" + cs + "]," + cs + "u,r,s_comp)";
             } else {
-                lcall = "loadCompScalar(d_cols->comp[" + cs + "]," + cs + "u,r,s_comp)";
+                lcall = "loadCompScalar(d_cols->d_comp[" + cs + "]," + cs + "u,r,s_comp)";
             }
             body += indent + "const CompLoadRes c" + id + "_lr = " + lcall + ";\n" +
-                    indent + "if (c" + id + "_lr.fb) { local_fb = true; local_aborted = true; break; }\n" +
+                    indent + "if (c" + id + "_lr.fb) { local_fb = true; local_aborted = true; }\n" +
                     indent + "const bool c" + id + "_ok = (c" + id + "_lr.ok != 0u); (void)c" + id + "_ok; const Word c" + id + "_raw = c" + id + "_lr.val;\n";
         }
         if (cd.dtype == TENZZA_DTYPE_BOOL) body += indent + "const Byte c" + id + "_v = (c" + id + "_raw != 0ULL) ? 1u : 0u;\n";
@@ -250,20 +312,36 @@ void EmitColumnLoad(const FusedColDesc &cd, uint32_t cid, const string &indent, 
         else body += indent + "const " + type + " c" + id + "_v = static_cast<" + type + ">(c" + id + "_raw);\n";
         return;
     }
+    if (cd.storage_kind == FusedColStorageKind::DictCodeU32) {
+        body += indent + "const uint32_t c" + id + "_raw = static_cast<const uint32_t*>(d_cols->d_flat[" + id + "].data)[r];\n";
+        if (cd.has_nulls != 0u) {
+            body += indent + "const bool c" + id + "_ok = (c" + id + "_raw != 0xFFFFFFFFu) && bitValid(static_cast<const Word*>(d_cols->d_flat[" + id + "].valid),r); (void)c" + id + "_ok;\n";
+        } else {
+            body += indent + "const bool c" + id + "_ok = true; (void)c" + id + "_ok;\n";
+        }
+        body += indent + "const uint32_t c" + id + "_v = c" + id + "_ok ? c" + id + "_raw : 0u;\n";
+        return;
+    }
     if (cd.has_nulls != 0u) {
         body += indent + "const bool c" + id + "_ok = " +
                 (cd.storage_kind == FusedColStorageKind::FlatByteValid
-                     ? ("byteValid(static_cast<const Byte*>(d_cols->flat[" + id + "].valid),r)")
-                     : ("bitValid(static_cast<const Word*>(d_cols->flat[" + id + "].valid),r)")) +
+                     ? ("byteValid(static_cast<const Byte*>(d_cols->d_flat[" + id + "].valid),r)")
+                     : ("bitValid(static_cast<const Word*>(d_cols->d_flat[" + id + "].valid),r)")) +
                 "; (void)c" + id + "_ok;\n";
     } else {
         body += indent + "const bool c" + id + "_ok = true; (void)c" + id + "_ok;\n";
     }
+    if (cd.dtype == TENZZA_DTYPE_I128) {
+        body += indent + "const Wide c" + id + "_v = " +
+                (cd.has_nulls ? ("c" + id + "_ok ? loadWideRaw(d_cols->d_flat[" + id + "].data,r) : Wide(0)")
+                              : ("loadWideRaw(d_cols->d_flat[" + id + "].data,r)")) + ";\n";
+        return;
+    }
     string lexpr = (cd.fixed_width != 0u && cd.dtype != TENZZA_DTYPE_F32 && cd.dtype != TENZZA_DTYPE_F64)
-                       ? ("static_cast<" + type + ">(readNarrowSigned(d_cols->flat[" + id + "].data," + to_string(cd.fixed_width) + ",r))")
+                       ? ("static_cast<" + type + ">(readNarrowSigned(d_cols->d_flat[" + id + "].data," + to_string(cd.fixed_width) + ",r))")
                        : (cd.dtype == TENZZA_DTYPE_BOOL
-                              ? ("static_cast<Byte>(static_cast<const Byte*>(d_cols->flat[" + id + "].data)[r] != 0u)")
-                              : ("static_cast<const " + type + "*>(d_cols->flat[" + id + "].data)[r]"));
+                              ? ("static_cast<Byte>(static_cast<const Byte*>(d_cols->d_flat[" + id + "].data)[r] != 0u)")
+                              : ("static_cast<const " + type + "*>(d_cols->d_flat[" + id + "].data)[r]"));
     if (cd.fixed_width != 0u && cd.dtype == TENZZA_DTYPE_BOOL) lexpr = "static_cast<Byte>((" + lexpr + ") != 0)";
     body += indent + "const " + type + " c" + id + "_v = " +
             (cd.has_nulls ? ("c" + id + "_ok ? (" + lexpr + ") : static_cast<" + type + ">(0)") : lexpr) + ";\n";
@@ -277,7 +355,8 @@ bool EmitModeF0FilterKernel(const FusedAggStructuralIR &ir, const string &entry,
     const uint32_t sub_tiles = use_1024 ? 4u : 1u;
     const string tile_rows = use_1024 ? "1024ULL" : "256ULL";
     const string abort_mask = use_1024 ? "15u" : "63u";
-    bool can_const_tile = (ir.num_cols == ir.num_comp_cols);
+    bool can_const_tile = (ir.num_cols == ir.num_comp_cols && ir.num_comp_cols <= kFusedSmemCompCap &&
+                           ir.has_sip_bloom == 0u);
     if (can_const_tile && ir.num_cols > 0u) {
         for (const auto &c : ir.cols) {
             const uint8_t em = (c.comp_enc_mask == 0u) ? kFusedCompEncAll : c.comp_enc_mask;
@@ -285,8 +364,18 @@ bool EmitModeF0FilterKernel(const FusedAggStructuralIR &ir, const string &entry,
         }
     }
 
+    uint32_t active_cols = 0u, active_comp_cols = 0u;
+    bool has_wide_col = false;
+    for (uint32_t c = 0u; c < ir.num_cols; ++c) {
+        if (ir.cols[c].is_filter_col == 0u) continue;
+        ++active_cols;
+        if (ir.cols[c].storage_kind == FusedColStorageKind::CompressedFixed) ++active_comp_cols;
+        if (ir.cols[c].dtype == TENZZA_DTYPE_I128) has_wide_col = true;
+    }
+    const int min_blocks = (active_cols > 8u || active_comp_cols > 4u || has_wide_col) ? 2 : 4;
+
     string body;
-    body += "extern \"C\" __global__ __launch_bounds__(256, 4) void " + entry + "(\n"
+    body += "extern \"C\" __global__ __launch_bounds__(256, " + to_string(min_blocks) + ") void " + entry + "(\n"
             "    const KernelCols *__restrict__ d_cols, const Word *__restrict__ d_consts,\n"
             "    const Word *__restrict__ d_in_filter, Word num_rows,\n"
             "    Word *__restrict__ d_dst_bits, Word *__restrict__ d_popcount,\n"
@@ -328,9 +417,9 @@ bool EmitModeF0FilterKernel(const FusedAggStructuralIR &ir, const string &entry,
     }
     if (has_comp) {
         if (can_const_tile) {
-            body += "        if (block_end > cached_fast_end) { const Word rv = refreshCompCache(d_cols->comp, block_row, block_end - 1ULL, s_comp); cached_all_const = ((rv >> 63u) != 0ULL); cached_fast_end = rv & 0x7FFFFFFFFFFFFFFFULL; }\n";
+            body += "        if (block_end > cached_fast_end) { const Word rv = refreshCompCache(d_cols->d_comp, block_row, block_end - 1ULL, s_comp); cached_all_const = ((rv >> 63u) != 0ULL); cached_fast_end = rv & 0x7FFFFFFFFFFFFFFFULL; }\n";
         } else {
-            body += "        if (block_end > cached_fast_end) cached_fast_end = refreshCompCache(d_cols->comp, block_row, block_end - 1ULL, s_comp);\n";
+            body += "        if (block_end > cached_fast_end) cached_fast_end = refreshCompCache(d_cols->d_comp, block_row, block_end - 1ULL, s_comp);\n";
         }
     }
 
@@ -339,6 +428,7 @@ bool EmitModeF0FilterKernel(const FusedAggStructuralIR &ir, const string &entry,
         body += "            if (!local_aborted) {\n"
                 "                const Word r = block_row; (void)r;\n";
         for (uint32_t c = 0u; c < ir.num_cols; ++c) {
+            if (ir.cols[c].is_filter_col == 0u) continue;
             EmitColumnLoad(ir.cols[c], c, "                ", body, /*force_const_tile=*/true);
         }
         string cfres;
@@ -391,7 +481,14 @@ bool EmitModeF0FilterKernel(const FusedAggStructuralIR &ir, const string &entry,
             body += "                if (!bitValid(d_in_filter, r)) break;\n";
         }
         for (uint32_t c = 0u; c < ir.num_cols; ++c) {
+            if (ir.cols[c].is_filter_col == 0u) continue;
             EmitColumnLoad(ir.cols[c], c, "                ", body, /*force_const_tile=*/false);
+            if (ir.cols[c].storage_kind == FusedColStorageKind::CompressedFixed) {
+                body += "                if (local_aborted) break;\n";
+            }
+        }
+        if (ir.has_sip_bloom != 0u) {
+            EmitSipBloomCheck(ir, "                ", "break;", body);
         }
         string fres;
         if (!EmitExprCode(ir.filter_expr, "f", "                ", flags, body, fres)) return false;

@@ -1,6 +1,7 @@
 #include "jit_cache.hpp"
 
 #include "cuda_hip_emitter.hpp"
+#include "jit_disk_cache.hpp"
 #include "rtc_loader.hpp"
 #include "structural_ir.hpp"
 
@@ -8,8 +9,10 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 namespace tenzza::jit {
 namespace {
@@ -23,7 +26,7 @@ struct Key {
     int device;
     std::string arch;
 
-    bool operator==(const Key&) const = default;
+    bool operator==(const Key &) const = default;
 };
 
 struct Entry {
@@ -40,6 +43,13 @@ struct Job {
 using Completed = LruCache<Key, Entry>;
 using Clock = std::chrono::steady_clock;
 
+std::string FormatSignatureHex(std::uint64_t hi, std::uint64_t lo) {
+    char buf[33];
+    std::snprintf(buf, sizeof(buf), "%016llx%016llx", static_cast<unsigned long long>(hi),
+                  static_cast<unsigned long long>(lo));
+    return std::string(buf);
+}
+
 class ModuleCache {
 public:
     ModuleCache() : worker_(&ModuleCache::Run, this) {}
@@ -55,8 +65,8 @@ public:
         completed_.Clear();
     }
 
-    int Lookup(const StructuralJitProgram& program, int device, const std::string& arch,
-               bool block, JitModuleHandle& result) {
+    int Lookup(const StructuralJitProgram &program, int device, const std::string &arch,
+               bool block, JitModuleHandle &result) {
         Key key{program.signature.lo, program.signature.hi, device, arch};
         std::unique_lock lock(mutex_);
         if (stop_) return TENZZA_EXPR_JIT_UNAVAILABLE;
@@ -68,7 +78,7 @@ public:
 
         ++stats_.cache_misses;
         std::shared_ptr<Entry> entry;
-        for (const auto& job : pending_) {
+        for (const auto &job : pending_) {
             if (job->key == key) {
                 entry = job->entry;
                 break;
@@ -102,23 +112,43 @@ public:
 
 private:
     void CancelPending() {
-        for (const auto& job : pending_) job->entry->status = TENZZA_EXPR_JIT_UNAVAILABLE;
+        for (const auto &job : pending_) job->entry->status = TENZZA_EXPR_JIT_UNAVAILABLE;
         pending_.clear();
         published_.notify_all();
     }
 
-    static Entry Compile(const Job& job) noexcept {
+    static Entry Compile(const Job &job) noexcept {
         try {
+            const std::string hex = FormatSignatureHex(job.key.hi, job.key.lo);
+            const std::string disk_hash = "e5expr_" + hex;
+            const std::string expected_entry = "tenzza_jit_k_" + hex;
+            const std::string arch_tag = RtcTargetArchTag(job.key.device, job.key.arch);
+
+            std::vector<uint8_t> binary;
+            if (!arch_tag.empty() &&
+                LoadJitBinaryFromDisk(arch_tag, kJitDiskCacheAbiVer, disk_hash, expected_entry,
+                                      binary)) {
+                auto module = LoadFromBinaryBytes(binary, expected_entry, job.key.device);
+                if (module) return {TENZZA_EXPR_JIT_HIT_EXECUTED, std::move(module)};
+                binary.clear();
+            }
+
             std::string source, entry, error;
             if (!CudaHipEmitter{}.Emit(job.program, source, entry, error)) {
                 return {TENZZA_EXPR_JIT_UNAVAILABLE, {}};
             }
-            auto module = CompileModule(job.key.device, job.key.arch, source, entry);
-            if (module) return {TENZZA_EXPR_JIT_HIT_EXECUTED, std::move(module)};
+            if (!CompileToBinaryBytes(job.key.device, job.key.arch, source, binary)) {
+                return {TENZZA_EXPR_JIT_COMPILE_FAILED, {}};
+            }
+            auto module = LoadFromBinaryBytes(binary, entry, job.key.device);
+            if (!module) return {TENZZA_EXPR_JIT_COMPILE_FAILED, {}};
+            if (!arch_tag.empty()) {
+                (void)StoreJitBinaryToDisk(arch_tag, kJitDiskCacheAbiVer, disk_hash, entry, binary);
+            }
+            return {TENZZA_EXPR_JIT_HIT_EXECUTED, std::move(module)};
         } catch (...) {
             return {TENZZA_EXPR_JIT_COMPILE_FAILED, {}};
         }
-        return {TENZZA_EXPR_JIT_COMPILE_FAILED, {}};
     }
 
     void Run() {
@@ -173,22 +203,22 @@ private:
 
 std::atomic<bool> g_cache_started{false};
 
-ModuleCache& Cache() {
+ModuleCache &Cache() {
     // Immortal process-lifetime singleton: avoids blocking short-lived CLI exit
     // on background NVRTC/hipRTC compiles or calling driver unload during
     // __cxa_finalize teardown ordering.
-    static ModuleCache* const cache = [] {
-        auto* inst = new ModuleCache();
+    static ModuleCache *const cache = [] {
+        auto *inst = new ModuleCache();
         g_cache_started.store(true, std::memory_order_release);
         return inst;
     }();
     return *cache;
 }
 
-}
+} // namespace
 
-int Acquire(const StructuralJitProgram& program, int device, const std::string& arch,
-            bool block, JitModuleHandle& result) {
+int Acquire(const StructuralJitProgram &program, int device, const std::string &arch,
+            bool block, JitModuleHandle &result) {
     result.reset();
     try {
         if (!RtcAvailable()) return TENZZA_EXPR_JIT_UNAVAILABLE;
@@ -198,7 +228,7 @@ int Acquire(const StructuralJitProgram& program, int device, const std::string& 
     }
 }
 
-void CacheStats(TenzzaExprJitStats& stats) {
+void CacheStats(TenzzaExprJitStats &stats) {
     stats = {};
     try {
         if (!RtcAvailable()) return;
@@ -221,4 +251,4 @@ void ClearCache() {
     }
 }
 
-}
+} // namespace tenzza::jit

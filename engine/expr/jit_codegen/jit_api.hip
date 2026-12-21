@@ -4,6 +4,7 @@
 #include "expr/expr_bytecode_vm.hpp"
 #include "cuda_hip_emitter.hpp"
 #include "jit_cache.hpp"
+#include "jit_disk_cache.hpp"
 #include "fused_agg_jit.hpp"
 #include "rtc_loader.hpp"
 #include "structural_ir.hpp"
@@ -199,4 +200,7 @@ extern "C" int32_t tenzza_expr_jit_stats(TenzzaExprJitStats *stats) {
 extern "C" void tenzza_expr_jit_clear_cache() {
     tenzza::jit::ClearCache();
     tenzza::jit::ClearFusedAggJitCache();
+    if (tenzza::jit::ShouldClearJitDiskCacheOnClearCall()) {
+        tenzza::jit::ClearDiskCache();
+    }
 }

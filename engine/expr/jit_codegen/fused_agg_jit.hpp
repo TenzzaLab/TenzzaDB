@@ -15,6 +15,17 @@ namespace tenzza::jit {
 
 class CompiledJitModule;
 
+// Optional extended plan descriptor supporting fused SIP Bloom pushdown inside E5 scan+filter(+agg).
+struct FusedAggPlan {
+    const TenzzaTableDesc *input_table = nullptr;
+    const TenzzaAggPlanDesc *plan = nullptr;
+    const TenzzaAggFusedExprInput *fused_expr_or_null = nullptr;
+    const uint32_t *d_sip_bloom_words_or_null = nullptr; // optional power-of-2 word-masked bloom filter
+    uint64_t sip_bloom_word_mask = 0ULL;                 // (num_words - 1) mask
+    uint32_t sip_key_col_idx = TENZZA_NO_COL;            // input_table column index to probe
+    uint32_t _pad = 0u;
+};
+
 // Attempts whole-stage E5 JIT execution for fused scan + compressed read + filter +
 // multi-expr + ungrouped (A0) or low/medium-cardinality grouped (A4) aggregation.
 // - Sets *out_handled = false and returns TENZZA_AGG_OK if ineligible, disabled, or unsupported
@@ -26,6 +37,13 @@ TenzzaAggStatus TryRunE5FusedAgg(
     const TenzzaTableDesc *input_table,
     const TenzzaAggPlanDesc *plan,
     const TenzzaAggFusedExprInput *fused_expr_or_null,
+    TenzzaAggResultDesc *result_inout,
+    int32_t device_id,
+    bool *out_handled);
+
+// Overload accepting FusedAggPlan (with optional SIP Bloom pushdown fields).
+TenzzaAggStatus TryRunE5FusedAgg(
+    const FusedAggPlan *fused_plan,
     TenzzaAggResultDesc *result_inout,
     int32_t device_id,
     bool *out_handled);
@@ -49,17 +67,17 @@ TenzzaExprStatus TryRunE5BitmaskFilter(
     bool *out_handled);
 
 // ---------------------------------------------------------------------------
-// Internal Host/Device ABI & Structural IR (shared by fused_agg_jit.cpp & fused_agg_api.hip)
+// Internal Host/Device ABI & Structural IR (shared by fused_agg_* & fused_filter_jit)
 // ---------------------------------------------------------------------------
 
-inline constexpr uint32_t kFusedMaxCols = 32u;
-inline constexpr uint32_t kFusedMaxCompCols = 12u;
+inline constexpr uint32_t kFusedSmemCompCap = 12u; // Max compressed cols cached in SMEM CompCache
 inline constexpr uint32_t kFusedMaxDeltaForSlots = 4u;
-inline constexpr uint32_t kFusedMaxGroupedAggs = 8u;
-inline constexpr uint32_t kFusedMaxUngroupedAggs = TENZZA_AGG_MAX_AGGS;
-inline constexpr uint32_t kFusedMaxGroupedKeys = 2u;
+inline constexpr uint32_t kFusedMaxGroupedAggs = 8u;   // Single-kernel grouped chunk size
+inline constexpr uint32_t kFusedMaxUngroupedAggs = 16u; // Single-kernel ungrouped chunk size
+inline constexpr uint32_t kFusedMaxGroupedKeys = 8u;   // Universal N-key bit-packing (1..8 keys)
 inline constexpr uint32_t kFusedMaxExprRegs = 64u;
 inline constexpr uint32_t kFusedBlockThreads = 256u;
+inline constexpr uint16_t kFusedInvalidColIdx = 0xFFFFu;
 
 enum class FusedAggMode : uint8_t {
     UngroupedA0 = 0,
@@ -78,13 +96,14 @@ inline constexpr uint8_t kFusedCompEncAll    = 0x0Fu;
 enum class FusedColStorageKind : uint8_t {
     FlatBitmask = 0,
     FlatByteValid = 1,
-    CompressedFixed = 2
+    CompressedFixed = 2,
+    DictCodeU32 = 3 // Dictionary-coded VARCHAR represented as uint32_t code (0xFFFFFFFFu = NULL)
 };
 
 // Runtime device argument structs (exact layout mirrored in emitted JIT CUDA/HIP source).
 struct FusedFlatColArg {
     const void *data;
-    const void *valid; // uint64_t* for FlatBitmask, uint8_t* for FlatByteValid, else nullptr
+    const void *valid; // uint64_t* for FlatBitmask/DictCodeU32, uint8_t* for FlatByteValid, else nullptr
 };
 
 struct FusedCompColArg {
@@ -96,26 +115,42 @@ struct FusedCompColArg {
     uint32_t _pad;
 };
 
+// Variable-length device column descriptor staged in arena scratch (zero fixed col ceiling!).
 struct FusedKernelCols {
-    FusedFlatColArg flat[kFusedMaxCols];
-    FusedCompColArg comp[kFusedMaxCompCols];
-    const uint64_t *agg_filter[kFusedMaxUngroupedAggs];
+    const FusedFlatColArg *d_flat;
+    const FusedCompColArg *d_comp;
+    const uint64_t *const *d_agg_filter;
+    const uint32_t *d_sip_bloom_words;
+    uint64_t sip_bloom_word_mask;
+    uint32_t num_flat;
+    uint32_t num_comp;
+    uint32_t num_agg_filters;
+    uint32_t _pad;
+};
+static_assert(sizeof(FusedKernelCols) == 56u, "FusedKernelCols ABI size mismatch with JIT struct");
+
+struct FusedKernelColsHost {
+    std::vector<FusedFlatColArg> flat;
+    std::vector<FusedCompColArg> comp;
+    std::vector<const uint64_t *> agg_filter;
+    const uint32_t *d_sip_bloom_words = nullptr;
+    uint64_t sip_bloom_word_mask = 0ULL;
 };
 
 // Per-block partial aggregate state for Mode A0 (32 bytes, 8B aligned).
 struct FusedA0Partial {
-    uint64_t u0; // count, or i128.lo, or f64 bits, or min/max total-order key
-    uint64_t u1; // i128.hi
+    uint64_t u0; // count, or i128.lo, or f64 bits, or min/max total-order key / i128.lo
+    uint64_t u1; // i128.hi (SUM or I128 MIN/MAX)
     uint64_t u2; // i128.ext (differs from sign(hi) on signed 128-bit overflow)
     uint64_t u3; // non-null count (0 => SQL NULL for SUM/AVG/MIN/MAX)
 };
 
 // Per-aggregate global hash-table SoA pointers for Mode B1/B2/B3.
 struct FusedAggSoaSlotPtrs {
-    uint64_t *u64_a; // count, or i128.lo, or min/max total-order key
-    uint64_t *u64_b; // i128.hi, or f64/min/max count
-    uint64_t *u64_c; // i128.ext
-    uint64_t *u64_d; // i128 non-null count
+    uint64_t *u64_a; // count, or i128.lo, or min/max total-order key, or i128 min/max ord_hi
+    uint64_t *u64_b; // i128.hi, or f64/min/max count, or i128 min/max lo
+    uint64_t *u64_c; // i128.ext, or i128 min/max lock
+    uint64_t *u64_d; // i128 non-null count (SUM or I128 MIN/MAX)
     double *f64_a;   // f64 sum / avg numerator
 };
 
@@ -130,10 +165,11 @@ struct FusedColDesc {
     uint8_t has_nulls = 0u;
     uint8_t fixed_width = 0u;    // 0 = native dtype width, else narrowed signed width (1/2/4/8)
     uint8_t has_delta_for = 0u;  // 1 iff compressed col contains DELTA_FOR segments
-    uint8_t comp_slot = 0xFFu;   // 0..kFusedMaxCompCols-1 if CompressedFixed
     uint8_t comp_enc_mask = 0u;  // bitmask of kFusedCompEnc* (0 = all encodings)
-    uint8_t is_filter_col = 0u;  // 1 iff referenced by filter_expr
+    uint8_t is_filter_col = 0u;  // 1 iff referenced by filter_expr or SIP bloom
     uint8_t is_payload_col = 0u; // 1 iff referenced by key or aggregate
+    uint16_t comp_slot = kFusedInvalidColIdx; // 0..num_comp_cols-1 if CompressedFixed
+    uint16_t _pad = 0u;
 };
 
 // Purely structural expression instruction (literal values extracted into FusedAggLiteralPack).
@@ -147,8 +183,7 @@ struct FusedExprInstrIR {
     uint8_t flags = 0u;
     uint8_t aux_u8 = 0u;
     uint16_t const_slot = 0xFFFFu;
-    uint8_t unified_col_idx = 0xFFu;
-    uint8_t _pad = 0u;
+    uint16_t unified_col_idx = kFusedInvalidColIdx;
     int64_t meta_i64 = 0LL;   // structural metadata only (e.g., decimal shift/width)
     uint64_t meta_u64 = 0ULL; // structural metadata only (e.g., logical cast spec / decimal scales)
 };
@@ -163,10 +198,31 @@ struct FusedExprIR {
 
 struct FusedAggKeyIR {
     uint8_t is_expr = 0u;
-    uint8_t dtype = 0u;
+    uint8_t is_dict_code = 0u; // 1 iff dictionary-coded VARCHAR (uint32_t dict code)
+    uint8_t dtype = 0u;        // TENZZA_DTYPE_U32 when is_dict_code == 1
     uint8_t nullable = 0u;
-    uint8_t unified_col_idx = 0xFFu;
+    uint16_t unified_col_idx = kFusedInvalidColIdx;
+    uint16_t _pad = 0u;
     FusedExprIR expr;
+};
+
+// Per-key bit-packing field plan for universal 1..8 key 64-bit / 128-bit packing.
+struct FusedKeyFieldPack {
+    uint8_t val_bits = 0u;      // 1..64 bits packed for key value
+    uint8_t bit_offset = 0u;    // 0..127 bit offset in (k0, k1)
+    uint8_t has_null_bit = 0u;  // 1 iff validity bit (1=valid, 0=null) packed inside key64
+    uint8_t null_bit_pos = 0u;  // 0..63 bit position of validity bit in key64
+    uint8_t has_bias = 0u;      // 1 iff integer stored biased by d_consts[bias_const_slot]
+    uint8_t is_dict_code = 0u;  // 1 iff raw uint32_t dictionary code
+    uint16_t bias_const_slot = 0xFFFFu;
+};
+
+struct FusedKeyPackPlan {
+    uint8_t key_is_128 = 0u;
+    uint8_t key_has_nulls = 0u;
+    uint8_t single_direct = 0u; // 1 iff num_keys==1 && !key_is_128 (uses ht_cap+1 null slot)
+    uint8_t total_bits = 0u;
+    FusedKeyFieldPack fields[kFusedMaxGroupedKeys]{};
 };
 
 struct FusedAggItemIR {
@@ -176,10 +232,10 @@ struct FusedAggItemIR {
     uint8_t is_expr = 0u;
     uint8_t has_agg_filter = 0u;
     uint8_t input_nullable = 0u;
-    uint8_t unified_col_idx = 0xFFu;
     uint8_t smem_mode = 0u; // 0=full, 1=narrow64+cnt, 2=narrow64_share_cstar, 3=f64_share_cstar
+    uint8_t _pad0 = 0u;
+    uint16_t unified_col_idx = kFusedInvalidColIdx;
     uint16_t smem_word_off = 0u;
-    uint16_t _pad = 0u;
     FusedExprIR expr;
 };
 
@@ -190,18 +246,22 @@ struct FusedAggStructuralIR {
     FusedAggMode mode = FusedAggMode::UngroupedA0;
     uint8_t has_global_filter_bits = 0u;
     uint8_t has_filter_prog = 0u;
+    uint8_t has_sip_bloom = 0u;
+    uint8_t use_lane_refill = 0u;
     uint8_t num_keys = 0u;
     uint8_t key_is_128 = 0u;
     uint8_t key_has_nulls = 0u;
     uint8_t num_aggs = 0u;
-    uint8_t num_cols = 0u;
-    uint8_t num_comp_cols = 0u;
     uint8_t num_dfor_slots = 0u;
     uint8_t smem_reps = 0u;
     int8_t first_unfiltered_cstar = -1;
+    uint16_t num_cols = 0u;
+    uint16_t num_comp_cols = 0u;
+    uint16_t sip_unified_col_idx = kFusedInvalidColIdx;
     uint16_t smem_cap = 0u;
     uint16_t smem_wps = 0u;
     uint16_t num_const_slots = 0u;
+    FusedKeyPackPlan key_pack{};
     std::vector<FusedColDesc> cols;
     FusedExprIR filter_expr;
     FusedAggKeyIR keys[kFusedMaxGroupedKeys];
@@ -212,11 +272,13 @@ struct FusedAggLiteralPack {
     std::vector<uint64_t> words;
 };
 
-// Host-side column min/max bounds (optional, used strictly for Mode B NDV submode routing).
+// Host-side column min/max bounds (optional, used for NDV routing & tight key bit-packing).
 struct FusedColBounds {
     bool has_bounds = false;
+    bool is_dict_card = false;
     int64_t min_val = 0LL;
     int64_t max_val = 0LL;
+    uint32_t dict_max_code = 0u;
 };
 
 // Host codegen / cache helpers implemented in fused_agg_jit.cpp.
@@ -224,7 +286,7 @@ bool IsFusedAggJitDisabledByEnv();
 uint64_t FusedAggMinRowsThreshold();
 
 using FusedColResolveFn = bool (*)(void *ctx, uint32_t orig_col_idx, uint8_t want_dtype,
-                                   uint8_t &unified_col_out);
+                                   uint16_t &unified_col_out);
 
 bool LowerExprToFusedIR(const TenzzaExprProgramDesc &prog, uint32_t num_input_cols,
                         bool is_filter_stage, FusedColResolveFn resolve_fn, void *resolve_ctx,
@@ -234,7 +296,8 @@ uint64_t EstimateExprStaticDomainBound(const FusedExprIR &expr,
                                        const std::vector<FusedColDesc> &cols,
                                        const std::vector<FusedColBounds> &bounds);
 
-bool PlanFusedGroupedLayout(FusedAggStructuralIR &ir, uint64_t est_ndv);
+bool PlanFusedGroupedLayout(FusedAggStructuralIR &ir, uint64_t est_ndv,
+                            uint32_t max_smem_per_block = 49152u, uint32_t warp_size = 32u);
 
 void FinalizeFusedAggIRSignature(FusedAggStructuralIR &ir);
 
