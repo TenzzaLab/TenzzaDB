@@ -1,18 +1,27 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "storage/vortex_table_function.hpp"
-#include "storage/vortex_direct_adapter.hpp"
 #include "storage/duckdb_storage_stats.hpp"
+#include "storage/local_file_metadata_cache.hpp"
+#include "storage/vortex_direct_adapter.hpp"
 #include "tenzza_optimizer_hook.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/enums/expression_type.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/vector.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/parser/parsed_data/create_table_function_info.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/filter/constant_filter.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -66,9 +75,33 @@ LogicalType VortexColumnToLogicalType(const VortexColumnSchema &col, std::string
     }
 }
 
+struct VortexZonePredicate {
+    uint32_t col_idx;
+    ExpressionType op;
+    Value constant;
+
+    VortexZonePredicate() : col_idx(0u), op(ExpressionType::INVALID) {}
+};
+
 struct ReadVortexBindData : public TableFunctionData {
     std::string path;
     std::shared_ptr<VortexDirectAdapter> adapter;
+    std::vector<LogicalType> col_types;
+    std::vector<VortexZonePredicate> predicates;
+
+    unique_ptr<FunctionData> Copy() const override {
+        auto copy = make_uniq<ReadVortexBindData>();
+        copy->path = path;
+        copy->adapter = adapter;
+        copy->col_types = col_types;
+        copy->predicates = predicates;
+        return unique_ptr<FunctionData>(copy.release());
+    }
+
+    bool Equals(const FunctionData &other_p) const override {
+        const auto &other = other_p.Cast<ReadVortexBindData>();
+        return path == other.path && adapter.get() == other.adapter.get();
+    }
 };
 
 struct ReadVortexGlobalState : public GlobalTableFunctionState {
@@ -84,6 +117,132 @@ struct ReadVortexGlobalState : public GlobalTableFunctionState {
 
     idx_t MaxThreads() const override { return 1; }
 };
+
+template <typename T>
+bool EvalZoneRangeKeep(ExpressionType op, T cval, T mn, T mx) {
+    switch (op) {
+    case ExpressionType::COMPARE_EQUAL:                return cval >= mn && cval <= mx;
+    case ExpressionType::COMPARE_NOTEQUAL:             return !(mn == cval && mx == cval);
+    case ExpressionType::COMPARE_LESSTHAN:             return mn < cval;
+    case ExpressionType::COMPARE_LESSTHANOREQUALTO:    return mn <= cval;
+    case ExpressionType::COMPARE_GREATERTHAN:          return mx > cval;
+    case ExpressionType::COMPARE_GREATERTHANOREQUALTO: return mx >= cval;
+    default:                                           return true;
+    }
+}
+
+bool BlockMayMatchZonePredicate(const StorageBlockStats &st, const LogicalType &col_type,
+                                const VortexZonePredicate &pred) {
+    const ExpressionType op = pred.op;
+    if (op != ExpressionType::COMPARE_EQUAL && op != ExpressionType::COMPARE_NOTEQUAL &&
+        op != ExpressionType::COMPARE_LESSTHAN && op != ExpressionType::COMPARE_LESSTHANOREQUALTO &&
+        op != ExpressionType::COMPARE_GREATERTHAN &&
+        op != ExpressionType::COMPARE_GREATERTHANOREQUALTO) {
+        return true;
+    }
+    if (pred.constant.IsNull() || st.all_null) {
+        return false;
+    }
+    if (!st.has_min_max) {
+        return true;
+    }
+    Value cast_v;
+    try {
+        cast_v = (pred.constant.type() == col_type) ? pred.constant
+                                                    : pred.constant.DefaultCastAs(col_type);
+    } catch (...) {
+        return true;
+    }
+    if (cast_v.IsNull()) {
+        return false;
+    }
+    if (st.is_floating) {
+        if (std::isnan(st.min_f64) || std::isnan(st.max_f64)) {
+            return true;
+        }
+        double cval = 0.0;
+        if (col_type.InternalType() == PhysicalType::FLOAT) {
+            cval = static_cast<double>(FloatValue::Get(cast_v));
+        } else if (col_type.InternalType() == PhysicalType::DOUBLE) {
+            cval = DoubleValue::Get(cast_v);
+        } else {
+            return true;
+        }
+        if (std::isnan(cval)) {
+            return true;
+        }
+        return EvalZoneRangeKeep(op, cval, st.min_f64, st.max_f64);
+    }
+
+    int64_t cval = 0;
+    switch (col_type.InternalType()) {
+    case PhysicalType::BOOL:   cval = BooleanValue::Get(cast_v) ? 1 : 0; break;
+    case PhysicalType::INT8:   cval = static_cast<int64_t>(TinyIntValue::Get(cast_v)); break;
+    case PhysicalType::INT16:  cval = static_cast<int64_t>(SmallIntValue::Get(cast_v)); break;
+    case PhysicalType::INT32:  cval = static_cast<int64_t>(IntegerValue::Get(cast_v)); break;
+    case PhysicalType::INT64:  cval = BigIntValue::Get(cast_v); break;
+    case PhysicalType::UINT8:  cval = static_cast<int64_t>(UTinyIntValue::Get(cast_v)); break;
+    case PhysicalType::UINT16: cval = static_cast<int64_t>(USmallIntValue::Get(cast_v)); break;
+    case PhysicalType::UINT32: cval = static_cast<int64_t>(UIntegerValue::Get(cast_v)); break;
+    case PhysicalType::UINT64: {
+        const uint64_t u = UBigIntValue::Get(cast_v);
+        if (u > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            return true;
+        }
+        cval = static_cast<int64_t>(u);
+        break;
+    }
+    default:
+        return true;
+    }
+    if (st.min_i64 > st.max_i64) {
+        return true;
+    }
+    return EvalZoneRangeKeep(op, cval, st.min_i64, st.max_i64);
+}
+
+void ReadVortexPushPredicates(ClientContext & /*context*/, LogicalGet &get, FunctionData *bind_data,
+                              vector<unique_ptr<Expression> > &filters) {
+    auto &binding = (bind_data ? bind_data : get.bind_data.get())->Cast<ReadVortexBindData>();
+    const auto &ids = get.GetColumnIds();
+    for (size_t i = 0u; i < filters.size(); ++i) {
+        const auto &expr = filters[i];
+        if (!expr || expr->GetExpressionClass() != ExpressionClass::BOUND_COMPARISON) {
+            continue;
+        }
+        const auto &cmp = expr->Cast<BoundComparisonExpression>();
+        const Expression *column = cmp.left.get();
+        const Expression *constant = cmp.right.get();
+        ExpressionType op = cmp.GetExpressionType();
+        if (column->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+            std::swap(column, constant);
+            op = FlipComparisonExpression(op);
+        }
+        if (column->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+            constant->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+            continue;
+        }
+        const auto &ref = column->Cast<BoundColumnRefExpression>().binding;
+        if (ref.table_index == get.table_index && ref.column_index < ids.size()) {
+            VortexZonePredicate zp;
+            zp.col_idx = static_cast<uint32_t>(ids[ref.column_index].GetPrimaryIndex());
+            zp.op = op;
+            zp.constant = constant->Cast<BoundConstantExpression>().value;
+            binding.predicates.push_back(zp);
+        }
+    }
+    for (auto it = get.table_filters.filters.begin(); it != get.table_filters.filters.end(); ++it) {
+        if (it->second && it->second->filter_type == TableFilterType::CONSTANT_COMPARISON &&
+            it->first < ids.size()) {
+            const auto &f = it->second->Cast<ConstantFilter>();
+            VortexZonePredicate zp;
+            zp.col_idx = static_cast<uint32_t>(ids[it->first].GetPrimaryIndex());
+            zp.op = f.comparison_type;
+            zp.constant = f.constant;
+            binding.predicates.push_back(zp);
+        }
+    }
+}
 
 void WriteColumnSliceToVector(const VortexDecodedColumn &col, uint64_t src_offset,
                               idx_t count, Vector &vec) {
@@ -283,6 +442,8 @@ unique_ptr<FunctionData> ReadVortexBind(ClientContext &context, TableFunctionBin
         throw InvalidInputException("%s", err.c_str());
     }
     const auto &cols = adapter->Columns();
+    std::vector<LogicalType> col_types;
+    col_types.reserve(cols.size());
     for (size_t i = 0; i < cols.size(); ++i) {
         std::string type_err;
         LogicalType lt = VortexColumnToLogicalType(cols[i], type_err);
@@ -291,6 +452,7 @@ unique_ptr<FunctionData> ReadVortexBind(ClientContext &context, TableFunctionBin
         }
         names.emplace_back(cols[i].name);
         return_types.emplace_back(lt);
+        col_types.push_back(lt);
     }
 
     auto hook_state = GetOrCreateTenzzaState(context);
@@ -304,7 +466,8 @@ unique_ptr<FunctionData> ReadVortexBind(ClientContext &context, TableFunctionBin
     auto bind_data = make_uniq<ReadVortexBindData>();
     bind_data->path = path;
     bind_data->adapter = adapter;
-    return std::move(bind_data);
+    bind_data->col_types = std::move(col_types);
+    return unique_ptr<FunctionData>(bind_data.release());
 }
 
 unique_ptr<GlobalTableFunctionState> ReadVortexInit(ClientContext &context,
@@ -336,29 +499,50 @@ void ReadVortexScan(ClientContext &context, TableFunctionInput &input, DataChunk
 
     while (gstate.current_block < block_count) {
         if (!gstate.block_loaded) {
+            bool pruned = false;
+            for (size_t pi = 0u; pi < bind_data.predicates.size(); ++pi) {
+                const VortexZonePredicate &pred = bind_data.predicates[pi];
+                if (pred.col_idx >= col_count || pred.col_idx >= bind_data.col_types.size()) {
+                    continue;
+                }
+                StorageBlockStats st;
+                if (bind_data.adapter->GetBlockStats(gstate.current_block, pred.col_idx, st) &&
+                    !BlockMayMatchZonePredicate(st, bind_data.col_types[pred.col_idx], pred)) {
+                    pruned = true;
+                    break;
+                }
+            }
+            if (pruned) {
+                SetStorageBackend(StorageBackendKindToName(bind_data.adapter->BackendKind()));
+                SetStorageIoTransport(IoTransportKindToName(bind_data.adapter->TransportKind()));
+                AddStorageRgPruned(1);
+                ++gstate.current_block;
+                continue;
+            }
+
             uint64_t rstart = 0;
             uint64_t rcount = 0;
             if (!bind_data.adapter->GetBlockRange(gstate.current_block, rstart, rcount)) {
                 throw InvalidInputException("UNSUPPORTED_VORTEX_LAYOUT: invalid block range");
             }
-            gstate.decoded_cols.clear();
-            gstate.decoded_cols.resize(col_count);
-            int64_t segs_loaded = 0;
-            for (uint32_t c = 0; c < col_count; ++c) {
-                std::string err;
-                if (!bind_data.adapter->DecodeColumnBlock(gstate.current_block, c,
-                                                          gstate.decoded_cols[c], &err)) {
-                    throw InvalidInputException("%s", err.c_str());
-                }
-                ++segs_loaded;
+
+            std::vector<uint32_t> all_cols(col_count);
+            for (uint32_t c = 0u; c < col_count; ++c) {
+                all_cols[c] = c;
             }
+            std::string err;
+            if (!bind_data.adapter->DecodeBlockColumnsBatch(gstate.current_block, all_cols,
+                                                            gstate.decoded_cols, &err)) {
+                throw InvalidInputException("%s", err.c_str());
+            }
+
             gstate.current_block_rows = rcount;
             gstate.row_in_block = 0;
             gstate.block_loaded = true;
             SetStorageBackend(StorageBackendKindToName(bind_data.adapter->BackendKind()));
             SetStorageIoTransport(IoTransportKindToName(bind_data.adapter->TransportKind()));
             AddStorageRgLoaded(1);
-            AddStorageCompressedSegsLoaded(segs_loaded);
+            AddStorageCompressedSegsLoaded(static_cast<int64_t>(col_count));
         }
 
         if (gstate.row_in_block >= gstate.current_block_rows) {
@@ -389,8 +573,10 @@ void RegisterReadVortexTableFunction(const Connection &connection) {
     auto &catalog = Catalog::GetSystemCatalog(*connection.context);
     TableFunction fn("read_vortex", {LogicalType::VARCHAR}, ReadVortexScan, ReadVortexBind,
                      ReadVortexInit);
+    fn.pushdown_complex_filter = ReadVortexPushPredicates;
     CreateTableFunctionInfo info(fn);
     catalog.CreateTableFunction(*connection.context, info);
+    RegisterMetaCacheStatsFunction(connection);
 }
 
 } // namespace tenzza

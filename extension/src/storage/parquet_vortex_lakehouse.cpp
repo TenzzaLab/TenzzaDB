@@ -1,6 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+// Lakehouse storage I/O bridge:
+//   - ReadStorageRangesToGpu(): strictly for GPU VRAM destinations via tenzza_lakehouse_io_read_batch
+//   - LakehouseFileState::ReadAt(): zero-bounce host AsyncIoTransport (io_uring/pread) for DuckDB
+//     host-buffer reads (zero GPU alloc, zero H2D, zero D2H bounce).
+// Strict -std=c++11; zero patches to third_party/duckdb.
+
 #include "storage/parquet_vortex_lakehouse.hpp"
 
 #include "abi/engine_loader.hpp"
+#include "storage/compressed_storage_source.hpp"
 #include "storage/duckdb_storage_stats.hpp"
 #include "tenzza_primitives_api.h"
 #include "duckdb/common/file_system.hpp"
@@ -14,6 +22,7 @@
 #include <limits>
 #include <mutex>
 #include <random>
+#include <string>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -24,28 +33,26 @@ namespace {
 
 struct LakehouseEngine {
     decltype(&tenzza_lakehouse_io_read_batch) read_batch = nullptr;
-    decltype(&tenzza_device_alloc) allocate = nullptr;
-    decltype(&tenzza_device_free) release = nullptr;
-    decltype(&tenzza_memcpy_d2h) download = nullptr;
     void *library = nullptr;
 
     LakehouseEngine() {
         static const int anchor = 0;
-        for (const auto &candidate : BuildEngineLibraryCandidates(&anchor, true)) {
+        const std::vector<std::string> candidates = BuildEngineLibraryCandidates(&anchor, true);
+        for (size_t i = 0u; i < candidates.size(); ++i) {
+            const std::string &candidate = candidates[i];
             library = dlopen(candidate.c_str(), RTLD_LOCAL | RTLD_NOW);
             if (!library) {
                 continue;
             }
             auto version = reinterpret_cast<decltype(&tenzza_prim_abi_version)>(
                 dlsym(library, "tenzza_prim_abi_version"));
-            read_batch = reinterpret_cast<decltype(read_batch)>(dlsym(library, "tenzza_lakehouse_io_read_batch"));
-            allocate = reinterpret_cast<decltype(allocate)>(dlsym(library, "tenzza_device_alloc"));
-            release = reinterpret_cast<decltype(release)>(dlsym(library, "tenzza_device_free"));
-            download = reinterpret_cast<decltype(download)>(dlsym(library, "tenzza_memcpy_d2h"));
-            if (version && version() == TENZZA_PRIMITIVES_ABI_VERSION && read_batch && allocate && release && download) {
+            read_batch = reinterpret_cast<decltype(read_batch)>(
+                dlsym(library, "tenzza_lakehouse_io_read_batch"));
+            if (version && version() == TENZZA_PRIMITIVES_ABI_VERSION && read_batch) {
                 return;
             }
             dlclose(library);
+            library = nullptr;
             throw IOException("Incompatible lakehouse engine: %s", candidate);
         }
         throw IOException("Unable to load the lakehouse GPU engine");
@@ -61,17 +68,11 @@ const LakehouseEngine &Engine() {
     return engine;
 }
 
-struct DeviceRelease {
-    void operator()(void *ptr) const {
-        Engine().release(ptr, 0);
-    }
-};
-
 const char prefix[] = "tenzza-lakehouse://";
 
 struct Registry {
     std::mutex mutex;
-    std::unordered_map<std::string, std::shared_ptr<LakehouseFileState>> files;
+    std::unordered_map<std::string, std::shared_ptr<LakehouseFileState> > files;
 };
 
 Registry &Files() {
@@ -86,7 +87,7 @@ std::shared_ptr<LakehouseFileState> Lookup(const std::string &path) {
     return entry == registry.files.end() ? nullptr : entry->second;
 }
 
-}
+} // namespace
 
 const char *ReadStorageRangesToGpu(const TenzzaLakehouseIoReadReq *ranges, uint32_t count,
                                    TenzzaStream stream, int32_t device_id) {
@@ -96,7 +97,7 @@ const char *ReadStorageRangesToGpu(const TenzzaLakehouseIoReadReq *ranges, uint3
     if (!ranges || device_id < 0) {
         throw IOException("Invalid lakehouse GPU batch");
     }
-    const uint64_t max_offset = std::numeric_limits<int64_t>::max();
+    const uint64_t max_offset = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
     for (uint32_t index = 0; index < count; ++index) {
         const auto &range = ranges[index];
         if (range.fd < 0 || range.flags || !range.d_dst_buf || !range.byte_length ||
@@ -131,13 +132,23 @@ struct LakehouseFileState {
     int fd;
     idx_t size;
     time_t modified;
-    std::atomic<const char *> transport {nullptr};
+    std::shared_ptr<AsyncIoTransport> io;
+    std::atomic<const char *> transport;
 
-    explicit LakehouseFileState(const std::string &path) {
-        if (path.empty() || path.find('\0') != std::string::npos || path.find("://") != std::string::npos) {
+    explicit LakehouseFileState(const std::string &path)
+        : fd(-1), size(0), modified(0), transport(nullptr) {
+        if (path.empty() || path.find('\0') != std::string::npos ||
+            path.find("://") != std::string::npos) {
             throw IOException("Lakehouse requires a local file path");
         }
-        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+        int open_flags = O_RDONLY;
+#ifdef O_CLOEXEC
+        open_flags |= O_CLOEXEC;
+#endif
+#ifdef O_NONBLOCK
+        open_flags |= O_NONBLOCK;
+#endif
+        fd = ::open(path.c_str(), open_flags);
         if (fd < 0) {
             const int error = errno;
             throw IOException("Cannot open lakehouse file %s (errno %d)", path, error);
@@ -145,16 +156,24 @@ struct LakehouseFileState {
         struct stat info;
         if (::fstat(fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 0) {
             ::close(fd);
+            fd = -1;
             throw IOException("Expected a readable regular lakehouse file: %s", path);
         }
         size = static_cast<idx_t>(info.st_size);
         modified = info.st_mtime;
+        io = CreateBestAsyncIoTransport(path);
+        transport.store(io ? io->KindName() : "pread");
     }
 
     ~LakehouseFileState() {
-        ::close(fd);
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
     }
 
+    // Host-destination read routed directly through AsyncIoTransport::ReadRange with zero GPU
+    // allocation, zero H2D transfer, and zero D2H bounce.
     void ReadAt(void *buffer, idx_t length, idx_t offset) {
         if (offset > size || length > size - offset || (length && !buffer)) {
             throw IOException("Invalid lakehouse file read range");
@@ -162,27 +181,17 @@ struct LakehouseFileState {
         if (!length) {
             return;
         }
-        const idx_t capacity = std::min<idx_t>(length, 8ULL * 1024 * 1024);
-        void *device = nullptr;
-        const int32_t status = Engine().allocate(capacity, &device, 0);
-        std::unique_ptr<void, DeviceRelease> allocation(device);
-        if (status != 0 || !device) {
-            throw IOException("Lakehouse GPU allocation failed (status %d)", status);
+        if (!io) {
+            throw IOException("Missing AsyncIoTransport for lakehouse host read");
         }
-        auto output = static_cast<unsigned char *>(buffer);
-        while (length) {
-            const idx_t bytes = std::min(capacity, length);
-            const TenzzaLakehouseIoReadReq request = {fd, 0, offset, bytes, device};
-            const char *used = ReadStorageRangesToGpu(&request, 1);
-            const int32_t result = Engine().download(output, device, bytes, 0);
-            if (result != 0) {
-                throw IOException("Lakehouse GPU download failed (status %d)", result);
-            }
-            transport.store(used);
-            output += bytes;
-            offset += bytes;
-            length -= bytes;
+        std::string io_err;
+        if (!io->ReadRange(fd, static_cast<uint64_t>(offset), static_cast<uint64_t>(length),
+                           buffer, false, &io_err)) {
+            throw IOException("Lakehouse host async I/O read failed: %s", io_err);
         }
+        const char *used = io->KindName();
+        transport.store(used);
+        SetStorageIoTransport(used);
     }
 };
 
@@ -220,12 +229,11 @@ namespace {
 struct LakehouseHandle final : FileHandle {
     std::shared_ptr<LakehouseFileState> state;
     std::mutex mutex;
-    idx_t position = 0;
+    idx_t position;
 
     LakehouseHandle(FileSystem &owner, const string &name, FileOpenFlags mode,
                     const std::shared_ptr<LakehouseFileState> &source)
-        : FileHandle(owner, name, mode), state(source) {
-    }
+        : FileHandle(owner, name, mode), state(source), position(0) {}
 
     void Close() override {
         std::lock_guard<std::mutex> guard(mutex);
@@ -262,10 +270,11 @@ public:
         return matches;
     }
 
-    unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags flags, optional_ptr<FileOpener>) override {
+    unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags flags,
+                                    optional_ptr<FileOpener>) override {
         if (!flags.OpenForReading() || flags.OpenForWriting() || flags.OpenForAppending() ||
-            flags.CreateFileIfNotExists() || flags.OverwriteExistingFile() || flags.ExclusiveCreate() ||
-            flags.CreatePrivateFile()) {
+            flags.CreateFileIfNotExists() || flags.OverwriteExistingFile() ||
+            flags.ExclusiveCreate() || flags.CreatePrivateFile()) {
             throw IOException("Lakehouse filesystem is read-only");
         }
         auto source = Lookup(path);
@@ -295,7 +304,8 @@ public:
             throw IOException("Negative lakehouse read length");
         }
         auto &source = file.Source();
-        const idx_t amount = std::min<idx_t>(static_cast<idx_t>(bytes), source.size - file.position);
+        const idx_t amount =
+            std::min<idx_t>(static_cast<idx_t>(bytes), source.size - file.position);
         source.ReadAt(buffer, amount, file.position);
         file.position += amount;
         return static_cast<int64_t>(amount);
@@ -350,11 +360,11 @@ public:
     }
 };
 
-}
+} // namespace
 
 void RegisterLakehouseFileSystem(const Connection &con) {
     FileSystem::GetFileSystem(*con.context->db).RegisterSubSystem(make_uniq<LakehouseFileSystem>());
 }
 
-}
-}
+} // namespace tenzza
+} // namespace duckdb

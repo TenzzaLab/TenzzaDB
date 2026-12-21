@@ -123,7 +123,8 @@ inline std::string Decompress(const std::string &codec, const std::string &block
 		        "Avro Snappy CRC mismatch");
 		return output;
 	}
-	mz_stream stream = {};
+	mz_stream stream;
+	std::memset(&stream, 0, sizeof(stream));
 	Require(block.size() <= std::numeric_limits<unsigned>::max(), "oversized deflate input");
 	Require(mz_inflateInit2(&stream, -15) == MZ_OK, "cannot initialize raw deflate");
 	std::unique_ptr<mz_stream, decltype(&mz_inflateEnd)> cleanup(&stream, mz_inflateEnd);
