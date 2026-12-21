@@ -282,6 +282,13 @@ inline bool TryEvalFixedPredsDirectToBitmaskOnGpu(ExecRuntimeState &state,
                                                   ExprLoweringSite site,
                                                   DeviceBuffer &bitmask_out) {
     if (preds.empty() || input.row_count == 0ULL) return false;
+    if (state.disable_specializations && state.forced_variant == "expr.tiny_alu") {
+        throw NotImplementedException(
+            "INELIGIBLE_FORCED_VARIANT: expr.tiny_alu (disabled by TENZZA_DISABLE_SPECIALIZATIONS=1)");
+    }
+    if (state.forced_variant == "expr.e4_microtile" || state.forced_variant == "expr.e5_jit") {
+        return false;
+    }
     const StringExprEngineApiTable &api = GetStringExprEngineApi();
     if (!api.library_loaded || api.expr_eval_vm == nullptr) return false;
     for (size_t i = 0u; i < preds.size(); ++i) {
@@ -333,6 +340,35 @@ inline bool TryEvalFixedPredsDirectToBitmaskOnGpu(ExecRuntimeState &state,
     dst_v.row_count = n;
     dst_v.dtype = TENZZA_DTYPE_BOOL;
     dst_v.storage_kind = TENZZA_STORAGE_FLAT;
+
+    const TenzzaExprEvalTinyAluAccessorFn tiny_fn = GetExprEvalTinyAluFn();
+    const bool allow_tiny_alu =
+        !state.disable_specializations && (tiny_fn != nullptr) &&
+        (state.forced_variant.empty() || state.forced_variant == "expr.tiny_alu");
+    if (allow_tiny_alu) {
+        const int32_t trc = tiny_fn(&lowered.program, &in_views[0],
+                                    static_cast<uint32_t>(in_views.size()), nullptr, &dst_v,
+                                    state.device_id);
+        if (trc == TENZZA_EXPR_OK) {
+            state.RecordVariant("expr.tiny_alu", "expression_get");
+            state.RecordKernelLaunch(1ULL);
+            bitmask_out = std::move(bits);
+            return true;
+        }
+        if (trc == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) {
+            throw OutOfRangeException("Overflow in GPU direct-bitmask predicate evaluation");
+        }
+        if (state.forced_variant == "expr.tiny_alu") {
+            return false;
+        }
+        std::memset(&dst_v, 0, sizeof(dst_v));
+        dst_v.d_data = nullptr;
+        dst_v.d_valid_bits = bits.As<uint64_t>();
+        dst_v.row_count = n;
+        dst_v.dtype = TENZZA_DTYPE_BOOL;
+        dst_v.storage_kind = TENZZA_STORAGE_FLAT;
+    }
+
     const int32_t rc = api.expr_eval_vm(&lowered.program, &in_views[0],
                                         static_cast<uint32_t>(in_views.size()), nullptr, 0u,
                                         &dst_v, state.device_id);

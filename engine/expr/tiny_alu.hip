@@ -152,26 +152,54 @@ __device__ __forceinline__ void CopyTinyProgV2ToShared(
     __syncthreads();
 }
 
-// Wave32/wave64-safe LSB-first validity/bool bitmask packer (256 rows -> 4 uint64_t words).
-__device__ __forceinline__ void PackBlockBits256(uint8_t *s_bits, uint8_t bit_flag,
+// Portable wave-ballot LSB-first validity/bool bitmask packer (256 rows -> 4 uint64_t words).
+// Caller provides a double-buffered `s_warp_masks` (8 x uint32_t per phase) and
+// passes bit_flag = 0 for out-of-range rows so all threads execute unconditionally.
+__device__ __forceinline__ void PackBlockBits256(uint32_t *s_warp_masks, uint8_t bit_flag,
                                                  uint64_t block_row, uint64_t total_rows,
                                                  uint64_t *dst_bits) {
     if (dst_bits == nullptr) return;
     const uint32_t tid = threadIdx.x;
-    s_bits[tid] = bit_flag;
+    const int pred = (bit_flag != 0u) ? 1 : 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (warpSize == 64) {
+        const uint64_t word = static_cast<uint64_t>(__ballot(pred));
+        if ((tid & 63u) == 0u) {
+            const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid >> 6u);
+            if ((word_idx << 6u) < total_rows) {
+                dst_bits[word_idx] = word;
+            }
+        }
+    } else {
+        const uint32_t m = static_cast<uint32_t>(__ballot(pred));
+        if ((tid & 31u) == 0u) {
+            s_warp_masks[tid >> 5u] = m;
+        }
+        __syncthreads();
+        if (tid < 4u) {
+            const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid);
+            if ((word_idx << 6u) < total_rows) {
+                const uint64_t lo = static_cast<uint64_t>(s_warp_masks[tid * 2u]);
+                const uint64_t hi = static_cast<uint64_t>(s_warp_masks[tid * 2u + 1u]);
+                dst_bits[word_idx] = lo | (hi << 32u);
+            }
+        }
+    }
+#else
+    const uint32_t m = __ballot_sync(0xFFFFFFFFu, pred);
+    if ((tid & 31u) == 0u) {
+        s_warp_masks[tid >> 5u] = m;
+    }
     __syncthreads();
     if (tid < 4u) {
         const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid);
         if ((word_idx << 6u) < total_rows) {
-            uint64_t word = 0ULL;
-            const uint32_t base = tid * 64u;
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                if (s_bits[base + b] != 0u) word |= (1ULL << b);
-            }
-            dst_bits[word_idx] = word;
+            const uint64_t lo = static_cast<uint64_t>(s_warp_masks[tid * 2u]);
+            const uint64_t hi = static_cast<uint64_t>(s_warp_masks[tid * 2u + 1u]);
+            dst_bits[word_idx] = lo | (hi << 32u);
         }
     }
-    __syncthreads();
+#endif
 }
 
 template <bool kHasCompressed, bool kBitmaskOut>
@@ -184,7 +212,7 @@ __global__ void EvalTinyAluV2Kernel(
     __shared__ tenzza::expr::tiny::TinyAluProgV2 s_prog;
     __shared__ std::conditional_t<kHasCompressed, tenzza::expr::BlockFixedSegCache, EmptySegCache>
         s_cache;
-    __shared__ uint8_t s_bits[kBlockThreads];
+    __shared__ uint32_t s_warp_masks[2][8];
 
     CopyTinyProgV2ToShared(d_prog, s_prog);
 
@@ -195,6 +223,7 @@ __global__ void EvalTinyAluV2Kernel(
     uint32_t local_ovf = 0u;
     uint32_t local_null = 0u;
     uint32_t local_fb = 0u;
+    uint32_t pack_phase = 0u;
 
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
          block_row < row_count; block_row += block_stride) {
@@ -263,9 +292,14 @@ __global__ void EvalTinyAluV2Kernel(
                 }
             }
         }
-        PackBlockBits256(s_bits, bit_flag, block_row, row_count, dst_valid);
+        PackBlockBits256(s_warp_masks[pack_phase & 1u], bit_flag, block_row, row_count, dst_valid);
+        pack_phase ^= 1u;
         if constexpr (kHasCompressed) {
-            if (dst_valid == nullptr) __syncthreads();
+            bool need_sync = (dst_valid == nullptr);
+#if defined(__HIP_PLATFORM_AMD__)
+            if (warpSize == 64) need_sync = true;
+#endif
+            if (need_sync) __syncthreads();
         }
     }
 
@@ -291,8 +325,11 @@ inline bool NormalizeCompiledDecDiv(const TenzzaExprProgramDesc &src,
         if (dt == TENZZA_DTYPE_I32 && ma > static_cast<uint64_t>(INT32_MAX)) {
             ma = static_cast<uint64_t>(INT32_MAX);
         }
-        compiled.instrs[pc].aux = static_cast<uint8_t>(ins.imm_i64);
-        compiled.instrs[pc].imm = ma;
+        if (pc < compiled.num_instrs &&
+            compiled.instrs[pc].op == tenzza::expr::tiny::TINY2_DEC64_DIV_K) {
+            compiled.instrs[pc].aux = static_cast<uint8_t>(ins.imm_i64);
+            compiled.instrs[pc].imm = ma;
+        }
     }
     return true;
 }

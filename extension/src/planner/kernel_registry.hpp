@@ -123,6 +123,7 @@ struct PhysicalKernelDescriptor {
     int32_t priority;
     bool supports_cpu;
     bool supports_compressed;
+    bool is_specialization;
     KernelPredicateFn is_eligible;
     KernelCostFn estimate_cost_us;
     std::string description;
@@ -133,6 +134,7 @@ struct PhysicalKernelDescriptor {
           priority(0),
           supports_cpu(false),
           supports_compressed(false),
+          is_specialization(false),
           is_eligible(nullptr),
           estimate_cost_us(nullptr) {}
 };

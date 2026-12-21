@@ -881,7 +881,7 @@ bool TryEvalStoreScanFiltersToSelection(
             }
             if (defer_select_nonzero_for_lazy_mask && bitmask_out_or_null != nullptr &&
                 co.has_surviving &&
-                (co.surviving > src.total_rows / 4ULL ||
+                (co.surviving > src.total_rows / 16ULL ||
                  (allow_varchar_lazy_mask && co.surviving > kLazyVarcharBitmaskMinRows))) {
                 has_selection_out = true;
                 surviving_out = co.surviving;
@@ -955,7 +955,7 @@ bool TryEvalStoreScanFiltersToSelection(
                         d_surv_ids_out.Reset();
                         return true;
                     }
-                    if (popcnt_surv > src.total_rows / 4ULL ||
+                    if (popcnt_surv > src.total_rows / 16ULL ||
                         (allow_varchar_lazy_mask && popcnt_surv > kLazyVarcharBitmaskMinRows)) {
                         has_selection_out = true;
                         surviving_out = popcnt_surv;
@@ -1034,7 +1034,7 @@ bool TryEvalStoreScanFiltersToSelection(
                     d_surv_ids_out.Reset();
                     return true;
                 }
-                if (popcnt_surv > src.total_rows / 4ULL ||
+                if (popcnt_surv > src.total_rows / 16ULL ||
                     (allow_varchar_lazy_mask && popcnt_surv > kLazyVarcharBitmaskMinRows)) {
                     has_selection_out = true;
                     surviving_out = popcnt_surv;
@@ -1073,7 +1073,7 @@ bool TryEvalStoreScanFiltersToSelection(
                     *pred_out_or_null = std::move(pred);
                     return true;
                 }
-                if (popcnt_surv > src.total_rows / 4ULL ||
+                if (popcnt_surv > src.total_rows / 16ULL ||
                     (allow_varchar_lazy_mask && popcnt_surv > kLazyVarcharBitmaskMinRows)) {
                     has_selection_out = true;
                     surviving_out = popcnt_surv;
@@ -1208,7 +1208,7 @@ bool TryExecuteStoreScanOrFilter(ExecRuntimeState &state, const ExecNode &scan_n
     const bool keep_lazy_bitmask =
         has_sel && allow_rowid_lazy && !prefer_selective_cold_out && surviving > 0ULL &&
         has_lazy_mask_source &&
-        ((src.total_rows > 4096ULL && surviving > src.total_rows / 4ULL) ||
+        ((src.total_rows > 4096ULL && surviving > src.total_rows / 16ULL) ||
          (allow_lazy_varchar_mask && any_varchar_out && surviving > varchar_lazy_min));
 
     auto emit_lazy_bitmask_table = [&]() -> bool {

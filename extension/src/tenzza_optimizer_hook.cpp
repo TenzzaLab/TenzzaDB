@@ -602,14 +602,19 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
     };
     const bool require_native = IsTenzzaRequired(input.context);
     const auto fusion_policy = GetTenzzaFusionPolicy(input.context);
+    const bool spec_disabled = IsTenzzaSpecializationsDisabled(input.context);
     const std::string forced_variant = KernelSelector::ActiveForcedVariantEnv();
 
     bool forced_unknown = false;
     bool forced_known = false;
+    bool forced_disabled_by_spec = false;
     PhysicalKernelDescriptor forced_desc;
     if (!forced_variant.empty()) {
         if (registry.FindById(forced_variant, forced_desc)) {
             forced_known = true;
+            if (spec_disabled && forced_desc.is_specialization) {
+                forced_disabled_by_spec = true;
+            }
         } else {
             forced_unknown = true;
         }
@@ -651,7 +656,14 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                 if (semantic_filters.complete) {
                     MarkOptimizerDerivedJoinRangeFilters(*active_plan, semantic_filters);
                 }
-                if (!forced_unknown) {
+                if (forced_disabled_by_spec) {
+                    state->CapturePlanDecision(
+                        epoch,
+                        TenzzaSupportDecision(
+                            false, TenzzaSupportCode::UNSUPPORTED_EXPRESSION,
+                            "INELIGIBLE_FORCED_VARIANT: " + forced_variant +
+                                " (disabled by TENZZA_DISABLE_SPECIALIZATIONS=1)"));
+                } else if (!forced_unknown) {
                     const bool gpu_ready_now = NativeEngineBackend::IsFastScanReadyNow();
                     const bool is_meta_shape = CanBeCleanStorageMetadataOnlyShape(*active_plan);
                     if (is_meta_shape || (forced_variant.empty() && !gpu_ready_now)) {
@@ -668,7 +680,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                                     cpu_plan->kind == TzdbCpuPlanKind::EMPTY_RESULT;
                                 if (forced_variant.empty()) {
                                     if (!is_const_or_empty) {
-                                        if (!IsTenzzaSpecializationsDisabled(input.context)) {
+                                        if (!spec_disabled) {
                                             cpu_plan->storage_metadata_only = true;
                                             cpu_plan->constant_values = std::move(meta_values);
                                             claim_cpu_plan = true;
@@ -688,7 +700,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                                                forced_variant == "scan.empty" && device_ok) {
                                         cpu_plan->forced_variant = forced_variant;
                                         claim_cpu_plan = true;
-                                    } else if (!is_const_or_empty &&
+                                    } else if (!spec_disabled && !is_const_or_empty &&
                                                forced_variant == "agg.u1_storage_minmax" &&
                                                device_ok) {
                                         cpu_plan->storage_metadata_only = true;
@@ -732,7 +744,7 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
 
     capture_plan_json_once();
 
-    if (whole_query_claimed || provenance_rejected || forced_unknown) {
+    if (whole_query_claimed || provenance_rejected || forced_unknown || forced_disabled_by_spec) {
         return;
     }
 
@@ -933,9 +945,13 @@ RebindQueryInfo TenzzaClientContextState::OnFinalizePrepare(
         PhysicalKernelDescriptor forced_desc;
         const bool forced_known = registry.FindById(forced_variant, forced_desc);
         const bool is_cpu_device = NormalizeTenzzaDevice(GetTenzzaDevice(context)) == "cpu";
+        const bool spec_disabled = IsTenzzaSpecializationsDisabled(context);
         string forced_fail_detail;
         if (!forced_known) {
             forced_fail_detail = "UNKNOWN_PHYSICAL_VARIANT: " + forced_variant;
+        } else if (spec_disabled && forced_desc.is_specialization) {
+            forced_fail_detail = "INELIGIBLE_FORCED_VARIANT: " + forced_variant +
+                                 " (disabled by TENZZA_DISABLE_SPECIALIZATIONS=1)";
         } else if (is_cpu_device && !forced_desc.supports_cpu) {
             forced_fail_detail = "INELIGIBLE_FORCED_VARIANT: " + forced_variant;
         } else if (decision.message.find("INELIGIBLE_FORCED_VARIANT") != string::npos) {

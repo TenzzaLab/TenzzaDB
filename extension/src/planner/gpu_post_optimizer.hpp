@@ -22,6 +22,7 @@ struct ExecNode;
 
 struct GpuPostOptStats {
     uint32_t compress_shells_stripped;
+    uint32_t small_in_joins_folded;
     uint32_t joins_reordered;
     uint32_t star_zeromat_marked;
     uint32_t sip_pushdowns_marked;
@@ -30,6 +31,7 @@ struct GpuPostOptStats {
 
     GpuPostOptStats()
         : compress_shells_stripped(0u),
+          small_in_joins_folded(0u),
           joins_reordered(0u),
           star_zeromat_marked(0u),
           sip_pushdowns_marked(0u),
