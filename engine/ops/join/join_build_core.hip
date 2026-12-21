@@ -356,6 +356,7 @@ int32_t BuildJoinKeyColumnDev(const TenzzaColumnView &col, uint64_t rows, uint8_
             out.str.offsets = vd.d_dict_off;
             out.str.lengths = vd.d_dict_len;
             out.str.dict_codes = vd.d_row_codes;
+            out.str.dict_cardinality = vd.num_unique;
             out.str.encoding_kind = 1u;
         }
         return TENZZA_JOIN_OK;

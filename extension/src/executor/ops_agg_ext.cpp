@@ -52,6 +52,11 @@ void PrepareNestedExtAggRewrite(ExecRuntimeState &state, const DeviceTable &work
                                 std::vector<int32_t> &nested_agg_orig_col,
                                 std::vector<DeviceColumn> &nested_row_id_holders,
                                 bool &eff_batch_has_ext);
+uint64_t ComputeSafeHighCardGroupCap(int32_t device_id, uint64_t eff_input_rows,
+                                     uint64_t estimated_ndv, bool has_limit, uint32_t num_keys,
+                                     uint32_t num_aggs, bool all_fixed_keys_and_aggs,
+                                     uint64_t bytes_per_group, uint64_t default_cap,
+                                     uint64_t initial_floor);
 } // namespace ops_detail
 
 namespace {
@@ -586,18 +591,24 @@ void RunExtendedAggBatchWithRetry(
     // one output tile so a small underestimate need not repeat a full scan.
     const uint64_t initial_floor = batch_has_ext && plan.num_keys > 1u ? 256ULL : 64ULL;
 
+    bool need_rep_ids = false, all_fixed_out = true;
+    uint64_t out_bpg = 0ULL;
+    for (uint32_t k = 0u; k < plan.num_keys; ++k) {
+        if (key_specs[k].col_idx < encoded_nested_col.size() && encoded_nested_col[key_specs[k].col_idx] != 0u) need_rep_ids = true;
+        const TenzzaDType kdt = eff_cols[key_specs[k].col_idx]->dtype;
+        if (kdt == TENZZA_DTYPE_VARCHAR || IsNativeNestedDType(kdt)) all_fixed_out = false;
+        out_bpg += (kdt == TENZZA_DTYPE_I128) ? 17ULL : 9ULL;
+    }
+    for (uint32_t a = 0u; a < plan.num_aggs; ++a) {
+        const TenzzaDType adt = eff_out_agg_dtypes[a];
+        if (adt == TENZZA_DTYPE_VARCHAR || IsNativeNestedDType(adt)) all_fixed_out = false;
+        out_bpg += (adt == TENZZA_DTYPE_I128) ? 17ULL : 9ULL;
+    }
     uint64_t cap_groups = 1ULL;
-    if (plan.num_keys == 0u) {
-        cap_groups = 1ULL;
-    } else if (ndv_hint > 0ULL) {
-        const uint64_t kMaxInitCap = 4194304ULL;
-        cap_groups = std::min<uint64_t>(
-            max_possible_groups,
-            std::max<uint64_t>(initial_floor, std::min<uint64_t>(ndv_hint + (ndv_hint >> 2u), kMaxInitCap)));
-    } else {
-        cap_groups = std::min<uint64_t>(
-            max_possible_groups,
-            std::max<uint64_t>(64ULL, std::min<uint64_t>(eff_rows, 1048576ULL)));
+    if (plan.num_keys > 0u) {
+        cap_groups = ops_detail::ComputeSafeHighCardGroupCap(
+            state.device_id, eff_rows, ndv_hint, false, plan.num_keys, plan.num_aggs,
+            all_fixed_out, out_bpg + (need_rep_ids ? 4ULL : 0ULL), 1048576ULL, initial_floor);
     }
 
     const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;
@@ -612,7 +623,8 @@ void RunExtendedAggBatchWithRetry(
                                              : 0ULL);
         if (batch_has_ext && plan.num_keys > 1u && plan.ndv_hint && plan.ndv_hint < initial_floor)
             plan.ndv_hint = std::min<uint64_t>(max_possible_groups, initial_floor);
-        d_rep_row_ids.Allocate(cap_groups * sizeof(uint32_t), state.device_id);
+        if (need_rep_ids) d_rep_row_ids.Allocate(cap_groups * sizeof(uint32_t), state.device_id);
+        else d_rep_row_ids.Reset();
 
         auto compute_vcap = [&](const DeviceColumn *src_col, uint64_t explicit_cap) -> uint64_t {
             const bool src_exact =
@@ -691,7 +703,7 @@ void RunExtendedAggBatchWithRetry(
 
         std::memset(&final_res, 0, sizeof(final_res));
         final_res.capacity_groups = cap_groups;
-        final_res.d_rep_row_ids_out = d_rep_row_ids.As<uint32_t>();
+        final_res.d_rep_row_ids_out = need_rep_ids ? d_rep_row_ids.As<uint32_t>() : nullptr;
         final_res.out_key_cols = out_key_views.empty() ? nullptr : &out_key_views[0];
         final_res.out_agg_cols = out_agg_views.empty() ? nullptr : &out_agg_views[0];
 

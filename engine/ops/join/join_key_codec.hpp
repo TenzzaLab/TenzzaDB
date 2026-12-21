@@ -603,6 +603,52 @@ TENZZA_JCODEC_HD inline uint64_t HashMultiKeyRow(const JoinKeyColumnDevice *keys
     return (h == 0ULL) ? 1ULL : h;
 }
 
+// ---------------------------------------------------------------------------
+// Small-Build Single-VARCHAR Fast Pre-Filter & Dict-Domain Pre-Probe Helpers
+// ---------------------------------------------------------------------------
+
+struct SmallVarcharBuildFilter {
+    uint64_t len_mask;  // bit L set iff build contains a non-null string of decoded length L < 64
+    uint32_t min_len;   // minimum decoded length among non-null build strings
+    uint32_t max_len;   // maximum decoded length among non-null build strings
+    uint8_t has_empty;  // 1 iff build contains a non-null empty string ""
+    uint8_t has_valid;  // 1 iff build contains at least one non-null string
+    uint8_t enabled;    // 1 iff active for small single-VARCHAR build
+    uint8_t _pad[5];
+};
+
+struct VarcharDictPreprobeDesc {
+    const int32_t *d_dict_head;   // -1 = no match, >= 0 = unique build row (kDedup) or HT chain head
+    const uint32_t *d_dict_snext; // chain snext for first node (!kDedup)
+    const uint64_t *d_dict_h64;   // exact single-VARCHAR join hash (!kDedup)
+    const uint32_t *d_ld_prefix;  // [num_segs + 1] for VNative LOCAL_DICT (dict_mode == 4)
+    uint32_t dict_len;            // number of entries in d_dict_head
+    uint8_t dict_mode;            // 0=off, 1=enc1 VDict, 2=enc4 flex VDict, 3=enc5 transient dict, 4=enc4 VNative LOCAL_DICT
+    uint8_t _pad[3];
+};
+
+TENZZA_JCODEC_HD inline uint64_t HashSingleVarcharSpanJoin(const uint8_t *ptr, uint32_t len,
+                                                           const uint64_t *syms,
+                                                           const uint8_t *lens, bool is_fsst) {
+    uint32_t dlen = 0u;
+    uint64_t pref = 0ULL;
+    const uint64_t h = CombineHash64(
+        0x243F6A8885A308D3ULL,
+        HashAndPrefixStringSpan(ptr, len, syms, lens, is_fsst, dlen, pref));
+    return (h == 0ULL) ? 1ULL : h;
+}
+
+TENZZA_JCODEC_HD inline bool SmallVarcharFilterRejects(const SmallVarcharBuildFilter &svf,
+                                                       uint32_t len, bool is_fsst) {
+    if (svf.has_valid == 0u) return true;
+    if (len == 0u) return svf.has_empty == 0u;
+    if (!is_fsst) {
+        if (len < svf.min_len || len > svf.max_len) return true;
+        if (len < 64u && ((svf.len_mask >> len) & 1ULL) == 0ULL) return true;
+    }
+    return false;
+}
+
 TENZZA_JCODEC_HD inline bool FixedKeyValuesEqual(const JoinKeyColumnDevice &bcol, uint64_t brow,
                                                const JoinKeyColumnDevice &pcol, uint64_t prow) {
     if (bcol.dtype != pcol.dtype) {

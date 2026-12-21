@@ -11,21 +11,213 @@ namespace {
 
 #include "ops/join/join_zeromat_finalize.hpp"
 
+__device__ __forceinline__ bool BuildRowMatchesFlatSpan(const JoinKeyColumnDevice &bcol,
+                                                        uint64_t bo, const uint8_t *ep,
+                                                        uint32_t elen) {
+    const uint8_t *bp = nullptr;
+    uint32_t bl = 0u;
+    const uint64_t *bsym = nullptr;
+    const uint8_t *blen = nullptr;
+    bool b_fsst = false;
+    bool b_null = IsSelfValidatingJoinString(bcol.str.encoding_kind) ? false : !KeyRowIsValid(bcol, bo);
+    if (!b_null) ResolveJoinStringSpan(bcol.str, bo, bp, bl, bsym, blen, b_fsst, b_null);
+    if (b_null) return false;
+    return StringSpansEqualExact(bp, bl, bsym, blen, b_fsst, ep, elen, nullptr, nullptr, false);
+}
+
+__global__ void BuildSmallVarcharFilterKernel(const JoinKeyColumnDevice *d_bkeys, uint64_t brows,
+                                              SmallVarcharBuildFilter *d_out) {
+    __shared__ uint32_t s_min[kBlockThreads];
+    __shared__ uint32_t s_max[kBlockThreads];
+    __shared__ uint64_t s_mask[kBlockThreads];
+    __shared__ uint32_t s_flags[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    uint32_t l_min = UINT32_MAX, l_max = 0u, l_flags = 0u;
+    uint64_t l_mask = 0ULL;
+    if (static_cast<uint64_t>(tid) < brows) {
+        const JoinKeyColumnDevice &bcol = d_bkeys[0];
+        const uint8_t *bp = nullptr;
+        uint32_t bl = 0u;
+        const uint64_t *bsym = nullptr;
+        const uint8_t *blen = nullptr;
+        bool b_fsst = false;
+        bool b_null = IsSelfValidatingJoinString(bcol.str.encoding_kind) ? false : !KeyRowIsValid(bcol, tid);
+        if (!b_null) ResolveJoinStringSpan(bcol.str, tid, bp, bl, bsym, blen, b_fsst, b_null);
+        if (!b_null) {
+            const uint32_t dlen = b_fsst ? tenzza::tl::FsstMeasureLen(bp, 0u, bl, blen) : bl;
+            l_flags = 1u | ((dlen == 0u) ? 2u : 0u);
+            l_min = dlen;
+            l_max = dlen;
+            if (dlen < 64u) l_mask = (1ULL << dlen);
+        }
+    }
+    s_min[tid] = l_min;
+    s_max[tid] = l_max;
+    s_mask[tid] = l_mask;
+    s_flags[tid] = l_flags;
+    __syncthreads();
+    for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            if (s_min[tid + s] < s_min[tid]) s_min[tid] = s_min[tid + s];
+            if (s_max[tid + s] > s_max[tid]) s_max[tid] = s_max[tid + s];
+            s_mask[tid] |= s_mask[tid + s];
+            s_flags[tid] |= s_flags[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        SmallVarcharBuildFilter f{};
+        f.len_mask = s_mask[0];
+        f.min_len = s_min[0];
+        f.max_len = s_max[0];
+        f.has_valid = (s_flags[0] & 1u) ? 1u : 0u;
+        f.has_empty = (s_flags[0] & 2u) ? 1u : 0u;
+        f.enabled = 1u;
+        *d_out = f;
+    }
+}
+
+__global__ void ScanVNativeLocalDictPrefixKernel(tenzza::storage::internal::VNativeColView vn,
+                                                 uint32_t *d_ld_prefix, uint32_t *d_total_out) {
+    if (blockIdx.x != 0u || threadIdx.x != 0u) return;
+    uint32_t tot = 0u;
+    bool ovf = false;
+    for (uint32_t s = 0u; s < vn.num_segs; ++s) {
+        d_ld_prefix[s] = tot;
+        const auto &seg = vn.d_segs[s];
+        if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+            if (seg.num_entries > 2097152u - tot) {
+                ovf = true;
+                break;
+            }
+            tot += seg.num_entries;
+        }
+    }
+    d_ld_prefix[vn.num_segs] = ovf ? 0u : tot;
+    *d_total_out = ovf ? 0xFFFFFFFFu : tot;
+}
+
+template <bool kDirBkt, bool kDedup>
+__global__ void PreprobeVarcharDictKernel(const JoinKeyColumnDevice *d_bkeys,
+                                          const JoinKeyColumnDevice *d_pkeys, uint8_t dict_mode,
+                                          uint32_t dict_len, const uint32_t *d_ld_prefix,
+                                          const JoinHashSlot16 *d_slots, uint64_t cap_mask,
+                                          const uint32_t *d_dup_next, const uint64_t *d_dir_hashes,
+                                          const SmallVarcharBuildFilter *d_svf_or_null,
+                                          int32_t *d_dict_head, uint32_t *d_dict_snext,
+                                          uint64_t *d_dict_h64) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    const JoinKeyColumnDevice &bcol = d_bkeys[0];
+    const JoinKeyColumnDevice &pcol = d_pkeys[0];
+    for (uint64_t e64 = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; e64 < dict_len;
+         e64 += stride) {
+        const uint32_t e = static_cast<uint32_t>(e64);
+        const uint8_t *ep = nullptr;
+        uint32_t elen = 0u;
+        if (dict_mode == 1u) {
+            if (e > 0u) {
+                const uint32_t off = pcol.str.offsets[e];
+                elen = pcol.str.lengths ? pcol.str.lengths[e] : (pcol.str.offsets[e + 1u] - off);
+                ep = (elen > 0u && pcol.str.char_arr) ? (pcol.str.char_arr + off) : nullptr;
+            }
+        } else if (dict_mode == 2u) {
+            if (e > 0u) {
+                const auto &fl = pcol.str.flex;
+                elen = fl.d_dict_len[e];
+                ep = (elen > 0u) ? (fl.d_dict_bytes + fl.d_dict_off[e]) : nullptr;
+            }
+        } else if (dict_mode == 3u) {
+            const uint32_t off = pcol.str.offsets[e];
+            elen = pcol.str.lengths ? pcol.str.lengths[e] : (pcol.str.offsets[e + 1u] - off);
+            ep = (elen > 0u && pcol.str.char_arr) ? (pcol.str.char_arr + off) : nullptr;
+        } else if (dict_mode == 4u) {
+            const auto &vn = pcol.str.flex.vn;
+            uint32_t lo = 0u, hi = vn.num_segs;
+            while (lo + 1u < hi) {
+                const uint32_t mid = lo + ((hi - lo) >> 1u);
+                if (d_ld_prefix[mid] <= e) lo = mid;
+                else hi = mid;
+            }
+            const auto &seg = vn.d_segs[lo];
+            const uint32_t code = e - d_ld_prefix[lo];
+            const auto sp = tenzza::tl::VarcharNativeReadLocalDictEntry(
+                code, seg.num_entries, seg.empty_code, seg.bytes_len,
+                vn.d_idx ? (vn.d_idx + seg.idx_off) : nullptr,
+                vn.d_bytes ? (vn.d_bytes + seg.bytes_off) : nullptr);
+            ep = sp.ptr;
+            elen = sp.len;
+        }
+        if (d_svf_or_null != nullptr && d_svf_or_null->enabled != 0u &&
+            SmallVarcharFilterRejects(*d_svf_or_null, elen, false)) {
+            d_dict_head[e] = -1;
+            continue;
+        }
+        const uint64_t h64 = HashSingleVarcharSpanJoin(ep, elen, nullptr, nullptr, false);
+        if constexpr (kDedup) {
+            int32_t match_b = -1;
+            for (uint64_t pos = h64 & cap_mask;; pos = (pos + 1ULL) & cap_mask) {
+                const JoinHashSlot16 sl = d_slots[pos];
+                if (sl.hash64 == 0ULL) break;
+                if (sl.hash64 == h64 && BuildRowMatchesFlatSpan(bcol, sl.build_row_id, ep, elen)) {
+                    match_b = static_cast<int32_t>(sl.build_row_id);
+                    break;
+                }
+            }
+            d_dict_head[e] = match_b;
+        } else {
+            uint32_t head = kEmptyRowId, snext = kNoNextDup;
+            if constexpr (kDirBkt) {
+                const JoinHashSlot16 sl = d_slots[h64 & cap_mask];
+                head = sl.build_row_id;
+                snext = sl.next_dup;
+                if (head != kEmptyRowId && snext == kNoNextDup && sl.hash64 != h64) head = kEmptyRowId;
+            } else {
+                head = LookupOpenAddr(d_slots, cap_mask, h64, snext);
+            }
+            bool any_eq = false;
+            for (uint32_t cur = head; cur != kEmptyRowId; cur = (cur == head) ? snext : d_dup_next[cur]) {
+                if constexpr (kDirBkt) {
+                    if (d_dir_hashes[cur] != h64) continue;
+                }
+                if (BuildRowMatchesFlatSpan(bcol, cur, ep, elen)) {
+                    any_eq = true;
+                    break;
+                }
+            }
+            if (any_eq) {
+                d_dict_head[e] = static_cast<int32_t>(head);
+                d_dict_snext[e] = snext;
+                d_dict_h64[e] = h64;
+            } else {
+                d_dict_head[e] = -1;
+            }
+        }
+    }
+}
+
 template <bool kSmem, bool kDirBkt, bool kDedup, bool kBitmaskOut, bool kZeroMat>
-__global__ void CoreProbeKernel(CoreProbeParams pm) {
+__global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilter *svf_or_null,
+                                VarcharDictPreprobeDesc dict_pp, uint64_t *mark_valid_bits_out) {
     extern __shared__ uint4 s_dyn_raw[];
     __shared__ uint32_t s_scan[(!kZeroMat && !kBitmaskOut) ? kBlockScanSmemLen : 1u];
-    __shared__ uint8_t s_pass[kBitmaskOut ? kBlockThreads : 1u];
-    __shared__ uint8_t s_packed[kBitmaskOut ? 32u : 1u];
+    __shared__ uint8_t s_pass[(kBitmaskOut || !kZeroMat) ? kBlockThreads : 1u];
+    __shared__ uint8_t s_packed[(kBitmaskOut || !kZeroMat) ? 32u : 1u];
+    __shared__ uint32_t s_mark_w32[(!kZeroMat && !kBitmaskOut) ? 8u : 1u];
+    __shared__ SmallVarcharBuildFilter s_svf;
     __shared__ uint64_t s_pruned[kBlockThreads];
     __shared__ uint64_t s_base;
     __shared__ uint32_t s_aborted;
     JoinHashSlot16 *s_slots = kSmem ? reinterpret_cast<JoinHashSlot16 *>(s_dyn_raw) : nullptr;
+    if (threadIdx.x == 0u) {
+        if (svf_or_null != nullptr) s_svf = *svf_or_null;
+        else s_svf = SmallVarcharBuildFilter{};
+    }
     if constexpr (kSmem) {
         const uint32_t cap = static_cast<uint32_t>(pm.cap_mask + 1ULL);
         for (uint32_t i = threadIdx.x; i < cap; i += kBlockThreads) s_slots[i] = pm.slots[i];
-        __syncthreads();
     }
+    __syncthreads();
+    const bool svf_on = (s_svf.enabled != 0u);
     ZeroMatBlockPreAgg zm_pre{};
     if constexpr (kZeroMat) {
         uint8_t *s_zm_raw =
@@ -35,6 +227,10 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
     }
     const bool single_fixed =
         (pm.nk == 1u && IsFixed64JoinKeyDType(pm.pkeys[0].dtype) && pm.ndf_mask == 0u &&
+         pm.pkeys[0].is_not_distinct_from == 0u && pm.bkeys[0].is_not_distinct_from == 0u);
+    const bool single_varchar =
+        (pm.nk == 1u && pm.pkeys[0].dtype == TENZZA_DTYPE_VARCHAR &&
+         pm.bkeys[0].dtype == TENZZA_DTYPE_VARCHAR && pm.ndf_mask == 0u &&
          pm.pkeys[0].is_not_distinct_from == 0u && pm.bkeys[0].is_not_distinct_from == 0u);
     const JoinFixedKeyView pkey0 =
         single_fixed ? MakeJoinFixedKeyView(pm.pkeys[0]) : JoinFixedKeyView{};
@@ -67,21 +263,115 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
         uint32_t emit = 0u, head = kEmptyRowId, snext = kNoNextDup;
         int32_t first_b = -1; uint64_t ph = 0ULL, probe_k0 = 0ULL;
         bool keep = false;
+        bool mark_valid = false;
 
         if (row_alive) {
             bool nr = false, saw_rnull = false; uint32_t mcnt = 0u;
             bool skip = (pm.build_rows == 0ULL);
+            bool used_dict_pp = false;
+            int32_t dict_head_val = -1;
+            uint32_t dict_snext_val = kNoNextDup;
             if (!skip) {
                 if (single_fixed) {
                     probe_k0 = ReadCanonicalFixedKey64Fast(pkey0, prow, nr);
                     if (nr) skip = true;
                     else ph = HashSingleFixedKey(probe_k0);
+                } else if (single_varchar) {
+                    const JoinKeyColumnDevice &pk0 = pm.pkeys[0];
+                    if (dict_pp.dict_mode != 0u) {
+                        uint32_t d_idx = 0u;
+                        bool d_ok = false;
+                        if (dict_pp.dict_mode == 1u) {
+                            const uint32_t code = pk0.str.dict_codes[prow];
+                            d_idx = (code < dict_pp.dict_len) ? code : 0u;
+                            d_ok = true;
+                        } else if (dict_pp.dict_mode == 2u) {
+                            uint64_t r_id = prow;
+                            if (pk0.str.flex.d_row_ids != nullptr) {
+                                const int32_t m = pk0.str.flex.d_row_ids[prow];
+                                if (m < 0) { nr = true; skip = true; }
+                                else r_id = static_cast<uint64_t>(m);
+                            }
+                            if (!skip) {
+                                const uint32_t code = pk0.str.flex.d_dict_codes[r_id];
+                                if (code == 0xFFFFFFFFu) { nr = true; skip = true; }
+                                else { d_idx = (code < dict_pp.dict_len) ? code : 0u; d_ok = true; }
+                            }
+                        } else if (dict_pp.dict_mode == 3u) {
+                            uint32_t code = 0u;
+                            if (!ResolveTransientDictCodeJoin(pk0.str, prow, code)) { nr = true; skip = true; }
+                            else if (code < dict_pp.dict_len) { d_idx = code; d_ok = true; }
+                        } else if (dict_pp.dict_mode == 4u) {
+                            uint64_t r_id = prow;
+                            if (pk0.str.flex.d_row_ids != nullptr) {
+                                const int32_t m = pk0.str.flex.d_row_ids[prow];
+                                if (m < 0) { nr = true; skip = true; }
+                                else r_id = static_cast<uint64_t>(m);
+                            }
+                            if (!skip) {
+                                const auto &vn = pk0.str.flex.vn;
+                                uint32_t r_in_seg = 0u;
+                                const uint32_t seg_idx = tenzza::storage::internal::FindVNativeSegDev(vn, r_id, r_in_seg);
+                                if (seg_idx == 0xFFFFFFFFu) {
+                                    nr = true; skip = true;
+                                } else {
+                                    const auto &seg = vn.d_segs[seg_idx];
+                                    if (seg.encoding == TENZZA_VNATIVE_SEG_LOCAL_DICT) {
+                                        const uint64_t *vw = (seg.valid_kind == TENZZA_VALID_BITMASK && vn.d_valid_bits)
+                                                                 ? (vn.d_valid_bits + (seg.valid_off >> 3u))
+                                                                 : nullptr;
+                                        if (!tenzza::tl::ValidityBitIsValid(seg.valid_kind, vw, r_in_seg)) {
+                                            nr = true; skip = true;
+                                        } else {
+                                            const uint32_t code = tenzza::tl::UnpackBitpackedU32(
+                                                vn.d_packed + seg.packed_off, r_in_seg, seg.bit_width);
+                                            if (code < seg.num_entries) {
+                                                d_idx = dict_pp.d_ld_prefix[seg_idx] + code;
+                                                d_ok = (d_idx < dict_pp.dict_len);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (d_ok && !skip) {
+                            used_dict_pp = true;
+                            dict_head_val = dict_pp.d_dict_head[d_idx];
+                            if (dict_head_val < 0) {
+                                skip = true;
+                            } else if constexpr (!kDedup) {
+                                dict_snext_val = dict_pp.d_dict_snext[d_idx];
+                                ph = dict_pp.d_dict_h64[d_idx];
+                            }
+                        }
+                    }
+                    if (!used_dict_pp && !skip) {
+                        const uint8_t *pp = nullptr;
+                        uint32_t plen = 0u;
+                        const uint64_t *psym = nullptr;
+                        const uint8_t *plen_arr = nullptr;
+                        bool p_fsst = false;
+                        bool p_null = IsSelfValidatingJoinString(pk0.str.encoding_kind)
+                                          ? false
+                                          : !KeyRowIsValid(pk0, prow);
+                        if (!p_null) {
+                            ResolveJoinStringSpan(pk0.str, prow, pp, plen, psym, plen_arr, p_fsst, p_null);
+                        }
+                        if (p_null) {
+                            nr = true;
+                            skip = true;
+                        } else if (svf_on && SmallVarcharFilterRejects(s_svf, plen, p_fsst)) {
+                            skip = true;
+                        } else {
+                            ph = HashSingleVarcharSpanJoin(pp, plen, psym, plen_arr, p_fsst);
+                        }
+                    }
                 } else {
                     ph = HashMultiKeyRowCold(pm.pkeys, pm.nk, pm.ndf_mask, prow, nr);
                     if (nr) skip = true;
                 }
             }
-            if (!skip && pm.bloom.enabled) {
+            if (!skip && pm.bloom.enabled && !used_dict_pp) {
                 bool bpass = true;
                 if (single_fixed) {
                     if (pm.bloom.has_zonemap && pm.bloom.build_row_count == 0ULL) {
@@ -101,35 +391,53 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
             }
             if (!skip) {
                 if constexpr (kDedup) {
-                    for (uint64_t pos = ph & pm.cap_mask;; pos = (pos + 1ULL) & pm.cap_mask) {
-                        const JoinHashSlot16 sl = ht[pos];
-                        if (sl.hash64 == 0ULL) break;
-                        if (sl.hash64 == ph) {
-                            const uint64_t bo = static_cast<uint64_t>(sl.build_row_id);
-                            const bool eq = single_fixed
-                                ? (LoadCanonicalFixedKey64Fast(bkey0, bo) == probe_k0)
-                                : VerifyJoinRowPairExactCold(pm.bkeys, bo, pm.pkeys, prow, pm.nk, pm.ndf_mask);
-                            if (eq) {
-                                first_b = static_cast<int32_t>(bo);
-                                mcnt = 1u;
-                                if constexpr (kZeroMat) {
-                                    if (pm.join_kind != TENZZA_JOIN_ANTI && pm.join_kind != TENZZA_JOIN_MARK &&
-                                        pm.join_kind != TENZZA_JOIN_SINGLE) {
-                                        const int32_t rids[2] = {first_b, static_cast<int32_t>(prow)};
-                                        AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
-                                        ++my_out_cnt;
+                    if (used_dict_pp) {
+                        first_b = dict_head_val;
+                        mcnt = 1u;
+                        if constexpr (kZeroMat) {
+                            if (pm.join_kind != TENZZA_JOIN_ANTI && pm.join_kind != TENZZA_JOIN_MARK &&
+                                pm.join_kind != TENZZA_JOIN_SINGLE) {
+                                const int32_t rids[2] = {first_b, static_cast<int32_t>(prow)};
+                                AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
+                                ++my_out_cnt;
+                            }
+                        }
+                    } else {
+                        for (uint64_t pos = ph & pm.cap_mask;; pos = (pos + 1ULL) & pm.cap_mask) {
+                            const JoinHashSlot16 sl = ht[pos];
+                            if (sl.hash64 == 0ULL) break;
+                            if (sl.hash64 == ph) {
+                                const uint64_t bo = static_cast<uint64_t>(sl.build_row_id);
+                                const bool eq = single_fixed
+                                    ? (LoadCanonicalFixedKey64Fast(bkey0, bo) == probe_k0)
+                                    : VerifyJoinRowPairExactCold(pm.bkeys, bo, pm.pkeys, prow, pm.nk, pm.ndf_mask);
+                                if (eq) {
+                                    first_b = static_cast<int32_t>(bo);
+                                    mcnt = 1u;
+                                    if constexpr (kZeroMat) {
+                                        if (pm.join_kind != TENZZA_JOIN_ANTI && pm.join_kind != TENZZA_JOIN_MARK &&
+                                            pm.join_kind != TENZZA_JOIN_SINGLE) {
+                                            const int32_t rids[2] = {first_b, static_cast<int32_t>(prow)};
+                                            AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
+                                            ++my_out_cnt;
+                                        }
                                     }
+                                    break;
                                 }
-                                break;
                             }
                         }
                     }
                 } else {
-                    if constexpr (kDirBkt) {
+                    if (used_dict_pp) {
+                        head = static_cast<uint32_t>(dict_head_val);
+                        snext = dict_snext_val;
+                    } else if constexpr (kDirBkt) {
                         const JoinHashSlot16 sl = ht[ph & pm.cap_mask];
                         head = sl.build_row_id; snext = sl.next_dup;
                         if (head != kEmptyRowId && snext == kNoNextDup && sl.hash64 != ph) head = kEmptyRowId;
-                    } else head = LookupOpenAddr(ht, pm.cap_mask, ph, snext);
+                    } else {
+                        head = LookupOpenAddr(ht, pm.cap_mask, ph, snext);
+                    }
                     for (uint32_t cur = head; cur != kEmptyRowId; cur = (cur == head) ? snext : pm.dup_next[cur]) {
                         uint64_t bo = 0ULL;
                         const int rv = CheckCandidate<kDirBkt>(pm, cur, ph, prow, single_fixed, bkey0, probe_k0, bo);
@@ -154,7 +462,8 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
             }
             if (pm.join_kind == TENZZA_JOIN_MARK) {
                 pm.mark_vals[prow] = (pm.build_rows > 0ULL && mcnt > 0u) ? 1u : 0u;
-                if (pm.mark_vb) pm.mark_vb[prow] = (pm.build_rows == 0ULL || mcnt > 0u || !(nr || b_null || saw_rnull)) ? 1u : 0u;
+                mark_valid = (pm.build_rows == 0ULL || mcnt > 0u || !(nr || b_null || saw_rnull));
+                if (pm.mark_vb) pm.mark_vb[prow] = mark_valid ? 1u : 0u;
             } else if constexpr (kZeroMat) {
                 if ((pm.join_kind == TENZZA_JOIN_SINGLE && mcnt == 1u) ||
                     (mcnt == 0u && (pm.join_kind == TENZZA_JOIN_LEFT || pm.join_kind == TENZZA_JOIN_FULL ||
@@ -172,6 +481,10 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
                      : (pm.join_kind == TENZZA_JOIN_ANTI)                                     ? (mcnt ? 0u : 1u)
                                                                                             : ((mcnt <= 1u) ? 1u : 0u);
             }
+        } else if (act && pm.join_kind == TENZZA_JOIN_MARK) {
+            pm.mark_vals[prow] = 0u;
+            mark_valid = false;
+            if (pm.mark_vb) pm.mark_vb[prow] = 0u;
         }
         if constexpr (kBitmaskOut) {
             s_pass[threadIdx.x] = keep ? 1u : 0u;
@@ -200,30 +513,75 @@ __global__ void CoreProbeKernel(CoreProbeParams pm) {
                 }
             }
             __syncthreads();
-        } else if constexpr (!kZeroMat) if (pm.join_kind != TENZZA_JOIN_MARK) {
-            uint32_t bt = 0u;
-            const uint32_t mo = BlockExclScan256(emit, s_scan, bt);
-            if (threadIdx.x == 0u) s_base = bt ? static_cast<uint64_t>(atomicAdd(pm.write_pos, bt)) : 0ULL;
-            __syncthreads();
-            if (emit == 1u && s_base + mo < pm.max_out_cap) {
-                pm.p_out[s_base + mo] = static_cast<int32_t>(prow);
-                if (pm.b_out) pm.b_out[s_base + mo] = (pm.join_kind == TENZZA_JOIN_ANTI) ? -1 : first_b;
-            } else if constexpr (!kDedup) {
-                if (emit > 1u) {
-                    uint64_t d = s_base + mo;
-                    for (uint32_t cur = head; cur != kEmptyRowId; cur = (cur == head) ? snext : pm.dup_next[cur]) {
-                        uint64_t bo = 0ULL;
-                        if (CheckCandidate<kDirBkt>(pm, cur, ph, prow, single_fixed, bkey0, probe_k0, bo) == 1) {
-                            if (d < pm.max_out_cap) {
-                                pm.p_out[d] = static_cast<int32_t>(prow);
-                                if (pm.b_out) pm.b_out[d] = static_cast<int32_t>(bo);
+        } else if constexpr (!kZeroMat) {
+            if (pm.join_kind == TENZZA_JOIN_MARK) {
+                if (mark_valid_bits_out != nullptr && pm.prow_map == nullptr) {
+#if defined(TENZZA_GPU_BACKEND_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                    const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, mark_valid);
+                    if ((threadIdx.x & 31u) == 0u) s_mark_w32[threadIdx.x >> 5u] = wmask;
+                    __syncthreads();
+                    if (threadIdx.x < 4u) {
+                        const uint64_t w_idx = (bb >> 6u) + static_cast<uint64_t>(threadIdx.x);
+                        if (w_idx < BitWords(pm.probe_rows)) {
+                            const uint64_t lo = static_cast<uint64_t>(s_mark_w32[threadIdx.x * 2u]);
+                            const uint64_t hi = static_cast<uint64_t>(s_mark_w32[threadIdx.x * 2u + 1u]);
+                            mark_valid_bits_out[w_idx] = lo | (hi << 32u);
+                        }
+                    }
+                    __syncthreads();
+#else
+                    s_pass[threadIdx.x] = mark_valid ? 1u : 0u;
+                    __syncthreads();
+                    if (threadIdx.x < 32u) {
+                        const uint32_t base_t = threadIdx.x << 3u;
+                        uint32_t b = 0u;
+                        #pragma unroll
+                        for (uint32_t k = 0u; k < 8u; ++k) {
+                            b |= static_cast<uint32_t>(s_pass[base_t + k]) << k;
+                        }
+                        s_packed[threadIdx.x] = static_cast<uint8_t>(b);
+                    }
+                    __syncthreads();
+                    if (threadIdx.x < 4u) {
+                        const uint64_t w_idx = (bb >> 6u) + static_cast<uint64_t>(threadIdx.x);
+                        if (w_idx < BitWords(pm.probe_rows)) {
+                            const uint32_t base_b = threadIdx.x << 3u;
+                            uint64_t word = 0ULL;
+                            #pragma unroll
+                            for (uint32_t k = 0u; k < 8u; ++k) {
+                                word |= static_cast<uint64_t>(s_packed[base_b + k]) << (k << 3u);
                             }
-                            ++d;
+                            mark_valid_bits_out[w_idx] = word;
+                        }
+                    }
+                    __syncthreads();
+#endif
+                }
+            } else {
+                uint32_t bt = 0u;
+                const uint32_t mo = BlockExclScan256(emit, s_scan, bt);
+                if (threadIdx.x == 0u) s_base = bt ? static_cast<uint64_t>(atomicAdd(pm.write_pos, bt)) : 0ULL;
+                __syncthreads();
+                if (emit == 1u && s_base + mo < pm.max_out_cap) {
+                    pm.p_out[s_base + mo] = static_cast<int32_t>(prow);
+                    if (pm.b_out) pm.b_out[s_base + mo] = (pm.join_kind == TENZZA_JOIN_ANTI) ? -1 : first_b;
+                } else if constexpr (!kDedup) {
+                    if (emit > 1u) {
+                        uint64_t d = s_base + mo;
+                        for (uint32_t cur = head; cur != kEmptyRowId; cur = (cur == head) ? snext : pm.dup_next[cur]) {
+                            uint64_t bo = 0ULL;
+                            if (CheckCandidate<kDirBkt>(pm, cur, ph, prow, single_fixed, bkey0, probe_k0, bo) == 1) {
+                                if (d < pm.max_out_cap) {
+                                    pm.p_out[d] = static_cast<int32_t>(prow);
+                                    if (pm.b_out) pm.b_out[d] = static_cast<int32_t>(bo);
+                                }
+                                ++d;
+                            }
                         }
                     }
                 }
+                __syncthreads();
             }
-            __syncthreads();
         }
     }
     if constexpr (kZeroMat) {
@@ -507,14 +865,21 @@ int32_t FinishCorePostProbe(const TenzzaJoinPlanDesc *plan, uint64_t brows, uint
     return za.enabled ? FinalizeZeroMatHost(za, agg, res->chained_agg_result_or_null, ba, st) : TENZZA_JOIN_OK;
 }
 
+inline const uint64_t *ResolveProbeFilterMask(const TenzzaJoinPlanDesc *plan,
+                                              const TenzzaJoinResultDesc *res) {
+    if ((plan->plan_flags & TENZZA_JOIN_PLAN_FLAG_PROBE_FILTER_MASK) == 0u) return nullptr;
+    return (plan->join_kind == TENZZA_JOIN_MARK)
+               ? reinterpret_cast<const uint64_t *>(res->d_probe_row_ids_out)
+               : res->d_mark_valid_bits_out;
+}
+
 int32_t RunEmptyCoreJoin(int32_t variant, const TenzzaJoinPlanDesc *plan, uint64_t brows, uint64_t prows,
                          uint64_t max_cap, const std::vector<MultiTableColDev> &hcols,
                          PreparedZeroMatHost &za, TenzzaJoinResultDesc *res, int32_t dev) {
     res->executed_variant = variant;
     const int32_t jk = plan->join_kind;
     const bool bitmask_out = (plan->plan_flags & TENZZA_JOIN_PLAN_FLAG_BITMASK_OUT) != 0u;
-    const bool has_probe_fmask = (plan->plan_flags & TENZZA_JOIN_PLAN_FLAG_PROBE_FILTER_MASK) != 0u;
-    const uint64_t *probe_fmask = has_probe_fmask ? res->d_mark_valid_bits_out : nullptr;
+    const uint64_t *probe_fmask = ResolveProbeFilterMask(plan, res);
     uint64_t *out_bitmask = bitmask_out ? res->d_mark_valid_bits_out : nullptr;
     size_t need = kScratchAlign * 5u;
     TENZZA_HJ_CHK(!AddAligned(need, hcols.size(), sizeof(MultiTableColDev)) || !AddZeroMatScratch(za, need), TENZZA_JOIN_ERR_DEVICE_ALLOC);
@@ -617,16 +982,42 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
     const bool dedup_build = can_dedup_kind && !hres && tail_count == 0u && !dir_bkt;
     const bool bitmask_out = (plan->plan_flags & TENZZA_JOIN_PLAN_FLAG_BITMASK_OUT) != 0u;
     const bool has_probe_fmask = (plan->plan_flags & TENZZA_JOIN_PLAN_FLAG_PROBE_FILTER_MASK) != 0u;
-    const uint64_t *probe_fmask = has_probe_fmask ? res->d_mark_valid_bits_out : nullptr;
+    const uint64_t *probe_fmask = ResolveProbeFilterMask(plan, res);
     uint64_t *out_bitmask = bitmask_out ? res->d_mark_valid_bits_out : nullptr;
     const bool track_b = (plan->join_kind == TENZZA_JOIN_RIGHT || plan->join_kind == TENZZA_JOIN_FULL);
     const size_t bbw = track_b ? static_cast<size_t>((brows + 31ULL) >> 5u) : 0u;
-    const bool need_mvb = (plan->join_kind == TENZZA_JOIN_MARK && res->d_mark_valid_bits_out != nullptr);
+    // Non-J3 packs mark_valid_bits directly inside CoreProbeKernel (0 d_mvb alloc/pack pass).
+    const bool need_mvb = is_j3 && (plan->join_kind == TENZZA_JOIN_MARK && res->d_mark_valid_bits_out != nullptr);
+    const uint32_t equi_nk = plan->num_keys - tail_count;
+    const bool single_varchar_host =
+        (equi_nk == 1u && hb[0].dtype == TENZZA_DTYPE_VARCHAR && hp[0].dtype == TENZZA_DTYPE_VARCHAR &&
+         (tail_count ? 0u : plan->is_not_distinct_from_mask) == 0u &&
+         hb[0].is_not_distinct_from == 0u && hp[0].is_not_distinct_from == 0u);
+    const bool want_svf = !is_j3 && single_varchar_host && brows <= 256ULL;
+    uint8_t dict_pp_mode = 0u;
+    uint32_t dict_pp_len = 0u;
+    if (!is_j3 && single_varchar_host && brows <= 4096ULL && tail_count == 0u && prows >= 4096ULL) {
+        const auto &ps = hp[0].str;
+        if (ps.encoding_kind == 1u && ps.dict_cardinality > 0u && ps.dict_cardinality <= 2097152u) {
+            dict_pp_mode = 1u; dict_pp_len = ps.dict_cardinality + 1u;
+        } else if (ps.encoding_kind == 4u && ps.flex.kind == 2 &&
+                   ps.flex.dict_num_unique > 0u && ps.flex.dict_num_unique <= 2097152u) {
+            dict_pp_mode = 2u; dict_pp_len = ps.flex.dict_num_unique + 1u;
+        } else if (ps.encoding_kind == 5u && ps.dict_cardinality > 0u && ps.dict_cardinality <= 2097152u) {
+            dict_pp_mode = 3u; dict_pp_len = ps.dict_cardinality;
+        } else if (ps.encoding_kind == 4u && ps.flex.kind == 1 && ps.flex.vn.num_segs > 0u &&
+                   ps.flex.vn.num_segs <= 8192u && prows >= 262144ULL) {
+            dict_pp_mode = 4u;
+        }
+        if (dict_pp_mode >= 1u && dict_pp_mode <= 3u &&
+            dict_pp_len > 65536u && static_cast<uint64_t>(dict_pp_len) * 2ULL >= prows) {
+            dict_pp_mode = 0u; dict_pp_len = 0u;
+        }
+    }
     const uint32_t pbits = is_j3 ? ChooseJ3PartBits(plan, brows, dedup_build, dev) : 0u;
     const uint32_t nparts = is_j3 ? (1u << pbits) : 0u;
     const uint32_t b_hist_blks = is_j3 ? ChooseJ3HistBlocks(brows, dev) : 0u;
     const uint32_t p_hist_blks = is_j3 ? ChooseJ3HistBlocks(prows, dev) : 0u;
-    const uint32_t equi_nk = plan->num_keys - tail_count;
     const size_t b_hist_n = is_j3 ? (static_cast<size_t>(nparts) * b_hist_blks + 1u) : 0u;
     const size_t p_hist_n = is_j3 ? (static_cast<size_t>(nparts) * p_hist_blks + 1u) : 0u;
     const size_t max_hist_n = std::max(b_hist_n, p_hist_n);
@@ -649,7 +1040,9 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
                 (track_b && !AddAligned(need, bbw, sizeof(uint32_t))) ||
                 (hres && !AddAligned(need, 1u, sizeof(InlineExprBundle))) ||
                 !AddAligned(need, hcols.size(), sizeof(MultiTableColDev)) ||
-                (need_mvb && !AddAligned(need, prows, 1u)) || !AddZeroMatScratch(za, need),
+                (need_mvb && !AddAligned(need, prows, 1u)) ||
+                (want_svf && !AddAligned(need, 1u, sizeof(SmallVarcharBuildFilter))) ||
+                !AddZeroMatScratch(za, need),
                 TENZZA_JOIN_ERR_DEVICE_ALLOC);
     if (!is_j3) {
         TENZZA_HJ_CHK(!AddAligned(need, ht_cap, sizeof(JoinHashSlot16)) ||
@@ -707,13 +1100,15 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
     auto *d_re = hres ? ba.Alloc<InlineExprBundle>(1u) : nullptr;
     auto *d_cols = hcols.empty() ? nullptr : ba.Alloc<MultiTableColDev>(hcols.size());
     auto *d_mvb = need_mvb ? ba.Alloc<uint8_t>(prows) : nullptr;
+    auto *d_svf = want_svf ? ba.Alloc<SmallVarcharBuildFilter>(1u) : nullptr;
     auto *d_u32 = ba.Alloc<uint32_t>(4u); auto *d_u64 = ba.Alloc<U64>(2u);
     TENZZA_HJ_CHK(!d_bk || !d_pk || !d_u32 || !d_u64 || (track_b && !d_bm) || (hres && !d_re) ||
-                (!hcols.empty() && !d_cols) || (need_mvb && !d_mvb), TENZZA_JOIN_ERR_DEVICE_ALLOC);
+                (!hcols.empty() && !d_cols) || (need_mvb && !d_mvb) || (want_svf && !d_svf), TENZZA_JOIN_ERR_DEVICE_ALLOC);
     TENZZA_HJ_CHK(!H2DAsync(d_bk, hb.data(), plan->num_keys, st) || !H2DAsync(d_pk, hp.data(), plan->num_keys, st) ||
                 !H2DAsync(d_tail_ops, tail_ops.data(), tail_count, st) ||
                 (hres && !H2DAsync(d_re, hres, 1u, st)) || !H2DAsync(d_cols, hcols.data(), hcols.size(), st) ||
-                !ZeroAsync(d_u32, 4u, st) || !ZeroAsync(d_u64, 2u, st) || (track_b && !ZeroAsync(d_bm, bbw, st)),
+                !ZeroAsync(d_u32, 4u, st) || !ZeroAsync(d_u64, 2u, st) || (track_b && !ZeroAsync(d_bm, bbw, st)) ||
+                (need_mvb && has_probe_fmask && !ZeroAsync(d_mvb, prows, st)),
                 TENZZA_JOIN_ERR_KERNEL_LAUNCH);
     ZeroMatAggCtxDev agg{};
     const int32_t zrc = SetupZeroMatDevice(za, d_cols, d_u32 + 3u, ba, st, agg);
@@ -735,6 +1130,65 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
             d_sl, d_dn, d_dh, d_u32, d_u32 + 1u, st);
         if (brc != TENZZA_JOIN_OK) return brc;
         pm.slots = d_sl; pm.cap_mask = ht_cap - 1ULL; pm.dup_next = d_dn; pm.dir_hashes = d_dh;
+
+        if (want_svf) {
+            BuildSmallVarcharFilterKernel<<<1u, kBlockThreads, 0, st>>>(d_bk, brows, d_svf);
+            TENZZA_HJ_CHK(HipFail(hipGetLastError()), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+        }
+        VarcharDictPreprobeDesc dict_pp{};
+        if (dict_pp_mode != 0u) {
+            uint32_t *d_ld_pfx = nullptr;
+            if (dict_pp_mode == 4u) {
+                const auto &vn = hp[0].str.flex.vn;
+                d_ld_pfx = fb.Alloc<uint32_t>(static_cast<size_t>(vn.num_segs) + 1u);
+                auto *d_tot = fb.Alloc<uint32_t>(1u);
+                if (d_ld_pfx && d_tot) {
+                    ScanVNativeLocalDictPrefixKernel<<<1u, 1u, 0, st>>>(vn, d_ld_pfx, d_tot);
+                    uint32_t h_tot = 0u;
+                    if (!HipFail(hipGetLastError()) &&
+                        !HipFail(hipMemcpyAsync(&h_tot, d_tot, sizeof(uint32_t), hipMemcpyDeviceToHost, st)) &&
+                        !HipFail(hipStreamSynchronize(st)) &&
+                        h_tot > 0u && h_tot <= 2097152u &&
+                        (h_tot <= 65536u || static_cast<uint64_t>(h_tot) * 2ULL < prows)) {
+                        dict_pp_len = h_tot;
+                    } else {
+                        dict_pp_mode = 0u;
+                    }
+                } else {
+                    dict_pp_mode = 0u;
+                }
+            }
+            if (dict_pp_mode != 0u && dict_pp_len > 0u) {
+                auto *d_dh_out = fb.Alloc<int32_t>(dict_pp_len);
+                auto *d_ds_out = dedup_build ? nullptr : fb.Alloc<uint32_t>(dict_pp_len);
+                auto *d_d64_out = dedup_build ? nullptr : fb.Alloc<uint64_t>(dict_pp_len);
+                if (d_dh_out && (dedup_build || (d_ds_out && d_d64_out))) {
+                    const uint32_t dg = GridFor(dict_pp_len);
+                    if (dedup_build) {
+                        PreprobeVarcharDictKernel<false, true><<<dg, kBlockThreads, 0, st>>>(
+                            d_bk, d_pk, dict_pp_mode, dict_pp_len, d_ld_pfx, d_sl, pm.cap_mask,
+                            d_dn, d_dh, d_svf, d_dh_out, d_ds_out, d_d64_out);
+                    } else if (dir_bkt) {
+                        PreprobeVarcharDictKernel<true, false><<<dg, kBlockThreads, 0, st>>>(
+                            d_bk, d_pk, dict_pp_mode, dict_pp_len, d_ld_pfx, d_sl, pm.cap_mask,
+                            d_dn, d_dh, d_svf, d_dh_out, d_ds_out, d_d64_out);
+                    } else {
+                        PreprobeVarcharDictKernel<false, false><<<dg, kBlockThreads, 0, st>>>(
+                            d_bk, d_pk, dict_pp_mode, dict_pp_len, d_ld_pfx, d_sl, pm.cap_mask,
+                            d_dn, d_dh, d_svf, d_dh_out, d_ds_out, d_d64_out);
+                    }
+                    TENZZA_HJ_CHK(HipFail(hipGetLastError()), TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+                    dict_pp.d_dict_head = d_dh_out;
+                    dict_pp.d_dict_snext = d_ds_out;
+                    dict_pp.d_dict_h64 = d_d64_out;
+                    dict_pp.d_ld_prefix = d_ld_pfx;
+                    dict_pp.dict_len = dict_pp_len;
+                    dict_pp.dict_mode = dict_pp_mode;
+                }
+            }
+        }
+        uint64_t *mark_vbits_out =
+            (plan->join_kind == TENZZA_JOIN_MARK) ? res->d_mark_valid_bits_out : nullptr;
         const auto &core_prof = tenzza::runtime::hw::GetGpuDeviceProfile(dev);
         const auto &core_lim = JoinLimitsForDevice(dev);
         const uint32_t persist_grid = std::max<uint32_t>(1u, core_prof.multiprocessor_count * 4u);
@@ -821,26 +1275,26 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
                                      pkey0);
         } else if (dedup_build) {
             if (use_smem) {
-                if (za.enabled) CoreProbeKernel<true, false, true, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
-                else if (bitmask_out) CoreProbeKernel<true, false, true, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
-                else CoreProbeKernel<true, false, true, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
+                if (za.enabled) CoreProbeKernel<true, false, true, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
+                else if (bitmask_out) CoreProbeKernel<true, false, true, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
+                else CoreProbeKernel<true, false, true, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
             } else {
-                if (za.enabled) CoreProbeKernel<false, false, true, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
-                else if (bitmask_out) CoreProbeKernel<false, false, true, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
-                else CoreProbeKernel<false, false, true, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
+                if (za.enabled) CoreProbeKernel<false, false, true, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
+                else if (bitmask_out) CoreProbeKernel<false, false, true, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
+                else CoreProbeKernel<false, false, true, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
             }
         } else if (use_smem && dir_bkt) {
-            if (za.enabled) CoreProbeKernel<true, true, false, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
-            else if (bitmask_out) CoreProbeKernel<true, true, false, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
-            else CoreProbeKernel<true, true, false, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
+            if (za.enabled) CoreProbeKernel<true, true, false, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
+            else if (bitmask_out) CoreProbeKernel<true, true, false, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
+            else CoreProbeKernel<true, true, false, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
         } else if (use_smem) {
-            if (za.enabled) CoreProbeKernel<true, false, false, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
-            else if (bitmask_out) CoreProbeKernel<true, false, false, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
-            else CoreProbeKernel<true, false, false, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
+            if (za.enabled) CoreProbeKernel<true, false, false, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
+            else if (bitmask_out) CoreProbeKernel<true, false, false, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
+            else CoreProbeKernel<true, false, false, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
         } else {
-            if (za.enabled) CoreProbeKernel<false, false, false, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
-            else if (bitmask_out) CoreProbeKernel<false, false, false, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
-            else CoreProbeKernel<false, false, false, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm);
+            if (za.enabled) CoreProbeKernel<false, false, false, false, true><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
+            else if (bitmask_out) CoreProbeKernel<false, false, false, true, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
+            else CoreProbeKernel<false, false, false, false, false><<<pg, kBlockThreads, core_dyn_smem, st>>>(pm, d_svf, dict_pp, mark_vbits_out);
         }
     } else {
         const int32_t j3rc = ExecuteCoreJ3Partitioned(
@@ -892,10 +1346,14 @@ int32_t tenzza_join_core_eval(const TenzzaTableDesc *build_table,
     TENZZA_HJ_CHK(bitmask_out && (plan->enable_zero_mat_agg_sink != 0u ||
                 (plan->join_kind != TENZZA_JOIN_SEMI && plan->join_kind != TENZZA_JOIN_ANTI)),
                 TENZZA_JOIN_ERR_UNSUPPORTED);
-    TENZZA_HJ_CHK(has_probe_fmask && (plan->join_kind == TENZZA_JOIN_MARK || plan->enable_zero_mat_agg_sink != 0u),
+    TENZZA_HJ_CHK(has_probe_fmask && plan->enable_zero_mat_agg_sink != 0u,
                 TENZZA_JOIN_ERR_UNSUPPORTED);
-    TENZZA_HJ_CHK((bitmask_out || has_probe_fmask) && probe_table->row_count > 0ULL &&
+    TENZZA_HJ_CHK(bitmask_out && probe_table->row_count > 0ULL &&
                 !result_inout->d_mark_valid_bits_out, TENZZA_JOIN_ERR_INVALID_ARG);
+    TENZZA_HJ_CHK(has_probe_fmask && probe_table->row_count > 0ULL &&
+                (plan->join_kind == TENZZA_JOIN_MARK ? !result_inout->d_probe_row_ids_out
+                                                     : !result_inout->d_mark_valid_bits_out),
+                TENZZA_JOIN_ERR_INVALID_ARG);
     TENZZA_HJ_CHK(plan->enable_zero_mat_agg_sink != 0u &&
                 plan->join_kind != TENZZA_JOIN_INNER && plan->join_kind != TENZZA_JOIN_SEMI &&
                 plan->join_kind != TENZZA_JOIN_ANTI && plan->join_kind != TENZZA_JOIN_LEFT,

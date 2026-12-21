@@ -25,7 +25,7 @@ namespace {
 constexpr uint32_t kPzMaxParts = 512u;
 constexpr uint32_t kPzMinPartBits = 4u;
 constexpr uint32_t kPzMaxPartBits = 9u;
-constexpr uint32_t kPzSmemPreAggBytes = 8192u;
+constexpr uint32_t kPzSmemPreAggBytes = 32768u;
 
 struct PzResidualEvalDev {
     const InlineExprBundle *res_expr;

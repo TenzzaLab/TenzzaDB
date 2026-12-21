@@ -641,7 +641,12 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
     bool use_spec = false;
     int32_t variant_hint = TENZZA_JOIN_VARIANT_AUTO;
     if (has_forced_join) {
-        if (!JoinVariantSupportsKeys(forced_join_hint, num_equi > 0u, num_non_equi > 0u, key_count)) {
+        const bool forced_is_specialized =
+            (forced_join_hint == TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST ||
+             forced_join_hint == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM ||
+             forced_join_hint == TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE);
+        if ((state.disable_specializations && forced_is_specialized) ||
+            !JoinVariantSupportsKeys(forced_join_hint, num_equi > 0u, num_non_equi > 0u, key_count)) {
             throw NotImplementedException("INELIGIBLE_FORCED_VARIANT: " + state.forced_variant);
         }
         variant_hint = forced_join_hint;
@@ -774,7 +779,7 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
 
     const bool is_mark = (join_kind == TENZZA_JOIN_MARK);
     const bool is_semi_anti = (join_kind == TENZZA_JOIN_SEMI || join_kind == TENZZA_JOIN_ANTI);
-    const bool use_probe_fmask = !use_spec && !is_mark && probe_src.has_filter_bitmask;
+    const bool use_probe_fmask = !use_spec && probe_src.has_filter_bitmask;
     if (probe_src.has_filter_bitmask && !use_probe_fmask) {
         throw InternalException("ExecuteJoinOnTables received an unsupported probe filter bitmask");
     }
@@ -854,10 +859,11 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
         }
     }
     const bool try_j7_range =
-        api.HasJoinRangeSortMerge() && !wide_keys && !is_mark && !use_bitmask_out &&
-        !has_inline_residual && !probe_src.has_filter_bitmask && all_non_equi_are_range &&
+        !state.disable_specializations && api.HasJoinRangeSortMerge() && !wide_keys && !is_mark &&
+        !use_bitmask_out && !has_inline_residual && !probe_src.has_filter_bitmask &&
+        all_non_equi_are_range &&
         (variant_hint == TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE ||
-         (!has_forced_join && (num_equi == 0u || state.disable_specializations)));
+         (!has_forced_join && num_equi == 0u));
     bool j7_ran = false;
     if (try_j7_range) {
         if (has_transient_dict_key) {
@@ -891,6 +897,10 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
                                       state.device_id);
                 res.d_mark_values_out = d_mark_vals.As<uint8_t>();
                 res.d_mark_valid_bits_out = d_mark_valid.As<uint64_t>();
+                if (use_probe_fmask) {
+                    res.d_probe_row_ids_out = reinterpret_cast<int32_t *>(
+                        const_cast<uint64_t *>(probe_src.filter_bitmask.As<uint64_t>()));
+                }
             }
         } else if (use_bitmask_out) {
             if (probe_rows > 0ULL) {
@@ -959,6 +969,7 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
         out.device_id = state.device_id;
         out.bindings = node.output_bindings;
         AppendProjectedClonedCols(lhs_table, node.left_projection_map, state.device_id, out);
+        ShareFilterBitmaskMeta(lhs_table, out);
 
         DeviceColumn mark_col;
         mark_col.logical_type = LogicalType::BOOLEAN;
