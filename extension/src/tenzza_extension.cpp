@@ -13,6 +13,7 @@
 #include "executor/tenzza_pin_functions.hpp"
 #include "planner/plan_json_serializer.hpp"
 #include "storage/duckdb_storage_stats.hpp"
+#include "storage/iceberg_reader.hpp"
 #include "storage/tzdb_table_function.hpp"
 #include "storage/vortex_table_function.hpp"
 
@@ -285,6 +286,7 @@ static void LoadTenzza(DatabaseInstance &database) {
     tenzza::RegisterTenzzaPinFunctions(con);
     tenzza::RegisterReadVortexTableFunction(con);
     tenzza::RegisterTzdbTableFunctions(con);
+    tenzza::RegisterReadIcebergTableFunction(con);
     con.Commit();
     // Keep extension LOAD fast and strictly lazy: initialize the GPU runtime on demand
     // on the first query that uses the GPU (opt-in eager warmup via BENCH_TENZZA_EAGER_WARMUP=1).

@@ -42,7 +42,7 @@ DEFAULT_EXTENSION = (
 )
 DEFAULT_SERVER = REPO_ROOT / "engine" / "server" / "build" / "tenzza_server"
 
-MIN_EXPORTED_TENZZA_SYMBOLS = 163
+MIN_EXPORTED_TENZZA_SYMBOLS = 167
 
 REQUIRED_TENZZA_SYMBOLS: tuple[str, ...] = (
     # Version & device probe (tenzza_version.h)

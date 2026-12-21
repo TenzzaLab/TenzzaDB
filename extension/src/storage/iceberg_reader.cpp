@@ -229,8 +229,9 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
     return std::move(binding);
 }
 
-void PushPredicates(ClientContext &, LogicalGet &get, vector<unique_ptr<Expression>> &filters) {
-    auto &binding = get.bind_data->Cast<Binding>();
+void PushPredicates(ClientContext &, LogicalGet &get, FunctionData *bind_data,
+                    vector<unique_ptr<Expression>> &filters) {
+    auto &binding = (bind_data ? bind_data : get.bind_data.get())->Cast<Binding>();
     const auto &ids = get.GetColumnIds();
     for (const auto &expr : filters) {
         if (expr->GetExpressionClass() != ExpressionClass::BOUND_COMPARISON) {

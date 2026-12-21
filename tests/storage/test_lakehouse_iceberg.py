@@ -8,6 +8,7 @@ from pathlib import Path
 
 import duckdb
 import pytest
+import tenzza
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -137,9 +138,16 @@ def con():
     extension = next((ROOT / "extension/build").rglob("tenzza.duckdb_extension"), None)
     if extension is None:
         pytest.skip("Build the loadable extension first")
-    with duckdb.connect(config={"threads": "2", "allow_unsigned_extensions": "true"}) as connection:
-        connection.execute(f"LOAD {_literal(extension)}")
+    connection = tenzza.connect(
+        ":memory:",
+        mode="auto",
+        cpu_threads=2,
+        extension_path=extension,
+    )
+    try:
         yield connection
+    finally:
+        connection.close()
 
 
 @pytest.fixture
