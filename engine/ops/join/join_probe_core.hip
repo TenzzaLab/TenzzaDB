@@ -5,6 +5,7 @@
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "ops/join/join_probe_internal.hpp"
+#include "ops/join/join_semi_dedup_hashset.hpp"
 
 namespace tenzza::join::core {
 namespace {
@@ -1470,6 +1471,17 @@ int32_t tenzza_join_core_eval(const TenzzaTableDesc *build_table,
         TENZZA_HJ_CHK(plan->join_kind != TENZZA_JOIN_MARK && max_cap > 0ULL &&
                     (!result_inout->d_probe_row_ids_out || (need_b_out && !result_inout->d_build_row_ids_out)),
                     TENZZA_JOIN_ERR_INVALID_ARG);
+    }
+    if (plan->variant_hint == TENZZA_JOIN_VARIANT_AUTO && !za.enabled && !hres_p &&
+        tail_ops.empty() && build_table->row_count >= 32768ULL && probe_table->row_count > 0ULL) {
+        int32_t dedup_rc = TENZZA_JOIN_OK;
+        if (tenzza::join::dedup::TryExecuteSemiDedupHashSet(
+                plan, variant, build_table->row_count, probe_table->row_count, max_cap,
+                hb.data(), hp.data(), plan->num_keys, ResolveProbeFilterMask(plan, result_inout),
+                bitmask_out, result_inout, device_id, &dedup_rc)) {
+            if (dedup_rc == TENZZA_JOIN_OK) temp_pool.preparing = false;
+            return dedup_rc;
+        }
     }
     const int32_t rc = (build_table->row_count == 0ULL || probe_table->row_count == 0ULL)
                ? RunEmptyCoreJoin(variant, plan, build_table->row_count, probe_table->row_count, max_cap, hcols, za, result_inout, device_id)
