@@ -788,10 +788,15 @@ int32_t TryRunA4Inline64MultiAggFusedFast16(
         (plan->ndv_hint > 0ULL) ? std::min<uint64_t>(plan->ndv_hint, n) : std::min<uint64_t>(n, 65536ULL);
     if (ctx.has_inline_key_expr) est_ndv = std::min<uint64_t>(est_ndv, 65536ULL);
     uint64_t ht_cap = NextPow2(std::max<uint64_t>(64ULL, est_ndv * 2ULL));
+    if (n >= 1000000ULL && ht_cap < 32768ULL) ht_cap = 32768ULL;
     while (ht_cap > 64ULL &&
            (ht_cap > kFusedMultiAggMaxCap ||
             static_cast<uint64_t>(EstimateAggSoaBytes(ctx.aggs, ht_cap + (allow_null_key ? 2u : 1u),
-                                                      false, true)) > kFusedMultiAggMaxSoaBytes)) {
+                                                      false, true)) > kFusedMultiAggMaxSoaBytes ||
+            (tracker.budget_bytes > 0ULL &&
+             !tracker.CanReserve(static_cast<uint64_t>(EstimateAggSoaBytes(
+                                     ctx.aggs, ht_cap + (allow_null_key ? 2u : 1u), false, true)) +
+                                 ht_cap * 12ULL + 65536ULL)))) {
         ht_cap >>= 1u;
     }
     if (ht_cap > kFusedMultiAggMaxCap) return TENZZA_AGG_ERR_UNSUPPORTED;

@@ -18,8 +18,16 @@ __global__ void A4InsertRowsKernel(GaggKeySet keys, const uint64_t *global_filte
                                    const volatile uint32_t *d_abort_flag = nullptr) {
     __shared__ uint32_t s_comb_slot[kFusedCount ? kFusedCountCombSlots : 1u];
     __shared__ uint64_t s_comb_cnt[kFusedCount ? kFusedCountCombSlots : 1u];
+    __shared__ GaggKeySet s_keys;
+    __shared__ InlineKeyPackPlan s_kp;
+    if (threadIdx.x == 0u) {
+        s_keys = keys;
+        BuildInlineKeyPackPlanInPlace(s_keys, s_kp);
+    }
     if constexpr (kFusedCount) {
         FusedCountCombInit(s_comb_slot, s_comb_cnt);
+    } else {
+        __syncthreads();
     }
 
     uint64_t row_begin = 0ULL;
@@ -173,8 +181,16 @@ __global__ void A4InsertInline128Kernel(GaggKeySet keys, const uint64_t *global_
                                         const volatile uint32_t *d_abort_flag = nullptr) {
     __shared__ uint32_t s_comb_slot[kFusedCount ? kFusedCountCombSlots : 1u];
     __shared__ uint64_t s_comb_cnt[kFusedCount ? kFusedCountCombSlots : 1u];
+    __shared__ GaggKeySet s_keys;
+    __shared__ InlineKeyPackPlan s_kp;
+    if (threadIdx.x == 0u) {
+        s_keys = keys;
+        BuildInlineKeyPackPlanInPlace(s_keys, s_kp);
+    }
     if constexpr (kFusedCount) {
         FusedCountCombInit(s_comb_slot, s_comb_cnt);
+    } else {
+        __syncthreads();
     }
 
     uint64_t row_begin = 0ULL;
@@ -203,7 +219,7 @@ __global__ void A4InsertInline128Kernel(GaggKeySet keys, const uint64_t *global_
         }
         uint64_t k0 = 0ULL;
         uint64_t k1 = 0ULL;
-        LoadInlineFixed128Key(keys, r, k0, k1);
+        LoadInlineFixed128KeyWithPlan(s_keys, s_kp, r, k0, k1);
         uint32_t matched = kEmptyRowId;
         if (has_prev && k0 == prev_k0 && k1 == prev_k1) {
             if constexpr (kFusedCount) {
@@ -253,7 +269,7 @@ __global__ void A4InsertInline128Kernel(GaggKeySet keys, const uint64_t *global_
                         const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
                         uint64_t ck0 = 0ULL;
                         uint64_t ck1 = 0ULL;
-                        LoadInlineFixed128Key(keys, crow, ck0, ck1);
+                        LoadInlineFixed128KeyWithPlan(s_keys, s_kp, crow, ck0, ck1);
                         if (ck0 == k0 && ck1 == k1) {
                             matched = static_cast<uint32_t>(sl);
                             break;
@@ -349,8 +365,18 @@ __global__ void A4InsertInline64Kernel(GaggKeySet keys, const uint64_t *global_f
                                        const volatile uint32_t *d_abort_flag = nullptr) {
     __shared__ uint32_t s_comb_slot[kFusedCount ? kA4CountCombSlots : 1u];
     __shared__ uint64_t s_comb_cnt[kFusedCount ? kA4CountCombSlots : 1u];
+    __shared__ std::conditional_t<kPair32, GaggKeySet, uint32_t> s_keys;
+    __shared__ std::conditional_t<kPair32, InlineKeyPackPlan, uint32_t> s_kp;
+    if constexpr (kPair32) {
+        if (threadIdx.x == 0u) {
+            s_keys = keys;
+            BuildInlineKeyPackPlanInPlace(s_keys, s_kp);
+        }
+    }
     if constexpr (kFusedCount) {
         A4CountCombInit256(s_comb_slot, s_comb_cnt);
+    } else if constexpr (kPair32) {
+        __syncthreads();
     }
 
     uint64_t row_begin = 0ULL;
@@ -381,7 +407,14 @@ __global__ void A4InsertInline64Kernel(GaggKeySet keys, const uint64_t *global_f
         }
         const bool key_is_null =
             (allow_null_key != 0u && !kPair32 && !ColRowValidFixed(keys.cols[0], r));
-        const uint64_t key = key_is_null ? 0ULL : LoadInlineFixed64Key(keys, r, kPair32);
+        uint64_t key = 0ULL;
+        if (!key_is_null) {
+            if constexpr (kPair32) {
+                key = LoadInlineFixed64KeyWithPlan(s_keys, s_kp, r);
+            } else {
+                key = EncodeTotalOrderKey64Fixed(keys.cols[0], r);
+            }
+        }
         uint32_t matched = kEmptyRowId;
         if (has_prev && key_is_null == prev_is_null && (key_is_null || key == prev_key)) {
             if constexpr (kFusedCount) {
@@ -583,12 +616,25 @@ __global__ void A4InsertInline64MultiAggKernel(
     __shared__ uint16_t s_agg_off[TENZZA_AGG_MAX_AGGS];
     __shared__ uint8_t s_agg_mode[TENZZA_AGG_MAX_AGGS];
     __shared__ RegCoalPlan s_rp;
+    __shared__ GaggAggSet s_aggs;
+    __shared__ AggSoaSet s_slot_soa;
+    __shared__ std::conditional_t<kPair32, GaggKeySet, uint32_t> s_keys;
+    __shared__ std::conditional_t<kPair32, InlineKeyPackPlan, uint32_t> s_kp;
     constexpr uint8_t kMaxCoal = kValXform ? 1u : 2u;
+    if (threadIdx.x == 0u) {
+        s_aggs = aggs;
+        s_slot_soa = slot_soa;
+        if constexpr (kPair32) {
+            s_keys = keys;
+            BuildInlineKeyPackPlanInPlace(s_keys, s_kp);
+        }
+        s_rp = MakeRegCoalPlan(s_aggs, kMaxCoal);
+    }
+    __syncthreads();
     const bool narrow_rows_ok = (num_rows <= kLocalMultiNarrowMaxRows);
-    const int8_t first_cstar = LocalFindFirstUnfilteredCstar(aggs);
-    if (threadIdx.x == 0u) s_rp = MakeRegCoalPlan(aggs, kMaxCoal);
+    const int8_t first_cstar = LocalFindFirstUnfilteredCstar(s_aggs);
     const bool comb_on =
-        (LocalMultiCombSetupDyn<kCombSlots>(aggs, narrow_rows_ok, first_cstar, s_comb_slot,
+        (LocalMultiCombSetupDyn<kCombSlots>(s_aggs, narrow_rows_ok, first_cstar, s_comb_slot,
                                             s_comb_pool, comb_pool_words, s_agg_off, s_agg_mode) !=
          0u);
     const RegCoalPlan &rp = s_rp;
@@ -619,13 +665,20 @@ __global__ void A4InsertInline64MultiAggKernel(
             break;
         }
         const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
-        if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) {
+        if (s_aggs.global_filter != nullptr && !RowIsValid(s_aggs.global_filter, r)) {
             if (d_row_slots_or_null != nullptr) d_row_slots_or_null[i] = kEmptyRowId;
             continue;
         }
         const bool key_is_null =
             (allow_null_key != 0u && !kPair32 && !ColRowValidFixed(keys.cols[0], r));
-        const uint64_t key = key_is_null ? 0ULL : LoadInlineFixed64Key(keys, r, kPair32);
+        uint64_t key = 0ULL;
+        if (!key_is_null) {
+            if constexpr (kPair32) {
+                key = LoadInlineFixed64KeyWithPlan(s_keys, s_kp, r);
+            } else {
+                key = EncodeTotalOrderKey64Fixed(keys.cols[0], r);
+            }
+        }
         uint32_t matched = kEmptyRowId;
         if (has_prev && key_is_null == prev_is_null && (key_is_null || key == prev_key)) {
             matched = prev_slot;
@@ -633,11 +686,11 @@ __global__ void A4InsertInline64MultiAggKernel(
             if (has_prev) {
                 if constexpr (kMaxCoal >= 2u) {
                     LocalMultiCombFlushReg<kCombSlots>(
-                        aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, s_agg_mode,
+                        s_aggs, s_slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, s_agg_mode,
                         comb_on, prev_slot, prev_cstar_run, s0, s1);
                 } else {
                     LocalMultiCombFlushRegSingle<kCombSlots>(
-                        aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, s_agg_mode,
+                        s_aggs, s_slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, s_agg_mode,
                         comb_on, prev_slot, prev_cstar_run, s0);
                 }
             }
@@ -694,16 +747,16 @@ __global__ void A4InsertInline64MultiAggKernel(
         }
         if (rp.cstar_mask != 0u) ++prev_cstar_run;
         if (rp.num_coal >= 1u) {
-            RegCoalAccumSlot<kValXform ? 1 : 0>(aggs.aggs[rp.coal_idx[0]], s0, r, &vlen_seg_hint);
+            RegCoalAccumSlot<kValXform ? 1 : 0>(s_aggs.aggs[rp.coal_idx[0]], s0, r, &vlen_seg_hint);
         }
         if constexpr (kMaxCoal >= 2u) {
             if (rp.num_coal >= 2u) {
-                RegCoalAccumSlot<0>(aggs.aggs[rp.coal_idx[1]], s1, r, &vlen_seg_hint);
+                RegCoalAccumSlot<0>(s_aggs.aggs[rp.coal_idx[1]], s1, r, &vlen_seg_hint);
             }
         }
         if (rp.direct_mask != 0u) {
             LocalMultiCombAccumDirectMask<kValXform ? 1 : 0, kCombSlots>(
-                aggs, slot_soa, rp.direct_mask, s_comb_slot, s_comb_pool, s_agg_off, s_agg_mode,
+                s_aggs, s_slot_soa, rp.direct_mask, s_comb_slot, s_comb_pool, s_agg_off, s_agg_mode,
                 comb_on, matched, r, &vlen_seg_hint);
         }
     }
@@ -711,15 +764,15 @@ __global__ void A4InsertInline64MultiAggKernel(
     if (!aborted && has_prev) {
         if constexpr (kMaxCoal >= 2u) {
             LocalMultiCombFlushReg<kCombSlots>(
-                aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, s_agg_mode, comb_on,
+                s_aggs, s_slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, s_agg_mode, comb_on,
                 prev_slot, prev_cstar_run, s0, s1);
         } else {
             LocalMultiCombFlushRegSingle<kCombSlots>(
-                aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, s_agg_mode, comb_on,
+                s_aggs, s_slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off, s_agg_mode, comb_on,
                 prev_slot, prev_cstar_run, s0);
         }
     }
-    LocalMultiCombFlushToSoa<kCombSlots>(aggs, slot_soa, first_cstar, s_comb_slot, s_comb_pool,
+    LocalMultiCombFlushToSoa<kCombSlots>(s_aggs, s_slot_soa, first_cstar, s_comb_slot, s_comb_pool,
                                          s_agg_off, s_agg_mode, comb_on, d_need_grow);
 }
 
@@ -734,8 +787,19 @@ __global__ void A4InsertInline64MultiAggVarcharKernel(
     __shared__ SmemWord64 s_comb_pool[kAggCombPoolWords];
     __shared__ uint16_t s_agg_off[TENZZA_AGG_MAX_AGGS];
     __shared__ RegCoalPlan s_rp;
-    if (threadIdx.x == 0u) s_rp = MakeRegCoalPlan(aggs, 1u);
-    const bool comb_on = (FusedMultiCombSetup(aggs, s_comb_slot, s_comb_pool, s_agg_off) != 0u);
+    __shared__ GaggKeySet s_keys;
+    __shared__ GaggAggSet s_aggs;
+    __shared__ AggSoaSet s_slot_soa;
+    __shared__ InlineKeyPackPlan s_kp;
+    if (threadIdx.x == 0u) {
+        s_keys = keys;
+        s_aggs = aggs;
+        s_slot_soa = slot_soa;
+        BuildInlineKeyPackPlanInPlace(s_keys, s_kp);
+        s_rp = MakeRegCoalPlan(s_aggs, 1u);
+    }
+    __syncthreads();
+    const bool comb_on = (FusedMultiCombSetup(s_aggs, s_comb_slot, s_comb_pool, s_agg_off) != 0u);
     const RegCoalPlan &rp = s_rp;
     VNativePrefCursor vn_pref_cur{};
 
@@ -763,19 +827,22 @@ __global__ void A4InsertInline64MultiAggVarcharKernel(
             break;
         }
         const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
-        if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) {
+        if (s_aggs.global_filter != nullptr && !RowIsValid(s_aggs.global_filter, r)) {
             if (d_row_slots_or_null != nullptr) d_row_slots_or_null[i] = kEmptyRowId;
             continue;
         }
         const bool key_is_null =
-            (allow_null_key != 0u && is_pair32 == 0u && !ColRowValidFixed(keys.cols[0], r));
-        const uint64_t key = key_is_null ? 0ULL : LoadInlineFixed64Key(keys, r, is_pair32 != 0u);
+            (allow_null_key != 0u && is_pair32 == 0u && !ColRowValidFixed(s_keys.cols[0], r));
+        const uint64_t key =
+            key_is_null ? 0ULL
+                        : (is_pair32 != 0u ? LoadInlineFixed64KeyWithPlan(s_keys, s_kp, r)
+                                           : EncodeTotalOrderKey64Fixed(s_keys.cols[0], r));
         uint32_t matched = kEmptyRowId;
         if (has_prev && key_is_null == prev_is_null && (key_is_null || key == prev_key)) {
             matched = prev_slot;
         } else {
             if (has_prev) {
-                FusedMultiCombFlushRegSingle(aggs, slot_soa, rp, s_comb_slot, s_comb_pool,
+                FusedMultiCombFlushRegSingle(s_aggs, s_slot_soa, rp, s_comb_slot, s_comb_pool,
                                              s_agg_off, comb_on, prev_slot, prev_cstar_run, s0);
             }
             if (key_is_null) {
@@ -830,25 +897,25 @@ __global__ void A4InsertInline64MultiAggVarcharKernel(
             d_row_slots_or_null[i] = matched;
         }
         if (rp.has_varchar_mm != 0u) {
-            AccumulateVarcharMmWithCursor(aggs, slot_soa, rp.first_vn_mm_agg, matched, r,
+            AccumulateVarcharMmWithCursor(s_aggs, s_slot_soa, rp.first_vn_mm_agg, matched, r,
                                           vn_pref_cur);
         }
         if (rp.cstar_mask != 0u) ++prev_cstar_run;
         if (rp.num_coal >= 1u) {
-            RegCoalAccumSlot<1>(aggs.aggs[rp.coal_idx[0]], s0, r, &vlen_seg_hint);
+            RegCoalAccumSlot<1>(s_aggs.aggs[rp.coal_idx[0]], s0, r, &vlen_seg_hint);
         }
         if (rp.direct_mask != 0u) {
-            FusedMultiCombAccumDirectMask<1>(aggs, slot_soa, rp.direct_mask, s_comb_slot,
+            FusedMultiCombAccumDirectMask<1>(s_aggs, s_slot_soa, rp.direct_mask, s_comb_slot,
                                              s_comb_pool, s_agg_off, comb_on, matched, r,
                                              &vlen_seg_hint);
         }
     }
 
     if (!aborted && has_prev) {
-        FusedMultiCombFlushRegSingle(aggs, slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off,
+        FusedMultiCombFlushRegSingle(s_aggs, s_slot_soa, rp, s_comb_slot, s_comb_pool, s_agg_off,
                                      comb_on, prev_slot, prev_cstar_run, s0);
     }
-    FusedMultiCombFlushToSoa(aggs, slot_soa, s_comb_slot, s_comb_pool, s_agg_off, comb_on,
+    FusedMultiCombFlushToSoa(s_aggs, s_slot_soa, s_comb_slot, s_comb_pool, s_agg_off, comb_on,
                              d_need_grow);
 }
 
@@ -864,9 +931,20 @@ __global__ void A4InsertInline128MultiAggKernel(
     __shared__ uint32_t s_comb_slot[kCombSlots];
     __shared__ uint16_t s_agg_off[TENZZA_AGG_MAX_AGGS];
     __shared__ RegCoalPlan s_rp;
-    if (threadIdx.x == 0u) s_rp = MakeRegCoalPlan(aggs, 1u);
+    __shared__ GaggKeySet s_keys;
+    __shared__ GaggAggSet s_aggs;
+    __shared__ AggSoaSet s_slot_soa;
+    __shared__ InlineKeyPackPlan s_kp;
+    if (threadIdx.x == 0u) {
+        s_keys = keys;
+        s_aggs = aggs;
+        s_slot_soa = slot_soa;
+        BuildInlineKeyPackPlanInPlace(s_keys, s_kp);
+        s_rp = MakeRegCoalPlan(s_aggs, 1u);
+    }
+    __syncthreads();
     const bool comb_on =
-        (FusedMultiCombSetupDyn<kCombSlots>(aggs, s_comb_slot, s_comb_pool, comb_pool_words,
+        (FusedMultiCombSetupDyn<kCombSlots>(s_aggs, s_comb_slot, s_comb_pool, comb_pool_words,
                                             s_agg_off) != 0u);
     const RegCoalPlan &rp = s_rp;
 
@@ -892,19 +970,19 @@ __global__ void A4InsertInline128MultiAggKernel(
             break;
         }
         const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
-        if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) {
+        if (s_aggs.global_filter != nullptr && !RowIsValid(s_aggs.global_filter, r)) {
             if (d_row_slots_or_null != nullptr) d_row_slots_or_null[i] = kEmptyRowId;
             continue;
         }
         uint64_t k0 = 0ULL;
         uint64_t k1 = 0ULL;
-        LoadInlineFixed128Key(keys, r, k0, k1);
+        LoadInlineFixed128KeyWithPlan(s_keys, s_kp, r, k0, k1);
         uint32_t matched = kEmptyRowId;
         if (has_prev && k0 == prev_k0 && k1 == prev_k1) {
             matched = prev_slot;
         } else {
             if (has_prev) {
-                FusedMultiCombFlushRegSingle<kCombSlots>(aggs, slot_soa, rp, s_comb_slot,
+                FusedMultiCombFlushRegSingle<kCombSlots>(s_aggs, s_slot_soa, rp, s_comb_slot,
                                                          s_comb_pool, s_agg_off, comb_on, prev_slot,
                                                          prev_cstar_run, s0);
             }
@@ -943,7 +1021,7 @@ __global__ void A4InsertInline128MultiAggKernel(
                         const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
                         uint64_t ck0 = 0ULL;
                         uint64_t ck1 = 0ULL;
-                        LoadInlineFixed128Key(keys, crow, ck0, ck1);
+                        LoadInlineFixed128KeyWithPlan(s_keys, s_kp, crow, ck0, ck1);
                         if (ck0 == k0 && ck1 == k1) {
                             matched = static_cast<uint32_t>(sl);
                             break;
@@ -967,20 +1045,20 @@ __global__ void A4InsertInline128MultiAggKernel(
         }
         if (rp.cstar_mask != 0u) ++prev_cstar_run;
         if (rp.num_coal >= 1u) {
-            RegCoalAccumSlot<kValXform ? 1 : 0>(aggs.aggs[rp.coal_idx[0]], s0, r, &vlen_seg_hint);
+            RegCoalAccumSlot<kValXform ? 1 : 0>(s_aggs.aggs[rp.coal_idx[0]], s0, r, &vlen_seg_hint);
         }
         if (rp.direct_mask != 0u) {
             FusedMultiCombAccumDirectMask<kValXform ? 1 : 0, kCombSlots>(
-                aggs, slot_soa, rp.direct_mask, s_comb_slot, s_comb_pool, s_agg_off, comb_on,
+                s_aggs, s_slot_soa, rp.direct_mask, s_comb_slot, s_comb_pool, s_agg_off, comb_on,
                 matched, r, &vlen_seg_hint);
         }
     }
 
     if (!aborted && has_prev) {
-        FusedMultiCombFlushRegSingle<kCombSlots>(aggs, slot_soa, rp, s_comb_slot, s_comb_pool,
+        FusedMultiCombFlushRegSingle<kCombSlots>(s_aggs, s_slot_soa, rp, s_comb_slot, s_comb_pool,
                                                  s_agg_off, comb_on, prev_slot, prev_cstar_run, s0);
     }
-    FusedMultiCombFlushToSoa<kCombSlots>(aggs, slot_soa, s_comb_slot, s_comb_pool, s_agg_off,
+    FusedMultiCombFlushToSoa<kCombSlots>(s_aggs, s_slot_soa, s_comb_slot, s_comb_pool, s_agg_off,
                                          comb_on, d_need_grow);
 }
 
@@ -1289,6 +1367,17 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
         (est_ndv >= 1000000ULL) ? ((est_ndv * 7ULL + 3ULL) / 4ULL) : (est_ndv * 2ULL);
     uint64_t ht_cap = NextPow2(std::max<uint64_t>(64ULL, target_slots));
     const uint64_t max_ht = NextPow2(std::max<uint64_t>(128ULL, n * 4ULL));
+    if (n >= 1000000ULL && ht_cap < 32768ULL) {
+        uint64_t floor_cap = std::min<uint64_t>(max_ht, 32768ULL);
+        if (tracker.budget_bytes > 0ULL) {
+            while (floor_cap > ht_cap &&
+                   EstimateSingleTableGroupByBytes(ctx, floor_cap) + 65536ULL >
+                       tracker.budget_bytes) {
+                floor_cap >>= 1u;
+            }
+        }
+        ht_cap = std::max<uint64_t>(ht_cap, floor_cap);
+    }
 
     bool use_fused_cstar = IsPureFusedCountStar(ctx.aggs);
     bool inline_pair32 = false;
@@ -1329,7 +1418,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
     AggSoaSet slot_soa{};
     uint32_t out_groups = 0u;
     const volatile uint32_t *d_cancel_flag = tenzza::runtime::GetActiveThreadCancelFlag();
-    for (;;) {
+    for (uint32_t attempt = 0u;; ++attempt) {
         if (tenzza::runtime::IsActiveThreadCancelled()) {
             return TENZZA_ERR_CANCELLED;
         }
@@ -1473,8 +1562,8 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                 uint32_t *d_rs_ptr = ctx.has_any_distinct ? d_row_slots.As<uint32_t>() : nullptr;
                 const bool has_vx = HasAnyValTransform(ctx.aggs);
                 bool launched_preagg = false;
-                if (!fused_ma_has_vmm && !ctx.has_any_distinct && est_ndv > 0ULL &&
-                    est_ndv <= kPreAggMaxNdv && ht_cap <= 4096ULL) {
+                if (attempt == 0u && !fused_ma_has_vmm && !ctx.has_any_distinct && est_ndv > 0ULL &&
+                    est_ndv <= kPreAggMaxNdv) {
                     launched_preagg = TryLaunchA4SmemPreAggInline64(
                         stream, igrid, ctx.keys, ctx.aggs, d_act_rows, n, est_ndv, inline_pair32,
                         single_nullable_fixed64, has_vx, d_inline_keys.As<uint64_t>(),
@@ -1491,7 +1580,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                 } else {
                     const uint32_t comb_wps =
                         LocalCombTotalWords(ctx.aggs, n <= kLocalMultiNarrowMaxRows);
-                    constexpr uint32_t kA4MaxDynPoolWords = 5120u; // 40 KiB dynamic SMEM (< 48 KiB)
+                    constexpr uint32_t kA4MaxDynPoolWords = 4608u; // 36 KiB dynamic SMEM (< 48 KiB w/ static)
                     auto launch_a4_ma = [&](auto p32_tag, auto vx_tag) {
                         constexpr bool kP32 = decltype(p32_tag)::value;
                         constexpr bool kVx = decltype(vx_tag)::value;
@@ -1530,7 +1619,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                 }
             } else if (use_fused_cstar) {
                 bool launched_preagg = false;
-                if (est_ndv > 0ULL && est_ndv <= kPreAggMaxNdv && ht_cap <= 4096ULL) {
+                if (attempt == 0u && est_ndv > 0ULL && est_ndv <= kPreAggMaxNdv) {
                     AggSoaSet cstar_soa{};
                     cstar_soa.ptrs[0].u64_a = d_slot_cnt.As<uint64_t>();
                     launched_preagg = TryLaunchA4SmemPreAggInline64(
@@ -1584,8 +1673,8 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
             if (use_fused_multi_agg) {
                 const bool has_vx = HasAnyValTransform(ctx.aggs);
                 bool launched_preagg = false;
-                if (!ctx.has_any_distinct && est_ndv > 0ULL && est_ndv <= kPreAggMaxNdv &&
-                    ht_cap <= 4096ULL) {
+                if (attempt == 0u && !ctx.has_any_distinct && est_ndv > 0ULL &&
+                    est_ndv <= kPreAggMaxNdv) {
                     launched_preagg = TryLaunchA4SmemPreAggInline128(
                         stream, igrid, ctx.keys, ctx.aggs, d_act_rows, n, est_ndv, has_vx,
                         d_entries.As<uint64_t>(), d_k0.As<uint64_t>(), d_k1.As<uint64_t>(),
@@ -1625,7 +1714,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                 }
             } else if (use_fused_cstar) {
                 bool launched_preagg = false;
-                if (est_ndv > 0ULL && est_ndv <= kPreAggMaxNdv && ht_cap <= 4096ULL) {
+                if (attempt == 0u && est_ndv > 0ULL && est_ndv <= kPreAggMaxNdv) {
                     AggSoaSet cstar_soa{};
                     cstar_soa.ptrs[0].u64_a = d_slot_cnt.As<uint64_t>();
                     launched_preagg = TryLaunchA4SmemPreAggInline128(
@@ -2007,7 +2096,7 @@ bool LaunchA4InsertInline64(hipStream_t stream, uint32_t grid, const GaggKeySet 
         } else {
             const uint32_t comb_wps =
                 LocalCombTotalWords(aggs, num_rows <= kLocalMultiNarrowMaxRows);
-            constexpr uint32_t kA4MaxDynPoolWords = 5120u; // 40 KiB dynamic SMEM (< 48 KiB)
+            constexpr uint32_t kA4MaxDynPoolWords = 4608u; // 36 KiB dynamic SMEM (< 48 KiB w/ static)
             auto launch_a4_ma = [&](auto p32_tag, auto vx_tag) {
                 constexpr bool kP32 = decltype(p32_tag)::value;
                 constexpr bool kVx = decltype(vx_tag)::value;

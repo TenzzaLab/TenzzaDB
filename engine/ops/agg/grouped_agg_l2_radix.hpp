@@ -31,8 +31,8 @@ int32_t TryRunL2RadixDistinctGroupBy(const GaggResolvedContext &ctx, const Tenzz
 namespace {
 
 constexpr uint32_t kL2RadixMinParts = 16u;
-constexpr uint32_t kL2RadixMaxParts = 1024u;
-constexpr uint32_t kL2RadixPartShift = 54u;
+constexpr uint32_t kL2RadixMaxParts = 512u;
+constexpr uint32_t kL2RadixPartShift = 55u;
 constexpr uint32_t kL2RadixMaxHistBlocks = 1024u;
 constexpr uint32_t kL2RadixSampleRows = 65536u;
 constexpr uint32_t kL2RadixSampleCap = 131072u;
@@ -473,11 +473,18 @@ __global__ void L2RadixSampleNdvInlineExprKernel(GaggKeySet keys,
 // Pass 1: Zero-Global-Atomic SMEM Histogram + SMEM-Buffered Coalesced Scatter
 // ---------------------------------------------------------------------------
 
+struct L2Pass1Args {
+    GaggKeySet keys;
+    InlineKeyPackPlan kp;
+};
+
 template <int kKeyMode>
-__global__ void L2RadixHistogramKernel(GaggKeySet keys, InlineKeyPackPlan kp,
+__global__ void L2RadixHistogramKernel(const L2Pass1Args *__restrict__ d_p1,
                                        const uint64_t *global_filter,
                                        const uint32_t *d_row_ids_or_null, uint64_t num_rows,
                                        uint32_t num_parts, uint32_t *d_block_hist) {
+    const GaggKeySet &keys = d_p1->keys;
+    const InlineKeyPackPlan &kp = d_p1->kp;
     __shared__ uint32_t s_hist[kL2RadixMaxParts];
     const uint32_t tid = threadIdx.x;
     for (uint32_t p = tid; p < num_parts; p += kBlockThreads) s_hist[p] = 0u;
@@ -517,13 +524,14 @@ __global__ void L2RadixHistogramKernel(GaggKeySet keys, InlineKeyPackPlan kp,
     }
 }
 
-__global__ void L2RadixInlineExprHistogramKernel(GaggKeySet keys,
+__global__ void L2RadixInlineExprHistogramKernel(const L2Pass1Args *__restrict__ d_p1,
                                                  const GaggInlineAggExprSet *d_inline_exprs,
                                                  uint32_t inline_key_mask,
                                                  const uint64_t *global_filter,
                                                  const uint32_t *d_row_ids_or_null,
                                                  uint64_t num_rows, uint32_t num_parts,
                                                  uint32_t *d_block_hist, uint32_t *d_expr_flags) {
+    const GaggKeySet &keys = d_p1->keys;
     __shared__ uint32_t s_hist[kL2RadixMaxParts];
     __shared__ uint32_t s_flags[2];
     const uint32_t tid = threadIdx.x;
@@ -577,7 +585,7 @@ __global__ void L2RadixExtractPartOffsetsKernel(const uint32_t *d_block_off, uin
 }
 
 template <int kKeyMode, bool kWriteRows, bool kCompactK1U32>
-__global__ void L2RadixScatterKernel(GaggKeySet keys, InlineKeyPackPlan kp,
+__global__ void L2RadixScatterKernel(const L2Pass1Args *__restrict__ d_p1,
                                      const uint64_t *global_filter,
                                      const uint32_t *d_row_ids_or_null, uint64_t num_rows,
                                      uint32_t num_parts, const uint32_t *d_block_off,
@@ -585,6 +593,8 @@ __global__ void L2RadixScatterKernel(GaggKeySet keys, InlineKeyPackPlan kp,
                                      uint32_t *d_out_k1_u32, uint32_t *d_out_rows) {
     constexpr uint32_t kItemsPerThread = (kKeyMode == 2) ? 2u : 4u;
     constexpr uint32_t kTileRows = kBlockThreads * kItemsPerThread;
+    const GaggKeySet &keys = d_p1->keys;
+    const InlineKeyPackPlan &kp = d_p1->kp;
     (void)kp;
     (void)d_out_k1;
     (void)d_out_k1_u32;
@@ -725,7 +735,7 @@ __global__ void L2RadixScatterKernel(GaggKeySet keys, InlineKeyPackPlan kp,
     }
 }
 
-__global__ void L2RadixInlineExprScatterKernel(GaggKeySet keys,
+__global__ void L2RadixInlineExprScatterKernel(const L2Pass1Args *__restrict__ d_p1,
                                                const GaggInlineAggExprSet *d_inline_exprs,
                                                uint32_t inline_key_mask,
                                                const uint64_t *global_filter,
@@ -736,6 +746,7 @@ __global__ void L2RadixInlineExprScatterKernel(GaggKeySet keys,
                                                uint8_t *d_out_nm, uint32_t *d_out_rows) {
     constexpr uint32_t kItemsPerThread = 2u;
     constexpr uint32_t kTileRows = kBlockThreads * kItemsPerThread;
+    const GaggKeySet &keys = d_p1->keys;
 
     __shared__ uint32_t s_cur[kL2RadixMaxParts];
     __shared__ uint32_t s_tile_cnt[kL2RadixMaxParts];
@@ -866,13 +877,15 @@ __global__ void L2RadixInlineExprScatterKernel(GaggKeySet keys,
 }
 
 template <int kKeyMode>
-__global__ void L2RadixScatterRowOnlyKernel(GaggKeySet keys, InlineKeyPackPlan kp,
+__global__ void L2RadixScatterRowOnlyKernel(const L2Pass1Args *__restrict__ d_p1,
                                             const uint64_t *global_filter,
                                             const uint32_t *d_row_ids_or_null, uint64_t num_rows,
                                             uint32_t num_parts, const uint32_t *d_block_off,
                                             uint32_t *d_out_rows) {
     constexpr uint32_t kItemsPerThread = 4u;
     constexpr uint32_t kTileRows = kBlockThreads * kItemsPerThread;
+    const GaggKeySet &keys = d_p1->keys;
+    const InlineKeyPackPlan &kp = d_p1->kp;
     (void)kp;
 
     __shared__ uint32_t s_cur[kL2RadixMaxParts];
@@ -1008,12 +1021,13 @@ struct L2CompactArgs {
     GaggAggSet aggs;
     L2RadixOutDesc out;
     AggSoaSet batch_soa;
+    InlineKeyPackPlan kp;
 };
 
 template <int kKeyMode, bool kFusedCount, bool kHasVarcharMm, bool kValXform>
 __launch_bounds__(256, 2)
 __global__ void L2RadixBatchBuildKernel(
-    const L2CompactArgs *__restrict__ d_args, InlineKeyPackPlan kp,
+    const L2CompactArgs *__restrict__ d_args,
     const uint64_t *d_part_k0_or_null, const uint64_t *d_part_k1_or_null,
     const uint32_t *d_part_k1_u32_or_null, const uint8_t *d_part_nm_or_null,
     const uint32_t *d_part_rows_or_null, const uint32_t *d_part_off, uint32_t part_start,
@@ -1023,6 +1037,7 @@ __global__ void L2RadixBatchBuildKernel(
     const GaggKeySet &keys = d_args->keys;
     const GaggAggSet &aggs = d_args->aggs;
     const AggSoaSet &batch_soa = d_args->batch_soa;
+    const InlineKeyPackPlan &kp = d_args->kp;
     (void)keys;
     (void)kp;
     (void)d_part_k1_or_null;
@@ -1317,7 +1332,7 @@ __global__ void L2RadixBatchBuildKernel(
 
 template <int kKeyMode>
 __global__ void L2RadixBatchVarPass2Kernel(
-    const L2CompactArgs *__restrict__ d_args, InlineKeyPackPlan kp,
+    const L2CompactArgs *__restrict__ d_args,
     const uint64_t *d_part_k0_or_null, const uint64_t *d_part_k1,
     const uint32_t *d_part_k1_u32, const uint8_t *d_part_nm, const uint32_t *d_part_rows,
     const uint32_t *d_part_off, uint32_t part_start, const uint64_t *d_batch_ht_main,
@@ -1326,6 +1341,7 @@ __global__ void L2RadixBatchVarPass2Kernel(
     const GaggKeySet &keys = d_args->keys;
     const GaggAggSet &aggs = d_args->aggs;
     const AggSoaSet &batch_soa = d_args->batch_soa;
+    const InlineKeyPackPlan &kp = d_args->kp;
     (void)keys;
     (void)kp;
     (void)d_part_k1;
@@ -1462,11 +1478,10 @@ __global__ void L2RadixBatchVarPass2Kernel(
 //   [3 .. 3 + K - 1] = key_any_null[k], [3 + K .. 3 + K + A - 1] = agg_any_null[a].
 template <int kKeyMode>
 __global__ void L2RadixBatchCompactFinalizeKernel(
-    const L2CompactArgs *__restrict__ d_args, InlineKeyPackPlan kp,
+    const L2CompactArgs *__restrict__ d_args,
     const uint64_t *__restrict__ d_batch_ht_main, const uint32_t *__restrict__ d_batch_rep_or_null,
     const uint64_t *__restrict__ d_batch_k0, const uint64_t *__restrict__ d_batch_k1,
     uint64_t part_ht_cap, uint32_t *__restrict__ d_meta) {
-    (void)kp;
     (void)d_batch_rep_or_null;
     (void)d_batch_k0;
     (void)d_batch_k1;
@@ -1476,6 +1491,8 @@ __global__ void L2RadixBatchCompactFinalizeKernel(
     const GaggAggSet &aggs = d_args->aggs;
     const L2RadixOutDesc &out = d_args->out;
     const AggSoaSet &batch_soa = d_args->batch_soa;
+    const InlineKeyPackPlan &kp = d_args->kp;
+    (void)kp;
 
     __shared__ uint32_t s_scan[kBlockThreads];
     __shared__ uint32_t s_chunk[17];
@@ -1637,7 +1654,7 @@ __global__ void L2RadixBatchCompactFinalizeKernel(
 
 template <int kKeyMode>
 inline void LaunchL2RadixBatchBuild(dim3 bgrid, hipStream_t stream,
-                                    const L2CompactArgs *d_args, const InlineKeyPackPlan &kp,
+                                    const L2CompactArgs *d_args,
                                     bool use_fused_cstar, bool has_vmm, bool has_vx,
                                     const uint64_t *d_pk0, const uint64_t *d_pk1,
                                     const uint32_t *d_pk1_u32, const uint8_t *d_pnm,
@@ -1648,7 +1665,7 @@ inline void LaunchL2RadixBatchBuild(dim3 bgrid, hipStream_t stream,
     auto run = [&](auto fc_tag, auto vmm_tag, auto vx_tag) {
         L2RadixBatchBuildKernel<kKeyMode, decltype(fc_tag)::value, decltype(vmm_tag)::value,
                                 decltype(vx_tag)::value><<<bgrid, kBlockThreads, 0, stream>>>(
-            d_args, kp, d_pk0, d_pk1, d_pk1_u32, d_pnm, d_prows, d_poff, p_start, d_main, d_rep,
+            d_args, d_pk0, d_pk1, d_pk1_u32, d_pnm, d_prows, d_poff, p_start, d_main, d_rep,
             d_k0, d_k1, part_ht_cap, max_probe, d_ovf);
     };
     if (use_fused_cstar) {
@@ -1829,6 +1846,13 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
             }
         }
     }
+    if (use_inline_key_expr && plan->variant_hint != TENZZA_AGG_VARIANT_L2_RADIX) {
+        const uint64_t est_cap = NextPow2(std::max<uint64_t>(64ULL, est_ndv * 2ULL));
+        const uint64_t l2_trig = std::max<uint64_t>(l2_bytes, l2_target * 2ULL);
+        if (n < 1048576ULL || EstimateSingleTableGroupByBytes(ctx, est_cap) <= l2_trig) {
+            return TENZZA_AGG_OK;
+        }
+    }
 
     bool any_varchar_key = false;
     for (uint32_t k = 0u; k < ctx.keys.num_keys; ++k) {
@@ -1887,14 +1911,13 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
         16ULL, per_slot_ht +
                    static_cast<uint64_t>(EstimateAggSoaBytes(ctx.aggs, 1024ULL, false, true)) / 1024ULL);
 
-    // Dynamically parameterize partition count P (16..1024) strictly from DeviceContext L2 bytes.
-    const uint64_t l2_part_budget =
-        std::max<uint64_t>(std::min<uint64_t>(l2_bytes / 16ULL, std::min<uint64_t>(l2_target / 2ULL, 2ULL << 20)),
-                           256ULL << 10);
+    // Dynamically parameterize partition count P (16..512) strictly from DeviceContext L2 bytes.
+    const uint64_t l2_part_budget = std::max<uint64_t>(l2_target / 4ULL, 1ULL << 20);
     const uint32_t max_parts_for_n =
-        (est_ndv >= 262144ULL || n >= 2000000ULL) ? kL2RadixMaxParts : 128u;
+        (est_ndv > 33554432ULL) ? kL2RadixMaxParts
+                                : ((est_ndv >= 262144ULL || n >= 2000000ULL) ? 256u : 128u);
     uint32_t num_parts = (est_ndv >= 2097152ULL) ? 64u : kL2RadixMinParts;
-    if (plan->partition_bits >= 4u && plan->partition_bits <= 10u) {
+    if (plan->partition_bits >= 4u && plan->partition_bits <= 9u) {
         num_parts = 1u << plan->partition_bits;
     } else {
         while (num_parts < max_parts_for_n) {
@@ -1903,6 +1926,15 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
             const uint64_t est_p_cap = NextPow2((est_p_ndv * 7ULL + 3ULL) / 4ULL);
             if (est_p_cap * per_slot_total <= l2_part_budget) break;
             num_parts <<= 1u;
+        }
+    }
+
+    const auto *d_p1_args = reinterpret_cast<const L2Pass1Args *>(sc.d_base());
+    {
+        static_assert(sizeof(L2Pass1Args) <= 4096u, "L2Pass1Args fits in 4 KiB arena meta buf");
+        const L2Pass1Args h_p1{ctx.keys, kp};
+        if (!StageH2DAsync(sc.d_base(), &h_p1, sizeof(L2Pass1Args), stream)) {
+            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }
     }
 
@@ -1942,7 +1974,7 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
             }
             if (use_inline_key_expr) {
                 L2RadixInlineExprHistogramKernel<<<hist_blocks, kBlockThreads, 0, stream>>>(
-                    ctx.keys, ctx.d_inline_exprs, ctx.inline_exprs.inline_key_mask, eff_gfilter,
+                    d_p1_args, ctx.d_inline_exprs, ctx.inline_exprs.inline_key_mask, eff_gfilter,
                     d_act_rows, n, num_parts, d_hist.As<uint32_t>(), d_expr_flags.As<uint32_t>());
             } else if (use_short_str128) {
                 if (!LaunchL2ShortStrHist(stream, hist_blocks, ctx.keys, eff_gfilter, d_act_rows, n,
@@ -1952,7 +1984,7 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
             } else {
                 DispatchL2KeyMode(key_mode, [&](auto tag) {
                     L2RadixHistogramKernel<decltype(tag)::value><<<hist_blocks, kBlockThreads, 0, stream>>>(
-                        ctx.keys, kp, eff_gfilter, d_act_rows, n, num_parts,
+                        d_p1_args, eff_gfilter, d_act_rows, n, num_parts,
                         d_hist.As<uint32_t>());
                 });
             }
@@ -2038,11 +2070,11 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
             }
             if (key_mode == 1) {
                 L2RadixScatterRowOnlyKernel<1><<<hist_blocks, kBlockThreads, 0, stream>>>(
-                    ctx.keys, kp, eff_gfilter, d_act_rows, n, num_parts,
+                    d_p1_args, eff_gfilter, d_act_rows, n, num_parts,
                     d_boff.As<uint32_t>(), d_part_rows.As<uint32_t>());
             } else {
                 L2RadixScatterRowOnlyKernel<2><<<hist_blocks, kBlockThreads, 0, stream>>>(
-                    ctx.keys, kp, eff_gfilter, d_act_rows, n, num_parts,
+                    d_p1_args, eff_gfilter, d_act_rows, n, num_parts,
                     d_boff.As<uint32_t>(), d_part_rows.As<uint32_t>());
             }
         } else if (use_inline_key_expr) {
@@ -2051,7 +2083,7 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
             uint8_t *d_pnm = use_part_nm ? d_part_nm.As<uint8_t>() : nullptr;
             uint32_t *d_pr = need_part_rows ? d_part_rows.As<uint32_t>() : nullptr;
             L2RadixInlineExprScatterKernel<<<hist_blocks, kBlockThreads, 0, stream>>>(
-                ctx.keys, ctx.d_inline_exprs, ctx.inline_exprs.inline_key_mask, eff_gfilter,
+                d_p1_args, ctx.d_inline_exprs, ctx.inline_exprs.inline_key_mask, eff_gfilter,
                 d_act_rows, n, num_parts, d_boff.As<uint32_t>(), d_part_k0.As<uint64_t>(),
                 d_pk1_u64, d_pk1_u32, d_pnm, d_pr);
         } else if (use_short_str128) {
@@ -2070,7 +2102,7 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
                 auto run_sc = [&](auto wr_tag, auto c32_tag) {
                     L2RadixScatterKernel<kM, decltype(wr_tag)::value, decltype(c32_tag)::value>
                         <<<hist_blocks, kBlockThreads, 0, stream>>>(
-                            ctx.keys, kp, eff_gfilter, d_act_rows, n, num_parts,
+                            d_p1_args, eff_gfilter, d_act_rows, n, num_parts,
                             d_boff.As<uint32_t>(), d_part_k0.As<uint64_t>(), d_pk1_u64, d_pk1_u32,
                             decltype(wr_tag)::value ? d_pr_ptr : nullptr);
                 };
@@ -2182,17 +2214,16 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
             static_cast<uint64_t>(EstimateAggSoaBytes(part_aggs, slot_stride, false, true));
         const uint64_t per_part_ws = std::max<uint64_t>(4096ULL, ht_bytes_1 + soa_bytes_1);
 
-        // Bound concurrent Pass-2 partition working sets strictly inside 3/4 of L2 cache.
+        // Size Pass-2 batches to keep total launches <= 8-16 while pacing SM concurrency in L2.
         const uint64_t eff_cap_now = row_id_only ? row_only_cap : scratch_cap;
         const uint64_t used_scatter = row_id_only ? row_only_est : scatter_est;
         const uint64_t avail_batch_vram =
             (eff_cap_now > used_scatter + (32ULL << 20))
                 ? (eff_cap_now - used_scatter - (32ULL << 20))
                 : (l2_target * 2ULL);
-        const uint64_t l2_batch_cap = std::max<uint64_t>((l2_bytes * 3ULL) / 4ULL, 1ULL << 20);
-        const uint64_t batch_vram_target = std::min<uint64_t>(avail_batch_vram, l2_batch_cap);
-        const uint32_t max_batch_cap =
-            std::min<uint32_t>(num_parts, (per_part_ws <= (2ULL << 20)) ? 64u : 32u);
+        const uint64_t batch_vram_target = std::min<uint64_t>(
+            avail_batch_vram, std::max<uint64_t>(l2_bytes * 4ULL, 128ULL << 20));
+        const uint32_t max_batch_cap = std::min<uint32_t>(num_parts, 64u);
         uint32_t batch_cnt = 1u;
         while ((batch_cnt << 1u) <= max_batch_cap &&
                static_cast<uint64_t>(batch_cnt << 1u) * per_part_ws <= batch_vram_target) {
@@ -2278,6 +2309,7 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
         h_compact_args.keys = ctx.keys;
         h_compact_args.aggs = part_aggs;
         h_compact_args.out = out_desc;
+        h_compact_args.kp = kp;
         {
             BumpAlloc init_ba(d_batch_soa.As<uint8_t>(), d_batch_soa.bytes);
             if (!AllocAndInitAggSoa(part_aggs, total_soa_slots_all, init_ba, stream,
@@ -2336,17 +2368,17 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
 
             DispatchL2KeyMode(key_mode, [&](auto tag) {
                 constexpr int kM = decltype(tag)::value;
-                LaunchL2RadixBatchBuild<kM>(bgrid, stream, d_cargs, kp, use_fused_cstar,
+                LaunchL2RadixBatchBuild<kM>(bgrid, stream, d_cargs, use_fused_cstar,
                                             (kM != 2) && fused_ma_has_vmm, has_vx, pk0, pk1,
                                             pk1_u32, pnm, prows, poff, p_start, bmain, brep, bk0,
                                             bk1, part_ht_cap, max_probe, meta_p);
                 if (ctx.has_any_var) {
                     L2RadixBatchVarPass2Kernel<kM><<<bgrid, kBlockThreads, 0, stream>>>(
-                        d_cargs, kp, pk0, pk1, pk1_u32, pnm, prows, poff, p_start, bmain, bk0, bk1,
+                        d_cargs, pk0, pk1, pk1_u32, pnm, prows, poff, p_start, bmain, bk0, bk1,
                         part_ht_cap, meta_p);
                 }
                 L2RadixBatchCompactFinalizeKernel<kM><<<cgrid, kBlockThreads, 0, stream>>>(
-                    d_cargs, kp, bmain, brep, bk0, bk1, part_ht_cap, meta_p);
+                    d_cargs, bmain, brep, bk0, bk1, part_ht_cap, meta_p);
             });
             if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
         }

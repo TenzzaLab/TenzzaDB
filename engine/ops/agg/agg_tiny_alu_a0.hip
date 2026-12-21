@@ -8,22 +8,48 @@
 namespace tenzza::agg {
 namespace {
 
+template <bool kWideAggs>
+__device__ __forceinline__ uint64_t TinySelAggReg(
+    uint32_t a, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3,
+    uint64_t v4, uint64_t v5, uint64_t v6, uint64_t v7) {
+    if constexpr (kWideAggs) {
+        return TinySelReg(static_cast<uint8_t>(a), v0, v1, v2, v3, v4, v5, v6, v7);
+    } else {
+        return ((a & 2u) != 0u) ? (((a & 1u) != 0u) ? v3 : v2) : (((a & 1u) != 0u) ? v1 : v0);
+    }
+}
+
+template <bool kWideAggs>
+__device__ __forceinline__ void TinyWrAggReg(
+    uint32_t a, uint64_t v, uint64_t &v0, uint64_t &v1, uint64_t &v2, uint64_t &v3,
+    uint64_t &v4, uint64_t &v5, uint64_t &v6, uint64_t &v7) {
+    if constexpr (kWideAggs) {
+        TinyWriteReg(static_cast<uint8_t>(a), v, v0, v1, v2, v3, v4, v5, v6, v7);
+    } else {
+        if (a == 0u) v0 = v;
+        if (a == 1u) v1 = v;
+        if (a == 2u) v2 = v;
+        if (a == 3u) v3 = v;
+    }
+}
+
 template <bool kInlineFilter, bool kInlineAgg, bool kHasComp, bool kWideAggs>
-__launch_bounds__(256, 3)
+__launch_bounds__(256, 2)
 __global__ void A0TinyAluMultiAggKernel(
     const TinyAluA0Plan *__restrict__ d_plan, const uint64_t *__restrict__ global_filter,
     const uint32_t *__restrict__ d_active_rows_or_null, uint64_t num_rows,
     GaggPartialAggState *__restrict__ block_out, uint32_t *__restrict__ d_overflow,
     uint32_t *__restrict__ d_need_fb) {
     constexpr uint32_t kMaxA = kWideAggs ? kTinyMaxAggs : 4u;
-    constexpr bool kUseRowCache = kInlineAgg || kWideAggs;
     using CompCacheT = std::conditional_t<kHasComp, TinyBlockCompCache, TinyEmptyCompCache>;
+    using CompColsT = std::conditional_t<kHasComp, TinyCompColsSmem, TinyEmptyCompCache>;
     using FiltT = std::conditional_t<kInlineFilter, TinyAluProg, TinyEmptyProg>;
     using AggT = std::conditional_t<kInlineAgg, TinyAluProg, TinyEmptyProg>;
     struct ScanSmem {
         FiltT filt;
         AggT agg[kInlineAgg ? kMaxA : 1u];
         alignas(16) uint8_t comp_cache_raw[sizeof(CompCacheT)];
+        alignas(8) uint8_t comp_cols_raw[sizeof(CompColsT)];
     };
     constexpr size_t kUnionBytes =
         (sizeof(ScanSmem) > sizeof(GaggPartialAggState) * kBlockThreads)
@@ -33,11 +59,11 @@ __global__ void A0TinyAluMultiAggKernel(
     auto &s_scan = *reinterpret_cast<ScanSmem *>(s_union_raw);
     auto *s_part = reinterpret_cast<GaggPartialAggState *>(s_union_raw);
     CompCacheT &s_comp_cache = *reinterpret_cast<CompCacheT *>(s_scan.comp_cache_raw);
+    CompColsT &s_comp_cols = *reinterpret_cast<CompColsT *>(s_scan.comp_cols_raw);
     __shared__ TinyAggColMeta s_agg_m[kMaxA];
 
     const uint32_t tid = threadIdx.x, num_aggs = d_plan->num_aggs;
     const uint32_t num_comp = d_plan->num_comp_cols;
-    const bool has_shared_cols = (d_plan->num_shared_cols != 0u);
     if (tid < num_aggs && tid < kMaxA) s_agg_m[tid] = d_plan->aggs[tid];
     if constexpr (kInlineFilter) CopyTinyProgToShared(&d_plan->filter_prog, s_scan.filt);
     if constexpr (kInlineAgg) {
@@ -45,7 +71,10 @@ __global__ void A0TinyAluMultiAggKernel(
             if ((d_plan->inline_agg_mask & (1u << a)) != 0u)
                 CopyTinyProgToShared(&d_plan->agg_progs[a], s_scan.agg[a]);
     }
-    if constexpr (kHasComp) InitTinyBlockCompCache(s_comp_cache);
+    if constexpr (kHasComp) {
+        InitTinyBlockCompCache(s_comp_cache);
+        CopyTinyCompColsToShared(d_plan->comp_cols, num_comp, s_comp_cols);
+    }
     __syncthreads();
 
     uint64_t au0_0 = 0ULL, au0_1 = 0ULL, au0_2 = 0ULL, au0_3 = 0ULL;
@@ -55,132 +84,93 @@ __global__ void A0TinyAluMultiAggKernel(
     uint64_t ac_0 = 0ULL, ac_1 = 0ULL, ac_2 = 0ULL, ac_3 = 0ULL;
     uint64_t ac_4 = 0ULL, ac_5 = 0ULL, ac_6 = 0ULL, ac_7 = 0ULL;
     uint32_t ovf_mask = 0u;
-    auto sel_a = [](uint32_t a, uint64_t v0, uint64_t v1, uint64_t v2, uint64_t v3,
-                    uint64_t v4, uint64_t v5, uint64_t v6, uint64_t v7) -> uint64_t {
-        if constexpr (kWideAggs) {
-            return TinySelReg(static_cast<uint8_t>(a), v0, v1, v2, v3, v4, v5, v6, v7);
-        } else {
-            return ((a & 2u) != 0u) ? (((a & 1u) != 0u) ? v3 : v2) : (((a & 1u) != 0u) ? v1 : v0);
-        }
-    };
-    auto wr_a = [](uint32_t a, uint64_t v, uint64_t &v0, uint64_t &v1, uint64_t &v2, uint64_t &v3,
-                   uint64_t &v4, uint64_t &v5, uint64_t &v6, uint64_t &v7) {
-        if constexpr (kWideAggs) {
-            TinyWriteReg(static_cast<uint8_t>(a), v, v0, v1, v2, v3, v4, v5, v6, v7);
-        } else {
-            if (a == 0u) v0 = v;
-            if (a == 1u) v1 = v;
-            if (a == 2u) v2 = v;
-            if (a == 3u) v3 = v;
-        }
-    };
 
     bool aborted = false;
     bool local_fb = false;
     uint64_t row_begin = 0ULL, row_end = 0ULL;
-    if constexpr (kHasComp) {
-        ComputeBlockRowChunk(num_rows, row_begin, row_end);
-    }
+    ComputeBlockRowChunk(num_rows, row_begin, row_end);
+    const bool use_cache = (kHasComp && d_active_rows_or_null == nullptr);
+    const uint16_t df_mask = kHasComp ? d_plan->delta_for_col_mask : 0u;
+    uint64_t cached_fast_end = 0ULL;
 
-    auto process_row = [&](uint64_t r, const TinyBlockCompCache *cache_ptr) {
-        if (global_filter != nullptr && !RowIsValid(global_filter, r)) return;
-        TinyRowColCache row_cache;
-        TinyRowColCache *rc_ptr = nullptr;
-        if constexpr (kUseRowCache) {
-            if (has_shared_cols) {
-                ResetTinyRowColCache(row_cache);
-                rc_ptr = &row_cache;
+    for (uint64_t block_row = row_begin; block_row < row_end; block_row += kBlockThreads) {
+        if constexpr (!kHasComp) {
+            if (aborted) break;
+        }
+        const uint64_t block_end =
+            (block_row + kBlockThreads < row_end) ? (block_row + kBlockThreads) : row_end;
+        if (d_active_rows_or_null == nullptr && global_filter != nullptr &&
+            (block_row & 63ULL) == 0ULL) {
+            const uint64_t w0 = block_row >> 6u;
+            const uint64_t w_end = (block_end + 63ULL) >> 6u;
+            uint64_t any_bits = 0ULL;
+            for (uint64_t w = w0; w < w_end; ++w) any_bits |= global_filter[w];
+            if (any_bits == 0ULL) continue;
+        }
+        const TinyBlockCompCache *cache_ptr = nullptr;
+        const tenzza::expr::CompressedFixedColDev *comp_ptr = nullptr;
+        if constexpr (kHasComp) {
+            comp_ptr = s_comp_cols.cols;
+            if (use_cache) {
+                if (block_end > cached_fast_end) {
+                    cached_fast_end = RefreshTinyBlockCompCache(
+                        comp_ptr, num_comp, block_row, block_end - 1ULL, s_comp_cache, df_mask);
+                }
+                cache_ptr = &s_comp_cache;
             }
         }
+        const uint64_t i = block_row + tid;
+        if (aborted || i >= row_end) continue;
+        const uint64_t r =
+            d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
+        if (global_filter != nullptr && !RowIsValid(global_filter, r)) continue;
         if constexpr (kInlineFilter) {
-            const auto fres = EvalTinyAluProg<kHasComp, kUseRowCache>(
-                s_scan.filt, r, kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, &local_fb,
-                rc_ptr);
-            if (local_fb) { aborted = true; return; }
-            if (fres.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; return; }
-            if (fres.valid == 0u || fres.val == 0ULL) return;
+            const auto fres = EvalTinyAluProg<kHasComp>(
+                s_scan.filt, r, comp_ptr, cache_ptr, &local_fb);
+            if (local_fb) { aborted = true; continue; }
+            if (fres.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; continue; }
+            if (fres.valid == 0u || fres.val == 0ULL) continue;
         }
         #pragma unroll 1
         for (uint32_t a = 0u; a < num_aggs; ++a) {
             const TinyAggColMeta &am = s_agg_m[a];
             if (am.has_filter != 0u && !RowIsValid(am.filter_bits, r)) continue;
             if (am.agg_op == TENZZA_AGG_OP_COUNT_STAR) {
-                wr_a(a, sel_a(a, au0_0, au0_1, au0_2, au0_3, au0_4, au0_5, au0_6, au0_7) + 1ULL,
-                     au0_0, au0_1, au0_2, au0_3, au0_4, au0_5, au0_6, au0_7);
+                TinyWrAggReg<kWideAggs>(
+                    a, TinySelAggReg<kWideAggs>(a, au0_0, au0_1, au0_2, au0_3, au0_4, au0_5, au0_6, au0_7) + 1ULL,
+                    au0_0, au0_1, au0_2, au0_3, au0_4, au0_5, au0_6, au0_7);
                 continue;
             }
             uint64_t raw = 0ULL; uint8_t vdt = am.dtype; bool valid = false;
             if constexpr (kInlineAgg) {
                 if (am.is_inline_expr != 0u) {
-                    const auto ares = EvalTinyAluProg<kHasComp, kUseRowCache>(
-                        s_scan.agg[a], r, kHasComp ? d_plan->comp_cols : nullptr, cache_ptr,
-                        &local_fb, rc_ptr);
+                    const auto ares = EvalTinyAluProg<kHasComp>(
+                        s_scan.agg[a], r, comp_ptr, cache_ptr, &local_fb);
                     if (local_fb) { aborted = true; break; }
                     if (ares.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; break; }
                     valid = (ares.valid != 0u); raw = ares.val; vdt = s_scan.agg[a].output_dtype;
                 } else {
-                    valid = TinyLoadColCached<kHasComp, kUseRowCache>(
-                        am.data, am.valid, am.col_tag, am.comp_idx, am.row_cache_idx,
-                        kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, rc_ptr, r, raw,
+                    valid = TinyLoadColOrComp<kHasComp>(
+                        am.data, am.valid, am.col_tag, am.comp_idx, comp_ptr, cache_ptr, r, raw,
                         local_fb);
                     if (local_fb) { aborted = true; break; }
                 }
             } else {
-                valid = TinyLoadColCached<kHasComp, kUseRowCache>(
-                    am.data, am.valid, am.col_tag, am.comp_idx, am.row_cache_idx,
-                    kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, rc_ptr, r, raw, local_fb);
+                valid = TinyLoadColOrComp<kHasComp>(
+                    am.data, am.valid, am.col_tag, am.comp_idx, comp_ptr, cache_ptr, r, raw,
+                    local_fb);
                 if (local_fb) { aborted = true; break; }
             }
             if (!valid) continue;
-            uint64_t u0 = sel_a(a, au0_0, au0_1, au0_2, au0_3, au0_4, au0_5, au0_6, au0_7);
-            uint64_t u1 = sel_a(a, au1_0, au1_1, au1_2, au1_3, au1_4, au1_5, au1_6, au1_7);
-            uint64_t cc = sel_a(a, ac_0, ac_1, ac_2, ac_3, ac_4, ac_5, ac_6, ac_7);
+            uint64_t u0 = TinySelAggReg<kWideAggs>(a, au0_0, au0_1, au0_2, au0_3, au0_4, au0_5, au0_6, au0_7);
+            uint64_t u1 = TinySelAggReg<kWideAggs>(a, au1_0, au1_1, au1_2, au1_3, au1_4, au1_5, au1_6, au1_7);
+            uint64_t cc = TinySelAggReg<kWideAggs>(a, ac_0, ac_1, ac_2, ac_3, ac_4, ac_5, ac_6, ac_7);
             uint32_t ob = (ovf_mask >> a) & 1u;
             TinyAccumCompact(am.agg_op, am.is_int_avg, vdt, raw, u0, u1, cc, ob, d_overflow);
-            wr_a(a, u0, au0_0, au0_1, au0_2, au0_3, au0_4, au0_5, au0_6, au0_7);
-            wr_a(a, u1, au1_0, au1_1, au1_2, au1_3, au1_4, au1_5, au1_6, au1_7);
-            wr_a(a, cc, ac_0, ac_1, ac_2, ac_3, ac_4, ac_5, ac_6, ac_7);
+            TinyWrAggReg<kWideAggs>(a, u0, au0_0, au0_1, au0_2, au0_3, au0_4, au0_5, au0_6, au0_7);
+            TinyWrAggReg<kWideAggs>(a, u1, au1_0, au1_1, au1_2, au1_3, au1_4, au1_5, au1_6, au1_7);
+            TinyWrAggReg<kWideAggs>(a, cc, ac_0, ac_1, ac_2, ac_3, ac_4, ac_5, ac_6, ac_7);
             if (ob != 0u) ovf_mask |= (1u << a);
-        }
-    };
-
-    if constexpr (kHasComp) {
-        const bool use_cache = (d_active_rows_or_null == nullptr);
-        const uint16_t df_mask = d_plan->delta_for_col_mask;
-        uint64_t cached_fast_end = 0ULL;
-        for (uint64_t block_row = row_begin; block_row < row_end; block_row += kBlockThreads) {
-            const uint64_t block_end =
-                (block_row + kBlockThreads < row_end) ? (block_row + kBlockThreads) : row_end;
-            if (use_cache && global_filter != nullptr && (block_row & 63ULL) == 0ULL) {
-                const uint64_t w0 = block_row >> 6u;
-                const uint64_t w_end = (block_end + 63ULL) >> 6u;
-                uint64_t any_bits = 0ULL;
-                for (uint64_t w = w0; w < w_end; ++w) any_bits |= global_filter[w];
-                if (any_bits == 0ULL) continue;
-            }
-            const TinyBlockCompCache *cache_ptr = nullptr;
-            if (use_cache) {
-                if (block_end > cached_fast_end) {
-                    cached_fast_end = RefreshTinyBlockCompCache(
-                        d_plan->comp_cols, num_comp, block_row, block_end - 1ULL, s_comp_cache,
-                        df_mask);
-                }
-                cache_ptr = &s_comp_cache;
-            }
-            const uint64_t i = block_row + tid;
-            if (!aborted && i < row_end) {
-                const uint64_t r =
-                    d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
-                process_row(r, cache_ptr);
-            }
-        }
-    } else {
-        const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
-        for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + tid;
-             i < num_rows && !aborted; i += stride) {
-            const uint64_t r =
-                d_active_rows_or_null ? static_cast<uint64_t>(d_active_rows_or_null[i]) : i;
-            process_row(r, nullptr);
         }
     }
     if (local_fb && d_need_fb != nullptr) atomicOr(d_need_fb, 1u);
@@ -190,9 +180,9 @@ __global__ void A0TinyAluMultiAggKernel(
     for (uint32_t a = 0u; a < num_aggs; ++a) {
         const TinyAggColMeta &am = s_agg_m[a];
         GaggPartialAggState st{};
-        const uint64_t u0 = sel_a(a, au0_0, au0_1, au0_2, au0_3, au0_4, au0_5, au0_6, au0_7);
-        const uint64_t u1 = sel_a(a, au1_0, au1_1, au1_2, au1_3, au1_4, au1_5, au1_6, au1_7);
-        const uint64_t cc = sel_a(a, ac_0, ac_1, ac_2, ac_3, ac_4, ac_5, ac_6, ac_7);
+        const uint64_t u0 = TinySelAggReg<kWideAggs>(a, au0_0, au0_1, au0_2, au0_3, au0_4, au0_5, au0_6, au0_7);
+        const uint64_t u1 = TinySelAggReg<kWideAggs>(a, au1_0, au1_1, au1_2, au1_3, au1_4, au1_5, au1_6, au1_7);
+        const uint64_t cc = TinySelAggReg<kWideAggs>(a, ac_0, ac_1, ac_2, ac_3, ac_4, ac_5, ac_6, ac_7);
         if (am.agg_op == TENZZA_AGG_OP_COUNT_STAR || am.agg_op == TENZZA_AGG_OP_COUNT) st.u0 = u0;
         else if (am.agg_op == TENZZA_AGG_OP_SUM_I128 || (am.agg_op == TENZZA_AGG_OP_AVG && am.is_int_avg != 0u)) {
             st.u0 = u0; st.u1 = u1; st.u3 = cc;

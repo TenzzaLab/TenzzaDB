@@ -42,17 +42,51 @@ struct CompressedFixedColDev {
 };
 
 struct BlockFixedSegCache {
-    tenzza::storage::internal::FixedCompSegDesc segs[kCompFixedMaxInputs]{};
-    uint8_t uniform[kCompFixedMaxInputs]{};
-    uint8_t dfor_cand[kCompFixedMaxInputs]{};
-    uint8_t dfor_slot[kCompFixedMaxInputs]{};
-    uint8_t dfor_cand_bw[kCompFixedMaxInputs]{};
-    uint8_t dfor_cand_num_subs[kCompFixedMaxInputs]{};
-    uint32_t dfor_cand_group[kCompFixedMaxInputs]{};
-    uint32_t dfor_cand_packed_off[kCompFixedMaxInputs]{};
-    uint32_t dfor_group[kCompFixedMaxDeltaForSlots]{};
-    uint64_t dfor_sub_prefix[kCompFixedMaxDeltaForSlots][64u]{};
+    tenzza::storage::internal::FixedCompSegDesc segs[kCompFixedMaxInputs];
+    uint64_t rle_single_val[kCompFixedMaxInputs];
+    uint32_t rle_lo[kCompFixedMaxInputs];
+    uint32_t rle_hi[kCompFixedMaxInputs];
+    uint32_t rle_prev_end[kCompFixedMaxInputs];
+    uint8_t uniform[kCompFixedMaxInputs];
+    uint8_t rle_mode[kCompFixedMaxInputs]; // 0=none, 1=single_run, 2=unit_runs, 3=bracket[lo..hi]
+    uint8_t dfor_cand[kCompFixedMaxInputs];
+    uint8_t dfor_slot[kCompFixedMaxInputs];
+    uint8_t dfor_cand_bw[kCompFixedMaxInputs];
+    uint8_t dfor_cand_num_subs[kCompFixedMaxInputs];
+    uint8_t has_any_rle;
+    uint8_t has_any_dfor;
+    uint8_t _pad[6];
+    uint32_t dfor_cand_group[kCompFixedMaxInputs];
+    uint32_t dfor_cand_packed_off[kCompFixedMaxInputs];
+    uint32_t dfor_group[kCompFixedMaxDeltaForSlots];
+    uint64_t cached_start;
+    uint64_t cached_end;
+    uint64_t rle_valid_end;
+    uint64_t dfor_valid_end;
+    uint64_t dfor_sub_prefix[kCompFixedMaxDeltaForSlots][64u];
 };
+
+__device__ __forceinline__ void InitBlockFixedSegCache(BlockFixedSegCache &s_cache) {
+    const uint32_t tid = threadIdx.x;
+    if (tid < kCompFixedMaxInputs) {
+        s_cache.uniform[tid] = 0u;
+        s_cache.rle_mode[tid] = 0u;
+        s_cache.rle_lo[tid] = 0u;
+        s_cache.rle_hi[tid] = 0u;
+        s_cache.rle_prev_end[tid] = 0u;
+        s_cache.rle_single_val[tid] = 0ULL;
+        s_cache.dfor_cand[tid] = 0u;
+        s_cache.dfor_slot[tid] = 0xFFu;
+    }
+    if (tid == 0u) {
+        s_cache.has_any_rle = 0u;
+        s_cache.has_any_dfor = 0u;
+        s_cache.cached_start = 1ULL;
+        s_cache.cached_end = 0ULL;
+        s_cache.rle_valid_end = 0ULL;
+        s_cache.dfor_valid_end = 0ULL;
+    }
+}
 
 __device__ __forceinline__ uint16_t CompReadU16(const uint8_t *p) {
     return static_cast<uint16_t>(p[0]) | static_cast<uint16_t>(static_cast<uint16_t>(p[1]) << 8u);
@@ -155,48 +189,216 @@ __device__ __forceinline__ uint64_t CompExtractBpU64(const uint8_t *__restrict__
 __device__ __forceinline__ void LoadBlockFixedSegCache(const CompressedFixedColDev *cols,
                                                        uint32_t num_cols, uint64_t block_row0,
                                                        uint64_t block_row_last,
-                                                       BlockFixedSegCache &s_cache) {
+                                                       BlockFixedSegCache &s_cache,
+                                                       bool allow_reuse = false) {
+    const bool seg_hit =
+        allow_reuse && (block_row0 >= s_cache.cached_start && block_row_last < s_cache.cached_end);
+    const bool rle_ok =
+        (s_cache.has_any_rle == 0u || block_row_last < s_cache.rle_valid_end);
+    const bool dfor_ok =
+        (s_cache.has_any_dfor == 0u || block_row_last < s_cache.dfor_valid_end);
+    if (seg_hit && rle_ok && dfor_ok) {
+        return;
+    }
+    if (allow_reuse) __syncthreads();
+
     const uint32_t tid = threadIdx.x;
-    if (tid < kCompFixedMaxInputs) {
-        s_cache.uniform[tid] = 0u;
+    const uint32_t lim = (num_cols < kCompFixedMaxInputs) ? num_cols : kCompFixedMaxInputs;
+
+    if (!seg_hit) {
+        if (tid < kCompFixedMaxInputs) {
+            s_cache.uniform[tid] = 0u;
+            s_cache.rle_mode[tid] = 0u;
+            s_cache.rle_lo[tid] = 0u;
+            s_cache.rle_hi[tid] = 0u;
+            s_cache.rle_prev_end[tid] = 0u;
+            s_cache.rle_single_val[tid] = 0ULL;
+            s_cache.dfor_cand[tid] = 0u;
+            s_cache.dfor_slot[tid] = 0xFFu;
+            if (tid < num_cols) {
+                const CompressedFixedColDev &c = cols[tid];
+                if (c.is_compressed != 0u && c.num_segs > 0u) {
+                    const uint32_t si = CompFindSegForRow(c.d_segs, c.num_segs, block_row0);
+                    const auto seg = c.d_segs[si];
+                    if (block_row0 >= seg.row_start &&
+                        block_row_last < seg.row_start + static_cast<uint64_t>(seg.row_count)) {
+                        s_cache.segs[tid] = seg;
+                        s_cache.uniform[tid] = 1u;
+                        if (seg.encoding == TENZZA_FIXED_SEG_CONST_VAL &&
+                            seg.valid_kind == TENZZA_VALID_ALL_VALID) {
+                            uint64_t raw = static_cast<uint64_t>(seg.const_val);
+                            if (c.dtype == TENZZA_DTYPE_BOOL) raw = (raw != 0ULL) ? 1ULL : 0ULL;
+                            s_cache.rle_single_val[tid] = raw;
+                            s_cache.rle_mode[tid] = 4u;
+                        }
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            uint64_t lo = 0ULL;
+            uint64_t hi = ~0ULL;
+            bool all_u = true;
+            bool any_rle = false;
+            bool any_bp = false;
+            for (uint32_t c = 0u; c < lim; ++c) {
+                if (cols[c].is_compressed == 0u) continue;
+                if (s_cache.uniform[c] == 0u) {
+                    all_u = false;
+                    continue;
+                }
+                const auto &sg = s_cache.segs[c];
+                if (sg.encoding == TENZZA_FIXED_SEG_RLE && cols[c].d_rle_prefix != nullptr &&
+                    sg.entry_count > 0u) {
+                    any_rle = true;
+                } else if (sg.encoding == TENZZA_FIXED_SEG_BITPACKING) {
+                    any_bp = true;
+                }
+                const uint64_t rs = sg.row_start;
+                const uint64_t re = rs + static_cast<uint64_t>(sg.row_count);
+                if (rs > lo) lo = rs;
+                if (re < hi) hi = re;
+            }
+            s_cache.has_any_rle = any_rle ? 1u : 0u;
+            s_cache.has_any_dfor = any_bp ? 1u : 0u;
+            s_cache.rle_valid_end = 0ULL;
+            s_cache.dfor_valid_end = 0ULL;
+            if (all_u && lo <= block_row0 && block_row_last < hi) {
+                s_cache.cached_start = lo;
+                s_cache.cached_end = hi;
+            } else {
+                s_cache.cached_start = 1ULL;
+                s_cache.cached_end = 0ULL;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (s_cache.has_any_rle != 0u && (!seg_hit || block_row_last >= s_cache.rle_valid_end)) {
+        if (tid < lim && s_cache.uniform[tid] != 0u) {
+            const auto &seg = s_cache.segs[tid];
+            const auto &col = cols[tid];
+            if (seg.encoding == TENZZA_FIXED_SEG_RLE && col.d_rle_prefix != nullptr &&
+                seg.entry_count > 0u && block_row0 >= seg.row_start) {
+                const uint32_t nruns = seg.entry_count;
+                const uint32_t *prefix = col.d_rle_prefix + seg.rle_prefix_off;
+                const uint32_t lr0 = static_cast<uint32_t>(block_row0 - seg.row_start);
+                const uint32_t lr1 = static_cast<uint32_t>(block_row_last - seg.row_start);
+                uint32_t lo = 0u;
+                const uint32_t prev_lo = seg_hit ? s_cache.rle_lo[tid] : 0u;
+                if (seg_hit && prev_lo < nruns && prefix[prev_lo] <= lr0) {
+                    if (prev_lo + 1u >= nruns || prefix[prev_lo + 1u] > lr0) {
+                        lo = prev_lo;
+                    } else {
+                        uint32_t b = prev_lo;
+                        uint32_t step = 1u;
+                        while (b + step < nruns && prefix[b + step] <= lr0) {
+                            b += step;
+                            step <<= 1u;
+                        }
+                        uint32_t l = b + 1u;
+                        uint32_t r = (b + step < nruns) ? (b + step) : nruns;
+                        while (l < r) {
+                            const uint32_t m = l + ((r - l) >> 1u);
+                            if (prefix[m] <= lr0) l = m + 1u;
+                            else r = m;
+                        }
+                        lo = (l > 0u) ? (l - 1u) : 0u;
+                    }
+                } else {
+                    lo = CompFindRleRun(prefix, nruns, lr0);
+                }
+
+                if (lo + 1u >= nruns || prefix[lo + 1u] > lr1) {
+                    const uint8_t *vals = col.d_payload + seg.payload_off + 8u;
+                    uint64_t raw = CompExtendRaw(
+                        CompReadRawU(vals + static_cast<size_t>(lo) * seg.src_width, seg.src_width),
+                        seg.src_width, seg.is_signed);
+                    if (col.dtype == TENZZA_DTYPE_BOOL) raw = (raw != 0ULL) ? 1ULL : 0ULL;
+                    s_cache.rle_lo[tid] = lo;
+                    s_cache.rle_hi[tid] = lo;
+                    s_cache.rle_prev_end[tid] = (lo + 1u < nruns) ? prefix[lo + 1u] : seg.row_count;
+                    s_cache.rle_single_val[tid] = raw;
+                    s_cache.rle_mode[tid] =
+                        (seg.valid_kind == TENZZA_VALID_ALL_VALID) ? 4u : 1u;
+                } else {
+                    const uint32_t span_max = lr1 - lr0 + 1u;
+                    uint32_t l = lo + 1u;
+                    uint32_t r = (lo + span_max < nruns) ? (lo + span_max + 1u) : nruns;
+                    while (l < r) {
+                        const uint32_t m = l + ((r - l) >> 1u);
+                        if (prefix[m] <= lr1) l = m + 1u;
+                        else r = m;
+                    }
+                    const uint32_t hi = (l > 0u) ? (l - 1u) : lo;
+                    const uint32_t lo_start = prefix[lo];
+                    const uint32_t hi_end = (hi + 1u < nruns) ? prefix[hi + 1u] : seg.row_count;
+                    s_cache.rle_lo[tid] = lo;
+                    s_cache.rle_hi[tid] = hi;
+                    s_cache.rle_prev_end[tid] = lo_start;
+                    s_cache.rle_mode[tid] = ((hi_end - lo_start) == (hi - lo + 1u)) ? 2u : 3u;
+                }
+            } else if (seg.encoding != TENZZA_FIXED_SEG_CONST_VAL ||
+                       seg.valid_kind != TENZZA_VALID_ALL_VALID) {
+                s_cache.rle_mode[tid] = 0u;
+            }
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            uint64_t rve = ~0ULL;
+            for (uint32_t c = 0u; c < lim; ++c) {
+                if (s_cache.uniform[c] == 0u || s_cache.segs[c].encoding != TENZZA_FIXED_SEG_RLE) {
+                    continue;
+                }
+                if (s_cache.rle_mode[c] != 1u && s_cache.rle_mode[c] != 4u) {
+                    rve = 0ULL;
+                    break;
+                }
+                const uint64_t end_row =
+                    s_cache.segs[c].row_start + static_cast<uint64_t>(s_cache.rle_prev_end[c]);
+                if (end_row < rve) rve = end_row;
+            }
+            s_cache.rle_valid_end = rve;
+        }
+        __syncthreads();
+    }
+
+    if (s_cache.has_any_dfor == 0u || (seg_hit && block_row_last < s_cache.dfor_valid_end)) {
+        return;
+    }
+
+    if (tid < lim) {
         s_cache.dfor_cand[tid] = 0u;
         s_cache.dfor_slot[tid] = 0xFFu;
-        if (tid < num_cols) {
-            const CompressedFixedColDev &c = cols[tid];
-            if (c.is_compressed != 0u && c.num_segs > 0u) {
-                const uint32_t si = CompFindSegForRow(c.d_segs, c.num_segs, block_row0);
-                const auto seg = c.d_segs[si];
-                if (block_row0 >= seg.row_start &&
-                    block_row_last < seg.row_start + static_cast<uint64_t>(seg.row_count)) {
-                    s_cache.segs[tid] = seg;
-                    s_cache.uniform[tid] = 1u;
-                    if (seg.encoding == TENZZA_FIXED_SEG_BITPACKING) {
-                        const uint32_t lr0 = static_cast<uint32_t>(block_row0 - seg.row_start);
-                        const uint32_t lr1 = static_cast<uint32_t>(block_row_last - seg.row_start);
-                        const uint32_t g0 = lr0 / kCompBpGroupSize;
-                        const uint32_t g1 = lr1 / kCompBpGroupSize;
-                        if (g0 == g1) {
-                            const uint8_t *seg_base = c.d_payload + seg.payload_off;
-                            const uint32_t enc =
-                                CompReadU32(seg_base + seg.aux_off - (g0 + 1u) * 4u);
-                            if (static_cast<uint8_t>(enc >> 24u) == TENZZA_BP_DELTA_FOR) {
-                                const uint32_t off = enc & 0x00FFFFFFu;
-                                const uint8_t w = seg.src_width;
-                                uint32_t bw =
-                                    static_cast<uint32_t>(CompReadRawU(seg_base + off + w, w));
-                                const uint32_t max_bits = static_cast<uint32_t>(w) * 8u;
-                                if (bw > max_bits) bw = max_bits;
-                                if (bw > 0u) {
-                                    const uint32_t gi1 = lr1 - g0 * kCompBpGroupSize;
-                                    s_cache.dfor_cand[tid] = 1u;
-                                    s_cache.dfor_cand_group[tid] = g0;
-                                    s_cache.dfor_cand_bw[tid] = static_cast<uint8_t>(bw);
-                                    s_cache.dfor_cand_packed_off[tid] = off + 3u * w;
-                                    s_cache.dfor_cand_num_subs[tid] =
-                                        static_cast<uint8_t>((gi1 >> 5u) + 1u);
-                                }
-                            }
-                        }
+        if (s_cache.uniform[tid] != 0u &&
+            s_cache.segs[tid].encoding == TENZZA_FIXED_SEG_BITPACKING) {
+            const auto &seg = s_cache.segs[tid];
+            const uint32_t lr0 = static_cast<uint32_t>(block_row0 - seg.row_start);
+            const uint32_t lr1 = static_cast<uint32_t>(block_row_last - seg.row_start);
+            const uint32_t g0 = lr0 / kCompBpGroupSize;
+            const uint32_t g1 = lr1 / kCompBpGroupSize;
+            if (g0 == g1) {
+                const uint8_t *seg_base = cols[tid].d_payload + seg.payload_off;
+                const uint32_t enc = CompReadU32(seg_base + seg.aux_off - (g0 + 1u) * 4u);
+                if (static_cast<uint8_t>(enc >> 24u) == TENZZA_BP_DELTA_FOR) {
+                    const uint32_t off = enc & 0x00FFFFFFu;
+                    const uint8_t w = seg.src_width;
+                    uint32_t bw = static_cast<uint32_t>(CompReadRawU(seg_base + off + w, w));
+                    const uint32_t max_bits = static_cast<uint32_t>(w) * 8u;
+                    if (bw > max_bits) bw = max_bits;
+                    if (bw > 0u) {
+                        const uint32_t grp_rem = seg.row_count - g0 * kCompBpGroupSize;
+                        const uint32_t grp_len =
+                            (grp_rem < kCompBpGroupSize) ? grp_rem : kCompBpGroupSize;
+                        const uint32_t gi_end =
+                            allow_reuse ? (grp_len - 1u) : (lr1 - g0 * kCompBpGroupSize);
+                        s_cache.dfor_cand[tid] = 1u;
+                        s_cache.dfor_cand_group[tid] = g0;
+                        s_cache.dfor_cand_bw[tid] = static_cast<uint8_t>(bw);
+                        s_cache.dfor_cand_packed_off[tid] = off + 3u * w;
+                        s_cache.dfor_cand_num_subs[tid] =
+                            static_cast<uint8_t>((gi_end >> 5u) + 1u);
                     }
                 }
             }
@@ -204,15 +406,44 @@ __device__ __forceinline__ void LoadBlockFixedSegCache(const CompressedFixedColD
     }
     __syncthreads();
 
+    if (tid == 0u) {
+        uint64_t dve = ~0ULL;
+        for (uint32_t c = 0u; c < lim; ++c) {
+            if (s_cache.uniform[c] == 0u ||
+                s_cache.segs[c].encoding != TENZZA_FIXED_SEG_BITPACKING) {
+                continue;
+            }
+            const auto &seg = s_cache.segs[c];
+            const uint32_t lr0 = static_cast<uint32_t>(block_row0 - seg.row_start);
+            const uint32_t lr1 = static_cast<uint32_t>(block_row_last - seg.row_start);
+            const uint32_t g0 = lr0 / kCompBpGroupSize;
+            const uint32_t g1 = lr1 / kCompBpGroupSize;
+            if (g0 != g1) {
+                dve = 0ULL;
+                break;
+            }
+            const uint64_t g_end_local = static_cast<uint64_t>(g0 + 1u) * kCompBpGroupSize;
+            const uint64_t g_end =
+                seg.row_start +
+                ((g_end_local < static_cast<uint64_t>(seg.row_count))
+                     ? g_end_local
+                     : static_cast<uint64_t>(seg.row_count));
+            if (g_end < dve) dve = g_end;
+        }
+        s_cache.dfor_valid_end = dve;
+    }
+
     uint8_t cand_cols[kCompFixedMaxDeltaForSlots];
     uint32_t num_dfor = 0u;
-    const uint32_t lim = (num_cols < kCompFixedMaxInputs) ? num_cols : kCompFixedMaxInputs;
     for (uint32_t c_idx = 0u; c_idx < lim; ++c_idx) {
         if (s_cache.dfor_cand[c_idx] != 0u && num_dfor < kCompFixedMaxDeltaForSlots) {
             cand_cols[num_dfor++] = static_cast<uint8_t>(c_idx);
         }
     }
-    if (num_dfor == 0u) return;
+    if (num_dfor == 0u) {
+        __syncthreads();
+        return;
+    }
 
     for (uint32_t slot = 0u; slot < num_dfor; ++slot) {
         const uint32_t c_idx = static_cast<uint32_t>(cand_cols[slot]);
@@ -252,6 +483,12 @@ __device__ __forceinline__ void LoadCompressedFixedScalar64Dev(
     const CompressedFixedColDev &col, uint32_t col_idx, uint64_t row,
     const BlockFixedSegCache *cache_opt, uint64_t &val_out, bool &valid_out,
     bool &need_fallback_out) {
+    if (cache_opt != nullptr && col_idx < kCompFixedMaxInputs &&
+        cache_opt->rle_mode[col_idx] == 4u) {
+        val_out = cache_opt->rle_single_val[col_idx];
+        valid_out = true;
+        return;
+    }
     if (col.is_compressed == 0u) {
         ExprDeviceCol flat{};
         flat.dtype = col.dtype;
@@ -297,9 +534,33 @@ __device__ __forceinline__ void LoadCompressedFixedScalar64Dev(
         const uint8_t *base = col.d_payload + seg.payload_off;
         raw = CompExtendRaw(CompReadRawU(base + static_cast<size_t>(lr) * w, w), w, sgn);
     } else if (seg.encoding == TENZZA_FIXED_SEG_RLE) {
+        const uint8_t rm =
+            (cache_opt != nullptr && col_idx < kCompFixedMaxInputs &&
+             cache_opt->uniform[col_idx] != 0u)
+                ? cache_opt->rle_mode[col_idx]
+                : 0u;
+        if (rm == 1u) {
+            val_out = cache_opt->rle_single_val[col_idx];
+            valid_out = true;
+            return;
+        }
         const uint32_t *prefix = col.d_rle_prefix + seg.rle_prefix_off;
         const uint8_t *vals = col.d_payload + seg.payload_off + 8u;
-        const uint32_t rk = CompFindRleRun(prefix, seg.entry_count, lr);
+        uint32_t rk = 0u;
+        if (rm == 2u) {
+            rk = cache_opt->rle_lo[col_idx] + (lr - cache_opt->rle_prev_end[col_idx]);
+        } else if (rm == 3u) {
+            uint32_t l = cache_opt->rle_lo[col_idx] + 1u;
+            uint32_t r = cache_opt->rle_hi[col_idx] + 1u;
+            while (l < r) {
+                const uint32_t m = l + ((r - l) >> 1u);
+                if (prefix[m] <= lr) l = m + 1u;
+                else r = m;
+            }
+            rk = l - 1u;
+        } else {
+            rk = CompFindRleRun(prefix, seg.entry_count, lr);
+        }
         raw = CompExtendRaw(CompReadRawU(vals + static_cast<size_t>(rk) * w, w), w, sgn);
     } else if (seg.encoding == TENZZA_FIXED_SEG_BITPACKING) {
         const uint8_t *seg_base = col.d_payload + seg.payload_off;

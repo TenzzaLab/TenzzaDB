@@ -18,7 +18,7 @@ constexpr uint32_t kPreAggTier1MaxNdv = 32u;
 constexpr uint32_t kPreAggTier1MaxAggs = 6u;
 constexpr uint32_t kPreAggTier1Reps = 4u; // 64 threads/replica in 256-thread CTA (wave32 & wave64 aligned)
 constexpr uint32_t kPreAggProbeSteps = 8u;
-constexpr uint32_t kPreAggMaxDynBytesFlat = 45056u; // 44 KiB dynamic SMEM (< 48 KiB portable cap)
+constexpr uint32_t kPreAggMaxDynBytesFlat = 43008u; // 42 KiB dynamic SMEM (< 48 KiB w/ static keyset)
 constexpr uint32_t kPreAggMaxTotalBytesTiny = 46080u; // 45 KiB static + dynamic SMEM (< 48 KiB cap)
 
 struct PreAggLayout {
@@ -218,8 +218,9 @@ __device__ __forceinline__ uint32_t PreAggProbeGlobalInline64(
 }
 
 __device__ __forceinline__ uint32_t PreAggProbeGlobalInline128(
-    const GaggKeySet &keys, uint64_t *d_entries, uint64_t *d_k0, uint64_t *d_k1, uint64_t cap_mask,
-    uint64_t max_probe, uint64_t k0, uint64_t k1, uint32_t rep_row, uint32_t *d_need_grow) {
+    const GaggKeySet &keys, const InlineKeyPackPlan &kp, uint64_t *d_entries, uint64_t *d_k0,
+    uint64_t *d_k1, uint64_t cap_mask, uint64_t max_probe, uint64_t k0, uint64_t k1,
+    uint32_t rep_row, uint32_t *d_need_grow) {
     uint64_t h64 = CombineHash64(0x243F6A8885A308D3ULL, SplitMix64(k0));
     h64 = CombineHash64(h64, SplitMix64(k1));
     if (h64 == 0ULL) h64 = 1ULL;
@@ -249,7 +250,7 @@ __device__ __forceinline__ uint32_t PreAggProbeGlobalInline128(
             } else {
                 const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
                 uint64_t ck0 = 0ULL, ck1 = 0ULL;
-                LoadInlineFixed128Key(keys, crow, ck0, ck1);
+                LoadInlineFixed128KeyWithPlan(keys, kp, crow, ck0, ck1);
                 if (ck0 == k0 && ck1 == k1) return static_cast<uint32_t>(sl);
             }
         }
@@ -260,8 +261,8 @@ __device__ __forceinline__ uint32_t PreAggProbeGlobalInline128(
 }
 
 __device__ __forceinline__ uint32_t PreAggLookupInsertInline128Smem(
-    const GaggKeySet &keys, uint64_t *rep_ent, uint64_t *rep_k0, uint64_t *rep_k1,
-    uint32_t smem_cap, uint64_t k0, uint64_t k1, uint32_t row) {
+    const GaggKeySet &keys, const InlineKeyPackPlan &kp, uint64_t *rep_ent, uint64_t *rep_k0,
+    uint64_t *rep_k1, uint32_t smem_cap, uint64_t k0, uint64_t k1, uint32_t row) {
     uint64_t h64 = CombineHash64(0x243F6A8885A308D3ULL, SplitMix64(k0));
     h64 = CombineHash64(h64, SplitMix64(k1));
     if (h64 == 0ULL) h64 = 1ULL;
@@ -294,7 +295,7 @@ __device__ __forceinline__ uint32_t PreAggLookupInsertInline128Smem(
             } else {
                 const uint32_t crow = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
                 uint64_t ck0 = 0ULL, ck1 = 0ULL;
-                LoadInlineFixed128Key(keys, crow, ck0, ck1);
+                LoadInlineFixed128KeyWithPlan(keys, kp, crow, ck0, ck1);
                 if (ck0 == k0 && ck1 == k1) return s;
             }
         }
@@ -508,6 +509,121 @@ __device__ __forceinline__ void PreAggAccumFlatRow(
     }
 }
 
+// Stack-free in-place InlineKeyPackPlan builder (writes directly to __shared__ without local
+// vbits/needs_vb arrays or return-by-value struct, eliminating ~200B per-thread stack frames).
+__device__ __forceinline__ void BuildInlineKeyPackPlanInPlace(const GaggKeySet &keys,
+                                                              InlineKeyPackPlan &p) {
+    p.mode = 0u;
+    p.fast_kind = 0u;
+    p.num_keys = 0u;
+    p.has_vdict = 0u;
+    for (uint32_t k = 0u; k < TENZZA_AGG_MAX_KEYS; ++k) {
+        p.word_idx[k] = 0u;
+        p.val_shift[k] = 0u;
+        p.val_bits[k] = 0u;
+        p.valid_word[k] = 0xFFu;
+        p.valid_bit[k] = 0u;
+    }
+    if (keys.num_keys == 0u || keys.num_keys > TENZZA_AGG_MAX_KEYS) return;
+    p.num_keys = static_cast<uint8_t>(keys.num_keys);
+
+    if (keys.num_keys == 1u) {
+        const GaggDeviceCol &c0 = keys.cols[0];
+        if (c0.has_nulls == 0u && c0.is_flex_varchar == 0u && c0.data != nullptr &&
+            IsFixed64EncodableDType(c0.dtype)) {
+            p.mode = 1u;
+            p.fast_kind = 1u;
+            p.val_bits[0] = 64u;
+            return;
+        }
+    }
+    if (keys.num_keys == 2u && CanPackKeyAsU32(keys.cols[0]) && CanPackKeyAsU32(keys.cols[1])) {
+        p.mode = 1u;
+        p.fast_kind = 2u;
+        p.val_shift[0] = 32u;
+        p.val_bits[0] = 32u;
+        p.val_bits[1] = 32u;
+        return;
+    }
+
+    uint32_t needs_vb_mask = 0u;
+    uint32_t total_bits = 0u;
+    uint8_t any_vdict = 0u;
+    for (uint32_t k = 0u; k < keys.num_keys; ++k) {
+        const GaggDeviceCol &c = keys.cols[k];
+        const uint32_t vb = InlineKeyColValBits(c);
+        if (vb == 0u) return;
+        p.val_bits[k] = static_cast<uint8_t>(vb);
+        if (c.is_flex_varchar == 2u) any_vdict = 1u;
+        const uint32_t nv = (c.is_flex_varchar == 0u && c.has_nulls != 0u) ? 1u : 0u;
+        if (nv != 0u) needs_vb_mask |= (1u << k);
+        total_bits += vb + nv;
+    }
+    p.has_vdict = any_vdict;
+
+    if (total_bits <= 64u) {
+        uint32_t bit = 0u;
+        for (uint32_t k = 0u; k < keys.num_keys; ++k) {
+            p.word_idx[k] = 0u;
+            p.val_shift[k] = static_cast<uint8_t>(bit);
+            bit += static_cast<uint32_t>(p.val_bits[k]);
+            if ((needs_vb_mask & (1u << k)) != 0u) {
+                p.valid_word[k] = 0u;
+                p.valid_bit[k] = static_cast<uint8_t>(bit);
+                ++bit;
+            }
+        }
+        p.mode = 1u;
+        return;
+    }
+
+    if (keys.num_keys == 2u && any_vdict == 0u && needs_vb_mask == 0u) {
+        p.mode = 2u;
+        p.fast_kind = 3u;
+        p.word_idx[0] = 0u;
+        p.val_shift[0] = 0u;
+        p.val_bits[0] = 64u;
+        p.word_idx[1] = 1u;
+        p.val_shift[1] = 0u;
+        p.val_bits[1] = 64u;
+        return;
+    }
+
+    if (total_bits <= 128u) {
+        uint32_t used0 = 0u;
+        uint32_t used1 = 0u;
+        for (uint32_t sz = 64u; sz != 0u; sz = (sz > 8u) ? (sz >> 1u) : ((sz == 8u) ? 1u : 0u)) {
+            for (uint32_t k = 0u; k < keys.num_keys; ++k) {
+                if (static_cast<uint32_t>(p.val_bits[k]) != sz) continue;
+                if (used0 + sz <= 64u) {
+                    p.word_idx[k] = 0u;
+                    p.val_shift[k] = static_cast<uint8_t>(used0);
+                    used0 += sz;
+                } else if (used1 + sz <= 64u) {
+                    p.word_idx[k] = 1u;
+                    p.val_shift[k] = static_cast<uint8_t>(used1);
+                    used1 += sz;
+                } else {
+                    return;
+                }
+            }
+        }
+        for (uint32_t k = 0u; k < keys.num_keys; ++k) {
+            if ((needs_vb_mask & (1u << k)) == 0u) continue;
+            if (used0 < 64u) {
+                p.valid_word[k] = 0u;
+                p.valid_bit[k] = static_cast<uint8_t>(used0++);
+            } else if (used1 < 64u) {
+                p.valid_word[k] = 1u;
+                p.valid_bit[k] = static_cast<uint8_t>(used1++);
+            } else {
+                return;
+            }
+        }
+        p.mode = 2u;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Kernel 1: Flat Inline64 Block-Local Key-Indexed SMEM Pre-Aggregator
 // ---------------------------------------------------------------------------
@@ -525,8 +641,16 @@ __global__ void A4SmemPreAggInline64Kernel(
     __shared__ uint8_t s_agg_iavg[kPreAggMaxAggs];
     __shared__ uint8_t s_agg_mode[kPreAggMaxAggs];
     __shared__ uint16_t s_agg_off[kPreAggMaxAggs];
+    __shared__ std::conditional_t<kPair32, GaggKeySet, uint32_t> s_keyset;
+    __shared__ std::conditional_t<kPair32, InlineKeyPackPlan, uint32_t> s_kp;
 
     const uint32_t tid = threadIdx.x;
+    if constexpr (kPair32) {
+        if (tid == 0u) {
+            s_keyset = keys;
+            BuildInlineKeyPackPlanInPlace(s_keyset, s_kp);
+        }
+    }
     const uint32_t stride_slots = smem_cap + extra_slots;
     const uint32_t total_slots = num_reps * stride_slots;
     const bool narrow_ok = (num_rows <= kLocalMultiNarrowMaxRows);
@@ -610,7 +734,14 @@ __global__ void A4SmemPreAggInline64Kernel(
         if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) continue;
         const bool key_is_null =
             (allow_null_key != 0u && !kPair32 && !ColRowValidFixed(keys.cols[0], r));
-        const uint64_t key = key_is_null ? 0ULL : LoadInlineFixed64Key(keys, r, kPair32);
+        uint64_t key = 0ULL;
+        if (!key_is_null) {
+            if constexpr (kPair32) {
+                key = LoadInlineFixed64KeyWithPlan(s_keyset, s_kp, r);
+            } else {
+                key = EncodeTotalOrderKey64Fixed(keys.cols[0], r);
+            }
+        }
 
         bool in_smem = false;
         uint32_t slot = kEmptyRowId;
@@ -684,8 +815,14 @@ __global__ void A4SmemPreAggInline128Kernel(
     __shared__ uint8_t s_agg_iavg[kPreAggMaxAggs];
     __shared__ uint8_t s_agg_mode[kPreAggMaxAggs];
     __shared__ uint16_t s_agg_off[kPreAggMaxAggs];
+    __shared__ GaggKeySet s_keyset;
+    __shared__ InlineKeyPackPlan s_kp;
 
     const uint32_t tid = threadIdx.x;
+    if (tid == 0u) {
+        s_keyset = keys;
+        BuildInlineKeyPackPlanInPlace(s_keyset, s_kp);
+    }
     const uint32_t total_slots = num_reps * smem_cap;
     const bool narrow_ok = (num_rows <= kLocalMultiNarrowMaxRows);
     const int8_t first_cstar = LocalFindFirstUnfilteredCstar(aggs);
@@ -768,7 +905,7 @@ __global__ void A4SmemPreAggInline128Kernel(
         const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
         if (aggs.global_filter != nullptr && !RowIsValid(aggs.global_filter, r)) continue;
         uint64_t k0 = 0ULL, k1 = 0ULL;
-        LoadInlineFixed128Key(keys, r, k0, k1);
+        LoadInlineFixed128KeyWithPlan(s_keyset, s_kp, r, k0, k1);
 
         bool in_smem = false;
         uint32_t slot = kEmptyRowId;
@@ -778,13 +915,13 @@ __global__ void A4SmemPreAggInline128Kernel(
         } else {
             if (has_prev) flush_cstar();
             const uint32_t ls =
-                PreAggLookupInsertInline128Smem(keys, my_ent, my_k0, my_k1, smem_cap, k0, k1, r);
+                PreAggLookupInsertInline128Smem(s_keyset, s_kp, my_ent, my_k0, my_k1, smem_cap, k0, k1, r);
             if (ls != kEmptyRowId) {
                 in_smem = true;
                 slot = my_base + ls;
             } else {
-                slot = PreAggProbeGlobalInline128(keys, d_entries, d_k0, d_k1, cap_mask, max_probe,
-                                                  k0, k1, r, d_need_grow);
+                slot = PreAggProbeGlobalInline128(s_keyset, s_kp, d_entries, d_k0, d_k1, cap_mask,
+                                                  max_probe, k0, k1, r, d_need_grow);
                 if (slot == kEmptyRowId) break;
                 in_smem = false;
             }
@@ -808,7 +945,7 @@ __global__ void A4SmemPreAggInline128Kernel(
         if (ent == kEmptyEntryU64) continue;
         const uint32_t rep_row = static_cast<uint32_t>(ent & 0xFFFFFFFFULL);
         const uint32_t gslot = PreAggProbeGlobalInline128(
-            keys, d_entries, d_k0, d_k1, cap_mask, max_probe, s_k0[idx], s_k1[idx], rep_row,
+            s_keyset, s_kp, d_entries, d_k0, d_k1, cap_mask, max_probe, s_k0[idx], s_k1[idx], rep_row,
             d_need_grow);
         if (gslot == kEmptyRowId) continue;
         PreAggMergeSlotToGlobalSoa(aggs.num_aggs, s_agg_ops, s_agg_iavg, s_agg_mode, s_agg_off,
