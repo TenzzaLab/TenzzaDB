@@ -86,7 +86,7 @@ namespace tenzza {
 
 using namespace ops_detail;
 
-namespace {
+namespace ops_detail {
 
 // Extracts a mathematically exact lower bound on group multiplicity (`COUNT(*) >= min_out`)
 // from a HAVING filter conjunction above a grouped AGGREGATE (with optional pass-through
@@ -276,7 +276,7 @@ uint64_t ExtractHavingMinGroupCount(const ExecNode &agg_node,
     return best_lb;
 }
 
-} // namespace
+} // namespace ops_detail
 
 // ============================================================================
 // Scan Execution (SEQ_SCAN, DIRECT_STORAGE_SCAN, CHUNK_GET, DUMMY_SCAN,
