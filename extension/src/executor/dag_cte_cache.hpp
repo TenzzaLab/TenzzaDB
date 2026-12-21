@@ -22,7 +22,24 @@ namespace tenzza {
 struct ExecNode;
 struct ExecRuntimeState;
 
-// Identifies a canonical shared subtree group (exact match or aggregate-superset subsumption).
+enum class RollupAggKind : uint8_t {
+    SUM_OF_COUNT = 0,
+    SUM = 1,
+    MIN = 2,
+    MAX = 3,
+    AVG_FROM_SUM_COUNT = 4
+};
+
+struct RollupAggSpec {
+    RollupAggKind kind;
+    size_t src_col_idx;
+    size_t src_count_col_idx;
+
+    RollupAggSpec()
+        : kind(RollupAggKind::SUM_OF_COUNT), src_col_idx(0u), src_count_col_idx(0u) {}
+};
+
+// Identifies a canonical shared subtree group (exact match, aggregate-superset, or rollup).
 struct DagSubtreeBinding {
     uint64_t group_key;
     // Maps each output column of this ExecNode to the column index in the shared cached table.
@@ -31,18 +48,31 @@ struct DagSubtreeBinding {
     // Non-null only on the canonical superset/producer template node when aggregate subsumption
     // merged multiple branches sharing identical (source + filter + group_keys).
     const ExecNode *superset_template;
+    // Rollup aggregate subsumption metadata (coarser consumer rolling up finer cached producer).
+    bool is_rollup_consumer;
+    std::vector<size_t> rollup_group_cols;
+    std::vector<RollupAggSpec> rollup_agg_ops;
+    const ExecNode *rollup_producer;
 
-    DagSubtreeBinding() : group_key(0ULL), superset_template(nullptr) {}
+    DagSubtreeBinding()
+        : group_key(0ULL),
+          superset_template(nullptr),
+          is_rollup_consumer(false),
+          rollup_producer(nullptr) {}
 };
 
 struct DagCtePlanSummary {
     uint32_t shared_groups;
     uint32_t shared_consumers;
     uint32_t subsumed_agg_groups;
+    uint32_t rollup_agg_consumers;
     std::unordered_map<const ExecNode *, DagSubtreeBinding> bindings;
 
     DagCtePlanSummary()
-        : shared_groups(0u), shared_consumers(0u), subsumed_agg_groups(0u) {}
+        : shared_groups(0u),
+          shared_consumers(0u),
+          subsumed_agg_groups(0u),
+          rollup_agg_consumers(0u) {}
 };
 
 // Analyzes an ExecNode tree for:
@@ -118,6 +148,14 @@ bool TryExecuteSubsumedAggSuperset(ExecRuntimeState &state,
                                    const DagSubtreeBinding &binding,
                                    DagCteCache &cache,
                                    DeviceTable &out_table);
+
+// Executes a coarser rollup AGGREGATE consumer directly over its finer cached producer table
+// (computing and caching the producer once if the consumer runs first).
+bool TryExecuteRollupAggFromCachedProducer(ExecRuntimeState &state,
+                                           const ExecNode &node,
+                                           const DagSubtreeBinding &binding,
+                                           DagCteCache &cache,
+                                           DeviceTable &out_table);
 
 } // namespace tenzza
 } // namespace duckdb

@@ -7,6 +7,7 @@
 #include "executor/dag_cte_cache.hpp"
 
 #include "executor/fragment_executor.hpp"
+#include "planner/dag_cse_rollup.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
 
@@ -1441,19 +1442,6 @@ bool InlineExprWithSlotExprs(unique_ptr<Expression> &expr_ptr,
     return ok;
 }
 
-struct AggSubsumptionProfile {
-    const ExecNode *agg_node;
-    bool valid;
-    bool is_base_scan_mode;
-    std::string domain_and_groups_key;
-    std::vector<std::string> group_sigs;
-    std::vector<unique_ptr<Expression>> canon_groups;
-    std::vector<std::string> agg_sigs;
-    std::vector<unique_ptr<Expression>> canon_aggs;
-
-    AggSubsumptionProfile() : agg_node(nullptr), valid(false), is_base_scan_mode(false) {}
-};
-
 // Attempts Mode 1 (single-table row-domain through optional FILTER/PROJECTION -> SEQ_SCAN)
 // so branches with different column-pruned scan lists still match on identical (table + filters + groups).
 bool ExtractBaseScanAggProfile(const ExecNode &agg_node, AggSubsumptionProfile &out) {
@@ -1654,15 +1642,19 @@ bool ExtractBaseScanAggProfile(const ExecNode &agg_node, AggSubsumptionProfile &
         out.canon_aggs.push_back(std::move(cp));
     }
 
-    std::ostringstream key;
-    key << "SUB_BASE|" << table_id << "|F=[";
+    std::ostringstream dkey_oss;
+    dkey_oss << "SUB_BASE|" << table_id << "|F=[";
     for (size_t i = 0u; i < filter_sigs.size(); ++i) {
         if (i > 0u) {
-            key << ";";
+            dkey_oss << ";";
         }
-        key << filter_sigs[i];
+        dkey_oss << filter_sigs[i];
     }
-    key << "]|G=[";
+    dkey_oss << "]";
+    const std::string dom_key = dkey_oss.str();
+
+    std::ostringstream key;
+    key << dom_key << "|G=[";
     for (size_t g = 0u; g < out.group_sigs.size(); ++g) {
         if (g > 0u) {
             key << ",";
@@ -1673,6 +1665,7 @@ bool ExtractBaseScanAggProfile(const ExecNode &agg_node, AggSubsumptionProfile &
 
     out.agg_node = &agg_node;
     out.is_base_scan_mode = true;
+    out.domain_key = dom_key;
     out.domain_and_groups_key = key.str();
     out.valid = true;
     return true;
@@ -1731,8 +1724,9 @@ bool ExtractChildSigAggProfile(const ExecNode &agg_node,
         out.canon_aggs.push_back(agg_node.expressions[a]->Copy());
     }
 
+    const std::string dom_key = "SUB_CH|" + child_sig.canonical_sig;
     std::ostringstream key;
-    key << "SUB_CH|" << child_sig.canonical_sig << "|G=[";
+    key << dom_key << "|G=[";
     for (size_t g = 0u; g < out.group_sigs.size(); ++g) {
         if (g > 0u) {
             key << ",";
@@ -1743,6 +1737,7 @@ bool ExtractChildSigAggProfile(const ExecNode &agg_node,
 
     out.agg_node = &agg_node;
     out.is_base_scan_mode = false;
+    out.domain_key = dom_key;
     out.domain_and_groups_key = key.str();
     out.valid = true;
     return true;
@@ -1770,6 +1765,14 @@ bool IsAggEligibleForSubsumption(const ExecNode &node) {
 }
 
 } // namespace
+
+bool DagCseVerifyExprBindInfoEquivalent(const Expression &a, const Expression &b, int depth) {
+    return VerifyExprBindInfoEquivalent(a, b, depth);
+}
+
+bool DagCseVerifyNodeSubtreeExactBindInfo(const ExecNode &a, const ExecNode &b, int depth) {
+    return VerifyNodeSubtreeExactBindInfo(a, b, depth);
+}
 
 uint64_t ComputePlanScopedExprCseKey(const Expression &expr) {
     const ExpressionClass cls = expr.GetExpressionClass();
@@ -2095,6 +2098,9 @@ DagCtePlanSummary AnalyzeExecTreeForDagCte(const ExecNode &root) {
             }
         }
     }
+
+    // Pass 2.5: Rollup Aggregate Subsumption (coarser consumer rolling up finer cached producer).
+    RunDagCseRollupSubsumptionPass(agg_profiles, summary, bound_nodes, dead_nodes);
 
     // Pass 3: Top-down exact sharing for remaining live heavy nodes (FILTER/PROJECTION/SCAN
     // over large tables, or AGGREGATEs that did not qualify for subsumption such as GROUPING SETS).

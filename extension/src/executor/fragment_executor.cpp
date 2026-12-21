@@ -1889,8 +1889,21 @@ static const char *ExecNodeKindName(ExecNodeKind kind) {
     }
 }
 
+struct ScopedFusionBoundary {
+    ExecRuntimeState &state;
+    GpuFusionBoundaryKind saved;
+    ScopedFusionBoundary(ExecRuntimeState &st, const ExecNode &n)
+        : state(st), saved(st.active_fusion_boundary) {
+        state.active_fusion_boundary = (st.disable_specializations || !st.forced_variant.empty())
+                                           ? GpuFusionBoundaryKind::FUSION_NONE
+                                           : n.opt_fusion_boundary;
+    }
+    ~ScopedFusionBoundary() { state.active_fusion_boundary = saved; }
+};
+
 DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
     CheckQueryCancelled(state.exec_ctx.client);
+    ScopedFusionBoundary fusion_scope(state, node);
     ScopedGpuProfileNode prof_node(
         state.profiler, ExecNodeKindName(node.kind),
         node.has_estimated_cardinality ? node.estimated_cardinality : 0ULL);
@@ -1913,21 +1926,25 @@ DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
             prof_node.SetRowsOut(logical_out);
             return cached_res;
         }
-        if (dag_binding->superset_template != nullptr) {
-            DeviceTable superset_slice;
-            if (TryExecuteSubsumedAggSuperset(state, node, *dag_binding, *state.dag_cte_cache,
-                                              superset_slice)) {
-                if (superset_slice.bindings.size() != node.output_bindings.size() ||
-                    superset_slice.bindings != node.output_bindings) {
-                    superset_slice.bindings = node.output_bindings;
+        if (dag_binding->is_rollup_consumer || dag_binding->superset_template != nullptr) {
+            DeviceTable agg_slice;
+            const bool agg_ok =
+                dag_binding->is_rollup_consumer
+                    ? TryExecuteRollupAggFromCachedProducer(state, node, *dag_binding,
+                                                            *state.dag_cte_cache, agg_slice)
+                    : TryExecuteSubsumedAggSuperset(state, node, *dag_binding,
+                                                    *state.dag_cte_cache, agg_slice);
+            if (agg_ok) {
+                if (agg_slice.bindings.size() != node.output_bindings.size() ||
+                    agg_slice.bindings != node.output_bindings) {
+                    agg_slice.bindings = node.output_bindings;
                 }
                 const uint64_t logical_out =
-                    (superset_slice.has_filter_bitmask &&
-                     superset_slice.has_filter_surviving_count)
-                        ? superset_slice.filter_surviving_count
-                        : superset_slice.row_count;
+                    (agg_slice.has_filter_bitmask && agg_slice.has_filter_surviving_count)
+                        ? agg_slice.filter_surviving_count
+                        : agg_slice.row_count;
                 prof_node.SetRowsOut(logical_out);
-                return superset_slice;
+                return agg_slice;
             }
         }
     }
@@ -2006,7 +2023,8 @@ DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
         throw NotImplementedException("Unknown ExecNodeKind in GPU tree executor");
     }
     if (dag_binding != nullptr && dag_binding->group_key != 0ULL &&
-        dag_binding->superset_template == nullptr && dag_binding->output_col_map.empty()) {
+        !dag_binding->is_rollup_consumer && dag_binding->superset_template == nullptr &&
+        dag_binding->output_col_map.empty()) {
         state.dag_cte_cache->StoreShared(dag_binding->group_key, res);
     }
     const uint64_t logical_out = (res.has_filter_bitmask && res.has_filter_surviving_count)
@@ -2137,7 +2155,8 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
     ScopedMemArbitratorQuery mem_query(device_id);
     ScopedGpuCancelBridge cancel_bridge(exec_ctx.client, device_id);
 
-    RunExecTreePostOptimizer(const_cast<ExecNode &>(root), device_id);
+    RunExecTreePostOptimizer(const_cast<ExecNode &>(root), device_id, nullptr,
+                             IsTenzzaSpecializationsDisabled(exec_ctx.client), forced_variant);
     const GpuCostEstimate cost_est = EstimateExecTreeGpuCost(root, device_id);
 
     ScopedGpuAdmission admission(exec_ctx.client, device_id, mem_query.QueryId(),
