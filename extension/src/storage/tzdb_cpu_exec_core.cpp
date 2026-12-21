@@ -1142,7 +1142,6 @@ bool ExtractLinearPreds(const TzdbCpuPlan &plan, DuckTableEntry &dt,
             }
             if (!IsCpuSupportedFixedType(ct)) return false;
             TzdbCpuPredItem item;
-            std::memset(&item, 0, sizeof(item));
             item.scan_slot = slot;
             item.in_count = 1;
             if (f.filter_type == TableFilterType::IS_NULL) {
@@ -1223,7 +1222,6 @@ bool ExtractLinearPreds(const TzdbCpuPlan &plan, DuckTableEntry &dt,
         }
         const StorageIndex si = TzdbCpuResolveStorageIndex(dt, scan.column_ids[col_id_slot]);
         TzdbCpuPredItem item;
-        std::memset(&item, 0, sizeof(item));
         item.scan_slot = plan.linear_input_index;
         item.in_count = 1;
         item.vals[0] = plan.linear_filter_int64_value;
@@ -1343,6 +1341,31 @@ bool PruneTzdbRgsDirect(const TzdbTableHandle &tz, DuckTableEntry &dt,
                                                         pset.like_negate != 0, pr.surviving,
                                                         pr.surviving_rows, p);
         extra_pruned += p;
+        const uint32_t lk_cidx = static_cast<uint32_t>(lk_si.GetPrimaryIndex());
+        if (pset.like_negate == 0 && pset.like_lit.size() >= 3u && !pr.surviving.empty() &&
+            tz.HasSkipIndexForCol(lk_cidx)) {
+            std::vector<RowGroupInfo> tri_kept;
+            tri_kept.reserve(pr.surviving.size());
+            uint64_t tri_rows = 0ULL;
+            uint32_t tri_pruned = 0u;
+            const uint8_t *needle = reinterpret_cast<const uint8_t *>(pset.like_lit.data());
+            const size_t nlen = pset.like_lit.size();
+            for (size_t i = 0u; i < pr.surviving.size(); ++i) {
+                const RowGroupInfo &info = pr.surviving[i];
+                if (tz.MayContainTrigram(lk_cidx, info.rg_idx, needle, nlen,
+                                         /*case_insensitive=*/false)) {
+                    tri_kept.push_back(info);
+                    tri_rows += static_cast<uint64_t>(info.row_count);
+                } else {
+                    ++tri_pruned;
+                }
+            }
+            if (tri_pruned > 0u) {
+                pr.surviving.swap(tri_kept);
+                pr.surviving_rows = tri_rows;
+                extra_pruned += tri_pruned;
+            }
+        }
     }
     pr.pruned_rgs += extra_pruned;
     return true;

@@ -9,6 +9,7 @@
 
 #include "storage/tzdb_table_function.hpp"
 #include "storage/tzdb_delta_compactor.hpp"
+#include "storage/tzdb_skip_index.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/duckdb_storage_stats.hpp"
 #include "tenzza_optimizer_hook.hpp"
@@ -674,7 +675,9 @@ unique_ptr<GlobalTableFunctionState> ScanTzdbInitGlobal(ClientContext &context,
                 }
                 const uint32_t tc = static_cast<uint32_t>(table_col_idx);
                 if (!ZoneMapCanMatchFilter(handle.col_schema(tc), handle.chunk(tc, rg),
-                                           *it->second)) {
+                                           *it->second) ||
+                    !TzdbSkipIndexMayMatchTableFilter(handle, tc, rg, *it->second,
+                                                      gstate->output_types[scan_col_idx])) {
                     keep = false;
                     break;
                 }
@@ -1726,6 +1729,8 @@ struct TzdbCopyBindData : public TableFunctionData {
     bool append;
     bool emit_agg_stats;
     bool emit_agg_stats_explicit;
+    bool emit_skip_index;
+    bool emit_skip_index_explicit;
     std::string table_name;
 
     TzdbCopyBindData()
@@ -1733,7 +1738,9 @@ struct TzdbCopyBindData : public TableFunctionData {
           rg_size(122880u),
           append(false),
           emit_agg_stats(false),
-          emit_agg_stats_explicit(false) {}
+          emit_agg_stats_explicit(false),
+          emit_skip_index(false),
+          emit_skip_index_explicit(false) {}
 
     unique_ptr<FunctionData> Copy() const override {
         auto copy = make_uniq<TzdbCopyBindData>();
@@ -1745,6 +1752,8 @@ struct TzdbCopyBindData : public TableFunctionData {
         copy->append = append;
         copy->emit_agg_stats = emit_agg_stats;
         copy->emit_agg_stats_explicit = emit_agg_stats_explicit;
+        copy->emit_skip_index = emit_skip_index;
+        copy->emit_skip_index_explicit = emit_skip_index_explicit;
         copy->table_name = table_name;
         return unique_ptr<FunctionData>(copy.release());
     }
@@ -1755,6 +1764,8 @@ struct TzdbCopyBindData : public TableFunctionData {
                outer_codec_pref == other.outer_codec_pref && rg_size == other.rg_size &&
                append == other.append && emit_agg_stats == other.emit_agg_stats &&
                emit_agg_stats_explicit == other.emit_agg_stats_explicit &&
+               emit_skip_index == other.emit_skip_index &&
+               emit_skip_index_explicit == other.emit_skip_index_explicit &&
                table_name == other.table_name;
     }
 };
@@ -1823,6 +1834,9 @@ unique_ptr<FunctionData> TzdbCopyBind(ClientContext &context, CopyFunctionBindIn
         } else if (lopt == "agg_stats") {
             bind_data->emit_agg_stats = ParseCopyBoolOption(context, it->second);
             bind_data->emit_agg_stats_explicit = true;
+        } else if (lopt == "skip_index") {
+            bind_data->emit_skip_index = ParseCopyBoolOption(context, it->second);
+            bind_data->emit_skip_index_explicit = true;
         } else if (lopt == "table_name") {
             if (it->second.size() != 1u) {
                 throw BinderException("TABLE_NAME requires a single string argument");
@@ -1872,6 +1886,8 @@ unique_ptr<GlobalFunctionData> TzdbCopyInitGlobal(ClientContext &context, Functi
     opts.append = bind_data.append;
     opts.emit_agg_stats =
         bind_data.emit_agg_stats_explicit ? bind_data.emit_agg_stats : TzdbDefaultEmitAggStats();
+    opts.emit_skip_index = bind_data.emit_skip_index_explicit ? bind_data.emit_skip_index
+                                                              : TzdbDefaultEmitSkipIndex();
 
     std::string err;
     if (!gstate->writer.Open(opts, err)) {

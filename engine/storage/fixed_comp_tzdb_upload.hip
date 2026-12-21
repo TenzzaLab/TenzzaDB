@@ -442,11 +442,32 @@ static bool CompactNarrowFixedCompInPlace(GpuFixedCompCol &col, uint8_t dst_w, h
     return true;
 }
 
-// Immortal 4-slot pool of non-blocking copy streams & events for 3-stage fixed streaming overlap.
+struct TzdbAsyncOuterChunkReq {
+    uint64_t src_offset;
+    uint32_t compressed_bytes;
+    uint32_t uncompressed_bytes;
+    uint8_t outer_codec;
+    uint8_t validity_mode;
+};
+
+void *TzdbAsyncOuterRingBegin(hipStream_t stream);
+void TzdbAsyncOuterRingDestroy(void *ring_opaque);
+int32_t TzdbAsyncOuterRingEnqueue(void *ring_opaque, int ring_slot,
+                                  const TzdbAsyncOuterChunkReq *reqs, uint32_t num_reqs,
+                                  const uint8_t *d_src_buf, const uint8_t *h_src_buf,
+                                  size_t src_total_bytes, hipStream_t stream,
+                                  uint8_t **out_d_inner_ptr, size_t *out_inner_bytes,
+                                  uint64_t *out_inner_offsets);
+int32_t TzdbAsyncOuterRingCheckErrorAndEnd(void *ring_opaque, hipStream_t stream);
+void TzdbAsyncOuterRingMarkSynced(void *ring_opaque);
+
+// Immortal 4-slot pool of non-blocking copy streams & events for 4-stage fixed streaming overlap.
+constexpr int kFixedPipeRingSlots = 3;
+
 struct FixedAsyncPipeSlot {
     hipStream_t copy_stream = nullptr;
-    hipEvent_t h2d_done[2] = {nullptr, nullptr};
-    hipEvent_t compute_done[2] = {nullptr, nullptr};
+    hipEvent_t h2d_done[kFixedPipeRingSlots] = {nullptr, nullptr, nullptr};
+    hipEvent_t compute_done[kFixedPipeRingSlots] = {nullptr, nullptr, nullptr};
     bool ready = false;
 };
 
@@ -465,8 +486,8 @@ struct FixedAsyncPipePool {
 struct FixedAsyncPipeLease {
     hipStream_t copy_stream = nullptr;
     hipStream_t compute_stream = nullptr;
-    hipEvent_t h2d_done[2] = {nullptr, nullptr};
-    hipEvent_t compute_done[2] = {nullptr, nullptr};
+    hipEvent_t h2d_done[kFixedPipeRingSlots] = {nullptr, nullptr, nullptr};
+    hipEvent_t compute_done[kFixedPipeRingSlots] = {nullptr, nullptr, nullptr};
     int slot_idx = -1;
     bool owned = false;
     bool dirty = false;
@@ -488,16 +509,29 @@ struct FixedAsyncPipeLease {
         if (picked >= 0) {
             auto &sl = pool.slots[picked];
             if (!sl.ready) {
-                if (hipStreamCreateWithFlags(&sl.copy_stream, hipStreamNonBlocking) != hipSuccess ||
-                    hipEventCreateWithFlags(&sl.h2d_done[0], hipEventDisableTiming) != hipSuccess ||
-                    hipEventCreateWithFlags(&sl.h2d_done[1], hipEventDisableTiming) != hipSuccess ||
-                    hipEventCreateWithFlags(&sl.compute_done[0], hipEventDisableTiming) != hipSuccess ||
-                    hipEventCreateWithFlags(&sl.compute_done[1], hipEventDisableTiming) != hipSuccess) {
+                bool ok = (hipStreamCreateWithFlags(&sl.copy_stream, hipStreamNonBlocking) ==
+                           hipSuccess);
+                for (int k = 0; ok && k < kFixedPipeRingSlots; ++k) {
+                    ok = (hipEventCreateWithFlags(&sl.h2d_done[k], hipEventDisableTiming) ==
+                          hipSuccess) &&
+                         (hipEventCreateWithFlags(&sl.compute_done[k], hipEventDisableTiming) ==
+                          hipSuccess);
+                }
+                if (!ok) {
                     (void)hipGetLastError();
-                    if (sl.copy_stream) { (void)hipStreamDestroy(sl.copy_stream); sl.copy_stream = nullptr; }
-                    for (int k = 0; k < 2; ++k) {
-                        if (sl.h2d_done[k]) { (void)hipEventDestroy(sl.h2d_done[k]); sl.h2d_done[k] = nullptr; }
-                        if (sl.compute_done[k]) { (void)hipEventDestroy(sl.compute_done[k]); sl.compute_done[k] = nullptr; }
+                    if (sl.copy_stream) {
+                        (void)hipStreamDestroy(sl.copy_stream);
+                        sl.copy_stream = nullptr;
+                    }
+                    for (int k = 0; k < kFixedPipeRingSlots; ++k) {
+                        if (sl.h2d_done[k]) {
+                            (void)hipEventDestroy(sl.h2d_done[k]);
+                            sl.h2d_done[k] = nullptr;
+                        }
+                        if (sl.compute_done[k]) {
+                            (void)hipEventDestroy(sl.compute_done[k]);
+                            sl.compute_done[k] = nullptr;
+                        }
                     }
                     std::lock_guard<std::mutex> lk(pool.mu);
                     pool.busy_mask &= ~(1u << static_cast<uint32_t>(picked));
@@ -507,18 +541,19 @@ struct FixedAsyncPipeLease {
             }
             slot_idx = picked;
             copy_stream = sl.copy_stream;
-            h2d_done[0] = sl.h2d_done[0];
-            h2d_done[1] = sl.h2d_done[1];
-            compute_done[0] = sl.compute_done[0];
-            compute_done[1] = sl.compute_done[1];
+            for (int k = 0; k < kFixedPipeRingSlots; ++k) {
+                h2d_done[k] = sl.h2d_done[k];
+                compute_done[k] = sl.compute_done[k];
+            }
             return true;
         }
         owned = true;
-        if (hipStreamCreateWithFlags(&copy_stream, hipStreamNonBlocking) != hipSuccess ||
-            hipEventCreateWithFlags(&h2d_done[0], hipEventDisableTiming) != hipSuccess ||
-            hipEventCreateWithFlags(&h2d_done[1], hipEventDisableTiming) != hipSuccess ||
-            hipEventCreateWithFlags(&compute_done[0], hipEventDisableTiming) != hipSuccess ||
-            hipEventCreateWithFlags(&compute_done[1], hipEventDisableTiming) != hipSuccess) {
+        bool ok = (hipStreamCreateWithFlags(&copy_stream, hipStreamNonBlocking) == hipSuccess);
+        for (int k = 0; ok && k < kFixedPipeRingSlots; ++k) {
+            ok = (hipEventCreateWithFlags(&h2d_done[k], hipEventDisableTiming) == hipSuccess) &&
+                 (hipEventCreateWithFlags(&compute_done[k], hipEventDisableTiming) == hipSuccess);
+        }
+        if (!ok) {
             (void)hipGetLastError();
             Release();
             return false;
@@ -537,11 +572,20 @@ struct FixedAsyncPipeLease {
             dirty = false;
         }
         if (owned) {
-            for (int k = 0; k < 2; ++k) {
-                if (h2d_done[k]) { (void)hipEventDestroy(h2d_done[k]); h2d_done[k] = nullptr; }
-                if (compute_done[k]) { (void)hipEventDestroy(compute_done[k]); compute_done[k] = nullptr; }
+            for (int k = 0; k < kFixedPipeRingSlots; ++k) {
+                if (h2d_done[k]) {
+                    (void)hipEventDestroy(h2d_done[k]);
+                    h2d_done[k] = nullptr;
+                }
+                if (compute_done[k]) {
+                    (void)hipEventDestroy(compute_done[k]);
+                    compute_done[k] = nullptr;
+                }
             }
-            if (copy_stream) { (void)hipStreamDestroy(copy_stream); copy_stream = nullptr; }
+            if (copy_stream) {
+                (void)hipStreamDestroy(copy_stream);
+                copy_stream = nullptr;
+            }
             owned = false;
         }
         if (slot_idx >= 0) {
@@ -1001,14 +1045,15 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             }
         }
 
-        // Partition chunks into waves matching half of the acquired PinnedSlotLease and a bounded
-        // 48 MiB wide-decode staging buffer when streaming narrowing or FOR BitPacking is active.
+        // Partition chunks into waves matching one-third of the acquired PinnedSlotLease so the
+        // 3-slot ring (NVMe N+2 || H2D N+1 || GPU outer-decomp + inner-decode + RLE N) borrows
+        // straight from PinnedSlotLease with zero extra hipHostMalloc.
         const size_t kMaxWaveBytes =
-            (slot.bytes >= (256ULL << 20)) ? (120ULL << 20)
-            : (slot.bytes >= (128ULL << 20)) ? (60ULL << 20)
-            : (slot.bytes >= (64ULL << 20)) ? (30ULL << 20)
-            : (slot.bytes >= (32ULL << 20)) ? (15ULL << 20)
-            : (slot.bytes >= (16ULL << 20)) ? (7ULL << 20)
+            (slot.bytes >= (256ULL << 20)) ? (80ULL << 20)
+            : (slot.bytes >= (128ULL << 20)) ? (40ULL << 20)
+            : (slot.bytes >= (64ULL << 20)) ? (20ULL << 20)
+            : (slot.bytes >= (32ULL << 20)) ? (10ULL << 20)
+            : (slot.bytes >= (16ULL << 20)) ? (5ULL << 20)
                                             : (3ULL << 20);
         constexpr size_t kMaxWaveWideBytes = 48ULL << 20;
         struct WaveRange {
@@ -1062,9 +1107,25 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             c0 = c1;
         }
 
+        const int num_ring_slots =
+            (waves.size() >= static_cast<size_t>(kFixedPipeRingSlots))
+                ? kFixedPipeRingSlots
+                : std::max<int>(1, static_cast<int>(waves.size()));
+
         // Strict reverse-order RAII:
-        //   sess_guard -> ring -> d_src_priv -> d_rle_meta -> d_rle_inner -> d_wave_wide ->
-        //   d_post_jobs -> pipe -> rs -> reader_thr/join_guard
+        //   outer_ring_guard -> sess_guard -> ring -> d_src_priv -> d_all_rle_out ->
+        //   d_rle_jobs_slot -> d_wave_wide -> d_post_jobs -> pipe -> rs -> reader_thr/join_guard
+        struct OuterRingGuard {
+            void *ring = nullptr;
+            ~OuterRingGuard() {
+                if (ring) {
+                    TzdbAsyncOuterRingDestroy(ring);
+                    ring = nullptr;
+                }
+            }
+        } outer_ring_guard{TzdbAsyncOuterRingBegin(slot.stream)};
+        if (!outer_ring_guard.ring) return nullptr;
+
         struct AsyncFixedSessionGuard {
             void *sess = nullptr;
             ~AsyncFixedSessionGuard() {
@@ -1080,32 +1141,29 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             if (!sess_guard.sess) return nullptr;
         }
 
-        // 2-slot 4 KiB-aligned pinned host ring buffer: zero-alloc borrow from PinnedSlotLease
-        // whenever 2 * max_slot_bytes <= slot.bytes (or single-wave <= slot.bytes); falls back to
-        // hipHostMalloc only for oversized chunks.
-        struct PinnedRing2 {
-            uint8_t *buf[2] = {nullptr, nullptr};
+        // 3-slot 4 KiB-aligned pinned host ring buffer: zero-alloc borrow from PinnedSlotLease
+        // whenever num_ring_slots * max_slot_bytes <= slot.bytes; falls back to hipHostMalloc only
+        // for oversized chunks.
+        struct PinnedRing3 {
+            uint8_t *buf[kFixedPipeRingSlots] = {nullptr, nullptr, nullptr};
+            int nslots = 1;
             size_t cap = 0u;
             bool owned = false;
-            bool Init(size_t bytes, size_t num_waves, uint8_t *pool_pinned, size_t pool_bytes) {
-                if (num_waves <= 1u && pool_pinned != nullptr && bytes <= pool_bytes) {
-                    buf[0] = pool_pinned;
-                    buf[1] = nullptr;
-                    cap = pool_bytes;
-                    owned = false;
-                    return true;
-                }
-                const size_t half_pool = (pool_bytes >> 1u) & ~static_cast<size_t>(4095u);
-                if (pool_pinned != nullptr && bytes <= half_pool) {
-                    buf[0] = pool_pinned;
-                    buf[1] = pool_pinned + half_pool;
-                    cap = half_pool;
+            bool Init(size_t bytes, int n_slots, uint8_t *pool_pinned, size_t pool_bytes) {
+                nslots = std::max<int>(1, std::min<int>(n_slots, kFixedPipeRingSlots));
+                const size_t slice =
+                    (pool_bytes / static_cast<size_t>(nslots)) & ~static_cast<size_t>(4095u);
+                if (pool_pinned != nullptr && bytes <= slice) {
+                    for (int s = 0; s < nslots; ++s) {
+                        buf[s] = pool_pinned + static_cast<size_t>(s) * slice;
+                    }
+                    cap = slice;
                     owned = false;
                     return true;
                 }
                 cap = bytes;
                 owned = true;
-                for (int s = 0; s < 2; ++s) {
+                for (int s = 0; s < nslots; ++s) {
                     if (hipHostMalloc(&buf[s], bytes, hipHostMallocNonCoherent) != hipSuccess) {
                         (void)hipGetLastError();
                         Free();
@@ -1116,58 +1174,74 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             }
             void Free() {
                 if (owned) {
-                    for (int s = 0; s < 2; ++s) {
+                    for (int s = 0; s < kFixedPipeRingSlots; ++s) {
                         if (buf[s]) {
                             (void)hipHostFree(buf[s]);
                             buf[s] = nullptr;
                         }
                     }
                 } else {
-                    buf[0] = nullptr;
-                    buf[1] = nullptr;
+                    for (int s = 0; s < kFixedPipeRingSlots; ++s) buf[s] = nullptr;
                 }
                 cap = 0u;
                 owned = false;
             }
-            ~PinnedRing2() { Free(); }
+            ~PinnedRing3() { Free(); }
         } ring;
-        if (!ring.Init(max_slot_bytes, waves.size(), slot.pinned, slot.bytes)) return nullptr;
+        if (!ring.Init(max_slot_bytes, num_ring_slots, slot.pinned, slot.bytes)) return nullptr;
 
-        FixedTempDeviceBuf d_src_priv[2];
-        uint8_t *d_src_slot[2] = {nullptr, nullptr};
-        size_t d_src_slot_cap[2] = {0u, 0u};
+        FixedTempDeviceBuf d_src_priv[kFixedPipeRingSlots];
+        uint8_t *d_src_slot[kFixedPipeRingSlots] = {nullptr, nullptr, nullptr};
+        size_t d_src_slot_cap[kFixedPipeRingSlots] = {0u, 0u, 0u};
 
         {
-            const size_t half_dev =
-                (slot.device_staging_bytes >> 1u) & ~static_cast<size_t>(255u);
+            const size_t slice_dev =
+                (slot.device_staging_bytes / static_cast<size_t>(num_ring_slots)) &
+                ~static_cast<size_t>(255u);
             const size_t want_dev = std::max<size_t>(256u, Align256(max_slot_bytes));
-            if (waves.size() >= 2u && slot.device_staging != nullptr && want_dev <= half_dev) {
-                d_src_slot[0] = slot.device_staging;
-                d_src_slot[1] = slot.device_staging + half_dev;
-                d_src_slot_cap[0] = half_dev;
-                d_src_slot_cap[1] = half_dev;
-            } else {
-                if (slot.device_staging != nullptr && want_dev <= slot.device_staging_bytes) {
-                    d_src_slot[0] = slot.device_staging;
-                    d_src_slot_cap[0] = slot.device_staging_bytes;
-                } else {
-                    if (!d_src_priv[0].Alloc(want_dev, nullptr)) return nullptr;
-                    d_src_slot[0] = d_src_priv[0].ptr;
-                    d_src_slot_cap[0] = d_src_priv[0].cap;
+            if (slot.device_staging != nullptr && want_dev <= slice_dev) {
+                for (int s = 0; s < num_ring_slots; ++s) {
+                    d_src_slot[s] = slot.device_staging + static_cast<size_t>(s) * slice_dev;
+                    d_src_slot_cap[s] = slice_dev;
                 }
-                if (waves.size() >= 2u && !dec_items.empty()) {
-                    if (!d_src_priv[1].Alloc(want_dev, nullptr)) return nullptr;
-                    d_src_slot[1] = d_src_priv[1].ptr;
-                    d_src_slot_cap[1] = d_src_priv[1].cap;
-                } else {
-                    d_src_slot[1] = d_src_slot[0];
-                    d_src_slot_cap[1] = d_src_slot_cap[0];
+            } else {
+                for (int s = 0; s < num_ring_slots; ++s) {
+                    if (s == 0 && slot.device_staging != nullptr &&
+                        want_dev <= slot.device_staging_bytes) {
+                        d_src_slot[0] = slot.device_staging;
+                        d_src_slot_cap[0] = slot.device_staging_bytes;
+                    } else {
+                        if (!d_src_priv[s].Alloc(want_dev, nullptr)) return nullptr;
+                        d_src_slot[s] = d_src_priv[s].ptr;
+                        d_src_slot_cap[s] = d_src_priv[s].cap;
+                    }
                 }
             }
         }
 
-        FixedTempDeviceBuf d_rle_meta_buf;
-        FixedTempDeviceBuf d_rle_inner_buf;
+        uint32_t total_rle_chunks = 0u;
+        for (uint32_t i = 0u; i < num_chunks; ++i) {
+            if (chunk_to_rle_seg[i] >= 0) ++total_rle_chunks;
+        }
+        FixedTempDeviceBuf d_all_rle_out_buf;
+        TzdbRleGpuOutMeta *d_all_rle_out = nullptr;
+        if (total_rle_chunks > 0u) {
+            const size_t out_bytes =
+                Align256(static_cast<size_t>(total_rle_chunks) * sizeof(TzdbRleGpuOutMeta));
+            if (!d_all_rle_out_buf.Alloc(out_bytes, nullptr)) return nullptr;
+            d_all_rle_out = reinterpret_cast<TzdbRleGpuOutMeta *>(d_all_rle_out_buf.ptr);
+        }
+        FixedTempDeviceBuf d_rle_jobs_slot[kFixedPipeRingSlots];
+        std::vector<TzdbRleGpuJob> h_rle_jobs_slot[kFixedPipeRingSlots];
+        struct PendingRleFinal {
+            uint32_t gi;
+            uint32_t rseg;
+            uint32_t max_runs;
+            uint32_t row_count;
+        };
+        std::vector<PendingRleFinal> all_rle_finals;
+        all_rle_finals.reserve(total_rle_chunks);
+
         FixedTempDeviceBuf d_wave_wide_buf;
         uint8_t *d_wave_wide = nullptr;
         size_t wave_wide_bytes = 0u;
@@ -1179,14 +1253,15 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             d_wave_wide = d_wave_wide_buf.ptr;
         }
 
-        FixedTempDeviceBuf d_post_jobs[2];
-        std::vector<TzdbForBpEncodeJob> h_bp_jobs_slot[2];
-        std::vector<TzdbNarrowFlatJob> h_flat_jobs_slot[2];
+        FixedTempDeviceBuf d_post_jobs[kFixedPipeRingSlots];
+        std::vector<TzdbForBpEncodeJob> h_bp_jobs_slot[kFixedPipeRingSlots];
+        std::vector<TzdbNarrowFlatJob> h_flat_jobs_slot[kFixedPipeRingSlots];
 
         FixedAsyncPipeLease pipe;
         if (!pipe.Acquire(slot.stream)) return nullptr;
 
-        bool slot_compute_pending[2] = {false, false};
+        bool slot_compute_pending[kFixedPipeRingSlots] = {false, false, false};
+        bool slot_h2d_recorded[kFixedPipeRingSlots] = {false, false, false};
         bool any_async_fixed = false;
 
         auto launch_wave_post_encode = [&](int s_slot, uint32_t total_bp_groups,
@@ -1205,8 +1280,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                         (void)hipGetLastError();
                         return false;
                     }
-                    slot_compute_pending[0] = false;
-                    slot_compute_pending[1] = false;
+                    for (int k = 0; k < kFixedPipeRingSlots; ++k) slot_compute_pending[k] = false;
                 }
                 if (!d_post_jobs[s_slot].Alloc(need_pj, nullptr)) return false;
             }
@@ -1246,18 +1320,18 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             struct RingState {
                 std::mutex mu;
                 std::condition_variable cv;
-                bool ready[2] = {false, false};
-                bool need_h2d_wait[2] = {false, false};
+                bool ready[kFixedPipeRingSlots] = {false, false, false};
+                bool need_h2d_wait[kFixedPipeRingSlots] = {false, false, false};
                 bool failed = false;
                 bool abort = false;
-                size_t wave_bytes[2] = {0u, 0u};
-                std::vector<::TzdbFixedDecodeChunkDesc> wave_descs[2];
+                size_t wave_bytes[kFixedPipeRingSlots] = {0u, 0u, 0u};
+                std::vector<::TzdbFixedDecodeChunkDesc> wave_descs[kFixedPipeRingSlots];
             } rs;
 
             std::thread reader_thr([&]() {
                 (void)hipSetDevice(0);
                 for (size_t wi = 0u; wi < waves.size(); ++wi) {
-                    const int s = static_cast<int>(wi & 1u);
+                    const int s = static_cast<int>(wi % static_cast<size_t>(num_ring_slots));
                     bool wait_h2d = false;
                     {
                         std::unique_lock<std::mutex> lk(rs.mu);
@@ -1308,7 +1382,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             } join_guard{reader_thr, rs};
 
             for (size_t wi = 0u; wi < waves.size(); ++wi) {
-                const int s = static_cast<int>(wi & 1u);
+                const int s = static_cast<int>(wi % static_cast<size_t>(num_ring_slots));
                 size_t got_bytes = 0u;
                 std::vector<::TzdbFixedDecodeChunkDesc> raw_descs;
                 {
@@ -1319,8 +1393,8 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                     raw_descs = std::move(rs.wave_descs[s]);
                 }
 
-                // Wait for any previous async compute on slot `s` before mutating slot `s` job
-                // vectors or device source buffer.
+                // Wait ONLY on wave (wi - num_ring_slots) finishing on slot `s` before mutating
+                // slot `s` buffers; waves (wi - 1) and (wi - 2) remain 100% overlapped on GPU.
                 if (slot_compute_pending[s]) {
                     if (hipEventSynchronize(pipe.compute_done[s]) != hipSuccess) {
                         (void)hipGetLastError();
@@ -1332,11 +1406,9 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                 const WaveRange &wr = waves[wi];
                 std::vector<::TzdbFixedDecodeChunkDesc> dec_descs;
                 dec_descs.reserve(raw_descs.size());
-                std::vector<TzdbRleGpuJob> rle_jobs;
-                std::vector<uint32_t> rle_job_k;
-                std::vector<uint32_t> rle_job_seg;
-                std::vector<TenzzaCodecPageDesc> rle_outer_pages;
-                uint64_t rle_inner_cursor = 0ULL;
+                h_rle_jobs_slot[s].clear();
+                std::vector<TzdbAsyncOuterChunkReq> rle_outer_reqs;
+                const uint32_t wave_rle_base = static_cast<uint32_t>(all_rle_finals.size());
 
                 h_bp_jobs_slot[s].clear();
                 h_flat_jobs_slot[s].clear();
@@ -1388,7 +1460,8 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                     if (rseg >= 0) {
                         const auto &rc = raw_descs[k];
                         if (rc.src_offset > got_bytes ||
-                            static_cast<size_t>(rc.compressed_bytes) > got_bytes - rc.src_offset) {
+                            static_cast<size_t>(rc.compressed_bytes) > got_bytes - rc.src_offset ||
+                            rc.uncompressed_bytes < sizeof(TzdbInnerRleHeader)) {
                             return nullptr;
                         }
                         const FixedCompSegDesc &seg = col->h_segs[static_cast<size_t>(rseg)];
@@ -1397,75 +1470,15 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                         job.dst_prefix_off = seg.rle_prefix_off;
                         job.max_runs = chunk_rle_max_runs[gi];
                         job.row_count = rc.row_count;
-                        if (rc.outer_codec == TENZZA_CODEC_NONE) {
-                            if (rc.compressed_bytes < sizeof(TzdbInnerRleHeader)) return nullptr;
-                            job.src_offset = rc.src_offset;
-                            job.src_bytes = rc.compressed_bytes;
-                            job.use_inner = 0u;
-                        } else {
-                            if (rc.compressed_bytes < sizeof(TzdbOuterFrameHeader) ||
-                                rc.uncompressed_bytes < sizeof(TzdbInnerRleHeader)) {
-                                return nullptr;
-                            }
-                            TzdbOuterFrameHeader fhdr{};
-                            std::memcpy(&fhdr, ring.buf[s] + rc.src_offset, sizeof(fhdr));
-                            if (fhdr.magic != TZDB_OUTER_FRAME_MAGIC || fhdr.num_blocks == 0u ||
-                                fhdr.uncompressed_bytes != rc.uncompressed_bytes) {
-                                return nullptr;
-                            }
-                            const uint64_t table_bytes =
-                                static_cast<uint64_t>(fhdr.num_blocks) *
-                                sizeof(TzdbOuterBlockDesc);
-                            if (sizeof(TzdbOuterFrameHeader) + table_bytes >
-                                static_cast<uint64_t>(rc.compressed_bytes)) {
-                                return nullptr;
-                            }
-                            const uint64_t hdr_total = sizeof(TzdbOuterFrameHeader) + table_bytes;
-                            const uint64_t pay_base = rc.src_offset + hdr_total;
-                            const uint64_t pay_avail =
-                                static_cast<uint64_t>(rc.compressed_bytes) - hdr_total;
-                            const uint8_t *blocks_bytes =
-                                ring.buf[s] + rc.src_offset + sizeof(TzdbOuterFrameHeader);
-                            const uint64_t dst_start = tzdb_align_up_u64(rle_inner_cursor, 8u);
-                            uint64_t dst_cur = dst_start;
-                            uint64_t sum_uncomp = 0ULL;
-                            for (uint32_t b = 0u; b < fhdr.num_blocks; ++b) {
-                                TzdbOuterBlockDesc bd{};
-                                std::memcpy(&bd,
-                                            blocks_bytes +
-                                                static_cast<size_t>(b) * sizeof(TzdbOuterBlockDesc),
-                                            sizeof(bd));
-                                if (static_cast<uint64_t>(bd.payload_offset) > pay_avail ||
-                                    static_cast<uint64_t>(bd.compressed_bytes) >
-                                        pay_avail - bd.payload_offset ||
-                                    static_cast<uint64_t>(bd.uncompressed_bytes) >
-                                        static_cast<uint64_t>(rc.uncompressed_bytes) - sum_uncomp) {
-                                    return nullptr;
-                                }
-                                if (bd.uncompressed_bytes > 0u) {
-                                    TenzzaCodecPageDesc pd{};
-                                    pd.src_offset = pay_base + bd.payload_offset;
-                                    pd.dst_offset = dst_cur;
-                                    pd.compressed_bytes = bd.compressed_bytes;
-                                    pd.expected_uncompressed_bytes = bd.uncompressed_bytes;
-                                    pd.codec = static_cast<int32_t>(bd.codec);
-                                    pd.flags = 0u;
-                                    rle_outer_pages.push_back(pd);
-                                    dst_cur += bd.uncompressed_bytes;
-                                    sum_uncomp += bd.uncompressed_bytes;
-                                }
-                            }
-                            if (sum_uncomp != static_cast<uint64_t>(rc.uncompressed_bytes)) {
-                                return nullptr;
-                            }
-                            job.src_offset = dst_start;
-                            job.src_bytes = rc.uncompressed_bytes;
-                            job.use_inner = 1u;
-                            rle_inner_cursor = dst_cur;
-                        }
-                        rle_jobs.push_back(job);
-                        rle_job_k.push_back(k);
-                        rle_job_seg.push_back(static_cast<uint32_t>(rseg));
+                        job.src_offset = rc.src_offset;
+                        job.src_bytes = rc.uncompressed_bytes;
+                        job.use_inner = 1u;
+                        h_rle_jobs_slot[s].push_back(job);
+                        rle_outer_reqs.push_back(TzdbAsyncOuterChunkReq{
+                            rc.src_offset, rc.compressed_bytes, rc.uncompressed_bytes,
+                            rc.outer_codec, rc.validity_mode});
+                        all_rle_finals.push_back(PendingRleFinal{
+                            gi, static_cast<uint32_t>(rseg), chunk_rle_max_runs[gi], rc.row_count});
                         continue;
                     }
                     const int32_t di = chunk_to_dec[gi];
@@ -1495,7 +1508,7 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                 }
 
                 bool release_wait_h2d = false;
-                if (!dec_descs.empty() || !rle_jobs.empty()) {
+                if (!dec_descs.empty() || !h_rle_jobs_slot[s].empty()) {
                     const size_t need_src = std::max<size_t>(256u, Align256(got_bytes));
                     if (need_src > d_src_slot_cap[s]) {
                         if (hipStreamSynchronize(pipe.copy_stream) != hipSuccess ||
@@ -1503,26 +1516,14 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                             (void)hipGetLastError();
                             return nullptr;
                         }
-                        slot_compute_pending[0] = false;
-                        slot_compute_pending[1] = false;
+                        for (int k = 0; k < kFixedPipeRingSlots; ++k) {
+                            slot_compute_pending[k] = false;
+                        }
                         if (!d_src_priv[s].Alloc(need_src, nullptr)) return nullptr;
                         d_src_slot[s] = d_src_priv[s].ptr;
                         d_src_slot_cap[s] = d_src_priv[s].cap;
                     }
                     uint8_t *d_src_use = d_src_slot[s];
-
-                    bool wave_all_none_no_rle = rle_jobs.empty() && !dec_descs.empty();
-                    if (wave_all_none_no_rle) {
-                        for (const auto &bd : dec_descs) {
-                            if (bd.validity_mode != TZDB_VAL_ALL_NULL &&
-                                bd.uncompressed_bytes > 0u &&
-                                (bd.outer_codec != TENZZA_CODEC_NONE ||
-                                 bd.inner_codec == TZDB_INNER_RLE)) {
-                                wave_all_none_no_rle = false;
-                                break;
-                            }
-                        }
-                    }
 
                     void *dec_dst_ptr =
                         need_wave_stage ? static_cast<void *>(d_wave_wide)
@@ -1530,26 +1531,111 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                     const size_t dec_dst_bytes =
                         need_wave_stage ? wave_wide_bytes : flat_payload_bytes;
 
+                    // Unified 4-stage zero-sync async pipeline for ALL outer codecs (NONE, LZ4,
+                    // RANS, LZ4_RANS, Snappy, Zstd) AND RLE chunks:
+                    //   NVMe N+2 || H2D N+1 (copy_stream) || GPU outer-decomp + inner-decode +
+                    //   RLE + FOR-BP/narrow N (slot.stream) || release N-1
                     pipe.MarkDirty();
-                    if (wave_all_none_no_rle && sess_guard.sess != nullptr) {
-                        // Fast 3-stage overlapped async path: ZERO per-wave hipStreamSynchronize!
-                        if (got_bytes > 0u) {
-                            if (hipMemcpyAsync(d_src_use, ring.buf[s], got_bytes,
-                                               hipMemcpyHostToDevice, pipe.copy_stream) !=
-                                    hipSuccess ||
-                                hipEventRecord(pipe.h2d_done[s], pipe.copy_stream) != hipSuccess ||
-                                hipStreamWaitEvent(slot.stream, pipe.h2d_done[s], 0u) !=
-                                    hipSuccess) {
-                                (void)hipGetLastError();
-                                return nullptr;
+                    if (got_bytes > 0u) {
+                        if (hipMemcpyAsync(d_src_use, ring.buf[s], got_bytes,
+                                           hipMemcpyHostToDevice, pipe.copy_stream) != hipSuccess ||
+                            hipEventRecord(pipe.h2d_done[s], pipe.copy_stream) != hipSuccess ||
+                            hipStreamWaitEvent(slot.stream, pipe.h2d_done[s], 0u) != hipSuccess) {
+                            (void)hipGetLastError();
+                            return nullptr;
+                        }
+                        slot_h2d_recorded[s] = true;
+                        release_wait_h2d = true;
+                    }
+
+                    const uint32_t n_rle = static_cast<uint32_t>(h_rle_jobs_slot[s].size());
+                    const uint32_t n_dec = static_cast<uint32_t>(dec_descs.size());
+                    std::vector<TzdbAsyncOuterChunkReq> all_outer_reqs;
+                    all_outer_reqs.reserve(static_cast<size_t>(n_rle) + static_cast<size_t>(n_dec));
+                    for (uint32_t j = 0u; j < n_rle; ++j) {
+                        all_outer_reqs.push_back(rle_outer_reqs[j]);
+                    }
+                    for (uint32_t j = 0u; j < n_dec; ++j) {
+                        const auto &bd = dec_descs[j];
+                        all_outer_reqs.push_back(TzdbAsyncOuterChunkReq{
+                            bd.src_offset, bd.compressed_bytes, bd.uncompressed_bytes,
+                            bd.outer_codec, bd.validity_mode});
+                    }
+
+                    std::vector<uint64_t> inner_offs(all_outer_reqs.size(), 0ULL);
+                    uint8_t *d_inner_use = nullptr;
+                    size_t inner_bytes = 0u;
+                    int32_t orc = TENZZA_CODEC_ERR_DEVICE;
+                    for (int attempt = 0; attempt < 32; ++attempt) {
+                        orc = TzdbAsyncOuterRingEnqueue(
+                            outer_ring_guard.ring, s, all_outer_reqs.data(),
+                            static_cast<uint32_t>(all_outer_reqs.size()), d_src_use, ring.buf[s],
+                            got_bytes, slot.stream, &d_inner_use, &inner_bytes, inner_offs.data());
+                        if (orc != TENZZA_CODEC_ERR_DEVICE) break;
+                        if (attempt == 0) {
+                            DrainAllIdleScratchPools(0);
+                            continue;
+                        }
+                        std::vector<std::shared_ptr<void>> garbage;
+                        bool evicted = false;
+                        {
+                            tenzza::runtime::lock_order::ScopedLockLevel lock_guard(
+                                tenzza::runtime::lock_order::kStoreMu);
+                            std::lock_guard<std::mutex> lk(Store().mu);
+                            evicted = Store().EvictOneOldestLocked(garbage);
+                        }
+                        garbage.clear();
+                        if (!evicted) break;
+                    }
+                    if (orc != TENZZA_CODEC_OK) return nullptr;
+
+                    if (n_rle > 0u) {
+                        for (uint32_t j = 0u; j < n_rle; ++j) {
+                            h_rle_jobs_slot[s][j].src_offset = inner_offs[j];
+                            h_rle_jobs_slot[s][j].src_bytes = rle_outer_reqs[j].uncompressed_bytes;
+                            h_rle_jobs_slot[s][j].use_inner = 1u;
+                        }
+                        const size_t jobs_bytes =
+                            Align256(static_cast<size_t>(n_rle) * sizeof(TzdbRleGpuJob));
+                        if (jobs_bytes > d_rle_jobs_slot[s].cap) {
+                            if (d_rle_jobs_slot[s].ptr) {
+                                if (hipStreamSynchronize(slot.stream) != hipSuccess) {
+                                    (void)hipGetLastError();
+                                    return nullptr;
+                                }
+                                for (int k = 0; k < kFixedPipeRingSlots; ++k) {
+                                    slot_compute_pending[k] = false;
+                                }
                             }
-                            release_wait_h2d = true;
+                            if (!d_rle_jobs_slot[s].Alloc(jobs_bytes, nullptr)) return nullptr;
+                        }
+                        auto *d_jobs =
+                            reinterpret_cast<TzdbRleGpuJob *>(d_rle_jobs_slot[s].ptr);
+                        if (hipMemcpyAsync(d_jobs, h_rle_jobs_slot[s].data(),
+                                           static_cast<size_t>(n_rle) * sizeof(TzdbRleGpuJob),
+                                           hipMemcpyHostToDevice, slot.stream) != hipSuccess) {
+                            (void)hipGetLastError();
+                            return nullptr;
+                        }
+                        ConvertTzdbRleBatchKernel<<<n_rle, 256, 0, slot.stream>>>(
+                            d_jobs, n_rle, d_inner_use, d_inner_use, col->d_payload,
+                            col->d_rle_prefix, src_width, is_signed ? 1u : 0u, eff_w,
+                            d_all_rle_out + wave_rle_base);
+                        if (hipGetLastError() != hipSuccess) return nullptr;
+                    }
+
+                    if (n_dec > 0u) {
+                        for (uint32_t j = 0u; j < n_dec; ++j) {
+                            auto &bd = dec_descs[j];
+                            bd.src_offset = inner_offs[static_cast<size_t>(n_rle) + j];
+                            bd.outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
+                            bd.compressed_bytes =
+                                (bd.validity_mode == TZDB_VAL_ALL_NULL) ? 0u : bd.uncompressed_bytes;
                         }
                         bool did_sync = false;
                         const int32_t dec_rc = TzdbFixedAsyncEnqueueWave(
-                            sess_guard.sess, s, dec_descs.data(),
-                            static_cast<uint32_t>(dec_descs.size()), d_src_use, ring.buf[s],
-                            got_bytes, dec_dst_ptr, dec_dst_bytes, col->d_valid_bits, alloc_valid,
+                            sess_guard.sess, s, dec_descs.data(), n_dec, d_inner_use, nullptr,
+                            inner_bytes, dec_dst_ptr, dec_dst_bytes, col->d_valid_bits, alloc_valid,
                             &did_sync);
                         if (dec_rc != TENZZA_CODEC_OK) return nullptr;
                         if (need_wave_stage &&
@@ -1557,264 +1643,13 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
                             return nullptr;
                         }
                         any_async_fixed = true;
-                        if (hipEventRecord(pipe.compute_done[s], slot.stream) != hipSuccess) {
-                            (void)hipGetLastError();
-                            return nullptr;
-                        }
-                        slot_compute_pending[s] = true;
-                    } else {
-                        // Sync fallback for RLE or GPU-compressed outer waves.
-                        if (slot_compute_pending[1 - s]) {
-                            if (hipStreamSynchronize(slot.stream) != hipSuccess) {
-                                (void)hipGetLastError();
-                                return nullptr;
-                            }
-                            slot_compute_pending[1 - s] = false;
-                        }
-                        if (got_bytes > 0u) {
-                            if (hipMemcpyAsync(d_src_use, ring.buf[s], got_bytes,
-                                               hipMemcpyHostToDevice, slot.stream) != hipSuccess) {
-                                (void)hipGetLastError();
-                                return nullptr;
-                            }
-                        }
-
-                        std::vector<TzdbRleGpuOutMeta> h_rle_out;
-                        if (!rle_jobs.empty()) {
-                            if (!rle_outer_pages.empty()) {
-                                const size_t need_inner = std::max<size_t>(
-                                    256u, Align256(static_cast<size_t>(rle_inner_cursor)));
-                                if (need_inner > d_rle_inner_buf.cap) {
-                                    if (d_rle_inner_buf.ptr) {
-                                        (void)hipStreamSynchronize(slot.stream);
-                                    }
-                                    if (!d_rle_inner_buf.Alloc(need_inner, nullptr)) {
-                                        return nullptr;
-                                    }
-                                }
-                                int32_t orc = TENZZA_CODEC_ERR_DEVICE;
-                                for (int attempt = 0; attempt < 32; ++attempt) {
-                                    orc = tenzza_codec_decompress_batch(
-                                        rle_outer_pages.data(),
-                                        static_cast<uint32_t>(rle_outer_pages.size()), d_src_use,
-                                        got_bytes, d_rle_inner_buf.ptr,
-                                        static_cast<size_t>(rle_inner_cursor),
-                                        TENZZA_CODEC_FLAG_SRC_DEVICE | TENZZA_CODEC_FLAG_DST_DEVICE,
-                                        static_cast<void *>(slot.stream), nullptr, nullptr);
-                                    if (orc != TENZZA_CODEC_ERR_DEVICE) break;
-                                    if (attempt == 0) {
-                                        DrainAllIdleScratchPools(0);
-                                        continue;
-                                    }
-                                    std::vector<std::shared_ptr<void>> garbage;
-                                    bool evicted = false;
-                                    {
-                                        tenzza::runtime::lock_order::ScopedLockLevel lock_guard(
-                                            tenzza::runtime::lock_order::kStoreMu);
-                                        std::lock_guard<std::mutex> lk(Store().mu);
-                                        evicted = Store().EvictOneOldestLocked(garbage);
-                                    }
-                                    garbage.clear();
-                                    if (!evicted) break;
-                                }
-                                if (orc != TENZZA_CODEC_OK) return nullptr;
-                            }
-
-                            const uint32_t n_rle = static_cast<uint32_t>(rle_jobs.size());
-                            const size_t jobs_bytes =
-                                Align256(static_cast<size_t>(n_rle) * sizeof(TzdbRleGpuJob));
-                            const size_t out_bytes =
-                                Align256(static_cast<size_t>(n_rle) * sizeof(TzdbRleGpuOutMeta));
-                            const size_t need_meta = jobs_bytes + out_bytes;
-                            if (need_meta > d_rle_meta_buf.cap) {
-                                if (d_rle_meta_buf.ptr) {
-                                    (void)hipStreamSynchronize(slot.stream);
-                                }
-                                if (!d_rle_meta_buf.Alloc(need_meta, nullptr)) {
-                                    return nullptr;
-                                }
-                            }
-                            auto *d_jobs = reinterpret_cast<TzdbRleGpuJob *>(d_rle_meta_buf.ptr);
-                            auto *d_out = reinterpret_cast<TzdbRleGpuOutMeta *>(
-                                d_rle_meta_buf.ptr + jobs_bytes);
-                            h_rle_out.assign(n_rle, TzdbRleGpuOutMeta{0u, 0u, 0u, 0u});
-                            if (hipMemcpyAsync(d_jobs, rle_jobs.data(),
-                                               static_cast<size_t>(n_rle) * sizeof(TzdbRleGpuJob),
-                                               hipMemcpyHostToDevice, slot.stream) != hipSuccess) {
-                                (void)hipGetLastError();
-                                return nullptr;
-                            }
-                            ConvertTzdbRleBatchKernel<<<n_rle, 256, 0, slot.stream>>>(
-                                d_jobs, n_rle, d_src_use, d_rle_inner_buf.ptr, col->d_payload,
-                                col->d_rle_prefix, src_width, is_signed ? 1u : 0u, eff_w, d_out);
-                            if (hipGetLastError() != hipSuccess ||
-                                hipMemcpyAsync(h_rle_out.data(), d_out,
-                                               static_cast<size_t>(n_rle) *
-                                                   sizeof(TzdbRleGpuOutMeta),
-                                               hipMemcpyDeviceToHost, slot.stream) != hipSuccess) {
-                                (void)hipGetLastError();
-                                return nullptr;
-                            }
-                        }
-
-                        if (!dec_descs.empty()) {
-                            int32_t dec_rc = TENZZA_CODEC_ERR_DEVICE;
-                            bool did_sync = false;
-                            for (int attempt = 0; attempt < 32; ++attempt) {
-                                if (sess_guard.sess != nullptr) {
-                                    dec_rc = TzdbFixedAsyncEnqueueWave(
-                                        sess_guard.sess, s, dec_descs.data(),
-                                        static_cast<uint32_t>(dec_descs.size()), d_src_use,
-                                        ring.buf[s], got_bytes, dec_dst_ptr, dec_dst_bytes,
-                                        col->d_valid_bits, alloc_valid, &did_sync);
-                                } else {
-                                    dec_rc = tenzza_tzdb_decode_fixed_batch(
-                                        dec_descs.data(), static_cast<uint32_t>(dec_descs.size()),
-                                        d_src_use, got_bytes, dec_dst_ptr, dec_dst_bytes,
-                                        col->d_valid_bits, alloc_valid,
-                                        TENZZA_CODEC_FLAG_SRC_DEVICE | TENZZA_CODEC_FLAG_DST_DEVICE,
-                                        static_cast<void *>(slot.stream));
-                                    did_sync = true;
-                                }
-                                if (dec_rc != TENZZA_CODEC_ERR_DEVICE) break;
-                                if (attempt == 0) {
-                                    DrainAllIdleScratchPools(0);
-                                    continue;
-                                }
-                                std::vector<std::shared_ptr<void>> garbage;
-                                bool evicted = false;
-                                {
-                                    tenzza::runtime::lock_order::ScopedLockLevel lock_guard(
-                                        tenzza::runtime::lock_order::kStoreMu);
-                                    std::lock_guard<std::mutex> lk(Store().mu);
-                                    evicted = Store().EvictOneOldestLocked(garbage);
-                                }
-                                garbage.clear();
-                                if (!evicted) break;
-                            }
-                            if (dec_rc != TENZZA_CODEC_OK) return nullptr;
-                            if (need_wave_stage) {
-                                if (!launch_wave_post_encode(s, wave_bp_groups, wave_flat_tiles)) {
-                                    return nullptr;
-                                }
-                                did_sync = false;
-                            }
-                            if (!did_sync) {
-                                if (hipStreamSynchronize(slot.stream) != hipSuccess) {
-                                    (void)hipGetLastError();
-                                    return nullptr;
-                                }
-                            }
-                            any_async_fixed = true;
-                        } else if (!rle_jobs.empty()) {
-                            if (hipStreamSynchronize(slot.stream) != hipSuccess) {
-                                (void)hipGetLastError();
-                                return nullptr;
-                            }
-                        }
-
-                        // Finalize RLE segment descriptors from GPU metadata and handle rare >65535
-                        // run-length splits cleanly on host into the pre-reserved slots.
-                        for (size_t j = 0u; j < h_rle_out.size(); ++j) {
-                            const TzdbRleGpuOutMeta &om = h_rle_out[j];
-                            if (om.status == 2u) return nullptr;
-                            FixedCompSegDesc &seg = col->h_segs[rle_job_seg[j]];
-                            if (om.status == 0u) {
-                                seg.entry_count = om.num_runs;
-                                seg.aux_off = om.aux_off;
-                                seg.payload_bytes = om.seg_bytes;
-                                continue;
-                            }
-                            const auto &rc = raw_descs[rle_job_k[j]];
-                            const TzdbRleGpuJob &job = rle_jobs[j];
-                            std::vector<uint8_t> d2h_inner;
-                            const uint8_t *in_p = nullptr;
-                            if (job.use_inner == 0u) {
-                                in_p = ring.buf[s] + job.src_offset;
-                            } else {
-                                d2h_inner.resize(job.src_bytes);
-                                if (hipMemcpyAsync(d2h_inner.data(),
-                                                   d_rle_inner_buf.ptr + job.src_offset,
-                                                   job.src_bytes, hipMemcpyDeviceToHost,
-                                                   slot.stream) != hipSuccess ||
-                                    hipStreamSynchronize(slot.stream) != hipSuccess) {
-                                    (void)hipGetLastError();
-                                    return nullptr;
-                                }
-                                in_p = d2h_inner.data();
-                            }
-                            TzdbInnerRleHeader rh{};
-                            std::memcpy(&rh, in_p, sizeof(rh));
-                            const uint32_t vpadded = tzdb_align_up_u32(rh.num_runs * src_width, 4u);
-                            const uint8_t *rv = in_p + sizeof(rh);
-                            const uint32_t *rl = reinterpret_cast<const uint32_t *>(rv + vpadded);
-
-                            uint32_t entry_count = 0u;
-                            uint64_t row_sum = 0ULL;
-                            for (uint32_t r = 0u; r < rh.num_runs; ++r) {
-                                const uint32_t len = rl[r];
-                                if (len == 0u) return nullptr;
-                                row_sum += static_cast<uint64_t>(len);
-                                entry_count += (len + 65534u) / 65535u;
-                            }
-                            if (row_sum != static_cast<uint64_t>(rc.row_count) ||
-                                entry_count == 0u || entry_count > job.max_runs) {
-                                return nullptr;
-                            }
-                            const uint32_t aux_off =
-                                (8u + entry_count * static_cast<uint32_t>(eff_w) + 1u) & ~1u;
-                            const uint32_t seg_bytes =
-                                aux_off + entry_count * static_cast<uint32_t>(sizeof(uint16_t));
-                            std::vector<uint8_t> tmp_seg(seg_bytes, 0u);
-                            std::vector<uint32_t> tmp_pref;
-                            tmp_pref.reserve(static_cast<size_t>(entry_count) + 1u);
-                            tmp_pref.push_back(0u);
-                            uint8_t *dst_vals = tmp_seg.data() + 8u;
-                            uint16_t *dst_lens =
-                                reinterpret_cast<uint16_t *>(tmp_seg.data() + aux_off);
-                            uint32_t psum = 0u;
-                            uint32_t out_e = 0u;
-                            for (uint32_t r = 0u; r < rh.num_runs; ++r) {
-                                const uint8_t *vp = rv + static_cast<size_t>(r) * src_width;
-                                uint64_t raw_v = 0ULL;
-                                for (uint8_t b = 0u; b < src_width; ++b) {
-                                    raw_v |= static_cast<uint64_t>(vp[b])
-                                             << (static_cast<uint32_t>(b) * 8u);
-                                }
-                                const uint64_t store_v =
-                                    (eff_w < src_width)
-                                        ? static_cast<uint64_t>(ExtendFixedRaw(
-                                              raw_v, src_width, is_signed ? 1u : 0u))
-                                        : raw_v;
-                                uint32_t rem = rl[r];
-                                while (rem > 0u) {
-                                    const uint16_t step =
-                                        static_cast<uint16_t>(std::min<uint32_t>(rem, 65535u));
-                                    WriteUnalignedRawU(
-                                        dst_vals + static_cast<size_t>(out_e) * eff_w, store_v,
-                                        eff_w);
-                                    dst_lens[out_e] = step;
-                                    psum += static_cast<uint32_t>(step);
-                                    tmp_pref.push_back(psum);
-                                    ++out_e;
-                                    rem -= static_cast<uint32_t>(step);
-                                }
-                            }
-                            seg.payload_bytes = seg_bytes;
-                            seg.aux_off = aux_off;
-                            seg.entry_count = entry_count;
-                            if (hipMemcpyAsync(col->d_payload + seg.payload_off, tmp_seg.data(),
-                                               seg_bytes, hipMemcpyHostToDevice, slot.stream) !=
-                                    hipSuccess ||
-                                hipMemcpyAsync(col->d_rle_prefix + seg.rle_prefix_off,
-                                               tmp_pref.data(), tmp_pref.size() * sizeof(uint32_t),
-                                               hipMemcpyHostToDevice, slot.stream) != hipSuccess ||
-                                hipStreamSynchronize(slot.stream) != hipSuccess) {
-                                (void)hipGetLastError();
-                                return nullptr;
-                            }
-                        }
                     }
+
+                    if (hipEventRecord(pipe.compute_done[s], slot.stream) != hipSuccess) {
+                        (void)hipGetLastError();
+                        return nullptr;
+                    }
+                    slot_compute_pending[s] = true;
                 }
 
                 // Release pinned slot back to producer.
@@ -1827,15 +1662,146 @@ static std::shared_ptr<GpuFixedCompCol> BuildTzdbFixedCompColStreamImpl(
             }
         }
 
-        // One single final error check + sync for all async fixed decode waves.
+        // Ensure copy_stream finished reading pinned ring before reusing slot.pinned.
+        for (int s = 0; s < kFixedPipeRingSlots; ++s) {
+            if (slot_h2d_recorded[s]) {
+                if (hipEventSynchronize(pipe.h2d_done[s]) != hipSuccess) {
+                    (void)hipGetLastError();
+                    return nullptr;
+                }
+            }
+        }
+
+        std::vector<TzdbRleGpuOutMeta> h_all_rle_out;
+        if (!all_rle_finals.empty()) {
+            h_all_rle_out.assign(all_rle_finals.size(), TzdbRleGpuOutMeta{0u, 0u, 0u, 0u});
+            if (hipMemcpyAsync(h_all_rle_out.data(), d_all_rle_out,
+                               all_rle_finals.size() * sizeof(TzdbRleGpuOutMeta),
+                               hipMemcpyDeviceToHost, slot.stream) != hipSuccess) {
+                (void)hipGetLastError();
+                return nullptr;
+            }
+        }
+
+        // Single final error check + sync for all async outer-decomp, RLE, and inner-decode waves.
+        if (outer_ring_guard.ring != nullptr) {
+            void *rptr = outer_ring_guard.ring;
+            outer_ring_guard.ring = nullptr;
+            if (TzdbAsyncOuterRingCheckErrorAndEnd(rptr, slot.stream) != TENZZA_CODEC_OK) {
+                return nullptr;
+            }
+        }
         if (sess_guard.sess != nullptr) {
             void *sptr = sess_guard.sess;
             sess_guard.sess = nullptr;
             if (any_async_fixed) {
                 if (TzdbFixedAsyncCheckErrorAndEnd(sptr) != TENZZA_CODEC_OK) return nullptr;
-                pipe.ClearDirty();
             } else {
                 TzdbFixedAsyncDestroy(sptr);
+            }
+        }
+        pipe.ClearDirty();
+
+        // Finalize all RLE segment descriptors from GPU metadata and handle rare >65535 run-length
+        // splits cleanly on host into the pre-reserved slots.
+        for (size_t j = 0u; j < all_rle_finals.size(); ++j) {
+            const TzdbRleGpuOutMeta &om = h_all_rle_out[j];
+            if (om.status == 2u) return nullptr;
+            const PendingRleFinal &pf = all_rle_finals[j];
+            FixedCompSegDesc &seg = col->h_segs[pf.rseg];
+            if (om.status == 0u) {
+                seg.entry_count = om.num_runs;
+                seg.aux_off = om.aux_off;
+                seg.payload_bytes = om.seg_bytes;
+                continue;
+            }
+            ::TzdbFixedDecodeChunkDesc one_desc = chunks[pf.gi];
+            size_t one_bytes = 0u;
+            if (wave_read_fn(wave_ctx, pf.gi, pf.gi + 1u, ring.buf[0], ring.cap, &one_desc,
+                             &one_bytes) != 0 ||
+                one_desc.src_offset > one_bytes ||
+                static_cast<size_t>(one_desc.compressed_bytes) > one_bytes - one_desc.src_offset) {
+                return nullptr;
+            }
+            std::vector<uint8_t> decomp_inner;
+            const uint8_t *in_p = nullptr;
+            if (one_desc.outer_codec == TENZZA_CODEC_NONE) {
+                in_p = ring.buf[0] + one_desc.src_offset;
+            } else {
+                decomp_inner.resize(one_desc.uncompressed_bytes);
+                if (tenzza_cpu_tzdb_decompress_outer(one_desc.outer_codec,
+                                                     ring.buf[0] + one_desc.src_offset,
+                                                     one_desc.compressed_bytes,
+                                                     decomp_inner.data(),
+                                                     one_desc.uncompressed_bytes) !=
+                    TENZZA_CODEC_OK) {
+                    return nullptr;
+                }
+                in_p = decomp_inner.data();
+            }
+            TzdbInnerRleHeader rh{};
+            std::memcpy(&rh, in_p, sizeof(rh));
+            const uint32_t vpadded = tzdb_align_up_u32(rh.num_runs * src_width, 4u);
+            const uint8_t *rv = in_p + sizeof(rh);
+            const uint32_t *rl = reinterpret_cast<const uint32_t *>(rv + vpadded);
+
+            uint32_t entry_count = 0u;
+            uint64_t row_sum = 0ULL;
+            for (uint32_t r = 0u; r < rh.num_runs; ++r) {
+                const uint32_t len = rl[r];
+                if (len == 0u) return nullptr;
+                row_sum += static_cast<uint64_t>(len);
+                entry_count += (len + 65534u) / 65535u;
+            }
+            if (row_sum != static_cast<uint64_t>(pf.row_count) || entry_count == 0u ||
+                entry_count > pf.max_runs) {
+                return nullptr;
+            }
+            const uint32_t aux_off = (8u + entry_count * static_cast<uint32_t>(eff_w) + 1u) & ~1u;
+            const uint32_t seg_bytes =
+                aux_off + entry_count * static_cast<uint32_t>(sizeof(uint16_t));
+            std::vector<uint8_t> tmp_seg(seg_bytes, 0u);
+            std::vector<uint32_t> tmp_pref;
+            tmp_pref.reserve(static_cast<size_t>(entry_count) + 1u);
+            tmp_pref.push_back(0u);
+            uint8_t *dst_vals = tmp_seg.data() + 8u;
+            uint16_t *dst_lens = reinterpret_cast<uint16_t *>(tmp_seg.data() + aux_off);
+            uint32_t psum = 0u;
+            uint32_t out_e = 0u;
+            for (uint32_t r = 0u; r < rh.num_runs; ++r) {
+                const uint8_t *vp = rv + static_cast<size_t>(r) * src_width;
+                uint64_t raw_v = 0ULL;
+                for (uint8_t b = 0u; b < src_width; ++b) {
+                    raw_v |= static_cast<uint64_t>(vp[b]) << (static_cast<uint32_t>(b) * 8u);
+                }
+                const uint64_t store_v =
+                    (eff_w < src_width)
+                        ? static_cast<uint64_t>(
+                              ExtendFixedRaw(raw_v, src_width, is_signed ? 1u : 0u))
+                        : raw_v;
+                uint32_t rem = rl[r];
+                while (rem > 0u) {
+                    const uint16_t step = static_cast<uint16_t>(std::min<uint32_t>(rem, 65535u));
+                    WriteUnalignedRawU(dst_vals + static_cast<size_t>(out_e) * eff_w, store_v,
+                                       eff_w);
+                    dst_lens[out_e] = step;
+                    psum += static_cast<uint32_t>(step);
+                    tmp_pref.push_back(psum);
+                    ++out_e;
+                    rem -= static_cast<uint32_t>(step);
+                }
+            }
+            seg.payload_bytes = seg_bytes;
+            seg.aux_off = aux_off;
+            seg.entry_count = entry_count;
+            if (hipMemcpyAsync(col->d_payload + seg.payload_off, tmp_seg.data(), seg_bytes,
+                               hipMemcpyHostToDevice, slot.stream) != hipSuccess ||
+                hipMemcpyAsync(col->d_rle_prefix + seg.rle_prefix_off, tmp_pref.data(),
+                               tmp_pref.size() * sizeof(uint32_t), hipMemcpyHostToDevice,
+                               slot.stream) != hipSuccess ||
+                hipStreamSynchronize(slot.stream) != hipSuccess) {
+                (void)hipGetLastError();
+                return nullptr;
             }
         }
     }

@@ -213,22 +213,16 @@ bool DecompressChunksParallelIntoBuffer(const TzdbTableHandle &handle, uint32_t 
     return true;
 }
 
-struct DirectBlockReadDecompTask {
-    uint64_t file_off;
-    uint32_t src_bytes;
-    uint8_t *dst;
-    uint32_t dst_bytes;
-    uint8_t codec;
-};
+} // namespace
 
 // Coalesced parallel materialization for waves containing FIXED_REF_DELTA or VARCHAR_REF_MASK
-// chunks: issues 1 coalesced bulk read for col_idx + 1 coalesced bulk read per referenced base
-// column instead of 2*N uncoalesced per-RG O_DIRECT reads!
-bool MaterializeRefColumnWave(const TzdbTableHandle &handle, uint32_t col_idx,
-                              const uint32_t *rg_ids, uint32_t num_rgs,
-                              const std::function<bool(uint32_t, std::string &)> &ensure_col_loaded,
-                              std::vector<std::vector<uint8_t>> &out_mat_chunks,
-                              std::string &err) {
+// chunks: issues 1 coalesced bulk read for col_idx + 1 combined multi-column batched read across
+// all referenced base columns instead of serial per-group loops.
+bool TzdbTableHandle::MaterializeRefColumnWave(uint32_t col_idx, const uint32_t *rg_ids,
+                                               uint32_t num_rgs,
+                                               std::vector<std::vector<uint8_t>> &out_mat_chunks,
+                                               std::string &err) const {
+    const TzdbTableHandle &handle = *this;
     out_mat_chunks.clear();
     out_mat_chunks.resize(num_rgs);
     if (num_rgs == 0u) return true;
@@ -354,7 +348,7 @@ bool MaterializeRefColumnWave(const TzdbTableHandle &handle, uint32_t col_idx,
             ref_col = hdr.ref_col_idx;
         }
 
-        if (!ensure_col_loaded(ref_col, err)) {
+        if (!EnsureColumnChunksLoaded(ref_col, err)) {
             return false;
         }
         const TzdbChunkDesc &ref_cd = handle.chunk(ref_col, rg);
@@ -375,25 +369,53 @@ bool MaterializeRefColumnWave(const TzdbTableHandle &handle, uint32_t col_idx,
         ref_groups[gidx].rg_ids.push_back(rg);
     }
 
-    // Phase 4: One coalesced O_DIRECT read per distinct referenced base column.
-    for (size_t g = 0u; g < ref_groups.size(); ++g) {
-        RefColGroup &grp = ref_groups[g];
-        const uint32_t n = static_cast<uint32_t>(grp.rg_ids.size());
-        const size_t est = handle.EstimateColumnContiguousBytes(grp.ref_col_idx, grp.rg_ids.data(), n);
-        if (est > 0u) {
-            if (!grp.comp_buf.Allocate(est, TZDB_BLOCK_ALIGN)) {
+    // Phase 4: Single batched read across all referenced base columns via ExecuteAlignedReadSpans
+    // (dispatched in one AsyncIoTransport::ReadBatch call instead of serial per-group reads).
+    if (!ref_groups.empty()) {
+        std::vector<uint64_t> all_foffs;
+        std::vector<uint64_t> all_flens;
+        std::vector<void *> all_dptrs;
+        for (size_t g = 0u; g < ref_groups.size(); ++g) {
+            RefColGroup &grp = ref_groups[g];
+            const uint32_t n = static_cast<uint32_t>(grp.rg_ids.size());
+            grp.comp_offs.assign(n, 0ULL);
+            std::vector<ChunkReadItem> g_items;
+            std::vector<CoalescedSpan> g_spans;
+            uint32_t eff_count = 0u;
+            if (!PlanCoalescedSpans(handle, grp.ref_col_idx, grp.rg_ids.data(), n, g_items, g_spans,
+                                    eff_count, err)) {
+                return false;
+            }
+            if (g_items.empty()) {
+                continue;
+            }
+            size_t total_aligned = 0u;
+            std::vector<size_t> span_offs(g_spans.size(), 0u);
+            for (size_t s = 0u; s < g_spans.size(); ++s) {
+                total_aligned =
+                    static_cast<size_t>(tzdb_align_up_u64(total_aligned, TZDB_BLOCK_ALIGN));
+                span_offs[s] = total_aligned;
+                total_aligned += static_cast<size_t>(g_spans[s].aligned_len);
+            }
+            if (!grp.comp_buf.Allocate(total_aligned, TZDB_BLOCK_ALIGN)) {
                 err = "failed to allocate coalesced read buffer for ref base column";
                 return false;
             }
-            uint64_t base_off = 0ULL;
-            size_t total_read = 0u;
-            if (!handle.ReadColumnContiguousInto(grp.ref_col_idx, grp.comp_buf.ptr, est, base_off,
-                                                 total_read, grp.comp_offs, err, grp.rg_ids.data(),
-                                                 n)) {
-                return false;
+            for (size_t s = 0u; s < g_spans.size(); ++s) {
+                all_foffs.push_back(g_spans[s].aligned_off);
+                all_flens.push_back(g_spans[s].aligned_len);
+                all_dptrs.push_back(grp.comp_buf.ptr + span_offs[s]);
+                for (size_t k = g_spans[s].item_begin; k < g_spans[s].item_end; ++k) {
+                    const ChunkReadItem &it = g_items[k];
+                    grp.comp_offs[it.req_slot] =
+                        static_cast<uint64_t>(span_offs[s]) +
+                        (it.file_offset - g_spans[s].aligned_off);
+                }
             }
-        } else {
-            grp.comp_offs.assign(n, 0ULL);
+        }
+        if (!all_foffs.empty() &&
+            !ExecuteAlignedReadSpans(all_foffs, all_flens, all_dptrs, true, err)) {
+            return false;
         }
     }
 
@@ -651,8 +673,6 @@ bool MaterializeRefColumnWave(const TzdbTableHandle &handle, uint32_t col_idx,
     }
     return true;
 }
-
-} // namespace
 
 void TzdbTableHandle::FillGpuFixedChunkDesc(uint32_t col_idx, uint32_t rg_idx,
                                             TzdbFixedDecodeChunkDesc &d, bool sparse_local) const {
@@ -959,6 +979,16 @@ bool TzdbTableHandle::ReadColumnWaveIntoPinned(uint32_t col_idx, uint32_t rg_beg
                                                std::vector<uint8_t> &out_outer_codecs,
                                                std::vector<uint32_t> &out_comp_bytes,
                                                size_t &out_bytes_written, std::string &err) const {
+    return ReadColumnWaveIntoPinnedFiltered(col_idx, rg_begin, rg_end, nullptr, dst_pinned_4k,
+                                            dst_cap, out_offsets, out_outer_codecs, out_comp_bytes,
+                                            out_bytes_written, err);
+}
+
+bool TzdbTableHandle::ReadColumnWaveIntoPinnedFiltered(
+    uint32_t col_idx, uint32_t rg_begin, uint32_t rg_end,
+    const std::vector<bool> *active_rgs_or_null, uint8_t *dst_pinned_4k, size_t dst_cap,
+    std::vector<uint64_t> &out_offsets, std::vector<uint8_t> &out_outer_codecs,
+    std::vector<uint32_t> &out_comp_bytes, size_t &out_bytes_written, std::string &err) const {
     out_bytes_written = 0u;
     if (col_idx >= num_cols() || rg_begin > rg_end || rg_end > total_rgs_) {
         err = "ReadColumnWaveIntoPinned out-of-range arguments";
@@ -973,13 +1003,21 @@ bool TzdbTableHandle::ReadColumnWaveIntoPinned(uint32_t col_idx, uint32_t rg_beg
         return false;
     }
 
-    std::vector<uint32_t> rg_ids(wn);
+    std::vector<uint32_t> rg_ids;
+    std::vector<uint32_t> slot_ids;
+    rg_ids.reserve(wn);
+    slot_ids.reserve(wn);
     const bool gpu_zstd = TzdbGpuSupportsZstd();
     bool need_cpu_zstd = false;
     bool has_ref = false;
     for (uint32_t k = 0u; k < wn; ++k) {
         const uint32_t rg = rg_begin + k;
-        rg_ids[k] = rg;
+        if (active_rgs_or_null != nullptr &&
+            (rg >= active_rgs_or_null->size() || !(*active_rgs_or_null)[rg])) {
+            continue;
+        }
+        rg_ids.push_back(rg);
+        slot_ids.push_back(k);
         const TzdbChunkDesc &cd = chunk(col_idx, rg);
         if (cd.validity_mode != TZDB_VAL_ALL_NULL && cd.uncompressed_bytes > 0u) {
             if (cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA ||
@@ -991,38 +1029,40 @@ bool TzdbTableHandle::ReadColumnWaveIntoPinned(uint32_t col_idx, uint32_t rg_beg
             }
         }
     }
+    const uint32_t an = static_cast<uint32_t>(rg_ids.size());
+    if (an == 0u) {
+        return true;
+    }
 
     if (has_ref) {
         std::vector<std::vector<uint8_t>> mat_chunks;
-        if (!MaterializeRefColumnWave(
-                *this, col_idx, rg_ids.data(), wn,
-                [this](uint32_t c, std::string &e) { return EnsureColumnChunksLoaded(c, e); },
-                mat_chunks, err)) {
+        if (!MaterializeRefColumnWave(col_idx, rg_ids.data(), an, mat_chunks, err)) {
             return false;
         }
         size_t cursor = 0u;
-        for (uint32_t k = 0u; k < wn; ++k) {
-            if (mat_chunks[k].empty()) continue;
+        for (uint32_t i = 0u; i < an; ++i) {
+            if (mat_chunks[i].empty()) continue;
             cursor = static_cast<size_t>(tzdb_align_up_u64(cursor, 8u));
-            if (cursor + mat_chunks[k].size() > dst_cap) {
+            if (cursor + mat_chunks[i].size() > dst_cap) {
                 err = "pinned wave buffer capacity exceeded during ref-chunk materialization";
                 return false;
             }
-            std::memcpy(dst_pinned_4k + cursor, mat_chunks[k].data(), mat_chunks[k].size());
+            std::memcpy(dst_pinned_4k + cursor, mat_chunks[i].data(), mat_chunks[i].size());
+            const uint32_t k = slot_ids[i];
             out_offsets[k] = cursor;
             out_outer_codecs[k] = static_cast<uint8_t>(TENZZA_CODEC_NONE);
-            out_comp_bytes[k] = static_cast<uint32_t>(mat_chunks[k].size());
-            cursor += mat_chunks[k].size();
+            out_comp_bytes[k] = static_cast<uint32_t>(mat_chunks[i].size());
+            cursor += mat_chunks[i].size();
         }
         out_bytes_written = cursor;
         return true;
     }
 
-    // Plan coalesced O_DIRECT spans ONCE (eliminates duplicate PlanCoalescedSpans + sort!).
+    // Plan coalesced O_DIRECT spans ONCE (only for active non-pruned RGs).
     std::vector<ChunkReadItem> items;
     std::vector<CoalescedSpan> spans;
     uint32_t eff_count = 0u;
-    if (!PlanCoalescedSpans(*this, col_idx, rg_ids.data(), wn, items, spans, eff_count, err)) {
+    if (!PlanCoalescedSpans(*this, col_idx, rg_ids.data(), an, items, spans, eff_count, err)) {
         return false;
     }
     if (items.empty()) {
@@ -1047,17 +1087,18 @@ bool TzdbTableHandle::ReadColumnWaveIntoPinned(uint32_t col_idx, uint32_t rg_beg
             foffs[s] = spans[s].aligned_off;
             flens[s] = spans[s].aligned_len;
             dptrs[s] = dst_pinned_4k + span_dst_offs[s];
-            for (size_t k = spans[s].item_begin; k < spans[s].item_end; ++k) {
-                const ChunkReadItem &it = items[k];
-                out_offsets[it.req_slot] =
+            for (size_t j = spans[s].item_begin; j < spans[s].item_end; ++j) {
+                const ChunkReadItem &it = items[j];
+                out_offsets[slot_ids[it.req_slot]] =
                     static_cast<uint64_t>(span_dst_offs[s]) + (it.file_offset - spans[s].aligned_off);
             }
         }
         if (!ExecuteAlignedReadSpans(foffs, flens, dptrs, is_4k, err, TzdbShouldUseDirectIo(file_size_))) {
             return false;
         }
-        for (uint32_t k = 0u; k < wn; ++k) {
-            const TzdbChunkDesc &cd = chunk(col_idx, rg_begin + k);
+        for (uint32_t i = 0u; i < an; ++i) {
+            const uint32_t k = slot_ids[i];
+            const TzdbChunkDesc &cd = chunk(col_idx, rg_ids[i]);
             out_outer_codecs[k] = cd.outer_codec;
             out_comp_bytes[k] = cd.compressed_bytes;
         }
@@ -1067,13 +1108,13 @@ bool TzdbTableHandle::ReadColumnWaveIntoPinned(uint32_t col_idx, uint32_t rg_beg
 
     // Zstd without GPU Zstd (or coalesced read spans wider than dst_cap): O_DIRECT read compressed
     // wave into thread-local reusable aligned staging, then persistent-pool parallel
-    // L1/L2-cached ZSTD_decompressDCtx + streaming memcpy into the 4 KiB-aligned pinned ring!
+    // L1/L2-cached ZSTD_decompressDCtx directly into the 4 KiB-aligned pinned ring!
     thread_local AlignedBuffer tl_comp_aligned;
     if (!tl_comp_aligned.EnsureCapacity(est_comp, TZDB_BLOCK_ALIGN)) {
         err = "failed to allocate O_DIRECT compressed wave buffer";
         return false;
     }
-    std::vector<uint64_t> comp_offs(wn, 0ULL);
+    std::vector<uint64_t> comp_offs(an, 0ULL);
     std::vector<uint64_t> foffs(spans.size());
     std::vector<uint64_t> flens(spans.size());
     std::vector<void *> dptrs(spans.size());
@@ -1081,8 +1122,8 @@ bool TzdbTableHandle::ReadColumnWaveIntoPinned(uint32_t col_idx, uint32_t rg_beg
         foffs[s] = spans[s].aligned_off;
         flens[s] = spans[s].aligned_len;
         dptrs[s] = tl_comp_aligned.ptr + span_dst_offs[s];
-        for (size_t k = spans[s].item_begin; k < spans[s].item_end; ++k) {
-            const ChunkReadItem &it = items[k];
+        for (size_t j = spans[s].item_begin; j < spans[s].item_end; ++j) {
+            const ChunkReadItem &it = items[j];
             comp_offs[it.req_slot] =
                 static_cast<uint64_t>(span_dst_offs[s]) + (it.file_offset - spans[s].aligned_off);
         }
@@ -1091,14 +1132,30 @@ bool TzdbTableHandle::ReadColumnWaveIntoPinned(uint32_t col_idx, uint32_t rg_beg
         return false;
     }
 
-    // Both CUDA (cudaHostAllocDefault) and ROCm (hipHostMallocNonCoherent) pinned ring slabs
-    // are CPU write-back cached (not write-combining), so decompress directly into dst_pinned_4k
-    // with zero intermediate host memcpy!
-    return DecompressChunksParallelIntoBuffer(*this, col_idx, rg_ids.data(), wn, tl_comp_aligned.ptr,
-                                              comp_offs, gpu_zstd, dst_pinned_4k, dst_cap,
-                                              out_offsets, out_outer_codecs, out_comp_bytes,
-                                              out_bytes_written, err,
-                                              /*dst_is_uncached_wc=*/false);
+    if (an == wn) {
+        return DecompressChunksParallelIntoBuffer(*this, col_idx, rg_ids.data(), an,
+                                                  tl_comp_aligned.ptr, comp_offs, gpu_zstd,
+                                                  dst_pinned_4k, dst_cap, out_offsets,
+                                                  out_outer_codecs, out_comp_bytes,
+                                                  out_bytes_written, err,
+                                                  /*dst_is_uncached_wc=*/false);
+    }
+    std::vector<uint64_t> sub_offs;
+    std::vector<uint8_t> sub_codecs;
+    std::vector<uint32_t> sub_cbytes;
+    if (!DecompressChunksParallelIntoBuffer(*this, col_idx, rg_ids.data(), an, tl_comp_aligned.ptr,
+                                            comp_offs, gpu_zstd, dst_pinned_4k, dst_cap, sub_offs,
+                                            sub_codecs, sub_cbytes, out_bytes_written, err,
+                                            /*dst_is_uncached_wc=*/false)) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < an; ++i) {
+        const uint32_t k = slot_ids[i];
+        out_offsets[k] = sub_offs[i];
+        out_outer_codecs[k] = sub_codecs[i];
+        out_comp_bytes[k] = sub_cbytes[i];
+    }
+    return true;
 }
 
 bool TzdbTableHandle::ReadColumnChunksForGpu(uint32_t col_idx, const uint32_t *rg_ids,
@@ -1156,10 +1213,7 @@ bool TzdbTableHandle::ReadColumnChunksForGpu(uint32_t col_idx, const uint32_t *r
         out_outer_codecs.assign(eff_n, static_cast<uint8_t>(TENZZA_CODEC_NONE));
         out_comp_bytes.assign(eff_n, 0u);
         std::vector<std::vector<uint8_t>> mat_chunks;
-        if (!MaterializeRefColumnWave(
-                *this, col_idx, rg_ids, eff_n,
-                [this](uint32_t c, std::string &e) { return EnsureColumnChunksLoaded(c, e); },
-                mat_chunks, err)) {
+        if (!MaterializeRefColumnWave(col_idx, rg_ids, eff_n, mat_chunks, err)) {
             return false;
         }
         out_buf.clear();
@@ -1252,6 +1306,61 @@ bool TzdbTableHandle::ReadColumnChunksForGpu(uint32_t col_idx, const uint32_t *r
         return false;
     }
     out_buf.resize(written);
+    return true;
+}
+
+bool TzdbTableHandle::ReadColumnChunksForGpuFiltered(uint32_t col_idx,
+                                                     const std::vector<bool> *active_rgs_or_null,
+                                                     std::vector<uint8_t> &out_buf,
+                                                     std::vector<uint64_t> &out_offsets,
+                                                     std::vector<uint8_t> &out_outer_codecs,
+                                                     std::vector<uint32_t> &out_comp_bytes,
+                                                     std::string &err) const {
+    if (active_rgs_or_null == nullptr) {
+        return ReadColumnChunksForGpu(col_idx, nullptr, 0u, out_buf, out_offsets, out_outer_codecs,
+                                      out_comp_bytes, err);
+    }
+    if (col_idx >= num_cols()) {
+        err = "ReadColumnChunksForGpuFiltered column index out of bounds";
+        return false;
+    }
+    out_buf.clear();
+    out_offsets.assign(total_rgs_, 0ULL);
+    out_outer_codecs.assign(total_rgs_, static_cast<uint8_t>(TENZZA_CODEC_NONE));
+    out_comp_bytes.assign(total_rgs_, 0u);
+    if (total_rgs_ == 0u) {
+        return true;
+    }
+
+    std::vector<uint32_t> active_rg_ids;
+    active_rg_ids.reserve(total_rgs_);
+    for (uint32_t rg = 0u; rg < total_rgs_; ++rg) {
+        if (rg < active_rgs_or_null->size() && (*active_rgs_or_null)[rg]) {
+            active_rg_ids.push_back(rg);
+        }
+    }
+    if (active_rg_ids.empty()) {
+        return true;
+    }
+    if (active_rg_ids.size() == static_cast<size_t>(total_rgs_)) {
+        return ReadColumnChunksForGpu(col_idx, nullptr, 0u, out_buf, out_offsets, out_outer_codecs,
+                                      out_comp_bytes, err);
+    }
+
+    std::vector<uint64_t> sub_offs;
+    std::vector<uint8_t> sub_codecs;
+    std::vector<uint32_t> sub_cbytes;
+    if (!ReadColumnChunksForGpu(col_idx, active_rg_ids.data(),
+                                static_cast<uint32_t>(active_rg_ids.size()), out_buf, sub_offs,
+                                sub_codecs, sub_cbytes, err)) {
+        return false;
+    }
+    for (size_t i = 0u; i < active_rg_ids.size(); ++i) {
+        const uint32_t rg = active_rg_ids[i];
+        out_offsets[rg] = sub_offs[i];
+        out_outer_codecs[rg] = sub_codecs[i];
+        out_comp_bytes[rg] = sub_cbytes[i];
+    }
     return true;
 }
 

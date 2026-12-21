@@ -1201,7 +1201,8 @@ bool FlushStripeToFile(int fd, ActiveStripeBuffer &stripe, uint64_t &file_cursor
                        std::vector<TzdbStripeDesc> &all_stripes,
                        std::vector<TzdbChunkDesc> &all_chunks,
                        std::vector<TzdbRgAggStats> &all_agg_stats, bool emit_agg_stats,
-                       std::string &err) {
+                       std::string &err, std::vector<TzdbRgSkipIndexData> *all_skip_idx,
+                       bool emit_skip_index) {
     if (stripe.num_rgs == 0u) {
         return true;
     }
@@ -1222,6 +1223,10 @@ bool FlushStripeToFile(int fd, ActiveStripeBuffer &stripe, uint64_t &file_cursor
         all_agg_stats.reserve(all_agg_stats.size() +
                               static_cast<size_t>(num_cols) * stripe.num_rgs);
     }
+    if (emit_skip_index && all_skip_idx != nullptr) {
+        all_skip_idx->reserve(all_skip_idx->size() +
+                              static_cast<size_t>(num_cols) * stripe.num_rgs);
+    }
 
     for (uint32_t c = 0u; c < num_cols; ++c) {
         cur = tzdb_align_up_u64(cur, TZDB_BLOCK_ALIGN);
@@ -1239,6 +1244,9 @@ bool FlushStripeToFile(int fd, ActiveStripeBuffer &stripe, uint64_t &file_cursor
             all_chunks.push_back(item.desc);
             if (emit_agg_stats) {
                 all_agg_stats.push_back(item.agg);
+            }
+            if (emit_skip_index && all_skip_idx != nullptr) {
+                all_skip_idx->push_back(std::move(item.skip_idx));
             }
         }
         write_plans[c].total_bytes = col_bytes;
@@ -1391,7 +1399,8 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                              const std::vector<TzdbRgAggStats> &agg_stats, uint64_t total_rows,
                              uint32_t outer_codec_pref, uint64_t &out_footer_offset,
                              uint8_t &out_footer_codec, uint64_t &out_footer_comp_bytes,
-                             uint64_t &out_footer_uncomp_bytes, std::string &err) {
+                             uint64_t &out_footer_uncomp_bytes, std::string &err,
+                             const std::vector<TzdbRgSkipIndexData> *skip_idx) {
     const uint32_t num_cols = static_cast<uint32_t>(col_schemas.size());
     const uint32_t num_stripes = static_cast<uint32_t>(stripes.size());
     uint64_t total_rgs_64 = 0ULL;
@@ -1405,6 +1414,7 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
     }
     const uint32_t total_rgs = static_cast<uint32_t>(total_rgs_64);
     const bool has_agg = (!chunks.empty() && agg_stats.size() == chunks.size());
+    const bool has_skip = (skip_idx != nullptr && skip_idx->size() == chunks.size());
 
     const uint64_t col_chunks_raw_bytes =
         static_cast<uint64_t>(total_rgs) * sizeof(TzdbChunkDesc);
@@ -1419,13 +1429,20 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
     // column-major RG order so cold readers load only queried columns with zero transpose.
     std::vector<std::vector<TzdbChunkDesc>> col_chunks(num_cols);
     std::vector<std::vector<TzdbRgAggStats>> col_aggs;
+    std::vector<std::vector<TzdbRgSkipIndexData>> col_skips;
     if (has_agg) {
         col_aggs.resize(num_cols);
+    }
+    if (has_skip) {
+        col_skips.resize(num_cols);
     }
     for (uint32_t c = 0u; c < num_cols; ++c) {
         col_chunks[c].resize(total_rgs);
         if (has_agg) {
             col_aggs[c].resize(total_rgs);
+        }
+        if (has_skip) {
+            col_skips[c].resize(total_rgs);
         }
     }
     std::vector<uint64_t> col_comp_bytes(num_cols, 0ULL);
@@ -1459,6 +1476,9 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                 if (has_agg) {
                     col_aggs[c][global_rg] = agg_stats[raw_idx];
                 }
+                if (has_skip) {
+                    col_skips[c][global_rg] = (*skip_idx)[raw_idx];
+                }
             }
         }
         rg_base += sd.num_rgs_in_stripe;
@@ -1478,8 +1498,22 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
         agg_blobs.resize(num_cols);
         agg_blob_codecs.assign(num_cols, static_cast<uint8_t>(TENZZA_CODEC_NONE));
     }
+    std::vector<TzdbColSkipIndexEntry> col_skip_entries;
+    std::vector<std::vector<uint8_t>> skip_bloom_blobs;
+    std::vector<std::vector<uint8_t>> skip_trigram_blobs;
+    if (has_skip) {
+        col_skip_entries.resize(num_cols);
+        for (uint32_t c = 0u; c < num_cols; ++c) {
+            std::memset(&col_skip_entries[c], 0, sizeof(TzdbColSkipIndexEntry));
+        }
+        skip_bloom_blobs.resize(num_cols);
+        skip_trigram_blobs.resize(num_cols);
+    }
 
     if (total_rgs > 0u && num_cols > 0u) {
+        std::atomic<bool> skip_failed(false);
+        std::mutex skip_err_mu;
+        std::string skip_first_err;
         auto compress_col_meta = [&](size_t c) {
             const uint32_t raw_c_len = static_cast<uint32_t>(col_chunks_raw_bytes);
             const uint8_t *raw_c_ptr = reinterpret_cast<const uint8_t *>(col_chunks[c].data());
@@ -1493,6 +1527,18 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                 CompressOuterSubstreamsCpu(raw_a_ptr, raw_a_len, agg_ends, meta_codec_pref,
                                            agg_blobs[c], agg_blob_codecs[c]);
             }
+            if (has_skip && !skip_failed.load(std::memory_order_acquire)) {
+                std::string lerr;
+                const bool is_vc = (col_schemas[c].logical_type == TZDB_TYPE_VARCHAR);
+                if (!SerializeColumnSkipIndexBlobs(col_skips[c], is_vc, meta_codec_pref,
+                                                   col_skip_entries[c], skip_bloom_blobs[c],
+                                                   skip_trigram_blobs[c], lerr)) {
+                    if (!skip_failed.exchange(true, std::memory_order_acq_rel)) {
+                        std::lock_guard<std::mutex> lk(skip_err_mu);
+                        skip_first_err = lerr;
+                    }
+                }
+            }
         };
         if (num_cols >= 8u && total_rgs >= 16u) {
             TzdbDecompPool().ParallelFor(num_cols, compress_col_meta);
@@ -1500,6 +1546,10 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
             for (size_t c = 0u; c < num_cols; ++c) {
                 compress_col_meta(c);
             }
+        }
+        if (skip_failed.load(std::memory_order_acquire)) {
+            err = skip_first_err;
+            return false;
         }
     }
 
@@ -1540,6 +1590,20 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                 ce.agg_outer_codec = agg_blob_codecs[c];
                 cur += agg_blobs[c].size();
             }
+
+            if (has_skip) {
+                TzdbColSkipIndexEntry &se = col_skip_entries[c];
+                if (!skip_bloom_blobs[c].empty()) {
+                    cur = tzdb_align_up_u64(cur, 8u);
+                    se.bloom_blob_offset = cur;
+                    cur += skip_bloom_blobs[c].size();
+                }
+                if (!skip_trigram_blobs[c].empty()) {
+                    cur = tzdb_align_up_u64(cur, 8u);
+                    se.trigram_blob_offset = cur;
+                    cur += skip_trigram_blobs[c].size();
+                }
+            }
         }
     }
 
@@ -1559,6 +1623,19 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                     meta_buf.data() + static_cast<size_t>(ce.agg_file_offset - meta_start_offset),
                     agg_blobs[c].data(), ce.agg_compressed_bytes);
             }
+            if (has_skip) {
+                const TzdbColSkipIndexEntry &se = col_skip_entries[c];
+                if (se.bloom_compressed_bytes > 0u) {
+                    std::memcpy(meta_buf.data() +
+                                    static_cast<size_t>(se.bloom_blob_offset - meta_start_offset),
+                                skip_bloom_blobs[c].data(), se.bloom_compressed_bytes);
+                }
+                if (se.trigram_compressed_bytes > 0u) {
+                    std::memcpy(meta_buf.data() +
+                                    static_cast<size_t>(se.trigram_blob_offset - meta_start_offset),
+                                skip_trigram_blobs[c].data(), se.trigram_compressed_bytes);
+                }
+            }
         }
         if (!PwriteAll(fd, meta_buf.data(), meta_buf.size(), meta_start_offset, err)) {
             return false;
@@ -1573,15 +1650,18 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
     fh.num_cols = num_cols;
     fh.num_stripes = num_stripes;
     fh.num_chunks = static_cast<uint32_t>(chunks.size());
-    fh.flags = TZDB_FOOTER_FLAG_COL_INDEXED | (has_agg ? TZDB_FOOTER_FLAG_RG_AGG_STATS : 0u);
+    fh.flags = TZDB_FOOTER_FLAG_COL_INDEXED | (has_agg ? TZDB_FOOTER_FLAG_RG_AGG_STATS : 0u) |
+               (has_skip ? TZDB_FOOTER_FLAG_SKIP_INDEX : 0u);
     fh.total_rows = total_rows;
 
     const size_t cols_bytes = col_schemas.size() * sizeof(TzdbColSchema);
     const size_t stripes_bytes = stripes.size() * sizeof(TzdbStripeDesc);
     const size_t col_entries_bytes = col_entries.size() * sizeof(TzdbColFooterEntry);
     const size_t rg_counts_bytes = rg_row_counts.size() * sizeof(uint32_t);
+    const size_t skip_entries_bytes =
+        has_skip ? (col_skip_entries.size() * sizeof(TzdbColSkipIndexEntry)) : 0u;
     const size_t raw_size = sizeof(TzdbFooterHeader) + cols_bytes + stripes_bytes +
-                            col_entries_bytes + rg_counts_bytes;
+                            col_entries_bytes + rg_counts_bytes + skip_entries_bytes;
 
     std::vector<uint8_t> raw_footer(raw_size);
     size_t pos = 0u;
@@ -1602,6 +1682,10 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
     if (rg_counts_bytes > 0u) {
         std::memcpy(raw_footer.data() + pos, rg_row_counts.data(), rg_counts_bytes);
         pos += rg_counts_bytes;
+    }
+    if (skip_entries_bytes > 0u) {
+        std::memcpy(raw_footer.data() + pos, col_skip_entries.data(), skip_entries_bytes);
+        pos += skip_entries_bytes;
     }
 
     out_footer_offset = footer_offset;

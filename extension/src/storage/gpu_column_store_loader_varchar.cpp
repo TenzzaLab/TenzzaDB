@@ -35,6 +35,7 @@ struct TzdbVarcharStreamWaveCtx {
     const TzdbTableHandle *tz;
     uint32_t cidx;
     PreReadTzdbWaveCache *pre;
+    const std::vector<bool> *active_rgs_or_null;
 };
 
 static int TzdbVarcharWaveReadCallback(void *ctx, uint32_t rg_begin, uint32_t rg_end,
@@ -47,9 +48,15 @@ static int TzdbVarcharWaveReadCallback(void *ctx, uint32_t rg_begin, uint32_t rg
     std::vector<uint32_t> cbytes;
     std::string err;
     size_t written = 0u;
-    if (!ServeTzdbWaveFromPreReadOrDisk(*wctx->tz, wctx->cidx, wctx->pre, rg_begin, rg_end,
-                                        dst_pinned_4k, dst_cap, offs, codecs, cbytes, written,
-                                        err)) {
+    const bool ok =
+        (wctx->active_rgs_or_null != nullptr)
+            ? wctx->tz->ReadColumnWaveIntoPinnedFiltered(
+                  wctx->cidx, rg_begin, rg_end, wctx->active_rgs_or_null, dst_pinned_4k, dst_cap,
+                  offs, codecs, cbytes, written, err)
+            : ServeTzdbWaveFromPreReadOrDisk(*wctx->tz, wctx->cidx, wctx->pre, rg_begin, rg_end,
+                                             dst_pinned_4k, dst_cap, offs, codecs, cbytes, written,
+                                             err);
+    if (!ok) {
         return -1;
     }
     const uint32_t wn = rg_end - rg_begin;
@@ -62,23 +69,12 @@ static int TzdbVarcharWaveReadCallback(void *ctx, uint32_t rg_begin, uint32_t rg
     return 0;
 }
 
-static bool UploadTzdbVarcharColumnUnlocked(const TzdbTableHandle &tz,
-                                            const TenzzaColKey &key, uint32_t cidx,
-                                            uint64_t total_rows,
-                                            const TenzzaColumnStoreAPI *store) {
-    return UploadTzdbVarcharColumnWithPreReadUnlocked(tz, key, cidx, total_rows, nullptr, store,
-                                                      false);
-}
-
-static const size_t kColdTzdbVarcharPreReadMemBudgetBytes = 192ULL << 20;
-
-} // namespace
-
-bool UploadTzdbVarcharColumnWithPreReadUnlocked(const TzdbTableHandle &tz,
-                                                const TenzzaColKey &key, uint32_t cidx,
-                                                uint64_t total_rows, PreReadTzdbWaveCache *pre,
-                                                const TenzzaColumnStoreAPI *store,
-                                                bool allow_fallback) {
+static bool UploadTzdbVarcharColumnFilteredUnlocked(const TzdbTableHandle &tz,
+                                                    const TenzzaColKey &key, uint32_t cidx,
+                                                    uint64_t total_rows, PreReadTzdbWaveCache *pre,
+                                                    const TenzzaColumnStoreAPI *store,
+                                                    bool allow_fallback,
+                                                    const std::vector<bool> *active_rgs_or_null) {
     if (!store || (!store->upload_tzdb_varchar_stream && !store->upload_tzdb_varchar_col) ||
         cidx >= tz.num_cols()) {
         return false;
@@ -108,15 +104,29 @@ bool UploadTzdbVarcharColumnWithPreReadUnlocked(const TzdbTableHandle &tz,
     }
     std::vector<TzdbVarcharDecodeChunkDesc> descs(num_rgs);
     bool any_null = false;
+    uint32_t loaded_rgs = 0u;
     for (uint32_t rg = 0u; rg < num_rgs; ++rg) {
         tz.FillGpuVarcharChunkDesc(cidx, rg, descs[rg]);
+        if (active_rgs_or_null != nullptr &&
+            (rg >= active_rgs_or_null->size() || !(*active_rgs_or_null)[rg])) {
+            descs[rg].validity_mode = TZDB_VAL_ALL_NULL;
+            descs[rg].inner_codec = TZDB_INNER_VARCHAR_RAW;
+            descs[rg].outer_codec = static_cast<uint8_t>(TENZZA_CODEC_NONE);
+            descs[rg].compressed_bytes = 0u;
+            descs[rg].uncompressed_bytes = 0u;
+            descs[rg].dict_entries = 0u;
+            descs[rg].total_dict_bytes = 0u;
+            any_null = true;
+            continue;
+        }
+        ++loaded_rgs;
         if (descs[rg].validity_mode != TZDB_VAL_ALL_VALID) {
             any_null = true;
         }
     }
     int rc = -1;
     if (store->upload_tzdb_varchar_stream) {
-        TzdbVarcharStreamWaveCtx wctx{&tz, cidx, pre};
+        TzdbVarcharStreamWaveCtx wctx{&tz, cidx, pre, active_rgs_or_null};
         rc = store->upload_tzdb_varchar_stream(key, descs.data(), num_rgs, total_rows,
                                                any_null ? 1 : 0, TzdbVarcharWaveReadCallback,
                                                &wctx);
@@ -126,8 +136,8 @@ bool UploadTzdbVarcharColumnWithPreReadUnlocked(const TzdbTableHandle &tz,
         std::vector<uint8_t> chunk_codecs;
         std::vector<uint32_t> chunk_cbytes;
         std::string err;
-        if (!tz.ReadColumnChunksForGpu(cidx, nullptr, 0u, raw_buf, chunk_offs, chunk_codecs,
-                                       chunk_cbytes, err) ||
+        if (!tz.ReadColumnChunksForGpuFiltered(cidx, active_rgs_or_null, raw_buf, chunk_offs,
+                                               chunk_codecs, chunk_cbytes, err) ||
             chunk_offs.size() != static_cast<size_t>(num_rgs)) {
             return false;
         }
@@ -147,8 +157,29 @@ bool UploadTzdbVarcharColumnWithPreReadUnlocked(const TzdbTableHandle &tz,
     tenzza::SetStorageBackend("tzdb");
     tenzza::SetStorageIoTransport(tenzza::IoTransportKindToName(tz.transport_kind()));
     tenzza::SetStorageColLayout(TENZZA_COL_VARCHAR_NATIVE_COMP);
-    tenzza::AddStorageCompressedSegsLoaded(static_cast<int64_t>(num_rgs));
+    tenzza::AddStorageCompressedSegsLoaded(static_cast<int64_t>(loaded_rgs));
     return true;
+}
+
+static bool UploadTzdbVarcharColumnUnlocked(const TzdbTableHandle &tz,
+                                            const TenzzaColKey &key, uint32_t cidx,
+                                            uint64_t total_rows,
+                                            const TenzzaColumnStoreAPI *store) {
+    return UploadTzdbVarcharColumnFilteredUnlocked(tz, key, cidx, total_rows, nullptr, store, false,
+                                                   nullptr);
+}
+
+static const size_t kColdTzdbVarcharPreReadMemBudgetBytes = 192ULL << 20;
+
+} // namespace
+
+bool UploadTzdbVarcharColumnWithPreReadUnlocked(const TzdbTableHandle &tz,
+                                                const TenzzaColKey &key, uint32_t cidx,
+                                                uint64_t total_rows, PreReadTzdbWaveCache *pre,
+                                                const TenzzaColumnStoreAPI *store,
+                                                bool allow_fallback) {
+    return UploadTzdbVarcharColumnFilteredUnlocked(tz, key, cidx, total_rows, pre, store,
+                                                   allow_fallback, nullptr);
 }
 
 bool EnsureGpuTzdbVarcharNativeCompColumn(const TzdbTableHandle &tz, uint64_t table_hash,
@@ -238,6 +269,34 @@ bool EnsureGpuTzdbVarcharNativeCompColumn(const TzdbTableHandle &tz, uint64_t ta
         return true;
     }
     return UploadTzdbVarcharColumnUnlocked(tz, key, cidx, total_rows, store);
+}
+
+bool EnsureGpuTzdbVarcharNativeCompColumnFiltered(const TzdbTableHandle &tz,
+                                                  const TenzzaColKey &filtered_key, uint32_t cidx,
+                                                  const std::vector<bool> *active_rgs_or_null,
+                                                  const TenzzaColumnStoreAPI *store) {
+    if (active_rgs_or_null == nullptr) {
+        return EnsureGpuTzdbVarcharNativeCompColumn(tz, filtered_key.table_hash, cidx, store);
+    }
+    if (!store) {
+        store = NativeEngineBackend::FastGpuColumnStoreAPI();
+        if (!store) return false;
+    }
+    const uint64_t total_rows = tz.total_rows();
+    if (!TenzzaGpuStoreEnabled() || total_rows == 0ULL || total_rows > (1ULL << 30) ||
+        cidx >= tz.num_cols() || filtered_key.row_count != total_rows) {
+        return false;
+    }
+    const int32_t cur = store->has_col(filtered_key);
+    if (cur == TENZZA_COL_VARCHAR_NATIVE_COMP) {
+        tenzza::SetStorageBackend("tzdb");
+        tenzza::SetStorageIoTransport(tenzza::IoTransportKindToName(tz.transport_kind()));
+        tenzza::SetStorageColLayout(cur);
+        return true;
+    }
+    tenzza::ScopedGpuUploadStripes stripe_lock(filtered_key.table_hash, cidx);
+    return UploadTzdbVarcharColumnFilteredUnlocked(tz, filtered_key, cidx, total_rows, nullptr,
+                                                   store, false, active_rgs_or_null);
 }
 
 bool EnsureGpuVarcharColumnUnlocked(ClientContext &ctx, DuckTableEntry &dt, uint64_t th,
@@ -1515,6 +1574,11 @@ bool PrefetchTzdbVarcharColumnAndWaitGpu(const TzdbTableHandle &, uint64_t, uint
 }
 bool EnsureGpuTzdbVarcharNativeCompColumn(const TzdbTableHandle &, uint64_t, uint32_t,
                                           const TenzzaColumnStoreAPI *) {
+    return false;
+}
+bool EnsureGpuTzdbVarcharNativeCompColumnFiltered(const TzdbTableHandle &, const TenzzaColKey &,
+                                                  uint32_t, const std::vector<bool> *,
+                                                  const TenzzaColumnStoreAPI *) {
     return false;
 }
 bool EnsureGpuVarcharColumn(ClientContext &, DuckTableEntry &, StorageIndex, unsigned,
