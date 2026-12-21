@@ -17,6 +17,7 @@
 #include "executor/morsel_executor.hpp"
 #include "executor/case_enum_key.hpp"
 #include "executor/chunked_varchar_ops.hpp"
+#include "executor/ops_agg_dict_lift.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/ops_join_sip.hpp"
@@ -896,13 +897,6 @@ bool BuildBitmaskDistinctHints(ExecRuntimeState &state, const ExecNode &agg_node
     return saw_distinct && !hints_out.empty();
 }
 
-struct LiftedDictKeyRestore {
-    bool active;
-    DeviceColumn dict_values;
-    uint32_t dict_card;
-    LiftedDictKeyRestore() : active(false), dict_card(0u) {}
-};
-
 bool IsPipelineBreakerAggChild(const ExecNode *cur) {
     for (int hops = 0; cur != nullptr && hops < 32 &&
                        (cur->kind == ExecNodeKind::PROJECTION || cur->kind == ExecNodeKind::FILTER);
@@ -915,125 +909,9 @@ bool IsPipelineBreakerAggChild(const ExecNode *cur) {
            cur->kind != ExecNodeKind::EXPRESSION_GET && cur->kind != ExecNodeKind::EMPTY_RESULT;
 }
 
-DeviceColumn WrapDictCodesAsU32Local(const DeviceColumn &td, bool include_valid) {
-    DeviceColumn c;
-    c.logical_type = LogicalType::UINTEGER;
-    c.dtype = TENZZA_DTYPE_U32;
-    c.row_count = td.row_count;
-    c.device_id = td.device_id;
-    c.storage_kind = TENZZA_STORAGE_FLAT;
-    c.data = td.dict_codes.Share();
-    if (include_valid && !td.valid_bits.Empty()) {
-        c.valid_bits = td.valid_bits.Share();
-        c.has_nulls = true;
-    }
-    return c;
-}
-
 } // namespace
 
 namespace ops_detail {
-
-DeviceColumn BuildMappedDictCodesOnGpu(ExecRuntimeState &state, const DeviceColumn &u32_codes,
-                                       uint32_t limit_u32, int32_t fallback_val, bool out_i32) {
-    TenzzaExprProgramDesc prog;
-    std::memset(&prog, 0, sizeof(prog));
-    auto set_op = [&](uint32_t idx, uint8_t op, uint8_t d, uint8_t s0, uint8_t s1, uint8_t s2,
-                      uint8_t rt) {
-        prog.instructions[idx].opcode = op;
-        prog.instructions[idx].dst_reg = d;
-        prog.instructions[idx].src0_reg = s0;
-        prog.instructions[idx].src1_reg = s1;
-        prog.instructions[idx].src2_reg = s2;
-        prog.instructions[idx].result_type = rt;
-    };
-    prog.num_inputs = 1u;
-    set_op(0u, TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_U32);
-    set_op(1u, TENZZA_EOP_CONSTANT, 1u, 0u, 0u, 0u, TENZZA_DTYPE_U32);
-    prog.instructions[1].imm_u64 = static_cast<uint64_t>(limit_u32);
-    set_op(2u, TENZZA_EOP_LESS_THAN, 2u, 0u, 1u, 0u, TENZZA_DTYPE_BOOL);
-    if (out_i32) {
-        set_op(3u, TENZZA_EOP_CAST, 3u, 0u, 0u, 0u, TENZZA_DTYPE_I32);
-        set_op(4u, TENZZA_EOP_CONSTANT, 4u, 0u, 0u, 0u, TENZZA_DTYPE_I32);
-        prog.instructions[4].imm_i64 = static_cast<int64_t>(fallback_val);
-        set_op(5u, TENZZA_EOP_CASE_WHEN, 5u, 2u, 3u, 4u, TENZZA_DTYPE_I32);
-        prog.num_instructions = 6u;
-        prog.output_reg = 5u;
-        prog.output_dtype = TENZZA_DTYPE_I32;
-        prog.max_live_regs = 6u;
-    } else {
-        set_op(3u, TENZZA_EOP_CONSTANT, 3u, 0u, 0u, 0u, TENZZA_DTYPE_U32);
-        prog.instructions[3].imm_u64 = static_cast<uint64_t>(static_cast<uint32_t>(fallback_val));
-        set_op(4u, TENZZA_EOP_CASE_WHEN, 4u, 2u, 0u, 3u, TENZZA_DTYPE_U32);
-        prog.num_instructions = 5u;
-        prog.output_reg = 4u;
-        prog.output_dtype = TENZZA_DTYPE_U32;
-        prog.max_live_regs = 5u;
-    }
-    std::vector<const DeviceColumn *> ins(1u, &u32_codes);
-    return RunCompiledProgramOnGpu(state, prog, ins,
-                                   out_i32 ? LogicalType::INTEGER : LogicalType::UINTEGER);
-}
-
-bool LiftCanonicalTransientDictToU32Key(ExecRuntimeState &state, DeviceColumn td,
-                                        DeviceColumn &u32_key_out, DeviceColumn &dict_values_out,
-                                        uint32_t &dict_card_out, bool &has_restore_out) {
-    has_restore_out = false;
-    dict_card_out = 0u;
-    if (!td.IsTransientDict() || td.row_count == 0ULL) return false;
-    if (!td.dict_is_canonical || !td.dict_valid_bits.Empty() || td.dict_codes.Empty() ||
-        (td.valid_bits.Empty() && td.borrowed_valid_bits != nullptr)) {
-        td.dict_is_canonical = false;
-        td = CanonicalizeTransientDictOnGpu(td, state.device_id);
-    }
-    if (!td.IsTransientDict() || td.dict_codes.Empty() || td.dict_cardinality == 0u ||
-        td.dict_cardinality > 65536u) return false;
-    DeviceColumn u32_key = WrapDictCodesAsU32Local(td, false);
-    if (td.has_nulls) {
-        DeviceColumn tmp_u32 = WrapDictCodesAsU32Local(td, true);
-        TenzzaExprProgramDesc prog;
-        std::memset(&prog, 0, sizeof(prog));
-        prog.num_instructions = 3u;
-        prog.output_reg = 2u;
-        prog.output_dtype = TENZZA_DTYPE_BOOL;
-        prog.num_inputs = 1u;
-        prog.max_live_regs = 3u;
-        prog.instructions[0].opcode = TENZZA_EOP_COLUMN;
-        prog.instructions[0].result_type = TENZZA_DTYPE_U32;
-        prog.instructions[1].opcode = TENZZA_EOP_CONSTANT;
-        prog.instructions[1].dst_reg = 1u;
-        prog.instructions[1].result_type = TENZZA_DTYPE_U32;
-        prog.instructions[1].imm_u64 = static_cast<uint64_t>(td.dict_cardinality);
-        prog.instructions[2].opcode = TENZZA_EOP_LESS_THAN;
-        prog.instructions[2].dst_reg = 2u;
-        prog.instructions[2].src1_reg = 1u;
-        prog.instructions[2].result_type = TENZZA_DTYPE_BOOL;
-        std::vector<const DeviceColumn *> ins(1u, &tmp_u32);
-        DeviceColumn is_valid = RunCompiledProgramOnGpu(state, prog, ins, LogicalType::BOOLEAN);
-        u32_key.valid_bits = PackBoolColumnToBitmaskOnGpu(is_valid, state.device_id);
-        u32_key.has_nulls = true;
-    }
-    DeviceColumn dict_vals;
-    dict_vals.logical_type = td.logical_type;
-    dict_vals.dtype = TENZZA_DTYPE_VARCHAR;
-    dict_vals.row_count = td.dict_cardinality;
-    dict_vals.byte_count = td.byte_count;
-    dict_vals.device_id = state.device_id;
-    dict_vals.storage_kind = TENZZA_STORAGE_FLAT;
-    dict_vals.data = td.data.Share();
-    dict_vals.offsets = td.offsets.Share();
-    dict_vals.lengths = td.lengths.Share();
-    u32_key_out = std::move(u32_key);
-    dict_values_out = std::move(dict_vals);
-    dict_card_out = td.dict_cardinality;
-    has_restore_out = true;
-    return true;
-}
-
-bool TryLiftDictGroupKeyOnGpu(ExecRuntimeState &state, const ExecNode &agg_node,
-                              const DeviceTable &input, const Expression &ke,
-                              DeviceColumn &key_col_out, DeviceColumn &dict_values_out,
-                              uint32_t &dict_card_out, bool &has_restore_out);
 
 // Defined in ops_common.cpp (M5 Routing Hooks B & E).
 bool TryRunL2RadixBitmaskAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_table,
@@ -1174,6 +1052,8 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
     std::vector<uint8_t> has_pre_eval_key;
     std::vector<int32_t> narrowed_input_slot_for_key;
     std::vector<std::string> narrowed_strftime_fmt_for_key;
+    std::vector<int32_t> dict_lifted_input_slot_for_key;
+    std::vector<LiftedDictKeyRestore> dict_lifted_restore_for_key;
     LocalDictPreAggPlan ld_plan;
     const bool block_a3_for_a8 =
         (state.forced_variant != "agg.a3_compressed_preagg" && override_opts != nullptr &&
@@ -1212,60 +1092,75 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
             }
             return preagg_out;
         }
-        // Ineligible at runtime (e.g. FSST segments or cardinality ratio above cap):
-        // route large non-shrinking/overflowing VARCHAR transforms through bounded chunked agg
-        // on the already-computed `base_input` with zero duplicate scan work and zero evictions.
-        const bool ld_chunk_elig =
-            IsAggregateEligibleForChunkedVarchar(node, ld_plan.below_projs, false);
-        bool ld_any_vref = false;
-        for (size_t c = 0u; c < base_input.columns.size(); ++c) {
-            if (base_input.columns[c].dtype == TENZZA_DTYPE_VARCHAR &&
-                base_input.columns[c].IsStoreRef()) {
-                ld_any_vref = true;
-                break;
-            }
-        }
-        const uint64_t ld_eff_rows =
-            (base_input.has_filter_bitmask && base_input.has_filter_surviving_count &&
-             base_input.filter_surviving_count <= base_input.row_count)
-                ? base_input.filter_surviving_count
-                : base_input.row_count;
-        if (ld_chunk_elig && ld_any_vref && ld_eff_rows > 8388608ULL &&
-            IsAggregateEligibleForChunkedVarchar(node, ld_plan.below_projs, true)) {
-            if (has_limit_opt) {
-                throw FlatVarcharOverflowException(
-                    "NATIVE_PLAN_UNAVAILABLE: chunked_varchar_agg: defer TopN-over-Agg fusion");
-            }
-            DeviceTable chunked_out;
-            if (TryExecuteChunkedVarcharAggregateOnBase(state, node, ld_plan.below_projs,
-                                                        base_input, chunked_out)) {
-                if (captured_work_out != nullptr) {
-                    captured_work_out->valid = false;
+        PreparedDictLiftedAgg ld_dict_prep;
+        if (TryPrepareDictLiftedAggInputOnBase(state, node, override_opts, ld_plan.below_projs,
+                                               base_input, input, ld_dict_prep)) {
+            if (ld_dict_prep.empty_result) {
+                if (!node.groups.empty()) {
+                    RecordEmptyGroupedAggVariant(state, override_opts);
                 }
-                return chunked_out;
+                return MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
+                                                state.device_id);
             }
-        }
-        try {
-            DeviceTable stage = ld_chunk_elig ? ShareTable(base_input) : std::move(base_input);
-            for (size_t p = ld_plan.below_projs.size(); p > 0u; --p) {
-                stage = ExecuteProjectionNodeWithInput(state, *ld_plan.below_projs[p - 1u],
-                                                       std::move(stage));
+            EnsureHostTableUploadedToGpu(state, input);
+            dict_lifted_input_slot_for_key = std::move(ld_dict_prep.lifted_input_slot_for_key);
+            dict_lifted_restore_for_key = std::move(ld_dict_prep.lifted_restore_for_key);
+        } else {
+            // Ineligible at runtime (e.g. FSST segments or cardinality ratio above cap):
+            // route large non-shrinking/overflowing VARCHAR transforms through bounded chunked agg
+            // on the already-computed `base_input` with zero duplicate scan work and zero evictions.
+            const bool ld_chunk_elig =
+                IsAggregateEligibleForChunkedVarchar(node, ld_plan.below_projs, false);
+            bool ld_any_vref = false;
+            for (size_t c = 0u; c < base_input.columns.size(); ++c) {
+                if (base_input.columns[c].dtype == TENZZA_DTYPE_VARCHAR &&
+                    base_input.columns[c].IsStoreRef()) {
+                    ld_any_vref = true;
+                    break;
+                }
             }
-            EnsureHostTableUploadedToGpu(state, stage);
-            input = std::move(stage);
-        } catch (const FlatVarcharOverflowException &) {
-            if (!ld_chunk_elig || has_limit_opt) {
+            const uint64_t ld_eff_rows =
+                (base_input.has_filter_bitmask && base_input.has_filter_surviving_count &&
+                 base_input.filter_surviving_count <= base_input.row_count)
+                    ? base_input.filter_surviving_count
+                    : base_input.row_count;
+            if (ld_chunk_elig && ld_any_vref && ld_eff_rows > 8388608ULL &&
+                IsAggregateEligibleForChunkedVarchar(node, ld_plan.below_projs, true)) {
+                if (has_limit_opt) {
+                    throw FlatVarcharOverflowException(
+                        "NATIVE_PLAN_UNAVAILABLE: chunked_varchar_agg: defer TopN-over-Agg fusion");
+                }
+                DeviceTable chunked_out;
+                if (TryExecuteChunkedVarcharAggregateOnBase(state, node, ld_plan.below_projs,
+                                                            base_input, chunked_out)) {
+                    if (captured_work_out != nullptr) {
+                        captured_work_out->valid = false;
+                    }
+                    return chunked_out;
+                }
+            }
+            try {
+                DeviceTable stage = ld_chunk_elig ? ShareTable(base_input) : std::move(base_input);
+                for (size_t p = ld_plan.below_projs.size(); p > 0u; --p) {
+                    stage = ExecuteProjectionNodeWithInput(state, *ld_plan.below_projs[p - 1u],
+                                                           std::move(stage));
+                }
+                EnsureHostTableUploadedToGpu(state, stage);
+                input = std::move(stage);
+            } catch (const FlatVarcharOverflowException &) {
+                if (!ld_chunk_elig || has_limit_opt) {
+                    throw;
+                }
+                DeviceTable chunked_out;
+                if (TryExecuteChunkedVarcharAggregateOnBase(state, node, ld_plan.below_projs,
+                                                            base_input, chunked_out)) {
+                    if (captured_work_out != nullptr) {
+                        captured_work_out->valid = false;
+                    }
+                    return chunked_out;
+                }
                 throw;
             }
-            DeviceTable chunked_out;
-            if (TryExecuteChunkedVarcharAggregateOnBase(state, node, ld_plan.below_projs,
-                                                        base_input, chunked_out)) {
-                if (captured_work_out != nullptr) {
-                    captured_work_out->valid = false;
-                }
-                return chunked_out;
-            }
-            throw;
         }
     } else {
         bool prepared_special = false;
@@ -1306,72 +1201,97 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                 peeled_projs.push_back(base_child);
                 base_child = base_child->children[0].get();
             }
-            const bool chunk_elig_any =
-                (base_child != nullptr) &&
-                IsAggregateEligibleForChunkedVarchar(node, peeled_projs, false);
-            if (chunk_elig_any) {
-                DeviceTable base_tbl = ExecuteExecNode(state, *base_child);
-                EnsureHostTableUploadedToGpu(state, base_tbl);
-                bool any_vref = false;
-                for (size_t c = 0u; c < base_tbl.columns.size(); ++c) {
-                    if (base_tbl.columns[c].dtype == TENZZA_DTYPE_VARCHAR &&
-                        base_tbl.columns[c].IsStoreRef()) {
-                        any_vref = true;
-                        break;
+            PreparedDictLiftedAgg dict_prep;
+            if (TryPrepareDictLiftedAggInput(state, node, override_opts, peeled_projs, base_child,
+                                             input, dict_prep)) {
+                if (dict_prep.empty_result) {
+                    if (!node.groups.empty()) {
+                        RecordEmptyGroupedAggVariant(state, override_opts);
                     }
+                    return MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
+                                                    state.device_id);
                 }
-                const uint64_t eff_rows =
-                    (base_tbl.has_filter_bitmask && base_tbl.has_filter_surviving_count &&
-                     base_tbl.filter_surviving_count <= base_tbl.row_count)
-                        ? base_tbl.filter_surviving_count
-                        : base_tbl.row_count;
-                const bool chunk_proactive =
-                    any_vref && eff_rows > 8388608ULL &&
-                    IsAggregateEligibleForChunkedVarchar(node, peeled_projs, true);
-                if (chunk_proactive) {
-                    if (has_limit_opt) {
-                        // Let TopN-over-Aggregate cleanly fall back to full chunked agg + SortV2.
-                        throw FlatVarcharOverflowException(
-                            "NATIVE_PLAN_UNAVAILABLE: chunked_varchar_agg: defer TopN-over-Agg fusion");
-                    }
-                    DeviceTable chunked_out;
-                    if (TryExecuteChunkedVarcharAggregateOnBase(state, node, peeled_projs,
-                                                                base_tbl, chunked_out)) {
-                        if (captured_work_out != nullptr) {
-                            captured_work_out->valid = false;
+                EnsureHostTableUploadedToGpu(state, input);
+                dict_lifted_input_slot_for_key = std::move(dict_prep.lifted_input_slot_for_key);
+                dict_lifted_restore_for_key = std::move(dict_prep.lifted_restore_for_key);
+            } else {
+                const bool chunk_elig_any =
+                    (base_child != nullptr) &&
+                    IsAggregateEligibleForChunkedVarchar(node, peeled_projs, false);
+                if (chunk_elig_any) {
+                    DeviceTable base_tbl = dict_prep.has_base_table
+                                               ? std::move(dict_prep.base_table)
+                                               : ExecuteExecNode(state, *base_child);
+                    EnsureHostTableUploadedToGpu(state, base_tbl);
+                    bool any_vref = false;
+                    for (size_t c = 0u; c < base_tbl.columns.size(); ++c) {
+                        if (base_tbl.columns[c].dtype == TENZZA_DTYPE_VARCHAR &&
+                            base_tbl.columns[c].IsStoreRef()) {
+                            any_vref = true;
+                            break;
                         }
-                        return chunked_out;
                     }
-                }
-                try {
-                    DeviceTable stage = ShareTable(base_tbl);
+                    const uint64_t eff_rows =
+                        (base_tbl.has_filter_bitmask && base_tbl.has_filter_surviving_count &&
+                         base_tbl.filter_surviving_count <= base_tbl.row_count)
+                            ? base_tbl.filter_surviving_count
+                            : base_tbl.row_count;
+                    const bool chunk_proactive =
+                        any_vref && eff_rows > 8388608ULL &&
+                        IsAggregateEligibleForChunkedVarchar(node, peeled_projs, true);
+                    if (chunk_proactive) {
+                        if (has_limit_opt) {
+                            // Let TopN-over-Aggregate cleanly fall back to full chunked agg + SortV2.
+                            throw FlatVarcharOverflowException(
+                                "NATIVE_PLAN_UNAVAILABLE: chunked_varchar_agg: defer TopN-over-Agg fusion");
+                        }
+                        DeviceTable chunked_out;
+                        if (TryExecuteChunkedVarcharAggregateOnBase(state, node, peeled_projs,
+                                                                    base_tbl, chunked_out)) {
+                            if (captured_work_out != nullptr) {
+                                captured_work_out->valid = false;
+                            }
+                            return chunked_out;
+                        }
+                    }
+                    try {
+                        DeviceTable stage = ShareTable(base_tbl);
+                        for (size_t p = peeled_projs.size(); p > 0u; --p) {
+                            stage = ExecuteProjectionNodeWithInput(state, *peeled_projs[p - 1u],
+                                                                   std::move(stage));
+                        }
+                        EnsureHostTableUploadedToGpu(state, stage);
+                        if (override_opts == nullptr) {
+                            return ExecuteAggregateNodeImpl(state, node, nullptr, captured_work_out,
+                                                            &stage);
+                        }
+                        input = std::move(stage);
+                    } catch (const FlatVarcharOverflowException &) {
+                        if (has_limit_opt) {
+                            throw;
+                        }
+                        DeviceTable chunked_out;
+                        if (TryExecuteChunkedVarcharAggregateOnBase(state, node, peeled_projs,
+                                                                    base_tbl, chunked_out)) {
+                            if (captured_work_out != nullptr) {
+                                captured_work_out->valid = false;
+                            }
+                            return chunked_out;
+                        }
+                        throw;
+                    }
+                } else if (dict_prep.has_base_table) {
+                    DeviceTable stage = std::move(dict_prep.base_table);
                     for (size_t p = peeled_projs.size(); p > 0u; --p) {
                         stage = ExecuteProjectionNodeWithInput(state, *peeled_projs[p - 1u],
                                                                std::move(stage));
                     }
                     EnsureHostTableUploadedToGpu(state, stage);
-                    if (override_opts == nullptr) {
-                        return ExecuteAggregateNodeImpl(state, node, nullptr, captured_work_out,
-                                                        &stage);
-                    }
                     input = std::move(stage);
-                } catch (const FlatVarcharOverflowException &) {
-                    if (has_limit_opt) {
-                        throw;
-                    }
-                    DeviceTable chunked_out;
-                    if (TryExecuteChunkedVarcharAggregateOnBase(state, node, peeled_projs,
-                                                                base_tbl, chunked_out)) {
-                        if (captured_work_out != nullptr) {
-                            captured_work_out->valid = false;
-                        }
-                        return chunked_out;
-                    }
-                    throw;
+                } else {
+                    input = ExecuteExecNode(state, *node.children[0]);
+                    EnsureHostTableUploadedToGpu(state, input);
                 }
-            } else {
-                input = ExecuteExecNode(state, *node.children[0]);
-                EnsureHostTableUploadedToGpu(state, input);
             }
         }
     }
@@ -1392,6 +1312,10 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
         bool need_compact = false;
         bool has_computed_varchar = false;
         for (size_t k = 0; !need_compact && k < num_keys; ++k) {
+            if (k < dict_lifted_input_slot_for_key.size() &&
+                dict_lifted_input_slot_for_key[k] >= 0) {
+                continue;
+            }
             if (node.groups[k]) {
                 if (ExprContainsErrorFunction(*node.groups[k])) {
                     need_compact = true;
@@ -1569,6 +1493,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
     bool any_narrowed_group_key = false;
     std::vector<LiftedDictKeyRestore> lifted_dict_restore(num_keys);
     bool any_dict_lifted_key = false;
+    bool defer_dict_topk = false;
 
     for (int vt_attempt = 0; vt_attempt < 2; ++vt_attempt) {
         const bool allow_inline_vlen = (vt_attempt == 0) && (state.forced_variant.compare(0, 4, "str.") != 0);
@@ -1620,6 +1545,22 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                     if (k < has_pre_eval_key.size() && has_pre_eval_key[k] != 0u) {
                         key_col = ShareColumn(pre_eval_keys[k]);
                         hit_cse = true;
+                    } else if (k < dict_lifted_input_slot_for_key.size() &&
+                               dict_lifted_input_slot_for_key[k] >= 0 &&
+                               static_cast<size_t>(dict_lifted_input_slot_for_key[k]) <
+                                   input.columns.size()) {
+                        key_col = ShareColumn(
+                            input.columns[static_cast<size_t>(dict_lifted_input_slot_for_key[k])]);
+                        hit_cse = true;
+                        if (k < dict_lifted_restore_for_key.size() &&
+                            dict_lifted_restore_for_key[k].active) {
+                            lifted_dict_restore[k].active = true;
+                            lifted_dict_restore[k].dict_card =
+                                dict_lifted_restore_for_key[k].dict_card;
+                            lifted_dict_restore[k].dict_values =
+                                ShareColumn(dict_lifted_restore_for_key[k].dict_values);
+                            any_dict_lifted_key = true;
+                        }
                     } else if (k < narrowed_input_slot_for_key.size() &&
                                narrowed_input_slot_for_key[k] >= 0 &&
                                static_cast<size_t>(narrowed_input_slot_for_key[k]) <
@@ -1664,7 +1605,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                         input.row_count >= 4096ULL && k < node.output_types.size() &&
                         node.output_types[k] == ke.return_type &&
                         !((eff_opts.sec_tiebreak_flags & 0x01u) != 0u &&
-                          eff_opts.sec_tiebreak_key_idx == k);
+                          eff_opts.sec_tiebreak_key_idx == k && num_keys > 1u);
                     if (!hit_cse) {
                         SmallDomainExtractSpec ext_spec;
                         if (state.forced_variant.empty() &&
@@ -1680,7 +1621,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                             }
                             any_narrowed_group_key = true;
                         } else if (allow_dict_lift_k &&
-                                   TryLiftDictGroupKeyOnGpu(
+                                   TryLiftDictGroupKeyFastOnGpu(
                                        state, node, input, ke, key_col,
                                        lifted_dict_restore[k].dict_values,
                                        lifted_dict_restore[k].dict_card,
@@ -2097,6 +2038,21 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
         bool vt_unsupported = false;
         bool *vt_unsup_ptr = (allow_inline_vlen && any_val_transform) ? &vt_unsupported : nullptr;
 
+        defer_dict_topk =
+            eff_opts.has_limit && (eff_opts.sec_tiebreak_flags & 0x01u) != 0u &&
+            static_cast<size_t>(eff_opts.sec_tiebreak_key_idx) < lifted_dict_restore.size() &&
+            lifted_dict_restore[eff_opts.sec_tiebreak_key_idx].active;
+        GroupedAggExecOptions agg_run_opts = eff_opts;
+        if (defer_dict_topk) {
+            agg_run_opts.has_limit = false;
+            agg_run_opts.limit_k = 0ULL;
+            agg_run_opts.offset_m = 0ULL;
+            agg_run_opts.order_by_agg_idx = std::numeric_limits<uint32_t>::max();
+            agg_run_opts.order_desc = false;
+            agg_run_opts.sec_tiebreak_flags = 0u;
+            agg_run_opts.sec_tiebreak_key_idx = 0u;
+        }
+
         if (num_keys == 0u && agg_specs.size() > TENZZA_AGG_MAX_AGGS) {
             out_agg_cols.reserve(agg_specs.size());
             for (size_t off = 0u; off < agg_specs.size(); off += TENZZA_AGG_MAX_AGGS) {
@@ -2255,14 +2211,14 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
             // when generic column/RG min-max stats prove span < 64 or < 256.
             bool bitmask_ran = false;
             const bool forced_bitmask = (state.forced_variant == "agg.l2_radix_bitmask_distinct");
-            if (!state.disable_specializations && !eff_opts.has_limit &&
+            if (!state.disable_specializations && !agg_run_opts.has_limit &&
                 (!key_specs.empty() || forced_bitmask) &&
                 (state.forced_variant.empty() || forced_bitmask)) {
                 std::vector<TenzzaBitmaskDistinctHint> bm_hints;
                 if (BuildBitmaskDistinctHints(state, node, work_table, agg_specs, bm_hints)) {
                     bitmask_ran = TryRunL2RadixBitmaskAggWithRetry(
                         state, work_table, key_specs, agg_specs, out_agg_types, out_agg_dtypes,
-                        out_agg_vcaps, bm_hints, eff_opts, d_rep_row_ids, out_key_cols,
+                        out_agg_vcaps, bm_hints, agg_run_opts, d_rep_row_ids, out_key_cols,
                         out_agg_cols, res_desc);
                 }
                 if (!bitmask_ran && forced_bitmask) {
@@ -2339,7 +2295,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
             if (!bitmask_ran && !short_str_key_ran) {
                 RunGroupedAggWithRetry(state, work_table, key_specs, agg_specs, out_agg_types,
                                        out_agg_dtypes, out_agg_vcaps, eff_agg_variant_hint, true,
-                                       &eff_opts, d_rep_row_ids, out_key_cols, out_agg_cols,
+                                       &agg_run_opts, d_rep_row_ids, out_key_cols, out_agg_cols,
                                        res_desc, nullptr, nullptr, nullptr, vt_unsup_ptr);
             }
         }
@@ -2359,19 +2315,8 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
     for (size_t k = 0; k < out_key_cols.size(); ++k) {
         DeviceColumn kcol = std::move(out_key_cols[k]);
         if (k < lifted_dict_restore.size() && lifted_dict_restore[k].active) {
-            if (res_desc.out_num_groups == 0ULL) {
-                kcol = AllocateDeviceColumn(lifted_dict_restore[k].dict_values.logical_type,
-                                            TENZZA_DTYPE_VARCHAR, 0ULL, 0ULL, true,
-                                            state.device_id);
-            } else if (!kcol.has_nulls) {
-                kcol = GatherColumn(lifted_dict_restore[k].dict_values, kcol.data.As<int32_t>(),
-                                    res_desc.out_num_groups, false, state.device_id);
-            } else {
-                DeviceColumn idx_i32 = BuildMappedDictCodesOnGpu(
-                    state, kcol, lifted_dict_restore[k].dict_card, -1, true);
-                kcol = GatherColumn(lifted_dict_restore[k].dict_values, idx_i32.data.As<int32_t>(),
-                                    res_desc.out_num_groups, true, state.device_id);
-            }
+            kcol = RestoreLiftedDictKeyColumnOnGpu(state, std::move(kcol), lifted_dict_restore[k],
+                                                   res_desc.out_num_groups);
         } else if (k < narrowed_key_restore.size() && narrowed_key_restore[k] != 0u &&
                    k < node.output_types.size()) {
             if (k < narrowed_key_strftime_fmt.size() && !narrowed_key_strftime_fmt[k].empty()) {
@@ -2404,6 +2349,9 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
             }
             out.columns.push_back(std::move(col));
         }
+    }
+    if (defer_dict_topk) {
+        out = ApplyDeferredDictTopKOnGpu(state, std::move(out), node, eff_opts, num_keys, num_aggs);
     }
     if (captured_work_out != nullptr) {
         if (any_val_transform || any_narrowed_group_key || any_dict_lifted_key) {
