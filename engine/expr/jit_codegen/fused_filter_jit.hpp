@@ -20,6 +20,7 @@ struct ExprEmitFlags {
     bool limits = false;
     bool magnitude = false;
     bool float_bits = false;
+    bool wide = false;
 };
 
 bool EmitExprCode(const FusedExprIR &expr, const std::string &prefix, const std::string &indent,
