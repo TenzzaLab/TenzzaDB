@@ -662,10 +662,17 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
             body += "    for (uint32_t i = tid; i < " + to_string(total_slots) + "u; i += 256u) s_ent[i] = ~0ULL;\n";
         }
         body += "    for (uint32_t i = tid; i < " + to_string(pool_words) + "u; i += 256u) s_pool[i] = 0ULL;\n";
+        bool any_min_smem_init = false;
         for (uint32_t a = 0u; a < ir.num_aggs; ++a)
             if (ir.aggs[a].agg_op == TENZZA_AGG_OP_MIN && ir.aggs[a].input_dtype != TENZZA_DTYPE_I128)
-                body += "    for (uint32_t i = tid; i < " + to_string(total_slots) + "u; i += 256u) s_pool[" +
-                        to_string(uint32_t(ir.aggs[a].smem_word_off) * total_slots) + "u + i] = ~0ULL;\n";
+                any_min_smem_init = true;
+        if (any_min_smem_init) {
+            body += "    __syncthreads();\n";
+            for (uint32_t a = 0u; a < ir.num_aggs; ++a)
+                if (ir.aggs[a].agg_op == TENZZA_AGG_OP_MIN && ir.aggs[a].input_dtype != TENZZA_DTYPE_I128)
+                    body += "    for (uint32_t i = tid; i < " + to_string(total_slots) + "u; i += 256u) s_pool[" +
+                            to_string(uint32_t(ir.aggs[a].smem_word_off) * total_slots) + "u + i] = ~0ULL;\n";
+        }
     }
     body += "    __syncthreads();\n";
     EmitFlatPointerHoists(ir, body);
