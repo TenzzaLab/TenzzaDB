@@ -8,6 +8,7 @@
 #include "abi/primitives_loader.hpp"
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/explain_analyze.hpp"
+#include "executor/ops_agg_dict_lift.hpp"
 #include "executor/ops_agg_ext.hpp"
 #include "executor/ops_internal.hpp"
 
@@ -745,6 +746,11 @@ bool TryExecuteMorselAggregatePipeline(ExecRuntimeState &state,
     uint64_t morsel_rows = 0ULL;
     uint32_t num_streams = 2u;
     if (!ResolveMorselPlan(state, papi, *leaf_scan, morsel_rows, num_streams)) {
+        return false;
+    }
+    if (ReadExplicitMorselRowsOverride(state.exec_ctx.client) == 0ULL &&
+        ShouldYieldMorselAggToDictLift(state, agg_node, ops_bottom_up, *leaf_scan,
+                                       override_opts)) {
         return false;
     }
 
