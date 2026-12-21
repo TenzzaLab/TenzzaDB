@@ -10,6 +10,7 @@
 #include "duckdb/common/unique_ptr.hpp"
 
 #include <cstdint>
+#include <string>
 
 namespace duckdb {
 
@@ -29,6 +30,9 @@ struct GpuPostOptStats {
     uint32_t sip_pushdowns_marked;
     uint32_t dag_cte_shared_nodes;
     uint32_t cse_subexprs_deduped;
+    uint32_t pipeline_stages_sliced;
+    uint32_t fusion_boundaries_classified;
+    uint32_t dict_demand_nodes_annotated;
 
     GpuPostOptStats()
         : compress_shells_stripped(0u),
@@ -38,7 +42,10 @@ struct GpuPostOptStats {
           star_zeromat_marked(0u),
           sip_pushdowns_marked(0u),
           dag_cte_shared_nodes(0u),
-          cse_subexprs_deduped(0u) {}
+          cse_subexprs_deduped(0u),
+          pipeline_stages_sliced(0u),
+          fusion_boundaries_classified(0u),
+          dict_demand_nodes_annotated(0u) {}
 };
 
 // Runs post-DuckDB logical rewrites on `plan` (strip CPU compress shells + GPU join reordering).
@@ -48,11 +55,13 @@ void RunGpuPostOptimizer(ClientContext &context,
                          int32_t device_id,
                          GpuPostOptStats *stats_out = nullptr);
 
-// Annotates lowered ExecNode tree with hardware-cost Star-ZeroMat / SIP hints and
-// structural DAG CTE sharing + plan-scoped CSE metadata.
+// Annotates lowered ExecNode tree with hardware-cost Star-ZeroMat / SIP hints,
+// structural DAG CTE sharing + plan-scoped CSE metadata, and unified fusion boundaries.
 void RunExecTreePostOptimizer(ExecNode &root,
                               int32_t device_id,
-                              GpuPostOptStats *stats_out = nullptr);
+                              GpuPostOptStats *stats_out = nullptr,
+                              bool disable_specializations = false,
+                              const std::string &forced_variant = std::string());
 
 } // namespace tenzza
 } // namespace duckdb

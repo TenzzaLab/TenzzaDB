@@ -7,8 +7,10 @@
 #include "executor/dag_cte_cache.hpp"
 
 #include "abi/column_bridge.hpp"
+#include "executor/chunked_varchar_ops.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
+#include "executor/ops_internal.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
 
@@ -675,7 +677,6 @@ bool DagCteCache::TryFetchShared(const DagSubtreeBinding &binding,
                                  const ExecNode &node,
                                  DeviceTable &out_table) {
     if (binding.group_key == 0ULL) {
-        ++misses_;
         return false;
     }
     std::unordered_map<uint64_t, DeviceTable>::const_iterator it =
@@ -879,6 +880,359 @@ bool TryExecuteSubsumedAggSuperset(ExecRuntimeState &state,
     }
     cache.StoreShared(binding.group_key, unified);
     return ProjectCachedTableForConsumer(unified, binding, node, out_table);
+}
+
+namespace {
+
+// Computes `CAST(total_sum AS DOUBLE) / NULLIF(CAST(total_cnt AS DOUBLE), 0)` purely on GPU.
+DeviceColumn ComputeRollupAvgDivOnGpu(ExecRuntimeState &state,
+                                      const DeviceColumn &total_sum,
+                                      const DeviceColumn &total_cnt) {
+    DeviceColumn sum_f64 = (total_sum.logical_type.id() == LogicalTypeId::DOUBLE &&
+                            total_sum.dtype == TENZZA_DTYPE_F64)
+                               ? ShareColumn(total_sum)
+                               : CastColumnOnGpu(state, total_sum, LogicalType::DOUBLE);
+    DeviceColumn cnt_f64 = (total_cnt.logical_type.id() == LogicalTypeId::DOUBLE &&
+                            total_cnt.dtype == TENZZA_DTYPE_F64)
+                               ? ShareColumn(total_cnt)
+                               : CastColumnOnGpu(state, total_cnt, LogicalType::DOUBLE);
+
+    TenzzaExprProgramDesc prog;
+    std::memset(&prog, 0, sizeof(prog));
+    prog.num_instructions = 9u;
+    prog.output_reg = 8u;
+    prog.output_dtype = TENZZA_DTYPE_F64;
+    prog.num_inputs = 2u;
+    prog.max_live_regs = 9u;
+
+    auto set_ins = [&](uint16_t pc, uint8_t op, uint8_t dst, uint8_t s0, uint8_t s1, uint8_t s2,
+                       uint8_t dt, uint8_t flags) {
+        prog.instructions[pc].opcode = op;
+        prog.instructions[pc].dst_reg = dst;
+        prog.instructions[pc].src0_reg = s0;
+        prog.instructions[pc].src1_reg = s1;
+        prog.instructions[pc].src2_reg = s2;
+        prog.instructions[pc].result_type = dt;
+        prog.instructions[pc].flags = flags;
+    };
+
+    const double d_zero = 0.0;
+    const double d_one = 1.0;
+    set_ins(0u, TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_F64, 0u);
+    set_ins(1u, TENZZA_EOP_COLUMN, 1u, 1u, 0u, 0u, TENZZA_DTYPE_F64, 0u);
+    set_ins(2u, TENZZA_EOP_CONSTANT, 2u, 0u, 0u, 0u, TENZZA_DTYPE_F64, 0u);
+    std::memcpy(&prog.instructions[2].imm_i64, &d_zero, sizeof(d_zero));
+    set_ins(3u, TENZZA_EOP_CONSTANT, 3u, 0u, 0u, 0u, TENZZA_DTYPE_F64, 0u);
+    std::memcpy(&prog.instructions[3].imm_i64, &d_one, sizeof(d_one));
+    set_ins(4u, TENZZA_EOP_GREATER_THAN, 4u, 1u, 2u, 0u, TENZZA_DTYPE_BOOL, 0u);
+    set_ins(5u, TENZZA_EOP_CASE_WHEN, 5u, 4u, 1u, 3u, TENZZA_DTYPE_F64, 0u);
+    set_ins(6u, TENZZA_EOP_DIVIDE, 6u, 0u, 5u, 0u, TENZZA_DTYPE_F64, 0u);
+    set_ins(7u, TENZZA_EOP_CONSTANT, 7u, 0u, 0u, 0u, TENZZA_DTYPE_F64,
+            static_cast<uint8_t>(TENZZA_EXPR_INSTR_FLAG_CONST_NULL));
+    set_ins(8u, TENZZA_EOP_CASE_WHEN, 8u, 4u, 6u, 7u, TENZZA_DTYPE_F64, 0u);
+
+    std::vector<const DeviceColumn *> ins;
+    ins.push_back(&sum_f64);
+    ins.push_back(&cnt_f64);
+    return RunCompiledProgramOnGpu(state, prog, ins, LogicalType::DOUBLE);
+}
+
+unique_ptr<Expression> MakeSyntheticRollupAggExpr(const BoundAggregateExpression &orig,
+                                                  const char *fn_name,
+                                                  const LogicalType &input_type,
+                                                  size_t input_col_idx,
+                                                  const LogicalType &out_type) {
+    unique_ptr<Expression> expr_u = orig.Copy();
+    BoundAggregateExpression &ba = expr_u->Cast<BoundAggregateExpression>();
+    ba.function.name = fn_name;
+    ba.aggr_type = AggregateType::NON_DISTINCT;
+    ba.return_type = out_type;
+    ba.filter.reset();
+    ba.order_bys.reset();
+    ba.bind_info.reset();
+    ba.children.clear();
+    ba.children.push_back(
+        make_uniq<BoundReferenceExpression>(input_type, static_cast<idx_t>(input_col_idx)));
+    return expr_u;
+}
+
+ExecExtendedAggSpec MakeSimpleRollupExtSpec(TenzzaAggOpKind op) {
+    ExecExtendedAggSpec sp;
+    sp.agg_op = op;
+    sp.is_extended_op = false;
+    sp.is_distinct = false;
+    return sp;
+}
+
+bool TryExecuteRollupAggFromCachedProducerDepth(ExecRuntimeState &state,
+                                                const ExecNode &node,
+                                                const DagSubtreeBinding &binding,
+                                                DagCteCache &cache,
+                                                DeviceTable &out_table,
+                                                int depth) {
+    if (depth > 16 || !state.forced_variant.empty() || !binding.is_rollup_consumer ||
+        binding.rollup_producer == nullptr || node.kind != ExecNodeKind::AGGREGATE) {
+        return false;
+    }
+    const size_t num_groups = node.groups.size();
+    const size_t num_aggs = node.expressions.size();
+    if (binding.rollup_group_cols.size() != num_groups ||
+        binding.rollup_agg_ops.size() != num_aggs ||
+        node.output_types.size() != num_groups + num_aggs ||
+        node.output_bindings.size() != node.output_types.size()) {
+        return false;
+    }
+
+    const ExecNode &producer = *binding.rollup_producer;
+    const DagSubtreeBinding *prod_binding = cache.FindBinding(producer);
+    if (prod_binding == nullptr) {
+        return false;
+    }
+
+    DeviceTable producer_table;
+    bool have_producer = false;
+    if (prod_binding->group_key != 0ULL &&
+        cache.TryFetchShared(*prod_binding, producer, producer_table)) {
+        have_producer = true;
+    }
+    if (!have_producer) {
+        if (prod_binding->is_rollup_consumer) {
+            have_producer = TryExecuteRollupAggFromCachedProducerDepth(
+                state, producer, *prod_binding, cache, producer_table, depth + 1);
+        } else if (prod_binding->superset_template != nullptr) {
+            have_producer = TryExecuteSubsumedAggSuperset(state, producer, *prod_binding, cache,
+                                                          producer_table);
+        } else if (prod_binding->group_key != 0ULL) {
+            {
+                ScopedSuppressDagCteCache suppress(state);
+                producer_table = ExecuteAggregateNode(state, producer);
+            }
+            cache.StoreShared(prod_binding->group_key, producer_table);
+            have_producer = true;
+        }
+    }
+    if (!have_producer) {
+        return false;
+    }
+
+    EnsureHostTableUploadedToGpu(state, producer_table);
+    if (producer_table.has_filter_bitmask) {
+        EnsureCompactedOnGpu(producer_table, state.device_id);
+    }
+
+    // Validate producer columns match expected group & aggregate rollup layout.
+    for (size_t g = 0u; g < num_groups; ++g) {
+        const size_t pg = binding.rollup_group_cols[g];
+        if (pg >= producer_table.columns.size() ||
+            producer_table.columns[pg].logical_type != node.output_types[g]) {
+            return false;
+        }
+    }
+    for (size_t a = 0u; a < num_aggs; ++a) {
+        const RollupAggSpec &spec = binding.rollup_agg_ops[a];
+        if (!node.expressions[a] ||
+            node.expressions[a]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE ||
+            spec.src_col_idx >= producer_table.columns.size()) {
+            return false;
+        }
+        if (spec.kind == RollupAggKind::AVG_FROM_SUM_COUNT &&
+            spec.src_count_col_idx >= producer_table.columns.size()) {
+            return false;
+        }
+    }
+
+    // Handle 0-row producer cleanly: grouped rollup -> 0 rows; ungrouped global rollup -> 1 row
+    // with exact SQL defaults (COUNT -> 0, SUM/MIN/MAX/AVG -> NULL).
+    if (producer_table.row_count == 0ULL) {
+        if (num_groups > 0u) {
+            out_table = ops_detail::MakeEmptyTableFromSchema(node.output_types,
+                                                             node.output_bindings, state.device_id);
+        } else {
+            DeviceTable zero_row;
+            zero_row.row_count = 1ULL;
+            zero_row.device_id = state.device_id;
+            zero_row.bindings = node.output_bindings;
+            zero_row.columns.reserve(num_aggs);
+            for (size_t a = 0u; a < num_aggs; ++a) {
+                if (binding.rollup_agg_ops[a].kind == RollupAggKind::SUM_OF_COUNT) {
+                    zero_row.columns.push_back(MakeConstantColumnOnGpu(
+                        Value::BIGINT(0), node.output_types[a], 1ULL, state.device_id));
+                } else {
+                    zero_row.columns.push_back(
+                        MakeAllNullColumnOnGpu(node.output_types[a], 1ULL, state.device_id));
+                }
+            }
+            out_table = std::move(zero_row);
+        }
+        if (binding.group_key != 0ULL) {
+            cache.StoreShared(binding.group_key, out_table);
+        }
+        return true;
+    }
+
+    // Synthesize lightweight local rollup AGGREGATE node referencing `producer_table`.
+    ExecNode rollup_agg;
+    rollup_agg.kind = ExecNodeKind::AGGREGATE;
+    rollup_agg.original_type = LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+    rollup_agg.group_index = node.group_index;
+    rollup_agg.aggregate_index = node.aggregate_index;
+    rollup_agg.groupings_index = node.groupings_index;
+    rollup_agg.has_agg_filters = false;
+    rollup_agg.has_grouping_sets = false;
+    rollup_agg.has_extended_aggs = false;
+    rollup_agg.has_estimated_cardinality = true;
+    rollup_agg.estimated_cardinality =
+        node.has_estimated_cardinality
+            ? std::min<uint64_t>(node.estimated_cardinality, producer_table.row_count)
+            : producer_table.row_count;
+
+    rollup_agg.groups.reserve(num_groups);
+    for (size_t g = 0u; g < num_groups; ++g) {
+        const size_t pg = binding.rollup_group_cols[g];
+        const LogicalType &gtype = node.output_types[g];
+        rollup_agg.groups.push_back(
+            make_uniq<BoundReferenceExpression>(gtype, static_cast<idx_t>(pg)));
+        rollup_agg.output_types.push_back(gtype);
+        rollup_agg.output_bindings.push_back(
+            ColumnBinding(rollup_agg.group_index, static_cast<idx_t>(g)));
+    }
+
+    struct RollupPostPlan {
+        RollupAggKind kind;
+        size_t merged_col_a;
+        size_t merged_col_b;
+        LogicalType target_type;
+
+        RollupPostPlan()
+            : kind(RollupAggKind::SUM_OF_COUNT),
+              merged_col_a(0u),
+              merged_col_b(0u),
+              target_type(LogicalType::BIGINT) {}
+    };
+    std::vector<RollupPostPlan> post_plans;
+    post_plans.reserve(num_aggs);
+    size_t next_merged_col = num_groups;
+    idx_t next_agg_bind = 0;
+
+    for (size_t a = 0u; a < num_aggs; ++a) {
+        const BoundAggregateExpression &orig =
+            node.expressions[a]->Cast<BoundAggregateExpression>();
+        const RollupAggSpec &spec = binding.rollup_agg_ops[a];
+        const LogicalType &target_type = node.output_types[num_groups + a];
+
+        RollupPostPlan pp;
+        pp.kind = spec.kind;
+        pp.target_type = target_type;
+
+        if (spec.kind == RollupAggKind::SUM_OF_COUNT) {
+            const LogicalType &in_t = producer_table.columns[spec.src_col_idx].logical_type;
+            rollup_agg.expressions.push_back(MakeSyntheticRollupAggExpr(
+                orig, "sum", in_t, spec.src_col_idx, LogicalType::HUGEINT));
+            rollup_agg.extended_agg_specs.push_back(
+                MakeSimpleRollupExtSpec(TENZZA_AGG_OP_SUM_I128));
+            rollup_agg.output_types.push_back(LogicalType::HUGEINT);
+            rollup_agg.output_bindings.push_back(
+                ColumnBinding(rollup_agg.aggregate_index, next_agg_bind++));
+            pp.merged_col_a = next_merged_col++;
+        } else if (spec.kind == RollupAggKind::SUM) {
+            const LogicalType &in_t = producer_table.columns[spec.src_col_idx].logical_type;
+            const bool is_fp = (target_type.id() == LogicalTypeId::DOUBLE ||
+                                target_type.id() == LogicalTypeId::FLOAT);
+            rollup_agg.expressions.push_back(
+                MakeSyntheticRollupAggExpr(orig, "sum", in_t, spec.src_col_idx, target_type));
+            rollup_agg.extended_agg_specs.push_back(MakeSimpleRollupExtSpec(
+                is_fp ? TENZZA_AGG_OP_SUM_F64 : TENZZA_AGG_OP_SUM_I128));
+            rollup_agg.output_types.push_back(target_type);
+            rollup_agg.output_bindings.push_back(
+                ColumnBinding(rollup_agg.aggregate_index, next_agg_bind++));
+            pp.merged_col_a = next_merged_col++;
+        } else if (spec.kind == RollupAggKind::MIN || spec.kind == RollupAggKind::MAX) {
+            const LogicalType &in_t = producer_table.columns[spec.src_col_idx].logical_type;
+            const bool is_min = (spec.kind == RollupAggKind::MIN);
+            rollup_agg.expressions.push_back(MakeSyntheticRollupAggExpr(
+                orig, is_min ? "min" : "max", in_t, spec.src_col_idx, target_type));
+            rollup_agg.extended_agg_specs.push_back(
+                MakeSimpleRollupExtSpec(is_min ? TENZZA_AGG_OP_MIN : TENZZA_AGG_OP_MAX));
+            rollup_agg.output_types.push_back(target_type);
+            rollup_agg.output_bindings.push_back(
+                ColumnBinding(rollup_agg.aggregate_index, next_agg_bind++));
+            pp.merged_col_a = next_merged_col++;
+        } else if (spec.kind == RollupAggKind::AVG_FROM_SUM_COUNT) {
+            const LogicalType &sum_t = producer_table.columns[spec.src_col_idx].logical_type;
+            const LogicalType &cnt_t = producer_table.columns[spec.src_count_col_idx].logical_type;
+            const bool sum_is_fp =
+                (sum_t.id() == LogicalTypeId::DOUBLE || sum_t.id() == LogicalTypeId::FLOAT);
+
+            rollup_agg.expressions.push_back(
+                MakeSyntheticRollupAggExpr(orig, "sum", sum_t, spec.src_col_idx, sum_t));
+            rollup_agg.extended_agg_specs.push_back(MakeSimpleRollupExtSpec(
+                sum_is_fp ? TENZZA_AGG_OP_SUM_F64 : TENZZA_AGG_OP_SUM_I128));
+            rollup_agg.output_types.push_back(sum_t);
+            rollup_agg.output_bindings.push_back(
+                ColumnBinding(rollup_agg.aggregate_index, next_agg_bind++));
+            pp.merged_col_a = next_merged_col++;
+
+            rollup_agg.expressions.push_back(MakeSyntheticRollupAggExpr(
+                orig, "sum", cnt_t, spec.src_count_col_idx, LogicalType::HUGEINT));
+            rollup_agg.extended_agg_specs.push_back(
+                MakeSimpleRollupExtSpec(TENZZA_AGG_OP_SUM_I128));
+            rollup_agg.output_types.push_back(LogicalType::HUGEINT);
+            rollup_agg.output_bindings.push_back(
+                ColumnBinding(rollup_agg.aggregate_index, next_agg_bind++));
+            pp.merged_col_b = next_merged_col++;
+        } else {
+            return false;
+        }
+        post_plans.push_back(pp);
+    }
+
+    DeviceTable merged;
+    {
+        ScopedSuppressDagCteCache suppress(state);
+        merged = ExecuteAggregateNodeOnTable(state, rollup_agg, std::move(producer_table));
+    }
+
+    DeviceTable final_tbl;
+    final_tbl.row_count = merged.row_count;
+    final_tbl.device_id = state.device_id;
+    final_tbl.bindings = node.output_bindings;
+    final_tbl.columns.reserve(num_groups + num_aggs);
+    for (size_t g = 0u; g < num_groups; ++g) {
+        final_tbl.columns.push_back(std::move(merged.columns[g]));
+    }
+    for (size_t a = 0u; a < num_aggs; ++a) {
+        const RollupPostPlan &pp = post_plans[a];
+        DeviceColumn col;
+        if (pp.kind == RollupAggKind::AVG_FROM_SUM_COUNT) {
+            col = ComputeRollupAvgDivOnGpu(state, merged.columns[pp.merged_col_a],
+                                           merged.columns[pp.merged_col_b]);
+            if (col.logical_type != pp.target_type) {
+                col = CastColumnOnGpu(state, col, pp.target_type);
+            }
+        } else {
+            col = std::move(merged.columns[pp.merged_col_a]);
+            if (col.logical_type != pp.target_type) {
+                col = CastColumnOnGpu(state, col, pp.target_type);
+            }
+        }
+        final_tbl.columns.push_back(std::move(col));
+    }
+
+    if (binding.group_key != 0ULL) {
+        cache.StoreShared(binding.group_key, final_tbl);
+    }
+    out_table = std::move(final_tbl);
+    return true;
+}
+
+} // namespace
+
+bool TryExecuteRollupAggFromCachedProducer(ExecRuntimeState &state,
+                                           const ExecNode &node,
+                                           const DagSubtreeBinding &binding,
+                                           DagCteCache &cache,
+                                           DeviceTable &out_table) {
+    return TryExecuteRollupAggFromCachedProducerDepth(state, node, binding, cache, out_table, 0);
 }
 
 } // namespace tenzza

@@ -12,6 +12,7 @@
 #include "executor/dag_cte_cache.hpp"
 #include "executor/fragment_executor.hpp"
 #include "planner/gpu_cost_model.hpp"
+#include "planner/gpu_fusion_boundary_planner.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
 #include "tenzza_execution_mode.hpp"
@@ -2182,7 +2183,9 @@ void RunGpuPostOptimizer(ClientContext &context,
 
 void RunExecTreePostOptimizer(ExecNode &root,
                               int32_t device_id,
-                              GpuPostOptStats *stats_out) {
+                              GpuPostOptStats *stats_out,
+                              bool disable_specializations,
+                              const std::string &forced_variant) {
     GpuPostOptStats local_stats;
     if (IsPostOptDisabledByEnv()) {
         if (stats_out != nullptr) {
@@ -2194,6 +2197,15 @@ void RunExecTreePostOptimizer(ExecNode &root,
     const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(device_id);
     const DagCtePlanSummary dag_summary = AnalyzeExecTreeForDagCte(root);
     AnnotateExecTreeRecursive(root, device_id, hw, dag_summary, local_stats, 0);
+
+    GpuFusionBoundaryStats fb_stats;
+    const bool eff_disable_spec = disable_specializations || IsTenzzaSpecializationsDisabledEnv();
+    RunGpuFusionBoundaryPlanner(root, hw, dag_summary, eff_disable_spec, forced_variant, &fb_stats);
+    local_stats.pipeline_stages_sliced = fb_stats.pipeline_stages_sliced;
+    local_stats.fusion_boundaries_classified =
+        fb_stats.fusion_join_probe_agg + fb_stats.fusion_scan_expr_topn +
+        fb_stats.fusion_whole_stage_e5_jit + fb_stats.fusion_lean_aot;
+    local_stats.dict_demand_nodes_annotated = fb_stats.dict_demand_nodes_annotated;
 
     if (stats_out != nullptr) {
         *stats_out = local_stats;
