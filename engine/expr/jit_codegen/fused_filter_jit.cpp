@@ -480,15 +480,24 @@ bool EmitModeF0FilterKernel(const FusedAggStructuralIR &ir, const string &entry,
         if (ir.has_global_filter_bits != 0u) {
             body += "                if (!bitValid(d_in_filter, r)) break;\n";
         }
+        const uint32_t sip_c =
+            (ir.has_sip_bloom != 0u && ir.sip_unified_col_idx < ir.num_cols &&
+             IsSipBloomColEligible(ir.cols[ir.sip_unified_col_idx]))
+                ? uint32_t(ir.sip_unified_col_idx)
+                : uint32_t(kFusedInvalidColIdx);
+        if (sip_c < ir.num_cols) {
+            EmitColumnLoad(ir.cols[sip_c], sip_c, "                ", body, /*force_const_tile=*/false);
+            if (ir.cols[sip_c].storage_kind == FusedColStorageKind::CompressedFixed) {
+                body += "                if (local_aborted) break;\n";
+            }
+            EmitSipBloomCheck(ir, "                ", "break;", body);
+        }
         for (uint32_t c = 0u; c < ir.num_cols; ++c) {
-            if (ir.cols[c].is_filter_col == 0u) continue;
+            if (ir.cols[c].is_filter_col == 0u || c == sip_c) continue;
             EmitColumnLoad(ir.cols[c], c, "                ", body, /*force_const_tile=*/false);
             if (ir.cols[c].storage_kind == FusedColStorageKind::CompressedFixed) {
                 body += "                if (local_aborted) break;\n";
             }
-        }
-        if (ir.has_sip_bloom != 0u) {
-            EmitSipBloomCheck(ir, "                ", "break;", body);
         }
         string fres;
         if (!EmitExprCode(ir.filter_expr, "f", "                ", flags, body, fres)) return false;

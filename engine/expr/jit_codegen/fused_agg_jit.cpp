@@ -109,8 +109,14 @@ bool EmitModeA0Kernel(const FusedAggStructuralIR &ir, const string &entry, ExprE
     bool share_pass_cnt[kFusedMaxUngroupedAggs]{}, use_has_bit[kFusedMaxUngroupedAggs]{};
     bool need_pass_cnt = false, need_has_mask = false;
     bool need_red_cnt = false, need_red_i128 = false, need_red_f64 = false, need_red_mm = false, need_red_mm128 = false;
+    bool any_checked_i128 = false, any_wide_col = false;
+    for (uint32_t c = 0u; c < ir.num_cols; ++c) {
+        if (ir.cols[c].dtype == TENZZA_DTYPE_I128) any_wide_col = true;
+    }
     for (uint32_t a = 0u; a < ir.num_aggs; ++a) {
         const auto &ag = ir.aggs[a];
+        if (ag.checked_i128 != 0u) any_checked_i128 = true;
+        if (ag.input_dtype == TENZZA_DTYPE_I128) any_wide_col = true;
         if (ag.has_agg_filter == 0u && (ag.agg_op == TENZZA_AGG_OP_COUNT_STAR || ag.input_nullable == 0u)) {
             share_pass_cnt[a] = true; need_pass_cnt = true;
         } else if (ag.agg_op == TENZZA_AGG_OP_SUM_I128 || ag.agg_op == TENZZA_AGG_OP_SUM_F64 ||
@@ -276,6 +282,9 @@ __device__ __noinline__ void reduceA0MinMaxI128(A0Partial* sp, Word lo, Word hi,
         }
     }
     body += "    bool local_ovf = false, local_fb = false, local_aborted = false;\n";
+    if (any_checked_i128) {
+        body += "    const Word safe_i128_hi = (num_rows > 0ULL) ? (0x7FFFFFFFFFFFFFFFULL / num_rows) : 0ULL;\n";
+    }
 
     auto emit_payload_stage = [&](const string &base_ind, std::vector<bool> &loaded,
                                   const string &abort_stmt, string &dst) -> bool {
@@ -326,8 +335,11 @@ __device__ __noinline__ void reduceA0MinMaxI128(A0Partial* sp, Word lo, Word hi,
                 if (ag.agg_op == TENZZA_AGG_OP_COUNT) { if (!sh) dst += ind2 + "++a" + id + "_cnt;\n"; }
                 else if (ag.agg_op == TENZZA_AGG_OP_SUM_I128 || (ag.agg_op == TENZZA_AGG_OP_AVG && ag.is_int_avg != 0u)) {
                     if (ag.input_dtype == TENZZA_DTYPE_I128) {
-                        dst += ind2 + "{ const Bits vb = Bits(" + vexpr + "); const Word vlo = Word(vb), vhi = Word(vb >> 64u), vext = (Int(vhi)<0)?~0ULL:0ULL;\n" +
-                               ind2 + "  const Word nl = a" + id + "_lo + vlo, c0 = (nl < a" + id + "_lo) ? 1ULL : 0ULL;\n" +
+                        dst += ind2 + "{ const Bits vb = Bits(" + vexpr + "); const Word vlo = Word(vb), vhi = Word(vb >> 64u), vext = (Int(vhi)<0)?~0ULL:0ULL;\n";
+                        if (ag.checked_i128 != 0u) {
+                            dst += ind2 + "  if ((Int(vhi) < 0 ? ~vhi : vhi) >= safe_i128_hi) { local_fb = true; local_aborted = true; " + abort_stmt + " }\n";
+                        }
+                        dst += ind2 + "  const Word nl = a" + id + "_lo + vlo, c0 = (nl < a" + id + "_lo) ? 1ULL : 0ULL;\n" +
                                ind2 + "  const Word nh0 = a" + id + "_hi + vhi, c1a = (nh0 < a" + id + "_hi) ? 1ULL : 0ULL;\n" +
                                ind2 + "  const Word nh = nh0 + c0, c1b = (nh < nh0) ? 1ULL : 0ULL;\n" +
                                ind2 + "  a" + id + "_lo = nl; a" + id + "_hi = nh; a" + id + "_ext += vext + c1a + c1b; }\n";
@@ -410,17 +422,24 @@ __device__ __noinline__ void reduceA0MinMaxI128(A0Partial* sp, Word lo, Word hi,
     if (ir.has_global_filter_bits != 0u) body += "            if (!bitValid(d_global_filter, r)) break;\n";
 
     std::vector<bool> col_loaded(ir.num_cols, false);
+    if (ir.has_sip_bloom != 0u && ir.sip_unified_col_idx < ir.num_cols &&
+        IsSipBloomColEligible(ir.cols[ir.sip_unified_col_idx])) {
+        const uint32_t sc = ir.sip_unified_col_idx;
+        EmitColumnLoad(ir.cols[sc], sc, "            ", body);
+        if (ir.cols[sc].storage_kind == FusedColStorageKind::CompressedFixed) {
+            body += "            if (local_aborted) break;\n";
+        }
+        col_loaded[sc] = true;
+        EmitSipBloomCheck(ir, "            ", "break;", body);
+    }
     for (uint32_t c = 0u; c < ir.num_cols; ++c) {
-        if (ir.cols[c].is_filter_col != 0u) {
+        if (ir.cols[c].is_filter_col != 0u && !col_loaded[c]) {
             EmitColumnLoad(ir.cols[c], c, "            ", body);
             if (ir.cols[c].storage_kind == FusedColStorageKind::CompressedFixed) {
                 body += "            if (local_aborted) break;\n";
             }
             col_loaded[c] = true;
         }
-    }
-    if (ir.has_sip_bloom != 0u) {
-        EmitSipBloomCheck(ir, "            ", "break;", body);
     }
     if (ir.has_filter_prog != 0u) {
         string fres; if (!EmitExprCode(ir.filter_expr, "f", "            ", flags, body, fres)) return false;
@@ -472,10 +491,14 @@ __device__ __noinline__ void reduceA0MinMaxI128(A0Partial* sp, Word lo, Word hi,
         }
     }
     body += "}\n";
-    const int min_blocks = ((ir.num_aggs > 8u && (ir.num_dfor_slots > 0u || flags.decimal || flags.logical_casts || flags.wide)) ||
-                            ir.num_comp_cols > 8u || ir.num_cols > 12u)
+    const bool has_wide = flags.wide || any_wide_col;
+    const int min_blocks = ((ir.num_aggs > 8u && (ir.num_dfor_slots > 0u || flags.decimal || flags.logical_casts || has_wide)) ||
+                            ir.num_comp_cols > 8u || ir.num_cols > 12u || (has_wide && ir.has_sip_bloom != 0u))
                                ? 2
-                               : ((ir.num_aggs > 8u || (ir.num_comp_cols > 0u && ir.num_aggs >= 5u) || flags.wide) ? 3 : 4);
+                               : ((ir.num_aggs > 8u || (ir.num_comp_cols > 0u && ir.num_aggs >= 5u) || has_wide ||
+                                   ir.has_sip_bloom != 0u)
+                                      ? 3
+                                      : 4);
     ksrc = helpers +
            "extern \"C\" __global__ __launch_bounds__(256, " + to_string(min_blocks) + ") void " + entry + "(\n"
            "    const KernelCols *__restrict__ d_cols, const Word *__restrict__ d_consts,\n"
@@ -632,16 +655,32 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
         }
     }
 
-    string body;
-    EmitGlobalHtProbeHelpers(is_128, true, body);
-    if (use_smem) EmitSmemHtHelpers(ir, body);
-    const int min_blocks = (ir.num_comp_cols > 6u || ir.num_cols > 12u) ? 2 : ((ir.num_aggs > 6u || flags.wide) ? 3 : 4);
-    body += "extern \"C\" __global__ __launch_bounds__(256, " + to_string(min_blocks) + ") void " + entry + "(\n"
-            "    const KernelCols *__restrict__ d_cols, const Word *__restrict__ d_consts,\n"
-            "    const Word *__restrict__ d_global_filter, Word num_rows,\n"
-            "    Word *__restrict__ d_ht_k0, Word *__restrict__ d_ht_k1, Word *__restrict__ d_ht_k2,\n"
-            "    uint32_t *__restrict__ d_ht_rep, const AggSoaDev *__restrict__ d_soa,\n"
-            "    Word ht_cap, uint32_t *__restrict__ d_flags, const uint32_t *__restrict__ d_abort_flag) {\n";
+    string helpers, body;
+    EmitGlobalHtProbeHelpers(is_128, true, helpers);
+    if (use_smem) EmitSmemHtHelpers(ir, helpers);
+    bool any_checked_i128 = false, any_wide_col = false;
+    for (uint32_t c = 0u; c < ir.num_cols; ++c) {
+        if (ir.cols[c].dtype == TENZZA_DTYPE_I128) any_wide_col = true;
+    }
+    for (uint32_t a = 0u; a < ir.num_aggs; ++a) {
+        if (ir.aggs[a].checked_i128 != 0u) any_checked_i128 = true;
+        if (ir.aggs[a].input_dtype == TENZZA_DTYPE_I128) any_wide_col = true;
+    }
+    auto finish_b = [&]() {
+        const bool has_wide = flags.wide || any_wide_col;
+        const int min_blocks =
+            (ir.num_comp_cols > 6u || ir.num_cols > 12u || (has_wide && (ir.num_aggs > 4u || ir.has_sip_bloom != 0u)))
+                ? 2
+                : ((ir.num_aggs > 6u || has_wide || ir.has_sip_bloom != 0u) ? 3 : 4);
+        ksrc = helpers +
+               "extern \"C\" __global__ __launch_bounds__(256, " + to_string(min_blocks) + ") void " + entry + "(\n"
+               "    const KernelCols *__restrict__ d_cols, const Word *__restrict__ d_consts,\n"
+               "    const Word *__restrict__ d_global_filter, Word num_rows,\n"
+               "    Word *__restrict__ d_ht_k0, Word *__restrict__ d_ht_k1, Word *__restrict__ d_ht_k2,\n"
+               "    uint32_t *__restrict__ d_ht_rep, const AggSoaDev *__restrict__ d_soa,\n"
+               "    Word ht_cap, uint32_t *__restrict__ d_flags, const uint32_t *__restrict__ d_abort_flag) {\n" +
+               body;
+    };
     if (!is_128) body += "    (void)d_ht_k1; (void)d_ht_k2;\n"; else body += "    (void)d_ht_rep;\n";
     if (ir.num_comp_cols > 0u) body += "    __shared__ CompCache s_comp;\n";
     if (use_refill) body += "    __shared__ LaneRefillSmem s_refill;\n";
@@ -918,6 +957,9 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
         body += "    };\n";
     }
     body += "    bool local_ovf = false, local_fb = false, local_aborted = false;\n";
+    if (any_checked_i128) {
+        body += "    const Word safe_i128_hi = (num_rows > 0ULL) ? (0x7FFFFFFFFFFFFFFFULL / num_rows) : 0ULL;\n";
+    }
 
     auto emit_grouped_consumer = [&](const string &ind_b, bool reload_filter_payload,
                                      const string &abort_stmt, string &dst) -> bool {
@@ -1008,6 +1050,9 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
                                    string(ag.agg_op == TENZZA_AGG_OP_MIN ? "<" : ">") + " rb" + id + "_mm)) { rb" + id + "_mm = okv; r_has_mask |= " + bit_m + "; } }\n";
                         }
                     } else {
+                        if (ag.checked_i128 != 0u) {
+                            dst += ind2 + "{ const Word chi = Word(Bits(" + ve + ") >> 64u); if ((Int(chi) < 0 ? ~chi : chi) >= safe_i128_hi) { local_fb = true; local_aborted = true; " + abort_stmt + " } }\n";
+                        }
                         dst += ind2 + "if (prev_in_smem) {\n"; EmitAccumSmemOne(ag, total_slots, "prev_slot", ve, ind2 + "    ", dst);
                         dst += ind2 + "} else {\n"; EmitAccumGlobalOne(ag, a, "prev_slot", ve, ind2 + "    ", dst); dst += ind2 + "}\n";
                     }
@@ -1077,6 +1122,9 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
                             dst += " }\n";
                         }
                     } else {
+                        if (ag.checked_i128 != 0u) {
+                            dst += ind2 + "{ const Word chi = Word(Bits(" + ve + ") >> 64u); if ((Int(chi) < 0 ? ~chi : chi) >= safe_i128_hi) { local_fb = true; local_aborted = true; " + abort_stmt + " } }\n";
+                        }
                         dst += ind2 + "if (prev_in_smem) {\n"; EmitAccumSmemOne(ag, total_slots, "prev_slot", ve, ind2 + "    ", dst);
                         dst += ind2 + "} else {\n"; EmitAccumGlobalOne(ag, a, "prev_slot", ve, ind2 + "    ", dst); dst += ind2 + "}\n";
                     }
@@ -1122,7 +1170,12 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
                                    "].u64_b[gslot],&d_soa->ptrs[" + id + "].u64_c[gslot],vlo,vhi,vhi<0?~0ULL:0ULL); atomicAddU64(&d_soa->ptrs[" + id + "].u64_d[gslot],1ULL); }\n" +
                                    ind2 + "  else { r_lo = nlo; r_hi = nhi; ++r_cnt; } }\n";
                         } else { dst += ind2 + "double dv = double(" + ve + "); r_d = (r_cnt == 0ULL) ? dv : (r_d + dv); ++r_cnt;\n"; }
-                    } else { EmitAccumGlobalOne(ag, a, "gslot", ve, ind2, dst); }
+                    } else {
+                        if (ag.checked_i128 != 0u) {
+                            dst += ind2 + "{ const Word chi = Word(Bits(" + ve + ") >> 64u); if ((Int(chi) < 0 ? ~chi : chi) >= safe_i128_hi) { local_fb = true; local_aborted = true; " + abort_stmt + " } }\n";
+                        }
+                        EmitAccumGlobalOne(ag, a, "gslot", ve, ind2, dst);
+                    }
                     if (ag.input_nullable) dst += ind + "}\n";
                 }
                 if (ag.has_agg_filter) dst += ind_b + "}\n";
@@ -1175,16 +1228,25 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
     if (use_refill) body += "        bool passed = false;\n";
     body += "        do {\n            if (r >= row_end || local_aborted) break;\n";
     if (ir.has_global_filter_bits != 0u) body += "            if (!bitValid(d_global_filter, r)) break;\n";
+    const uint32_t sip_c =
+        (ir.has_sip_bloom != 0u && ir.sip_unified_col_idx < ir.num_cols &&
+         IsSipBloomColEligible(ir.cols[ir.sip_unified_col_idx]))
+            ? uint32_t(ir.sip_unified_col_idx)
+            : uint32_t(kFusedInvalidColIdx);
+    if (sip_c < ir.num_cols) {
+        EmitColumnLoad(ir.cols[sip_c], sip_c, "            ", body);
+        if (ir.cols[sip_c].storage_kind == FusedColStorageKind::CompressedFixed) {
+            body += "            if (local_aborted) break;\n";
+        }
+        EmitSipBloomCheck(ir, "            ", "break;", body);
+    }
     for (uint32_t c = 0u; c < ir.num_cols; ++c) {
-        if (ir.cols[c].is_filter_col != 0u) {
+        if (ir.cols[c].is_filter_col != 0u && c != sip_c) {
             EmitColumnLoad(ir.cols[c], c, "            ", body);
             if (ir.cols[c].storage_kind == FusedColStorageKind::CompressedFixed) {
                 body += "            if (local_aborted) break;\n";
             }
         }
-    }
-    if (ir.has_sip_bloom != 0u) {
-        EmitSipBloomCheck(ir, "            ", "break;", body);
     }
     if (ir.has_filter_prog != 0u) {
         string fres; if (!EmitExprCode(ir.filter_expr, "f", "            ", flags, body, fres)) return false;
@@ -1202,7 +1264,7 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
     }
 
     body += "    if (local_ovf) atomicOr(&d_flags[1], 1u);\n    if (local_fb) atomicOr(&d_flags[2], 1u);\n";
-    if (!use_smem) { body += "    if (!local_aborted && has_prev) flush_run();\n}\n"; ksrc = std::move(body); return true; }
+    if (!use_smem) { body += "    if (!local_aborted && has_prev) flush_run();\n}\n"; finish_b(); return true; }
     if (is_b1) body += "    if (!local_aborted && has_prev) flush_b1();\n";
     else body += "    if (!local_aborted && has_prev) flush_b2();\n";
 
@@ -1261,7 +1323,7 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
         }
     }
     body += "    }\n}\n";
-    ksrc = std::move(body);
+    finish_b();
     return true;
 }
 
@@ -1736,7 +1798,7 @@ void FinalizeFusedAggIRSignature(FusedAggStructuralIR &ir) {
         const auto &ag = ir.aggs[a];
         h.Byte(ag.agg_op); h.Byte(ag.input_dtype); h.Byte(ag.is_int_avg); h.Byte(ag.is_expr);
         h.Byte(ag.has_agg_filter); h.Byte(ag.input_nullable); h.U16(ag.unified_col_idx);
-        h.Byte(ag.smem_mode); h.U16(ag.smem_word_off); hexpr(ag.expr);
+        h.Byte(ag.smem_mode); h.Byte(ag.checked_i128); h.U16(ag.smem_word_off); hexpr(ag.expr);
     }
     h.Finish(ir.sig_lo, ir.sig_hi);
 }
@@ -1762,10 +1824,11 @@ bool EmitFusedAggKernelSource(const FusedAggStructuralIR &ir, string &source_out
     bool need_cell = (ir.has_filter_prog != 0u);
     bool need_float_bits = flags.float_bits || flags.canonical;
     bool need_narrow_read = false, need_bit_valid = (ir.has_global_filter_bits != 0u), need_byte_valid = false;
-    bool need_order_key = is_b || (ir.has_sip_bloom != 0u), need_order_f32 = false, need_order_f64 = false;
+    bool need_order_key = is_b, need_order_f32 = false, need_order_f64 = false;
     bool need_limits = flags.limits || flags.int_arith || flags.casts || flags.logical_casts || flags.decimal;
     bool need_wide = flags.wide || flags.decimal;
-    bool need_hash = is_b || (ir.has_sip_bloom != 0u);
+    const bool sip_active = (kbody.find("sipBloomTest(") != string::npos);
+    bool need_hash = is_b || sip_active;
     bool need_atomic_mm = false, need_atomic_mm128 = false, need_atomic_f64 = false, need_atomic_i192 = false;
     CompEmitConfig ccfg{};
     ccfg.num_comp = ir.num_comp_cols;
@@ -1798,7 +1861,7 @@ bool EmitFusedAggKernelSource(const FusedAggStructuralIR &ir, string &source_out
             }
         }
     }
-    if (ir.has_sip_bloom != 0u && ir.sip_unified_col_idx < ir.cols.size()) {
+    if (sip_active && ir.sip_unified_col_idx < ir.cols.size()) {
         const auto dt = ir.cols[ir.sip_unified_col_idx].dtype;
         if (dt == TENZZA_DTYPE_F32) { need_order_f32 = true; need_float_bits = true; }
         if (dt == TENZZA_DTYPE_F64) { need_order_f64 = true; need_float_bits = true; }
@@ -1846,9 +1909,9 @@ bool EmitFusedAggKernelSource(const FusedAggStructuralIR &ir, string &source_out
     if (need_narrow_read) source_out += detail::kDevNarrowRead;
     if (need_bit_valid) source_out += detail::kDevBitValid;
     if (need_byte_valid) source_out += detail::kDevByteValid;
+    if (need_order_f32) source_out += detail::kDevOrderKeyF32;
+    if (need_order_f64) source_out += detail::kDevOrderKeyF64;
     if (need_order_key) {
-        if (need_order_f32) source_out += detail::kDevOrderKeyF32;
-        if (need_order_f64) source_out += detail::kDevOrderKeyF64;
         source_out += "template<class T> __device__ __forceinline__ Word encodeOrder64(T v, int dt) {\n";
         if (need_order_f32) source_out += "    if (dt == 8) return Word(floatOrderKey(float(v)));\n";
         if (need_order_f64) source_out += "    if (dt == 9) return doubleOrderKey(double(v));\n";
@@ -1867,7 +1930,7 @@ bool EmitFusedAggKernelSource(const FusedAggStructuralIR &ir, string &source_out
                   "    end = beg + (per << " + (use_1024 ? "10u" : "8u") + "); if (end > n) end = n;\n}\n";
 
     if (need_hash) source_out += detail::kDevHash;
-    if (ir.has_sip_bloom != 0u) source_out += detail::kDevSipBloom;
+    if (sip_active) source_out += detail::kDevSipBloom;
     if (ir.use_lane_refill != 0u) source_out += JitLaneRefillDeviceSource();
     if (is_b) {
         source_out += detail::kDevAtomicAddU64;

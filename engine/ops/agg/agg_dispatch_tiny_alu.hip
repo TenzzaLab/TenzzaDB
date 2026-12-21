@@ -5,6 +5,7 @@
 #include "ops/agg/agg_tiny_alu_device.hpp"
 #include "expr/jit_codegen/fused_agg_jit.hpp"
 #include "runtime/gpu_device_profile.hpp"
+#include "tenzza_join_api.h"
 
 namespace tenzza::agg {
 namespace {
@@ -1059,8 +1060,8 @@ extern "C" int32_t tenzza_agg_eval(const TenzzaTableDesc *input_table,
     result_inout->peak_scratch_bytes = 0ULL;
 
     if (input_table->row_count >= 2000000ULL && plan->has_limit == 0u &&
-        plan->num_keys > 0u && plan->num_keys <= 2u && plan->num_aggs <= 8u &&
-        plan->variant_hint == TENZZA_AGG_VARIANT_AUTO) {
+        plan->num_keys > 0u && plan->num_keys <= tenzza::jit::kFusedMaxGroupedKeys &&
+        plan->num_aggs > 0u && plan->variant_hint == TENZZA_AGG_VARIANT_AUTO) {
         bool e5_handled = false;
         const TenzzaAggStatus e5_st = tenzza::jit::TryRunE5FusedAgg(
             input_table, plan, nullptr, result_inout, device_id, &e5_handled);
@@ -1099,7 +1100,18 @@ extern "C" int32_t tenzza_agg_eval_fused(
         return TENZZA_AGG_ERR_INVALID_ARG;
     }
 
-    if (fused_expr_or_null != nullptr) {
+    bool any_plan_expr_or_checked = false;
+    for (uint32_t k = 0u; k < plan->num_keys && !any_plan_expr_or_checked; ++k) {
+        if (plan->keys[k].is_expr != 0u) any_plan_expr_or_checked = true;
+    }
+    for (uint32_t a = 0u; a < plan->num_aggs && !any_plan_expr_or_checked; ++a) {
+        const int32_t op = plan->aggs[a].agg_op;
+        if (plan->aggs[a].has_expr_input != 0u ||
+            op == TENZZA_AGG_OP_SUM_CHECKED_I128 || op == TENZZA_AGG_OP_AVG_CHECKED_I128) {
+            any_plan_expr_or_checked = true;
+        }
+    }
+    if (fused_expr_or_null != nullptr || any_plan_expr_or_checked) {
         bool e5_handled = false;
         const TenzzaAggStatus e5_st = tenzza::jit::TryRunE5FusedAgg(
             input_table, plan, fused_expr_or_null, result_inout, device_id, &e5_handled);
@@ -1155,6 +1167,10 @@ extern "C" int32_t tenzza_agg_eval_fused(
     bool any_val_transform = false;
     for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
         const TenzzaAggSpec &as = plan->aggs[a];
+        if (as.agg_op == TENZZA_AGG_OP_SUM_CHECKED_I128 ||
+            as.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128) {
+            return TENZZA_AGG_ERR_UNSUPPORTED;
+        }
         if (as.agg_op < TENZZA_AGG_OP_COUNT_STAR || as.agg_op > TENZZA_AGG_OP_STDDEV_POP) {
             return TENZZA_AGG_ERR_INVALID_ARG;
         }
@@ -1889,4 +1905,97 @@ extern "C" int32_t tenzza_agg_eval_fused(
         ValidateAndResolvePlan(&eff_table, &eff_plan, result_inout, device_id, fb_ctx, tracker);
     if (vrc != TENZZA_AGG_OK) return vrc;
     return DispatchResolvedVariant(fb_ctx, &eff_plan, result_inout, device_id, tracker);
+}
+
+// Whole-stage E5 fused aggregation with optional live Join SIP 512-bit Blocked Bloom + ZoneMap.
+// Contract:
+// - When sip_bloom_or_null == nullptr, delegates directly to tenzza_agg_eval_fused.
+// - When sip_bloom_or_null != nullptr, attempts fused E5 execution via TryRunE5FusedAgg.
+// - If E5 declines (*out_handled == false, e.g., VARCHAR/Dict SIP key, unsupported op,
+//   rows < E5 threshold, high NDV, or checked-I128 safe-bound fallback), returns
+//   TENZZA_AGG_ERR_UNSUPPORTED without ever silently dropping the bloom filter so the caller
+//   falls back cleanly to tenzza_join_bloom_probe_bitmask + tenzza_agg_eval_fused.
+extern "C" int32_t tenzza_agg_eval_fused_sip(
+    const TenzzaTableDesc *table, const TenzzaAggPlanDesc *plan,
+    const TenzzaAggFusedExprInput *fused_expr_or_null,
+    const struct TenzzaJoinBloomFilterHandle *sip_bloom_or_null, uint32_t sip_key_col_idx,
+    TenzzaAggResultDesc *result_inout, int32_t device_id) {
+    using namespace tenzza::agg;
+    if (sip_bloom_or_null == nullptr) {
+        return tenzza_agg_eval_fused(table, plan, fused_expr_or_null, result_inout, device_id);
+    }
+    if (!table || !plan || !result_inout) return TENZZA_AGG_ERR_INVALID_ARG;
+    if (fused_expr_or_null != nullptr && fused_expr_or_null->flags != 0u) {
+        return TENZZA_AGG_ERR_INVALID_ARG;
+    }
+    if (plan->num_keys > TENZZA_AGG_MAX_KEYS || plan->num_aggs == 0u ||
+        plan->num_aggs > TENZZA_AGG_MAX_AGGS) {
+        return TENZZA_AGG_ERR_INVALID_ARG;
+    }
+    if (plan->num_keys > 0u && !plan->keys) return TENZZA_AGG_ERR_INVALID_ARG;
+    if (!plan->aggs || !result_inout->out_agg_cols) return TENZZA_AGG_ERR_INVALID_ARG;
+    if (table->num_cols > 0u && !table->cols) return TENZZA_AGG_ERR_INVALID_ARG;
+    if (sip_key_col_idx >= table->num_cols) return TENZZA_AGG_ERR_INVALID_ARG;
+    if (table->row_count >= static_cast<uint64_t>(kEmptyRowId)) return TENZZA_AGG_ERR_OVERFLOW;
+    if (plan->variant_hint < TENZZA_AGG_VARIANT_AUTO ||
+        plan->variant_hint > TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT) {
+        return TENZZA_AGG_ERR_INVALID_ARG;
+    }
+
+    // Fail-closed non-binary collation checks must never be masked by ERR_UNSUPPORTED.
+    if (fused_expr_or_null != nullptr && fused_expr_or_null->filter_prog_or_null != nullptr &&
+        fused_expr_or_null->filter_prog_or_null->collation_is_non_binary != 0u) {
+        return TENZZA_AGG_ERR_NON_BINARY_COLLATION;
+    }
+    for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+        if (plan->keys[k].collation_is_non_binary != 0u) return TENZZA_AGG_ERR_NON_BINARY_COLLATION;
+        const TenzzaExprProgramDesc *kp =
+            (fused_expr_or_null && fused_expr_or_null->key_progs_or_null &&
+             fused_expr_or_null->key_progs_or_null[k] != nullptr)
+                ? fused_expr_or_null->key_progs_or_null[k]
+                : (plan->keys[k].is_expr != 0u ? plan->keys[k].expr_program_or_null : nullptr);
+        if (kp != nullptr && kp->collation_is_non_binary != 0u) {
+            return TENZZA_AGG_ERR_NON_BINARY_COLLATION;
+        }
+    }
+    for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
+        if (plan->aggs[a].collation_is_non_binary != 0u) return TENZZA_AGG_ERR_NON_BINARY_COLLATION;
+        if (plan->aggs[a].agg_op != TENZZA_AGG_OP_COUNT_STAR) {
+            const TenzzaExprProgramDesc *ap =
+                (fused_expr_or_null && fused_expr_or_null->agg_progs_or_null &&
+                 fused_expr_or_null->agg_progs_or_null[a] != nullptr)
+                    ? fused_expr_or_null->agg_progs_or_null[a]
+                    : (plan->aggs[a].has_expr_input != 0u ? plan->aggs[a].expr_input_or_null
+                                                          : nullptr);
+            if (ap != nullptr && ap->collation_is_non_binary != 0u) {
+                return TENZZA_AGG_ERR_NON_BINARY_COLLATION;
+            }
+        }
+    }
+
+    if (sip_bloom_or_null->d_bloom_words == nullptr || sip_bloom_or_null->num_blocks == 0ULL) {
+        return (sip_bloom_or_null->build_row_count == 0ULL) ? TENZZA_AGG_ERR_UNSUPPORTED
+                                                            : TENZZA_AGG_ERR_INVALID_ARG;
+    }
+    if (table->row_count > 0ULL && sip_bloom_or_null->device_id != device_id) {
+        return TENZZA_AGG_ERR_UNSUPPORTED;
+    }
+
+    tenzza::jit::FusedAggPlan fplan{};
+    fplan.input_table = table;
+    fplan.plan = plan;
+    fplan.fused_expr_or_null = fused_expr_or_null;
+    fplan.d_sip_bloom_words_or_null =
+        static_cast<const uint32_t *>(sip_bloom_or_null->d_bloom_words);
+    fplan.sip_bloom_num_blocks = sip_bloom_or_null->num_blocks;
+    fplan.sip_min_i64 = sip_bloom_or_null->min_i64;
+    fplan.sip_max_i64 = sip_bloom_or_null->max_i64;
+    fplan.sip_key_col_idx = sip_key_col_idx;
+    fplan.sip_has_zonemap = sip_bloom_or_null->has_i64_zonemap;
+
+    bool e5_handled = false;
+    const TenzzaAggStatus e5_st =
+        tenzza::jit::TryRunE5FusedAgg(&fplan, result_inout, device_id, &e5_handled);
+    if (e5_handled) return static_cast<int32_t>(e5_st);
+    return TENZZA_AGG_ERR_UNSUPPORTED;
 }
