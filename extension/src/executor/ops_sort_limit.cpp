@@ -1037,7 +1037,16 @@ DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &no
 } // namespace ops_detail
 
 DeviceTable ExecuteSortOrTopNNode(ExecRuntimeState &state, const ExecNode &node) {
-    if (node.kind == ExecNodeKind::TOP_N && state.forced_variant != "sort.tiny_alu_topn" &&
+    if (state.disable_specializations &&
+        (state.forced_variant == "sort.tiny_alu_topn" ||
+         state.forced_variant == "str.short_key128" ||
+         state.forced_variant == "agg.a8_unordered_limit")) {
+        throw NotImplementedException(
+            "INELIGIBLE_FORCED_VARIANT: " + state.forced_variant +
+            " (disabled by TENZZA_DISABLE_SPECIALIZATIONS=1)");
+    }
+    if (!state.disable_specializations && node.kind == ExecNodeKind::TOP_N &&
+        state.forced_variant != "sort.tiny_alu_topn" &&
         state.forced_variant != "str.short_key128") {
         DeviceTable fused_out;
         try {
@@ -1206,6 +1215,13 @@ static bool TryExecuteLimitOverOrderBy(ExecRuntimeState &state, const ExecNode &
 }
 
 DeviceTable ExecuteLimitNode(ExecRuntimeState &state, const ExecNode &node) {
+    if (state.disable_specializations &&
+        (state.forced_variant == "agg.a8_unordered_limit" ||
+         state.forced_variant == "limit.unordered_fast")) {
+        throw NotImplementedException(
+            "INELIGIBLE_FORCED_VARIANT: " + state.forced_variant +
+            " (disabled by TENZZA_DISABLE_SPECIALIZATIONS=1)");
+    }
     {
         DeviceTable fused_out;
         if (TryExecuteLimitOverOrderBy(state, node, fused_out)) {
@@ -1218,7 +1234,7 @@ DeviceTable ExecuteLimitNode(ExecRuntimeState &state, const ExecNode &node) {
         } catch (const FlatVarcharOverflowException &) {
             // Fall through cleanly to chunked aggregate execution followed by LIMIT slice.
         }
-        if (TryExecuteEarlyStopScanLimit(state, node, fused_out)) {
+        if (!state.disable_specializations && TryExecuteEarlyStopScanLimit(state, node, fused_out)) {
             return fused_out;
         }
     }

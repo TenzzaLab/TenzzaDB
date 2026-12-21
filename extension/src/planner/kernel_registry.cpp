@@ -425,11 +425,41 @@ bool RegisterLocked(RegistryStorage &storage, const PhysicalKernelDescriptor &de
     return true;
 }
 
+bool IsGeneralFallbackVariantId(const std::string &id) {
+    return id == "scan.filtered" || id == "scan.empty" ||
+           id == "expr.e2_constant_row" || id == "expr.e3_bytecode_vm" ||
+           id == "expr.e4_microtile" ||
+           id == "str.s2_flat" || id == "str.regex_nfa" || id == "str.unicode_case_2pass" ||
+           id == "agg.u4_ungrouped" || id == "agg.a4_global_hash" ||
+           id == "agg.a5_radix_partitioned" || id == "agg.string_list_t1" ||
+           id == "agg.multi_quantile_mode_t1" ||
+           id == "join.j2_chained" || id == "join.j2_chained_probe" ||
+           id == "join.j3_radix_partitioned" || id == "join.j5_range_nlj" ||
+           id == "join.j7_sort_merge_range" || id == "join.j8_asof" ||
+           id == "sort.native_ordered_scan" || id == "sort.v2_multi_key_gpu" ||
+           id == "sort.v2_topn_gpu" ||
+           id == "window.native" || id == "window.native_gpu" || id == "window.general_t1" ||
+           id == "setop.native" || id == "setop.native_gpu" ||
+           id == "limit.slice";
+}
+
+bool InferIsSpecialization(const PhysicalKernelDescriptor &desc) {
+    if (desc.is_specialization) {
+        return true;
+    }
+    if (IsGeneralFallbackVariantId(desc.variant_id)) {
+        return false;
+    }
+    return desc.tier == KernelTierKind::COMPRESSED_FAST ||
+           desc.tier == KernelTierKind::FUSED_AOT;
+}
+
 PhysicalKernelDescriptor MakeDesc(const char *variant_id, LogicalOpClass op_class,
                                   const char *operator_family, KernelTierKind tier,
                                   int32_t priority, bool supports_cpu,
                                   bool supports_compressed, KernelPredicateFn is_eligible,
-                                  KernelCostFn estimate_cost_us, const char *description) {
+                                  KernelCostFn estimate_cost_us, const char *description,
+                                  bool explicit_specialization = false) {
     PhysicalKernelDescriptor d;
     d.variant_id = variant_id;
     d.op_class = op_class;
@@ -438,6 +468,8 @@ PhysicalKernelDescriptor MakeDesc(const char *variant_id, LogicalOpClass op_clas
     d.priority = priority;
     d.supports_cpu = supports_cpu;
     d.supports_compressed = supports_compressed;
+    d.is_specialization = explicit_specialization;
+    d.is_specialization = InferIsSpecialization(d);
     d.is_eligible = is_eligible;
     d.estimate_cost_us = estimate_cost_us;
     d.description = description;
@@ -678,18 +710,18 @@ void RegisterBuiltinDescriptorsOnce() {
         "join.j1_broadcast", LogicalOpClass::HASH_JOIN, "native_join_ungrouped_aggregate",
         KernelTierKind::NATIVE_PIPELINE, 90, true, false,
         PredJoinBroadcast, CostJoinBroadcast,
-        "Small-build oneshot broadcast hash join"));
+        "Small-build oneshot broadcast hash join", true));
     RegisterLocked(storage, MakeDesc(
         "join.j2_chained", LogicalOpClass::HASH_JOIN, "native_stage_graph",
         KernelTierKind::NATIVE_PIPELINE, 75, true, false,
         PredAlways, CostJoinChained,
-        "Persistent multi-stage chained hash join and stage graph"));
+        "Persistent multi-stage chained hash join and stage graph", false));
     RegisterLocked(storage, MakeDesc(
         "join.j3_persistent_decimal", LogicalOpClass::HASH_JOIN,
         "native_persistent_join_decimal_agg",
         KernelTierKind::NATIVE_PIPELINE, 80, true, false,
         PredJoinPersistentDecimal, CostJoinPersistentDecimal,
-        "Persistent hash join with exact decimal affine aggregation"));
+        "Persistent hash join with exact decimal affine aggregation", true));
     RegisterLocked(storage, MakeDesc(
         "join.j7_sort_merge_range", LogicalOpClass::HASH_JOIN,
         "hash_join_sort_merge_range",
@@ -760,9 +792,11 @@ KernelRegistry &KernelRegistry::Instance() {
 
 bool KernelRegistry::Register(const PhysicalKernelDescriptor &desc) {
     EnsureBuiltinRegistered();
+    PhysicalKernelDescriptor normalized = desc;
+    normalized.is_specialization = InferIsSpecialization(desc);
     RegistryStorage &storage = GetStorage();
     std::lock_guard<std::mutex> lock(storage.mu);
-    return RegisterLocked(storage, desc);
+    return RegisterLocked(storage, normalized);
 }
 
 void KernelRegistry::EnsureBuiltinRegistered() {

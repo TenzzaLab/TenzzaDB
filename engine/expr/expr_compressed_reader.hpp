@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Direct in-register compressed TENZZA_COL_FIXED_COMP reader for E3 bytecode VM kernels.
+// Direct in-register compressed TENZZA_COL_FIXED_COMP reader for E3/TinyAlu VM kernels.
 // Reads CONST_VAL, CONST_ALL_NULL, UNCOMPRESSED, RLE, and BITPACKING (CONSTANT,
-// CONSTANT_DELTA, FOR) segments directly on-device without forcing EnsureFixedCompFlat
-// 400-800 MB unpacks. Cleanly signals fallback on DELTA_FOR or unsupported encodings.
+// CONSTANT_DELTA, FOR, DELTA_FOR) segments directly on-device without forcing
+// EnsureFixedCompFlat unpacks. Cleanly signals fallback only on unknown encodings.
 // Portable across NVIDIA CUDA & AMD ROCm HIP (wave32/wave64 safe).
 #pragma once
 
@@ -16,6 +16,7 @@
 namespace tenzza::expr {
 
 constexpr uint32_t kCompFixedMaxInputs = 8u;
+constexpr uint32_t kCompFixedMaxDeltaForSlots = 2u;
 constexpr uint32_t kCompBpGroupSize = 2048u;
 
 struct CompressedFixedColDev {
@@ -43,6 +44,14 @@ struct CompressedFixedColDev {
 struct BlockFixedSegCache {
     tenzza::storage::internal::FixedCompSegDesc segs[kCompFixedMaxInputs]{};
     uint8_t uniform[kCompFixedMaxInputs]{};
+    uint8_t dfor_cand[kCompFixedMaxInputs]{};
+    uint8_t dfor_slot[kCompFixedMaxInputs]{};
+    uint8_t dfor_cand_bw[kCompFixedMaxInputs]{};
+    uint8_t dfor_cand_num_subs[kCompFixedMaxInputs]{};
+    uint32_t dfor_cand_group[kCompFixedMaxInputs]{};
+    uint32_t dfor_cand_packed_off[kCompFixedMaxInputs]{};
+    uint32_t dfor_group[kCompFixedMaxDeltaForSlots]{};
+    uint64_t dfor_sub_prefix[kCompFixedMaxDeltaForSlots][64u]{};
 };
 
 __device__ __forceinline__ uint16_t CompReadU16(const uint8_t *p) {
@@ -117,12 +126,9 @@ __device__ __forceinline__ uint32_t CompFindRleRun(const uint32_t *__restrict__ 
     return (lo > 0u) ? (lo - 1u) : 0u;
 }
 
-__device__ __forceinline__ uint64_t CompExtractBpU64(const uint8_t *__restrict__ packed,
-                                                     uint32_t gi, uint32_t bw) {
+__device__ __forceinline__ uint64_t CompExtractBpSubU64(const uint8_t *__restrict__ sb_ptr,
+                                                        uint32_t lane, uint32_t bw) {
     if (bw == 0u) return 0ULL;
-    const uint32_t sub = gi >> 5u;
-    const uint32_t lane = gi & 31u;
-    const uint8_t *sb_ptr = packed + static_cast<size_t>(sub) * 4u * bw;
     const uint32_t bit_pos = lane * bw;
     const uint32_t widx = bit_pos >> 5u;
     const uint32_t shift = bit_pos & 31u;
@@ -137,28 +143,109 @@ __device__ __forceinline__ uint64_t CompExtractBpU64(const uint8_t *__restrict__
     return val;
 }
 
+__device__ __forceinline__ uint64_t CompExtractBpU64(const uint8_t *__restrict__ packed,
+                                                     uint32_t gi, uint32_t bw) {
+    if (bw == 0u) return 0ULL;
+    const uint32_t sub = gi >> 5u;
+    const uint32_t lane = gi & 31u;
+    const uint8_t *sb_ptr = packed + static_cast<size_t>(sub) * 4u * bw;
+    return CompExtractBpSubU64(sb_ptr, lane, bw);
+}
+
 __device__ __forceinline__ void LoadBlockFixedSegCache(const CompressedFixedColDev *cols,
                                                        uint32_t num_cols, uint64_t block_row0,
                                                        uint64_t block_row_last,
                                                        BlockFixedSegCache &s_cache) {
     const uint32_t tid = threadIdx.x;
-    if (tid < num_cols && tid < kCompFixedMaxInputs) {
-        const CompressedFixedColDev &c = cols[tid];
-        if (c.is_compressed != 0u && c.num_segs > 0u) {
-            const uint32_t si = CompFindSegForRow(c.d_segs, c.num_segs, block_row0);
-            const auto seg = c.d_segs[si];
-            if (block_row0 >= seg.row_start &&
-                block_row_last < seg.row_start + static_cast<uint64_t>(seg.row_count)) {
-                s_cache.segs[tid] = seg;
-                s_cache.uniform[tid] = 1u;
-            } else {
-                s_cache.uniform[tid] = 0u;
+    if (tid < kCompFixedMaxInputs) {
+        s_cache.uniform[tid] = 0u;
+        s_cache.dfor_cand[tid] = 0u;
+        s_cache.dfor_slot[tid] = 0xFFu;
+        if (tid < num_cols) {
+            const CompressedFixedColDev &c = cols[tid];
+            if (c.is_compressed != 0u && c.num_segs > 0u) {
+                const uint32_t si = CompFindSegForRow(c.d_segs, c.num_segs, block_row0);
+                const auto seg = c.d_segs[si];
+                if (block_row0 >= seg.row_start &&
+                    block_row_last < seg.row_start + static_cast<uint64_t>(seg.row_count)) {
+                    s_cache.segs[tid] = seg;
+                    s_cache.uniform[tid] = 1u;
+                    if (seg.encoding == TENZZA_FIXED_SEG_BITPACKING) {
+                        const uint32_t lr0 = static_cast<uint32_t>(block_row0 - seg.row_start);
+                        const uint32_t lr1 = static_cast<uint32_t>(block_row_last - seg.row_start);
+                        const uint32_t g0 = lr0 / kCompBpGroupSize;
+                        const uint32_t g1 = lr1 / kCompBpGroupSize;
+                        if (g0 == g1) {
+                            const uint8_t *seg_base = c.d_payload + seg.payload_off;
+                            const uint32_t enc =
+                                CompReadU32(seg_base + seg.aux_off - (g0 + 1u) * 4u);
+                            if (static_cast<uint8_t>(enc >> 24u) == TENZZA_BP_DELTA_FOR) {
+                                const uint32_t off = enc & 0x00FFFFFFu;
+                                const uint8_t w = seg.src_width;
+                                uint32_t bw =
+                                    static_cast<uint32_t>(CompReadRawU(seg_base + off + w, w));
+                                const uint32_t max_bits = static_cast<uint32_t>(w) * 8u;
+                                if (bw > max_bits) bw = max_bits;
+                                if (bw > 0u) {
+                                    const uint32_t gi1 = lr1 - g0 * kCompBpGroupSize;
+                                    s_cache.dfor_cand[tid] = 1u;
+                                    s_cache.dfor_cand_group[tid] = g0;
+                                    s_cache.dfor_cand_bw[tid] = static_cast<uint8_t>(bw);
+                                    s_cache.dfor_cand_packed_off[tid] = off + 3u * w;
+                                    s_cache.dfor_cand_num_subs[tid] =
+                                        static_cast<uint8_t>((gi1 >> 5u) + 1u);
+                                }
+                            }
+                        }
+                    }
+                }
             }
-        } else {
-            s_cache.uniform[tid] = 0u;
         }
     }
     __syncthreads();
+
+    uint8_t cand_cols[kCompFixedMaxDeltaForSlots];
+    uint32_t num_dfor = 0u;
+    const uint32_t lim = (num_cols < kCompFixedMaxInputs) ? num_cols : kCompFixedMaxInputs;
+    for (uint32_t c_idx = 0u; c_idx < lim; ++c_idx) {
+        if (s_cache.dfor_cand[c_idx] != 0u && num_dfor < kCompFixedMaxDeltaForSlots) {
+            cand_cols[num_dfor++] = static_cast<uint8_t>(c_idx);
+        }
+    }
+    if (num_dfor == 0u) return;
+
+    for (uint32_t slot = 0u; slot < num_dfor; ++slot) {
+        const uint32_t c_idx = static_cast<uint32_t>(cand_cols[slot]);
+        const uint32_t num_subs = static_cast<uint32_t>(s_cache.dfor_cand_num_subs[c_idx]);
+        const uint32_t bw = static_cast<uint32_t>(s_cache.dfor_cand_bw[c_idx]);
+        const uint8_t *packed = cols[c_idx].d_payload + s_cache.segs[c_idx].payload_off +
+                                s_cache.dfor_cand_packed_off[c_idx];
+
+        if (tid == 0u) {
+            s_cache.dfor_slot[c_idx] = static_cast<uint8_t>(slot);
+            s_cache.dfor_group[slot] = s_cache.dfor_cand_group[c_idx];
+            s_cache.dfor_sub_prefix[slot][0] = 0ULL;
+        }
+        if (tid + 1u < num_subs) {
+            const uint8_t *sb_ptr = packed + static_cast<size_t>(tid) * 4u * bw;
+            uint64_t sb_sum = 0ULL;
+            for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                sb_sum += CompExtractBpSubU64(sb_ptr, lane, bw);
+            }
+            s_cache.dfor_sub_prefix[slot][tid + 1u] = sb_sum;
+        }
+        __syncthreads();
+        for (uint32_t off = 1u; off < num_subs; off <<= 1u) {
+            const uint64_t add = (tid < num_subs && tid >= off)
+                                     ? s_cache.dfor_sub_prefix[slot][tid - off]
+                                     : 0ULL;
+            __syncthreads();
+            if (tid < num_subs) {
+                s_cache.dfor_sub_prefix[slot][tid] += add;
+            }
+            __syncthreads();
+        }
+    }
 }
 
 __device__ __forceinline__ void LoadCompressedFixedScalar64Dev(
@@ -236,8 +323,45 @@ __device__ __forceinline__ void LoadCompressedFixedScalar64Dev(
             if (bw > max_bits) bw = max_bits;
             const uint64_t u = CompExtractBpU64(seg_base + off + 2u * w, gi, bw);
             raw = CompExtendRaw(u + frame_raw, w, sgn);
+        } else if (mode == TENZZA_BP_DELTA_FOR) {
+            const uint64_t frame_raw = CompReadRawU(gptr, w);
+            uint32_t bw = static_cast<uint32_t>(CompReadRawU(gptr + w, w));
+            const uint32_t max_bits = static_cast<uint32_t>(w) * 8u;
+            if (bw > max_bits) bw = max_bits;
+            const uint64_t delta_raw = CompReadRawU(gptr + 2u * w, w);
+            const uint64_t base_acc =
+                delta_raw + frame_raw * static_cast<uint64_t>(gi + 1u);
+            if (bw == 0u) {
+                raw = CompExtendRaw(base_acc, w, sgn);
+            } else {
+                const uint8_t *packed = seg_base + off + 3u * w;
+                const uint32_t sb = gi >> 5u;
+                const uint32_t lane = gi & 31u;
+                uint64_t u_sum = 0ULL;
+                bool cache_hit = false;
+                if (cache_opt != nullptr && col_idx < kCompFixedMaxInputs) {
+                    const uint8_t dslot = cache_opt->dfor_slot[col_idx];
+                    if (dslot < kCompFixedMaxDeltaForSlots && cache_opt->dfor_group[dslot] == g) {
+                        u_sum = cache_opt->dfor_sub_prefix[dslot][sb];
+                        cache_hit = true;
+                    }
+                }
+                if (!cache_hit) {
+                    for (uint32_t s = 0u; s < sb; ++s) {
+                        const uint8_t *sb_ptr = packed + static_cast<size_t>(s) * 4u * bw;
+                        for (uint32_t l = 0u; l < 32u; ++l) {
+                            u_sum += CompExtractBpSubU64(sb_ptr, l, bw);
+                        }
+                    }
+                }
+                const uint8_t *sb_ptr = packed + static_cast<size_t>(sb) * 4u * bw;
+                for (uint32_t l = 0u; l <= lane; ++l) {
+                    u_sum += CompExtractBpSubU64(sb_ptr, l, bw);
+                }
+                raw = CompExtendRaw(base_acc + u_sum, w, sgn);
+            }
         } else {
-            // TENZZA_BP_DELTA_FOR or unknown mode -> clean host fallback to lazy flat view.
+            // Unknown bitpacking mode -> clean host fallback to lazy flat view.
             need_fallback_out = true;
             valid_out = false;
             val_out = 0ULL;
@@ -296,8 +420,8 @@ inline int32_t ResolveCompressedOrFlatCol(const TenzzaColumnView &v, uint64_t ro
         auto entry = tenzza::storage::internal::Store().Find(ck);
         if (entry && entry->layout == TENZZA_COL_FIXED_COMP && entry->fixed_comp) {
             const auto &fc = *entry->fixed_comp;
-            // If lazy_flat is already cached in VRAM, or the column contains DELTA_FOR groups
-            // (which require flat unpack), skip direct compressed scanning upfront.
+            // If lazy_flat is already cached in VRAM, prefer reading it directly;
+            // otherwise scan compressed segments directly (including DELTA_FOR).
             const bool want_signed = IsSignedIntDType(dt);
             const bool fc_w_ok =
                 (dt == TENZZA_DTYPE_BOOL)
@@ -305,7 +429,7 @@ inline int32_t ResolveCompressedOrFlatCol(const TenzzaColumnView &v, uint64_t ro
                     : (fc.src_width > 0u && fc.src_width <= want_w &&
                        (fc.is_signed == want_signed ||
                         (!fc.is_signed && want_signed && fc.src_width < want_w)));
-            if (!fc.lazy_flat && !fc.has_delta_for && fc.total_rows >= row_count && fc.num_segs > 0u &&
+            if (!fc.lazy_flat && fc.total_rows >= row_count && fc.num_segs > 0u &&
                 fc.d_segs != nullptr && !IsFloatDType(dt) && fc_w_ok) {
                 bool all_supported = (fc.h_segs.size() == fc.num_segs);
                 uint64_t rle_rows = 0ULL;

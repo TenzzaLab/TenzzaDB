@@ -1451,8 +1451,15 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
     // M5 Routing Hook A: try standalone zero-CALL TinyAlu FIRST (reads FLAT and FIXED_COMP_REF
     // directly without unpack materialization) whenever specializations are enabled and the
     // program fits TinyAlu bounds; seamlessly fall back to E3 VM on TENZZA_ERR_UNSUPPORTED.
+    if (state.disable_specializations &&
+        (state.forced_variant == "expr.tiny_alu" || state.forced_variant == "expr.e5_jit")) {
+        throw NotImplementedException(
+            "INELIGIBLE_FORCED_VARIANT: " + state.forced_variant +
+            " (disabled by TENZZA_DISABLE_SPECIALIZATIONS=1)");
+    }
     const TenzzaExprEvalTinyAluAccessorFn tiny_fn = GetExprEvalTinyAluFn();
-    const bool forced_tiny_alu = (state.forced_variant == "expr.tiny_alu");
+    const bool forced_tiny_alu =
+        !state.disable_specializations && (state.forced_variant == "expr.tiny_alu");
     bool inputs_tiny_ok = (in_views.size() <= 8u);
     for (size_t i = 0u; inputs_tiny_ok && i < in_views.size(); ++i) {
         if (in_views[i].dtype > TENZZA_DTYPE_BOOL) {
@@ -1460,8 +1467,8 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
         }
     }
     const bool try_tiny_alu =
-        (tiny_fn != nullptr) &&
-        (forced_tiny_alu || (!state.disable_specializations && !use_e4 && state.forced_variant.empty())) &&
+        !state.disable_specializations && (tiny_fn != nullptr) &&
+        (forced_tiny_alu || (!use_e4 && state.forced_variant.empty())) &&
         eff_prog.num_instructions > 0u && eff_prog.num_instructions <= 48u &&
         eff_prog.max_live_regs <= 8u && eff_prog.output_reg < 8u &&
         eff_prog.output_dtype <= TENZZA_DTYPE_BOOL && inputs_tiny_ok &&
@@ -1479,20 +1486,23 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
     };
 
     // M7.2 Non-Blocking Async Whole-Stage Expression JIT (E5):
-    // - Explicit forced_variant == "expr.e5_jit" runs with block_for_compile=1 for parity testing.
+    // - Explicit forced_variant == "expr.e5_jit" runs with block_for_compile=1 for parity testing
+    //   when specializations are enabled (and fails closed under TENZZA_DISABLE_SPECIALIZATIONS=1).
     // - Normal mode (!disable_specializations) runs with block_for_compile=0 on FLAT non-VARCHAR
     //   scalar DAGs (including wide DAGs & INT128/DECIMAL(38,s), or >= 6 instrs & >= 4096 rows),
     //   returning TENZZA_EXPR_JIT_MISS_ENQUEUED in <20us on cold misses and executing compiled
     //   kernels on warm / literal-perturbed hits.
     const TenzzaExprJitEvalAccessorFn jit_fn = GetExprJitEvalFn();
-    const bool forced_e5_jit = (state.forced_variant == "expr.e5_jit");
+    const bool forced_e5_jit =
+        !state.disable_specializations && (state.forced_variant == "expr.e5_jit");
     const bool jit_scalar_output =
         (out_dtype != TENZZA_DTYPE_VARCHAR) &&
         ((eff_prog.flags & TENZZA_EXPR_PROG_FLAG_PRODUCES_VARCHAR) == 0u);
     const bool try_e5_jit =
-        (jit_fn != nullptr) && eff_prog.num_instructions > 0u && jit_scalar_output &&
+        !state.disable_specializations && (jit_fn != nullptr) &&
+        eff_prog.num_instructions > 0u && jit_scalar_output &&
         (forced_e5_jit ||
-         (!state.disable_specializations && state.forced_variant.empty() &&
+         (state.forced_variant.empty() &&
           !any_fixed_store_ref &&
           (!try_tiny_alu || (n >= 4096ULL && eff_prog.num_instructions >= 6u))));
 

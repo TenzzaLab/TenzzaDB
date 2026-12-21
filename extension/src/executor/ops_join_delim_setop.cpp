@@ -775,11 +775,7 @@ DeviceTable ExecuteDelimJoinNode(ExecRuntimeState &state, const ExecNode &node) 
         all_delim_cols.push_back(static_cast<idx_t>(i));
     }
     if (producer_table.has_filter_bitmask) {
-        raw_delim.has_filter_bitmask = true;
-        raw_delim.filter_bitmask = producer_table.filter_bitmask.Share();
-        raw_delim.has_filter_surviving_count = producer_table.has_filter_surviving_count;
-        raw_delim.filter_surviving_count = producer_table.filter_surviving_count;
-        EnsureCompactedOnGpu(raw_delim, state.device_id);
+        ShareFilterBitmaskMeta(producer_table, raw_delim);
     }
 
     DeviceTable dedup_delim = DeduplicateTableOnGpu(state, raw_delim, all_delim_cols);
@@ -1000,7 +996,7 @@ DeviceTable ExecuteSetOpNode(ExecRuntimeState &state, const ExecNode &node) {
         throw NotImplementedException("Unsupported SQL set operation kind");
     }
 
-    if (kind == TENZZA_SETOP_UNION_ALL && ncols > TENZZA_WINDOW_MAX_KEYS) {
+    if (kind == TENZZA_SETOP_UNION_ALL) {
         std::vector<DeviceTable> parts;
         parts.push_back(std::move(lhs));
         parts.push_back(std::move(rhs));

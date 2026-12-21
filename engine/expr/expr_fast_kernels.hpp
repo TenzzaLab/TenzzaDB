@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 namespace tenzza::expr::fast {
@@ -103,25 +104,54 @@ __device__ __forceinline__ void SetReg8(uint64_t &r0, uint64_t &r1, uint64_t &r2
     }
 }
 
-__device__ __forceinline__ void PackFastBits256(uint8_t *s_bits, uint8_t bit_val,
+// Portable wave-ballot LSB-first bitmask packer (256 rows -> 4 uint64_t words).
+// Caller provides a double-buffered `s_warp_masks` (8 x uint32_t per phase) and
+// passes bit_val = 0 for out-of-range rows so all threads execute unconditionally.
+__device__ __forceinline__ void PackFastBits256(uint32_t *s_warp_masks, uint8_t bit_val,
                                                 uint64_t block_row, uint64_t total_rows,
                                                 uint64_t *dst_bits) {
-    if (!dst_bits) return;
+    if (dst_bits == nullptr) return;
     const uint32_t tid = threadIdx.x;
-    s_bits[tid] = bit_val;
+    const int pred = (bit_val != 0u) ? 1 : 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (warpSize == 64) {
+        const uint64_t word = static_cast<uint64_t>(__ballot(pred));
+        if ((tid & 63u) == 0u) {
+            const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid >> 6u);
+            if ((word_idx << 6u) < total_rows) {
+                dst_bits[word_idx] = word;
+            }
+        }
+    } else {
+        const uint32_t m = static_cast<uint32_t>(__ballot(pred));
+        if ((tid & 31u) == 0u) {
+            s_warp_masks[tid >> 5u] = m;
+        }
+        __syncthreads();
+        if (tid < 4u) {
+            const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid);
+            if ((word_idx << 6u) < total_rows) {
+                const uint64_t lo = static_cast<uint64_t>(s_warp_masks[tid * 2u]);
+                const uint64_t hi = static_cast<uint64_t>(s_warp_masks[tid * 2u + 1u]);
+                dst_bits[word_idx] = lo | (hi << 32u);
+            }
+        }
+    }
+#else
+    const uint32_t m = __ballot_sync(0xFFFFFFFFu, pred);
+    if ((tid & 31u) == 0u) {
+        s_warp_masks[tid >> 5u] = m;
+    }
     __syncthreads();
     if (tid < 4u) {
         const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid);
         if ((word_idx << 6u) < total_rows) {
-            uint64_t word = 0ULL;
-            const uint32_t base = tid * 64u;
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                if (s_bits[base + b] != 0u) word |= (1ULL << b);
-            }
-            dst_bits[word_idx] = word;
+            const uint64_t lo = static_cast<uint64_t>(s_warp_masks[tid * 2u]);
+            const uint64_t hi = static_cast<uint64_t>(s_warp_masks[tid * 2u + 1u]);
+            dst_bits[word_idx] = lo | (hi << 32u);
         }
     }
-    __syncthreads();
+#endif
 }
 
 __device__ __forceinline__ void LoadSharedProgramAndCols(
@@ -581,7 +611,7 @@ __global__ void EvalVmFastSharedKernel(const TenzzaExprProgramDesc *__restrict__
     __shared__ tenzza::expr::ExprProgramMeta s_meta;
     __shared__ tenzza::expr::CompressedFixedColDev s_cols[kFastMaxInlineCols];
     __shared__ tenzza::expr::BlockFixedSegCache s_seg_cache;
-    __shared__ uint8_t s_bits[kFastBlockThreads];
+    __shared__ uint32_t s_warp_masks[2][8];
 
     LoadSharedProgramAndCols(d_prog, d_meta, d_cols, num_inputs, s_prog, s_meta, s_cols);
 
@@ -630,7 +660,7 @@ __global__ void EvalVmFastSharedKernel(const TenzzaExprProgramDesc *__restrict__
                 }
             }
         }
-        PackFastBits256(s_bits, b0, base, row_count, dst_valid);
+        PackFastBits256(s_warp_masks[0], b0, base, row_count, dst_valid);
 
         // Second 256 rows: [base + 256, base + 512)
         const uint64_t base1 = base + kFastBlockThreads;
@@ -657,7 +687,14 @@ __global__ void EvalVmFastSharedKernel(const TenzzaExprProgramDesc *__restrict__
                     }
                 }
             }
-            PackFastBits256(s_bits, b1, base1, row_count, dst_valid);
+            PackFastBits256(s_warp_masks[1], b1, base1, row_count, dst_valid);
+        }
+        if (has_compressed != 0u) {
+            bool need_sync = (dst_valid == nullptr);
+#if defined(__HIP_PLATFORM_AMD__)
+            if (warpSize == 64) need_sync = true;
+#endif
+            if (need_sync) __syncthreads();
         }
     }
 
@@ -666,9 +703,75 @@ __global__ void EvalVmFastSharedKernel(const TenzzaExprProgramDesc *__restrict__
     if (l_fb != 0u) atomicOr(&d_flags[2], 1u);
 }
 
+struct FastVmFenceEventPool {
+    static constexpr size_t kMaxCachedEvents = 64u;
+    std::mutex mu;
+    std::vector<hipEvent_t> free_events;
+};
+
+inline FastVmFenceEventPool &FastFenceEventPool() {
+    static auto *pool = new FastVmFenceEventPool();
+    return *pool;
+}
+
+inline hipEvent_t AcquireFastFenceEvent(int32_t device_id) {
+    if (device_id == 0) {
+        auto &pool = FastFenceEventPool();
+        std::lock_guard<std::mutex> lk(pool.mu);
+        if (!pool.free_events.empty()) {
+            hipEvent_t ev = pool.free_events.back();
+            pool.free_events.pop_back();
+            return ev;
+        }
+    }
+    hipEvent_t ev = nullptr;
+    if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess) {
+        (void)hipGetLastError();
+        return nullptr;
+    }
+    return ev;
+}
+
+inline void ReleaseFastFenceEvent(hipEvent_t ev, int32_t device_id) {
+    if (ev == nullptr) return;
+    if (device_id == 0 && hipEventQuery(ev) == hipSuccess) {
+        auto &pool = FastFenceEventPool();
+        std::lock_guard<std::mutex> lk(pool.mu);
+        if (pool.free_events.size() < FastVmFenceEventPool::kMaxCachedEvents) {
+            pool.free_events.push_back(ev);
+            return;
+        }
+    } else {
+        (void)hipGetLastError();
+    }
+    (void)hipEventDestroy(ev);
+}
+
+struct FastDefaultStreamFence {
+    hipEvent_t ev = nullptr;
+    int32_t dev_id = -1;
+    bool Wait(hipStream_t stream, int32_t device_id) {
+        dev_id = device_id;
+        ev = AcquireFastFenceEvent(dev_id);
+        if (ev == nullptr) return false;
+        if (hipEventRecord(ev, nullptr) != hipSuccess ||
+            hipStreamWaitEvent(stream, ev, 0u) != hipSuccess) {
+            (void)hipGetLastError();
+            return false;
+        }
+        return true;
+    }
+    ~FastDefaultStreamFence() {
+        if (ev != nullptr) {
+            ReleaseFastFenceEvent(ev, dev_id);
+            ev = nullptr;
+        }
+    }
+};
+
 // Dispatches register-cached / compressed-direct / direct-bitmask E3 fixed VM.
 // Returns TENZZA_EXPR_OK on completion, or a negative TenzzaExprStatus on error, or `1` if a
-// compressed column hit DELTA_FOR and requires flat fallback.
+// compressed column hit an unknown encoding and requires flat fallback.
 inline int32_t DispatchFastVmFixed(const TenzzaExprProgramDesc *prog,
                                    const tenzza::expr::ExprProgramMeta &meta,
                                    const TenzzaColumnView *inputs, uint32_t num_inputs,
@@ -720,20 +823,15 @@ inline int32_t DispatchFastVmFixed(const TenzzaExprProgramDesc *prog,
                              align_up(sizeof(tenzza::expr::ExprProgramMeta), 64u) +
                              align_up(cols_bytes, 64u) + 64u;
 
+    FastDefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, need_dev,
                                                    device_id);
     if (!sc || !sc.Ensure(need_dev, need_host, device_id)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
     hipStream_t stream = sc.stream();
 
-    hipEvent_t ev = nullptr;
-    if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess ||
-        hipEventRecord(ev, nullptr) != hipSuccess ||
-        hipStreamWaitEvent(stream, ev, 0u) != hipSuccess) {
-        if (ev) (void)hipEventDestroy(ev);
-        (void)hipGetLastError();
+    if (!fence.Wait(stream, device_id)) {
         return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
     }
-    (void)hipEventDestroy(ev);
 
     uint8_t *d_ptr = sc.d_base();
     auto *d_prog = reinterpret_cast<TenzzaExprProgramDesc *>(d_ptr);
@@ -820,25 +918,51 @@ namespace tenzza::expr::strftime {
 
 constexpr uint32_t kStrftimeBlockThreads = 256u;
 
-__device__ inline void PackBlockValidBits256(uint8_t *s_valid, uint8_t valid_flag,
+__device__ inline void PackBlockValidBits256(uint32_t *s_warp_masks, uint8_t valid_flag,
                                              uint64_t block_row, uint64_t total_rows,
                                              uint64_t *dst_valid) {
     if (dst_valid == nullptr) return;
     const uint32_t tid = threadIdx.x;
-    s_valid[tid] = valid_flag;
+    const int pred = (valid_flag != 0u) ? 1 : 0;
+#if defined(__HIP_PLATFORM_AMD__)
+    if (warpSize == 64) {
+        const uint64_t word = static_cast<uint64_t>(__ballot(pred));
+        if ((tid & 63u) == 0u) {
+            const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid >> 6u);
+            if ((word_idx << 6u) < total_rows) {
+                dst_valid[word_idx] = word;
+            }
+        }
+    } else {
+        const uint32_t m = static_cast<uint32_t>(__ballot(pred));
+        if ((tid & 31u) == 0u) {
+            s_warp_masks[tid >> 5u] = m;
+        }
+        __syncthreads();
+        if (tid < 4u) {
+            const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid);
+            if ((word_idx << 6u) < total_rows) {
+                const uint64_t lo = static_cast<uint64_t>(s_warp_masks[tid * 2u]);
+                const uint64_t hi = static_cast<uint64_t>(s_warp_masks[tid * 2u + 1u]);
+                dst_valid[word_idx] = lo | (hi << 32u);
+            }
+        }
+    }
+#else
+    const uint32_t m = __ballot_sync(0xFFFFFFFFu, pred);
+    if ((tid & 31u) == 0u) {
+        s_warp_masks[tid >> 5u] = m;
+    }
     __syncthreads();
     if (tid < 4u) {
         const uint64_t word_idx = (block_row >> 6u) + static_cast<uint64_t>(tid);
         if ((word_idx << 6u) < total_rows) {
-            uint64_t word = 0ULL;
-            const uint32_t base = tid * 64u;
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                if (s_valid[base + b] != 0u) word |= (1ULL << b);
-            }
-            dst_valid[word_idx] = word;
+            const uint64_t lo = static_cast<uint64_t>(s_warp_masks[tid * 2u]);
+            const uint64_t hi = static_cast<uint64_t>(s_warp_masks[tid * 2u + 1u]);
+            dst_valid[word_idx] = lo | (hi << 32u);
         }
     }
-    __syncthreads();
+#endif
 }
 
 enum StrftimeTokKind : uint8_t {
@@ -1195,13 +1319,14 @@ __device__ __forceinline__ bool TemporalIn4DigitYearRange(bool is_date, uint64_t
 __global__ __launch_bounds__(kStrftimeBlockThreads) void StrftimeConstWidthKernel(
     tenzza::expr::ExprDeviceCol col, StrftimeProg prog, uint64_t row_count, uint32_t *dst_offsets,
     uint32_t *dst_lengths, uint64_t *dst_valid, uint8_t *dst_chars, uint32_t *d_fallback) {
-    __shared__ uint8_t s_valid[kStrftimeBlockThreads];
+    __shared__ uint32_t s_warp_masks[2][8];
     const uint32_t tid = threadIdx.x;
     const uint32_t w = static_cast<uint32_t>(prog.const_width);
     if (blockIdx.x == 0u && tid == 0u) dst_offsets[row_count] = static_cast<uint32_t>(row_count * w);
     const bool is_date = (col.dtype == TENZZA_DTYPE_I32);
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kStrftimeBlockThreads;
     uint32_t local_fb = 0u;
+    uint32_t pack_phase = 0u;
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kStrftimeBlockThreads;
          block_row < row_count; block_row += block_stride) {
         const uint64_t row = block_row + tid;
@@ -1220,7 +1345,8 @@ __global__ __launch_bounds__(kStrftimeBlockThreads) void StrftimeConstWidthKerne
                 local_fb = 1u;
             }
         }
-        PackBlockValidBits256(s_valid, vf, block_row, row_count, dst_valid);
+        PackBlockValidBits256(s_warp_masks[pack_phase & 1u], vf, block_row, row_count, dst_valid);
+        pack_phase ^= 1u;
     }
     if (local_fb != 0u) atomicOr(d_fallback, 1u);
 }
@@ -1229,7 +1355,7 @@ __global__ __launch_bounds__(kStrftimeBlockThreads) void StrftimePass1Kernel(
     tenzza::expr::ExprDeviceCol col, StrftimeProg prog, uint64_t row_count, uint32_t *d_len_scratch,
     uint32_t *dst_lengths, uint64_t *dst_valid, uint32_t *d_any_null,
     unsigned long long *d_total_bytes) {
-    __shared__ uint8_t s_valid[kStrftimeBlockThreads];
+    __shared__ uint32_t s_warp_masks[2][8];
     __shared__ uint64_t s_bytes[kStrftimeBlockThreads];
 
     const uint32_t tid = threadIdx.x;
@@ -1239,6 +1365,7 @@ __global__ __launch_bounds__(kStrftimeBlockThreads) void StrftimePass1Kernel(
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kStrftimeBlockThreads;
     uint32_t local_null = 0u;
     uint64_t thread_bytes = 0ULL;
+    uint32_t pack_phase = 0u;
 
     for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kStrftimeBlockThreads;
          block_row < row_count; block_row += block_stride) {
@@ -1261,7 +1388,8 @@ __global__ __launch_bounds__(kStrftimeBlockThreads) void StrftimePass1Kernel(
             d_len_scratch[row] = len;
             if (dst_lengths != nullptr) dst_lengths[row] = len;
         }
-        PackBlockValidBits256(s_valid, vf, block_row, row_count, dst_valid);
+        PackBlockValidBits256(s_warp_masks[pack_phase & 1u], vf, block_row, row_count, dst_valid);
+        pack_phase ^= 1u;
     }
 
     s_bytes[tid] = thread_bytes;

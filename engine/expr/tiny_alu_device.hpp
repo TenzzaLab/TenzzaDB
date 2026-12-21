@@ -56,6 +56,7 @@ enum TinyAluOpV2 : uint8_t {
     TINY2_F64_ROUND_OP = 31,   // aux: 0=FLOOR,1=CEIL,2=TRUNC
     TINY2_DEC64_DIV_K = 32,    // s1=div_idx, s2=is_i32_dst, aux=scale (0..18), imm=max_abs
     TINY2_EPOCH_MS = 33,       // s1=src_dt
+    TINY2_IN_BITSET64 = 34,    // s0=val, s1=div_idx(base) or 0xFF(base=0), aux bit0=is_not, imm=mask
 };
 
 struct TinyMagicDiv64V2 {
@@ -686,6 +687,13 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
             }
             break;
         }
+        case TINY2_IN_BITSET64: {
+            const uint64_t base = (ins.s1 < kTinyV2MaxDivs) ? p.divs[ins.s1].d : 0ULL;
+            const uint64_t diff = a - base;
+            const bool in_set = (diff < 64ULL) && (((ins.imm >> diff) & 1ULL) != 0ULL);
+            out = ((ins.aux & 1u) != 0u) ? (in_set ? 0ULL : 1ULL) : (in_set ? 1ULL : 0ULL);
+            break;
+        }
         default:
             need_fallback_out = true;
             return false;
@@ -867,6 +875,24 @@ inline bool TryCompileTinyAluProgV2(const TenzzaExprProgramDesc &prog,
     bool r_cvalid[8]{};
     uint64_t r_cval[8]{};
     uint8_t r_sf64[8]{};
+    uint32_t r_ver[8]{};
+
+    struct InSetTrack {
+        bool active = false;
+        uint8_t lhs_reg = 0u;
+        uint8_t is_not = 0u;
+        uint8_t is_unsigned = 0u;
+        uint32_t lhs_ver = 0u;
+        uint64_t min_raw = 0ULL;
+        uint64_t max_raw = 0ULL;
+        uint64_t mask = 0ULL;
+    };
+    InSetTrack r_in[8]{};
+    uint64_t bitset_base[kTinyV2MaxInstrs]{};
+    bool bitset_zero_ok[kTinyV2MaxInstrs]{};
+    TinyAluInstrV2 raw_instrs[kTinyV2MaxInstrs]{};
+    bool has_dec_div = false;
+    bool any_bitset_fused = false;
 
     for (uint16_t pc = 0u; pc < prog.num_instructions; ++pc) {
         const TenzzaExprInstr &ins = prog.instructions[pc];
@@ -889,6 +915,7 @@ inline bool TryCompileTinyAluProgV2(const TenzzaExprProgramDesc &prog,
         bool dst_cvalid = false;
         uint64_t dst_cval = 0ULL;
         uint8_t dst_sf64 = 0u;
+        InSetTrack dst_in{};
 
         switch (ins.opcode) {
         case TENZZA_EOP_COLUMN:
@@ -916,6 +943,7 @@ inline bool TryCompileTinyAluProgV2(const TenzzaExprProgramDesc &prog,
             dst_cval = r_cval[s0];
             dst_cvalid = r_cvalid[s0];
             dst_sf64 = r_sf64[s0];
+            dst_in = r_in[s0];
             break;
         case TENZZA_EOP_ADD:
         case TENZZA_EOP_SUBTRACT:
@@ -1029,6 +1057,7 @@ inline bool TryCompileTinyAluProgV2(const TenzzaExprProgramDesc &prog,
             ti.aux = static_cast<uint8_t>(scale);
             ti.imm = ma;
             ti.use_mask = 1u;
+            has_dec_div = true;
             break;
         }
         case TENZZA_EOP_EQUAL:
@@ -1044,18 +1073,81 @@ inline bool TryCompileTinyAluProgV2(const TenzzaExprProgramDesc &prog,
             else if (IsUnsignedIntDType(s0_dt) || s0_dt == TENZZA_DTYPE_BOOL) ti.op = TINY2_CMP_U;
             else if (s0_dt == TENZZA_DTYPE_F64) ti.op = TINY2_CMP_F64;
             else return false;
+            if ((ti.op == TINY2_CMP_S || (ti.op == TINY2_CMP_U && s0_dt != TENZZA_DTYPE_BOOL)) &&
+                (ti.aux == 0u || ti.aux == 1u)) {
+                const bool c0 = r_const[s0] && r_cvalid[s0];
+                const bool c1 = r_const[s1] && r_cvalid[s1];
+                if (c0 != c1) {
+                    const uint8_t lhs_r = c0 ? s1 : s0;
+                    const uint8_t c_r = c0 ? s0 : s1;
+                    dst_in.active = true;
+                    dst_in.lhs_reg = lhs_r;
+                    dst_in.is_not = (ti.aux == 1u) ? 1u : 0u;
+                    dst_in.is_unsigned = (ti.op == TINY2_CMP_U) ? 1u : 0u;
+                    dst_in.lhs_ver = r_ver[lhs_r];
+                    dst_in.min_raw = r_cval[c_r];
+                    dst_in.max_raw = r_cval[c_r];
+                    dst_in.mask = 1ULL;
+                }
+            }
             break;
         }
         case TENZZA_EOP_AND:
+        case TENZZA_EOP_OR: {
             if (s0 >= 8u || s1 >= 8u) return false;
-            ti.op = TINY2_AND;
+            ti.op = (ins.opcode == TENZZA_EOP_AND) ? TINY2_AND : TINY2_OR;
             ti.use_mask = 0x80u;
+            raw_instrs[pc] = ti;
+            const uint8_t want_not = (ins.opcode == TENZZA_EOP_AND) ? 1u : 0u;
+            if (r_in[s0].active && r_in[s1].active &&
+                r_in[s0].lhs_reg == r_in[s1].lhs_reg &&
+                r_in[s0].lhs_ver == r_in[s1].lhs_ver &&
+                r_ver[r_in[s0].lhs_reg] == r_in[s0].lhs_ver &&
+                r_in[s0].is_not == want_not && r_in[s1].is_not == want_not &&
+                r_in[s0].is_unsigned == r_in[s1].is_unsigned) {
+                const bool is_u = (r_in[s0].is_unsigned != 0u);
+                uint64_t new_min = 0ULL;
+                uint64_t new_max = 0ULL;
+                if (is_u) {
+                    new_min = (r_in[s0].min_raw < r_in[s1].min_raw) ? r_in[s0].min_raw
+                                                                    : r_in[s1].min_raw;
+                    new_max = (r_in[s0].max_raw > r_in[s1].max_raw) ? r_in[s0].max_raw
+                                                                    : r_in[s1].max_raw;
+                } else {
+                    const int64_t mn0 = static_cast<int64_t>(r_in[s0].min_raw);
+                    const int64_t mx0 = static_cast<int64_t>(r_in[s0].max_raw);
+                    const int64_t mn1 = static_cast<int64_t>(r_in[s1].min_raw);
+                    const int64_t mx1 = static_cast<int64_t>(r_in[s1].max_raw);
+                    new_min = static_cast<uint64_t>((mn0 < mn1) ? mn0 : mn1);
+                    new_max = static_cast<uint64_t>((mx0 > mx1) ? mx0 : mx1);
+                }
+                const uint64_t span = new_max - new_min;
+                if (span < 64ULL) {
+                    const uint32_t sh0 = static_cast<uint32_t>(r_in[s0].min_raw - new_min);
+                    const uint32_t sh1 = static_cast<uint32_t>(r_in[s1].min_raw - new_min);
+                    const uint64_t merged_mask = (r_in[s0].mask << sh0) | (r_in[s1].mask << sh1);
+                    const bool zero_ok =
+                        is_u ? (new_max < 64ULL)
+                             : (static_cast<int64_t>(new_min) >= 0LL &&
+                                static_cast<int64_t>(new_max) < 64LL);
+                    ti.op = TINY2_IN_BITSET64;
+                    ti.s0 = r_in[s0].lhs_reg;
+                    ti.s1 = 0xFFu;
+                    ti.s2 = 0u;
+                    ti.aux = want_not;
+                    ti.use_mask = 1u;
+                    ti.imm = merged_mask;
+                    bitset_base[pc] = new_min;
+                    bitset_zero_ok[pc] = zero_ok;
+                    dst_in = r_in[s0];
+                    dst_in.min_raw = new_min;
+                    dst_in.max_raw = new_max;
+                    dst_in.mask = merged_mask;
+                    any_bitset_fused = true;
+                }
+            }
             break;
-        case TENZZA_EOP_OR:
-            if (s0 >= 8u || s1 >= 8u) return false;
-            ti.op = TINY2_OR;
-            ti.use_mask = 0x80u;
-            break;
+        }
         case TENZZA_EOP_NOT:
             if (s0 >= 8u) return false;
             ti.op = TINY2_NOT;
@@ -1259,14 +1351,104 @@ inline bool TryCompileTinyAluProgV2(const TenzzaExprProgramDesc &prog,
             return false;
         }
 
+        if (ti.op != TINY2_IN_BITSET64) {
+            raw_instrs[pc] = ti;
+        }
         out.instrs[pc] = ti;
         r_const[dst] = dst_const;
         r_cvalid[dst] = dst_cvalid;
         r_cval[dst] = dst_cval;
         r_sf64[dst] = dst_sf64;
+        r_in[dst] = dst_in;
+        r_ver[dst] += 1u;
     }
 
-    out.num_instrs = prog.num_instructions;
+    uint16_t final_num_instrs = prog.num_instructions;
+    if (any_bitset_fused) {
+        bool keep[kTinyV2MaxInstrs]{};
+        uint8_t live = static_cast<uint8_t>(1u << prog.output_reg);
+        for (int32_t pc = static_cast<int32_t>(prog.num_instructions) - 1; pc >= 0; --pc) {
+            const TinyAluInstrV2 &ti = out.instrs[pc];
+            const bool pure_dce =
+                (ti.op == TINY2_CONST || ti.op == TINY2_CMP_S || ti.op == TINY2_CMP_U ||
+                 ti.op == TINY2_OR || ti.op == TINY2_AND || ti.op == TINY2_IN_BITSET64);
+            if (!has_dec_div && pure_dce && ((live >> ti.dst) & 1u) == 0u) {
+                keep[pc] = false;
+                continue;
+            }
+            keep[pc] = true;
+            live &= static_cast<uint8_t>(~(1u << ti.dst));
+            switch (ti.op) {
+            case TINY2_COL:
+            case TINY2_CONST:
+                break;
+            case TINY2_MOV:
+            case TINY2_NOT:
+            case TINY2_NULL_TEST:
+            case TINY2_CAST_INT_DEC:
+            case TINY2_CAST_DEC_F64:
+            case TINY2_CAST_TO_F64:
+            case TINY2_CAST_INT_CHK:
+            case TINY2_UNARY_S:
+            case TINY2_TEMPORAL:
+            case TINY2_F64_ROUND_OP:
+            case TINY2_DEC64_DIV_K:
+            case TINY2_EPOCH_MS:
+            case TINY2_IN_BITSET64:
+                live |= static_cast<uint8_t>(1u << ti.s0);
+                break;
+            case TINY2_BITWISE:
+                live |= static_cast<uint8_t>(1u << ti.s0);
+                if (ti.aux != 3u) live |= static_cast<uint8_t>(1u << ti.s1);
+                break;
+            case TINY2_CASE:
+                live |= static_cast<uint8_t>(1u << ti.s0);
+                live |= static_cast<uint8_t>(1u << ti.s1);
+                live |= static_cast<uint8_t>(1u << ti.s2);
+                break;
+            default:
+                live |= static_cast<uint8_t>(1u << ti.s0);
+                live |= static_cast<uint8_t>(1u << ti.s1);
+                break;
+            }
+        }
+        bool divs_ok = true;
+        TinyAluInstrV2 compacted[kTinyV2MaxInstrs]{};
+        uint16_t out_pc = 0u;
+        const uint8_t saved_num_divs = num_divs;
+        for (uint16_t pc = 0u; pc < prog.num_instructions; ++pc) {
+            if (!keep[pc]) continue;
+            TinyAluInstrV2 ci = out.instrs[pc];
+            if (ci.op == TINY2_IN_BITSET64) {
+                if (bitset_zero_ok[pc]) {
+                    ci.s1 = 0xFFu;
+                    ci.imm <<= static_cast<uint32_t>(bitset_base[pc]);
+                } else {
+                    TinyMagicDiv64V2 bd{};
+                    bd.d = bitset_base[pc];
+                    bd.flags = 0x80u;
+                    uint8_t bidx = 0u;
+                    if (!add_div(bd, bidx)) {
+                        divs_ok = false;
+                        break;
+                    }
+                    ci.s1 = bidx;
+                }
+            }
+            compacted[out_pc++] = ci;
+        }
+        if (divs_ok) {
+            for (uint16_t pc = 0u; pc < out_pc; ++pc) out.instrs[pc] = compacted[pc];
+            final_num_instrs = out_pc;
+        } else {
+            num_divs = saved_num_divs;
+            for (uint16_t pc = 0u; pc < prog.num_instructions; ++pc) {
+                out.instrs[pc] = raw_instrs[pc];
+            }
+        }
+    }
+
+    out.num_instrs = final_num_instrs;
     out.num_inputs = static_cast<uint8_t>(num_inputs);
     out.output_reg = prog.output_reg;
     out.output_dtype = prog.output_dtype;

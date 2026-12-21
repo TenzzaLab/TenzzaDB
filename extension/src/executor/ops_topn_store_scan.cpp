@@ -94,8 +94,8 @@ namespace ops_detail {
 //   3. Decodes/fetches wide payload columns ONLY for the `<= limit_k` winning rows!
 bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_node,
                                  DeviceTable &out_table) {
-    if (topn_node.kind != ExecNodeKind::TOP_N || !topn_node.has_limit ||
-        topn_node.limit_val < 0LL || topn_node.orders.empty() ||
+    if (state.disable_specializations || topn_node.kind != ExecNodeKind::TOP_N ||
+        !topn_node.has_limit || topn_node.limit_val < 0LL || topn_node.orders.empty() ||
         topn_node.orders.size() > TENZZA_SORT_MAX_KEYS || topn_node.children.size() != 1u ||
         !topn_node.children[0]) {
         return false;
@@ -647,8 +647,10 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
                     };
 
                     size_t loaded_end = 0u;
-                    size_t upper_bound_end = rgs.size();
+                    const size_t initial_rgs = rgs.size();
+                    size_t upper_bound_end = initial_rgs;
                     size_t batch_sz = 1u;
+                    size_t batch_idx = 0u;
                     DeviceBuffer carry_rids;
                     uint64_t carry_cnt = 0ULL;
                     bool rg_ok = true;
@@ -813,6 +815,16 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
                                 --upper_bound_end;
                             }
                         }
+                        ++batch_idx;
+                        if (batch_idx >= 3u && loaded_end < upper_bound_end) {
+                            const size_t total_after_loaded = initial_rgs - loaded_end;
+                            const size_t pruned_tail = initial_rgs - upper_bound_end;
+                            if (pruned_tail * 4u < total_after_loaded &&
+                                (upper_bound_end - loaded_end) > 4u) {
+                                rg_ok = false;
+                                break;
+                            }
+                        }
                     }
 
                     if (rg_ok) {
@@ -945,8 +957,25 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
             state.RecordKernelLaunch(1ULL);
         }
 
+        uint64_t pop_surv = 0ULL;
+        const bool have_pop =
+            !d_filter_bits.Empty() &&
+            TryCountBitmaskSetBitsOnGpu(state, d_filter_bits, src.total_rows, pop_surv);
+        if (have_pop && (pop_surv == 0ULL || offset_m >= pop_surv || limit_k == 0ULL)) {
+            if (state.forced_variant.empty() || state.forced_variant == "sort.v2_topn_gpu") {
+                state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
+            }
+            out_table = MakeEmptyTableFromSchema(
+                topn_node.output_types, topn_node.output_bindings, state.device_id);
+            return true;
+        }
+        const bool prefer_compact_fixed_topn =
+            have_pop && !ord_has_varchar &&
+            (pop_surv <= 4194304ULL || pop_surv * 16ULL < src.total_rows);
+
         std::vector<DeviceColumn> ord_in_cols;
-        if (MaterializeSelectedStoreColsOnGpu(state, src, ord_col_specs, nullptr, src.total_rows,
+        if (!prefer_compact_fixed_topn &&
+            MaterializeSelectedStoreColsOnGpu(state, src, ord_col_specs, nullptr, src.total_rows,
                                               resident_refs, ord_in_cols)) {
             DeviceTable ord_in_table;
             ord_in_table.row_count = src.total_rows;
@@ -1022,22 +1051,13 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
             }
         }
 
-        // Filtered TopN symbol declined or order key threw on masked row: reuse `d_filter_bits`
-        // (or `pred_col`) to compact surviving IDs cleanly with zero duplicate filter evaluation.
+        // Filtered TopN declined, selective fixed-key compaction preferred, or order key threw
+        // on masked row: reuse `d_filter_bits` (or `pred_col`) with zero duplicate filter eval.
         const PrimitivesApiTable &papi = GetPrimitivesApi();
         if (!d_filter_bits.Empty()) {
             uint64_t alloc_rows = src.total_rows;
-            uint64_t est_surv = 0ULL;
-            if (TryCountBitmaskSetBitsOnGpu(state, d_filter_bits, src.total_rows, est_surv)) {
-                if (est_surv == 0ULL) {
-                    if (state.forced_variant.empty() || state.forced_variant == "sort.v2_topn_gpu") {
-                        state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
-                    }
-                    out_table = MakeEmptyTableFromSchema(
-                        topn_node.output_types, topn_node.output_bindings, state.device_id);
-                    return true;
-                }
-                alloc_rows = std::min<uint64_t>(est_surv, src.total_rows);
+            if (have_pop) {
+                alloc_rows = std::min<uint64_t>(pop_surv, src.total_rows);
             }
             d_surv_ids.Allocate(alloc_rows * sizeof(uint32_t), state.device_id);
             CheckPrimStatus(papi.select_nonzero(nullptr, d_filter_bits.As<uint64_t>(),
