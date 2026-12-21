@@ -3,7 +3,7 @@
 //   - Mode A0 final block reduction & scalar/INT128 output materialization
 //   - Mode B occupied slot count, compaction, and universal 1..8 key bijective unpack + finalize
 //   - Dictionary-coded key string materialization over the G output groups
-//   - 16,384-row strided N-key NDV sampler into an L2-resident 32K scratch table
+//   - 8,192-row multi-CTA strided N-key NDV sampler into an L2-resident 16K scratch table
 // Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe, zero stack/spill).
 
 #include "fused_agg_finalize.hpp"
@@ -526,7 +526,7 @@ __global__ void FusedDictKeyCopyKernel(const uint32_t *__restrict__ d_codes, uin
 }
 
 // ---------------------------------------------------------------------------
-// 16,384-Row Strided N-Key (1..8) NDV Sampler into 32K L2 Scratch Table
+// 8,192-Row Multi-CTA Strided N-Key (1..8) NDV Sampler into 16K L2 Table
 // ---------------------------------------------------------------------------
 
 __device__ __forceinline__ uint64_t SampleSplitMix64(uint64_t x) {
@@ -562,6 +562,7 @@ __device__ __forceinline__ uint64_t SampleReadFlatVal(const FusedSampleKeyArg &k
 }
 
 __device__ __forceinline__ bool SampleReadKeyDev(const FusedSampleKeyArg &ka, uint64_t row,
+                                                 uint32_t &cached_seg_io,
                                                  uint64_t &val_out, bool &ok_out) {
     if (ka.storage_kind == FusedColStorageKind::DictCodeU32) {
         const uint32_t code = static_cast<const uint32_t *>(ka.flat.data)[row];
@@ -576,7 +577,30 @@ __device__ __forceinline__ bool SampleReadKeyDev(const FusedSampleKeyArg &ka, ui
     if (ka.storage_kind == FusedColStorageKind::CompressedFixed) {
         const auto *segs = reinterpret_cast<const StoreSegDesc *>(ka.comp.d_segs);
         if (ka.comp.num_segs == 0u || segs == nullptr) return false;
-        const StoreSegDesc seg = segs[tenzza::expr::CompFindSegForRow(segs, ka.comp.num_segs, row)];
+        uint32_t seg_idx = cached_seg_io;
+        StoreSegDesc seg{};
+        bool seg_hit = false;
+        if (seg_idx != kFusedEmptyRow && seg_idx < ka.comp.num_segs) {
+            const StoreSegDesc cand = segs[seg_idx];
+            if (row >= cand.row_start &&
+                row < cand.row_start + static_cast<uint64_t>(cand.row_count)) {
+                seg = cand;
+                seg_hit = true;
+            } else if (seg_idx + 1u < ka.comp.num_segs) {
+                const StoreSegDesc nxt = segs[seg_idx + 1u];
+                if (row >= nxt.row_start &&
+                    row < nxt.row_start + static_cast<uint64_t>(nxt.row_count)) {
+                    seg = nxt;
+                    seg_idx = seg_idx + 1u;
+                    seg_hit = true;
+                }
+            }
+        }
+        if (!seg_hit) {
+            seg_idx = tenzza::expr::CompFindSegForRow(segs, ka.comp.num_segs, row);
+            seg = segs[seg_idx];
+        }
+        cached_seg_io = seg_idx;
         if (seg.encoding == TENZZA_FIXED_SEG_CONST_ALL_NULL || seg.valid_kind == TENZZA_VALID_ALL_NULL) {
             ok_out = false;
             val_out = 0ULL;
@@ -632,10 +656,21 @@ __device__ __forceinline__ bool SampleReadKeyDev(const FusedSampleKeyArg &ka, ui
                 const uint64_t d = tenzza::expr::CompReadRawU(gp + 2u * w, w);
                 uint32_t bw = static_cast<uint32_t>(tenzza::expr::CompReadRawU(gp + w, w));
                 if (bw > static_cast<uint32_t>(w) * 8u) bw = static_cast<uint32_t>(w) * 8u;
-                const uint8_t *pk = sb + off + 3u * w;
-                uint64_t acc = d;
-                for (uint32_t k = 0u; k <= gi; ++k) {
-                    acc += f + tenzza::expr::CompExtractBpU64(pk, k, bw);
+                uint64_t acc = d + f * static_cast<uint64_t>(gi + 1u);
+                if (bw > 0u) {
+                    const uint8_t *pk = sb + off + 3u * w;
+                    const uint32_t sb_idx = gi >> 5u;
+                    const uint32_t lane = gi & 31u;
+                    for (uint32_t s = 0u; s < sb_idx; ++s) {
+                        const uint8_t *sbp = pk + static_cast<size_t>(s) * 4u * bw;
+                        for (uint32_t l = 0u; l < 32u; ++l) {
+                            acc += tenzza::expr::CompExtractBpSubU64(sbp, l, bw);
+                        }
+                    }
+                    const uint8_t *sbp = pk + static_cast<size_t>(sb_idx) * 4u * bw;
+                    for (uint32_t l = 0u; l <= lane; ++l) {
+                        acc += tenzza::expr::CompExtractBpSubU64(sbp, l, bw);
+                    }
                 }
                 raw = tenzza::expr::CompExtendRaw(acc, w, sgn);
             } else {
@@ -661,25 +696,40 @@ __device__ __forceinline__ bool SampleReadKeyDev(const FusedSampleKeyArg &ka, ui
     return true;
 }
 
-// Single-CTA 16,384-row sampler using an L2-resident 32K-slot 32-bit scratch table (128 KiB).
-// Zero SMEM pressure (only 4 KiB reduction buffer) and supports 1..8 keys cleanly.
-__global__ void FusedSampleKeysNdvKernel(const FusedSamplePlan *__restrict__ d_plan,
-                                         const uint64_t *__restrict__ d_global_filter,
-                                         uint64_t num_rows,
-                                         uint32_t *__restrict__ d_ht,
-                                         uint32_t *__restrict__ d_out) {
-    __shared__ uint32_t s_red[4u][kFusedBlockThreads];
+// Multi-CTA 8,192-row strided probe kernel into L2-resident 16K scratch table (64 KiB).
+// Uses per-CTA SMEM saturated-key filter (zero SMEM atomics) + per-thread segment cache so
+// hot Zipfian keys avoid L2 CAS serialization and consecutive compressed reads hit O(1).
+__global__ void FusedSampleKeysNdvProbeKernel(const FusedSamplePlan *__restrict__ d_plan,
+                                              const uint64_t *__restrict__ d_global_filter,
+                                              uint64_t num_rows,
+                                              uint32_t *__restrict__ d_ht,
+                                              uint32_t *__restrict__ d_out) {
+    __shared__ uint32_t s_ht[512u];
+    __shared__ uint32_t s_last_seg[kFusedMaxGroupedKeys * kFusedBlockThreads];
+    __shared__ uint32_t s_valid_red[kFusedBlockThreads];
     const uint32_t tid = threadIdx.x;
     const uint32_t nkeys = d_plan->num_keys;
     const uint64_t target = (num_rows < kFusedSampleTargetRows) ? num_rows : kFusedSampleTargetRows;
     const uint64_t step = (target > 1ULL && num_rows > target) ? ((num_rows - 1ULL) / (target - 1ULL)) : 1ULL;
     constexpr uint32_t kMask = kFusedSampleHtSlots - 1u;
 
+    for (uint32_t i = tid; i < 512u; i += kFusedBlockThreads) s_ht[i] = 0u;
+    for (uint32_t k = 0u; k < nkeys; ++k) s_last_seg[k * kFusedBlockThreads + tid] = kFusedEmptyRow;
+    __syncthreads();
+
+    const uint64_t total_threads = static_cast<uint64_t>(gridDim.x) * kFusedBlockThreads;
+    const uint64_t per_thread = (target + total_threads - 1ULL) / total_threads;
+    const uint64_t gid = static_cast<uint64_t>(blockIdx.x) * kFusedBlockThreads + tid;
+    const uint64_t i_begin = gid * per_thread;
+    const uint64_t i_end = (i_begin + per_thread < target) ? (i_begin + per_thread) : target;
+
     uint32_t local_valid = 0u;
     uint32_t local_ovf = 0u;
     uint32_t local_fb = 0u;
+    uint64_t last_sat_h = 0ULL;
+    bool has_last_sat = false;
 
-    for (uint64_t i = tid; i < target; i += kFusedBlockThreads) {
+    for (uint64_t i = i_begin; i < i_end; ++i) {
         uint64_t row = i * step;
         if (row >= num_rows) row = num_rows - 1ULL;
         if (d_global_filter != nullptr) {
@@ -696,7 +746,7 @@ __global__ void FusedSampleKeysNdvKernel(const FusedSamplePlan *__restrict__ d_p
         for (uint32_t k = 0u; k < nkeys; ++k) {
             uint64_t vk = 0ULL;
             bool okk = true;
-            if (!SampleReadKeyDev(d_plan->keys[k], row, vk, okk)) {
+            if (!SampleReadKeyDev(d_plan->keys[k], row, s_last_seg[k * kFusedBlockThreads + tid], vk, okk)) {
                 local_fb = 1u;
                 row_ok = false;
                 break;
@@ -708,8 +758,16 @@ __global__ void FusedSampleKeysNdvKernel(const FusedSamplePlan *__restrict__ d_p
         if (!row_ok) break;
 
         ++local_valid;
+        if (has_last_sat && h == last_sat_h) continue;
         const uint32_t tag = (static_cast<uint32_t>(h >> 34u) | 1u) << 2u;
         uint32_t sl = static_cast<uint32_t>(h) & kMask;
+        const uint32_t s_idx = sl & 511u;
+        const uint32_t sat_word = tag | 3u;
+        if (*reinterpret_cast<const volatile uint32_t *>(&s_ht[s_idx]) == sat_word) {
+            last_sat_h = h;
+            has_last_sat = true;
+            continue;
+        }
         bool placed = false;
         for (uint32_t st = 0u; st < 64u; ++st) {
             uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&d_ht[sl]);
@@ -721,8 +779,13 @@ __global__ void FusedSampleKeysNdvKernel(const FusedSamplePlan *__restrict__ d_p
             if ((cur & ~3u) == tag) {
                 while ((cur & 3u) < 3u) {
                     const uint32_t prev = atomicCAS(&d_ht[sl], cur, tag | ((cur & 3u) + 1u));
-                    if (prev == cur) break;
+                    if (prev == cur) { cur = tag | ((cur & 3u) + 1u); break; }
                     cur = prev;
+                }
+                if ((cur & 3u) == 3u) {
+                    *reinterpret_cast<volatile uint32_t *>(&s_ht[s_idx]) = sat_word;
+                    last_sat_h = h;
+                    has_last_sat = true;
                 }
                 placed = true;
                 break;
@@ -731,38 +794,50 @@ __global__ void FusedSampleKeysNdvKernel(const FusedSamplePlan *__restrict__ d_p
         }
         if (!placed) local_ovf = 1u;
     }
-    __syncthreads();
 
-    uint32_t dist = 0u, f1 = 0u, f2 = 0u;
-    for (uint32_t i = tid; i < kFusedSampleHtSlots; i += kFusedBlockThreads) {
-        const uint32_t c = d_ht[i] & 3u;
-        if (c != 0u) {
-            ++dist;
-            if (c == 1u) ++f1;
-            else if (c == 2u) ++f2;
-        }
-    }
-    s_red[0][tid] = local_valid;
-    s_red[1][tid] = dist;
-    s_red[2][tid] = f1;
-    s_red[3][tid] = f2;
+    s_valid_red[tid] = local_valid;
     if (local_ovf != 0u) atomicOr(&d_out[4], 1u);
     if (local_fb != 0u) atomicOr(&d_out[5], 1u);
+    __syncthreads();
+    for (uint32_t s = kFusedBlockThreads >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) s_valid_red[tid] += s_valid_red[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0u && s_valid_red[0] != 0u) atomicAdd(&d_out[0], s_valid_red[0]);
+}
+
+__global__ void FusedSampleKeysNdvReduceKernel(const uint32_t *__restrict__ d_ht,
+                                               uint32_t *__restrict__ d_out) {
+    __shared__ uint32_t s_red[3u][kFusedBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    const uint4 *ht4 = reinterpret_cast<const uint4 *>(d_ht);
+    uint32_t dist = 0u, f1 = 0u, f2 = 0u;
+    for (uint32_t i = tid; i < (kFusedSampleHtSlots >> 2u); i += kFusedBlockThreads) {
+        const uint4 v = ht4[i];
+        const uint32_t c0 = v.x & 3u, c1 = v.y & 3u, c2 = v.z & 3u, c3 = v.w & 3u;
+        dist += static_cast<uint32_t>(c0 != 0u) + static_cast<uint32_t>(c1 != 0u) +
+                static_cast<uint32_t>(c2 != 0u) + static_cast<uint32_t>(c3 != 0u);
+        f1 += static_cast<uint32_t>(c0 == 1u) + static_cast<uint32_t>(c1 == 1u) +
+              static_cast<uint32_t>(c2 == 1u) + static_cast<uint32_t>(c3 == 1u);
+        f2 += static_cast<uint32_t>(c0 == 2u) + static_cast<uint32_t>(c1 == 2u) +
+              static_cast<uint32_t>(c2 == 2u) + static_cast<uint32_t>(c3 == 2u);
+    }
+    s_red[0][tid] = dist;
+    s_red[1][tid] = f1;
+    s_red[2][tid] = f2;
     __syncthreads();
     for (uint32_t s = kFusedBlockThreads >> 1u; s > 0u; s >>= 1u) {
         if (tid < s) {
             s_red[0][tid] += s_red[0][tid + s];
             s_red[1][tid] += s_red[1][tid + s];
             s_red[2][tid] += s_red[2][tid + s];
-            s_red[3][tid] += s_red[3][tid + s];
         }
         __syncthreads();
     }
     if (tid == 0u) {
-        d_out[0] = s_red[0][0];
-        d_out[1] = s_red[1][0];
-        d_out[2] = s_red[2][0];
-        d_out[3] = s_red[3][0];
+        d_out[1] = s_red[0][0];
+        d_out[2] = s_red[1][0];
+        d_out[3] = s_red[2][0];
     }
 }
 
@@ -819,8 +894,13 @@ void LaunchFusedSampleKeysNdv(hipStream_t stream,
                               uint64_t num_rows,
                               uint32_t *d_ht,
                               uint32_t *d_out) {
-    FusedSampleKeysNdvKernel<<<1u, kFusedBlockThreads, 0, stream>>>(
+    const uint64_t target = (num_rows < kFusedSampleTargetRows) ? num_rows : kFusedSampleTargetRows;
+    if (target == 0ULL) return;
+    const uint32_t probe_blocks = static_cast<uint32_t>(
+        std::min<uint64_t>(16ULL, (target + kFusedBlockThreads - 1ULL) / kFusedBlockThreads));
+    FusedSampleKeysNdvProbeKernel<<<probe_blocks, kFusedBlockThreads, 0, stream>>>(
         d_plan, d_global_filter, num_rows, d_ht, d_out);
+    FusedSampleKeysNdvReduceKernel<<<1u, kFusedBlockThreads, 0, stream>>>(d_ht, d_out);
 }
 
 void LaunchFusedDictKeyLens(hipStream_t stream, uint32_t grid,
@@ -860,27 +940,29 @@ FusedSampleNdvOutcome EvaluateSampleNdvCounters(const uint32_t h_res[6]) {
         return out;
     }
 
-    // Chao1 lower-bound NDV estimate on 16,384 strided samples.
+    // Chao1 lower-bound NDV estimate on 8,192 strided samples.
     uint64_t chao1 = static_cast<uint64_t>(s_dist);
     if (s_f1 > 0u) {
         chao1 += (static_cast<uint64_t>(s_f1) * static_cast<uint64_t>(s_f1)) /
                  (2ULL * std::max<uint64_t>(1ULL, static_cast<uint64_t>(s_f2)));
     }
 
-    // Exact repeat-rate criterion on 16,384 samples:
-    //   G = 14,145 -> s_dist/s_valid <= 59% (accepted cleanly!)
-    //   G = 45,000 -> s_dist/s_valid ~= 83.8% (accepted cleanly!)
-    //   G = 65,536 -> s_dist/s_valid ~= 88.5% (accepted cleanly!)
-    //   G >= 100K..20M -> s_dist/s_valid >= 92.2%..99.95% (rejected in 0.06 ms!)
+    // Calibrated repeat-rate criterion on 8,192 samples:
+    //   G = 9,000  -> s_dist/s_valid <= 65.7% (accepted cleanly!)
+    //   G = 14,145 -> s_dist/s_valid <= 75.9% (accepted cleanly!)
+    //   G = 22,000 -> s_dist/s_valid <= 83.4% (accepted cleanly!)
+    //   G = 45,000 -> s_dist/s_valid <= 91.4% (accepted cleanly!)
+    //   G = 65,536 -> s_dist/s_valid <= 94.0% (accepted cleanly!)
+    //   G >= 100K..20M -> s_dist/s_valid >= 96.0%..99.98% (rejected in ~0.03 ms!)
     if (s_valid >= 256u &&
-        static_cast<uint64_t>(s_dist) * 100ULL >= static_cast<uint64_t>(s_valid) * 92ULL) {
+        static_cast<uint64_t>(s_dist) * 1000ULL >= static_cast<uint64_t>(s_valid) * 955ULL) {
         out.high_card = true;
         return out;
     }
     // Skewed high-card guard: catches power-law multi-million keys where heavy hitters compress
-    // s_dist/s_valid slightly below 92% while >80% of all samples are singletons with Chao1 > 96K.
+    // s_dist/s_valid below 95.5% while >70% of samples are singletons with Chao1 > 96K.
     if (s_valid >= 256u &&
-        static_cast<uint64_t>(s_f1) * 100ULL > static_cast<uint64_t>(s_valid) * 80ULL &&
+        static_cast<uint64_t>(s_f1) * 100ULL > static_cast<uint64_t>(s_valid) * 70ULL &&
         chao1 > 98304ULL) {
         out.high_card = true;
         return out;

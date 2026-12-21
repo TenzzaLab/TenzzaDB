@@ -254,6 +254,7 @@ struct FusedAggStructuralIR {
     uint8_t num_aggs = 0u;
     uint8_t num_dfor_slots = 0u;
     uint8_t smem_reps = 0u;
+    uint8_t smem_bounded_probe = 0u;
     int8_t first_unfiltered_cstar = -1;
     uint16_t num_cols = 0u;
     uint16_t num_comp_cols = 0u;
