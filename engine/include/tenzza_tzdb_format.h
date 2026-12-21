@@ -721,6 +721,60 @@ static inline uint64_t tzdb_unpack_u64(const uint8_t *packed, uint32_t idx, uint
     }
 }
 
+
+/* ============================================================================
+ * M6.1 Writable .tzdb Delta Mode, Delete Vector Bitmask & Manifest Trailer
+ * ============================================================================
+ * Static snapshots (flags & TZDB_FOOTER_FLAG_DELTA_MODE == 0) remain byte-identical.
+ */
+#define TZDB_FOOTER_FLAG_DELTA_MODE 4u         /* File has appendable delta manifest / delete vectors */
+#define TZDB_DELTA_MAGIC            0x4C445A54u /* "TZDL" */
+#define TZDB_DELETE_VEC_MAGIC       0x56445A54u /* "TZDV" */
+
+typedef struct TzdbDeleteVecBlockHeader {
+    uint32_t magic;            /* TZDB_DELETE_VEC_MAGIC */
+    uint32_t version;          /* 1u */
+    uint64_t snapshot_epoch;   /* Monotonic commit epoch */
+    uint64_t total_rows_scope; /* Logical row range [0, total_rows_scope) covered by bitmask */
+    uint64_t deleted_count;    /* Exact popcount of deleted bits (1 = deleted, 0 = alive) */
+    uint64_t payload_bytes;    /* Uncompressed byte count = ((total_rows_scope + 63) / 64) * 8 */
+    uint64_t crc64;            /* tzdb_crc64 over payload bytes */
+} TzdbDeleteVecBlockHeader;    /* 48 bytes */
+
+typedef struct TzdbDeltaRgEntry {
+    uint64_t rg_offset;        /* Byte offset of delta RowGroup stripe in sidecar .tzdl.data */
+    uint64_t rg_byte_length;   /* Byte length of encoded delta RowGroup stripe */
+    uint64_t row_start;        /* Starting logical row ID of this delta RowGroup */
+    uint64_t row_count;        /* Number of rows in this delta RowGroup */
+    uint64_t snapshot_epoch;   /* Commit epoch when this RowGroup was appended */
+    uint64_t crc64;            /* tzdb_crc64 over stripe bytes */
+} TzdbDeltaRgEntry;            /* 48 bytes */
+
+typedef struct TzdbDeltaManifestTrailer {
+    uint32_t magic;                  /* TZDB_DELTA_MAGIC */
+    uint32_t version;                /* 1u */
+    uint64_t snapshot_epoch;         /* Monotonic epoch >= 1 */
+    uint64_t prev_manifest_offset;   /* Previous manifest file offset (0 if first delta on base) */
+    uint64_t base_footer_offset;     /* Immutable base TZFT footer offset */
+    uint64_t delta_rg_list_offset;   /* Offset to TzdbDeltaRgEntry[num_delta_rgs] (0 if none) */
+    uint64_t delete_vec_offset;      /* Offset to latest TzdbDeleteVecBlockHeader (0 if none) */
+    uint32_t num_delta_rgs;          /* Cumulative live delta RGs appended after base */
+    uint32_t flags;                  /* Reserved (0) */
+    uint64_t total_logical_rows;     /* Base rows + appended delta rows (before delete masking) */
+    uint64_t live_rows;              /* total_logical_rows - deleted_count */
+    uint64_t crc64;                  /* tzdb_crc64 over bytes [0..offsetof(crc64)) */
+} TzdbDeltaManifestTrailer;          /* 80 bytes */
+
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+static_assert(sizeof(TzdbDeleteVecBlockHeader) == 48u, "TzdbDeleteVecBlockHeader must be 48 bytes");
+static_assert(sizeof(TzdbDeltaRgEntry) == 48u, "TzdbDeltaRgEntry must be 48 bytes");
+static_assert(sizeof(TzdbDeltaManifestTrailer) == 80u, "TzdbDeltaManifestTrailer must be 80 bytes");
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(TzdbDeleteVecBlockHeader) == 48u, "TzdbDeleteVecBlockHeader must be 48 bytes");
+_Static_assert(sizeof(TzdbDeltaRgEntry) == 48u, "TzdbDeltaRgEntry must be 48 bytes");
+_Static_assert(sizeof(TzdbDeltaManifestTrailer) == 80u, "TzdbDeltaManifestTrailer must be 80 bytes");
+#endif
+
 #ifdef __cplusplus
 }
 #endif

@@ -42,7 +42,8 @@ typedef enum TenzzaExprVariantHint {
     TENZZA_EXPR_VARIANT_E1_LIFT = 1,
     TENZZA_EXPR_VARIANT_E2_TILELANG_AOT = 2,
     TENZZA_EXPR_VARIANT_E3_BYTECODE_VM = 3,
-    TENZZA_EXPR_VARIANT_E4_MICROTILE = 4
+    TENZZA_EXPR_VARIANT_E4_MICROTILE = 4,
+    TENZZA_EXPR_VARIANT_E5_JIT = 5
 } TenzzaExprVariantHint;
 
 typedef enum TenzzaExprOp {
@@ -329,6 +330,121 @@ int32_t tenzza_dict_canonicalize(const TenzzaColumnView *src_dict,
 int32_t tenzza_dict_materialize_flat(const TenzzaColumnView *src_dict,
                                      TenzzaColumnView *dst_flat_out,
                                      int32_t device_id);
+
+
+/* ============================================================================
+ * M6.3 GPU JSON Structural Evaluator & IANA TZDB TIMESTAMPTZ Evaluator
+ * ============================================================================ */
+
+typedef enum TenzzaJsonOpKind {
+    TENZZA_JSON_EXTRACT = 0,        /* json_extract(col, path) -> raw JSON VARCHAR slice */
+    TENZZA_JSON_EXTRACT_STRING = 1, /* json_extract_string / ->> -> unquoted/unescaped VARCHAR */
+    TENZZA_JSON_TYPE = 2,           /* json_type -> DuckDB JSON type label */
+    TENZZA_JSON_ARRAY_LENGTH = 3,   /* json_array_length -> INT64 (NULL if not array/missing) */
+    TENZZA_JSON_EXISTS = 4          /* json_exists -> BOOL */
+} TenzzaJsonOpKind;
+
+typedef struct TenzzaJsonEvalSpec {
+    int32_t op_kind;           /* TenzzaJsonOpKind */
+    uint32_t path_len;         /* UTF-8 byte length of JSONPath (e.g. "$.a.b[2].c") */
+    const char *h_path_utf8;   /* Host pointer to JSONPath string */
+    uint32_t flags;            /* Reserved (0) */
+    uint32_t _pad;
+} TenzzaJsonEvalSpec;          /* 24 bytes */
+
+int32_t tenzza_expr_eval_json(const TenzzaColumnView *src_json_col,
+                              const TenzzaJsonEvalSpec *spec,
+                              TenzzaColumnView *dst_out,
+                              int32_t device_id);
+
+typedef enum TenzzaTzdbOpKind {
+    TENZZA_TZ_TO_LOCAL_TS = 0,     /* TIMESTAMPTZ (UTC us) AT TIME ZONE tz -> local TIMESTAMP us */
+    TENZZA_TZ_FROM_LOCAL_TS = 1,   /* local TIMESTAMP us AT TIME ZONE tz -> TIMESTAMPTZ UTC us */
+    TENZZA_TZ_DATE_TRUNC = 2,      /* DATE_TRUNC(part, timestamptz) in zone tz -> UTC us */
+    TENZZA_TZ_EXTRACT = 3,         /* EXTRACT(part FROM timestamptz) in zone tz -> INT64 */
+    TENZZA_TZ_STRFTIME = 4         /* STRFTIME(timestamptz, fmt) in zone tz -> FLAT VARCHAR */
+} TenzzaTzdbOpKind;
+
+typedef enum TenzzaTzDatePart {
+    TENZZA_TZ_PART_SECOND = 0,
+    TENZZA_TZ_PART_MINUTE = 1,
+    TENZZA_TZ_PART_HOUR = 2,
+    TENZZA_TZ_PART_DAY = 3,
+    TENZZA_TZ_PART_WEEK = 4,
+    TENZZA_TZ_PART_MONTH = 5,
+    TENZZA_TZ_PART_QUARTER = 6,
+    TENZZA_TZ_PART_YEAR = 7,
+    TENZZA_TZ_PART_DOW = 8,
+    TENZZA_TZ_PART_DOY = 9
+} TenzzaTzDatePart;
+
+typedef struct TenzzaTzdbEvalSpec {
+    int32_t op_kind;           /* TenzzaTzdbOpKind */
+    int32_t date_part;         /* TenzzaTzDatePart (for DATE_TRUNC / EXTRACT) */
+    const char *h_tz_name;     /* IANA zone name e.g. "America/New_York", "UTC", "+08:00" */
+    uint32_t tz_name_len;
+    uint32_t fmt_len;          /* For STRFTIME only */
+    const char *h_fmt_utf8;    /* For STRFTIME only (NULL otherwise) */
+} TenzzaTzdbEvalSpec;          /* 32 bytes */
+
+int32_t tenzza_expr_eval_tzdb_zone(const TenzzaColumnView *src_ts_col,
+                                   const TenzzaTzdbEvalSpec *spec,
+                                   TenzzaColumnView *dst_out,
+                                   int32_t device_id);
+
+/* ============================================================================
+ * M7.1 Pure-C++ Dual-Backend (libnvrtc / libhiprtc) Async Whole-Stage JIT (E5)
+ * ============================================================================ */
+
+typedef enum TenzzaExprJitResult {
+    TENZZA_EXPR_JIT_HIT_EXECUTED = 0,     /* Cached JIT kernel ran and populated dst_out */
+    TENZZA_EXPR_JIT_MISS_ENQUEUED = 1,    /* Cold miss: enqueued async compile (0 ms cold!) */
+    TENZZA_EXPR_JIT_UNAVAILABLE = 2,      /* libnvrtc/libhiprtc unavailable or ineligible */
+    TENZZA_EXPR_JIT_COMPILE_FAILED = -20  /* Background compile previously failed */
+} TenzzaExprJitResult;
+
+typedef struct TenzzaExprJitStats {
+    uint64_t cache_hits;
+    uint64_t cache_misses;
+    uint64_t async_enqueued;
+    uint64_t compile_succeeded;
+    uint64_t compile_failed;
+    uint64_t evictions;
+    uint32_t resident_modules;
+    uint32_t rtc_available;               /* 1 if libnvrtc/libhiprtc dynamically loaded */
+    uint64_t total_compile_us;
+} TenzzaExprJitStats;                     /* 64 bytes */
+
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+static_assert(sizeof(TenzzaJsonEvalSpec) == 24u, "TenzzaJsonEvalSpec must be 24 bytes");
+static_assert(sizeof(TenzzaTzdbEvalSpec) == 32u, "TenzzaTzdbEvalSpec must be 32 bytes");
+static_assert(sizeof(TenzzaExprJitStats) == 64u, "TenzzaExprJitStats must be 64 bytes");
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(TenzzaJsonEvalSpec) == 24u, "TenzzaJsonEvalSpec must be 24 bytes");
+_Static_assert(sizeof(TenzzaTzdbEvalSpec) == 32u, "TenzzaTzdbEvalSpec must be 32 bytes");
+_Static_assert(sizeof(TenzzaExprJitStats) == 64u, "TenzzaExprJitStats must be 64 bytes");
+#endif
+
+/* Computes deterministic 128-bit literal-free structural signature of TenzzaExprProgramDesc. */
+int32_t tenzza_expr_jit_compute_signature(const TenzzaExprProgramDesc *program,
+                                          const TenzzaColumnView *inputs,
+                                          uint32_t num_inputs,
+                                          int32_t out_dtype,
+                                          uint64_t *sig_lo_out,
+                                          uint64_t *sig_hi_out);
+
+/* Non-blocking E5 JIT eval (block_for_compile=0 enqueues async & returns MISS_ENQUEUED). */
+int32_t tenzza_expr_jit_eval(const TenzzaExprProgramDesc *program,
+                             const TenzzaColumnView *inputs,
+                             uint32_t num_inputs,
+                             const uint8_t *d_string_preds_or_null,
+                             uint32_t num_string_preds,
+                             uint8_t block_for_compile,
+                             TenzzaColumnView *dst_out,
+                             int32_t device_id);
+
+int32_t tenzza_expr_jit_stats(TenzzaExprJitStats *stats_out);
+void tenzza_expr_jit_clear_cache(void);
 
 #ifdef __cplusplus
 }

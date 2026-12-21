@@ -129,3 +129,15 @@ uint32_t CanaryVersionStamp() noexcept {
 }
 
 } // namespace tenzza::canary
+
+// M5-M8 Unified Contract Pre-Lock layout checks
+static_assert(sizeof(TzdbDeleteVecBlockHeader) == 48u);
+static_assert(sizeof(TzdbDeltaRgEntry) == 48u);
+static_assert(sizeof(TzdbDeltaManifestTrailer) == 80u);
+static_assert(sizeof(TenzzaLakehouseIoReadReq) == 32u);
+static_assert(sizeof(TenzzaJsonEvalSpec) == 24u);
+static_assert(sizeof(TenzzaTzdbEvalSpec) == 32u);
+static_assert(sizeof(TenzzaExprJitStats) == 64u);
+static_assert(sizeof(TenzzaVectorSearchSpec) == 32u);
+static_assert(sizeof(TenzzaIvfPqParams) == 24u);
+static_assert(static_cast<int>(TENZZA_EXPR_VARIANT_E5_JIT) == 5);

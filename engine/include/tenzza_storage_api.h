@@ -548,6 +548,63 @@ int32_t tenzza_storage_local_dict_weights_materialize(void *handle,
 
 void tenzza_storage_local_dict_weights_destroy(void *handle);
 
+
+/* ============================================================================
+ * M6.1 Writable .tzdb Delete-Vector Bitmask GPU Primitives
+ * ============================================================================ */
+
+/* Builds surviving uint32 row IDs for rows [row_offset, row_offset + row_count)
+ * where bit == 0 in d_delete_bits (bit == 1 means DELETED). */
+int32_t tenzza_tzdb_delta_build_alive_row_ids(const uint64_t *d_delete_bits,
+                                              uint64_t row_offset,
+                                              uint64_t row_count,
+                                              uint32_t *d_alive_row_ids_out,
+                                              uint64_t *h_alive_count_out,
+                                              int32_t device_id);
+
+/* Intersects a query filter bitmask d_filter_bits_inout with ~d_delete_bits in-place on GPU. */
+int32_t tenzza_tzdb_delta_mask_filter_bits(uint64_t *d_filter_bits_inout,
+                                           const uint64_t *d_delete_bits,
+                                           uint64_t row_offset,
+                                           uint64_t row_count,
+                                           int32_t device_id);
+
+/* ============================================================================
+ * M6.2 Open Lakehouse 3-Tier Direct GPU Storage I/O (GDS -> io_uring -> pread)
+ * ============================================================================ */
+
+typedef enum TenzzaLakehouseIoTransport {
+    TENZZA_IO_TRANSPORT_PREAD = 0,
+    TENZZA_IO_TRANSPORT_IO_URING = 1,
+    TENZZA_IO_TRANSPORT_GDS_CUFILE = 2
+} TenzzaLakehouseIoTransport;
+
+typedef struct TenzzaLakehouseIoReadReq {
+    int32_t fd;            /* Open POSIX file descriptor (O_DIRECT preferred for GDS) */
+    uint32_t flags;        /* Reserved (0) */
+    uint64_t file_offset;  /* Byte offset in file */
+    uint64_t byte_length;  /* Exact bytes to read */
+    void *d_dst_buf;       /* Destination GPU device pointer (tenzza_device_alloc) */
+} TenzzaLakehouseIoReadReq; /* 32 bytes */
+
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+static_assert(sizeof(TenzzaLakehouseIoReadReq) == 32u, "TenzzaLakehouseIoReadReq must be 32 bytes");
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(TenzzaLakehouseIoReadReq) == 32u, "TenzzaLakehouseIoReadReq must be 32 bytes");
+#endif
+
+/* Probes active TenzzaLakehouseIoTransport respecting TENZZA_IO_TRANSPORT env
+ * ("auto" | "gds" | "io_uring" | "pread"). Uses dlopen("libcufile.so.0") only;
+ * silently falls back to io_uring -> pread on non-GDS / WSL2 / ROCm hosts. */
+int32_t tenzza_lakehouse_io_probe_transport(int32_t device_id);
+
+/* Executes a batch of storage-to-GPU reads using highest available transport tier. */
+int32_t tenzza_lakehouse_io_read_batch(const TenzzaLakehouseIoReadReq *reqs,
+                                       uint32_t num_reqs,
+                                       TenzzaStream stream,
+                                       int32_t *transport_used_out,
+                                       int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif
