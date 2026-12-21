@@ -191,6 +191,7 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
     uint64_t r0 = 0ULL, r1 = 0ULL, r2 = 0ULL, r3 = 0ULL;
     uint64_t r4 = 0ULL, r5 = 0ULL, r6 = 0ULL, r7 = 0ULL;
     uint8_t vmask = 0u;
+    uint8_t emask = 0u;
     overflow_out = false;
     need_fallback_out = false;
 
@@ -200,9 +201,18 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
         const uint8_t um = ins.use_mask;
         const bool v0 = ((vmask >> ins.s0) & 1u) != 0u;
         const bool v1 = ((vmask >> ins.s1) & 1u) != 0u;
+        const bool e0 = ((emask >> ins.s0) & 1u) != 0u;
+        const bool e1 = ((emask >> ins.s1) & 1u) != 0u;
 
         if ((um & 0x80u) == 0u) {
+            if (((um & 1u) != 0u && e0) || ((um & 2u) != 0u && e1)) {
+                emask |= static_cast<uint8_t>(1u << ins.dst);
+                vmask &= static_cast<uint8_t>(~(1u << ins.dst));
+                TinyV2WriteReg(ins.dst, 0ULL, r0, r1, r2, r3, r4, r5, r6, r7);
+                continue;
+            }
             if (((um & 1u) != 0u && !v0) || ((um & 2u) != 0u && !v1)) {
+                emask &= static_cast<uint8_t>(~(1u << ins.dst));
                 vmask &= static_cast<uint8_t>(~(1u << ins.dst));
                 TinyV2WriteReg(ins.dst, 0ULL, r0, r1, r2, r3, r4, r5, r6, r7);
                 continue;
@@ -216,6 +226,9 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
 
         uint64_t out = 0ULL;
         bool ok = true;
+        bool err = false;
+        uint8_t chosen_err_reg = ins.s0;
+        bool use_chosen_err = false;
 
         switch (ins.op) {
         case TINY2_COL: {
@@ -241,8 +254,9 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
             if (!tenzza::runtime::semantics::CheckedAddI64(static_cast<int64_t>(a),
                                                            static_cast<int64_t>(b), res) ||
                 !TinyV2SignedFits(res, ins.aux, ins.imm)) {
-                overflow_out = true;
-                return false;
+                err = true;
+                ok = false;
+                break;
             }
             out = static_cast<uint64_t>(res);
             break;
@@ -252,8 +266,9 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
             if (!tenzza::runtime::semantics::CheckedSubI64(static_cast<int64_t>(a),
                                                            static_cast<int64_t>(b), res) ||
                 !TinyV2SignedFits(res, ins.aux, ins.imm)) {
-                overflow_out = true;
-                return false;
+                err = true;
+                ok = false;
+                break;
             }
             out = static_cast<uint64_t>(res);
             break;
@@ -262,8 +277,9 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
             int64_t res = 0LL;
             if (!TinyV2CheckedMulI64(static_cast<int64_t>(a), static_cast<int64_t>(b), res) ||
                 !TinyV2SignedFits(res, ins.aux, ins.imm)) {
-                overflow_out = true;
-                return false;
+                err = true;
+                ok = false;
+                break;
             }
             out = static_cast<uint64_t>(res);
             break;
@@ -271,16 +287,18 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
         case TINY2_ADD_U: {
             const uint64_t res = a + b;
             if (res < a || res > TinyV2UnsignedMax(ins.aux)) {
-                overflow_out = true;
-                return false;
+                err = true;
+                ok = false;
+                break;
             }
             out = res;
             break;
         }
         case TINY2_SUB_U: {
             if (a < b) {
-                overflow_out = true;
-                return false;
+                err = true;
+                ok = false;
+                break;
             }
             out = a - b;
             break;
@@ -288,8 +306,9 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
         case TINY2_MUL_U: {
             uint64_t res = 0ULL;
             if (!TinyV2CheckedMulU64(a, b, res) || res > TinyV2UnsignedMax(ins.aux)) {
-                overflow_out = true;
-                return false;
+                err = true;
+                ok = false;
+                break;
             }
             out = res;
             break;
@@ -338,13 +357,15 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
             }
             const int64_t q = TinyV2FastSignedDiv64(scaled, p.divs[ins.s1]);
             if (q == INT64_MIN) {
-                overflow_out = true;
-                return false;
+                err = true;
+                ok = false;
+                break;
             }
             const uint64_t aq = (q < 0LL) ? static_cast<uint64_t>(-q) : static_cast<uint64_t>(q);
             if (aq > ins.imm) {
-                overflow_out = true;
-                return false;
+                err = true;
+                ok = false;
+                break;
             }
             out = static_cast<uint64_t>(q);
             break;
@@ -416,11 +437,15 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
         case TINY2_CASE: {
             const bool take_then = (v0 && a != 0ULL);
             const uint8_t chosen = take_then ? ins.s1 : ins.s2;
+            use_chosen_err = true;
+            chosen_err_reg = chosen;
             ok = ((vmask >> chosen) & 1u) != 0u;
             out = ok ? TinyV2SelReg(chosen, r0, r1, r2, r3, r4, r5, r6, r7) : 0ULL;
             break;
         }
         case TINY2_COALESCE: {
+            use_chosen_err = true;
+            chosen_err_reg = v0 ? ins.s0 : ins.s1;
             if (v0) {
                 out = a;
                 ok = true;
@@ -451,8 +476,8 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
                     ok = false;
                     out = 0ULL;
                 } else {
-                    overflow_out = true;
-                    return false;
+                    err = true;
+                    ok = false;
                 }
             } else {
                 out = static_cast<uint64_t>(sv);
@@ -542,8 +567,8 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
                     ok = false;
                     out = 0ULL;
                 } else {
-                    overflow_out = true;
-                    return false;
+                    err = true;
+                    ok = false;
                 }
             }
             break;
@@ -552,8 +577,8 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
             if (ins.aux == 0u || ins.aux == 1u) {
                 const int64_t sv = static_cast<int64_t>(a);
                 if (sv == static_cast<int64_t>(ins.imm)) {
-                    overflow_out = true;
-                    return false;
+                    err = true;
+                    ok = false;
                 }
                 const int64_t res = (ins.aux == 0u) ? (-sv) : ((sv < 0LL) ? (-sv) : sv);
                 out = static_cast<uint64_t>(res);
@@ -655,8 +680,9 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
             bool ep_ovf = false;
             EvalEpochMs64(ins.s1, a, out, ep_ovf);
             if (ep_ovf) {
-                overflow_out = true;
-                return false;
+                err = true;
+                ok = false;
+                break;
             }
             break;
         }
@@ -665,15 +691,37 @@ __device__ __forceinline__ bool EvalTinyAluProgV2Dev(const TinyAluProgV2 &p, uin
             return false;
         }
 
-        if (ok) {
-            vmask |= static_cast<uint8_t>(1u << ins.dst);
-            TinyV2WriteReg(ins.dst, out, r0, r1, r2, r3, r4, r5, r6, r7);
-        } else {
+        if ((um & 0x80u) != 0u && emask != 0u) {
+            if (use_chosen_err) {
+                err = err || e0 || (((emask >> chosen_err_reg) & 1u) != 0u);
+            } else if (ins.op == TINY2_NULL_TEST || ins.op == TINY2_NOT) {
+                err = err || e0;
+            } else {
+                err = err || e0 || e1;
+            }
+        }
+        if (err) {
+            emask |= static_cast<uint8_t>(1u << ins.dst);
             vmask &= static_cast<uint8_t>(~(1u << ins.dst));
             TinyV2WriteReg(ins.dst, 0ULL, r0, r1, r2, r3, r4, r5, r6, r7);
+        } else {
+            emask &= static_cast<uint8_t>(~(1u << ins.dst));
+            if (ok) {
+                vmask |= static_cast<uint8_t>(1u << ins.dst);
+                TinyV2WriteReg(ins.dst, out, r0, r1, r2, r3, r4, r5, r6, r7);
+            } else {
+                vmask &= static_cast<uint8_t>(~(1u << ins.dst));
+                TinyV2WriteReg(ins.dst, 0ULL, r0, r1, r2, r3, r4, r5, r6, r7);
+            }
         }
     }
 
+    if (((emask >> p.output_reg) & 1u) != 0u) {
+        overflow_out = true;
+        valid_out = false;
+        val_out = 0ULL;
+        return false;
+    }
     valid_out = ((vmask >> p.output_reg) & 1u) != 0u;
     val_out = valid_out ? TinyV2SelReg(p.output_reg, r0, r1, r2, r3, r4, r5, r6, r7) : 0ULL;
     return true;

@@ -1095,6 +1095,7 @@ const char *ExprVariantHintToRegistryId(TenzzaExprVariantHint hint) {
     case TENZZA_EXPR_VARIANT_E2_TILELANG_AOT: return "expr.e2_tilelang_aot";
     case TENZZA_EXPR_VARIANT_E3_BYTECODE_VM: return "expr.e3_bytecode_vm";
     case TENZZA_EXPR_VARIANT_E4_MICROTILE: return "expr.e4_microtile";
+    case TENZZA_EXPR_VARIANT_E5_JIT: return "expr.e5_jit";
     default: return "expr.e3_bytecode_vm";
     }
 }

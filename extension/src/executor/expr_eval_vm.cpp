@@ -1460,8 +1460,8 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
         }
     }
     const bool try_tiny_alu =
-        !state.disable_specializations && !use_e4 && (tiny_fn != nullptr) &&
-        (state.forced_variant.empty() || forced_tiny_alu) &&
+        (tiny_fn != nullptr) &&
+        (forced_tiny_alu || (!state.disable_specializations && !use_e4 && state.forced_variant.empty())) &&
         eff_prog.num_instructions > 0u && eff_prog.num_instructions <= 48u &&
         eff_prog.max_live_regs <= 8u && eff_prog.output_reg < 8u &&
         eff_prog.output_dtype <= TENZZA_DTYPE_BOOL && inputs_tiny_ok &&
@@ -1478,18 +1478,74 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
                                 state.device_id);
     };
 
+    // M7.2 Non-Blocking Async Whole-Stage Expression JIT (E5):
+    // - Explicit forced_variant == "expr.e5_jit" runs with block_for_compile=1 for parity testing.
+    // - Normal mode (!disable_specializations) runs with block_for_compile=0 on FLAT non-VARCHAR
+    //   scalar DAGs (including wide DAGs & INT128/DECIMAL(38,s), or >= 6 instrs & >= 4096 rows),
+    //   returning TENZZA_EXPR_JIT_MISS_ENQUEUED in <20us on cold misses and executing compiled
+    //   kernels on warm / literal-perturbed hits.
+    const TenzzaExprJitEvalAccessorFn jit_fn = GetExprJitEvalFn();
+    const bool forced_e5_jit = (state.forced_variant == "expr.e5_jit");
+    const bool jit_scalar_output =
+        (out_dtype != TENZZA_DTYPE_VARCHAR) &&
+        ((eff_prog.flags & TENZZA_EXPR_PROG_FLAG_PRODUCES_VARCHAR) == 0u);
+    const bool try_e5_jit =
+        (jit_fn != nullptr) && eff_prog.num_instructions > 0u && jit_scalar_output &&
+        (forced_e5_jit ||
+         (!state.disable_specializations && state.forced_variant.empty() &&
+          !any_fixed_store_ref &&
+          (!try_tiny_alu || (n >= 4096ULL && eff_prog.num_instructions >= 6u))));
+
+    bool used_e5_jit = false;
     bool used_tiny_alu = false;
+    const char *err_variant = use_e4 ? "expr.e4_microtile" : "expr.e3_bytecode_vm";
     int32_t rc = TENZZA_EXPR_ERR_UNSUPPORTED;
-    if (try_tiny_alu) {
+    if (try_e5_jit) {
+        std::vector<DeviceColumn> jit_flat;
+        std::vector<TenzzaColumnView> jit_views;
+        const TenzzaColumnView *jit_in_ptr = in_views.empty() ? nullptr : &in_views[0];
+        if (forced_e5_jit && any_fixed_store_ref) {
+            jit_flat.reserve(compact_inputs.size());
+            jit_views.reserve(compact_inputs.size());
+            for (size_t i = 0; i < compact_inputs.size(); ++i) {
+                if (compact_inputs[i]->IsStoreRef()) {
+                    jit_flat.push_back(
+                        MaterializeStoreRefToFlatOnGpu(*compact_inputs[i], state.device_id));
+                    jit_views.push_back(jit_flat.back().MakeView());
+                } else {
+                    jit_views.push_back(compact_inputs[i]->MakeView());
+                }
+            }
+            jit_in_ptr = jit_views.empty() ? nullptr : &jit_views[0];
+        }
+        const int32_t jit_rc = jit_fn(
+            &eff_prog, jit_in_ptr, static_cast<uint32_t>(in_views.size()), nullptr, 0u,
+            forced_e5_jit ? 1u : 0u, &dst_view, state.device_id);
+        if (jit_rc == TENZZA_EXPR_JIT_HIT_EXECUTED) {
+            used_e5_jit = true;
+            rc = TENZZA_EXPR_OK;
+        } else if (jit_rc == TENZZA_EXPR_JIT_MISS_ENQUEUED ||
+                   jit_rc == TENZZA_EXPR_JIT_UNAVAILABLE ||
+                   jit_rc == TENZZA_EXPR_JIT_COMPILE_FAILED) {
+            dst_view = dst.MakeMutableView();
+            rc = TENZZA_EXPR_ERR_UNSUPPORTED;
+        } else {
+            err_variant = "expr.e5_jit";
+            rc = jit_rc;
+        }
+    }
+    if (!used_e5_jit && rc == TENZZA_EXPR_ERR_UNSUPPORTED && try_tiny_alu) {
         rc = tiny_fn(&eff_prog, in_views.empty() ? nullptr : &in_views[0],
                      static_cast<uint32_t>(in_views.size()), nullptr, &dst_view, state.device_id);
         if (rc == TENZZA_EXPR_OK) {
             used_tiny_alu = true;
         } else if (rc == TENZZA_EXPR_ERR_UNSUPPORTED) {
             dst_view = dst.MakeMutableView();
+        } else {
+            err_variant = "expr.tiny_alu";
         }
     }
-    if (!used_tiny_alu && rc == TENZZA_EXPR_ERR_UNSUPPORTED) {
+    if (!used_e5_jit && !used_tiny_alu && rc == TENZZA_EXPR_ERR_UNSUPPORTED) {
         rc = invoke_vm();
         if (rc == TENZZA_EXPR_ERR_UNSUPPORTED && any_fixed_store_ref) {
             // Fallback safety net if an older native library does not accept FIXED_COMP_REF directly.
@@ -1533,11 +1589,11 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
         }
     }
     if (rc != TENZZA_EXPR_OK) {
-        MapExprEngineStatusToDuckDBException(
-            rc, used_tiny_alu ? "expr.tiny_alu"
-                              : (use_e4 ? "expr.e4_microtile" : "expr.e3_bytecode_vm"));
+        MapExprEngineStatusToDuckDBException(rc, err_variant);
     }
-    if (used_tiny_alu) {
+    if (used_e5_jit) {
+        state.RecordVariant("expr.e5_jit", "expression_get");
+    } else if (used_tiny_alu) {
         state.RecordVariant("expr.tiny_alu", "expression_get");
     } else if (use_e4) {
         state.RecordVariant("expr.e4_microtile", "expr_microtile");

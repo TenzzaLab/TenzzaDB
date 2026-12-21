@@ -10,9 +10,11 @@ namespace {
 
 class Library {
 public:
-    explicit Library(const char* name, const char* fallback = nullptr)
+    explicit Library(const char* name, const char* fallback = nullptr,
+                     const char* fallback2 = nullptr)
         : handle_(dlopen(name, RTLD_NOW | RTLD_LOCAL)) {
         if (!handle_ && fallback) handle_ = dlopen(fallback, RTLD_NOW | RTLD_LOCAL);
+        if (!handle_ && fallback2) handle_ = dlopen(fallback2, RTLD_NOW | RTLD_LOCAL);
     }
     Library(const Library&) = delete;
     Library& operator=(const Library&) = delete;
@@ -44,7 +46,7 @@ struct Rtc {
     int (*unload)(void*) = nullptr;
 
 #ifndef TENZZA_GPU_BACKEND_ROCM
-    Library compiler{"libnvrtc.so.12", "libnvrtc.so"};
+    Library compiler{"libnvrtc.so.13", "libnvrtc.so.12", "libnvrtc.so"};
     Library driver{"libcuda.so.1", "libcuda.so"};
     Size ptx_size = nullptr;
     Read ptx_data = nullptr;
@@ -75,8 +77,8 @@ struct Rtc {
                driver.Resolve(launch, "cuLaunchKernel") && driver.Resolve(unload, "cuModuleUnload");
     }
 #else
-    Library compiler{"libhiprtc.so"};
-    Library driver{"libamdhip64.so"};
+    Library compiler{"libhiprtc.so.6", "libhiprtc.so.5", "libhiprtc.so"};
+    Library driver{"libamdhip64.so.6", "libamdhip64.so.5", "libamdhip64.so"};
     int (*current)(int*) = nullptr;
     int (*set)(int) = nullptr;
     int (*load)(void**, const void*) = nullptr;
@@ -121,19 +123,31 @@ bool ReadImage(void* program, Rtc::Size size, Rtc::Read read, std::vector<char>&
 bool CompileImage(const Rtc& api, int device, const std::string& source, std::vector<char>& image) {
     int major = 0, minor = 0;
     if (api.capability(&major, &minor, device) != 0) return false;
-    const std::string target = "--gpu-architecture=sm_" + std::to_string(major) + std::to_string(minor);
+    const int cc = major * 10 + minor;
+    struct Candidate {
+        std::string flag;
+        bool ptx;
+    };
+    std::vector<Candidate> candidates;
+    candidates.push_back({"--gpu-architecture=sm_" + std::to_string(cc), false});
+    candidates.push_back({"--gpu-architecture=compute_" + std::to_string(cc), true});
+    for (int fallback_cc : {90, 80, 75}) {
+        if (fallback_cc < cc) {
+            candidates.push_back({"--gpu-architecture=compute_" + std::to_string(fallback_cc), true});
+        }
+    }
     constexpr int invalid_option = 5;
-    for (bool ptx : {false, true}) {
+    for (const auto& cand : candidates) {
         Program program{api};
         if (api.create(&program.handle, source.c_str(), "stage.cu", 0, nullptr, nullptr) != 0)
             return false;
-        const char* options[] = {ptx ? "--gpu-architecture=compute_80" : target.c_str(),
-                                 "-default-device", "--fmad=false", "--std=c++17", "--device-int128"};
+        const char* options[] = {cand.flag.c_str(), "-default-device", "--fmad=false", "--std=c++17",
+                                 "--device-int128"};
         const int result = api.compile(program.handle, 5, options);
-        if (!ptx && result == invalid_option) continue;
+        if (result == invalid_option) continue;
         if (result != 0) return false;
-        return ptx ? ReadImage(program.handle, api.ptx_size, api.ptx_data, image)
-                   : ReadImage(program.handle, api.image_size, api.image_data, image);
+        return cand.ptx ? ReadImage(program.handle, api.ptx_size, api.ptx_data, image)
+                        : ReadImage(program.handle, api.image_size, api.image_data, image);
     }
     return false;
 }

@@ -4,6 +4,7 @@
 #include "rtc_loader.hpp"
 #include "structural_ir.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -170,9 +171,18 @@ private:
     std::thread worker_;
 };
 
+std::atomic<bool> g_cache_started{false};
+
 ModuleCache& Cache() {
-    static ModuleCache cache;
-    return cache;
+    // Immortal process-lifetime singleton: avoids blocking short-lived CLI exit
+    // on background NVRTC/hipRTC compiles or calling driver unload during
+    // __cxa_finalize teardown ordering.
+    static ModuleCache* const cache = [] {
+        auto* inst = new ModuleCache();
+        g_cache_started.store(true, std::memory_order_release);
+        return inst;
+    }();
+    return *cache;
 }
 
 }
@@ -192,7 +202,9 @@ void CacheStats(TenzzaExprJitStats& stats) {
     stats = {};
     try {
         if (!RtcAvailable()) return;
-        stats = Cache().Stats();
+        if (g_cache_started.load(std::memory_order_acquire)) {
+            stats = Cache().Stats();
+        }
         stats.rtc_available = 1;
     } catch (...) {
         stats = {};
@@ -201,7 +213,9 @@ void CacheStats(TenzzaExprJitStats& stats) {
 
 void ClearCache() {
     try {
-        if (RtcAvailable()) Cache().Clear();
+        if (g_cache_started.load(std::memory_order_acquire) && RtcAvailable()) {
+            Cache().Clear();
+        }
     } catch (...) {
         return;
     }

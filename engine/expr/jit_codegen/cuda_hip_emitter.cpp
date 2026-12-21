@@ -23,9 +23,19 @@ template<class Type> struct Cell { Type value; bool valid, failed; };
 template<class Type> __device__ Cell<Type> good(Type value) { return {value,true,false}; }
 template<class Type> __device__ Cell<Type> missing(bool failed=false) { return {Type{},false,failed}; }
 template<class Type> __device__ Cell<Type> depend(Cell<Type> result,bool failed) { result.failed |= failed; return result; }
+struct WideRaw { Word lo; Int hi; };
 template<class Type> __device__ Cell<Type> load(const void* data,const Word* mask,Word row) {
     if(mask && !(mask[row/64] & (1ULL<<(row%64)))) return missing<Type>();
-    return good(((const Type*)data)[row]);
+    if constexpr(sizeof(Type)==16) {
+        const WideRaw w=((const WideRaw*)data)[row];
+        return good(Wide((Bits(Word(w.hi))<<64) | Bits(w.lo)));
+    } else {
+        return good(((const Type*)data)[row]);
+    }
+}
+__device__ void storeWide(void* output,Word row,Wide value) {
+    const Bits bits=Bits(value);
+    ((WideRaw*)output)[row]={Word(bits),Int(bits>>64)};
 }
 __device__ Cell<Byte> boolean(Cell<Byte> input) { input.value = input.value!=0; return input; }
 __device__ Cell<Byte> predicate(Byte raw) { return {Byte(raw==1),raw<2,false}; }
@@ -106,6 +116,21 @@ constexpr char decimal[] = R"rtc(
 constexpr Bits signBit=Bits(1)<<127;
 __device__ Bits absoluteWide(Wide value) { return value<0 ? Bits(0)-Bits(value):Bits(value); }
 __device__ Bits factor10(int count) { Bits scale=1; while(count-->0) scale*=10; return scale; }
+__device__ Bits divModBits(Bits num,Bits den,Bits& rem) {
+    if(((num | den)>>64)==0) {
+        const Word n64=Word(num),d64=Word(den);
+        rem=Bits(n64%d64);
+        return Bits(n64/d64);
+    }
+    Bits q=0,r=0;
+    for(int bit=127;bit>=0;--bit) {
+        r=(r<<1) | ((num>>bit) & Bits(1));
+        if(r>=den) { r-=den; q|=(Bits(1)<<bit); }
+    }
+    rem=r;
+    return q;
+}
+__device__ Bits divBits(Bits num,Bits den) { Bits rem=0; return divModBits(num,den,rem); }
 template<class Dest> __device__ Cell<Dest> narrow(Wide value) {
     if constexpr(sizeof(Dest)<16) {
         if(value<lower<Dest>() || value>Wide(upper<Dest>())) return missing<Dest>(true);
@@ -119,18 +144,18 @@ template<class Dest> __device__ Cell<Dest> fixed(int op,Wide lhs,Wide rhs,int wi
         result=op==3 ? Bits(lhs)+Bits(rhs):Bits(lhs)-Bits(rhs);
         if(negative==(op==4) && (Wide(result)<0)!=(lhs<0)) return missing<Dest>(true);
     } else if(op==5) {
-        if(right && left>(signBit-1+negative)/right) return missing<Dest>(true);
+        if(right && left>divBits(signBit-1+negative,right)) return missing<Dest>(true);
         result=negative ? Bits(0)-left*right:left*right;
     } else {
         if(!right) return missing<Dest>();
         if(shift>0) {
-            if(left && (shift>38 || left>(signBit-1)/factor10(shift))) return missing<Dest>(true);
+            if(left && (shift>38 || left>divBits(signBit-1,factor10(shift)))) return missing<Dest>(true);
             if(left) left*=factor10(shift);
         } else if(shift<0) {
-            if(shift < -38 || right>(signBit-1)/factor10(-shift)) return good(Dest(0));
+            if(shift < -38 || right>divBits(signBit-1,factor10(-shift))) return good(Dest(0));
             right*=factor10(-shift);
         }
-        Bits quotient=left/right;
+        Bits quotient=divBits(left,right);
         if(quotient>signBit-1+negative) return missing<Dest>(true);
         result=negative ? Bits(0)-quotient:quotient;
     }
@@ -144,13 +169,20 @@ template<class Dest> __device__ Cell<Dest> quantize(Wide value,Int digits,int wi
     if(digits<0 && digits<=Int(scale)-width) return good(Dest(0));
     int kept=digits>scale ? int(scale):int(digits),drop=int(scale)-kept;
     if(drop>int(places)) return good(Dest(0));
-    Wide divisor=Wide(factor10(drop)),result=value/divisor;
-    if(nearest && drop && absoluteWide(value%divisor)>=Bits(divisor/2)) result+=value<0 ? -1:1;
+    const bool neg=value<0;
+    Bits dv=factor10(drop),rem=0;
+    Bits q=divModBits(absoluteWide(value),dv,rem);
+    if(nearest && drop && rem>=(dv>>1)) q+=1;
+    Wide result=neg ? Wide(Bits(0)-q):Wide(q);
     int shift=int(target)-kept;
     if(shift>0 && result) {
         if(shift>int(places)) return missing<Dest>(true);
         return fixed<Dest>(5,result,Wide(factor10(shift)),0,0);
-    } else if(shift<0) result/=Wide(factor10(-shift));
+    } else if(shift<0) {
+        const bool rneg=result<0;
+        Bits rq=divBits(absoluteWide(result),factor10(-shift));
+        result=rneg ? Wide(Bits(0)-rq):Wide(rq);
+    }
     return narrow<Dest>(result);
 }
 )rtc";
@@ -216,20 +248,48 @@ template<class Dest,class Src> __device__ Cell<Dest> temporal(int op,Src input,I
 
 constexpr char kernel[] = R"rtc((Inputs inputs, const uint64_t *d_const_slots, uint64_t rows,
     void* output, uint64_t* validity, int* error, const uint32_t* d_abort_flag, const unsigned char* preds) {
+    __shared__ Byte s_valid[256];
+    __shared__ int s_abort;
+    bool any_fail=false;
+    bool any_null=false;
     const Word stride=Word(blockDim.x)*gridDim.x;
-    Word iteration=0;
-    for(Word base=Word(blockIdx.x)*blockDim.x; base<rows; base+=stride,++iteration) {
-        if(!(iteration & 1023u) && d_abort_flag && *static_cast<const volatile uint32_t*>(d_abort_flag)) return;
+    for(Word base=Word(blockIdx.x)*blockDim.x; base<rows; base+=stride) {
+        if(threadIdx.x==0) {
+            s_abort=(d_abort_flag && *static_cast<const volatile uint32_t*>(d_abort_flag)) ? 1:0;
+        }
+        __syncthreads();
+        if(s_abort) return;
         const Word row=base+threadIdx.x;
-        if(row>=rows) continue;
+        Byte lane_valid=0;
+        if(row<rows) {
 )rtc";
 
 constexpr char finish[] = R"rtc(
-        if(result.failed) atomicExch(error,1);
-        if(result.valid && !result.failed) {
-            if(validity) atomicOr(validity+row/64,1ULL<<(row%64));
-        } else atomicExch(&error[1],1);
+        if(result.failed) any_fail=true;
+        if(result.valid && !result.failed) lane_valid=1;
+        else any_null=true;
+        }
+        if(validity) {
+            s_valid[threadIdx.x]=lane_valid;
+            __syncthreads();
+            if(threadIdx.x<4u) {
+                const Word word_idx=(base>>6)+threadIdx.x;
+                const Word word_row=word_idx<<6;
+                if(word_row<rows) {
+                    const unsigned lim=unsigned((rows-word_row<64ULL) ? (rows-word_row):64ULL);
+                    const unsigned off=threadIdx.x<<6;
+                    Word bits=0ULL;
+                    for(unsigned b=0u;b<lim;++b) {
+                        if(s_valid[off+b]) bits|=(1ULL<<b);
+                    }
+                    validity[word_idx]=bits;
+                }
+            }
+        }
+        __syncthreads();
     }
+    if(any_fail) atomicExch(error,1);
+    if(any_null) atomicExch(&error[1],1);
 }
 }
 )rtc";
@@ -580,7 +640,11 @@ bool CudaHipEmitter::Emit(const StructuralJitProgram &program, string &source, s
     source += "extern \"C\" __global__ void " + entry + kernel + generator.body;
     source += "        const auto result=" + generator.regs[program.output_reg].name + ";\n";
     const string type = types[program.output_dtype];
-    source += "        static_cast<" + type + "*>(output)[row]=result.valid && !result.failed ? result.value : static_cast<" + type + ">(0);\n";
+    if (program.output_dtype == TENZZA_DTYPE_I128) {
+        source += "        storeWide(output,row,result.valid && !result.failed ? result.value : Wide(0));\n";
+    } else {
+        source += "        static_cast<" + type + "*>(output)[row]=result.valid && !result.failed ? result.value : static_cast<" + type + ">(0);\n";
+    }
     source += finish;
     return true;
 }

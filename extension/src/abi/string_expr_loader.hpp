@@ -48,6 +48,18 @@ typedef int32_t (*TenzzaExprEvalTinyAluAccessorFn)(const TenzzaExprProgramDesc *
                                                    TenzzaColumnView *dst_out,
                                                    int32_t device_id);
 
+typedef int32_t (*TenzzaExprJitEvalAccessorFn)(const TenzzaExprProgramDesc *program,
+                                               const TenzzaColumnView *inputs,
+                                               uint32_t num_inputs,
+                                               const uint8_t *d_string_preds_or_null,
+                                               uint32_t num_string_preds,
+                                               uint8_t block_for_compile,
+                                               TenzzaColumnView *dst_out,
+                                               int32_t device_id);
+
+typedef int32_t (*TenzzaExprJitStatsAccessorFn)(TenzzaExprJitStats *stats_out);
+typedef void (*TenzzaExprJitClearCacheAccessorFn)(void);
+
 typedef int32_t (*TenzzaStringPackShortKey128AccessorFn)(const TenzzaColumnView *str_col,
                                                          const uint64_t *d_filter_bits_or_null,
                                                          uint64_t *d_out_hi,
@@ -66,6 +78,9 @@ TenzzaStringUnicodeCase2PassAccessorFn GetStringUnicodeCase2PassFn();
 TenzzaStringRegexNfaValidateAccessorFn GetStringRegexNfaValidateFn();
 TenzzaStringRegexNfaEvalAccessorFn GetStringRegexNfaEvalFn();
 TenzzaExprEvalTinyAluAccessorFn GetExprEvalTinyAluFn();
+TenzzaExprJitEvalAccessorFn GetExprJitEvalFn();
+TenzzaExprJitStatsAccessorFn GetExprJitStatsFn();
+TenzzaExprJitClearCacheAccessorFn GetExprJitClearCacheFn();
 TenzzaStringPackShortKey128AccessorFn GetStringPackShortKey128Fn();
 
 } // namespace tenzza

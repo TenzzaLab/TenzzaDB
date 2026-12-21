@@ -41,7 +41,7 @@ bool Lower(const TenzzaExprProgramDesc &program, const TenzzaColumnView *inputs,
     hash.Byte(shape.output_dtype);
     for (unsigned index = 0; index < count; ++index) {
         const auto &view = inputs[index];
-        if (!Scalar(view.dtype) || view.storage_kind != TENZZA_STORAGE_FLAT) return false;
+        if (!Scalar(view.dtype) || view.storage_kind != TENZZA_STORAGE_FLAT || view.d_indexed_row_ids != nullptr) return false;
         shape.inputs[index] = {view.dtype, view.storage_kind, uint8_t(view.has_nulls != 0)};
         hash.Byte(view.dtype);
         hash.Byte(view.storage_kind);

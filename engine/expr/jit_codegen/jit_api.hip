@@ -9,6 +9,9 @@
 
 #include <algorithm>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 namespace tenzza::jit {
 
@@ -22,12 +25,56 @@ struct KernelInputs {
     const uint64_t *valid[kMaxInputs];
 };
 
-bool FenceInputs(hipStream_t stream) {
-    hipEvent_t event = nullptr;
-    if (hipEventCreateWithFlags(&event, hipEventDisableTiming) != hipSuccess) return false;
-    const bool ordered = hipEventRecord(event, nullptr) == hipSuccess &&
-                         hipStreamWaitEvent(stream, event, 0u) == hipSuccess;
-    return hipEventDestroy(event) == hipSuccess && ordered;
+struct JitFenceEventPool {
+    std::mutex mu;
+    std::unordered_map<int, std::vector<hipEvent_t>> free_events;
+
+    hipEvent_t Acquire(int device) {
+        {
+            std::lock_guard<std::mutex> g(mu);
+            auto &vec = free_events[device];
+            if (!vec.empty()) {
+                hipEvent_t ev = vec.back();
+                vec.pop_back();
+                return ev;
+            }
+        }
+        hipEvent_t ev = nullptr;
+        if (hipEventCreateWithFlags(&ev, hipEventDisableTiming) != hipSuccess) {
+            (void)hipGetLastError();
+            return nullptr;
+        }
+        return ev;
+    }
+
+    void Release(int device, hipEvent_t ev) {
+        if (!ev) return;
+        std::lock_guard<std::mutex> g(mu);
+        auto &vec = free_events[device];
+        if (vec.size() < 32u) {
+            vec.push_back(ev);
+        } else {
+            (void)hipEventDestroy(ev);
+        }
+    }
+};
+
+JitFenceEventPool &FencePool() {
+    static JitFenceEventPool *const pool = new JitFenceEventPool();
+    return *pool;
+}
+
+bool FenceInputs(hipStream_t stream, int device, hipEvent_t &event_out) {
+    event_out = FencePool().Acquire(device);
+    if (!event_out) return false;
+    if (hipEventRecord(event_out, nullptr) != hipSuccess ||
+        hipStreamWaitEvent(stream, event_out, 0u) != hipSuccess) {
+        (void)hipGetLastError();
+        FencePool().Release(device, event_out);
+        event_out = nullptr;
+        return false;
+    }
+    return true;
 }
 
 int Execute(const CompiledJitModule &module, KernelInputs &columns, const LiteralBindings &bindings,
@@ -38,14 +85,27 @@ int Execute(const CompiledJitModule &module, KernelInputs &columns, const Litera
         output.has_nulls = 0;
         return TENZZA_EXPR_OK;
     }
+    int prev_dev = -1;
+    (void)hipGetDevice(&prev_dev);
     if (hipSetDevice(device) != hipSuccess) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+    struct RestoreDev {
+        int prev;
+        bool restore;
+        ~RestoreDev() { if (restore) (void)hipSetDevice(prev); }
+    } restore_dev{prev_dev, prev_dev >= 0 && prev_dev != device};
     const size_t slot_bytes = (bindings.count + (bindings.wide ? kSlots : 0)) * sizeof(uint64_t);
     int flags[2]{};
     const size_t bytes = slot_bytes + sizeof(flags);
     auto lease = runtime::arena_pool::ArenaPool().Acquire(runtime::arena_pool::ExecLane::FAST, bytes, device);
     if (!lease || !lease.Ensure(bytes, bytes, device)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
     auto stream = lease.stream();
-    if (!FenceInputs(stream)) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+    hipEvent_t fence_ev = nullptr;
+    if (!FenceInputs(stream, device, fence_ev)) return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+    struct ReleaseFence {
+        int dev;
+        hipEvent_t ev;
+        ~ReleaseFence() { FencePool().Release(dev, ev); }
+    } release_fence{device, fence_ev};
     auto host = lease.h_meta();
     auto slots = lease.d_base();
     auto errors = slots + slot_bytes;
@@ -56,13 +116,14 @@ int Execute(const CompiledJitModule &module, KernelInputs &columns, const Litera
                     &errors, &abort_flag, &predicates};
     constexpr unsigned block = 256;
     const auto grid = static_cast<unsigned>(std::min<uint64_t>((rows - 1) / block + 1, 65535));
-    const auto mask_bytes = ((rows - 1) / 64 + 1) * sizeof(uint64_t);
     const bool submitted = hipMemcpyAsync(slots, host, bytes, hipMemcpyHostToDevice, stream) == hipSuccess &&
-        (!output.d_valid_bits || hipMemsetAsync(output.d_valid_bits, 0, mask_bytes, stream) == hipSuccess) &&
         module.Launch(grid, block, stream, args) &&
         hipMemcpyAsync(host + slot_bytes, errors, sizeof(flags), hipMemcpyDeviceToHost, stream) == hipSuccess;
-    if (hipStreamSynchronize(stream) != hipSuccess || !submitted || runtime::IsActiveThreadCancelled())
+    const hipError_t sync_err = hipStreamSynchronize(stream);
+    if (!submitted || sync_err != hipSuccess || runtime::IsActiveThreadCancelled()) {
+        (void)hipGetLastError();
         return TENZZA_EXPR_ERR_KERNEL_LAUNCH;
+    }
     std::memcpy(flags, host + slot_bytes, sizeof(flags));
     if (flags[0]) return TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE;
     output.row_count = rows;
@@ -88,6 +149,14 @@ extern "C" int32_t tenzza_expr_jit_eval(const TenzzaExprProgramDesc *program,
     uint8_t block, TenzzaColumnView *output, int32_t device) try {
     using namespace tenzza;
     if (!program || !output || (count && !inputs) || device < 0) return TENZZA_EXPR_ERR_INVALID_ARG;
+    int dev_count = 0;
+    if (hipGetDeviceCount(&dev_count) != hipSuccess || device >= dev_count) {
+        (void)hipGetLastError();
+        return TENZZA_EXPR_ERR_INVALID_ARG;
+    }
+    if (output->storage_kind != TENZZA_STORAGE_FLAT || output->d_indexed_row_ids != nullptr) {
+        return TENZZA_EXPR_JIT_UNAVAILABLE;
+    }
     jit::StructuralJitProgram shape;
     jit::LiteralBindings bindings;
     if (!jit::Lower(*program, inputs, count, output->dtype, shape, bindings)) return TENZZA_EXPR_JIT_UNAVAILABLE;

@@ -42,7 +42,7 @@ DEFAULT_EXTENSION = (
 )
 DEFAULT_SERVER = REPO_ROOT / "engine" / "server" / "build" / "tenzza_server"
 
-MIN_EXPORTED_TENZZA_SYMBOLS = 174
+MIN_EXPORTED_TENZZA_SYMBOLS = 178
 
 REQUIRED_TENZZA_SYMBOLS: tuple[str, ...] = (
     # Version & device probe (tenzza_version.h)
@@ -143,6 +143,11 @@ REQUIRED_TENZZA_SYMBOLS: tuple[str, ...] = (
     "tenzza_vector_ivfpq_build",
     "tenzza_vector_ivfpq_search",
     "tenzza_vector_ivfpq_destroy",
+    # M7.1 Dual-Backend Async Whole-Stage Expression JIT (E5)
+    "tenzza_expr_jit_compute_signature",
+    "tenzza_expr_jit_eval",
+    "tenzza_expr_jit_stats",
+    "tenzza_expr_jit_clear_cache",
 )
 
 # Constructed programmatically so scripts/ci/check_code_hygiene.py passes with zero allowlist.
@@ -153,6 +158,8 @@ _FORBIDDEN_NEEDED_PATTERNS: tuple[str, ...] = (
     r"libpython.*\.so",
     r"libtvm.*\.so",
     r"libcufile.*\.so",
+    r"libnvrtc.*\.so",
+    r"libhiprtc.*\.so",
 )
 FORBIDDEN_NEEDED_RE = re.compile(
     "(" + "|".join(_FORBIDDEN_NEEDED_PATTERNS) + ")", re.IGNORECASE

@@ -1072,6 +1072,8 @@ bool TryExecuteHostProjectionOnCollection(ExecRuntimeState &state, const ExecNod
                                           ColumnDataCollection &out_collection) {
     if (state.forced_variant == "expr.e3_bytecode_vm" ||
         state.forced_variant == "expr.e4_microtile" ||
+        state.forced_variant == "expr.tiny_alu" ||
+        state.forced_variant == "expr.e5_jit" ||
         state.forced_variant == "str.s2_flat") {
         return false;
     }
@@ -1235,6 +1237,8 @@ bool TryExecuteTinyHostProjectionToCollection(ExecRuntimeState &state, const Exe
     }
     if (state.forced_variant == "expr.e3_bytecode_vm" ||
         state.forced_variant == "expr.e4_microtile" ||
+        state.forced_variant == "expr.tiny_alu" ||
+        state.forced_variant == "expr.e5_jit" ||
         state.forced_variant == "str.s2_flat") {
         return false;
     }

@@ -122,6 +122,10 @@ double CostExprTinyAlu(const KernelCostFeatures &f) {
     return CostExprE3BytecodeVm(f) + 1.0;
 }
 
+double CostExprE5Jit(const KernelCostFeatures &f) {
+    return CostExprE3BytecodeVm(f) + 2.0;
+}
+
 double CostStrShortKey128(const KernelCostFeatures &f) {
     return CostStrS2Flat(f) + 1.0;
 }
@@ -162,6 +166,9 @@ struct ApiLoaderState {
     TenzzaStringFusedChainFn string_fused_chain;
     TenzzaStringEvalPredBitmaskFn string_eval_pred_bitmask;
     TenzzaExprEvalTinyAluAccessorFn expr_eval_tiny_alu;
+    TenzzaExprJitEvalAccessorFn expr_jit_eval;
+    TenzzaExprJitStatsAccessorFn expr_jit_stats;
+    TenzzaExprJitClearCacheAccessorFn expr_jit_clear_cache;
     TenzzaStringPackShortKey128AccessorFn string_pack_short_key128;
 
     ApiLoaderState()
@@ -171,6 +178,9 @@ struct ApiLoaderState {
           string_fused_chain(nullptr),
           string_eval_pred_bitmask(nullptr),
           expr_eval_tiny_alu(nullptr),
+          expr_jit_eval(nullptr),
+          expr_jit_stats(nullptr),
+          expr_jit_clear_cache(nullptr),
           string_pack_short_key128(nullptr) {}
 };
 
@@ -200,6 +210,9 @@ void LoadApiLocked(ApiLoaderState &state) {
     state.string_fused_chain = nullptr;
     state.string_eval_pred_bitmask = nullptr;
     state.expr_eval_tiny_alu = nullptr;
+    state.expr_jit_eval = nullptr;
+    state.expr_jit_stats = nullptr;
+    state.expr_jit_clear_cache = nullptr;
     state.string_pack_short_key128 = nullptr;
     state.initialized = true;
     g_string_expr_engine_loaded.store(false, std::memory_order_release);
@@ -307,6 +320,12 @@ void LoadApiLocked(ApiLoaderState &state) {
         ResolveSym<TenzzaDictMaterializeFlatFn>(loaded, "tenzza_dict_materialize_flat");
     state.expr_eval_tiny_alu = ResolveSym<TenzzaExprEvalTinyAluAccessorFn>(
         loaded, "tenzza_expr_eval_tiny_alu");
+    state.expr_jit_eval = ResolveSym<TenzzaExprJitEvalAccessorFn>(
+        loaded, "tenzza_expr_jit_eval");
+    state.expr_jit_stats = ResolveSym<TenzzaExprJitStatsAccessorFn>(
+        loaded, "tenzza_expr_jit_stats");
+    state.expr_jit_clear_cache = ResolveSym<TenzzaExprJitClearCacheAccessorFn>(
+        loaded, "tenzza_expr_jit_clear_cache");
 
     if (state.table.expr_abi_version_fn != nullptr) {
         state.table.expr_abi_version = state.table.expr_abi_version_fn();
@@ -413,6 +432,12 @@ void RegisterStringExprEngineVariants() {
                  KernelTierKind::FUSED_AOT, 75, false, true, PredGpuOnlyVariant,
                  CostExprTinyAlu,
                  "Standalone zero-CALL TinyAlu expression evaluator with direct FIXED_COMP reads (M5)"));
+    RegisterIfMissing(
+        reg, MakeVariantDescriptor(
+                 "expr.e5_jit", LogicalOpClass::EXPR_EVAL, "expression_get",
+                 KernelTierKind::FUSED_AOT, 76, false, true, PredGpuOnlyVariant,
+                 CostExprE5Jit,
+                 "Non-blocking dual-backend (nvrtc/hiprtc) whole-stage expression JIT (E5 / M7)"));
 }
 
 const StringExprEngineApiTable &GetStringExprEngineApi() {
@@ -470,6 +495,33 @@ TenzzaExprEvalTinyAluAccessorFn GetExprEvalTinyAluFn() {
         LoadApiLocked(state);
     }
     return state.expr_eval_tiny_alu;
+}
+
+TenzzaExprJitEvalAccessorFn GetExprJitEvalFn() {
+    ApiLoaderState &state = GetApiLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.initialized) {
+        LoadApiLocked(state);
+    }
+    return state.expr_jit_eval;
+}
+
+TenzzaExprJitStatsAccessorFn GetExprJitStatsFn() {
+    ApiLoaderState &state = GetApiLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.initialized) {
+        LoadApiLocked(state);
+    }
+    return state.expr_jit_stats;
+}
+
+TenzzaExprJitClearCacheAccessorFn GetExprJitClearCacheFn() {
+    ApiLoaderState &state = GetApiLoaderState();
+    std::lock_guard<std::mutex> guard(state.mu);
+    if (!state.initialized) {
+        LoadApiLocked(state);
+    }
+    return state.expr_jit_clear_cache;
 }
 
 TenzzaStringPackShortKey128AccessorFn GetStringPackShortKey128Fn() {

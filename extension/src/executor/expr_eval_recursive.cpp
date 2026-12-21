@@ -1598,7 +1598,8 @@ DeviceColumn EvaluateExprOnGpu(ExecRuntimeState &state, const DeviceTable &input
     // (including arithmetic constants, casts, and integral-compression wrappers over constants)
     // and materialize all `input.row_count` rows directly on GPU via Fill.
     if (state.forced_variant != "expr.e3_bytecode_vm" &&
-        state.forced_variant != "expr.e4_microtile") {
+        state.forced_variant != "expr.e4_microtile" &&
+        state.forced_variant != "expr.e5_jit") {
         TenzzaDType folded_dt = TENZZA_DTYPE_I64;
         if (expr.IsFoldable() && expr.IsScalar() && !expr.IsVolatile() && !expr.HasParameter() &&
             !expr.HasSubquery() && !ContainsErrorFunction(expr) &&

@@ -2087,6 +2087,9 @@ bool IsForcedVariantEligibleForExecTree(const ExecNode &root,
     if (forced_variant == "expr.e3_bytecode_vm") {
         return caps.has_vm_expr_e3;
     }
+    if (forced_variant == "expr.tiny_alu" || forced_variant == "expr.e5_jit") {
+        return caps.has_vm_expr_e3 || caps.has_vm_expr_e4;
+    }
     if (forced_variant == "expr.e4_microtile") {
         return caps.has_vm_expr_e4;
     }
@@ -2180,6 +2183,7 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
             root.children[0] && root.expressions.size() >= 16u && !state.use_morsel_pipeline &&
             !state.disable_specializations &&
             forced_variant != "expr.e3_bytecode_vm" && forced_variant != "expr.e4_microtile" &&
+            forced_variant != "expr.tiny_alu" && forced_variant != "expr.e5_jit" &&
             forced_variant != "str.s2_flat") {
             ScopedGpuProfileNode root_prof(
                 state.profiler, "PROJECTION",
