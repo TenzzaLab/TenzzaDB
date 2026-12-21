@@ -74,6 +74,20 @@ __global__ void ZoneKernel(const int64_t *input, const uint64_t *valid, uint64_t
     }
 }
 
+struct DeviceGuard {
+    int prev = -1;
+    bool active = false;
+    bool Set(int32_t device) {
+        (void)hipGetDevice(&prev);
+        if (hipSetDevice(device) != hipSuccess) return false;
+        active = (prev >= 0 && prev != device);
+        return true;
+    }
+    ~DeviceGuard() {
+        if (active) (void)hipSetDevice(prev);
+    }
+};
+
 struct Workspace {
     int64_t *data = nullptr;
     ~Workspace() { if (data) hipFree(data); }
@@ -103,7 +117,8 @@ int32_t Run(const TenzzaColumnView &src, const TenzzaTzdbEvalSpec &spec,
     Zone zone{};
     if (!ResolveZone({spec.h_tz_name, spec.tz_name_len}, zone)) return TENZZA_EXPR_ERR_UNSUPPORTED;
     if (rows >= SIZE_MAX / sizeof(int64_t)) return TENZZA_EXPR_ERR_DEVICE_ALLOC;
-    if (hipSetDevice(device) != hipSuccess) return TENZZA_EXPR_ERR_INVALID_ARG;
+    DeviceGuard device_guard;
+    if (!device_guard.Set(device)) return TENZZA_EXPR_ERR_INVALID_ARG;
     if (!rows) {
         if (format) return tenzza_expr_eval_strftime(&src, spec.h_fmt_utf8, spec.fmt_len, &dst, device);
         dst.row_count = 0;

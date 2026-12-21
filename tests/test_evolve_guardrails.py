@@ -114,6 +114,10 @@ def _build_temp_base_and_worktree(
         "engine/tilelang/generated_kernels.hpp",
         "engine/tilelang/generated_kernels.cu",
         "engine/tilelang/generated_kernels.hip",
+        "engine/tilelang/vector_ops.py",
+        "engine/tilelang/generated_vector_kernels.hpp",
+        "engine/tilelang/generated_vector_kernels.cu",
+        "engine/tilelang/generated_vector_kernels.hip",
         "engine/include/tenzza_storage_api.h",
         "engine/runtime/gpu_codec_decompress.hip",
     ):

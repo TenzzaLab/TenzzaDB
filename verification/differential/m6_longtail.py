@@ -38,6 +38,15 @@ def json_cases(connection, gpu):
     expected = column(connection, "SELECT doc ->> ? FROM (SELECT unnest(?::VARCHAR[]) doc)",
                       ["$.\u96ea", unicode_rows])
     assert gpu.json(unicode_rows, 1, "$.\u96ea") == expected
+    spaced_rows = [
+        '{"a": [ 1 , 2 , "\\u0020x\\/y" ] }',
+        '{"a": { "k" : "a\\u0020b" , "n" : 1.25 } }',
+    ]
+    for op, expr in ((0, "CAST(json_extract(doc, ?) AS VARCHAR)"),
+                     (1, "json_extract_string(doc, ?)")):
+        exp = column(connection, f"SELECT {expr} FROM (SELECT unnest(?::VARCHAR[]) doc)",
+                     ["$.a", spaced_rows])
+        assert gpu.json(spaced_rows, op, "$.a") == exp
 
 
 def micros(text):

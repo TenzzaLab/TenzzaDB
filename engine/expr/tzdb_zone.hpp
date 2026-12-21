@@ -87,6 +87,11 @@ __device__ inline bool Evaluate(ZoneView zone, int32_t op, int32_t part,
     if (op == TENZZA_TZ_EXTRACT) {
         result = ExtractLocal(local, part);
     } else if (op == TENZZA_TZ_DATE_TRUNC) {
+        if (part <= TENZZA_TZ_PART_MINUTE) {
+            const int64_t unit = kSecondUs * (part == TENZZA_TZ_PART_SECOND ? 1 : 60);
+            result = input - FloorModI64(local, unit);
+            return zone.ContainsUtc(result);
+        }
         const int64_t truncated = TruncateLocal(local, part);
         result = truncated - zone.OffsetUs<true>(truncated);
         return zone.ContainsUtc(result);

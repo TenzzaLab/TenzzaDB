@@ -52,32 +52,55 @@ __device__ bool digits(Cursor &input) {
     return true;
 }
 
-__device__ Kind number(Cursor &input) {
+__device__ Kind number(Cursor &input, bool &non_canonical_num) {
+    non_canonical_num = false;
     bool negative = input.eat('-');
     if (!input.digit()) return Missing;
     uint64_t magnitude = 0;
+    uint32_t sig_digits = 0;
     bool real = false;
+    bool overflow = false;
     if (!input.eat('0')) {
         do {
             uint32_t digit = uint32_t(input.take() - '0');
-            if (magnitude > (UINT64_MAX - digit) / 10) real = true;
+            if (magnitude > (UINT64_MAX - digit) / 10) {
+                real = true;
+                overflow = true;
+            }
             magnitude = magnitude * 10 + digit;
+            ++sig_digits;
         } while (input.digit());
     }
     if (input.eat('.')) {
-        if (!digits(input)) return Missing;
+        if (!input.digit()) return Missing;
+        uint32_t frac_digits = 0;
+        int last_digit = 0;
+        do {
+            last_digit = input.take();
+            ++frac_digits;
+            if (sig_digits > 0 || last_digit != '0') ++sig_digits;
+        } while (input.digit());
+        if (frac_digits > 1 && last_digit == '0') non_canonical_num = true;
         real = true;
     }
     if (input.eat('e') || input.eat('E')) {
         if (!input.eat('+')) input.eat('-');
         if (!digits(input)) return Missing;
         real = true;
+        non_canonical_num = true;
     }
-    if (real || (negative && magnitude > (1ULL << 63))) return Real;
+    if (real || (negative && magnitude > (1ULL << 63))) {
+        if (overflow || sig_digits > 15 || (negative && magnitude > (1ULL << 63))) {
+            non_canonical_num = true;
+        }
+        return Real;
+    }
+    if (negative && magnitude == 0) non_canonical_num = true;
     return negative ? Signed : Unsigned;
 }
 
-__device__ Kind token(Cursor &input, Sink &sink) {
+__device__ Kind token(Cursor &input, Sink &sink, bool &non_canonical_num) {
+    non_canonical_num = false;
     switch (input.current) {
         case '{': input.take(); return Object;
         case '[': input.take(); return Array;
@@ -85,7 +108,7 @@ __device__ Kind token(Cursor &input, Sink &sink) {
         case 't': return literal(input, "true") ? Boolean : Missing;
         case 'f': return literal(input, "false") ? Boolean : Missing;
         case 'n': return literal(input, "null") ? Null : Missing;
-        default: return number(input);
+        default: return number(input, non_canonical_num);
     }
 }
 
@@ -96,7 +119,8 @@ __device__ uint32_t scan(Cursor &input, const JsonPath &path, const uint8_t *key
     uint64_t objects[16]{};
     uint32_t depth = 0, matched = 0;
     uint64_t index = 0;
-    bool active = true, first = true;
+    uint64_t capture_len = 0;
+    bool active = true, first = true, capturing = false;
     input.load();
     for (;;) {
         spaces(input);
@@ -106,8 +130,16 @@ __device__ uint32_t scan(Cursor &input, const JsonPath &path, const uint8_t *key
             bool object = (objects[level / 64] >> (level % 64)) & 1ULL;
             if (input.eat(object ? '}' : ']')) {
                 --depth;
-                if (depth == path.count && result.kind != Missing && !result.length &&
-                    (result.kind == Array || result.kind == Object)) result.length = input.pos - result.start;
+                if (capturing) {
+                    ++capture_len;
+                    if (depth == path.count) {
+                        result.length = capture_len;
+                        capturing = false;
+                    }
+                } else if (depth == path.count && result.kind != Missing && !result.length &&
+                           (result.kind == Array || result.kind == Object)) {
+                    result.length = input.pos - result.start;
+                }
                 if (depth <= matched) active = false;
                 if (!depth) break;
                 first = false;
@@ -115,20 +147,29 @@ __device__ uint32_t scan(Cursor &input, const JsonPath &path, const uint8_t *key
             }
             if (!first) {
                 if (!input.eat(',')) return kMalformed;
+                if (capturing) ++capture_len;
                 spaces(input);
             }
             const JsonPathStep *step = active && depth == matched + 1 && matched < path.count
                                            ? &path.steps[matched] : nullptr;
             if (object) {
                 Sink key{};
-                if (step && step->kind == OBJECT_KEY) {
+                if (capturing) {
+                    key.escape_json = true;
+                    key.putRaw('"');
+                } else if (step && step->kind == OBJECT_KEY) {
                     key.key = keys ? keys + step->offset : nullptr;
                     key.limit = step->length;
                 }
                 if (!quoted(input, key)) return kMalformed;
+                if (capturing) {
+                    key.putRaw('"');
+                    capture_len += key.count;
+                }
                 candidate = step && step->kind == OBJECT_KEY && key.equal && key.count == key.limit;
                 spaces(input);
                 if (!input.eat(':')) return kMalformed;
+                if (capturing) ++capture_len;
                 spaces(input);
             } else {
                 if (depth == path.count + 1 && result.kind == Array && !result.length) ++result.elements;
@@ -140,15 +181,41 @@ __device__ uint32_t scan(Cursor &input, const JsonPath &path, const uint8_t *key
             }
         }
         uint64_t start = input.pos;
+        const bool is_target = candidate && matched == path.count;
+        const bool is_text_extract =
+            (op == TENZZA_JSON_EXTRACT || op == TENZZA_JSON_EXTRACT_STRING);
+        const bool escape_str =
+            ((op == TENZZA_JSON_EXTRACT && (capturing || is_target)) ||
+             (op == TENZZA_JSON_EXTRACT_STRING && capturing)) &&
+            input.current == '"';
         Sink sink{};
-        Kind kind = token(input, sink);
+        if (escape_str) {
+            sink.escape_json = true;
+            sink.putRaw('"');
+        }
+        bool non_canonical_num = false;
+        Kind kind = token(input, sink, non_canonical_num);
         if (kind == Missing) return kMalformed;
+        if (is_text_extract && (capturing || is_target) && non_canonical_num) {
+            return kDepth;
+        }
+        if (escape_str) sink.putRaw('"');
         bool container = kind == Object || kind == Array;
-        if (candidate && matched == path.count) {
+        if (capturing) {
+            capture_len += container ? 1 : (kind == String ? sink.count : (input.pos - start));
+        } else if (is_target) {
             result.kind = kind;
             result.start = start;
-            if (!container) result.length = kind == String && op == TENZZA_JSON_EXTRACT_STRING
-                                               ? sink.count : input.pos - start;
+            if (container) {
+                if (is_text_extract) {
+                    capturing = true;
+                    capture_len = 1;
+                }
+            } else if (kind == String && is_text_extract) {
+                result.length = sink.count;
+            } else {
+                result.length = input.pos - start;
+            }
             active = false;
         } else if (candidate && !container) active = false;
         if (!container) {
@@ -171,6 +238,65 @@ __device__ Cursor reader(const ExtStrRowRawOrFsst &row) {
     return Cursor{row.ptr, row.len, row.fsst_syms, row.fsst_slens};
 }
 
+__device__ bool renderContainer(Cursor &input, uint8_t *output, uint32_t length) {
+    uint64_t objects[16]{};
+    uint32_t depth = 0;
+    bool first = true;
+    Sink sink{output, nullptr, length, 0, true, true};
+    for (;;) {
+        spaces(input);
+        if (depth) {
+            uint32_t level = depth - 1;
+            bool object = (objects[level / 64] >> (level % 64)) & 1ULL;
+            if (input.eat(object ? '}' : ']')) {
+                sink.putRaw(uint8_t(object ? '}' : ']'));
+                --depth;
+                if (!depth) return sink.count == length;
+                first = false;
+                continue;
+            }
+            if (!first) {
+                if (!input.eat(',')) return false;
+                sink.putRaw(',');
+                spaces(input);
+            }
+            if (object) {
+                sink.putRaw('"');
+                if (!quoted(input, sink)) return false;
+                sink.putRaw('"');
+                spaces(input);
+                if (!input.eat(':')) return false;
+                sink.putRaw(':');
+                spaces(input);
+            }
+        }
+        if (input.current == '{' || input.current == '[') {
+            const bool is_obj = input.take() == '{';
+            sink.putRaw(uint8_t(is_obj ? '{' : '['));
+            if (depth == 1024) return false;
+            uint64_t bit = 1ULL << (depth % 64);
+            if (is_obj) objects[depth / 64] |= bit;
+            else objects[depth / 64] &= ~bit;
+            ++depth;
+            first = true;
+            continue;
+        }
+        if (input.current == '"') {
+            sink.putRaw('"');
+            if (!quoted(input, sink)) return false;
+            sink.putRaw('"');
+        } else {
+            while (input.current >= 0 && input.current != ',' && input.current != '}' &&
+                   input.current != ']' && input.current != ' ' && input.current != '\t' &&
+                   input.current != '\n' && input.current != '\r') {
+                sink.putRaw(uint8_t(input.take()));
+            }
+        }
+        if (!depth) return sink.count == length;
+        first = false;
+    }
+}
+
 __device__ bool render(const ExtStrRowRawOrFsst &row, const Match &match, int op,
                        uint8_t *output, uint32_t length) {
     if (op == TENZZA_JSON_TYPE) {
@@ -185,6 +311,17 @@ __device__ bool render(const ExtStrRowRawOrFsst &row, const Match &match, int op
     if (op == TENZZA_JSON_EXTRACT_STRING && match.kind == String) {
         Sink sink{output, nullptr, length};
         return quoted(input, sink) && sink.count == length;
+    }
+    if (op == TENZZA_JSON_EXTRACT && match.kind == String) {
+        Sink sink{output, nullptr, length, 0, true, true};
+        sink.putRaw('"');
+        if (!quoted(input, sink)) return false;
+        sink.putRaw('"');
+        return sink.count == length;
+    }
+    if ((op == TENZZA_JSON_EXTRACT || op == TENZZA_JSON_EXTRACT_STRING) &&
+        (match.kind == Object || match.kind == Array)) {
+        return renderContainer(input, output, length);
     }
     for (uint32_t byte = 0; byte < length; ++byte) {
         int value = input.take();

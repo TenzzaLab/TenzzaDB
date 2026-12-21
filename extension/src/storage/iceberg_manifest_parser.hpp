@@ -157,13 +157,18 @@ struct Decoder {
 	explicit Decoder(yyjson_mut_doc *target) : doc(target) {
 	}
 
-	void Index(yyjson_val *schema, unsigned depth = 0) {
+	static std::string FullName(const std::string &name, const std::string &ns) {
+		if (name.find('.') != std::string::npos || ns.empty()) return name;
+		return ns + "." + name;
+	}
+
+	void Index(yyjson_val *schema, unsigned depth = 0, const std::string &enclosing_ns = "") {
 		Require(schema && depth < 100, "invalid or deeply nested Avro schema");
 		if (yyjson_is_arr(schema)) {
 			size_t index, count;
 			yyjson_val *branch;
 			yyjson_arr_foreach(schema, index, count, branch) {
-				Index(branch, depth + 1);
+				Index(branch, depth + 1, enclosing_ns);
 			}
 			return;
 		}
@@ -172,13 +177,22 @@ struct Decoder {
 		}
 		auto type = yyjson_obj_get(schema, "type");
 		if (!yyjson_is_str(type)) {
-			Index(type, depth + 1);
+			Index(type, depth + 1, enclosing_ns);
 			return;
 		}
 		const auto kind = Text(type);
+		std::string current_ns = enclosing_ns;
 		if (kind == "record" || kind == "fixed" || kind == "enum") {
 			const auto name = Text(yyjson_obj_get(schema, "name"));
-			Require(names.emplace(name, schema).second, "duplicate Avro type name");
+			auto ns_val = yyjson_obj_get(schema, "namespace");
+			if (yyjson_is_str(ns_val)) {
+				current_ns = Text(ns_val);
+			} else if (name.find('.') != std::string::npos) {
+				current_ns = name.substr(0, name.rfind('.'));
+			}
+			const auto full = FullName(name, current_ns);
+			Require(names.emplace(full, schema).second, "duplicate Avro type name");
+			if (full != name) names.emplace(name, schema);
 		}
 		if (kind == "record") {
 			auto fields = yyjson_obj_get(schema, "fields");
@@ -186,24 +200,25 @@ struct Decoder {
 			size_t index, count;
 			yyjson_val *field;
 			yyjson_arr_foreach(fields, index, count, field) {
-				Index(yyjson_obj_get(field, "type"), depth + 1);
+				Index(yyjson_obj_get(field, "type"), depth + 1, current_ns);
 			}
 		} else if (kind == "array" || kind == "map") {
-			Index(yyjson_obj_get(schema, kind == "map" ? "values" : "items"), depth + 1);
+			Index(yyjson_obj_get(schema, kind == "map" ? "values" : "items"), depth + 1, current_ns);
 		}
 	}
 
-	yyjson_mut_val *Decode(Cursor &input, yyjson_val *schema, unsigned depth = 0) {
+	yyjson_mut_val *Decode(Cursor &input, yyjson_val *schema, unsigned depth = 0,
+	                       const std::string &enclosing_ns = "") {
 		Require(depth < 100 && budget > 0, "Avro nesting or value limit exceeded");
 		--budget;
 		if (yyjson_is_arr(schema)) {
 			const auto branch = yyjson_arr_get(schema, static_cast<size_t>(input.Long()));
 			Require(branch != nullptr, "invalid Avro union branch");
-			return Decode(input, branch, depth + 1);
+			return Decode(input, branch, depth + 1, enclosing_ns);
 		}
 		auto type = yyjson_is_obj(schema) ? yyjson_obj_get(schema, "type") : schema;
 		if (!yyjson_is_str(type)) {
-			return Decode(input, type, depth + 1);
+			return Decode(input, type, depth + 1, enclosing_ns);
 		}
 		const auto kind = Text(type);
 		if (kind == "null") {
@@ -235,6 +250,9 @@ struct Decoder {
 			return yyjson_mut_strncpy(doc, symbol.data(), symbol.size());
 		}
 		if (kind == "record") {
+			std::string rec_ns = enclosing_ns;
+			auto ns_val = yyjson_obj_get(schema, "namespace");
+			if (yyjson_is_str(ns_val)) rec_ns = Text(ns_val);
 			auto record = yyjson_mut_obj(doc);
 			auto fields = yyjson_obj_get(schema, "fields");
 			Require(yyjson_is_arr(fields), "invalid Avro record");
@@ -242,7 +260,7 @@ struct Decoder {
 			yyjson_val *field;
 			yyjson_arr_foreach(fields, index, count, field) {
 				const auto key = Text(yyjson_obj_get(field, "name"));
-				auto value = Decode(input, yyjson_obj_get(field, "type"), depth + 1);
+				auto value = Decode(input, yyjson_obj_get(field, "type"), depth + 1, rec_ns);
 				Require(yyjson_mut_obj_add(record, yyjson_mut_strncpy(doc, key.data(), key.size()), value),
 				        "cannot append Avro field");
 			}
@@ -255,18 +273,19 @@ struct Decoder {
 			input.Collection([&]() {
 				if (map) {
 					const auto key = input.Bytes();
-					auto value = Decode(input, items, depth + 1);
+					auto value = Decode(input, items, depth + 1, enclosing_ns);
 					Require(yyjson_mut_obj_add(result, yyjson_mut_strncpy(doc, key.data(), key.size()), value),
 					        "cannot append Avro map item");
 				} else {
-					Require(yyjson_mut_arr_append(result, Decode(input, items, depth + 1)), "cannot append Avro item");
+					Require(yyjson_mut_arr_append(result, Decode(input, items, depth + 1, enclosing_ns)), "cannot append Avro item");
 				}
 			});
 			return result;
 		}
-		const auto found = names.find(kind);
+		auto found = names.find(FullName(kind, enclosing_ns));
+		if (found == names.end()) found = names.find(kind);
 		Require(found != names.end(), "unknown Avro type");
-		return Decode(input, found->second, depth + 1);
+		return Decode(input, found->second, depth + 1, enclosing_ns);
 	}
 };
 

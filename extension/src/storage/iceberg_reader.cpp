@@ -90,7 +90,9 @@ string Local(string path, const string &root = ".") {
 }
 
 string Parent(const string &path) {
-    return path.substr(0, path.rfind('/'));
+    const auto slash = path.rfind('/');
+    if (slash == string::npos) return ".";
+    return slash == 0 ? "/" : path.substr(0, slash);
 }
 
 string MetadataPath(const string &path) {
@@ -164,15 +166,37 @@ struct PartitionField {
 
 struct Binding : TableFunctionData {
     string root;
-    int64_t version;
+    int64_t version = 0;
     vector<string> names;
     vector<LogicalType> types;
     vector<int64_t> ids;
     std::map<int64_t, idx_t> columns;
     std::map<int64_t, vector<PartitionField>> specs;
     vector<Predicate> predicates;
-    iceberg::manifest_detail::Document metadata{nullptr, yyjson_doc_free};
+    std::shared_ptr<yyjson_doc> metadata;
     Json snapshot = nullptr;
+
+    unique_ptr<FunctionData> Copy() const override {
+        auto copy = make_uniq<Binding>();
+        copy->root = root;
+        copy->version = version;
+        copy->names = names;
+        copy->types = types;
+        copy->ids = ids;
+        copy->columns = columns;
+        copy->specs = specs;
+        copy->predicates = predicates;
+        copy->metadata = metadata;
+        copy->snapshot = snapshot;
+        return std::move(copy);
+    }
+
+    bool Equals(const FunctionData &other_p) const override {
+        const auto &other = other_p.Cast<Binding>();
+        return root == other.root && version == other.version &&
+               metadata.get() == other.metadata.get() && snapshot == other.snapshot &&
+               names == other.names && ids == other.ids;
+    }
 };
 
 unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &input,
@@ -181,7 +205,8 @@ unique_ptr<FunctionData> Bind(ClientContext &context, TableFunctionBindInput &in
     Check(!input.inputs[0].IsNull(), "NULL table path");
     auto binding = make_uniq<Binding>();
     string path = MetadataPath(Local(input.inputs[0].ToString()));
-    binding->metadata = ReadDocument(path);
+    auto owned_doc = ReadDocument(path);
+    binding->metadata = std::shared_ptr<yyjson_doc>(owned_doc.release(), yyjson_doc_free);
     Json doc = yyjson_doc_get_root(binding->metadata.get());
     binding->version = Number(Field(doc, "format-version"));
     Check(binding->version == 1 || binding->version == 2, "unsupported format-version");
@@ -255,9 +280,11 @@ void PushPredicates(ClientContext &, LogicalGet &get, FunctionData *bind_data,
         }
     }
     for (const auto &entry : get.table_filters.filters) {
-        if (entry.second->filter_type == TableFilterType::CONSTANT_COMPARISON) {
+        if (entry.second->filter_type == TableFilterType::CONSTANT_COMPARISON &&
+            entry.first < ids.size()) {
             const auto &filter = entry.second->Cast<ConstantFilter>();
-            binding.predicates.push_back({entry.first, filter.comparison_type, filter.constant});
+            binding.predicates.push_back(
+                {ids[entry.first].GetPrimaryIndex(), filter.comparison_type, filter.constant});
         }
     }
 }
@@ -475,6 +502,7 @@ struct Stream {
 
     Stream(Connection &connection, const Binding &binding, const File &file)
         : source(file.path), remaining(file.rows) {
+        (void)connection.Query("SET tenzza_execution_mode='duckdb'");
         result = connection.SendQuery("SELECT * FROM read_parquet('" + source.Path() +
             "', hive_partitioning=false" + (file.content ? ")" : ", file_row_number=true)"));
         if (result->HasError()) {

@@ -51,9 +51,9 @@ struct LakehouseEngine {
         throw IOException("Unable to load the lakehouse GPU engine");
     }
 
-    ~LakehouseEngine() {
-        dlclose(library);
-    }
+    // Keep loaded native engine resident until process exit to avoid static
+    // teardown ordering hazards with CUDA/HIP/cuFile runtime destructors.
+    ~LakehouseEngine() = default;
 };
 
 const LakehouseEngine &Engine() {

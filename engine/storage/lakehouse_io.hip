@@ -173,11 +173,18 @@ public:
         bool complete = submitted == wave.count;
         unsigned head = __atomic_load_n(cq_head_, __ATOMIC_RELAXED);
         for (unsigned received = 0; received < submitted; ++received) {
+            unsigned enter_failures = 0;
             while (head == __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE)) {
                 if (enter(0, 1) < 0) {
                     complete = false;
+                    if (++enter_failures >= 50u) {
+                        __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
+                        return false;
+                    }
                     pollfd descriptor{fd_, POLLIN, 0};
-                    (void)::poll(&descriptor, 1, 100);
+                    (void)::poll(&descriptor, 1, 20);
+                } else {
+                    enter_failures = 0;
                 }
             }
             const auto &result = results_[head++ & cq_mask_];

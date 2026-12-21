@@ -95,11 +95,47 @@ struct Sink {
     uint32_t limit = 0;
     uint64_t count = 0;
     bool equal = true;
+    bool escape_json = false;
 
-    TENZZA_JSON_HD void put(uint8_t byte) {
+    TENZZA_JSON_HD void putRaw(uint8_t byte) {
         if (output && count < limit) output[count] = byte;
         if (key && (count >= limit || key[count] != byte)) equal = false;
         ++count;
+    }
+    TENZZA_JSON_HD void put(uint8_t byte) {
+        if (!escape_json) {
+            putRaw(byte);
+            return;
+        }
+        if (byte == '"' || byte == '\\') {
+            putRaw('\\');
+            putRaw(byte);
+        } else if (byte == '\b') {
+            putRaw('\\');
+            putRaw('b');
+        } else if (byte == '\f') {
+            putRaw('\\');
+            putRaw('f');
+        } else if (byte == '\n') {
+            putRaw('\\');
+            putRaw('n');
+        } else if (byte == '\r') {
+            putRaw('\\');
+            putRaw('r');
+        } else if (byte == '\t') {
+            putRaw('\\');
+            putRaw('t');
+        } else if (byte < 0x20u) {
+            constexpr char kHex[] = "0123456789ABCDEF";
+            putRaw('\\');
+            putRaw('u');
+            putRaw('0');
+            putRaw('0');
+            putRaw(uint8_t(kHex[byte >> 4]));
+            putRaw(uint8_t(kHex[byte & 0x0Fu]));
+        } else {
+            putRaw(byte);
+        }
     }
     TENZZA_JSON_HD void encode(int scalar) {
         if (scalar < 128) {
@@ -172,6 +208,7 @@ TENZZA_JSON_HD inline bool quoted(Cursor &input, Sink &sink, int quote = '"') {
 
 inline bool compilePath(const TenzzaJsonEvalSpec &spec, JsonPath &path, std::vector<uint8_t> &keys) {
     path = {};
+    if (!spec.h_path_utf8 || spec.path_len == 0 || spec.h_path_utf8[0] == '/') return false;
     keys.resize(spec.path_len);
     Cursor input{reinterpret_cast<const uint8_t *>(spec.h_path_utf8), spec.path_len};
     input.load();

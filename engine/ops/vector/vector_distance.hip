@@ -31,9 +31,10 @@ static __global__ void finalize(unsigned count, int metric, bool descending, flo
     if (metric == TENZZA_VEC_METRIC_L2) scores[row] = sqrtf(scores[row]);
     if (metric == TENZZA_VEC_METRIC_COSINE_SIM || metric == TENZZA_VEC_METRIC_COSINE_DIST) {
         const double denom = sqrt(double(left_norm[row]) * right_norm[row]);
-        const float ratio = denom == 0 ? NAN : static_cast<float>(scores[row] / denom);
-        const float similarity = ratio > 1 ? 1 : (ratio < -1 ? -1 : ratio);
-        scores[row] = metric == TENZZA_VEC_METRIC_COSINE_SIM ? similarity : 1 - similarity;
+        const float ratio = denom == 0.0 ? -1.0f : static_cast<float>(scores[row] / denom);
+        const float similarity = !(ratio <= 1.0f) ? (ratio > 1.0f ? 1.0f : -1.0f)
+                                                  : (ratio < -1.0f ? -1.0f : ratio);
+        scores[row] = metric == TENZZA_VEC_METRIC_COSINE_SIM ? similarity : 1.0f - similarity;
     }
 }
 
@@ -85,8 +86,12 @@ static __global__ void rank_keys(unsigned count, const float *scores, const unsi
         return;
     }
     if (mask) atomicAdd(alive, 1u);
-    const unsigned key = runtime::prim::FloatToCanonicalOrderKey(scores[row]);
-    keys[row] = (uint64_t(descending ? ~key : key) << 32) | (ids ? ids[row] : row);
+    const float score = scores[row];
+    const unsigned ord = isnan(score)
+                             ? 0xFFFFFFFFu
+                             : (descending ? ~runtime::prim::FloatToCanonicalOrderKey(score)
+                                           : runtime::prim::FloatToCanonicalOrderKey(score));
+    keys[row] = (uint64_t(ord) << 32) | (ids ? ids[row] : row);
 }
 
 static __global__ void gather_results(unsigned count, const unsigned *positions, const float *scores,

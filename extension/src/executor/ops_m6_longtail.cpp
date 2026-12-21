@@ -65,7 +65,10 @@ struct EngineOutput {
     bool Finish(int32_t status, ExecRuntimeState &state, const LogicalType &type, uint64_t rows,
                 TenzzaDType dtype, const char *variant, DeviceColumn &out) {
         if (status == TENZZA_EXPR_ERR_UNSUPPORTED) return false;
-        if (status != 0) throw InvalidInputException("%s failed (engine status %d)", variant, status);
+        if (status != 0) {
+            if (state.exec_ctx.client.interrupted) throw InterruptException();
+            throw InvalidInputException("%s failed (engine status %d)", variant, status);
+        }
         const bool dict = view.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
         const bool text = dtype == TENZZA_DTYPE_VARCHAR;
         const uint64_t entries = dict ? view.dict_cardinality : rows;
@@ -111,8 +114,13 @@ struct EngineOutput {
 int32_t DatePart(const string &name) {
     static const char *const names[] = {"second", "minute", "hour", "day", "week", "month",
                                         "quarter", "year", "dow", "doy"};
+    static const char *const plurals[] = {"seconds", "minutes", "hours", "days", "weeks",
+                                          "months", "quarters", "years"};
     for (int32_t index = 0; index < 10; ++index) {
         if (name == names[index]) return index;
+    }
+    for (int32_t index = 0; index < 8; ++index) {
+        if (name == plurals[index]) return index;
     }
     if (name == "dayofweek") return TENZZA_TZ_PART_DOW;
     if (name == "dayofyear") return TENZZA_TZ_PART_DOY;
@@ -180,6 +188,7 @@ bool TryEvalM6TzdbOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     auto expected = LogicalTypeId::BIGINT;
     if (name == "timezone") {
         if (args.size() != 2 || !ConstantText(client, *args[0], zone)) return false;
+        if (!zone.empty() && (zone[0] == '+' || zone[0] == '-')) return false;
         source_idx = 1;
         if (args[1]->return_type.id() == LogicalTypeId::TIMESTAMP_TZ) {
             spec.op_kind = TENZZA_TZ_TO_LOCAL_TS;
@@ -248,7 +257,10 @@ bool TryEvalM6TzdbOnGpu(ExecRuntimeState &state, const DeviceTable &input,
             capacity = dst.byte_count > capacity ? dst.byte_count : std::min<uint64_t>(UINT32_MAX, capacity * 2);
             continue;
         }
-        if (status != TENZZA_EXPR_OK) throw InvalidInputException("tzdb_zone failed (engine status %d)", status);
+        if (status != TENZZA_EXPR_OK) {
+            if (state.exec_ctx.client.interrupted) throw InterruptException();
+            throw InvalidInputException("tzdb_zone failed (engine status %d)", status);
+        }
         if (dst.row_count != input.row_count || dst.byte_count > capacity || (dst.has_nulls && !dst.d_valid_bits)) {
             throw InternalException("Invalid column returned by tzdb_zone");
         }
@@ -300,13 +312,10 @@ struct VectorInput {
             for (uint64_t pos = start; pos < end; ++pos) {
                 if ((elements[index] >> (pos - start)) & 1ULL) continue;
                 const uint64_t row = pos / dim;
-                valid[row / 64] &= ~(1ULL << (row % 64));
+                // DuckDB raises InvalidInputException when a non-NULL ARRAY contains NULL elements.
+                if ((valid[row / 64] >> (row % 64)) & 1ULL) return false;
             }
         }
-        folded_mask.Allocate(bytes, column.device_id);
-        folded_mask.CopyFromHost(valid.data(), bytes);
-        view.d_valid_bits = folded_mask.As<uint64_t>();
-        view.has_nulls = 1;
         return true;
     }
 };
@@ -382,16 +391,7 @@ bool TryEvalM6VectorOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     if (right->IsFoldable()) {
         Value value;
         if (!Fold(state.exec_ctx.client, *right, value)) return false;
-        if (!value.IsNull()) {
-            const auto &entries = ArrayValue::GetChildren(value);
-            if (entries.size() != dim) return false;
-            query.reserve(dim);
-            for (const auto &entry : entries) {
-                if (entry.IsNull()) break;
-                query.push_back(entry.GetValue<float>());
-            }
-        }
-        if (query.size() != dim) {
+        if (value.IsNull()) {
             auto result = AllocateDeviceColumn(fn.return_type, TENZZA_DTYPE_F32, input.row_count, 0,
                                                true, state.device_id);
             if (input.row_count) {
@@ -401,6 +401,14 @@ bool TryEvalM6VectorOnGpu(ExecRuntimeState &state, const DeviceTable &input,
             }
             out = std::move(result);
             return true;
+        }
+        const auto &entries = ArrayValue::GetChildren(value);
+        if (entries.size() != dim) return false;
+        query.reserve(dim);
+        for (const auto &entry : entries) {
+            // Non-NULL ARRAY containing NULL element must fall back to DuckDB InvalidInputException.
+            if (entry.IsNull()) return false;
+            query.push_back(entry.GetValue<float>());
         }
         spec.h_query_vec = query.data();
     } else {

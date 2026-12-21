@@ -258,6 +258,13 @@ def test_json_rejects_malformed_batch(gpu, bad):
     gpu.json(['{"a":1}'] * 64 + [bad], 1, "$.a", status=INVALID)
 
 
+def test_json_rejects_pointer_and_noncanonical_float_at_c_abi(gpu):
+    gpu.json(['{"a":{"b":1}}'], 0, "/a/b", status=UNSUPPORTED)
+    gpu.json(['{"a":{"b":1}}'], 0, "", status=UNSUPPORTED)
+    gpu.json(['{"a": 1.00}'], 0, "$.a", status=UNSUPPORTED)
+    gpu.json(['{"a": 1e2}'], 1, "$.a", status=UNSUPPORTED)
+
+
 def test_fixed_offsets_and_unknown_zone(gpu):
     for name, minutes in [("+05:45", 345), ("-03:30", -210), ("UTC", 0)]:
         delta = minutes * 60_000_000
@@ -271,7 +278,13 @@ def test_distance_nulls_zero_norm_and_invalid_dimension(gpu):
     source = gpu.vectors([[0, 0], [3, 4], [1, 2]], [True, True, False])
     assert gpu.distance(source, L2, [0, 0]) == [0, 5, None]
     scores = gpu.distance(source, COS_SIM, [1, 0])
-    assert np.isnan(scores[0]) and scores[1] == pytest.approx(0.6) and scores[2] is None
+    assert scores[0] == pytest.approx(-1.0) and scores[1] == pytest.approx(0.6) and scores[2] is None
+    # Descending Top-K must rank zero-norm (-1.0) and NaN scores AFTER valid matches.
+    hits = gpu.topk(source, COS_SIM, [1, 0], 2)
+    assert [row for row, _ in hits] == [1, 0]
+    nan_src = gpu.vectors([[float("nan"), 0.0], [3.0, 4.0]])
+    nan_hits = gpu.topk(nan_src, INNER, [1.0, 0.0], 2)
+    assert nan_hits[0][0] == 1 and np.isnan(nan_hits[1][1])
     gpu.distance(source, L2, other=gpu.vectors([[1, 2, 3]] * 3), status=INVALID)
 
 

@@ -507,10 +507,18 @@ def test_tilelang_verify_codegen_detects_byte_drift_with_mock_tilelang(tmp_path:
         "  Out[0] = N;\n"
         "}\n"
     )
+    vec_hpp = hpp_body.replace("tl_demo", "tl_vdemo")
+    vec_cu = cu_body.replace("tl_demo", "tl_vdemo")
+    vec_hip = hip_body.replace("tl_demo", "tl_vdemo")
     _write(
         repo,
         "engine/tilelang/fused_ops.py",
         'def make_tl_demo():\n    return None\nALL_KERNELS = [("tl_demo", make_tl_demo, 128)]\n',
+    )
+    _write(
+        repo,
+        "engine/tilelang/vector_ops.py",
+        'def make_tl_vdemo():\n    return None\nALL_KERNELS = [("tl_vdemo", make_tl_vdemo, 128)]\n',
     )
     _write(
         repo,
@@ -521,11 +529,17 @@ def test_tilelang_verify_codegen_detects_byte_drift_with_mock_tilelang(tmp_path:
             f"(tl_dir / 'generated_kernels.hpp').write_text({hpp_body!r}, encoding='utf-8')\n"
             f"(tl_dir / 'generated_kernels.cu').write_text({cu_body!r}, encoding='utf-8')\n"
             f"(tl_dir / 'generated_kernels.hip').write_text({hip_body!r}, encoding='utf-8')\n"
+            f"(tl_dir / 'generated_vector_kernels.hpp').write_text({vec_hpp!r}, encoding='utf-8')\n"
+            f"(tl_dir / 'generated_vector_kernels.cu').write_text({vec_cu!r}, encoding='utf-8')\n"
+            f"(tl_dir / 'generated_vector_kernels.hip').write_text({vec_hip!r}, encoding='utf-8')\n"
         ),
     )
     _write(repo, "engine/tilelang/generated_kernels.hpp", hpp_body)
     _write(repo, "engine/tilelang/generated_kernels.cu", cu_body)
     _write(repo, "engine/tilelang/generated_kernels.hip", hip_body)
+    _write(repo, "engine/tilelang/generated_vector_kernels.hpp", vec_hpp)
+    _write(repo, "engine/tilelang/generated_vector_kernels.cu", vec_cu)
+    _write(repo, "engine/tilelang/generated_vector_kernels.hip", vec_hip)
 
     env = os.environ.copy()
     env["PYTHONPATH"] = str(stub_site) + (

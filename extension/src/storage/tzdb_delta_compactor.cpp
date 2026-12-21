@@ -294,13 +294,19 @@ template<class T> void Add(std::vector<uint8_t> &buffer, const T *items, size_t 
     buffer.insert(buffer.end(), src, src + sizeof(T) * count);
 }
 
+std::string ScratchPrefix(const std::string &path, const char *tag) {
+    const char *tmpdir = std::getenv("TMPDIR");
+    if (tmpdir && tmpdir[0]) return std::string(tmpdir) + "/" + tag;
+    return Parent(path) + "/." + tag;
+}
+
 void Commit(const std::string &path, TzdbSnapshotHandle &snap, const Handle &target,
-            bool reset = false) {
+            bool reset = false, bool chain_prev = false) {
     Scratch temp(path + ".tzdl.tmp");
     File file;
     file.Open(temp.path, O_WRONLY);
     auto &meta = snap.meta;
-    meta.prev_manifest_offset = reset ? 0 : snap.trailer_pos;
+    meta.prev_manifest_offset = (chain_prev && !reset) ? snap.trailer_pos : 0;
     uint64_t start = 0;
     if (meta.prev_manifest_offset) {
         Mapping old(snap.manifest.fd);
@@ -339,6 +345,11 @@ void Commit(const std::string &path, TzdbSnapshotHandle &snap, const Handle &tar
     Write(file.fd, buffer.data(), buffer.size(), start);
     file.Sync();
     Replace(temp.path, path + ".tzdl");
+    {
+        auto state = TzdbEpochRegistry(path);
+        std::lock_guard<std::mutex> lock(state->cache);
+        state->active.reset();
+    }
     TzdbRegistry::Instance().Invalidate(path);
 }
 
@@ -347,8 +358,10 @@ void SameSchema(const Handle &base, const Handle &other) {
             "append schema changed");
 }
 
-void Visit(const Snapshot &snap, const std::function<void(DataChunk &)> &visit) {
+void Visit(const Snapshot &snap, const std::function<void(DataChunk &)> &visit,
+           const std::function<void()> &on_boundary = {}) {
     VisitDeltaRows(*snap->base, 0, snap->bits, visit);
+    if (on_boundary) on_boundary();
     if (snap->segments.empty()) return;
     Mapping data(snap->data.fd);
     size_t index = 0;
@@ -356,7 +369,7 @@ void Visit(const Snapshot &snap, const std::function<void(DataChunk &)> &visit) 
     for (const auto &segment : snap->segments) {
         const auto bytes = data.At(segment.start, segment.size);
         Require(tzdb_crc64(bytes, segment.size) == segment.crc, "corrupt append segment");
-        Scratch temp("/tmp/tenzza-segment");
+        Scratch temp(ScratchPrefix(snap->base->path(), "tenzza-segment"));
         File file;
         file.Open(temp.path, O_WRONLY);
         Write(file.fd, bytes, segment.size, 0);
@@ -372,6 +385,7 @@ void Visit(const Snapshot &snap, const std::function<void(DataChunk &)> &visit) 
                     "invalid append stripe");
         }
         VisitDeltaRows(*part, offset, snap->bits, visit);
+        if (on_boundary) on_boundary();
         offset += part->total_rows();
     }
     Require(index == snap->groups.size() && offset == snap->meta.total_logical_rows, "incomplete append");
@@ -394,10 +408,17 @@ Handle Materialize(const Snapshot &snap, const std::string &target) {
     Require(writer.Open(options, error), error);
     TzdbLocalRgBuffer buffer;
     buffer.Init(writer.col_schemas(), writer.rg_target_rows());
-    Visit(snap, [&](DataChunk &chunk) {
-        buffer.AppendChunk(chunk);
-        if (buffer.ShouldFlush()) Require(writer.FlushLocalRg(buffer, error), error);
-    });
+    Visit(
+        snap,
+        [&](DataChunk &chunk) {
+            buffer.AppendChunk(chunk);
+            if (buffer.ShouldFlush()) Require(writer.FlushLocalRg(buffer, error), error);
+        },
+        [&]() {
+            if (buffer.buffered_rows() >= 65536ULL) {
+                Require(writer.FlushLocalRg(buffer, error), error);
+            }
+        });
     if (buffer.buffered_rows()) Require(writer.FlushLocalRg(buffer, error), error);
     TzdbWriteStats stats;
     Require(writer.Finalize(stats, nullptr, error), error);
@@ -449,8 +470,12 @@ Handle PinDeltaView(Handle base, std::string &err) {
     try {
         const std::string path = base->path();
         Snapshot snap = Pin(path, base);
-        if (!snap->HasDelta()) return snap->base;
         auto state = TzdbEpochRegistry(path);
+        if (!snap->HasDelta()) {
+            std::lock_guard<std::mutex> lock(state->cache);
+            state->active.reset();
+            return snap->base;
+        }
         {
             std::lock_guard<std::mutex> lock(state->cache);
             Snapshot cached = state->active;
@@ -458,7 +483,7 @@ Handle PinDeltaView(Handle base, std::string &err) {
                 return Handle(cached, cached->view.get());
             }
         }
-        snap->view_path.reset(new Scratch("/tmp/tenzza-view"));
+        snap->view_path.reset(new Scratch(ScratchPrefix(path, "tenzza-view")));
         snap->view = Materialize(snap, snap->view_path->path);
         std::lock_guard<std::mutex> lock(state->cache);
         if (Current(snap->manifest.fd, path + ".tzdl")) state->active = snap;
@@ -506,9 +531,9 @@ void SwapBase(const std::string &path, const Handle &target, TzdbSnapshotHandle 
     File incoming;
     incoming.Open(target->path());
     Check(::flock(incoming.fd, LOCK_EX), "lock replacement");
-    Commit(path, next, target);
+    Commit(path, next, target, false, true);
     Replace(target->path(), path);
-    Commit(path, next, target, true);
+    Commit(path, next, target, true, false);
     if (next.segments.empty() && ::unlink((path + ".tzdl.data").c_str()) && errno != ENOENT) {
         Check(-1, "remove compacted data");
     }

@@ -229,18 +229,26 @@ bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_
                 fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
                 fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
                 (fn.children[1]->return_type.id() == LogicalTypeId::TIMESTAMP ||
+                 fn.children[1]->return_type.id() == LogicalTypeId::TIMESTAMP_TZ ||
                  fn.children[1]->return_type.id() == LogicalTypeId::DATE)) {
                 const auto &c = fn.children[0]->Cast<BoundConstantExpression>();
                 if (!c.value.IsNull() && c.value.type().id() == LogicalTypeId::VARCHAR) {
                     const std::string lu = StringUtil::Lower(c.value.GetValue<string>());
                     const LogicalTypeId rid = fn.return_type.id();
-                    if ((lu == "second" || lu == "seconds" || lu == "minute" ||
-                         lu == "minutes" || lu == "hour" || lu == "hours") &&
-                        rid == LogicalTypeId::TIMESTAMP) {
+                    const LogicalTypeId arg_id = fn.children[1]->return_type.id();
+                    const bool sub_day = (lu == "second" || lu == "seconds" || lu == "minute" ||
+                                          lu == "minutes" || lu == "hour" || lu == "hours");
+                    const bool day_or_up = (lu == "day" || lu == "days" || lu == "week" ||
+                                            lu == "weeks" || lu == "month" || lu == "months" ||
+                                            lu == "quarter" || lu == "quarters" || lu == "year" ||
+                                            lu == "years");
+                    if (arg_id == LogicalTypeId::TIMESTAMP_TZ) {
+                        if ((sub_day || day_or_up) && rid == LogicalTypeId::TIMESTAMP_TZ) {
+                            supported = true;
+                        }
+                    } else if (sub_day && rid == LogicalTypeId::TIMESTAMP) {
                         supported = true;
-                    } else if ((lu == "day" || lu == "days" || lu == "week" || lu == "weeks" ||
-                                lu == "month" || lu == "months" || lu == "quarter" ||
-                                lu == "quarters" || lu == "year" || lu == "years") &&
+                    } else if (day_or_up &&
                                (rid == LogicalTypeId::DATE || rid == LogicalTypeId::TIMESTAMP)) {
                         supported = true;
                     }

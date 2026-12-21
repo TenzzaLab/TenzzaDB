@@ -3,6 +3,7 @@
 // Strict -std=c++11.
 
 #include "executor/expr_eval_internal.hpp"
+#include "executor/ops_m6_longtail.hpp"
 #include "executor/expr_eval.hpp"
 #include "abi/string_expr_loader.hpp"
 #include "executor/expr_eval_ext.hpp"
@@ -306,6 +307,12 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
         op.op_kind = TENZZA_STR_OP_STRLEN_BYTES;
         return EvaluateStringOpOnGpu(state, op, bytes);
     }
+    {
+        DeviceColumn vec_res;
+        if (TryEvalM6VectorOnGpu(state, input, fn, site, vec_res)) {
+            return vec_res;
+        }
+    }
     // The reversible key is for equality and order. Preserve the original SQL
     // value for functions that require its logical payload or session binding.
     for (const auto &arg : fn.children) {
@@ -571,6 +578,16 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
             types.push_back(fn.children[0]->return_type);
             types.push_back(fn.children[1]->return_type);
             return EvaluateLeafNodeViaDuckDB(state, fn, ptrs, types);
+        }
+    }
+
+    {
+        DeviceColumn res;
+        if (TryEvalM6JsonOnGpu(state, input, fn, site, res)) {
+            return res;
+        }
+        if (TryEvalM6TzdbOnGpu(state, input, fn, site, res)) {
+            return res;
         }
     }
 

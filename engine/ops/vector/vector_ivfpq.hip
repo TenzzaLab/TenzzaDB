@@ -217,9 +217,10 @@ static __global__ void convert_adc(unsigned count, int metric, float *scores,
     if (metric == TENZZA_VEC_METRIC_L2) scores[pos] = sqrtf(scores[pos]);
     if (norms) {
         const double denom = sqrt(query_norm * norms[pos]);
-        const float ratio = denom == 0 ? NAN : static_cast<float>(scores[pos] / denom);
-        const float similarity = ratio > 1 ? 1 : (ratio < -1 ? -1 : ratio);
-        scores[pos] = metric == TENZZA_VEC_METRIC_COSINE_SIM ? similarity : 1 - similarity;
+        const float ratio = denom == 0.0 ? -1.0f : static_cast<float>(scores[pos] / denom);
+        const float similarity = !(ratio <= 1.0f) ? (ratio > 1.0f ? 1.0f : -1.0f)
+                                                  : (ratio < -1.0f ? -1.0f : ratio);
+        scores[pos] = metric == TENZZA_VEC_METRIC_COSINE_SIM ? similarity : 1.0f - similarity;
     }
 }
 

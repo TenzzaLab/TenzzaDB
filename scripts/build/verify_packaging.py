@@ -42,7 +42,7 @@ DEFAULT_EXTENSION = (
 )
 DEFAULT_SERVER = REPO_ROOT / "engine" / "server" / "build" / "tenzza_server"
 
-MIN_EXPORTED_TENZZA_SYMBOLS = 167
+MIN_EXPORTED_TENZZA_SYMBOLS = 174
 
 REQUIRED_TENZZA_SYMBOLS: tuple[str, ...] = (
     # Version & device probe (tenzza_version.h)
@@ -131,6 +131,18 @@ REQUIRED_TENZZA_SYMBOLS: tuple[str, ...] = (
     "tenzza_setop_abi_version",
     "tenzza_setop_eval",
     "tenzza_ra_filter_project",
+    # M6.1 tzdb delta + M6.2 lakehouse IO + M6.3 JSON/TZDB/Vector
+    "tenzza_tzdb_delta_build_alive_row_ids",
+    "tenzza_tzdb_delta_mask_filter_bits",
+    "tenzza_lakehouse_io_probe_transport",
+    "tenzza_lakehouse_io_read_batch",
+    "tenzza_expr_eval_json",
+    "tenzza_expr_eval_tzdb_zone",
+    "tenzza_vector_distance_eval",
+    "tenzza_vector_topk_eval",
+    "tenzza_vector_ivfpq_build",
+    "tenzza_vector_ivfpq_search",
+    "tenzza_vector_ivfpq_destroy",
 )
 
 # Constructed programmatically so scripts/ci/check_code_hygiene.py passes with zero allowlist.
@@ -140,6 +152,7 @@ _FORBIDDEN_NEEDED_PATTERNS: tuple[str, ...] = (
     r"libc10.*\.so",
     r"libpython.*\.so",
     r"libtvm.*\.so",
+    r"libcufile.*\.so",
 )
 FORBIDDEN_NEEDED_RE = re.compile(
     "(" + "|".join(_FORBIDDEN_NEEDED_PATTERNS) + ")", re.IGNORECASE
