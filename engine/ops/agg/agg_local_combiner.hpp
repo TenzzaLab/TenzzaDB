@@ -84,11 +84,11 @@ __host__ __device__ inline uint32_t LocalCombTotalWords(const GaggAggSet &aggs,
     return total;
 }
 
-template <uint32_t kCombSlots, uint32_t kPoolWords>
-__device__ inline uint32_t LocalMultiCombSetup(const GaggAggSet &aggs, bool narrow_rows_ok,
-                                               int8_t first_cstar, uint32_t *s_slot,
-                                               SmemWord64 *s_pool, uint16_t *s_agg_off,
-                                               uint8_t *s_agg_mode) {
+template <uint32_t kCombSlots>
+__device__ inline uint32_t LocalMultiCombSetupDyn(const GaggAggSet &aggs, bool narrow_rows_ok,
+                                                  int8_t first_cstar, uint32_t *s_slot,
+                                                  SmemWord64 *s_pool, uint32_t pool_words,
+                                                  uint16_t *s_agg_off, uint8_t *s_agg_mode) {
     const uint32_t tid = threadIdx.x;
     uint32_t words_per_slot = 0u;
     bool has_min_fixed = false;
@@ -105,7 +105,7 @@ __device__ inline uint32_t LocalMultiCombSetup(const GaggAggSet &aggs, bool narr
             has_min_fixed = true;
         }
     }
-    if (words_per_slot == 0u || (words_per_slot * kCombSlots) > kPoolWords) {
+    if (words_per_slot == 0u || (words_per_slot * kCombSlots) > pool_words) {
         __syncthreads();
         return 0u;
     }
@@ -128,17 +128,35 @@ __device__ inline uint32_t LocalMultiCombSetup(const GaggAggSet &aggs, bool narr
     return words_per_slot;
 }
 
+template <uint32_t kCombSlots, uint32_t kPoolWords>
+__device__ inline uint32_t LocalMultiCombSetup(const GaggAggSet &aggs, bool narrow_rows_ok,
+                                               int8_t first_cstar, uint32_t *s_slot,
+                                               SmemWord64 *s_pool, uint16_t *s_agg_off,
+                                               uint8_t *s_agg_mode) {
+    return LocalMultiCombSetupDyn<kCombSlots>(aggs, narrow_rows_ok, first_cstar, s_slot, s_pool,
+                                              kPoolWords, s_agg_off, s_agg_mode);
+}
+
+// 4-step open-addressed SMEM combiner lookup (eliminates birthday collisions on G = 16..512).
 template <uint32_t kCombSlots>
 __device__ inline uint32_t LocalMultiCombLookup(uint32_t *s_slot, uint32_t slot) {
     constexpr uint32_t kShift =
-        (kCombSlots >= 512u) ? 9u : ((kCombSlots >= 256u) ? 8u : ((kCombSlots >= 128u) ? 7u : 6u));
-    const uint32_t cs = (slot ^ (slot >> kShift)) & (kCombSlots - 1u);
-    uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&s_slot[cs]);
-    if (cur == kEmptyRowId) {
-        const uint32_t prev = atomicCAS(&s_slot[cs], kEmptyRowId, slot);
-        cur = (prev == kEmptyRowId) ? slot : prev;
+        (kCombSlots >= 512u) ? 9u
+                             : ((kCombSlots >= 256u) ? 8u
+                                                     : ((kCombSlots >= 128u) ? 7u
+                                                                             : ((kCombSlots >= 64u) ? 6u : 5u)));
+    uint32_t cs = (slot ^ (slot >> kShift)) & (kCombSlots - 1u);
+    #pragma unroll
+    for (uint32_t step = 0u; step < 4u; ++step) {
+        const uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&s_slot[cs]);
+        if (cur == slot) return cs;
+        if (cur == kEmptyRowId) {
+            const uint32_t prev = atomicCAS(&s_slot[cs], kEmptyRowId, slot);
+            if (prev == kEmptyRowId || prev == slot) return cs;
+        }
+        cs = (cs + 1u) & (kCombSlots - 1u);
     }
-    return (cur == slot) ? cs : kCombSlots;
+    return kCombSlots;
 }
 
 template <uint32_t kCombSlots>

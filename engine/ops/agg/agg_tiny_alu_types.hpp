@@ -8,8 +8,10 @@
 
 namespace tenzza::agg {
 
-inline constexpr uint32_t kTinyMaxInstrs = 48u, kTinyMaxInputs = 8u, kTinyMaxDivs = 4u, kTinyMaxAggs = 4u;
+inline constexpr uint32_t kTinyMaxInstrs = 48u, kTinyMaxInputs = 8u, kTinyMaxDivs = 4u, kTinyMaxAggs = 8u;
 inline constexpr uint32_t kTinyMaxCompCols = 16u;
+inline constexpr uint32_t kTinyMaxRowCacheCols = 8u;
+inline constexpr uint32_t kTinyMaxDeltaForSlots = 3u;
 inline constexpr uint32_t kTinyCombMaxSlots = 256u, kTinyCombPoolWords = 1536u;
 
 enum TinyAluOp : uint8_t {
@@ -24,7 +26,8 @@ enum TinyAluOp : uint8_t {
     TINY_CAST_INT_DEC = 25, TINY_CAST_DEC_F64 = 26,
     TINY_CAST_TO_F64 = 27, TINY_CAST_INT_CHK = 28, TINY_UNARY_S = 29,
     TINY_BITWISE = 30, TINY_MINMAX = 31, TINY_IS_DISTINCT = 32,
-    TINY_F64_ROUND = 33, TINY_TEMPORAL = 34, TINY_EPOCH_MS = 35
+    TINY_F64_ROUND = 33, TINY_TEMPORAL = 34, TINY_EPOCH_MS = 35,
+    TINY_F32_ARITH = 36, TINY_CAST_TEMPORAL = 37
 };
 
 struct TinyMagicDiv64 { uint64_t d, magic; uint8_t shift, flags, _pad[6]; };
@@ -47,23 +50,27 @@ static_assert(sizeof(TinyAluProg) % 16u == 0u, "TinyAluProg 16B aligned");
 struct TinyEmptyProg { uint32_t unused; };
 struct TinyAggColMeta {
     const void *data; const void *valid; const uint64_t *filter_bits;
-    uint8_t agg_op, dtype, col_tag, is_int_avg, is_inline_expr, has_filter, comp_idx, _pad;
+    uint8_t agg_op, dtype, col_tag, is_int_avg, is_inline_expr, has_filter, comp_idx, row_cache_idx;
 };
 struct TinyAluA0Plan {
     TinyAggColMeta aggs[kTinyMaxAggs];
     TinyAluProg filter_prog, agg_progs[kTinyMaxAggs];
     tenzza::expr::CompressedFixedColDev comp_cols[kTinyMaxCompCols];
     uint32_t num_aggs, inline_agg_mask;
-    uint8_t has_filter, num_comp_cols, has_compressed, _pad[5];
+    uint16_t delta_for_col_mask;
+    uint8_t has_filter, num_comp_cols, has_compressed, num_shared_cols, _pad[2];
 };
 struct TinyAluA4Plan {
     TinyColPtr key0_ptr, key1_ptr;
     uint8_t key0_tag, key0_dtype, key1_tag, key1_dtype;
     uint8_t is_pair32, allow_null_key, has_filter, has_key_expr;
     uint32_t num_aggs, inline_agg_mask; int8_t coal_agg_idx;
-    uint8_t cstar_mask, key0_comp_idx, key1_comp_idx, num_comp_cols, has_compressed, _pad[2];
+    uint8_t cstar_mask, key0_comp_idx, key1_comp_idx, num_comp_cols, has_compressed;
+    uint8_t has_key1_expr, num_shared_cols;
+    uint16_t delta_for_col_mask;
+    uint8_t key0_row_cache_idx, key1_row_cache_idx, _pad[4];
     TinyAggColMeta aggs[kTinyMaxAggs];
-    TinyAluProg filter_prog, key_prog, agg_progs[kTinyMaxAggs];
+    TinyAluProg filter_prog, key_prog, key_prog1, agg_progs[kTinyMaxAggs];
     tenzza::expr::CompressedFixedColDev comp_cols[kTinyMaxCompCols];
 };
 struct TinyAluSourceProg {
@@ -113,6 +120,7 @@ int32_t TryRunA4Inline64MultiAggFusedFast16(const GaggResolvedContext &ctx,
 int32_t RunA0UngroupedFused(const GaggResolvedContext &ctx, TenzzaAggResultDesc *result,
                             int32_t device_id, ScratchBudgetTracker &tracker,
                             uint8_t max_fast_mode = 0u,
-                            const TinyAluA0Plan *tiny_a0_or_null = nullptr);
+                            const TinyAluA0Plan *tiny_a0_or_null = nullptr,
+                            uint32_t num_tiny_batches = 1u);
 
 } // namespace tenzza::agg

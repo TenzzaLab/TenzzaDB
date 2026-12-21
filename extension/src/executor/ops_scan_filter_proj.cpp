@@ -579,26 +579,49 @@ DeviceTable ExecuteFilterNode(ExecRuntimeState &state, const ExecNode &node) {
     bool executed_with_having_pushdown = false;
     if (node.children.size() == 1u && node.children[0] && !node.expressions.empty()) {
         if (node.children[0]->kind == ExecNodeKind::AGGREGATE) {
+            const ExecNode &agg_child = *node.children[0];
             const uint64_t min_cnt =
-                ExtractHavingMinGroupCount(*node.children[0], nullptr, node.expressions);
+                ExtractHavingMinGroupCount(agg_child, nullptr, node.expressions);
             if (min_cnt > 1ULL) {
                 GroupedAggExecOptions having_opts;
                 having_opts.min_group_count = min_cnt;
-                input = ExecuteAggregateNodeImpl(state, *node.children[0], &having_opts);
+                {
+                    ScopedGpuProfileNode agg_prof(
+                        state.profiler, "AGGREGATE",
+                        agg_child.has_estimated_cardinality ? agg_child.estimated_cardinality
+                                                            : 0ULL);
+                    input = ExecuteAggregateNodeImpl(state, agg_child, &having_opts);
+                    agg_prof.SetRowsOut(input.row_count);
+                }
                 executed_with_having_pushdown = true;
             }
         } else if (node.children[0]->kind == ExecNodeKind::PROJECTION &&
                    node.children[0]->children.size() == 1u && node.children[0]->children[0] &&
                    node.children[0]->children[0]->kind == ExecNodeKind::AGGREGATE) {
+            const ExecNode &proj_child = *node.children[0];
+            const ExecNode &agg_child = *proj_child.children[0];
             const uint64_t min_cnt = ExtractHavingMinGroupCount(
-                *node.children[0]->children[0], node.children[0].get(), node.expressions);
+                agg_child, &proj_child, node.expressions);
             if (min_cnt > 1ULL) {
                 GroupedAggExecOptions having_opts;
                 having_opts.min_group_count = min_cnt;
-                DeviceTable agg_out =
-                    ExecuteAggregateNodeImpl(state, *node.children[0]->children[0], &having_opts);
-                input = ExecuteProjectionNodeWithInput(state, *node.children[0],
-                                                       std::move(agg_out));
+                {
+                    ScopedGpuProfileNode proj_prof(
+                        state.profiler, "PROJECTION",
+                        proj_child.has_estimated_cardinality ? proj_child.estimated_cardinality
+                                                             : 0ULL);
+                    DeviceTable agg_out;
+                    {
+                        ScopedGpuProfileNode agg_prof(
+                            state.profiler, "AGGREGATE",
+                            agg_child.has_estimated_cardinality ? agg_child.estimated_cardinality
+                                                                : 0ULL);
+                        agg_out = ExecuteAggregateNodeImpl(state, agg_child, &having_opts);
+                        agg_prof.SetRowsOut(agg_out.row_count);
+                    }
+                    input = ExecuteProjectionNodeWithInput(state, proj_child, std::move(agg_out));
+                    proj_prof.SetRowsOut(input.row_count);
+                }
                 executed_with_having_pushdown = true;
             }
         }
