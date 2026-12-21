@@ -24,11 +24,13 @@ namespace {
 
 constexpr uint32_t kBmMaxWordsPerGroup = 32u;
 constexpr uint32_t kBmMinParts = 16u;
-constexpr uint32_t kBmMaxParts = 512u;
+constexpr uint32_t kBmMaxParts = 1024u;
 constexpr uint32_t kBmMaxHistBlocks = 1024u;
 constexpr uint32_t kBmSampleRows = 65536u;
 constexpr uint32_t kBmSampleCap = 131072u;
 constexpr uint32_t kBmSampleMask = kBmSampleCap - 1u;
+constexpr uint32_t kBmCombMaxSlots = 128u;
+constexpr uint32_t kBmCombPoolWords = 2048u;
 
 struct BmAggSlot { uint64_t lo; int64_t hi; uint64_t count; };
 
@@ -758,6 +760,29 @@ __global__ void BmGroupedInsertKernel(const BmPlanDev *d_plan, const uint32_t *d
     const uint64_t r_end = (d_part_off_or_null != nullptr) ? static_cast<uint64_t>(d_part_off_or_null[part_base + bp + 1u]) : single_row_count;
     if (r_beg >= r_end) return;
 
+    // Compact CTA-local SMEM combiner (4-step linear probing, flushed once on CTA exit).
+    __shared__ uint32_t s_c_slot[kBmCombMaxSlots];
+    __shared__ uint64_t s_c_pool[kBmCombPoolWords];
+    const uint32_t words_per_entry = p.num_std_aggs * 3u + p.total_bm_words;
+    uint32_t comb_slots = 0u;
+    if (words_per_entry > 0u) {
+        for (uint32_t cand = kBmCombMaxSlots; cand >= 16u; cand >>= 1u) {
+            if (cand * words_per_entry <= kBmCombPoolWords) { comb_slots = cand; break; }
+        }
+    }
+    const uint32_t comb_mask = (comb_slots > 0u) ? (comb_slots - 1u) : 0u;
+    for (uint32_t c = threadIdx.x; c < comb_slots; c += kBlockThreads) {
+        s_c_slot[c] = 0xFFFFFFFFu;
+        uint64_t *ep = s_c_pool + static_cast<size_t>(c) * words_per_entry;
+        for (uint32_t s = 0u; s < p.num_std_aggs; ++s) {
+            ep[s * 3u + 0u] = (p.std_aggs[s].agg_op == TENZZA_AGG_OP_MIN) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
+            ep[s * 3u + 1u] = 0ULL;
+            ep[s * 3u + 2u] = 0ULL;
+        }
+        for (uint32_t w = 0u; w < p.total_bm_words; ++w) ep[p.num_std_aggs * 3u + w] = 0ULL;
+    }
+    __syncthreads();
+
     uint64_t *ht_main = d_ht_main + static_cast<size_t>(bp) * ht_cap;
     uint32_t *ht_rep = d_ht_rep + static_cast<size_t>(bp) * slot_stride;
     BmAggSlot *std_base = d_std_slots + static_cast<size_t>(bp) * slot_stride * p.num_std_aggs;
@@ -771,8 +796,10 @@ __global__ void BmGroupedInsertKernel(const BmPlanDev *d_plan, const uint32_t *d
     bool has_prev = false;
     uint64_t prev_k0 = 0ULL, prev_k1 = 0ULL, prev_slot = 0ULL;
     uint8_t prev_nm = 0u;
+    uint32_t iter = 0u;
 
-    for (uint64_t off = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; off < cnt; off += stride) {
+    for (uint64_t off = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; off < cnt; off += stride, ++iter) {
+        if ((iter & 15u) == 0u && *reinterpret_cast<const volatile uint32_t *>(&d_flags[4]) != 0u) break;
         const uint32_t r = (d_part_rows_or_null != nullptr) ? d_part_rows_or_null[r_beg + off] : static_cast<uint32_t>(r_beg + off);
         if (d_part_rows_or_null == nullptr && p.global_filter != nullptr && !RowIsValid(p.global_filter, r)) continue;
         uint64_t k0 = 0ULL, k1 = 0ULL, h64 = 0ULL; uint8_t nm = 0u;
@@ -819,10 +846,64 @@ __global__ void BmGroupedInsertKernel(const BmPlanDev *d_plan, const uint32_t *d
             }
         }
 
-        if (!found) { atomicOr(&d_flags[4], 1u); return; }
+        if (!found) { atomicOr(&d_flags[4], 1u); break; }
         has_prev = true; prev_k0 = k0; prev_k1 = k1; prev_nm = nm; prev_slot = slot;
-        if (p.num_std_aggs > 0u) BmAccumStdToSlotAtomic(p, r, std_base + slot * p.num_std_aggs, &d_flags[1], &d_flags[2]);
-        if (p.num_hints > 0u) BmAccumDistinctToSlot(p, r, bm_base + slot * p.total_bm_words, &d_flags[0], &d_flags[1], &d_flags[2]);
+
+        uint32_t cidx = 0xFFFFFFFFu;
+        if (comb_slots > 0u && slot < 0xFFFFFFFEULL) {
+            const uint32_t gslot = static_cast<uint32_t>(slot);
+            uint32_t cpos = (gslot ^ (gslot >> 7u)) & comb_mask;
+            for (uint32_t st = 0u; st < 4u; ++st) {
+                const uint32_t cur = *reinterpret_cast<const volatile uint32_t *>(&s_c_slot[cpos]);
+                if (cur == gslot) { cidx = cpos; break; }
+                if (cur == 0xFFFFFFFFu) {
+                    const uint32_t prev = atomicCAS(&s_c_slot[cpos], 0xFFFFFFFFu, gslot);
+                    if (prev == 0xFFFFFFFFu || prev == gslot) { cidx = cpos; break; }
+                }
+                cpos = (cpos + 1u) & comb_mask;
+            }
+        }
+        if (cidx != 0xFFFFFFFFu) {
+            uint64_t *ep = s_c_pool + static_cast<size_t>(cidx) * words_per_entry;
+            if (p.num_std_aggs > 0u) BmAccumStdToSlotAtomic(p, r, reinterpret_cast<BmAggSlot *>(ep), &d_flags[1], &d_flags[2]);
+            if (p.num_hints > 0u) BmAccumDistinctToSlot(p, r, ep + p.num_std_aggs * 3u, &d_flags[0], &d_flags[1], &d_flags[2]);
+        } else {
+            if (p.num_std_aggs > 0u) BmAccumStdToSlotAtomic(p, r, std_base + slot * p.num_std_aggs, &d_flags[1], &d_flags[2]);
+            if (p.num_hints > 0u) BmAccumDistinctToSlot(p, r, bm_base + slot * p.total_bm_words, &d_flags[0], &d_flags[1], &d_flags[2]);
+        }
+    }
+
+    __syncthreads();
+    if (comb_slots > 0u && *reinterpret_cast<const volatile uint32_t *>(&d_flags[4]) == 0u) {
+        for (uint32_t c = threadIdx.x; c < comb_slots; c += kBlockThreads) {
+            const uint32_t gslot = s_c_slot[c];
+            if (gslot == 0xFFFFFFFFu) continue;
+            const uint64_t *ep = s_c_pool + static_cast<size_t>(c) * words_per_entry;
+            BmAggSlot *dst_std = std_base + static_cast<size_t>(gslot) * p.num_std_aggs;
+            for (uint32_t s = 0u; s < p.num_std_aggs; ++s) {
+                const uint64_t slo = ep[s * 3u + 0u];
+                const int64_t shi = static_cast<int64_t>(ep[s * 3u + 1u]);
+                const uint64_t scnt = ep[s * 3u + 2u];
+                if (scnt == 0ULL) continue;
+                const BmStdAggDev &sa = p.std_aggs[s];
+                AtomicAddU64(&dst_std[s].count, scnt);
+                if (sa.agg_op == TENZZA_AGG_OP_SUM_I128 || (sa.agg_op == TENZZA_AGG_OP_AVG && sa.is_int_avg != 0u)) {
+                    BmAtomicAddI128(&dst_std[s].lo, &dst_std[s].hi, slo, shi);
+                } else if (sa.agg_op == TENZZA_AGG_OP_SUM_F64 || sa.agg_op == TENZZA_AGG_OP_AVG) {
+                    AtomicAddF64(reinterpret_cast<double *>(&dst_std[s].lo),
+                                 tenzza::runtime::semantics::BitsToDouble(slo));
+                } else if (sa.agg_op == TENZZA_AGG_OP_MIN) {
+                    AtomicMinU64(&dst_std[s].lo, slo);
+                } else if (sa.agg_op == TENZZA_AGG_OP_MAX) {
+                    AtomicMaxU64(&dst_std[s].lo, slo);
+                }
+            }
+            uint64_t *dst_bm = bm_base + static_cast<size_t>(gslot) * p.total_bm_words;
+            for (uint32_t w = 0u; w < p.total_bm_words; ++w) {
+                const uint64_t wv = ep[p.num_std_aggs * 3u + w];
+                if (wv != 0ULL) AtomicOrU64(&dst_bm[w], wv);
+            }
+        }
     }
 }
 
@@ -1331,9 +1412,12 @@ int32_t TryRunL2RadixDistinctGroupBy(const GaggResolvedContext &ctx, const Tenzz
                    : ((ctx.keys.num_keys == 1u && ctx.keys.cols[0].dtype == TENZZA_DTYPE_VARCHAR) ? 3 : 0));
     const uint64_t est_ndv = std::min<uint64_t>(
         n, est_ndv_hint > 0ULL ? est_ndv_hint : (plan->ndv_hint > 0ULL ? plan->ndv_hint : 262144ULL));
+    if (n >= 262144ULL && plan->partition_bits == 0u && est_ndv_hint > 0ULL && est_ndv_hint <= 4096ULL) {
+        return TENZZA_AGG_OK;
+    }
 
     uint32_t num_parts = kBmMinParts;
-    if (plan->partition_bits >= 4u && plan->partition_bits <= 9u) {
+    if (plan->partition_bits >= 4u && plan->partition_bits <= 10u) {
         num_parts = 1u << plan->partition_bits;
     } else {
         while (num_parts < kBmMaxParts) {
@@ -1854,10 +1938,12 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
     const auto &prof = tenzza::runtime::GetDeviceContext(device_id).Profile();
     const uint64_t l2_bytes = prof.l2_cache_bytes;
     const uint64_t l2_half = std::max<uint64_t>(l2_bytes / 2ULL, 1ULL << 20);
+    const uint64_t l2_three_quarters = std::max<uint64_t>((l2_bytes * 3ULL) / 4ULL, 1ULL << 20);
     const uint64_t n = table->row_count;
 
     uint64_t est_ndv = (plan->ndv_hint > 0ULL) ? std::min<uint64_t>(plan->ndv_hint, n) : std::min<uint64_t>(n, 65536ULL);
-    if (plan->ndv_hint == 0ULL && n >= 262144ULL) {
+    bool sampled_ok = false;
+    if (n >= 262144ULL) {
         DeviceBuf d_samp;
         const size_t sb = AlignUp(static_cast<size_t>(kBmSampleCap) * sizeof(uint64_t)) +
                           AlignUp(static_cast<size_t>(kBmSampleCap) * sizeof(uint32_t)) + AlignUp(3u * sizeof(uint32_t));
@@ -1877,11 +1963,21 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
                 SyncStream(stream)) {
                 if (h_flags[2] != 0u) return TENZZA_AGG_ERR_OVERFLOW;
                 if (h_flags[1] != 0u || h_flags[3] != 0u) return TENZZA_AGG_ERR_UNSUPPORTED;
-                const uint64_t s_dist = h_st[1], s_ge2 = h_st[2];
-                if (s_dist > 0ULL) {
+                const uint64_t s_valid = h_st[0], s_dist = h_st[1], s_ge2 = h_st[2];
+                if (s_valid > 0ULL && s_dist > 0ULL) {
                     const uint64_t sing = (s_dist > s_ge2) ? (s_dist - s_ge2) : 0ULL;
-                    const uint64_t est = (s_ge2 == 0ULL) ? n : (s_dist + (sing * sing) / (2ULL * s_ge2));
+                    uint64_t est = (sing == 0ULL) ? s_dist
+                                                  : ((s_ge2 == 0ULL) ? n : (s_dist + (sing * sing) / (2ULL * s_ge2)));
+                    if (static_cast<double>(sing) / static_cast<double>(s_valid) > 0.25) {
+                        const double gt_lin = static_cast<double>(s_dist) *
+                                              (static_cast<double>(n) / static_cast<double>(s_valid)) *
+                                              (static_cast<double>(sing) / static_cast<double>(s_dist)) * 0.5;
+                        const uint64_t gt_est =
+                            static_cast<uint64_t>(std::min<double>(static_cast<double>(n), gt_lin));
+                        if (gt_est > est) est = gt_est;
+                    }
                     est_ndv = std::min<uint64_t>(n, std::max<uint64_t>(s_dist, est));
+                    sampled_ok = true;
                 }
             }
         }
@@ -1890,14 +1986,16 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
     const uint64_t slot_bytes = sizeof(uint64_t) + sizeof(uint32_t) +
                                 static_cast<uint64_t>(hplan.num_std_aggs) * sizeof(BmAggSlot) +
                                 static_cast<uint64_t>(hplan.total_bm_words) * sizeof(uint64_t);
+    const bool low_ndv_guard = sampled_ok && (est_ndv <= 4096ULL) && (plan->partition_bits == 0u);
     uint32_t parts_processed = 1u;
     bool finished = false;
 
-    // --- Path B: Single-Pass L2-Resident Hash + Bitmask ---
+    // --- Path B: Single-Pass L2-Resident Hash + Bitmask (with SMEM Combiner) ---
     const uint64_t single_cap = NextPow2(std::max<uint64_t>(64ULL, est_ndv * 2ULL));
-    if (single_cap <= (1ULL << 20u) && single_cap * slot_bytes <= l2_half) {
+    if (low_ndv_guard || (single_cap <= (1ULL << 20u) && single_cap * slot_bytes <= l2_half)) {
         uint64_t ht_cap = single_cap;
-        for (uint32_t attempt = 0u; attempt < 2u && ht_cap * slot_bytes <= l2_bytes; ++attempt) {
+        const uint32_t max_b_attempts = low_ndv_guard ? 4u : 2u;
+        for (uint32_t attempt = 0u; attempt < max_b_attempts && ht_cap * slot_bytes <= l2_bytes; ++attempt) {
             const uint64_t slot_stride = (hplan.key_mode == 1) ? (ht_cap + 2ULL) : ht_cap;
             DeviceBuf d_ht_main, d_ht_rep, d_std, d_bm;
             StreamSyncGuard b_guard;
@@ -1939,13 +2037,20 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
     }
 
     // --- Path C: High-Cardinality L2-Radix Partitioned Execution ---
+    // Low-NDV Skew Guard: never scatter all rows across partitions when sampled NDV <= 4096.
+    if (!finished && low_ndv_guard) {
+        return TENZZA_AGG_ERR_UNSUPPORTED;
+    }
     if (!finished) {
+        const uint64_t l2_part_target =
+            std::max<uint64_t>(std::min<uint64_t>(l2_bytes / 16ULL, std::min<uint64_t>(l2_half, 2ULL << 20)),
+                               256ULL << 10);
         uint32_t num_parts = kBmMinParts;
-        if (plan->partition_bits >= 4u && plan->partition_bits <= 9u) num_parts = 1u << plan->partition_bits;
+        if (plan->partition_bits >= 4u && plan->partition_bits <= 10u) num_parts = 1u << plan->partition_bits;
         else {
             while (num_parts < kBmMaxParts) {
                 const uint64_t p_ndv = std::max<uint64_t>(64ULL, (est_ndv + num_parts - 1ULL) / num_parts);
-                if (NextPow2(p_ndv * 2ULL) * slot_bytes <= l2_half) break;
+                if (NextPow2(p_ndv * 2ULL) * slot_bytes <= l2_part_target) break;
                 num_parts <<= 1u;
             }
         }
@@ -2036,8 +2141,11 @@ extern "C" int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table
             const uint64_t slot_stride = (hplan.key_mode == 1) ? (part_ht_cap + 2ULL) : part_ht_cap;
             const uint64_t ws_per_part = std::max<uint64_t>(4096ULL, slot_stride * slot_bytes);
             uint32_t batch_cnt = 1u;
-            const uint32_t max_b = std::min<uint32_t>(num_parts, 16u);
-            while ((batch_cnt << 1u) <= max_b && static_cast<uint64_t>(batch_cnt << 1u) * ws_per_part <= l2_bytes * 2ULL) batch_cnt <<= 1u;
+            const uint32_t max_b = std::min<uint32_t>(num_parts, 32u);
+            while ((batch_cnt << 1u) <= max_b &&
+                   static_cast<uint64_t>(batch_cnt << 1u) * ws_per_part <= l2_three_quarters) {
+                batch_cnt <<= 1u;
+            }
             DeviceBuf d_ht_main, d_ht_rep, d_std, d_bm;
             StreamSyncGuard c_guard;
             c_guard.Arm(stream);

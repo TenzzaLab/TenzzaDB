@@ -1513,6 +1513,120 @@ int32_t TryComputeDistinctDirectFixed64InlineKey(
 
 // Helper: Runs exact hash aggregation on a row subset (or full table) for A7.
 
+namespace {
+
+constexpr uint32_t kDistSampleRows = 65536u;
+constexpr uint32_t kDistSampleCap = 131072u;
+constexpr uint32_t kDistSampleMask = kDistSampleCap - 1u;
+
+__global__ void DistinctSampleFixed64PairsKernel(GaggAggDesc agg, const uint64_t *d_global_filter,
+                                                 const uint32_t *d_row_ids_or_null,
+                                                 const uint32_t *d_row_gids, uint64_t num_rows,
+                                                 uint32_t num_groups, uint64_t step,
+                                                 uint64_t *d_ht, uint32_t *d_cnt,
+                                                 uint32_t *d_stats) {
+    __shared__ uint32_t s_v[kBlockThreads];
+    __shared__ uint32_t s_d[kBlockThreads];
+    __shared__ uint32_t s_g[kBlockThreads];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t s_idx = blockIdx.x * kBlockThreads + tid;
+    uint32_t lv = 0u, ld = 0u, lg = 0u;
+    if (s_idx < kDistSampleRows) {
+        const uint64_t idx = static_cast<uint64_t>(s_idx) * step;
+        if (idx < num_rows) {
+            const uint32_t gid = d_row_gids ? d_row_gids[idx] : 0u;
+            if (gid < num_groups) {
+                const uint32_t r =
+                    d_row_ids_or_null ? d_row_ids_or_null[idx] : static_cast<uint32_t>(idx);
+                if (RowPassesFilter(d_global_filter, agg.has_filter ? agg.filter_bits : nullptr, r) &&
+                    ColRowValidFixed(agg.val_col, r)) {
+                    lv = 1u;
+                    const uint64_t v = EncodeTotalOrderKey64Fixed(agg.val_col, r);
+                    uint64_t h64 = CombineHash64(SplitMix64(v),
+                                                 SplitMix64(static_cast<uint64_t>(gid) + 1ULL));
+                    if (h64 == 0ULL) h64 = 1ULL;
+                    uint32_t sl = static_cast<uint32_t>(h64) & kDistSampleMask;
+                    for (uint32_t probe = 0u; probe < 4u; ++probe) {
+                        uint64_t cur = AtomicLoadAcquireU64(&d_ht[sl]);
+                        if (cur == 0ULL) {
+                            const uint64_t prev = AtomicCasU64(&d_ht[sl], 0ULL, h64);
+                            if (prev == 0ULL) { ld = 1u; cur = h64; }
+                            else cur = prev;
+                        }
+                        if (cur == h64) {
+                            const uint32_t c = atomicAdd(&d_cnt[sl], 1u) + 1u;
+                            if (c == 2u) lg = 1u;
+                            break;
+                        }
+                        sl = (sl + 1u) & kDistSampleMask;
+                    }
+                }
+            }
+        }
+    }
+    s_v[tid] = lv; s_d[tid] = ld; s_g[tid] = lg;
+    __syncthreads();
+    for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
+        if (tid < s) { s_v[tid] += s_v[tid + s]; s_d[tid] += s_d[tid + s]; s_g[tid] += s_g[tid + s]; }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        if (s_v[0] != 0u) atomicAdd(&d_stats[0], s_v[0]);
+        if (s_d[0] != 0u) atomicAdd(&d_stats[1], s_d[0]);
+        if (s_g[0] != 0u) atomicAdd(&d_stats[2], s_g[0]);
+    }
+}
+
+uint64_t SampleFixed64DistinctPairs(hipStream_t stream, uint8_t *h_meta, const GaggAggDesc &agg,
+                                    const uint64_t *d_global_filter,
+                                    const uint32_t *d_row_ids_or_null, const uint32_t *d_row_gids,
+                                    uint64_t num_rows, uint64_t num_groups,
+                                    ScratchBudgetTracker &tracker) {
+    const size_t sb = AlignUp(static_cast<size_t>(kDistSampleCap) * sizeof(uint64_t)) +
+                      AlignUp(static_cast<size_t>(kDistSampleCap) * sizeof(uint32_t)) +
+                      AlignUp(3u * sizeof(uint32_t));
+    DeviceBuf d_samp;
+    if (!d_samp.Alloc(sb, &tracker) || HipFail(hipMemsetAsync(d_samp.ptr, 0, d_samp.bytes, stream))) {
+        return 0ULL;
+    }
+    BumpAlloc ba(d_samp.As<uint8_t>(), d_samp.bytes);
+    auto *d_ht = ba.Alloc<uint64_t>(kDistSampleCap);
+    auto *d_cnt = ba.Alloc<uint32_t>(kDistSampleCap);
+    auto *d_st = ba.Alloc<uint32_t>(3u);
+    uint64_t step = num_rows / static_cast<uint64_t>(kDistSampleRows);
+    if (step > 1ULL && (step & 1ULL) == 0ULL) --step;
+    DistinctSampleFixed64PairsKernel<<<kDistSampleRows / kBlockThreads, kBlockThreads, 0, stream>>>(
+        agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows,
+        static_cast<uint32_t>(num_groups), step, d_ht, d_cnt, d_st);
+    uint32_t h_st[3] = {0u, 0u, 0u};
+    if (HipFail(hipGetLastError()) ||
+        HipFail(hipMemcpyAsync(h_meta, d_st, sizeof(h_st), hipMemcpyDeviceToHost, stream)) ||
+        !SyncStream(stream)) {
+        return 0ULL;
+    }
+    std::memcpy(h_st, h_meta, sizeof(h_st));
+    const uint64_t s_valid = h_st[0], s_dist = h_st[1], s_ge2 = h_st[2];
+    if (s_valid == 0ULL || s_dist == 0ULL) return 0ULL;
+    const uint64_t n_eff = std::min<uint64_t>(
+        num_rows, std::max<uint64_t>(s_valid, (num_rows * s_valid) / kDistSampleRows));
+    const uint64_t sing = (s_dist > s_ge2) ? (s_dist - s_ge2) : 0ULL;
+    if (sing == 0ULL) return s_dist;
+    if (s_ge2 == 0ULL) return n_eff;
+    const uint64_t chao_add = (sing * sing) / (2ULL * s_ge2);
+    uint64_t est = (chao_add > n_eff - s_dist) ? n_eff : (s_dist + chao_add);
+    if (static_cast<double>(sing) / static_cast<double>(s_valid) > 0.25) {
+        const double gt_lin = static_cast<double>(s_dist) *
+                              (static_cast<double>(n_eff) / static_cast<double>(s_valid)) *
+                              (static_cast<double>(sing) / static_cast<double>(s_dist)) * 0.5;
+        const uint64_t gt_est =
+            static_cast<uint64_t>(std::min<double>(static_cast<double>(n_eff), gt_lin));
+        if (gt_est > est) est = gt_est;
+    }
+    return std::min<uint64_t>(n_eff, std::max<uint64_t>(s_dist, est));
+}
+
+} // namespace
+
 // ---------------------------------------------------------------------------
 // 3-Tier COUNT(DISTINCT) Orchestrator
 // ---------------------------------------------------------------------------
@@ -1855,6 +1969,8 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
 
         const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
         const uint64_t total_b = prof.total_vram_bytes;
+        const uint64_t l2_three_quarters =
+            std::max<uint64_t>((prof.l2_cache_bytes * 3ULL) / 4ULL, 1ULL << 20);
         uint64_t max_ht_bytes = 0ULL;
         if (tracker.budget_bytes > 0ULL) {
             max_ht_bytes = (tracker.budget_bytes > tracker.current_bytes)
@@ -1865,11 +1981,25 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         }
         const uint64_t pool_safe_bytes =
             std::min<uint64_t>(1024ULL << 20, std::max<uint64_t>(256ULL << 20, total_b / 24ULL));
+        // For high-cardinality fixed64 on >=2M rows, sample pair cardinality and route directly
+        // to L2-partitioned distinct whenever pairs exceed 3/4 of L2 (never thrashing a 512MB HBM HT).
+        bool skip_direct_fixed64 = false;
+        uint64_t sampled_fixed64_pairs = 0ULL;
+        if (use_direct_fixed64 && num_rows >= 2000000ULL) {
+            sampled_fixed64_pairs = SampleFixed64DistinctPairs(
+                stream, h_meta, agg, d_global_filter, d_row_ids_or_null, d_row_gids, num_rows,
+                num_groups, tracker);
+            if (sampled_fixed64_pairs * 16ULL > l2_three_quarters) {
+                skip_direct_fixed64 = true;
+            }
+        }
         // For general VARCHAR (non-fixed64), limit 1-pass direct probe to an L2-resident table so
         // low-NDV strings finish in 1 pass while high-NDV strings fail fast into Mode-3 partitioned!
         const uint64_t capped_ht_bytes =
-            is_fixed64_val ? std::min<uint64_t>(max_ht_bytes, pool_safe_bytes)
-                           : std::min<uint64_t>(max_ht_bytes, prof.L2PartitionTargetBytes());
+            (use_direct_fixed64 && num_rows >= 2000000ULL)
+                ? std::min<uint64_t>(max_ht_bytes, l2_three_quarters)
+                : (is_fixed64_val ? std::min<uint64_t>(max_ht_bytes, pool_safe_bytes)
+                                  : std::min<uint64_t>(max_ht_bytes, prof.L2PartitionTargetBytes()));
         const size_t slot_bytes = use_direct_fixed64 ? sizeof(DistinctSlot128) : sizeof(uint64_t);
         const uint64_t kMaxDirectDistinctCap =
             use_direct_fixed64 ? 134217728ULL : 268435456ULL;
@@ -1886,10 +2016,13 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         const uint64_t vc_cap_floor =
             (num_rows >= 1000000ULL) ? std::min<uint64_t>(num_rows / 8ULL, 2097152ULL) : 4096ULL;
         const uint64_t init_target =
-            is_fixed64_val
-                ? std::max<uint64_t>(std::max<uint64_t>(4096ULL, num_rows / 4ULL), num_groups * 2ULL)
-                : std::min<uint64_t>(capped_ht_bytes / slot_bytes,
-                                     std::max<uint64_t>(vc_cap_floor, num_groups * 64ULL));
+            (use_direct_fixed64 && num_rows >= 2000000ULL && sampled_fixed64_pairs > 0ULL)
+                ? std::max<uint64_t>(4096ULL, sampled_fixed64_pairs * 2ULL)
+                : (is_fixed64_val
+                       ? std::max<uint64_t>(std::max<uint64_t>(4096ULL, num_rows / 4ULL),
+                                            num_groups * 2ULL)
+                       : std::min<uint64_t>(capped_ht_bytes / slot_bytes,
+                                            std::max<uint64_t>(vc_cap_floor, num_groups * 64ULL)));
         uint64_t ht_cap = NextPow2(std::min<uint64_t>(init_target, 33554432ULL));
         while (ht_cap > 4096ULL &&
                (ht_cap * slot_bytes > capped_ht_bytes ||
@@ -1898,7 +2031,8 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
         }
 
         DeviceBuf d_ctrl;
-        if (!skip_direct_varchar_scan && capped_ht_bytes >= ht_cap * slot_bytes &&
+        if (!skip_direct_fixed64 && !skip_direct_varchar_scan &&
+            capped_ht_bytes >= ht_cap * slot_bytes &&
             tracker.CanReserve(ht_cap * slot_bytes + 4096ULL) &&
             d_ctrl.Alloc(sizeof(uint32_t) * 2u, &tracker)) {
             DeviceBuf d_entries;
@@ -1980,9 +2114,9 @@ int32_t ComputeCountDistinctForGroups(hipStream_t stream, uint8_t *h_meta, const
                 std::memcpy(&grow, h_meta, sizeof(uint32_t));
                 if (grow == 0u) return TENZZA_AGG_OK;
                 if (is_last_try) {
-                    // For direct fixed64, reuse the pooled buffer across 2 (or 4) independent
-                    // hash-bit partitions instead of spilling or allocating > pool cap.
-                    if (use_direct_fixed64 && d_entries.ptr != nullptr) {
+                    // For large inputs (>=2M rows), fall through immediately to L2-partitioned
+                    // distinct instead of re-scanning all rows 2-4x against HBM.
+                    if (use_direct_fixed64 && num_rows < 2000000ULL && d_entries.ptr != nullptr) {
                         for (uint32_t num_parts : {2u, 4u}) {
                             if (HipFail(hipMemsetAsync(
                                     d_distinct_counts_out, 0,

@@ -695,6 +695,88 @@ void PrepareNestedExtAggRewrite(ExecRuntimeState &state, const DeviceTable &work
     }
 }
 
+namespace ops_detail {
+
+static uint64_t EstimateFixedDTypeOutBytes(TenzzaDType dt) {
+    switch (dt) {
+    case TENZZA_DTYPE_I8:
+    case TENZZA_DTYPE_U8:
+    case TENZZA_DTYPE_BOOL: return 2ULL;
+    case TENZZA_DTYPE_I16:
+    case TENZZA_DTYPE_U16: return 3ULL;
+    case TENZZA_DTYPE_I32:
+    case TENZZA_DTYPE_U32:
+    case TENZZA_DTYPE_F32: return 5ULL;
+    case TENZZA_DTYPE_I64:
+    case TENZZA_DTYPE_U64:
+    case TENZZA_DTYPE_F64: return 9ULL;
+    case TENZZA_DTYPE_I128: return 17ULL;
+    default: return 128ULL;
+    }
+}
+
+uint64_t ComputeSafeHighCardGroupCap(int32_t device_id, uint64_t eff_input_rows,
+                                     uint64_t estimated_ndv, bool has_limit, uint32_t num_keys,
+                                     uint32_t num_aggs, bool all_fixed_keys_and_aggs,
+                                     uint64_t bytes_per_group, uint64_t default_cap,
+                                     uint64_t initial_floor) {
+    const uint64_t max_possible = std::max<uint64_t>(1ULL, eff_input_rows);
+    uint64_t free_vram = 0ULL;
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (papi.library_loaded && papi.mem_arbitrator_stats != nullptr) {
+        TenzzaMemoryArbitratorStats st;
+        std::memset(&st, 0, sizeof(st));
+        if (papi.mem_arbitrator_stats(device_id, &st) == TENZZA_OK) {
+            const uint64_t budget =
+                (st.effective_budget_bytes > 0ULL) ? st.effective_budget_bytes : st.total_vram_bytes;
+            const uint64_t used = st.store_live_bytes + st.query_live_bytes + st.scratch_live_bytes;
+            if (budget > used) free_vram = budget - used;
+        }
+    }
+    if (free_vram == 0ULL) {
+        TenzzaDeviceInfo dev_info;
+        std::memset(&dev_info, 0, sizeof(dev_info));
+        if (NativeEngineBackend::QueryDeviceInfo(device_id, dev_info) &&
+            dev_info.total_vram_bytes > 0ULL) {
+            free_vram = (dev_info.total_vram_bytes * 60ULL) / 100ULL;
+        }
+    }
+    const uint64_t kMaxHighCardCap = 29360128ULL;  // 28M groups
+    const uint64_t kHardOutBytesCap = 2684354560ULL; // 2.5 GiB
+    const uint64_t vram_budget =
+        (free_vram > 0ULL) ? std::min<uint64_t>(kHardOutBytesCap, (free_vram * 15ULL) / 100ULL)
+                           : (256ULL << 20);
+    const uint64_t bpg = std::max<uint64_t>(16ULL, bytes_per_group);
+    const uint64_t vram_safe_cap = std::max<uint64_t>(initial_floor, vram_budget / bpg);
+
+    uint64_t target = default_cap;
+    if (estimated_ndv > 0ULL) {
+        const uint64_t with_headroom =
+            (estimated_ndv <= (std::numeric_limits<uint64_t>::max() / 5ULL) * 4ULL)
+                ? (estimated_ndv + (estimated_ndv >> 2u))
+                : max_possible;
+        if (estimated_ndv >= 4194304ULL) {
+            target = std::min<uint64_t>(with_headroom,
+                                        std::min<uint64_t>(kMaxHighCardCap, vram_safe_cap));
+            if (target < default_cap) {
+                target = std::min<uint64_t>(with_headroom, default_cap);
+            }
+        } else {
+            target = std::min<uint64_t>(with_headroom, 4194304ULL);
+        }
+    } else if (!has_limit && eff_input_rows >= 20000000ULL && all_fixed_keys_and_aggs &&
+               num_keys >= 1u && num_keys <= 2u && num_aggs >= 1u && num_aggs <= 2u) {
+        target = std::min<uint64_t>(eff_input_rows,
+                                    std::min<uint64_t>(kMaxHighCardCap, vram_safe_cap));
+        if (target < default_cap) target = default_cap;
+    } else {
+        target = std::min<uint64_t>(eff_input_rows, default_cap);
+    }
+    return std::min<uint64_t>(max_possible, std::max<uint64_t>(initial_floor, target));
+}
+
+} // namespace ops_detail
+
 void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_table,
                             const std::vector<TenzzaAggKeySpec> &key_specs,
                             const std::vector<TenzzaAggSpec> &agg_specs,
@@ -894,28 +976,46 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
          eff_variant_hint == TENZZA_AGG_VARIANT_A7_BLOOM_TOPK ||
          eff_variant_hint == TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT);
 
+    bool any_encoded_nested_key = false;
+    bool all_fixed_out = true;
+    uint64_t out_bpg = 0ULL;
+    for (uint32_t k = 0u; k < plan.num_keys; ++k) {
+        if (k < key_specs.size() && key_specs[k].col_idx < encoded_nested_col.size() &&
+            encoded_nested_col[key_specs[k].col_idx] != 0u) {
+            any_encoded_nested_key = true;
+        }
+        const bool has_inline_k =
+            (fused_expr_or_null != nullptr && fused_expr_or_null->key_progs_or_null != nullptr &&
+             fused_expr_or_null->key_progs_or_null[k] != nullptr);
+        const TenzzaDType kdt =
+            has_inline_k
+                ? ((fused_key_dtypes_or_null != nullptr && k < fused_key_dtypes_or_null->size())
+                       ? (*fused_key_dtypes_or_null)[k]
+                       : static_cast<TenzzaDType>(
+                             fused_expr_or_null->key_progs_or_null[k]->output_dtype))
+                : eff_cols[eff_key_specs[k].col_idx]->dtype;
+        if (kdt == TENZZA_DTYPE_VARCHAR || IsNativeNestedDType(kdt)) all_fixed_out = false;
+        out_bpg += ops_detail::EstimateFixedDTypeOutBytes(kdt);
+    }
+    for (uint32_t a = 0u; a < plan.num_aggs; ++a) {
+        const TenzzaDType adt = eff_out_agg_dtypes[a];
+        if (adt == TENZZA_DTYPE_VARCHAR || IsNativeNestedDType(adt)) all_fixed_out = false;
+        out_bpg += ops_detail::EstimateFixedDTypeOutBytes(adt);
+    }
+    const bool need_rep_ids = !materialize_keys || any_encoded_nested_key;
+    if (need_rep_ids) out_bpg += sizeof(uint32_t);
+
     uint64_t cap_groups = 1ULL;
     if (plan.num_keys == 0u || use_dummy_a4_ungrouped) {
         cap_groups = 1ULL;
     } else if (limit_bounds_output) {
         cap_groups = std::min<uint64_t>(max_possible_groups, opts.limit_k);
-    } else if (opts.estimated_ndv > 0ULL) {
-        const uint64_t with_headroom =
-            (opts.estimated_ndv <= (std::numeric_limits<uint64_t>::max() / 5ULL) * 4ULL)
-                ? (opts.estimated_ndv + (opts.estimated_ndv >> 2u))
-                : max_possible_groups;
-        // Cap attempt-0 output allocation at 32M groups to stay VRAM-safe if optimizer overestimates,
-        // while still eliminating 6-9 hash-table resizes on high-cardinality 100M-row queries.
-        const uint64_t kMaxInitCap = 33554432ULL;
-        cap_groups = std::min<uint64_t>(
-            max_possible_groups,
-            std::max<uint64_t>(64ULL, std::min<uint64_t>(with_headroom, kMaxInitCap)));
     } else {
         const uint64_t default_cap =
             (eff_input_rows >= 2000000ULL) ? 4194304ULL : 1048576ULL;
-        cap_groups = std::min<uint64_t>(
-            max_possible_groups,
-            std::max<uint64_t>(64ULL, std::min<uint64_t>(eff_input_rows, default_cap)));
+        cap_groups = ops_detail::ComputeSafeHighCardGroupCap(
+            state.device_id, eff_input_rows, opts.estimated_ndv, eff_has_limit, plan.num_keys,
+            plan.num_aggs, all_fixed_out, out_bpg, default_cap, 64ULL);
     }
 
     const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;
@@ -929,7 +1029,11 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
         } else {
             plan.ndv_hint = 0ULL;
         }
-        d_rep_row_ids_out.Allocate(cap_groups * sizeof(uint32_t), state.device_id);
+        if (need_rep_ids) {
+            d_rep_row_ids_out.Allocate(cap_groups * sizeof(uint32_t), state.device_id);
+        } else {
+            d_rep_row_ids_out.Reset();
+        }
 
         auto compute_varchar_out_cap = [&](const DeviceColumn *src_col_or_null,
                                            uint64_t explicit_cap) -> uint64_t {
@@ -1037,7 +1141,7 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
 
         std::memset(&final_res, 0, sizeof(final_res));
         final_res.capacity_groups = cap_groups;
-        final_res.d_rep_row_ids_out = d_rep_row_ids_out.As<uint32_t>();
+        final_res.d_rep_row_ids_out = need_rep_ids ? d_rep_row_ids_out.As<uint32_t>() : nullptr;
         final_res.out_key_cols = out_key_views.empty() ? nullptr : &out_key_views[0];
         final_res.out_agg_cols = out_agg_views.empty() ? nullptr : &out_agg_views[0];
 
@@ -1928,14 +2032,21 @@ bool TryRunL2RadixBitmaskAggWithRetry(ExecRuntimeState &state, const DeviceTable
         (plan.num_keys == 0u) ? 1ULL : std::max<uint64_t>(1ULL, eff_input_rows);
     uint64_t cap_groups = 1ULL;
     if (plan.num_keys > 0u) {
-        const uint64_t kMaxInitCap = 33554432ULL;
-        const uint64_t base_est =
-            (opts.estimated_ndv > 0ULL)
-                ? (opts.estimated_ndv + (opts.estimated_ndv >> 2u))
-                : std::min<uint64_t>(eff_input_rows, 1048576ULL);
-        cap_groups = std::min<uint64_t>(
-            max_possible_groups,
-            std::max<uint64_t>(64ULL, std::min<uint64_t>(base_est, kMaxInitCap)));
+        bool all_fixed_bm = true;
+        uint64_t bm_bpg = 0ULL;
+        for (uint32_t k = 0u; k < plan.num_keys; ++k) {
+            const TenzzaDType kdt = eff_cols[key_specs[k].col_idx]->dtype;
+            if (kdt == TENZZA_DTYPE_VARCHAR || IsNativeNestedDType(kdt)) all_fixed_bm = false;
+            bm_bpg += ops_detail::EstimateFixedDTypeOutBytes(kdt);
+        }
+        for (uint32_t a = 0u; a < plan.num_aggs; ++a) {
+            const TenzzaDType adt = out_agg_dtypes[a];
+            if (adt == TENZZA_DTYPE_VARCHAR || IsNativeNestedDType(adt)) all_fixed_bm = false;
+            bm_bpg += ops_detail::EstimateFixedDTypeOutBytes(adt);
+        }
+        cap_groups = ops_detail::ComputeSafeHighCardGroupCap(
+            state.device_id, eff_input_rows, opts.estimated_ndv, false, plan.num_keys,
+            plan.num_aggs, all_fixed_bm, bm_bpg, 1048576ULL, 64ULL);
     }
 
     const uint64_t kMaxFlatVarcharCap = 0xF0000000ULL;

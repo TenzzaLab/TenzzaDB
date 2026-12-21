@@ -198,6 +198,7 @@ __global__ void FastDistScatterKernel(GaggAggDesc ad, const uint64_t *global_fil
     __shared__ uint32_t s_buf_gid[kHasGid ? kTileRows : 1u];
     __shared__ uint32_t s_buf_row[kHasRow ? kTileRows : 1u];
     __shared__ uint16_t s_buf_part[kTileRows];
+    __shared__ uint32_t s_chunk_sum[16u];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t p_mask = num_parts - 1u;
@@ -267,16 +268,34 @@ __global__ void FastDistScatterKernel(GaggAggDesc ad, const uint64_t *global_fil
         }
         __syncthreads();
 
-        if (tid == 0u) {
-            uint32_t off = 0u;
-            for (uint32_t p = 0u; p < num_parts; ++p) {
+        // Portable 16-chunk parallel scan over num_parts (16..512), wave32/wave64 safe.
+        const uint32_t chunk_len = (num_parts + 15u) >> 4u;
+        if (tid < 16u) {
+            const uint32_t pb = tid * chunk_len;
+            const uint32_t pe = (pb + chunk_len < num_parts) ? (pb + chunk_len) : num_parts;
+            uint32_t sum = 0u;
+            for (uint32_t p = pb; p < pe; ++p) {
                 const uint32_t c = s_tile_cnt[p];
-                s_tile_off[p] = off;
+                s_tile_off[p] = sum;
                 s_gbase[p] = s_cur[p];
                 s_cur[p] += c;
-                off += c;
+                sum += c;
+            }
+            s_chunk_sum[tid] = sum;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            uint32_t off = 0u;
+            for (uint32_t c = 0u; c < 16u; ++c) {
+                const uint32_t v = s_chunk_sum[c];
+                s_chunk_sum[c] = off;
+                off += v;
             }
             s_tile_off[num_parts] = off;
+        }
+        __syncthreads();
+        for (uint32_t p = tid; p < num_parts; p += kBlockThreads) {
+            s_tile_off[p] += s_chunk_sum[p / chunk_len];
         }
         __syncthreads();
 
@@ -619,7 +638,12 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
     }
 
     const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
+    const uint64_t l2_bytes = prof.l2_cache_bytes;
     const uint64_t l2_target = prof.L2PartitionTargetBytes();
+    const uint64_t l2_three_quarters = std::max<uint64_t>((l2_bytes * 3ULL) / 4ULL, 1ULL << 20);
+    const uint64_t l2_part_cap =
+        std::max<uint64_t>(std::min<uint64_t>(l2_bytes / 16ULL, std::min<uint64_t>(l2_target / 4ULL, 2ULL << 20)),
+                           256ULL << 10);
     const uint32_t sm_cnt = std::max<uint32_t>(1u, prof.multiprocessor_count);
 
     size_t free_b = 0u;
@@ -714,17 +738,16 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
         return TENZZA_AGG_OK;
     }
 
-    // Choose dynamic partition count P in [16..512] so each partition's HT fits inside
-    // l2_target / 4, enabling batch_cnt >= 4..8 concurrent L2-resident partitions per batch!
+    // Choose dynamic partition count P in [16..512] so each partition's HT stays <= 2 MB (L2-sized).
     uint32_t num_parts = kFastDistMinParts;
     const uint32_t max_parts_for_n =
-        (est_super_rows >= 16000000ULL) ? kFastDistMaxParts
-                                        : ((est_super_rows >= 2000000ULL) ? 256u : 128u);
+        (est_super_rows >= 4000000ULL) ? kFastDistMaxParts
+                                       : ((est_super_rows >= 1000000ULL) ? 256u : 128u);
     while (num_parts < max_parts_for_n) {
         const uint64_t est_np =
             std::max<uint64_t>(128ULL, (est_super_rows + num_parts - 1ULL) / num_parts);
         const uint64_t est_cap = NextPow2(est_np);
-        if (est_cap * slot_bytes <= std::max<uint64_t>(l2_target / 4ULL, 512ULL << 10)) break;
+        if (est_cap * slot_bytes <= l2_part_cap) break;
         num_parts <<= 1u;
     }
 
@@ -869,16 +892,14 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
         const uint64_t max_ht_cap =
             NextPow2(std::max<uint64_t>(256ULL, static_cast<uint64_t>(max_np) * 2ULL));
         const uint64_t avg_np = std::max<uint64_t>(128ULL, total_passing / num_parts);
-        // Compute largest power-of-two capacity <= l2_target / 4 so batch_cnt >= 4..8!
+        // Compute largest power-of-two capacity <= l2_part_cap (<= 2 MB/partition) so Pass-2
+        // batches stay strictly inside 3/4 of L2 cache!
         uint64_t l2_quad_cap = 256ULL;
-        const uint64_t l2_part_budget = std::max<uint64_t>(l2_target / 4ULL, 512ULL << 10);
-        while ((l2_quad_cap << 1u) * slot_bytes <= l2_part_budget && l2_quad_cap < max_ht_cap) {
+        while ((l2_quad_cap << 1u) * slot_bytes <= l2_part_cap && l2_quad_cap < max_ht_cap) {
             l2_quad_cap <<= 1u;
         }
         uint64_t part_ht_cap = max_ht_cap;
         if (num_super == 1u) {
-            // Start with an L2-friendly capacity targeting batch_cnt >= 4..8; on rare high-NDV
-            // overflow we double cleanly up to max_ht_cap (up to 4 attempts).
             const uint64_t est_start =
                 (mode == 3)
                     ? NextPow2(std::max<uint64_t>(256ULL, avg_np / 2ULL))
@@ -898,7 +919,7 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
             if (per_part_ws > scratch_cap / 2ULL) break;
             uint32_t batch_cnt = 1u;
             while ((batch_cnt << 1u) <= num_parts &&
-                   static_cast<uint64_t>(batch_cnt << 1u) * per_part_ws <= l2_target) {
+                   static_cast<uint64_t>(batch_cnt << 1u) * per_part_ws <= l2_three_quarters) {
                 batch_cnt <<= 1u;
             }
             while (batch_cnt > 1u &&
