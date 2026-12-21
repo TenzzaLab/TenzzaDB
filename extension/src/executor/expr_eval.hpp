@@ -19,18 +19,18 @@
 #include <unordered_map>
 #include <vector>
 
+struct TenzzaJoinBloomFilterHandle;
+
 namespace duckdb {
 namespace tenzza {
 
 class GpuProfileCollector;
 class DagCteCache;
 
-struct TenzzaJoinBloomFilterHandle;
-
 // Live Join-build SIP Bloom filter pushed down along the probe spine into Scan / E5 Agg.
 struct ActiveSipBloomBinding {
     uint64_t probe_binding_key;
-    const TenzzaJoinBloomFilterHandle *bloom;
+    const ::TenzzaJoinBloomFilterHandle *bloom;
     TenzzaDType key_dtype;
     bool applied;
 
