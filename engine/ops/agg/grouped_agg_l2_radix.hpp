@@ -5,7 +5,7 @@
 #pragma once
 
 #include "ops/agg/grouped_agg_internal.hpp"
-#include "runtime/device_context.hpp"
+#include "runtime/gpu_device_profile.hpp"
 
 extern "C" uint64_t tenzza_pool_idle_bytes(int32_t device_id);
 
@@ -33,7 +33,6 @@ namespace {
 constexpr uint32_t kL2RadixMinParts = 16u;
 constexpr uint32_t kL2RadixMaxParts = 512u;
 constexpr uint32_t kL2RadixPartShift = 55u;
-constexpr uint32_t kL2RadixMaxHistBlocks = 1024u;
 constexpr uint32_t kL2RadixSampleRows = 65536u;
 constexpr uint32_t kL2RadixSampleCap = 131072u;
 constexpr uint32_t kL2RadixSampleMask = kL2RadixSampleCap - 1u;
@@ -218,9 +217,7 @@ __device__ inline void AccumVarPass2DirectRow(const GaggAggSet &aggs, const AggS
     }
 }
 
-// ---------------------------------------------------------------------------
 // Shared Read-Only Probe Variance Pass-2 Kernels (Zero d_row_slots)
-// ---------------------------------------------------------------------------
 
 template <int kKeyMode>
 __global__ void InlineVarPass2Kernel(GaggKeySet keys, GaggAggSet aggs,
@@ -320,9 +317,7 @@ __global__ void InlineVarPass2Kernel(GaggKeySet keys, GaggAggSet aggs,
     if (comb_slots != 0u) SmemVar2FlushToSoa(aggs, slot_soa, s_gid, s_pool, s_var_off, comb_slots);
 }
 
-// ---------------------------------------------------------------------------
 // Fast 64K-Row L2 Cardinality Estimator (Unknown-NDV Auto-Routing)
-// ---------------------------------------------------------------------------
 
 template <int kKeyMode>
 __global__ void L2RadixSampleNdvKernel(GaggKeySet keys, InlineKeyPackPlan kp,
@@ -469,9 +464,7 @@ __global__ void L2RadixSampleNdvInlineExprKernel(GaggKeySet keys,
     }
 }
 
-// ---------------------------------------------------------------------------
 // Pass 1: Zero-Global-Atomic SMEM Histogram + SMEM-Buffered Coalesced Scatter
-// ---------------------------------------------------------------------------
 
 struct L2Pass1Args {
     GaggKeySet keys;
@@ -998,9 +991,7 @@ __global__ void L2RadixScatterRowOnlyKernel(const L2Pass1Args *__restrict__ d_p1
     }
 }
 
-// ---------------------------------------------------------------------------
 // Pass 2: Unified Batched Multi-Partition L2-Resident Build + VarPass2 + Finalize
-// ---------------------------------------------------------------------------
 
 struct L2RadixOutDesc {
     uint64_t capacity_groups = 0ULL;
@@ -1689,9 +1680,7 @@ inline void DispatchL2KeyMode(int key_mode, Fn &&fn) {
     else fn(std::integral_constant<int, 0>{});
 }
 
-// ---------------------------------------------------------------------------
 // Host Orchestrator: Hardware-Adaptive L2-Resident Batched Radix GroupBy
-// ---------------------------------------------------------------------------
 
 inline uint64_t SampleEstimateGroupNdvInternal(hipStream_t stream, uint8_t *h_meta,
                                                const GaggResolvedContext &ctx,
@@ -1787,8 +1776,8 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
         return TENZZA_AGG_OK;
     }
 
-    const auto &prof = tenzza::runtime::GetDeviceContext(device_id).Profile();
-    const uint64_t l2_bytes = prof.l2_cache_bytes;
+    const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
+    const uint64_t l2_bytes = (prof.l2_cache_bytes > 0ULL) ? prof.l2_cache_bytes : (32ULL << 20);
     const uint64_t l2_target = prof.L2PartitionTargetBytes();
 
     size_t free_b = 0u;
@@ -1939,9 +1928,8 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
     }
 
     const uint32_t sm_cnt = std::max<uint32_t>(1u, prof.multiprocessor_count);
-    const uint32_t hist_blocks = std::min<uint32_t>(
-        kL2RadixMaxHistBlocks,
-        std::min<uint32_t>(sm_cnt * 8u, std::max<uint32_t>(1u, GridBlocksFor(n))));
+    const uint32_t max_grid = std::max<uint32_t>(256u, sm_cnt * 8u);
+    const uint32_t hist_blocks = std::min<uint32_t>(max_grid, std::max<uint32_t>(1u, GridBlocksFor(n)));
     const size_t hist_len = static_cast<size_t>(num_parts) * static_cast<size_t>(hist_blocks);
 
     std::vector<uint32_t> h_part_off(num_parts + 1u, 0u);
@@ -2217,12 +2205,12 @@ inline int32_t TryRunL2RadixGroupBy(const GaggResolvedContext &ctx, const Tenzza
         // Size Pass-2 batches to keep total launches <= 8-16 while pacing SM concurrency in L2.
         const uint64_t eff_cap_now = row_id_only ? row_only_cap : scratch_cap;
         const uint64_t used_scatter = row_id_only ? row_only_est : scatter_est;
-        const uint64_t avail_batch_vram =
-            (eff_cap_now > used_scatter + (32ULL << 20))
-                ? (eff_cap_now - used_scatter - (32ULL << 20))
-                : (l2_target * 2ULL);
-        const uint64_t batch_vram_target = std::min<uint64_t>(
-            avail_batch_vram, std::max<uint64_t>(l2_bytes * 4ULL, 128ULL << 20));
+        const uint64_t batch_headroom = std::min<uint64_t>(l2_bytes, 32ULL << 20);
+        const uint64_t avail_batch_vram = (eff_cap_now > used_scatter + batch_headroom)
+                                              ? (eff_cap_now - used_scatter - batch_headroom)
+                                              : (l2_target * 2ULL);
+        const uint64_t batch_vram_target =
+            std::min<uint64_t>(avail_batch_vram, std::max<uint64_t>(l2_bytes * 4ULL, l2_target * 4ULL));
         const uint32_t max_batch_cap = std::min<uint32_t>(num_parts, 64u);
         uint32_t batch_cnt = 1u;
         while ((batch_cnt << 1u) <= max_batch_cap &&
@@ -2464,8 +2452,9 @@ inline int32_t LaunchInlineVarPass2Impl(hipStream_t stream, const GaggKeySet &ke
                                         const uint64_t *d_k1, uint64_t ht_cap,
                                         const AggSoaSet &slot_soa) {
     if (num_rows == 0ULL) return TENZZA_AGG_OK;
-    const uint32_t grid =
-        std::min<uint32_t>(kAggCombMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
+    const uint32_t max_grid =
+        std::max<uint32_t>(256u, tenzza::runtime::hw::GetGpuDeviceProfile(-1).multiprocessor_count * 8u);
+    const uint32_t grid = std::min<uint32_t>(max_grid, std::max<uint32_t>(1u, GridBlocksFor(num_rows)));
     InlineVarPass2Kernel<kKeyMode><<<grid, kBlockThreads, 0, stream>>>(
         keys, aggs, global_filter_or_null, d_row_ids_or_null, num_rows, d_main, d_k0, d_k1, ht_cap,
         slot_soa);
