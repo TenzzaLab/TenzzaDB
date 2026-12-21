@@ -189,23 +189,185 @@ bool IsNegatedStringPatternFn(const std::string &lname) {
            lname == "not_ilike_escape";
 }
 
+bool IsRegexOrUnicodeCaseOrIlikeFn(const std::string &lname) {
+    return lname == "~~*" || lname == "!~~*" || lname == "ilike_escape" ||
+           lname == "not_ilike_escape" || lname == "regexp_matches" ||
+           lname == "regexp_full_match" || lname == "regexp_extract" ||
+           lname == "regexp_extract_all" || lname == "regexp_replace" ||
+           lname == "regexp_split_to_array" || lname == "lower" || lname == "upper" ||
+           lname == "lcase" || lname == "ucase" || lname == "nfc_normalize" ||
+           lname == "strip_accents";
+}
+
+bool ExprHasRegexOrUnicodeCaseOrIlike(const Expression &expr) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+        const std::string lname =
+            StringUtil::Lower(expr.Cast<BoundFunctionExpression>().function.name);
+        if (IsRegexOrUnicodeCaseOrIlikeFn(lname)) {
+            return true;
+        }
+    }
+    bool found = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!found && ExprHasRegexOrUnicodeCaseOrIlike(child)) {
+            found = true;
+        }
+    });
+    return found;
+}
+
+bool IsLosslessWideningCast(const LogicalType &src, const LogicalType &dst) {
+    if (src == dst) {
+        return true;
+    }
+    const LogicalTypeId s = src.id();
+    const LogicalTypeId d = dst.id();
+    if (d == LogicalTypeId::DOUBLE) {
+        return s == LogicalTypeId::FLOAT || s == LogicalTypeId::TINYINT ||
+               s == LogicalTypeId::SMALLINT || s == LogicalTypeId::INTEGER ||
+               s == LogicalTypeId::BIGINT || s == LogicalTypeId::UTINYINT ||
+               s == LogicalTypeId::USMALLINT || s == LogicalTypeId::UINTEGER ||
+               s == LogicalTypeId::UBIGINT;
+    }
+    if (d == LogicalTypeId::BIGINT) {
+        return s == LogicalTypeId::TINYINT || s == LogicalTypeId::SMALLINT ||
+               s == LogicalTypeId::INTEGER || s == LogicalTypeId::UTINYINT ||
+               s == LogicalTypeId::USMALLINT || s == LogicalTypeId::UINTEGER;
+    }
+    if (d == LogicalTypeId::INTEGER) {
+        return s == LogicalTypeId::TINYINT || s == LogicalTypeId::SMALLINT ||
+               s == LogicalTypeId::UTINYINT || s == LogicalTypeId::USMALLINT;
+    }
+    if (d == LogicalTypeId::SMALLINT) {
+        return s == LogicalTypeId::TINYINT || s == LogicalTypeId::UTINYINT;
+    }
+    if (d == LogicalTypeId::UBIGINT) {
+        return s == LogicalTypeId::UTINYINT || s == LogicalTypeId::USMALLINT ||
+               s == LogicalTypeId::UINTEGER;
+    }
+    if (d == LogicalTypeId::UINTEGER) {
+        return s == LogicalTypeId::UTINYINT || s == LogicalTypeId::USMALLINT;
+    }
+    if (d == LogicalTypeId::TIMESTAMP) {
+        return s == LogicalTypeId::DATE;
+    }
+    return false;
+}
+
+// Conservative SQL error-safety detector: returns true if evaluating `expr` on rows that a
+// guarding predicate would have filtered out could throw a runtime error (division, modulo,
+// narrowing/string cast, overflow-checked integer arithmetic, domain-restricted math, etc.).
+bool PredMayThrowAtRuntime(const Expression &expr) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_CAST) {
+        const BoundCastExpression &bc = expr.Cast<BoundCastExpression>();
+        if (!bc.try_cast && bc.child && !IsLosslessWideningCast(bc.child->return_type, bc.return_type)) {
+            return true;
+        }
+        return bc.child && PredMayThrowAtRuntime(*bc.child);
+    }
+    if (expr.CanThrow()) {
+        return true;
+    }
+    if (cls == ExpressionClass::BOUND_FUNCTION) {
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        const std::string lname = StringUtil::Lower(fn.function.name);
+        if (lname == "/" || lname == "//" || lname == "%" || lname == "div" || lname == "mod" ||
+            lname == "fdiv" || lname == "fmod" || lname == "pow" || lname == "power" ||
+            lname == "sqrt" || lname == "ln" || lname == "log" || lname == "log2" ||
+            lname == "log10" || lname == "asin" || lname == "acos" || lname == "acosh" ||
+            lname == "atanh" || lname == "factorial" || lname == "strptime" ||
+            lname == "epoch_ms" || lname == "date_diff" || lname == "datediff" ||
+            lname == "list_extract" || lname == "array_extract" || lname == "element_at" ||
+            lname == "json_extract" || lname == "error" || lname == "assert_true") {
+            return true;
+        }
+        if ((lname == "+" || lname == "-" || lname == "*") &&
+            (fn.return_type.IsIntegral() || fn.return_type.id() == LogicalTypeId::DECIMAL)) {
+            return true;
+        }
+        if ((lname == "regexp_matches" || lname == "regexp_full_match" ||
+             lname == "regexp_extract" || lname == "regexp_replace") &&
+            fn.children.size() >= 2u && fn.children[1] &&
+            fn.children[1]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) {
+            return true;
+        }
+    }
+    bool risky = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!risky && PredMayThrowAtRuntime(child)) {
+            risky = true;
+        }
+    });
+    return risky;
+}
+
+thread_local const std::vector<uint8_t> *g_tls_filter_col_enc_hints = nullptr;
+
+enum FilterColEncLocal : uint8_t {
+    FENC_UNKNOWN = 0u,
+    FENC_FIXED_CONST_RLE = 1u,
+    FENC_FIXED_BITPACKED = 2u,
+    FENC_FIXED_FLAT = 3u,
+    FENC_VARCHAR_DICT = 4u,
+    FENC_VARCHAR_RAW_FSST = 5u
+};
+
+uint8_t ResolveFilterSlotEncoding(size_t slot, const DeviceTable &input,
+                                  const std::vector<uint64_t> &col_est_bytes) {
+    if (g_tls_filter_col_enc_hints != nullptr && slot < g_tls_filter_col_enc_hints->size()) {
+        const uint8_t hinted = (*g_tls_filter_col_enc_hints)[slot];
+        if (hinted != FENC_UNKNOWN) {
+            return hinted;
+        }
+    }
+    if (slot >= input.columns.size()) {
+        return FENC_UNKNOWN;
+    }
+    const DeviceColumn &col = input.columns[slot];
+    const uint64_t sb = (slot < col_est_bytes.size()) ? col_est_bytes[slot] : 0ULL;
+    if (col.dtype == TENZZA_DTYPE_VARCHAR) {
+        if (col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF ||
+            col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+            return FENC_VARCHAR_DICT;
+        }
+        if (col.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF && col.IsDirectStoreRef() &&
+            sb > 0ULL && input.row_count > 0ULL && sb <= input.row_count * 4ULL) {
+            return FENC_VARCHAR_DICT;
+        }
+        return FENC_VARCHAR_RAW_FSST;
+    }
+    if (col.storage_kind == TENZZA_STORAGE_FIXED_COMP_REF) {
+        const uint64_t flat_bytes = input.row_count * DTypeElementBytes(col.dtype);
+        if (sb > 0ULL && flat_bytes > 0ULL && sb * 16ULL <= flat_bytes) {
+            return FENC_FIXED_CONST_RLE;
+        }
+        return FENC_FIXED_BITPACKED;
+    }
+    return FENC_FIXED_FLAT;
+}
+
 struct CostOrderedPred {
+    int hw_cost_x10;
     int tier;
     int sub_rank;
     uint64_t est_bytes;
     size_t orig_idx;
     bool touches_varchar;
     bool has_compressed_varchar;
+    bool may_throw;
     const Expression *expr;
     std::vector<size_t> ref_slots;
 
     CostOrderedPred()
-        : tier(2),
+        : hw_cost_x10(12),
+          tier(2),
           sub_rank(0),
           est_bytes(0ULL),
           orig_idx(0u),
           touches_varchar(false),
           has_compressed_varchar(false),
+          may_throw(false),
           expr(nullptr) {}
 };
 
@@ -217,26 +379,48 @@ CostOrderedPred ClassifyCostOrderedPred(const Expression &expr, size_t orig_idx,
     r.orig_idx = orig_idx;
     r.expr = &expr;
     r.ref_slots = ref_slots;
+    r.may_throw = PredMayThrowAtRuntime(expr);
 
     bool touches_vc = ExprTouchesVarcharType(expr);
     bool has_comp_vc = false;
     uint64_t vc_bytes = 0ULL;
     uint64_t fixed_bytes = 0ULL;
+    uint8_t worst_fixed_enc = FENC_FIXED_CONST_RLE;
+    bool any_fixed_slot = false;
+    bool all_vc_dict = true;
+    bool any_vc_slot = false;
     for (size_t i = 0u; i < ref_slots.size(); ++i) {
         const size_t s = ref_slots[i];
         const uint64_t sb = (s < col_est_bytes.size()) ? col_est_bytes[s] : 0ULL;
+        const uint8_t enc = ResolveFilterSlotEncoding(s, input, col_est_bytes);
         if (s < input.columns.size() && input.columns[s].dtype == TENZZA_DTYPE_VARCHAR) {
             touches_vc = true;
+            any_vc_slot = true;
             const TenzzaColumnStorageKind sk = input.columns[s].storage_kind;
             if (input.columns[s].IsDirectStoreRef() &&
                 (sk == TENZZA_STORAGE_VARCHAR_NATIVE_REF ||
                  sk == TENZZA_STORAGE_VARCHAR_DICT_REF)) {
                 has_comp_vc = true;
             }
+            if (enc != FENC_VARCHAR_DICT) {
+                all_vc_dict = false;
+            }
             vc_bytes += sb;
         } else {
+            any_fixed_slot = true;
+            if (enc == FENC_FIXED_FLAT) {
+                worst_fixed_enc = FENC_FIXED_FLAT;
+            } else if (enc == FENC_FIXED_BITPACKED && worst_fixed_enc < FENC_FIXED_BITPACKED) {
+                worst_fixed_enc = FENC_FIXED_BITPACKED;
+            }
             fixed_bytes += sb;
         }
+    }
+    if (!any_fixed_slot) {
+        worst_fixed_enc = FENC_FIXED_FLAT;
+    }
+    if (!any_vc_slot) {
+        all_vc_dict = false;
     }
     r.touches_varchar = touches_vc;
     r.has_compressed_varchar = has_comp_vc;
@@ -244,8 +428,9 @@ CostOrderedPred ClassifyCostOrderedPred(const Expression &expr, size_t orig_idx,
 
     const ExpressionClass cls = expr.GetExpressionClass();
     if (touches_vc) {
-        // Tier 3: cheap VARCHAR comparison / null check ordered by ascending resident column bytes.
-        if (cls == ExpressionClass::BOUND_COMPARISON) {
+        const bool is_regex_or_ilike = ExprHasRegexOrUnicodeCaseOrIlike(expr);
+        // Tier 3: cheap VARCHAR comparison / null check ordered by encoding then ascending bytes.
+        if (!is_regex_or_ilike && cls == ExpressionClass::BOUND_COMPARISON) {
             const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
             const bool lhs_col_rhs_const =
                 cmp.left && cmp.right && (UnwrapStrictColArg(*cmp.left) != nullptr) &&
@@ -255,6 +440,7 @@ CostOrderedPred ClassifyCostOrderedPred(const Expression &expr, size_t orig_idx,
                 IsNonNullBoundConst(*cmp.left);
             if (lhs_col_rhs_const || rhs_col_lhs_const) {
                 r.tier = 3;
+                r.hw_cost_x10 = all_vc_dict ? 20 : 60;
                 const ExpressionType et = cmp.GetExpressionType();
                 if (et == ExpressionType::COMPARE_EQUAL) {
                     r.sub_rank = 0;
@@ -266,16 +452,18 @@ CostOrderedPred ClassifyCostOrderedPred(const Expression &expr, size_t orig_idx,
                 return r;
             }
         }
-        if (cls == ExpressionClass::BOUND_OPERATOR &&
+        if (!is_regex_or_ilike && cls == ExpressionClass::BOUND_OPERATOR &&
             (expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ||
              expr.GetExpressionType() == ExpressionType::OPERATOR_IS_NOT_NULL)) {
             r.tier = 3;
+            r.hw_cost_x10 = all_vc_dict ? 20 : 50;
             r.sub_rank = 2;
             return r;
         }
-        // Tier 4: expensive VARCHAR pattern/substring/regex predicates (positive before negated,
-        // then ascending resident column bytes).
-        r.tier = 4;
+        // Tier 4+: VARCHAR pattern/substring/regex/ILIKE predicates strictly ordered by
+        // GPU hardware cost: Dict (25) < Flat/FSST LIKE (80) < Regex/Unicode-case/ILIKE (140..150).
+        r.tier = is_regex_or_ilike ? 5 : 4;
+        r.hw_cost_x10 = is_regex_or_ilike ? (all_vc_dict ? 140 : 150) : (all_vc_dict ? 25 : 80);
         r.sub_rank = 2;
         if (cls == ExpressionClass::BOUND_FUNCTION) {
             const std::string lname =
@@ -302,8 +490,13 @@ CostOrderedPred ClassifyCostOrderedPred(const Expression &expr, size_t orig_idx,
         return r;
     }
 
-    // Fixed-width predicates: Tier 0 (selective equality / small IN), Tier 1 (range / flag / ineq),
-    // Tier 2 (general fixed expression).
+    // Fixed-width predicates: hardware cost follows exact storage encoding order:
+    //   CONST/RLE (5) -> BP_FOR/DELTA_FOR (10) -> Flat Fixed (12),
+    // with selectivity tier (0 = selective eq/small IN, 1 = range/flag/ineq, 2 = general fixed).
+    const int base_fixed_cost = (worst_fixed_enc == FENC_FIXED_CONST_RLE)
+                                    ? 5
+                                    : ((worst_fixed_enc == FENC_FIXED_BITPACKED) ? 10 : 12);
+    r.hw_cost_x10 = base_fixed_cost;
     if (cls == ExpressionClass::BOUND_COMPARISON) {
         const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
         const ExpressionType et = cmp.GetExpressionType();
@@ -355,6 +548,7 @@ CostOrderedPred ClassifyCostOrderedPred(const Expression &expr, size_t orig_idx,
             return r;
         }
         r.tier = 2;
+        r.hw_cost_x10 = base_fixed_cost + 2;
         r.sub_rank = 0;
         return r;
     }
@@ -400,6 +594,7 @@ CostOrderedPred ClassifyCostOrderedPred(const Expression &expr, size_t orig_idx,
     }
 
     r.tier = 2;
+    r.hw_cost_x10 = base_fixed_cost + 2;
     r.sub_rank = 0;
     return r;
 }
@@ -848,10 +1043,15 @@ bool TryEvalIndexedStoreVarcharZeroLenOrNullPred(ExecRuntimeState &state,
 
 namespace ops_detail {
 
-// General 5-tier cost-ordered staged conjunction evaluator with selective short-circuiting.
-// Evaluates cheaper/more-selective predicates first in bitmask mode (0.015 ms GPU popcount,
-// zero EvalVmFixedKernel AND overhead), short-circuiting immediately on 0 survivors and switching
-// to exact-sized compacted row-ID subset evaluation once selectivity drops low enough.
+const std::vector<uint8_t> *SwapFilterColEncHintsTls(const std::vector<uint8_t> *next) {
+    const std::vector<uint8_t> *prev = g_tls_filter_col_enc_hints;
+    g_tls_filter_col_enc_hints = next;
+    return prev;
+}
+
+// Encoding-aware 6-tier GPU hardware cost-ordered staged conjunction evaluator with strict
+// SQL error-safety (potentially-throwing predicates always trail non-throwing guards and run
+// strictly on surviving rows) and selective short-circuiting.
 CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
     ExecRuntimeState &state, const DeviceTable &input,
     const vector<unique_ptr<Expression>> &predicates, ExprLoweringSite site,
@@ -924,8 +1124,24 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
         ranked.push_back(ClassifyCostOrderedPred(*pe, i, input, col_est_bytes, ref_slots));
     }
 
+    // Strict GPU hardware-cost ordering with SQL error-safety:
+    //   1. All non-throwing predicates precede any potentially-throwing predicate.
+    //   2. Potentially-throwing predicates keep their exact original relative order.
+    //   3. Non-throwing predicates sort by GPU encoding hardware cost:
+    //        CONST/RLE (5) -> BP_FOR/DELTA_FOR (10) -> Flat Fixed (12) ->
+    //        Dict VARCHAR (20..25) -> Flat/FSST VARCHAR (50..80) -> Regex/Unicode/ILIKE (140..150),
+    //      breaking ties by selectivity tier, sub_rank, ascending bytes, and original index.
     std::stable_sort(ranked.begin(), ranked.end(),
                      [](const CostOrderedPred &a, const CostOrderedPred &b) {
+                         if (a.may_throw != b.may_throw) {
+                             return !a.may_throw;
+                         }
+                         if (a.may_throw) {
+                             return a.orig_idx < b.orig_idx;
+                         }
+                         if (a.hw_cost_x10 != b.hw_cost_x10) {
+                             return a.hw_cost_x10 < b.hw_cost_x10;
+                         }
                          if (a.tier != b.tier) {
                              return a.tier < b.tier;
                          }
@@ -953,6 +1169,7 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
         bool touches_varchar;
         bool has_compressed_varchar;
         bool has_fused_str_ops;
+        bool may_throw;
         size_t str_slot;
         std::vector<LoweredStringOp> str_ops;
         std::vector<const Expression *> preds;
@@ -964,6 +1181,7 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
               touches_varchar(false),
               has_compressed_varchar(false),
               has_fused_str_ops(false),
+              may_throw(false),
               str_slot(0u) {}
     };
 
@@ -978,10 +1196,10 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
     std::vector<StageUnit> units;
     size_t idx = 0u;
 
-    // Fuse sibling cheap fixed-width predicates (=, <, <=, >, >=, BETWEEN, AND, OR, IS [NOT] NULL,
-    // small IN) across fixed columns into ONE combined direct-to-bitmask E3 bytecode program
-    // (1 kernel launch, zero 100 MB BOOL alloc, zero GatherColumn). Keep non-cheap fixed
-    // predicates in a trailing fixed stage unit so expensive fixed UDFs still benefit from staging.
+    // Fuse sibling non-throwing cheap fixed-width predicates (=, <, <=, >, >=, BETWEEN, AND, OR,
+    // IS [NOT] NULL, small IN) across fixed columns into ONE combined direct-to-bitmask E3/E5
+    // program (1 kernel launch, zero 100 MB BOOL alloc, zero GatherColumn). Never fuse a
+    // potentially-throwing predicate into this batch.
     {
         StageUnit cheap_fixed_u;
         cheap_fixed_u.tier = 2;
@@ -991,7 +1209,7 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
         extra_fixed_u.tier = 2;
         extra_fixed_u.touches_varchar = false;
         extra_fixed_u.has_compressed_varchar = false;
-        while (idx < ranked.size() && !ranked[idx].touches_varchar) {
+        while (idx < ranked.size() && !ranked[idx].may_throw && !ranked[idx].touches_varchar) {
             const bool is_cheap = pruner_helpers::IsCheapFusableFixedPred(*ranked[idx].expr);
             StageUnit &dst_u = is_cheap ? cheap_fixed_u : extra_fixed_u;
             if (ranked[idx].tier < dst_u.tier) {
@@ -1009,18 +1227,31 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
         }
     }
 
-    // Fuse 1..8 direct string predicates targeting the SAME column into ONE masked multi-predicate
-    // bitmask unit (evaluating all K predicates in O(|dict|) on LocalDict/GlobalDict and pushing
-    // `cur_bits` directly into `d_in_mask` at any selectivity). Keep non-extractable VARCHAR
-    // predicates (e.g. regex / multi-column) in cost-ordered units.
+    // Fuse 1..8 non-throwing direct string predicates targeting the SAME column into ONE masked
+    // multi-predicate bitmask unit (O(|dict|) on LocalDict/GlobalDict). Keep non-extractable
+    // VARCHAR predicates and all potentially-throwing predicates as standalone staged units.
     while (idx < ranked.size()) {
+        if (ranked[idx].may_throw) {
+            StageUnit tu;
+            tu.tier = ranked[idx].tier;
+            tu.sub_rank = ranked[idx].sub_rank;
+            tu.touches_varchar = ranked[idx].touches_varchar;
+            tu.has_compressed_varchar = ranked[idx].has_compressed_varchar;
+            tu.may_throw = true;
+            tu.preds.push_back(ranked[idx].expr);
+            tu.ref_slots = ranked[idx].ref_slots;
+            units.push_back(std::move(tu));
+            ++idx;
+            continue;
+        }
         size_t s_slot = 0u;
         LoweredStringOp s_op;
         if (pruner_helpers::TryExtractDirectStringPredOp(*ranked[idx].expr, input, bind_to_slot,
                                                          s_slot, s_op)) {
             size_t merge_u_idx = units.size();
             for (size_t ui = 0u; ui < units.size(); ++ui) {
-                if (units[ui].has_fused_str_ops && units[ui].str_slot == s_slot &&
+                if (units[ui].has_fused_str_ops && !units[ui].may_throw &&
+                    units[ui].str_slot == s_slot &&
                     units[ui].str_ops.size() < TENZZA_STRING_MASK_PRED_MAX_OPS) {
                     merge_u_idx = ui;
                     break;
@@ -1069,7 +1300,7 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
     }
 
     bool single_direct_ok = false;
-    if (units.size() == 1u) {
+    if (units.size() == 1u && !units[0].may_throw) {
         if (units[0].has_fused_str_ops) {
             single_direct_ok = true;
         } else if (!units[0].touches_varchar && !units[0].preds.empty()) {
@@ -1437,6 +1668,40 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
 
         bool tried_svz = false;
         if (cur_mode == MODE_BITMASK) {
+            // SQL error-safety: a potentially-throwing predicate must NEVER evaluate on rows
+            // already masked out by a guarding predicate. Compact to surviving row IDs first.
+            if (u.may_throw) {
+                if (!have_cur_surv && TryCountBitmaskSetBitsOnGpu(state, cur_bits, n, cur_surv)) {
+                    have_cur_surv = true;
+                }
+                if (have_cur_surv && cur_surv == 0ULL) {
+                    result.handled = true;
+                    result.is_row_ids = true;
+                    result.has_surviving = true;
+                    result.surviving = 0ULL;
+                    return result;
+                }
+                if (!have_cur_surv || cur_surv < n) {
+                    transition_bitmask_to_ids();
+                    if (cur_surv == 0ULL) {
+                        result.handled = true;
+                        result.is_row_ids = true;
+                        result.has_surviving = true;
+                        result.surviving = 0ULL;
+                        return result;
+                    }
+                    if (eval_unit_subset_in_row_ids(u)) {
+                        if (cur_surv == 0ULL) {
+                            result.handled = true;
+                            result.is_row_ids = true;
+                            result.has_surviving = true;
+                            result.surviving = 0ULL;
+                            return result;
+                        }
+                        continue;
+                    }
+                }
+            }
             // Early input bitmask pushdown into fused 1..8 string predicate bitmask kernel at ANY
             // selectivity (skips dead 64-bit words in 1 instruction, eliminates < 2% cliff,
             // GatherColumn, and 100 MB BOOL allocations).

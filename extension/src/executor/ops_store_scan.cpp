@@ -87,6 +87,98 @@ using namespace ops_detail;
 
 namespace ops_detail {
 
+const std::vector<uint8_t> *SwapFilterColEncHintsTls(const std::vector<uint8_t> *next);
+
+} // namespace ops_detail
+
+namespace {
+
+enum StoreFilterColEnc : uint8_t {
+    STORE_FENC_UNKNOWN = 0u,
+    STORE_FENC_FIXED_CONST_RLE = 1u,
+    STORE_FENC_FIXED_BITPACKED = 2u,
+    STORE_FENC_FIXED_FLAT = 3u,
+    STORE_FENC_VARCHAR_DICT = 4u,
+    STORE_FENC_VARCHAR_RAW_FSST = 5u
+};
+
+class ScopedStoreFilterEncHints {
+public:
+    explicit ScopedStoreFilterEncHints(const std::vector<uint8_t> *hints)
+        : prev_(ops_detail::SwapFilterColEncHintsTls(hints)) {}
+    ~ScopedStoreFilterEncHints() { ops_detail::SwapFilterColEncHintsTls(prev_); }
+
+private:
+    ScopedStoreFilterEncHints(const ScopedStoreFilterEncHints &) = delete;
+    ScopedStoreFilterEncHints &operator=(const ScopedStoreFilterEncHints &) = delete;
+    const std::vector<uint8_t> *prev_;
+};
+
+uint8_t ClassifyTzdbFilterColEncoding(const TzdbTableHandle &tz, const StoreColSpec &sp) {
+    if (sp.is_row_id || sp.cidx >= tz.num_cols()) {
+        return STORE_FENC_UNKNOWN;
+    }
+    const uint32_t nrgs = tz.rg_count();
+    if (nrgs == 0u) {
+        return STORE_FENC_UNKNOWN;
+    }
+    if (sp.is_varchar) {
+        bool any_rg = false;
+        bool all_dict = true;
+        for (uint32_t rg = 0u; rg < nrgs; ++rg) {
+            const TzdbChunkDesc &cd = tz.chunk(sp.cidx, rg);
+            if (cd.row_count == 0u) {
+                continue;
+            }
+            any_rg = true;
+            if (cd.inner_codec != TZDB_INNER_VARCHAR_CONSTANT &&
+                cd.inner_codec != TZDB_INNER_VARCHAR_SORTED_FC_DICT &&
+                cd.inner_codec != TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
+                all_dict = false;
+                break;
+            }
+        }
+        return (any_rg && all_dict) ? STORE_FENC_VARCHAR_DICT : STORE_FENC_VARCHAR_RAW_FSST;
+    }
+    bool any_rg = false;
+    bool all_const_rle = true;
+    bool any_bitpacked = false;
+    bool any_raw = false;
+    for (uint32_t rg = 0u; rg < nrgs; ++rg) {
+        const TzdbChunkDesc &cd = tz.chunk(sp.cidx, rg);
+        if (cd.row_count == 0u) {
+            continue;
+        }
+        any_rg = true;
+        if (cd.inner_codec == TZDB_INNER_CONSTANT || cd.inner_codec == TZDB_INNER_RLE) {
+            continue;
+        }
+        all_const_rle = false;
+        if (cd.inner_codec == TZDB_INNER_FOR_BP || cd.inner_codec == TZDB_INNER_DELTA_FOR_BP ||
+            cd.inner_codec == TZDB_INNER_DICT_BP || cd.inner_codec == TZDB_INNER_BYTE_SPLIT ||
+            cd.inner_codec == TZDB_INNER_DICT_BYTE_SPLIT ||
+            cd.inner_codec == TZDB_INNER_FIXED_REF_DELTA) {
+            any_bitpacked = true;
+        } else {
+            any_raw = true;
+        }
+    }
+    if (!any_rg) {
+        return STORE_FENC_UNKNOWN;
+    }
+    if (all_const_rle) {
+        return STORE_FENC_FIXED_CONST_RLE;
+    }
+    if (any_bitpacked && !any_raw) {
+        return STORE_FENC_FIXED_BITPACKED;
+    }
+    return STORE_FENC_FIXED_FLAT;
+}
+
+} // namespace
+
+namespace ops_detail {
+
 // Collects minimal filter column specs/bindings and normalized predicate expressions from a
 // StoreScan (table_filters + scan expressions + optional stacked FILTER node).
 bool CollectStoreScanFilterSpecsAndPreds(const StoreScanSource &src, const ExecNode &scan_node,
@@ -832,19 +924,23 @@ bool TryEvalStoreScanFiltersToSelection(
         return true;
     };
 
-    // General 5-tier cost-ordered staged conjunction evaluation across fixed, VARCHAR, and mixed
-    // predicates with exact bitmask popcount and selective low-cardinality subset short-circuiting.
+    // Encoding-aware 6-tier GPU hardware cost-ordered staged conjunction evaluation across fixed,
+    // VARCHAR, and mixed predicates with SQL error-safety, exact bitmask popcount, and selective
+    // subset short-circuiting.
     {
         std::vector<uint64_t> col_est_bytes(filter_specs.size(), 0ULL);
+        std::vector<uint8_t> col_enc_hints(filter_specs.size(), STORE_FENC_UNKNOWN);
         for (size_t i = 0u; i < filter_specs.size(); ++i) {
             if (src.tz) {
                 col_est_bytes[i] = EstimateTzdbFullColGpuBytes(*src.tz, filter_specs[i]);
+                col_enc_hints[i] = ClassifyTzdbFilterColEncoding(*src.tz, filter_specs[i]);
             } else if (filter_specs[i].is_varchar) {
                 col_est_bytes[i] = 1073741824ULL;
             } else {
                 col_est_bytes[i] = src.total_rows * DTypeElementBytes(filter_specs[i].dtype);
             }
         }
+        ScopedStoreFilterEncHints enc_hints_guard(&col_enc_hints);
         const bool skip_final_pop = (skip_select_nonzero && bitmask_out_or_null != nullptr);
         CostOrderedConjResult co = TryEvalCostOrderedConjunctionOnGpu(
             state, filter_table, all_preds, ExprLoweringSite::WHERE_FILTER, col_est_bytes,
@@ -995,6 +1091,84 @@ bool TryEvalStoreScanFiltersToSelection(
                 *bitmask_out_or_null = std::move(direct_bits);
             }
             return true;
+        }
+    }
+
+    // Mode F0 E5 direct-to-bitmask fast path for pure fixed-width safe predicates on medium tables
+    // (32K..131K rows) or single-predicate scans that bypassed staged conjunction: produces a
+    // packed 1-bit/row bitmask directly without allocating a BOOL column or eager compaction.
+    if (state.forced_variant.empty() && !has_zm_ids && !has_zm_bits &&
+        src.total_rows >= 32768ULL &&
+        (bitmask_out_or_null != nullptr || pred_out_or_null == nullptr)) {
+        std::vector<const Expression *> safe_fixed_preds;
+        safe_fixed_preds.reserve(all_preds.size());
+        bool all_safe_fixed = !all_preds.empty();
+        for (size_t i = 0u; i < all_preds.size(); ++i) {
+            if (!all_preds[i] || all_preds[i]->CanThrow() ||
+                ExprContainsErrorFunction(*all_preds[i]) ||
+                !pruner_helpers::IsSafeDirectBitmaskFixedExpr(*all_preds[i])) {
+                all_safe_fixed = false;
+                break;
+            }
+            safe_fixed_preds.push_back(all_preds[i].get());
+        }
+        DeviceBuffer direct_bits;
+        bool fixed_direct_ok = false;
+        if (all_safe_fixed) {
+            try {
+                fixed_direct_ok = pruner_helpers::TryEvalFixedPredsDirectToBitmaskOnGpu(
+                    state, filter_table, safe_fixed_preds, ExprLoweringSite::WHERE_FILTER,
+                    direct_bits);
+            } catch (const OutOfRangeException &) {
+                fixed_direct_ok = false;
+            } catch (const ConversionException &) {
+                fixed_direct_ok = false;
+            }
+        }
+        if (fixed_direct_ok) {
+            if (skip_select_nonzero && bitmask_out_or_null != nullptr) {
+                has_selection_out = true;
+                surviving_out = src.total_rows;
+                d_surv_ids_out.Reset();
+                *bitmask_out_or_null = std::move(direct_bits);
+                return true;
+            }
+            uint64_t popcnt_surv = 0ULL;
+            if (TryCountBitmaskSetBitsOnGpu(state, direct_bits, src.total_rows, popcnt_surv)) {
+                if (popcnt_surv == 0ULL) {
+                    return emit_direct_row_ids(DeviceBuffer(), 0ULL);
+                }
+                if (popcnt_surv == src.total_rows) {
+                    has_selection_out = false;
+                    surviving_out = src.total_rows;
+                    d_surv_ids_out.Reset();
+                    return true;
+                }
+                if (defer_select_nonzero_for_lazy_mask && bitmask_out_or_null != nullptr &&
+                    (popcnt_surv > src.total_rows / 16ULL ||
+                     (allow_varchar_lazy_mask && popcnt_surv > kLazyVarcharBitmaskMinRows))) {
+                    has_selection_out = true;
+                    surviving_out = popcnt_surv;
+                    d_surv_ids_out.Reset();
+                    *bitmask_out_or_null = std::move(direct_bits);
+                    return true;
+                }
+                d_surv_ids_out.Allocate(std::max<uint64_t>(1ULL, popcnt_surv) * sizeof(uint32_t),
+                                        state.device_id);
+                uint64_t final_surv = 0ULL;
+                const PrimitivesApiTable &papi = GetPrimitivesApi();
+                CheckPrimStatus(papi.select_nonzero(nullptr, direct_bits.As<uint64_t>(),
+                                                   src.total_rows, d_surv_ids_out.As<uint32_t>(),
+                                                   &final_surv, state.device_id),
+                               "StoreScanDirectFixedBits:select_nonzero");
+                state.RecordKernelLaunch(1ULL);
+                has_selection_out = (final_surv < src.total_rows);
+                surviving_out = final_surv;
+                if (bitmask_out_or_null != nullptr) {
+                    *bitmask_out_or_null = std::move(direct_bits);
+                }
+                return true;
+            }
         }
     }
 

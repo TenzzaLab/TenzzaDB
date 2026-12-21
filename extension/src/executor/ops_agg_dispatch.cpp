@@ -10,6 +10,7 @@
 #include "abi/ops_dispatch.hpp"
 #include "storage/gpu_column_store_loader_internal.hpp"
 #include "abi/column_bridge.hpp"
+#include "abi/nested_column_bridge.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
@@ -895,9 +896,144 @@ bool BuildBitmaskDistinctHints(ExecRuntimeState &state, const ExecNode &agg_node
     return saw_distinct && !hints_out.empty();
 }
 
+struct LiftedDictKeyRestore {
+    bool active;
+    DeviceColumn dict_values;
+    uint32_t dict_card;
+    LiftedDictKeyRestore() : active(false), dict_card(0u) {}
+};
+
+bool IsPipelineBreakerAggChild(const ExecNode *cur) {
+    for (int hops = 0; cur != nullptr && hops < 32 &&
+                       (cur->kind == ExecNodeKind::PROJECTION || cur->kind == ExecNodeKind::FILTER);
+         ++hops) {
+        cur = cur->children.empty() ? nullptr : cur->children[0].get();
+    }
+    return cur != nullptr && cur->kind != ExecNodeKind::SEQ_SCAN &&
+           cur->kind != ExecNodeKind::DIRECT_STORAGE_SCAN &&
+           cur->kind != ExecNodeKind::CHUNK_GET && cur->kind != ExecNodeKind::DUMMY_SCAN &&
+           cur->kind != ExecNodeKind::EXPRESSION_GET && cur->kind != ExecNodeKind::EMPTY_RESULT;
+}
+
+DeviceColumn WrapDictCodesAsU32Local(const DeviceColumn &td, bool include_valid) {
+    DeviceColumn c;
+    c.logical_type = LogicalType::UINTEGER;
+    c.dtype = TENZZA_DTYPE_U32;
+    c.row_count = td.row_count;
+    c.device_id = td.device_id;
+    c.storage_kind = TENZZA_STORAGE_FLAT;
+    c.data = td.dict_codes.Share();
+    if (include_valid && !td.valid_bits.Empty()) {
+        c.valid_bits = td.valid_bits.Share();
+        c.has_nulls = true;
+    }
+    return c;
+}
+
 } // namespace
 
 namespace ops_detail {
+
+DeviceColumn BuildMappedDictCodesOnGpu(ExecRuntimeState &state, const DeviceColumn &u32_codes,
+                                       uint32_t limit_u32, int32_t fallback_val, bool out_i32) {
+    TenzzaExprProgramDesc prog;
+    std::memset(&prog, 0, sizeof(prog));
+    auto set_op = [&](uint32_t idx, uint8_t op, uint8_t d, uint8_t s0, uint8_t s1, uint8_t s2,
+                      uint8_t rt) {
+        prog.instructions[idx].opcode = op;
+        prog.instructions[idx].dst_reg = d;
+        prog.instructions[idx].src0_reg = s0;
+        prog.instructions[idx].src1_reg = s1;
+        prog.instructions[idx].src2_reg = s2;
+        prog.instructions[idx].result_type = rt;
+    };
+    prog.num_inputs = 1u;
+    set_op(0u, TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_U32);
+    set_op(1u, TENZZA_EOP_CONSTANT, 1u, 0u, 0u, 0u, TENZZA_DTYPE_U32);
+    prog.instructions[1].imm_u64 = static_cast<uint64_t>(limit_u32);
+    set_op(2u, TENZZA_EOP_LESS_THAN, 2u, 0u, 1u, 0u, TENZZA_DTYPE_BOOL);
+    if (out_i32) {
+        set_op(3u, TENZZA_EOP_CAST, 3u, 0u, 0u, 0u, TENZZA_DTYPE_I32);
+        set_op(4u, TENZZA_EOP_CONSTANT, 4u, 0u, 0u, 0u, TENZZA_DTYPE_I32);
+        prog.instructions[4].imm_i64 = static_cast<int64_t>(fallback_val);
+        set_op(5u, TENZZA_EOP_CASE_WHEN, 5u, 2u, 3u, 4u, TENZZA_DTYPE_I32);
+        prog.num_instructions = 6u;
+        prog.output_reg = 5u;
+        prog.output_dtype = TENZZA_DTYPE_I32;
+        prog.max_live_regs = 6u;
+    } else {
+        set_op(3u, TENZZA_EOP_CONSTANT, 3u, 0u, 0u, 0u, TENZZA_DTYPE_U32);
+        prog.instructions[3].imm_u64 = static_cast<uint64_t>(static_cast<uint32_t>(fallback_val));
+        set_op(4u, TENZZA_EOP_CASE_WHEN, 4u, 2u, 0u, 3u, TENZZA_DTYPE_U32);
+        prog.num_instructions = 5u;
+        prog.output_reg = 4u;
+        prog.output_dtype = TENZZA_DTYPE_U32;
+        prog.max_live_regs = 5u;
+    }
+    std::vector<const DeviceColumn *> ins(1u, &u32_codes);
+    return RunCompiledProgramOnGpu(state, prog, ins,
+                                   out_i32 ? LogicalType::INTEGER : LogicalType::UINTEGER);
+}
+
+bool LiftCanonicalTransientDictToU32Key(ExecRuntimeState &state, DeviceColumn td,
+                                        DeviceColumn &u32_key_out, DeviceColumn &dict_values_out,
+                                        uint32_t &dict_card_out, bool &has_restore_out) {
+    has_restore_out = false;
+    dict_card_out = 0u;
+    if (!td.IsTransientDict() || td.row_count == 0ULL) return false;
+    if (!td.dict_is_canonical || !td.dict_valid_bits.Empty() || td.dict_codes.Empty() ||
+        (td.valid_bits.Empty() && td.borrowed_valid_bits != nullptr)) {
+        td.dict_is_canonical = false;
+        td = CanonicalizeTransientDictOnGpu(td, state.device_id);
+    }
+    if (!td.IsTransientDict() || td.dict_codes.Empty() || td.dict_cardinality == 0u ||
+        td.dict_cardinality > 65536u) return false;
+    DeviceColumn u32_key = WrapDictCodesAsU32Local(td, false);
+    if (td.has_nulls) {
+        DeviceColumn tmp_u32 = WrapDictCodesAsU32Local(td, true);
+        TenzzaExprProgramDesc prog;
+        std::memset(&prog, 0, sizeof(prog));
+        prog.num_instructions = 3u;
+        prog.output_reg = 2u;
+        prog.output_dtype = TENZZA_DTYPE_BOOL;
+        prog.num_inputs = 1u;
+        prog.max_live_regs = 3u;
+        prog.instructions[0].opcode = TENZZA_EOP_COLUMN;
+        prog.instructions[0].result_type = TENZZA_DTYPE_U32;
+        prog.instructions[1].opcode = TENZZA_EOP_CONSTANT;
+        prog.instructions[1].dst_reg = 1u;
+        prog.instructions[1].result_type = TENZZA_DTYPE_U32;
+        prog.instructions[1].imm_u64 = static_cast<uint64_t>(td.dict_cardinality);
+        prog.instructions[2].opcode = TENZZA_EOP_LESS_THAN;
+        prog.instructions[2].dst_reg = 2u;
+        prog.instructions[2].src1_reg = 1u;
+        prog.instructions[2].result_type = TENZZA_DTYPE_BOOL;
+        std::vector<const DeviceColumn *> ins(1u, &tmp_u32);
+        DeviceColumn is_valid = RunCompiledProgramOnGpu(state, prog, ins, LogicalType::BOOLEAN);
+        u32_key.valid_bits = PackBoolColumnToBitmaskOnGpu(is_valid, state.device_id);
+        u32_key.has_nulls = true;
+    }
+    DeviceColumn dict_vals;
+    dict_vals.logical_type = td.logical_type;
+    dict_vals.dtype = TENZZA_DTYPE_VARCHAR;
+    dict_vals.row_count = td.dict_cardinality;
+    dict_vals.byte_count = td.byte_count;
+    dict_vals.device_id = state.device_id;
+    dict_vals.storage_kind = TENZZA_STORAGE_FLAT;
+    dict_vals.data = td.data.Share();
+    dict_vals.offsets = td.offsets.Share();
+    dict_vals.lengths = td.lengths.Share();
+    u32_key_out = std::move(u32_key);
+    dict_values_out = std::move(dict_vals);
+    dict_card_out = td.dict_cardinality;
+    has_restore_out = true;
+    return true;
+}
+
+bool TryLiftDictGroupKeyOnGpu(ExecRuntimeState &state, const ExecNode &agg_node,
+                              const DeviceTable &input, const Expression &ke,
+                              DeviceColumn &key_col_out, DeviceColumn &dict_values_out,
+                              uint32_t &dict_card_out, bool &has_restore_out);
 
 // Defined in ops_common.cpp (M5 Routing Hooks B & E).
 bool TryRunL2RadixBitmaskAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_table,
@@ -1334,8 +1470,28 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
     if (override_opts != nullptr) {
         eff_opts = *override_opts;
     }
+    const uint64_t observed_rows =
+        (input.has_filter_bitmask && input.has_filter_surviving_count &&
+         input.filter_surviving_count <= input.row_count)
+            ? input.filter_surviving_count
+            : input.row_count;
+    const bool is_breaker_input =
+        (precomputed_input_or_null != nullptr) ||
+        (!node.children.empty() && IsPipelineBreakerAggChild(node.children[0].get()));
     if (eff_opts.estimated_ndv == 0ULL && num_keys > 0) {
-        eff_opts.estimated_ndv = EstimateGroupedAggNdv(state, node, input.row_count);
+        if (is_breaker_input && observed_rows >= 262144ULL) {
+            std::vector<const Expression *> kexprs;
+            kexprs.reserve(num_keys);
+            for (size_t k = 0u; k < num_keys; ++k) kexprs.push_back(node.groups[k].get());
+            const ExecNode *ch =
+                (!node.children.empty() && node.children[0]) ? node.children[0].get() : nullptr;
+            eff_opts.estimated_ndv = EstimateKeyExprsNdv(state, ch, kexprs, observed_rows, 0ULL);
+        } else {
+            eff_opts.estimated_ndv = EstimateGroupedAggNdv(state, node, observed_rows);
+        }
+    }
+    if (eff_opts.estimated_ndv > observed_rows) {
+        eff_opts.estimated_ndv = observed_rows;
     }
     if (state.disable_specializations) {
         eff_opts.has_limit = false;
@@ -1411,6 +1567,8 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
     std::vector<uint8_t> narrowed_key_restore(num_keys, 0u);
     std::vector<std::string> narrowed_key_strftime_fmt(num_keys);
     bool any_narrowed_group_key = false;
+    std::vector<LiftedDictKeyRestore> lifted_dict_restore(num_keys);
+    bool any_dict_lifted_key = false;
 
     for (int vt_attempt = 0; vt_attempt < 2; ++vt_attempt) {
         const bool allow_inline_vlen = (vt_attempt == 0) && (state.forced_variant.compare(0, 4, "str.") != 0);
@@ -1432,6 +1590,9 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                 narrowed_key_restore.assign(num_keys, 0u);
                 narrowed_key_strftime_fmt.assign(num_keys, std::string());
                 any_narrowed_group_key = false;
+                lifted_dict_restore.clear();
+                lifted_dict_restore.resize(num_keys);
+                any_dict_lifted_key = false;
                 std::unordered_map<const Expression *, std::string, CseExprKeyHash,
                                    CseExprKeyEqual>
                     narrowed_key_fmt_cache;
@@ -1498,6 +1659,12 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                             }
                         }
                     }
+                    const bool allow_dict_lift_k =
+                        !state.disable_specializations && state.forced_variant.empty() &&
+                        input.row_count >= 4096ULL && k < node.output_types.size() &&
+                        node.output_types[k] == ke.return_type &&
+                        !((eff_opts.sec_tiebreak_flags & 0x01u) != 0u &&
+                          eff_opts.sec_tiebreak_key_idx == k);
                     if (!hit_cse) {
                         SmallDomainExtractSpec ext_spec;
                         if (state.forced_variant.empty() &&
@@ -1512,16 +1679,51 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                                 narrowed_key_strftime_fmt[k] = ext_spec.strftime_fmt;
                             }
                             any_narrowed_group_key = true;
+                        } else if (allow_dict_lift_k &&
+                                   TryLiftDictGroupKeyOnGpu(
+                                       state, node, input, ke, key_col,
+                                       lifted_dict_restore[k].dict_values,
+                                       lifted_dict_restore[k].dict_card,
+                                       lifted_dict_restore[k].active)) {
+                            if (lifted_dict_restore[k].active) {
+                                any_dict_lifted_key = true;
+                            }
                         } else {
                             key_col =
                                 EvaluateExprOnGpu(state, input, ke, ExprLoweringSite::GROUP_BY_KEY);
+                            if (allow_dict_lift_k && key_col.IsTransientDict() &&
+                                key_col.dict_cardinality > 0u &&
+                                key_col.dict_cardinality <= 65536u) {
+                                DeviceColumn lifted_u32;
+                                LiftedDictKeyRestore tmp_restore;
+                                if (LiftCanonicalTransientDictToU32Key(
+                                        state, ShareColumn(key_col), lifted_u32,
+                                        tmp_restore.dict_values, tmp_restore.dict_card,
+                                        tmp_restore.active)) {
+                                    key_col = std::move(lifted_u32);
+                                    lifted_dict_restore[k] = std::move(tmp_restore);
+                                    any_dict_lifted_key = true;
+                                }
+                            }
+                        }
+                    } else if (allow_dict_lift_k && key_col.IsTransientDict() &&
+                               key_col.dict_cardinality > 0u &&
+                               key_col.dict_cardinality <= 65536u) {
+                        DeviceColumn lifted_u32;
+                        LiftedDictKeyRestore tmp_restore;
+                        if (LiftCanonicalTransientDictToU32Key(
+                                state, ShareColumn(key_col), lifted_u32, tmp_restore.dict_values,
+                                tmp_restore.dict_card, tmp_restore.active)) {
+                            key_col = std::move(lifted_u32);
+                            lifted_dict_restore[k] = std::move(tmp_restore);
+                            any_dict_lifted_key = true;
                         }
                     }
                     TenzzaAggKeySpec ks;
                     std::memset(&ks, 0, sizeof(ks));
                     ks.col_idx = static_cast<uint32_t>(work_table.columns.size());
                     work_table.columns.push_back(std::move(key_col));
-                    if (cse_ok && !hit_cse) {
+                    if (cse_ok && !hit_cse && !lifted_dict_restore[k].active) {
                         if (is_narrowed) {
                             narrowed_key_cache[&ke] = ks.col_idx;
                             if (!narrowed_key_strftime_fmt[k].empty()) {
@@ -1532,6 +1734,14 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
                         }
                     }
                     key_specs.push_back(ks);
+                }
+                if (num_keys == 1u && lifted_dict_restore[0].active) {
+                    const uint64_t cap = std::min<uint64_t>(
+                        observed_rows,
+                        static_cast<uint64_t>(lifted_dict_restore[0].dict_card) + 1ULL);
+                    if (eff_opts.estimated_ndv == 0ULL || eff_opts.estimated_ndv > cap) {
+                        eff_opts.estimated_ndv = cap;
+                    }
                 }
 
                 items.clear();
@@ -2148,8 +2358,22 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
 
     for (size_t k = 0; k < out_key_cols.size(); ++k) {
         DeviceColumn kcol = std::move(out_key_cols[k]);
-        if (k < narrowed_key_restore.size() && narrowed_key_restore[k] != 0u &&
-            k < node.output_types.size()) {
+        if (k < lifted_dict_restore.size() && lifted_dict_restore[k].active) {
+            if (res_desc.out_num_groups == 0ULL) {
+                kcol = AllocateDeviceColumn(lifted_dict_restore[k].dict_values.logical_type,
+                                            TENZZA_DTYPE_VARCHAR, 0ULL, 0ULL, true,
+                                            state.device_id);
+            } else if (!kcol.has_nulls) {
+                kcol = GatherColumn(lifted_dict_restore[k].dict_values, kcol.data.As<int32_t>(),
+                                    res_desc.out_num_groups, false, state.device_id);
+            } else {
+                DeviceColumn idx_i32 = BuildMappedDictCodesOnGpu(
+                    state, kcol, lifted_dict_restore[k].dict_card, -1, true);
+                kcol = GatherColumn(lifted_dict_restore[k].dict_values, idx_i32.data.As<int32_t>(),
+                                    res_desc.out_num_groups, true, state.device_id);
+            }
+        } else if (k < narrowed_key_restore.size() && narrowed_key_restore[k] != 0u &&
+                   k < node.output_types.size()) {
             if (k < narrowed_key_strftime_fmt.size() && !narrowed_key_strftime_fmt[k].empty()) {
                 kcol = RestoreStrftimeKeyColumnOnGpu(state, kcol, narrowed_key_strftime_fmt[k],
                                                      node.output_types[k]);
@@ -2182,7 +2406,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
         }
     }
     if (captured_work_out != nullptr) {
-        if (any_val_transform || any_narrowed_group_key) {
+        if (any_val_transform || any_narrowed_group_key || any_dict_lifted_key) {
             captured_work_out->valid = false;
         } else {
             captured_work_out->work_table = std::move(work_table);
