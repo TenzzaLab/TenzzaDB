@@ -25,6 +25,22 @@ namespace tenzza {
 class GpuProfileCollector;
 class DagCteCache;
 
+struct TenzzaJoinBloomFilterHandle;
+
+// Live Join-build SIP Bloom filter pushed down along the probe spine into Scan / E5 Agg.
+struct ActiveSipBloomBinding {
+    uint64_t probe_binding_key;
+    const TenzzaJoinBloomFilterHandle *bloom;
+    TenzzaDType key_dtype;
+    bool applied;
+
+    ActiveSipBloomBinding()
+        : probe_binding_key(0ULL),
+          bloom(nullptr),
+          key_dtype(TENZZA_DTYPE_I64),
+          applied(false) {}
+};
+
 // Shared per-execution runtime context passed across modular operator executors.
 struct ExecRuntimeState {
     ExecutionContext &exec_ctx;
@@ -40,6 +56,8 @@ struct ExecRuntimeState {
     bool disable_specializations;
     std::vector<const DeviceTable *> delim_stack;
     std::unordered_map<idx_t, DeviceTable> cte_tables;
+    GpuFusionBoundaryKind active_fusion_boundary;
+    std::vector<ActiveSipBloomBinding> active_sip_blooms;
 
     ExecRuntimeState(ExecutionContext &ctx, int32_t dev_id, const std::string &forced,
                         ExecutionStats &st, TenzzaClientContextState *hs)
@@ -53,7 +71,8 @@ struct ExecRuntimeState {
           cancel_token_handle(0ULL),
           morsel_rows(0ULL),
           use_morsel_pipeline(false),
-          disable_specializations(false) {}
+          disable_specializations(false),
+          active_fusion_boundary(GpuFusionBoundaryKind::FUSION_NONE) {}
 
     void RecordVariant(const std::string &variant_id, const std::string &operator_family);
     void RecordKernelLaunch(uint64_t count = 1ULL);

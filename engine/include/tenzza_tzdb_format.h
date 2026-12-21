@@ -728,6 +728,7 @@ static inline uint64_t tzdb_unpack_u64(const uint8_t *packed, uint32_t idx, uint
  * Static snapshots (flags & TZDB_FOOTER_FLAG_DELTA_MODE == 0) remain byte-identical.
  */
 #define TZDB_FOOTER_FLAG_DELTA_MODE 4u         /* File has appendable delta manifest / delete vectors */
+#define TZDB_FOOTER_FLAG_SKIP_INDEX 8u         /* Column-indexed footer appends TzdbColSkipIndexEntry[num_cols] */
 #define TZDB_DELTA_MAGIC            0x4C445A54u /* "TZDL" */
 #define TZDB_DELETE_VEC_MAGIC       0x56445A54u /* "TZDV" */
 
@@ -773,6 +774,31 @@ static_assert(sizeof(TzdbDeltaManifestTrailer) == 80u, "TzdbDeltaManifestTrailer
 _Static_assert(sizeof(TzdbDeleteVecBlockHeader) == 48u, "TzdbDeleteVecBlockHeader must be 48 bytes");
 _Static_assert(sizeof(TzdbDeltaRgEntry) == 48u, "TzdbDeltaRgEntry must be 48 bytes");
 _Static_assert(sizeof(TzdbDeltaManifestTrailer) == 80u, "TzdbDeltaManifestTrailer must be 80 bytes");
+#endif
+
+#define TZDB_SKIP_FLAG_HAS_BLOOM         1u
+#define TZDB_SKIP_FLAG_HAS_TRIGRAM_EXACT 2u
+#define TZDB_SKIP_FLAG_HAS_TRIGRAM_LOWER 4u
+
+/* Optional per-column lazy skip-index directory entry appended after rg_row_counts[]
+ * ONLY when (TzdbFooterHeader::flags & TZDB_FOOTER_FLAG_SKIP_INDEX) != 0. */
+typedef struct TzdbColSkipIndexEntry {
+    uint64_t bloom_blob_offset;
+    uint32_t bloom_compressed_bytes;
+    uint32_t bloom_uncompressed_bytes;
+    uint64_t trigram_blob_offset;
+    uint32_t trigram_compressed_bytes;
+    uint32_t trigram_uncompressed_bytes;
+    uint8_t outer_codec;           /* TZDB_OUTER_LZ4_RAW */
+    uint8_t flags;                 /* TZDB_SKIP_FLAG_* bitmask */
+    uint16_t trigram_bytes_per_rg; /* Fixed bitset bytes per RG (e.g. 2048 or 4096) */
+    uint32_t reserved;             /* 0 */
+} TzdbColSkipIndexEntry;           /* 40 bytes */
+
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+static_assert(sizeof(TzdbColSkipIndexEntry) == 40u, "TzdbColSkipIndexEntry must be 40 bytes");
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(TzdbColSkipIndexEntry) == 40u, "TzdbColSkipIndexEntry must be 40 bytes");
 #endif
 
 #ifdef __cplusplus

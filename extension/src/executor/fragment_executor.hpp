@@ -134,6 +134,15 @@ struct ExecExtendedAggSpec {
 };
 
 // Self-contained executable relational node cloned from DuckDB's post-optimizer LogicalOperator.
+// Unified GPU pipeline fusion boundary decision stamped by GpuFusionBoundaryPlanner.
+enum class GpuFusionBoundaryKind : uint8_t {
+    FUSION_NONE = 0,
+    FUSION_LEAN_AOT = 1,
+    FUSION_JOIN_PROBE_EXPR_AGG = 2,
+    FUSION_WHOLE_STAGE_E5_JIT = 3,
+    FUSION_SCAN_EXPR_TOPN = 4
+};
+
 struct ExecNode {
     ExecNodeKind kind;
     LogicalOperatorType original_type;
@@ -225,6 +234,10 @@ struct ExecNode {
     uint64_t opt_estimated_vram_bytes;
     bool opt_prefer_zeromat_star;
     bool opt_prefer_sip_pushdown;
+    uint32_t opt_pipeline_stage_id;
+    GpuFusionBoundaryKind opt_fusion_boundary;
+    bool opt_is_pipeline_breaker;
+    uint64_t opt_dict_output_mask;
 
     ExecNode()
         : kind(ExecNodeKind::EMPTY_RESULT),
@@ -265,7 +278,11 @@ struct ExecNode {
           opt_dag_cte_key(0ULL),
           opt_estimated_vram_bytes(0ULL),
           opt_prefer_zeromat_star(false),
-          opt_prefer_sip_pushdown(false) {}
+          opt_prefer_sip_pushdown(false),
+          opt_pipeline_stage_id(0u),
+          opt_fusion_boundary(GpuFusionBoundaryKind::FUSION_NONE),
+          opt_is_pipeline_breaker(false),
+          opt_dict_output_mask(0ULL) {}
 };
 
 struct ExecutionStats {

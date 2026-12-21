@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace duckdb {
@@ -18,6 +19,7 @@ enum class StorageBackendKind : uint8_t {
     DUCKDB = 0,
     PARQUET = 1,
     VORTEX = 2,
+    ICEBERG = 3,
 };
 
 enum class IoTransportKind : uint8_t {
@@ -34,6 +36,8 @@ inline const char *StorageBackendKindToName(StorageBackendKind kind) {
         return "parquet";
     case StorageBackendKind::VORTEX:
         return "vortex";
+    case StorageBackendKind::ICEBERG:
+        return "iceberg";
     default:
         return "duckdb";
     }
@@ -64,6 +68,7 @@ enum class StorageEncodingTag : uint8_t {
     UNCOMPRESSED_VARCHAR_FORWARD = 9,
     PARQUET_RLE_DICT = 10,
     PARQUET_DELTA_BP = 11,
+    PARQUET_BYTE_STREAM_SPLIT = 12,
     UNSUPPORTED_FAIL_CLOSED = 255,
 };
 
@@ -274,6 +279,23 @@ public:
     virtual bool PinCompressedSegment(uint32_t block_idx, uint32_t col_idx,
                                       std::vector<StorageChunkView> &out_chunks,
                                       std::string *fail_reason = nullptr) const = 0;
+
+    // Optional coalesced batch pin across multiple (block_idx, col_idx) pairs.
+    // Default implementation delegates sequentially to PinCompressedSegment.
+    virtual bool PinCompressedSegmentsBatch(
+        const std::vector<std::pair<uint32_t, uint32_t>> &block_col_pairs,
+        std::vector<std::vector<StorageChunkView>> &out_per_pair,
+        std::string *fail_reason = nullptr) const {
+        out_per_pair.clear();
+        out_per_pair.resize(block_col_pairs.size());
+        for (size_t i = 0; i < block_col_pairs.size(); ++i) {
+            if (!PinCompressedSegment(block_col_pairs[i].first, block_col_pairs[i].second,
+                                      out_per_pair[i], fail_reason)) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     virtual bool SupportsDirectGpuCompressed() const { return true; }
 };

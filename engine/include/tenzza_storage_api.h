@@ -605,6 +605,65 @@ int32_t tenzza_lakehouse_io_read_batch(const TenzzaLakehouseIoReadReq *reqs,
                                        int32_t *transport_used_out,
                                        int32_t device_id);
 
+/* Releases cached GDS cuFileHandle_t state associated with a POSIX fd before close(fd). */
+void tenzza_lakehouse_io_release_fd(int32_t fd);
+
+/* ============================================================================
+ * GPU-Native Parquet Inner Page Decoder C ABI (Zero D2H->CPU->H2D Bounce)
+ * ============================================================================ */
+
+typedef enum TenzzaParquetInnerEncoding {
+    TENZZA_PQ_ENC_PLAIN = 0,
+    TENZZA_PQ_ENC_RLE_DICTIONARY = 1,
+    TENZZA_PQ_ENC_DELTA_BINARY_PACKED = 2,
+    TENZZA_PQ_ENC_BYTE_STREAM_SPLIT = 3
+} TenzzaParquetInnerEncoding;
+
+typedef struct TenzzaParquetPageDecodeReq {
+    const uint8_t *d_page_bytes;     /* Uncompressed page payload in GPU VRAM */
+    const uint8_t *d_def_bytes;      /* Optional def-level stream in VRAM (NULL if all valid) */
+    uint32_t page_byte_len;          /* Byte length of d_page_bytes */
+    uint32_t def_byte_len;           /* Byte length of d_def_bytes */
+    uint32_t num_values;             /* Logical rows in this page (including NULLs) */
+    uint32_t row_offset;             /* Output row offset within destination column */
+    uint16_t encoding;               /* TenzzaParquetInnerEncoding */
+    uint16_t flags;                  /* bit 0: has_nulls, bit 1: is_v2_def, bit 2: is_flba */
+    uint16_t physical_byte_width;    /* Physical Parquet element bytes (1/2/4/8/16 or FLBA len) */
+    uint16_t dict_bit_width;         /* Optional pre-parsed bit width (0 = read 1st byte of page) */
+    uint64_t reserved;               /* Reserved (0) */
+} TenzzaParquetPageDecodeReq;        /* 48 bytes */
+
+typedef struct TenzzaParquetColDecodeOut {
+    void *d_out_data;                /* Destination fixed values or VARCHAR flat bytes */
+    uint64_t *d_out_valid_bits;      /* Destination packed LSB validity bitmask (or NULL) */
+    uint32_t *d_out_offsets;         /* Destination VARCHAR offsets[total_rows+1] or dict codes[N] */
+    uint32_t *d_out_lengths;         /* Destination VARCHAR lengths[total_rows] (or NULL) */
+    const uint8_t *d_dict_bytes;     /* Optional VRAM dictionary page bytes (RLE_DICTIONARY) */
+    uint64_t total_rows;             /* Total logical rows across all pages of column */
+    uint32_t dict_byte_len;          /* Byte length of d_dict_bytes */
+    uint32_t dict_num_values;        /* Number of entries in dictionary page */
+    int32_t dst_dtype;               /* Target TenzzaDType */
+    uint32_t flags;                  /* bit 0: emit_dict_codes_only (VARCHAR_DICT_TRANSIENT) */
+    uint64_t out_data_cap_bytes;     /* Capacity of d_out_data in bytes */
+    uint64_t *h_out_null_count;      /* Optional host output: total NULL rows decoded */
+} TenzzaParquetColDecodeOut;         /* 80 bytes */
+
+#if defined(__cplusplus) && (__cplusplus >= 201103L)
+static_assert(sizeof(TenzzaParquetPageDecodeReq) == 48u, "TenzzaParquetPageDecodeReq must be 48 bytes");
+static_assert(sizeof(TenzzaParquetColDecodeOut) == 80u, "TenzzaParquetColDecodeOut must be 80 bytes");
+#elif defined(__STDC_VERSION__) && (__STDC_VERSION__ >= 201112L)
+_Static_assert(sizeof(TenzzaParquetPageDecodeReq) == 48u, "TenzzaParquetPageDecodeReq must be 48 bytes");
+_Static_assert(sizeof(TenzzaParquetColDecodeOut) == 80u, "TenzzaParquetColDecodeOut must be 80 bytes");
+#endif
+
+/* Decodes a batch of uncompressed VRAM Parquet pages for one column directly into GPU output
+ * buffers (fixed FLAT, VARCHAR FLAT, or VARCHAR_DICT_TRANSIENT u32 codes) without host bounce. */
+int32_t tenzza_parquet_decode_page_batch(const TenzzaParquetPageDecodeReq *pages,
+                                         uint32_t num_pages,
+                                         const TenzzaParquetColDecodeOut *col_out,
+                                         TenzzaStream stream,
+                                         int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif

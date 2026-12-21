@@ -398,6 +398,18 @@ int32_t tenzza_agg_l2_radix_bitmask_eval(const TenzzaTableDesc *table,
                                          TenzzaAggResultDesc *result_inout,
                                          int32_t device_id);
 
+struct TenzzaJoinBloomFilterHandle;
+
+/* Whole-stage E5 fused aggregation with optional live Join SIP Bloom pushdown.
+ * Falls back cleanly to tenzza_agg_eval_fused when sip_bloom_or_null == NULL or unsupported. */
+int32_t tenzza_agg_eval_fused_sip(const TenzzaTableDesc *table,
+                                  const TenzzaAggPlanDesc *plan,
+                                  const TenzzaAggFusedExprInput *fused_expr_or_null,
+                                  const struct TenzzaJoinBloomFilterHandle *sip_bloom_or_null,
+                                  uint32_t sip_key_col_idx,
+                                  TenzzaAggResultDesc *result_inout,
+                                  int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif

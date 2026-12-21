@@ -685,6 +685,11 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
 DeviceTable ApplyProjectionOnTable(ExecRuntimeState &state, const ExecNode &proj_node,
                                       const DeviceTable &input);
 
+// Shared HAVING COUNT(*) >= K lower-bound extractor (defined in ops_scan_filter_proj.cpp).
+uint64_t ExtractHavingMinGroupCount(const ExecNode &agg_node,
+                                    const ExecNode *mid_proj_or_null,
+                                    const vector<unique_ptr<Expression>> &filter_exprs);
+
 bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_node,
                                  DeviceTable &out_table);
 

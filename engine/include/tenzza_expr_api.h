@@ -460,6 +460,21 @@ int32_t tenzza_expr_eval_tiny_alu(const TenzzaExprProgramDesc *program,
                                   TenzzaColumnView *dst_out,
                                   int32_t device_id);
 
+struct TenzzaJoinBloomFilterHandle;
+
+/* Evaluates a BOOL filter program into a packed 64-bit LSB bitmask with optional live
+ * Join SIP Bloom pushdown fused into the same single-pass Mode F0 E5 kernel. */
+int32_t tenzza_expr_eval_bitmask_sip(const TenzzaExprProgramDesc *program,
+                                     const TenzzaColumnView *inputs,
+                                     uint32_t num_inputs,
+                                     uint64_t row_count,
+                                     const uint64_t *d_in_filter_bits_or_null,
+                                     const struct TenzzaJoinBloomFilterHandle *sip_bloom_or_null,
+                                     uint32_t sip_key_col_idx,
+                                     uint64_t *d_dst_bits,
+                                     uint64_t *h_popcount_out_or_null,
+                                     int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif
