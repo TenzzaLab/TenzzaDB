@@ -8,6 +8,7 @@
 // Strict -std=c++11; zero patches to third_party/duckdb.
 
 #include "storage/tzdb_table_function.hpp"
+#include "storage/tzdb_delta_compactor.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/duckdb_storage_stats.hpp"
 #include "tenzza_optimizer_hook.hpp"
@@ -48,6 +49,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -2008,7 +2010,7 @@ BoundStatement TzdbCopyToPlan(Binder &binder, CopyStatement &stmt) {
     if (append) {
         const std::string expanded = FileSystem::GetFileSystem(context).ExpandPath(copy_info.file_path);
         std::string oerr;
-        std::shared_ptr<TzdbTableHandle> existing = TzdbTableHandle::Open(expanded, oerr);
+        std::shared_ptr<TzdbTableHandle> existing = OpenDeltaBase(expanded, oerr);
         if (!existing) {
             throw IOException("COPY (FORMAT TENZZA, APPEND) failed to open '%s': %s",
                               expanded.c_str(), oerr.c_str());
@@ -2132,6 +2134,53 @@ BoundStatement TzdbCopyToPlan(Binder &binder, CopyStatement &stmt) {
 
 } // namespace
 
+void VisitDeltaRows(const TzdbTableHandle &handle, uint64_t offset,
+                    const std::vector<uint64_t> &deleted,
+                    const std::function<void(DataChunk &)> &visit) {
+    ScanTzdbGlobalState gstate;
+    ScanTzdbLocalState lstate;
+    for (uint32_t col = 0; col < handle.num_cols(); ++col) {
+        gstate.column_ids.push_back(col);
+    }
+    lstate.decoded_cols.resize(handle.num_cols());
+    const auto &types = handle.duckdb_types();
+    DataChunk chunk;
+    chunk.Initialize(Allocator::DefaultAllocator(), vector<LogicalType>(types.begin(), types.end()));
+    for (uint32_t rg = 0; rg < handle.rg_count(); ++rg) {
+        lstate.current_rg = rg;
+        for (auto &buf : lstate.decoded_cols) {
+            buf.decoded_for_current_rg = false;
+        }
+        const uint64_t start = handle.row_start(rg);
+        const uint32_t rows = handle.row_count(rg);
+        for (uint32_t first = 0; first < rows;) {
+            const uint32_t count = std::min<uint32_t>(STANDARD_VECTOR_SIZE, rows - first);
+            idx_t live = count;
+            if (!deleted.empty()) {
+                live = 0;
+                for (uint32_t row = 0; row < count; ++row) {
+                    const uint64_t id = offset + start + first + row;
+                    if (!(deleted.at(id / 64) & (UINT64_C(1) << (id % 64)))) {
+                        lstate.sel.set_index(live++, row);
+                    }
+                }
+            }
+            if (live) {
+                chunk.Reset();
+                const SelectionVector *sel = live == count ? nullptr : &lstate.sel;
+                for (uint32_t col = 0; col < handle.num_cols(); ++col) {
+                    EnsureColDecodedForCurrentRg(handle, gstate, lstate, col);
+                    EmitDecodedColToVectorSelected(handle, col, lstate.decoded_cols[col], start,
+                                                   first, sel, live, chunk.data[col]);
+                }
+                chunk.SetCardinality(live);
+                visit(chunk);
+            }
+            first += count;
+        }
+    }
+}
+
 CopyFunction MakeTzdbCopyFunction() {
     CopyFunction fn("tenzza");
     fn.plan = TzdbCopyToPlan;
@@ -2181,6 +2230,7 @@ std::shared_ptr<TzdbTableHandle> GetTzdbHandleFromBindData(const FunctionData *b
 }
 
 void RegisterTzdbTableFunctions(const Connection &connection) {
+    RegisterTzdbDeltaFunctions(connection);
     auto &catalog = Catalog::GetSystemCatalog(*connection.context);
 
     // 1. tenzza_scan_tzdb(path VARCHAR)
