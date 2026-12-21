@@ -2,6 +2,7 @@
 // TzdbLocalRgBuffer, TzdbParallelWriter, and WriteQueryToTzdb/AppendQueryToTzdb.
 // Strict -std=c++11; zero patches to third_party/duckdb.
 #include "storage/tzdb_store_internal.hpp"
+#include "storage/tzdb_delta_compactor.hpp"
 
 namespace duckdb {
 namespace tenzza {
@@ -125,9 +126,6 @@ struct TzdbParallelWriter::Impl {
     CountingSemaphore gpu_sem;
 
     std::mutex mu;
-    uint64_t base_row_offset;
-    uint64_t old_file_size;
-    uint32_t base_rg_idx;
     uint64_t next_row_start;
     uint32_t next_rg_idx;
     uint32_t next_stripe_idx;
@@ -199,9 +197,6 @@ struct TzdbParallelWriter::Impl {
           gpu_encode_available(false),
           in_flight_encodes(0u),
           gpu_sem(GetMaxConcurrentGpuEncoders()),
-          base_row_offset(0ULL),
-          old_file_size(0ULL),
-          base_rg_idx(0u),
           next_row_start(0ULL),
           next_rg_idx(0u),
           next_stripe_idx(0u),
@@ -832,7 +827,7 @@ struct TzdbParallelWriter::Impl {
             ::close(fd);
             fd = -1;
         }
-        if (!append && !committed && !tmp_path.empty()) {
+        if (!committed && !tmp_path.empty()) {
             (void)::unlink(tmp_path.c_str());
         }
 #endif
@@ -884,7 +879,7 @@ bool TzdbParallelWriter::Open(const TzdbParallelWriteOptions &opts, std::string 
     }
 
     if (opts.append) {
-        std::shared_ptr<TzdbTableHandle> existing = TzdbTableHandle::Open(opts.file_path, err);
+        std::shared_ptr<TzdbTableHandle> existing = OpenDeltaBase(opts.file_path, err);
         if (!existing) {
             return false;
         }
@@ -910,126 +905,39 @@ bool TzdbParallelWriter::Open(const TzdbParallelWriteOptions &opts, std::string 
         }
 
         impl_->col_schemas = existing->col_schemas();
-        impl_->all_stripes = existing->stripes();
-        impl_->base_row_offset = existing->total_rows();
-        impl_->old_file_size = existing->file_size();
-        impl_->base_rg_idx = existing->rg_count();
-        impl_->next_row_start = impl_->base_row_offset;
-        impl_->next_rg_idx = impl_->base_rg_idx;
-        impl_->next_stripe_idx = static_cast<uint32_t>(impl_->all_stripes.size());
-        uint64_t data_end = TZDB_SUPERBLOCK_BYTES;
-        for (size_t s = 0u; s < impl_->all_stripes.size(); ++s) {
-            const uint64_t send =
-                impl_->all_stripes[s].stripe_file_offset + impl_->all_stripes[s].stripe_bytes;
-            if (send > data_end) {
-                data_end = send;
-            }
-        }
-        impl_->file_cursor = tzdb_align_up_u64(data_end, TZDB_BLOCK_ALIGN);
-
-        impl_->all_chunks.clear();
-        impl_->all_agg_stats.clear();
         impl_->emit_agg_stats = existing->has_agg_stats();
-        impl_->all_chunks.reserve(num_cols * impl_->base_rg_idx);
-        if (impl_->emit_agg_stats) {
-            impl_->all_agg_stats.reserve(num_cols * impl_->base_rg_idx);
-        }
-        if (impl_->base_rg_idx > 0u) {
-            auto preload_existing_col = [&](size_t c, std::string &lerr) -> bool {
-                const uint32_t ci = static_cast<uint32_t>(c);
-                if (!existing->EnsureColumnChunksLoaded(ci, lerr)) {
-                    return false;
-                }
-                if (impl_->emit_agg_stats && !existing->EnsureColumnAggStatsLoaded(ci, lerr)) {
-                    return false;
-                }
-                return true;
-            };
-            if (num_cols >= 8u && impl_->base_rg_idx >= 16u) {
-                std::atomic<bool> load_failed(false);
-                std::mutex load_err_mu;
-                std::string load_first_err;
-                TzdbDecompPool().ParallelFor(num_cols, [&](size_t c) {
-                    if (load_failed.load(std::memory_order_acquire)) return;
-                    std::string lerr;
-                    if (!preload_existing_col(c, lerr)) {
-                        if (!load_failed.exchange(true, std::memory_order_acq_rel)) {
-                            std::lock_guard<std::mutex> lk(load_err_mu);
-                            load_first_err = lerr;
-                        }
-                    }
-                });
-                if (load_failed.load(std::memory_order_acquire)) {
-                    err = load_first_err;
-                    return false;
-                }
-            } else {
-                for (size_t c = 0u; c < num_cols; ++c) {
-                    if (!preload_existing_col(c, err)) {
-                        return false;
-                    }
-                }
-            }
-        }
-        uint32_t rg_base = 0u;
-        for (size_t s = 0; s < impl_->all_stripes.size(); ++s) {
-            const uint32_t nr = impl_->all_stripes[s].num_rgs_in_stripe;
-            for (uint32_t c = 0u; c < static_cast<uint32_t>(num_cols); ++c) {
-                for (uint32_t r = 0u; r < nr; ++r) {
-                    impl_->all_chunks.push_back(existing->chunk(c, rg_base + r));
-                    if (impl_->emit_agg_stats) {
-                        impl_->all_agg_stats.push_back(existing->agg_stats(c, rg_base + r));
-                    }
-                }
-            }
-            rg_base += nr;
-        }
-        existing.reset();
-
-        int oflags = O_RDWR;
-#ifdef O_CLOEXEC
-        oflags |= O_CLOEXEC;
-#endif
-        impl_->fd = ::open(opts.file_path.c_str(), oflags);
-        if (impl_->fd < 0) {
-            err = "failed to open tzdb for append '" + opts.file_path + "': " +
-                  std::strerror(errno);
-            return false;
-        }
     } else {
         impl_->col_schemas = input_schemas;
         impl_->emit_agg_stats = opts.emit_agg_stats;
-        static std::atomic<uint64_t> s_tmp_seq(0ULL);
-        const uint64_t seq = s_tmp_seq.fetch_add(1ULL, std::memory_order_relaxed);
-        impl_->tmp_path = opts.file_path + ".tmp." +
-                          std::to_string(static_cast<long long>(::getpid())) + "." +
-                          std::to_string(seq);
+    }
 
-        int oflags = O_CREAT | O_TRUNC | O_RDWR;
+    static std::atomic<uint64_t> s_tmp_seq(0ULL);
+    int oflags = O_CREAT | O_EXCL | O_RDWR;
 #ifdef O_CLOEXEC
-        oflags |= O_CLOEXEC;
+    oflags |= O_CLOEXEC;
 #endif
-        impl_->fd = ::open(impl_->tmp_path.c_str(), oflags, 0644);
-        if (impl_->fd < 0) {
-            err = "failed to create temporary tzdb file '" + impl_->tmp_path + "': " +
+    for (;;) {
+        const uint64_t seq = s_tmp_seq.fetch_add(1ULL, std::memory_order_relaxed);
+        std::string staged_path = opts.file_path + ".tmp." +
+                                  std::to_string(static_cast<long long>(::getpid())) + "." +
+                                  std::to_string(seq) + ".tzdb";
+        const mode_t mode = opts.append || DeltaMaterializing() ? 0600 : 0644;
+        impl_->fd = ::open(staged_path.c_str(), oflags, mode);
+        if (impl_->fd >= 0) {
+            impl_->tmp_path.swap(staged_path);
+            break;
+        }
+        if (errno != EEXIST) {
+            err = "failed to create temporary tzdb file '" + staged_path + "': " +
                   std::strerror(errno);
             return false;
         }
-        std::vector<uint8_t> zero_sb(TZDB_SUPERBLOCK_BYTES, 0u);
-        if (!PwriteAll(impl_->fd, zero_sb.data(), zero_sb.size(), 0ULL, err)) {
-            ::close(impl_->fd);
-            impl_->fd = -1;
-            (void)::unlink(impl_->tmp_path.c_str());
-            return false;
-        }
-        impl_->base_row_offset = 0ULL;
-        impl_->old_file_size = 0ULL;
-        impl_->base_rg_idx = 0u;
-        impl_->next_row_start = 0ULL;
-        impl_->next_rg_idx = 0u;
-        impl_->next_stripe_idx = 0u;
-        impl_->file_cursor = TZDB_SUPERBLOCK_BYTES;
     }
+    std::vector<uint8_t> zero_sb(TZDB_SUPERBLOCK_BYTES, 0u);
+    if (!PwriteAll(impl_->fd, zero_sb.data(), zero_sb.size(), 0ULL, err)) {
+        return false;
+    }
+    impl_->file_cursor = TZDB_SUPERBLOCK_BYTES;
 
     impl_->fixed_col_indices.clear();
     impl_->varchar_col_indices.clear();
@@ -1182,26 +1090,6 @@ bool TzdbParallelWriter::Finalize(TzdbWriteStats &out_stats, uint64_t *out_foote
         return false;
     }
 
-    if (impl_->append && impl_->rows_written == 0ULL) {
-        if (impl_->fd >= 0) {
-            ::close(impl_->fd);
-            impl_->fd = -1;
-        }
-        impl_->committed = true;
-        const double elapsed =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - impl_->t0).count();
-        out_stats.rows_written = 0ULL;
-        out_stats.total_rows = impl_->base_row_offset;
-        out_stats.file_bytes = impl_->old_file_size;
-        out_stats.num_stripes = static_cast<uint32_t>(impl_->all_stripes.size());
-        out_stats.num_rgs = impl_->base_rg_idx;
-        out_stats.elapsed_sec = elapsed;
-        if (out_footer_bytes) {
-            *out_footer_bytes = 0ULL;
-        }
-        return true;
-    }
-
     if (impl_->active_stripe.num_rgs > 0u) {
         if (!FlushStripeToFile(impl_->fd, impl_->active_stripe, impl_->file_cursor,
                                impl_->all_stripes, impl_->all_chunks, impl_->all_agg_stats,
@@ -1211,7 +1099,7 @@ bool TzdbParallelWriter::Finalize(TzdbWriteStats &out_stats, uint64_t *out_foote
         ++impl_->next_stripe_idx;
     }
 
-    const uint64_t final_total_rows = impl_->base_row_offset + impl_->rows_written;
+    const uint64_t final_total_rows = impl_->rows_written;
     const uint64_t meta_start_offset = tzdb_align_up_u64(impl_->file_cursor, TZDB_BLOCK_ALIGN);
     if (meta_start_offset > impl_->file_cursor) {
         std::vector<uint8_t> pad(static_cast<size_t>(meta_start_offset - impl_->file_cursor), 0u);
@@ -1238,42 +1126,31 @@ bool TzdbParallelWriter::Finalize(TzdbWriteStats &out_stats, uint64_t *out_foote
                        footer_offset, footer_comp_bytes, footer_uncomp_bytes, footer_codec,
                        static_cast<uint32_t>(impl_->all_chunks.size()));
 
-    if (impl_->append) {
-        if (::ftruncate(impl_->fd, static_cast<off_t>(final_bytes)) != 0) {
-            err = FormatErrno("ftruncate", errno);
-            return false;
-        }
-        // Barrier 1: persist all new stripe chunks + new footer before committing superblock at 0.
-        if (::fsync(impl_->fd) != 0) {
-            err = FormatErrno("fsync (append data)", errno);
-            return false;
-        }
-        if (!PwriteAll(impl_->fd, &sb, sizeof(sb), 0ULL, err)) {
-            return false;
-        }
-        // Barrier 2: persist updated 4 KiB superblock.
-        if (::fsync(impl_->fd) != 0) {
-            err = FormatErrno("fsync (append superblock)", errno);
-            return false;
-        }
-        ::close(impl_->fd);
-        impl_->fd = -1;
-    } else {
-        if (!PwriteAll(impl_->fd, &sb, sizeof(sb), 0ULL, err)) {
-            return false;
-        }
-        if (::fsync(impl_->fd) != 0) {
-            err = FormatErrno("fsync", errno);
-            return false;
-        }
-        ::close(impl_->fd);
-        impl_->fd = -1;
-        if (::rename(impl_->tmp_path.c_str(), impl_->file_path.c_str()) != 0) {
-            err = FormatErrno("rename", errno);
+    if (!PwriteAll(impl_->fd, &sb, sizeof(sb), 0ULL, err)) {
+        return false;
+    }
+    if (::fsync(impl_->fd) != 0) {
+        err = FormatErrno("fsync", errno);
+        return false;
+    }
+    const int close_result = ::close(impl_->fd);
+    impl_->fd = -1;
+    if (close_result != 0) {
+        err = FormatErrno("close", errno);
+        return false;
+    }
+
+    uint64_t total_bytes = final_bytes;
+    try {
+        if (impl_->append) {
+            CommitDeltaAppend(impl_->file_path, impl_->tmp_path, total_bytes);
             (void)::unlink(impl_->tmp_path.c_str());
-            return false;
+        } else {
+            PublishStaticTzdb(impl_->file_path, impl_->tmp_path);
         }
-        FsyncParentDirBestEffort(impl_->file_path);
+    } catch (const std::exception &ex) {
+        err = ex.what();
+        return false;
     }
 
     impl_->committed = true;
@@ -1283,9 +1160,9 @@ bool TzdbParallelWriter::Finalize(TzdbWriteStats &out_stats, uint64_t *out_foote
         std::chrono::duration<double>(std::chrono::steady_clock::now() - impl_->t0).count();
     out_stats.rows_written = impl_->rows_written;
     out_stats.total_rows = final_total_rows;
-    out_stats.file_bytes = final_bytes;
+    out_stats.file_bytes = total_bytes;
     out_stats.num_stripes = static_cast<uint32_t>(impl_->all_stripes.size());
-    out_stats.num_rgs = impl_->base_rg_idx + impl_->rgs_written;
+    out_stats.num_rgs = impl_->rgs_written;
     out_stats.elapsed_sec = elapsed;
     if (out_footer_bytes) {
         *out_footer_bytes = footer_comp_bytes;
@@ -1420,12 +1297,6 @@ bool AppendQueryToTzdb(ClientContext &ctx, const std::string &tzdb_path,
     }
 
     const std::string expanded_path = FileSystem::GetFileSystem(ctx).ExpandPath(tzdb_path);
-    std::shared_ptr<TzdbTableHandle> existing = TzdbTableHandle::Open(expanded_path, err);
-    if (!existing) {
-        return false;
-    }
-    const uint64_t old_rows = existing->total_rows();
-    existing.reset();
 
     ScopedPreserveInsertionOrderGuard preserve_guard(*ctx.db);
 
@@ -1457,26 +1328,22 @@ bool AppendQueryToTzdb(ClientContext &ctx, const std::string &tzdb_path,
         return false;
     }
 
-    std::shared_ptr<TzdbTableHandle> handle =
-        TzdbRegistry::Instance().OpenOrGet(expanded_path, err);
-    if (!handle) {
-        err = "tzdb append succeeded but failed to open output '" + expanded_path + "': " + err;
+    TzdbWriteStats stats;
+    try {
+        stats = ReadDeltaWriteStats(expanded_path);
+    } catch (const std::exception &ex) {
+        err = "tzdb append succeeded but failed to read output metadata: " + std::string(ex.what());
         return false;
     }
 
-    const uint64_t new_total_rows = handle->total_rows();
-    const uint64_t rows_appended =
-        (new_total_rows >= old_rows) ? (new_total_rows - old_rows) : 0ULL;
+    const uint64_t rows_appended = res->GetValue(0, 0).GetValue<uint64_t>();
     const double elapsed =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     out_rows_appended = rows_appended;
-    out_total_bytes = handle->file_size();
+    out_total_bytes = stats.file_bytes;
     if (out_stats) {
+        *out_stats = stats;
         out_stats->rows_written = rows_appended;
-        out_stats->total_rows = new_total_rows;
-        out_stats->file_bytes = handle->file_size();
-        out_stats->num_stripes = handle->num_stripes();
-        out_stats->num_rgs = handle->rg_count();
         out_stats->elapsed_sec = elapsed;
     }
     return true;

@@ -2,6 +2,7 @@
 // TzdbTableHandle open, lazy column metadata loading, aligned span I/O, and TzdbRegistry.
 // Strict -std=c++11; zero patches to third_party/duckdb.
 #include "storage/tzdb_store_internal.hpp"
+#include "storage/tzdb_delta_compactor.hpp"
 
 namespace duckdb {
 namespace tenzza {
@@ -90,6 +91,12 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
 #endif
     const int fd_dir = ::open(path.c_str(), dflags);
     h->fd_direct_ = (fd_dir >= 0) ? fd_dir : -1;
+    struct stat direct_stat;
+    if (fd_dir >= 0 && (::fstat(fd_dir, &direct_stat) || direct_stat.st_dev != st.st_dev ||
+                        direct_stat.st_ino != st.st_ino)) {
+        ::close(fd_dir);
+        h->fd_direct_ = -1;
+    }
 #else
     h->fd_direct_ = -1;
 #endif
@@ -168,7 +175,7 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
     }
 
     const uint32_t known_footer_flags =
-        TZDB_FOOTER_FLAG_RG_AGG_STATS | TZDB_FOOTER_FLAG_COL_INDEXED;
+        TZDB_FOOTER_FLAG_RG_AGG_STATS | TZDB_FOOTER_FLAG_COL_INDEXED | TZDB_FOOTER_FLAG_DELTA_MODE;
     if ((fh.flags & ~known_footer_flags) != 0u) {
         err = "unsupported tzdb footer flags " + std::to_string(fh.flags);
         return std::shared_ptr<TzdbTableHandle>();
@@ -523,6 +530,9 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
     th ^= tzdb_mix64(h->sb_.superblock_crc64);
     h->table_hash_ = th ? th : 1ULL;
 
+    if (!DeltaBaseOnly() && ((fh.flags & TZDB_FOOTER_FLAG_DELTA_MODE) || HasDeltaManifest(h->path_))) {
+        return PinDeltaView(h, err);
+    }
     return h;
 #else
     (void)path;
@@ -1070,6 +1080,9 @@ std::shared_ptr<TzdbTableHandle> TzdbRegistry::OpenOrGet(const std::string &tzdb
         return std::shared_ptr<TzdbTableHandle>();
     }
 
+    if (HasDeltaManifest(canon)) {
+        return TzdbTableHandle::Open(canon, err);
+    }
     {
         std::lock_guard<std::mutex> lk(mu_);
         std::unordered_map<std::string, CachedHandleEntry>::const_iterator it = handles_.find(canon);
