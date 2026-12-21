@@ -68,15 +68,20 @@ __device__ __forceinline__ void TinyWriteReg(uint8_t dst, uint64_t v, uint64_t &
     if (dst == 4u) r4 = v; if (dst == 5u) r5 = v; if (dst == 6u) r6 = v; if (dst == 7u) r7 = v;
 }
 
-struct TinyRowColCache {
-    uint64_t v0, v1, v2, v3, v4, v5, v6, v7;
-    uint8_t loaded_mask;
-    uint8_t valid_mask;
+struct alignas(8) TinyCompColsSmem {
+    tenzza::expr::CompressedFixedColDev cols[kTinyMaxCompCols];
 };
 
-__device__ __forceinline__ void ResetTinyRowColCache(TinyRowColCache &rc) {
-    rc.loaded_mask = 0u;
-    rc.valid_mask = 0u;
+__device__ __forceinline__ void CopyTinyCompColsToShared(
+    const tenzza::expr::CompressedFixedColDev *src, uint32_t num_comp, TinyCompColsSmem &dst) {
+    static_assert(sizeof(tenzza::expr::CompressedFixedColDev) % sizeof(uint64_t) == 0u,
+                  "CompressedFixedColDev 8B aligned");
+    const uint32_t lim = (num_comp < kTinyMaxCompCols) ? num_comp : kTinyMaxCompCols;
+    const uint32_t n_u64 = static_cast<uint32_t>(
+        (static_cast<size_t>(lim) * sizeof(tenzza::expr::CompressedFixedColDev)) / sizeof(uint64_t));
+    const auto *s64 = reinterpret_cast<const uint64_t *>(src);
+    auto *d64 = reinterpret_cast<uint64_t *>(dst.cols);
+    for (uint32_t i = threadIdx.x; i < n_u64; i += blockDim.x) d64[i] = s64[i];
 }
 
 __device__ __forceinline__ void TinyBlockInclusiveScanU64(uint64_t *__restrict__ s_scan,
@@ -204,6 +209,13 @@ __device__ __forceinline__ uint64_t RefreshTinyBlockCompCache(
                     block_row_last < seg.row_start + static_cast<uint64_t>(seg.row_count)) {
                     s_cache.segs[tid] = seg;
                     s_cache.uniform[tid] = 1u;
+                    if (seg.encoding == TENZZA_FIXED_SEG_CONST_VAL &&
+                        seg.valid_kind == TENZZA_VALID_ALL_VALID) {
+                        uint64_t raw = static_cast<uint64_t>(seg.const_val);
+                        if (c.dtype == TENZZA_DTYPE_BOOL) raw = (raw != 0ULL) ? 1ULL : 0ULL;
+                        s_cache.rle_single_val[tid] = raw;
+                        s_cache.rle_mode[tid] = 4u;
+                    }
                 } else {
                     s_cache.uniform[tid] = 0u;
                 }
@@ -293,7 +305,8 @@ __device__ __forceinline__ uint64_t RefreshTinyBlockCompCache(
                     s_cache.rle_hi[tid] = lo;
                     s_cache.rle_prev_end[tid] = (lo + 1u < nruns) ? prefix[lo + 1u] : seg.row_count;
                     s_cache.rle_single_val[tid] = raw;
-                    s_cache.rle_mode[tid] = 1u;
+                    s_cache.rle_mode[tid] =
+                        (seg.valid_kind == TENZZA_VALID_ALL_VALID) ? 4u : 1u;
                 } else {
                     const uint32_t span_max = lr1 - lr0 + 1u;
                     uint32_t l = lo + 1u;
@@ -311,7 +324,8 @@ __device__ __forceinline__ uint64_t RefreshTinyBlockCompCache(
                     s_cache.rle_prev_end[tid] = lo_start;
                     s_cache.rle_mode[tid] = ((hi_end - lo_start) == (hi - lo + 1u)) ? 2u : 3u;
                 }
-            } else {
+            } else if (seg.encoding != TENZZA_FIXED_SEG_CONST_VAL ||
+                       seg.valid_kind != TENZZA_VALID_ALL_VALID) {
                 s_cache.rle_mode[tid] = 0u;
             }
         }
@@ -322,7 +336,7 @@ __device__ __forceinline__ uint64_t RefreshTinyBlockCompCache(
                 if (s_cache.uniform[c] == 0u || s_cache.segs[c].encoding != TENZZA_FIXED_SEG_RLE) {
                     continue;
                 }
-                if (s_cache.rle_mode[c] != 1u) {
+                if (s_cache.rle_mode[c] != 1u && s_cache.rle_mode[c] != 4u) {
                     rve = 0ULL;
                     break;
                 }
@@ -488,28 +502,54 @@ __device__ __forceinline__ uint64_t RefreshTinyBlockCompCache(
 __device__ __forceinline__ bool TinyLoadCompScalar64(
     const tenzza::expr::CompressedFixedColDev &col, uint32_t comp_idx, uint64_t row,
     const TinyBlockCompCache *cache_opt, uint64_t &val_out, bool &need_fb) {
+    if (cache_opt != nullptr && comp_idx < kTinyMaxCompCols &&
+        cache_opt->rle_mode[comp_idx] == 4u) {
+        val_out = cache_opt->rle_single_val[comp_idx];
+        return true;
+    }
     if (col.is_compressed == 0u) {
-        tenzza::expr::ExprDeviceCol flat{};
-        flat.dtype = col.dtype;
-        flat.has_nulls = col.has_nulls;
-        flat.fixed_width = col.fixed_width;
-        flat.valid_is_u8 = col.valid_is_u8;
-        flat.data = col.data;
-        flat.valid_bits = col.valid_bits;
-        flat.valid_u8 = col.valid_u8;
-        bool valid = false;
-        tenzza::expr::LoadScalar64FromCol(flat, row, val_out, valid);
-        return valid;
+        if (col.has_nulls != 0u) {
+            const bool ok = (col.valid_is_u8 != 0u)
+                                ? (col.valid_u8 != nullptr && col.valid_u8[row] != 0u)
+                                : (col.valid_bits == nullptr ||
+                                   (((col.valid_bits[row >> 6u] >> (row & 63u)) & 1ULL) != 0ULL));
+            if (!ok) {
+                val_out = 0ULL;
+                return false;
+            }
+        }
+        const uint8_t fw = col.fixed_width;
+        uint8_t dt = col.dtype;
+        if (fw != 0u && tenzza::expr::IsSignedIntDType(dt)) {
+            dt = (fw == 1u) ? static_cast<uint8_t>(TENZZA_DTYPE_I8)
+                 : ((fw == 2u) ? static_cast<uint8_t>(TENZZA_DTYPE_I16)
+                               : ((fw == 4u) ? static_cast<uint8_t>(TENZZA_DTYPE_I32)
+                                             : static_cast<uint8_t>(TENZZA_DTYPE_I64)));
+        }
+        switch (dt) {
+        case TENZZA_DTYPE_I8:  val_out = static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int8_t *>(col.data)[row])); return true;
+        case TENZZA_DTYPE_I16: val_out = static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int16_t *>(col.data)[row])); return true;
+        case TENZZA_DTYPE_I32: val_out = static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int32_t *>(col.data)[row])); return true;
+        case TENZZA_DTYPE_I64: val_out = static_cast<uint64_t>(static_cast<int64_t>(static_cast<const int64_t *>(col.data)[row])); return true;
+        case TENZZA_DTYPE_U8:  val_out = static_cast<const uint8_t *>(col.data)[row]; return true;
+        case TENZZA_DTYPE_U16: val_out = static_cast<const uint16_t *>(col.data)[row]; return true;
+        case TENZZA_DTYPE_U32: val_out = static_cast<const uint32_t *>(col.data)[row]; return true;
+        case TENZZA_DTYPE_U64: val_out = static_cast<const uint64_t *>(col.data)[row]; return true;
+        case TENZZA_DTYPE_F32: val_out = tenzza::runtime::semantics::FloatToBits(static_cast<const float *>(col.data)[row]); return true;
+        case TENZZA_DTYPE_F64: val_out = tenzza::runtime::semantics::DoubleToBits(static_cast<const double *>(col.data)[row]); return true;
+        default:               val_out = (static_cast<const uint8_t *>(col.data)[row] != 0u) ? 1ULL : 0ULL; return true;
+        }
     }
 
-    tenzza::storage::internal::FixedCompSegDesc seg{};
+    const tenzza::storage::internal::FixedCompSegDesc *seg_p = nullptr;
     if (cache_opt != nullptr && comp_idx < kTinyMaxCompCols &&
         cache_opt->uniform[comp_idx] != 0u) {
-        seg = cache_opt->segs[comp_idx];
+        seg_p = &cache_opt->segs[comp_idx];
     } else {
         const uint32_t si = tenzza::expr::CompFindSegForRow(col.d_segs, col.num_segs, row);
-        seg = col.d_segs[si];
+        seg_p = &col.d_segs[si];
     }
+    const auto &seg = *seg_p;
 
     if (seg.encoding == TENZZA_FIXED_SEG_CONST_ALL_NULL ||
         seg.valid_kind == TENZZA_VALID_ALL_NULL) {
@@ -643,35 +683,6 @@ __device__ __forceinline__ bool TinyLoadColOrComp(
     return TinyLoadCol(data, valid, tag, row, val_out);
 }
 
-template <bool kHasComp, bool kUseRowCache>
-__device__ __forceinline__ bool TinyLoadColCached(
-    const void *data, const void *valid, uint8_t tag, uint8_t comp_idx, uint8_t cache_idx,
-    const tenzza::expr::CompressedFixedColDev *comp_cols, const TinyBlockCompCache *cache_opt,
-    TinyRowColCache *row_cache, uint64_t row, uint64_t &val_out, bool &need_fb) {
-    if constexpr (kUseRowCache) {
-        if (row_cache != nullptr && cache_idx < kTinyMaxRowCacheCols) {
-            if (((row_cache->loaded_mask >> cache_idx) & 1u) != 0u) {
-                val_out = TinySelReg(cache_idx, row_cache->v0, row_cache->v1, row_cache->v2,
-                                     row_cache->v3, row_cache->v4, row_cache->v5, row_cache->v6,
-                                     row_cache->v7);
-                return ((row_cache->valid_mask >> cache_idx) & 1u) != 0u;
-            }
-            const bool rv = TinyLoadColOrComp<kHasComp>(data, valid, tag, comp_idx, comp_cols,
-                                                        cache_opt, row, val_out, need_fb);
-            if (!need_fb) {
-                TinyWriteReg(cache_idx, val_out, row_cache->v0, row_cache->v1, row_cache->v2,
-                             row_cache->v3, row_cache->v4, row_cache->v5, row_cache->v6,
-                             row_cache->v7);
-                row_cache->loaded_mask |= static_cast<uint8_t>(1u << cache_idx);
-                if (rv) row_cache->valid_mask |= static_cast<uint8_t>(1u << cache_idx);
-            }
-            return rv;
-        }
-    }
-    return TinyLoadColOrComp<kHasComp>(data, valid, tag, comp_idx, comp_cols, cache_opt, row,
-                                       val_out, need_fb);
-}
-
 __device__ __forceinline__ void CopyTinyProgToShared(const TinyAluProg *src, TinyAluProg &dst) {
     const auto *s4 = reinterpret_cast<const uint4 *>(src);
     auto *d4 = reinterpret_cast<uint4 *>(&dst);
@@ -680,12 +691,11 @@ __device__ __forceinline__ void CopyTinyProgToShared(const TinyAluProg *src, Tin
 }
 
 // Register mux/demux hoisted ONCE outside opcode switch: compact, 0 external CALL, 0 STL.
-template <bool kHasComp = false, bool kUseRowCache = false>
+template <bool kHasComp = false>
 __device__ __forceinline__ tenzza::expr::inlined::InlineEvalResult64 EvalTinyAluProg(
     const TinyAluProg &sp, uint64_t row,
     const tenzza::expr::CompressedFixedColDev *comp_cols = nullptr,
-    const TinyBlockCompCache *cache_opt = nullptr, bool *need_fb_out = nullptr,
-    TinyRowColCache *row_cache = nullptr) {
+    const TinyBlockCompCache *cache_opt = nullptr, bool *need_fb_out = nullptr) {
     uint64_t r0 = 0ULL, r1 = 0ULL, r2 = 0ULL, r3 = 0ULL, r4 = 0ULL, r5 = 0ULL, r6 = 0ULL, r7 = 0ULL;
     uint32_t vmask = 0u, emask = 0u;
     bool local_fb = false;
@@ -699,9 +709,9 @@ __device__ __forceinline__ tenzza::expr::inlined::InlineEvalResult64 EvalTinyAlu
         uint64_t res = 0ULL; bool rv = false, ovf = false; uint8_t chosen = 0u;
         switch (ins.op) {
         case TINY_COL:
-            rv = TinyLoadColCached<kHasComp, kUseRowCache>(
-                sp.cols[s0].data, sp.cols[s0].valid, s1, sp.col_comp_idx[s0], s2, comp_cols,
-                cache_opt, row_cache, row, res, local_fb);
+            rv = TinyLoadColOrComp<kHasComp>(
+                sp.cols[s0].data, sp.cols[s0].valid, s1, sp.col_comp_idx[s0], comp_cols,
+                cache_opt, row, res, local_fb);
             break;
         case TINY_CONST: res = ins.imm; rv = (ins.aux != 0u); break;
         case TINY_MOV:   res = a; rv = va; break;
@@ -1937,173 +1947,6 @@ inline bool LowerTinyAluInstructions(const TenzzaExprProgramDesc &p,
     out.output_dtype = p.output_dtype;
     out.active = 1u;
     return true;
-}
-
-struct TinyRowCacheAssigner {
-    struct Entry {
-        uint8_t comp_idx = 0xFFu;
-        uint8_t tag = 0xFFu;
-        const void *data = nullptr;
-        const void *valid = nullptr;
-        uint16_t refs = 0u;
-        uint8_t slot = 0xFFu;
-    };
-    Entry entries[64]{};
-    uint32_t count = 0u;
-
-    int32_t FindOrAdd(uint8_t comp_idx, uint8_t tag, const void *data, const void *valid) {
-        if (comp_idx == 0xFFu && data == nullptr) return -1;
-        for (uint32_t i = 0u; i < count; ++i) {
-            const auto &e = entries[i];
-            if (comp_idx != 0xFFu || e.comp_idx != 0xFFu) {
-                if (e.comp_idx == comp_idx && e.tag == tag) {
-                    ++entries[i].refs;
-                    return static_cast<int32_t>(i);
-                }
-            } else if (e.data == data && e.valid == valid && e.tag == tag) {
-                ++entries[i].refs;
-                return static_cast<int32_t>(i);
-            }
-        }
-        if (count >= 64u) return -1;
-        const uint32_t idx = count++;
-        entries[idx] = Entry{comp_idx, tag, data, valid, 1u, 0xFFu};
-        return static_cast<int32_t>(idx);
-    }
-
-    uint8_t LookupSlot(uint8_t comp_idx, uint8_t tag, const void *data, const void *valid) const {
-        if (comp_idx == 0xFFu && data == nullptr) return 0xFFu;
-        for (uint32_t i = 0u; i < count; ++i) {
-            const auto &e = entries[i];
-            if (comp_idx != 0xFFu || e.comp_idx != 0xFFu) {
-                if (e.comp_idx == comp_idx && e.tag == tag) return e.slot;
-            } else if (e.data == data && e.valid == valid && e.tag == tag) {
-                return e.slot;
-            }
-        }
-        return 0xFFu;
-    }
-
-    void CountProg(const TinyAluProg &prog) {
-        if (prog.active == 0u) return;
-        for (uint16_t pc = 0u; pc < prog.num_instrs; ++pc) {
-            const auto &ins = prog.instrs[pc];
-            if (ins.op == TINY_COL && ins.s0 < kTinyMaxInputs) {
-                FindOrAdd(prog.col_comp_idx[ins.s0], ins.s1, prog.cols[ins.s0].data,
-                          prog.cols[ins.s0].valid);
-            }
-        }
-    }
-
-    uint8_t FinalizeSlots() {
-        uint8_t next_slot = 0u;
-        while (next_slot < kTinyMaxRowCacheCols) {
-            int32_t best = -1;
-            uint32_t best_score = 0u;
-            for (uint32_t i = 0u; i < count; ++i) {
-                if (entries[i].slot != 0xFFu || entries[i].refs < 2u) continue;
-                const uint32_t score =
-                    static_cast<uint32_t>(entries[i].refs) +
-                    ((entries[i].comp_idx != 0xFFu) ? 1024u : 0u);
-                if (score > best_score) {
-                    best_score = score;
-                    best = static_cast<int32_t>(i);
-                }
-            }
-            if (best < 0) break;
-            entries[best].slot = next_slot++;
-        }
-        return next_slot;
-    }
-
-    void PatchProg(TinyAluProg &prog) const {
-        if (prog.active == 0u) return;
-        for (uint16_t pc = 0u; pc < prog.num_instrs; ++pc) {
-            auto &ins = prog.instrs[pc];
-            if (ins.op == TINY_COL && ins.s0 < kTinyMaxInputs) {
-                ins.s2 = LookupSlot(prog.col_comp_idx[ins.s0], ins.s1, prog.cols[ins.s0].data,
-                                    prog.cols[ins.s0].valid);
-            }
-        }
-    }
-};
-
-inline void AssignTinyRowCacheSlotsA0(TinyAluA0Plan &plan) {
-    TinyRowCacheAssigner a{};
-    if (plan.has_filter != 0u) a.CountProg(plan.filter_prog);
-    for (uint32_t i = 0u; i < plan.num_aggs && i < kTinyMaxAggs; ++i) {
-        auto &am = plan.aggs[i];
-        am.row_cache_idx = 0xFFu;
-        if (am.is_inline_expr != 0u) {
-            a.CountProg(plan.agg_progs[i]);
-        } else if (am.agg_op != TENZZA_AGG_OP_COUNT_STAR) {
-            a.FindOrAdd(am.comp_idx, am.col_tag, am.data, am.valid);
-        }
-    }
-    plan.num_shared_cols = a.FinalizeSlots();
-    if (plan.num_shared_cols == 0u) return;
-    if (plan.has_filter != 0u) a.PatchProg(plan.filter_prog);
-    for (uint32_t i = 0u; i < plan.num_aggs && i < kTinyMaxAggs; ++i) {
-        auto &am = plan.aggs[i];
-        if (am.is_inline_expr != 0u) {
-            a.PatchProg(plan.agg_progs[i]);
-        } else if (am.agg_op != TENZZA_AGG_OP_COUNT_STAR) {
-            am.row_cache_idx = a.LookupSlot(am.comp_idx, am.col_tag, am.data, am.valid);
-        }
-    }
-}
-
-inline void AssignTinyRowCacheSlotsA4(TinyAluA4Plan &plan) {
-    TinyRowCacheAssigner a{};
-    plan.key0_row_cache_idx = 0xFFu;
-    plan.key1_row_cache_idx = 0xFFu;
-    if (plan.has_filter != 0u) a.CountProg(plan.filter_prog);
-    if (plan.has_key_expr != 0u) {
-        a.CountProg(plan.key_prog);
-    } else {
-        a.FindOrAdd(plan.key0_comp_idx, plan.key0_tag, plan.key0_ptr.data, plan.key0_ptr.valid);
-    }
-    if (plan.is_pair32 != 0u) {
-        if (plan.has_key1_expr != 0u) {
-            a.CountProg(plan.key_prog1);
-        } else {
-            a.FindOrAdd(plan.key1_comp_idx, plan.key1_tag, plan.key1_ptr.data, plan.key1_ptr.valid);
-        }
-    }
-    for (uint32_t i = 0u; i < plan.num_aggs && i < kTinyMaxAggs; ++i) {
-        auto &am = plan.aggs[i];
-        am.row_cache_idx = 0xFFu;
-        if (am.is_inline_expr != 0u) {
-            a.CountProg(plan.agg_progs[i]);
-        } else if (am.agg_op != TENZZA_AGG_OP_COUNT_STAR) {
-            a.FindOrAdd(am.comp_idx, am.col_tag, am.data, am.valid);
-        }
-    }
-    plan.num_shared_cols = a.FinalizeSlots();
-    if (plan.num_shared_cols == 0u) return;
-    if (plan.has_filter != 0u) a.PatchProg(plan.filter_prog);
-    if (plan.has_key_expr != 0u) {
-        a.PatchProg(plan.key_prog);
-    } else {
-        plan.key0_row_cache_idx =
-            a.LookupSlot(plan.key0_comp_idx, plan.key0_tag, plan.key0_ptr.data, plan.key0_ptr.valid);
-    }
-    if (plan.is_pair32 != 0u) {
-        if (plan.has_key1_expr != 0u) {
-            a.PatchProg(plan.key_prog1);
-        } else {
-            plan.key1_row_cache_idx =
-                a.LookupSlot(plan.key1_comp_idx, plan.key1_tag, plan.key1_ptr.data, plan.key1_ptr.valid);
-        }
-    }
-    for (uint32_t i = 0u; i < plan.num_aggs && i < kTinyMaxAggs; ++i) {
-        auto &am = plan.aggs[i];
-        if (am.is_inline_expr != 0u) {
-            a.PatchProg(plan.agg_progs[i]);
-        } else if (am.agg_op != TENZZA_AGG_OP_COUNT_STAR) {
-            am.row_cache_idx = a.LookupSlot(am.comp_idx, am.col_tag, am.data, am.valid);
-        }
-    }
 }
 
 } // namespace tenzza::agg

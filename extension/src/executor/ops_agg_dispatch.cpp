@@ -108,9 +108,9 @@ struct SmallDomainExtractSpec {
           est_max_ndv(0ULL) {}
 };
 
-// Matches bounded temporal EXTRACT / DATE_PART / DATE_TRUNC / STRFTIME expressions whose exact
-// domain fits bijectively in UTINYINT, USMALLINT, or 32-bit INTEGER/DATE, preserving NULL and
-// +/-infinity semantics and slashing grouped-agg key width by 2x-8x.
+// Matches bounded temporal EXTRACT / DATE_PART / STRFTIME expressions whose exact domain fits
+// bijectively in UTINYINT, USMALLINT, or 32-bit INTEGER/DATE, preserving NULL and +/-infinity
+// semantics and slashing grouped-agg key width by 2x-8x.
 bool TryMatchSmallDomainExtractExpr(const Expression &expr, SmallDomainExtractSpec &spec_out) {
     spec_out = SmallDomainExtractSpec();
     if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
@@ -156,44 +156,6 @@ bool TryMatchSmallDomainExtractExpr(const Expression &expr, SmallDomainExtractSp
                 spec_out.narrow_type = ntype;
                 spec_out.narrow_dtype = ndt;
                 spec_out.strftime_fmt = fmt;
-                spec_out.est_max_ndv = est_ndv;
-                return true;
-            }
-        }
-        return false;
-    }
-    if (rid == LogicalTypeId::TIMESTAMP &&
-        (lname == "date_trunc" || lname == "datetrunc") && fn.children.size() == 2u &&
-        fn.children[0] && fn.children[1] &&
-        fn.children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
-        const Value &uv = fn.children[0]->Cast<BoundConstantExpression>().value;
-        const Expression *targ = fn.children[1].get();
-        const LogicalTypeId cid = targ->return_type.id();
-        if (!uv.IsNull() && uv.type().id() == LogicalTypeId::VARCHAR &&
-            (cid == LogicalTypeId::DATE || cid == LogicalTypeId::TIMESTAMP) &&
-            !targ->IsVolatile() && !targ->HasSubquery() && !ExprContainsErrorFunction(*targ)) {
-            const std::string lu = StringUtil::Lower(StringValue::Get(uv));
-            TenzzaExprOp trunc_op = TENZZA_EOP_DATE_TRUNC_DAY;
-            uint64_t est_ndv = 0ULL;
-            bool ok_unit = false;
-            if (lu == "day" || lu == "days" || lu == "d") {
-                trunc_op = TENZZA_EOP_DATE_TRUNC_DAY; est_ndv = 16384ULL; ok_unit = true;
-            } else if (lu == "week" || lu == "weeks") {
-                trunc_op = TENZZA_EOP_DATE_TRUNC_WEEK; est_ndv = 4096ULL; ok_unit = true;
-            } else if (lu == "month" || lu == "months") {
-                trunc_op = TENZZA_EOP_DATE_TRUNC_MONTH; est_ndv = 2048ULL; ok_unit = true;
-            } else if (lu == "quarter" || lu == "quarters") {
-                trunc_op = TENZZA_EOP_DATE_TRUNC_QUARTER; est_ndv = 1024ULL; ok_unit = true;
-            } else if (lu == "year" || lu == "years") {
-                trunc_op = TENZZA_EOP_DATE_TRUNC_YEAR; est_ndv = 256ULL; ok_unit = true;
-            }
-            if (ok_unit) {
-                spec_out.active = true;
-                spec_out.is_strftime = false;
-                spec_out.extract_op = trunc_op;
-                spec_out.arg_expr = targ;
-                spec_out.narrow_type = LogicalType::DATE;
-                spec_out.narrow_dtype = TENZZA_DTYPE_I32;
                 spec_out.est_max_ndv = est_ndv;
                 return true;
             }
@@ -275,7 +237,7 @@ bool TryMatchSmallDomainExtractExpr(const Expression &expr, SmallDomainExtractSp
     return true;
 }
 
-// Evaluates a bounded temporal EXTRACT / DATE_TRUNC directly into a 1-byte, 2-byte, or 4-byte
+// Evaluates a bounded temporal EXTRACT / STRFTIME key directly into a 1-byte, 2-byte, or 4-byte
 // key column in a 2- or 3-instruction E3 VM kernel, slashing key memory traffic prior to grouped
 // aggregation; compact group outputs are widened back after agg.
 bool TryEvalNarrowedExtractKeyOnGpu(ExecRuntimeState &state, const DeviceTable &tbl,
@@ -290,7 +252,7 @@ bool TryEvalNarrowedExtractKeyOnGpu(ExecRuntimeState &state, const DeviceTable &
     }
 
     if (spec.is_strftime || spec.narrow_dtype == TENZZA_DTYPE_I32) {
-        if (src.logical_type.id() == LogicalTypeId::DATE &&
+        if (spec.is_strftime && src.logical_type.id() == LogicalTypeId::DATE &&
             spec.extract_op == TENZZA_EOP_DATE_TRUNC_DAY) {
             out_col = std::move(src);
             return true;

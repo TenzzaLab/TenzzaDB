@@ -21,7 +21,7 @@ namespace tenzza::expr::tiny_eval {
 namespace {
 
 constexpr uint32_t kBlockThreads = 256u;
-constexpr uint32_t kMaxGridBlocks = 65535u;
+constexpr uint32_t kMaxGridBlocks = 1024u;
 constexpr size_t kScratchAlign = 256u;
 
 static_assert((sizeof(tenzza::expr::tiny::TinyAluProgV2) % sizeof(uint4)) == 0u,
@@ -214,10 +214,17 @@ __global__ void EvalTinyAluV2Kernel(
         s_cache;
     __shared__ uint32_t s_warp_masks[2][8];
 
+    if constexpr (kHasCompressed) {
+        tenzza::expr::InitBlockFixedSegCache(s_cache);
+    }
     CopyTinyProgV2ToShared(d_prog, s_prog);
 
     const uint32_t tid = threadIdx.x;
-    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    const uint64_t total_blocks = (row_count + kBlockThreads - 1ULL) / kBlockThreads;
+    const uint64_t chunk_blocks = (total_blocks + gridDim.x - 1ULL) / gridDim.x;
+    const uint64_t blk_start = static_cast<uint64_t>(blockIdx.x) * chunk_blocks;
+    const uint64_t blk_end =
+        (blk_start + chunk_blocks < total_blocks) ? (blk_start + chunk_blocks) : total_blocks;
     const uint8_t out_dt = s_prog.output_dtype;
     const uint32_t num_inputs = s_prog.num_inputs;
     uint32_t local_ovf = 0u;
@@ -225,14 +232,29 @@ __global__ void EvalTinyAluV2Kernel(
     uint32_t local_fb = 0u;
     uint32_t pack_phase = 0u;
 
-    for (uint64_t block_row = static_cast<uint64_t>(blockIdx.x) * kBlockThreads;
-         block_row < row_count; block_row += block_stride) {
+    for (uint64_t blk = blk_start; blk < blk_end; ++blk) {
+        const uint64_t block_row = blk * kBlockThreads;
+        const uint64_t block_end =
+            (block_row + kBlockThreads < row_count) ? (block_row + kBlockThreads) : row_count;
+        if constexpr (kBitmaskOut) {
+            if (d_filter_bits != nullptr) {
+                const uint64_t w0 = block_row >> 6u;
+                const uint64_t w_end = (block_end + 63ULL) >> 6u;
+                uint64_t any_bits = 0ULL;
+                for (uint64_t w = w0; w < w_end; ++w) any_bits |= d_filter_bits[w];
+                if (any_bits == 0ULL) {
+                    if (dst_valid != nullptr && tid < 4u) {
+                        const uint64_t wi = w0 + tid;
+                        if (wi < w_end) dst_valid[wi] = 0ULL;
+                    }
+                    continue;
+                }
+            }
+        }
         const tenzza::expr::BlockFixedSegCache *cache_ptr = nullptr;
         if constexpr (kHasCompressed) {
-            const uint64_t block_end =
-                (block_row + kBlockThreads < row_count) ? (block_row + kBlockThreads) : row_count;
             tenzza::expr::LoadBlockFixedSegCache(s_prog.cols, num_inputs, block_row,
-                                                 block_end - 1ULL, s_cache);
+                                                 block_end - 1ULL, s_cache, /*allow_reuse=*/true);
             cache_ptr = &s_cache;
         }
 
@@ -294,13 +316,6 @@ __global__ void EvalTinyAluV2Kernel(
         }
         PackBlockBits256(s_warp_masks[pack_phase & 1u], bit_flag, block_row, row_count, dst_valid);
         pack_phase ^= 1u;
-        if constexpr (kHasCompressed) {
-            bool need_sync = (dst_valid == nullptr);
-#if defined(__HIP_PLATFORM_AMD__)
-            if (warpSize == 64) need_sync = true;
-#endif
-            if (need_sync) __syncthreads();
-        }
     }
 
     if (local_ovf != 0u) atomicOr(&d_flags[0], 1u);

@@ -90,6 +90,78 @@ __device__ __forceinline__ void TinyAccumGlobal(
     }
 }
 
+__device__ __forceinline__ bool TinyEncPair32Half(uint8_t dt, uint64_t raw, uint64_t &out_h) {
+    if (dt == TENZZA_DTYPE_I64) {
+        const int64_t sv = static_cast<int64_t>(raw);
+        if (sv < static_cast<int64_t>(INT32_MIN) || sv > static_cast<int64_t>(INT32_MAX)) {
+            return false;
+        }
+        out_h = static_cast<uint64_t>(
+            static_cast<uint32_t>(static_cast<int32_t>(sv)) ^ 0x80000000u);
+        return true;
+    }
+    if (dt == TENZZA_DTYPE_U64) {
+        if (raw > 0xFFFFFFFFULL) return false;
+        out_h = raw;
+        return true;
+    }
+    out_h = tenzza::expr::inlined::EncodeInlineScalarTotalOrderKey64(dt, raw) & 0xFFFFFFFFULL;
+    return true;
+}
+
+__device__ __forceinline__ void TinyFlushRunA4(
+    uint32_t cstar_mask, int8_t coal_idx, const TinyAggColMeta *s_agg_m, const uint16_t *s_agg_off,
+    uint32_t *s_comb_slot, SmemWord64 *s_comb_pool, uint32_t comb_slots,
+    const AggSoaSet &slot_soa, uint32_t prev_slot, uint64_t &r_cstar, uint64_t &r_lo,
+    int64_t &r_hi, double &r_d, uint64_t &r_cnt) {
+    if (r_cstar == 0ULL && r_cnt == 0ULL) return;
+    const uint32_t cs =
+        (comb_slots != 0u) ? TinyCombLookup(s_comb_slot, comb_slots, prev_slot) : 0u;
+    const bool hit = (comb_slots != 0u && cs < comb_slots);
+    for (uint32_t m = cstar_mask; r_cstar != 0ULL && m != 0u; m &= (m - 1u)) {
+        const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
+        if (hit) {
+            AtomicAddU64(&s_comb_pool[static_cast<uint32_t>(s_agg_off[a]) * comb_slots + cs].u,
+                         r_cstar);
+        } else {
+            AtomicAddU64(&slot_soa.ptrs[a].u64_a[prev_slot], r_cstar);
+        }
+    }
+    r_cstar = 0ULL;
+    if (coal_idx >= 0 && r_cnt != 0ULL) {
+        const uint32_t a = static_cast<uint32_t>(coal_idx);
+        if (hit) {
+            TinyAccumSmem<false>(s_agg_m[a].agg_op, s_agg_m[a].is_int_avg, s_comb_pool,
+                                 static_cast<uint32_t>(s_agg_off[a]) * comb_slots, cs, comb_slots,
+                                 r_lo, r_hi, r_d, r_cnt);
+        } else {
+            TinyAccumGlobal<false, false>(s_agg_m[a].agg_op, s_agg_m[a].is_int_avg,
+                                          slot_soa.ptrs[a], prev_slot, r_lo, r_hi, 0ULL, r_d,
+                                          r_cnt);
+        }
+        r_lo = 0ULL;
+        r_hi = 0LL;
+        r_d = 0.0;
+        r_cnt = 0ULL;
+    }
+}
+
+__device__ __forceinline__ void TinyFlushCstarPreAgg(
+    uint32_t cstar_mask, const uint16_t *s_agg_off, uint32_t total_slots, SmemWord64 *s_pool,
+    const AggSoaSet &slot_soa, bool prev_in_smem, uint32_t prev_slot, uint64_t &prev_cstar_run) {
+    if (prev_cstar_run == 0ULL) return;
+    for (uint32_t m = cstar_mask; m != 0u; m &= (m - 1u)) {
+        const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
+        if (prev_in_smem) {
+            AtomicAddU64(&s_pool[static_cast<uint32_t>(s_agg_off[a]) * total_slots + prev_slot].u,
+                         prev_cstar_run);
+        } else {
+            AtomicAddU64(&slot_soa.ptrs[a].u64_a[prev_slot], prev_cstar_run);
+        }
+    }
+    prev_cstar_run = 0ULL;
+}
+
 template <bool kInlineFilter, bool kInlineKey, bool kInlineAgg, bool kHasComp>
 __launch_bounds__(256, 2)
 __global__ void A4TinyAluInline64MultiAggKernel(
@@ -106,14 +178,16 @@ __global__ void A4TinyAluInline64MultiAggKernel(
     __shared__ TinyAggColMeta s_agg_m[kTinyMaxAggs];
     __shared__ uint32_t s_stop;
     using CompCacheT = std::conditional_t<kHasComp, TinyBlockCompCache, TinyEmptyCompCache>;
+    using CompColsT = std::conditional_t<kHasComp, TinyCompColsSmem, TinyEmptyCompCache>;
     __shared__ alignas(16) uint8_t s_comp_cache_raw[sizeof(CompCacheT)];
+    __shared__ alignas(8) uint8_t s_comp_cols_raw[sizeof(CompColsT)];
     CompCacheT &s_comp_cache = *reinterpret_cast<CompCacheT *>(s_comp_cache_raw);
+    CompColsT &s_comp_cols = *reinterpret_cast<CompColsT *>(s_comp_cols_raw);
 
     const uint32_t tid = threadIdx.x, num_aggs = d_plan->num_aggs;
     const uint32_t num_comp = d_plan->num_comp_cols;
     const bool has_k0_expr = (d_plan->has_key_expr != 0u);
     const bool has_k1_expr = (d_plan->has_key1_expr != 0u);
-    const bool has_shared_cols = (d_plan->num_shared_cols != 0u);
     const AggSoaSet &slot_soa = *d_slot_soa;
 
     auto *p_prog = reinterpret_cast<TinyAluProg *>(s_dyn_u4);
@@ -154,7 +228,10 @@ __global__ void A4TinyAluInline64MultiAggKernel(
 
     if (tid == 0u) s_stop = 0u;
     if (tid < num_aggs && tid < kTinyMaxAggs) s_agg_m[tid] = d_plan->aggs[tid];
-    if constexpr (kHasComp) InitTinyBlockCompCache(s_comp_cache);
+    if constexpr (kHasComp) {
+        InitTinyBlockCompCache(s_comp_cache);
+        CopyTinyCompColsToShared(d_plan->comp_cols, num_comp, s_comp_cols);
+    }
     __syncthreads();
 
     uint32_t wps = 0u; bool has_min = false;
@@ -191,7 +268,6 @@ __global__ void A4TinyAluInline64MultiAggKernel(
     const uint8_t k0_tag = d_plan->key0_tag, k0_dt = d_plan->key0_dtype;
     const uint8_t k1_tag = d_plan->key1_tag, k1_dt = d_plan->key1_dtype;
     const uint8_t k0_cidx = d_plan->key0_comp_idx, k1_cidx = d_plan->key1_comp_idx;
-    const uint8_t k0_rc = d_plan->key0_row_cache_idx, k1_rc = d_plan->key1_row_cache_idx;
     const bool is_pair32 = d_plan->is_pair32 != 0u, allow_null_key = d_plan->allow_null_key != 0u;
     const int8_t coal_idx = d_plan->coal_agg_idx; const uint32_t cstar_mask = d_plan->cstar_mask;
     uint64_t row_begin = 0ULL, row_end = 0ULL; ComputeBlockRowChunk(num_rows, row_begin, row_end);
@@ -202,104 +278,108 @@ __global__ void A4TinyAluInline64MultiAggKernel(
     uint64_t prev_key = 0ULL, r_cstar = 0ULL, r_lo = 0ULL, r_cnt = 0ULL;
     int64_t r_hi = 0LL; double r_d = 0.0; uint32_t prev_slot = kEmptyRowId;
 
-    auto flush_run = [&]() {
-        if (r_cstar == 0ULL && r_cnt == 0ULL) return;
-        const uint32_t cs = (comb_slots != 0u) ? TinyCombLookup(s_comb_slot, comb_slots, prev_slot) : 0u;
-        const bool hit = (comb_slots != 0u && cs < comb_slots);
-        for (uint32_t m = cstar_mask; r_cstar != 0ULL && m != 0u; m &= (m - 1u)) {
-            const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
-            if (hit) AtomicAddU64(&s_comb_pool[static_cast<uint32_t>(s_agg_off[a]) * comb_slots + cs].u, r_cstar);
-            else AtomicAddU64(&slot_soa.ptrs[a].u64_a[prev_slot], r_cstar);
-        }
-        r_cstar = 0ULL;
-        if (coal_idx >= 0 && r_cnt != 0ULL) {
-            const uint32_t a = static_cast<uint32_t>(coal_idx);
-            if (hit) TinyAccumSmem<false>(s_agg_m[a].agg_op, s_agg_m[a].is_int_avg, s_comb_pool, static_cast<uint32_t>(s_agg_off[a]) * comb_slots, cs, comb_slots, r_lo, r_hi, r_d, r_cnt);
-            else TinyAccumGlobal<false, false>(s_agg_m[a].agg_op, s_agg_m[a].is_int_avg, slot_soa.ptrs[a], prev_slot, r_lo, r_hi, 0ULL, r_d, r_cnt);
-            r_lo = 0ULL; r_hi = 0LL; r_d = 0.0; r_cnt = 0ULL;
-        }
-    };
-
-    auto enc_pair32_half = [](uint8_t dt, uint64_t raw, uint64_t &out_h) -> bool {
-        if (dt == TENZZA_DTYPE_I64) {
-            const int64_t sv = static_cast<int64_t>(raw);
-            if (sv < static_cast<int64_t>(INT32_MIN) || sv > static_cast<int64_t>(INT32_MAX)) {
-                return false;
+    const bool use_cache = (kHasComp && d_row_ids_or_null == nullptr);
+    const uint16_t df_mask = kHasComp ? d_plan->delta_for_col_mask : 0u;
+    uint64_t cached_fast_end = 0ULL;
+    uint32_t iter = 0u;
+    for (uint64_t block_row = row_begin; block_row < row_end; block_row += kBlockThreads, ++iter) {
+        if constexpr (kHasComp) {
+            if ((iter & 63u) == 0u) {
+                if (tid == 0u) {
+                    const uint32_t f = *reinterpret_cast<const volatile uint32_t *>(d_need_grow) |
+                                       *reinterpret_cast<const volatile uint32_t *>(d_overflow) |
+                                       (d_need_fb ? *reinterpret_cast<const volatile uint32_t *>(d_need_fb) : 0u);
+                    if (f != 0u) s_stop = 1u;
+                }
+                __syncthreads();
+                if (s_stop != 0u) { aborted = true; break; }
             }
-            out_h = static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(sv)) ^ 0x80000000u);
-            return true;
+        } else {
+            if (aborted) break;
+            if ((iter & 31u) == 0u &&
+                ((*reinterpret_cast<const volatile uint32_t *>(d_need_grow) |
+                  *reinterpret_cast<const volatile uint32_t *>(d_overflow) |
+                  (d_need_fb ? *reinterpret_cast<const volatile uint32_t *>(d_need_fb) : 0u)) != 0u)) {
+                aborted = true;
+                break;
+            }
         }
-        if (dt == TENZZA_DTYPE_U64) {
-            if (raw > 0xFFFFFFFFULL) return false;
-            out_h = raw;
-            return true;
+        const uint64_t block_end =
+            (block_row + kBlockThreads < row_end) ? (block_row + kBlockThreads) : row_end;
+        if (d_row_ids_or_null == nullptr && global_filter != nullptr && (block_row & 63ULL) == 0ULL) {
+            const uint64_t w0 = block_row >> 6u;
+            const uint64_t w_end = (block_end + 63ULL) >> 6u;
+            uint64_t any_bits = 0ULL;
+            for (uint64_t w = w0; w < w_end; ++w) any_bits |= global_filter[w];
+            if (any_bits == 0ULL) continue;
         }
-        out_h = tenzza::expr::inlined::EncodeInlineScalarTotalOrderKey64(dt, raw) & 0xFFFFFFFFULL;
-        return true;
-    };
-
-    auto process_row = [&](uint32_t r, const TinyBlockCompCache *cache_ptr) {
-        if (global_filter != nullptr && !RowIsValid(global_filter, r)) return;
-        TinyRowColCache row_cache;
-        TinyRowColCache *rc_ptr = nullptr;
-        if (has_shared_cols) {
-            ResetTinyRowColCache(row_cache);
-            rc_ptr = &row_cache;
+        const TinyBlockCompCache *cache_ptr = nullptr;
+        const tenzza::expr::CompressedFixedColDev *comp_ptr = nullptr;
+        if constexpr (kHasComp) {
+            comp_ptr = s_comp_cols.cols;
+            if (use_cache) {
+                if (block_end > cached_fast_end) {
+                    cached_fast_end = RefreshTinyBlockCompCache(
+                        comp_ptr, num_comp, block_row, block_end - 1ULL, s_comp_cache, df_mask);
+                }
+                cache_ptr = &s_comp_cache;
+            }
         }
+        const uint64_t i = block_row + tid;
+        if (aborted || i >= row_end) continue;
+        const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
+        if (global_filter != nullptr && !RowIsValid(global_filter, r)) continue;
         if constexpr (kInlineFilter) {
-            const auto fres = EvalTinyAluProg<kHasComp, true>(
-                *s_filt, r, kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, &local_fb, rc_ptr);
-            if (local_fb) { aborted = true; return; }
-            if (fres.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; return; }
-            if (fres.valid == 0u || fres.val == 0ULL) return;
+            const auto fres = EvalTinyAluProg<kHasComp>(
+                *s_filt, r, comp_ptr, cache_ptr, &local_fb);
+            if (local_fb) { aborted = true; continue; }
+            if (fres.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; continue; }
+            if (fres.valid == 0u || fres.val == 0ULL) continue;
         }
         uint64_t key = 0ULL; bool key_is_null = false;
         uint64_t kv0 = 0ULL; uint8_t dt0 = k0_dt; bool ok0 = false;
         if constexpr (kInlineKey) {
             if (has_k0_expr) {
-                const auto kres0 = EvalTinyAluProg<kHasComp, true>(
-                    *s_key0, r, kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, &local_fb,
-                    rc_ptr);
-                if (local_fb) { aborted = true; return; }
-                if (kres0.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; return; }
+                const auto kres0 = EvalTinyAluProg<kHasComp>(
+                    *s_key0, r, comp_ptr, cache_ptr, &local_fb);
+                if (local_fb) { aborted = true; continue; }
+                if (kres0.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; continue; }
                 ok0 = (kres0.valid != 0u); kv0 = kres0.val; dt0 = s_key0->output_dtype;
             } else {
-                ok0 = TinyLoadColCached<kHasComp, true>(
-                    k0_ptr.data, k0_ptr.valid, k0_tag, k0_cidx, k0_rc,
-                    kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, rc_ptr, r, kv0, local_fb);
-                if (local_fb) { aborted = true; return; }
+                ok0 = TinyLoadColOrComp<kHasComp>(
+                    k0_ptr.data, k0_ptr.valid, k0_tag, k0_cidx, comp_ptr, cache_ptr, r, kv0,
+                    local_fb);
+                if (local_fb) { aborted = true; continue; }
             }
         } else {
-            ok0 = TinyLoadColCached<kHasComp, true>(
-                k0_ptr.data, k0_ptr.valid, k0_tag, k0_cidx, k0_rc,
-                kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, rc_ptr, r, kv0, local_fb);
-            if (local_fb) { aborted = true; return; }
+            ok0 = TinyLoadColOrComp<kHasComp>(
+                k0_ptr.data, k0_ptr.valid, k0_tag, k0_cidx, comp_ptr, cache_ptr, r, kv0, local_fb);
+            if (local_fb) { aborted = true; continue; }
         }
         if (is_pair32) {
-            if (!ok0) { local_fb = true; aborted = true; return; }
+            if (!ok0) { local_fb = true; aborted = true; continue; }
             uint64_t ek0 = 0ULL, ek1 = 0ULL, kv1 = 0ULL; uint8_t dt1 = k1_dt; bool ok1 = false;
-            if (!enc_pair32_half(dt0, kv0, ek0)) { local_fb = true; aborted = true; return; }
+            if (!TinyEncPair32Half(dt0, kv0, ek0)) { local_fb = true; aborted = true; continue; }
             if constexpr (kInlineKey) {
                 if (has_k1_expr) {
-                    const auto kres1 = EvalTinyAluProg<kHasComp, true>(
-                        *s_key1, r, kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, &local_fb,
-                        rc_ptr);
-                    if (local_fb) { aborted = true; return; }
-                    if (kres1.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; return; }
+                    const auto kres1 = EvalTinyAluProg<kHasComp>(
+                        *s_key1, r, comp_ptr, cache_ptr, &local_fb);
+                    if (local_fb) { aborted = true; continue; }
+                    if (kres1.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; continue; }
                     ok1 = (kres1.valid != 0u); kv1 = kres1.val; dt1 = s_key1->output_dtype;
                 } else {
-                    ok1 = TinyLoadColCached<kHasComp, true>(
-                        k1_ptr.data, k1_ptr.valid, k1_tag, k1_cidx, k1_rc,
-                        kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, rc_ptr, r, kv1, local_fb);
-                    if (local_fb) { aborted = true; return; }
+                    ok1 = TinyLoadColOrComp<kHasComp>(
+                        k1_ptr.data, k1_ptr.valid, k1_tag, k1_cidx, comp_ptr, cache_ptr, r, kv1,
+                        local_fb);
+                    if (local_fb) { aborted = true; continue; }
                 }
             } else {
-                ok1 = TinyLoadColCached<kHasComp, true>(
-                    k1_ptr.data, k1_ptr.valid, k1_tag, k1_cidx, k1_rc,
-                    kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, rc_ptr, r, kv1, local_fb);
-                if (local_fb) { aborted = true; return; }
+                ok1 = TinyLoadColOrComp<kHasComp>(
+                    k1_ptr.data, k1_ptr.valid, k1_tag, k1_cidx, comp_ptr, cache_ptr, r, kv1,
+                    local_fb);
+                if (local_fb) { aborted = true; continue; }
             }
-            if (!ok1 || !enc_pair32_half(dt1, kv1, ek1)) { local_fb = true; aborted = true; return; }
+            if (!ok1 || !TinyEncPair32Half(dt1, kv1, ek1)) { local_fb = true; aborted = true; continue; }
             key = (ek0 << 32u) | ek1;
         } else if (!ok0) {
             key_is_null = allow_null_key;
@@ -310,7 +390,10 @@ __global__ void A4TinyAluInline64MultiAggKernel(
         if (has_prev && key_is_null == prev_is_null && (key_is_null || key == prev_key)) {
             matched = prev_slot;
         } else {
-            if (has_prev) flush_run();
+            if (has_prev) {
+                TinyFlushRunA4(cstar_mask, coal_idx, s_agg_m, s_agg_off, s_comb_slot, s_comb_pool,
+                               comb_slots, slot_soa, prev_slot, r_cstar, r_lo, r_hi, r_d, r_cnt);
+            }
             if (key_is_null || key == kEmptyInlineKey) {
                 const uint32_t xsl = key_is_null ? null_slot : sentinel_slot;
                 if (*reinterpret_cast<const volatile uint32_t *>(&d_inline_rep[xsl]) == kEmptyRowId) {
@@ -329,7 +412,7 @@ __global__ void A4TinyAluInline64MultiAggKernel(
                     }
                     sl = (sl + 1ULL) & cap_mask;
                 }
-                if (matched == kEmptyRowId) { atomicOr(d_need_grow, 1u); aborted = true; return; }
+                if (matched == kEmptyRowId) { atomicOr(d_need_grow, 1u); aborted = true; continue; }
             }
             has_prev = true; prev_is_null = key_is_null; prev_key = key; prev_slot = matched;
         }
@@ -353,23 +436,21 @@ __global__ void A4TinyAluInline64MultiAggKernel(
             if constexpr (kInlineAgg) {
                 if (am.is_inline_expr != 0u) {
                     const TinyAluProg &ap = s_agg[s_agg_prog_idx[a]];
-                    const auto ares = EvalTinyAluProg<kHasComp, true>(
-                        ap, r, kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, &local_fb,
-                        rc_ptr);
+                    const auto ares = EvalTinyAluProg<kHasComp>(
+                        ap, r, comp_ptr, cache_ptr, &local_fb);
                     if (local_fb) { aborted = true; break; }
                     if (ares.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; break; }
                     valid = (ares.valid != 0u); raw = ares.val; vdt = ap.output_dtype;
                 } else {
-                    valid = TinyLoadColCached<kHasComp, true>(
-                        am.data, am.valid, am.col_tag, am.comp_idx, am.row_cache_idx,
-                        kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, rc_ptr, r, raw,
+                    valid = TinyLoadColOrComp<kHasComp>(
+                        am.data, am.valid, am.col_tag, am.comp_idx, comp_ptr, cache_ptr, r, raw,
                         local_fb);
                     if (local_fb) { aborted = true; break; }
                 }
             } else {
-                valid = TinyLoadColCached<kHasComp, true>(
-                    am.data, am.valid, am.col_tag, am.comp_idx, am.row_cache_idx,
-                    kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, rc_ptr, r, raw, local_fb);
+                valid = TinyLoadColOrComp<kHasComp>(
+                    am.data, am.valid, am.col_tag, am.comp_idx, comp_ptr, cache_ptr, r, raw,
+                    local_fb);
                 if (local_fb) { aborted = true; break; }
             }
             if (!valid) continue;
@@ -404,65 +485,13 @@ __global__ void A4TinyAluInline64MultiAggKernel(
                 }
             }
         }
-    };
-
-    if constexpr (kHasComp) {
-        const bool use_cache = (d_row_ids_or_null == nullptr);
-        const uint16_t df_mask = d_plan->delta_for_col_mask;
-        uint64_t cached_fast_end = 0ULL;
-        uint32_t iter = 0u;
-        for (uint64_t block_row = row_begin; block_row < row_end; block_row += kBlockThreads, ++iter) {
-            if ((iter & 63u) == 0u) {
-                if (tid == 0u) {
-                    const uint32_t f = *reinterpret_cast<const volatile uint32_t *>(d_need_grow) |
-                                       *reinterpret_cast<const volatile uint32_t *>(d_overflow) |
-                                       (d_need_fb ? *reinterpret_cast<const volatile uint32_t *>(d_need_fb) : 0u);
-                    if (f != 0u) s_stop = 1u;
-                }
-                __syncthreads();
-                if (s_stop != 0u) { aborted = true; break; }
-            }
-            const uint64_t block_end =
-                (block_row + kBlockThreads < row_end) ? (block_row + kBlockThreads) : row_end;
-            if (use_cache && global_filter != nullptr && (block_row & 63ULL) == 0ULL) {
-                const uint64_t w0 = block_row >> 6u;
-                const uint64_t w_end = (block_end + 63ULL) >> 6u;
-                uint64_t any_bits = 0ULL;
-                for (uint64_t w = w0; w < w_end; ++w) any_bits |= global_filter[w];
-                if (any_bits == 0ULL) continue;
-            }
-            const TinyBlockCompCache *cache_ptr = nullptr;
-            if (use_cache) {
-                if (block_end > cached_fast_end) {
-                    cached_fast_end = RefreshTinyBlockCompCache(
-                        d_plan->comp_cols, num_comp, block_row, block_end - 1ULL, s_comp_cache,
-                        df_mask);
-                }
-                cache_ptr = &s_comp_cache;
-            }
-            const uint64_t i = block_row + tid;
-            if (!aborted && i < row_end) {
-                const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
-                process_row(r, cache_ptr);
-            }
-        }
-    } else {
-        uint32_t iter = 0u;
-        for (uint64_t i = row_begin + tid; i < row_end && !aborted; i += kBlockThreads, ++iter) {
-            if ((iter & 15u) == 0u &&
-                ((*reinterpret_cast<const volatile uint32_t *>(d_need_grow) |
-                  *reinterpret_cast<const volatile uint32_t *>(d_overflow) |
-                  (d_need_fb ? *reinterpret_cast<const volatile uint32_t *>(d_need_fb) : 0u)) != 0u)) {
-                aborted = true;
-                break;
-            }
-            const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
-            process_row(r, nullptr);
-        }
     }
 
     if (local_fb && d_need_fb != nullptr) atomicOr(d_need_fb, 1u);
-    if (!aborted && has_prev) flush_run();
+    if (!aborted && has_prev) {
+        TinyFlushRunA4(cstar_mask, coal_idx, s_agg_m, s_agg_off, s_comb_slot, s_comb_pool,
+                       comb_slots, slot_soa, prev_slot, r_cstar, r_lo, r_hi, r_d, r_cnt);
+    }
     if (comb_slots == 0u) return;
     __syncthreads();
     if (*reinterpret_cast<const volatile uint32_t *>(d_need_grow) != 0u ||
@@ -622,6 +651,7 @@ __global__ void TinySampleInline64NdvKernel(
     __shared__ uint32_t s_sat;
     __shared__ uint32_t s_has_null;
     __shared__ uint32_t s_has_sent;
+    __shared__ uint32_t s_fb;
     __shared__ TinyAluProg s_filt;
     __shared__ TinyAluProg s_key0;
     __shared__ TinyAluProg s_key1;
@@ -642,24 +672,9 @@ __global__ void TinySampleInline64NdvKernel(
         s_sat = 0u;
         s_has_null = 0u;
         s_has_sent = 0u;
+        s_fb = 0u;
     }
     __syncthreads();
-
-    auto enc_pair32_half = [](uint8_t dt, uint64_t raw, uint64_t &out_h) -> bool {
-        if (dt == TENZZA_DTYPE_I64) {
-            const int64_t sv = static_cast<int64_t>(raw);
-            if (sv < static_cast<int64_t>(INT32_MIN) || sv > static_cast<int64_t>(INT32_MAX)) return false;
-            out_h = static_cast<uint64_t>(static_cast<uint32_t>(static_cast<int32_t>(sv)) ^ 0x80000000u);
-            return true;
-        }
-        if (dt == TENZZA_DTYPE_U64) {
-            if (raw > 0xFFFFFFFFULL) return false;
-            out_h = raw;
-            return true;
-        }
-        out_h = tenzza::expr::inlined::EncodeInlineScalarTotalOrderKey64(dt, raw) & 0xFFFFFFFFULL;
-        return true;
-    };
 
     constexpr uint32_t kSamples = 4096u;
     const uint64_t stride = (num_rows > kSamples) ? (num_rows / kSamples) : 1ULL;
@@ -672,15 +687,17 @@ __global__ void TinySampleInline64NdvKernel(
         const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[idx] : static_cast<uint32_t>(idx);
         if (global_filter != nullptr && !RowIsValid(global_filter, r)) continue;
         if (hf) {
-            const auto fr = hc ? EvalTinyAluProg<true, false>(s_filt, r, cc, nullptr, &fb)
-                               : EvalTinyAluProg<false, false>(s_filt, r, nullptr, nullptr, &fb);
-            if (fb || fr.overflow != 0u || fr.valid == 0u || fr.val == 0ULL) continue;
+            const auto fr = hc ? EvalTinyAluProg<true>(s_filt, r, cc, nullptr, &fb)
+                               : EvalTinyAluProg<false>(s_filt, r, nullptr, nullptr, &fb);
+            if (fb) { atomicOr(&s_fb, 1u); break; }
+            if (fr.overflow != 0u || fr.valid == 0u || fr.val == 0ULL) continue;
         }
         uint64_t kv0 = 0ULL; uint8_t dt0 = d_plan->key0_dtype; bool ok0 = false;
         if (hk0) {
-            const auto kr0 = hc ? EvalTinyAluProg<true, false>(s_key0, r, cc, nullptr, &fb)
-                                : EvalTinyAluProg<false, false>(s_key0, r, nullptr, nullptr, &fb);
-            if (fb || kr0.overflow != 0u) continue;
+            const auto kr0 = hc ? EvalTinyAluProg<true>(s_key0, r, cc, nullptr, &fb)
+                                : EvalTinyAluProg<false>(s_key0, r, nullptr, nullptr, &fb);
+            if (fb) { atomicOr(&s_fb, 1u); break; }
+            if (kr0.overflow != 0u) continue;
             ok0 = (kr0.valid != 0u); kv0 = kr0.val; dt0 = s_key0.output_dtype;
         } else {
             ok0 = hc ? TinyLoadColOrComp<true>(d_plan->key0_ptr.data, d_plan->key0_ptr.valid,
@@ -689,18 +706,19 @@ __global__ void TinySampleInline64NdvKernel(
                      : TinyLoadColOrComp<false>(d_plan->key0_ptr.data, d_plan->key0_ptr.valid,
                                                 d_plan->key0_tag, d_plan->key0_comp_idx, nullptr,
                                                 nullptr, r, kv0, fb);
-            if (fb) continue;
+            if (fb) { atomicOr(&s_fb, 1u); break; }
         }
         uint64_t key = 0ULL;
         bool is_null = false;
         if (is_pair32) {
-            if (!ok0) continue;
+            if (!ok0) { atomicOr(&s_fb, 1u); break; }
             uint64_t ek0 = 0ULL, ek1 = 0ULL, kv1 = 0ULL; uint8_t dt1 = d_plan->key1_dtype; bool ok1 = false;
-            if (!enc_pair32_half(dt0, kv0, ek0)) continue;
+            if (!TinyEncPair32Half(dt0, kv0, ek0)) { atomicOr(&s_fb, 1u); break; }
             if (hk1) {
-                const auto kr1 = hc ? EvalTinyAluProg<true, false>(s_key1, r, cc, nullptr, &fb)
-                                    : EvalTinyAluProg<false, false>(s_key1, r, nullptr, nullptr, &fb);
-                if (fb || kr1.overflow != 0u) continue;
+                const auto kr1 = hc ? EvalTinyAluProg<true>(s_key1, r, cc, nullptr, &fb)
+                                    : EvalTinyAluProg<false>(s_key1, r, nullptr, nullptr, &fb);
+                if (fb) { atomicOr(&s_fb, 1u); break; }
+                if (kr1.overflow != 0u) continue;
                 ok1 = (kr1.valid != 0u); kv1 = kr1.val; dt1 = s_key1.output_dtype;
             } else {
                 ok1 = hc ? TinyLoadColOrComp<true>(d_plan->key1_ptr.data, d_plan->key1_ptr.valid,
@@ -709,9 +727,9 @@ __global__ void TinySampleInline64NdvKernel(
                          : TinyLoadColOrComp<false>(d_plan->key1_ptr.data, d_plan->key1_ptr.valid,
                                                     d_plan->key1_tag, d_plan->key1_comp_idx,
                                                     nullptr, nullptr, r, kv1, fb);
-                if (fb) continue;
+                if (fb) { atomicOr(&s_fb, 1u); break; }
             }
-            if (!ok1 || !enc_pair32_half(dt1, kv1, ek1)) continue;
+            if (!ok1 || !TinyEncPair32Half(dt1, kv1, ek1)) { atomicOr(&s_fb, 1u); break; }
             key = (ek0 << 32u) | ek1;
         } else if (!ok0) {
             is_null = true;
@@ -747,6 +765,7 @@ __global__ void TinySampleInline64NdvKernel(
         d_out_stats[0] = s_unique + s_has_null + s_has_sent;
         d_out_stats[1] = s_passed;
         d_out_stats[2] = s_sat;
+        d_out_stats[3] = s_fb;
     }
 }
 
@@ -776,7 +795,7 @@ void LaunchA4TinyAluInline64Impl(
         (h_plan.has_key1_expr != 0u ? 1u : 0u) + num_inline_aggs;
     const uint32_t prog_bytes = num_progs * static_cast<uint32_t>(sizeof(TinyAluProg));
     const uint32_t static_bytes =
-        (hc ? static_cast<uint32_t>(sizeof(TinyBlockCompCache)) : 16u) +
+        (hc ? static_cast<uint32_t>(sizeof(TinyBlockCompCache) + sizeof(TinyCompColsSmem)) : 32u) +
         kTinyCombMaxSlots * static_cast<uint32_t>(sizeof(uint32_t)) + 512u;
     const uint32_t avail_pool_bytes =
         (kPreAggMaxTotalBytesTiny > static_bytes + prog_bytes)
@@ -874,7 +893,10 @@ inline PreAggLayout PlanPreAggLayoutTiny(const TinyAluA4Plan &hp, uint64_t num_r
         (hp.has_key1_expr != 0u ? 1u : 0u) + num_inline_aggs_out;
     const uint32_t prog_bytes = num_progs * static_cast<uint32_t>(sizeof(TinyAluProg));
     const uint32_t static_bytes =
-        (hp.has_compressed != 0u ? static_cast<uint32_t>(sizeof(TinyBlockCompCache)) : 16u) + 512u;
+        (hp.has_compressed != 0u
+             ? static_cast<uint32_t>(sizeof(TinyBlockCompCache) + sizeof(TinyCompColsSmem))
+             : 32u) +
+        512u;
     if (static_bytes >= kPreAggMaxTotalBytesTiny) return PreAggLayout{};
     const uint32_t max_dyn = kPreAggMaxTotalBytesTiny - static_bytes;
     const uint32_t extra_slots = (hp.allow_null_key != 0u) ? 2u : 1u;
@@ -902,15 +924,17 @@ __global__ void TinyA4SmemPreAggKernel(
     __shared__ uint8_t s_agg_prog_idx[kPreAggMaxAggs];
     __shared__ uint32_t s_stop;
     using CompCacheT = std::conditional_t<kHasComp, TinyBlockCompCache, TinyEmptyCompCache>;
+    using CompColsT = std::conditional_t<kHasComp, TinyCompColsSmem, TinyEmptyCompCache>;
     __shared__ alignas(16) uint8_t s_comp_cache_raw[sizeof(CompCacheT)];
+    __shared__ alignas(8) uint8_t s_comp_cols_raw[sizeof(CompColsT)];
     CompCacheT &s_comp_cache = *reinterpret_cast<CompCacheT *>(s_comp_cache_raw);
+    CompColsT &s_comp_cols = *reinterpret_cast<CompColsT *>(s_comp_cols_raw);
 
     const uint32_t tid = threadIdx.x;
     const uint32_t num_aggs = d_plan->num_aggs;
     const uint32_t num_comp = d_plan->num_comp_cols;
     const bool has_k0_expr = (d_plan->has_key_expr != 0u);
     const bool has_k1_expr = (d_plan->has_key1_expr != 0u);
-    const bool has_shared_cols = (d_plan->num_shared_cols != 0u);
     const AggSoaSet &slot_soa = *d_slot_soa;
 
     // Partition dynamic SMEM: [TinyAluProg prefix (16B aligned)] [s_keys] [s_pool] [s_rep]
@@ -957,7 +981,10 @@ __global__ void TinyA4SmemPreAggKernel(
 
     if (tid == 0u) s_stop = 0u;
     if (tid < num_aggs && tid < kPreAggMaxAggs) s_agg_m[tid] = d_plan->aggs[tid];
-    if constexpr (kHasComp) InitTinyBlockCompCache(s_comp_cache);
+    if constexpr (kHasComp) {
+        InitTinyBlockCompCache(s_comp_cache);
+        CopyTinyCompColsToShared(d_plan->comp_cols, num_comp, s_comp_cols);
+    }
     for (uint32_t i = tid; i < num_reps * smem_cap; i += kBlockThreads) s_keys[i] = kEmptyInlineKey;
     for (uint32_t i = tid; i < total_slots * wps; i += kBlockThreads) s_pool[i].u = 0ULL;
     for (uint32_t i = tid; i < total_slots; i += kBlockThreads) s_rep[i] = kEmptyRowId;
@@ -1035,7 +1062,6 @@ __global__ void TinyA4SmemPreAggKernel(
     const uint8_t k0_tag = d_plan->key0_tag, k0_dt = d_plan->key0_dtype;
     const uint8_t k1_tag = d_plan->key1_tag, k1_dt = d_plan->key1_dtype;
     const uint8_t k0_cidx = d_plan->key0_comp_idx, k1_cidx = d_plan->key1_comp_idx;
-    const uint8_t k0_rc = d_plan->key0_row_cache_idx, k1_rc = d_plan->key1_row_cache_idx;
     const bool is_pair32 = (d_plan->is_pair32 != 0u);
     const bool allow_null_key = (d_plan->allow_null_key != 0u);
 
@@ -1047,53 +1073,51 @@ __global__ void TinyA4SmemPreAggKernel(
     uint64_t prev_key = 0ULL, prev_cstar_run = 0ULL;
     uint32_t prev_slot = kEmptyRowId;
 
-    auto flush_cstar = [&]() {
-        if (prev_cstar_run == 0ULL) return;
-        for (uint32_t m = cstar_mask; m != 0u; m &= (m - 1u)) {
-            const uint32_t a = static_cast<uint32_t>(__ffs(static_cast<int>(m)) - 1);
-            if (prev_in_smem) {
-                AtomicAddU64(&s_pool[static_cast<uint32_t>(s_agg_off[a]) * total_slots + prev_slot].u,
-                             prev_cstar_run);
-            } else {
-                AtomicAddU64(&slot_soa.ptrs[a].u64_a[prev_slot], prev_cstar_run);
+    const bool use_cache = (kHasComp && d_row_ids_or_null == nullptr);
+    const uint16_t df_mask = kHasComp ? d_plan->delta_for_col_mask : 0u;
+    uint64_t cached_fast_end = 0ULL;
+    uint32_t iter = 0u;
+    for (uint64_t block_row = row_begin; block_row < row_end; block_row += kBlockThreads, ++iter) {
+        if ((iter & 63u) == 0u) {
+            if (tid == 0u) {
+                s_stop = *reinterpret_cast<const volatile uint32_t *>(d_need_grow) |
+                         *reinterpret_cast<const volatile uint32_t *>(d_overflow) |
+                         (d_need_fb ? *reinterpret_cast<const volatile uint32_t *>(d_need_fb) : 0u);
+            }
+            __syncthreads();
+            if (s_stop != 0u) { aborted = true; break; }
+        }
+        const uint64_t block_end =
+            (block_row + kBlockThreads < row_end) ? (block_row + kBlockThreads) : row_end;
+        if (d_row_ids_or_null == nullptr && global_filter != nullptr && (block_row & 63ULL) == 0ULL) {
+            const uint64_t w0 = block_row >> 6u;
+            const uint64_t w_end = (block_end + 63ULL) >> 6u;
+            uint64_t any_bits = 0ULL;
+            for (uint64_t w = w0; w < w_end; ++w) any_bits |= global_filter[w];
+            if (any_bits == 0ULL) continue;
+        }
+        const TinyBlockCompCache *cache_ptr = nullptr;
+        const tenzza::expr::CompressedFixedColDev *comp_ptr = nullptr;
+        if constexpr (kHasComp) {
+            comp_ptr = s_comp_cols.cols;
+            if (use_cache) {
+                if (block_end > cached_fast_end) {
+                    cached_fast_end = RefreshTinyBlockCompCache(
+                        comp_ptr, num_comp, block_row, block_end - 1ULL, s_comp_cache, df_mask);
+                }
+                cache_ptr = &s_comp_cache;
             }
         }
-        prev_cstar_run = 0ULL;
-    };
-
-    auto enc_pair32_half = [](uint8_t dt, uint64_t raw, uint64_t &out_h) -> bool {
-        if (dt == TENZZA_DTYPE_I64) {
-            const int64_t sv = static_cast<int64_t>(raw);
-            if (sv < static_cast<int64_t>(INT32_MIN) || sv > static_cast<int64_t>(INT32_MAX)) {
-                return false;
-            }
-            out_h = static_cast<uint64_t>(
-                static_cast<uint32_t>(static_cast<int32_t>(sv)) ^ 0x80000000u);
-            return true;
-        }
-        if (dt == TENZZA_DTYPE_U64) {
-            if (raw > 0xFFFFFFFFULL) return false;
-            out_h = raw;
-            return true;
-        }
-        out_h = tenzza::expr::inlined::EncodeInlineScalarTotalOrderKey64(dt, raw) & 0xFFFFFFFFULL;
-        return true;
-    };
-
-    auto process_row = [&](uint32_t r, const TinyBlockCompCache *cache_ptr) {
-        if (global_filter != nullptr && !RowIsValid(global_filter, r)) return;
-        TinyRowColCache row_cache;
-        TinyRowColCache *rc_ptr = nullptr;
-        if (has_shared_cols) {
-            ResetTinyRowColCache(row_cache);
-            rc_ptr = &row_cache;
-        }
+        const uint64_t i = block_row + tid;
+        if (aborted || i >= row_end) continue;
+        const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
+        if (global_filter != nullptr && !RowIsValid(global_filter, r)) continue;
         if constexpr (kInlineFilter) {
-            const auto fres = EvalTinyAluProg<kHasComp, true>(
-                *s_filt, r, kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, &local_fb, rc_ptr);
-            if (local_fb) { aborted = true; return; }
-            if (fres.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; return; }
-            if (fres.valid == 0u || fres.val == 0ULL) return;
+            const auto fres = EvalTinyAluProg<kHasComp>(
+                *s_filt, r, comp_ptr, cache_ptr, &local_fb);
+            if (local_fb) { aborted = true; continue; }
+            if (fres.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; continue; }
+            if (fres.valid == 0u || fres.val == 0ULL) continue;
         }
 
         uint64_t key = 0ULL;
@@ -1103,57 +1127,53 @@ __global__ void TinyA4SmemPreAggKernel(
         bool ok0 = false;
         if constexpr (kInlineKey) {
             if (has_k0_expr) {
-                const auto kres0 = EvalTinyAluProg<kHasComp, true>(
-                    *s_key0, r, kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, &local_fb,
-                    rc_ptr);
-                if (local_fb) { aborted = true; return; }
-                if (kres0.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; return; }
+                const auto kres0 = EvalTinyAluProg<kHasComp>(
+                    *s_key0, r, comp_ptr, cache_ptr, &local_fb);
+                if (local_fb) { aborted = true; continue; }
+                if (kres0.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; continue; }
                 ok0 = (kres0.valid != 0u);
                 kv0 = kres0.val;
                 dt0 = s_key0->output_dtype;
             } else {
-                ok0 = TinyLoadColCached<kHasComp, true>(
-                    k0_ptr.data, k0_ptr.valid, k0_tag, k0_cidx, k0_rc,
-                    kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, rc_ptr, r, kv0, local_fb);
-                if (local_fb) { aborted = true; return; }
+                ok0 = TinyLoadColOrComp<kHasComp>(
+                    k0_ptr.data, k0_ptr.valid, k0_tag, k0_cidx, comp_ptr, cache_ptr, r, kv0,
+                    local_fb);
+                if (local_fb) { aborted = true; continue; }
             }
         } else {
-            ok0 = TinyLoadColCached<kHasComp, true>(
-                k0_ptr.data, k0_ptr.valid, k0_tag, k0_cidx, k0_rc,
-                kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, rc_ptr, r, kv0, local_fb);
-            if (local_fb) { aborted = true; return; }
+            ok0 = TinyLoadColOrComp<kHasComp>(
+                k0_ptr.data, k0_ptr.valid, k0_tag, k0_cidx, comp_ptr, cache_ptr, r, kv0, local_fb);
+            if (local_fb) { aborted = true; continue; }
         }
 
         if (is_pair32) {
-            if (!ok0) { local_fb = true; aborted = true; return; }
+            if (!ok0) { local_fb = true; aborted = true; continue; }
             uint64_t ek0 = 0ULL, ek1 = 0ULL, kv1 = 0ULL;
             uint8_t dt1 = k1_dt;
             bool ok1 = false;
-            if (!enc_pair32_half(dt0, kv0, ek0)) { local_fb = true; aborted = true; return; }
+            if (!TinyEncPair32Half(dt0, kv0, ek0)) { local_fb = true; aborted = true; continue; }
             if constexpr (kInlineKey) {
                 if (has_k1_expr) {
-                    const auto kres1 = EvalTinyAluProg<kHasComp, true>(
-                        *s_key1, r, kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, &local_fb,
-                        rc_ptr);
-                    if (local_fb) { aborted = true; return; }
-                    if (kres1.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; return; }
+                    const auto kres1 = EvalTinyAluProg<kHasComp>(
+                        *s_key1, r, comp_ptr, cache_ptr, &local_fb);
+                    if (local_fb) { aborted = true; continue; }
+                    if (kres1.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; continue; }
                     ok1 = (kres1.valid != 0u);
                     kv1 = kres1.val;
                     dt1 = s_key1->output_dtype;
                 } else {
-                    ok1 = TinyLoadColCached<kHasComp, true>(
-                        k1_ptr.data, k1_ptr.valid, k1_tag, k1_cidx, k1_rc,
-                        kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, rc_ptr, r, kv1,
+                    ok1 = TinyLoadColOrComp<kHasComp>(
+                        k1_ptr.data, k1_ptr.valid, k1_tag, k1_cidx, comp_ptr, cache_ptr, r, kv1,
                         local_fb);
-                    if (local_fb) { aborted = true; return; }
+                    if (local_fb) { aborted = true; continue; }
                 }
             } else {
-                ok1 = TinyLoadColCached<kHasComp, true>(
-                    k1_ptr.data, k1_ptr.valid, k1_tag, k1_cidx, k1_rc,
-                    kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, rc_ptr, r, kv1, local_fb);
-                if (local_fb) { aborted = true; return; }
+                ok1 = TinyLoadColOrComp<kHasComp>(
+                    k1_ptr.data, k1_ptr.valid, k1_tag, k1_cidx, comp_ptr, cache_ptr, r, kv1,
+                    local_fb);
+                if (local_fb) { aborted = true; continue; }
             }
-            if (!ok1 || !enc_pair32_half(dt1, kv1, ek1)) { local_fb = true; aborted = true; return; }
+            if (!ok1 || !TinyEncPair32Half(dt1, kv1, ek1)) { local_fb = true; aborted = true; continue; }
             key = (ek0 << 32u) | ek1;
         } else if (!ok0) {
             key_is_null = allow_null_key;
@@ -1167,7 +1187,10 @@ __global__ void TinyA4SmemPreAggKernel(
             in_smem = prev_in_smem;
             slot = prev_slot;
         } else {
-            if (has_prev) flush_cstar();
+            if (has_prev) {
+                TinyFlushCstarPreAgg(cstar_mask, s_agg_off, total_slots, s_pool, slot_soa,
+                                     prev_in_smem, prev_slot, prev_cstar_run);
+            }
             const uint32_t ls =
                 PreAggLookupInsertInline64Smem(my_keys, my_rep_arr, smem_cap, key, key_is_null, r);
             if (ls != kEmptyRowId) {
@@ -1176,7 +1199,7 @@ __global__ void TinyA4SmemPreAggKernel(
             } else {
                 slot = PreAggProbeGlobalInline64(d_inline_keys, d_inline_rep, ht_cap, max_probe,
                                                  key, key_is_null, r, d_need_grow);
-                if (slot == kEmptyRowId) { aborted = true; return; }
+                if (slot == kEmptyRowId) { aborted = true; continue; }
                 in_smem = false;
             }
             has_prev = true;
@@ -1207,25 +1230,23 @@ __global__ void TinyA4SmemPreAggKernel(
             if constexpr (kInlineAgg) {
                 if (am.is_inline_expr != 0u) {
                     const TinyAluProg &ap = s_aggs[s_agg_prog_idx[a]];
-                    const auto ares = EvalTinyAluProg<kHasComp, true>(
-                        ap, r, kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, &local_fb,
-                        rc_ptr);
+                    const auto ares = EvalTinyAluProg<kHasComp>(
+                        ap, r, comp_ptr, cache_ptr, &local_fb);
                     if (local_fb) { aborted = true; break; }
                     if (ares.overflow != 0u) { atomicOr(d_overflow, 1u); aborted = true; break; }
                     valid = (ares.valid != 0u);
                     raw = ares.val;
                     vdt = ap.output_dtype;
                 } else {
-                    valid = TinyLoadColCached<kHasComp, true>(
-                        am.data, am.valid, am.col_tag, am.comp_idx, am.row_cache_idx,
-                        kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, rc_ptr, r, raw,
+                    valid = TinyLoadColOrComp<kHasComp>(
+                        am.data, am.valid, am.col_tag, am.comp_idx, comp_ptr, cache_ptr, r, raw,
                         local_fb);
                     if (local_fb) { aborted = true; break; }
                 }
             } else {
-                valid = TinyLoadColCached<kHasComp, true>(
-                    am.data, am.valid, am.col_tag, am.comp_idx, am.row_cache_idx,
-                    kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, rc_ptr, r, raw, local_fb);
+                valid = TinyLoadColOrComp<kHasComp>(
+                    am.data, am.valid, am.col_tag, am.comp_idx, comp_ptr, cache_ptr, r, raw,
+                    local_fb);
                 if (local_fb) { aborted = true; break; }
             }
             if (!valid) continue;
@@ -1252,50 +1273,12 @@ __global__ void TinyA4SmemPreAggKernel(
                                         hi, dv);
             }
         }
-    };
-
-    const bool use_cache = (kHasComp && d_row_ids_or_null == nullptr);
-    const uint16_t df_mask = d_plan->delta_for_col_mask;
-    uint64_t cached_fast_end = 0ULL;
-    uint32_t iter = 0u;
-    for (uint64_t block_row = row_begin; block_row < row_end; block_row += kBlockThreads, ++iter) {
-        if ((iter & 15u) == 0u) {
-            if (tid == 0u) {
-                s_stop = *reinterpret_cast<const volatile uint32_t *>(d_need_grow) |
-                         *reinterpret_cast<const volatile uint32_t *>(d_overflow) |
-                         (d_need_fb ? *reinterpret_cast<const volatile uint32_t *>(d_need_fb) : 0u);
-            }
-            __syncthreads();
-            if (s_stop != 0u) { aborted = true; break; }
-        }
-        const uint64_t block_end =
-            (block_row + kBlockThreads < row_end) ? (block_row + kBlockThreads) : row_end;
-        if (use_cache && global_filter != nullptr && (block_row & 63ULL) == 0ULL) {
-            const uint64_t w0 = block_row >> 6u;
-            const uint64_t w_end = (block_end + 63ULL) >> 6u;
-            uint64_t any_bits = 0ULL;
-            for (uint64_t w = w0; w < w_end; ++w) any_bits |= global_filter[w];
-            if (any_bits == 0ULL) continue;
-        }
-        const TinyBlockCompCache *cache_ptr = nullptr;
-        if constexpr (kHasComp) {
-            if (use_cache) {
-                if (block_end > cached_fast_end) {
-                    cached_fast_end = RefreshTinyBlockCompCache(
-                        d_plan->comp_cols, num_comp, block_row, block_end - 1ULL, s_comp_cache,
-                        df_mask);
-                }
-                cache_ptr = &s_comp_cache;
-            }
-        }
-        const uint64_t i = block_row + tid;
-        if (!aborted && i < row_end) {
-            const uint32_t r = d_row_ids_or_null ? d_row_ids_or_null[i] : static_cast<uint32_t>(i);
-            process_row(r, cache_ptr);
-        }
     }
     if (local_fb && d_need_fb != nullptr) atomicOr(d_need_fb, 1u);
-    if (!aborted && has_prev) flush_cstar();
+    if (!aborted && has_prev) {
+        TinyFlushCstarPreAgg(cstar_mask, s_agg_off, total_slots, s_pool, slot_soa, prev_in_smem,
+                             prev_slot, prev_cstar_run);
+    }
     __syncthreads();
     if ((*reinterpret_cast<const volatile uint32_t *>(d_need_grow) |
          *reinterpret_cast<const volatile uint32_t *>(d_overflow) |
@@ -1438,12 +1421,13 @@ int32_t RunA4TinyAluInline64Direct(const GaggResolvedContext &ctx, const TenzzaA
     if (n >= 262144ULL && (plan->ndv_hint == 0ULL || plan->ndv_hint > 64ULL)) {
         TinySampleInline64NdvKernel<<<1u, kBlockThreads, 0, stream>>>(
             d_tiny_dev, ctx.aggs.global_filter, ctx.d_active_rows, n, flags);
-        uint32_t h_s[3] = {0u, 0u, 0u};
+        uint32_t h_s[4] = {0u, 0u, 0u, 0u};
         if (!HipFail(hipGetLastError()) &&
             !HipFail(hipMemcpyAsync(sc.h_meta(), flags, sizeof(h_s), hipMemcpyDeviceToHost,
                                     stream)) &&
             !HipFail(hipStreamSynchronize(stream))) {
             std::memcpy(h_s, sc.h_meta(), sizeof(h_s));
+            if (h_s[3] != 0u) return TENZZA_AGG_ERR_UNSUPPORTED;
             const uint32_t uniq = h_s[0], passed = h_s[1], sat = h_s[2];
             if (passed >= 64u && sat == 0u && uniq > 0u) {
                 if (uniq <= kPreAggTier1MaxNdv && passed >= 256u) {
@@ -1462,10 +1446,15 @@ int32_t RunA4TinyAluInline64Direct(const GaggResolvedContext &ctx, const TenzzaA
     }
     const uint32_t extra_slots = (h_plan.allow_null_key != 0u) ? 2u : 1u;
     uint64_t ht_cap = NextPow2(std::max<uint64_t>(64ULL, est_ndv * 2ULL));
+    if (n >= 1000000ULL && ht_cap < 32768ULL) ht_cap = 32768ULL;
     while (ht_cap > 64ULL &&
            (ht_cap > kFusedMultiAggMaxCap ||
             static_cast<uint64_t>(EstimateAggSoaBytes(ctx.aggs, ht_cap + extra_slots, false,
-                                                      true)) > kFusedMultiAggMaxSoaBytes)) {
+                                                      true)) > kFusedMultiAggMaxSoaBytes ||
+            (tracker.budget_bytes > 0ULL &&
+             !tracker.CanReserve(static_cast<uint64_t>(EstimateAggSoaBytes(
+                                     ctx.aggs, ht_cap + extra_slots, false, true)) +
+                                 ht_cap * 12ULL + 65536ULL)))) {
         ht_cap >>= 1u;
     }
     if (ht_cap > kFusedMultiAggMaxCap) return TENZZA_AGG_ERR_UNSUPPORTED;
@@ -1474,7 +1463,7 @@ int32_t RunA4TinyAluInline64Direct(const GaggResolvedContext &ctx, const TenzzaA
     StreamSyncGuard loop_guard;
     AggSoaSet slot_soa{};
     uint32_t out_groups = 0u;
-    for (;;) {
+    for (uint32_t attempt = 0u;; ++attempt) {
         if (ht_cap > kFusedMultiAggMaxCap) return TENZZA_AGG_ERR_UNSUPPORTED;
         const uint64_t slot_soa_slots = ht_cap + extra_slots;
         const size_t slot_soa_bytes = EstimateAggSoaBytes(ctx.aggs, slot_soa_slots, false, true);
@@ -1505,7 +1494,7 @@ int32_t RunA4TinyAluInline64Direct(const GaggResolvedContext &ctx, const TenzzaA
         const uint32_t igrid =
             std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(n)));
         bool launched_preagg = false;
-        if (est_ndv > 0ULL && est_ndv <= kPreAggMaxNdv && ht_cap <= 4096ULL) {
+        if (attempt == 0u && est_ndv > 0ULL && est_ndv <= kPreAggMaxNdv) {
             launched_preagg = TryLaunchTinyA4SmemPreAgg(
                 stream, igrid, h_plan, d_tiny_dev, ctx.aggs.global_filter, ctx.d_active_rows, n,
                 est_ndv, d_inline_keys.As<uint64_t>(), d_inline_rep.As<uint32_t>(), d_slot_soa_dev,

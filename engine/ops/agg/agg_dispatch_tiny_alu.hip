@@ -345,17 +345,20 @@ __global__ void EvalTinyAluFilterToBitmaskKernel(
     const uint64_t *__restrict__ existing_filter_or_null, uint64_t num_rows,
     uint64_t *__restrict__ dst_bitmask, uint64_t *__restrict__ d_pass_cnt,
     uint32_t *__restrict__ d_overflow, uint32_t *__restrict__ d_need_fb) {
-    __shared__ uint8_t s_pass[kBlockThreads];
-    __shared__ uint8_t s_bytes[32u];
-    __shared__ uint64_t s_cnt[kBlockThreads];
+    __shared__ uint32_t s_warp_masks[2u][8u];
+    __shared__ uint64_t s_cnt[8u];
     __shared__ TinyAluProg s_filt;
     __shared__ std::conditional_t<kHasComp, TinyBlockCompCache, TinyEmptyCompCache> s_comp_cache;
+    __shared__ std::conditional_t<kHasComp, TinyCompColsSmem, TinyEmptyCompCache> s_comp_cols;
 
     const uint32_t tid = threadIdx.x;
     const uint32_t num_comp = d_plan->num_comp_cols;
     const uint16_t df_mask = d_plan->delta_for_col_mask;
     CopyTinyProgToShared(&d_plan->prog, s_filt);
-    if constexpr (kHasComp) InitTinyBlockCompCache(s_comp_cache);
+    if constexpr (kHasComp) {
+        InitTinyBlockCompCache(s_comp_cache);
+        CopyTinyCompColsToShared(d_plan->comp_cols, num_comp, s_comp_cols);
+    }
     __syncthreads();
 
     const uint64_t num_words = NumBitmaskWords(num_rows);
@@ -367,81 +370,117 @@ __global__ void EvalTinyAluFilterToBitmaskKernel(
                                   : total_tiles;
     uint64_t local_pass = 0ULL;
     uint64_t cached_fast_end = 0ULL;
+    uint32_t pack_phase = 0u;
     bool local_ovf = false;
     bool local_fb = false;
 
     for (uint64_t t = tile_begin; t < tile_end; ++t) {
         const uint64_t block_row = t * kBlockThreads;
+        const uint64_t block_end =
+            (block_row + kBlockThreads < num_rows) ? (block_row + kBlockThreads) : num_rows;
+        if (existing_filter_or_null != nullptr) {
+            const uint64_t w0 = block_row >> 6u;
+            const uint64_t w_end = (block_end + 63ULL) >> 6u;
+            uint64_t any_bits = 0ULL;
+            for (uint64_t w = w0; w < w_end; ++w) any_bits |= existing_filter_or_null[w];
+            if (any_bits == 0ULL) {
+                if (tid < 4u) {
+                    const uint64_t w = w0 + tid;
+                    if (w < num_words) dst_bitmask[w] = 0ULL;
+                }
+                continue;
+            }
+        }
         const TinyBlockCompCache *cache_ptr = nullptr;
+        const tenzza::expr::CompressedFixedColDev *comp_ptr = nullptr;
         if constexpr (kHasComp) {
-            const uint64_t block_end =
-                (block_row + kBlockThreads < num_rows) ? (block_row + kBlockThreads) : num_rows;
+            comp_ptr = s_comp_cols.cols;
             if (block_end > cached_fast_end) {
                 cached_fast_end = RefreshTinyBlockCompCache(
-                    d_plan->comp_cols, num_comp, block_row, block_end - 1ULL, s_comp_cache, df_mask);
+                    comp_ptr, num_comp, block_row, block_end - 1ULL, s_comp_cache, df_mask);
             }
             cache_ptr = &s_comp_cache;
         }
         const uint64_t r = block_row + tid;
-        uint8_t p = 0u;
+        int pred = 0;
         if (r < num_rows && !local_ovf && !local_fb) {
             if (existing_filter_or_null == nullptr || RowIsValid(existing_filter_or_null, r)) {
                 const auto res = EvalTinyAluProg<kHasComp>(
-                    s_filt, r, kHasComp ? d_plan->comp_cols : nullptr, cache_ptr, &local_fb);
+                    s_filt, r, comp_ptr, cache_ptr, &local_fb);
                 if (!local_fb) {
                     if (res.overflow != 0u) {
                         local_ovf = true;
                     } else if (res.valid != 0u && res.val != 0ULL) {
-                        p = 1u;
-                        ++local_pass;
+                        pred = 1;
                     }
                 }
             }
         }
-        s_pass[tid] = p;
-        __syncthreads();
-        if (tid < 32u) {
-            const uint32_t base = tid << 3u;
-            uint32_t bval = 0u;
-            bval |= static_cast<uint32_t>(s_pass[base + 0u]);
-            bval |= static_cast<uint32_t>(s_pass[base + 1u]) << 1u;
-            bval |= static_cast<uint32_t>(s_pass[base + 2u]) << 2u;
-            bval |= static_cast<uint32_t>(s_pass[base + 3u]) << 3u;
-            bval |= static_cast<uint32_t>(s_pass[base + 4u]) << 4u;
-            bval |= static_cast<uint32_t>(s_pass[base + 5u]) << 5u;
-            bval |= static_cast<uint32_t>(s_pass[base + 6u]) << 6u;
-            bval |= static_cast<uint32_t>(s_pass[base + 7u]) << 7u;
-            s_bytes[tid] = static_cast<uint8_t>(bval);
-        }
-        __syncthreads();
-        if (tid < 4u) {
-            const uint64_t w = (block_row >> 6u) + tid;
-            if (w < num_words) {
-                const uint32_t b0 = tid << 3u;
-                const uint64_t word =
-                    static_cast<uint64_t>(s_bytes[b0 + 0u]) |
-                    (static_cast<uint64_t>(s_bytes[b0 + 1u]) << 8u) |
-                    (static_cast<uint64_t>(s_bytes[b0 + 2u]) << 16u) |
-                    (static_cast<uint64_t>(s_bytes[b0 + 3u]) << 24u) |
-                    (static_cast<uint64_t>(s_bytes[b0 + 4u]) << 32u) |
-                    (static_cast<uint64_t>(s_bytes[b0 + 5u]) << 40u) |
-                    (static_cast<uint64_t>(s_bytes[b0 + 6u]) << 48u) |
-                    (static_cast<uint64_t>(s_bytes[b0 + 7u]) << 56u);
-                dst_bitmask[w] = word;
+#if defined(__HIP_PLATFORM_AMD__)
+        if (warpSize == 64) {
+            const uint64_t word = static_cast<uint64_t>(__ballot(pred));
+            if ((tid & 63u) == 0u) {
+                const uint64_t w = (block_row >> 6u) + static_cast<uint64_t>(tid >> 6u);
+                if (w < num_words) dst_bitmask[w] = word;
+                local_pass += static_cast<uint64_t>(__popcll(static_cast<unsigned long long>(word)));
+            }
+        } else {
+            uint32_t *wm = s_warp_masks[pack_phase];
+            pack_phase ^= 1u;
+            const uint32_t m = static_cast<uint32_t>(__ballot(pred));
+            if ((tid & 31u) == 0u) {
+                wm[tid >> 5u] = m;
+                local_pass += static_cast<uint64_t>(__popc(m));
+            }
+            __syncthreads();
+            if (tid < 4u) {
+                const uint64_t w = (block_row >> 6u) + tid;
+                if (w < num_words) {
+                    dst_bitmask[w] = static_cast<uint64_t>(wm[tid * 2u]) |
+                                     (static_cast<uint64_t>(wm[tid * 2u + 1u]) << 32u);
+                }
             }
         }
-        __syncthreads();
+#else
+        {
+            uint32_t *wm = s_warp_masks[pack_phase];
+            pack_phase ^= 1u;
+            const uint32_t m = __ballot_sync(0xFFFFFFFFu, pred);
+            if ((tid & 31u) == 0u) {
+                wm[tid >> 5u] = m;
+                local_pass += static_cast<uint64_t>(__popc(m));
+            }
+            __syncthreads();
+            if (tid < 4u) {
+                const uint64_t w = (block_row >> 6u) + tid;
+                if (w < num_words) {
+                    dst_bitmask[w] = static_cast<uint64_t>(wm[tid * 2u]) |
+                                     (static_cast<uint64_t>(wm[tid * 2u + 1u]) << 32u);
+                }
+            }
+        }
+#endif
     }
 
     if (local_ovf) atomicOr(d_overflow, 1u);
     if (local_fb && d_need_fb != nullptr) atomicOr(d_need_fb, 1u);
-    s_cnt[tid] = local_pass;
+    if (tid < 8u) s_cnt[tid] = 0ULL;
     __syncthreads();
-    for (uint32_t s = kBlockThreads >> 1u; s > 0u; s >>= 1u) {
-        if (tid < s) s_cnt[tid] += s_cnt[tid + s];
-        __syncthreads();
+#if defined(__HIP_PLATFORM_AMD__)
+    if (warpSize == 64) {
+        if ((tid & 63u) == 0u) s_cnt[tid >> 6u] = local_pass;
+    } else {
+        if ((tid & 31u) == 0u) s_cnt[tid >> 5u] = local_pass;
     }
-    if (tid == 0u && s_cnt[0] != 0ULL) AtomicAddU64(d_pass_cnt, s_cnt[0]);
+#else
+    if ((tid & 31u) == 0u) s_cnt[tid >> 5u] = local_pass;
+#endif
+    __syncthreads();
+    if (tid == 0u) {
+        uint64_t tot = 0ULL;
+        for (uint32_t w = 0u; w < 8u; ++w) tot += s_cnt[w];
+        if (tot != 0ULL) AtomicAddU64(d_pass_cnt, tot);
+    }
 }
 
 bool TryCompileTinyAluProg(const TinyAluSourceProg &src, TinyAluProg &out) {
@@ -651,7 +690,6 @@ bool TryBuildTinyAluA0PlanDirect(
         plan_out.inline_agg_mask == 0u) {
         return false;
     }
-    AssignTinyRowCacheSlotsA0(plan_out);
 
     for (auto &p_ref : local_pins) ctx.pinned_store_refs.push_back(std::move(p_ref));
     if (plan_out.has_filter != 0u) ctx.has_inline_filter = true;
@@ -850,7 +888,6 @@ bool TryBuildTinyAluA4PlanDirect(
         h_plan.inline_agg_mask == 0u) {
         return false;
     }
-    AssignTinyRowCacheSlotsA4(h_plan);
 
     for (auto &p_ref : local_pins) ctx.pinned_store_refs.push_back(std::move(p_ref));
     ctx.has_inline_filter = (h_plan.has_filter != 0u);
@@ -892,7 +929,6 @@ bool TryBuildTinyAluA0Plan(const GaggResolvedContext &ctx, const std::vector<Inl
     }
     plan_out.num_aggs = ctx.aggs.num_aggs;
     if (plan_out.has_filter == 0u && plan_out.inline_agg_mask == 0u) return false;
-    AssignTinyRowCacheSlotsA0(plan_out);
     return true;
 }
 
@@ -971,7 +1007,6 @@ bool TryBuildTinyAluA4Plan(const GaggResolvedContext &ctx, const std::vector<Inl
         h_plan.inline_agg_mask == 0u) {
         return false;
     }
-    AssignTinyRowCacheSlotsA4(h_plan);
     return true;
 }
 
@@ -1428,12 +1463,13 @@ extern "C" int32_t tenzza_agg_eval_fused(
         }
     }
 
-    const bool can_f2 = variant_f2_ok && all_keys_f2_ok &&
-                        plan->num_aggs <= kFusedMultiAggMaxAggrs && !any_var && !any_agg_filter &&
-                        !any_varchar_mm_agg && !any_rowid_mm_agg && !any_flex_count_agg &&
-                        !any_inline_distinct && !any_val_transform &&
-                        (fprog == nullptr || fprog_inline) &&
-                        (fprog_inline || any_key_expr || any_agg_expr);
+    const bool can_f2 =
+        (variant_f2_ok ||
+         (plan->num_keys > 0u && plan->variant_hint == TENZZA_AGG_VARIANT_L2_RADIX)) &&
+        all_keys_f2_ok && plan->num_aggs <= kFusedMultiAggMaxAggrs && !any_var && !any_agg_filter &&
+        !any_varchar_mm_agg && !any_rowid_mm_agg && !any_flex_count_agg && !any_inline_distinct &&
+        !any_val_transform && (fprog == nullptr || fprog_inline) &&
+        (fprog_inline || any_key_expr || any_agg_expr);
 
     if (can_f2) {
         GaggResolvedContext f2_ctx{};
@@ -1552,13 +1588,26 @@ extern "C" int32_t tenzza_agg_eval_fused(
             }
             TinyAluA4Plan tiny_a4{};
             const bool has_tiny_a4 = TryBuildTinyAluA4Plan(f2_ctx, stage_items, tiny_a4);
-            if (has_tiny_a4 || max_fast_mode != 0u) {
+            if (plan->variant_hint != TENZZA_AGG_VARIANT_L2_RADIX &&
+                (has_tiny_a4 || max_fast_mode != 0u)) {
                 const int32_t fast16_rc = TryRunA4Inline64MultiAggFusedFast16(
                     f2_ctx, plan, result_inout, device_id, tracker, max_fast_mode,
                     has_tiny_a4 ? &tiny_a4 : nullptr);
                 if (fast16_rc != TENZZA_AGG_ERR_UNSUPPORTED) {
                     result_inout->peak_scratch_bytes = tracker.peak_bytes;
                     return fast16_rc;
+                }
+            }
+            if (f2_ctx.has_inline_key_expr && !f2_ctx.has_inline_agg_expr &&
+                !f2_ctx.has_any_distinct && result_inout->capacity_groups > 0ULL &&
+                (plan->variant_hint == TENZZA_AGG_VARIANT_AUTO ||
+                 plan->variant_hint == TENZZA_AGG_VARIANT_L2_RADIX)) {
+                bool l2_handled = false;
+                const int32_t l2_rc = RunL2RadixGroupBy(f2_ctx, plan, result_inout, device_id,
+                                                        tracker, 0ULL, l2_handled);
+                if (l2_rc != TENZZA_AGG_OK || l2_handled) {
+                    result_inout->peak_scratch_bytes = tracker.peak_bytes;
+                    return l2_rc;
                 }
             }
             const int32_t f2rc =

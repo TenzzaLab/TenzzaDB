@@ -409,20 +409,18 @@ __device__ inline void MergeOneZeroMatSlotToGlobal(const ZeroMatAggSpecDev &as,
 }
 
 // Portable block-level pre-aggregation state (register-local for ungrouped <= 8 aggs,
-// shared-memory ungrouped for > 8 aggs, lock-free 4-step linear-probing gid-indexed or
-// key-indexed SMEM group cache for grouped queries). Wave32/wave64 portable, zero spin-locks.
+// shared-memory ungrouped for > 8 aggs, or lock-free direct-mapped SMEM group cache
+// for grouped queries). Uses only __syncthreads(), 100% wave32/wave64 portable.
 struct ZeroMatBlockPreAgg {
-    uint32_t mode; // 0=none, 1=ungrouped reg, 2=ungrouped smem, 3=grouped gid-indexed, 4=grouped key-indexed
+    uint32_t mode;
     uint32_t cache_slots;
     uint32_t last_gid;
-    uint32_t last_smem_slot;
     uint8_t has_last_gid;
     uint8_t has_last_key0;
     uint8_t last_key0_null;
     uint8_t can_reg_grp;
     uint64_t last_raw_key0;
     uint32_t *s_tags;
-    uint64_t *s_k0;
     ZeroMatAggSlot *s_slots;
     uint64_t *s_red_lo;
     int64_t *s_red_hi;
@@ -434,81 +432,22 @@ struct ZeroMatBlockPreAgg {
         }
     }
 
-    __device__ __forceinline__ bool ProbeKeyedSmem(uint64_t k0_raw, bool k0_is_null,
-                                                   uint32_t &gid_out, uint32_t &slot_out) const {
-        const uint32_t mask = cache_slots - 1u;
-        const uint32_t h = k0_is_null ? 0u : static_cast<uint32_t>(SplitMix64(k0_raw));
-        const uint8_t knull = k0_is_null ? 1u : 0u;
-        uint32_t pos = h & mask;
-        for (uint32_t st = 0u; st < 4u; ++st) {
-            const uint32_t tag = static_cast<const volatile uint32_t *>(s_tags)[pos];
-            if (tag == 0xFFFFFFFFu) return false;
-            if (tag < 0xFFFFFFFEu) {
-                if (static_cast<uint8_t>(tag >> 31u) == knull &&
-                    (k0_is_null || static_cast<const volatile uint64_t *>(s_k0)[pos] == k0_raw)) {
-                    gid_out = tag & 0x7FFFFFFFu;
-                    slot_out = pos;
-                    return true;
-                }
-            }
-            pos = (pos + 1u) & mask;
-        }
-        return false;
-    }
-
-    __device__ __forceinline__ uint32_t InstallKeyedSmem(uint64_t k0_raw, bool k0_is_null,
-                                                         uint32_t gid) {
-        if (gid >= 0x7FFFFFFEu) return 0xFFFFFFFFu;
-        const uint32_t mask = cache_slots - 1u;
-        const uint32_t h = k0_is_null ? 0u : static_cast<uint32_t>(SplitMix64(k0_raw));
-        const uint32_t packed = gid | (k0_is_null ? 0x80000000u : 0u);
-        uint32_t pos = h & mask;
-        for (uint32_t st = 0u; st < 4u; ++st) {
-            const uint32_t cur = static_cast<const volatile uint32_t *>(s_tags)[pos];
-            if (cur == packed) return pos;
-            if (cur == 0xFFFFFFFFu) {
-                if (atomicCAS(&s_tags[pos], 0xFFFFFFFFu, 0xFFFFFFFEu) == 0xFFFFFFFFu) {
-                    s_k0[pos] = k0_raw;
-                    __threadfence_block();
-                    *reinterpret_cast<volatile uint32_t *>(&s_tags[pos]) = packed;
-                    return pos;
-                }
-            }
-            pos = (pos + 1u) & mask;
-        }
-        return 0xFFFFFFFFu;
-    }
-
-    __device__ __forceinline__ uint32_t FindOrInsertGidSmem(uint32_t gid) {
-        const uint32_t mask = cache_slots - 1u;
-        uint32_t pos = ((gid < cache_slots) ? gid : (gid ^ (gid >> 7u))) & mask;
-        for (uint32_t st = 0u; st < 4u; ++st) {
-            const uint32_t cur = static_cast<const volatile uint32_t *>(s_tags)[pos];
-            if (cur == gid) return pos;
-            if (cur == 0xFFFFFFFFu) {
-                const uint32_t old = atomicCAS(&s_tags[pos], 0xFFFFFFFFu, gid);
-                if (old == 0xFFFFFFFFu || old == gid) return pos;
-            }
-            pos = (pos + 1u) & mask;
-        }
-        return 0xFFFFFFFFu;
-    }
-
     __device__ inline void FlushHotGroup(const ZeroMatAggCtxDev &c) {
         if (!has_last_gid) return;
         const uint32_t gid = last_gid;
-        const uint32_t sm_slot = last_smem_slot;
         has_last_gid = 0u;
         has_last_key0 = 0u;
-        last_smem_slot = 0xFFFFFFFFu;
         if (gid >= c.group_cap) return;
         ZeroMatAggSlot *dst = nullptr;
-        if (mode == 4u && sm_slot != 0xFFFFFFFFu) {
-            dst = s_slots + static_cast<size_t>(sm_slot) * c.num_aggs;
-        } else if (mode == 3u) {
-            const uint32_t sl = FindOrInsertGidSmem(gid);
-            if (sl != 0xFFFFFFFFu) {
-                dst = s_slots + static_cast<size_t>(sl) * c.num_aggs;
+        if (mode == 3u) {
+            const uint32_t slot = gid & (cache_slots - 1u);
+            uint32_t cur = static_cast<const volatile uint32_t *>(s_tags)[slot];
+            if (cur == 0xFFFFFFFFu) {
+                const uint32_t old = atomicCAS(&s_tags[slot], 0xFFFFFFFFu, gid);
+                cur = (old == 0xFFFFFFFFu) ? gid : old;
+            }
+            if (cur == gid) {
+                dst = s_slots + static_cast<size_t>(slot) * c.num_aggs;
             }
         }
         if (dst == nullptr) {
@@ -523,14 +462,12 @@ struct ZeroMatBlockPreAgg {
         mode = 0u;
         cache_slots = 0u;
         last_gid = 0u;
-        last_smem_slot = 0xFFFFFFFFu;
         has_last_gid = 0u;
         has_last_key0 = 0u;
         last_key0_null = 0u;
         can_reg_grp = (c.num_keys > 0u && c.num_aggs <= kZeroMatMaxRegAggs) ? 1u : 0u;
         last_raw_key0 = 0ULL;
         s_tags = nullptr;
-        s_k0 = nullptr;
         s_slots = nullptr;
         s_red_lo = nullptr;
         s_red_hi = nullptr;
@@ -553,40 +490,10 @@ struct ZeroMatBlockPreAgg {
             }
             return;
         }
-        const uint32_t na = c.num_aggs;
-        // Prefer key-indexed SMEM pre-agg (mode 4) for 1-key inline fixed64 keys so low-card
-        // grouped join-aggs bypass the global group HT entirely after the first hit per CTA.
-        if (IsZeroMatInlineFixedKey(c)) {
-            uint32_t best = 0u;
-            for (uint32_t s = 512u; s >= 4u; s >>= 1u) {
-                const uint32_t tag_bytes = (s * sizeof(uint32_t) + 15u) & ~15u;
-                const uint32_t key_bytes = (s * sizeof(uint64_t) + 15u) & ~15u;
-                const uint32_t agg_bytes = s * na * static_cast<uint32_t>(sizeof(ZeroMatAggSlot));
-                if (tag_bytes + key_bytes + agg_bytes <= smem_bytes) {
-                    best = s;
-                    break;
-                }
-            }
-            if (best >= 4u) {
-                mode = 4u;
-                cache_slots = best;
-                const uint32_t tag_bytes = (best * sizeof(uint32_t) + 15u) & ~15u;
-                const uint32_t key_bytes = (best * sizeof(uint64_t) + 15u) & ~15u;
-                s_tags = reinterpret_cast<uint32_t *>(smem_raw);
-                s_k0 = reinterpret_cast<uint64_t *>(smem_raw + tag_bytes);
-                s_slots = reinterpret_cast<ZeroMatAggSlot *>(smem_raw + tag_bytes + key_bytes);
-                for (uint32_t i = tid; i < best; i += kBlockThreads) s_tags[i] = 0xFFFFFFFFu;
-                const uint32_t tot_slots = best * na;
-                for (uint32_t i = tid; i < tot_slots; i += kBlockThreads) {
-                    s_slots[i] = {(c.aggs[i % na].agg_op == TENZZA_AGG_OP_MIN) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL, 0LL, 0ULL};
-                }
-                __syncthreads();
-                return;
-            }
-        }
-        // General grouped: pick largest power-of-2 cache_slots in [4, 512] fitting smem_bytes.
+        // Grouped: pick largest power-of-2 cache_slots in [4, 128] fitting smem_bytes.
         uint32_t best = 0u;
-        for (uint32_t s = 512u; s >= 4u; s >>= 1u) {
+        const uint32_t na = c.num_aggs;
+        for (uint32_t s = 128u; s >= 4u; s >>= 1u) {
             const uint32_t tag_bytes = (s * sizeof(uint32_t) + 15u) & ~15u;
             const uint32_t agg_bytes = s * na * static_cast<uint32_t>(sizeof(ZeroMatAggSlot));
             if (tag_bytes + agg_bytes <= smem_bytes) {
@@ -698,20 +605,17 @@ struct ZeroMatBlockPreAgg {
             if (can_reg_grp != 0u) {
                 FlushHotGroup(c);
             }
-            if (mode == 3u || mode == 4u) {
+            if (mode == 3u) {
                 __syncthreads();
                 const uint32_t na = c.num_aggs;
                 const uint32_t tot = cache_slots * na;
                 for (uint32_t idx = tid; idx < tot; idx += kBlockThreads) {
                     const uint32_t slot = idx / na;
-                    const uint32_t tag = s_tags[slot];
-                    if (tag < 0xFFFFFFFEu) {
-                        const uint32_t gid = (mode == 4u) ? (tag & 0x7FFFFFFFu) : tag;
-                        if (gid < c.group_cap) {
-                            const uint32_t a = idx - slot * na;
-                            MergeOneZeroMatSlotToGlobal(c.aggs[a], s_slots[idx],
-                                                        c.states[static_cast<size_t>(gid) * na + a]);
-                        }
+                    const uint32_t gid = s_tags[slot];
+                    if (gid != 0xFFFFFFFFu && gid < c.group_cap) {
+                        const uint32_t a = idx - slot * na;
+                        MergeOneZeroMatSlotToGlobal(c.aggs[a], s_slots[idx],
+                                                    c.states[static_cast<size_t>(gid) * na + a]);
                     }
                 }
             }
@@ -780,7 +684,6 @@ __device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int
     bool k0_is_null = false;
     uint64_t k0_raw = 0ULL;
     uint32_t gid = 0u;
-    uint32_t smem_slot = 0xFFFFFFFFu;
     bool found = false;
     if (inline_k0) {
         if (c.keys[0].is_expr != 0u) {
@@ -810,15 +713,7 @@ __device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int
             AccumulateZeroMatRowLocal(c, rids, pre->reg_acc);
             return;
         }
-        if (pre != nullptr && pre->mode == 4u &&
-            pre->ProbeKeyedSmem(k0_raw, k0_is_null, gid, smem_slot)) {
-            found = true;
-        } else {
-            found = LookupOrInsertZeroMatInlineKey0(c, k0_raw, k0_is_null, rids, gid);
-            if (found && gid < c.group_cap && pre != nullptr && pre->mode == 4u) {
-                smem_slot = pre->InstallKeyedSmem(k0_raw, k0_is_null, gid);
-            }
-        }
+        found = LookupOrInsertZeroMatInlineKey0(c, k0_raw, k0_is_null, rids, gid);
     } else if (c.use_short_str_key0 != 0u && c.gslot_key1 != nullptr) {
         tenzza::fusion::ShortStrKey128 sk{};
         const bool is_short = TryPackJoinKeyStrShort128(c.raw_kcols[0], rids[c.raw_ktbl[0]], sk);
@@ -895,7 +790,6 @@ __device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int
             pre->ResetRegAcc(c);
             pre->has_last_gid = 1u;
             pre->last_gid = gid;
-            pre->last_smem_slot = smem_slot;
         }
         if (inline_k0) {
             pre->has_last_key0 = 1u;
@@ -906,14 +800,15 @@ __device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int
         return;
     }
 
-    if (pre != nullptr && pre->mode == 4u && smem_slot != 0xFFFFFFFFu) {
-        AccumulateZeroMatRowToSlot(c, rids, pre->s_slots + static_cast<size_t>(smem_slot) * c.num_aggs);
-        return;
-    }
     if (pre != nullptr && pre->mode == 3u) {
-        const uint32_t sl = pre->FindOrInsertGidSmem(gid);
-        if (sl != 0xFFFFFFFFu) {
-            AccumulateZeroMatRowToSlot(c, rids, pre->s_slots + static_cast<size_t>(sl) * c.num_aggs);
+        const uint32_t slot = gid & (pre->cache_slots - 1u);
+        uint32_t cur = static_cast<const volatile uint32_t *>(pre->s_tags)[slot];
+        if (cur == 0xFFFFFFFFu) {
+            const uint32_t old = atomicCAS(&pre->s_tags[slot], 0xFFFFFFFFu, gid);
+            cur = (old == 0xFFFFFFFFu) ? gid : old;
+        }
+        if (cur == gid) {
+            AccumulateZeroMatRowToSlot(c, rids, pre->s_slots + static_cast<size_t>(slot) * c.num_aggs);
             return;
         }
     }

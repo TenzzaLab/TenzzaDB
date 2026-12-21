@@ -640,10 +640,7 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
     const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
     const uint64_t l2_bytes = prof.l2_cache_bytes;
     const uint64_t l2_target = prof.L2PartitionTargetBytes();
-    const uint64_t l2_three_quarters = std::max<uint64_t>((l2_bytes * 3ULL) / 4ULL, 1ULL << 20);
-    const uint64_t l2_part_cap =
-        std::max<uint64_t>(std::min<uint64_t>(l2_bytes / 16ULL, std::min<uint64_t>(l2_target / 4ULL, 2ULL << 20)),
-                           256ULL << 10);
+    const uint64_t l2_part_cap = std::max<uint64_t>(l2_target / 4ULL, 1ULL << 20);
     const uint32_t sm_cnt = std::max<uint32_t>(1u, prof.multiprocessor_count);
 
     size_t free_b = 0u;
@@ -738,11 +735,13 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
         return TENZZA_AGG_OK;
     }
 
-    // Choose dynamic partition count P in [16..512] so each partition's HT stays <= 2 MB (L2-sized).
+    // Choose dynamic partition count P in [16..512] so each partition's HT fits cleanly in L2
+    // while keeping total Pass-2 launches <= 8-16 batches.
     uint32_t num_parts = kFastDistMinParts;
     const uint32_t max_parts_for_n =
-        (est_super_rows >= 4000000ULL) ? kFastDistMaxParts
-                                       : ((est_super_rows >= 1000000ULL) ? 256u : 128u);
+        (est_super_rows >= 32000000ULL && slot_bytes >= 24ULL)
+            ? kFastDistMaxParts
+            : ((est_super_rows >= 2000000ULL) ? 256u : 128u);
     while (num_parts < max_parts_for_n) {
         const uint64_t est_np =
             std::max<uint64_t>(128ULL, (est_super_rows + num_parts - 1ULL) / num_parts);
@@ -917,9 +916,12 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
         for (uint32_t attempt = 0u; attempt < max_attempts; ++attempt) {
             const uint64_t per_part_ws = part_ht_cap * slot_bytes;
             if (per_part_ws > scratch_cap / 2ULL) break;
+            const uint64_t batch_vram_target = std::min<uint64_t>(
+                scratch_cap / 2ULL, std::max<uint64_t>(l2_bytes * 4ULL, 128ULL << 20));
+            const uint32_t max_batch_cap = std::min<uint32_t>(num_parts, 64u);
             uint32_t batch_cnt = 1u;
-            while ((batch_cnt << 1u) <= num_parts &&
-                   static_cast<uint64_t>(batch_cnt << 1u) * per_part_ws <= l2_three_quarters) {
+            while ((batch_cnt << 1u) <= max_batch_cap &&
+                   static_cast<uint64_t>(batch_cnt << 1u) * per_part_ws <= batch_vram_target) {
                 batch_cnt <<= 1u;
             }
             while (batch_cnt > 1u &&
@@ -959,9 +961,13 @@ int32_t TryRunFastPartitionedDistinct(hipStream_t stream, uint8_t *h_meta,
 
             const uint64_t max_probe =
                 (part_ht_cap >= max_ht_cap) ? part_ht_cap : std::min<uint64_t>(part_ht_cap, 256ULL);
+            const uint32_t l2_conc = std::max<uint32_t>(
+                1u, static_cast<uint32_t>(l2_target / std::max<uint64_t>(4096ULL, per_part_ws)));
+            const uint32_t active_parts =
+                std::max<uint32_t>(1u, std::min<uint32_t>(batch_cnt, l2_conc));
             const uint32_t blocks_per_part = std::max<uint32_t>(
                 1u, std::min<uint32_t>(
-                        (sm_cnt * 4u + batch_cnt - 1u) / batch_cnt,
+                        (sm_cnt * 4u + active_parts - 1u) / active_parts,
                         std::max<uint32_t>(1u, GridBlocksFor(std::max<uint32_t>(1u, max_np)))));
 
             for (uint32_t p_start = 0u; p_start < num_parts; p_start += batch_cnt) {
