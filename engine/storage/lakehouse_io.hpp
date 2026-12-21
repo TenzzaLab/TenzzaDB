@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include "tenzza_storage_api.h"
@@ -5,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <fcntl.h>
 #include <limits>
@@ -12,25 +14,28 @@
 
 namespace tenzza::storage::lakehouse {
 
-constexpr unsigned kDepth = 16;
-constexpr size_t kAlignment = 4096;
-constexpr size_t kSlabBytes = 4 * 1024 * 1024;
+constexpr unsigned kDepth = 128u;
+constexpr unsigned kRingSlots = 4u;
+constexpr size_t kAlignment = 4096u;
+constexpr size_t kSlabBytes = 8u * 1024u * 1024u;
+constexpr size_t kGdsSlabBytes = 16u * 1024u * 1024u;
+
 using Request = TenzzaLakehouseIoReadReq;
 using Transport = TenzzaLakehouseIoTransport;
 
 struct Range {
-    int fd;
-    off_t offset;
-    unsigned char *host;
-    unsigned char *device;
-    size_t prefix;
-    size_t bytes;
-    unsigned read_size;
+    int fd = -1;
+    off_t offset = 0;
+    unsigned char *host = nullptr;
+    unsigned char *device = nullptr;
+    size_t prefix = 0u;
+    size_t bytes = 0u;
+    unsigned read_size = 0u;
 };
 
 struct Wave {
     std::array<Range, kDepth> ranges{};
-    unsigned count = 0;
+    unsigned count = 0u;
 };
 
 class Cursor {
@@ -40,28 +45,40 @@ public:
     bool done() {
         while (index_ < count_ && consumed_ == requests_[index_].byte_length) {
             ++index_;
-            consumed_ = 0;
+            consumed_ = 0u;
         }
         return index_ == count_;
     }
 
-    Wave next(unsigned char *slab, size_t capacity) {
+    Wave next(unsigned char *slab, size_t capacity, unsigned max_ranges = kDepth) {
         Wave wave;
-        size_t used = 0;
-        while (!done() && wave.count < kDepth && capacity - used >= kAlignment) {
+        const unsigned limit = std::min(kDepth, std::max(1u, max_ranges));
+        size_t used = 0u;
+        while (!done() && wave.count < limit && capacity - used >= kAlignment) {
             const Request &req = requests_[index_];
             if (!consumed_) {
 #ifdef O_DIRECT
-                direct_ = (::fcntl(req.fd, F_GETFL) & O_DIRECT) != 0;
+                const int fl = ::fcntl(req.fd, F_GETFL);
+                direct_ = (fl >= 0) && ((fl & O_DIRECT) != 0);
+#else
+                direct_ = false;
 #endif
             }
             const uint64_t offset = req.file_offset + consumed_;
-            const size_t prefix = direct_ ? offset % kAlignment : 0;
-            const size_t bytes = std::min<uint64_t>(req.byte_length - consumed_, capacity - used - prefix);
-            const size_t reserved = (prefix + bytes + kAlignment - 1) / kAlignment * kAlignment;
-            wave.ranges[wave.count++] = {req.fd, static_cast<off_t>(offset - prefix), slab + used,
-                                         static_cast<unsigned char *>(req.d_dst_buf) + consumed_,
-                                         prefix, bytes, static_cast<unsigned>(direct_ ? reserved : bytes)};
+            const size_t prefix = direct_ ? static_cast<size_t>(offset % kAlignment) : 0u;
+            const size_t bytes =
+                static_cast<size_t>(std::min<uint64_t>(req.byte_length - consumed_,
+                                                       capacity - used - prefix));
+            const size_t reserved = ((prefix + bytes + kAlignment - 1u) / kAlignment) * kAlignment;
+            wave.ranges[wave.count++] = {
+                req.fd,
+                static_cast<off_t>(offset - prefix),
+                slab + used,
+                static_cast<unsigned char *>(req.d_dst_buf) + consumed_,
+                prefix,
+                bytes,
+                static_cast<unsigned>(direct_ ? reserved : bytes),
+            };
             used += reserved;
             consumed_ += bytes;
         }
@@ -71,9 +88,9 @@ public:
 private:
     const Request *requests_;
     uint32_t count_;
-    uint32_t index_ = 0;
-    uint64_t consumed_ = 0;
+    uint32_t index_ = 0u;
+    uint64_t consumed_ = 0u;
     bool direct_ = false;
 };
 
-}
+} // namespace tenzza::storage::lakehouse
