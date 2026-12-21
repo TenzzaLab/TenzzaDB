@@ -21,6 +21,7 @@
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -1966,6 +1967,181 @@ void AnnotateExecTreeRecursive(ExecNode &node,
     }
 }
 
+bool ExprMayThrowForProjCollapse(const Expression &expr) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        const BoundCastExpression &bc = expr.Cast<BoundCastExpression>();
+        if (!bc.try_cast && bc.child && bc.return_type != bc.child->return_type) {
+            if (bc.CanThrow()) {
+                return true;
+            }
+        }
+        return bc.child && ExprMayThrowForProjCollapse(*bc.child);
+    }
+    if (expr.CanThrow()) {
+        return true;
+    }
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+        const std::string lname =
+            StringUtil::Lower(expr.Cast<BoundFunctionExpression>().function.name);
+        if (lname == "/" || lname == "//" || lname == "%" || lname == "div" || lname == "mod" ||
+            lname == "fdiv" || lname == "fmod" || lname == "pow" || lname == "power" ||
+            lname == "sqrt" || lname == "ln" || lname == "log" || lname == "log2" ||
+            lname == "log10" || lname == "error" || lname == "strptime") {
+            return true;
+        }
+    }
+    bool risky = false;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (!risky && ExprMayThrowForProjCollapse(child)) {
+            risky = true;
+        }
+    });
+    return risky;
+}
+
+bool IsTrivialZeroCostProjExpr(const Expression &expr) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_CONSTANT) {
+        return true;
+    }
+    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+        return expr.Cast<BoundColumnRefExpression>().depth == 0;
+    }
+    return false;
+}
+
+bool AnalyzeOuterProjRefsToInner(const Expression &expr, idx_t inner_tbl_idx,
+                                 const vector<unique_ptr<Expression>> &inner_exprs,
+                                 bool in_cond_branch, std::vector<uint32_t> &ref_counts,
+                                 std::vector<uint8_t> &ref_in_cond) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_SUBQUERY || cls == ExpressionClass::BOUND_REF) {
+        return false;
+    }
+    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr.Cast<BoundColumnRefExpression>();
+        if (cr.depth != 0 || cr.binding.table_index != inner_tbl_idx ||
+            cr.binding.column_index >= inner_exprs.size() ||
+            !inner_exprs[cr.binding.column_index] ||
+            cr.return_type != inner_exprs[cr.binding.column_index]->return_type) {
+            return false;
+        }
+        const size_t s = static_cast<size_t>(cr.binding.column_index);
+        ++ref_counts[s];
+        if (in_cond_branch) {
+            ref_in_cond[s] = 1u;
+        }
+        return true;
+    }
+    const bool child_cond =
+        in_cond_branch || cls == ExpressionClass::BOUND_CASE ||
+        cls == ExpressionClass::BOUND_CONJUNCTION ||
+        (cls == ExpressionClass::BOUND_OPERATOR &&
+         (expr.GetExpressionType() == ExpressionType::OPERATOR_COALESCE ||
+          expr.GetExpressionType() == ExpressionType::OPERATOR_NULLIF));
+    bool ok = true;
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        if (ok && !AnalyzeOuterProjRefsToInner(child, inner_tbl_idx, inner_exprs, child_cond,
+                                               ref_counts, ref_in_cond)) {
+            ok = false;
+        }
+    });
+    return ok;
+}
+
+void SubstituteInnerProjIntoOuterExpr(unique_ptr<Expression> &expr_ptr, idx_t inner_tbl_idx,
+                                      const vector<unique_ptr<Expression>> &inner_exprs,
+                                      bool preserve_alias) {
+    if (!expr_ptr) {
+        return;
+    }
+    if (expr_ptr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr_ptr->Cast<BoundColumnRefExpression>();
+        if (cr.depth == 0 && cr.binding.table_index == inner_tbl_idx &&
+            cr.binding.column_index < inner_exprs.size() &&
+            inner_exprs[cr.binding.column_index]) {
+            const std::string saved_alias = expr_ptr->alias;
+            expr_ptr = inner_exprs[cr.binding.column_index]->Copy();
+            if (preserve_alias && !saved_alias.empty()) {
+                expr_ptr->alias = saved_alias;
+            }
+        }
+        return;
+    }
+    ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &child) {
+        SubstituteInnerProjIntoOuterExpr(child, inner_tbl_idx, inner_exprs, false);
+    });
+}
+
+// Collapses consecutive LOGICAL_PROJECTION -> LOGICAL_PROJECTION chains into a single projection
+// whenever doing so preserves exact SQL evaluation, volatility, error semantics, and avoids
+// duplicating non-trivial inner expressions. Keeps AGGREGATE -> PROJECTION* -> SEQ_SCAN fusible.
+void CollapseTrivialStackedProjections(unique_ptr<LogicalOperator> &op, uint32_t &collapsed_out,
+                                       int depth) {
+    if (!op || depth > 128) {
+        return;
+    }
+    for (size_t c = 0u; c < op->children.size(); ++c) {
+        CollapseTrivialStackedProjections(op->children[c], collapsed_out, depth + 1);
+    }
+
+    while (op->type == LogicalOperatorType::LOGICAL_PROJECTION && op->children.size() == 1u &&
+           op->children[0] && op->children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION) {
+        LogicalProjection &outer = op->Cast<LogicalProjection>();
+        LogicalProjection &inner = outer.children[0]->Cast<LogicalProjection>();
+        if (inner.children.size() != 1u || !inner.children[0] ||
+            OperatorExprsHaveUnsafeRefs(outer) || OperatorExprsHaveUnsafeRefs(inner)) {
+            break;
+        }
+        const size_t n_inner = inner.expressions.size();
+        std::vector<uint32_t> ref_counts(n_inner, 0u);
+        std::vector<uint8_t> ref_in_cond(n_inner, 0u);
+        bool can_collapse = true;
+        for (size_t i = 0u; i < outer.expressions.size(); ++i) {
+            if (!outer.expressions[i] ||
+                !AnalyzeOuterProjRefsToInner(*outer.expressions[i], inner.table_index,
+                                             inner.expressions, false, ref_counts, ref_in_cond)) {
+                can_collapse = false;
+                break;
+            }
+        }
+        for (size_t s = 0u; can_collapse && s < n_inner; ++s) {
+            if (!inner.expressions[s] || inner.expressions[s]->IsVolatile() ||
+                inner.expressions[s]->HasSubquery()) {
+                can_collapse = false;
+                break;
+            }
+            if (ref_counts[s] == 0u) {
+                if (ExprMayThrowForProjCollapse(*inner.expressions[s])) {
+                    can_collapse = false;
+                    break;
+                }
+            } else if (ref_counts[s] >= 2u) {
+                if (!IsTrivialZeroCostProjExpr(*inner.expressions[s])) {
+                    can_collapse = false;
+                    break;
+                }
+            } else if (ref_in_cond[s] != 0u &&
+                       ExprMayThrowForProjCollapse(*inner.expressions[s])) {
+                can_collapse = false;
+                break;
+            }
+        }
+        if (!can_collapse) {
+            break;
+        }
+        for (size_t i = 0u; i < outer.expressions.size(); ++i) {
+            SubstituteInnerProjIntoOuterExpr(outer.expressions[i], inner.table_index,
+                                             inner.expressions, true);
+        }
+        unique_ptr<LogicalOperator> grand_child = std::move(inner.children[0]);
+        outer.children[0] = std::move(grand_child);
+        outer.types.clear();
+        outer.ResolveOperatorTypes();
+        ++collapsed_out;
+    }
+}
+
 } // namespace
 
 void RunGpuPostOptimizer(ClientContext &context,
@@ -1989,6 +2165,9 @@ void RunGpuPostOptimizer(ClientContext &context,
     bool root_became_filter = false;
     FoldSmallChunkGetMarkSemiToInExpr(plan, local_stats.small_in_joins_folded, root_became_filter,
                                       0);
+
+    // Pass 1.75: Collapse safe stacked PROJECTION chains so GPU pipeline fusion stays intact.
+    CollapseTrivialStackedProjections(plan, local_stats.projections_collapsed, 0);
 
     // Pass 2: GPU-cost-guided join reordering (place smaller/cheaper build side on RHS).
     const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(device_id);

@@ -9,6 +9,8 @@
 #include "abi/ops_dispatch.hpp"
 #include "storage/gpu_column_store_loader_internal.hpp"
 #include "abi/column_bridge.hpp"
+#include "abi/nested_column_bridge.hpp"
+#include "planner/expr_program_lowerer.hpp"
 #include "executor/composite_keys.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
@@ -520,9 +522,328 @@ bool RewriteExprRefsToCompactSlots(
     return ok;
 }
 
+bool IsTrivialProjNodeForFuse(const ExecNode &pn) {
+    for (size_t i = 0u; i < pn.expressions.size(); ++i) {
+        if (!pn.expressions[i]) {
+            return false;
+        }
+        const ExpressionClass cls = pn.expressions[i]->GetExpressionClass();
+        if (cls != ExpressionClass::BOUND_COLUMN_REF && cls != ExpressionClass::BOUND_REF &&
+            cls != ExpressionClass::BOUND_CONSTANT) {
+            return false;
+        }
+    }
+    return true;
+}
+
+uint32_t InlineFixedKeyRawBits(TenzzaDType dt) {
+    switch (dt) {
+    case TENZZA_DTYPE_BOOL: return 1u;
+    case TENZZA_DTYPE_I8:
+    case TENZZA_DTYPE_U8: return 8u;
+    case TENZZA_DTYPE_I16:
+    case TENZZA_DTYPE_U16: return 16u;
+    case TENZZA_DTYPE_I32:
+    case TENZZA_DTYPE_U32:
+    case TENZZA_DTYPE_F32: return 32u;
+    case TENZZA_DTYPE_I64:
+    case TENZZA_DTYPE_U64:
+    case TENZZA_DTYPE_F64: return 64u;
+    default: return 129u;
+    }
+}
+
+bool IsPipelineBreakerBaseNode(const ExecNode *base_node) {
+    if (!base_node) {
+        return false;
+    }
+    return base_node->kind != ExecNodeKind::SEQ_SCAN &&
+           base_node->kind != ExecNodeKind::DIRECT_STORAGE_SCAN &&
+           base_node->kind != ExecNodeKind::CHUNK_GET &&
+           base_node->kind != ExecNodeKind::DUMMY_SCAN &&
+           base_node->kind != ExecNodeKind::EXPRESSION_GET &&
+           base_node->kind != ExecNodeKind::EMPTY_RESULT;
+}
+
+DeviceColumn WrapDictCodesAsU32(const DeviceColumn &td, bool include_valid) {
+    DeviceColumn c;
+    c.logical_type = LogicalType::UINTEGER;
+    c.dtype = TENZZA_DTYPE_U32;
+    c.row_count = td.row_count;
+    c.device_id = td.device_id;
+    c.storage_kind = TENZZA_STORAGE_FLAT;
+    c.data = td.dict_codes.Share();
+    if (include_valid && !td.valid_bits.Empty()) {
+        c.valid_bits = td.valid_bits.Share();
+        c.has_nulls = true;
+    }
+    return c;
+}
+
+bool ExtractCanonicalLowCardDictOnGpu(ExecRuntimeState &state, const ExecNode &agg_node,
+                                      const DeviceColumn &src_col, bool is_bare,
+                                      DeviceColumn &td_out) {
+    static const uint32_t kMaxCard = 65536u;
+    if (src_col.dtype != TENZZA_DTYPE_VARCHAR || src_col.row_count == 0ULL) return false;
+    if (src_col.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
+        if (src_col.dict_cardinality == 0u || src_col.dict_cardinality > kMaxCard ||
+            src_col.DictCodesPtr() == nullptr) return false;
+        td_out = ShareColumn(src_col);
+        if (!td_out.dict_is_canonical || !td_out.dict_valid_bits.Empty() ||
+            td_out.dict_codes.Empty() ||
+            (td_out.valid_bits.Empty() && td_out.borrowed_valid_bits != nullptr)) {
+            td_out.dict_is_canonical = false;
+            td_out = CanonicalizeTransientDictOnGpu(td_out, state.device_id);
+        }
+        return td_out.IsTransientDict() && !td_out.dict_codes.Empty() &&
+               td_out.dict_cardinality > 0u && td_out.dict_cardinality <= kMaxCard;
+    }
+    if (src_col.storage_kind != TENZZA_STORAGE_VARCHAR_DICT_REF &&
+        src_col.storage_kind != TENZZA_STORAGE_VARCHAR_NATIVE_REF) return false;
+    const StringExprEngineApiTable &sapi = GetStringExprEngineApi();
+    if (!sapi.HasTransientDictApi()) return false;
+    if (src_col.storage_kind == TENZZA_STORAGE_VARCHAR_NATIVE_REF) {
+        bool verified_low_card = false;
+#ifdef TENZZA_PACKED_VARCHAR_130
+        const ExecNode *sc = (!agg_node.children.empty()) ? agg_node.children[0].get() : nullptr;
+        for (int h = 0; sc != nullptr && h < 16 &&
+                        (sc->kind == ExecNodeKind::PROJECTION || sc->kind == ExecNodeKind::FILTER);
+             ++h) {
+            sc = sc->children.empty() ? nullptr : sc->children[0].get();
+        }
+        StoreScanSource src;
+        if (sc != nullptr && sc->kind == ExecNodeKind::SEQ_SCAN &&
+            TryResolveStoreScanSource(state, *sc, src) && src.tz &&
+            src_col.ref_col_idx < src.tz->num_cols()) {
+            const uint32_t nrgs = src.tz->rg_count();
+            uint64_t sum_ents = 0ULL;
+            uint64_t max_ents = 0ULL;
+            bool all_dict = (nrgs > 0u);
+            for (uint32_t rg = 0u; all_dict && rg < nrgs; ++rg) {
+                const TzdbChunkDesc &cd = src.tz->chunk(src_col.ref_col_idx, rg);
+                if (cd.row_count == 0u) continue;
+                if (cd.inner_codec != TZDB_INNER_VARCHAR_CONSTANT &&
+                    cd.inner_codec != TZDB_INNER_VARCHAR_SORTED_FC_DICT &&
+                    cd.inner_codec != TZDB_INNER_VARCHAR_DICT_SUBSTREAM) {
+                    all_dict = false;
+                    break;
+                }
+                const uint64_t de = (cd.zone_map.distinct_count > 0ULL)
+                                        ? cd.zone_map.distinct_count
+                                        : static_cast<uint64_t>(cd.extra_u32_0);
+                max_ents = std::max<uint64_t>(max_ents, de);
+                sum_ents += de;
+            }
+            if (!all_dict || max_ents > kMaxCard || sum_ents > 262144ULL) return false;
+            verified_low_card = true;
+        }
+#endif
+        if (is_bare && !verified_low_card) return false;
+    }
+    TenzzaTransientDictOpDesc id_op;
+    std::memset(&id_op, 0, sizeof(id_op));
+    id_op.op_kind = static_cast<uint8_t>(TENZZA_TDICT_OP_IDENTITY);
+    const TenzzaColumnView src_view = src_col.MakeViewAllowIndexed();
+    TenzzaColumnView dst_view;
+    std::memset(&dst_view, 0, sizeof(dst_view));
+    uint8_t owns_codes = 0u;
+    if (sapi.expr_eval_transient_dict_string(&src_view, &id_op, 1u, 1u, &dst_view, &owns_codes,
+                                             state.device_id) != TENZZA_EXPR_OK) return false;
+    DeviceColumn dst;
+    dst.logical_type = src_col.logical_type;
+    dst.dtype = TENZZA_DTYPE_VARCHAR;
+    dst.row_count = (dst_view.row_count > 0ULL) ? dst_view.row_count : src_col.row_count;
+    dst.byte_count = dst_view.byte_count;
+    dst.has_nulls = (dst_view.has_nulls != 0u);
+    dst.device_id = state.device_id;
+    dst.storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
+    dst.dict_cardinality = dst_view.dict_cardinality;
+    dst.dict_is_canonical = (dst_view.dict_is_canonical != 0u);
+    dst.dict_is_sorted_lex = (dst_view.dict_is_sorted_lex != 0u);
+    const uint64_t card64 = static_cast<uint64_t>(dst_view.dict_cardinality);
+    if (dst_view.d_data != nullptr)
+        dst.data = DeviceBuffer::Adopt(
+            dst_view.d_data, std::max<uint64_t>(16ULL, dst_view.byte_count), state.device_id);
+    if (dst_view.d_offs != nullptr)
+        dst.offsets = DeviceBuffer::Adopt(
+            dst_view.d_offs, (card64 + 1ULL) * sizeof(uint32_t), state.device_id);
+    if (dst_view.d_lens != nullptr && card64 > 0ULL)
+        dst.lengths = DeviceBuffer::Adopt(
+            dst_view.d_lens, card64 * sizeof(uint32_t), state.device_id);
+    if (dst_view.d_dict_valid_bits != nullptr && card64 > 0ULL)
+        dst.dict_valid_bits = DeviceBuffer::Adopt(
+            const_cast<uint64_t *>(dst_view.d_dict_valid_bits),
+            BitmaskWordCount(card64) * sizeof(uint64_t), state.device_id);
+    if (dst_view.d_dict_codes != nullptr) {
+        if (owns_codes != 0u)
+            dst.dict_codes = DeviceBuffer::Adopt(
+                const_cast<uint32_t *>(dst_view.d_dict_codes),
+                dst.row_count * sizeof(uint32_t), state.device_id);
+        else
+            dst.borrowed_dict_codes = dst_view.d_dict_codes;
+    }
+    if (dst_view.d_valid_bits != nullptr) {
+        if (dst_view.d_valid_bits == src_view.d_valid_bits) {
+            dst.valid_bits = src_col.valid_bits.Share();
+            dst.borrowed_valid_bits = src_col.borrowed_valid_bits;
+        } else {
+            dst.valid_bits = DeviceBuffer::Adopt(
+                dst_view.d_valid_bits, BitmaskWordCount(dst.row_count) * sizeof(uint64_t),
+                state.device_id);
+        }
+    }
+    if (dst.dict_cardinality == 0u || dst.dict_cardinality > kMaxCard || dst.dict_codes.Empty())
+        return false;
+    td_out = std::move(dst);
+    return true;
+}
+
 } // namespace
 
 namespace ops_detail {
+
+DeviceColumn BuildMappedDictCodesOnGpu(ExecRuntimeState &state, const DeviceColumn &u32_codes,
+                                       uint32_t limit_u32, int32_t fallback_val, bool out_i32);
+
+bool LiftCanonicalTransientDictToU32Key(ExecRuntimeState &state, DeviceColumn td,
+                                        DeviceColumn &u32_key_out, DeviceColumn &dict_values_out,
+                                        uint32_t &dict_card_out, bool &has_restore_out);
+
+bool TryLiftDictGroupKeyOnGpu(ExecRuntimeState &state, const ExecNode &agg_node,
+                              const DeviceTable &input, const Expression &ke,
+                              DeviceColumn &key_col_out, DeviceColumn &dict_values_out,
+                              uint32_t &dict_card_out, bool &has_restore_out) {
+    has_restore_out = false;
+    dict_card_out = 0u;
+    if (ke.IsVolatile() || ke.HasSubquery() || ExprContainsErrorFunction(ke)) return false;
+    std::unordered_set<uint64_t> binds;
+    std::unordered_set<idx_t> refs;
+    bool bad = false;
+    if (!CollectExprRefsRecursive(ke, binds, refs, bad) || bad) return false;
+    size_t c_slot = std::numeric_limits<size_t>::max();
+    for (std::unordered_set<uint64_t>::const_iterator it = binds.begin(); it != binds.end(); ++it) {
+        size_t found = std::numeric_limits<size_t>::max();
+        for (size_t i = 0u; i < input.bindings.size() && i < input.columns.size(); ++i) {
+            if (PackBindingKey(input.bindings[i]) == *it) { found = i; break; }
+        }
+        if (found == std::numeric_limits<size_t>::max()) return false;
+        if (c_slot == std::numeric_limits<size_t>::max()) c_slot = found;
+        else if (c_slot != found) return false;
+    }
+    for (std::unordered_set<idx_t>::const_iterator it = refs.begin(); it != refs.end(); ++it) {
+        if (*it >= input.columns.size()) return false;
+        if (c_slot == std::numeric_limits<size_t>::max()) c_slot = static_cast<size_t>(*it);
+        else if (c_slot != static_cast<size_t>(*it)) return false;
+    }
+    if (c_slot >= input.columns.size()) return false;
+    const DeviceColumn &src_col = input.columns[c_slot];
+    if (src_col.dtype != TENZZA_DTYPE_VARCHAR || src_col.row_count != input.row_count) return false;
+    const bool is_bare = IsBareColumnOrBoundRef(ke) && (ke.return_type == src_col.logical_type);
+    DeviceColumn src_dict;
+    if (!ExtractCanonicalLowCardDictOnGpu(state, agg_node, src_col, is_bare, src_dict)) return false;
+    if (is_bare) {
+        return LiftCanonicalTransientDictToU32Key(state, std::move(src_dict), key_col_out,
+                                                  dict_values_out, dict_card_out, has_restore_out);
+    }
+    const uint32_t d_cnt = src_dict.dict_cardinality;
+    const bool src_has_nulls = src_dict.has_nulls;
+    DeviceColumn dict_flat;
+    dict_flat.logical_type = src_dict.logical_type;
+    dict_flat.dtype = TENZZA_DTYPE_VARCHAR;
+    dict_flat.row_count = d_cnt;
+    dict_flat.byte_count = src_dict.byte_count;
+    dict_flat.device_id = state.device_id;
+    dict_flat.storage_kind = TENZZA_STORAGE_FLAT;
+    dict_flat.data = src_dict.data.Share();
+    dict_flat.offsets = src_dict.offsets.Share();
+    dict_flat.lengths = src_dict.lengths.Share();
+    if (src_has_nulls) {
+        std::vector<int32_t> h_ids(static_cast<size_t>(d_cnt) + 1u);
+        for (uint32_t i = 0u; i < d_cnt; ++i) h_ids[i] = static_cast<int32_t>(i);
+        h_ids[d_cnt] = -1;
+        DeviceBuffer d_ids(h_ids.size() * sizeof(int32_t), state.device_id);
+        d_ids.CopyFromHost(&h_ids[0], h_ids.size() * sizeof(int32_t));
+        dict_flat = GatherColumn(dict_flat, d_ids.As<int32_t>(), h_ids.size(), true,
+                                 state.device_id);
+    }
+    const uint64_t d_ext = dict_flat.row_count;
+    DeviceTable tiny_tbl;
+    tiny_tbl.row_count = d_ext;
+    tiny_tbl.device_id = state.device_id;
+    tiny_tbl.bindings = input.bindings;
+    tiny_tbl.columns.resize(input.columns.size());
+    for (size_t i = 0u; i < input.columns.size(); ++i) {
+        if (i == c_slot) {
+            tiny_tbl.columns[i] = std::move(dict_flat);
+        } else {
+            tiny_tbl.columns[i].logical_type = input.columns[i].logical_type;
+            tiny_tbl.columns[i].dtype = input.columns[i].dtype;
+            tiny_tbl.columns[i].row_count = d_ext;
+            tiny_tbl.columns[i].device_id = state.device_id;
+        }
+    }
+    DeviceColumn eval_dict;
+    try {
+        eval_dict = EvaluateExprOnGpu(state, tiny_tbl, ke, ExprLoweringSite::GROUP_BY_KEY);
+    } catch (const Exception &) {
+        return false;
+    }
+    if (eval_dict.IsNativeNested() || eval_dict.row_count != d_ext) return false;
+    if (eval_dict.IsStoreRef() || eval_dict.IsTransientDict()) {
+        EnsureFlatOnGpu(eval_dict, state.device_id);
+    }
+    bool null_maps_to_null = true;
+    if (src_has_nulls) {
+        if (!eval_dict.has_nulls || eval_dict.valid_bits.Empty()) {
+            null_maps_to_null = false;
+        } else {
+            std::vector<uint64_t> h_vb(BitmaskWordCount(d_ext), 0ULL);
+            eval_dict.valid_bits.CopyToHost(&h_vb[0], h_vb.size() * sizeof(uint64_t));
+            null_maps_to_null = (((h_vb[d_cnt >> 6] >> (d_cnt & 63u)) & 1ULL) == 0ULL);
+        }
+    }
+    DeviceColumn src_u32 = WrapDictCodesAsU32(src_dict, true);
+    if (eval_dict.dtype != TENZZA_DTYPE_VARCHAR) {
+        if (!src_has_nulls) {
+            key_col_out = GatherColumn(eval_dict, src_dict.dict_codes.As<int32_t>(),
+                                       input.row_count, false, state.device_id);
+        } else {
+            DeviceColumn idx_i32 = BuildMappedDictCodesOnGpu(
+                state, src_u32, d_cnt, null_maps_to_null ? -1 : static_cast<int32_t>(d_cnt), true);
+            key_col_out = GatherColumn(eval_dict, idx_i32.data.As<int32_t>(), input.row_count,
+                                       null_maps_to_null, state.device_id);
+        }
+        return true;
+    }
+    DeviceColumn tmp_td;
+    tmp_td.logical_type = eval_dict.logical_type;
+    tmp_td.dtype = TENZZA_DTYPE_VARCHAR;
+    tmp_td.row_count = input.row_count;
+    tmp_td.byte_count = eval_dict.byte_count;
+    tmp_td.device_id = state.device_id;
+    tmp_td.storage_kind = TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT;
+    tmp_td.dict_is_canonical = false;
+    tmp_td.data = eval_dict.data.Share();
+    tmp_td.offsets = eval_dict.offsets.Share();
+    tmp_td.lengths = eval_dict.lengths.Share();
+    if (eval_dict.has_nulls && !eval_dict.valid_bits.Empty()) {
+        tmp_td.dict_valid_bits = eval_dict.valid_bits.Share();
+    }
+    if (src_has_nulls && !null_maps_to_null) {
+        DeviceColumn mapped = BuildMappedDictCodesOnGpu(
+            state, src_u32, d_cnt, static_cast<int32_t>(d_cnt), false);
+        tmp_td.dict_cardinality = d_cnt + 1u;
+        tmp_td.dict_codes = mapped.data.Share();
+        tmp_td.has_nulls = eval_dict.has_nulls;
+    } else {
+        tmp_td.dict_cardinality = d_cnt;
+        tmp_td.dict_codes = src_dict.dict_codes.Share();
+        tmp_td.valid_bits = src_dict.valid_bits.Share();
+        tmp_td.has_nulls = src_dict.has_nulls || eval_dict.has_nulls;
+    }
+    return LiftCanonicalTransientDictToU32Key(state, std::move(tmp_td), key_col_out,
+                                              dict_values_out, dict_card_out, has_restore_out);
+}
 
 // Single-pass F1/F2 inline E3 bytecode fusion over `[PROJECTION]* -> [FILTER]? -> base_node`
 // (both resident GpuColumnStore / `.tzdb` scans and generic GPU child tables), passing fixed-width
@@ -706,13 +1027,19 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         }
     }
 
-    // Peel 0..4 PROJECTION layers and an optional FILTER node below AGGREGATE.
+    // Peel arbitrary-depth trivial PROJECTION chains (<= 64 total, <= 4 non-trivial) and
+    // stacked FILTER* nodes below AGGREGATE so stacked projections never fragment GPU fusion.
     std::vector<const ExecNode *> proj_chain;
+    size_t non_trivial_projs = 0u;
     const ExecNode *cur = node.children[0].get();
-    while (cur != nullptr && cur->kind == ExecNodeKind::PROJECTION && proj_chain.size() < 4u) {
+    while (cur != nullptr && cur->kind == ExecNodeKind::PROJECTION && proj_chain.size() < 64u) {
         if (cur->children.size() != 1u || !cur->children[0] ||
             cur->expressions.size() != cur->output_bindings.size()) {
             return false;
+        }
+        const bool trivial_proj = IsTrivialProjNodeForFuse(*cur);
+        if (!trivial_proj && non_trivial_projs >= 4u) {
+            break;
         }
         for (size_t i = 0u; i < cur->expressions.size(); ++i) {
             if (!cur->expressions[i]) {
@@ -723,14 +1050,21 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                 ExprContainsErrorFunction(*cur->expressions[i])) {
                 return false;
             }
+        }
+        if (!trivial_proj) {
+            ++non_trivial_projs;
         }
         proj_chain.push_back(cur);
         cur = cur->children[0].get();
     }
 
-    const ExecNode *mid_filter = nullptr;
-    if (cur != nullptr && cur->kind == ExecNodeKind::FILTER && cur->children.size() == 1u &&
-        cur->children[0]) {
+    std::vector<const ExecNode *> mid_filters;
+    while (cur != nullptr && cur->kind == ExecNodeKind::FILTER && cur->children.size() == 1u &&
+           cur->children[0] && mid_filters.size() < 8u) {
+        if (!mid_filters.empty() &&
+            (!mid_filters.back()->projection_map.empty() || !cur->projection_map.empty())) {
+            break;
+        }
         for (size_t i = 0u; i < cur->expressions.size(); ++i) {
             if (!cur->expressions[i]) {
                 return false;
@@ -741,9 +1075,10 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                 return false;
             }
         }
-        mid_filter = cur;
+        mid_filters.push_back(cur);
         cur = cur->children[0].get();
     }
+    const ExecNode *mid_filter = mid_filters.empty() ? nullptr : mid_filters[0];
     if (!cur) {
         return false;
     }
@@ -957,10 +1292,11 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
             return true;
         };
 
-        // 3. Stacked FILTER node expressions (evaluated BEFORE mid_filter->projection_map).
-        if (mid_filter != nullptr && !mid_filter->expressions.empty()) {
-            for (size_t i = 0u; i < mid_filter->expressions.size(); ++i) {
-                unique_ptr<Expression> cp = mid_filter->expressions[i]->Copy();
+        // 3. Stacked FILTER* node expressions (evaluated BEFORE mid_filter->projection_map).
+        for (size_t fi = 0u; fi < mid_filters.size(); ++fi) {
+            const ExecNode *mf = mid_filters[fi];
+            for (size_t i = 0u; i < mf->expressions.size(); ++i) {
+                unique_ptr<Expression> cp = mf->expressions[i]->Copy();
                 if (!RewriteExprRefsToCompactSlots(cp, scan_bind_to_idx, scan_out_specs.size(),
                                                    nullptr, alloc_store_scan_slot)) {
                     return false;
@@ -1036,9 +1372,10 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         for (size_t i = 0u; i < base_node->output_bindings.size(); ++i) {
             base_bind_to_idx[PackBindingKey(base_node->output_bindings[i])] = i;
         }
-        if (mid_filter != nullptr && !mid_filter->expressions.empty()) {
-            for (size_t i = 0u; i < mid_filter->expressions.size(); ++i) {
-                unique_ptr<Expression> cp = mid_filter->expressions[i]->Copy();
+        for (size_t fi = 0u; fi < mid_filters.size(); ++fi) {
+            const ExecNode *mf = mid_filters[fi];
+            for (size_t i = 0u; i < mf->expressions.size(); ++i) {
+                unique_ptr<Expression> cp = mf->expressions[i]->Copy();
                 if (!RewriteExprRefsToCompactSlots(cp, base_bind_to_idx,
                                                    base_node->output_types.size(), nullptr,
                                                    alloc_generic_slot)) {
@@ -1107,7 +1444,7 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                                                         /*require_bool_out=*/true, filter_prog);
         }
         if (!lowered_ok) {
-            if (use_store_scan) {
+            if (use_store_scan && mid_filters.size() <= 1u) {
                 deferred_non_e3_store_filter = true;
                 filter_prog = InlineE3SlotProgram();
             } else if (!proj_chain.empty() && mid_filter != nullptr) {
@@ -1127,7 +1464,8 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     std::vector<idx_t> plain_key_slots(num_keys, 0);
     bool any_inline_key = false;
     bool any_deferred_compress_key = false;
-    bool all_keys_f2_fixed64 = (num_keys >= 1u && num_keys <= 2u);
+    bool all_keys_f2_fixed64 = (num_keys >= 1u && num_keys <= 8u);
+    uint32_t total_f2_key_bits = 0u;
     for (size_t k = 0u; k < num_keys; ++k) {
         const Expression &ke = *inlined_keys[k];
         if (ke.GetExpressionClass() == ExpressionClass::BOUND_REF) {
@@ -1138,6 +1476,8 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                 if (!TryMapLogicalTypeToBridgeDType(br.return_type, kdt) ||
                     !IsInlineE3Fixed64DType(kdt)) {
                     all_keys_f2_fixed64 = false;
+                } else {
+                    total_f2_key_bits += InlineFixedKeyRawBits(kdt);
                 }
                 continue;
             }
@@ -1252,6 +1592,8 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                             if (!TryMapLogicalTypeToBridgeDType(br.return_type, raw_dt) ||
                                 !IsInlineE3Fixed64DType(raw_dt)) {
                                 all_keys_f2_fixed64 = false;
+                            } else {
+                                total_f2_key_bits += InlineFixedKeyRawBits(raw_dt);
                             }
                             plain_key_slots[k] = br.index;
                             deferred_compress_progs[k] = std::move(def_prog);
@@ -1279,6 +1621,11 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         if (!TryMapLogicalTypeToBridgeDType(node.output_types[k], exp_kdt) ||
             exp_kdt != key_progs[k].out_dtype) {
             return false;
+        }
+        if (!IsInlineE3Fixed64DType(exp_kdt)) {
+            all_keys_f2_fixed64 = false;
+        } else {
+            total_f2_key_bits += InlineFixedKeyRawBits(exp_kdt);
         }
         any_inline_key = true;
     }
@@ -1360,8 +1707,8 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
 
     // Route strictly to proven fast native paths:
     //  - Path F1 (ungrouped A0 single-pass register-fused)
-    //  - Path F2 (grouped 1..2 fixed keys, <=8 aggs, single-pass register-fused)
-    //  - Path F2-TopK (low/medium-NDV grouped Top-K / LIMIT via single-pass F2 + tiny GPU SortV2)
+    //  - Path F2 (grouped 1..8 fixed keys <=128 packed bits, <=8 aggs, single-pass / N-key bit-packed)
+    //  - Path F2-TopK (low/medium-NDV grouped Top-K / LIMIT via F2 + tiny GPU SortV2)
     //  - Path F-Bitmask / Deferred-A7 / Inline-Len (inline E3 filter -> bitmask with precomputed
     //    popcnt & selective <25% compaction, direct zero-copy A7 with post-agg deferred key
     //    compression, or direct zero-copy VARCHAR length val_transform without materialization)
@@ -1374,7 +1721,8 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
         !state.disable_specializations && state.forced_variant.empty()) {
         return false;
     }
-    const bool can_f2_shape = (num_keys >= 1u && num_keys <= 2u) && all_keys_f2_fixed64 &&
+    const bool can_f2_shape = (num_keys >= 1u && num_keys <= 8u) && all_keys_f2_fixed64 &&
+                              (num_keys <= 2u || total_f2_key_bits <= 128u) &&
                               eff_num_aggs <= 8u && !any_var && !any_varchar_plain_agg &&
                               !any_i128_mm_agg && !any_inline_distinct;
     const bool can_f2_direct =
@@ -1958,8 +2306,28 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
     if (override_opts != nullptr) {
         eff_opts = *override_opts;
     }
+    const uint64_t observed_rows =
+        (base_table.has_filter_bitmask && base_table.has_filter_surviving_count &&
+         base_table.filter_surviving_count <= base_table.row_count)
+            ? base_table.filter_surviving_count
+            : base_table.row_count;
+    const bool is_breaker_base = IsPipelineBreakerBaseNode(base_node);
     if (eff_opts.estimated_ndv == 0ULL && num_keys > 0u) {
-        eff_opts.estimated_ndv = EstimateGroupedAggNdv(state, node, base_table.row_count);
+        if (is_breaker_base && observed_rows >= 262144ULL) {
+            std::vector<const Expression *> kexprs;
+            kexprs.reserve(num_keys);
+            for (size_t k = 0u; k < num_keys; ++k) {
+                kexprs.push_back(node.groups[k].get());
+            }
+            const ExecNode *ch =
+                (!node.children.empty() && node.children[0]) ? node.children[0].get() : nullptr;
+            eff_opts.estimated_ndv = EstimateKeyExprsNdv(state, ch, kexprs, observed_rows, 0ULL);
+        } else {
+            eff_opts.estimated_ndv = EstimateGroupedAggNdv(state, node, observed_rows);
+        }
+    }
+    if (eff_opts.estimated_ndv > observed_rows) {
+        eff_opts.estimated_ndv = observed_rows;
     }
     const bool use_f2_topk =
         can_f2_topk &&

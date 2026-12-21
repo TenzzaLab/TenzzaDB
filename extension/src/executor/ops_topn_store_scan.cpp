@@ -923,7 +923,7 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
     // are already resident in GpuColumnStore for a bounded Top-K (skips 400 MiB d_surv_ids +
     // 100M-row select_nonzero + sort-key gather via direct WhereValidKernel bitmask packing).
     const bool bounded_hot_topk =
-        ord_all_resident && src.total_rows >= 262144ULL && offset_m <= 65536ULL &&
+        ord_all_resident && src.total_rows >= 131072ULL && offset_m <= 65536ULL &&
         limit_k <= 65536ULL - offset_m;
     const bool try_filtered_sort_direct =
         has_any_filter && filtered_sort_api.Available() && !orders_have_error_fn &&
@@ -969,9 +969,11 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
                 topn_node.output_types, topn_node.output_bindings, state.device_id);
             return true;
         }
+        // Compact fixed-key Top-K only when BOTH highly selective (<6.25%) and compact (<=4M rows);
+        // otherwise pass the Mode F0 E5 filter bitmask straight to multi_key_filtered with zero compaction.
         const bool prefer_compact_fixed_topn =
-            have_pop && !ord_has_varchar &&
-            (pop_surv <= 4194304ULL || pop_surv * 16ULL < src.total_rows);
+            have_pop && !ord_has_varchar && pop_surv <= 4194304ULL &&
+            pop_surv * 16ULL < src.total_rows;
 
         std::vector<DeviceColumn> ord_in_cols;
         if (!prefer_compact_fixed_topn &&
