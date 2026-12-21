@@ -4,6 +4,7 @@
 #include "ops/agg/grouped_agg_internal.hpp"
 #include "ops/agg/agg_fast16_eval.hpp"
 #include "ops/agg/agg_tiny_alu_device.hpp"
+#include "expr/jit_codegen/fused_agg_jit.hpp"
 
 namespace tenzza::agg {
 namespace {
@@ -1089,6 +1090,13 @@ extern "C" int32_t tenzza_agg_eval_fused(
     if (plan->variant_hint < TENZZA_AGG_VARIANT_AUTO ||
         plan->variant_hint > TENZZA_AGG_VARIANT_L2_RADIX_BITMASK_DISTINCT) {
         return TENZZA_AGG_ERR_INVALID_ARG;
+    }
+
+    if (fused_expr_or_null != nullptr) {
+        bool e5_handled = false;
+        const TenzzaAggStatus e5_st = tenzza::jit::TryRunE5FusedAgg(
+            input_table, plan, fused_expr_or_null, result_inout, device_id, &e5_handled);
+        if (e5_handled) return static_cast<int32_t>(e5_st);
     }
 
     // Collect effective filter / key / agg expression programs & custom column arrays.
