@@ -695,7 +695,6 @@ void PrepareNestedExtAggRewrite(ExecRuntimeState &state, const DeviceTable &work
     }
 }
 
-namespace ops_detail {
 
 static uint64_t EstimateFixedDTypeOutBytes(TenzzaDType dt) {
     switch (dt) {
@@ -775,7 +774,6 @@ uint64_t ComputeSafeHighCardGroupCap(int32_t device_id, uint64_t eff_input_rows,
     return std::min<uint64_t>(max_possible, std::max<uint64_t>(initial_floor, target));
 }
 
-} // namespace ops_detail
 
 void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_table,
                             const std::vector<TenzzaAggKeySpec> &key_specs,
