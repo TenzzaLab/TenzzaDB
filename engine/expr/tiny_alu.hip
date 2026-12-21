@@ -7,6 +7,7 @@
 
 #include "tenzza_expr_api.h"
 #include "expr/tiny_alu_device.hpp"
+#include "expr/jit_codegen/fused_agg_jit.hpp"
 #include "runtime/scratch_arena_pool.hpp"
 
 #include <atomic>
@@ -457,6 +458,20 @@ extern "C" int32_t tenzza_expr_eval_tiny_alu(const TenzzaExprProgramDesc *progra
         (dst_out->d_data == nullptr && program->output_dtype == TENZZA_DTYPE_BOOL &&
          dst_out->d_valid_bits != nullptr);
     if (!bitmask_out && dst_out->d_data == nullptr) return TENZZA_EXPR_ERR_INVALID_ARG;
+
+    if (bitmask_out) {
+        bool e5_handled = false;
+        const TenzzaExprStatus e5_st = tenzza::jit::TryRunE5BitmaskFilter(
+            program, inputs, num_inputs, row_count, d_filter_bits_or_null,
+            dst_out->d_valid_bits, device_id, nullptr, &e5_handled);
+        if (e5_handled) {
+            if (e5_st == TENZZA_EXPR_OK) {
+                dst_out->row_count = row_count;
+                dst_out->has_nulls = 0u;
+            }
+            return static_cast<int32_t>(e5_st);
+        }
+    }
 
     // Densely remap referenced TENZZA_EOP_COLUMN indices into 0..num_used-1 (<= 8 inputs)
     // so wide tables with >8 columns still run on TinyAlu V2 whenever <=8 columns are read.

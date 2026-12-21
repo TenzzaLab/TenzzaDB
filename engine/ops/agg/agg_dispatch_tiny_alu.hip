@@ -1060,6 +1060,15 @@ extern "C" int32_t tenzza_agg_eval(const TenzzaTableDesc *input_table,
     result_inout->partitions_processed = 0u;
     result_inout->peak_scratch_bytes = 0ULL;
 
+    if (input_table->row_count >= 2000000ULL && plan->has_limit == 0u &&
+        plan->num_keys > 0u && plan->num_keys <= 2u && plan->num_aggs <= 8u &&
+        plan->variant_hint == TENZZA_AGG_VARIANT_AUTO) {
+        bool e5_handled = false;
+        const TenzzaAggStatus e5_st = tenzza::jit::TryRunE5FusedAgg(
+            input_table, plan, nullptr, result_inout, device_id, &e5_handled);
+        if (e5_handled) return static_cast<int32_t>(e5_st);
+    }
+
     ScratchBudgetTracker tracker{};
     tracker.budget_bytes = plan->vram_budget_bytes;
 
@@ -1693,8 +1702,36 @@ extern "C" int32_t tenzza_agg_eval_fused(
         };
 
         bool filter_done = false;
-        // Fast Zero-Unpack TinyAlu filter-to-bitmask path (reads FIXED_COMP directly).
+        // Fast E5 JIT compiled direct-to-bitmask filter path (FLAT + FIXED_COMP).
         {
+            bool e5_fhandled = false;
+            uint64_t e5_pass = 0ULL;
+            const TenzzaExprStatus e5_fst = tenzza::jit::TryRunE5BitmaskFilter(
+                fprog, fcols, fnum_cols, rows, plan->d_global_filter_bitmask_or_null,
+                d_filt_bitmask.As<uint64_t>(), device_id, &e5_pass, &e5_fhandled);
+            if (e5_fhandled) {
+                if (e5_fst == TENZZA_EXPR_OVERFLOW_OUT_OF_RANGE) {
+                    PropagateExternalOverflow(fb_ctx.caller_stream, fb_ctx);
+                    return TENZZA_AGG_ERR_OVERFLOW;
+                }
+                if (e5_fst != TENZZA_EXPR_OK) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                auto sc_c = tenzza::runtime::arena_pool::ArenaPool().Acquire(
+                    tenzza::runtime::arena_pool::ExecLane::FAST, 4096u, device_id);
+                if (sc_c && sc_c.Ensure(4096u, 256u, device_id)) {
+                    DefaultStreamFence cfence;
+                    if (cfence.Wait(sc_c.stream(), fb_ctx.caller_stream)) {
+                        BumpAlloc cba(sc_c.d_base(), sc_c.d_cap());
+                        auto *d_ccur = cba.Alloc<uint32_t>(1u);
+                        if (d_ccur) {
+                            (void)compact_selective_on_stream(sc_c.stream(), d_ccur, e5_pass);
+                        }
+                    }
+                }
+                filter_done = true;
+            }
+        }
+        // Fast Zero-Unpack TinyAlu filter-to-bitmask path (reads FIXED_COMP directly).
+        if (!filter_done) {
             TinyCompColTable fcomp_tbl{};
             TinyFilterDevPlan h_fplan{};
             std::vector<std::shared_ptr<void>> fpins;
