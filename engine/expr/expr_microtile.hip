@@ -490,7 +490,7 @@ __global__ void EvalMicroTileKernel(const TenzzaExprProgramDesc *d_prog,
             const auto *dc_u = reinterpret_cast<const uint32_t *>(d_comp_inputs);
             for (uint32_t i = tid; i < comp_words; i += kBlockThreads) sc_u[i] = dc_u[i];
         }
-        __syncthreads();
+        tenzza::expr::InitBlockFixedSegCache(s_seg_cache);
     }
 
     if (pass_mode == 1u && blockIdx.x == 0u && tid == 0u) {

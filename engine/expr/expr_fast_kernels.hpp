@@ -614,6 +614,9 @@ __global__ void EvalVmFastSharedKernel(const TenzzaExprProgramDesc *__restrict__
     __shared__ uint32_t s_warp_masks[2][8];
 
     LoadSharedProgramAndCols(d_prog, d_meta, d_cols, num_inputs, s_prog, s_meta, s_cols);
+    if (has_compressed != 0u) {
+        tenzza::expr::InitBlockFixedSegCache(s_seg_cache);
+    }
 
     const uint32_t tid = threadIdx.x;
     const uint8_t out_dt = s_prog.output_dtype;

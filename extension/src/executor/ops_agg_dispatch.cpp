@@ -1018,10 +1018,10 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
 
     if (!precomputed_input_or_null) {
         DeviceTable fast;
-        if (!has_limit_opt && !captured_work_out && state.forced_variant.empty() &&
-            TryExecuteExtendedOrGroupingSetsAggregate(state, node, fast)) return fast;
         if (TryExecuteFusedExprAggregate(state, node, override_opts, captured_work_out, fast))
             return fast;
+        if (!has_limit_opt && !captured_work_out && state.forced_variant.empty() &&
+            TryExecuteExtendedOrGroupingSetsAggregate(state, node, fast)) return fast;
     }
 
 #ifdef TENZZA_PACKED_VARCHAR_130

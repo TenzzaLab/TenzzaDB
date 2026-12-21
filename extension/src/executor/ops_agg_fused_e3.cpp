@@ -130,7 +130,7 @@ bool IsInlineE3ExprSafe(const Expression &expr) {
             if (i == 0u && fn.children[i]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
                 fn.children[i]->return_type.id() == LogicalTypeId::VARCHAR &&
                 (lname == "date_trunc" || lname == "datetrunc" || lname == "date_part" ||
-                 lname == "datepart")) {
+                 lname == "datepart" || lname == "extract")) {
                 continue;
             }
             if (!IsInlineE3ExprSafe(*fn.children[i])) {
