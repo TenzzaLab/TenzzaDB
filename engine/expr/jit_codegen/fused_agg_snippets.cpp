@@ -53,8 +53,9 @@ struct FlatColArg { const void* data; const void* valid; };
 struct CompColArg { const void* d_segs; const Byte* d_payload; const Word* d_valid; const uint32_t* d_rle_prefix; uint32_t num_segs, _pad; };
 struct KernelCols {
     const FlatColArg* d_flat; const CompColArg* d_comp; const Word* const* d_agg_filter;
-    const uint32_t* d_sip_bloom_words; Word sip_bloom_word_mask;
-    uint32_t num_flat, num_comp, num_agg_filters, _pad;
+    const uint32_t* d_sip_bloom_words; Word sip_bloom_num_blocks;
+    Int sip_min_i64; Int sip_max_i64;
+    uint32_t num_flat, num_comp, num_agg_filters, sip_has_zonemap;
 };
 )rtc";
 
@@ -137,13 +138,18 @@ __device__ __forceinline__ Word combineHash64(Word s, Word v) { return splitMix6
 )rtc";
 
 const char kDevSipBloom[] = R"rtc(
-__device__ __forceinline__ bool sipBloomTest(const uint32_t* words, Word word_mask, Word key) {
-    if (!words) return true;
-    const Word h1 = splitMix64(key);
-    const Word h2 = splitMix64(h1 ^ 0xA24BAED4963EE407ULL);
-    const Word w0 = (h1 >> 5u) & word_mask, w1 = (h2 >> 5u) & word_mask;
-    return (((words[w0] >> (uint32_t(h1) & 31u)) & 1u) != 0u) &&
-           (((words[w1] >> (uint32_t(h2) & 31u)) & 1u) != 0u);
+__device__ __forceinline__ bool sipBloomTest(const uint32_t* words, Word num_blocks, Word kh) {
+    if (!words || num_blocks == 0ULL) return true;
+    Word h = combineHash64(0x243F6A8885A308D3ULL, kh);
+    if (h == 0ULL) h = 1ULL;
+    const uint32_t* base = words + (h % num_blocks) * 16ULL;
+    const Word h2 = splitMix64(h ^ 0xA24BAED4963EE407ULL);
+    const uint32_t b0 = uint32_t(h & 511ULL), b1 = uint32_t((h >> 16u) & 511ULL);
+    const uint32_t b2 = uint32_t(h2 & 511ULL), b3 = uint32_t((h2 >> 16u) & 511ULL);
+    return (((base[b0 >> 5u] >> (b0 & 31u)) & 1u) != 0u) &&
+           (((base[b1 >> 5u] >> (b1 & 31u)) & 1u) != 0u) &&
+           (((base[b2 >> 5u] >> (b2 & 31u)) & 1u) != 0u) &&
+           (((base[b3 >> 5u] >> (b3 & 31u)) & 1u) != 0u);
 }
 )rtc";
 

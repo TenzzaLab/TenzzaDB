@@ -15,15 +15,27 @@ namespace tenzza::jit {
 
 class CompiledJitModule;
 
+// Optional live Join SIP 512-bit Blocked Bloom + signed-I64 ZoneMap pushdown descriptor.
+struct FusedSipBloomDesc {
+    const uint32_t *d_bloom_words = nullptr; // uint32_t[num_blocks * 16] (512-bit cache-line blocks)
+    uint64_t num_blocks = 0ULL;
+    int64_t min_i64 = 0LL;
+    int64_t max_i64 = 0LL;
+    uint32_t key_col_idx = TENZZA_NO_COL;    // input column index to probe
+    uint32_t has_zonemap = 0u;               // 1 iff min_i64/max_i64 active for signed int keys
+};
+
 // Optional extended plan descriptor supporting fused SIP Bloom pushdown inside E5 scan+filter(+agg).
 struct FusedAggPlan {
     const TenzzaTableDesc *input_table = nullptr;
     const TenzzaAggPlanDesc *plan = nullptr;
     const TenzzaAggFusedExprInput *fused_expr_or_null = nullptr;
-    const uint32_t *d_sip_bloom_words_or_null = nullptr; // optional power-of-2 word-masked bloom filter
-    uint64_t sip_bloom_word_mask = 0ULL;                 // (num_words - 1) mask
+    const uint32_t *d_sip_bloom_words_or_null = nullptr; // optional 512-bit blocked bloom filter
+    uint64_t sip_bloom_num_blocks = 0ULL;                // number of 512-bit (16x u32) blocks
+    int64_t sip_min_i64 = 0LL;                           // optional signed I64 ZoneMap min
+    int64_t sip_max_i64 = 0LL;                           // optional signed I64 ZoneMap max
     uint32_t sip_key_col_idx = TENZZA_NO_COL;            // input_table column index to probe
-    uint32_t _pad = 0u;
+    uint32_t sip_has_zonemap = 0u;                       // 1 iff sip_min_i64/sip_max_i64 active
 };
 
 // Attempts whole-stage E5 JIT execution for fused scan + compressed read + filter +
@@ -64,7 +76,8 @@ TenzzaExprStatus TryRunE5BitmaskFilter(
     uint64_t *dst_bits,
     int32_t device_id,
     uint64_t *out_popcount_or_null,
-    bool *out_handled);
+    bool *out_handled,
+    const FusedSipBloomDesc *sip_bloom_or_null = nullptr);
 
 // ---------------------------------------------------------------------------
 // Internal Host/Device ABI & Structural IR (shared by fused_agg_* & fused_filter_jit)
@@ -121,20 +134,25 @@ struct FusedKernelCols {
     const FusedCompColArg *d_comp;
     const uint64_t *const *d_agg_filter;
     const uint32_t *d_sip_bloom_words;
-    uint64_t sip_bloom_word_mask;
+    uint64_t sip_bloom_num_blocks;
+    int64_t sip_min_i64;
+    int64_t sip_max_i64;
     uint32_t num_flat;
     uint32_t num_comp;
     uint32_t num_agg_filters;
-    uint32_t _pad;
+    uint32_t sip_has_zonemap;
 };
-static_assert(sizeof(FusedKernelCols) == 56u, "FusedKernelCols ABI size mismatch with JIT struct");
+static_assert(sizeof(FusedKernelCols) == 72u, "FusedKernelCols ABI size mismatch with JIT struct");
 
 struct FusedKernelColsHost {
     std::vector<FusedFlatColArg> flat;
     std::vector<FusedCompColArg> comp;
     std::vector<const uint64_t *> agg_filter;
     const uint32_t *d_sip_bloom_words = nullptr;
-    uint64_t sip_bloom_word_mask = 0ULL;
+    uint64_t sip_bloom_num_blocks = 0ULL;
+    int64_t sip_min_i64 = 0LL;
+    int64_t sip_max_i64 = 0LL;
+    uint32_t sip_has_zonemap = 0u;
 };
 
 // Per-block partial aggregate state for Mode A0 (32 bytes, 8B aligned).
@@ -171,6 +189,28 @@ struct FusedColDesc {
     uint16_t comp_slot = kFusedInvalidColIdx; // 0..num_comp_cols-1 if CompressedFixed
     uint16_t _pad = 0u;
 };
+
+// Never accept DictCodeU32 / VARCHAR or non-scalar dtypes for SIP Bloom (join_bloom_build hashes UTF-8).
+inline constexpr bool IsSipBloomColEligible(const FusedColDesc &cd) {
+    if (cd.storage_kind == FusedColStorageKind::DictCodeU32) return false;
+    switch (cd.dtype) {
+    case TENZZA_DTYPE_I8:
+    case TENZZA_DTYPE_I16:
+    case TENZZA_DTYPE_I32:
+    case TENZZA_DTYPE_I64:
+    case TENZZA_DTYPE_U8:
+    case TENZZA_DTYPE_U16:
+    case TENZZA_DTYPE_U32:
+    case TENZZA_DTYPE_U64:
+    case TENZZA_DTYPE_BOOL:
+    case TENZZA_DTYPE_F32:
+    case TENZZA_DTYPE_F64:
+    case TENZZA_DTYPE_I128:
+        return true;
+    default:
+        return false;
+    }
+}
 
 // Purely structural expression instruction (literal values extracted into FusedAggLiteralPack).
 struct FusedExprInstrIR {
@@ -233,7 +273,7 @@ struct FusedAggItemIR {
     uint8_t has_agg_filter = 0u;
     uint8_t input_nullable = 0u;
     uint8_t smem_mode = 0u; // 0=full, 1=narrow64+cnt, 2=narrow64_share_cstar, 3=f64_share_cstar
-    uint8_t _pad0 = 0u;
+    uint8_t checked_i128 = 0u; // 1 iff SUM_CHECKED_I128 or AVG_CHECKED_I128 (safe_hi order guard)
     uint16_t unified_col_idx = kFusedInvalidColIdx;
     uint16_t smem_word_off = 0u;
     FusedExprIR expr;

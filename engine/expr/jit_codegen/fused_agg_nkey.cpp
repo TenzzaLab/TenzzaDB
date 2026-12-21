@@ -479,17 +479,46 @@ void EmitSipBloomCheck(const FusedAggStructuralIR &ir, const string &indent,
     if (ir.has_sip_bloom == 0u || ir.sip_unified_col_idx >= ir.cols.size()) return;
     const uint32_t sc = ir.sip_unified_col_idx;
     const auto &cd = ir.cols[sc];
+    // Never accept DictCodeU32 / VARCHAR or non-scalar dtypes for SIP Bloom.
+    if (!IsSipBloomColEligible(cd)) return;
     const string id = to_string(sc);
-    string key_expr;
-    if (cd.dtype == TENZZA_DTYPE_I128) {
-        key_expr = "combineHash64(splitMix64(Word(Bits(c" + id + "_v))), splitMix64(Word(Bits(c" + id + "_v) >> 64u)))";
-    } else if (cd.storage_kind == FusedColStorageKind::DictCodeU32) {
-        key_expr = "Word(c" + id + "_v)";
-    } else {
-        key_expr = "encodeOrder64(c" + id + "_v," + to_string(cd.dtype) + ")";
+    string kh_expr;
+    switch (cd.dtype) {
+    case TENZZA_DTYPE_I8:
+    case TENZZA_DTYPE_I16:
+    case TENZZA_DTYPE_I32:
+    case TENZZA_DTYPE_I64:
+        kh_expr = "splitMix64(Word(Int(c" + id + "_v)))";
+        break;
+    case TENZZA_DTYPE_U8:
+    case TENZZA_DTYPE_U16:
+    case TENZZA_DTYPE_U32:
+    case TENZZA_DTYPE_U64:
+        kh_expr = "splitMix64(Word(c" + id + "_v))";
+        break;
+    case TENZZA_DTYPE_BOOL:
+        kh_expr = "splitMix64((c" + id + "_v != 0) ? 1ULL : 0ULL)";
+        break;
+    case TENZZA_DTYPE_F32:
+        kh_expr = "splitMix64(Word(floatOrderKey(c" + id + "_v)))";
+        break;
+    case TENZZA_DTYPE_F64:
+        kh_expr = "splitMix64(doubleOrderKey(c" + id + "_v))";
+        break;
+    case TENZZA_DTYPE_I128:
+        kh_expr = "combineHash64(splitMix64(Word(Bits(c" + id + "_v))), splitMix64(Word(Bits(c" + id + "_v) >> 64u)))";
+        break;
+    default:
+        return; // Fail open on non-scalar dtypes
     }
-    body += indent + "if (!c" + id + "_ok || !sipBloomTest(d_cols->d_sip_bloom_words, d_cols->sip_bloom_word_mask, " +
-            key_expr + ")) " + reject_stmt + "\n";
+    body += indent + "if (!c" + id + "_ok) " + reject_stmt + "\n";
+    if (expr::IsSignedIntDType(cd.dtype)) {
+        body += indent + "if (d_cols->sip_has_zonemap != 0u && (Int(c" + id +
+                "_v) < d_cols->sip_min_i64 || Int(c" + id + "_v) > d_cols->sip_max_i64)) " +
+                reject_stmt + "\n";
+    }
+    body += indent + "if (!sipBloomTest(d_cols->d_sip_bloom_words, d_cols->sip_bloom_num_blocks, " +
+            kh_expr + ")) " + reject_stmt + "\n";
 }
 
 } // namespace detail

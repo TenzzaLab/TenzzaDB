@@ -281,10 +281,13 @@ bool StageKernelColsToDevice(const FusedKernelColsHost &h, BumpAlloc &ba, uint8_
     hdr.d_comp = d_comp;
     hdr.d_agg_filter = d_af;
     hdr.d_sip_bloom_words = h.d_sip_bloom_words;
-    hdr.sip_bloom_word_mask = h.sip_bloom_word_mask;
+    hdr.sip_bloom_num_blocks = h.sip_bloom_num_blocks;
+    hdr.sip_min_i64 = h.sip_min_i64;
+    hdr.sip_max_i64 = h.sip_max_i64;
     hdr.num_flat = static_cast<uint32_t>(h.flat.size());
     hdr.num_comp = static_cast<uint32_t>(h.comp.size());
     hdr.num_agg_filters = static_cast<uint32_t>(h.agg_filter.size());
+    hdr.sip_has_zonemap = h.sip_has_zonemap;
     std::memcpy(h_stage + off_hdr, &hdr, sizeof(FusedKernelCols));
 
     if (HipFail(hipMemcpyAsync(d_flat, h_stage + off_flat, flat_bytes, hipMemcpyHostToDevice, stream)) ||
@@ -571,10 +574,12 @@ bool ValidateAggOutputDType(int32_t agg_op, uint8_t input_dtype, int32_t dst_dty
     case TENZZA_AGG_OP_COUNT:
         return tenzza::expr::IsIntegerDType(static_cast<uint8_t>(dst_dtype));
     case TENZZA_AGG_OP_SUM_I128:
+    case TENZZA_AGG_OP_SUM_CHECKED_I128:
         return dst_dtype == TENZZA_DTYPE_I128 || dst_dtype == TENZZA_DTYPE_I64 ||
                dst_dtype == TENZZA_DTYPE_F64;
     case TENZZA_AGG_OP_SUM_F64:
     case TENZZA_AGG_OP_AVG:
+    case TENZZA_AGG_OP_AVG_CHECKED_I128:
         return dst_dtype == TENZZA_DTYPE_F64 || dst_dtype == TENZZA_DTYPE_F32;
     case TENZZA_AGG_OP_MIN:
     case TENZZA_AGG_OP_MAX:
@@ -924,7 +929,8 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
         if (as.agg_op != TENZZA_AGG_OP_COUNT_STAR && as.agg_op != TENZZA_AGG_OP_COUNT &&
             as.agg_op != TENZZA_AGG_OP_SUM_I128 && as.agg_op != TENZZA_AGG_OP_SUM_F64 &&
             as.agg_op != TENZZA_AGG_OP_AVG && as.agg_op != TENZZA_AGG_OP_MIN &&
-            as.agg_op != TENZZA_AGG_OP_MAX) {
+            as.agg_op != TENZZA_AGG_OP_MAX && as.agg_op != TENZZA_AGG_OP_SUM_CHECKED_I128 &&
+            as.agg_op != TENZZA_AGG_OP_AVG_CHECKED_I128) {
             return TENZZA_AGG_OK;
         }
         if (as.has_filter_mask != 0u && as.d_filter_bitmask_or_null == nullptr && rows > 0ULL) {
@@ -962,26 +968,27 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
     std::vector<std::shared_ptr<void>> pins;
     ResolvedColBuilder resolver{rows, device_id, ir, h_kcols, col_bounds, pins};
 
-    // Optional SIP Bloom pushdown resolution (fuses directly inside scan+filter pass!).
-    if (fplan.d_sip_bloom_words_or_null != nullptr && fplan.sip_bloom_word_mask != 0ULL) {
+    // Optional SIP Blocked Bloom + ZoneMap pushdown resolution (fuses inside scan+filter pass).
+    // Never accept VARCHAR / DictCodeU32 here because join_bloom_build hashes UTF-8 bytes.
+    if (fplan.d_sip_bloom_words_or_null != nullptr && fplan.sip_bloom_num_blocks > 0ULL) {
         if (fplan.sip_key_col_idx >= input_table->num_cols) return TENZZA_AGG_OK;
         const TenzzaColumnView &sv = input_table->cols[fplan.sip_key_col_idx];
+        if (!IsScalarColDType(sv.dtype)) return TENZZA_AGG_OK;
         uint16_t sip_ucol = kFusedInvalidColIdx;
-        if (sv.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF ||
-            sv.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT) {
-            detail::FusedDictKeyMeta tmp_dm{};
-            if (!resolver.ResolveDictKeyView(sv, sip_ucol, tmp_dm)) return TENZZA_AGG_OK;
-            ir.cols[sip_ucol].is_filter_col = 1u;
-        } else {
-            if (!IsScalarColDType(sv.dtype)) return TENZZA_AGG_OK;
-            if (!resolver.ResolveView(sv, static_cast<uint8_t>(sv.dtype), true, false, sip_ucol)) {
-                return TENZZA_AGG_OK;
-            }
+        if (!resolver.ResolveView(sv, static_cast<uint8_t>(sv.dtype), true, false, sip_ucol)) {
+            return TENZZA_AGG_OK;
         }
         ir.has_sip_bloom = 1u;
         ir.sip_unified_col_idx = sip_ucol;
         h_kcols.d_sip_bloom_words = fplan.d_sip_bloom_words_or_null;
-        h_kcols.sip_bloom_word_mask = fplan.sip_bloom_word_mask;
+        h_kcols.sip_bloom_num_blocks = fplan.sip_bloom_num_blocks;
+        h_kcols.sip_has_zonemap =
+            (fplan.sip_has_zonemap != 0u &&
+             tenzza::expr::IsSignedIntDType(static_cast<uint8_t>(sv.dtype)))
+                ? 1u
+                : 0u;
+        h_kcols.sip_min_i64 = fplan.sip_min_i64;
+        h_kcols.sip_max_i64 = fplan.sip_max_i64;
     }
 
     if (fprog != nullptr) {
@@ -1075,7 +1082,13 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
     for (uint32_t a = 0u; a < plan->num_aggs; ++a) {
         const TenzzaAggSpec &as = plan->aggs[a];
         auto &ag = ir.aggs[a];
-        ag.agg_op = static_cast<uint8_t>(as.agg_op);
+        const bool is_checked_sum = (as.agg_op == TENZZA_AGG_OP_SUM_CHECKED_I128);
+        const bool is_checked_avg = (as.agg_op == TENZZA_AGG_OP_AVG_CHECKED_I128);
+        ag.agg_op = is_checked_sum
+                        ? static_cast<uint8_t>(TENZZA_AGG_OP_SUM_I128)
+                        : (is_checked_avg ? static_cast<uint8_t>(TENZZA_AGG_OP_AVG)
+                                          : static_cast<uint8_t>(as.agg_op));
+        ag.checked_i128 = (is_checked_sum || is_checked_avg) ? 1u : 0u;
         if (as.has_filter_mask != 0u && as.d_filter_bitmask_or_null != nullptr) {
             ag.has_agg_filter = 1u;
             h_kcols.agg_filter[a] = as.d_filter_bitmask_or_null;
@@ -1103,7 +1116,10 @@ TenzzaAggStatus RunSingleBatchE5FusedAgg(
                 ag.input_nullable = ir.cols[ucol].has_nulls;
                 ag.unified_col_idx = ucol;
             }
-            if (as.agg_op == TENZZA_AGG_OP_AVG &&
+            if (ag.checked_i128 != 0u && ag.input_dtype != TENZZA_DTYPE_I128) {
+                return TENZZA_AGG_OK;
+            }
+            if ((as.agg_op == TENZZA_AGG_OP_AVG || is_checked_avg) &&
                 (tenzza::expr::IsIntegerDType(ag.input_dtype) || ag.input_dtype == TENZZA_DTYPE_BOOL ||
                  ag.input_dtype == TENZZA_DTYPE_I128)) {
                 ag.is_int_avg = 1u;
@@ -1841,7 +1857,8 @@ TenzzaExprStatus TryRunE5BitmaskFilter(
     uint64_t *dst_bits,
     int32_t device_id,
     uint64_t *out_popcount_or_null,
-    bool *out_handled) {
+    bool *out_handled,
+    const FusedSipBloomDesc *sip_bloom_or_null) {
     if (!out_handled) return TENZZA_EXPR_ERR_INVALID_ARG;
     *out_handled = false;
 
@@ -1879,6 +1896,28 @@ TenzzaExprStatus TryRunE5BitmaskFilter(
     std::vector<FusedColBounds> col_bounds;
     std::vector<std::shared_ptr<void>> pins;
     ResolvedColBuilder resolver{row_count, device_id, ir, h_kcols, col_bounds, pins};
+    if (sip_bloom_or_null != nullptr && sip_bloom_or_null->d_bloom_words != nullptr &&
+        sip_bloom_or_null->num_blocks > 0ULL) {
+        if (sip_bloom_or_null->key_col_idx >= num_cols) return TENZZA_EXPR_OK;
+        const TenzzaColumnView &sv = cols[sip_bloom_or_null->key_col_idx];
+        // Never accept VARCHAR / DictCodeU32 for SIP Bloom (join_bloom_build hashes UTF-8 bytes).
+        if (!IsScalarColDType(sv.dtype)) return TENZZA_EXPR_OK;
+        uint16_t sip_ucol = kFusedInvalidColIdx;
+        if (!resolver.ResolveView(sv, static_cast<uint8_t>(sv.dtype), true, false, sip_ucol)) {
+            return TENZZA_EXPR_OK;
+        }
+        ir.has_sip_bloom = 1u;
+        ir.sip_unified_col_idx = sip_ucol;
+        h_kcols.d_sip_bloom_words = sip_bloom_or_null->d_bloom_words;
+        h_kcols.sip_bloom_num_blocks = sip_bloom_or_null->num_blocks;
+        h_kcols.sip_has_zonemap =
+            (sip_bloom_or_null->has_zonemap != 0u &&
+             tenzza::expr::IsSignedIntDType(static_cast<uint8_t>(sv.dtype)))
+                ? 1u
+                : 0u;
+        h_kcols.sip_min_i64 = sip_bloom_or_null->min_i64;
+        h_kcols.sip_max_i64 = sip_bloom_or_null->max_i64;
+    }
     StageColResolveCtx rctx{&resolver, cols, num_cols, true, false};
     if (!LowerExprToFusedIR(*prog, num_cols, true, &StageColResolveThunk, &rctx,
                             literals, ir.filter_expr)) {

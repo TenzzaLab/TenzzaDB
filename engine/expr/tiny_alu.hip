@@ -6,6 +6,7 @@
 // Portable across NVIDIA CUDA & AMD ROCm HIP (wave32/wave64 safe, zero <cub>/<rocprim>).
 
 #include "tenzza_expr_api.h"
+#include "tenzza_join_api.h"
 #include "expr/tiny_alu_device.hpp"
 #include "expr/jit_codegen/fused_agg_jit.hpp"
 #include "runtime/scratch_arena_pool.hpp"
@@ -578,4 +579,79 @@ extern "C" int32_t tenzza_expr_eval_tiny_alu(const TenzzaExprProgramDesc *progra
     dst_out->row_count = row_count;
     dst_out->has_nulls = (!bitmask_out && h_flags[1] != 0u) ? 1u : 0u;
     return TENZZA_EXPR_OK;
+}
+
+// Evaluates a BOOL filter program into a packed 64-bit LSB bitmask with optional live Join SIP
+// 512-bit Blocked Bloom + signed-I64 ZoneMap pushdown fused into a single Mode F0 E5 kernel.
+// Contract:
+// - When sip_bloom_or_null != nullptr and Mode F0 E5 cannot handle the plan (e.g., VARCHAR/Dict
+//   SIP key, unsupported opcode, rows < E5 threshold), returns TENZZA_EXPR_ERR_UNSUPPORTED
+//   without ever silently dropping the bloom filter so the caller falls back cleanly to
+//   tenzza_join_bloom_probe_bitmask + standard filter evaluation.
+// - When sip_bloom_or_null == nullptr and Mode F0 E5 declines, falls back to
+//   tenzza_expr_eval_tiny_alu bitmask mode when h_popcount_out_or_null == nullptr, else returns
+//   TENZZA_EXPR_ERR_UNSUPPORTED.
+extern "C" int32_t tenzza_expr_eval_bitmask_sip(
+    const TenzzaExprProgramDesc *program, const TenzzaColumnView *inputs, uint32_t num_inputs,
+    uint64_t row_count, const uint64_t *d_in_filter_bits_or_null,
+    const struct TenzzaJoinBloomFilterHandle *sip_bloom_or_null, uint32_t sip_key_col_idx,
+    uint64_t *d_dst_bits, uint64_t *h_popcount_out_or_null, int32_t device_id) {
+    using namespace tenzza::expr::tiny_eval;
+    if (h_popcount_out_or_null != nullptr) *h_popcount_out_or_null = 0ULL;
+    if (!program) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (row_count > 0ULL && !d_dst_bits) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (num_inputs > 0u && !inputs) return TENZZA_EXPR_ERR_INVALID_ARG;
+    if (program->collation_is_non_binary != 0u) return TENZZA_EXPR_ERR_NON_BINARY_COLLATION;
+    if (program->num_instructions == 0u || program->num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS ||
+        program->num_inputs > num_inputs || program->output_dtype != TENZZA_DTYPE_BOOL) {
+        return TENZZA_EXPR_ERR_INVALID_ARG;
+    }
+    for (uint32_t i = 0u; i < num_inputs; ++i) {
+        if (inputs[i].row_count != row_count) return TENZZA_EXPR_ERR_INVALID_ARG;
+    }
+    if (sip_bloom_or_null != nullptr) {
+        if (sip_key_col_idx >= num_inputs) return TENZZA_EXPR_ERR_INVALID_ARG;
+        if (sip_bloom_or_null->d_bloom_words == nullptr || sip_bloom_or_null->num_blocks == 0ULL) {
+            return (sip_bloom_or_null->build_row_count == 0ULL) ? TENZZA_EXPR_ERR_UNSUPPORTED
+                                                                : TENZZA_EXPR_ERR_INVALID_ARG;
+        }
+    }
+
+    const int32_t dev_rc = ValidateDevice(device_id);
+    if (dev_rc != TENZZA_EXPR_OK) return dev_rc;
+    if (row_count == 0ULL) return TENZZA_EXPR_OK;
+
+    if (sip_bloom_or_null != nullptr && sip_bloom_or_null->device_id != device_id) {
+        return TENZZA_EXPR_ERR_UNSUPPORTED;
+    }
+
+    tenzza::jit::FusedSipBloomDesc sip_desc{};
+    const tenzza::jit::FusedSipBloomDesc *sip_ptr = nullptr;
+    if (sip_bloom_or_null != nullptr) {
+        sip_desc.d_bloom_words = static_cast<const uint32_t *>(sip_bloom_or_null->d_bloom_words);
+        sip_desc.num_blocks = sip_bloom_or_null->num_blocks;
+        sip_desc.min_i64 = sip_bloom_or_null->min_i64;
+        sip_desc.max_i64 = sip_bloom_or_null->max_i64;
+        sip_desc.key_col_idx = sip_key_col_idx;
+        sip_desc.has_zonemap = sip_bloom_or_null->has_i64_zonemap;
+        sip_ptr = &sip_desc;
+    }
+
+    bool e5_handled = false;
+    const TenzzaExprStatus e5_st = tenzza::jit::TryRunE5BitmaskFilter(
+        program, inputs, num_inputs, row_count, d_in_filter_bits_or_null, d_dst_bits, device_id,
+        h_popcount_out_or_null, &e5_handled, sip_ptr);
+    if (e5_handled) return static_cast<int32_t>(e5_st);
+    if (sip_bloom_or_null != nullptr) return TENZZA_EXPR_ERR_UNSUPPORTED;
+
+    if (h_popcount_out_or_null == nullptr) {
+        TenzzaColumnView dst_view{};
+        dst_view.dtype = TENZZA_DTYPE_BOOL;
+        dst_view.storage_kind = TENZZA_STORAGE_FLAT;
+        dst_view.row_count = row_count;
+        dst_view.d_valid_bits = d_dst_bits;
+        return tenzza_expr_eval_tiny_alu(program, inputs, num_inputs, d_in_filter_bits_or_null,
+                                         &dst_view, device_id);
+    }
+    return TENZZA_EXPR_ERR_UNSUPPORTED;
 }
