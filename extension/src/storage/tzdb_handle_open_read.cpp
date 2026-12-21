@@ -25,7 +25,9 @@ TzdbTableHandle::TzdbTableHandle()
       table_hash_(0ULL),
       total_rgs_(0u),
       has_agg_stats_(false),
-      is_col_indexed_(false) {
+      has_skip_index_(false),
+      is_col_indexed_(false),
+      transport_inited_(false) {
     std::memset(&sb_, 0, sizeof(sb_));
 }
 
@@ -175,13 +177,15 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
     }
 
     const uint32_t known_footer_flags =
-        TZDB_FOOTER_FLAG_RG_AGG_STATS | TZDB_FOOTER_FLAG_COL_INDEXED | TZDB_FOOTER_FLAG_DELTA_MODE;
+        TZDB_FOOTER_FLAG_RG_AGG_STATS | TZDB_FOOTER_FLAG_COL_INDEXED |
+        TZDB_FOOTER_FLAG_DELTA_MODE | TZDB_FOOTER_FLAG_SKIP_INDEX;
     if ((fh.flags & ~known_footer_flags) != 0u) {
         err = "unsupported tzdb footer flags " + std::to_string(fh.flags);
         return std::shared_ptr<TzdbTableHandle>();
     }
 
     const bool has_agg_stats = ((fh.flags & TZDB_FOOTER_FLAG_RG_AGG_STATS) != 0u);
+    const bool has_skip_index = ((fh.flags & TZDB_FOOTER_FLAG_SKIP_INDEX) != 0u);
     const bool is_col_indexed = ((fh.flags & TZDB_FOOTER_FLAG_COL_INDEXED) != 0u);
 
     if (is_col_indexed) {
@@ -242,8 +246,12 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
         }
 
         h->total_rgs_ = static_cast<uint32_t>(total_rgs_64);
+        const uint64_t skip_entries_bytes =
+            has_skip_index ? (static_cast<uint64_t>(fh.num_cols) * sizeof(TzdbColSkipIndexEntry))
+                           : 0ULL;
         const uint64_t need_bytes =
-            min_base_bytes + static_cast<uint64_t>(h->total_rgs_) * sizeof(uint32_t);
+            min_base_bytes + static_cast<uint64_t>(h->total_rgs_) * sizeof(uint32_t) +
+            skip_entries_bytes;
         if (need_bytes != h->sb_.footer_uncompressed_bytes) {
             err = "tzdb column-indexed footer byte length mismatch";
             return std::shared_ptr<TzdbTableHandle>();
@@ -261,6 +269,15 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
             std::memcpy(h->rg_row_counts_.data(), fp + pos,
                         static_cast<size_t>(h->total_rgs_) * sizeof(uint32_t));
             pos += static_cast<size_t>(h->total_rgs_) * sizeof(uint32_t);
+        }
+
+        if (has_skip_index) {
+            h->col_skip_entries_.resize(fh.num_cols);
+            if (fh.num_cols > 0u) {
+                std::memcpy(h->col_skip_entries_.data(), fp + pos,
+                            static_cast<size_t>(fh.num_cols) * sizeof(TzdbColSkipIndexEntry));
+                pos += static_cast<size_t>(fh.num_cols) * sizeof(TzdbColSkipIndexEntry);
+            }
         }
 
         h->rg_row_starts_.resize(h->total_rgs_, 0ULL);
@@ -379,7 +396,47 @@ std::shared_ptr<TzdbTableHandle> TzdbTableHandle::Open(const std::string &path, 
             h->col_chunks_loaded_[c].store((h->total_rgs_ == 0u) ? 1u : 0u,
                                            std::memory_order_release);
         }
+
+        if (has_skip_index) {
+            h->has_skip_index_ = true;
+            h->col_skip_data_.resize(fh.num_cols);
+            if (fh.num_cols > 0u) {
+                h->col_skip_loaded_.reset(new std::atomic<uint8_t>[fh.num_cols]);
+            }
+            for (uint32_t c = 0u; c < fh.num_cols; ++c) {
+                const TzdbColSkipIndexEntry &se = h->col_skip_entries_[c];
+                if (se.reserved != 0u) {
+                    err = "tzdb invalid skip-index directory entry for col " + std::to_string(c);
+                    return std::shared_ptr<TzdbTableHandle>();
+                }
+                if (se.bloom_compressed_bytes > 0u) {
+                    if (se.bloom_blob_offset < TZDB_SUPERBLOCK_BYTES ||
+                        se.bloom_blob_offset > h->sb_.footer_offset ||
+                        static_cast<uint64_t>(se.bloom_compressed_bytes) >
+                            h->sb_.footer_offset - se.bloom_blob_offset) {
+                        err = "tzdb bloom skip-index byte range out of bounds for col " +
+                              std::to_string(c);
+                        return std::shared_ptr<TzdbTableHandle>();
+                    }
+                }
+                if (se.trigram_compressed_bytes > 0u) {
+                    if (se.trigram_blob_offset < TZDB_SUPERBLOCK_BYTES ||
+                        se.trigram_blob_offset > h->sb_.footer_offset ||
+                        static_cast<uint64_t>(se.trigram_compressed_bytes) >
+                            h->sb_.footer_offset - se.trigram_blob_offset) {
+                        err = "tzdb trigram skip-index byte range out of bounds for col " +
+                              std::to_string(c);
+                        return std::shared_ptr<TzdbTableHandle>();
+                    }
+                }
+                h->col_skip_loaded_[c].store(0u, std::memory_order_release);
+            }
+        }
     } else {
+        if (has_skip_index) {
+            err = "tzdb SKIP_INDEX flag requires column-indexed footer";
+            return std::shared_ptr<TzdbTableHandle>();
+        }
         // Legacy v1/v2 flat footer (100% backward compatible): load all chunk descriptors eagerly.
         const uint64_t need_bytes =
             sizeof(TzdbFooterHeader) +
@@ -678,9 +735,12 @@ void TzdbTableHandle::EnsureColumnAggStatsLoadedOrThrow(uint32_t col_idx) const 
 }
 
 const std::shared_ptr<AsyncIoTransport> &TzdbTableHandle::EnsureTransport() const {
-    std::lock_guard<std::mutex> lk(transport_mu_);
-    if (!transport_) {
-        transport_ = CreateBestAsyncIoTransport(path_);
+    if (!transport_inited_.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(transport_mu_);
+        if (!transport_inited_.load(std::memory_order_relaxed)) {
+            transport_ = CreateBestAsyncIoTransport(path_);
+            transport_inited_.store(true, std::memory_order_release);
+        }
     }
     return transport_;
 }
@@ -789,15 +849,13 @@ bool TzdbTableHandle::ExecuteAlignedReadSpans(const std::vector<uint64_t> &file_
                             local_err);
         }
 
-        // For O_DIRECT reads, prefer async io_uring batching when available. For buffered
-        // page-cache reads, dispatch directly across lock-free persistent POSIX pread workers
-        // so multiple concurrent column loaders and large spans scale across cores without
-        // single-ring mutex serialization.
-        if (use_direct_fd) {
-            const std::shared_ptr<AsyncIoTransport> &transport = EnsureTransport();
-            if (transport && transport->Kind() != IoTransportKind::PREAD) {
-                return transport->ReadBatch(reqs, &local_err);
-            }
+        // Dispatch multi-span reads through the lock-free sharded AsyncIoTransport (thread-local
+        // io_uring rings with 4 KiB fixed buffers + pipelined SQ/CQ, or persistent pread worker
+        // pool) so concurrent column loaders scale without mutex contention and honor
+        // TENZZA_IO_TRANSPORT.
+        const std::shared_ptr<AsyncIoTransport> &transport = EnsureTransport();
+        if (transport) {
+            return transport->ReadBatch(reqs, &local_err);
         }
 
         std::atomic<bool> failed(false);

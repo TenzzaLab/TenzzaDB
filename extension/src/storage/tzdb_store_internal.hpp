@@ -4,6 +4,7 @@
 #pragma once
 
 #include "storage/tzdb_store.hpp"
+#include "storage/tzdb_skip_index.hpp"
 #include "abi/native_backend.hpp"
 #include "abi/primitives_loader.hpp"
 #include "lz4.hpp"
@@ -738,6 +739,7 @@ struct FlattenedColumn {
 struct EncodedChunkItem {
     TzdbChunkDesc desc;
     TzdbRgAggStats agg;
+    TzdbRgSkipIndexData skip_idx;
     std::vector<uint8_t> bytes;
     EncodedChunkItem() {
         std::memset(&desc, 0, sizeof(desc));
@@ -917,7 +919,9 @@ bool FlushStripeToFile(int fd, ActiveStripeBuffer &stripe, uint64_t &file_cursor
                        std::vector<TzdbStripeDesc> &all_stripes,
                        std::vector<TzdbChunkDesc> &all_chunks,
                        std::vector<TzdbRgAggStats> &all_agg_stats, bool emit_agg_stats,
-                       std::string &err);
+                       std::string &err,
+                       std::vector<TzdbRgSkipIndexData> *all_skip_idx = nullptr,
+                       bool emit_skip_index = false);
 bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                              const std::vector<TzdbColSchema> &col_schemas,
                              const std::vector<TzdbStripeDesc> &stripes,
@@ -925,7 +929,8 @@ bool SerializeAndWriteFooter(int fd, uint64_t meta_start_offset,
                              const std::vector<TzdbRgAggStats> &agg_stats, uint64_t total_rows,
                              uint32_t outer_codec_pref, uint64_t &out_footer_offset,
                              uint8_t &out_footer_codec, uint64_t &out_footer_comp_bytes,
-                             uint64_t &out_footer_uncomp_bytes, std::string &err);
+                             uint64_t &out_footer_uncomp_bytes, std::string &err,
+                             const std::vector<TzdbRgSkipIndexData> *skip_idx = nullptr);
 void PopulateSuperblock(TzdbSuperblock &sb, uint32_t num_cols, uint32_t num_stripes,
                         uint64_t total_rows, uint64_t footer_offset, uint64_t footer_comp_bytes,
                         uint64_t footer_uncomp_bytes, uint32_t footer_outer_codec,

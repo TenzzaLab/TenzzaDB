@@ -134,6 +134,12 @@ struct TzdbVarcharRgLenCodes {
 // (`TENZZA_TZDB_EMIT_AGG_STATS=1`); always false by default.
 bool TzdbDefaultEmitAggStats();
 
+// Returns true when optional per-RG Split-Block Bloom & Trigram skip indexes are opted in
+// via environment (`TENZZA_TZDB_EMIT_SKIP_INDEX=1`); always false by default.
+bool TzdbDefaultEmitSkipIndex();
+
+struct TzdbColSkipIndexLoaded;
+
 // ============================================================================
 // TzdbTableHandle: Immutable Thread-Safe Handle to an Opened `.tzdb` File
 // ============================================================================
@@ -182,6 +188,17 @@ public:
         }
         return col_agg_stats_[col_idx][rg_idx];
     }
+
+    // Optional per-RG Split-Block Bloom & Trigram skip-index metadata (lazy-loaded per column
+    // under col_load_mus_ with zero Open()-time I/O overhead; 100% backward compatible).
+    bool has_skip_index() const { return has_skip_index_; }
+    bool HasSkipIndexForCol(uint32_t col_idx) const;
+    bool MayContainBloomFixed(uint32_t col_idx, uint32_t rg_idx, const void *val_bytes,
+                              size_t len) const;
+    bool MayContainBloomStr(uint32_t col_idx, uint32_t rg_idx, const uint8_t *ptr,
+                            size_t len) const;
+    bool MayContainTrigram(uint32_t col_idx, uint32_t rg_idx, const uint8_t *needle, size_t len,
+                           bool case_insensitive) const;
     bool ColumnHasRefChunks(uint32_t col_idx) const {
         return col_idx < col_has_ref_chunks_.size() && col_has_ref_chunks_[col_idx] != 0u;
     }
@@ -264,12 +281,34 @@ public:
                                   std::vector<uint32_t> &out_comp_bytes,
                                   size_t &out_bytes_written, std::string &err) const;
 
+    // Filter-First two-phase wave reader: skips NVMe reads for pruned RGs where
+    // `active_rgs_or_null != nullptr && !(*active_rgs_or_null)[rg]`, leaving their output
+    // slots zeroed while preserving exact wave slot alignment.
+    bool ReadColumnWaveIntoPinnedFiltered(uint32_t col_idx, uint32_t rg_begin, uint32_t rg_end,
+                                          const std::vector<bool> *active_rgs_or_null,
+                                          uint8_t *dst_pinned_4k, size_t dst_cap,
+                                          std::vector<uint64_t> &out_offsets,
+                                          std::vector<uint8_t> &out_outer_codecs,
+                                          std::vector<uint32_t> &out_comp_bytes,
+                                          size_t &out_bytes_written, std::string &err) const;
+
     // Reads requested RG chunks and prepares them for GPU upload (parallel CPU outer decode for
     // Zstd chunks when GPU Zstd is unavailable; raw pass-through otherwise).
     bool ReadColumnChunksForGpu(uint32_t col_idx, const uint32_t *rg_ids, uint32_t num_rgs,
                                 std::vector<uint8_t> &out_buf, std::vector<uint64_t> &out_offsets,
                                 std::vector<uint8_t> &out_outer_codecs,
                                 std::vector<uint32_t> &out_comp_bytes, std::string &err) const;
+
+    // Filter-First two-phase chunk reader: skips NVMe reads for pruned RGs where
+    // `active_rgs_or_null != nullptr && !(*active_rgs_or_null)[rg]`, leaving their slots empty
+    // (`out_comp_bytes[rg] == 0`) while keeping full `rg_count()` indexing.
+    bool ReadColumnChunksForGpuFiltered(uint32_t col_idx,
+                                        const std::vector<bool> *active_rgs_or_null,
+                                        std::vector<uint8_t> &out_buf,
+                                        std::vector<uint64_t> &out_offsets,
+                                        std::vector<uint8_t> &out_outer_codecs,
+                                        std::vector<uint32_t> &out_comp_bytes,
+                                        std::string &err) const;
 
     // Special column-index sentinels accepted by ReadRowsByRowIds() to populate virtual columns
     // directly without touching disk chunks.
@@ -347,6 +386,10 @@ private:
     void EnsureColumnChunksLoadedOrThrow(uint32_t col_idx) const;
     bool EnsureColumnAggStatsLoaded(uint32_t col_idx, std::string &err) const;
     void EnsureColumnAggStatsLoadedOrThrow(uint32_t col_idx) const;
+    bool EnsureColumnSkipIndexLoaded(uint32_t col_idx, std::string &err) const;
+    bool MaterializeRefColumnWave(uint32_t col_idx, const uint32_t *rg_ids, uint32_t num_rgs,
+                                  std::vector<std::vector<uint8_t>> &out_mat_chunks,
+                                  std::string &err) const;
 
     const std::shared_ptr<AsyncIoTransport> &EnsureTransport() const;
     bool ExecuteAlignedReadSpans(const std::vector<uint64_t> &file_offsets,
@@ -369,12 +412,14 @@ private:
     TzdbSuperblock sb_;
     uint32_t total_rgs_;
     bool has_agg_stats_;
+    bool has_skip_index_;
     bool is_col_indexed_;
     std::vector<TzdbColSchema> col_schemas_;
     std::vector<LogicalType> duckdb_types_;
     std::vector<std::string> col_names_;
     std::vector<TzdbStripeDesc> stripes_;
     std::vector<TzdbColFooterEntry> col_footer_entries_;
+    std::vector<TzdbColSkipIndexEntry> col_skip_entries_;
 
     // Per-column lazy metadata storage. Outer vectors are sized once in Open() and never
     // reallocated; each inner vector is populated once under its striped mutex and published via
@@ -384,8 +429,10 @@ private:
     mutable std::mutex col_load_mus_[kColLoadLockStripes];
     mutable std::unique_ptr<std::atomic<uint8_t>[]> col_chunks_loaded_;
     mutable std::unique_ptr<std::atomic<uint8_t>[]> col_agg_loaded_;
+    mutable std::unique_ptr<std::atomic<uint8_t>[]> col_skip_loaded_;
     mutable std::vector<std::vector<TzdbChunkDesc>> col_chunks_;
     mutable std::vector<std::vector<TzdbRgAggStats>> col_agg_stats_;
+    mutable std::vector<std::shared_ptr<TzdbColSkipIndexLoaded>> col_skip_data_;
 
     std::vector<uint8_t> col_has_ref_chunks_;
     std::vector<uint64_t> col_compressed_bytes_;
@@ -393,6 +440,7 @@ private:
     std::vector<uint32_t> rg_row_counts_;
     std::vector<uint32_t> rg_stripe_idx_;
 
+    mutable std::atomic<bool> transport_inited_;
     mutable std::mutex transport_mu_;
     mutable std::shared_ptr<AsyncIoTransport> transport_;
 
@@ -513,12 +561,14 @@ struct TzdbParallelWriteOptions {
     uint32_t rg_target_rows;
     bool append;
     bool emit_agg_stats;
+    bool emit_skip_index;
 
     TzdbParallelWriteOptions()
         : outer_codec_pref(TENZZA_TZDB_OUTER_PREF_AUTO),
           rg_target_rows(122880u),
           append(false),
-          emit_agg_stats(false) {}
+          emit_agg_stats(false),
+          emit_skip_index(false) {}
 };
 
 // Per-worker-thread incremental RG accumulator (zero DataChunk cloning; O(1) constant / all-NULL
@@ -579,6 +629,19 @@ bool AppendQueryToTzdb(ClientContext &ctx, const std::string &tzdb_path,
 // Opens `.tzdb` superblock + footer metadata for companion tables in the current catalog.
 // Strictly metadata-only: reads 0 data rows, loads 0 row groups, and allocates 0 GPU VRAM.
 uint32_t PreopenCompanionTzdbMetadata(ClientContext &ctx);
+
+// Filter-First two-phase `.tzdb` GPU column upload helpers: skip NVMe reads for pruned RGs
+// (`active_rgs_or_null != nullptr && !(*active_rgs_or_null)[rg]`) while preserving exact
+// row-index offsets across all RGs. Callers supply a distinct `filtered_key` when
+// `active_rgs_or_null != nullptr` so pruned loads never alias whole-column cache entries.
+bool EnsureGpuTzdbFixedCompColumnFiltered(const TzdbTableHandle &tz,
+                                          const TenzzaColKey &filtered_key, uint32_t cidx,
+                                          const std::vector<bool> *active_rgs_or_null,
+                                          const TenzzaColumnStoreAPI *store);
+bool EnsureGpuTzdbVarcharNativeCompColumnFiltered(const TzdbTableHandle &tz,
+                                                  const TenzzaColKey &filtered_key, uint32_t cidx,
+                                                  const std::vector<bool> *active_rgs_or_null,
+                                                  const TenzzaColumnStoreAPI *store);
 
 } // namespace tenzza
 } // namespace duckdb

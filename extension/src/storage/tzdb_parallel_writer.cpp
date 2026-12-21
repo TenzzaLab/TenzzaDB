@@ -141,10 +141,12 @@ struct TzdbParallelWriter::Impl {
     };
     std::map<uint64_t, CompletedRgCommit> reorder_rgs;
     bool emit_agg_stats;
+    bool emit_skip_index;
     ActiveStripeBuffer active_stripe;
     std::vector<TzdbStripeDesc> all_stripes;
     std::vector<TzdbChunkDesc> all_chunks;
     std::vector<TzdbRgAggStats> all_agg_stats;
+    std::vector<TzdbRgSkipIndexData> all_skip_idx;
     std::chrono::steady_clock::time_point t0;
 
     // Bounded async RG encode queue + recycled TzdbLocalRgBuffer::Impl free-list: decouples
@@ -206,6 +208,7 @@ struct TzdbParallelWriter::Impl {
           next_submit_rg_seq(0ULL),
           next_commit_rg_seq(0ULL),
           emit_agg_stats(false),
+          emit_skip_index(false),
           enc_queued_bytes(0u),
           max_encode_workers(4u),
           max_queued_rgs(8u),
@@ -260,6 +263,7 @@ struct TzdbParallelWriter::Impl {
 
         // 1. O(1) zero-GPU fast-path for all-NULL and all-valid constant columns.
         const bool emit_agg = emit_agg_stats;
+        const bool emit_skip = emit_skip_index;
         std::vector<uint32_t> gpu_fixed_cols;
         gpu_fixed_cols.reserve(fixed_col_indices.size());
         for (size_t k = 0; k < fixed_col_indices.size(); ++k) {
@@ -281,6 +285,10 @@ struct TzdbParallelWriter::Impl {
             if (fc.all_null || (fc.all_constant && !fc.has_null)) {
                 EmitConstantVarcharChunk(fc, 0ULL, rg_rows, rg_encoded[c].bytes, rg_encoded[c].desc,
                                          emit_agg ? &rg_encoded[c].agg : nullptr);
+                if (emit_skip) {
+                    BuildVarcharConstantRgSkipIndex(fc.all_null, fc.const_str_val,
+                                                    rg_encoded[c].skip_idx);
+                }
             } else {
                 gpu_varchar_cols.push_back(c);
             }
@@ -625,6 +633,53 @@ struct TzdbParallelWriter::Impl {
             }
         }
 
+        // Build optional per-RG Split-Block Bloom & Trigram skip indexes before recycling `cols`
+        // (covers all encoding paths: fast CPU, ref-delta/ref-mask, GPU batch, and CPU fallback).
+        if (emit_skip && !rg_failed.load(std::memory_order_acquire)) {
+            auto build_skip_for_col = [&](uint32_t c) {
+                const TzdbColSchema &sc = col_schemas[c];
+                const FlattenedColumn &fc = cols[c];
+                if (sc.logical_type == TZDB_TYPE_VARCHAR) {
+                    TzdbVarcharEncodeInput in;
+                    std::memset(&in, 0, sizeof(in));
+                    in.offsets = fc.str_offsets.data();
+                    in.bytes = fc.str_bytes.empty() ? nullptr : fc.str_bytes.data();
+                    in.valid_bits = fc.has_null ? fc.valid_bits.data() : nullptr;
+                    in.row_start = 0ULL;
+                    in.row_count = rg_rows;
+                    in.bytes_len = static_cast<uint32_t>(fc.str_bytes.size());
+                    in.has_null = fc.has_null ? 1u : 0u;
+                    BuildVarcharRgSkipIndex(in, rg_encoded[c].desc, rg_encoded[c].skip_idx);
+                } else {
+                    TzdbFixedEncodeInput in;
+                    std::memset(&in, 0, sizeof(in));
+                    in.data = fc.fixed_bytes.data();
+                    in.valid_bits = fc.has_null ? fc.valid_bits.data() : nullptr;
+                    in.row_start = 0ULL;
+                    in.row_count = rg_rows;
+                    in.elem_bytes = sc.type_width;
+                    in.logical_type = sc.logical_type;
+                    in.is_signed = IsTzdbFixedSigned(sc.logical_type) ? 1u : 0u;
+                    in.is_floating = IsTzdbFixedFloating(sc.logical_type) ? 1u : 0u;
+                    in.has_null = fc.has_null ? 1u : 0u;
+                    BuildFixedRgSkipIndex(in, rg_encoded[c].desc, rg_encoded[c].skip_idx);
+                }
+            };
+            std::vector<uint32_t> skip_cols;
+            skip_cols.reserve(gpu_fixed_cols.size() + gpu_varchar_cols.size());
+            skip_cols.insert(skip_cols.end(), gpu_fixed_cols.begin(), gpu_fixed_cols.end());
+            skip_cols.insert(skip_cols.end(), gpu_varchar_cols.begin(), gpu_varchar_cols.end());
+            if (skip_cols.size() >= 4u && max_encode_workers > 1u) {
+                TzdbDecompPool().ParallelFor(
+                    skip_cols.size(), [&](size_t idx) { build_skip_for_col(skip_cols[idx]); },
+                    max_encode_workers);
+            } else {
+                for (size_t idx = 0u; idx < skip_cols.size(); ++idx) {
+                    build_skip_for_col(skip_cols[idx]);
+                }
+            }
+        }
+
         // Recycle the RG buffer back to the bounded free-list immediately so DuckDB scanner
         // threads reuse its vectors without page-faulting fresh heap allocations.
         rg_impl->ResetKeepingCapacity();
@@ -771,7 +826,7 @@ struct TzdbParallelWriter::Impl {
                     std::string lerr;
                     const bool ok = FlushStripeToFile(fd, work, file_cursor, all_stripes,
                                                       all_chunks, all_agg_stats, emit_agg_stats,
-                                                      lerr);
+                                                      lerr, &all_skip_idx, emit_skip_index);
                     if (!ok) {
                         std::lock_guard<std::mutex> lk(flush_mu);
                         if (!flush_failed) {
@@ -906,9 +961,11 @@ bool TzdbParallelWriter::Open(const TzdbParallelWriteOptions &opts, std::string 
 
         impl_->col_schemas = existing->col_schemas();
         impl_->emit_agg_stats = existing->has_agg_stats();
+        impl_->emit_skip_index = existing->has_skip_index();
     } else {
         impl_->col_schemas = input_schemas;
         impl_->emit_agg_stats = opts.emit_agg_stats;
+        impl_->emit_skip_index = opts.emit_skip_index;
     }
 
     static std::atomic<uint64_t> s_tmp_seq(0ULL);
@@ -1093,7 +1150,8 @@ bool TzdbParallelWriter::Finalize(TzdbWriteStats &out_stats, uint64_t *out_foote
     if (impl_->active_stripe.num_rgs > 0u) {
         if (!FlushStripeToFile(impl_->fd, impl_->active_stripe, impl_->file_cursor,
                                impl_->all_stripes, impl_->all_chunks, impl_->all_agg_stats,
-                               impl_->emit_agg_stats, err)) {
+                               impl_->emit_agg_stats, err, &impl_->all_skip_idx,
+                               impl_->emit_skip_index)) {
             return false;
         }
         ++impl_->next_stripe_idx;
@@ -1115,7 +1173,8 @@ bool TzdbParallelWriter::Finalize(TzdbWriteStats &out_stats, uint64_t *out_foote
     if (!SerializeAndWriteFooter(impl_->fd, meta_start_offset, impl_->col_schemas,
                                  impl_->all_stripes, impl_->all_chunks, impl_->all_agg_stats,
                                  final_total_rows, impl_->outer_codec_pref, footer_offset,
-                                 footer_codec, footer_comp_bytes, footer_uncomp_bytes, err)) {
+                                 footer_codec, footer_comp_bytes, footer_uncomp_bytes, err,
+                                 impl_->emit_skip_index ? &impl_->all_skip_idx : nullptr)) {
         return false;
     }
 

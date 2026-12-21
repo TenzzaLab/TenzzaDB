@@ -29,12 +29,17 @@ uint64_t DetectHostTotalRamBytes() {
 bool TzdbShouldUseDirectIo(uint64_t file_size) {
     const char *env = std::getenv("TENZZA_TZDB_DIRECT_IO");
     if (env && env[0] != '\0') {
-        if (env[0] == '1' && env[1] == '\0') return true;
-        if (env[0] == '0' && env[1] == '\0') return false;
+        const std::string v = ToLowerAscii(std::string(env));
+        if (v == "1" || v == "true" || v == "yes" || v == "on" || v == "always") {
+            return true;
+        }
+        if (v == "0" || v == "false" || v == "no" || v == "off" || v == "never") {
+            return false;
+        }
     }
-    // Use buffered OS page-cache I/O when the container fits comfortably within half of host
-    // physical RAM (enabling multi-core page-cache bandwidth and kernel readahead), and switch
-    // automatically to O_DIRECT for larger-than-RAM containers to avoid page-cache thrashing.
+    // Preserve warm OS page-cache bandwidth when the container fits comfortably within half of
+    // host physical RAM, and switch automatically to O_DIRECT for larger-than-RAM containers to
+    // avoid page-cache thrashing during cold out-of-core scans.
     const uint64_t total_ram = DetectHostTotalRamBytes();
     if (total_ram > 0ULL && file_size <= (total_ram >> 1u)) {
         return false;

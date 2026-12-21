@@ -5,6 +5,7 @@
 
 #include "executor/table_cache_invalidation.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
+#include "storage/tzdb_skip_index.hpp"
 #include "tenzza_storage_api.h"
 #include "tenzza_agg_api.h"
 
@@ -1369,7 +1370,20 @@ struct RowGroupPruner {
                     continue;
                 }
                 const uint32_t cidx = static_cast<uint32_t>(pred.col_primary_idx);
-                if (!EvalPredOnTzdbChunk(pred, tz.col_schema(cidx), tz.chunk(cidx, rg))) {
+                const TzdbChunkDesc &cd = tz.chunk(cidx, rg);
+                if (!EvalPredOnTzdbChunk(pred, tz.col_schema(cidx), cd)) {
+                    keep = false;
+                    break;
+                }
+                if (pred.op == RG_PRED_EQ &&
+                    !TzdbSkipIndexMayMatchFixedI64(tz, cidx, rg, pred.val)) {
+                    keep = false;
+                    break;
+                }
+                if (pred.op == RG_PRED_IN &&
+                    !TzdbSkipIndexMayMatchFixedInI64(tz, cidx, rg, pred.in_vals,
+                                                     pred.seed_has_null,
+                                                     cd.zone_map.null_count > 0ULL)) {
                     keep = false;
                     break;
                 }
@@ -1433,7 +1447,9 @@ struct RowGroupPruner {
             for (size_t f = 0; f < bound_filters.size(); ++f) {
                 const BoundColFilter &bf = bound_filters[f];
                 if (!EvalTableFilterOnTzdbChunk(*bf.filter, tz.col_schema(bf.col_idx),
-                                                tz.chunk(bf.col_idx, rg), bf.col_type)) {
+                                                tz.chunk(bf.col_idx, rg), bf.col_type) ||
+                    !TzdbSkipIndexMayMatchTableFilter(tz, bf.col_idx, rg, *bf.filter,
+                                                      bf.col_type)) {
                     keep = false;
                     break;
                 }
