@@ -4,18 +4,15 @@
 
 Two modes:
 1. Default / CPU CI mode (ZERO ``tilelang`` import at module load or runtime):
-   - AST-parses ``ALL_KERNELS`` in ``engine/tilelang/fused_ops.py``.
+   - AST-parses ``ALL_KERNELS`` in both fused_ops.py and vector_ops.py.
    - Validates exact 1-to-1 kernel name parity, ``kSmem_<name>`` value parity,
      parameter signature parity, cross-backend signature parity, and
-     auto-generated header banners across:
-       * ``engine/tilelang/generated_kernels.hpp``
-       * ``engine/tilelang/generated_kernels.cu``
-       * ``engine/tilelang/generated_kernels.hip``
+     auto-generated banners across each bundle's header and CUDA/HIP sources.
 2. ``--verify-codegen`` mode:
    - Requires ``tilelang`` (exits with code 2 and a clear stderr message if
      unavailable; never skips silently).
    - Runs ``engine/tilelang/generate_kernels.py`` in an isolated temporary
-     directory and asserts byte-exact equality against all three committed
+     directory and asserts byte-exact equality against all six committed
      generated files.
 """
 
@@ -30,13 +27,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import os
 from typing import Sequence
 
-OPS_REL = "engine/tilelang/fused_ops.py"
+BUNDLES = (
+    ("engine/tilelang/fused_ops.py", "engine/tilelang/generated_kernels"),
+    ("engine/tilelang/vector_ops.py", "engine/tilelang/generated_vector_kernels"),
+)
 GEN_REL = "engine/tilelang/generate_kernels.py"
-HPP_REL = "engine/tilelang/generated_kernels.hpp"
-CU_REL = "engine/tilelang/generated_kernels.cu"
-HIP_REL = "engine/tilelang/generated_kernels.hip"
 RT_REL = "engine/tilelang/tl_runtime.hpp"
 
 _KSMEM_RE = re.compile(
@@ -78,7 +76,8 @@ def strip_const_qualifiers(normalized_params: str) -> str:
 
 
 def parse_all_kernels_ast(ops_path: Path) -> tuple[dict[str, int], list[str]]:
-    """AST-parse ``ALL_KERNELS`` from ``fused_ops.py`` without importing it."""
+    """AST-parse a bundle's registry without importing it."""
+    OPS_REL = f"engine/tilelang/{ops_path.name}"
     errors: list[str] = []
     source = ops_path.read_text(encoding="utf-8")
     try:
@@ -201,6 +200,17 @@ def _check_name_set_parity(
 
 def check_structural_sync(root: Path) -> tuple[int, list[str]]:
     """Run CPU-only AST + generated file structural verification (zero tilelang import)."""
+    total = 0
+    errors = []
+    for ops, stem in BUNDLES:
+        count, problems = check_bundle(root, ops, stem)
+        total += count
+        errors.extend(problems)
+    return total, errors
+
+
+def check_bundle(root: Path, OPS_REL: str, stem: str) -> tuple[int, list[str]]:
+    HPP_REL, CU_REL, HIP_REL = (f"{stem}.{ext}" for ext in ("hpp", "cu", "hip"))
     errors: list[str] = []
     required_paths = {
         OPS_REL: root / OPS_REL,
@@ -382,7 +392,7 @@ def verify_live_codegen(root: Path) -> tuple[int, list[str]]:
             return 1, msg
 
         diffs: list[str] = []
-        for rel in (HPP_REL, CU_REL, HIP_REL):
+        for rel in (f"{stem}.{ext}" for _, stem in BUNDLES for ext in ("hpp", "cu", "hip")):
             committed_path = root / rel
             generated_path = tmp_root / rel
             if not generated_path.is_file():
@@ -435,6 +445,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     if args.verify_codegen:
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+        sys.dont_write_bytecode = True
         try:
             import tilelang  # noqa: F401
             from tilelang.engine import lower  # noqa: F401
