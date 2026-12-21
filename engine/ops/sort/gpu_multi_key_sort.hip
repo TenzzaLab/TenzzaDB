@@ -15,9 +15,12 @@
 
 #include "ops/sort/sort_internal.hpp"
 #include "runtime/cancellation.hpp"
+#include "string/german_string.hpp"
 
 namespace tenzza::sort {
 namespace {
+
+constexpr uint64_t kGermanSortMinRows = 4096ULL;
 
 
 // ---------------------------------------------------------------------------
@@ -241,6 +244,422 @@ __global__ void BuildRadix257FlexKernel(tenzza::storage::internal::FlexStrColDev
     if (local_long != 0u) atomicOr(d_has_long_str, 1u);
 }
 
+__global__ void BuildRadix257FromGermanKernel(
+    const tenzza::string::german::TenzzaGermanStr16 *__restrict__ d_german, uint8_t is_flex,
+    uint64_t n, uint64_t *__restrict__ d_radix257_out, uint32_t *__restrict__ d_has_gt7,
+    uint32_t *__restrict__ d_has_gt12, const volatile uint32_t *d_abort_flag = nullptr) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    uint32_t local_gt7 = 0u;
+    uint32_t local_gt12 = 0u;
+    uint32_t cancel_iter = 0u;
+    for (uint64_t slot = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; slot < n;
+         slot += stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 1023u) == 0u &&
+            tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag)) {
+            return;
+        }
+        const auto g = tenzza::string::german::LoadGermanStr16(d_german, slot);
+        if (tenzza::string::german::GermanStrIsNull(g)) {
+            d_radix257_out[slot] = (is_flex != 0u) ? kFlexNullSentinel : 0ULL;
+            continue;
+        }
+        const bool gt7 = (g.len > kRadix257Bytes);
+        const bool gt12 = (g.len > tenzza::string::german::kGermanStrInlineMax);
+        if (gt7) local_gt7 = 1u;
+        if (gt12) local_gt12 = 1u;
+        const uint64_t r257 = tenzza::string::german::GermanStrEncodeRadix257Prefix7(g);
+        d_radix257_out[slot] = r257 | (gt7 ? kFlexLongFlag : 0ULL);
+    }
+    if (local_gt7 != 0u) atomicOr(d_has_gt7, 1u);
+    if (local_gt12 != 0u) atomicOr(d_has_gt12, 1u);
+}
+
+__global__ void ExtractGermanSuffix5Key62Kernel(
+    const tenzza::string::german::TenzzaGermanStr16 *__restrict__ d_german, uint8_t descending,
+    uint8_t nulls_last, const uint32_t *__restrict__ d_slots, uint64_t n,
+    uint64_t *__restrict__ d_keys_out, const volatile uint32_t *d_abort_flag = nullptr) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    const uint64_t null_key = (nulls_last != 0u) ? 0xFFFFFFFFFFFFFFFFULL : 0ULL;
+    const bool desc = (descending != 0u);
+    uint32_t cancel_iter = 0u;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; i < n;
+         i += stride, ++cancel_iter) {
+        if (cancel_iter > 0u && (cancel_iter & 1023u) == 0u &&
+            tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag)) {
+            return;
+        }
+        const uint32_t slot = d_slots[i];
+        const auto g = tenzza::string::german::LoadGermanStr16(d_german, slot);
+        if (tenzza::string::german::GermanStrIsNull(g)) {
+            d_keys_out[i] = null_key;
+        } else {
+            const uint64_t v = tenzza::string::german::GermanStrEncodeRadix257Suffix5(g);
+            const uint64_t ordered = desc ? (kValMask62 - v) : v;
+            d_keys_out[i] = kValidTag62 | ordered;
+        }
+    }
+}
+
+struct GermanMultiKeyRowCompare {
+    const SortKeyColDev *keys;
+    const tenzza::string::german::TenzzaGermanStr16 *const *german_views;
+    uint32_t num_keys;
+    uint8_t stable_tiebreak;
+
+    __host__ __device__ __noinline__ int CompareKey(uint32_t k, uint32_t slot_a,
+                                                    uint32_t slot_b) const {
+        const SortKeyColDev &col = keys[k];
+        const auto *gview = (german_views != nullptr) ? german_views[k] : nullptr;
+        if (gview != nullptr) {
+            const auto ga = tenzza::string::german::LoadGermanStr16(gview, slot_a);
+            const auto gb = tenzza::string::german::LoadGermanStr16(gview, slot_b);
+            return tenzza::string::german::GermanStrCompare(ga, gb);
+        }
+        const uint32_t row_a = ResolveSlotRow(col, slot_a);
+        const uint32_t row_b = ResolveSlotRow(col, slot_b);
+        const MultiKeyRowCompare fb{keys, num_keys, stable_tiebreak};
+        return fb.CompareKeyValue(col, slot_a, slot_b, row_a, row_b);
+    }
+
+    __host__ __device__ __noinline__ bool Less(uint32_t slot_a, uint32_t slot_b) const {
+        for (uint32_t k = 0u; k < num_keys; ++k) {
+            const SortKeyColDev &col = keys[k];
+            const auto *gview = (german_views != nullptr) ? german_views[k] : nullptr;
+            int cmp = 0;
+            if (gview != nullptr) {
+                const auto ga = tenzza::string::german::LoadGermanStr16(gview, slot_a);
+                const auto gb = tenzza::string::german::LoadGermanStr16(gview, slot_b);
+                const bool va = !tenzza::string::german::GermanStrIsNull(ga);
+                const bool vb = !tenzza::string::german::GermanStrIsNull(gb);
+                if (va != vb) return (col.nulls_last != 0u) ? va : !va;
+                if (!va) continue;
+                cmp = tenzza::string::german::GermanStrCompare(ga, gb);
+            } else {
+                const uint32_t row_a = ResolveSlotRow(col, slot_a);
+                const uint32_t row_b = ResolveSlotRow(col, slot_b);
+                const bool va = RowValidCol(col, slot_a, row_a);
+                const bool vb = RowValidCol(col, slot_b, row_b);
+                if (va != vb) return (col.nulls_last != 0u) ? va : !va;
+                if (!va) continue;
+                const MultiKeyRowCompare fb{keys, num_keys, stable_tiebreak};
+                cmp = fb.CompareKeyValue(col, slot_a, slot_b, row_a, row_b);
+            }
+            if (cmp != 0) return (col.descending != 0u) ? (cmp > 0) : (cmp < 0);
+        }
+        if (stable_tiebreak != 0u) return slot_a < slot_b;
+        return false;
+    }
+
+    __host__ __device__ inline bool operator()(uint32_t slot_a, uint32_t slot_b) const {
+        return Less(slot_a, slot_b);
+    }
+};
+
+__device__ __forceinline__ bool GermanRunNeedsSortElem(
+    const SortKeyColDev &vcol,
+    const tenzza::string::german::TenzzaGermanStr16 *gview,
+    uint32_t slot) {
+    if (gview != nullptr) {
+        const auto g = tenzza::string::german::LoadGermanStr16(gview, slot);
+        return !tenzza::string::german::GermanStrIsNull(g) &&
+               (g.len > tenzza::string::german::kGermanStrInlineMax);
+    }
+    return (vcol.radix257_keys[slot] & kFlexLongFlag) != 0ULL;
+}
+
+__device__ __forceinline__ bool SameGermanPrefixRun(
+    const SortKeyColDev *keys,
+    const tenzza::string::german::TenzzaGermanStr16 *const *gviews,
+    const GermanMultiKeyRowCompare &cmp, uint32_t lk,
+    uint32_t slot_a, uint32_t slot_b) {
+    const auto *gv = (gviews != nullptr) ? gviews[lk] : nullptr;
+    if (gv != nullptr) {
+        const auto ga = tenzza::string::german::LoadGermanStr16(gv, slot_a);
+        const auto gb = tenzza::string::german::LoadGermanStr16(gv, slot_b);
+        if (!tenzza::string::german::GermanStrEqualPrefix12(ga, gb)) return false;
+    } else {
+        const SortKeyColDev &vcol = keys[lk];
+        const uint32_t ra = ResolveSlotRow(vcol, slot_a);
+        const uint32_t rb = ResolveSlotRow(vcol, slot_b);
+        if (!RowValidCol(vcol, slot_a, ra) || !RowValidCol(vcol, slot_b, rb)) return false;
+        const uint64_t pa = vcol.radix257_keys[slot_a] & kRadix257Mask57;
+        const uint64_t pb = vcol.radix257_keys[slot_b] & kRadix257Mask57;
+        if (pa != pb || (pa % kRadix257Base) == 0ULL) return false;
+    }
+    for (uint32_t k = 0u; k < lk; ++k) {
+        const auto *gk = (gviews != nullptr) ? gviews[k] : nullptr;
+        if (gk != nullptr) {
+            const auto ga = tenzza::string::german::LoadGermanStr16(gk, slot_a);
+            const auto gb = tenzza::string::german::LoadGermanStr16(gk, slot_b);
+            const bool na = tenzza::string::german::GermanStrIsNull(ga);
+            const bool nb = tenzza::string::german::GermanStrIsNull(gb);
+            if (na != nb) return false;
+            if (!na && !tenzza::string::german::GermanStrEqual(ga, gb)) return false;
+        } else {
+            const SortKeyColDev &col = keys[k];
+            const uint32_t r0 = ResolveSlotRow(col, slot_a);
+            const uint32_t r1 = ResolveSlotRow(col, slot_b);
+            const bool va = RowValidCol(col, slot_a, r0);
+            const bool vb = RowValidCol(col, slot_b, r1);
+            if (va != vb || (va && cmp.CompareKey(k, slot_a, slot_b) != 0)) return false;
+        }
+    }
+    return true;
+}
+
+__global__ void ResolveGermanSmallRunsKernel(
+    const uint32_t *d_in, uint32_t *d_out, uint64_t sort_n, uint64_t slice_begin,
+    uint64_t slice_end, const SortKeyColDev *d_keys,
+    const tenzza::string::german::TenzzaGermanStr16 *const *d_gviews, uint32_t lk,
+    GermanMultiKeyRowCompare cmp, uint32_t *d_large_s, uint32_t *d_large_e,
+    uint32_t *d_s_cnt, uint32_t *d_e_cnt, uint32_t max_large) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    const SortKeyColDev &vcol = d_keys[lk];
+    const auto *gview = (d_gviews != nullptr) ? d_gviews[lk] : nullptr;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; i < sort_n;
+         i += stride) {
+        const uint32_t cur_s = d_in[i];
+        const bool sp = (i > 0ULL) && SameGermanPrefixRun(d_keys, d_gviews, cmp, lk, d_in[i - 1ULL], cur_s);
+        const bool sn = (i + 1ULL < sort_n) && SameGermanPrefixRun(d_keys, d_gviews, cmp, lk, cur_s, d_in[i + 1ULL]);
+        if (!sp && sn) {
+            uint32_t buf[kSmallRunMaxLen];
+            buf[0] = cur_s;
+            bool any_long = GermanRunNeedsSortElem(vcol, gview, cur_s);
+            uint32_t len = 1u;
+            while (len <= kSmallRunMaxLen && i + len < sort_n) {
+                const uint32_t nxt = d_in[i + len];
+                if (!SameGermanPrefixRun(d_keys, d_gviews, cmp, lk, cur_s, nxt)) break;
+                if (len < kSmallRunMaxLen) {
+                    buf[len] = nxt;
+                    if (GermanRunNeedsSortElem(vcol, gview, nxt)) any_long = true;
+                }
+                ++len;
+            }
+            if (len <= kSmallRunMaxLen) {
+                if (any_long && i + len > slice_begin && i < slice_end) {
+                    for (uint32_t a = 1u; a < len; ++a) {
+                        const uint32_t ks = buf[a];
+                        uint32_t b = a;
+                        while (b > 0u && cmp(ks, buf[b - 1u])) { buf[b] = buf[b - 1u]; --b; }
+                        buf[b] = ks;
+                    }
+                    for (uint32_t a = 0u; a < len; ++a) d_out[i + a] = buf[a];
+                }
+            } else {
+                const uint32_t pos = atomicAdd(d_s_cnt, 1u);
+                if (pos < max_large) d_large_s[pos] = static_cast<uint32_t>(i);
+            }
+        }
+        if (sp && !sn) {
+            uint32_t back = 1u;
+            while (back <= kSmallRunMaxLen && i >= back &&
+                   SameGermanPrefixRun(d_keys, d_gviews, cmp, lk, d_in[i - back], cur_s)) {
+                ++back;
+            }
+            if (back > kSmallRunMaxLen) {
+                const uint32_t pos = atomicAdd(d_e_cnt, 1u);
+                if (pos < max_large) d_large_e[pos] = static_cast<uint32_t>(i + 1ULL);
+            }
+        }
+    }
+}
+
+__global__ void SortGermanMediumRunsBitonicKernel(
+    uint32_t *d_slots, const uint32_t *d_starts, const uint32_t *d_ends, uint32_t num_runs,
+    uint64_t slice_begin, uint64_t slice_end, const SortKeyColDev *d_keys,
+    const tenzza::string::german::TenzzaGermanStr16 *const *d_gviews, uint32_t lk,
+    GermanMultiKeyRowCompare cmp, uint32_t *d_giant_s, uint32_t *d_giant_e,
+    uint32_t *d_giant_cnt, uint32_t max_giants) {
+    __shared__ uint32_t s_slots[kMedRunMaxLen];
+    __shared__ uint32_t s_any_long;
+    const uint32_t tid = threadIdx.x;
+    const SortKeyColDev &vcol = d_keys[lk];
+    const auto *gview = (d_gviews != nullptr) ? d_gviews[lk] : nullptr;
+    for (uint32_t r = blockIdx.x; r < num_runs; r += gridDim.x) {
+        const uint32_t s = d_starts[r], e = d_ends[r];
+        if (e <= s || e <= slice_begin || s >= slice_end) continue;
+        const uint32_t len = e - s;
+        if (len > kMedRunMaxLen) {
+            if (tid == 0u) {
+                const uint32_t pos = atomicAdd(d_giant_cnt, 1u);
+                if (pos < max_giants) { d_giant_s[pos] = s; d_giant_e[pos] = e; }
+            }
+            continue;
+        }
+        uint32_t P = 64u;
+        while (P < len) P <<= 1u;
+        if (tid == 0u) s_any_long = 0u;
+        __syncthreads();
+        uint32_t l_long = 0u;
+        for (uint32_t i = tid; i < P; i += kBlockThreads) {
+            if (i < len) {
+                const uint32_t sl = d_slots[s + i];
+                s_slots[i] = sl;
+                if (GermanRunNeedsSortElem(vcol, gview, sl)) l_long = 1u;
+            } else {
+                s_slots[i] = 0xFFFFFFFFu;
+            }
+        }
+        if (l_long != 0u) atomicOr(&s_any_long, 1u);
+        __syncthreads();
+        if (s_any_long == 0u) continue;
+        for (uint32_t k = 2u; k <= P; k <<= 1u) {
+            for (uint32_t j = k >> 1u; j > 0u; j >>= 1u) {
+                for (uint32_t i = tid; i < P; i += kBlockThreads) {
+                    const uint32_t ixj = i ^ j;
+                    if (ixj > i) {
+                        const uint32_t a = s_slots[i], b = s_slots[ixj];
+                        auto less_s = [&](uint32_t x, uint32_t y) -> bool {
+                            if (x == 0xFFFFFFFFu) return false;
+                            if (y == 0xFFFFFFFFu) return true;
+                            return cmp(x, y);
+                        };
+                        if (((i & k) == 0u) ? less_s(b, a) : less_s(a, b)) {
+                            s_slots[i] = b;
+                            s_slots[ixj] = a;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        for (uint32_t i = tid; i < len; i += kBlockThreads) d_slots[s + i] = s_slots[i];
+        __syncthreads();
+    }
+}
+
+__global__ void CheckGermanRunAnyLongKernel(
+    const uint32_t *d_slots, const SortKeyColDev *d_keys,
+    const tenzza::string::german::TenzzaGermanStr16 *const *d_gviews, uint32_t lk,
+    uint32_t start, uint32_t len, uint32_t *d_flag) {
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+    const SortKeyColDev &vcol = d_keys[lk];
+    const auto *gview = (d_gviews != nullptr) ? d_gviews[lk] : nullptr;
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * kBlockThreads + threadIdx.x; i < len;
+         i += stride) {
+        if (GermanRunNeedsSortElem(vcol, gview, d_slots[start + i])) {
+            atomicOr(d_flag, 1u);
+            return;
+        }
+    }
+}
+
+int32_t ResolveGermanLongVarcharFullSort(
+    uint32_t *&d_cur, uint32_t *&d_nxt, uint64_t *d_rad_in, uint64_t *d_rad_out, void *d_temp,
+    size_t temp_alloc, uint32_t *d_aux_flags, uint8_t *h_meta, const SortKeyColDev *keys_host,
+    SortKeyColDev *d_keys_desc,
+    const tenzza::string::german::TenzzaGermanStr16 *const *d_german_ptrs, uint32_t num_keys,
+    const uint32_t *h_need_tiebreak, uint64_t sort_n, uint64_t slice_begin, uint64_t slice_end,
+    GermanMultiKeyRowCompare cmp, hipStream_t stream) {
+    const size_t keys_bytes = num_keys * sizeof(SortKeyColDev);
+    std::memcpy(h_meta, keys_host, keys_bytes);
+    if (HipFail(hipMemcpyAsync(d_keys_desc, h_meta, keys_bytes, hipMemcpyHostToDevice, stream))) {
+        return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+    }
+    const uint32_t max_large = static_cast<uint32_t>(sort_n / (kSmallRunMaxLen + 1u) + 2u);
+    const uint32_t max_giants = static_cast<uint32_t>(sort_n / (kMedRunMaxLen + 1u) + 2u);
+    uint32_t *d_large_s = reinterpret_cast<uint32_t *>(d_rad_in);
+    uint32_t *d_large_e = d_large_s + max_large;
+    uint32_t *d_sorted_s = reinterpret_cast<uint32_t *>(d_rad_out);
+    uint32_t *d_sorted_e = d_sorted_s + max_large;
+    uint32_t *d_giant_s = d_large_s;
+    uint32_t *d_giant_e = d_large_s + max_giants;
+    auto *h_cnts = reinterpret_cast<uint32_t *>(h_meta + AlignUp(keys_bytes, 64u));
+    const uint32_t grid = GridBlocksFor(sort_n);
+
+    ScopedSortDevBufs giant_bufs;
+    void *d_giant_temp = nullptr;
+    size_t giant_temp_cap = 0u;
+    auto ensure_tmp = [&](size_t need, void *&ptr_out, size_t &cap_out) -> bool {
+        if (need <= temp_alloc) { ptr_out = d_temp; cap_out = temp_alloc; return true; }
+        if (need > giant_temp_cap) {
+            d_giant_temp = giant_bufs.AllocBytes(AlignUp(need));
+            if (!d_giant_temp) return false;
+            giant_temp_cap = AlignUp(need);
+        }
+        ptr_out = d_giant_temp; cap_out = giant_temp_cap;
+        return true;
+    };
+    auto d2h_sync = [&](void *dst, const void *src, size_t bytes) -> bool {
+        return !HipFail(hipGetLastError()) &&
+               !HipFail(hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToHost, stream)) &&
+               !HipFail(hipStreamSynchronize(stream));
+    };
+
+    for (uint32_t lk = 0u; lk < num_keys; ++lk) {
+        if (h_need_tiebreak[lk] == 0u) continue;
+        if (HipFail(hipMemcpyAsync(d_nxt, d_cur, static_cast<size_t>(sort_n) * sizeof(uint32_t),
+                                   hipMemcpyDeviceToDevice, stream)) ||
+            HipFail(hipMemsetAsync(d_aux_flags, 0, sizeof(uint32_t) * 4u, stream))) {
+            return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+        }
+        ResolveGermanSmallRunsKernel<<<grid, kBlockThreads, 0, stream>>>(
+            d_cur, d_nxt, sort_n, slice_begin, slice_end, d_keys_desc, d_german_ptrs, lk, cmp,
+            d_large_s, d_large_e, d_aux_flags + 0, d_aux_flags + 1, max_large);
+        if (!d2h_sync(h_cnts, d_aux_flags, sizeof(uint32_t) * 2u)) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+        std::swap(d_cur, d_nxt);
+        const uint32_t n_large = h_cnts[0];
+        if (n_large == 0u) continue;
+        if (n_large != h_cnts[1] || n_large > max_large) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+
+        size_t need_rk = 0u, rk_cap = 0u;
+        void *rk_tmp = nullptr;
+        if (HipFail(tenzza::runtime::prim::RadixSortKeys(nullptr, need_rk, d_large_s, d_sorted_s,
+                                                         n_large, false, stream))) {
+            return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+        }
+        if (!ensure_tmp(need_rk, rk_tmp, rk_cap)) return TENZZA_SORT_ERR_DEVICE_ALLOC;
+        size_t es = rk_cap, ee = rk_cap;
+        if (HipFail(tenzza::runtime::prim::RadixSortKeys(rk_tmp, es, d_large_s, d_sorted_s, n_large,
+                                                         false, stream)) ||
+            HipFail(tenzza::runtime::prim::RadixSortKeys(rk_tmp, ee, d_large_e, d_sorted_e, n_large,
+                                                         false, stream)) ||
+            HipFail(hipMemsetAsync(d_aux_flags + 2, 0, sizeof(uint32_t), stream))) {
+            return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+        }
+
+        SortGermanMediumRunsBitonicKernel<<<std::min<uint32_t>(n_large, 4096u), kBlockThreads, 0, stream>>>(
+            d_cur, d_sorted_s, d_sorted_e, n_large, slice_begin, slice_end, d_keys_desc,
+            d_german_ptrs, lk, cmp, d_giant_s, d_giant_e, d_aux_flags + 2, max_giants);
+        if (!d2h_sync(h_cnts, d_aux_flags + 2, sizeof(uint32_t))) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+        const uint32_t n_giants = h_cnts[0];
+        if (n_giants == 0u) continue;
+        if (n_giants > max_giants) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+
+        std::vector<uint32_t> h_gs(n_giants), h_ge(n_giants);
+        const size_t g_bytes = static_cast<size_t>(n_giants) * sizeof(uint32_t);
+        if (HipFail(hipMemcpyAsync(h_gs.data(), d_giant_s, g_bytes, hipMemcpyDeviceToHost, stream)) ||
+            !d2h_sync(h_ge.data(), d_giant_e, g_bytes)) {
+            return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+        }
+
+        for (uint32_t g = 0u; g < n_giants; ++g) {
+            if (h_ge[g] <= h_gs[g]) continue;
+            const uint32_t gs = h_gs[g], glen = h_ge[g] - gs;
+            if (HipFail(hipMemsetAsync(d_aux_flags + 3, 0, sizeof(uint32_t), stream))) {
+                return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+            }
+            CheckGermanRunAnyLongKernel<<<std::min<uint32_t>(GridBlocksFor(glen), 1024u), kBlockThreads, 0, stream>>>(
+                d_cur, d_keys_desc, d_german_ptrs, lk, gs, glen, d_aux_flags + 3);
+            if (!d2h_sync(h_cnts, d_aux_flags + 3, sizeof(uint32_t))) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+            if (h_cnts[0] == 0u) continue;
+            size_t need_m = 0u, use_cap = 0u;
+            void *use_tmp = nullptr;
+            if (HipFail(tenzza::runtime::prim::MergeSortPairs(nullptr, need_m, d_cur + gs,
+                                                              d_nxt + gs, glen, cmp, stream))) {
+                return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+            }
+            if (!ensure_tmp(need_m, use_tmp, use_cap)) return TENZZA_SORT_ERR_DEVICE_ALLOC;
+            size_t exec_m = use_cap;
+            if (HipFail(tenzza::runtime::prim::MergeSortPairs(use_tmp, exec_m, d_cur + gs,
+                                                              d_nxt + gs, glen, cmp, stream))) {
+                return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+            }
+        }
+    }
+    return TENZZA_SORT_OK;
+}
+
 __global__ void ExtractRadixKey62Kernel(SortKeyColDev col, const uint32_t *d_slots, uint64_t n,
                                         uint64_t *d_keys_out,
                                         const volatile uint32_t *d_abort_flag = nullptr) {
@@ -363,6 +782,30 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
     const size_t num_filter_words =
         use_filter_compact ? static_cast<size_t>((total_table_rows + 63ULL) >> 6u) : 0u;
 
+    const auto &sort_prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
+    const uint64_t german_vram_budget =
+        (sort_prof.total_vram_bytes > 0ULL)
+            ? std::clamp<uint64_t>(sort_prof.total_vram_bytes / 8ULL, 64ULL << 20, 512ULL << 20)
+            : (256ULL << 20);
+    bool try_german[TENZZA_SORT_MAX_KEYS]{};
+    uint32_t num_try_german = 0u;
+    if (sort_n >= kGermanSortMinRows && num_raw_varchar > 0u) {
+        uint64_t used_german_bytes = 0ULL;
+        const uint64_t per_key_bytes =
+            sort_n * static_cast<uint64_t>(sizeof(tenzza::string::german::TenzzaGermanStr16));
+        for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+            if (keys_host[k].dtype == TENZZA_DTYPE_VARCHAR &&
+                keys_host[k].use_exact_lex_dict == 0u &&
+                keys_host[k].is_transient_dict == 0u &&
+                per_key_bytes <= german_vram_budget &&
+                used_german_bytes <= german_vram_budget - per_key_bytes) {
+                try_german[k] = true;
+                used_german_bytes += per_key_bytes;
+                ++num_try_german;
+            }
+        }
+    }
+
     size_t temp_radix64 = 0u, temp_radix8 = 0u, temp_merge = 0u, temp_word_scan = 0u;
     if (use_filter_compact &&
         HipFail(tenzza::runtime::prim::ExclusiveSum(nullptr, temp_word_scan,
@@ -391,6 +834,17 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
                                                         plan->stable_tiebreak, temp_merge))) {
                 return TENZZA_SORT_ERR_KERNEL_LAUNCH;
             }
+            if (num_try_german > 0u) {
+                size_t temp_gmerge = 0u;
+                const GermanMultiKeyRowCompare dummy_gcmp{
+                    nullptr, nullptr, plan->num_keys, plan->stable_tiebreak};
+                if (HipFail(tenzza::runtime::prim::MergeSortPairs(
+                        nullptr, temp_gmerge, static_cast<uint32_t *>(nullptr),
+                        static_cast<uint32_t *>(nullptr), n_sz, dummy_gcmp, nullptr))) {
+                    return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+                }
+                temp_merge = std::max(temp_merge, temp_gmerge);
+            }
         }
     }
 
@@ -399,7 +853,7 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
     const bool may_use_radix = (sort_n > 1ULL) && !has_i128;
     const size_t keys_desc_bytes = TENZZA_SORT_MAX_KEYS * sizeof(SortKeyColDev);
 
-    size_t need_dev = AlignUp(keys_desc_bytes) + kScratchAlign * 3u + temp_alloc;
+    size_t need_dev = AlignUp(keys_desc_bytes) + kScratchAlign * 5u + temp_alloc;
     auto add_arr = [&](size_t cnt, size_t elem) -> bool {
         size_t b = 0u;
         if (MulOverflow(cnt, elem, &b)) return false;
@@ -417,6 +871,11 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
         for (uint32_t i = 0u; i < num_raw_varchar; ++i) {
             if (!add_arr(n_sz, sizeof(uint64_t))) return TENZZA_SORT_ERR_DEVICE_ALLOC;
         }
+        for (uint32_t i = 0u; i < num_try_german; ++i) {
+            if (!add_arr(n_sz, sizeof(tenzza::string::german::TenzzaGermanStr16))) {
+                return TENZZA_SORT_ERR_DEVICE_ALLOC;
+            }
+        }
     }
     if (may_use_radix) {
         if (!add_arr(n_sz, sizeof(uint64_t)) || !add_arr(n_sz, sizeof(uint64_t))) {
@@ -428,7 +887,7 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
         }
     }
 
-    const size_t need_host = AlignUp(keys_desc_bytes, 64u) + 256u;
+    const size_t need_host = AlignUp(keys_desc_bytes, 64u) + 512u;
 
     ScopedSortDevBufs spill_bufs;
     const uint32_t *eff_dev_compact = d_device_compact_rows_or_null;
@@ -498,6 +957,9 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
     BumpAlloc ba(scratch_base, scratch_cap);
     auto *d_keys_desc = ba.Alloc<SortKeyColDev>(TENZZA_SORT_MAX_KEYS);
     auto *d_long_per_key = ba.Alloc<uint32_t>(TENZZA_SORT_MAX_KEYS);
+    auto *d_gt12_per_key = ba.Alloc<uint32_t>(TENZZA_SORT_MAX_KEYS);
+    auto *d_german_ptrs =
+        ba.Alloc<const tenzza::string::german::TenzzaGermanStr16 *>(TENZZA_SORT_MAX_KEYS);
     auto *d_aux_flags = ba.Alloc<uint32_t>(8u);
     auto *d_rows_a = ba.Alloc<uint32_t>(n_sz);
     auto *d_rows_b = ba.Alloc<uint32_t>(n_sz);
@@ -511,7 +973,8 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
     uint8_t *d_null_out =
         (may_use_radix && has_nullable_full64) ? ba.Alloc<uint8_t>(n_sz) : nullptr;
     void *d_temp = ba.AllocBytes(temp_alloc);
-    if (!d_keys_desc || !d_long_per_key || !d_aux_flags || !d_rows_a || !d_rows_b || !d_temp ||
+    if (!d_keys_desc || !d_long_per_key || !d_gt12_per_key || !d_german_ptrs || !d_aux_flags ||
+        !d_rows_a || !d_rows_b || !d_temp ||
         (use_filter_compact && (!d_filter_compact || !d_word_counts || !d_word_offs)) ||
         (may_use_radix && (!d_rad_in || !d_rad_out)) ||
         (may_use_radix && has_nullable_full64 && (!d_null_in || !d_null_out))) {
@@ -548,9 +1011,14 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
     uint32_t *d_sorted_slots = d_rows_a;
     if (sort_n > 1ULL) {
         uint32_t h_has_long_per_key[TENZZA_SORT_MAX_KEYS]{};
+        uint32_t h_need_tiebreak[TENZZA_SORT_MAX_KEYS]{};
+        const tenzza::string::german::TenzzaGermanStr16 *h_german_views[TENZZA_SORT_MAX_KEYS]{};
         bool any_long_varchar = false;
+        bool any_german_view = false;
         if (num_raw_varchar > 0u) {
             if (HipFail(hipMemsetAsync(d_long_per_key, 0, TENZZA_SORT_MAX_KEYS * sizeof(uint32_t),
+                                       stream)) ||
+                HipFail(hipMemsetAsync(d_gt12_per_key, 0, TENZZA_SORT_MAX_KEYS * sizeof(uint32_t),
                                        stream))) {
                 return TENZZA_SORT_ERR_KERNEL_LAUNCH;
             }
@@ -563,26 +1031,61 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
                     uint64_t *d_r257 = ba.Alloc<uint64_t>(n_sz);
                     if (!d_r257) return TENZZA_SORT_ERR_DEVICE_ALLOC;
                     keys_host[k].radix257_keys = d_r257;
-                    if (keys_host[k].is_flex_str != 0u) {
-                        BuildRadix257FlexKernel<<<grid, kBlockThreads, 0, stream>>>(
-                            keys_host[k].flex_str, keys_host[k].compact_to_row, sort_n, d_r257,
-                            d_long_per_key + k, d_cancel_flag);
-                    } else if (keys_host[k].is_transient_dict != 0u) {
-                        BuildRadix257TransientDictKernel<<<grid, kBlockThreads, 0, stream>>>(
-                            keys_host[k], keys_host[k].compact_to_row, sort_n, d_r257,
-                            d_long_per_key + k, d_cancel_flag);
-                    } else {
-                        BuildRadix257Kernel<<<grid, kBlockThreads, 0, stream>>>(
-                            static_cast<const uint8_t *>(keys_host[k].data), keys_host[k].offsets,
-                            keys_host[k].lengths, keys_host[k].valid_bits, keys_host[k].has_nulls,
-                            keys_host[k].compact_to_row, sort_n, d_r257, d_long_per_key + k,
-                            d_cancel_flag);
+                    bool built_german = false;
+                    if (try_german[k]) {
+                        auto *d_gk = ba.Alloc<tenzza::string::german::TenzzaGermanStr16>(n_sz);
+                        if (!d_gk) return TENZZA_SORT_ERR_DEVICE_ALLOC;
+                        if (keys_host[k].is_flex_str != 0u) {
+                            const hipError_t gerr =
+                                tenzza::string::german::BuildGermanStringViewFromFlex(
+                                    keys_host[k].flex_str, sort_n, d_gk, built_german, stream,
+                                    keys_host[k].compact_to_row, d_aux_flags + 4u);
+                            if (HipFail(gerr)) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+                        } else {
+                            const hipError_t gerr =
+                                tenzza::string::german::BuildGermanStringViewFromFlat(
+                                    static_cast<const uint8_t *>(keys_host[k].data),
+                                    keys_host[k].offsets, keys_host[k].lengths,
+                                    keys_host[k].valid_bits, keys_host[k].has_nulls, sort_n, d_gk,
+                                    stream, keys_host[k].compact_to_row);
+                            if (HipFail(gerr)) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+                            built_german = true;
+                        }
+                        if (built_german) {
+                            h_german_views[k] = d_gk;
+                            any_german_view = true;
+                            BuildRadix257FromGermanKernel<<<grid, kBlockThreads, 0, stream>>>(
+                                d_gk, keys_host[k].is_flex_str, sort_n, d_r257,
+                                d_long_per_key + k, d_gt12_per_key + k, d_cancel_flag);
+                        }
+                    }
+                    if (!built_german) {
+                        if (keys_host[k].is_flex_str != 0u) {
+                            BuildRadix257FlexKernel<<<grid, kBlockThreads, 0, stream>>>(
+                                keys_host[k].flex_str, keys_host[k].compact_to_row, sort_n, d_r257,
+                                d_long_per_key + k, d_cancel_flag);
+                        } else if (keys_host[k].is_transient_dict != 0u) {
+                            BuildRadix257TransientDictKernel<<<grid, kBlockThreads, 0, stream>>>(
+                                keys_host[k], keys_host[k].compact_to_row, sort_n, d_r257,
+                                d_long_per_key + k, d_cancel_flag);
+                        } else {
+                            BuildRadix257Kernel<<<grid, kBlockThreads, 0, stream>>>(
+                                static_cast<const uint8_t *>(keys_host[k].data),
+                                keys_host[k].offsets, keys_host[k].lengths,
+                                keys_host[k].valid_bits, keys_host[k].has_nulls,
+                                keys_host[k].compact_to_row, sort_n, d_r257, d_long_per_key + k,
+                                d_cancel_flag);
+                        }
                     }
                     if (HipFail(hipGetLastError())) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
                 }
             }
             auto *h_lp = reinterpret_cast<uint32_t *>(h_meta + AlignUp(keys_desc_bytes, 64u));
+            auto *h_g12 = h_lp + TENZZA_SORT_MAX_KEYS;
             if (HipFail(hipMemcpyAsync(h_lp, d_long_per_key,
+                                       TENZZA_SORT_MAX_KEYS * sizeof(uint32_t),
+                                       hipMemcpyDeviceToHost, stream)) ||
+                HipFail(hipMemcpyAsync(h_g12, d_gt12_per_key,
                                        TENZZA_SORT_MAX_KEYS * sizeof(uint32_t),
                                        hipMemcpyDeviceToHost, stream)) ||
                 HipFail(hipStreamSynchronize(stream))) {
@@ -593,7 +1096,8 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
             }
             for (uint32_t k = 0u; k < plan->num_keys; ++k) {
                 h_has_long_per_key[k] = h_lp[k];
-                if (h_lp[k] != 0u) any_long_varchar = true;
+                h_need_tiebreak[k] = (h_german_views[k] != nullptr) ? h_g12[k] : h_lp[k];
+                if (h_need_tiebreak[k] != 0u) any_long_varchar = true;
             }
         }
 
@@ -606,6 +1110,21 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
                 }
                 const SortKeyColDev &col = keys_host[k];
                 if (FitsIn62Bits(col.dtype, col.use_exact_lex_dict)) {
+                    // For German-backed VARCHAR keys with len > 7, run an inline-register LSD pass
+                    // on bytes [7..11] first so all len <= 12 strings finish in 0 tie-break passes.
+                    if (h_german_views[k] != nullptr && h_has_long_per_key[k] != 0u) {
+                        ExtractGermanSuffix5Key62Kernel<<<grid, kBlockThreads, 0, stream>>>(
+                            h_german_views[k], col.descending, col.nulls_last, d_cur, sort_n,
+                            d_rad_in, d_cancel_flag);
+                        if (HipFail(hipGetLastError())) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+                        size_t exec_suf = temp_alloc;
+                        if (HipFail(tenzza::runtime::prim::RadixSortPairs(
+                                d_temp, exec_suf, d_rad_in, d_rad_out, d_cur, d_nxt, n_sz, false,
+                                stream))) {
+                            return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+                        }
+                        std::swap(d_cur, d_nxt);
+                    }
                     ExtractRadixKey62Kernel<<<grid, kBlockThreads, 0, stream>>>(
                         col, d_cur, sort_n, d_rad_in, d_cancel_flag);
                     if (HipFail(hipGetLastError())) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
@@ -649,12 +1168,29 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
                 return TENZZA_ERR_CANCELLED;
             }
             if (any_long_varchar) {
-                const MultiKeyRowCompare cmp{d_keys_desc, plan->num_keys, plan->stable_tiebreak};
-                const int32_t lrc = ResolveLongVarcharFullSort(
-                    d_cur, d_nxt, d_rad_in, d_rad_out, d_temp, temp_alloc, d_aux_flags, h_meta,
-                    h_meta_cap, keys_host, d_keys_desc, plan->num_keys, h_has_long_per_key, sort_n,
-                    slice_begin, slice_begin + slice_count, cmp, stream);
-                if (lrc != TENZZA_SORT_OK) return lrc;
+                if (any_german_view) {
+                    if (HipFail(hipMemcpyAsync(
+                            d_german_ptrs, h_german_views,
+                            TENZZA_SORT_MAX_KEYS *
+                                sizeof(const tenzza::string::german::TenzzaGermanStr16 *),
+                            hipMemcpyHostToDevice, stream))) {
+                        return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+                    }
+                    const GermanMultiKeyRowCompare gcmp{
+                        d_keys_desc, d_german_ptrs, plan->num_keys, plan->stable_tiebreak};
+                    const int32_t lrc = ResolveGermanLongVarcharFullSort(
+                        d_cur, d_nxt, d_rad_in, d_rad_out, d_temp, temp_alloc, d_aux_flags, h_meta,
+                        keys_host, d_keys_desc, d_german_ptrs, plan->num_keys, h_need_tiebreak,
+                        sort_n, slice_begin, slice_begin + slice_count, gcmp, stream);
+                    if (lrc != TENZZA_SORT_OK) return lrc;
+                } else {
+                    const MultiKeyRowCompare cmp{d_keys_desc, plan->num_keys, plan->stable_tiebreak};
+                    const int32_t lrc = ResolveLongVarcharFullSort(
+                        d_cur, d_nxt, d_rad_in, d_rad_out, d_temp, temp_alloc, d_aux_flags, h_meta,
+                        h_meta_cap, keys_host, d_keys_desc, plan->num_keys, h_has_long_per_key,
+                        sort_n, slice_begin, slice_begin + slice_count, cmp, stream);
+                    if (lrc != TENZZA_SORT_OK) return lrc;
+                }
             }
             d_sorted_slots = d_cur;
         } else {
@@ -669,11 +1205,27 @@ int32_t RunMultiKeySort(SortKeyColDev *keys_host, const TenzzaSortPlanDesc *plan
             FillArangeU32Kernel<<<grid, kBlockThreads, 0, stream>>>(d_rows_b, sort_n);
             if (HipFail(hipGetLastError())) return TENZZA_SORT_ERR_KERNEL_LAUNCH;
 
-            const MultiKeyRowCompare cmp{d_keys_desc, plan->num_keys, plan->stable_tiebreak};
             size_t exec_merge = temp_alloc;
-            if (HipFail(RunMultiKeyFallbackMergeSort(d_temp, exec_merge, d_rows_a, d_rows_b, n_sz,
-                                                     cmp, stream))) {
-                return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+            if (any_german_view) {
+                if (HipFail(hipMemcpyAsync(
+                        d_german_ptrs, h_german_views,
+                        TENZZA_SORT_MAX_KEYS *
+                            sizeof(const tenzza::string::german::TenzzaGermanStr16 *),
+                        hipMemcpyHostToDevice, stream))) {
+                    return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+                }
+                const GermanMultiKeyRowCompare gcmp{
+                    d_keys_desc, d_german_ptrs, plan->num_keys, plan->stable_tiebreak};
+                if (HipFail(tenzza::runtime::prim::MergeSortPairs(d_temp, exec_merge, d_rows_a,
+                                                                  d_rows_b, n_sz, gcmp, stream))) {
+                    return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+                }
+            } else {
+                const MultiKeyRowCompare cmp{d_keys_desc, plan->num_keys, plan->stable_tiebreak};
+                if (HipFail(RunMultiKeyFallbackMergeSort(d_temp, exec_merge, d_rows_a, d_rows_b,
+                                                         n_sz, cmp, stream))) {
+                    return TENZZA_SORT_ERR_KERNEL_LAUNCH;
+                }
             }
             d_sorted_slots = d_rows_a;
         }

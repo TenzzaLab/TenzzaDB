@@ -6,6 +6,7 @@
 
 #include "tenzza_join_api.h"
 #include "runtime/duckdb_semantics.hpp"
+#include "string/german_string.hpp"
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #include "storage/column_store_internal.hpp"
@@ -61,6 +62,7 @@ struct JoinStringAccessor {
     const uint64_t *dict_valid_bits; // optional dict-entry validity bitmask for encoding_kind == 5u
     const uint64_t *row_valid_bits;  // optional row validity bitmask for encoding_kind == 5u
     const int32_t *indexed_row_ids;  // optional row-ID indirection for encoding_kind == 5u
+    const tenzza::string::german::TenzzaGermanStr16 *german_view; // optional 16B German String view
     uint32_t dict_cardinality;       // M for encoding_kind == 5u (0-based codes 0..M-1)
     uint8_t encoding_kind;          // 0=flat, 1=dict_flat, 2=fsst_flat, 3=dict_fsst, 4=flex_store_ref, 5=transient_dict
     uint8_t _pad[3];
@@ -454,9 +456,62 @@ TENZZA_JCODEC_HD inline bool StringSpansEqualExact(const uint8_t *lp, uint32_t l
     }
 }
 
-// Fast 3-stage string equality: (len + Prefix64) short-circuit -> exact byte verification.
+// Fast 3-stage string equality: (len + Prefix64) short-circuit -> exact byte verification,
+// with 128-bit TenzzaGermanStr16 fast path (0 build pointer chases for len <= 12,
+// 4B prefix register reject for len > 12) whenever german_view is populated.
+TENZZA_JCODEC_HD inline bool GermanStrEqualsResolvedSpan(
+    const tenzza::string::german::TenzzaGermanStr16 &g, const uint8_t *rp, uint32_t rl,
+    const uint64_t *rsym, const uint8_t *rlen, bool r_fsst) {
+    if (tenzza::string::german::GermanStrIsNull(g)) return false;
+    if (!r_fsst) {
+        return tenzza::string::german::GermanStrEqualsSpan(g, rp, rl);
+    }
+    if (g.len <= tenzza::string::german::kGermanStrInlineMax) {
+        uint8_t buf[tenzza::string::german::kGermanStrInlineMax];
+        const uint32_t p = (g.len < 4u) ? g.len : 4u;
+        for (uint32_t i = 0u; i < p; ++i) buf[i] = g.prefix[i];
+        for (uint32_t i = 4u; i < g.len; ++i) buf[i] = g.u.inl_tail[i - 4u];
+        return StringSpansEqualExact(buf, g.len, nullptr, nullptr, false, rp, rl, rsym, rlen, true);
+    }
+    return StringSpansEqualExact(g.u.ptr, g.len, nullptr, nullptr, false, rp, rl, rsym, rlen, true);
+}
+
 TENZZA_JCODEC_HD inline bool StringsEqualExact(const JoinStringAccessor &lhs, uint64_t lhs_row,
                                              const JoinStringAccessor &rhs, uint64_t rhs_row) {
+    if (lhs.german_view != nullptr && rhs.german_view != nullptr) {
+        const auto ga = tenzza::string::german::LoadGermanStr16(lhs.german_view, lhs_row);
+        const auto gb = tenzza::string::german::LoadGermanStr16(rhs.german_view, rhs_row);
+        const bool l_null = tenzza::string::german::GermanStrIsNull(ga);
+        const bool r_null = tenzza::string::german::GermanStrIsNull(gb);
+        if (l_null || r_null) return l_null && r_null;
+        return tenzza::string::german::GermanStrEqual(ga, gb);
+    }
+    if (lhs.german_view != nullptr) {
+        const auto ga = tenzza::string::german::LoadGermanStr16(lhs.german_view, lhs_row);
+        const bool l_null = tenzza::string::german::GermanStrIsNull(ga);
+        const uint8_t *rp = nullptr;
+        uint32_t rl = 0u;
+        const uint64_t *rsym = nullptr;
+        const uint8_t *rlen = nullptr;
+        bool r_fsst = false;
+        bool r_null = false;
+        ResolveJoinStringSpan(rhs, rhs_row, rp, rl, rsym, rlen, r_fsst, r_null);
+        if (l_null || r_null) return l_null && r_null;
+        return GermanStrEqualsResolvedSpan(ga, rp, rl, rsym, rlen, r_fsst);
+    }
+    if (rhs.german_view != nullptr) {
+        const auto gb = tenzza::string::german::LoadGermanStr16(rhs.german_view, rhs_row);
+        const bool r_null = tenzza::string::german::GermanStrIsNull(gb);
+        const uint8_t *lp = nullptr;
+        uint32_t ll = 0u;
+        const uint64_t *lsym = nullptr;
+        const uint8_t *llen = nullptr;
+        bool l_fsst = false;
+        bool l_null = false;
+        ResolveJoinStringSpan(lhs, lhs_row, lp, ll, lsym, llen, l_fsst, l_null);
+        if (l_null || r_null) return l_null && r_null;
+        return GermanStrEqualsResolvedSpan(gb, lp, ll, lsym, llen, l_fsst);
+    }
     const uint8_t *lp = nullptr;
     const uint8_t *rp = nullptr;
     uint32_t ll = 0u;
@@ -550,6 +605,10 @@ TENZZA_JCODEC_HD inline uint64_t HashSingleKeyValue(const JoinKeyColumnDevice &c
         return CombineHash64(SplitMix64(v.lo), SplitMix64(static_cast<uint64_t>(v.hi)));
     }
     case TENZZA_DTYPE_VARCHAR: {
+        if (col.str.german_view != nullptr) {
+            return tenzza::string::german::GermanStrHash64(
+                tenzza::string::german::LoadGermanStr16(col.str.german_view, row));
+        }
         uint32_t dlen = 0u;
         uint64_t pref = 0ULL;
         return HashAndPrefixString(col.str, row, dlen, pref);
@@ -566,6 +625,19 @@ TENZZA_JCODEC_HD inline uint64_t HashMultiKeyRow(const JoinKeyColumnDevice *keys
     has_null_reject_out = false;
     for (uint32_t k = 0u; k < num_keys; ++k) {
         const bool ndf = keys[k].is_not_distinct_from != 0u || IsNotDistinctFromBit(is_ndf_mask, k);
+        if (keys[k].dtype == TENZZA_DTYPE_VARCHAR && keys[k].str.german_view != nullptr) {
+            const auto g = tenzza::string::german::LoadGermanStr16(keys[k].str.german_view, row);
+            if (tenzza::string::german::GermanStrIsNull(g)) {
+                if (!ndf) {
+                    has_null_reject_out = true;
+                    return 0ULL;
+                }
+                h = CombineHash64(h, 0xD1B54A32D192ED03ULL ^ static_cast<uint64_t>(k));
+            } else {
+                h = CombineHash64(h, tenzza::string::german::GermanStrHash64(g));
+            }
+            continue;
+        }
         if (keys[k].dtype == TENZZA_DTYPE_VARCHAR &&
             IsSelfValidatingJoinString(keys[k].str.encoding_kind)) {
             const uint8_t *ptr = nullptr;
@@ -691,10 +763,12 @@ TENZZA_JCODEC_HD inline bool VerifyJoinRowPairExact(const JoinKeyColumnDevice *b
                                                   const JoinKeyColumnDevice *probe_keys,
                                                   uint64_t probe_row, uint32_t num_keys,
                                                   uint32_t is_ndf_mask) {
-    // Stage 2: NULL checks & fixed-width keys (defer flex_store_ref VARCHAR to Stage 3).
+    // Stage 2: NULL checks & fixed-width keys (defer flex_store_ref / German VARCHAR to Stage 3).
     for (uint32_t k = 0u; k < num_keys; ++k) {
         if (build_keys[k].dtype == TENZZA_DTYPE_VARCHAR &&
-            (IsSelfValidatingJoinString(build_keys[k].str.encoding_kind) ||
+            (build_keys[k].str.german_view != nullptr ||
+             probe_keys[k].str.german_view != nullptr ||
+             IsSelfValidatingJoinString(build_keys[k].str.encoding_kind) ||
              IsSelfValidatingJoinString(probe_keys[k].str.encoding_kind))) {
             continue;
         }
@@ -723,6 +797,39 @@ TENZZA_JCODEC_HD inline bool VerifyJoinRowPairExact(const JoinKeyColumnDevice *b
         const bool ndf = build_keys[k].is_not_distinct_from != 0u ||
                          probe_keys[k].is_not_distinct_from != 0u ||
                          IsNotDistinctFromBit(is_ndf_mask, k);
+        if (build_keys[k].str.german_view != nullptr) {
+            const auto bg = tenzza::string::german::LoadGermanStr16(
+                build_keys[k].str.german_view, build_row);
+            const bool b_null = tenzza::string::german::GermanStrIsNull(bg);
+            if (probe_keys[k].str.german_view != nullptr) {
+                const auto pg = tenzza::string::german::LoadGermanStr16(
+                    probe_keys[k].str.german_view, probe_row);
+                const bool p_null = tenzza::string::german::GermanStrIsNull(pg);
+                if (b_null || p_null) {
+                    if (ndf && b_null && p_null) continue;
+                    return false;
+                }
+                if (!tenzza::string::german::GermanStrEqual(bg, pg)) return false;
+                continue;
+            }
+            const bool p_flex = IsSelfValidatingJoinString(probe_keys[k].str.encoding_kind);
+            bool p_null = p_flex ? false : !KeyRowIsValid(probe_keys[k], probe_row);
+            const uint8_t *pp = nullptr;
+            uint32_t pl = 0u;
+            const uint64_t *psym = nullptr;
+            const uint8_t *plen = nullptr;
+            bool p_fsst = false;
+            if (!p_null) {
+                ResolveJoinStringSpan(probe_keys[k].str, probe_row, pp, pl, psym, plen, p_fsst,
+                                      p_null);
+            }
+            if (b_null || p_null) {
+                if (ndf && b_null && p_null) continue;
+                return false;
+            }
+            if (!GermanStrEqualsResolvedSpan(bg, pp, pl, psym, plen, p_fsst)) return false;
+            continue;
+        }
         const bool b_flex = IsSelfValidatingJoinString(build_keys[k].str.encoding_kind);
         const bool p_flex = IsSelfValidatingJoinString(probe_keys[k].str.encoding_kind);
         if (b_flex || p_flex) {
@@ -809,16 +916,22 @@ TENZZA_JCODEC_HD inline int8_t CompareKeyPair3Val(const JoinKeyColumnDevice &bco
 
     int cmp = 0;
     if (pcol.dtype == TENZZA_DTYPE_VARCHAR) {
-        tenzza::join::codec::JoinStringByteCursor pc, bc;
-        pc.Init(pcol.str, prow);
-        bc.Init(bcol.str, brow);
-        uint8_t pb = 0u, bb = 0u;
-        for (;;) {
-            const bool pok = pc.NextByte(pb), bok = bc.NextByte(bb);
-            if (!pok && !bok) { cmp = 0; break; }
-            if (!pok) { cmp = -1; break; }
-            if (!bok) { cmp = 1; break; }
-            if (pb != bb) { cmp = (pb < bb) ? -1 : 1; break; }
+        if (pcol.str.german_view != nullptr && bcol.str.german_view != nullptr) {
+            const auto pg = tenzza::string::german::LoadGermanStr16(pcol.str.german_view, prow);
+            const auto bg = tenzza::string::german::LoadGermanStr16(bcol.str.german_view, brow);
+            cmp = tenzza::string::german::GermanStrCompare(pg, bg);
+        } else {
+            tenzza::join::codec::JoinStringByteCursor pc, bc;
+            pc.Init(pcol.str, prow);
+            bc.Init(bcol.str, brow);
+            uint8_t pb = 0u, bb = 0u;
+            for (;;) {
+                const bool pok = pc.NextByte(pb), bok = bc.NextByte(bb);
+                if (!pok && !bok) { cmp = 0; break; }
+                if (!pok) { cmp = -1; break; }
+                if (!bok) { cmp = 1; break; }
+                if (pb != bb) { cmp = (pb < bb) ? -1 : 1; break; }
+            }
         }
     } else if (pcol.dtype == TENZZA_DTYPE_I128) {
         const TenzzaI128 p128 = static_cast<const TenzzaI128 *>(pcol.data)[prow];
