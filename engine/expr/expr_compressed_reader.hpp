@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <type_traits>
 #include <vector>
 
 namespace tenzza::expr {
@@ -41,8 +42,88 @@ struct CompressedFixedColDev {
     const uint32_t *d_rle_prefix = nullptr;
 };
 
+// Trivial aggregate mirror of FixedCompSegDesc (no default member initializers) so
+// __shared__ BlockFixedSegCache is trivially default-constructible with zero #20054-D warnings.
+struct TrivialFixedCompSegDesc {
+    uint64_t row_start;
+    uint32_t row_count;
+    int32_t encoding;
+    uint8_t src_width;
+    uint8_t is_signed;
+    uint8_t seg_has_null;
+    uint8_t valid_kind;
+    int64_t const_val;
+    int64_t min_val;
+    int64_t max_val;
+    uint64_t payload_off;
+    uint32_t payload_bytes;
+    uint32_t aux_off;
+    uint32_t entry_count;
+    uint32_t rle_prefix_off;
+    uint64_t valid_off;
+    uint32_t valid_bytes;
+    uint32_t has_minmax;
+};
+
+static_assert(sizeof(TrivialFixedCompSegDesc) ==
+                  sizeof(tenzza::storage::internal::FixedCompSegDesc),
+              "TrivialFixedCompSegDesc size must match FixedCompSegDesc");
+static_assert(alignof(TrivialFixedCompSegDesc) ==
+                  alignof(tenzza::storage::internal::FixedCompSegDesc),
+              "TrivialFixedCompSegDesc alignment must match FixedCompSegDesc");
+static_assert(std::is_trivially_default_constructible_v<TrivialFixedCompSegDesc>,
+              "TrivialFixedCompSegDesc must be trivially default-constructible");
+
+__device__ __forceinline__ TrivialFixedCompSegDesc
+PackFixedCompSegDesc(const tenzza::storage::internal::FixedCompSegDesc &s) {
+    TrivialFixedCompSegDesc d;
+    d.row_start = s.row_start;
+    d.row_count = s.row_count;
+    d.encoding = s.encoding;
+    d.src_width = s.src_width;
+    d.is_signed = s.is_signed;
+    d.seg_has_null = s.seg_has_null;
+    d.valid_kind = s.valid_kind;
+    d.const_val = s.const_val;
+    d.min_val = s.min_val;
+    d.max_val = s.max_val;
+    d.payload_off = s.payload_off;
+    d.payload_bytes = s.payload_bytes;
+    d.aux_off = s.aux_off;
+    d.entry_count = s.entry_count;
+    d.rle_prefix_off = s.rle_prefix_off;
+    d.valid_off = s.valid_off;
+    d.valid_bytes = s.valid_bytes;
+    d.has_minmax = s.has_minmax;
+    return d;
+}
+
+__device__ __forceinline__ tenzza::storage::internal::FixedCompSegDesc
+UnpackFixedCompSegDesc(const TrivialFixedCompSegDesc &s) {
+    tenzza::storage::internal::FixedCompSegDesc d;
+    d.row_start = s.row_start;
+    d.row_count = s.row_count;
+    d.encoding = s.encoding;
+    d.src_width = s.src_width;
+    d.is_signed = s.is_signed;
+    d.seg_has_null = s.seg_has_null;
+    d.valid_kind = s.valid_kind;
+    d.const_val = s.const_val;
+    d.min_val = s.min_val;
+    d.max_val = s.max_val;
+    d.payload_off = s.payload_off;
+    d.payload_bytes = s.payload_bytes;
+    d.aux_off = s.aux_off;
+    d.entry_count = s.entry_count;
+    d.rle_prefix_off = s.rle_prefix_off;
+    d.valid_off = s.valid_off;
+    d.valid_bytes = s.valid_bytes;
+    d.has_minmax = s.has_minmax;
+    return d;
+}
+
 struct BlockFixedSegCache {
-    tenzza::storage::internal::FixedCompSegDesc segs[kCompFixedMaxInputs];
+    TrivialFixedCompSegDesc segs[kCompFixedMaxInputs];
     uint64_t rle_single_val[kCompFixedMaxInputs];
     uint32_t rle_lo[kCompFixedMaxInputs];
     uint32_t rle_hi[kCompFixedMaxInputs];
@@ -66,6 +147,9 @@ struct BlockFixedSegCache {
     uint64_t dfor_sub_prefix[kCompFixedMaxDeltaForSlots][64u];
 };
 
+static_assert(std::is_trivially_default_constructible_v<BlockFixedSegCache>,
+              "BlockFixedSegCache must be trivially default-constructible for __shared__");
+
 __device__ __forceinline__ void InitBlockFixedSegCache(BlockFixedSegCache &s_cache) {
     const uint32_t tid = threadIdx.x;
     if (tid < kCompFixedMaxInputs) {
@@ -86,6 +170,7 @@ __device__ __forceinline__ void InitBlockFixedSegCache(BlockFixedSegCache &s_cac
         s_cache.rle_valid_end = 0ULL;
         s_cache.dfor_valid_end = 0ULL;
     }
+    __syncthreads();
 }
 
 __device__ __forceinline__ uint16_t CompReadU16(const uint8_t *p) {
@@ -222,7 +307,7 @@ __device__ __forceinline__ void LoadBlockFixedSegCache(const CompressedFixedColD
                     const auto seg = c.d_segs[si];
                     if (block_row0 >= seg.row_start &&
                         block_row_last < seg.row_start + static_cast<uint64_t>(seg.row_count)) {
-                        s_cache.segs[tid] = seg;
+                        s_cache.segs[tid] = PackFixedCompSegDesc(seg);
                         s_cache.uniform[tid] = 1u;
                         if (seg.encoding == TENZZA_FIXED_SEG_CONST_VAL &&
                             seg.valid_kind == TENZZA_VALID_ALL_VALID) {
@@ -505,7 +590,7 @@ __device__ __forceinline__ void LoadCompressedFixedScalar64Dev(
     tenzza::storage::internal::FixedCompSegDesc seg{};
     if (cache_opt != nullptr && col_idx < kCompFixedMaxInputs &&
         cache_opt->uniform[col_idx] != 0u) {
-        seg = cache_opt->segs[col_idx];
+        seg = UnpackFixedCompSegDesc(cache_opt->segs[col_idx]);
     } else {
         const uint32_t si = CompFindSegForRow(col.d_segs, col.num_segs, row);
         seg = col.d_segs[si];

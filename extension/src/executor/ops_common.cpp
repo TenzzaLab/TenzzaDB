@@ -720,6 +720,10 @@ uint64_t ComputeSafeHighCardGroupCap(int32_t device_id, uint64_t eff_input_rows,
                                      uint64_t bytes_per_group, uint64_t default_cap,
                                      uint64_t initial_floor) {
     const uint64_t max_possible = std::max<uint64_t>(1ULL, eff_input_rows);
+    uint64_t eff_floor = initial_floor;
+    if (eff_input_rows >= 1000000ULL && num_keys > 0u && !has_limit && all_fixed_keys_and_aggs) {
+        eff_floor = std::max<uint64_t>(eff_floor, std::min<uint64_t>(eff_input_rows, 16384ULL));
+    }
     uint64_t free_vram = 0ULL;
     const PrimitivesApiTable &papi = GetPrimitivesApi();
     if (papi.library_loaded && papi.mem_arbitrator_stats != nullptr) {
@@ -746,7 +750,7 @@ uint64_t ComputeSafeHighCardGroupCap(int32_t device_id, uint64_t eff_input_rows,
         (free_vram > 0ULL) ? std::min<uint64_t>(kHardOutBytesCap, (free_vram * 15ULL) / 100ULL)
                            : (256ULL << 20);
     const uint64_t bpg = std::max<uint64_t>(16ULL, bytes_per_group);
-    const uint64_t vram_safe_cap = std::max<uint64_t>(initial_floor, vram_budget / bpg);
+    const uint64_t vram_safe_cap = std::max<uint64_t>(eff_floor, vram_budget / bpg);
 
     uint64_t target = default_cap;
     if (estimated_ndv > 0ULL) {
@@ -771,7 +775,7 @@ uint64_t ComputeSafeHighCardGroupCap(int32_t device_id, uint64_t eff_input_rows,
     } else {
         target = std::min<uint64_t>(eff_input_rows, default_cap);
     }
-    return std::min<uint64_t>(max_possible, std::max<uint64_t>(initial_floor, target));
+    return std::min<uint64_t>(max_possible, std::max<uint64_t>(eff_floor, target));
 }
 
 
