@@ -14,6 +14,10 @@ namespace {
 __device__ __forceinline__ bool BuildRowMatchesFlatSpan(const JoinKeyColumnDevice &bcol,
                                                         uint64_t bo, const uint8_t *ep,
                                                         uint32_t elen) {
+    if (bcol.str.german_view != nullptr) {
+        const auto bg = tenzza::string::german::LoadGermanStr16(bcol.str.german_view, bo);
+        return tenzza::string::german::GermanStrEqualsSpan(bg, ep, elen);
+    }
     const uint8_t *bp = nullptr;
     uint32_t bl = 0u;
     const uint64_t *bsym = nullptr;
@@ -23,6 +27,20 @@ __device__ __forceinline__ bool BuildRowMatchesFlatSpan(const JoinKeyColumnDevic
     if (!b_null) ResolveJoinStringSpan(bcol.str, bo, bp, bl, bsym, blen, b_fsst, b_null);
     if (b_null) return false;
     return StringSpansEqualExact(bp, bl, bsym, blen, b_fsst, ep, elen, nullptr, nullptr, false);
+}
+
+template <bool kDirBkt>
+__device__ inline int CheckCandidateGerman(
+    const CoreProbeParams &pm, uint32_t cur, uint64_t ph, uint64_t prow,
+    const tenzza::string::german::TenzzaGermanStr16 *b_german,
+    const tenzza::string::german::TenzzaGermanStr16 &probe_gstr, uint64_t &bo) {
+    if constexpr (kDirBkt) if (pm.dir_hashes[cur] != ph) return 0;
+    bo = pm.brow_map ? static_cast<uint64_t>(pm.brow_map[cur]) : static_cast<uint64_t>(cur);
+    const auto bg = tenzza::string::german::LoadGermanStr16(b_german, bo);
+    if (!tenzza::string::german::GermanStrEqual(bg, probe_gstr)) return 0;
+    if (pm.tail_count && !MatchJoinKeyTail(pm, bo, prow)) return 0;
+    const int32_t rids[2] = {static_cast<int32_t>(bo), static_cast<int32_t>(prow)};
+    return EvalResidual3Valued(pm.res_expr, pm.cols, rids, pm.ovf_flag);
 }
 
 __global__ void BuildSmallVarcharFilterKernel(const JoinKeyColumnDevice *d_bkeys, uint64_t brows,
@@ -232,6 +250,8 @@ __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilte
         (pm.nk == 1u && pm.pkeys[0].dtype == TENZZA_DTYPE_VARCHAR &&
          pm.bkeys[0].dtype == TENZZA_DTYPE_VARCHAR && pm.ndf_mask == 0u &&
          pm.pkeys[0].is_not_distinct_from == 0u && pm.bkeys[0].is_not_distinct_from == 0u);
+    const tenzza::string::german::TenzzaGermanStr16 *b_german0 =
+        single_varchar ? pm.bkeys[0].str.german_view : nullptr;
     const JoinFixedKeyView pkey0 =
         single_fixed ? MakeJoinFixedKeyView(pm.pkeys[0]) : JoinFixedKeyView{};
     const JoinFixedKeyView bkey0 =
@@ -262,6 +282,8 @@ __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilte
         const bool row_alive = act && (eff_fmask == nullptr || RowIsValid(eff_fmask, prow));
         uint32_t emit = 0u, head = kEmptyRowId, snext = kNoNextDup;
         int32_t first_b = -1; uint64_t ph = 0ULL, probe_k0 = 0ULL;
+        tenzza::string::german::TenzzaGermanStr16 probe_gstr{};
+        bool has_probe_gstr = false;
         bool keep = false;
         bool mark_valid = false;
 
@@ -362,6 +384,13 @@ __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilte
                             skip = true;
                         } else if (svf_on && SmallVarcharFilterRejects(s_svf, plen, p_fsst)) {
                             skip = true;
+                        } else if (!p_fsst && b_german0 != nullptr) {
+                            probe_gstr = tenzza::string::german::MakeGermanStr16(pp, plen);
+                            has_probe_gstr = true;
+                            const uint64_t h0 = CombineHash64(
+                                0x243F6A8885A308D3ULL,
+                                tenzza::string::german::GermanStrHash64(probe_gstr));
+                            ph = (h0 == 0ULL) ? 1ULL : h0;
                         } else {
                             ph = HashSingleVarcharSpanJoin(pp, plen, psym, plen_arr, p_fsst);
                         }
@@ -410,7 +439,12 @@ __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilte
                                 const uint64_t bo = static_cast<uint64_t>(sl.build_row_id);
                                 const bool eq = single_fixed
                                     ? (LoadCanonicalFixedKey64Fast(bkey0, bo) == probe_k0)
-                                    : VerifyJoinRowPairExactCold(pm.bkeys, bo, pm.pkeys, prow, pm.nk, pm.ndf_mask);
+                                    : (has_probe_gstr
+                                           ? tenzza::string::german::GermanStrEqual(
+                                                 tenzza::string::german::LoadGermanStr16(b_german0, bo),
+                                                 probe_gstr)
+                                           : VerifyJoinRowPairExactCold(pm.bkeys, bo, pm.pkeys, prow,
+                                                                        pm.nk, pm.ndf_mask));
                                 if (eq) {
                                     first_b = static_cast<int32_t>(bo);
                                     mcnt = 1u;
@@ -440,7 +474,9 @@ __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilte
                     }
                     for (uint32_t cur = head; cur != kEmptyRowId; cur = (cur == head) ? snext : pm.dup_next[cur]) {
                         uint64_t bo = 0ULL;
-                        const int rv = CheckCandidate<kDirBkt>(pm, cur, ph, prow, single_fixed, bkey0, probe_k0, bo);
+                        const int rv = has_probe_gstr
+                            ? CheckCandidateGerman<kDirBkt>(pm, cur, ph, prow, b_german0, probe_gstr, bo)
+                            : CheckCandidate<kDirBkt>(pm, cur, ph, prow, single_fixed, bkey0, probe_k0, bo);
                         if (rv == 1) {
                             if (mcnt == 0u) first_b = static_cast<int32_t>(bo);
                             ++mcnt;
@@ -570,7 +606,10 @@ __global__ void CoreProbeKernel(CoreProbeParams pm, const SmallVarcharBuildFilte
                         uint64_t d = s_base + mo;
                         for (uint32_t cur = head; cur != kEmptyRowId; cur = (cur == head) ? snext : pm.dup_next[cur]) {
                             uint64_t bo = 0ULL;
-                            if (CheckCandidate<kDirBkt>(pm, cur, ph, prow, single_fixed, bkey0, probe_k0, bo) == 1) {
+                            const int rv = has_probe_gstr
+                                ? CheckCandidateGerman<kDirBkt>(pm, cur, ph, prow, b_german0, probe_gstr, bo)
+                                : CheckCandidate<kDirBkt>(pm, cur, ph, prow, single_fixed, bkey0, probe_k0, bo);
+                            if (rv == 1) {
                                 if (d < pm.max_out_cap) {
                                     pm.p_out[d] = static_cast<int32_t>(prow);
                                     if (pm.b_out) pm.b_out[d] = static_cast<int32_t>(bo);
@@ -1014,6 +1053,17 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
             dict_pp_mode = 0u; dict_pp_len = 0u;
         }
     }
+    const auto &german_prof = tenzza::runtime::hw::GetGpuDeviceProfile(dev);
+    const uint64_t german_b_bytes =
+        brows * static_cast<uint64_t>(sizeof(tenzza::string::german::TenzzaGermanStr16));
+    const uint64_t german_vram_cap =
+        (german_prof.total_vram_bytes > 0ULL)
+            ? std::clamp<uint64_t>(german_prof.total_vram_bytes / 8ULL, 32ULL << 20, 256ULL << 20)
+            : (128ULL << 20);
+    const bool want_build_german =
+        single_varchar_host && (dict_pp_mode == 0u) && (hb[0].str.encoding_kind == 0u) &&
+        (brows > 0ULL) && (german_b_bytes <= german_vram_cap) &&
+        (plan->vram_budget_bytes == 0ULL || german_b_bytes * 4ULL <= plan->vram_budget_bytes);
     const uint32_t pbits = is_j3 ? ChooseJ3PartBits(plan, brows, dedup_build, dev) : 0u;
     const uint32_t nparts = is_j3 ? (1u << pbits) : 0u;
     const uint32_t b_hist_blks = is_j3 ? ChooseJ3HistBlocks(brows, dev) : 0u;
@@ -1042,6 +1092,7 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
                 !AddAligned(need, hcols.size(), sizeof(MultiTableColDev)) ||
                 (need_mvb && !AddAligned(need, prows, 1u)) ||
                 (want_svf && !AddAligned(need, 1u, sizeof(SmallVarcharBuildFilter))) ||
+                (want_build_german && !AddAligned(need, brows, sizeof(tenzza::string::german::TenzzaGermanStr16))) ||
                 !AddZeroMatScratch(za, need),
                 TENZZA_JOIN_ERR_DEVICE_ALLOC);
     if (!is_j3) {
@@ -1101,10 +1152,21 @@ int32_t ExecuteCoreJ1J2J3(int32_t variant, const TenzzaJoinPlanDesc *plan, uint6
     auto *d_cols = hcols.empty() ? nullptr : ba.Alloc<MultiTableColDev>(hcols.size());
     auto *d_mvb = need_mvb ? ba.Alloc<uint8_t>(prows) : nullptr;
     auto *d_svf = want_svf ? ba.Alloc<SmallVarcharBuildFilter>(1u) : nullptr;
+    auto *d_build_german =
+        want_build_german ? ba.Alloc<tenzza::string::german::TenzzaGermanStr16>(brows) : nullptr;
     auto *d_u32 = ba.Alloc<uint32_t>(4u); auto *d_u64 = ba.Alloc<U64>(2u);
     TENZZA_HJ_CHK(!d_bk || !d_pk || !d_u32 || !d_u64 || (track_b && !d_bm) || (hres && !d_re) ||
-                (!hcols.empty() && !d_cols) || (need_mvb && !d_mvb) || (want_svf && !d_svf), TENZZA_JOIN_ERR_DEVICE_ALLOC);
-    TENZZA_HJ_CHK(!H2DAsync(d_bk, hb.data(), plan->num_keys, st) || !H2DAsync(d_pk, hp.data(), plan->num_keys, st) ||
+                (!hcols.empty() && !d_cols) || (need_mvb && !d_mvb) || (want_svf && !d_svf) ||
+                (want_build_german && !d_build_german), TENZZA_JOIN_ERR_DEVICE_ALLOC);
+    std::vector<JoinKeyColumnDevice> hb_eff = hb;
+    if (d_build_german != nullptr) {
+        TENZZA_HJ_CHK(HipFail(tenzza::string::german::BuildGermanStringViewFromFlat(
+                          hb[0].str.char_arr, hb[0].str.offsets, hb[0].str.lengths,
+                          hb[0].valid_bits, hb[0].has_nulls, brows, d_build_german, st)),
+                      TENZZA_JOIN_ERR_KERNEL_LAUNCH);
+        hb_eff[0].str.german_view = d_build_german;
+    }
+    TENZZA_HJ_CHK(!H2DAsync(d_bk, hb_eff.data(), plan->num_keys, st) || !H2DAsync(d_pk, hp.data(), plan->num_keys, st) ||
                 !H2DAsync(d_tail_ops, tail_ops.data(), tail_count, st) ||
                 (hres && !H2DAsync(d_re, hres, 1u, st)) || !H2DAsync(d_cols, hcols.data(), hcols.size(), st) ||
                 !ZeroAsync(d_u32, 4u, st) || !ZeroAsync(d_u64, 2u, st) || (track_b && !ZeroAsync(d_bm, bbw, st)) ||

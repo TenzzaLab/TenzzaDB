@@ -432,7 +432,7 @@ struct ZeroMatBlockPreAgg {
         }
     }
 
-    __device__ inline void FlushHotGroup(const ZeroMatAggCtxDev &c) {
+    __device__ __noinline__ void FlushHotGroup(const ZeroMatAggCtxDev &c) {
         if (!has_last_gid) return;
         const uint32_t gid = last_gid;
         has_last_gid = 0u;
@@ -668,53 +668,11 @@ __device__ __forceinline__ bool LookupOrInsertZeroMatInlineKey0(
     return false;
 }
 
-__device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int32_t *rids,
-                                            ZeroMatBlockPreAgg *pre = nullptr) {
-    const int32_t prow = rids[c.num_tables - 1u];
-    if (c.global_fmask && prow >= 0 && !RowIsValid(c.global_fmask, static_cast<uint64_t>(prow))) return;
-    if (c.num_keys == 0u) {
-        if (pre != nullptr) {
-            if (pre->mode == 1u) { AccumulateZeroMatRowLocal(c, rids, pre->reg_acc); return; }
-            if (pre->mode == 2u) { AccumulateZeroMatRowToSlot(c, rids, pre->s_slots); return; }
-        }
-        AccumulateZeroMatRowToSlot(c, rids, c.states);
-        return;
-    }
-    const bool inline_k0 = IsZeroMatInlineFixedKey(c);
-    bool k0_is_null = false;
-    uint64_t k0_raw = 0ULL;
+static __device__ __noinline__ bool LookupOrInsertZeroMatGeneral(
+    const ZeroMatAggCtxDev &c, const int32_t *rids, uint32_t &gid_out) {
     uint32_t gid = 0u;
     bool found = false;
-    if (inline_k0) {
-        if (c.keys[0].is_expr != 0u) {
-            uint64_t v = 0ULL;
-            tenzza::expr::ExprStrSlice sl{};
-            bool ok = false;
-            if (!EvalZeroMatTinyExpr64(c.keys[0].tiny_expr, c.keys[0].tiny_tbl_idx, rids, v, ok, c.ovf_flag)) {
-                EvalExprBundle(*c.keys[0].expr, c.cols, rids, v, sl, ok, c.ovf_flag);
-            }
-            if (!ok) {
-                k0_is_null = true;
-            } else {
-                k0_raw = ScalarToOrderKey(c.keys[0].dtype, v);
-            }
-        } else {
-            const auto &kc = c.raw_kcols[0];
-            const int32_t r0 = rids[c.raw_ktbl[0]];
-            if (r0 < 0 || !KeyRowIsValid(kc, static_cast<uint64_t>(r0))) {
-                k0_is_null = true;
-            } else {
-                k0_raw = ReadCanonicalFixedKey64(kc, static_cast<uint64_t>(r0));
-            }
-        }
-        if (pre != nullptr && pre->can_reg_grp != 0u && pre->has_last_key0 != 0u &&
-            pre->last_key0_null == (k0_is_null ? 1u : 0u) &&
-            (k0_is_null || pre->last_raw_key0 == k0_raw)) {
-            AccumulateZeroMatRowLocal(c, rids, pre->reg_acc);
-            return;
-        }
-        found = LookupOrInsertZeroMatInlineKey0(c, k0_raw, k0_is_null, rids, gid);
-    } else if (c.use_short_str_key0 != 0u && c.gslot_key1 != nullptr) {
+    if (c.use_short_str_key0 != 0u && c.gslot_key1 != nullptr) {
         tenzza::fusion::ShortStrKey128 sk{};
         const bool is_short = TryPackJoinKeyStrShort128(c.raw_kcols[0], rids[c.raw_ktbl[0]], sk);
         uint64_t h = is_short ? tenzza::fusion::ShortStrKey128Hash(sk) : HashZeroMatRow(c, rids);
@@ -782,6 +740,59 @@ __device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int
             pos = (pos + 1ULL) & c.ht_mask; ++probes;
         }
     }
+    gid_out = gid;
+    return found;
+}
+
+__device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int32_t *rids,
+                                            ZeroMatBlockPreAgg *pre = nullptr) {
+    const int32_t prow = rids[c.num_tables - 1u];
+    if (c.global_fmask && prow >= 0 && !RowIsValid(c.global_fmask, static_cast<uint64_t>(prow))) return;
+    if (c.num_keys == 0u) {
+        if (pre != nullptr) {
+            if (pre->mode == 1u) { AccumulateZeroMatRowLocal(c, rids, pre->reg_acc); return; }
+            if (pre->mode == 2u) { AccumulateZeroMatRowToSlot(c, rids, pre->s_slots); return; }
+        }
+        AccumulateZeroMatRowToSlot(c, rids, c.states);
+        return;
+    }
+    const bool inline_k0 = IsZeroMatInlineFixedKey(c);
+    bool k0_is_null = false;
+    uint64_t k0_raw = 0ULL;
+    uint32_t gid = 0u;
+    bool found = false;
+    if (inline_k0) {
+        if (c.keys[0].is_expr != 0u) {
+            uint64_t v = 0ULL;
+            tenzza::expr::ExprStrSlice sl{};
+            bool ok = false;
+            if (!EvalZeroMatTinyExpr64(c.keys[0].tiny_expr, c.keys[0].tiny_tbl_idx, rids, v, ok, c.ovf_flag)) {
+                EvalExprBundle(*c.keys[0].expr, c.cols, rids, v, sl, ok, c.ovf_flag);
+            }
+            if (!ok) {
+                k0_is_null = true;
+            } else {
+                k0_raw = ScalarToOrderKey(c.keys[0].dtype, v);
+            }
+        } else {
+            const auto &kc = c.raw_kcols[0];
+            const int32_t r0 = rids[c.raw_ktbl[0]];
+            if (r0 < 0 || !KeyRowIsValid(kc, static_cast<uint64_t>(r0))) {
+                k0_is_null = true;
+            } else {
+                k0_raw = ReadCanonicalFixedKey64(kc, static_cast<uint64_t>(r0));
+            }
+        }
+        if (pre != nullptr && pre->can_reg_grp != 0u && pre->has_last_key0 != 0u &&
+            pre->last_key0_null == (k0_is_null ? 1u : 0u) &&
+            (k0_is_null || pre->last_raw_key0 == k0_raw)) {
+            AccumulateZeroMatRowLocal(c, rids, pre->reg_acc);
+            return;
+        }
+        found = LookupOrInsertZeroMatInlineKey0(c, k0_raw, k0_is_null, rids, gid);
+    } else {
+        found = LookupOrInsertZeroMatGeneral(c, rids, gid);
+    }
     if (!found || gid >= c.group_cap) { atomicOr(c.cap_err, 1u); return; }
 
     if (pre != nullptr && pre->can_reg_grp != 0u) {
@@ -815,6 +826,52 @@ __device__ inline void AccumulateZeroMatRow(const ZeroMatAggCtxDev &c, const int
     AccumulateZeroMatRowToSlot(c, rids, c.states + static_cast<size_t>(gid) * c.num_aggs);
 }
 
+// Portable wave32/wave64 cooperative primitives for skewed 1:N chain expansion (0 extra SMEM).
+inline constexpr uint32_t kZeroMatCoopChainThresh = 8u;
+
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+using ZeroMatWaveMask = uint64_t;
+#else
+using ZeroMatWaveMask = uint32_t;
+#endif
+
+__device__ __forceinline__ uint32_t ZeroMatWaveSize() {
+    return static_cast<uint32_t>(warpSize);
+}
+
+__device__ __forceinline__ uint32_t ZeroMatLaneId() {
+    return static_cast<uint32_t>(threadIdx.x) & (static_cast<uint32_t>(warpSize) - 1u);
+}
+
+__device__ __forceinline__ ZeroMatWaveMask ZeroMatWaveBallot(bool pred) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return static_cast<uint64_t>(__ballot(pred ? 1 : 0));
+#else
+    return static_cast<uint32_t>(__ballot_sync(0xFFFFFFFFu, pred ? 1 : 0));
+#endif
+}
+
+__device__ __forceinline__ uint32_t ZeroMatWaveShflU32(uint32_t val, int src_lane) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return static_cast<uint32_t>(__shfl(static_cast<int>(val), src_lane));
+#else
+    return static_cast<uint32_t>(__shfl_sync(0xFFFFFFFFu, val, src_lane));
+#endif
+}
+
+__device__ __forceinline__ uint64_t ZeroMatWaveShflU64(uint64_t val, int src_lane) {
+    const uint32_t lo = ZeroMatWaveShflU32(static_cast<uint32_t>(val), src_lane);
+    const uint32_t hi = ZeroMatWaveShflU32(static_cast<uint32_t>(val >> 32u), src_lane);
+    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32u);
+}
+
+__device__ __forceinline__ uint32_t ZeroMatCtzMask(ZeroMatWaveMask mask) {
+#if defined(TENZZA_GPU_BACKEND_ROCM) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    return static_cast<uint32_t>(__ffsll(static_cast<long long>(mask)) - 1);
+#else
+    return static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
+#endif
+}
 
 struct PreparedZeroMatHost {
     bool enabled = false;

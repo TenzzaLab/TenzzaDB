@@ -8,7 +8,7 @@
 
 #include "tenzza_join_api.h"
 #include "ops/join/join_probe_internal.hpp"
-#include "runtime/device_context.hpp"
+#include "runtime/gpu_device_profile.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -99,6 +99,46 @@ __device__ inline int PzCheckCandidate(const PzBroadcastParams &pm, uint32_t cur
     return EvalPzResidual3Val(pm.res, pm.cols, rids, pm.ovf_flag);
 }
 
+struct PzCoopBcastCtx {
+    const PzBroadcastParams *pm;
+    ZeroMatBlockPreAgg *zm_pre;
+    uint8_t single_fixed;
+};
+
+static __device__ __noinline__ bool PzCoopExpandBroadcastChain(
+    ZeroMatWaveMask heavy_mask, const PzCoopBcastCtx *ctx, uint32_t my_cur, uint64_t my_ph,
+    uint32_t my_prow, uint64_t my_pk0) {
+    bool owner_matched = false;
+    for (ZeroMatWaveMask rem = heavy_mask; rem != 0; rem &= (rem - 1)) {
+        const uint32_t owner = ZeroMatCtzMask(rem);
+        uint32_t c = ZeroMatWaveShflU32(my_cur, static_cast<int>(owner));
+        const uint64_t e_ph = ZeroMatWaveShflU64(my_ph, static_cast<int>(owner));
+        const uint32_t e_prow = ZeroMatWaveShflU32(my_prow, static_cast<int>(owner));
+        const uint64_t e_pk0 = ctx->single_fixed ? ZeroMatWaveShflU64(my_pk0, static_cast<int>(owner)) : 0ULL;
+        bool lane_matched = false;
+        while (c != kEmptyRowId) {
+            uint32_t my_node = kEmptyRowId;
+            for (uint32_t step = 0u; step < ZeroMatWaveSize(); ++step) {
+                if (ZeroMatLaneId() == step) my_node = c;
+                if (c == kEmptyRowId) break;
+                c = ctx->pm->dup_next[c];
+            }
+            if (my_node != kEmptyRowId) {
+                const PzBroadcastParams &pm = *ctx->pm;
+                const JoinFixedKeyView bk = ctx->single_fixed ? MakeJoinFixedKeyView(pm.bkeys[0]) : JoinFixedKeyView{};
+                uint64_t bo = 0ULL;
+                if (PzCheckCandidate(pm, my_node, e_ph, e_prow, ctx->single_fixed != 0u, bk, e_pk0, bo) == 1) {
+                    const int32_t rids[2] = {static_cast<int32_t>(bo), static_cast<int32_t>(e_prow)};
+                    AccumulateZeroMatRow(pm.agg, rids, ctx->zm_pre);
+                    lane_matched = true;
+                }
+            }
+        }
+        if (ZeroMatWaveBallot(lane_matched) != 0 && ZeroMatLaneId() == owner) owner_matched = true;
+    }
+    return owner_matched;
+}
+
 // ---------------------------------------------------------------------------
 // Path 1: L2-Resident Broadcast ZeroMat Kernel (INNER / LEFT / SEMI / ANTI / MARK)
 // ---------------------------------------------------------------------------
@@ -114,92 +154,100 @@ __global__ void PzBroadcastZeroMatKernel(const PzBroadcastParams *d_pm) {
          IsFixed64JoinKeyDType(pm.pkeys[0].dtype) && pm.ndf_mask == 0u &&
          pm.bkeys[0].is_not_distinct_from == 0u && pm.pkeys[0].is_not_distinct_from == 0u);
     const JoinFixedKeyView bkey0 = single_fixed ? MakeJoinFixedKeyView(pm.bkeys[0]) : JoinFixedKeyView{};
-    const JoinFixedKeyView pkey0 = single_fixed ? MakeJoinFixedKeyView(pm.pkeys[0]) : JoinFixedKeyView{};
     const int32_t jk = pm.join_kind;
+    const bool allow_coop = (pm.dedup_build == 0u) && (jk == TENZZA_JOIN_INNER || jk == TENZZA_JOIN_LEFT);
+    const uint64_t alim = ((pm.probe_rows + kBlockThreads - 1ULL) / kBlockThreads) * kBlockThreads;
 
-    TENZZA_HJ_GSTRIDE(prow, pm.probe_rows) {
-        if (pm.probe_fmask != nullptr && !RowIsValid(pm.probe_fmask, prow)) continue;
-
-        bool null_rej = false;
-        uint64_t pk0 = 0ULL;
-        uint64_t ph = 0ULL;
-        if (single_fixed) {
-            pk0 = ReadCanonicalFixedKey64Fast(pkey0, prow, null_rej);
-            if (!null_rej) ph = HashSingleFixedKey(pk0);
-        } else {
-            ph = HashMultiKeyRowCold(pm.pkeys, pm.nk, pm.ndf_mask, prow, null_rej);
-        }
-
-        if (null_rej) {
-            if (jk == TENZZA_JOIN_LEFT || jk == TENZZA_JOIN_ANTI || jk == TENZZA_JOIN_MARK) {
-                const int32_t rids[2] = {-1, static_cast<int32_t>(prow)};
-                AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
-            }
-            continue;
-        }
-
-        if (!BloomPass(pm.bloom, pm.pkeys, pm.nk, prow, ph)) {
-            if (jk == TENZZA_JOIN_LEFT || jk == TENZZA_JOIN_ANTI || jk == TENZZA_JOIN_MARK) {
-                const int32_t rids[2] = {-1, static_cast<int32_t>(prow)};
-                AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
-            }
-            continue;
-        }
-
+    for (uint64_t bb = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; bb < alim;
+         bb += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
+        const uint64_t prow = bb + threadIdx.x;
+        const bool active =
+            (prow < pm.probe_rows) && (pm.probe_fmask == nullptr || RowIsValid(pm.probe_fmask, prow));
         bool matched = false;
         int32_t first_brow = -1;
-        if (pm.dedup_build != 0u) {
-            for (uint64_t pos = ph & pm.cap_mask;; pos = (pos + 1ULL) & pm.cap_mask) {
-                const JoinHashSlot16 s = pm.slots[pos];
-                if (s.hash64 == 0ULL) break;
-                if (s.hash64 != ph || s.build_row_id == kEmptyRowId) continue;
-                uint64_t bo = 0ULL;
-                const int cres = PzCheckCandidate(pm, s.build_row_id, ph, prow, single_fixed,
-                                                  bkey0, pk0, bo);
-                if (cres == 1) {
-                    first_brow = static_cast<int32_t>(bo);
-                    matched = true;
-                    break;
-                }
-            }
-        } else {
-            uint32_t cur = kEmptyRowId;
-            uint32_t snext = kNoNextDup;
-            if (pm.dir_bkt != 0u) {
-                const JoinHashSlot16 s = pm.slots[ph & pm.cap_mask];
-                cur = s.build_row_id;
-                snext = s.next_dup;
+        uint32_t heavy_cur = kEmptyRowId;
+        uint64_t pk0 = 0ULL;
+        uint64_t ph = 0ULL;
+
+        if (active) {
+            bool null_rej = false;
+            if (single_fixed) {
+                pk0 = ReadCanonicalFixedKey64Fast(MakeJoinFixedKeyView(pm.pkeys[0]), prow, null_rej);
+                if (!null_rej) ph = HashSingleFixedKey(pk0);
             } else {
-                cur = LookupOpenAddr(pm.slots, pm.cap_mask, ph, snext);
+                ph = HashMultiKeyRowCold(pm.pkeys, pm.nk, pm.ndf_mask, prow, null_rej);
             }
-            while (cur != kEmptyRowId) {
-                uint64_t bo = 0ULL;
-                const int cres = PzCheckCandidate(pm, cur, ph, prow, single_fixed, bkey0, pk0, bo);
-                if (cres == 1) {
-                    if (!matched) first_brow = static_cast<int32_t>(bo);
-                    matched = true;
-                    if (jk == TENZZA_JOIN_INNER || jk == TENZZA_JOIN_LEFT) {
-                        const int32_t rids[2] = {static_cast<int32_t>(bo), static_cast<int32_t>(prow)};
-                        AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
-                    } else if (jk == TENZZA_JOIN_SEMI || jk == TENZZA_JOIN_ANTI ||
-                               jk == TENZZA_JOIN_MARK) {
-                        break;
+
+            if (!null_rej && BloomPass(pm.bloom, pm.pkeys, pm.nk, prow, ph)) {
+                if (pm.dedup_build != 0u) {
+                    for (uint64_t pos = ph & pm.cap_mask;; pos = (pos + 1ULL) & pm.cap_mask) {
+                        const JoinHashSlot16 s = pm.slots[pos];
+                        if (s.hash64 == 0ULL) break;
+                        if (s.hash64 != ph || s.build_row_id == kEmptyRowId) continue;
+                        uint64_t bo = 0ULL;
+                        const int cres = PzCheckCandidate(pm, s.build_row_id, ph, prow, single_fixed,
+                                                          bkey0, pk0, bo);
+                        if (cres == 1) {
+                            first_brow = static_cast<int32_t>(bo);
+                            matched = true;
+                            break;
+                        }
+                    }
+                } else {
+                    uint32_t cur = kEmptyRowId;
+                    uint32_t snext = kNoNextDup;
+                    if (pm.dir_bkt != 0u) {
+                        const JoinHashSlot16 s = pm.slots[ph & pm.cap_mask];
+                        cur = s.build_row_id;
+                        snext = s.next_dup;
+                    } else {
+                        cur = LookupOpenAddr(pm.slots, pm.cap_mask, ph, snext);
+                    }
+                    uint32_t steps = 0u;
+                    while (cur != kEmptyRowId) {
+                        if (allow_coop && steps >= kZeroMatCoopChainThresh) {
+                            heavy_cur = cur;
+                            break;
+                        }
+                        ++steps;
+                        uint64_t bo = 0ULL;
+                        const int cres = PzCheckCandidate(pm, cur, ph, prow, single_fixed, bkey0, pk0, bo);
+                        if (cres == 1) {
+                            if (!matched) first_brow = static_cast<int32_t>(bo);
+                            matched = true;
+                            if (jk == TENZZA_JOIN_INNER || jk == TENZZA_JOIN_LEFT) {
+                                const int32_t rids[2] = {static_cast<int32_t>(bo), static_cast<int32_t>(prow)};
+                                AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
+                            } else if (jk == TENZZA_JOIN_SEMI || jk == TENZZA_JOIN_ANTI ||
+                                       jk == TENZZA_JOIN_MARK) {
+                                break;
+                            }
+                        }
+                        cur = (snext != kNoNextDup) ? snext : pm.dup_next[cur];
+                        snext = kNoNextDup;
                     }
                 }
-                cur = (snext != kNoNextDup) ? snext : pm.dup_next[cur];
-                snext = kNoNextDup;
             }
         }
 
-        if (jk == TENZZA_JOIN_SEMI && matched) {
-            const int32_t rids[2] = {first_brow, static_cast<int32_t>(prow)};
-            AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
-        } else if ((jk == TENZZA_JOIN_LEFT || jk == TENZZA_JOIN_ANTI) && !matched) {
-            const int32_t rids[2] = {-1, static_cast<int32_t>(prow)};
-            AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
-        } else if (jk == TENZZA_JOIN_MARK) {
-            const int32_t rids[2] = {matched ? first_brow : -1, static_cast<int32_t>(prow)};
-            AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
+        const ZeroMatWaveMask heavy_mask = ZeroMatWaveBallot(heavy_cur != kEmptyRowId);
+        if (heavy_mask != 0) {
+            const PzCoopBcastCtx ctx{d_pm, &zm_pre, single_fixed ? uint8_t{1u} : uint8_t{0u}};
+            if (PzCoopExpandBroadcastChain(heavy_mask, &ctx, heavy_cur, ph,
+                                           static_cast<uint32_t>(prow), pk0)) {
+                matched = true;
+            }
+        }
+
+        if (active) {
+            int32_t post_b = -2;
+            if (jk == TENZZA_JOIN_SEMI && matched) post_b = first_brow;
+            else if ((jk == TENZZA_JOIN_LEFT || jk == TENZZA_JOIN_ANTI) && !matched) post_b = -1;
+            else if (jk == TENZZA_JOIN_MARK) post_b = matched ? first_brow : -1;
+            if (post_b != -2) {
+                const int32_t rids[2] = {post_b, static_cast<int32_t>(prow)};
+                AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
+            }
         }
     }
     zm_pre.Flush(pm.agg);
@@ -352,6 +400,61 @@ struct PzPartProbeParams {
     uint8_t _pad[7];
 };
 
+__device__ inline bool PzCheckPartCandidate(const PzPartProbeParams &pm, uint32_t brow,
+                                            uint32_t prow, bool single_fixed,
+                                            const JoinFixedKeyView &bk0, uint64_t pk0_val) {
+    bool keq = single_fixed
+        ? (LoadCanonicalFixedKey64Fast(bk0, brow) == pk0_val)
+        : VerifyJoinRowPairExactCold(pm.bkeys, brow, pm.pkeys, prow, pm.nk, pm.ndf_mask);
+    if (keq && pm.tail_count > 0u) {
+        for (uint32_t ti = 0u; ti < pm.tail_count; ++ti) {
+            const auto &b = pm.bkeys[pm.nk + ti];
+            const auto &p = pm.pkeys[pm.nk + ti];
+            if (CompareKeyPair3Val(b, brow, p, prow, pm.tail_ops[ti],
+                                   b.is_not_distinct_from != 0u) != 1) {
+                return false;
+            }
+        }
+    }
+    if (!keq) return false;
+    const int32_t rids[2] = {static_cast<int32_t>(brow), static_cast<int32_t>(prow)};
+    return EvalPzResidual3Val(pm.res, pm.cols, rids, pm.ovf_flag) == 1;
+}
+
+static __device__ __noinline__ bool PzCoopExpandPartChain(
+    ZeroMatWaveMask heavy_mask, const PzPartProbeParams *d_pm, const J3PartEntry *d_bentries,
+    const uint32_t *d_dup_next, ZeroMatBlockPreAgg *zm_pre, uint32_t b_start, bool single_fixed,
+    uint32_t my_cur, uint32_t my_prow, uint64_t my_pk0) {
+    const PzPartProbeParams &pm = *d_pm;
+    bool owner_matched = false;
+    for (ZeroMatWaveMask rem = heavy_mask; rem != 0; rem &= (rem - 1)) {
+        const uint32_t owner = ZeroMatCtzMask(rem);
+        uint32_t c = ZeroMatWaveShflU32(my_cur, static_cast<int>(owner));
+        const uint32_t e_prow = ZeroMatWaveShflU32(my_prow, static_cast<int>(owner));
+        const uint64_t e_pk0 = single_fixed ? ZeroMatWaveShflU64(my_pk0, static_cast<int>(owner)) : 0ULL;
+        bool lane_matched = false;
+        while (c != 0u) {
+            uint32_t my_node = 0u;
+            for (uint32_t step = 0u; step < ZeroMatWaveSize(); ++step) {
+                if (ZeroMatLaneId() == step) my_node = c;
+                if (c == 0u) break;
+                c = d_dup_next[c - 1u];
+            }
+            if (my_node != 0u) {
+                const uint32_t brow = d_bentries[b_start + my_node - 1u].row_id;
+                const JoinFixedKeyView bk = single_fixed ? MakeJoinFixedKeyView(pm.bkeys[0]) : JoinFixedKeyView{};
+                if (PzCheckPartCandidate(pm, brow, e_prow, single_fixed, bk, e_pk0)) {
+                    const int32_t rids[2] = {static_cast<int32_t>(brow), static_cast<int32_t>(e_prow)};
+                    AccumulateZeroMatRow(pm.agg, rids, zm_pre);
+                    lane_matched = true;
+                }
+            }
+        }
+        if (ZeroMatWaveBallot(lane_matched) != 0 && ZeroMatLaneId() == owner) owner_matched = true;
+    }
+    return owner_matched;
+}
+
 __global__ void PzProbePartitionZeroMatKernel(const PzPartProbeParams *d_pm,
                                               const J3PartEntry *d_bentries, uint32_t b_start,
                                               const J3PartEntry *d_pentries, uint32_t p_start,
@@ -368,86 +471,94 @@ __global__ void PzProbePartitionZeroMatKernel(const PzPartProbeParams *d_pm,
          IsFixed64JoinKeyDType(pm.pkeys[0].dtype) && pm.ndf_mask == 0u &&
          pm.bkeys[0].is_not_distinct_from == 0u && pm.pkeys[0].is_not_distinct_from == 0u);
     const JoinFixedKeyView bk0 = single_fixed ? MakeJoinFixedKeyView(pm.bkeys[0]) : JoinFixedKeyView{};
-    const JoinFixedKeyView pk0 = single_fixed ? MakeJoinFixedKeyView(pm.pkeys[0]) : JoinFixedKeyView{};
     const int32_t jk = pm.join_kind;
+    const bool allow_coop = (pm.dedup_build == 0u) && (jk == TENZZA_JOIN_INNER || jk == TENZZA_JOIN_LEFT);
+    const uint64_t alim = ((static_cast<uint64_t>(p_cnt) + kBlockThreads - 1ULL) / kBlockThreads) * kBlockThreads;
 
-    TENZZA_HJ_GSTRIDE(li, p_cnt) {
-        const J3PartEntry pe = d_pentries[p_start + li];
-        const uint32_t h32 = pe.hash32;
-        const uint32_t prow = pe.row_id;
+    for (uint64_t bb = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; bb < alim;
+         bb += static_cast<uint64_t>(gridDim.x) * kBlockThreads) {
+        const uint64_t li = bb + threadIdx.x;
+        const bool active = (li < p_cnt);
+        uint32_t prow = 0u;
         uint64_t pk0_val = 0ULL;
-        if (single_fixed) pk0_val = LoadCanonicalFixedKey64Fast(pk0, prow);
-
         bool matched = false;
         int32_t first_brow = -1;
+        uint32_t heavy_cur = 0u;
 
-        if (d_slots != nullptr) {
-            uint64_t pos = static_cast<uint64_t>(h32) & ht_mask;
-            for (uint64_t step = 0ULL; step <= ht_mask; ++step) {
-                const J3ChainSlot8 sl = d_slots[pos];
-                if (sl.hash32 == 0u) break;
-                if (sl.hash32 == h32) {
-                    if (pm.dedup_build != 0u) {
-                        if (sl.head != 0u) {
-                            const uint32_t brow = sl.head - 1u;
-                            const bool keq = single_fixed
-                                ? (LoadCanonicalFixedKey64Fast(bk0, brow) == pk0_val)
-                                : VerifyJoinRowPairExactCold(pm.bkeys, brow, pm.pkeys, prow, pm.nk, pm.ndf_mask);
-                            if (keq) {
-                                first_brow = static_cast<int32_t>(brow);
-                                matched = true;
-                                break;
-                            }
-                        }
-                    } else {
-                        uint32_t cur = sl.head;
-                        while (cur != 0u) {
-                            const uint32_t idx = cur - 1u;
-                            const uint32_t brow = d_bentries[b_start + idx].row_id;
-                            bool keq = single_fixed
-                                ? (LoadCanonicalFixedKey64Fast(bk0, brow) == pk0_val)
-                                : VerifyJoinRowPairExactCold(pm.bkeys, brow, pm.pkeys, prow, pm.nk, pm.ndf_mask);
-                            if (keq && pm.tail_count > 0u) {
-                                for (uint32_t ti = 0u; ti < pm.tail_count; ++ti) {
-                                    const auto &b = pm.bkeys[pm.nk + ti];
-                                    const auto &p = pm.pkeys[pm.nk + ti];
-                                    if (CompareKeyPair3Val(b, brow, p, prow, pm.tail_ops[ti],
-                                                           b.is_not_distinct_from != 0u) != 1) {
-                                        keq = false;
-                                        break;
-                                    }
+        if (active) {
+            const J3PartEntry pe = d_pentries[p_start + li];
+            const uint32_t h32 = pe.hash32;
+            prow = pe.row_id;
+            if (single_fixed) {
+                pk0_val = LoadCanonicalFixedKey64Fast(MakeJoinFixedKeyView(pm.pkeys[0]), prow);
+            }
+
+            if (d_slots != nullptr) {
+                uint64_t pos = static_cast<uint64_t>(h32) & ht_mask;
+                for (uint64_t step = 0ULL; step <= ht_mask; ++step) {
+                    const J3ChainSlot8 sl = d_slots[pos];
+                    if (sl.hash32 == 0u) break;
+                    if (sl.hash32 == h32) {
+                        if (pm.dedup_build != 0u) {
+                            if (sl.head != 0u) {
+                                const uint32_t brow = sl.head - 1u;
+                                const bool keq = single_fixed
+                                    ? (LoadCanonicalFixedKey64Fast(bk0, brow) == pk0_val)
+                                    : VerifyJoinRowPairExactCold(pm.bkeys, brow, pm.pkeys, prow, pm.nk, pm.ndf_mask);
+                                if (keq) {
+                                    first_brow = static_cast<int32_t>(brow);
+                                    matched = true;
+                                    break;
                                 }
                             }
-                            if (keq) {
-                                const int32_t rids[2] = {static_cast<int32_t>(brow), static_cast<int32_t>(prow)};
-                                if (EvalPzResidual3Val(pm.res, pm.cols, rids, pm.ovf_flag) == 1) {
+                        } else {
+                            uint32_t cur = sl.head;
+                            uint32_t steps = 0u;
+                            while (cur != 0u) {
+                                if (allow_coop && steps >= kZeroMatCoopChainThresh) {
+                                    heavy_cur = cur;
+                                    break;
+                                }
+                                ++steps;
+                                const uint32_t idx = cur - 1u;
+                                const uint32_t brow = d_bentries[b_start + idx].row_id;
+                                if (PzCheckPartCandidate(pm, brow, prow, single_fixed, bk0, pk0_val)) {
                                     if (!matched) first_brow = static_cast<int32_t>(brow);
                                     matched = true;
                                     if (jk == TENZZA_JOIN_INNER || jk == TENZZA_JOIN_LEFT) {
+                                        const int32_t rids[2] = {static_cast<int32_t>(brow), static_cast<int32_t>(prow)};
                                         AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
                                     } else {
                                         break;
                                     }
                                 }
+                                cur = d_dup_next[idx];
                             }
-                            cur = d_dup_next[idx];
+                            break;
                         }
-                        break;
                     }
+                    pos = (pos + 1ULL) & ht_mask;
                 }
-                pos = (pos + 1ULL) & ht_mask;
             }
         }
 
-        if (jk == TENZZA_JOIN_SEMI && matched) {
-            const int32_t rids[2] = {first_brow, static_cast<int32_t>(prow)};
-            AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
-        } else if ((jk == TENZZA_JOIN_LEFT || jk == TENZZA_JOIN_ANTI) && !matched) {
-            const int32_t rids[2] = {-1, static_cast<int32_t>(prow)};
-            AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
-        } else if (jk == TENZZA_JOIN_MARK) {
-            const int32_t rids[2] = {matched ? first_brow : -1, static_cast<int32_t>(prow)};
-            AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
+        const ZeroMatWaveMask heavy_mask = ZeroMatWaveBallot(heavy_cur != 0u);
+        if (heavy_mask != 0) {
+            if (PzCoopExpandPartChain(heavy_mask, d_pm, d_bentries, d_dup_next, &zm_pre, b_start,
+                                      single_fixed, heavy_cur, prow, pk0_val)) {
+                matched = true;
+            }
+        }
+
+        if (active) {
+            int32_t post_b = -2;
+            if (jk == TENZZA_JOIN_SEMI && matched) post_b = first_brow;
+            else if ((jk == TENZZA_JOIN_LEFT || jk == TENZZA_JOIN_ANTI) && !matched) post_b = -1;
+            else if (jk == TENZZA_JOIN_MARK) post_b = matched ? first_brow : -1;
+            if (post_b != -2) {
+                const int32_t rids[2] = {post_b, static_cast<int32_t>(prow)};
+                AccumulateZeroMatRow(pm.agg, rids, &zm_pre);
+            }
         }
     }
     zm_pre.Flush(pm.agg);
@@ -467,18 +578,18 @@ __global__ void PzEmitEmptyBuildUnmatchedKernel(uint64_t probe_rows, const uint6
 }
 
 inline uint32_t ChoosePzPartBits(const TenzzaJoinPlanDesc *plan, uint64_t brows, int32_t dev) {
-    const auto &prof = tenzza::runtime::GetDeviceContext(dev).Profile();
+    const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(dev);
     const uint32_t max_bits = (prof.max_shared_mem_per_block >= 4096u) ? kPzMaxPartBits : 8u;
     if (plan->partition_bits > 0u) {
         return std::min<uint32_t>(max_bits, std::max<uint32_t>(kPzMinPartBits, plan->partition_bits));
     }
-    const uint64_t l2_half = std::max<uint64_t>(prof.l2_cache_bytes / 2ULL, 1ULL << 20);
+    const uint64_t l2_target = prof.L2PartitionTargetBytes();
     uint32_t pbits = kPzMinPartBits;
     while (pbits < max_bits) {
         const uint64_t nparts = 1ULL << pbits;
         const uint64_t p_brows = std::max<uint64_t>(64ULL, (brows + nparts - 1ULL) / nparts);
         const uint64_t p_ht_bytes = NextPow2(p_brows * 2ULL) * sizeof(J3ChainSlot8) + p_brows * sizeof(uint32_t);
-        if (p_ht_bytes <= l2_half) break;
+        if (p_ht_bytes <= l2_target) break;
         ++pbits;
     }
     return pbits;
@@ -693,8 +804,8 @@ extern "C" int32_t tenzza_join_partitioned_zeromat_eval(const TenzzaTableDesc *b
     }
 
     // --- Hardware-Agnostic L2 Path Selection (Broadcast vs Partitioned ZeroMat) ---
-    const auto &prof = tenzza::runtime::GetDeviceContext(device_id).Profile();
-    const uint64_t l2_half = std::max<uint64_t>(prof.l2_cache_bytes / 2ULL, 1ULL << 20);
+    const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
+    const uint64_t l2_target = prof.L2PartitionTargetBytes();
     const uint64_t bcast_ht_cap = NextPow2(std::max<uint64_t>(64ULL, brows * 2ULL));
     const uint64_t bcast_ht_bytes =
         bcast_ht_cap * sizeof(JoinHashSlot16) + brows * sizeof(uint32_t);
@@ -702,7 +813,7 @@ extern "C" int32_t tenzza_join_partitioned_zeromat_eval(const TenzzaTableDesc *b
         ((join_plan->plan_flags & TENZZA_JOIN_PLAN_FLAG_PARTITIONED_ZEROMAT) != 0u) ||
         (join_plan->variant_hint == TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED);
     const bool use_broadcast =
-        !force_part && (brows <= 65536ULL || bcast_ht_bytes <= l2_half);
+        !force_part && (brows <= 65536ULL || bcast_ht_bytes <= l2_target);
 
     // --- Path 1: L2-Resident Broadcast ZeroMat ---
     if (use_broadcast) {
@@ -802,8 +913,9 @@ extern "C" int32_t tenzza_join_partitioned_zeromat_eval(const TenzzaTableDesc *b
     const uint32_t nparts = 1u << pbits;
     const uint32_t ndfm = tail_ops.empty() ? join_plan->is_not_distinct_from_mask : 0u;
     const uint32_t sm_cnt = std::max<uint32_t>(1u, prof.multiprocessor_count);
-    const uint32_t b_blocks = std::min<uint32_t>(512u, std::min<uint32_t>(sm_cnt * 4u, std::max<uint32_t>(1u, GridFor(brows))));
-    const uint32_t p_blocks = std::min<uint32_t>(512u, std::min<uint32_t>(sm_cnt * 4u, std::max<uint32_t>(1u, GridFor(prows))));
+    const uint32_t max_part_blocks = std::clamp<uint32_t>(sm_cnt * 4u, 32u, 1024u);
+    const uint32_t b_blocks = std::min<uint32_t>(max_part_blocks, std::max<uint32_t>(1u, GridFor(brows)));
+    const uint32_t p_blocks = std::min<uint32_t>(max_part_blocks, std::max<uint32_t>(1u, GridFor(prows)));
     const size_t b_hlen = static_cast<size_t>(nparts) * b_blocks;
     const size_t p_hlen = static_cast<size_t>(nparts) * p_blocks;
     size_t scan_tb = 0u;
