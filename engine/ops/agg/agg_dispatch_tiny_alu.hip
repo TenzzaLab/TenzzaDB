@@ -2,9 +2,9 @@
 // F1/F2 inline E3 fused kernels, Tiny ALU host compiler, and public grouped_agg_v2 C ABI entrypoints.
 
 #include "ops/agg/grouped_agg_internal.hpp"
-#include "ops/agg/agg_fast16_eval.hpp"
 #include "ops/agg/agg_tiny_alu_device.hpp"
 #include "expr/jit_codegen/fused_agg_jit.hpp"
+#include "runtime/gpu_device_profile.hpp"
 
 namespace tenzza::agg {
 namespace {
@@ -17,7 +17,6 @@ __global__ void GatherInlineKeyExprByRowIdsKernel(
     tenzza::expr::inlined::LoadInlineProgramToShared(kref, s_kp.prog, s_kp.meta, s_kp.inputs);
 
     const uint32_t tid = threadIdx.x;
-    const uint8_t fast_mode = ClassifyFastInlineProgram(s_kp.prog);
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     const uint8_t dt = kref.output_dtype;
 
@@ -31,7 +30,7 @@ __global__ void GatherInlineKeyExprByRowIdsKernel(
                 tenzza::expr::StoreScalar64ToCol(dst_data, dt, i, 0ULL);
             } else {
                 const auto res =
-                    EvalInlineProgFastDispatch(fast_mode, s_kp.prog, s_kp.meta, s_kp.inputs, r);
+                    tenzza::expr::inlined::EvalFixedExprRow64Call(&s_kp.prog, &s_kp.meta, s_kp.inputs, r);
                 if (res.overflow != 0u) {
                     atomicOr(d_overflow, 1u);
                     tenzza::expr::StoreScalar64ToCol(dst_data, dt, i, 0ULL);
@@ -66,7 +65,6 @@ __global__ void EvalInlineFilterToBitmaskKernel(
     tenzza::expr::inlined::LoadInlineProgramToShared(fref, s_fp.prog, s_fp.meta, s_fp.inputs);
 
     const uint32_t tid = threadIdx.x;
-    const uint8_t fast_mode = ClassifyFastInlineProgram(s_fp.prog);
     const uint64_t num_words = NumBitmaskWords(num_rows);
     const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
     uint64_t local_pass = 0ULL;
@@ -79,7 +77,7 @@ __global__ void EvalInlineFilterToBitmaskKernel(
         if (r < num_rows && !local_ovf) {
             if (existing_filter_or_null == nullptr || RowIsValid(existing_filter_or_null, r)) {
                 const auto res =
-                    EvalInlineProgFastDispatch(fast_mode, s_fp.prog, s_fp.meta, s_fp.inputs, r);
+                    tenzza::expr::inlined::EvalFixedExprRow64Call(&s_fp.prog, &s_fp.meta, s_fp.inputs, r);
                 if (res.overflow != 0u) {
                     local_ovf = true;
                 } else if (res.valid != 0u && res.val != 0ULL) {
@@ -1413,23 +1411,10 @@ extern "C" int32_t tenzza_agg_eval_fused(
             if (stage_ok && (f1_ctx.has_inline_filter || f1_ctx.has_inline_agg_expr)) {
                 const int32_t crc = CommitInlineStageItems(stage_items, f1_ctx, tracker);
                 if (crc != TENZZA_AGG_OK) return crc;
-                uint8_t max_fast_mode = 1u;
-                if (f1_ctx.has_inline_filter) {
-                    const uint8_t fm = fprog ? ClassifyFastInlineProgram(*fprog) : 0u;
-                    if (fm == 0u) max_fast_mode = 0u;
-                    else if (fm > max_fast_mode) max_fast_mode = fm;
-                }
-                for (uint32_t a = 0u; a < plan->num_aggs && max_fast_mode != 0u; ++a) {
-                    if ((f1_ctx.inline_exprs.inline_agg_mask & (1u << a)) != 0u) {
-                        const uint8_t am = aprogs[a] ? ClassifyFastInlineProgram(*aprogs[a]) : 0u;
-                        if (am == 0u) max_fast_mode = 0u;
-                        else if (am > max_fast_mode) max_fast_mode = am;
-                    }
-                }
                 TinyAluA0Plan tiny_a0{};
                 const bool has_tiny_a0 = TryBuildTinyAluA0Plan(f1_ctx, stage_items, tiny_a0);
                 const int32_t a0rc = RunA0UngroupedFused(
-                    f1_ctx, result_inout, device_id, tracker, max_fast_mode,
+                    f1_ctx, result_inout, device_id, tracker, /*max_fast_mode=*/0u,
                     has_tiny_a0 ? &tiny_a0 : nullptr);
                 if (a0rc != TENZZA_AGG_ERR_UNSUPPORTED) {
                     result_inout->peak_scratch_bytes = tracker.peak_bytes;
@@ -1583,36 +1568,14 @@ extern "C" int32_t tenzza_agg_eval_fused(
             (f2_ctx.has_inline_filter || f2_ctx.has_inline_key_expr || f2_ctx.has_inline_agg_expr)) {
             const int32_t crc = CommitInlineStageItems(stage_items, f2_ctx, tracker);
             if (crc != TENZZA_AGG_OK) return crc;
-            uint8_t max_fast_mode = 1u;
-            if (f2_ctx.has_inline_filter) {
-                const uint8_t fm = fprog ? ClassifyFastInlineProgram(*fprog) : 0u;
-                if (fm == 0u) max_fast_mode = 0u;
-                else if (fm > max_fast_mode) max_fast_mode = fm;
-            }
-            for (uint32_t k = 0u; k < plan->num_keys && max_fast_mode != 0u; ++k) {
-                if ((f2_ctx.inline_exprs.inline_key_mask & (1u << k)) != 0u) {
-                    const uint8_t km = kprogs[k] ? ClassifyFastInlineProgram(*kprogs[k]) : 0u;
-                    if (km == 0u) max_fast_mode = 0u;
-                    else if (km > max_fast_mode) max_fast_mode = km;
-                }
-            }
-            for (uint32_t a = 0u; a < plan->num_aggs && max_fast_mode != 0u; ++a) {
-                if ((f2_ctx.inline_exprs.inline_agg_mask & (1u << a)) != 0u) {
-                    const uint8_t am = aprogs[a] ? ClassifyFastInlineProgram(*aprogs[a]) : 0u;
-                    if (am == 0u) max_fast_mode = 0u;
-                    else if (am > max_fast_mode) max_fast_mode = am;
-                }
-            }
             TinyAluA4Plan tiny_a4{};
             const bool has_tiny_a4 = TryBuildTinyAluA4Plan(f2_ctx, stage_items, tiny_a4);
-            if (plan->variant_hint != TENZZA_AGG_VARIANT_L2_RADIX &&
-                (has_tiny_a4 || max_fast_mode != 0u)) {
-                const int32_t fast16_rc = TryRunA4Inline64MultiAggFusedFast16(
-                    f2_ctx, plan, result_inout, device_id, tracker, max_fast_mode,
-                    has_tiny_a4 ? &tiny_a4 : nullptr);
-                if (fast16_rc != TENZZA_AGG_ERR_UNSUPPORTED) {
+            if (plan->variant_hint != TENZZA_AGG_VARIANT_L2_RADIX && has_tiny_a4) {
+                const int32_t tiny_rc = RunA4TinyAluInline64Direct(
+                    f2_ctx, plan, tiny_a4, result_inout, device_id, tracker);
+                if (tiny_rc != TENZZA_AGG_ERR_UNSUPPORTED) {
                     result_inout->peak_scratch_bytes = tracker.peak_bytes;
-                    return fast16_rc;
+                    return tiny_rc;
                 }
             }
             if (f2_ctx.has_inline_key_expr && !f2_ctx.has_inline_agg_expr &&
@@ -1663,6 +1626,8 @@ extern "C" int32_t tenzza_agg_eval_fused(
 
     DeviceBuf d_filt_bitmask;
     if (fprog != nullptr && rows > 0ULL) {
+        const auto &hw_prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
+        const uint32_t max_grid = std::max<uint32_t>(256u, hw_prof.multiprocessor_count * 8u);
         const uint64_t nwords = NumBitmaskWords(rows);
         if (!d_filt_bitmask.Alloc(static_cast<size_t>(nwords) * sizeof(uint64_t), &tracker)) {
             return TENZZA_AGG_ERR_DEVICE_ALLOC;
@@ -1684,7 +1649,7 @@ extern "C" int32_t tenzza_agg_eval_fused(
                     if (d_act.Alloc(act_bytes, &tracker) &&
                         !HipFail(hipMemsetAsync(d_cur, 0, sizeof(uint32_t), stream))) {
                         const uint32_t cgrid = std::min<uint32_t>(
-                            1024u, std::max<uint32_t>(1u, GridBlocksFor(nwords)));
+                            max_grid, std::max<uint32_t>(1u, GridBlocksFor(nwords)));
                         if (LaunchCompactBitmaskRows(stream, cgrid,
                                                      d_filt_bitmask.As<uint64_t>(), nwords, rows,
                                                      d_act.As<uint32_t>(), d_cur)) {
@@ -1769,7 +1734,7 @@ extern "C" int32_t tenzza_agg_eval_fused(
                     return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                 }
                 const uint32_t fgrid =
-                    std::min<uint32_t>(1024u, std::max<uint32_t>(1u, GridBlocksFor(rows)));
+                    std::min<uint32_t>(max_grid, std::max<uint32_t>(1u, GridBlocksFor(rows)));
                 if (h_fplan.has_compressed != 0u) {
                     EvalTinyAluFilterToBitmaskKernel<true><<<fgrid, kBlockThreads, 0, stream>>>(
                         d_fplan, plan->d_global_filter_bitmask_or_null, rows,
@@ -1823,7 +1788,7 @@ extern "C" int32_t tenzza_agg_eval_fused(
                     return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                 }
                 const uint32_t fgrid =
-                    std::min<uint32_t>(1024u, std::max<uint32_t>(1u, GridBlocksFor(rows)));
+                    std::min<uint32_t>(max_grid, std::max<uint32_t>(1u, GridBlocksFor(rows)));
                 EvalInlineFilterToBitmaskKernel<<<fgrid, kBlockThreads, 0, stream>>>(
                     fref, plan->d_global_filter_bitmask_or_null, rows,
                     d_filt_bitmask.As<uint64_t>(), &d_fmeta->pass, &d_fmeta->ovf);
@@ -1865,7 +1830,7 @@ extern "C" int32_t tenzza_agg_eval_fused(
                 return TENZZA_AGG_ERR_KERNEL_LAUNCH;
             }
             const uint32_t wgrid =
-                std::min<uint32_t>(1024u, std::max<uint32_t>(1u, GridBlocksFor(nwords)));
+                std::min<uint32_t>(max_grid, std::max<uint32_t>(1u, GridBlocksFor(nwords)));
             BoolColToBitmaskKernel<<<wgrid, kBlockThreads, 0, stream>>>(
                 static_cast<const uint8_t *>(bview.d_data), bview.d_valid_bits,
                 plan->d_global_filter_bitmask_or_null, rows, d_filt_bitmask.As<uint64_t>(), d_pass);

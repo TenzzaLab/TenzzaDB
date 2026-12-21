@@ -5,9 +5,27 @@
 #include "ops/agg/grouped_agg_internal.hpp"
 #include "ops/agg/grouped_agg_l2_radix.hpp"
 #include "runtime/cancellation.hpp"
+#include "runtime/gpu_device_profile.hpp"
 
 namespace tenzza::agg {
 namespace {
+
+inline uint32_t A4MaxGridBlocks(const tenzza::runtime::hw::GpuDeviceProfile &prof) {
+    return std::max<uint32_t>(256u, prof.multiprocessor_count * 8u);
+}
+inline uint64_t A4L2Bytes(const tenzza::runtime::hw::GpuDeviceProfile &prof) {
+    return (prof.l2_cache_bytes > 0ULL) ? prof.l2_cache_bytes : (32ULL << 20);
+}
+inline uint32_t A4DynPoolWordCap(const tenzza::runtime::hw::GpuDeviceProfile &prof,
+                                 uint32_t static_smem_bytes, uint32_t max_words) {
+    const uint32_t smem_cap = std::min<uint32_t>(
+        45056u,
+        (prof.max_shared_mem_per_block > 4096u) ? (prof.max_shared_mem_per_block - 4096u)
+                                                : 32768u);
+    if (smem_cap <= static_smem_bytes) return 0u;
+    return std::min<uint32_t>(
+        max_words, (smem_cap - static_smem_bytes) / static_cast<uint32_t>(sizeof(SmemWord64)));
+}
 
 template <bool kFusedCount>
 __global__ void A4InsertRowsKernel(GaggKeySet keys, const uint64_t *global_filter,
@@ -1315,7 +1333,9 @@ __global__ void MapSlotsToGidsKernel(const uint32_t *d_row_slots, const uint32_t
 int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc *plan,
                         TenzzaAggResultDesc *result, int32_t device_id,
                         ScratchBudgetTracker &tracker) {
-    const auto &prof = tenzza::runtime::GetDeviceContext(device_id).Profile();
+    const auto &prof = tenzza::runtime::hw::GetGpuDeviceProfile(device_id);
+    const uint32_t max_grid = A4MaxGridBlocks(prof);
+    const uint64_t l2_bytes = A4L2Bytes(prof);
     DefaultStreamFence fence;
     auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(tenzza::runtime::arena_pool::ExecLane::FAST, 4096u,
                                                    device_id);
@@ -1345,7 +1365,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
     if (l2_eligible_shape && !ctx.has_inline_filter && result->capacity_groups > 0ULL) {
         const uint64_t est_cap = NextPow2(std::max<uint64_t>(64ULL, est_ndv * 2ULL));
         const uint64_t l2_trigger_bytes =
-            std::max<uint64_t>(prof.l2_cache_bytes, prof.L2PartitionTargetBytes() * 2ULL);
+            std::max<uint64_t>(l2_bytes, prof.L2PartitionTargetBytes() * 2ULL);
         const bool exceeds_l2 =
             (n >= 1048576ULL && EstimateSingleTableGroupByBytes(ctx, est_cap) > l2_trigger_bytes);
         const bool high_card_distinct =
@@ -1453,7 +1473,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                 use_inline128 = false;
             } else if (tracker.budget_bytes > 0ULL) {
                 if (!tracker.CanReserve(need_128 + 65536u)) use_inline128 = false;
-            } else if (need_128 > (64ULL << 20)) {
+            } else if (need_128 > std::max<uint64_t>(l2_bytes, 32ULL << 20)) {
                 const uint64_t total_b = prof.total_vram_bytes;
                 if (total_b > 0ULL && static_cast<uint64_t>(need_128) > total_b / 12ULL) {
                     use_inline128 = false;
@@ -1488,7 +1508,8 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                 if (!tracker.CanReserve(static_cast<uint64_t>(slot_soa_bytes) + 65536ULL)) {
                     ma_ok = false;
                 }
-            } else if (ma_ok && (slot_soa_bytes > (64ULL << 20) || ht_cap > kFusedMultiAggMaxCap)) {
+            } else if (ma_ok && (slot_soa_bytes > std::max<uint64_t>(l2_bytes, 32ULL << 20) ||
+                                 ht_cap > kFusedMultiAggMaxCap)) {
                 const uint64_t total_b = prof.total_vram_bytes;
                 uint64_t max_soa_b = (total_b > 0ULL) ? (total_b / 4ULL) : (2ULL << 30);
                 size_t free_b = 0u;
@@ -1540,7 +1561,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
         }
         auto *flags = d_flags_ptr;
         const uint64_t max_probe = (ht_cap >= max_ht) ? ht_cap : std::min<uint64_t>(ht_cap, 256ULL);
-        const uint32_t igrid = std::min<uint32_t>(kInsertMaxBlocks, std::max<uint32_t>(1u, GridBlocksFor(n)));
+        const uint32_t igrid = std::min<uint32_t>(max_grid, std::max<uint32_t>(1u, GridBlocksFor(n)));
         if (use_fused_cstar) {
             const size_t cnt_slots =
                 static_cast<size_t>(use_inline64 ? (ht_cap + inline64_extra) : ht_cap);
@@ -1580,14 +1601,14 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                 } else {
                     const uint32_t comb_wps =
                         LocalCombTotalWords(ctx.aggs, n <= kLocalMultiNarrowMaxRows);
-                    constexpr uint32_t kA4MaxDynPoolWords = 4608u; // 36 KiB dynamic SMEM (< 48 KiB w/ static)
+                    const uint32_t a4_max_dyn_words = A4DynPoolWordCap(prof, 8192u, 4608u);
                     auto launch_a4_ma = [&](auto p32_tag, auto vx_tag) {
                         constexpr bool kP32 = decltype(p32_tag)::value;
                         constexpr bool kVx = decltype(vx_tag)::value;
                         auto go_cs = [&](auto cs_tag) {
                             constexpr uint32_t kCS = decltype(cs_tag)::value;
                             const uint32_t pw =
-                                (comb_wps > 0u && comb_wps * kCS <= kA4MaxDynPoolWords)
+                                (comb_wps > 0u && comb_wps * kCS <= a4_max_dyn_words)
                                     ? (comb_wps * kCS)
                                     : 0u;
                             const size_t dsm = static_cast<size_t>(pw) * sizeof(SmemWord64);
@@ -1597,13 +1618,13 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                                     d_inline_rep.As<uint32_t>(), slot_soa, ht_cap, max_probe, pw,
                                     d_rs_ptr, &flags[0], allow_null_u8, d_cancel_flag);
                         };
-                        if (comb_wps > 0u && comb_wps * 512u <= kA4MaxDynPoolWords) {
+                        if (comb_wps > 0u && comb_wps * 512u <= a4_max_dyn_words) {
                             go_cs(std::integral_constant<uint32_t, 512u>{});
-                        } else if (comb_wps > 0u && comb_wps * 256u <= kA4MaxDynPoolWords) {
+                        } else if (comb_wps > 0u && comb_wps * 256u <= a4_max_dyn_words) {
                             go_cs(std::integral_constant<uint32_t, 256u>{});
-                        } else if (comb_wps > 0u && comb_wps * 128u <= kA4MaxDynPoolWords) {
+                        } else if (comb_wps > 0u && comb_wps * 128u <= a4_max_dyn_words) {
                             go_cs(std::integral_constant<uint32_t, 128u>{});
-                        } else if (comb_wps > 0u && comb_wps * 64u <= kA4MaxDynPoolWords) {
+                        } else if (comb_wps > 0u && comb_wps * 64u <= a4_max_dyn_words) {
                             go_cs(std::integral_constant<uint32_t, 64u>{});
                         } else {
                             go_cs(std::integral_constant<uint32_t, 32u>{});
@@ -1685,11 +1706,11 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                     for (uint32_t a = 0u; a < ctx.aggs.num_aggs; ++a) {
                         wps128 += AggCombWordsPerSlot(ctx.aggs.aggs[a], true);
                     }
-                    constexpr uint32_t kA4_128MaxDynWords = 4096u; // 32 KiB dynamic SMEM
+                    const uint32_t a4_128_max_dyn_words = A4DynPoolWordCap(prof, 12288u, 4096u);
                     auto go128 = [&](auto vx_tag, auto cs_tag) {
                         constexpr bool kVx = decltype(vx_tag)::value;
                         constexpr uint32_t kCS = decltype(cs_tag)::value;
-                        const uint32_t pw = (wps128 > 0u && wps128 * kCS <= kA4_128MaxDynWords)
+                        const uint32_t pw = (wps128 > 0u && wps128 * kCS <= a4_128_max_dyn_words)
                                                 ? (wps128 * kCS)
                                                 : 0u;
                         const size_t dsm = static_cast<size_t>(pw) * sizeof(SmemWord64);
@@ -1701,9 +1722,9 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
                                 &flags[0], d_cancel_flag);
                     };
                     auto disp128 = [&](auto vx_tag) {
-                        if (wps128 > 0u && wps128 * 256u <= kA4_128MaxDynWords) {
+                        if (wps128 > 0u && wps128 * 256u <= a4_128_max_dyn_words) {
                             go128(vx_tag, std::integral_constant<uint32_t, 256u>{});
-                        } else if (wps128 > 0u && wps128 * 128u <= kA4_128MaxDynWords) {
+                        } else if (wps128 > 0u && wps128 * 128u <= a4_128_max_dyn_words) {
                             go128(vx_tag, std::integral_constant<uint32_t, 128u>{});
                         } else {
                             go128(vx_tag, std::integral_constant<uint32_t, 64u>{});
@@ -2003,7 +2024,7 @@ int32_t RunA4GlobalHash(const GaggResolvedContext &ctx, const TenzzaAggPlanDesc 
         }
 
         const uint32_t rgrid = std::max<uint32_t>(1u, GridBlocksFor(n));
-        const uint32_t agrid = std::min<uint32_t>(kAggCombMaxBlocks, rgrid);
+        const uint32_t agrid = std::min<uint32_t>(max_grid, rgrid);
         if (HasAnyNonDistinctAgg(ctx.aggs)) {
             A4AggregateRowsKernel<<<agrid, kBlockThreads, 0, stream>>>(
                 ctx.aggs, d_act_rows, d_row_slots.As<uint32_t>(), d_slot_gid.As<uint32_t>(), n,
@@ -2096,13 +2117,14 @@ bool LaunchA4InsertInline64(hipStream_t stream, uint32_t grid, const GaggKeySet 
         } else {
             const uint32_t comb_wps =
                 LocalCombTotalWords(aggs, num_rows <= kLocalMultiNarrowMaxRows);
-            constexpr uint32_t kA4MaxDynPoolWords = 4608u; // 36 KiB dynamic SMEM (< 48 KiB w/ static)
+            const auto &cur_prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
+            const uint32_t a4_max_dyn_words = A4DynPoolWordCap(cur_prof, 8192u, 4608u);
             auto launch_a4_ma = [&](auto p32_tag, auto vx_tag) {
                 constexpr bool kP32 = decltype(p32_tag)::value;
                 constexpr bool kVx = decltype(vx_tag)::value;
                 auto go_cs = [&](auto cs_tag) {
                     constexpr uint32_t kCS = decltype(cs_tag)::value;
-                    const uint32_t pw = (comb_wps > 0u && comb_wps * kCS <= kA4MaxDynPoolWords)
+                    const uint32_t pw = (comb_wps > 0u && comb_wps * kCS <= a4_max_dyn_words)
                                             ? (comb_wps * kCS)
                                             : 0u;
                     const size_t dsm = static_cast<size_t>(pw) * sizeof(SmemWord64);
@@ -2112,13 +2134,13 @@ bool LaunchA4InsertInline64(hipStream_t stream, uint32_t grid, const GaggKeySet 
                             *slot_soa_or_null, ht_cap, max_probe, pw, d_row_slots_or_null,
                             d_need_grow);
                 };
-                if (comb_wps > 0u && comb_wps * 512u <= kA4MaxDynPoolWords) {
+                if (comb_wps > 0u && comb_wps * 512u <= a4_max_dyn_words) {
                     go_cs(std::integral_constant<uint32_t, 512u>{});
-                } else if (comb_wps > 0u && comb_wps * 256u <= kA4MaxDynPoolWords) {
+                } else if (comb_wps > 0u && comb_wps * 256u <= a4_max_dyn_words) {
                     go_cs(std::integral_constant<uint32_t, 256u>{});
-                } else if (comb_wps > 0u && comb_wps * 128u <= kA4MaxDynPoolWords) {
+                } else if (comb_wps > 0u && comb_wps * 128u <= a4_max_dyn_words) {
                     go_cs(std::integral_constant<uint32_t, 128u>{});
-                } else if (comb_wps > 0u && comb_wps * 64u <= kA4MaxDynPoolWords) {
+                } else if (comb_wps > 0u && comb_wps * 64u <= a4_max_dyn_words) {
                     go_cs(std::integral_constant<uint32_t, 64u>{});
                 } else {
                     go_cs(std::integral_constant<uint32_t, 32u>{});
@@ -2161,11 +2183,12 @@ bool LaunchA4InsertInline128(hipStream_t stream, uint32_t grid, const GaggKeySet
         for (uint32_t a = 0u; a < aggs.num_aggs; ++a) {
             wps128 += AggCombWordsPerSlot(aggs.aggs[a], true);
         }
-        constexpr uint32_t kA4_128MaxDynWords = 4096u; // 32 KiB dynamic SMEM
+        const auto &cur_prof = tenzza::runtime::hw::GetGpuDeviceProfile(-1);
+        const uint32_t a4_128_max_dyn_words = A4DynPoolWordCap(cur_prof, 12288u, 4096u);
         auto go128 = [&](auto vx_tag, auto cs_tag) {
             constexpr bool kVx = decltype(vx_tag)::value;
             constexpr uint32_t kCS = decltype(cs_tag)::value;
-            const uint32_t pw = (wps128 > 0u && wps128 * kCS <= kA4_128MaxDynWords)
+            const uint32_t pw = (wps128 > 0u && wps128 * kCS <= a4_128_max_dyn_words)
                                     ? (wps128 * kCS)
                                     : 0u;
             const size_t dsm = static_cast<size_t>(pw) * sizeof(SmemWord64);
@@ -2174,9 +2197,9 @@ bool LaunchA4InsertInline128(hipStream_t stream, uint32_t grid, const GaggKeySet
                 cap_mask, max_probe, pw, d_row_slots_or_null, d_need_grow);
         };
         auto disp128 = [&](auto vx_tag) {
-            if (wps128 > 0u && wps128 * 256u <= kA4_128MaxDynWords) {
+            if (wps128 > 0u && wps128 * 256u <= a4_128_max_dyn_words) {
                 go128(vx_tag, std::integral_constant<uint32_t, 256u>{});
-            } else if (wps128 > 0u && wps128 * 128u <= kA4_128MaxDynWords) {
+            } else if (wps128 > 0u && wps128 * 128u <= a4_128_max_dyn_words) {
                 go128(vx_tag, std::integral_constant<uint32_t, 128u>{});
             } else {
                 go128(vx_tag, std::integral_constant<uint32_t, 64u>{});
