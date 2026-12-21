@@ -10,9 +10,9 @@
 namespace tenzza::jit {
 
 #ifndef TENZZA_GPU_BACKEND_ROCM
-inline constexpr const char *kJitDiskCacheAbiVer = "v1_cuda_e5r1a";
+inline constexpr const char *kJitDiskCacheAbiVer = "v2_cuda_e5";
 #else
-inline constexpr const char *kJitDiskCacheAbiVer = "v1_rocm_e5r1a";
+inline constexpr const char *kJitDiskCacheAbiVer = "v2_rocm_e5";
 #endif
 
 // Returns true unless TENZZA_JIT_DISK_CACHE is explicitly disabled (0/false/no/off).

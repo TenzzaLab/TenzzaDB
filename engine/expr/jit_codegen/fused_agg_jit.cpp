@@ -594,7 +594,7 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
     uint32_t cstar_mask = 0u; int coal_a = -1;
     bool b1_coal[kFusedMaxGroupedAggs]{};
     bool b1_has_mm = false;
-    if (!use_smem) {
+    if (!use_smem || !is_b1) {
         for (uint32_t a = 0u; a < ir.num_aggs; ++a) {
             if (ir.aggs[a].has_agg_filter != 0u) continue;
             if (ir.aggs[a].agg_op == TENZZA_AGG_OP_COUNT_STAR) cstar_mask |= (1u << a);
@@ -783,6 +783,104 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
             } else body += "        rb" + id + "_mm = " + string(ag.agg_op == TENZZA_AGG_OP_MIN ? "~0ULL" : "0ULL") + ";\n";
         }
         body += "    };\n";
+    } else if (use_smem) {
+        body += "    bool has_prev = false, prev_in_smem = true; uint32_t prev_slot = 0xFFFFFFFFu;\n";
+        body += !is_128 ? "    Word prev_k0 = 0ULL; bool prev_null = false;\n" : "    Word prev_k0 = 0ULL, prev_k1 = 0ULL; uint32_t prev_nm = 0u;\n";
+        if (cstar_mask != 0u) body += "    uint32_t r_cstar = 0u;\n";
+        if (coal_a >= 0) {
+            const auto &cag = ir.aggs[coal_a];
+            if (cag.agg_op == TENZZA_AGG_OP_COUNT) {
+                body += "    uint32_t r_cnt = 0u;\n";
+            } else if (cag.agg_op == TENZZA_AGG_OP_SUM_I128 || (cag.agg_op == TENZZA_AGG_OP_AVG && cag.is_int_avg != 0u)) {
+                if (IsNarrowIntDType(cag.input_dtype)) {
+                    const bool u = expr::IsUnsignedIntDType(cag.input_dtype) || cag.input_dtype == TENZZA_DTYPE_BOOL;
+                    body += string("    ") + (u ? "Word" : "Int") + " r_s = 0;\n";
+                    if (cag.smem_mode != 2u) body += "    uint32_t r_cnt = 0u;\n";
+                } else {
+                    body += "    Word r_lo = 0ULL; Int r_hi = 0LL; uint32_t r_cnt = 0u;\n";
+                }
+            } else {
+                body += "    double r_d = 0.0;\n";
+                if (cag.smem_mode != 3u) body += "    uint32_t r_cnt = 0u;\n";
+            }
+        }
+        body += "    auto flush_b2 = [&]() {\n";
+        if (cstar_mask != 0u || coal_a >= 0) {
+            const string ts = to_string(total_slots) + "u";
+            body += "        if (prev_in_smem) {\n";
+            if (cstar_mask != 0u) {
+                body += "            if (r_cstar != 0u) {\n";
+                for (uint32_t a = 0u; a < ir.num_aggs; ++a)
+                    if ((cstar_mask & (1u << a)) != 0u)
+                        body += "                atomicAddU64(&s_pool[" + to_string(uint32_t(ir.aggs[a].smem_word_off) * total_slots) + "u + prev_slot], Word(r_cstar));\n";
+                body += "            }\n";
+            }
+            if (coal_a >= 0) {
+                const auto &cag = ir.aggs[coal_a];
+                const string base = to_string(uint32_t(cag.smem_word_off) * total_slots) + "u";
+                if (cag.agg_op == TENZZA_AGG_OP_COUNT) {
+                    body += "            if (r_cnt != 0u) atomicAddU64(&s_pool[" + base + "+prev_slot], Word(r_cnt));\n";
+                } else if (cag.agg_op == TENZZA_AGG_OP_SUM_I128 || (cag.agg_op == TENZZA_AGG_OP_AVG && cag.is_int_avg != 0u)) {
+                    if (IsNarrowIntDType(cag.input_dtype)) {
+                        const string cexpr = (cag.smem_mode == 2u) ? "r_cstar" : "r_cnt";
+                        body += "            if (" + cexpr + " != 0u) { if (r_s != 0) atomicAddU64(&s_pool[" + base + "+prev_slot], Word(r_s));";
+                        if (cag.smem_mode == 1u) {
+                            body += (cag.agg_op == TENZZA_AGG_OP_AVG)
+                                        ? (" atomicAddU64(&s_pool[" + base + "+" + ts + "+prev_slot], Word(r_cnt));")
+                                        : (" if (*reinterpret_cast<const volatile Word*>(&s_pool[" + base + "+" + ts + "+prev_slot])==0ULL) atomicAddU64(&s_pool[" + base + "+" + ts + "+prev_slot], 1ULL);");
+                        }
+                        body += " }\n";
+                    } else {
+                        body += "            if (r_cnt != 0u) { atomicAddI192(&s_pool[" + base + "+prev_slot],&s_pool[" + base + "+" + ts + "+prev_slot],&s_pool[" + base + "+2u*" + ts + "+prev_slot],r_lo,r_hi,r_hi<0?~0ULL:0ULL); atomicAddU64(&s_pool[" + base + "+3u*" + ts + "+prev_slot], Word(r_cnt)); }\n";
+                    }
+                } else {
+                    const string cexpr = (cag.smem_mode == 3u) ? "r_cstar" : "r_cnt";
+                    body += "            if (" + cexpr + " != 0u) { atomicAddF64(reinterpret_cast<double*>(&s_pool[" + base + "+prev_slot]), r_d);";
+                    if (cag.smem_mode != 3u) body += " atomicAddU64(&s_pool[" + base + "+" + ts + "+prev_slot], Word(r_cnt));";
+                    body += " }\n";
+                }
+            }
+            body += "        } else {\n";
+            if (cstar_mask != 0u) {
+                body += "            if (r_cstar != 0u) {\n";
+                for (uint32_t a = 0u; a < ir.num_aggs; ++a)
+                    if ((cstar_mask & (1u << a)) != 0u)
+                        body += "                atomicAddU64(&d_soa->ptrs[" + to_string(a) + "].u64_a[prev_slot], Word(r_cstar));\n";
+                body += "            }\n";
+            }
+            if (coal_a >= 0) {
+                const auto &cag = ir.aggs[coal_a];
+                const string ptr = "d_soa->ptrs[" + to_string(coal_a) + "]";
+                if (cag.agg_op == TENZZA_AGG_OP_COUNT) {
+                    body += "            if (r_cnt != 0u) atomicAddU64(&" + ptr + ".u64_a[prev_slot], Word(r_cnt));\n";
+                } else if (cag.agg_op == TENZZA_AGG_OP_SUM_I128 || (cag.agg_op == TENZZA_AGG_OP_AVG && cag.is_int_avg != 0u)) {
+                    if (IsNarrowIntDType(cag.input_dtype)) {
+                        const bool u = expr::IsUnsignedIntDType(cag.input_dtype) || cag.input_dtype == TENZZA_DTYPE_BOOL;
+                        const string cexpr = (cag.smem_mode == 2u) ? "r_cstar" : "r_cnt";
+                        body += "            if (" + cexpr + " != 0u) { Word lo = Word(r_s); Int hi = " + string(u ? "0LL" : "(Int(lo)<0?-1LL:0LL)") +
+                                "; atomicAddI192(&" + ptr + ".u64_a[prev_slot],&" + ptr + ".u64_b[prev_slot],&" + ptr + ".u64_c[prev_slot],lo,hi,hi<0?~0ULL:0ULL); atomicAddU64(&" + ptr + ".u64_d[prev_slot], Word(" + cexpr + ")); }\n";
+                    } else {
+                        body += "            if (r_cnt != 0u) { atomicAddI192(&" + ptr + ".u64_a[prev_slot],&" + ptr + ".u64_b[prev_slot],&" + ptr + ".u64_c[prev_slot],r_lo,r_hi,r_hi<0?~0ULL:0ULL); atomicAddU64(&" + ptr + ".u64_d[prev_slot], Word(r_cnt)); }\n";
+                    }
+                } else {
+                    const string cexpr = (cag.smem_mode == 3u) ? "r_cstar" : "r_cnt";
+                    body += "            if (" + cexpr + " != 0u) { atomicAddF64(&" + ptr + ".f64_a[prev_slot], r_d); atomicAddU64(&" + ptr + ".u64_b[prev_slot], Word(" + cexpr + ")); }\n";
+                }
+            }
+            body += "        }\n";
+            if (cstar_mask != 0u) body += "        r_cstar = 0u;\n";
+            if (coal_a >= 0) {
+                const auto &cag = ir.aggs[coal_a];
+                if (cag.agg_op == TENZZA_AGG_OP_COUNT) body += "        r_cnt = 0u;\n";
+                else if (cag.agg_op == TENZZA_AGG_OP_SUM_I128 || (cag.agg_op == TENZZA_AGG_OP_AVG && cag.is_int_avg != 0u)) {
+                    if (IsNarrowIntDType(cag.input_dtype)) { body += "        r_s = 0;"; if (cag.smem_mode != 2u) body += " r_cnt = 0u;"; body += "\n"; }
+                    else body += "        r_lo = 0ULL; r_hi = 0LL; r_cnt = 0u;\n";
+                } else {
+                    body += "        r_d = 0.0;"; if (cag.smem_mode != 3u) body += " r_cnt = 0u;"; body += "\n";
+                }
+            }
+        }
+        body += "    };\n";
     }
     if (!use_smem) {
         body += "    bool has_prev = false; uint32_t prev_slot = 0xFFFFFFFFu;\n";
@@ -911,22 +1009,32 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
                 if (ag.has_agg_filter) dst += ind_b + "}\n";
             }
         } else if (use_smem) {
-            dst += ind_b + "uint32_t slot = 0xFFFFFFFFu; bool in_smem = true;\n";
             if (!is_128) {
-                dst += ind_b + "const uint32_t ls = lookupSmem64(s_keys,s_rep," + to_string(scap) + "u,key64,key_null,uint32_t(r));\n" +
-                       ind_b + "if (ls != 0xFFFFFFFFu) slot = ls;\n" +
-                       ind_b + "else { in_smem = false; slot = probeGlobal64(d_ht_k0,d_ht_rep,ht_cap,key64,key_null,uint32_t(r),&d_flags[0]); if (slot == 0xFFFFFFFFu) { local_aborted = true; " + abort_stmt + " } }\n";
+                dst += ind_b + "if (!(has_prev && prev_null == key_null && (key_null || prev_k0 == key64))) {\n" +
+                       ind_b + "    if (has_prev) flush_b2();\n" +
+                       ind_b + "    const uint32_t ls = lookupSmem64(s_keys,s_rep," + to_string(scap) + "u,key64,key_null,uint32_t(r));\n" +
+                       ind_b + "    if (ls != 0xFFFFFFFFu) { prev_in_smem = true; prev_slot = ls; }\n" +
+                       ind_b + "    else { prev_in_smem = false; prev_slot = probeGlobal64(d_ht_k0,d_ht_rep,ht_cap,key64,key_null,uint32_t(r),&d_flags[0]);\n" +
+                       ind_b + "        if (prev_slot == 0xFFFFFFFFu) { has_prev = false; local_aborted = true; " + abort_stmt + " } }\n" +
+                       ind_b + "    has_prev = true; prev_null = key_null; prev_k0 = key64;\n" + ind_b + "}\n";
             } else {
-                dst += ind_b + "const uint32_t ls = lookupSmem128(s_ent,s_k0,s_k1," + to_string(scap) + "u,k0_enc,k1_enc,nmask,uint32_t(r));\n" +
-                       ind_b + "if (ls != 0xFFFFFFFFu) slot = ls;\n" +
-                       ind_b + "else { in_smem = false; slot = probeGlobal128(d_ht_k0,d_ht_k1,d_ht_k2,ht_cap,k0_enc,k1_enc,nmask,uint32_t(r),&d_flags[0]); if (slot == 0xFFFFFFFFu) { local_aborted = true; " + abort_stmt + " } }\n";
+                dst += ind_b + "if (!(has_prev && prev_nm == nmask && prev_k0 == k0_enc && prev_k1 == k1_enc)) {\n" +
+                       ind_b + "    if (has_prev) flush_b2();\n" +
+                       ind_b + "    const uint32_t ls = lookupSmem128(s_ent,s_k0,s_k1," + to_string(scap) + "u,k0_enc,k1_enc,nmask,uint32_t(r));\n" +
+                       ind_b + "    if (ls != 0xFFFFFFFFu) { prev_in_smem = true; prev_slot = ls; }\n" +
+                       ind_b + "    else { prev_in_smem = false; prev_slot = probeGlobal128(d_ht_k0,d_ht_k1,d_ht_k2,ht_cap,k0_enc,k1_enc,nmask,uint32_t(r),&d_flags[0]);\n" +
+                       ind_b + "        if (prev_slot == 0xFFFFFFFFu) { has_prev = false; local_aborted = true; " + abort_stmt + " } }\n" +
+                       ind_b + "    has_prev = true; prev_nm = nmask; prev_k0 = k0_enc; prev_k1 = k1_enc;\n" + ind_b + "}\n";
             }
+            if (cstar_mask != 0u) dst += ind_b + "++r_cstar;\n";
             for (uint32_t a = 0u; a < ir.num_aggs; ++a) {
-                const auto &ag = ir.aggs[a]; const string id = to_string(a), ind = ag.has_agg_filter ? (ind_b + "    ") : ind_b;
+                const auto &ag = ir.aggs[a];
+                if (ag.agg_op == TENZZA_AGG_OP_COUNT_STAR && ((cstar_mask & (1u << a)) != 0u)) continue;
+                const string id = to_string(a), ind = ag.has_agg_filter ? (ind_b + "    ") : ind_b;
                 if (ag.has_agg_filter) dst += ind_b + "if (bitValid(af" + id + "_bits, r)) {\n";
                 if (ag.agg_op == TENZZA_AGG_OP_COUNT_STAR) {
-                    dst += ind + "if (in_smem) {\n"; EmitAccumSmemOne(ag, total_slots, "slot", "1ULL", ind + "    ", dst);
-                    dst += ind + "} else {\n"; EmitAccumGlobalOne(ag, a, "slot", "1ULL", ind + "    ", dst); dst += ind + "}\n";
+                    dst += ind + "if (prev_in_smem) {\n"; EmitAccumSmemOne(ag, total_slots, "prev_slot", "1ULL", ind + "    ", dst);
+                    dst += ind + "} else {\n"; EmitAccumGlobalOne(ag, a, "prev_slot", "1ULL", ind + "    ", dst); dst += ind + "}\n";
                 } else {
                     string ve, ok;
                     if (ag.is_expr) {
@@ -936,8 +1044,35 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
                     } else { ve = "c" + to_string(ag.unified_col_idx) + "_v"; ok = "c" + to_string(ag.unified_col_idx) + "_ok"; }
                     const string ind2 = ag.input_nullable ? (ind + "    ") : ind;
                     if (ag.input_nullable) dst += ind + "if (" + ok + ") {\n";
-                    dst += ind2 + "if (in_smem) {\n"; EmitAccumSmemOne(ag, total_slots, "slot", ve, ind2 + "    ", dst);
-                    dst += ind2 + "} else {\n"; EmitAccumGlobalOne(ag, a, "slot", ve, ind2 + "    ", dst); dst += ind2 + "}\n";
+                    if (int(a) == coal_a) {
+                        if (ag.agg_op == TENZZA_AGG_OP_COUNT) dst += ind2 + "++r_cnt;\n";
+                        else if (ag.agg_op == TENZZA_AGG_OP_SUM_I128 || (ag.agg_op == TENZZA_AGG_OP_AVG && ag.is_int_avg != 0u)) {
+                            const bool u = expr::IsUnsignedIntDType(ag.input_dtype) || ag.input_dtype == TENZZA_DTYPE_BOOL;
+                            if (IsNarrowIntDType(ag.input_dtype)) {
+                                dst += ind2 + "r_s += static_cast<" + string(u ? "Word" : "Int") + ">(" + ve + ");";
+                                if (ag.smem_mode != 2u) dst += " ++r_cnt;";
+                                dst += "\n";
+                            } else {
+                                const string base = to_string(uint32_t(ag.smem_word_off) * total_slots) + "u";
+                                const string ts = to_string(total_slots) + "u", ptr = "d_soa->ptrs[" + id + "]";
+                                dst += ind2 + "{ Word vlo = " + (u ? ("Word(" + ve + ")") : ("Word(Int(" + ve + "))")) + "; Int vhi = " + string(u ? "0LL" : "(Int(vlo)<0?-1LL:0LL)") + ";\n" +
+                                       ind2 + "  Word nlo = r_lo + vlo, c0 = nlo < r_lo; Int nhi = Int(Word(r_hi) + Word(vhi) + c0);\n" +
+                                       ind2 + "  if (((r_hi<0)==(vhi<0)) && ((nhi<0)!=(r_hi<0))) {\n" +
+                                       ind2 + "    if (prev_in_smem) { atomicAddI192(&s_pool[" + base + "+prev_slot],&s_pool[" + base + "+" + ts + "+prev_slot],&s_pool[" + base + "+2u*" + ts + "+prev_slot],r_lo,r_hi,r_hi<0?~0ULL:0ULL); atomicAddU64(&s_pool[" + base + "+3u*" + ts + "+prev_slot], Word(r_cnt)); }\n" +
+                                       ind2 + "    else { atomicAddI192(&" + ptr + ".u64_a[prev_slot],&" + ptr + ".u64_b[prev_slot],&" + ptr + ".u64_c[prev_slot],r_lo,r_hi,r_hi<0?~0ULL:0ULL); atomicAddU64(&" + ptr + ".u64_d[prev_slot], Word(r_cnt)); }\n" +
+                                       ind2 + "    r_lo = vlo; r_hi = vhi; r_cnt = 1u; }\n" +
+                                       ind2 + "  else { r_lo = nlo; r_hi = nhi; ++r_cnt; } }\n";
+                            }
+                        } else {
+                            const string cexpr = (ag.smem_mode == 3u) ? "(r_cstar == 1u)" : "(r_cnt == 0u)";
+                            dst += ind2 + "{ double dv = double(" + ve + "); r_d = " + cexpr + " ? dv : (r_d + dv);";
+                            if (ag.smem_mode != 3u) dst += " ++r_cnt;";
+                            dst += " }\n";
+                        }
+                    } else {
+                        dst += ind2 + "if (prev_in_smem) {\n"; EmitAccumSmemOne(ag, total_slots, "prev_slot", ve, ind2 + "    ", dst);
+                        dst += ind2 + "} else {\n"; EmitAccumGlobalOne(ag, a, "prev_slot", ve, ind2 + "    ", dst); dst += ind2 + "}\n";
+                    }
                     if (ag.input_nullable) dst += ind + "}\n";
                 }
                 if (ag.has_agg_filter) dst += ind_b + "}\n";
@@ -1062,6 +1197,7 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
     body += "    if (local_ovf) atomicOr(&d_flags[1], 1u);\n    if (local_fb) atomicOr(&d_flags[2], 1u);\n";
     if (!use_smem) { body += "    if (!local_aborted && has_prev) flush_run();\n}\n"; ksrc = std::move(body); return true; }
     if (is_b1) body += "    if (!local_aborted && has_prev) flush_b1();\n";
+    else body += "    if (!local_aborted && has_prev) flush_b2();\n";
 
     body += "    __syncthreads();\n"
             "    if ((*reinterpret_cast<const volatile uint32_t*>(&d_flags[0]) | *reinterpret_cast<const volatile uint32_t*>(&d_flags[1]) | *reinterpret_cast<const volatile uint32_t*>(&d_flags[2])) != 0u) return;\n"
@@ -1526,6 +1662,7 @@ bool PlanFusedGroupedLayout(FusedAggStructuralIR &ir, uint64_t est_ndv,
         const uint64_t pb = uint64_t(total) * uint64_t(wps) * 8ULL;
         return (mb + pb > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : uint32_t(mb + pb);
     };
+    ir.smem_bounded_probe = 0u;
     if (est_ndv > 0ULL && est_ndv <= 32ULL && ir.num_aggs <= 6u) {
         if (warp_size != 64u && est_ndv <= 16ULL && ht_b(8u, 32u) <= avail) {
             ir.mode = FusedAggMode::GroupedB1SmemRep;
@@ -1538,10 +1675,17 @@ bool PlanFusedGroupedLayout(FusedAggStructuralIR &ir, uint64_t est_ndv,
             if (ht_b(4u, cap) <= avail) { ir.mode = FusedAggMode::GroupedB1SmemRep; ir.smem_reps = 4u; ir.smem_cap = uint16_t(cap); return true; }
         }
     }
-    if (est_ndv == 0ULL || est_ndv <= 1024ULL) {
+    if (est_ndv == 0ULL || est_ndv <= 65536ULL) {
         const uint32_t want = (est_ndv == 0ULL) ? 512u : uint32_t(std::min<uint64_t>(1024ULL, NextPow2U64(std::max<uint64_t>(64ULL, est_ndv * 2ULL))));
-        for (uint32_t cap = want; cap >= 64u; cap >>= 1u)
-            if (ht_b(1u, cap) <= avail) { ir.mode = FusedAggMode::GroupedB2SmemBlock; ir.smem_reps = 1u; ir.smem_cap = uint16_t(cap); return true; }
+        for (uint32_t cap = want; cap >= 64u; cap >>= 1u) {
+            if (ht_b(1u, cap) <= avail) {
+                ir.mode = FusedAggMode::GroupedB2SmemBlock;
+                ir.smem_reps = 1u;
+                ir.smem_cap = uint16_t(cap);
+                ir.smem_bounded_probe = (est_ndv == 0ULL || est_ndv > uint64_t(cap >> 1u)) ? 1u : 0u;
+                return true;
+            }
+        }
     }
     ir.mode = FusedAggMode::GroupedB3Coalesced; ir.smem_reps = 0u; ir.smem_cap = 0u;
     return true;
@@ -1563,6 +1707,7 @@ void FinalizeFusedAggIRSignature(FusedAggStructuralIR &ir) {
     h.Byte(ir.has_sip_bloom); h.U16(ir.sip_unified_col_idx); h.Byte(ir.use_lane_refill);
     h.Byte(ir.num_keys); h.Byte(ir.key_is_128); h.Byte(ir.key_has_nulls); h.Byte(ir.num_aggs);
     h.U16(ir.num_cols); h.U16(ir.num_comp_cols); h.Byte(ir.num_dfor_slots); h.Byte(ir.smem_reps);
+    h.Byte(ir.smem_bounded_probe);
     h.Byte(uint8_t(ir.first_unfiltered_cstar)); h.U16(ir.smem_cap); h.U16(ir.smem_wps);
     h.Byte(ir.key_pack.single_direct); h.Byte(ir.key_pack.total_bits);
     for (uint32_t k = 0u; k < ir.num_keys; ++k) {

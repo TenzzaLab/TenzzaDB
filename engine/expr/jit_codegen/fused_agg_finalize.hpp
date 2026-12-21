@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Internal shared descriptors & AOT GPU kernel launchers for Whole-Stage E5 JIT finalization,
-// 16K-row strided N-key NDV sampling, and dictionary-coded key string materialization.
+// 8K-row multi-CTA strided N-key NDV sampling, and dictionary-coded key string materialization.
 #pragma once
 
 #include "fused_agg_jit.hpp"
@@ -12,8 +12,8 @@ namespace tenzza::jit::detail {
 
 inline constexpr uint32_t kFusedEmptyRow = 0xFFFFFFFFu;
 inline constexpr uint64_t kFusedEmptyKey64 = 0xFFFFFFFFFFFFFFFFULL;
-inline constexpr uint32_t kFusedSampleHtSlots = 32768u;
-inline constexpr uint64_t kFusedSampleTargetRows = 16384ULL;
+inline constexpr uint32_t kFusedSampleHtSlots = 16384u;
+inline constexpr uint64_t kFusedSampleTargetRows = 8192ULL;
 
 struct FusedFinalAggDesc {
     uint8_t agg_op;
@@ -144,7 +144,7 @@ void LaunchFusedDictKeyCopy(hipStream_t stream, uint32_t grid,
                             uint32_t dict_cardinality, uint8_t code_zero_is_empty,
                             uint8_t *d_out_data);
 
-// Evaluates host NDV decision from 16K-sample output counters [valid, dist, f1, f2, ovf, fb].
+// Evaluates host NDV decision from 8K-sample output counters [valid, dist, f1, f2, ovf, fb].
 FusedSampleNdvOutcome EvaluateSampleNdvCounters(const uint32_t h_res[6]);
 
 } // namespace tenzza::jit::detail

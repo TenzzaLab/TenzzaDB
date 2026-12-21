@@ -416,6 +416,15 @@ __device__ __forceinline__ Word hashKey128(Word k0, Word k1, uint32_t nm) {
 
 void EmitSmemHtHelpers(const FusedAggStructuralIR &ir, string &src) {
     if (ir.smem_cap == 0u) return;
+    // Strictly cap probe length at 8 when acting as a hot-key cache (est_ndv > smem_cap/2)
+    // so cold tail keys miss SMEM in <= 8 probes and spill cleanly to global HT.
+    const uint32_t max_probe =
+        (ir.smem_bounded_probe != 0u)
+            ? std::min<uint32_t>(ir.smem_cap, 8u)
+            : ((ir.mode == FusedAggMode::GroupedB2SmemBlock && ir.smem_cap >= 128u)
+                   ? 16u
+                   : std::min<uint32_t>(ir.smem_cap, 8u));
+    const string mp = to_string(max_probe) + "u";
     if (ir.key_is_128 == 0u) {
         src += R"rtc(
 __device__ __forceinline__ uint32_t lookupSmem64(Word* rk, uint32_t* rr, uint32_t scap, Word key, bool is_null, uint32_t row) {
@@ -423,7 +432,7 @@ __device__ __forceinline__ uint32_t lookupSmem64(Word* rk, uint32_t* rr, uint32_
     if (key == ~0ULL) { const uint32_t ls = scap; if (*reinterpret_cast<const volatile uint32_t*>(&rr[ls]) == 0xFFFFFFFFu) atomicCAS(&rr[ls], 0xFFFFFFFFu, row); return ls; }
     const uint32_t mask = scap - 1u; uint32_t s = uint32_t(splitMix64(key)) & mask;
     #pragma unroll 1
-    for (uint32_t st = 0u; st < 8u; ++st) {
+    for (uint32_t st = 0u; st < )rtc" + mp + R"rtc(; ++st) {
         const Word cur = *reinterpret_cast<const volatile Word*>(&rk[s]);
         if (cur == key) return s;
         if (cur == ~0ULL) {
@@ -442,7 +451,7 @@ __device__ __forceinline__ uint32_t lookupSmem128(Word* re, Word* rk0, Word* rk1
     const Word h = hashKey128(k0, k1, nm), tag_nm = (((h >> 42u) & 0x3FFFFFULL) << 8u) | Word(nm & 0xFFu), des_pend = (tag_nm << 33u) | Word(row);
     const uint32_t mask = scap - 1u; uint32_t s = uint32_t(h) & mask;
     #pragma unroll 1
-    for (uint32_t st = 0u; st < 8u; ++st) {
+    for (uint32_t st = 0u; st < )rtc" + mp + R"rtc(; ++st) {
         Word cur = *reinterpret_cast<const volatile Word*>(&re[s]); bool claimed = false;
         if (cur == ~0ULL) {
             const Word prev = atomicCasU64(&re[s], ~0ULL, des_pend);

@@ -702,8 +702,9 @@ detail::FusedSampleNdvOutcome SamplePlainKeysNdv(const FusedAggStructuralIR &ir,
         }
     }
 
-    const size_t ht_bytes = AlignUp(static_cast<size_t>(detail::kFusedSampleHtSlots) * sizeof(uint32_t));
-    const size_t stage_bytes = AlignUp(sizeof(detail::FusedSamplePlan)) + ht_bytes + kAlign;
+    constexpr size_t kScratchU32 = static_cast<size_t>(detail::kFusedSampleHtSlots) + 64u;
+    const size_t scratch_bytes = AlignUp(kScratchU32 * sizeof(uint32_t));
+    const size_t stage_bytes = AlignUp(sizeof(detail::FusedSamplePlan)) + scratch_bytes + kAlign;
     const size_t host_bytes = std::max<size_t>(4096u, AlignUp(sizeof(detail::FusedSamplePlan)) + kAlign);
     auto lease = tenzza::runtime::arena_pool::ArenaPool().Acquire(
         tenzza::runtime::arena_pool::ExecLane::FAST, stage_bytes, device_id);
@@ -714,16 +715,16 @@ detail::FusedSampleNdvOutcome SamplePlainKeysNdv(const FusedAggStructuralIR &ir,
 
     BumpAlloc ba(lease.d_base(), lease.d_cap());
     auto *d_plan = ba.Alloc<detail::FusedSamplePlan>(1u);
-    auto *d_ht = ba.Alloc<uint32_t>(detail::kFusedSampleHtSlots);
-    auto *d_out = ba.Alloc<uint32_t>(6u);
-    if (!d_plan || !d_ht || !d_out) return out;
+    auto *d_scratch = ba.Alloc<uint32_t>(kScratchU32);
+    if (!d_plan || !d_scratch) return out;
+    uint32_t *d_ht = d_scratch;
+    uint32_t *d_out = d_scratch + detail::kFusedSampleHtSlots;
 
     uint8_t *h_stage = lease.h_meta();
     const size_t off_out = AlignUp(sizeof(detail::FusedSamplePlan));
     std::memcpy(h_stage, &h_plan, sizeof(detail::FusedSamplePlan));
     if (HipFail(hipMemcpyAsync(d_plan, h_stage, sizeof(detail::FusedSamplePlan), hipMemcpyHostToDevice, stream)) ||
-        HipFail(hipMemsetAsync(d_ht, 0, detail::kFusedSampleHtSlots * sizeof(uint32_t), stream)) ||
-        HipFail(hipMemsetAsync(d_out, 0, 6u * sizeof(uint32_t), stream))) {
+        HipFail(hipMemsetAsync(d_scratch, 0, (detail::kFusedSampleHtSlots + 6u) * sizeof(uint32_t), stream))) {
         return out;
     }
     detail::LaunchFusedSampleKeysNdv(stream, d_plan, d_global_filter, rows, d_ht, d_out);

@@ -248,19 +248,23 @@ template<class Dest,class Src> __device__ Cell<Dest> temporal(int op,Src input,I
 
 constexpr char kernel[] = R"rtc((Inputs inputs, const uint64_t *d_const_slots, uint64_t rows,
     void* output, uint64_t* validity, int* error, const uint32_t* d_abort_flag, const unsigned char* preds) {
-    __shared__ Byte s_valid[256];
-    __shared__ int s_abort;
+    __shared__ uint32_t s_wmask[2][8];
+    __shared__ int s_abort[2];
     bool any_fail=false;
     bool any_null=false;
     const Word stride=Word(blockDim.x)*gridDim.x;
-    for(Word base=Word(blockIdx.x)*blockDim.x; base<rows; base+=stride) {
-        if(threadIdx.x==0) {
-            s_abort=(d_abort_flag && *static_cast<const volatile uint32_t*>(d_abort_flag)) ? 1:0;
+    uint32_t iter=0u;
+    for(Word base=Word(blockIdx.x)*blockDim.x; base<rows; base+=stride, ++iter) {
+        if((iter & 15u)==0u) {
+            const uint32_t ab_slot=(iter>>4u) & 1u;
+            if(threadIdx.x==0u) {
+                s_abort[ab_slot]=(d_abort_flag && *static_cast<const volatile uint32_t*>(d_abort_flag)) ? 1:0;
+            }
+            __syncthreads();
+            if(s_abort[ab_slot]) return;
         }
-        __syncthreads();
-        if(s_abort) return;
         const Word row=base+threadIdx.x;
-        Byte lane_valid=0;
+        int lane_valid=0;
         if(row<rows) {
 )rtc";
 
@@ -270,23 +274,38 @@ constexpr char finish[] = R"rtc(
         else any_null=true;
         }
         if(validity) {
-            s_valid[threadIdx.x]=lane_valid;
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__HIP_PLATFORM_AMD__)
+            if(warpSize==64) {
+                const Word w64=Word(__ballot(lane_valid));
+                if((threadIdx.x & 63u)==0u) {
+                    const Word word_idx=(base>>6)+Word(threadIdx.x>>6);
+                    if((word_idx<<6)<rows) validity[word_idx]=w64;
+                }
+            } else {
+                const uint32_t wbuf=iter & 1u;
+                const uint32_t m=uint32_t(__ballot(lane_valid));
+                if((threadIdx.x & 31u)==0u) s_wmask[wbuf][threadIdx.x>>5]=m;
+                __syncthreads();
+                if(threadIdx.x<4u) {
+                    const Word word_idx=(base>>6)+threadIdx.x;
+                    if((word_idx<<6)<rows) {
+                        validity[word_idx]=Word(s_wmask[wbuf][threadIdx.x*2u]) | (Word(s_wmask[wbuf][threadIdx.x*2u+1u])<<32);
+                    }
+                }
+            }
+#else
+            const uint32_t wbuf=iter & 1u;
+            const uint32_t m=__ballot_sync(0xFFFFFFFFu, lane_valid);
+            if((threadIdx.x & 31u)==0u) s_wmask[wbuf][threadIdx.x>>5]=m;
             __syncthreads();
             if(threadIdx.x<4u) {
                 const Word word_idx=(base>>6)+threadIdx.x;
-                const Word word_row=word_idx<<6;
-                if(word_row<rows) {
-                    const unsigned lim=unsigned((rows-word_row<64ULL) ? (rows-word_row):64ULL);
-                    const unsigned off=threadIdx.x<<6;
-                    Word bits=0ULL;
-                    for(unsigned b=0u;b<lim;++b) {
-                        if(s_valid[off+b]) bits|=(1ULL<<b);
-                    }
-                    validity[word_idx]=bits;
+                if((word_idx<<6)<rows) {
+                    validity[word_idx]=Word(s_wmask[wbuf][threadIdx.x*2u]) | (Word(s_wmask[wbuf][threadIdx.x*2u+1u])<<32);
                 }
             }
+#endif
         }
-        __syncthreads();
     }
     if(any_fail) atomicExch(error,1);
     if(any_null) atomicExch(&error[1],1);
