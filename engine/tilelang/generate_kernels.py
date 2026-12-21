@@ -1,27 +1,28 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""AOT generator: lowers TileLang fused operators to portable CUDA (.cu) & AMD HIP (.hip).
+"""Lower independent TileLang bundles to CUDA, HIP and launcher declarations.
 
 Usage:
-    $CODEGEN_PYTHON engine/tilelang/generate_kernels.py
-
-Generated outputs:
-    engine/tilelang/generated_kernels.cu
-    engine/tilelang/generated_kernels.hip
-    engine/tilelang/generated_kernels.hpp
+    $CODEGEN_PYTHON engine/tilelang/generate_kernels.py [--bundle fused|vector|all]
 """
 
 from __future__ import annotations
 
+import argparse
+import os
 import re
+from importlib import import_module
 import sys
 from pathlib import Path
 
 _THIS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(_THIS_DIR))
 
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+sys.dont_write_bytecode = True
 from tilelang.engine import lower
-import fused_ops
+
+BUNDLES = {"fused": "generated_kernels", "vector": "generated_vector_kernels"}
 
 
 def _strip_tl_preamble(source: str) -> str:
@@ -49,7 +50,10 @@ def _extract_signature(source: str) -> str:
     return f'extern "C" __global__ void {m.group(1)};'
 
 
-def generate_all() -> None:
+def generate_bundle(bundle: str) -> None:
+    kernels = import_module(f"{bundle}_ops").ALL_KERNELS
+    stem = BUNDLES[bundle]
+    guard = f"TENZZA_TL_{stem.upper()}_HPP"
     out_dir = _THIS_DIR
     cuda_blocks: list[str] = [
         "// SPDX-License-Identifier: Apache-2.0",
@@ -69,7 +73,7 @@ def generate_all() -> None:
     hip_decls: list[str] = []
     smem_consts: list[str] = []
 
-    for name, builder, smem_bytes in fused_ops.ALL_KERNELS:
+    for name, builder, smem_bytes in kernels:
         fn = builder()
         art_cuda = lower(fn, target={"kind": "cuda", "arch": "sm_80"}, enable_device_compile=False)
         art_hip = lower(fn, target={"kind": "hip", "mcpu": "gfx1100"}, enable_device_compile=False)
@@ -91,9 +95,9 @@ def generate_all() -> None:
 
     header_lines: list[str] = [
         "// SPDX-License-Identifier: Apache-2.0",
-        "// AUTO-GENERATED declarations for AOT-compiled TileLang fused kernels.",
-        "#ifndef TENZZA_TL_GENERATED_KERNELS_HPP",
-        "#define TENZZA_TL_GENERATED_KERNELS_HPP",
+        f"// AUTO-GENERATED declarations for AOT-compiled TileLang {bundle} kernels.",
+        f"#ifndef {guard}",
+        f"#define {guard}",
         "#pragma once",
         '#include "tl_runtime.hpp"',
         "#include <cstddef>",
@@ -107,15 +111,23 @@ def generate_all() -> None:
         *cuda_decls,
         "#endif",
         "",
-        "#endif // TENZZA_TL_GENERATED_KERNELS_HPP",
+        f"#endif // {guard}",
         "",
     ]
 
-    (out_dir / "generated_kernels.cu").write_text("\n".join(cuda_blocks), encoding="utf-8", newline="\n")
-    (out_dir / "generated_kernels.hip").write_text("\n".join(hip_blocks), encoding="utf-8", newline="\n")
-    (out_dir / "generated_kernels.hpp").write_text("\n".join(header_lines), encoding="utf-8", newline="\n")
-    print(f"[DONE] Generated {len(fused_ops.ALL_KERNELS)} kernels into {out_dir}")
+    outputs = {"cu": cuda_blocks, "hip": hip_blocks, "hpp": header_lines}
+    sources = {ext: "\n".join(lines) for ext, lines in outputs.items()}
+    for ext, source in sources.items():
+        if len(source.splitlines()) > 2500:
+            raise ValueError(f"{stem}.{ext} exceeds 2500 lines")
+    for ext, source in sources.items():
+        (out_dir / f"{stem}.{ext}").write_bytes(source.encode("utf-8"))
+    print(f"[DONE] Generated {len(kernels)} {bundle} kernels into {out_dir}")
 
 
 if __name__ == "__main__":
-    generate_all()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bundle", choices=[*BUNDLES, "all"], default="all")
+    selected = parser.parse_args().bundle
+    for bundle in BUNDLES if selected == "all" else [selected]:
+        generate_bundle(bundle)
