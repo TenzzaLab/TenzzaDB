@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Direct zero-copy Vortex VTXF storage adapter implementing CompressedStorageSource
 // plus strict CPU decode helpers for read_vortex(path) and CPU fallback execution.
+// Uses AsyncIoTransport (with optional O_DIRECT & coalesced batch reads),
+// LocalFileMetadataCache, and vortex.zoned / vortex.stats ZoneMap extraction.
 // Strict -std=c++11; zero external library dependencies; zero third_party/duckdb patches.
 #pragma once
 
@@ -10,10 +12,13 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace duckdb {
 namespace tenzza {
+
+struct VortexCachedMetadata;
 
 enum class VortexTypeKind : uint8_t {
     NULL_TYPE = 1,
@@ -147,6 +152,15 @@ struct VortexLayoutNode {
     VortexLayoutNode() : row_count(0) {}
 };
 
+struct VortexBlockLayout {
+    uint64_t row_start;
+    uint64_t row_count;
+    std::vector<VortexLayoutNode> col_layouts;
+    std::vector<StorageBlockStats> col_stats;
+
+    VortexBlockLayout() : row_start(0), row_count(0) {}
+};
+
 // Materialized CPU column block returned by VortexDirectAdapter::DecodeColumnBlock().
 struct VortexDecodedColumn {
     VortexTypeKind kind;
@@ -278,27 +292,33 @@ public:
     ~VortexDirectAdapter() override;
 
     // Opens `path`, validates VTXF v1 magic/EOF, parses Postscript, Footer, DType struct schema,
-    // and Layout tree. Fails closed with an `UNSUPPORTED_VORTEX_LAYOUT: ...` message on invalid
-    // magic, future footer version, truncated/corrupt FlatBuffers, or unsupported nested layouts.
+    // Layout tree, and vortex.zoned / vortex.stats ZoneMaps (with LocalFileMetadataCache reuse).
+    // Fails closed with an `UNSUPPORTED_VORTEX_LAYOUT: ...` message on invalid magic, future
+    // footer version, truncated/corrupt FlatBuffers, or unsupported nested layouts.
     bool Open(const std::string &path, std::string *error_out = nullptr);
+    bool Open(const std::string &path, std::shared_ptr<AsyncIoTransport> transport,
+              std::string *error_out = nullptr);
 
     void Close();
 
     bool IsOpen() const { return fd_ >= 0 && is_open_; }
+    bool WasMetadataCacheHit() const { return metadata_cache_hit_; }
+    bool IsDirectIoEnabled() const { return direct_fd_ >= 0; }
+    int GetFileDescriptor() const { return (direct_fd_ >= 0) ? direct_fd_ : fd_; }
     const std::string &Path() const { return path_; }
-    uint16_t FormatVersion() const { return format_version_; }
-    const std::vector<VortexColumnSchema> &Columns() const { return columns_; }
-    const std::vector<std::string> &ArraySpecs() const { return array_specs_; }
-    const std::vector<std::string> &LayoutSpecs() const { return layout_specs_; }
-    const std::vector<VortexSegmentSpec> &SegmentSpecs() const { return segment_specs_; }
+    uint16_t FormatVersion() const;
+    const std::vector<VortexColumnSchema> &Columns() const;
+    const std::vector<std::string> &ArraySpecs() const;
+    const std::vector<std::string> &LayoutSpecs() const;
+    const std::vector<VortexSegmentSpec> &SegmentSpecs() const;
 
     // CompressedStorageSource interface
     StorageBackendKind BackendKind() const override { return StorageBackendKind::VORTEX; }
-    IoTransportKind TransportKind() const override { return IoTransportKind::PREAD; }
-    uint64_t GetTableIdentityHash() const override { return table_identity_hash_; }
-    uint64_t GetTotalRowCount() const override { return total_row_count_; }
-    uint32_t GetColumnCount() const override { return static_cast<uint32_t>(columns_.size()); }
-    uint32_t GetBlockCount() const override { return static_cast<uint32_t>(blocks_.size()); }
+    IoTransportKind TransportKind() const override;
+    uint64_t GetTableIdentityHash() const override;
+    uint64_t GetTotalRowCount() const override;
+    uint32_t GetColumnCount() const override;
+    uint32_t GetBlockCount() const override;
 
     bool GetBlockStats(uint32_t block_idx, uint32_t col_idx,
                        StorageBlockStats &out) const override;
@@ -307,47 +327,43 @@ public:
                               std::vector<StorageChunkView> &out_chunks,
                               std::string *fail_reason = nullptr) const override;
 
+    bool PinCompressedSegmentsBatch(
+        const std::vector<std::pair<uint32_t, uint32_t> > &block_col_pairs,
+        std::vector<std::vector<StorageChunkView> > &out_per_pair,
+        std::string *fail_reason = nullptr) const override;
+
     // Decodes one block of column `col_idx` into flat CPU arrays for read_vortex() and CPU fallback.
     bool DecodeColumnBlock(uint32_t block_idx, uint32_t col_idx, VortexDecodedColumn &out,
                            std::string *error_out = nullptr) const;
+
+    // Coalesced batch decode of multiple columns for a single block (1 AsyncIoTransport::ReadBatch).
+    bool DecodeBlockColumnsBatch(uint32_t block_idx, const std::vector<uint32_t> &col_indices,
+                                 std::vector<VortexDecodedColumn> &out_cols,
+                                 std::string *error_out = nullptr) const;
 
     // Returns row start and row count of block `block_idx`.
     bool GetBlockRange(uint32_t block_idx, uint64_t &row_start, uint64_t &row_count) const;
 
 private:
-    struct BlockLayout {
-        uint64_t row_start;
-        uint64_t row_count;
-        std::vector<VortexLayoutNode> col_layouts;
-
-        BlockLayout() : row_start(0), row_count(0) {}
-    };
-
     bool ReadFileRange(uint64_t offset, size_t length, std::vector<uint8_t> &out,
                        std::string *error_out) const;
+    bool ReadFileSpansCoalesced(const std::vector<std::pair<uint64_t, uint64_t> > &spans,
+                                std::vector<std::vector<uint8_t> > &out_buffers,
+                                std::string *error_out) const;
     bool ReadSegmentBytes(uint32_t seg_idx, std::vector<uint8_t> &out,
                           std::string *error_out) const;
-    bool ParseDTypeStruct(const uint8_t *buf, size_t len, std::string *error_out);
-    bool ParseFooter(const uint8_t *buf, size_t len, std::string *error_out);
-    bool ParseLayoutNode(const void *fb_table_ptr, VortexLayoutNode &out, uint32_t depth,
-                         std::string *error_out) const;
-    bool NormalizeRootLayout(const VortexLayoutNode &root, std::string *error_out);
-    bool ValidateColumnLayout(const VortexLayoutNode &node, uint32_t depth,
-                              std::string *error_out) const;
+    bool ReadSegmentsCoalesced(const std::vector<uint32_t> &seg_indices,
+                               std::vector<std::vector<uint8_t> > &out_buffers,
+                               std::string *error_out) const;
 
     int fd_;
+    int direct_fd_;
     bool is_open_;
+    bool metadata_cache_hit_;
     std::string path_;
     uint64_t file_size_;
-    uint16_t format_version_;
-    uint64_t table_identity_hash_;
-    uint64_t total_row_count_;
-
-    std::vector<VortexColumnSchema> columns_;
-    std::vector<std::string> array_specs_;
-    std::vector<std::string> layout_specs_;
-    std::vector<VortexSegmentSpec> segment_specs_;
-    std::vector<BlockLayout> blocks_;
+    std::shared_ptr<AsyncIoTransport> transport_;
+    std::shared_ptr<const VortexCachedMetadata> meta_;
 };
 
 } // namespace tenzza

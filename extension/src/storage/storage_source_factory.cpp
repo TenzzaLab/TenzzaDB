@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Unified fail-closed StorageSourceFactory dispatching DuckDB LogicalGet operators and
-// local file paths to DuckDBSegmentAdapter, ParquetDirectAdapter, or VortexDirectAdapter.
+// local file paths to DuckDBSegmentAdapter, ParquetDirectAdapter, ParquetMultiFileAdapter,
+// VortexDirectAdapter, and local Iceberg Parquet sources.
 // Strict -std=c++11; zero patches to third_party/duckdb.
 
 #include "storage/storage_source_factory.hpp"
 
 #include "storage/duckdb_130_adapter.hpp"
 #include "storage/parquet_direct_adapter.hpp"
+#include "storage/parquet_multi_file_adapter.hpp"
+#include "storage/parquet_vortex_lakehouse.hpp"
 #include "storage/vortex_direct_adapter.hpp"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
@@ -111,7 +114,8 @@ bool ValidateAndNormalizeLocalPath(const std::string &path, std::string &local_p
 }
 
 // Lightweight proxy exposing std::shared_ptr<CompressedStorageSource> adapters
-// (DuckDBSegmentAdapter, ParquetDirectAdapter) through unique_ptr<CompressedStorageSource>.
+// (DuckDBSegmentAdapter, ParquetDirectAdapter, ParquetMultiFileAdapter) through
+// unique_ptr<CompressedStorageSource>, forwarding coalesced PinCompressedSegmentsBatch.
 class SharedStorageSourceProxy : public CompressedStorageSource {
 public:
     explicit SharedStorageSourceProxy(std::shared_ptr<CompressedStorageSource> inner)
@@ -141,6 +145,13 @@ public:
         return inner_->PinCompressedSegment(block_idx, col_idx, out_chunks, fail_reason);
     }
 
+    bool PinCompressedSegmentsBatch(
+        const std::vector<std::pair<uint32_t, uint32_t> > &block_col_pairs,
+        std::vector<std::vector<StorageChunkView> > &out_per_pair,
+        std::string *fail_reason = nullptr) const override {
+        return inner_->PinCompressedSegmentsBatch(block_col_pairs, out_per_pair, fail_reason);
+    }
+
     bool SupportsDirectGpuCompressed() const override {
         return inner_->SupportsDirectGpuCompressed();
     }
@@ -166,12 +177,6 @@ bool CheckParquetNamedParameters(const LogicalGet &get, std::string *fail_reason
         const Value &val = it->second;
         if (key == "encryption_config" && !val.IsNull()) {
             return FailBool(fail_reason, "encrypted parquet is ineligible");
-        }
-        if (key == "hive_partitioning" && ValueIsEnabledBool(val)) {
-            return FailBool(fail_reason, "hive_partitioning is ineligible");
-        }
-        if (key == "union_by_name" && ValueIsEnabledBool(val)) {
-            return FailBool(fail_reason, "union_by_name is ineligible");
         }
         if (key == "file_row_number" && ValueIsEnabledBool(val)) {
             return FailBool(fail_reason, "virtual column file_row_number is ineligible");
@@ -229,10 +234,6 @@ unique_ptr<CompressedStorageSource> CreateForParquetScan(const LogicalGet &get,
     if (!get.extra_info.file_filters.empty()) {
         return FailPtr(fail_reason, "parquet scan with pushed file_filters is ineligible");
     }
-    if (get.extra_info.total_files.IsValid() && get.extra_info.total_files.GetIndex() > 1u) {
-        return FailPtr(fail_reason,
-                       "multi-file parquet scan is ineligible for single-file direct adapter");
-    }
     if (!CheckParquetNamedParameters(get, fail_reason)) {
         return nullptr;
     }
@@ -249,10 +250,6 @@ unique_ptr<CompressedStorageSource> CreateForParquetScan(const LogicalGet &get,
     const vector<OpenFileInfo> all_files = mf_bind->file_list->GetAllFiles();
     if (all_files.empty()) {
         return FailPtr(fail_reason, "no parquet files provided");
-    }
-    if (all_files.size() > 1u) {
-        return FailPtr(fail_reason,
-                       "multi-file parquet scan is ineligible for single-file direct adapter");
     }
 
     std::vector<idx_t> projected_col_ids;
@@ -276,7 +273,11 @@ unique_ptr<CompressedStorageSource> CreateForParquetScan(const LogicalGet &get,
     }
 
     ParquetEligibilityRequest req;
-    req.file_paths.push_back(all_files[0].path);
+    std::vector<std::string> local_paths;
+    local_paths.reserve(all_files.size());
+    for (size_t i = 0u; i < all_files.size(); ++i) {
+        req.file_paths.push_back(all_files[i].path);
+    }
     req.hive_partitioning = mf_bind->file_options.hive_partitioning ||
                             !mf_bind->reader_bind.hive_partitioning_indexes.empty();
     req.union_by_name = mf_bind->file_options.union_by_name || !mf_bind->union_readers.empty();
@@ -333,32 +334,49 @@ unique_ptr<CompressedStorageSource> CreateForParquetScan(const LogicalGet &get,
         return nullptr;
     }
 
-    std::string local_path;
-    if (!ValidateAndNormalizeLocalPath(all_files[0].path, local_path, fail_reason)) {
-        return nullptr;
-    }
-
-    std::shared_ptr<AsyncIoTransport> io = CreateBestAsyncIoTransport(local_path);
-    std::shared_ptr<ParquetDirectAdapter> adapter =
-        ParquetDirectAdapter::Open(local_path, io, fail_reason);
-    if (!adapter) {
-        if (fail_reason && fail_reason->empty()) {
-            *fail_reason = "ParquetDirectAdapter::Open failed";
-        }
-        return nullptr;
-    }
-
-    for (size_t i = 0; i < projected_col_ids.size(); ++i) {
-        const idx_t cid = projected_col_ids[i];
-        if (cid >= static_cast<idx_t>(adapter->GetColumnCount())) {
-            return FailPtr(fail_reason, "projected parquet column index out of bounds");
-        }
-        if (!adapter->IsColumnEligible(static_cast<uint32_t>(cid), fail_reason)) {
+    for (size_t i = 0u; i < all_files.size(); ++i) {
+        std::string local_path;
+        if (!ValidateAndNormalizeLocalPath(all_files[i].path, local_path, fail_reason)) {
             return nullptr;
         }
+        local_paths.push_back(local_path);
     }
 
-    return unique_ptr<CompressedStorageSource>(new SharedStorageSourceProxy(adapter));
+    std::shared_ptr<AsyncIoTransport> io = CreateBestAsyncIoTransport(local_paths[0]);
+
+    // Fast path for single local Parquet file without hive partitioning or union_by_name.
+    if (local_paths.size() == 1u && !req.hive_partitioning && !req.union_by_name) {
+        std::shared_ptr<ParquetDirectAdapter> adapter =
+            ParquetDirectAdapter::Open(local_paths[0], io, fail_reason);
+        if (!adapter) {
+            if (fail_reason && fail_reason->empty()) {
+                *fail_reason = "ParquetDirectAdapter::Open failed";
+            }
+            return nullptr;
+        }
+        for (size_t i = 0; i < projected_col_ids.size(); ++i) {
+            const idx_t cid = projected_col_ids[i];
+            if (cid >= static_cast<idx_t>(adapter->GetColumnCount())) {
+                return FailPtr(fail_reason, "projected parquet column index out of bounds");
+            }
+            if (!adapter->IsColumnEligible(static_cast<uint32_t>(cid), fail_reason)) {
+                return nullptr;
+            }
+        }
+        return unique_ptr<CompressedStorageSource>(new SharedStorageSourceProxy(adapter));
+    }
+
+    // Multi-file, hive_partitioning, or union_by_name local Parquet path.
+    std::shared_ptr<ParquetMultiFileAdapter> multi =
+        ParquetMultiFileAdapter::OpenFromMultiFileBindData(*mf_bind, local_paths, projected_col_ids,
+                                                           io, fail_reason);
+    if (!multi) {
+        if (fail_reason && fail_reason->empty()) {
+            *fail_reason = "ParquetMultiFileAdapter::OpenFromMultiFileBindData failed";
+        }
+        return nullptr;
+    }
+    return unique_ptr<CompressedStorageSource>(new SharedStorageSourceProxy(multi));
 }
 
 unique_ptr<CompressedStorageSource> CreateForVortexScan(const LogicalGet &get,
@@ -410,6 +428,68 @@ unique_ptr<CompressedStorageSource> CreateForVortexScan(const LogicalGet &get,
     return unique_ptr<CompressedStorageSource>(adapter.release());
 }
 
+unique_ptr<CompressedStorageSource> CreateForIcebergScan(const LogicalGet &get,
+                                                         std::string *fail_reason) {
+    if (get.extra_info.sample_options != nullptr) {
+        return FailPtr(fail_reason, "sampled read_iceberg scan is ineligible for direct storage");
+    }
+    if (!get.bind_data) {
+        return FailPtr(fail_reason, "read_iceberg LogicalGet missing bind_data");
+    }
+
+    std::vector<idx_t> projected_col_ids;
+    const vector<ColumnIndex> &col_ids = get.GetColumnIds();
+    for (size_t i = 0; i < col_ids.size(); ++i) {
+        const ColumnIndex &cidx = col_ids[i];
+        if (cidx.IsEmptyColumn()) {
+            continue;
+        }
+        if (cidx.IsVirtualColumn() ||
+            get.virtual_columns.find(cidx.GetPrimaryIndex()) != get.virtual_columns.end()) {
+            return FailPtr(fail_reason, "virtual column projected in read_iceberg LogicalGet");
+        }
+        if (cidx.HasChildren()) {
+            return FailPtr(fail_reason, "nested subfield projected in read_iceberg LogicalGet");
+        }
+        projected_col_ids.push_back(cidx.GetPrimaryIndex());
+    }
+
+    IcebergResolvedLocalPlan plan;
+    if (!TryResolveIcebergLocalParquetFiles(get.bind_data.get(), plan, fail_reason)) {
+        return nullptr;
+    }
+    if (plan.has_deletes) {
+        return FailPtr(
+            fail_reason,
+            "iceberg snapshot has active position/equality delete files requiring delete-merge scan");
+    }
+
+    std::vector<std::string> local_paths;
+    local_paths.reserve(plan.data_file_paths.size());
+    for (size_t i = 0u; i < plan.data_file_paths.size(); ++i) {
+        std::string norm;
+        if (!ValidateAndNormalizeLocalPath(plan.data_file_paths[i], norm, fail_reason)) {
+            return nullptr;
+        }
+        local_paths.push_back(norm);
+    }
+
+    std::shared_ptr<AsyncIoTransport> io =
+        local_paths.empty() ? std::shared_ptr<AsyncIoTransport>()
+                            : CreateBestAsyncIoTransport(local_paths[0]);
+    std::vector<bool> is_hive(plan.column_names.size(), false);
+    std::shared_ptr<ParquetMultiFileAdapter> multi = ParquetMultiFileAdapter::OpenWithSchema(
+        local_paths, plan.column_names, plan.column_types, is_hive, false, true,
+        projected_col_ids, io, StorageBackendKind::ICEBERG, fail_reason);
+    if (!multi) {
+        if (fail_reason && fail_reason->empty()) {
+            *fail_reason = "ParquetMultiFileAdapter::OpenWithSchema failed for Iceberg";
+        }
+        return nullptr;
+    }
+    return unique_ptr<CompressedStorageSource>(new SharedStorageSourceProxy(multi));
+}
+
 } // namespace
 
 bool StorageSourceFactory::TryClassifyLogicalGet(const LogicalGet &get,
@@ -426,6 +506,10 @@ bool StorageSourceFactory::TryClassifyLogicalGet(const LogicalGet &get,
     }
     if (fn_name == "read_vortex") {
         kind_out = StorageBackendKind::VORTEX;
+        return true;
+    }
+    if (fn_name == "read_iceberg" || fn_name == "iceberg_scan") {
+        kind_out = StorageBackendKind::ICEBERG;
         return true;
     }
     return FailBool(fail_reason,
@@ -452,7 +536,8 @@ bool StorageSourceFactory::TryClassifyFilePath(const std::string &path,
     const size_t slash = local_path.find_last_of("/\\");
     const size_t dot = local_path.find_last_of('.');
     if (dot == std::string::npos || (slash != std::string::npos && dot < slash)) {
-        return FailBool(fail_reason, "unknown storage file extension (missing suffix): " + path);
+        return FailBool(fail_reason,
+                        "unknown storage file extension (missing suffix): " + path);
     }
 
     const std::string ext = ToLowerAscii(local_path.substr(dot));
@@ -480,6 +565,8 @@ unique_ptr<CompressedStorageSource> StorageSourceFactory::CreateForLogicalGet(
         return CreateForParquetScan(get, fail_reason);
     case StorageBackendKind::VORTEX:
         return CreateForVortexScan(get, fail_reason);
+    case StorageBackendKind::ICEBERG:
+        return CreateForIcebergScan(get, fail_reason);
     default:
         return FailPtr(fail_reason, "unhandled StorageBackendKind");
     }
