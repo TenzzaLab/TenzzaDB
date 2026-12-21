@@ -5,6 +5,7 @@
 //   - tenzza_string_regexp:        Bounded Thompson-NFA & RE2-exact PikeVM (REGEXP_MATCHES / FULL_MATCH / EXTRACT)
 //   - tenzza_string_case_when:     Generic multi-branch VARCHAR CASE WHEN (1..32+ branches, mixed encodings)
 
+#include "string/regex_nfa.hpp"
 #include "string/string_dict_ops.hpp"
 #include "string/string_extended_ops_common.hpp"
 #include "string/string_literal_replace.hpp"
@@ -1021,23 +1022,39 @@ int32_t tenzza_string_regexp(const TenzzaColumnView *src_col, uint8_t op_mode,
         return TENZZA_STRING_ERR_UNSUPPORTED_OP;
     }
 
-    // Parse DuckDB regex options left-to-right; strictly fail closed on unsupported flags.
+    auto fallback_nfa = [&]() -> int32_t {
+        TenzzaRegexNfaSpec spec{};
+        spec.op_mode = op_mode;
+        spec.extract_group_idx = group_idx;
+        spec.pattern_len = pattern_len;
+        spec.h_pattern = h_pattern;
+        spec.options_len = options_len;
+        spec.h_options_or_null = h_options_or_null;
+        return tenzza_string_regex_nfa_eval(src_col, &spec, dst_out, device_id);
+    };
+
+    // Parse legacy fast-path regex options left-to-right; delegate to unified NFA on extended options.
     bool ci = false;
     bool dotall = false;
+    bool legacy_ok = true;
     for (uint32_t i = 0u; i < options_len; ++i) {
         const char ch = h_options_or_null[i];
         if (ch == 'i') ci = true;
         else if (ch == 'c') ci = false;
         else if (ch == 's') dotall = true;
         else if (ch == 'p') dotall = false;
-        else return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+        else {
+            legacy_ok = false;
+            break;
+        }
     }
+    if (!legacy_ok) return fallback_nfa();
 
-    // Compile pattern on host before touching GPU; fail closed on any unsupported construct.
+    // Compile pattern on host before touching GPU; delegate to unified NFA when legacy rejects.
     RegexProgramDev h_prog{};
     RegexHostCompiler compiler(reinterpret_cast<const uint8_t *>(h_pattern), pattern_len, ci,
                                dotall, op_mode == 2u, group_idx, h_prog);
-    if (!compiler.Compile()) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+    if (!compiler.Compile()) return fallback_nfa();
     h_prog.full_match = (op_mode == 1u) ? 1u : 0u;
 
     const int32_t drc = ValidateDevice(device_id);
@@ -1063,85 +1080,95 @@ int32_t tenzza_string_regexp(const TenzzaColumnView *src_col, uint8_t op_mode,
     if (op_mode == 0u || op_mode == 1u) {
         const int32_t drc_b = TryRunDictRegexpBoolHost(src_dev, vnative_opt, vdict_opt, h_prog,
                                                        rows, dst_out, device_id);
+        if (drc_b == TENZZA_STRING_ERR_UNSUPPORTED_OP) return fallback_nfa();
         if (drc_b != kDictPushdownFallback) return drc_b;
-        ScopedDeviceBuf b_data(device_id);
-        ScopedDeviceBuf b_valid(device_id);
-        if (!b_data.Alloc(rows * sizeof(uint8_t)) ||
-            !b_valid.Alloc(valid_words * sizeof(uint64_t))) {
-            return TENZZA_STRING_ERR_DEVICE_ALLOC;
-        }
 
-        const bool use_global_dict = (vdict_opt != nullptr);
-        const size_t dict_entries =
-            use_global_dict ? (static_cast<size_t>(vdict_opt->num_unique) + 1u) : 0u;
+        const int32_t leg_rc = [&]() -> int32_t {
+            ScopedDeviceBuf b_data(device_id);
+            ScopedDeviceBuf b_valid(device_id);
+            if (!b_data.Alloc(rows * sizeof(uint8_t)) ||
+                !b_valid.Alloc(valid_words * sizeof(uint64_t))) {
+                return TENZZA_STRING_ERR_DEVICE_ALLOC;
+            }
 
-        size_t need = kScratchAlign * 2u;
-        if (!AddAligned(need, 1u, sizeof(RegexProgramDev)) ||
-            (use_global_dict && !AddAligned(need, dict_entries, 1u))) {
-            return TENZZA_STRING_ERR_DEVICE_ALLOC;
-        }
+            const bool use_global_dict = (vdict_opt != nullptr);
+            const size_t dict_entries =
+                use_global_dict ? (static_cast<size_t>(vdict_opt->num_unique) + 1u) : 0u;
 
-        DefaultStreamFence fence;
-        auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need), need, device_id);
-        if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
-        hipStream_t stream = sc.stream();
-        StreamSyncGuard guard(stream);
-        if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            size_t need = kScratchAlign * 2u;
+            if (!AddAligned(need, 1u, sizeof(RegexProgramDev)) ||
+                (use_global_dict && !AddAligned(need, dict_entries, 1u))) {
+                return TENZZA_STRING_ERR_DEVICE_ALLOC;
+            }
 
-        BumpAlloc ba(sc.d_base(), sc.d_cap());
-        uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
-        RegexProgramDev *d_prog = ba.Alloc<RegexProgramDev>(1u);
-        uint8_t *d_epred = use_global_dict ? ba.Alloc<uint8_t>(dict_entries) : nullptr;
-        if (!d_flags || !d_prog || (use_global_dict && !d_epred)) {
-            return TENZZA_STRING_ERR_DEVICE_ALLOC;
-        }
+            DefaultStreamFence fence;
+            auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need), need,
+                                                                       device_id);
+            if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) {
+                return TENZZA_STRING_ERR_DEVICE_ALLOC;
+            }
+            hipStream_t stream = sc.stream();
+            StreamSyncGuard guard(stream);
+            if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
 
-        guard.dirty = true;
-        if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
-            HipFail(hipMemcpyAsync(d_prog, &h_prog, sizeof(RegexProgramDev), hipMemcpyHostToDevice,
-                                   stream))) {
-            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
-        }
+            BumpAlloc ba(sc.d_base(), sc.d_cap());
+            uint32_t *d_flags = ba.Alloc<uint32_t>(2u);
+            RegexProgramDev *d_prog = ba.Alloc<RegexProgramDev>(1u);
+            uint8_t *d_epred = use_global_dict ? ba.Alloc<uint8_t>(dict_entries) : nullptr;
+            if (!d_flags || !d_prog || (use_global_dict && !d_epred)) {
+                return TENZZA_STRING_ERR_DEVICE_ALLOC;
+            }
 
-        if (use_global_dict) {
-            RegexBoolGlobalDictEntryKernel<<<GridBlocksFor(dict_entries), kBlockThreads, 0,
-                                             stream>>>(
-                vdict_opt->d_dict_bytes, vdict_opt->d_dict_off, vdict_opt->d_dict_len,
-                vdict_opt->num_unique, d_prog, d_epred);
-            RegexBoolGlobalDictBroadcastKernel<<<grid, kBlockThreads, 0, stream>>>(
-                vdict_opt->d_row_codes, rows, vdict_opt->num_unique, d_epred,
-                static_cast<uint8_t *>(b_data.ptr), static_cast<uint64_t *>(b_valid.ptr), d_flags);
-        } else if (src_dev.kind == kInVNativeFsst) {
-            RegexBoolRowKernel<true><<<grid, kBlockThreads, 0, stream>>>(
-                src_dev, d_prog, rows, static_cast<uint8_t *>(b_data.ptr),
-                static_cast<uint64_t *>(b_valid.ptr), d_flags);
-        } else {
-            RegexBoolRowKernel<false><<<grid, kBlockThreads, 0, stream>>>(
-                src_dev, d_prog, rows, static_cast<uint8_t *>(b_data.ptr),
-                static_cast<uint64_t *>(b_valid.ptr), d_flags);
-        }
-        if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            guard.dirty = true;
+            if (HipFail(hipMemsetAsync(d_flags, 0, sizeof(uint32_t) * 2u, stream)) ||
+                HipFail(hipMemcpyAsync(d_prog, &h_prog, sizeof(RegexProgramDev),
+                                       hipMemcpyHostToDevice, stream))) {
+                return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            }
 
-        auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
-        if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 2u, hipMemcpyDeviceToHost,
-                                   stream)) ||
-            HipFail(hipStreamSynchronize(stream))) {
-            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
-        }
-        guard.dirty = false;
-        if (h_flags[1] != 0u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+            if (use_global_dict) {
+                RegexBoolGlobalDictEntryKernel<<<GridBlocksFor(dict_entries), kBlockThreads, 0,
+                                                 stream>>>(
+                    vdict_opt->d_dict_bytes, vdict_opt->d_dict_off, vdict_opt->d_dict_len,
+                    vdict_opt->num_unique, d_prog, d_epred);
+                RegexBoolGlobalDictBroadcastKernel<<<grid, kBlockThreads, 0, stream>>>(
+                    vdict_opt->d_row_codes, rows, vdict_opt->num_unique, d_epred,
+                    static_cast<uint8_t *>(b_data.ptr), static_cast<uint64_t *>(b_valid.ptr),
+                    d_flags);
+            } else if (src_dev.kind == kInVNativeFsst) {
+                RegexBoolRowKernel<true><<<grid, kBlockThreads, 0, stream>>>(
+                    src_dev, d_prog, rows, static_cast<uint8_t *>(b_data.ptr),
+                    static_cast<uint64_t *>(b_valid.ptr), d_flags);
+            } else {
+                RegexBoolRowKernel<false><<<grid, kBlockThreads, 0, stream>>>(
+                    src_dev, d_prog, rows, static_cast<uint8_t *>(b_data.ptr),
+                    static_cast<uint64_t *>(b_valid.ptr), d_flags);
+            }
+            if (HipFail(hipGetLastError())) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
 
-        dst_out->d_data = b_data.Release();
-        if (h_flags[0] != 0u) {
-            dst_out->d_valid_bits = static_cast<uint64_t *>(b_valid.Release());
-            dst_out->has_nulls = 1u;
-        } else {
-            dst_out->d_valid_bits = nullptr;
-            dst_out->has_nulls = 0u;
-        }
-        dst_out->row_count = rows;
-        dst_out->byte_count = rows;
-        return TENZZA_STRING_OK;
+            auto *h_flags = reinterpret_cast<uint32_t *>(sc.h_meta());
+            if (HipFail(hipMemcpyAsync(h_flags, d_flags, sizeof(uint32_t) * 2u,
+                                       hipMemcpyDeviceToHost, stream)) ||
+                HipFail(hipStreamSynchronize(stream))) {
+                return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            }
+            guard.dirty = false;
+            if (h_flags[1] != 0u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+
+            dst_out->d_data = b_data.Release();
+            if (h_flags[0] != 0u) {
+                dst_out->d_valid_bits = static_cast<uint64_t *>(b_valid.Release());
+                dst_out->has_nulls = 1u;
+            } else {
+                dst_out->d_valid_bits = nullptr;
+                dst_out->has_nulls = 0u;
+            }
+            dst_out->row_count = rows;
+            dst_out->byte_count = rows;
+            return TENZZA_STRING_OK;
+        }();
+        if (leg_rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) return fallback_nfa();
+        return leg_rc;
     }
 
     // Mode 2: REGEXP_EXTRACT -> FLAT VARCHAR
@@ -1150,107 +1177,117 @@ int32_t tenzza_string_regexp(const TenzzaColumnView *src_col, uint8_t op_mode,
     if (empty_group_fast == 0u) {
         const int32_t drc_ex = TryRunDictRegexpExtractHost(src_dev, vnative_opt, vdict_opt, h_prog,
                                                            rows, dst_out, device_id);
+        if (drc_ex == TENZZA_STRING_ERR_UNSUPPORTED_OP) return fallback_nfa();
         if (drc_ex != kDictPushdownFallback) return drc_ex;
     }
 
-    ScopedDeviceBuf b_offsets(device_id);
-    ScopedDeviceBuf b_lengths(device_id);
-    ScopedDeviceBuf b_valid(device_id);
-    ScopedDeviceBuf b_data(device_id);
-    if (!b_offsets.Alloc((rows + 1ULL) * sizeof(uint32_t)) ||
-        !b_lengths.Alloc(rows * sizeof(uint32_t)) ||
-        !b_valid.Alloc(valid_words * sizeof(uint64_t))) {
-        return TENZZA_STRING_ERR_DEVICE_ALLOC;
-    }
+    const int32_t ext_rc = [&]() -> int32_t {
+        ScopedDeviceBuf b_offsets(device_id);
+        ScopedDeviceBuf b_lengths(device_id);
+        ScopedDeviceBuf b_valid(device_id);
+        ScopedDeviceBuf b_data(device_id);
+        if (!b_offsets.Alloc((rows + 1ULL) * sizeof(uint32_t)) ||
+            !b_lengths.Alloc(rows * sizeof(uint32_t)) ||
+            !b_valid.Alloc(valid_words * sizeof(uint64_t))) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
 
-    const size_t scan_count = static_cast<size_t>(rows);
-    size_t scan_temp = 0u;
-    if (HipFail(tenzza::runtime::prim::InclusiveSum(nullptr, scan_temp,
-                                            static_cast<const uint32_t *>(nullptr),
-                                            static_cast<uint32_t *>(nullptr), scan_count,
-                                            nullptr))) {
-        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
-    }
+        const size_t scan_count = static_cast<size_t>(rows);
+        size_t scan_temp = 0u;
+        if (HipFail(tenzza::runtime::prim::InclusiveSum(nullptr, scan_temp,
+                                                static_cast<const uint32_t *>(nullptr),
+                                                static_cast<uint32_t *>(nullptr), scan_count,
+                                                nullptr))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
 
-    size_t need = kScratchAlign;
-    if (!AddAligned(need, 1u, sizeof(RegexProgramDev)) ||
-        !AddAligned(need, static_cast<size_t>(rows), sizeof(uint32_t)) ||
-        !AddAligned(need, scan_temp, 1u)) {
-        return TENZZA_STRING_ERR_DEVICE_ALLOC;
-    }
+        size_t need = kScratchAlign;
+        if (!AddAligned(need, 1u, sizeof(RegexProgramDev)) ||
+            !AddAligned(need, static_cast<size_t>(rows), sizeof(uint32_t)) ||
+            !AddAligned(need, scan_temp, 1u)) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
 
-    DefaultStreamFence fence;
-    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need), need, device_id);
-    if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
-    hipStream_t stream = sc.stream();
-    StreamSyncGuard guard(stream);
-    if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        DefaultStreamFence fence;
+        auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need), need,
+                                                                   device_id);
+        if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
+        hipStream_t stream = sc.stream();
+        StreamSyncGuard guard(stream);
+        if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
 
-    BumpAlloc ba(sc.d_base(), sc.d_cap());
-    auto *d_meta = ba.Alloc<StringMeasureMeta>(1u);
-    RegexProgramDev *d_prog = ba.Alloc<RegexProgramDev>(1u);
-    uint32_t *d_rel_off = ba.Alloc<uint32_t>(static_cast<size_t>(rows));
-    auto *d_row_len = static_cast<uint32_t *>(b_lengths.ptr);
-    auto *d_offsets = static_cast<uint32_t *>(b_offsets.ptr);
-    const size_t temp_alloc = AlignUp(scan_temp == 0u ? kScratchAlign : scan_temp);
-    void *d_temp = ba.AllocBytes(temp_alloc);
-    if (!d_meta || !d_prog || !d_rel_off || !d_temp) {
-        return TENZZA_STRING_ERR_DEVICE_ALLOC;
-    }
+        BumpAlloc ba(sc.d_base(), sc.d_cap());
+        auto *d_meta = ba.Alloc<StringMeasureMeta>(1u);
+        RegexProgramDev *d_prog = ba.Alloc<RegexProgramDev>(1u);
+        uint32_t *d_rel_off = ba.Alloc<uint32_t>(static_cast<size_t>(rows));
+        auto *d_row_len = static_cast<uint32_t *>(b_lengths.ptr);
+        auto *d_offsets = static_cast<uint32_t *>(b_offsets.ptr);
+        const size_t temp_alloc = AlignUp(scan_temp == 0u ? kScratchAlign : scan_temp);
+        void *d_temp = ba.AllocBytes(temp_alloc);
+        if (!d_meta || !d_prog || !d_rel_off || !d_temp) {
+            return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        }
 
-    guard.dirty = true;
-    if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(*d_meta), stream)) ||
-        (empty_group_fast == 0u &&
-         HipFail(hipMemcpyAsync(d_prog, &h_prog, sizeof(RegexProgramDev), hipMemcpyHostToDevice,
-                                stream)))) {
-        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
-    }
-
-    if (src_dev.kind == kInVNativeFsst) {
-        RegexExtractMeasureKernel<true><<<grid, kBlockThreads, 0, stream>>>(
-            src_dev, d_prog, empty_group_fast, rows, d_rel_off, d_row_len,
-            d_offsets, static_cast<uint64_t *>(b_valid.ptr), d_meta->flags, &d_meta->total_bytes);
-    } else {
-        RegexExtractMeasureKernel<false><<<grid, kBlockThreads, 0, stream>>>(
-            src_dev, d_prog, empty_group_fast, rows, d_rel_off, d_row_len,
-            d_offsets, static_cast<uint64_t *>(b_valid.ptr), d_meta->flags, &d_meta->total_bytes);
-    }
-    auto *hm = reinterpret_cast<StringMeasureMeta *>(sc.h_meta());
-    if (!FinishStringMeasure(stream, d_temp, temp_alloc, d_row_len, d_offsets, scan_count,
-                             d_meta, hm)) {
-        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
-    }
-    guard.dirty = false;
-
-    if (hm->flags[1] != 0u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
-    const uint64_t total_bytes = static_cast<uint64_t>(hm->total_bytes);
-    if (total_bytes > kMaxExtOutBytes) return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
-    if (total_bytes > 0ULL && !b_data.Alloc(total_bytes)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
-
-    if (total_bytes > 0ULL) {
         guard.dirty = true;
-        SliceCopyFromInputKernel<<<grid, kBlockThreads, 0, stream>>>(
-            src_dev, d_rel_off, d_offsets, d_row_len, rows,
-            static_cast<uint8_t *>(b_data.ptr));
-        if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+        if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(*d_meta), stream)) ||
+            (empty_group_fast == 0u &&
+             HipFail(hipMemcpyAsync(d_prog, &h_prog, sizeof(RegexProgramDev),
+                                    hipMemcpyHostToDevice, stream)))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+
+        if (src_dev.kind == kInVNativeFsst) {
+            RegexExtractMeasureKernel<true><<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, d_prog, empty_group_fast, rows, d_rel_off, d_row_len,
+                d_offsets, static_cast<uint64_t *>(b_valid.ptr), d_meta->flags,
+                &d_meta->total_bytes);
+        } else {
+            RegexExtractMeasureKernel<false><<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, d_prog, empty_group_fast, rows, d_rel_off, d_row_len,
+                d_offsets, static_cast<uint64_t *>(b_valid.ptr), d_meta->flags,
+                &d_meta->total_bytes);
+        }
+        auto *hm = reinterpret_cast<StringMeasureMeta *>(sc.h_meta());
+        if (!FinishStringMeasure(stream, d_temp, temp_alloc, d_row_len, d_offsets, scan_count,
+                                 d_meta, hm)) {
             return TENZZA_STRING_ERR_KERNEL_LAUNCH;
         }
         guard.dirty = false;
-    }
 
-    dst_out->d_data = b_data.Release();
-    dst_out->d_offs = static_cast<uint32_t *>(b_offsets.Release());
-    dst_out->d_lens = static_cast<uint32_t *>(b_lengths.Release());
-    if (hm->flags[0] != 0u) {
-        dst_out->d_valid_bits = static_cast<uint64_t *>(b_valid.Release());
-        dst_out->has_nulls = 1u;
-    } else {
-        dst_out->d_valid_bits = nullptr;
-        dst_out->has_nulls = 0u;
-    }
-    dst_out->row_count = rows;
-    dst_out->byte_count = total_bytes;
-    return TENZZA_STRING_OK;
+        if (hm->flags[1] != 0u) return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+        const uint64_t total_bytes = static_cast<uint64_t>(hm->total_bytes);
+        if (total_bytes > kMaxExtOutBytes) return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
+        if (total_bytes > 0ULL && !b_data.Alloc(total_bytes)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+
+        if (total_bytes > 0ULL) {
+            guard.dirty = true;
+            SliceCopyFromInputKernel<<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, d_rel_off, d_offsets, d_row_len, rows,
+                static_cast<uint8_t *>(b_data.ptr));
+            if (HipFail(hipGetLastError()) || HipFail(hipStreamSynchronize(stream))) {
+                return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+            }
+            guard.dirty = false;
+        }
+
+        dst_out->d_data = b_data.Release();
+        dst_out->d_offs = static_cast<uint32_t *>(b_offsets.Release());
+        dst_out->d_lens = static_cast<uint32_t *>(b_lengths.Release());
+        if (hm->flags[0] != 0u) {
+            dst_out->d_valid_bits = static_cast<uint64_t *>(b_valid.Release());
+            dst_out->has_nulls = 1u;
+        } else {
+            dst_out->d_valid_bits = nullptr;
+            dst_out->has_nulls = 0u;
+        }
+        dst_out->row_count = rows;
+        dst_out->byte_count = total_bytes;
+        return TENZZA_STRING_OK;
+    }();
+    if (ext_rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) return fallback_nfa();
+    return ext_rc;
 }
 
 int32_t tenzza_string_case_when(const TenzzaColumnView *conds, const TenzzaColumnView *thens,
@@ -1415,9 +1452,33 @@ int32_t tenzza_string_regexp_replace(const TenzzaColumnView *src_col, const char
                                       uint32_t options_len, uint64_t slice_row_offset,
                                       uint64_t slice_row_count, TenzzaColumnView *dst_out,
                                       int32_t device_id) {
-    return tenzza::string::ext::EvalRegexReplaceHost(
+    uint32_t out_mode = TENZZA_RXREP_OUT_VARCHAR;
+    if (dst_out != nullptr && dst_out->dtype == TENZZA_DTYPE_I64 &&
+        dst_out->store_table_hash == TENZZA_RXREP_OUT_MODE_MAGIC &&
+        (dst_out->store_col_idx == TENZZA_RXREP_OUT_LENGTH_UTF8 ||
+         dst_out->store_col_idx == TENZZA_RXREP_OUT_LENGTH_BYTES)) {
+        out_mode = dst_out->store_col_idx;
+    }
+    const int32_t rc = tenzza::string::ext::EvalRegexReplaceHost(
         src_col, h_pattern, pattern_len, h_rewrite, rewrite_len, h_options_or_null, options_len,
         slice_row_offset, slice_row_count, dst_out, device_id);
+    if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) {
+        TenzzaRegexNfaSpec spec{};
+        spec.op_mode = TENZZA_REGEX_NFA_REPLACE;
+        spec.pattern_len = pattern_len;
+        spec.h_pattern = h_pattern;
+        spec.h_rewrite_or_null = h_rewrite;
+        spec.rewrite_len = rewrite_len;
+        spec.options_len = options_len;
+        spec.h_options_or_null = h_options_or_null;
+        if (slice_row_offset == 0ULL && slice_row_count == 0ULL &&
+            out_mode == TENZZA_RXREP_OUT_VARCHAR) {
+            return tenzza_string_regex_nfa_eval(src_col, &spec, dst_out, device_id);
+        }
+        return tenzza::string::nfa::EvalRegexNfaInternal(
+            src_col, &spec, slice_row_offset, slice_row_count, out_mode, dst_out, device_id);
+    }
+    return rc;
 }
 
 int32_t tenzza_string_fused_chain(const TenzzaColumnView *src_col,

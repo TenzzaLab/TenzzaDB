@@ -50,7 +50,9 @@ typedef enum TenzzaJoinVariant {
     TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED = 3,
     TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM = 4,
     TENZZA_JOIN_VARIANT_J5_RANGE_NLJ = 5,
-    TENZZA_JOIN_VARIANT_J6_SKEW_COOP = 6
+    TENZZA_JOIN_VARIANT_J6_SKEW_COOP = 6,
+    TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE = 7,
+    TENZZA_JOIN_VARIANT_J8_ASOF = 8
 } TenzzaJoinVariant;
 
 typedef enum TenzzaJoinRangeOp {
@@ -165,6 +167,47 @@ int32_t tenzza_join_bloom_probe_bitmask(const TenzzaJoinBloomFilterHandle *bloom
                                         uint64_t *d_out_bitmask,
                                         uint64_t *h_surviving_count_out,
                                         int32_t device_id);
+
+/* --- M4 Tier-1 Sort-Merge Range Join, ASOF Join & Skew-Resilient 1:N Expansion C ABI --- */
+
+typedef struct TenzzaAsofJoinPlanDesc {
+    int32_t join_kind;               /* INNER, LEFT, RIGHT, SEMI, ANTI */
+    uint32_t num_equi_keys;          /* 0..15 optional equality partition keys */
+    const TenzzaJoinKeySpec *equi_keys_or_null;
+    uint32_t build_asof_col_idx;     /* right/build side inequality column */
+    uint32_t probe_asof_col_idx;     /* left/probe side inequality column */
+    uint8_t asof_cmp_op;             /* TenzzaJoinRangeOp: LT, LE, GT, GE (probe <op> build) */
+    uint8_t collation_is_non_binary;
+    uint8_t _pad0[6];
+} TenzzaAsofJoinPlanDesc;
+
+/* O(N log N + K) Sort-Merge Range Join via radix_sort + binary_search + prefix_sum + scatter.
+ * Supports optional equality partition keys + 1-sided or 2-sided BETWEEN range inequalities. */
+int32_t tenzza_join_range_sort_merge(const TenzzaTableDesc *build_table,
+                                     const TenzzaTableDesc *probe_table,
+                                     const TenzzaJoinPlanDesc *plan,
+                                     TenzzaJoinResultDesc *result_inout,
+                                     int32_t device_id);
+
+/* DuckDB-exact ASOF JOIN via branch-free radix_sort + binary_search nearest match per probe row. */
+int32_t tenzza_join_asof_eval(const TenzzaTableDesc *build_table,
+                              const TenzzaTableDesc *probe_table,
+                              const TenzzaAsofJoinPlanDesc *plan,
+                              TenzzaJoinResultDesc *result_inout,
+                              int32_t device_id);
+
+/* Branch-free skew-resilient 1:N join expansion (prefix_sum + binary_search / repeat_interleave).
+ * Expands per-probe match counts into flat (probe_id, build_id) pairs with zero warp divergence
+ * even under 100K:1 skew fan-out. */
+int32_t tenzza_join_skew_expand_eval(const uint32_t *d_match_counts,
+                                     const uint64_t *d_match_offsets,
+                                     const int32_t *d_build_row_ids_by_slot,
+                                     const uint32_t *d_probe_start_slots,
+                                     uint64_t num_probe_rows,
+                                     uint64_t total_matches,
+                                     int32_t *d_out_probe_ids,
+                                     int32_t *d_out_build_ids,
+                                     int32_t device_id);
 
 #ifdef __cplusplus
 }

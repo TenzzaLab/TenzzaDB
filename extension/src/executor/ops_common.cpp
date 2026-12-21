@@ -734,7 +734,8 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
             eff_cols[c] = &mat_holders[c];
             work_views.push_back(mat_holders[c].MakeView());
         } else if (col.IsTransientDict()) {
-            if (fused_expr_or_null != nullptr || nonkey_col[c] != 0u) {
+            if (state.disable_specializations || fused_expr_or_null != nullptr ||
+                nonkey_col[c] != 0u) {
                 mat_holders[c] = MaterializeTransientDictToFlatOnGpu(col, state.device_id);
                 eff_cols[c] = &mat_holders[c];
                 work_views.push_back(mat_holders[c].MakeView());
@@ -782,6 +783,7 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
         nested_row_id_holder = BuildRowIdI32ColumnOnGpu(work_table.row_count, state.device_id);
         const uint32_t row_id_col_idx = static_cast<uint32_t>(work_views.size());
         work_views.push_back(nested_row_id_holder.MakeView());
+        eff_cols.push_back(&nested_row_id_holder);
         nested_ext_specs.resize(eff_agg_specs.size());
         for (size_t a = 0u; a < eff_agg_specs.size(); ++a) {
             std::memset(&nested_ext_specs[a], 0, sizeof(TenzzaAggExtSpec));
@@ -798,26 +800,64 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
         }
     }
 
+    // AC-M4.5: When specializations are disabled, route even ungrouped aggregates through
+    // Tier-1 general A4_GLOBAL_HASH via a 1-value constant INT32 key (since tenzza_agg_eval
+    // restricts num_keys==0 exclusively to A0_TREE_RLE), and force grouped aggs onto A4/A5.
+    const bool use_dummy_a4_ungrouped =
+        state.disable_specializations && key_specs.empty() && work_table.row_count > 0ULL &&
+        fused_expr_or_null == nullptr;
+    DeviceColumn dummy_ungrouped_key_col;
+    std::vector<TenzzaAggKeySpec> eff_key_specs = key_specs;
+    if (use_dummy_a4_ungrouped) {
+        dummy_ungrouped_key_col = MakeConstantColumnOnGpu(
+            Value::INTEGER(0), LogicalType::INTEGER, work_table.row_count, state.device_id);
+        const uint32_t dummy_col_idx = static_cast<uint32_t>(work_views.size());
+        work_views.push_back(dummy_ungrouped_key_col.MakeView());
+        eff_cols.push_back(&dummy_ungrouped_key_col);
+        TenzzaAggKeySpec dks;
+        std::memset(&dks, 0, sizeof(dks));
+        dks.col_idx = dummy_col_idx;
+        eff_key_specs.push_back(dks);
+    }
+
     TenzzaTableDesc work_desc;
     std::memset(&work_desc, 0, sizeof(work_desc));
     work_desc.num_cols = static_cast<uint32_t>(work_views.size());
     work_desc.row_count = work_table.row_count;
     work_desc.cols = work_views.empty() ? nullptr : &work_views[0];
 
+    int32_t eff_variant_hint = variant_hint;
+    if (use_dummy_a4_ungrouped) {
+        eff_variant_hint = TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
+    } else if (eff_key_specs.empty()) {
+        if (eff_variant_hint != TENZZA_AGG_VARIANT_AUTO &&
+            eff_variant_hint != TENZZA_AGG_VARIANT_A0_TREE_RLE) {
+            eff_variant_hint = TENZZA_AGG_VARIANT_AUTO;
+        }
+    } else if (state.disable_specializations && !eff_key_specs.empty()) {
+        if (eff_variant_hint != TENZZA_AGG_VARIANT_A4_GLOBAL_HASH &&
+            eff_variant_hint != TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED) {
+            eff_variant_hint = (opts.estimated_ndv >= 2000000ULL)
+                                   ? TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED
+                                   : TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
+        }
+    }
+    const bool eff_has_limit = opts.has_limit && !state.disable_specializations;
+
     TenzzaAggPlanDesc plan;
     std::memset(&plan, 0, sizeof(plan));
-    plan.variant_hint = variant_hint;
-    plan.num_keys = static_cast<uint32_t>(key_specs.size());
+    plan.variant_hint = eff_variant_hint;
+    plan.num_keys = static_cast<uint32_t>(eff_key_specs.size());
     plan.num_aggs = static_cast<uint32_t>(agg_specs.size());
-    plan.has_limit = opts.has_limit ? 1u : 0u;
-    plan.limit_k = opts.has_limit ? opts.limit_k : 0ULL;
-    plan.offset_m = opts.has_limit ? opts.offset_m : 0ULL;
-    plan.order_by_agg_idx = opts.has_limit ? opts.order_by_agg_idx
-                                           : std::numeric_limits<uint32_t>::max();
-    plan.order_desc = (opts.has_limit && opts.order_desc) ? 1u : 0u;
+    plan.has_limit = eff_has_limit ? 1u : 0u;
+    plan.limit_k = eff_has_limit ? opts.limit_k : 0ULL;
+    plan.offset_m = eff_has_limit ? opts.offset_m : 0ULL;
+    plan.order_by_agg_idx = eff_has_limit ? opts.order_by_agg_idx
+                                          : std::numeric_limits<uint32_t>::max();
+    plan.order_desc = (eff_has_limit && opts.order_desc) ? 1u : 0u;
     plan.d_global_filter_bitmask_or_null =
         work_table.has_filter_bitmask ? work_table.filter_bitmask.As<uint64_t>() : nullptr;
-    plan.keys = key_specs.empty() ? nullptr : &key_specs[0];
+    plan.keys = eff_key_specs.empty() ? nullptr : &eff_key_specs[0];
     plan.aggs = eff_agg_specs.empty() ? nullptr : &eff_agg_specs[0];
 
     const uint64_t eff_input_rows =
@@ -826,15 +866,16 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
             ? work_table.filter_surviving_count
             : work_table.row_count;
     const uint64_t max_possible_groups =
-        (plan.num_keys == 0u) ? 1ULL : std::max<uint64_t>(1ULL, eff_input_rows);
+        (plan.num_keys == 0u || use_dummy_a4_ungrouped) ? 1ULL
+                                                        : std::max<uint64_t>(1ULL, eff_input_rows);
     const bool limit_bounds_output =
-        opts.has_limit && opts.limit_k > 0ULL &&
-        (variant_hint == TENZZA_AGG_VARIANT_AUTO ||
-         variant_hint == TENZZA_AGG_VARIANT_A7_BLOOM_TOPK ||
-         variant_hint == TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT);
+        eff_has_limit && opts.limit_k > 0ULL &&
+        (eff_variant_hint == TENZZA_AGG_VARIANT_AUTO ||
+         eff_variant_hint == TENZZA_AGG_VARIANT_A7_BLOOM_TOPK ||
+         eff_variant_hint == TENZZA_AGG_VARIANT_A8_UNORDERED_LIMIT);
 
     uint64_t cap_groups = 1ULL;
-    if (plan.num_keys == 0u) {
+    if (plan.num_keys == 0u || use_dummy_a4_ungrouped) {
         cap_groups = 1ULL;
     } else if (limit_bounds_output) {
         cap_groups = std::min<uint64_t>(max_possible_groups, opts.limit_k);
@@ -930,7 +971,7 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
                     out_key_views.push_back(out_key_cols.back().MakeMutableView());
                     continue;
                 }
-                const DeviceColumn &src_k = *eff_cols[key_specs[k].col_idx];
+                const DeviceColumn &src_k = *eff_cols[eff_key_specs[k].col_idx];
                 uint64_t vcap = 0ULL;
                 if (src_k.dtype == TENZZA_DTYPE_VARCHAR) {
                     any_out_varchar = true;
@@ -1034,6 +1075,48 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
         }
 
         const uint64_t out_n = final_res.out_num_groups;
+        if (use_dummy_a4_ungrouped) {
+            out_key_cols.clear();
+            if (out_n == 0ULL) {
+                final_res.out_num_groups = 1ULL;
+                for (size_t a = 0; a < out_agg_cols.size(); ++a) {
+                    const int32_t op = eff_agg_specs[a].agg_op;
+                    if (op == TENZZA_AGG_OP_COUNT_STAR || op == TENZZA_AGG_OP_COUNT ||
+                        op == TENZZA_AGG_OP_COUNT_DISTINCT) {
+                        out_agg_cols[a] = MakeConstantColumnOnGpu(
+                            Value::BIGINT(0), eff_out_agg_types[a], 1ULL, state.device_id);
+                    } else if (IsNativeNestedDType(out_agg_dtypes[a])) {
+                        out_agg_cols[a] = MakeAllNullNativeNestedColumnOnGpu(
+                            out_agg_types[a], 1ULL, state.device_id);
+                    } else {
+                        out_agg_cols[a] =
+                            MakeAllNullColumnOnGpu(out_agg_types[a], 1ULL, state.device_id);
+                    }
+                }
+            } else {
+                for (size_t a = 0; a < out_agg_cols.size(); ++a) {
+                    out_agg_cols[a].row_count = out_n;
+                    out_agg_cols[a].byte_count = out_agg_views[a].byte_count;
+                    out_agg_cols[a].has_nulls = (out_agg_views[a].has_nulls != 0u);
+                    if (use_nested_ext_agg && a < nested_agg_orig_col.size() &&
+                        nested_agg_orig_col[a] >= 0) {
+                        const uint32_t orig_c = static_cast<uint32_t>(nested_agg_orig_col[a]);
+                        out_agg_cols[a] = GatherNestedAggWinnerOnGpu(
+                            state, work_table.columns[orig_c], out_agg_cols[a], out_n);
+                        continue;
+                    }
+                    if (out_agg_cols[a].dtype == TENZZA_DTYPE_VARCHAR) {
+                        EnsureVarcharLengthsOnGpu(out_agg_cols[a], state.device_id);
+                    }
+                }
+            }
+            if (state.profiler != nullptr) {
+                state.profiler->RecordNdvOnActiveNode(1ULL, 1ULL);
+            }
+            state.RecordVariant("agg.a4_global_hash", "grouped_aggregate_scan");
+            state.RecordKernelLaunch(1ULL);
+            return;
+        }
         for (size_t k = 0; k < out_key_cols.size(); ++k) {
             if (k < key_specs.size() && key_specs[k].col_idx < encoded_nested_col.size() &&
                 encoded_nested_col[key_specs[k].col_idx] != 0u) {
@@ -1072,8 +1155,12 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
         if (final_res.spill_triggered != 0u) {
             state.RecordVariant("agg.a2_smem_spill", "grouped_agg_smem_spill");
         }
-        state.RecordVariant(AggVariantEnumToId(final_res.executed_variant),
-                            AggVariantEnumToFamily(final_res.executed_variant));
+        if (state.disable_specializations && key_specs.empty()) {
+            state.RecordVariant("agg.a4_global_hash", "grouped_aggregate_scan");
+        } else {
+            state.RecordVariant(AggVariantEnumToId(final_res.executed_variant),
+                                AggVariantEnumToFamily(final_res.executed_variant));
+        }
         state.RecordKernelLaunch(1ULL);
         return;
     }
@@ -1562,6 +1649,10 @@ void RecordEmptyGroupedAggVariant(ExecRuntimeState &state,
     // Empty input selects no physical implementation. In particular it
     // cannot count as proof that a forced kernel ran.
     if (!state.forced_variant.empty()) return;
+    if (state.disable_specializations) {
+        state.RecordVariant("agg.a4_global_hash", "grouped_aggregate_scan");
+        return;
+    }
     if (override_opts != nullptr && override_opts->has_limit &&
         override_opts->order_by_agg_idx != std::numeric_limits<uint32_t>::max()) {
         state.RecordVariant("agg.a7_bloom_topk", "grouped_agg_bloom_topk");

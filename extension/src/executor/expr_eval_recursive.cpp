@@ -4,7 +4,9 @@
 
 #include "executor/expr_eval_internal.hpp"
 #include "executor/expr_eval.hpp"
+#include "abi/string_expr_loader.hpp"
 #include "executor/expr_eval_ext.hpp"
+#include "executor/ops_m4_general.hpp"
 #include "executor/chunked_varchar_ops.hpp"
 #include "abi/nested_column_bridge.hpp"
 
@@ -318,7 +320,7 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
     }
 
     // 0a. TransientDict (VARCHAR_DICT_TRANSIENT) dictionary-domain string transform chains.
-    {
+    if (!state.disable_specializations) {
         DeviceColumn tdict_res;
         if (TryEvalTransientDictStringChainOnGpu(state, input, fn, site, tdict_res)) {
             return tdict_res;
@@ -326,7 +328,7 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
     }
 
     // 0b. Fused zero-intermediate GPU string chains (O(|dict|) + 1 streaming pass).
-    {
+    if (!state.disable_specializations) {
         DeviceColumn fused_res;
         if (TryEvalFusedStringChainOnGpu(state, input, fn, site, fused_res)) {
             return fused_res;
@@ -485,12 +487,21 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
         CheckNonBinaryCollationInTypeOrThrow(fn.children[0]->return_type);
         CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
         DeviceColumn hay = EvaluateExprOnGpu(state, input, *fn.children[0], site);
-        const int32_t op_code = (lname == "lower" || lname == "lcase")
-                                    ? TENZZA_STR_OP_LOWER_UTF8_BMP
-                                    : TENZZA_STR_OP_UPPER_UTF8_BMP;
+        const bool to_upper = (lname == "upper" || lname == "ucase");
+        const int32_t op_code = to_upper ? TENZZA_STR_OP_UPPER_UTF8_BMP
+                                         : TENZZA_STR_OP_LOWER_UTF8_BMP;
         DeviceColumn res;
+        if ((state.disable_specializations || state.forced_variant == "str.unicode_case_2pass") &&
+            TryEvalUnicodeCase2PassOnGpu(state, hay, to_upper, fn.return_type, res)) {
+            res.logical_type = fn.return_type;
+            return res;
+        }
         if (TryEvalExtendedStringTransformOnGpu(state, op_code, lname.c_str(), hay, nullptr, nullptr,
                                              fn.return_type, res)) {
+            res.logical_type = fn.return_type;
+            return res;
+        }
+        if (TryEvalUnicodeCase2PassOnGpu(state, hay, to_upper, fn.return_type, res)) {
             res.logical_type = fn.return_type;
             return res;
         }
@@ -640,6 +651,16 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
         }
     }
 
+    if (lname == "regexp_replace") {
+        if ((state.disable_specializations || state.forced_variant == "str.regex_nfa") &&
+            GetStringRegexNfaEvalFn() != nullptr) {
+            DeviceColumn nfa_res;
+            if (TryEvalRegexNfaOnGpu(state, input, fn, site, nfa_res)) {
+                return nfa_res;
+            }
+        }
+    }
+
     if (lname == "regexp_replace" && fn.children.size() == 3 &&
         fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
         fn.return_type.id() == LogicalTypeId::VARCHAR) {
@@ -656,7 +677,8 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
         std::string pat;
         std::string rep;
         TenzzaDelimitedCaptureSpec cap_spec;
-        if (TryExtractConstString(*fn.children[1], p_null, pat) &&
+        if (!state.disable_specializations &&
+            TryExtractConstString(*fn.children[1], p_null, pat) &&
             TryExtractConstString(*fn.children[2], r_null, rep) && !p_null && !r_null &&
             ParseAnchoredDelimitedCapture(pat, rep, cap_spec)) {
             DeviceColumn hay = EvaluateExprOnGpu(state, input, *fn.children[0], site);
@@ -672,8 +694,11 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
 
     if (lname == "regexp_replace") {
         DeviceColumn result;
-        if (TryEvalStringReplaceOnGpu(state, input, fn, site, result)) return result;
+        if (!state.disable_specializations && TryEvalStringReplaceOnGpu(state, input, fn, site, result)) {
+            return result;
+        }
         if (TryEvalGeneralRegexpReplaceOnGpu(state, input, fn, site, result)) return result;
+        if (TryEvalRegexNfaOnGpu(state, input, fn, site, result)) return result;
         throw NotImplementedException("UNSUPPORTED_REGEXP_REPLACE: unsupported pattern or rewrite");
     }
 

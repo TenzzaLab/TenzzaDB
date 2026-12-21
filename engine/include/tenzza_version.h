@@ -13,7 +13,7 @@ extern "C" {
 #endif
 
 #define TENZZA_ABI_VERSION 1u
-#define TENZZA_ABI_MINOR 2u
+#define TENZZA_ABI_MINOR 3u
 
 typedef enum TenzzaStatus {
     TENZZA_OK = 0,

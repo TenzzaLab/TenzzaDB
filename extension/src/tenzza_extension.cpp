@@ -167,6 +167,12 @@ static void ValidateMorselRows(ClientContext &context, SetScope scope, Value &pa
 	tenzza::GetOrCreateTenzzaState(context)->MarkHookOptIn();
 }
 
+static void ValidateDisableSpecializations(ClientContext &context, SetScope scope, Value &parameter) {
+	(void)scope;
+	(void)parameter;
+	tenzza::GetOrCreateTenzzaState(context)->MarkHookOptIn();
+}
+
 struct TenzzaAdmissionStatsBindData : public TableFunctionData {
 	unique_ptr<FunctionData> Copy() const override {
 		return make_uniq<TenzzaAdmissionStatsBindData>();
@@ -264,6 +270,10 @@ static void LoadTenzza(DatabaseInstance &database) {
         "tenzza_morsel_rows",
         "Morsel row batch size for streaming GPU execution (0 = auto/adaptive resident fast path)",
         LogicalType::BIGINT, Value::BIGINT(0), ValidateMorselRows);
+    DBConfig::GetConfig(database).AddExtensionOption(
+        "tenzza_disable_specializations",
+        "Bypass Tier-2 specializations and force Tier-1 general GPU execution (AC-M4.5)",
+        LogicalType::BOOLEAN, Value::BOOLEAN(false), ValidateDisableSpecializations);
     Connection con(database);
     tenzza::RegisterTenzzaOptimizerHook(con);
     con.BeginTransaction();

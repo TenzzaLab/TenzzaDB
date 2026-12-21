@@ -977,11 +977,36 @@ void TestExtendedAggregatesAndFailClosedQuantile() {
         con.Rollback();
     }
 
-    // Fail-closed negative cases: list-returning quantiles, 3-arg arg_min, non-binary collation.
-    const char *fail_sqls[] = {
+    // M4 multi-point list quantiles must now be admitted natively on GPU.
+    const char *m4_list_q_sqls[] = {
         "SELECT quantile(val, [0.25, 0.75]) FROM t_ext_agg",
         "SELECT quantile_cont(val, [0.1, 0.9]) FROM t_ext_agg",
         "SELECT quantile_disc(val, [0.25, 0.75]) FROM t_ext_agg",
+    };
+    for (size_t i = 0; i < sizeof(m4_list_q_sqls) / sizeof(m4_list_q_sqls[0]); ++i) {
+        con.BeginTransaction();
+        unique_ptr<LogicalOperator> plan = PlanOptimized(con, m4_list_q_sqls[i], true);
+        const LogicalOperator *agg_op =
+            FindFirstLogicalOp(plan.get(), LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY);
+        CHECK_TRUE(agg_op != nullptr, std::string("found LOGICAL_AGGREGATE for M4 list quantile ") +
+                                          std::to_string(i));
+        if (agg_op) {
+            ExtendedAggregateLoweringDesc desc;
+            CHECK_TRUE(LowerExtendedAggregateOperator(agg_op->Cast<LogicalAggregate>(), desc) &&
+                           desc.ok,
+                       std::string("LowerExtendedAggregateOperator admitted M4 list quantile ") +
+                           m4_list_q_sqls[i]);
+        }
+        TenzzaSupportDecision gdec;
+        unique_ptr<FragmentNode> graph = FragmentPushdown::BuildFragmentGraph(*plan, gdec);
+        CHECK_TRUE(graph != nullptr && gdec.supported,
+                   std::string("BuildFragmentGraph admitted M4 list quantile ") +
+                       m4_list_q_sqls[i]);
+        con.Rollback();
+    }
+
+    // Fail-closed negative cases: 3-arg arg_min, non-binary collation.
+    const char *fail_sqls[] = {
         "SELECT arg_min(label, val, 2) FROM t_ext_agg",
         "SELECT arg_min(val, label_nc) FROM t_ext_agg",
     };

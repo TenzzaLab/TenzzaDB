@@ -539,6 +539,16 @@ void RegisterBuiltinDescriptorsOnce() {
         KernelTierKind::FUSED_AOT, 70, false, false,
         PredStrLengthAvgStreaming, CostStrLengthAvgStreaming,
         "Streaming flat string length average grouped Top-N"));
+    RegisterLocked(storage, MakeDesc(
+        "str.regex_nfa", LogicalOpClass::STRING_OP, "string_regex_nfa",
+        KernelTierKind::NATIVE_PIPELINE, 55, false, false,
+        PredGpuOnly, CostStrFlat,
+        "Unified Tier-1 GPU Thompson/PikeVM NFA regex engine with captures"));
+    RegisterLocked(storage, MakeDesc(
+        "str.unicode_case_2pass", LogicalOpClass::STRING_OP, "string_unicode_case",
+        KernelTierKind::NATIVE_PIPELINE, 54, false, false,
+        PredGpuOnly, CostStrFlat,
+        "Tier-1 2-pass variable-length Unicode UPPER/LOWER transform"));
 
     // 4. UNGROUPED_AGG
     RegisterLocked(storage, MakeDesc(
@@ -650,6 +660,18 @@ void RegisterBuiltinDescriptorsOnce() {
         KernelTierKind::FUSED_AOT, 59, false, false,
         PredGpuOnly, CostAggStreamingGrouped,
         "Streaming compact conditional-key grouped count Top-N"));
+    RegisterLocked(storage, MakeDesc(
+        "agg.string_list_t1", LogicalOpClass::GROUPED_AGG,
+        "grouped_agg_string_list",
+        KernelTierKind::NATIVE_PIPELINE, 65, false, false,
+        PredGpuOnly, CostAggGlobalHash,
+        "Tier-1 general GPU STRING_AGG / LIST_AGG / ARRAY_AGG"));
+    RegisterLocked(storage, MakeDesc(
+        "agg.multi_quantile_mode_t1", LogicalOpClass::GROUPED_AGG,
+        "grouped_agg_multi_quantile_mode",
+        KernelTierKind::NATIVE_PIPELINE, 64, false, false,
+        PredGpuOnly, CostAggGlobalHash,
+        "Tier-1 general GPU multi-point QUANTILE and MODE"));
 
     // 6. HASH_JOIN
     RegisterLocked(storage, MakeDesc(
@@ -668,6 +690,18 @@ void RegisterBuiltinDescriptorsOnce() {
         KernelTierKind::NATIVE_PIPELINE, 80, true, false,
         PredJoinPersistentDecimal, CostJoinPersistentDecimal,
         "Persistent hash join with exact decimal affine aggregation"));
+    RegisterLocked(storage, MakeDesc(
+        "join.j7_sort_merge_range", LogicalOpClass::HASH_JOIN,
+        "hash_join_sort_merge_range",
+        KernelTierKind::NATIVE_PIPELINE, 70, false, false,
+        PredGpuOnly, CostJoinChained,
+        "Tier-1 O(N log N + K) Sort-Merge Range / BETWEEN GPU Join (J7)"));
+    RegisterLocked(storage, MakeDesc(
+        "join.j8_asof", LogicalOpClass::HASH_JOIN,
+        "hash_join_asof",
+        KernelTierKind::NATIVE_PIPELINE, 69, false, false,
+        PredGpuOnly, CostJoinChained,
+        "Tier-1 DuckDB-exact GPU ASOF JOIN via radix sort and binary search (J8)"));
 
     // 7. SORT_TOPN
     RegisterLocked(storage, MakeDesc(
@@ -687,6 +721,11 @@ void RegisterBuiltinDescriptorsOnce() {
         KernelTierKind::NATIVE_PIPELINE, 80, true, false,
         PredAlways, CostWindowNative,
         "Native native partitioned window operator"));
+    RegisterLocked(storage, MakeDesc(
+        "window.general_t1", LogicalOpClass::WINDOW, "window_general_t1",
+        KernelTierKind::NATIVE_PIPELINE, 75, false, false,
+        PredGpuOnly, CostWindowNative,
+        "Tier-1 general SQL window (bounded RANGE/GROUPS, EXCLUDE, IGNORE NULLS, FILTER)"));
 
     // 9. SET_OP
     RegisterLocked(storage, MakeDesc(

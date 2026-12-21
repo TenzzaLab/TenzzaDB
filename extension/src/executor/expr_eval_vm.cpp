@@ -494,7 +494,8 @@ DeviceColumn EvaluateStringOpOnGpu(ExecRuntimeState &state, const LoweredStringO
     // VARCHAR_DICT_REF; materialize only when str.s2_flat is explicitly forced.
     const DeviceColumn *eff_src = &src_col;
     DeviceColumn flat_holder;
-    const bool force_flat_str = (state.forced_variant == "str.s2_flat");
+    const bool force_flat_str = (state.forced_variant == "str.s2_flat") ||
+                                state.disable_specializations;
     if ((force_flat_str && src_col.IsStoreRef()) || src_col.IsIndexedStoreRef() ||
         src_col.IsTransientDict()) {
         flat_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
@@ -628,7 +629,8 @@ bool TryEvaluateExtendedStringOpOnGpu(ExecRuntimeState &state, int32_t op_code,
 
     const DeviceColumn *eff_src = &src_col;
     DeviceColumn flat_holder;
-    const bool force_flat_str = (state.forced_variant == "str.s2_flat");
+    const bool force_flat_str = (state.forced_variant == "str.s2_flat") ||
+                                state.disable_specializations;
     if ((force_flat_str && src_col.IsStoreRef()) || src_col.IsIndexedStoreRef() ||
         src_col.IsTransientDict()) {
         flat_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
@@ -1382,6 +1384,7 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
         }
         remap[i] = static_cast<uint8_t>(compact_inputs.size());
         const bool direct_fixed_ref =
+            !state.disable_specializations &&
             (inputs[i]->IsDirectStoreRef() &&
              inputs[i]->storage_kind == TENZZA_STORAGE_FIXED_COMP_REF &&
              inputs[i]->dtype != TENZZA_DTYPE_VARCHAR && inputs[i]->dtype != TENZZA_DTYPE_I128);

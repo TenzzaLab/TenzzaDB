@@ -151,6 +151,33 @@ def fixed() -> list[Case]:
              "ON a.g IS NOT DISTINCT FROM b.g GROUP BY a.g ORDER BY 1 NULLS LAST", ordered=True),
         Case("blob_payload", "SELECT a.rid, a.b, b.b FROM src a LEFT JOIN dim b ON a.rid = b.rid "
              "WHERE a.rid < 23 ORDER BY 1", ordered=True, strict=False),
+        Case(
+            "m4_range_sort_merge_between",
+            "SELECT a.rid, b.rid, a.v, b.v "
+            "FROM (SELECT rid, g, v FROM src WHERE rid < 129) a "
+            "INNER JOIN (SELECT rid, g, v FROM dim WHERE rid < 65) b "
+            "ON a.g = b.g AND a.v::BIGINT >= b.v::BIGINT - 3 AND a.v::BIGINT <= b.v::BIGINT + 3 "
+            "ORDER BY 1, 2",
+            ordered=True,
+        ),
+        Case(
+            "m4_asof_inner_partitioned",
+            "SELECT a.rid, b.rid, a.g, a.k, b.k "
+            "FROM (SELECT rid, g, k FROM src WHERE rid < 129 AND g IS NOT NULL AND k IS NOT NULL) a "
+            "ASOF INNER JOIN (SELECT rid, g, k FROM dim WHERE rid < 65 AND g IS NOT NULL AND k IS NOT NULL) b "
+            "ON a.g = b.g AND a.k >= b.k "
+            "ORDER BY 1",
+            ordered=True,
+        ),
+        Case(
+            "m4_asof_left_unpartitioned",
+            "SELECT a.rid, b.rid, a.ts, b.ts "
+            "FROM (SELECT rid, ts FROM src WHERE rid < 129 AND ts IS NOT NULL) a "
+            "ASOF LEFT JOIN (SELECT rid, ts FROM dim WHERE rid < 65 AND ts IS NOT NULL) b "
+            "ON a.ts >= b.ts "
+            "ORDER BY 1",
+            ordered=True,
+        ),
     ]
 
 

@@ -267,6 +267,27 @@ def fixed() -> list[Case]:
                ('170141183460469231731687303715884105727'::HUGEINT),(1::HUGEINT)) t(val)""",
             error="OutOfRangeException",
         ),
+        Case(
+            "m4_string_list_agg",
+            """SELECT g,
+                      string_agg(s, '|' ORDER BY rid ASC),
+                      string_agg(DISTINCT s, ',' ORDER BY s ASC),
+                      array_agg(v ORDER BY rid DESC),
+                      array_agg(DISTINCT g ORDER BY g ASC),
+                      list(v ORDER BY rid ASC) FILTER (WHERE p)
+               FROM src WHERE rid < 257 GROUP BY g ORDER BY g NULLS FIRST""",
+            ordered=True,
+        ),
+        Case(
+            "m4_multi_quantile_mode",
+            """SELECT g,
+                      quantile_cont(v, [0.1, 0.5, 0.9]),
+                      quantile_disc(v, [0.25, 0.5, 0.75]),
+                      mode(k % 7),
+                      mode(left(s, 3))
+               FROM src WHERE rid < 513 GROUP BY g ORDER BY g NULLS FIRST""",
+            ordered=True,
+        ),
         *_signed_extrema(),
     ]
 

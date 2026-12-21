@@ -11,6 +11,7 @@
 
 #ifndef TENZZA_EXPR_FAST_ONLY_STRFTIME
 #include "expr/expr_compressed_reader.hpp"
+#include "expr/expr_d128_ops.hpp"
 #include "expr/expr_logical_cast.hpp"
 #include "expr/expr_row_errors.hpp"
 #include "runtime/scratch_arena_pool.hpp"
@@ -247,6 +248,23 @@ __device__ __forceinline__ void EvalVmRowFastCore(
             }
             break;
         }
+        case TENZZA_EOP_DECIMAL128_ADD:
+        case TENZZA_EOP_DECIMAL128_SUB:
+        case TENZZA_EOP_DECIMAL128_MUL:
+        case TENZZA_EOP_DECIMAL128_DIV: {
+            if (!get_v(s0) || !get_v(s1)) {
+                set_r(dst, 0ULL);
+                set_v(dst, false);
+            } else {
+                uint64_t res = 0ULL;
+                bool rv = true;
+                tenzza::expr::d128::EvalDecimal128ArithTo64(
+                    op, ins.aux_u8, ins.imm_i64, get_r(s0), get_r(s1), res, rv, step_ovf);
+                set_r(dst, res);
+                set_v(dst, rv);
+            }
+            break;
+        }
         case TENZZA_EOP_NEG:
         case TENZZA_EOP_ABS: {
             if (!get_v(s0)) {
@@ -375,9 +393,29 @@ __device__ __forceinline__ void EvalVmRowFastCore(
             break;
         }
         case TENZZA_EOP_STRING_PRED_REF: {
-            const uint8_t raw = d_string_preds[static_cast<uint64_t>(s0) * total_rows + row];
-            set_r(dst, (raw == 1u) ? 1ULL : 0ULL);
-            set_v(dst, raw < 2u);
+            uint64_t res = 0ULL;
+            bool rv = false;
+            tenzza::expr::d128::EvalStringPredRef64(d_string_preds, s0, total_rows, row, res, rv);
+            set_r(dst, res);
+            set_v(dst, rv);
+            break;
+        }
+        case TENZZA_EOP_STRING_SLICE_LIT: {
+            uint64_t res = 0ULL;
+            bool rv = false;
+            tenzza::expr::d128::EvalStringSliceLitPacked64(prog, ins, res, rv);
+            set_r(dst, res);
+            set_v(dst, rv);
+            break;
+        }
+        case TENZZA_EOP_STRING_SUBSTR: {
+            uint64_t res = 0ULL;
+            bool rv = false;
+            tenzza::expr::d128::EvalStringSubstrPacked64(
+                prog, meta, pc, ins, get_r(s0), get_v(s0), get_r(s1), get_v(s1), get_r(s2),
+                get_v(s2), res, rv);
+            set_r(dst, res);
+            set_v(dst, rv);
             break;
         }
         case TENZZA_EOP_EXTRACT_YEAR:
@@ -520,7 +558,7 @@ __device__ __forceinline__ void EvalVmRowFastCore(
 
         if (step_ovf || pending != 0u) {
             pending = tenzza::expr::PropagateRowError(pending, step_ovf, op, dst, s0, s1, s2, chosen,
-                                                   0u);
+                                                   meta.substr_mode[pc]);
         }
     }
 

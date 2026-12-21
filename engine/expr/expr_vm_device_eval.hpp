@@ -8,6 +8,7 @@
 #pragma once
 
 #include "expr/expr_bytecode_vm.hpp"
+#include "expr/expr_d128_ops.hpp"
 #include "expr/expr_logical_cast.hpp"
 #include "expr/expr_row_errors.hpp"
 #include "tenzza_expr_api.h"
@@ -139,6 +140,7 @@ inline bool CanInlineEvalFixedProgram(const TenzzaExprProgramDesc *prog,
         case TENZZA_EOP_DECIMAL_ADD:
         case TENZZA_EOP_DECIMAL_SUBTRACT:
         case TENZZA_EOP_DECIMAL_MULTIPLY:
+        case TENZZA_EOP_DECIMAL_DIV:
             if (!has_reg(ins.src0_reg) || !has_reg(ins.src1_reg) ||
                 reg_dtype[ins.src0_reg] != ins.result_type ||
                 reg_dtype[ins.src1_reg] != ins.result_type) {
@@ -151,6 +153,14 @@ inline bool CanInlineEvalFixedProgram(const TenzzaExprProgramDesc *prog,
             meta.src0_dtype[pc] = reg_dtype[ins.src0_reg];
             meta.src1_dtype[pc] = reg_dtype[ins.src1_reg];
             break;
+        case TENZZA_EOP_DECIMAL128_ADD:
+        case TENZZA_EOP_DECIMAL128_SUB:
+        case TENZZA_EOP_DECIMAL128_MUL:
+        case TENZZA_EOP_DECIMAL128_DIV:
+        case TENZZA_EOP_STRING_PRED_REF:
+        case TENZZA_EOP_STRING_SLICE_LIT:
+        case TENZZA_EOP_STRING_SUBSTR:
+            return false;
         case TENZZA_EOP_NEG:
         case TENZZA_EOP_ABS:
             if (!has_reg(ins.src0_reg) || reg_dtype[ins.src0_reg] != ins.result_type ||
@@ -520,10 +530,11 @@ __device__ inline void LoadInlineProgramToShared(const ExprInlineProgramRef &ref
 }
 
 // Evaluates a validated 64-bit scalar E3 bytecode program for a single row.
-// Returns {val, valid, overflow} with exact DuckDB 1.3.0 semantics for opcodes 1..85.
+// Returns {val, valid, overflow} with exact DuckDB 1.3.0 semantics across all 87 opcodes.
 template <typename Load>
 __device__ inline InlineEvalResult64 EvalFixedExprWithLoader(
-    const TenzzaExprProgramDesc &prog, const tenzza::expr::ExprProgramMeta &meta, Load load) {
+    const TenzzaExprProgramDesc &prog, const tenzza::expr::ExprProgramMeta &meta, Load load,
+    const uint8_t *d_string_preds = nullptr, uint64_t total_rows = 0ULL, uint64_t row = 0ULL) {
     tenzza::expr::ExprVmState64 vm;
     vm.valid_mask = 0u;
     uint32_t pending = 0u;
@@ -576,7 +587,8 @@ __device__ inline InlineEvalResult64 EvalFixedExprWithLoader(
         case TENZZA_EOP_MOD:
         case TENZZA_EOP_DECIMAL_ADD:
         case TENZZA_EOP_DECIMAL_SUBTRACT:
-        case TENZZA_EOP_DECIMAL_MULTIPLY: {
+        case TENZZA_EOP_DECIMAL_MULTIPLY:
+        case TENZZA_EOP_DECIMAL_DIV: {
             if (!get_valid(s0) || !get_valid(s1)) {
                 vm.reg[dst] = 0ULL;
                 set_valid(dst, false);
@@ -585,6 +597,23 @@ __device__ inline InlineEvalResult64 EvalFixedExprWithLoader(
                 bool rv = true;
                 tenzza::expr::EvalArith64(op, ins.result_type, s0_dt, s1_dt, ins.aux_u8, ins.imm_i64,
                                        vm.reg[s0], vm.reg[s1], res, rv, overflow);
+                vm.reg[dst] = res;
+                set_valid(dst, rv);
+            }
+            break;
+        }
+        case TENZZA_EOP_DECIMAL128_ADD:
+        case TENZZA_EOP_DECIMAL128_SUB:
+        case TENZZA_EOP_DECIMAL128_MUL:
+        case TENZZA_EOP_DECIMAL128_DIV: {
+            if (!get_valid(s0) || !get_valid(s1)) {
+                vm.reg[dst] = 0ULL;
+                set_valid(dst, false);
+            } else {
+                uint64_t res = 0ULL;
+                bool rv = true;
+                tenzza::expr::d128::EvalDecimal128ArithTo64(
+                    op, ins.aux_u8, ins.imm_i64, vm.reg[s0], vm.reg[s1], res, rv, overflow);
                 vm.reg[dst] = res;
                 set_valid(dst, rv);
             }
@@ -878,11 +907,38 @@ __device__ inline InlineEvalResult64 EvalFixedExprWithLoader(
             }
             break;
         }
+        case TENZZA_EOP_STRING_PRED_REF: {
+            uint64_t res = 0ULL;
+            bool rv = false;
+            tenzza::expr::d128::EvalStringPredRef64(d_string_preds, s0, total_rows, row, res, rv);
+            vm.reg[dst] = res;
+            set_valid(dst, rv);
+            break;
+        }
+        case TENZZA_EOP_STRING_SLICE_LIT: {
+            uint64_t res = 0ULL;
+            bool rv = false;
+            tenzza::expr::d128::EvalStringSliceLitPacked64(prog, ins, res, rv);
+            vm.reg[dst] = res;
+            set_valid(dst, rv);
+            break;
+        }
+        case TENZZA_EOP_STRING_SUBSTR: {
+            uint64_t res = 0ULL;
+            bool rv = false;
+            tenzza::expr::d128::EvalStringSubstrPacked64(
+                prog, meta, pc, ins, vm.reg[s0], get_valid(s0), vm.reg[s1], get_valid(s1),
+                vm.reg[s2], get_valid(s2), res, rv);
+            vm.reg[dst] = res;
+            set_valid(dst, rv);
+            break;
+        }
         default:
             break;
         }
         if (overflow || pending != 0u) {
-            pending = tenzza::expr::PropagateRowError(pending, overflow, op, dst, s0, s1, s2, chosen);
+            pending = tenzza::expr::PropagateRowError(pending, overflow, op, dst, s0, s1, s2, chosen,
+                                                   meta.substr_mode[pc]);
             overflow = false;
         }
     }

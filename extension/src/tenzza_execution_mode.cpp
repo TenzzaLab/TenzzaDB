@@ -200,6 +200,28 @@ bool IsTenzzaProfileEnabled(ClientContext &context) {
            BooleanValue::Get(value);
 }
 
+bool IsTenzzaSpecializationsDisabledEnv() {
+    const char *raw = std::getenv("TENZZA_DISABLE_SPECIALIZATIONS");
+    if (raw == nullptr || raw[0] == '\0') {
+        return false;
+    }
+    if (raw[0] == '1' && raw[1] == '\0') {
+        return true;
+    }
+    const string lowered = StringUtil::Lower(string(raw));
+    return lowered == "true" || lowered == "yes" || lowered == "on";
+}
+
+bool IsTenzzaSpecializationsDisabled(const ClientContext &client) {
+    if (IsTenzzaSpecializationsDisabledEnv()) {
+        return true;
+    }
+    Value value;
+    return const_cast<ClientContext &>(client).TryGetCurrentSetting(
+               "tenzza_disable_specializations", value) &&
+           !value.IsNull() && BooleanValue::Get(value);
+}
+
 void RegisterTenzzaExecutionOptions(DatabaseInstance &database) {
     auto &config = DBConfig::GetConfig(database);
     config.AddExtensionOption("tenzza_execution_mode",

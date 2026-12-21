@@ -418,6 +418,56 @@ int32_t tenzza_string_eval_pred_bitmask(const TenzzaColumnView *str_col,
                                         uint8_t intersect,
                                         int32_t device_id);
 
+/* --- M4 Tier-1 General String & Unified NFA Regex C ABI --- */
+
+typedef enum TenzzaRegexNfaMode {
+    TENZZA_REGEX_NFA_MATCHES = 0,
+    TENZZA_REGEX_NFA_FULL_MATCH = 1,
+    TENZZA_REGEX_NFA_EXTRACT = 2,
+    TENZZA_REGEX_NFA_REPLACE = 3
+} TenzzaRegexNfaMode;
+
+typedef struct TenzzaRegexNfaSpec {
+    uint8_t op_mode;            /* TenzzaRegexNfaMode */
+    uint8_t global_replace;     /* 1 = replace all non-overlapping matches ('g') */
+    uint8_t case_insensitive;   /* 1 = ASCII/basic case-insensitive ('i') */
+    uint8_t dot_matches_nl;     /* 1 = '.' matches '\n' ('s') */
+    uint8_t multiline;          /* 1 = '^'/'$' match line boundaries ('m') */
+    uint8_t _pad0[3];
+    int32_t extract_group_idx;  /* 0..9 capture group for TENZZA_REGEX_NFA_EXTRACT */
+    uint32_t pattern_len;
+    const char *h_pattern;
+    const char *h_rewrite_or_null;
+    uint32_t rewrite_len;
+    uint32_t options_len;
+    const char *h_options_or_null;
+} TenzzaRegexNfaSpec;
+
+/* Full 2-pass variable-length Unicode UPPER (to_upper=1) / LOWER (to_upper=0) on GPU.
+ * Pass 1 computes exact UTF-8 byte lengths + prefix sum; Pass 2 writes exact expanded UTF-8. */
+int32_t tenzza_string_unicode_case_2pass(const TenzzaColumnView *src_col,
+                                         uint8_t to_upper,
+                                         TenzzaColumnView *dst_out,
+                                         int32_t device_id);
+
+/* Host validator for unified GPU PikeVM / Thompson NFA regex compiler.
+ * Returns TENZZA_STRING_OK iff pattern & rewrite compile cleanly to bounded GPU NFA bytecode. */
+int32_t tenzza_string_regex_nfa_validate(const char *h_pattern,
+                                         uint32_t pattern_len,
+                                         const char *h_rewrite_or_null,
+                                         uint32_t rewrite_len,
+                                         const char *h_options_or_null,
+                                         uint32_t options_len,
+                                         uint8_t op_mode,
+                                         int32_t group_idx);
+
+/* Unified GPU NFA regex engine with literal SWAR prefilter and Save capture slots (\0..\9).
+ * Caller frees allocated output device buffers via tenzza_device_free. */
+int32_t tenzza_string_regex_nfa_eval(const TenzzaColumnView *src_col,
+                                     const TenzzaRegexNfaSpec *spec,
+                                     TenzzaColumnView *dst_out,
+                                     int32_t device_id);
+
 #ifdef __cplusplus
 }
 #endif

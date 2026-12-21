@@ -534,7 +534,7 @@ namespace ops_detail {
 bool TryEvalSingleVNativeEmptyPredToBitmask(ExecRuntimeState &state,
                                             const DeviceTable &input, const Expression &expr,
                                             DeviceBuffer &bitmask_out) {
-    if (input.row_count == 0ULL) {
+    if (input.row_count == 0ULL || state.disable_specializations) {
         return false;
     }
     if (!state.forced_variant.empty() && state.forced_variant != "str.s1_compressed") {
@@ -1166,7 +1166,8 @@ CostOrderedConjResult TryEvalCostOrderedConjunctionOnGpu(
 
     auto try_eval_unit_empty_bitmask = [&](const StageUnit &u,
                                            DeviceBuffer &bits_out) -> bool {
-        if (u.preds.size() != 1u || !u.has_compressed_varchar || u.preds[0] == nullptr) {
+        if (state.disable_specializations || u.preds.size() != 1u || !u.has_compressed_varchar ||
+            u.preds[0] == nullptr) {
             return false;
         }
         StoreVarcharZeroLenPredSpec svz;

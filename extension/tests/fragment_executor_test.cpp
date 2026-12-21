@@ -628,10 +628,22 @@ void RunWindowSetOpSingleAndForcedSuite() {
 
     // 1c. Fail-closed on unsupported window frames: GROUPS and bounded RANGE (n PRECEDING/FOLLOWING).
     {
+        duckdb::tenzza::ExecutionStats stats;
+        ExecuteGpuAndCompareOracle(
+            con, "WINDOW-M4-GROUPS",
+            "SELECT p, k, SUM(v) OVER (PARTITION BY p ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) "
+            "FROM wtab ORDER BY p, k, v",
+            std::string(), stats, true);
+        ExecuteGpuAndCompareOracle(
+            con, "WINDOW-M4-BOUNDED-RANGE",
+            "SELECT p, k, SUM(v) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) "
+            "FROM wtab ORDER BY p, k, v",
+            std::string(), stats, true);
         const char *fail_sqls[2] = {
-            "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM wtab",
-            "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM wtab"};
-        const char *fail_labels[2] = {"WINDOW-GROUPS-FAIL-CLOSED", "WINDOW-BOUNDED-RANGE-FAIL-CLOSED"};
+            "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN k PRECEDING AND CURRENT ROW) FROM wtab",
+            "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN k PRECEDING AND CURRENT ROW) FROM wtab"};
+        const char *fail_labels[2] = {"WINDOW-DYNAMIC-ROWS-FAIL-CLOSED",
+                                      "WINDOW-DYNAMIC-RANGE-FAIL-CLOSED"};
         for (int i = 0; i < 2; ++i) {
             con.context->transaction.BeginTransaction();
             duckdb::Parser parser;

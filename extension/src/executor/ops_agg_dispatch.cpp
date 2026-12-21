@@ -16,6 +16,7 @@
 #include "executor/case_enum_key.hpp"
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/ops_agg_ext.hpp"
+#include "executor/ops_m4_general.hpp"
 #include "executor/ops_join_sip.hpp"
 #include "executor/ops_scan_limit.hpp"
 #include "executor/ops_window_ext.hpp"
@@ -675,7 +676,7 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
             return morsel_agg_out;
         }
     }
-    if (state.forced_variant.empty()) {
+    if (state.forced_variant.empty() && !state.disable_specializations) {
         ExecNode case_enum_agg;
         std::vector<CaseEnumKeyDict> case_enum_dicts;
         if (TryBuildCaseEnumRewrittenAggNode(node, precomputed_input_or_null != nullptr,
@@ -696,6 +697,12 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
             }
             return res;
         }
+    }
+    if (NodeHasM4GeneralAggregates(node)) {
+        if (captured_work_out != nullptr) {
+            captured_work_out->valid = false;
+        }
+        return ExecuteM4GeneralAggregateNode(state, node, precomputed_input_or_null);
     }
     if (node.has_extended_aggs || node.has_grouping_sets) {
         DeviceTable ext_out;
@@ -1059,6 +1066,17 @@ DeviceTable ExecuteAggregateNodeImpl(ExecRuntimeState &state, const ExecNode &no
     }
     if (eff_opts.estimated_ndv == 0ULL && num_keys > 0) {
         eff_opts.estimated_ndv = EstimateGroupedAggNdv(state, node, input.row_count);
+    }
+    if (state.disable_specializations) {
+        eff_opts.has_limit = false;
+        eff_opts.limit_k = 0ULL;
+        eff_opts.offset_m = 0ULL;
+        eff_opts.order_by_agg_idx = std::numeric_limits<uint32_t>::max();
+        if (state.forced_variant.empty() && num_keys > 0) {
+            variant_hint = (eff_opts.estimated_ndv >= 2000000ULL)
+                               ? TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED
+                               : TENZZA_AGG_VARIANT_A4_GLOBAL_HASH;
+        }
     }
     if (!eff_opts.has_limit && num_keys > 0 && input.row_count >= 2000000ULL) {
         bool has_computed_key = false;

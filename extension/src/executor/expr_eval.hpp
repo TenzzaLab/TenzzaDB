@@ -37,6 +37,7 @@ struct ExecRuntimeState {
     uint64_t cancel_token_handle;
     uint64_t morsel_rows;
     bool use_morsel_pipeline;
+    bool disable_specializations;
     std::vector<const DeviceTable *> delim_stack;
     std::unordered_map<idx_t, DeviceTable> cte_tables;
 
@@ -51,7 +52,8 @@ struct ExecRuntimeState {
           dag_cte_cache(nullptr),
           cancel_token_handle(0ULL),
           morsel_rows(0ULL),
-          use_morsel_pipeline(false) {}
+          use_morsel_pipeline(false),
+          disable_specializations(false) {}
 
     void RecordVariant(const std::string &variant_id, const std::string &operator_family);
     void RecordKernelLaunch(uint64_t count = 1ULL);

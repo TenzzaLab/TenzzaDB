@@ -33,6 +33,8 @@ const char *TenzzaFusionPolicyName(TenzzaFusionPolicy policy);
 TenzzaFusionPolicy GetTenzzaFusionPolicy(ClientContext &context);
 bool IsTenzzaProfileEnvEnabled();
 bool IsTenzzaProfileEnabled(ClientContext &context);
+bool IsTenzzaSpecializationsDisabledEnv();
+bool IsTenzzaSpecializationsDisabled(const ClientContext &client);
 void RegisterTenzzaExecutionOptions(DatabaseInstance &database);
 
 } // namespace tenzza

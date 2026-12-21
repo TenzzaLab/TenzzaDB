@@ -187,6 +187,19 @@ def fixed() -> list[Case]:
         Case("text", """SELECT rid, regexp_replace(s,'^a','Ω'), regexp_replace(s,'a','_','g'),
                          replace(s,'ab',''), coalesce(left(s,8),v::VARCHAR)
                          FROM aux ORDER BY rid""", ordered=True),
+        Case("m4_unicode_case_2pass",
+             """SELECT id, upper(txt), lower(txt) FROM (VALUES
+                    (0, 'straße'), (1, 'ﬁle'), (2, 'İstanbul'),
+                    (3, 'ΜΆΪΟΣ'), (4, 'abcXYZ'), (5, NULL)
+                ) t(id, txt) ORDER BY id""",
+             ordered=True),
+        Case("m4_regex_nfa_captures",
+             """SELECT rid,
+                       regexp_matches(s, 'a.*?b', 'i'),
+                       regexp_extract(coalesce(s, 'k12-v34'), '([a-z]+)([0-9]+)', 2),
+                       regexp_replace(coalesce(s, 'foo-123-bar'), '([a-z]+)-([0-9]+)', '\\2:\\1', 'g')
+                FROM aux ORDER BY rid""",
+             ordered=True),
         *[_wide(n) for n in (8, 9, 32, 33)],
         *[_pressure(n) for n in (7, 8, 21, 22)],
         *_short_circuit(8), *_short_circuit(33),

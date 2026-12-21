@@ -1610,5 +1610,18 @@ DeviceColumn GatherTransientDictColumnOnGpu(const DeviceColumn &src, const int32
     return dst;
 }
 
+DeviceColumn AdoptNativeNestedColumn(const TenzzaColumnView &raw_view,
+                                     const LogicalType &logical_type, int32_t device_id,
+                                     void (*free_fn)(TenzzaColumnView *, int32_t)) {
+    std::shared_ptr<NativeNestedViewOwner> owner(
+        new NativeNestedViewOwner(raw_view, device_id, free_fn));
+    DeviceColumn col = BorrowNestedViewTree(owner->raw_view, logical_type, device_id, owner);
+    if (col.storage_kind == TENZZA_STORAGE_FLAT && col.dtype == TENZZA_DTYPE_VARCHAR &&
+        col.row_count > 0ULL && col.lengths.Empty() && !col.offsets.Empty()) {
+        EnsureVarcharLengthsOnGpu(col, device_id);
+    }
+    return col;
+}
+
 } // namespace tenzza
 } // namespace duckdb

@@ -186,6 +186,35 @@ def fixed() -> list[Case]:
                (VALUES (170141183460469231731687303715884105727::HUGEINT), (1::HUGEINT)) t(v)""",
             error="OutOfRangeException",
         ),
+        Case(
+            "m4_range_bounded_int_date",
+            """SELECT rid,
+                      sum(v) OVER (PARTITION BY g ORDER BY (k % 1000) RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING),
+                      count(*) OVER (PARTITION BY g ORDER BY d RANGE BETWEEN INTERVAL '3 days' PRECEDING AND INTERVAL '3 days' FOLLOWING)
+               FROM src WHERE rid < 257 ORDER BY rid""",
+            ordered=True,
+        ),
+        Case(
+            "m4_groups_and_exclude",
+            """SELECT rid,
+                      sum(v) OVER (PARTITION BY g ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW),
+                      sum(v) OVER (PARTITION BY g ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE GROUP),
+                      sum(v) OVER (PARTITION BY g ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE TIES)
+               FROM src WHERE rid < 257 ORDER BY rid""",
+            ordered=True,
+        ),
+        Case(
+            "m4_ignore_nulls_and_filter",
+            """SELECT rid,
+                      lag(v IGNORE NULLS) OVER (PARTITION BY g ORDER BY rid),
+                      lead(v IGNORE NULLS) OVER (PARTITION BY g ORDER BY rid),
+                      first_value(v IGNORE NULLS) OVER (PARTITION BY g ORDER BY rid ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                      last_value(v IGNORE NULLS) OVER (PARTITION BY g ORDER BY rid ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                      sum(v) FILTER (WHERE p) OVER (PARTITION BY g ORDER BY rid ROWS BETWEEN 3 PRECEDING AND 2 FOLLOWING),
+                      count(*) FILTER (WHERE p) OVER (PARTITION BY g ORDER BY k RANGE BETWEEN 4 PRECEDING AND 4 FOLLOWING)
+               FROM src WHERE rid < 257 ORDER BY rid""",
+            ordered=True,
+        ),
     ]
 
 

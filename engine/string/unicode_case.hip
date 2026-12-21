@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: Apache-2.0
+// Full 2-Pass Variable-Length Unicode UPPER/LOWER GPU Operator (Tier-1 General).
+// Consumes FLAT, VARCHAR_NATIVE_REF (incl. LocalDict & streaming FSST),
+// VARCHAR_DICT_REF, and VARCHAR_DICT_TRANSIENT with zero host round-trips:
+//   Pass 1: Exact UTF-8 output byte length per row + validity bitmask + total bytes.
+//   Scan:   CUB (CUDA) / rocPRIM (ROCm) GPU prefix sum -> exact dst_out->d_offs[0..N].
+//   Pass 2: Exact UTF-8 byte write directly into tenzza_device_alloc'd dst_out->d_data.
+// Portable across NVIDIA CUDA and AMD ROCm HIP (wave32/wave64 safe).
+
+#include "string/unicode_case.hpp"
+#include "runtime/cancellation.hpp"
+#include "runtime/prim_compat.hpp"
+
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <vector>
+
+namespace tenzza::string::ucase {
+namespace {
+
+using namespace tenzza::string::ext;
+
+constexpr uint32_t kUcaseFlagCancel = 4u;
+
+struct UnicodeCaseMeta {
+    uint32_t flags[2]; // flags[0]: any_null; flags[1]: kExtFlagOvf | kExtFlagUnsup | kUcaseFlagCancel
+    unsigned long long total_bytes;
+};
+static_assert(sizeof(UnicodeCaseMeta) == 16u, "unexpected UnicodeCaseMeta layout");
+
+template <bool ToUpper, bool HasFsst>
+__global__ void UnicodeCasePass1Kernel(ExtStrInputDev src, uint64_t row_count,
+                                       const volatile uint32_t *__restrict__ d_abort_flag,
+                                       uint32_t *__restrict__ d_row_len,
+                                       uint32_t *__restrict__ dst_offsets,
+                                       uint64_t *__restrict__ dst_valid,
+                                       uint32_t *__restrict__ d_flags,
+                                       unsigned long long *__restrict__ d_total_bytes) {
+    __shared__ uint8_t s_valid[kBlockThreads];
+    __shared__ uint64_t s_bytes[kBlockThreads];
+    __shared__ BlockVNativeSegCache s_seg;
+    __shared__ uint32_t s_cancel;
+
+    const uint32_t tid = threadIdx.x;
+    if (blockIdx.x == 0u && tid == 0u) dst_offsets[0] = 0u;
+
+    uint32_t l_null = 0u;
+    uint32_t l_err = 0u;
+    uint64_t tbytes = 0ULL;
+    uint32_t iter = 0u;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
+         br += block_stride, ++iter) {
+        if (tid == 0u) {
+            s_cancel = ((iter & 63u) == 0u &&
+                        tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag))
+                           ? 1u
+                           : 0u;
+        }
+        __syncthreads();
+        if (s_cancel != 0u) {
+            l_err |= kUcaseFlagCancel;
+            break;
+        }
+
+        LoadBlockVNativeSegCache(src, br, row_count, s_seg);
+        const uint64_t row = br + tid;
+        uint8_t vf = 0u;
+        uint32_t out_len = 0u;
+        if (row < row_count) {
+            ExtStrRowRawOrFsst sp{};
+            if (!ReadExtStrRowSpanCachedDev(src, row, &s_seg, sp)) {
+                l_null = 1u;
+                vf = 0u;
+                out_len = 0u;
+            } else {
+                vf = 1u;
+                if (sp.len > 0u) {
+                    if constexpr (HasFsst) {
+                        if (sp.is_fsst != 0u) {
+                            bool row_ovf = false;
+                            if (!MeasureUtf8CaseFsst<ToUpper>(sp, out_len, row_ovf)) {
+                                l_err |= row_ovf ? kExtFlagOvf : kExtFlagUnsup;
+                                out_len = 0u;
+                            }
+                        } else if (sp.len > 0xA0000000u) {
+                            l_err |= kExtFlagOvf;
+                            out_len = 0u;
+                        } else if (!tenzza::string::utf8_case::MeasureUtf8CaseSpan<ToUpper>(
+                                       sp.ptr, sp.len, out_len)) {
+                            l_err |= kExtFlagUnsup;
+                            out_len = 0u;
+                        }
+                    } else if (sp.len > 0xA0000000u) {
+                        l_err |= kExtFlagOvf;
+                        out_len = 0u;
+                    } else if (!tenzza::string::utf8_case::MeasureUtf8CaseSpan<ToUpper>(
+                                   sp.ptr, sp.len, out_len)) {
+                        l_err |= kExtFlagUnsup;
+                        out_len = 0u;
+                    }
+                }
+                tbytes += static_cast<uint64_t>(out_len);
+            }
+            d_row_len[row] = out_len;
+        }
+        PackBlockValidBits(s_valid, vf, br, row_count, dst_valid);
+    }
+
+    BlockAccumBytes(s_bytes, tbytes, d_total_bytes);
+    if (l_null != 0u) atomicOr(&d_flags[0], 1u);
+    if (l_err != 0u) atomicOr(&d_flags[1], l_err);
+}
+
+template <bool ToUpper, bool HasFsst>
+__global__ void UnicodeCasePass2Kernel(ExtStrInputDev src, uint64_t row_count,
+                                       const volatile uint32_t *__restrict__ d_abort_flag,
+                                       const uint32_t *__restrict__ d_offsets,
+                                       const uint32_t *__restrict__ d_row_len,
+                                       uint8_t *__restrict__ dst_data,
+                                       uint32_t *__restrict__ d_cancel_out) {
+    __shared__ BlockVNativeSegCache s_seg;
+    __shared__ uint32_t s_cancel;
+
+    const uint32_t tid = threadIdx.x;
+    uint32_t iter = 0u;
+    const uint64_t block_stride = static_cast<uint64_t>(gridDim.x) * kBlockThreads;
+
+    for (uint64_t br = static_cast<uint64_t>(blockIdx.x) * kBlockThreads; br < row_count;
+         br += block_stride, ++iter) {
+        if (tid == 0u) {
+            s_cancel = ((iter & 63u) == 0u &&
+                        tenzza::runtime::DeviceCancelFlagTripped(d_abort_flag))
+                           ? 1u
+                           : 0u;
+        }
+        __syncthreads();
+        if (s_cancel != 0u) {
+            if (tid == 0u) atomicOr(d_cancel_out, 1u);
+            break;
+        }
+
+        LoadBlockVNativeSegCache(src, br, row_count, s_seg);
+        const uint64_t row = br + tid;
+        if (row < row_count) {
+            const uint32_t out_len = d_row_len[row];
+            if (out_len > 0u) {
+                ExtStrRowRawOrFsst sp{};
+                if (ReadExtStrRowSpanCachedDev(src, row, &s_seg, sp) && sp.len > 0u) {
+                    uint8_t *dp = dst_data + d_offsets[row];
+                    if constexpr (HasFsst) {
+                        if (sp.is_fsst != 0u) {
+                            CopyUtf8CaseFsst<ToUpper>(dp, sp);
+                        } else {
+                            CopyUtf8CaseSpanFast<ToUpper>(dp, sp.ptr, sp.len);
+                        }
+                    } else {
+                        CopyUtf8CaseSpanFast<ToUpper>(dp, sp.ptr, sp.len);
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <bool ToUpper>
+int32_t LaunchUnicodeCase2Pass(const ExtStrInputDev &src_dev, uint64_t rows,
+                               TenzzaColumnView *dst_out, int32_t device_id) {
+    const uint64_t valid_words = NumBitmaskWords(rows);
+    ScopedDeviceBuf b_offsets(device_id);
+    ScopedDeviceBuf b_lengths(device_id);
+    ScopedDeviceBuf b_valid(device_id);
+    ScopedDeviceBuf b_data(device_id);
+    if (!b_offsets.Alloc((rows + 1ULL) * sizeof(uint32_t)) ||
+        !b_lengths.Alloc(rows * sizeof(uint32_t)) ||
+        !b_valid.Alloc(valid_words * sizeof(uint64_t))) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+
+    const size_t scan_count = static_cast<size_t>(rows);
+    size_t scan_temp = 0u;
+    if (HipFail(tenzza::runtime::prim::InclusiveSum(nullptr, scan_temp,
+                                                    static_cast<const uint32_t *>(nullptr),
+                                                    static_cast<uint32_t *>(nullptr), scan_count,
+                                                    nullptr))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+
+    size_t need = kScratchAlign * 2u;
+    if (!AddAligned(need, scan_temp, 1u)) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+
+    DefaultStreamFence fence;
+    auto sc = tenzza::runtime::arena_pool::ArenaPool().Acquire(LaneForBytes(need), need, device_id);
+    if (!sc || !sc.Ensure(need, kScratchAlign, device_id)) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+    hipStream_t stream = sc.stream();
+    StreamSyncGuard guard(stream);
+    if (!fence.Wait(stream)) return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+
+    BumpAlloc ba(sc.d_base(), sc.d_cap());
+    auto *d_meta = ba.Alloc<UnicodeCaseMeta>(1u);
+    uint32_t *d_cancel_flag = ba.Alloc<uint32_t>(1u);
+    const size_t temp_alloc = AlignUp(scan_temp == 0u ? kScratchAlign : scan_temp);
+    void *d_temp = ba.AllocBytes(temp_alloc);
+    if (!d_meta || !d_cancel_flag || !d_temp) {
+        return TENZZA_STRING_ERR_DEVICE_ALLOC;
+    }
+
+    auto *d_row_len = static_cast<uint32_t *>(b_lengths.ptr);
+    auto *d_offsets = static_cast<uint32_t *>(b_offsets.ptr);
+    auto *d_valid = static_cast<uint64_t *>(b_valid.ptr);
+    const volatile uint32_t *d_abort = tenzza::runtime::GetActiveThreadCancelFlag();
+    const uint32_t grid = GridBlocksFor(rows);
+    const bool has_fsst = (src_dev.kind == kInVNativeFsst);
+
+    guard.dirty = true;
+    if (HipFail(hipMemsetAsync(d_meta, 0, sizeof(*d_meta), stream)) ||
+        HipFail(hipMemsetAsync(d_cancel_flag, 0, sizeof(uint32_t), stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+
+    if (has_fsst) {
+        UnicodeCasePass1Kernel<ToUpper, true><<<grid, kBlockThreads, 0, stream>>>(
+            src_dev, rows, d_abort, d_row_len, d_offsets, d_valid, d_meta->flags,
+            &d_meta->total_bytes);
+    } else {
+        UnicodeCasePass1Kernel<ToUpper, false><<<grid, kBlockThreads, 0, stream>>>(
+            src_dev, rows, d_abort, d_row_len, d_offsets, d_valid, d_meta->flags,
+            &d_meta->total_bytes);
+    }
+
+    size_t exec_temp = temp_alloc;
+    auto *hm = reinterpret_cast<UnicodeCaseMeta *>(sc.h_meta());
+    if (HipFail(hipGetLastError()) ||
+        HipFail(tenzza::runtime::prim::InclusiveSum(d_temp, exec_temp, d_row_len, d_offsets + 1,
+                                                    scan_count, stream)) ||
+        HipFail(hipMemcpyAsync(hm, d_meta, sizeof(*hm), hipMemcpyDeviceToHost, stream)) ||
+        HipFail(hipStreamSynchronize(stream))) {
+        return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+    }
+    guard.dirty = false;
+
+    if ((hm->flags[1] & kUcaseFlagCancel) != 0u || tenzza::runtime::IsActiveThreadCancelled()) {
+        return TENZZA_ERR_CANCELLED;
+    }
+    if ((hm->flags[1] & kExtFlagUnsup) != 0u) {
+        return TENZZA_STRING_ERR_UNSUPPORTED_OP;
+    }
+    const uint8_t any_null = (hm->flags[0] != 0u) ? 1u : 0u;
+    const uint64_t total_bytes = static_cast<uint64_t>(hm->total_bytes);
+    if ((hm->flags[1] & kExtFlagOvf) != 0u || total_bytes > kMaxExtOutBytes) {
+        return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
+    }
+
+    if (total_bytes > 0ULL) {
+        if (!b_data.Alloc(total_bytes)) return TENZZA_STRING_ERR_DEVICE_ALLOC;
+        guard.dirty = true;
+        if (has_fsst) {
+            UnicodeCasePass2Kernel<ToUpper, true><<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, rows, d_abort, d_offsets, d_row_len, static_cast<uint8_t *>(b_data.ptr),
+                d_cancel_flag);
+        } else {
+            UnicodeCasePass2Kernel<ToUpper, false><<<grid, kBlockThreads, 0, stream>>>(
+                src_dev, rows, d_abort, d_offsets, d_row_len, static_cast<uint8_t *>(b_data.ptr),
+                d_cancel_flag);
+        }
+        auto *h_cancel = reinterpret_cast<uint32_t *>(sc.h_meta());
+        if (HipFail(hipGetLastError()) ||
+            HipFail(hipMemcpyAsync(h_cancel, d_cancel_flag, sizeof(uint32_t),
+                                   hipMemcpyDeviceToHost, stream)) ||
+            HipFail(hipStreamSynchronize(stream))) {
+            return TENZZA_STRING_ERR_KERNEL_LAUNCH;
+        }
+        guard.dirty = false;
+        if (*h_cancel != 0u || tenzza::runtime::IsActiveThreadCancelled()) {
+            return TENZZA_ERR_CANCELLED;
+        }
+    }
+
+    dst_out->d_data = b_data.Release();
+    dst_out->d_offs = static_cast<uint32_t *>(b_offsets.Release());
+    dst_out->d_lens = static_cast<uint32_t *>(b_lengths.Release());
+    if (any_null != 0u) {
+        dst_out->d_valid_bits = static_cast<uint64_t *>(b_valid.Release());
+        dst_out->has_nulls = 1u;
+    } else {
+        dst_out->d_valid_bits = nullptr;
+        dst_out->has_nulls = 0u;
+    }
+    dst_out->row_count = rows;
+    dst_out->byte_count = total_bytes;
+    return TENZZA_STRING_OK;
+}
+
+} // namespace
+} // namespace tenzza::string::ucase
+
+extern "C" int32_t tenzza_string_unicode_case_2pass(const TenzzaColumnView *src_col,
+                                                    uint8_t to_upper, TenzzaColumnView *dst_out,
+                                                    int32_t device_id) {
+    using namespace tenzza::string::ext;
+    if (!dst_out) return TENZZA_STRING_ERR_INVALID_ARG;
+    ResetOutView(dst_out, TENZZA_DTYPE_VARCHAR);
+    if (!src_col) return TENZZA_STRING_ERR_INVALID_ARG;
+    if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
+
+    const int32_t dev_rc = ValidateDevice(device_id);
+    if (dev_rc != TENZZA_STRING_OK) return dev_rc;
+
+    std::vector<std::shared_ptr<GpuColEntry>> pinned;
+    std::shared_ptr<GpuVarcharNativeCompCol> vnative_opt;
+    std::shared_ptr<GpuVarcharDictCol> vdict_opt;
+    ExtStrInputDev src_dev{};
+    const int32_t res_rc = ResolveStringInput(*src_col, src_dev, pinned, &vnative_opt, &vdict_opt);
+    if (res_rc != TENZZA_STRING_OK) return res_rc;
+
+    const uint64_t rows = src_dev.row_count;
+    if (rows == 0ULL) return TENZZA_STRING_OK;
+    if (rows >= std::numeric_limits<size_t>::max() / sizeof(uint32_t)) {
+        return TENZZA_STRING_ERR_BUFFER_TOO_SMALL;
+    }
+
+    if (to_upper != 0u) {
+        return tenzza::string::ucase::LaunchUnicodeCase2Pass<true>(src_dev, rows, dst_out,
+                                                                   device_id);
+    }
+    return tenzza::string::ucase::LaunchUnicodeCase2Pass<false>(src_dev, rows, dst_out, device_id);
+}

@@ -73,5 +73,12 @@ DeviceColumn GatherTransientDictColumnOnGpu(const DeviceColumn &src, const int32
                                             uint64_t out_rows, bool allow_null_sentinel,
                                             int32_t device_id);
 
+// Adopts an engine-allocated native nested or flat TenzzaColumnView (such as outputs from
+// `tenzza_agg_string_list_eval` or `tenzza_agg_multi_quantile_mode_eval`) with ref-counted cleanup
+// via `free_fn` (e.g., `tenzza_agg_free_nested_output`).
+DeviceColumn AdoptNativeNestedColumn(const TenzzaColumnView &raw_view,
+                                     const LogicalType &logical_type, int32_t device_id,
+                                     void (*free_fn)(TenzzaColumnView *, int32_t));
+
 } // namespace tenzza
 } // namespace duckdb

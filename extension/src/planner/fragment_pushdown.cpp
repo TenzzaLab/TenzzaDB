@@ -3,6 +3,7 @@
 // WHOLE_QUERY_ROOT / LEAF_SOURCE / STREAMING_OPERATOR GPU-native lowering.
 // Strict -std=c++11.
 #include "planner/fragment_pushdown.hpp"
+#include "tenzza_execution_mode.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 
 #include "planner/fragment_tpch_ops.hpp"
@@ -634,7 +635,9 @@ void WalkMixedModeBottomUp(ClientContext &context, unique_ptr<LogicalOperator> &
 
     // 0. Fast-path resident GPU fixed multi-agg / Top-N leaf subtree replacement
     //    (supersedes legacy LogicalGpuFragment without ever opening libtenzza_engine.so).
-    if (options.allow_leaf_source && FragmentPushdown::IsSubtreePushdownEnabled()) {
+    //    Bypassed under AC-M4.5 TENZZA_DISABLE_SPECIALIZATIONS=1 / tenzza_disable_specializations.
+    if (options.allow_leaf_source && FragmentPushdown::IsSubtreePushdownEnabled() &&
+        !IsTenzzaSpecializationsDisabled(context)) {
         shared_ptr<const FragmentSubtreeMultiAggSpec> multi_agg_spec;
         vector<ColumnBinding> out_bindings;
         vector<LogicalType> out_types;

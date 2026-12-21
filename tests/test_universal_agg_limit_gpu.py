@@ -471,24 +471,23 @@ def test_scalar_quantiles_and_median_gpu_parity(agg_conns) -> None:
         _assert_oracle_parity(gpu, oracle, sql)
 
 
-def test_list_quantile_fails_closed_under_require_native(agg_conns) -> None:
+def test_list_quantile_native_gpu_and_fail_closed(agg_conns) -> None:
     gpu_strict, gpu_auto, oracle = agg_conns
+    # M4: multi-point list quantiles now execute natively on GPU with exact DuckDB parity.
     list_queries = [
         "SELECT quantile_cont(iv, [0.25, 0.75]) FROM items",
         "SELECT quantile_disc(iv, [0.25, 0.75]) FROM items",
         "SELECT grp, quantile(iv, [0.1, 0.5, 0.9]) FROM items GROUP BY grp ORDER BY grp NULLS LAST",
     ]
     for sql in list_queries:
-        with pytest.raises(duckdb.NotImplementedException) as exc_info:
-            gpu_strict.execute(sql).fetchall()
-        assert "NATIVE_PLAN_UNAVAILABLE" in str(exc_info.value) or "list" in str(
-            exc_info.value
-        ).lower()
+        _assert_oracle_parity(gpu_strict, oracle, sql)
 
-        # Under mode="auto" (require_native=False), falls back cleanly to DuckDB with exact parity.
-        auto_rows = gpu_auto.execute(sql).fetchall()
-        oracle_rows = oracle.execute(sql).fetchall()
-        assert auto_rows == oracle_rows
+    # Unsupported 3-arg arg_min still fails closed under require_native=True with clean auto fallback.
+    bad_sql = "SELECT arg_min(grp, iv, 2) FROM items"
+    with pytest.raises(duckdb.NotImplementedException) as exc_info:
+        gpu_strict.execute(bad_sql).fetchall()
+    assert "NATIVE_PLAN_UNAVAILABLE" in str(exc_info.value)
+    assert gpu_auto.execute(bad_sql).fetchall() == oracle.execute(bad_sql).fetchall()
 
 
 # ============================================================================

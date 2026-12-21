@@ -791,20 +791,37 @@ def test_f9_qualify_topk(gpu_and_oracle) -> None:
 
 
 @pytest.mark.parametrize(
-    "unsupported_sql",
+    "m4_window_sql",
     [
         # GROUPS frame
-        "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM wdata",
+        "SELECT id, SUM(v) OVER (PARTITION BY p ORDER BY k GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM wdata ORDER BY id",
         # Bounded RANGE frame (numeric offset)
-        "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM wdata",
+        "SELECT id, SUM(v) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM wdata ORDER BY id",
+        # IGNORE NULLS
+        "SELECT id, FIRST_VALUE(v IGNORE NULLS) OVER (PARTITION BY p ORDER BY k, id) FROM wdata ORDER BY id",
+        # EXCLUDE CURRENT ROW
+        "SELECT id, SUM(v) OVER (PARTITION BY p ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM wdata ORDER BY id",
+        # Window FILTER (WHERE ...)
+        "SELECT id, SUM(v) FILTER (WHERE v > 100) OVER (PARTITION BY p) FROM wdata ORDER BY id",
+    ],
+)
+def test_m4_general_window_clauses_gpu_parity(gpu_and_oracle, m4_window_sql: str) -> None:
+    gpu_conn, oracle = gpu_and_oracle
+    gpu_rows = gpu_conn.execute(m4_window_sql).fetchall()
+    _assert_gpu_native(tenzza.status(gpu_conn), m4_window_sql)
+    oracle_rows = oracle.execute(m4_window_sql).fetchall()
+    assert gpu_rows == oracle_rows
+
+
+@pytest.mark.parametrize(
+    "unsupported_sql",
+    [
         # Dynamic ROWS frame offset (column expression instead of constant)
         "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k, id ROWS BETWEEN off_col PRECEDING AND CURRENT ROW) FROM wdata",
-        # IGNORE NULLS
-        "SELECT FIRST_VALUE(v IGNORE NULLS) OVER (PARTITION BY p ORDER BY k, id) FROM wdata",
-        # EXCLUDE CURRENT ROW
-        "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k, id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM wdata",
-        # Window FILTER (WHERE ...)
-        "SELECT SUM(v) FILTER (WHERE v > 100) OVER (PARTITION BY p) FROM wdata",
+        # Dynamic RANGE frame offset (column expression instead of constant)
+        "SELECT SUM(v) OVER (PARTITION BY p ORDER BY k RANGE BETWEEN off_col PRECEDING AND CURRENT ROW) FROM wdata",
+        # Window DISTINCT aggregate
+        "SELECT COUNT(DISTINCT v) OVER (PARTITION BY p) FROM wdata",
     ],
 )
 def test_f9_unsupported_window_clauses_fail_closed(gpu_and_oracle, unsupported_sql: str) -> None:

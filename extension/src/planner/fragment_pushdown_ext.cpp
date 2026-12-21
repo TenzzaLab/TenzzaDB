@@ -16,6 +16,7 @@
 #include "planner/expr_text_format.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/column_type.hpp"
+#include "executor/ops_m4_general.hpp"
 
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
@@ -152,7 +153,9 @@ bool CanEvaluateAggregateFilterTree(const Expression &expr, const ExprLoweringOp
                 name != "regexp_matches" && name != "regexp_full_match") return false;
         } else if (name == "left" || name == "right" || name == "substr" || name == "substring" ||
                    name == "replace" || name == "lpad" || name == "rpad" ||
-                   name == "regexp_replace" || name == "trim" || name == "btrim" ||
+                   name == "regexp_replace" || name == "regexp_matches" ||
+                   name == "regexp_full_match" || name == "regexp_extract" ||
+                   name == "trim" || name == "btrim" ||
                    name == "ltrim" || name == "rtrim") {
             break;
         } else {
@@ -647,10 +650,36 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
     out_item.is_distinct = agg_expr.IsDistinct();
     out_item.has_filter = (agg_expr.filter != nullptr);
 
+    const std::string &lname_pre = out_item.func_name;
+    const bool allow_order_by =
+        (lname_pre == "string_agg" || lname_pre == "group_concat" || lname_pre == "listagg" ||
+         lname_pre == "list" || lname_pre == "array_agg" || lname_pre == "list_agg");
     if (agg_expr.order_bys && !agg_expr.order_bys->orders.empty()) {
-        out_item.fail_reason =
-            "ordered aggregates (ORDER BY inside aggregate) are unsupported on GPU";
-        return false;
+        if (!allow_order_by) {
+            out_item.fail_reason =
+                "ordered aggregates (ORDER BY inside aggregate) are unsupported on GPU for " +
+                agg_expr.function.name;
+            return false;
+        }
+        if (agg_expr.order_bys->orders.size() > TENZZA_AGG_MAX_ORDER_KEYS) {
+            out_item.fail_reason =
+                "ordered aggregate ORDER BY exceeds 4 keys on GPU";
+            return false;
+        }
+        std::string ord_bad_col;
+        for (size_t o = 0u; o < agg_expr.order_bys->orders.size(); ++o) {
+            const BoundOrderByNode &ob = agg_expr.order_bys->orders[o];
+            if (!ob.expression || !ResolveColumnType(ob.expression->return_type).Supported()) {
+                out_item.fail_reason = "unsupported ORDER BY expression type in aggregate";
+                return false;
+            }
+            if (HasNonBinaryVarcharCollationInExpr(*ob.expression, ord_bad_col)) {
+                out_item.collation_is_non_binary = true;
+                out_item.fail_reason =
+                    "NON_BINARY_COLLATION: aggregate ORDER BY uses collation '" + ord_bad_col + "'";
+                return false;
+            }
+        }
     }
 
     // Mandatory binary-collation validation across return type and all child arguments.
@@ -968,7 +997,7 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         return true;
     }
 
-    // 10. Scalar QUANTILE_CONT / QUANTILE_DISC / QUANTILE / MEDIAN (list quantile fail-closed)
+    // 10. QUANTILE_CONT / QUANTILE_DISC / QUANTILE / MEDIAN (scalar + M4 multi-point list)
     if (lname == "quantile_cont" || lname == "quantile_disc" || lname == "quantile" ||
         lname == "median") {
         if (is_distinct) {
@@ -982,6 +1011,40 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         if (ResolveColumnType(agg_expr.children[0]->return_type).UsesKeyEncoding()) {
             out_item.fail_reason = "quantile requires a supported native value domain";
             return false;
+        }
+        if (agg_expr.return_type.id() == LogicalTypeId::LIST && lname != "median") {
+            const LogicalType &child_ret = ListType::GetChildType(agg_expr.return_type);
+            const LogicalType &in_t = agg_expr.children[0]->return_type;
+            if (lname == "quantile_cont") {
+                if (child_ret.id() != LogicalTypeId::DOUBLE ||
+                    (!in_t.IsIntegral() && in_t.id() != LogicalTypeId::DOUBLE) ||
+                    in_t.id() == LogicalTypeId::HUGEINT ||
+                    in_t.id() == LogicalTypeId::UHUGEINT) {
+                    out_item.fail_reason =
+                        "multi-point quantile_cont requires integral/DOUBLE input producing LIST<DOUBLE>";
+                    return false;
+                }
+            } else {
+                if (child_ret != in_t) {
+                    out_item.fail_reason =
+                        "multi-point quantile_disc requires output child type matching input type";
+                    return false;
+                }
+            }
+            std::vector<double> qs;
+            bool q_desc = false;
+            if (!TryExtractMultiQuantileParams(agg_expr, qs, q_desc, out_item.fail_reason)) {
+                return false;
+            }
+            out_item.agg_op = (lname == "quantile_cont") ? TENZZA_AGG_OP_MULTI_QUANTILE_CONT
+                                                         : TENZZA_AGG_OP_MULTI_QUANTILE_DISC;
+            out_item.is_extended_op = true;
+            out_item.is_m4_general_agg = true;
+            out_item.is_quantile = true;
+            out_item.multi_quantiles = std::move(qs);
+            out_item.multi_quantile_desc = q_desc;
+            out_item.supported = true;
+            return true;
         }
         double q = 0.5;
         bool q_desc = false;
@@ -1003,6 +1066,73 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         out_item.quantile_desc = q_desc;
         out_item.ext_spec.quantile_q = q;
         out_item.ext_spec.quantile_desc = q_desc ? 1u : 0u;
+        out_item.supported = true;
+        return true;
+    }
+
+    // 11. M4 Tier-1 STRING_AGG / GROUP_CONCAT / LISTAGG (with optional ORDER BY / DISTINCT / FILTER)
+    if (lname == "string_agg" || lname == "group_concat" || lname == "listagg") {
+        if (agg_expr.children.empty() || agg_expr.children.size() > 2u ||
+            agg_expr.return_type.id() != LogicalTypeId::VARCHAR) {
+            out_item.fail_reason = lname + " requires 1..2 arguments and VARCHAR return type";
+            return false;
+        }
+        std::string sep;
+        bool sep_null = false;
+        if (!TryExtractStringAggSeparator(agg_expr, sep, sep_null)) {
+            out_item.fail_reason = lname + " separator must be a constant VARCHAR";
+            return false;
+        }
+        out_item.agg_op = TENZZA_AGG_OP_STRING_AGG;
+        out_item.is_extended_op = true;
+        out_item.is_m4_general_agg = true;
+        out_item.string_agg_sep = sep;
+        out_item.string_agg_sep_is_null = sep_null;
+        out_item.preserve_null_elements = false;
+        out_item.supported = true;
+        return true;
+    }
+
+    // 12. M4 Tier-1 LIST / ARRAY_AGG / LIST_AGG (with optional ORDER BY / DISTINCT / FILTER)
+    if (lname == "list" || lname == "array_agg" || lname == "list_agg") {
+        if (agg_expr.children.size() != 1u ||
+            agg_expr.return_type.id() != LogicalTypeId::LIST) {
+            out_item.fail_reason = lname + " requires 1 argument and LIST return type";
+            return false;
+        }
+        const LogicalType &child_t = ListType::GetChildType(agg_expr.return_type);
+        if (child_t.id() == LogicalTypeId::LIST || child_t.id() == LogicalTypeId::STRUCT ||
+            child_t.id() == LogicalTypeId::MAP || child_t.id() == LogicalTypeId::ARRAY ||
+            !ResolveColumnType(child_t).Supported()) {
+            out_item.fail_reason = lname + " nested element type unsupported on GPU: " +
+                                   child_t.ToString();
+            return false;
+        }
+        out_item.agg_op = TENZZA_AGG_OP_LIST_AGG;
+        out_item.is_extended_op = true;
+        out_item.is_m4_general_agg = true;
+        out_item.preserve_null_elements = true;
+        out_item.supported = true;
+        return true;
+    }
+
+    // 13. M4 Tier-1 MODE(x)
+    if (lname == "mode") {
+        if (is_distinct || agg_expr.children.size() != 1u) {
+            out_item.fail_reason = "MODE requires 1 non-DISTINCT argument";
+            return false;
+        }
+        const LogicalTypeId cid = agg_expr.children[0]->return_type.id();
+        if (cid == LogicalTypeId::LIST || cid == LogicalTypeId::STRUCT ||
+            cid == LogicalTypeId::MAP || cid == LogicalTypeId::ARRAY ||
+            ResolveColumnType(agg_expr.children[0]->return_type).UsesKeyEncoding()) {
+            out_item.fail_reason = "MODE input type unsupported on GPU: " +
+                                   agg_expr.children[0]->return_type.ToString();
+            return false;
+        }
+        out_item.agg_op = TENZZA_AGG_OP_MODE;
+        out_item.is_extended_op = true;
+        out_item.is_m4_general_agg = true;
         out_item.supported = true;
         return true;
     }
@@ -1155,6 +1285,15 @@ bool LowerExtendedAggregateOperator(const LogicalAggregate &agg,
             out_desc.collation_is_non_binary = item.collation_is_non_binary;
             out_desc.support_code = TenzzaSupportCode::UNSUPPORTED_EXPRESSION;
             out_desc.fail_reason = item.fail_reason;
+            out_desc.aggs.push_back(item);
+            return false;
+        }
+        if (item.is_m4_general_agg &&
+            (out_desc.has_grouping_sets || agg.groups.size() > TENZZA_AGG_MAX_KEYS)) {
+            out_desc.ok = false;
+            out_desc.support_code = TenzzaSupportCode::UNSUPPORTED_EXPRESSION;
+            out_desc.fail_reason =
+                "M4 Tier-1 string/list/quantile/mode aggregates do not support GROUPING SETS or >16 keys";
             out_desc.aggs.push_back(item);
             return false;
         }

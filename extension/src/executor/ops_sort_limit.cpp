@@ -89,6 +89,9 @@ namespace {
 // `order_by_agg_idx = UINT32_MAX`) for early-stop group discovery.
 bool TryExecuteLimitOverAggregate(ExecRuntimeState &state, const ExecNode &limit_node,
                                   DeviceTable &out_table) {
+    if (state.disable_specializations) {
+        return false;
+    }
     if (limit_node.kind != ExecNodeKind::LIMIT || !limit_node.has_limit ||
         limit_node.limit_val < 0LL || limit_node.children.size() != 1u || !limit_node.children[0]) {
         return false;

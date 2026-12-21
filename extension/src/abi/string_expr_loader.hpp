@@ -25,6 +25,21 @@ typedef int32_t (*TenzzaStringEvalPredBitmaskFn)(const TenzzaColumnView *str_col
                                                  uint64_t *d_out_mask, uint8_t intersect,
                                                  int32_t device_id);
 
+typedef int32_t (*TenzzaStringUnicodeCase2PassAccessorFn)(const TenzzaColumnView *src_col,
+                                                          uint8_t to_upper,
+                                                          TenzzaColumnView *dst_out,
+                                                          int32_t device_id);
+
+typedef int32_t (*TenzzaStringRegexNfaValidateAccessorFn)(
+    const char *h_pattern, uint32_t pattern_len, const char *h_rewrite_or_null,
+    uint32_t rewrite_len, const char *h_options_or_null, uint32_t options_len,
+    uint8_t op_mode, int32_t group_idx);
+
+typedef int32_t (*TenzzaStringRegexNfaEvalAccessorFn)(const TenzzaColumnView *src_col,
+                                                      const TenzzaRegexNfaSpec *spec,
+                                                      TenzzaColumnView *dst_out,
+                                                      int32_t device_id);
+
 // Lock-free atomic check: true iff libtenzza_engine was already loaded via this loader.
 // NEVER triggers dlopen.
 bool IsStringExprEngineLoadedNow();
@@ -32,6 +47,9 @@ bool IsStringExprEngineLoadedNow();
 TenzzaStringRegexpReplaceFn GetStringRegexpReplaceFn();
 TenzzaStringFusedChainFn GetStringFusedChainFn();
 TenzzaStringEvalPredBitmaskFn GetStringEvalPredBitmaskFn();
+TenzzaStringUnicodeCase2PassAccessorFn GetStringUnicodeCase2PassFn();
+TenzzaStringRegexNfaValidateAccessorFn GetStringRegexNfaValidateFn();
+TenzzaStringRegexNfaEvalAccessorFn GetStringRegexNfaEvalFn();
 
 } // namespace tenzza
 } // namespace duckdb

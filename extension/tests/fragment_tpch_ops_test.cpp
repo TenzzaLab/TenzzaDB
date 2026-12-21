@@ -648,23 +648,44 @@ void TestWindowLoweringAndFailClosedFrames() {
         int32_t expected_status;
         const char *label;
     };
+    // M4 Tier-1 general window clauses now succeed natively on GPU.
+    const char *m4_win_ok_sqls[] = {
+        "SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
+        "GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t_orders",
+        "SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
+        "RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t_orders",
+        "SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
+        "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) FROM t_orders",
+        "SELECT LAG(val IGNORE NULLS) OVER (PARTITION BY grp ORDER BY id) FROM t_orders",
+        "SELECT SUM(val) FILTER (WHERE id > 1) OVER (PARTITION BY grp) FROM t_orders",
+    };
+    for (size_t i = 0; i < sizeof(m4_win_ok_sqls) / sizeof(m4_win_ok_sqls[0]); ++i) {
+        con.BeginTransaction();
+        unique_ptr<LogicalOperator> plan = PlanSql(con, m4_win_ok_sqls[i], true);
+        const LogicalOperator *wop = FindFirstOp(plan.get(), LogicalOperatorType::LOGICAL_WINDOW);
+        CHECK_TRUE(wop != nullptr, std::string("found LOGICAL_WINDOW for M4 general window ") +
+                                       std::to_string(i));
+        if (wop) {
+            ExtendedAnalyticalOpDesc desc;
+            CHECK_TRUE(TryLowerExtendedAnalyticalOperator(*wop, desc) && desc.ok &&
+                           desc.window.all_frames_supported,
+                       std::string("M4 general window lowered natively: ") + m4_win_ok_sqls[i]);
+        }
+        TenzzaSupportDecision gdec;
+        unique_ptr<FragmentNode> graph = FragmentPushdown::BuildFragmentGraph(*plan, gdec);
+        CHECK_TRUE(graph != nullptr && gdec.supported,
+                   std::string("BuildFragmentGraph admitted M4 general window: ") +
+                       m4_win_ok_sqls[i]);
+        con.Rollback();
+    }
+
     const FailClosedWinCase fail_cases[] = {
-        {"SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
-         "GROUPS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM t_orders",
-         static_cast<int32_t>(TENZZA_WIN_ERR_UNSUPPORTED_FRAME), "GROUPS"},
-        {"SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
-         "RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t_orders",
-         static_cast<int32_t>(TENZZA_WIN_ERR_UNSUPPORTED_FRAME), "bounded_RANGE_offsets"},
         {"SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
          "ROWS BETWEEN id PRECEDING AND CURRENT ROW) FROM t_orders",
          static_cast<int32_t>(TENZZA_WIN_ERR_UNSUPPORTED_FRAME), "dynamic_ROWS_offsets"},
         {"SELECT SUM(val) OVER (PARTITION BY grp ORDER BY id "
-         "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE CURRENT ROW) FROM t_orders",
-         static_cast<int32_t>(TENZZA_WIN_ERR_UNSUPPORTED_FRAME), "EXCLUDE_CURRENT_ROW"},
-        {"SELECT LAG(val IGNORE NULLS) OVER (PARTITION BY grp ORDER BY id) FROM t_orders",
-         static_cast<int32_t>(TENZZA_WIN_ERR_UNSUPPORTED_FRAME), "IGNORE_NULLS"},
-        {"SELECT SUM(val) FILTER (WHERE id > 1) OVER (PARTITION BY grp) FROM t_orders",
-         static_cast<int32_t>(TENZZA_WIN_ERR_UNSUPPORTED_FRAME), "FILTER_clause"},
+         "RANGE BETWEEN id PRECEDING AND CURRENT ROW) FROM t_orders",
+         static_cast<int32_t>(TENZZA_WIN_ERR_UNSUPPORTED_FRAME), "dynamic_RANGE_offsets"},
         {"SELECT ROW_NUMBER() OVER (PARTITION BY label_nc ORDER BY id) FROM t_orders",
          static_cast<int32_t>(TENZZA_WIN_ERR_NON_BINARY_COLLATION), "non_binary_collation"},
     };

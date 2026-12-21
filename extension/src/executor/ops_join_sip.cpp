@@ -1217,6 +1217,9 @@ bool TryExecuteIdenticalScanFilterPair(ExecRuntimeState &state, const ExecNode &
 
 bool TryExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node,
                            DeviceTable &out_table) {
+    if (state.disable_specializations) {
+        return false;
+    }
     if (node.kind != ExecNodeKind::COMPARISON_JOIN || node.children.size() != 2u ||
         !node.children[0] || !node.children[1] || node.join_conditions.empty() ||
         node.join_conditions.size() > TENZZA_JOIN_MAX_KEYS) {

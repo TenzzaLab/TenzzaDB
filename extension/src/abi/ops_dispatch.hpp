@@ -34,6 +34,11 @@ typedef int32_t (*TenzzaAggResFixedMultiFn)(uint64_t, uint64_t, const TenzzaResA
 typedef int32_t (*TenzzaAggResFixedCountTopNFn)(uint64_t, uint64_t, uint32_t, int32_t, int64_t,
                                                 uint32_t, TenzzaFixedCountRow *, uint32_t *);
 typedef int32_t (*TenzzaAggResDistinctI64Fn)(uint64_t, uint64_t, uint32_t, uint64_t *);
+typedef int32_t (*TenzzaAggStringListEvalFn)(const TenzzaStringListAggSpec *, TenzzaColumnView *,
+                                             int32_t);
+typedef int32_t (*TenzzaAggMultiQuantileModeEvalFn)(const TenzzaMultiQuantileModeSpec *,
+                                                    TenzzaColumnView *, int32_t);
+typedef void (*TenzzaAggFreeNestedOutputFn)(TenzzaColumnView *, int32_t);
 
 typedef uint32_t (*TenzzaJoinAbiVersionFn)(void);
 typedef int32_t (*TenzzaJoinCoreEvalFn)(const TenzzaTableDesc *, const TenzzaTableDesc *,
@@ -52,6 +57,15 @@ typedef int32_t (*TenzzaJoinBloomProbeBitmaskFn)(const TenzzaJoinBloomFilterHand
                                                  const TenzzaTableDesc *,
                                                  const TenzzaJoinKeySpec *, uint32_t,
                                                  const uint64_t *, uint64_t *, uint64_t *, int32_t);
+typedef int32_t (*TenzzaJoinRangeSortMergeFn)(const TenzzaTableDesc *, const TenzzaTableDesc *,
+                                              const TenzzaJoinPlanDesc *, TenzzaJoinResultDesc *,
+                                              int32_t);
+typedef int32_t (*TenzzaJoinAsofEvalFn)(const TenzzaTableDesc *, const TenzzaTableDesc *,
+                                        const TenzzaAsofJoinPlanDesc *, TenzzaJoinResultDesc *,
+                                        int32_t);
+typedef int32_t (*TenzzaJoinSkewExpandEvalFn)(const uint32_t *, const uint64_t *, const int32_t *,
+                                              const uint32_t *, uint64_t, uint64_t, int32_t *,
+                                              int32_t *, int32_t);
 
 typedef uint32_t (*TenzzaSortAbiVersionFn)(void);
 typedef int32_t (*TenzzaSortMultiKeyFn)(const TenzzaTableDesc *, const TenzzaSortPlanDesc *,
@@ -76,6 +90,9 @@ typedef int32_t (*TenzzaWindowEvalBoundedFn)(const TenzzaTableDesc *, const Tenz
 typedef int32_t (*TenzzaWindowQualifyTopKFn)(const TenzzaTableDesc *, const TenzzaWindowSpec *,
                                              int64_t, uint8_t, uint32_t *, uint64_t *,
                                              TenzzaColumnView *, int32_t);
+typedef int32_t (*TenzzaWindowEvalGeneralFn)(const TenzzaTableDesc *, const TenzzaWindowSpec *,
+                                             const TenzzaWindowExtFrameSpec *, TenzzaColumnView *,
+                                             int32_t);
 typedef uint32_t (*TenzzaSetOpAbiVersionFn)(void);
 typedef int32_t (*TenzzaSetOpEvalFn)(const TenzzaTableDesc *, const TenzzaTableDesc *,
                                      const TenzzaSetOpSpec *, TenzzaSetOpResult *, int32_t);
@@ -107,8 +124,11 @@ struct NativeAnalyticalApiTable {
     TenzzaAggResFixedMultiFn agg_res_fixed_multi;
     TenzzaAggResFixedCountTopNFn agg_res_fixed_count_topn;
     TenzzaAggResDistinctI64Fn agg_res_distinct_i64;
+    TenzzaAggStringListEvalFn agg_string_list_eval;
+    TenzzaAggMultiQuantileModeEvalFn agg_multi_quantile_mode_eval;
+    TenzzaAggFreeNestedOutputFn agg_free_nested_output;
 
-    // Hash / Range / NLJ Join (J1..J6 + SIP Bloom bitmask pushdown)
+    // Hash / Range / NLJ / ASOF Join (J1..J8 + SIP Bloom + Skew Expand)
     TenzzaJoinAbiVersionFn join_abi_version_fn;
     TenzzaJoinCoreEvalFn join_core_eval;
     TenzzaJoinChainedProbeFn join_chained_probe;
@@ -116,19 +136,23 @@ struct NativeAnalyticalApiTable {
     TenzzaJoinBloomBuildFn join_bloom_build;
     TenzzaJoinBloomDestroyFn join_bloom_destroy;
     TenzzaJoinBloomProbeBitmaskFn join_bloom_probe_bitmask;
+    TenzzaJoinRangeSortMergeFn join_range_sort_merge;
+    TenzzaJoinAsofEvalFn join_asof_eval;
+    TenzzaJoinSkewExpandEvalFn join_skew_expand_eval;
 
     // Multi-Key Sort & Bounded TopN (+ inline E3 expr sort keys)
     TenzzaSortAbiVersionFn sort_abi_version_fn;
     TenzzaSortMultiKeyFn sort_multi_key;
     TenzzaSortMultiKeyExprFilteredFn sort_multi_key_expr_filtered;
 
-    // Native Relational Algebra (Window + Bounded/QUALIFY, SetOps, Filter/Project)
+    // Native Relational Algebra (Window + Bounded/QUALIFY/General, SetOps, Filter/Project)
     TenzzaWindowAbiVersionFn window_abi_version_fn;
     TenzzaWindowEvalFn window_eval;
     TenzzaWindowEvalBatchFn window_eval_batch;
     TenzzaWindowEvalFramesFn window_eval_frames;
     TenzzaWindowEvalBoundedFn window_eval_bounded;
     TenzzaWindowQualifyTopKFn window_qualify_topk;
+    TenzzaWindowEvalGeneralFn window_eval_general;
     TenzzaSetOpAbiVersionFn setop_abi_version_fn;
     TenzzaSetOpEvalFn setop_eval;
     TenzzaRaFilterProjectFn ra_filter_project;
@@ -149,6 +173,9 @@ struct NativeAnalyticalApiTable {
           agg_res_fixed_multi(nullptr),
           agg_res_fixed_count_topn(nullptr),
           agg_res_distinct_i64(nullptr),
+          agg_string_list_eval(nullptr),
+          agg_multi_quantile_mode_eval(nullptr),
+          agg_free_nested_output(nullptr),
           join_abi_version_fn(nullptr),
           join_core_eval(nullptr),
           join_chained_probe(nullptr),
@@ -156,6 +183,9 @@ struct NativeAnalyticalApiTable {
           join_bloom_build(nullptr),
           join_bloom_destroy(nullptr),
           join_bloom_probe_bitmask(nullptr),
+          join_range_sort_merge(nullptr),
+          join_asof_eval(nullptr),
+          join_skew_expand_eval(nullptr),
           sort_abi_version_fn(nullptr),
           sort_multi_key(nullptr),
           sort_multi_key_expr_filtered(nullptr),
@@ -165,6 +195,7 @@ struct NativeAnalyticalApiTable {
           window_eval_frames(nullptr),
           window_eval_bounded(nullptr),
           window_qualify_topk(nullptr),
+          window_eval_general(nullptr),
           setop_abi_version_fn(nullptr),
           setop_eval(nullptr),
           ra_filter_project(nullptr) {}
@@ -224,6 +255,32 @@ struct NativeAnalyticalApiTable {
 
     bool HasWindowQualifyTopK() const {
         return library_loaded && window_qualify_topk != nullptr;
+    }
+
+    bool HasWindowGeneral() const {
+        return library_loaded && window_eval_general != nullptr;
+    }
+
+    bool HasAggStringList() const {
+        return library_loaded && agg_string_list_eval != nullptr &&
+               agg_free_nested_output != nullptr;
+    }
+
+    bool HasAggMultiQuantileMode() const {
+        return library_loaded && agg_multi_quantile_mode_eval != nullptr &&
+               agg_free_nested_output != nullptr;
+    }
+
+    bool HasJoinRangeSortMerge() const {
+        return library_loaded && join_range_sort_merge != nullptr;
+    }
+
+    bool HasJoinAsof() const {
+        return library_loaded && join_asof_eval != nullptr;
+    }
+
+    bool HasJoinSkewExpand() const {
+        return library_loaded && join_skew_expand_eval != nullptr;
     }
 
     bool HasExtendedAnalyticalSymbols() const {
@@ -389,6 +446,32 @@ void DispatchRaFilterProject(const TenzzaTableDesc &input_table,
                              uint32_t *d_surviving_row_ids_out,
                              uint64_t *h_out_count,
                              int32_t device_id);
+
+void DispatchWindowGeneral(const TenzzaTableDesc &input_table,
+                           const TenzzaWindowSpec &spec,
+                           const TenzzaWindowExtFrameSpec &ext_frame,
+                           TenzzaColumnView &dst_out,
+                           int32_t device_id);
+
+void DispatchAggStringList(const TenzzaStringListAggSpec &spec,
+                           TenzzaColumnView &dst_out,
+                           int32_t device_id);
+
+void DispatchAggMultiQuantileMode(const TenzzaMultiQuantileModeSpec &spec,
+                                  TenzzaColumnView &dst_out,
+                                  int32_t device_id);
+
+void DispatchJoinRangeSortMerge(const TenzzaTableDesc &build_table,
+                                const TenzzaTableDesc &probe_table,
+                                const TenzzaJoinPlanDesc &plan,
+                                TenzzaJoinResultDesc &result_inout,
+                                int32_t device_id);
+
+void DispatchJoinAsof(const TenzzaTableDesc &build_table,
+                      const TenzzaTableDesc &probe_table,
+                      const TenzzaAsofJoinPlanDesc &plan,
+                      TenzzaJoinResultDesc &result_inout,
+                      int32_t device_id);
 
 } // namespace tenzza
 } // namespace duckdb

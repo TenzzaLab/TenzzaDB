@@ -82,7 +82,12 @@ typedef enum TenzzaAggOpKind {
     TENZZA_AGG_OP_ARG_MAX_NULL = 35,
     TENZZA_AGG_OP_SUM_CHECKED_I128 = 36,
     TENZZA_AGG_OP_AVG_TIMETZ = 37,
-    TENZZA_AGG_OP_AVG_INTERVAL = 38
+    TENZZA_AGG_OP_AVG_INTERVAL = 38,
+    TENZZA_AGG_OP_STRING_AGG = 39,
+    TENZZA_AGG_OP_LIST_AGG = 40,
+    TENZZA_AGG_OP_MULTI_QUANTILE_CONT = 41,
+    TENZZA_AGG_OP_MULTI_QUANTILE_DISC = 42,
+    TENZZA_AGG_OP_MODE = 43
 } TenzzaAggOpKind;
 
 typedef enum TenzzaAggDistinctTier {
@@ -304,6 +309,62 @@ int32_t tenzza_agg_res_distinct_i64(uint64_t table_hash,
                                     uint64_t row_count,
                                     uint32_t col_idx,
                                     uint64_t *distinct_out);
+
+/* --- M4 Tier-1 STRING_AGG / LIST_AGG / ARRAY_AGG & Multi-Point QUANTILE / MODE C ABI --- */
+
+#define TENZZA_AGG_MAX_ORDER_KEYS 4u
+
+typedef struct TenzzaStringListAggSpec {
+    uint64_t row_count;
+    uint64_t num_groups;                  /* 1 for ungrouped, G for grouped */
+    const uint32_t *d_group_ids_or_null;  /* NULL when num_groups == 1 (ungrouped) */
+    const uint64_t *d_filter_bits_or_null;/* optional per-row FILTER (WHERE ...) bitmask */
+    const TenzzaColumnView *value_col;    /* VARCHAR for STRING_AGG; any scalar for LIST/ARRAY_AGG */
+    uint32_t num_order_cols;              /* 0..4 optional ORDER BY inside aggregate */
+    uint8_t is_distinct;                  /* 1 = DISTINCT within each group */
+    uint8_t is_list_output;               /* 0 = STRING_AGG (flat VARCHAR), 1 = LIST_AGG (NESTED_LIST) */
+    uint8_t sep_is_null;                  /* 1 = NULL separator for STRING_AGG */
+    uint8_t preserve_null_elements;       /* 1 = ARRAY_AGG/LIST keeps NULL values, 0 = skip NULLs */
+    const TenzzaColumnView *order_cols;   /* array of num_order_cols views (or NULL) */
+    uint32_t order_flags[TENZZA_AGG_MAX_ORDER_KEYS]; /* TenzzaOrderFlags per order key */
+    const char *h_sep_or_null;            /* delimiter bytes for STRING_AGG */
+    uint32_t sep_len;
+    uint32_t _pad0;
+} TenzzaStringListAggSpec;
+
+typedef enum TenzzaMultiQuantileModeKind {
+    TENZZA_MQM_QUANTILE_CONT_LIST = 0,
+    TENZZA_MQM_QUANTILE_DISC_LIST = 1,
+    TENZZA_MQM_MODE = 2
+} TenzzaMultiQuantileModeKind;
+
+typedef struct TenzzaMultiQuantileModeSpec {
+    uint64_t row_count;
+    uint64_t num_groups;                  /* 1 for ungrouped, G for grouped */
+    const uint32_t *d_group_ids_or_null;  /* NULL when num_groups == 1 */
+    const uint64_t *d_filter_bits_or_null;/* optional FILTER (WHERE ...) bitmask */
+    const TenzzaColumnView *value_col;    /* input values (fixed/float/double/varchar) */
+    int32_t mode_kind;                    /* TenzzaMultiQuantileModeKind */
+    uint32_t num_quantiles;               /* >0 for MULTI_QUANTILE, 0 for MODE */
+    const double *h_quantiles_or_null;    /* host array of num_quantiles probabilities in [0,1] */
+} TenzzaMultiQuantileModeSpec;
+
+/* Evaluates STRING_AGG / LIST_AGG / ARRAY_AGG (with optional ORDER BY & DISTINCT) on GPU
+ * via branch-free radix_sort + dedup + prefix_sum + scatter.
+ * Free output buffers via tenzza_agg_free_nested_output. */
+int32_t tenzza_agg_string_list_eval(const TenzzaStringListAggSpec *spec,
+                                    TenzzaColumnView *dst_out,
+                                    int32_t device_id);
+
+/* Evaluates multi-point QUANTILE_CONT/DISC(x, [...]) (emitting NESTED_LIST) or MODE(x) on GPU.
+ * Free output buffers via tenzza_agg_free_nested_output. */
+int32_t tenzza_agg_multi_quantile_mode_eval(const TenzzaMultiQuantileModeSpec *spec,
+                                            TenzzaColumnView *dst_out,
+                                            int32_t device_id);
+
+/* Releases GPU buffers & nested child descriptors allocated by tenzza_agg_string_list_eval
+ * or tenzza_agg_multi_quantile_mode_eval. Safe no-op on empty/zeroed views. */
+void tenzza_agg_free_nested_output(TenzzaColumnView *col_view, int32_t device_id);
 
 #ifdef __cplusplus
 }

@@ -989,7 +989,7 @@ def test_gpu_subtree_pushdown_complex_analytical_sql(tmp_path, monkeypatch):
     # TENZZA_GPU_SUBTREE_FORCE_CPU_FALLBACK, and TENZZA_GPU_SUBTREE_PUSHDOWN=0 remain exercised.
     mixed_subtree_sql = (
         "SELECT service_id, c, "
-        "SUM(s) OVER (ORDER BY service_id ASC GROUPS BETWEEN 1 PRECEDING AND 1 FOLLOWING) AS rolling_s "
+        "SUM(s) OVER (ORDER BY service_id ASC ROWS BETWEEN service_id PRECEDING AND CURRENT ROW) AS rolling_s "
         "FROM ("
         "  SELECT service_id, COUNT(*) AS c, SUM(payload_bytes) AS s "
         "  FROM telemetry_spans GROUP BY service_id"

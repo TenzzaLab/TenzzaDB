@@ -410,6 +410,9 @@ void CompactStarBuildTable(ExecRuntimeState &state, DeviceTable &btbl,
 
 bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_node,
                                  DeviceTable &out_table) {
+    if (state.disable_specializations) {
+        return false;
+    }
     if (agg_node.kind != ExecNodeKind::AGGREGATE || agg_node.children.size() != 1u ||
         !agg_node.children[0] || agg_node.has_extended_aggs || agg_node.has_grouping_sets ||
         agg_node.has_agg_filters || agg_node.groups.size() > TENZZA_AGG_MAX_KEYS ||

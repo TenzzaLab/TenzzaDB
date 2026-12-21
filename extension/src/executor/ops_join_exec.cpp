@@ -13,6 +13,7 @@
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
 #include "executor/ops_join_sip.hpp"
+#include "executor/ops_m4_general.hpp"
 #include "executor/ops_window_ext.hpp"
 #include "abi/primitives_loader.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
@@ -650,6 +651,16 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
             (join_kind == TENZZA_JOIN_MARK) && (!ordinary_equality || has_inline_residual);
         use_spec = !wide_keys && (needs_wide_registers || num_equi == 0u || num_non_equi > 0u ||
                                   mark_needs_spec);
+        if (state.disable_specializations) {
+            if (!use_spec) {
+                variant_hint = (build_src.row_count >= 2000000ULL)
+                                   ? TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED
+                                   : TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE;
+            } else {
+                variant_hint = (num_equi == 0u) ? TENZZA_JOIN_VARIANT_J5_RANGE_NLJ
+                                                : TENZZA_JOIN_VARIANT_J6_SKEW_COOP;
+            }
+        }
     }
 
     // Keep complete resident columns (including Tier-2 IndexedStoreRef FlexStr and canonical
@@ -660,12 +671,17 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
             extra_probe_keys[k] =
                 EncodeNativeNestedSortKeyOnGpu(extra_probe_keys[k], state.device_id);
         } else if (extra_probe_keys[k].IsTransientDict()) {
-            if (!extra_probe_keys[k].dict_is_canonical) {
+            if (state.disable_specializations) {
                 extra_probe_keys[k] =
-                    CanonicalizeTransientDictOnGpu(extra_probe_keys[k], state.device_id);
-            }
-            if (extra_probe_keys[k].IsTransientDict()) {
-                has_transient_dict_key = true;
+                    MaterializeTransientDictToFlatOnGpu(extra_probe_keys[k], state.device_id);
+            } else {
+                if (!extra_probe_keys[k].dict_is_canonical) {
+                    extra_probe_keys[k] =
+                        CanonicalizeTransientDictOnGpu(extra_probe_keys[k], state.device_id);
+                }
+                if (extra_probe_keys[k].IsTransientDict()) {
+                    has_transient_dict_key = true;
+                }
             }
         } else if (JoinNeedsFlatKey(extra_probe_keys[k], state.device_id, use_spec)) {
             EnsureFlatOnGpu(extra_probe_keys[k], state.device_id);
@@ -677,12 +693,17 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
             extra_build_keys[k] =
                 EncodeNativeNestedSortKeyOnGpu(extra_build_keys[k], state.device_id);
         } else if (extra_build_keys[k].IsTransientDict()) {
-            if (!extra_build_keys[k].dict_is_canonical) {
+            if (state.disable_specializations) {
                 extra_build_keys[k] =
-                    CanonicalizeTransientDictOnGpu(extra_build_keys[k], state.device_id);
-            }
-            if (extra_build_keys[k].IsTransientDict()) {
-                has_transient_dict_key = true;
+                    MaterializeTransientDictToFlatOnGpu(extra_build_keys[k], state.device_id);
+            } else {
+                if (!extra_build_keys[k].dict_is_canonical) {
+                    extra_build_keys[k] =
+                        CanonicalizeTransientDictOnGpu(extra_build_keys[k], state.device_id);
+                }
+                if (extra_build_keys[k].IsTransientDict()) {
+                    has_transient_dict_key = true;
+                }
             }
         } else if (JoinNeedsFlatKey(extra_build_keys[k], state.device_id, use_spec)) {
             EnsureFlatOnGpu(extra_build_keys[k], state.device_id);
@@ -702,6 +723,9 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
     probe_desc.cols = probe_views.empty() ? nullptr : probe_views.data();
 
     // Reuse caller-provided L2-bounded SIP Bloom on Core & Spec without rebuilding!
+    if (state.disable_specializations) {
+        sip_bloom = nullptr;
+    }
     if (sip_bloom &&
         (sip_bloom->device_id != state.device_id ||
          sip_bloom->build_row_count != build_src.row_count ||
@@ -715,13 +739,14 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
     // GpuPostOptimizer marked `node.opt_prefer_sip_pushdown` on an HBM-scale probe join.
     ScopedJoinBloomFilter bloom;
     const bool want_spec_bloom =
-        use_spec && num_equi > 0u && !wide_keys &&
+        !state.disable_specializations && use_spec && num_equi > 0u && !wide_keys &&
         (variant_hint == TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM ||
          (variant_hint == TENZZA_JOIN_VARIANT_AUTO &&
           (join_kind == TENZZA_JOIN_SEMI || join_kind == TENZZA_JOIN_ANTI ||
            join_kind == TENZZA_JOIN_MARK)));
     const bool want_opt_sip_bloom =
-        node.opt_prefer_sip_pushdown && num_equi > 0u && !wide_keys &&
+        !state.disable_specializations && node.opt_prefer_sip_pushdown && num_equi > 0u &&
+        !wide_keys &&
         variant_hint == TENZZA_JOIN_VARIANT_AUTO && api.join_bloom_build != nullptr &&
         build_src.row_count > 4096ULL && probe_src.row_count >= build_src.row_count * 4ULL &&
         (join_kind == TENZZA_JOIN_INNER || join_kind == TENZZA_JOIN_SEMI ||
@@ -820,7 +845,42 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
     TenzzaJoinResultDesc res;
     std::memset(&res, 0, sizeof(res));
 
-    for (int attempt = 0; attempt < 8; ++attempt) {
+    bool all_non_equi_are_range = (num_non_equi > 0u);
+    for (size_t k = 0u; all_non_equi_are_range && k < key_specs.size(); ++k) {
+        const uint8_t op = key_specs[k].cmp_op;
+        if (op != TENZZA_JOIN_CMP_EQ && op != TENZZA_JOIN_CMP_LT && op != TENZZA_JOIN_CMP_LE &&
+            op != TENZZA_JOIN_CMP_GT && op != TENZZA_JOIN_CMP_GE) {
+            all_non_equi_are_range = false;
+        }
+    }
+    const bool try_j7_range =
+        api.HasJoinRangeSortMerge() && !wide_keys && !is_mark && !use_bitmask_out &&
+        !has_inline_residual && !probe_src.has_filter_bitmask && all_non_equi_are_range &&
+        (variant_hint == TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE ||
+         (!has_forced_join && (num_equi == 0u || state.disable_specializations)));
+    bool j7_ran = false;
+    if (try_j7_range) {
+        if (has_transient_dict_key) {
+            for (size_t k = 0; k < extra_probe_keys.size(); ++k) {
+                if (extra_probe_keys[k].IsTransientDict()) {
+                    EnsureFlatOnGpu(extra_probe_keys[k], state.device_id);
+                    probe_views[base_probe_cols + k] = extra_probe_keys[k].MakeView();
+                }
+            }
+            for (size_t k = 0; k < extra_build_keys.size(); ++k) {
+                if (extra_build_keys[k].IsTransientDict()) {
+                    EnsureFlatOnGpu(extra_build_keys[k], state.device_id);
+                    build_views[base_build_cols + k] = extra_build_keys[k].MakeView();
+                }
+            }
+            has_transient_dict_key = false;
+        }
+        j7_ran = TryExecuteRangeSortMergeJoinOnGpu(
+            state, build_src, probe_src, build_desc, probe_desc, plan, cap_pairs, d_probe_ids,
+            d_build_ids, res);
+    }
+
+    for (int attempt = 0; !j7_ran && attempt < 8; ++attempt) {
         CheckQueryCancelled(state.exec_ctx.client);
         std::memset(&res, 0, sizeof(res));
         res.capacity_pairs = cap_pairs;

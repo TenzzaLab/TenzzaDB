@@ -544,6 +544,9 @@ bool TryExecuteFusedExprAggregate(ExecRuntimeState &state, const ExecNode &node,
                                   const GroupedAggExecOptions *override_opts,
                                   CapturedAggWorkTable *captured_work_out,
                                   DeviceTable &out_table) {
+    if (state.disable_specializations) {
+        return false;
+    }
     const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
     if (!api.HasGroupedAggFused()) {
         return false;

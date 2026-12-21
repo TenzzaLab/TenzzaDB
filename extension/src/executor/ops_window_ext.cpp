@@ -6,6 +6,7 @@
 // Strict -std=c++11.
 
 #include "executor/ops_window_ext.hpp"
+#include "executor/ops_m4_general.hpp"
 
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/scalar_value.hpp"
@@ -620,6 +621,9 @@ DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node) 
         (node.window_lowering.frame_kinds.size() == node.expressions.size() &&
          node.window_lowering.bounded_frame_specs.size() == node.expressions.size() &&
          node.window_lowering.has_bounded_frames.size() == node.expressions.size());
+    const bool has_prelowered_ext =
+        (node.window_lowering.ext_frame_specs.size() == node.expressions.size() &&
+         node.window_lowering.has_ext_frames.size() == node.expressions.size());
     const bool has_bounded_api = GetNativeAnalyticalApi().HasWindowBounded();
     const bool has_frame_batch = GetNativeAnalyticalApi().window_eval_frames != nullptr;
 
@@ -632,6 +636,35 @@ DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node) 
         const BoundWindowExpression &wexpr =
             node.expressions[w]->Cast<BoundWindowExpression>();
         CheckNonBinaryCollationOrThrow(wexpr);
+        if (wexpr.filter_expr) {
+            CheckNonBinaryCollationOrThrow(*wexpr.filter_expr);
+        }
+
+        const bool use_m4_general =
+            NeedsM4GeneralWindow(wexpr) ||
+            (has_prelowered_ext && node.window_lowering.has_ext_frames[w] != 0u) ||
+            (state.forced_variant == "window.general_t1");
+        if (use_m4_general) {
+            std::string fail_reason;
+            TenzzaWindowFrameKind frame_kind = TENZZA_WIN_FRAME_UNSUPPORTED;
+            TenzzaWindowExtFrameSpec ext_frame;
+            std::memset(&ext_frame, 0, sizeof(ext_frame));
+            if (has_prelowered && has_prelowered_ext &&
+                node.window_lowering.has_ext_frames[w] != 0u) {
+                frame_kind = node.window_lowering.frame_kinds[w];
+                ext_frame = node.window_lowering.ext_frame_specs[w];
+            } else if (!ClassifyM4GeneralWindowFrame(wexpr, frame_kind, ext_frame, fail_reason)) {
+                throw NotImplementedException("Unsupported M4 GPU window frame: " + fail_reason);
+            }
+            TenzzaWindowFunc func_kind = TENZZA_WIN_ROW_NUMBER;
+            if (!TryMapWindowFunctionKind(wexpr, func_kind, fail_reason)) {
+                throw NotImplementedException("Unsupported GPU window function: " + fail_reason);
+            }
+            batch.Flush(state, out);
+            out.columns.push_back(ExecuteM4GeneralWindowExprOnGpu(
+                state, input, wexpr, func_kind, frame_kind, ext_frame));
+            continue;
+        }
 
         std::string fail_reason;
         TenzzaWindowBoundedFrameSpec bounds_spec;
@@ -1053,7 +1086,8 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter
     }
     // Honor unrelated forced variants honestly by letting standard execution handle them if
     // a specific non-window variant (e.g. expression VM) is forced on the filter itself.
-    if (!state.forced_variant.empty() && state.forced_variant != "window.native_gpu") {
+    if (state.disable_specializations ||
+        (!state.forced_variant.empty() && state.forced_variant != "window.native_gpu")) {
         return false;
     }
 
@@ -1084,6 +1118,9 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter
 
     const BoundWindowExpression &wexpr =
         win_node.expressions[qualify_widx]->Cast<BoundWindowExpression>();
+    if (NeedsM4GeneralWindow(wexpr)) {
+        return false;
+    }
     if (qualify_fn != TENZZA_WIN_ROW_NUMBER && qualify_fn != TENZZA_WIN_RANK &&
         qualify_fn != TENZZA_WIN_DENSE_RANK) {
         return false;

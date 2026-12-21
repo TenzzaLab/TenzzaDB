@@ -144,6 +144,7 @@ inline bool TryEvalMaskedStringPredsOnGpu(ExecRuntimeState &state, const DeviceC
         str_col.dtype != TENZZA_DTYPE_VARCHAR || str_col.host_source) return false;
     TenzzaStringEvalPredBitmaskFn fn = GetStringEvalPredBitmaskFn();
     if (fn == nullptr) return false;
+    if (state.disable_specializations && str_col.IsStoreRef()) return false;
     CheckNonBinaryCollationInTypeOrThrow(str_col.logical_type);
     const uint64_t n = str_col.row_count, words = BitmaskWordCount(n);
     if (n == 0ULL) { out_mask_io.Reset(); return true; }

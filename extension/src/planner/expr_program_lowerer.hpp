@@ -417,6 +417,12 @@ typedef int32_t (*TenzzaExprEvalTransientDictStringFn)(const TenzzaColumnView *,
 typedef int32_t (*TenzzaDictCanonicalizeFn)(const TenzzaColumnView *, TenzzaColumnView *, int32_t);
 typedef int32_t (*TenzzaDictMaterializeFlatFn)(const TenzzaColumnView *, TenzzaColumnView *,
                                                int32_t);
+typedef int32_t (*TenzzaStringUnicodeCase2PassFn)(const TenzzaColumnView *, uint8_t,
+                                                  TenzzaColumnView *, int32_t);
+typedef int32_t (*TenzzaStringRegexNfaValidateFn)(const char *, uint32_t, const char *, uint32_t,
+                                                  const char *, uint32_t, uint8_t, int32_t);
+typedef int32_t (*TenzzaStringRegexNfaEvalFn)(const TenzzaColumnView *, const TenzzaRegexNfaSpec *,
+                                              TenzzaColumnView *, int32_t);
 
 struct StringExprEngineApiTable {
     bool library_loaded;
@@ -452,6 +458,9 @@ struct StringExprEngineApiTable {
     TenzzaExprEvalTransientDictStringFn expr_eval_transient_dict_string;
     TenzzaDictCanonicalizeFn dict_canonicalize;
     TenzzaDictMaterializeFlatFn dict_materialize_flat;
+    TenzzaStringUnicodeCase2PassFn string_unicode_case_2pass;
+    TenzzaStringRegexNfaValidateFn string_regex_nfa_validate;
+    TenzzaStringRegexNfaEvalFn string_regex_nfa_eval;
 
     StringExprEngineApiTable()
         : library_loaded(false),
@@ -483,11 +492,23 @@ struct StringExprEngineApiTable {
           string_cast_typed_to_varchar(nullptr),
           expr_eval_transient_dict_string(nullptr),
           dict_canonicalize(nullptr),
-          dict_materialize_flat(nullptr) {}
+          dict_materialize_flat(nullptr),
+          string_unicode_case_2pass(nullptr),
+          string_regex_nfa_validate(nullptr),
+          string_regex_nfa_eval(nullptr) {}
 
     bool HasTransientDictApi() const {
         return library_loaded && expr_eval_transient_dict_string != nullptr &&
                dict_canonicalize != nullptr && dict_materialize_flat != nullptr;
+    }
+
+    bool HasUnicodeCase2Pass() const {
+        return library_loaded && string_unicode_case_2pass != nullptr;
+    }
+
+    bool HasRegexNfa() const {
+        return library_loaded && string_regex_nfa_validate != nullptr &&
+               string_regex_nfa_eval != nullptr;
     }
 };
 

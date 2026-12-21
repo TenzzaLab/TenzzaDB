@@ -6,6 +6,7 @@
 // Portable across NVIDIA and AMD ROCm HIP (wave32/wave64 safe).
 
 #include "expr/expr_bytecode_vm.hpp"
+#include "expr/expr_d128_ops.hpp"
 #include "expr/expr_fast_kernels.hpp"
 #include "expr/expr_logical_cast.hpp"
 #include "expr/expr_row_errors.hpp"
@@ -519,6 +520,23 @@ __device__ inline void EvalVmRow(const ProgT &prog, const MetaT &meta, const Col
                 bool rv = true;
                 tenzza::expr::EvalArith64(op, ins.result_type, s0_dt, s1_dt, ins.aux_u8, ins.imm_i64,
                                        vm.reg[s0], vm.reg[s1], res, rv, overflow);
+                vm.reg[dst] = res;
+                set_valid(dst, rv);
+            }
+            break;
+        }
+        case TENZZA_EOP_DECIMAL128_ADD:
+        case TENZZA_EOP_DECIMAL128_SUB:
+        case TENZZA_EOP_DECIMAL128_MUL:
+        case TENZZA_EOP_DECIMAL128_DIV: {
+            if (!get_valid(s0) || !get_valid(s1)) {
+                vm.reg[dst] = 0ULL;
+                set_valid(dst, false);
+            } else {
+                uint64_t res = 0ULL;
+                bool rv = true;
+                tenzza::expr::d128::EvalDecimal128ArithTo64(
+                    op, ins.aux_u8, ins.imm_i64, vm.reg[s0], vm.reg[s1], res, rv, overflow);
                 vm.reg[dst] = res;
                 set_valid(dst, rv);
             }
@@ -1867,10 +1885,14 @@ bool TryBuildInlineFixedBundle(const TenzzaExprProgramDesc *prog,
         case TENZZA_EOP_DECIMAL_ADD:
         case TENZZA_EOP_DECIMAL_SUBTRACT:
         case TENZZA_EOP_DECIMAL_MULTIPLY:
+        case TENZZA_EOP_DECIMAL128_ADD:
+        case TENZZA_EOP_DECIMAL128_SUB:
+        case TENZZA_EOP_DECIMAL128_MUL:
             reg_may_null[dst] = (reg_may_null[s0] != 0u || reg_may_null[s1] != 0u) ? 1u : 0u;
             can_overflow = true;
             break;
         case TENZZA_EOP_DECIMAL_DIV:
+        case TENZZA_EOP_DECIMAL128_DIV:
             reg_may_null[dst] = 1u;
             can_overflow = true;
             break;

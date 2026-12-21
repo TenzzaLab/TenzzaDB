@@ -668,10 +668,14 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
                                     cpu_plan->kind == TzdbCpuPlanKind::EMPTY_RESULT;
                                 if (forced_variant.empty()) {
                                     if (!is_const_or_empty) {
-                                        cpu_plan->storage_metadata_only = true;
-                                        cpu_plan->constant_values = std::move(meta_values);
+                                        if (!IsTenzzaSpecializationsDisabled(input.context)) {
+                                            cpu_plan->storage_metadata_only = true;
+                                            cpu_plan->constant_values = std::move(meta_values);
+                                            claim_cpu_plan = true;
+                                        }
+                                    } else {
+                                        claim_cpu_plan = true;
                                     }
-                                    claim_cpu_plan = true;
                                 } else if (forced_known) {
                                     const bool device_ok =
                                         (norm_device != "cpu" || forced_desc.supports_cpu);

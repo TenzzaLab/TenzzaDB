@@ -485,6 +485,9 @@ bool TryExecuteZeroCopyLocalDictSliceGroupAgg(ExecRuntimeState &state,
                                               const ExecNode &agg_node,
                                               const GroupedAggExecOptions *override_opts,
                                               DeviceTable &out_table) {
+    if (state.disable_specializations) {
+        return false;
+    }
     const bool forced_a3 = (state.forced_variant == "agg.a3_compressed_preagg");
     if (!state.forced_variant.empty() && !forced_a3) {
         return false;

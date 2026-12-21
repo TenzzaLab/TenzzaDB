@@ -64,8 +64,17 @@ typedef enum TenzzaWindowFrameKind {
     TENZZA_WIN_FRAME_ROWS_UNBOUNDED_TO_CURRENT = 1,
     TENZZA_WIN_FRAME_RANGE_UNBOUNDED_TO_CURRENT = 2,
     TENZZA_WIN_FRAME_UNSUPPORTED = 3,
-    TENZZA_WIN_FRAME_ROWS_BOUNDED = 4
+    TENZZA_WIN_FRAME_ROWS_BOUNDED = 4,
+    TENZZA_WIN_FRAME_RANGE_BOUNDED = 5,
+    TENZZA_WIN_FRAME_GROUPS_BOUNDED = 6
 } TenzzaWindowFrameKind;
+
+typedef enum TenzzaWindowExcludeKind {
+    TENZZA_WIN_EXCLUDE_NO_OTHERS = 0,
+    TENZZA_WIN_EXCLUDE_CURRENT_ROW = 1,
+    TENZZA_WIN_EXCLUDE_GROUP = 2,
+    TENZZA_WIN_EXCLUDE_TIES = 3
+} TenzzaWindowExcludeKind;
 
 typedef enum TenzzaWindowBoundKind {
     TENZZA_WIN_BOUND_UNBOUNDED_PRECEDING = 0,
@@ -141,6 +150,32 @@ int32_t tenzza_window_qualify_topk(const TenzzaTableDesc *input_table,
                                    uint32_t *d_out_row_ids,
                                    uint64_t *h_out_count,
                                    TenzzaColumnView *out_rank_col_or_null,
+                                   int32_t device_id);
+
+/* --- M4 100% Standard SQL Window Closure (Bounded RANGE/GROUPS, EXCLUDE, IGNORE NULLS, FILTER) --- */
+
+typedef struct TenzzaWindowExtFrameSpec {
+    int32_t start_kind;                   /* TenzzaWindowBoundKind */
+    int32_t end_kind;                     /* TenzzaWindowBoundKind */
+    int32_t exclude_kind;                 /* TenzzaWindowExcludeKind */
+    uint8_t ignore_nulls;                 /* 1 = RESPECT/IGNORE NULLS for LAG/LEAD/FIRST/LAST/NTH */
+    uint8_t offset_is_float;              /* 1 = use start_offset_f64 / end_offset_f64 for RANGE */
+    uint8_t has_filter;                   /* 1 = apply d_filter_valid_bits_or_null to aggregates */
+    uint8_t _pad0;
+    int64_t start_offset_i64;             /* non-negative offset for ROWS/GROUPS/integral RANGE */
+    int64_t end_offset_i64;               /* non-negative offset for ROWS/GROUPS/integral RANGE */
+    double start_offset_f64;              /* non-negative offset for float/double RANGE */
+    double end_offset_f64;                /* non-negative offset for float/double RANGE */
+    const uint64_t *d_filter_valid_bits_or_null; /* device bitmask for FILTER (WHERE ...) */
+} TenzzaWindowExtFrameSpec;
+
+/* Evaluates full standard SQL windows via branch-free Primitives:
+ * bounded RANGE BETWEEN (O(N) two-pointer), GROUPS frames, EXCLUDE {CURRENT ROW, GROUP, TIES},
+ * IGNORE NULLS, and Window FILTER (WHERE ...). */
+int32_t tenzza_window_eval_general(const TenzzaTableDesc *input_table,
+                                   const TenzzaWindowSpec *spec,
+                                   const TenzzaWindowExtFrameSpec *ext_frame,
+                                   TenzzaColumnView *dst_out,
                                    int32_t device_id);
 
 #ifdef __cplusplus

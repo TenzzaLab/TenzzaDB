@@ -107,7 +107,10 @@ void ShareInputFilterBitmask(const DeviceTable &src, DeviceTable &dst) {
 void RecordExecutedAggVariant(ExecRuntimeState &state, int32_t executed_variant,
                               bool is_ungrouped) {
     if (is_ungrouped) {
-        state.RecordVariant("agg.a0_tree_rle", "ungrouped_fixed_aggregate");
+        state.RecordVariant(state.disable_specializations ? "agg.a4_global_hash"
+                                                          : "agg.a0_tree_rle",
+                            state.disable_specializations ? "grouped_aggregate_scan"
+                                                          : "ungrouped_fixed_aggregate");
         return;
     }
     switch (static_cast<TenzzaAggVariant>(executed_variant)) {
@@ -560,7 +563,10 @@ void RunExtendedAggBatchWithRetry(
 
     TenzzaAggPlanDesc plan;
     std::memset(&plan, 0, sizeof(plan));
-    plan.variant_hint = shared_standard_a4 ? TENZZA_AGG_VARIANT_A4_GLOBAL_HASH : TENZZA_AGG_VARIANT_AUTO;
+    plan.variant_hint =
+        (shared_standard_a4 || (state.disable_specializations && !key_specs.empty()))
+            ? TENZZA_AGG_VARIANT_A4_GLOBAL_HASH
+            : TENZZA_AGG_VARIANT_AUTO;
     plan.num_keys = static_cast<uint32_t>(key_specs.size());
     plan.num_aggs = static_cast<uint32_t>(agg_specs.size());
     plan.order_by_agg_idx = std::numeric_limits<uint32_t>::max();

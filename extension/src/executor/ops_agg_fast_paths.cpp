@@ -87,6 +87,9 @@ namespace ops_detail {
 
 bool TryTzdbMetadataCountStar(ExecRuntimeState &state, const ExecNode &node,
                               DeviceTable &out_table) {
+    if (state.disable_specializations) {
+        return false;
+    }
     if (!state.forced_variant.empty() && state.forced_variant != "agg.a0_tree_rle") {
         return false;
     }
@@ -290,6 +293,9 @@ namespace ops_detail {
 // genuine GPU scan per base column (strictly zero pre-aggregated metadata or result caching).
 bool TryResidentAlgebraicCseUngroupedAgg(ExecRuntimeState &state, const ExecNode &node,
                                          DeviceTable &out_table) {
+    if (state.disable_specializations) {
+        return false;
+    }
     if (!state.forced_variant.empty() && state.forced_variant != "agg.a0_tree_rle") {
         return false;
     }
@@ -1415,6 +1421,9 @@ bool TryExtractSingleVarcharS1Filter(const StoreScanSource &src, const ExecNode 
 // row-index buffer or gathering/copying any unused payload/VARCHAR column.
 bool TryStoreFilteredCountStar(ExecRuntimeState &state, const ExecNode &node,
                                DeviceTable &out_table) {
+    if (state.disable_specializations) {
+        return false;
+    }
     if (!state.forced_variant.empty() && state.forced_variant != "agg.a0_tree_rle") {
         return false;
     }

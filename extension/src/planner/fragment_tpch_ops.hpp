@@ -136,6 +136,7 @@ struct JoinLoweringDesc {
     bool is_cross_product;
     bool is_any_join;
     bool is_range_only;
+    bool is_asof_join;
     bool is_single_join;
     bool has_residual_expr;
     bool collation_is_non_binary;
@@ -151,6 +152,7 @@ struct JoinLoweringDesc {
           is_cross_product(false),
           is_any_join(false),
           is_range_only(false),
+          is_asof_join(false),
           is_single_join(false),
           has_residual_expr(false),
           collation_is_non_binary(false),
@@ -165,6 +167,7 @@ struct JoinLoweringDesc {
           is_cross_product(other.is_cross_product),
           is_any_join(other.is_any_join),
           is_range_only(other.is_range_only),
+          is_asof_join(other.is_asof_join),
           is_single_join(other.is_single_join),
           has_residual_expr(other.has_residual_expr),
           collation_is_non_binary(other.collation_is_non_binary),
@@ -185,6 +188,7 @@ struct JoinLoweringDesc {
         is_cross_product = other.is_cross_product;
         is_any_join = other.is_any_join;
         is_range_only = other.is_range_only;
+        is_asof_join = other.is_asof_join;
         is_single_join = other.is_single_join;
         has_residual_expr = other.has_residual_expr;
         collation_is_non_binary = other.collation_is_non_binary;
@@ -203,6 +207,7 @@ struct JoinLoweringDesc {
           is_cross_product(other.is_cross_product),
           is_any_join(other.is_any_join),
           is_range_only(other.is_range_only),
+          is_asof_join(other.is_asof_join),
           is_single_join(other.is_single_join),
           has_residual_expr(other.has_residual_expr),
           collation_is_non_binary(other.collation_is_non_binary),
@@ -223,6 +228,7 @@ struct JoinLoweringDesc {
         is_cross_product = other.is_cross_product;
         is_any_join = other.is_any_join;
         is_range_only = other.is_range_only;
+        is_asof_join = other.is_asof_join;
         is_single_join = other.is_single_join;
         has_residual_expr = other.has_residual_expr;
         collation_is_non_binary = other.collation_is_non_binary;
@@ -297,6 +303,8 @@ struct WindowLoweringDesc {
     std::vector<TenzzaWindowFrameKind> frame_kinds;
     std::vector<TenzzaWindowBoundedFrameSpec> bounded_frame_specs;
     std::vector<uint8_t> has_bounded_frames;
+    std::vector<TenzzaWindowExtFrameSpec> ext_frame_specs;
+    std::vector<uint8_t> has_ext_frames;
     bool has_bounded_frame;
     TenzzaWindowBoundKind start_kind;
     TenzzaWindowBoundKind end_kind;

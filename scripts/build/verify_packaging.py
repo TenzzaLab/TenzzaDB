@@ -6,10 +6,12 @@
      on libtenzza_engine.so, tenzza.duckdb_extension, and tenzza_server.
      (Note: CUDA builds use CUDA_RUNTIME_LIBRARY Static, so libcudart.so is NOT
       required in DT_NEEDED.)
-  3. Complete exported C ABI surface (>= 148 tenzza_* exports covering version,
+  3. Complete exported C ABI surface (>= 158 tenzza_* exports covering version,
      primitives incl. M3 cancellation/admission/morsel/stream-ring/pinned-D2H,
-     storage, expr, string, agg incl. 3 resident fixed-agg fast paths, join,
-     sort, window, and setop).
+     storage, expr, string incl. M4 2-pass Unicode & NFA regex, agg incl. 3
+     resident fixed-agg fast paths & M4 string/list/quantile/mode aggs, join
+     incl. M4 range sort-merge/ASOF/skew-expand, sort, window incl. M4 general
+     standard SQL window, and setop).
   4. Optional multi-SM / multi-GFX release fatbin verification (--require-fatbin).
 """
 
@@ -39,7 +41,7 @@ DEFAULT_EXTENSION = (
 )
 DEFAULT_SERVER = REPO_ROOT / "engine" / "server" / "build" / "tenzza_server"
 
-MIN_EXPORTED_TENZZA_SYMBOLS = 148
+MIN_EXPORTED_TENZZA_SYMBOLS = 158
 
 REQUIRED_TENZZA_SYMBOLS: tuple[str, ...] = (
     # Version & device probe (tenzza_version.h)
@@ -94,21 +96,32 @@ REQUIRED_TENZZA_SYMBOLS: tuple[str, ...] = (
     "tenzza_string_eval_compressed",
     "tenzza_string_eval_flat",
     "tenzza_string_regexp",
-    # Grouped & relocated resident fixed-agg fast paths (tenzza_agg_api.h)
+    # M4 2-Pass Unicode Case & Unified NFA Regex (tenzza_string_api.h)
+    "tenzza_string_unicode_case_2pass",
+    "tenzza_string_regex_nfa_validate",
+    "tenzza_string_regex_nfa_eval",
+    # Grouped, relocated resident fixed-agg fast paths & M4 Tier-1 general aggs (tenzza_agg_api.h)
     "tenzza_agg_abi_version",
     "tenzza_agg_eval",
     "tenzza_agg_res_fixed_multi",
     "tenzza_agg_res_fixed_count_topn",
     "tenzza_agg_res_distinct_i64",
-    # Join, sort, window, setop
+    "tenzza_agg_string_list_eval",
+    "tenzza_agg_multi_quantile_mode_eval",
+    "tenzza_agg_free_nested_output",
+    # Join, sort, window, setop (incl. M4 Range Sort-Merge, ASOF, Skew Expand, General Window)
     "tenzza_join_abi_version",
     "tenzza_join_core_eval",
     "tenzza_join_bloom_build",
+    "tenzza_join_range_sort_merge",
+    "tenzza_join_asof_eval",
+    "tenzza_join_skew_expand_eval",
     "tenzza_sort_abi_version",
     "tenzza_sort_multi_key",
     "tenzza_window_abi_version",
     "tenzza_window_eval",
     "tenzza_window_qualify_topk",
+    "tenzza_window_eval_general",
     "tenzza_setop_abi_version",
     "tenzza_setop_eval",
     "tenzza_ra_filter_project",

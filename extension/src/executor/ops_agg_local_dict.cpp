@@ -433,6 +433,9 @@ namespace ops_detail {
 bool AnalyzeLocalDictPreAggPlan(ExecRuntimeState &state, const ExecNode &agg_node,
                                 LocalDictPreAggPlan &plan_out) {
     plan_out = LocalDictPreAggPlan();
+    if (state.disable_specializations) {
+        return false;
+    }
     if (state.device_id != 0 || agg_node.groups.empty() ||
         agg_node.groups.size() > TENZZA_AGG_MAX_KEYS || agg_node.children.size() != 1u ||
         !agg_node.children[0]) {

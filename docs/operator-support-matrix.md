@@ -1,6 +1,6 @@
 # Operator Support Matrix
 
-This matrix is the 1-to-1 reference for every execution tier, DuckDB 1.3.0 / `.tzdb` / Parquet / Vortex storage encoding, all **12 pure-C11 ABI headers** (`engine/include/tenzza_*.h`) and **148 exported `tenzza_*` C ABI symbols**, the **27-slot** pure storage vtable (`TenzzaColumnStoreAPI`), the **5 active TileLang AOT kernels** (`engine/tilelang/`), **26-column** `tenzza_status()`, **9-column** `tenzza_storage_stats()`, **8-column** `tenzza_admission_stats()`, `SET tenzza_morsel_rows`, and `--require-native` fail-closed support codes in **TenzzaDB**.
+This matrix is the 1-to-1 reference for every execution tier, DuckDB 1.3.0 / `.tzdb` / Parquet / Vortex storage encoding, all **12 pure-C11 ABI headers** (`engine/include/tenzza_*.h`) and **158 exported `tenzza_*` C ABI symbols**, the **27-slot** pure storage vtable (`TenzzaColumnStoreAPI`), the **5 active TileLang AOT kernels** (`engine/tilelang/`), **26-column** `tenzza_status()`, **9-column** `tenzza_storage_stats()`, **8-column** `tenzza_admission_stats()`, `SET tenzza_morsel_rows`, `SET tenzza_disable_specializations` / `TENZZA_DISABLE_SPECIALIZATIONS=1`, and `--require-native` fail-closed support codes in **TenzzaDB**.
 
 For architectural context, see [Architecture](architecture.md). For CLI/Python API usage, see [SQL Interface](sql-interface.md).
 
@@ -12,7 +12,7 @@ TenzzaDB executes SQL across a **4-Tier Performance Architecture** compiled clea
 
 | Tier | `kernel_tier` | Scope & Engines |
 |---|---|---|
-| **Tier 1** | `tier1` | High-performance general GPU operators: branch-free CUB/rocPRIM primitives (`engine/runtime/primitives_*.hip`), micro-tiled bytecode EXPR VM (`E3`/`E4`), general GroupBy (`A4`–`A6`), Hash Join (`J2`/`J3`/`J5`/`J6`), unbounded multi-key GPU Sort, native Window & QUALIFY, and SetOps (`UNION`/`INTERSECT`/`EXCEPT`). |
+| **Tier 1** | `tier1` | High-performance general GPU operators: branch-free primitives (`engine/runtime/primitives_*.hip`), micro-tiled bytecode EXPR VM (`E3`/`E4`, 87/87 opcodes incl. `DECIMAL128`), flat String `S2`, 2-pass variable-length Unicode Case (`str.unicode_case_2pass`), unified GPU PikeVM/Thompson NFA Regex (`str.regex_nfa`), general GroupBy (`A4`–`A6`), `STRING_AGG`/`LIST_AGG`/`ARRAY_AGG` (`agg.string_list_t1`), multi-point `QUANTILE`/`MODE` (`agg.multi_quantile_mode_t1`), Hash Join (`J2`/`J3`/`J5`/`J6` + skew-resilient 1:N expansion), `O(N log N + K)` Sort-Merge Range Join (`join.j7_sort_merge_range`), `ASOF JOIN` (`join.j8_asof`), unbounded multi-key GPU Sort, 100% Standard SQL Window (`window.general_t1`: bounded `RANGE`/`GROUPS`/`EXCLUDE`/`IGNORE NULLS`/`FILTER`), and SetOps (`UNION`/`INTERSECT`/`EXCEPT`). |
 | **Tier 2** | `tier2` | Compressed-domain & encoding-aware specializations: `COL_FIXED_COMP` / `COL_VARCHAR_NATIVE_COMP`, `TinyAlu` (`E0`), domain lift (`E1` + M2 `TransientDict`), GroupBy (`A0`–`A3`/`A7`/`A8` + 3 relocated resident fixed-agg fast paths), String `S1`/`S4`/`S5`, Join `J1`/`J4` (SIP Bloom), and M5 4-axis orthogonal AOT fusion. |
 | **Tier 3** | `tilelang` | Offline build-time AOT TileLang kernels (`engine/tilelang/fused_ops.py` -> `generated_kernels.{hpp,cu,hip}`), zero runtime Python/TVM dependency, byte-exact verified via `check_tilelang_codegen.py --verify-codegen`. |
 | **Tier 4** | `jit` *(M7)* | Runtime pure-C++ async Whole-Stage JIT (`dlopen` `libnvrtc`/`libhiprtc`, 0 ms cold fallback, literal-free structural signature). |
@@ -25,6 +25,7 @@ All inspection table functions are strictly **read-only / non-mutating**:
 - **`tenzza_storage_stats()` (9 columns)**: `rg_pruned`, `rg_loaded`, `col_layout`, `compressed_segs_loaded`, `rg_scan_fallback_count`, `eviction_count`, `resident_bytes`, `storage_backend` (`duckdb`/`tzdb`/`parquet`/`vortex`), `io_transport` (`gds`/`io_uring`/`pread`).
 - **`tenzza_admission_stats()` (8 columns)**: `fast_lane_admitted`, `heavy_lane_admitted`, `morsel_spill_admitted`, `queued_waiters`, `total_wait_events`, `cancelled_while_waiting`, `active_grants`, `reserved_vram_bytes` (live per-device VRAM-aware `GpuAdmissionGate` telemetry).
 - **`SET tenzza_morsel_rows = <N>`**: Controls adaptive vs explicit MorselPipeline streaming (`0` = automatic adaptive VRAM-resident whole-table fast path when the working set fits in VRAM, `> 0` = explicit morsel row size override for multi-stream MorselPipeline execution).
+- **`SET tenzza_disable_specializations = true` / `TENZZA_DISABLE_SPECIALIZATIONS=1` (`AC-M4.5` Red-Line Switch)**: Forces every relational operator to bypass all Tier-2 specialized fast paths (`res_fixed_*`, `A0`–`A3`/`A7`/`A8`, `LocalDict`/ZeroMat/Bloom/SIP, `J1`/`J4`, `E0`/`E1`/`E2`, `S1`/`S4`/`S5`, storage metadata shortcuts, fused string chains, and QUALIFY Top-K shortcut) and execute purely on Tier-1 general GPU engines (`A4`/`A5`, `J2`/`J3`/`J7`/`J8`, `E3`/`E4`, `S2`/`str.regex_nfa`/`str.unicode_case_2pass`, `window.general_t1`). Executed Tier-1 variants are recorded transparently in `tenzza_status()` and `tenzza_last_profile_json()`.
 
 ---
 
@@ -40,12 +41,12 @@ All inspection table functions are strictly **read-only / non-mutating**:
 
 ---
 
-## 3. Exactly 12 Pure-C11 ABI Headers (`engine/include/tenzza_*.h`) — 148 Exports
+## 3. Exactly 12 Pure-C11 ABI Headers (`engine/include/tenzza_*.h`) — 158 Exports
 
 All 12 headers compile cleanly under `gcc -std=c11 -Wall -Wextra -Werror -Wstrict-prototypes -Wpedantic`, `g++ -std=c++11`, `g++ -std=c++20`, and `g++ -std=c++23`, with zero vendor CUDA/HIP/CUB/rocPRIM/DuckDB C++ types (`typedef void *TenzzaStream;`).
 
 ### 3.1 `tenzza_version.h` (4 exports)
-- Types: `TENZZA_ABI_VERSION` (`1u`), `TENZZA_ABI_MINOR` (`2u`), `TenzzaStatus` (incl. `TENZZA_ERR_CANCELLED = -11`), `TenzzaBackendKind` (`TENZZA_BACKEND_UNKNOWN=0`, `TENZZA_BACKEND_CUDA=1`, `TENZZA_BACKEND_ROCM=2`, `TENZZA_BACKEND_METAL=3`), `TenzzaDeviceInfo` (incl. `uint8_t unified_memory`).
+- Types: `TENZZA_ABI_VERSION` (`1u`), `TENZZA_ABI_MINOR` (`3u`), `TenzzaStatus` (incl. `TENZZA_ERR_CANCELLED = -11`), `TenzzaBackendKind` (`TENZZA_BACKEND_UNKNOWN=0`, `TENZZA_BACKEND_CUDA=1`, `TENZZA_BACKEND_ROCM=2`, `TENZZA_BACKEND_METAL=3`), `TenzzaDeviceInfo` (incl. `uint8_t unified_memory`).
 - Exports: `tenzza_device_count`, `tenzza_device_available`, `tenzza_device_info`, `tenzza_warmup_runtime`.
 
 ### 3.2 `tenzza_types.h` (core pure-C data model)
@@ -72,23 +73,23 @@ All 12 headers compile cleanly under `gcc -std=c11 -Wall -Wextra -Werror -Wstric
 - Exports (17): `tenzza_codec_probe`, `tenzza_codec_decompress_batch`, `tenzza_codec_compress_batch`, `tenzza_tzdb_encode_fixed_batch`, `tenzza_tzdb_encode_varchar_rg`, `tenzza_tzdb_decode_fixed_batch`, `tenzza_tzdb_decode_varchar_batch`, `tenzza_tzdb_compress_outer_blob`, `tenzza_cpu_block_decompress`, `tenzza_cpu_tzdb_decompress_outer`, `tenzza_cpu_tzdb_decode_fixed_chunk`, `tenzza_cpu_tzdb_decode_varchar_chunk`, `tenzza_storage_column_store_api`, `tenzza_storage_arena_pool_stats`, `tenzza_storage_local_dict_weights_prepare`, `tenzza_storage_local_dict_weights_materialize`, `tenzza_storage_local_dict_weights_destroy`.
 
 ### 3.6 `tenzza_expr_api.h` (11 exports — EXPR Engine `E0`–`E5` + TransientDict)
-- 87 opcodes (`TENZZA_EOP_*`), `< 2 KB` `TenzzaExprProgramDesc`.
+- Complete 87/87 opcodes (`TENZZA_EOP_*`, `TENZZA_EXPR_OPCODE_COUNT = 87u`, incl. `DECIMAL128_{ADD,SUB,MUL,DIV}`), `< 2 KB` `TenzzaExprProgramDesc`, `TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS`.
 - Exports: `tenzza_expr_abi_version`, `tenzza_expr_eval_lift`, `tenzza_expr_eval_aot`, `tenzza_expr_eval_vm`, `tenzza_expr_eval_microtile`, `tenzza_expr_eval_in_list`, `tenzza_expr_eval_strftime`, `tenzza_expr_eval_try_cast_varchar`, `tenzza_expr_eval_transient_dict_string`, `tenzza_dict_canonicalize`, `tenzza_dict_materialize_flat`.
 
-### 3.7 `tenzza_string_api.h` (21 exports — String Engine `S1`–`S5`)
-- Exports: `tenzza_string_abi_version`, `tenzza_string_eval_compressed`, `tenzza_string_eval_compressed_capture`, `tenzza_string_eval_flat`, `tenzza_string_eval_flat_capture`, `tenzza_string_radix257_keys`, `tenzza_string_radix257_compare`, `tenzza_string_lex_dict_eval`, `tenzza_string_lex_dict_eval_capture`, `tenzza_string_bloom_topk`, `tenzza_string_local_dict_count_pred`, `tenzza_string_local_dict_slice_group_agg`, `tenzza_string_concat`, `tenzza_string_replace_split`, `tenzza_string_regexp`, `tenzza_string_case_when`, `tenzza_string_cast_int_to_varchar`, `tenzza_string_cast_typed_to_varchar`, `tenzza_string_regexp_replace`, `tenzza_string_fused_chain`, `tenzza_string_eval_pred_bitmask`.
+### 3.7 `tenzza_string_api.h` (24 exports — String Engine `S1`–`S5` + M4 Unicode Case & Unified NFA Regex)
+- Exports: `tenzza_string_abi_version`, `tenzza_string_eval_compressed`, `tenzza_string_eval_compressed_capture`, `tenzza_string_eval_flat`, `tenzza_string_eval_flat_capture`, `tenzza_string_radix257_keys`, `tenzza_string_radix257_compare`, `tenzza_string_lex_dict_eval`, `tenzza_string_lex_dict_eval_capture`, `tenzza_string_bloom_topk`, `tenzza_string_local_dict_count_pred`, `tenzza_string_local_dict_slice_group_agg`, `tenzza_string_concat`, `tenzza_string_replace_split`, `tenzza_string_regexp`, `tenzza_string_case_when`, `tenzza_string_cast_int_to_varchar`, `tenzza_string_cast_typed_to_varchar`, `tenzza_string_regexp_replace`, `tenzza_string_fused_chain`, `tenzza_string_eval_pred_bitmask`, plus M4 Tier-1 general exports (`TenzzaRegexNfaSpec`, `TenzzaRegexNfaMode`): `tenzza_string_unicode_case_2pass`, `tenzza_string_regex_nfa_validate`, `tenzza_string_regex_nfa_eval`.
 
-### 3.8 `tenzza_agg_api.h` (7 exports — GroupBy `A0`–`A8` + 3 Relocated Resident Fast Paths)
-- Exports: `tenzza_agg_abi_version`, `tenzza_agg_eval`, `tenzza_agg_eval_fused`, `tenzza_agg_eval_ext`, plus the 3 relocated resident fixed-agg fast paths: `tenzza_agg_res_fixed_multi`, `tenzza_agg_res_fixed_count_topn`, `tenzza_agg_res_distinct_i64`.
+### 3.8 `tenzza_agg_api.h` (10 exports — GroupBy `A0`–`A8`, 3 Relocated Resident Fast Paths & M4 String/List/Multi-Quantile/Mode)
+- Exports: `tenzza_agg_abi_version`, `tenzza_agg_eval`, `tenzza_agg_eval_fused`, `tenzza_agg_eval_ext`, the 3 relocated resident fixed-agg fast paths (`tenzza_agg_res_fixed_multi`, `tenzza_agg_res_fixed_count_topn`, `tenzza_agg_res_distinct_i64`), plus M4 Tier-1 general exports (`TenzzaStringListAggSpec`, `TenzzaMultiQuantileModeSpec`): `tenzza_agg_string_list_eval`, `tenzza_agg_multi_quantile_mode_eval`, `tenzza_agg_free_nested_output`.
 
-### 3.9 `tenzza_join_api.h` (7 exports — Hash Join `J1`–`J6` + SIP Bloom)
-- Exports: `tenzza_join_abi_version`, `tenzza_join_core_eval`, `tenzza_join_chained_probe`, `tenzza_join_spec_eval`, `tenzza_join_bloom_build`, `tenzza_join_bloom_destroy`, `tenzza_join_bloom_probe_bitmask`.
+### 3.9 `tenzza_join_api.h` (10 exports — Hash Join `J1`–`J6`, SIP Bloom & M4 Range Sort-Merge `J7`, `ASOF` `J8`, Skew Expand)
+- Exports: `tenzza_join_abi_version`, `tenzza_join_core_eval`, `tenzza_join_chained_probe`, `tenzza_join_spec_eval`, `tenzza_join_bloom_build`, `tenzza_join_bloom_destroy`, `tenzza_join_bloom_probe_bitmask`, plus M4 Tier-1 general exports (`TenzzaAsofJoinPlanDesc`): `tenzza_join_range_sort_merge`, `tenzza_join_asof_eval`, `tenzza_join_skew_expand_eval`.
 
 ### 3.10 `tenzza_sort_api.h` (4 exports — Multi-Key GPU Sort & Top-N)
 - Exports: `tenzza_sort_abi_version`, `tenzza_sort_multi_key`, `tenzza_sort_multi_key_filtered`, `tenzza_sort_multi_key_expr_filtered`.
 
-### 3.11 `tenzza_window_api.h` (6 exports — Window & QUALIFY Top-K)
-- Exports: `tenzza_window_abi_version`, `tenzza_window_eval`, `tenzza_window_eval_batch`, `tenzza_window_eval_frames`, `tenzza_window_eval_bounded`, `tenzza_window_qualify_topk`.
+### 3.11 `tenzza_window_api.h` (7 exports — Window, QUALIFY Top-K & M4 100% Standard SQL Window)
+- Exports: `tenzza_window_abi_version`, `tenzza_window_eval`, `tenzza_window_eval_batch`, `tenzza_window_eval_frames`, `tenzza_window_eval_bounded`, `tenzza_window_qualify_topk`, plus M4 Tier-1 general export (`TenzzaWindowExtFrameSpec`, `TenzzaWindowExcludeKind`): `tenzza_window_eval_general`.
 
 ### 3.12 `tenzza_setop_api.h` (3 exports — SetOps & Composable Filter/Project)
 - Exports: `tenzza_setop_abi_version`, `tenzza_setop_eval`, `tenzza_ra_filter_project`.

@@ -20,11 +20,14 @@
 #include "executor/explain_analyze.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_ext.hpp"
+#include "executor/ops_m4_general.hpp"
+#include "planner/regexp_literal.hpp"
 #include "executor/morsel_executor.hpp"
 #include "executor/result_emit.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "planner/gpu_post_optimizer.hpp"
 #include "abi/primitives_loader.hpp"
+#include "tenzza_execution_mode.hpp"
 #include "tenzza_optimizer_hook.hpp"
 #include "storage/tzdb_duck_bridge.hpp"
 #include "storage/tzdb_table_function.hpp"
@@ -178,12 +181,24 @@ bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_
             const auto &pc = fn.children[1]->Cast<BoundConstantExpression>();
             if (!pc.value.IsNull() && pc.value.type().id() == LogicalTypeId::VARCHAR) {
                 std::string opts_str;
+                int32_t grp_val = 0;
                 const Expression *opts_child = nullptr;
                 if ((lname == "regexp_matches" || lname == "regexp_full_match") &&
                     fn.children.size() == 3) {
                     opts_child = fn.children[2].get();
-                } else if (lname == "regexp_extract" && fn.children.size() == 4) {
-                    opts_child = fn.children[3].get();
+                } else if (lname == "regexp_extract") {
+                    if (fn.children.size() >= 3 && fn.children[2] &&
+                        fn.children[2]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
+                        fn.children[2]->return_type.IsIntegral()) {
+                        const auto &gc = fn.children[2]->Cast<BoundConstantExpression>();
+                        if (!gc.value.IsNull()) {
+                            const int64_t gv = gc.value.GetValue<int64_t>();
+                            grp_val = (gv >= 0 && gv <= 9) ? static_cast<int32_t>(gv) : -1;
+                        }
+                    }
+                    if (fn.children.size() == 4) {
+                        opts_child = fn.children[3].get();
+                    }
                 }
                 if (opts_child != nullptr &&
                     opts_child->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT &&
@@ -193,8 +208,17 @@ bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_
                         opts_str = StringValue::Get(oc.value);
                     }
                 }
-                if (!ValidateExtendedRegexpPatternAndOptions(StringValue::Get(pc.value), opts_str,
-                                                          fail_reason)) {
+                const TenzzaRegexNfaMode nfa_mode =
+                    (lname == "regexp_full_match")
+                        ? TENZZA_REGEX_NFA_FULL_MATCH
+                        : ((lname == "regexp_extract") ? TENZZA_REGEX_NFA_EXTRACT
+                                                       : TENZZA_REGEX_NFA_MATCHES);
+                const std::string pat_str = StringValue::Get(pc.value);
+                const bool nfa_ok =
+                    (grp_val >= 0) &&
+                    ValidateRegexNfaWithEngine(pat_str, nullptr, opts_str, nfa_mode, grp_val);
+                if (!nfa_ok &&
+                    !ValidateExtendedRegexpPatternAndOptions(pat_str, opts_str, fail_reason)) {
                     return false;
                 }
             }
@@ -229,7 +253,8 @@ bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_
             }
         } else if (lname == "regexp_replace") {
             bool supported = false;
-            if (fn.children.size() == 3 && fn.children[0] && fn.children[1] && fn.children[2] &&
+            if ((fn.children.size() == 3 || fn.children.size() == 4) && fn.children[0] &&
+                fn.children[1] && fn.children[2] &&
                 fn.children[0]->return_type.id() == LogicalTypeId::VARCHAR &&
                 fn.return_type.id() == LogicalTypeId::VARCHAR &&
                 StringType::GetCollation(fn.children[0]->return_type).empty() &&
@@ -240,18 +265,44 @@ bool ValidateExprUnsupportedFunctions(const Expression &expr, std::string &fail_
                 fn.children[2]->return_type.id() == LogicalTypeId::VARCHAR) {
                 const auto &pc = fn.children[1]->Cast<BoundConstantExpression>();
                 const auto &rc = fn.children[2]->Cast<BoundConstantExpression>();
-                if (!pc.value.IsNull() && !rc.value.IsNull() &&
-                    pc.value.type().id() == LogicalTypeId::VARCHAR &&
-                    rc.value.type().id() == LogicalTypeId::VARCHAR) {
-                    TenzzaDelimitedCaptureSpec cap_spec;
-                    supported = ParseAnchoredDelimitedCapture(
-                        pc.value.GetValue<string>(), rc.value.GetValue<string>(), cap_spec);
+                bool opts_ok = true;
+                bool opts_null = false;
+                std::string opts_str;
+                if (fn.children.size() == 4) {
+                    if (!fn.children[3] ||
+                        fn.children[3]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT ||
+                        fn.children[3]->return_type.id() != LogicalTypeId::VARCHAR) {
+                        opts_ok = false;
+                    } else {
+                        const auto &oc = fn.children[3]->Cast<BoundConstantExpression>();
+                        opts_null = oc.value.IsNull();
+                        if (!opts_null) {
+                            opts_str = StringValue::Get(oc.value);
+                        }
+                    }
+                }
+                if (opts_ok) {
+                    if (pc.value.IsNull() || rc.value.IsNull() || opts_null) {
+                        supported = true;
+                    } else {
+                        const std::string pat_s = StringValue::Get(pc.value);
+                        const std::string rew_s = StringValue::Get(rc.value);
+                        std::string dummy_err;
+                        if (ValidateRegexNfaWithEngine(pat_s, &rew_s, opts_str,
+                                                       TENZZA_REGEX_NFA_REPLACE, 0) ||
+                            ValidateGeneralRegexpReplace(pat_s, rew_s, opts_str, dummy_err)) {
+                            supported = true;
+                        } else if (fn.children.size() == 3) {
+                            TenzzaDelimitedCaptureSpec cap_spec;
+                            supported = ParseAnchoredDelimitedCapture(pat_s, rew_s, cap_spec);
+                        }
+                    }
                 }
             }
             supported = supported || CanEvalLiteralRegexpReplace(fn);
             if (!supported) {
                 fail_reason =
-                    "UNSUPPORTED_REGEXP_REPLACE: pattern or replacement is outside literal or anchored delimited capture grammar";
+                    "UNSUPPORTED_REGEXP_REPLACE: pattern or replacement is outside GPU NFA regex grammar";
                 return false;
             }
         }
@@ -298,6 +349,12 @@ bool ClassifyAggregateForExec(const BoundAggregateExpression &ba,
     spec_out.quantile_q = item.quantile_q;
     spec_out.quantile_desc = item.quantile_desc;
     spec_out.ext_spec = item.ext_spec;
+    spec_out.is_m4_general_agg = item.is_m4_general_agg;
+    spec_out.string_agg_sep = item.string_agg_sep;
+    spec_out.string_agg_sep_is_null = item.string_agg_sep_is_null;
+    spec_out.preserve_null_elements = item.preserve_null_elements;
+    spec_out.multi_quantiles = item.multi_quantiles;
+    spec_out.multi_quantile_desc = item.multi_quantile_desc;
     return true;
 }
 
@@ -795,11 +852,21 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
                 return nullptr;
             }
             if (ba.order_bys && !ba.order_bys->orders.empty()) {
-                fail_reason = "Ordered aggregates are unsupported on GPU";
-                return nullptr;
+                for (size_t o = 0u; o < ba.order_bys->orders.size(); ++o) {
+                    if (!ba.order_bys->orders[o].expression ||
+                        !ValidateExprCollation(*ba.order_bys->orders[o].expression, fail_reason)) {
+                        return nullptr;
+                    }
+                }
             }
             ExecExtendedAggSpec ext_spec;
             if (!ClassifyAggregateForExec(ba, ext_spec, fail_reason)) {
+                return nullptr;
+            }
+            if (ext_spec.is_m4_general_agg &&
+                (node->has_grouping_sets || agg.groups.size() > TENZZA_AGG_MAX_KEYS)) {
+                fail_reason =
+                    "M4 Tier-1 string/list/quantile/mode aggregates do not support GROUPING SETS or >16 keys";
                 return nullptr;
             }
             if (ext_spec.is_extended_op) {
@@ -824,6 +891,78 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             return nullptr;
         }
         node->children.push_back(std::move(child));
+        return node;
+    }
+
+    case LogicalOperatorType::LOGICAL_ASOF_JOIN: {
+        const LogicalComparisonJoin &join = static_cast<const LogicalComparisonJoin &>(op);
+        if (op.children.size() != 2) {
+            fail_reason = "LogicalAsofJoin must have exactly 2 children";
+            return nullptr;
+        }
+        TenzzaJoinKind jkind = TENZZA_JOIN_INNER;
+        bool flipped = false;
+        if (!TryMapDuckDbJoinType(join.join_type, jkind, flipped) || flipped ||
+            (jkind != TENZZA_JOIN_INNER && jkind != TENZZA_JOIN_LEFT &&
+             jkind != TENZZA_JOIN_RIGHT && jkind != TENZZA_JOIN_SEMI &&
+             jkind != TENZZA_JOIN_ANTI)) {
+            fail_reason = "Unsupported JoinType in ASOF JOIN";
+            return nullptr;
+        }
+        if (join.predicate != nullptr) {
+            fail_reason = "ASOF JOIN with residual predicate is unsupported on GPU";
+            return nullptr;
+        }
+        if (join.conditions.empty() || join.conditions.size() > TENZZA_JOIN_MAX_KEYS) {
+            fail_reason = "ASOF JOIN key count out of [1..16] range";
+            return nullptr;
+        }
+
+        node->kind = ExecNodeKind::ASOF_JOIN;
+        node->join_type = join.join_type;
+        node->left_projection_map = join.left_projection_map;
+        node->right_projection_map = join.right_projection_map;
+        node->join_conditions.reserve(join.conditions.size());
+        size_t n_asof_ineq = 0u;
+        for (size_t k = 0; k < join.conditions.size(); ++k) {
+            const JoinCondition &jc = join.conditions[k];
+            TenzzaJoinRangeOp rop = TENZZA_JOIN_CMP_EQ;
+            bool is_ndf = false;
+            if (!TryMapDuckDbComparisonToJoinRangeOp(jc.comparison, rop, is_ndf)) {
+                fail_reason = "Unsupported ASOF JOIN condition comparison operator";
+                return nullptr;
+            }
+            if (rop == TENZZA_JOIN_CMP_LT || rop == TENZZA_JOIN_CMP_LE ||
+                rop == TENZZA_JOIN_CMP_GT || rop == TENZZA_JOIN_CMP_GE) {
+                ++n_asof_ineq;
+            } else if (rop != TENZZA_JOIN_CMP_EQ) {
+                fail_reason = "ASOF JOIN only permits equality and {<, <=, >, >=} inequality";
+                return nullptr;
+            }
+            if (!ValidateExprCollation(*jc.left, fail_reason) ||
+                !ValidateExprCollation(*jc.right, fail_reason)) {
+                return nullptr;
+            }
+            ExecJoinCondSpec spec;
+            spec.comparison = jc.comparison;
+            spec.left = jc.left->Copy();
+            spec.right = jc.right->Copy();
+            node->join_conditions.push_back(std::move(spec));
+        }
+        if (n_asof_ineq != 1u) {
+            fail_reason = "ASOF JOIN requires exactly 1 inequality condition";
+            return nullptr;
+        }
+        shared_ptr<ExecNode> lhs = LowerNodeRecursive(context, *op.children[0], fail_reason);
+        if (!lhs) {
+            return nullptr;
+        }
+        shared_ptr<ExecNode> rhs = LowerNodeRecursive(context, *op.children[1], fail_reason);
+        if (!rhs) {
+            return nullptr;
+        }
+        node->children.push_back(std::move(lhs));
+        node->children.push_back(std::move(rhs));
         return node;
     }
 
@@ -1158,6 +1297,8 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
         node->window_lowering.frame_kinds.reserve(win.expressions.size());
         node->window_lowering.bounded_frame_specs.reserve(win.expressions.size());
         node->window_lowering.has_bounded_frames.reserve(win.expressions.size());
+        node->window_lowering.ext_frame_specs.reserve(win.expressions.size());
+        node->window_lowering.has_ext_frames.reserve(win.expressions.size());
         for (size_t i = 0; i < win.expressions.size(); ++i) {
             if (win.expressions[i]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
                 fail_reason = "Non-window expression inside LogicalWindow";
@@ -1168,13 +1309,26 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             if (!ValidateExprCollation(wexpr, fail_reason)) {
                 return nullptr;
             }
+            if (wexpr.filter_expr && !ValidateExprCollation(*wexpr.filter_expr, fail_reason)) {
+                return nullptr;
+            }
             TenzzaWindowBoundedFrameSpec bspec;
             std::memset(&bspec, 0, sizeof(bspec));
             bool has_bounded = false;
-            const TenzzaWindowFrameKind fkind =
-                ClassifyWindowFrame(wexpr, bspec, has_bounded, fail_reason);
-            if (fkind == TENZZA_WIN_FRAME_UNSUPPORTED) {
-                return nullptr;
+            TenzzaWindowExtFrameSpec ext_spec;
+            std::memset(&ext_spec, 0, sizeof(ext_spec));
+            uint8_t has_ext = 0u;
+            TenzzaWindowFrameKind fkind = TENZZA_WIN_FRAME_UNSUPPORTED;
+            if (NeedsM4GeneralWindow(wexpr)) {
+                if (!ClassifyM4GeneralWindowFrame(wexpr, fkind, ext_spec, fail_reason)) {
+                    return nullptr;
+                }
+                has_ext = 1u;
+            } else {
+                fkind = ClassifyWindowFrame(wexpr, bspec, has_bounded, fail_reason);
+                if (fkind == TENZZA_WIN_FRAME_UNSUPPORTED) {
+                    return nullptr;
+                }
             }
             TenzzaWindowFunc fk = TENZZA_WIN_ROW_NUMBER;
             if (!TryMapWindowFunctionKind(wexpr, fk, fail_reason)) {
@@ -1183,6 +1337,8 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             node->window_lowering.frame_kinds.push_back(fkind);
             node->window_lowering.bounded_frame_specs.push_back(bspec);
             node->window_lowering.has_bounded_frames.push_back(has_bounded ? 1u : 0u);
+            node->window_lowering.ext_frame_specs.push_back(ext_spec);
+            node->window_lowering.has_ext_frames.push_back(has_ext);
             if (has_bounded && !node->window_lowering.has_bounded_frame) {
                 node->window_lowering.has_bounded_frame = true;
                 node->window_lowering.start_kind =
@@ -1279,6 +1435,11 @@ struct ExecTreeVariantCaps {
     bool has_s2_string_op;
     bool has_vm_expr_e3;
     bool has_vm_expr_e4;
+    bool has_asof_join;
+    bool has_m4_string_list_agg;
+    bool has_m4_mqm_agg;
+    bool has_regex_nfa;
+    bool has_unicode_case;
 
     ExecTreeVariantCaps()
         : has_ungrouped_agg(false),
@@ -1289,7 +1450,12 @@ struct ExecTreeVariantCaps {
           has_set_op(false),
           has_s2_string_op(false),
           has_vm_expr_e3(false),
-          has_vm_expr_e4(false) {}
+          has_vm_expr_e4(false),
+          has_asof_join(false),
+          has_m4_string_list_agg(false),
+          has_m4_mqm_agg(false),
+          has_regex_nfa(false),
+          has_unicode_case(false) {}
 };
 
 bool ExprUsesI128OrVarcharType(const Expression &expr) {
@@ -1312,6 +1478,17 @@ void InspectExprForVariantCaps(const Expression &expr, ExprLoweringSite site,
     if (cls == ExpressionClass::BOUND_COLUMN_REF || cls == ExpressionClass::BOUND_REF ||
         cls == ExpressionClass::BOUND_CONSTANT) {
         return;
+    }
+
+    if (cls == ExpressionClass::BOUND_FUNCTION) {
+        const BoundFunctionExpression &fn = expr.Cast<BoundFunctionExpression>();
+        const std::string lname = StringUtil::Lower(fn.function.name);
+        if (lname == "lower" || lname == "lcase" || lname == "upper" || lname == "ucase") {
+            caps.has_unicode_case = true;
+        } else if (lname == "regexp_matches" || lname == "regexp_full_match" ||
+                   lname == "regexp_extract" || lname == "regexp_replace") {
+            caps.has_regex_nfa = true;
+        }
     }
 
     ExprLoweringOptions opts;
@@ -1406,6 +1583,15 @@ void CollectExecTreeVariantCaps(const ExecNode &node, ExecTreeVariantCaps &caps)
                 InspectExprForVariantCaps(*node.groups[g], ExprLoweringSite::GROUP_BY_KEY, caps);
             }
         }
+        for (size_t a = 0; a < node.extended_agg_specs.size(); ++a) {
+            const TenzzaAggOpKind aop = node.extended_agg_specs[a].agg_op;
+            if (aop == TENZZA_AGG_OP_STRING_AGG || aop == TENZZA_AGG_OP_LIST_AGG) {
+                caps.has_m4_string_list_agg = true;
+            } else if (aop == TENZZA_AGG_OP_MULTI_QUANTILE_CONT ||
+                       aop == TENZZA_AGG_OP_MULTI_QUANTILE_DISC || aop == TENZZA_AGG_OP_MODE) {
+                caps.has_m4_mqm_agg = true;
+            }
+        }
         for (size_t a = 0; a < node.expressions.size(); ++a) {
             if (node.expressions[a] &&
                 node.expressions[a]->GetExpressionClass() == ExpressionClass::BOUND_AGGREGATE) {
@@ -1420,6 +1606,19 @@ void CollectExecTreeVariantCaps(const ExecNode &node, ExecTreeVariantCaps &caps)
                 if (ae.filter) {
                     InspectExprForVariantCaps(*ae.filter, ExprLoweringSite::AGG_FILTER, caps);
                 }
+            }
+        }
+        break;
+    case ExecNodeKind::ASOF_JOIN:
+        caps.has_asof_join = true;
+        for (size_t i = 0; i < node.join_conditions.size(); ++i) {
+            if (node.join_conditions[i].left) {
+                InspectExprForVariantCaps(*node.join_conditions[i].left,
+                                          ExprLoweringSite::PROJECTION, caps);
+            }
+            if (node.join_conditions[i].right) {
+                InspectExprForVariantCaps(*node.join_conditions[i].right,
+                                          ExprLoweringSite::PROJECTION, caps);
             }
         }
         break;
@@ -1677,6 +1876,7 @@ static const char *ExecNodeKindName(ExecNodeKind kind) {
     case ExecNodeKind::DISTINCT: return "DISTINCT";
     case ExecNodeKind::WINDOW: return "WINDOW";
     case ExecNodeKind::SET_OP: return "SET_OP";
+    case ExecNodeKind::ASOF_JOIN: return "ASOF_JOIN";
     default: return "UNKNOWN";
     }
 }
@@ -1790,6 +1990,10 @@ DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
         res = ExecuteSetOpNode(state, node);
         break;
 
+    case ExecNodeKind::ASOF_JOIN:
+        res = ExecuteAsofJoinNode(state, node);
+        break;
+
     default:
         throw NotImplementedException("Unknown ExecNodeKind in GPU tree executor");
     }
@@ -1835,6 +2039,15 @@ bool IsForcedVariantEligibleForExecTree(const ExecNode &root,
         forced_variant == "agg.a7_bloom_topk" || forced_variant == "agg.a8_unordered_limit") {
         return caps.has_grouped_agg;
     }
+    if (forced_variant == "agg.string_list_t1") {
+        return caps.has_m4_string_list_agg;
+    }
+    if (forced_variant == "agg.multi_quantile_mode_t1") {
+        return caps.has_m4_mqm_agg;
+    }
+    if (forced_variant == "join.j8_asof") {
+        return caps.has_asof_join;
+    }
     int32_t join_hint = TENZZA_JOIN_VARIANT_AUTO;
     if (TryParseForcedJoinVariant(forced_variant, join_hint)) {
         for (const auto &shape : caps.joins) {
@@ -1848,7 +2061,7 @@ bool IsForcedVariantEligibleForExecTree(const ExecNode &root,
     if (forced_variant == "sort.v2_topn_gpu") {
         return caps.has_top_n;
     }
-    if (forced_variant == "window.native_gpu") {
+    if (forced_variant == "window.native_gpu" || forced_variant == "window.general_t1") {
         return caps.has_window;
     }
     if (forced_variant == "setop.native_gpu") {
@@ -1856,6 +2069,12 @@ bool IsForcedVariantEligibleForExecTree(const ExecNode &root,
     }
     if (forced_variant == "str.s2_flat") {
         return caps.has_s2_string_op;
+    }
+    if (forced_variant == "str.regex_nfa") {
+        return caps.has_regex_nfa;
+    }
+    if (forced_variant == "str.unicode_case_2pass") {
+        return caps.has_unicode_case;
     }
     if (forced_variant == "expr.e3_bytecode_vm") {
         return caps.has_vm_expr_e3;
@@ -1944,12 +2163,14 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
     state.cancel_token_handle = cancel_bridge.TokenHandle();
     state.use_morsel_pipeline = use_morsel;
     state.morsel_rows = effective_morsel_rows;
+    state.disable_specializations = IsTenzzaSpecializationsDisabled(exec_ctx.client);
 
     bool root_materialized_to_out = false;
     DeviceTable result_table;
     try {
         if (root.kind == ExecNodeKind::PROJECTION && root.children.size() == 1u &&
             root.children[0] && root.expressions.size() >= 16u && !state.use_morsel_pipeline &&
+            !state.disable_specializations &&
             forced_variant != "expr.e3_bytecode_vm" && forced_variant != "expr.e4_microtile" &&
             forced_variant != "str.s2_flat") {
             ScopedGpuProfileNode root_prof(

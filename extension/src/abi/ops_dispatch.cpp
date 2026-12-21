@@ -395,11 +395,17 @@ void LoadAnalyticalApiLocked(AnalyticalApiLoaderState &state) {
         ResolveSym<TenzzaAggResFixedCountTopNFn>(loaded, "tenzza_agg_res_fixed_count_topn");
     state.table.agg_res_distinct_i64 =
         ResolveSym<TenzzaAggResDistinctI64Fn>(loaded, "tenzza_agg_res_distinct_i64");
+    state.table.agg_string_list_eval =
+        ResolveSym<TenzzaAggStringListEvalFn>(loaded, "tenzza_agg_string_list_eval");
+    state.table.agg_multi_quantile_mode_eval = ResolveSym<TenzzaAggMultiQuantileModeEvalFn>(
+        loaded, "tenzza_agg_multi_quantile_mode_eval");
+    state.table.agg_free_nested_output =
+        ResolveSym<TenzzaAggFreeNestedOutputFn>(loaded, "tenzza_agg_free_nested_output");
     if (state.table.agg_abi_version_fn != nullptr) {
         state.table.agg_abi_version = state.table.agg_abi_version_fn();
     }
 
-    // 2. Hash / Range / NLJ Join C ABI (J1..J6 + SIP Bloom bitmask pushdown)
+    // 2. Hash / Range / NLJ / ASOF Join C ABI (J1..J8 + SIP Bloom + Skew Expand)
     state.table.join_abi_version_fn =
         ResolveSym<TenzzaJoinAbiVersionFn>(loaded, "tenzza_join_abi_version");
     state.table.join_core_eval =
@@ -414,6 +420,12 @@ void LoadAnalyticalApiLocked(AnalyticalApiLoaderState &state) {
         ResolveSym<TenzzaJoinBloomDestroyFn>(loaded, "tenzza_join_bloom_destroy");
     state.table.join_bloom_probe_bitmask =
         ResolveSym<TenzzaJoinBloomProbeBitmaskFn>(loaded, "tenzza_join_bloom_probe_bitmask");
+    state.table.join_range_sort_merge =
+        ResolveSym<TenzzaJoinRangeSortMergeFn>(loaded, "tenzza_join_range_sort_merge");
+    state.table.join_asof_eval =
+        ResolveSym<TenzzaJoinAsofEvalFn>(loaded, "tenzza_join_asof_eval");
+    state.table.join_skew_expand_eval =
+        ResolveSym<TenzzaJoinSkewExpandEvalFn>(loaded, "tenzza_join_skew_expand_eval");
     if (state.table.join_abi_version_fn != nullptr) {
         state.table.join_abi_version = state.table.join_abi_version_fn();
     }
@@ -442,6 +454,8 @@ void LoadAnalyticalApiLocked(AnalyticalApiLoaderState &state) {
         ResolveSym<TenzzaWindowEvalBoundedFn>(loaded, "tenzza_window_eval_bounded");
     state.table.window_qualify_topk =
         ResolveSym<TenzzaWindowQualifyTopKFn>(loaded, "tenzza_window_qualify_topk");
+    state.table.window_eval_general =
+        ResolveSym<TenzzaWindowEvalGeneralFn>(loaded, "tenzza_window_eval_general");
     if (state.table.window_abi_version_fn != nullptr) {
         state.table.window_abi_version = state.table.window_abi_version_fn();
     }
@@ -540,6 +554,18 @@ void EnsureAnalyticalKernelVariantsRegistered(KernelRegistry &registry) {
                  "grouped_agg_unordered_limit", KernelTierKind::COMPRESSED_FAST, 89,
                  false, true, PredAggA8UnorderedLimit, CostAggA8UnorderedLimit,
                  "Early-stop unordered grouped LIMIT aggregation (A8)"));
+    RegisterIfMissing(
+        registry,
+        MakeDesc("agg.string_list_t1", LogicalOpClass::GROUPED_AGG,
+                 "grouped_agg_string_list", KernelTierKind::NATIVE_PIPELINE, 72,
+                 false, false, PredGpuOnlyNative, CostAggA4GlobalHash,
+                 "Tier-1 general GPU STRING_AGG / LIST_AGG / ARRAY_AGG (ORDER BY / DISTINCT) (M4)"));
+    RegisterIfMissing(
+        registry,
+        MakeDesc("agg.multi_quantile_mode_t1", LogicalOpClass::GROUPED_AGG,
+                 "grouped_agg_multi_quantile_mode", KernelTierKind::NATIVE_PIPELINE, 72,
+                 false, false, PredGpuOnlyNative, CostAggA4GlobalHash,
+                 "Tier-1 general GPU multi-point QUANTILE(x, [...]) and MODE(x) (M4)"));
 
     // 3. HASH_JOIN (J1..J6)
     RegisterIfMissing(
@@ -590,6 +616,22 @@ void EnsureAnalyticalKernelVariantsRegistered(KernelRegistry &registry) {
                  KernelTierKind::FUSED_AOT, 84, false, false,
                  PredJoinJ6SkewCoop, CostJoinJ6SkewCoop,
                  "Warp-cooperative skewed heavy-key probe hash join (J6)"));
+    RegisterIfMissing(
+        registry,
+        MakeDesc("join.j7_sort_merge_range",
+                 LogicalOpClass::HASH_JOIN,
+                 "hash_join_sort_merge_range",
+                 KernelTierKind::NATIVE_PIPELINE, 82, false, false,
+                 PredGpuOnlyNative, CostJoinJ5RangeNlj,
+                 "Tier-1 O(N log N + K) Sort-Merge Range / BETWEEN GPU Join (J7)"));
+    RegisterIfMissing(
+        registry,
+        MakeDesc("join.j8_asof",
+                 LogicalOpClass::HASH_JOIN,
+                 "hash_join_asof",
+                 KernelTierKind::NATIVE_PIPELINE, 82, false, false,
+                 PredGpuOnlyNative, CostJoinJ5RangeNlj,
+                 "Tier-1 DuckDB-exact GPU ASOF JOIN via radix sort and binary search (J8)"));
 
     // 4. SORT_TOPN
     RegisterIfMissing(
@@ -612,6 +654,12 @@ void EnsureAnalyticalKernelVariantsRegistered(KernelRegistry &registry) {
                  "window_native_gpu", KernelTierKind::NATIVE_PIPELINE, 85, false,
                  false, PredGpuOnlyNative, CostWindowNativeGpu,
                  "Native GPU partitioned window operator"));
+    RegisterIfMissing(
+        registry,
+        MakeDesc("window.general_t1", LogicalOpClass::WINDOW,
+                 "window_general_t1", KernelTierKind::NATIVE_PIPELINE, 80, false,
+                 false, PredGpuOnlyNative, CostWindowNativeGpu,
+                 "Tier-1 general SQL window (bounded RANGE/GROUPS, EXCLUDE, IGNORE NULLS, FILTER) (M4)"));
 
     // 6. SET_OP
     RegisterIfMissing(
@@ -1105,6 +1153,70 @@ void DispatchRaFilterProject(const TenzzaTableDesc &input_table,
         &input_table, filter_pred_or_null, project_col_idxs, num_project_cols,
         d_surviving_row_ids_out, h_out_count, device_id);
     ThrowOnSetOpStatus(status);
+}
+
+void DispatchWindowGeneral(const TenzzaTableDesc &input_table,
+                           const TenzzaWindowSpec &spec,
+                           const TenzzaWindowExtFrameSpec &ext_frame,
+                           TenzzaColumnView &dst_out, int32_t device_id) {
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasWindowGeneral()) {
+        throw NotImplementedException(
+            "Native GPU general window symbol (tenzza_window_eval_general) is unavailable in libtenzza_engine");
+    }
+    const int32_t status = api.window_eval_general(
+        &input_table, &spec, &ext_frame, &dst_out, device_id);
+    ThrowOnWindowStatus(status);
+}
+
+void DispatchAggStringList(const TenzzaStringListAggSpec &spec,
+                           TenzzaColumnView &dst_out, int32_t device_id) {
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasAggStringList()) {
+        throw NotImplementedException(
+            "Native GPU STRING_AGG/LIST_AGG symbol is unavailable in libtenzza_engine");
+    }
+    const int32_t status = api.agg_string_list_eval(&spec, &dst_out, device_id);
+    ThrowOnAggStatus(status);
+}
+
+void DispatchAggMultiQuantileMode(const TenzzaMultiQuantileModeSpec &spec,
+                                  TenzzaColumnView &dst_out, int32_t device_id) {
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasAggMultiQuantileMode()) {
+        throw NotImplementedException(
+            "Native GPU multi-quantile/mode symbol is unavailable in libtenzza_engine");
+    }
+    const int32_t status = api.agg_multi_quantile_mode_eval(&spec, &dst_out, device_id);
+    ThrowOnAggStatus(status);
+}
+
+void DispatchJoinRangeSortMerge(const TenzzaTableDesc &build_table,
+                                const TenzzaTableDesc &probe_table,
+                                const TenzzaJoinPlanDesc &plan,
+                                TenzzaJoinResultDesc &result_inout, int32_t device_id) {
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasJoinRangeSortMerge()) {
+        throw NotImplementedException(
+            "Native GPU sort-merge range join symbol is unavailable in libtenzza_engine");
+    }
+    const int32_t status = api.join_range_sort_merge(
+        &build_table, &probe_table, &plan, &result_inout, device_id);
+    ThrowOnJoinStatus(status);
+}
+
+void DispatchJoinAsof(const TenzzaTableDesc &build_table,
+                      const TenzzaTableDesc &probe_table,
+                      const TenzzaAsofJoinPlanDesc &plan,
+                      TenzzaJoinResultDesc &result_inout, int32_t device_id) {
+    const NativeAnalyticalApiTable &api = GetNativeAnalyticalApi();
+    if (!api.HasJoinAsof()) {
+        throw NotImplementedException(
+            "Native GPU ASOF join symbol is unavailable in libtenzza_engine");
+    }
+    const int32_t status = api.join_asof_eval(
+        &build_table, &probe_table, &plan, &result_inout, device_id);
+    ThrowOnJoinStatus(status);
 }
 
 } // namespace tenzza

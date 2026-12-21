@@ -1294,8 +1294,8 @@ class TestChaosFaultInjectionAndRecovery:
                 "FROM chaos_fault WHERE id < 50 GROUP BY grp_id ORDER BY grp_id ASC LIMIT 5",
             ),
             (
-                "list_agg",
-                "SELECT LIST(val_num ORDER BY id)[:5] FROM chaos_fault WHERE id < 50",
+                "nested_list_of_list_agg",
+                "SELECT LIST([val_num] ORDER BY id) FROM chaos_fault WHERE id < 50",
             ),
         ]
         invalid_regex_queries = [

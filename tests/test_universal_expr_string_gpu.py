@@ -618,8 +618,10 @@ def test_utf8_bmp_lower_upper_and_fail_closed(w2_env):
         "SELECT UPPER(s), LOWER(s) FROM w2_neg WHERE id = 1",
     ):
         _assert_oracle_parity(g, o, sql)
-    # Fail-closed on unsupported inline regex flag under require_native=True with clean auto fallback.
-    bad_re = "SELECT REGEXP_MATCHES(s, '(?i)a') FROM w2_neg WHERE id = 2"
+    # M4 unified NFA regex supports inline flags like (?i) natively on GPU.
+    _assert_oracle_parity(g, o, "SELECT REGEXP_MATCHES(s, '(?i)a') FROM w2_neg WHERE id = 2")
+    # Fail-closed on unsupported Unicode property class under require_native=True with clean auto fallback.
+    bad_re = r"SELECT REGEXP_MATCHES(s, '\p{L}+') FROM w2_neg WHERE id = 2"
     with pytest.raises(duckdb.NotImplementedException) as exc_info:
         g.execute(bad_re).fetchall()
     assert "NATIVE_PLAN_UNAVAILABLE" in str(exc_info.value)
@@ -785,12 +787,12 @@ def test_regexp_matches_full_match_extract_and_fail_closed(w2_env):
     with pytest.raises(duckdb.InvalidInputException):
         g.execute("SELECT REGEXP_MATCHES(s_aux, '(?=a)') FROM w2_core").fetchall()
 
-    # RE2-valid patterns/options outside GPU NFA subset must fail closed under require_native=True
-    # and fall back cleanly to DuckDB CPU under mode='auto'.
+    # M4 unified NFA regex now supports multiline 'm' natively on GPU.
+    _assert_oracle_parity(g, o, "SELECT REGEXP_MATCHES(s_aux, '^foo-[0-9]+', 'm') FROM w2_core ORDER BY id")
+    # RE2-valid patterns outside GPU NFA subset (Unicode property classes) must still fail closed.
     auto = w2_env["gpu_auto"]
     for unsup_sql in (
         r"SELECT REGEXP_MATCHES(s_aux, '\p{L}+') FROM w2_core ORDER BY id",
-        "SELECT REGEXP_MATCHES(s_aux, '^foo-[0-9]+', 'm') FROM w2_core ORDER BY id",
     ):
         with pytest.raises(duckdb.NotImplementedException) as exc_info:
             g.execute(unsup_sql).fetchall()

@@ -11,6 +11,7 @@
 #include "abi/nested_column_bridge.hpp"
 #include "executor/chunked_varchar_ops.hpp"
 #include "executor/expr_eval_fused_chain.hpp"
+#include "executor/ops_m4_general.hpp"
 #include "abi/primitives_loader.hpp"
 
 #include "duckdb/common/allocator.hpp"
@@ -662,7 +663,8 @@ bool TryEvalExtendedStringTransformOnGpu(ExecRuntimeState &state, int32_t op_cod
 
     const DeviceColumn *eff_src = &src_col;
     DeviceColumn flat_holder;
-    const bool force_flat_str = (state.forced_variant == "str.s2_flat");
+    const bool force_flat_str = (state.forced_variant == "str.s2_flat") ||
+                                state.disable_specializations;
     if (src_col.IsIndexedStoreRef() || src_col.IsTransientDict() ||
         (force_flat_str && src_col.IsStoreRef())) {
         flat_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
@@ -723,6 +725,14 @@ bool TryEvalExtendedStringTransformOnGpu(ExecRuntimeState &state, int32_t op_cod
                         ": materialized flat VARCHAR output exceeds 32-bit offset limit");
                 }
                 if (crc == TENZZA_STRING_ERR_UNSUPPORTED_OP) {
+                    if ((op_code == TENZZA_STR_OP_LOWER_UTF8_BMP ||
+                         op_code == TENZZA_STR_OP_UPPER_UTF8_BMP) &&
+                        GetStringUnicodeCase2PassFn() != nullptr &&
+                        TryEvalUnicodeCase2PassOnGpu(
+                            state, src_col, (op_code == TENZZA_STR_OP_UPPER_UTF8_BMP), out_ltype,
+                            out_col)) {
+                        return true;
+                    }
                     return HandleExtendedOpUnsupportedOrThrow(
                         state, op_name,
                         "input contains characters or options outside native GPU string support");
@@ -776,6 +786,14 @@ bool TryEvalExtendedStringTransformOnGpu(ExecRuntimeState &state, int32_t op_cod
             }
         }
         if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) {
+            if ((op_code == TENZZA_STR_OP_LOWER_UTF8_BMP ||
+                 op_code == TENZZA_STR_OP_UPPER_UTF8_BMP) &&
+                GetStringUnicodeCase2PassFn() != nullptr &&
+                TryEvalUnicodeCase2PassOnGpu(
+                    state, src_col, (op_code == TENZZA_STR_OP_UPPER_UTF8_BMP), out_ltype,
+                    out_col)) {
+                return true;
+            }
             return HandleExtendedOpUnsupportedOrThrow(
                 state, op_name,
                 "input contains characters or options outside native GPU string support");
@@ -1695,6 +1713,12 @@ bool TryEvalStringRegexpOnGpu(ExecRuntimeState &state, const DeviceTable &input,
     CheckNonBinaryCollationInTypeOrThrow(pat_expr->return_type);
     CheckNonBinaryCollationInTypeOrThrow(fn.return_type);
 
+    if ((state.disable_specializations || state.forced_variant == "str.regex_nfa") &&
+        GetStringRegexNfaEvalFn() != nullptr &&
+        TryEvalRegexNfaOnGpu(state, input, fn, site, out_col)) {
+        return true;
+    }
+
     const StringExprEngineApiTable &api = GetStringExprEngineApi();
     if (!api.library_loaded || api.string_regexp == nullptr) {
         return HandleExtendedOpUnsupportedOrThrow(state, lname.c_str(),
@@ -1741,6 +1765,10 @@ bool TryEvalStringRegexpOnGpu(ExecRuntimeState &state, const DeviceTable &input,
 
     std::string re_err;
     if (!ValidateExtendedRegexpPatternAndOptions(pat_str, opts_str, re_err)) {
+        if (GetStringRegexNfaEvalFn() != nullptr &&
+            TryEvalRegexNfaOnGpu(state, input, fn, site, out_col)) {
+            return true;
+        }
         return HandleExtendedOpUnsupportedOrThrow(state, lname.c_str(), re_err);
     }
 
@@ -1762,6 +1790,10 @@ bool TryEvalStringRegexpOnGpu(ExecRuntimeState &state, const DeviceTable &input,
         static_cast<uint32_t>(opts_str.size()), static_cast<int32_t>(group_val), &raw_guard.view,
         state.device_id);
     if (rc == TENZZA_STRING_ERR_UNSUPPORTED_OP) {
+        if (GetStringRegexNfaEvalFn() != nullptr &&
+            TryEvalRegexNfaOnGpu(state, input, fn, site, out_col)) {
+            return true;
+        }
         return HandleExtendedOpUnsupportedOrThrow(
             state, lname.c_str(),
             "regex pattern, options, or capture group outside native GPU NFA/PikeVM subset");
@@ -2097,7 +2129,7 @@ bool TryEvalGeneralRegexpReplaceOnGpu(ExecRuntimeState &state, const DeviceTable
 bool TryEvalFusedStringChainOnGpu(ExecRuntimeState &state, const DeviceTable &input,
                                   const BoundFunctionExpression &fn, ExprLoweringSite site,
                                   DeviceColumn &out_col) {
-    if (!state.forced_variant.empty()) return false;
+    if (!state.forced_variant.empty() || state.disable_specializations) return false;
     fused_chain_detail::MatchedFusedChainSpec spec;
     if (!MatchFusedStringChainLocal(&state.exec_ctx.client, fn, spec) || spec.base_src == nullptr) {
         return false;

@@ -150,6 +150,12 @@ struct ExtendedAggItemDesc {
     bool quantile_desc;
     bool collation_is_non_binary;
     bool order_col_is_non_binary_collation;
+    bool is_m4_general_agg;
+    bool string_agg_sep_is_null;
+    bool preserve_null_elements;
+    bool multi_quantile_desc;
+    std::string string_agg_sep;
+    std::vector<double> multi_quantiles;
     TenzzaAggExtSpec ext_spec;
     LoweredExprProgram filter_program;
     std::string func_name;
@@ -167,7 +173,12 @@ struct ExtendedAggItemDesc {
           quantile_q(0.5),
           quantile_desc(false),
           collation_is_non_binary(false),
-          order_col_is_non_binary_collation(false) {
+          order_col_is_non_binary_collation(false),
+          is_m4_general_agg(false),
+          string_agg_sep_is_null(false),
+          preserve_null_elements(false),
+          multi_quantile_desc(false),
+          string_agg_sep(",") {
         std::memset(&ext_spec, 0, sizeof(ext_spec));
         ext_spec.order_col_idx = std::numeric_limits<uint32_t>::max();
         ext_spec.quantile_q = 0.5;

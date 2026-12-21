@@ -4,6 +4,7 @@
 // window frame classification, and bag/distinct set operations). Strict -std=c++11.
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/column_type.hpp"
+#include "executor/ops_m4_general.hpp"
 
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
@@ -56,7 +57,9 @@ constexpr JoinVariantInfo kJoinVariants[] = {
     {TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED, "join.j3_radix_partitioned", "hash_join_radix_partitioned", JoinKeyShape::EQUI_ONLY},
     {TENZZA_JOIN_VARIANT_J4_SEMI_BLOOM, "join.j4_semi_bloom", "hash_join_semi_bloom", JoinKeyShape::EQUI_REQUIRED},
     {TENZZA_JOIN_VARIANT_J5_RANGE_NLJ, "join.j5_range_nlj", "hash_join_range_nlj", JoinKeyShape::ANY},
-    {TENZZA_JOIN_VARIANT_J6_SKEW_COOP, "join.j6_skew_coop", "hash_join_skew_coop", JoinKeyShape::EQUI_REQUIRED}
+    {TENZZA_JOIN_VARIANT_J6_SKEW_COOP, "join.j6_skew_coop", "hash_join_skew_coop", JoinKeyShape::EQUI_REQUIRED},
+    {TENZZA_JOIN_VARIANT_J7_SORT_MERGE_RANGE, "join.j7_sort_merge_range", "hash_join_sort_merge_range", JoinKeyShape::ANY},
+    {TENZZA_JOIN_VARIANT_J8_ASOF, "join.j8_asof", "hash_join_asof", JoinKeyShape::ANY}
 };
 
 const JoinVariantInfo *FindJoinVariant(int32_t hint) {
@@ -1389,6 +1392,87 @@ bool LowerJoinOrNestedLoopOperator(const LogicalOperator &op,
         return true;
     }
 
+    if (op.type == LogicalOperatorType::LOGICAL_ASOF_JOIN) {
+        const auto &join = static_cast<const LogicalComparisonJoin &>(op);
+        out_desc.recognized = true;
+        out_desc.join.is_asof_join = true;
+        TenzzaJoinKind jkind = TENZZA_JOIN_INNER;
+        bool flipped = false;
+        if (!TryMapDuckDbJoinType(join.join_type, jkind, flipped) || flipped ||
+            (jkind != TENZZA_JOIN_INNER && jkind != TENZZA_JOIN_LEFT &&
+             jkind != TENZZA_JOIN_RIGHT && jkind != TENZZA_JOIN_SEMI &&
+             jkind != TENZZA_JOIN_ANTI)) {
+            out_desc.ok = false;
+            out_desc.native_status = static_cast<int32_t>(TENZZA_JOIN_ERR_UNSUPPORTED);
+            out_desc.support_code = TenzzaSupportCode::UNSUPPORTED_LOGICAL_OPERATOR;
+            out_desc.error_message = "unsupported join type in LOGICAL_ASOF_JOIN";
+            return true;
+        }
+        if (join.predicate != nullptr) {
+            out_desc.ok = false;
+            out_desc.native_status = static_cast<int32_t>(TENZZA_JOIN_ERR_UNSUPPORTED);
+            out_desc.support_code = TenzzaSupportCode::UNSUPPORTED_EXPRESSION;
+            out_desc.error_message = "residual predicate on LOGICAL_ASOF_JOIN is unsupported";
+            return true;
+        }
+        std::string bad_col;
+        uint32_t equi_cnt = 0u, asof_cnt = 0u;
+        for (size_t i = 0u; i < join.conditions.size(); ++i) {
+            const JoinCondition &cond = join.conditions[i];
+            if ((cond.left && HasNonBinaryVarcharCollationInExpr(*cond.left, bad_col)) ||
+                (cond.right && HasNonBinaryVarcharCollationInExpr(*cond.right, bad_col))) {
+                out_desc.ok = false;
+                out_desc.requires_binary_collation = true;
+                out_desc.join.collation_is_non_binary = true;
+                out_desc.native_status =
+                    static_cast<int32_t>(TENZZA_JOIN_ERR_NON_BINARY_COLLATION);
+                out_desc.support_code = TenzzaSupportCode::UNSUPPORTED_EXPRESSION;
+                out_desc.error_message =
+                    "non-binary VARCHAR collation on ASOF JOIN key: " + bad_col;
+                return true;
+            }
+            TenzzaJoinRangeOp rop = TENZZA_JOIN_CMP_EQ;
+            bool is_ndf = false;
+            if (!TryMapDuckDbComparisonToJoinRangeOp(cond.comparison, rop, is_ndf)) {
+                out_desc.ok = false;
+                out_desc.native_status = static_cast<int32_t>(TENZZA_JOIN_ERR_UNSUPPORTED);
+                out_desc.support_code = TenzzaSupportCode::UNSUPPORTED_EXPRESSION;
+                out_desc.error_message = "unsupported comparison in LOGICAL_ASOF_JOIN";
+                return true;
+            }
+            if (rop == TENZZA_JOIN_CMP_EQ) {
+                ++equi_cnt;
+            } else if (rop == TENZZA_JOIN_CMP_LT || rop == TENZZA_JOIN_CMP_LE ||
+                       rop == TENZZA_JOIN_CMP_GT || rop == TENZZA_JOIN_CMP_GE) {
+                ++asof_cnt;
+            } else {
+                out_desc.ok = false;
+                out_desc.native_status = static_cast<int32_t>(TENZZA_JOIN_ERR_UNSUPPORTED);
+                out_desc.support_code = TenzzaSupportCode::UNSUPPORTED_EXPRESSION;
+                out_desc.error_message = "unsupported inequality in LOGICAL_ASOF_JOIN";
+                return true;
+            }
+        }
+        if (asof_cnt != 1u || equi_cnt > 15u) {
+            out_desc.ok = false;
+            out_desc.native_status = static_cast<int32_t>(TENZZA_JOIN_ERR_UNSUPPORTED);
+            out_desc.support_code = TenzzaSupportCode::UNSUPPORTED_EXPRESSION;
+            out_desc.error_message = "ASOF JOIN requires 1 inequality and 0..15 equality keys";
+            return true;
+        }
+        out_desc.join.join_kind = jkind;
+        out_desc.join.resolved_op_kind = FragmentOpKind::HASH_JOIN;
+        out_desc.fragment_op_kind = FragmentOpKind::HASH_JOIN;
+        out_desc.join.recommended_variant = TENZZA_JOIN_VARIANT_J8_ASOF;
+        out_desc.join.plan_desc.join_kind = static_cast<int32_t>(jkind);
+        out_desc.join.plan_desc.variant_hint = static_cast<int32_t>(TENZZA_JOIN_VARIANT_J8_ASOF);
+        out_desc.op_summary = "ASOF_JOIN(" + JoinTypeToString(join.join_type) + ")";
+        out_desc.selected_variant = "join.j8_asof";
+        out_desc.ok = true;
+        out_desc.support_code = TenzzaSupportCode::SUPPORTED;
+        return true;
+    }
+
     if (op.type != LogicalOperatorType::LOGICAL_COMPARISON_JOIN) {
         return false;
     }
@@ -1605,6 +1689,8 @@ bool LowerWindowOperator(const LogicalWindow &op, ExtendedAnalyticalOpDesc &out_
     out_desc.window.frame_kinds.reserve(op.expressions.size());
     out_desc.window.bounded_frame_specs.reserve(op.expressions.size());
     out_desc.window.has_bounded_frames.reserve(op.expressions.size());
+    out_desc.window.ext_frame_specs.reserve(op.expressions.size());
+    out_desc.window.has_ext_frames.reserve(op.expressions.size());
     out_desc.window.all_frames_supported = true;
 
     for (size_t i = 0; i < op.expressions.size(); ++i) {
@@ -1652,6 +1738,10 @@ bool LowerWindowOperator(const LogicalWindow &op, ExtendedAnalyticalOpDesc &out_
                 non_binary = true;
             }
         }
+        if (!non_binary && wexpr.filter_expr &&
+            HasNonBinaryVarcharCollationInExpr(*wexpr.filter_expr, bad_col)) {
+            non_binary = true;
+        }
         if (non_binary) {
             spec.collation_is_non_binary = 1u;
             spec.frame_kind = static_cast<int32_t>(TENZZA_WIN_FRAME_UNSUPPORTED);
@@ -1673,19 +1763,32 @@ bool LowerWindowOperator(const LogicalWindow &op, ExtendedAnalyticalOpDesc &out_
             return true;
         }
 
-        // 2. Explicit frame & clause classification (admits constant bounded ROWS frames;
-        //    fails closed on GROUPS, bounded RANGE, dynamic/negative ROWS offsets, EXCLUDE,
-        //    IGNORE NULLS, FILTER, DISTINCT, arg_orders).
+        // 2. Explicit frame & clause classification (including M4 general bounded RANGE,
+        //    GROUPS, EXCLUDE {CURRENT ROW, GROUP, TIES}, IGNORE NULLS, and Window FILTER).
         std::string frame_fail;
         bool has_bounded = false;
-        const TenzzaWindowFrameKind frame_kind =
-            ClassifyWindowFrame(wexpr, bounded_spec, has_bounded, frame_fail);
+        bool has_ext = false;
+        TenzzaWindowExtFrameSpec ext_spec;
+        std::memset(&ext_spec, 0, sizeof(ext_spec));
+        TenzzaWindowFrameKind frame_kind = TENZZA_WIN_FRAME_UNSUPPORTED;
+        if (NeedsM4GeneralWindow(wexpr)) {
+            if (ClassifyM4GeneralWindowFrame(wexpr, frame_kind, ext_spec, frame_fail)) {
+                has_ext = true;
+                out_desc.selected_variant = "window.general_t1";
+            } else {
+                frame_kind = TENZZA_WIN_FRAME_UNSUPPORTED;
+            }
+        } else {
+            frame_kind = ClassifyWindowFrame(wexpr, bounded_spec, has_bounded, frame_fail);
+        }
         spec.frame_kind = static_cast<int32_t>(frame_kind);
         if (frame_kind == TENZZA_WIN_FRAME_UNSUPPORTED) {
             out_desc.window.window_specs.push_back(spec);
             out_desc.window.frame_kinds.push_back(TENZZA_WIN_FRAME_UNSUPPORTED);
             out_desc.window.bounded_frame_specs.push_back(bounded_spec);
             out_desc.window.has_bounded_frames.push_back(0u);
+            out_desc.window.ext_frame_specs.push_back(ext_spec);
+            out_desc.window.has_ext_frames.push_back(0u);
             out_desc.ok = false;
             out_desc.window.all_frames_supported = false;
             out_desc.window.window_status =
@@ -1705,6 +1808,8 @@ bool LowerWindowOperator(const LogicalWindow &op, ExtendedAnalyticalOpDesc &out_
             out_desc.window.frame_kinds.push_back(frame_kind);
             out_desc.window.bounded_frame_specs.push_back(bounded_spec);
             out_desc.window.has_bounded_frames.push_back(has_bounded ? 1u : 0u);
+            out_desc.window.ext_frame_specs.push_back(ext_spec);
+            out_desc.window.has_ext_frames.push_back(has_ext ? 1u : 0u);
             out_desc.ok = false;
             out_desc.window.all_frames_supported = false;
             out_desc.window.window_status =
@@ -1775,6 +1880,8 @@ bool LowerWindowOperator(const LogicalWindow &op, ExtendedAnalyticalOpDesc &out_
         out_desc.window.frame_kinds.push_back(frame_kind);
         out_desc.window.bounded_frame_specs.push_back(bounded_spec);
         out_desc.window.has_bounded_frames.push_back(has_bounded ? 1u : 0u);
+        out_desc.window.ext_frame_specs.push_back(ext_spec);
+        out_desc.window.has_ext_frames.push_back(has_ext ? 1u : 0u);
         if (has_bounded && !out_desc.window.has_bounded_frame) {
             out_desc.window.has_bounded_frame = true;
             out_desc.window.start_kind =
@@ -1882,6 +1989,7 @@ bool TryLowerExtendedAnalyticalOperator(const LogicalOperator &op,
     case LogicalOperatorType::LOGICAL_CTE_REF:
         return LowerCteOperator(op, out_desc);
     case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+    case LogicalOperatorType::LOGICAL_ASOF_JOIN:
     case LogicalOperatorType::LOGICAL_ANY_JOIN:
     case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
     case LogicalOperatorType::LOGICAL_POSITIONAL_JOIN:

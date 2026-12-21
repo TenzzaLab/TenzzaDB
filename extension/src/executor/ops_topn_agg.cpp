@@ -1041,6 +1041,9 @@ namespace ops_detail {
 // candidate window, verifies exact tie-boundary separation, and runs `SortV2` on the candidates.
 bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_node,
                                  DeviceTable &out_table) {
+    if (state.disable_specializations) {
+        return false;
+    }
     if (topn_node.kind != ExecNodeKind::TOP_N || !topn_node.has_limit ||
         topn_node.limit_val < 0LL || topn_node.orders.empty() || topn_node.children.size() != 1u ||
         !topn_node.children[0]) {

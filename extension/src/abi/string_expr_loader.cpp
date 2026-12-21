@@ -254,6 +254,12 @@ void LoadApiLocked(ApiLoaderState &state) {
         ResolveSym<TenzzaStringFusedChainFn>(loaded, "tenzza_string_fused_chain");
     state.string_eval_pred_bitmask =
         ResolveSym<TenzzaStringEvalPredBitmaskFn>(loaded, "tenzza_string_eval_pred_bitmask");
+    state.table.string_unicode_case_2pass = ResolveSym<TenzzaStringUnicodeCase2PassFn>(
+        loaded, "tenzza_string_unicode_case_2pass");
+    state.table.string_regex_nfa_validate = ResolveSym<TenzzaStringRegexNfaValidateFn>(
+        loaded, "tenzza_string_regex_nfa_validate");
+    state.table.string_regex_nfa_eval = ResolveSym<TenzzaStringRegexNfaEvalFn>(
+        loaded, "tenzza_string_regex_nfa_eval");
 
     if (state.table.string_abi_version_fn != nullptr) {
         state.table.string_abi_version = state.table.string_abi_version_fn();
@@ -339,6 +345,18 @@ void RegisterStringExprEngineVariants() {
                  "string_bloom_topk", KernelTierKind::FUSED_AOT, 89, false, true,
                  PredGpuOnlyVariant, CostStrS5BloomTopK,
                  "2-level L2 Blocked Bloom Top-K grouped string exact verification (S5)"));
+    RegisterIfMissing(
+        reg, MakeVariantDescriptor(
+                 "str.regex_nfa", LogicalOpClass::STRING_OP,
+                 "string_regex_nfa", KernelTierKind::NATIVE_PIPELINE, 72, false, false,
+                 PredGpuOnlyVariant, CostStrS2Flat,
+                 "Unified Tier-1 GPU Thompson/PikeVM NFA regex engine with captures (M4)"));
+    RegisterIfMissing(
+        reg, MakeVariantDescriptor(
+                 "str.unicode_case_2pass", LogicalOpClass::STRING_OP,
+                 "string_unicode_case", KernelTierKind::NATIVE_PIPELINE, 70, false, false,
+                 PredGpuOnlyVariant, CostStrS2Flat,
+                 "Tier-1 2-pass variable-length Unicode UPPER/LOWER string transform (M4)"));
 
     // All 4 Expr Engine variants (E1..E4) under LogicalOpClass::EXPR_EVAL
     RegisterIfMissing(
@@ -401,6 +419,18 @@ TenzzaStringEvalPredBitmaskFn GetStringEvalPredBitmaskFn() {
         LoadApiLocked(state);
     }
     return state.string_eval_pred_bitmask;
+}
+
+TenzzaStringUnicodeCase2PassAccessorFn GetStringUnicodeCase2PassFn() {
+    return GetStringExprEngineApi().string_unicode_case_2pass;
+}
+
+TenzzaStringRegexNfaValidateAccessorFn GetStringRegexNfaValidateFn() {
+    return GetStringExprEngineApi().string_regex_nfa_validate;
+}
+
+TenzzaStringRegexNfaEvalAccessorFn GetStringRegexNfaEvalFn() {
+    return GetStringExprEngineApi().string_regex_nfa_eval;
 }
 
 void ReloadStringExprEngineApiForTesting() {
