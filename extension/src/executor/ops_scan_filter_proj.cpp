@@ -562,7 +562,8 @@ DeviceTable ExecuteFilterNode(ExecRuntimeState &state, const ExecNode &node) {
     // F9: Fused QUALIFY ROW_NUMBER() / RANK() / DENSE_RANK() <= K Top-K directly over
     // the WINDOW child's input without materializing wide non-surviving rows.
     if (node.children.size() == 1u && node.children[0] &&
-        node.children[0]->kind == ExecNodeKind::WINDOW &&
+        (node.children[0]->kind == ExecNodeKind::WINDOW ||
+         node.children[0]->kind == ExecNodeKind::PROJECTION) &&
         !(state.dag_cte_cache != nullptr &&
           state.dag_cte_cache->FindBinding(*node.children[0]) != nullptr)) {
         DeviceTable qualify_out;

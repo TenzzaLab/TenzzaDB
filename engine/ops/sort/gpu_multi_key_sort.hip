@@ -306,7 +306,7 @@ struct GermanMultiKeyRowCompare {
     uint32_t num_keys;
     uint8_t stable_tiebreak;
 
-    __host__ __device__ __noinline__ int CompareKey(uint32_t k, uint32_t slot_a,
+    __host__ __device__ inline int CompareKey(uint32_t k, uint32_t slot_a,
                                                     uint32_t slot_b) const {
         const SortKeyColDev &col = keys[k];
         const auto *gview = (german_views != nullptr) ? german_views[k] : nullptr;
@@ -321,7 +321,9 @@ struct GermanMultiKeyRowCompare {
         return fb.CompareKeyValue(col, slot_a, slot_b, row_a, row_b);
     }
 
-    __host__ __device__ __noinline__ bool Less(uint32_t slot_a, uint32_t slot_b) const {
+    // Keep inline (never nested __noinline__ inside CUB DeviceMergeSortBlockSortKernel:
+    // CUDA 13.1 ptxas mis-converges BSSY/BAR.SYNC around 2-deep CALL.ABS.NOINC).
+    __host__ __device__ inline bool Less(uint32_t slot_a, uint32_t slot_b) const {
         for (uint32_t k = 0u; k < num_keys; ++k) {
             const SortKeyColDev &col = keys[k];
             const auto *gview = (german_views != nullptr) ? german_views[k] : nullptr;

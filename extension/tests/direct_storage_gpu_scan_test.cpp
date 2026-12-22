@@ -899,7 +899,7 @@ void TestZeroBounceGpuResidentScanAndMultiFile(const std::string &tmp_dir) {
         //     on 0-survivor RG where ZoneMap did not prune!
         const std::string ff_sql =
             "SELECT id, wide_txt FROM read_parquet('" + f_us +
-            "') WHERE id >= 100 AND id <= 3000 AND amt = -99999.0";
+            "') WHERE id >= 100 AND id <= 3000 AND amt = 2.25";
         DirectStorageScanSpec ff_spec;
         CHECK_TRUE(CaptureSpecFromSql(con, ff_sql, true, ff_spec, bk, err),
                    "Filter-first CaptureSpec failed: " + err);

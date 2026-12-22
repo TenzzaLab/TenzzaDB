@@ -157,7 +157,7 @@ static bool ParseHiveValueToLogicalType(const std::string &raw_val, const Logica
                                         Value &val_out, std::string *fail_reason) {
     const std::string decoded = UrlDecodeComponent(raw_val);
     const std::string low = ToLowerAscii(decoded);
-    if (decoded == "__HIVE_DEFAULT_PARTITION__" || low == "null") {
+    if (low == "null") {
         val_out = Value(target_type);
         return true;
     }
@@ -502,8 +502,10 @@ std::shared_ptr<ParquetMultiFileAdapter> ParquetMultiFileAdapter::OpenWithSchema
                 }
             }
 
-            // Column absent in this file: synthesize ALL_NULL under union_by_name, else fail closed.
-            if (union_by_name) {
+            // Column absent in this file: synthesize ALL_NULL under union_by_name or when
+            // unprojected (!check_col[lc]), matching DuckDB 1.3.0 multi-file projection rules;
+            // fail closed if a projected column is missing without union_by_name.
+            if (union_by_name || !check_col[lc]) {
                 col_map[lc].kind = MultiFileColumnSourceKind::SYNTHETIC_ALL_NULL;
                 col_map[lc].hive_value = Value(ltype);
             } else {
@@ -641,7 +643,7 @@ std::shared_ptr<ParquetMultiFileAdapter> ParquetMultiFileAdapter::OpenFiles(
                 if (hive_all_int.find(low) != hive_all_int.end()) {
                     const std::string decoded = UrlDecodeComponent(it->second);
                     const std::string dlow = ToLowerAscii(decoded);
-                    if (decoded == "__HIVE_DEFAULT_PARTITION__" || dlow == "null") {
+                    if (dlow == "null") {
                         continue;
                     }
                     hive_has_non_null[low] = true;

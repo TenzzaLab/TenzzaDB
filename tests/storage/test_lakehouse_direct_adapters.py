@@ -512,8 +512,9 @@ def test_local_hive_partitioning_parity_and_default_partition(con, cpu_con, tmp_
     base = tmp_path / "hive_ds"
     p_us_24 = base / "region=us" / "year=2024" / "data.parquet"
     p_eu_25 = base / "region=eu" / "year=2025" / "data.parquet"
-    p_null_25 = base / "region=__HIVE_DEFAULT_PARTITION__" / "year=2025" / "data.parquet"
-    for p in (p_us_24, p_eu_25, p_null_25):
+    p_def_25 = base / "region=__HIVE_DEFAULT_PARTITION__" / "year=2025" / "data.parquet"
+    p_null_25 = base / "region=null" / "year=2025" / "data.parquet"
+    for p in (p_us_24, p_eu_25, p_def_25, p_null_25):
         p.parent.mkdir(parents=True, exist_ok=True)
 
     cpu_con.execute(
@@ -526,6 +527,10 @@ def test_local_hive_partitioning_parity_and_default_partition(con, cpu_con, tmp_
     )
     cpu_con.execute(
         f"COPY (SELECT (700 + i)::BIGINT AS id, (i * 0.5)::DOUBLE AS amt FROM range(0, 100) t(i)) "
+        f"TO {_literal(p_def_25)} (FORMAT PARQUET, COMPRESSION UNCOMPRESSED)"
+    )
+    cpu_con.execute(
+        f"COPY (SELECT (800 + i)::BIGINT AS id, (i * 0.75)::DOUBLE AS amt FROM range(0, 50) t(i)) "
         f"TO {_literal(p_null_25)} (FORMAT PARQUET, COMPRESSION UNCOMPRESSED)"
     )
 
@@ -536,7 +541,8 @@ def test_local_hive_partitioning_parity_and_default_partition(con, cpu_con, tmp_
         f"GROUP BY region, year ORDER BY region NULLS LAST, year"
     )
     rows = _assert_parity(con, cpu_con, full_sql)
-    assert any(r[0] is None and r[1] == 2025 and r[2] == 100 for r in rows)
+    assert any(r[0] == "__HIVE_DEFAULT_PARTITION__" and r[1] == 2025 and r[2] == 100 for r in rows)
+    assert any(r[0] is None and r[1] == 2025 and r[2] == 50 for r in rows)
 
     filtered_sql = (
         f"SELECT COUNT(*), SUM(id) "

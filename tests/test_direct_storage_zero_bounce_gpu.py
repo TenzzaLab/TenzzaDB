@@ -328,6 +328,19 @@ def test_zero_bounce_parquet_all_codecs_and_v1_v2_nulls(
     con, cpu_con, tmp_path: Path, codec: str, pq_ver: str
 ):
     pq_path = tmp_path / f"zb_{codec}_{pq_ver}.parquet"
+    # DuckDB 1.3.0's own Parquet V2 writer has an upstream segfault on FLOAT/DOUBLE
+    # BYTE_STREAM_SPLIT (templated_column_writer.hpp:406); FLOAT/DOUBLE BSS is covered
+    # separately via the pure-Python Thrift writer test below.
+    f32_expr = (
+        "CASE WHEN i % 5 = 0 THEN NULL ELSE (i * 0.25)::FLOAT END AS f32_v"
+        if pq_ver == "V1"
+        else "CASE WHEN i % 5 = 0 THEN NULL ELSE CAST(i * 25 AS INTEGER) END AS f32_v"
+    )
+    f64_expr = (
+        "CASE WHEN i % 7 = 0 THEN NULL ELSE (i * 0.125 - 100.0)::DOUBLE END AS f64_v"
+        if pq_ver == "V1"
+        else "CASE WHEN i % 7 = 0 THEN NULL ELSE CAST(i * 125 - 100000 AS BIGINT) END AS f64_v"
+    )
     cpu_con.execute(
         f"""
         COPY (
@@ -335,8 +348,8 @@ def test_zero_bounce_parquet_all_codecs_and_v1_v2_nulls(
                 i::INTEGER AS id,
                 (i * 1000003)::BIGINT AS big_v,
                 (i % 2 = 0) AS flag_b,
-                CASE WHEN i % 5 = 0 THEN NULL ELSE (i * 0.25)::FLOAT END AS f32_v,
-                CASE WHEN i % 7 = 0 THEN NULL ELSE (i * 0.125 - 100.0)::DOUBLE END AS f64_v,
+                {f32_expr},
+                {f64_expr},
                 CASE WHEN i % 6 = 0 THEN NULL ELSE CAST(i - 2500 AS DECIMAL(18, 2)) END AS dec64_v,
                 CASE WHEN i % 9 = 0 THEN NULL ELSE CAST((i - 2500) * 1000 AS DECIMAL(24, 3)) END AS dec128_v,
                 DATE '2024-01-01' + CAST(i % 365 AS INTEGER) AS dt_v,

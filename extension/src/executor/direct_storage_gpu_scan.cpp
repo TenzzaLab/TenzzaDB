@@ -506,7 +506,8 @@ bool DecodeRleBitPackedStreamLocal(const uint8_t *src, size_t len, uint8_t bit_w
 }
 
 bool DecodeDeltaBinaryPackedLocal(const uint8_t *src, size_t len, uint32_t expected_values,
-                                  bool wrap_i32, std::vector<int64_t> &out, std::string *err) {
+                                  bool wrap_i32, std::vector<int64_t> &out, std::string *err,
+                                  size_t *bytes_consumed_out = nullptr) {
     out.clear();
     out.reserve(expected_values);
     if (expected_values == 0u) { return true; }
@@ -568,6 +569,7 @@ bool DecodeDeltaBinaryPackedLocal(const uint8_t *src, size_t len, uint32_t expec
             }
         }
     }
+    if (bytes_consumed_out) { *bytes_consumed_out = pos; }
     return true;
 }
 
@@ -951,6 +953,29 @@ bool DecodeParquetPagePayload(const StorageChunkView &chunk, const uint8_t *val_
         dense.count = non_null;
         dense.i64_vals.resize(non_null);
         for (uint32_t i = 0u; i < non_null; ++i) { dense.i64_vals[i] = (bvals[i] != 0u) ? 1 : 0; }
+        return AppendDenseToDecodedBlock(page_valid, dense, nullptr, dst, fail_reason);
+    }
+    if (chunk.encoding == StorageEncodingTag::PARQUET_DELTA_LEN_BA) {
+        std::vector<int64_t> lens;
+        size_t consumed = 0u;
+        std::string err;
+        if (!DecodeDeltaBinaryPackedLocal(val_ptr, val_len, non_null, true, lens, &err, &consumed)) {
+            return FailReason(fail_reason, err);
+        }
+        DecodedParquetDict dense;
+        dense.count = non_null;
+        dense.str_offsets.resize(static_cast<size_t>(non_null) + 1u, 0u);
+        uint64_t total_str_bytes = 0ULL;
+        for (uint32_t i = 0u; i < non_null; ++i) {
+            if (lens[i] < 0 || static_cast<uint64_t>(lens[i]) > val_len - consumed - total_str_bytes) {
+                return FailReason(fail_reason, "DELTA_LENGTH_BYTE_ARRAY string OOB");
+            }
+            total_str_bytes += static_cast<uint64_t>(lens[i]);
+            dense.str_offsets[static_cast<size_t>(i) + 1u] = static_cast<uint32_t>(total_str_bytes);
+        }
+        if (total_str_bytes > 0ULL) {
+            dense.str_bytes.assign(val_ptr + consumed, val_ptr + consumed + total_str_bytes);
+        }
         return AppendDenseToDecodedBlock(page_valid, dense, nullptr, dst, fail_reason);
     }
     return FailReason(fail_reason, "unsupported Parquet StorageEncodingTag");

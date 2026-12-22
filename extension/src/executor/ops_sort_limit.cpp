@@ -20,6 +20,7 @@
 #include "executor/ops_window_ext.hpp"
 #include "executor/ops_pruner_helpers.hpp"
 #include "executor/dag_cte_cache.hpp"
+#include "executor/dict_propagation.hpp"
 #include "planner/gpu_cost_model.hpp"
 #include "abi/primitives_loader.hpp"
 #include "storage/tzdb_cpu_plan.hpp"
@@ -1648,6 +1649,12 @@ DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &no
             }
 
             if (keys_ok) {
+                for (size_t c = 0u; c < key_table.columns.size(); ++c) {
+                    if (key_table.columns[c].IsTransientDict() &&
+                        !(key_table.columns[c].dict_is_canonical && key_table.columns[c].dict_is_sorted_lex)) {
+                        EnsureLexSortedTransientDictOnGpu(key_table.columns[c], state.device_id);
+                    }
+                }
                 std::vector<TenzzaColumnView> key_views;
                 const TenzzaTableDesc key_desc = BuildSortOrKeyTableDescFlexSafe(key_table, state.device_id, key_views);
 
@@ -1823,6 +1830,12 @@ DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &no
         }
     }
 
+    for (size_t c = 0u; c < key_table.columns.size(); ++c) {
+        if (key_table.columns[c].IsTransientDict() &&
+            !(key_table.columns[c].dict_is_canonical && key_table.columns[c].dict_is_sorted_lex)) {
+            EnsureLexSortedTransientDictOnGpu(key_table.columns[c], state.device_id);
+        }
+    }
     std::vector<TenzzaColumnView> key_views;
     const TenzzaTableDesc key_desc = BuildSortOrKeyTableDescFlexSafe(key_table, state.device_id, key_views);
 

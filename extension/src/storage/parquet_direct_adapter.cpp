@@ -550,7 +550,8 @@ static bool DecodeRleBitPackedStream(const uint8_t *src, size_t len, uint8_t bit
 }
 
 static bool DecodeDeltaBinaryPacked(const uint8_t *src, size_t len, uint32_t expected_values,
-                                    std::vector<int64_t> &out, std::string *error_out) {
+                                    std::vector<int64_t> &out, std::string *error_out,
+                                    size_t *bytes_consumed_out = nullptr) {
     out.clear();
     out.reserve(expected_values);
     if (expected_values == 0u) { return true; }
@@ -623,6 +624,7 @@ static bool DecodeDeltaBinaryPacked(const uint8_t *src, size_t len, uint32_t exp
             }
         }
     }
+    if (bytes_consumed_out) { *bytes_consumed_out = pos; }
     return true;
 }
 
@@ -881,6 +883,12 @@ static bool PopulateDataPageChunkView(const duckdb_parquet::PageHeader &page_hdr
         break;
     case duckdb_parquet::Encoding::DELTA_BINARY_PACKED:
         chunk.encoding = StorageEncodingTag::PARQUET_DELTA_BP;
+        break;
+    case duckdb_parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY:
+        if (!col.is_varchar) {
+            return Fail(fail_reason, "DELTA_LENGTH_BYTE_ARRAY only supported on BYTE_ARRAY");
+        }
+        chunk.encoding = StorageEncodingTag::PARQUET_DELTA_LEN_BA;
         break;
     case duckdb_parquet::Encoding::RLE:
         if (col.physical_type == ParquetPhysicalType::BOOLEAN) {
@@ -2154,6 +2162,27 @@ bool DecodeUncompressedParquetPageForTest(const StorageChunkView &chunk,
             return false;
         }
         ScatterValidValues(valid, dense, out_i64);
+        return true;
+    }
+    if (chunk.encoding == StorageEncodingTag::PARQUET_DELTA_LEN_BA) {
+        std::vector<int64_t> lens;
+        size_t consumed = 0u;
+        if (!DecodeDeltaBinaryPacked(chunk.data_ptr, static_cast<size_t>(chunk.data_bytes),
+                                     non_null, lens, error_out, &consumed)) {
+            return false;
+        }
+        std::vector<std::string> dense(non_null);
+        size_t pos = consumed;
+        const size_t total = static_cast<size_t>(chunk.data_bytes);
+        for (uint32_t d = 0u; d < non_null; ++d) {
+            if (lens[d] < 0 || static_cast<uint64_t>(lens[d]) > total - pos) {
+                return Fail(error_out, "DELTA_LENGTH_BYTE_ARRAY string length OOB");
+            }
+            const size_t sl = static_cast<size_t>(lens[d]);
+            dense[d].assign(reinterpret_cast<const char *>(chunk.data_ptr + pos), sl);
+            pos += sl;
+        }
+        ScatterValidValues(valid, dense, out_str);
         return true;
     }
     if (chunk.encoding == StorageEncodingTag::PARQUET_RLE_DICT) {

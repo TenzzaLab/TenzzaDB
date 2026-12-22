@@ -69,6 +69,7 @@ enum class StorageEncodingTag : uint8_t {
     PARQUET_RLE_DICT = 10,
     PARQUET_DELTA_BP = 11,
     PARQUET_BYTE_STREAM_SPLIT = 12,
+    PARQUET_DELTA_LEN_BA = 13,
     UNSUPPORTED_FAIL_CLOSED = 255,
 };
 
