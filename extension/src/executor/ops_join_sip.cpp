@@ -4,6 +4,7 @@
 // Strict -std=c++11.
 
 #include "executor/ops_join_sip.hpp"
+#include "executor/join_runtime_aqe.hpp"
 
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_pushdown.hpp"
@@ -1478,10 +1479,27 @@ bool TryExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node,
     build_key_desc.row_count = build_table.row_count;
     build_key_desc.cols = &build_key_views[0];
 
-    // Skip building Bloom on tiny J1 SMEM broadcast builds (brows <= 4096) when Core runs
-    // directly without separate probe compaction (J1 SMEM probes directly with zero Bloom cost).
+    const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state.device_id);
+    ColumnBinding live_sip_scan_bind;
+    bool can_push_live_sip = false;
+    if (can_prune_probe_rows && equi_cond_idxs.size() == 1u &&
+        bloom_keys[0].is_not_distinct_from == 0u &&
+        IsScalarFixedSipKeyDType(build_key_cols[0].dtype) &&
+        !state.disable_specializations && state.forced_variant.empty()) {
+        const ExecJoinCondSpec &scond = node.join_conditions[equi_cond_idxs[0]];
+        const Expression *spexpr = (probe_side == 0u) ? scond.left.get() : scond.right.get();
+        if (spexpr != nullptr &&
+            TraceScalarProbeKeyToScanBinding(node.children[probe_side].get(), *spexpr,
+                                             live_sip_scan_bind)) {
+            can_push_live_sip = true;
+        }
+    }
+
+    // Skip building Bloom on tiny J1 SMEM broadcast builds (brows <= 4096) unless live SIP scan
+    // pushdown or separate probe compaction can exploit it directly.
     const bool build_bloom_filter =
-        (build_table.row_count > 4096ULL) || (!base_direct_probe_mask && can_prune_probe_rows);
+        (build_table.row_count > 4096ULL) || (!base_direct_probe_mask && can_prune_probe_rows) ||
+        can_push_live_sip;
     ScopedSipBloomFilter bloom;
     if (build_bloom_filter) {
         const int32_t brc = api.join_bloom_build(
@@ -1545,8 +1563,20 @@ bool TryExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node,
         }
     }
 
+    bool live_sip_applied = false;
     if (!loaded_via_pruned_tzdb) {
+        ScopedActiveSipBloomGuard live_sip_guard;
+        if (can_push_live_sip && bloom_useful) {
+            ActiveSipBloomBinding sb;
+            sb.probe_binding_key = PackSipBindingKey(live_sip_scan_bind);
+            sb.bloom = &bloom.handle;
+            sb.key_dtype = build_key_cols[0].dtype;
+            sb.applied = false;
+            live_sip_guard.Push(state.active_sip_blooms, sb);
+        }
         probe_table = ExecuteExecNode(state, *node.children[probe_side]);
+        live_sip_applied = live_sip_guard.WasApplied();
+        live_sip_guard.Pop();
         EnsureHostTableUploadedToGpu(state, probe_table);
     }
 
@@ -1565,27 +1595,41 @@ bool TryExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node,
             break;
         }
     }
+    const uint64_t obs_build_rows = EffectiveObservedRows(build_table);
+    const uint64_t obs_probe_rows = EffectiveObservedRows(probe_table);
+    const bool build_is_breaker = IsPipelineBreakerJoinChild(node.children[build_side].get());
+    // Runtime breaker AQE: when an INNER join's build child is a pipeline breaker whose actual
+    // materialized row count exceeds observed probe rows, drop `pass_bloom` (never pinning
+    // `sip_bloom_on_lhs`) so ExecuteJoinOnTables dynamically swaps the smaller side onto build.
+    const bool drop_bloom_for_runtime_swap =
+        (node.join_type == JoinType::INNER) && build_is_breaker &&
+        (obs_build_rows > obs_probe_rows);
+    const bool runtime_bloom_worth =
+        ShouldEnableRuntimeSipBloom(hw, obs_build_rows, obs_probe_rows);
+
     // Compact sparse masked probe tables (< 25% surviving) or whenever J3 would run
-    // instead of probing/partitioning 100M mostly-dead rows.
+    // instead of probing/partitioning mostly-dead rows.
     const bool sparse_masked_probe =
         probe_table.has_filter_bitmask &&
         ((probe_table.has_filter_surviving_count &&
           probe_table.filter_surviving_count * 4ULL < probe_table.row_count) ||
-         build_table.row_count >= 2000000ULL);
-    const bool direct_probe_mask = base_direct_probe_mask && !sparse_masked_probe;
+         ExceedsHardwareL2JoinBuildThreshold(
+             hw, obs_build_rows, static_cast<uint32_t>(equi_cond_idxs.size())));
+    const bool direct_probe_mask =
+        base_direct_probe_mask && !sparse_masked_probe && !drop_bloom_for_runtime_swap;
     const TenzzaJoinBloomFilterHandle *pass_bloom =
-        (bloom_useful && bloom_keys_stable && build_table.row_count > 4096ULL) ? &bloom.handle
-                                                                               : nullptr;
+        (!live_sip_applied && !drop_bloom_for_runtime_swap && bloom_useful && bloom_keys_stable &&
+         obs_build_rows > 4096ULL && runtime_bloom_worth)
+            ? &bloom.handle
+            : nullptr;
 
     // For Core direct-bitmask joins (pure-equi INNER/SEMI/RIGHT_SEMI with direct key refs),
     // CoreProbeKernel & J3BlockHistKernel test Bloom inline in the EXACT same pass as hashing,
-    // avoiding a redundant 100M probe-key pass and avoiding probe compaction completely!
-    // Run separate ProbeBloomBitmask ONLY when probe will be compacted/routed to Spec or
-    // when key expressions aren't direct column refs.
+    // avoiding a redundant probe-key pass and avoiding probe compaction completely.
+    // Skip separate ProbeBloomBitmask when live Mode F0 scan pushdown already applied it.
     const bool run_separate_bloom_mask =
-        can_prune_probe_rows && bloom_useful && !direct_probe_mask &&
-        probe_table.row_count > 0ULL &&
-        (probe_table.row_count >= build_table.row_count || probe_table.has_filter_bitmask);
+        !live_sip_applied && !drop_bloom_for_runtime_swap && can_prune_probe_rows && bloom_useful &&
+        !direct_probe_mask && obs_probe_rows > 0ULL && runtime_bloom_worth;
 
     if (run_separate_bloom_mask) {
         std::vector<DeviceColumn> probe_key_cols;

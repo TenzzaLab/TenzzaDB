@@ -5,6 +5,7 @@
 
 #include "abi/column_bridge.hpp"
 #include "abi/nested_column_bridge.hpp"
+#include "executor/dict_propagation.hpp"
 
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/scalar_value.hpp"
@@ -1724,6 +1725,15 @@ DeviceColumn GatherColumn(const DeviceColumn &src, const int32_t *d_row_ids,
     const PrimitivesApiTable &api = RequirePrimitivesApi();
 
     if (src.IsGpuColumnStoreRef() && src.dtype == TENZZA_DTYPE_VARCHAR) {
+        if (src.storage_kind == TENZZA_STORAGE_VARCHAR_DICT_REF && d_row_ids != nullptr &&
+            src.device_id == device_id) {
+            DeviceColumn dict_out;
+            if (TryGatherVarcharDictRefToTransientDictOnGpu(src, d_row_ids, out_rows,
+                                                            allow_null_sentinel, device_id,
+                                                            dict_out)) {
+                return dict_out;
+            }
+        }
         if (d_row_ids != nullptr && src.device_id == device_id &&
             api.compose_row_ids != nullptr) {
             DeviceColumn out;

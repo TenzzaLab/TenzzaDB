@@ -3,6 +3,7 @@
 // Strict -std=c++11.
 
 #include "executor/ops_internal.hpp"
+#include "executor/join_runtime_aqe.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "planner/column_type.hpp"
 #include "planner/expr_cast_policy.hpp"
@@ -459,7 +460,53 @@ bool TryEvalStoreScanFiltersToSelection(
                                              filter_slot_used)) {
         return false;
     }
+    auto try_live_sip_mode_f0 = [&](const DeviceTable &ftbl,
+                                    const DeviceBuffer *in_bits) -> bool {
+        if (state.active_sip_blooms.empty() || state.disable_specializations ||
+            !state.forced_variant.empty() || src.total_rows < 32768ULL ||
+            (bitmask_out_or_null == nullptr && pred_out_or_null != nullptr)) {
+            return false;
+        }
+        for (size_t bi = state.active_sip_blooms.size(); bi > 0u; --bi) {
+            ActiveSipBloomBinding &entry = state.active_sip_blooms[bi - 1u];
+            if (entry.applied || !entry.bloom || entry.bloom->device_id != state.device_id) continue;
+            for (size_t s = 0u; s < scan_node.output_bindings.size() && s < scan_out_specs.size(); ++s) {
+                if (PackBindingKey(scan_node.output_bindings[s]) != entry.probe_binding_key ||
+                    scan_out_specs[s].is_varchar || scan_out_specs[s].is_row_id ||
+                    scan_out_specs[s].dtype != entry.key_dtype) continue;
+                std::vector<StoreColSpec> one_spec(1u, scan_out_specs[s]);
+                if (!EnsureStoreBaseColumnRefs(state, src, one_spec, resident_refs)) break;
+                std::unordered_map<uint32_t, DeviceColumn>::const_iterator rit =
+                    resident_refs.find(scan_out_specs[s].cidx);
+                if (rit == resident_refs.end()) break;
+                DeviceBuffer direct_bits;
+                uint64_t popcnt_surv = 0ULL;
+                bool ok = false;
+                try {
+                    ok = TryEvalBitmaskWithLiveSipOnGpu(
+                        state, ftbl, all_preds, rit->second, entry, ExprLoweringSite::WHERE_FILTER,
+                        in_bits, direct_bits, popcnt_surv);
+                } catch (const OutOfRangeException &) {
+                    ok = false;
+                } catch (const ConversionException &) {
+                    ok = false;
+                }
+                if (!ok) break;
+                FinalizeLiveSipBitmaskSelection(
+                    state, src.total_rows, std::move(direct_bits), popcnt_surv, skip_select_nonzero,
+                    allow_varchar_lazy_mask, defer_select_nonzero_for_lazy_mask,
+                    kLazyVarcharBitmaskMinRows, has_selection_out, d_surv_ids_out, surviving_out,
+                    pred_out_or_null, bitmask_out_or_null);
+                return true;
+            }
+        }
+        return false;
+    };
+
     if (all_preds.empty()) {
+        if (try_live_sip_mode_f0(DeviceTable(), nullptr)) {
+            return true;
+        }
         has_selection_out = false;
         surviving_out = src.total_rows;
         d_surv_ids_out.Reset();
@@ -923,6 +970,10 @@ bool TryEvalStoreScanFiltersToSelection(
         }
         return true;
     };
+
+    if (!has_zm_ids && try_live_sip_mode_f0(filter_table, has_zm_bits ? &d_zm_bitmask : nullptr)) {
+        return true;
+    }
 
     // Encoding-aware 6-tier GPU hardware cost-ordered staged conjunction evaluation across fixed,
     // VARCHAR, and mixed predicates with SQL error-safety, exact bitmask popcount, and selective

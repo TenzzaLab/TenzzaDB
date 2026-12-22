@@ -836,8 +836,7 @@ void RunGroupedAggWithRetry(ExecRuntimeState &state, const DeviceTable &work_tab
             eff_cols[c] = &mat_holders[c];
             work_views.push_back(mat_holders[c].MakeView());
         } else if (col.IsTransientDict()) {
-            if (state.disable_specializations || fused_expr_or_null != nullptr ||
-                nonkey_col[c] != 0u) {
+            if (state.disable_specializations || nonkey_col[c] != 0u) {
                 mat_holders[c] = MaterializeTransientDictToFlatOnGpu(col, state.device_id);
                 eff_cols[c] = &mat_holders[c];
                 work_views.push_back(mat_holders[c].MakeView());
@@ -1985,6 +1984,12 @@ bool TryRunL2RadixBitmaskAggWithRetry(ExecRuntimeState &state, const DeviceTable
         return false;
     }
 
+    std::vector<uint8_t> nonkey_col(work_table.columns.size(), 0u);
+    for (size_t a = 0u; a < agg_specs.size(); ++a) {
+        if (agg_specs[a].value_col_idx < nonkey_col.size()) {
+            nonkey_col[agg_specs[a].value_col_idx] = 1u;
+        }
+    }
     std::vector<DeviceColumn> mat_holders(work_table.columns.size());
     std::vector<const DeviceColumn *> eff_cols(work_table.columns.size(), nullptr);
     std::vector<TenzzaColumnView> work_views;
@@ -1995,9 +2000,18 @@ bool TryRunL2RadixBitmaskAggWithRetry(ExecRuntimeState &state, const DeviceTable
             return false;
         }
         if (col.IsTransientDict()) {
-            mat_holders[c] = MaterializeTransientDictToFlatOnGpu(col, state.device_id);
-            eff_cols[c] = &mat_holders[c];
-            work_views.push_back(mat_holders[c].MakeView());
+            if (nonkey_col[c] != 0u) {
+                mat_holders[c] = MaterializeTransientDictToFlatOnGpu(col, state.device_id);
+                eff_cols[c] = &mat_holders[c];
+                work_views.push_back(mat_holders[c].MakeView());
+            } else if (!col.dict_is_canonical) {
+                mat_holders[c] = CanonicalizeTransientDictOnGpu(col, state.device_id);
+                eff_cols[c] = &mat_holders[c];
+                work_views.push_back(mat_holders[c].MakeViewAllowIndexed());
+            } else {
+                eff_cols[c] = &col;
+                work_views.push_back(col.MakeViewAllowIndexed());
+            }
         } else if (col.IsIndexedStoreRef() && !col.CanUseIndexedFlexStr()) {
             mat_holders[c] = MaterializeStoreRefToFlatOnGpu(col, state.device_id);
             eff_cols[c] = &mat_holders[c];

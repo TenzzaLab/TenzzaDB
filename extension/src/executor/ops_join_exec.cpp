@@ -12,6 +12,8 @@
 #include "executor/ops_agg_ext.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
+#include "executor/dict_propagation.hpp"
+#include "executor/join_runtime_aqe.hpp"
 #include "executor/ops_join_sip.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "executor/ops_window_ext.hpp"
@@ -481,15 +483,20 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
     int32_t forced_join_hint = TENZZA_JOIN_VARIANT_AUTO;
     const bool has_forced_join = TryParseForcedJoinVariant(state.forced_variant, forced_join_hint);
 
-    // For INNER joins, put the smaller unmasked side on the build side (enables J1 SMEM
-    // broadcast whenever either side has <= 4096 rows), NEVER moving a masked table onto build
+    // Hardware-grounded runtime AQE build/probe side swap for INNER and CROSS joins using
+    // actual observed surviving rows & row widths, never placing a masked table onto build
     // and honoring any caller-supplied SIP Bloom's exact build side.
+    const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state.device_id);
     bool inner_swapped = false;
     if (join_kind == TENZZA_JOIN_INNER && !flipped_sides && !lhs_table.has_filter_bitmask) {
-        const bool rhs_masked = rhs_table.has_filter_bitmask;
-        const bool lhs_smaller = lhs_table.row_count < rhs_table.row_count;
-        const bool prefer_lhs_build =
-            rhs_masked || (sip_bloom != nullptr ? sip_bloom_on_lhs : lhs_smaller);
+        RuntimeJoinSideForce forced_side = RuntimeJoinSideForce::AUTO;
+        if (sip_bloom != nullptr) {
+            forced_side = sip_bloom_on_lhs ? RuntimeJoinSideForce::FORCE_LHS_BUILD
+                                           : RuntimeJoinSideForce::FORCE_RHS_BUILD;
+        }
+        const bool prefer_lhs_build = ShouldSwapInnerSidesAtRuntime(
+            hw, lhs_table, rhs_table, node.join_type, forced_side,
+            static_cast<uint32_t>(node.join_conditions.size()));
         if (prefer_lhs_build && (!has_forced_join || IsCoreJoinVariant(forced_join_hint))) {
             inner_swapped = true;
         }
@@ -638,6 +645,15 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
     // Route pure-equi SEMI / ANTI and ordinary-equality no-residual MARK into Core
     // (getting J1 SMEM broadcast, build dedup, L2-batched J3, direct probe_fmask,
     // and 12.5 MB 1-bit/row bitmask output without duplicate Bloom builds).
+    const uint64_t obs_build_rows = EffectiveObservedRows(build_src);
+    const uint64_t obs_probe_rows = EffectiveObservedRows(probe_src);
+    const uint32_t obs_build_bytes = EstimateObservedRowBytes(build_src);
+    const uint32_t obs_probe_bytes = EstimateObservedRowBytes(probe_src);
+    const bool has_breaker_child =
+        (node.children.size() >= 2u) &&
+        (IsPipelineBreakerJoinChild(node.children[0].get()) ||
+         IsPipelineBreakerJoinChild(node.children[1].get()));
+
     bool use_spec = false;
     int32_t variant_hint = TENZZA_JOIN_VARIANT_AUTO;
     if (has_forced_join) {
@@ -658,13 +674,33 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
                                   mark_needs_spec);
         if (state.disable_specializations) {
             if (!use_spec) {
-                variant_hint = (build_src.row_count >= 2000000ULL)
+                const uint64_t min_j3_probe =
+                    std::max<uint64_t>(obs_build_rows / 4ULL, 65536ULL);
+                variant_hint = (ExceedsHardwareL2JoinBuildThreshold(hw, obs_build_rows, num_equi) &&
+                                obs_probe_rows >= min_j3_probe)
                                    ? TENZZA_JOIN_VARIANT_J3_RADIX_PARTITIONED
                                    : TENZZA_JOIN_VARIANT_J2_CHAINED_PROBE;
             } else {
                 variant_hint = (num_equi == 0u) ? TENZZA_JOIN_VARIANT_J5_RANGE_NLJ
                                                 : TENZZA_JOIN_VARIANT_J6_SKEW_COOP;
             }
+        } else if (!use_spec && num_equi > 0u && !wide_keys) {
+            variant_hint = SelectJoinVariantAtRuntimeBreaker(
+                hw, obs_build_rows, obs_build_bytes, obs_probe_rows, obs_probe_bytes, num_equi,
+                has_breaker_child, join_kind);
+        }
+    }
+
+    // Lower shared-dictionary VARCHAR equi-join keys directly to exact-NULL U32 integer joins.
+    bool lowered_shared_dict_u32 = false;
+    for (size_t k = 0; k < extra_probe_keys.size() && k < extra_build_keys.size(); ++k) {
+        DeviceColumn u32_b;
+        DeviceColumn u32_p;
+        if (TryBindSharedDictJoinKeyAsU32(state, extra_build_keys[k], extra_probe_keys[k],
+                                          key_specs[k].cmp_op, u32_b, u32_p)) {
+            extra_build_keys[k] = std::move(u32_b);
+            extra_probe_keys[k] = std::move(u32_p);
+            lowered_shared_dict_u32 = true;
         }
     }
 
@@ -728,7 +764,8 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
     probe_desc.cols = probe_views.empty() ? nullptr : probe_views.data();
 
     // Reuse caller-provided L2-bounded SIP Bloom on Core & Spec without rebuilding!
-    if (state.disable_specializations) {
+    // Drop a VARCHAR-hashed SIP Bloom when a key was lowered to shared-dict U32 codes.
+    if (state.disable_specializations || lowered_shared_dict_u32) {
         sip_bloom = nullptr;
     }
     if (sip_bloom &&
@@ -750,10 +787,10 @@ DeviceTable ExecuteJoinOnTables(ExecRuntimeState &state, const ExecNode &node,
           (join_kind == TENZZA_JOIN_SEMI || join_kind == TENZZA_JOIN_ANTI ||
            join_kind == TENZZA_JOIN_MARK)));
     const bool want_opt_sip_bloom =
-        !state.disable_specializations && node.opt_prefer_sip_pushdown && num_equi > 0u &&
-        !wide_keys &&
-        variant_hint == TENZZA_JOIN_VARIANT_AUTO && api.join_bloom_build != nullptr &&
-        build_src.row_count > 4096ULL && probe_src.row_count >= build_src.row_count * 4ULL &&
+        !state.disable_specializations && !has_forced_join && num_equi > 0u && !wide_keys &&
+        variant_hint != TENZZA_JOIN_VARIANT_J1_SMEM_BROADCAST && obs_build_rows > 4096ULL &&
+        api.join_bloom_build != nullptr &&
+        ShouldEnableRuntimeSipBloom(hw, obs_build_rows, obs_probe_rows) &&
         (join_kind == TENZZA_JOIN_INNER || join_kind == TENZZA_JOIN_SEMI ||
          join_kind == TENZZA_JOIN_ANTI || join_kind == TENZZA_JOIN_LEFT);
     if ((want_spec_bloom || want_opt_sip_bloom) && !sip_bloom) {

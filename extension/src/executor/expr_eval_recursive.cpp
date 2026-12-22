@@ -2,6 +2,7 @@
 // Recursive DuckDB bound expression & scalar function GPU evaluator.
 // Strict -std=c++11.
 
+#include "executor/dict_propagation.hpp"
 #include "executor/expr_eval_internal.hpp"
 #include "executor/ops_m6_longtail.hpp"
 #include "executor/expr_eval.hpp"
@@ -358,6 +359,12 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
             if (lname == "~~" || lname == "!~~" || lname == "~~*" || lname == "!~~*") {
                 const bool is_neg = (lname == "!~~" || lname == "!~~*");
                 const bool is_ci = (lname == "~~*" || lname == "!~~*");
+                if (is_ci && PatternHasNonAsciiBytes(pat)) {
+                    DeviceColumn unicode_res;
+                    if (TryEvalNonAsciiIlikeOnGpu(state, hay, pat, is_neg, unicode_res)) {
+                        return unicode_res;
+                    }
+                }
                 int32_t pfail = 0;
                 std::string perr;
                 if (ExprProgramLowerer::ParseLikePattern(pat, is_neg, false, sop, pfail, perr,
@@ -399,6 +406,12 @@ DeviceColumn EvaluateFunctionRecursiveOnGpu(ExecRuntimeState &state,
                 DeviceColumn hay = EvaluateExprOnGpu(state, input, *fn.children[0], site);
                 const bool is_neg = (lname == "not_like_escape" || lname == "not_ilike_escape");
                 const bool is_ci = (lname == "ilike_escape" || lname == "not_ilike_escape");
+                if (is_ci && PatternHasNonAsciiBytes(pat)) {
+                    DeviceColumn unicode_res;
+                    if (TryEvalNonAsciiIlikeOnGpu(state, hay, pat, is_neg, unicode_res)) {
+                        return unicode_res;
+                    }
+                }
                 LoweredStringOp sop;
                 int32_t pfail = 0;
                 std::string perr;
@@ -1298,6 +1311,53 @@ DeviceColumn EvaluateExprRecursiveOnGpu(ExecRuntimeState &state, const DeviceTab
     }
     case ExpressionClass::BOUND_COMPARISON: {
         const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
+        const ExpressionType cmp_et = cmp.GetExpressionType();
+        if (!state.disable_specializations && cmp.left && cmp.right &&
+            cmp.left->return_type.id() == LogicalTypeId::VARCHAR &&
+            cmp.right->return_type.id() == LogicalTypeId::VARCHAR &&
+            (cmp_et == ExpressionType::COMPARE_EQUAL ||
+             cmp_et == ExpressionType::COMPARE_NOTEQUAL ||
+             cmp_et == ExpressionType::COMPARE_LESSTHAN ||
+             cmp_et == ExpressionType::COMPARE_LESSTHANOREQUALTO ||
+             cmp_et == ExpressionType::COMPARE_GREATERTHAN ||
+             cmp_et == ExpressionType::COMPARE_GREATERTHANOREQUALTO)) {
+            TenzzaExprOp str_cmp_op = TENZZA_EOP_EQUAL;
+            if (cmp_et == ExpressionType::COMPARE_NOTEQUAL) str_cmp_op = TENZZA_EOP_NOT_EQUAL;
+            else if (cmp_et == ExpressionType::COMPARE_LESSTHAN) str_cmp_op = TENZZA_EOP_LESS_THAN;
+            else if (cmp_et == ExpressionType::COMPARE_LESSTHANOREQUALTO) str_cmp_op = TENZZA_EOP_LESS_THAN_OR_EQUAL;
+            else if (cmp_et == ExpressionType::COMPARE_GREATERTHAN) str_cmp_op = TENZZA_EOP_GREATER_THAN;
+            else if (cmp_et == ExpressionType::COMPARE_GREATERTHANOREQUALTO) str_cmp_op = TENZZA_EOP_GREATER_THAN_OR_EQUAL;
+            bool c_null = false;
+            std::string c_str;
+            if (TryExtractConstString(*cmp.right, c_null, c_str) &&
+                !ExprContainsColumnOrBoundRef(*cmp.right)) {
+                DeviceColumn lhs_c = EvaluateExprOnGpu(state, input, *cmp.left, site);
+                DeviceColumn dict_res;
+                const Value c_val = c_null ? Value(LogicalType::VARCHAR) : Value(c_str);
+                if (TryEvalStringCmpConstOnTransientDict(state, lhs_c, str_cmp_op, c_val, true,
+                                                         dict_res)) {
+                    return dict_res;
+                }
+                DeviceColumn rhs_c = MakeConstantColumnOnGpu(
+                    c_val, cmp.right->return_type, input.row_count, state.device_id);
+                return EvalBinaryVmOp(state, str_cmp_op, lhs_c, rhs_c, LogicalType::BOOLEAN,
+                                      TENZZA_DTYPE_BOOL);
+            }
+            if (TryExtractConstString(*cmp.left, c_null, c_str) &&
+                !ExprContainsColumnOrBoundRef(*cmp.left)) {
+                DeviceColumn rhs_c = EvaluateExprOnGpu(state, input, *cmp.right, site);
+                DeviceColumn dict_res;
+                const Value c_val = c_null ? Value(LogicalType::VARCHAR) : Value(c_str);
+                if (TryEvalStringCmpConstOnTransientDict(state, rhs_c, str_cmp_op, c_val, false,
+                                                         dict_res)) {
+                    return dict_res;
+                }
+                DeviceColumn lhs_c = MakeConstantColumnOnGpu(
+                    c_val, cmp.left->return_type, input.row_count, state.device_id);
+                return EvalBinaryVmOp(state, str_cmp_op, lhs_c, rhs_c, LogicalType::BOOLEAN,
+                                      TENZZA_DTYPE_BOOL);
+            }
+        }
         DeviceColumn l = EvaluateExprOnGpu(state, input, *cmp.left, site);
         DeviceColumn r = EvaluateExprOnGpu(state, input, *cmp.right, site);
         if (l.logical_type.id() == LogicalTypeId::SQLNULL ||
