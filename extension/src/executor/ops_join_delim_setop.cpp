@@ -12,6 +12,7 @@
 #include "executor/ops_agg_ext.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/fragment_executor.hpp"
+#include "executor/join_runtime_aqe.hpp"
 #include "executor/ops_join_sip.hpp"
 #include "executor/ops_window_ext.hpp"
 #include "abi/primitives_loader.hpp"
@@ -646,27 +647,28 @@ DeviceTable ExecuteJoinNode(ExecRuntimeState &state, const ExecNode &node) {
         EnsureHostTableUploadedToGpu(state, rhs);
     }
 
-    // Determine which side is logical probe vs build to avoid eager compaction on wide tables.
+    // Determine which side is logical probe vs build via observed surviving rows & GPU cost.
+    const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state.device_id);
     size_t probe_side = 0u;
     if (node.join_type == JoinType::RIGHT_SEMI || node.join_type == JoinType::RIGHT_ANTI) {
         probe_side = 1u;
     } else if (node.join_type == JoinType::INNER) {
-        if (!lhs.has_filter_bitmask && rhs.has_filter_bitmask) {
-            probe_side = 1u;
-        } else if (lhs.has_filter_bitmask && !rhs.has_filter_bitmask) {
-            probe_side = 0u;
-        } else if (lhs.row_count < rhs.row_count) {
+        if (ShouldSwapInnerSidesAtRuntime(hw, lhs, rhs, node.join_type,
+                                          RuntimeJoinSideForce::AUTO,
+                                          static_cast<uint32_t>(node.join_conditions.size()))) {
             probe_side = 1u;
         }
     }
     const size_t build_side = 1u - probe_side;
     const DeviceTable &probe_cand = (probe_side == 0u) ? lhs : rhs;
     const DeviceTable &build_cand = (build_side == 0u) ? lhs : rhs;
+    const uint64_t obs_build_rows = EffectiveObservedRows(build_cand);
     const bool sparse_masked_probe =
         probe_cand.has_filter_bitmask &&
         ((probe_cand.has_filter_surviving_count &&
           probe_cand.filter_surviving_count * 4ULL < probe_cand.row_count) ||
-         build_cand.row_count >= 2000000ULL);
+         ExceedsHardwareL2JoinBuildThreshold(
+             hw, obs_build_rows, static_cast<uint32_t>(node.join_conditions.size())));
     const bool direct_probe_mask =
         CanDirectCoreProbeFilterMask(node, probe_side, state.forced_variant) &&
         !sparse_masked_probe;

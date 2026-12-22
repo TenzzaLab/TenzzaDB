@@ -2,6 +2,7 @@
 // Native GPU expression VM, string op runners, runtime state helpers,
 // cast/decimal scaling, and join residual lowering. Strict -std=c++11.
 
+#include "executor/dict_propagation.hpp"
 #include "executor/expr_eval_internal.hpp"
 #include "executor/expr_eval.hpp"
 #include "executor/expr_eval_ext.hpp"
@@ -272,6 +273,16 @@ bool RequiresRecursiveGpuEval(const Expression &expr) {
             }
             if (!is_direct_capture) return true;
         }
+        if ((lname == "~~*" || lname == "!~~*" ||
+             lname == "ilike_escape" || lname == "not_ilike_escape") &&
+            fn.children.size() >= 2u && fn.children[1]) {
+            bool pat_null = false;
+            std::string pat;
+            if (TryExtractConstString(*fn.children[1], pat_null, pat) && !pat_null &&
+                PatternHasNonAsciiBytes(pat)) {
+                return true;
+            }
+        }
         if ((lname == "~~" || lname == "!~~" || lname == "~~*" || lname == "!~~*" ||
              lname == "like_escape" || lname == "not_like_escape" ||
              lname == "ilike_escape" || lname == "not_ilike_escape" ||
@@ -491,12 +502,28 @@ DeviceColumn EvaluateStringOpOnGpu(ExecRuntimeState &state, const LoweredStringO
     const TenzzaLikePatternDesc *pat_ptr = op.has_like_desc ? &like_desc : nullptr;
     const TenzzaStringSliceDesc *slice_ptr = op.has_slice_desc ? &op.slice_desc : nullptr;
 
+    if (op.has_like_desc && op.like_desc.case_insensitive != 0u &&
+        PatternHasNonAsciiBytes(op.pattern_storage)) {
+        DeviceColumn unicode_res;
+        if (TryEvalNonAsciiIlikeLoweredOpOnGpu(state, src_col, op, unicode_res)) {
+            return unicode_res;
+        }
+    }
+
     // S1 compressed string engine operates natively on both VARCHAR_NATIVE_REF and
     // VARCHAR_DICT_REF; materialize only when str.s2_flat is explicitly forced.
     const DeviceColumn *eff_src = &src_col;
     DeviceColumn flat_holder;
     const bool force_flat_str = (state.forced_variant == "str.s2_flat") ||
                                 state.disable_specializations;
+    if (!force_flat_str && src_col.IsTransientDict() &&
+        (out_dtype == TENZZA_DTYPE_BOOL || out_dtype == TENZZA_DTYPE_I64)) {
+        DeviceColumn dict_res;
+        if (TryEvalUnaryStringOpOnTransientDict(state, src_col, op, out_ltype, out_dtype,
+                                                dict_res)) {
+            return dict_res;
+        }
+    }
     if ((force_flat_str && src_col.IsStoreRef()) || src_col.IsIndexedStoreRef() ||
         src_col.IsTransientDict()) {
         flat_holder = MaterializeStoreRefToFlatOnGpu(src_col, state.device_id);
@@ -1498,13 +1525,17 @@ DeviceColumn RunCompiledProgramOnGpu(ExecRuntimeState &state,
     const bool jit_scalar_output =
         (out_dtype != TENZZA_DTYPE_VARCHAR) &&
         ((eff_prog.flags & TENZZA_EXPR_PROG_FLAG_PRODUCES_VARCHAR) == 0u);
+    const bool boundary_prefer_e5_jit =
+        (state.active_fusion_boundary == GpuFusionBoundaryKind::FUSION_WHOLE_STAGE_E5_JIT);
+    const bool boundary_suppress_e5_jit =
+        (state.active_fusion_boundary == GpuFusionBoundaryKind::FUSION_LEAN_AOT);
     const bool try_e5_jit =
         !state.disable_specializations && (jit_fn != nullptr) &&
         eff_prog.num_instructions > 0u && jit_scalar_output &&
         (forced_e5_jit ||
-         (state.forced_variant.empty() &&
-          !any_fixed_store_ref &&
-          (!try_tiny_alu || (n >= 4096ULL && eff_prog.num_instructions >= 6u))));
+         (state.forced_variant.empty() && !boundary_suppress_e5_jit && !any_fixed_store_ref &&
+          (boundary_prefer_e5_jit || !try_tiny_alu ||
+           (n >= 4096ULL && eff_prog.num_instructions >= 6u))));
 
     bool used_e5_jit = false;
     bool used_tiny_alu = false;

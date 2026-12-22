@@ -10,6 +10,7 @@
 #include "abi/string_expr_loader.hpp"
 #include "abi/nested_column_bridge.hpp"
 #include "executor/chunked_varchar_ops.hpp"
+#include "executor/dict_propagation.hpp"
 #include "executor/expr_eval_fused_chain.hpp"
 #include "executor/ops_m4_general.hpp"
 #include "abi/primitives_loader.hpp"
@@ -943,7 +944,13 @@ bool TryEvalInListOnGpu(ExecRuntimeState &state, const DeviceTable &input,
 
     if (lhs.IsNativeNested()) {
         lhs = EncodeNativeNestedSortKeyOnGpu(lhs, state.device_id);
-    } else if (lhs.IsIndexedStoreRef() || lhs.IsTransientDict()) {
+    } else if (lhs.IsTransientDict()) {
+        if (TryEvalInListOnTransientDict(state, lhs, list_view_ptr, list_has_null, is_not_in,
+                                         out_col)) {
+            return true;
+        }
+        EnsureFlatOnGpu(lhs, state.device_id);
+    } else if (lhs.IsIndexedStoreRef()) {
         EnsureFlatOnGpu(lhs, state.device_id);
     }
     DeviceColumn dst = AllocateDeviceColumn(LogicalType::BOOLEAN, TENZZA_DTYPE_BOOL, lhs.row_count,
