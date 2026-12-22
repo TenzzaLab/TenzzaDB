@@ -591,7 +591,7 @@ void RunExtendedAggBatchWithRetry(
     // one output tile so a small underestimate need not repeat a full scan.
     const uint64_t initial_floor = batch_has_ext && plan.num_keys > 1u ? 256ULL : 64ULL;
 
-    bool need_rep_ids = false, all_fixed_out = true;
+    bool need_rep_ids = (representatives_out != nullptr), all_fixed_out = true;
     uint64_t out_bpg = 0ULL;
     for (uint32_t k = 0u; k < plan.num_keys; ++k) {
         if (key_specs[k].col_idx < encoded_nested_col.size() && encoded_nested_col[key_specs[k].col_idx] != 0u) need_rep_ids = true;

@@ -10,7 +10,9 @@ CC ?= cc
 CUDA_HOME ?= $(if $(wildcard /usr/local/cuda/bin/nvcc),/usr/local/cuda,)
 ROCM_PATH ?= $(if $(wildcard /opt/rocm/bin/hipconfig),/opt/rocm,)
 ifeq ($(origin GPU_BACKEND),undefined)
-ifneq ($(strip $(CUDA_HOME)),)
+ifeq ($(shell uname -s),Darwin)
+GPU_BACKEND := METAL
+else ifneq ($(strip $(CUDA_HOME)),)
 GPU_BACKEND := CUDA
 else ifneq ($(strip $(shell command -v nvcc 2>/dev/null)),)
 GPU_BACKEND := CUDA
@@ -39,6 +41,8 @@ ifneq ($(strip $(CUDA_ARCH_NORMALIZED)),)
 CUDA_ARCH_CMAKE_OPTION := -DCMAKE_CUDA_ARCHITECTURES="$(CUDA_ARCH_NORMALIZED)"
 endif
 GPU_BACKEND_CMAKE_OPTION := -DTENZZA_GPU_BACKEND=CUDA
+else ifeq ($(GPU_BACKEND),METAL)
+GPU_BACKEND_CMAKE_OPTION := -DTENZZA_GPU_BACKEND=METAL
 else
 GPU_BACKEND_CMAKE_OPTION := -DTENZZA_GPU_BACKEND=ROCM
 endif
@@ -72,6 +76,9 @@ $(BUILD_NINJA): CMakeLists.txt cmake/gpu_sources.cmake $(MOD_CMAKES)
 
 build: configure
 	$(CMAKE) --build $(CURDIR)/build --target tenzza_engine --config Release --parallel $(BUILD_JOBS)
+ifeq ($(GPU_BACKEND),METAL)
+	test -f $(CURDIR)/build/libtenzza_engine.dylib
+endif
 
 build-release-fatbin:
 	$(CUDA_ENV) $(CMAKE) -S $(CURDIR) -B $(FATBIN_BUILD_DIR) -G Ninja \

@@ -29,6 +29,9 @@
 #include "tenzza_types.h"
 
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/table/scan_state.hpp"
+#include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/function/table/table_scan.hpp"
 
 #include "duckdb/common/allocator.hpp"
@@ -689,6 +692,52 @@ bool MaterializeSelectedStoreColsOnGpu(
                                        d_row_ids_or_null, out_rows)) return false;
             gathered_by_cidx.emplace(it->cidx, std::move(selected));
             it = cold_specs.erase(it);
+        }
+    }
+
+    // Selective point-fetch for cold DuckDB columns (parity with `.tzdb` FetchRowsByIds):
+    // avoids uploading full multi-million-row columns (e.g. `SELECT * ... LIMIT K`) into VRAM
+    // when only a small set of winning row IDs needs materialization.
+    if (src.dt && !cold_specs.empty() && src.total_rows > STANDARD_VECTOR_SIZE &&
+        (out_rows <= 64ULL || (out_rows <= STANDARD_VECTOR_SIZE && cold_specs.size() >= 8u))) {
+        const PrimitivesApiTable &papi = GetPrimitivesApi();
+        std::vector<int32_t> h_row_ids(static_cast<size_t>(out_rows), 0);
+        CheckPrimStatus(papi.memcpy_d2h(&h_row_ids[0], d_row_ids_or_null,
+                                       out_rows * sizeof(int32_t), state.device_id),
+                       "MaterializeSelectedStoreColsOnGpu:dt_point_row_ids_d2h");
+        Vector rowids(LogicalType::ROW_TYPE, static_cast<idx_t>(out_rows));
+        row_t *rid_dst = FlatVector::GetData<row_t>(rowids);
+        bool rids_valid = true;
+        for (uint64_t i = 0ULL; i < out_rows; ++i) {
+            if (h_row_ids[static_cast<size_t>(i)] < 0 ||
+                static_cast<uint64_t>(h_row_ids[static_cast<size_t>(i)]) >= src.total_rows) {
+                rids_valid = false;
+                break;
+            }
+            rid_dst[i] = static_cast<row_t>(h_row_ids[static_cast<size_t>(i)]);
+        }
+        if (rids_valid) {
+            vector<StorageIndex> fetch_cols;
+            vector<LogicalType> fetch_types;
+            fetch_cols.reserve(cold_specs.size());
+            fetch_types.reserve(cold_specs.size());
+            for (size_t i = 0u; i < cold_specs.size(); ++i) {
+                fetch_cols.push_back(cold_specs[i].storage_idx);
+                fetch_types.push_back(cold_specs[i].logical_type);
+            }
+            auto &tx = DuckTransaction::Get(state.exec_ctx.client, src.dt->catalog);
+            DataChunk fetched;
+            fetched.Initialize(state.exec_ctx.client, fetch_types);
+            ColumnFetchState fetch_pins;
+            src.dt->GetStorage().Fetch(tx, fetched, fetch_cols, rowids,
+                                       static_cast<idx_t>(out_rows), fetch_pins);
+            if (fetched.size() == static_cast<idx_t>(out_rows)) {
+                for (size_t i = 0u; i < cold_specs.size(); ++i) {
+                    gathered_by_cidx[cold_specs[i].cidx] = UploadVectorToDeviceColumn(
+                        fetched.data[i], out_rows, cold_specs[i].logical_type, state.device_id);
+                }
+                cold_specs.clear();
+            }
         }
     }
 

@@ -183,6 +183,7 @@ bool ResolveMorselPlan(ExecRuntimeState &state,
     // explicitly requested morsel mode (SET tenzza_morsel_rows / TENZZA_MORSEL_ROWS)
     // or configured a tight explicit VRAM budget (TENZZA_VRAM_BUDGET_MB).
     bool is_store_resident = false;
+#ifdef TENZZA_PACKED_VARCHAR_130
     if (!explicit_target) {
         StoreScanSource src;
         if (TryResolveStoreScanSource(state, scan_node, src)) {
@@ -192,6 +193,7 @@ bool ResolveMorselPlan(ExecRuntimeState &state,
             }
         }
     }
+#endif
 
     if (papi.morsel_plan_compute != nullptr) {
         TenzzaMorselPlan plan;

@@ -107,13 +107,13 @@ struct Identity {
 Identity Id(int fd) {
     struct stat info;
     Check(::fstat(fd, &info), "identity");
-    return Identity{info.st_dev, info.st_ino};
+    return Identity{static_cast<uint64_t>(info.st_dev), static_cast<uint64_t>(info.st_ino)};
 }
 
 bool Current(int fd, const std::string &path) {
     struct stat info;
     if (::stat(path.c_str(), &info) < 0) return false;
-    return Id(fd) == Identity{info.st_dev, info.st_ino};
+    return Id(fd) == Identity{static_cast<uint64_t>(info.st_dev), static_cast<uint64_t>(info.st_ino)};
 }
 
 struct Segment {

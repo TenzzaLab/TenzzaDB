@@ -587,9 +587,10 @@ struct TinyHostRollupAggSpec {
 
 // Computes all coarser ROLLUP/CUBE/GROUPING SETS in <0.1ms on host when the finest grouping set
 // has <= 4096 rows, eliminating 20+ tiny synchronous GPU launches & concatenations.
+template <typename KeyT>
 inline bool TryFinishTinyRollupOnHost(ExecRuntimeState &state, const DeviceTable &finest_tbl,
                                       size_t k_finest, size_t total_groups,
-                                      const std::unordered_map<size_t, size_t> &finest_group_pos,
+                                      const std::unordered_map<KeyT, size_t> &finest_group_pos,
                                       const vector<GroupingSet> &eff_sets,
                                       const std::vector<TinyHostRollupAggSpec> &specs,
                                       const std::vector<std::vector<int64_t>> &gfunc_vals,

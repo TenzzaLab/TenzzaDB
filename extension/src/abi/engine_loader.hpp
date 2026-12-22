@@ -63,6 +63,9 @@ inline std::vector<std::string> BuildEngineLibraryCandidates(const void *anchor_
     out.push_back("engine/build/" + lib_name);
     if (include_bare_soname) {
         out.push_back(lib_name);
+#ifdef __APPLE__
+        out.push_back("@loader_path/" + lib_name);
+#endif
     }
     return out;
 }

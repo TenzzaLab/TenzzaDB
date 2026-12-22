@@ -686,7 +686,7 @@ DeviceColumn BuildMappedDictCodesOnGpu(ExecRuntimeState &state, const DeviceColu
     prog.num_inputs = 1u;
     set_op(0u, TENZZA_EOP_COLUMN, 0u, 0u, 0u, 0u, TENZZA_DTYPE_U32);
     set_op(1u, TENZZA_EOP_CONSTANT, 1u, 0u, 0u, 0u, TENZZA_DTYPE_U32);
-    prog.instructions[1].imm_u64 = static_cast<uint64_t>(limit_u32);
+    prog.instructions[1].imm_i64 = static_cast<int64_t>(limit_u32);
     set_op(2u, TENZZA_EOP_LESS_THAN, 2u, 0u, 1u, 0u, TENZZA_DTYPE_BOOL);
     if (out_i32) {
         set_op(3u, TENZZA_EOP_CAST, 3u, 0u, 0u, 0u, TENZZA_DTYPE_I32);
@@ -699,7 +699,7 @@ DeviceColumn BuildMappedDictCodesOnGpu(ExecRuntimeState &state, const DeviceColu
         prog.max_live_regs = 6u;
     } else {
         set_op(3u, TENZZA_EOP_CONSTANT, 3u, 0u, 0u, 0u, TENZZA_DTYPE_U32);
-        prog.instructions[3].imm_u64 = static_cast<uint64_t>(static_cast<uint32_t>(fallback_val));
+        prog.instructions[3].imm_i64 = static_cast<int64_t>(static_cast<uint32_t>(fallback_val));
         set_op(4u, TENZZA_EOP_CASE_WHEN, 4u, 2u, 0u, 3u, TENZZA_DTYPE_U32);
         prog.num_instructions = 5u;
         prog.output_reg = 4u;
@@ -743,7 +743,7 @@ bool LiftCanonicalTransientDictToU32Key(ExecRuntimeState &state, DeviceColumn td
         prog.instructions[1].opcode = TENZZA_EOP_CONSTANT;
         prog.instructions[1].dst_reg = 1u;
         prog.instructions[1].result_type = TENZZA_DTYPE_U32;
-        prog.instructions[1].imm_u64 = static_cast<uint64_t>(td.dict_cardinality);
+        prog.instructions[1].imm_i64 = static_cast<int64_t>(td.dict_cardinality);
         prog.instructions[2].opcode = TENZZA_EOP_LESS_THAN;
         prog.instructions[2].dst_reg = 2u;
         prog.instructions[2].src1_reg = 1u;

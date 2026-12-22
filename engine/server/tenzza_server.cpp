@@ -1003,7 +1003,12 @@ struct HttpRequest {
 
 bool SendAll(int fd, const char *data, size_t len) {
     for (size_t sent = 0; sent < len;) {
-        const ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        #ifdef MSG_NOSIGNAL
+        const int send_flags = MSG_NOSIGNAL;
+#else
+        const int send_flags = 0;
+#endif
+        const ssize_t n = ::send(fd, data + sent, len - sent, send_flags);
         if (n < 0) { if (errno == EINTR) continue; return false; }
         if (n == 0) return false;
         sent += static_cast<size_t>(n);
@@ -1188,7 +1193,20 @@ public:
 
 private:
     static int BindAndListen(int family, const struct sockaddr *addr, socklen_t addrlen) {
+        #if defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
         const int fd = ::socket(family, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+#else
+        const int fd = ::socket(family, SOCK_STREAM, 0);
+        if (fd >= 0) {
+            const int fl = ::fcntl(fd, F_GETFL, 0);
+            if (fl >= 0) (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+            (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+#ifdef SO_NOSIGPIPE
+            int nosig = 1;
+            (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
+        }
+#endif
         if (fd < 0) return -1;
         int one = 1;
         (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));

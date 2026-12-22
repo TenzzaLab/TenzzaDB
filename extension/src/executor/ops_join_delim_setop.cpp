@@ -21,7 +21,12 @@
 #include "storage/tzdb_table_function.hpp"
 #include "storage/duckdb_storage_stats.hpp"
 
+#include "executor/table_cache_invalidation.hpp"
+#include "storage/tzdb_cpu_plan.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/table/scan_state.hpp"
+#include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/decimal.hpp"
@@ -148,15 +153,100 @@ struct RowIdProbeCandidate {
     const ExecNode *proj_node;
     const ExecNode *scan_node;
     std::shared_ptr<TzdbTableHandle> tz;
+    DuckTableEntry *dt;
+    uint64_t total_rows;
     std::vector<uint32_t> scan_col_indices;
+    std::vector<StorageIndex> dt_storage_indices;
 
     RowIdProbeCandidate()
         : probe_side(0u),
           build_side(1u),
           cond_idx(0u),
           proj_node(nullptr),
-          scan_node(nullptr) {}
+          scan_node(nullptr),
+          dt(nullptr),
+          total_rows(0ULL) {}
 };
+
+bool ReadDuckTableRowsByRowIds(ClientContext &ctx, DuckTableEntry &dt,
+                               const std::vector<uint32_t> &col_indices,
+                               const std::vector<StorageIndex> &storage_indices,
+                               const vector<LogicalType> &out_types,
+                               const std::vector<uint64_t> &unique_rids,
+                               ColumnDataCollection &out_coll) {
+    if (col_indices.size() != out_types.size() || storage_indices.size() != out_types.size()) {
+        return false;
+    }
+    if (unique_rids.empty()) {
+        return true;
+    }
+    vector<StorageIndex> phys_cols;
+    vector<LogicalType> phys_types;
+    std::vector<size_t> phys_out_slots;
+    phys_cols.reserve(col_indices.size());
+    phys_types.reserve(col_indices.size());
+    phys_out_slots.reserve(col_indices.size());
+    for (size_t i = 0u; i < col_indices.size(); ++i) {
+        if (col_indices[i] == TzdbTableHandle::kRowIdColSentinel ||
+            col_indices[i] == TzdbTableHandle::kEmptyColSentinel) {
+            continue;
+        }
+        phys_cols.push_back(storage_indices[i]);
+        phys_types.push_back(out_types[i]);
+        phys_out_slots.push_back(i);
+    }
+    auto &tx = DuckTransaction::Get(ctx, dt.catalog);
+    ColumnFetchState fetch_pins;
+    DataChunk phys_chunk;
+    if (!phys_types.empty()) {
+        phys_chunk.Initialize(ctx, phys_types);
+    }
+    DataChunk out_chunk;
+    out_chunk.Initialize(ctx, out_types);
+
+    const size_t total = unique_rids.size();
+    for (size_t off = 0u; off < total; off += STANDARD_VECTOR_SIZE) {
+        const size_t batch = std::min<size_t>(STANDARD_VECTOR_SIZE, total - off);
+        Vector rowids(LogicalType::ROW_TYPE, static_cast<idx_t>(batch));
+        row_t *rid_dst = FlatVector::GetData<row_t>(rowids);
+        for (size_t k = 0u; k < batch; ++k) {
+            rid_dst[k] = static_cast<row_t>(unique_rids[off + k]);
+        }
+        if (!phys_cols.empty()) {
+            phys_chunk.Reset();
+            dt.GetStorage().Fetch(tx, phys_chunk, phys_cols, rowids,
+                                  static_cast<idx_t>(batch), fetch_pins);
+            if (phys_chunk.size() != static_cast<idx_t>(batch)) {
+                return false;
+            }
+        }
+        out_chunk.Reset();
+        for (size_t p = 0u; p < phys_out_slots.size(); ++p) {
+            out_chunk.data[phys_out_slots[p]].Reference(phys_chunk.data[p]);
+        }
+        for (size_t i = 0u; i < col_indices.size(); ++i) {
+            if (col_indices[i] == TzdbTableHandle::kRowIdColSentinel) {
+                if (out_types[i].id() == LogicalTypeId::UBIGINT) {
+                    uint64_t *dst = FlatVector::GetData<uint64_t>(out_chunk.data[i]);
+                    for (size_t k = 0u; k < batch; ++k) {
+                        dst[k] = unique_rids[off + k];
+                    }
+                } else {
+                    int64_t *dst = FlatVector::GetData<int64_t>(out_chunk.data[i]);
+                    for (size_t k = 0u; k < batch; ++k) {
+                        dst[k] = static_cast<int64_t>(unique_rids[off + k]);
+                    }
+                }
+            } else if (col_indices[i] == TzdbTableHandle::kEmptyColSentinel) {
+                out_chunk.data[i].SetVectorType(VectorType::CONSTANT_VECTOR);
+                ConstantVector::SetNull(out_chunk.data[i], true);
+            }
+        }
+        out_chunk.SetCardinality(static_cast<idx_t>(batch));
+        out_coll.Append(out_chunk);
+    }
+    return true;
+}
 
 std::shared_ptr<TzdbTableHandle> TryResolveTzdbHandleForScan(ExecRuntimeState &state,
                                                              const ExecNode &scan_node) {
@@ -222,7 +312,21 @@ bool TryMatchRowIdProbeSide(ExecRuntimeState &state, const ExecNode &join_node,
     }
 
     std::shared_ptr<TzdbTableHandle> tz = TryResolveTzdbHandleForScan(state, *scan_node);
-    if (!tz) {
+    DuckTableEntry *dt = nullptr;
+    uint64_t total_rows = 0ULL;
+    if (tz) {
+        total_rows = tz->total_rows();
+    } else if (scan_node->table_function.name == "seq_scan" && scan_node->bind_data) {
+        TableScanBindData &bind = scan_node->bind_data->Cast<TableScanBindData>();
+        if (bind.table.IsDuckTable()) {
+            DuckTableEntry &dte = bind.table.Cast<DuckTableEntry>();
+            if (IsTableCleanForGpuResidentCache(state.exec_ctx.client, dte)) {
+                dt = &dte;
+                total_rows = static_cast<uint64_t>(dte.GetStorage().GetTotalRows());
+            }
+        }
+    }
+    if (!tz && !dt) {
         return false;
     }
 
@@ -236,6 +340,8 @@ bool TryMatchRowIdProbeSide(ExecRuntimeState &state, const ExecNode &join_node,
 
     std::vector<uint32_t> scan_col_indices;
     scan_col_indices.reserve(scan_out_cols);
+    std::vector<StorageIndex> dt_storage_indices;
+    dt_storage_indices.reserve(scan_out_cols);
     std::vector<ColumnBinding> scan_rowid_bindings;
     std::vector<idx_t> scan_rowid_slots;
 
@@ -259,13 +365,15 @@ bool TryMatchRowIdProbeSide(ExecRuntimeState &state, const ExecNode &join_node,
                 return false;
             }
             scan_col_indices.push_back(TzdbTableHandle::kRowIdColSentinel);
+            dt_storage_indices.push_back(StorageIndex(0));
             scan_rowid_bindings.push_back(scan_node->output_bindings[i]);
             scan_rowid_slots.push_back(static_cast<idx_t>(i));
         } else if (ci.IsEmptyColumn()) {
             scan_col_indices.push_back(TzdbTableHandle::kEmptyColSentinel);
+            dt_storage_indices.push_back(StorageIndex(0));
         } else if (ci.IsVirtualColumn()) {
             return false;
-        } else {
+        } else if (tz) {
             const idx_t primary_idx = ci.GetPrimaryIndex();
             if (primary_idx >= tz->num_cols()) {
                 return false;
@@ -276,6 +384,19 @@ bool TryMatchRowIdProbeSide(ExecRuntimeState &state, const ExecNode &join_node,
                 return false;
             }
             scan_col_indices.push_back(cidx);
+            dt_storage_indices.push_back(StorageIndex(primary_idx));
+        } else {
+            const StorageIndex si = TzdbCpuResolveStorageIndex(*dt, ci);
+            const idx_t primary_idx = si.GetPrimaryIndex();
+            if (primary_idx >= dt->GetStorage().ColumnCount()) {
+                return false;
+            }
+            if (scan_node->output_types[i].InternalType() !=
+                dt->GetColumn(ci.ToLogical()).GetType().InternalType()) {
+                return false;
+            }
+            scan_col_indices.push_back(static_cast<uint32_t>(primary_idx));
+            dt_storage_indices.push_back(si);
         }
     }
     if (scan_rowid_bindings.empty()) {
@@ -349,7 +470,10 @@ bool TryMatchRowIdProbeSide(ExecRuntimeState &state, const ExecNode &join_node,
             out_cand.proj_node = proj_node;
             out_cand.scan_node = scan_node;
             out_cand.tz = std::move(tz);
+            out_cand.dt = dt;
+            out_cand.total_rows = total_rows;
             out_cand.scan_col_indices = std::move(scan_col_indices);
+            out_cand.dt_storage_indices = std::move(dt_storage_indices);
             return true;
         }
     }
@@ -388,8 +512,8 @@ bool TrySelectRowIdProbeCandidate(ExecRuntimeState &state, const ExecNode &node,
             return true;
         }
         if (m0 && m1) {
-            if (c1.tz->total_rows() > c0.tz->total_rows() ||
-                (c1.tz->total_rows() == c0.tz->total_rows() &&
+            if (c1.total_rows > c0.total_rows ||
+                (c1.total_rows == c0.total_rows &&
                  c1.scan_col_indices.size() > c0.scan_col_indices.size())) {
                 out_cand = std::move(c1);
             } else {
@@ -518,8 +642,12 @@ DeviceTable ExecuteJoinNode(ExecRuntimeState &state, const ExecNode &node) {
         };
 
         if (build_table.row_count == 0ULL) {
-            SetStorageBackend("tzdb");
-            SetStorageIoTransport(IoTransportKindToName(cand.tz->transport_kind()));
+            if (cand.tz) {
+                SetStorageBackend("tzdb");
+                SetStorageIoTransport(IoTransportKindToName(cand.tz->transport_kind()));
+            } else {
+                SetStorageBackend("duckdb");
+            }
             if (state.forced_variant.empty()) {
                 return MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
                                                  state.device_id);
@@ -534,11 +662,15 @@ DeviceTable ExecuteJoinNode(ExecRuntimeState &state, const ExecNode &node) {
             const ExecJoinCondSpec &cond = node.join_conditions[cand.cond_idx];
             const Expression &build_expr = (cand.probe_side == 0u) ? *cond.right : *cond.left;
             std::vector<uint64_t> unique_rids;
-            if (TryExtractUniqueBuildRowIds(state, build_table, build_expr, cand.tz->total_rows(),
+            if (TryExtractUniqueBuildRowIds(state, build_table, build_expr, cand.total_rows,
                                             unique_rids)) {
                 if (unique_rids.empty()) {
-                    SetStorageBackend("tzdb");
-                    SetStorageIoTransport(IoTransportKindToName(cand.tz->transport_kind()));
+                    if (cand.tz) {
+                        SetStorageBackend("tzdb");
+                        SetStorageIoTransport(IoTransportKindToName(cand.tz->transport_kind()));
+                    } else {
+                        SetStorageBackend("duckdb");
+                    }
                     if (state.forced_variant.empty()) {
                         return MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
                                                          state.device_id);
@@ -553,12 +685,22 @@ DeviceTable ExecuteJoinNode(ExecRuntimeState &state, const ExecNode &node) {
                     make_shared_ptr<ColumnDataCollection>(state.exec_ctx.client,
                                                           cand.scan_node->output_types);
                 std::string read_err;
-                if (cand.tz->ReadRowsByRowIds(cand.scan_col_indices, cand.scan_node->output_types,
-                                              unique_rids, *probe_coll, read_err) &&
+                const bool read_ok = cand.tz
+                    ? cand.tz->ReadRowsByRowIds(cand.scan_col_indices, cand.scan_node->output_types,
+                                                unique_rids, *probe_coll, read_err)
+                    : ReadDuckTableRowsByRowIds(state.exec_ctx.client, *cand.dt,
+                                                cand.scan_col_indices, cand.dt_storage_indices,
+                                                cand.scan_node->output_types, unique_rids,
+                                                *probe_coll);
+                if (read_ok &&
                     static_cast<uint64_t>(probe_coll->Count()) ==
                         static_cast<uint64_t>(unique_rids.size())) {
-                    SetStorageBackend("tzdb");
-                    SetStorageIoTransport(IoTransportKindToName(cand.tz->transport_kind()));
+                    if (cand.tz) {
+                        SetStorageBackend("tzdb");
+                        SetStorageIoTransport(IoTransportKindToName(cand.tz->transport_kind()));
+                    } else {
+                        SetStorageBackend("duckdb");
+                    }
 
                     // Zero-GPU-roundtrip host-direct fast path for tiny RowID SEMI/RIGHT_SEMI
                     // point-lookup joins: keep wide tiny results (<= 4096 rows) on host so

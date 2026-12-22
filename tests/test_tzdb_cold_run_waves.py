@@ -24,8 +24,6 @@ for _p in (str(PROJECT_ROOT), str(PROJECT_ROOT / "python")):
 
 import tenzza  # noqa: E402
 
-DUCKDB_CPU_CONFIG = {"threads": "2"}
-
 
 def _detect_gpu_device() -> str | None:
     raw = os.environ.get("TENZZA_TEST_DEVICE", "").strip().lower()
@@ -59,7 +57,7 @@ def _build_skip_index_source_db(db_path: Path, rg_size: int = 4096, num_rgs: int
     per-RG Split-Block Bloom and Trigram Bloom can prune non-matching RGs.
     """
     n_rows = rg_size * num_rgs
-    con = duckdb.connect(str(db_path), config=DUCKDB_CPU_CONFIG)
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
     try:
         con.execute(
             """
@@ -119,7 +117,7 @@ def _build_skip_index_source_db(db_path: Path, rg_size: int = 4096, num_rgs: int
 
 
 def _create_shell_db(shell_db: Path, ref_db: Path, table_name: str) -> None:
-    ref = duckdb.connect(str(ref_db), read_only=True, config=DUCKDB_CPU_CONFIG)
+    ref = duckdb.connect(str(ref_db), read_only=True, config={"threads": "2"})
     try:
         cols = ref.execute(f"DESCRIBE {table_name}").fetchall()
     finally:
@@ -127,7 +125,7 @@ def _create_shell_db(shell_db: Path, ref_db: Path, table_name: str) -> None:
     col_defs = ", ".join(
         f'"{c[0]}" {c[1]}' + (" NOT NULL" if c[2] == "NO" else "") for c in cols
     )
-    sh = duckdb.connect(str(shell_db), config=DUCKDB_CPU_CONFIG)
+    sh = duckdb.connect(str(shell_db), config={"threads": "2"})
     try:
         sh.execute(f"CREATE TABLE {table_name} ({col_defs})")
         sh.execute("CHECKPOINT")
@@ -201,7 +199,7 @@ def test_tzdb_skip_index_bloom_and_trigram_pruning_and_parity(
         ("const_eq", "SELECT COUNT(*) FROM {src} WHERE const_col = 77"),
     ]
 
-    ref_con = duckdb.connect(str(ref_db), read_only=True, config=DUCKDB_CPU_CONFIG)
+    ref_con = duckdb.connect(str(ref_db), read_only=True, config={"threads": "2"})
     try:
         expected: dict[str, list[tuple[Any, ...]]] = {}
         for name, tmpl, _min_pruned in pruning_queries:
@@ -287,7 +285,7 @@ def test_tzdb_legacy_backward_compat_no_skip_index(
         "SELECT COUNT(*) FROM {src} WHERE tag NOT LIKE '%quantum_beacon%'",
         "SELECT COUNT(*), COALESCE(SUM(id), 0) FROM {src} WHERE signed_zero = 0.0",
     ]
-    ref_con = duckdb.connect(str(ref_db), read_only=True, config=DUCKDB_CPU_CONFIG)
+    ref_con = duckdb.connect(str(ref_db), read_only=True, config={"threads": "2"})
     try:
         expected = [ref_con.execute(q.format(src="items")).fetchall() for q in queries]
     finally:
@@ -322,7 +320,7 @@ def _build_streaming_wave_source_db(db_path: Path, n_rows: int = 262_144) -> Non
     """Create a multi-RG dataset exercising RLE, FOR-BP, nullable fixed, and
     high/low-cardinality VARCHAR columns across multi-stage streaming waves.
     """
-    con = duckdb.connect(str(db_path), config=DUCKDB_CPU_CONFIG)
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
     try:
         con.execute(
             """
@@ -410,7 +408,7 @@ def test_tzdb_cold_run_waves_transports_and_compressed_overlap(
         "SELECT low_card_str, AVG(STRLEN(payload_str)) AS avg_l, COUNT(*) AS c FROM stream_events WHERE opt_note IS NOT NULL GROUP BY low_card_str ORDER BY low_card_str LIMIT 10",
     ]
 
-    ref_con = duckdb.connect(str(ref_db), read_only=True, config=DUCKDB_CPU_CONFIG)
+    ref_con = duckdb.connect(str(ref_db), read_only=True, config={"threads": "2"})
     try:
         expected = [ref_con.execute(q).fetchall() for q in queries]
     finally:

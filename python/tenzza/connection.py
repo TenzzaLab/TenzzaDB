@@ -426,6 +426,8 @@ def load(
     raw.execute(f"SET tenzza_device='{device_norm}'")
     raw.execute(f"SET tenzza_required={'true' if is_required else 'false'}")
     raw.execute(f"SET tenzza_expression_fusion='{fusion_norm}'")
+    if sys.platform == "darwin" and canonical_mode == "auto" and find_engine_library():
+        warmup(raw)
     return raw
 
 

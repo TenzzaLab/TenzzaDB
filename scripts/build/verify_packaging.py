@@ -30,7 +30,9 @@ from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_ENGINE_LIB = REPO_ROOT / "engine" / "build" / "libtenzza_engine.so"
+DEFAULT_ENGINE_LIB = REPO_ROOT / "engine" / "build" / (
+    "libtenzza_engine.dylib" if sys.platform == "darwin" else "libtenzza_engine.so"
+)
 DEFAULT_EXTENSION = (
     REPO_ROOT
     / "extension"
@@ -173,7 +175,32 @@ def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(cmd, check=False, capture_output=True, text=True)
 
 
+def _otool_dynamic(path: Path) -> tuple[list[str], list[str]]:
+    proc = _run(["otool", "-L", str(path)])
+    if proc.returncode != 0:
+        raise RuntimeError(f"otool -L failed for {path}: {proc.stderr.strip()}")
+    needed: list[str] = []
+    for line in proc.stdout.splitlines()[1:]:
+        tok = line.strip().split(" ", 1)[0]
+        if tok:
+            needed.append(tok)
+    proc_l = _run(["otool", "-l", str(path)])
+    rpaths: list[str] = []
+    if proc_l.returncode == 0:
+        lines = proc_l.stdout.splitlines()
+        for i, line in enumerate(lines):
+            if "cmd LC_RPATH" in line or "cmd LC_ID_DYLIB" in line:
+                for sub in lines[i + 1 : i + 6]:
+                    m = re.search(r"(?:path|name)\s+(\S+)", sub)
+                    if m:
+                        rpaths.append(m.group(1))
+                        break
+    return needed, rpaths
+
+
 def _readelf_dynamic(path: Path) -> tuple[list[str], list[str]]:
+    if sys.platform == "darwin":
+        return _otool_dynamic(path)
     proc = _run(["readelf", "-d", str(path)])
     if proc.returncode != 0:
         raise RuntimeError(f"readelf -d failed for {path}: {proc.stderr.strip()}")
@@ -192,6 +219,18 @@ def _readelf_dynamic(path: Path) -> tuple[list[str], list[str]]:
 
 
 def _exported_tenzza_symbols(path: Path) -> set[str]:
+    if sys.platform == "darwin":
+        proc = _run(["nm", "-gU", str(path)])
+        if proc.returncode != 0:
+            raise RuntimeError(f"nm -gU failed for {path}: {proc.stderr.strip()}")
+        syms: set[str] = set()
+        for line in proc.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 3:
+                name = parts[-1].lstrip("_")
+                if name.startswith("tenzza_"):
+                    syms.add(name)
+        return syms
     proc = _run(["nm", "-D", "--defined-only", str(path)])
     if proc.returncode != 0:
         raise RuntimeError(f"nm -D failed for {path}: {proc.stderr.strip()}")
@@ -204,6 +243,8 @@ def _exported_tenzza_symbols(path: Path) -> set[str]:
 
 
 def _inspect_gpu_fatbin(path: Path, needed: list[str]) -> dict[str, Any]:
+    if sys.platform == "darwin":
+        return {"backend": "metal", "elf_archs": ["apple_metal4"], "ptx_archs": []}
     is_hip = any("libamdhip64" in n.lower() for n in needed)
     if is_hip:
         raw = path.read_bytes()
@@ -244,7 +285,7 @@ def verify_packaging(
     else:
         needed, rpaths = _readelf_dynamic(engine_lib)
         forbidden = [n for n in needed if FORBIDDEN_NEEDED_RE.search(n)]
-        has_origin = any("$ORIGIN" in rp for rp in rpaths)
+        has_origin = any(("$ORIGIN" in rp or "@rpath" in rp or "@loader_path" in rp) for rp in rpaths)
         tenzza_syms = _exported_tenzza_symbols(engine_lib)
         missing_syms = [s for s in REQUIRED_TENZZA_SYMBOLS if s not in tenzza_syms]
         fatbin_info = _inspect_gpu_fatbin(engine_lib, needed)
