@@ -1281,11 +1281,21 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
             fail_reason = "LogicalDistinct must have exactly 1 child";
             return nullptr;
         }
-        if (dist.order_by && !dist.order_by->orders.empty()) {
-            fail_reason = "DISTINCT ON with ORDER BY is unsupported on GPU";
-            return nullptr;
-        }
         node->kind = ExecNodeKind::DISTINCT;
+        if (dist.order_by && !dist.order_by->orders.empty()) {
+            node->orders.reserve(dist.order_by->orders.size());
+            for (size_t i = 0; i < dist.order_by->orders.size(); ++i) {
+                if (!dist.order_by->orders[i].expression ||
+                    !ValidateExprCollation(*dist.order_by->orders[i].expression, fail_reason)) {
+                    return nullptr;
+                }
+                ExecOrderSpec spec;
+                spec.type = dist.order_by->orders[i].type;
+                spec.null_order = dist.order_by->orders[i].null_order;
+                spec.expression = dist.order_by->orders[i].expression->Copy();
+                node->orders.push_back(std::move(spec));
+            }
+        }
         node->expressions.reserve(dist.distinct_targets.size());
         for (size_t i = 0; i < dist.distinct_targets.size(); ++i) {
             if (!ValidateExprCollation(*dist.distinct_targets[i], fail_reason)) {
@@ -2169,13 +2179,27 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
         decltype(&tenzza_runtime_set_disable_specializations_thread) set_fn;
         uint32_t prev;
         bool active;
-        ScopedNativeSpecializationPolicy(const PrimitivesApiTable &api, bool disable)
+        bool effective;
+        ScopedNativeSpecializationPolicy(const PrimitivesApiTable &api, bool requested_disable)
             : set_fn(api.runtime_set_disable_specializations_thread),
               prev(0u),
-              active(false) {
-            if (set_fn != nullptr) {
-                prev = set_fn(disable ? 1u : 0u);
-                active = true;
+              active(false),
+              effective(requested_disable) {
+            if (api.runtime_get_disable_specializations_thread != nullptr) {
+                prev = api.runtime_get_disable_specializations_thread();
+                effective = requested_disable || (prev != 0u);
+                if (effective && prev == 0u && set_fn != nullptr) {
+                    prev = set_fn(1u);
+                    active = true;
+                }
+            } else if (set_fn != nullptr) {
+                prev = set_fn(1u);
+                effective = requested_disable || (prev != 0u);
+                if (effective) {
+                    active = (prev == 0u);
+                } else {
+                    (void)set_fn(0u);
+                }
             }
         }
         ~ScopedNativeSpecializationPolicy() {
@@ -2188,13 +2212,16 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
         operator=(const ScopedNativeSpecializationPolicy &) = delete;
     };
 
-    const bool disable_specializations = IsTenzzaSpecializationsDisabled(exec_ctx.client);
+    const bool requested_disable_specializations =
+        IsTenzzaSpecializationsDisabled(exec_ctx.client) ||
+        (hook_state != nullptr && hook_state->IsCallerDisableSpecializationsActive());
     ScopedMemArbitratorQuery mem_query(device_id);
     ScopedGpuCancelBridge cancel_bridge(exec_ctx.client, device_id);
-    ScopedNativeSpecializationPolicy native_spec_policy(prim_api, disable_specializations);
+    ScopedNativeSpecializationPolicy native_spec_policy(prim_api,
+                                                        requested_disable_specializations);
 
     RunExecTreePostOptimizer(const_cast<ExecNode &>(root), device_id, nullptr,
-                             disable_specializations, forced_variant);
+                             native_spec_policy.effective, forced_variant);
     const GpuCostEstimate cost_est = EstimateExecTreeGpuCost(root, device_id);
 
     ScopedGpuAdmission admission(exec_ctx.client, device_id, mem_query.QueryId(),
@@ -2231,7 +2258,7 @@ void ExecuteExecTreeOnGpu(ExecutionContext &exec_ctx, const ExecNode &root,
     state.cancel_token_handle = cancel_bridge.TokenHandle();
     state.use_morsel_pipeline = use_morsel;
     state.morsel_rows = effective_morsel_rows;
-    state.disable_specializations = disable_specializations;
+    state.disable_specializations = native_spec_policy.effective;
 
     bool root_materialized_to_out = false;
     DeviceTable result_table;

@@ -912,6 +912,7 @@ __global__ void DecodeDictIndicesKernel(const TenzzaParquetPageDecodeReq *pages,
         uint32_t *out_codes = direct_to_offsets ? (d_direct_offsets + p.row_offset)
                                                 : (d_compact_u32 + page_task_offs[pid]);
 
+        __syncthreads();
         if (tid == 0u) {
             s_err = TENZZA_OK;
             s_bw = p.dict_bit_width;
@@ -1122,6 +1123,7 @@ __global__ void DecodeDeltaBinaryPackedKernel(const TenzzaParquetPageDecodeReq *
         const uint64_t compact_base = page_task_offs[pid];
 
         uint32_t src_pos = 0u;
+        __syncthreads();
         if (tid == 0u) {
             s_err = TENZZA_OK;
             uint64_t block_size = 0ULL;

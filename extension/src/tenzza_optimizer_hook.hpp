@@ -197,6 +197,12 @@ public:
     void BeginInternalPlanning();
     void EndInternalPlanning();
     bool IsInternalPlanningActive();
+    void SetCallerDisableSpecializations(bool disable) {
+        caller_disable_specializations.store(disable, std::memory_order_release);
+    }
+    bool IsCallerDisableSpecializationsActive() const {
+        return caller_disable_specializations.load(std::memory_order_acquire);
+    }
     shared_ptr<TenzzaStorageStatsState> GetOrCreateStorageStatsState() {
         lock_guard<mutex> guard(state_lock);
         if (!storage_stats_state) {
@@ -243,6 +249,7 @@ private:
     bool pending_reject_duckdb_fallback = false;
     TenzzaSemanticFilterCapture pending_semantic_filters;
     idx_t internal_planning_depth = 0;
+    std::atomic<bool> caller_disable_specializations{false};
     shared_ptr<TenzzaStorageStatsState> storage_stats_state;
     string last_profile_json;
     string last_profile_text;

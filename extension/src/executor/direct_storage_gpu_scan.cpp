@@ -1404,7 +1404,13 @@ bool EvalTableFilterRows(ClientContext &context, const TableFilter &tf,
     }
 }
 
-enum class OutputColKind : uint8_t { PHYSICAL_COL = 0, EMPTY_COL = 1, ROW_ID_COL = 2 };
+enum class OutputColKind : uint8_t {
+    PHYSICAL_COL = 0,
+    EMPTY_COL = 1,
+    ROW_ID_COL = 2,
+    FILE_INDEX_COL = 3,
+    FILE_ROW_NUMBER_COL = 4
+};
 
 struct OutputColPlan {
     OutputColKind kind;
@@ -1415,6 +1421,7 @@ struct OutputColPlan {
 };
 
 void EmitSyntheticColToVector(OutputColKind kind, const LogicalType &type, uint64_t block_row_start,
+                              uint64_t block_file_idx, uint64_t block_file_row_start,
                               const uint32_t *sel_rows, idx_t count, Vector &vec) {
     auto &validity = FlatVector::Validity(vec);
     validity.SetAllValid(count);
@@ -1422,6 +1429,26 @@ void EmitSyntheticColToVector(OutputColKind kind, const LogicalType &type, uint6
         auto *dst = FlatVector::GetData<int64_t>(vec);
         for (idx_t i = 0; i < count; ++i) {
             dst[i] = static_cast<int64_t>(block_row_start + static_cast<uint64_t>(sel_rows[i]));
+        }
+    } else if (kind == OutputColKind::FILE_INDEX_COL) {
+        if (type.InternalType() == PhysicalType::UINT64) {
+            auto *dst = FlatVector::GetData<uint64_t>(vec);
+            for (idx_t i = 0; i < count; ++i) { dst[i] = block_file_idx; }
+        } else {
+            auto *dst = FlatVector::GetData<int64_t>(vec);
+            for (idx_t i = 0; i < count; ++i) { dst[i] = static_cast<int64_t>(block_file_idx); }
+        }
+    } else if (kind == OutputColKind::FILE_ROW_NUMBER_COL) {
+        if (type.InternalType() == PhysicalType::UINT64) {
+            auto *dst = FlatVector::GetData<uint64_t>(vec);
+            for (idx_t i = 0; i < count; ++i) {
+                dst[i] = block_file_row_start + static_cast<uint64_t>(sel_rows[i]);
+            }
+        } else {
+            auto *dst = FlatVector::GetData<int64_t>(vec);
+            for (idx_t i = 0; i < count; ++i) {
+                dst[i] = static_cast<int64_t>(block_file_row_start + static_cast<uint64_t>(sel_rows[i]));
+            }
         }
     } else if (type.InternalType() == PhysicalType::BOOL) {
         auto *dst = FlatVector::GetData<bool>(vec);
@@ -1656,13 +1683,17 @@ bool OpenDirectStorageAdapters(ClientContext &context, const DirectStorageScanSp
     for (size_t i = 0u; i < spec.column_ids.size(); ++i) {
         const ColumnIndex &ci = spec.column_ids[i];
         if (ci.IsEmptyColumn() || ci.IsRowIdColumn()) { continue; }
-        if (ci.IsVirtualColumn()) {
-            return FailReason(fail_reason, "virtual column projected in direct scan");
-        }
         if (ci.HasChildren()) {
             return FailReason(fail_reason, "nested subfield projected in direct scan");
         }
         const idx_t prim = ci.GetPrimaryIndex();
+        if (ci.IsVirtualColumn()) {
+            if (prim == MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX ||
+                prim == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
+                continue;
+            }
+            return FailReason(fail_reason, "virtual column projected in direct scan");
+        }
         if (cap && cap->virtual_columns.find(prim) != cap->virtual_columns.end()) {
             return FailReason(fail_reason, "virtual column projected in direct scan");
         }
@@ -1895,7 +1926,16 @@ bool ScanDirectExternalStorage(ClientContext &context, const DirectStorageScanSp
         if (cidx.HasChildren()) { return FailReason(fail_reason, "nested subfield projection ineligible"); }
         if (cidx.IsEmptyColumn()) { out_plan[i].kind = OutputColKind::EMPTY_COL; }
         else if (cidx.IsRowIdColumn()) { out_plan[i].kind = OutputColKind::ROW_ID_COL; }
-        else if (cidx.IsVirtualColumn()) { return FailReason(fail_reason, "virtual column ineligible"); }
+        else if (cidx.IsVirtualColumn()) {
+            const idx_t prim = cidx.GetPrimaryIndex();
+            if (prim == MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX) {
+                out_plan[i].kind = OutputColKind::FILE_INDEX_COL;
+            } else if (prim == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
+                out_plan[i].kind = OutputColKind::FILE_ROW_NUMBER_COL;
+            } else {
+                return FailReason(fail_reason, "virtual column ineligible");
+            }
+        }
         else {
             out_plan[i].kind = OutputColKind::PHYSICAL_COL;
             out_plan[i].phys_col_idx = static_cast<uint32_t>(cidx.GetPrimaryIndex());
@@ -1937,7 +1977,8 @@ bool ScanDirectExternalStorage(ClientContext &context, const DirectStorageScanSp
     DataChunk emit_chunk;
     if (!coll_types.empty()) { emit_chunk.Initialize(Allocator::Get(context), coll_types); }
 
-    auto emit_rows = [&](uint64_t blk_start, const std::vector<DecodedColumnBlock> *dcols,
+    auto emit_rows = [&](uint64_t blk_start, uint64_t blk_file_idx, uint64_t blk_file_row_start,
+                         const std::vector<DecodedColumnBlock> *dcols,
                          const uint32_t *rows_ptr, uint32_t total_rows) {
         for (uint32_t base = 0u; base < total_rows; base += STANDARD_VECTOR_SIZE) {
             const uint32_t take = std::min<uint32_t>(static_cast<uint32_t>(STANDARD_VECTOR_SIZE), total_rows - base);
@@ -1950,6 +1991,7 @@ bool ScanDirectExternalStorage(ClientContext &context, const DirectStorageScanSp
                                                  static_cast<idx_t>(take), emit_chunk.data[oc]);
                     } else {
                         EmitSyntheticColToVector(out_plan[oc].kind, out_plan[oc].type, blk_start,
+                                                 blk_file_idx, blk_file_row_start,
                                                  sel_ptr, static_cast<idx_t>(take), emit_chunk.data[oc]);
                     }
                 }
@@ -2004,11 +2046,24 @@ bool ScanDirectExternalStorage(ClientContext &context, const DirectStorageScanSp
         }
         if (block_row_count == 0u) { continue; }
 
+        uint64_t block_file_idx = 0ULL;
+        uint64_t block_file_row_start = block_row_start;
+        if (opened.parquet_multi) {
+            size_t fi = 0u;
+            uint64_t local_rs = 0ULL;
+            if (!opened.parquet_multi->GetBlockFileRowOrigin(blk, fi, local_rs)) {
+                return FailReason(fail_reason, "ParquetMultiFileAdapter block origin lookup failed");
+            }
+            block_file_idx = static_cast<uint64_t>(fi);
+            block_file_row_start = local_rs;
+        }
+
         if (needed_phys_cols.empty()) {
             telemetry_out.rg_loaded += 1ULL; AddStorageRgLoaded(1);
             surviving_rows.resize(block_row_count);
             for (uint32_t r = 0u; r < block_row_count; ++r) { surviving_rows[r] = r; }
-            emit_rows(block_row_start, nullptr, surviving_rows.data(), block_row_count);
+            emit_rows(block_row_start, block_file_idx, block_file_row_start,
+                      nullptr, surviving_rows.data(), block_row_count);
             continue;
         }
 
@@ -2183,7 +2238,8 @@ bool ScanDirectExternalStorage(ClientContext &context, const DirectStorageScanSp
             }
         }
         if (!surviving_rows.empty()) {
-            emit_rows(block_row_start, &decoded_cols, surviving_rows.data(),
+            emit_rows(block_row_start, block_file_idx, block_file_row_start,
+                      &decoded_cols, surviving_rows.data(),
                       static_cast<uint32_t>(surviving_rows.size()));
         }
     }

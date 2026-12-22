@@ -382,8 +382,11 @@ def sanitizer_prefix(tool: str, log_file) -> list[str]:
     log = Path(log_file).resolve()
     if log.exists():
         raise FileExistsError(log)
-    return [exe, "--tool", tool, "--target-processes", "all", "--error-exitcode", "86",
-            "--log-file", str(log).replace("%", "%%")]
+    argv = [exe, "--tool", tool, "--target-processes", "all", "--error-exitcode", "86"]
+    if tool == "racecheck":
+        argv.extend(["--racecheck-report", "all"])
+    argv.extend(["--log-file", str(log).replace("%", "%%")])
+    return argv
 
 
 def sanitizer_result(tool: str, log_file, returncode: int) -> dict:
@@ -396,11 +399,32 @@ def sanitizer_result(tool: str, log_file, returncode: int) -> dict:
     if not path.is_file():
         return _unknown("Missing Compute Sanitizer log")
     text = path.read_text(encoding="utf8", errors="replace")
-    pattern = (r"RACECHECK SUMMARY:\s*(\d+)\s+hazard" if tool == "racecheck"
-               else r"ERROR SUMMARY:\s*(\d+)\s+error")
-    counts = [int(x) for x in re.findall(pattern, text)]
-    if any(counts):
-        return _fail(f"{tool} reported {sum(counts)} errors or hazards")
+    if tool == "racecheck":
+        hazard_counts = [int(x) for x in re.findall(r"RACECHECK SUMMARY:\s*(\d+)\s+hazard", text)]
+        detail_counts = [
+            int(err_n) + int(warn_n)
+            for err_n, warn_n in re.findall(
+                r"RACECHECK SUMMARY:\s*\d+\s+hazard[^(]*\(\s*(\d+)\s+error[s]?,\s*(\d+)\s+warning[s]?\s*\)",
+                text,
+            )
+        ]
+        err_counts = [int(x) for x in re.findall(r"ERROR SUMMARY:\s*(\d+)\s+error", text)]
+        explicit_races = len(
+            re.findall(r"^\s*=+\s*(?:Error|Warning):\s*Race reported", text, re.MULTILINE | re.IGNORECASE)
+        )
+        total_hazards = max(
+            sum(hazard_counts),
+            sum(detail_counts),
+            sum(err_counts),
+            explicit_races,
+        )
+        if total_hazards > 0:
+            return _fail(f"{tool} reported {total_hazards} errors or hazards")
+        counts = hazard_counts
+    else:
+        counts = [int(x) for x in re.findall(r"ERROR SUMMARY:\s*(\d+)\s+error", text)]
+        if any(counts):
+            return _fail(f"{tool} reported {sum(counts)} errors or hazards")
     if not counts or re.search(r"no cuda application|did not launch any kernels|no kernels were launched",
                                text, re.IGNORECASE):
         return _unknown("No usable sanitizer summary")

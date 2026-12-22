@@ -312,6 +312,16 @@ bool ParquetMultiFileAdapter::ResolveBlockToFileRowGroup(uint32_t block_idx, siz
     return true;
 }
 
+bool ParquetMultiFileAdapter::GetBlockFileRowOrigin(uint32_t block_idx, size_t &file_idx_out,
+                                                    uint64_t &local_row_start_out) const {
+    if (block_idx >= blocks_.size()) {
+        return false;
+    }
+    file_idx_out = blocks_[block_idx].file_idx;
+    local_row_start_out = blocks_[block_idx].local_row_start;
+    return true;
+}
+
 bool ParquetMultiFileAdapter::GetColumnMapping(size_t file_idx, uint32_t logical_col_idx,
                                                MultiFileColumnMapping &out) const {
     if (file_idx >= file_col_maps_.size() || logical_col_idx >= file_col_maps_[file_idx].size()) {

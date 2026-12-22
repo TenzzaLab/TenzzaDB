@@ -12,8 +12,11 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
+import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -385,3 +388,709 @@ def test_count_distinct_dict_and_int_domain_parity(
         ),
     ]
     _run_parity_matrix(queries, ref_db, tzdb_shell, device, monkeypatch)
+
+
+def _build_policy_db(db_path: Path, table_name: str = "policy_t", n_rows: int = 8192) -> None:
+    """Create a checkpointed DuckDB table suitable for E5 JIT and resident multi-agg tests."""
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        con.execute(
+            f"""
+            CREATE TABLE {table_name} AS
+            SELECT
+                i::BIGINT AS id,
+                (i % 16)::INTEGER AS g1,
+                (i % 29)::INTEGER AS g2,
+                CASE WHEN i % 19 = 0 THEN NULL ELSE ((i * 3) % 100)::INTEGER END AS a,
+                CASE WHEN i % 23 = 0 THEN NULL ELSE ((i * 7) % 100)::INTEGER END AS b,
+                CASE WHEN i % 17 = 0 THEN NULL ELSE ((i * 11) % 100)::INTEGER END AS c,
+                CASE WHEN i % 13 = 0 THEN NULL ELSE (((i * 17) % 500) - 200)::BIGINT END AS val
+            FROM range(0, {n_rows}) r(i);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        con.close()
+
+
+def _run_isolated_python(
+    script: str,
+    env_overrides: dict[str, str],
+    unset_vars: tuple[str, ...] = ("TENZZA_DISABLE_SPECIALIZATIONS",),
+) -> dict[str, Any]:
+    env = os.environ.copy()
+    for key in unset_vars:
+        env.pop(key, None)
+    py_entries = [str(PROJECT_ROOT), str(PROJECT_ROOT / "python")]
+    existing_py = env.get("PYTHONPATH", "")
+    if existing_py:
+        py_entries.append(existing_py)
+    env["PYTHONPATH"] = os.pathsep.join(py_entries)
+    env.update(env_overrides)
+
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(PROJECT_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=180,
+    )
+    assert proc.returncode == 0, (
+        f"Subprocess failed with rc={proc.returncode}\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    marker = "RESULT_JSON:"
+    for line in reversed(proc.stdout.splitlines()):
+        if line.startswith(marker):
+            return json.loads(line[len(marker):])
+    raise AssertionError(
+        f"Missing {marker} line in subprocess stdout.\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+
+def _dec_json_val(val: Any) -> Any:
+    if isinstance(val, dict) and "__decimal__" in val:
+        return Decimal(val["__decimal__"])
+    return val
+
+
+def _norm_rows(rows: list[Any]) -> list[tuple[Any, ...]]:
+    return [tuple(_dec_json_val(v) for v in r) for r in rows]
+
+
+_JIT_STATS_HELPER_SNIPPET = """
+import ctypes as ct
+from decimal import Decimal
+import json
+import time
+from pathlib import Path
+import tenzza
+
+def _enc_val(v):
+    if isinstance(v, Decimal):
+        return {"__decimal__": str(v)}
+    return v
+
+def _enc_rows(rows):
+    return [[_enc_val(v) for v in row] for row in rows]
+
+class _JitStats(ct.Structure):
+    _fields_ = [
+        ("cache_hits", ct.c_uint64),
+        ("cache_misses", ct.c_uint64),
+        ("async_enqueued", ct.c_uint64),
+        ("compile_succeeded", ct.c_uint64),
+        ("compile_failed", ct.c_uint64),
+        ("evictions", ct.c_uint64),
+        ("resident_modules", ct.c_uint32),
+        ("rtc_available", ct.c_uint32),
+        ("total_compile_us", ct.c_uint64),
+    ]
+
+def _load_engine_lib(so_path: str):
+    lib = ct.CDLL(so_path)
+    lib.tenzza_runtime_set_disable_specializations_thread.argtypes = [ct.c_uint32]
+    lib.tenzza_runtime_set_disable_specializations_thread.restype = ct.c_uint32
+    lib.tenzza_runtime_get_disable_specializations_thread.argtypes = []
+    lib.tenzza_runtime_get_disable_specializations_thread.restype = ct.c_uint32
+    lib.tenzza_expr_jit_stats.argtypes = [ct.POINTER(_JitStats)]
+    lib.tenzza_expr_jit_stats.restype = ct.c_int32
+    return lib
+
+def _read_stats(lib) -> dict:
+    st = _JitStats()
+    rc = lib.tenzza_expr_jit_stats(ct.byref(st))
+    assert rc == 0, f"tenzza_expr_jit_stats returned {rc}"
+    return {
+        "cache_hits": int(st.cache_hits),
+        "cache_misses": int(st.cache_misses),
+        "async_enqueued": int(st.async_enqueued),
+        "compile_succeeded": int(st.compile_succeeded),
+        "compile_failed": int(st.compile_failed),
+        "evictions": int(st.evictions),
+        "resident_modules": int(st.resident_modules),
+        "rtc_available": int(st.rtc_available),
+    }
+"""
+
+
+def test_monotonic_caller_tls_composition_single_and_worker_threads(
+    tmp_path: Path,
+) -> None:
+    """Caller TLS disable_specializations=1 must compose monotonically with
+    SET tenzza_disable_specializations = false (env unset) on BOTH SET threads = 1 and
+    SET threads = 8 (worker-thread handoff), leaving 0 JIT activity and caller TLS intact;
+    restoring TLS=0 must allow worker threads on SET threads = 8 to resume JIT cleanly.
+    """
+    device = _GPU_DEVICE
+    assert device is not None
+    so_path = PROJECT_ROOT / "engine" / "build" / "libtenzza_engine.so"
+    if not so_path.exists():
+        pytest.skip("libtenzza_engine.so not present")
+
+    db_path = tmp_path / "monotonic_tls.duckdb"
+    jit_cache_dir = tmp_path / "monotonic_tls_jit_cache"
+    jit_cache_dir.mkdir(parents=True, exist_ok=True)
+    _build_policy_db(db_path, table_name="policy_t", n_rows=8192)
+
+    q_scalar = (
+        "SELECT "
+        "SUM(((a * 3 + b * 5) - (c * 2)) + "
+        "CASE WHEN a > 20 THEN (b * 2 - 5) ELSE (a * 2 + 1) END) AS s1, "
+        "COUNT(*) AS cnt "
+        "FROM policy_t "
+        "WHERE a > 5 AND b < 90 AND ((a + b + c) % 5) <> 0"
+    )
+    q_grouped = (
+        "SELECT "
+        "(g1 % 7) AS k1, "
+        "(g2 % 5) AS k2, "
+        "COUNT(*) AS cnt, "
+        "SUM(val) AS sv, "
+        "SUM(((a * 3 + b * 5) - (c * 2)) + CASE WHEN a > 20 THEN b ELSE c END) AS se "
+        "FROM policy_t "
+        "WHERE a >= 5 AND b <= 90 "
+        "GROUP BY 1, 2 "
+        "ORDER BY 1, 2"
+    )
+    q_expr_jit = (
+        "SELECT id, ((a * 7 + b * 3) - (c * 5) + (a * 11 - b * 2) + (c * 3 + 17)) AS v "
+        "FROM (SELECT id, a, b, c FROM policy_t UNION ALL SELECT id + 8192 AS id, a, b, c FROM policy_t) u "
+        "WHERE (a * 3 + b * 2 - c * 4 + 10) > 5"
+    )
+
+    oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
+    try:
+        exp_scalar = oracle.execute(q_scalar).fetchall()
+        exp_grouped = oracle.execute(q_grouped).fetchall()
+        exp_expr = oracle.execute(q_expr_jit).fetchall()
+    finally:
+        oracle.close()
+
+    script = (
+        _JIT_STATS_HELPER_SNIPPET
+        + f"""
+db_path = {str(db_path)!r}
+so_path = {str(so_path)!r}
+device = {device!r}
+jit_cache_dir = Path({str(jit_cache_dir)!r})
+q_scalar = {q_scalar!r}
+q_grouped = {q_grouped!r}
+q_expr_jit = {q_expr_jit!r}
+
+con = tenzza.connect(db_path, mode="gpu", device=device, read_only=True)
+lib = _load_engine_lib(so_path)
+results = {{"suppressed": {{}}, "resumed": {{}}}}
+try:
+    # Warm up engine with suppression enabled so GetPrimitivesApi() fast path is active with 0 JIT.
+    con.execute("SET tenzza_disable_specializations = true")
+    warm_cnt = con.execute("SELECT COUNT(*) FROM policy_t").fetchall()
+    assert warm_cnt == [(8192,)], warm_cnt
+
+    assert lib.tenzza_runtime_get_disable_specializations_thread() == 0
+    prev = lib.tenzza_runtime_set_disable_specializations_thread(1)
+    assert prev == 0
+    assert lib.tenzza_runtime_get_disable_specializations_thread() == 1
+
+    # Explicitly turn session setting OFF while env is unset; caller TLS=1 must win monotonically.
+    con.execute("SET tenzza_disable_specializations = false")
+
+    for threads in (1, 8):
+        con.execute(f"SET threads = {{threads}}")
+        r_scalar = con.execute(q_scalar).fetchall()
+        r_grouped = con.execute(q_grouped).fetchall()
+        r_expr = con.execute(q_expr_jit).fetchall()
+        tls_after = int(lib.tenzza_runtime_get_disable_specializations_thread())
+        stats = _read_stats(lib)
+        bin_count = len(list(jit_cache_dir.rglob("*.bin")))
+        results["suppressed"][str(threads)] = {{
+            "scalar": _enc_rows(r_scalar),
+            "grouped": _enc_rows(r_grouped),
+            "expr": _enc_rows(r_expr),
+            "tls_after": tls_after,
+            "stats": stats,
+            "bin_count": bin_count,
+        }}
+
+    # Restore caller TLS to 0 and prove worker threads (threads=8) cleanly resume BOTH E5 expr & fused-agg JIT.
+    prev_restore = lib.tenzza_runtime_set_disable_specializations_thread(0)
+    assert prev_restore == 1
+    assert lib.tenzza_runtime_get_disable_specializations_thread() == 0
+
+    con.execute("SET threads = 8")
+    r_res_scalar = con.execute(q_scalar).fetchall()
+    r_res_grouped = con.execute(q_grouped).fetchall()
+    r_res_expr = con.execute(q_expr_jit).fetchall()
+    stats_mid = _read_stats(lib)
+    if stats_mid["rtc_available"] != 0:
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            stats_mid = _read_stats(lib)
+            if stats_mid["compile_succeeded"] > 0 and stats_mid["resident_modules"] > 0:
+                break
+            time.sleep(0.05)
+            con.execute(q_expr_jit).fetchall()
+        # Run once more on threads=8 to confirm warm JIT cache hit on worker threads.
+        r_res_scalar = con.execute(q_scalar).fetchall()
+        r_res_grouped = con.execute(q_grouped).fetchall()
+        r_res_expr = con.execute(q_expr_jit).fetchall()
+    stats_after = _read_stats(lib)
+    results["resumed"] = {{
+        "scalar": _enc_rows(r_res_scalar),
+        "grouped": _enc_rows(r_res_grouped),
+        "expr": _enc_rows(r_res_expr),
+        "tls_after": int(lib.tenzza_runtime_get_disable_specializations_thread()),
+        "stats": stats_after,
+        "bin_count": len(list(jit_cache_dir.rglob("*.bin"))),
+    }}
+finally:
+    lib.tenzza_runtime_set_disable_specializations_thread(0)
+    con.close()
+
+print("RESULT_JSON:" + json.dumps(results))
+"""
+    )
+
+    out = _run_isolated_python(
+        script,
+        env_overrides={
+            "TENZZA_E5_FUSED_AGG_MIN_ROWS": "1000",
+            "TENZZA_JIT_DISK_CACHE_DIR": str(jit_cache_dir),
+        },
+    )
+
+    for threads in ("1", "8"):
+        entry = out["suppressed"][threads]
+        _assert_rows_equal(_norm_rows(entry["scalar"]), exp_scalar, f"tls_suppressed_t{threads}_scalar")
+        _assert_rows_equal(_norm_rows(entry["grouped"]), exp_grouped, f"tls_suppressed_t{threads}_grouped")
+        _assert_rows_equal(sorted(_norm_rows(entry["expr"])), sorted(exp_expr), f"tls_suppressed_t{threads}_expr")
+        assert entry["tls_after"] == 1, f"Caller TLS was clobbered on threads={threads}: {entry}"
+        st = entry["stats"]
+        assert st["cache_hits"] == 0, f"Unexpected JIT cache_hits on threads={threads}: {st}"
+        assert st["cache_misses"] == 0, f"Unexpected JIT cache_misses on threads={threads}: {st}"
+        assert st["async_enqueued"] == 0, f"Unexpected JIT async_enqueued on threads={threads}: {st}"
+        assert st["compile_succeeded"] == 0, f"Unexpected JIT compile_succeeded on threads={threads}: {st}"
+        assert st["resident_modules"] == 0, f"Unexpected JIT resident_modules on threads={threads}: {st}"
+        assert entry["bin_count"] == 0, f"Unexpected JIT disk cache files on threads={threads}: {entry}"
+
+    res = out["resumed"]
+    _assert_rows_equal(_norm_rows(res["scalar"]), exp_scalar, "tls_resumed_t8_scalar")
+    _assert_rows_equal(_norm_rows(res["grouped"]), exp_grouped, "tls_resumed_t8_grouped")
+    _assert_rows_equal(sorted(_norm_rows(res["expr"])), sorted(exp_expr), "tls_resumed_t8_expr")
+    assert res["tls_after"] == 0, f"Caller TLS not 0 after restore: {res}"
+    res_st = res["stats"]
+    if res_st["rtc_available"] != 0:
+        assert res_st["compile_succeeded"] > 0, f"Worker threads did not resume JIT compile: {res_st}"
+        assert res_st["resident_modules"] > 0, f"Worker threads did not retain JIT module: {res_st}"
+        assert res_st["cache_hits"] > 0, f"Worker threads did not hit resumed JIT cache: {res_st}"
+        assert res["bin_count"] > 0, f"Worker threads did not resume E5 fused-agg disk cache: {res}"
+
+
+def test_cold_start_rtld_noload_caller_tls_suppression(tmp_path: Path) -> None:
+    """Cold-start RTLD_NOLOAD probe: loading libtenzza_engine.so via ctypes.CDLL and
+    setting caller TLS=1 BEFORE the very first GPU query (env unset) must suppress E5 JIT
+    on worker threads (threads=4) with 0 compiles and 0 cache hits/misses.
+    """
+    device = _GPU_DEVICE
+    assert device is not None
+    so_path = PROJECT_ROOT / "engine" / "build" / "libtenzza_engine.so"
+    if not so_path.exists():
+        pytest.skip("libtenzza_engine.so not present")
+
+    db_path = tmp_path / "cold_start_tls.duckdb"
+    jit_cache_dir = tmp_path / "cold_start_jit_cache"
+    jit_cache_dir.mkdir(parents=True, exist_ok=True)
+    _build_policy_db(db_path, table_name="policy_cold_t", n_rows=8192)
+
+    q_e5 = (
+        "SELECT "
+        "SUM(((a * 3 + b * 5) - (c * 2)) + "
+        "CASE WHEN a > 20 THEN (b * 2 - 5) ELSE (a * 2 + 1) END) AS s1, "
+        "COUNT(*) AS cnt "
+        "FROM policy_cold_t "
+        "WHERE a > 5 AND b < 90 AND ((a + b + c) % 5) <> 0"
+    )
+    q_expr_jit = (
+        "SELECT id, ((a * 7 + b * 3) - (c * 5) + (a * 11 - b * 2) + (c * 3 + 17)) AS v "
+        "FROM (SELECT id, a, b, c FROM policy_cold_t UNION ALL SELECT id + 8192 AS id, a, b, c FROM policy_cold_t) u "
+        "WHERE (a * 3 + b * 2 - c * 4 + 10) > 5"
+    )
+    oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
+    try:
+        expected = oracle.execute(q_e5).fetchall()
+        expected_expr = oracle.execute(q_expr_jit).fetchall()
+    finally:
+        oracle.close()
+
+    script = (
+        _JIT_STATS_HELPER_SNIPPET
+        + f"""
+db_path = {str(db_path)!r}
+so_path = {str(so_path)!r}
+device = {device!r}
+jit_cache_dir = Path({str(jit_cache_dir)!r})
+q_e5 = {q_e5!r}
+q_expr_jit = {q_expr_jit!r}
+
+# Cold-start: load libtenzza_engine.so directly via ctypes.CDLL and set TLS=1
+# BEFORE opening any Tenzza connection or running any GPU query.
+lib = _load_engine_lib(so_path)
+assert lib.tenzza_runtime_get_disable_specializations_thread() == 0
+lib.tenzza_runtime_set_disable_specializations_thread(1)
+assert lib.tenzza_runtime_get_disable_specializations_thread() == 1
+
+con = tenzza.connect(db_path, mode="gpu", device=device, read_only=True)
+try:
+    con.execute("SET threads = 4")
+    con.execute("SET tenzza_disable_specializations = false")
+    r1 = con.execute(q_e5).fetchall()
+    r2 = con.execute(q_e5).fetchall()
+    r_expr = con.execute(q_expr_jit).fetchall()
+    payload = {{
+        "r1": _enc_rows(r1),
+        "r2": _enc_rows(r2),
+        "r_expr": _enc_rows(r_expr),
+        "tls_after": int(lib.tenzza_runtime_get_disable_specializations_thread()),
+        "stats": _read_stats(lib),
+        "bin_count": len(list(jit_cache_dir.rglob("*.bin"))),
+    }}
+finally:
+    lib.tenzza_runtime_set_disable_specializations_thread(0)
+    con.close()
+
+print("RESULT_JSON:" + json.dumps(payload))
+"""
+    )
+
+    out = _run_isolated_python(
+        script,
+        env_overrides={
+            "TENZZA_E5_FUSED_AGG_MIN_ROWS": "1000",
+            "TENZZA_JIT_DISK_CACHE_DIR": str(jit_cache_dir),
+        },
+    )
+    _assert_rows_equal(_norm_rows(out["r1"]), expected, "cold_start_rtld_noload_r1")
+    _assert_rows_equal(_norm_rows(out["r2"]), expected, "cold_start_rtld_noload_r2")
+    _assert_rows_equal(sorted(_norm_rows(out["r_expr"])), sorted(expected_expr), "cold_start_rtld_noload_expr")
+    assert out["tls_after"] == 1, f"Cold-start caller TLS was clobbered: {out}"
+    st = out["stats"]
+    assert st["cache_hits"] == 0, f"Unexpected cold-start JIT cache_hits: {st}"
+    assert st["cache_misses"] == 0, f"Unexpected cold-start JIT cache_misses: {st}"
+    assert st["async_enqueued"] == 0, f"Unexpected cold-start JIT async_enqueued: {st}"
+    assert st["compile_succeeded"] == 0, f"Unexpected cold-start JIT compile_succeeded: {st}"
+    assert st["resident_modules"] == 0, f"Unexpected cold-start JIT resident_modules: {st}"
+    assert out["bin_count"] == 0, f"Unexpected cold-start JIT disk cache files: {out}"
+
+
+def test_prepared_statement_rebind_under_caller_tls_suppression(tmp_path: Path) -> None:
+    """PREPARE a resident multi-agg query with suppression OFF, then set caller TLS=1 and
+    EXECUTE it: GuardPreparedPolicy must rebind away from cached Tier-2 subtree_multi_agg_spec,
+    and whole-query prepared E5 plans must execute with 0 JIT activity and exact parity.
+    """
+    device = _GPU_DEVICE
+    assert device is not None
+    so_path = PROJECT_ROOT / "engine" / "build" / "libtenzza_engine.so"
+    if not so_path.exists():
+        pytest.skip("libtenzza_engine.so not present")
+
+    db_path = tmp_path / "prepared_rebind_tls.duckdb"
+    jit_cache_dir = tmp_path / "prepared_rebind_jit_cache"
+    jit_cache_dir.mkdir(parents=True, exist_ok=True)
+    _build_policy_db(db_path, table_name="prep_t", n_rows=8192)
+
+    mixed_subtree_sql = (
+        "SELECT g1, c, "
+        "SUM(sv) OVER (ORDER BY g1 ASC ROWS BETWEEN g1 PRECEDING AND CURRENT ROW) AS rolling_s "
+        "FROM ("
+        "  SELECT g1, COUNT(*) AS c, SUM(val) AS sv "
+        "  FROM prep_t GROUP BY g1"
+        ") g ORDER BY g1 LIMIT 20"
+    )
+    gpu_e5_agg_sql = (
+        "SELECT "
+        "(g1 % 7) AS k1, "
+        "COUNT(*) AS cnt, "
+        "SUM(val) AS sv, "
+        "SUM(((a * 3 + b * 5) - (c * 2)) + CASE WHEN a > 20 THEN b ELSE c END) AS se "
+        "FROM prep_t "
+        "WHERE a >= 5 AND b <= 90 "
+        "GROUP BY 1 "
+        "ORDER BY 1"
+    )
+
+    oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
+    try:
+        exp_mixed = oracle.execute(mixed_subtree_sql).fetchall()
+        exp_gpu_agg = oracle.execute(gpu_e5_agg_sql).fetchall()
+    finally:
+        oracle.close()
+
+    script = (
+        _JIT_STATS_HELPER_SNIPPET
+        + f"""
+db_path = {str(db_path)!r}
+so_path = {str(so_path)!r}
+device = {device!r}
+jit_cache_dir = Path({str(jit_cache_dir)!r})
+mixed_subtree_sql = {mixed_subtree_sql!r}
+gpu_e5_agg_sql = {gpu_e5_agg_sql!r}
+
+lib = _load_engine_lib(so_path)
+payload = {{}}
+
+# Part 1: Resident Tier-2 subtree_multi_agg_spec prepared plan rebinds under TLS=1.
+con_auto = tenzza.connect(db_path, mode="auto", device=device, read_only=True)
+try:
+    con_auto.execute("SET threads = 4")
+    con_auto.execute("PREPARE p_mixed AS " + mixed_subtree_sql)
+    r_mixed_off = con_auto.execute("EXECUTE p_mixed").fetchall()
+    st_off = tenzza.status(con_auto)
+
+    lib.tenzza_runtime_set_disable_specializations_thread(1)
+    assert lib.tenzza_runtime_get_disable_specializations_thread() == 1
+
+    r_mixed_on = con_auto.execute("EXECUTE p_mixed").fetchall()
+    st_on = tenzza.status(con_auto)
+    payload["mixed"] = {{
+        "rows_off": _enc_rows(r_mixed_off),
+        "rows_on": _enc_rows(r_mixed_on),
+        "family_off": st_off["operator_family"],
+        "family_on": st_on["operator_family"],
+        "tls_after": int(lib.tenzza_runtime_get_disable_specializations_thread()),
+        "stats": _read_stats(lib),
+    }}
+finally:
+    lib.tenzza_runtime_set_disable_specializations_thread(0)
+    con_auto.close()
+
+# Part 2: Whole-query E5-eligible multi-agg prepared with suppression OFF, executed with TLS=1.
+con_gpu = tenzza.connect(db_path, mode="gpu", device=device, read_only=True)
+try:
+    con_gpu.execute("SET threads = 4")
+    con_gpu.execute("SET tenzza_disable_specializations = false")
+    con_gpu.execute("PREPARE p_gpu_agg AS " + gpu_e5_agg_sql)
+
+    lib.tenzza_runtime_set_disable_specializations_thread(1)
+    assert lib.tenzza_runtime_get_disable_specializations_thread() == 1
+
+    r_gpu_1 = con_gpu.execute("EXECUTE p_gpu_agg").fetchall()
+    r_gpu_2 = con_gpu.execute("EXECUTE p_gpu_agg").fetchall()
+    payload["gpu_agg"] = {{
+        "rows_1": _enc_rows(r_gpu_1),
+        "rows_2": _enc_rows(r_gpu_2),
+        "tls_after": int(lib.tenzza_runtime_get_disable_specializations_thread()),
+        "stats": _read_stats(lib),
+        "bin_count": len(list(jit_cache_dir.rglob("*.bin"))),
+    }}
+finally:
+    lib.tenzza_runtime_set_disable_specializations_thread(0)
+    con_gpu.close()
+
+print("RESULT_JSON:" + json.dumps(payload))
+"""
+    )
+
+    out = _run_isolated_python(
+        script,
+        env_overrides={
+            "TENZZA_GPU_SUBTREE_MIN_ROWS": "1000",
+            "TENZZA_E5_FUSED_AGG_MIN_ROWS": "1000",
+            "TENZZA_JIT_DISK_CACHE_DIR": str(jit_cache_dir),
+        },
+    )
+
+    mx = out["mixed"]
+    _assert_rows_equal(_norm_rows(mx["rows_off"]), exp_mixed, "prepared_mixed_suppression_off")
+    _assert_rows_equal(_norm_rows(mx["rows_on"]), exp_mixed, "prepared_mixed_suppression_on")
+    assert mx["family_off"] == "subtree_grouped_fixed_multi_agg", (
+        f"Expected cached Tier-2 subtree multi-agg before TLS=1, got {mx['family_off']!r}"
+    )
+    assert mx["family_on"] != "subtree_grouped_fixed_multi_agg", (
+        f"Cached Tier-2 subtree multi-agg bypassed TLS=1 rebind guard: {mx}"
+    )
+    assert mx["tls_after"] == 1
+    mx_st = mx["stats"]
+    assert mx_st["cache_hits"] == 0 and mx_st["cache_misses"] == 0
+    assert mx_st["compile_succeeded"] == 0 and mx_st["resident_modules"] == 0
+
+    ga = out["gpu_agg"]
+    _assert_rows_equal(_norm_rows(ga["rows_1"]), exp_gpu_agg, "prepared_gpu_agg_tls_r1")
+    _assert_rows_equal(_norm_rows(ga["rows_2"]), exp_gpu_agg, "prepared_gpu_agg_tls_r2")
+    assert ga["tls_after"] == 1
+    ga_st = ga["stats"]
+    assert ga_st["cache_hits"] == 0, f"Unexpected JIT cache_hits on prepared GPU agg: {ga_st}"
+    assert ga_st["cache_misses"] == 0, f"Unexpected JIT cache_misses on prepared GPU agg: {ga_st}"
+    assert ga_st["async_enqueued"] == 0, f"Unexpected JIT async_enqueued on prepared GPU agg: {ga_st}"
+    assert ga_st["compile_succeeded"] == 0, f"Unexpected JIT compile_succeeded on prepared GPU agg: {ga_st}"
+    assert ga_st["resident_modules"] == 0, f"Unexpected JIT resident_modules on prepared GPU agg: {ga_st}"
+    assert ga["bin_count"] == 0
+
+
+def _build_empty_string_db(db_path: Path, rg_size: int = 1024, num_rgs: int = 4) -> None:
+    """Create a multi-RG table containing empty strings, whitespace-only strings, single-'a'
+    strings, mixed strings, true SQL NULLs, and an ALL_NULL RowGroup across dict & native VARCHAR.
+    """
+    n_rows = rg_size * num_rgs
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        con.execute(
+            """
+            CREATE TABLE empty_str_t (
+                rid INTEGER NOT NULL,
+                s_dict VARCHAR,
+                s_native VARCHAR
+            )
+            """
+        )
+        con.execute(
+            f"""
+            INSERT INTO empty_str_t
+            SELECT
+                i::INTEGER AS rid,
+                CASE
+                    WHEN (i // {rg_size}) = 2 THEN NULL
+                    WHEN i % 7 = 0 THEN NULL
+                    WHEN i % 7 = 1 THEN ''
+                    WHEN i % 7 = 2 THEN '   '
+                    WHEN i % 7 = 3 THEN 'a'
+                    WHEN i % 7 = 4 THEN '  AbC  '
+                    WHEN i % 7 = 5 THEN 'aaa'
+                    ELSE 'hello'
+                END AS s_dict,
+                CASE
+                    WHEN (i // {rg_size}) = 2 THEN NULL
+                    WHEN i % 7 = 0 THEN NULL
+                    WHEN i % 7 = 1 THEN ''
+                    WHEN i % 7 = 2 THEN '   '
+                    WHEN i % 7 = 3 THEN 'a'
+                    WHEN i % 7 = 4 THEN '  Mix_' || CAST(i % 64 AS VARCHAR) || '  '
+                    WHEN i % 7 = 5 THEN 'aaa'
+                    ELSE 'val_' || CAST(i % 80 AS VARCHAR)
+                END AS s_native
+            FROM range({n_rows}) t(i)
+            """
+        )
+        con.execute("CHECKPOINT")
+    finally:
+        con.close()
+
+
+def test_empty_string_validity_preservation_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defensive regression test ensuring empty strings ('', TRIM('   '), LEFT(s, 0),
+    SUBSTRING(s, 999), REPLACE('a', 'a', ''), LOWER(''), UPPER('')) strictly preserve
+    non-NULL validity (val == '', IS NULL == False, OCTET_LENGTH == 0) alongside true SQL
+    NULL across both DuckDB and .tzdb tables and disable_spec=0/1.
+    """
+    device = _GPU_DEVICE
+    assert device is not None
+    ref_db = tmp_path / "empty_str_ref.db"
+    tzdb_shell = tmp_path / "empty_str_tzdb.db"
+    _build_empty_string_db(ref_db, rg_size=1024, num_rgs=4)
+    _export_companion_tzdb(ref_db, tzdb_shell, "empty_str_t", device, rg_size=1024)
+
+    expr_cases = [
+        ("direct_dict", "s_dict"),
+        ("direct_native", "s_native"),
+        ("trim_dict", "TRIM(s_dict)"),
+        ("trim_native", "TRIM(s_native)"),
+        ("left0_dict", "LEFT(s_dict, 0)"),
+        ("left0_native", "LEFT(s_native, 0)"),
+        ("substr999_dict", "SUBSTRING(s_dict, 999)"),
+        ("substr999_native", "SUBSTRING(s_native, 999)"),
+        ("replace_a_empty_dict", "REPLACE(s_dict, 'a', '')"),
+        ("replace_a_empty_native", "REPLACE(s_native, 'a', '')"),
+        ("lower_dict", "LOWER(s_dict)"),
+        ("lower_native", "LOWER(s_native)"),
+        ("upper_dict", "UPPER(s_dict)"),
+        ("upper_native", "UPPER(s_native)"),
+        (
+            "case_literal_replace_a",
+            "CASE WHEN s_dict IS NULL THEN NULL ELSE REPLACE('a', 'a', '') END",
+        ),
+        (
+            "case_literal_lower_empty",
+            "CASE WHEN s_dict IS NULL THEN NULL ELSE LOWER('') END",
+        ),
+        (
+            "case_literal_upper_empty",
+            "CASE WHEN s_dict IS NULL THEN NULL ELSE UPPER('') END",
+        ),
+        (
+            "case_literal_trim_spaces",
+            "CASE WHEN s_dict IS NULL THEN NULL ELSE TRIM('   ') END",
+        ),
+    ]
+
+    proj_queries = [
+        (
+            f"proj_{name}",
+            f"SELECT rid, ({expr}) IS NULL AS is_null, STRLEN({expr}) AS byte_len, "
+            f"({expr}) AS val FROM empty_str_t WHERE rid < 70 ORDER BY rid",
+        )
+        for name, expr in expr_cases
+    ]
+    agg_queries = [
+        (
+            f"agg_{name}",
+            f"SELECT COUNT(*), COUNT({expr}), "
+            f"SUM(CASE WHEN ({expr}) = '' THEN 1 ELSE 0 END), "
+            f"SUM(CASE WHEN ({expr}) IS NULL THEN 1 ELSE 0 END) "
+            f"FROM empty_str_t",
+        )
+        for name, expr in expr_cases[:14]
+    ]
+
+    oracle = duckdb.connect(str(ref_db), read_only=True, config={"threads": "2"})
+    try:
+        exp_proj = {name: oracle.execute(sql).fetchall() for name, sql in proj_queries}
+        exp_agg = {name: oracle.execute(sql).fetchall() for name, sql in agg_queries}
+    finally:
+        oracle.close()
+
+    for disable_spec in ("0", "1"):
+        if disable_spec == "1":
+            monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1")
+        else:
+            monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+        for backend_label, db_path in [("duckdb", ref_db), ("tzdb", tzdb_shell)]:
+            con = tenzza.connect(str(db_path), mode="gpu", device=device, read_only=True)
+            try:
+                for name, sql in proj_queries:
+                    actual = con.execute(sql).fetchall()
+                    expected = exp_proj[name]
+                    ctx = f"{backend_label}/disable_spec={disable_spec}/{name}"
+                    _assert_rows_equal(actual, expected, ctx)
+                    seen_empty = 0
+                    seen_null = 0
+                    for (a_rid, a_null, a_len, a_val), (e_rid, e_null, e_len, e_val) in zip(
+                        actual, expected
+                    ):
+                        assert a_rid == e_rid
+                        if e_val == "":
+                            seen_empty += 1
+                            assert a_null is False, f"{ctx}: rid={a_rid} empty string marked NULL"
+                            assert a_len == 0, f"{ctx}: rid={a_rid} empty string byte_len={a_len}"
+                            assert a_val == "" and a_val is not None and isinstance(a_val, str), (
+                                f"{ctx}: rid={a_rid} expected strict '' got {a_val!r}"
+                            )
+                        elif e_val is None:
+                            seen_null += 1
+                            assert a_null is True, f"{ctx}: rid={a_rid} NULL marked non-NULL"
+                            assert a_len is None, f"{ctx}: rid={a_rid} NULL byte_len={a_len}"
+                            assert a_val is None, f"{ctx}: rid={a_rid} expected None got {a_val!r}"
+                    assert seen_empty > 0, f"{ctx}: test saw 0 empty-string rows"
+                    assert seen_null > 0, f"{ctx}: test saw 0 NULL rows"
+
+                for name, sql in agg_queries:
+                    actual = con.execute(sql).fetchall()
+                    _assert_rows_equal(
+                        actual,
+                        exp_agg[name],
+                        f"{backend_label}/disable_spec={disable_spec}/{name}",
+                    )
+            finally:
+                con.close()

@@ -6,6 +6,7 @@
 
 #include "abi/engine_loader.hpp"
 #include "abi/ops_dispatch.hpp"
+#include "abi/primitives_loader.hpp"
 #include "planner/fragment_tpch_ops.hpp"
 #include "tenzza_execution_mode.hpp"
 
@@ -1121,7 +1122,8 @@ int32_t TryDispatchSortMultiKeyExprFiltered(
     // `tenzza_sort_tiny_alu_topn` FIRST when specializations are enabled and no other sort
     // variant is forced; fall back seamlessly to `tenzza_sort_multi_key_expr_filtered` on
     // TENZZA_SORT_ERR_UNSUPPORTED.
-    const bool spec_disabled = IsTenzzaSpecializationsDisabledEnv();
+    const bool spec_disabled =
+        IsTenzzaSpecializationsDisabledEnv() || IsNativeDisableSpecializationsThreadActive();
     const char *force_env = std::getenv("TENZZA_FORCE_VARIANT");
     const bool force_other = (force_env != nullptr && force_env[0] != '\0' &&
                               std::strcmp(force_env, "sort.tiny_alu_topn") != 0);

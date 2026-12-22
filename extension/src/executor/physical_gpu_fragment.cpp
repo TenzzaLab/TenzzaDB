@@ -5,6 +5,7 @@
 #include "executor/physical_gpu_fragment.hpp"
 
 #include "abi/ops_dispatch.hpp"
+#include "abi/primitives_loader.hpp"
 #include "executor/explain_analyze.hpp"
 #include "executor/fragment_subtree_multi_agg.hpp"
 #include "executor/table_cache_invalidation.hpp"
@@ -1375,6 +1376,9 @@ PhysicalGpuFragmentSource::ExtraSourceParams(GlobalSourceState & /*gstate*/,
 
 unique_ptr<GlobalSourceState>
 PhysicalGpuFragmentSource::GetGlobalSourceState(ClientContext &context) const {
+    if (hook_state && IsNativeDisableSpecializationsThreadActive()) {
+        hook_state->SetCallerDisableSpecializations(true);
+    }
     auto stats_state = hook_state ? hook_state->GetOrCreateStorageStatsState()
                                   : shared_ptr<TenzzaStorageStatsState>();
     ScopedStorageStatsContext stats_guard(stats_state.get());

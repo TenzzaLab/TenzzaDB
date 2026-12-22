@@ -217,9 +217,22 @@ bool IsTenzzaSpecializationsDisabled(const ClientContext &client) {
         return true;
     }
     Value value;
-    return const_cast<ClientContext &>(client).TryGetCurrentSetting(
-               "tenzza_disable_specializations", value) &&
-           !value.IsNull() && BooleanValue::Get(value);
+    if (const_cast<ClientContext &>(client).TryGetCurrentSetting(
+            "tenzza_disable_specializations", value) &&
+        !value.IsNull() && BooleanValue::Get(value)) {
+        return true;
+    }
+    if (IsNativeDisableSpecializationsThreadActive()) {
+        return true;
+    }
+    if (client.registered_state) {
+        auto hook_state =
+            client.registered_state->Get<TenzzaClientContextState>("tenzza_optimizer_hook");
+        if (hook_state && hook_state->IsCallerDisableSpecializationsActive()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 void RegisterTenzzaExecutionOptions(DatabaseInstance &database) {

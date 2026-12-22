@@ -298,6 +298,11 @@ struct PrimitivesApiTable {
 // NEVER triggers dlopen.
 bool IsPrimitivesEngineLoadedNow();
 
+// Non-loading thread-local check for tenzza_runtime_get_disable_specializations_thread().
+// Uses the cached PrimitivesApiTable fast path when already loaded; otherwise probes
+// already-mapped engine libraries via RTLD_NOLOAD (never loads libtenzza_engine).
+bool IsNativeDisableSpecializationsThreadActive();
+
 // Lazily resolves primitives, device helpers, and GPU codec symbols from libtenzza_engine.{so,dylib}.
 const PrimitivesApiTable &GetPrimitivesApi();
 

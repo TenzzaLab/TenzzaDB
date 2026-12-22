@@ -36,7 +36,7 @@ CLICKBENCH_SUITE ?= 0
 
 PYTEST_QUICK_TESTS ?= tests/
 
-.PHONY: help setup build build-release-fatbin build-server verify-packaging lint 	verify-differential verify-quick verify-full verify-nightly verify-weekly 	test bench-clickbench clean
+.PHONY: help setup build build-release-fatbin build-server verify-packaging lint 	verify-differential verify-quick verify-full verify-nightly verify-weekly 	verify-gpu-safety verify-general-bank verify-storage-truth 	test bench-clickbench clean
 
 help:
 	@printf '%s\n' \
@@ -57,6 +57,9 @@ help:
 		'                           variants, chaos, generalization, and TPC-H workloads.' \
 		'  make verify-nightly      Tier 3 (~30-45m): verify-full + SQLGlot mutations, guided fuzz, 3-way cover, ddmin.' \
 		'  make verify-weekly       Tier 4 (~60m): 1M-row multi-thread (1,4,8,16) throughput/physical + 100M perf_gate.' \
+		'  make verify-gpu-safety   Run isolated compute-sanitizer (memcheck/synccheck/racecheck) hazard sentinels.' \
+		'  make verify-general-bank Run graduated general-workload regression bank (verification/workloads/general_bank/).' \
+		'  make verify-storage-truth Run four-store snapshot truth and SIP/empty-string metamorphic suites.' \
 		'  make test                Alias for make verify-quick.' \
 		'  make bench-clickbench    Run ClickBench verification (DB=<path.duckdb>, CLICKBENCH_SUITE=1, or bounded suite).' \
 		'  make clean               Remove engine/build*, engine/server/build, extension/build, and .pytest_cache.'
@@ -125,17 +128,22 @@ verify-quick:
 	$(PYTHON) -m pytest -q verification/variants/
 
 verify-full:
-	$(CTEST) --test-dir extension/build/release/extension/tenzza --output-on-failure
+	$(CTEST) --test-dir extension/build/release/extension/tenzza --output-on-failure --no-tests=error
 	$(PYTHON) -m pytest -q tests/
+	$(PYTHON) -m pytest -q verification/tests/
 	$(MAKE) verify-differential SQL_ARGS="--device $(SQL_DEVICE) --suite full --profiles uniform,skew,nulls,empty,wide,nonfinite --rows 257 --seeds $(SQL_SEED) --rounds 24"
 	$(PYTHON) -m verification.plan_fuzz.plan_fuzzer --device $(SQL_DEVICE) --seed $(SQL_SEED) --rows 4096 --queries 16
 	$(PYTHON) -m verification.plan_fuzz.subplan_equiv --device $(SQL_DEVICE) --seed $(SQL_SEED)
-	$(PYTHON) -m pytest -q verification/variants/ verification/chaos/ verification/generalization/ verification/workloads/tpch/
+	$(PYTHON) -m pytest -q verification/variants/ verification/chaos/ verification/generalization/ verification/storage/ verification/workloads/tpch/
 
 verify-nightly:
 	$(MAKE) verify-full SQL_DEVICE="$(SQL_DEVICE)" SQL_SEED="$(SQL_SEED)"
-	$(MAKE) verify-differential SQL_ARGS="--device $(SQL_DEVICE) --suite full --sqlglot --mutations 32 --guided 8 --profiles uniform,skew,nulls --seeds $(SQL_SEED) --cover-strength 3 --budgets 0,256 --reduce 2"
+	$(MAKE) verify-differential SQL_ARGS="--device $(SQL_DEVICE) --suite full --sqlglot --mutations 32 --guided 8 --profiles uniform,skew,nulls --seeds $(SQL_SEED) --cover-strength 3 --budgets 0,256 --reduce 2 --require-coverage"
 
+# NOTE: verify-weekly enables --physical, whose compare_pairs() marks structurally
+# identical pairs (e.g. strict vs auto when native succeeds, natural == forced variant,
+# fusion auto vs on) as NOT_TRIGGERED; passing --require-coverage here would fail closed
+# on runner.py:302 until physical pair expectations distinguish identical-path pairs.
 verify-weekly:
 	$(MAKE) verify-differential SQL_ARGS="--device $(SQL_DEVICE) --families throughput,targeted --suite fixed --rows 1048576 --threads 1,4,8,16 --budgets 0,256 --physical --repeat 4 --seeds $(SQL_SEED)"
 	@if [ -n "$(PERF_GATE_ARGS)" ]; then \
@@ -143,6 +151,15 @@ verify-weekly:
 	else \
 		echo "NOTE: pass PERF_GATE_ARGS='--report-43q ... --report-39q ... --report-random-30q ...' to run 100M gate_check."; \
 	fi
+
+verify-gpu-safety:
+	$(PYTHON) -m verification.safety.run --device $(SQL_DEVICE)
+
+verify-general-bank:
+	$(PYTHON) -m verification.workloads.general_bank.run --device $(SQL_DEVICE)
+
+verify-storage-truth:
+	$(PYTHON) -m pytest -q verification/storage/test_four_store_truth.py verification/generalization/test_sip_and_empty_string_metamorphic.py
 
 test: verify-quick
 

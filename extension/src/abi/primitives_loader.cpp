@@ -245,6 +245,45 @@ bool IsPrimitivesEngineLoadedNow() {
     return g_primitives_engine_loaded.load(std::memory_order_acquire);
 }
 
+bool IsNativeDisableSpecializationsThreadActive() {
+    if (IsPrimitivesEngineLoadedNow()) {
+        const PrimitivesApiTable &api = GetPrimitivesApi();
+        if (api.runtime_get_disable_specializations_thread != nullptr) {
+            return api.runtime_get_disable_specializations_thread() != 0u;
+        }
+        return false;
+    }
+#if !defined(_WIN32)
+    typedef decltype(&tenzza_runtime_get_disable_specializations_thread) GetDisableSpecFn;
+#ifdef RTLD_NOLOAD
+    const std::vector<std::string> candidates = BuildEngineLibraryCandidates(
+        reinterpret_cast<const void *>(&GetPrimitivesApi), true);
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        void *h = dlopen(candidates[i].c_str(), RTLD_LAZY | RTLD_NOLOAD);
+        if (h != nullptr) {
+            GetDisableSpecFn fn = ResolveSym<GetDisableSpecFn>(
+                h, "tenzza_runtime_get_disable_specializations_thread");
+            if (fn != nullptr) {
+                const uint32_t val = fn();
+                dlclose(h);
+                return val != 0u;
+            }
+            dlclose(h);
+        }
+    }
+#endif
+    void *raw = dlsym(RTLD_DEFAULT, "tenzza_runtime_get_disable_specializations_thread");
+    if (raw != nullptr) {
+        GetDisableSpecFn fn = nullptr;
+        std::memcpy(&fn, &raw, sizeof(fn));
+        if (fn != nullptr) {
+            return fn() != 0u;
+        }
+    }
+#endif
+    return false;
+}
+
 const PrimitivesApiTable &GetPrimitivesApi() {
     PrimitivesLoaderState &state = GetPrimitivesLoaderState();
     std::lock_guard<std::mutex> guard(state.mu);

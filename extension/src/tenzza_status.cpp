@@ -379,6 +379,8 @@ void TenzzaClientContextState::QueryBegin(ClientContext &) {
     }
     current_query_epoch = query_epoch_sequence;
     prepared_policy_proof = TenzzaPreparedPolicyProof();
+    caller_disable_specializations.store(IsNativeDisableSpecializationsThreadActive(),
+                                         std::memory_order_release);
     InvalidateOptimizerPlanningLocked();
 }
 
@@ -391,6 +393,7 @@ void TenzzaClientContextState::QueryEnd(ClientContext &,
     InvalidateOptimizerPlanningLocked();
     current_query_epoch = 0;
     prepared_policy_proof = TenzzaPreparedPolicyProof();
+    caller_disable_specializations.store(false, std::memory_order_release);
 }
 
 bool TenzzaClientContextState::CanRequestRebind() {

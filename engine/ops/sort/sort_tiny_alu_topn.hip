@@ -182,6 +182,18 @@ extern "C" int32_t tenzza_sort_tiny_alu_topn(
         return TENZZA_SORT_ERR_UNSUPPORTED;
     }
     if (tenzza::runtime::IsActiveThreadCancelled()) return TENZZA_ERR_CANCELLED;
+    if (tenzza::runtime::IsSpecializationsDisabledEffective(nullptr)) {
+        return TENZZA_SORT_ERR_UNSUPPORTED;
+    }
+    if (key_expr_progs_or_null != nullptr) {
+        for (uint32_t k = 0u; k < plan->num_keys; ++k) {
+            if (key_expr_progs_or_null[k] != nullptr &&
+                (key_expr_progs_or_null[k]->flags & TENZZA_EXPR_FLAG_DISABLE_SPECIALIZATIONS) !=
+                    0u) {
+                return TENZZA_SORT_ERR_UNSUPPORTED;
+            }
+        }
+    }
 
     const int32_t drc = ValidateDevice(device_id);
     if (drc != TENZZA_SORT_OK) return drc;

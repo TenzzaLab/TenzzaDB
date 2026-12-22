@@ -2176,10 +2176,11 @@ DeviceTable ExecuteLimitNode(ExecRuntimeState &state, const ExecNode &node) {
 }
 
 DeviceTable ExecuteDistinctNode(ExecRuntimeState &state, const ExecNode &node) {
+    const bool has_distinct_order_by = !node.orders.empty();
     // A2.8b (1): Plain DISTINCT -> synthesize 0-agg AGGREGATE and dispatch
     // `TryExecuteFusedExprAggregate` (fallback: `ExecuteAggregateNodeImpl`), unlocking whole-stage
     // E5 Scan -> Filter -> Expr -> Distinct, ZoneMap pruning, Mode F0 bitmask, 1..8 keys, Dict-Lift.
-    if (!state.disable_specializations) {
+    if (!state.disable_specializations && !has_distinct_order_by) {
         DeviceTable plain_dist_out;
         if (TryExecutePlainDistinctAsFusedAgg(state, node, plain_dist_out)) {
             return plain_dist_out;
@@ -2199,6 +2200,35 @@ DeviceTable ExecuteDistinctNode(ExecRuntimeState &state, const ExecNode &node) {
     EnsureHostTableUploadedToGpu(state, input);
     if (input.row_count == 0ULL) {
         return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
+    }
+    if (has_distinct_order_by) {
+        if (input.has_filter_bitmask) {
+            EnsureCompactedOnGpu(input, state.device_id);
+            if (input.row_count == 0ULL) {
+                return MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
+                                                state.device_id);
+            }
+        }
+        if (input.row_count > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+            throw NotImplementedException("DISTINCT ON with ORDER BY exceeds 2B rows on GPU");
+        }
+        ExecNode sort_node;
+        sort_node.kind = ExecNodeKind::ORDER_BY;
+        sort_node.output_types = node.children[0]->output_types;
+        sort_node.output_bindings = input.bindings;
+        sort_node.orders.reserve(node.orders.size());
+        for (size_t i = 0u; i < node.orders.size(); ++i) {
+            ExecOrderSpec spec;
+            spec.type = node.orders[i].type;
+            spec.null_order = node.orders[i].null_order;
+            spec.expression = node.orders[i].expression->Copy();
+            sort_node.orders.push_back(std::move(spec));
+        }
+        input = ExecuteSortOrTopNOnTable(state, sort_node, std::move(input));
+        if (input.row_count == 0ULL) {
+            return MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
+                                            state.device_id);
+        }
     }
 
     if (node.expressions.empty()) {
@@ -2279,12 +2309,25 @@ DeviceTable ExecuteDistinctNode(ExecRuntimeState &state, const ExecNode &node) {
     }
     std::vector<TenzzaAggSpec> agg_specs(1);
     std::memset(&agg_specs[0], 0, sizeof(TenzzaAggSpec));
-    agg_specs[0].agg_op = TENZZA_AGG_OP_COUNT_STAR;
-
     std::vector<LogicalType> agg_types;
-    agg_types.push_back(LogicalType::BIGINT);
     std::vector<TenzzaDType> agg_dtypes;
-    agg_dtypes.push_back(TENZZA_DTYPE_I64);
+    if (has_distinct_order_by) {
+        DeviceColumn row_idx_col;
+        row_idx_col.logical_type = LogicalType::INTEGER;
+        row_idx_col.dtype = TENZZA_DTYPE_I32;
+        row_idx_col.row_count = input.row_count;
+        row_idx_col.device_id = state.device_id;
+        row_idx_col.data = MakeArangeI32OnGpu(0LL, input.row_count, state.device_id);
+        agg_specs[0].agg_op = TENZZA_AGG_OP_MIN;
+        agg_specs[0].value_col_idx = static_cast<uint32_t>(key_table.columns.size());
+        key_table.columns.push_back(std::move(row_idx_col));
+        agg_types.push_back(LogicalType::INTEGER);
+        agg_dtypes.push_back(TENZZA_DTYPE_I32);
+    } else {
+        agg_specs[0].agg_op = TENZZA_AGG_OP_COUNT_STAR;
+        agg_types.push_back(LogicalType::BIGINT);
+        agg_dtypes.push_back(TENZZA_DTYPE_I64);
+    }
     std::vector<uint64_t> agg_vcaps;
     agg_vcaps.push_back(0ULL);
 
@@ -2311,7 +2354,9 @@ DeviceTable ExecuteDistinctNode(ExecRuntimeState &state, const ExecNode &node) {
         return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
     }
 
-    DeviceTable out = GatherTable(input, d_rep_row_ids.As<int32_t>(),
+    const int32_t *gather_row_ids =
+        has_distinct_order_by ? out_agg_cols[0].data.As<int32_t>() : d_rep_row_ids.As<int32_t>();
+    DeviceTable out = GatherTable(input, gather_row_ids,
                                         res_desc.out_num_groups, false, state.device_id);
     out.bindings = node.output_bindings;
     return out;

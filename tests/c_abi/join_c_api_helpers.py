@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
 from pathlib import Path
 import re
 import struct
@@ -21,7 +22,24 @@ import numpy as np
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-ENGINE_LIB = REPO_ROOT / "engine" / "build" / "libtenzza_engine.so"
+
+
+def _engine_library_name() -> str:
+    if sys.platform == "darwin":
+        return "libtenzza_engine.dylib"
+    if sys.platform.startswith("win"):
+        return "tenzza_engine.dll"
+    return "libtenzza_engine.so"
+
+
+def _resolve_engine_lib() -> Path:
+    env_lib = os.environ.get("TENZZA_ENGINE_LIBRARY", "").strip()
+    if env_lib:
+        return Path(env_lib).expanduser().resolve()
+    return REPO_ROOT / "engine" / "build" / _engine_library_name()
+
+
+ENGINE_LIB = _resolve_engine_lib()
 
 # TenzzaJoinStatus
 TENZZA_JOIN_OK = 0
@@ -360,14 +378,14 @@ assert ctypes.sizeof(TenzzaAggResultDesc) == 64
 
 
 # ---------------------------------------------------------------------------
-# GPU Runtime Helper (backed by libtenzza_engine.so portable device C ABI)
+# GPU Runtime Helper (backed by libtenzza_engine.{so,dylib,dll} portable device C ABI)
 # ---------------------------------------------------------------------------
 
 
 class GpuRuntime:
     def __init__(self, engine_lib_path: Path) -> None:
         if not engine_lib_path.is_file():
-            pytest.skip(f"libtenzza_engine.so not built at {engine_lib_path}")
+            pytest.skip(f"{engine_lib_path.name} not built at {engine_lib_path}")
         self.engine = ctypes.CDLL(str(engine_lib_path), mode=ctypes.RTLD_LOCAL)
         self._bind_join_symbols()
         self._bind_runtime_symbols()

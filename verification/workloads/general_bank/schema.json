@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tenzzadb.dev/schemas/general_bank_manifest_entry.schema.json",
+  "title": "TenzzaDB Graduated General Bank Manifest Entry",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "round_id",
+    "tier",
+    "dataset_recipe",
+    "family",
+    "sql_path",
+    "oracle",
+    "compare_mode",
+    "must_execute_on_gpu",
+    "tags",
+    "promoted_at"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_.-]{2,95}$",
+      "description": "Globally unique case identifier across manifest.jsonl."
+    },
+    "round_id": {
+      "type": "string",
+      "pattern": "^r[0-9]{3}_[a-z0-9_]+$",
+      "description": "Graduation round directory identifier (e.g., r000_seed, r003_blind500)."
+    },
+    "tier": {
+      "type": "string",
+      "enum": [
+        "clickbench_100m",
+        "tpch_sf1",
+        "synthetic"
+      ],
+      "description": "Workload tier determining dataset provisioning."
+    },
+    "dataset_recipe": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_]{1,63}$",
+      "description": "Registered synthetic recipe key in recipes.py, or tpch_sf1 / clickbench_100m."
+    },
+    "family": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_]{1,63}$",
+      "description": "Query / stress family classification."
+    },
+    "sql_path": {
+      "type": "string",
+      "pattern": "^rounds/r[0-9]{3}_[a-z0-9_]+/[a-z0-9][a-z0-9_.-]+\\.sql$",
+      "description": "Relative POSIX path inside general_bank/ pointing to a single-statement .sql file."
+    },
+    "oracle": {
+      "type": "string",
+      "enum": [
+        "duckdb_cpu",
+        "clickhouse"
+      ],
+      "description": "Reference ground-truth oracle engine for certification."
+    },
+    "compare_mode": {
+      "type": "string",
+      "enum": [
+        "exact",
+        "unordered",
+        "float_tol"
+      ],
+      "description": "Row comparison policy: exact ordered, unordered multiset, or float tolerance."
+    },
+    "must_execute_on_gpu": {
+      "type": "boolean",
+      "description": "When true, requires 0 CPU fallbacks and native_query_executions > 0."
+    },
+    "tags": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9_.-]{0,47}$"
+      },
+      "description": "Searchable classification tags."
+    },
+    "promoted_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}Z)?$",
+      "description": "UTC ISO-8601 date or timestamp when this query graduated."
+    }
+  }
+}

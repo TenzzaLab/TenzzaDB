@@ -1,6 +1,9 @@
 """M7.1 JIT dispatch, cache reuse and fixed-width E3/E4 parity."""
 
 import ctypes as ct
+import os
+from pathlib import Path
+import sys
 import threading
 import time
 
@@ -8,7 +11,59 @@ import numpy as np
 import pytest
 
 from tests.c_abi import test_expr_e3_e4_c_api as vm
-from tests.c_abi.test_expr_e3_e4_c_api import expr_lib, gpu
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _engine_library_name() -> str:
+    if sys.platform == "darwin":
+        return "libtenzza_engine.dylib"
+    if sys.platform.startswith("win"):
+        return "tenzza_engine.dll"
+    return "libtenzza_engine.so"
+
+
+def _resolve_engine_lib() -> Path:
+    env_lib = os.environ.get("TENZZA_ENGINE_LIBRARY", "").strip()
+    if env_lib:
+        return Path(env_lib).expanduser().resolve()
+    return REPO_ROOT / "engine" / "build" / _engine_library_name()
+
+
+ENGINE_LIB = _resolve_engine_lib()
+
+
+@pytest.fixture(scope="module")
+def expr_lib() -> ct.CDLL:
+    assert "torch" not in sys.modules, "test module must never import torch"
+    if not ENGINE_LIB.is_file():
+        pytest.skip(f"Missing {ENGINE_LIB}; build native library first")
+    lib = ct.CDLL(str(ENGINE_LIB))
+    sig = [
+        ct.POINTER(vm.TenzzaExprProgramDesc),
+        ct.POINTER(vm.TenzzaColumnView),
+        ct.c_uint32,
+        ct.c_void_p,
+        ct.c_uint32,
+        ct.POINTER(vm.TenzzaColumnView),
+        ct.c_int32,
+    ]
+    lib.tenzza_expr_eval_vm.argtypes = sig
+    lib.tenzza_expr_eval_vm.restype = ct.c_int32
+    lib.tenzza_expr_eval_microtile.argtypes = sig
+    lib.tenzza_expr_eval_microtile.restype = ct.c_int32
+    return lib
+
+
+@pytest.fixture
+def gpu(expr_lib: ct.CDLL):
+    rt = vm.GpuRuntime(expr_lib)
+    if rt.device_count() <= 0:
+        pytest.skip("No GPU device available")
+    try:
+        yield rt
+    finally:
+        rt.free_all()
 
 
 HIT_EXECUTED = 0

@@ -116,6 +116,8 @@ public:
     std::shared_ptr<ParquetDirectAdapter> GetFileAdapter(size_t file_idx) const;
     bool ResolveBlockToFileRowGroup(uint32_t block_idx, size_t &file_idx_out,
                                     uint32_t &local_rg_out) const;
+    bool GetBlockFileRowOrigin(uint32_t block_idx, size_t &file_idx_out,
+                               uint64_t &local_row_start_out) const;
     bool GetColumnMapping(size_t file_idx, uint32_t logical_col_idx,
                           MultiFileColumnMapping &out) const;
     const std::vector<std::string> &LogicalColumnNames() const { return logical_names_; }

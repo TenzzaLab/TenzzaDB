@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "default_tools": [
+    "memcheck",
+    "synccheck",
+    "racecheck"
+  ],
+  "optional_tools": [
+    "initcheck"
+  ],
+  "default_timeout_sec": 180,
+  "triggers": [
+    {
+      "id": "fast_pairs_join_race",
+      "category": "join_probe",
+      "description": "CoreProbeFastPairsKernel 1:1 and 1:N multi-match with bt == st_rows boundary",
+      "min_native_executions": 3,
+      "must_execute_on_gpu": true,
+      "required_variants_any": []
+    },
+    {
+      "id": "tzdb_varchar_decode_race",
+      "category": "storage_tzdb",
+      "description": "BatchDecodeVarcharByteSplitCodesKernel and FcDict multi-RG .tzdb GPU decode",
+      "min_native_executions": 3,
+      "must_execute_on_gpu": true,
+      "required_variants_any": []
+    },
+    {
+      "id": "preagg_inline128_race",
+      "category": "agg_smem_preagg",
+      "description": "A4SmemPreAggInline128Kernel and lookupSmem128 2-limb colliding keys",
+      "min_native_executions": 2,
+      "must_execute_on_gpu": true,
+      "required_variants_any": []
+    },
+    {
+      "id": "e5_dogqc_refill_and_dec128",
+      "category": "e5_fused_agg",
+      "description": "DogQC Lane Refill at 0/low/191/192/193/high survival + E5 DECIMAL128_MUL + atomicMinMaxI128",
+      "min_native_executions": 7,
+      "must_execute_on_gpu": true,
+      "required_variants_any": []
+    },
+    {
+      "id": "e5_mode_f0_and_sip_bloom",
+      "category": "e5_filter_sip_starjoin",
+      "description": "Mode F0 filter + in_bits pushdown + SIP Bloom + StarJoin ZeroMat 1:N skew",
+      "min_native_executions": 3,
+      "must_execute_on_gpu": true,
+      "required_variants_any": []
+    },
+    {
+      "id": "sort_window_topn_setop_parquet",
+      "category": "general_ops_and_parquet",
+      "description": "German strings sort/join, Window+QUALIFY, Agg+HAVING+TopN, Hash INTERSECT/EXCEPT, Parquet V1/V2/BSS GPU decode, DuckDB DataTable::Fetch RowId point-fetch",
+      "min_native_executions": 11,
+      "must_execute_on_gpu": true,
+      "required_variants_any": []
+    }
+  ]
+}

@@ -15,6 +15,7 @@
 #include "planner/gpu_fusion_boundary_planner.hpp"
 #include "storage/tzdb_store.hpp"
 #include "storage/tzdb_table_function.hpp"
+#include "abi/primitives_loader.hpp"
 #include "tenzza_execution_mode.hpp"
 
 #include "duckdb/common/string_util.hpp"
@@ -1898,6 +1899,7 @@ void AnnotateExecTreeRecursive(ExecNode &node,
                                int32_t device_id,
                                const GpuHardwareCostProfile &hw,
                                const DagCtePlanSummary &dag_summary,
+                               bool spec_disabled,
                                GpuPostOptStats &stats,
                                int depth) {
     if (depth > 128) {
@@ -1905,20 +1907,21 @@ void AnnotateExecTreeRecursive(ExecNode &node,
     }
     for (size_t c = 0u; c < node.children.size(); ++c) {
         if (node.children[c]) {
-            AnnotateExecTreeRecursive(*node.children[c], device_id, hw, dag_summary, stats,
-                                      depth + 1);
+            AnnotateExecTreeRecursive(*node.children[c], device_id, hw, dag_summary,
+                                      spec_disabled, stats, depth + 1);
         }
     }
 
     const GpuCostEstimate est = EstimateExecTreeGpuCost(node, device_id);
     node.opt_estimated_vram_bytes = est.estimated_vram_bytes;
 
-    const bool spec_disabled = IsTenzzaSpecializationsDisabledEnv();
+    node.opt_prefer_zeromat_star = false;
     if (!spec_disabled && node.kind == ExecNodeKind::AGGREGATE &&
         ShouldMarkStarZeroMatOnAgg(hw, node)) {
         node.opt_prefer_zeromat_star = true;
         ++stats.star_zeromat_marked;
     }
+    node.opt_prefer_sip_pushdown = false;
     if (!spec_disabled && node.kind == ExecNodeKind::COMPARISON_JOIN &&
         ShouldMarkSipOnJoin(hw, node)) {
         node.opt_prefer_sip_pushdown = true;
@@ -2196,10 +2199,12 @@ void RunExecTreePostOptimizer(ExecNode &root,
 
     const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(device_id);
     const DagCtePlanSummary dag_summary = AnalyzeExecTreeForDagCte(root);
-    AnnotateExecTreeRecursive(root, device_id, hw, dag_summary, local_stats, 0);
+    const bool eff_disable_spec = disable_specializations ||
+                                  IsTenzzaSpecializationsDisabledEnv() ||
+                                  IsNativeDisableSpecializationsThreadActive();
+    AnnotateExecTreeRecursive(root, device_id, hw, dag_summary, eff_disable_spec, local_stats, 0);
 
     GpuFusionBoundaryStats fb_stats;
-    const bool eff_disable_spec = disable_specializations || IsTenzzaSpecializationsDisabledEnv();
     RunGpuFusionBoundaryPlanner(root, hw, dag_summary, eff_disable_spec, forced_variant, &fb_stats);
     local_stats.pipeline_stages_sliced = fb_stats.pipeline_stages_sliced;
     local_stats.fusion_boundaries_classified =

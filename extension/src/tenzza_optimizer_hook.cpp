@@ -800,6 +800,33 @@ void CaptureOptimizedPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOper
     }
 }
 
+bool PhysicalPlanContainsSubtreeMultiAgg(const PhysicalOperator &op) {
+    if (const auto *src = dynamic_cast<const PhysicalGpuFragmentSource *>(&op)) {
+        const auto &plan = src->GetFragmentPlan();
+        if (plan && plan->subtree_multi_agg_spec) {
+            return true;
+        }
+    }
+    if (op.type == PhysicalOperatorType::PREPARE) {
+        const auto &prepare = op.Cast<PhysicalPrepare>();
+        if (prepare.prepared && prepare.prepared->physical_plan &&
+            PhysicalPlanContainsSubtreeMultiAgg(prepare.prepared->physical_plan->Root())) {
+            return true;
+        }
+        return false;
+    }
+    if (op.type == PhysicalOperatorType::EXECUTE) {
+        return PhysicalPlanContainsSubtreeMultiAgg(op.Cast<PhysicalExecute>().plan);
+    }
+    const auto kids = op.GetChildren();
+    for (size_t i = 0; i < kids.size(); ++i) {
+        if (PhysicalPlanContainsSubtreeMultiAgg(kids[i].get())) {
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 RebindQueryInfo TenzzaClientContextState::GuardPreparedPolicy(
@@ -811,6 +838,10 @@ RebindQueryInfo TenzzaClientContextState::GuardPreparedPolicy(
     if (PhysicalPlanContainsGpuFragment(root) || PhysicalPlanContainsTzdbCpuSource(root)) {
         if (GetTenzzaExecutionMode(context) == TenzzaExecutionMode::DUCKDB ||
             !TenzzaHookEnabledForConnection(context)) {
+            return RebindQueryInfo::ATTEMPT_TO_REBIND;
+        }
+        if (IsTenzzaSpecializationsDisabled(context) &&
+            PhysicalPlanContainsSubtreeMultiAgg(root)) {
             return RebindQueryInfo::ATTEMPT_TO_REBIND;
         }
         return current_rebind;

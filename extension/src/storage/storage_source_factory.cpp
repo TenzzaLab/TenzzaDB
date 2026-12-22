@@ -259,13 +259,17 @@ unique_ptr<CompressedStorageSource> CreateForParquetScan(const LogicalGet &get,
         if (cidx.IsEmptyColumn()) {
             continue;
         }
-        if (cidx.IsVirtualColumn()) {
-            return FailPtr(fail_reason, "virtual column projected in parquet LogicalGet");
-        }
         if (cidx.HasChildren()) {
             return FailPtr(fail_reason, "nested subfield projected in parquet LogicalGet");
         }
         const idx_t primary = cidx.GetPrimaryIndex();
+        if (cidx.IsVirtualColumn()) {
+            if (primary == MultiFileReader::COLUMN_IDENTIFIER_FILE_INDEX ||
+                primary == MultiFileReader::COLUMN_IDENTIFIER_FILE_ROW_NUMBER) {
+                continue;
+            }
+            return FailPtr(fail_reason, "virtual column projected in parquet LogicalGet");
+        }
         if (get.virtual_columns.find(primary) != get.virtual_columns.end()) {
             return FailPtr(fail_reason, "virtual column projected in parquet LogicalGet");
         }
