@@ -552,6 +552,13 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
                     }
                 }
             }
+            for (const auto &tf_entry : get.table_filters.filters) {
+                if (tf_entry.first < get.returned_types.size() &&
+                    !ValidateSupportedTypeAndCollation(get.returned_types[tf_entry.first],
+                                                       fail_reason)) {
+                    return nullptr;
+                }
+            }
             return node;
         }
 
@@ -761,6 +768,9 @@ shared_ptr<ExecNode> LowerNodeRecursive(ClientContext &context, const LogicalOpe
         shared_ptr<ExecNode> child = LowerNodeRecursive(context, *op.children[0], fail_reason);
         if (!child) {
             return nullptr;
+        }
+        if (child->kind == ExecNodeKind::DIRECT_STORAGE_SCAN && !node->expressions.empty()) {
+            PushFilterExpressionsToDirectStorageScan(*child, node->expressions);
         }
         node->children.push_back(std::move(child));
         return node;

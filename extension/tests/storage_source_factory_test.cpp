@@ -293,15 +293,22 @@ void TestParquetDispatchAndGuards(const std::string &tmp_dir) {
             });
     }
 
-    // 3. Fail-closed on multi-file parquet scan
+    // 3. Local multi-file parquet scan succeeds via ParquetMultiFileAdapter
     WithPlannedLogicalGet(
-        con, "SELECT * FROM read_parquet(['" + pq1 + "', '" + pq2 + "'])",
+        con, "SELECT c_id FROM read_parquet(['" + pq1 + "', '" + pq2 + "'])",
         [](ClientContext &ctx, const LogicalGet &get) {
             std::string reason;
             unique_ptr<CompressedStorageSource> src =
                 StorageSourceFactory::CreateForLogicalGet(ctx, get, &reason);
-            CHECK_TRUE(!src && !reason.empty(),
-                       "multi-file read_parquet must fail closed with reason");
+            CHECK_TRUE(src != nullptr,
+                       "local multi-file read_parquet should succeed: " + reason);
+            if (src) {
+                CHECK_TRUE(src->BackendKind() == StorageBackendKind::PARQUET,
+                           "multi-file backend == PARQUET");
+                CHECK_TRUE(src->GetTotalRowCount() == 4224ULL,
+                           "multi-file total rows == 4096 + 128");
+                CHECK_TRUE(src->GetBlockCount() == 3u, "multi-file block count == 3");
+            }
         });
 
     // 4. Fail-closed on virtual column filename (both explicit filename=true and implicit virtual)
@@ -350,26 +357,38 @@ void TestParquetDispatchAndGuards(const std::string &tmp_dir) {
                        "file_row_number=true read_parquet must fail closed with reason");
         });
 
-    // 6. Fail-closed on hive_partitioning=true
+    // 6. Local hive_partitioning=true succeeds via ParquetMultiFileAdapter
     WithPlannedLogicalGet(
         con, "SELECT * FROM read_parquet('" + pq_hive + "', hive_partitioning=true)",
         [](ClientContext &ctx, const LogicalGet &get) {
             std::string reason;
             unique_ptr<CompressedStorageSource> src =
                 StorageSourceFactory::CreateForLogicalGet(ctx, get, &reason);
-            CHECK_TRUE(!src && !reason.empty(),
-                       "hive_partitioning=true read_parquet must fail closed with reason");
+            CHECK_TRUE(src != nullptr,
+                       "local hive_partitioning=true read_parquet should succeed: " + reason);
+            if (src) {
+                CHECK_TRUE(src->BackendKind() == StorageBackendKind::PARQUET,
+                           "hive_partitioning backend == PARQUET");
+                CHECK_TRUE(src->GetTotalRowCount() == 128ULL, "hive_partitioning rows == 128");
+                CHECK_TRUE(src->GetColumnCount() == 2u, "hive_partitioning cols == 2 (c_id, k)");
+            }
         });
 
-    // 7. Fail-closed on union_by_name=true
+    // 7. Local union_by_name=true succeeds via ParquetMultiFileAdapter
     WithPlannedLogicalGet(
-        con, "SELECT * FROM read_parquet('" + pq1 + "', union_by_name=true)",
+        con, "SELECT * FROM read_parquet(['" + pq1 + "', '" + pq2 + "'], union_by_name=true)",
         [](ClientContext &ctx, const LogicalGet &get) {
             std::string reason;
             unique_ptr<CompressedStorageSource> src =
                 StorageSourceFactory::CreateForLogicalGet(ctx, get, &reason);
-            CHECK_TRUE(!src && !reason.empty(),
-                       "union_by_name=true read_parquet must fail closed with reason");
+            CHECK_TRUE(src != nullptr,
+                       "local union_by_name=true read_parquet should succeed: " + reason);
+            if (src) {
+                CHECK_TRUE(src->BackendKind() == StorageBackendKind::PARQUET,
+                           "union_by_name backend == PARQUET");
+                CHECK_TRUE(src->GetTotalRowCount() == 4224ULL, "union_by_name rows == 4224");
+                CHECK_TRUE(src->GetColumnCount() == 3u, "union_by_name cols == 3");
+            }
         });
 
     std::cout << "[PASS] StorageSourceFactory ParquetDirectAdapter dispatch & guards" << std::endl;

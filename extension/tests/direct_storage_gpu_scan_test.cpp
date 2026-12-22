@@ -4,7 +4,11 @@
 // ScopedStorageStatsContext telemetry with pure native dependency (strict -std=c++11).
 
 #include "executor/direct_storage_gpu_scan.hpp"
+#include "abi/column_bridge.hpp"
+#include "abi/lakehouse_gpu_loader.hpp"
 #include "abi/primitives_loader.hpp"
+#include "executor/expr_eval.hpp"
+#include "executor/fragment_executor.hpp"
 #include "storage/storage_source_factory.hpp"
 #include "storage/vortex_table_function.hpp"
 #include "storage/duckdb_storage_stats.hpp"
@@ -13,7 +17,9 @@
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/value.hpp"
+#include "duckdb/execution/execution_context.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/parallel/thread_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
@@ -786,6 +792,164 @@ void TestEngineLoadedProcessMaps() {
 
 } // namespace
 
+void TestZeroBounceGpuResidentScanAndMultiFile(const std::string &tmp_dir) {
+    using namespace duckdb;
+    using namespace duckdb::tenzza;
+
+    DBConfig cfg;
+    cfg.options.maximum_threads = 2;
+    DuckDB db(nullptr, &cfg);
+    Connection con(db);
+    EnsureExtensionFunctionsRegistered(con);
+
+    // 1. Multi-file + Hive + union_by_name direct scans
+    const std::string hdir1 = tmp_dir + "/mf_hive/region=us";
+    const std::string hdir2 = tmp_dir + "/mf_hive/region=eu";
+    CHECK_TRUE(::mkdir((tmp_dir + "/mf_hive").c_str(), 0755) == 0, "mkdir mf_hive");
+    CHECK_TRUE(::mkdir(hdir1.c_str(), 0755) == 0, "mkdir mf_hive/region=us");
+    CHECK_TRUE(::mkdir(hdir2.c_str(), 0755) == 0, "mkdir mf_hive/region=eu");
+
+    const std::string f_us = hdir1 + "/part0.parquet";
+    const std::string f_eu = hdir2 + "/part1.parquet";
+    CHECK_TRUE(!con.Query("COPY (SELECT CAST(i AS BIGINT) AS id, "
+                          "'cat_' || CAST(i % 7 AS VARCHAR) AS cat, "
+                          "CASE WHEN i % 5 = 0 THEN NULL ELSE CAST(i * 1.5 AS DOUBLE) END AS amt, "
+                          "'payload_' || repeat('x', 40) || '_' || CAST(i AS VARCHAR) AS wide_txt "
+                          "FROM range(0, 4096) t(i)) TO '" + f_us +
+                          "' (FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE 2048);")
+                    ->HasError(),
+               "generate f_us parquet");
+    CHECK_TRUE(!con.Query("COPY (SELECT CAST(4096 + i AS BIGINT) AS id, "
+                          "'cat_' || CAST(i % 5 AS VARCHAR) AS cat, "
+                          "CAST(i * 2.0 AS DOUBLE) AS amt, "
+                          "CAST(i AS INTEGER) AS extra_col "
+                          "FROM range(0, 2048) t(i)) TO '" + f_eu +
+                          "' (FORMAT PARQUET, COMPRESSION LZ4, ROW_GROUP_SIZE 1024);")
+                    ->HasError(),
+               "generate f_eu parquet");
+
+    // 1a. Multi-file + union_by_name + hive_partitioning via ScanDirectExternalStorage
+    {
+        const std::string sql =
+            "SELECT id, cat, amt, extra_col, region FROM read_parquet(['" + f_us + "', '" + f_eu +
+            "'], hive_partitioning=true, union_by_name=true) WHERE id >= 3000 AND id < 5000";
+        DirectStorageScanSpec spec;
+        StorageBackendKind bk = StorageBackendKind::DUCKDB;
+        std::string err;
+        CHECK_TRUE(CaptureSpecFromSql(con, sql, true, spec, bk, err),
+                   "multi-file hive+union CaptureSpec failed: " + err);
+        CHECK_TRUE(bk == StorageBackendKind::PARQUET, "multi-file backend == PARQUET");
+
+        ColumnDataCollection out_coll(Allocator::DefaultAllocator(), spec.output_types);
+        DirectStorageScanTelemetry tel;
+        CHECK_TRUE(ScanDirectExternalStorage(*con.context, spec, out_coll, tel, err),
+                   "multi-file hive+union ScanDirect failed: " + err);
+        CHECK_TRUE(tel.rg_pruned >= 1ULL, "multi-file ZoneMap pruned >= 1 RG");
+        CHECK_TRUE(tel.rows_emitted == 2000ULL, "multi-file emitted 2000 rows");
+        AssertOracleParity(con, sql, out_coll, "MultiFileHiveUnion");
+    }
+
+    // 2. End-to-end Zero-Bounce GPU-Resident Scan (ScanDirectExternalStorageToDeviceTable)
+    const LakehouseGpuApiTable &lapi = GetLakehouseGpuApi();
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    if (papi.HasCorePrimitives() && lapi.HasParquetDecodeApi()) {
+        // 2a. Single-RG RLE_DICTIONARY VARCHAR preserves TENZZA_STORAGE_VARCHAR_DICT_TRANSIENT
+        //     and matches DuckDB CPU row-for-row with zero host decode bounce!
+        const std::string sql =
+            "SELECT id, cat, amt, wide_txt FROM read_parquet('" + f_us + "') WHERE id >= 2048";
+        DirectStorageScanSpec spec;
+        StorageBackendKind bk = StorageBackendKind::DUCKDB;
+        std::string err;
+        CHECK_TRUE(CaptureSpecFromSql(con, sql, true, spec, bk, err),
+                   "GPU-resident CaptureSpec failed: " + err);
+
+        ExecNode scan_node;
+        scan_node.kind = ExecNodeKind::DIRECT_STORAGE_SCAN;
+        scan_node.direct_storage = std::move(spec);
+        scan_node.output_types = scan_node.direct_storage.output_types;
+        for (idx_t c = 0; c < scan_node.output_types.size(); ++c) {
+            scan_node.output_bindings.push_back(ColumnBinding(0, c));
+        }
+
+        ThreadContext thread_ctx(*con.context);
+        ExecutionContext exec_ctx(*con.context, thread_ctx, nullptr);
+        ExecutionStats exec_stats;
+        ExecRuntimeState rt(exec_ctx, 0, std::string(), exec_stats, nullptr);
+
+        DeviceTable dev_tbl;
+        DirectStorageScanTelemetry gpu_tel;
+        std::string gpu_err;
+        CHECK_TRUE(ScanDirectExternalStorageToDeviceTable(rt, scan_node, dev_tbl, &gpu_tel,
+                                                          &gpu_err),
+                   "ScanDirectExternalStorageToDeviceTable failed: " + gpu_err);
+        CHECK_TRUE(gpu_tel.used_gpu_resident_decode, "used_gpu_resident_decode == true");
+        CHECK_TRUE(gpu_tel.rg_pruned == 1ULL && gpu_tel.rg_loaded == 1ULL,
+                   "GPU-resident pruned RG0 and loaded RG1");
+        CHECK_TRUE(dev_tbl.row_count == 2048ULL, "GPU-resident row_count == 2048");
+        CHECK_TRUE(dev_tbl.columns.size() == 4u, "GPU-resident columns == 4");
+        if (dev_tbl.columns.size() >= 2u) {
+            CHECK_TRUE(dev_tbl.columns[1].IsTransientDict() && dev_tbl.columns[1].dict_is_canonical,
+                       "RLE_DICTIONARY VARCHAR emitted canonical VARCHAR_DICT_TRANSIENT on GPU");
+        }
+        ColumnDataCollection gpu_coll(Allocator::DefaultAllocator(), scan_node.output_types);
+        DownloadTableToCollection(*con.context, dev_tbl, 0, gpu_coll);
+        AssertOracleParity(con, sql, gpu_coll, "GpuResidentZeroBounceDict");
+
+        // 2b. Filter-First two-phase RG skipping: selective filter skips Stage-2 wide_txt
+        //     on 0-survivor RG where ZoneMap did not prune!
+        const std::string ff_sql =
+            "SELECT id, wide_txt FROM read_parquet('" + f_us +
+            "') WHERE id >= 100 AND id <= 3000 AND amt = -99999.0";
+        DirectStorageScanSpec ff_spec;
+        CHECK_TRUE(CaptureSpecFromSql(con, ff_sql, true, ff_spec, bk, err),
+                   "Filter-first CaptureSpec failed: " + err);
+        ExecNode ff_node;
+        ff_node.kind = ExecNodeKind::DIRECT_STORAGE_SCAN;
+        ff_node.direct_storage = std::move(ff_spec);
+        ff_node.output_types = ff_node.direct_storage.output_types;
+        for (idx_t c = 0; c < ff_node.output_types.size(); ++c) {
+            ff_node.output_bindings.push_back(ColumnBinding(0, c));
+        }
+        DeviceTable ff_tbl;
+        DirectStorageScanTelemetry ff_tel;
+        CHECK_TRUE(ScanDirectExternalStorageToDeviceTable(rt, ff_node, ff_tbl, &ff_tel, &gpu_err),
+                   "Filter-first GPU-resident scan failed: " + gpu_err);
+        CHECK_TRUE(ff_tbl.row_count == 0ULL, "Filter-first 0 surviving rows");
+        CHECK_TRUE(ff_tel.compressed_segs_loaded <= 4ULL,
+                   "Filter-first skipped Stage-2 wide_txt segments on 0-survivor RGs");
+    }
+
+    // 3. Vortex ZoneMap pruning via direct table_filters
+    {
+        const std::string fixture = ResolveVortexFixturePath();
+        if (FileExists(fixture)) {
+            DirectStorageScanSpec vspec;
+            StorageBackendKind vbk = StorageBackendKind::DUCKDB;
+            std::string verr;
+            CHECK_TRUE(CaptureSpecFromSql(con, "SELECT row_id FROM read_vortex('" + fixture + "')",
+                                          true, vspec, vbk, verr),
+                       "Vortex ZoneMap CaptureSpec failed: " + verr);
+            vspec.table_filters = make_uniq<TableFilterSet>();
+            vspec.table_filters->PushFilter(
+                ColumnIndex(0),
+                make_uniq<ConstantFilter>(ExpressionType::COMPARE_GREATERTHAN,
+                                          Value::INTEGER(999999)));
+            TenzzaStorageStatsState vst;
+            ScopedStorageStatsContext vscoped(&vst);
+            ColumnDataCollection vcoll(Allocator::DefaultAllocator(), vspec.output_types);
+            DirectStorageScanTelemetry vtel;
+            CHECK_TRUE(ScanDirectExternalStorage(*con.context, vspec, vcoll, vtel, verr),
+                       "Vortex ZoneMap pruned ScanDirect failed: " + verr);
+            CHECK_TRUE(vtel.rg_pruned >= 1ULL && vtel.rg_loaded == 0ULL && vcoll.Count() == 0ULL,
+                       "Vortex ZoneMap pruned out-of-range block with 0 loads");
+        }
+    }
+
+    std::cout << "[PASS] Zero-bounce GPU-resident Parquet scan, Filter-First RG skip, "
+                 "multi-file/Hive/union & Vortex ZoneMap pruning"
+              << std::endl;
+}
+
 int main() {
     const std::string tmp_dir = MakeTempDir();
     CHECK_TRUE(!tmp_dir.empty(), "created temp directory");
@@ -795,6 +959,7 @@ int main() {
 
     TestParquetCodecsAndZoneMapPruning(tmp_dir);
     TestVortexDirectScanParity();
+    TestZeroBounceGpuResidentScanAndMultiFile(tmp_dir);
     TestFailClosedGuards(tmp_dir);
     TestEngineLoadedProcessMaps();
 
