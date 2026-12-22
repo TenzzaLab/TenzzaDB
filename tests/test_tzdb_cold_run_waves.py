@@ -7,6 +7,7 @@ compatibility, and opt-in per-RG Split-Block Bloom + Trigram skip indexes.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -534,3 +535,133 @@ def test_p1_5_uncommitted_dml_on_tzdb_companion_rowid_semi_join(tmp_path: Path) 
     finally:
         gpu_con.close()
         cpu_con.close()
+
+
+def _assert_rows_equal_nan(actual: list[tuple[Any, ...]], expected: list[tuple[Any, ...]], ctx: str) -> None:
+    assert len(actual) == len(expected), f"{ctx}: row count {len(actual)} != {len(expected)}"
+    for idx, (a_row, e_row) in enumerate(zip(actual, expected)):
+        assert len(a_row) == len(e_row), f"{ctx}: row {idx} width mismatch"
+        for col_i, (av, ev) in enumerate(zip(a_row, e_row)):
+            if isinstance(av, float) and isinstance(ev, float):
+                if math.isnan(av) and math.isnan(ev):
+                    continue
+                assert av == pytest.approx(ev, rel=1e-9, abs=1e-9), (
+                    f"{ctx}: row {idx} col {col_i} {av!r} != {ev!r}"
+                )
+            else:
+                assert av == ev, f"{ctx}: row {idx} col {col_i} {av!r} != {ev!r}"
+
+
+def test_p1_c_tzdb_float_zonemap_nan_pruning_parity(tmp_path: Path) -> None:
+    """P1-C regression: .tzdb float/double ZoneMap pruning must fail open on
+    >, >=, and != so NaN rows are never dropped under DuckDB total-order semantics
+    (NaN > finite is TRUE) in both tenzza_scan_tzdb and GPU companion scans.
+    """
+    device = _detect_gpu_device()
+    if device is None:
+        pytest.skip("GPU required")
+
+    ref_db = tmp_path / "p1_c_nan_ref.db"
+    shell_db = tmp_path / "p1_c_nan_shell.db"
+    tzdb_path = tmp_path / "p1_c_nan_shell.tzdb"
+
+    # 4 row groups (RG_SIZE=1024):
+    # - RG 0: finite values in [1.0, 5.0] plus NaN -> finite max <= 10.0
+    # - RG 1: constant finite 1.0 plus NaN -> finite min == max == 1.0
+    # - RG 2: finite values in [11.0, 20.0], no NaN
+    # - RG 3: NULL, -inf, +inf, -0.0, 0.0, 10.0, NaN
+    ref = duckdb.connect(str(ref_db), config={"threads": "2"})
+    try:
+        ref.execute(
+            """
+            CREATE TABLE nan_tbl AS
+            SELECT
+                i::BIGINT AS id,
+                CASE
+                    WHEN i IN (7, 500) THEN 'nan'::FLOAT
+                    WHEN i < 1024 THEN (1.0 + (i % 5))::FLOAT
+                    WHEN i = 1500 THEN 'nan'::FLOAT
+                    WHEN i < 2048 THEN 1.0::FLOAT
+                    WHEN i < 3072 THEN (11.0 + (i % 10))::FLOAT
+                    WHEN i = 3100 THEN NULL::FLOAT
+                    WHEN i = 3101 THEN '-inf'::FLOAT
+                    WHEN i = 3102 THEN 'inf'::FLOAT
+                    WHEN i = 3103 THEN (-0.0)::FLOAT
+                    WHEN i = 3104 THEN 0.0::FLOAT
+                    WHEN i = 3105 THEN 10.0::FLOAT
+                    WHEN i = 3106 THEN 'nan'::FLOAT
+                    ELSE 2.0::FLOAT
+                END AS f32,
+                CASE
+                    WHEN i IN (7, 500) THEN 'nan'::DOUBLE
+                    WHEN i < 1024 THEN (1.0 + (i % 5))::DOUBLE
+                    WHEN i = 1500 THEN 'nan'::DOUBLE
+                    WHEN i < 2048 THEN 1.0::DOUBLE
+                    WHEN i < 3072 THEN (11.0 + (i % 10))::DOUBLE
+                    WHEN i = 3100 THEN NULL::DOUBLE
+                    WHEN i = 3101 THEN '-inf'::DOUBLE
+                    WHEN i = 3102 THEN 'inf'::DOUBLE
+                    WHEN i = 3103 THEN (-0.0)::DOUBLE
+                    WHEN i = 3104 THEN 0.0::DOUBLE
+                    WHEN i = 3105 THEN 10.0::DOUBLE
+                    WHEN i = 3106 THEN 'nan'::DOUBLE
+                    ELSE 2.0::DOUBLE
+                END AS f64
+            FROM range(0, 4096) t(i)
+            """
+        )
+        ref.execute("CHECKPOINT")
+    finally:
+        ref.close()
+
+    _create_shell_db(shell_db, ref_db, "nan_tbl")
+    writer = tenzza.connect(str(ref_db), mode="auto", device=device)
+    try:
+        writer.execute(
+            f"COPY (SELECT * FROM nan_tbl) TO '{tzdb_path}' (FORMAT tenzza, RG_SIZE 1024)"
+        )
+    finally:
+        writer.close()
+
+    queries = [
+        ("f32_gt", "SELECT id, f32 FROM {src} WHERE f32 > 10.0 ORDER BY id"),
+        ("f32_ge", "SELECT id, f32 FROM {src} WHERE f32 >= 10.0 ORDER BY id"),
+        ("f32_ne", "SELECT id, f32 FROM {src} WHERE f32 != 1.0 ORDER BY id"),
+        ("f32_lt", "SELECT id, f32 FROM {src} WHERE f32 < 2.0 ORDER BY id"),
+        ("f32_eq", "SELECT id, f32 FROM {src} WHERE f32 = 5.0 ORDER BY id"),
+        ("f64_gt", "SELECT id, f64 FROM {src} WHERE f64 > 10.0 ORDER BY id"),
+        ("f64_ge", "SELECT id, f64 FROM {src} WHERE f64 >= 10.0 ORDER BY id"),
+        ("f64_ne", "SELECT id, f64 FROM {src} WHERE f64 != 1.0 ORDER BY id"),
+        ("f64_lt", "SELECT id, f64 FROM {src} WHERE f64 < 2.0 ORDER BY id"),
+        ("f64_eq", "SELECT id, f64 FROM {src} WHERE f64 = 5.0 ORDER BY id"),
+    ]
+
+    cpu_con = duckdb.connect(str(ref_db), read_only=True, config={"threads": "2"})
+    try:
+        expected = {name: cpu_con.execute(sql.format(src="nan_tbl")).fetchall() for name, sql in queries}
+    finally:
+        cpu_con.close()
+
+    # Sanity-check that DuckDB CPU indeed includes the NaN rows from RG 0/1/3 on >, >=, !=.
+    for key in ("f32_gt", "f32_ge", "f32_ne", "f64_gt", "f64_ge", "f64_ne"):
+        ids = {r[0] for r in expected[key]}
+        assert {7, 500, 1500, 3106}.issubset(ids), f"Expected NaN rows in {key}"
+
+    # 1. Direct tenzza_scan_tzdb path (tzdb_table_function.cpp).
+    scan_con = tenzza.connect(str(tmp_path / "scan_host.db"), mode="auto", device=device)
+    try:
+        src = f"tenzza_scan_tzdb('{tzdb_path}')"
+        for name, sql in queries:
+            got = scan_con.execute(sql.format(src=src)).fetchall()
+            _assert_rows_equal_nan(got, expected[name], f"tenzza_scan_tzdb/{name}")
+    finally:
+        scan_con.close()
+
+    # 2. Companion GPU .tzdb path (row_group_pruner.hpp).
+    gpu_con = tenzza.connect(str(shell_db), mode="gpu", device=device, read_only=True)
+    try:
+        for name, sql in queries:
+            got = gpu_con.execute(sql.format(src="nan_tbl")).fetchall()
+            _assert_rows_equal_nan(got, expected[name], f"gpu_companion/{name}")
+    finally:
+        gpu_con.close()

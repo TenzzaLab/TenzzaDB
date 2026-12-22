@@ -25,7 +25,6 @@ __global__ void CoreProbeFastPairsKernel(CoreProbeParams pm, JoinFixedKeyView bk
     __shared__ uint32_t s_scan[kBlockScanSmemLen];
     __shared__ uint64_t s_pruned[kBlockThreads];
     __shared__ uint64_t s_base;
-    __shared__ uint32_t s_multi;
     __shared__ uint32_t s_aborted;
     constexpr uint32_t kSuper = 8u;
     const uint32_t tid = threadIdx.x;
@@ -34,7 +33,6 @@ __global__ void CoreProbeFastPairsKernel(CoreProbeParams pm, JoinFixedKeyView bk
         const uint32_t cap = static_cast<uint32_t>(pm.cap_mask + 1ULL);
         for (uint32_t i = tid; i < cap; i += kBlockThreads) s_slots[i] = pm.slots[i];
     }
-    if (tid == 0u) s_multi = 0u;
     __syncthreads();
 
     const JoinHashSlot16 *ht = kSmem ? s_slots : pm.slots;
@@ -97,7 +95,7 @@ __global__ void CoreProbeFastPairsKernel(CoreProbeParams pm, JoinFixedKeyView bk
             if (em == 1u) mask_one |= (1u << u); else if (em > 1u) mask_multi |= (1u << u);
             my_sum += em;
         }
-        if (mask_multi != 0u) s_multi = 1u;
+        const int has_multi = __syncthreads_or(mask_multi != 0u);
         uint32_t bt = 0u;
         const uint32_t mo = BlockExclScan256(my_sum, s_scan, bt);
         if (bt != 0u) {
@@ -106,7 +104,7 @@ __global__ void CoreProbeFastPairsKernel(CoreProbeParams pm, JoinFixedKeyView bk
             const uint64_t st_rows =
                 (sb + static_cast<uint64_t>(kSuper) * kBlockThreads <= r_end)
                     ? (static_cast<uint64_t>(kSuper) * kBlockThreads) : (r_end - sb);
-            if (s_multi == 0u && static_cast<uint64_t>(bt) == st_rows) {
+            if (has_multi == 0 && static_cast<uint64_t>(bt) == st_rows) {
                 #pragma unroll
                 for (uint32_t u = 0u; u < kSuper; ++u) {
                     const uint64_t off = static_cast<uint64_t>(u) * kBlockThreads + tid;
@@ -138,7 +136,6 @@ __global__ void CoreProbeFastPairsKernel(CoreProbeParams pm, JoinFixedKeyView bk
                 }
             }
         }
-        if (tid == 0u) s_multi = 0u;
         __syncthreads();
     }
     if (pm.bloom.enabled && pm.bloom_pruned) {

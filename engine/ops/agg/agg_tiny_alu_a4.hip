@@ -285,6 +285,7 @@ __global__ void A4TinyAluInline64MultiAggKernel(
     for (uint64_t block_row = row_begin; block_row < row_end; block_row += kBlockThreads, ++iter) {
         if constexpr (kHasComp) {
             if ((iter & 63u) == 0u) {
+                __syncthreads();
                 if (tid == 0u) {
                     const uint32_t f = *reinterpret_cast<const volatile uint32_t *>(d_need_grow) |
                                        *reinterpret_cast<const volatile uint32_t *>(d_overflow) |
@@ -1079,6 +1080,7 @@ __global__ void TinyA4SmemPreAggKernel(
     uint32_t iter = 0u;
     for (uint64_t block_row = row_begin; block_row < row_end; block_row += kBlockThreads, ++iter) {
         if ((iter & 63u) == 0u) {
+            __syncthreads();
             if (tid == 0u) {
                 s_stop = *reinterpret_cast<const volatile uint32_t *>(d_need_grow) |
                          *reinterpret_cast<const volatile uint32_t *>(d_overflow) |

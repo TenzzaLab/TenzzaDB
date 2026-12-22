@@ -402,6 +402,7 @@ bool EmitModeF0FilterKernel(const FusedAggStructuralIR &ir, const string &entry,
     body += "    uint32_t tile_iter = 0u;\n"
             "    for (Word block_row = row_begin; block_row < row_end; block_row += " + tile_rows + ", ++tile_iter) {\n"
             "        if ((tile_iter & " + abort_mask + ") == 0u) {\n"
+            "            __syncthreads();\n"
             "            if (tid == 0u) { uint32_t ab = (d_abort_flag && *reinterpret_cast<const volatile uint32_t*>(d_abort_flag)) ? 1u : 0u;\n"
             "                if (ab | *reinterpret_cast<const volatile uint32_t*>(&d_flags[0]) | *reinterpret_cast<const volatile uint32_t*>(&d_flags[1])) s_stop = 1u; }\n"
             "            __syncthreads(); if (s_stop != 0u) { local_aborted = true; break; }\n"

@@ -1114,12 +1114,8 @@ struct RowGroupPruner {
                 if (cmp_type == ExpressionType::COMPARE_LESSTHANOREQUALTO && zm.min_f64 > dv) {
                     return false;
                 }
-                if (cmp_type == ExpressionType::COMPARE_GREATERTHAN && zm.max_f64 <= dv) {
-                    return false;
-                }
-                if (cmp_type == ExpressionType::COMPARE_GREATERTHANOREQUALTO && zm.max_f64 < dv) {
-                    return false;
-                }
+                // Fail open on >, >=, and !=: under DuckDB total-order float semantics,
+                // NaN > finite is TRUE, while TZDB ZoneMap min/max ignores NaN values.
             }
             if (cmp_type == ExpressionType::COMPARE_EQUAL && dv != 0.0) {
                 if (!tzdb_bloom64_may_contain_hash(zm.bloom64, tzdb_mix64(raw_u64))) {

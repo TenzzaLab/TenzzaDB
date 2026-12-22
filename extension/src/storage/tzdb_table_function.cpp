@@ -323,10 +323,8 @@ bool ZoneMapCanMatchComparison(const TzdbColSchema &schema, const TzdbChunkDesc 
             if (cmp_type == ExpressionType::COMPARE_LESSTHANOREQUALTO && zm.min_f64 > dv) {
                 return false;
             }
-            if (cmp_type == ExpressionType::COMPARE_GREATERTHAN && zm.max_f64 <= dv) return false;
-            if (cmp_type == ExpressionType::COMPARE_GREATERTHANOREQUALTO && zm.max_f64 < dv) {
-                return false;
-            }
+            // Fail open on >, >=, and !=: under DuckDB total-order float semantics,
+            // NaN > finite is TRUE, while TZDB ZoneMap min/max ignores NaN values.
         }
         if (cmp_type == ExpressionType::COMPARE_EQUAL && dv != 0.0) {
             uint64_t raw_u64 = 0ULL;

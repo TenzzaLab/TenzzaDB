@@ -1110,8 +1110,10 @@ bool ExtractZonedStatsForColumn(const VortexLayoutNode &stats_wrapper,
     }
 
     bool have_null_count = false;
+    bool all_leaves_null = true;
     uint64_t total_nulls = 0ULL;
     bool have_nan_count = false;
+    bool all_leaves_nan = true;
     uint64_t total_nans = 0ULL;
     bool have_min_i64 = false;
     bool have_max_i64 = false;
@@ -1182,8 +1184,13 @@ bool ExtractZonedStatsForColumn(const VortexLayoutNode &stats_wrapper,
             }
             if (all_valid) {
                 have_null_count = true;
+            } else {
+                all_leaves_null = false;
             }
+        } else {
+            all_leaves_null = false;
         }
+        bool leaf_nan_ok = false;
         if (plan.nan_count_field >= 0) {
             VortexDecodedColumn nanc;
             if (DecodeArrayNodeRecursive(parsed, array_specs,
@@ -1200,11 +1207,17 @@ bool ExtractZonedStatsForColumn(const VortexLayoutNode &stats_wrapper,
                 }
                 if (all_valid) {
                     have_nan_count = true;
+                    leaf_nan_ok = true;
                 }
             }
         }
+        if (!leaf_nan_ok) {
+            all_leaves_nan = false;
+        }
 
-        if (numeric_supported && !min_max_aborted && plan.min_field >= 0 && plan.max_field >= 0) {
+        if (numeric_supported && !min_max_aborted && (plan.min_field < 0 || plan.max_field < 0)) {
+            min_max_aborted = true;
+        } else if (numeric_supported && !min_max_aborted) {
             VortexDecodedColumn mn_col;
             VortexDecodedColumn mx_col;
             if (!DecodeArrayNodeRecursive(parsed, array_specs,
@@ -1275,7 +1288,8 @@ bool ExtractZonedStatsForColumn(const VortexLayoutNode &stats_wrapper,
         }
     }
 
-    if (have_null_count) {
+    const bool exact_null_count = all_leaves_null && have_null_count;
+    if (exact_null_count) {
         out_stats.has_null = (total_nulls > 0ULL);
         out_stats.all_null = (out_stats.row_count > 0u &&
                               total_nulls >= static_cast<uint64_t>(out_stats.row_count));
@@ -1290,7 +1304,7 @@ bool ExtractZonedStatsForColumn(const VortexLayoutNode &stats_wrapper,
             out_stats.max_i64 = max_i64;
             out_stats.committed_exact = true;
         } else if (have_min_f64 && have_max_f64 && min_f64 <= max_f64 &&
-                   have_nan_count && total_nans == 0ULL) {
+                   all_leaves_nan && have_nan_count && total_nans == 0ULL) {
             out_stats.has_min_max = true;
             out_stats.is_floating = true;
             out_stats.min_f64 = min_f64;
@@ -1298,7 +1312,7 @@ bool ExtractZonedStatsForColumn(const VortexLayoutNode &stats_wrapper,
             out_stats.committed_exact = true;
         }
     }
-    return have_null_count || out_stats.has_min_max;
+    return exact_null_count || out_stats.has_min_max;
 }
 
 void ApplyFileStatisticsFallback(const uint8_t *stats_buf, size_t stats_len,
