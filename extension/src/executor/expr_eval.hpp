@@ -78,6 +78,31 @@ struct ExecRuntimeState {
     void RecordKernelLaunch(uint64_t count = 1ULL);
 };
 
+// RAII guard suppressing live SIP Bloom pushdown while executing shared/cached producer
+// subtrees (DagCteCache producers, subsumed/rollup agg producers, MATERIALIZED_CTE bodies)
+// so a single consumer's join Bloom filter cannot poison a table shared with other consumers.
+class ScopedSuppressActiveSipBlooms {
+public:
+    explicit ScopedSuppressActiveSipBlooms(ExecRuntimeState &st, bool suppress = true)
+        : state_(st), saved_(), active_(suppress) {
+        if (active_) {
+            saved_.swap(state_.active_sip_blooms);
+        }
+    }
+    ~ScopedSuppressActiveSipBlooms() {
+        if (active_) {
+            state_.active_sip_blooms.swap(saved_);
+        }
+    }
+    ScopedSuppressActiveSipBlooms(const ScopedSuppressActiveSipBlooms &) = delete;
+    ScopedSuppressActiveSipBlooms &operator=(const ScopedSuppressActiveSipBlooms &) = delete;
+
+private:
+    ExecRuntimeState &state_;
+    std::vector<ActiveSipBloomBinding> saved_;
+    bool active_;
+};
+
 // Mandatory fail-closed non-binary VARCHAR collation guards.
 void CheckNonBinaryCollationInTypeOrThrow(const LogicalType &type);
 void CheckNonBinaryCollationOrThrow(const Expression &expr);

@@ -1027,8 +1027,10 @@ static std::shared_ptr<GpuVarcharNativeCompCol> BuildTzdbVarcharNativeCompColStr
             std::vector<::TzdbVarcharDecodeChunkDesc> wave_descs[kVNativePipeRingSlots];
         } rs;
 
-        std::thread reader_thr([&]() {
-            (void)hipSetDevice(0);
+        int reader_dev = 0;
+        (void)hipGetDevice(&reader_dev);
+        std::thread reader_thr([&, reader_dev]() {
+            (void)hipSetDevice(reader_dev);
             for (size_t wi = 0u; wi < waves.size(); ++wi) {
                 const int s = static_cast<int>(wi % static_cast<size_t>(num_ring_slots));
                 bool wait_h2d = false;

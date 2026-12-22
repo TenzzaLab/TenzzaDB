@@ -695,7 +695,7 @@ public:
                         break;
                     }
                     if (++enter_failures >= 16u) {
-                        healthy_ = false;
+                        reset();
                         return UringOutcome::kFallback;
                     }
                     pollfd pfd{fd_, POLLIN, 0};
@@ -713,7 +713,7 @@ public:
                 const unsigned idx = static_cast<unsigned>(cqe.user_data & 0xFFFFFFFFu);
                 const unsigned retries = static_cast<unsigned>(cqe.user_data >> 32u);
                 if (idx >= wave.count) {
-                    healthy_ = false;
+                    reset();
                     return UringOutcome::kFallback;
                 }
                 const Range &range = wave.ranges[idx];
@@ -761,7 +761,7 @@ public:
             } else if (pending_sq_submit == 0u && in_flight == 0u && failed) {
                 break;
             } else if (++stall_iters >= 64u) {
-                healthy_ = false;
+                reset();
                 return UringOutcome::kFallback;
             }
         }
@@ -1075,10 +1075,18 @@ struct IoLane {
             const Range &range = wave.ranges[i];
             if (hipMemcpyAsync(range.device, range.host + range.prefix, range.bytes,
                                hipMemcpyHostToDevice, stream) != hipSuccess) {
+                if (i > 0u) {
+                    (void)hipStreamSynchronize(stream);
+                }
                 return TENZZA_ERR_DEVICE;
             }
         }
-        if (hipEventRecord(slots[slot_idx].event, stream) != hipSuccess) return TENZZA_ERR_DEVICE;
+        if (hipEventRecord(slots[slot_idx].event, stream) != hipSuccess) {
+            if (wave.count > 0u) {
+                (void)hipStreamSynchronize(stream);
+            }
+            return TENZZA_ERR_DEVICE;
+        }
         slots[slot_idx].busy = true;
         current = (current + 1u) % kRingSlots;
         return TENZZA_OK;

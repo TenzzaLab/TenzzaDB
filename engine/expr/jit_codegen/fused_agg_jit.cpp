@@ -79,6 +79,7 @@ void EmitLaneRefillDispatch(string &body, const string &indent, const string &co
             indent + "__syncthreads();\n" +
             indent + "uint32_t wbase = 0u, tsurv = 0u;\n" +
             indent + "for (uint32_t w = 0u; w < nw; ++w) { const uint32_t c = s_refill.wave_counts[w]; if (w < wid) wbase += c; tsurv += c; }\n" +
+            indent + "__syncthreads();\n" +
             indent + "bool run_now = false; Word run_r = r;\n" +
             indent + "if (tsurv >= 192u) {\n" +
             indent + "    run_now = passed;\n" +
@@ -90,13 +91,11 @@ void EmitLaneRefillDispatch(string &body, const string &indent, const string &co
             indent + "    if (ncnt >= 256u) {\n" +
             indent + "        const uint32_t dbase = ncnt - 256u;\n" +
             indent + "        run_r = Word(s_refill.rows[dbase + tid]); run_now = true;\n" +
-            indent + "        __syncthreads();\n" +
             indent + "        if (tid == 0u) s_refill.count = dbase;\n" +
-            indent + "        __syncthreads();\n" +
             indent + "    } else {\n" +
             indent + "        if (tid == 0u) s_refill.count = ncnt;\n" +
-            indent + "        __syncthreads();\n" +
             indent + "    }\n" +
+            indent + "    __syncthreads();\n" +
             indent + "}\n" +
             indent + "if (run_now && !local_aborted) " + consume_call_prefix + "(run_r);\n";
 }
@@ -393,6 +392,7 @@ __device__ __noinline__ void reduceA0MinMaxI128(A0Partial* sp, Word lo, Word hi,
     body += "    uint32_t tile_iter = 0u;\n"
             "    for (Word block_row = row_begin; block_row < row_end; block_row += " + tile_rows + ", ++tile_iter) {\n"
             "        if ((tile_iter & " + abort_mask + ") == 0u) {\n"
+            "            __syncthreads();\n"
             "            if (tid == 0u) { uint32_t ab = (d_abort_flag && *reinterpret_cast<const volatile uint32_t*>(d_abort_flag)) ? 1u : 0u;\n"
             "                if (ab | *reinterpret_cast<const volatile uint32_t*>(&d_flags[0]) | *reinterpret_cast<const volatile uint32_t*>(&d_flags[1])) s_stop = 1u; }\n"
             "            __syncthreads(); if (s_stop != 0u) { local_aborted = true; break; }\n        }\n";
@@ -1201,6 +1201,7 @@ bool EmitModeBKernel(const FusedAggStructuralIR &ir, const string &entry, ExprEm
     body += "    uint32_t tile_iter = 0u;\n"
             "    for (Word block_row = row_begin; block_row < row_end; block_row += " + tile_rows + ", ++tile_iter) {\n"
             "        if ((tile_iter & " + abort_mask + ") == 0u) {\n"
+            "            __syncthreads();\n"
             "            if (tid == 0u) { uint32_t ab = (d_abort_flag && *reinterpret_cast<const volatile uint32_t*>(d_abort_flag)) ? 1u : 0u;\n"
             "                if (ab | *reinterpret_cast<const volatile uint32_t*>(&d_flags[0]) | *reinterpret_cast<const volatile uint32_t*>(&d_flags[1]) | *reinterpret_cast<const volatile uint32_t*>(&d_flags[2])) s_stop = 1u; }\n"
             "            __syncthreads(); if (s_stop != 0u) { local_aborted = true; break; }\n        }\n";

@@ -832,6 +832,7 @@ bool TryExecuteSubsumedAggSuperset(ExecRuntimeState &state,
         DeviceTable unified;
         {
             ScopedSuppressDagCteCache suppress(state);
+            ScopedSuppressActiveSipBlooms suppress_sip(state);
             unified = ExecuteAggregateNode(state, template_node);
         }
         cache.StoreShared(binding.group_key, unified);
@@ -876,6 +877,7 @@ bool TryExecuteSubsumedAggSuperset(ExecRuntimeState &state,
     DeviceTable unified;
     {
         ScopedSuppressDagCteCache suppress(state);
+        ScopedSuppressActiveSipBlooms suppress_sip(state);
         unified = ExecuteAggregateNode(state, sup_agg);
     }
     cache.StoreShared(binding.group_key, unified);
@@ -1005,6 +1007,7 @@ bool TryExecuteRollupAggFromCachedProducerDepth(ExecRuntimeState &state,
         } else if (prod_binding->group_key != 0ULL) {
             {
                 ScopedSuppressDagCteCache suppress(state);
+                ScopedSuppressActiveSipBlooms suppress_sip(state);
                 producer_table = ExecuteAggregateNode(state, producer);
             }
             cache.StoreShared(prod_binding->group_key, producer_table);
@@ -1189,6 +1192,7 @@ bool TryExecuteRollupAggFromCachedProducerDepth(ExecRuntimeState &state,
     DeviceTable merged;
     {
         ScopedSuppressDagCteCache suppress(state);
+        ScopedSuppressActiveSipBlooms suppress_sip(state);
         merged = ExecuteAggregateNodeOnTable(state, rollup_agg, std::move(producer_table));
     }
 

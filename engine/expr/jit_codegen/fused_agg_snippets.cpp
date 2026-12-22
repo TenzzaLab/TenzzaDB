@@ -184,6 +184,7 @@ const char kDevAtomicMinMaxI128[] = R"rtc(
 __device__ __noinline__ void atomicMinMaxI128(Word* p_hi, Word* p_lo, Word* p_lock, Word* p_cnt, Word vlo, Int vhi, bool is_min) {
     const Word ord_hi = Word(vhi) ^ 0x8000000000000000ULL;
     if (*reinterpret_cast<const volatile Word*>(p_cnt) != 0ULL) {
+        __threadfence();
         const Word cur_hi = *reinterpret_cast<const volatile Word*>(p_hi);
         if (is_min ? (ord_hi > cur_hi) : (ord_hi < cur_hi)) return;
     }
@@ -202,7 +203,10 @@ __device__ __noinline__ void atomicMinMaxI128(Word* p_hi, Word* p_lo, Word* p_lo
                                        : (ord_hi > cur_hi || (ord_hi == cur_hi && vlo > cur_lo)))) {
                 *reinterpret_cast<volatile Word*>(p_hi) = ord_hi;
                 *reinterpret_cast<volatile Word*>(p_lo) = vlo;
-                if (cnt == 0ULL) *reinterpret_cast<volatile Word*>(p_cnt) = 1ULL;
+                if (cnt == 0ULL) {
+                    __threadfence();
+                    *reinterpret_cast<volatile Word*>(p_cnt) = 1ULL;
+                }
                 __threadfence();
             }
             atomicExch(reinterpret_cast<unsigned long long*>(p_lock), 0ULL);
@@ -223,7 +227,10 @@ __device__ __noinline__ void atomicMinMaxI128(Word* p_hi, Word* p_lo, Word* p_lo
                                        : (ord_hi > cur_hi || (ord_hi == cur_hi && vlo > cur_lo)))) {
                 *reinterpret_cast<volatile Word*>(p_hi) = ord_hi;
                 *reinterpret_cast<volatile Word*>(p_lo) = vlo;
-                if (cnt == 0ULL) *reinterpret_cast<volatile Word*>(p_cnt) = 1ULL;
+                if (cnt == 0ULL) {
+                    __threadfence();
+                    *reinterpret_cast<volatile Word*>(p_cnt) = 1ULL;
+                }
                 __threadfence();
             }
             atomicExch(reinterpret_cast<unsigned long long*>(p_lock), 0ULL);
@@ -390,7 +397,7 @@ const char kDevDecimal[] = R"rtc(
 constexpr Bits signBit = Bits(1) << 127;
 __device__ __forceinline__ Bits absoluteWide(Wide v) { return v < 0 ? Bits(0) - Bits(v) : Bits(v); }
 __device__ __forceinline__ Bits factor10(int n) { Bits s = 1; while (n-- > 0) s *= 10; return s; }
-__device__ Bits divModBits(Bits num, Bits den, Bits& rem) {
+__device__ __noinline__ Bits divModBits(Bits num, Bits den, Bits& rem) {
     if (((num | den) >> 64) == 0) { Word n64 = Word(num), d64 = Word(den); rem = Bits(n64 % d64); return Bits(n64 / d64); }
     Bits q = 0, r = 0;
     #pragma unroll 1
@@ -420,8 +427,25 @@ template<class Dest> __device__ __forceinline__ Cell<Dest> fixed(int op, Wide lh
         result = (op == 3) ? (Bits(lhs) + Bits(rhs)) : (Bits(lhs) - Bits(rhs));
         if (negative == (op == 4) && (Wide(result) < 0) != (lhs < 0)) return missing<Dest>(true);
     } else if (op == 5) {
-        if (right && left > divBits(signBit - 1 + negative, right)) return missing<Dest>(true);
-        result = negative ? (Bits(0) - left * right) : (left * right);
+        const Bits lim = (signBit - 1) + (negative ? Bits(1) : Bits(0));
+        const Word lh = Word(left >> 64u), rh = Word(right >> 64u);
+        Bits prod = 0;
+        if ((lh | rh) == 0ULL) {
+            prod = left * right;
+            if (prod > lim) return missing<Dest>(true);
+        } else if (lh != 0ULL && rh != 0ULL) {
+            return missing<Dest>(true);
+        } else {
+            const Word ahi = (lh != 0ULL) ? lh : rh;
+            const Word alo = (lh != 0ULL) ? Word(left) : Word(right);
+            const Word blo = (lh != 0ULL) ? Word(right) : Word(left);
+            const Bits p_lo = Bits(alo) * Bits(blo);
+            const Bits p_mid = Bits(ahi) * Bits(blo) + Bits(Word(p_lo >> 64u));
+            if ((p_mid >> 64u) != 0) return missing<Dest>(true);
+            prod = (p_mid << 64u) | Bits(Word(p_lo));
+            if (prod > lim) return missing<Dest>(true);
+        }
+        result = negative ? (Bits(0) - prod) : prod;
     } else {
         if (!right) return missing<Dest>();
         if (shift > 0) { if (left && (shift > 38 || left > divBits(signBit - 1, factor10(shift)))) return missing<Dest>(true); if (left) left *= factor10(shift); }

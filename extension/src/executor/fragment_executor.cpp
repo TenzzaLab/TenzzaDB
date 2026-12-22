@@ -1960,6 +1960,8 @@ DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
     }
 
     DeviceTable res;
+    {
+    ScopedSuppressActiveSipBlooms suppress_sip(state, dag_binding != nullptr);
     switch (node.kind) {
     case ExecNodeKind::SEQ_SCAN:
     case ExecNodeKind::DIRECT_STORAGE_SCAN:
@@ -2031,6 +2033,7 @@ DeviceTable ExecuteExecNode(ExecRuntimeState &state, const ExecNode &node) {
 
     default:
         throw NotImplementedException("Unknown ExecNodeKind in GPU tree executor");
+    }
     }
     if (dag_binding != nullptr && dag_binding->group_key != 0ULL &&
         !dag_binding->is_rollup_consumer && dag_binding->superset_template == nullptr &&

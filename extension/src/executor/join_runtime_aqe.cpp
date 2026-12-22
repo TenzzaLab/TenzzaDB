@@ -3,6 +3,7 @@
 // Producer/Consumer helpers (strict -std=c++11).
 
 #include "executor/join_runtime_aqe.hpp"
+#include "executor/dag_cte_cache.hpp"
 
 #include "abi/engine_loader.hpp"
 #include "abi/native_backend.hpp"
@@ -339,7 +340,9 @@ bool IsScalarFixedSipKeyDType(TenzzaDType dt) {
 
 bool TraceScalarProbeKeyToScanBinding(const ExecNode *probe_root,
                                       const Expression &probe_key_expr,
-                                      ColumnBinding &scan_binding_out) {
+                                      ColumnBinding &scan_binding_out,
+                                      bool allow_group_by_agg,
+                                      const DagCteCache *dag_cache) {
     if (probe_root == nullptr) {
         return false;
     }
@@ -364,7 +367,12 @@ bool TraceScalarProbeKeyToScanBinding(const ExecNode *probe_root,
 
     const ExecNode *cur = probe_root;
     for (int hops = 0; cur != nullptr && hops < 32; ++hops) {
-        if (cur->kind == ExecNodeKind::SEQ_SCAN) {
+        if (dag_cache != nullptr && dag_cache->Summary().shared_groups > 0u &&
+            dag_cache->FindBinding(*cur) != nullptr) {
+            return false;
+        }
+        if (cur->kind == ExecNodeKind::SEQ_SCAN ||
+            cur->kind == ExecNodeKind::DIRECT_STORAGE_SCAN) {
             size_t scan_slot = 0u;
             if (!FindBindingIndex(cur->output_bindings, cur_bind, scan_slot)) {
                 return false;
@@ -405,6 +413,41 @@ bool TraceScalarProbeKeyToScanBinding(const ExecNode *probe_root,
                 cur_bind = cr.binding;
             } else if (pcls == ExpressionClass::BOUND_REF) {
                 const idx_t idx = pe.Cast<BoundReferenceExpression>().index;
+                if (idx >= cur->children[0]->output_bindings.size()) {
+                    return false;
+                }
+                cur_bind = cur->children[0]->output_bindings[idx];
+            } else {
+                return false;
+            }
+            cur = cur->children[0].get();
+            continue;
+        }
+        if (allow_group_by_agg && cur->kind == ExecNodeKind::AGGREGATE) {
+            size_t gslot = 0u;
+            if (cur->has_grouping_sets || cur->groups.empty() ||
+                cur->children.size() != 1u || !cur->children[0] ||
+                !FindBindingIndex(cur->output_bindings, cur_bind, gslot) ||
+                gslot >= cur->groups.size() || !cur->groups[gslot]) {
+                return false;
+            }
+            if (gslot < cur->output_types.size() &&
+                cur->output_types[gslot] != expected_type) {
+                return false;
+            }
+            const Expression &ge = *cur->groups[gslot];
+            if (ge.return_type != expected_type) {
+                return false;
+            }
+            const ExpressionClass gcls = ge.GetExpressionClass();
+            if (gcls == ExpressionClass::BOUND_COLUMN_REF) {
+                const BoundColumnRefExpression &cr = ge.Cast<BoundColumnRefExpression>();
+                if (cr.depth != 0) {
+                    return false;
+                }
+                cur_bind = cr.binding;
+            } else if (gcls == ExpressionClass::BOUND_REF) {
+                const idx_t idx = ge.Cast<BoundReferenceExpression>().index;
                 if (idx >= cur->children[0]->output_bindings.size()) {
                     return false;
                 }

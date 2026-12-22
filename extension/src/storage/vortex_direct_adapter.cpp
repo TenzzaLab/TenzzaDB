@@ -1290,7 +1290,7 @@ bool ExtractZonedStatsForColumn(const VortexLayoutNode &stats_wrapper,
             out_stats.max_i64 = max_i64;
             out_stats.committed_exact = true;
         } else if (have_min_f64 && have_max_f64 && min_f64 <= max_f64 &&
-                   (!have_nan_count || total_nans == 0ULL)) {
+                   have_nan_count && total_nans == 0ULL) {
             out_stats.has_min_max = true;
             out_stats.is_floating = true;
             out_stats.min_f64 = min_f64;
@@ -1360,7 +1360,7 @@ void ApplyFileStatisticsFallback(const uint8_t *stats_buf, size_t stats_len,
         if (ExtractScalarToNumeric(mn_sv, columns[c], mn_flt, mn_i, mn_f) &&
             ExtractScalarToNumeric(mx_sv, columns[c], mx_flt, mx_i, mx_f) &&
             mn_flt == mx_flt) {
-            if (mn_flt && mn_f <= mx_f) {
+            if (mn_flt && mn_f <= mx_f && nan_present && !has_nan) {
                 st.has_min_max = true;
                 st.is_floating = true;
                 st.min_f64 = mn_f;

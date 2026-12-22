@@ -1792,10 +1792,11 @@ bool ScanDirectExternalStorageToDeviceTable(ExecRuntimeState &state, const ExecN
     std::vector<MatchedSipBloom> matched_sips;
     const NativeAnalyticalApiTable &ops_api = GetNativeAnalyticalApi();
     if (ops_api.HasHashJoinProbeBloomBitmask() && !state.active_sip_blooms.empty() &&
+        !state.disable_specializations && state.forced_variant.empty() &&
         scan_node.output_bindings.size() == out_plan.size()) {
         for (size_t si = 0u; si < state.active_sip_blooms.size(); ++si) {
             const ActiveSipBloomBinding &sb = state.active_sip_blooms[si];
-            if (!sb.bloom) { continue; }
+            if (sb.applied || !sb.bloom || sb.bloom->device_id != state.device_id) { continue; }
             for (size_t oc = 0u; oc < out_plan.size(); ++oc) {
                 if (out_plan[oc].kind != OutPlanKind::PHYSICAL) { continue; }
                 if (PackSipBindingKey(scan_node.output_bindings[oc]) == sb.probe_binding_key) {

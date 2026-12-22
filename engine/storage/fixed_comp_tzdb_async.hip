@@ -941,6 +941,26 @@ int32_t TzdbAsyncOuterRingEnqueue(void *ring_opaque, int ring_slot,
     if (!sl.d_pages.Ensure(num_pages) || !sl.h_pages.Ensure(pages_bytes)) {
         return TENZZA_CODEC_ERR_DEVICE;
     }
+
+    // Hoist all Zstd buffer allocations and scratch lease acquisition before mutating
+    // pinned host staging or enqueueing any GPU work so an OOM failure leaves the stream clean.
+    const uint32_t num_zstd = static_cast<uint32_t>(zstd_indices.size());
+    const size_t zidx_bytes = static_cast<size_t>(num_zstd) * sizeof(uint32_t);
+    if (num_zstd > 0u) {
+        if (!sl.d_zstd_idx.Ensure(num_zstd) || !sl.h_zstd_idx.Ensure(zidx_bytes) ||
+            !sl.d_zstd_actual.Ensure(num_pages) || !sl.d_zstd_status.Ensure(num_pages)) {
+            return TENZZA_CODEC_ERR_DEVICE;
+        }
+        if (sl.zstd_lease.d_lit_scratch() == nullptr ||
+            max_zstd_exp > sl.zstd_lease.lit_stride() || num_zstd > sl.zstd_leased_pages) {
+            sl.zstd_lease.ClearStreamDirty();
+            if (!sl.zstd_lease.Acquire(st->device_id, num_zstd, max_zstd_exp, stream)) {
+                return TENZZA_CODEC_ERR_DEVICE;
+            }
+            sl.zstd_leased_pages = num_zstd;
+        }
+    }
+
     std::memcpy(sl.h_pages.ptr, pages.data(), pages_bytes);
     if (hipMemcpyAsync(sl.d_pages.ptr, sl.h_pages.ptr, pages_bytes, hipMemcpyHostToDevice,
                        stream) != hipSuccess) {
@@ -959,26 +979,12 @@ int32_t TzdbAsyncOuterRingEnqueue(void *ring_opaque, int ring_slot,
         }
     }
 
-    if (!zstd_indices.empty()) {
-        const uint32_t num_zstd = static_cast<uint32_t>(zstd_indices.size());
-        const size_t zidx_bytes = static_cast<size_t>(num_zstd) * sizeof(uint32_t);
-        if (!sl.d_zstd_idx.Ensure(num_zstd) || !sl.h_zstd_idx.Ensure(zidx_bytes) ||
-            !sl.d_zstd_actual.Ensure(num_pages) || !sl.d_zstd_status.Ensure(num_pages)) {
-            return TENZZA_CODEC_ERR_DEVICE;
-        }
+    if (num_zstd > 0u) {
         std::memcpy(sl.h_zstd_idx.ptr, zstd_indices.data(), zidx_bytes);
         if (hipMemcpyAsync(sl.d_zstd_idx.ptr, sl.h_zstd_idx.ptr, zidx_bytes,
                            hipMemcpyHostToDevice, stream) != hipSuccess) {
             (void)hipGetLastError();
             return TENZZA_CODEC_ERR_DEVICE;
-        }
-        if (sl.zstd_lease.d_lit_scratch() == nullptr ||
-            max_zstd_exp > sl.zstd_lease.lit_stride() || num_zstd > sl.zstd_leased_pages) {
-            sl.zstd_lease.ClearStreamDirty();
-            if (!sl.zstd_lease.Acquire(st->device_id, num_zstd, max_zstd_exp, stream)) {
-                return TENZZA_CODEC_ERR_DEVICE;
-            }
-            sl.zstd_leased_pages = num_zstd;
         }
         if (tenzza::runtime::gpu_zstd::LaunchPortableZstdDecompressBatch(
                 sl.d_pages.ptr, sl.d_zstd_idx.ptr, num_zstd, d_src_buf, sl.d_inner.ptr,

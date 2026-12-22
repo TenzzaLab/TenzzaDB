@@ -8,6 +8,7 @@
 
 #include "executor/ops_join_sip.hpp"
 #include "executor/case_enum_key.hpp"
+#include "executor/join_runtime_aqe.hpp"
 
 #include "planner/expr_program_lowerer.hpp"
 #include "planner/fragment_tpch_ops.hpp"
@@ -836,8 +837,9 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
     {
         ScopedActiveSipBloomPush sip_push_guard(state.active_sip_blooms);
         std::vector<std::pair<uint32_t, size_t> > pushed_sip_slots;
-        if (!probe_evaluated && state.forced_variant.empty() && !used_self_cse &&
-            !NodeSubtreeContainsErrorFunc(*probe_node) && api.join_bloom_build != nullptr) {
+        if (!probe_evaluated && !state.disable_specializations && state.forced_variant.empty() &&
+            !used_self_cse && !NodeSubtreeContainsErrorFunc(*probe_node) &&
+            api.join_bloom_build != nullptr) {
             std::unordered_set<uint64_t> probe_out_binds;
             probe_out_binds.reserve(probe_node->output_bindings.size());
             for (size_t i = 0u; i < probe_node->output_bindings.size(); ++i) {
@@ -881,12 +883,17 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
                         probe_out_binds.end()) {
                     continue;
                 }
+                ColumnBinding scan_bind;
+                if (!TraceScalarProbeKeyToScanBinding(probe_node, pexpr, scan_bind, true,
+                                                      state.dag_cte_cache)) {
+                    continue;
+                }
                 idx_t bslot = 0;
                 if (!build_tables[s].FindColumnByBinding(bcr.binding, bslot)) {
                     continue;
                 }
                 DeviceColumn &bcol = build_tables[s].columns[bslot];
-                if (!IsScalarSipKeyDType(bcol.dtype)) {
+                if (!IsScalarSipKeyDType(bcol.dtype) || bcol.logical_type != pcr.return_type) {
                     continue;
                 }
                 if ((state.device_id != 0 && bcol.IsGpuColumnStoreRef()) ||
@@ -909,7 +916,7 @@ bool TryExecuteStarJoinAggFusion(ExecRuntimeState &state, const ExecNode &agg_no
                     state.RecordKernelLaunch(1ULL);
                     if (bf->handle.bloom_fp_pct <= 50u) {
                         ActiveSipBloomBinding binding;
-                        binding.probe_binding_key = PackSipBindingKey(pcr.binding);
+                        binding.probe_binding_key = PackSipBindingKey(scan_bind);
                         binding.bloom = &bf->handle;
                         binding.key_dtype = bcol.dtype;
                         binding.applied = false;

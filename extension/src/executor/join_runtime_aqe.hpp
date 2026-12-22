@@ -73,11 +73,16 @@ bool ExceedsHardwareL2JoinBuildThreshold(const GpuHardwareCostProfile &hw,
 // Returns true iff `dt` is a scalar fixed-width dtype eligible for Mode F0 E5 SIP Bloom fusion.
 bool IsScalarFixedSipKeyDType(TenzzaDType dt);
 
-// Traces a bare probe-side join key expression through PROJECTION* / FILTER* down to a
-// leaf SEQ_SCAN output ColumnBinding. Returns false on computed keys, casts, or non-scan leaves.
+// Traces a bare probe-side join key expression through commuting operators
+// (PROJECTION* / FILTER*, and optionally non-grouping-set AGGREGATE on a GROUP BY key)
+// down to a leaf SEQ_SCAN / DIRECT_STORAGE_SCAN output ColumnBinding.
+// Rejects non-commuting operators (LIMIT / TOP_N / WINDOW / DISTINCT / CTE_REF / SET_OP / joins)
+// and any node registered in `dag_cache`.
 bool TraceScalarProbeKeyToScanBinding(const ExecNode *probe_root,
                                       const Expression &probe_key_expr,
-                                      ColumnBinding &scan_binding_out);
+                                      ColumnBinding &scan_binding_out,
+                                      bool allow_group_by_agg = false,
+                                      const DagCteCache *dag_cache = nullptr);
 
 // RAII guard pushing a live Join SIP Bloom binding onto `state.active_sip_blooms` for the
 // duration of probe-subtree execution and popping it cleanly on scope exit.

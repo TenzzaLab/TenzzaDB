@@ -647,6 +647,13 @@ bool EvalTableFilterOnPage(const TableFilter &tf, const PageFilterStatsView &pv,
             return true;
         }
         if (st.is_floating) {
+            // Parquet float min/max omit NaN; under DuckDB total-order float semantics,
+            // NaN > finite, NaN >= finite, and NaN != finite are TRUE, so fail open.
+            if (op == ExpressionType::COMPARE_GREATERTHAN ||
+                op == ExpressionType::COMPARE_GREATERTHANOREQUALTO ||
+                op == ExpressionType::COMPARE_NOTEQUAL) {
+                return true;
+            }
             double cval = 0.0;
             if (!ExtractDoubleFromDuckValue(cmp.constant, col_type, cval) || std::isnan(cval) ||
                 std::isnan(st.min_f64) || std::isnan(st.max_f64)) {

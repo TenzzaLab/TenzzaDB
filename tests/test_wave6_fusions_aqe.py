@@ -724,3 +724,192 @@ def test_wave6_disable_specializations_parity(
     finally:
         gpu_con.close()
         cpu_con.close()
+
+
+def test_p0_2_sip_bloom_does_not_poison_shared_materialized_cte_and_union_all(
+    tmp_path: Path,
+) -> None:
+    """P0-2 regression: live SIP Bloom pushdown from one consumer must never poison
+    a shared MATERIALIZED CTE or DagCteCache/UNION ALL subtree read by another consumer.
+    """
+    device = _require_gpu()
+    db_path = tmp_path / "p0_2_sip_shared.duckdb"
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        # >= 32,768 rows so Mode F0 live SIP Bloom pushdown is eligible.
+        con.execute(
+            """
+            CREATE TABLE fact_sip AS
+            SELECT
+                i::BIGINT AS id,
+                (i % 10000)::INTEGER AS k,
+                (i % 17)::INTEGER AS grp,
+                ((i * 13) % 1000)::BIGINT AS v
+            FROM range(0, 65536) t(i);
+
+            CREATE TABLE dim_sel AS
+            SELECT i::INTEGER AS k, ('tag_' || i::VARCHAR) AS tag
+            FROM range(0, 12) t(i);
+            """
+        )
+    finally:
+        con.close()
+
+    queries = [
+        (
+            "materialized_cte_join_and_unfiltered_union_all",
+            """
+            WITH shared_cte AS MATERIALIZED (
+                SELECT k, grp, v
+                FROM fact_sip
+                WHERE v >= 10
+            )
+            SELECT 'filtered' AS branch, COUNT(*) AS cnt, SUM(s.v) AS sv
+            FROM shared_cte s
+            JOIN dim_sel d ON s.k = d.k
+            UNION ALL
+            SELECT 'unfiltered' AS branch, COUNT(*) AS cnt, SUM(s.v) AS sv
+            FROM shared_cte s
+            ORDER BY branch
+            """,
+        ),
+        (
+            "inlined_cte_dag_cache_join_and_unfiltered_union_all",
+            """
+            WITH shared_agg AS (
+                SELECT k, COUNT(*) AS c, SUM(v) AS sv
+                FROM fact_sip
+                WHERE v >= 10
+                GROUP BY k
+            )
+            SELECT 'filtered' AS branch, COUNT(*) AS groups, SUM(s.c) AS rows_sum, SUM(s.sv) AS val_sum
+            FROM shared_agg s
+            JOIN dim_sel d ON s.k = d.k
+            UNION ALL
+            SELECT 'unfiltered' AS branch, COUNT(*) AS groups, SUM(s.c) AS rows_sum, SUM(s.sv) AS val_sum
+            FROM shared_agg s
+            ORDER BY branch
+            """,
+        ),
+        (
+            "duplicate_scan_filter_union_all_with_sip_branch",
+            """
+            SELECT 'filtered' AS branch, COUNT(*) AS cnt, SUM(f.v) AS sv
+            FROM (SELECT k, v FROM fact_sip WHERE v >= 20) f
+            JOIN dim_sel d ON f.k = d.k
+            UNION ALL
+            SELECT 'unfiltered' AS branch, COUNT(*) AS cnt, SUM(f.v) AS sv
+            FROM (SELECT k, v FROM fact_sip WHERE v >= 20) f
+            ORDER BY branch
+            """,
+        ),
+    ]
+
+    gpu_con, cpu_con = _open_isolated_pair(db_path, device)
+    try:
+        for label, sql in queries:
+            rows = _assert_gpu_parity(gpu_con, cpu_con, sql, label=label)
+            # Sanity check: unfiltered branch must retain vastly more rows than the 12-key filtered branch.
+            assert rows[1][1] > rows[0][1] * 10, f"[{label}] unexpected counts: {rows!r}"
+    finally:
+        gpu_con.close()
+        cpu_con.close()
+
+
+def test_p0_3_star_join_sip_does_not_push_past_topn_limit_or_window(
+    tmp_path: Path,
+) -> None:
+    """P0-3 regression: Star-Join pre-probe SIP Bloom pushdown must reject non-commuting
+    probe operators (TOP_N, LIMIT, WINDOW) so pre-join truncation/ranking semantics stay exact.
+    """
+    device = _require_gpu()
+    db_path = tmp_path / "p0_3_star_noncommuting.duckdb"
+    con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        # Deliberately put dim_a keys (k < 25) mostly at LOWER scores while top-200 scores
+        # contain only a handful of dim_a keys, so pushing SIP below TOP_N/LIMIT/WINDOW
+        # would dramatically corrupt row counts and window ranks.
+        con.execute(
+            """
+            CREATE TABLE fact_star AS
+            SELECT
+                i::BIGINT AS id,
+                (i % 4000)::INTEGER AS k,
+                (i % 8)::INTEGER AS grp,
+                (i % 20)::INTEGER AS k2,
+                (i * 3)::BIGINT AS score,
+                ((i * 7) % 500)::BIGINT AS val
+            FROM range(0, 65536) t(i);
+
+            CREATE TABLE dim_a AS
+            SELECT (i * 100)::INTEGER AS k, ('a_' || (i % 4)::VARCHAR) AS tag_a
+            FROM range(0, 20) t(i);
+
+            CREATE TABLE dim_b AS
+            SELECT i::INTEGER AS k2, ('b_' || (i % 3)::VARCHAR) AS tag_b
+            FROM range(0, 6) t(i);
+            """
+        )
+    finally:
+        con.close()
+
+    queries = [
+        (
+            "star_join_over_topn_probe",
+            """
+            SELECT da.tag_a, db.tag_b, COUNT(*) AS cnt, SUM(p.val) AS sv
+            FROM (
+                SELECT id, k, k2, val
+                FROM fact_star
+                ORDER BY score DESC, id DESC
+                LIMIT 250
+            ) p
+            JOIN dim_a da ON p.k = da.k
+            JOIN dim_b db ON p.k2 = db.k2
+            GROUP BY da.tag_a, db.tag_b
+            ORDER BY da.tag_a, db.tag_b
+            """,
+        ),
+        (
+            "star_join_over_window_probe",
+            """
+            SELECT da.tag_a, COUNT(*) AS cnt, SUM(w.rn) AS sum_rn, SUM(w.val) AS sv
+            FROM (
+                SELECT
+                    id,
+                    k,
+                    k2,
+                    val,
+                    ROW_NUMBER() OVER (PARTITION BY grp ORDER BY score DESC, id DESC) AS rn
+                FROM fact_star
+            ) w
+            JOIN dim_a da ON w.k = da.k
+            JOIN dim_b db ON w.k2 = db.k2
+            GROUP BY da.tag_a
+            ORDER BY da.tag_a
+            """,
+        ),
+        (
+            "star_join_over_limit_probe",
+            """
+            SELECT da.tag_a, COUNT(*) AS cnt, SUM(p.val) AS sv
+            FROM (
+                SELECT k, val
+                FROM fact_star
+                WHERE score >= 0
+                LIMIT 300
+            ) p
+            JOIN dim_a da ON p.k = da.k
+            GROUP BY da.tag_a
+            ORDER BY da.tag_a
+            """,
+        ),
+    ]
+
+    gpu_con, cpu_con = _open_isolated_pair(db_path, device)
+    try:
+        for label, sql in queries:
+            _assert_gpu_parity(gpu_con, cpu_con, sql, label=label)
+    finally:
+        gpu_con.close()
+        cpu_con.close()

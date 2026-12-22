@@ -1014,3 +1014,72 @@ def test_fail_closed_guards_encrypted_parquet_and_corrupt_vortex(con, tmp_path: 
     bad_vortex.write_bytes(b"VTXF" + b"\xff" * 48 + b"VTXF")
     with pytest.raises(duckdb.Error, match="UNSUPPORTED_VORTEX_LAYOUT"):
         con.execute(f"SELECT * FROM read_vortex({_literal(bad_vortex)})").fetchall()
+
+
+def test_p1_1_parquet_float_nan_not_dropped_by_zonemap_or_page_index(
+    con, cpu_con, tmp_path: Path
+):
+    """P1-1 regression: Parquet float/double min/max stats omit NaN; under DuckDB
+    total-order float semantics (NaN > finite, NaN >= finite, NaN != finite are TRUE),
+    ZoneMap and PageIndex pruning must never drop RowGroups/pages containing NaN.
+    """
+    pq_path = tmp_path / "float_nan_zonemap.parquet"
+    # Multi-RG Parquet file:
+    #   RG 0 (0..2047):    all 1.0 except several NaN rows -> finite min == max == 1.0!
+    #   RG 1 (2048..4095): values in [1.0, 5.0] + several NaN rows -> finite max == 5.0 < 10.0!
+    #   RG 2 (4096..6143): finite values in [1.0, 5.0] with no NaN
+    #   RG 3 (6144..8191): mixed finite, -inf, +inf, NULL, and NaN rows
+    cpu_con.execute(
+        f"""
+        COPY (
+            SELECT
+                i::BIGINT AS id,
+                CASE
+                    WHEN i < 2048 THEN CASE WHEN i % 500 = 7 THEN 'nan'::FLOAT ELSE 1.0::FLOAT END
+                    WHEN i < 4096 THEN CASE WHEN i % 500 = 13 THEN 'nan'::FLOAT ELSE (1.0 + (i % 5))::FLOAT END
+                    WHEN i < 6144 THEN (1.0 + (i % 5))::FLOAT
+                    ELSE CASE
+                        WHEN i % 400 = 0 THEN 'nan'::FLOAT
+                        WHEN i % 400 = 1 THEN 'inf'::FLOAT
+                        WHEN i % 400 = 2 THEN '-inf'::FLOAT
+                        WHEN i % 400 = 3 THEN NULL::FLOAT
+                        ELSE (2.0 + (i % 4))::FLOAT
+                    END
+                END AS f32,
+                CASE
+                    WHEN i < 2048 THEN CASE WHEN i % 500 = 7 THEN 'nan'::DOUBLE ELSE 1.0::DOUBLE END
+                    WHEN i < 4096 THEN CASE WHEN i % 500 = 13 THEN 'nan'::DOUBLE ELSE (1.0 + (i % 5))::DOUBLE END
+                    WHEN i < 6144 THEN (1.0 + (i % 5))::DOUBLE
+                    ELSE CASE
+                        WHEN i % 400 = 0 THEN 'nan'::DOUBLE
+                        WHEN i % 400 = 1 THEN 'inf'::DOUBLE
+                        WHEN i % 400 = 2 THEN '-inf'::DOUBLE
+                        WHEN i % 400 = 3 THEN NULL::DOUBLE
+                        ELSE (2.0 + (i % 4))::DOUBLE
+                    END
+                END AS f64
+            FROM range(0, 8192) t(i)
+        ) TO {_literal(pq_path)} (FORMAT parquet, ROW_GROUP_SIZE 2048)
+        """
+    )
+
+    lit = _literal(pq_path)
+    for col in ("f32", "f64"):
+        for pred in (
+            f"{col} > 10.0",
+            f"{col} >= 10.0",
+            f"{col} != 1.0",
+            f"{col} < 0.0",
+            f"{col} = 10.0",
+            f"{col} > 10.0 AND {col} < 20.0",
+        ):
+            sql = (
+                f"SELECT COUNT(*), COALESCE(SUM(id), 0), "
+                f"SUM(CASE WHEN isnan({col}) THEN 1 ELSE 0 END) "
+                f"FROM read_parquet({lit}) WHERE {pred}"
+            )
+            actual = con.execute(sql).fetchall()
+            expected = cpu_con.execute(sql).fetchall()
+            assert actual == expected, f"Parquet NaN mismatch on {col} / {pred}: {actual!r} != {expected!r}"
+            if pred in (f"{col} > 10.0", f"{col} >= 10.0", f"{col} != 1.0"):
+                assert actual[0][2] > 0, f"Expected NaN rows to survive for {col} / {pred}: {actual!r}"

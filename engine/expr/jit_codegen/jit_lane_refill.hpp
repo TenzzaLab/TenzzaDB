@@ -74,6 +74,7 @@ __device__ __forceinline__ void LaneRefillFeedTile(
         if (w < wid) wave_base += c;
         tile_surv += c;
     }
+    __syncthreads();
 
     if (tile_surv == 0u) return;
 
@@ -91,7 +92,6 @@ __device__ __forceinline__ void LaneRefillFeedTile(
     if (new_cnt >= kLaneRefillBlockThreads) {
         const uint32_t drain_base = new_cnt - kLaneRefillBlockThreads;
         const uint32_t dr = s.rows[drain_base + tid];
-        __syncthreads();
         if (tid == 0u) s.count = drain_base;
         __syncthreads();
         consume(dr);

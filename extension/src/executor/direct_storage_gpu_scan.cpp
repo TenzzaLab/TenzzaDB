@@ -401,6 +401,11 @@ bool EvalTableFilterOnBlockStats(const TableFilter &tf, const StorageBlockStats 
         if (cmp.constant.IsNull() || st.all_null) { return false; }
         if (!st.has_min_max) { return true; }
         if (st.is_floating) {
+            // Under DuckDB total-order float semantics, NaN > finite / >= finite / != finite
+            // are TRUE, while Parquet/storage float min/max exclude NaN unless proven NaN-free.
+            if (op == ExpressionType::COMPARE_GREATERTHAN ||
+                op == ExpressionType::COMPARE_GREATERTHANOREQUALTO ||
+                op == ExpressionType::COMPARE_NOTEQUAL) { return true; }
             double cval = 0.0;
             if (!ExtractDoubleFromValue(cmp.constant, col_type, cval) ||
                 std::isnan(cval) || std::isnan(st.min_f64) || std::isnan(st.max_f64)) { return true; }

@@ -1082,6 +1082,9 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
                             } catch (const ConversionException &) {
                                 rg_ok = false;
                                 break;
+                            } catch (const InvalidInputException &) {
+                                rg_ok = false;
+                                break;
                             }
                             if (fpred.IsStoreRef()) EnsureFlatOnGpu(fpred, state.device_id);
                             if (fpred.dtype != TENZZA_DTYPE_BOOL) {
@@ -1169,6 +1172,9 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
                                 rg_ok = false;
                                 break;
                             } catch (const ConversionException &) {
+                                rg_ok = false;
+                                break;
+                            } catch (const InvalidInputException &) {
                                 rg_ok = false;
                                 break;
                             }
@@ -1425,6 +1431,8 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
                 } catch (const OutOfRangeException &) {
                     keys_ok = false;
                 } catch (const ConversionException &) {
+                    keys_ok = false;
+                } catch (const InvalidInputException &) {
                     keys_ok = false;
                 }
 

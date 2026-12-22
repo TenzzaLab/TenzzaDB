@@ -261,6 +261,9 @@ std::shared_ptr<TzdbTableHandle> TryResolveTzdbHandleForScan(ExecRuntimeState &s
         TableScanBindData &bind = scan_node.bind_data->Cast<TableScanBindData>();
         if (bind.table.IsDuckTable()) {
             DuckTableEntry &dt = bind.table.Cast<DuckTableEntry>();
+            if (!IsTableCleanForGpuResidentCache(state.exec_ctx.client, dt)) {
+                return std::shared_ptr<TzdbTableHandle>();
+            }
             std::shared_ptr<TzdbTableHandle> companion =
                 FindTzdbForDuckTable(state.exec_ctx.client, dt);
             if (companion &&
@@ -1060,7 +1063,11 @@ DeviceTable ExecuteDelimGetNode(ExecRuntimeState &state, const ExecNode &node) {
 }
 
 DeviceTable ExecuteMaterializedCteNode(ExecRuntimeState &state, const ExecNode &node) {
-    DeviceTable body = ExecuteExecNode(state, *node.children[0]);
+    DeviceTable body;
+    {
+        ScopedSuppressActiveSipBlooms suppress_sip(state);
+        body = ExecuteExecNode(state, *node.children[0]);
+    }
     EnsureHostTableUploadedToGpu(state, body);
 
     bool had_prev = false;

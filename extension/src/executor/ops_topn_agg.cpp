@@ -1909,6 +1909,8 @@ bool ExecuteHavingResidualTopNFused(ExecRuntimeState &state, const ExecNode &top
             keys_ok = false;
         } catch (const ConversionException &) {
             keys_ok = false;
+        } catch (const InvalidInputException &) {
+            keys_ok = false;
         }
         if (keys_ok) {
             std::vector<TenzzaColumnView> kviews;

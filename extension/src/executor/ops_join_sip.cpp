@@ -1490,7 +1490,7 @@ bool TryExecuteSipHashJoin(ExecRuntimeState &state, const ExecNode &node,
         const Expression *spexpr = (probe_side == 0u) ? scond.left.get() : scond.right.get();
         if (spexpr != nullptr &&
             TraceScalarProbeKeyToScanBinding(node.children[probe_side].get(), *spexpr,
-                                             live_sip_scan_bind)) {
+                                             live_sip_scan_bind, false, state.dag_cte_cache)) {
             can_push_live_sip = true;
         }
     }

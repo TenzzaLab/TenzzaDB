@@ -449,3 +449,88 @@ finally:
     for q, got_rows, exp_rows in zip(queries, payload["results"], expected):
         got_tuples = [tuple(r) for r in got_rows]
         _assert_rows_equal(got_tuples, exp_rows, f"{transport}/{outer_codec}/direct={direct_io}: {q}")
+
+
+def test_p1_5_uncommitted_dml_on_tzdb_companion_rowid_semi_join(tmp_path: Path) -> None:
+    """P1-5 regression: TryResolveTzdbHandleForScan must reject the .tzdb companion
+    when the DuckDB table has uncommitted UPDATE or equal-row-count DELETE+INSERT
+    mutations during a rowid-probe semi-join.
+    """
+    device = _detect_gpu_device()
+    if device is None:
+        pytest.skip("GPU required")
+
+    gpu_db = tmp_path / "p1_5_dml_gpu.db"
+    cpu_db = tmp_path / "p1_5_dml_cpu.db"
+    tzdb_path = tmp_path / "p1_5_dml_gpu.tzdb"
+
+    init_sql = """
+        CREATE TABLE fact AS
+        SELECT
+            i::BIGINT AS id,
+            (i % 500)::BIGINT AS k,
+            ('orig_' || i::VARCHAR) AS payload
+        FROM range(0, 8192) t(i);
+
+        CREATE TABLE dim_keys AS
+        SELECT (i * 10)::BIGINT AS k
+        FROM range(0, 20) t(i);
+    """
+    for p in (gpu_db, cpu_db):
+        c = duckdb.connect(str(p), config={"threads": "2"})
+        try:
+            c.execute(init_sql)
+        finally:
+            c.close()
+
+    # Build .tzdb companion alongside gpu_db matching fact's committed row count.
+    w = tenzza.connect(str(gpu_db), mode="auto", device=device)
+    try:
+        w.execute(f"COPY (SELECT * FROM fact) TO '{tzdb_path}' (FORMAT tenzza, RG_SIZE 4096)")
+    finally:
+        w.close()
+
+    semi_sql = """
+        SELECT id, k, payload
+        FROM fact
+        WHERE k IN (SELECT k FROM dim_keys)
+        ORDER BY id
+    """
+
+    gpu_con = tenzza.connect(str(gpu_db), mode="gpu", device=device)
+    cpu_con = duckdb.connect(str(cpu_db), config={"threads": "2"})
+    try:
+        # 1. Baseline committed state matches CPU 100%.
+        _assert_rows_equal(gpu_con.execute(semi_sql).fetchall(), cpu_con.execute(semi_sql).fetchall(), "baseline")
+
+        # 2. Uncommitted UPDATE (same total_rows as .tzdb companion!) must be visible.
+        gpu_con.execute("BEGIN TRANSACTION")
+        cpu_con.execute("BEGIN TRANSACTION")
+        upd_sql = "UPDATE fact SET payload = 'mutated_' || id::VARCHAR WHERE id IN (0, 10, 20)"
+        gpu_con.execute(upd_sql)
+        cpu_con.execute(upd_sql)
+        got_upd = gpu_con.execute(semi_sql).fetchall()
+        exp_upd = cpu_con.execute(semi_sql).fetchall()
+        _assert_rows_equal(got_upd, exp_upd, "uncommitted_update")
+        assert got_upd[0] == (0, 0, "mutated_0")
+
+        # 3. Uncommitted DELETE + INSERT preserving exact total_rows must be visible.
+        dml_sql = [
+            "DELETE FROM fact WHERE id = 30",
+            "INSERT INTO fact VALUES (99999, 30, 'reinserted_30')",
+        ]
+        for s in dml_sql:
+            gpu_con.execute(s)
+            cpu_con.execute(s)
+        got_di = gpu_con.execute(semi_sql).fetchall()
+        exp_di = cpu_con.execute(semi_sql).fetchall()
+        _assert_rows_equal(got_di, exp_di, "uncommitted_delete_insert")
+        assert got_di[-1] == (99999, 30, "reinserted_30")
+
+        # 4. ROLLBACK restores exact committed baseline.
+        gpu_con.execute("ROLLBACK")
+        cpu_con.execute("ROLLBACK")
+        _assert_rows_equal(gpu_con.execute(semi_sql).fetchall(), cpu_con.execute(semi_sql).fetchall(), "post_rollback")
+    finally:
+        gpu_con.close()
+        cpu_con.close()
