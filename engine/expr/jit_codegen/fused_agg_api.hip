@@ -352,7 +352,11 @@ struct ResolvedColBuilder {
                 TenzzaColKey ck{v.store_table_hash, ref_rows, v.store_col_idx, 0u};
                 auto entry = tenzza::storage::internal::Store().Find(ck);
                 if (!entry) return false;
-                if (entry->layout == TENZZA_COL_FIXED_COMP && entry->fixed_comp && !entry->fixed_comp->lazy_flat) {
+                auto lazy_flat =
+                    (entry->layout == TENZZA_COL_FIXED_COMP)
+                        ? tenzza::storage::internal::Store().GetLazyFlat(entry)
+                        : nullptr;
+                if (entry->layout == TENZZA_COL_FIXED_COMP && entry->fixed_comp && !lazy_flat) {
                     const auto &fc = *entry->fixed_comp;
                     const uint8_t want_w = tenzza::expr::FixedDTypeByteWidth(want_dtype);
                     const bool want_sgn = tenzza::expr::IsSignedIntDType(want_dtype);
@@ -419,8 +423,8 @@ struct ResolvedColBuilder {
                     pins.push_back(std::move(entry));
                 } else if (entry->layout == TENZZA_COL_FIXED ||
                            (entry->layout == TENZZA_COL_FIXED_COMP && entry->fixed_comp &&
-                            entry->fixed_comp->lazy_flat)) {
-                    auto ff = (entry->layout == TENZZA_COL_FIXED) ? entry->fixed : entry->fixed_comp->lazy_flat;
+                            lazy_flat)) {
+                    auto ff = (entry->layout == TENZZA_COL_FIXED) ? entry->fixed : std::move(lazy_flat);
                     if (!ff || !ff->d_data || ff->rows < row_count) return false;
                     if (ff->width != 1u && ff->width != 2u && ff->width != 4u && ff->width != 8u) return false;
                     if ((want_dtype == TENZZA_DTYPE_F32 && ff->width != 4u) ||

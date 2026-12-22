@@ -704,3 +704,205 @@ def test_unique_analytics_distinct_parity(
         assert by_grp[None] in {5, 25}
     finally:
         con.close()
+
+
+# =============================================================================
+# 4. R3 Review Hotfix Regressions (P0-1, P0-2, P1-2, P2-1)
+# =============================================================================
+
+
+def test_r3_review_hotfix_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    device = _GPU_DEVICE
+    assert device is not None
+
+    db_path = tmp_path / "r3_hotfix_regressions.db"
+    setup_con = duckdb.connect(str(db_path), config={"threads": "2"})
+    try:
+        setup_con.execute(
+            """
+            CREATE TABLE ord_any_t (
+                grp VARCHAR,
+                ord_k INTEGER,
+                val VARCHAR,
+                const_v INTEGER
+            );
+            INSERT INTO ord_any_t VALUES
+                ('g1', 10, 'first_asc',  7),
+                ('g1', 20, 'mid_val',    7),
+                ('g1', 30, 'first_desc', 7),
+                ('g2',  1, 'alpha',      9),
+                ('g2',  2, 'omega',      9),
+                ('g2',  3, NULL,         9);
+
+            CREATE TABLE date_edge_t (
+                id INTEGER NOT NULL,
+                d DATE,
+                n INTEGER
+            );
+            INSERT INTO date_edge_t VALUES
+                (1, DATE 'infinity',   -2147483648),
+                (2, DATE '-infinity',  -2147483648),
+                (3, NULL,              -2147483648),
+                (4, DATE '1970-01-01',  2147483646),
+                (5, DATE '1969-12-22', -2147483648),
+                (6, DATE '1970-01-01',  NULL),
+                (7, DATE 'infinity',    NULL);
+
+            CREATE TABLE date_ovf_plus_t (id INTEGER NOT NULL, d DATE, n INTEGER);
+            INSERT INTO date_ovf_plus_t VALUES (1, DATE '1970-01-01', 2147483647);
+
+            CREATE TABLE date_ovf_minus_t (id INTEGER NOT NULL, d DATE, n INTEGER);
+            INSERT INTO date_ovf_minus_t VALUES (1, DATE '1970-01-01', 2147483647);
+
+            CREATE TABLE tb_edge_t (
+                id INTEGER NOT NULL,
+                d DATE,
+                orig DATE
+            );
+            INSERT INTO tb_edge_t VALUES
+                (1, DATE '5877642-06-25 (BC)', NULL),
+                (2, DATE '5877642-06-25 (BC)', DATE 'infinity'),
+                (3, DATE '5877642-06-25 (BC)', DATE '-infinity'),
+                (4, DATE 'infinity',            DATE '1970-01-01'),
+                (5, DATE 'infinity',            NULL),
+                (6, DATE 'infinity',            DATE 'infinity');
+
+            CREATE TABLE tb_ovf_t (id INTEGER NOT NULL, d DATE);
+            INSERT INTO tb_ovf_t VALUES (1, DATE '5877642-06-25 (BC)');
+
+            CREATE TABLE empty_tbl (grp VARCHAR, x DOUBLE, xi INTEGER);
+            CHECKPOINT;
+            """
+        )
+    finally:
+        setup_con.close()
+
+    # P0-1a: Unordered ANY_VALUE(DISTINCT x) / ARBITRARY(DISTINCT x) stays native GPU (0 fallbacks).
+    # P0-2a: DATE 'infinity' / NULL +/- (-2147483648)::INT never throws spurious overflow.
+    # P1-2a: TIME_BUCKET(BC_MIN_DATE, NULL/infinity origin) returns NULL cleanly (0 spurious overflow).
+    # P2-1:  Empty-input multi-point QUANTILE_CONT/QUANTILE_DISC(DISTINCT x, [...]) (ungrouped & grouped).
+    native_queries = [
+        (
+            "p0_1_unordered_any_value_arbitrary_distinct_native",
+            """
+            SELECT
+                grp,
+                any_value(DISTINCT const_v) AS av_d,
+                arbitrary(DISTINCT const_v) AS arb_d
+            FROM ord_any_t
+            GROUP BY grp
+            ORDER BY grp
+            """,
+        ),
+        (
+            "p0_2_date_inf_null_int_min_no_spurious_ovf",
+            """
+            SELECT
+                id,
+                d - n AS sub_d,
+                CASE WHEN id IN (1, 2, 3, 4, 6, 7) THEN d + n ELSE NULL END AS add_d,
+                CASE WHEN id IN (1, 2, 3, 4, 6, 7) THEN n + d ELSE NULL END AS comm_add_d,
+                CASE WHEN id IN (1, 2, 3, 5) THEN d - (-2147483648)::INT ELSE NULL END AS sub_lit_min
+            FROM date_edge_t
+            ORDER BY id
+            """,
+        ),
+        (
+            "p1_2_time_bucket_bc_min_date_bad_origin_null",
+            """
+            SELECT
+                id,
+                time_bucket(INTERVAL '10 days', d, orig) AS tb_days,
+                time_bucket(INTERVAL '12 hours', d, orig) AS tb_hours,
+                time_bucket(INTERVAL '1 month', d, orig) AS tb_months,
+                time_bucket(INTERVAL '10 days', d, NULL::DATE) AS tb_lit_null_orig,
+                time_bucket(INTERVAL '10 days', d, DATE 'infinity') AS tb_lit_inf_orig
+            FROM tb_edge_t
+            ORDER BY id
+            """,
+        ),
+        (
+            "p2_1_empty_multipoint_quantile_distinct_ungrouped",
+            """
+            SELECT
+                QUANTILE_CONT(DISTINCT x, [0.25, 0.75]) AS qc,
+                QUANTILE_DISC(DISTINCT xi, [0.25, 0.75]) AS qd
+            FROM empty_tbl
+            """,
+        ),
+        (
+            "p2_1_empty_multipoint_quantile_distinct_grouped",
+            """
+            SELECT
+                grp,
+                QUANTILE_CONT(DISTINCT x, [0.25, 0.75]) AS qc,
+                QUANTILE_DISC(DISTINCT xi, [0.25, 0.75]) AS qd
+            FROM empty_tbl
+            GROUP BY grp
+            ORDER BY grp
+            """,
+        ),
+    ]
+    _run_gpu_vs_cpu_matrix(db_path, native_queries, monkeypatch)
+
+    # P0-1b: Ordered any_value(x ORDER BY ...) and arbitrary(x ORDER BY ...) must NOT drop ORDER BY.
+    ord_sql = """
+        SELECT
+            grp,
+            any_value(val ORDER BY ord_k ASC) AS av_asc,
+            any_value(val ORDER BY ord_k DESC) AS av_desc,
+            arbitrary(val ORDER BY ord_k ASC) AS arb_asc,
+            arbitrary(val ORDER BY ord_k DESC) AS arb_desc
+        FROM ord_any_t
+        GROUP BY grp
+        ORDER BY grp
+    """
+    oracle = duckdb.connect(str(db_path), read_only=True, config={"threads": "2"})
+    try:
+        expected_ord = oracle.execute(ord_sql).fetchall()
+        # Sanity: ASC and DESC MUST differ so dropping ORDER BY would fail immediately.
+        assert expected_ord[0][1] != expected_ord[0][2], expected_ord
+        assert expected_ord[0][3] != expected_ord[0][4], expected_ord
+
+        ovf_queries = [
+            ("p0_2_date_plus_int32_max", "SELECT d + n FROM date_ovf_plus_t"),
+            ("p0_2_date_minus_int32_max", "SELECT d - n FROM date_ovf_minus_t"),
+            ("p0_2_date_plus_lit_int32_max", "SELECT d + 2147483647::INT FROM date_ovf_plus_t"),
+            ("p0_2_date_minus_lit_int32_max", "SELECT d - 2147483647::INT FROM date_ovf_minus_t"),
+            ("p0_2_date_plus_int32_max_nested", "SELECT CAST(d + n AS VARCHAR) FROM date_ovf_plus_t"),
+            ("p1_2_time_bucket_bc_min_underflow", "SELECT time_bucket(INTERVAL '2 days', d) FROM tb_ovf_t"),
+        ]
+        for label, sql in ovf_queries:
+            with pytest.raises(duckdb.Error, match="."):
+                oracle.execute(sql).fetchall()
+    finally:
+        oracle.close()
+
+    for disable_spec in ("0", "1"):
+        if disable_spec == "1":
+            monkeypatch.setenv("TENZZA_DISABLE_SPECIALIZATIONS", "1")
+        else:
+            monkeypatch.delenv("TENZZA_DISABLE_SPECIALIZATIONS", raising=False)
+
+        # Ordered any_value/arbitrary cleanly falls back to CPU DuckDB (never drops ORDER BY).
+        con_fb = tenzza.connect(
+            str(db_path), mode="gpu", device=device, require_native=False, read_only=True
+        )
+        try:
+            actual_ord = con_fb.execute(ord_sql).fetchall()
+            _assert_rows_equal(actual_ord, expected_ord, f"disable_spec={disable_spec}/p0_1_ord")
+        finally:
+            con_fb.close()
+
+        # P0-2b & P1-2b: Sentinel collisions throw matching error on GPU (never synthesize +/-infinity).
+        con_nat = tenzza.connect(
+            str(db_path), mode="gpu", device=device, require_native=True, read_only=True
+        )
+        try:
+            for label, sql in ovf_queries:
+                with pytest.raises(Exception, match="."):
+                    con_nat.execute(sql).fetchall()
+        finally:
+            con_nat.close()

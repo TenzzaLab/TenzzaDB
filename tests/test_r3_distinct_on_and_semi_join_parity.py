@@ -511,6 +511,38 @@ def test_ordered_distinct_on_argmax_parity(tmp_path: Path) -> None:
 
     _run_both_modes(db_path, device, queries)
 
+    # P2-3 regression: OrderType::ORDER_DEFAULT respects session default_order ('DESC' vs 'ASC').
+    default_order_sql = """
+        SELECT * FROM (
+            SELECT DISTINCT ON (k1) k1, v_i64, row_id, wide_payload
+            FROM d_tbl
+            WHERE k1 BETWEEN 1 AND 200
+            ORDER BY k1, v_i64
+        ) t ORDER BY k1
+    """
+    gpu_con, cpu_con = _open_isolated_pair(db_path, device)
+    try:
+        cpu_con.execute("SET default_order = 'ASC'")
+        asc_ref = cpu_con.execute(default_order_sql).fetchall()
+        cpu_con.execute("SET default_order = 'DESC'")
+        desc_ref = cpu_con.execute(default_order_sql).fetchall()
+        assert asc_ref != desc_ref, "default_order='DESC' must change DISTINCT ON winner"
+
+        gpu_con.execute("SET default_order = 'DESC'")
+        for mode_tag, disable_spec in (("default", False), ("disable_spec", True)):
+            gpu_con.execute(
+                f"SET tenzza_disable_specializations = {'true' if disable_spec else 'false'}"
+            )
+            _assert_gpu_parity(
+                gpu_con,
+                cpu_con,
+                default_order_sql,
+                label=f"{mode_tag}:p2_3_distinct_on_default_order_desc",
+            )
+    finally:
+        gpu_con.close()
+        cpu_con.close()
+
 
 # =============================================================================
 # 2. High-NDV L2-Partitioned Dedup HashSet (> 300K Distinct Build Keys)

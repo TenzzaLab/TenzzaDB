@@ -1308,7 +1308,7 @@ int32_t TryRunL2PartitionedSumAvgDistinct(hipStream_t stream, uint8_t *h_meta,
                                         d_bmain.As<uint64_t>(),
                                         d_bv0.ptr ? d_bv0.As<uint64_t>() : nullptr,
                                         d_bsent.ptr ? d_bsent.As<uint32_t>() : nullptr, skew_cap,
-                                        max_probe, d_overflow.As<uint32_t>());
+                                        skew_cap, d_overflow.As<uint32_t>());
                                 SumAvgDistAccumHTKernel<decltype(m0)::value, decltype(sg)::value>
                                     <<<dim3(ablocks, 1u, 1u), kBlockThreads, 0, stream>>>(
                                         d_bmain.As<uint64_t>(),
@@ -1319,7 +1319,17 @@ int32_t TryRunL2PartitionedSumAvgDistinct(hipStream_t stream, uint8_t *h_meta,
                             });
                             if (HipFail(hipGetLastError())) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
                         }
-                        if (!SyncExtStream(stream)) return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                        uint32_t ovf = 0u;
+                        if (HipFail(hipMemcpyAsync(h_meta, d_overflow.ptr, sizeof(uint32_t),
+                                                   hipMemcpyDeviceToHost, stream)) ||
+                            !SyncExtStream(stream)) {
+                            return TENZZA_AGG_ERR_KERNEL_LAUNCH;
+                        }
+                        std::memcpy(&ovf, h_meta, sizeof(uint32_t));
+                        if (ovf != 0u) {
+                            sg_skew.Disarm();
+                            return TENZZA_AGG_OK;
+                        }
                     }
                 }
                 if (all_fit) {

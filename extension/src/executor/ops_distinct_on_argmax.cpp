@@ -195,7 +195,11 @@ bool AnalyzeOrderedDistinctNode(ExecRuntimeState &state, const ExecNode &node,
         }
         out.has_non_key_order = true;
         out.non_key_order_idx = non_key_idx;
-        out.is_desc = (ord.type == OrderType::DESCENDING);
+        const OrderType eff_order =
+            (ord.type == OrderType::ORDER_DEFAULT)
+                ? DBConfig::GetConfig(state.exec_ctx.client).options.default_order_type
+                : ord.type;
+        out.is_desc = (eff_order == OrderType::DESCENDING);
         if (ord.null_order == OrderByNullType::NULLS_FIRST) {
             out.nulls_first = true;
         } else if (ord.null_order == OrderByNullType::NULLS_LAST) {

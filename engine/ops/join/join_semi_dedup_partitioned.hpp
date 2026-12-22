@@ -968,7 +968,8 @@ bool ExecutePartitionedDedupHashSet(
     const uint64_t min_wave_slots = std::max<uint64_t>(64ULL, max_part_exact_slots);
     size_t min_wave_bytes = 0u;
     if (!act_parts.empty() &&
-        (MulOvf(static_cast<size_t>(min_wave_slots), sizeof(uint64_t), &min_wave_bytes) ||
+        (max_part_exact_slots >= (1ULL << 32) ||
+         MulOvf(static_cast<size_t>(min_wave_slots), sizeof(uint64_t), &min_wave_bytes) ||
          AlignUp(min_wave_bytes) > avail_ba)) {
         guard.dirty = false;
         return false;

@@ -532,6 +532,13 @@ bool ExprLoweringBuilder::LowerTimeBucket(const BoundFunctionExpression &fn, uin
                 return EmitNullConst(fn.return_type, out_reg);
             }
             if (!TryIntervalFixedMicros(off_iv.days, off_iv.micros, off_fixed_us)) return true;
+            if (off_iv.months == std::numeric_limits<int32_t>::min() ||
+                off_iv.days == std::numeric_limits<int32_t>::min() ||
+                off_fixed_us == std::numeric_limits<int64_t>::min()) {
+                handled = true;
+                return Fail(static_cast<int32_t>(TENZZA_EXPR_ERR_UNSUPPORTED),
+                            "TIME_BUCKET offset interval exceeds negatable range");
+            }
             if (is_months && sid == LogicalTypeId::DATE && off_iv.micros != 0LL) return true;
             arg2_is_offset = true;
         } else if (id2 == sid) {
@@ -562,16 +569,19 @@ bool ExprLoweringBuilder::LowerTimeBucket(const BoundFunctionExpression &fn, uin
     bool check_orig_bad = false;
     uint8_t orig_safe = 0u;
     if (arg2_is_origin) {
-        uint8_t oreg = 0u, oy = 0u;
+        uint8_t oreg = 0u, oy = 0u, safe_x_masked = 0u;
         if (!LowerNode(*fn.children[2], oreg) ||
             !EmitInstr(MakeExprInstr(TENZZA_EOP_EXTRACT_YEAR, TENZZA_DTYPE_I64, oreg, 0u, 0u, 0u,
                                      io_aux),
                        oy) ||
             !EmitInstr(MakeExprInstr(TENZZA_EOP_IS_NULL, TENZZA_DTYPE_BOOL, oy), orig_bad) ||
             !EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, io_dt, orig_bad, z_in, oreg),
-                       orig_safe)) {
+                       orig_safe) ||
+            !EmitInstr(MakeExprInstr(TENZZA_EOP_CASE_WHEN, io_dt, orig_bad, z_in, safe_x),
+                       safe_x_masked)) {
             return false;
         }
+        safe_x = safe_x_masked;
         check_orig_bad = true;
     }
 
@@ -621,8 +631,20 @@ bool ExprLoweringBuilder::LowerTimeBucket(const BoundFunctionExpression &fn, uin
             } else {
                 if (!EmitFloorBucketI64(x64, width_days, 0u, false, 10959LL, b64)) return false;
             }
+            // Reject finite bucket underflow/overflow onto +/-INT32_MAX (DATE +/-infinity
+            // sentinels) or INT32_MIN: ABS(INT32_MIN) and ABS(+/-INT32_MAX)+1 overflow I32.
+            uint8_t b32 = 0u, abs_b = 0u, c1 = 0u, abs_p1 = 0u, chk_z = 0u;
             if (!EmitInstr(MakeExprInstr(TENZZA_EOP_CAST, TENZZA_DTYPE_I32, b64, 0u, 0u, ov_fl,
                                          static_cast<uint8_t>(TENZZA_DTYPE_I64)),
+                           b32) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_ABS, TENZZA_DTYPE_I32, b32, 0u, 0u, ov_fl),
+                           abs_b) ||
+                !EmitConstI32(1, c1) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I32, abs_b, c1, 0u, ov_fl),
+                           abs_p1) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_SUBTRACT, TENZZA_DTYPE_I32, abs_p1, abs_p1),
+                           chk_z) ||
+                !EmitInstr(MakeExprInstr(TENZZA_EOP_ADD, TENZZA_DTYPE_I32, b32, chk_z),
                            bucket_io)) {
                 return false;
             }

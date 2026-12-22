@@ -38,7 +38,7 @@ bool IsOrderInsensitiveAggName(const std::string &lname) {
     return lname == "count" || lname == "count_star" || lname == "sum" ||
            lname == "sum_no_overflow" || lname == "fsum" || lname == "kahan_sum" ||
            lname == "sumkahan" || lname == "avg" || lname == "favg" || lname == "min" ||
-           lname == "max" || lname == "any_value" || lname == "arbitrary" ||
+           lname == "max" ||
            lname == "var_samp" || lname == "variance" || lname == "var_pop" ||
            lname == "stddev_samp" || lname == "stddev" || lname == "stddev_pop" ||
            lname == "corr" || lname == "covar_pop" || lname == "covar_samp" ||
@@ -114,6 +114,10 @@ DeviceTable MakeEmptyDistinctSchemaTable(const vector<LogicalType> &types,
     empty.bindings = bindings;
     empty.columns.reserve(types.size());
     for (size_t c = 0u; c < types.size(); ++c) {
+        if (types[c].IsNested()) {
+            empty.columns.push_back(MakeAllNullColumnOnGpu(types[c], 0ULL, device_id));
+            continue;
+        }
         TenzzaDType dt = TENZZA_DTYPE_I64;
         if (!TryMapLogicalTypeToBridgeDType(types[c], dt)) {
             dt = TENZZA_DTYPE_I64;
@@ -741,8 +745,14 @@ bool AssignDenseGroupIdsOnGpu(ExecRuntimeState &state, const std::vector<DeviceC
                                              false, state.device_id);
         unique_keys_out.reserve(key_cols.size());
         for (size_t k = 0u; k < key_cols.size(); ++k) {
-            unique_keys_out.push_back(AllocateDeviceColumn(
-                key_cols[k].logical_type, key_cols[k].dtype, 0ULL, 0ULL, true, state.device_id));
+            if (key_cols[k].logical_type.IsNested()) {
+                unique_keys_out.push_back(
+                    MakeAllNullColumnOnGpu(key_cols[k].logical_type, 0ULL, state.device_id));
+            } else {
+                unique_keys_out.push_back(AllocateDeviceColumn(
+                    key_cols[k].logical_type, key_cols[k].dtype, 0ULL, 0ULL, true,
+                    state.device_id));
+            }
         }
         return true;
     }
@@ -901,6 +911,9 @@ DeviceColumn AlignColumnByDenseGroupIdOnGpu(ExecRuntimeState &state,
                                             const LogicalType &target_type,
                                             bool fill_zero_if_missing) {
     if (total_groups == 0ULL) {
+        if (target_type.IsNested()) {
+            return MakeAllNullColumnOnGpu(target_type, 0ULL, state.device_id);
+        }
         TenzzaDType dt = TENZZA_DTYPE_I64;
         if (!TryMapLogicalTypeToBridgeDType(target_type, dt)) {
             dt = TENZZA_DTYPE_I64;

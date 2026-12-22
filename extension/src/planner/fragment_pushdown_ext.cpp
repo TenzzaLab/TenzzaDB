@@ -697,8 +697,8 @@ bool TryClassifyExtendedAggregate(const BoundAggregateExpression &agg_expr,
         (lname_pre == "count" || lname_pre == "count_star" || lname_pre == "sum" ||
          lname_pre == "sum_no_overflow" || lname_pre == "fsum" || lname_pre == "kahan_sum" ||
          lname_pre == "sumkahan" || lname_pre == "avg" || lname_pre == "favg" ||
-         lname_pre == "min" || lname_pre == "max" || lname_pre == "any_value" ||
-         lname_pre == "arbitrary" || lname_pre == "var_samp" || lname_pre == "variance" ||
+         lname_pre == "min" || lname_pre == "max" || lname_pre == "var_samp" ||
+         lname_pre == "variance" ||
          lname_pre == "var_pop" || lname_pre == "stddev_samp" || lname_pre == "stddev" ||
          lname_pre == "stddev_pop" || lname_pre == "corr" || lname_pre == "covar_pop" ||
          lname_pre == "covar_samp" || lname_pre == "bool_and" || lname_pre == "every" ||

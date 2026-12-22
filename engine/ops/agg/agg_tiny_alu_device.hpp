@@ -1261,7 +1261,8 @@ inline bool ResolveViewForTiny(const TenzzaColumnView &v, uint64_t rows, int32_t
                         : (fc.src_width > 0u && fc.src_width <= want_w &&
                            (fc.is_signed == want_signed ||
                             (!fc.is_signed && want_signed && fc.src_width < want_w)));
-                if (!fc.lazy_flat && df_room && fc.total_rows >= rows && fc.num_segs > 0u &&
+                auto lazy_flat = tenzza::storage::internal::Store().GetLazyFlat(entry);
+                if (!lazy_flat && df_room && fc.total_rows >= rows && fc.num_segs > 0u &&
                     fc.d_segs != nullptr && !tenzza::expr::IsFloatDType(dt) && fc_w_ok) {
                     bool all_supported = (fc.h_segs.size() == fc.num_segs);
                     uint64_t rle_rows = 0ULL;

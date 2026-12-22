@@ -775,7 +775,8 @@ inline int32_t ResolveCompressedOrFlatCol(const TenzzaColumnView &v, uint64_t ro
                     : (fc.src_width > 0u && fc.src_width <= want_w &&
                        (fc.is_signed == want_signed ||
                         (!fc.is_signed && want_signed && fc.src_width < want_w)));
-            if (!fc.lazy_flat && fc.total_rows >= row_count && fc.num_segs > 0u &&
+            auto lazy_flat = tenzza::storage::internal::Store().GetLazyFlat(entry);
+            if (!lazy_flat && fc.total_rows >= row_count && fc.num_segs > 0u &&
                 fc.d_segs != nullptr && !IsFloatDType(dt) && fc_w_ok) {
                 bool all_supported = (fc.h_segs.size() == fc.num_segs);
                 uint64_t rle_rows = 0ULL;
