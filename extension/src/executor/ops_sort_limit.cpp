@@ -19,6 +19,8 @@
 #include "executor/ops_scan_limit.hpp"
 #include "executor/ops_window_ext.hpp"
 #include "executor/ops_pruner_helpers.hpp"
+#include "executor/dag_cte_cache.hpp"
+#include "planner/gpu_cost_model.hpp"
 #include "abi/primitives_loader.hpp"
 #include "storage/tzdb_cpu_plan.hpp"
 #include "storage/tzdb_store.hpp"
@@ -665,6 +667,860 @@ bool TryExecuteTinyAluTopNOnTable(ExecRuntimeState &state, const ExecNode &node,
     return true;
 }
 
+
+// ============================================================================
+// Runtime Breaker AQE (Checklist B2.3) + Scan -> Filter -> Distinct Helpers
+// ============================================================================
+
+uint64_t ObserveEffectiveRows(ExecRuntimeState &state, const DeviceTable &input) {
+    if (!input.has_filter_bitmask) {
+        return input.row_count;
+    }
+    if (input.has_filter_surviving_count && input.filter_surviving_count <= input.row_count) {
+        return input.filter_surviving_count;
+    }
+    if (input.row_count >= 65536ULL && !input.filter_bitmask.Empty()) {
+        uint64_t cnt = 0ULL;
+        if (TryCountBitmaskSetBitsOnGpu(state, input.filter_bitmask, input.row_count, cnt)) {
+            return std::min<uint64_t>(cnt, input.row_count);
+        }
+    }
+    return input.row_count;
+}
+
+// Runtime AQE: choose single-pass GPU Top-K vs direct full GPU sort using observed `eff_rows`
+// and live hardware profile (NEVER stale `node.estimated_cardinality`!).
+bool ShouldUseTopKModeAqe(ExecRuntimeState &state, const ExecNode &node, uint64_t eff_rows,
+                          uint64_t limit_k, uint64_t offset_m) {
+    if (node.kind != ExecNodeKind::TOP_N) {
+        return false;
+    }
+    if (state.forced_variant == "sort.v2_multi_key_gpu") {
+        return false;
+    }
+    if (state.forced_variant == "sort.v2_topn_gpu") {
+        return true;
+    }
+    if (state.disable_specializations) {
+        return true;
+    }
+    if (eff_rows <= 4096ULL) {
+        return false;
+    }
+    const uint64_t target_k =
+        (offset_m <= std::numeric_limits<uint64_t>::max() - limit_k)
+            ? (offset_m + limit_k)
+            : std::numeric_limits<uint64_t>::max();
+    if (target_k == 0ULL || target_k >= eff_rows) {
+        return false;
+    }
+    const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state.device_id);
+    (void)hw;
+    const uint64_t topk_cap = std::min<uint64_t>(65536ULL, eff_rows / 4ULL);
+    return target_k <= topk_cap;
+}
+
+// Runtime AQE: choose single-pass A4 Hash Distinct vs L2-Radix / A5 Partitioned Distinct based on
+// actual observed `eff_rows`, key widths, and live GPU VRAM budget (`QueryGpuHardwareCostProfile`).
+int32_t SelectDistinctVariantAqe(ExecRuntimeState &state, const DeviceTable &key_table,
+                                 uint64_t eff_rows) {
+    int32_t forced_hint = TENZZA_AGG_VARIANT_AUTO;
+    if (!state.forced_variant.empty()) {
+        if (TryParseForcedAggVariant(state.forced_variant, forced_hint)) {
+            return forced_hint;
+        }
+        return TENZZA_AGG_VARIANT_AUTO;
+    }
+    if (state.disable_specializations) {
+        return TENZZA_AGG_VARIANT_AUTO;
+    }
+
+    const size_t nkeys = key_table.columns.size();
+    bool any_varchar = false;
+    uint64_t bytes_per_row = 24ULL;
+    for (size_t c = 0u; c < nkeys; ++c) {
+        const DeviceColumn &col = key_table.columns[c];
+        if (col.dtype == TENZZA_DTYPE_VARCHAR) {
+            any_varchar = true;
+            uint64_t avg_len = 64ULL;
+            if (col.IsFlat() && col.row_count > 0ULL && col.byte_count > 0ULL) {
+                avg_len = std::max<uint64_t>(16ULL, col.byte_count / col.row_count);
+            }
+            bytes_per_row += avg_len + 16ULL;
+        } else if (col.dtype == TENZZA_DTYPE_I128) {
+            bytes_per_row += 16ULL;
+        } else {
+            bytes_per_row += 8ULL;
+        }
+    }
+
+    const GpuHardwareCostProfile hw = QueryGpuHardwareCostProfile(state.device_id);
+    const uint64_t total_vram =
+        (hw.total_vram_bytes > 0ULL) ? hw.total_vram_bytes : (4ULL << 30);
+    const uint64_t vram_hash_budget = std::max<uint64_t>(256ULL << 20, total_vram / 4ULL);
+    const uint64_t est_hash_bytes =
+        (eff_rows <= std::numeric_limits<uint64_t>::max() / (bytes_per_row * 2ULL))
+            ? (eff_rows * bytes_per_row * 2ULL)
+            : std::numeric_limits<uint64_t>::max();
+
+    if (!any_varchar && eff_rows <= 16000000ULL && est_hash_bytes <= vram_hash_budget) {
+        // AUTO selects single-pass E5/A4 Hash Distinct without blocking E5 JIT fusion.
+        return TENZZA_AGG_VARIANT_AUTO;
+    }
+    if (est_hash_bytes > vram_hash_budget || (any_varchar && eff_rows > 16000000ULL)) {
+        if (!any_varchar && nkeys <= 4u) {
+            return TENZZA_AGG_VARIANT_L2_RADIX;
+        }
+        return TENZZA_AGG_VARIANT_A5_RADIX_PARTITIONED;
+    }
+    return TENZZA_AGG_VARIANT_AUTO;
+}
+
+bool IsDistinctAggEligibleType(const LogicalType &t) {
+    const LogicalTypeId id = t.id();
+    return id != LogicalTypeId::INTERVAL && id != LogicalTypeId::LIST &&
+           id != LogicalTypeId::STRUCT && id != LogicalTypeId::MAP &&
+           id != LogicalTypeId::ARRAY;
+}
+
+bool IsNodeCteCachedSort(const ExecRuntimeState &state, const ExecNode &node) {
+    return state.dag_cte_cache != nullptr && state.dag_cte_cache->FindBinding(node) != nullptr;
+}
+
+// Attempts to lower plain `DISTINCT` (where distinct keys bijectively cover all output columns)
+// into a 0-agg `ExecNodeKind::AGGREGATE` dispatched via `TryExecuteFusedExprAggregate` (with
+// `ExecuteAggregateNodeImpl` fallback), unlocking whole-stage E5 Scan->Filter->Expr->Distinct,
+// ZoneMap pruning, Mode F0 bitmask straight into Distinct, 1..8 keys, and Dict-Lifting!
+bool TryExecutePlainDistinctAsFusedAgg(ExecRuntimeState &state, const ExecNode &node,
+                                       DeviceTable &out_table) {
+    if (state.disable_specializations || node.children.size() != 1u || !node.children[0]) {
+        return false;
+    }
+    int32_t forced_agg = TENZZA_AGG_VARIANT_AUTO;
+    if (!state.forced_variant.empty() && !TryParseForcedAggVariant(state.forced_variant, forced_agg)) {
+        return false;
+    }
+
+    const ExecNode &child = *node.children[0];
+    const size_t num_out = node.output_bindings.size();
+    if (num_out == 0u || num_out > TENZZA_AGG_MAX_KEYS ||
+        node.output_types.size() != num_out || child.output_bindings.size() != num_out ||
+        child.output_types.size() != num_out) {
+        return false;
+    }
+    for (size_t c = 0u; c < num_out; ++c) {
+        if (!IsDistinctAggEligibleType(node.output_types[c]) ||
+            node.output_types[c] != child.output_types[c]) {
+            return false;
+        }
+        CheckNonBinaryCollationInTypeOrThrow(node.output_types[c]);
+    }
+
+    // Verify plain DISTINCT: either `expressions.empty()` (all output cols are keys) OR
+    // `expressions` bijectively covers all `0 .. num_out - 1` output columns of `child`.
+    if (!node.expressions.empty()) {
+        if (node.expressions.size() != num_out) {
+            return false;
+        }
+        std::vector<uint8_t> covered(num_out, 0u);
+        size_t covered_cnt = 0u;
+        for (size_t i = 0u; i < node.expressions.size(); ++i) {
+            if (!node.expressions[i]) {
+                return false;
+            }
+            const Expression &e = *node.expressions[i];
+            CheckNonBinaryCollationOrThrow(e);
+            size_t slot = num_out;
+            if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+                const BoundColumnRefExpression &cr = e.Cast<BoundColumnRefExpression>();
+                if (cr.depth != 0) {
+                    return false;
+                }
+                for (size_t c = 0u; c < num_out; ++c) {
+                    if (child.output_bindings[c] == cr.binding) {
+                        slot = c;
+                        break;
+                    }
+                }
+            } else if (e.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+                const idx_t idx = e.Cast<BoundReferenceExpression>().index;
+                if (idx < num_out) {
+                    slot = static_cast<size_t>(idx);
+                }
+            } else {
+                return false;
+            }
+            if (slot >= num_out || covered[slot] != 0u ||
+                e.return_type != child.output_types[slot]) {
+                return false;
+            }
+            covered[slot] = 1u;
+            ++covered_cnt;
+        }
+        if (covered_cnt != num_out) {
+            return false;
+        }
+    }
+
+    ExecNode agg_node;
+    agg_node.kind = ExecNodeKind::AGGREGATE;
+    agg_node.original_type = LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY;
+    agg_node.children.push_back(node.children[0]);
+    agg_node.output_bindings = node.output_bindings;
+    agg_node.output_types = node.output_types;
+    agg_node.has_estimated_cardinality = node.has_estimated_cardinality;
+    agg_node.estimated_cardinality = node.estimated_cardinality;
+    agg_node.opt_fusion_boundary = node.opt_fusion_boundary;
+    agg_node.opt_dict_output_mask = node.opt_dict_output_mask;
+    agg_node.groups.reserve(num_out);
+    for (size_t c = 0u; c < num_out; ++c) {
+        agg_node.groups.push_back(
+            make_uniq<BoundColumnRefExpression>(child.output_types[c], child.output_bindings[c]));
+    }
+
+    DeviceTable fused_out;
+    if (TryExecuteFusedExprAggregate(state, agg_node, nullptr, nullptr, fused_out)) {
+        fused_out.bindings = node.output_bindings;
+        out_table = std::move(fused_out);
+        return true;
+    }
+
+    DeviceTable agg_out = ExecuteAggregateNodeImpl(state, agg_node, nullptr);
+    agg_out.bindings = node.output_bindings;
+    out_table = std::move(agg_out);
+    return true;
+}
+
+#ifdef TENZZA_PACKED_VARCHAR_130
+
+static const size_t kMaxDistinctOnProjDepth = 4u;
+static const size_t kMaxDistinctOnInlinedNodes = 256u;
+
+void MarkUncondDistinctProjRefs(
+    const Expression &expr,
+    const std::unordered_map<uint64_t, size_t> &layer_bmap,
+    std::vector<uint8_t> &strict_used_out) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr.Cast<BoundColumnRefExpression>();
+        if (cr.depth == 0) {
+            std::unordered_map<uint64_t, size_t>::const_iterator it =
+                layer_bmap.find(PackBindingKey(cr.binding));
+            if (it != layer_bmap.end() && it->second < strict_used_out.size()) {
+                strict_used_out[it->second] = 1u;
+            }
+        }
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_REF) {
+        const idx_t idx = expr.Cast<BoundReferenceExpression>().index;
+        if (idx < strict_used_out.size()) {
+            strict_used_out[static_cast<size_t>(idx)] = 1u;
+        }
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_CASE || cls == ExpressionClass::BOUND_CONJUNCTION) {
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_OPERATOR &&
+        expr.Cast<BoundOperatorExpression>().GetExpressionType() ==
+            ExpressionType::OPERATOR_COALESCE) {
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_FUNCTION &&
+        StringUtil::Lower(expr.Cast<BoundFunctionExpression>().function.name) == "nullif") {
+        return;
+    }
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        MarkUncondDistinctProjRefs(child, layer_bmap, strict_used_out);
+    });
+}
+
+bool InlineSingleDistinctProjLayer(
+    unique_ptr<Expression> &expr_ptr, const ExecNode &proj_node,
+    const std::unordered_map<uint64_t, size_t> &proj_bmap, size_t &budget) {
+    if (!expr_ptr || budget == 0u) {
+        return false;
+    }
+    --budget;
+    const ExpressionClass cls = expr_ptr->GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr_ptr->Cast<BoundColumnRefExpression>();
+        if (cr.depth != 0) {
+            return false;
+        }
+        std::unordered_map<uint64_t, size_t>::const_iterator it =
+            proj_bmap.find(PackBindingKey(cr.binding));
+        if (it == proj_bmap.end() || it->second >= proj_node.expressions.size() ||
+            !proj_node.expressions[it->second]) {
+            return false;
+        }
+        expr_ptr = proj_node.expressions[it->second]->Copy();
+        return true;
+    }
+    if (cls == ExpressionClass::BOUND_REF) {
+        const idx_t idx = expr_ptr->Cast<BoundReferenceExpression>().index;
+        if (idx >= proj_node.expressions.size() || !proj_node.expressions[idx]) {
+            return false;
+        }
+        expr_ptr = proj_node.expressions[idx]->Copy();
+        return true;
+    }
+    bool ok = true;
+    ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &child) {
+        if (ok && !InlineSingleDistinctProjLayer(child, proj_node, proj_bmap, budget)) {
+            ok = false;
+        }
+    });
+    return ok;
+}
+
+bool NormalizeDistinctBaseBoundRefs(unique_ptr<Expression> &expr_ptr,
+                                    const std::vector<StoreColSpec> &base_specs,
+                                    const vector<ColumnBinding> &base_bindings) {
+    if (!expr_ptr) {
+        return false;
+    }
+    if (expr_ptr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        const idx_t idx = expr_ptr->Cast<BoundReferenceExpression>().index;
+        if (idx >= base_specs.size() || idx >= base_bindings.size()) {
+            return false;
+        }
+        expr_ptr = make_uniq<BoundColumnRefExpression>(
+            base_specs[static_cast<size_t>(idx)].logical_type,
+            base_bindings[static_cast<size_t>(idx)]);
+        return true;
+    }
+    bool ok = true;
+    ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &child) {
+        if (ok && !NormalizeDistinctBaseBoundRefs(child, base_specs, base_bindings)) {
+            ok = false;
+        }
+    });
+    return ok;
+}
+
+// Late-materialization `DISTINCT ON` over `[PROJ*] -> [FILTER] -> SEQ_SCAN`:
+// runs grouped agg / E5 on ONLY the distinct key columns requesting `d_rep_row_ids_out`
+// (`materialize_keys = false`), then decodes/materializes remaining wide payload columns ONLY
+// for the `G` distinct representative row IDs!
+bool TryExecuteDistinctOnOverStoreScan(ExecRuntimeState &state, const ExecNode &node,
+                                       DeviceTable &out_table) {
+    if (state.disable_specializations || node.expressions.empty() ||
+        node.expressions.size() > TENZZA_AGG_MAX_KEYS || node.children.size() != 1u ||
+        !node.children[0]) {
+        return false;
+    }
+    int32_t forced_agg = TENZZA_AGG_VARIANT_AUTO;
+    if (!state.forced_variant.empty() && !TryParseForcedAggVariant(state.forced_variant, forced_agg)) {
+        return false;
+    }
+
+    std::vector<const ExecNode *> mid_projs;
+    const ExecNode *mid_filter = nullptr;
+    const ExecNode *cur_child = node.children[0].get();
+    while (cur_child != nullptr && cur_child->kind == ExecNodeKind::PROJECTION &&
+           mid_projs.size() < kMaxDistinctOnProjDepth) {
+        if (cur_child->children.size() != 1u || !cur_child->children[0] ||
+            cur_child->expressions.size() != cur_child->output_bindings.size() ||
+            IsNodeCteCachedSort(state, *cur_child)) {
+            return false;
+        }
+        mid_projs.push_back(cur_child);
+        cur_child = cur_child->children[0].get();
+    }
+    if (cur_child != nullptr && cur_child->kind == ExecNodeKind::FILTER) {
+        if (cur_child->children.size() != 1u || !cur_child->children[0] ||
+            IsNodeCteCachedSort(state, *cur_child)) {
+            return false;
+        }
+        mid_filter = cur_child;
+        cur_child = cur_child->children[0].get();
+    }
+    const ExecNode *scan_node = cur_child;
+    if (!scan_node || scan_node->kind != ExecNodeKind::SEQ_SCAN ||
+        IsNodeCteCachedSort(state, *scan_node)) {
+        return false;
+    }
+
+    StoreScanSource src;
+    if (!TryResolveStoreScanSource(state, *scan_node, src)) {
+        return false;
+    }
+    std::vector<StoreColSpec> scan_out_specs;
+    if (!ResolveScanOutputSpecs(src, *scan_node, scan_out_specs)) {
+        return false;
+    }
+
+    std::vector<StoreColSpec> base_specs;
+    const vector<ColumnBinding> *base_binds_ptr =
+        mid_filter ? &mid_filter->output_bindings : &scan_node->output_bindings;
+    if (mid_filter && !mid_filter->projection_map.empty()) {
+        base_specs.reserve(mid_filter->projection_map.size());
+        for (size_t i = 0u; i < mid_filter->projection_map.size(); ++i) {
+            const idx_t idx = mid_filter->projection_map[i];
+            if (idx >= scan_out_specs.size()) {
+                return false;
+            }
+            base_specs.push_back(scan_out_specs[idx]);
+        }
+    } else {
+        base_specs = scan_out_specs;
+    }
+    if (base_specs.size() != base_binds_ptr->size()) {
+        return false;
+    }
+    const vector<ColumnBinding> base_bindings = *base_binds_ptr;
+
+    std::vector<std::unordered_map<uint64_t, size_t>> mid_bmaps(mid_projs.size());
+    std::vector<std::vector<uint8_t>> mid_strict_key(mid_projs.size());
+    for (size_t p = 0u; p < mid_projs.size(); ++p) {
+        const ExecNode *mp = mid_projs[p];
+        mid_bmaps[p].reserve(mp->output_bindings.size());
+        for (size_t i = 0u; i < mp->output_bindings.size(); ++i) {
+            mid_bmaps[p][PackBindingKey(mp->output_bindings[i])] = i;
+        }
+        mid_strict_key[p].assign(mp->expressions.size(), 0u);
+    }
+    if (!mid_projs.empty()) {
+        for (size_t k = 0u; k < node.expressions.size(); ++k) {
+            if (!node.expressions[k]) return false;
+            MarkUncondDistinctProjRefs(*node.expressions[k], mid_bmaps[0], mid_strict_key[0]);
+        }
+        for (size_t p = 0u; p + 1u < mid_projs.size(); ++p) {
+            for (size_t i = 0u; i < mid_projs[p]->expressions.size(); ++i) {
+                if (mid_strict_key[p][i] != 0u && mid_projs[p]->expressions[i]) {
+                    MarkUncondDistinctProjRefs(*mid_projs[p]->expressions[i], mid_bmaps[p + 1u],
+                                               mid_strict_key[p + 1u]);
+                }
+            }
+        }
+        for (size_t p = 0u; p < mid_projs.size(); ++p) {
+            for (size_t i = 0u; i < mid_projs[p]->expressions.size(); ++i) {
+                if (!mid_projs[p]->expressions[i]) return false;
+                const Expression &pe = *mid_projs[p]->expressions[i];
+                CheckNonBinaryCollationOrThrow(pe);
+                if (pe.IsVolatile() || pe.HasSubquery() || ExprContainsErrorFunction(pe)) {
+                    return false;
+                }
+                if (!pruner_helpers::IsNonThrowingPayloadExpr(pe) && mid_strict_key[p][i] == 0u) {
+                    return false;
+                }
+            }
+        }
+    }
+
+    std::unordered_map<uint64_t, size_t> base_bind_to_slot;
+    base_bind_to_slot.reserve(base_bindings.size());
+    for (size_t i = 0u; i < base_bindings.size(); ++i) {
+        base_bind_to_slot[PackBindingKey(base_bindings[i])] = i;
+    }
+
+    vector<unique_ptr<Expression>> inlined_keys;
+    inlined_keys.reserve(node.expressions.size());
+    std::unordered_set<uint64_t> key_binds;
+    std::unordered_set<idx_t> key_refs;
+    bool bad_ref = false;
+    bool any_expr_key = false;
+    for (size_t k = 0u; k < node.expressions.size(); ++k) {
+        if (!node.expressions[k]) return false;
+        unique_ptr<Expression> cp = node.expressions[k]->Copy();
+        size_t budget = kMaxDistinctOnInlinedNodes;
+        for (size_t p = 0u; p < mid_projs.size(); ++p) {
+            if (!InlineSingleDistinctProjLayer(cp, *mid_projs[p], mid_bmaps[p], budget)) {
+                return false;
+            }
+        }
+        if (!NormalizeDistinctBaseBoundRefs(cp, base_specs, base_bindings) || cp->IsVolatile() ||
+            cp->HasSubquery() || ExprContainsErrorFunction(*cp) ||
+            !IsDistinctAggEligibleType(cp->return_type)) {
+            return false;
+        }
+        CheckNonBinaryCollationOrThrow(*cp);
+        if (!CollectExprRefsRecursive(*cp, key_binds, key_refs, bad_ref) || bad_ref ||
+            !key_refs.empty()) {
+            return false;
+        }
+        if (cp->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+            any_expr_key = true;
+        } else {
+            const BoundColumnRefExpression &cr = cp->Cast<BoundColumnRefExpression>();
+            std::unordered_map<uint64_t, size_t>::const_iterator bit =
+                base_bind_to_slot.find(PackBindingKey(cr.binding));
+            if (bit == base_bind_to_slot.end() ||
+                base_specs[bit->second].logical_type != cp->return_type) {
+                any_expr_key = true;
+            }
+        }
+        inlined_keys.push_back(std::move(cp));
+    }
+
+    std::vector<StoreColSpec> key_col_specs;
+    vector<ColumnBinding> key_col_bindings;
+    key_col_specs.reserve(key_binds.size());
+    key_col_bindings.reserve(key_binds.size());
+    for (std::unordered_set<uint64_t>::const_iterator it = key_binds.begin();
+         it != key_binds.end(); ++it) {
+        std::unordered_map<uint64_t, size_t>::const_iterator bit = base_bind_to_slot.find(*it);
+        if (bit == base_bind_to_slot.end()) {
+            return false;
+        }
+        key_col_specs.push_back(base_specs[bit->second]);
+        key_col_bindings.push_back(base_bindings[bit->second]);
+    }
+    if (key_col_specs.size() >= base_specs.size() && mid_projs.empty()) {
+        return false;
+    }
+
+    if (src.total_rows == 0ULL) {
+        out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
+                                             state.device_id);
+        return true;
+    }
+
+    std::unordered_map<uint32_t, DeviceColumn> resident_refs;
+    bool has_sel = false;
+    DeviceBuffer d_surv_ids;
+    uint64_t surviving = src.total_rows;
+    DeviceColumn pred_col;
+    DeviceBuffer direct_bitmask;
+    const bool has_any_filter =
+        (scan_node->table_filters && !scan_node->table_filters->filters.empty()) ||
+        !scan_node->expressions.empty() ||
+        (mid_filter != nullptr && !mid_filter->expressions.empty());
+    if (!TryEvalStoreScanFiltersToSelection(
+            state, src, *scan_node, mid_filter, scan_out_specs, resident_refs, has_sel, d_surv_ids,
+            surviving, &pred_col, has_any_filter, true, false, &direct_bitmask)) {
+        return false;
+    }
+
+    DeviceBuffer d_filter_bits;
+    bool use_lazy_filter_mask = false;
+    uint64_t eff_rows = surviving;
+    if (has_sel) {
+        if (!direct_bitmask.Empty()) {
+            d_filter_bits = std::move(direct_bitmask);
+            use_lazy_filter_mask = true;
+        } else if (pred_col.row_count == src.total_rows && pred_col.dtype == TENZZA_DTYPE_BOOL &&
+                   d_surv_ids.Empty()) {
+            d_filter_bits = PackBoolColumnToBitmaskOnGpu(pred_col, state.device_id);
+            state.RecordKernelLaunch(1ULL);
+            use_lazy_filter_mask = true;
+        }
+        if (use_lazy_filter_mask) {
+            uint64_t pop_surv = 0ULL;
+            if (TryCountBitmaskSetBitsOnGpu(state, d_filter_bits, src.total_rows, pop_surv)) {
+                eff_rows = pop_surv;
+                if (pop_surv == 0ULL) {
+                    out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
+                                                         state.device_id);
+                    return true;
+                }
+            } else {
+                eff_rows = src.total_rows;
+            }
+        } else if (surviving == 0ULL) {
+            out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
+                                                 state.device_id);
+            return true;
+        }
+    }
+
+    auto materialize_key_base = [&](bool compact_now, DeviceTable &key_base_out) -> bool {
+        std::vector<DeviceColumn> kcols;
+        if (compact_now && use_lazy_filter_mask) {
+            d_surv_ids.Allocate(std::max<uint64_t>(1ULL, eff_rows) * sizeof(uint32_t),
+                                state.device_id);
+            const PrimitivesApiTable &papi = GetPrimitivesApi();
+            CheckPrimStatus(papi.select_nonzero(nullptr, d_filter_bits.As<uint64_t>(),
+                                                src.total_rows, d_surv_ids.As<uint32_t>(),
+                                                &surviving, state.device_id),
+                            "TryExecuteDistinctOnOverStoreScan:compact_mask");
+            state.RecordKernelLaunch(1ULL);
+            use_lazy_filter_mask = false;
+            eff_rows = surviving;
+            if (surviving == 0ULL) {
+                return true;
+            }
+        }
+        const bool use_rids = has_sel && !use_lazy_filter_mask;
+        if (!MaterializeSelectedStoreColsOnGpu(
+                state, src, key_col_specs, use_rids ? d_surv_ids.As<int32_t>() : nullptr,
+                use_rids ? surviving : src.total_rows, resident_refs, kcols,
+                use_rids ? &d_surv_ids : nullptr)) {
+            return false;
+        }
+        key_base_out = DeviceTable();
+        key_base_out.row_count = use_rids ? surviving : src.total_rows;
+        key_base_out.device_id = state.device_id;
+        key_base_out.bindings = key_col_bindings;
+        key_base_out.columns = std::move(kcols);
+        if (use_lazy_filter_mask) {
+            key_base_out.has_filter_bitmask = true;
+            key_base_out.filter_bitmask = d_filter_bits.Share();
+            key_base_out.has_filter_surviving_count = (eff_rows <= src.total_rows);
+            key_base_out.filter_surviving_count = eff_rows;
+        }
+        return true;
+    };
+
+    DeviceTable key_base;
+    if (!materialize_key_base(false, key_base)) {
+        return false;
+    }
+
+    // Prepare 1 synthetic COUNT_STAR agg spec + request `d_rep_row_ids` (`materialize_keys=false`)!
+    std::vector<TenzzaAggSpec> agg_specs(1);
+    std::memset(&agg_specs[0], 0, sizeof(TenzzaAggSpec));
+    agg_specs[0].agg_op = TENZZA_AGG_OP_COUNT_STAR;
+    std::vector<LogicalType> agg_types(1, LogicalType::BIGINT);
+    std::vector<TenzzaDType> agg_dtypes(1, TENZZA_DTYPE_I64);
+    std::vector<uint64_t> agg_vcaps(1, 0ULL);
+
+    DeviceBuffer d_rep_row_ids;
+    std::vector<DeviceColumn> out_key_cols;
+    std::vector<DeviceColumn> out_agg_cols;
+    TenzzaAggResultDesc res_desc;
+    std::memset(&res_desc, 0, sizeof(res_desc));
+    bool ran_fused_agg = false;
+
+    // Fast Path: when any key is an eligible inline E3 expression, pass inline key programs
+    // straight into `tenzza_agg_eval_fused` with `d_rep_row_ids_out` (zero intermediate key mat!).
+    if (any_expr_key && GetNativeAnalyticalApi().HasGroupedAggFused() &&
+        key_base.columns.size() <= 255u) {
+        const size_t nkeys = inlined_keys.size();
+        std::vector<TenzzaAggKeySpec> fkspecs(nkeys);
+        std::vector<LoweredExprProgram> kprogs(nkeys);
+        std::vector<uint8_t> is_ek(nkeys, 0u);
+        std::vector<LogicalType> fkey_types;
+        std::vector<TenzzaDType> fkey_dtypes;
+        fkey_types.reserve(nkeys);
+        fkey_dtypes.reserve(nkeys);
+        std::vector<std::vector<TenzzaColumnView>> per_key_views(nkeys);
+        bool lower_ok = true;
+
+        for (size_t k = 0u; k < nkeys && lower_ok; ++k) {
+            std::memset(&fkspecs[k], 0, sizeof(TenzzaAggKeySpec));
+            fkey_types.push_back(inlined_keys[k]->return_type);
+            TenzzaDType kdt = TENZZA_DTYPE_I64;
+            if (!TryMapLogicalTypeToBridgeDType(inlined_keys[k]->return_type, kdt)) {
+                lower_ok = false;
+                break;
+            }
+            fkey_dtypes.push_back(kdt);
+
+            idx_t dslot = 0;
+            if (inlined_keys[k]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+                key_base.FindColumnByBinding(
+                    inlined_keys[k]->Cast<BoundColumnRefExpression>().binding, dslot) &&
+                dslot < key_base.columns.size() &&
+                key_base.columns[dslot].logical_type == inlined_keys[k]->return_type) {
+                fkspecs[k].col_idx = static_cast<uint32_t>(dslot);
+            } else {
+                ExprLoweringOptions lopts;
+                lopts.site = ExprLoweringSite::GROUP_BY_KEY;
+                LoweredExprProgram lp =
+                    ExprProgramLowerer::LowerExpression(*inlined_keys[k], lopts);
+                if (!lp.ok || lp.uses_int128 || lp.produces_varchar || !lp.string_ops.empty() ||
+                    lp.program.collation_is_non_binary != 0u ||
+                    lp.program.output_dtype == TENZZA_DTYPE_I128 ||
+                    lp.program.output_dtype == TENZZA_DTYPE_VARCHAR ||
+                    lp.program.num_instructions == 0u ||
+                    lp.program.num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS) {
+                    lower_ok = false;
+                    break;
+                }
+                per_key_views[k].reserve(lp.inputs.size());
+                for (size_t i = 0u; i < lp.inputs.size(); ++i) {
+                    idx_t cslot = 0;
+                    if (lp.inputs[i].is_bound_ref) {
+                        if (lp.inputs[i].ref_index >= key_base.columns.size()) {
+                            lower_ok = false;
+                            break;
+                        }
+                        cslot = lp.inputs[i].ref_index;
+                    } else if (!key_base.FindColumnByBinding(lp.inputs[i].binding, cslot)) {
+                        lower_ok = false;
+                        break;
+                    }
+                    DeviceColumn &ic = key_base.columns[cslot];
+                    if (ic.dtype == TENZZA_DTYPE_I128 || ic.dtype == TENZZA_DTYPE_VARCHAR ||
+                        ic.IsNativeNested()) {
+                        lower_ok = false;
+                        break;
+                    }
+                    if (ic.IsTransientDict() || ic.IsIndexedStoreRef()) {
+                        EnsureFlatOnGpu(ic, state.device_id);
+                    }
+                    per_key_views[k].push_back(ic.MakeView());
+                }
+                if (lower_ok) {
+                    lp.program.num_inputs = static_cast<uint8_t>(per_key_views[k].size());
+                    kprogs[k] = std::move(lp);
+                    is_ek[k] = 1u;
+                    fkspecs[k].is_expr = 1u;
+                    fkspecs[k].col_idx = 0u;
+                }
+            }
+        }
+        if (lower_ok) {
+            std::vector<const TenzzaExprProgramDesc *> kprog_ptrs(nkeys, nullptr);
+            std::vector<const TenzzaColumnView *> kview_ptrs(nkeys, nullptr);
+            std::vector<uint32_t> kview_cnts(nkeys, 0u);
+            for (size_t k = 0u; k < nkeys; ++k) {
+                if (is_ek[k] != 0u) {
+                    kprog_ptrs[k] = &kprogs[k].program;
+                    kview_ptrs[k] = per_key_views[k].empty() ? nullptr : &per_key_views[k][0];
+                    kview_cnts[k] = static_cast<uint32_t>(per_key_views[k].size());
+                }
+            }
+            TenzzaAggFusedExprInput fused_in;
+            std::memset(&fused_in, 0, sizeof(fused_in));
+            fused_in.key_progs_or_null = &kprog_ptrs[0];
+            fused_in.key_prog_cols_or_null = &kview_ptrs[0];
+            fused_in.key_prog_num_cols_or_null = &kview_cnts[0];
+
+            const int32_t aqe_v = SelectDistinctVariantAqe(state, key_base, eff_rows);
+            bool unsup = false;
+            try {
+                RunGroupedAggWithRetry(state, key_base, fkspecs, agg_specs, agg_types, agg_dtypes,
+                                       agg_vcaps, aqe_v, false, nullptr, d_rep_row_ids,
+                                       out_key_cols, out_agg_cols, res_desc, &fused_in,
+                                       &fkey_types, &fkey_dtypes, &unsup);
+                if (!unsup) {
+                    ran_fused_agg = true;
+                }
+            } catch (const OutOfRangeException &) {
+                if (!use_lazy_filter_mask) {
+                    throw;
+                }
+            }
+        }
+    }
+
+    if (!ran_fused_agg) {
+        DeviceTable key_table;
+        std::vector<TenzzaAggKeySpec> key_specs;
+        for (int eval_pass = 0; eval_pass < 2; ++eval_pass) {
+            try {
+                key_table = DeviceTable();
+                key_table.row_count = key_base.row_count;
+                key_table.device_id = state.device_id;
+                ShareFilterBitmaskMeta(key_base, key_table);
+                key_specs.clear();
+                key_specs.reserve(inlined_keys.size());
+                for (size_t k = 0u; k < inlined_keys.size(); ++k) {
+                    DeviceColumn kc = EvaluateExprOnGpu(state, key_base, *inlined_keys[k],
+                                                        ExprLoweringSite::GROUP_BY_KEY);
+                    TenzzaAggKeySpec ks;
+                    std::memset(&ks, 0, sizeof(ks));
+                    ks.col_idx = static_cast<uint32_t>(key_table.columns.size());
+                    key_table.columns.push_back(std::move(kc));
+                    key_specs.push_back(ks);
+                }
+                break;
+            } catch (const OutOfRangeException &) {
+                if (eval_pass == 0 && use_lazy_filter_mask) {
+                    if (!materialize_key_base(true, key_base)) return false;
+                    if (surviving == 0ULL) {
+                        out_table = MakeEmptyTableFromSchema(
+                            node.output_types, node.output_bindings, state.device_id);
+                        return true;
+                    }
+                    continue;
+                }
+                throw;
+            } catch (const ConversionException &) {
+                if (eval_pass == 0 && use_lazy_filter_mask) {
+                    if (!materialize_key_base(true, key_base)) return false;
+                    if (surviving == 0ULL) {
+                        out_table = MakeEmptyTableFromSchema(
+                            node.output_types, node.output_bindings, state.device_id);
+                        return true;
+                    }
+                    continue;
+                }
+                throw;
+            }
+        }
+
+        const int32_t aqe_v = SelectDistinctVariantAqe(state, key_table, eff_rows);
+        bool unsup = false;
+        RunGroupedAggWithRetry(state, key_table, key_specs, agg_specs, agg_types, agg_dtypes,
+                               agg_vcaps, aqe_v, false, nullptr, d_rep_row_ids, out_key_cols,
+                               out_agg_cols, res_desc, nullptr, nullptr, nullptr,
+                               (aqe_v != TENZZA_AGG_VARIANT_AUTO && state.forced_variant.empty())
+                                   ? &unsup
+                                   : nullptr);
+        if (unsup) {
+            RunGroupedAggWithRetry(state, key_table, key_specs, agg_specs, agg_types, agg_dtypes,
+                                   agg_vcaps, TENZZA_AGG_VARIANT_AUTO, false, nullptr,
+                                   d_rep_row_ids, out_key_cols, out_agg_cols, res_desc);
+        }
+    }
+
+    const uint64_t out_groups = res_desc.out_num_groups;
+    if (out_groups == 0ULL) {
+        out_table = MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
+                                             state.device_id);
+        return true;
+    }
+
+    // Map `d_rep_row_ids` back to base scan row IDs if a compacted `d_surv_ids` was used.
+    DeviceBuffer d_base_rids;
+    const int32_t *base_rid_ptr = d_rep_row_ids.As<int32_t>();
+    const DeviceBuffer *base_rid_buf = &d_rep_row_ids;
+    if (has_sel && !use_lazy_filter_mask) {
+        d_base_rids.Allocate(out_groups * sizeof(uint32_t), state.device_id);
+        TenzzaColumnView surv_v;
+        std::memset(&surv_v, 0, sizeof(surv_v));
+        surv_v.d_data = d_surv_ids.Data();
+        surv_v.row_count = surviving;
+        surv_v.dtype = TENZZA_DTYPE_U32;
+        surv_v.storage_kind = TENZZA_STORAGE_FLAT;
+        TenzzaColumnView map_v;
+        std::memset(&map_v, 0, sizeof(map_v));
+        map_v.d_data = d_base_rids.Data();
+        map_v.row_count = out_groups;
+        map_v.dtype = TENZZA_DTYPE_U32;
+        map_v.storage_kind = TENZZA_STORAGE_FLAT;
+        const PrimitivesApiTable &papi = GetPrimitivesApi();
+        CheckPrimStatus(papi.gather(&surv_v, d_rep_row_ids.As<int32_t>(), out_groups, 0u, &map_v,
+                                    state.device_id),
+                        "TryExecuteDistinctOnOverStoreScan:map_rep_rids");
+        state.RecordKernelLaunch(1ULL);
+        base_rid_ptr = d_base_rids.As<int32_t>();
+        base_rid_buf = &d_base_rids;
+    }
+
+    // Late-materialize ALL wide payload columns ONLY for the `G = out_groups` representative rows!
+    if (mid_projs.empty()) {
+        if (TryMaterializeTinyTzdbRowsToHostTable(
+                state, src, base_specs, node.output_types, node.output_bindings, base_rid_ptr,
+                out_groups, "TryExecuteDistinctOnOverStoreScan:host_direct_d2h", out_table)) {
+            return true;
+        }
+    }
+    std::vector<DeviceColumn> final_base_cols;
+    if (!MaterializeSelectedStoreColsOnGpu(state, src, base_specs, base_rid_ptr, out_groups,
+                                           resident_refs, final_base_cols, base_rid_buf)) {
+        return false;
+    }
+    DeviceTable stage;
+    stage.row_count = out_groups;
+    stage.device_id = state.device_id;
+    stage.bindings = base_bindings;
+    stage.columns = std::move(final_base_cols);
+    for (size_t p = mid_projs.size(); p > 0u; --p) {
+        stage = ExecuteProjectionNodeWithInput(state, *mid_projs[p - 1u], std::move(stage));
+    }
+    stage.bindings = node.output_bindings;
+    out_table = std::move(stage);
+    return true;
+}
+
+#endif // TENZZA_PACKED_VARCHAR_130
+
 } // namespace
 
 namespace ops_detail {
@@ -684,9 +1540,22 @@ DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &no
         EnsureHostTableUploadedToGpu(state, input);
     }
 
-    // M5 Routing Hook D: try TinyAlu Top-N FIRST (zero-mat fixed/expr sort keys + FIXED_COMP),
+    const bool is_topn = (node.kind == ExecNodeKind::TOP_N);
+    const uint64_t obs_eff_rows = ObserveEffectiveRows(state, input);
+    const uint64_t aqe_offset_m =
+        (is_topn && node.has_offset && node.offset_val > 0LL)
+            ? static_cast<uint64_t>(node.offset_val)
+            : 0ULL;
+    const uint64_t aqe_limit_k =
+        (is_topn && node.has_limit && node.limit_val >= 0LL)
+            ? static_cast<uint64_t>(node.limit_val)
+            : obs_eff_rows;
+    const bool use_topn_mode =
+        ShouldUseTopKModeAqe(state, node, obs_eff_rows, aqe_limit_k, aqe_offset_m);
+
+    // M5 Routing Hook D: try TinyAlu Top-N FIRST when Top-K AQE selects Top-K (or forced),
     // falling back seamlessly on TENZZA_SORT_ERR_UNSUPPORTED.
-    {
+    if (use_topn_mode || state.forced_variant == "sort.tiny_alu_topn") {
         DeviceTable tiny_sorted;
         if (TryExecuteTinyAluTopNOnTable(state, node, input, tiny_sorted)) {
             return tiny_sorted;
@@ -700,10 +1569,6 @@ DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &no
             return expr_sorted;
         }
     }
-
-    const bool is_topn = (node.kind == ExecNodeKind::TOP_N);
-    const bool force_full_sort = (state.forced_variant == "sort.v2_multi_key_gpu");
-    const bool use_topn_mode = is_topn && !force_full_sort;
 
     auto record_empty_sort_variant = [&]() {
         if (!state.forced_variant.empty()) {
@@ -830,34 +1695,40 @@ DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &no
                         state.RecordVariant("sort.v2_multi_key_gpu", "sort_multi_key");
                     }
                     state.RecordKernelLaunch(1ULL);
-                    if (out_count == 0ULL) {
+                    const uint64_t gather_off =
+                        (is_topn && !use_topn_mode) ? offset_m : 0ULL;
+                    if (out_count == 0ULL || gather_off >= out_count) {
                         return MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
                                                         state.device_id);
                     }
+                    const uint64_t gather_cnt =
+                        (is_topn && !use_topn_mode)
+                            ? std::min<uint64_t>(limit_k, out_count - gather_off)
+                            : out_count;
+                    if (gather_cnt == 0ULL) {
+                        return MakeEmptyTableFromSchema(node.output_types, node.output_bindings,
+                                                        state.device_id);
+                    }
+                    const int32_t *gather_ids = d_out_ids.As<int32_t>() + gather_off;
                     DeviceTable sorted;
-                    sorted.row_count = out_count;
+                    sorted.row_count = gather_cnt;
                     sorted.device_id = state.device_id;
                     sorted.bindings = node.output_bindings;
                     if (node.projection_map.empty()) {
                         sorted.columns.reserve(input.columns.size());
                         for (size_t c = 0; c < input.columns.size(); ++c) {
-                            sorted.columns.push_back(GatherColumn(input.columns[c],
-                                                                     d_out_ids.As<int32_t>(),
-                                                                     out_count, false,
-                                                                     state.device_id));
+                            sorted.columns.push_back(GatherColumn(input.columns[c], gather_ids,
+                                                                  gather_cnt, false,
+                                                                  state.device_id));
                         }
                     } else {
                         sorted.columns.reserve(node.projection_map.size());
                         for (size_t i = 0; i < node.projection_map.size(); ++i) {
                             const idx_t src_c = node.projection_map[i];
-                            sorted.columns.push_back(GatherColumn(input.columns[src_c],
-                                                                     d_out_ids.As<int32_t>(),
-                                                                     out_count, false,
-                                                                     state.device_id));
+                            sorted.columns.push_back(GatherColumn(input.columns[src_c], gather_ids,
+                                                                  gather_cnt, false,
+                                                                  state.device_id));
                         }
-                    }
-                    if (is_topn && !use_topn_mode) {
-                        return SliceTable(sorted, offset_m, limit_k, state.device_id);
                     }
                     return sorted;
                 }
@@ -1006,30 +1877,38 @@ DeviceTable ExecuteSortOrTopNOnTable(ExecRuntimeState &state, const ExecNode &no
     }
     state.RecordKernelLaunch(1ULL);
 
+    const uint64_t gather_off = (is_topn && !use_topn_mode) ? offset_m : 0ULL;
+    if (out_count == 0ULL || gather_off >= out_count) {
+        return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
+    }
+    const uint64_t gather_cnt =
+        (is_topn && !use_topn_mode) ? std::min<uint64_t>(limit_k, out_count - gather_off)
+                                    : out_count;
+    if (gather_cnt == 0ULL) {
+        return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);
+    }
+    const int32_t *gather_ids = d_out_ids.As<int32_t>() + gather_off;
+
     DeviceTable sorted;
-    sorted.row_count = out_count;
+    sorted.row_count = gather_cnt;
     sorted.device_id = state.device_id;
     sorted.bindings = node.output_bindings;
 
     // Input payload columns may remain zero-copy GpuColumnStore refs so GatherColumn decodes
-    // ONLY `out_count` output rows (massive win for TOP_N over wide tables!).
+    // ONLY `gather_cnt` winning rows (massive win for TOP_N over wide tables!).
     if (node.projection_map.empty()) {
         sorted.columns.reserve(input.columns.size());
         for (size_t c = 0; c < input.columns.size(); ++c) {
-            sorted.columns.push_back(GatherColumn(input.columns[c], d_out_ids.As<int32_t>(),
-                                                     out_count, false, state.device_id));
+            sorted.columns.push_back(
+                GatherColumn(input.columns[c], gather_ids, gather_cnt, false, state.device_id));
         }
     } else {
         sorted.columns.reserve(node.projection_map.size());
         for (size_t i = 0; i < node.projection_map.size(); ++i) {
             const idx_t src_c = node.projection_map[i];
-            sorted.columns.push_back(GatherColumn(input.columns[src_c], d_out_ids.As<int32_t>(),
-                                                     out_count, false, state.device_id));
+            sorted.columns.push_back(
+                GatherColumn(input.columns[src_c], gather_ids, gather_cnt, false, state.device_id));
         }
-    }
-
-    if (is_topn && !use_topn_mode) {
-        return SliceTable(sorted, offset_m, limit_k, state.device_id);
     }
     return sorted;
 }
@@ -1284,6 +2163,25 @@ DeviceTable ExecuteLimitNode(ExecRuntimeState &state, const ExecNode &node) {
 }
 
 DeviceTable ExecuteDistinctNode(ExecRuntimeState &state, const ExecNode &node) {
+    // A2.8b (1): Plain DISTINCT -> synthesize 0-agg AGGREGATE and dispatch
+    // `TryExecuteFusedExprAggregate` (fallback: `ExecuteAggregateNodeImpl`), unlocking whole-stage
+    // E5 Scan -> Filter -> Expr -> Distinct, ZoneMap pruning, Mode F0 bitmask, 1..8 keys, Dict-Lift.
+    if (!state.disable_specializations) {
+        DeviceTable plain_dist_out;
+        if (TryExecutePlainDistinctAsFusedAgg(state, node, plain_dist_out)) {
+            return plain_dist_out;
+        }
+#ifdef TENZZA_PACKED_VARCHAR_130
+        // A2.8b (2): DISTINCT ON over [PROJ*] -> [FILTER] -> SEQ_SCAN -> run grouped agg / E5 on
+        // ONLY key columns requesting `d_rep_row_ids_out`, then late-materialize wide payload
+        // columns ONLY for the `G` distinct representative row IDs!
+        DeviceTable dist_on_out;
+        if (TryExecuteDistinctOnOverStoreScan(state, node, dist_on_out)) {
+            return dist_on_out;
+        }
+#endif
+    }
+
     DeviceTable input = ExecuteExecNode(state, *node.children[0]);
     EnsureHostTableUploadedToGpu(state, input);
     if (input.row_count == 0ULL) {
@@ -1377,13 +2275,24 @@ DeviceTable ExecuteDistinctNode(ExecRuntimeState &state, const ExecNode &node) {
     std::vector<uint64_t> agg_vcaps;
     agg_vcaps.push_back(0ULL);
 
+    const uint64_t eff_rows = ObserveEffectiveRows(state, input);
+    const int32_t aqe_variant = SelectDistinctVariantAqe(state, key_table, eff_rows);
     DeviceBuffer d_rep_row_ids;
     std::vector<DeviceColumn> out_key_cols;
     std::vector<DeviceColumn> out_agg_cols;
     TenzzaAggResultDesc res_desc;
+    bool aqe_unsup = false;
     RunGroupedAggWithRetry(state, key_table, key_specs, agg_specs, agg_types, agg_dtypes,
-                           agg_vcaps, TENZZA_AGG_VARIANT_AUTO, false, nullptr, d_rep_row_ids,
-                           out_key_cols, out_agg_cols, res_desc);
+                           agg_vcaps, aqe_variant, false, nullptr, d_rep_row_ids, out_key_cols,
+                           out_agg_cols, res_desc, nullptr, nullptr, nullptr,
+                           (aqe_variant != TENZZA_AGG_VARIANT_AUTO && state.forced_variant.empty())
+                               ? &aqe_unsup
+                               : nullptr);
+    if (aqe_unsup) {
+        RunGroupedAggWithRetry(state, key_table, key_specs, agg_specs, agg_types, agg_dtypes,
+                               agg_vcaps, TENZZA_AGG_VARIANT_AUTO, false, nullptr, d_rep_row_ids,
+                               out_key_cols, out_agg_cols, res_desc);
+    }
 
     if (res_desc.out_num_groups == 0ULL) {
         return MakeEmptyTableFromSchema(node.output_types, node.output_bindings, state.device_id);

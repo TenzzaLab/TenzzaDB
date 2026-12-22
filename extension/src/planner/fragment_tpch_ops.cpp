@@ -13,6 +13,7 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
@@ -835,73 +836,81 @@ bool TryMatchWindowQualifyTopK(const LogicalFilter &filter,
         return false;
     }
 
-    const LogicalWindow *win_ptr = nullptr;
-    const LogicalProjection *proj_ptr = nullptr;
-    if (filter.children[0]->type == LogicalOperatorType::LOGICAL_WINDOW) {
-        win_ptr = &filter.children[0]->Cast<LogicalWindow>();
-    } else if (filter.children[0]->type == LogicalOperatorType::LOGICAL_PROJECTION) {
-        const auto &proj = filter.children[0]->Cast<LogicalProjection>();
-        if (proj.children.size() == 1u && proj.children[0] &&
-            proj.children[0]->type == LogicalOperatorType::LOGICAL_WINDOW) {
-            proj_ptr = &proj;
-            win_ptr = &proj.children[0]->Cast<LogicalWindow>();
+    // Peel 0..4 LogicalProjection layers between QUALIFY FILTER and LOGICAL_WINDOW.
+    std::vector<const LogicalProjection *> proj_chain;
+    const LogicalOperator *cur_op = filter.children[0].get();
+    while (cur_op != nullptr && cur_op->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+           proj_chain.size() < 4u) {
+        const auto &proj = cur_op->Cast<LogicalProjection>();
+        if (proj.children.size() != 1u || !proj.children[0]) {
+            return false;
         }
+        proj_chain.push_back(&proj);
+        cur_op = proj.children[0].get();
     }
-    if (!win_ptr || win_ptr->expressions.empty()) {
+    if (!cur_op || cur_op->type != LogicalOperatorType::LOGICAL_WINDOW) {
         return false;
     }
-    const LogicalWindow &win = *win_ptr;
+    const LogicalWindow &win = cur_op->Cast<LogicalWindow>();
+    if (win.expressions.empty()) {
+        return false;
+    }
 
     auto resolve_window_col = [&](const Expression &col_expr, idx_t &widx_out) -> bool {
-        if (col_expr.GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+        const Expression *cur = &col_expr;
+        for (size_t p = 0u; p < proj_chain.size(); ++p) {
+            if (!cur || cur->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+                return false;
+            }
+            const auto &cr = cur->Cast<BoundColumnRefExpression>();
+            const LogicalProjection *proj = proj_chain[p];
+            if (cr.binding.table_index != proj->table_index ||
+                cr.binding.column_index >= proj->expressions.size() ||
+                !proj->expressions[cr.binding.column_index]) {
+                return false;
+            }
+            cur = proj->expressions[cr.binding.column_index].get();
+        }
+        if (!cur || cur->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
             return false;
         }
-        const auto &colref = col_expr.Cast<BoundColumnRefExpression>();
-        if (proj_ptr != nullptr) {
-            if (colref.binding.table_index != proj_ptr->table_index ||
-                colref.binding.column_index >= proj_ptr->expressions.size()) {
-                return false;
-            }
-            const auto &pexpr = proj_ptr->expressions[colref.binding.column_index];
-            if (!pexpr || pexpr->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
-                return false;
-            }
-            const auto &inner = pexpr->Cast<BoundColumnRefExpression>();
-            if (inner.binding.table_index != win.window_index ||
-                inner.binding.column_index >= win.expressions.size()) {
-                return false;
-            }
-            widx_out = inner.binding.column_index;
-            return true;
-        }
-        if (colref.binding.table_index != win.window_index ||
-            colref.binding.column_index >= win.expressions.size()) {
+        const auto &inner = cur->Cast<BoundColumnRefExpression>();
+        if (inner.binding.table_index != win.window_index ||
+            inner.binding.column_index >= win.expressions.size()) {
             return false;
         }
-        widx_out = colref.binding.column_index;
+        widx_out = inner.binding.column_index;
         return true;
     };
 
-    auto try_finish_match = [&](size_t fi, idx_t widx, int64_t k_val, bool strict_lt) -> bool {
+    auto try_record_candidate = [&](size_t fi, idx_t widx, int64_t k_val, bool strict_lt) {
         if (k_val <= 0 || (strict_lt && k_val <= 1)) {
-            return false;
+            return;
         }
         if (!win.expressions[widx] ||
             win.expressions[widx]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
-            return false;
+            return;
         }
         const auto &wexpr = win.expressions[widx]->Cast<BoundWindowExpression>();
         TenzzaWindowFunc func_kind = TENZZA_WIN_ROW_NUMBER;
         std::string ignored_fail;
         if (!TryMapWindowFunctionKind(wexpr, func_kind, ignored_fail)) {
-            return false;
+            return;
         }
         if (func_kind != TENZZA_WIN_ROW_NUMBER && func_kind != TENZZA_WIN_RANK &&
             func_kind != TENZZA_WIN_DENSE_RANK) {
-            return false;
+            return;
         }
         if (ClassifyWindowFrame(wexpr, ignored_fail) == TENZZA_WIN_FRAME_UNSUPPORTED) {
-            return false;
+            return;
+        }
+        const int64_t cand_eff_hi = strict_lt ? (k_val - 1) : k_val;
+        if (out_match.matched) {
+            const int64_t prev_eff_hi =
+                out_match.strict_lt ? (out_match.qualify_k - 1) : out_match.qualify_k;
+            if (cand_eff_hi >= prev_eff_hi) {
+                return;
+            }
         }
         out_match.matched = true;
         out_match.window_op = &win;
@@ -910,18 +919,45 @@ bool TryMatchWindowQualifyTopK(const LogicalFilter &filter,
         out_match.func_kind = func_kind;
         out_match.qualify_k = k_val;
         out_match.strict_lt = strict_lt;
-        return true;
     };
 
-    for (size_t fi = 0; fi < filter.expressions.size(); ++fi) {
+    // Flatten BOUND_CONJUNCTION_AND recursively so compound predicates such as
+    // `WHERE rn >= 1 AND rn <= 5` or `rn <= 10 AND extra_pred` extract the rank Top-K bound
+    // cleanly while preserving residual conjuncts for post-pruning evaluation.
+    std::vector<std::pair<size_t, const Expression *>> flat_conjuncts;
+    flat_conjuncts.reserve(filter.expressions.size());
+    std::vector<std::pair<size_t, const Expression *>> stack;
+    for (size_t fi = 0u; fi < filter.expressions.size(); ++fi) {
         if (!filter.expressions[fi]) {
             continue;
         }
-        const ExpressionClass cls = filter.expressions[fi]->GetExpressionClass();
+        stack.push_back(std::make_pair(fi, filter.expressions[fi].get()));
+        while (!stack.empty()) {
+            const std::pair<size_t, const Expression *> item = stack.back();
+            stack.pop_back();
+            if (item.second->GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
+                const auto &conj = item.second->Cast<BoundConjunctionExpression>();
+                if (conj.type == ExpressionType::CONJUNCTION_AND) {
+                    for (size_t ci = conj.children.size(); ci > 0u; --ci) {
+                        if (conj.children[ci - 1u]) {
+                            stack.push_back(std::make_pair(item.first, conj.children[ci - 1u].get()));
+                        }
+                    }
+                    continue;
+                }
+            }
+            flat_conjuncts.push_back(item);
+        }
+    }
+
+    for (size_t idx = 0u; idx < flat_conjuncts.size(); ++idx) {
+        const size_t fi = flat_conjuncts[idx].first;
+        const Expression *fexpr = flat_conjuncts[idx].second;
+        const ExpressionClass cls = fexpr->GetExpressionClass();
 
         // Match `rank BETWEEN lo AND hi` (including BETWEEN 1 AND K).
         if (cls == ExpressionClass::BOUND_BETWEEN) {
-            const auto &bet = filter.expressions[fi]->Cast<BoundBetweenExpression>();
+            const auto &bet = fexpr->Cast<BoundBetweenExpression>();
             if (!bet.input || !bet.lower || !bet.upper) {
                 continue;
             }
@@ -957,16 +993,14 @@ bool TryMatchWindowQualifyTopK(const LogicalFilter &filter,
             if (eff_lo > eff_hi) {
                 continue;
             }
-            if (try_finish_match(fi, widx, hi_val, !bet.upper_inclusive)) {
-                return true;
-            }
+            try_record_candidate(fi, widx, hi_val, !bet.upper_inclusive);
             continue;
         }
 
         if (cls != ExpressionClass::BOUND_COMPARISON) {
             continue;
         }
-        const auto &cmp = filter.expressions[fi]->Cast<BoundComparisonExpression>();
+        const auto &cmp = fexpr->Cast<BoundComparisonExpression>();
         if (!cmp.left || !cmp.right) {
             continue;
         }
@@ -1005,11 +1039,9 @@ bool TryMatchWindowQualifyTopK(const LogicalFilter &filter,
         if (!TryExtractNonNegativeConstRowsOffset(*const_side, k_val, ignored_fail)) {
             continue;
         }
-        if (try_finish_match(fi, widx, k_val, normalized_cmp == ExpressionType::COMPARE_LESSTHAN)) {
-            return true;
-        }
+        try_record_candidate(fi, widx, k_val, normalized_cmp == ExpressionType::COMPARE_LESSTHAN);
     }
-    return false;
+    return out_match.matched;
 }
 
 bool TryMapSetOpKind(LogicalOperatorType op_type, bool setop_all,

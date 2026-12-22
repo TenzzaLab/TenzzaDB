@@ -85,6 +85,303 @@ using namespace ops_detail;
 
 #ifdef TENZZA_PACKED_VARCHAR_130
 
+namespace {
+
+static const size_t kMaxInlinedOrderExprNodes = 256u;
+
+// Marks slots of `layer_bindings` that are unconditionally evaluated when `expr` is evaluated
+// (i.e. stops recursion before short-circuiting CASE / AND / OR / COALESCE / NULLIF).
+void MarkUnconditionallyEvaluatedRefs(
+    const Expression &expr,
+    const std::unordered_map<uint64_t, size_t> &layer_bind_to_slot,
+    std::vector<uint8_t> &strictly_used_out) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr.Cast<BoundColumnRefExpression>();
+        if (cr.depth == 0) {
+            std::unordered_map<uint64_t, size_t>::const_iterator it =
+                layer_bind_to_slot.find(PackBindingKey(cr.binding));
+            if (it != layer_bind_to_slot.end() && it->second < strictly_used_out.size()) {
+                strictly_used_out[it->second] = 1u;
+            }
+        }
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_REF) {
+        const idx_t idx = expr.Cast<BoundReferenceExpression>().index;
+        if (idx < strictly_used_out.size()) {
+            strictly_used_out[static_cast<size_t>(idx)] = 1u;
+        }
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_CASE || cls == ExpressionClass::BOUND_CONJUNCTION) {
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_OPERATOR) {
+        const ExpressionType et = expr.Cast<BoundOperatorExpression>().GetExpressionType();
+        if (et == ExpressionType::OPERATOR_COALESCE) {
+            return;
+        }
+    }
+    if (cls == ExpressionClass::BOUND_FUNCTION) {
+        const std::string lname =
+            StringUtil::Lower(expr.Cast<BoundFunctionExpression>().function.name);
+        if (lname == "nullif") {
+            return;
+        }
+    }
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        MarkUnconditionallyEvaluatedRefs(child, layer_bind_to_slot, strictly_used_out);
+    });
+}
+
+bool InlineSingleMidProjLayer(unique_ptr<Expression> &expr_ptr,
+                              const ExecNode &proj_node,
+                              const std::unordered_map<uint64_t, size_t> &proj_bind_to_slot,
+                              size_t &node_budget) {
+    if (!expr_ptr || node_budget == 0u) {
+        return false;
+    }
+    --node_budget;
+    const ExpressionClass cls = expr_ptr->GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr_ptr->Cast<BoundColumnRefExpression>();
+        if (cr.depth != 0) {
+            return false;
+        }
+        std::unordered_map<uint64_t, size_t>::const_iterator it =
+            proj_bind_to_slot.find(PackBindingKey(cr.binding));
+        if (it == proj_bind_to_slot.end() || it->second >= proj_node.expressions.size() ||
+            !proj_node.expressions[it->second]) {
+            return false;
+        }
+        expr_ptr = proj_node.expressions[it->second]->Copy();
+        return true;
+    }
+    if (cls == ExpressionClass::BOUND_REF) {
+        const idx_t idx = expr_ptr->Cast<BoundReferenceExpression>().index;
+        if (idx >= proj_node.expressions.size() || !proj_node.expressions[idx]) {
+            return false;
+        }
+        expr_ptr = proj_node.expressions[idx]->Copy();
+        return true;
+    }
+    bool ok = true;
+    ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &child) {
+        if (ok && !InlineSingleMidProjLayer(child, proj_node, proj_bind_to_slot, node_budget)) {
+            ok = false;
+        }
+    });
+    return ok;
+}
+
+bool NormalizeBaseBoundRefsToColRefs(unique_ptr<Expression> &expr_ptr,
+                                     const std::vector<StoreColSpec> &base_specs,
+                                     const vector<ColumnBinding> &base_bindings) {
+    if (!expr_ptr) {
+        return false;
+    }
+    if (expr_ptr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        const idx_t idx = expr_ptr->Cast<BoundReferenceExpression>().index;
+        if (idx >= base_specs.size() || idx >= base_bindings.size()) {
+            return false;
+        }
+        expr_ptr = make_uniq<BoundColumnRefExpression>(
+            base_specs[static_cast<size_t>(idx)].logical_type,
+            base_bindings[static_cast<size_t>(idx)]);
+        return true;
+    }
+    bool ok = true;
+    ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &child) {
+        if (ok && !NormalizeBaseBoundRefsToColRefs(child, base_specs, base_bindings)) {
+            ok = false;
+        }
+    });
+    return ok;
+}
+
+// Lowers inline E3 sort-key programs (mixing bare store-ref keys and computed expression keys)
+// and dispatches `tenzza_sort_multi_key_expr_filtered` with optional Mode F0 filter bitmask so
+// filtered-out rows are never evaluated or sorted. Returns false cleanly on unsupported ops/types
+// or checked arithmetic overflow so caller falls back to checked evaluation without data loss.
+bool TryDispatchInlineExprStoreTopN(ExecRuntimeState &state, const ExecNode &topn_node,
+                                    const vector<unique_ptr<Expression>> &inlined_orders,
+                                    DeviceTable &ord_in_table,
+                                    const uint64_t *d_filter_bits_or_null, uint64_t limit_k,
+                                    uint64_t offset_m, uint64_t eff_rows,
+                                    DeviceBuffer &d_out_rids_out, uint64_t &out_count_out) {
+    if (!GetNativeAnalyticalApi().HasSortMultiKeyExprFiltered()) {
+        return false;
+    }
+    if (!state.forced_variant.empty() && state.forced_variant != "sort.v2_topn_gpu") {
+        return false;
+    }
+    const size_t nkeys = topn_node.orders.size();
+    if (nkeys == 0u || nkeys != inlined_orders.size() || nkeys > TENZZA_SORT_MAX_KEYS ||
+        ord_in_table.row_count == 0ULL || offset_m >= eff_rows || limit_k == 0ULL) {
+        return false;
+    }
+    if (ord_in_table.columns.size() > 255u) {
+        return false;
+    }
+
+    std::vector<TenzzaSortKeySpec> key_specs(nkeys);
+    std::vector<LoweredExprProgram> lowered_progs(nkeys);
+    std::vector<uint8_t> is_expr_key(nkeys, 0u);
+    std::vector<uint8_t> col_used_by_expr(ord_in_table.columns.size(), 0u);
+    bool any_expr_key = false;
+
+    for (size_t k = 0u; k < nkeys; ++k) {
+        if (!inlined_orders[k] || ExprContainsErrorFunction(*inlined_orders[k])) {
+            return false;
+        }
+        const Expression &oe = *inlined_orders[k];
+        CheckNonBinaryCollationOrThrow(oe);
+
+        std::memset(&key_specs[k], 0, sizeof(TenzzaSortKeySpec));
+        uint32_t fl = (topn_node.orders[k].type == OrderType::DESCENDING) ? TENZZA_ORDER_DESC
+                                                                          : TENZZA_ORDER_ASC;
+        if (topn_node.orders[k].null_order == OrderByNullType::NULLS_LAST ||
+            topn_node.orders[k].null_order == OrderByNullType::ORDER_DEFAULT) {
+            fl |= TENZZA_ORDER_NULLS_LAST;
+        } else {
+            fl |= TENZZA_ORDER_NULLS_FIRST;
+        }
+        key_specs[k].order_flags = fl;
+
+        idx_t direct_slot = 0;
+        bool is_bare_direct = false;
+        if (oe.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+            const BoundColumnRefExpression &cr = oe.Cast<BoundColumnRefExpression>();
+            if (cr.depth == 0 && ord_in_table.FindColumnByBinding(cr.binding, direct_slot) &&
+                direct_slot < ord_in_table.columns.size() &&
+                ord_in_table.columns[direct_slot].logical_type == oe.return_type) {
+                is_bare_direct = true;
+            }
+        }
+        if (is_bare_direct) {
+            key_specs[k].col_idx = static_cast<uint32_t>(direct_slot);
+            is_expr_key[k] = 0u;
+        } else {
+            ExprLoweringOptions lopts;
+            lopts.site = ExprLoweringSite::PROJECTION;
+            LoweredExprProgram lowered = ExprProgramLowerer::LowerExpression(oe, lopts);
+            if (!lowered.ok || lowered.uses_int128 || lowered.produces_varchar ||
+                !lowered.string_ops.empty() || lowered.program.collation_is_non_binary != 0u) {
+                return false;
+            }
+            const uint8_t out_dt = lowered.program.output_dtype;
+            if (out_dt == TENZZA_DTYPE_I128 || out_dt == TENZZA_DTYPE_VARCHAR ||
+                lowered.program.num_instructions == 0u ||
+                lowered.program.num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS) {
+                return false;
+            }
+            std::vector<uint8_t> slot_remap(lowered.inputs.size(), 0u);
+            for (size_t i = 0u; i < lowered.inputs.size(); ++i) {
+                const ExprInputColumn &inp = lowered.inputs[i];
+                idx_t col_slot = 0;
+                if (inp.is_bound_ref) {
+                    if (inp.ref_index >= ord_in_table.columns.size()) {
+                        return false;
+                    }
+                    col_slot = inp.ref_index;
+                } else if (!ord_in_table.FindColumnByBinding(inp.binding, col_slot)) {
+                    return false;
+                }
+                const DeviceColumn &icol = ord_in_table.columns[col_slot];
+                if (icol.dtype == TENZZA_DTYPE_I128 || icol.dtype == TENZZA_DTYPE_VARCHAR ||
+                    icol.IsNativeNested()) {
+                    return false;
+                }
+                slot_remap[i] = static_cast<uint8_t>(col_slot);
+                col_used_by_expr[col_slot] = 1u;
+            }
+            for (uint16_t pc = 0u; pc < lowered.program.num_instructions; ++pc) {
+                TenzzaExprInstr &ins = lowered.program.instructions[pc];
+                if (ins.opcode == TENZZA_EOP_STRING_PRED_REF) {
+                    return false;
+                }
+                if (ins.opcode == TENZZA_EOP_COLUMN) {
+                    if (ins.src0_reg >= slot_remap.size()) {
+                        return false;
+                    }
+                    ins.src0_reg = slot_remap[ins.src0_reg];
+                }
+            }
+            lowered.program.num_inputs = static_cast<uint8_t>(ord_in_table.columns.size());
+            lowered_progs[k] = std::move(lowered);
+            is_expr_key[k] = 1u;
+            any_expr_key = true;
+            key_specs[k].col_idx = 0u;
+        }
+    }
+
+    if (ord_in_table.columns.empty() && !any_expr_key) {
+        return false;
+    }
+
+    for (size_t c = 0u; c < ord_in_table.columns.size(); ++c) {
+        DeviceColumn &col = ord_in_table.columns[c];
+        if (col.IsNativeNested()) {
+            return false;
+        }
+        if (col_used_by_expr[c] != 0u) {
+            if (col.IsTransientDict() || col.IsIndexedStoreRef()) {
+                EnsureFlatOnGpu(col, state.device_id);
+            }
+        } else {
+            if (col.IsTransientDict() && !col.dict_is_canonical) {
+                col = CanonicalizeTransientDictOnGpu(col, state.device_id);
+            } else if (col.IsIndexedStoreRef() && !col.CanUseIndexedFlexStr()) {
+                EnsureFlatOnGpu(col, state.device_id);
+            }
+        }
+    }
+
+    std::vector<TenzzaColumnView> ord_views;
+    ord_views.reserve(ord_in_table.columns.size());
+    for (size_t c = 0u; c < ord_in_table.columns.size(); ++c) {
+        ord_views.push_back(ord_in_table.columns[c].MakeViewAllowIndexed());
+    }
+    TenzzaTableDesc ord_desc;
+    std::memset(&ord_desc, 0, sizeof(ord_desc));
+    ord_desc.num_cols = static_cast<uint32_t>(ord_views.size());
+    ord_desc.row_count = ord_in_table.row_count;
+    ord_desc.cols = ord_views.empty() ? nullptr : &ord_views[0];
+
+    std::vector<const TenzzaExprProgramDesc *> prog_ptrs(nkeys, nullptr);
+    for (size_t k = 0u; k < nkeys; ++k) {
+        if (is_expr_key[k] != 0u) {
+            prog_ptrs[k] = &lowered_progs[k].program;
+        }
+    }
+
+    const uint64_t out_cap = std::min<uint64_t>(limit_k, eff_rows - offset_m);
+    TenzzaSortPlanDesc plan;
+    std::memset(&plan, 0, sizeof(plan));
+    plan.num_keys = static_cast<uint32_t>(nkeys);
+    plan.stable_tiebreak = 1u;
+    plan.has_limit = 1u;
+    plan.limit_k = out_cap;
+    plan.offset_m = offset_m;
+    plan.keys = &key_specs[0];
+
+    d_out_rids_out.Allocate(std::max<uint64_t>(1ULL, out_cap) * sizeof(uint32_t), state.device_id);
+    out_count_out = 0ULL;
+    const int32_t rc = TryDispatchSortMultiKeyExprFiltered(
+        ord_desc, plan, any_expr_key ? &prog_ptrs[0] : nullptr, d_filter_bits_or_null,
+        d_out_rids_out.As<uint32_t>(), &out_count_out, state.device_id);
+    if (rc == TENZZA_SORT_ERR_UNSUPPORTED) {
+        return false;
+    }
+    ThrowOnSortStatus(rc);
+    state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
+    state.RecordKernelLaunch(1ULL);
+    return true;
+}
+
+} // namespace
+
 namespace ops_detail {
 
 // Fused Late-Materialization Top-N over `[PROJECTION] -> [FILTER] -> SEQ_SCAN`:
@@ -159,13 +456,48 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
     }
     const vector<ColumnBinding> base_bindings = *cur_bindings_ptr;
 
+    // Build per-layer binding maps for `mid_projs[0..P-1]` (top-down from `topn_node` to base)
+    // and track which `mid_projs` slots are unconditionally evaluated by `topn_node.orders` so
+    // checked arithmetic ORDER BY expressions (e.g. `a * b + c`) can be inlined cleanly without
+    // suppressing SQL overflow exceptions on non-winning payload-only slots.
+    std::vector<std::unordered_map<uint64_t, size_t>> mid_proj_bmaps(mid_projs.size());
+    std::vector<std::vector<uint8_t>> mid_proj_strict_ord(mid_projs.size());
+    for (size_t p = 0u; p < mid_projs.size(); ++p) {
+        const ExecNode *mp = mid_projs[p];
+        mid_proj_bmaps[p].reserve(mp->output_bindings.size());
+        for (size_t i = 0u; i < mp->output_bindings.size(); ++i) {
+            mid_proj_bmaps[p][PackBindingKey(mp->output_bindings[i])] = i;
+        }
+        mid_proj_strict_ord[p].assign(mp->expressions.size(), 0u);
+    }
+    if (!mid_projs.empty()) {
+        for (size_t k = 0u; k < topn_node.orders.size(); ++k) {
+            if (!topn_node.orders[k].expression) {
+                return false;
+            }
+            MarkUnconditionallyEvaluatedRefs(*topn_node.orders[k].expression, mid_proj_bmaps[0],
+                                             mid_proj_strict_ord[0]);
+        }
+        for (size_t p = 0u; p + 1u < mid_projs.size(); ++p) {
+            const ExecNode *mp = mid_projs[p];
+            for (size_t i = 0u; i < mp->expressions.size(); ++i) {
+                if (mid_proj_strict_ord[p][i] != 0u && mp->expressions[i]) {
+                    MarkUnconditionallyEvaluatedRefs(*mp->expressions[i], mid_proj_bmaps[p + 1u],
+                                                     mid_proj_strict_ord[p + 1u]);
+                }
+            }
+        }
+    }
+
     std::vector<int> cur_base_slot(base_specs.size(), -1);
     for (size_t i = 0u; i < base_specs.size(); ++i) {
         cur_base_slot[i] = static_cast<int>(i);
     }
     bool has_late_mid_projs = false;
+    bool has_throwing_order_proj = false;
     for (size_t p = mid_projs.size(); p > 0u; --p) {
-        const ExecNode *mp = mid_projs[p - 1u];
+        const size_t pidx = p - 1u;
+        const ExecNode *mp = mid_projs[pidx];
         std::unordered_map<uint64_t, size_t> prev_bind_to_slot;
         prev_bind_to_slot.reserve(cur_bindings_ptr->size());
         for (size_t i = 0u; i < cur_bindings_ptr->size(); ++i) {
@@ -203,7 +535,11 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
                 next_base_slot[i] = cur_base_slot[slot];
             } else {
                 if (!pruner_helpers::IsNonThrowingPayloadExpr(pe)) {
-                    return false;
+                    if (mid_proj_strict_ord[pidx][i] == 0u || pe.IsVolatile() ||
+                        pe.HasSubquery() || ExprContainsErrorFunction(pe)) {
+                        return false;
+                    }
+                    has_throwing_order_proj = true;
                 }
                 next_base_slot[i] = -1;
                 has_late_mid_projs = true;
@@ -215,30 +551,62 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
             return false;
         }
     }
-    const vector<ColumnBinding> &pre_bindings = *cur_bindings_ptr;
 
-    // Identify ONLY the base columns referenced by ORDER BY expressions (must map to passthrough
-    // base slots so Top-K executes directly on base sort keys before late payload evaluation).
-    std::unordered_map<uint64_t, size_t> pre_bind_to_slot;
-    for (size_t i = 0; i < pre_bindings.size(); ++i) {
-        pre_bind_to_slot[PackBindingKey(pre_bindings[i])] = i;
+    // Inline `mid_projs` (`0..4` layers) directly into each ORDER BY expression so computed
+    // projection sort keys resolve straight to base scan columns (Scan -> Filter -> Expr -> TopN).
+    std::unordered_map<uint64_t, size_t> base_bind_to_slot;
+    base_bind_to_slot.reserve(base_bindings.size());
+    for (size_t i = 0u; i < base_bindings.size(); ++i) {
+        base_bind_to_slot[PackBindingKey(base_bindings[i])] = i;
     }
+
+    vector<unique_ptr<Expression>> inlined_orders;
+    inlined_orders.reserve(topn_node.orders.size());
     std::unordered_set<uint64_t> ord_binds;
     std::unordered_set<idx_t> ord_refs;
     bool bad_ref = false;
     bool orders_have_error_fn = false;
-    for (size_t i = 0; i < topn_node.orders.size(); ++i) {
-        if (!topn_node.orders[i].expression ||
-            !CollectExprRefsRecursive(*topn_node.orders[i].expression, ord_binds, ord_refs,
-                                      bad_ref) ||
-            bad_ref || !ord_refs.empty()) {
+    bool has_any_expr_order = false;
+    for (size_t i = 0u; i < topn_node.orders.size(); ++i) {
+        if (!topn_node.orders[i].expression) {
             return false;
         }
-        CheckNonBinaryCollationOrThrow(*topn_node.orders[i].expression);
-        if (ExprContainsErrorFunction(*topn_node.orders[i].expression)) {
+        unique_ptr<Expression> ord_expr = topn_node.orders[i].expression->Copy();
+        size_t node_budget = kMaxInlinedOrderExprNodes;
+        for (size_t p = 0u; p < mid_projs.size(); ++p) {
+            if (!InlineSingleMidProjLayer(ord_expr, *mid_projs[p], mid_proj_bmaps[p],
+                                          node_budget)) {
+                return false;
+            }
+        }
+        if (!NormalizeBaseBoundRefsToColRefs(ord_expr, base_specs, base_bindings) ||
+            ord_expr->IsVolatile() || ord_expr->HasSubquery()) {
+            return false;
+        }
+        if (!CollectExprRefsRecursive(*ord_expr, ord_binds, ord_refs, bad_ref) || bad_ref ||
+            !ord_refs.empty()) {
+            return false;
+        }
+        CheckNonBinaryCollationOrThrow(*ord_expr);
+        if (ExprContainsErrorFunction(*ord_expr)) {
             orders_have_error_fn = true;
         }
+        const ExpressionClass ocls = ord_expr->GetExpressionClass();
+        if (ocls != ExpressionClass::BOUND_COLUMN_REF) {
+            has_any_expr_order = true;
+        } else {
+            const BoundColumnRefExpression &cr = ord_expr->Cast<BoundColumnRefExpression>();
+            std::unordered_map<uint64_t, size_t>::const_iterator bit =
+                base_bind_to_slot.find(PackBindingKey(cr.binding));
+            if (bit == base_bind_to_slot.end() ||
+                base_specs[bit->second].logical_type != ord_expr->return_type) {
+                has_any_expr_order = true;
+            }
+        }
+        inlined_orders.push_back(std::move(ord_expr));
     }
+
+    // Collect ONLY the unique base scan columns referenced by inlined ORDER BY expressions.
     std::vector<StoreColSpec> ord_col_specs;
     vector<ColumnBinding> ord_col_bindings;
     ord_col_specs.reserve(ord_binds.size());
@@ -246,16 +614,16 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
     bool any_ord_rowid = false;
     for (std::unordered_set<uint64_t>::const_iterator it = ord_binds.begin(); it != ord_binds.end();
          ++it) {
-        std::unordered_map<uint64_t, size_t>::const_iterator pit = pre_bind_to_slot.find(*it);
-        if (pit == pre_bind_to_slot.end() || cur_base_slot[pit->second] < 0) {
+        std::unordered_map<uint64_t, size_t>::const_iterator bit = base_bind_to_slot.find(*it);
+        if (bit == base_bind_to_slot.end()) {
             return false;
         }
-        const StoreColSpec &bsp = base_specs[static_cast<size_t>(cur_base_slot[pit->second])];
+        const StoreColSpec &bsp = base_specs[bit->second];
         if (bsp.is_row_id) {
             any_ord_rowid = true;
         }
         ord_col_specs.push_back(bsp);
-        ord_col_bindings.push_back(pre_bindings[pit->second]);
+        ord_col_bindings.push_back(base_bindings[bit->second]);
     }
 
     // Determine direct passthrough final output specs (used when !has_late_mid_projs).
@@ -290,6 +658,9 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
             : 0ULL;
     const uint64_t limit_k = static_cast<uint64_t>(topn_node.limit_val);
     if (offset_m >= src.total_rows || limit_k == 0ULL) {
+        if (has_throwing_order_proj && src.total_rows > 0ULL) {
+            return false;
+        }
         if (state.forced_variant.empty() || state.forced_variant == "sort.v2_topn_gpu") {
             state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
         }
@@ -372,18 +743,18 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
     const uint64_t target_window =
         (limit_k <= 65536ULL && offset_m <= 65536ULL - limit_k) ? (offset_m + limit_k) : 0ULL;
     if (target_window >= 1ULL && target_window <= 65536ULL && !orders_have_error_fn &&
-        !any_ord_rowid &&
+        !has_throwing_order_proj && !any_ord_rowid &&
         (state.forced_variant.empty() || state.forced_variant == "sort.v2_topn_gpu") &&
         src.total_rows <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) &&
-        topn_node.orders[0].expression->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        inlined_orders[0]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
         const BoundColumnRefExpression &ord0_cr =
-            topn_node.orders[0].expression->Cast<BoundColumnRefExpression>();
+            inlined_orders[0]->Cast<BoundColumnRefExpression>();
         std::unordered_map<uint64_t, size_t>::const_iterator o0_it =
-            (ord0_cr.depth == 0) ? pre_bind_to_slot.find(PackBindingKey(ord0_cr.binding))
-                                 : pre_bind_to_slot.end();
-        if (o0_it != pre_bind_to_slot.end() && cur_base_slot[o0_it->second] >= 0) {
-            const StoreColSpec &ord0_spec =
-                base_specs[static_cast<size_t>(cur_base_slot[o0_it->second])];
+            (ord0_cr.depth == 0) ? base_bind_to_slot.find(PackBindingKey(ord0_cr.binding))
+                                 : base_bind_to_slot.end();
+        if (o0_it != base_bind_to_slot.end() &&
+            base_specs[o0_it->second].logical_type == inlined_orders[0]->return_type) {
+            const StoreColSpec &ord0_spec = base_specs[o0_it->second];
             const PhysicalType o0_phys = ord0_spec.logical_type.InternalType();
             const bool o0_zm_type_ok =
                 !ord0_spec.is_row_id && !ord0_spec.is_varchar &&
@@ -579,7 +950,7 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
                         for (size_t i = 0u; i < topn_node.orders.size(); ++i) {
                             const ExecOrderSpec &ord = topn_node.orders[i];
                             DeviceColumn kcol = EvaluateExprOnGpu(
-                                state, oin, *ord.expression, ExprLoweringSite::PROJECTION);
+                                state, oin, *inlined_orders[i], ExprLoweringSite::PROJECTION);
                             TenzzaSortKeySpec ks;
                             std::memset(&ks, 0, sizeof(ks));
                             ks.col_idx = static_cast<uint32_t>(ktbl.columns.size());
@@ -922,14 +1293,17 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
     // VARCHAR (avoiding large flat string gathers), >2 sort columns, >250M rows, or all sort keys
     // are already resident in GpuColumnStore for a bounded Top-K (skips 400 MiB d_surv_ids +
     // 100M-row select_nonzero + sort-key gather via direct WhereValidKernel bitmask packing).
+    const bool fusion_scan_expr_topn =
+        (topn_node.opt_fusion_boundary == GpuFusionBoundaryKind::FUSION_SCAN_EXPR_TOPN);
+    const bool expr_sort_avail = GetNativeAnalyticalApi().HasSortMultiKeyExprFiltered();
     const bool bounded_hot_topk =
         ord_all_resident && src.total_rows >= 131072ULL && offset_m <= 65536ULL &&
         limit_k <= 65536ULL - offset_m;
     const bool try_filtered_sort_direct =
-        has_any_filter && filtered_sort_api.Available() && !orders_have_error_fn &&
-        !any_ord_rowid && !ord_cold_exceeds_budget &&
+        has_any_filter && (filtered_sort_api.Available() || expr_sort_avail) &&
+        !orders_have_error_fn && !any_ord_rowid && !ord_cold_exceeds_budget &&
         (ord_has_varchar || ord_col_specs.size() > 2u || src.total_rows > 250000000ULL ||
-         bounded_hot_topk);
+         bounded_hot_topk || ((has_any_expr_order || fusion_scan_expr_topn) && expr_sort_avail));
 
     // Step 1: Evaluate filter predicates on ONLY filter columns.
     bool has_sel = false;
@@ -961,7 +1335,7 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
         const bool have_pop =
             !d_filter_bits.Empty() &&
             TryCountBitmaskSetBitsOnGpu(state, d_filter_bits, src.total_rows, pop_surv);
-        if (have_pop && (pop_surv == 0ULL || offset_m >= pop_surv || limit_k == 0ULL)) {
+        if (have_pop && pop_surv == 0ULL) {
             if (state.forced_variant.empty() || state.forced_variant == "sort.v2_topn_gpu") {
                 state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
             }
@@ -969,11 +1343,22 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
                 topn_node.output_types, topn_node.output_bindings, state.device_id);
             return true;
         }
-        // Compact fixed-key Top-K only when BOTH highly selective (<6.25%) and compact (<=4M rows);
-        // otherwise pass the Mode F0 E5 filter bitmask straight to multi_key_filtered with zero compaction.
+        if (have_pop && (offset_m >= pop_surv || limit_k == 0ULL)) {
+            if (has_throwing_order_proj) {
+                return false;
+            }
+            if (state.forced_variant.empty() || state.forced_variant == "sort.v2_topn_gpu") {
+                state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
+            }
+            out_table = MakeEmptyTableFromSchema(
+                topn_node.output_types, topn_node.output_bindings, state.device_id);
+            return true;
+        }
+        // Compact fixed-key Top-K only when BOTH highly selective (<6.25%) and compact (<=4M rows)
+        // AND not an inline E3 expression sort (inline E3 already skips masked-out rows cleanly).
         const bool prefer_compact_fixed_topn =
-            have_pop && !ord_has_varchar && pop_surv <= 4194304ULL &&
-            pop_surv * 16ULL < src.total_rows;
+            have_pop && !ord_has_varchar && !has_any_expr_order && !fusion_scan_expr_topn &&
+            pop_surv <= 4194304ULL && pop_surv * 16ULL < src.total_rows;
 
         std::vector<DeviceColumn> ord_in_cols;
         if (!prefer_compact_fixed_topn &&
@@ -985,70 +1370,97 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
             ord_in_table.bindings = ord_col_bindings;
             ord_in_table.columns = std::move(ord_in_cols);
 
-            DeviceTable key_table;
-            key_table.row_count = src.total_rows;
-            key_table.device_id = state.device_id;
-            std::vector<TenzzaSortKeySpec> key_specs;
-            key_specs.reserve(topn_node.orders.size());
-
-            bool keys_ok = true;
-            try {
-                for (size_t i = 0; i < topn_node.orders.size(); ++i) {
-                    const ExecOrderSpec &ord = topn_node.orders[i];
-                    CheckNonBinaryCollationOrThrow(*ord.expression);
-                    DeviceColumn kcol = EvaluateExprOnGpu(state, ord_in_table, *ord.expression,
-                                                             ExprLoweringSite::PROJECTION);
-                    TenzzaSortKeySpec ks;
-                    std::memset(&ks, 0, sizeof(ks));
-                    ks.col_idx = static_cast<uint32_t>(key_table.columns.size());
-                    uint32_t fl = (ord.type == OrderType::DESCENDING) ? TENZZA_ORDER_DESC
-                                                                      : TENZZA_ORDER_ASC;
-                    if (ord.null_order == OrderByNullType::NULLS_LAST ||
-                        ord.null_order == OrderByNullType::ORDER_DEFAULT) {
-                        fl |= TENZZA_ORDER_NULLS_LAST;
-                    } else {
-                        fl |= TENZZA_ORDER_NULLS_FIRST;
-                    }
-                    ks.order_flags = fl;
-                    key_table.columns.push_back(std::move(kcol));
-                    key_specs.push_back(ks);
-                }
-            } catch (const OutOfRangeException &) {
-                keys_ok = false;
-            } catch (const ConversionException &) {
-                keys_ok = false;
-            }
-
-            if (keys_ok) {
-                std::vector<TenzzaColumnView> key_views;
-                const TenzzaTableDesc key_desc = BuildSortOrKeyTableDescFlexSafe(key_table, state.device_id, key_views);
-                const uint64_t out_cap = std::min<uint64_t>(limit_k, src.total_rows - offset_m);
-
-                TenzzaSortPlanDesc plan;
-                std::memset(&plan, 0, sizeof(plan));
-                plan.num_keys = static_cast<uint32_t>(key_specs.size());
-                plan.stable_tiebreak = 1u;
-                plan.has_limit = 1u;
-                plan.limit_k = out_cap;
-                plan.offset_m = offset_m;
-                plan.keys = &key_specs[0];
-
-                DeviceBuffer d_topn_rids(out_cap * sizeof(uint32_t), state.device_id);
-                uint64_t out_count = 0ULL;
-                const int32_t rc = filtered_sort_api.multi_key_filtered(
-                    &key_desc, &plan, d_filter_bits.As<uint64_t>(), d_topn_rids.As<uint32_t>(),
-                    &out_count, state.device_id);
-                if (rc == TENZZA_SORT_OK) {
-                    state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
-                    state.RecordKernelLaunch(1ULL);
-                    if (out_count == 0ULL) {
+            // Fused Scan -> Filter -> Expr -> TopN: pass inline E3 sort-key programs + Mode F0
+            // filter bitmask directly into `tenzza_sort_multi_key_expr_filtered` so filtered-out
+            // rows are NEVER evaluated or sorted and wide payloads materialize ONLY for `<= K`!
+            if ((has_any_expr_order || fusion_scan_expr_topn) && expr_sort_avail &&
+                !d_filter_bits.Empty()) {
+                DeviceBuffer d_expr_rids;
+                uint64_t expr_out_count = 0ULL;
+                const uint64_t eff_rows = have_pop ? pop_surv : src.total_rows;
+                if (TryDispatchInlineExprStoreTopN(
+                        state, topn_node, inlined_orders, ord_in_table,
+                        d_filter_bits.As<uint64_t>(), limit_k, offset_m, eff_rows,
+                        d_expr_rids, expr_out_count)) {
+                    if (expr_out_count == 0ULL) {
                         out_table = MakeEmptyTableFromSchema(
                             topn_node.output_types, topn_node.output_bindings, state.device_id);
                         return true;
                     }
                     return materialize_winning_rows(
-                        d_topn_rids.As<int32_t>(), &d_topn_rids, out_count,
-                        "TryExecuteTopNOverStoreScan:host_direct_rids_d2h", out_table);
+                        d_expr_rids.As<int32_t>(), &d_expr_rids, expr_out_count,
+                        "TryExecuteTopNOverStoreScan:expr_filtered_rids_d2h", out_table);
+                }
+            }
+
+            if (filtered_sort_api.Available()) {
+                DeviceTable key_table;
+                key_table.row_count = src.total_rows;
+                key_table.device_id = state.device_id;
+                std::vector<TenzzaSortKeySpec> key_specs;
+                key_specs.reserve(topn_node.orders.size());
+
+                bool keys_ok = true;
+                try {
+                    for (size_t i = 0; i < topn_node.orders.size(); ++i) {
+                        const ExecOrderSpec &ord = topn_node.orders[i];
+                        CheckNonBinaryCollationOrThrow(*inlined_orders[i]);
+                        DeviceColumn kcol = EvaluateExprOnGpu(
+                            state, ord_in_table, *inlined_orders[i], ExprLoweringSite::PROJECTION);
+                        TenzzaSortKeySpec ks;
+                        std::memset(&ks, 0, sizeof(ks));
+                        ks.col_idx = static_cast<uint32_t>(key_table.columns.size());
+                        uint32_t fl = (ord.type == OrderType::DESCENDING) ? TENZZA_ORDER_DESC
+                                                                          : TENZZA_ORDER_ASC;
+                        if (ord.null_order == OrderByNullType::NULLS_LAST ||
+                            ord.null_order == OrderByNullType::ORDER_DEFAULT) {
+                            fl |= TENZZA_ORDER_NULLS_LAST;
+                        } else {
+                            fl |= TENZZA_ORDER_NULLS_FIRST;
+                        }
+                        ks.order_flags = fl;
+                        key_table.columns.push_back(std::move(kcol));
+                        key_specs.push_back(ks);
+                    }
+                } catch (const OutOfRangeException &) {
+                    keys_ok = false;
+                } catch (const ConversionException &) {
+                    keys_ok = false;
+                }
+
+                if (keys_ok) {
+                    std::vector<TenzzaColumnView> key_views;
+                    const TenzzaTableDesc key_desc =
+                        BuildSortOrKeyTableDescFlexSafe(key_table, state.device_id, key_views);
+                    const uint64_t out_cap =
+                        std::min<uint64_t>(limit_k, src.total_rows - offset_m);
+
+                    TenzzaSortPlanDesc plan;
+                    std::memset(&plan, 0, sizeof(plan));
+                    plan.num_keys = static_cast<uint32_t>(key_specs.size());
+                    plan.stable_tiebreak = 1u;
+                    plan.has_limit = 1u;
+                    plan.limit_k = out_cap;
+                    plan.offset_m = offset_m;
+                    plan.keys = &key_specs[0];
+
+                    DeviceBuffer d_topn_rids(out_cap * sizeof(uint32_t), state.device_id);
+                    uint64_t out_count = 0ULL;
+                    const int32_t rc = filtered_sort_api.multi_key_filtered(
+                        &key_desc, &plan, d_filter_bits.As<uint64_t>(), d_topn_rids.As<uint32_t>(),
+                        &out_count, state.device_id);
+                    if (rc == TENZZA_SORT_OK) {
+                        state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
+                        state.RecordKernelLaunch(1ULL);
+                        if (out_count == 0ULL) {
+                            out_table = MakeEmptyTableFromSchema(
+                                topn_node.output_types, topn_node.output_bindings, state.device_id);
+                            return true;
+                        }
+                        return materialize_winning_rows(
+                            d_topn_rids.As<int32_t>(), &d_topn_rids, out_count,
+                            "TryExecuteTopNOverStoreScan:host_direct_rids_d2h", out_table);
+                    }
                 }
             }
         }
@@ -1080,7 +1492,19 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
         has_sel = (surviving < src.total_rows);
     }
 
-    if (surviving == 0ULL || offset_m >= surviving || limit_k == 0ULL) {
+    if (surviving == 0ULL) {
+        if (state.forced_variant.empty() || state.forced_variant == "sort.v2_topn_gpu") {
+            state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
+        }
+        out_table =
+            MakeEmptyTableFromSchema(topn_node.output_types, topn_node.output_bindings,
+                                     state.device_id);
+        return true;
+    }
+    if (offset_m >= surviving || limit_k == 0ULL) {
+        if (has_throwing_order_proj) {
+            return false;
+        }
         if (state.forced_variant.empty() || state.forced_variant == "sort.v2_topn_gpu") {
             state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
         }
@@ -1100,14 +1524,7 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
             break;
         }
     }
-    bool all_orders_direct_col = true;
-    for (size_t i = 0; i < topn_node.orders.size(); ++i) {
-        const ExpressionClass oc = topn_node.orders[i].expression->GetExpressionClass();
-        if (oc != ExpressionClass::BOUND_COLUMN_REF && oc != ExpressionClass::BOUND_REF) {
-            all_orders_direct_col = false;
-            break;
-        }
-    }
+    bool all_orders_direct_col = !has_any_expr_order;
     const bool use_zero_copy_masked_sort =
         has_sel && any_ord_varchar && surviving > 10000000ULL && all_orders_direct_col &&
         pred_col.row_count == src.total_rows && pred_col.dtype == TENZZA_DTYPE_BOOL &&
@@ -1128,6 +1545,51 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
     ord_in_table.device_id = state.device_id;
     ord_in_table.bindings = ord_col_bindings;
     ord_in_table.columns = std::move(ord_in_cols);
+
+    // Inline E3 sort-key dispatch for unfiltered or compacted Scan -> [Filter] -> Expr -> TopN
+    // (zero intermediate key column materialization; falls back cleanly on VARCHAR / overflow).
+    if ((has_any_expr_order || fusion_scan_expr_topn) && !use_zero_copy_masked_sort &&
+        !orders_have_error_fn && expr_sort_avail) {
+        DeviceBuffer d_expr_pos;
+        uint64_t expr_out_count = 0ULL;
+        if (TryDispatchInlineExprStoreTopN(state, topn_node, inlined_orders, ord_in_table, nullptr,
+                                           limit_k, offset_m, ord_in_table.row_count, d_expr_pos,
+                                           expr_out_count)) {
+            if (expr_out_count == 0ULL) {
+                out_table = MakeEmptyTableFromSchema(
+                    topn_node.output_types, topn_node.output_bindings, state.device_id);
+                return true;
+            }
+            DeviceBuffer d_mapped_rids;
+            const int32_t *rid_ptr = d_expr_pos.As<int32_t>();
+            const DeviceBuffer *rid_buf = &d_expr_pos;
+            if (has_sel) {
+                d_mapped_rids.Allocate(expr_out_count * sizeof(uint32_t), state.device_id);
+                TenzzaColumnView surv_view;
+                std::memset(&surv_view, 0, sizeof(surv_view));
+                surv_view.d_data = d_surv_ids.Data();
+                surv_view.row_count = surviving;
+                surv_view.dtype = TENZZA_DTYPE_U32;
+                surv_view.storage_kind = TENZZA_STORAGE_FLAT;
+                TenzzaColumnView mapped_view;
+                std::memset(&mapped_view, 0, sizeof(mapped_view));
+                mapped_view.d_data = d_mapped_rids.Data();
+                mapped_view.row_count = expr_out_count;
+                mapped_view.dtype = TENZZA_DTYPE_U32;
+                mapped_view.storage_kind = TENZZA_STORAGE_FLAT;
+                const PrimitivesApiTable &papi = GetPrimitivesApi();
+                CheckPrimStatus(papi.gather(&surv_view, d_expr_pos.As<int32_t>(), expr_out_count,
+                                           0u, &mapped_view, state.device_id),
+                               "TryExecuteTopNOverStoreScan:map_expr_rids");
+                state.RecordKernelLaunch(1ULL);
+                rid_ptr = d_mapped_rids.As<int32_t>();
+                rid_buf = &d_mapped_rids;
+            }
+            return materialize_winning_rows(
+                rid_ptr, rid_buf, expr_out_count,
+                "TryExecuteTopNOverStoreScan:expr_rids_d2h", out_table);
+        }
+    }
 
     DeviceTable key_table;
     key_table.row_count = ord_in_table.row_count;
@@ -1177,9 +1639,9 @@ bool TryExecuteTopNOverStoreScan(ExecRuntimeState &state, const ExecNode &topn_n
 
     for (size_t i = 0; i < topn_node.orders.size(); ++i) {
         const ExecOrderSpec &ord = topn_node.orders[i];
-        CheckNonBinaryCollationOrThrow(*ord.expression);
-        DeviceColumn kcol =
-            EvaluateExprOnGpu(state, ord_in_table, *ord.expression, ExprLoweringSite::PROJECTION);
+        CheckNonBinaryCollationOrThrow(*inlined_orders[i]);
+        DeviceColumn kcol = EvaluateExprOnGpu(state, ord_in_table, *inlined_orders[i],
+                                              ExprLoweringSite::PROJECTION);
         TenzzaSortKeySpec ks;
         std::memset(&ks, 0, sizeof(ks));
         ks.col_idx = static_cast<uint32_t>(key_table.columns.size());

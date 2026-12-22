@@ -13,6 +13,8 @@
 #include "abi/ops_dispatch.hpp"
 #include "abi/nested_column_bridge.hpp"
 #include "executor/composite_keys.hpp"
+#include "executor/dag_cte_cache.hpp"
+#include "executor/ops_pruner_helpers.hpp"
 #include "abi/primitives_loader.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -21,6 +23,7 @@
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression/bound_window_expression.hpp"
@@ -301,138 +304,277 @@ void CollectExprBindingsWin(const Expression &expr, std::unordered_set<uint64_t>
     });
 }
 
-bool QualifyPredicateFullySatisfiedByTopK(const Expression &expr, int64_t qualify_k,
-                                          bool strict_lt) {
+void FlattenQualifyAndConjuncts(const Expression &expr, std::vector<const Expression *> &out) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
+        const BoundConjunctionExpression &conj = expr.Cast<BoundConjunctionExpression>();
+        if (conj.type == ExpressionType::CONJUNCTION_AND) {
+            for (size_t i = 0u; i < conj.children.size(); ++i) {
+                if (conj.children[i]) {
+                    FlattenQualifyAndConjuncts(*conj.children[i], out);
+                }
+            }
+            return;
+        }
+    }
+    out.push_back(&expr);
+}
+
+bool ResolveWindowColThroughProjs(const Expression &col_expr,
+                                  const std::vector<const ExecNode *> &peeled_projs,
+                                  const ExecNode &win_node, idx_t &widx_out) {
+    const Expression *cur = &col_expr;
+    for (size_t p = 0u; p < peeled_projs.size(); ++p) {
+        const ExecNode *proj = peeled_projs[p];
+        const Expression *next = nullptr;
+        if (cur && cur->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+            const BoundColumnRefExpression &cr = cur->Cast<BoundColumnRefExpression>();
+            for (size_t pi = 0u; pi < proj->output_bindings.size() && pi < proj->expressions.size();
+                 ++pi) {
+                if (proj->output_bindings[pi] == cr.binding) {
+                    next = proj->expressions[pi].get();
+                    break;
+                }
+            }
+        } else if (cur && cur->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+            const idx_t idx = cur->Cast<BoundReferenceExpression>().index;
+            if (idx < proj->expressions.size()) {
+                next = proj->expressions[idx].get();
+            }
+        }
+        if (!next) {
+            return false;
+        }
+        cur = next;
+    }
+    if (!cur) {
+        return false;
+    }
+    const size_t n_win = win_node.expressions.size();
+    const size_t base_cnt =
+        (win_node.output_bindings.size() >= n_win) ? (win_node.output_bindings.size() - n_win) : 0u;
+    if (cur->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &inner = cur->Cast<BoundColumnRefExpression>();
+        if (inner.binding.table_index == win_node.window_index &&
+            inner.binding.column_index < n_win) {
+            widx_out = inner.binding.column_index;
+            return true;
+        }
+    } else if (cur->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        const idx_t idx = cur->Cast<BoundReferenceExpression>().index;
+        if (idx >= base_cnt && (idx - base_cnt) < n_win) {
+            widx_out = idx - base_cnt;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ExtractPeelableIntConstWin(const Expression &expr, int64_t &val_out) {
+    const Expression *e = &expr;
+    while (e && e->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
+        const BoundCastExpression &cast = e->Cast<BoundCastExpression>();
+        if (cast.try_cast || !cast.child || !e->return_type.IsIntegral() ||
+            !cast.child->return_type.IsIntegral()) {
+            return false;
+        }
+        e = cast.child.get();
+    }
+    return e != nullptr && e->return_type.IsIntegral() && TryExtractConstInt64Win(*e, val_out);
+}
+
+// Returns true iff a single flattened conjunct is strictly guaranteed true for every row emitted
+// by `tenzza_window_qualify_topk` (i.e. all rank values `r` in `[1, eff_hi]`).
+bool QualifyConjunctSatisfiedByTopK(const Expression &expr,
+                                    const std::vector<const ExecNode *> &peeled_projs,
+                                    const ExecNode &win_node, idx_t qualify_widx,
+                                    int64_t qualify_k, bool strict_lt) {
+    if (qualify_k <= 0LL || (strict_lt && qualify_k <= 1LL)) {
+        return true; // Vacuous Top-K produces 0 rows; every conjunct is vacuously satisfied.
+    }
+    const int64_t eff_hi = strict_lt ? (qualify_k - 1LL) : qualify_k;
     const ExpressionClass cls = expr.GetExpressionClass();
     if (cls == ExpressionClass::BOUND_COMPARISON) {
         const BoundComparisonExpression &cmp = expr.Cast<BoundComparisonExpression>();
-        if (cmp.type == ExpressionType::COMPARE_EQUAL) {
-            return (qualify_k == 1LL && !strict_lt);
+        if (!cmp.left || !cmp.right) {
+            return false;
         }
-        return true;
+        const Expression *col_side = nullptr;
+        const Expression *const_side = nullptr;
+        ExpressionType norm_cmp = cmp.type;
+        idx_t widx = 0;
+        if (ResolveWindowColThroughProjs(*cmp.left, peeled_projs, win_node, widx) &&
+            widx == qualify_widx) {
+            col_side = cmp.left.get();
+            const_side = cmp.right.get();
+        } else if (ResolveWindowColThroughProjs(*cmp.right, peeled_projs, win_node, widx) &&
+                   widx == qualify_widx) {
+            col_side = cmp.right.get();
+            const_side = cmp.left.get();
+            switch (norm_cmp) {
+            case ExpressionType::COMPARE_LESSTHAN:
+                norm_cmp = ExpressionType::COMPARE_GREATERTHAN;
+                break;
+            case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+                norm_cmp = ExpressionType::COMPARE_GREATERTHANOREQUALTO;
+                break;
+            case ExpressionType::COMPARE_GREATERTHAN:
+                norm_cmp = ExpressionType::COMPARE_LESSTHAN;
+                break;
+            case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+                norm_cmp = ExpressionType::COMPARE_LESSTHANOREQUALTO;
+                break;
+            default:
+                break;
+            }
+        } else {
+            return false;
+        }
+        (void)col_side;
+        int64_t kv = 0LL;
+        if (!ExtractPeelableIntConstWin(*const_side, kv)) {
+            return false;
+        }
+        if (norm_cmp == ExpressionType::COMPARE_LESSTHANOREQUALTO) {
+            return kv >= eff_hi;
+        }
+        if (norm_cmp == ExpressionType::COMPARE_LESSTHAN) {
+            return kv > eff_hi;
+        }
+        if (norm_cmp == ExpressionType::COMPARE_GREATERTHANOREQUALTO) {
+            return kv <= 1LL;
+        }
+        if (norm_cmp == ExpressionType::COMPARE_GREATERTHAN) {
+            return kv <= 0LL;
+        }
+        if (norm_cmp == ExpressionType::COMPARE_EQUAL) {
+            return (eff_hi == 1LL && kv == 1LL);
+        }
+        return false;
     }
     if (cls == ExpressionClass::BOUND_BETWEEN) {
         const BoundBetweenExpression &bet = expr.Cast<BoundBetweenExpression>();
-        if (!bet.lower) {
+        if (!bet.input || !bet.lower || !bet.upper) {
             return false;
         }
-        const Expression *lo_expr = bet.lower.get();
-        while (lo_expr && lo_expr->GetExpressionClass() == ExpressionClass::BOUND_CAST) {
-            const BoundCastExpression &cast = lo_expr->Cast<BoundCastExpression>();
-            if (cast.try_cast || !cast.child || !lo_expr->return_type.IsIntegral() ||
-                !cast.child->return_type.IsIntegral()) {
-                return false;
-            }
-            lo_expr = cast.child.get();
+        idx_t widx = 0;
+        if (!ResolveWindowColThroughProjs(*bet.input, peeled_projs, win_node, widx) ||
+            widx != qualify_widx) {
+            return false;
         }
         int64_t lo_val = 0LL;
-        if (!lo_expr || !TryExtractConstInt64Win(*lo_expr, lo_val)) {
+        int64_t hi_val = 0LL;
+        if (!ExtractPeelableIntConstWin(*bet.lower, lo_val) ||
+            !ExtractPeelableIntConstWin(*bet.upper, hi_val)) {
             return false;
         }
-        return (bet.lower_inclusive && lo_val <= 1LL) || (!bet.lower_inclusive && lo_val <= 0LL);
+        const bool lo_ok =
+            (bet.lower_inclusive && lo_val <= 1LL) || (!bet.lower_inclusive && lo_val <= 0LL);
+        const bool hi_ok =
+            (bet.upper_inclusive && hi_val >= eff_hi) || (!bet.upper_inclusive && hi_val > eff_hi);
+        return lo_ok && hi_ok;
     }
     return false;
 }
 
 bool TryDetectVacuousQualifyTopK(const ExecNode &filter_node,
-                                 const ExecNode *peeled_proj, const ExecNode &win_node,
-                                 idx_t &widx_out, idx_t &fidx_out, TenzzaWindowFunc &func_out,
-                                 int64_t &k_out, bool &strict_lt_out) {
+                                 const std::vector<const ExecNode *> &peeled_projs,
+                                 const ExecNode &win_node, idx_t &widx_out, idx_t &fidx_out,
+                                 TenzzaWindowFunc &func_out, int64_t &k_out, bool &strict_lt_out) {
     for (size_t fi = 0u; fi < filter_node.expressions.size(); ++fi) {
-        if (!filter_node.expressions[fi] ||
-            filter_node.expressions[fi]->GetExpressionClass() !=
-                ExpressionClass::BOUND_COMPARISON) {
+        if (!filter_node.expressions[fi]) {
             continue;
         }
-        const BoundComparisonExpression &cmp =
-            filter_node.expressions[fi]->Cast<BoundComparisonExpression>();
-        if (!cmp.left || !cmp.right) {
-            continue;
-        }
-        const Expression *col_side = nullptr;
-        const Expression *const_side = nullptr;
-        ExpressionType norm_cmp = cmp.type;
-        if (cmp.left->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-            col_side = cmp.left.get();
-            const_side = cmp.right.get();
-        } else if (cmp.right->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-            col_side = cmp.right.get();
-            const_side = cmp.left.get();
-            if (norm_cmp == ExpressionType::COMPARE_GREATERTHANOREQUALTO) {
-                norm_cmp = ExpressionType::COMPARE_LESSTHANOREQUALTO;
-            } else if (norm_cmp == ExpressionType::COMPARE_GREATERTHAN) {
-                norm_cmp = ExpressionType::COMPARE_LESSTHAN;
-            } else if (norm_cmp != ExpressionType::COMPARE_EQUAL) {
+        std::vector<const Expression *> flat;
+        FlattenQualifyAndConjuncts(*filter_node.expressions[fi], flat);
+        for (size_t ci = 0u; ci < flat.size(); ++ci) {
+            if (!flat[ci] || flat[ci]->GetExpressionClass() != ExpressionClass::BOUND_COMPARISON) {
                 continue;
             }
-        } else {
-            continue;
-        }
-
-        if (norm_cmp != ExpressionType::COMPARE_LESSTHANOREQUALTO &&
-            norm_cmp != ExpressionType::COMPARE_LESSTHAN &&
-            norm_cmp != ExpressionType::COMPARE_EQUAL) {
-            continue;
-        }
-        const BoundColumnRefExpression &cr = col_side->Cast<BoundColumnRefExpression>();
-        idx_t widx = 0;
-        if (peeled_proj != nullptr) {
-            bool resolved = false;
-            for (size_t pi = 0u;
-                 pi < peeled_proj->output_bindings.size() && pi < peeled_proj->expressions.size();
-                 ++pi) {
-                if (peeled_proj->output_bindings[pi] == cr.binding && peeled_proj->expressions[pi] &&
-                    peeled_proj->expressions[pi]->GetExpressionClass() ==
-                        ExpressionClass::BOUND_COLUMN_REF) {
-                    const BoundColumnRefExpression &inner =
-                        peeled_proj->expressions[pi]->Cast<BoundColumnRefExpression>();
-                    if (inner.binding.table_index == win_node.window_index &&
-                        inner.binding.column_index < win_node.expressions.size()) {
-                        widx = inner.binding.column_index;
-                        resolved = true;
-                    }
-                    break;
+            const BoundComparisonExpression &cmp = flat[ci]->Cast<BoundComparisonExpression>();
+            if (!cmp.left || !cmp.right) {
+                continue;
+            }
+            const Expression *const_side = nullptr;
+            ExpressionType norm_cmp = cmp.type;
+            idx_t widx = 0;
+            if (ResolveWindowColThroughProjs(*cmp.left, peeled_projs, win_node, widx)) {
+                const_side = cmp.right.get();
+            } else if (ResolveWindowColThroughProjs(*cmp.right, peeled_projs, win_node, widx)) {
+                const_side = cmp.left.get();
+                if (norm_cmp == ExpressionType::COMPARE_GREATERTHANOREQUALTO) {
+                    norm_cmp = ExpressionType::COMPARE_LESSTHANOREQUALTO;
+                } else if (norm_cmp == ExpressionType::COMPARE_GREATERTHAN) {
+                    norm_cmp = ExpressionType::COMPARE_LESSTHAN;
+                } else if (norm_cmp != ExpressionType::COMPARE_EQUAL) {
+                    continue;
                 }
-            }
-            if (!resolved) continue;
-        } else {
-            if (cr.binding.table_index != win_node.window_index ||
-                cr.binding.column_index >= win_node.expressions.size()) {
+            } else {
                 continue;
             }
-            widx = cr.binding.column_index;
-        }
-        if (!win_node.expressions[widx] ||
-            win_node.expressions[widx]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
-            continue;
-        }
-        const BoundWindowExpression &wexpr =
-            win_node.expressions[widx]->Cast<BoundWindowExpression>();
-        TenzzaWindowFunc fk = TENZZA_WIN_ROW_NUMBER;
-        std::string fail_reason;
-        if (!TryMapWindowFunctionKind(wexpr, fk, fail_reason)) {
-            continue;
-        }
-        if (fk != TENZZA_WIN_ROW_NUMBER && fk != TENZZA_WIN_RANK && fk != TENZZA_WIN_DENSE_RANK) {
-            continue;
-        }
-        if (ClassifyWindowFrame(wexpr, fail_reason) == TENZZA_WIN_FRAME_UNSUPPORTED) {
-            continue;
-        }
-        int64_t kv = 0LL;
-        if (!TryExtractConstInt64Win(*const_side, kv)) {
-            continue;
-        }
-        if (kv <= 0LL || (norm_cmp == ExpressionType::COMPARE_LESSTHAN && kv <= 1LL)) {
-            widx_out = widx;
-            fidx_out = static_cast<idx_t>(fi);
-            func_out = fk;
-            k_out = kv;
-            strict_lt_out = (norm_cmp == ExpressionType::COMPARE_LESSTHAN);
-            return true;
+            if (norm_cmp != ExpressionType::COMPARE_LESSTHANOREQUALTO &&
+                norm_cmp != ExpressionType::COMPARE_LESSTHAN &&
+                norm_cmp != ExpressionType::COMPARE_EQUAL) {
+                continue;
+            }
+            if (!win_node.expressions[widx] ||
+                win_node.expressions[widx]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
+                continue;
+            }
+            const BoundWindowExpression &wexpr =
+                win_node.expressions[widx]->Cast<BoundWindowExpression>();
+            TenzzaWindowFunc fk = TENZZA_WIN_ROW_NUMBER;
+            std::string fail_reason;
+            if (!TryMapWindowFunctionKind(wexpr, fk, fail_reason)) {
+                continue;
+            }
+            if (fk != TENZZA_WIN_ROW_NUMBER && fk != TENZZA_WIN_RANK &&
+                fk != TENZZA_WIN_DENSE_RANK) {
+                continue;
+            }
+            if (ClassifyWindowFrame(wexpr, fail_reason) == TENZZA_WIN_FRAME_UNSUPPORTED) {
+                continue;
+            }
+            int64_t kv = 0LL;
+            if (!ExtractPeelableIntConstWin(*const_side, kv)) {
+                continue;
+            }
+            if (kv <= 0LL || (norm_cmp == ExpressionType::COMPARE_LESSTHAN && kv <= 1LL)) {
+                widx_out = widx;
+                fidx_out = static_cast<idx_t>(fi);
+                func_out = fk;
+                k_out = kv;
+                strict_lt_out = (norm_cmp == ExpressionType::COMPARE_LESSTHAN);
+                return true;
+            }
         }
     }
     return false;
+}
+
+void CollectWindowExprRefsWin(const BoundWindowExpression &wexpr,
+                              std::unordered_set<uint64_t> &binds_out,
+                              std::unordered_set<idx_t> &refs_out) {
+    for (size_t i = 0u; i < wexpr.children.size(); ++i) {
+        if (wexpr.children[i]) CollectExprBindingsWin(*wexpr.children[i], binds_out, refs_out);
+    }
+    for (size_t i = 0u; i < wexpr.partitions.size(); ++i) {
+        if (wexpr.partitions[i]) CollectExprBindingsWin(*wexpr.partitions[i], binds_out, refs_out);
+    }
+    for (size_t i = 0u; i < wexpr.orders.size(); ++i) {
+        if (wexpr.orders[i].expression) {
+            CollectExprBindingsWin(*wexpr.orders[i].expression, binds_out, refs_out);
+        }
+    }
+    for (size_t i = 0u; i < wexpr.arg_orders.size(); ++i) {
+        if (wexpr.arg_orders[i].expression) {
+            CollectExprBindingsWin(*wexpr.arg_orders[i].expression, binds_out, refs_out);
+        }
+    }
+    if (wexpr.filter_expr) CollectExprBindingsWin(*wexpr.filter_expr, binds_out, refs_out);
+    if (wexpr.start_expr) CollectExprBindingsWin(*wexpr.start_expr, binds_out, refs_out);
+    if (wexpr.end_expr) CollectExprBindingsWin(*wexpr.end_expr, binds_out, refs_out);
+    if (wexpr.offset_expr) CollectExprBindingsWin(*wexpr.offset_expr, binds_out, refs_out);
+    if (wexpr.default_expr) CollectExprBindingsWin(*wexpr.default_expr, binds_out, refs_out);
 }
 
 // Reuse is local to consecutive outputs over one already compacted child.
@@ -603,18 +745,23 @@ struct WindowBatch {
 
 } // namespace
 
-DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node) {
-    DeviceTable input = ExecuteExecNode(state, *node.children[0]);
-    EnsureHostTableUploadedToGpu(state, input);
-    EnsureCompactedOnGpu(input, state.device_id);
+namespace {
 
+DeviceTable ExecuteWindowExtOnPreparedInput(ExecRuntimeState &state, const ExecNode &node,
+                                            DeviceTable &input,
+                                            const std::vector<uint8_t> *win_needed_or_null,
+                                            bool share_input_cols) {
     DeviceTable out;
     out.row_count = input.row_count;
     out.device_id = state.device_id;
-    out.bindings = node.output_bindings;
-    out.columns.reserve(input.columns.size() + node.expressions.size());
-    for (size_t c = 0u; c < input.columns.size(); ++c) {
-        out.columns.push_back(ShareColumn(input.columns[c]));
+    if (share_input_cols) {
+        out.bindings = node.output_bindings;
+        out.columns.reserve(input.columns.size() + node.expressions.size());
+        for (size_t c = 0u; c < input.columns.size(); ++c) {
+            out.columns.push_back(ShareColumn(input.columns[c]));
+        }
+    } else {
+        out.columns.reserve(node.expressions.size());
     }
 
     const bool has_prelowered =
@@ -629,6 +776,12 @@ DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node) 
 
     WindowBatch batch;
     for (size_t w = 0u; w < node.expressions.size(); ++w) {
+        if (win_needed_or_null != nullptr && w < win_needed_or_null->size() &&
+            (*win_needed_or_null)[w] == 0u) {
+            batch.Flush(state, out);
+            out.columns.push_back(DeviceColumn());
+            continue;
+        }
         if (!node.expressions[w] ||
             node.expressions[w]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
             throw InternalException("Non-window expression inside WINDOW node");
@@ -1048,52 +1201,525 @@ DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node) 
     return out;
 }
 
+// General non-rank QUALIFY lazy-payload filter: executes window functions over ONLY
+// partition/order/window-input columns (deferring wide untouched payload columns & avoiding
+// eager full-table compaction on lazy bitmasks!), evaluates QUALIFY predicates into a compact
+// surviving `row_ids` vector, and late-gathers wide payload columns ONLY for surviving rows!
+bool TryExecuteQualifyLazyPayloadFilter(ExecRuntimeState &state, const ExecNode &filter_node,
+                                        const std::vector<const ExecNode *> &peeled_projs,
+                                        const ExecNode &win_node, DeviceTable &out_table) {
+    if (filter_node.expressions.empty()) {
+        return false;
+    }
+    const size_t n_win_exprs = win_node.expressions.size();
+    if (win_node.output_bindings.size() < n_win_exprs) {
+        return false;
+    }
+    const size_t base_col_count = win_node.output_bindings.size() - n_win_exprs;
+
+    std::unordered_set<uint64_t> filter_binds;
+    std::unordered_set<idx_t> filter_refs;
+    for (size_t fi = 0u; fi < filter_node.expressions.size(); ++fi) {
+        if (!filter_node.expressions[fi]) {
+            continue;
+        }
+        if (ExprContainsErrorFunction(*filter_node.expressions[fi])) {
+            return false;
+        }
+        CheckNonBinaryCollationOrThrow(*filter_node.expressions[fi]);
+        CollectExprBindingsWin(*filter_node.expressions[fi], filter_binds, filter_refs);
+    }
+
+    // Track per-layer needed slots separately for:
+    //   (a) filter evaluation (must be evaluated BEFORE QUALIFY row pruning), and
+    //   (b) final output (evaluated AFTER QUALIFY row pruning on surviving rows only).
+    const size_t n_projs = peeled_projs.size();
+    std::vector<std::vector<uint8_t>> proj_need_flt(n_projs);
+    std::vector<std::vector<uint8_t>> proj_need_out(n_projs);
+    std::vector<uint8_t> base_need_flt(base_col_count, 0u);
+    std::vector<uint8_t> base_need_out(base_col_count, 0u);
+    std::vector<uint8_t> win_need_flt(n_win_exprs, 0u);
+    std::vector<uint8_t> win_need_out(n_win_exprs, 0u);
+
+    auto propagate_needs = [&](const std::unordered_set<uint64_t> &top_binds,
+                               const std::unordered_set<idx_t> &top_refs, bool use_proj_map,
+                               std::vector<std::vector<uint8_t>> &p_need,
+                               std::vector<uint8_t> &b_need, std::vector<uint8_t> &w_need) -> bool {
+        if (n_projs > 0u) {
+            for (size_t p = 0u; p < n_projs; ++p) {
+                p_need[p].assign(peeled_projs[p]->expressions.size(), 0u);
+            }
+            const size_t n0 = peeled_projs[0]->expressions.size();
+            if (use_proj_map) {
+                if (filter_node.projection_map.empty()) {
+                    for (size_t i = 0u; i < n0; ++i) p_need[0][i] = 1u;
+                } else {
+                    for (size_t i = 0u; i < filter_node.projection_map.size(); ++i) {
+                        if (filter_node.projection_map[i] >= n0) return false;
+                        p_need[0][filter_node.projection_map[i]] = 1u;
+                    }
+                }
+            }
+            for (size_t i = 0u; i < n0; ++i) {
+                if (top_refs.find(static_cast<idx_t>(i)) != top_refs.end() ||
+                    top_binds.find(PackWindowBindingKey(peeled_projs[0]->output_bindings[i])) !=
+                        top_binds.end()) {
+                    p_need[0][i] = 1u;
+                }
+            }
+            for (size_t p = 0u; p < n_projs; ++p) {
+                std::unordered_set<uint64_t> lb;
+                std::unordered_set<idx_t> lr;
+                for (size_t i = 0u; i < peeled_projs[p]->expressions.size(); ++i) {
+                    if (p_need[p][i] != 0u) {
+                        CollectExprBindingsWin(*peeled_projs[p]->expressions[i], lb, lr);
+                    }
+                }
+                if (p + 1u < n_projs) {
+                    const ExecNode *next_p = peeled_projs[p + 1u];
+                    for (size_t i = 0u; i < next_p->expressions.size(); ++i) {
+                        if (lr.find(static_cast<idx_t>(i)) != lr.end() ||
+                            lb.find(PackWindowBindingKey(next_p->output_bindings[i])) != lb.end()) {
+                            p_need[p + 1u][i] = 1u;
+                        }
+                    }
+                } else {
+                    for (size_t c = 0u; c < base_col_count; ++c) {
+                        if (lr.find(static_cast<idx_t>(c)) != lr.end() ||
+                            lb.find(PackWindowBindingKey(win_node.output_bindings[c])) !=
+                                lb.end()) {
+                            b_need[c] = 1u;
+                        }
+                    }
+                    for (size_t w = 0u; w < n_win_exprs; ++w) {
+                        const size_t slot = base_col_count + w;
+                        if (lr.find(static_cast<idx_t>(slot)) != lr.end() ||
+                            lb.find(PackWindowBindingKey(win_node.output_bindings[slot])) !=
+                                lb.end()) {
+                            w_need[w] = 1u;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        if (use_proj_map) {
+            if (filter_node.projection_map.empty()) {
+                for (size_t c = 0u; c < base_col_count; ++c) b_need[c] = 1u;
+                for (size_t w = 0u; w < n_win_exprs; ++w) w_need[w] = 1u;
+            } else {
+                for (size_t i = 0u; i < filter_node.projection_map.size(); ++i) {
+                    const idx_t slot = filter_node.projection_map[i];
+                    if (slot < base_col_count) {
+                        b_need[slot] = 1u;
+                    } else if ((slot - base_col_count) < n_win_exprs) {
+                        w_need[slot - base_col_count] = 1u;
+                    } else {
+                        return false;
+                    }
+                }
+            }
+        }
+        for (size_t c = 0u; c < base_col_count; ++c) {
+            if (top_refs.find(static_cast<idx_t>(c)) != top_refs.end() ||
+                top_binds.find(PackWindowBindingKey(win_node.output_bindings[c])) !=
+                    top_binds.end()) {
+                b_need[c] = 1u;
+            }
+        }
+        for (size_t w = 0u; w < n_win_exprs; ++w) {
+            const size_t slot = base_col_count + w;
+            if (top_refs.find(static_cast<idx_t>(slot)) != top_refs.end() ||
+                top_binds.find(PackWindowBindingKey(win_node.output_bindings[slot])) !=
+                    top_binds.end()) {
+                w_need[w] = 1u;
+            }
+        }
+        return true;
+    };
+
+    std::unordered_set<uint64_t> empty_binds;
+    std::unordered_set<idx_t> empty_refs;
+    if (!propagate_needs(filter_binds, filter_refs, false, proj_need_flt, base_need_flt,
+                         win_need_flt) ||
+        !propagate_needs(empty_binds, empty_refs, true, proj_need_out, base_need_out,
+                         win_need_out)) {
+        return false;
+    }
+
+    // Preserve exact SQL exception semantics: any deferred output-only `peeled_projs` expression
+    // not evaluated before QUALIFY must be non-throwing.
+    for (size_t p = 0u; p < n_projs; ++p) {
+        for (size_t i = 0u; i < peeled_projs[p]->expressions.size(); ++i) {
+            if (proj_need_out[p][i] != 0u && proj_need_flt[p][i] == 0u &&
+                !pruner_helpers::IsNonThrowingPayloadExpr(*peeled_projs[p]->expressions[i])) {
+                return false;
+            }
+        }
+    }
+
+    // Every window expression needed by QUALIFY OR output must run on the full pre-QUALIFY
+    // partitions so sibling partition aggregates remain 100% exact.
+    std::vector<uint8_t> win_needed(n_win_exprs, 0u);
+    std::unordered_set<uint64_t> win_in_binds;
+    std::unordered_set<idx_t> win_in_refs;
+    for (size_t w = 0u; w < n_win_exprs; ++w) {
+        if (win_need_flt[w] != 0u || win_need_out[w] != 0u) {
+            win_needed[w] = 1u;
+            if (!win_node.expressions[w] ||
+                win_node.expressions[w]->GetExpressionClass() != ExpressionClass::BOUND_WINDOW) {
+                return false;
+            }
+            CollectWindowExprRefsWin(win_node.expressions[w]->Cast<BoundWindowExpression>(),
+                                     win_in_binds, win_in_refs);
+        }
+    }
+
+    // Early base columns = ONLY columns needed by active window expressions OR QUALIFY predicates.
+    // All remaining untouched payload columns are deferred until AFTER QUALIFY row pruning!
+    std::vector<uint8_t> early_base_col(base_col_count, 0u);
+    for (size_t c = 0u; c < base_col_count; ++c) {
+        if (base_need_flt[c] != 0u ||
+            win_in_refs.find(static_cast<idx_t>(c)) != win_in_refs.end() ||
+            win_in_binds.find(PackWindowBindingKey(win_node.output_bindings[c])) !=
+                win_in_binds.end()) {
+            early_base_col[c] = 1u;
+        }
+    }
+
+    DeviceTable base_in = ExecuteExecNode(state, *win_node.children[0]);
+    EnsureHostTableUploadedToGpu(state, base_in);
+    if (base_in.columns.size() != base_col_count) {
+        return false;
+    }
+    if (base_in.row_count == 0ULL) {
+        out_table = MakeEmptyWindowSchemaTable(filter_node.output_types,
+                                               filter_node.output_bindings, state.device_id);
+        return true;
+    }
+
+    // Build `slim_in` with ONLY `early_base_col` populated (zero compaction/decode of deferred
+    // wide payload columns when `base_in` carries a lazy filter bitmask or store-refs!).
+    DeviceBuffer d_active_ids_owned;
+    const uint32_t *d_active_ids_ptr = nullptr;
+    uint64_t active_rows = base_in.row_count;
+    bool used_lazy_mask = false;
+    DeviceTable slim_in;
+    slim_in.device_id = state.device_id;
+    slim_in.bindings = base_in.bindings;
+    slim_in.columns.resize(base_col_count);
+
+    if (base_in.has_filter_bitmask) {
+        if (base_in.has_filter_surviving_count && base_in.filter_surviving_count == 0ULL) {
+            out_table = MakeEmptyWindowSchemaTable(filter_node.output_types,
+                                                   filter_node.output_bindings, state.device_id);
+            return true;
+        }
+        const bool reuse_cached_ids =
+            base_in.device_id == state.device_id && base_in.has_filter_surviving_count &&
+            !base_in.filter_surviving_row_ids.Empty() &&
+            base_in.filter_surviving_count <= base_in.row_count &&
+            base_in.filter_surviving_count * sizeof(uint32_t) <=
+                base_in.filter_surviving_row_ids.SizeBytes();
+        if (reuse_cached_ids) {
+            d_active_ids_ptr = base_in.filter_surviving_row_ids.As<uint32_t>();
+            active_rows = base_in.filter_surviving_count;
+        } else {
+            const uint64_t cap =
+                (base_in.has_filter_surviving_count &&
+                 base_in.filter_surviving_count <= base_in.row_count)
+                    ? base_in.filter_surviving_count
+                    : base_in.row_count;
+            d_active_ids_owned.Allocate(std::max<uint64_t>(1ULL, cap) * sizeof(uint32_t),
+                                        state.device_id);
+            const PrimitivesApiTable &papi = GetPrimitivesApi();
+            CheckPrimStatus(
+                papi.select_nonzero(nullptr, base_in.filter_bitmask.As<uint64_t>(),
+                                    base_in.row_count, d_active_ids_owned.As<uint32_t>(),
+                                    &active_rows, state.device_id),
+                "TryExecuteQualifyLazyPayloadFilter:lazy_mask_select_nonzero");
+            state.RecordKernelLaunch(1ULL);
+            d_active_ids_ptr = d_active_ids_owned.As<uint32_t>();
+        }
+        if (active_rows == 0ULL) {
+            out_table = MakeEmptyWindowSchemaTable(filter_node.output_types,
+                                                   filter_node.output_bindings, state.device_id);
+            return true;
+        }
+        slim_in.row_count = active_rows;
+        if (active_rows < base_in.row_count) {
+            used_lazy_mask = true;
+            for (size_t c = 0u; c < base_col_count; ++c) {
+                if (early_base_col[c] != 0u) {
+                    slim_in.columns[c] = GatherColumn(
+                        base_in.columns[c], reinterpret_cast<const int32_t *>(d_active_ids_ptr),
+                        active_rows, false, state.device_id);
+                }
+            }
+        } else {
+            base_in.has_filter_bitmask = false;
+            base_in.filter_bitmask.Reset();
+            for (size_t c = 0u; c < base_col_count; ++c) {
+                if (early_base_col[c] != 0u) {
+                    slim_in.columns[c] = ShareColumn(base_in.columns[c]);
+                }
+            }
+        }
+    } else {
+        slim_in.row_count = active_rows;
+        for (size_t c = 0u; c < base_col_count; ++c) {
+            if (early_base_col[c] != 0u) {
+                slim_in.columns[c] = ShareColumn(base_in.columns[c]);
+            }
+        }
+    }
+
+    // Execute ONLY needed window expressions over `slim_in` (zero wide payload touch!).
+    DeviceTable win_only =
+        ExecuteWindowExtOnPreparedInput(state, win_node, slim_in, &win_needed, false);
+
+    // Build slim QUALIFY evaluation table (only early base cols + needed window outputs).
+    DeviceTable eval_stage;
+    eval_stage.row_count = active_rows;
+    eval_stage.device_id = state.device_id;
+    eval_stage.bindings = win_node.output_bindings;
+    eval_stage.columns.resize(base_col_count + n_win_exprs);
+    for (size_t c = 0u; c < base_col_count; ++c) {
+        if (early_base_col[c] != 0u) {
+            eval_stage.columns[c] = ShareColumn(slim_in.columns[c]);
+        }
+    }
+    for (size_t w = 0u; w < n_win_exprs; ++w) {
+        if (win_needed[w] != 0u) {
+            eval_stage.columns[base_col_count + w] = ShareColumn(win_only.columns[w]);
+        }
+    }
+
+    // Evaluate ONLY the `peeled_projs` slots referenced by `filter_node.expressions`.
+    for (size_t p = n_projs; p > 0u; --p) {
+        const size_t pidx = p - 1u;
+        const ExecNode *proj = peeled_projs[pidx];
+        DeviceTable next_stage;
+        next_stage.row_count = active_rows;
+        next_stage.device_id = state.device_id;
+        next_stage.bindings = proj->output_bindings;
+        next_stage.columns.resize(proj->expressions.size());
+        for (size_t i = 0u; i < proj->expressions.size(); ++i) {
+            if (proj_need_flt[pidx][i] == 0u) {
+                continue;
+            }
+            CheckNonBinaryCollationOrThrow(*proj->expressions[i]);
+            DeviceColumn ec = EvaluateExprOnGpu(state, eval_stage, *proj->expressions[i],
+                                                ExprLoweringSite::PROJECTION);
+            if (i < proj->output_types.size() && ec.logical_type != proj->output_types[i]) {
+                ec = CastColumnOnGpu(state, ec, proj->output_types[i]);
+            }
+            next_stage.columns[i] = std::move(ec);
+        }
+        eval_stage = std::move(next_stage);
+    }
+
+    DeviceColumn pred = EvaluateConjunctionOnGpu(state, eval_stage, filter_node.expressions,
+                                                 ExprLoweringSite::WHERE_FILTER);
+    if (pred.IsStoreRef()) {
+        EnsureFlatOnGpu(pred, state.device_id);
+    }
+    if (pred.dtype != TENZZA_DTYPE_BOOL) {
+        pred = CastColumnOnGpu(state, pred, LogicalType::BOOLEAN);
+    }
+
+    DeviceBuffer d_qualify_ids(active_rows * sizeof(uint32_t), state.device_id);
+    uint64_t final_n = 0ULL;
+    const PrimitivesApiTable &papi = GetPrimitivesApi();
+    CheckPrimStatus(
+        papi.select_nonzero(pred.data.As<uint8_t>(),
+                            pred.has_nulls ? pred.valid_bits.As<uint64_t>() : nullptr, active_rows,
+                            d_qualify_ids.As<uint32_t>(), &final_n, state.device_id),
+        "TryExecuteQualifyLazyPayloadFilter:qualify_select_nonzero");
+    state.RecordKernelLaunch(1ULL);
+
+    if (final_n == 0ULL) {
+        out_table = MakeEmptyWindowSchemaTable(filter_node.output_types,
+                                               filter_node.output_bindings, state.device_id);
+        return true;
+    }
+
+    // Map `d_qualify_ids` back to `base_in` row IDs when `base_in` had a lazy filter bitmask.
+    DeviceBuffer d_base_surv_ids;
+    const int32_t *base_surv_ptr = d_qualify_ids.As<int32_t>();
+    if (used_lazy_mask) {
+        DeviceColumn active_col;
+        active_col.logical_type = LogicalType::UINTEGER;
+        active_col.dtype = TENZZA_DTYPE_U32;
+        active_col.row_count = active_rows;
+        active_col.has_nulls = false;
+        active_col.device_id = state.device_id;
+        active_col.data = !d_active_ids_owned.Empty() ? d_active_ids_owned.Share()
+                                                      : base_in.filter_surviving_row_ids.Share();
+        DeviceColumn mapped = GatherColumn(active_col, d_qualify_ids.As<int32_t>(), final_n, false,
+                                           state.device_id);
+        state.RecordKernelLaunch(1ULL);
+        d_base_surv_ids = std::move(mapped.data);
+        base_surv_ptr = d_base_surv_ids.As<int32_t>();
+    }
+
+    // Late-gather wide payload columns & output columns ONLY for the `final_n` surviving rows!
+    if (n_projs == 0u) {
+        DeviceTable res;
+        res.row_count = final_n;
+        res.device_id = state.device_id;
+        res.bindings = filter_node.output_bindings;
+        auto gather_win_slot = [&](idx_t slot) -> DeviceColumn {
+            if (slot < base_col_count) {
+                if (early_base_col[slot] != 0u) {
+                    return GatherColumn(slim_in.columns[slot], d_qualify_ids.As<int32_t>(), final_n,
+                                        false, state.device_id);
+                }
+                return GatherColumn(base_in.columns[slot], base_surv_ptr, final_n, false,
+                                    state.device_id);
+            }
+            return GatherColumn(win_only.columns[slot - base_col_count],
+                                d_qualify_ids.As<int32_t>(), final_n, false, state.device_id);
+        };
+        if (filter_node.projection_map.empty()) {
+            res.columns.reserve(base_col_count + n_win_exprs);
+            for (idx_t s = 0; s < base_col_count + n_win_exprs; ++s) {
+                res.columns.push_back(gather_win_slot(s));
+            }
+        } else {
+            res.columns.reserve(filter_node.projection_map.size());
+            for (size_t i = 0u; i < filter_node.projection_map.size(); ++i) {
+                res.columns.push_back(gather_win_slot(filter_node.projection_map[i]));
+            }
+        }
+        out_table = std::move(res);
+        return true;
+    }
+
+    DeviceTable surv_stage;
+    surv_stage.row_count = final_n;
+    surv_stage.device_id = state.device_id;
+    surv_stage.bindings = win_node.output_bindings;
+    surv_stage.columns.resize(base_col_count + n_win_exprs);
+    for (size_t c = 0u; c < base_col_count; ++c) {
+        if (base_need_out[c] == 0u) continue;
+        if (early_base_col[c] != 0u) {
+            surv_stage.columns[c] = GatherColumn(slim_in.columns[c], d_qualify_ids.As<int32_t>(),
+                                                 final_n, false, state.device_id);
+        } else {
+            surv_stage.columns[c] =
+                GatherColumn(base_in.columns[c], base_surv_ptr, final_n, false, state.device_id);
+        }
+    }
+    for (size_t w = 0u; w < n_win_exprs; ++w) {
+        if (win_need_out[w] == 0u) continue;
+        surv_stage.columns[base_col_count + w] = GatherColumn(
+            win_only.columns[w], d_qualify_ids.As<int32_t>(), final_n, false, state.device_id);
+    }
+
+    for (size_t p = n_projs; p > 0u; --p) {
+        const size_t pidx = p - 1u;
+        const ExecNode *proj = peeled_projs[pidx];
+        DeviceTable next_stage;
+        next_stage.row_count = final_n;
+        next_stage.device_id = state.device_id;
+        next_stage.bindings = proj->output_bindings;
+        next_stage.columns.resize(proj->expressions.size());
+        for (size_t i = 0u; i < proj->expressions.size(); ++i) {
+            if (proj_need_out[pidx][i] == 0u) continue;
+            CheckNonBinaryCollationOrThrow(*proj->expressions[i]);
+            DeviceColumn ec = EvaluateExprOnGpu(state, surv_stage, *proj->expressions[i],
+                                                ExprLoweringSite::PROJECTION);
+            if (i < proj->output_types.size() && ec.logical_type != proj->output_types[i]) {
+                ec = CastColumnOnGpu(state, ec, proj->output_types[i]);
+            }
+            next_stage.columns[i] = std::move(ec);
+        }
+        surv_stage = std::move(next_stage);
+    }
+
+    if (filter_node.projection_map.empty()) {
+        surv_stage.bindings = filter_node.output_bindings;
+        out_table = std::move(surv_stage);
+    } else {
+        DeviceTable res;
+        res.row_count = final_n;
+        res.device_id = state.device_id;
+        res.bindings = filter_node.output_bindings;
+        res.columns.reserve(filter_node.projection_map.size());
+        for (size_t i = 0u; i < filter_node.projection_map.size(); ++i) {
+            res.columns.push_back(ShareColumn(surv_stage.columns[filter_node.projection_map[i]]));
+        }
+        out_table = std::move(res);
+    }
+    return true;
+}
+
+} // namespace
+
+DeviceTable ExecuteWindowExtNode(ExecRuntimeState &state, const ExecNode &node) {
+    DeviceTable input = ExecuteExecNode(state, *node.children[0]);
+    EnsureHostTableUploadedToGpu(state, input);
+    EnsureCompactedOnGpu(input, state.device_id);
+    return ExecuteWindowExtOnPreparedInput(state, node, input, nullptr, true);
+}
+
 bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter_node,
                                  DeviceTable &out_table) {
     if (filter_node.kind != ExecNodeKind::FILTER || filter_node.children.size() != 1u ||
         !filter_node.children[0]) {
         return false;
     }
-    const ExecNode *peeled_proj = nullptr;
-    const ExecNode *win_ptr = nullptr;
-    if (filter_node.children[0]->kind == ExecNodeKind::WINDOW) {
-        win_ptr = filter_node.children[0].get();
-    } else if (filter_node.children[0]->kind == ExecNodeKind::PROJECTION) {
-        const ExecNode &proj = *filter_node.children[0];
-        if (proj.children.size() == 1u && proj.children[0] &&
-            proj.children[0]->kind == ExecNodeKind::WINDOW &&
-            proj.expressions.size() == proj.output_bindings.size()) {
-            bool proj_safe = true;
-            for (size_t pi = 0u; pi < proj.expressions.size(); ++pi) {
-                if (!proj.expressions[pi] || proj.expressions[pi]->IsVolatile() ||
-                    proj.expressions[pi]->HasSubquery() ||
-                    ExprContainsErrorFunction(*proj.expressions[pi])) {
-                    proj_safe = false;
-                    break;
-                }
-            }
-            if (proj_safe) {
-                peeled_proj = &proj;
-                win_ptr = proj.children[0].get();
+    // Peel 0..4 PROJECTION layers between QUALIFY FILTER and WINDOW, checking CTE cache safety.
+    std::vector<const ExecNode *> peeled_projs;
+    const ExecNode *cur_child = filter_node.children[0].get();
+    while (cur_child != nullptr && cur_child->kind == ExecNodeKind::PROJECTION &&
+           peeled_projs.size() < 4u) {
+        if (state.dag_cte_cache != nullptr && state.dag_cte_cache->FindBinding(*cur_child) != nullptr) {
+            return false;
+        }
+        if (cur_child->children.size() != 1u || !cur_child->children[0] ||
+            cur_child->expressions.size() != cur_child->output_bindings.size()) {
+            return false;
+        }
+        for (size_t pi = 0u; pi < cur_child->expressions.size(); ++pi) {
+            if (!cur_child->expressions[pi] || cur_child->expressions[pi]->IsVolatile() ||
+                cur_child->expressions[pi]->HasSubquery() ||
+                ExprContainsErrorFunction(*cur_child->expressions[pi])) {
+                return false;
             }
         }
+        peeled_projs.push_back(cur_child);
+        cur_child = cur_child->children[0].get();
     }
-    if (!win_ptr) {
+    if (!cur_child || cur_child->kind != ExecNodeKind::WINDOW) {
         return false;
     }
-    if (!GetNativeAnalyticalApi().HasWindowQualifyTopK()) {
-        return false;
-    }
-    // Honor unrelated forced variants honestly by letting standard execution handle them if
-    // a specific non-window variant (e.g. expression VM) is forced on the filter itself.
-    if (state.disable_specializations ||
-        (!state.forced_variant.empty() && state.forced_variant != "window.native_gpu")) {
+    if (state.dag_cte_cache != nullptr && state.dag_cte_cache->FindBinding(*cur_child) != nullptr) {
         return false;
     }
 
-    const ExecNode &win_node = *win_ptr;
+    // Honor unrelated forced variants honestly by letting standard execution handle them if
+    // a specific non-window variant (e.g. expression VM) is forced on the filter itself.
+    if (state.disable_specializations ||
+        (!state.forced_variant.empty() && state.forced_variant != "window.native_gpu" &&
+         state.forced_variant != "window.general_t1")) {
+        return false;
+    }
+
+    const ExecNode &win_node = *cur_child;
     if (win_node.children.size() != 1u || !win_node.children[0] || win_node.expressions.empty()) {
         return false;
+    }
+
+    auto try_lazy_qualify_fallback = [&]() -> bool {
+        return TryExecuteQualifyLazyPayloadFilter(state, filter_node, peeled_projs, win_node,
+                                                  out_table);
+    };
+
+    if (!GetNativeAnalyticalApi().HasWindowQualifyTopK() ||
+        state.forced_variant == "window.general_t1") {
+        return try_lazy_qualify_fallback();
     }
 
     idx_t qualify_widx = filter_node.qualify_window_expr_idx;
@@ -1103,9 +1729,9 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter
     bool qualify_strict_lt = filter_node.qualify_strict_lt;
 
     if (!filter_node.has_qualify_topk) {
-        if (!TryDetectVacuousQualifyTopK(filter_node, peeled_proj, win_node, qualify_widx,
+        if (!TryDetectVacuousQualifyTopK(filter_node, peeled_projs, win_node, qualify_widx,
                                          qualify_fidx, qualify_fn, qualify_k, qualify_strict_lt)) {
-            return false;
+            return try_lazy_qualify_fallback();
         }
     }
 
@@ -1113,17 +1739,17 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter
         qualify_fidx >= filter_node.expressions.size() || !win_node.expressions[qualify_widx] ||
         win_node.expressions[qualify_widx]->GetExpressionClass() !=
             ExpressionClass::BOUND_WINDOW) {
-        return false;
+        return try_lazy_qualify_fallback();
     }
 
     const BoundWindowExpression &wexpr =
         win_node.expressions[qualify_widx]->Cast<BoundWindowExpression>();
     if (NeedsM4GeneralWindow(wexpr)) {
-        return false;
+        return try_lazy_qualify_fallback();
     }
     if (qualify_fn != TENZZA_WIN_ROW_NUMBER && qualify_fn != TENZZA_WIN_RANK &&
         qualify_fn != TENZZA_WIN_DENSE_RANK) {
-        return false;
+        return try_lazy_qualify_fallback();
     }
     CheckNonBinaryCollationOrThrow(wexpr);
     std::string fail_reason;
@@ -1140,79 +1766,97 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter
     const size_t base_col_count = win_node.output_bindings.size() - n_win_exprs;
     const ColumnBinding expected_rank_bind(win_node.window_index, qualify_widx);
     if (win_node.output_bindings[base_col_count + qualify_widx] != expected_rank_bind) {
-        return false;
+        return try_lazy_qualify_fallback();
     }
 
-    const bool pred_fully_satisfied =
-        filter_node.expressions[qualify_fidx] &&
-        QualifyPredicateFullySatisfiedByTopK(*filter_node.expressions[qualify_fidx], qualify_k,
-                                             qualify_strict_lt);
-
+    // Flatten BOUND_CONJUNCTION_AND across all filter expressions, stripping only conjuncts
+    // strictly satisfied by Top-K (`[1, eff_hi]`) and preserving every residual conjunct!
+    vector<unique_ptr<Expression>> residual_conjuncts;
     std::unordered_set<uint64_t> residual_binds;
     std::unordered_set<idx_t> residual_refs;
-    bool has_residual_preds = false;
     for (size_t fi = 0u; fi < filter_node.expressions.size(); ++fi) {
-        if (pred_fully_satisfied && fi == static_cast<size_t>(qualify_fidx)) {
+        if (!filter_node.expressions[fi]) {
             continue;
         }
-        if (filter_node.expressions[fi]) {
-            has_residual_preds = true;
-            if (ExprContainsErrorFunction(*filter_node.expressions[fi])) {
+        std::vector<const Expression *> flat;
+        FlattenQualifyAndConjuncts(*filter_node.expressions[fi], flat);
+        for (size_t ci = 0u; ci < flat.size(); ++ci) {
+            if (!flat[ci]) {
+                continue;
+            }
+            if (ExprContainsErrorFunction(*flat[ci])) {
                 return false;
             }
-            CollectExprBindingsWin(*filter_node.expressions[fi], residual_binds, residual_refs);
+            if (QualifyConjunctSatisfiedByTopK(*flat[ci], peeled_projs, win_node, qualify_widx,
+                                               qualify_k, qualify_strict_lt)) {
+                continue;
+            }
+            CollectExprBindingsWin(*flat[ci], residual_binds, residual_refs);
+            residual_conjuncts.push_back(flat[ci]->Copy());
         }
     }
+    const bool has_residual_preds = !residual_conjuncts.empty();
 
-    // Some binders materialize a projected rank and a second copy referenced only
-    // by QUALIFY. Only exact, deterministic copies may share the compacted rank.
-    std::vector<uint8_t> proj_col_needed;
+    // Propagate column demand backwards through 0..4 `peeled_projs` to `win_node`.
+    std::vector<std::vector<uint8_t>> proj_col_needed(peeled_projs.size());
     std::vector<uint8_t> base_col_needed(base_col_count, 1u);
     std::vector<uint8_t> win_col_needed(n_win_exprs, 0u);
-    if (peeled_proj != nullptr) {
-        const size_t n_proj = peeled_proj->expressions.size();
-        proj_col_needed.assign(n_proj, 0u);
+    if (!peeled_projs.empty()) {
+        for (size_t p = 0u; p < peeled_projs.size(); ++p) {
+            proj_col_needed[p].assign(peeled_projs[p]->expressions.size(), 0u);
+        }
+        const size_t n0 = peeled_projs[0]->expressions.size();
         if (filter_node.projection_map.empty()) {
-            for (size_t pi = 0u; pi < n_proj; ++pi) {
-                proj_col_needed[pi] = 1u;
+            for (size_t pi = 0u; pi < n0; ++pi) {
+                proj_col_needed[0][pi] = 1u;
             }
         } else {
             for (size_t i = 0u; i < filter_node.projection_map.size(); ++i) {
                 const idx_t slot = filter_node.projection_map[i];
-                if (slot >= n_proj) {
+                if (slot >= n0) {
                     return false;
                 }
-                proj_col_needed[slot] = 1u;
+                proj_col_needed[0][slot] = 1u;
             }
         }
-        for (size_t pi = 0u; pi < n_proj; ++pi) {
+        for (size_t pi = 0u; pi < n0; ++pi) {
             if (residual_refs.find(static_cast<idx_t>(pi)) != residual_refs.end() ||
-                residual_binds.find(PackWindowBindingKey(peeled_proj->output_bindings[pi])) !=
+                residual_binds.find(PackWindowBindingKey(peeled_projs[0]->output_bindings[pi])) !=
                     residual_binds.end()) {
-                proj_col_needed[pi] = 1u;
+                proj_col_needed[0][pi] = 1u;
             }
         }
-        std::unordered_set<uint64_t> win_ref_binds;
-        std::unordered_set<idx_t> win_ref_idxs;
-        for (size_t pi = 0u; pi < n_proj; ++pi) {
-            if (proj_col_needed[pi] != 0u) {
-                CollectExprBindingsWin(*peeled_proj->expressions[pi], win_ref_binds, win_ref_idxs);
+        for (size_t p = 0u; p < peeled_projs.size(); ++p) {
+            std::unordered_set<uint64_t> lb;
+            std::unordered_set<idx_t> lr;
+            for (size_t pi = 0u; pi < peeled_projs[p]->expressions.size(); ++pi) {
+                if (proj_col_needed[p][pi] != 0u) {
+                    CollectExprBindingsWin(*peeled_projs[p]->expressions[pi], lb, lr);
+                }
             }
-        }
-        base_col_needed.assign(base_col_count, 0u);
-        for (size_t c = 0u; c < base_col_count; ++c) {
-            if (win_ref_idxs.find(static_cast<idx_t>(c)) != win_ref_idxs.end() ||
-                win_ref_binds.find(PackWindowBindingKey(win_node.output_bindings[c])) !=
-                    win_ref_binds.end()) {
-                base_col_needed[c] = 1u;
-            }
-        }
-        for (size_t w = 0u; w < n_win_exprs; ++w) {
-            const size_t slot = base_col_count + w;
-            if (win_ref_idxs.find(static_cast<idx_t>(slot)) != win_ref_idxs.end() ||
-                win_ref_binds.find(PackWindowBindingKey(win_node.output_bindings[slot])) !=
-                    win_ref_binds.end()) {
-                win_col_needed[w] = 1u;
+            if (p + 1u < peeled_projs.size()) {
+                const ExecNode *next_p = peeled_projs[p + 1u];
+                for (size_t pi = 0u; pi < next_p->expressions.size(); ++pi) {
+                    if (lr.find(static_cast<idx_t>(pi)) != lr.end() ||
+                        lb.find(PackWindowBindingKey(next_p->output_bindings[pi])) != lb.end()) {
+                        proj_col_needed[p + 1u][pi] = 1u;
+                    }
+                }
+            } else {
+                base_col_needed.assign(base_col_count, 0u);
+                for (size_t c = 0u; c < base_col_count; ++c) {
+                    if (lr.find(static_cast<idx_t>(c)) != lr.end() ||
+                        lb.find(PackWindowBindingKey(win_node.output_bindings[c])) != lb.end()) {
+                        base_col_needed[c] = 1u;
+                    }
+                }
+                for (size_t w = 0u; w < n_win_exprs; ++w) {
+                    const size_t slot = base_col_count + w;
+                    if (lr.find(static_cast<idx_t>(slot)) != lr.end() ||
+                        lb.find(PackWindowBindingKey(win_node.output_bindings[slot])) != lb.end()) {
+                        win_col_needed[w] = 1u;
+                    }
+                }
             }
         }
     } else {
@@ -1246,8 +1890,9 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter
             if (win_col_needed[w] &&
                 (sibling->GetExpressionClass() != ExpressionClass::BOUND_WINDOW ||
                  !SameWindowInput(*sibling, wexpr) ||
-                 !SameWindowKeys(sibling->Cast<BoundWindowExpression>(), wexpr)))
-                return false;
+                 !SameWindowKeys(sibling->Cast<BoundWindowExpression>(), wexpr))) {
+                return try_lazy_qualify_fallback();
+            }
         }
         need_rank_col = need_rank_col || win_col_needed[w] != 0u;
     }
@@ -1440,60 +2085,66 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter
         }
     }
 
-    // When an intermediate PROJECTION was peeled above WINDOW, materialize ONLY the referenced
-    // columns of `win_node` on the `surviving` Top-K rows, evaluate `peeled_proj` ONLY on those
-    // rows, then apply `filter_node` (residual preds + projection_map).
-    if (peeled_proj != nullptr) {
-        DeviceTable win_surv;
-        win_surv.row_count = surviving;
-        win_surv.device_id = state.device_id;
-        win_surv.bindings = win_node.output_bindings;
-        win_surv.columns.reserve(win_node.output_bindings.size());
+    // When 1..4 intermediate PROJECTIONs were peeled above WINDOW, materialize ONLY the referenced
+    // columns of `win_node` on the `surviving` Top-K rows, evaluate `peeled_projs` bottom-up ONLY
+    // on those rows, then apply `filter_node` (residual conjuncts + projection_map).
+    if (!peeled_projs.empty()) {
+        DeviceTable cur_surv;
+        cur_surv.row_count = surviving;
+        cur_surv.device_id = state.device_id;
+        cur_surv.bindings = win_node.output_bindings;
+        cur_surv.columns.reserve(win_node.output_bindings.size());
         for (size_t c = 0u; c < base_col_count; ++c) {
             if (base_col_needed[c] != 0u) {
-                win_surv.columns.push_back(GatherColumn(
+                cur_surv.columns.push_back(GatherColumn(
                     base_in.columns[c], d_out_row_ids.As<int32_t>(), surviving, false,
                     state.device_id));
             } else {
-                win_surv.columns.push_back(MakeAllNullColumnOnGpu(
+                cur_surv.columns.push_back(MakeAllNullColumnOnGpu(
                     base_in.columns[c].logical_type, surviving, state.device_id));
             }
         }
         for (size_t w = 0u; w < n_win_exprs; ++w) {
             if (win_col_needed[w] != 0u) {
-                win_surv.columns.push_back(ShareColumn(rank_col));
+                cur_surv.columns.push_back(ShareColumn(rank_col));
             } else {
                 const LogicalType &wt = (base_col_count + w < win_node.output_types.size())
                                             ? win_node.output_types[base_col_count + w]
                                             : win_node.expressions[w]->return_type;
-                win_surv.columns.push_back(
+                cur_surv.columns.push_back(
                     MakeAllNullColumnOnGpu(wt, surviving, state.device_id));
             }
         }
 
-        DeviceTable proj_surv;
-        proj_surv.row_count = surviving;
-        proj_surv.device_id = state.device_id;
-        proj_surv.bindings = peeled_proj->output_bindings;
-        proj_surv.columns.reserve(peeled_proj->expressions.size());
-        for (size_t pi = 0u; pi < peeled_proj->expressions.size(); ++pi) {
-            if (proj_col_needed[pi] == 0u) {
-                const LogicalType &pt = (pi < peeled_proj->output_types.size())
-                                            ? peeled_proj->output_types[pi]
-                                            : peeled_proj->expressions[pi]->return_type;
-                proj_surv.columns.push_back(
-                    MakeAllNullColumnOnGpu(pt, surviving, state.device_id));
-                continue;
+        for (size_t p = peeled_projs.size(); p > 0u; --p) {
+            const size_t pidx = p - 1u;
+            const ExecNode *proj = peeled_projs[pidx];
+            DeviceTable next_surv;
+            next_surv.row_count = surviving;
+            next_surv.device_id = state.device_id;
+            next_surv.bindings = proj->output_bindings;
+            next_surv.columns.reserve(proj->expressions.size());
+            for (size_t pi = 0u; pi < proj->expressions.size(); ++pi) {
+                if (proj_col_needed[pidx][pi] == 0u) {
+                    const LogicalType &pt = (pi < proj->output_types.size())
+                                                ? proj->output_types[pi]
+                                                : proj->expressions[pi]->return_type;
+                    next_surv.columns.push_back(
+                        MakeAllNullColumnOnGpu(pt, surviving, state.device_id));
+                    continue;
+                }
+                CheckNonBinaryCollationOrThrow(*proj->expressions[pi]);
+                DeviceColumn ec = EvaluateExprOnGpu(
+                    state, cur_surv, *proj->expressions[pi], ExprLoweringSite::PROJECTION);
+                if (pi < proj->output_types.size() &&
+                    ec.logical_type != proj->output_types[pi]) {
+                    ec = CastColumnOnGpu(state, ec, proj->output_types[pi]);
+                }
+                next_surv.columns.push_back(std::move(ec));
             }
-            CheckNonBinaryCollationOrThrow(*peeled_proj->expressions[pi]);
-            DeviceColumn ec = EvaluateExprOnGpu(
-                state, win_surv, *peeled_proj->expressions[pi], ExprLoweringSite::PROJECTION);
-            if (pi < peeled_proj->output_types.size() &&
-                ec.logical_type != peeled_proj->output_types[pi]) {
-                ec = CastColumnOnGpu(state, ec, peeled_proj->output_types[pi]);
-            }
-            proj_surv.columns.push_back(std::move(ec));
+            cur_surv = std::move(next_surv);
         }
+        DeviceTable &proj_surv = cur_surv;
 
         if (!has_residual_preds) {
             DeviceTable res;
@@ -1513,16 +2164,8 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter
             return true;
         }
 
-        vector<unique_ptr<Expression>> residual_exprs;
-        for (size_t fi = 0u; fi < filter_node.expressions.size(); ++fi) {
-            if ((pred_fully_satisfied && fi == static_cast<size_t>(qualify_fidx)) ||
-                !filter_node.expressions[fi]) {
-                continue;
-            }
-            residual_exprs.push_back(filter_node.expressions[fi]->Copy());
-        }
-        DeviceColumn pred = EvaluateConjunctionOnGpu(state, proj_surv, residual_exprs,
-                                                        ExprLoweringSite::WHERE_FILTER);
+        DeviceColumn pred = EvaluateConjunctionOnGpu(state, proj_surv, residual_conjuncts,
+                                                     ExprLoweringSite::WHERE_FILTER);
         if (pred.dtype != TENZZA_DTYPE_BOOL) {
             pred = CastColumnOnGpu(state, pred, LogicalType::BOOLEAN);
         }
@@ -1625,17 +2268,8 @@ bool TryExecuteQualifyTopKFilter(ExecRuntimeState &state, const ExecNode &filter
         }
     }
 
-    vector<unique_ptr<Expression>> residual_exprs;
-    for (size_t fi = 0u; fi < filter_node.expressions.size(); ++fi) {
-        if ((pred_fully_satisfied && fi == static_cast<size_t>(qualify_fidx)) ||
-            !filter_node.expressions[fi]) {
-            continue;
-        }
-        residual_exprs.push_back(filter_node.expressions[fi]->Copy());
-    }
-
-    DeviceColumn pred =
-        EvaluateConjunctionOnGpu(state, win_surv, residual_exprs, ExprLoweringSite::WHERE_FILTER);
+    DeviceColumn pred = EvaluateConjunctionOnGpu(state, win_surv, residual_conjuncts,
+                                                 ExprLoweringSite::WHERE_FILTER);
     if (pred.dtype != TENZZA_DTYPE_BOOL) {
         pred = CastColumnOnGpu(state, pred, LogicalType::BOOLEAN);
     }

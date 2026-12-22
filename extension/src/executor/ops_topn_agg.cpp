@@ -19,6 +19,7 @@
 #include "executor/ops_scan_limit.hpp"
 #include "executor/ops_window_ext.hpp"
 #include "executor/ops_pruner_helpers.hpp"
+#include "executor/dag_cte_cache.hpp"
 #include "abi/primitives_loader.hpp"
 #include "storage/tzdb_cpu_plan.hpp"
 #include "storage/tzdb_store.hpp"
@@ -1028,11 +1029,975 @@ bool TryResolveSingletonTiePlateau(ExecRuntimeState &state, const ExecNode &topn
     return true;
 }
 
+
+static const size_t kMaxHavingTopNProjDepth = 4u;
+static const size_t kMaxHavingTopNInlinedNodes = 256u;
+
+bool IsNodeCteCachedTopNAgg(const ExecRuntimeState &state, const ExecNode &node) {
+    return state.dag_cte_cache != nullptr && state.dag_cte_cache->FindBinding(node) != nullptr;
+}
+
+void FlattenHavingAndExprs(const Expression &expr, std::vector<const Expression *> &out) {
+    if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
+        const BoundConjunctionExpression &conj = expr.Cast<BoundConjunctionExpression>();
+        if (conj.type == ExpressionType::CONJUNCTION_AND) {
+            for (size_t i = 0u; i < conj.children.size(); ++i) {
+                if (conj.children[i]) {
+                    FlattenHavingAndExprs(*conj.children[i], out);
+                }
+            }
+            return;
+        }
+    }
+    out.push_back(&expr);
+}
+
+bool InlineSingleProjLayerTopNAgg(unique_ptr<Expression> &expr_ptr,
+                                  const ExecNode &proj_node,
+                                  size_t &budget) {
+    if (!expr_ptr || budget == 0u) {
+        return false;
+    }
+    --budget;
+    const ExpressionClass cls = expr_ptr->GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr_ptr->Cast<BoundColumnRefExpression>();
+        if (cr.depth != 0) {
+            return false;
+        }
+        for (size_t i = 0u; i < proj_node.output_bindings.size() && i < proj_node.expressions.size();
+             ++i) {
+            if (proj_node.output_bindings[i] == cr.binding && proj_node.expressions[i]) {
+                expr_ptr = proj_node.expressions[i]->Copy();
+                return true;
+            }
+        }
+        return false;
+    }
+    if (cls == ExpressionClass::BOUND_REF) {
+        const idx_t idx = expr_ptr->Cast<BoundReferenceExpression>().index;
+        if (idx < proj_node.expressions.size() && proj_node.expressions[idx]) {
+            expr_ptr = proj_node.expressions[idx]->Copy();
+            return true;
+        }
+        return false;
+    }
+    bool ok = true;
+    ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &child) {
+        if (ok && !InlineSingleProjLayerTopNAgg(child, proj_node, budget)) {
+            ok = false;
+        }
+    });
+    return ok;
+}
+
+bool NormalizeTableBoundRefsToColRefs(unique_ptr<Expression> &expr_ptr,
+                                      const DeviceTable &tbl) {
+    if (!expr_ptr) {
+        return false;
+    }
+    if (expr_ptr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        const idx_t idx = expr_ptr->Cast<BoundReferenceExpression>().index;
+        if (idx >= tbl.columns.size() || idx >= tbl.bindings.size()) {
+            return false;
+        }
+        expr_ptr = make_uniq<BoundColumnRefExpression>(
+            tbl.columns[static_cast<size_t>(idx)].logical_type,
+            tbl.bindings[static_cast<size_t>(idx)]);
+        return true;
+    }
+    bool ok = true;
+    ExpressionIterator::EnumerateChildren(*expr_ptr, [&](unique_ptr<Expression> &child) {
+        if (ok && !NormalizeTableBoundRefsToColRefs(child, tbl)) {
+            ok = false;
+        }
+    });
+    return ok;
+}
+
+void MarkUncondUpperProjRefs(const Expression &expr, const ExecNode &proj_node,
+                             std::vector<uint8_t> &strict_used_out) {
+    const ExpressionClass cls = expr.GetExpressionClass();
+    if (cls == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = expr.Cast<BoundColumnRefExpression>();
+        if (cr.depth == 0) {
+            for (size_t i = 0u; i < proj_node.output_bindings.size() && i < strict_used_out.size();
+                 ++i) {
+                if (proj_node.output_bindings[i] == cr.binding) {
+                    strict_used_out[i] = 1u;
+                    break;
+                }
+            }
+        }
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_REF) {
+        const idx_t idx = expr.Cast<BoundReferenceExpression>().index;
+        if (idx < strict_used_out.size()) {
+            strict_used_out[static_cast<size_t>(idx)] = 1u;
+        }
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_CASE || cls == ExpressionClass::BOUND_CONJUNCTION) {
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_OPERATOR &&
+        expr.Cast<BoundOperatorExpression>().GetExpressionType() ==
+            ExpressionType::OPERATOR_COALESCE) {
+        return;
+    }
+    if (cls == ExpressionClass::BOUND_FUNCTION &&
+        StringUtil::Lower(expr.Cast<BoundFunctionExpression>().function.name) == "nullif") {
+        return;
+    }
+    ExpressionIterator::EnumerateChildren(expr, [&](const Expression &child) {
+        MarkUncondUpperProjRefs(child, proj_node, strict_used_out);
+    });
+}
+
+// Peels a single column expression through `upper_projs`, optional `having_filter` (projection_map),
+// and `lower_projs` down to `agg_node` output slot index `[0, num_keys + num_aggs)`.
+bool ResolveOrderExprToAggSlot(const Expression *expr,
+                               const std::vector<const ExecNode *> &upper_projs,
+                               const ExecNode *having_filter_or_null,
+                               const std::vector<const ExecNode *> &lower_projs,
+                               const ExecNode &agg_node, bool allow_monotonic_cast,
+                               size_t &agg_slot_out) {
+    const Expression *cur = allow_monotonic_cast ? PeelMonotonicOrderCast(expr) : expr;
+    for (size_t p = 0u; p < upper_projs.size(); ++p) {
+        const ExecNode *pn = upper_projs[p];
+        const Expression *mapped = nullptr;
+        if (cur && cur->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+            const BoundColumnRefExpression &cr = cur->Cast<BoundColumnRefExpression>();
+            for (size_t i = 0u; i < pn->output_bindings.size() && i < pn->expressions.size(); ++i) {
+                if (pn->output_bindings[i] == cr.binding) {
+                    mapped = pn->expressions[i].get();
+                    break;
+                }
+            }
+        } else if (cur && cur->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+            const BoundReferenceExpression &br = cur->Cast<BoundReferenceExpression>();
+            if (br.index < pn->expressions.size()) {
+                mapped = pn->expressions[br.index].get();
+            }
+        }
+        if (!mapped) {
+            return false;
+        }
+        cur = allow_monotonic_cast ? PeelMonotonicOrderCast(mapped) : mapped;
+    }
+
+    // If `having_filter_or_null` has a projection_map and `cur` is a BOUND_REF into the filter's
+    // projected output, translate the index back to the filter child's slot index.
+    bool translated_filter_ref = false;
+    idx_t filter_child_slot = 0;
+    if (having_filter_or_null != nullptr && !having_filter_or_null->projection_map.empty() &&
+        cur != nullptr && cur->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        const idx_t idx = cur->Cast<BoundReferenceExpression>().index;
+        if (idx >= having_filter_or_null->projection_map.size()) {
+            return false;
+        }
+        filter_child_slot = having_filter_or_null->projection_map[idx];
+        translated_filter_ref = true;
+    }
+
+    for (size_t p = 0u; p < lower_projs.size(); ++p) {
+        const ExecNode *pn = lower_projs[p];
+        const Expression *mapped = nullptr;
+        if (translated_filter_ref) {
+            if (filter_child_slot < pn->expressions.size()) {
+                mapped = pn->expressions[filter_child_slot].get();
+            }
+            translated_filter_ref = false;
+        } else if (cur && cur->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+            const BoundColumnRefExpression &cr = cur->Cast<BoundColumnRefExpression>();
+            for (size_t i = 0u; i < pn->output_bindings.size() && i < pn->expressions.size(); ++i) {
+                if (pn->output_bindings[i] == cr.binding) {
+                    mapped = pn->expressions[i].get();
+                    break;
+                }
+            }
+        } else if (cur && cur->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+            const BoundReferenceExpression &br = cur->Cast<BoundReferenceExpression>();
+            if (br.index < pn->expressions.size()) {
+                mapped = pn->expressions[br.index].get();
+            }
+        }
+        if (!mapped) {
+            return false;
+        }
+        cur = allow_monotonic_cast ? PeelMonotonicOrderCast(mapped) : mapped;
+    }
+
+    const size_t total_slots = agg_node.groups.size() + agg_node.expressions.size();
+    if (translated_filter_ref) {
+        if (filter_child_slot < total_slots) {
+            agg_slot_out = static_cast<size_t>(filter_child_slot);
+            return true;
+        }
+        return false;
+    }
+    if (cur && cur->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+        const BoundColumnRefExpression &cr = cur->Cast<BoundColumnRefExpression>();
+        for (size_t s = 0u; s < total_slots && s < agg_node.output_bindings.size(); ++s) {
+            if (agg_node.output_bindings[s] == cr.binding) {
+                agg_slot_out = s;
+                return true;
+            }
+        }
+    } else if (cur && cur->GetExpressionClass() == ExpressionClass::BOUND_REF) {
+        const BoundReferenceExpression &br = cur->Cast<BoundReferenceExpression>();
+        if (br.index < total_slots) {
+            agg_slot_out = static_cast<size_t>(br.index);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Extracts `min_group_count` from `having_filter` across `0..4` `lower_projs` by delegating to
+// the shared `ops_detail::ExtractHavingMinGroupCount` helper.
+uint64_t ExtractHavingMinCountMultiProj(const ExecNode &agg_node,
+                                        const std::vector<const ExecNode *> &lower_projs,
+                                        const vector<unique_ptr<Expression>> &filter_exprs) {
+    if (lower_projs.empty()) {
+        return ops_detail::ExtractHavingMinGroupCount(agg_node, nullptr, filter_exprs);
+    }
+    if (lower_projs.size() == 1u) {
+        return ops_detail::ExtractHavingMinGroupCount(agg_node, lower_projs[0], filter_exprs);
+    }
+    vector<unique_ptr<Expression>> inlined;
+    inlined.reserve(filter_exprs.size());
+    for (size_t i = 0u; i < filter_exprs.size(); ++i) {
+        if (!filter_exprs[i]) {
+            continue;
+        }
+        unique_ptr<Expression> cp = filter_exprs[i]->Copy();
+        size_t budget = kMaxHavingTopNInlinedNodes;
+        bool ok = true;
+        for (size_t p = 0u; p + 1u < lower_projs.size() && ok; ++p) {
+            ok = InlineSingleProjLayerTopNAgg(cp, *lower_projs[p], budget);
+        }
+        if (ok) {
+            inlined.push_back(std::move(cp));
+        }
+    }
+    return ops_detail::ExtractHavingMinGroupCount(agg_node, lower_projs.back(), inlined);
+}
+
+// Returns true iff EVERY conjunct in `filter_exprs` is strictly subsumed by `COUNT(*) >= min_cnt`
+// on a single unfiltered, non-distinct `COUNT(*)` aggregate (`count_star_agg_idx_out`).
+// Used for Case A exactness split so zero residual predicates are dropped silently.
+bool IsHavingStrictlySubsumedByCountStarMin(const ExecNode &agg_node,
+                                            const std::vector<const ExecNode *> &lower_projs,
+                                            const vector<unique_ptr<Expression>> &filter_exprs,
+                                            uint64_t min_cnt,
+                                            uint32_t &count_star_agg_idx_out) {
+    count_star_agg_idx_out = std::numeric_limits<uint32_t>::max();
+    if (filter_exprs.empty()) {
+        return false;
+    }
+    std::vector<const Expression *> flat;
+    flat.reserve(filter_exprs.size());
+    for (size_t i = 0u; i < filter_exprs.size(); ++i) {
+        if (filter_exprs[i]) {
+            FlattenHavingAndExprs(*filter_exprs[i], flat);
+        }
+    }
+    if (flat.empty()) {
+        return false;
+    }
+
+    auto peel_widening_int_cast = [](const Expression *e) -> const Expression * {
+        for (int depth = 0; depth < 4 && e != nullptr; ++depth) {
+            if (e->GetExpressionClass() != ExpressionClass::BOUND_CAST) {
+                break;
+            }
+            const BoundCastExpression &ce = e->Cast<BoundCastExpression>();
+            if (ce.try_cast || !ce.child) {
+                break;
+            }
+            const LogicalTypeId src_id = ce.child->return_type.id();
+            const LogicalTypeId dst_id = ce.return_type.id();
+            const bool safe_widen =
+                (src_id == LogicalTypeId::BIGINT && dst_id == LogicalTypeId::HUGEINT) ||
+                (src_id == LogicalTypeId::INTEGER &&
+                 (dst_id == LogicalTypeId::BIGINT || dst_id == LogicalTypeId::HUGEINT));
+            if (!safe_widen) {
+                break;
+            }
+            e = ce.child.get();
+        }
+        return e;
+    };
+
+    const size_t num_keys = agg_node.groups.size();
+    std::vector<const ExecNode *> empty_upper;
+    uint32_t matched_idx = std::numeric_limits<uint32_t>::max();
+    uint64_t max_implied = 0ULL;
+
+    for (size_t i = 0u; i < flat.size(); ++i) {
+        const Expression *e = flat[i];
+        if (!e || e->GetExpressionClass() != ExpressionClass::BOUND_COMPARISON) {
+            return false;
+        }
+        const BoundComparisonExpression &cmp = e->Cast<BoundComparisonExpression>();
+        if (!cmp.left || !cmp.right) {
+            return false;
+        }
+        ExpressionType op = cmp.GetExpressionType();
+        const Expression *col_side = nullptr;
+        const BoundConstantExpression *ce = nullptr;
+        if (cmp.right->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+            col_side = cmp.left.get();
+            ce = &cmp.right->Cast<BoundConstantExpression>();
+        } else if (cmp.left->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT) {
+            col_side = cmp.right.get();
+            ce = &cmp.left->Cast<BoundConstantExpression>();
+            op = FlipGpuComparisonType(op);
+        } else {
+            return false;
+        }
+        if (!ce || ce->value.IsNull()) {
+            return false;
+        }
+        // Only `>=` and `>` can be strictly subsumed by `min_group_count` (`==` has upper bound!).
+        if (op != ExpressionType::COMPARE_GREATERTHAN &&
+            op != ExpressionType::COMPARE_GREATERTHANOREQUALTO) {
+            return false;
+        }
+
+        const Expression *peeled_col = peel_widening_int_cast(col_side);
+        size_t agg_slot = 0u;
+        if (!ResolveOrderExprToAggSlot(peeled_col, empty_upper, nullptr, lower_projs, agg_node,
+                                       false, agg_slot) ||
+            agg_slot < num_keys) {
+            return false;
+        }
+        const uint32_t aidx = static_cast<uint32_t>(agg_slot - num_keys);
+        if (aidx >= agg_node.expressions.size() || !agg_node.expressions[aidx] ||
+            agg_node.expressions[aidx]->GetExpressionClass() != ExpressionClass::BOUND_AGGREGATE) {
+            return false;
+        }
+        const BoundAggregateExpression &agg =
+            agg_node.expressions[aidx]->Cast<BoundAggregateExpression>();
+        const std::string lname = StringUtil::Lower(agg.function.name);
+        const bool is_pure_count_star =
+            (lname == "count_star" || (lname == "count" && agg.children.empty())) &&
+            !agg.IsDistinct() && !agg.filter;
+        if (!is_pure_count_star) {
+            return false;
+        }
+
+        const bool strict_gt = (op == ExpressionType::COMPARE_GREATERTHAN);
+        uint64_t implied = 0ULL;
+        const LogicalTypeId vid = ce->value.type().id();
+        if (vid == LogicalTypeId::TINYINT || vid == LogicalTypeId::SMALLINT ||
+            vid == LogicalTypeId::INTEGER || vid == LogicalTypeId::BIGINT) {
+            const int64_t kv = ce->value.GetValue<int64_t>();
+            if (strict_gt) {
+                if (kv == std::numeric_limits<int64_t>::max()) {
+                    return false;
+                }
+                implied = (kv <= 0LL) ? 1ULL : (static_cast<uint64_t>(kv) + 1ULL);
+            } else {
+                implied = (kv <= 1LL) ? 1ULL : static_cast<uint64_t>(kv);
+            }
+        } else if (vid == LogicalTypeId::UTINYINT || vid == LogicalTypeId::USMALLINT ||
+                   vid == LogicalTypeId::UINTEGER || vid == LogicalTypeId::UBIGINT) {
+            const uint64_t kv = ce->value.GetValue<uint64_t>();
+            if (kv > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                return false;
+            }
+            if (strict_gt) {
+                if (kv == static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+                    return false;
+                }
+                implied = kv + 1ULL;
+            } else {
+                implied = (kv <= 1ULL) ? 1ULL : kv;
+            }
+        } else if (vid == LogicalTypeId::HUGEINT) {
+            const hugeint_t hv = HugeIntValue::Get(ce->value);
+            int64_t kv = 0LL;
+            if (!Hugeint::TryCast<int64_t>(hv, kv)) {
+                return false;
+            }
+            if (strict_gt) {
+                if (kv == std::numeric_limits<int64_t>::max()) {
+                    return false;
+                }
+                implied = (kv <= 0LL) ? 1ULL : (static_cast<uint64_t>(kv) + 1ULL);
+            } else {
+                implied = (kv <= 1LL) ? 1ULL : static_cast<uint64_t>(kv);
+            }
+        } else {
+            return false;
+        }
+
+        if (implied > max_implied) {
+            max_implied = implied;
+        }
+        if (matched_idx == std::numeric_limits<uint32_t>::max()) {
+            matched_idx = aidx;
+        } else if (matched_idx != aidx) {
+            return false;
+        }
+    }
+
+    if (matched_idx == std::numeric_limits<uint32_t>::max()) {
+        return false;
+    }
+    if (max_implied > 1ULL && max_implied != min_cnt) {
+        return false;
+    }
+    count_star_agg_idx_out = matched_idx;
+    return true;
+}
+
+// Applies a HAVING FILTER node on a (small) table, handling projection_map cleanly.
+DeviceTable ApplyHavingFilterOnTable(ExecRuntimeState &state, const ExecNode &having_filter,
+                                     DeviceTable input) {
+    if (input.row_count == 0ULL) {
+        return MakeEmptyTableFromSchema(having_filter.output_types, having_filter.output_bindings,
+                                        state.device_id);
+    }
+    if (!having_filter.expressions.empty()) {
+        EnsureHostTableUploadedToGpu(state, input);
+        DeviceColumn pred = EvaluateConjunctionOnGpu(state, input, having_filter.expressions,
+                                                     ExprLoweringSite::WHERE_FILTER);
+        if (pred.IsStoreRef()) {
+            EnsureFlatOnGpu(pred, state.device_id);
+        }
+        if (pred.dtype != TENZZA_DTYPE_BOOL) {
+            pred = CastColumnOnGpu(state, pred, LogicalType::BOOLEAN);
+        }
+        DeviceBuffer d_ids(input.row_count * sizeof(uint32_t), state.device_id);
+        uint64_t surv = 0ULL;
+        const PrimitivesApiTable &papi = GetPrimitivesApi();
+        CheckPrimStatus(papi.select_nonzero(pred.data.As<uint8_t>(),
+                                            pred.has_nulls ? pred.valid_bits.As<uint64_t>()
+                                                           : nullptr,
+                                            input.row_count, d_ids.As<uint32_t>(), &surv,
+                                            state.device_id),
+                        "ApplyHavingFilterOnTable:select_nonzero");
+        state.RecordKernelLaunch(1ULL);
+        if (surv == 0ULL) {
+            return MakeEmptyTableFromSchema(having_filter.output_types,
+                                            having_filter.output_bindings, state.device_id);
+        }
+        if (surv < input.row_count) {
+            input = GatherTable(input, d_ids.As<int32_t>(), surv, false, state.device_id);
+        }
+    }
+    if (having_filter.projection_map.empty()) {
+        input.bindings = having_filter.output_bindings;
+        return input;
+    }
+    DeviceTable mapped;
+    mapped.row_count = input.row_count;
+    mapped.device_id = state.device_id;
+    mapped.bindings = having_filter.output_bindings;
+    mapped.columns.reserve(having_filter.projection_map.size());
+    for (size_t i = 0u; i < having_filter.projection_map.size(); ++i) {
+        mapped.columns.push_back(ShareColumn(input.columns[having_filter.projection_map[i]]));
+    }
+    return mapped;
+}
+
+// Case B: Agg (`min_group_count = min_cnt`, `has_limit = false`) -> `lower_projs` -> lazy bitmask
+// `HAVING` over the `G` aggregate groups -> `tenzza_sort_multi_key_expr_filtered` /
+// `tenzza_sort_multi_key_filtered` with `limit_k`/`offset_m` directly over bitmasked agg groups ->
+// late-gather & evaluate `upper_projs` ONLY for the `<= K` surviving winning groups!
+bool ExecuteHavingResidualTopNFused(ExecRuntimeState &state, const ExecNode &topn_node,
+                                    const std::vector<const ExecNode *> &upper_projs,
+                                    const ExecNode &having_filter,
+                                    const std::vector<const ExecNode *> &lower_projs,
+                                    const ExecNode &agg_node, uint64_t min_cnt,
+                                    DeviceTable &out_table) {
+    if (topn_node.orders.size() > TENZZA_SORT_MAX_KEYS) {
+        return false;
+    }
+    const uint64_t limit_k = static_cast<uint64_t>(topn_node.limit_val);
+    const uint64_t offset_m =
+        (topn_node.has_offset && topn_node.offset_val > 0LL)
+            ? static_cast<uint64_t>(topn_node.offset_val)
+            : 0ULL;
+
+    // Step 1: Run grouped aggregate with `min_group_count = min_cnt` and `has_limit = false` so
+    // we NEVER prematurely drop groups before residual HAVING predicates are evaluated.
+    GroupedAggExecOptions agg_opts;
+    agg_opts.min_group_count = min_cnt;
+    agg_opts.has_limit = false;
+
+    DeviceTable stage = ExecuteAggregateNodeImpl(state, agg_node, &agg_opts);
+    if (stage.row_count == 0ULL) {
+        out_table = MakeEmptyTableFromSchema(topn_node.output_types, topn_node.output_bindings,
+                                             state.device_id);
+        return true;
+    }
+    EnsureHostTableUploadedToGpu(state, stage);
+    if (stage.has_filter_bitmask) {
+        EnsureCompactedOnGpu(stage, state.device_id);
+        if (stage.row_count == 0ULL) {
+            out_table = MakeEmptyTableFromSchema(topn_node.output_types, topn_node.output_bindings,
+                                                 state.device_id);
+            return true;
+        }
+    }
+
+    // Step 2: Apply `lower_projs` (below HAVING, above AGGREGATE) over the `G` agg groups.
+    for (size_t p = lower_projs.size(); p > 0u; --p) {
+        stage = ApplyProjectionOnTable(state, *lower_projs[p - 1u], stage);
+        EnsureHostTableUploadedToGpu(state, stage);
+    }
+
+    // Step 3: Evaluate HAVING predicates into a lazy 1-bit/group bitmask over `G` groups (ZERO
+    // full-group compaction!).
+    DeviceBuffer d_having_bits;
+    bool has_having_mask = false;
+    bool have_surv_cnt = false;
+    uint64_t surv_groups = stage.row_count;
+    if (!having_filter.expressions.empty()) {
+        DeviceColumn pred = EvaluateConjunctionOnGpu(state, stage, having_filter.expressions,
+                                                     ExprLoweringSite::WHERE_FILTER);
+        if (pred.IsStoreRef()) {
+            EnsureFlatOnGpu(pred, state.device_id);
+        }
+        if (pred.dtype != TENZZA_DTYPE_BOOL) {
+            pred = CastColumnOnGpu(state, pred, LogicalType::BOOLEAN);
+        }
+        d_having_bits = PackBoolColumnToBitmaskOnGpu(pred, state.device_id);
+        state.RecordKernelLaunch(1ULL);
+        has_having_mask = true;
+        have_surv_cnt = TryCountBitmaskSetBitsOnGpu(state, d_having_bits, stage.row_count,
+                                                    surv_groups);
+        if (have_surv_cnt && surv_groups == 0ULL) {
+            out_table = MakeEmptyTableFromSchema(topn_node.output_types, topn_node.output_bindings,
+                                                 state.device_id);
+            return true;
+        }
+    }
+
+    // Lazily apply `having_filter.projection_map` via ShareColumn (zero GPU data copy!).
+    DeviceTable post_having;
+    post_having.row_count = stage.row_count;
+    post_having.device_id = state.device_id;
+    post_having.bindings = having_filter.output_bindings;
+    if (having_filter.projection_map.empty()) {
+        post_having.columns = std::move(stage.columns);
+    } else {
+        post_having.columns.reserve(having_filter.projection_map.size());
+        for (size_t i = 0u; i < having_filter.projection_map.size(); ++i) {
+            const idx_t src_c = having_filter.projection_map[i];
+            if (src_c >= stage.columns.size()) {
+                return false;
+            }
+            post_having.columns.push_back(ShareColumn(stage.columns[src_c]));
+        }
+    }
+
+    // Helper fallback: compact `post_having` by `d_having_bits`, evaluate `upper_projs`, and run
+    // standard `ExecuteSortOrTopNOnTable` (preserves exact SQL overflow/error semantics!).
+    auto fallback_compacted_topn = [&]() -> bool {
+        DeviceTable cur_tbl;
+        if (has_having_mask) {
+            const uint64_t alloc_n = have_surv_cnt ? surv_groups : post_having.row_count;
+            DeviceBuffer d_surv(std::max<uint64_t>(1ULL, alloc_n) * sizeof(uint32_t),
+                                state.device_id);
+            uint64_t actual_surv = 0ULL;
+            const PrimitivesApiTable &papi = GetPrimitivesApi();
+            CheckPrimStatus(papi.select_nonzero(nullptr, d_having_bits.As<uint64_t>(),
+                                                post_having.row_count, d_surv.As<uint32_t>(),
+                                                &actual_surv, state.device_id),
+                            "ExecuteHavingResidualTopNFused:fallback_compact");
+            state.RecordKernelLaunch(1ULL);
+            if (actual_surv == 0ULL) {
+                out_table = MakeEmptyTableFromSchema(
+                    topn_node.output_types, topn_node.output_bindings, state.device_id);
+                return true;
+            }
+            cur_tbl = GatherTable(post_having, d_surv.As<int32_t>(), actual_surv, false,
+                                  state.device_id);
+            cur_tbl.bindings = post_having.bindings;
+        } else {
+            cur_tbl = std::move(post_having);
+        }
+        for (size_t p = upper_projs.size(); p > 0u; --p) {
+            cur_tbl = ApplyProjectionOnTable(state, *upper_projs[p - 1u], cur_tbl);
+        }
+        out_table = ExecuteSortOrTopNOnTable(state, topn_node, std::move(cur_tbl));
+        return true;
+    };
+
+    // Step 4: Check `upper_projs` safety & inline `upper_projs` into `topn_node.orders`.
+    bool can_defer_upper_projs = true;
+    bool has_throwing_upper_ord = false;
+    if (!upper_projs.empty()) {
+        std::vector<std::vector<uint8_t>> strict_ord(upper_projs.size());
+        for (size_t p = 0u; p < upper_projs.size(); ++p) {
+            strict_ord[p].assign(upper_projs[p]->expressions.size(), 0u);
+        }
+        for (size_t k = 0u; k < topn_node.orders.size(); ++k) {
+            if (!topn_node.orders[k].expression) {
+                can_defer_upper_projs = false;
+                break;
+            }
+            MarkUncondUpperProjRefs(*topn_node.orders[k].expression, *upper_projs[0],
+                                    strict_ord[0]);
+        }
+        for (size_t p = 0u; can_defer_upper_projs && p + 1u < upper_projs.size(); ++p) {
+            for (size_t i = 0u; i < upper_projs[p]->expressions.size(); ++i) {
+                if (strict_ord[p][i] != 0u && upper_projs[p]->expressions[i]) {
+                    MarkUncondUpperProjRefs(*upper_projs[p]->expressions[i], *upper_projs[p + 1u],
+                                            strict_ord[p + 1u]);
+                }
+            }
+        }
+        for (size_t p = 0u; can_defer_upper_projs && p < upper_projs.size(); ++p) {
+            for (size_t i = 0u; i < upper_projs[p]->expressions.size(); ++i) {
+                if (!upper_projs[p]->expressions[i]) {
+                    can_defer_upper_projs = false;
+                    break;
+                }
+                const Expression &pe = *upper_projs[p]->expressions[i];
+                if (pe.IsVolatile() || pe.HasSubquery() || ExprContainsErrorFunction(pe)) {
+                    can_defer_upper_projs = false;
+                    break;
+                }
+                if (!pruner_helpers::IsNonThrowingPayloadExpr(pe)) {
+                    if (strict_ord[p][i] == 0u) {
+                        can_defer_upper_projs = false;
+                        break;
+                    }
+                    has_throwing_upper_ord = true;
+                }
+            }
+        }
+    }
+    if (!can_defer_upper_projs) {
+        return fallback_compacted_topn();
+    }
+
+    vector<unique_ptr<Expression>> inlined_orders;
+    inlined_orders.reserve(topn_node.orders.size());
+    bool any_expr_ord = false;
+    bool orders_ok = true;
+    for (size_t k = 0u; k < topn_node.orders.size(); ++k) {
+        if (!topn_node.orders[k].expression ||
+            ExprContainsErrorFunction(*topn_node.orders[k].expression)) {
+            orders_ok = false;
+            break;
+        }
+        unique_ptr<Expression> cp = topn_node.orders[k].expression->Copy();
+        size_t budget = kMaxHavingTopNInlinedNodes;
+        for (size_t p = 0u; p < upper_projs.size() && orders_ok; ++p) {
+            if (!InlineSingleProjLayerTopNAgg(cp, *upper_projs[p], budget)) {
+                orders_ok = false;
+            }
+        }
+        if (!orders_ok || !NormalizeTableBoundRefsToColRefs(cp, post_having) || cp->IsVolatile() ||
+            cp->HasSubquery() || ExprContainsErrorFunction(*cp)) {
+            orders_ok = false;
+            break;
+        }
+        CheckNonBinaryCollationOrThrow(*cp);
+        if (cp->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+            any_expr_ord = true;
+        } else {
+            idx_t slot = 0;
+            if (!post_having.FindColumnByBinding(cp->Cast<BoundColumnRefExpression>().binding,
+                                                 slot) ||
+                slot >= post_having.columns.size() ||
+                post_having.columns[slot].logical_type != cp->return_type) {
+                any_expr_ord = true;
+            }
+        }
+        inlined_orders.push_back(std::move(cp));
+    }
+    if (!orders_ok) {
+        return fallback_compacted_topn();
+    }
+
+    const uint64_t eff_groups = have_surv_cnt ? surv_groups : post_having.row_count;
+    if (limit_k == 0ULL || (have_surv_cnt && offset_m >= surv_groups)) {
+        if (has_throwing_upper_ord) {
+            return fallback_compacted_topn();
+        }
+        out_table = MakeEmptyTableFromSchema(topn_node.output_types, topn_node.output_bindings,
+                                             state.device_id);
+        return true;
+    }
+
+    const uint64_t out_cap =
+        (offset_m >= eff_groups) ? 0ULL : std::min<uint64_t>(limit_k, eff_groups - offset_m);
+    if (out_cap == 0ULL) {
+        if (has_throwing_upper_ord) {
+            return fallback_compacted_topn();
+        }
+        out_table = MakeEmptyTableFromSchema(topn_node.output_types, topn_node.output_bindings,
+                                             state.device_id);
+        return true;
+    }
+
+    const uint64_t *d_mask_ptr = has_having_mask ? d_having_bits.As<uint64_t>() : nullptr;
+    DeviceBuffer d_win_ids(std::max<uint64_t>(1ULL, out_cap) * sizeof(uint32_t), state.device_id);
+    uint64_t out_count = 0ULL;
+    bool sorted_ok = false;
+
+    // Step 5a: Prefer `tenzza_sort_multi_key_expr_filtered` directly on bitmasked `post_having`
+    // groups when any order key is an inline E3 expression (skips masked-out groups completely!).
+    if (any_expr_ord && GetNativeAnalyticalApi().HasSortMultiKeyExprFiltered() &&
+        post_having.columns.size() <= 255u) {
+        const size_t nkeys = inlined_orders.size();
+        std::vector<TenzzaSortKeySpec> kspecs(nkeys);
+        std::vector<LoweredExprProgram> progs(nkeys);
+        std::vector<uint8_t> is_ek(nkeys, 0u);
+        std::vector<uint8_t> col_in_expr(post_having.columns.size(), 0u);
+        bool lower_ok = true;
+        for (size_t k = 0u; k < nkeys && lower_ok; ++k) {
+            std::memset(&kspecs[k], 0, sizeof(TenzzaSortKeySpec));
+            uint32_t fl = (topn_node.orders[k].type == OrderType::DESCENDING) ? TENZZA_ORDER_DESC
+                                                                              : TENZZA_ORDER_ASC;
+            if (topn_node.orders[k].null_order == OrderByNullType::NULLS_LAST ||
+                topn_node.orders[k].null_order == OrderByNullType::ORDER_DEFAULT) {
+                fl |= TENZZA_ORDER_NULLS_LAST;
+            } else {
+                fl |= TENZZA_ORDER_NULLS_FIRST;
+            }
+            kspecs[k].order_flags = fl;
+            idx_t dslot = 0;
+            if (inlined_orders[k]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF &&
+                post_having.FindColumnByBinding(
+                    inlined_orders[k]->Cast<BoundColumnRefExpression>().binding, dslot) &&
+                dslot < post_having.columns.size() &&
+                post_having.columns[dslot].logical_type == inlined_orders[k]->return_type) {
+                kspecs[k].col_idx = static_cast<uint32_t>(dslot);
+            } else {
+                ExprLoweringOptions lopts;
+                lopts.site = ExprLoweringSite::PROJECTION;
+                LoweredExprProgram lp = ExprProgramLowerer::LowerExpression(*inlined_orders[k],
+                                                                            lopts);
+                if (!lp.ok || lp.uses_int128 || lp.produces_varchar || !lp.string_ops.empty() ||
+                    lp.program.collation_is_non_binary != 0u ||
+                    lp.program.output_dtype == TENZZA_DTYPE_I128 ||
+                    lp.program.output_dtype == TENZZA_DTYPE_VARCHAR ||
+                    lp.program.num_instructions == 0u ||
+                    lp.program.num_instructions > TENZZA_EXPR_MAX_INSTRUCTIONS) {
+                    lower_ok = false;
+                    break;
+                }
+                std::vector<uint8_t> remap(lp.inputs.size(), 0u);
+                for (size_t i = 0u; i < lp.inputs.size(); ++i) {
+                    idx_t cslot = 0;
+                    if (lp.inputs[i].is_bound_ref) {
+                        if (lp.inputs[i].ref_index >= post_having.columns.size()) {
+                            lower_ok = false;
+                            break;
+                        }
+                        cslot = lp.inputs[i].ref_index;
+                    } else if (!post_having.FindColumnByBinding(lp.inputs[i].binding, cslot)) {
+                        lower_ok = false;
+                        break;
+                    }
+                    const DeviceColumn &ic = post_having.columns[cslot];
+                    if (ic.dtype == TENZZA_DTYPE_I128 || ic.dtype == TENZZA_DTYPE_VARCHAR ||
+                        ic.IsNativeNested()) {
+                        lower_ok = false;
+                        break;
+                    }
+                    remap[i] = static_cast<uint8_t>(cslot);
+                    col_in_expr[cslot] = 1u;
+                }
+                for (uint16_t pc = 0u; lower_ok && pc < lp.program.num_instructions; ++pc) {
+                    TenzzaExprInstr &ins = lp.program.instructions[pc];
+                    if (ins.opcode == TENZZA_EOP_STRING_PRED_REF) {
+                        lower_ok = false;
+                        break;
+                    }
+                    if (ins.opcode == TENZZA_EOP_COLUMN) {
+                        if (ins.src0_reg >= remap.size()) {
+                            lower_ok = false;
+                            break;
+                        }
+                        ins.src0_reg = remap[ins.src0_reg];
+                    }
+                }
+                if (lower_ok) {
+                    lp.program.num_inputs = static_cast<uint8_t>(post_having.columns.size());
+                    progs[k] = std::move(lp);
+                    is_ek[k] = 1u;
+                    kspecs[k].col_idx = 0u;
+                }
+            }
+        }
+        if (lower_ok) {
+            bool views_ok = true;
+            for (size_t c = 0u; c < post_having.columns.size(); ++c) {
+                if (post_having.columns[c].IsNativeNested()) {
+                    views_ok = false;
+                    break;
+                }
+                if (col_in_expr[c] != 0u && (post_having.columns[c].IsTransientDict() ||
+                                             post_having.columns[c].IsIndexedStoreRef())) {
+                    EnsureFlatOnGpu(post_having.columns[c], state.device_id);
+                }
+            }
+            if (views_ok) {
+                std::vector<TenzzaColumnView> pviews;
+                const TenzzaTableDesc pdesc =
+                    BuildSortOrKeyTableDescFlexSafe(post_having, state.device_id, pviews);
+                std::vector<const TenzzaExprProgramDesc *> pptrs(nkeys, nullptr);
+                for (size_t k = 0u; k < nkeys; ++k) {
+                    if (is_ek[k] != 0u) {
+                        pptrs[k] = &progs[k].program;
+                    }
+                }
+                TenzzaSortPlanDesc splan;
+                std::memset(&splan, 0, sizeof(splan));
+                splan.num_keys = static_cast<uint32_t>(nkeys);
+                splan.stable_tiebreak = 1u;
+                splan.has_limit = 1u;
+                splan.limit_k = out_cap;
+                splan.offset_m = offset_m;
+                splan.keys = &kspecs[0];
+                const int32_t rc = TryDispatchSortMultiKeyExprFiltered(
+                    pdesc, splan, &pptrs[0], d_mask_ptr, d_win_ids.As<uint32_t>(), &out_count,
+                    state.device_id);
+                if (rc == TENZZA_ERR_CANCELLED) {
+                    throw InterruptException();
+                }
+                if (rc == TENZZA_SORT_OK) {
+                    state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
+                    state.RecordKernelLaunch(1ULL);
+                    sorted_ok = true;
+                }
+            }
+        }
+    }
+
+    // Step 5b: Direct bitmask-filtered multi-key Top-N via `tenzza_sort_multi_key_filtered`
+    // (avoids compacting all `G` groups & full sort even for VARCHAR / INT128 order keys!).
+    const SortV2FilteredApi &fapi = GetSortV2FilteredApi();
+    if (!sorted_ok && fapi.Available()) {
+        DeviceTable key_table;
+        key_table.row_count = post_having.row_count;
+        key_table.device_id = state.device_id;
+        std::vector<TenzzaSortKeySpec> kspecs;
+        kspecs.reserve(inlined_orders.size());
+        bool keys_ok = true;
+        try {
+            for (size_t k = 0u; k < inlined_orders.size(); ++k) {
+                DeviceColumn kcol = EvaluateExprOnGpu(state, post_having, *inlined_orders[k],
+                                                      ExprLoweringSite::PROJECTION);
+                TenzzaSortKeySpec ks;
+                std::memset(&ks, 0, sizeof(ks));
+                ks.col_idx = static_cast<uint32_t>(key_table.columns.size());
+                uint32_t fl = (topn_node.orders[k].type == OrderType::DESCENDING) ? TENZZA_ORDER_DESC
+                                                                                  : TENZZA_ORDER_ASC;
+                if (topn_node.orders[k].null_order == OrderByNullType::NULLS_LAST ||
+                    topn_node.orders[k].null_order == OrderByNullType::ORDER_DEFAULT) {
+                    fl |= TENZZA_ORDER_NULLS_LAST;
+                } else {
+                    fl |= TENZZA_ORDER_NULLS_FIRST;
+                }
+                ks.order_flags = fl;
+                key_table.columns.push_back(std::move(kcol));
+                kspecs.push_back(ks);
+            }
+        } catch (const OutOfRangeException &) {
+            keys_ok = false;
+        } catch (const ConversionException &) {
+            keys_ok = false;
+        }
+        if (keys_ok) {
+            std::vector<TenzzaColumnView> kviews;
+            const TenzzaTableDesc kdesc =
+                BuildSortOrKeyTableDescFlexSafe(key_table, state.device_id, kviews);
+            TenzzaSortPlanDesc splan;
+            std::memset(&splan, 0, sizeof(splan));
+            splan.num_keys = static_cast<uint32_t>(kspecs.size());
+            splan.stable_tiebreak = 1u;
+            splan.has_limit = 1u;
+            splan.limit_k = out_cap;
+            splan.offset_m = offset_m;
+            splan.keys = &kspecs[0];
+            const int32_t rc = fapi.multi_key_filtered(
+                &kdesc, &splan, d_mask_ptr, d_win_ids.As<uint32_t>(), &out_count, state.device_id);
+            if (rc == TENZZA_ERR_CANCELLED) {
+                throw InterruptException();
+            }
+            if (rc == TENZZA_SORT_OK) {
+                state.RecordVariant("sort.v2_topn_gpu", "sort_v2_topn");
+                state.RecordKernelLaunch(1ULL);
+                sorted_ok = true;
+            }
+        }
+    }
+
+    if (!sorted_ok) {
+        return fallback_compacted_topn();
+    }
+    if (out_count == 0ULL) {
+        out_table = MakeEmptyTableFromSchema(topn_node.output_types, topn_node.output_bindings,
+                                             state.device_id);
+        return true;
+    }
+
+    // Step 6: Late-gather & project ONLY the `<= K` surviving winning groups!
+    if (upper_projs.empty()) {
+        DeviceTable res;
+        res.row_count = out_count;
+        res.device_id = state.device_id;
+        res.bindings = topn_node.output_bindings;
+        if (topn_node.projection_map.empty()) {
+            res.columns.reserve(post_having.columns.size());
+            for (size_t c = 0u; c < post_having.columns.size(); ++c) {
+                res.columns.push_back(GatherColumn(post_having.columns[c],
+                                                   d_win_ids.As<int32_t>(), out_count, false,
+                                                   state.device_id));
+            }
+        } else {
+            res.columns.reserve(topn_node.projection_map.size());
+            for (size_t i = 0u; i < topn_node.projection_map.size(); ++i) {
+                const idx_t src_c = topn_node.projection_map[i];
+                res.columns.push_back(GatherColumn(post_having.columns[src_c],
+                                                   d_win_ids.As<int32_t>(), out_count, false,
+                                                   state.device_id));
+            }
+        }
+        out_table = std::move(res);
+        return true;
+    }
+
+    DeviceTable win_tbl = GatherTable(post_having, d_win_ids.As<int32_t>(), out_count, false,
+                                      state.device_id);
+    win_tbl.bindings = post_having.bindings;
+    for (size_t p = upper_projs.size(); p > 0u; --p) {
+        win_tbl = ApplyProjectionOnTable(state, *upper_projs[p - 1u], win_tbl);
+    }
+    if (topn_node.projection_map.empty()) {
+        win_tbl.bindings = topn_node.output_bindings;
+        out_table = std::move(win_tbl);
+    } else {
+        DeviceTable mapped;
+        mapped.row_count = win_tbl.row_count;
+        mapped.device_id = state.device_id;
+        mapped.bindings = topn_node.output_bindings;
+        mapped.columns.reserve(topn_node.projection_map.size());
+        for (size_t i = 0u; i < topn_node.projection_map.size(); ++i) {
+            mapped.columns.push_back(ShareColumn(win_tbl.columns[topn_node.projection_map[i]]));
+        }
+        out_table = std::move(mapped);
+    }
+    return true;
+}
+
 } // namespace
 
 namespace ops_detail {
 
-// Detects TOP_N -> [PROJECTION...] -> AGGREGATE where the primary sort key is an aggregate output
+// Detects TOP_N -> [PROJECTION...] -> [FILTER (HAVING)]? -> [PROJECTION...] -> AGGREGATE where the primary sort key is an aggregate output
 // with NULLS_LAST (or ORDER_DEFAULT, or any null_order for non-nullable COUNT(*)/COUNT) and wires
 // A7 (`plan.has_limit = 1`, `order_by_agg_idx`, `order_desc`, `limit_k`, `offset_m`) directly into
 // `agg_eval`. Handles 0, 1, or 2+ pass-through PROJECTION layers (including DuckDB's
@@ -1060,20 +2025,67 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
         return false;
     }
 
-    std::vector<const ExecNode *> proj_chain;
-    const ExecNode *agg_node = topn_node.children[0].get();
-    while (agg_node != nullptr && agg_node->kind == ExecNodeKind::PROJECTION) {
-        if (agg_node->children.size() != 1u || !agg_node->children[0]) {
+    // Peel TOP_N -> [upper_projs]* -> [FILTER (HAVING)]? -> [lower_projs]* -> AGGREGATE.
+    std::vector<const ExecNode *> upper_projs;
+    const ExecNode *having_filter = nullptr;
+    std::vector<const ExecNode *> lower_projs;
+    const ExecNode *cur_node = topn_node.children[0].get();
+    while (cur_node != nullptr && cur_node->kind == ExecNodeKind::PROJECTION &&
+           upper_projs.size() < kMaxHavingTopNProjDepth) {
+        if (cur_node->children.size() != 1u || !cur_node->children[0] ||
+            IsNodeCteCachedTopNAgg(state, *cur_node)) {
             return false;
         }
-        proj_chain.push_back(agg_node);
-        agg_node = agg_node->children[0].get();
+        upper_projs.push_back(cur_node);
+        cur_node = cur_node->children[0].get();
     }
+    if (cur_node != nullptr && cur_node->kind == ExecNodeKind::FILTER) {
+        if (cur_node->children.size() != 1u || !cur_node->children[0] ||
+            IsNodeCteCachedTopNAgg(state, *cur_node)) {
+            return false;
+        }
+        having_filter = cur_node;
+        cur_node = cur_node->children[0].get();
+        while (cur_node != nullptr && cur_node->kind == ExecNodeKind::PROJECTION &&
+               lower_projs.size() < kMaxHavingTopNProjDepth) {
+            if (cur_node->children.size() != 1u || !cur_node->children[0] ||
+                IsNodeCteCachedTopNAgg(state, *cur_node)) {
+                return false;
+            }
+            lower_projs.push_back(cur_node);
+            cur_node = cur_node->children[0].get();
+        }
+    }
+    const ExecNode *agg_node = cur_node;
     if (!agg_node || agg_node->kind != ExecNodeKind::AGGREGATE || agg_node->groups.empty() ||
         agg_node->has_extended_aggs || agg_node->has_grouping_sets ||
         agg_node->expressions.empty() ||
-        agg_node->expressions.size() > TENZZA_AGG_MAX_AGGS) {
+        agg_node->expressions.size() > TENZZA_AGG_MAX_AGGS ||
+        IsNodeCteCachedTopNAgg(state, *agg_node)) {
         return false;
+    }
+
+    uint64_t having_min_cnt = 0ULL;
+    bool having_strictly_subsumed = false;
+    uint32_t having_count_star_idx = std::numeric_limits<uint32_t>::max();
+    if (having_filter != nullptr) {
+        for (size_t fi = 0u; fi < having_filter->expressions.size(); ++fi) {
+            if (!having_filter->expressions[fi]) {
+                continue;
+            }
+            const Expression &fe = *having_filter->expressions[fi];
+            CheckNonBinaryCollationOrThrow(fe);
+            if (fe.IsVolatile() || fe.HasSubquery() || ExprContainsErrorFunction(fe)) {
+                return false;
+            }
+        }
+        having_min_cnt =
+            ExtractHavingMinCountMultiProj(*agg_node, lower_projs, having_filter->expressions);
+        having_strictly_subsumed =
+            having_filter->expressions.empty() ||
+            IsHavingStrictlySubsumedByCountStarMin(*agg_node, lower_projs,
+                                                   having_filter->expressions, having_min_cnt,
+                                                   having_count_star_idx);
     }
 
     const ExecOrderSpec &ord0 = topn_node.orders[0];
@@ -1081,50 +2093,47 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
         return false;
     }
 
-    // Resolve ord0.expression through 0..N PROJECTION layers to an aggregate output of agg_node.
-    const Expression *ord0_expr = PeelMonotonicOrderCast(ord0.expression.get());
-    for (size_t p = 0; p < proj_chain.size(); ++p) {
-        const ExecNode *pn = proj_chain[p];
-        const Expression *mapped = nullptr;
-        if (ord0_expr && ord0_expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-            const BoundColumnRefExpression &cr = ord0_expr->Cast<BoundColumnRefExpression>();
-            for (size_t i = 0; i < pn->output_bindings.size() && i < pn->expressions.size(); ++i) {
-                if (pn->output_bindings[i] == cr.binding) {
-                    mapped = pn->expressions[i].get();
-                    break;
-                }
-            }
-        } else if (ord0_expr && ord0_expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
-            const BoundReferenceExpression &br = ord0_expr->Cast<BoundReferenceExpression>();
-            if (br.index < pn->expressions.size()) {
-                mapped = pn->expressions[br.index].get();
-            }
-        }
-        if (!mapped) {
-            return false;
-        }
-        ord0_expr = PeelMonotonicOrderCast(mapped);
-    }
-
+    // Resolve ord0.expression through upper_projs -> [having_filter] -> lower_projs to agg_node.
     const size_t num_keys = agg_node->groups.size();
     uint32_t order_agg_idx = std::numeric_limits<uint32_t>::max();
-    if (ord0_expr && ord0_expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-        const BoundColumnRefExpression &agg_ref = ord0_expr->Cast<BoundColumnRefExpression>();
-        for (size_t a = 0; a < agg_node->expressions.size(); ++a) {
-            const size_t bind_slot = num_keys + a;
-            if (bind_slot < agg_node->output_bindings.size() &&
-                agg_node->output_bindings[bind_slot] == agg_ref.binding) {
-                order_agg_idx = static_cast<uint32_t>(a);
-                break;
-            }
-        }
-    } else if (ord0_expr && ord0_expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
-        const BoundReferenceExpression &agg_br = ord0_expr->Cast<BoundReferenceExpression>();
-        if (agg_br.index >= num_keys && agg_br.index < num_keys + agg_node->expressions.size()) {
-            order_agg_idx = static_cast<uint32_t>(agg_br.index - num_keys);
+    {
+        size_t resolved_slot = 0u;
+        if (ResolveOrderExprToAggSlot(ord0.expression.get(), upper_projs, having_filter,
+                                      lower_projs, *agg_node, true, resolved_slot) &&
+            resolved_slot >= num_keys) {
+            order_agg_idx = static_cast<uint32_t>(resolved_slot - num_keys);
         }
     }
+
+    // Exactness Split for `HAVING`:
+    //   - Case A (single-pass bounded A7/F2-TopK with `min_group_count`): strictly valid when
+    //     `having_filter == nullptr`, OR `having_filter->expressions.empty()`, OR every HAVING
+    //     conjunct is strictly subsumed by `COUNT(*) >= min_cnt` AND `ord0` sorts DESC on that
+    //     exact `COUNT(*)` (so qualifying groups form an exact contiguous prefix of A7's output,
+    //     with tail `< min_cnt` rows stripped after A7).
+    //   - Case B (residual HAVING predicates OR non-`COUNT(*) DESC` order): run agg with
+    //     `min_group_count = having_min_cnt`, `has_limit = false` -> lazy bitmask HAVING over `G`
+    //     groups -> `tenzza_sort_multi_key_expr_filtered` / `multi_key_filtered` -> late-gather
+    //     ONLY the `<= K` winning groups!
+    const bool having_case_a_exact =
+        (having_filter == nullptr) || having_filter->expressions.empty() ||
+        (having_strictly_subsumed && order_agg_idx == having_count_star_idx &&
+         ord0.type == OrderType::DESCENDING);
+
+    if (having_filter != nullptr && !having_case_a_exact) {
+        if (forced_agg == TENZZA_AGG_VARIANT_A7_BLOOM_TOPK) {
+            return false;
+        }
+        return ExecuteHavingResidualTopNFused(state, topn_node, upper_projs, *having_filter,
+                                              lower_projs, *agg_node, having_min_cnt, out_table);
+    }
+
     if (order_agg_idx == std::numeric_limits<uint32_t>::max()) {
+        if (having_filter != nullptr && forced_agg != TENZZA_AGG_VARIANT_A7_BLOOM_TOPK) {
+            return ExecuteHavingResidualTopNFused(state, topn_node, upper_projs, *having_filter,
+                                                  lower_projs, *agg_node, having_min_cnt,
+                                                  out_table);
+        }
         return false;
     }
 
@@ -1141,12 +2150,14 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
         }
     }
     // A7 always orders NULLS LAST; allow any null_order when the ordered aggregate is never NULL.
-    if (!order_agg_never_null && ord0.null_order != OrderByNullType::NULLS_LAST &&
-        ord0.null_order != OrderByNullType::ORDER_DEFAULT) {
-        return false;
-    }
-    // Guard against FLOAT SUM_F64 1-ULP tie differences between internal double and cast float.
-    if (agg_node->expressions[order_agg_idx]->return_type.id() == LogicalTypeId::FLOAT) {
+    if ((!order_agg_never_null && ord0.null_order != OrderByNullType::NULLS_LAST &&
+         ord0.null_order != OrderByNullType::ORDER_DEFAULT) ||
+        agg_node->expressions[order_agg_idx]->return_type.id() == LogicalTypeId::FLOAT) {
+        if (having_filter != nullptr && forced_agg != TENZZA_AGG_VARIANT_A7_BLOOM_TOPK) {
+            return ExecuteHavingResidualTopNFused(state, topn_node, upper_projs, *having_filter,
+                                                  lower_projs, *agg_node, having_min_cnt,
+                                                  out_table);
+        }
         return false;
     }
 
@@ -1164,6 +2175,11 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
 
     const bool multi_key = (topn_node.orders.size() > 1u);
     if (multi_key && (offset_m > 16384ULL || limit_k > 16384ULL)) {
+        if (having_filter != nullptr && forced_agg != TENZZA_AGG_VARIANT_A7_BLOOM_TOPK) {
+            return ExecuteHavingResidualTopNFused(state, topn_node, upper_projs, *having_filter,
+                                                  lower_projs, *agg_node, having_min_cnt,
+                                                  out_table);
+        }
         return false;
     }
 
@@ -1173,52 +2189,12 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
     bool sec_tiebreak_exact = false;
     uint8_t sec_tb_flags = 0u;
     uint8_t sec_tb_key_idx = 0u;
-    if (topn_node.orders.size() == 2u && topn_node.orders[1].expression &&
-        num_keys <= 255u) {
+    if (topn_node.orders.size() == 2u && topn_node.orders[1].expression && num_keys <= 255u) {
         const ExecOrderSpec &ord1 = topn_node.orders[1];
-        const Expression *ord1_expr = ord1.expression.get();
-        bool map_ok = true;
-        for (size_t p = 0u; p < proj_chain.size() && map_ok; ++p) {
-            const ExecNode *pn = proj_chain[p];
-            const Expression *mapped = nullptr;
-            if (ord1_expr && ord1_expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-                const BoundColumnRefExpression &cr = ord1_expr->Cast<BoundColumnRefExpression>();
-                for (size_t i = 0u; i < pn->output_bindings.size() && i < pn->expressions.size(); ++i) {
-                    if (pn->output_bindings[i] == cr.binding) {
-                        mapped = pn->expressions[i].get();
-                        break;
-                    }
-                }
-            } else if (ord1_expr && ord1_expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
-                const BoundReferenceExpression &br = ord1_expr->Cast<BoundReferenceExpression>();
-                if (br.index < pn->expressions.size()) {
-                    mapped = pn->expressions[br.index].get();
-                }
-            }
-            if (!mapped) {
-                map_ok = false;
-                break;
-            }
-            ord1_expr = mapped;
-        }
         size_t resolved_k = num_keys;
-        if (map_ok && ord1_expr) {
-            if (ord1_expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-                const BoundColumnRefExpression &kr = ord1_expr->Cast<BoundColumnRefExpression>();
-                for (size_t k = 0u; k < num_keys && k < agg_node->output_bindings.size(); ++k) {
-                    if (agg_node->output_bindings[k] == kr.binding) {
-                        resolved_k = k;
-                        break;
-                    }
-                }
-            } else if (ord1_expr->GetExpressionClass() == ExpressionClass::BOUND_REF) {
-                const BoundReferenceExpression &kbr = ord1_expr->Cast<BoundReferenceExpression>();
-                if (kbr.index < num_keys) {
-                    resolved_k = kbr.index;
-                }
-            }
-        }
-        if (resolved_k < num_keys && resolved_k < agg_node->output_types.size() &&
+        if (ResolveOrderExprToAggSlot(ord1.expression.get(), upper_projs, having_filter,
+                                      lower_projs, *agg_node, false, resolved_k) &&
+            resolved_k < num_keys && resolved_k < agg_node->output_types.size() &&
             ord1.expression->return_type == agg_node->output_types[resolved_k]) {
             TenzzaDType sec_dt = TENZZA_DTYPE_I64;
             if (TryMapLogicalTypeToBridgeDType(agg_node->output_types[resolved_k], sec_dt) &&
@@ -1236,6 +2212,7 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
     a7_opts.has_limit = true;
     a7_opts.order_by_agg_idx = order_agg_idx;
     a7_opts.order_desc = (ord0.type == OrderType::DESCENDING);
+    a7_opts.min_group_count = having_min_cnt;
     const uint64_t need_top = limit_k + offset_m;
     const bool use_direct_a7_limit = !multi_key || sec_tiebreak_exact;
     const uint64_t cand_k =
@@ -1253,9 +2230,9 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
 
     std::vector<SingletonSecOrderTarget> singleton_sec_targets;
     const bool singleton_eligible =
-        !use_direct_a7_limit && multi_key && a7_opts.order_desc && need_top > 0ULL &&
-        need_top <= 4096ULL &&
-        TryPrepareSingletonTieBreakPlan(topn_node, proj_chain, *agg_node, order_agg_idx,
+        (having_filter == nullptr) && !use_direct_a7_limit && multi_key && a7_opts.order_desc &&
+        need_top > 0ULL && need_top <= 4096ULL &&
+        TryPrepareSingletonTieBreakPlan(topn_node, upper_projs, *agg_node, order_agg_idx,
                                         singleton_sec_targets);
     CapturedAggWorkTable captured_work;
     DeviceTable agg_out = ExecuteAggregateNodeImpl(
@@ -1267,15 +2244,26 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
         return true;
     }
 
-    auto apply_proj_chain = [&](DeviceTable stage) -> DeviceTable {
-        for (size_t p = proj_chain.size(); p > 0u; --p) {
-            stage = ApplyProjectionOnTable(state, *proj_chain[p - 1u], stage);
+    auto apply_post_agg_chain = [&](DeviceTable stage) -> DeviceTable {
+        for (size_t p = lower_projs.size(); p > 0u; --p) {
+            stage = ApplyProjectionOnTable(state, *lower_projs[p - 1u], stage);
+        }
+        if (having_filter != nullptr) {
+            stage = ApplyHavingFilterOnTable(state, *having_filter, std::move(stage));
+        }
+        for (size_t p = upper_projs.size(); p > 0u; --p) {
+            stage = ApplyProjectionOnTable(state, *upper_projs[p - 1u], stage);
         }
         return stage;
     };
 
     if (use_direct_a7_limit) {
-        DeviceTable stage = apply_proj_chain(std::move(agg_out));
+        DeviceTable stage = apply_post_agg_chain(std::move(agg_out));
+        if (stage.row_count == 0ULL) {
+            out_table = MakeEmptyTableFromSchema(topn_node.output_types, topn_node.output_bindings,
+                                                 state.device_id);
+            return true;
+        }
         if (topn_node.projection_map.empty()) {
             stage.bindings = topn_node.output_bindings;
             out_table = std::move(stage);
@@ -1295,9 +2283,8 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
 
     // Multi-key tie-breaker exactness check: if the candidate window filled up (`M == cand_k`)
     // AND the primary sort key at `cut_idx = need_top - 1` ties with `last_idx = M - 1`, a tie
-    // plateau may extend past `cand_k`. When the tie plateau is at `COUNT(*) == 1`, resolve the
-    // exact Top-(need_top - ge2) singletons via GPU SortV2 Top-K on secondary keys; otherwise
-    // fall back to unfused full aggregate + SortV2.
+    // plateau may extend past `cand_k`. When `having_min_cnt > 1` and `cut_val < having_min_cnt`,
+    // all qualifying groups lie strictly before `need_top - 1` so no plateau can leak past `cand_k`.
     if (agg_out.row_count >= cand_k && need_top > 0ULL && need_top < agg_out.row_count) {
         const DeviceColumn &pri_col = agg_out.columns[num_keys + order_agg_idx];
         Vector v_cut(pri_col.logical_type);
@@ -1305,11 +2292,14 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
         DownloadColumnToVector(pri_col, need_top - 1ULL, 1ULL, state.device_id, v_cut);
         DownloadColumnToVector(pri_col, agg_out.row_count - 1ULL, 1ULL, state.device_id,
                                   v_last);
-        if (ValuesOrderEqual(v_cut.GetValue(0), v_last.GetValue(0))) {
+        const Value cut_val = v_cut.GetValue(0);
+        const bool plateau_excluded_by_having =
+            (having_filter != nullptr && having_min_cnt > 1ULL && !cut_val.IsNull() &&
+             cut_val.GetValue<int64_t>() < static_cast<int64_t>(having_min_cnt));
+        if (!plateau_excluded_by_having && ValuesOrderEqual(cut_val, v_last.GetValue(0))) {
             if (singleton_eligible && captured_work.valid) {
-                const Value cut_val = v_cut.GetValue(0);
                 if (!cut_val.IsNull() && cut_val.GetValue<int64_t>() == 1LL) {
-                    if (TryResolveSingletonTiePlateau(state, topn_node, proj_chain, *agg_node,
+                    if (TryResolveSingletonTiePlateau(state, topn_node, upper_projs, *agg_node,
                                                       order_agg_idx, need_top,
                                                       singleton_sec_targets, agg_out,
                                                       captured_work, out_table)) {
@@ -1326,7 +2316,12 @@ bool TryExecuteTopNOverAggregate(ExecRuntimeState &state, const ExecNode &topn_n
     }
     captured_work = CapturedAggWorkTable();
 
-    DeviceTable stage = apply_proj_chain(std::move(agg_out));
+    DeviceTable stage = apply_post_agg_chain(std::move(agg_out));
+    if (stage.row_count == 0ULL) {
+        out_table = MakeEmptyTableFromSchema(topn_node.output_types, topn_node.output_bindings,
+                                             state.device_id);
+        return true;
+    }
     out_table = ExecuteSortOrTopNOnTable(state, topn_node, std::move(stage));
     return true;
 }
